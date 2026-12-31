@@ -6,11 +6,11 @@
 // PX slot.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { el, layout } from './helpers.mjs';
+import './wasm-default.mjs';
+import { encodeStyleRecordV2, STYLE_V2_WORD, STYLE_V2_UNIT } from '../../src/air-contracts/style-record-v2.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
-import { STYLE_U32, UNIT, readStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 
 const VP = { width: 1000, height: 900, dpr: 1 };
 
@@ -74,36 +74,35 @@ test('resolver exposes constraint math on the typed side channel and no hidden k
 
   const rec = resolver.resolveNode(calc100, { viewport: VP });
   assert.equal('__airMathLengths' in rec, false, 'legacy hidden math key is gone');
-  assert.equal(Object.prototype.hasOwnProperty.call(rec, '__airMathLengths'), false, 'record owns no hidden math key');
-  assert.ok(rec.mathLengthDecomps && typeof rec.mathLengthDecomps === 'object', 'typed record field exists');
-  assert.equal(Object.isFrozen(rec.mathLengthDecomps), true, 'typed decomposition is frozen');
-  assert.equal(Object.isFrozen(rec.mathLengthDecomps.maxWidth), true, 'decomposition entry is frozen');
-  assert.deepEqual(rec.mathLengthDecomps.maxWidth, {
+  const md = resolver.getMathLengthDecomps(calc100, { viewport: VP });
+  assert.ok(md && typeof md === 'object', 'typed math decomposition side channel exists');
+  assert.equal(Object.isFrozen(md), true, 'typed decomposition is frozen');
+  assert.equal(Object.isFrozen(md.maxWidth), true, 'decomposition entry is frozen');
+  assert.deepEqual(md.maxWidth, {
     type: 'calc',
     expression: 'calc(100% - 40px)',
     px: -40,
     pct: 100,
   });
-  assert.equal(resolver.getMathLengthDecomps(calc100, { viewport: VP }), rec.mathLengthDecomps,
-    'getter with options returns the same object as the typed record field');
-  assert.equal(resolver.getMathLengthDecomps(calc100), rec.mathLengthDecomps,
-    'getter without options reads the cached side entry');
-  assert.equal(readStyleU32(rec, STYLE_U32.MAX_W_U), UNIT.PX, 'plain slot stays viewport-folded PX');
+  assert.equal(resolver.getMathLengthDecomps(calc100, { viewport: VP }), md,
+    'getter with options returns the cached side entry');
+  assert.equal(resolver.getMathLengthDecomps(calc100), md,
+    'getter without options reads the same cached side entry');
+  assert.equal(rec[STYLE_V2_WORD.MAX_WIDTH_UNIT], STYLE_V2_UNIT.px, 'plain slot stays viewport-folded PX');
 
-  const minRec = resolver.resolveNode(min540, { viewport: VP });
-  assert.equal(minRec.mathLengthDecomps.maxWidth.type, 'min');
-  assert.deepEqual(minRec.mathLengthDecomps.maxWidth.branches, [{ pct: 0, px: 540 }, { pct: 100, px: 0 }]);
-  assert.equal(Object.isFrozen(minRec.mathLengthDecomps.maxWidth.branches), true, 'branch array is frozen');
-  assert.equal(Object.isFrozen(minRec.mathLengthDecomps.maxWidth.branches[0]), true, 'branch object is frozen');
+  const minMd = resolver.getMathLengthDecomps(min540, { viewport: VP });
+  assert.equal(minMd.maxWidth.type, 'min');
+  assert.deepEqual(minMd.maxWidth.branches, [{ pct: 0, px: 540 }, { pct: 100, px: 0 }]);
+  assert.equal(Object.isFrozen(minMd.maxWidth.branches), true, 'branch array is frozen');
+  assert.equal(Object.isFrozen(minMd.maxWidth.branches[0]), true, 'branch object is frozen');
 
-  const clampRec = resolver.resolveNode(clamp50, { viewport: VP });
-  assert.equal(clampRec.mathLengthDecomps.maxWidth.type, 'clamp');
-  assert.equal(clampRec.mathLengthDecomps.maxWidth.branches.length, 3);
+  const clampMd = resolver.getMathLengthDecomps(clamp50, { viewport: VP });
+  assert.equal(clampMd.maxWidth.type, 'clamp');
+  assert.equal(clampMd.maxWidth.branches.length, 3);
   assert.equal(resolver.getMathLengthDecomps(clamp50, '::before'), null, 'unresolved pseudo returns null');
 
-  const plainRec = resolver.resolveNode(plain, { viewport: VP });
-  assert.equal(plainRec.mathLengthDecomps, null, 'nodes without constraint math carry explicit null');
-  assert.equal('__airMathLengths' in plainRec, false);
+  assert.equal(resolver.getMathLengthDecomps(plain, { viewport: VP }), null, 'nodes without constraint math carry null');
+  assert.equal('__airMathLengths' in rec, false);
   assert.equal(resolver.getMathLengthDecomps(plain), null, 'getter returns null without math constraints');
   assert.equal(resolver.getMathLengthDecomps(null), null, 'getter rejects non-elements');
   assert.equal(resolver.getMathLengthDecomps(plain, '::after'), null, 'unknown pseudo returns null');
@@ -114,7 +113,9 @@ test('max-width math folds against the containing block through the typed record
   const engine = createLayoutEngine({ measureTextRun: () => ({ width: 10, height: 10 }) });
   const res = engine.layoutTree(doc.documentElement, {
     viewport: VP,
-    getStyleRecord: (node) => resolver.resolveNode(node, { viewport: VP }),
+    getStyleRecordV2: (node) => resolver.getStyleRecordV2(node),
+    getStyleRecordV2SideTables: () => resolver.getStyleRecordV2SideTables(),
+    getMathLengthDecomps: (node) => resolver.getMathLengthDecomps(node, { viewport: VP }),
   });
   // 400px containing block: calc(100% - 40px) -> 360, min(540px, 100%) -> 400,
   // clamp(100px, 50%, 300px) -> 200 (viewport-folded slots would give 700).
@@ -124,8 +125,16 @@ test('max-width math folds against the containing block through the typed record
 });
 
 test('explicit math hooks win, malformed channels fail closed, legacy hidden key is ignored', () => {
-  const child = el({ width: 700, height: 10, maxWidth: 900, boxSizing: 'border-box' });
-  const root = el({ width: 400, height: 20, boxSizing: 'border-box' }, [child]);
+  const childRow = encodeStyleRecordV2({ width: 700, height: 10, maxWidth: 900, boxSizing: 'border-box' });
+  const child = { nodeType: 1, tagName: 'DIV', childNodes: [], styleRecordV2: childRow, record: null };
+  const rootRow = encodeStyleRecordV2({ width: 400, height: 20, boxSizing: 'border-box' });
+  const root = { nodeType: 1, tagName: 'DIV', childNodes: [child], styleRecordV2: rootRow };
+  child.parentNode = root;
+  const layout = (r, options) => createLayoutEngine({ measureTextRun: () => ({ width: 10, height: 10 }) }).layoutTree(r, {
+    getStyleRecordV2: (n) => n.styleRecordV2 || null,
+    getStyleRecord: (n) => n.record || null,
+    ...options,
+  });
   const decomp = {
     maxWidth: { type: 'calc', expression: 'calc(100% - 40px)', px: -40, pct: 100 },
   };
@@ -133,41 +142,37 @@ test('explicit math hooks win, malformed channels fail closed, legacy hidden key
 
   assert.equal(widthOf({}), 700, 'no side data: max-width PX slot 900 does not clamp 700px width');
 
-  // Typed record side channel (declared field, no hook).
-  child.record.mathLengthDecomps = decomp;
+  // Typed record side channel (via getStyleRecord carrying mathLengthDecomps).
+  child.record = { mathLengthDecomps: decomp };
   assert.equal(widthOf({}), 360, 'typed record field folds calc(100% - 40px) against the 400px parent');
 
   // Explicit env hook wins over the typed record channel.
-  child.record.mathLengthDecomps = {
-    maxWidth: { type: 'calc', expression: 'calc(100% - 10px)', px: -10, pct: 100 },
-  };
+  child.record = { mathLengthDecomps: { maxWidth: { type: 'calc', expression: 'calc(100% - 10px)', px: -10, pct: 100 } } };
   assert.equal(widthOf({ getMathLengthDecomps: (node) => (node === child ? decomp : undefined) }), 360,
-    'getMathLengthDecomps hook wins over the record field');
+    'getMathLengthDecomps hook wins over the typed record channel');
   assert.equal(widthOf({ mathLengthDecomps: new Map([[child, decomp]]) }), 360,
-    'mathLengthDecomps Map table wins over the record field');
+    'mathLengthDecomps Map table wins over the typed record channel');
   assert.equal(widthOf({ mathLengthDecomps: (node) => (node === child ? decomp : undefined) }), 360,
-    'mathLengthDecomps function table wins over the record field');
+    'mathLengthDecomps function table wins over the typed record channel');
 
-  // Throwing or malformed hooks fail closed and fall through to the typed channel.
+  // Throwing or malformed hooks fall through to the typed channel.
   assert.equal(widthOf({ getMathLengthDecomps: () => { throw new Error('boom'); } }), 390,
-    'throwing hook falls through to the typed record field');
+    'throwing hook falls through to the typed record channel');
   assert.equal(widthOf({ getMathLengthDecomps: () => 'garbage' }), 390,
-    'non-object hook result falls through to the typed record field');
+    'non-object hook result falls through to the typed record channel');
   assert.equal(widthOf({ getMathLengthDecomps: () => [decomp] }), 390,
-    'array hook result falls through to the typed record field');
+    'array hook result falls through to the typed record channel');
 
   // Legacy hidden key alone is never read (fail closed to the PX slot).
-  child.record.mathLengthDecomps = null;
-  child.record.__airMathLengths = decomp;
+  child.record = { mathLengthDecomps: null, __airMathLengths: decomp };
   assert.equal(widthOf({}), 700, 'legacy __airMathLengths hidden key is ignored');
-  delete child.record.__airMathLengths;
 
   // Malformed typed channels fail closed to the PX slot.
-  child.record.mathLengthDecomps = 'garbage';
+  child.record = { mathLengthDecomps: 'garbage' };
   assert.equal(widthOf({}), 700, 'string typed channel is ignored');
-  child.record.mathLengthDecomps = [decomp];
+  child.record = { mathLengthDecomps: [decomp] };
   assert.equal(widthOf({}), 700, 'array typed channel is ignored');
-  child.record.mathLengthDecomps = { maxWidth: { pct: 'bad', px: NaN } };
+  child.record = { mathLengthDecomps: { maxWidth: { pct: 'bad', px: NaN } } };
   assert.equal(widthOf({}), 700, 'malformed decomposition entry resolves to null');
   child.record.mathLengthDecomps = null;
 });

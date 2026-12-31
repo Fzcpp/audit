@@ -4,8 +4,20 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { StyleResolver, matchesMedia } from '../../src/air-style/resolver.mjs';
-import { readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
-import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_V2_WORD, STYLE_V2_ENUM } from '../../src/air-contracts/style-record-v2.mjs';
+import { STYLE_V2_PAINT_WORD, SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
+
+const SLOT_WORD = {
+  BG_COLOR_G: STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_G,
+  COLOR_R: STYLE_V2_PAINT_WORD.COLOR_R,
+  COLOR_G: STYLE_V2_PAINT_WORD.COLOR_G,
+  COLOR_B: STYLE_V2_PAINT_WORD.COLOR_B,
+  MT: STYLE_V2_WORD.MARGIN_TOP_VALUE,
+  ML: STYLE_V2_WORD.MARGIN_LEFT_VALUE,
+  PT: STYLE_V2_WORD.PADDING_TOP_VALUE,
+};
+const readSlot = (rec, key) => readV2F32(rec, SLOT_WORD[key]);
 import { createEnvState } from '../../src/viewport-env/env-state.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { resolveGamesRoot } from '../../tools/m0/paths.mjs';
@@ -195,27 +207,18 @@ function buildFixtureTree(rules) {
 }
 
 function u32s(rec) {
-  return rec ? Array.from(rec.u32) : null;
+  return rec ? Array.from(rec) : null;
 }
-
-const HANDLE_SLOTS = Object.freeze([
-  ['GRAD_REF', 'gradients'],
-  ['BG_IMAGE_RES_ID', 'images'],
-  ['AUX_SHADOW_REF', 'shadows'],
-  ['TRANSFORM_REF', 'transforms'],
-  ['FONT_FAMILY_STR_ID', 'fontFamilies'],
-]);
 
 function recordView(rec, sideTables) {
   if (!rec) return null;
-  const words = Array.from(rec.u32);
+  const words = Array.from(rec);
   const refs = {};
-  for (const [key, bucket] of HANDLE_SLOTS) {
-    const slot = STYLE_U32[key];
-    const handle = words[slot];
-    const arr = sideTables && sideTables[bucket];
-    refs[key] = handle === 0xffffffff || !arr || handle >= arr.length ? handle : JSON.parse(JSON.stringify(arr[handle] ?? null));
-    words[slot] = 0;
+  for (const [key, word] of Object.entries(SIDE_TABLE_REF_WORD)) {
+    const id = words[word] >>> 0;
+    const rows = sideTables && sideTables[key];
+    refs[key] = id === 0 || !Array.isArray(rows) ? id : JSON.parse(JSON.stringify(rows[id - 1] ?? null));
+    words[word] = 0;
   }
   return { words, refs };
 }
@@ -224,7 +227,7 @@ function captureNodeSnapshot(resolver, node, options) {
   const rec = resolver.resolveNode(node, options);
   const b = resolver.resolvePseudo(node, '::before', options);
   const a = resolver.resolvePseudo(node, ':after', options);
-  const st = resolver._tables;
+  const st = resolver.getStyleRecordV2SideTables();
   return {
     rec: recordView(rec, st),
     before: recordView(b, st),
@@ -266,10 +269,10 @@ test('M948 equivalence (a): >=480 synthetic + real game CSS elements match uncac
   const memo = new StyleResolver().setRules(rules);
   const treeRes = memo.resolveTree(root, options);
   for (const node of allNodes) {
-    assert.ok(freshTree.styles.has(node), 'fresh tree resolved node');
-    assert.deepEqual(u32s(treeRes.styles.get(node)), u32s(freshTree.styles.get(node)), 'initial resolveTree StyleRecord byte-equal');
+    assert.ok(freshTree.stylesV2.has(node), 'fresh tree resolved node');
+    assert.deepEqual(u32s(treeRes.stylesV2.get(node)), u32s(freshTree.stylesV2.get(node)), 'initial resolveTree StyleRecord byte-equal');
   }
-  assert.deepEqual(treeRes.sideTables.transforms, freshTree.sideTables.transforms, 'interned transform side tables match');
+  assert.deepEqual(treeRes.sideTablesV2.transforms, freshTree.sideTablesV2.transforms, 'interned transform side tables match');
 
   memo.beginResolvePass();
   try {
@@ -278,12 +281,12 @@ test('M948 equivalence (a): >=480 synthetic + real game CSS elements match uncac
         const node = allNodes[i];
         const base = baseline[i];
         const opts = round === 1 ? { ...options, viewport: { ...options.viewport } } : options;
-        assert.deepEqual(recordView(memo.resolveNode(node, opts), memo._tables), base.rec, `resolveNode node ${i} round ${round}`);
+        assert.deepEqual(recordView(memo.resolveNode(node, opts), memo.getStyleRecordV2SideTables()), base.rec, `resolveNode node ${i} round ${round}`);
         assert.deepEqual(memo.getMarginAuto(node, opts), base.marginAuto, `getMarginAuto node ${i}`);
         assert.deepEqual(memo.getFlexBasis(node, opts), base.flexBasis, `getFlexBasis node ${i}`);
         assert.equal(memo.getRootFontSize(node, opts), base.rootFontSize);
-        assert.deepEqual(recordView(memo.resolvePseudo(node, '::before', opts), memo._tables), base.before, `::before node ${i}`);
-        assert.deepEqual(recordView(memo.resolvePseudo(node, ':after', opts), memo._tables), base.after, `::after node ${i}`);
+        assert.deepEqual(recordView(memo.resolvePseudo(node, '::before', opts), memo.getStyleRecordV2SideTables()), base.before, `::before node ${i}`);
+        assert.deepEqual(recordView(memo.resolvePseudo(node, ':after', opts), memo.getStyleRecordV2SideTables()), base.after, `::after node ${i}`);
         assert.deepEqual(memo.getPseudoContent(node, '::before', opts), base.contentBefore);
       }
     }
@@ -300,7 +303,7 @@ test('M948 equivalence (a): >=480 synthetic + real game CSS elements match uncac
   narrowMemo.resolveTree(root, narrow);
   for (const node of allNodes) {
     narrowControl.invalidateAll();
-    assert.deepEqual(recordView(narrowMemo.resolveNode(node, narrow), narrowMemo._tables), recordView(narrowControl.resolveNode(node, narrow), narrowControl._tables), 'narrow media viewport byte-equal');
+    assert.deepEqual(recordView(narrowMemo.resolveNode(node, narrow), narrowMemo.getStyleRecordV2SideTables()), recordView(narrowControl.resolveNode(node, narrow), narrowControl.getStyleRecordV2SideTables()), 'narrow media viewport byte-equal');
     narrowControl.invalidateAll();
     assert.deepEqual(narrowMemo.getFlexBasis(node, narrow), narrowControl.getFlexBasis(node, narrow), 'narrow flexBasis equal');
   }
@@ -320,36 +323,36 @@ test('M948 memo (b1): className / attribute / hidden mutations after cached read
   append(parent, leaf);
   const root = doc([parent]);
   r.resolveTree(root, { viewport: { width: 1000, height: 800 } });
-  const beforeColor = Array.from(r.resolveNode(leaf).u32);
+  const beforeColor = Array.from(r.resolveNode(leaf));
   r.getMarginAuto(leaf);
   r.getFlexBasis(leaf);
 
   leaf.className = 'leaf item hot';
   const fresh1 = new StyleResolver().setRules(rules).resolveNode(leaf, { viewport: { width: 1000, height: 800 } });
   const got1 = r.resolveNode(leaf, { viewport: { width: 1000, height: 800 } });
-  assert.deepEqual(Array.from(got1.u32), Array.from(fresh1.u32));
-  assert.notDeepEqual(Array.from(got1.u32), beforeColor);
+  assert.deepEqual(Array.from(got1), Array.from(fresh1));
+  assert.notDeepEqual(Array.from(got1), beforeColor);
   assert.equal(r.getMarginAuto(leaf).left, true);
 
   parent.className = 'parent on';
   const fresh2 = new StyleResolver().setRules(rules);
   fresh2.resolveTree(root, { viewport: { width: 1000, height: 800 } });
-  assert.deepEqual(Array.from(r.resolveNode(leaf).u32), Array.from(fresh2.resolveNode(leaf).u32), 'ancestor class change refreshes descendant selector');
+  assert.deepEqual(Array.from(r.resolveNode(leaf)), Array.from(fresh2.resolveNode(leaf)), 'ancestor class change refreshes descendant selector');
 
   leaf.attributes['data-x'] = '1';
-  assert.equal(readStyleF32(r.resolveNode(leaf), STYLE_U32.BG_COLOR_G) > 0.7, true, 'attribute mutation without invalidate() applies');
+  assert.equal(readSlot(r.resolveNode(leaf), 'BG_COLOR_G') > 0.7, true, 'attribute mutation without invalidate() applies');
 
   leaf.attributes = new Map([['data-x', '1']]);
   r.resolveNode(leaf);
   leaf.attributes.set('data-x', '0');
-  assert.equal(readStyleF32(r.resolveNode(leaf), STYLE_U32.BG_COLOR_G), 0, 'Map attribute value mutation applies');
+  assert.equal(readSlot(r.resolveNode(leaf), 'BG_COLOR_G'), 0, 'Map attribute value mutation applies');
 
   leaf.id = 'special';
   assert.equal(leafFlexBasis(r, leaf), 77);
   assert.deepEqual(r.getFlexBasis(leaf, { viewport: { width: 1000, height: 800 } }).value, 77);
 
   leaf.hidden = true;
-  assert.equal(r.resolveNode(leaf).u32[STYLE_U32.DISPLAY], 0, '[hidden] UA display:none applies without explicit invalidate');
+  assert.equal(r.resolveNode(leaf)[STYLE_V2_WORD.DISPLAY], STYLE_V2_ENUM.display.none, '[hidden] UA display:none applies without explicit invalidate');
 
   const reparentTarget = el('div', { className: 'parent on' });
   append(reparentTarget, leaf);
@@ -357,7 +360,7 @@ test('M948 memo (b1): className / attribute / hidden mutations after cached read
   parent.className = 'parent';
   const freshR = new StyleResolver().setRules(rules).resolveTree(doc([reparentTarget]), { viewport: { width: 1000, height: 800 } });
   const gotR = r.resolveNode(leaf, { viewport: { width: 1000, height: 800 } });
-  assert.deepEqual(Array.from(gotR.u32), Array.from(freshR.styles.get(leaf).u32), 'reparenting updates inheritance');
+  assert.deepEqual(Array.from(gotR), Array.from(freshR.stylesV2.get(leaf)), 'reparenting updates inheritance');
 });
 
 function leafFlexBasis(r, node) {
@@ -377,21 +380,21 @@ test('M948 memo (b2): inline style (mutated keys, cssText, object values) after 
 
   node.style.marginTop = '42px';
   node.style.flexBasis = '60%';
-  assert.equal(readStyleF32(r.resolveNode(node), STYLE_U32.MT), 42);
+  assert.equal(readSlot(r.resolveNode(node), 'MT'), 42);
   assert.equal(r.getFlexBasis(node, { viewport: { width: 800, height: 600 } }).value, 60);
 
   node.style.color = 'rgb(255, 0, 0)';
-  assert.equal(readStyleF32(r.resolveNode(node), STYLE_U32.COLOR_R), 1, 'newly added style key detected');
+  assert.equal(readSlot(r.resolveNode(node), 'COLOR_R'), 1, 'newly added style key detected');
   delete node.style.color;
-  assert.equal(readStyleF32(r.resolveNode(node), STYLE_U32.COLOR_R), 0, 'deleted style key detected');
+  assert.equal(readSlot(r.resolveNode(node), 'COLOR_R'), 0, 'deleted style key detected');
 
   node.style.marginTop = { value: '23px', important: true };
-  assert.equal(readStyleF32(r.resolveNode(node), STYLE_U32.MT), 23, '{value,important} inline style object mutation detected');
+  assert.equal(readSlot(r.resolveNode(node), 'MT'), 23, '{value,important} inline style object mutation detected');
   node.style.marginTop.value = '31px';
-  assert.equal(readStyleF32(r.resolveNode(node), STYLE_U32.MT), 31);
+  assert.equal(readSlot(r.resolveNode(node), 'MT'), 31);
 
   node.style = 'margin-top: 19px; flex-basis: 70%';
-  assert.equal(readStyleF32(r.resolveNode(node), STYLE_U32.MT), 19);
+  assert.equal(readSlot(r.resolveNode(node), 'MT'), 19);
   node.style = 'margin-top: 21px; flex-basis: 80%';
   assert.equal(r.getFlexBasis(node, { viewport: { width: 800, height: 600 } }).value, 80);
 });
@@ -402,51 +405,51 @@ test('M948 memo (b3): stylesheet setRules, viewport width in-place, safe-area en
   const r = new StyleResolver().setRules(compileCssTextsToRules([mediaCss]).rules);
   const node = el('div', { className: 'mq' });
   r.resolveTree(node, { viewport: { width: 1200, height: 800 } });
-  assert.equal(readStyleF32(r.resolveNode(node, { viewport: { width: 1200, height: 800 } }), STYLE_U32.COLOR_G), 1);
+  assert.equal(readSlot(r.resolveNode(node, { viewport: { width: 1200, height: 800 } }), 'COLOR_G'), 1);
 
   const genBeforeRules = r.generation;
   r.setRules(compileCssTextsToRules([`${baseCss} .mq { color: #0000ff; }`]).rules);
   assert.ok(r.generation > genBeforeRules, 'setRules bumps generation');
-  assert.equal(readStyleF32(r.resolveNode(node, { viewport: { width: 1200, height: 800 } }), STYLE_U32.COLOR_B), 1);
-  assert.equal(readStyleF32(r.resolveNode(node, { viewport: { width: 1200, height: 800 } }), STYLE_U32.COLOR_G), 0);
+  assert.equal(readSlot(r.resolveNode(node, { viewport: { width: 1200, height: 800 } }), 'COLOR_B'), 1);
+  assert.equal(readSlot(r.resolveNode(node, { viewport: { width: 1200, height: 800 } }), 'COLOR_G'), 0);
 
   r.setRules(compileCssTextsToRules([mediaCss]).rules);
   const vp = { width: 1200, height: 800, safeAreaInsets: { top: 10, right: 0, bottom: 0, left: 0 } };
-  assert.equal(readStyleF32(r.resolveNode(node, { viewport: vp }), STYLE_U32.COLOR_G), 1);
+  assert.equal(readSlot(r.resolveNode(node, { viewport: vp }), 'COLOR_G'), 1);
   const genBeforeVp = r.generation;
   vp.width = 600;
-  assert.equal(readStyleF32(r.resolveNode(node, { viewport: vp }), STYLE_U32.COLOR_G), 0, 'in-place viewport width change invalidates media result');
+  assert.equal(readSlot(r.resolveNode(node, { viewport: vp }), 'COLOR_G'), 0, 'in-place viewport width change invalidates media result');
   assert.ok(r.generation > genBeforeVp, 'viewport context change bumps generation');
   vp.width = 1100;
-  assert.equal(readStyleF32(r.resolveNode(node, { viewport: vp }), STYLE_U32.COLOR_G), 1);
+  assert.equal(readSlot(r.resolveNode(node, { viewport: vp }), 'COLOR_G'), 1);
 
   vp.safeAreaInsets.top = 45;
-  assert.equal(readStyleF32(r.resolveNode(node, { viewport: vp }), STYLE_U32.PT), 45, 'in-place nested safeAreaInsets mutation visible immediately');
+  assert.equal(readSlot(r.resolveNode(node, { viewport: vp }), 'PT'), 45, 'in-place nested safeAreaInsets mutation visible immediately');
 
   const envState = createEnvState({ width: 1000, height: 800, safeAreaInsets: { top: 12 } });
-  assert.equal(readStyleF32(r.resolveNode(node, { viewport: envState }), STYLE_U32.PT), 12);
+  assert.equal(readSlot(r.resolveNode(node, { viewport: envState }), 'PT'), 12);
   envState.setSafeAreaInset('top', 66);
-  assert.equal(readStyleF32(r.resolveNode(node, { viewport: envState }), STYLE_U32.PT), 66, 'EnvState.setSafeAreaInset between passes applies');
+  assert.equal(readSlot(r.resolveNode(node, { viewport: envState }), 'PT'), 66, 'EnvState.setSafeAreaInset between passes applies');
 
   const hoverSet = new Set();
-  assert.equal(readStyleF32(r.resolveNode(node, { viewport: vp, pseudoStates: hoverSet }), STYLE_U32.ML), 0);
+  assert.equal(readSlot(r.resolveNode(node, { viewport: vp, pseudoStates: hoverSet }), 'ML'), 0);
   hoverSet.add('hover');
-  assert.equal(readStyleF32(r.resolveNode(node, { viewport: vp, pseudoStates: hoverSet }), STYLE_U32.ML), 44, 'Set pseudoStates in-place add applies');
+  assert.equal(readSlot(r.resolveNode(node, { viewport: vp, pseudoStates: hoverSet }), 'ML'), 44, 'Set pseudoStates in-place add applies');
   hoverSet.delete('hover');
-  assert.equal(readStyleF32(r.resolveNode(node, { viewport: vp, pseudoStates: hoverSet }), STYLE_U32.ML), 0, 'Set pseudoStates in-place delete applies');
+  assert.equal(readSlot(r.resolveNode(node, { viewport: vp, pseudoStates: hoverSet }), 'ML'), 0, 'Set pseudoStates in-place delete applies');
 
   const byNode = new Map([[node, []]]);
-  assert.equal(readStyleF32(r.resolveNode(node, { viewport: vp, pseudoStates: byNode }), STYLE_U32.ML), 0);
+  assert.equal(readSlot(r.resolveNode(node, { viewport: vp, pseudoStates: byNode }), 'ML'), 0);
   byNode.set(node, ['hover']);
-  assert.equal(readStyleF32(r.resolveNode(node, { viewport: vp, pseudoStates: byNode }), STYLE_U32.ML), 44, 'Map per-node pseudoStates mutation applies');
+  assert.equal(readSlot(r.resolveNode(node, { viewport: vp, pseudoStates: byNode }), 'ML'), 44, 'Map per-node pseudoStates mutation applies');
 
   const fnStates = (n) => (n._pseudo || new Set());
   node._pseudo = new Set();
-  assert.equal(readStyleF32(r.resolveNode(node, { viewport: vp, pseudoStates: fnStates }), STYLE_U32.ML), 0);
+  assert.equal(readSlot(r.resolveNode(node, { viewport: vp, pseudoStates: fnStates }), 'ML'), 0);
   node._pseudo.add('hover');
-  assert.equal(readStyleF32(r.resolveNode(node, { viewport: vp, pseudoStates: fnStates }), STYLE_U32.ML), 44, 'function pseudoStates reading mutated _pseudo Set applies');
+  assert.equal(readSlot(r.resolveNode(node, { viewport: vp, pseudoStates: fnStates }), 'ML'), 44, 'function pseudoStates reading mutated _pseudo Set applies');
   node._pseudo.clear();
-  assert.equal(readStyleF32(r.resolveNode(node, { viewport: vp, pseudoStates: fnStates }), STYLE_U32.ML), 0);
+  assert.equal(readSlot(r.resolveNode(node, { viewport: vp, pseudoStates: fnStates }), 'ML'), 0);
 });
 
 test('M948 memo: matchesMedia memo never goes stale across viewport / media feature changes and pass APIs balance', () => {

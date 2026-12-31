@@ -12,7 +12,8 @@ import {
 } from '../../src/air-assembly/layout-options.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import '../air-layout/wasm-default.mjs';
-import { STYLE_STRIDE_U32, STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { append, doc, el, removeChild, textNode } from './helpers.mjs';
 
@@ -127,9 +128,9 @@ test('flex shorthand feeds both the grow shrink slots and getFlexBasis', () => {
   const two = el('div', { className: 'two' });
   const res = r.resolveTree(doc([none, one, basis, two]), { viewport: VP });
   const slots = (node) => {
-    const rec = res.styles.get(node);
-    assert.equal(rec.u32.length, STYLE_STRIDE_U32);
-    return [rec.f32[STYLE_U32.FLEX_GROW], rec.f32[STYLE_U32.FLEX_SHRINK]];
+    const rec = res.stylesV2.get(node);
+    assert.equal(rec.length, 128);
+    return [readV2F32(rec, STYLE_V2_WORD.FLEX_GROW_VALUE), readV2F32(rec, STYLE_V2_WORD.FLEX_SHRINK_VALUE)];
   };
   assert.deepEqual(slots(none), [0, 0]);
   assert.deepEqual(slots(one), [1, 1]);
@@ -152,7 +153,7 @@ test('flex longhands override shorthand components by cascade order', () => {
   const b = el('div', { className: 'b' });
   const c = el('div', { className: 'c' });
   const res = r.resolveTree(doc([a, b, c]), { viewport: VP });
-  const grow = (node) => res.styles.get(node).f32[STYLE_U32.FLEX_GROW];
+  const grow = (node) => readV2F32(res.stylesV2.get(node), STYLE_V2_WORD.FLEX_GROW_VALUE);
   assert.deepEqual(r.getFlexBasis(a), { unit: 'px', value: 30 });
   assert.deepEqual(r.getFlexBasis(b), { unit: 'px', value: 100 });
   assert.equal(grow(c), 1);
@@ -220,7 +221,7 @@ test('var flex-basis and flex shorthand resolve through custom properties', () =
   const res = r.resolveTree(doc([v, f, fb, bad, cyc]), { viewport: VP });
   assert.deepEqual(r.getFlexBasis(v), { unit: 'px', value: 33 });
   assert.deepEqual(r.getFlexBasis(f), { unit: 'px', value: 44 });
-  assert.equal(res.styles.get(f).f32[STYLE_U32.FLEX_GROW], 2);
+  assert.equal(readV2F32(res.stylesV2.get(f), STYLE_V2_WORD.FLEX_GROW_VALUE), 2);
   assert.deepEqual(r.getFlexBasis(fb), { unit: 'px', value: 66 });
   assert.equal(r.getFlexBasis(bad), null);
   assert.equal(r.getFlexBasis(cyc), null);
@@ -242,7 +243,7 @@ test('invalid flex-basis and flex declarations are ignored by the cascade', () =
   const res = r.resolveTree(doc([baseBadLong, baseBadShort, baseBadFactor, onlyBad]), { viewport: VP });
   assert.deepEqual(r.getFlexBasis(baseBadLong), { unit: 'px', value: 10 });
   assert.deepEqual(r.getFlexBasis(baseBadShort), { unit: 'px', value: 10 });
-  assert.equal(res.styles.get(baseBadShort).f32[STYLE_U32.FLEX_GROW], 2);
+  assert.equal(readV2F32(res.stylesV2.get(baseBadShort), STYLE_V2_WORD.FLEX_GROW_VALUE), 2);
   assert.deepEqual(r.getFlexBasis(baseBadFactor), { unit: 'px', value: 10 });
   assert.equal(r.getFlexBasis(onlyBad), null);
 });
@@ -284,9 +285,9 @@ test('initial and unset reset flex-basis to auto without inheriting', () => {
   assert.equal(r.getFlexBasis(unset), 'auto');
   assert.equal(r.getFlexBasis(initShort), 'auto');
   assert.equal(r.getFlexBasis(unsetShort), 'auto');
-  assert.equal(res.styles.get(initShort).f32[STYLE_U32.FLEX_GROW], 0);
-  assert.equal(res.styles.get(initShort).f32[STYLE_U32.FLEX_SHRINK], 1);
-  assert.equal(res.styles.get(unsetShort).f32[STYLE_U32.FLEX_SHRINK], 1);
+  assert.equal(readV2F32(res.stylesV2.get(initShort), STYLE_V2_WORD.FLEX_GROW_VALUE), 0);
+  assert.equal(readV2F32(res.stylesV2.get(initShort), STYLE_V2_WORD.FLEX_SHRINK_VALUE), 1);
+  assert.equal(readV2F32(res.stylesV2.get(unsetShort), STYLE_V2_WORD.FLEX_SHRINK_VALUE), 1);
 });
 
 test('explicit inherit and initial on the root fall back to auto', () => {
@@ -394,8 +395,8 @@ test('flex-basis and flex declarations accept camelCase and kebab-case spellings
   assert.deepEqual(r.getFlexBasis(b), { unit: 'px', value: 22 });
   assert.deepEqual(r.getFlexBasis(c), { unit: 'px', value: 33 });
   assert.equal(r.getFlexBasis(d), null);
-  assert.equal(res.styles.get(d).f32[STYLE_U32.FLEX_GROW], 3);
-  assert.equal(res.styles.get(d).f32[STYLE_U32.FLEX_SHRINK], 0);
+  assert.equal(readV2F32(res.stylesV2.get(d), STYLE_V2_WORD.FLEX_GROW_VALUE), 3);
+  assert.equal(readV2F32(res.stylesV2.get(d), STYLE_V2_WORD.FLEX_SHRINK_VALUE), 0);
 });
 
 test('getFlexBasis values are directly consumable as air-layout basis specs', () => {
@@ -461,7 +462,7 @@ test('createResolverLayoutHooks feeds resolved flex-basis into the air-layout fl
   assert.deepEqual(hooks.getFlexBasis(item, VP400), { unit: '%', value: 50 });
   assert.deepEqual(hooks.getFlexBasis(item2, VP400), { unit: '%', value: 25 });
   const callContext = buildLayoutCallContext(
-    { viewport: VP400, getStyleRecord: (node) => resolved.styles.get(node) },
+    { viewport: VP400, getStyleRecordV2: (node) => resolved.stylesV2.get(node), getStyleRecordV2SideTables: () => r.getStyleRecordV2SideTables() },
     hooks,
     {},
   );
@@ -500,9 +501,9 @@ test('negative calc flex-basis is ignored consistently with constant negative ca
   assert.deepEqual(r.getFlexBasis(overPct), { unit: 'px', value: 100 });
   assert.deepEqual(r.getFlexBasis(overEm), { unit: 'px', value: 100 });
   assert.deepEqual(r.getFlexBasis(overShort), { unit: 'px', value: 30 });
-  const shortRecord = res.styles.get(overShort);
-  assert.equal(shortRecord.f32[STYLE_U32.FLEX_GROW], 2, 'rejected shorthand does not write grow');
-  assert.equal(shortRecord.f32[STYLE_U32.FLEX_SHRINK], 0, 'rejected shorthand does not write shrink');
+  const shortRecord = res.stylesV2.get(overShort);
+  assert.equal(readV2F32(shortRecord, STYLE_V2_WORD.FLEX_GROW_VALUE), 2, 'rejected shorthand does not write grow');
+  assert.equal(readV2F32(shortRecord, STYLE_V2_WORD.FLEX_SHRINK_VALUE), 0, 'rejected shorthand does not write shrink');
   assert.deepEqual(r.getFlexBasis(posEm), { unit: 'px', value: 10 });
   assert.equal(r.getFlexBasis(onlyConst), null);
   assert.equal(r.getFlexBasis(onlyPct), null);

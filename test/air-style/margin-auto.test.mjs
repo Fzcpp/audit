@@ -2,18 +2,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import {
-  STYLE_RECORD_BYTES,
-  STYLE_STRIDE_U32,
-  STYLE_U32,
-  readStyleF32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_RECORD_V2_STRIDE_WORDS, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { append, approx, doc, el, removeChild, textNode } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
 const ALL_FALSE = { top: false, right: false, bottom: false, left: false };
-const f = (rec, slot) => readStyleF32(rec, slot);
+const MARGIN_VALUE_WORD = {
+  MT: STYLE_V2_WORD.MARGIN_TOP_VALUE,
+  MR: STYLE_V2_WORD.MARGIN_RIGHT_VALUE,
+  MB: STYLE_V2_WORD.MARGIN_BOTTOM_VALUE,
+  ML: STYLE_V2_WORD.MARGIN_LEFT_VALUE,
+};
+const f = (rec, slot) => readV2F32(rec, MARGIN_VALUE_WORD[slot]);
 const sides = (m) => [m.top, m.right, m.bottom, m.left];
 
 test('getMarginAuto returns null before resolution, for non-elements and unknown pseudo-elements', () => {
@@ -44,7 +46,7 @@ test('getMarginAuto returns a frozen shared all-false object for resolved nodes 
   assert.deepEqual(Object.keys(ma), ['top', 'right', 'bottom', 'left']);
 });
 
-test('margin shorthand auto forms flag exactly the auto sides and zero their float slots', () => {
+test('margin shorthand auto forms flag exactly the auto sides and zero their v2 margin words', () => {
   const cases = [
     ['auto', [true, true, true, true]],
     ['0 auto', [false, true, false, true]],
@@ -57,7 +59,7 @@ test('margin shorthand auto forms flag exactly the auto sides and zero their flo
     ['1px 2px 3px auto', [false, false, false, true]],
     ['  AUTO  ', [true, true, true, true]],
   ];
-  const slotBySide = { top: STYLE_U32.MT, right: STYLE_U32.MR, bottom: STYLE_U32.MB, left: STYLE_U32.ML };
+  const sideKey = { top: 'MT', right: 'MR', bottom: 'MB', left: 'ML' };
   for (const [value, expected] of cases) {
     const r = new StyleResolver();
     r.setRules([{ selector: '.m', declarations: { margin: value } }]);
@@ -65,10 +67,10 @@ test('margin shorthand auto forms flag exactly the auto sides and zero their flo
     const res = r.resolveTree(node, { viewport: VP });
     const m = r.getMarginAuto(node);
     assert.deepEqual(sides(m), expected, `margin: ${value}`);
-    const rec = res.styles.get(node);
-    for (const side of Object.keys(slotBySide)) {
+    const rec = r.resolveNode(node, { viewport: VP });
+    for (const side of Object.keys(sideKey)) {
       if (m[side]) {
-        assert.equal(f(rec, slotBySide[side]), 0, `${side} auto float slot stays 0 for margin: ${value}`);
+        assert.equal(f(rec, sideKey[side]), 0, `${side} auto float slot stays 0 for margin: ${value}`);
       }
     }
     assert.ok(Object.isFrozen(m));
@@ -87,12 +89,12 @@ test('margin longhands cascade with shorthand declarations and auto slots stay 0
   const c = el('div', { className: 'c' });
   const res = r.resolveTree(doc([a, b, c]), { viewport: VP });
   assert.deepEqual(r.getMarginAuto(a), { top: false, right: true, bottom: false, left: false });
-  assert.equal(f(res.styles.get(a), STYLE_U32.ML), 5);
+  assert.equal(f(r.resolveNode(a, { viewport: VP }), 'ML'), 5);
   assert.deepEqual(r.getMarginAuto(b), { top: false, right: true, bottom: false, left: true });
-  assert.equal(f(res.styles.get(b), STYLE_U32.ML), 0);
+  assert.equal(f(r.resolveNode(b, { viewport: VP }), 'ML'), 0);
   assert.deepEqual(r.getMarginAuto(c), { top: false, right: true, bottom: false, left: true });
-  assert.equal(f(res.styles.get(c), STYLE_U32.ML), 0);
-  assert.equal(f(res.styles.get(c), STYLE_U32.MR), 0);
+  assert.equal(f(r.resolveNode(c, { viewport: VP }), 'ML'), 0);
+  assert.equal(f(r.resolveNode(c, { viewport: VP }), 'MR'), 0);
 });
 
 test('inline style auto margins and !important priority control getMarginAuto', () => {
@@ -110,11 +112,11 @@ test('inline style auto margins and !important priority control getMarginAuto', 
   const d = el('div', { className: 'd' });
   const res = r.resolveTree(doc([a, b, c, d]), { viewport: VP });
   assert.deepEqual(r.getMarginAuto(a), { top: false, right: true, bottom: false, left: true });
-  assert.equal(f(res.styles.get(a), STYLE_U32.ML), 0);
+  assert.equal(f(r.resolveNode(a, { viewport: VP }), 'ML'), 0);
   assert.deepEqual(r.getMarginAuto(b), ALL_FALSE);
-  assert.equal(f(res.styles.get(b), STYLE_U32.ML), 10);
+  assert.equal(f(r.resolveNode(b, { viewport: VP }), 'ML'), 10);
   assert.deepEqual(r.getMarginAuto(c), { top: false, right: false, bottom: false, left: true });
-  assert.equal(f(res.styles.get(c), STYLE_U32.MR), 4);
+  assert.equal(f(r.resolveNode(c, { viewport: VP }), 'MR'), 4);
   assert.deepEqual(r.getMarginAuto(d), { top: false, right: true, bottom: false, left: true });
 });
 
@@ -140,7 +142,7 @@ test('var() resolves auto margins in shorthands, longhands, fallbacks and inline
   assert.equal(r.getMarginAuto(v).left, false);
   assert.equal(r.getMarginAuto(fb).left, true);
   assert.deepEqual(r.getMarginAuto(miss), ALL_FALSE);
-  assert.equal(f(res.styles.get(miss), STYLE_U32.MB), 3);
+  assert.equal(f(r.resolveNode(miss, { viewport: VP }), 'MB'), 3);
   assert.equal(r.getMarginAuto(child).left, true);
 });
 
@@ -163,11 +165,11 @@ test('inherit copies parent auto margins; initial and unset reset them to non-au
   const lone = el('div', { className: 'c' });
   const res = r.resolveTree(doc([p, p2, reset, lone]), { viewport: VP });
   assert.deepEqual(r.getMarginAuto(c), { top: false, right: true, bottom: false, left: true });
-  assert.equal(f(res.styles.get(c), STYLE_U32.ML), 0);
-  assert.equal(f(res.styles.get(c), STYLE_U32.MR), 0);
+  assert.equal(f(r.resolveNode(c, { viewport: VP }), 'ML'), 0);
+  assert.equal(f(r.resolveNode(c, { viewport: VP }), 'MR'), 0);
   assert.deepEqual(r.getMarginAuto(c2), { top: false, right: false, bottom: false, left: true });
-  assert.equal(f(res.styles.get(c2), STYLE_U32.ML), 0);
-  assert.equal(f(res.styles.get(c2), STYLE_U32.MT), 6);
+  assert.equal(f(r.resolveNode(c2, { viewport: VP }), 'ML'), 0);
+  assert.equal(f(r.resolveNode(c2, { viewport: VP }), 'MT'), 6);
   assert.deepEqual(r.getMarginAuto(reset), { top: false, right: true, bottom: true, left: false });
   assert.deepEqual(r.getMarginAuto(lone), ALL_FALSE);
 });
@@ -194,7 +196,7 @@ test('invalid margin declarations are ignored so valid lower-priority declaratio
     const x = el('div', { className: 'x' });
     const res = r.resolveTree(x, { viewport: VP });
     assert.deepEqual(r.getMarginAuto(x), { top: false, right: true, bottom: false, left: true }, `margin: ${bad} must be ignored as a whole`);
-    assert.equal(f(res.styles.get(x), STYLE_U32.MT), 0, `invalid margin: ${bad} must not leak partial px values`);
+    assert.equal(f(r.resolveNode(x, { viewport: VP }), 'MT'), 0, `invalid margin: ${bad} must not leak partial px values`);
   }
   const r2 = new StyleResolver();
   r2.setRules([
@@ -206,7 +208,7 @@ test('invalid margin declarations are ignored so valid lower-priority declaratio
   assert.deepEqual(r2.getMarginAuto(x2), { top: true, right: true, bottom: true, left: true });
 });
 
-test('valid margin lengths percentages negative values and calc stay non-auto with resolved float slots', () => {
+test('valid margin lengths percentages negative values and calc stay non-auto with resolved v2 margin words', () => {
   const r = new StyleResolver();
   r.setRules([
     { selector: '.a', declarations: { margin: '-10px 5% auto calc(10% + 4px)' } },
@@ -215,40 +217,40 @@ test('valid margin lengths percentages negative values and calc stay non-auto wi
   const a = el('div', { className: 'a' });
   const b = el('div', { className: 'b' });
   const res = r.resolveTree(doc([a, b]), { viewport: VP });
-  const ra = res.styles.get(a);
+  const ra = r.resolveNode(a, { viewport: VP });
   assert.deepEqual(r.getMarginAuto(a), { top: false, right: false, bottom: true, left: false });
-  assert.equal(f(ra, STYLE_U32.MT), -10);
-  assert.equal(f(ra, STYLE_U32.MR), 50);
-  assert.equal(f(ra, STYLE_U32.MB), 0);
-  assert.equal(f(ra, STYLE_U32.ML), 104);
-  const rb = res.styles.get(b);
+  assert.equal(f(ra, 'MT'), -10);
+  assert.equal(f(ra, 'MR'), 50);
+  assert.equal(f(ra, 'MB'), 0);
+  assert.equal(f(ra, 'ML'), 104);
+  const rb = r.resolveNode(b, { viewport: VP });
   assert.deepEqual(r.getMarginAuto(b), ALL_FALSE);
-  assert.equal(f(rb, STYLE_U32.MT), 6);
-  assert.equal(f(rb, STYLE_U32.MB), 18);
-  assert.equal(f(rb, STYLE_U32.ML), 7);
+  assert.equal(f(rb, 'MT'), 6);
+  assert.equal(f(rb, 'MB'), 18);
+  assert.equal(f(rb, 'ML'), 7);
 });
 
-test('UA default margins remain non-auto and keep their float slots', () => {
+test('UA default margins remain non-auto and keep their v2 margin words', () => {
   const r = new StyleResolver();
   const h1 = el('h1');
   const p = el('p');
   const res = r.resolveTree(doc([h1, p]), { viewport: VP });
-  const hr = res.styles.get(h1);
+  const hr = r.resolveNode(h1, { viewport: VP });
   assert.deepEqual(r.getMarginAuto(h1), ALL_FALSE);
-  approx(f(hr, STYLE_U32.MT), 21.44, 1e-3);
-  approx(f(hr, STYLE_U32.MB), 21.44, 1e-3);
-  assert.equal(f(hr, STYLE_U32.ML), 0);
-  assert.equal(f(hr, STYLE_U32.MR), 0);
+  approx(f(hr, 'MT'), 21.44, 1e-3);
+  approx(f(hr, 'MB'), 21.44, 1e-3);
+  assert.equal(f(hr, 'ML'), 0);
+  assert.equal(f(hr, 'MR'), 0);
   assert.deepEqual(r.getMarginAuto(p), ALL_FALSE);
-  assert.equal(f(res.styles.get(p), STYLE_U32.MT), 16);
+  assert.equal(f(r.resolveNode(p, { viewport: VP }), 'MT'), 16);
 
   const r2 = new StyleResolver();
   r2.setRules([{ selector: 'h1', declarations: { margin: 'auto 0' } }]);
   const h2 = el('h1');
   const res2 = r2.resolveTree(h2, { viewport: VP });
   assert.deepEqual(r2.getMarginAuto(h2), { top: true, right: false, bottom: true, left: false });
-  assert.equal(f(res2.styles.get(h2), STYLE_U32.MT), 0);
-  assert.equal(f(res2.styles.get(h2), STYLE_U32.MB), 0);
+  assert.equal(f(r2.resolveNode(h2, { viewport: VP }), 'MT'), 0);
+  assert.equal(f(r2.resolveNode(h2, { viewport: VP }), 'MB'), 0);
 });
 
 test('getMarginAuto supports resolved pseudo-elements and explicit inherit from the origin', () => {
@@ -273,8 +275,8 @@ test('getMarginAuto supports resolved pseudo-elements and explicit inherit from 
   assert.deepEqual(r.getMarginAuto(q, 'after'), { top: false, right: true, bottom: false, left: true });
   assert.equal(r.getMarginAuto(q, '::placeholder'), null);
   assert.deepEqual(r.getMarginAuto(q), { top: false, right: false, bottom: false, left: true });
-  assert.equal(f(beforeRecord, STYLE_U32.ML), 0);
-  assert.equal(f(afterRecord, STYLE_U32.MR), 0);
+  assert.equal(f(beforeRecord, 'ML'), 0);
+  assert.equal(f(afterRecord, 'MR'), 0);
   assert.ok(r.resolvePseudo(inh, '::before', { viewport: VP }));
   assert.deepEqual(r.getMarginAuto(inh, '::before'), { top: false, right: true, bottom: false, left: true });
 });
@@ -308,7 +310,7 @@ test('getMarginAuto tracks resolveDirty style updates and inherited changes', ()
   x.style = { marginLeft: '10px' };
   const d1 = r.resolveDirty([{ node: x, mask: DIRTY.STYLE }], { viewport: VP });
   assert.deepEqual(r.getMarginAuto(x), { top: false, right: true, bottom: false, left: false });
-  assert.equal(f(r.resolveNode(x, { viewport: VP }), STYLE_U32.ML), 10);
+  assert.equal(f(r.resolveNode(x, { viewport: VP }), 'ML'), 10);
   assert.ok(d1.recomputedNodes.includes(x));
 
   p.style = { marginLeft: 'auto' };
@@ -345,7 +347,7 @@ test('getMarginAuto tracks removed nodes, re-resolution and invalidateAll', () =
   assert.deepEqual(r.getMarginAuto(child), { top: false, right: true, bottom: false, left: true });
 });
 
-test('StyleRecord layout stays 80 words and auto margins keep float slots at 0', () => {
+test('StyleRecord v2 is 128 words and auto margins carry the auto unit tag', () => {
   const r = new StyleResolver();
   r.setRules([
     { selector: '.px', declarations: { margin: '10px 20px 30px 40px' } },
@@ -354,17 +356,16 @@ test('StyleRecord layout stays 80 words and auto margins keep float slots at 0',
   const px = el('div', { className: 'px' });
   const auto = el('div', { className: 'auto' });
   const res = r.resolveTree(doc([px, auto]), { viewport: VP });
-  const pr = res.styles.get(px);
-  const ar = res.styles.get(auto);
+  const pr = r.resolveNode(px, { viewport: VP });
+  const ar = r.resolveNode(auto, { viewport: VP });
+  assert.equal(STYLE_RECORD_V2_STRIDE_WORDS, 128);
   for (const rec of [pr, ar]) {
-    assert.equal(rec.buffer.byteLength, STYLE_RECORD_BYTES);
-    assert.equal(rec.u32.length, STYLE_STRIDE_U32);
-    assert.equal(rec.f32.length, STYLE_STRIDE_U32);
-    assert.equal(STYLE_STRIDE_U32, 80);
-    assert.equal(STYLE_RECORD_BYTES, 320);
+    assert.ok(rec instanceof Uint32Array);
+    assert.equal(rec.length, STYLE_RECORD_V2_STRIDE_WORDS);
+    assert.equal(rec.buffer.byteLength, STYLE_RECORD_V2_STRIDE_WORDS * 4);
   }
-  assert.deepEqual(['MT', 'MR', 'MB', 'ML'].map((s) => f(pr, STYLE_U32[s])), [10, 20, 30, 40]);
-  assert.deepEqual(['MT', 'MR', 'MB', 'ML'].map((s) => f(ar, STYLE_U32[s])), [0, 0, 6, 0]);
+  assert.deepEqual(['MT', 'MR', 'MB', 'ML'].map((s) => f(pr, s)), [10, 20, 30, 40]);
+  assert.deepEqual(['MT', 'MR', 'MB', 'ML'].map((s) => f(ar, s)), [0, 0, 6, 0]);
   assert.deepEqual(r.getMarginAuto(auto), { top: false, right: true, bottom: false, left: true });
 });
 
@@ -405,7 +406,7 @@ test('valid non-parseLength length units override auto margins (12pt/vmin regres
   const n2 = el('div', { className: 'a' });
   const res2 = r2.resolveTree(n2, { viewport: VP });
   assert.deepEqual(r2.getMarginAuto(n2), ALL_FALSE);
-  assert.deepEqual(['MT', 'MR', 'MB', 'ML'].map((s) => f(res2.styles.get(n2), STYLE_U32[s])), [8, 0, 0, 0]);
+  assert.deepEqual(['MT', 'MR', 'MB', 'ML'].map((s) => f(r2.resolveNode(n2, { viewport: VP }), s)), [8, 0, 0, 0]);
   const r3 = new StyleResolver();
   r3.setRules([{ selector: '.a', declarations: { margin: 'calc(2ch + 1px) auto' } }]);
   const n3 = el('div', { className: 'a' });
@@ -413,7 +414,7 @@ test('valid non-parseLength length units override auto margins (12pt/vmin regres
   assert.deepEqual(r3.getMarginAuto(n3), { top: false, right: true, bottom: false, left: true });
 });
 
-test('StyleRecord margin float slots keep base winners for non-auto extended units (12pt parity)', () => {
+test('StyleRecord margin v2 margin words keep base winners for non-auto extended units (12pt parity)', () => {
   const r = new StyleResolver();
   r.setRules([
     { selector: '.x', declarations: { margin: '10px' } },
@@ -421,8 +422,8 @@ test('StyleRecord margin float slots keep base winners for non-auto extended uni
   ]);
   const x = el('div', { className: 'x' });
   const res = r.resolveTree(x, { viewport: VP });
-  const rec = res.styles.get(x);
-  assert.deepEqual(['MT', 'MR', 'MB', 'ML'].map((s) => f(rec, STYLE_U32[s])), [10, 10, 10, 0]);
+  const rec = r.resolveNode(x, { viewport: VP });
+  assert.deepEqual(['MT', 'MR', 'MB', 'ML'].map((s) => f(rec, s)), [10, 10, 10, 0]);
   assert.deepEqual(r.getMarginAuto(x), ALL_FALSE);
 
   const r2 = new StyleResolver();
@@ -432,8 +433,8 @@ test('StyleRecord margin float slots keep base winners for non-auto extended uni
   ]);
   const y = el('div', { className: 'y' });
   const res2 = r2.resolveTree(y, { viewport: VP });
-  const rec2 = res2.styles.get(y);
-  assert.deepEqual(['MT', 'MR', 'MB', 'ML'].map((s) => f(rec2, STYLE_U32[s])), [16, 0, 10, 10]);
+  const rec2 = r2.resolveNode(y, { viewport: VP });
+  assert.deepEqual(['MT', 'MR', 'MB', 'ML'].map((s) => f(rec2, s)), [16, 0, 10, 10]);
 });
 
 test('revert and revert-layer reset auto margins like unset for non-inherited margin', () => {
@@ -452,8 +453,8 @@ test('revert and revert-layer reset auto margins like unset for non-inherited ma
     const n2 = el('div', { className: 'a' });
     const res2 = r2.resolveTree(n2, { viewport: VP });
     assert.deepEqual(r2.getMarginAuto(n2), { top: false, right: true, bottom: false, left: false }, `margin-left: ${kw} must reset left auto`);
-    assert.equal(f(res2.styles.get(n2), STYLE_U32.ML), 0);
-    assert.equal(f(res2.styles.get(n2), STYLE_U32.MR), 0);
+    assert.equal(f(r2.resolveNode(n2, { viewport: VP }), 'ML'), 0);
+    assert.equal(f(r2.resolveNode(n2, { viewport: VP }), 'MR'), 0);
   }
   const r3 = new StyleResolver();
   r3.setRules([
