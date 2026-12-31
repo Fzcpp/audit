@@ -175,15 +175,20 @@
  *     'CLIP_PATH_KERNEL_ERROR'`). `attachResolvedClipPath`,
  *     `resolveClipPathString` and inherit chains propagate these faults
  *     instead of returning `extras` / `null` / unclipped paint;
- *   - JS fallback is restricted to records that provably lack UST1 kernel
- *     coverage (`resolveKernelUncoveredReason` checked before the kernel
- *     call for the built-in adapter, or signaled via
+ *   - JS fallback is restricted to records outside UST1 kernel coverage
+ *     (`kernelUncoveredReasonForRecord` checked before the kernel call for
+ *     the built-in `kernelFirst` adapter, or signaled via
  *     `code: 'CLIP_PATH_UNSUPPORTED_INPUT'`): non-affine `min()`/`max()`/
- *     `clamp()` calc expressions and ellipse `closest-corner` /
- *     `farthest-corner` per-axis radii (kernel uses a single hypot distance
- *     for both axes). Every kernel-expressible shape resolves exclusively in
- *     the kernel — a `null` return from a `kernelFirst` adapter is a clean
- *     miss and never re-runs the JS resolver.
+ *     `clamp()` calc expressions, ellipse `closest-corner` / `farthest-corner`
+ *     per-axis radii (kernel uses a single hypot distance for both axes),
+ *     and input domains outside the kernel's f32 / UST1 / context limits.
+ *     Calc radii/round values with `pct === 0 && px < 0` encode as `0px`
+ *     (matching the CSS radius clamp to 0) and other negative-capable
+ *     affine radii encode as UST1 `linear` (kernel clamps resolved radii
+ *     to `>= 0` per axis base like the JS oracle).
+ *     For non-`kernelFirst` prebuilt adapters, JS runs on an explicit
+ *     unsupported-input signal or on a `null` return for an uncovered
+ *     record; a `null` return on a covered record stays `null`.
  *
  * M450: `src/air-assembly/assembly.mjs` calls `configureClipPathKernel` with
  * the validated unified core binding when the core exposes the abi-v8 clip
@@ -1514,7 +1519,7 @@ function referenceBoxForKernelEmpty(clipPath, normalizedBox, resolvedCtx, contex
 function resolveClippedWithKernel(activeKernel, clipPath, normalizedBox, context, resolvedCtx, boxSource) {
   const boxArg = boxSource && typeof boxSource === 'object' ? boxSource : normalizedBox;
   if (activeKernel.kernelFirst === true) {
-    const uncovered = kernelUncoveredReasonForRecord(clipPath, resolvedCtx, boxArg);
+    const uncovered = kernelUncoveredReasonForRecord(clipPath, context, boxArg, normalizedBox);
     if (uncovered !== null) {
       return resolveJsOracleShape(clipPath, normalizedBox, resolvedCtx, context, boxArg);
     }
@@ -1547,7 +1552,7 @@ function resolveClippedWithKernel(activeKernel, clipPath, normalizedBox, context
   if (activeKernel.kernelFirst === true) {
     return null;
   }
-  const uncovered = kernelUncoveredReasonForRecord(clipPath, resolvedCtx, boxSource);
+  const uncovered = kernelUncoveredReasonForRecord(clipPath, context, boxSource, normalizedBox);
   if (uncovered === null) return null;
   return resolveJsOracleShape(clipPath, normalizedBox, resolvedCtx, context, boxSource);
 }
@@ -1570,9 +1575,10 @@ function resolveClippedWithKernel(activeKernel, clipPath, normalizedBox, context
  *     unchanged through `resolveClipPathString` and `attachResolvedClipPath`;
  *   - JS runs only for records outside kernel coverage (non-affine
  *     `min()`/`max()`/`clamp()` calc, ellipse `closest-corner` /
- *     `farthest-corner` per-axis radii), explicit unsupported-input signals
- *     from an adapter, `inherit` parent traversal, or a clean `null` return
- *     from a non-`kernelFirst` prebuilt adapter.
+ *     `farthest-corner` per-axis radii, and inputs outside the kernel's f32 /
+ *     UST1 / context domain), explicit unsupported-input signals from an
+ *     adapter, `inherit` parent traversal, or a clean `null` return on an
+ *     uncovered record from a non-`kernelFirst` prebuilt adapter.
  *
  * @param {*} clipPath parsed clip-path record (`parseClipPath` output) or null
  * @param {{x:number,y:number,w:number,h:number}|Array<number>|null} box laid-out border box
@@ -2192,14 +2198,15 @@ export function clipShapeContainsPoint(shape, x, y) {
 // Parity / fail-closed contract (M550):
 //   - `adapter.resolveClipPath` is non-throwing on clean input misses: invalid
 //     or unresolvable inputs (malformed records, invalid box, missing
-//     padding/content insets, unresolvable reference box) return `null`;
-//   - records outside UST1 grammar coverage (non-affine `min()`/`max()`/
-//     `clamp()` calc, ellipse `closest-corner`/`farthest-corner` per-axis
-//     radii) also return `null` from `adapter.resolveClipPath` so callers that
-//     only want kernel geometry can skip them; `resolveClipPathForBox` detects
-//     these pre-kernel via `kernelUncoveredReasonForRecord` and routes ONLY
-//     them to the JS oracle (plus an explicit `CLIP_PATH_UNSUPPORTED_INPUT`
-//     throw from custom adapters);
+//     padding/content insets, unresolvable reference box) return `null`, and
+//     records outside UST1 grammar or f32 context domain also return `null`
+//     so callers that only want kernel geometry can skip them;
+//   - `resolveClipPathForBox` shares that exact domain decision with the
+//     adapter through `planKernelClipRecord`: `kernelUncoveredReasonForRecord`
+//     diverts uncovered records to the JS oracle BEFORE calling the adapter,
+//     and an explicit `CLIP_PATH_UNSUPPORTED_INPUT` throw from an adapter is
+//     likewise delegated to the JS oracle rather than treated as a kernel
+//     fault or a `null` miss;
 //   - real kernel faults — throwing exports, session/staging/build protocol
 //     errors, malformed or out-of-bounds clip tables, `air_render_build`
 //     returning `STATUS_UNSUPPORTED_FEATURE` (3) on an already-verified
@@ -2483,7 +2490,7 @@ function isAffineClipCalc(expression, pct, px, percentBase, calcCtx) {
   return true;
 }
 
-function kernelUst1Length(len, calcCtx, percentBase = 0) {
+function kernelUst1Length(len, calcCtx, percentBase = 0, nonNegative = false) {
   if (!len || typeof len !== 'object' || len.type !== 'length') return null;
   if (len.unit === 'calc') {
     const decomp = decomposeAffinePercentCalc(len.expression, calcCtx);
@@ -2492,12 +2499,23 @@ function kernelUst1Length(len, calcCtx, percentBase = 0) {
     const px = decomp.px;
     if (!Number.isFinite(pct) || !Number.isFinite(px)) return null;
     if (!isAffineClipCalc(len.expression, pct, px, percentBase, calcCtx)) return null;
+    if (nonNegative) {
+      // UST1 only allows negative coefficients/terms on unit linear(8), and
+      // the kernel clamps resolved radii (`circle`/`ellipse`/`round`) to >= 0
+      // per axis base exactly like the JS oracle. Affine expressions with
+      // pct !== 0 encode as `linear` even when pxTerm or pct is negative;
+      // constant-negative `pct === 0 && px < 0` always clamps to radius 0.
+      if (pct !== 0) return f32ClipLength(SIDE_V2_UNIT.linear, pct, px);
+      if (px >= 0) return f32ClipLength(SIDE_V2_UNIT.px, px, 0);
+      return { unit: SIDE_V2_UNIT.px, value: 0, pxTerm: 0 };
+    }
     if (pct !== 0) return f32ClipLength(SIDE_V2_UNIT.linear, pct, px);
     return f32ClipLength(SIDE_V2_UNIT.px, px, 0);
   }
   const unit = CLIP_KERNEL_UNIT_BY_NAME[len.unit];
   if (unit === undefined) return null;
   if (typeof len.value !== 'number' || !Number.isFinite(len.value)) return null;
+  if (nonNegative && len.value < 0) return null;
   return f32ClipLength(unit, len.value, 0);
 }
 
@@ -2537,7 +2555,7 @@ function kernelUst1RadiusAxis(item, calcCtx, percentBase) {
     return { kind: 2, keyword: code, unit: 0, value: 0, pxTerm: 0 };
   }
   if (item.type === 'length') {
-    const len = kernelUst1Length(item, calcCtx, percentBase);
+    const len = kernelUst1Length(item, calcCtx, percentBase, true);
     if (len === null) return null;
     return { kind: 1, keyword: 0, unit: len.unit, value: len.value, pxTerm: len.pxTerm };
   }
@@ -2609,7 +2627,7 @@ function encodeKernelUst1ClipRow(prepared, refBox, calcCtx) {
     if (round !== null && round !== undefined) {
       const horizontal = [];
       for (const item of round.horizontal) {
-        const len = kernelUst1Length(item, calcCtx, refBox.w);
+        const len = kernelUst1Length(item, calcCtx, refBox.w, true);
         if (len === null) return null;
         horizontal.push(len);
       }
@@ -2617,7 +2635,7 @@ function encodeKernelUst1ClipRow(prepared, refBox, calcCtx) {
       if (round.vertical !== null && round.vertical !== undefined) {
         const vertical = [];
         for (const item of round.vertical) {
-          const len = kernelUst1Length(item, calcCtx, refBox.h);
+          const len = kernelUst1Length(item, calcCtx, refBox.h, true);
           if (len === null) return null;
           vertical.push(len);
         }
@@ -2657,91 +2675,233 @@ function encodeKernelUst1ClipRow(prepared, refBox, calcCtx) {
   return null;
 }
 
-// Returns a reason string ONLY for records whose UST1 kernel coverage is
-// provably absent and whose CSS geometry the JS oracle defines (non-affine
-// min()/max()/clamp() calc, ellipse corner-keyword radii, or values outside
-// the kernel's f32 subpixel domain). Invalid records return null (never
-// diverted to JS when a kernel adapter is installed).
-function kernelUncoveredReasonForRecord(clipPath, resolvedCtx, box) {
+const UST1_MAX_CLIP_POINTS = 4096;
+
+function isF32SubpixelDomain(value) {
+  return Number.isFinite(value) && Math.abs(value) < F32_SUBPIXEL_SAFE_LIMIT;
+}
+
+function isKernelUst1LenValid(len, nonNegative) {
+  if (!len || typeof len !== 'object') return false;
+  const { unit, value, pxTerm } = len;
+  if (!Number.isInteger(unit) || unit < 0 || unit > 9) return false;
+  if (!Number.isFinite(value) || !Number.isFinite(pxTerm)) return false;
+  if (unit === 0 && value !== 0) return false;
+  if (unit !== SIDE_V2_UNIT.linear && pxTerm !== 0) return false;
+  if (nonNegative && unit !== SIDE_V2_UNIT.linear && value < 0) return false;
+  return true;
+}
+
+// Pure mirror of UST1 `validateClipShapesRow` plus the kernel's `radius.kind`
+// domain (kernel `radius`/`radiusX`/`radiusY` must be kind 1 length or kind 2
+// keyword, never 0 unset). Guards both the pre-kernel coverage planner and
+// `encodeClipUst1Words` so an encoding limitation is never misreported as a
+// kernel fault and `encodeUst1` RangeErrors never escape on valid CSS.
+function isKernelUst1ClipRowValid(row) {
+  if (!row || typeof row !== 'object') return false;
+  if (!Number.isInteger(row.kind) || row.kind < 1 || row.kind > 6) return false;
+  if (!Number.isInteger(row.fillRule) || row.fillRule < 0 || row.fillRule > 2) return false;
+  if (!safeIsArray(row.points) || row.points.length > UST1_MAX_CLIP_POINTS) return false;
+  if (row.kind === SIDE_V2_CLIP_KIND.polygon) {
+    if (row.points.length < 3) return false;
+  } else if (row.points.length !== 0) {
+    return false;
+  }
+  for (const point of row.points) {
+    if (!point || !isKernelUst1LenValid(point.x, false) || !isKernelUst1LenValid(point.y, false)) return false;
+  }
+  for (const key of ['insetTop', 'insetRight', 'insetBottom', 'insetLeft']) {
+    if (!isKernelUst1LenValid(row[key], false)) return false;
+  }
+  for (const key of ['roundHorizontal', 'roundVertical']) {
+    const list = row[key];
+    if (!safeIsArray(list)) return false;
+    if (list.length !== 0 && list.length !== 4) return false;
+    for (const len of list) {
+      if (!isKernelUst1LenValid(len, true)) return false;
+    }
+  }
+  for (const key of ['radius', 'radiusX', 'radiusY']) {
+    const axis = row[key];
+    if (!axis || !Number.isInteger(axis.kind) || axis.kind < 0 || axis.kind > 2) return false;
+    if (!Number.isInteger(axis.keyword) || axis.keyword < 0 || axis.keyword > 4) return false;
+    if (!isKernelUst1LenValid(axis, true)) return false;
+    if (axis.kind === 0) {
+      if (axis.keyword !== 0 || axis.unit !== 0 || axis.value !== 0 || axis.pxTerm !== 0) return false;
+    } else if (axis.kind === 1) {
+      if (axis.keyword !== 0 || axis.unit === 0) return false;
+    } else if (axis.keyword === 0 || axis.unit !== 0 || axis.value !== 0 || axis.pxTerm !== 0) {
+      return false;
+    }
+  }
+  const needsRadii = row.kind === SIDE_V2_CLIP_KIND.circle || row.kind === SIDE_V2_CLIP_KIND.ellipse;
+  if (row.kind === SIDE_V2_CLIP_KIND.circle && row.radius.kind === 0) return false;
+  if (row.kind === SIDE_V2_CLIP_KIND.ellipse && (row.radiusX.kind === 0 || row.radiusY.kind === 0)) return false;
+  for (const [key, isX] of [['positionX', true], ['positionY', false]]) {
+    const axis = row[key];
+    if (!axis || !Number.isInteger(axis.kind) || axis.kind < 0 || axis.kind > 3) return false;
+    if (!Number.isInteger(axis.keyword) || axis.keyword < 0 || axis.keyword > 5) return false;
+    if (!isKernelUst1LenValid(axis, false)) return false;
+    if (axis.kind === 0) {
+      if (axis.keyword !== 0 || axis.unit !== 0 || axis.value !== 0 || axis.pxTerm !== 0) return false;
+      if (needsRadii) return false;
+    } else if (axis.kind === 1) {
+      if (axis.keyword === 0 || axis.unit !== 0 || axis.value !== 0 || axis.pxTerm !== 0) return false;
+      if (!isX && axis.keyword !== SIDE_V2_POSITION_KEYWORD.top
+        && axis.keyword !== SIDE_V2_POSITION_KEYWORD.bottom
+        && axis.keyword !== SIDE_V2_POSITION_KEYWORD.center) return false;
+      if (isX && axis.keyword !== SIDE_V2_POSITION_KEYWORD.left
+        && axis.keyword !== SIDE_V2_POSITION_KEYWORD.right
+        && axis.keyword !== SIDE_V2_POSITION_KEYWORD.center) return false;
+    } else if (axis.kind === 2) {
+      if (axis.keyword !== 0 || axis.unit === 0) return false;
+    } else {
+      const kw = axis.keyword;
+      const okKw = isX
+        ? (kw === SIDE_V2_POSITION_KEYWORD.left || kw === SIDE_V2_POSITION_KEYWORD.right)
+        : (kw === SIDE_V2_POSITION_KEYWORD.top || kw === SIDE_V2_POSITION_KEYWORD.bottom);
+      if (!okKw || axis.unit === 0) return false;
+    }
+  }
+  if (!isF32SubpixelDomain(row.refBoxX) || !isF32SubpixelDomain(row.refBoxY)
+    || !isF32SubpixelDomain(row.refBoxW) || !isF32SubpixelDomain(row.refBoxH)) return false;
+  if (!(row.refBoxW > 0) || !(row.refBoxH > 0)) return false;
+  return true;
+}
+
+function exceedsF32SubpixelBox(box) {
+  return !isF32SubpixelDomain(box.x) || !isF32SubpixelDomain(box.y)
+    || !isF32SubpixelDomain(box.w) || !isF32SubpixelDomain(box.h);
+}
+
+// Single-source kernel input-domain planner shared by the built-in adapter's
+// `planKernelClip` and `resolveClippedWithKernel`'s pre-kernel coverage probe
+// so a record can never be classified "covered" by the probe while the adapter
+// declines it as unsupported (which would silently return `null` / unclipped).
+//
+// Returns `{ outcome, reason?, clipRow?, refPlan?, fontSize?, rootFontSize?,
+// viewport?, prepared? }`:
+//   outcome 'ready'       - UST1-valid row and kernel f32 context domain
+//   outcome 'unsupported' - valid CSS outside kernel/UST1 domain; JS oracle owns it
+//   outcome 'null'        - invalid/unresolvable record, box or reference box
+//                           (JS oracle also returns `null`)
+function planKernelClipRecord(clipPath, box, ctx, boxSource = null) {
   try {
+    if (!clipPath || typeof clipPath !== 'object' || safeIsArray(clipPath)) {
+      return { outcome: 'null', reason: 'non-object-record' };
+    }
+    const normalizedBox = normalizeBox(box);
+    if (normalizedBox === null) return { outcome: 'null', reason: 'invalid-box' };
+    const context = ctx && typeof ctx === 'object' ? ctx : {};
+    const fontSize = finiteNumber(safeGet(context, 'fontSize').value) ?? 16;
+    const rootFontSize = finiteNumber(safeGet(context, 'rootFontSize').value) ?? 16;
+    const viewportRes = safeGet(context, 'viewport');
+    const viewportObj = viewportRes.ok && viewportRes.value && typeof viewportRes.value === 'object'
+      ? viewportRes.value
+      : {};
+    const viewport = {
+      width: finiteNumber(safeGet(viewportObj, 'width').value) ?? 0,
+      height: finiteNumber(safeGet(viewportObj, 'height').value) ?? 0,
+    };
+    const source = boxSource !== undefined && boxSource !== null ? boxSource : box;
+    const referenceBoxRes = safeGet(context, 'referenceBox');
+    const varsRes = safeGet(context, 'vars');
+    const resolvedCtx = {
+      fontSize,
+      rootFontSize,
+      viewport,
+      referenceBox: referenceBoxRes.ok ? referenceBoxRes.value : undefined,
+      referenceInsets: referenceInsetsFrom(context, source),
+      vars: varsRes.ok ? varsRes.value : undefined,
+    };
     const prepared = prepareSymbolicShape(clipPath, resolvedCtx);
-    if (prepared === null) return null;
-    if (prepared.kind === 'ellipse') {
-      for (const r of [prepared.canonical.radiusX, prepared.canonical.radiusY]) {
-        if (r.type === 'keyword' && CLIP_KERNEL_CORNER_KEYWORDS.has(r.value)) {
-          return 'ellipse-corner-keyword-per-axis';
+    if (prepared === null) return { outcome: 'null', reason: 'symbolic-shape-invalid' };
+    const refPlan = computeReferenceBoxPlan(clipPath, normalizedBox, resolvedCtx, source);
+    if (refPlan === null) return { outcome: 'null', reason: 'reference-box-unresolvable' };
+
+    if (exceedsF32SubpixelBox(normalizedBox)) {
+      return { outcome: 'unsupported', reason: 'box-exceeds-f32-subpixel-domain' };
+    }
+    if (exceedsF32SubpixelBox(refPlan.effective)) {
+      return { outcome: 'unsupported', reason: 'refbox-exceeds-f32-subpixel-domain' };
+    }
+    if (refPlan.border !== null) {
+      for (const side of ['top', 'right', 'bottom', 'left']) {
+        if (!isF32SubpixelDomain(refPlan.border[side])) {
+          return { outcome: 'unsupported', reason: 'refbox-border-inset-out-of-f32-domain' };
         }
       }
     }
-    const normalizedBox = normalizeBox(box) || { x: 0, y: 0, w: 100, h: 100 };
-    const refBox = resolveReferenceBox(clipPath, normalizedBox, resolvedCtx, box);
-    if (refBox === null) return null;
-    const probeRef = refBox;
-    const calcCtx = {
-      parentFontSize: resolvedCtx.fontSize,
-      rootFontSize: resolvedCtx.rootFontSize,
-      viewport: { width: resolvedCtx.viewport.width, height: resolvedCtx.viewport.height },
-    };
-    const row = encodeKernelUst1ClipRow(prepared, probeRef, calcCtx);
-    if (row !== null) return null;
-    // Distinguish genuine non-affine calc expressions from domain/precision
-    // limits that also return JS null on f32 overflow; only non-affine math
-    // functions (min/max/clamp) are a CSS grammar divergence.
-    if (containsNonAffineClipCalc(prepared.canonical)) return 'non-affine-calc';
-    if (Math.abs(probeRef.x) >= F32_SUBPIXEL_SAFE_LIMIT
-      || Math.abs(probeRef.y) >= F32_SUBPIXEL_SAFE_LIMIT
-      || probeRef.w >= F32_SUBPIXEL_SAFE_LIMIT
-      || probeRef.h >= F32_SUBPIXEL_SAFE_LIMIT) {
-      return 'f32-subpixel-domain';
+    if (refPlan.padding !== null) {
+      for (const side of ['top', 'right', 'bottom', 'left']) {
+        if (!isF32SubpixelDomain(refPlan.padding[side])) {
+          return { outcome: 'unsupported', reason: 'refbox-padding-inset-out-of-f32-domain' };
+        }
+      }
     }
+    // Mirror the kernel's f32 staging of the `air_render_set_clip_refbox` row
+    // (`resolve_clip_refbox_words` rejects computed w/h <= 0 as
+    // `clip-shape-invalid`). If f32 rounding collapses an extent that JS still
+    // resolves in f64, let the JS oracle own the record instead of failing closed.
+    const f32BorderBoxW = Math.fround(refPlan.borderBox.w);
+    const f32BorderBoxH = Math.fround(refPlan.borderBox.h);
+    if (refPlan.kind !== CLIP_PATH_KERNEL_REFBOX_KIND.BORDER_BOX) {
+      const b = refPlan.border || { top: 0, right: 0, bottom: 0, left: 0 };
+      const p = refPlan.kind === CLIP_PATH_KERNEL_REFBOX_KIND.CONTENT_BOX && refPlan.padding
+        ? refPlan.padding
+        : { top: 0, right: 0, bottom: 0, left: 0 };
+      const inset = (v) => Math.max(0, Math.fround(v));
+      const kLeft = inset(b.left) + inset(p.left);
+      const kRight = inset(b.right) + inset(p.right);
+      const kTop = inset(b.top) + inset(p.top);
+      const kBottom = inset(b.bottom) + inset(p.bottom);
+      if (!Number.isFinite(f32BorderBoxW - kLeft - kRight) || f32BorderBoxW - kLeft - kRight <= 0
+        || !Number.isFinite(f32BorderBoxH - kTop - kBottom) || f32BorderBoxH - kTop - kBottom <= 0) {
+        return { outcome: 'unsupported', reason: 'refbox-f32-extent-nonpositive' };
+      }
+    } else if (!(f32BorderBoxW > 0) || !(f32BorderBoxH > 0)) {
+      return { outcome: 'unsupported', reason: 'refbox-f32-extent-nonpositive' };
+    }
+    // Kernel non-calc `em`/`ch` resolves with `font_size > 0 ? font_size : 16`
+    // (and `set_context` rejects negative `root_font_size`), whereas JS keeps
+    // `fontSize === 0` and substitutes 16 only for negative font sizes.
+    if (!Number.isFinite(fontSize) || !(fontSize > 0) || !Number.isFinite(Math.fround(fontSize))
+      || !isF32SubpixelDomain(fontSize)) {
+      return { outcome: 'unsupported', reason: 'font-size-out-of-f32-domain' };
+    }
+    if (!Number.isFinite(rootFontSize) || rootFontSize < 0 || !Number.isFinite(Math.fround(rootFontSize))
+      || !isF32SubpixelDomain(rootFontSize)) {
+      return { outcome: 'unsupported', reason: 'root-font-size-out-of-f32-domain' };
+    }
+    if (!Number.isFinite(Math.fround(viewport.width)) || !Number.isFinite(Math.fround(viewport.height))
+      || !isF32SubpixelDomain(viewport.width) || !isF32SubpixelDomain(viewport.height)) {
+      return { outcome: 'unsupported', reason: 'viewport-out-of-f32-domain' };
+    }
+
+    const calcCtx = {
+      parentFontSize: fontSize,
+      rootFontSize,
+      viewport: { width: viewport.width, height: viewport.height },
+    };
+    const clipRow = encodeKernelUst1ClipRow(prepared, refPlan.effective, calcCtx);
+    if (clipRow === null || !isKernelUst1ClipRowValid(clipRow)) {
+      return { outcome: 'unsupported', reason: 'clip-row-unencodable' };
+    }
+    return { outcome: 'ready', clipRow, refPlan, fontSize, rootFontSize, viewport, prepared };
+  } catch {
+    return { outcome: 'null', reason: 'invalid-input' };
+  }
+}
+
+function kernelUncoveredReasonForRecord(clipPath, context, boxSource, normalizedBox) {
+  try {
+    const normBox = normalizedBox || normalizeBox(box) || { x: 0, y: 0, w: 100, h: 100 };
+    const plan = planKernelClipRecord(clipPath, normBox, context || {}, boxSource);
+    if (plan.outcome === 'unsupported') return plan.reason || 'kernel-domain-unsupported';
     return null;
   } catch {
     return null;
   }
-}
-
-function canonicalLengthIsNonAffine(len) {
-  if (!len || typeof len !== 'object' || len.unit !== 'calc') return false;
-  const expression = typeof len.expression === 'string' ? len.expression : '';
-  const calcCtx = { parentFontSize: 16, rootFontSize: 16, viewport: { width: 800, height: 600 } };
-  return decomposeAffinePercentCalc(expression, calcCtx) === null;
-}
-
-function canonicalPositionItemIsNonAffine(item) {
-  if (!item || typeof item !== 'object') return false;
-  if (item.type === 'offset') return canonicalLengthIsNonAffine(item.offset);
-  return canonicalLengthIsNonAffine(item);
-}
-
-function canonicalLengthListIsNonAffine(list) {
-  if (!safeIsArray(list)) return false;
-  return list.some(canonicalLengthIsNonAffine);
-}
-
-function containsNonAffineClipCalc(canonical) {
-  if (!canonical || typeof canonical !== 'object') return false;
-  if (canonical.type === 'polygon') {
-    return canonical.points.some((pt) => canonicalLengthIsNonAffine(pt.x) || canonicalLengthIsNonAffine(pt.y));
-  }
-  if (canonical.type === 'inset') {
-    const sides = [canonical.top, canonical.right, canonical.bottom, canonical.left].some(canonicalLengthIsNonAffine);
-    if (sides) return true;
-    const round = canonical.round;
-    if (!round) return false;
-    return canonicalLengthListIsNonAffine(round.horizontal) || canonicalLengthListIsNonAffine(round.vertical);
-  }
-  if (canonical.type === 'circle') {
-    return canonicalLengthIsNonAffine(canonical.radius)
-      || canonicalPositionItemIsNonAffine(canonical.position.x)
-      || canonicalPositionItemIsNonAffine(canonical.position.y);
-  }
-  if (canonical.type === 'ellipse') {
-    return canonicalLengthIsNonAffine(canonical.radiusX)
-      || canonicalLengthIsNonAffine(canonical.radiusY)
-      || canonicalPositionItemIsNonAffine(canonical.position.x)
-      || canonicalPositionItemIsNonAffine(canonical.position.y);
-  }
-  return false;
 }
 
 // Reconstruct exact JS-geometry coordinates when the kernel returns its
@@ -2904,15 +3064,24 @@ export function createClipPathKernelAdapter(source) {
   const exportsObj = normalized.exports;
   const memory = normalized.memory;
 
-  function kernelRefBoxPlan(clipPath, borderBox, context, boxSource) {
-    return computeReferenceBoxPlan(clipPath, borderBox, context, boxSource || borderBox);
-  }
-
   function encodeClipUst1Words(clipRow) {
+    if (!isKernelUst1ClipRowValid(clipRow)) {
+      throw makeUnsupportedInputError('ust1-clip-row-out-of-domain');
+    }
     const tables = {};
     for (const name of CLIP_KERNEL_UST1_TABLES) tables[name] = [];
     tables.clipShapes = [clipRow];
-    const bytes = encodeUst1({ tables, strings: [] });
+    let bytes;
+    try {
+      bytes = encodeUst1({ tables, strings: [] });
+    } catch (error) {
+      // A schema validation RangeError on our own staged row is an input-domain
+      // representation limit, never a kernel fault (and never touches wasm).
+      if (error instanceof RangeError) {
+        throw makeUnsupportedInputError('ust1-encode-range');
+      }
+      throw error;
+    }
     const wordCount = bytes.length >>> 2;
     const words = new Uint32Array(wordCount);
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -3111,7 +3280,16 @@ export function createClipPathKernelAdapter(source) {
   }
 
   function runKernelClipBuild(clipRow, refPlan, fontSize, rootFontSize, viewport, prepared) {
-    const ust1Words = encodeClipUst1Words(clipRow);
+    let ust1Words;
+    try {
+      ust1Words = encodeClipUst1Words(clipRow);
+    } catch (error) {
+      if (error && typeof error === 'object'
+        && safeGet(error, 'code').value === CLIP_PATH_UNSUPPORTED_INPUT_CODE) {
+        return { kind: 'unsupported', reason: safeGet(error, 'reason').value || 'ust1-encode' };
+      }
+      return { kind: 'fault', reason: 'ust1-encode-failed', cause: error };
+    }
     const nodes = new Uint32Array(2 * 12);
     // Node 0: unpainted root element (display block, transparent background).
     nodes[0] = 0xffffffff;
@@ -3268,89 +3446,20 @@ export function createClipPathKernelAdapter(source) {
     }
   }
 
-  // Pre-build symbolic encoding (never touches wasm exports). Returns
-  // `{ outcome, clipRow, refPlan, fontSize, rootFontSize, viewport }`:
-  //   outcome 'ready'       - encodable record + resolvable reference box
-  //   outcome 'unsupported' - grammar/unit/calc/ellipse-corner-keyword outside
-  //                           the UST1 clip row grammar (JS oracle handles)
-  //   outcome 'null'        - input or reference box unresolvable (JS also null)
+  // Pre-build symbolic encoding (never touches wasm exports). Delegates to
+  // the module-scope `planKernelClipRecord` so preflight and adapter agree.
   function planKernelClip(clipPath, box, ctx) {
-    try {
-      if (!clipPath || typeof clipPath !== 'object' || safeIsArray(clipPath)) {
-        return { outcome: 'null', reason: 'non-object-record' };
-      }
-      const normalizedBox = normalizeBox(box);
-      if (normalizedBox === null) return { outcome: 'null', reason: 'invalid-box' };
-      const context = ctx && typeof ctx === 'object' ? ctx : {};
-      const fontSize = finiteNumber(safeGet(context, 'fontSize').value) ?? 16;
-      const rootFontSize = finiteNumber(safeGet(context, 'rootFontSize').value) ?? 16;
-      if (!(fontSize >= 0) || !Number.isFinite(Math.fround(fontSize))
-        || Math.abs(fontSize) >= F32_SUBPIXEL_SAFE_LIMIT) {
-        return { outcome: 'unsupported', reason: 'font-size-out-of-f32-domain' };
-      }
-      if (!(rootFontSize >= 0) || !Number.isFinite(Math.fround(rootFontSize))
-        || Math.abs(rootFontSize) >= F32_SUBPIXEL_SAFE_LIMIT) {
-        return { outcome: 'unsupported', reason: 'root-font-size-out-of-f32-domain' };
-      }
-      const viewportRes = safeGet(context, 'viewport');
-      const viewportObj = viewportRes.ok && viewportRes.value && typeof viewportRes.value === 'object'
-        ? viewportRes.value
-        : {};
-      const viewport = {
-        width: finiteNumber(safeGet(viewportObj, 'width').value) ?? 0,
-        height: finiteNumber(safeGet(viewportObj, 'height').value) ?? 0,
-      };
-      if (!Number.isFinite(Math.fround(viewport.width)) || !Number.isFinite(Math.fround(viewport.height))
-        || Math.abs(viewport.width) >= F32_SUBPIXEL_SAFE_LIMIT
-        || Math.abs(viewport.height) >= F32_SUBPIXEL_SAFE_LIMIT) {
-        return { outcome: 'unsupported', reason: 'viewport-out-of-f32-domain' };
-      }
-      if (Math.abs(normalizedBox.x) >= F32_SUBPIXEL_SAFE_LIMIT
-        || Math.abs(normalizedBox.y) >= F32_SUBPIXEL_SAFE_LIMIT
-        || normalizedBox.w >= F32_SUBPIXEL_SAFE_LIMIT
-        || normalizedBox.h >= F32_SUBPIXEL_SAFE_LIMIT) {
-        return { outcome: 'unsupported', reason: 'box-exceeds-f32-subpixel-domain' };
-      }
-      const refPlan = kernelRefBoxPlan(clipPath, normalizedBox, context, box);
-      if (refPlan === null) return { outcome: 'null', reason: 'reference-box-unresolvable' };
-      if (Math.abs(refPlan.effective.x) >= F32_SUBPIXEL_SAFE_LIMIT
-        || Math.abs(refPlan.effective.y) >= F32_SUBPIXEL_SAFE_LIMIT
-        || refPlan.effective.w >= F32_SUBPIXEL_SAFE_LIMIT
-        || refPlan.effective.h >= F32_SUBPIXEL_SAFE_LIMIT) {
-        return { outcome: 'unsupported', reason: 'refbox-exceeds-f32-subpixel-domain' };
-      }
-      const referenceBoxRes = safeGet(context, 'referenceBox');
-      const varsRes = safeGet(context, 'vars');
-      const resolvedCtx = {
-        fontSize,
-        rootFontSize,
-        viewport,
-        referenceBox: referenceBoxRes.ok ? referenceBoxRes.value : undefined,
-        referenceInsets: referenceInsetsFrom(context, box),
-        vars: varsRes.ok ? varsRes.value : undefined,
-      };
-      const prepared = prepareSymbolicShape(clipPath, resolvedCtx);
-      if (prepared === null) return { outcome: 'null', reason: 'symbolic-shape-invalid' };
-      const calcCtx = {
-        parentFontSize: fontSize,
-        rootFontSize,
-        viewport: { width: viewport.width, height: viewport.height },
-      };
-      const clipRow = encodeKernelUst1ClipRow(prepared, refPlan.effective, calcCtx);
-      if (clipRow === null) {
-        return { outcome: 'unsupported', reason: 'clip-row-unencodable' };
-      }
-      return { outcome: 'ready', clipRow, refPlan, fontSize, rootFontSize, viewport, prepared, context };
-    } catch (error) {
-      return { outcome: 'null', reason: `hostile-input:${String(error && error.message)}` };
-    }
+    const plan = planKernelClipRecord(clipPath, box, ctx, box);
+    if (plan.outcome === 'ready') plan.context = ctx && typeof ctx === 'object' ? ctx : {};
+    return plan;
   }
 
   // Public direct-adapter resolution:
   //   - returns a valid resolved shape on kernel success (mapping the kernel's
   //     empty-clip sentinel back to the exact degenerate geometry);
   //   - returns null on clean adapter/input misses (`input-rejected` where JS
-  //     also returns null, unresolvable reference box, malformed record);
+  //     also returns null, unresolvable reference box, malformed record) and on
+  //     input-domain-unsupported records when called directly;
   //   - throws a typed kernel fault (`code: 'CLIP_PATH_KERNEL_ERROR'`) on real
   //     kernel/export/protocol/table faults (never silently substitutes JS).
   function runAdapterResolve(clipPath, box, ctx) {
@@ -3362,6 +3471,9 @@ export function createClipPathKernelAdapter(source) {
     const result = runKernelClipBuild(
       plan.clipRow, plan.refPlan, plan.fontSize, plan.rootFontSize, plan.viewport, plan.prepared,
     );
+    if (result.kind === 'unsupported') {
+      throw makeUnsupportedInputError(result.reason);
+    }
     if (result.kind === 'shape') {
       try { plan.context.refBoxUsed = plan.refPlan.effective; } catch { /* probe stays empty */ }
       return result.shape;

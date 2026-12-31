@@ -801,3 +801,410 @@ test('M550 unconfigured (no kernel configured) JS oracle works and never throws'
   assert.equal(attached.clipPath, extras.clipPath);
   assert.equal(attached.other, 7);
 });
+
+// ---------------------------------------------------------------------------
+// 5. Round-1 review regressions (P1-1 negative radii, P1-2 unsupported domain)
+// ---------------------------------------------------------------------------
+
+function configureRealDistV5WithSpies() {
+  const { exportsObj, memory, counts } = createSpyKernelSource();
+  configureClipPathKernel({ exports: exportsObj, memory });
+  return { adapter: getClipPathKernel(), counts };
+}
+
+test('M550 round-1 P1-1: negative and piecewise calc/min/max/clamp radii never throw bogus kernel faults', () => {
+  const box = { x: 10, y: 20, w: 200, h: 100 };
+  const ctx = { fontSize: 16, rootFontSize: 16, viewport: { width: 800, height: 600 } };
+  const cases = [
+    'circle(calc(-2em))',
+    'circle(calc(10% - 10% - 10px))',
+    'ellipse(calc(-2em) 20px)',
+    'inset(0 round calc(10% - 10% - 10px))',
+    'circle(min(10%, -2em))',
+    'inset(0 round min(10%, -2em))',
+    'circle(calc(-1rem))',
+    'inset(0 round calc(-2em))',
+    'inset(0 round max(-10px, -2em))',
+    'ellipse(20px calc(-3em) at 30% 40%)',
+    'circle(clamp(-5px, 2% - 10px, 10% - 1px))',
+    'inset(0 round clamp(-5px, -2em, 10%))',
+    'circle(calc(50% - 500px))',
+    'inset(5px round calc(50% - 500px) / calc(10% - 1px))',
+    'circle(max(-20%, -5%))',
+  ];
+
+  for (const decl of cases) {
+    const record = parseBasicClipPath(decl, ctx);
+    assert.ok(record, `${decl}: parses as valid CSS clip-path`);
+
+    clearClipPathKernel();
+    const jsProbe = { ...ctx };
+    const jsShape = resolveClipPathForBox(record, box, jsProbe);
+    assert.ok(jsShape !== null, `${decl}: unconfigured JS oracle resolves a non-null shape`);
+
+    const { counts } = configureRealDistV5WithSpies();
+    const kProbe = { ...ctx };
+    let kernelShape;
+    assert.doesNotThrow(() => {
+      kernelShape = resolveClipPathForBox(record, box, kProbe);
+    }, `${decl}: kernel-bound resolution must not throw ClipPathKernelError`);
+    assert.ok(kernelShape !== null, `${decl}: kernel-bound result is never silently null`);
+    assertShapeClose(kernelShape, jsShape, `${decl} kernel-bound vs JS`, EPS);
+    assert.deepEqual(kProbe.refBoxUsed, jsProbe.refBoxUsed, `${decl}: refBoxUsed parity`);
+    assert.ok(Number.isInteger(counts.build) && counts.build >= 0);
+
+    clearClipPathKernel();
+    assert.doesNotThrow(() => {
+      const viaString = resolveClipPathString(decl, box, { ...ctx });
+      assertShapeClose(viaString, jsShape, `${decl} resolveClipPathString`);
+      const attached = attachResolvedClipPath({ clipPath: record }, box, { ...ctx });
+      assertShapeClose(attached.resolvedClipPath, jsShape, `${decl} attachResolvedClipPath`);
+    }, `${decl}: string and attach entry points never throw`);
+  }
+});
+
+test('M550 round-1 P1-2: kernel input-domain limits never silently return null (unclipped paint)', () => {
+  const smallBox = { x: 0, y: 0, w: 100, h: 100 };
+  const baseCtx = { fontSize: 16, rootFontSize: 16, viewport: { width: 800, height: 600 } };
+  const cases = [
+    { label: 'circle f32 precision limit', decl: 'circle(262144.01px)', box: smallBox, ctx: baseCtx },
+    { label: 'inset f32 precision limit', decl: 'inset(262144.01px 0 0 0)', box: smallBox, ctx: baseCtx },
+    { label: 'polygon f32 precision limit', decl: 'polygon(0 0, 262144.01px 0, 0 100%)', box: smallBox, ctx: baseCtx },
+    { label: 'inset calc(300000em) pxTerm precision limit', decl: 'inset(calc(300000em))', box: smallBox, ctx: baseCtx },
+    { label: 'round calc(300000em)', decl: 'inset(0 round calc(300000em))', box: smallBox, ctx: baseCtx },
+    { label: 'circle calc(300000em)', decl: 'circle(calc(300000em))', box: smallBox, ctx: baseCtx },
+    { label: 'polygon calc(300000em)', decl: 'polygon(0 0, calc(300000em) 0, 0 100%)', box: smallBox, ctx: baseCtx },
+    {
+      label: 'viewport width at F32_SUBPIXEL_SAFE_LIMIT (4194304)',
+      decl: 'inset(10px)',
+      box: smallBox,
+      ctx: { ...baseCtx, viewport: { width: 4194304, height: 600 } },
+    },
+    {
+      label: 'viewport height above F32_SUBPIXEL_SAFE_LIMIT',
+      decl: 'circle(20%)',
+      box: smallBox,
+      ctx: { ...baseCtx, viewport: { width: 800, height: 5000000 } },
+    },
+    { label: 'negative fontSize context', decl: 'circle(2em)', box: smallBox, ctx: { ...baseCtx, fontSize: -10 } },
+    { label: 'zero fontSize context (kernel substitutes 16 for non-calc em)', decl: 'circle(2em)', box: smallBox, ctx: { ...baseCtx, fontSize: 0 } },
+    { label: 'negative rootFontSize context (kernel set-context status 4)', decl: 'circle(2rem)', box: smallBox, ctx: { ...baseCtx, rootFontSize: -10 } },
+    {
+      label: 'box exceeding f32 subpixel limit',
+      decl: 'circle(20px)',
+      box: { x: 5000000, y: 0, w: 100, h: 100 },
+      ctx: baseCtx,
+    },
+    {
+      label: 'referenceBox exceeding f32 subpixel limit',
+      decl: 'inset(10px)',
+      box: smallBox,
+      ctx: { ...baseCtx, referenceBox: { x: 0, y: 0, w: 5000000, h: 100 } },
+    },
+  ];
+
+  for (const { label, decl, box, ctx } of cases) {
+    const record = parseBasicClipPath(decl, ctx);
+    assert.ok(record, `${label}: parses '${decl}'`);
+
+    clearClipPathKernel();
+    const jsProbe = { ...ctx };
+    const jsShape = resolveClipPathForBox(record, box, jsProbe);
+    assert.ok(jsShape !== null, `${label}: JS oracle resolves a shape (otherwise null is correct)`);
+
+    const { adapter, counts } = configureRealDistV5WithSpies();
+    const buildsBefore = counts.build;
+    const kProbe = { ...ctx };
+    const kernelShape = resolveClipPathForBox(record, box, kProbe);
+    assert.ok(kernelShape !== null, `${label}: kernel-bound must NOT return null (unclipped paint)`);
+    assertShapeClose(kernelShape, jsShape, `${label} kernel-bound vs JS`, EPS);
+
+    if (counts.build === buildsBefore) {
+      assert.deepEqual(kernelShape, jsShape, `${label}: pre-kernel JS oracle result is exact`);
+      assert.deepEqual(kProbe.refBoxUsed, jsProbe.refBoxUsed, `${label}: pre-kernel refBoxUsed parity`);
+    } else {
+      assert.ok(counts.build > buildsBefore, `${label}: kernel build executed`);
+    }
+
+    assert.doesNotThrow(() => adapter.resolveClipPath(record, box, { ...ctx }), `${label}: direct adapter non-throwing`);
+  }
+
+  let unsupportedCalls = 0;
+  configureClipPathKernel({
+    kernelFirst: true,
+    resolveClipPath() {
+      unsupportedCalls += 1;
+      const err = new Error('input outside adapter domain');
+      err.code = 'CLIP_PATH_UNSUPPORTED_INPUT';
+      throw err;
+    },
+  });
+  const viaUnsupportedSignal = resolveClipPathForBox(parseBasicClipPath('circle(20px)'), smallBox, { ...baseCtx });
+  assert.equal(unsupportedCalls, 1);
+  clearClipPathKernel();
+  const oracleCircle = resolveClipPathForBox(parseBasicClipPath('circle(20px)'), smallBox, { ...baseCtx });
+  assertShapeClose(viaUnsupportedSignal, oracleCircle, 'custom adapter unsupported signal delegates to JS');
+});
+
+test('M550 fail-closed invariant: input-domain routing never masks genuine kernel faults on covered shapes', () => {
+  const box = { x: 0, y: 0, w: 100, h: 100 };
+  const ctx = { fontSize: 16, rootFontSize: 16, viewport: { width: 800, height: 600 } };
+  const covered = [
+    parseBasicClipPath('circle(20px at 50% 50%)', ctx),
+    parseBasicClipPath('circle(calc(10% + 5px))', ctx),
+    parseBasicClipPath('ellipse(calc(10% - 20px) 20px)', ctx),
+    parseBasicClipPath('inset(10px round 5px)', ctx),
+  ];
+
+  const faultModes = [
+    {
+      label: 'air_render_build throws',
+      mutate(e) { e.air_render_build = () => { throw new Error('simulated wasm trap'); }; },
+    },
+    {
+      label: 'air_render_build returns OOB/protocol status 1',
+      mutate(e) { e.air_render_build = () => 1; },
+    },
+    {
+      label: 'air_render_build returns protocol status 2',
+      mutate(e) { e.air_render_build = () => 2; },
+    },
+    {
+      label: 'air_render_set_clip_refbox returns status 4',
+      mutate(e) { e.air_render_set_clip_refbox = () => 4; },
+    },
+  ];
+
+  for (const mode of faultModes) {
+    for (const record of covered) {
+      const { exportsObj, memory } = createSpyKernelSource();
+      mode.mutate(exportsObj);
+      configureClipPathKernel({ exports: exportsObj, memory });
+      assert.throws(() => resolveClipPathForBox(record, box, { ...ctx }), isKernelFault, mode.label);
+      assert.throws(() => attachResolvedClipPath({ clipPath: record }, box, { ...ctx }), isKernelFault, `${mode.label} attach`);
+      clearClipPathKernel();
+    }
+  }
+
+  for (const thrown of [
+    new Error('CLIP_PATH_UNSUPPORTED_INPUT lookalike message only'),
+    Object.assign(new Error('boom'), { code: 'CLIP_PATH_KERNEL_ERROR' }),
+    Object.assign(new Error('boom'), { name: 'ClipPathKernelError' }),
+  ]) {
+    let calls = 0;
+    configureClipPathKernel({
+      kernelFirst: true,
+      resolveClipPath() { calls += 1; throw thrown; },
+    });
+    assert.throws(() => resolveClipPathForBox(covered[0], box, { ...ctx }), isKernelFault);
+    assert.equal(calls, 1);
+  }
+  clearClipPathKernel();
+});
+
+test('M550 differential: 2000 deterministic random valid CSS declarations match JS oracle with 0 bogus faults', () => {
+  let state = 0x5eed5501;
+  const rand = () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+  const pick = (arr) => arr[Math.floor(rand() * arr.length)];
+  const units = ['px', '%', 'em', 'rem', 'vw', 'vh', 'ch'];
+
+  const plainLen = (signed) => {
+    const mag = rand() < 0.02
+      ? (262144.01 + rand() * 100).toFixed(4)
+      : rand() < 0.02 ? (300000 + Math.floor(rand() * 100)).toString() : (rand() * 180).toFixed(2);
+    const sign = signed && rand() < 0.4 ? '-' : '';
+    return `${sign}${mag}${pick(units)}`;
+  };
+
+  const calcLen = () => {
+    const pct = (rand() * 140 - 20).toFixed(2);
+    const px = (rand() * 160).toFixed(2);
+    const unit = pick(['px', 'em', 'rem']);
+    const op = rand() < 0.5 ? '+' : '-';
+    return `calc(${pct}% ${op} ${px}${unit})`;
+  };
+
+  const minMaxLen = () => {
+    const a = `${(rand() * 90 - 20).toFixed(2)}%`;
+    const b = `${(rand() * 80 - 30).toFixed(2)}${pick(['px', 'em', 'rem'])}`;
+    const fn = rand() < 0.5 ? 'min' : 'max';
+    return `${fn}(${a}, ${b})`;
+  };
+
+  const clampLen = () => {
+    const lo = `${(-rand() * 20).toFixed(2)}px`;
+    const mid = `${(rand() * 60 - 10).toFixed(2)}%`;
+    const hi = `${(rand() * 80 + 10).toFixed(2)}px`;
+    return `clamp(${lo}, ${mid}, ${hi})`;
+  };
+
+  const anyLen = (signed = false) => {
+    const r = rand();
+    if (r < 0.35) return plainLen(signed);
+    if (r < 0.7) return calcLen();
+    if (r < 0.9) return minMaxLen();
+    return clampLen();
+  };
+
+  const anyRadius = () => {
+    const r = rand();
+    if (r < 0.18) return pick(['closest-side', 'farthest-side', 'closest-corner', 'farthest-corner']);
+    if (r < 0.55) return plainLen(false);
+    return anyLen(false);
+  };
+
+  const anyPos = () => {
+    const r = rand();
+    if (r < 0.2) return pick(['left', 'center', 'right']);
+    if (r < 0.4) return `${pick(['left', 'right'])} ${anyLen(true)}`;
+    if (r < 0.55) return `${pick(['left', 'right'])} ${anyLen(true)} ${pick(['top', 'bottom'])} ${anyLen(true)}`;
+    return `${anyLen(true)} ${anyLen(true)}`;
+  };
+
+  const makeDecl = () => {
+    const kind = rand();
+    if (kind < 0.3) {
+      const radius = rand() < 0.12 ? '' : anyRadius();
+      const pos = rand() < 0.75 ? ` at ${anyPos()}` : '';
+      return `circle(${radius ? `${radius}${pos}` : ''})`;
+    }
+    if (kind < 0.6) {
+      const pos = rand() < 0.75 ? ` at ${anyPos()}` : '';
+      return `ellipse(${anyRadius()} ${anyRadius()}${pos})`;
+    }
+    const count = 1 + Math.floor(rand() * 4);
+    const sides = Array.from({ length: count }, () => anyLen(true)).join(' ');
+    let out = `inset(${sides}`;
+    if (rand() < 0.55) {
+      const hCount = 1 + Math.floor(rand() * 4);
+      const hList = Array.from({ length: hCount }, () => anyRadius()).join(' ');
+      out += ` round ${hList}`;
+      if (rand() < 0.4) {
+        const vList = Array.from({ length: hCount }, () => anyRadius()).join(' ');
+        out += ` / ${vList}`;
+      }
+    }
+    return `${out})`;
+  };
+
+  const viewports = [
+    { width: 800, height: 600 },
+    { width: 1280, height: 720 },
+    { width: 320, height: 480 },
+    { width: 4194304, height: 600 },
+    { width: 1920, height: 4194304 },
+    { width: 375, height: 812 },
+  ];
+
+  let parsedCount = 0;
+  let kernelBuildCount = 0;
+  let preKernelJsCount = 0;
+  let bothNullCount = 0;
+  let nonNullBothCount = 0;
+  let bogusFaults = 0;
+  let mismatches = 0;
+  let maxAbsDiff = 0;
+
+  const closeF32 = (actual, expected) => {
+    if (!Number.isFinite(actual) || !Number.isFinite(expected)) return false;
+    const diff = Math.abs(actual - expected);
+    if (diff > maxAbsDiff) maxAbsDiff = diff;
+    // Kernel geometry travels through f32 clip-table texels: allow f32 ULP
+    // rounding at large magnitudes (1e-6 relative is ~8 f32 ULPs) and 1e-3 px
+    // absolute on ordinary CSS geometry. Pre-kernel JS results are exact.
+    return diff <= Math.max(1e-3, Math.abs(expected) * 1e-6);
+  };
+
+  const shapesMatch = (actual, expected) => {
+    if (actual === null || expected === null) return actual === expected;
+    if (actual.type !== expected.type) return false;
+    if (expected.type === 'circle') {
+      return closeF32(actual.center.x, expected.center.x)
+        && closeF32(actual.center.y, expected.center.y)
+        && closeF32(actual.radius, expected.radius);
+    }
+    if (expected.type === 'ellipse') {
+      return closeF32(actual.center.x, expected.center.x)
+        && closeF32(actual.center.y, expected.center.y)
+        && closeF32(actual.radiusX, expected.radiusX)
+        && closeF32(actual.radiusY, expected.radiusY);
+    }
+    return closeF32(actual.rect.x, expected.rect.x)
+      && closeF32(actual.rect.y, expected.rect.y)
+      && closeF32(actual.rect.w, expected.rect.w)
+      && closeF32(actual.rect.h, expected.rect.h)
+      && ((actual.round === null) === (expected.round === null));
+  };
+
+  const tStart = Date.now();
+  for (let i = 0; i < 2000; i += 1) {
+    const decl = makeDecl();
+    const box = {
+      x: (rand() * 80 - 40).toFixed(2) * 1,
+      y: (rand() * 80 - 40).toFixed(2) * 1,
+      w: (rand() * 420 + 20).toFixed(2) * 1,
+      h: (rand() * 320 + 20).toFixed(2) * 1,
+    };
+    const ctx = {
+      fontSize: (rand() * 32 + 4).toFixed(2) * 1,
+      rootFontSize: (rand() * 32 + 8).toFixed(2) * 1,
+      viewport: pick(viewports),
+    };
+    if (rand() < 0.05) ctx.fontSize = -(rand() * 10 + 1);
+    if (rand() < 0.05) ctx.rootFontSize = -(rand() * 10 + 1);
+
+    const record = parseBasicClipPath(decl, ctx);
+    if (record === null) continue;
+    parsedCount += 1;
+
+    clearClipPathKernel();
+    const jsShape = resolveClipPathForBox(record, box, { ...ctx });
+
+    const { counts } = configureRealDistV5WithSpies();
+    let kShape = null;
+    let caught = null;
+    try {
+      kShape = resolveClipPathForBox(record, box, { ...ctx });
+    } catch (error) {
+      caught = error;
+    }
+
+    if (caught !== null) {
+      if (isKernelFault(caught)) bogusFaults += 1;
+      mismatches += 1;
+      assert.fail(`random case #${i} '${decl}' threw unexpectedly: ${caught && caught.message}`);
+    }
+
+    const built = counts.build > 0;
+    if (built) kernelBuildCount += 1;
+    else preKernelJsCount += 1;
+
+    let ok = true;
+    if (jsShape !== null && kShape === null) ok = false;
+    else if (!shapesMatch(kShape, jsShape)) ok = false;
+    if (!built && jsShape !== null && JSON.stringify(kShape) !== JSON.stringify(jsShape)) ok = false;
+
+    if (!ok) {
+      mismatches += 1;
+      assert.fail(`random case #${i} mismatch for '${decl}': js=${JSON.stringify(jsShape)} kernel=${JSON.stringify(kShape)}`);
+    }
+    if (jsShape === null) bothNullCount += 1;
+    else nonNullBothCount += 1;
+  }
+
+  const elapsedMs = Date.now() - tStart;
+  clearClipPathKernel();
+  assert.ok(parsedCount >= 1400, `expected >=1400 valid parsed random cases, got ${parsedCount}`);
+  assert.equal(bogusFaults, 0, '0 bogus ClipPathKernelError throws on valid CSS');
+  assert.equal(mismatches, 0, '0 geometry/null mismatches against JS oracle');
+  assert.ok(elapsedMs < 10000, `differential runtime ${elapsedMs}ms must stay under 10s`);
+  assert.ok(kernelBuildCount > 0 && preKernelJsCount > 0, 'both kernel and JS-oracle paths were exercised');
+  console.log(
+    `M550 differential summary: parsed=${parsedCount} nonNullBoth=${nonNullBothCount} bothNull=${bothNullCount} `
+    + `kernelBuilt=${kernelBuildCount} preKernelJs=${preKernelJsCount} mismatches=${mismatches} `
+    + `bogusFaults=${bogusFaults} maxAbsDiff=${maxAbsDiff.toExponential(3)} elapsedMs=${elapsedMs}`,
+  );
+});
