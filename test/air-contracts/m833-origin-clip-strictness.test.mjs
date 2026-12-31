@@ -34,28 +34,28 @@ import {
 } from '../../src/air-contracts/side-records.mjs';
 import { attachResolvedClipPath, resolveClipPathForBox } from '../../src/air-assembly/clip-path.mjs';
 import { parseTransformOrigin } from '../../src/air-style/transform-origin.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { multiplyMatrices as leafMultiplyMatrices } from '../../src/air-contracts/transform-parse.mjs';
-import {
-  multiplyMatrices as resolverMultiplyMatrices,
-  parseTransformOrigin as resolverParseTransformOrigin,
-} from '../../src/air-style/resolver.mjs';
 import { parseClipPath } from '../../src/air-style/values.mjs';
 import { normalizeBoxExtras, normalizeTransformOriginRecord } from '../../src/air-runtime/render-plan-style.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
 
-function resolverOrigin(css) {
+function kernelOrigin(css) {
   const node = el('div', { className: 'x' });
-  const resolver = new StyleResolver();
-  resolver.setRules([{ selector: '.x', declarations: { 'transform-origin': css } }]);
-  resolver.resolveTree(doc([node]), { viewport: VP });
-  const raw = resolver.getBoxExtras(node);
-  return raw ? raw.transformOrigin : undefined;
+  const h = createKernelTestHarness([{ selector: '.x', declarations: { 'transform-origin': css } }]);
+  try {
+    const res = h.resolveTree(doc([node]), { viewport: VP });
+    if (res.nodeErrors.length > 0) return undefined;
+    const box = h.getComputedBox(node);
+    return box ? box.transformOrigin : undefined;
+  } finally {
+    h.dispose();
+  }
 }
 
-test('M833 resolver parseTransformOrigin outputs strict-validate (folded keywords + verbatim lengths)', () => {
+test('M833 parseTransformOrigin leaf outputs strict-validate (folded keywords + verbatim lengths)', () => {
   const inputs = [
     'left top', '50% 50%', '10px 20px', 'center', '10px', 'top', 'bottom',
     '0 0', '-10px -5px', '.5em 1.5rem', '10vh 10vw', '10PX 20px',
@@ -69,22 +69,52 @@ test('M833 resolver parseTransformOrigin outputs strict-validate (folded keyword
   for (const css of inputs) {
     const parsed = parseTransformOrigin(css);
     assert.ok(parsed, `producer must parse ${css}`);
-    const viaResolver = resolverOrigin(css);
-    assert.deepEqual(viaResolver, parsed, `${css} resolver extras carry the parsed token form`);
     const record = { transformOrigin: parsed };
     assert.deepEqual(validateBoxExtrasRecord(record, { strict: true }), { ok: true, errors: [] }, `${css} -> ${JSON.stringify(parsed)}`);
-    assert.equal(validateBoxExtrasRecord({ transformOrigin: viaResolver }, { strict: true }).ok, true, css);
-      // normalized channel keeps these shapes too (normalizeBoxExtras routes
+    // normalized channel keeps these shapes too (normalizeBoxExtras routes
     // the token form through normalizeTransformOriginRecord)
     assert.equal(validateBoxExtrasRecord(normalizeBoxExtras({ transformOrigin: parsed }), { strict: true }).ok, true, `normalized ${css}`);
   }
-  // Parity limit (F2): the resolver also keeps unitless calc results as
-  // length tokens (checkMathExpressionValid has no kind gate), but they are
-  // invalid CSS length-percentages and the consumer falls back to the
-  // default origin for them, so the contract rejects them on purpose.
+  // Kernel computed transform-origin: CSS-spec folded keywords and resolved
+  // lengths (f32 folding of calc/clamp/min to px or linear; keywords fold to
+  // 0%/50%/100%). CSS literals here, never a JS resolver oracle.
+  const kernelCases = [
+    ['left top', { x: '0%', y: '0%', z: null }],
+    ['50% 50%', { x: '50%', y: '50%', z: null }],
+    ['10px 20px', { x: '10px', y: '20px', z: null }],
+    ['center', { x: '50%', y: '50%', z: null }],
+    ['10px', { x: '10px', y: '50%', z: null }],
+    ['top', { x: '50%', y: '0%', z: null }],
+    ['bottom', { x: '50%', y: '100%', z: null }],
+    ['0 0', { x: '0px', y: '0px', z: null }],
+    ['-10px -5px', { x: '-10px', y: '-5px', z: null }],
+    ['.5em 1.5rem', { x: '0.5em', y: '1.5rem', z: null }],
+    ['10vh 10vw', { x: '10vh', y: '10vw', z: null }],
+    ['10PX 20px', { x: '10px', y: '20px', z: null }],
+    ['center top', { x: '50%', y: '0%', z: null }],
+    ['top center', { x: '50%', y: '0%', z: null }],
+    ['left center', { x: '0%', y: '50%', z: null }],
+    ['center left', { x: '0%', y: '50%', z: null }],
+    ['right center', { x: '100%', y: '50%', z: null }],
+    ['bottom center', { x: '50%', y: '100%', z: null }],
+    ['center 10px', { x: '50%', y: '10px', z: null }],
+    ['10px center', { x: '10px', y: '50%', z: null }],
+    ['10px 20px 30px', { x: '10px', y: '20px', z: '30px' }],
+    ['left top 5px', { x: '0%', y: '0%', z: '5px' }],
+    ['10px 20px calc(1px + 2px)', { x: '10px', y: '20px', z: '3px' }],
+  ];
+  for (const [css, expected] of kernelCases) {
+    const viaKernel = kernelOrigin(css);
+    assert.deepEqual(viaKernel, expected, `${css} kernel computed origin`);
+    assert.equal(validateBoxExtrasRecord({ transformOrigin: viaKernel }, { strict: true }).ok, true, css);
+  }
+  // Parity limit (F2): the leaf parser also keeps unitless calc results as
+  // length tokens, but they are invalid CSS length-percentages and the
+  // consumer falls back to the default origin for them, so the contract
+  // rejects them on purpose.
   for (const css of ['calc(100) 50%', 'clamp(1,2,3) 50%', 'calc(1 + 2) 50%', '10px 20px calc(100)']) {
     const parsed = parseTransformOrigin(css);
-    assert.ok(parsed, `resolver keeps unitless calc token: ${css}`);
+    assert.ok(parsed, `leaf keeps unitless calc token: ${css}`);
     assert.equal(validateBoxExtrasRecord({ transformOrigin: parsed }, { strict: true }).ok, false, `${css} -> ${JSON.stringify(parsed)} must fail`);
     assert.equal(validateBoxExtrasRecord({ transformOrigin: parsed }).ok, false, `${css} must fail in non-strict mode too`);
   }
@@ -256,9 +286,8 @@ test('M833 over-inset resolved rects (negative w/h) stay legal; finite-number ru
   assert.equal(validateResolvedClipPathRecord({ type: 'inset', rect: { x: 0, y: 0, h: 10 }, round: null }).ok, false);
 });
 
-test('M133 leaves are single canonical exports re-exported by resolver; multiplyMatrices math is exact', () => {
-  assert.equal(resolverParseTransformOrigin, parseTransformOrigin, 'resolver re-exports the transform-origin leaf function');
-  assert.equal(resolverMultiplyMatrices, leafMultiplyMatrices, 'resolver re-exports the transform-parse leaf multiplyMatrices');
+test('M133 leaves are single canonical exports; multiplyMatrices math is exact', () => {
+  assert.equal(typeof parseTransformOrigin, 'function');
   assert.equal(typeof leafMultiplyMatrices, 'function');
 
   // Affine composition: m1 applied after m2. rotate(90deg) * translate(10, 20):
