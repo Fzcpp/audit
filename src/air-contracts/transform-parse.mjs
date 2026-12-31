@@ -29,7 +29,7 @@
  *   the box width/height by `computeCssTransformMatrix` or the wrappers.
  */
 
-import { AUX_NONE, STYLE_STRIDE_U32, STYLE_U32, readStyleU32 } from './style-contract.mjs';
+import { AUX_NONE } from './style-contract.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS, STYLE_V2_SIDE_REF,
 } from './style-record-v2.mjs';
@@ -960,15 +960,20 @@ export function resolveCssTransformPercentMatrix(record, boxWidth, boxHeight) {
 
 // ---- matrix normalization ----
 
-function isStyleRecordLike(style) {
+// A typed style row that is not a 128-word StyleRecord v2 row (a retired
+// 80-word v1 record, or a short typed view) carries no transform side-table
+// ref: v1 slot reads are retired (S6-5d) and must never run against these
+// rows. Only direct `.transform` / `.transformRef` fields remain readable.
+function isRetiredStyleRecordShape(style) {
   try {
     if (typeof ArrayBuffer !== 'undefined') {
       if (style instanceof ArrayBuffer) return true;
       if (ArrayBuffer.isView(style)) {
-        return typeof style.length === 'number' && style.length >= STYLE_STRIDE_U32;
+        return typeof style.length === 'number' && style.length < STYLE_RECORD_V2_STRIDE_WORDS;
       }
     }
-    return !!(style.f32 && style.u32 && typeof style.u32.length === 'number' && style.u32.length >= STYLE_STRIDE_U32);
+    return !!(style.f32 && style.u32 && typeof style.u32.length === 'number'
+      && style.u32.length < STYLE_RECORD_V2_STRIDE_WORDS);
   } catch {
     return false;
   }
@@ -1530,11 +1535,13 @@ function readStyleTransformValue(value, sideTables, options) {
 }
 
 /**
- * Read a node style's transform: StyleRecord `TRANSFORM_REF` (via side tables) with
- * direct `.transform` / `.transformRef` fallback, or plain style object
+ * Read a node style's transform: StyleRecord v2 row side-ref word
+ * `STYLE_V2_SIDE_REF.transformTableId` (via v2 side tables) with direct
+ * `.transform` / `.transformRef` fallback, or plain style object
  * `.transform` (matrix array/object/record/CSS string/numeric handle) and
- * `.transformRef`. Returns `{ matrix, origin }` (origin raw style value, may be
- * undefined) or null. Never throws.
+ * `.transformRef`. Retired 80-word v1 records never have their v1
+ * `TRANSFORM_REF` slot read (S6-5d). Returns `{ matrix, origin }` (origin raw
+ * style value, may be undefined) or null. Never throws.
  *
  * @param {any} style
  * @param {any} [sideTables]
@@ -1563,13 +1570,12 @@ export function readCssStyleTransform(style, sideTables, options = {}) {
       if (!matrix) return null;
       return { matrix, origin: readCssTransformOriginField(style) };
     }
-    if (isStyleRecordLike(style)) {
-      const ref = readStyleU32(style, STYLE_U32.TRANSFORM_REF);
+    if (isRetiredStyleRecordShape(style)) {
+      // Retired 80-word v1 records (S6-5d) carry no v2 transform side-table ref
+      // and their v1 TRANSFORM_REF slot is never read. Only explicit fields on
+      // the object itself remain readable; otherwise there is no transform.
       let matrix = null;
-      if (typeof ref === 'number' && ref !== AUX_NONE) {
-        matrix = resolveCssTransformRef(sideTables, ref, opts);
-      }
-      if (!matrix && style.transform !== undefined && style.transform !== null) {
+      if (style.transform !== undefined && style.transform !== null) {
         matrix = readStyleTransformValue(style.transform, sideTables, opts);
       }
       if (!matrix && style.transformRef !== undefined && style.transformRef !== null) {
