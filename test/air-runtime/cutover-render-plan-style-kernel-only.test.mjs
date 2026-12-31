@@ -236,24 +236,48 @@ test('M564 source hygiene: exports keys unchanged, 4 JS parser imports removed, 
   const valuesImportIdx = source.indexOf("from '../air-style/values.mjs'");
   assert.ok(valuesImportIdx > 0, 'values.mjs import statement present');
   const valuesImport = source.slice(source.lastIndexOf('import', valuesImportIdx), valuesImportIdx);
-  for (const removed of ['parseColor', 'parseFontStyle', 'parseLength', 'parseShadowList']) {
+  for (const removed of [
+    'parseColor',
+    'parseFontStyle',
+    'parseLength',
+    'parseShadowList',
+    'OVERFLOW_WRAP_KEYWORDS',
+    'WHITE_SPACE_KEYWORDS',
+    'WORD_BREAK_KEYWORDS',
+  ]) {
     assert.equal(
       new RegExp(`\\b${removed}\\b`).test(valuesImport),
       false,
       `${removed} removed from values.mjs import`,
     );
   }
-  for (const kept of [
+
+  const styleContractImportIdx = source.indexOf("from '../air-contracts/style-contract.mjs'");
+  assert.ok(styleContractImportIdx > 0, 'style-contract.mjs import statement present');
+  const styleContractImport = source.slice(
+    source.lastIndexOf('import', styleContractImportIdx),
+    styleContractImportIdx,
+  );
+  for (const keyword of [
     'OVERFLOW_WRAP_KEYWORDS',
     'WHITE_SPACE_KEYWORDS',
     'WORD_BREAK_KEYWORDS',
-    'resolveLength',
-    'splitTopLevel',
-    'splitValueTokens',
   ]) {
-    assert.ok(new RegExp(`\\b${kept}\\b`).test(valuesImport), `${kept} still imported`);
+    assert.ok(new RegExp(`\\b${keyword}\\b`).test(styleContractImport), `${keyword} imported from style-contract.mjs`);
+    assert.ok(source.split(new RegExp(`\\b${keyword}\\b`)).length > 2, `${keyword} has live call sites`);
+  }
+  for (const kept of ['resolveLength', 'splitTopLevel', 'splitValueTokens']) {
+    assert.ok(new RegExp(`\\b${kept}\\b`).test(valuesImport), `${kept} still imported from values.mjs`);
     assert.ok(source.split(new RegExp(`\\b${kept}\\b`)).length > 2, `${kept} has live call sites`);
   }
+
+  const valuesClause = valuesImport.replace(/^import\s*\{/, '').replace(/\}\s*$/, '');
+  const valuesNames = valuesClause
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .sort();
+  assert.deepEqual(valuesNames, ['resolveLength', 'splitTopLevel', 'splitValueTokens']);
 });
 
 test('M564 color parser routes to kernel: decoration, selection and normalizeStyle match direct adapter results (incl. color-mix)', () => {

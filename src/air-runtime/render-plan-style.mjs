@@ -9,10 +9,13 @@ import {
   BORDER_STYLE,
   DISPLAY,
   OVERFLOW,
+  OVERFLOW_WRAP_KEYWORDS,
   TEXT_ALIGN,
   TEXT_TRANSFORM,
   VISIBILITY,
   WHITE_SPACE,
+  WHITE_SPACE_KEYWORDS,
+  WORD_BREAK_KEYWORDS,
 } from '../air-contracts/style-contract.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS,
@@ -20,9 +23,6 @@ import {
 import { SIDE_TABLE_REF_WORD } from '../air-contracts/style-side-tables-core.mjs';
 
 import {
-  OVERFLOW_WRAP_KEYWORDS,
-  WHITE_SPACE_KEYWORDS,
-  WORD_BREAK_KEYWORDS,
   resolveLength,
   splitTopLevel,
   splitValueTokens,
