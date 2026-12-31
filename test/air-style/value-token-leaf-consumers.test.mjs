@@ -236,37 +236,49 @@ test('TOKLEAF (b): real CSS splitting respects calc()/var() nesting, quoted comm
   }
 });
 
-test('TOKLEAF (c): all 6 consumers import the splitters from value-tokenize.mjs only, keeping non-leaf values.mjs imports', () => {
+test('TOKLEAF (c): all 6 consumers import the splitters from value-tokenize.mjs only and zero values.mjs imports', () => {
   const expected = Object.freeze({
     'src/air-assembly/background-geometry.mjs': Object.freeze({
       tokenizeSpec: '../air-style/value-tokenize.mjs',
       tokenizeNames: ['splitTopLevel', 'splitValueTokens'],
-      valuesNames: ['parseBackgroundImageLayers', 'parseBackgroundPosition', 'parseBackgroundSize', 'parseLength', 'resolveLength', 'resolveVars'],
+      valuesNames: null,
+      adapterSpec: '../air-style/value-core-adapter.mjs',
+      adapterNames: ['VALUE_CORE_ADAPTER_ERROR', 'ValueCoreAdapterError', 'resolveValueCoreAdapter'],
     }),
     'src/air-assembly/clip-path.mjs': Object.freeze({
       tokenizeSpec: '../air-style/value-tokenize.mjs',
       tokenizeNames: ['splitValueTokens'],
-      valuesNames: ['decomposeAffinePercentCalc', 'evaluateCalc', 'parseClipPath', 'resolveClipPath', 'resolveVars'],
+      valuesNames: null,
+      adapterSpec: '../air-style/value-core-adapter.mjs',
+      adapterNames: ['VALUE_CORE_ADAPTER_ERROR', 'ValueCoreAdapterError', 'resolveValueCoreAdapter'],
     }),
     'src/air-assembly/image-resources.mjs': Object.freeze({
       tokenizeSpec: '../air-style/value-tokenize.mjs',
       tokenizeNames: ['splitValueTokens'],
-      valuesNames: ['resolveLength'],
+      valuesNames: null,
+      adapterSpec: '../air-style/value-core-adapter.mjs',
+      adapterNames: ['VALUE_CORE_ADAPTER_ERROR', 'ValueCoreAdapterError', 'resolveValueCoreAdapter'],
     }),
     'src/air-runtime/render-plan-style.mjs': Object.freeze({
       tokenizeSpec: '../air-style/value-tokenize.mjs',
       tokenizeNames: ['splitTopLevel', 'splitValueTokens'],
-      valuesNames: ['resolveLength'],
+      valuesNames: null,
+      adapterSpec: '../air-style/value-core-adapter.mjs',
+      adapterNames: ['VALUE_CORE_ADAPTER_ERROR', 'ValueCoreAdapterError', 'resolveValueCoreAdapter'],
     }),
     'src/air-style/table-style.mjs': Object.freeze({
       tokenizeSpec: './value-tokenize.mjs',
       tokenizeNames: ['splitValueTokens'],
-      valuesNames: ['evaluateCalc', 'parseLength'],
+      valuesNames: null,
+      adapterSpec: './value-core-adapter.mjs',
+      adapterNames: ['VALUE_CORE_ADAPTER_ERROR', 'ValueCoreAdapterError', 'resolveValueCoreAdapter'],
     }),
     'src/air-runtime/render-plan-anim-records.mjs': Object.freeze({
       tokenizeSpec: '../air-style/value-tokenize.mjs',
       tokenizeNames: ['splitTopLevel', 'splitValueTokens'],
-      valuesNames: ['evaluateTimingFunction', 'expandShorthand', 'resolveLength', 'sampleAnimationProgress'],
+      valuesNames: null,
+      adapterSpec: '../air-style/value-core-adapter.mjs',
+      adapterNames: ['VALUE_CORE_ADAPTER_ERROR', 'ValueCoreAdapterError', 'resolveValueCoreAdapter'],
     }),
   });
 
@@ -277,12 +289,19 @@ test('TOKLEAF (c): all 6 consumers import the splitters from value-tokenize.mjs 
     assert.deepEqual([...tokenizeImports[0].names].sort(), [...spec.tokenizeNames].sort(), rel + ' value-tokenize import names');
 
     const valuesImports = imports.filter((s) => s.from.endsWith('values.mjs'));
-    assert.equal(valuesImports.length, 1, rel + ' keeps a single values.mjs import statement');
-    assert.deepEqual([...valuesImports[0].names].sort(), [...spec.valuesNames].sort(), rel + ' values.mjs import names');
-    for (const moved of ['splitValueTokens', 'splitTopLevel']) {
-      assert.equal(valuesImports[0].names.includes(moved), false, rel + ' no longer imports ' + moved + ' from values.mjs');
+    if (spec.valuesNames === null) {
+      assert.equal(valuesImports.length, 0, rel + ' is cut over and keeps zero values.mjs imports');
+      const adapterImports = imports.filter((s) => s.from === spec.adapterSpec);
+      assert.equal(adapterImports.length, 1, rel + ' has exactly one value-core-adapter.mjs import');
+      assert.deepEqual([...adapterImports[0].names].sort(), [...spec.adapterNames].sort(), rel + ' value-core-adapter import names');
+    } else {
+      assert.equal(valuesImports.length, 1, rel + ' keeps a single values.mjs import statement');
+      assert.deepEqual([...valuesImports[0].names].sort(), [...spec.valuesNames].sort(), rel + ' values.mjs import names');
+      for (const moved of ['splitValueTokens', 'splitTopLevel']) {
+        assert.equal(valuesImports[0].names.includes(moved), false, rel + ' no longer imports ' + moved + ' from values.mjs');
+      }
+      assert.equal(read(rel).includes('values.mjs') && /from\s+['"][^'"]*values\.mjs['"]\s*;?/.test(read(rel)), true, rel + ' still imports values.mjs for non-leaf symbols');
     }
-    assert.equal(read(rel).includes('values.mjs') && /from\s+['"][^'"]*values\.mjs['"]\s*;?/.test(read(rel)), true, rel + ' still imports values.mjs for non-leaf symbols');
   }
 });
 

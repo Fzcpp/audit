@@ -16,8 +16,16 @@
  *     presence/ref mismatch, gradient ref range, unsupported schema rev.
  */
 
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 import {
   STYLE_RECORD_V2_SCHEMA_REV,
@@ -57,6 +65,25 @@ import { SIDE_TABLE_KIND } from '../../src/air-contracts/style-side-tables-core.
 import { doc, el } from './helpers.mjs';
 
 const VP = Object.freeze({ width: 1000, height: 800 });
+
+// M160 VALCUT VC1: value parsing evaluates through the bound value core
+// adapter (no JS fallback). Bind the real unified core wasm for these tests
+// and restore the previous provider afterwards.
+const wasmModule = new WebAssembly.Module(
+  new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+);
+const wasmInstance = new WebAssembly.Instance(wasmModule, {});
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: wasmInstance.exports,
+  memory: wasmInstance.exports.memory,
+});
+const initialValueCoreProvider = getValueCoreAdapterProvider();
+before(() => {
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
+after(() => {
+  setValueCoreAdapterProvider(initialValueCoreProvider);
+});
 
 function baseComputedBag() {
   return createComputedFieldBag();
