@@ -1,6 +1,6 @@
 // Phase F (R-4b): offline baker keyframes collection, sync site bake, and
 // keyframes sidecar parity against runtime text compilation.
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -28,7 +28,17 @@ const coreExports = new WebAssembly.Instance(
   {},
 ).exports;
 const valueCoreAdapter = createValueCoreAdapter({ exports: coreExports, memory: coreExports.memory });
-const INITIAL_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+const VALUE_CORE_PROVIDER = () => valueCoreAdapter;
+let priorValueCoreProvider = null;
+
+before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(VALUE_CORE_PROVIDER);
+});
+
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
+});
 
 function withValueCoreProvider(provider, fn) {
   const previous = getValueCoreAdapterProvider();
@@ -39,10 +49,6 @@ function withValueCoreProvider(provider, fn) {
     setValueCoreAdapterProvider(previous);
   }
 }
-
-test.afterEach(() => {
-  setValueCoreAdapterProvider(INITIAL_VALUE_CORE_PROVIDER);
-});
 
 const KEYFRAMES_CSS = [
   '@keyframes fade { from { opacity: 0; } to { opacity: 1; } }',
@@ -80,7 +86,7 @@ test('Phase F R-4b: bake result collects @keyframes in source order and matches 
     assert.ok(textSampled && sidecarSampled);
     assert.ok(Math.abs(textSampled.opacity - sidecarSampled.opacity) <= 1e-6, `opacity parity at ${timeMs}`);
   }
-  assert.equal(getValueCoreAdapterProvider(), INITIAL_VALUE_CORE_PROVIDER, 'value core provider restored after sampling');
+  assert.equal(getValueCoreAdapterProvider(), VALUE_CORE_PROVIDER, 'value core provider restored after sampling');
 });
 
 test('Phase F R-4b: keyframes with malformed/empty frames are excluded by the baker keyframes filter', () => {
