@@ -92,7 +92,7 @@ const CORE_V5_MANIFEST = path.join(path.dirname(CORE_V5_DIST), 'wasm-core-pack.m
 const CHECK_CORE_CLI = path.join(AUDIT_DIR, 'tools', 'air-core-gate', 'check-core.mjs');
 const BUILD_WASM_CLI = path.join(AUDIT_DIR, 'crates', 'audit-core', 'scripts', 'build-wasm.mjs');
 const VERIFY_WASM_CLI = path.join(AUDIT_DIR, 'crates', 'audit-core', 'scripts', 'verify-wasm.mjs');
-const PINNED_DIST_V5_WASM_SHA256 = 'f584076556eccbb12d5498cf69c4c8cb9d43c207049c0219374ecadb1cc01c4b';
+const PINNED_DIST_V5_WASM_SHA256 = '251be4a7ad17d5dd899bdcdf1872d1aeca33884ea5ba3cc217539a7300241d09';
 
 const PINNED_ABI_VERSION_V5 = 5;
 const PINNED_CAPABILITIES_V5 = 0x7ffffffe;
@@ -471,7 +471,7 @@ test('M555 core ABI v5 dist pin: retired ABI 1-4 profiles and artifact dirs fail
   assert.equal(reducedAsV5.exports.missing.length, 95);
   assert.throws(
     () => verifyCoreWasm(reducedWasm, { abi: 5 }),
-    /function export mismatch: expected 297, got 193/,
+    /function export mismatch: expected 297, got 202/,
   );
 
   const verified = verifyCoreWasm(v5Bytes, { abi: 5 });

@@ -322,7 +322,7 @@ fn abi_md_mentions_only_known_export_identifiers() {
             if token.starts_with(prefix) && token.len() > prefix.len() {
                 assert!(
                     known.contains(token) || documented_non_core.contains(token),
-                    "ABI.md mentions export-like identifier `{token}` outside the 288-function v1+v2+v3+v4+v5 contract"
+                    "ABI.md mentions export-like identifier `{token}` outside the 297-function v1+v2+v3+v4+v5 contract"
                 );
                 break;
             }

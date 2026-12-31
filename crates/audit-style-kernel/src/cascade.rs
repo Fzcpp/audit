@@ -2234,8 +2234,25 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             }
         }
     }
+    #[cfg(feature = "computed-extras")]
+    for p in EXTRA_INHERITED_PROPS {
+        if effective.contains_key(*p) || initial_set.contains(*p) {
+            continue;
+        }
+        if let Some(pi) = parent_inherited {
+            if let Some(v) = pi.get(*p) {
+                effective.insert((*p).to_string(), v.clone());
+            }
+        }
+    }
     let mut inherited_effective: BTreeMap<String, String> = BTreeMap::new();
     for p in INHERITED_PROPS {
+        if let Some(v) = effective.get(*p) {
+            inherited_effective.insert((*p).to_string(), v.clone());
+        }
+    }
+    #[cfg(feature = "computed-extras")]
+    for p in EXTRA_INHERITED_PROPS {
         if let Some(v) = effective.get(*p) {
             inherited_effective.insert((*p).to_string(), v.clone());
         }

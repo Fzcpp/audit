@@ -46,13 +46,73 @@ import {
   CORE_HANDOFF_SUPPORTED_ABI_VERSIONS,
   loadCoreHandoff,
 } from '../../src/air-kernel-core/handoff-segments.mjs';
+import { AUDIT_CORE_V5_ADDITIVE_EXPORTS } from '../../src/platform/wx/wx-wasm-loader.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const DIST_V4 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm');
 const DIST_V5 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 
-const V4_BYTES = fs.readFileSync(DIST_V4);
 const V5_BYTES = fs.readFileSync(DIST_V5);
+
+// M555: dist-v4 is deleted from the tree. Retired ABI 4 core behavior is
+// proven with an in-memory reduced copy of dist-v5 whose export section drops
+// the 95 additive v5 slice names (205 remaining = 191 v4 base + 2 core ABI +
+// memory + __data_end + __heap_base), so core-loader reports the 95 missing
+// ABI 5 function exports.
+function readLeb(bytes, offset) {
+  let value = 0;
+  let shift = 0;
+  let pos = offset;
+  for (;;) {
+    const b = bytes[pos++];
+    value |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return { value: value >>> 0, next: pos };
+    shift += 7;
+  }
+}
+
+function encodeLeb(value) {
+  const out = [];
+  let v = value >>> 0;
+  for (;;) {
+    let b = v & 0x7f;
+    v >>>= 7;
+    if (v !== 0) b |= 0x80;
+    out.push(b);
+    if (v === 0) return out;
+  }
+}
+
+function makeReducedCoreBytes() {
+  const drop = new Set(AUDIT_CORE_V5_ADDITIVE_EXPORTS);
+  const sections = [];
+  let offset = 8;
+  while (offset < V5_BYTES.length) {
+    const id = V5_BYTES[offset++];
+    const sizeInfo = readLeb(V5_BYTES, offset);
+    offset = sizeInfo.next;
+    let payload = V5_BYTES.slice(offset, offset + sizeInfo.value);
+    offset += sizeInfo.value;
+    if (id === 7) {
+      const countInfo = readLeb(payload, 0);
+      let p = countInfo.next;
+      const kept = [];
+      for (let i = 0; i < countInfo.value; i += 1) {
+        const start = p;
+        const lenInfo = readLeb(payload, p);
+        p = lenInfo.next + lenInfo.value;
+        const name = Buffer.from(payload.buffer, payload.byteOffset + lenInfo.next, lenInfo.value).toString('utf8');
+        const kind = payload[p++];
+        p = readLeb(payload, p).next;
+        if (!drop.has(name)) kept.push(payload.slice(start, p));
+      }
+      payload = Buffer.concat([Buffer.from(encodeLeb(kept.length)), ...kept]);
+    }
+    sections.push(Buffer.concat([Buffer.from([id, ...encodeLeb(payload.length)]), payload]));
+  }
+  return Buffer.concat([Buffer.from(V5_BYTES.slice(0, 8)), ...sections]);
+}
+
+const V4_BYTES = makeReducedCoreBytes();
 
 const V5_ADDITIVE_NAMES = Object.freeze([
   'air_layout_text_abi_version',

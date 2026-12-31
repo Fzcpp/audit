@@ -778,40 +778,48 @@ before cargo or any filesystem write.
   `selector-query`, refreshed by M518 to aggregate render `abi-v13` and style
   `values-parse` + `inline-parse`, refreshed by M531 to link style
   `clip-geometry-box`, refreshed by M545 to link style `values-parse-ext` +
-  `inline-parse-ext` and drop the `clip-parse-box-probe` test probe):
-  **2810471 B**, sha256
-  `f584076556eccbb12d5498cf69c4c8cb9d43c207049c0219374ecadb1cc01c4b`, 0
+  `inline-parse-ext` and drop the `clip-parse-box-probe` test probe, refreshed
+  by M591 to link style `computed-extras` SCX1/SCR1 carriers and layout
+  `math-expr-v1`):
+  **2853733 B**, sha256
+  `251be4a7ad17d5dd899bdcdf1872d1aeca33884ea5ba3cc217539a7300241d09`, 0
   imports, 1 memory, 300 exports (`memory`, `__data_end`, `__heap_base` +
   297 function exports), `air_core_abi_version` (-> 5),
-  `air_core_capabilities` (-> 0x7ffffffe). Rebuilt deterministically by M545
+  `air_core_capabilities` (-> 0x7ffffffe). Rebuilt deterministically by M591
   via `node crates/audit-core/scripts/build-wasm.mjs --abi 5 --deterministic`
   (two fresh-target offline `--locked` builds byte-identical, both sha256
-  `f584076556eccbb12d5498cf69c4c8cb9d43c207049c0219374ecadb1cc01c4b`)
+  `251be4a7ad17d5dd899bdcdf1872d1aeca33884ea5ba3cc217539a7300241d09`)
   against the current merged kernels (render 101 = 55 v3 + 13 S2e + 5 S2d +
   4 S2f + 3 S2i Stage B + 2 GEOM-1 clip + 3 COMP-1 filter-matrix + 3 GEOM-2
   bg-geometry + 3 COMP-1a filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d
   group-bounds; layout 54 = 44 v3 + 5 text-layout + 4 sticky-v1 + 1 math-expr-v1; style 77 =
   20 + 8 selector-parse + 5 selector-query + 11 values-parse + 9
   values-parse-ext + 11 inline-parse + 3 inline-parse-ext + 2 clip-geometry-box
-  refbox map; svg 15 = 9 + 6 query; font 18 = 15 + 3 atlas-plan; arena 7;
+  refbox map + 8 computed-extras; svg 15 = 9 + 6 query; font 18 = 15 + 3 atlas-plan; arena 7;
   hit 11; anim 12; core 2). At the time of M396–M545 the then-committed v1
   (`dist/`), v2 (`dist-v2/`), v3 (`dist-v3/`) and v4 (`dist-v4/`) artifacts
   were unchanged by M396, M439, M456, M518, M531 and M545; they are now
   Retired ABI 1–4 (artifacts removed from tree; retained as historical note
-  only). Previous M531 build: 2786132 B, sha256
+  only). Previous M591 pre-cascade-fix build: 2853216 B, sha256
+  `456689052e7e6b96760e9cb08101defd8f68dac101159404f07082e7f683621b` (twin
+  712423 B / `2e1756bffb36589602f2eee31a21e2e0c04357e4928880c4a5d394b96ba54e24`);
+  previous M545 build: 2810471 B, sha256
+  `f584076556eccbb12d5498cf69c4c8cb9d43c207049c0219374ecadb1cc01c4b`
+  (twin 705098 B / `89e4c75be1a6b63851b8e4e2a98dabeaa554f4996194888d21f16c3b3c741fcf`);
+  previous M531 build: 2786132 B, sha256
   `308e784959ca01bb45d58f8b67b28697776bfe69755bd6e8245b0c0659fa5bba`
   (previous M456 build: 2654928 B, sha256
   `30d1d84ad98c21a143e816b46eb2ebe225a72afe191ce5ce6d2fb177ef743ef7`;
   previous M439 build: 2610600 B, sha256
   `1bcdceb8edc7b205c578dac404949327feac99437b8d117f5d2ccf3f1e445581`;
   M396/M435 build 2597230 B / `19093ce6e69fc20adb23562949e674d71735141d56a2507a51aaf5869c30bf14`).
-- `dist-v5/audit_core.wasm.br` (M396, refreshed by M439, M456, M518, M531 and
-  M545):
-  **705098 B**, sha256
-  `89e4c75be1a6b63851b8e4e2a98dabeaa554f4996194888d21f16c3b3c741fcf`,
+- `dist-v5/audit_core.wasm.br` (M396, refreshed by M439, M456, M518, M531,
+  M545 and M591):
+  **713040 B**, sha256
+  `81dda91df094c594fc02892fcfaf609729390daedaa8302b5dc5a2fae9796be4`,
   deterministic Brotli twin of the committed `dist-v5/audit_core.wasm`
   (schema `audit-wasm-core-pack/1`, brotli quality 11 / lgwin 22 / generic;
-  ratio 0.2509 vs the 2810471 B raw wasm), manifest
+  ratio 0.2499 vs the 2853733 B raw wasm), manifest
   `dist-v5/wasm-core-pack.manifest.json` committed alongside.
 - M382 rebuilt `dist-v2/audit_core.wasm` + twin (2357956 B / sha256
   `c03c56d8fa73a823606e80fc5a8cbda38008c9fb55296876ec5ed1255f2afe7e`; twin

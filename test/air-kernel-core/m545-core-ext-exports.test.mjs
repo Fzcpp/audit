@@ -9,6 +9,7 @@ import { readFileSync } from 'node:fs';
 
 import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
 import { createStyleKernelResolver } from '../../src/air-style/kernel-resolver.mjs';
+import { encodeTree } from '../air-style-kernel/tree-encode.mjs';
 import {
   CORE_FUNCTION_EXPORTS_V5,
   CORE_REQUIRED_EXPORTS_V5,
@@ -340,4 +341,111 @@ test('149-color table, filter vw/vh and clip refbox map still work on dist-v5', 
   } finally {
     resolver.dispose();
   }
+});
+
+// M591: SCX1 (48-word computed extras) and SCR1 (raw custom properties)
+// carriers linked into dist-v5 behind `computed-extras`, plus the layout
+// native math override setter behind `math-expr-v1`. Exercises the raw C ABI
+// on a real style session over the committed dist-v5 wasm.
+test('M591 carriers on dist-v5: SCX1/SCR1 headers, stride exports and math clear call', () => {
+  const ex = instantiate();
+  assert.equal(ex.air_style_extras_stride_u32(), 48);
+  assert.equal(ex.air_style_custom_props_stride_u32(), 5);
+
+  // Before resolve: count/ptr/len are zero for a live session and for bad handles.
+  const session = ex.air_style_session_new();
+  assert.notEqual(session, 0);
+  try {
+    for (const h of [session, 0, 999999]) {
+      assert.equal(ex.air_style_extras_count(h), 0);
+      assert.equal(ex.air_style_extras_ptr(h), 0);
+      assert.equal(ex.air_style_extras_len(h), 0);
+      assert.equal(ex.air_style_custom_props_count(h), 0);
+      assert.equal(ex.air_style_custom_props_ptr(h), 0);
+      assert.equal(ex.air_style_custom_props_len(h), 0);
+    }
+
+    const stage = (bytes) => {
+      const ptr = ex.air_style_input_ensure(bytes.length);
+      assert.notEqual(ptr, 0, `air_style_input_ensure(${bytes.length}) returned 0`);
+      new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+      return ptr;
+    };
+    const css = '.a { cursor: url(cur.png), zoom-in; outline: 2px solid rgb(10, 20, 30); translate: 10px 20px; width: min(20px, 50%); --brand: #123456; }';
+    const baked = bakeCssTextsToPrecompiledTable([css]);
+    const root = {
+      nodeType: 1, nodeId: 1, tagName: 'DIV', parentNode: null, childNodes: [],
+      textContent: '', className: 'a', attributes: {}, style: {}, flags: 0,
+    };
+    const kid = {
+      nodeType: 1, nodeId: 2, tagName: 'SPAN', parentNode: root, childNodes: [],
+      textContent: '', className: '', attributes: {}, style: {}, flags: 0,
+    };
+    root.childNodes.push(kid);
+    const tree = encodeTree(root, { viewport: { width: 800, height: 600 }, schemaRev: 3 });
+    const rulesPtr = stage(baked.bytes);
+    assert.equal(ex.air_style_register_rules(session, rulesPtr, baked.bytes.length), 0);
+    const treePtr = stage(tree);
+    assert.equal(ex.air_style_set_tree(session, treePtr, tree.length), 0);
+    assert.equal(ex.air_style_resolve(session), 0);
+
+    const nodeCount = ex.air_style_node_count(session);
+    assert.equal(nodeCount, 2, 'root div + child span rows');
+
+    // SCX1: 24-byte header + aligned pool + nodeCount * 192-byte rows.
+    const scxCount = ex.air_style_extras_count(session);
+    const scxPtr = ex.air_style_extras_ptr(session);
+    const scxLen = ex.air_style_extras_len(session);
+    assert.equal(scxCount, nodeCount);
+    assert.ok(scxPtr > 0 && scxLen >= 24);
+    const scx = new DataView(ex.memory.buffer, scxPtr, scxLen);
+    assert.equal(scx.getUint32(0, true), 0x31584353, 'SCX1 magic');
+    assert.equal(scx.getUint32(4, true), 1, 'SCX1 version');
+    assert.equal(scx.getUint32(8, true), nodeCount, 'SCX1 nodeCount');
+    const stringCount = scx.getUint32(12, true);
+    const poolBytes = scx.getUint32(16, true);
+    assert.equal(scx.getUint32(20, true), 0, 'SCX1 header flags');
+    const rowsOffset = 24 + ((poolBytes + 3) & ~3);
+    assert.equal(scxLen, rowsOffset + scxCount * 192, 'SCX1 exact total length');
+    assert.ok(stringCount > 0 && poolBytes > 0, 'styled node must intern pool strings');
+
+    // Row 0 is the styled root: cursor zoom-in (33), outline 2px solid rgb(10,20,30),
+    // translate 10px 20px, width math string.
+    const row0 = rowsOffset;
+    assert.equal(scx.getUint32(row0 + 1 * 4, true), 33, 'cursor zoom-in code');
+    assert.equal(scx.getUint32(row0, true), 0x30, 'outline color+width specified flag bits');
+    assert.equal(scx.getUint32(row0 + 14 * 4, true), 1, 'translate two-component kind');
+    assert.ok(Math.abs(scx.getFloat32(row0 + 15 * 4, true) - 10) < 1e-6);
+    assert.ok(Math.abs(scx.getFloat32(row0 + 16 * 4, true) - 20) < 1e-6);
+    assert.ok(scx.getUint32(row0 + 32 * 4, true) > 0, 'width math string interned');
+
+    // Row 1 is the child: cursor inherits (33), no own outline/translate.
+    const row1 = rowsOffset + 192;
+    assert.equal(scx.getUint32(row1 + 1 * 4, true), 33, 'cursor inherited by child');
+    assert.equal(scx.getUint32(row1, true), 0, 'child has no own flags');
+    assert.equal(scx.getUint32(row1 + 14 * 4, true), 0, 'child has no translate');
+
+    // SCR1: 20-byte header + E * 20-byte entries + packed pool, exact length.
+    const scrCount = ex.air_style_custom_props_count(session);
+    const scrPtr = ex.air_style_custom_props_ptr(session);
+    const scrLen = ex.air_style_custom_props_len(session);
+    assert.equal(scrCount, 2, '--brand on root and inherited by child');
+    assert.ok(scrPtr > 0 && scrLen > 20);
+    const scr = new DataView(ex.memory.buffer, scrPtr, scrLen);
+    assert.equal(scr.getUint32(0, true), 0x31524353, 'SCR1 magic');
+    assert.equal(scr.getUint32(4, true), 1, 'SCR1 version');
+    assert.equal(scr.getUint32(8, true), scrCount, 'SCR1 entryCount');
+    const scrPoolBytes = scr.getUint32(16, true);
+    assert.equal(scrLen, 20 + scrCount * 20 + scrPoolBytes, 'SCR1 exact total length');
+    assert.equal(scr.getUint32(20, true), 0, 'first entry rowIndex (root)');
+    assert.equal(scr.getUint32(40, true), 1, 'second entry rowIndex (child inherits)');
+  } finally {
+    ex.air_style_session_free(session);
+  }
+  // Freed handle reads zero across all carrier accessors.
+  assert.equal(ex.air_style_extras_count(session), 0);
+  assert.equal(ex.air_style_custom_props_len(session), 0);
+
+  // Layout math override setter: empty stream clears overrides and succeeds.
+  assert.equal(ex.air_layout_set_math_expressions(0, 0), 0, 'empty stream clears math overrides');
 });

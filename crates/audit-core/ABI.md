@@ -425,8 +425,8 @@ cargo build --release --offline --locked --target wasm32-unknown-unknown \
 `scripts/build-wasm.mjs` builds offline/locked with `--features abi-v5`,
 copies the artifact to `crates/audit-core/dist-v5/audit_core.wasm` (or
 `--out-dir <dir>`), and runs the verifier (`0` imports, exactly one `memory`
-export, `__data_end` / `__heap_base` globals, exactly 291 exports with the
-288 ABI 5 function names and no extras, `air_core_abi_version() == 5`,
+export, `__data_end` / `__heap_base` globals, exactly 300 exports with the
+297 ABI 5 function names and no extras, `air_core_abi_version() == 5`,
 `air_core_capabilities() == 0x7ffffffe`). `--deterministic` builds twice into
 two fresh target directories and requires byte-identical output.
 `--verify-only` verifies the committed `dist-v5` artifact without building.
@@ -2144,15 +2144,17 @@ render `abi-v10`; refreshed by M456 to add layout `sticky-v1` and style
 `values-parse` + `inline-parse`; refreshed by M531 to link style
 `clip-geometry-box` on top of the rebased M523 149 named colors + M530 filter
 vw/vh kernels; refreshed by M545 to link style `values-parse-ext` +
-`inline-parse-ext` and drop the `clip-parse-box-probe` test probe):
-**2810471 B**, sha256
-`f584076556eccbb12d5498cf69c4c8cb9d43c207049c0219374ecadb1cc01c4b`, 0
+`inline-parse-ext` and drop the `clip-parse-box-probe` test probe; refreshed by
+M591 to link style `computed-extras` SCX1/SCR1 carriers and layout
+`math-expr-v1`):
+**2853733 B**, sha256
+`251be4a7ad17d5dd899bdcdf1872d1aeca33884ea5ba3cc217539a7300241d09`, 0
 imports, 1 memory, 300 exports (297 functions + 3 linker exports),
 `air_core_abi_version() == 5`, `air_core_capabilities() == 0x7ffffffe`;
 deterministic two-build rebuild via `build-wasm.mjs --abi 5
 --deterministic` (both fresh-target offline `--locked` builds byte-identical,
 both sha256
-`f584076556eccbb12d5498cf69c4c8cb9d43c207049c0219374ecadb1cc01c4b`) against
+`251be4a7ad17d5dd899bdcdf1872d1aeca33884ea5ba3cc217539a7300241d09`) against
 the current merged kernels (render 101 = 55 v3 + 13 S2e + 5 S2d + 4 S2f +
 3 S2i Stage B + 2 GEOM-1 clip + 3 COMP-1 filter-matrix + 3 GEOM-2
 bg-geometry + 3 COMP-1a filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d
@@ -2162,10 +2164,16 @@ values-parse + 9 values-parse-ext + 11 inline-parse + 3 inline-parse-ext + 2
 clip-geometry-box refbox map + 8 computed-extras; M545: the `clip-parse-box-probe` test probe is
 not compiled into the core; svg 15 = 9 + 6 query; font 18 = 15 + 3 atlas-plan; arena 7;
 hit 11; anim 12; core 2).
-`dist-v5/audit_core.wasm.br`: **705098 B**, sha256
-`89e4c75be1a6b63851b8e4e2a98dabeaa554f4996194888d21f16c3b3c741fcf`
-(brotli quality 11 / lgwin 22 / generic, ratio 0.2509), with manifest
+`dist-v5/audit_core.wasm.br`: **713040 B**, sha256
+`81dda91df094c594fc02892fcfaf609729390daedaa8302b5dc5a2fae9796be4`
+(brotli quality 11 / lgwin 22 / generic, ratio 0.2499), with manifest
 `dist-v5/wasm-core-pack.manifest.json` (schema `audit-wasm-core-pack/1`).
+Previous M591 pre-cascade-fix build: 2853216 B, sha256
+`456689052e7e6b96760e9cb08101defd8f68dac101159404f07082e7f683621b` (twin
+712423 B / `2e1756bffb36589602f2eee31a21e2e0c04357e4928880c4a5d394b96ba54e24`);
+previous M545 build: 2810471 B, sha256
+`f584076556eccbb12d5498cf69c4c8cb9d43c207049c0219374ecadb1cc01c4b` (twin
+705098 B / `89e4c75be1a6b63851b8e4e2a98dabeaa554f4996194888d21f16c3b3c741fcf`).
 Previous M531 build: 2786132 B, sha256
 `308e784959ca01bb45d58f8b67b28697776bfe69755bd6e8245b0c0659fa5bba` (twin
 697641 B / `417ba9b844384486e5a547726ff0636871aa656026c7a08c216aa9a97c7d48cc`;

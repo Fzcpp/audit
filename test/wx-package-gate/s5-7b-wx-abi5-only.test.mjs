@@ -215,10 +215,11 @@ test('M485 wx loader admits only ABI 5 cores and rejects ABI 4 (dist-v4) with ty
     { abiVersion: 5, capabilities: 0x7ffffffe },
   );
 
-  // ABI 4 surface mock (196 names, missing the 95 v5 slice exports) fails
+  // ABI 4 surface mock (205 names = 191 v4 base + 9 M591 carriers + 2 core
+  // ABI + memory + 2 linker globals, missing the 95 v5 slice exports) fails
   // the ABI 5 strict profile with the 95 v5 slice exports missing.
   const v4ExportNames = WebAssembly.Module.exports(new WebAssembly.Module(v4Artifact.bytes)).map((e) => e.name);
-  assert.equal(v4ExportNames.length, 196);
+  assert.equal(v4ExportNames.length, 205);
   const v4SurfaceMock = makeCoreExports(v4ExportNames, { abi: 4, caps: 0x7ffe });
   assert.throws(
     () => validateWasmExports(v4SurfaceMock, { profile: 'audit-core' }),
