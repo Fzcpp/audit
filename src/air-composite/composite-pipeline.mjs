@@ -97,6 +97,13 @@
  * `RenderContractError` before any FBO acquire; an empty group list is a
  * GL-free no-op. The handle advertises `ownsGroupContent: true` so the
  * runtime draw view omits group content items (single paint, no double draw).
+ * Group bounds kernel (M139): the internal group-layer compositor is created
+ * with an explicit `options.groupBoundsKernel` when supplied (including
+ * `null` to force the pure-JS bounds path), otherwise with the module-level
+ * `setGroupBoundsKernel` provider, otherwise with the ambient unified core's
+ * abi-v13 group-bounds exports (`resolveDefaultGroupBoundsKernel`); group
+ * descriptor `boxShadow` / `textShadow` / `filter` effects are forwarded to
+ * `beginGroup` so the layer FBO expands through the bound kernel.
  *
  * Pure browser/WeChat-safe JS: zero `node:` imports, zero host globals, zero eval, LF endings.
  */
@@ -119,6 +126,8 @@ import {
   createLayerCompositor,
   classifyLayerBlendMode,
   normalizeGroupOpacity,
+  getGroupBoundsKernel,
+  resolveDefaultGroupBoundsKernel,
 } from './group-layer.mjs';
 import { snapshotPipelineGLState as snapshotGLState } from './gl-state-tracker.mjs';
 
@@ -655,6 +664,21 @@ export function createCompositePipeline(options = {}) {
   // pipeline-owned fallback pool is allocated.
   let groupCompositor = null;
   let groupCompositorPool = null;
+  let groupCompositorKernel = null;
+  const GROUP_KERNEL_OPTION_ABSENT = Symbol('groupBoundsKernelAbsent');
+
+  function resolveGroupBoundsKernelOption() {
+    if (options.groupBoundsKernel !== undefined) {
+      return { option: options.groupBoundsKernel, key: options.groupBoundsKernel };
+    }
+    const moduleProvider = getGroupBoundsKernel();
+    if (moduleProvider !== null && moduleProvider !== undefined) {
+      return { option: GROUP_KERNEL_OPTION_ABSENT, key: moduleProvider };
+    }
+    const ambient = resolveDefaultGroupBoundsKernel();
+    if (ambient !== null) return { option: ambient, key: ambient };
+    return { option: GROUP_KERNEL_OPTION_ABSENT, key: null };
+  }
 
   function wrapCollectError(err) {
     const backdropCode = err && typeof err === 'object' && typeof err.code === 'string' ? err.code : undefined;
@@ -1964,19 +1988,40 @@ export function createCompositePipeline(options = {}) {
 
   function ensureGroupCompositor(viewport) {
     const pool = resolveGroupPoolForExecution();
-    if (groupCompositor && groupCompositorPool === pool) return groupCompositor;
+    const kernel = resolveGroupBoundsKernelOption();
+    if (groupCompositor && groupCompositorPool === pool && groupCompositorKernel === kernel.key) {
+      return groupCompositor;
+    }
     if (groupCompositor) {
       try { groupCompositor.dispose(); } catch { /* best-effort replace */ }
       groupCompositor = null;
     }
     groupCompositorPool = pool;
-    groupCompositor = createLayerCompositor({
+    groupCompositorKernel = kernel.key;
+    const compositorOptions = {
       gl,
       fboPool: pool,
       viewport: [0, 0, viewport.width, viewport.height],
       dpr: viewport.dpr,
-    });
+    };
+    if (kernel.option !== GROUP_KERNEL_OPTION_ABSENT) compositorOptions.groupBoundsKernel = kernel.option;
+    groupCompositor = createLayerCompositor(compositorOptions);
     return groupCompositor;
+  }
+
+  function groupDescriptorPaintEffects(descriptor) {
+    const effects = {};
+    if (!descriptor || typeof descriptor !== 'object') return effects;
+    for (const key of ['boxShadow', 'textShadow', 'filter']) {
+      let value;
+      try {
+        value = descriptor[key];
+      } catch {
+        continue;
+      }
+      if (value !== undefined && value !== null) effects[key] = value;
+    }
+    return effects;
   }
 
   function applyGroups(ctxInput, callOptions = {}) {
@@ -2046,6 +2091,7 @@ export function createCompositePipeline(options = {}) {
               isolated: node.isolated,
               dpr: viewport.dpr,
               kind: 'css-group',
+              ...groupDescriptorPaintEffects(node.descriptor),
             });
           } catch (err) {
             if (err && err.code === 'ERR_UNSUPPORTED_BLEND_MODE') {
