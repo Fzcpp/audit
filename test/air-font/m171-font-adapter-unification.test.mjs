@@ -33,7 +33,7 @@ import {
 import { buildMinimalTtf } from './fixture.mjs';
 import { buildCustomTtf } from './ttf-builder.mjs';
 
-const WASM_URL = new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
 const WASM_BYTES = new Uint8Array(fs.readFileSync(WASM_URL));
 
 function freshExports() {

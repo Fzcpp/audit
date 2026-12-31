@@ -39,10 +39,8 @@ const FAF1_FIXTURE_URL = new URL(
   '../../crates/audit-layout-kernel/tests/fixtures/text_layout_v1_font.faf1',
   import.meta.url,
 );
-const SHAPER_WASM_URL = new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url);
 const CORE_BYTES = new Uint8Array(readFileSync(CORE_WASM_URL));
 const FAF1_BYTES = new Uint8Array(readFileSync(FAF1_FIXTURE_URL));
-const SHAPER_BYTES = new Uint8Array(readFileSync(SHAPER_WASM_URL));
 const CORE_MODULE = new WebAssembly.Module(CORE_BYTES);
 
 const INITIAL_PROVIDER = getAtlasPlanKernelProvider();
@@ -53,6 +51,20 @@ test.afterEach(() => {
 
 function instantiateCore() {
   return new WebAssembly.Instance(CORE_MODULE, {}).exports;
+}
+
+// ABI-5 unified-core exports table with the three additive atlas-plan exports
+// removed: models a core binding that carries the 15 required fs_* exports but
+// no fs_atlas_plan* surface.
+function coreExportsWithoutAtlasPlan() {
+  const core = instantiateCore();
+  const out = {};
+  for (const key of Object.keys(core)) {
+    if (key === 'fs_atlas_plan' || key === 'fs_atlas_plan_output_ptr' || key === 'fs_atlas_plan_output_len') continue;
+    out[key] = core[key];
+  }
+  out.memory = core.memory;
+  return out;
 }
 
 // Wraps the real dist-v5 exports so every `fs_atlas_plan` call is counted while
@@ -265,8 +277,9 @@ test('M536 invalid provider sources fail closed with TypeError (no silent JS fal
 });
 
 test('M536 explicit kernel sources fail closed when they lack fs_atlas_plan (ABI-5 core without the surface)', () => {
-  // The 18-export default font-shaper dist carries no fs_atlas_plan* surface.
-  const shaperExports = new WebAssembly.Instance(new WebAssembly.Module(SHAPER_BYTES), {}).exports;
+  // An ABI-5 core binding with the fs_atlas_plan* surface omitted carries no
+  // atlas-plan surface.
+  const shaperExports = coreExportsWithoutAtlasPlan();
   const request = requestFor(realisticSizes());
 
   // Explicit `kernel:` option with a non-kernel binding fails closed with a
@@ -357,8 +370,8 @@ test('M536 fontEngine leaves the provider untouched for a core without fs_atlas_
   const sentinel = () => null;
   setAtlasPlanKernelProvider(sentinel);
 
-  // 18-export font-shaper dist: no atlas-plan surface, engine stays on JS.
-  const shaperExports = new WebAssembly.Instance(new WebAssembly.Module(SHAPER_BYTES), {}).exports;
+  // ABI-5 core without the atlas-plan surface: no fs_atlas_plan*, engine stays on JS.
+  const shaperExports = coreExportsWithoutAtlasPlan();
   const plain = createAssemblyFontEngine({ shaperExports, fontFamily: 'TestSans' });
   try {
     assert.equal(getAtlasPlanKernelProvider(), sentinel, 'provider untouched when the core has no atlas-plan surface');

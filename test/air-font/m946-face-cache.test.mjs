@@ -16,7 +16,7 @@ import { buildMinimalTtf } from './fixture.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(HERE, '../..');
-const WASM_PATH = path.join(AUDIT_ROOT, 'crates/audit-font-shaper/dist/audit_font_shaper.wasm');
+const WASM_PATH = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v5/audit_core.wasm');
 const WASM_PRESENT = fs.existsSync(WASM_PATH);
 const WASM_BYTES = WASM_PRESENT ? new Uint8Array(fs.readFileSync(WASM_PATH)) : null;
 
@@ -156,7 +156,7 @@ function cpsOfInput(input) {
 }
 
 test('M946 (1): interleaved getAdvance/getKern with batch getAdvances & checkShaping is bit-identical to isolated fresh-wasm ground truth (fixture TTF)', (t) => {
-  if (!WASM_PRESENT) { t.skip('audit_font_shaper.wasm not present'); return; }
+  if (!WASM_PRESENT) { t.skip('unified dist-v5 core not present'); return; }
 
   const fontA = buildMinimalTtf({ unitsPerEm: 1000, includeKern: true, includeGpos: true });
   const fontB = buildMinimalTtf({ unitsPerEm: 2000, includeKern: true, includeGpos: false });
@@ -213,7 +213,7 @@ test('M946 (1): interleaved getAdvance/getKern with batch getAdvances & checkSha
 });
 
 test('M946 (1b): real system TTF/TTC interleaved single/batch/kern/metrics matches isolated ground truth bit-for-bit', (t) => {
-  if (!WASM_PRESENT) { t.skip('audit_font_shaper.wasm not present'); return; }
+  if (!WASM_PRESENT) { t.skip('unified dist-v5 core not present'); return; }
   const fontPath = firstExistingSystemFont();
   if (!fontPath) { t.skip('no system TTF/TTC font available'); return; }
 
@@ -273,7 +273,7 @@ test('M946 (1b): real system TTF/TTC interleaved single/batch/kern/metrics match
 });
 
 test('M946 (2): same face+size repeated single advance/kern + interleaved batch/checkShaping causes ONLY 1 fs_parse_face call', (t) => {
-  if (!WASM_PRESENT) { t.skip('audit_font_shaper.wasm not present'); return; }
+  if (!WASM_PRESENT) { t.skip('unified dist-v5 core not present'); return; }
 
   const counters = { parseFace: 0, ensureCapacity: 0 };
   const mod = new WebAssembly.Module(WASM_BYTES);
@@ -330,7 +330,7 @@ test('M946 (2): same face+size repeated single advance/kern + interleaved batch/
 });
 
 test('M946 (2b): byte upload skip is hash-verified and recovers from externally corrupted input staging bytes', (t) => {
-  if (!WASM_PRESENT) { t.skip('audit_font_shaper.wasm not present'); return; }
+  if (!WASM_PRESENT) { t.skip('unified dist-v5 core not present'); return; }
 
   const fontA = buildMinimalTtf({ unitsPerEm: 1000 });
   const shaper = createFontShaper({ wasmBytes: WASM_BYTES });
@@ -363,7 +363,7 @@ test('M946 (2b): byte upload skip is hash-verified and recovers from externally 
 });
 
 test('M946: multi-wrapper shared wasm instance and fontMetrics(bytes) never cross-contaminate results', (t) => {
-  if (!WASM_PRESENT) { t.skip('audit_font_shaper.wasm not present'); return; }
+  if (!WASM_PRESENT) { t.skip('unified dist-v5 core not present'); return; }
 
   const font1000 = buildMinimalTtf({ unitsPerEm: 1000 });
   const font2000 = buildMinimalTtf({ unitsPerEm: 2000 });
@@ -392,7 +392,7 @@ test('M946: multi-wrapper shared wasm instance and fontMetrics(bytes) never cros
 });
 
 test('M946: bounded advance/kern caches stay bounded and recompute exact values after eviction', (t) => {
-  if (!WASM_PRESENT) { t.skip('audit_font_shaper.wasm not present'); return; }
+  if (!WASM_PRESENT) { t.skip('unified dist-v5 core not present'); return; }
 
   const font = buildMinimalTtf({ unitsPerEm: 1000 });
   const shaper = createFontShaper({ wasmBytes: WASM_BYTES, metricsCacheLimit: 0 });
@@ -417,7 +417,7 @@ test('M946: bounded advance/kern caches stay bounded and recompute exact values 
 });
 
 test('M946: error contracts & output contracts unchanged after caching', (t) => {
-  if (!WASM_PRESENT) { t.skip('audit_font_shaper.wasm not present'); return; }
+  if (!WASM_PRESENT) { t.skip('unified dist-v5 core not present'); return; }
 
   const shaper = createFontShaper({ wasmBytes: WASM_BYTES });
   const face = shaper.openFace(buildMinimalTtf(), { family: 'Err', fontSizePx: 20 });
@@ -442,7 +442,7 @@ test('M946: error contracts & output contracts unchanged after caching', (t) => 
 });
 
 test('M946 (3): pure-Node before/after microbenchmark on real system TTF/TTC vs pre-M946 baseline (a69b179a^)', async (t) => {
-  if (!WASM_PRESENT) { t.skip('audit_font_shaper.wasm not present'); return; }
+  if (!WASM_PRESENT) { t.skip('unified dist-v5 core not present'); return; }
   const fontPath = firstExistingSystemFont();
   if (!fontPath) { t.skip('no system TTF/TTC font found (guarded by fs.existsSync)'); return; }
   const fontBytes = new Uint8Array(fs.readFileSync(fontPath));

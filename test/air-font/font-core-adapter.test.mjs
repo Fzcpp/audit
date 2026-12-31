@@ -28,7 +28,7 @@ import {
 import { buildMinimalTtf } from './fixture.mjs';
 import { buildCustomTtf } from './ttf-builder.mjs';
 
-const WASM_URL = new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
 
 function freshRealInstance() {
   const bytes = new Uint8Array(fs.readFileSync(WASM_URL));
@@ -1342,15 +1342,16 @@ test('M131 dispose invalidates every operation and is idempotent', () => {
 // Real committed dist wasm
 // ---------------------------------------------------------------------------
 
-test('M131 real audit_font_shaper.wasm works through an injected Instance (standalone)', () => {
+test('M131 real unified dist-v5 core works through an injected Instance (unified-core)', () => {
   const instance = freshRealInstance();
   const adapter = createFontCoreAdapter(instance);
-  assert.equal(adapter.mode, 'standalone');
+  assert.equal(adapter.mode, 'unified-core');
   assert.equal(adapter.namespace, 'font');
-  assert.equal(adapter.coreAbiVersion, null);
-  assert.equal(adapter.capabilities, null);
+  assert.equal(adapter.coreAbiVersion, 5);
+  assert.equal(adapter.capabilities, 0x7ffffffe);
   assert.equal(adapter.memory, instance.exports.memory);
   assert.equal(typeof adapter.exports.fs_glyph_bbox, 'function');
+  assert.equal(adapter.hasAtlasPlan, true);
 
   assert.equal(adapter.unitsPerEm(), 0);
   assert.equal(adapter.fontHash(), 0);
@@ -1419,7 +1420,7 @@ test('M131 real audit_font_shaper.wasm works through an injected Instance (stand
   expectError(() => adapter.advanceOf(65), FONT_CORE_ERROR.DISPOSED);
 });
 
-test('M131 real audit_font_shaper.wasm glyphBBox outlines and unified-core wrapper shape', () => {
+test('M131 real unified dist-v5 core glyphBBox outlines and unified-core wrapper shape', () => {
   const instance = freshRealInstance();
   const wrapped = withCoreProbes(funcsOnly(instance.exports), {
     abi: () => 5,
@@ -1496,10 +1497,16 @@ test('M131 real audit_font_shaper.wasm glyphBBox outlines and unified-core wrapp
   assertClose(adapter.advanceOf(65), 12, 1e-4, 'advanceOf(A) at 20px');
 
   // Wrapper-declared capability mask without export probes still fails closed.
+  // Model a probe-less fs_* binding (no foreign namespace keys) so the wrapper
+  // mask is the only capability source.
   const second = freshRealInstance();
+  const wrapperOnlyExports = {};
+  for (const key of Object.keys(second.exports)) {
+    if (key.startsWith('fs_')) wrapperOnlyExports[key] = second.exports[key];
+  }
   const wrapperOnly = createFontCoreAdapter({
     fontCore: {
-      exports: funcsOnly(second.exports),
+      exports: wrapperOnlyExports,
       memory: second.exports.memory,
       capabilities: 0x10,
     },

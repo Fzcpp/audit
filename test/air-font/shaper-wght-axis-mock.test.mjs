@@ -16,7 +16,7 @@ import {
 // for the mock tests; one real-wasm regression test pins the pinned ABI).
 //
 // Audit finding (mission task 1): the pinned wasm
-// (crates/audit-font-shaper/dist/audit_font_shaper.wasm, 14 fs_* exports)
+// (crates/audit-core/dist-v5/audit_core.wasm, fs_* exports)
 // has NO variation export at all: fs_parse_face(face_index, sizePx) only.
 // Its Rust FaceMetrics::parse never calls ttf-parser's set_variation, so
 // every weight shapes at the font's default (.notdef-era) outlines. The
@@ -108,7 +108,7 @@ test('M1022 audit: pinned wasm ABI unchanged; fs_set_variation is optional, not 
   assert.deepEqual(check.missing, []);
   assert.equal(FONT_SHAPER_VARIATION_FUNCTION, 'fs_set_variation');
 
-  const wasmPath = new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url);
+  const wasmPath = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
   const bytes = new Uint8Array(fs.readFileSync(wasmPath));
   const mod = new WebAssembly.Module(bytes);
   const names = WebAssembly.Module.exports(mod).map((e) => e.name);
@@ -305,7 +305,7 @@ test('M1022: toMetricsProvider carries default variations and per-face variation
 });
 
 test('M1022: real pinned wasm with fixture TTF keeps historical advances at weight 900 (default outlines)', () => {
-  const wasmPath = new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url);
+  const wasmPath = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
   const bytes = new Uint8Array(fs.readFileSync(wasmPath));
   const shaper = createFontShaper({ wasmBytes: bytes });
   // Minimal static TTF (same builder shape as font-shaper.test.mjs).

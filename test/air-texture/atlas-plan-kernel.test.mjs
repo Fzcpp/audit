@@ -1,12 +1,11 @@
 // M395 RES-1: atlas-plan ABI surface + JS adapter fail-closed contract.
 //
 // Pins:
-//   1. the default `crates/audit-font-shaper/dist/audit_font_shaper.wasm`
-//      surface is unchanged (18 exports / 0 imports) and is rejected
-//      fail-closed by the adapter (no `fs_atlas_*` exports);
-//   2. the default-off `atlas-plan` profile artifact
-//      (`crates/audit-font-shaper/dist-atlas-plan/audit_font_shaper.wasm`)
-//      adds exactly the three additive exports (21 exports / 0 imports);
+//   1. the unified core artifact (`crates/audit-core/dist-v5/audit_core.wasm`)
+//      carries the full 18 fs_* function exports (0 imports / ABI 5) and the
+//      adapter accepts it;
+//   2. an ABI-5 core binding without the three `fs_atlas_plan*` exports is
+//      rejected fail-closed by the adapter (`MISSING_EXPORTS`);
 //   3. the adapter validates injected bindings, stages request pairs in the
 //      shared Font slot, decodes the output word layout and maps every
 //      fail-closed path to a typed `AtlasPlanKernelError`;
@@ -29,14 +28,20 @@ import {
 } from '../../src/air-texture/atlas-plan-kernel.mjs';
 import { createAtlasPlanKernel as createFromIndex } from '../../src/air-texture/index.mjs';
 
-const DEFAULT_WASM_URL = new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url);
-const PROFILE_WASM_URL = new URL('../../crates/audit-font-shaper/dist-atlas-plan/audit_font_shaper.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_BYTES = new Uint8Array(readFileSync(CORE_WASM_URL));
 
-const DEFAULT_BYTES = new Uint8Array(readFileSync(DEFAULT_WASM_URL));
-const PROFILE_BYTES = new Uint8Array(readFileSync(PROFILE_WASM_URL));
-
-function exportNames(bytes) {
-  return WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((entry) => entry.name).sort();
+// ABI-5 unified-core binding with the three additive fs_atlas_plan* exports
+// removed: models a core without the atlas-plan surface (adapter must reject
+// fail-closed).
+function bindingWithoutAtlasPlan() {
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(CORE_BYTES), {});
+  const exportsTable = {};
+  for (const key of Object.keys(instance.exports)) {
+    if (key === 'fs_atlas_plan' || key === 'fs_atlas_plan_output_ptr' || key === 'fs_atlas_plan_output_len') continue;
+    exportsTable[key] = instance.exports[key];
+  }
+  return { exports: exportsTable, memory: instance.exports.memory };
 }
 
 function expectKernelError(fn, code, check = () => {}) {
@@ -92,18 +97,26 @@ function makeMockBinding(options = {}) {
   return { exports: exportsTable, memory, calls, buffer };
 }
 
-test('default dist stays 18 exports / 0 imports and is rejected fail-closed by the atlas-plan adapter', () => {
-  const mod = new WebAssembly.Module(DEFAULT_BYTES);
+test('unified dist-v5 core carries the 18 fs_* exports (0 imports / ABI 5 / 1 memory) and the adapter accepts it', () => {
+  const mod = new WebAssembly.Module(CORE_BYTES);
   assert.equal(WebAssembly.Module.imports(mod).length, 0);
-  const names = WebAssembly.Module.exports(mod).map((entry) => entry.name).sort();
-  assert.equal(names.length, 18);
-  for (const name of names) {
-    assert.equal(name.startsWith('fs_atlas_'), false, `default dist must not export ${name}`);
+  const entries = WebAssembly.Module.exports(mod);
+  const fsNames = entries.filter((e) => e.kind === 'function' && e.name.startsWith('fs_')).map((e) => e.name).sort();
+  assert.equal(fsNames.length, 18, 'unified core exposes the 15 required + 3 atlas-plan fs_* functions');
+  for (const name of ['fs_atlas_plan', 'fs_atlas_plan_output_ptr', 'fs_atlas_plan_output_len', 'fs_input_ensure_capacity']) {
+    assert.ok(fsNames.includes(name), `unified core missing export ${name}`);
   }
+  assert.equal(entries.filter((e) => e.kind === 'memory').length, 1, 'exactly one memory export');
   const instance = new WebAssembly.Instance(mod, {});
-  assert.equal(hasAtlasPlanExports(instance.exports), false);
+  assert.equal(instance.exports.air_core_abi_version(), 5);
+  assert.equal(hasAtlasPlanExports(instance.exports), true);
+});
+
+test('a core binding without the three fs_atlas_plan* exports is rejected fail-closed by the atlas-plan adapter', () => {
+  const binding = bindingWithoutAtlasPlan();
+  assert.equal(hasAtlasPlanExports(binding.exports), false);
   expectKernelError(
-    () => createAtlasPlanKernel(instance),
+    () => createAtlasPlanKernel(binding),
     ATLAS_PLAN_ERROR.MISSING_EXPORTS,
     (error) => {
       assert.deepEqual(
@@ -114,20 +127,18 @@ test('default dist stays 18 exports / 0 imports and is rejected fail-closed by t
   );
 });
 
-test('atlas-plan profile dist adds exactly the three additive fs_atlas_* exports (21 exports / 0 imports / 1 memory)', () => {
-  const defaultMod = new WebAssembly.Module(DEFAULT_BYTES);
-  const profileMod = new WebAssembly.Module(PROFILE_BYTES);
-  assert.equal(WebAssembly.Module.imports(profileMod).length, 0);
-  const defaultNames = WebAssembly.Module.exports(defaultMod).map((entry) => entry.name).sort();
-  const profileNames = WebAssembly.Module.exports(profileMod).map((entry) => entry.name).sort();
+test('unified core adds the three additive fs_atlas_* exports over a surface without them (0 imports / 1 memory)', () => {
+  const coreMod = new WebAssembly.Module(CORE_BYTES);
+  assert.equal(WebAssembly.Module.imports(coreMod).length, 0);
+  const coreNames = WebAssembly.Module.exports(coreMod).map((entry) => entry.name).sort();
+  const reducedNames = Object.keys(bindingWithoutAtlasPlan().exports).sort();
   assert.deepEqual(
-    profileNames,
-    [...defaultNames, 'fs_atlas_plan', 'fs_atlas_plan_output_len', 'fs_atlas_plan_output_ptr'].sort(),
+    coreNames,
+    [...reducedNames, 'fs_atlas_plan', 'fs_atlas_plan_output_len', 'fs_atlas_plan_output_ptr'].sort(),
   );
-  assert.equal(profileNames.length, 21);
-  const memoryExports = WebAssembly.Module.exports(profileMod).filter((entry) => entry.kind === 'memory');
+  const memoryExports = WebAssembly.Module.exports(coreMod).filter((entry) => entry.kind === 'memory');
   assert.equal(memoryExports.length, 1);
-  const instance = new WebAssembly.Instance(profileMod, {});
+  const instance = new WebAssembly.Instance(coreMod, {});
   assert.equal(hasAtlasPlanExports(instance.exports), true);
   assert.equal(hasAtlasPlanExports(instance.exports), hasAtlasPlanExports({ ...instance.exports }));
   assert.equal(hasAtlasPlanExports(null), false);
@@ -135,7 +146,7 @@ test('atlas-plan profile dist adds exactly the three additive fs_atlas_* exports
 });
 
 test('adapter accepts raw exports, { exports, memory } wrapper and Instance-like bindings', () => {
-  const instance = new WebAssembly.Instance(new WebAssembly.Module(PROFILE_BYTES), {});
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(CORE_BYTES), {});
   const variants = [
     ['instance', instance],
     ['raw exports', instance.exports],
@@ -161,8 +172,8 @@ test('adapter accepts raw exports, { exports, memory } wrapper and Instance-like
   assert.equal(createFromIndex, createAtlasPlanKernel, 'index.mjs re-exports the adapter');
 });
 
-test('plan decodes mixed placement statuses and page shelf state from the profile dist', () => {
-  const instance = new WebAssembly.Instance(new WebAssembly.Module(PROFILE_BYTES), {});
+test('plan decodes mixed placement statuses and page shelf state from the unified core', () => {
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(CORE_BYTES), {});
   const kernel = createAtlasPlanKernel(instance);
   // 32x32, padding 1, gap 1, maxPages 2: page 0 fills row by row, (30,20) opens
   // page 1, (30,10) hits max-pages, (1,1) wraps onto page 1, (40,4) is too large.

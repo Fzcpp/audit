@@ -25,7 +25,7 @@ import {
 import { AirFontShaper } from '../../src/air-font/font-shaper.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { validatePlatform } from '../../src/air-contracts/platform-contract.mjs';
-import { getAnimKernelAdapter, sampleAnimatedStyle, setAnimKernelAdapter } from '../../src/air-runtime/render-plan-anim-records.mjs';
+import { getAnimKernelAdapter, sampleAnimatedStyle } from '../../src/air-runtime/render-plan-anim-records.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { bakeFontAsset } from '../../tools/font-asset-bake/bake-font-asset.mjs';
 import { createWxEntry } from '../../src/platform/wx/wx-entry.mjs';
@@ -34,8 +34,8 @@ import { AUDIT_CORE_EXPORTS } from '../../src/platform/wx/wx-wasm-loader.mjs';
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const SRC_PATH = path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-air-boot.mjs');
-const WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
-const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm');
+const WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 const CORE_WASM_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH))).length;
 
 function readWasmBytes() {
@@ -828,6 +828,8 @@ test('hygiene: wx-air-boot source is pure ESM, LF-only, zero legacy-chain tokens
     './wx-wasm-loader.mjs',
     './wx-entry.mjs',
     '../../air-vnode/html-builder.mjs',
+    '../../air-vnode/inline-core-adapter.mjs',
+    '../../air-style/value-core-adapter.mjs',
     '../../air-assembly/assembly.mjs',
     '../../air-runtime/anim-kernel-adapter.mjs',
     '../../air-runtime/render-plan-anim-records.mjs',
@@ -886,8 +888,8 @@ test('options.html boots on one VirtualDocument with real AirFontShaper/provider
     // M265: full validated core exports go straight to the canonical
     // adapters (no namespace projections); both re-probe the core contract.
     assert.equal(boot.shaper.adapter.mode, 'unified-core');
-    assert.equal(boot.shaper.adapter.coreAbiVersion, 4);
-    assert.equal(boot.shaper.adapter.capabilities, 0x7ffe);
+    assert.equal(boot.shaper.adapter.coreAbiVersion, 5);
+    assert.equal(boot.shaper.adapter.capabilities, 0x7ffffffe);
     const layoutCaps = boot.assembly.layoutEngine.getCapabilities();
     assert.equal(layoutCaps.wasm.available, true);
     assert.equal(layoutCaps.wasm.injected, true);
@@ -903,8 +905,8 @@ test('options.html boots on one VirtualDocument with real AirFontShaper/provider
     assert.equal(boot.coreWasm.mode, 'wx-path');
     assert.equal(boot.coreWasm.exportCount, CORE_WASM_EXPORT_COUNT);
     assert.equal(boot.coreWasm.expectedExportCount, AUDIT_CORE_EXPORTS.length);
-    assert.equal(boot.coreWasm.abiVersion, 4);
-    assert.equal(boot.coreWasm.capabilities, 0x7ffe);
+    assert.equal(boot.coreWasm.abiVersion, 5);
+    assert.equal(boot.coreWasm.capabilities, 0x7ffffffe);
     assert.equal(boot.coreWasm.usedBrFallback, false);
     assert.deepEqual(boot.coreWasm.attemptedPaths, [WX_AIR_CORE_WASM_PACKAGE_PATH]);
     // M336: single core provenance — no duplicate fontWasm record; the font
@@ -1831,26 +1833,9 @@ test('Phase F precompiledRules: byte/ArrayBuffer/view/table normalization reache
     }
   }
 
-  // M453: default kernel style mode requires APR1 bytes; the decoded rule
-  // table object stays accepted on the explicit JS opt-out path.
-  {
-    const label = 'decoded table object (explicit js)';
-    const { boot } = await run(baked.table, { styleKernelMode: 'js' });
-    try {
-      const cssStats = boot.assembly.getStats().css;
-      assert.equal(boot.assembly.styleKernelMode, 'js');
-      assert.equal(cssStats.precompiled, true, `${label}: cssStats.precompiled`);
-      assert.equal(cssStats.sourceCount, 0, `${label}: css text must not be collected/compiled`);
-      assert.equal(cssStats.ruleCount, baked.ruleCount, `${label}: ruleCount from table`);
-      const box = boot.doc.querySelector('.box');
-      const frame = boot.renderFrame(16);
-      assert.equal(frame.rendered, true, label);
-      assert.equal(boot.runtime.getLayoutBox(box).w, 80, label);
-      assert.equal(boot.runtime.getLayoutBox(box).h, 40, label);
-    } finally {
-      boot.dispose();
-    }
-  }
+  // M453/M508: default kernel style mode requires APR1 bytes; a decoded rule
+  // table object is rejected fail-closed (the explicit 'js' opt-out is retired),
+  // and explicit styleKernelMode 'js' fails closed as INVALID_OPTIONS.
   await assert.rejects(
     run(baked.table),
     (err) => err instanceof WxAirBootError
@@ -1858,6 +1843,25 @@ test('Phase F precompiledRules: byte/ArrayBuffer/view/table normalization reache
       && /requires options\.precompiledRules as APR1 v1 bytes/.test(err.message),
     'default kernel style mode rejects decoded rule tables fail-closed',
   );
+  {
+    const retiredMock = createMockWx();
+    await assert.rejects(
+      createWxAirBoot({
+        wx: retiredMock.wx,
+        screenCanvas: retiredMock.state.screenCanvas,
+        html,
+        fontFaces: { TestSans: TTF },
+        fontFamily: 'TestSans',
+        precompiledRules: baked.table,
+        styleKernelMode: 'js',
+      }),
+      (err) => err instanceof WxAirBootError
+        && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
+        && /styleKernelMode 'js' is retired/.test(err.message),
+      'retired styleKernelMode js is rejected fail-closed',
+    );
+    assert.equal(retiredMock.state.wasmCalls.length, 0, 'retired styleKernelMode must fail before wasm work');
+  }
 
   // Invalid values fail closed before any assembly is created.
   const invalidMock = createMockWx();
@@ -2098,13 +2102,21 @@ test('Phase F F-3: bootGame injects packaged font.faf1 and the real assembly rep
   }
 });
 
-test('M232/M256/M386 injected core fails closed on retired v1/v2/v3 exports, wrong ABI version, or missing required CAP bits', async () => {
-  const v4Bytes = readCoreWasmBytes();
-  const v4Exports = (await WebAssembly.instantiate(v4Bytes, {})).instance.exports;
-  const v1DistPath = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
-  const v1Exports = (await WebAssembly.instantiate(fs.readFileSync(v1DistPath), {})).instance.exports;
-  const v2DistPath = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
-  const v2Exports = (await WebAssembly.instantiate(fs.readFileSync(v2DistPath), {})).instance.exports;
+test('M232/M256/M386 injected core fails closed on retired v1/v2-shaped export surfaces, wrong ABI version, or missing required CAP bits', async () => {
+  const v5Bytes = readCoreWasmBytes();
+  const v5Exports = (await WebAssembly.instantiate(v5Bytes, {})).instance.exports;
+  const withoutExports = (prefixes) => {
+    const reduced = {};
+    for (const key of Object.keys(v5Exports)) {
+      if (prefixes.some((prefix) => key.startsWith(prefix))) continue;
+      reduced[key] = v5Exports[key];
+    }
+    return reduced;
+  };
+  // v1-shaped surface: no svg/anim/hit/arena/font namespaces.
+  const v1ShapeExports = withoutExports(['air_svg_', 'air_anim_', 'air_hit_', 'air_arena_', 'fs_']);
+  // v2-shaped surface: missing the additive v5 slice namespaces/exports.
+  const v2ShapeExports = withoutExports(['air_style_selector_', 'air_style_value_', 'air_style_inline_', 'air_style_extras_', 'air_style_custom_props_']);
 
   const baseOpts = {
     screenCanvas: createMockWx({ noWasmHost: true }).state.screenCanvas,
@@ -2113,33 +2125,33 @@ test('M232/M256/M386 injected core fails closed on retired v1/v2/v3 exports, wro
     fontFamily: 'TestSans',
   };
 
-  // Retired v1 core exports (112 names) fail the strict ABI v4 export profile.
+  // Retired v1-shaped exports fail the strict ABI 5 export profile.
   {
     const mock = createMockWx({ noWasmHost: true });
     await assert.rejects(
-      () => createWxAirBoot({ ...baseOpts, wx: mock.wx, screenCanvas: mock.state.screenCanvas, coreExports: v1Exports }),
+      () => createWxAirBoot({ ...baseOpts, wx: mock.wx, screenCanvas: mock.state.screenCanvas, coreExports: v1ShapeExports }),
       (e) => e instanceof WxAirBootError
         && e.code === WX_AIR_BOOT_ERROR_CODES.CORE_WASM_FAILED
         && e.cause && e.cause.code === 'WX_WASM_MISSING_EXPORTS',
     );
   }
 
-  // Retired v2 core exports (159 names, missing the additive v3/v4 exports)
-  // fail the strict ABI v4 export profile.
+  // Retired v2-shaped exports (missing the additive v5 slice exports) fail the
+  // strict ABI 5 export profile.
   {
     const mock = createMockWx({ noWasmHost: true });
     await assert.rejects(
-      () => createWxAirBoot({ ...baseOpts, wx: mock.wx, screenCanvas: mock.state.screenCanvas, coreExports: v2Exports }),
+      () => createWxAirBoot({ ...baseOpts, wx: mock.wx, screenCanvas: mock.state.screenCanvas, coreExports: v2ShapeExports }),
       (e) => e instanceof WxAirBootError
         && e.code === WX_AIR_BOOT_ERROR_CODES.CORE_WASM_FAILED
         && e.cause && e.cause.code === 'WX_WASM_MISSING_EXPORTS',
     );
   }
 
-  // A v4-shaped core reporting ABI 1, 2 or 3 is rejected by verifyCoreWasmAbi.
-  for (const wrongVersion of [1, 2, 3]) {
+  // A v5-shaped core reporting ABI 1, 2, 3 or 4 is rejected by verifyCoreWasmAbi.
+  for (const wrongVersion of [1, 2, 3, 4]) {
     const mock = createMockWx({ noWasmHost: true });
-    const wrongAbi = { ...v4Exports, air_core_abi_version: () => wrongVersion };
+    const wrongAbi = { ...v5Exports, air_core_abi_version: () => wrongVersion };
     await assert.rejects(
       () => createWxAirBoot({ ...baseOpts, wx: mock.wx, screenCanvas: mock.state.screenCanvas, coreExports: wrongAbi }),
       (e) => e instanceof WxAirBootError
@@ -2148,10 +2160,10 @@ test('M232/M256/M386 injected core fails closed on retired v1/v2/v3 exports, wro
     );
   }
 
-  // A v4 core without CAP_HIT_TEST (0x100) fails the required-capability check.
+  // A v5 core without CAP_HIT_TEST (0x100) fails the required-capability check.
   {
     const mock = createMockWx({ noWasmHost: true });
-    const noHit = { ...v4Exports, air_core_capabilities: () => 0x7ffe & ~0x100 };
+    const noHit = { ...v5Exports, air_core_capabilities: () => 0x7ffffffe & ~0x100 };
     await assert.rejects(
       () => createWxAirBoot({ ...baseOpts, wx: mock.wx, screenCanvas: mock.state.screenCanvas, coreExports: noHit }),
       (e) => e instanceof WxAirBootError
@@ -2160,10 +2172,10 @@ test('M232/M256/M386 injected core fails closed on retired v1/v2/v3 exports, wro
     );
   }
 
-  // A v4 core without CAP_ARENA_HANDOFF (0x1000) fails the required-capability check.
+  // A v5 core without CAP_ARENA_HANDOFF (0x1000) fails the required-capability check.
   {
     const mock = createMockWx({ noWasmHost: true });
-    const noArena = { ...v4Exports, air_core_capabilities: () => 0x7ffe & ~0x1000 };
+    const noArena = { ...v5Exports, air_core_capabilities: () => 0x7ffffffe & ~0x1000 };
     await assert.rejects(
       () => createWxAirBoot({ ...baseOpts, wx: mock.wx, screenCanvas: mock.state.screenCanvas, coreExports: noArena }),
       (e) => e instanceof WxAirBootError
@@ -2178,8 +2190,8 @@ test('M232/M256/M386 injected core fails closed on retired v1/v2/v3 exports, wro
 // ---------------------------------------------------------------------------
 test('M269 boot validation: invalid kernel-mode options fail closed INVALID_OPTIONS before host/wasm work', async () => {
   const cases = [
-    ['styleKernelMode', ['wasm', 'JS', '', 1, 0, true, false, {}, []], /options\.styleKernelMode must be 'js' or 'kernel'/],
-    ['renderPlanMode', ['wasm', 'JS', '', 1, 0, true, false, {}, []], /options\.renderPlanMode must be 'js' or 'kernel'/],
+    ['styleKernelMode', ['wasm', 'JS', '', 1, 0, true, false, {}, []], /options\.styleKernelMode 'js' is retired; only 'kernel' is accepted/],
+    ['renderPlanMode', ['wasm', 'JS', '', 1, 0, true, false, {}, []], /options\.renderPlanMode 'js' is retired; only 'kernel' is accepted/],
   ];
   for (const [key, values, pattern] of cases) {
     for (const value of values) {
@@ -2254,15 +2266,26 @@ test('M269/M387 boot default fingerprint: unset kernel-mode options resolve to k
   const explicitKernel = await run({ styleKernelMode: 'kernel', renderPlanMode: 'kernel' });
   assert.deepEqual(explicitKernel, unset, 'explicit kernel defaults match the unset default fingerprint');
 
-  const explicitJs = await run({ styleKernelMode: 'js', renderPlanMode: 'js' });
-  assert.equal(explicitJs.styleKernelMode, 'js');
-  assert.equal(explicitJs.hasStyleKernelFacade, false, 'explicit js opts out of the kernel facade');
-  assert.equal(explicitJs.renderPlanMode, 'js');
-  assert.equal(explicitJs.runtimeRenderPlanMode, 'js');
-  assert.equal(explicitJs.frame.rendered, true);
-  assert.equal(explicitJs.kernelPlanBuilds, 0, 'explicit js frame uses the pure-JS render plan');
-  assert.equal(explicitJs.planBuilds, 1, 'explicit js builds the JS plan once');
-  assert.deepEqual(explicitJs.frame, unset.frame, 'explicit js frame fingerprint matches the kernel default');
+  // Explicit 'js' is retired: both kernel-mode options fail closed at entry
+  // with INVALID_OPTIONS before any host/wasm work.
+  for (const key of ['styleKernelMode', 'renderPlanMode']) {
+    const mock = createMockWx();
+    await assert.rejects(
+      createWxAirBoot({
+        wx: mock.wx,
+        screenCanvas: mock.state.screenCanvas,
+        html: UI_HTML,
+        fontFaces: { TestSans: TTF },
+        fontFamily: 'TestSans',
+        [key]: 'js',
+      }),
+      (err) => err instanceof WxAirBootError
+        && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS
+        && new RegExp(`${key} 'js' is retired`).test(err.message),
+      `${key}=js is retired`,
+    );
+    assert.equal(mock.state.wasmCalls.length, 0, `${key}=js must fail before wasm instantiation`);
+  }
 });
 
 test('M269 boot kernel modes: styleKernelMode=kernel and renderPlanMode=kernel reach the assembly and resolve the unified core', async () => {
@@ -2441,16 +2464,16 @@ test('M306 wx-air-boot binds the unified core as the module-level animation kern
     assert.ok(bound, 'boot binds the module-level animation kernel adapter');
     assert.equal(bound.namespace, 'anim');
     assert.equal(bound.abiVersion, 1);
-    assert.equal(bound.coreAbiVersion, 4);
+    assert.equal(bound.coreAbiVersion, 5);
     assert.equal(bound.capabilityBit, 0x400);
-    assert.equal(bound.capabilities, 0x7ffe);
+    assert.equal(bound.capabilities, 0x7ffffffe);
     assert.equal(bound.hasCapability(), true);
     const animStats = boot.getStats().anim;
     assert.equal(animStats.bound, true);
     assert.equal(animStats.namespace, 'anim');
     assert.equal(animStats.abiVersion, 1);
-    assert.equal(animStats.coreAbiVersion, 4);
-    assert.equal(animStats.capabilities, 0x7ffe);
+    assert.equal(animStats.coreAbiVersion, 5);
+    assert.equal(animStats.capabilities, 0x7ffffffe);
     assert.equal(animStats.capabilityBit, 0x400);
     assert.equal(boot.stats.anim.bound, true);
   } finally {
@@ -2458,15 +2481,17 @@ test('M306 wx-air-boot binds the unified core as the module-level animation kern
   }
   assert.equal(getAnimKernelAdapter(), null, 'dispose clears the module-level binding when this boot owns it');
   assert.equal(boot.getStats().anim.bound, false);
-  assert.equal(boot.getStats().anim.capabilities, 0x7ffe, 'adapter provenance stays reported after dispose');
+  assert.equal(boot.getStats().anim.capabilities, 0x7ffffffe, 'adapter provenance stays reported after dispose');
 });
 
 test('M306 wx-air-boot fails closed when the injected core lacks CAP_ANIM and leaves no adapter bound', async () => {
-  const v4Bytes = readCoreWasmBytes();
-  const v4Exports = (await WebAssembly.instantiate(v4Bytes, {})).instance.exports;
-  const noAnim = { ...v4Exports, air_core_capabilities: () => 0x7ffe & ~0x400 };
+  const v5Bytes = readCoreWasmBytes();
+  const v5Exports = (await WebAssembly.instantiate(v5Bytes, {})).instance.exports;
+  const noAnim = { ...v5Exports, air_core_capabilities: () => 0x7ffffffe & ~0x400 };
   assert.equal(getAnimKernelAdapter(), null);
   const mock = createMockWx();
+  // ABI 5 requires all 30 linked capability bits, so a core missing CAP_ANIM is
+  // rejected at the strict audit-core ABI validation before any adapter binds.
   await assert.rejects(
     createWxAirBoot({
       wx: mock.wx,
@@ -2477,8 +2502,9 @@ test('M306 wx-air-boot fails closed when the injected core lacks CAP_ANIM and le
       coreExports: noAnim,
     }),
     (err) => err instanceof WxAirBootError
-      && err.code === WX_AIR_BOOT_ERROR_CODES.ANIM_ADAPTER_FAILED
-      && /CAP_ANIM/.test(err.message),
+      && err.code === WX_AIR_BOOT_ERROR_CODES.CORE_WASM_FAILED
+      && err.cause && err.cause.code === 'WX_WASM_CORE_ABI_INVALID'
+      && /lacks required capability bits/.test(err.cause.message),
   );
   assert.equal(getAnimKernelAdapter(), null, 'failed CAP_ANIM boot must not leave an adapter bound');
   assert.equal(mock.state.wasmCalls.length, 0, 'injected core path does not instantiate package wasm');
@@ -2519,33 +2545,25 @@ test('M306 wx-air-boot samples @keyframes opacity/transform through the bound an
     boot.dispose();
     assert.equal(getAnimKernelAdapter(), null);
 
-    // Negative control: the same scene in explicit JS render-plan mode with the
-    // module-level adapter cleared renders static opacity/transform (pre-M306
-    // no-op), proving the sampled values above come from the binding. (Kernel
-    // mode binds its host sampler to the core adapter, so the module-level
-    // adapter clear is a JS-path control.)
+    // Negative control: the same scene booted without the explicit keyframes
+    // provider renders static opacity/transform (pre-M306 no-op), proving the
+    // sampled values above come from the animation channel.
     const staticMock = createMockWx();
     staticBoot = await createWxAirBoot({
       wx: staticMock.wx,
       screenCanvas: staticMock.state.screenCanvas,
       html: ANIM_BOX_HTML,
       precompiledRules: ANIM_BOX_RULES.bytes,
-      keyframes: JSON.parse(JSON.stringify(ANIM_BOX_RULES.keyframes)),
       fontFaces: { TestSans: TTF },
       fontFamily: 'TestSans',
-      renderPlanMode: 'js',
     });
-    const savedAdapter = getAnimKernelAdapter();
-    assert.ok(savedAdapter);
-    setAnimKernelAdapter(null);
     const staticDrawStart = staticMock.state.gl.state.draws.length;
     const staticFrame = staticBoot.renderFrame(500);
     assert.equal(staticFrame.rendered, true, JSON.stringify(staticFrame));
     const staticBoxes = animBoxInstances(staticMock.state.gl.state.draws.slice(staticDrawStart));
     assert.equal(staticBoxes.length, 1);
-    assert.ok(Math.abs(staticBoxes[0].color[3] - 1) <= 1e-4, `unbound adapter must render static opacity 1, got ${staticBoxes[0].color[3]}`);
-    assert.ok(Math.abs(staticBoxes[0].matLoc2[0]) <= 1e-4, `unbound adapter must render static transform 0, got ${staticBoxes[0].matLoc2[0]}`);
-    setAnimKernelAdapter(savedAdapter);
+    assert.ok(Math.abs(staticBoxes[0].color[3] - 1) <= 1e-4, `no keyframes provider must render static opacity 1, got ${staticBoxes[0].color[3]}`);
+    assert.ok(Math.abs(staticBoxes[0].matLoc2[0]) <= 1e-4, `no keyframes provider must render static transform 0, got ${staticBoxes[0].matLoc2[0]}`);
     staticBoot.dispose();
     staticBoot = null;
     assert.equal(getAnimKernelAdapter(), null);

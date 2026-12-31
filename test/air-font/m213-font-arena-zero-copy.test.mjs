@@ -4,8 +4,8 @@
 // fail-closed and escapes to an owned backing store only when the Font slot is
 // restaged (code points / new font), so the fs_* ABI surface and results stay
 // byte-identical. Covers the raw fs_* exports, the over-cap refusal / failed
-// parse atomicity, the JS AirFontShaper bridge and the 18-export / 0-import
-// standalone wasm contract.
+// parse atomicity, the JS AirFontShaper bridge and the unified-core fs_*
+// surface (0 imports / ABI 5 / single memory).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -14,7 +14,7 @@ import { createFontShaper } from '../../src/air-font/font-shaper.mjs';
 import { buildMinimalTtf } from './fixture.mjs';
 
 const WASM_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
 );
 const ARENA_MAX_BYTES = 64 * 1024 * 1024;
 const SLOT_ALIGN = 64;
@@ -184,16 +184,17 @@ test('M213 raw ABI: size reuse survives restage escape (P1-1)', () => {
   closeTo(ex.fs_line_height_px(), 32.0);
 });
 
-test('M213 wasm contract: committed audit_font_shaper.wasm stays 18 exports / 0 imports', () => {
+test('M213 wasm contract: unified core carries the 18 fs_* exports / 0 imports / 1 memory', () => {
   const mod = new WebAssembly.Module(WASM_BYTES);
   assert.equal(WebAssembly.Module.imports(mod).length, 0);
-  const names = WebAssembly.Module.exports(mod).map((e) => e.name).sort();
-  assert.equal(names.length, 18);
-  const expected = [
-    '__data_end',
-    '__heap_base',
+  const entries = WebAssembly.Module.exports(mod);
+  const fsNames = entries.filter((e) => e.kind === 'function' && e.name.startsWith('fs_')).map((e) => e.name).sort();
+  const expectedFs = [
     'fs_advance_of',
     'fs_ascender_px',
+    'fs_atlas_plan',
+    'fs_atlas_plan_output_len',
+    'fs_atlas_plan_output_ptr',
     'fs_check_shaping',
     'fs_descender_px',
     'fs_fill_advances',
@@ -207,7 +208,12 @@ test('M213 wasm contract: committed audit_font_shaper.wasm stays 18 exports / 0 
     'fs_output_ptr',
     'fs_parse_face',
     'fs_units_per_em',
-    'memory',
   ];
-  assert.deepEqual(names, expected);
+  assert.deepEqual(fsNames, expectedFs);
+  const memoryExports = entries.filter((e) => e.kind === 'memory');
+  assert.equal(memoryExports.length, 1, 'exactly one memory export');
+  assert.equal(memoryExports[0].name, 'memory');
+  const instance = new WebAssembly.Instance(mod, {});
+  assert.equal(instance.exports.air_core_abi_version(), 5);
+  assert.equal(instance.exports.air_core_capabilities() >>> 0, 0x7ffffffe);
 });

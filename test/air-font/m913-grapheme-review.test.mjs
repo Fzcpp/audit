@@ -17,7 +17,7 @@ const hasRealFonts = existsSync(SEG_PATH) && existsSync(MSYH_PATH);
 
 function wasmBytes() {
   return new Uint8Array(readFileSync(new URL(
-    '../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url,
+    '../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url,
   )));
 }
 

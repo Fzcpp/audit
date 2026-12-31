@@ -7,14 +7,13 @@
 // `ensureSpaceFor` / `fitsBlankPage`) for a fresh atlas with
 // `overflowPolicy: 'fail'`. The JS implementation stays the oracle; this adapter only consumes the
 // `fs_atlas_plan` / `fs_atlas_plan_output_ptr` / `fs_atlas_plan_output_len`
-// exports. The atlas-plan slice exports are included in the unified `dist-v5`
-// artifact (`crates/audit-core/dist-v5/audit_core.wasm`, the default artifact in
-// `ATLAS_PLAN_ABI.ARTIFACT`) alongside `fs_input_ensure_capacity` and shared
-// `memory`; standalone `crates/audit-font-shaper/dist-atlas-plan` builds also
-// carry them. Export availability is feature-detected at runtime through the
-// adapter (`hasAtlasPlanExports` / `createAtlasPlanKernel`), so a binding
-// without the atlas-plan exports (such as the 18-export standalone
-// `crates/audit-font-shaper/dist/audit_font_shaper.wasm`) is rejected fail-closed.
+// exports. The atlas-plan slice exports live in the unified `dist-v5`
+// artifact (`crates/audit-core/dist-v5/audit_core.wasm`, the default artifact
+// in `ATLAS_PLAN_ABI.ARTIFACT`) alongside `fs_input_ensure_capacity` and shared
+// `memory`; the standalone `audit-font-shaper` dist builds are retired.
+// Export availability is feature-detected at runtime through the adapter
+// (`hasAtlasPlanExports` / `createAtlasPlanKernel`), so a binding without the
+// atlas-plan exports is rejected fail-closed.
 //
 // ABI contract (see `crates/audit-font-shaper/ATLAS_PLAN_ABI.md`):
 //   - request staging reuses the shared `audit-arena` Font slot protocol:
@@ -145,8 +144,7 @@ function readFunction(exportsTable, name) {
  * Whether an exports table carries the full `atlas-plan` additive surface
  * (`fs_atlas_plan` + output pointer/length + shared Font slot staging).
  * The unified `dist-v5` artifact (`ATLAS_PLAN_ABI.ARTIFACT`) returns `true`;
- * a standalone `dist/audit_font_shaper.wasm` built without `atlas-plan`
- * returns `false`.
+ * a binding without the atlas-plan exports returns `false`.
  */
 export function hasAtlasPlanExports(exports) {
   if (!isObjectLike(exports)) return false;

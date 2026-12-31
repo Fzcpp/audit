@@ -9,7 +9,7 @@ import { createGlyphAtlas, emitGlyphQuads } from '../../src/air-font/glyph-atlas
 import { layoutText, isCjkCodePoint } from '../../src/air-font/text-layout.mjs';
 import { createGlyphRasterizer } from '../../src/air-platform/browser-glyph-rasterizer.mjs';
 
-const WASM_URL = new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
 
 function readWasmBytes() {
   return new Uint8Array(fs.readFileSync(WASM_URL));
