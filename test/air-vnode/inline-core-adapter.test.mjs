@@ -1,10 +1,9 @@
 /**
  * M507 PARSE-1c JS inline core adapter + style.mjs wiring tests (M571 CSSOM kernel-only).
  *
- * Self-contained Node suite (no cargo): instantiates committed
- * `crates/audit-style-kernel/dist-inline-parse/audit_style_kernel.wasm` (adapter
- * unit tests) and `crates/audit-core/dist-v5/audit_core.wasm` (CSSOM behavior,
- * including `serializeEntries`), and exercises:
+ * Self-contained Node suite (no cargo): instantiates the committed unified core
+ * `crates/audit-core/dist-v5/audit_core.wasm` (adapter unit tests and CSSOM
+ * behavior, including `serializeEntries`), and exercises:
  *   1. ABI / version / export-surface validation and fail-closed typed
  *      errors for missing / partial / non-callable / wrong-ABI / invalid
  *      memory bindings;
@@ -51,9 +50,6 @@ import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { toCamelStyleProp } from '../../src/air-vnode/helpers.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-inline-parse/audit_style_kernel.wasm', import.meta.url),
-);
-const V5_WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
 const STYLE_SOURCE_PATH = fileURLToPath(new URL('../../src/air-vnode/style.mjs', import.meta.url));
@@ -64,10 +60,7 @@ const instance = new WebAssembly.Instance(wasmModule, {});
 const ex = instance.exports;
 const binding = { exports: ex, memory: ex.memory };
 
-const v5Instance = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(V5_WASM_PATH))),
-  {},
-);
+const v5Instance = new WebAssembly.Instance(wasmModule, {});
 const v5Ex = v5Instance.exports;
 const v5Binding = { exports: v5Ex, memory: v5Ex.memory };
 const v5Adapter = createInlineCoreAdapter(v5Binding);
@@ -99,7 +92,7 @@ function withProvider(provider, fn) {
 // 1. ABI / version / exports validation
 // ---------------------------------------------------------------------------
 
-test('M507 adapter: committed inline-parse wasm binds, ABI version 1, required exports callable', () => {
+test('M507 adapter: committed unified core wasm binds, ABI version 1, required exports callable', () => {
   assert.equal(INLINE_CORE_ADAPTER_ABI_VERSION, 1);
   assert.equal(ex.air_style_inline_abi_version() >>> 0, INLINE_CORE_ADAPTER_ABI_VERSION);
   assert.equal(WebAssembly.Module.imports(wasmModule).length, 0);

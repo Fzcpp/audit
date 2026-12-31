@@ -2,8 +2,7 @@
  * M511 PARSE-1d value core adapter tests.
  *
  * Self-contained (no cargo, never skipped): instantiates the committed
- * `values-parse` profile wasm
- * (`crates/audit-style-kernel/dist-values-parse/audit_style_kernel.wasm`)
+ * unified core `crates/audit-core/dist-v5/audit_core.wasm`
  * through `WebAssembly.instantiate` and exercises
  * `src/air-style/value-core-adapter.mjs`:
  *   1. binding validation (missing / partial exports, wrong ABI, bad memory);
@@ -45,7 +44,7 @@ import { parseColor, parseFilterList, parseLength } from '../../src/air-style/va
 import { parseTransform } from '../../src/air-style/resolver.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-values-parse/audit_style_kernel.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
 const wasmBytes = new Uint8Array(readFileSync(WASM_PATH));
 const wasmModule = new WebAssembly.Module(wasmBytes);
@@ -146,7 +145,7 @@ test('M511 value core adapter exports constants, frozen error map and 13 require
 // 1. Binding validation
 // ---------------------------------------------------------------------------
 
-test('M511 binding validation: accepts real dist-values-parse exports+memory and raw exports', () => {
+test('M511 binding validation: accepts real unified-core value exports+memory and raw exports', () => {
   const adapter = createValueCoreAdapter({ exports: realExports, memory: realMemory });
   assert.equal(isValueCoreAdapter(adapter), true);
   assert.equal(adapter.name, 'value-core-adapter');

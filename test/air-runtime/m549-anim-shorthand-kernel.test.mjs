@@ -4,9 +4,8 @@
  * / `.parseTransitionShorthand`) when a provider is bound, and falls back to the
  * values.mjs oracle only when no provider is bound.
  *
- * Self-contained (no cargo, never skipped): instantiates the committed `values-ext`
- * profile wasm
- * (`crates/audit-style-kernel/dist-values-ext/audit_style_kernel.wasm`) and drives
+ * Self-contained (no cargo, never skipped): instantiates the committed unified
+ * core `crates/audit-core/dist-v5/audit_core.wasm` and drives
  * the public resolver/running-state surfaces:
  *   1. bound vs unbound parity across 45+ animation shorthands and 30+ transition
  *      shorthands (name-first vs duration-first, multi-comma lists, steps()/
@@ -48,7 +47,7 @@ import {
 } from '../../src/air-runtime/render-plan-anim-records.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-values-ext/audit_style_kernel.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
 const wasmBytes = new Uint8Array(readFileSync(WASM_PATH));
 const wasmModule = new WebAssembly.Module(wasmBytes);

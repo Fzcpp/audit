@@ -61,7 +61,7 @@ import { buildTestTtf } from './helpers.mjs';
 const priorValueProvider = getValueCoreAdapterProvider();
 const valueCoreInstance = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(fs.readFileSync(
-    new URL('../../crates/audit-style-kernel/dist-values-ext/audit_style_kernel.wasm', import.meta.url),
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
   ))),
   {},
 );

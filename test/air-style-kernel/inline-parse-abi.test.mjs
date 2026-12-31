@@ -1,9 +1,9 @@
 /**
  * M501 PARSE-1c: inline CSSOM parse + shorthand expansion ABI contract tests.
  *
- * Reads the committed `inline-parse` feature profile wasm
- * (`crates/audit-style-kernel/dist-inline-parse/audit_style_kernel.wasm`,
- * built with `--features inline-parse`) and verifies the bounded
+ * Reads the committed unified core wasm
+ * (`crates/audit-core/dist-v5/audit_core.wasm`, which links the `inline-parse`
+ * kernel) and verifies the bounded
  * `air_style_inline_*` C ABI over `src/inline.rs` + `src/inline_grammar.rs`
  * (Rust port of `src/air-vnode/style.mjs` parseCssText/_applyCssText/_setProp
  * /SHORTHAND_LONGHANDS expansion and `src/air-vnode/style-grammar.mjs`).
@@ -40,10 +40,7 @@ import {
 } from '../../src/air-vnode/style-grammar.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-inline-parse/audit_style_kernel.wasm', import.meta.url),
-);
-const DEFAULT_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
 
 const INLINE_ABI_VERSION = 1;
@@ -223,41 +220,21 @@ function assertParseParity(css) {
   return wasm.entries;
 }
 
-test('M501 inline-parse dist: 0 imports, 11 inline exports, ABI version 1, default dist untouched', () => {
+test('M501 unified core: 0 imports, 11 inline exports, ABI version 1', () => {
   assert.deepEqual(
     WebAssembly.Module.imports(inlineProfile.module),
     [],
-    'inline-parse dist must have 0 imports',
+    'unified core must have 0 imports',
   );
   const names = WebAssembly.Module.exports(inlineProfile.module).map((entry) => entry.name);
-  assert.equal(names.filter((n) => n.startsWith('air_style_')).length, 26, '15 default + 11 inline functions');
-  assert.equal(names.length, 29, 'memory + __data_end + __heap_base + 26 functions');
   for (const name of INLINE_EXPORTS) {
-    assert.ok(names.includes(name), `inline-parse dist must export ${name}`);
-  }
-  for (const name of names) {
-    assert.ok(
-      name === 'memory' || name === '__data_end' || name === '__heap_base' || name.startsWith('air_style_'),
-      `unexpected wasm export ${name}`,
-    );
+    assert.ok(names.includes(name), `unified core must export ${name}`);
   }
   assert.equal(ex.air_style_inline_abi_version() >>> 0, INLINE_ABI_VERSION);
   assert.equal(ex.air_style_abi_version() >>> 0, 1);
   for (const name of INLINE_EXPORTS) {
     assert.equal(typeof ex[name], 'function', `${name} must be a function`);
   }
-
-  // Default-off feature: the committed default dist keeps its 15/18 surface
-  // and exposes no inline parse exports.
-  const defaultModule = loadModule(DEFAULT_WASM_PATH).module;
-  const defaultNames = WebAssembly.Module.exports(defaultModule).map((entry) => entry.name);
-  assert.equal(defaultNames.filter((n) => n.startsWith('air_style_')).length, 15);
-  assert.equal(defaultNames.length, 18);
-  assert.equal(
-    defaultNames.some((n) => n.startsWith('air_style_inline_')),
-    false,
-    'default dist must not export inline functions while inline-parse is off',
-  );
 });
 
 test('M501 parseCssText: comments, quotes, url(), escapes, !important, custom/vendor names', () => {

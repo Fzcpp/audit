@@ -1,11 +1,9 @@
 /**
  * M542 value and inline core adapter ext-method tests.
  *
- * Self-contained (no cargo, never skipped): instantiates the committed
- * `values-parse-ext,inline-parse-ext` profile wasm
- * (`crates/audit-style-kernel/dist-values-ext/audit_style_kernel.wasm`, 52
- * exports: the 11 base values exports + 9 values-parse-ext + 11 inline +
- * 3 inline-parse-ext) and exercises:
+ * Self-contained (no cargo, never skipped): instantiates the committed unified
+ * core `crates/audit-core/dist-v5/audit_core.wasm` (the 11 base values exports
+ * + 9 values-parse-ext + 11 inline + 3 inline-parse-ext) and exercises:
  *   1. the 9 new value adapter methods (parseShadowList, parseFontStyle,
  *      parseGradient, parseObjectPosition, parseBackgroundPosition,
  *      parseBackgroundSize, parseClipPath, parseAnimationShorthand,
@@ -14,15 +12,15 @@
  *   2. strict / null-on-invalid status mapping, currentColor, lengthCtx
  *      handling, non-enumerable clip-path refBox parity;
  *   3. limit (status 4) and bad-UTF-8 (status 3) typed ValueCoreAdapterError;
- *   4. missing-ext fail-closed on the plain 11-export
- *      `dist-values-parse` binding (factory still constructs; ext calls
- *      throw MISSING_EXPORTS, never JS fallback);
+ *   4. missing-ext fail-closed on a base-only binding (the 11 base value
+ *      exports only; factory still constructs, ext calls throw
+ *      MISSING_EXPORTS, never JS fallback);
  *   5. memory-view refresh safety (in-call memory.grow + mutated memory after
  *      return);
  *   6. inline `serializeEntries` parity with style.mjs `serializeStyleEntries`
  *      (round-trip, background synthesis, priority), clean staging /
- *      zero cross-call contamination, and missing-ext fail-closed on the plain
- *      `dist-inline-parse` binding.
+ *      zero cross-call contamination, and missing-ext fail-closed on a
+ *      binding without the inline serialize exports.
  */
 
 import test, { after, before } from 'node:test';
@@ -56,13 +54,7 @@ import {
 import { serializeStyleEntries } from '../../src/air-vnode/style.mjs';
 
 const EXT_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-values-ext/audit_style_kernel.wasm', import.meta.url),
-);
-const PLAIN_VALUE_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-values-parse/audit_style_kernel.wasm', import.meta.url),
-);
-const PLAIN_INLINE_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-inline-parse/audit_style_kernel.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
 
 const extModule = new WebAssembly.Module(new Uint8Array(readFileSync(EXT_WASM_PATH)));
@@ -70,7 +62,7 @@ const extExports = new WebAssembly.Instance(extModule, {}).exports;
 const extMemory = extExports.memory;
 const extAdapter = createValueCoreAdapter({ exports: extExports, memory: extMemory });
 
-// The style.mjs JS oracle is kernel-only now; bind it to its own ext-wasm
+// The style.mjs JS oracle is kernel-only now; bind it to its own wasm
 // instance so oracle calls never reset the state of the adapter under test.
 const oracleInlineExports = new WebAssembly.Instance(extModule, {}).exports;
 const initialInlineProvider = getInlineCoreAdapterProvider();
@@ -81,14 +73,35 @@ after(() => {
   setInlineCoreAdapterProvider(initialInlineProvider);
 });
 
-const plainValueExports = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(PLAIN_VALUE_WASM_PATH))),
-  {},
-).exports;
-const plainInlineExports = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(PLAIN_INLINE_WASM_PATH))),
-  {},
-).exports;
+// Base-only binding: the unified core exports minus the 9 values-parse-ext
+// functions and minus the inline serialize exports. Constructing an adapter
+// from it still succeeds; ext methods must fail closed with MISSING_EXPORTS.
+const VALUE_EXT_EXPORTS = [
+  'air_style_value_parse_shadow_list',
+  'air_style_value_parse_font_style',
+  'air_style_value_parse_gradient',
+  'air_style_value_parse_object_position',
+  'air_style_value_parse_background_position',
+  'air_style_value_parse_background_size',
+  'air_style_value_parse_clip_path',
+  'air_style_value_parse_animation_shorthand',
+  'air_style_value_parse_transition_shorthand',
+];
+const INLINE_SERIALIZE_EXPORTS = [
+  'air_style_inline_serialize_entries',
+  'air_style_inline_serialize_result_ptr',
+  'air_style_inline_serialize_result_len',
+];
+function withoutExports(source, names) {
+  const copy = { memory: source.memory };
+  for (const key of Object.keys(source)) {
+    if (key === 'memory' || names.includes(key)) continue;
+    copy[key] = source[key];
+  }
+  return copy;
+}
+const plainValueExports = withoutExports(extExports, VALUE_EXT_EXPORTS);
+const plainInlineExports = withoutExports(extExports, INLINE_SERIALIZE_EXPORTS);
 
 const LC = { parentFontSize: 16, rootFontSize: 16, viewport: { width: 1000, height: 800 } };
 
@@ -348,8 +361,7 @@ test('M542 value adapter: ext methods exist on the adapter instance and module n
     assert.equal(typeof extAdapter[name], 'function', `adapter.${name}`);
   }
   assert.equal(Object.isFrozen(extAdapter), true);
-  // The 9 ext methods are feature-detected on the committed dist-values-ext
-  // wasm (52 exports).
+  // The 9 ext methods are feature-detected on the unified core wasm.
   for (const name of [
     'air_style_value_parse_shadow_list', 'air_style_value_parse_font_style',
     'air_style_value_parse_gradient', 'air_style_value_parse_object_position',
@@ -561,10 +573,10 @@ test('M542 bad UTF-8: status 3 maps to BAD_UTF8 on an ext method', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 5. Missing-ext fail-closed on the plain 11-export dist-values-parse binding
+// 5. Missing-ext fail-closed on a base-only values binding
 // ---------------------------------------------------------------------------
 
-test('M542 missing-ext: plain dist-values-parse binding still constructs; ext calls throw MISSING_EXPORTS', () => {
+test('M542 missing-ext: base-only values binding still constructs; ext calls throw MISSING_EXPORTS', () => {
   const adapter = createValueCoreAdapter({ exports: plainValueExports, memory: plainValueExports.memory });
   // Base methods still work on the plain binding.
   assert.deepEqual(adapter.parseLength('12.5px'), { value: 12.5, unit: 'px' });

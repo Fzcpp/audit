@@ -1,9 +1,9 @@
 /**
  * M523: complete 149 CSS named colors in the Rust values kernel.
  *
- * Reads the committed `values-parse` profile wasm
- * (`crates/audit-style-kernel/dist-values-parse/audit_style_kernel.wasm`,
- * built with `--features values-parse`) and verifies that
+ * Reads the committed unified core wasm
+ * (`crates/audit-core/dist-v5/audit_core.wasm`, which links the `values-parse`
+ * kernel) and verifies that
  * `air_style_value_parse_color` resolves every one of the 149 CSS named
  * colors (148 named colors + `transparent`) to the exact RGBA values in the
  * canonical `NAMED_COLORS` map in `src/air-style/values.mjs`, so the host
@@ -27,10 +27,7 @@ import { NAMED_COLORS } from '../../src/air-style/values.mjs';
 import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
 
 const VALUES_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-values-parse/audit_style_kernel.wasm', import.meta.url),
-);
-const DEFAULT_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
 const GRAMMAR_PATH = fileURLToPath(
   new URL('../../crates/audit-style-kernel/src/inline_grammar.rs', import.meta.url),
@@ -65,7 +62,6 @@ function loadWasm(path) {
 }
 
 const valuesModule = loadWasm(VALUES_WASM_PATH);
-const defaultModule = loadWasm(DEFAULT_WASM_PATH);
 const valuesExports = new WebAssembly.Instance(valuesModule, {}).exports;
 
 function stageText(text) {
@@ -136,30 +132,13 @@ const NAMES_MIXED = NAMES.map((name) =>
   [...name].map((ch, index) => (index % 2 === 0 ? ch.toUpperCase() : ch)).join(''),
 );
 
-test('M523 values-parse dist: 0 imports, 29 exports, ABI version 1, default dist has no value surface', () => {
-  assert.deepEqual(WebAssembly.Module.imports(valuesModule), [], 'values-parse dist must have 0 imports');
+test('M523 unified core: 0 imports, value exports present, ABI version 1', () => {
+  assert.deepEqual(WebAssembly.Module.imports(valuesModule), [], 'unified core must have 0 imports');
   const names = WebAssembly.Module.exports(valuesModule).map((entry) => entry.name);
-  assert.equal(names.length, 29, 'memory + __data_end + __heap_base + 26 air_style_* functions');
-  assert.equal(names.filter((n) => n.startsWith('air_style_')).length, 26, '15 default + 11 value functions');
   for (const name of VALUE_EXPORTS) {
-    assert.ok(names.includes(name), `values-parse dist must export ${name}`);
-  }
-  for (const name of names) {
-    assert.ok(
-      name === 'memory' || name === '__data_end' || name === '__heap_base' || name.startsWith('air_style_'),
-      `unexpected wasm export ${name}`,
-    );
+    assert.ok(names.includes(name), `unified core must export ${name}`);
   }
   assert.equal(valuesExports.air_style_value_abi_version() >>> 0, VALUE_ABI_VERSION);
-
-  const defaultNames = WebAssembly.Module.exports(defaultModule).map((entry) => entry.name);
-  assert.equal(defaultNames.length, 18, 'default dist stays 15 functions / 18 exports');
-  assert.deepEqual(WebAssembly.Module.imports(defaultModule), [], 'default dist must have 0 imports');
-  assert.equal(
-    defaultNames.some((n) => n.startsWith('air_style_value_')),
-    false,
-    'default dist does not expose the values-parse surface; dist-values-parse carries color parsing',
-  );
 });
 
 test('M523 named color table: values.mjs has 149 entries matching inline_grammar.rs NAMED_COLORS', () => {
@@ -213,7 +192,7 @@ test('M523 kernel named color parse trims surrounding whitespace and rejects unk
   assertColorMatches(withCurrent.color, current, 'currentcolor');
 });
 
-test('M523 value core adapter over dist-values-parse needs zero JS named-color fallback', () => {
+test('M523 value core adapter over the unified core needs zero JS named-color fallback', () => {
   const adapter = createValueCoreAdapter(valuesExports);
   for (const name of NAMES) {
     const actual = adapter.parseColor(name);
