@@ -69,13 +69,15 @@ test('air-canvas-host src modules have zero node: imports, bare DOM globals, eva
       const spec = m[1];
       // M1464: canvas-backend.mjs converges CSS color parsing (incl.
       // parseShadowColorAlpha) onto the canonical air-style/values.mjs
-      // parseColor; that single import is explicitly allowed. Every other
-      // cross-layer import stays banned.
+      // parseColor; that single import is explicitly allowed. M535 adds the
+      // value-core adapter bridge (lazy kernel parseColor when a provider is
+      // bound). Every other cross-layer import stays banned.
       const allowed =
         spec.startsWith('./') ||
         spec.startsWith('../air-contracts/') ||
         spec.startsWith('../air-texture/') ||
-        spec === '../air-style/values.mjs';
+        spec === '../air-style/values.mjs' ||
+        spec === '../air-style/value-core-adapter.mjs';
       assert.ok(allowed, `${file} has disallowed import "${spec}"`);
     }
   }

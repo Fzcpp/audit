@@ -226,6 +226,7 @@ import {
   OUTLINE_STYLE,
 } from './shaders.mjs';
 import { parseColor as parseCanonicalColor } from '../air-style/values.mjs';
+import { resolveValueCoreAdapter } from '../air-style/value-core-adapter.mjs';
 
 function attribOffset(name) {
   const found = INSTANCE_ATTRIBS.find((a) => a.name === name);
@@ -410,12 +411,48 @@ function resolveShadowLayerColor(colorRaw) {
 // the historical error split — strings shaped like a color function/hex
 // throw RangeError, everything else throws TypeError. `currentColor` is
 // forwarded as the canonical second argument when the caller supplies it.
+// M535: when a value-core adapter provider is bound, string parsing goes
+// through the Rust values-parse kernel (`air_style_value_parse_color`) only —
+// typed ValueCoreAdapterError kernel failures propagate (fail closed, never
+// replaced by the JS oracle) and the kernel `{ r, g, b, a }` record is
+// converted to the [r, g, b, a] array shape every batch consumer reads. The
+// string memo is bypassed while the adapter is bound so a cached oracle
+// result can never stand in for the kernel.
 const COLOR_FUNCTION_SHAPE_RE = /^(?:#|rgba?\s*\(|hsla?\s*\(|hwb\s*\(|lab\s*\(|lch\s*\(|oklab\s*\(|oklch\s*\(|color\s*\(|color-mix\s*\()/i;
 // M51: bounded memo for repeated string colors (palettes repeat across
 // instances every frame). Fresh arrays are returned on every call so callers
 // that mutate the result can never corrupt the cache.
 const PARSE_COLOR_STRING_CACHE = new Map();
 const PARSE_COLOR_STRING_CACHE_MAX = 512;
+
+function adapterCurrentColorOption(currentColor) {
+  if (currentColor === null || currentColor === undefined) return null;
+  if (typeof currentColor === 'string') return currentColor;
+  if (typeof currentColor === 'object' && !Array.isArray(currentColor) && !ArrayBuffer.isView(currentColor)) {
+    const r = currentColor.r;
+    const g = currentColor.g;
+    const b = currentColor.b;
+    const a = currentColor.a === undefined ? 1 : currentColor.a;
+    if ([r, g, b, a].every((v) => typeof v === 'number' && Number.isFinite(v))) {
+      return { r, g, b, a };
+    }
+  }
+  return null;
+}
+
+function parseColorStringViaKernelOrOracle(text, currentColor, adapter) {
+  if (adapter !== null) {
+    const option = adapterCurrentColorOption(currentColor);
+    const parsed = option === null
+      ? adapter.parseColor(text)
+      : adapter.parseColor(text, { currentColor: option });
+    return parsed === null || parsed === undefined
+      ? null
+      : [parsed.r, parsed.g, parsed.b, parsed.a];
+  }
+  const parsed = parseCanonicalColor(text, currentColor);
+  return parsed ? [parsed.r, parsed.g, parsed.b, parsed.a] : null;
+}
 
 export function parseColor(input, currentColor = null) {
   if (Array.isArray(input) || ArrayBuffer.isView(input)) {
@@ -436,18 +473,20 @@ export function parseColor(input, currentColor = null) {
     ];
   }
   if (typeof input === 'string') {
-    if (currentColor === null) {
+    const adapter = resolveValueCoreAdapter();
+    if (adapter === null && currentColor === null) {
       const cached = PARSE_COLOR_STRING_CACHE.get(input);
       if (cached !== undefined) return cached.slice();
     }
-    const parsed = parseCanonicalColor(input, currentColor);
-    if (parsed) {
-      const out = [parsed.r, parsed.g, parsed.b, parsed.a];
-      if (currentColor === null && PARSE_COLOR_STRING_CACHE.size < PARSE_COLOR_STRING_CACHE_MAX) {
+    const out = parseColorStringViaKernelOrOracle(input, currentColor, adapter);
+    if (out) {
+      if (adapter === null && currentColor === null && PARSE_COLOR_STRING_CACHE.size < PARSE_COLOR_STRING_CACHE_MAX) {
         PARSE_COLOR_STRING_CACHE.set(input, out.slice());
       }
       return out;
     }
+    // Both parsers rejected the string; the regex only classifies the error
+    // type (color-function/hex shape -> RangeError, otherwise TypeError).
     if (COLOR_FUNCTION_SHAPE_RE.test(input.trim())) {
       throw new RangeError(`parseColor: invalid functional color ${input}`);
     }

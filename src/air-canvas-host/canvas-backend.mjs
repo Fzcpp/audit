@@ -223,6 +223,10 @@
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
 import { parseColor as parseCanonicalColor } from '../air-style/values.mjs';
+import {
+  ValueCoreAdapterError,
+  resolveValueCoreAdapter,
+} from '../air-style/value-core-adapter.mjs';
 
 export const CANVAS_DEFAULT_WIDTH = 300;
 export const CANVAS_DEFAULT_HEIGHT = 150;
@@ -272,6 +276,18 @@ export function shadowHaloExtent(shadowBlur) {
 // historical nibble/15 reading (canonical hex duplicates nibbles to
 // /255, i.e. 8/15 for #0ff8; both forms agree to <1e-12 there but the
 // tracker historically reported a/15, so that branch stays local).
+// M535: when a value-core adapter provider is bound, the canonical parse
+// below goes through the Rust values-parse kernel (`air_style_value_parse_color`)
+// and only the kernel's `a` channel is consumed (the adapter `{ r, g, b, a }`
+// record matches the canonical oracle shape field-for-field, so no array
+// conversion is needed here). Kernel failures (typed ValueCoreAdapterError:
+// status 11/12, bad UTF-8, throwing export, invalid provider binding) are
+// rethrown instead of degrading to NaN — the tracker must never substitute a
+// guessed alpha when the kernel path is active. With no provider bound the
+// canonical oracle runs unchanged. The local `''`/`transparent` sentinels and
+// the 4-digit-hex nibble/15 reading stay local: they are not grammar
+// duplicates, and the f32 kernel record would lose the exact nibble/15
+// precision the M980 pin asserts.
 export function parseShadowColorAlpha(color) {
   try {
     if (typeof color !== 'string') return NaN;
@@ -283,14 +299,18 @@ export function parseShadowColorAlpha(color) {
         return parseInt(hex[3], 16) / 15;
       }
     }
-    const parsed = parseCanonicalColor(color, null);
+    const adapter = resolveValueCoreAdapter();
+    const parsed = adapter !== null
+      ? adapter.parseColor(color)
+      : parseCanonicalColor(color, null);
     if (parsed) return parsed.a;
     // Any other non-empty identifier (named color outside the canonical
     // subset / currentColor / system keyword): the host parser owns the
     // verdict. Report opaque (1) only for a plain identifier token;
     // anything else is unparseable here.
     return /^[a-z][a-z0-9-]*$/.test(s) ? 1 : NaN;
-  } catch {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return NaN;
   }
 }
