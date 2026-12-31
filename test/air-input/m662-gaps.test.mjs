@@ -3,7 +3,7 @@
  * tabindex, disableable-only disabled, form-scoped radio groups, first-summary rule,
  * :focus-visible/:focus-within modality sync, scroll-into-view on bridge focus.
  */
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
@@ -17,6 +17,28 @@ import {
 } from '../../src/air-input/index.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { getHitCore } from './helpers.mjs';
+
+import { readFileSync } from 'node:fs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+);
+const coreAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const previousInlineProvider = getInlineCoreAdapterProvider();
+
+before(() => {
+  setInlineCoreAdapterProvider(coreAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousInlineProvider);
+});
 const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });
 
 function docWith(html) {
