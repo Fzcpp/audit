@@ -1,5 +1,6 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   collectTabOrder,
@@ -12,6 +13,26 @@ import {
   tabIndexOf,
 } from '../../src/air-input/index.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+);
+const coreAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const previousProvider = getInlineCoreAdapterProvider();
+
+before(() => {
+  setInlineCoreAdapterProvider(coreAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousProvider);
+});
 
 function docWith(html) {
   const d = createVirtualDocument();
