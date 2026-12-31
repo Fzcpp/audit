@@ -12,12 +12,66 @@
 //   - rev 2 word 126/127 extras grammar (known mask, enum ranges, textGradient
 //     presence bit) fails closed on violation;
 //   - rev 3+ stays rejected fail-closed.
+//   - rev 4+ stays rejected fail-closed (rev 3 is accepted since M455).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { setDefaultLayoutWasmSource, createRustLayout } from '../../src/air-layout/rust-layout.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
-import { el, text, layout, charMeasurer } from './helpers.mjs';
+
+function len(spec) {
+  if (typeof spec === 'number') return spec;
+  const s = String(spec).trim().toLowerCase();
+  if (s === 'auto') return 'auto';
+  if (s.endsWith('%')) return { value: Number(s.slice(0, -1)), unit: 'percent' };
+  if (s.endsWith('px')) return { value: Number(s.slice(0, -2)), unit: 'px' };
+  return { value: Number(s), unit: 'px' };
+}
+
+const LENGTH_PROPS = [
+  'left', 'top', 'right', 'bottom', 'width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
+  'marginTop', 'marginRight', 'marginBottom', 'marginLeft',
+  'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+  'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+];
+const ENUM_PROPS = ['display', 'position', 'boxSizing', 'overflowX', 'overflowY', 'flexDirection', 'flexWrap', 'alignItems', 'justifyContent', 'whiteSpace'];
+const SCALAR_PROPS = ['flexGrow', 'flexShrink', 'fontSize', 'opacity'];
+
+function makeStyle(spec = {}) {
+  const fields = {};
+  for (const prop of LENGTH_PROPS) if (spec[prop] !== undefined) fields[prop] = len(spec[prop]);
+  for (const prop of ENUM_PROPS) if (spec[prop] !== undefined) fields[prop] = spec[prop];
+  for (const prop of SCALAR_PROPS) if (spec[prop] !== undefined) fields[prop] = spec[prop];
+  if (spec.overflow !== undefined) { fields.overflowX = spec.overflow; fields.overflowY = spec.overflow; }
+  if (spec.lineHeight !== undefined) fields.lineHeight = { value: spec.lineHeight, unit: 'px' };
+  return encodeStyleRecordV2(fields);
+}
+
+function el(styleSpec, children = [], extra = {}) {
+  const record = makeStyle(styleSpec || {});
+  return Object.assign({ tag: 'DIV', nodeType: 1, children, childNodes: children, record }, extra);
+}
+
+function text(value, styleSpec = {}) {
+  const record = makeStyle(styleSpec);
+  return { type: 'text', text: value, record, styleRecordV2: record };
+}
+
+const getStyleRecord = (node) => (node && node.record ? node.record : null);
+
+function layout(root, options = {}) {
+  const { viewport = { width: 800, height: 600 }, ...rest } = options;
+  const engine = createRustLayout();
+  try {
+    return engine.layoutTree(root, { getStyleRecord, viewport, ...rest });
+  } finally {
+    engine.dispose();
+  }
+}
+
+function charMeasurer(charWidth = 10, lineHeight = 20) {
+  return (input) => ({ width: input.text.length * charWidth, height: lineHeight });
+}
 
 setDefaultLayoutWasmSource(new Uint8Array(
   fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url)),
@@ -219,7 +273,7 @@ test('M438 parity: rev2 row with extras lays out identically to its rev1 twin', 
 // ---------------------------------------------------------------------------
 
 const REJECT_CASES = [
-  ['unsupported rev 3', (words) => { words[W.rev] = 3; }],
+  ['unsupported rev 4', (words) => { words[W.rev] = 4; }],
   ['unsupported rev u32 max', (words) => { words[W.rev] = 0xffffffff; }],
   ['rev2 extrasFlags reserved bit 20', (words) => { words[W.extrasFlags] = 1 << 20; }],
   ['rev2 extrasFlags high bit 31', (words) => { words[W.extrasFlags] = 0x80000000; }],
@@ -252,9 +306,9 @@ for (const [name, mutate] of REJECT_CASES) {
   });
 }
 
-test('M438 bridge: rev3 record falls back to the default style, no crash', () => {
-  const child = v2Node(wordsFor(3, { display: 'block', width: 123, height: 45 }));
-  const root = v2Node(wordsFor(3, { display: 'block', width: 400, height: 100 }), [child]);
+test('M438 bridge: rev4 record falls back to the default style, no crash', () => {
+  const child = v2Node(wordsFor(4, { display: 'block', width: 123, height: 45 }));
+  const root = v2Node(wordsFor(4, { display: 'block', width: 400, height: 100 }), [child]);
   const res = layoutRust(root, {});
-  assert.notEqual(res.nodes.get(child).w, 123, 'rev3 record must not be consumed');
+  assert.notEqual(res.nodes.get(child).w, 123, 'rev4 record must not be consumed');
 });
