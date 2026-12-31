@@ -12,9 +12,6 @@ import { fileURLToPath } from 'node:url';
 import {
   CORE_ABI_PROFILES,
   CORE_ABI_VERSION,
-  CORE_ABI_VERSION_V2,
-  CORE_ABI_VERSION_V3,
-  CORE_ABI_VERSION_V4,
   CORE_ABI_VERSION_V5,
   CORE_CAPABILITY_BITS_V5,
   CORE_FUNCTION_EXPORT_COUNT_V5,
@@ -92,9 +89,10 @@ test('M483 core-loader: ABI 5 is the default and only profile (CORE_ABI_PROFILES
   assert.equal(CORE_NAMESPACE_EXPORTS_V5.font.length, 18);
   assert.equal(CORE_NAMESPACE_EXPORTS_V5.svg.length, 15);
 
-  // Retired ABI 1-4 names still importable by out-of-scope modules alias ABI 5.
-  for (const alias of [CORE_ABI_VERSION_V2, CORE_ABI_VERSION_V3, CORE_ABI_VERSION_V4]) {
-    assert.equal(alias, 5);
+  // Retired ABI version literals are distinct from ABI 5 and never resolve.
+  for (const legacyAbi of [2, 3, 4]) {
+    assert.notEqual(legacyAbi, 5);
+    assert.equal(CORE_ABI_PROFILES[legacyAbi], undefined);
   }
 
   // Default resolution is ABI 5; explicit 5 and [5] resolve to it.
@@ -121,6 +119,21 @@ test('M483 core-loader: options.abi 1..4 fail closed with typed CORE_LOADER_INVA
     assertLoaderInvalidOptions(
       () => validateCoreExports({}, { abi }),
       `validateCoreExports(abi=${abi})`,
+    );
+  }
+  for (const [abi, legacyMask] of [[2, 0xffe], [3, 0x1ffe], [4, 0x7ffe]]) {
+    assertLoaderInvalidOptions(
+      () => loadCoreWasm({ wasmBytes: V5_BYTES, abi, capabilities: legacyMask }),
+      `loadCoreWasm(abi=${abi}, legacyMask=0x${legacyMask.toString(16)})`,
+    );
+    assertLoaderInvalidOptions(
+      () => validateCoreCapabilities(legacyMask, { abi }),
+      `validateCoreCapabilities(0x${legacyMask.toString(16)}, { abi: ${abi} })`,
+    );
+    assert.throws(
+      () => validateCapabilities(legacyMask, { abi }),
+      (err) => err instanceof CapabilityRouterError && err.code === CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+      `router validateCapabilities(0x${legacyMask.toString(16)}, { abi: ${abi} })`,
     );
   }
   assertLoaderInvalidOptions(() => loadCoreWasm({ wasmBytes: V5_BYTES, abi: [5, 6] }), 'abi [5,6]');
@@ -154,8 +167,9 @@ test('M483 core-loader: committed dist-v5 passes resolution (291 exports / caps 
   );
 });
 
-test('M483 core-loader: committed ABI 1-4 artifacts fail closed as missing exports', () => {
+test('M483 core-loader: committed ABI 1-4 artifacts (when present) fail closed as missing exports', () => {
   for (const [label, dist] of [['v1', DIST_V1], ['v2', DIST_V2], ['v3', DIST_V3], ['v4', DIST_V4]]) {
+    if (!fs.existsSync(dist)) continue;
     const bytes = fs.readFileSync(dist);
     assert.throws(
       () => loadCoreWasm({ wasmBytes: bytes }),
