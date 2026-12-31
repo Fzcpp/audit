@@ -45,7 +45,7 @@
  *     wrapper-declared capability mask) must report the unified core ABI
  *     version 5 (older ABI cores fail closed as `CORE_ABI_VERSION_MISMATCH`),
  *     a valid ABI 5 capability mask (reserved bit 0 clear, no bits outside the
- *     dist-v5 known mask 0x3fffffe) carrying the font namespace bit (0x10),
+ *     dist-v5 known mask 0x7ffffffe) carrying the font namespace bit (0x10),
  *     and wrapper masks must agree with export masks;
  *   - every export call is wrapped: traps become EXPORT_CALL_FAILED, malformed
  *     result types/ranges become INVALID_RESULT, and native failure statuses map
@@ -94,13 +94,13 @@ export const FONT_CORE_CAPABILITY = Object.freeze({
   RENDER_BG_GEOMETRY: 0x800000,
 });
 
-// S5-7b (M484): ABI 5 known capability mask (bits 1..25 = 0x3fffffe), the
+// S5-7b (M484): ABI 5 known capability mask (bits 1..30 = 0x7ffffffe), the
 // exact mask reported by the committed dist-v5 core. The v3/v4 constants are
 // kept as exported historical values only; validation always uses the ABI 5
 // mask.
-export const FONT_CORE_KNOWN_CAPABILITIES = 0x3fffffe;
+export const FONT_CORE_KNOWN_CAPABILITIES = 0x7ffffffe;
 export const FONT_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
-export const FONT_CORE_KNOWN_CAPABILITIES_V5 = 0x3fffffe;
+export const FONT_CORE_KNOWN_CAPABILITIES_V5 = 0x7ffffffe;
 
 export const FONT_CORE_REQUIRED_FUNCTIONS = Object.freeze([
   'fs_input_ptr',

@@ -50,30 +50,38 @@ the v1 artifact and the v2/v3 contracts stay unchanged (M382 rebuilt the
 v2/v3/v4 artifacts against the current kernels, see §10.11/§11.11/§12.7).
 
 Core ABI version 5 (M396; M439 aggregates render `abi-v10`; M456 adds layout
-`sticky-v1` and style `selector-query`) is an opt-in Cargo feature `abi-v5`
+`sticky-v1` and style `selector-query`; M518 aggregates render `abi-v13` and
+style `values-parse` + `inline-parse`) is an opt-in Cargo feature `abi-v5`
 (default off; implies `abi-v4`): it aggregates every default-off kernel
-feature slice into one exact profile — render-plan `abi-v10` (implies
-`abi-v9` -> `abi-v8` -> `abi-v7` -> `abi-v6` -> `abi-v5` -> `abi-v4` ->
-`abi-v3` -> `abi-v2`; 4 S2f + 3 S2i Stage B + 2 GEOM-1 clip + 3 COMP-1
-filter-matrix + 3 GEOM-2 bg-geometry exports on top of the 73 v4 render
-functions = 88), layout `text-layout-v1` (5 additive text-layout exports) and
-`sticky-v1` (4 additive sticky displacement exports) (= 53 layout functions),
-style `selector-parse` (8 additive selector-parse exports) and
-`selector-query` (5 additive VNODE-1b query exports, implies `selector-parse`)
-(= 33 style functions), SVG `svg-query` (6 additive SVG query exports = 15 SVG
-functions) and font-shaper `atlas-plan` (3 additive atlas-plan exports = 18
-font functions) — producing **239 function exports + 3 linker exports = 242
-exports**, `air_core_abi_version() == 5` and `air_core_capabilities() ==
-0x3fffffe` (bits 1..25: the v4 bits plus bit 15 `CAP_RENDER_S2F_CONTEXT`
-`0x8000`, bit 16 `CAP_RENDER_S2I_INSTANCE_RANGE` `0x10000`, bit 17
-`CAP_RENDER_GEOM_CLIP` `0x20000`, bit 18 `CAP_LAYOUT_TEXT` `0x40000`, bit 19
-`CAP_STYLE_SELECTOR_PARSE` `0x80000`, bit 20 `CAP_SVG_QUERY` `0x100000`, bit
-21 `CAP_FONT_ATLAS_PLAN` `0x200000`, bit 22 `CAP_RENDER_FILTER_MATRIX`
-`0x400000`, bit 23 `CAP_RENDER_BG_GEOMETRY` `0x800000`, bit 24
-`CAP_LAYOUT_STICKY_V1` `0x1000000` and bit 25 `CAP_STYLE_SELECTOR_QUERY`
-`0x2000000`). §13 specifies the additive v5 surface and its committed artifact
-`dist-v5/audit_core.wasm`; the v1, v2, v3 and v4 artifacts and contracts stay
-unchanged.
+feature slice into one exact profile — render-plan `abi-v13` (implies
+`abi-v12` -> `abi-v11` -> `abi-v10` -> `abi-v9` -> `abi-v8` -> `abi-v7` ->
+`abi-v6` -> `abi-v5` -> `abi-v4` -> `abi-v3` -> `abi-v2`; 4 S2f + 3 S2i
+Stage B + 2 GEOM-1 clip + 3 COMP-1 filter-matrix + 3 GEOM-2 bg-geometry + 3
+COMP-1a filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d group-bounds
+exports on top of the 73 v4 render functions = 101), layout `text-layout-v1`
+(5 additive text-layout exports) and `sticky-v1` (4 additive sticky
+displacement exports) (= 53 layout functions), style `selector-parse` (8
+additive selector-parse exports), `selector-query` (5 additive VNODE-1b query
+exports, implies `selector-parse`), `values-parse` (11 additive PARSE-1d
+value-parser exports) and `inline-parse` (11 additive PARSE-1c inline CSSOM
+exports) (= 55 style functions), SVG `svg-query` (6 additive SVG query
+exports = 15 SVG functions) and font-shaper `atlas-plan` (3 additive
+atlas-plan exports = 18 font functions) — producing **274 function exports +
+3 linker exports = 277 exports**, `air_core_abi_version() == 5` and
+`air_core_capabilities() == 0x7ffffffe` (bits 1..30: the v4 bits plus bit 15
+`CAP_RENDER_S2F_CONTEXT` `0x8000`, bit 16 `CAP_RENDER_S2I_INSTANCE_RANGE`
+`0x10000`, bit 17 `CAP_RENDER_GEOM_CLIP` `0x20000`, bit 18 `CAP_LAYOUT_TEXT`
+`0x40000`, bit 19 `CAP_STYLE_SELECTOR_PARSE` `0x80000`, bit 20
+`CAP_SVG_QUERY` `0x100000`, bit 21 `CAP_FONT_ATLAS_PLAN` `0x200000`, bit 22
+`CAP_RENDER_FILTER_MATRIX` `0x400000`, bit 23 `CAP_RENDER_BG_GEOMETRY`
+`0x800000`, bit 24 `CAP_LAYOUT_STICKY_V1` `0x1000000`, bit 25
+`CAP_STYLE_SELECTOR_QUERY` `0x2000000`, bit 26
+`CAP_RENDER_FILTER_STEP_MATRIX` `0x4000000`, bit 27 `CAP_RENDER_BG_CONIC`
+`0x8000000`, bit 28 `CAP_RENDER_GROUP_BOUNDS` `0x10000000`, bit 29
+`CAP_STYLE_VALUES_PARSE` `0x20000000` and bit 30 `CAP_STYLE_INLINE_PARSE`
+`0x40000000`). §13 specifies the additive v5 surface and its committed
+artifact `dist-v5/audit_core.wasm`; the v1, v2, v3 and v4 artifacts and
+contracts stay unchanged.
 
 ## 1. Module-level contract
 
@@ -1515,20 +1523,21 @@ rebuilt by M382 (see §10.11 / §11.11). Size and sha256 are provenance
 only; tests gate the export surface, ABI probe, brotli round-trip and
 manifest.
 
-## 13. Core ABI v5 (Cargo feature `abi-v5`, default off; M396, M439, M456)
+## 13. Core ABI v5 (Cargo feature `abi-v5`, default off; M396, M439, M456, M518)
 
 Core ABI version 5 is a strictly additive profile selected at compile time by
 Cargo feature `abi-v5` (default off; `default = []`; `abi-v5` implies
 `abi-v4`). It is ONE aggregated profile that enables every default-off kernel
-feature slice: the render-plan kernel's `abi-v10` (implies render `abi-v9` ->
-`abi-v8` -> `abi-v7` -> `abi-v6` -> `abi-v5` -> `abi-v4` -> `abi-v3` ->
-`abi-v2`), the layout kernel's `text-layout-v1` (implies layout `abi-v2`) and
-`sticky-v1`, the style kernel's `selector-parse` and `selector-query` (implies
-`selector-parse`), the SVG kernel's `svg-query`, and the font-shaper's
-`atlas-plan`. `ABI_VERSION` is `5`, `air_core_abi_version()` returns `5`, and
-`air_core_capabilities()` returns `0x3fffffe`. The v1 (§1–§9), v2 (§10), v3
-(§11) and v4 (§12) contracts stay authoritative for their profiles and their
-committed artifacts stay byte-identical.
+feature slice: the render-plan kernel's `abi-v13` (implies render `abi-v12` ->
+`abi-v11` -> `abi-v10` -> `abi-v9` -> `abi-v8` -> `abi-v7` -> `abi-v6` ->
+`abi-v5` -> `abi-v4` -> `abi-v3` -> `abi-v2`), the layout kernel's
+`text-layout-v1` (implies layout `abi-v2`) and `sticky-v1`, the style
+kernel's `selector-parse`, `selector-query` (implies `selector-parse`),
+`values-parse` and `inline-parse`, the SVG kernel's `svg-query`, and the
+font-shaper's `atlas-plan`. `ABI_VERSION` is `5`, `air_core_abi_version()`
+returns `5`, and `air_core_capabilities()` returns `0x7ffffffe`. The v1
+(§1–§9), v2 (§10), v3 (§11) and v4 (§12) contracts stay authoritative for
+their profiles and their committed artifacts stay byte-identical.
 
 ### 13.1 Cargo feature wiring
 
@@ -1537,11 +1546,13 @@ committed artifacts stay byte-identical.
 ```toml
 abi-v5 = [
   "abi-v4",
-  "audit-render-plan-kernel/abi-v10",
+  "audit-render-plan-kernel/abi-v13",
   "audit-layout-kernel/text-layout-v1",
   "audit-layout-kernel/sticky-v1",
   "audit-style-kernel/selector-parse",
   "audit-style-kernel/selector-query",
+  "audit-style-kernel/values-parse",
+  "audit-style-kernel/inline-parse",
   "audit-svg-kernel/svg-query",
   "audit-font-shaper/atlas-plan",
 ]
@@ -1557,34 +1568,39 @@ M456 adds the layout kernel's `sticky-v1` (4) and the style kernel's
 `selector-query` (5) features (the kernels' `core_embed` surfaces already
 carried those tables); the style kernel's `core_embed` already retained its
 `selector-parse` exports and the render kernel's `core_embed` already carried
-its `abi-v9` / `abi-v10` tables (M415 / M424); the SVG kernel's
-`core_embed::force_link_query` hook is invoked by `src/svg.rs` under
-`abi-v5`. Namespace ABI versions are unchanged:
+its `abi-v9` / `abi-v10` tables (M415 / M424); M518 adds the render kernel's
+`abi-v13` aggregation (its `core_embed` already carries the `abi-v11` /
+`abi-v12` / `abi-v13` tables from M478 / M488 / M506) and the style kernel's
+`values-parse` / `inline-parse` features (its `core_embed` already carries
+the `VALUES_PARSE` / `INLINE_PARSE` tables from M489 / M501); the SVG
+kernel's `core_embed::force_link_query` hook is invoked by `src/svg.rs`
+under `abi-v5`. Namespace ABI versions are unchanged:
 `air_render_abi_version()` stays `3`, `air_layout_abi_version()` stays `2`,
 `air_style_abi_version()` stays `1`, `air_svg_abi_version()` stays `1`; the
 additive v5 slices carry their own slice version exports
 (`air_layout_text_abi_version()`, `air_style_selector_abi_version()`,
-`air_style_selector_query_abi_version()` and `air_svg_query_abi_version()`
-all return `1`; `sticky-v1` has no version export).
+`air_style_selector_query_abi_version()`, `air_style_value_abi_version()`,
+`air_style_inline_abi_version()` and `air_svg_query_abi_version()` all
+return `1`; `sticky-v1` has no version export).
 
-### 13.2 Union export count under `abi-v5` (239 functions)
+### 13.2 Union export count under `abi-v5` (274 functions)
 
 | Namespace | Prefix | Functions | Capability | Source |
 | --- | --- | --- | --- | --- |
 | Core | `air_core_` | 2 | — | `src/lib.rs` |
 | Arena handoff registry | `air_arena_` | 7 | `0x1000` (`CAP_ARENA_HANDOFF`) | `src/arena_handoff.rs` |
 | Layout | `air_layout_` | 53 | `0x02` + `0x80` (`CAP_TEXT`) + `0x40000` (`CAP_LAYOUT_TEXT`) + `0x1000000` (`CAP_LAYOUT_STICKY_V1`) | `crates/audit-layout-kernel/src/v2_abi.rs` + `src/text_layout.rs` + `src/sticky_v1.rs` (`abi-v3` + `text-layout-v1` + `sticky-v1`) |
-| Style | `air_style_` | 33 | `0x04` + `0x80000` (`CAP_STYLE_SELECTOR_PARSE`) + `0x2000000` (`CAP_STYLE_SELECTOR_QUERY`) | `crates/audit-style-kernel/src/abi.rs` (`abi-v3` + `content-info` + `selector-parse` + `selector-query`) |
-| Render-plan | `air_render_` | 88 | `0x08` + `0x800` (`CAP_RENDER_EXT`) + `0x2000` (`CAP_RENDER_FILTERS_GROUPS`) + `0x4000` (`CAP_RENDER_RESOURCES`) + `0x8000` (`CAP_RENDER_S2F_CONTEXT`) + `0x10000` (`CAP_RENDER_S2I_INSTANCE_RANGE`) + `0x20000` (`CAP_RENDER_GEOM_CLIP`) + `0x400000` (`CAP_RENDER_FILTER_MATRIX`) + `0x800000` (`CAP_RENDER_BG_GEOMETRY`) | `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`abi-v10`) |
+| Style | `air_style_` | 55 | `0x04` + `0x80000` (`CAP_STYLE_SELECTOR_PARSE`) + `0x2000000` (`CAP_STYLE_SELECTOR_QUERY`) + `0x20000000` (`CAP_STYLE_VALUES_PARSE`) + `0x40000000` (`CAP_STYLE_INLINE_PARSE`) | `crates/audit-style-kernel/src/abi.rs` (`abi-v3` + `content-info` + `selector-parse` + `selector-query` + `values-parse` + `inline-parse`) |
+| Render-plan | `air_render_` | 101 | `0x08` + `0x800` (`CAP_RENDER_EXT`) + `0x2000` (`CAP_RENDER_FILTERS_GROUPS`) + `0x4000` (`CAP_RENDER_RESOURCES`) + `0x8000` (`CAP_RENDER_S2F_CONTEXT`) + `0x10000` (`CAP_RENDER_S2I_INSTANCE_RANGE`) + `0x20000` (`CAP_RENDER_GEOM_CLIP`) + `0x400000` (`CAP_RENDER_FILTER_MATRIX`) + `0x800000` (`CAP_RENDER_BG_GEOMETRY`) + `0x4000000` (`CAP_RENDER_FILTER_STEP_MATRIX`) + `0x8000000` (`CAP_RENDER_BG_CONIC`) + `0x10000000` (`CAP_RENDER_GROUP_BOUNDS`) | `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`abi-v13`) |
 | Font-shaper | `fs_` | 18 | `0x10` + `0x200000` (`CAP_FONT_ATLAS_PLAN`) | `crates/audit-font-shaper/src/lib.rs` + `src/atlas_plan.rs` (`atlas-plan`) |
 | Hit-test | `air_hit_` | 11 | `0x100` (`CAP_HIT_TEST`) | `crates/audit-hit-kernel/src/wasm_abi.rs` |
 | SVG | `air_svg_` | 15 | `0x200` (`CAP_SVG`) + `0x100000` (`CAP_SVG_QUERY`) | `crates/audit-svg-kernel/src/wasm_abi.rs` (`svg-query`) |
 | Animation | `air_anim_` | 12 | `0x400` (`CAP_ANIM`) | `crates/audit-anim-kernel/src/wasm_abi.rs` |
-| **Total** | | **239** | | 2 + 7 + 53 + 33 + 88 + 18 + 11 + 15 + 12 |
+| **Total** | | **274** | | 2 + 7 + 53 + 55 + 101 + 18 + 11 + 15 + 12 |
 
-242 combined exports in the integrated v5 module = 239 functions +
+277 combined exports in the integrated v5 module = 274 functions +
 `memory` + `__data_end` + `__heap_base`. This is an exact single surface (no
-optional export group). The 46 additive v5 exports are:
+optional export group). The 81 additive v5 exports are:
 
 - Layout `text-layout-v1` (5, M389): `air_layout_text_abi_version`,
   `air_layout_text_cluster_boundaries`, `air_layout_text_break_opportunities`,
@@ -1602,6 +1618,18 @@ optional export group). The 46 additive v5 exports are:
   `air_style_selector_query_program_ensure`, `air_style_selector_query`,
   `air_style_selector_query_result_count`,
   `air_style_selector_query_result_ptr`;
+- Style `values-parse` (11, M489): `air_style_value_abi_version`,
+  `air_style_value_parse_length`, `air_style_value_parse_color`,
+  `air_style_value_parse_filter`, `air_style_value_parse_transform`,
+  `air_style_value_result_ptr`, `air_style_value_result_count`,
+  `air_style_value_result_stride`, `air_style_value_text_ptr`,
+  `air_style_value_text_len`, `air_style_value_error_code`;
+- Style `inline-parse` (11, M501): `air_style_inline_abi_version`,
+  `air_style_inline_parse_css_text`, `air_style_inline_set_property`,
+  `air_style_inline_validate_longhand`, `air_style_inline_is_dynamic`,
+  `air_style_inline_entry_count`, `air_style_inline_entry_stride_u32`,
+  `air_style_inline_entry_ptr`, `air_style_inline_text_pool_ptr`,
+  `air_style_inline_text_pool_len`, `air_style_inline_error_code`;
 - Render-plan `abi-v6` S2f (4, M378): `air_render_set_context`,
   `air_render_bg_layer_info_count`, `air_render_bg_layer_info_ptr`,
   `air_render_bg_layer_info_stride_floats`;
@@ -1617,6 +1645,17 @@ optional export group). The 46 additive v5 exports are:
 - Render-plan `abi-v10` GEOM-2 G2-b (3, M424):
   `air_render_bg_geometry_count`, `air_render_bg_geometry_ptr`,
   `air_render_bg_geometry_stride_floats`;
+- Render-plan `abi-v11` COMP-1a (3, M478):
+  `air_render_filter_step_matrix_count`,
+  `air_render_filter_step_matrix_ptr`,
+  `air_render_filter_step_matrix_stride_floats`;
+- Render-plan `abi-v12` COMP-1b (3, M488): `air_render_bg_conic_count`,
+  `air_render_bg_conic_ptr`, `air_render_bg_conic_stride_floats`;
+- Render-plan `abi-v13` COMP-1d (7, M506):
+  `air_render_group_bounds_abi_version`, `air_render_group_shadow_outset`,
+  `air_render_group_blur_outset`, `air_render_group_bounds_in_stride_floats`,
+  `air_render_group_bounds_out_stride_floats`,
+  `air_render_group_bounds_compute`, `air_render_group_bounds_max_dimension`;
 - SVG `svg-query` (6, M393): `air_svg_query_abi_version`,
   `air_svg_query_input_ensure`, `air_svg_query_last_status`,
   `air_svg_query_output_len`, `air_svg_query_output_ptr`,
@@ -1641,13 +1680,18 @@ optional export group). The 46 additive v5 exports are:
 | 23 | `0x800000` | `CAP_RENDER_BG_GEOMETRY` | 3 GEOM-2 G2-b render `abi-v10` background-layer geometry exports are linked |
 | 24 | `0x1000000` | `CAP_LAYOUT_STICKY_V1` | 4 layout `sticky-v1` sticky displacement exports are linked |
 | 25 | `0x2000000` | `CAP_STYLE_SELECTOR_QUERY` | 5 style `selector-query` VNODE-1b exports are linked |
-| 26..31 | — | reserved | Must be `0` under core ABI version 5 |
+| 26 | `0x4000000` | `CAP_RENDER_FILTER_STEP_MATRIX` | 3 COMP-1a render `abi-v11` per-step filter-matrix exports are linked |
+| 27 | `0x8000000` | `CAP_RENDER_BG_CONIC` | 3 COMP-1b render `abi-v12` conic procedural-params exports are linked |
+| 28 | `0x10000000` | `CAP_RENDER_GROUP_BOUNDS` | 7 COMP-1d render `abi-v13` group paint bounds / outsets exports are linked |
+| 29 | `0x20000000` | `CAP_STYLE_VALUES_PARSE` | 11 style `values-parse` PARSE-1d exports are linked |
+| 30 | `0x40000000` | `CAP_STYLE_INLINE_PARSE` | 11 style `inline-parse` PARSE-1c exports are linked |
+| 31 | — | reserved | Must be `0` under core ABI version 5 |
 
-- Known mask (`KNOWN_CAPABILITIES`): `0x3fffffe` (bits 1..25). Bit 0 is
-  reserved; bits 26..31 are reserved and must be `0`.
-- This build: `LINKED_CAPABILITIES == KNOWN_CAPABILITIES == 0x3fffffe`.
+- Known mask (`KNOWN_CAPABILITIES`): `0x7ffffffe` (bits 1..30). Bit 0 is
+  reserved; bit 31 is reserved and must be `0`.
+- This build: `LINKED_CAPABILITIES == KNOWN_CAPABILITIES == 0x7ffffffe`.
 - `NAMESPACE_CAPABILITIES` stays `0x71e` (layout, style, render-plan, font,
-  hit-test, SVG, animation): all eleven v5 bits are feature bits, not
+  hit-test, SVG, animation): all sixteen v5 bits are feature bits, not
   namespace bits.
 
 ### 13.4 Namespace and slice ABI versions under `abi-v5`
@@ -1660,6 +1704,8 @@ optional export group). The 46 additive v5 exports are:
 | Style | `air_style_abi_version()` | `1` |
 | Style selector-parse slice | `air_style_selector_abi_version()` | `1` |
 | Style selector-query slice | `air_style_selector_query_abi_version()` | `1` |
+| Style values-parse slice | `air_style_value_abi_version()` | `1` |
+| Style inline-parse slice | `air_style_inline_abi_version()` | `1` |
 | Render-plan | `air_render_abi_version()` | `3` |
 | Font-shaper | none | no namespace version export |
 | Hit-test | `air_hit_abi_version()` | `1` |
@@ -1732,17 +1778,68 @@ program; `11` out-of-bounds pointer/len; `12` misaligned pointer.
 - `air_style_selector_query_result_count() -> u32` — number of matched node indices from the last successful query (`0` after a failure or before any query).
 - `air_style_selector_query_result_ptr() -> u32` — pointer to the `u32` node-index result array (`0` when empty); valid until the next `air_style_selector_query` / `program_ensure` call.
 
-### 13.7 Additive render-plan exports under `abi-v5` (15)
+### 13.6b Additive style `values-parse` exports (11)
+
+Source: `crates/audit-style-kernel/src/abi.rs` + `src/values_parse.rs` (M489
+PARSE-1d; wired into the core `abi-v5` profile by M518). Bounded C ABI over
+`src/values.rs`: value text is borrowed from the shared `audit-arena` Style
+slot input window and parsed into thread-local 16-byte length records, 44-byte
+filter step records or a 48-byte transform record. Status codes: `0` ok;
+`3` invalid UTF-8; `4` bounded limit exceeded; `11` out-of-bounds span;
+`12` misaligned pointer; parse failures clear the result buffer fail-closed.
+The full contract is documented in `crates/audit-style-kernel/README.md`.
+
+- `air_style_value_abi_version() -> u32` — values-parse slice ABI version (`1`).
+- `air_style_value_parse_length(ptr: u32, len: u32) -> u32` — parse a CSS length into one 16-byte length record (unit code + f32 value).
+- `air_style_value_parse_color(ptr: u32, len: u32, has_current: u32, r: f32, g: f32, b: f32, a: f32) -> u32` — parse a CSS color (with optional currentColor RGBA) into one 16-byte record.
+- `air_style_value_parse_filter(ptr: u32, len: u32, cur_r: f32, cur_g: f32, cur_b: f32, cur_a: f32, parent_font_size: f32, root_font_size: f32, viewport_w: f32, viewport_h: f32) -> u32` — parse a `filter` / `backdrop-filter` function chain into 44-byte step records.
+- `air_style_value_parse_transform(ptr: u32, len: u32, parent_font_size: f32, root_font_size: f32, viewport_w: f32, viewport_h: f32) -> u32` — parse a CSS transform list into one 48-byte matrix / percent-coefficient record.
+- `air_style_value_result_ptr() -> u32` — pointer to the thread-local values record buffer (`0` when empty).
+- `air_style_value_result_count() -> u32` — record count of the last successful parse (`0` after failure).
+- `air_style_value_result_stride() -> u32` — record byte stride of the current values buffer (`16` length / color, `44` filter, `48` transform).
+- `air_style_value_text_ptr() -> u32` — pointer to the thread-local interned text pool (`0` when empty).
+- `air_style_value_text_len() -> u32` — byte length of the interned text pool (`0` when empty).
+- `air_style_value_error_code() -> u32` — status code of the last values parse (`0` after success).
+
+### 13.6c Additive style `inline-parse` exports (11)
+
+Source: `crates/audit-style-kernel/src/abi.rs` + `src/inline.rs` +
+`src/inline_grammar.rs` (M501 PARSE-1c; wired into the core `abi-v5` profile
+by M518). Bounded C ABI port of the `src/air-vnode/style.mjs` inline parsing /
+`SHORTHAND_LONGHANDS` expansion and the `style-grammar.mjs` longhand
+validators. Input text is borrowed from the shared `audit-arena` Style slot
+window; parsed entries (8 u32 words each) and the text pool live in
+thread-local state. Status codes: `0` ok; `2` declaration rejected (entries
+unchanged); `3` invalid UTF-8; `4` bounded limit exceeded (entries cleared
+fail-closed); `5` no change (entries unchanged); `11` out-of-bounds span;
+`12` misaligned pointer. The full contract is documented in
+`crates/audit-style-kernel/README.md`.
+
+- `air_style_inline_abi_version() -> u32` — inline-parse slice ABI version (`1`).
+- `air_style_inline_parse_css_text(ptr: u32, len: u32) -> u32` — parse a CSS declaration list into expanded longhand entries.
+- `air_style_inline_set_property(name_ptr: u32, name_len: u32, value_ptr: u32, value_len: u32, prio_ptr: u32, prio_len: u32) -> u32` — set one property (with optional `!important` priority) on the inline style state.
+- `air_style_inline_validate_longhand(name_ptr: u32, name_len: u32, value_ptr: u32, value_len: u32) -> u32` — validate one camelCase longhand declaration (`1` valid, `0` rejected, or a typed input status).
+- `air_style_inline_is_dynamic(ptr: u32, len: u32) -> u32` — whole-declaration dynamic / CSS-wide pass-through predicate (`1` dynamic, `0` static, or a typed input status).
+- `air_style_inline_entry_count() -> u32` — number of stored inline entries.
+- `air_style_inline_entry_stride_u32() -> u32` — inline entry row stride in u32 words (`8`).
+- `air_style_inline_entry_ptr() -> u32` — pointer to the inline entry table (`0` when empty).
+- `air_style_inline_text_pool_ptr() -> u32` — pointer to the inline text pool (`0` when empty).
+- `air_style_inline_text_pool_len() -> u32` — byte length of the inline text pool (`0` when empty).
+- `air_style_inline_error_code() -> u32` — status code of the last inline call (`0` after success).
+
+### 13.7 Additive render-plan exports under `abi-v5` (28)
 
 Source: `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`--features
-abi-v10`, which implies `abi-v9` -> `abi-v8` -> `abi-v7` -> `abi-v6` ->
-`abi-v5` -> `abi-v4` -> `abi-v3` -> `abi-v2`). The full contracts (input
-rows, stride words, status codes) are documented in
-`crates/audit-render-plan-kernel/ABI.md` ("ABI v6 — S2f conic / repeating /
-unit context", "ABI v7 — S2i Stage B instance-range table", "ABI v8 — GEOM-1
-clip-path resolution", "ABI v9 — COMP-1 phase 2 composed filter-matrix table"
-and "ABI v10 — GEOM-2 G2-b background-layer geometry table"). The render
-namespace ABI version stays `3`.
+abi-v13`, which implies `abi-v12` -> `abi-v11` -> `abi-v10` -> `abi-v9` ->
+`abi-v8` -> `abi-v7` -> `abi-v6` -> `abi-v5` -> `abi-v4` -> `abi-v3` ->
+`abi-v2`). The full contracts (input rows, stride words, status codes) are
+documented in `crates/audit-render-plan-kernel/ABI.md` ("ABI v6 — S2f conic /
+repeating / unit context", "ABI v7 — S2i Stage B instance-range table", "ABI v8
+— GEOM-1 clip-path resolution", "ABI v9 — COMP-1 phase 2 composed
+filter-matrix table", "ABI v10 — GEOM-2 G2-b background-layer geometry table",
+"ABI v11 — COMP-1a per-step filter-matrix table", "ABI v12 — COMP-1b conic
+procedural-params table" and "ABI v13 — COMP-1d group paint bounds /
+outsets"). The render namespace ABI version stays `3`.
 
 - `air_render_set_context(handle: u32, root_font_size: f32, max_gradient_repeat_tiles: u32) -> u32` — stage the build-wide gradient context; NaN / infinite / negative `root_font_size` fails closed with `STATUS_INVALID_ARGUMENT`.
 - `air_render_bg_layer_info_count(handle: u32) -> u32` — background-layer info table row count (each row is 12 f32 words, item-ordered over emitted backgroundLayers gradient items).
@@ -1759,6 +1856,19 @@ namespace ABI version stays `3`.
 - `air_render_bg_geometry_count(handle: u32) -> u32` — background-layer geometry table row count (one row per concrete tile, or one summary row per layer when the layer resolves to keep-legacy / budget / empty).
 - `air_render_bg_geometry_ptr(handle: u32) -> *const f32` — f32 pointer to the background-layer geometry table (gate on `air_render_bg_geometry_count`; valid until the next mutating call; null for invalid handles).
 - `air_render_bg_geometry_stride_floats() -> u32` — background-layer geometry row stride in f32 words (`24`: `[nodeId, layerIndex, layerCount, tileIndex, tileCount, layerKind, sizeKind, repeatX, repeatY, clip, origin, flags, tileRect 4, areaRect 4, imageRect 4]`).
+- `air_render_filter_step_matrix_count(handle: u32) -> u32` — per-step matrix table row count; equals `air_render_filter_step_count` (one row per filter-step descriptor row, same order).
+- `air_render_filter_step_matrix_ptr(handle: u32) -> *const f32` — f32 pointer to the per-step matrix table (gate on `air_render_filter_step_matrix_count`; null for invalid handles).
+- `air_render_filter_step_matrix_stride_floats() -> u32` — per-step matrix row stride in f32 words (`16`: `[kind, matrix 9, offset 3, alpha, flags, reserved]`).
+- `air_render_bg_conic_count(handle: u32) -> u32` — conic header row count (one per painted conic `backgroundLayers` layer); invalid handles return `0`.
+- `air_render_bg_conic_ptr(handle: u32) -> *const f32` — f32 pointer to the conic table payload (gate on `air_render_bg_conic_count`; null for invalid handles).
+- `air_render_bg_conic_stride_floats() -> u32` — conic header row stride in f32 words (`16`).
+- `air_render_group_bounds_abi_version() -> u32` — group-bounds slice ABI version (`1`).
+- `air_render_group_shadow_outset(dx: f32, dy: f32, blur: f32, spread: f32, inset_flag: u32) -> f32` — one shadow layer's paint outset; inset returns the skip sentinel `-1.0`, non-finite input returns `16384.0`.
+- `air_render_group_blur_outset(blur: f32) -> f32` — `blur()` filter reach `3 * max(0, blur) / 2` (non-finite input returns `16384.0`).
+- `air_render_group_bounds_in_stride_floats() -> u32` — group-bounds input row stride in f32 words (`8`).
+- `air_render_group_bounds_out_stride_floats() -> u32` — group-bounds output row stride in f32 words (`5`).
+- `air_render_group_bounds_compute(in_ptr: u32, item_count: u32, out_ptr: u32) -> u32` — union of the content rect plus child rects / outsets; writes one 5-f32 output row at `out_ptr` and returns a typed status.
+- `air_render_group_bounds_max_dimension() -> u32` — `16384` (the non-finite outset sentinel and the per-axis cap).
 
 ### 13.8 Additive SVG `svg-query` exports (6)
 
@@ -1806,31 +1916,36 @@ node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v5/audi
 
 Committed `dist-v5/audit_core.wasm` (M396; refreshed by M439 to aggregate
 render `abi-v10`; refreshed by M456 to add layout `sticky-v1` and style
-`selector-query`, which also picks up the merged M441 style rev3, M455
-layout/anim rev3 and M447 render rev3 acceptance): **2654928 B**, sha256
-`30d1d84ad98c21a143e816b46eb2ebe225a72afe191ce5ce6d2fb177ef743ef7`, 0
-imports, 1 memory, 242 exports (239 functions + 3 linker exports),
-`air_core_abi_version() == 5`, `air_core_capabilities() == 0x3fffffe`;
+`selector-query`; refreshed by M518 to aggregate render `abi-v13` and style
+`values-parse` + `inline-parse`): **2771011 B**, sha256
+`7ff536a29b8462995e440406f5a5f45b6edbe5a129b014ce8aba084cb7a2fea0`, 0
+imports, 1 memory, 277 exports (274 functions + 3 linker exports),
+`air_core_abi_version() == 5`, `air_core_capabilities() == 0x7ffffffe`;
 deterministic two-build rebuild via `build-wasm.mjs --abi 5
 --deterministic` (both fresh-target offline `--locked` builds byte-identical,
 both sha256
-`30d1d84ad98c21a143e816b46eb2ebe225a72afe191ce5ce6d2fb177ef743ef7`) against
-the current merged kernels (render 88 = 55 v3 + 13 S2e + 5 S2d + 4 S2f +
+`7ff536a29b8462995e440406f5a5f45b6edbe5a129b014ce8aba084cb7a2fea0`) against
+the current merged kernels (render 101 = 55 v3 + 13 S2e + 5 S2d + 4 S2f +
 3 S2i Stage B + 2 GEOM-1 clip + 3 COMP-1 filter-matrix + 3 GEOM-2
-bg-geometry; layout 53 = 44 v3 + 5 text-layout + 4 sticky-v1; style 33 =
-20 + 8 selector-parse + 5 selector-query; svg 15 = 9 + 6 query; font 18 =
-15 + 3 atlas-plan; arena 7; hit 11; anim 12; core 2).
-`dist-v5/audit_core.wasm.br`: **670140 B**, sha256
-`cbd0f5fc0735ed3196b8aa81cd823f178da9937a09ab487c0fe467fc61b6eda6`
-(brotli quality 11 / lgwin 22 / generic, ratio 0.2524), with manifest
+bg-geometry + 3 COMP-1a filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d
+group-bounds; layout 53 = 44 v3 + 5 text-layout + 4 sticky-v1; style 55 =
+20 + 8 selector-parse + 5 selector-query + 11 values-parse + 11
+inline-parse; svg 15 = 9 + 6 query; font 18 = 15 + 3 atlas-plan; arena 7;
+hit 11; anim 12; core 2).
+`dist-v5/audit_core.wasm.br`: **696548 B**, sha256
+`59c6c476addd1a6541144afd73548752ab17b8bdaf2914f659609932002d7031`
+(brotli quality 11 / lgwin 22 / generic, ratio 0.2514), with manifest
 `dist-v5/wasm-core-pack.manifest.json` (schema `audit-wasm-core-pack/1`).
-Previous M439 build: 2610600 B, sha256
+Previous M456 build: 2654928 B, sha256
+`30d1d84ad98c21a143e816b46eb2ebe225a72afe191ce5ce6d2fb177ef743ef7` (twin
+670140 B / `cbd0f5fc0735ed3196b8aa81cd823f178da9937a09ab487c0fe467fc61b6eda6`;
+previous M439 build: 2610600 B, sha256
 `1bcdceb8edc7b205c578dac404949327feac99437b8d117f5d2ccf3f1e445581` (twin
 658414 B / `2f6a10d7675f91abd8f2628d4f98075ea70fb658ee64d85adafacf1691732ca5`;
 M396/M435 build 2597230 B / `19093ce6e69fc20adb23562949e674d71735141d56a2507a51aaf5869c30bf14`;
-M396 first build 2596901 B / `2f7f13d6…`). The committed v1 (`dist/`, 112
+M396 first build 2596901 B / `2f7f13d6…`)). The committed v1 (`dist/`, 112
 exports / ABI 1 / `0x7e`), v2 (`dist-v2/`, 159 exports / ABI 2 / `0xffe`),
 v3 (`dist-v3/`, 178 exports / ABI 3 / `0x1ffe`) and v4 (`dist-v4/`, 196
-exports / ABI 4 / `0x7ffe`) artifacts are unchanged by M396, M439 and M456.
-Size and sha256 are provenance only; tests gate the export surface, ABI
+exports / ABI 4 / `0x7ffe`) artifacts are unchanged by M396, M439, M456 and
+M518. Size and sha256 are provenance only; tests gate the export surface, ABI
 probe, brotli round-trip and manifest.

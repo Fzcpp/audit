@@ -11,8 +11,8 @@
 //   text summary to stdout; the full JSON report is available via
 //   --json-out. No report is written without --json-out.
 // - --abi selects the core ABI profile; M483 S5-7a retired ABI 1-4, so the
-//   only accepted (and default) value is 5: 242 exports = 239 functions +
-//   3 linker / abi 5 / caps 0x3fffffe; exact single surface, no optional
+//   only accepted (and default) value is 5: 277 exports = 274 functions +
+//   3 linker / abi 5 / caps 0x7ffffffe; exact single surface, no optional
 //   group. Any other value exits 2 as an argument error.
 // - Brotli twin: looked up as <input>.br next to the input. `auto` (default)
 //   passes when it is absent, `required` fails when absent; when present it
@@ -58,7 +58,7 @@ export function usageText() {
     'Usage:',
     '  node tools/air-core-gate/check-core.mjs <core.wasm> [--abi 5] [--br-required|--br-auto|--br-off] [--expect-file <json>] [--probe-abi] [--json-out <path>] [--allow-reports-write]',
     '',
-    'Checks (fail-closed): magic/version, 0 imports, single memory, expected exports (only ABI 5 / dist-v5: pinned 242 = 239 functions + 3 linker, exact single surface; ABI 1-4 profiles are retired), brotli twin, optional ABI probe asserting abi 5 / caps 0x3fffffe.',
+    'Checks (fail-closed): magic/version, 0 imports, single memory, expected exports (only ABI 5 / dist-v5: pinned 277 = 274 functions + 3 linker, exact single surface; ABI 1-4 profiles are retired), brotli twin, optional ABI probe asserting abi 5 / caps 0x7ffffffe.',
     '',
     'Twin lookup: <input>.wasm.br next to the input. Default --br-auto: absent twin passes, present twin must round-trip.',
     '',

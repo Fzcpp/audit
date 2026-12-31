@@ -56,37 +56,46 @@ abi-v4 = [
   "abi-v3",
   "audit-render-plan-kernel/abi-v5",
 ]
-# M396/M439/M456: core ABI v5 aggregated profile. Implies abi-v4 and enables
-# every default-off kernel feature slice in one exact surface:
-#   audit-render-plan-kernel/abi-v10 (render 88 = 73 v4 + 4 S2f abi-v6 +
+# M396/M439/M456/M518: core ABI v5 aggregated profile. Implies abi-v4 and
+# enables every default-off kernel feature slice in one exact surface:
+#   audit-render-plan-kernel/abi-v13 (render 101 = 73 v4 + 4 S2f abi-v6 +
 #     3 S2i Stage B abi-v7 + 2 GEOM-1 clip abi-v8 + 3 COMP-1 filter-matrix
-#     abi-v9 + 3 GEOM-2 bg-geometry abi-v10; abi-v10 implies abi-v9 ->
-#     abi-v8 -> abi-v7 -> abi-v6 -> abi-v5 -> abi-v4 -> abi-v3 -> abi-v2),
+#     abi-v9 + 3 GEOM-2 bg-geometry abi-v10 + 3 COMP-1a filter-step-matrix
+#     abi-v11 + 3 COMP-1b bg-conic abi-v12 + 7 COMP-1d group-bounds abi-v13;
+#     abi-v13 implies abi-v12 -> abi-v11 -> abi-v10 -> abi-v9 -> abi-v8 ->
+#     abi-v7 -> abi-v6 -> abi-v5 -> abi-v4 -> abi-v3 -> abi-v2),
 #   audit-layout-kernel/text-layout-v1 (5 air_layout_text_* -> layout 49),
 #   audit-layout-kernel/sticky-v1 (M423: 4 air_layout_sticky_* displacement
 #     exports -> layout 53),
 #   audit-style-kernel/selector-parse (8 air_style_selector_* -> style 28),
 #   audit-style-kernel/selector-query (M432, implies selector-parse: 5
 #     air_style_selector_query_* -> style 33),
+#   audit-style-kernel/values-parse (M489: 11 air_style_value_* -> style 44),
+#   audit-style-kernel/inline-parse (M501: 11 air_style_inline_* -> style 55),
 #   audit-svg-kernel/svg-query (6 air_svg_query_* -> svg 15),
 #   audit-font-shaper/atlas-plan (3 fs_atlas_plan* -> font 18).
-# Exact single surface: 239 functions / 242 exports, caps 0x3fffffe (bits
-# 1..25: the v4 bits plus bit 15 CAP_RENDER_S2F_CONTEXT 0x8000, bit 16
+# Exact single surface: 274 functions / 277 exports, caps 0x7ffffffe (bits
+# 1..30: the v4 bits plus bit 15 CAP_RENDER_S2F_CONTEXT 0x8000, bit 16
 # CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17 CAP_RENDER_GEOM_CLIP 0x20000,
 # bit 18 CAP_LAYOUT_TEXT 0x40000, bit 19 CAP_STYLE_SELECTOR_PARSE 0x80000,
 # bit 20 CAP_SVG_QUERY 0x100000, bit 21 CAP_FONT_ATLAS_PLAN 0x200000,
 # bit 22 CAP_RENDER_FILTER_MATRIX 0x400000, bit 23 CAP_RENDER_BG_GEOMETRY
-# 0x800000, bit 24 CAP_LAYOUT_STICKY_V1 0x1000000 and bit 25
-# CAP_STYLE_SELECTOR_QUERY 0x2000000). Off by default so the v1 (112 / 0x7e),
-# v2 (159 / 0xffe), v3 (178 / 0x1ffe) and v4 (196 / 0x7ffe) artifacts keep
-# their surfaces unchanged.
+# 0x800000, bit 24 CAP_LAYOUT_STICKY_V1 0x1000000, bit 25
+# CAP_STYLE_SELECTOR_QUERY 0x2000000, bit 26 CAP_RENDER_FILTER_STEP_MATRIX
+# 0x4000000, bit 27 CAP_RENDER_BG_CONIC 0x8000000, bit 28
+# CAP_RENDER_GROUP_BOUNDS 0x10000000, bit 29 CAP_STYLE_VALUES_PARSE 0x20000000
+# and bit 30 CAP_STYLE_INLINE_PARSE 0x40000000). Off by default so the v1
+# (112 / 0x7e), v2 (159 / 0xffe), v3 (178 / 0x1ffe) and v4 (196 / 0x7ffe)
+# artifacts keep their surfaces unchanged.
 abi-v5 = [
   "abi-v4",
-  "audit-render-plan-kernel/abi-v10",
+  "audit-render-plan-kernel/abi-v13",
   "audit-layout-kernel/text-layout-v1",
   "audit-layout-kernel/sticky-v1",
   "audit-style-kernel/selector-parse",
   "audit-style-kernel/selector-query",
+  "audit-style-kernel/values-parse",
+  "audit-style-kernel/inline-parse",
   "audit-svg-kernel/svg-query",
   "audit-font-shaper/atlas-plan",
 ]

@@ -106,10 +106,10 @@ const CORE_NAMESPACE_SESSION_BASE = Object.freeze({
 // anim / arena. Namespace ABI versions are unchanged from v2+ (layout 2 /
 // style 1 / render 3 / hit 1 / svg 1 / anim 1 / arena 1; font has no version
 // export). The additive v5 slice exports (layout text-layout-v1 + sticky-v1,
-// style selector-parse + selector-query, render S2f/S2i/GEOM-1/COMP-1/GEOM-2,
-// SVG svg-query, font-shaper atlas-plan) ride on the same namespaces behind
-// the v5 feature bits 0x8000..0x2000000 (known mask 0x3fffffe). No new
-// namespace is added.
+// style selector-parse + selector-query + values-parse + inline-parse, render
+// S2f/S2i/GEOM-1/COMP-1/GEOM-2/COMP-1a/COMP-1b/COMP-1d, SVG svg-query,
+// font-shaper atlas-plan) ride on the same namespaces behind the v5 feature
+// bits 0x8000..0x40000000 (known mask 0x7ffffffe). No new namespace is added.
 // ---------------------------------------------------------------------------
 export const CORE_BOOTSTRAP_NAMESPACES_V5 = CORE_NAMESPACES_V5;
 
@@ -739,7 +739,7 @@ function unavailableDescriptor(namespace, profile) {
  * with `air_core_capabilities()`, shared memory identity). Returns a frozen
  * `{ exports, memory, capabilities }`; throws `CoreBootstrapError`.
  * Options: `{ abi: 5 }` (ABI 5 is the only accepted profile since M483 S5-7a:
- * abi 5 / caps 0x3fffffe / 8 namespaces; retired ABI 1-4 values fail closed
+ * abi 5 / caps 0x7ffffffe / 8 namespaces; retired ABI 1-4 values fail closed
  * with `CORE_BOOTSTRAP_INVALID_OPTIONS`).
  */
 export function validateBootstrapCore(core, options) {

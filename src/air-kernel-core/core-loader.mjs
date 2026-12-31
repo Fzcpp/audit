@@ -16,9 +16,9 @@
  *   - `air_core_abi_version() === 5`;
  *   - `air_core_capabilities() -> u32` bitmask validated with the same rules
  *     as `capability-router.mjs`: bit 0 is reserved and must be 0, bits 1..25
- *     are known (0x3fffffe), unknown bits are rejected instead of masked off;
- *   - all 239 required function exports (core 2 + arena 7 + layout 53 +
- *     style 33 + render 88 + font 18 + hit 11 + svg 15 + anim 12) plus the
+ *     are known (0x7ffffffe), unknown bits are rejected instead of masked off;
+ *   - all 274 required function exports (core 2 + arena 7 + layout 53 +
+ *     style 55 + render 101 + font 18 + hit 11 + svg 15 + anim 12) plus the
  *     single `memory` export;
  *   - exactly one exported memory, named `memory`, exposing a `buffer` with a
  *     numeric `byteLength`; extra exports such as `__data_end` / `__heap_base`
@@ -51,15 +51,17 @@ export const CORE_CORE_EXPORTS = Object.freeze([
 // (`crates/audit-core/{dist,dist-v2,dist-v3,dist-v4}`) are retired: every
 // export table below is the exact committed dist-v5 surface.
 //
-//   239 required function exports = core 2 + arena 7 + layout 53 (44 v3 +
-//   5 text-layout-v1 + 4 sticky-v1) + style 33 (20 v4 + 8 selector-parse +
-//   5 selector-query) + render 88 (73 v4 + 4 S2f abi-v6 + 3 S2i Stage B
-//   abi-v7 + 2 GEOM-1 abi-v8 + 3 COMP-1 filter-matrix abi-v9 + 3 GEOM-2
-//   bg-geometry abi-v10) + font 18 (15 + 3 atlas-plan) + hit 11 + svg 15
-//   (9 + 6 svg-query) + anim 12; plus the single `memory` export = 240
-//   required; with the two linker globals (__data_end / __heap_base) = 242
+//   274 required function exports = core 2 + arena 7 + layout 53 (44 v3 +
+//   5 text-layout-v1 + 4 sticky-v1) + style 55 (20 v4 + 8 selector-parse +
+//   5 selector-query + 11 values-parse + 11 inline-parse) + render 101 (73 v4
+//   + 4 S2f abi-v6 + 3 S2i Stage B abi-v7 + 2 GEOM-1 abi-v8 + 3 COMP-1
+//   filter-matrix abi-v9 + 3 GEOM-2 bg-geometry abi-v10 + 3 COMP-1a
+//   filter-step-matrix abi-v11 + 3 COMP-1b bg-conic abi-v12 + 7 COMP-1d
+//   group-bounds abi-v13) + font 18 (15 + 3 atlas-plan) + hit 11 + svg 15
+//   (9 + 6 svg-query) + anim 12; plus the single `memory` export = 275
+//   required; with the two linker globals (__data_end / __heap_base) = 277
 //   exports.
-//   Capability mask 0x3fffffe (bits 1..25). No optional group remains.
+//   Capability mask 0x7ffffffe (bits 1..30). No optional group remains.
 // ---------------------------------------------------------------------------
 
 export const CORE_ARENA_EXPORTS = Object.freeze([
@@ -155,6 +157,17 @@ export const CORE_STYLE_EXPORTS_V5 = Object.freeze([
   'air_style_selector_query_program_ensure',
   'air_style_selector_query_result_count',
   'air_style_selector_query_result_ptr',
+  'air_style_inline_abi_version',
+  'air_style_inline_entry_count',
+  'air_style_inline_entry_ptr',
+  'air_style_inline_entry_stride_u32',
+  'air_style_inline_error_code',
+  'air_style_inline_is_dynamic',
+  'air_style_inline_parse_css_text',
+  'air_style_inline_set_property',
+  'air_style_inline_text_pool_len',
+  'air_style_inline_text_pool_ptr',
+  'air_style_inline_validate_longhand',
   'air_style_session_free',
   'air_style_session_new',
   'air_style_set_tree',
@@ -162,6 +175,17 @@ export const CORE_STYLE_EXPORTS_V5 = Object.freeze([
   'air_style_side_bytes_ptr',
   'air_style_side_row_count',
   'air_style_styles_ptr',
+  'air_style_value_abi_version',
+  'air_style_value_error_code',
+  'air_style_value_parse_color',
+  'air_style_value_parse_filter',
+  'air_style_value_parse_length',
+  'air_style_value_parse_transform',
+  'air_style_value_result_count',
+  'air_style_value_result_ptr',
+  'air_style_value_result_stride',
+  'air_style_value_text_len',
+  'air_style_value_text_ptr',
 ]);
 
 export const CORE_RENDER_EXPORTS_V5 = Object.freeze([
@@ -172,6 +196,9 @@ export const CORE_RENDER_EXPORTS_V5 = Object.freeze([
   'air_render_bg_geometry_count',
   'air_render_bg_geometry_ptr',
   'air_render_bg_geometry_stride_floats',
+  'air_render_bg_conic_count',
+  'air_render_bg_conic_ptr',
+  'air_render_bg_conic_stride_floats',
   'air_render_bg_layer_info_count',
   'air_render_bg_layer_info_ptr',
   'air_render_bg_layer_info_stride_floats',
@@ -193,6 +220,9 @@ export const CORE_RENDER_EXPORTS_V5 = Object.freeze([
   'air_render_filter_state_ptr',
   'air_render_filter_state_stride_floats',
   'air_render_filter_step_count',
+  'air_render_filter_step_matrix_count',
+  'air_render_filter_step_matrix_ptr',
+  'air_render_filter_step_matrix_stride_floats',
   'air_render_filter_step_ptr',
   'air_render_filter_step_stride_floats',
   'air_render_glyph_stride_u32',
@@ -205,8 +235,15 @@ export const CORE_RENDER_EXPORTS_V5 = Object.freeze([
   'air_render_grad_table_width',
   'air_render_gradient_stop_stride_u32',
   'air_render_gradient_stride_u32',
+  'air_render_group_blur_outset',
+  'air_render_group_bounds_abi_version',
+  'air_render_group_bounds_compute',
+  'air_render_group_bounds_in_stride_floats',
+  'air_render_group_bounds_max_dimension',
+  'air_render_group_bounds_out_stride_floats',
   'air_render_group_count',
   'air_render_group_ptr',
+  'air_render_group_shadow_outset',
   'air_render_group_stride_floats',
   'air_render_image_item_count',
   'air_render_image_item_ptr',
@@ -341,7 +378,7 @@ export const CORE_NAMESPACE_EXPORTS_V5 = Object.freeze({
   arena: CORE_ARENA_EXPORTS,
 });
 
-/** All 239 required ABI 5 function exports. */
+/** All 274 required ABI 5 function exports. */
 export const CORE_FUNCTION_EXPORTS_V5 = Object.freeze([
   ...CORE_CORE_EXPORTS,
   ...CORE_ARENA_EXPORTS,
@@ -354,19 +391,19 @@ export const CORE_FUNCTION_EXPORTS_V5 = Object.freeze([
   ...CORE_ANIM_EXPORTS,
 ]);
 
-export const CORE_FUNCTION_EXPORT_COUNT_V5 = 239;
+export const CORE_FUNCTION_EXPORT_COUNT_V5 = 274;
 
-/** The 239 ABI 5 function exports plus the single required `memory` export (240). */
+/** The 274 ABI 5 function exports plus the single required `memory` export (275). */
 export const CORE_REQUIRED_EXPORTS_V5 = Object.freeze([
   ...CORE_FUNCTION_EXPORTS_V5,
   CORE_MEMORY_EXPORT,
 ]);
 
 /**
- * `air_core_capabilities()` bitmask layout for core ABI 5 (bits 1..25 =
- * 0x3fffffe), aligned with the capability router contract (`CORE_CAP_V5` in
+ * `air_core_capabilities()` bitmask layout for core ABI 5 (bits 1..30 =
+ * 0x7ffffffe), aligned with the capability router contract (`CORE_CAP_V5` in
  * capability-router.mjs). Bit 0 is reserved and must be 0 in every valid
- * mask; bits outside `KNOWN_MASK` are rejected. Bits 15..25 are feature
+ * mask; bits outside `KNOWN_MASK` are rejected. Bits 15..30 are feature
  * bits, not namespace bits.
  */
 export const CORE_CAPABILITY_BITS_V5 = Object.freeze({
@@ -396,7 +433,12 @@ export const CORE_CAPABILITY_BITS_V5 = Object.freeze({
   RENDER_BG_GEOMETRY: 0x800000,
   LAYOUT_STICKY_V1: 0x1000000,
   STYLE_SELECTOR_QUERY: 0x2000000,
-  KNOWN_MASK: 0x3fffffe,
+  RENDER_FILTER_STEP_MATRIX: 0x4000000,
+  RENDER_BG_CONIC: 0x8000000,
+  RENDER_GROUP_BOUNDS: 0x10000000,
+  STYLE_VALUES_PARSE: 0x20000000,
+  STYLE_INLINE_PARSE: 0x40000000,
+  KNOWN_MASK: 0x7ffffffe,
 });
 
 export const CORE_NAMESPACE_CAPABILITY_V5 = Object.freeze({
@@ -1182,7 +1224,7 @@ function isMemoryLike(value) {
 /**
  * Validate an `air_core_capabilities()` u32 bitmask. Mirrors the capability
  * router contract: must be a uint32 integer, bit 0 (reserved) must be 0 and
- * no bits outside the ABI 5 known mask (0x3fffffe) may be set. `options.abi`
+ * no bits outside the ABI 5 known mask (0x7ffffffe) may be set. `options.abi`
  * must be absent or `5` (retired ABI 1-4 values fail closed). Returns the
  * normalized unsigned mask.
  */
@@ -1251,11 +1293,11 @@ function callCoreExport(exportsObj, name) {
 }
 
 /**
- * Validate an instantiated unified core exports object fail-closed: all 239
+ * Validate an instantiated unified core exports object fail-closed: all 274
  * ABI 5 function exports present and callable, exactly one memory export
  * named `memory` with a numeric-byteLength buffer,
  * `air_core_abi_version() === 5` and a valid `air_core_capabilities()`
- * bitmask under the ABI 5 known mask (0x3fffffe).
+ * bitmask under the ABI 5 known mask (0x7ffffffe).
  *
  * Options: `abi` must be absent or `5` (an array of `5` is accepted for
  * callers passing a candidate list; retired ABI 1-4 values fail closed with
@@ -1547,7 +1589,7 @@ async function instantiateCoreAsync(source, WA, opts, profile = CORE_ABI_PROFILE
  *     { instance }`; a Promise result throws `ASYNC_LOAD_REQUIRED`.
  *   - `imports`: wasm import object (default `{}`).
  *   - `abi`: core ABI profile; must be absent or `5` (the only profile since
- *     M483 S5-7a: 239 required functions / abi 5 / caps 0x3fffffe). An array
+ *     M483 S5-7a: 274 required functions / abi 5 / caps 0x7ffffffe). An array
  *     of `5` is accepted for callers passing a candidate list. Retired ABI
  *     1-4 values fail closed with `CORE_LOADER_INVALID_OPTIONS`.
  *

@@ -1,6 +1,6 @@
 // M445: real-core feature parity on the committed Core ABI v5 artifact
-// (crates/audit-core/dist-v5/audit_core.wasm: 242 exports, 0 imports,
-// air_core_abi_version() == 5, air_core_capabilities() == 0x3fffffe).
+// (crates/audit-core/dist-v5/audit_core.wasm: 277 exports, 0 imports,
+// air_core_abi_version() == 5, air_core_capabilities() == 0x7ffffffe).
 //
 // Every feature slice aggregated by the v5 core is exercised through the real
 // wasm exports and compared against the JS oracle:
@@ -117,6 +117,41 @@ const V5_ADDITIVE_EXPORTS = Object.freeze([
   'air_render_bg_geometry_count',
   'air_render_bg_geometry_ptr',
   'air_render_bg_geometry_stride_floats',
+  'air_render_filter_step_matrix_count',
+  'air_render_filter_step_matrix_ptr',
+  'air_render_filter_step_matrix_stride_floats',
+  'air_render_bg_conic_count',
+  'air_render_bg_conic_ptr',
+  'air_render_bg_conic_stride_floats',
+  'air_render_group_bounds_abi_version',
+  'air_render_group_shadow_outset',
+  'air_render_group_blur_outset',
+  'air_render_group_bounds_in_stride_floats',
+  'air_render_group_bounds_out_stride_floats',
+  'air_render_group_bounds_compute',
+  'air_render_group_bounds_max_dimension',
+  'air_style_value_abi_version',
+  'air_style_value_parse_length',
+  'air_style_value_parse_color',
+  'air_style_value_parse_filter',
+  'air_style_value_parse_transform',
+  'air_style_value_result_ptr',
+  'air_style_value_result_count',
+  'air_style_value_result_stride',
+  'air_style_value_text_ptr',
+  'air_style_value_text_len',
+  'air_style_value_error_code',
+  'air_style_inline_abi_version',
+  'air_style_inline_parse_css_text',
+  'air_style_inline_set_property',
+  'air_style_inline_validate_longhand',
+  'air_style_inline_is_dynamic',
+  'air_style_inline_entry_count',
+  'air_style_inline_entry_stride_u32',
+  'air_style_inline_entry_ptr',
+  'air_style_inline_text_pool_ptr',
+  'air_style_inline_text_pool_len',
+  'air_style_inline_error_code',
   'air_svg_query_abi_version',
   'air_svg_query_input_ensure',
   'air_svg_query_last_status',
@@ -443,18 +478,18 @@ function assertExpandedParity(adapter, input, label) {
 // 1. dist-v5 real-core surface
 // ---------------------------------------------------------------------------
 
-test('M445 dist-v5 real-core surface: 242 exports / 0 imports / abi 5 / caps 0x3fffffe and all 46 v5 additive exports', () => {
+test('M445 dist-v5 real-core surface: 277 exports / 0 imports / abi 5 / caps 0x7ffffffe and all 81 v5 additive exports', () => {
   assert.deepEqual(WebAssembly.Module.imports(V5_MODULE), [], 'dist-v5 must have 0 imports');
   const names = WebAssembly.Module.exports(V5_MODULE).map((entry) => entry.name);
-  assert.equal(names.length, 242, '242 exports = 239 functions + memory + __data_end + __heap_base');
+  assert.equal(names.length, 277, '277 exports = 274 functions + memory + __data_end + __heap_base');
   assert.equal(V5.air_core_abi_version(), 5);
-  assert.equal(V5.air_core_capabilities(), 0x3fffffe);
+  assert.equal(V5.air_core_capabilities(), 0x7ffffffe);
   const count = (prefix) => names.filter((name) => name.startsWith(prefix)).length;
   assert.equal(count('air_core_'), 2);
   assert.equal(count('air_arena_'), 7);
   assert.equal(count('air_layout_'), 53);
-  assert.equal(count('air_style_'), 33);
-  assert.equal(count('air_render_'), 88);
+  assert.equal(count('air_style_'), 55);
+  assert.equal(count('air_render_'), 101);
   assert.equal(count('fs_'), 18);
   assert.equal(count('air_hit_'), 11);
   assert.equal(count('air_svg_'), 15);
@@ -476,11 +511,19 @@ test('M445 dist-v5 real-core surface: 242 exports / 0 imports / abi 5 / caps 0x3
   assert.equal(V5.air_render_clip_refbox_stride_u32(), 16);
   assert.equal(V5.air_render_filter_matrix_stride_floats(), 20);
   assert.equal(V5.air_render_bg_geometry_stride_floats(), 24);
+  assert.equal(V5.air_render_filter_step_matrix_stride_floats(), 16);
+  assert.equal(V5.air_render_bg_conic_stride_floats(), 16);
+  assert.equal(V5.air_render_group_bounds_abi_version(), 1);
+  assert.equal(V5.air_render_group_bounds_in_stride_floats(), 8);
+  assert.equal(V5.air_render_group_bounds_out_stride_floats(), 5);
+  assert.equal(V5.air_render_group_bounds_max_dimension(), 16384);
+  assert.equal(V5.air_style_value_abi_version(), 1);
+  assert.equal(V5.air_style_inline_abi_version(), 1);
 
   for (const name of V5_ADDITIVE_EXPORTS) {
     assert.equal(typeof V5[name], 'function', `dist-v5 must export ${name}`);
   }
-  // dist-v4 stays frozen: none of the 46 v5 additive exports are present.
+  // dist-v4 stays frozen: none of the 81 v5 additive exports are present.
   for (const name of V5_ADDITIVE_EXPORTS) {
     assert.equal(V4[name], undefined, `dist-v4 must not export ${name}`);
   }
@@ -490,11 +533,11 @@ test('M445 dist-v5 real-core surface: 242 exports / 0 imports / abi 5 / caps 0x3
 // 2. render-plan-core adapter feature detection on the real dist-v5 core
 // ---------------------------------------------------------------------------
 
-test('M445 render-plan-core adapter on real dist-v5: Core ABI 5 / caps 0x3fffffe, s2f/s2i/s2e/filterMatrix all detected', () => {
+test('M445 render-plan-core adapter on real dist-v5: Core ABI 5 / caps 0x7ffffffe, s2f/s2i/s2e/filterMatrix all detected', () => {
   const adapter = createRenderPlanCoreAdapter({ exports: V5, memory: V5.memory });
   try {
     assert.equal(adapter.coreAbiVersion, 5);
-    assert.equal(adapter.capabilities, 0x3fffffe);
+    assert.equal(adapter.capabilities, 0x7ffffffe);
     assert.equal(adapter.s2fAvailable, true, 'S2f (render abi-v6) exports detected');
     assert.equal(adapter.s2iAvailable, true, 'S2i Stage B (render abi-v7) exports detected');
     assert.equal(adapter.s2eAvailable, true, 'S2e (render abi-v4) exports detected');

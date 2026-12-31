@@ -375,7 +375,7 @@
  * Unified core wasm (M129/M183/M233/M256/M375/M386/M418/M446/M503, default): the real
  * AIR1 runtime assembly boots the committed ABI v5 `audit_core.wasm` by
  * default (`crates/audit-core/dist-v5/audit_core.wasm`, abi 5, capabilities
- * `0x3fffffe`, 239 functions / 242 exports; M446 flipped the default from
+ * `0x7ffffffe`, 274 functions / 277 exports; M446 flipped the default from
  * dist-v4 to dist-v5). M503: the boot core path is strictly ABI v5 only —
  * core-loader is called with the single candidate profile `[5]` and the
  * core's own `air_core_abi_version()` probe must report 5; retired ABI v3/v4
@@ -409,7 +409,7 @@
  * fetching entirely; injected loader handles are re-validated against the
  * same ABI v5 export contract. The boot-owned capability check
  * additionally requires the complete linked capability mask for ABI v5
- * (`0x3fffffe`: the v4 bits plus the eleven v5 slice feature bits
+ * (`0x7ffffffe`: the v4 bits plus the sixteen v5 slice feature bits
  * `0x8000`..`0x800000`) with reserved bit 0 clear and no unknown bits.
  * Every failure fails closed: `AIR_WEB_BOOT_CORE_WASM_FETCH_FAILED` (no
  * candidate yielded bytes), `AIR_WEB_BOOT_CORE_WASM_LOAD_FAILED` (core-loader
@@ -7479,7 +7479,7 @@ export function createAirGameBoot(input = {}) {
     if (cfg.coreEnabled) {
       // M375/M418/M442/M446/M503: the boot core path is strictly ABI v5 only:
       // the aggregated ABI v5 core (dist-v5, 239 functions / 242 exports, caps
-      // 0x3fffffe, the default path since the M446 flip) is the single
+      // 0x7ffffffe, the default path since the M446 flip) is the single
       // accepted candidate. The candidate list is passed to the core-loader,
       // which selects the profile from the core's own air_core_abi_version()
       // probe; anything else (retired ABI v1..v4 cores) fails closed.
@@ -7550,7 +7550,7 @@ export function createAirGameBoot(input = {}) {
       // hit-test, SVG, anim, render-ext, arena handoff; ABI v5 additionally
       // requires the eleven v5 slice feature bits 0x8000..0x2000000). Reserved
       // bit 0 must stay clear; unknown bits fail closed. The only accepted
-      // core is the committed dist-v5 (ABI 5, 0x3fffffe) artifact; retired ABI
+      // core is the committed dist-v5 (ABI 5, 0x7ffffffe) artifact; retired ABI
       // v3/v4 cores (0x1ffe / 0x7ffe) fail closed.
       const CORE_CAPABILITY_CONTRACTS = Object.freeze({
         [CORE_ABI_VERSION_V5]: Object.freeze({

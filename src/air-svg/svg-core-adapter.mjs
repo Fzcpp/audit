@@ -33,7 +33,7 @@
  *   - the unified-core probes are required: `air_core_abi_version()` must be
  *     the unified core ABI version 5 (dist-v5), `air_core_capabilities()` a
  *     valid mask for ABI 5 (bit 0 reserved clear, no bits outside the dist-v5
- *     known mask 0x3fffffe) carrying `CAP_SVG` (0x200); a wrapper-declared
+ *     known mask 0x7ffffffe) carrying `CAP_SVG` (0x200); a wrapper-declared
  *     capability mask must agree; a core lacking `CAP_SVG` fails closed with
  *     `SVG_CORE_ADAPTER_CAPABILITY_MISSING` before any SVG export is called;
  *   - all 9 `air_svg_*` exports must be callable and
@@ -106,11 +106,11 @@ export const SVG_CORE_CAPABILITY = Object.freeze({
   RENDER_FILTER_MATRIX: 0x400000,
   RENDER_BG_GEOMETRY: 0x800000,
 });
-// S5-7b (M484): ABI 5 known capability mask (bits 1..25 = 0x3fffffe), the
+// S5-7b (M484): ABI 5 known capability mask (bits 1..30 = 0x7ffffffe), the
 // exact mask reported by the committed dist-v5 core.
-export const SVG_CORE_KNOWN_CAPABILITIES = 0x3fffffe;
+export const SVG_CORE_KNOWN_CAPABILITIES = 0x7ffffffe;
 export const SVG_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
-export const SVG_CORE_KNOWN_CAPABILITIES_V5 = 0x3fffffe;
+export const SVG_CORE_KNOWN_CAPABILITIES_V5 = 0x7ffffffe;
 export const SVG_CORE_MAX_INPUT_BYTES = 64 * 1024 * 1024;
 export const SVG_CORE_MAX_INPUT_WORDS = SVG_CORE_MAX_INPUT_BYTES / 4;
 

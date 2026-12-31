@@ -48,19 +48,22 @@
 // router entry point accepts only ABI 5 and fails closed with
 // `CAPABILITY_ROUTER_INVALID_OPTIONS` for any retired `options.abi` value.
 //
-// Bit layout (bits 1..25 = 0x3fffffe; bit 0 reserved):
+// Bit layout (bits 1..30 = 0x7ffffffe; bit 0 reserved):
 //   bits 1..6   namespace/arena bits: LAYOUT, STYLE, RENDER, FONT,
 //               SHARED_MEMORY, ZERO_COPY_ARENA;
 //   bits 7..12  TEXT 0x80, HIT_TEST 0x100, SVG 0x200, ANIM 0x400,
 //               RENDER_EXT 0x800, ARENA_HANDOFF 0x1000;
 //   bits 13..14 RENDER_FILTERS_GROUPS 0x2000, RENDER_RESOURCES 0x4000;
-//   bits 15..25 RENDER_S2F_CONTEXT 0x8000, RENDER_S2I_INSTANCE_RANGE 0x10000,
+//   bits 15..30 RENDER_S2F_CONTEXT 0x8000, RENDER_S2I_INSTANCE_RANGE 0x10000,
 //               RENDER_GEOM_CLIP 0x20000, LAYOUT_TEXT 0x40000,
 //               STYLE_SELECTOR_PARSE 0x80000, SVG_QUERY 0x100000,
 //               FONT_ATLAS_PLAN 0x200000, RENDER_FILTER_MATRIX 0x400000,
 //               RENDER_BG_GEOMETRY 0x800000, LAYOUT_STICKY_V1 0x1000000,
-//               STYLE_SELECTOR_QUERY 0x2000000.
-// Bits 7..25 are feature bits, not namespace bits: the ABI 5 namespace set is
+//               STYLE_SELECTOR_QUERY 0x2000000,
+//               RENDER_FILTER_STEP_MATRIX 0x4000000, RENDER_BG_CONIC 0x8000000,
+//               RENDER_GROUP_BOUNDS 0x10000000, STYLE_VALUES_PARSE 0x20000000,
+//               STYLE_INLINE_PARSE 0x40000000.
+// Bits 7..30 are feature bits, not namespace bits: the ABI 5 namespace set is
 // the eight namespaces layout / style / render / font / hit / svg / anim /
 // arena (ABI.md §13.3).
 // ---------------------------------------------------------------------------
@@ -117,10 +120,20 @@ export const CORE_CAP_V5 = Object.freeze({
   LAYOUT_STICKY_V1: 0x1000000,
   /** 5 style selector-query exports. */
   STYLE_SELECTOR_QUERY: 0x2000000,
+  /** 3 COMP-1a render abi-v11 filter-step-matrix exports. */
+  RENDER_FILTER_STEP_MATRIX: 0x4000000,
+  /** 3 COMP-1b render abi-v12 bg-conic exports. */
+  RENDER_BG_CONIC: 0x8000000,
+  /** 7 COMP-1d render abi-v13 group-bounds exports. */
+  RENDER_GROUP_BOUNDS: 0x10000000,
+  /** 11 style values-parse exports. */
+  STYLE_VALUES_PARSE: 0x20000000,
+  /** 11 style inline-parse exports. */
+  STYLE_INLINE_PARSE: 0x40000000,
 });
 
-/** Every bit this router revision understands (bits 1..25 = 0x3fffffe). */
-export const CORE_KNOWN_MASK_V5 = 0x3fffffe;
+/** Every bit this router revision understands (bits 1..30 = 0x7ffffffe). */
+export const CORE_KNOWN_MASK_V5 = 0x7ffffffe;
 
 /** Namespace -> capability bit that gates it under core ABI v5. */
 export const CORE_NAMESPACE_CAP_V5 = Object.freeze({
@@ -182,7 +195,7 @@ export function resolveCapabilityProfile(abi) {
 // ---------------------------------------------------------------------------
 /** Core ABI 5 capability bit dictionary (the only profile). */
 export const CORE_CAP = CORE_CAP_V5;
-/** Every bit this router understands under ABI 5 (bits 1..25 = 0x3fffffe). */
+/** Every bit this router understands under ABI 5 (bits 1..30 = 0x7ffffffe). */
 export const CORE_KNOWN_MASK = CORE_KNOWN_MASK_V5;
 /** Namespace -> capability bit under ABI 5 (8 namespaces). */
 export const CORE_NAMESPACE_CAP = CORE_NAMESPACE_CAP_V5;
@@ -194,7 +207,7 @@ export const CORE_NAMESPACE_PREFIX = CORE_NAMESPACE_PREFIX_V5;
 // modules (render-plan-core, anim-kernel-adapter, core-bootstrap). The ABI 1-4
 // masks are gone; these names alias the ABI 5 tables so an importer never
 // widens back to a retired mask (a 0x7e / 0xffe / 0x1ffe / 0x7ffe mask is
-// still a valid subset of 0x3fffffe, but `options.abi` 1..4 fails closed).
+// still a valid subset of 0x7ffffffe, but `options.abi` 1..4 fails closed).
 // ---------------------------------------------------------------------------
 export const CORE_CAP_V2 = CORE_CAP_V5;
 export const CORE_CAP_V3 = CORE_CAP_V5;
@@ -352,7 +365,7 @@ function profileFromOptions(options, label = 'options') {
  *
  * @param {unknown} value candidate u32 bitmask
  * @param {{abi?: 5}} [options] ABI profile (only 5 is accepted; default ABI 5,
- *   known mask 0x3fffffe)
+ *   known mask 0x7ffffffe)
  * @returns {number} the mask as an unsigned 32-bit integer
  * @throws {CapabilityRouterError} `CAPABILITY_ROUTER_INVALID_CAPABILITIES`
  *   when the value is not a u32 integer, sets the reserved bit, or carries
@@ -640,7 +653,7 @@ function normalizeTables(value, label, profile = CORE_CAPABILITY_PROFILES[5]) {
  *   still requires the namespace bit (fail-closed); `false`/`'legacy'`
  *   always routes legacy. Unknown namespaces are rejected at construction.
  * @param {5} [options.abi] core ABI capability profile; only `5` is accepted
- *   (default 5: known mask 0x3fffffe, bits 1..25, eight namespaces layout /
+ *   (default 5: known mask 0x7ffffffe, bits 1..30, eight namespaces layout /
  *   style / render / font / hit / svg / anim / arena). Retired ABI 1-4
  *   values fail closed with `CAPABILITY_ROUTER_INVALID_OPTIONS`.
  */

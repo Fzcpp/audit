@@ -155,13 +155,13 @@ const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code 
 
 test('happy path: preloaded committed dist-v5 coreExports yields genuine AirFontShaper from the unified core namespace', async () => {
   assert.equal(WX_AIR_FONT_SCHEMA_VERSION, 'audit-wx-air-font/1');
-  // M186/M223/M232/M256/M386/M446: the unified audit-core family profile (ABI 4 =
-  // 194 required / 196 allowed, ABI 5 = 240 required / 242 allowed; probe-selected)
-  // is the only font wasm profile.
+  // M186/M223/M232/M256/M386/M446/M518: the unified audit-core family profile
+  // (ABI 5 only = 275 required / 277 allowed; probe-selected) is the only font
+  // wasm profile.
   assert.equal(WX_AIR_FONT_CORE_PROFILE, 'audit-core');
   assert.equal(WX_AIR_FONT_CORE_PACKAGE_PATH, 'audit-wasm/audit_core.wasm');
   assert.equal(WASM_EXPORT_PROFILES[WX_AIR_FONT_CORE_PROFILE].expectedExportCount, AUDIT_CORE_EXPORTS.length);
-  assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core', 'audit-core-v5']);
+  assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core']);
   assert.equal(typeof wxAirFontModule.createWxFontMetricsProvider, 'undefined', 'retired convenience provider must not be exported');
   assert.equal(
     Object.prototype.hasOwnProperty.call(WX_AIR_FONT_ERROR_CODES, 'LEGACY_PROFILE_UNSUPPORTED'),
@@ -172,7 +172,7 @@ test('happy path: preloaded committed dist-v5 coreExports yields genuine AirFont
   const result = await createWxFontShaper({ coreExports: freshCoreExports() });
 
   assert.equal(result.profile, 'audit-core');
-  assert.equal(WASM_EXPORT_PROFILES['audit-core-v5'].expectedExportCount, AUDIT_CORE_V5_EXPORTS.length);
+  assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, AUDIT_CORE_V5_EXPORTS.length);
   assert.equal(result.exportCount, CORE_WASM_EXPORT_COUNT, 'committed dist-v5 unified core export count');
   for (const field of ['path', 'mode', 'hostKind', 'hostSource', 'usedByteFallback', 'usedBrFallback']) {
     assert.equal(Object.prototype.hasOwnProperty.call(result, field), false, `preloaded-only result must not carry loader provenance field ${field}`);
@@ -193,11 +193,11 @@ test('happy path: preloaded committed dist-v5 coreExports yields genuine AirFont
   assert.equal(typeof result.shaper.getMetrics, 'function');
   assert.equal(result.shaper.adapter.mode, 'unified-core', 'canonical adapter consumes the full validated ABI v5 core exports directly');
   assert.equal(result.shaper.adapter.coreAbiVersion, 5);
-  assert.equal(result.shaper.adapter.capabilities, 0x3fffffe);
+  assert.equal(result.shaper.adapter.capabilities, 0x7ffffffe);
   assert.equal(result.shaper.exports, result.wasmExports);
   assert.equal(result.shaper.adapter.exports, result.wasmExports);
   assert.equal(result.wasmExports.air_core_abi_version(), 5);
-  assert.equal(result.wasmExports.air_core_capabilities(), 0x3fffffe);
+  assert.equal(result.wasmExports.air_core_capabilities(), 0x7ffffffe);
 
   const provider = result.fontMetricsProvider;
   assert.ok(provider && typeof provider === 'object');
@@ -552,7 +552,7 @@ test('M223/M329 loader cross-check: the retired standalone profile is rejected; 
     profile: 'audit-core',
   });
   assert.deepEqual(loaded, ['audit-wasm/audit_core.wasm']);
-  assert.equal(res.profile, 'audit-core-v5');
+  assert.equal(res.profile, 'audit-core');
   assert.equal(res.exportCount, CORE_WASM_EXPORT_COUNT);
   assert.equal(res.validatedExports, true);
   assert.equal(res.hostSource, 'options.host');

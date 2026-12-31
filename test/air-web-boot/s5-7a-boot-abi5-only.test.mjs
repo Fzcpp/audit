@@ -2,12 +2,12 @@
 //
 // Pins the boot core path against the committed dist-v5 artifact
 // (crates/audit-core/dist-v5/audit_core.wasm, air_core_abi_version() = 5,
-// air_core_capabilities() = 0x3fffffe, 242 exports) so the web boot path
+// air_core_capabilities() = 0x7ffffffe, 277 exports) so the web boot path
 // stays valid both on the current core-loader (ABI 1..5 profiles) and after
 // the ABI 1-4 retirement (M483):
 //   - default real-assembly init (default kernel render-plan/style modes, no
 //     explicit renderPlanMode) fetches only the dist-v5 core candidate and
-//     loads core abi 5 / capabilities 0x3fffffe;
+//     loads core abi 5 / capabilities 0x7ffffffe;
 //   - boot passes the single candidate profile `abi: [5]` to the core loader;
 //   - retired ABI v4 / v3 core artifacts, a synthetic abi 3/4 probe on a full
 //     v5 export surface, and non-v5 capability masks all fail closed with
@@ -79,9 +79,9 @@ function v5ExportsWith(overrides = {}) {
   return { exports: { ...graft, ...overrides }, memory: real.memory };
 }
 
-test('M503 boot core ABI pins: core-loader v5 constants match committed dist-v5 (abi 5 / caps 0x3fffffe)', () => {
+test('M503/M518 boot core ABI pins: core-loader v5 constants match committed dist-v5 (abi 5 / caps 0x7ffffffe)', () => {
   assert.equal(CORE_ABI_VERSION_V5, 5);
-  assert.equal(CORE_CAPABILITY_BITS_V5.KNOWN_MASK, 0x3fffffe);
+  assert.equal(CORE_CAPABILITY_BITS_V5.KNOWN_MASK, 0x7ffffffe);
   assert.equal(CORE_CAPABILITY_BITS_V5.RESERVED, 0x1);
   assert.match(CORE_V5_URL, /\/crates\/audit-core\/dist-v5\/audit_core\.wasm$/);
   const probe = instantiateV5Exports();
@@ -89,7 +89,7 @@ test('M503 boot core ABI pins: core-loader v5 constants match committed dist-v5 
   assert.equal(probe.air_core_capabilities() >>> 0, CORE_CAPABILITY_BITS_V5.KNOWN_MASK);
 });
 
-test('M503 default boot init (default kernel mode) loads real dist-v5 core abi 5 / caps 0x3fffffe and fetches only the dist-v5 URL', async () => {
+test('M503/M518 default boot init (default kernel mode) loads real dist-v5 core abi 5 / caps 0x7ffffffe and fetches only the dist-v5 URL', async () => {
   const calls = [];
   const envBundle = createFakeEnv({ gl: createMockGL2({}) });
   let boot;
@@ -109,13 +109,13 @@ test('M503 default boot init (default kernel mode) loads real dist-v5 core abi 5
     assert.ok(boot.core, 'default boot resolves the dist-v5 unified core');
     assert.equal(boot.unifiedCore, boot.core, 'unifiedCore aliases core');
     assert.equal(boot.core.exports.air_core_abi_version(), 5, 'core reports ABI 5');
-    assert.equal(boot.core.exports.air_core_capabilities() >>> 0, 0x3fffffe, 'core reports caps 0x3fffffe');
-    assert.equal(boot.core.capabilities >>> 0, 0x3fffffe, 'boot handle carries caps 0x3fffffe');
+    assert.equal(boot.core.exports.air_core_capabilities() >>> 0, 0x7ffffffe, 'core reports caps 0x7ffffffe');
+    assert.equal(boot.core.capabilities >>> 0, 0x7ffffffe, 'boot handle carries caps 0x7ffffffe');
     assert.ok(
       typeof boot.core.exports.air_style_selector_query === 'function',
       'ABI v5-only selector-query export is present on the loaded core',
     );
-    assert.ok(Object.keys(boot.core.exports).length >= 242, 'ABI v5 export surface (239 functions + memory + linker globals)');
+    assert.ok(Object.keys(boot.core.exports).length >= 277, 'ABI v5 export surface (274 functions + memory + linker globals)');
 
     assert.deepEqual(calls, [CORE_V5_URL], 'only the dist-v5 core candidate is fetched');
     assert.equal(calls.some((url) => url.includes('dist-v3') || url.includes('dist-v4')), false, 'no retired core URL fetched');
@@ -134,7 +134,7 @@ test('M503 default boot init (default kernel mode) loads real dist-v5 core abi 5
         enabled: true,
         source: 'plain',
         url: CORE_V5_URL,
-        capabilities: 0x3fffffe,
+        capabilities: 0x7ffffffe,
         abiVersion: 5,
       },
     );
@@ -167,7 +167,7 @@ test('M503 boot passes the single ABI 5 candidate profile to the core loader', a
         deps: {
           loadCoreWasm: async (coreOptions) => {
             seenCoreOptions = coreOptions;
-            return { exports: real, memory: real.memory, capabilities: 0x3fffffe };
+            return { exports: real, memory: real.memory, capabilities: 0x7ffffffe };
           },
         },
       }),
@@ -177,7 +177,7 @@ test('M503 boot passes the single ABI 5 candidate profile to the core loader', a
     assert.deepEqual(seenCoreOptions.abi, [CORE_ABI_VERSION_V5], 'boot requests the ABI 5 profile only');
     assert.deepEqual(seenCoreOptions.abi, [5]);
     assert.equal(boot.core.exports, real, 're-validated injected v5 handle is exposed as boot.core');
-    assert.equal(boot.core.capabilities >>> 0, 0x3fffffe);
+    assert.equal(boot.core.capabilities >>> 0, 0x7ffffffe);
     assert.equal(boot.core.exports.air_core_abi_version(), 5);
   } finally {
     if (boot) boot.dispose();
@@ -242,9 +242,9 @@ test('M503 synthetic ABI 4 / ABI 3 version probe on a full v5 export surface fai
   }
 });
 
-test('M503 ABI 5 capability mask contract: accepts 0x3fffffe only, rejects v4 0x7ffe and unknown bits typed', async () => {
+test('M503/M518 ABI 5 capability mask contract: accepts 0x7ffffffe only, rejects v4 0x7ffe and unknown bits typed', async () => {
   // v4 mask 0x7ffe on a full v5 surface: passes core-loader's known-mask check
-  // (it is a subset of 0x3fffffe) and is rejected by the boot-owned ABI v5 pin.
+  // (it is a subset of 0x7ffffffe) and is rejected by the boot-owned ABI v5 pin.
   {
     const envBundle = createFakeEnv({ gl: createMockGL2({}) });
     const handle = v5ExportsWith({ air_core_capabilities: () => 0x7ffe });
@@ -261,9 +261,9 @@ test('M503 ABI 5 capability mask contract: accepts 0x3fffffe only, rejects v4 0x
           assert.equal(isAirWebBootError(err), true);
           assert.equal(err.code, CODES.CORE_WASM_INVALID, 'boot-owned capability pin rejects the v4 mask');
           assert.equal(err.details.capabilities, 0x7ffe);
-          assert.equal(err.details.required, 0x3fffffe);
-          assert.equal(err.details.known, 0x3fffffe);
-          assert.equal(err.details.missing >>> 0, (0x3fffffe & ~0x7ffe) >>> 0);
+          assert.equal(err.details.required, 0x7ffffffe);
+          assert.equal(err.details.known, 0x7ffffffe);
+          assert.equal(err.details.missing >>> 0, (0x7ffffffe & ~0x7ffe) >>> 0);
           return true;
         },
       );
@@ -272,10 +272,10 @@ test('M503 ABI 5 capability mask contract: accepts 0x3fffffe only, rejects v4 0x
       boot.dispose();
     }
   }
-  // Unknown bit 0x4000000 outside the v5 known mask: core-loader rejects typed.
+  // Unknown bit 31 (0x80000000) outside the v5 known mask: core-loader rejects typed.
   {
     const envBundle = createFakeEnv({ gl: createMockGL2({}) });
-    const handle = v5ExportsWith({ air_core_capabilities: () => 0x7fffffe });
+    const handle = v5ExportsWith({ air_core_capabilities: () => 0x80000000 | 0x7ffffffe });
     const boot = createAirGameBoot({
       env: envBundle.env,
       baseUrl: BASE,

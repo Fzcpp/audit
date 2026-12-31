@@ -5,8 +5,8 @@
 //   2. zero imports (any kind, incl. imported memories/functions/globals/tables)
 //   3. exactly one memory in total (imported + defined), memory32, not shared
 //   4. expected export set: the ABI 5 pinned names in EXPECTED_EXPORTS
-//      (242 entries = 239 functions + memory + __data_end + __heap_base /
-//      abi 5 / caps 0x3fffffe; exact single surface, no optional group),
+//      (277 entries = 274 functions + memory + __data_end + __heap_base /
+//      abi 5 / caps 0x7ffffffe; exact single surface, no optional group),
 //      compared by name AND kind; missing / extra / kind-mismatch /
 //      duplicates all fail. M483 S5-7a: the ABI 1-4 profiles are retired —
 //      ABI 5 is the only gate profile (or a caller-supplied --expect-file),
@@ -118,13 +118,15 @@ function fnEntries(names) {
   return names.map((name) => ({ name, kind: 'function' }));
 }
 
-// The pinned unified-core export surface (ABI 5 / dist-v5: 242 entries =
-// 239 functions + memory + __data_end + __heap_base). Composition:
+// The pinned unified-core export surface (ABI 5 / dist-v5: 277 entries =
+// 274 functions + memory + __data_end + __heap_base). Composition:
 //   core   2  air_core_abi_version, air_core_capabilities
 //   arena  7  air_arena_* (handoff registry)
 //   layout 53 air_layout_*  (44 v3 + 5 text-layout-v1 + 4 sticky-v1)
-//   style  33 air_style_*   (20 v4 + 8 selector-parse + 5 selector-query)
-//   render 88 air_render_*  (73 v4 + 4 S2f + 3 S2i + 2 GEOM-1 + 3 COMP-1 + 3 GEOM-2)
+//   style  55 air_style_*   (20 v4 + 8 selector-parse + 5 selector-query +
+//                            11 values-parse + 11 inline-parse)
+//   render 101 air_render_* (73 v4 + 4 S2f + 3 S2i + 2 GEOM-1 + 3 COMP-1 +
+//                            3 GEOM-2 + 3 COMP-1a + 3 COMP-1b + 7 COMP-1d)
 //   font   18 fs_*          (15 + 3 atlas-plan)
 //   hit    11 air_hit_*
 //   svg    15 air_svg_*     (9 + 6 svg-query)
@@ -240,6 +242,28 @@ export const EXPECTED_EXPORTS = Object.freeze([
     'air_style_selector_query_program_ensure',
     'air_style_selector_query_result_count',
     'air_style_selector_query_result_ptr',
+    'air_style_value_abi_version',
+    'air_style_value_parse_length',
+    'air_style_value_parse_color',
+    'air_style_value_parse_filter',
+    'air_style_value_parse_transform',
+    'air_style_value_result_ptr',
+    'air_style_value_result_count',
+    'air_style_value_result_stride',
+    'air_style_value_text_ptr',
+    'air_style_value_text_len',
+    'air_style_value_error_code',
+    'air_style_inline_abi_version',
+    'air_style_inline_parse_css_text',
+    'air_style_inline_set_property',
+    'air_style_inline_validate_longhand',
+    'air_style_inline_is_dynamic',
+    'air_style_inline_entry_count',
+    'air_style_inline_entry_stride_u32',
+    'air_style_inline_entry_ptr',
+    'air_style_inline_text_pool_ptr',
+    'air_style_inline_text_pool_len',
+    'air_style_inline_error_code',
   ]),
   ...fnEntries([
     'air_render_abi_version',
@@ -330,6 +354,19 @@ export const EXPECTED_EXPORTS = Object.freeze([
     'air_render_item_instance_range_stride_u32',
     'air_render_set_clip_refbox',
     'air_render_set_context',
+    'air_render_bg_conic_count',
+    'air_render_bg_conic_ptr',
+    'air_render_bg_conic_stride_floats',
+    'air_render_filter_step_matrix_count',
+    'air_render_filter_step_matrix_ptr',
+    'air_render_filter_step_matrix_stride_floats',
+    'air_render_group_blur_outset',
+    'air_render_group_bounds_abi_version',
+    'air_render_group_bounds_compute',
+    'air_render_group_bounds_in_stride_floats',
+    'air_render_group_bounds_max_dimension',
+    'air_render_group_bounds_out_stride_floats',
+    'air_render_group_shadow_outset',
   ]),
   ...fnEntries([
     'fs_advance_of',
@@ -400,14 +437,14 @@ export const EXPECTED_EXPORTS = Object.freeze([
   Object.freeze({ name: '__heap_base', kind: 'global' }),
 ].map((e) => Object.freeze({ name: e.name, kind: e.kind, namespace: namespaceOf(e.name) })));
 
-export const EXPECTED_EXPORT_COUNT = EXPECTED_EXPORTS.length; // 242
+export const EXPECTED_EXPORT_COUNT = EXPECTED_EXPORTS.length; // 277
 
 /** Default (unversioned) expected table: the ABI 5 surface. */
 export const EXPECTED_EXPORTS_V5 = EXPECTED_EXPORTS;
 export const EXPECTED_EXPORT_COUNT_V5 = EXPECTED_EXPORT_COUNT;
 
 // ---------------------------------------------------------------------------
-// Core ABI v5 capability bits (bits 1..25 = 0x3fffffe; bit 0 reserved).
+// Core ABI v5 capability bits (bits 1..30 = 0x7ffffffe; bit 0 reserved).
 // Every CAP_* constant below is a bit of the ABI 5 mask; the retired ABI 1-4
 // profile masks (0x7e / 0xffe / 0x1ffe / 0x7ffe) are gone.
 // ---------------------------------------------------------------------------
@@ -430,9 +467,14 @@ export const CAP_RENDER_FILTER_MATRIX = 0x400000;
 export const CAP_RENDER_BG_GEOMETRY = 0x800000;
 export const CAP_LAYOUT_STICKY_V1 = 0x1000000;
 export const CAP_STYLE_SELECTOR_QUERY = 0x2000000;
+export const CAP_RENDER_FILTER_STEP_MATRIX = 0x4000000;
+export const CAP_RENDER_BG_CONIC = 0x8000000;
+export const CAP_RENDER_GROUP_BOUNDS = 0x10000000;
+export const CAP_STYLE_VALUES_PARSE = 0x20000000;
+export const CAP_STYLE_INLINE_PARSE = 0x40000000;
 
-/** Every bit the ABI 5 gate profile understands (bits 1..25 = 0x3fffffe). */
-export const KNOWN_CAPABILITIES_V5 = 0x3fffffe;
+/** Every bit the ABI 5 gate profile understands (bits 1..30 = 0x7ffffffe). */
+export const KNOWN_CAPABILITIES_V5 = 0x7ffffffe;
 
 export const ABI_PROFILES = Object.freeze({
   5: Object.freeze({
@@ -1452,8 +1494,8 @@ async function runAbiProbe(bytes, parsedExports, profile) {
 }
 
 // Evaluate the full gate. Options:
-//   abi        core ABI profile; only 5 (the default) is accepted (242
-//              exports = 239 functions + 3 linker / abi 5 / caps 0x3fffffe);
+//   abi        core ABI profile; only 5 (the default) is accepted (277
+//              exports = 274 functions + 3 linker / abi 5 / caps 0x7ffffffe);
 //              retired ABI 1-4 values throw a TypeError
 //   expected   normalized expected list (default: profile's pinned table)
 //   inputLabel short label stored in the report (default 'input.wasm')

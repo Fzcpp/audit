@@ -106,7 +106,7 @@
  *
  * M254 handoff (core ABI v5, `CAP_ARENA_HANDOFF` 0x1000): the unified-core
  * binding accepts `air_core_abi_version()` 5 only (S6-5d: ABI 1..4 acceptance
- * branches dropped; known capability mask `0x3fffffe` matching `dist-v5`);
+ * branches dropped; known capability mask `0x7ffffffe` matching `dist-v5`);
  * `engine.getHandoffCapabilities()` reports the handoff surface,
  * `engine.publishSegments()` / `engine.segmentId(kind)` publish the 9 layout
  * output segments (kinds 3,4,5,6,8,9,10,11,12) and `layoutTree(root,
@@ -182,16 +182,19 @@ const V2_VERSION = 2;
 // Unified persistent core contract (crates/audit-core, ADR-030 / ABI v5 §13):
 // `air_core_abi_version() -> 5` only (S6-5d: the ABI 1..4 acceptance branches
 // are retired), `air_core_capabilities() -> u32` bitmask with the layout
-// namespace bit set (reserved bit 0 = 0; known bits 1..25 = 0x3fffffe: v5
+// namespace bit set (reserved bit 0 = 0; known bits 1..30 = 0x7ffffffe: v5
 // adds bits 15..23 incl. bit 22 CAP_RENDER_FILTER_MATRIX 0x400000 and bit 23
 // CAP_RENDER_BG_GEOMETRY 0x800000 plus bits 24 CAP_LAYOUT_STICKY_V1 0x1000000
-// and 25 CAP_STYLE_SELECTOR_QUERY 0x2000000). Mirrors dist-v5 and
+// 25 CAP_STYLE_SELECTOR_QUERY 0x2000000, 26 CAP_RENDER_FILTER_STEP_MATRIX
+// 0x4000000, 27 CAP_RENDER_BG_CONIC 0x8000000, 28 CAP_RENDER_GROUP_BOUNDS
+// 0x10000000, 29 CAP_STYLE_VALUES_PARSE 0x20000000, 30 CAP_STYLE_INLINE_PARSE
+// 0x40000000). Mirrors dist-v5 and
 // src/air-kernel-core/capability-router.mjs.
 const CORE_ABI_VERSIONS = Object.freeze([5]);
 const CORE_ABI_V5 = 5;
 const CORE_CAP_LAYOUT = 1 << 1;
 const CORE_CAP_ARENA_HANDOFF = 1 << 12;
-const CORE_KNOWN_MASK_V5 = 0x3fffffe;
+const CORE_KNOWN_MASK_V5 = 0x7ffffffe;
 const CORE_ABI_EXPORT = 'air_core_abi_version';
 const CORE_CAP_EXPORT = 'air_core_capabilities';
 // air-layout ABI v3 handoff segment kinds (ABI §11.6).

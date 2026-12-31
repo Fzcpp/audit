@@ -15,18 +15,20 @@
 //   宿主字节兜底：WXWebAssembly.instantiate 只接受代码包内相对路径
 //   字符串，字节实例化只存在于测试侧注入宿主 helper（test/platform-wx/**）。
 // - 导出名列表校验（统一 audit-core ABI 5 唯一表面，M375/M386/M418/M442/M456/M485）：
-//   audit-core family profile 只保留 ABI 5 一个 profile——240 必需导出 = 237 命名空间
-//   （ABI v4 面 191 + 46 个 v5 切片导出：5 layout text-layout-v1 + 4 layout
-//   sticky-v1 / 8 style selector-parse + 5 style selector-query / 15 render
-//   S2f+S2i+GEOM-1+COMP-1+GEOM-2 / 6 SVG svg-query / 3 font atlas-plan）+ 2 core
-//   ABI + memory，允许面 242 含 __data_end/__heap_base，caps 已知/必需 0x3fffffe。
+//   audit-core family profile 只保留 ABI 5 一个 profile——275 必需导出 = 272 命名空间
+//   （ABI v4 面 191 + 81 个 v5 切片导出：5 layout text-layout-v1 + 4 layout
+//   sticky-v1 / 8 style selector-parse + 5 style selector-query + 11 style
+//   values-parse + 11 style inline-parse / 28 render
+//   S2f+S2i+GEOM-1+COMP-1+GEOM-2+COMP-1a+COMP-1b+COMP-1d / 6 SVG svg-query /
+//   3 font atlas-plan）+ 2 core ABI + memory，允许面 277 含 __data_end/__heap_base，
+//   caps 已知/必需 0x7ffffffe。
 //   ABI 4（dist-v4）与旧 v3/v2/v1 核心在导出面与 ABI 探针两处 fail-closed 拒绝。
 //   缺导出、类型不符、结果形状畸形或 profile 出现额外未声明导出一律抛
 //   WxWasmLoaderError，绝不伪造成功。
 // - M186/M223/M232/M256/M375/M386/M418/M485 单核加载面：loadWxCoreWasm 以
 //   audit-core family profile 优先加载统一核心 audit_core.wasm（plain），宿主无法
 //   实例化时回退 .wasm.br 孪生一次；导出/ABI（air_core_abi_version 为 5、
-//   air_core_capabilities 携带已知掩码与必需 CAP 位 0x3fffffe）校验失败绝不重试
+//   air_core_capabilities 携带已知掩码与必需 CAP 位 0x7ffffffe）校验失败绝不重试
 //   掩盖，双缺失抛 WX_WASM_CORE_UNAVAILABLE。默认核心产物为 ABI v5 dist-v5
 //   （M446 翻转：tools/wx-build/build-wx.mjs stage dist-v5；web boot 默认
 //   src/air-web-boot/resources.mjs CORE_WASM_REL 同源）。M329 规范
@@ -60,14 +62,14 @@ export const WX_WASM_CORE_PROFILE = 'audit-core';
 // ABI 5 — the committed dist-v5 pair (crates/audit-core/dist-v5/audit_core.wasm,
 // the M446 default staged artifact; the web boot default
 // src/air-web-boot/resources.mjs CORE_WASM_REL points at dist-v5 too).
-// v5 (M396/M442/M456): 240 required exports (237 namespace functions incl. the
-// 46 additive v5 slice exports + 2 core ABI + memory), 242 allowed names
-// (incl. __data_end/__heap_base), caps known/required 0x3fffffe.
+// v5 (M396/M442/M456/M518): 275 required exports (272 namespace functions
+// incl. the 81 additive v5 slice exports + 2 core ABI + memory), 277 allowed
+// names (incl. __data_end/__heap_base), caps known/required 0x7ffffffe.
 // ABI 4 (dist-v4) and the retired ABI v3/v2/v1 cores fail closed on both the
 // strict export surface and the air_core_abi_version() probe; no ABI 4
 // profile, pin or alias remains after M485 (ADR-032 hard-drop).
 export const WX_WASM_CORE_ABI_VERSION = 5;
-export const WX_WASM_CORE_CAPABILITY_MASK = 0x3fffffe;
+export const WX_WASM_CORE_CAPABILITY_MASK = 0x7ffffffe;
 export const WX_WASM_CORE_CAPABILITY_BITS = Object.freeze({
   LAYOUT: 0x2,
   STYLE: 0x4,
@@ -94,12 +96,16 @@ export const WX_WASM_CORE_CAPABILITY_BITS = Object.freeze({
   RENDER_BG_GEOMETRY: 0x800000,
   LAYOUT_STICKY_V1: 0x1000000,
   STYLE_SELECTOR_QUERY: 0x2000000,
+  RENDER_FILTER_STEP_MATRIX: 0x4000000,
+  RENDER_BG_CONIC: 0x8000000,
+  RENDER_GROUP_BOUNDS: 0x10000000,
+  STYLE_VALUES_PARSE: 0x20000000,
+  STYLE_INLINE_PARSE: 0x40000000,
 });
-// Under core ABI v5 LINKED_CAPABILITIES == KNOWN_CAPABILITIES == 0x3fffffe
+// Under core ABI v5 LINKED_CAPABILITIES == KNOWN_CAPABILITIES == 0x7ffffffe
 // (crates/audit-core/src/lib.rs): every linked bit is also required, so a
-// genuine v5 core advertises the exact mask 0x3fffffe. Missing any bit fails
-// closed (see verifyCoreWasmAbi); bit 0 is reserved and bits 26..31 are
-// unknown.
+// genuine v5 core advertises the exact mask 0x7ffffffe. Missing any bit fails
+// closed (see verifyCoreWasmAbi); bit 0 is reserved and bit 31 is unknown.
 export const WX_WASM_CORE_REQUIRED_CAPABILITY_MASK = WX_WASM_CORE_CAPABILITY_MASK;
 // ABI 5 version-suffixed aliases: same values / same object identities as the
 // unsuffixed ABI 5 pins above. No ABI 4 alias exists after M485.
@@ -143,15 +149,15 @@ export class WxWasmLoaderError extends Error {
 }
 
 // 统一 audit-core 命名空间基面（P6 persistent core，ABI 5 dist-v5 的 191 个
-// v4 基面导出 + 46 个 v5 切片导出 = 237 个命名空间函数；M485 起 ABI 5 唯一）：
+// v4 基面导出 + 81 个 v5 切片导出 = 272 个命名空间函数；M485 起 ABI 5 唯一）：
 // 44 air_layout_*（v4 基面）+ 20 air_style_* + 73 air_render_*（55 v3 + 13 S2e
 // filters/groups + 5 S2d resources/image-item）+ 15 fs_* + 11 air_hit_* +
 // 9 air_svg_* + 12 air_anim_* + 7 air_arena_*，加 air_core_abi_version /
-// air_core_capabilities / memory / __data_end / __heap_base 共 242 个导出名；
-// 必需列表 240 项（237 命名空间函数 + 2 core ABI + memory）不强制
+// air_core_capabilities / memory / __data_end / __heap_base 共 277 个导出名；
+// 必需列表 275 项（272 命名空间函数 + 2 core ABI + memory）不强制
 // __data_end/__heap_base。3 个 style content-info 导出（air_style_content_count
 // / _len / _ptr，SCT1 表访问器）自 M349 起为必需命名空间导出。ABI 4（dist-v4）
-// 及旧 v3/v2/v1 核心一律 fail-closed 拒绝（缺 46 个 v5 切片导出 + ABI 探针不符）。
+// 及旧 v3/v2/v1 核心一律 fail-closed 拒绝（缺 81 个 v5 切片导出 + ABI 探针不符）。
 const AUDIT_CORE_NAMESPACE_BASE_EXPORTS = Object.freeze([
   'air_anim_abi_version',
   'air_anim_input_ensure',
@@ -350,10 +356,11 @@ const AUDIT_CORE_RENDER_ADDITIVE_EXPORTS = Object.freeze([
   'air_render_set_resources',
 ]);
 
-// M396/M418/M442/M456: the 46 additive core ABI v5 slice exports (5 layout
-// text-layout-v1 + 4 layout sticky-v1, 8 style selector-parse + 5 style
-// selector-query, 15 render S2f/S2i/GEOM-1/COMP-1/GEOM-2, 6 SVG svg-query,
-// 3 font-shaper atlas-plan) over the ABI v4 base surface.
+// M396/M418/M442/M456/M518: the 81 additive core ABI v5 slice exports (5
+// layout text-layout-v1 + 4 layout sticky-v1, 8 style selector-parse + 5 style
+// selector-query + 11 style values-parse + 11 style inline-parse, 28 render
+// S2f/S2i/GEOM-1/COMP-1/GEOM-2/COMP-1a/COMP-1b/COMP-1d, 6 SVG svg-query, 3
+// font-shaper atlas-plan) over the ABI v4 base surface.
 export const AUDIT_CORE_V5_ADDITIVE_EXPORTS = Object.freeze([
   // 5 layout text-layout-v1 exports (M389).
   'air_layout_text_abi_version',
@@ -381,9 +388,35 @@ export const AUDIT_CORE_V5_ADDITIVE_EXPORTS = Object.freeze([
   'air_style_selector_query_program_ensure',
   'air_style_selector_query_result_count',
   'air_style_selector_query_result_ptr',
-  // 15 render exports: 4 S2f abi-v6 (M378) + 3 S2i Stage B abi-v7 (M381) +
+  // 11 style values-parse exports (M489, folded into core abi-v5 by M518).
+  'air_style_value_abi_version',
+  'air_style_value_error_code',
+  'air_style_value_parse_color',
+  'air_style_value_parse_filter',
+  'air_style_value_parse_length',
+  'air_style_value_parse_transform',
+  'air_style_value_result_count',
+  'air_style_value_result_ptr',
+  'air_style_value_result_stride',
+  'air_style_value_text_len',
+  'air_style_value_text_ptr',
+  // 11 style inline-parse exports (M501, folded into core abi-v5 by M518).
+  'air_style_inline_abi_version',
+  'air_style_inline_entry_count',
+  'air_style_inline_entry_ptr',
+  'air_style_inline_entry_stride_u32',
+  'air_style_inline_error_code',
+  'air_style_inline_is_dynamic',
+  'air_style_inline_parse_css_text',
+  'air_style_inline_set_property',
+  'air_style_inline_text_pool_len',
+  'air_style_inline_text_pool_ptr',
+  'air_style_inline_validate_longhand',
+  // 28 render exports: 4 S2f abi-v6 (M378) + 3 S2i Stage B abi-v7 (M381) +
   // 2 GEOM-1 abi-v8 (M390) + 3 COMP-1 filter-matrix abi-v9 (M415) + 3 GEOM-2
-  // bg-geometry abi-v10 (M424), aggregated into core abi-v5 by M439.
+  // bg-geometry abi-v10 (M424), aggregated into core abi-v5 by M439, plus
+  // 3 COMP-1a filter-step-matrix abi-v11 (M478) + 3 COMP-1b bg-conic abi-v12
+  // (M488) + 7 COMP-1d group-bounds abi-v13 (M506), aggregated by M518.
   'air_render_bg_geometry_count',
   'air_render_bg_geometry_ptr',
   'air_render_bg_geometry_stride_floats',
@@ -399,6 +432,19 @@ export const AUDIT_CORE_V5_ADDITIVE_EXPORTS = Object.freeze([
   'air_render_item_instance_range_stride_u32',
   'air_render_set_clip_refbox',
   'air_render_set_context',
+  'air_render_bg_conic_count',
+  'air_render_bg_conic_ptr',
+  'air_render_bg_conic_stride_floats',
+  'air_render_filter_step_matrix_count',
+  'air_render_filter_step_matrix_ptr',
+  'air_render_filter_step_matrix_stride_floats',
+  'air_render_group_blur_outset',
+  'air_render_group_bounds_abi_version',
+  'air_render_group_bounds_compute',
+  'air_render_group_bounds_in_stride_floats',
+  'air_render_group_bounds_max_dimension',
+  'air_render_group_bounds_out_stride_floats',
+  'air_render_group_shadow_outset',
   // 6 SVG svg-query exports (M393).
   'air_svg_query_abi_version',
   'air_svg_query_input_ensure',
@@ -412,8 +458,8 @@ export const AUDIT_CORE_V5_ADDITIVE_EXPORTS = Object.freeze([
   'fs_atlas_plan_output_ptr',
 ]);
 
-// M485: the audit-core namespace surface is the ABI 5 list — 237 sorted names
-// (191 base namespace exports incl. the 18 additive render exports + 46
+// M485: the audit-core namespace surface is the ABI 5 list — 272 sorted names
+// (191 base namespace exports incl. the 18 additive render exports + 81
 // additive v5 slice exports).
 export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
   ...AUDIT_CORE_NAMESPACE_BASE_EXPORTS,
@@ -425,8 +471,8 @@ export const AUDIT_CORE_LAYOUT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPO
 export const AUDIT_CORE_FONT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('fs_')));
 export const AUDIT_CORE_HIT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('air_hit_')));
 // M256/M349/M485: there are no optional exports in the audit-core profile —
-// 237 namespace exports + 2 core ABI + memory = 240 required;
-// __data_end/__heap_base allowed but optional (242 allowed names).
+// 272 namespace exports + 2 core ABI + memory = 275 required;
+// __data_end/__heap_base allowed but optional (277 allowed names).
 export const AUDIT_CORE_EXPORTS = Object.freeze([
   ...AUDIT_CORE_NAMESPACE_EXPORTS,
   'air_core_abi_version',
@@ -914,7 +960,7 @@ export async function instantiateWxWasm(packagePath, options = {}) {
 
 // M186/M223/M232/M256/M386/M418/M442/M456/M485: single unified-core load path
 // (audit_core.wasm / audit_core.wasm.br, audit-core ABI 5-only profile:
-// 240 required / 242 allowed, caps known/required 0x3fffffe). Plain
+// 275 required / 277 allowed, caps known/required 0x7ffffffe). Plain
 // `.wasm` is attempted first; when the
 // host cannot instantiate it (missing file / compile failure in path mode) the
 // brotli twin `.wasm.br` is attempted once. Export/ABI validation failures are
@@ -939,8 +985,8 @@ export function coreWasmBrPath(cleanPath) {
 // Validate the unified core ABI probes fail-closed (M485 ABI 5-only):
 // `air_core_abi_version()` must return 5 and `air_core_capabilities()` a
 // known bitmask for ABI 5: reserved bit 0 clear, no bits outside the known
-// mask 0x3fffffe, every required bit (0x3fffffe = all 25 linked v5 bits: the
-// v4 bits plus the 11 slice feature bits 0x8000..0x2000000) present.
+// mask 0x7ffffffe, every required bit (0x7ffffffe = all 30 linked v5 bits: the
+// v4 bits plus the 16 slice feature bits 0x8000..0x40000000) present.
 // Callers that need an extra namespace bit such as SVG/ANIM still gate on the
 // returned mask. ABI 4 (dist-v4, 0x7ffe) and the retired v1 cores (abi 1 /
 // 0x7e), v2 cores (abi 2 / 0xffe) and v3 core (abi 3 / 0x1ffe) fail closed
@@ -949,7 +995,7 @@ const WX_WASM_CORE_ABI_CAPABILITY_CONTRACTS = Object.freeze({
   [WX_WASM_CORE_ABI_VERSION]: Object.freeze({
     knownMask: WX_WASM_CORE_CAPABILITY_MASK,
     requiredMask: WX_WASM_CORE_REQUIRED_CAPABILITY_MASK,
-    label: 'all 25 linked ABI v5 capability bits 0x3fffffe (layout/style/render-plan/font/hit-test/arena-handoff/render-filters-groups/render-resources + the 11 v5 slice feature bits)',
+    label: 'all 30 linked ABI v5 capability bits 0x7ffffffe (layout/style/render-plan/font/hit-test/arena-handoff/render-filters-groups/render-resources + the 16 v5 slice feature bits)',
   }),
 });
 
@@ -1002,8 +1048,8 @@ export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
 }
 
 // Load the unified persistent core through the wx wasm loader's `audit-core`
-// profile: ABI 5 only (240 required / 242 allowed, caps known/required
-// 0x3fffffe); strict unexpected-export rejection and ABI probe. ABI 4
+// profile: ABI 5 only (275 required / 277 allowed, caps known/required
+// 0x7ffffffe); strict unexpected-export rejection and ABI probe. ABI 4
 // (dist-v4) and the retired ABI v3/v2/v1 cores fail closed (export surface
 // and ABI probe).
 // Options:

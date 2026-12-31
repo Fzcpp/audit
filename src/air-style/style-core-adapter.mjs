@@ -50,7 +50,7 @@
  *     `air_core_abi_version` (must be the unified core ABI version 5;
  *     older ABI cores fail closed as `CORE_ABI_VERSION_MISMATCH`) and
  *     `air_core_capabilities` with reserved bit 0 clear, no unknown bits
- *     against the dist-v5 known mask 0x3fffffe (bits 1..25), and the STYLE
+ *     against the dist-v5 known mask 0x7ffffffe (bits 1..30), and the STYLE
  *     bit (bit 2) set;
  *   - ABI statuses map to typed errors: APR1 1..9, AST1 100+, 10 bad handle,
  *     11 out-of-bounds, 20 rules not set, 21 tree not set.
@@ -86,7 +86,7 @@ export const STYLE_CORE_DEFAULT_RESOLVER = 'js';
 export const STYLE_CORE_ABI_VERSION = 5;
 /** Core ABI version v4 (M376; legacy, rejected by this adapter since S5-7b). */
 export const STYLE_CORE_ABI_VERSION_V4 = 4;
-/** Core ABI version v5 (M444): adds bits 22/23; M456 adds bits 24/25, caps 0x3fffffe. */
+/** Core ABI version v5 (M444): adds bits 22/23; M456 adds bits 24/25; M518 adds bits 26..30, caps 0x7ffffffe. */
 export const STYLE_CORE_ABI_VERSION_V5 = 5;
 /** Core ABI versions this adapter accepts: v5 only (S5-7b, M484). */
 export const STYLE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([5]);
@@ -119,15 +119,20 @@ export const STYLE_CORE_CAPABILITY = Object.freeze({
   RENDER_BG_GEOMETRY: 0x800000,
   LAYOUT_STICKY_V1: 0x1000000,
   STYLE_SELECTOR_QUERY: 0x2000000,
+  RENDER_FILTER_STEP_MATRIX: 0x4000000,
+  RENDER_BG_CONIC: 0x8000000,
+  RENDER_GROUP_BOUNDS: 0x10000000,
+  STYLE_VALUES_PARSE: 0x20000000,
+  STYLE_INLINE_PARSE: 0x40000000,
 });
 
-// S5-7b (M484): ABI 5 known capability mask (bits 1..25 = 0x3fffffe), the
+// S5-7b (M484): ABI 5 known capability mask (bits 1..30 = 0x7ffffffe), the
 // exact mask reported by the committed dist-v5 core. The v3/v4 constants are
 // kept as exported historical values only; validation always uses the ABI 5
 // mask.
-export const STYLE_CORE_KNOWN_CAPABILITIES = 0x3fffffe;
+export const STYLE_CORE_KNOWN_CAPABILITIES = 0x7ffffffe;
 export const STYLE_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
-export const STYLE_CORE_KNOWN_CAPABILITIES_V5 = 0x3fffffe;
+export const STYLE_CORE_KNOWN_CAPABILITIES_V5 = 0x7ffffffe;
 
 const APR1_ERROR = Object.freeze({
   TRUNCATED: 1,
