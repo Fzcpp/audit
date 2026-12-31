@@ -7632,3 +7632,74 @@ mod tests {
     }
 
 }
+
+// M514: CSS `clip-path` <geometry-box> keyword parsing (default-off
+// `clip-geometry-box` feature). Appended at end-of-file so the default-profile
+// source line layout stays byte-stable.
+#[cfg(feature = "clip-geometry-box")]
+pub const CLIP_GEOMETRY_BOX_KEYWORDS: [&str; 7] = [
+    "border-box",
+    "padding-box",
+    "content-box",
+    "margin-box",
+    "fill-box",
+    "stroke-box",
+    "view-box",
+];
+
+/// Map a CSS `clip-path` `<geometry-box>` keyword to the UST1 reference-box
+/// code consumed by the render kernel `air_render_set_clip_refbox` row kind
+/// (`1` border-box, `2` padding-box, `3` content-box, `4` fill-box,
+/// `5` stroke-box; `margin-box` / `view-box` follow the JS oracle fallback to
+/// the border box `1`). Unknown keywords return `None`.
+#[cfg(feature = "clip-geometry-box")]
+pub fn clip_geometry_box_code(keyword: &str) -> Option<u32> {
+    match trim_ws(keyword).to_lowercase().as_str() {
+        "border-box" | "margin-box" | "view-box" => Some(1),
+        "padding-box" => Some(2),
+        "content-box" => Some(3),
+        "fill-box" => Some(4),
+        "stroke-box" => Some(5),
+        _ => None,
+    }
+}
+
+/// M514: parse a CSS `clip-path` declaration with an optional
+/// `<geometry-box>` keyword in prefix (`padding-box inset(0)`), suffix
+/// (`inset(0) padding-box`) or bare (`padding-box` -> `inset(0)` on that box)
+/// position. Returns `(parsed shape, refbox code)` where `0` means no explicit
+/// geometry-box keyword was present (plain shape, historical behavior) and
+/// `1..=5` is the reference-box code from [`clip_geometry_box_code`]. All
+/// basic-shape parsing is delegated to the feature-off [`parse_clip_path`] on
+/// the remaining shape text so the shape grammar is shared verbatim. Returns
+/// `None` for malformed input (unknown box keyword, `none`, `url()`, or a
+/// shape parse failure) without panicking.
+#[cfg(feature = "clip-geometry-box")]
+pub fn parse_clip_path_with_box(text: &str) -> Option<(ClipShape, u32)> {
+    let s = trim_ws(text);
+    if s.is_empty() {
+        return None;
+    }
+    let tokens = split_value_tokens(s);
+    if tokens.is_empty() {
+        return None;
+    }
+    if tokens.len() == 1 {
+        let low = tokens[0].to_lowercase();
+        if let Some(code) = clip_geometry_box_code(&low) {
+            return parse_clip_path("inset(0)").map(|shape| (shape, code));
+        }
+        return parse_clip_path(s).map(|shape| (shape, 0));
+    }
+    if tokens.len() == 2 {
+        let first = tokens[0].to_lowercase();
+        let second = tokens[1].to_lowercase();
+        if let Some(code) = clip_geometry_box_code(&first) {
+            return parse_clip_path(&tokens[1]).map(|shape| (shape, code));
+        }
+        if let Some(code) = clip_geometry_box_code(&second) {
+            return parse_clip_path(&tokens[0]).map(|shape| (shape, code));
+        }
+    }
+    parse_clip_path(s).map(|shape| (shape, 0))
+}
