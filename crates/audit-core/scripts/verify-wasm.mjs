@@ -406,14 +406,16 @@ export const EXPECTED_FUNCTION_EXPORTS_V4 = Object.freeze([
 //   layout 53 = 44 v3 + 5 text-layout-v1 (air_layout_text_*) + 4 sticky-v1
 //     (air_layout_sticky_set_scroll / _disp_count / _disp_ptr /
 //     _disp_stride_u32);
-//   style 55 = 20 v4 + 8 selector-parse (air_style_selector_*) + 5
+//   style 58 = 20 v4 + 8 selector-parse (air_style_selector_*) + 5
 //     selector-query (air_style_selector_query_*) + 11 values-parse
-//     (air_style_value_*) + 11 inline-parse (air_style_inline_*);
+//     (air_style_value_*) + 11 inline-parse (air_style_inline_*) + 2
+//     clip-geometry-box map exports (air_style_clip_refbox_map_*) + the linked
+//     #[no_mangle] test probe air_style_clip_parse_box_kind;
 //   svg 15 = 9 + 6 svg-query (air_svg_query_*);
 //   font 18 = 15 + 3 atlas-plan (fs_atlas_plan*).
-// Exact single surface (no optional group): 274 function exports = core 2 +
-// arena 7 + layout 53 + style 55 + render 101 + font 18 + hit 11 + svg 15 +
-// anim 12; plus memory / __data_end / __heap_base = 277 exports.
+// Exact single surface (no optional group): 277 function exports = core 2 +
+// arena 7 + layout 53 + style 58 + render 101 + font 18 + hit 11 + svg 15 +
+// anim 12; plus memory / __data_end / __heap_base = 280 exports.
 // Capability mask 0x7ffffffe (bits 1..30): bit 15 CAP_RENDER_S2F_CONTEXT
 // 0x8000, bit 16 CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17
 // CAP_RENDER_GEOM_CLIP 0x20000, bit 18 CAP_LAYOUT_TEXT 0x40000, bit 19
@@ -467,8 +469,11 @@ export const LAYOUT_FUNCTION_EXPORTS_V5 = Object.freeze([
   'air_layout_text_measure',
 ].sort());
 
-// 35 additive style v5 exports: 8 selector-parse (M392) + 5 selector-query
-// (M432) + 11 values-parse (M489) + 11 inline-parse (M501).
+// 38 additive style v5 exports: 8 selector-parse (M392) + 5 selector-query
+// (M432) + 11 values-parse (M489) + 11 inline-parse (M501) + 2
+// clip-geometry-box refbox map exports + the linked #[no_mangle] test probe
+// air_style_clip_parse_box_kind (M514/M519, folded into core abi-v5 by M531
+// under CAP_STYLE).
 export const STYLE_FUNCTION_EXPORTS_V5 = Object.freeze([
   ...STYLE_FUNCTION_EXPORTS_V4,
   'air_style_selector_abi_version',
@@ -506,6 +511,9 @@ export const STYLE_FUNCTION_EXPORTS_V5 = Object.freeze([
   'air_style_inline_text_pool_len',
   'air_style_inline_text_pool_ptr',
   'air_style_inline_validate_longhand',
+  'air_style_clip_parse_box_kind',
+  'air_style_clip_refbox_map_len',
+  'air_style_clip_refbox_map_ptr',
 ].sort());
 
 // 28 additive render exports: 4 S2f abi-v6 + 3 S2i Stage B abi-v7 + 2 GEOM-1

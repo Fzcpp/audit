@@ -2,7 +2,7 @@
 //
 // Pins the boot core path against the committed dist-v5 artifact
 // (crates/audit-core/dist-v5/audit_core.wasm, air_core_abi_version() = 5,
-// air_core_capabilities() = 0x7ffffffe, 277 exports) so the web boot path
+// air_core_capabilities() = 0x7ffffffe, 280 exports) so the web boot path
 // stays valid both on the current core-loader (ABI 1..5 profiles) and after
 // the ABI 1-4 retirement (M483):
 //   - default real-assembly init (default kernel render-plan/style modes, no
@@ -115,7 +115,7 @@ test('M503/M518 default boot init (default kernel mode) loads real dist-v5 core 
       typeof boot.core.exports.air_style_selector_query === 'function',
       'ABI v5-only selector-query export is present on the loaded core',
     );
-    assert.ok(Object.keys(boot.core.exports).length >= 277, 'ABI v5 export surface (274 functions + memory + linker globals)');
+    assert.ok(Object.keys(boot.core.exports).length >= 280, 'ABI v5 export surface (277 functions + memory + linker globals)');
 
     assert.deepEqual(calls, [CORE_V5_URL], 'only the dist-v5 core candidate is fetched');
     assert.equal(calls.some((url) => url.includes('dist-v3') || url.includes('dist-v4')), false, 'no retired core URL fetched');

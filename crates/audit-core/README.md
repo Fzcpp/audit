@@ -182,8 +182,8 @@ ABI 3 / `0x1ffe`, `196` exports / ABI 4 / `0x7ffe`):
     0x40000000` (11 style inline-parse exports)
   - bit 0 and bit 31 reserved (must be 0); known mask `0x7ffffffe`
     (`KNOWN_CAPABILITIES`), namespace mask stays `0x71e`
-- 0 imports, one shared `memory`; 277 exports = 274 function exports
-  (2 core + 7 arena + 53 layout + 55 style + 101 render-plan + 18 font +
+- 0 imports, one shared `memory`; 280 exports = 277 function exports
+  (2 core + 7 arena + 53 layout + 58 style + 101 render-plan + 18 font +
   11 hit + 15 svg + 12 anim) + `memory`, `__data_end`, `__heap_base`. Exact
   single surface (no optional group).
 - Namespace ABI versions: layout 2, style 1, render-plan 3, hit 1, svg 1,
@@ -192,9 +192,11 @@ ABI 3 / `0x1ffe`, `196` exports / ABI 4 / `0x7ffe`):
   `air_style_selector_abi_version`, `air_style_selector_query_abi_version`,
   `air_style_value_abi_version`, `air_style_inline_abi_version`,
   `air_svg_query_abi_version` = 1; `sticky-v1` has no version export).
-- The 81 aggregated v5 exports: 5 layout text-layout + 4 layout sticky-v1,
+- The 84 aggregated v5 exports: 5 layout text-layout + 4 layout sticky-v1,
   8 style selector-parse + 5 style selector-query + 11 style values-parse +
-  11 style inline-parse, 28 render-plan (4 S2f + 3 S2i Stage B + 2 GEOM-1
+  11 style inline-parse + 3 style clip-geometry-box (2 refbox map exports
+  plus the linked `#[no_mangle]` test probe `air_style_clip_parse_box_kind`,
+  all folded under `CAP_STYLE`, no new capability bit), 28 render-plan (4 S2f + 3 S2i Stage B + 2 GEOM-1
   clip + 3 COMP-1 filter-matrix + 3 GEOM-2 bg-geometry + 3 COMP-1a
   filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d group-bounds), 6 SVG
   query and 3 font atlas-plan.
@@ -232,8 +234,9 @@ ABI 3 / `0x1ffe`, `196` exports / ABI 4 / `0x7ffe`):
   abi-v2), `audit-layout-kernel/sticky-v1`,
   `audit-style-kernel/selector-parse`, `audit-style-kernel/selector-query`,
   `audit-style-kernel/values-parse`, `audit-style-kernel/inline-parse`,
+  `audit-style-kernel/clip-geometry-box`,
   `audit-svg-kernel/svg-query` and `audit-font-shaper/atlas-plan` (render 101 /
-  layout 53 / style 55 / svg 15 / font 18 / 274 functions / 277 exports / caps
+  layout 53 / style 58 / svg 15 / font 18 / 277 functions / 280 exports / caps
   `0x7ffffffe`).
 - `src/lib.rs` — core ABI version/capability constants (v1 `1` / `0x7e` by
   default; v2 `2` / `0xffe` under feature `abi-v2`; v3 `3` / `0x1ffe` with
@@ -295,7 +298,7 @@ ABI 3 / `0x1ffe`, `196` exports / ABI 4 / `0x7ffe`):
   tests pin the 44 / 20 / 55 / 7 export tables, 175-function union, `0x1ffe`
   capabilities and the live `air_arena_*` registry exports (including a
   `handoff::publish` round-trip); v4 and v5 live-linkage tests pin the 73 /
-  101 render tables, the 53 / 55 / 15 / 18 v5 namespace tables, the 274-function
+  101 render tables, the 53 / 58 / 15 / 18 v5 namespace tables, the 277-function
   union and the `0x7ffe` / `0x7ffffffe` capability masks.
 - `scripts/build-wasm.mjs` — offline/locked wasm release build, dist install,
   verification, and optional two-build determinism check (`--abi 1|2|3|4|5`,
@@ -303,7 +306,7 @@ ABI 3 / `0x1ffe`, `196` exports / ABI 4 / `0x7ffe`):
 - `scripts/verify-wasm.mjs` — 0-import / exact-112-export (v1) or
   exact-159-export (v2) or v3 (base 175 exports / 172 functions, optional
   content-info trio all-or-nothing accepted -> 178 exports / 175 functions)
-  or v4 (196 exports / 193 functions / `0x7ffe`) or v5 (277 exports / 274
+  or v4 (196 exports / 193 functions / `0x7ffe`) or v5 (280 exports / 277
   functions / `0x7ffffffe`)
   / ABI behavior verifier for
   `dist/audit_core.wasm`, `dist-v2/audit_core.wasm`,
@@ -337,8 +340,8 @@ ABI 3 / `0x1ffe`, `196` exports / ABI 4 / `0x7ffe`):
   required / ABI 4 / `0x7ffe`) and its Brotli twin and manifest.
 - `dist-v5/audit_core.wasm` + `dist-v5/audit_core.wasm.br` +
   `dist-v5/wasm-core-pack.manifest.json` — committed deterministic core ABI
-  v5 artifact (M396, refreshed by M439, M456 and M518; 277 exports / 274
-  functions / render 101 / layout 53 / style 55 / svg 15 / font 18 / ABI 5 /
+  v5 artifact (M396, refreshed by M439, M456, M518 and M531; 280 exports / 277
+  functions / render 101 / layout 53 / style 58 / svg 15 / font 18 / ABI 5 /
   `0x7ffffffe`) and its Brotli twin and manifest.
 
 ## Build and test
@@ -774,33 +777,34 @@ building.
 - `dist-v5/audit_core.wasm` (M396, refreshed by M439 to aggregate render
   `abi-v10`, refreshed by M456 to add layout `sticky-v1` and style
   `selector-query`, refreshed by M518 to aggregate render `abi-v13` and style
-  `values-parse` + `inline-parse`): **2771011 B**, sha256
-  `7ff536a29b8462995e440406f5a5f45b6edbe5a129b014ce8aba084cb7a2fea0`, 0
-  imports, 1 memory, 277 exports (`memory`, `__data_end`, `__heap_base` +
-  274 function exports), `air_core_abi_version` (-> 5),
-  `air_core_capabilities` (-> 0x7ffffffe). Rebuilt deterministically by M518
+  `values-parse` + `inline-parse`): **2786132 B**, sha256
+  `308e784959ca01bb45d58f8b67b28697776bfe69755bd6e8245b0c0659fa5bba`, 0
+  imports, 1 memory, 280 exports (`memory`, `__data_end`, `__heap_base` +
+  277 function exports), `air_core_abi_version` (-> 5),
+  `air_core_capabilities` (-> 0x7ffffffe). Rebuilt deterministically by M531
   via `node crates/audit-core/scripts/build-wasm.mjs --abi 5 --deterministic`
   (two fresh-target offline `--locked` builds byte-identical, both sha256
-  `7ff536a29b8462995e440406f5a5f45b6edbe5a129b014ce8aba084cb7a2fea0`)
+  `308e784959ca01bb45d58f8b67b28697776bfe69755bd6e8245b0c0659fa5bba`)
   against the current merged kernels (render 101 = 55 v3 + 13 S2e + 5 S2d +
   4 S2f + 3 S2i Stage B + 2 GEOM-1 clip + 3 COMP-1 filter-matrix + 3 GEOM-2
   bg-geometry + 3 COMP-1a filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d
-  group-bounds; layout 53 = 44 v3 + 5 text-layout + 4 sticky-v1; style 55 =
+  group-bounds; layout 53 = 44 v3 + 5 text-layout + 4 sticky-v1; style 58 =
   20 + 8 selector-parse + 5 selector-query + 11 values-parse + 11
-  inline-parse; svg 15 = 9 + 6 query; font 18 = 15 + 3 atlas-plan; arena 7;
+  inline-parse + 2 clip-geometry-box refbox map + linked test probe
+  air_style_clip_parse_box_kind; svg 15 = 9 + 6 query; font 18 = 15 + 3 atlas-plan; arena 7;
   hit 11; anim 12; core 2). The committed v1 (`dist/`), v2 (`dist-v2/`),
   v3 (`dist-v3/`) and v4 (`dist-v4/`) artifacts are unchanged by M396, M439,
-  M456 and M518. Previous M456 build: 2654928 B, sha256
+  M456, M518 and M531. Previous M456 build: 2654928 B, sha256
   `30d1d84ad98c21a143e816b46eb2ebe225a72afe191ce5ce6d2fb177ef743ef7`
   (previous M439 build: 2610600 B, sha256
   `1bcdceb8edc7b205c578dac404949327feac99437b8d117f5d2ccf3f1e445581`;
   M396/M435 build 2597230 B / `19093ce6e69fc20adb23562949e674d71735141d56a2507a51aaf5869c30bf14`).
-- `dist-v5/audit_core.wasm.br` (M396, refreshed by M439, M456 and M518):
-  **696548 B**, sha256
-  `59c6c476addd1a6541144afd73548752ab17b8bdaf2914f659609932002d7031`,
+- `dist-v5/audit_core.wasm.br` (M396, refreshed by M439, M456, M518 and M531):
+  **697641 B**, sha256
+  `417ba9b844384486e5a547726ff0636871aa656026c7a08c216aa9a97c7d48cc`,
   deterministic Brotli twin of the committed `dist-v5/audit_core.wasm`
   (schema `audit-wasm-core-pack/1`, brotli quality 11 / lgwin 22 / generic;
-  ratio 0.2514 vs the 2771011 B raw wasm), manifest
+  ratio 0.2504 vs the 2786132 B raw wasm), manifest
   `dist-v5/wasm-core-pack.manifest.json` committed alongside.
 - M382 rebuilt `dist-v2/audit_core.wasm` + twin (2357956 B / sha256
   `c03c56d8fa73a823606e80fc5a8cbda38008c9fb55296876ec5ed1255f2afe7e`; twin

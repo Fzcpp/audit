@@ -1,5 +1,5 @@
 // M445: real-core feature parity on the committed Core ABI v5 artifact
-// (crates/audit-core/dist-v5/audit_core.wasm: 277 exports, 0 imports,
+// (crates/audit-core/dist-v5/audit_core.wasm: 280 exports, 0 imports,
 // air_core_abi_version() == 5, air_core_capabilities() == 0x7ffffffe).
 //
 // Every feature slice aggregated by the v5 core is exercised through the real
@@ -152,6 +152,9 @@ const V5_ADDITIVE_EXPORTS = Object.freeze([
   'air_style_inline_text_pool_ptr',
   'air_style_inline_text_pool_len',
   'air_style_inline_error_code',
+  'air_style_clip_parse_box_kind',
+  'air_style_clip_refbox_map_len',
+  'air_style_clip_refbox_map_ptr',
   'air_svg_query_abi_version',
   'air_svg_query_input_ensure',
   'air_svg_query_last_status',
@@ -478,17 +481,17 @@ function assertExpandedParity(adapter, input, label) {
 // 1. dist-v5 real-core surface
 // ---------------------------------------------------------------------------
 
-test('M445 dist-v5 real-core surface: 277 exports / 0 imports / abi 5 / caps 0x7ffffffe and all 81 v5 additive exports', () => {
+test('M445 dist-v5 real-core surface: 280 exports / 0 imports / abi 5 / caps 0x7ffffffe and all 84 v5 additive exports', () => {
   assert.deepEqual(WebAssembly.Module.imports(V5_MODULE), [], 'dist-v5 must have 0 imports');
   const names = WebAssembly.Module.exports(V5_MODULE).map((entry) => entry.name);
-  assert.equal(names.length, 277, '277 exports = 274 functions + memory + __data_end + __heap_base');
+  assert.equal(names.length, 280, '280 exports = 277 functions + memory + __data_end + __heap_base');
   assert.equal(V5.air_core_abi_version(), 5);
   assert.equal(V5.air_core_capabilities(), 0x7ffffffe);
   const count = (prefix) => names.filter((name) => name.startsWith(prefix)).length;
   assert.equal(count('air_core_'), 2);
   assert.equal(count('air_arena_'), 7);
   assert.equal(count('air_layout_'), 53);
-  assert.equal(count('air_style_'), 55);
+  assert.equal(count('air_style_'), 58);
   assert.equal(count('air_render_'), 101);
   assert.equal(count('fs_'), 18);
   assert.equal(count('air_hit_'), 11);
@@ -523,7 +526,7 @@ test('M445 dist-v5 real-core surface: 277 exports / 0 imports / abi 5 / caps 0x7
   for (const name of V5_ADDITIVE_EXPORTS) {
     assert.equal(typeof V5[name], 'function', `dist-v5 must export ${name}`);
   }
-  // dist-v4 stays frozen: none of the 81 v5 additive exports are present.
+  // dist-v4 stays frozen: none of the 84 v5 additive exports are present.
   for (const name of V5_ADDITIVE_EXPORTS) {
     assert.equal(V4[name], undefined, `dist-v4 must not export ${name}`);
   }

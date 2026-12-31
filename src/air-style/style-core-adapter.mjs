@@ -98,6 +98,32 @@ export const STYLE_CORE_RECORD_WORDS = STYLE_RECORD_V2_STRIDE_WORDS;
 export const STYLE_CORE_SIDE_TABLE_COUNT = SIDE_TABLE_KIND.length;
 export const STYLE_CORE_SIDE_TABLE_KINDS = SIDE_TABLE_KIND;
 
+// M531: per-row kernel node index side channel. Every `readSessionOutputs`
+// slices the 128-word StyleRecord v2 rows in node order from
+// `air_style_styles_ptr`; the row instance's 0-based position in that table is
+// the exact `nodeIndex` the style kernel's clip reference-box map keys on
+// (`air_style_clip_refbox_map_ptr` / `_len`, `[nodeIndex, code, ...]` pairs;
+// node 0 = document root). The index rides a WeakMap keyed by the exact
+// Uint32Array instance so it never appears in the row words and is GC'd with
+// the row; rows decoded from other sources (JS emitter, binary UST1) carry no
+// entry and read as `undefined`.
+const STYLE_CORE_ROW_INDEX = new WeakMap();
+
+/** Record the 0-based kernel row index for a sliced StyleRecord v2 row. */
+export function setStyleCoreRowIndex(words, index) {
+  if (!words || typeof words !== 'object') return false;
+  if (!Number.isInteger(index) || index < 0) return false;
+  STYLE_CORE_ROW_INDEX.set(words, index);
+  return true;
+}
+
+/** Read the 0-based kernel row index attached to a StyleRecord v2 row. */
+export function getStyleCoreRowIndex(words) {
+  if (!words || typeof words !== 'object') return undefined;
+  const value = STYLE_CORE_ROW_INDEX.get(words);
+  return Number.isInteger(value) ? value : undefined;
+}
+
 /** Unified core capability bits (mirrors capability-router.mjs / audit-core). */
 export const STYLE_CORE_CAPABILITY = Object.freeze({
   RESERVED: 1,
@@ -1390,7 +1416,11 @@ function makeStyleCoreAdapter(binding) {
         throw abiViolation('record typed views could not be created', { cause: error });
       }
       for (let i = 0; i < nodeCount; i += 1) {
-        records.push(flat.slice(i * STYLE_CORE_RECORD_WORDS, (i + 1) * STYLE_CORE_RECORD_WORDS));
+        const row = flat.slice(i * STYLE_CORE_RECORD_WORDS, (i + 1) * STYLE_CORE_RECORD_WORDS);
+        // M531: tag the row with its 0-based kernel node index (the exact
+        // index the clip refbox map keys on) before it leaves the adapter.
+        setStyleCoreRowIndex(row, i);
+        records.push(row);
         errors.push(errorView[i] >>> 0);
       }
     }
