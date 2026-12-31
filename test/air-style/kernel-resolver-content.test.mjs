@@ -7,10 +7,10 @@
  * fails closed). Only a kernel binding that genuinely lacks the content-info
  * surface keeps the JS `contentDelegate` path.
  *
- * Covers real `dist-content` / `dist-content-v3` wasm parity against the JS
+ * Covers the unified core `dist-v5` wasm content-info parity against the JS
  * `StyleResolver` (strings, keywords, unsupported forms, counters, cascade,
  * viewport/state-dependent content), kernel-only preference + fail-closed
- * row-error behavior, default-kernel limitation (`hasKernelContent === false`,
+ * row-error behavior, a kernel surface without content-info (`hasKernelContent === false`,
  * `getContentInfo() === undefined`) vs the ABI 5 dist-v5 unified core
  * content-info (`hasKernelContent === true`, `contentSource === 'kernel'`), adapter path,
  * fake-bridge keyed lookups and malformed/present-but-missing content row
@@ -35,12 +35,12 @@ import {
 } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { BASE_HIDE_RULES } from '../../src/air-assembly/css-text.mjs';
 import { collectTreeEntries } from '../../src/air-style/kernel-tree-encode.mjs';
-import { STYLE_KERNEL_ERROR } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+import {
+  STYLE_KERNEL_ERROR,
+  createStyleKernelBridge,
+} from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
 import { doc, el, textNode } from './helpers.mjs';
 
-const DEFAULT_WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url));
-const CONTENT_WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist-content/audit_style_kernel.wasm', import.meta.url));
-const CONTENT_V3_WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist-content-v3/audit_style_kernel.wasm', import.meta.url));
 const CORE_WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
 
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
@@ -51,6 +51,43 @@ const cache = new Map();
 function bytesOf(path) {
   if (!cache.has(path)) cache.set(path, new Uint8Array(readFileSync(path)));
   return cache.get(path);
+}
+
+const coreModuleCache = new Map();
+function coreExportsOf() {
+  if (!coreModuleCache.has(CORE_WASM_PATH)) {
+    const module = new WebAssembly.Module(bytesOf(CORE_WASM_PATH));
+    coreModuleCache.set(CORE_WASM_PATH, new WebAssembly.Instance(module, {}).exports);
+  }
+  return coreModuleCache.get(CORE_WASM_PATH);
+}
+
+/**
+ * The dist-v5 style namespace without the unified-core probes, as a bridge
+ * binding. `includeContent: false` drops the `air_style_content_*` exports to
+ * model a kernel binding that genuinely lacks the content-info surface.
+ */
+function coreStyleSurface({ includeContent = true } = {}) {
+  const exportsObj = coreExportsOf();
+  const surface = {};
+  for (const key of Object.keys(exportsObj)) {
+    if (key === 'air_core_abi_version' || key === 'air_core_capabilities') continue;
+    if (!includeContent && (
+      key === 'air_style_content_count'
+      || key === 'air_style_content_ptr'
+      || key === 'air_style_content_len'
+    )) continue;
+    surface[key] = exportsObj[key];
+  }
+  return { exports: surface, memory: exportsObj.memory };
+}
+
+function coreStyleBridge(options = {}) {
+  return createStyleKernelBridge(coreStyleSurface(options));
+}
+
+function coreStyleAdapterExports() {
+  return { ...coreExportsOf() };
 }
 
 function apr1FromRules(rules) {
@@ -162,7 +199,7 @@ function assertContentParity(facade, rulesBytes, root, options = {}) {
 
 function contentFacade(rules, options = {}) {
   return createStyleKernelResolver({
-    wasmBytes: options.wasmBytes === undefined ? bytesOf(CONTENT_WASM_PATH) : options.wasmBytes,
+    bridge: options.bridge === undefined ? coreStyleBridge() : options.bridge,
     precompiledRules: apr1FromRules(rules),
     ...options.resolverOptions,
   });
@@ -427,14 +464,14 @@ test('M264 content-info kernel parity: viewport/media and pseudo-state dependent
   assert.equal(facade.getPseudoContent(x, 'not-a-pseudo', { viewport: SMALL_VIEWPORT }), null);
 });
 
-test('M264 dist-content-v3 artifact also resolves content rows through the bridge path', () => {
+test('M264 unified core dist-v5 bridge path also resolves content rows', () => {
   const rules = [
     { selector: '.a::before', declarations: { content: '"V3"' } },
     { selector: '.b', declarations: { content: 'none' } },
   ];
   const root = doc([el('div', { className: 'a' }), el('div', { className: 'b' })]);
   const rulesBytes = apr1FromRules(rules);
-  const facade = contentFacade(rules, { wasmBytes: bytesOf(CONTENT_V3_WASM_PATH) });
+  const facade = contentFacade(rules, { bridge: coreStyleBridge() });
   assertContentParity(facade, rulesBytes, root, { viewport: VIEWPORT });
 });
 
@@ -515,7 +552,7 @@ test('M264/M534 kernel content is the only source: contentDelegate is inert on r
 // 6. Default kernel limitation / ABI 5 unified core content-info + view + adapter path
 // ---------------------------------------------------------------------------
 
-test('M264/M606 default kernel lacks content-info (delegate fallback preserved); dist-v5 unified core exposes it', async () => {
+test('M264/M606 kernel surface without content-info keeps delegate fallback; dist-v5 unified core exposes it', async () => {
   const rules = [{ selector: '.a::before', declarations: { content: '"X"', color: '#112233' } }];
   const rulesBytes = apr1FromRules(rules);
   const node = el('div', { className: 'a' });
@@ -523,7 +560,7 @@ test('M264/M606 default kernel lacks content-info (delegate fallback preserved);
   const viewport = { width: 1000, height: 800 };
 
   const defaultFacade = createStyleKernelResolver({
-    wasmBytes: bytesOf(DEFAULT_WASM_PATH),
+    bridge: coreStyleBridge({ includeContent: false }),
     precompiledRules: rulesBytes,
   });
   assert.equal(defaultFacade.hasKernelContent, false);
@@ -531,7 +568,7 @@ test('M264/M606 default kernel lacks content-info (delegate fallback preserved);
   assert.equal(defaultFacade.report().hasKernelContent, false);
   assert.equal(defaultFacade.report().contentSource, 'none');
   const out = defaultFacade.resolveTree(root, { viewport });
-  assert.equal(out.contentRows, undefined, 'default dist has no content-info exports');
+  assert.equal(out.contentRows, undefined, 'kernel surface without content-info exports');
   assert.equal(defaultFacade.getContentInfo(node), undefined);
   assert.equal(defaultFacade.getContentInfo(node, '::before'), undefined);
   assert.throws(
@@ -544,7 +581,7 @@ test('M264/M606 default kernel lacks content-info (delegate fallback preserved);
   // Content delegate path remains byte-identical to M250 behavior.
   const calls = [];
   const defaultWithDelegate = createStyleKernelResolver({
-    wasmBytes: bytesOf(DEFAULT_WASM_PATH),
+    bridge: coreStyleBridge({ includeContent: false }),
     precompiledRules: rulesBytes,
     contentDelegate: (n, pseudo, opts) => {
       calls.push([n, pseudo, opts]);
@@ -562,10 +599,9 @@ test('M264/M606 default kernel lacks content-info (delegate fallback preserved);
 
   // Unified core dist-v5 (ABI 5) carries the air_style_content_* exports
   // (M289/M386), so the facade prefers kernel content rows.
-  const coreBytes = bytesOf(CORE_WASM_PATH);
-  const { instance: coreInstance } = await WebAssembly.instantiate(coreBytes, {});
+  const coreExports = coreExportsOf();
   const coreFacade = createStyleKernelResolver({
-    core: { exports: coreInstance.exports, memory: coreInstance.exports.memory },
+    core: { exports: coreExports, memory: coreExports.memory },
     precompiledRules: rulesBytes,
   });
   assert.equal(coreFacade.report().kernelKind, 'adapter');
@@ -594,7 +630,7 @@ test('M264/M606 default kernel lacks content-info (delegate fallback preserved);
   assert.equal(view.dispose(), true);
 });
 
-test('M264 content-info adapter path (injected standalone exports) matches the bridge path', async () => {
+test('M264 content-info adapter path (injected dist-v5 exports) matches the bridge path', async () => {
   const rules = [
     { selector: '.card::before', declarations: { content: '"CARD"' } },
     { selector: '.list', declarations: { 'counter-reset': 'item' } },
@@ -613,10 +649,10 @@ test('M264 content-info adapter path (injected standalone exports) matches the b
   const bridgeResult = viaBridge.resolveTree(root, { viewport });
   assert.equal(viaBridge.report().kernelKind, 'bridge');
 
-  const { instance } = await WebAssembly.instantiate(bytesOf(CONTENT_WASM_PATH), {});
+  const adapterExports = coreStyleAdapterExports();
   const viaAdapter = createStyleKernelResolver({
-    exports: instance.exports,
-    memory: instance.exports.memory,
+    exports: adapterExports,
+    memory: adapterExports.memory,
     precompiledRules: rulesBytes,
   });
   assert.equal(viaAdapter.report().kernelKind, 'adapter');
@@ -634,14 +670,14 @@ test('M264 content-info adapter path (injected standalone exports) matches the b
 
   // Partial content-info export surface on an injected binding fails closed
   // at construction with KERNEL_ABI_UNSUPPORTED.
-  const defaultExports = (await WebAssembly.instantiate(bytesOf(DEFAULT_WASM_PATH), {})).instance.exports;
-  const partialExports = {};
-  for (const key of Object.keys(defaultExports)) partialExports[key] = defaultExports[key];
+  const partialExports = coreStyleAdapterExports();
   partialExports.air_style_content_count = () => 0;
+  delete partialExports.air_style_content_ptr;
+  delete partialExports.air_style_content_len;
   assert.throws(
     () => createStyleKernelResolver({
       exports: partialExports,
-      memory: defaultExports.memory,
+      memory: partialExports.memory,
       precompiledRules: rulesBytes,
     }),
     (err) => err instanceof StyleKernelResolverError
@@ -878,7 +914,7 @@ test('M264 malformed SCT1 through an injected content-info binding fails closed'
   const node = el('div', { className: 'a' });
   const root = doc([node]);
   const viewport = { width: 100, height: 100 };
-  const baseExports = (await WebAssembly.instantiate(bytesOf(DEFAULT_WASM_PATH), {})).instance.exports;
+  const baseExports = coreStyleAdapterExports();
 
   const facades = () => {
     const good = makeSct1Rows([null, null, { raw: '"X"', text: 'X' }]);

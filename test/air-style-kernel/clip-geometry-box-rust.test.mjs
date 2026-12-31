@@ -1,20 +1,18 @@
 /**
  * M514: Rust style-kernel CSS `clip-path` <geometry-box> parsing slice tests.
  *
- * Reads the committed `clip-geometry-box` feature profile wasm
- * (`crates/audit-style-kernel/dist-clip-geometry-box/audit_style_kernel.wasm`,
- * built with `--features clip-geometry-box`) and verifies:
- *   1. export surface: 0 imports, 18 `air_style_*` functions / 21 module
- *      exports (15 default + 3 `air_style_clip_*` probe/map exports), ABI
- *      version 1; the committed default dist stays 15 / 18 with no clip
- *      exports;
- *   2. the `air_style_clip_parse_box_kind` parser probe over all 7 CSS
- *      geometry-box keywords (prefix / suffix / bare), plain shapes (0),
- *      invalid declarations (-1) and bad spans (3 / 11);
- *   3. cascade resolution: geometry-box clip-path declarations are accepted,
+ * Reads the committed unified core
+ * (`crates/audit-core/dist-v5/audit_core.wasm`, ABI 5), which links the style
+ * `clip-geometry-box` feature (the refbox map exports; the standalone
+ * `clip-parse-box-probe` test probe is NOT compiled into the core per M545),
+ * and verifies:
+ *   1. export surface: 0 imports, the two `air_style_clip_refbox_map_*`
+ *      exports linked, the `air_style_clip_parse_box_kind` probe absent, style
+ *      ABI version 1;
+ *   2. cascade resolution: geometry-box clip-path declarations are accepted,
  *      emit canonical UST1 clipShapes rows and set StyleRecord v2 word 111;
  *      unknown geometry boxes are dropped (word 111 = 0);
- *   4. the thread-local `[nodeIndex, code, ...]` clip reference-box map
+ *   3. the thread-local `[nodeIndex, code, ...]` clip reference-box map
  *      exported through `air_style_clip_refbox_map_ptr/len`: nodeIndex is the
  *      0-based node row index matching the StyleRecord rows (node 0 = document
  *      root), codes are 1..5, every node with an explicit geometry-box records
@@ -36,18 +34,15 @@ import { decodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 import { encodeTree } from './tree-encode.mjs';
 
-const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-clip-geometry-box/audit_style_kernel.wasm', import.meta.url),
-);
-const DEFAULT_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url),
+const CORE_WASM_PATH = fileURLToPath(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
 
 const CLIP_EXPORTS = [
-  'air_style_clip_parse_box_kind',
   'air_style_clip_refbox_map_ptr',
   'air_style_clip_refbox_map_len',
 ];
+const PROBE_EXPORT = 'air_style_clip_parse_box_kind';
 
 const WORD_CLIP_SHAPE_REF = 111;
 const REFBOX_CODE = Object.freeze({
@@ -67,18 +62,15 @@ const GEOMETRY_BOXES = [
   ['view-box', REFBOX_CODE.BORDER_BOX],
 ];
 
-const encoder = new TextEncoder();
-
 function loadModule(path) {
   const bytes = new Uint8Array(readFileSync(path));
   assert.ok(bytes.length > 0, `${path} must exist and be non-empty`);
   return { bytes, module: new WebAssembly.Module(bytes) };
 }
 
-const featureProfile = loadModule(WASM_PATH);
-const featureInstance = new WebAssembly.Instance(featureProfile.module, {});
-const ex = featureInstance.exports;
-
+const coreProfile = loadModule(CORE_WASM_PATH);
+const coreInstance = new WebAssembly.Instance(coreProfile.module, {});
+const ex = coreInstance.exports;
 function stageBytes(bytes) {
   const ptr = ex.air_style_input_ensure(bytes.length) >>> 0;
   if (bytes.length > 0) {
@@ -86,11 +78,6 @@ function stageBytes(bytes) {
     new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
   }
   return { ptr, len: bytes.length };
-}
-
-function probe(text) {
-  const { ptr, len } = stageBytes(encoder.encode(text));
-  return ex.air_style_clip_parse_box_kind(ptr, len) | 0;
 }
 
 function rulesToApr1(rules) {
@@ -166,56 +153,48 @@ function mapToPairs(map) {
 // 1. Artifact surface
 // ---------------------------------------------------------------------------
 
-test('M514 clip-geometry-box dist: 0 imports, 18 air_style_* / 21 exports, ABI version 1, default dist unchanged', () => {
+test('M514 unified core dist-v5: 0 imports, clip refbox map exports linked, probe absent, style ABI 1', () => {
   assert.deepEqual(
-    WebAssembly.Module.imports(featureProfile.module),
+    WebAssembly.Module.imports(coreProfile.module),
     [],
-    'clip-geometry-box dist must have 0 imports',
+    'unified core dist-v5 must have 0 imports',
   );
-  const names = WebAssembly.Module.exports(featureProfile.module).map((entry) => entry.name);
-  assert.equal(names.filter((n) => n.startsWith('air_style_')).length, 18, '15 default + 3 clip exports');
-  assert.equal(names.length, 21, 'memory + __data_end + __heap_base + 18 functions');
+  const names = WebAssembly.Module.exports(coreProfile.module).map((entry) => entry.name);
   for (const name of CLIP_EXPORTS) {
-    assert.ok(names.includes(name), `clip-geometry-box dist must export ${name}`);
+    assert.ok(names.includes(name), `dist-v5 must export ${name}`);
   }
-  for (const name of names) {
-    assert.ok(
-      name === 'memory' || name === '__data_end' || name === '__heap_base' || name.startsWith('air_style_'),
-      `unexpected wasm export ${name}`,
-    );
-  }
+  assert.equal(
+    names.includes(PROBE_EXPORT),
+    false,
+    'dist-v5 must not export the clip-parse-box-probe test probe (M545)',
+  );
   assert.equal(ex.air_style_abi_version(), 1, 'style kernel ABI version stays 1');
-
-  // Default committed dist stays frozen: 15 air_style_* / 18 exports, no clip exports.
-  const defaultModule = loadModule(DEFAULT_WASM_PATH).module;
-  assert.deepEqual(WebAssembly.Module.imports(defaultModule), [], 'default dist has 0 imports');
-  const defaultNames = WebAssembly.Module.exports(defaultModule).map((entry) => entry.name);
-  assert.equal(defaultNames.filter((n) => n.startsWith('air_style_')).length, 15, 'default 15 air_style functions');
-  assert.equal(defaultNames.length, 18, 'default 18 module exports');
-  for (const name of CLIP_EXPORTS) {
-    assert.equal(defaultNames.includes(name), false, `default dist must not export ${name}`);
-  }
 });
 
 // ---------------------------------------------------------------------------
-// 2. Parser probe (air_style_clip_parse_box_kind)
+// 2. Geometry-box keyword acceptance through the cascade
 // ---------------------------------------------------------------------------
 
-test('M514 parse probe: all 7 geometry boxes prefix/suffix/bare, plain shapes 0, invalid -1, bad spans typed', () => {
+test('M514 geometry-box keywords: all 7 prefix/suffix/bare, case-insensitive, plain shapes and invalid declarations fail closed', () => {
   for (const [keyword, code] of GEOMETRY_BOXES) {
-    assert.equal(probe(`${keyword} inset(0)`), code, `${keyword} prefix`);
-    assert.equal(probe(`inset(0) ${keyword}`), code, `${keyword} suffix`);
-    assert.equal(probe(keyword), code, `${keyword} bare`);
+    for (const decl of [`${keyword} inset(0)`, `inset(0) ${keyword}`, keyword]) {
+      const run = resolveSession([decl]);
+      assert.deepEqual(run.errors, [0, 0], `${decl}: no row errors`);
+      const ref = run.records[1][WORD_CLIP_SHAPE_REF] >>> 0;
+      assert.ok(ref > 0, `${decl}: word 111 clip ref must be set`);
+      assert.equal(run.decoded.tables.clipShapes[ref - 1].kind, 2, `${decl}: inset clipShapes kind`);
+      assert.deepEqual(run.map, [1, code], `${decl}: refbox map (nodeIndex 1, code)`);
+    }
   }
   // Shape forms beyond inset.
-  assert.equal(probe('content-box circle(40%)'), REFBOX_CODE.CONTENT_BOX);
-  assert.equal(probe('fill-box ellipse(50% 25% at 75% center)'), REFBOX_CODE.FILL_BOX);
-  assert.equal(probe('padding-box polygon(0 0, 100% 0, 0 100%)'), REFBOX_CODE.PADDING_BOX);
+  assert.deepEqual(resolveSession(['content-box circle(40%)']).map, [1, REFBOX_CODE.CONTENT_BOX]);
+  assert.deepEqual(resolveSession(['fill-box ellipse(50% 25% at 75% center)']).map, [1, REFBOX_CODE.FILL_BOX]);
+  assert.deepEqual(resolveSession(['padding-box polygon(0 0, 100% 0, 0 100%)']).map, [1, REFBOX_CODE.PADDING_BOX]);
   // Case-insensitive keyword.
-  assert.equal(probe('PADDING-BOX INSET(0)'), REFBOX_CODE.PADDING_BOX);
-  assert.equal(probe('Inset(0) Content-Box'), REFBOX_CODE.CONTENT_BOX);
+  assert.deepEqual(resolveSession(['PADDING-BOX INSET(0)']).map, [1, REFBOX_CODE.PADDING_BOX]);
+  assert.deepEqual(resolveSession(['Inset(0) Content-Box']).map, [1, REFBOX_CODE.CONTENT_BOX]);
 
-  // Plain shapes keep code 0.
+  // Plain shapes emit a clip row with no refbox entry.
   for (const text of [
     'inset(2px)',
     'inset(10px 5% 20px 0 round 8px 12px / 4px)',
@@ -223,10 +202,14 @@ test('M514 parse probe: all 7 geometry boxes prefix/suffix/bare, plain shapes 0,
     'circle(40% at 25% 75%)',
     'ellipse(50% 25% at 75% center)',
   ]) {
-    assert.equal(probe(text), 0, `${text} is a valid plain shape`);
+    const run = resolveSession([text]);
+    assert.deepEqual(run.errors, [0, 0], `${text}: valid plain shape`);
+    const ref = run.records[1][WORD_CLIP_SHAPE_REF] >>> 0;
+    assert.ok(ref > 0, `${text}: plain shape emits a clip row`);
+    assert.deepEqual(run.map, [], `${text}: plain shape carries no refbox entry`);
   }
 
-  // Invalid declarations fail closed with -1.
+  // Invalid declarations fail closed: dropped with no clip row and no map entry.
   for (const text of [
     '',
     '   ',
@@ -241,15 +224,12 @@ test('M514 parse probe: all 7 geometry boxes prefix/suffix/bare, plain shapes 0,
     'inset()',
     'padding-box(0)',
   ]) {
-    assert.equal(probe(text), -1, `${JSON.stringify(text)} must fail closed`);
+    const run = resolveSession([text]);
+    assert.deepEqual(run.errors, [0, 0], `${JSON.stringify(text)}: dropped without row error`);
+    assert.equal(run.records[1][WORD_CLIP_SHAPE_REF] >>> 0, 0, `${JSON.stringify(text)}: word 111 stays 0`);
+    assert.equal(run.decoded ? run.decoded.tables.clipShapes.length : 0, 0, `${JSON.stringify(text)}: no clipShapes rows`);
+    assert.deepEqual(run.map, [], `${JSON.stringify(text)}: no refbox map entry`);
   }
-
-  // Bad staged spans: invalid UTF-8 -> 3, null non-zero span -> 11, empty -> -1.
-  const badUtf8 = new Uint8Array([0xff, 0xfe]);
-  const badStage = stageBytes(badUtf8);
-  assert.equal(ex.air_style_clip_parse_box_kind(badStage.ptr, badStage.len) | 0, 3, 'invalid UTF-8 status');
-  assert.equal(ex.air_style_clip_parse_box_kind(0, 4) | 0, 11, 'out-of-bounds span status');
-  assert.equal(ex.air_style_clip_parse_box_kind(0, 0) | 0, -1, 'empty span invalid');
 });
 
 // ---------------------------------------------------------------------------
