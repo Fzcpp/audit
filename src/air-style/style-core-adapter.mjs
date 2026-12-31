@@ -17,11 +17,14 @@
  * `selector-parse`, `dist-selector/audit_style_kernel.wasm`) and
  * `air_style_selector_abi_version()` returns 1, the adapter exposes a
  * kernel-backed selector parser (`selectorParser` / `parseSelector` /
- * `parseSelectorList`, see `selector.mjs`). When the 8 exports are absent
- * (default / abi-v3 / content-info dists and the unified core) the adapter
- * keeps the JS oracle `parseSelectorList` fallback for the style dialect; a
- * partial surface is treated as absent, while a full surface with a wrong
- * selector ABI version or a throwing probe fails closed.
+ * `parseSelectorList`, see `selector.mjs`). Selector parsing is kernel-only
+ * (M499): the adapter keeps no JS oracle fallback, so when the 8 exports are
+ * absent (partial surfaces included) the adapter still builds for its
+ * non-selector features, `selectorParseAvailable` is false and
+ * `parseSelector` / `parseSelectorList` throw the typed
+ * `STYLE_CORE_ADAPTER_SELECTOR_KERNEL_UNAVAILABLE` error instead of parsing
+ * in JS. A full surface with a wrong selector ABI version, a throwing probe
+ * or a throwing export getter fails closed at creation time.
  *
  * Session lifecycle: `createSession()` allocates a style session handle and
  * returns a fail-closed session object with `registerRules(bytes)`,
@@ -73,9 +76,7 @@ import {
   SelectorError,
   SelectorKernelError,
   createSelectorKernelParser,
-  createSelectorParser as createSelectorKernelFacade,
   hasSelectorKernelExports,
-  parseSelectorList as parseSelectorListOracle,
 } from './selector.mjs';
 
 export const STYLE_CORE_ADAPTER_NAME = 'style-core-adapter';
@@ -239,6 +240,7 @@ export const STYLE_CORE_ADAPTER_ERROR = Object.freeze({
   SELECTOR_ABI_VERSION_MISMATCH: 'STYLE_CORE_ADAPTER_SELECTOR_ABI_VERSION_MISMATCH',
   SELECTOR_PROBE_FAILED: 'STYLE_CORE_ADAPTER_SELECTOR_PROBE_FAILED',
   SELECTOR_DIALECT_UNSUPPORTED: 'STYLE_CORE_ADAPTER_SELECTOR_DIALECT_UNSUPPORTED',
+  SELECTOR_KERNEL_UNAVAILABLE: 'STYLE_CORE_ADAPTER_SELECTOR_KERNEL_UNAVAILABLE',
 });
 
 const FLATTENED_DETAIL_KEYS = Object.freeze([
@@ -906,18 +908,58 @@ function resolveMemoryBinding(optionEntries, exportsObj, candidates) {
 // Optional selector-parse surface (VNODE-1b, M392)
 // ---------------------------------------------------------------------------
 
+/**
+ * Probe the 8 `air_style_selector_*` exports and return the missing names.
+ * Throws `SelectorKernelError` (INVALID_EXPORTS) when reading an export getter
+ * throws, so a hostile exports table fails closed at creation time.
+ */
+function inspectSelectorSurface(exportsObj) {
+  const missing = [];
+  for (const name of SELECTOR_KERNEL_FUNCTION_EXPORTS) {
+    const res = readProp(exportsObj, name);
+    if (!res.ok) {
+      throw new SelectorKernelError(
+        `selector kernel: reading exports.${name} threw: ${errorText(res.error)}`,
+        SELECTOR_KERNEL_ERROR.INVALID_EXPORTS,
+        { exportName: name, cause: res.error },
+      );
+    }
+    if (typeof res.value !== 'function') missing.push(name);
+  }
+  return missing;
+}
+
 function detectSelectorSurface(exportsObj, memory) {
-  // M477: explicit feature detection via hasSelectorKernelExports; a full
-  // surface goes through createSelectorKernelParser, everything else keeps
-  // the JS oracle fallback. The facade supplies the missing-export
-  // diagnostics and still fails closed on a throwing export getter.
+  // M499: selector parsing is kernel-only. A full 8-export surface is built
+  // through createSelectorKernelParser (fail-closed on a wrong selector ABI
+  // version, a throwing probe or an invalid memory). A missing / partial
+  // surface is recorded as unavailable so non-selector adapter features keep
+  // working, while the selector exports' getters are still probed here: a
+  // throwing getter on a full surface fails closed at creation time with
+  // INVALID_EXPORTS.
+  if (!hasSelectorKernelExports(exportsObj)) {
+    let missing;
+    try {
+      missing = inspectSelectorSurface(exportsObj);
+    } catch (error) {
+      throw new StyleCoreAdapterError(
+        `style core adapter: ${error.message}`,
+        STYLE_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
+        { exportName: error.exportName, cause: error.cause || error },
+      );
+    }
+    if (missing.length === 0) {
+      throw new StyleCoreAdapterError(
+        'style core adapter: selector surface detection disagreed with hasSelectorKernelExports',
+        STYLE_CORE_ADAPTER_ERROR.ABI_VIOLATION,
+        { missing: Object.freeze([]) },
+      );
+    }
+    return { available: false, parser: null, abiVersion: null, missing: Object.freeze(missing) };
+  }
   let parser;
   try {
-    if (hasSelectorKernelExports(exportsObj)) {
-      parser = createSelectorKernelParser({ exports: exportsObj, memory });
-    } else {
-      parser = createSelectorKernelFacade({ exports: exportsObj, memory });
-    }
+    parser = createSelectorKernelParser({ exports: exportsObj, memory });
   } catch (error) {
     if (error instanceof SelectorKernelError) {
       if (error.code === SELECTOR_KERNEL_ERROR.ABI_VERSION_MISMATCH) {
@@ -956,10 +998,7 @@ function detectSelectorSurface(exportsObj, memory) {
     }
     throw error;
   }
-  if (parser.mode === 'kernel') {
-    return { available: true, parser, abiVersion: parser.abiVersion, missing: Object.freeze([]) };
-  }
-  return { available: false, parser: null, abiVersion: null, missing: parser.missing };
+  return { available: true, parser, abiVersion: parser.abiVersion, missing: Object.freeze([]) };
 }
 
 /**
@@ -968,9 +1007,10 @@ function detectSelectorSurface(exportsObj, memory) {
  * into the JS `StyleResolver` (M477). Returns the kernel parser when the
  * binding advertises all 8 `air_style_selector_*` exports with selector ABI
  * 1; returns null when the selector-parse surface is absent (partial
- * surfaces included) so the JS oracle fallback stays in effect. A complete
- * surface with a wrong selector ABI version or a throwing probe fails closed
- * with `StyleCoreAdapterError` (same mapping as `createStyleCoreAdapter`).
+ * surfaces included) so hosts keep their own default selector parsing (M499:
+ * the adapter itself has no JS selector-parse fallback). A complete surface
+ * with a wrong selector ABI version or a throwing probe fails closed with
+ * `StyleCoreAdapterError` (same mapping as `createStyleCoreAdapter`).
  *
  * @param {object|null|undefined} source core handle, adapter, or raw exports
  * @returns {object|null} frozen kernel parser or null
@@ -1586,26 +1626,31 @@ function makeStyleCoreAdapter(binding) {
         throw selectorParserError(error, 'parseSelector');
       }
     }
-    if (dialectCode === SELECTOR_KERNEL_DIALECT.STYLE) {
-      return Object.freeze({
-        ok: true,
-        status: 0,
-        dialect: 'style',
-        ast: parseSelectorListOracle(text),
-        program: null,
-      });
-    }
+    // M499: no JS selector-parse fallback. Without the kernel parser the
+    // adapter fails closed with a typed error instead of returning a
+    // JS-parsed AST.
     if (dialectCode === SELECTOR_KERNEL_DIALECT.QUERY) {
       throw new StyleCoreAdapterError(
-        'style core adapter: query-dialect selector parsing requires the selector-parse kernel exports (the JS fallback covers the style dialect only)',
+        'style core adapter: query-dialect selector parsing requires the selector-parse kernel exports',
         STYLE_CORE_ADAPTER_ERROR.SELECTOR_DIALECT_UNSUPPORTED,
         { operation: 'parseSelector', dialect: dialectCode },
       );
     }
+    if (dialectCode !== SELECTOR_KERNEL_DIALECT.STYLE) {
+      throw new StyleCoreAdapterError(
+        `style core adapter: unknown selector dialect ${String(dialect)}`,
+        STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation: 'parseSelector', dialect },
+      );
+    }
     throw new StyleCoreAdapterError(
-      `style core adapter: unknown selector dialect ${String(dialect)}`,
-      STYLE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-      { operation: 'parseSelector', dialect },
+      'style core adapter: selector parsing requires the selector-parse kernel exports (the adapter has no JS selector-parse fallback)',
+      STYLE_CORE_ADAPTER_ERROR.SELECTOR_KERNEL_UNAVAILABLE,
+      {
+        operation: 'parseSelector',
+        dialect: dialectCode,
+        missing: selector.missing.slice(),
+      },
     );
   }
 
