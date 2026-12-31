@@ -5,10 +5,31 @@
  * isolation, animation self-heal) so reverting any shortcut turns red.
  * No behavior change is intended.
  */
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createVirtualDocument, DIRTY } from '../../src/air-vnode/index.mjs';
 import { parseClassTokenList } from '../../src/air-vnode/helpers.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+
+const previousInlineProvider = getInlineCoreAdapterProvider();
+const v5CoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+);
+const v5InlineAdapter = createInlineCoreAdapter({ exports: v5CoreInstance.exports, memory: v5CoreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(v5InlineAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousInlineProvider);
+});
 
 // ---- parseClassTokenList ----
 test('M63 parseClassTokenList splits on ASCII whitespace and dedupes', () => {

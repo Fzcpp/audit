@@ -1,11 +1,37 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 
 import * as canonical from '../../src/air-input/hit-test.mjs';
 import * as vnodeHelpers from '../../src/air-vnode/helpers.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import { attachHitCore } from './hit-core-fixture.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+
+const previousInlineProvider = getInlineCoreAdapterProvider();
+const v5CoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+);
+const v5Exports = v5CoreInstance.exports;
+const v5InlineAdapter = createInlineCoreAdapter({ exports: v5Exports, memory: v5Exports.memory });
+const v5HitCore = { exports: v5Exports, memory: v5Exports.memory, capabilities: v5Exports.air_core_capabilities() };
+
+before(() => {
+  setInlineCoreAdapterProvider(v5InlineAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousInlineProvider);
+});
+
+function attachHitCore(doc) {
+  if (typeof doc.setHitCoreProvider === 'function') doc.setHitCoreProvider(() => v5HitCore);
+  return doc;
+}
 
 const vnodeSrcDir = new URL('../../src/air-vnode/', import.meta.url);
 
