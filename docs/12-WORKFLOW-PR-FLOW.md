@@ -1,48 +1,58 @@
 # 12 — 协作工作流：GitLab Flow（release-branch 模型，GitHub 托管）
 
-> 本文件是 `audit` 仓库协作流程的单一事实源（2026-12-25 用户拍板：采用规范的 **GitLab Flow**，仓库继续托管在 GitHub）。同步规则：`audit/AGENTS.md` §1A/§7、`audit/README.md`、`audit/docs/10-ENGINEERING-HANDBOOK.md` §9、`audit/.github/**`、`audit/tools/pr-gate/README.md` 与根仓 `AGENTS.md`「audit 项目」小节必须与本文件保持一致。
+> 本文件是 `audit` 仓库协作流程的单一事实源（2026-12-25 用户拍板：采用 **GitLab Flow（release-branch 模型）**，仓库托管在 GitHub `Fzcpp/audit`；2026-12-31 按 **ADR-033** 细化当前 Tower 阶段日常集成拓扑、模型与清理/验收时点政策）。当前流程分两条明确路径：**日常路径（现行）**走本地 `audit-tower-base` + Tower 独立评审与 `tower.merge` + Chief 直推 `audit-tower-base:main` 到 `https://github.com/Fzcpp/audit.git`；**GitHub PR / 里程碑发布路径（可选或里程碑节点）**走 `release/vX.Y`、backport PR、`scope-guard`/`directed-tests`/`kernel-gate` 与标签门。同步规则：`AGENTS.md` §1A/§7、`README.md`、`docs/10-ENGINEERING-HANDBOOK.md` §9、`.github/**`、`tools/pr-gate/README.md` 与外层根仓 `AGENTS.md`「audit 项目」小节必须与本文件保持一致（路径均相对本仓仓根，仓根即 audit 内容，无 `audit/` 外层前缀）。
 
-## 1. GitLab Flow 原则（为什么这样定）
+## 1. GitLab Flow 原则与当前 Tower 日常集成拓扑
 
-GitLab Flow 是介于 Git Flow 与 GitHub Flow 之间的轻量分支模型，核心原则：
+GitLab Flow 是介于 Git Flow 与 GitHub Flow 之间的轻量分支模型。在 `audit` 仓库，它用于 **GitHub PR 与里程碑发布路径**；当前 Tower 高并行阶段的日常集成按 **ADR-033** 在其上作阶段细化。核心原则：
 
-1. **`main` 永远是可构建、可验证的**：所有改动通过短命分支 + PR 合入 `main`，禁止直接 push、禁止长期积压的混合大分支。
-2. **一个改动 = 一个短命分支 + 一个 PR**：分支从 `main` 切出，PR 合并后自动删除；分支与 issue/mission 一一对应，方便追踪。
-3. **需要版本发布时才切 release 分支**：`main` 是开发/集成主干；到里程碑从 `main` 切受保护的 `release/vX.Y` 并打 `vX.Y.Z` 标签。没有独立的生产/预发部署环境，因此**不采用**环境分支（staging/production）变体，也**不设长期 `dev` 分支**（单仓单包 + 本地 Tower 集成分支已承担并行缓冲；曾短暂创建的远端 `dev` 已于 2026-12-25 删除）。
-4. **Upstream first（上游优先）**：任何 bugfix/hotfix 必须先在 `main` 修复并通过 PR 合入，再把修复 **cherry-pick（backport）** 到受影响的 `release/vX.Y` 分支；**禁止**把 release 分支反向 merge 回 `main`，也禁止只在 release 分支上单独修复而丢掉主干修复。
-5. **小步提交、清晰历史**：提交信息遵循 Conventional Commits；`main` 合入使用 merge commit 保留 PR 与分支历史（仅 docs 类单提交 PR 允许 squash）；每次合入都保留 PR 链接与 mission 编号。
-6. **受保护主干 + 强制门禁**：`main` 与 `release/*` 受分支保护，必须 PR、必需检查全绿、评审通过（第一阶段 `review-clean` 标签门，独立 bot 账号后升级原生 Approve），禁止强推与删除。
-7. **发布可追溯**：每次发布在 `release/vX.Y` 上打 annotated tag `vX.Y.Z`，发布说明写明包含的 PR/commit 与全量测试结果；实验/审计证据按 `docs/11-EVIDENCE-LEDGER.md` 口径记录。
+1. **主干永远可构建、可验证**：远端 `main`（`Fzcpp/audit`）是唯一长期远端主干；当前 Tower 阶段日常改动在短命任务分支上开发，经 **Tower 独立评审（`tower.review`）+ `tower.merge`** 合入本地集成分支 **`audit-tower-base`**，再由 **Chief** 显式推送 `audit-tower-base:main` 到 `https://github.com/Fzcpp/audit.git`（ADR-033 日常路径，不逐合并走 GitHub PR）。走 GitHub PR 路径时，改动通过短命分支 + PR 合入目标分支，禁止绕过评审直推、禁止长期积压的混合大分支；任何角色都禁止强推（`--force`）远端历史。
+2. **一个改动 = 一个短命任务分支（PR 路径再配一个 PR）**：日常 Tower 任务分支基于 `audit-tower-base`（或由 Tower 分配基线）切出，与 mission 一一对应，合入后由 `tower.teardown` 清理 worktree；启用 GitHub PR 路径时，分支从目标 `main`（或 `release/vX.Y`）切出，PR 合并后自动删除。
+3. **需要版本发布时才切 release 分支**：远端 `main` 是长期主干；到里程碑从 `main` 切受保护的 `release/vX.Y` 并打 `vX.Y.Z` 标签。没有独立的生产/预发部署环境，因此**不采用**环境分支（staging/production）变体，也**不设远端长期 `dev` 分支**（单仓单包 + 本地 `audit-tower-base` 承担日常并行集成；曾短暂创建的远端 `dev` 已于 2026-12-25 删除）。
+4. **Upstream first（上游优先，里程碑/发布政策保留）**：任何 bugfix/hotfix 必须先在主干修复（日常先进本地 `audit-tower-base` 并由 Chief 同步到远端 `main`；PR 路径经 PR 合入 `main`），再把修复 **`git cherry-pick -x`（backport）** 到受影响的 `release/vX.Y` 分支；**禁止**把 release 分支反向 merge 回 `main`，也禁止只在 release 分支上单独修复而丢掉主干修复。
+5. **小步提交、清晰历史**：提交信息遵循 Conventional Commits；Tower 日常合入用 `tower.merge`（merge commit），GitHub PR 路径代码用 merge commit 保留 PR 历史（docs/chore 单提交 PR 可用 squash）；每次合入保留 mission 编号（走 PR 时附 PR 链接）。
+6. **门禁与评审分离（两条路径如实区分）**：
+   - **日常 Tower 路径（现行 ADR-033）**：准入 = 独立 Tower reviewer 评审 clean（`tower.review`）+ Tower merge gate + §10 迁移期底线（build 成功、架构/数据完整性/内存安全/ABI 契约正确；文档/白名单任务另跑 `node --test test/smoke.test.mjs` 与 `git diff --check`）。Chief 直推 `audit-tower-base:main` **不会触发** GitHub PR 必需检查（`scope-guard`/`directed-tests`/`kernel-gate`），文档与汇报**严禁声称这些 PR 检查在 Tower 直推上运行或通过**。
+   - **GitHub PR 与 `release/*` 路径**：在启用 PR 路径（外部协作、用户点名或里程碑 backport PR）时，`main` 与 `release/*` 的 PR 准入要求必需检查（`scope-guard`、`directed-tests`、`kernel-gate`）全绿 + 评审通过（第一阶段 `review-clean` 标签门，独立 bot 账号后升级原生 Approve）；`release/*` 只接受 backport PR；禁止强推与删除受保护分支。
 
 ## 2. 分支模型
 
 ```text
-main（唯一长期开发主干；受保护；仅经 PR 合入；始终保持全量测试绿）
+【日常 Tower 集成路径（现行，ADR-033）】
+本地 audit-tower-base（本地日常集成分支，承载 Fzcpp/audit 内容树，仓根无 audit/ 前缀）
+ ├── feat/<mission>-<slug> / fix/<mission>-<slug> / docs/<slug> ...  （位于 .tower/worktrees/wt-N，从 audit-tower-base 或 Tower 分配基点切出）
+ │    → worker 按 scope 提交（不 push）→ tower.review 独立评审 → tower.merge → 本地 audit-tower-base
+ └── Chief 显式推送：git push https://github.com/Fzcpp/audit.git audit-tower-base:main
+      （用临时 http.extraheader + GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never；绝不推本地 main 或默认 origin）
+
+【GitHub PR / 里程碑发布路径（可选路径 + 里程碑发布政策）】
+main（Fzcpp/audit 远端唯一长期主干；里程碑来源；PR 路径受分支保护）
  ├── feat/<mission>-<slug>    → PR → main → 自动删分支
  ├── fix/<mission>-<slug>     → PR → main
  ├── docs/<slug>              → PR → main
  ├── test/<slug>              → PR → main
  ├── chore/<slug> / ci/<slug> → PR → main
- ├── release/vX.Y             （里程碑冻结：从 main 切出，受保护；仅接受 backport PR）
+ ├── release/vX.Y             （里程碑冻结：从 main 切出，受保护；仅接受 cherry-pick -x backport PR）
  │    └── tag vX.Y.Z          （annotated tag）
- └── hotfix/<slug>            （紧急修复分支：PR 到 main；必要时由 main 的修复 commit cherry-pick 到 release/vX.Y）
+ └── hotfix/<slug>            （紧急修复分支：PR 到 main；必要时由 main 的修复 commit cherry-pick -x 到 release/vX.Y）
 ```
 
 ### 2.1 分支命名
 
 | 类型 | 命名 | 说明 |
 |---|---|---|
-| 功能 / 审计任务 | `feat/<mission>-<short-slug>`（如 `feat/m198-pr-bridge`） | 从 `main` 切出；mission 编号可有可无但优先保留 |
-| 缺陷修复 | `fix/<mission>-<short-slug>` | 从 `main` 切出 |
-| 文档 | `docs/<slug>` | 只改文档与测试白名单时使用 |
+| 日常集成分支 | `audit-tower-base`（仅本地） | 当前 Tower 阶段本地日常基分支，树即 audit 内容（无 `audit/` 前缀）；由 Tower `tower.merge` 合入、Chief 推送 `audit-tower-base:main` |
+| 功能 / 审计任务 | `feat/<mission>-<short-slug>`（如 `feat/m198-pr-bridge`） | 日常 Tower 从 `audit-tower-base`（或 Tower 分配基点）切出；PR 路径从 `main` 切出；优先保留 mission 编号 |
+| 缺陷修复 | `fix/<mission>-<short-slug>` | 同上，按所选路径从 `audit-tower-base` 或 `main` 切出 |
+| 文档 | `docs/<slug>` | 只改文档与测试白名单时使用；Tower worktree 分支沿用 Tower 分配的 `feat/<mission>-...` 名亦可 |
 | 测试加固 | `test/<mission>-<slug>` | 仅测试目录 |
 | 工程/CI | `chore/<slug>`、`ci/<slug>` | 构建、流程、脚本 |
 | 发布冻结 | `release/vX.Y`（如 `release/v0.1`） | 里程碑从 `main` 切出，只接受 backport PR |
-| 紧急生产修复 | `hotfix/<slug>` | 从 `main` 或受影响 `release/vX.Y` 切出；修复提交须先合入 `main`，再 cherry-pick |
+| 紧急生产修复 | `hotfix/<slug>` | 从 `main` 或受影响 `release/vX.Y` 切出；修复提交须先合入 `main`（或日常经 `audit-tower-base` 同步至 `main`），再 `cherry-pick -x` |
 
-- 禁止长期存在的 `dev` / `develop` 类集成分支，禁止长期 feature 分支，禁止在 `main` 上直接提交。
+- 禁止远端长期 `dev` / `develop` 类集成分支，禁止长期 feature 分支；worker 禁止直接在 `main`（无论远端 `main` 还是本地外层历史 `main`）上 commit 或 push。
 - 禁用分支名：`master`、`develop`、`dev`、个人名字分支。
-- 分支合并后由仓库设置自动删除；本地 Tower worktree 由 `tower.teardown` 统一清理。
+- 分支合并后由仓库设置自动删除（PR 路径）；本地 Tower worktree 与任务分支由 `tower.teardown` 统一清理。
 
 ### 2.2 提交信息规范（Conventional Commits）
 
@@ -58,17 +68,19 @@ main（唯一长期开发主干；受保护；仅经 PR 合入；始终保持全
 - 一个 commit 只做一件事；大改拆分 commits；禁止把生成物、日志、临时探针混入提交。
 - mission 编号写在 subject 或 body（如 `(M198)` 或 `Refs: M198`）。
 
-## 3. PR 生命周期与模板
+## 3. 生命周期与 PR 模板（日常 Tower 路径 vs 可选 GitHub PR 路径）
 
-| 阶段 | Tower 侧 | GitHub 侧 |
+日常合并**不要求**开 GitHub PR；下表「Tower 日常路径」列是当前默认执行链，「可选 GitHub PR 路径」列仅在启用 PR 流（外部协作评审、用户点名或里程碑 backport PR）时执行：
+
+| 阶段 | Tower 日常路径（现行，ADR-033） | 可选 GitHub PR 路径 |
 |---|---|---|
-| 规划 | `tower.plan` 建 mission（含 scope 与硬门约束） | 建短命分支，开 **Draft PR** |
-| 编码 | worker 在 worktree 提交（只改 scope 内文件） | Draft PR 上增量推送；可挂 `coding` |
+| 规划 | `tower.plan` 建 mission（含 scope 与硬门约束） | 从目标 `main` 切短命分支，开 **Draft PR** |
+| 编码 | worker 在 `.tower/worktrees/wt-N` 按 scope 提交（**不 push**） | Draft PR 分支增量提交并由获授权者推送；可挂 `coding` |
 | 交付 | worker `tower.complete` 交卷 | PR 转 Ready，挂 `review-needed` |
-| 评审 | 独立 reviewer 只读审查 | 评审结论同步为 PR 评论；clean 打 `review-clean`，否则打 `changes-requested` |
-| 返工 | 新 worker 接同一分支续改（不复用旧上下文） | 同一 PR 追加 commit；打回 `review-needed` |
-| 合并 | Tower `gate.ready` + clean → 串行合并（过渡期）；或合并队列 | 必需检查全绿 + `review-clean`；merge commit 合入 `main`；自动删分支 |
-| 收尾 | mission 关闭，worktree 待清理 | 更新 `docs/09`/`docs/11` 证据台账；里程碑时按 §5 发布 |
+| 评审 | 独立 Tower reviewer 只读审查，用 `tower.review` 记录结论（绑定 `reviewed_tip`） | 评审结论同步为 PR 评论；clean 打 `review-clean`，否则打 `changes-requested` |
+| 返工 | 新 worker 接同一分支续改（不复用旧上下文），重审 `reviewed_tip` | 同一 PR 追加 commit；打回 `review-needed` |
+| 合并 | 评审 clean + merge gate → `tower.merge` 串行合入本地 `audit-tower-base` → Chief 直推 `audit-tower-base:main` 到 `Fzcpp/audit` | 必需检查（`scope-guard`/`directed-tests`/`kernel-gate`）全绿 + `review-clean`；合入 `main`；自动删分支 |
+| 收尾 | mission 关闭，worktree 由 `tower.teardown` 清理；台账按派单 scope 更新 | 更新 `docs/09`/`docs/11` 证据台账；里程碑时按 §5 发布 |
 
 ### PR 模板必填字段（`.github/pull_request_template.md`）
 
@@ -84,42 +96,47 @@ main（唯一长期开发主干；受保护；仅经 PR 合入；始终保持全
 
 - 一个 PR 只做一件事；软上限 **≤400 行变更**（不含测试/文档/lockfile/夹具），超出应在 PR 正文说明理由或拆分。
 - 禁止混入：`out/`、`verify-output/`、`.cache/`、`node_modules/`、`target/`、`.tower/`、`*.log`、快照临时目录（如 `.m*rev-tmp/`、`m*-probe.mjs`）。
-- PR 合并前必须基于最新 `main`（up-to-date）；如 `main` 前进则 rebase 或 merge `main`，重新跑必需检查。
+- PR 合并前必须基于最新目标分支（up-to-date）；如目标分支前进则 rebase 或 merge 同步，重新跑必需检查。注意：本节 rebase/同步纪律只针对走 GitHub PR 的短命分支；Tower worker 日常分支按 Tower 指令集成，worker 不自行 push 或 force-push。
 
-## 4. 必需检查、评审与合并准入
+## 4. 必需检查、评审与合并准入（GitHub PR 路径准入；日常 Tower 路径见 §10.2）
 
-**必需状态检查（`main` / `release/*` 分支保护）**：
+> **适用边界（ADR-033）**：本节 `scope-guard` / `directed-tests` / `kernel-gate` 与 `review-clean` 标签门是 **GitHub PR 路径**（外部协作、用户点名走 PR、里程碑 `release/vX.Y` backport PR）的合并准入规则。当前 Tower 日常合并走「独立 Tower 评审 + `tower.merge` 入本地 `audit-tower-base` + Chief 直推 `audit-tower-base:main`」，**不会触发也不会运行这些 GitHub PR 必需检查**；任何文档或汇报不得把 Tower 直推写成「已通过 `scope-guard`/`directed-tests`/`kernel-gate`」。
+
+**必需状态检查（GitHub PR 路径，`main` / `release/*` PR 触发）**：
 
 | 检查名 | 作用 | 实现 |
 |---|---|---|
 | `scope-guard` | PR diff 文件清单与 PR 正文 Scope 段比对；越界或污染文件即失败 | `tools/pr-gate/scope-check.mjs`（M188） |
 | `directed-tests` | 按改动路径映射 module → `test/<module>/`，单进程 `--test-concurrency=1` 定向测试，透传真实退出码；无映射兜底 `test/smoke.test.mjs` | `tools/pr-gate/directed-tests.mjs`（M188） |
+| `kernel-gate` | Rust 内核与统一核心门：`cargo test`、wasm32 构建、统一核心导出面/ABI 校验与 `check-core` 检查 | `.github/workflows/pr-gate.yml` `kernel-gate` job（具体核心导出面与 ABI pin 以 workflow 与 `tools/air-core-gate/` 实时源码为准，历史 `112`/`0x7e` 注释不作现行 pin） |
 
-**路径触发过滤**（`on.pull_request.paths`，见 `.github/workflows/pr-gate.yml`）：`src/**`、`tools/**`、`test/**`、`.github/**`、`crates/**`、`kernel/**`、`docs/**`、`reports/**`，以及根级 `README.md`、`AGENTS.md`。纯根文档-only PR（只改根级 `README.md`/`AGENTS.md`，PR #76/M299 即此形态）也须触发 `scope-guard` + `directed-tests`（无映射走 smoke 兜底），两项必需检查须出现且全绿才能合入；此仅扩大触发面，不放宽任何门禁判定（M302 回归测试 `test/pr-gate/workflow-paths.test.mjs`）。
+**路径触发过滤**（`on.pull_request.paths`，以 `.github/workflows/pr-gate.yml` 实时文件为准；本任务核对为 `src/**`、`tools/**`、`test/**`、`.github/**`、`crates/**`、`docs/**`、`reports/**`，以及根级 `README.md`、`AGENTS.md`）：纯根文档-only PR（只改根级 `README.md`/`AGENTS.md`，PR #76/M299 即此形态）也须触发 `scope-guard` + `directed-tests`（无映射走 smoke 兜底）+ `kernel-gate`，三项检查须出现且全绿才能走 PR 合入；此仅扩大触发面，不放宽任何门禁判定（M302 回归测试 `test/pr-gate/workflow-paths.test.mjs`）。
 
-**合并准入（第一阶段标签门）**：
+**合并准入（GitHub PR 路径，第一阶段标签门）**：
 
 1. PR Ready，模板必填项齐全；基线 commit 可定位；
-2. `scope-guard` 与 `directed-tests` 全绿（`ci-failing` 不得残留）；
+2. `scope-guard`、`directed-tests` 与 `kernel-gate` 全绿（`ci-failing` 不得残留）；
 3. 独立评审 clean：PR 评论有评审结论且带 `review-clean` 标签；非 clean 必须 `changes-requested` 并逐项列 Findings；
 4. 分支与 `main` 同步（无冲突、非 stale）；无 `blocked` 项；
 5. **提交信息与 PR 标题符合 Conventional Commits**；PR 模板硬门声明完整；
-6. **串行合并**：同一时刻只合一个 PR（过渡期由 Tower 串行执行；GitHub 合并队列 REST 端点在本仓库计划暂不支持，返回 404）；`merge commit` 合入 `main`（docs/chore 单提交可用 squash）；合并后自动删 head 分支。
+6. **串行合并**：同一时刻只合一个 PR（GitHub 合并队列 REST 端点在本仓库计划暂不支持，返回 404）；按 §1 第 5 条以 `merge commit`（docs/chore 单提交可 squash）合入目标分支；合并后自动删 head 分支。
 7. 评审/合并不得放宽任何硬门阈值（`docs/06` / `docs/00`）；静态/纯 Node 证据不得写成里程碑硬门全过。
 
 > 同账号限制：所有 agent 共用同一 GitHub token，不能原生 Approve 自己的 PR。第一阶段以 `review-clean` 标签 + 独立评审记录为准入；后续启用独立 bot 账号后，在分支保护中开启 Required approvals（≥1 非作者）与 CODEOWNERS 路径评审，并同步修订本节。
 
-## 5. 发布流程（release-branch 模型）
+## 5. 发布流程（release-branch 模型，里程碑发布政策保留）
+
+> 本节里程碑发布、backport `git cherry-pick -x`、annotated tag `vX.Y.Z` 与 upstream first 规则**不受 ADR-033 日常 Tower 直推拓扑影响，继续完整保留**。按 ADR-033，浏览器冒烟、像素/盒对齐、性能优化与 M1/M2/M3/L3/L4 硬门验收在架构达到 100% 最终形态之后统一运行；只有相应里程碑硬门真实达成后才执行对应里程碑发布，不得提前宣称门已过（M1/M2/M3/L3/L4 在实测通过前维持未通过/未验表述）。
 
 ### 5.1 里程碑发布
 
-1. 里程碑门禁达成（`docs/06` 指定的门声明、全量纯 Node `npm test` 0 fail、证据台账 `docs/11` 已更新）。
+1. 里程碑门禁达成（`docs/06` 指定的门声明、全量纯 Node `npm test` 0 fail、证据台账 `docs/11` 已更新；架构未达 100% 终态而处于延后执行期时，对应硬门尚未达成，不得切正式里程碑发布冒充验收完成）。
 2. 从最新 `main` 创建 `release/vX.Y`（如 `release/v0.1`），对该分支开启保护（只接受 PR；套用 `scope-guard` + `directed-tests`）。
 3. 在 `release/vX.Y` 上只接受 **backport PR**（cherry-pick 自 `main` 的修复 commit）；禁止在该分支做新功能。
 4. 打 annotated tag：`git tag -a vX.Y.Z -m "audit vX.Y.Z"` 并推送 tag；GitHub Release 说明列出包含的 PR 编号、全量测试结果与已知限制。
 5. 同步公开仓 `Fzcpp/audit` 与 `audit-lab` 数据（按 `docs/10-ENGINEERING-HANDBOOK.md` §6 / §9）；发布说明引用 `docs/11` 对应证据条目。
 
-### 5.2 热修复 / Backport（Upstream first）
+### 5.2 热修复 / Backport（Upstream first；backport 到 `release/*` 走 PR 路径）
 
 ```text
 1. 在 main 上开 fix/<mission>-<slug> 分支 → PR → 必需检查 + review-clean → merge commit 合入 main。
@@ -143,23 +160,30 @@ main（唯一长期开发主干；受保护；仅经 PR 合入；始终保持全
 | `ci-failing` | 必需检查失败 | workflow 失败 | 修复后重跑绿 |
 | `blocked` | 外部依赖/需要人工裁决 | 写明阻断原因与解除条件 | 解除后回 `coding` |
 
-Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`tower.review` 记录评审；`tower.merge` 串行合入本地集成分支；`tower.rebase` 消化基线前进。GitHub PR 是对外可见唯一交付界面。
+Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`tower.review` 记录评审；`tower.merge` 串行合入本地集成分支 `audit-tower-base`；`tower.rebase` 消化基线前进。GitHub PR 标签语义（上表）只在启用 GitHub PR 路径时映射到 PR；日常 Tower 路径以 Tower mission/review 状态与合入提交记录为准。远端 `Fzcpp/audit` `main` 是对外唯一源码真源；日常阶段交付证据是 Tower 评审记录 + `audit-tower-base` 合入提交 + Chief 推送后的远端 `main`（里程碑/PR 路径另有 GitHub PR 记录）。
 
-**开发主干单一轨（ADR-027，2026-12-29 起生效，取代原过渡期双轨）**：`Fzcpp/audit` 独立仓就是日常开发与 PR 合入的唯一主干（分支从 `main` 切出，PR 目标为 `main`，必需检查 `scope-guard`、`directed-tests`、`kernel-gate` 全绿后合入）。原「外层 `lowpoly-game` 的 `tower-base-20261224` 以普通文件跟踪 `audit/`、再由 Chief 脚本导出子树镜像开 PR」的双轨已退役（`tower-base` 分支保留作历史留档）；外层总站只在发布节点 bump `audit` submodule gitlink。
+**远端源码真源单一轨 + 当前日常集成拓扑（ADR-027 源码真源不变，ADR-033 细化日常载体与推送方式）**：GitHub `Fzcpp/audit` 独立仓 `main` 是唯一远端源码真源；原「外层 `lowpoly-game` 的 `tower-base-20261224` 以普通文件跟踪 `audit/`、再由 Chief 脚本导出子树镜像开 PR」的双轨已退役（`tower-base` 分支保留作历史留档）。当前 Tower 阶段日常开发在本地 `audit-tower-base` 与 `.tower/worktrees/wt-N`（**仓根即 audit 内容，无 `audit/` 前缀**）进行，经 Tower 独立评审与 `tower.merge` 合入本地 `audit-tower-base` 后由 Chief 直推 `audit-tower-base:main` 到 `https://github.com/Fzcpp/audit.git`；GitHub PR（`scope-guard`、`directed-tests`、`kernel-gate` 全绿 + `review-clean`）为可选评审/发布路径。外层 `lowpoly-game` 的 `audit` submodule gitlink 只在用户点名或发布节点由 Chief bump。
 
 ## 7. 当前实现状态（证据分层）
 
-- 【代码实证】`.github/pull_request_template.md`、`.github/CODEOWNERS`、`.github/workflows/pr-gate.yml`、`tools/pr-gate/scope-check.mjs`、`tools/pr-gate/directed-tests.mjs`、`tools/pr-gate/README.md` 已由 M188 合入（merge `c361fa2`）；`test/pr-gate/` 单测通过。
-- 【代码实证】GitHub 侧：`Fzcpp/audit` `main` 受保护（仅 PR；必需检查 `scope-guard`、`directed-tests`；禁强推禁删除）；已开启合并后自动删除分支；标签已建：`coding`、`review-needed`、`changes-requested`、`review-clean`、`ready-to-merge`、`ci-failing`、`blocked`；`dev` 已删除（API 404）。
-- 【代码实证】`pr-gate.yml` 触发分支将随本次规范更新为 `main` 与 `release/**`（不再包含 `dev`）。
+- 【代码实证 / ADR-033 拓扑事实】本 checkout `origin` 指向 `https://github.com/Fzcpp/lowpoly-game.git`（外层仓）；本地分支 `main` 为外层 `lowpoly-game` 历史（含 `audit` gitlink，与 `audit-tower-base` 无 merge-base），本地分支 `audit-tower-base` 树直接是 audit 内容（`src/`、`crates/`、`docs/`、`test/`、`AGENTS.md` 在根下）；主检出 `D:/Projects2027/lowpoly-game` 当前检出 `audit-tower-base`，Tower worktree 位于 `D:/Projects2027/lowpoly-game/.tower/worktrees/wt-N`。日常推 `Fzcpp/audit` 必须显式写 `https://github.com/Fzcpp/audit.git` 与 refspec `audit-tower-base:main`。
+- 【代码实证】`.github/pull_request_template.md`、`.github/CODEOWNERS`、`.github/workflows/pr-gate.yml`、`tools/pr-gate/scope-check.mjs`、`tools/pr-gate/directed-tests.mjs`、`tools/pr-gate/README.md` 已由 M188 合入（merge `c361fa2`）。
+- 【历史时点记录，PR 路径配置快照】GitHub 侧 `Fzcpp/audit` `main` 分支保护曾配置仅 PR 合入、必需检查 `scope-guard`/`directed-tests`（后增 `kernel-gate`）、禁强推禁删除与合并后自动删分支；当前远端分支保护实时设置以 GitHub API 实查为准，且 Tower 日常直推 `audit-tower-base:main` 本身不运行 PR 触发的 `pr-gate.yml` 检查（汇报不得混同）。标签已建：`coding`、`review-needed`、`changes-requested`、`review-clean`、`ready-to-merge`、`ci-failing`、`blocked`；远端 `dev` 已删除（API 404）。
+- 【代码实证】`pr-gate.yml` 触发分支为 `main` 与 `release/**`（不包含 `dev`）。
 - 【未证实待验】Tower → GitHub PR 自动化桥接 `tools/pr-gate/pr-bridge.mjs`（M198 第二阶段，评审返工中）：默认 dry-run、`--apply` 才调用；推送短命分支、创建/幂等更新 PR、评审评论镜像、标签切换。未通过评审并实测前不声称可用。默认目标分支为 `main`（`DEFAULT_BASE`，M208/M274 已钉住回归测试），无需显式 `--base main`；显式 `--base release/vX.Y`/`dev` 只按普通目标分支透传。
 - 【未证实待验】独立 bot 账号原生 Approve 双人评审：尚未建立；建立后升级分支保护为 `required_approving_review_count>=1` 并启用 CODEOWNERS 评审。
 - 【未证实待验】首个 `release/vX.Y` 分支与 `vX.Y.Z` tag 尚未创建（等首个里程碑验收后按 §5 执行）。
 
 ## 8. 检查清单
 
-**开 PR 前（作者）**：
-- [ ] 分支从最新 `main` 切出，命名为 `feat/`、`fix/`、`docs/`、`test/`、`chore/`、`ci/` 之一
+**日常 Tower 交卷与合并检查（现行默认路径，ADR-033）**：
+- [ ] 确认在 `.tower/worktrees/wt-N/`（仓根即 audit 内容，无 `audit/` 前缀），`git status --short` 只列 Scope 内文件，`git diff --check` 干净、LF 行尾
+- [ ] 显式 pathspec `git add <file>` 后本地 commit（Conventional Commits 带 mission 号），**不执行任何 `git push`**，调用 `tower.complete` 并 ack 全部未读 inbox
+- [ ] 独立 Tower reviewer 评审 clean（`tower.review`）→ `tower.merge` 串行合入本地 `audit-tower-base`；由 Chief 用临时 `http.extraheader` + `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` 执行 `git push https://github.com/Fzcpp/audit.git audit-tower-base:main`（绝不推本地 `main`、绝不推默认 `origin`、绝不 force-push、不虚报 GitHub PR 检查已跑）
+- [ ] 文档/白名单任务实跑 `node --test test/smoke.test.mjs`（6 pass / 0 fail，真实 rc=0）；代码任务满足 build 成功与架构/数据完整性/内存安全/ABI 契约正确（§10.1）
+
+**开 PR 前（作者，仅 GitHub PR 路径）**：
+- [ ] 分支从最新 `main`（backport 则从对应 `release/vX.Y`）切出，命名为 `feat/`、`fix/`、`docs/`、`test/`、`chore/`、`ci/` 或 `backport/` 之一
 - [ ] 提交信息符合 Conventional Commits，带 mission/issue 引用
 - [ ] 改动全在 PR Scope 内，无临时探针/快照/输出目录/日志
 - [ ] 定向测试命令 + 真实退出码 + pass/fail/skip 已填；未跑项如实标注
@@ -175,19 +199,19 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 - [ ] 缺陷目录按臂分文案：M348 相关规则 pure-js 命中标回归探测、D-HTML-05 等 pure-js 命中单独定性；仅 dom-adapter 命中标既有残余（§9.7.4）
 - [ ] runner 默认 dry-run + 预检；执行须显式锁目标（`teamDir` 或 `lockPath`+`slotsDir`），绝不默认真实 `.team/`；输出默认拒写 `reports/`（§9.7.5）
 - [ ] 跨工具改动配一致性测试：两条 CLI 消费同一 bundle 须逐字段同判（§9.7.6）；runner/orchestrator 接线补真实规格 dry-run 集成（§9.8.4）
-- [ ] 每 wake 三步已走：处理 inbox → 合并 CI 绿灯 PR（串行、一合一核 tree）→ 在途线程 <6 立即从真实缺口补位到 6–8（§9.8.1）
+- [ ] （PR 路径）每 wake 处理 inbox、串行处理 CI 绿灯 PR（一合一核 tree）；并行上限按 §10.2 波次制（≤32 worker）而非旧 6–8 目标（§9.8.1）
 - [ ] 开 PR 先核树哈希再合且串行开单；snapshot 提交先 `rebase --onto`、三点 diff 恰为 scope、分支 ref 已推进（§9.3/§9.8.2）
 - [ ] 改 `test/**` 已模拟 CI 缺外部依赖：缺 codec/基线 wasm/外部根时按既有约定 fail-closed 或 skip 并说明，不得本地绿 CI 红（§9.8.5）
-- [ ] 合并方式已定：代码 merge commit、docs/chore 单提交 squash；不得降格为「能合就合」而跳过双检查/`review-clean`（§4/§9.8.3）
+- [ ] 合并方式已定：代码 merge commit、docs/chore 单提交 squash；PR 路径不得跳过 `scope-guard`/`directed-tests`/`kernel-gate`/`review-clean`（§4/§9.8.3）
 
 **评审时（reviewer）**：
 - [ ] 以 `git rev-parse <branch>` 完整 SHA 为 `reviewed_tip`；只读审查，不改仓库
-- [ ] 逐项核对 Findings 是否真修复且配先红后绿回归；不迎合作者、不捏造
-- [ ] 结论同步 PR 评论；clean 打 `review-clean`，否则 `changes-requested`
+- [ ] 逐项核对 Findings 是否真修复；迁移期阻塞面按 §10.1（架构/数据完整性/内存安全/ABI 契约四类），已删契约旧测试直接删，不迎合作者、不捏造
+- [ ] 日常路径用 `tower.review` 记录结论；PR 路径将结论同步 PR 评论（clean 打 `review-clean`，否则 `changes-requested`）
 
-**合并后（Chief/桥脚本）**：
-- [ ] `merge commit` 合入 `main`，自动删除 head 分支
-- [ ] 同步内层公开仓并跑全量 `npm test`（0 fail）再推送 `Fzcpp/audit`
+**合并后（Tower / Chief）**：
+- [ ] 日常路径：`tower.merge` 合入本地 `audit-tower-base` 后由 Chief 直推 `https://github.com/Fzcpp/audit.git` 的 `audit-tower-base:main`（API 核对远端 `main` SHA 与本地 `audit-tower-base` HEAD 一致）；PR 路径：合入目标分支并自动删除 head 分支
+- [ ] 迁移期按 §10.1/§10.3 口径执行测试与质量门（浏览器冒烟、像素/性能硬门与全量质量门在架构 100% 终态后完整恢复执行）
 - [ ] 更新 `docs/11-EVIDENCE-LEDGER.md` 与 `docs/09-CURRENT-STATUS-AND-ROADMAP.md` 对应条目
 - [ ] 里程碑时按 §5 切 `release/vX.Y`、打 annotated tag、写发布说明
 
@@ -219,7 +243,7 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 1. **三点 diff 是唯一口径，分支父提交必须核**（M333）：Tower 分配的分支 tip 的 parent 可能带主检出未提交残留的 snapshot payload（M333 parent 含 7 文件含 M320 测试回退），两点 diff 误报 18 文件而 scope 实际只有 6；残余须用 `git rebase --onto <当前 tower-base> <snapshot-parent> <tip>` 把业务提交摘到干净基线上（或仅 cherry-pick 业务提交）、复核三点 diff 面恰为 scope、tree 不变后再交卷。两点 diff/`tower-base..tip` 不得用来宣称越界或干净。
 2. **detached HEAD 上 rebase 不动分支 ref**（M222）：worktree 内对 detached HEAD 跑 `rebase --onto` 只挪 HEAD、不挪分支名；交卷前必须 `git rev-parse <branch>` 核 tip 已推进，并 `git for-each-ref --contains <新 tip>` 非空。评审以 `reviewed_tip` 全 SHA 为准（`tower.review` 同步绑定）。
 3. **rebase 后旧测试数字作废**（M344/M350/M357）：交卷数字若测于 rebase 前快照（基线文件增减后不再复现），评审按 tip 重跑为准、旧数只能标注「pre-rebase 时点」。凡基线前进过，第 8 节开 PR 前清单要求在新 tip 上重跑定向测试再填数字，不得沿用旧日志。
-4. **【历史归档条款，ADR-027 起退役】merge tree 等价对账是双轨同步的终检**（M366，原适用于外层 `tower-base` → 内层仓子树镜像同步时期）：ADR-027 起开发直接在 `Fzcpp/audit` 分支上进行、PR 直合 `main`，不再发生子树导出镜像，本条仅作历史操作记录保留；现行核对以 PR head commit、CI 三检查绿与 squash 合入后 `main` 内容一致为准。
+4. **【历史归档条款，ADR-027 起退役】merge tree 等价对账是双轨同步的终检**（M366，原适用于外层 `tower-base` → 内层仓子树镜像同步时期）：ADR-027 起不再发生子树导出镜像（当前日常在仓根即 audit 内容的 `audit-tower-base` 与 `.tower/worktrees/wt-N` 上进行，由 Chief 直推 `audit-tower-base:main` 到 `Fzcpp/audit`），本条仅作历史操作记录保留；现行核对以 `git rev-parse audit-tower-base` 与 Chief 推送后用 API 实查的 `Fzcpp/audit` `main` SHA 一致为准（PR 路径另核对 PR head 与合入后目标分支内容一致）。
 
 ### 9.4 wasm 重建与 pin 同步（改 Rust 一个提交四件套）
 
@@ -271,25 +295,25 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 
 ### 9.8 并行自动维持与巡检补位规则（M393–M404 批次）
 
-> 本节续 §9.7，只记并行维持、串行开单、真实规格 dry-run 与 CI 触发面四类新教训；与 §9.1–§9.7 重复的细节只给指针、不重抄。本节不新增、不放宽任何阈值或门禁。
+> 本节续 §9.7，只记并行维持、串行开单、真实规格 dry-run 与 CI 触发面四类新教训；与 §9.1–§9.7 重复的细节只给指针、不重抄。本节不新增、不放宽任何阈值或门禁。**ADR-032/ADR-033 覆盖说明**：本节成文于「每 wake 合绿灯 PR、6–8 并行」时期；现行日常合并走本地 `audit-tower-base` 的 `tower.review` + `tower.merge`（PR 与 CI 检查条款仅用于可选 GitHub PR 路径），并行上限按 §10.2 波次制（每波最多 32 个 worker）。
 
-- **条件更新（2026-12-30，ADR-032）**：「每 wake 三步：清 inbox → 合绿灯 PR → 不足 6 立即补位到 6–8」中的 **6–8 并行维持目标已由 §10 的波次制（每波最多 32 个并行 worker、每波收尾 commit+push）取代**；本节其余操作牙口（补位须有真实缺口出处、冲突面串行化、PR 串行开单与树哈希核对）继续有效，PR 流程在终态迁移期间按 §10.3 收窄评审阻塞面。
+- **条件更新（2026-12-30 ADR-032；2026-12-31 ADR-033 细化）**：「每 wake 三步：清 inbox → 合绿灯 PR → 不足 6 立即补位到 6–8」中的 **6–8 并行维持目标已由 §10 的波次制（每波最多 32 个并行 worker）取代**，「合绿灯 PR」在日常 Tower 路径改为「合 Tower 独立评审 clean 的分支入 `audit-tower-base`」；本节其余操作牙口（补位须有真实缺口出处、冲突面串行化、开单/合并串行与树哈希核对）继续有效，评审阻塞面在终态迁移期间按 §10.1/§10.3 收窄为四类。
 
-#### 9.8.1 每 wake 三步：清 inbox → 合绿灯 PR → 不足 6 立即补位到 6–8
+#### 9.8.1 每 wake 调度顺序：清 inbox → 合评审 clean 的分支 → 按波次上限补位（旧 6–8 目标已由 §10 取代）
 
-- **固定顺序，不得跳步**：① `tower.inbox.list()` 处理未读消息并 `ack`（`tower.complete` 在有未读时拒绝，见 `AGENTS.md` §8）；② 合并 CI 绿灯 PR：`scope-guard` + `directed-tests` 双 `success`、`review-clean`、模板完整且分支与 `main` 同步（§4 合并准入），串行一次一合；③ 统计在途线程（`active` + 待评审未合入）：**<6 立即从真实缺口补位，目标维持 6–8**，不等下个批次。
+- **固定顺序，不得跳步**：① `tower.inbox.list()` 处理未读消息并 `ack`（`tower.complete` 在有未读时拒绝，见 `AGENTS.md` §8）；② 日常路径合并评审 clean 的分支：独立 Tower reviewer `tower.review` clean + Tower merge gate 通过（§10.1 四类阻塞面）、scope 无冲突，由 Tower `tower.merge` 串行一次一合入本地 `audit-tower-base`（PR 路径才按 §4 核 `scope-guard`/`directed-tests`/`kernel-gate` + `review-clean`）；③ 统计在途线程（`active` + 待评审未合入）：在波次预算内（§10.2 每波最多 32 个 worker）从真实缺口补位，不再按旧「<6 补到 6–8」目标执行。
 - **补位须有真实缺口出处**，禁止为凑数开重复或空转 mission：缺口取自台账/在途证据（如 M398 全量盘点后的干净环境复验 M406、PR #164 CI 红派生的修复 M403、登录恢复后的 L3 复跑 M404），派单时在 mission Context 写明缺口来源与验证口径（`survey` 零 diff 只写 `audit/out/**`，不得冒充 `build` 交付）。
 - **补位后仍守冲突面**：重复文件域的缺口先串行化（依赖或待前单合入），不在同一 wake 并行开多张抢同一文件的单（见 §9.8.2）。
 
 #### 9.8.2 PR 串行开单与树哈希核对（snapshot 提交先去快照）
 
-- **一次只开一单、合一单再开下一单**：开单前核三点 diff 恰为 Scope、`git rev-parse <branch>` 全 SHA 可定位；合后逐 PR 核「内层 merge tree == 分支尖 `:audit` 子树 tree」等价（§9.3.4 方法）才算同步完成，树不等价不得推送或宣称已合。
+- **串行合并、合一单再核一单**：日常路径同一时刻只合一个分支入 `audit-tower-base`，核三点 diff 恰为 Scope、`git rev-parse <branch>` 全 SHA 可定位；合后核对 merge 结果包含该分支改动且无冲突残留（PR 路径另核 PR 合入后目标分支内容一致）。原「内层 merge tree == 分支尖 `:audit` 子树 tree」为历史双轨子树时期口径（见 §9.3.4 历史归档说明），现行 `audit-tower-base` 仓根即 audit 内容、无 `audit/` 前缀。
 - **snapshot 提交必须先去快照再开单**：分支父提交含 snapshot payload 时，先 `git rebase --onto <当前干净基线> <snapshot-parent> <tip>`（或只 cherry-pick 业务提交）摘到干净基线，确认分支 ref 已推进（detached HEAD 上 rebase 不动分支名，§9.3.2），rebase 后旧测试数字作废、在新 tip 重跑再填（§9.3.3）；不得以两点 diff 宣称越界或干净。
 
-#### 9.8.3 docs 与 code PR 的 merge 方式（方式不同，门禁相同）
+#### 9.8.3 docs 与 code 的合并方式（按路径区分，门禁不混用）
 
-- **code PR 用 merge commit** 合入 `main`，保留 PR 与分支历史（§1 第 5 条、§4 第 6 条）；**docs/chore 单提交 PR 可 squash**。单提交指该 PR 只有一个业务提交，不额外豁免任何项。
-- **两种方式门禁完全相同**：双必需检查全绿 + `review-clean` + 模板硬门声明完整 + 串行合并，缺一不得合；CI 红的代码 PR 不得以「squash 直合」绕过（PR #164 directed 红须先由 M403 类修复转绿再合），docs PR 亦不得因「只是文档」跳过 `directed-tests` 兜底（§4 路径触发过滤）。
+- **日常 Tower 路径**：统一经 `tower.merge` 串行合入本地 `audit-tower-base`，准入为独立 Tower 评审 clean + §10.1 迁移期底线（build + 四类契约/安全正确；文档任务另跑 smoke 6/6 与 `git diff --check`），不依赖 GitHub PR CI。
+- **GitHub PR 路径**：code PR 用 merge commit 合入目标分支，保留 PR 与分支历史（§1 第 5 条、§4 第 6 条）；docs/chore 单提交 PR 可 squash（单提交指该 PR 只有一个业务提交）。走 PR 路径时两种方式门禁相同：`scope-guard`/`directed-tests`/`kernel-gate` 全绿 + `review-clean` + 模板硬门声明完整 + 串行合并，缺一不得合；CI 红的代码 PR 不得以「squash 直合」绕过（PR #164 directed 红须先由 M403 类修复转绿再合），docs PR 亦不得因「只是文档」跳过 `directed-tests` 兜底（§4 路径触发过滤）。
 
 #### 9.8.4 跨工具一致性与真实规格 dry-run 测试模式（续 §9.7.6）
 
@@ -303,40 +327,72 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 - **真实翻车形态（PR #164，M403 派单依据）**：M395 改 `test/compiler` / `test/golden-compare` 后 CI directed 3/358 红——`intrinsic-width-proof` 在 CI 无 typora 基线资产时「baseline LK2 wasm got 0 / must be locatable」，`golden-compare/adversarial` 先报 `pixelmatch` 缺失而非 `/mode/` 拒绝（参数校验排在重依赖加载之后）。本地有外部资产/已装 codec 时全绿恰好掩盖这两类缺失。
 - **牙口**：① 改 `test/**` 或其被映射的 `src/tools` 后，按映射整目录复跑并读真实退出码；② 模拟 CI 缺外部依赖场景（无 `pixelmatch` 等 codec、无 LK2 基线 wasm、无同级 `games/`/`typora`），缺失按既有约定 fail-closed 或显式 `skip` 并在交卷说明（`AGENTS.md` §6.2），**不得新增 skip 洗绿、不得放宽断言/阈值**；③ 参数校验须前置于重依赖加载（先判 `mode` 再加载 codec），缺依赖不得遮蔽参数错误。
 
-## 10. 激进终态策略：架构优先与波次并行工作政策（ADR-032，2026-12-30 用户指令生效）
+## 10. 激进终态策略与 100% 终态零历史包袱工作政策（ADR-032 经 ADR-033 细化，2026-12-31 起现行）
 
-> 本节是 2026-12-30 用户指令（「先更新文档，然后按调整后的激进终态策略全速推进：每波最多 32 个并行 worker，每波 commit+push」）的流程单一事实源，对应 `DECISIONS.md` **ADR-032**。本节在**终态迁移期**取代与本政策冲突的早期流程条款（§4 合并准入的「全测试必绿」、§8 的「全量测试 0 fail 才开 PR」、§9.8.1 的「6–8 并行维持目标」、`AGENTS.md` §2A/§6 的「每交付必跑全量 npm test」）；硬边界 H1–H8、诚实口径红线与数值硬门本身不放宽，只是在**终态收敛完成后的稳定化阶段（stabilization）**统一恢复执行。`docs/09` §0.1h/§0.1i 维护剩余过渡形态路线图与延后测试/已知回归 backlog。
+> 本节是终态迁移期执行政策的流程单一事实源，对应 `DECISIONS.md` **ADR-032**（2026-12-30 用户指令：架构优先、迁移期允许回归、测试延后、评审四类阻塞面、波次最多 32 并行）与 **ADR-033**（2026-12-31 用户指令：100% 终态零历史包袱、过渡债立即专项清理、浏览器冒烟与 pixel/box/性能及 M1/M2/M3/L3/L4 硬门后置到架构 100% 之后、全员模型 `Unsee/kimi-k3.2-flash`、Tower 日常 `audit-tower-base` + Chief 直推拓扑）。终态方向遵循 **ADR-030**（重 Rust 轻 JS）与 **ADR-028**（双端同核心、微信最终验收）。
+>
+> **覆盖与保留关系**：ADR-033 第 2 项细化 ADR-032 第 2/3/8 条中「把过渡代码与测试债清理统一留到稳定化阶段」的时点（改为立即专项清理）；第 4 项取代 ADR-032 第 7 条模型策略；第 5 项明确 ADR-032 第 6 条「每波收尾 commit+push」的当前 Tower 拓扑与对 ADR-027 第 1/3/5 条日常路径的细化；第 3 项与 ADR-032 第 3/4/8 条关于全量 `npm test`、wall-clock/性能硬门在架构收敛后恢复的时点一致，并扩展覆盖浏览器冒烟、pixel/box 对齐与 M3/L3/L4。ADR-032 的架构优先（第 1 条）、四类评审阻塞面（第 5 条）、波次最多 32 并行（第 6 条并行数）继续有效。本节在终态迁移期取代与之冲突的早期流程条款（§1 第 1/6 条逐合并 PR 与 PR 必需检查要求、§4 合并准入「仅 PR」、§9.8.1「6–8 并行维持目标」、`AGENTS.md` §2A/§6「每交付必跑全量 npm test」）；**硬边界 H1–H8、数值硬门本身（`00` §3/§4）与诚实口径红线从不放宽**。
 
-### 10.1 架构优先（architecture-first）总则
+### 10.1 架构优先与 100% 终态零历史包袱总则
 
-1. **目标序**：当前唯一优先是尽快收敛到 ADR-030 终态架构（重 Rust 轻 JS、单一持久核心 `audit_core.wasm`、UST1 单边表流、StyleRecord rev1 全链、FAF1 v2 单一权威、CoreArena 共享输入、删除全部过渡双轨/兼容路径）。一切任务排期、评审取舍与默认切换以终态架构收敛速度为第一判据。
-2. **迁移期允许回归（regressions allowed）**：终态迁移（默认路径切换、删除旧双轨/旧格式/旧适配器、改造输入 staging、统一边表）**允许现有测试按设计转红或临时退化**。由迁移引起的红测、行为差异与未更新断言不必当场修绿：在交付报告与 backlog（`docs/09` §0.1i）如实登记，稳定化阶段统一修复；不得把已知回归隐瞒成「通过」。
-3. **逐任务测试延后到稳定化阶段（per-task tests deferred to stabilization）**：迁移期 worker 只需保证**构建成功**（可编译/可打包）与**架构、数据完整性、内存安全、ABI 契约正确**；逐任务定向测试/全量 `npm test` 不强制在每单执行。文档/白名单类任务仍跑 `node --test test/smoke.test.mjs` 与 `git diff --check`。
-4. **评测与计时类测试明确延后（2026-12-30 tower 补充口径）**：**wall-clock / 性能 / 计时阈值类测试失败（如 `m566-r2` timer ceilings、microbenchmark 阈值齿、墙钟漂移类断言）在终态迁移期间不修、不重跑**；性能优化与计时门禁（含 M1/M2 干净窗、ABI 计时、bench 阈值）整体延后到终态完成后的稳定化阶段。worker 直接忽略此类红测，只保持 build / ABI / memory-safety / contract correctness。
-5. **评审阻塞面收窄**：终态迁移期间的评审**只阻塞四类问题**：① 架构偏离（新增 JS 重复计算、保留/引入终态已判死刑的双轨或兼容开关、偏离 ADR-030/ADR-028 终态）；② 数据完整性（错误编码、静默截断/丢数据、非法输入 fail-open）；③ 内存安全（越界、悬垂/过期指针、`memory.grow` 后旧视图、`Vec::from_raw_parts` 接管共享指针、`static mut`）；④ ABI 契约（112 导出/0 imports/能力掩码 `0x7e` 漂移、`.wasm.br` 往返破坏、协议线格式破坏、跨语言 codec 不兼容）。代码风格、覆盖面不足、测试缺失、性能/计时红测、文档措辞**不作为阻塞项**（可作 P2 附注）。
+1. **目标 = 100% 最终形态、零历史包袱（ZERO historical baggage），不是 99%**：当前一切排期、评审取舍与默认切换以尽快收敛到 ADR-030/ADR-028 终态架构（重 Rust 轻 JS、单一持久统一核心 `audit_core.wasm`、UST1 单边表流、StyleRecord rev1 全链、FAF1 v2 单一权威、CoreArena 共享输入）为第一判据。终态零包袱范围覆盖**生产代码**（`src/`、`crates/` 等）、**测试**（`test/`）、**构建链**（`tools/` 构建/打包/重编脚本、Cargo/wasm 构建与产物发布链）、**产物目录命名**与**文档**（`AGENTS.md`、`docs/` 等全部在效说明）。终态只允许一套权威实现、一套权威契约与一套权威产物路径；仅因历史版本存在过的兼容壳、开关或目录都不构成保留理由。
+2. **过渡包袱立即在专项清理波次物理删除或重写（细化 ADR-032 延期删债条款）**：以下对象不再作为「永久债务」或长期 backlog 挂账留到稳定化阶段，而是**现在（NOW）在专门清理波次（dedicated cleanup waves）中立即物理删除或重写为最终形态**：
+   - 过渡代码与已被终态判死刑的双轨/回退实现；
+   - 假兼容别名（`*_V2 = *_V5` 等旧名转口常量）——调用点直接改用唯一权威名；
+   - `*_MODE_JS` 常量及对应 JS 回退模式开关与分支——调用方只保留终态内核路径；
+   - **ABI 1–4 profiles**（旧 ABI 1/2/3/4 profile 常量表、分支、loader 兼容判断与测试 profile 参数）——唯一权威 ABI profile 以实时契约文件为准（当前 ABI 5）；
+   - 已退役的多 rev / 多版本解码兼容分支——格式/schema 升版后旧 rev 解码分支同步删除，只保留当前唯一 rev；
+   - 已退役的 standalone dist wasm 二进制（不再被终态加载链引用的独立 wasm 及 `.br`/manifest 副本；仍在役 crate 的 `dist/*.wasm` 按其自身终态职责处理）；
+   - 历史 profile 目录命名（清理旧 `dist-v1..v4`（含旧 ABI 1 `dist` 档）目录后将 `dist-v5` 归一化为唯一权威 `crates/audit-core/dist`），并在**同一波次/同一提交原子更新全部代码、loader、构建脚本、测试、打包配置与 manifest 引用**，严禁留下悬空引用或长期 `dist-vN` 并存；
+   - 已删契约的过时测试与测试专用死 oracle（如 `test/air-contracts/oracle/v1-style-contract-oracle.mjs`、legacy `test/air-runtime/oracle/render-plan-oracle.mjs`，随其所服务的旧契约退役一并删除）；
+   - 被取代的文档快照块（执行指令文件中已被取代的历史坐标/速查块物理删除，历史追溯走 git 历史）。
+3. **迁移期允许回归（仅限仍保留的终态契约测试）**：默认路径切换、删旧双轨/旧格式/旧适配器、输入 staging 改造引起的**仍保留的终态测试**转红或临时退化允许存在，由 worker 在交付报告（及获 scope 授权的台账任务在 `docs/09` §0.1i）如实登记，架构收敛后统一修绿；**已删契约的测试直接随契约删除**，不得用「跳过/容忍失败」把已判死刑的旧契约测试永久留在树里或 backlog 里。严禁隐瞒回归或把红测写成通过。
+4. **验收硬门与浏览器冒烟后置到架构 100% 之后（迁移期保留的底线不变）**：**浏览器冒烟测试（browser smoke）、像素/盒对齐（pixel/box alignment）、性能优化与 wall-clock/performance 计时硬门（timer ceilings、microbenchmark 阈值齿等），以及 M1/M2/M3/L3/L4 硬门验收，全部在架构达到 100% 最终形态之后运行**。wall-clock/性能/计时类红测迁移期不修、不重跑、不阻塞迁移；上述硬门与全量浏览器冒烟在架构收敛后**仍会完整执行**，只是当前不用于阻塞架构迁移（后置是时间顺序调整，不是取消硬门）。**迁移期仍保留的底线**：build 成功（可编译/可打包）+ 架构/数据完整性/内存安全/ABI 契约正确；文档/白名单类任务仍跑 `node --test test/smoke.test.mjs`（6/6）与 `git diff --check`。
+5. **评审阻塞面收窄为四类（ABI 契约按现行 ABI 5 统一核心核验）**：终态迁移期间评审**只阻塞四类问题**：① **架构偏离**（新增 JS 重复计算、保留/引入终态已判死刑的双轨或兼容开关或 ABI 1–4/JS mode 回退、偏离 ADR-030/ADR-028 终态）；② **数据完整性**（错误编码、静默截断/丢数据、非法输入 fail-open）；③ **内存安全**（越界、悬垂/过期指针、`memory.grow` 后旧视图、`Vec::from_raw_parts` 接管共享指针、`static mut`）；④ **ABI 契约**——以**现行 ABI 5 统一核心**为唯一基准：
+   - **唯一 ABI profile = ABI 5**（`CORE_ABI_VERSION = 5`，`CORE_ABI_VERSIONS` 仅 `[5]`；ABI 1–4 已退役，重新引入 `abi 1..4` 多 profile 或兼容分支属架构/ABI 偏离）；
+   - **能力掩码 `caps = 0x7ffffffe`**（`KNOWN_MASK = 0x7ffffffe`，bits 1..30；bit 0 保留必须为 0，mask 之外未知位拒绝，不得宽松 mask 掉未知位）；
+   - **产物路径以实时 loader 为准**：当前 `src/air-kernel-core/core-loader.mjs` `CORE_WASM_RELATIVE_PATH = 'crates/audit-core/dist-v5/audit_core.wasm'`（ADR-033 目录归一波次后由 `core-loader.mjs` 实时指向唯一权威 `crates/audit-core/dist`，以 live loader 为准）；
+   - **导出数量与导出面读 live pin，不写死数字**：函数导出表/必需导出表/数量实时读取 `src/air-kernel-core/core-loader.mjs`（`CORE_FUNCTION_EXPORTS_V5` / `CORE_REQUIRED_EXPORTS_V5` / `CORE_FUNCTION_EXPORT_COUNT`），门禁 pin 读取 `tools/air-core-gate/core-gate.mjs`（`EXPECTED_EXPORTS` / `EXPECTED_EXPORT_COUNT`）并用 `node tools/air-core-gate/check-core.mjs <core.wasm> --abi 5 --probe-abi` 实测核验；**严禁把历史 `112 exports` 或任一静态导出数（如 291）硬编码成现行门阈值**——后续链接波次（如 Mission A 等）会增加导出，导出面随权威 core 重编与 pin 同步原子更新；
+   - 其余 ABI 不变量：`0 imports`、单一 `memory`、`.wasm.br` 孪生与 `.wasm` 逐字节往返一致、`air_core_abi_version()=5` / `air_core_capabilities()` 与 `0x7ffffffe` 契约一致、协议线格式与跨语言 codec 兼容。
+   代码风格、覆盖面不足、测试缺失、性能/计时红测与文档措辞**不作为阻塞项**（可作 P2 附注）。
 
-### 10.2 波次制并行与提交推送
+### 10.2 波次制并行、日常集成拓扑与推送纪律
 
-1. **波次并行上限 32**：由主管/Tower 按波次批量派发，**每波最多 32 个并行 worker**（取代 §9.8.1 的 6–8 维持目标）；波次内冲突文件域仍按既有规则串行化或拆分 scope。
-2. **每波收尾 commit+push**：每个波次收尾由 Tower/Chief 统一 **commit 并 push 到 `Fzcpp/audit`**（不再等待逐单独立 PR 评审/合并；`main` 或其波次集成分支按主管指令推进）。worker 自身仍只在各自 worktree 内按 scope 提交、不直接 push（`AGENTS.md` §7），推送由波次收尾统一执行。
-3. **波次登记**：每波收尾在 `docs/09` / `docs/11` 追加当波合入/在途二分台账与本波延后测试/已知回归登记；未完成项与在途分支尖如实登记、不预写。
+1. **波次并行上限 32**：由主管/Tower 按波次批量派发，**每波最多 32 个并行 worker**（取代 §9.8.1 旧 6–8 维持目标）；波次内冲突文件域仍按既有规则串行化或拆分 scope。
+2. **日常开发、合并与推送链路（ADR-033 第 5 项）**：
+   - **工作区与分支**：worker 在各自 Tower worktree `D:/Projects2027/lowpoly-game/.tower/worktrees/wt-N/`（或 Tower 分配的对应 worktree）工作，**仓根即 `Fzcpp/audit` 内容**（`src/`、`crates/`、`tools/`、`test/`、`docs/`、`AGENTS.md`、`package.json` 直接在仓根下，**无 `audit/` 外层前缀**）。本地日常基分支为 **`audit-tower-base`**，检出在 Chief 使用的本地主检出（当前 `D:/Projects2027/lowpoly-game`）；worker 不进入主检出写入或提交。
+   - **日常合并链路**：worker 在各自 worktree 按 scope 显式 `git add <path>` + `git commit`（**worker 绝不执行 `git push`，也绝不自己开 GitHub PR**）→ `tower.complete` → 独立 Tower reviewer 评审（`tower.review`）→ Tower 经 `tower.merge` 串行合入本地 `audit-tower-base`。
+   - **Chief 显式推送 `audit-tower-base:main` 到 `Fzcpp/audit`**：每波/批次收尾由 Chief 在本地 `audit-tower-base` 上用临时 token `http.extraheader`（HTTP 认证头，仅在该条 git 子进程 `-c` 或临时 env 配置中注入）并设置 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` **显式指定 URL 与 refspec** 推送，形如：
+     `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never git -c http.extraheader="<authorization-header>" push https://github.com/Fzcpp/audit.git audit-tower-base:main`
+     铁律：**绝不推送本地 `main`**（本 checkout 中本地 `main` 是外层 `Fzcpp/lowpoly-game` 历史分支，含 `audit` submodule gitlink，与 `audit-tower-base` 无共同祖先，推到 `Fzcpp/audit` 会串仓）；**绝不推送到 worktree 默认 `origin`**（本 checkout 的 `origin` 实测为 `https://github.com/Fzcpp/lowpoly-game.git`，默认 `git push` 或 `git push origin ...` 会推错仓）；**绝不 `--force` 强推覆盖远端历史**。token 绝不写入仓库文件、脚本入库内容、持久 remote URL 或打印进报告/日志。
+3. **与 GitHub PR 流及 `tools/pr-gate` 的关系（可选路径，严禁虚报 PR 检查）**：`tools/pr-gate`（`tools/pr-gate/scope-check.mjs`、`tools/pr-gate/directed-tests.mjs`、`tools/pr-gate/pr-bridge.mjs`）与 GitHub PR 流程（§3–§6：`scope-guard`/`directed-tests`/`kernel-gate`、标签门、squash/merge commit、串行合并队列）是**独立的可选评审/发布路径**——在外部协作评审、用户点名走 PR 或里程碑发布 backport PR 时启用，**不是当前 Tower 日常合并的必经环节**。Tower 直推 `audit-tower-base:main` 到 `main` **不会运行 GitHub PR 必需检查**（`scope-guard`、`directed-tests`、`kernel-gate` 的 `pull_request` 触发检查）；文档与汇报**严禁假装/声称这些检查在 Tower 直推上运行或通过**。当前每次合并的实际质量闸是：**独立 Tower 评审 + Tower merge gate + §10.1 迁移期底线**（build + 四类阻塞面；文档任务加 smoke 6/6 与 `git diff --check`）。里程碑发布继续遵循本文 **§5** 与 release-branch（`release/vX.Y`、backport `git cherry-pick -x`、annotated tag `vX.Y.Z`）及 **upstream first** 约定；外层 `lowpoly-game` 的标准 submodule `audit` gitlink bump 仅由 Chief 在用户点名或发布节点执行。
+4. **波次登记**：每波收尾由获对应 scope 授权的台账 owner（或 Chief）在 `docs/09` / `docs/11` 追加当波合入/在途二分台账与延后测试/已知回归登记；未完成项与在途分支尖如实登记、不预写。普通 worker 严格不越 scope 改台账。
 
-### 10.3 迁移期与稳定化阶段的边界
+### 10.3 迁移期与架构 100% 终态后（稳定化/验收阶段）的边界
 
-| 项 | 终态迁移期（现行，ADR-032） | 稳定化阶段（终态完成后，另行宣布） |
+| 项 | 终态迁移期（现行，ADR-032 经 ADR-033 细化） | 架构 100% 终态后（稳定化/验收阶段） |
 |---|---|---|
-| 任务目标 | 架构收敛速度优先；默认切换、删旧双轨/旧格式/旧适配器 | 全面恢复质量门与性能验收 |
-| 回归 | 允许；如实登记到 `docs/09` §0.1i backlog | 全部清零，逐项回归 |
-| 测试 | 构建 + ABI/内存安全/契约正确；逐任务测试延后 | 恢复每单定向测试 + 全量 `npm test` 0 fail |
-| 性能/计时测试 | **不修、不重跑、不阻塞**（timer ceilings、microbench 等） | 恢复全部计时门禁与 M1/M2 正式 `windowValid=true` 硬门 |
-| 评审阻塞项 | 仅架构 / 数据完整性 / 内存安全 / ABI 契约 | 恢复完整评审牙口（§9.1–§9.8 全部条目） |
-| 硬门数值 | 不修改、不放宽（`00` §3/§4） | 同左，恢复执行与验收 |
+| 任务目标 | 100% 终态零历史包袱收敛（非 99%）；单一权威实现/契约/产物路径 | 全面恢复并跑通全部质量门与正式验收 |
+| 过渡包袱清理 | 过渡代码、兼容别名、`*_MODE_JS`、ABI 1–4 profile、旧 rev 解码、退役 dist、旧 `dist-vN` 目录、死 oracle、被取代文档快照**立即在专项清理波次物理删除或重写** | 维持零包袱，禁止历史包袱回潮 |
+| 回归 | 仅未删除的终态契约测试允许因迁移转红并如实登记；已删契约测试随契约删除 | 全部清零，逐项回归通过 |
+| 测试 | build 成功 + 架构/数据完整性/内存安全/ABI 契约正确；逐任务定向测试与全量 `npm test` 不强制每单跑；文档/白名单任务仍跑 smoke 6/6 + `git diff --check` | 恢复每单定向测试 + 全量 `npm test` 0 fail + 全量浏览器冒烟 |
+| 浏览器冒烟 / 像素盒 / 性能计时 | **浏览器冒烟、pixel/box 对齐、性能优化与计时硬门全部延后到架构 100% 后**（当前不阻塞迁移，wall-clock/timer ceilings/microbench 红测不修、不重跑、不阻塞） | 完整执行浏览器冒烟、pixel/box 对齐（`00` 容差不放宽）、全部性能/计时门禁与 M1/M2 正式 `windowValid=true` 硬门 |
+| M1/M2/M3/L3/L4 正式验收 | 全部后置到架构 100% 之后；当前一律维持「未通过 / 未验（NOT-passed）」现状表述 | 实跑正式硬门验收（M2 排除披露按 ADR-024、微信 L4 真机性能为准/L3 佐证按 ADR-025）；未真实通过前绝不写成已过 |
+| 评审阻塞项 | 仅 ① 架构 / ② 数据完整性 / ③ 内存安全 / ④ ABI 契约（现行 ABI 5 `dist-v5` live pin、`0x7ffffffe`）四类 | 恢复完整评审牙口（§9.1–§9.8 适用条目） |
+| 日常集成与推送 | 独立 Tower 评审（`tower.review`）+ `tower.merge` 入本地 `audit-tower-base` → Chief 临时 `http.extraheader` + `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` 直推 `https://github.com/Fzcpp/audit.git` 的 `audit-tower-base:main`（worker 不 push；GitHub PR 流为可选路径，不虚报 PR 检查） | 日常路径是否调整由用户拍板；里程碑发布始终按 §5 release-branch / cherry-pick `-x` / upstream first |
+| 模型 | 全员 **Unsee/kimi-k3.2-flash**（所有 worker 与 reviewer，含视觉与独立评审） | 变更仅用户本人拍板可改（ADR-033） |
+| 硬门数值与诚实红线 | 不修改、不放宽（`00` §3/§4）；H5 诚实红线与 PolyForm Noncommercial 1.0.0、锁定基线 `c8b2f04` 只读纪律不变 | 同左，恢复执行与验收 |
 
-### 10.4 模型策略（2026-12-30 用户指令）
+### 10.4 模型策略（ADR-033 全员统一，2026-12-31 用户指令，取代 ADR-032 第 7 条）
 
-- **默认 worker 模型**：**UnseeFast DeepSeek V4.1 Flash 1214**（默认）。
-- **视觉类任务模型**：**Unsee K3.2 Flash**（截图/像素/视觉核对类任务）。
+- **统一模型（所有 worker 与 reviewer）**：编码、清理、文档、视觉（截图/像素核对）及独立评审的**所有 worker 与 reviewer 统一使用 `Unsee/kimi-k3.2-flash`**（模型标识 `kimi-k3.2-flash`，渠道 `Unsee`）。本条**取代 ADR-032 第 7 条**的 UnseeFast DeepSeek V4.1 Flash 1214 默认模型以及「Unsee K3.2 Flash 仅视觉」分工，也优先于 ADR-026 第 12 条与 ADR-020 中关于早期模型分工的过时表述（ADR-020 关于 503/断流保留 worktree 半成品由新 worker 接续的恢复纪律仍然有效）。
+- **理由与证据分层**：① 用户拍板换用 Unsee Kimi 本身为【用户裁决】（2026-12-31 用户原话「用unsee的kimi没问题，加油」）；② 通道切换的直接动因来自 2026-12-30～2026-12-31 Tower 多批次会话内的运行观测：旧 UnseeFast DeepSeek 通道反复出现 **tool-result mapping failures（工具结果映射失败/映射不稳定）**、**幻觉空 `/workspace` 环境** 与 **pure-text turn endings（纯文本结束回合而不发工具调用）**；而 **Unsee Kimi K3.2 Flash 能稳定发出原生工具调用（native tool calls stable）**。上述旧通道名称仅作被取代的历史动因说明，不是现行模型指派；通道表现为会话运行观测记录（非本仓代码单元测试可证事实，也不对外部服务商内部机制做因果断言），模型选型结论以用户拍板为准。
 
-### 10.5 诚实口径不变的例外
+### 10.5 诚实口径与红线绝不放宽
 
-本政策只延后执行与阻塞，不改变证据分层与诚实红线：迁移期产生的任何临时回归/跳过/未跑测试必须在交卷与 backlog 中如实标注（【代码实证】/【估算/推断】/【未证实待验】），禁止把未跑的门、延后的计时或临时红测写成通过；已入库 `reports/` 数字不得手改。
+本政策只调整执行时点、清理顺序与日常集成载体，不改变证据分层与诚实红线（`00` H5、`AGENTS.md` §2B）：
+
+- **绝不伪造通过（never fake passes）**：迁移期产生的任何临时回归/跳过/未跑测试必须在交卷（及台账 scope 内的 backlog）中如实标注（【代码实证】/【估算/推断】/【未证实待验】），禁止把未跑的门、延后的计时或临时红测写成通过；已入库 `reports/` 数字不得手改，历史报告不回改、不补写成通过。
+- **未测量与窗口有效性**：未测量字段保持 `null`、严禁填 `0`；`windowValid=false` 的 smoke/参考窗绝不升格为正式门结论；模板/组件级预热禁令（ADR-012/ADR-025）与 golden 只来自原版 Chrome 等硬边界不变。
+- **里程碑未通过状态不变**：在正式门真实跑通前，**M1 / M2 / M3 / L3 / L4 一律维持「未通过 / 未验（NOT-passed）」现状表述**，不得因「硬门后置」写成已通过或豁免验收。
+- **不虚报 CI/PR 检查与凭据安全**：Tower 日常直推不运行 `scope-guard`/`directed-tests`/`kernel-gate`，严禁写成已运行或通过；严禁把 token/私钥写入仓库文件、持久 remote URL 或输出；严禁向 `Fzcpp/audit` 强推（`--force`）。
