@@ -148,7 +148,7 @@ test('crate 映射：crates/audit-core/** 统一核心连带 air-kernel-core + a
   assert.deepEqual(result.mapped, ['air-core-gate', 'air-kernel-core', 'air-render-plan-kernel', 'air-style-kernel']);
   assert.equal(result.fallback, false);
   assert.deepEqual(result.unmapped, []);
-  assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'air-kernel-core', 'abi-matrix.test.mjs'))));
+  assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'air-kernel-core', 'core-loader.test.mjs'))));
   assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'air-core-gate', 'core-gate.test.mjs'))));
   assert.ok(result.testFiles.every((f) => existsSync(f)));
 });
