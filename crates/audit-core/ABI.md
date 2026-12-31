@@ -1958,24 +1958,27 @@ node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v5/audi
 Committed `dist-v5/audit_core.wasm` (M396; refreshed by M439 to aggregate
 render `abi-v10`; refreshed by M456 to add layout `sticky-v1` and style
 `selector-query`; refreshed by M518 to aggregate render `abi-v13` and style
-`values-parse` + `inline-parse`): **2771011 B**, sha256
-`7ff536a29b8462995e440406f5a5f45b6edbe5a129b014ce8aba084cb7a2fea0`, 0
-imports, 1 memory, 277 exports (274 functions + 3 linker exports),
+`values-parse` + `inline-parse`; refreshed by M531 to link style
+`clip-geometry-box` on top of the rebased M523 149 named colors + M530 filter
+vw/vh kernels): **2786132 B**, sha256
+`308e784959ca01bb45d58f8b67b28697776bfe69755bd6e8245b0c0659fa5bba`, 0
+imports, 1 memory, 280 exports (277 functions + 3 linker exports),
 `air_core_abi_version() == 5`, `air_core_capabilities() == 0x7ffffffe`;
 deterministic two-build rebuild via `build-wasm.mjs --abi 5
 --deterministic` (both fresh-target offline `--locked` builds byte-identical,
 both sha256
-`7ff536a29b8462995e440406f5a5f45b6edbe5a129b014ce8aba084cb7a2fea0`) against
+`308e784959ca01bb45d58f8b67b28697776bfe69755bd6e8245b0c0659fa5bba`) against
 the current merged kernels (render 101 = 55 v3 + 13 S2e + 5 S2d + 4 S2f +
 3 S2i Stage B + 2 GEOM-1 clip + 3 COMP-1 filter-matrix + 3 GEOM-2
 bg-geometry + 3 COMP-1a filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d
-group-bounds; layout 53 = 44 v3 + 5 text-layout + 4 sticky-v1; style 55 =
+group-bounds; layout 53 = 44 v3 + 5 text-layout + 4 sticky-v1; style 58 =
 20 + 8 selector-parse + 5 selector-query + 11 values-parse + 11
-inline-parse; svg 15 = 9 + 6 query; font 18 = 15 + 3 atlas-plan; arena 7;
+inline-parse + 2 clip-geometry-box refbox map (plus the linked test probe
+air_style_clip_parse_box_kind); svg 15 = 9 + 6 query; font 18 = 15 + 3 atlas-plan; arena 7;
 hit 11; anim 12; core 2).
-`dist-v5/audit_core.wasm.br`: **696548 B**, sha256
-`59c6c476addd1a6541144afd73548752ab17b8bdaf2914f659609932002d7031`
-(brotli quality 11 / lgwin 22 / generic, ratio 0.2514), with manifest
+`dist-v5/audit_core.wasm.br`: **697641 B**, sha256
+`417ba9b844384486e5a547726ff0636871aa656026c7a08c216aa9a97c7d48cc`
+(brotli quality 11 / lgwin 22 / generic, ratio 0.2504), with manifest
 `dist-v5/wasm-core-pack.manifest.json` (schema `audit-wasm-core-pack/1`).
 Previous M456 build: 2654928 B, sha256
 `30d1d84ad98c21a143e816b46eb2ebe225a72afe191ce5ce6d2fb177ef743ef7` (twin
