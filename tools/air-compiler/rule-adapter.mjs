@@ -19,6 +19,22 @@
  *     branchIndex? }`; a rule whose branches all fail is skipped instead of
  *     throwing the batch. Type/universal namespace prefixes are dropped like
  *     the runtime parser does.
+ *
+ *     PARSE-1b: when a rule carries no usable compiler AST (the `selectorKey`
+ *     string path), resolver selector parsing is `parseResolverSelectorList`,
+ *     which is REQUIRED to run through the Rust selector-parse kernel
+ *     (`crates/audit-core/dist-v5/audit_core.wasm`, ABI 1, decoded by the
+ *     CSP1 program decoder in `src/air-style/selector.mjs`). The kernel is
+ *     instantiated lazily via `node:fs`; a missing wasm, missing
+ *     `air_style_selector_*` exports, ABI mismatch or kernel-internal failure
+ *     fails closed with the typed `SelectorKernelUnavailableError`. Kernel
+ *     syntax errors surface as the kernel's `SelectorError` (message and
+ *     UTF-16 position match the JS oracle) and are recorded as
+ *     `invalid-selector <message>` diagnostics. The previous JS resolver
+ *     parser (`parseSelectorList` from `src/air-style/selector.mjs`) is
+ *     reachable only through the explicit `{ parser: 'js' }` option used by
+ *     oracle parity tests, never on the default path.
+ *
  *   - declarations: producer emits `{ prop, raw, important, kind, normalized }`;
  *     the resolver reads `{ prop, value, important }`. `raw` -> `value` for
  *     every kind (the faithful carrier), re-appending ` !important` when the
@@ -36,12 +52,152 @@
  * (the resolver ignores unknown rule fields); they are preserved on the
  * adapted rules as documented metadata for a future runtime consumer.
  *
- * Pure JS module: zero `node:` imports, zero external dependencies;
- * browser and Node can both import it.
+ * Node build-tool module (PARSE-1b): the resolver-selector string parse path
+ * runs through the Rust selector-parse kernel (`parseResolverSelectorList`),
+ * which reads `crates/audit-core/dist-v5/audit_core.wasm` via `node:fs` and
+ * decodes the CSP1 program with `src/air-style/selector.mjs`. The JS resolver
+ * oracle is reachable only through the explicit `{ parser: 'js' }` option
+ * used by oracle parity tests; it is never the default.
  */
 
-import { parseSelectorList } from '../../src/air-style/selector.mjs';
+import { readFileSync } from 'node:fs';
+
+import {
+  SelectorError,
+  SelectorKernelError,
+  createSelectorKernelParser,
+  parseSelectorList,
+} from '../../src/air-style/selector.mjs';
 import { serializeSelectorAst } from './selector-compile.mjs';
+
+/**
+ * Typed fail-closed error raised when the Rust selector-parse kernel is
+ * unavailable (wasm missing, selector-parse exports absent, ABI mismatch) or
+ * fails internally. Deliberately not a `SelectorError`/`SelectorMappingError`
+ * so it aborts the bake instead of degrading to a skip diagnostic.
+ */
+export class SelectorKernelUnavailableError extends Error {
+  constructor(message, details = {}) {
+    super(message);
+    this.name = 'SelectorKernelUnavailableError';
+    this.code = typeof details.code === 'string' && details.code ? details.code : 'SELECTOR_KERNEL_UNAVAILABLE';
+    if (details.cause !== undefined) this.cause = details.cause;
+  }
+}
+
+const SELECTOR_KERNEL_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+let selectorKernelParser = null;
+
+function describeParserSource(value) {
+  if (value === null) return 'null';
+  if (typeof value !== 'object') return typeof value;
+  if (typeof value.mode === 'string') return `mode "${value.mode}"`;
+  return 'object without mode';
+}
+
+function requireKernelParser(parser, label) {
+  if (!parser || typeof parser !== 'object' || parser.mode !== 'kernel'
+    || typeof parser.parseSelectorList !== 'function') {
+    throw new SelectorKernelUnavailableError(
+      `${label}: expected a kernel-mode selector parser (mode "kernel" with parseSelectorList), received ${describeParserSource(parser)}`,
+      { code: 'SELECTOR_KERNEL_UNAVAILABLE' },
+    );
+  }
+  return parser;
+}
+
+/**
+ * Lazily instantiate the Rust selector-parse kernel from the committed dist-v5
+ * unified core (selector ABI 1) and return the frozen kernel-mode parser.
+ * Missing wasm, missing selector-parse exports or an ABI mismatch fail closed
+ * with `SelectorKernelUnavailableError`.
+ * @returns {object} frozen parser `{ mode: 'kernel', abiVersion: 1, parseSelectorList }`
+ */
+export function loadSelectorKernelParser() {
+  if (selectorKernelParser !== null) return selectorKernelParser;
+  let bytes;
+  try {
+    bytes = readFileSync(SELECTOR_KERNEL_WASM_URL);
+  } catch (err) {
+    throw new SelectorKernelUnavailableError(
+      `selector kernel wasm unavailable (${SELECTOR_KERNEL_WASM_URL.href}): ${err && err.message ? err.message : String(err)}`,
+      { code: 'SELECTOR_KERNEL_UNAVAILABLE', cause: err },
+    );
+  }
+  let parser;
+  try {
+    const module = new WebAssembly.Module(bytes);
+    const instance = new WebAssembly.Instance(module, {});
+    parser = createSelectorKernelParser({ exports: instance.exports, memory: instance.exports.memory });
+  } catch (err) {
+    throw new SelectorKernelUnavailableError(
+      `selector kernel parser unavailable: ${err && err.message ? err.message : String(err)}`,
+      { code: 'SELECTOR_KERNEL_UNAVAILABLE', cause: err },
+    );
+  }
+  selectorKernelParser = requireKernelParser(parser, 'selector kernel wasm');
+  return selectorKernelParser;
+}
+
+/**
+ * Inject an already-instantiated kernel parser (tests / explicit host wiring).
+ * JS-mode parsers are rejected fail-closed.
+ */
+export function setSelectorKernelParser(parser) {
+  selectorKernelParser = requireKernelParser(parser, 'setSelectorKernelParser');
+  return selectorKernelParser;
+}
+
+/** Drop the cached kernel parser so the next parse reloads it from wasm. */
+export function clearSelectorKernelParser() {
+  selectorKernelParser = null;
+}
+
+function resolveResolverParser(options) {
+  if (options === undefined) return loadSelectorKernelParser();
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new SelectorKernelUnavailableError(
+      'parseResolverSelectorList options must be an object: { parser: "js" } or { parser: kernelParser }',
+      { code: 'SELECTOR_KERNEL_INVALID_OPTIONS' },
+    );
+  }
+  if (options.parser === undefined) return loadSelectorKernelParser();
+  if (options.parser === 'js') return null;
+  return requireKernelParser(options.parser, 'parseResolverSelectorList options.parser');
+}
+
+/**
+ * Parse resolver selector text into the `kind`-discriminated resolver AST
+ * (`{ kind: 'list', selectors, specificity, text }`), identical in shape to
+ * `src/air-style/selector.mjs` `parseSelectorList`.
+ *
+ * The default path REQUIRES the Rust selector-parse kernel: syntax errors
+ * throw the kernel's `SelectorError` (message and UTF-16 position match the
+ * JS oracle), kernel-internal/availability failures throw the typed
+ * `SelectorKernelUnavailableError` (fail closed, no JS fallback). The JS
+ * oracle runs only when `{ parser: 'js' }` is passed explicitly (oracle
+ * parity tests).
+ *
+ * @param {string} selectorText
+ * @param {{parser?: 'js'|object}} [options]
+ * @returns {object} resolver `list` AST
+ */
+export function parseResolverSelectorList(selectorText, options) {
+  const parser = resolveResolverParser(options);
+  if (parser === null) return parseSelectorList(selectorText);
+  try {
+    return parser.parseSelectorList(selectorText);
+  } catch (err) {
+    if (err instanceof SelectorError) throw err;
+    if (err instanceof SelectorKernelError) {
+      throw new SelectorKernelUnavailableError(
+        `selector kernel parse failed: ${err && err.message ? err.message : String(err)}`,
+        { code: typeof err.code === 'string' && err.code ? err.code : 'SELECTOR_KERNEL_UNAVAILABLE', cause: err },
+      );
+    }
+    throw err;
+  }
+}
 
 // Legacy predicate identifying CSS Color 4 color function syntax. Runtime
 // `values.mjs parseColor` now parses all of these natively (hsl/hsla/hwb/lab/
@@ -411,8 +567,11 @@ function buildResolverSelector(rule, selectorKey, order) {
     };
   }
   try {
-    return { ast: parseSelectorList(selectorKey), failures: [], mode: 'fallback-parse' };
+    return { ast: parseResolverSelectorList(selectorKey), failures: [], mode: 'fallback-parse' };
   } catch (err) {
+    // PARSE-1b fail-closed: kernel unavailability / ABI failures abort the
+    // bake instead of degrading into a per-rule skip diagnostic.
+    if (err instanceof SelectorKernelUnavailableError) throw err;
     return {
       ast: null,
       failures: [{

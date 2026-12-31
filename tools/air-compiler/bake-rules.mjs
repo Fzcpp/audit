@@ -17,10 +17,14 @@
  *      -> `mapCompilerSelectorAstToResolverAst` (rule-adapter.mjs). Branches the
  *      offline compiler rejects (pseudo-elements such as `::before`/`::after`
  *      are explicitly unsupported by selector-compile; some nested forms) fall
- *      back to the runtime selector parser `parseSelectorList` so runtime-valid
+ *      back to `parseResolverSelectorList` (rule-adapter.mjs), which REQUIRES
+ *      the Rust selector-parse kernel (`crates/audit-core/dist-v5/audit_core.wasm`,
+ *      ABI 1, CSP1 decoded by `src/air-style/selector.mjs`): runtime-valid
  *      branches keep the same selector AST shape as the parsed rule records and
  *      the resolver still receives a materialized AST (no selector string
- *      tokenization at boot).
+ *      tokenization at boot). Kernel unavailability/ABI failures fail closed
+ *      with the typed `SelectorKernelUnavailableError`; kernel syntax errors
+ *      are recorded as `invalid-selector <message>` diagnostics.
  *   3. The table `{ version: 1, rules, diagnostics }` is encoded with
  *      `encodePrecompiledRules` (APR1). The output is byte-deterministic for
  *      identical input.
@@ -71,9 +75,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { parseCssTextToRules, splitTopLevelCss } from '../../src/air-assembly/css-text.mjs';
-import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { compileSelectorCached } from './selector-compile.mjs';
-import { mapCompilerSelectorAstToResolverAst } from './rule-adapter.mjs';
+import {
+  SelectorKernelUnavailableError,
+  mapCompilerSelectorAstToResolverAst,
+  parseResolverSelectorList,
+} from './rule-adapter.mjs';
 import {
   PRECOMPILED_RULES_VERSION,
   encodePrecompiledRules,
@@ -173,9 +180,13 @@ function compileRuleSelectorAst(selectorText, order, diagnostics) {
     }
     if (!complex) {
       try {
-        const parsed = parseSelectorList(branch);
+        // PARSE-1b: resolver AST parsing goes through the Rust selector-parse
+        // kernel (CSP1 program decoded by src/air-style/selector.mjs); the JS
+        // resolver parser is not a default path.
+        const parsed = parseResolverSelectorList(branch);
         if (parsed.selectors.length === 1) complex = parsed.selectors[0];
       } catch (parseErr) {
+        if (parseErr instanceof SelectorKernelUnavailableError) throw parseErr;
         const mappingReason = compilerFailure
           && compilerFailure.name === 'SelectorMappingError'
           && typeof compilerFailure.reason === 'string'
