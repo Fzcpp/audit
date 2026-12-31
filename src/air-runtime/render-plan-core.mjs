@@ -393,9 +393,6 @@ import {
   canUseCore,
 } from '../air-kernel-core/capability-router.mjs';
 import {
-  CORE_RENDER_EXPORTS,
-  CORE_RENDER_EXPORTS_V2,
-  CORE_RENDER_EXPORTS_V3,
 } from '../air-kernel-core/core-loader.mjs';
 import {
   CORE_HANDOFF_CAPABILITY,
@@ -421,6 +418,7 @@ import {
   SIDE_V2_BG_ORIGIN,
   SIDE_V2_BG_REPEAT,
   SIDE_V2_BG_SIZE_KIND,
+  getClipShapeRefBoxMeta,
 } from '../air-contracts/style-side-tables-core.mjs';
 import { NODE_FLAGS } from '../air-contracts/abi.mjs';
 import { SVG_NS } from '../air-vnode/helpers.mjs';
@@ -501,9 +499,162 @@ export const RENDER_PLAN_CORE_REQUIRED_CAPABILITIES = Object.freeze(
 // the committed dist-v5 242-export surface); the additive S2d/S2e/S2f/S2i/
 // abi-v9/abi-v10/abi-v11 slices stay export feature-detected. The historical
 // per-ABI constants stay exported as pinned historical values only.
-export const RENDER_PLAN_CORE_REQUIRED_EXPORTS_43 = CORE_RENDER_EXPORTS;
-export const RENDER_PLAN_CORE_REQUIRED_EXPORTS_52 = CORE_RENDER_EXPORTS_V2;
-export const RENDER_PLAN_CORE_REQUIRED_EXPORTS_55 = CORE_RENDER_EXPORTS_V3;
+export const RENDER_PLAN_CORE_REQUIRED_EXPORTS_43 = Object.freeze([
+  'air_render_abi_version',
+  'air_render_batch_count',
+  'air_render_batch_stride_u32',
+  'air_render_batches_ptr',
+  'air_render_build',
+  'air_render_glyph_stride_u32',
+  'air_render_grad_table_len',
+  'air_render_grad_table_present',
+  'air_render_grad_table_ptr',
+  'air_render_grad_table_stop_count',
+  'air_render_grad_table_used_texels',
+  'air_render_grad_table_version',
+  'air_render_grad_table_width',
+  'air_render_gradient_stop_stride_u32',
+  'air_render_gradient_stride_u32',
+  'air_render_input_capacity_u32',
+  'air_render_input_ensure_capacity',
+  'air_render_instance_count',
+  'air_render_instance_stride_floats',
+  'air_render_instances_ptr',
+  'air_render_item_count',
+  'air_render_item_matrices_ptr',
+  'air_render_item_matrix_stride_floats',
+  'air_render_item_stride_floats',
+  'air_render_items_ptr',
+  'air_render_last_status',
+  'air_render_node_stride_u32',
+  'air_render_plan_version',
+  'air_render_protocol_error_len',
+  'air_render_protocol_error_ptr',
+  'air_render_run_stride_u32',
+  'air_render_session_free',
+  'air_render_session_new',
+  'air_render_set_gradients',
+  'air_render_set_styles',
+  'air_render_set_text',
+  'air_render_set_transforms',
+  'air_render_set_tree',
+  'air_render_set_viewport',
+  'air_render_style_stride_u32',
+  'air_render_transform_stride_u32',
+  'air_render_unsupported_feature',
+  'air_render_unsupported_node',
+]);
+export const RENDER_PLAN_CORE_REQUIRED_EXPORTS_52 = Object.freeze([
+  'air_render_abi_version',
+  'air_render_batch_count',
+  'air_render_batch_stride_u32',
+  'air_render_batches_ptr',
+  'air_render_build',
+  'air_render_clip_table_height',
+  'air_render_clip_table_len',
+  'air_render_clip_table_ptr',
+  'air_render_clip_table_width',
+  'air_render_draw_item_count',
+  'air_render_draw_items_ptr',
+  'air_render_glyph_stride_u32',
+  'air_render_grad_table_len',
+  'air_render_grad_table_present',
+  'air_render_grad_table_ptr',
+  'air_render_grad_table_stop_count',
+  'air_render_grad_table_used_texels',
+  'air_render_grad_table_version',
+  'air_render_grad_table_width',
+  'air_render_gradient_stop_stride_u32',
+  'air_render_gradient_stride_u32',
+  'air_render_input_capacity_u32',
+  'air_render_input_ensure_capacity',
+  'air_render_instance_count',
+  'air_render_instance_stride_floats',
+  'air_render_instances_ptr',
+  'air_render_item_count',
+  'air_render_item_matrices_ptr',
+  'air_render_item_matrix_stride_floats',
+  'air_render_item_stride_floats',
+  'air_render_items_ptr',
+  'air_render_last_status',
+  'air_render_node_stride_u32',
+  'air_render_plan_version',
+  'air_render_protocol_error_len',
+  'air_render_protocol_error_ptr',
+  'air_render_run_stride_u32',
+  'air_render_session_free',
+  'air_render_session_new',
+  'air_render_set_gradients',
+  'air_render_set_side_tables',
+  'air_render_set_styles',
+  'air_render_set_text',
+  'air_render_set_transforms',
+  'air_render_set_tree',
+  'air_render_set_viewport',
+  'air_render_style_stride_u32',
+  'air_render_text_shadow_count',
+  'air_render_text_shadow_ptr',
+  'air_render_transform_stride_u32',
+  'air_render_unsupported_feature',
+  'air_render_unsupported_node',
+]);
+export const RENDER_PLAN_CORE_REQUIRED_EXPORTS_55 = Object.freeze([
+  'air_render_abi_version',
+  'air_render_batch_count',
+  'air_render_batch_stride_u32',
+  'air_render_batches_ptr',
+  'air_render_build',
+  'air_render_clip_table_height',
+  'air_render_clip_table_len',
+  'air_render_clip_table_ptr',
+  'air_render_clip_table_width',
+  'air_render_draw_item_count',
+  'air_render_draw_items_ptr',
+  'air_render_glyph_stride_u32',
+  'air_render_grad_table_len',
+  'air_render_grad_table_present',
+  'air_render_grad_table_ptr',
+  'air_render_grad_table_stop_count',
+  'air_render_grad_table_used_texels',
+  'air_render_grad_table_version',
+  'air_render_grad_table_width',
+  'air_render_gradient_stop_stride_u32',
+  'air_render_gradient_stride_u32',
+  'air_render_input_capacity_u32',
+  'air_render_input_ensure_capacity',
+  'air_render_instance_count',
+  'air_render_instance_stride_floats',
+  'air_render_instances_ptr',
+  'air_render_item_count',
+  'air_render_item_matrices_ptr',
+  'air_render_item_matrix_stride_floats',
+  'air_render_item_stride_floats',
+  'air_render_items_ptr',
+  'air_render_last_status',
+  'air_render_node_stride_u32',
+  'air_render_plan_version',
+  'air_render_protocol_error_len',
+  'air_render_protocol_error_ptr',
+  'air_render_run_stride_u32',
+  'air_render_session_free',
+  'air_render_session_new',
+  'air_render_set_gradients',
+  'air_render_set_side_tables',
+  'air_render_set_side_tables_from_segment',
+  'air_render_set_styles',
+  'air_render_set_styles_from_segment',
+  'air_render_set_text',
+  'air_render_set_transforms',
+  'air_render_set_tree',
+  'air_render_set_tree_from_segments',
+  'air_render_set_viewport',
+  'air_render_style_stride_u32',
+  'air_render_text_shadow_count',
+  'air_render_text_shadow_ptr',
+  'air_render_transform_stride_u32',
+  'air_render_unsupported_feature',
+  'air_render_unsupported_node',
+]);
 export const RENDER_PLAN_CORE_HANDOFF_EXPORTS = Object.freeze([
   'air_render_set_side_tables_from_segment',
   'air_render_set_styles_from_segment',
@@ -623,6 +774,27 @@ export const RENDER_PLAN_CORE_S2I_EXPORTS = Object.freeze([
   'air_render_item_instance_range_ptr',
   'air_render_item_instance_range_stride_u32',
 ]);
+// M502 GEOM-1 clip refbox staging (kernel Cargo feature `abi-v8`, export
+// feature-detected): per-node clip reference-box rows (`air_render_set_clip_refbox`,
+// stride `air_render_clip_refbox_stride_u32` = 16 u32 words:
+// `[kind, borderBox x,y,w,h (f32 bits), border t/r/b/l (f32 bits), padding
+// t/r/b/l (f32 bits), reserved x3]`). `kind` 0 = none (keep the UST1 clip row's
+// stored refBox), 1 = border-box, 2 = padding-box, 3 = content-box,
+// 4 = fill-box, 5 = stroke-box. dist-v5 carries the exports (CAP_RENDER_GEOM_CLIP);
+// lower cores lack them and keep the stored-refBox path.
+export const CLIP_REFBOX_STRIDE_U32 = 16;
+export const RENDER_PLAN_CORE_CLIP_REFBOX_EXPORTS = Object.freeze([
+  'air_render_set_clip_refbox',
+  'air_render_clip_refbox_stride_u32',
+]);
+export const CLIP_REFBOX_KIND = Object.freeze({
+  NONE: 0,
+  BORDER_BOX: 1,
+  PADDING_BOX: 2,
+  CONTENT_BOX: 3,
+  FILL_BOX: 4,
+  STROKE_BOX: 5,
+});
 // M431 COMP-1 phase 2 (kernel Cargo feature `abi-v9`, export
 // feature-detected): the kernel composes the per-filter-state 3x3 colour
 // matrix + 3-element offset from its resolved filter step rows and exposes
@@ -1436,7 +1608,42 @@ export function validateRenderPlanCoreBinding(coreInput) {
     }
     s2iAvailable = true;
   }
-  // M431 COMP-1 phase 2: export feature-detection for the kernel abi-v9
+  // M502 GEOM-1 clip refbox: export feature-detection for the kernel abi-v8
+  // clip reference-box staging slice. Both exports must be functions and the
+  // stride probe must report 16; a partial surface leaves `clipRefboxAvailable`
+  // false so the adapter never calls the exports and the kernel resolves clip
+  // shapes against the UST1 clip row's stored refBox (historical behavior).
+  const clipRefboxFns = {};
+  let clipRefboxExportsPresent = true;
+  for (const name of RENDER_PLAN_CORE_CLIP_REFBOX_EXPORTS) {
+    const res = readProp(exportsObj, name);
+    if (!res.ok || typeof res.value !== 'function') {
+      clipRefboxExportsPresent = false;
+      break;
+    }
+    clipRefboxFns[name] = res.value;
+  }
+  let clipRefboxAvailable = false;
+  let clipRefboxStrideU32 = 0;
+  if (clipRefboxExportsPresent) {
+    try {
+      clipRefboxStrideU32 = clipRefboxFns.air_render_clip_refbox_stride_u32.call(exportsObj);
+    } catch (error) {
+      throw coreError(
+        `render-plan clip-refbox stride probe threw: ${errorText(error)}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_PROBE_FAILED,
+        { stride: 'clipRefbox', cause: error },
+      );
+    }
+    if (clipRefboxStrideU32 !== CLIP_REFBOX_STRIDE_U32) {
+      throw coreError(
+        `render-plan clip-refbox stride mismatch: ${String(clipRefboxStrideU32)} != ${CLIP_REFBOX_STRIDE_U32}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_MISMATCH,
+        { stride: 'clipRefboxU32', actual: clipRefboxStrideU32, expected: CLIP_REFBOX_STRIDE_U32 },
+      );
+    }
+    clipRefboxAvailable = true;
+  }
   // composed filter-matrix table. All 3 entry points must be functions and
   // the row-stride probe must report 20 f32 words; a partial surface (an
   // abi-v8-or-lower kernel export surface; dist-v5 carries the abi-v9
@@ -1563,6 +1770,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
     s2eAvailable,
     s2fAvailable,
     s2iAvailable,
+    clipRefboxAvailable,
     filterMatrixAvailable,
     bgGeometryAvailable,
     filterStepMatrixAvailable,
@@ -1574,6 +1782,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
     filterFunctionStrideFloats,
     bgLayerInfoStrideFloats,
     itemInstanceRangeStrideU32,
+    clipRefboxStrideU32,
     filterMatrixStrideFloats,
     bgGeometryStrideFloats,
     filterStepMatrixStrideFloats,
@@ -2083,6 +2292,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
       s2dAvailable: binding.s2dAvailable,
       s2eAvailable: binding.s2eAvailable,
       s2fAvailable: binding.s2fAvailable,
+      clipRefboxAvailable: binding.clipRefboxAvailable,
     });
     const handle = ensureSession();
     let status = e.air_render_set_viewport(
@@ -2181,6 +2391,22 @@ export function createRenderPlanCoreAdapter(coreInput) {
       const [blendPtr] = stageMany([blendWords]);
       status = e.air_render_set_blend(handle, blendPtr, blendWords.length / BLEND_STRIDE_U32) >>> 0;
       if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_blend');
+    }
+
+    // M502 GEOM-1: stage the per-node clip reference-box rows on abi-v8 cores
+    // (`air_render_set_clip_refbox`, stride 16 u32). Every build calls the
+    // export (row_count 0 clears stale session rows when no node carries an
+    // explicit geometry-box clip, so a later build never observes rows from an
+    // earlier tree shape). Rows must align 1:1 with the staged node rows.
+    if (binding.clipRefboxAvailable) {
+      const clipRefboxWords = prepared.clipRefboxWords !== null ? prepared.clipRefboxWords : new Uint32Array(0);
+      const [clipRefboxPtr] = stageMany([clipRefboxWords]);
+      status = e.air_render_set_clip_refbox(
+        handle,
+        clipRefboxPtr,
+        clipRefboxWords.length / CLIP_REFBOX_STRIDE_U32,
+      ) >>> 0;
+      if (status !== RENDER_PLAN_CORE_STATUS.OK) throw kernelStatusError(handle, status, 'set_clip_refbox');
     }
 
     status = e.air_render_build(handle) >>> 0;
@@ -2296,6 +2522,9 @@ export function createRenderPlanCoreAdapter(coreInput) {
     // M394 S2i: same non-enumerable convention for the abi-v7 range-table
     // feature detection.
     Object.defineProperty(info, 's2iAvailable', { value: binding.s2iAvailable, enumerable: false });
+    // M502 GEOM-1: same non-enumerable convention for the abi-v8 clip refbox
+    // staging feature detection.
+    Object.defineProperty(info, 'clipRefboxAvailable', { value: binding.clipRefboxAvailable, enumerable: false });
     // M431 COMP-1: same non-enumerable convention for the abi-v9 composed
     // filter-matrix table feature detection.
     Object.defineProperty(info, 'filterMatrixAvailable', { value: binding.filterMatrixAvailable, enumerable: false });
@@ -2322,6 +2551,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     get s2eAvailable() { return binding.s2eAvailable; },
     get s2fAvailable() { return binding.s2fAvailable; },
     get s2iAvailable() { return binding.s2iAvailable; },
+    get clipRefboxAvailable() { return binding.clipRefboxAvailable; },
     get filterMatrixAvailable() { return binding.filterMatrixAvailable; },
     get bgGeometryAvailable() { return binding.bgGeometryAvailable; },
     get filterStepMatrixAvailable() { return binding.filterStepMatrixAvailable; },
@@ -2782,6 +3012,81 @@ function blendCodeForKeyword(keyword) {
     return null;
   }
   return code;
+}
+
+// M502 GEOM-1: per-node clip reference-box staging (`air_render_set_clip_refbox`,
+// stride 16 u32). Every clipped element (clipShapes ref word 111 non-zero and a
+// positive laid-out border box) gets the CSS reference box for its geometry-box
+// keyword resolved against its laid-out border box:
+//   - `padding-box` -> kind 2 (border box shrunk by border widths)
+//   - `content-box` -> kind 3 (border box shrunk by border + padding widths)
+//   - `fill-box`    -> kind 3: CSS Masking 1 used value on an HTML layout box is
+//     the content box (the reference box the fill geometry would occupy)
+//   - `stroke-box`  -> kind 1: CSS Masking 1 used value on an HTML layout box is
+//     the border box (the stroke geometry's reference box)
+//   - `border-box`, `margin-box` (approximated by the border box, matching the
+//     existing JS oracle fallback), `view-box`, or no keyword -> kind 1
+// Kind 0 is reserved for node rows without a staged clip (the kernel then
+// falls back to the UST1 clip row's stored refBox); every staged clipped row
+// uses kind 1/2/3 so the placeholder stored refBox is never used on abi-v8
+// cores. The keyword is read per node from the exact 128-word StyleRecord v2
+// instance (`getClipShapeRefBoxMeta(words)`, WeakMap-keyed) and falls back to
+// the non-enumerable `clipPath.refBox` on normalized style / extras.
+const CLIP_REFBOX_STYLE_KEYWORD_TO_KIND = Object.freeze({
+  'border-box': CLIP_REFBOX_KIND.BORDER_BOX,
+  'padding-box': CLIP_REFBOX_KIND.PADDING_BOX,
+  'content-box': CLIP_REFBOX_KIND.CONTENT_BOX,
+  'margin-box': CLIP_REFBOX_KIND.BORDER_BOX,
+  'view-box': CLIP_REFBOX_KIND.BORDER_BOX,
+  'fill-box': CLIP_REFBOX_KIND.CONTENT_BOX,
+  'stroke-box': CLIP_REFBOX_KIND.BORDER_BOX,
+});
+
+function clipRefBoxKeywordOf(rec) {
+  const fromWords = getClipShapeRefBoxMeta(rec && rec.styleSourceRow);
+  if (typeof fromWords === 'string' && fromWords.length > 0) return fromWords.trim().toLowerCase();
+  const normalized = rec && rec.normalized;
+  if (normalized && normalized.clipPath && typeof normalized.clipPath === 'object') {
+    const ref = normalized.clipPath.refBox;
+    if (typeof ref === 'string' && ref.length > 0) return ref.trim().toLowerCase();
+  }
+  const extras = rec && rec.clipExtras;
+  if (extras && extras.clipPath && typeof extras.clipPath === 'object') {
+    const ref = extras.clipPath.refBox;
+    if (typeof ref === 'string' && ref.length > 0) return ref.trim().toLowerCase();
+  }
+  return '';
+}
+
+function clipRefboxKindForRecord(rec) {
+  if (!rec || rec.kind !== 0) return CLIP_REFBOX_KIND.NONE;
+  if (!rec.stagedRow || (rec.stagedRow[111] >>> 0) === 0) return CLIP_REFBOX_KIND.NONE;
+  if (!rec.rect || !(rec.rect.w > 0) || !(rec.rect.h > 0)) return CLIP_REFBOX_KIND.NONE;
+  const keyword = clipRefBoxKeywordOf(rec);
+  if (keyword === '') return CLIP_REFBOX_KIND.BORDER_BOX;
+  const kind = CLIP_REFBOX_STYLE_KEYWORD_TO_KIND[keyword];
+  return kind === undefined ? CLIP_REFBOX_KIND.BORDER_BOX : kind;
+}
+
+function clipRefboxPlanForRecord(rec) {
+  const kind = clipRefboxKindForRecord(rec);
+  if (kind === CLIP_REFBOX_KIND.NONE) return null;
+  const rect = rec.rect;
+  if (!(rect.w > 0) || !(rect.h > 0)) return null;
+  const normalized = rec.normalized || {};
+  const bw = Array.isArray(normalized.borderWidths) ? normalized.borderWidths : [0, 0, 0, 0];
+  const pw = Array.isArray(normalized.paddingWidths) ? normalized.paddingWidths : [0, 0, 0, 0];
+  const side = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  // Row layout: [kind, borderBox x,y,w,h, border t/r/b/l, padding t/r/b/l, reserved x3].
+  return {
+    kind,
+    box: { x: rect.x, y: rect.y, w: rect.w, h: rect.h },
+    border: [side(bw[0]), side(bw[1]), side(bw[2]), side(bw[3])],
+    padding: [side(pw[0]), side(pw[1]), side(pw[2]), side(pw[3])],
+  };
 }
 
 // Resolve the per-node-row `[blendCode, isolationCode]` pair for
@@ -5368,6 +5673,10 @@ export function preparePlanInput(input, env = {}) {
   // staging + bg-layer-info mirror decode; without it the kernel's feature
   // 19/22/23 fail-closed codes stay in force and no S2f export is called.
   const s2fEnabled = env.s2fAvailable === true;
+  // M502 GEOM-1: the abi-v8 clip-refbox exports enable per-node reference-box
+  // staging (`air_render_set_clip_refbox`); without them the kernel resolves
+  // clip shapes against the UST1 clip row's stored refBox.
+  const clipRefboxEnabled = env.clipRefboxAvailable === true;
   const resourceMapInput = input.resourceMap !== undefined && input.resourceMap !== null ? input.resourceMap : null;
   // nodeId -> { quadKind, resourceId, src, resource, natural, normalized, rect }
   const s2dNodeBindings = new Map();
@@ -5540,6 +5849,10 @@ export function preparePlanInput(input, env = {}) {
       index: styleRows.length - 1,
       row: staged.row,
       originalRow: resolverInfo.original,
+      // M502: the exact caller-owned 128-word row instance (resolver-emitted
+      // Uint32Array) so per-node WeakMap state (clip geometry-box keyword)
+      // stays reachable after the kernel staging copy is sliced.
+      sourceRow: rawRow instanceof Uint32Array ? rawRow : null,
     };
   }
   function normalizeRow(rawRow, nodeId, node, pseudo = null) {
@@ -5717,6 +6030,8 @@ export function preparePlanInput(input, env = {}) {
         s2dProviderLayers: providerLayers,
         blend,
         hidden,
+        clipExtras: extras,
+        styleSourceRow: styleInfo.sourceRow,
       };
       nodes.push(rec);
       recordNodeTextShadowMeta(rec);
@@ -6364,6 +6679,8 @@ export function preparePlanInput(input, env = {}) {
       accumulatedOpacity,
       s2dProviderLayers: providerPseudoLayers,
       blend,
+      clipExtras: extras,
+      styleSourceRow: styleInfo.sourceRow,
     };
     nodes.push(rec);
     stats.pseudoNodes += 1;
@@ -6790,6 +7107,45 @@ export function preparePlanInput(input, env = {}) {
   stats.sideTableWords = ust1Words !== null ? ust1Words.length : EMPTY_UST1_WORDS.length;
   stats.pseudoNodes = stats.pseudoNodes || 0;
 
+  // M502 GEOM-1: stage per-node clip reference-box rows (`air_render_set_clip_refbox`,
+  // stride 16 u32). Every clipped element (word 111 > 0, laid-out border box)
+  // gets kind 1 border-box / 2 padding-box / 3 content-box plus the laid-out
+  // border box and border/padding insets (fill-box -> content box, stroke-box
+  // -> border box used values; see CLIP_REFBOX_STYLE_KEYWORD_TO_KIND). Node rows
+  // without a staged clip keep kind 0. Every clipped row therefore uses kind
+  // 1/2/3 so the kernel never falls back to the placeholder stored refBox.
+  const clipRefboxWords = (() => {
+    if (!clipRefboxEnabled) return null;
+    const hasAny = nodes.some((rec) => clipRefboxKindForRecord(rec) !== 0);
+    if (!hasAny) return null;
+    const words = new Uint32Array(nodes.length * CLIP_REFBOX_STRIDE_U32);
+    let stagedRows = 0;
+    for (let i = 0; i < nodes.length; i += 1) {
+      const rec = nodes[i];
+      const plan = clipRefboxPlanForRecord(rec);
+      if (plan === null) continue;
+      const base = i * CLIP_REFBOX_STRIDE_U32;
+      words[base] = plan.kind >>> 0;
+      words[base + 1] = f32Bits(plan.box.x);
+      words[base + 2] = f32Bits(plan.box.y);
+      words[base + 3] = f32Bits(plan.box.w);
+      words[base + 4] = f32Bits(plan.box.h);
+      words[base + 5] = f32Bits(plan.border[0]);
+      words[base + 6] = f32Bits(plan.border[1]);
+      words[base + 7] = f32Bits(plan.border[2]);
+      words[base + 8] = f32Bits(plan.border[3]);
+      words[base + 9] = f32Bits(plan.padding[0]);
+      words[base + 10] = f32Bits(plan.padding[1]);
+      words[base + 11] = f32Bits(plan.padding[2]);
+      words[base + 12] = f32Bits(plan.padding[3]);
+      stagedRows += 1;
+    }
+    if (stagedRows === 0) return null;
+    stats.clipRefboxRows = nodes.length;
+    stats.clipRefboxStaged = stagedRows;
+    return words;
+  })();
+
   return {
     viewport,
     rootFontSize,
@@ -6804,6 +7160,7 @@ export function preparePlanInput(input, env = {}) {
     ust1Words,
     resourceWords,
     blendWords,
+    clipRefboxWords,
     s2d,
     sampledSideTables,
     animationMeta,

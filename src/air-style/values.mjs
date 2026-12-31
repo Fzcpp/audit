@@ -4825,8 +4825,18 @@ function parseClipPosition(tokens) {
  * may not (calc expressions are rejected only when provably negative for every
  * non-negative base, so percentage-bearing expressions stay symbolic).
  *
- * Returns null for `none`, unsupported shapes (`url()`, `path()`, boxes),
- * fewer than three polygon points, negative radii, or malformed input.
+ * Geometry boxes: the CSS `clip-path` `<geometry-box>` keywords (`border-box`,
+ * `padding-box`, `content-box`, `margin-box`, `fill-box`, `stroke-box`,
+ * `view-box`) are accepted as a prefix (`padding-box inset(0)`), a suffix
+ * (`inset(0) padding-box`) or a bare keyword (`padding-box`, equivalent to
+ * `padding-box inset(0)`). When a geometry box was specified the returned
+ * shape carries a non-enumerable `refBox` keyword string (the BoxExtras strict
+ * contract rejects unknown enumerable fields; see `parseBasicClipPath` which
+ * stamps it the same way); plain shapes without a geometry box keep the exact
+ * historical object shape (no `refBox` property at all).
+ *
+ * Returns null for `none`, unsupported shapes (`url()`, `path()`), fewer than
+ * three polygon points, negative radii, or malformed input.
  * Symbolic `calc()` coordinates stay symbolic here (parse-time regex
  * lookahead cannot know the reference box); render consumers resolve them
  * through `resolveClipPath` (M739) against the element box, which applies
@@ -4839,6 +4849,60 @@ export function parseClipPath(text) {
   if (typeof text !== 'string') return null;
   const s = text.trim();
   if (!s) return null;
+  const tokens = splitValueTokens(s);
+  if (tokens.length === 0) return null;
+  if (tokens.length === 1) {
+    const low = tokens[0].toLowerCase();
+    if (CLIP_GEOMETRY_BOX_SET.has(low)) {
+      return withClipRefBox({
+        type: 'inset',
+        top: { type: 'length', value: 0, unit: 'px' },
+        right: { type: 'length', value: 0, unit: 'px' },
+        bottom: { type: 'length', value: 0, unit: 'px' },
+        left: { type: 'length', value: 0, unit: 'px' },
+        round: null,
+      }, low);
+    }
+    return parseClipPathShape(s);
+  }
+  if (tokens.length === 2) {
+    const first = tokens[0].toLowerCase();
+    const second = tokens[1].toLowerCase();
+    if (CLIP_GEOMETRY_BOX_SET.has(first)) {
+      const shape = parseClipPathShape(tokens[1]);
+      return shape === null ? null : withClipRefBox(shape, first);
+    }
+    if (CLIP_GEOMETRY_BOX_SET.has(second)) {
+      const shape = parseClipPathShape(tokens[0]);
+      return shape === null ? null : withClipRefBox(shape, second);
+    }
+  }
+  return parseClipPathShape(s);
+}
+
+const CLIP_GEOMETRY_BOX_KEYWORDS = Object.freeze([
+  'border-box', 'padding-box', 'content-box', 'margin-box',
+  'fill-box', 'stroke-box', 'view-box',
+]);
+
+const CLIP_GEOMETRY_BOX_SET = new Set(CLIP_GEOMETRY_BOX_KEYWORDS);
+
+function withClipRefBox(shape, refBox) {
+  if (!shape || typeof shape !== 'object' || typeof refBox !== 'string') return shape;
+  try {
+    Object.defineProperty(shape, 'refBox', {
+      value: refBox,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  } catch (_clipRefBoxError) {
+    // Frozen shape records keep the plain shape.
+  }
+  return shape;
+}
+
+function parseClipPathShape(s) {
   const fn = splitFunctionToken(s);
   if (!fn) return null;
   const name = fn.name.toLowerCase();
