@@ -50,6 +50,7 @@ import {
   createAir1RuntimeAssembly,
   createFakePlatform,
   createMockGL2,
+  NO_DEFAULT_UNIFIED_CORE,
 } from './helpers.mjs';
 import { createFakeEnv } from '../air-web-boot/helpers.mjs';
 import { clearDefaultLayoutWasmExports } from '../../src/air-layout/rust-layout.mjs';
@@ -223,6 +224,7 @@ test('S5-7d assembly without unified core fails closed typed at construction and
   const platform = createFakePlatform({});
   assert.throws(
     () => createAir1RuntimeAssembly({
+      ...NO_DEFAULT_UNIFIED_CORE,
       platform,
       html: '<div style="width:10px;height:10px"></div>',
       precompiledRules: EMPTY_RULES,

@@ -73,7 +73,7 @@ function charMeasurer(charWidth = 10, lineHeight = 20) {
 }
 
 setDefaultLayoutWasmSource(new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
 ));
 
 const VP = { width: 800, height: 600 };

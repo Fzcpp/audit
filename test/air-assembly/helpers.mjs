@@ -64,8 +64,8 @@ export function createBackdropCapableGL2(baseGl = createMockGL2({})) {
   return gl;
 }
 
-const WASM_URL = new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url);
-const LAYOUT_WASM_URL = new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const LAYOUT_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
 
 export function readFontShaperWasm() {
   return new Uint8Array(fs.readFileSync(WASM_URL));
@@ -709,7 +709,66 @@ import {
   createAir1RuntimeAssembly as createRealAir1RuntimeAssembly,
 } from '../../src/air-assembly/assembly.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
+
+const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+let coreModuleCache = null;
+function defaultUnifiedCoreBinding() {
+  if (coreModuleCache === null) coreModuleCache = new WebAssembly.Module(fs.readFileSync(CORE_V5_WASM_URL));
+  const instance = new WebAssembly.Instance(coreModuleCache, {});
+  return { exports: instance.exports, memory: instance.exports.memory };
+}
+
+const EXPLICIT_LAYOUT_BINDING_KEYS = Object.freeze([
+  'layoutCore', 'core', 'unifiedCore',
+  'layoutExports', 'wasmExports', 'layoutWasmExports', 'exports', 'coreExports',
+  'layoutInstance', 'wasmInstance', 'layoutWasmInstance', 'instance',
+  'layoutWasmBytes', 'layoutWasmModule', 'wasmBytes', 'wasmModule',
+]);
+
+function hasExplicitLayoutBinding(rest) {
+  for (const key of EXPLICIT_LAYOUT_BINDING_KEYS) {
+    if (rest[key] !== undefined && rest[key] !== null) return true;
+  }
+  const layoutOptions = rest.layoutOptions;
+  if (layoutOptions && typeof layoutOptions === 'object') {
+    for (const key of EXPLICIT_LAYOUT_BINDING_KEYS) {
+      if (layoutOptions[key] !== undefined && layoutOptions[key] !== null) return true;
+    }
+  }
+  return false;
+}
+
+// Opt-out sentinel for fail-closed tests: pass `...NO_DEFAULT_UNIFIED_CORE`
+// when the test asserts construction fails without a unified core. The harness
+// strips the flag before forwarding options so the real assembly receives no
+// layout/core binding at all and throws its documented typed error.
+export const NO_DEFAULT_UNIFIED_CORE = Object.freeze({ noDefaultUnifiedCore: true });
+const NO_DEFAULT_UNIFIED_CORE_KEY = 'noDefaultUnifiedCore';
+
+function wantsDefaultUnifiedCore(options) {
+  try {
+    return options[NO_DEFAULT_UNIFIED_CORE_KEY] !== true;
+  } catch (_flagReadError) {
+    return true;
+  }
+}
+
+function stripHarnessFlags(options) {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) return options;
+  if (!Object.prototype.hasOwnProperty.call(options, NO_DEFAULT_UNIFIED_CORE_KEY)) return options;
+  const copy = {};
+  for (const key of Object.keys(options)) {
+    if (key === NO_DEFAULT_UNIFIED_CORE_KEY) continue;
+    try {
+      copy[key] = options[key];
+    } catch (_optionReadError) {
+      return options;
+    }
+  }
+  return copy;
+}
 
 // M273: the legacy 0.5em/1.2em deterministic metric fallback is gone; assembly tests
 // that only pass shaper bytes get a baked FontAsset covering the code points in their
@@ -796,40 +855,44 @@ function shouldInjectDefaultTestFontAsset(options) {
 
 export function createAir1RuntimeAssembly(options = {}) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) return createRealAir1RuntimeAssembly(options);
+  const normalizedOptions = stripHarnessFlags(options);
+  const injectDefaultUnifiedCore = wantsDefaultUnifiedCore(options);
   let precompiledRules;
   let cssTexts;
   let html;
   let doc;
   try {
-    precompiledRules = options.precompiledRules;
-    cssTexts = options.cssTexts;
-    html = options.html;
-    doc = options.doc;
+    precompiledRules = normalizedOptions.precompiledRules;
+    cssTexts = normalizedOptions.cssTexts;
+    html = normalizedOptions.html;
+    doc = normalizedOptions.doc;
   } catch {
-    return createRealAir1RuntimeAssembly(options);
+    return createRealAir1RuntimeAssembly(normalizedOptions);
   }
   if (cssTexts !== undefined && cssTexts !== null) {
     if (!Array.isArray(cssTexts) || !cssTexts.every((entry) => typeof entry === 'string')) {
-      return createRealAir1RuntimeAssembly(options);
+      return createRealAir1RuntimeAssembly(normalizedOptions);
     }
   }
   if (precompiledRules !== undefined) {
     const restPre = {};
-    for (const key of Object.keys(options)) {
+    for (const key of Object.keys(normalizedOptions)) {
       try {
-        restPre[key] = options[key];
+        restPre[key] = normalizedOptions[key];
       } catch {
-        return createRealAir1RuntimeAssembly(options);
+        return createRealAir1RuntimeAssembly(normalizedOptions);
       }
     }
-    if (shouldInjectDefaultTestFontAsset(options)) {
+    if (shouldInjectDefaultTestFontAsset(normalizedOptions)) {
       const defaultAsset = defaultTestFontAssetFor([html, cssTexts, doc]);
       if (defaultAsset) restPre.fontAsset = defaultAsset;
     }
-    // M387 flipped the assembly default to renderPlanMode 'kernel'; this
-    // harness is a JS-oracle harness (mock GL + JS plan internals), so keep the
-    // pre-M387 pure-JS render plan unless a test explicitly opts into kernel.
-    if (restPre.renderPlanMode === undefined || restPre.renderPlanMode === null) restPre.renderPlanMode = 'js';
+    if (injectDefaultUnifiedCore && !hasExplicitLayoutBinding(restPre)) {
+      restPre.unifiedCore = defaultUnifiedCoreBinding();
+    }
+    if (restPre.precompiledRules !== null && !(restPre.precompiledRules instanceof Uint8Array)) {
+      restPre.precompiledRules = encodePrecompiledRules(restPre.precompiledRules);
+    }
     return createRealAir1RuntimeAssembly(restPre);
   }
   const injected = Array.isArray(cssTexts) ? cssTexts : [];
@@ -839,31 +902,25 @@ export function createAir1RuntimeAssembly(options = {}) {
   const texts = [...derived, ...injected];
   const baked = texts.length > 0
     ? bakeCssTextsToPrecompiledTable(texts)
-    : { table: { version: 1, rules: [] }, keyframes: [] };
+    : { bytes: encodePrecompiledRules({ version: 1, rules: [] }), keyframes: [] };
   const rest = {};
-  for (const key of Object.keys(options)) {
+  for (const key of Object.keys(normalizedOptions)) {
     if (key === 'cssTexts' || key === 'precompiledRules') continue;
     try {
-      rest[key] = options[key];
+      rest[key] = normalizedOptions[key];
     } catch {
-      return createRealAir1RuntimeAssembly(options);
+      return createRealAir1RuntimeAssembly(normalizedOptions);
     }
   }
-  if (shouldInjectDefaultTestFontAsset(options)) {
+  if (shouldInjectDefaultTestFontAsset(normalizedOptions)) {
     const defaultAsset = defaultTestFontAssetFor([html, texts, doc]);
     if (defaultAsset) rest.fontAsset = defaultAsset;
   }
-  // M387 flipped the assembly default to renderPlanMode 'kernel'; this
-  // harness is a JS-oracle harness (mock GL + JS plan internals), so keep the
-  // pre-M387 pure-JS render plan unless a test explicitly opts into kernel.
-  if (rest.renderPlanMode === undefined || rest.renderPlanMode === null) rest.renderPlanMode = 'js';
-  const handle = createRealAir1RuntimeAssembly({ ...rest, precompiledRules: baked.table });
-  if (baked.keyframes.length > 0 && handle && handle.styleResolver && typeof handle.styleResolver.setKeyframes === 'function') {
-    try {
-      handle.styleResolver.setKeyframes(baked.keyframes);
-    } catch {
-      // resolver keeps its own keyframes validation
-    }
+  if (injectDefaultUnifiedCore && !hasExplicitLayoutBinding(rest)) {
+    rest.unifiedCore = defaultUnifiedCoreBinding();
   }
-  return handle;
+  if (baked.keyframes.length > 0 && rest.keyframesOf === undefined && rest.getKeyframes === undefined) {
+    rest.keyframesOf = baked.keyframes;
+  }
+  return createRealAir1RuntimeAssembly({ ...rest, precompiledRules: baked.bytes });
 }

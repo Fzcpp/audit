@@ -4,6 +4,9 @@
 // AUDIT_LAYOUT_HOOKS_V1_WASM or out/hooks-v1/audit_layout_kernel.wasm, built
 // with `cargo build --release --offline --locked --target wasm32-unknown-unknown
 // --features hooks-v1`); skips cleanly on a checkout without the artifact.
+// The parity arm compares against the committed unified core
+// (`crates/audit-core/dist-v5/audit_core.wasm`), which does not expose the
+// hooks-v1-only `air_layout_set_layout_extras` export.
 //
 // Covers:
 // - 36 `air_layout_*` exports (34 default + 2 hooks-v1) and 0 imports;
@@ -35,7 +38,7 @@ import {
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
 const OUT_WASM = path.join(AUDIT_DIR, 'out', 'hooks-v1', 'audit_layout_kernel.wasm');
-const DEFAULT_WASM = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
+const DEFAULT_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 
 const HOOKS_EXPORTS = Object.freeze([
   'air_layout_layout_extras_stride_u32',

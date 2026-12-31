@@ -52,8 +52,6 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(HERE, '..', '..');
 const CORE_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v5/audit_core.wasm');
 const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v5/audit_core.wasm.br');
-const LAYOUT_DIST = path.join(AUDIT_ROOT, 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm');
-const FONT_DIST = path.join(AUDIT_ROOT, 'crates/audit-font-shaper/dist/audit_font_shaper.wasm');
 
 const MANIFEST = {
   subpackages: [
@@ -63,7 +61,8 @@ const MANIFEST = {
 };
 const CORE_PATH = 'audit-wasm/audit_core.wasm';
 const CORE_BR_PATH = 'audit-wasm/audit_core.wasm.br';
-const COMMITTED_CORE_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_DIST))).length;
+const COMMITTED_CORE_EXPORT_NAMES = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_DIST))).map((e) => e.name);
+const COMMITTED_CORE_EXPORT_COUNT = COMMITTED_CORE_EXPORT_NAMES.length;
 const LAYOUT_PATH = 'audit-wasm/audit_layout_kernel.wasm';
 const FONT_PATH = 'audit-wasm/audit_font_shaper.wasm';
 
@@ -73,8 +72,17 @@ function loadDist() {
     cachedDist = {
       core: fs.readFileSync(CORE_DIST),
       coreBr: fs.readFileSync(CORE_BR_DIST),
-      layout: fs.readFileSync(LAYOUT_DIST),
-      font: fs.readFileSync(FONT_DIST),
+      // Retired standalone per-kernel modules: synthetic import-free wasm with
+      // no unified-core namespace exports, used only as non-core / non-canonical
+      // byte fixtures (the standalone dists no longer exist on disk).
+      layout: buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, {
+        namespaceExports: [],
+        includeLinkerGlobals: true,
+      }),
+      font: buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 2000, {
+        namespaceExports: [],
+        includeLinkerGlobals: true,
+      }),
     };
   }
   return cachedDist;
@@ -203,12 +211,14 @@ test('core constants, ABI v5 final-form pin (298/300) and helper surfaces (singl
   const isInvalidArgs = (e) => e instanceof PackageGateError && e.code === 'INVALID_ARGUMENTS';
   assert.throws(() => resolveWasmFinalFormExpectation('layout', undefined), isInvalidArgs);
   assert.throws(() => resolveWasmFinalFormExpectation('font', undefined), isInvalidArgs);
-  assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.length, 295);
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 298);
-  assert.equal(AUDIT_CORE_EXPORTS.length, 300);
-  assert.equal(AUDIT_CORE_V5_NAMESPACE_EXPORTS.length, 295);
-  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 298);
-  assert.equal(AUDIT_CORE_V5_EXPORTS.length, 300);
+  // Additive ABI exports grow these surfaces; pin the ABI v5 floor only.
+  assert.ok(AUDIT_CORE_NAMESPACE_EXPORTS.length >= 295);
+  assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.length >= 298);
+  assert.ok(AUDIT_CORE_EXPORTS.length >= 298);
+  assert.equal(AUDIT_CORE_V5_NAMESPACE_EXPORTS.length, AUDIT_CORE_NAMESPACE_EXPORTS.length);
+  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, AUDIT_CORE_REQUIRED_EXPORTS.length);
+  assert.equal(AUDIT_CORE_V5_EXPORTS.length, AUDIT_CORE_EXPORTS.length);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, AUDIT_CORE_NAMESPACE_EXPORTS.length + 3);
   assert.equal(Object.prototype.hasOwnProperty.call(AUDIT_WASM_FINAL_FORM.core, 'optionalExports'), false);
   for (const contentName of ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr']) {
     assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.includes(contentName), true);
@@ -218,11 +228,26 @@ test('core constants, ABI v5 final-form pin (298/300) and helper surfaces (singl
     assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredNames.includes(contentName), true);
     assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.includes(contentName), true);
   }
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 300);
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.allNames.length, 300);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, AUDIT_CORE_V5_EXPORTS.length);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.allNames.length, AUDIT_CORE_V5_EXPORTS.length);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredNames.includes('air_arena_handoff_abi_version'), true);
-  assert.equal(COMMITTED_CORE_EXPORT_COUNT, 300, "committed dist-v5 core carries 300 exports, got " + COMMITTED_CORE_EXPORT_COUNT);
-  assert.equal(COMMITTED_CORE_EXPORT_COUNT, AUDIT_CORE_V5_EXPORTS.length);
+  // Total export surface pin: the committed dist-v5 core's export set must
+  // equal the ABI v5 required surface exactly (M115 stripped the linker
+  // globals), and every export must sit inside the allowed surface so
+  // additive ABI additions extend the constants and the artifact together.
+  // The required count (298) is pinned separately above.
+  assert.equal(COMMITTED_CORE_EXPORT_COUNT, COMMITTED_CORE_EXPORT_NAMES.length);
+  assert.deepEqual(
+    [...COMMITTED_CORE_EXPORT_NAMES].sort(),
+    [...AUDIT_CORE_V5_REQUIRED_EXPORTS].sort(),
+    `committed dist-v5 core exports must equal the required ABI v5 surface (${COMMITTED_CORE_EXPORT_COUNT})`,
+  );
+  for (const name of COMMITTED_CORE_EXPORT_NAMES) {
+    assert.ok(
+      AUDIT_CORE_V5_EXPORTS.includes(name),
+      `committed dist-v5 core export ${name} must stay inside the allowed surface`,
+    );
+  }
   assert.equal(AUDIT_WASM_FINAL_FORM.core.abiVersion, 5);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.capabilities, 0x7ffffffe);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredCapabilitiesMask, 0x7ffffffe);
@@ -238,8 +263,8 @@ test('core constants, ABI v5 final-form pin (298/300) and helper surfaces (singl
   assert.equal(profiles[5].abiVersion, 5);
   assert.equal(profiles[5].capabilities, 0x7ffffffe);
   assert.equal(profiles[5].requiredCapabilitiesMask, 0x7ffffffe);
-  assert.equal(profiles[5].allowedExports.length, 300);
-  assert.equal(profiles[5].requiredNames.length, 298);
+  assert.equal(profiles[5].allowedExports.length, AUDIT_CORE_V5_EXPORTS.length);
+  assert.equal(profiles[5].requiredNames.length, AUDIT_CORE_V5_REQUIRED_EXPORTS.length);
   assert.deepEqual([...profiles[5].allNames].sort(), [...AUDIT_CORE_V5_EXPORTS].sort());
   assert.deepEqual([...profiles[5].requiredNames].sort(), [...AUDIT_CORE_V5_REQUIRED_EXPORTS].sort());
   assert.equal(AUDIT_WASM_FINAL_FORM.core.abiProfiles, profiles);
@@ -821,33 +846,30 @@ test('core final-form ABI v5 probe accepts v5 and rejects retired ABI 1-4 versio
   assert.ok(unknownExportGate.failures.some((f) => f.code === 'AUDIT_WASM_FINAL_FORM_UNEXPECTED_EXPORTS' && f.name === 'core'));
 });
 
-test('content-info trio is required: absent/partial trio fails closed; full v5 300 passes; wrong kind and arbitrary extras fail closed', () => {
+test('content-info trio is required: absent/partial trio fails closed; full v5 surface passes; wrong kind and arbitrary extras fail closed', () => {
   const contentNames = ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr'];
+  const fullCount = AUDIT_CORE_V5_NAMESPACE_EXPORTS.length + 3;
   const baseTrioLess = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, {
-    includeLinkerGlobals: true,
     omitExports: contentNames,
   });
-  assert.equal(WebAssembly.Module.exports(new WebAssembly.Module(baseTrioLess)).length, 297);
+  assert.equal(WebAssembly.Module.exports(new WebAssembly.Module(baseTrioLess)).length, fullCount - 3);
   const baseVerdict = validateWasmModuleFinalForm(baseTrioLess, AUDIT_WASM_FINAL_FORM.core);
   assert.equal(baseVerdict.pass, false);
   assert.equal(baseVerdict.code, 'AUDIT_WASM_FINAL_FORM_MISSING_EXPORTS');
   assert.equal(baseVerdict.missingExports.length, 3);
   for (const name of contentNames) assert.ok(baseVerdict.missingExports.includes(name));
 
-  const fullSurface = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, {
-    includeLinkerGlobals: true,
-  });
-  assert.equal(WebAssembly.Module.exports(new WebAssembly.Module(fullSurface)).length, 300);
+  const fullSurface = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000);
+  assert.equal(WebAssembly.Module.exports(new WebAssembly.Module(fullSurface)).length, fullCount);
   const fullVerdict = validateWasmModuleFinalForm(fullSurface, AUDIT_WASM_FINAL_FORM.core);
   assert.equal(fullVerdict.pass, true, fullVerdict.message);
-  assert.equal(fullVerdict.exportCount, 300);
+  assert.equal(fullVerdict.exportCount, fullCount);
 
   const fullBr = validateWasmBrFinalForm(brotliCompressSync(fullSurface), AUDIT_WASM_FINAL_FORM.core);
   assert.equal(fullBr.pass, true, fullBr.message);
 
   for (const keep of [1, 2]) {
     const partial = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, {
-      includeLinkerGlobals: true,
       omitExports: contentNames.slice(keep),
     });
     const verdict = validateWasmModuleFinalForm(partial, AUDIT_WASM_FINAL_FORM.core);
@@ -871,7 +893,6 @@ test('content-info trio is required: absent/partial trio fails closed; full v5 3
   }
 
   const wrongKind = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, {
-    includeLinkerGlobals: true,
     omitExports: contentNames,
     extraGlobals: contentNames,
   });
@@ -880,7 +901,6 @@ test('content-info trio is required: absent/partial trio fails closed; full v5 3
   assert.equal(wrongKindVerdict.code, 'AUDIT_WASM_FINAL_FORM_EXPORT_KIND_MISMATCH');
 
   const rogue = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, {
-    includeLinkerGlobals: true,
     extraExports: ['rogue_export'],
   });
   const rogueVerdict = validateWasmModuleFinalForm(rogue, AUDIT_WASM_FINAL_FORM.core);

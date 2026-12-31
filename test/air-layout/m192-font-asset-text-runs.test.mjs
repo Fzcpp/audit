@@ -58,7 +58,7 @@ function text(value, styleSpec = {}) {
 }
 
 const WASM_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
 );
 setDefaultLayoutWasmSource(WASM_BYTES);
 const BASE_EXPORTS = new WebAssembly.Instance(new WebAssembly.Module(WASM_BYTES)).exports;

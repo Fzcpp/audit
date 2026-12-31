@@ -43,7 +43,7 @@ const CORE_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM)
 const CORE_BINDING = { exports: CORE_INSTANCE.exports, memory: CORE_INSTANCE.exports.memory };
 
 setDefaultLayoutWasmSource(new Uint8Array(
-  readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url)),
+  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
 ));
 
 const VP = Object.freeze({ width: 400, height: 300, dpr: 1 });

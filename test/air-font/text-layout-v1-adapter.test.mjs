@@ -1,9 +1,8 @@
 // M401 TEXT-1: feature-detect adapter for the layout kernel `text-layout-v1`
-// slice (5 additive air_layout_text_* exports, default-off Cargo feature,
-// standalone-only). The JS oracle path is pinned against the committed parity
-// corpus everywhere; the kernel path runs against a feature-built wasm when
-// one is present (AUDIT_LAYOUT_TEXT_V1_WASM or
-// out/text-layout-v1/audit_layout_kernel.wasm) and skips cleanly otherwise.
+// slice (5 additive air_layout_text_* exports, linked into the unified core
+// dist-v5). The JS oracle path is pinned against the committed parity corpus
+// everywhere; the kernel path runs against the committed unified core (or
+// AUDIT_LAYOUT_TEXT_V1_WASM when overridden).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
@@ -30,16 +29,19 @@ import {
   makeFixtureProvider,
 } from '../air-layout/text-layout-v1-corpus.mjs';
 import { decodeFontAsset } from '../../src/air-font/font-asset.mjs';
+import {
+  CORE_FUNCTION_EXPORT_COUNT_V5,
+  CORE_REQUIRED_EXPORTS_V5,
+} from '../../src/air-kernel-core/core-loader.mjs';
 
 const DEFAULT_DIST_WASM = path.join(
   AUDIT_DIR,
   'crates',
-  'audit-layout-kernel',
-  'dist',
-  'audit_layout_kernel.wasm',
+  'audit-core',
+  'dist-v5',
+  'audit_core.wasm',
 );
-const FEATURE_WASM = process.env.AUDIT_LAYOUT_TEXT_V1_WASM
-  || path.join(AUDIT_DIR, 'out', 'text-layout-v1', 'audit_layout_kernel.wasm');
+const FEATURE_WASM = process.env.AUDIT_LAYOUT_TEXT_V1_WASM || DEFAULT_DIST_WASM;
 
 const TEXT_LAYOUT_EXPORTS = Object.freeze([
   'air_layout_text_abi_version',
@@ -84,8 +86,12 @@ function fakeKernelExports(overrides = {}) {
   };
 }
 
-test('M401 feature detection: committed default dist lacks the 5 air_layout_text_* exports', () => {
-  const { exports: api } = instantiateWasmSync(readFileSync(DEFAULT_DIST_WASM));
+test('M401 feature detection: a binding without the 5 air_layout_text_* exports is detected unavailable and fails closed', () => {
+  const { exports: full } = instantiateWasmSync(readFileSync(DEFAULT_DIST_WASM));
+  const api = {};
+  for (const key of Object.keys(full)) {
+    if (!TEXT_LAYOUT_EXPORTS.includes(key)) api[key] = full[key];
+  }
   assert.equal(hasTextLayoutKernelExports(api), false);
   assert.equal(hasTextLayoutKernelExports(null), false);
   assert.equal(hasTextLayoutKernelExports({}), false);
@@ -102,7 +108,7 @@ test('M401 feature detection: committed default dist lacks the 5 air_layout_text
     (error) => error instanceof TextLayoutKernelError
       && error.code === TEXT_LAYOUT_KERNEL_ERROR.MISSING_EXPORTS
       && error.details.missing.length === TEXT_LAYOUT_EXPORTS.length,
-    'default dist must fail closed when a text-layout kernel is requested',
+    'a binding without text-layout exports must fail closed when a text-layout kernel is requested',
   );
   assert.throws(
     () => createTextLayoutKernel('not-a-binding'),
@@ -259,8 +265,12 @@ test('M401 kernel path parity against the committed corpus (feature-built wasm)'
   assert.equal(detected.abiVersion, TEXT_LAYOUT_KERNEL_ABI.ABI_VERSION);
   assert.deepEqual(detected.missing, []);
   const names = Object.keys(api);
-  assert.equal(names.filter((name) => name.startsWith('air_layout_')).length, 45);
-  assert.equal(names.length, 48);
+  assert.equal(names.filter((name) => name.startsWith('air_layout_')).length, 54);
+  assert.equal(names.length, CORE_REQUIRED_EXPORTS_V5.length);
+  assert.equal(
+    names.filter((name) => name !== 'memory').length,
+    CORE_FUNCTION_EXPORT_COUNT_V5,
+  );
 
   const corpus = readCommittedCorpus();
   const kernel = createTextLayoutKernel(api, { fontAssetBytes: readCommittedFontBytes() });

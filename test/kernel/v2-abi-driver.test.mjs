@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
-const WASM_PATH = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
+const WASM_PATH = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 const FAF1_FIXTURE_PATH = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel', 'tests', 'fixtures', 'font_asset_v1.faf1');
 
 const V2_ABI_VERSION = 2;

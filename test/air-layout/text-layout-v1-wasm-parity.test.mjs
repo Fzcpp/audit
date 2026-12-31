@@ -3,7 +3,10 @@
 // Runs against a feature-built layout kernel wasm (env AUDIT_LAYOUT_TEXT_V1_WASM
 // or out/text-layout-v1/audit_layout_kernel.wasm, built with
 // `cargo build --release --offline --locked --target wasm32-unknown-unknown
-// --features text-layout-v1`); skips cleanly on a checkout without Rust.
+// --features text-layout-v1`); M131 retired the standalone layout dist, so when
+// no feature-built artifact is present the parity matrix runs against the
+// committed unified core (`crates/audit-core/dist-v5/audit_core.wasm`), which
+// links the 5 additive `air_layout_text_*` exports.
 // Every corpus case (grapheme clusters, break opportunities, kinsoku intervals,
 // letter-spacing / word-spacing / tabular-nums advances + metrics) is compared
 // against the same committed JS-oracle JSON the Rust tests embed.
@@ -20,6 +23,7 @@ import {
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const OUT_WASM = path.join(AUDIT_DIR, 'out', 'text-layout-v1', 'audit_layout_kernel.wasm');
+const UNIFIED_CORE_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 
 const TEXT_LAYOUT_EXPORTS = Object.freeze([
   'air_layout_text_abi_version',
@@ -153,23 +157,35 @@ function approxEqual(actual, expected, eps, label) {
 }
 
 async function loadFeatureApi() {
-  const wasmPath = process.env.AUDIT_LAYOUT_TEXT_V1_WASM || OUT_WASM;
+  const requested = process.env.AUDIT_LAYOUT_TEXT_V1_WASM || OUT_WASM;
+  const unifiedCore = !existsSync(requested);
+  const wasmPath = unifiedCore ? UNIFIED_CORE_WASM : requested;
   if (!existsSync(wasmPath)) return null;
-  const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath), {});
-  return instance.exports;
+  const bytes = readFileSync(wasmPath);
+  const module = new WebAssembly.Module(bytes);
+  assert.equal(WebAssembly.Module.imports(module).length, 0, 'text-layout-v1 wasm must have 0 imports');
+  const instance = await WebAssembly.instantiate(module, {});
+  return { api: instance.exports, wasmPath, unifiedCore };
 }
 
-test('M389 text-layout-v1 wasm surface (optional artifact) exposes the 5 additive exports', async (t) => {
-  const api = await loadFeatureApi();
-  if (!api) {
+test('M389 text-layout-v1 wasm surface exposes the 5 additive exports', async (t) => {
+  const loaded = await loadFeatureApi();
+  if (!loaded) {
     t.skip('text-layout-v1 wasm artifact not built; run cargo build --release --target wasm32-unknown-unknown --features text-layout-v1');
     return;
   }
+  const { api, unifiedCore } = loaded;
   const names = Object.keys(api);
   const airLayout = names.filter((name) => name.startsWith('air_layout_'));
-  assert.equal(airLayout.length, 45, '45 air_layout_* = 40 abi-v2 + 5 text-layout-v1');
-  assert.equal(names.length, 48, '45 functions + memory + __data_end + __heap_base');
-  assert.equal(WebAssembly.Module.imports(new WebAssembly.Module(readFileSync(process.env.AUDIT_LAYOUT_TEXT_V1_WASM || OUT_WASM))).length, 0);
+  if (unifiedCore) {
+    // The unified core links text-layout-v1 alongside the rest of the layout
+    // and kernel namespaces (54 air_layout_* / 298 exports, 0 linker globals).
+    assert.ok(airLayout.length >= 54, 'unified core links 54 air_layout_* exports');
+    assert.ok(names.length >= 298, 'unified core exports at least 298 names');
+  } else {
+    assert.equal(airLayout.length, 45, '45 air_layout_* = 40 abi-v2 + 5 text-layout-v1');
+    assert.equal(names.length, 48, '45 functions + memory + __data_end + __heap_base');
+  }
   for (const name of TEXT_LAYOUT_EXPORTS) {
     assert.equal(typeof api[name], 'function', `${name} exported`);
   }
@@ -177,11 +193,12 @@ test('M389 text-layout-v1 wasm surface (optional artifact) exposes the 5 additiv
 });
 
 test('M389 text-layout-v1 wasm parity vs JS oracle corpus', async (t) => {
-  const api = await loadFeatureApi();
-  if (!api) {
+  const loaded = await loadFeatureApi();
+  if (!loaded) {
     t.skip('text-layout-v1 wasm artifact not built; run cargo build --release --target wasm32-unknown-unknown --features text-layout-v1');
     return;
   }
+  const { api } = loaded;
   const corpus = readCommittedCorpus();
   const fontBytes = readCommittedFontBytes();
   const arena = new Arena(api);

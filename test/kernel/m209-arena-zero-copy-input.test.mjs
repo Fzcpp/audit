@@ -15,9 +15,9 @@ const WASM_PATH = path.join(
   '..',
   '..',
   'crates',
-  'audit-layout-kernel',
-  'dist',
-  'audit_layout_kernel.wasm',
+  'audit-core',
+  'dist-v5',
+  'audit_core.wasm',
 );
 const FAF1_PATH = path.join(
   TEST_DIR,

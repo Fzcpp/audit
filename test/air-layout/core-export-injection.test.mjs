@@ -9,7 +9,7 @@ import { createLayoutEngine, createWasmLayoutAdapter } from '../../src/air-layou
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 
 const WASM_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
 );
 
 function len(spec) {
@@ -61,7 +61,8 @@ function freshExports() {
 function funcsOnly(exportsObj) {
   const out = {};
   for (const key of Object.keys(exportsObj)) {
-    if (key !== 'memory') out[key] = exportsObj[key];
+    if (key === 'memory' || key === 'air_core_abi_version' || key === 'air_core_capabilities') continue;
+    out[key] = exportsObj[key];
   }
   return out;
 }
