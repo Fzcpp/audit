@@ -8167,8 +8167,8 @@ function decodeBgConicRecords(words, headerCount) {
     if (bgConicNumber(fromAngleRaw) === null || bgConicNumber(angleDegRaw) === null) {
       fail(i, 'angle', fromAngleRaw, 'angle fields must be finite');
     }
-    if (angleDegRaw < 0 || angleDegRaw >= 360) {
-      fail(i, 'angleDeg', angleDegRaw, 'angleDeg must be in [0, 360)');
+    if (angleDegRaw < 0 || angleDegRaw > 360) {
+      fail(i, 'angleDeg', angleDegRaw, 'angleDeg must be in [0, 360]');
     }
     const fromAngleNull = (flags & BG_CONIC_FLAG.FROM_ANGLE_NULL) !== 0;
     if (fromAngleNull && (fromAngleRaw !== 0 || angleDegRaw !== 0)) {
@@ -8206,8 +8206,8 @@ function decodeBgConicRecords(words, headerCount) {
       ];
       const stopFlags = words[sb + BG_CONIC_STOP_OFF.FLAGS];
       const unresolved = (stopFlags & BG_CONIC_STOP_FLAG.OFFSET_UNRESOLVED) !== 0;
-      if (bgConicNumber(offset) === null || offset < 0 || offset > 1) {
-        fail(i, 'stopOffset', offset, `stop ${s} offset outside [0, 1]`);
+      if (bgConicNumber(offset) === null) {
+        fail(i, 'stopOffset', offset, `stop ${s} offset must be finite`);
       }
       if (!color.every((c) => typeof c === 'number' && Number.isFinite(c) && c >= 0 && c <= 1)) {
         fail(i, 'stopColor', color.join(','), `stop ${s} color channel outside [0, 1]`);
@@ -8222,7 +8222,7 @@ function decodeBgConicRecords(words, headerCount) {
       paintStops[s] = { offset, pos: offset, color };
     }
     const fromAngleDeg = fromAngleNull ? null : fromAngleRaw;
-    const angleDeg = bgConicNumber(angleDegRaw);
+    const angleDeg = bgConicNumber(angleDegRaw % 360);
     const repeating = (flags & BG_CONIC_FLAG.REPEATING) !== 0;
     const center = { x: cx.token, y: cy.token };
     const procedural = {

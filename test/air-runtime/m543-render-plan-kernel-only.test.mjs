@@ -20,6 +20,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import {
   FILTER_MATRIX_STRIDE_FLOATS,
   FILTER_STEP_MATRIX_STRIDE_FLOATS,
@@ -476,7 +477,7 @@ test('M543 abi-v12 conic table decodes onto kind-10 items and backgroundLayers m
       assert.equal(p.kind, 'conic');
       assert.equal(p.repeating, Boolean(w[4] & 1));
       assert.equal(p.fromAngleDeg, (w[4] & 2) !== 0 ? null : w[5]);
-      assert.ok(Math.abs(p.angleDeg - w[6]) < 1e-6, `angleDeg ${p.angleDeg} matches header word 6 (${w[6]})`);
+      assert.ok(Math.abs(p.angleDeg - (w[6] % 360)) < 1e-6, `angleDeg ${p.angleDeg} matches header word 6 (${w[6]}) mod 360`);
       assert.equal(p.center.x.length.unit, w[7] === 2 ? '%' : 'px');
       assert.equal(p.center.x.length.value, w[8]);
       assert.equal(p.center.y.length.unit, w[11] === 2 ? '%' : 'px');
@@ -598,6 +599,183 @@ test('M543 malformed conic stride, OOB pointer and malformed conic rows fail clo
   assert.ok(itemWith123, 'mutated kernel fromAngleDeg (123.5) reached plan item.procedural');
   assert.equal(itemWith123.procedural.center.x.length.value, 33);
   assert.equal(itemWith123.procedural.center.y.length.value, 44);
+});
+
+function buildCssConicPlan(cssText, mutateConic) {
+  const core = instantiate();
+  let rawHeaders = [];
+  const wrapped = {
+    memory: core.memory,
+    exports: {
+      ...core.exports,
+      air_render_bg_conic_ptr(handle) {
+        const ptr = core.exports.air_render_bg_conic_ptr(handle) >>> 0;
+        const count = core.exports.air_render_bg_conic_count(handle) >>> 0;
+        if (ptr !== 0 && count > 0 && mutateConic) {
+          const span = new Float32Array(core.memory.buffer, ptr, count * 64);
+          mutateConic(span, ptr, count);
+        }
+        if (ptr !== 0 && count > 0) rawHeaders = readKernelConicHeaders(core.memory, count, ptr);
+        return ptr;
+      },
+    },
+  };
+  const root = el(1, 'div', 'root');
+  const card = el(2, 'div', 'card', root);
+  root.childNodes.push(card);
+  const boxes = new Map([
+    [root, { x: 0, y: 0, width: VP.width, height: VP.height }],
+    [card, { x: 10, y: 20, width: 100, height: 60 }],
+  ]);
+  const resolver = new StyleResolver();
+  resolver.setRules([{ selector: '.card', declarations: { 'background-image': cssText } }]);
+  const res = resolver.resolveTree(root, { viewport: VP });
+  const adapter = createRenderPlanCoreAdapter(wrapped);
+  try {
+    const result = adapter.buildPlan({
+      root,
+      viewport: VP,
+      styleOf: (node) => res.styles.get(node) || null,
+      layoutOf: (node) => boxes.get(node) || null,
+      styleRecordV2Of: (node, pseudoName) => resolver.getStyleRecordV2(node, pseudoName === undefined ? null : pseudoName),
+      styleRecordV2SideTables: res.sideTablesV2,
+      boxExtrasOf: (node) => resolver.getBoxExtras(node),
+    });
+    return { result, rawHeaders, card, core };
+  } finally {
+    adapter.dispose();
+  }
+}
+
+test('M543 valid CSS conic stops outside [0, 1] and f32-rounded angleDeg 360 decode via dist-v5 buildPlan', () => {
+  const cases = [
+    {
+      label: 'conic-gradient(red 0%, blue 150%)',
+      css: 'conic-gradient(red 0%, blue 150%)',
+      check(header, procedural) {
+        assert.equal(header.stops[1].offset, 1.5, 'kernel stop 1 offset is 1.5');
+        assert.deepEqual(procedural.stops.map((s) => s.offset), [0, 1.5]);
+        assert.ok(procedural.stops.some((s) => s.offset > 1), 'decoded offsets include value > 1');
+        assert.equal(procedural.angleDeg, 0);
+        assert.equal(procedural.fromAngleDeg, null);
+      },
+    },
+    {
+      label: 'conic-gradient(red -20%, blue 80%)',
+      css: 'conic-gradient(red -20%, blue 80%)',
+      check(header, procedural) {
+        assert.ok(Math.abs(header.stops[0].offset - (-0.2)) < 1e-6, 'kernel stop 0 offset is f32(-0.2)');
+        assert.ok(Math.abs(procedural.stops[0].offset - (-0.2)) < 1e-6, 'decoded stop 0 offset is approx -0.2');
+        assert.equal(procedural.stops[0].offset, header.stops[0].offset);
+        assert.equal(procedural.stops[1].offset, header.stops[1].offset);
+        assert.ok(procedural.stops.some((s) => s.offset < 0), 'decoded offsets include value < 0');
+        assert.equal(procedural.angleDeg, 0);
+        assert.equal(procedural.fromAngleDeg, null);
+      },
+    },
+    {
+      label: 'conic-gradient(red 0deg, blue 400deg)',
+      css: 'conic-gradient(red 0deg, blue 400deg)',
+      check(header, procedural) {
+        assert.ok(Math.abs(header.stops[1].offset - 400 / 360) < 1e-6, 'kernel stop 1 offset is 400deg / 360');
+        assert.equal(procedural.stops[0].offset, 0);
+        assert.equal(procedural.stops[1].offset, header.stops[1].offset);
+        assert.ok(procedural.stops.some((s) => s.offset > 1), 'decoded angle-position offsets include value > 1');
+        assert.equal(procedural.angleDeg, 0);
+      },
+    },
+    {
+      label: 'conic-gradient(from -0.000001deg, red, blue)',
+      css: 'conic-gradient(from -0.000001deg, red, blue)',
+      expectedFrom: -0.000001,
+      check(header, procedural) {
+        assert.equal(header.words[6], 360, 'kernel word 6 rounded up to 360.0f32');
+        assert.equal(procedural.angleDeg, 0, 'procedural.angleDeg normalizes 360 to 0');
+      },
+    },
+    {
+      label: 'conic-gradient(from -0.00001deg, red, blue)',
+      css: 'conic-gradient(from -0.00001deg, red, blue)',
+      expectedFrom: -0.00001,
+      check(header, procedural) {
+        assert.equal(header.words[6], 360, 'kernel word 6 rounded up to 360.0f32');
+        assert.equal(procedural.angleDeg, 0, 'procedural.angleDeg normalizes 360 to 0');
+      },
+    },
+  ];
+
+  for (const entry of cases) {
+    const { result, rawHeaders, card } = buildCssConicPlan(entry.css);
+    assert.equal(rawHeaders.length, 1, `${entry.label}: one kernel conic header row`);
+    const conicItems = result.items.filter((item) => item.kind === 10 && item.nodeId === card.nodeId);
+    assert.ok(conicItems.length > 0, `${entry.label}: emits kind-10 conic item(s)`);
+    const header = rawHeaders[0];
+    const w = header.words;
+    for (const item of conicItems) {
+      const p = item.procedural;
+      assert.ok(p && p.kind === 'conic', `${entry.label}: item carries conic procedural params`);
+      assert.ok(Number.isFinite(p.angleDeg) && p.angleDeg >= 0 && p.angleDeg < 360, `${entry.label}: angleDeg ${p.angleDeg} finite in [0, 360)`);
+      assert.equal(p.fromAngleDeg, (w[4] & 2) !== 0 ? null : w[5]);
+      if (p.fromAngleDeg !== null) {
+        assert.ok(Number.isFinite(p.fromAngleDeg), `${entry.label}: fromAngleDeg finite`);
+      }
+      assert.equal(p.stops.length, header.stops.length);
+      for (let s = 0; s < p.stops.length; s += 1) {
+        const expectedOffset = (header.stops[s].flags & 1) !== 0 ? null : header.stops[s].offset;
+        assert.equal(p.stops[s].offset, expectedOffset, `${entry.label}: stop ${s} offset from kernel row`);
+        assert.ok(expectedOffset === null || Number.isFinite(p.stops[s].offset), `${entry.label}: stop ${s} offset finite`);
+      }
+      const mirror = result.plan.backgroundLayers.find((m) => m.nodeId === card.nodeId);
+      assert.ok(mirror && mirror.layers.some((layer) => layer.procedural === p), `${entry.label}: mirror layer shares kernel procedural object`);
+      entry.check(header, p);
+    }
+    const first = conicItems[0];
+    assert.equal(first.gradient.fromAngleDeg, first.extra[0], `${entry.label}: gradient.fromAngleDeg aliases packed extra[0]`);
+    assert.equal(first.gradient.angleDeg, first.extra[0]);
+    if (entry.expectedFrom !== undefined) {
+      assert.ok(Math.abs(first.procedural.fromAngleDeg - entry.expectedFrom) < 1e-9, `${entry.label}: raw fromAngleDeg preserved`);
+      assert.equal(first.gradient.fromAngleDeg, first.procedural.fromAngleDeg, `${entry.label}: gradient.fromAngleDeg keeps raw authored angle`);
+    }
+  }
+});
+
+test('M543 conic decoder still fails closed on NaN/Infinity offsets and out-of-range angles', () => {
+  const badMutations = [
+    ['NaN stop offset', (span) => { span[CONIC_HEADER_STRIDE_FLOATS] = NaN; }],
+    ['+Infinity stop offset', (span) => { span[CONIC_HEADER_STRIDE_FLOATS + CONIC_STOP_STRIDE_FLOATS] = Infinity; }],
+    ['-Infinity stop offset', (span) => { span[CONIC_HEADER_STRIDE_FLOATS] = -Infinity; }],
+    ['negative angleDeg', (span) => { span[6] = -0.5; }],
+    ['angleDeg > 360', (span) => { span[6] = 361; }],
+    ['NaN angleDeg', (span) => { span[6] = NaN; }],
+    ['FROM_ANGLE_NULL with angleDeg 360', (span) => { span[4] |= 2; span[5] = 0; span[6] = 360; }],
+  ];
+  for (const [label, mutate] of badMutations) {
+    expectCoreError(
+      () => buildCssConicPlan('conic-gradient(from 45deg, red 10%, blue 60%)', mutate),
+      RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+      (err) => {
+        assert.equal(err.label, 'bgConic', `${label}: err.label is bgConic`);
+        return true;
+      },
+    );
+  }
+
+  // Boundary wrap word 360 with explicit `from` is accepted and normalizes
+  // angleDeg to 0 while preserving raw fromAngleDeg for paint slots.
+  const wrap360 = buildCssConicPlan('conic-gradient(from 0deg, red 10%, blue 60%)', (span) => { span[6] = 360; });
+  const wrapItem = wrap360.result.items.find((item) => item.kind === 10 && item.procedural);
+  assert.ok(wrapItem, 'angleDegRaw 360 with explicit from builds cleanly');
+  assert.equal(wrapItem.procedural.angleDeg, 0);
+  assert.equal(wrapItem.procedural.fromAngleDeg, 0);
+
+  // Arbitrary finite stop offsets are accepted without re-fixing in JS.
+  const wideOffsets = buildCssConicPlan('conic-gradient(red 0%, blue 50%)', (span) => {
+    span[CONIC_HEADER_STRIDE_FLOATS] = -12.5;
+    span[CONIC_HEADER_STRIDE_FLOATS + CONIC_STOP_STRIDE_FLOATS] = 42.25;
+  });
+  const wideItem = wideOffsets.result.items.find((item) => item.kind === 10 && item.procedural);
+  assert.ok(wideItem);
+  assert.deepEqual(wideItem.procedural.stops.map((s) => s.offset), [-12.5, 42.25]);
 });
 
 test('M543 text-shadow audit: f64 alpha recompute is kept for pixel parity over f32 kernel alpha words', () => {
