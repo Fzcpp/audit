@@ -85,10 +85,55 @@ import {
   PRECOMPILED_RULES_VERSION,
   encodePrecompiledRules,
 } from './precompiled-rules.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(MODULE_DIR, '../..');
 const REPO_ROOT = path.resolve(AUDIT_ROOT, '..');
+const VALUE_CORE_WASM_PATH = path.join(
+  AUDIT_ROOT,
+  'crates',
+  'audit-core',
+  'dist',
+  'audit_core.wasm',
+);
+let offlineValueCoreAdapter = null;
+
+function getOfflineBakerValueCoreAdapter() {
+  if (offlineValueCoreAdapter === null) {
+    const bytes = fs.readFileSync(VALUE_CORE_WASM_PATH);
+    const instance = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes)), {});
+    offlineValueCoreAdapter = createValueCoreAdapter({
+      exports: instance.exports,
+      memory: instance.exports.memory,
+    });
+  }
+  return offlineValueCoreAdapter;
+}
+
+/**
+ * Run a synchronous callback with a value core adapter bound when the caller
+ * has not bound a global provider. The canonical unified core
+ * `crates/audit-core/dist/audit_core.wasm` is instantiated lazily once; the
+ * prior provider state (`null` when unbound) is restored in `finally`, so
+ * offline tooling never leaks global provider state. A caller-bound provider
+ * is always respected and never overridden.
+ */
+export function withOfflineValueCore(fn) {
+  const prev = getValueCoreAdapterProvider();
+  if (prev !== null && prev !== undefined) return fn();
+  setValueCoreAdapterProvider(getOfflineBakerValueCoreAdapter());
+  try {
+    return fn();
+  } finally {
+    setValueCoreAdapterProvider(prev ?? null);
+  }
+}
+
 const ENTRY_HTML_CANDIDATES = Object.freeze(['game.html', 'index.html']);
 const NON_LOCAL_HREF_RE = /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i;
 const RAW_TEXT_TAGS = new Set([
@@ -282,10 +327,10 @@ function bakeCssTextsInternal(cssTexts) {
     const text = cssTexts[sourceIndex];
     if (typeof text !== 'string' || !text.trim()) continue;
     sourceCount += 1;
-    const parsed = parseCssTextToRules(text, {
+    const parsed = withOfflineValueCore(() => parseCssTextToRules(text, {
       startOrder: order,
       startImportOrder: importOrder,
-    });
+    }));
     order = parsed.nextOrder;
     importOrder = parsed.nextImportOrder;
     for (const message of parsed.parseErrors) {
