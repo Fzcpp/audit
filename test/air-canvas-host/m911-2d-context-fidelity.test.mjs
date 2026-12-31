@@ -1,5 +1,30 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const DIST_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const distV5Instance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(DIST_V5_URL)))),
+  {},
+);
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: distV5Instance.exports,
+  memory: distV5Instance.exports.memory,
+});
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+
+before(() => {
+  setValueCoreAdapterProvider(valueCoreAdapter);
+});
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 import { createCanvasBackend } from '../../src/air-canvas-host/index.mjs';
 import { createVirtualCanvasElement } from './helpers.mjs';
 
