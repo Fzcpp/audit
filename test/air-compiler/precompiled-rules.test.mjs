@@ -309,9 +309,13 @@ test('m1452 decoded rules resolve through the style kernel with zero selector st
   const rule = decoded.rules[0];
   assert.equal(typeof rule.selector, 'object');
   assert.equal(typeof rule.selectorKey, 'string');
-  // AST-only: drop every metadata string field and poison the AST `text` with
-  // a selector the runtime parser rejects. The kernel resolves the APR1 AST
-  // directly; the poisoned text must never be re-tokenized.
+  // AST-only: drop every metadata string field, poison the AST `text` with
+  // a selector the runtime parser rejects, and install throwing getters for
+  // any string selector property the resolve path must never read. The APR1
+  // encoder probes the optional `selectorKey` metadata once per encode (two
+  // encodes below); any read beyond those encoder probes throws, and the
+  // final read-count assertion pins that the resolution path read zero.
+  let selectorKeyReads = 0;
   const astOnly = {
     selector: { ...rule.selector, text: ':lang(en)' },
     declarations: rule.declarations,
@@ -319,6 +323,18 @@ test('m1452 decoded rules resolve through the style kernel with zero selector st
     specificity: rule.specificity,
     order: rule.order,
   };
+  Object.defineProperty(astOnly, 'selectorKey', {
+    get() {
+      selectorKeyReads += 1;
+      if (selectorKeyReads > 2) throw new Error('selector string field read');
+      return undefined;
+    },
+    enumerable: false,
+  });
+  Object.defineProperty(astOnly, 'selectorText', {
+    get() { throw new Error('selector string field read'); },
+    enumerable: false,
+  });
   const resolver = createKernelTestHarness(encodePrecompiledRules({ version: 1, rules: [astOnly] }));
   try {
     const match = {
@@ -351,4 +367,5 @@ test('m1452 decoded rules resolve through the style kernel with zero selector st
   } finally {
     resolver.dispose();
   }
+  assert.equal(selectorKeyReads, 2, 'only the two APR1 encoder probes may read selectorKey');
 });

@@ -153,7 +153,9 @@ function isFailClosedNode(node, failClosed) {
 function expectedFromJs(rulesBytes, failClosed = new Set()) {
   // Kernel-facade oracle: an independent style-kernel session (the test
   // harness) resolves the same corpus so the bridge's own session is compared
-  // against a second kernel resolution, never a JS cascade.
+  // against a second kernel resolution, never a JS cascade. This cross-check is
+  // harness wiring consistency; the independent literal expectations below are
+  // the spec oracle.
   const harness = createKernelTestHarness({ precompiledRules: rulesBytes });
   try {
     const { root } = buildCorpus();

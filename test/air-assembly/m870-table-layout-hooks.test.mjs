@@ -218,14 +218,9 @@ test('M870 hook reads colSpan/rowSpan IDL reflections from real td/th nodes', ()
   const doc = buildDocumentFromHtml(
     '<table><tr><td colspan="3" rowspan="2">a</td><td>b</td></tr></table>',
   );
-  // Host DOM table spans are not part of the style kernel view; the assembly
-  // hook contract reads them from an explicit resolver getTableSpan accessor.
-  const resolver = {
-    getTableSpan: (node) => (node && node.tagName === 'TD'
-      ? { colSpan: node.colSpan, rowSpan: node.rowSpan }
-      : undefined),
-  };
-  const hooks = createResolverLayoutHooks(resolver, { viewport: VP });
+  // No resolver accessor: the production tableSpanFor hook reads the real
+  // vnode td/th colSpan/rowSpan IDL reflections directly.
+  const hooks = createResolverLayoutHooks({ _lookupSideEntry: () => null }, { viewport: VP });
   assert.equal(typeof hooks.getTableSpan, 'function');
   const [first, second] = collectByTag(doc.documentElement, 'TD');
   assert.deepEqual(hooks.getTableSpan(first, VP), { colSpan: 3, rowSpan: 2 });
