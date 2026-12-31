@@ -13,9 +13,13 @@
  *      to the adapter/kernel (em/rem/vw/vh/% lengths);
  *   3. invalid CSS -> null / empty+none -> identity, identity short-circuits
  *      without a kernel call;
- *   4. lazy adapter resolution and call counts (bound > 0, transform-free 0);
+ *   4. lazy endpoint resolution and call counts: transform-free sampling still
+ *      resolves the provider for the kernel-only animation shorthand parse, but
+ *      never calls the transform kernel endpoint (0 calls); transform sampling
+ *      calls it (> 0);
  *   5. kernel/provider failure propagation: ValueCoreAdapterError is never
- *      swallowed into a null transform; unbound fails closed.
+ *      swallowed into a null transform; unbound fails closed at the shorthand
+ *      parse, endpoint faults propagate from the transform kernel.
  */
 
 import test from 'node:test';
@@ -59,13 +63,31 @@ function withProvider(provider, fn) {
   }
 }
 
+// Plain wrapper object (a raw Proxy over the wasm exports table is rejected by
+// JS Proxy invariants: wasm export properties are non-configurable data props).
+// `air_style_value_error_code` mirrors the status of the most recent parse
+// export, so faulting one endpoint never poisons the animation shorthand parse
+// that runs on the same bound adapter.
 function wrapExports(overrides = {}) {
+  let lastErrorCode = 0;
   const out = { memory: realMemory };
   for (const key of Object.keys(realExports)) {
-    if (key === 'memory') continue;
-    out[key] = (...args) => realExports[key](...args);
+    if (key === 'memory' || key === 'air_style_value_error_code') continue;
+    out[key] = (...args) => {
+      const status = realExports[key](...args);
+      if (key.startsWith('air_style_value_parse_')) lastErrorCode = status >>> 0;
+      return status;
+    };
   }
-  for (const [key, value] of Object.entries(overrides)) out[key] = value;
+  for (const [key, value] of Object.entries(overrides)) {
+    if (key === 'air_style_value_error_code') continue;
+    out[key] = (...args) => {
+      const status = value(...args);
+      if (key.startsWith('air_style_value_parse_')) lastErrorCode = status >>> 0;
+      return status;
+    };
+  }
+  out.air_style_value_error_code = () => lastErrorCode;
   return out;
 }
 
@@ -308,20 +330,24 @@ test('M528 fail-closed: kernel status 11 / export throw / provider failure propa
   const frames = transformFrames('translate(10px)', 'translate(20px)');
   const run = () => sampleTransform(frames, { timeMs: 500 });
 
-  // Stub binding returning status 11 (OUT_OF_BOUNDS).
+  // Stub binding returning status 11 (OUT_OF_BOUNDS) from the transform endpoint;
+  // wrapExports mirrors the status into air_style_value_error_code per parse, so
+  // the animation shorthand parse on the same binding still succeeds.
   const oobExports = wrapExports({
     air_style_value_parse_transform: () => 11,
-    air_style_value_error_code: () => 11,
   });
   const oobAdapter = createValueCoreAdapter({ exports: oobExports, memory: realMemory });
-  assertTypedError(() => withProvider(oobAdapter, run), VALUE_CORE_ADAPTER_ERROR.OOB);
+  const caughtOob = assertTypedError(() => withProvider(oobAdapter, run), VALUE_CORE_ADAPTER_ERROR.OOB);
+  assert.equal(caughtOob.status, 11, 'OOB status');
+  assert.equal(caughtOob.details.operation, 'parseTransform', 'OOB operation names the transform endpoint');
 
   // Kernel export throwing.
   const throwingExports = wrapExports({
     air_style_value_parse_transform: () => { throw new Error('kernel exploded'); },
   });
   const throwingAdapter = createValueCoreAdapter({ exports: throwingExports, memory: realMemory });
-  assertTypedError(() => withProvider(throwingAdapter, run), VALUE_CORE_ADAPTER_ERROR.KERNEL_FAILURE);
+  const caughtThrow = assertTypedError(() => withProvider(throwingAdapter, run), VALUE_CORE_ADAPTER_ERROR.KERNEL_FAILURE);
+  assert.equal(caughtThrow.details.operation, 'parseTransform', 'throwing transform operation');
 
   // Provider function throwing a plain Error -> wrapped typed error.
   assertTypedError(
@@ -335,25 +361,34 @@ test('M528 fail-closed: kernel status 11 / export throw / provider failure propa
   assert.equal(caught, typed, 'typed provider error propagates by identity');
 
   // Invalid binding object -> MISSING_EXPORTS (fail closed, no oracle fallback).
-  assertTypedError(
+  // The binding is rejected while resolving the adapter (before any parse), so
+  // the error carries the missing export list rather than a parse operation.
+  const caughtInvalid = assertTypedError(
     () => withProvider({ exports: { memory: realMemory }, memory: realMemory }, run),
     VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
   );
+  assert.ok(
+    Array.isArray(caughtInvalid.details.missing) && caughtInvalid.details.missing.length > 0,
+    'invalid binding reports the missing required exports',
+  );
 
-  // Unbound (null provider) -> MISSING_EXPORTS, never a JS transform fallback.
-  assertTypedError(() => withProvider(null, run), VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS);
-  assertTypedError(
+  // Unbound (null provider) -> MISSING_EXPORTS at the shorthand parse, never a JS transform fallback.
+  const caughtUnbound = assertTypedError(() => withProvider(null, run), VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS);
+  assert.equal(caughtUnbound.details.operation, 'parseAnimationShorthand', 'unbound operation');
+  assert.equal(caughtUnbound.reason, 'value-core-adapter-unbound', 'unbound reason');
+  const caughtNullProvider = assertTypedError(
     () => withProvider(() => null, run),
     VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
   );
+  assert.equal(caughtNullProvider.reason, 'value-core-adapter-unbound', 'null-resolving provider reason');
 
   // Status 4 (limit) from a stub binding.
   const limitExports = wrapExports({
     air_style_value_parse_transform: () => 4,
-    air_style_value_error_code: () => 4,
   });
   const limitAdapter = createValueCoreAdapter({ exports: limitExports, memory: realMemory });
-  assertTypedError(() => withProvider(limitAdapter, run), VALUE_CORE_ADAPTER_ERROR.LIMIT_EXCEEDED);
+  const caughtLimit = assertTypedError(() => withProvider(limitAdapter, run), VALUE_CORE_ADAPTER_ERROR.LIMIT_EXCEEDED);
+  assert.equal(caughtLimit.details.operation, 'parseTransform', 'limit operation names the transform endpoint');
 
   // Sanity: the same public call succeeds once the failing provider is restored.
   const ok = withProvider(realAdapter(), run);
@@ -361,10 +396,10 @@ test('M528 fail-closed: kernel status 11 / export throw / provider failure propa
 });
 
 // ---------------------------------------------------------------------------
-// 5. Lazy resolution: only transform parsing resolves the provider
+// 5. Lazy endpoint resolution: transform-free sampling skips the transform kernel
 // ---------------------------------------------------------------------------
 
-test('M528 lazy resolution: transform-free sampling never resolves provider; unbound transform fails closed', () => {
+test('M528 lazy resolution: transform-free sampling never calls the transform kernel; transform sampling does; unbound fails closed', () => {
   let providerCalls = 0;
   let kernelCalls = 0;
   const counting = wrapExports({
@@ -386,10 +421,14 @@ test('M528 lazy resolution: transform-free sampling never resolves provider; unb
     },
     () => sampleAnimatedStyle({ style: { animation: 'k 1s linear' }, keyframesOf: opacityFrames, timeMs: 500 }),
   );
-  assert.equal(providerCalls, 0, 'opacity-only sampling must not resolve the value core provider');
+  // The shorthand parse itself legitimately resolves the provider, but a
+  // transform-free animation must never call the transform kernel endpoint.
+  assert.ok(providerCalls > 0, 'opacity-only sampling resolves the provider for the shorthand parse');
   assert.equal(kernelCalls, 0, 'opacity-only sampling must not call the transform kernel');
   assert.equal(opacityOut.opacity, 0.5);
 
+  providerCalls = 0;
+  kernelCalls = 0;
   const transformOut = withProvider(
     () => {
       providerCalls += 1;

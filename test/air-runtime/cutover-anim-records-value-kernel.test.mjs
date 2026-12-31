@@ -30,36 +30,50 @@ test.afterEach(() => {
   setValueCoreAdapterProvider(INITIAL_PROVIDER);
 });
 
+// Plain wrapper object (a raw Proxy over the wasm exports table is rejected by
+// JS Proxy invariants: wasm export properties are non-configurable data props).
+// `air_style_value_error_code` mirrors the status of the most recent parse
+// export, so faulting one endpoint never poisons the animation shorthand parse
+// that runs on the same bound adapter.
 function wrapExports(overrides = {}) {
+  let lastErrorCode = 0;
   const out = { memory: realMemory };
   for (const key of Object.keys(realExports)) {
-    if (key === 'memory') continue;
-    out[key] = (...args) => realExports[key](...args);
+    if (key === 'memory' || key === 'air_style_value_error_code') continue;
+    out[key] = (...args) => {
+      const status = realExports[key](...args);
+      if (key.startsWith('air_style_value_parse_')) lastErrorCode = status >>> 0;
+      return status;
+    };
   }
-  for (const [key, value] of Object.entries(overrides)) out[key] = value;
+  for (const [key, value] of Object.entries(overrides)) {
+    if (key === 'air_style_value_error_code') continue;
+    out[key] = (...args) => {
+      const status = value(...args);
+      if (key.startsWith('air_style_value_parse_')) lastErrorCode = status >>> 0;
+      return status;
+    };
+  }
+  out.air_style_value_error_code = () => lastErrorCode;
   return out;
 }
 
 const kernelCalls = { shadow: 0, color: 0, length: 0 };
-const spyInstance = new WebAssembly.Instance(wasmModule, {});
-const spiedExports = { memory: spyInstance.exports.memory };
-for (const key of Object.keys(spyInstance.exports)) {
-  if (key === 'memory') continue;
-  spiedExports[key] = (...args) => spyInstance.exports[key](...args);
-}
-spiedExports.air_style_value_parse_shadow_list = (...args) => {
-  kernelCalls.shadow += 1;
-  return spyInstance.exports.air_style_value_parse_shadow_list(...args);
-};
-spiedExports.air_style_value_parse_color = (...args) => {
-  kernelCalls.color += 1;
-  return spyInstance.exports.air_style_value_parse_color(...args);
-};
-spiedExports.air_style_value_parse_length = (...args) => {
-  kernelCalls.length += 1;
-  return spyInstance.exports.air_style_value_parse_length(...args);
-};
-const countingAdapter = createValueCoreAdapter({ exports: spiedExports, memory: spyInstance.exports.memory });
+const spiedExports = wrapExports({
+  air_style_value_parse_shadow_list: (...args) => {
+    kernelCalls.shadow += 1;
+    return realExports.air_style_value_parse_shadow_list(...args);
+  },
+  air_style_value_parse_color: (...args) => {
+    kernelCalls.color += 1;
+    return realExports.air_style_value_parse_color(...args);
+  },
+  air_style_value_parse_length: (...args) => {
+    kernelCalls.length += 1;
+    return realExports.air_style_value_parse_length(...args);
+  },
+});
+const countingAdapter = createValueCoreAdapter({ exports: spiedExports, memory: realMemory });
 const realAdapter = createValueCoreAdapter({ exports: realExports, memory: realMemory });
 
 function withProvider(provider, fn) {
@@ -289,29 +303,55 @@ test('M557 length parity: >=50 string lengths route through adapter.parseLength 
   }
 });
 
-test('M557 unbound fail-closed: shadow, color and length endpoints throw ValueCoreAdapterError with 0 kernel calls', () => {
+test('M557 unbound fail-closed: unbound provider and missing shadow export throw ValueCoreAdapterError with 0 kernel calls', () => {
   kernelCalls.shadow = 0;
   kernelCalls.color = 0;
   kernelCalls.length = 0;
-  withProvider(null, () => {
-    assertTypedError(() => sampleProperty('box-shadow', '0 0 4px red'), VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS);
-    assertTypedError(() => sampleProperty('text-shadow', '0 0 4px red'), VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS);
-    assertTypedError(() => sampleProperty('color', 'red'), VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS);
-    assertTypedError(() => sampleProperty('background-color', '#00ff00'), VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS);
-    assertTypedError(() => sampleProperty('border-width', '12px'), VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS);
-    assertTypedError(() => sampleProperty('border-radius', '4px'), VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS);
-  });
-  withProvider(() => null, () => {
-    assertTypedError(() => sampleProperty('box-shadow', '0 0 4px red'), VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS);
-  });
+  // Under the M140 shorthand-kernel contract the unbound provider fails closed
+  // at the animation shorthand parse (sampleAnimatedStyle resolves the shorthand
+  // before any paint endpoint) with the typed unbound reason and zero kernel calls.
+  for (const provider of [null, () => null]) {
+    for (const [prop, raw] of [
+      ['box-shadow', '0 0 4px red'],
+      ['text-shadow', '0 0 4px red'],
+      ['color', 'red'],
+      ['background-color', '#00ff00'],
+      ['border-width', '12px'],
+      ['border-radius', '4px'],
+    ]) {
+      const caught = assertTypedError(
+        () => withProvider(provider, () => sampleProperty(prop, raw)),
+        VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      );
+      assert.equal(caught.details.operation, 'parseAnimationShorthand', `${prop}: unbound operation`);
+      assert.equal(caught.reason, 'value-core-adapter-unbound', `${prop}: unbound reason`);
+    }
+  }
   assert.equal(kernelCalls.shadow, 0, 'unbound shadow must never call kernel or JS fallback');
   assert.equal(kernelCalls.color, 0, 'unbound color must never call kernel or JS fallback');
   assert.equal(kernelCalls.length, 0, 'unbound length must never call kernel or JS fallback');
 
-  // Non-string structured shadow endpoints do not parse strings and still work unbound.
-  const structured = withProvider(null, () => sampleProperty('box-shadow', [{ x: 1, y: 2, blur: 3, spread: 0, color: [1, 0, 0, 1] }]));
+  // Missing optional shadow ext export on an otherwise bound adapter fails closed
+  // at the shadow endpoint itself (the shorthand parse still succeeds).
+  const noShadowBinding = wrapExports();
+  delete noShadowBinding.air_style_value_parse_shadow_list;
+  for (const prop of ['box-shadow', 'text-shadow']) {
+    const caught = assertTypedError(
+      () => withProvider(noShadowBinding, () => sampleProperty(prop, '0 0 4px red')),
+      VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+    );
+    assert.equal(caught.details.operation, 'parseShadowList', `${prop}: shadow endpoint operation`);
+  }
+  assert.equal(kernelCalls.shadow, 0, 'missing shadow export must never call the shadow kernel');
+
+  // Non-string structured shadow endpoints do not parse strings and never hit the
+  // shadow kernel, even with the counting adapter bound.
+  kernelCalls.shadow = 0;
+  const structured = withProvider(countingAdapter, () =>
+    sampleProperty('box-shadow', [{ x: 1, y: 2, blur: 3, spread: 0, color: [1, 0, 0, 1] }]));
   assert.equal(structured.shadowRef.length, 1);
   assert.equal(structured.shadowRef[0].x, 1);
+  assert.equal(kernelCalls.shadow, 0, 'structured shadow endpoint must not reach parse_shadow_list');
 
   // Bad provider binding is also fail-closed and typed.
   withProvider({ exports: { memory: realMemory }, memory: realMemory }, () => {
@@ -319,11 +359,13 @@ test('M557 unbound fail-closed: shadow, color and length endpoints throw ValueCo
   });
 });
 
-test('M557 fault injection: status 11 + error_code 11 throws ValueCoreAdapterError out of sampleAnimatedStyle', () => {
+test('M557 fault injection: status 11 + error_code 11 on target endpoint throws ValueCoreAdapterError out of sampleAnimatedStyle', () => {
+  // Each fault adapter only faults its target endpoint: the animation shorthand
+  // parse on the same bound adapter still succeeds through the real kernel, and
+  // wrapExports' error-code mirror reports status 11 only for the faulted call.
   const oobShadowAdapter = createValueCoreAdapter({
     exports: wrapExports({
       air_style_value_parse_shadow_list: () => 11,
-      air_style_value_error_code: () => 11,
     }),
     memory: realMemory,
   });
@@ -339,7 +381,6 @@ test('M557 fault injection: status 11 + error_code 11 throws ValueCoreAdapterErr
   const oobColorAdapter = createValueCoreAdapter({
     exports: wrapExports({
       air_style_value_parse_color: () => 11,
-      air_style_value_error_code: () => 11,
     }),
     memory: realMemory,
   });
@@ -351,7 +392,6 @@ test('M557 fault injection: status 11 + error_code 11 throws ValueCoreAdapterErr
   const oobLengthAdapter = createValueCoreAdapter({
     exports: wrapExports({
       air_style_value_parse_length: () => 11,
-      air_style_value_error_code: () => 11,
     }),
     memory: realMemory,
   });
