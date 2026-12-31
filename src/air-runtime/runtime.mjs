@@ -275,7 +275,8 @@
  * Timing is only recorded when a `now()` function is injected; without it timing fields stay explicit null.
  * Every frame runs inside a fail-closed guard: a throwing dependency is recorded on `diagnostics.error` /
  * `errorCount`, the previous frame plan remains intact, dirty state is preserved for retry, and renderFrame
- * returns `{ rendered: false, error, phase }` instead of throwing.
+ * returns `{ rendered: false, error, phase }` instead of throwing. Typed `ValueCoreAdapterError` failures
+ * from value-kernel animation shorthand parsing (unbound adapter or kernel fault) rethrow after cleanup.
  */
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../air-contracts/instance-layout.mjs';
 import { DISPLAY, FLEX_DIRECTION, OVERFLOW } from '../air-contracts/style-contract.mjs';
@@ -289,8 +290,11 @@ import {
 import { readV2F32 } from './style-record-v2-normalize.mjs';
 import { DIRTY } from '../air-contracts/vnode-contract.mjs';
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
-import { parseAnimationShorthand } from '../air-style/values.mjs';
-import { ValueCoreAdapterError, resolveValueCoreAdapter } from '../air-style/value-core-adapter.mjs';
+import {
+  VALUE_CORE_ADAPTER_ERROR,
+  ValueCoreAdapterError,
+  resolveValueCoreAdapter,
+} from '../air-style/value-core-adapter.mjs';
 import { attachResolvedClipPath } from '../air-assembly/clip-path.mjs';
 import { createDiagnosticsCollector } from './diagnostics.mjs';
 import {
@@ -1785,7 +1789,7 @@ export function createAirRuntime(deps) {
     boxExtrasProvider = (node) => styleResolver.getBoxExtras(node);
   }
   // M1474: CSS `mix-blend-mode` / `isolation` live only in the style resolver's
-  // side-table `effective` map (air-style values.mjs MIX_BLEND_MODE_PROPS /
+  // side-table `effective` map (canonical MIX_BLEND_MODE_PROPS /
   // ISOLATION_PROPS) — the packed StyleRecord has no slot and getBoxExtras()
   // does not surface them. Read them through the resolver's side entry (the
   // same read-only peek air-assembly uses) and fold them into a COPY of the
@@ -2134,10 +2138,31 @@ export function createAirRuntime(deps) {
       rootFontSize: deps.rootFontSize,
     };
     if (animationSamplingActive) sampleInput.keyframesOf = keyframesProvider;
+    // host-animation-sampler.mjs treats pauseEntryOf as best-effort and catches its
+    // throws; stash typed value-core errors here and rethrow once sample() returns
+    // so an unbound adapter or kernel fault is never swallowed into unanimated paint.
+    let pauseEntryValueCoreError = null;
     if (animationSamplingActive && trackAnimations) {
-      sampleInput.animationPauseEntryOf = (originNode, pseudo, effectiveStyle) => advancePauseStateFor(originNode, pseudo, effectiveStyle);
+      sampleInput.animationPauseEntryOf = (originNode, pseudo, effectiveStyle) => {
+        try {
+          return advancePauseStateFor(originNode, pseudo, effectiveStyle);
+        } catch (error) {
+          if (error instanceof ValueCoreAdapterError && pauseEntryValueCoreError === null) {
+            pauseEntryValueCoreError = error;
+          }
+          throw error;
+        }
+      };
     }
-    return sampler.sample(sampleInput);
+    let sampled = null;
+    try {
+      sampled = sampler.sample(sampleInput);
+    } catch (sampleError) {
+      if (pauseEntryValueCoreError !== null) throw pauseEntryValueCoreError;
+      throw sampleError;
+    }
+    if (pauseEntryValueCoreError !== null) throw pauseEntryValueCoreError;
+    return sampled;
   }
 
   function makeAnimationState() {
@@ -2185,9 +2210,14 @@ export function createAirRuntime(deps) {
       if (!style || typeof style.animation !== 'string' || !style.animation.trim()) return [];
       try {
         const adapter = resolveValueCoreAdapter();
-        const parsed = adapter !== null
-          ? adapter.parseAnimationShorthand(style.animation)
-          : parseAnimationShorthand(style.animation);
+        if (adapter === null || adapter === undefined) {
+          throw new ValueCoreAdapterError(
+            'value core adapter: parseAnimationShorthand requires a bound value core adapter (fail-closed, no JS oracle fallback)',
+            VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+            { operation: 'parseAnimationShorthand', reason: 'value-core-adapter-unbound' },
+          );
+        }
+        const parsed = adapter.parseAnimationShorthand(style.animation);
         if (parsed === null) return [];
         base = Array.isArray(parsed) ? parsed : [parsed];
       } catch (parseError) {
@@ -6233,6 +6263,7 @@ export function createAirRuntime(deps) {
       } catch (_publishError) {
         // A failing diagnostics publisher must not break the frame guard.
       }
+      if (error instanceof ValueCoreAdapterError) throw error;
       const failure = { rendered: false, error: message, phase };
       if (error && typeof error.code === 'string' && error.code.length > 0) failure.code = error.code;
       const coreFields = describeCoreFailureFields(error);
