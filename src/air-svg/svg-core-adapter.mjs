@@ -38,13 +38,14 @@
  *     `SVG_CORE_ADAPTER_CAPABILITY_MISSING` before any SVG export is called;
  *   - all 9 `air_svg_*` exports must be callable and
  *     `air_svg_abi_version() === 1`;
- *   - the optional M393 `air_svg_query_*` surface (Cargo feature `svg-query`)
- *     is feature-detected: all 6 exports absent -> `adapter.queryKernel` is
- *     null and the SVG query helpers stay on the JS oracle; all 6 present ->
- *     `adapter.queryKernel` carries the query adapter (ABI version 1);
- *     a partial surface or a wrong `air_svg_query_abi_version()` fails
- *     closed with a typed `QUERY_EXPORTS_INVALID` /
- *     `QUERY_ABI_VERSION_MISMATCH` / `QUERY_PROBE_FAILED` error;
+ *   - the M393 `air_svg_query_*` surface (Cargo feature `svg-query`) is
+ *     feature-detected on `createSvgCoreAdapter`: all 6 exports absent ->
+ *     `adapter.queryKernel` is null; all 6 present -> `adapter.queryKernel`
+ *     carries the query adapter (ABI version 1); a partial surface or a wrong
+ *     `air_svg_query_abi_version()` fails closed with a typed
+ *     `QUERY_EXPORTS_INVALID` / `QUERY_ABI_VERSION_MISMATCH` /
+ *     `QUERY_PROBE_FAILED` error. `configureSvgCore` additionally requires a
+ *     complete `adapter.queryKernel` on ABI 5 and fails closed otherwise;
  *   - every export call is guarded (traps -> `EXPORT_CALL_FAILED`; malformed
  *     status/pointer/length results -> typed errors), pointers are re-read
  *     from the live memory buffer after every call that may grow memory and
@@ -57,12 +58,12 @@
  * the loaded core once for production entry points (`serializeSvgNode` from
  * `index.mjs`, `createSvgRasterCache`, `createSvgResourceRegistry`); explicit
  * per-call / per-factory `svgCore` / `core` / `unifiedCore` options win over
- * the configured default. `configureSvgCore` also feature-detects the
- * optional `air_svg_query_*` exports and installs the SVG query kernel when
- * the core carries them (absent -> the JS oracle stays in charge; see
- * `svg-query.mjs` `configureSvgQueryKernelFromBinding`). With no binding
- * available every production entry fails closed with
- * `SVG_CORE_ADAPTER_CORE_REQUIRED`.
+ * the configured default. `configureSvgCore` requires the `air_svg_query_*`
+ * surface on ABI 5 and installs the SVG query kernel together with the core
+ * adapter; a missing or incomplete query kernel fails closed with a typed
+ * error and leaves any prior binding untouched (see `svg-query.mjs`
+ * `configureSvgQueryKernel`). With no binding available every production
+ * entry fails closed with `SVG_CORE_ADAPTER_CORE_REQUIRED`.
  *
  * Pure JS + WebAssembly only: no Node built-ins, no host globals, no
  * dynamic code generation, LF endings.
@@ -131,11 +132,12 @@ export const SVG_CORE_REQUIRED_EXPORTS = Object.freeze([
   ...SVG_CORE_REQUIRED_FUNCTIONS,
 ]);
 
-// M403: optional SVG-1 query kernel surface (`air_svg_query_*`, Cargo feature
-// `svg-query`, M393). Feature-detected on the unified core exports: absent ->
-// the JS oracle stays in charge (`adapter.queryKernel === null`); present ->
-// `adapter.queryKernel` carries the query adapter; a partial surface or a
-// wrong `air_svg_query_abi_version()` fails closed.
+// M403: SVG-1 query kernel surface (`air_svg_query_*`, Cargo feature
+// `svg-query`, M393). Feature-detected on the unified core exports:
+// `adapter.queryKernel` carries the query adapter when all 6 exports are
+// present (null when all are absent on `createSvgCoreAdapter`); a partial
+// surface or a wrong `air_svg_query_abi_version()` fails closed, and
+// `configureSvgCore` requires the full query kernel on ABI 5.
 export const SVG_CORE_QUERY_ABI_VERSION = SVG_QUERY_KERNEL_ABI_VERSION;
 export const SVG_CORE_QUERY_REQUIRED_FUNCTIONS = Object.freeze([
   ...SVG_QUERY_KERNEL_REQUIRED_FUNCTIONS,
@@ -1269,17 +1271,42 @@ export function extractSvgCoreOptions(options) {
 let configuredAdapter = null;
 let configuredQueryKernel = null;
 
+const SVG_QUERY_KERNEL_REQUIRED_METHODS = Object.freeze([
+  'resolveVarTokens',
+  'resolveVarTokenValue',
+  'customScope',
+  'intrinsicSizeOf',
+  'aspectRatioOf',
+  'cssWidthPxOf',
+  'resolvedStyleSignature',
+]);
+
 /**
  * Install the default unified-core binding used by production entry points.
- * The optional `air_svg_query_*` surface is feature-detected: when the core
- * carries it, the SVG query helpers route through the kernel; when absent
- * the JS oracle stays in charge (the active query kernel is cleared).
+ * On ABI 5 unified core the `air_svg_query_*` surface (svg-query) is required:
+ * the SVG query helpers route through the kernel. A missing or partial query
+ * kernel fails closed with a typed `SvgCoreAdapterError` (`QUERY_EXPORTS_INVALID`)
+ * and leaves any previously configured adapter and active query kernel
+ * untouched.
  */
 export function configureSvgCore(source) {
   const adapter = createSvgCoreAdapter(source);
+  const kernel = adapter && adapter.queryKernel;
+  const missingMethods = kernel && (typeof kernel === 'object' || typeof kernel === 'function')
+    ? SVG_QUERY_KERNEL_REQUIRED_METHODS.filter((name) => typeof kernel[name] !== 'function')
+    : [...SVG_QUERY_KERNEL_REQUIRED_METHODS];
+  if (!kernel || missingMethods.length > 0) {
+    fail(
+      kernel
+        ? `svg-core-adapter: core query kernel is incomplete (missing methods ${missingMethods.join(', ')})`
+        : 'svg-core-adapter: ABI 5 unified core must expose the air_svg_query_* query kernel surface',
+      SVG_CORE_ERROR.QUERY_EXPORTS_INVALID,
+      { missing: missingMethods, namespace: 'svg-query', reason: kernel ? 'incomplete-query-kernel' : 'query-kernel-required' },
+    );
+  }
+  configureSvgQueryKernel(kernel);
   configuredAdapter = adapter;
-  configuredQueryKernel = adapter.queryKernel;
-  configureSvgQueryKernel(configuredQueryKernel);
+  configuredQueryKernel = kernel;
   return adapter;
 }
 
