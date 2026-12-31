@@ -6,6 +6,11 @@ import path from 'node:path';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = path.resolve(TEST_DIR, '../../src/air-runtime');
+const ORACLE_DIR = path.join(TEST_DIR, 'oracle');
+
+function readOracle(file) {
+  return readFileSync(path.join(ORACLE_DIR, file), 'utf8');
+}
 
 function readSource(file) {
   return readFileSync(path.join(SRC_DIR, file), 'utf8');
@@ -19,7 +24,7 @@ function stripComments(text) {
 
 test('air-runtime source has the expected module files and keeps LF line endings', () => {
   const files = readdirSync(SRC_DIR).filter((f) => f.endsWith('.mjs')).sort();
-  assert.deepEqual(files, ['anim-kernel-adapter.mjs', 'diagnostics.mjs', 'host-animation-sampler.mjs', 'index.mjs', 'render-anomaly-probe.mjs', 'render-plan-anim-records.mjs', 'render-plan-base.mjs', 'render-plan-core.mjs', 'render-plan-pack.mjs', 'render-plan-pseudo.mjs', 'render-plan-style.mjs', 'render-plan-view.mjs', 'render-plan.mjs', 'runtime.mjs', 'scheduler.mjs', 'style-record-v2-normalize.mjs']);
+  assert.deepEqual(files, ['anim-kernel-adapter.mjs', 'diagnostics.mjs', 'host-animation-sampler.mjs', 'index.mjs', 'render-anomaly-probe.mjs', 'render-plan-anim-records.mjs', 'render-plan-base.mjs', 'render-plan-core.mjs', 'render-plan-pack.mjs', 'render-plan-pseudo.mjs', 'render-plan-style.mjs', 'render-plan-view.mjs', 'runtime.mjs', 'scheduler.mjs', 'style-record-v2-normalize.mjs']);
   for (const file of files) {
     const raw = readSource(file);
     assert.equal(raw.includes('\r'), false, `${file} must use LF line endings`);
@@ -51,17 +56,19 @@ test('air-runtime source is portable: zero node: imports, zero eval/new Function
 });
 
 test('air-runtime source reuses air-contracts constants/helpers instead of redefining layout offsets', () => {
-  const renderPlan = readSource('render-plan.mjs');
+  // M482: the JS planner body lives in the test oracle; the production
+  // kernel partition (render-plan-core.mjs) is the surviving plan builder.
+  const renderPlanCore = readSource('render-plan-core.mjs');
   const renderPlanPack = readSource('render-plan-pack.mjs');
   const runtime = readSource('runtime.mjs');
   const diagnostics = readSource('diagnostics.mjs');
   const scheduler = readSource('scheduler.mjs');
   const index = readSource('index.mjs');
 
-  assert.match(renderPlan, /from '\.\.\/air-contracts\/style-contract\.mjs'/);
-  assert.match(renderPlan, /from '\.\.\/air-contracts\/abi\.mjs'/);
-  assert.doesNotMatch(renderPlan, /of\s+40\b|\[40\]|:\s*40\s*;/, 'must not hardcode the 40-float stride literal');
-  assert.doesNotMatch(renderPlan, /offsetFloats\s*:\s*\d+/, 'must not redefine instance attribute offsets');
+  assert.match(renderPlanCore, /from '\.\.\/air-contracts\/style-contract\.mjs'/);
+  assert.match(renderPlanCore, /from '\.\.\/air-contracts\/abi\.mjs'/);
+  assert.doesNotMatch(renderPlanCore, /of\s+40\b|\[40\]|:\s*40\s*;/, 'must not hardcode the 40-float stride literal');
+  assert.doesNotMatch(renderPlanCore, /offsetFloats\s*:\s*\d+/, 'must not redefine instance attribute offsets');
 
   assert.match(renderPlanPack, /from '\.\.\/air-contracts\/instance-layout\.mjs'/);
   assert.match(renderPlanPack, /\bwriteInstance\b/);
@@ -77,7 +84,7 @@ test('air-runtime source reuses air-contracts constants/helpers instead of redef
   assert.match(diagnostics, /\bTIMING_REQUIRED_FIELDS\b/);
   assert.doesNotMatch(stripComments(diagnostics), /air-native/, 'engine tag must come from the contract constant');
   assert.match(scheduler, /export function createFrameScheduler/);
-  assert.match(index, /export \* from '\.\/render-plan\.mjs'/);
+  assert.doesNotMatch(index, /export \* from '\.\/render-plan\.mjs'/, 'M482: render-plan.mjs is retired from src');
   assert.match(index, /export \* from '\.\/render-plan-base\.mjs'/);
   assert.match(index, /export \* from '\.\/render-plan-style\.mjs'/);
   assert.match(index, /export \* from '\.\/render-plan-pack\.mjs'/);
@@ -130,10 +137,11 @@ test('runtime.mjs render-plan kernel-mode graph: core adapter import contract (n
 });
 
 test('render-plan production sampling routes through the anim kernel adapter; JS sampler stays test-oracle only', () => {
-  const renderPlan = readSource('render-plan.mjs');
+  // M482: the JS planner body (and its sampling site) lives in the test oracle.
+  const renderPlan = readOracle('render-plan-oracle.mjs');
   const animRecords = readSource('render-plan-anim-records.mjs');
   const adapter = readSource('anim-kernel-adapter.mjs');
-  assert.match(renderPlan, /from '\.\/anim-kernel-adapter\.mjs'/);
+  assert.match(renderPlan, /from '\.\.\/\.\.\/\.\.\/src\/air-runtime\/anim-kernel-adapter\.mjs'/);
   assert.match(renderPlan, /\bsampleAnimatedStyleViaCore\b/);
   assert.match(animRecords, /from '\.\/anim-kernel-adapter\.mjs'/);
   assert.match(animRecords, /\bcreateAnimTransitionRegistry\b/);
@@ -154,6 +162,7 @@ test('render-plan production sampling routes through the anim kernel adapter; JS
   assert.match(adapter, /\bcanUseCore\b/);
   assert.doesNotMatch(adapter, /from '\.\.\/air-runtime\/render-plan\.mjs'/, 'adapter must not import render-plan (cycle)');
   assert.doesNotMatch(animRecords, /from '\.\/render-plan\.mjs'/, 'anim-records leaf must not import render-plan (cycle)');
+  assert.equal(readdirSync(SRC_DIR).includes('render-plan.mjs'), false, 'M482: src/air-runtime/render-plan.mjs must not exist');
 });
 
 test('air-runtime test files are pure Node with no third-party imports', () => {
@@ -171,7 +180,8 @@ test('air-runtime test files are pure Node with no third-party imports', () => {
         || spec.startsWith('../../src/air-style/')
         || spec.startsWith('../../src/air-render/')
         || spec.startsWith('../../src/air-layout/')
-        || spec.startsWith('../../src/air-assembly/');
+        || spec.startsWith('../../src/air-assembly/')
+        || spec.startsWith('./oracle/');
       assert.ok(ok, `${file} imports disallowed module ${spec}`);
     }
   }

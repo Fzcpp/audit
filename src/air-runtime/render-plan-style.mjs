@@ -9,12 +9,10 @@ import {
   BORDER_STYLE,
   DISPLAY,
   OVERFLOW,
-  STYLE_U32,
   TEXT_ALIGN,
   TEXT_TRANSFORM,
   VISIBILITY,
   WHITE_SPACE,
-  readStyleF32,
 } from '../air-contracts/style-contract.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS,
@@ -1481,7 +1479,7 @@ function textDecorationFromFields(source, fontSize, rootFontSize, baseColor) {
   try {
     const fontPx = typeof fontSize === 'number' && Number.isFinite(fontSize) && fontSize > 0
       ? fontSize
-      : (isStyleRecord(source) ? Math.max(1, finiteOr(readStyleF32(source, STYLE_U32.FONT_SIZE), 16)) : Math.max(1, finiteOr(source.fontSize, 16)));
+      : Math.max(1, finiteOr(source.fontSize, 16));
     const rootPx = typeof rootFontSize === 'number' && Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : DEFAULT_ROOT_FONT_SIZE;
     const record = source.textDecoration !== undefined ? source.textDecoration : source['text-decoration'];
     if (record && typeof record === 'object' && !Array.isArray(record) && Array.isArray(record.lines) && record.lines.length > 0) {

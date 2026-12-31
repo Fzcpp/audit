@@ -6,7 +6,7 @@
  *     (or `deps.styleOf`) plus optional `resolveTree(root, ctx)` (full pass) and
  *     `resolveDirty(dirtyNodes, ctx)` (incremental pass). Returned `{ styles, sideTables, stylesV2,
  *     sideTablesV2 }` results are adopted: `styles` feeds `styleOf`, `sideTables` is kept live across
- *     frames for `buildRenderPlan`, and `stylesV2` / `sideTablesV2` feed `styleRecordV2Of` /
+ *     frames for the plan build, and `stylesV2` / `sideTablesV2` feed `styleRecordV2Of` /
  *     `styleRecordV2SideTables` so the plan consumes StyleRecord v2 words + typed side rows (full
  *     resolves replace the adopted v2 map; dirty passes merge their partial maps).
  *     Text nodes resolve through `resolveNode` (which returns the inherited computed style record) with a
@@ -29,7 +29,7 @@
  *     the emitted quads (`u0,v0,u1,v1,pageIndex,color`) feed GLYPH items with real atlas UVs/pages;
  *     `deps.textRunsProvider`, `deps.textLayout`, `deps.measureText` are also accepted;
  *   - `deps.renderer` (optional): `{ beginFrame?(info), drawPlan?(drawInput, packed, ctx), endFrame?(info) }`.
- *     The first `drawPlan` argument carries the renderer draw view (`createDrawRenderPlan`: logical plan
+ *     The first `drawPlan` argument carries the renderer draw view (the kernel adapter `drawPlan`: logical plan
  *     fields with `RENDER_KIND.BACKDROP_BLUR` items excluded from `items` and the packed instance buffer,
  *     indices remapped) plus the shader draw contract: `instances` (packed Float32Array), `count` /
  *     `instanceCount`, `textures` (page -> texture bindings), `gradTable` (gradient stop table, or null
@@ -59,11 +59,11 @@
  *   - `deps.boxExtrasOf(node)` / `deps.getBoxExtras(node)` or `deps.styleResolver.getBoxExtras(node)`
  *     (optional): box-extras side record (`objectFit`, `objectPosition`, structured `clipPath`, `filter` /
  *     `backdropFilter` chains, `fontVariantNumeric`, `animation`, `transition`). Results are cached per node
- *     per frame and handed to `buildRenderPlan` as `boxExtrasOf`, feeding `normalizeStyle` and M544
+ *     per frame and handed to the plan build as `boxExtrasOf`, feeding `normalizeStyle` and M544
  *     object-fit / backdrop-blur emission; absent providers leave existing behavior unchanged.
  *   - `deps.keyframesOf(name)` / `deps.getKeyframes(name)` (or `styleResolver.getKeyframes(name)`):
  *     `@keyframes` frames provider (function/Map/array/object; see `sampleAnimatedStyle`) sampled
- *     per frame in `buildRenderPlan` against the virtual clock (`animationTimeMs` = frame
+ *     per frame in the plan build against the virtual clock (`animationTimeMs` = frame
  *     `timestamp`, falling back to `now()`; `deps.animationStartMs`, default 0, pins the origin;
  *     M747: with `animationAutoPlay` tracking on, each element/pseudo additionally measures
  *     elapsed from its own creation instant (first sighting of its records; a changed record
@@ -91,14 +91,14 @@
  *     and settles them without changing static plans. Running tracks drive render-only frames
  *     (same clean-frame gate as animations; disabled with `deps.animationAutoPlay: false`).
  *   - `deps.backgroundLayersOf(node)` / `deps.getBackgroundLayers(node)` or `deps.styleResolver.getBackgroundLayers(node)`
- *     (optional): parsed `background-image` layer metadata consumed by `buildRenderPlan` as `backgroundLayersOf`
+ *     (optional): parsed `background-image` layer metadata consumed by the plan build as `backgroundLayersOf`
  *     (M574 multi-layer gradients / repeating gradients / length stops). Pseudo-elements use
  *     `deps.pseudoBackgroundLayersOf(node, pseudo)` / `deps.getPseudoBackgroundLayers` or the resolver's
  *     `getBackgroundLayers(node, pseudo)`. Results are cached per node / origin+pseudo per frame. Explicit
  *     `backgroundLayers` on the style extras or a pseudo descriptor still take precedence inside the plan.
  *     `deps.rootFontSize` (rem base, default 16) and `deps.maxGradientRepeatTiles` (repeat-tile cap, default 512)
- *     are forwarded to `buildRenderPlan`. Absent providers leave layer-free plans unchanged.
- *   - `deps.pseudoElements` (optional): pseudo-element paint input forwarded verbatim to `buildRenderPlan`
+ *     are forwarded to the plan build. Absent providers leave layer-free plans unchanged.
+ *   - `deps.pseudoElements` (optional): pseudo-element paint input forwarded verbatim to the plan build
  *     as `pseudoElements` (descriptor array / Map / per-origin resolver function, for example the output of
  *     `preparePseudoElements`; see the render-plan pseudo-element contract). Absent leaves frame plans
  *     unchanged. `deps.pseudoBoxExtrasOf(node, pseudo)` (optional) is forwarded as `pseudoBoxExtrasOf`, for
@@ -119,15 +119,16 @@
  *     fingerprints the v2 table content like the v1 side tables, so in-place row mutation rebuilds the
  *     plan), `deps.viewport`,
  *     `deps.now`, `deps.requestFrame`, `deps.cancelFrame`, `deps.bootPrewarmMs`, `deps.packOptions`, `deps.scheduler`.
- *   - `deps.renderPlanMode` (M259/M387, optional): `'kernel'` (default since M387) or `'js'` (explicit legacy pure-JS
- *     oracle). In kernel mode the frame build path replaces
- *     `buildRenderPlan` / `createDrawRenderPlan` / `packRenderPlan` with `adapter.buildPlan(input)` from a core
+ *   - `deps.renderPlanMode` (M259/M387/M482): `'kernel'` only. The JS render-plan planner was retired from
+ *     src (its code lives in the test oracle `test/air-runtime/oracle/render-plan-oracle.mjs`), so any other
+ *     value (including the removed `'js'`) fails closed at option normalization with a typed
+ *     `RenderPlanKernelError` (`INVALID_OPTIONS`). The frame build path calls `adapter.buildPlan(input)` from a core
  *     adapter resolved from `deps.renderPlanCore` / `deps.renderPlanKernel` (adapter handle) / `deps.unifiedCore`
  *     (raw unified-core `{ exports, memory }` binding or exports table, Core ABI 2/3/4/5) / `deps.renderPlanCoreResolver`;
- *     the adapter's `plan` / `drawPlan` / `packed` / `drawPacked` feed the existing cache-reuse, backdrop segment,
- *     composite ctx and diagnostics paths. No silent JS fallback: unsupported features fail closed through the
- *     frame guard. `runtime.renderPlanCore` exposes the resolved adapter (`null` in js mode) and
- *     `runtime.setRenderPlanKernel(value)` accepts an adapter or raw core binding in kernel mode.
+ *     the adapter's `plan` / `drawPlan` / `packed` / `drawPacked` feed the cache-reuse, backdrop segment,
+ *     composite ctx and diagnostics paths. No JS fallback exists: unsupported features and a missing or null
+ *     build result fail closed through the frame guard. `runtime.renderPlanCore` exposes the resolved adapter
+ *     (`null` until wired) and `runtime.setRenderPlanKernel(value)` accepts an adapter or raw core binding.
  *     M320 S3a fail-closed telemetry: typed `RenderPlanCoreError` failures from
  *     `adapter.buildPlan` increment `kernelFailClosed` (the frame fails closed), `kernelFailClosedByCode` (error code -> count), `kernelFailClosedByFeature` (stable feature label:
  *     resolved kernel feature name for `KERNEL_UNSUPPORTED_FEATURE`, including local labels for kernel codes 25..29,
@@ -146,11 +147,11 @@
  *     `deps.transitionStartMs`), keyframes lookup, per-visit pause/creation elapsed
  *     (`advancePauseStateFor` when `animationAutoPlay` tracking is on) and the transition channel enabled by
  *     the presence of `deps.transitionRegistry` (the kernel session owns transition state; the caller's
- *     registry object is only stepped in JS mode). Sampling inactive (no keyframes provider and no
+ *     registry object is never stepped by the runtime). Sampling inactive (no keyframes provider and no
  *     transition registry, or no finite frame clock) forwards a frozen inactive contract so staging strips
  *     word 116 and paints static rows; a shared-clock origin mismatch between animation and transition
  *     channels fails the frame closed with `HOST_SAMPLER_CLOCK_MISMATCH`. The sampler is disposed by
- *     `stop()`, `setRenderPlanKernel()` and `disposeRenderPlanKernel()`; JS mode is unchanged. Reused
+ *     `stop()`, `setRenderPlanKernel()` and `disposeRenderPlanKernel()`. Reused
  *     cached plans clone the non-enumerable `AIR_PLAN_ANIMATION_META` / `AIR_PLAN_TRANSITION_META` symbols
  *     so reuse gating and post-frame `animState` scheduling keep reading them.
  *
@@ -176,7 +177,7 @@
  * per-frame paint providers or pseudo descriptors, unchanged text/layout/measure provider identities
  * (plus explicit provider version tokens) and unchanged viewport, sticky paint displacements, side-table
  * and resource-map signatures, reuses the cached render plan and packed buffers instead of calling
- * `buildRenderPlan` again. Replacing deps.fontEngine / layoutEngine / textLayout / measureText / textRunsProvider
+ * `adapter.buildPlan` again. Replacing deps.fontEngine / layoutEngine / textLayout / measureText / textRunsProvider
  * rebinds the runtime providers, invalidates the cache and forces a rebuild. A resource map carrying an
  * svgResourceOf / getSvgResource resolver never reuses the cache (its registry can change behind the map).
  * Any dirty flag, text-content change (promoted before the frame gate), input signature change or
@@ -219,7 +220,7 @@
  * scroll offset feed is configured, each frame computes per-sticky-node paint
  * displacements (stuck offset relative to the unscrolled flow position) for the
  * current scroll offsets and applies them paint-only — the `layoutOf` handed
- * to `buildRenderPlan` returns shifted copies for sticky subtrees while the
+ * to the plan build returns shifted copies for sticky subtrees while the
  * adopted boxes / `getLayoutBox` stay unscrolled, so a scroll-only frame never
  * re-runs layout (paint-only scroll discipline). Nested sticky boxes compose
  * outer-first (each inner box's displacement is relative to its own static
@@ -260,8 +261,8 @@
  * the exports are absent, the table does not cover every sticky node, or the
  * solve fails.
  *
- * Frame flow: viewport -> style resolve (full/incremental) -> layoutTree -> text layout -> buildRenderPlan ->
- * createDrawRenderPlan/packRenderPlan -> texture upload -> renderer beginFrame/drawPlan/endFrame -> composite
+ * Frame flow: viewport -> style resolve (full/incremental) -> layoutTree -> text layout -> kernel adapter buildPlan ->
+ * texture upload -> renderer beginFrame/drawPlan/endFrame -> composite
  * -> diagnostics. M765: with a `snapshot`-capable composite hook and backdrop-blur items, the draw runs in
  * segments (`planBackdropDrawSegments`) and each backdrop segment's snapshot/present runs at its paint
  * position, before the trailing subtree segment draws.
@@ -294,7 +295,6 @@ import { createDiagnosticsCollector } from './diagnostics.mjs';
 import {
   AIR_PLAN_ANIMATION_META,
   AIR_PLAN_TRANSITION_META,
-  createDrawRenderPlan,
   createGlyphsUnavailableError,
   isBackdropBlurRenderItem,
   isFilterRenderItem,
@@ -309,7 +309,6 @@ import {
 } from './render-plan-style.mjs';
 import { normalizePseudoElementName } from './render-plan-pseudo.mjs';
 import { packRenderPlan } from './render-plan-pack.mjs';
-import { buildRenderPlan, createGradientTableBuilder } from './render-plan.mjs';
 import { createHostAnimationSampler } from './host-animation-sampler.mjs';
 import { createFrameScheduler } from './scheduler.mjs';
 import {
@@ -1761,10 +1760,9 @@ export function createAirRuntime(deps) {
     throw new TypeError('createAirRuntime: deps.styleOf, styleResolver.styleOf, or styleResolver.resolveNode is required');
   }
   // M114: optional render-plan kernel invocation from an already-resolved handle/bridge,
-  // factory, or resolver-injected raw source; absent leaves the default pure-JS plan path unchanged.
-  // M259/M387: deps.renderPlanMode = 'kernel' (default production staging
-  // adapter path, unified core) | 'js' (explicit legacy pure-JS oracle).
-  // No silent JS fallback in production.
+  // factory, or resolver-injected raw source.
+  // M259/M387/M482: deps.renderPlanMode is 'kernel' only — the pure-JS planner was
+  // retired from src (test oracle only), so there is no JS plan path or fallback.
   const readRuntimeDepOption = (key) => {
     const result = kernelProp(deps, key);
     if (!result.ok) {
@@ -1778,18 +1776,18 @@ export function createAirRuntime(deps) {
   };
   const renderPlanModeOpt = readRuntimeDepOption('renderPlanMode');
   const renderPlanModeRaw = renderPlanModeOpt === undefined || renderPlanModeOpt === null ? 'kernel' : renderPlanModeOpt;
-  if (renderPlanModeRaw !== 'js' && renderPlanModeRaw !== 'kernel') {
+  // M482: the JS render-plan planner is retired from src; kernel mode is the
+  // only accepted mode and any other value (including the removed 'js') fails
+  // closed at option normalization.
+  if (renderPlanModeRaw !== 'kernel') {
     throw runtimeKernelError(
-      `runtime deps.renderPlanMode must be 'js' or 'kernel' (received ${String(renderPlanModeRaw)})`,
+      `runtime deps.renderPlanMode must be 'kernel' (the JS render-plan planner is retired; received ${String(renderPlanModeRaw)})`,
       RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS,
       { key: 'renderPlanMode', value: renderPlanModeRaw },
     );
   }
-  const renderPlanMode = renderPlanModeRaw;
-  let kernelAdapter = null;
-  if (renderPlanMode === 'kernel') {
-    kernelAdapter = resolveKernelModeCoreAdapter(deps);
-  }
+  const renderPlanMode = 'kernel';
+  let kernelAdapter = resolveKernelModeCoreAdapter(deps);
   let renderPlanKernel = kernelAdapter;
   let resolvedStyles = null;
   let resolvedSideTables = null;
@@ -1807,7 +1805,7 @@ export function createAirRuntime(deps) {
   // ISOLATION_PROPS) — the packed StyleRecord has no slot and getBoxExtras()
   // does not surface them. Read them through the resolver's side entry (the
   // same read-only peek air-assembly uses) and fold them into a COPY of the
-  // extras record handed to buildRenderPlan, so the plan's normalized style
+  // extras record handed to the plan build, so the plan's normalized style
   // carries both keywords without mutating the resolver-owned cached record.
   function readResolverSideEffective(node, pseudo, prop) {
     if (!styleResolver || typeof styleResolver !== 'object' || typeof styleResolver._lookupSideEntry !== 'function') return undefined;
@@ -1893,9 +1891,9 @@ export function createAirRuntime(deps) {
   }
   const trackTransitions = transitionRegistry !== null && deps.animationAutoPlay !== false;
 
-  // M363 S2h-4: kernel-mode host animation sampling. The render kernel has no
+  // M363 S2h-4: host animation sampling. The render kernel has no
   // animation semantics and never sees the host clock/keyframes/pause state, so
-  // in `renderPlanMode === 'kernel'` the runtime owns a persistent
+  // the runtime owns a persistent
   // `host-animation-sampler` session (one anim kernel session across frames) and
   // forwards its `hostSampledAnimation` contract as
   // `planInput.hostSampledAnimation`: the sampler samples every element/pseudo
@@ -1903,13 +1901,12 @@ export function createAirRuntime(deps) {
   // pause/creation elapsed (`advancePauseStateFor` when `trackAnimations`) and
   // the transition channel, and `render-plan-core.mjs` stages the sampled rows
   // plus the JS-equivalent `AIR_PLAN_ANIMATION_META` / `AIR_PLAN_TRANSITION_META`
-  // symbols. JS mode keeps the `buildRenderPlan` sampling path unchanged.
+  // symbols. There is no JS plan path left in src (M482).
   //
-  // Kernel-mode transition semantics: the presence of `deps.transitionRegistry`
-  // enables the transition channel (same gate as the JS path), but the sampler's
-  // persistent kernel session owns the transition state — the caller's registry
-  // object is only stepped by the JS plan walker and is not advanced in kernel
-  // mode. A single kernel sample carries ONE shared clock origin, so
+  // Transition semantics: the presence of `deps.transitionRegistry` enables the
+  // transition channel, and the sampler's persistent kernel session owns the
+  // transition state — the caller's registry object is not advanced by the
+  // runtime. A single kernel sample carries ONE shared clock origin, so
   // `deps.animationStartMs` and `deps.transitionStartMs` must match while both
   // channels are active; a mismatch fails the frame closed with
   // `HOST_SAMPLER_CLOCK_MISMATCH`.
@@ -1929,7 +1926,6 @@ export function createAirRuntime(deps) {
   }
 
   function resolveHostAnimationSampler() {
-    if (renderPlanMode !== 'kernel') return null;
     const adapter = kernelAdapter;
     if (!adapter || adapter.disposed === true) {
       disposeHostAnimationSampler();
@@ -2133,7 +2129,6 @@ export function createAirRuntime(deps) {
   }
 
   function buildHostSampledAnimationForFrame(planTimeMs, viewport, sideTables, sideTablesV2) {
-    if (renderPlanMode !== 'kernel') return null;
     const sampler = resolveHostAnimationSampler();
     if (sampler === null) return null;
     const animationSamplingActive = keyframesProvider !== null && keyframesProvider !== undefined && planTimeMs !== null;
@@ -2360,7 +2355,7 @@ export function createAirRuntime(deps) {
     return createdAt === 0 ? elapsedNowMs : 0;
   }
 
-  // Called by `buildRenderPlan` once per element/pseudo visit on each animation-driven build.
+  // Called by the plan build once per element/pseudo visit on each animation-driven build.
   // Tracks `running -> paused` freeze instants and `paused -> running` resume continuity.
   // Returns `{ recordElapsedMs: (number|null)[] }` for the sampler and records whether any
   // time-dependent record still advances after this instant (stored in frameTracking.runningCount).
@@ -2714,7 +2709,7 @@ export function createAirRuntime(deps) {
   // so plan items carry concrete `resolvedClipPath` geometry beside the
   // untouched symbolic `clipPath`. Resolution needs this frame's layout and
   // viewport; on the layout-needed path layoutOfFn is adopted before
-  // buildRenderPlan, and render-only frames reuse the adopted layout. Any
+  // plan build, and render-only frames reuse the adopted layout. Any
   // failure (no layout yet, throwing provider/getters) keeps the record
   // unchanged. Never throws into the frame path.
   function attachClipResolution(extras, box) {
@@ -3850,7 +3845,6 @@ export function createAirRuntime(deps) {
     };
   }
 
-  const gradientTableBuilder = createGradientTableBuilder();
   let layoutEngine = null;
   let layoutTreeFn = null;
   const renderer = deps.renderer && typeof deps.renderer === 'object' ? deps.renderer : null;
@@ -4252,7 +4246,7 @@ export function createAirRuntime(deps) {
         : (typeof result.text === 'string' ? result.text : nodeTextContent(node));
       return { runs: [{ text, rect: [originX, originY, width > 0 ? width : 1, height > 0 ? height : 1], glyphs: quads }] };
     }
-    // No emitGlyphQuads/valid atlas: buildRenderPlan converts `{ lines }` into positioned runs only when
+    // No emitGlyphQuads/valid atlas: the plan build converts `{ lines }` into positioned runs only when
     // glyphs carry explicit atlas UVs + texture page; otherwise it fails closed with AIR_RUNTIME_GLYPHS_UNAVAILABLE.
     return result;
   }
@@ -4538,7 +4532,6 @@ export function createAirRuntime(deps) {
   let hasRenderedOnce = false;
   let lastPlan = null;
   let lastPacked = null;
-  let drawPackScratch = null;
   let lastViewport = null;
   // M1400: clean render-only plan cache. A render-only frame whose style/layout/text/dirty
   // state is clean and whose remaining plan inputs (viewport, sticky displacements, side
@@ -4572,7 +4565,7 @@ export function createAirRuntime(deps) {
   const kernelFailClosedByFeature = new Map();
   let lastKernelFailClosed = null;
   // M745: this frame's viewport + adopted pseudo boxes for clip resolution
-  // (readBoxExtras runs inside buildRenderPlan, after layout adoption).
+  // (readBoxExtras runs inside the plan build, after layout adoption).
   let frameClipViewport = null;
   let layoutPseudosMap = null;
   let dirtyBatches = 0;
@@ -4592,71 +4585,65 @@ export function createAirRuntime(deps) {
   function setRenderPlanKernel(value) {
     if (value === null || value === undefined) {
       renderPlanKernel = null;
-      if (renderPlanMode === 'kernel') kernelAdapter = null;
+      kernelAdapter = null;
       disposeHostAnimationSampler();
       clearCachedPlan();
       return null;
     }
-    if (renderPlanMode === 'kernel') {
-      let adapter = null;
-      if (isRenderPlanCoreAdapter(value)) {
-        adapter = value;
-      } else if (typeof value === 'function') {
-        const produced = callKernelFactory(value, deps, 'renderPlanKernel');
-        if (produced === null || produced === undefined) return null;
-        if (isRenderPlanCoreAdapter(produced)) {
-          adapter = produced;
-        } else {
-          try {
-            adapter = createRenderPlanCoreAdapter(produced);
-          } catch (error) {
-            if (isCoreTypedError(error)) throw error;
-            throw runtimeKernelError(
-              `deps.renderPlanKernel() factory did not return a render-plan core adapter or core binding: ${kernelErrorText(error)}`,
-              RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
-              { cause: error },
-            );
-          }
-        }
+    let adapter = null;
+    if (isRenderPlanCoreAdapter(value)) {
+      adapter = value;
+    } else if (typeof value === 'function') {
+      const produced = callKernelFactory(value, deps, 'renderPlanKernel');
+      if (produced === null || produced === undefined) return null;
+      if (isRenderPlanCoreAdapter(produced)) {
+        adapter = produced;
       } else {
-        const shape = kernelValueShape(value);
-        if (shape.kind !== 'none') {
-          throw runtimeKernelError(
-            'setRenderPlanKernel: a legacy render-plan kernel handle/bridge is not usable in renderPlanMode "kernel"; inject a render-plan core adapter (createRenderPlanCoreAdapter) or a raw unified-core binding',
-            RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
-          );
-        }
         try {
-          adapter = createRenderPlanCoreAdapter(value);
+          adapter = createRenderPlanCoreAdapter(produced);
         } catch (error) {
           if (isCoreTypedError(error)) throw error;
           throw runtimeKernelError(
-            `setRenderPlanKernel: value is not a render-plan core adapter or core binding: ${kernelErrorText(error)}`,
+            `deps.renderPlanKernel() factory did not return a render-plan core adapter or core binding: ${kernelErrorText(error)}`,
             RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
             { cause: error },
           );
         }
       }
-      if (adapter && adapter.disposed) {
-        throw runtimeKernelError('render-plan core adapter has been disposed', RUNTIME_KERNEL_ERROR_CODES.DISPOSED);
+    } else {
+      const shape = kernelValueShape(value);
+      if (shape.kind !== 'none') {
+        throw runtimeKernelError(
+          'setRenderPlanKernel: a legacy render-plan kernel handle/bridge is not usable; inject a render-plan core adapter (createRenderPlanCoreAdapter) or a raw unified-core binding',
+          RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
+        );
       }
-      renderPlanKernel = adapter;
-      kernelAdapter = adapter;
-      disposeHostAnimationSampler();
-      clearCachedPlan();
-      return renderPlanKernel;
+      try {
+        adapter = createRenderPlanCoreAdapter(value);
+      } catch (error) {
+        if (isCoreTypedError(error)) throw error;
+        throw runtimeKernelError(
+          `setRenderPlanKernel: value is not a render-plan core adapter or core binding: ${kernelErrorText(error)}`,
+          RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
+          { cause: error },
+        );
+      }
     }
-    throw runtimeKernelError(
-      'setRenderPlanKernel: render-plan kernel wiring requires renderPlanMode "kernel" with a core adapter or raw unified-core binding',
-      RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
-    );
+    if (adapter && adapter.disposed) {
+      throw runtimeKernelError('render-plan core adapter has been disposed', RUNTIME_KERNEL_ERROR_CODES.DISPOSED);
+    }
+    renderPlanKernel = adapter;
+    kernelAdapter = adapter;
+    disposeHostAnimationSampler();
+    clearCachedPlan();
+    return renderPlanKernel;
   }
 
   function disposeRenderPlanKernel() {
     if (!renderPlanKernel) return false;
     const kernel = renderPlanKernel;
     renderPlanKernel = null;
-    if (renderPlanMode === 'kernel') kernelAdapter = null;
+    kernelAdapter = null;
     disposeHostAnimationSampler();
     if (typeof kernel.dispose !== 'function') return false;
     try {
@@ -5674,7 +5661,7 @@ export function createAirRuntime(deps) {
       animState.forceNextRebuild = false;
       // M874: sticky paint displacements for this frame. Paint-only: the base
       // layoutOfFn / adopted boxes stay unscrolled; only the layoutOf handed
-      // to buildRenderPlan shifts. A scroll-only frame therefore never
+      // to the plan build shifts. A scroll-only frame therefore never
       // re-runs layout (render-only path above already gates that).
       let stickyDisplacements = null;
       try {
@@ -5752,82 +5739,55 @@ export function createAirRuntime(deps) {
           transitionStartMs: deps.transitionStartMs,
           transitionStyleOf: transitionStyleProvider || undefined,
           viewport,
-          gradTableBuilder: gradientTableBuilder,
         };
-        if (renderPlanMode === 'kernel') {
-          // M363 S2h-4: kernel-mode host sampling. The sampler runs once per
-          // kernel plan build (never on cached render-only reuse); the contract
-          // carries sampled rows, sampled output side tables and the JS-equivalent
-          // animation/transition meta that render-plan-core attaches to the plan.
-          const hostSampledAnimation = buildHostSampledAnimationForFrame(
-            planTimeMs,
-            viewport,
-            frameSideTables,
-            frameSideTablesV2,
+        if (!kernelAdapter) {
+          throw runtimeKernelError(
+            'render-plan mode is "kernel" but no render-plan core adapter is configured (inject deps.renderPlanCore / deps.unifiedCore core binding or a createRenderPlanCoreAdapter handle)',
+            RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE,
+            { mode: 'kernel' },
           );
-          if (hostSampledAnimation !== null) {
-            planInput.hostSampledAnimation = hostSampledAnimation;
-          }
         }
-        let usedKernelPlan = false;
-        if (renderPlanMode === 'kernel') {
-          if (!kernelAdapter) {
-            throw runtimeKernelError(
-              'render-plan mode is "kernel" but no render-plan core adapter is configured (inject deps.renderPlanCore / deps.unifiedCore core binding or a createRenderPlanCoreAdapter handle)',
-              RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE,
-              { mode: 'kernel' },
-            );
-          }
-          if (kernelAdapter.disposed) {
-            throw runtimeKernelError(
-              'render-plan mode is "kernel" but the configured render-plan core adapter has been disposed',
-              RENDER_PLAN_CORE_ERROR.DISPOSED,
-              { mode: 'kernel' },
-            );
-          }
-          let kernelResult = null;
-          try {
-            kernelResult = kernelAdapter.buildPlan(planInput);
-          } catch (error) {
-            if (isCoreTypedError(error)) {
-              recordKernelFailClosed(error, phase);
-            }
-            throw error;
-          }
-          if (kernelResult !== null) {
-            plan = kernelResult.plan;
-            drawPlan = kernelResult.drawPlan;
-            packed = kernelResult.packed;
-            drawPacked = kernelResult.drawPacked;
-            kernelPlanBuilds += 1;
-            usedKernelPlan = true;
-          }
+        if (kernelAdapter.disposed) {
+          throw runtimeKernelError(
+            'render-plan mode is "kernel" but the configured render-plan core adapter has been disposed',
+            RENDER_PLAN_CORE_ERROR.DISPOSED,
+            { mode: 'kernel' },
+          );
         }
-        if (!usedKernelPlan) {
-          plan = buildRenderPlan(planInput);
-          // `air-render` must not draw BACKDROP_BLUR items as textured quads: they are composite-pass
-          // inputs. Pack the renderer draw view (unchanged when the plan has no backdrop-blur item) and
-          // keep the full plan for the composite hook.
-          const planGroupsForDraw = Array.isArray(plan.groups) ? plan.groups : EMPTY_FRAME_LIST;
-          drawPlan = hookOwnsGroupContent && planGroupsForDraw.length > 0
-            ? createDrawRenderPlan(plan, { excludeGroupContent: true })
-            : createDrawRenderPlan(plan);
-          packed = packRenderPlan(plan, basePackOptions);
-          drawPacked = packed;
-          if (drawPlan !== plan) {
-            // `packOptions.target` belongs to the full-plan pack handed to composite; packing the
-            // draw view into the same buffer would overwrite the full instances starting at index 0.
-            let drawPackOptions = basePackOptions;
-            if (basePackOptions.target instanceof Float32Array) {
-              const needed = drawPlan.items.length * INSTANCE_STRIDE_FLOATS;
-              if (!drawPackScratch || drawPackScratch.length < needed) {
-                drawPackScratch = new Float32Array(needed);
-              }
-              drawPackOptions = { ...basePackOptions, target: drawPackScratch };
-            }
-            drawPacked = packRenderPlan(drawPlan, drawPackOptions);
-          }
+        // M363 S2h-4: kernel-mode host sampling. The sampler runs once per
+        // kernel plan build (never on cached render-only reuse); the contract
+        // carries sampled rows, sampled output side tables and the JS-equivalent
+        // animation/transition meta that render-plan-core attaches to the plan.
+        const hostSampledAnimation = buildHostSampledAnimationForFrame(
+          planTimeMs,
+          viewport,
+          frameSideTables,
+          frameSideTablesV2,
+        );
+        if (hostSampledAnimation !== null) {
+          planInput.hostSampledAnimation = hostSampledAnimation;
         }
+        let kernelResult = null;
+        try {
+          kernelResult = kernelAdapter.buildPlan(planInput);
+        } catch (error) {
+          if (isCoreTypedError(error)) {
+            recordKernelFailClosed(error, phase);
+          }
+          throw error;
+        }
+        if (kernelResult === null) {
+          throw runtimeKernelError(
+            'render-plan core adapter buildPlan returned null (the JS render-plan planner is retired)',
+            RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE,
+            { mode: 'kernel' },
+          );
+        }
+        plan = kernelResult.plan;
+        drawPlan = kernelResult.drawPlan;
+        packed = kernelResult.packed;
+        drawPacked = kernelResult.drawPacked;
+        kernelPlanBuilds += 1;
         cacheCleanRenderOnlyPlan(plan, drawPlan, packed, drawPacked, viewport, stickyDisplacements, frameSideTables, frameSideTablesV2);
       }
       const buildMs = elapsed(buildT0);
