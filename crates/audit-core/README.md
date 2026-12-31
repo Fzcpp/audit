@@ -182,8 +182,8 @@ ABI 3 / `0x1ffe`, `196` exports / ABI 4 / `0x7ffe`):
     0x40000000` (11 style inline-parse exports)
   - bit 0 and bit 31 reserved (must be 0); known mask `0x7ffffffe`
     (`KNOWN_CAPABILITIES`), namespace mask stays `0x71e`
-- 0 imports, one shared `memory`; 277 exports = 274 function exports
-  (2 core + 7 arena + 53 layout + 55 style + 101 render-plan + 18 font +
+- 0 imports, one shared `memory`; 280 exports = 277 function exports
+  (2 core + 7 arena + 53 layout + 58 style + 101 render-plan + 18 font +
   11 hit + 15 svg + 12 anim) + `memory`, `__data_end`, `__heap_base`. Exact
   single surface (no optional group).
 - Namespace ABI versions: layout 2, style 1, render-plan 3, hit 1, svg 1,
@@ -192,9 +192,11 @@ ABI 3 / `0x1ffe`, `196` exports / ABI 4 / `0x7ffe`):
   `air_style_selector_abi_version`, `air_style_selector_query_abi_version`,
   `air_style_value_abi_version`, `air_style_inline_abi_version`,
   `air_svg_query_abi_version` = 1; `sticky-v1` has no version export).
-- The 81 aggregated v5 exports: 5 layout text-layout + 4 layout sticky-v1,
+- The 84 aggregated v5 exports: 5 layout text-layout + 4 layout sticky-v1,
   8 style selector-parse + 5 style selector-query + 11 style values-parse +
-  11 style inline-parse, 28 render-plan (4 S2f + 3 S2i Stage B + 2 GEOM-1
+  11 style inline-parse + 3 style clip-geometry-box (2 refbox map exports
+  plus the linked `#[no_mangle]` test probe `air_style_clip_parse_box_kind`,
+  all folded under `CAP_STYLE`, no new capability bit), 28 render-plan (4 S2f + 3 S2i Stage B + 2 GEOM-1
   clip + 3 COMP-1 filter-matrix + 3 GEOM-2 bg-geometry + 3 COMP-1a
   filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d group-bounds), 6 SVG
   query and 3 font atlas-plan.
@@ -232,8 +234,9 @@ ABI 3 / `0x1ffe`, `196` exports / ABI 4 / `0x7ffe`):
   abi-v2), `audit-layout-kernel/sticky-v1`,
   `audit-style-kernel/selector-parse`, `audit-style-kernel/selector-query`,
   `audit-style-kernel/values-parse`, `audit-style-kernel/inline-parse`,
+  `audit-style-kernel/clip-geometry-box`,
   `audit-svg-kernel/svg-query` and `audit-font-shaper/atlas-plan` (render 101 /
-  layout 53 / style 55 / svg 15 / font 18 / 274 functions / 277 exports / caps
+  layout 53 / style 58 / svg 15 / font 18 / 277 functions / 280 exports / caps
   `0x7ffffffe`).
 - `src/lib.rs` — core ABI version/capability constants (v1 `1` / `0x7e` by
   default; v2 `2` / `0xffe` under feature `abi-v2`; v3 `3` / `0x1ffe` with
@@ -295,7 +298,7 @@ ABI 3 / `0x1ffe`, `196` exports / ABI 4 / `0x7ffe`):
   tests pin the 44 / 20 / 55 / 7 export tables, 175-function union, `0x1ffe`
   capabilities and the live `air_arena_*` registry exports (including a
   `handoff::publish` round-trip); v4 and v5 live-linkage tests pin the 73 /
-  101 render tables, the 53 / 55 / 15 / 18 v5 namespace tables, the 274-function
+  101 render tables, the 53 / 58 / 15 / 18 v5 namespace tables, the 277-function
   union and the `0x7ffe` / `0x7ffffffe` capability masks.
 - `scripts/build-wasm.mjs` — offline/locked wasm release build, dist install,
   verification, and optional two-build determinism check (`--abi 1|2|3|4|5`,
@@ -303,7 +306,7 @@ ABI 3 / `0x1ffe`, `196` exports / ABI 4 / `0x7ffe`):
 - `scripts/verify-wasm.mjs` — 0-import / exact-112-export (v1) or
   exact-159-export (v2) or v3 (base 175 exports / 172 functions, optional
   content-info trio all-or-nothing accepted -> 178 exports / 175 functions)
-  or v4 (196 exports / 193 functions / `0x7ffe`) or v5 (277 exports / 274
+  or v4 (196 exports / 193 functions / `0x7ffe`) or v5 (280 exports / 277
   functions / `0x7ffffffe`)
   / ABI behavior verifier for
   `dist/audit_core.wasm`, `dist-v2/audit_core.wasm`,
@@ -337,8 +340,8 @@ ABI 3 / `0x1ffe`, `196` exports / ABI 4 / `0x7ffe`):
   required / ABI 4 / `0x7ffe`) and its Brotli twin and manifest.
 - `dist-v5/audit_core.wasm` + `dist-v5/audit_core.wasm.br` +
   `dist-v5/wasm-core-pack.manifest.json` — committed deterministic core ABI
-  v5 artifact (M396, refreshed by M439, M456 and M518; 277 exports / 274
-  functions / render 101 / layout 53 / style 55 / svg 15 / font 18 / ABI 5 /
+  v5 artifact (M396, refreshed by M439, M456, M518 and M531; 280 exports / 277
+  functions / render 101 / layout 53 / style 58 / svg 15 / font 18 / ABI 5 /
   `0x7ffffffe`) and its Brotli twin and manifest.
 
 ## Build and test

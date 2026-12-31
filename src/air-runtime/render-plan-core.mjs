@@ -31,7 +31,7 @@
  *     render kernel ABI version must be 3;
  *   - required render exports on ABI 5: the 55-export abi-v3 base
  *     (`CORE_RENDER_EXPORTS_V3`, the exact hard-required subset of the
- *     committed dist-v5 242-export surface; the 43-export surface lacks
+ *     committed dist-v5 280-export surface; the 43-export surface lacks
  *     RENDER_EXT and fails closed). The additive abi-v4 S2e exports (13),
  *     abi-v5 S2d exports (5), abi-v6 S2f exports (4), abi-v7 S2i exports (3),
  *     abi-v8 GEOM-1 exports (2), abi-v9 COMP-1 filter-matrix exports (3),
@@ -427,6 +427,7 @@ import { NODE_FLAGS } from '../air-contracts/abi.mjs';
 import { SVG_NS } from '../air-vnode/helpers.mjs';
 import { decodeUst1 } from '../air-contracts/ust1-codec.mjs';
 import { legacyBackgroundLayersFromV2Row, styleV2MetaOf } from './style-record-v2-normalize.mjs';
+import { getStyleCoreRowIndex } from '../air-style/style-core-adapter.mjs';
 import { packUst1SideTables } from './anim-kernel-adapter.mjs';
 import { decodeOutputSideTables } from './anim-kernel-adapter.mjs';
 import { composeFilterMatrices, filterMatrixFor } from '../air-composite/filters.mjs';
@@ -453,7 +454,7 @@ export const RENDER_PLAN_CORE_RENDER_ABI_VERSION = 3;
 export const RENDER_PLAN_CORE_CORE_ABI_VERSION_V4 = 4;
 export const RENDER_PLAN_CORE_CORE_ABI_VERSION_V5 = 5;
 // S5-7b (M496): the adapter binds unified core ABI 5 only (committed dist-v5:
-// 277 exports, capabilities 0x7ffffffe). ABI 2/3/4 bindings fail closed with
+// 280 exports, capabilities 0x7ffffffe). ABI 2/3/4 bindings fail closed with
 // CORE_ABI_VERSION_UNSUPPORTED.
 export const RENDER_PLAN_CORE_SUPPORTED_CORE_ABI = Object.freeze([
   RENDER_PLAN_CORE_CORE_ABI_VERSION_V5,
@@ -473,7 +474,7 @@ export const RENDER_PLAN_CORE_CAPABILITY_V4 = Object.freeze({
   KNOWN_MASK: 0x7ffe,
 });
 // Core ABI v5 capability bits (M396 / crates/audit-core ABI.md §13.3, M439
-// 0xfffffe, M456 0x3fffffe, M518 0x7ffffffe): the v4 bits 1..14 plus additive
+// 0xfffffe, M456 0x7ffffffe, M518 0x7ffffffe): the v4 bits 1..14 plus additive
 // feature bits 15..21 and bits 22 CAP_RENDER_FILTER_MATRIX 0x400000 (abi-v9
 // COMP-1 aggregated into dist-v5), 23 CAP_RENDER_BG_GEOMETRY 0x800000 (abi-v10
 // GEOM-2 aggregated into dist-v5), 24 CAP_LAYOUT_STICKY_V1 0x1000000 (layout
@@ -508,7 +509,7 @@ export const RENDER_PLAN_CORE_REQUIRED_CAPABILITIES = Object.freeze(
 );
 // S5-7b (M496): the adapter binds core ABI 5 only. The required render export
 // set on ABI 5 is the 55-export abi-v3 base (the exact hard-required subset of
-// the committed dist-v5 277-export surface); the additive S2d/S2e/S2f/S2i/
+// the committed dist-v5 280-export surface); the additive S2d/S2e/S2f/S2i/
 // abi-v9/abi-v10/abi-v11 slices stay export feature-detected. The historical
 // per-ABI constants stay exported as pinned historical values only.
 export const RENDER_PLAN_CORE_REQUIRED_EXPORTS_43 = Object.freeze([
@@ -806,6 +807,29 @@ export const CLIP_REFBOX_KIND = Object.freeze({
   CONTENT_BOX: 3,
   FILL_BOX: 4,
   STROKE_BOX: 5,
+});
+// M531: style kernel per-node clip reference-box map exports (linked into the
+// unified core under the style namespace, `clip-geometry-box` Cargo feature).
+// The kernel exposes a packed `[nodeIndex, code, ...]` u32 map rebuilt at the
+// start of every style resolve: `nodeIndex` is the 0-based node row index on
+// `air_style_styles_ptr` (node 0 = tree root), `code` is the CSS
+// reference-box code 1 border-box / 2 padding-box / 3 content-box / 4
+// fill-box / 5 stroke-box. Absence means the CSS default border-box. Render
+// staging translates the CSS codes to the render-kernel kinds (1->1, 2->2,
+// 3->3, 4->3 fill-box used value = content box, 5->1 stroke-box used value =
+// border box). Both exports are feature-detected; a partial surface leaves
+// `styleRefboxMapAvailable` false and kernel-resolved rows keep the JS default
+// border-box kind.
+export const RENDER_PLAN_CORE_STYLE_REFBOX_MAP_EXPORTS = Object.freeze([
+  'air_style_clip_refbox_map_ptr',
+  'air_style_clip_refbox_map_len',
+]);
+export const CLIP_REFBOX_CODE_TO_KIND = Object.freeze({
+  1: CLIP_REFBOX_KIND.BORDER_BOX,
+  2: CLIP_REFBOX_KIND.PADDING_BOX,
+  3: CLIP_REFBOX_KIND.CONTENT_BOX,
+  4: CLIP_REFBOX_KIND.CONTENT_BOX,
+  5: CLIP_REFBOX_KIND.BORDER_BOX,
 });
 // M431 COMP-1 phase 2 (kernel Cargo feature `abi-v9`, export
 // feature-detected): the kernel composes the per-filter-state 3x3 colour
@@ -1159,6 +1183,7 @@ export const RENDER_PLAN_CORE_ERROR = Object.freeze({
   STAGING_UNSUPPORTED_SEGMENT: 'STAGING_UNSUPPORTED_SEGMENT',
   HANDOFF_UNAVAILABLE: 'HANDOFF_UNAVAILABLE',
   HANDOFF_REJECTED: 'HANDOFF_REJECTED',
+  STYLE_REFBOX_MAP_INVALID: 'STYLE_REFBOX_MAP_INVALID',
 });
 
 export class RenderPlanCoreError extends Error {
@@ -1656,6 +1681,24 @@ export function validateRenderPlanCoreBinding(coreInput) {
     }
     clipRefboxAvailable = true;
   }
+  // M531: style kernel clip reference-box map export feature-detection. Both
+  // map exports must be callable; a partial surface leaves
+  // `styleRefboxMapAvailable` false so kernel-resolved style rows keep the
+  // CSS default border-box kind and the map exports are never called.
+  const styleRefboxMapFns = {};
+  let styleRefboxMapAvailable = false;
+  if (clipRefboxAvailable) {
+    let presentAll = true;
+    for (const name of RENDER_PLAN_CORE_STYLE_REFBOX_MAP_EXPORTS) {
+      const res = readProp(exportsObj, name);
+      if (!res.ok || typeof res.value !== 'function') {
+        presentAll = false;
+        break;
+      }
+      styleRefboxMapFns[name] = res.value;
+    }
+    styleRefboxMapAvailable = presentAll;
+  }
   // composed filter-matrix table. All 3 entry points must be functions and
   // the row-stride probe must report 20 f32 words; a partial surface (an
   // abi-v8-or-lower kernel export surface; dist-v5 carries the abi-v9
@@ -1783,6 +1826,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
     s2fAvailable,
     s2iAvailable,
     clipRefboxAvailable,
+    styleRefboxMapAvailable,
     filterMatrixAvailable,
     bgGeometryAvailable,
     filterStepMatrixAvailable,
@@ -1795,6 +1839,8 @@ export function validateRenderPlanCoreBinding(coreInput) {
     bgLayerInfoStrideFloats,
     itemInstanceRangeStrideU32,
     clipRefboxStrideU32,
+    styleRefboxMapFns,
+    styleRefboxMapAvailable,
     filterMatrixStrideFloats,
     bgGeometryStrideFloats,
     filterStepMatrixStrideFloats,
@@ -1839,6 +1885,95 @@ export function createRenderPlanCoreAdapter(coreInput) {
       state.handle = handle;
     }
     return state.handle;
+  }
+
+  // M531: read the style kernel's packed `[nodeIndex, code, ...]` clip
+  // reference-box map from the bound unified core into a `Map<rowIndex, kind>`
+  // using the render-kernel reference-box kinds (CSS codes 1..5 translated
+  // 1->1, 2->2, 3->3, 4->3, 5->1). Read fresh after any style resolve: the
+  // pointer is valid only until the next resolve and `memory.grow` can detach
+  // earlier views, so the length/pointer pair is probed and the words are
+  // copied out immediately. Fails closed on malformed maps: odd word count,
+  // null pointer with non-zero length, unaligned/out-of-bounds span, or an
+  // out-of-range CSS code.
+  function readStyleRefboxMap() {
+    const fns = binding.styleRefboxMapFns;
+    let lenRaw;
+    let ptrRaw;
+    try {
+      lenRaw = fns.air_style_clip_refbox_map_len.call(e);
+      ptrRaw = fns.air_style_clip_refbox_map_ptr.call(e);
+    } catch (error) {
+      throw coreError(
+        `render-plan style clip-refbox map probe threw: ${errorText(error)}`,
+        RENDER_PLAN_CORE_ERROR.STYLE_REFBOX_MAP_INVALID,
+        { cause: error },
+      );
+    }
+    if (typeof lenRaw !== 'number' || !Number.isInteger(lenRaw) || lenRaw < 0 || lenRaw > 0xffffffff) {
+      throw coreError(
+        `air_style_clip_refbox_map_len() returned a non-u32 value: ${String(lenRaw)}`,
+        RENDER_PLAN_CORE_ERROR.STYLE_REFBOX_MAP_INVALID,
+        { length: lenRaw },
+      );
+    }
+    if (typeof ptrRaw !== 'number' || !Number.isInteger(ptrRaw) || ptrRaw < 0 || ptrRaw > 0xffffffff) {
+      throw coreError(
+        `air_style_clip_refbox_map_ptr() returned a non-u32 value: ${String(ptrRaw)}`,
+        RENDER_PLAN_CORE_ERROR.STYLE_REFBOX_MAP_INVALID,
+        { pointer: ptrRaw },
+      );
+    }
+    const len = lenRaw >>> 0;
+    const ptr = ptrRaw >>> 0;
+    if (len === 0) {
+      if (ptr !== 0) {
+        throw coreError(
+          `air_style_clip_refbox_map_ptr() returned ${ptr} for an empty map (expected 0)`,
+          RENDER_PLAN_CORE_ERROR.STYLE_REFBOX_MAP_INVALID,
+          { pointer: ptr, length: len },
+        );
+      }
+      return new Map();
+    }
+    if ((len % 2) !== 0) {
+      throw coreError(
+        `air_style_clip_refbox_map_len() returned odd word count ${len} (map is [nodeIndex, code] pairs)`,
+        RENDER_PLAN_CORE_ERROR.STYLE_REFBOX_MAP_INVALID,
+        { length: len },
+      );
+    }
+    if (ptr === 0) {
+      throw coreError(
+        `air_style_clip_refbox_map_ptr() returned 0 for a non-empty map (length ${len})`,
+        RENDER_PLAN_CORE_ERROR.STYLE_REFBOX_MAP_INVALID,
+        { pointer: ptr, length: len },
+      );
+    }
+    const bytes = len * 4;
+    const memoryBytes = memory.buffer.byteLength;
+    if (ptr % 4 !== 0 || !Number.isSafeInteger(ptr + bytes) || ptr + bytes > memoryBytes) {
+      throw coreError(
+        `air_style_clip_refbox_map span [${ptr}, ${ptr + bytes}) exceeds wasm memory (${memoryBytes} bytes)`,
+        RENDER_PLAN_CORE_ERROR.STYLE_REFBOX_MAP_INVALID,
+        { pointer: ptr, length: len, bytes, memoryBytes },
+      );
+    }
+    const words = new Uint32Array(memory.buffer, ptr, len).slice();
+    const out = new Map();
+    for (let i = 0; i < len; i += 2) {
+      const nodeIndex = words[i] >>> 0;
+      const code = words[i + 1] >>> 0;
+      if (code < 1 || code > 5) {
+        throw coreError(
+          `air_style_clip_refbox_map carries out-of-range CSS reference-box code ${code} for node index ${nodeIndex}`,
+          RENDER_PLAN_CORE_ERROR.STYLE_REFBOX_MAP_INVALID,
+          { nodeIndex, code },
+        );
+      }
+      out.set(nodeIndex, CLIP_REFBOX_CODE_TO_KIND[code]);
+    }
+    return out;
   }
 
   function readProtocolError(handle) {
@@ -2296,6 +2431,12 @@ export function createRenderPlanCoreAdapter(coreInput) {
 
   function runBuild(input, segments) {
     assertOpen();
+    // M531: read the style kernel's per-node clip reference-box map ONCE per
+    // render-plan build into a plain lookup (row index -> render refbox kind).
+    // The style kernel rebuilds the map at the start of every resolve and the
+    // pointer is only valid until the next resolve, so it is read fresh here
+    // and never cached across builds. Malformed maps fail closed.
+    const styleRefboxMap = binding.styleRefboxMapAvailable ? readStyleRefboxMap() : null;
     const prepared = preparePlanInput(input, {
       coreAbiVersion: binding.coreAbiVersion,
       handoffAvailable: binding.handoffAvailable,
@@ -2305,6 +2446,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
       s2eAvailable: binding.s2eAvailable,
       s2fAvailable: binding.s2fAvailable,
       clipRefboxAvailable: binding.clipRefboxAvailable,
+      styleRefboxMap,
     });
     const handle = ensureSession();
     let status = e.air_render_set_viewport(
@@ -2537,6 +2679,9 @@ export function createRenderPlanCoreAdapter(coreInput) {
     // M502 GEOM-1: same non-enumerable convention for the abi-v8 clip refbox
     // staging feature detection.
     Object.defineProperty(info, 'clipRefboxAvailable', { value: binding.clipRefboxAvailable, enumerable: false });
+    // M531: same non-enumerable convention for the style kernel clip refbox
+    // map feature detection (`air_style_clip_refbox_map_ptr` / `_len`).
+    Object.defineProperty(info, 'styleRefboxMapAvailable', { value: binding.styleRefboxMapAvailable, enumerable: false });
     // M431 COMP-1: same non-enumerable convention for the abi-v9 composed
     // filter-matrix table feature detection.
     Object.defineProperty(info, 'filterMatrixAvailable', { value: binding.filterMatrixAvailable, enumerable: false });
@@ -2564,6 +2709,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     get s2fAvailable() { return binding.s2fAvailable; },
     get s2iAvailable() { return binding.s2iAvailable; },
     get clipRefboxAvailable() { return binding.clipRefboxAvailable; },
+    get styleRefboxMapAvailable() { return binding.styleRefboxMapAvailable; },
     get filterMatrixAvailable() { return binding.filterMatrixAvailable; },
     get bgGeometryAvailable() { return binding.bgGeometryAvailable; },
     get filterStepMatrixAvailable() { return binding.filterStepMatrixAvailable; },
@@ -3070,18 +3216,31 @@ function clipRefBoxKeywordOf(rec) {
   return '';
 }
 
-function clipRefboxKindForRecord(rec) {
+function clipRefboxKindForRecord(rec, styleRefboxMap) {
   if (!rec || rec.kind !== 0) return CLIP_REFBOX_KIND.NONE;
   if (!rec.stagedRow || (rec.stagedRow[111] >>> 0) === 0) return CLIP_REFBOX_KIND.NONE;
   if (!rec.rect || !(rec.rect.w > 0) || !(rec.rect.h > 0)) return CLIP_REFBOX_KIND.NONE;
   const keyword = clipRefBoxKeywordOf(rec);
-  if (keyword === '') return CLIP_REFBOX_KIND.BORDER_BOX;
-  const kind = CLIP_REFBOX_STYLE_KEYWORD_TO_KIND[keyword];
-  return kind === undefined ? CLIP_REFBOX_KIND.BORDER_BOX : kind;
+  if (keyword !== '') {
+    const kind = CLIP_REFBOX_STYLE_KEYWORD_TO_KIND[keyword];
+    return kind === undefined ? CLIP_REFBOX_KIND.BORDER_BOX : kind;
+  }
+  // M531: no JS WeakMap keyword (kernel-resolved row, or a plain shape). When
+  // the bound core carries the style kernel's per-node refbox map, look the
+  // node's exact 0-based kernel row index up: an explicit geometry-box code
+  // wins, and absence means the CSS default border-box (never "no clip").
+  if (styleRefboxMap !== null && rec.styleSourceRow) {
+    const rowIndex = getStyleCoreRowIndex(rec.styleSourceRow);
+    if (rowIndex !== undefined) {
+      const mapped = styleRefboxMap.get(rowIndex);
+      if (mapped !== undefined) return mapped;
+    }
+  }
+  return CLIP_REFBOX_KIND.BORDER_BOX;
 }
 
-function clipRefboxPlanForRecord(rec) {
-  const kind = clipRefboxKindForRecord(rec);
+function clipRefboxPlanForRecord(rec, styleRefboxMap) {
+  const kind = clipRefboxKindForRecord(rec, styleRefboxMap);
   if (kind === CLIP_REFBOX_KIND.NONE) return null;
   const rect = rec.rect;
   if (!(rect.w > 0) || !(rect.h > 0)) return null;
@@ -5689,6 +5848,11 @@ export function preparePlanInput(input, env = {}) {
   // staging (`air_render_set_clip_refbox`); without them the kernel resolves
   // clip shapes against the UST1 clip row's stored refBox.
   const clipRefboxEnabled = env.clipRefboxAvailable === true;
+  // M531: style kernel per-node clip reference-box map (`[nodeIndex, code]`
+  // rows read from `air_style_clip_refbox_map_ptr` / `_len` once per build).
+  // Only consulted for kernel-resolved style rows whose WeakMap keyword side
+  // channel is empty; absence from the map is the CSS default border-box.
+  const styleRefboxMap = env.styleRefboxMap instanceof Map ? env.styleRefboxMap : null;
   const resourceMapInput = input.resourceMap !== undefined && input.resourceMap !== null ? input.resourceMap : null;
   // nodeId -> { quadKind, resourceId, src, resource, natural, normalized, rect }
   const s2dNodeBindings = new Map();
@@ -7126,15 +7290,22 @@ export function preparePlanInput(input, env = {}) {
   // -> border box used values; see CLIP_REFBOX_STYLE_KEYWORD_TO_KIND). Node rows
   // without a staged clip keep kind 0. Every clipped row therefore uses kind
   // 1/2/3 so the kernel never falls back to the placeholder stored refBox.
+  // M531: kernel-resolved style rows (no JS WeakMap keyword) take their kind
+  // from the style kernel's per-node clip refbox map keyed by the row's exact
+  // 0-based kernel index (see clipRefboxKindForRecord). The rows are rebuilt
+  // fresh on every build (`nodeWords`/`styleWords` are new typed arrays per
+  // build and every build calls `air_render_set_clip_refbox`, row_count 0
+  // clearing the session table), so reused node indices never inherit an
+  // earlier tree's box.
   const clipRefboxWords = (() => {
     if (!clipRefboxEnabled) return null;
-    const hasAny = nodes.some((rec) => clipRefboxKindForRecord(rec) !== 0);
+    const hasAny = nodes.some((rec) => clipRefboxKindForRecord(rec, styleRefboxMap) !== 0);
     if (!hasAny) return null;
     const words = new Uint32Array(nodes.length * CLIP_REFBOX_STRIDE_U32);
     let stagedRows = 0;
     for (let i = 0; i < nodes.length; i += 1) {
       const rec = nodes[i];
-      const plan = clipRefboxPlanForRecord(rec);
+      const plan = clipRefboxPlanForRecord(rec, styleRefboxMap);
       if (plan === null) continue;
       const base = i * CLIP_REFBOX_STRIDE_U32;
       words[base] = plan.kind >>> 0;

@@ -72,9 +72,11 @@ abi-v4 = [
 #     air_style_selector_query_* -> style 33),
 #   audit-style-kernel/values-parse (M489: 11 air_style_value_* -> style 44),
 #   audit-style-kernel/inline-parse (M501: 11 air_style_inline_* -> style 55),
+#   audit-style-kernel/clip-geometry-box (M514/M519/M531: 2 air_style_clip_*
+#     refbox map exports -> style 57),
 #   audit-svg-kernel/svg-query (6 air_svg_query_* -> svg 15),
 #   audit-font-shaper/atlas-plan (3 fs_atlas_plan* -> font 18).
-# Exact single surface: 274 functions / 277 exports, caps 0x7ffffffe (bits
+# Exact single surface: 276 functions / 279 exports, caps 0x7ffffffe (bits
 # 1..30: the v4 bits plus bit 15 CAP_RENDER_S2F_CONTEXT 0x8000, bit 16
 # CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17 CAP_RENDER_GEOM_CLIP 0x20000,
 # bit 18 CAP_LAYOUT_TEXT 0x40000, bit 19 CAP_STYLE_SELECTOR_PARSE 0x80000,
@@ -84,7 +86,8 @@ abi-v4 = [
 # CAP_STYLE_SELECTOR_QUERY 0x2000000, bit 26 CAP_RENDER_FILTER_STEP_MATRIX
 # 0x4000000, bit 27 CAP_RENDER_BG_CONIC 0x8000000, bit 28
 # CAP_RENDER_GROUP_BOUNDS 0x10000000, bit 29 CAP_STYLE_VALUES_PARSE 0x20000000
-# and bit 30 CAP_STYLE_INLINE_PARSE 0x40000000). Off by default so the v1
+# and bit 30 CAP_STYLE_INLINE_PARSE 0x40000000; the clip refbox map exports
+# fold under CAP_STYLE with no new capability bit). Off by default so the v1
 # (112 / 0x7e), v2 (159 / 0xffe), v3 (178 / 0x1ffe) and v4 (196 / 0x7ffe)
 # artifacts keep their surfaces unchanged.
 abi-v5 = [
@@ -96,6 +99,7 @@ abi-v5 = [
   "audit-style-kernel/selector-query",
   "audit-style-kernel/values-parse",
   "audit-style-kernel/inline-parse",
+  "audit-style-kernel/clip-geometry-box",
   "audit-svg-kernel/svg-query",
   "audit-font-shaper/atlas-plan",
 ]

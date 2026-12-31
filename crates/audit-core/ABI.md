@@ -51,35 +51,38 @@ v2/v3/v4 artifacts against the current kernels, see §10.11/§11.11/§12.7).
 
 Core ABI version 5 (M396; M439 aggregates render `abi-v10`; M456 adds layout
 `sticky-v1` and style `selector-query`; M518 aggregates render `abi-v13` and
-style `values-parse` + `inline-parse`) is an opt-in Cargo feature `abi-v5`
-(default off; implies `abi-v4`): it aggregates every default-off kernel
-feature slice into one exact profile — render-plan `abi-v13` (implies
-`abi-v12` -> `abi-v11` -> `abi-v10` -> `abi-v9` -> `abi-v8` -> `abi-v7` ->
-`abi-v6` -> `abi-v5` -> `abi-v4` -> `abi-v3` -> `abi-v2`; 4 S2f + 3 S2i
-Stage B + 2 GEOM-1 clip + 3 COMP-1 filter-matrix + 3 GEOM-2 bg-geometry + 3
-COMP-1a filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d group-bounds
-exports on top of the 73 v4 render functions = 101), layout `text-layout-v1`
-(5 additive text-layout exports) and `sticky-v1` (4 additive sticky
-displacement exports) (= 53 layout functions), style `selector-parse` (8
-additive selector-parse exports), `selector-query` (5 additive VNODE-1b query
-exports, implies `selector-parse`), `values-parse` (11 additive PARSE-1d
-value-parser exports) and `inline-parse` (11 additive PARSE-1c inline CSSOM
-exports) (= 55 style functions), SVG `svg-query` (6 additive SVG query
-exports = 15 SVG functions) and font-shaper `atlas-plan` (3 additive
-atlas-plan exports = 18 font functions) — producing **274 function exports +
-3 linker exports = 277 exports**, `air_core_abi_version() == 5` and
-`air_core_capabilities() == 0x7ffffffe` (bits 1..30: the v4 bits plus bit 15
-`CAP_RENDER_S2F_CONTEXT` `0x8000`, bit 16 `CAP_RENDER_S2I_INSTANCE_RANGE`
-`0x10000`, bit 17 `CAP_RENDER_GEOM_CLIP` `0x20000`, bit 18 `CAP_LAYOUT_TEXT`
-`0x40000`, bit 19 `CAP_STYLE_SELECTOR_PARSE` `0x80000`, bit 20
-`CAP_SVG_QUERY` `0x100000`, bit 21 `CAP_FONT_ATLAS_PLAN` `0x200000`, bit 22
-`CAP_RENDER_FILTER_MATRIX` `0x400000`, bit 23 `CAP_RENDER_BG_GEOMETRY`
-`0x800000`, bit 24 `CAP_LAYOUT_STICKY_V1` `0x1000000`, bit 25
-`CAP_STYLE_SELECTOR_QUERY` `0x2000000`, bit 26
-`CAP_RENDER_FILTER_STEP_MATRIX` `0x4000000`, bit 27 `CAP_RENDER_BG_CONIC`
-`0x8000000`, bit 28 `CAP_RENDER_GROUP_BOUNDS` `0x10000000`, bit 29
-`CAP_STYLE_VALUES_PARSE` `0x20000000` and bit 30 `CAP_STYLE_INLINE_PARSE`
-`0x40000000`). §13 specifies the additive v5 surface and its committed
+style `values-parse` + `inline-parse`; M531 adds style `clip-geometry-box`)
+is an opt-in Cargo feature `abi-v5` (default off; implies `abi-v4`): it
+aggregates every default-off kernel feature slice into one exact profile —
+render-plan `abi-v13` (implies `abi-v12` -> `abi-v11` -> `abi-v10` -> `abi-v9`
+-> `abi-v8` -> `abi-v7` -> `abi-v6` -> `abi-v5` -> `abi-v4` -> `abi-v3` ->
+`abi-v2`; 4 S2f + 3 S2i Stage B + 2 GEOM-1 clip + 3 COMP-1 filter-matrix + 3
+GEOM-2 bg-geometry + 3 COMP-1a filter-step-matrix + 3 COMP-1b bg-conic + 7
+COMP-1d group-bounds exports on top of the 73 v4 render functions = 101),
+layout `text-layout-v1` (5 additive text-layout exports) and `sticky-v1` (4
+additive sticky displacement exports) (= 53 layout functions), style
+`selector-parse` (8 additive selector-parse exports), `selector-query` (5
+additive VNODE-1b query exports, implies `selector-parse`), `values-parse`
+(11 additive PARSE-1d value-parser exports), `inline-parse` (11 additive
+PARSE-1c inline CSSOM exports) and `clip-geometry-box` (2 additive per-node
+clip reference-box map exports plus the linked `#[no_mangle]` test probe
+`air_style_clip_parse_box_kind`) (= 58 style functions), SVG `svg-query` (6
+additive SVG query exports = 15 SVG functions) and font-shaper `atlas-plan`
+(3 additive atlas-plan exports = 18 font functions) — producing **277
+function exports + 3 linker exports = 280 exports**,
+`air_core_abi_version() == 5` and `air_core_capabilities() == 0x7ffffffe`
+(bits 1..30: the v4 bits plus bit 15 `CAP_RENDER_S2F_CONTEXT` `0x8000`, bit
+16 `CAP_RENDER_S2I_INSTANCE_RANGE` `0x10000`, bit 17 `CAP_RENDER_GEOM_CLIP`
+`0x20000`, bit 18 `CAP_LAYOUT_TEXT` `0x40000`, bit 19
+`CAP_STYLE_SELECTOR_PARSE` `0x80000`, bit 20 `CAP_SVG_QUERY` `0x100000`, bit
+21 `CAP_FONT_ATLAS_PLAN` `0x200000`, bit 22 `CAP_RENDER_FILTER_MATRIX`
+`0x400000`, bit 23 `CAP_RENDER_BG_GEOMETRY` `0x800000`, bit 24
+`CAP_LAYOUT_STICKY_V1` `0x1000000`, bit 25 `CAP_STYLE_SELECTOR_QUERY`
+`0x2000000`, bit 26 `CAP_RENDER_FILTER_STEP_MATRIX` `0x4000000`, bit 27
+`CAP_RENDER_BG_CONIC` `0x8000000`, bit 28 `CAP_RENDER_GROUP_BOUNDS`
+`0x10000000`, bit 29 `CAP_STYLE_VALUES_PARSE` `0x20000000` and bit 30
+`CAP_STYLE_INLINE_PARSE` `0x40000000`; the 2 clip refbox map exports fold
+under `CAP_STYLE`). §13 specifies the additive v5 surface and its committed
 artifact `dist-v5/audit_core.wasm`; the v1, v2, v3 and v4 artifacts and
 contracts stay unchanged.
 
@@ -1533,11 +1536,12 @@ feature slice: the render-plan kernel's `abi-v13` (implies render `abi-v12` ->
 `abi-v5` -> `abi-v4` -> `abi-v3` -> `abi-v2`), the layout kernel's
 `text-layout-v1` (implies layout `abi-v2`) and `sticky-v1`, the style
 kernel's `selector-parse`, `selector-query` (implies `selector-parse`),
-`values-parse` and `inline-parse`, the SVG kernel's `svg-query`, and the
-font-shaper's `atlas-plan`. `ABI_VERSION` is `5`, `air_core_abi_version()`
-returns `5`, and `air_core_capabilities()` returns `0x7ffffffe`. The v1
-(§1–§9), v2 (§10), v3 (§11) and v4 (§12) contracts stay authoritative for
-their profiles and their committed artifacts stay byte-identical.
+`values-parse`, `inline-parse` and `clip-geometry-box`, the SVG kernel's
+`svg-query`, and the font-shaper's `atlas-plan`. `ABI_VERSION` is `5`,
+`air_core_abi_version()` returns `5`, and `air_core_capabilities()` returns
+`0x7ffffffe`. The v1 (§1–§9), v2 (§10), v3 (§11) and v4 (§12) contracts stay
+authoritative for their profiles and their committed artifacts stay
+byte-identical.
 
 ### 13.1 Cargo feature wiring
 
@@ -1553,6 +1557,7 @@ abi-v5 = [
   "audit-style-kernel/selector-query",
   "audit-style-kernel/values-parse",
   "audit-style-kernel/inline-parse",
+  "audit-style-kernel/clip-geometry-box",
   "audit-svg-kernel/svg-query",
   "audit-font-shaper/atlas-plan",
 ]
@@ -1572,7 +1577,10 @@ its `abi-v9` / `abi-v10` tables (M415 / M424); M518 adds the render kernel's
 `abi-v13` aggregation (its `core_embed` already carries the `abi-v11` /
 `abi-v12` / `abi-v13` tables from M478 / M488 / M506) and the style kernel's
 `values-parse` / `inline-parse` features (its `core_embed` already carries
-the `VALUES_PARSE` / `INLINE_PARSE` tables from M489 / M501); the SVG
+the `VALUES_PARSE` / `INLINE_PARSE` tables from M489 / M501); M531 adds the
+style kernel's `clip-geometry-box` feature (its `core_embed` already carries
+the `CLIP_GEOMETRY_BOX` map table from M519, +2 exports folded under
+`CAP_STYLE` with no new capability bit); the SVG
 kernel's `core_embed::force_link_query` hook is invoked by `src/svg.rs`
 under `abi-v5`. Namespace ABI versions are unchanged:
 `air_render_abi_version()` stays `3`, `air_layout_abi_version()` stays `2`,
@@ -1583,24 +1591,24 @@ additive v5 slices carry their own slice version exports
 `air_style_inline_abi_version()` and `air_svg_query_abi_version()` all
 return `1`; `sticky-v1` has no version export).
 
-### 13.2 Union export count under `abi-v5` (274 functions)
+### 13.2 Union export count under `abi-v5` (277 functions)
 
 | Namespace | Prefix | Functions | Capability | Source |
 | --- | --- | --- | --- | --- |
 | Core | `air_core_` | 2 | — | `src/lib.rs` |
 | Arena handoff registry | `air_arena_` | 7 | `0x1000` (`CAP_ARENA_HANDOFF`) | `src/arena_handoff.rs` |
 | Layout | `air_layout_` | 53 | `0x02` + `0x80` (`CAP_TEXT`) + `0x40000` (`CAP_LAYOUT_TEXT`) + `0x1000000` (`CAP_LAYOUT_STICKY_V1`) | `crates/audit-layout-kernel/src/v2_abi.rs` + `src/text_layout.rs` + `src/sticky_v1.rs` (`abi-v3` + `text-layout-v1` + `sticky-v1`) |
-| Style | `air_style_` | 55 | `0x04` + `0x80000` (`CAP_STYLE_SELECTOR_PARSE`) + `0x2000000` (`CAP_STYLE_SELECTOR_QUERY`) + `0x20000000` (`CAP_STYLE_VALUES_PARSE`) + `0x40000000` (`CAP_STYLE_INLINE_PARSE`) | `crates/audit-style-kernel/src/abi.rs` (`abi-v3` + `content-info` + `selector-parse` + `selector-query` + `values-parse` + `inline-parse`) |
+| Style | `air_style_` | 58 | `0x04` + `0x80000` (`CAP_STYLE_SELECTOR_PARSE`) + `0x2000000` (`CAP_STYLE_SELECTOR_QUERY`) + `0x20000000` (`CAP_STYLE_VALUES_PARSE`) + `0x40000000` (`CAP_STYLE_INLINE_PARSE`); the 3 clip-geometry-box exports (2 map + linked test probe) fold under `0x04` | `crates/audit-style-kernel/src/abi.rs` (`abi-v3` + `content-info` + `selector-parse` + `selector-query` + `values-parse` + `inline-parse` + `clip-geometry-box`) |
 | Render-plan | `air_render_` | 101 | `0x08` + `0x800` (`CAP_RENDER_EXT`) + `0x2000` (`CAP_RENDER_FILTERS_GROUPS`) + `0x4000` (`CAP_RENDER_RESOURCES`) + `0x8000` (`CAP_RENDER_S2F_CONTEXT`) + `0x10000` (`CAP_RENDER_S2I_INSTANCE_RANGE`) + `0x20000` (`CAP_RENDER_GEOM_CLIP`) + `0x400000` (`CAP_RENDER_FILTER_MATRIX`) + `0x800000` (`CAP_RENDER_BG_GEOMETRY`) + `0x4000000` (`CAP_RENDER_FILTER_STEP_MATRIX`) + `0x8000000` (`CAP_RENDER_BG_CONIC`) + `0x10000000` (`CAP_RENDER_GROUP_BOUNDS`) | `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`abi-v13`) |
 | Font-shaper | `fs_` | 18 | `0x10` + `0x200000` (`CAP_FONT_ATLAS_PLAN`) | `crates/audit-font-shaper/src/lib.rs` + `src/atlas_plan.rs` (`atlas-plan`) |
 | Hit-test | `air_hit_` | 11 | `0x100` (`CAP_HIT_TEST`) | `crates/audit-hit-kernel/src/wasm_abi.rs` |
 | SVG | `air_svg_` | 15 | `0x200` (`CAP_SVG`) + `0x100000` (`CAP_SVG_QUERY`) | `crates/audit-svg-kernel/src/wasm_abi.rs` (`svg-query`) |
 | Animation | `air_anim_` | 12 | `0x400` (`CAP_ANIM`) | `crates/audit-anim-kernel/src/wasm_abi.rs` |
-| **Total** | | **274** | | 2 + 7 + 53 + 55 + 101 + 18 + 11 + 15 + 12 |
+| **Total** | | **277** | | 2 + 7 + 53 + 58 + 101 + 18 + 11 + 15 + 12 |
 
-277 combined exports in the integrated v5 module = 274 functions +
+280 combined exports in the integrated v5 module = 277 functions +
 `memory` + `__data_end` + `__heap_base`. This is an exact single surface (no
-optional export group). The 81 additive v5 exports are:
+optional export group). The 84 additive v5 exports are:
 
 - Layout `text-layout-v1` (5, M389): `air_layout_text_abi_version`,
   `air_layout_text_cluster_boundaries`, `air_layout_text_break_opportunities`,
@@ -1630,6 +1638,13 @@ optional export group). The 81 additive v5 exports are:
   `air_style_inline_entry_count`, `air_style_inline_entry_stride_u32`,
   `air_style_inline_entry_ptr`, `air_style_inline_text_pool_ptr`,
   `air_style_inline_text_pool_len`, `air_style_inline_error_code`;
+- Style `clip-geometry-box` (3, M514/M519, linked into core `abi-v5` by M531;
+  folded under `CAP_STYLE`, no new capability bit):
+  `air_style_clip_refbox_map_ptr`, `air_style_clip_refbox_map_len` and the
+  `#[no_mangle]` test/diagnostic probe `air_style_clip_parse_box_kind` (the
+  kernel's `core_embed` table excludes the probe, but the linked rlib still
+  exports it; it is scheduled to move behind its own probe-only feature in the
+  next core link);
 - Render-plan `abi-v6` S2f (4, M378): `air_render_set_context`,
   `air_render_bg_layer_info_count`, `air_render_bg_layer_info_ptr`,
   `air_render_bg_layer_info_stride_floats`;
@@ -1692,7 +1707,11 @@ optional export group). The 81 additive v5 exports are:
 - This build: `LINKED_CAPABILITIES == KNOWN_CAPABILITIES == 0x7ffffffe`.
 - `NAMESPACE_CAPABILITIES` stays `0x71e` (layout, style, render-plan, font,
   hit-test, SVG, animation): all sixteen v5 bits are feature bits, not
-  namespace bits.
+  namespace bits. The 3 `clip-geometry-box` exports (`air_style_clip_refbox_map_ptr` /
+  `air_style_clip_refbox_map_len` plus the linked `#[no_mangle]` test probe
+  `air_style_clip_parse_box_kind`) fold under the existing `CAP_STYLE` bit
+  (`0x04`); no capability bit is allocated for them (bits 1..30 are used and
+  bit 31 stays reserved).
 
 ### 13.4 Namespace and slice ABI versions under `abi-v5`
 
@@ -1826,6 +1845,28 @@ fail-closed); `5` no change (entries unchanged); `11` out-of-bounds span;
 - `air_style_inline_text_pool_ptr() -> u32` — pointer to the inline text pool (`0` when empty).
 - `air_style_inline_text_pool_len() -> u32` — byte length of the inline text pool (`0` when empty).
 - `air_style_inline_error_code() -> u32` — status code of the last inline call (`0` after success).
+
+### 13.6d Additive style `clip-geometry-box` exports (3)
+
+Source: `crates/audit-style-kernel/src/abi.rs` + `src/clip_geometry_box.rs`
+(M514/M519; linked into the core `abi-v5` profile by M531). The UST1
+`clipShapes` row field set is frozen (no reference-box kind field), so the
+explicit CSS `clip-path` `<geometry-box>` keyword chosen by the cascade rides
+a thread-local packed map of `[nodeIndex, code, ...]` u32 pairs rebuilt at the
+start of every `resolve` build. `nodeIndex` is the 0-based node row index
+matching the StyleRecord rows (`air_style_styles_ptr` /
+`air_style_node_count`, node 0 = document root); `code` is the CSS
+reference-box code `1` border-box (also `margin-box` / `view-box`), `2`
+padding-box, `3` content-box, `4` fill-box, `5` stroke-box. Plain shapes
+without an explicit geometry-box keyword are omitted (map absence means the
+CSS default border-box). Consumers translate `4` -> `3` and `5` -> `1` before
+staging `air_render_set_clip_refbox` rows. The map exports fold under
+`CAP_STYLE` (bit 2); no dedicated capability bit exists. The full contract is
+documented in `crates/audit-style-kernel/README.md`.
+
+- `air_style_clip_refbox_map_ptr() -> u32` — pointer to the thread-local packed `[nodeIndex, code, ...]` clip reference-box map rebuilt by the last resolve (`0` when empty; valid until the next resolve).
+- `air_style_clip_refbox_map_len() -> u32` — number of `u32` words in the packed clip reference-box map (`0` when empty; always even when non-zero).
+- `air_style_clip_parse_box_kind(ptr: u32, len: u32) -> i32` — test/diagnostic parser probe for the CSS `clip-path` `<geometry-box>` grammar: stages a UTF-8 declaration in the shared `audit-arena` Style slot and returns `1..=5` for an explicit geometry-box keyword (`1` border-box/margin-box/view-box, `2` padding-box, `3` content-box, `4` fill-box, `5` stroke-box), `0` for a valid plain shape without a keyword, `-1` for an invalid declaration, or the typed input status (`3` invalid UTF-8, `11` out-of-bounds, `12` misaligned). It is excluded from the kernel's `core_embed` table but is exported by the linked rlib because it is `#[no_mangle]` under the same `clip-geometry-box` cfg; scheduled to move behind its own probe-only feature in the next core link. Render paths must not call it (the refbox map exports are the production channel).
 
 ### 13.7 Additive render-plan exports under `abi-v5` (28)
 

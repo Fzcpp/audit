@@ -3,7 +3,7 @@
 // Covers:
 //   - the committed crates/audit-core/dist-v5/audit_core.wasm
 //     (air_core_abi_version() == 5, air_core_capabilities() == 0x7ffffffe,
-//     277 exports) instantiates and builds a simple render plan (a
+//     280 exports) instantiates and builds a simple render plan (a
 //     background-color div) end-to-end;
 //   - ABI-5-only constants: RENDER_PLAN_CORE_SUPPORTED_CORE_ABI == [5],
 //     capability known mask 0x7ffffffe, 55-export required base;
@@ -145,7 +145,7 @@ function syntheticInput(row) {
 test('M496 ABI 5 only: committed dist-v5 binds with ABI-5-only constants and builds a background-color div', () => {
   assert.equal(V5_CORE.exports.air_core_abi_version(), 5);
   assert.equal(V5_CORE.exports.air_core_capabilities(), DIST_V5_CAPABILITIES);
-  assert.equal(Object.keys(V5_CORE.exports).length, 277, 'committed dist-v5 exposes 277 exports');
+  assert.equal(Object.keys(V5_CORE.exports).length, 280, 'committed dist-v5 exposes 280 exports');
 
   assert.deepEqual([...RENDER_PLAN_CORE_SUPPORTED_CORE_ABI], [5]);
   assert.equal(RENDER_PLAN_CORE_CORE_ABI_VERSION_V5, 5);

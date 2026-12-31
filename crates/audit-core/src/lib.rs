@@ -47,27 +47,38 @@
 //!   `dist-v4/audit_core.wasm` (+ `.wasm.br` twin + manifest).
 //! - **`abi-v5` on (implies `abi-v4`): core ABI version 5 (M396; M439
 //!   aggregates render `abi-v10`; M456 adds layout `sticky-v1` and style
-//!   `selector-query`).** 242 combined exports (239 functions: the 193 v4
-//!   functions + 4 S2f `air_render_*` context/bg-layer exports (render
-//!   `abi-v6`) + 3 S2i Stage B `air_render_*` instance-range exports (render
-//!   `abi-v7`) + 2 GEOM-1 `air_render_*` clip-refbox exports (render `abi-v8`)
-//!   + 3 COMP-1 `air_render_*` filter-matrix exports (render `abi-v9`) + 3
-//!   GEOM-2 `air_render_*` bg-geometry exports (render `abi-v10`) = 88 render
-//!   functions + 5 `air_layout_text_*` text-layout exports + 4
-//!   `air_layout_sticky_*` sticky-v1 exports = 53 layout functions + 8
-//!   `air_style_selector_*` selector-parse exports + 5
-//!   `air_style_selector_query_*` selector-query exports = 33 style functions
-//!   + 6 `air_svg_query_*` query exports = 15 SVG functions + 3 `fs_atlas_plan*`
-//!   atlas-plan exports = 18 font functions, plus the three linker exports);
-//!   capabilities `0x3fffffe` (bits 1..25: the v4 bits plus bit 15
-//!   `CAP_RENDER_S2F_CONTEXT` 0x8000, bit 16 `CAP_RENDER_S2I_INSTANCE_RANGE`
-//!   0x10000, bit 17 `CAP_RENDER_GEOM_CLIP` 0x20000, bit 18 `CAP_LAYOUT_TEXT`
-//!   0x40000, bit 19 `CAP_STYLE_SELECTOR_PARSE` 0x80000, bit 20
-//!   `CAP_SVG_QUERY` 0x100000, bit 21 `CAP_FONT_ATLAS_PLAN` 0x200000, bit 22
-//!   `CAP_RENDER_FILTER_MATRIX` 0x400000, bit 23 `CAP_RENDER_BG_GEOMETRY`
-//!   0x800000, bit 24 `CAP_LAYOUT_STICKY_V1` 0x1000000 and bit 25
-//!   `CAP_STYLE_SELECTOR_QUERY` 0x2000000). Exact single surface. Committed
-//!   artifact: `dist-v5/audit_core.wasm` (+ `.wasm.br` twin + manifest).
+//!   `selector-query`; M518 aggregates render `abi-v13` and style
+//!   `values-parse` + `inline-parse`; M531 adds style `clip-geometry-box`).**
+//!   279 combined exports (276 functions: the 193 v4 functions + 4 S2f
+//!   `air_render_*` context/bg-layer exports (render `abi-v6`) + 3 S2i Stage B
+//!   `air_render_*` instance-range exports (render `abi-v7`) + 2 GEOM-1
+//!   `air_render_*` clip-refbox exports (render `abi-v8`) + 3 COMP-1
+//!   `air_render_*` filter-matrix exports (render `abi-v9`) + 3 GEOM-2
+//!   `air_render_*` bg-geometry exports (render `abi-v10`) + 3 COMP-1a
+//!   filter-step-matrix exports (render `abi-v11`) + 3 COMP-1b bg-conic
+//!   exports (render `abi-v12`) + 7 COMP-1d group-bounds exports (render
+//!   `abi-v13`) = 101 render functions + 5 `air_layout_text_*` text-layout
+//!   exports + 4 `air_layout_sticky_*` sticky-v1 exports = 53 layout functions
+//!   + 8 `air_style_selector_*` selector-parse exports + 5
+//!   `air_style_selector_query_*` selector-query exports + 11
+//!   `air_style_value_*` values-parse exports + 11 `air_style_inline_*`
+//!   inline-parse exports + 2 `air_style_clip_refbox_map_*` clip-geometry-box
+//!   exports = 57 style functions + 6 `air_svg_query_*` query exports = 15 SVG
+//!   functions + 3 `fs_atlas_plan*` atlas-plan exports = 18 font functions,
+//!   plus the three linker exports); capabilities `0x7ffffffe` (bits 1..30:
+//!   the v4 bits plus bit 15 `CAP_RENDER_S2F_CONTEXT` 0x8000, bit 16
+//!   `CAP_RENDER_S2I_INSTANCE_RANGE` 0x10000, bit 17 `CAP_RENDER_GEOM_CLIP`
+//!   0x20000, bit 18 `CAP_LAYOUT_TEXT` 0x40000, bit 19
+//!   `CAP_STYLE_SELECTOR_PARSE` 0x80000, bit 20 `CAP_SVG_QUERY` 0x100000, bit
+//!   21 `CAP_FONT_ATLAS_PLAN` 0x200000, bit 22 `CAP_RENDER_FILTER_MATRIX`
+//!   0x400000, bit 23 `CAP_RENDER_BG_GEOMETRY` 0x800000, bit 24
+//!   `CAP_LAYOUT_STICKY_V1` 0x1000000, bit 25 `CAP_STYLE_SELECTOR_QUERY`
+//!   0x2000000, bit 26 `CAP_RENDER_FILTER_STEP_MATRIX` 0x4000000, bit 27
+//!   `CAP_RENDER_BG_CONIC` 0x8000000, bit 28 `CAP_RENDER_GROUP_BOUNDS`
+//!   0x10000000, bit 29 `CAP_STYLE_VALUES_PARSE` 0x20000000 and bit 30
+//!   `CAP_STYLE_INLINE_PARSE` 0x40000000; the 2 clip refbox map exports fold
+//!   under `CAP_STYLE`). Exact single surface. Committed artifact:
+//!   `dist-v5/audit_core.wasm` (+ `.wasm.br` twin + manifest).
 //!
 //! `ABI.md` is the union contract for all five profiles. Names are
 //! preserved verbatim from the standalone crates.
