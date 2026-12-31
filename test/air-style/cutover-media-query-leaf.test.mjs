@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -10,9 +10,29 @@ import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseCssTextToRules } from '../../src/air-assembly/css-text.mjs';
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(here, '../..');
+
+// StyleResolver candidate walks read the VNode style proxy, which is
+// kernel-only, so the serializer fixture needs an inline core provider.
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+);
+const coreBinding = { exports: coreInstance.exports, memory: coreInstance.exports.memory };
+const initialInlineProvider = getInlineCoreAdapterProvider();
+before(() => {
+  setInlineCoreAdapterProvider(createInlineCoreAdapter(coreBinding));
+});
+after(() => {
+  setInlineCoreAdapterProvider(initialInlineProvider);
+});
 
 const vp800x600 = { width: 800, height: 600 };
 const vp1280x720 = { width: 1280, height: 720 };

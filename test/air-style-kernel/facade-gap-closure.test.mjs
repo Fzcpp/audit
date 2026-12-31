@@ -11,13 +11,19 @@
  *     getTextStyle and the representable computedBox subset.
  */
 
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules, decodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { createResolverLayoutHooks } from '../../src/air-assembly/layout-options.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import {
   STYLE_V2_ENUM,
   STYLE_V2_KIND,
@@ -49,6 +55,25 @@ import {
 
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 const PSEUDO_STATES = (node) => node.__pseudoStates || [];
+
+// The layout-options text getters parse font-style through the value kernel
+// only, so bind a value core adapter from the dist-v5 unified core for this
+// suite (restoring any prior provider afterwards).
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const valueCoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_URL))),
+  {},
+);
+const initialValueProvider = getValueCoreAdapterProvider();
+before(() => {
+  setValueCoreAdapterProvider(createValueCoreAdapter({
+    exports: valueCoreInstance.exports,
+    memory: valueCoreInstance.exports.memory,
+  }));
+});
+after(() => {
+  setValueCoreAdapterProvider(initialValueProvider);
+});
 
 function rulesToApr1(rules) {
   return encodePrecompiledRules({
