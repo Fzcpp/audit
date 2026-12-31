@@ -1,9 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createMockGL, GL_CONSTANTS as GL, srcModuleUrl } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import { buildFilterState } from '../../src/air-composite/filters.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const valueCoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  )))),
+  {},
+);
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: valueCoreInstance.exports,
+  memory: valueCoreInstance.exports.memory,
+});
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(valueCoreAdapter);
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 const { createCompositePipeline } = await import(srcModuleUrl('composite-pipeline.mjs'));
 const { backdropFilterPassPlan } = await import(srcModuleUrl('blur.mjs'));

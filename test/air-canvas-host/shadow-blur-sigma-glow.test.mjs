@@ -13,6 +13,8 @@
 // upload can never clip the 3*sigma halo).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import {
   createCanvasBackend,
   shadowBlurSigma,
@@ -20,7 +22,28 @@ import {
   parseShadowColorAlpha,
 } from '../../src/air-canvas-host/canvas-backend.mjs';
 import { buildSeparableKernel } from '../../src/air-composite/blur.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createFakeHostCanvas, createVirtualCanvasElement } from './helpers.mjs';
+
+const valueCoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  )))),
+  {},
+);
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: valueCoreInstance.exports,
+  memory: valueCoreInstance.exports.memory,
+});
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(valueCoreAdapter);
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 function setup({ enhance = false, width = 120, height = 100 } = {}) {
   const backend = createCanvasBackend({
@@ -101,10 +124,10 @@ test('M980 enhanced shadowColor preserves the rgba alpha exactly (never forced t
   ctx.shadowColor = 'rgba(120, 240, 255, 0.35)';
   assert.equal(ctx.shadowColor, 'rgba(120, 240, 255, 0.35)');
   assert.equal(raw.shadowColor, 'rgba(120, 240, 255, 0.35)', 'alpha string forwarded verbatim');
-  assert.equal(parseShadowColorAlpha(raw.shadowColor), 0.35, 'alpha is 0.35, not overwritten to 1');
+  assert.equal(parseShadowColorAlpha(raw.shadowColor), Math.fround(0.35), 'alpha is the f32 kernel record, not overwritten to 1');
   ctx.shadowColor = '#78f0ffd9';
   assert.equal(raw.shadowColor, '#78f0ffd9');
-  assert.ok(Math.abs(parseShadowColorAlpha(raw.shadowColor) - 0xd9 / 255) < 1e-12);
+  assert.equal(parseShadowColorAlpha(raw.shadowColor), Math.fround(0xd9 / 255));
   ctx.shadowColor = 'cyan';
   assert.equal(raw.shadowColor, 'cyan');
   assert.equal(parseShadowColorAlpha(raw.shadowColor), 1);
@@ -119,7 +142,7 @@ test('M980 parseShadowColorAlpha covers rgba/hex/named forms and never throws', 
   assert.equal(parseShadowColorAlpha('rgb(0, 255, 255)'), 1);
   assert.equal(parseShadowColorAlpha('rgb(0 255 255 / 25%)'), 0.25);
   assert.equal(parseShadowColorAlpha('#0ff'), 1);
-  assert.ok(Math.abs(parseShadowColorAlpha('#0ff8') - 8 / 15) < 1e-12);
+  assert.equal(parseShadowColorAlpha('#0ff8'), Math.fround(8 / 15));
   assert.equal(parseShadowColorAlpha('#00ffff'), 1);
   assert.equal(parseShadowColorAlpha('#00000000'), 0);
   assert.equal(parseShadowColorAlpha('transparent'), 0);

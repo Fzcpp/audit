@@ -1,9 +1,32 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createMockGL, approxArray, srcModuleUrl } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import { buildFilterState } from '../../src/air-composite/filters.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const valueCoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  )))),
+  {},
+);
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: valueCoreInstance.exports,
+  memory: valueCoreInstance.exports.memory,
+});
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(valueCoreAdapter);
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 const {
   createElementFilterPass,
@@ -78,6 +101,11 @@ function composite(state, overrides = {}, passOpts = {}) {
 function shadowDraws(env) {
   return env.state.drawHistory.filter((d) => d.uniforms.u_shadowColor !== undefined);
 }
+
+// Kernel-parsed colour records are f32; structured colour objects pass through
+// verbatim. String-parsed expectations are pinned to the exact f32 record.
+const f32 = (value) => Math.fround(value);
+const GOLDEN_COLOR_F32 = [244 / 255, 196 / 255, 77 / 255, 0.35].map(f32);
 
 function assertClean(env, pool) {
   assert.deepEqual(env.errors, []);
@@ -185,11 +213,11 @@ test('m975: golden shadow colour is golden (not black, not source RGB) and sourc
   assert.ok(shadowIdx >= 0, 'shadow silhouette draw ran');
   assert.ok(shadowIdx < finalIdx, 'shadow paints BEFORE the source composite (source-over hides shadow centre)');
   const shadow = draws[shadowIdx];
-  approxArray(shadow.uniforms.u_shadowColor, [244 / 255, 196 / 255, 77 / 255, 0.35], 1e-9, 'u_shadowColor');
+  approxArray(shadow.uniforms.u_shadowColor, GOLDEN_COLOR_F32, 1e-9, 'u_shadowColor');
   assert.ok(shadow.uniforms.u_shadowColor[0] > 0.9, 'red channel golden, not black');
   assert.ok(shadow.uniforms.u_shadowColor[1] > 0.7, 'green channel golden, not black');
   assert.ok(shadow.uniforms.u_shadowColor[2] > 0.2 && shadow.uniforms.u_shadowColor[2] < 0.4, 'blue channel golden');
-  assert.equal(shadow.uniforms.u_shadowAlpha, 0.35, 'opacity 1 x filterAlpha 1 x colour alpha 0.35');
+  assert.equal(shadow.uniforms.u_shadowAlpha, f32(0.35), 'opacity 1 x filterAlpha 1 x colour alpha 0.35');
   // Premultiplied source-over blending for both passes: shadow over the
   // backdrop, then source over the shadow (translucent source must not
   // double-darken and shadow must not cover the source).
@@ -224,7 +252,7 @@ test('m975: shadow alpha = source alpha (shader) x element opacity x filter opac
     shadowState('drop-shadow(2px 3px 0px rgba(244,196,77,0.35))'),
     { opacity: 0.5 },
   );
-  assert.equal(shadowDraws(elementOnly.env)[0].uniforms.u_shadowAlpha, 0.175, '0.5 element opacity x 0.35 colour alpha');
+  assert.equal(shadowDraws(elementOnly.env)[0].uniforms.u_shadowAlpha, 0.5 * f32(0.35), '0.5 element opacity x 0.35 colour alpha');
   assertClean(elementOnly.env, elementOnly.pool);
 
   const both = composite(
@@ -233,7 +261,7 @@ test('m975: shadow alpha = source alpha (shader) x element opacity x filter opac
   );
   assert.equal(both.res.ok, true);
   assert.equal(both.res.items[0].filterAlpha, 0.5);
-  approxArray([shadowDraws(both.env)[0].uniforms.u_shadowAlpha], [0.1], 1e-9, '0.5 x 0.5 x 0.4');
+  approxArray([shadowDraws(both.env)[0].uniforms.u_shadowAlpha], [0.5 * 0.5 * f32(0.4)], 1e-9, '0.5 x 0.5 x 0.4');
   const final = both.env.state.drawHistory.at(-1);
   assert.equal(final.uniforms.u_opacity, 0.5, 'source keeps element opacity once');
   assert.equal(final.uniforms.u_filterAlpha, 0.5, 'source keeps filter opacity() once');
@@ -439,7 +467,7 @@ test('m975: malformed shadow values fail closed; empty record degrades to a blac
 
 test('m975: colour spellings (percent rgba, hex, named, aliases, 0-255 object) normalize once', () => {
   const percent = composite(shadowState('drop-shadow(1px 2px 0px rgba(100%,50%,0%,30%))'));
-  approxArray(shadowDraws(percent.env)[0].uniforms.u_shadowColor, [1, 0.5, 0, 0.3], 1e-9, 'percent rgba');
+  approxArray(shadowDraws(percent.env)[0].uniforms.u_shadowColor, [1, 0.5, 0, f32(0.3)], 1e-9, 'percent rgba');
   assertClean(percent.env, percent.pool);
 
   const hex = composite(structuredState({ type: 'drop-shadow', offsetX: 1, offsetY: 2, blur: 0, color: '#f4c44d99' }));
@@ -482,8 +510,8 @@ test('m975: two shadows paint in list order at their own offsets, source last', 
   const draws = env.state.drawHistory;
   const shadows = shadowDraws(env);
   assert.equal(shadows.length, 2);
-  assert.deepEqual(shadows[0].uniforms.u_shadowColor, [1, 0, 0, 0.6], 'first-listed shadow paints first');
-  assert.deepEqual(shadows[1].uniforms.u_shadowColor, [0, 0, 1, 0.4], 'second-listed shadow paints second');
+  assert.deepEqual(shadows[0].uniforms.u_shadowColor, [1, 0, 0, f32(0.6)], 'first-listed shadow paints first');
+  assert.deepEqual(shadows[1].uniforms.u_shadowColor, [0, 0, 1, f32(0.4)], 'second-listed shadow paints second');
   // Union extent: shadow1 [100,51,84,45], shadow2 x 95..179 y 53..97
   // => region [95,50,89,47]; subViewport GL origin (95, 240-50-47=143).
   assert.deepEqual(shadows[0].viewport, [97, 140, 89, 47]);
@@ -541,7 +569,7 @@ test('m975: sourceTexture mode still paints offset golden shadow behind the sour
   const shadowIdx = draws.findIndex((d) => d.uniforms.u_shadowColor !== undefined);
   assert.ok(shadowIdx >= 0 && shadowIdx < draws.length - 1);
   assert.deepEqual(draws[shadowIdx].viewport, [93, 129, 102, 62]);
-  approxArray(draws[shadowIdx].uniforms.u_shadowColor, [244 / 255, 196 / 255, 77 / 255, 0.35], 1e-9, 'golden in sourceTexture mode');
+  approxArray(draws[shadowIdx].uniforms.u_shadowColor, GOLDEN_COLOR_F32, 1e-9, 'golden in sourceTexture mode');
   assertClean(env, pool);
 });
 
