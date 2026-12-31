@@ -337,6 +337,16 @@ import {
 import { STYLE_KERNEL_RESOLVER_ERROR } from '../air-style/kernel-common.mjs';
 import { getStyleRecordV2Interner } from '../air-style/style-record-v2-emit.mjs';
 import { parseFilterList } from '../air-style/values.mjs';
+import {
+  VALUE_CORE_REQUIRED_EXPORTS,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../air-style/value-core-adapter.mjs';
+import {
+  INLINE_CORE_REQUIRED_EXPORTS,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../air-vnode/inline-core-adapter.mjs';
 import { createLayoutEngine } from '../air-layout/engine.mjs';
 import { hasDefaultLayoutWasmSource } from '../air-layout/rust-layout.mjs';
 import { createWebGL2Renderer } from '../air-render/renderer.mjs';
@@ -457,6 +467,37 @@ function hasExplicitStyleKernelBinding(styleKernelOptions) {
     if (styleKernelOptions[key] !== undefined && styleKernelOptions[key] !== null) return true;
   }
   return false;
+}
+
+function coreExportsCarryRequiredSurface(exportsObj, requiredExports) {
+  if (!exportsObj || typeof exportsObj !== 'object') return false;
+  for (const name of requiredExports) {
+    let value;
+    try {
+      value = exportsObj[name];
+    } catch (_exportReadError) {
+      return false;
+    }
+    if (typeof value !== 'function') return false;
+  }
+  return true;
+}
+
+// M520: resolve the adapter provider a single assembly scope should install.
+// An explicit option (binding, adapter instance or null) always wins; when the
+// option is undefined the resolved unified core binding is feature-detected
+// against the adapter's required export list so partial/synthetic cores and
+// pre-expansion dist-v5 keep working with the module provider untouched.
+function resolveCoreAdapterProviderOption(optionValue, coreBinding, requiredExports) {
+  if (optionValue !== undefined) return { install: true, provider: optionValue };
+  if (coreBinding === null || coreBinding === undefined) return { install: false, provider: null };
+  if (!coreExportsCarryRequiredSurface(coreBinding.exports, requiredExports)) {
+    return { install: false, provider: null };
+  }
+  return {
+    install: true,
+    provider: { exports: coreBinding.exports, memory: coreBinding.memory },
+  };
 }
 
 // Kernel binding resolution, fail-closed:
@@ -2283,6 +2324,14 @@ function withSeededKernelSideTablePools(resolver) {
  * @param {object} [options.externalTextures] extra page -> GL handle bindings
  * @param {object} [options.layoutOptions] air-layout engine options (passed through; explicit
  *   hooks win over resolver-backed grid/flex/root-font-size adapters)
+ * @param {object|null} [options.inlineCore] M520 explicit inline core adapter provider
+ *   (`{ exports, memory }`, adapter instance or `null` to disable for this assembly scope);
+ *   when omitted the resolved unified core is feature-detected against
+ *   `INLINE_CORE_REQUIRED_EXPORTS` and bound only when the full surface is present
+ * @param {object|null} [options.valueCore] M520 explicit value core adapter provider
+ *   (`{ exports, memory }`, adapter instance or `null` to disable for this assembly scope);
+ *   when omitted the resolved unified core is feature-detected against
+ *   `VALUE_CORE_REQUIRED_EXPORTS` and bound only when the full surface is present
  */
 export function createAir1RuntimeAssembly(options = {}) {
   if (!isPlainObject(options)) {
@@ -2454,6 +2503,75 @@ export function createAir1RuntimeAssembly(options = {}) {
   let cssStats = null;
   let effectivePlatform = platform;
   let initResult = null;
+  let inlineProviderInstalled = false;
+  let inlineProviderInstalledValue = null;
+  let inlineProviderPrevious = null;
+  let valueProviderInstalled = false;
+  let valueProviderInstalledValue = null;
+  let valueProviderPrevious = null;
+
+  // M520: inline/value core adapter provider lifecycle. Installation happens
+  // once near the end of construction; dispose() and the construction-failure
+  // rollback restore the previous module providers only when the current
+  // provider is still the exact value this assembly installed, so nested or
+  // concurrent assemblies and test providers are never clobbered.
+  function restoreCoreAdapterProviders() {
+    if (inlineProviderInstalled) {
+      inlineProviderInstalled = false;
+      const installed = inlineProviderInstalledValue;
+      const previous = inlineProviderPrevious;
+      inlineProviderInstalledValue = null;
+      inlineProviderPrevious = null;
+      try {
+        if (getInlineCoreAdapterProvider() === installed) {
+          setInlineCoreAdapterProvider(previous ?? null);
+        }
+      } catch (_inlineProviderRestoreError) {
+        // Best-effort teardown.
+      }
+    }
+    if (valueProviderInstalled) {
+      valueProviderInstalled = false;
+      const installed = valueProviderInstalledValue;
+      const previous = valueProviderPrevious;
+      valueProviderInstalledValue = null;
+      valueProviderPrevious = null;
+      try {
+        if (getValueCoreAdapterProvider() === installed) {
+          setValueCoreAdapterProvider(previous ?? null);
+        }
+      } catch (_valueProviderRestoreError) {
+        // Best-effort teardown.
+      }
+    }
+  }
+
+  function bindCoreAdapterProviders(coreBinding) {
+    const inlineChoice = resolveCoreAdapterProviderOption(
+      options.inlineCore,
+      coreBinding,
+      INLINE_CORE_REQUIRED_EXPORTS,
+    );
+    if (inlineChoice.install) {
+      const previous = getInlineCoreAdapterProvider();
+      const installed = setInlineCoreAdapterProvider(inlineChoice.provider);
+      inlineProviderPrevious = previous;
+      inlineProviderInstalledValue = installed === undefined ? null : installed;
+      inlineProviderInstalled = true;
+    }
+    const valueChoice = resolveCoreAdapterProviderOption(
+      options.valueCore,
+      coreBinding,
+      VALUE_CORE_REQUIRED_EXPORTS,
+    );
+    if (valueChoice.install) {
+      const previous = getValueCoreAdapterProvider();
+      const installed = setValueCoreAdapterProvider(valueChoice.provider);
+      valueProviderPrevious = previous;
+      valueProviderInstalledValue = installed === undefined ? null : installed;
+      valueProviderInstalled = true;
+    }
+  }
 
   // Host font registration / image decode state. `pending` holds runtime frames; `failed` fails
   // frames closed with diagnostics instead of drawing with unloaded resources.
@@ -4088,7 +4206,21 @@ export function createAir1RuntimeAssembly(options = {}) {
           if (getClipPathKernel() === ownedClipKernel) clearClipPathKernel();
         } catch (_clipKernelDisposeError) { /* best-effort teardown */ }
       }
+      restoreCoreAdapterProviders();
       return { disposed: true, alreadyDisposed: false };
+    }
+
+    // M520: install the inline/value core adapter providers last, once every
+    // fallible construction step has succeeded. The outer catch rolls them
+    // back if anything below throws.
+    try {
+      bindCoreAdapterProviders(layoutCoreBinding);
+    } catch (err) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+        `createAir1RuntimeAssembly: invalid inlineCore/valueCore adapter binding: ${errorMessage(err)}`,
+        { cause: err },
+      );
     }
 
     const handle = {
@@ -4241,6 +4373,7 @@ export function createAir1RuntimeAssembly(options = {}) {
         if (getClipPathKernel() === ownedClipKernel) clearClipPathKernel();
       } catch (_clipKernelRollbackError) { /* best-effort rollback */ }
     }
+    restoreCoreAdapterProviders();
     if (err instanceof AirAssemblyError) throw err;
     if (err && err.name === 'AirAssemblyError' && typeof err.code === 'string') throw err;
     throw airAssemblyError(
