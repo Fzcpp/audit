@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 import {
   createDocumentImageLoader,
   createSvgImageDecoder,
@@ -24,6 +31,31 @@ import { createAirGameBoot, readCoreWasm } from './helpers.mjs';
 const WASM = readFontShaperWasm();
 const LAYOUT_WASM = readLayoutWasm();
 const BASE = 'https://games.test/game/index.html';
+const CORE_V5_BYTES = new Uint8Array(readFileSync(fileURLToPath(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+)));
+const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
+const INLINE_CORE_ADAPTER = createInlineCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
+const ORIGINAL_INLINE_PROVIDER = getInlineCoreAdapterProvider();
+
+test.before(() => {
+  setInlineCoreAdapterProvider(() => INLINE_CORE_ADAPTER);
+});
+
+test.after(() => {
+  setInlineCoreAdapterProvider(ORIGINAL_INLINE_PROVIDER);
+});
+
+function extractStyleTexts(html) {
+  const out = [];
+  const re = /<style[^>]*>([\s\S]*?)<\/style>/gi;
+  let match;
+  while ((match = re.exec(String(html || ''))) !== null) out.push(match[1]);
+  return out;
+}
 
 function deferred() {
   let resolve;
@@ -91,6 +123,9 @@ function createRealBoot(options = {}) {
     options: {
       html: options.html,
       mode: options.mode,
+      precompiledRules: bakeCssTextsToPrecompiledTable(extractStyleTexts(options.html)).bytes,
+      keyframes: bakeCssTextsToPrecompiledTable(extractStyleTexts(options.html)).keyframes,
+      coreWasm: readCoreWasm(),
       evaluator: options.evaluator || createRecordingEvaluator().evaluate,
       ...(options.bootOptions || {}),
     },

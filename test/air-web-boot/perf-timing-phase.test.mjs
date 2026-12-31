@@ -1,8 +1,15 @@
 // M966 boot/frame phase timing: lastFrame.layoutMs non-null + bootTotalMs/layoutFirstMs (pure Node).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 import { validateDiagnosticsSnapshot } from '../../src/air-contracts/diagnostics-contract.mjs';
 import {
   createFakeEnv,
@@ -10,6 +17,7 @@ import {
   createFetchTable,
   createStubAssemblyFactory,
   createStubPresenterFactory,
+  readCoreWasm,
   readFontShaperWasm,
   buildTestTtf,
 } from './helpers.mjs';
@@ -17,6 +25,28 @@ import { createAirGameBoot } from './helpers.mjs';
 
 const BASE = 'https://games.test/perf-timing/index.html';
 const DOM_HTML = '<html><body><div id="box" style="width:120px;height:40px">hi</div></body></html>';
+const EMPTY_PREBAKE = (() => {
+  const baked = bakeCssTextsToPrecompiledTable([]);
+  return { rules: baked.bytes, keyframes: baked.keyframes };
+})();
+const CORE_WASM = readCoreWasm();
+const CORE_V5_BYTES = new Uint8Array(readFileSync(fileURLToPath(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+)));
+const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
+const INLINE_CORE_ADAPTER = createInlineCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
+const ORIGINAL_INLINE_PROVIDER = getInlineCoreAdapterProvider();
+
+test.before(() => {
+  setInlineCoreAdapterProvider(() => INLINE_CORE_ADAPTER);
+});
+
+test.after(() => {
+  setInlineCoreAdapterProvider(ORIGINAL_INLINE_PROVIDER);
+});
 
 function makeFakeClockBoot(options = {}) {
   let sourceNow = options.startTime === undefined ? 1000 : options.startTime;
@@ -176,7 +206,7 @@ test('m966 assembly mount/firstFrame timings and build/upload/draw passthrough a
     fetchText: createFetchTable({ [BASE]: html }).fetchText,
     shaperWasmBytes: readFontShaperWasm(),
     fontBytes: buildTestTtf(),
-    options: { html, mode: 'webgl2', bootPrewarmMs: 12.5, now: () => sourceNow },
+    options: { html, mode: 'webgl2', bootPrewarmMs: 12.5, now: () => sourceNow, prebake: EMPTY_PREBAKE, coreWasm: CORE_WASM },
   });
   try {
     await boot.init();
@@ -232,7 +262,7 @@ test('m966 published __audit diagnostics snapshot carries non-null layoutMs and 
     fetchText: createFetchTable({ [BASE]: html }).fetchText,
     shaperWasmBytes: readFontShaperWasm(),
     fontBytes: buildTestTtf(),
-    options: { html, mode: 'webgl2' },
+    options: { html, mode: 'webgl2', prebake: EMPTY_PREBAKE, coreWasm: CORE_WASM },
   });
   try {
     await boot.init();
@@ -334,7 +364,7 @@ test('m966 normal frame loop with default real clock works without throwing and 
     baseUrl: BASE,
     fetchText: createFetchTable({ [BASE]: html }).fetchText,
     shaperWasmBytes: readFontShaperWasm(),
-    options: { html, mode: 'webgl2' },
+    options: { html, mode: 'webgl2', prebake: EMPTY_PREBAKE, coreWasm: CORE_WASM },
   });
   try {
     await boot.start();
