@@ -402,3 +402,102 @@ test('hostile proxies and null-ish resolvers fail soft without throwing', () => 
   assert.equal(hooks.getRootFontSize(node, { width: 100, height: 100 }), undefined);
   assert.equal(hooks.getFlexBasis(node, { width: 100, height: 100 }), undefined);
 });
+
+test('resolver cache records (contextKey/dirty) are revalidated through public resolveNode before side-record reads', () => {
+  withValueCoreAdapter(() => {
+    class CacheRecordResolver {
+      constructor() {
+        this.entries = new Map();
+        this.source = new Map();
+        this.resolveNodeCalls = 0;
+      }
+
+      seed(node, source) {
+        this.source.set(node, source);
+        this.entries.set(node, {
+          contextKey: 'ctx-1',
+          dirty: false,
+          gridStyle: source.gridStyle,
+          effective: new Map(source.effective || []),
+        });
+      }
+
+      mutate(node, source) {
+        this.source.set(node, source);
+      }
+
+      _lookupSideEntry(node) {
+        return this.entries.get(node) ?? null;
+      }
+
+      resolveNode(node) {
+        this.resolveNodeCalls += 1;
+        const source = this.source.get(node);
+        if (!source) return null;
+        this.entries.set(node, {
+          contextKey: 'ctx-1',
+          dirty: false,
+          gridStyle: source.gridStyle,
+          effective: new Map(source.effective || []),
+        });
+        return null;
+      }
+
+      getGridStyle(node) {
+        const entry = this.entries.get(node);
+        return entry && entry.gridStyle !== undefined ? entry.gridStyle : null;
+      }
+    }
+
+    const resolver = new CacheRecordResolver();
+    const node = elementNode('DIV');
+    resolver.seed(node, {
+      gridStyle: { templateColumns: [PX(100), PX(200)], templateRows: [] },
+      effective: [['text-overflow', 'clip'], ['aspect-ratio', '2 / 1']],
+    });
+    const hooks = createResolverLayoutHooks(resolver, { viewport: { width: 300, height: 200 } });
+
+    assert.equal(hooks.getTextOverflow(node, { width: 300, height: 200 }), 'clip');
+    assert.equal(hooks.getAspectRatio(node, { width: 300, height: 200 }), '2 / 1');
+    assert.equal(hooks.getGridStyle(node, { width: 300, height: 200 }).gridTemplateColumns, '100px 200px');
+    const callsAfterBaseline = resolver.resolveNodeCalls;
+    assert.ok(callsAfterBaseline >= 1, 'resolver cache record served only after public revalidation');
+
+    resolver.mutate(node, {
+      gridStyle: { templateColumns: [PX(50), PX(60)], templateRows: [] },
+      effective: [['text-overflow', 'ellipsis'], ['aspect-ratio', '3 / 1']],
+    });
+
+    // Side-record channels called first (no accessor warm-up): the stale
+    // cached record is revalidated through resolveNode before serving.
+    assert.equal(hooks.getTextOverflow(node, { width: 300, height: 200 }), 'ellipsis', 'mutated text-overflow reflected');
+    assert.equal(hooks.getAspectRatio(node, { width: 300, height: 200 }), '3 / 1', 'mutated aspect-ratio reflected');
+    assert.equal(hooks.getGridStyle(node, { width: 300, height: 200 }).gridTemplateColumns, '50px 60px', 'mutated grid reflected');
+    assert.ok(resolver.resolveNodeCalls > callsAfterBaseline, 'stale cache records revalidated via resolveNode');
+
+    // Explicit dirty marking forces revalidation even when values are unchanged.
+    resolver.entries.get(node).dirty = true;
+    const beforeDirty = resolver.resolveNodeCalls;
+    assert.equal(hooks.getTextOverflow(node, { width: 300, height: 200 }), 'ellipsis');
+    assert.ok(resolver.resolveNodeCalls > beforeDirty, 'dirty cache record revalidated');
+  });
+});
+
+test('fake side entries without resolver cache metadata keep the legacy no-resolve lookup contract', () => {
+  withValueCoreAdapter(() => {
+    let resolveCalls = 0;
+    const resolver = {
+      _lookupSideEntry: () => ({
+        effective: new Map([['text-overflow', 'ellipsis']]),
+      }),
+      resolveNode: () => {
+        resolveCalls += 1;
+        return null;
+      },
+    };
+    const hooks = createResolverLayoutHooks(resolver, { viewport: { width: 300, height: 200 } });
+    const node = elementNode('DIV');
+    assert.equal(hooks.getTextOverflow(node, { width: 300, height: 200 }), 'ellipsis');
+    assert.equal(resolveCalls, 0, 'hand-built side entry is served without resolveNode');
+  });
+});

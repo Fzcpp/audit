@@ -645,6 +645,35 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     }
   }
 
+  // A resolver-owned cache record carries freshness metadata the resolver
+  // maintains itself (`contextKey`, `dirty`). Hand-built/fake entries without
+  // that metadata are served as-is (legacy fake-resolver contract).
+  function sideEntryIsResolverCacheRecord(entry) {
+    if (!entry || typeof entry !== 'object') return false;
+    try {
+      if (entry.dirty === true) return true;
+      return typeof entry.contextKey === 'string';
+    } catch (_entryProbeError) {
+      return false;
+    }
+  }
+
+  // Revalidate a resolver-owned cache record through the public `resolveNode`
+  // path before a side-record read serves it. The resolver's own side-record
+  // accessors (`getGridStyle`, `_lookupSideEntry`) return the raw cached record
+  // without revalidating it, so dirty or pre-mutation records must be
+  // refreshed through the resolver's public revalidation path.
+  function revalidateSideEntry(node, viewport) {
+    if (!hasResolver || !isElementNode(node) || typeof resolver.resolveNode !== 'function') return;
+    const vp = resolveViewport(viewport);
+    if (!vp) return;
+    try {
+      resolver.resolveNode(node, { viewport: vp });
+    } catch (_resolveError) {
+      // Unresolvable node: fall back to the raw lookup result.
+    }
+  }
+
   // Validation tokens are created per `layoutTree` call by
   // buildLayoutCallContext: within one synchronous layout pass a node's
   // inputs cannot change, so the side-entry lookup verdict is computed once
@@ -663,13 +692,19 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     validation.entryCache.set(node, entry);
   }
 
-  // Cached side entry as currently stored on the resolver. Freshness for
-  // element entries is owned by the resolver's public accessors (which
-  // revalidate on demand); this read serves the side-record channels.
+  // Cached side entry as currently stored on the resolver. Resolver-owned
+  // cache records are revalidated through the public `resolveNode` path
+  // before being served: the resolver's own side-record accessors return the
+  // raw cached record without checking dirtiness or input/context staleness,
+  // so a dirty or pre-mutation record must never be served stale.
   function freshSideEntryOf(node, viewport, validation) {
     const cached = validationCacheGet(validation, node, viewport);
     if (cached.hit) return cached.entry;
-    const entry = sideEntryOf(node);
+    let entry = sideEntryOf(node);
+    if (sideEntryIsResolverCacheRecord(entry)) {
+      revalidateSideEntry(node, viewport);
+      entry = sideEntryOf(node);
+    }
     validationCacheSet(validation, node, viewport, entry);
     return entry;
   }
@@ -696,17 +731,22 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   function loadStructured(node, viewport, validation) {
     if (!hasResolver || typeof resolver.getGridStyle !== 'function') return null;
     const vp = resolveViewport(viewport);
+    // Resolver-owned grid records are revalidated before the accessor read:
+    // `getGridStyle` returns the raw cached side record, which stays stale
+    // after DOM mutations or explicit invalidation until `resolveNode` runs.
+    const cachedEntry = sideEntryOf(node);
+    const revalidated = sideEntryIsResolverCacheRecord(cachedEntry);
+    if (revalidated) revalidateSideEntry(node, vp);
     let structured = null;
     try {
       structured = resolver.getGridStyle(node);
     } catch (_gridError) {
       structured = null;
     }
-    if (structured === null || structured === undefined) {
-      // The resolver's grid accessor reads the cached side record without
-      // revalidating it; a stale record reads as null. Refresh element
-      // entries through the resolver's public revalidation path when one is
-      // available, then re-read the grid record.
+    if ((structured === null || structured === undefined) && !revalidated) {
+      // Missing grid record: refresh unresolved element entries through the
+      // resolver's public revalidation path when one is available, then
+      // re-read the grid record.
       if (isElementNode(node) && typeof resolver.resolveNode === 'function') {
         try {
           resolver.resolveNode(node, { viewport: vp });
@@ -955,7 +995,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (typeof raw !== 'string') continue;
         const text = raw.trim();
         if (!text || !/^(min|max|clamp|calc)\s*\(/i.test(text)) continue;
-        if (sharedCtx === undefined) sharedCtx = calcContextForNode(node, vp);
+        if (sharedCtx === undefined) sharedCtx = calcContextForNode(node, vp, validation);
         const d = decomposeMathLength(raw, node, vp, sharedCtx);
         if (d) { out[prop] = d; found = true; }
       }
