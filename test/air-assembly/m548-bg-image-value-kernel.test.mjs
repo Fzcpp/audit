@@ -643,6 +643,38 @@ test('M548 parity: >25 position/size/objectPosition/length inputs bound vs unbou
   assert.ok(counts.air_style_value_parse_length > 0, 'length kernel called');
 });
 
+// Hand-derived CSS spec literals for the object-position cases in
+// PARITY_CASES: free space 180 x 120 on a 300x200 area with a 120x80 concrete
+// object; percentages scale by free space, em/rem/ch resolve at 16px defaults
+// and vw/vh resolve to 0 at the zero viewport. Invalid CSS falls back to
+// centered (50% 50%).
+test('M548 object-position spec literals: CSS percentage formula on a 300x200 area', () => {
+  const literals = [
+    ['left top', { x: 0, y: 0 }],
+    ['center', { x: 90, y: 60 }],
+    ['right 10px bottom 20%', { x: 170, y: 96 }],
+    ['left 10px top 20%', { x: 10, y: 24 }],
+    ['right 5% bottom', { x: 171, y: 120 }],
+    ['20% 30%', { x: 36, y: 36 }],
+    ['10px 20px', { x: 10, y: 20 }],
+    ['2em 1rem', { x: 32, y: 16 }],
+    ['5vw 10vh', { x: 0, y: 0 }],
+    ['calc(100% - 20px) 10px', { x: 160, y: 10 }],
+    ['clamp(5px, 2vw, 20px) min(10%, 1em)', { x: 5, y: 12 }],
+    ['left 10px right 20px', { x: 90, y: 60 }],
+    ['invalid-object-position', { x: 90, y: 60 }],
+  ];
+  withProvider(boundCoreAdapter, () => {
+    for (const [text, expected] of literals) {
+      assertParity(
+        resolveObjectPositionOffsets(text, 300, 200, 120, 80),
+        expected,
+        `objectPosition literal ${JSON.stringify(text)}`,
+      );
+    }
+  });
+});
+
 test('M548 routing: inner parseLength calls and canonical memo bypass route through adapter when bound', () => {
   const counts = zeroCounts();
   const spyExports = makeSpyExports(counts);
