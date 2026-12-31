@@ -8,7 +8,7 @@
 //     after the `nodeCount * 128` sampled rows.
 // Bits 4..31 stay rejected with status 2 and the default `air_anim_sample`
 // behaviour (flags 0/1/2/3, no trailing block) is unchanged. The dist-v5
-// export surface is 291 entries (288 functions + 3 linker exports) with the
+// export surface is 298 entries (297 functions + memory) with the
 // frozen 12 `air_anim_*` functions, core ABI 5, anim namespace ABI 1 and
 // capability mask 0x7ffffffe.
 
@@ -45,7 +45,7 @@ const CORE_PROFILES = Object.freeze([
     wasmPath: path.join(AUDIT_DIR, CORE_WASM_RELATIVE_PATH),
     expectedAbiVersion: 5,
     expectedCapabilities: 0x7ffffffe,
-    expectedExports: 291,
+    expectedExports: 298,
   },
 ]);
 
@@ -293,7 +293,7 @@ test('M307 core ABI 5 (dist-v5) accepts anim-v2 flags 4/8 and rejects bits 4..31
     const exportedFunctions = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(profile.wasmPath)))
       .filter((entry) => entry.kind === 'function')
       .map((entry) => entry.name);
-    assert.equal(exportedFunctions.length, profile.expectedExports - 3, `${profile.label}: function export count`);
+    assert.equal(exportedFunctions.length, profile.expectedExports - 1, `${profile.label}: function export count`);
     assert.deepEqual(
       exportedFunctions.filter((name) => name.startsWith('air_anim_')).sort(),
       [...ANIM_EXPORTS].sort(),

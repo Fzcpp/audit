@@ -28,7 +28,7 @@ function passingWasm(overrides = {}) {
   const funcs = passingExports().filter((e) => e.kind === 'function');
   return buildWasm({
     exports: passingExports(),
-    globals: 2,
+    globals: 0,
     valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
     functionBodies: funcs.map((e) => {
       if (e.name === 'air_core_abi_version') return constReturnBody(3);
@@ -88,14 +88,15 @@ test('M111-r2 P1-A default-112 with NO function section fails closed (spaceSize 
   assert.deepEqual(report.structure.sectionOrderErrors, []);
 });
 
-test('M111-r2 P1-A default-112 with NO global section fails closed (spaceSize 0)', async () => {
+test('M111-r2 P1-A default-298 with NO global section fails closed (spaceSize 0)', async () => {
   const funcs = passingExports().filter((e) => e.kind === 'function');
+  const exportsWithGlobal = [...passingExports(), { name: 'g_probe', kind: 'global' }];
   const wasm = Buffer.concat([
     headerBytes(),
     typeSection(),
     functionSection(funcs.map((e) => (e.name === 'air_core_abi_version' || e.name === 'air_core_capabilities' ? 1 : 0))),
     memorySection([{ min: 1 }]),
-    exportSection(passingExports().map((e) => ({ ...e, index: e.kind === 'global' ? 0 : undefined }))),
+    exportSection(exportsWithGlobal.map((e) => ({ ...e, index: e.kind === 'global' ? 0 : undefined }))),
     codeSection(funcs.map((e) => {
       if (e.name === 'air_core_abi_version') return constReturnBody(3);
       if (e.name === 'air_core_capabilities') return constReturnBody(42);
@@ -111,8 +112,7 @@ test('M111-r2 P1-A default-112 with NO global section fails closed (spaceSize 0)
   assert.equal(report.checks.find((c) => c.name === 'structure').ok, false);
   assert.ok(report.failures.some((f) => f.code === 'export-index-out-of-range'));
   assert.deepEqual(report.structure.exportIndexErrors, [
-    { name: '__data_end', kind: 'global', index: 0, spaceSize: 0 },
-    { name: '__heap_base', kind: 'global', index: 0, spaceSize: 0 },
+    { name: 'g_probe', kind: 'global', index: 0, spaceSize: 0 },
   ]);
 });
 

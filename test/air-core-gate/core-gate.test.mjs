@@ -55,7 +55,7 @@ function passingWasm({ abiVersion = 5, capabilities = KNOWN_CAPABILITIES_V5, ...
   const exportsList = overrides.exports ?? passingExports();
   const funcs = exportsList.filter((e) => e.kind === 'function');
   return buildWasm({
-    globals: 2,
+    globals: 0,
     valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
     ...overrides,
     exports: exportsList,
@@ -72,24 +72,25 @@ function partialNamespaceWasm(namespaces) {
   const entries = EXPECTED_EXPORTS.filter((e) => e.namespace !== 'core' && (e.namespace === 'host' || keep.has(e.namespace)));
   return buildWasm({
     exports: entries.map((e) => ({ name: e.name, kind: e.kind })),
-    globals: 2,
+    globals: 0,
     functionBodies: entries.filter((e) => e.kind === 'function').map(() => [0x0b]),
   });
 }
 
-test('ABI 5 expected list pins 300 entries (297 functions + 3 host) and agrees with core-loader *_V5 tables', () => {
-  assert.equal(EXPECTED_EXPORT_COUNT, 300);
+test('ABI 5 expected list pins 298 entries (297 functions + 1 host) and agrees with core-loader *_V5 tables', () => {
+  assert.equal(EXPECTED_EXPORT_COUNT, 298);
   assert.equal(EXPECTED_EXPORT_COUNT_V5, EXPECTED_EXPORT_COUNT);
-  assert.equal(EXPECTED_EXPORTS.length, 300);
+  assert.equal(EXPECTED_EXPORTS.length, 298);
   assert.equal(EXPECTED_EXPORTS_V5, EXPECTED_EXPORTS);
   const names = EXPECTED_EXPORTS.map((e) => e.name);
-  assert.equal(new Set(names).size, 300, 'expected names must be unique');
+  assert.equal(new Set(names).size, 298, 'expected names must be unique');
   assert.ok(names.includes('air_core_abi_version'));
   assert.ok(names.includes('air_core_capabilities'));
   assert.deepEqual(
     EXPECTED_EXPORTS.filter((e) => e.kind !== 'function').map((e) => `${e.name}:${e.kind}`),
-    ['memory:memory', '__data_end:global', '__heap_base:global'],
+    ['memory:memory'],
   );
+  assert.equal(EXPECTED_EXPORTS.filter((e) => e.kind === 'global').length, 0);
   const counts = {};
   for (const e of EXPECTED_EXPORTS) counts[e.namespace] = (counts[e.namespace] ?? 0) + 1;
   assert.deepEqual(counts, {
@@ -102,7 +103,7 @@ test('ABI 5 expected list pins 300 entries (297 functions + 3 host) and agrees w
     hit: 11,
     svg: 15,
     anim: 12,
-    host: 3,
+    host: 1,
   });
   assert.deepEqual(Object.keys(counts).sort(), [
     'anim', 'arena', 'core', 'font', 'hit', 'host', 'layout', 'render', 'style', 'svg',
@@ -112,7 +113,7 @@ test('ABI 5 expected list pins 300 entries (297 functions + 3 host) and agrees w
   assert.deepEqual(gateFns, [...CORE_FUNCTION_EXPORTS_V5].sort());
   assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 297);
   assert.deepEqual(
-    EXPECTED_EXPORTS.filter((e) => e.kind !== 'global').map((e) => e.name).sort(),
+    EXPECTED_EXPORTS.map((e) => e.name).sort(),
     [...CORE_REQUIRED_EXPORTS_V5].sort(),
   );
 
@@ -121,7 +122,7 @@ test('ABI 5 expected list pins 300 entries (297 functions + 3 host) and agrees w
   assert.equal(ABI_PROFILES[5].abiVersion, 5);
   assert.equal(ABI_PROFILES[5].capabilities, KNOWN_CAPABILITIES_V5);
   assert.equal(KNOWN_CAPABILITIES_V5, 0x7ffffffe);
-  assert.equal(ABI_PROFILES[5].exportCount, 300);
+  assert.equal(ABI_PROFILES[5].exportCount, 298);
   assert.equal(ABI_PROFILES[5].functionCount, 297);
   assert.equal(ABI_PROFILES[5].optionalExportCount, 0);
   assert.equal(resolveAbiProfile(undefined), ABI_PROFILES[5]);
@@ -146,11 +147,12 @@ test('ABI 5 expected list anchors exactly to committed crates/audit-core/dist-v5
   const platform = WebAssembly.Module.exports(new WebAssembly.Module(bytes))
     .map((e) => `${e.name}:${e.kind}`).sort();
   const mine = parsed.exports.map((e) => `${e.name}:${e.kind}`).sort();
-  assert.equal(platform.length, 300);
+  assert.equal(platform.length, 298);
+  assert.equal(platform.filter((entry) => entry.endsWith(':global')).length, 0);
   assert.deepEqual(mine, platform, 'hand parser must agree with WebAssembly.Module on dist-v5');
 
   const expectedMap = new Map(EXPECTED_EXPORTS.map((e) => [e.name, e.kind]));
-  assert.equal(expectedMap.size, 300);
+  assert.equal(expectedMap.size, 298);
   for (const e of parsed.exports) {
     assert.equal(expectedMap.get(e.name), e.kind, `kind drift on ${e.name}`);
   }
@@ -186,8 +188,8 @@ test('gate passes on committed dist-v5 with probeAbi and optional br twin', asyn
   assert.equal(report.abiProfile.abiVersion, 5);
   assert.equal(report.abiProfile.capabilities, 0x7ffffffe);
   assert.deepEqual(report.abiProbe, { status: 'ok', abiVersion: 5, capabilities: 0x7ffffffe, error: null });
-  assert.equal(report.exports.expectedCount, 300);
-  assert.equal(report.exports.actualCount, 300);
+  assert.equal(report.exports.expectedCount, 298);
+  assert.equal(report.exports.actualCount, 298);
   assert.deepEqual(report.exports.missing, []);
   assert.deepEqual(report.exports.extra, []);
   assert.equal(report.exports.optionalCount, 0);
@@ -238,8 +240,8 @@ test('M111 synthetic passing ABI 5 module: all checks pass, deterministic report
   assert.equal(report.header.version, 1);
   assert.equal(report.imports.count, 0);
   assert.equal(report.memory.count, 1);
-  assert.equal(report.exports.expectedCount, 300);
-  assert.equal(report.exports.actualCount, 300);
+  assert.equal(report.exports.expectedCount, 298);
+  assert.equal(report.exports.actualCount, 298);
   assert.equal(report.exports.optionalCount, 0);
   assert.equal(report.exports.optionalGroupPresent, false);
   assert.equal(report.brTwin.status, 'absent');
@@ -350,7 +352,7 @@ test('synthetic partial-namespace and ABI 1-4 artifacts fail the unified gate on
   const report = await evaluateCoreGate(layoutOnly, { inputLabel: 'layout-only.wasm' });
   assert.equal(report.pass, false);
   assert.deepEqual(report.exports.extra, []);
-  assert.equal(report.exports.missing.length, 300 - 54 - 3);
+  assert.equal(report.exports.missing.length, 298 - 54 - 1);
   assert.ok(report.exports.missing.includes('air_core_abi_version'));
   assert.ok(report.exports.missing.includes('air_style_resolve'));
   assert.equal(report.exports.namespaces.layout.present, 54);
@@ -606,21 +608,29 @@ test('M111-r1 datacount in its legal slot (after element, before code) passes st
 });
 
 test('M111-r1 global/table export indexes are validated against measured spaces', async () => {
-  const badGlobal = passingExports().map((e) =>
-    (e.name === '__heap_base' ? { ...e, index: 5 } : e));
-  const wasmBadGlobal = passingWasm({ exports: badGlobal });
+  const wasmBadGlobal = buildWasm({
+    exports: [
+      { name: 'memory', kind: 'memory' },
+      { name: 'only_func', kind: 'function' },
+      { name: 'g', kind: 'global', index: 5 },
+    ],
+    globals: 2,
+    functionBodies: [[0x0b]],
+  });
   assert.throws(() => new WebAssembly.Module(wasmBadGlobal), /out of bounds/);
-  const rBad = await evaluateCoreGate(wasmBadGlobal);
+  const rBad = await evaluateCoreGate(wasmBadGlobal, {
+    expected: normalizeExpectedList(['memory:memory', 'only_func:function', 'g:global']),
+  });
   assert.equal(rBad.pass, false);
   assert.deepEqual(rBad.structure.exportIndexErrors, [
-    { name: '__heap_base', kind: 'global', index: 5, spaceSize: 2 },
+    { name: 'g', kind: 'global', index: 5, spaceSize: 2 },
   ]);
 
   const base = passingExports();
   const rBadTable = await evaluateCoreGate(buildWasm({
     exports: [...base, { name: 'tbl', kind: 'table', index: 3 }],
     tables: [{ min: 0 }],
-    globals: 2,
+    globals: 0,
     valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
     functionBodies: base.filter((e) => e.kind === 'function').map((e) => {
       if (e.name === 'air_core_abi_version') return signedConstReturnBody(5);

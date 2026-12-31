@@ -21,8 +21,8 @@
  *     style 77 + render 101 + font 18 + hit 11 + svg 15 + anim 12) plus the
  *     single `memory` export;
  *   - exactly one exported memory, named `memory`, exposing a `buffer` with a
- *     numeric `byteLength`; extra exports such as `__data_end` / `__heap_base`
- *     globals are permitted.
+ *     numeric `byteLength`; no other non-function exports are permitted (the
+ *     linker globals `__data_end` / `__heap_base` are stripped at build time).
  *
  * `loadCoreWasm(options)` is synchronous: it compiles with
  * `new WebAssembly.Module(bytes)` and instantiates with
@@ -63,8 +63,8 @@ export const CORE_CORE_EXPORTS = Object.freeze([
 //   filter-step-matrix abi-v11 + 3 COMP-1b bg-conic abi-v12 + 7 COMP-1d
 //   group-bounds abi-v13) + font 18 (15 + 3 atlas-plan) + hit 11 + svg 15
 //   (9 + 6 svg-query) + anim 12; plus the single `memory` export = 298
-//   required; with the two linker globals (__data_end / __heap_base) = 300
-//   exports.
+//   exports (the __data_end / __heap_base linker globals are stripped at
+//   build time).
 //   Capability mask 0x7ffffffe (bits 1..30). No optional group remains.
 // ---------------------------------------------------------------------------
 

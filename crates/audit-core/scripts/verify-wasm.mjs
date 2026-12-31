@@ -130,7 +130,7 @@ export const EXPECTED_FUNCTION_EXPORTS = Object.freeze([
   ...RENDER_FUNCTION_EXPORTS,
   ...FONT_FUNCTION_EXPORTS,
 ]);
-export const REQUIRED_LINKER_EXPORTS = Object.freeze(['memory', '__data_end', '__heap_base']);
+export const REQUIRED_LINKER_EXPORTS = Object.freeze(['memory']);
 export const EXPECTED_ABI_VERSION = 1;
 // Canonical capability mapping (M102/M110/M113/M114/M99 majority):
 // bit0 RESERVED (must be 0), bit1 LAYOUT=0x02, bit2 STYLE=0x04,
@@ -419,7 +419,8 @@ export const EXPECTED_FUNCTION_EXPORTS_V4 = Object.freeze([
 //   font 18 = 15 + 3 atlas-plan (fs_atlas_plan*).
 // Exact single surface (no optional group): 297 function exports = core 2 +
 // arena 7 + layout 54 + style 77 + render 101 + font 18 + hit 11 + svg 15 +
-// anim 12; plus memory / __data_end / __heap_base = 300 exports.
+// anim 12; plus memory = 298 exports (the __data_end / __heap_base linker
+// global exports are stripped by build-wasm.mjs).
 // Capability mask 0x7ffffffe (bits 1..30): bit 15 CAP_RENDER_S2F_CONTEXT
 // 0x8000, bit 16 CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17
 // CAP_RENDER_GEOM_CLIP 0x20000, bit 18 CAP_LAYOUT_TEXT 0x40000, bit 19
@@ -759,8 +760,8 @@ export function verifyCoreWasm(input, options = {}) {
     );
   }
   const globals = parsed.exports.filter((entry) => entry.kind === 3).map((entry) => entry.name);
-  for (const required of ['__data_end', '__heap_base']) {
-    if (!globals.includes(required)) fail(`missing linker global export ${required}`);
+  if (globals.length !== 0) {
+    fail(`expected 0 global exports, got [${globals.join(', ')}]`);
   }
   const expectedFunctions = [...(options.expectedFunctions ?? profile.functionExports)].sort();
   const optionalFunctions = [...(
@@ -798,8 +799,6 @@ export function verifyCoreWasm(input, options = {}) {
   const expectedKinds = new Map();
   for (const name of acceptedFunctions) expectedKinds.set(name, 'function');
   expectedKinds.set('memory', 'memory');
-  expectedKinds.set('__data_end', 'global');
-  expectedKinds.set('__heap_base', 'global');
   const actualKinds = new Map(parsed.exports.map((entry) => [entry.name, entry.kindName]));
   const extraExports = [...actualKinds.keys()].filter((name) => !expectedKinds.has(name)).sort();
   if (extraExports.length > 0) {

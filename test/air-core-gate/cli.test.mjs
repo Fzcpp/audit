@@ -28,7 +28,7 @@ function passingWasm({ abiVersion = 5, capabilities = KNOWN_CAPABILITIES_V5 } = 
   const funcs = EXPECTED_EXPORTS.filter((e) => e.kind === 'function');
   return buildWasm({
     exports: EXPECTED_EXPORTS.map((e) => ({ name: e.name, kind: e.kind })),
-    globals: 2,
+    globals: 0,
     valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
     functionBodies: funcs.map((e) => {
       if (e.name === 'air_core_abi_version') return signedConstReturnBody(abiVersion);
@@ -76,8 +76,8 @@ test('CLI happy path on synthetic ABI 5 copy in temp dir: exit 0, JSON report ma
     assert.equal(report.abiProfile.abi, 5);
     assert.equal(report.abiProfile.capabilities, 0x7ffffffe);
     assert.equal(report.input.bytes, wasm.length);
-    assert.equal(report.exports.expectedCount, 300);
-    assert.equal(report.exports.actualCount, 300);
+    assert.equal(report.exports.expectedCount, 298);
+    assert.equal(report.exports.actualCount, 298);
     assert.equal(report.brTwin.status, 'ok');
     assert.deepEqual(report.abiProbe, { status: 'ok', abiVersion: 5, capabilities: 0x7ffffffe, error: null });
     assert.equal(raw.includes(dir), false);
@@ -92,12 +92,10 @@ test('CLI gate failure exits 1 with a full report (missing exports on a syntheti
     const layoutEntries = [
       ...EXPECTED_EXPORTS.filter((e) => e.namespace === 'layout'),
       { name: 'memory', kind: 'memory' },
-      { name: '__data_end', kind: 'global' },
-      { name: '__heap_base', kind: 'global' },
     ];
     const wasm = buildWasm({
       exports: layoutEntries.map((e) => ({ name: e.name, kind: e.kind })),
-      globals: 2,
+      globals: 0,
       functionBodies: layoutEntries.filter((e) => e.kind === 'function').map(() => [0x0b]),
     });
     const file = path.join(dir, 'layout-subset.wasm');
@@ -229,7 +227,7 @@ test('CLI refuses REPORTS/ uppercase variant on win32 (case-insensitive reports 
   });
 });
 
-test('CLI --expect-file overrides the pinned 300 list; malformed expect file exits 2', () => {
+test('CLI --expect-file overrides the pinned 298 list; malformed expect file exits 2', () => {
   withTempDir('m572-cli-expect-', (dir) => {
     const wasmPath = path.join(dir, 'small.wasm');
     fs.writeFileSync(wasmPath, buildWasm({
