@@ -33,9 +33,10 @@
  *     and rev1 words 120..125 carry display-override / text-overflow /
  *     numeric vertical-align / transform-pct flags.
  *     Text nodes inherit the parent element's resolved v2 words directly. Nodes
- *     without a v2 record (raw v1 records in tests/tools) are converted field
- *     by field from the 80-word StyleRecord v1 plus the same side-channel hooks
- *     the JS engine consumed. Every node gets its own style_id row.
+ *     without a valid 128-word StyleRecord v2 row (S6-5d: the 80-word
+ *     StyleRecord v1 conversion path is retired) follow the documented v2-only
+ *     default style (block flow) and never convert a v1 record. Every node gets
+ *     its own style_id row.
  *   - Persistent session: repeated passes over an unchanged row topology reuse
  *     the session and submit only changed node columns / styles / text runs via
  *     `air_layout_apply_delta`; topology changes or delta ABI failures fall back
@@ -103,9 +104,9 @@
  * (layout capability bit required). Validation failures are cached and
  * reported by `getCapabilities()` (`available: false` plus `error`).
  *
- * M254 handoff (core ABI v3+, `CAP_ARENA_HANDOFF` 0x1000): the unified-core
- * binding accepts `air_core_abi_version()` 1|2|3|4 (M376: ABI v4, known mask
- * 0x7ffe, is treated as v3-or-better);
+ * M254 handoff (core ABI v5, `CAP_ARENA_HANDOFF` 0x1000): the unified-core
+ * binding accepts `air_core_abi_version()` 5 only (S6-5d: ABI 1..4 acceptance
+ * branches dropped; known capability mask `0x3fffffe` matching `dist-v5`);
  * `engine.getHandoffCapabilities()` reports the handoff surface,
  * `engine.publishSegments()` / `engine.segmentId(kind)` publish the 9 layout
  * output segments (kinds 3,4,5,6,8,9,10,11,12) and `layoutTree(root,
@@ -113,7 +114,7 @@
  * consumes `STYLE_ROWS` via `air_layout_set_tree_from_segments` and
  * `STYLE_UST1` via `air_layout_set_side_tables_ust1_from_segment`, skipping
  * the JS UST1 wire encoder. Fail-closed: `AIR_LAYOUT_HANDOFF_UNAVAILABLE` on
- * non-v3-or-better / capability-less cores, `AIR_LAYOUT_HANDOFF_REJECTED` on invalid /
+ * non-v5 / capability-less cores, `AIR_LAYOUT_HANDOFF_REJECTED` on invalid /
  * stale / kind- or len-mismatched segments. The staged `air_layout_set_tree` +
  * `air_layout_set_side_tables` path stays the documented path without a
  * handoff option.
@@ -135,6 +136,8 @@
 import {
   STYLE_V2_ENUM,
   STYLE_V2_KIND,
+  STYLE_V2_REV1_DISPLAY_OVERRIDE,
+  STYLE_V2_REV1_WORD,
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
 } from '../air-contracts/style-record-v2.mjs';
@@ -158,20 +161,7 @@ import {
   SIDE_V2_UNIT as V2_SIDE_UNIT,
 } from '../air-contracts/style-side-tables-core.mjs';
 import {
-  AUX_NONE,
-  BOX_SIZING,
-  DISPLAY,
-  FLEX_DIRECTION,
-  FLEX_WRAP,
-  OVERFLOW,
-  POSITION,
-  STYLE_U32,
-  TEXT_ALIGN,
   UNIT,
-  WHITE_SPACE,
-  readStyleF32,
-  readStyleI32,
-  readStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import {
   advanceForCodePoint,
@@ -189,27 +179,18 @@ export const RUST_LAYOUT_SOURCE = 'wasm';
 export const RUST_LAYOUT_ENGINE_NAME = 'air-layout';
 
 const V2_VERSION = 2;
-// Unified persistent core contract (crates/audit-core, ADR-030 / ABI v2 §10,
-// ABI v3 §11, ABI v4 §12, ABI v5 §13): `air_core_abi_version() -> 1|2|3|4|5`
-// (M254: ABI v3 core handles accepted; M376: ABI v4 accepted as v3-or-better;
-// M444: ABI v5 accepted as v3-or-better),
-// `air_core_capabilities() -> u32` bitmask with the layout namespace bit set
-// (reserved bit 0 = 0; known bits 1..11 = 0xffe for v1/v2; v3 adds bit 12
-// CAP_ARENA_HANDOFF 0x1000 -> 0x1ffe; v4 adds bit 13 CAP_RENDER_FILTERS_GROUPS
-// 0x2000 and bit 14 CAP_RENDER_RESOURCES 0x4000 -> 0x7ffe; v5 adds bits 15..23
-// incl. bit 22 CAP_RENDER_FILTER_MATRIX 0x400000 and bit 23
+// Unified persistent core contract (crates/audit-core, ADR-030 / ABI v5 §13):
+// `air_core_abi_version() -> 5` only (S6-5d: the ABI 1..4 acceptance branches
+// are retired), `air_core_capabilities() -> u32` bitmask with the layout
+// namespace bit set (reserved bit 0 = 0; known bits 1..25 = 0x3fffffe: v5
+// adds bits 15..23 incl. bit 22 CAP_RENDER_FILTER_MATRIX 0x400000 and bit 23
 // CAP_RENDER_BG_GEOMETRY 0x800000 plus bits 24 CAP_LAYOUT_STICKY_V1 0x1000000
-// and 25 CAP_STYLE_SELECTOR_QUERY 0x2000000 -> 0x3fffffe). Mirrors
+// and 25 CAP_STYLE_SELECTOR_QUERY 0x2000000). Mirrors dist-v5 and
 // src/air-kernel-core/capability-router.mjs.
-const CORE_ABI_VERSIONS = Object.freeze([1, 2, 3, 4, 5]);
-const CORE_ABI_V3 = 3;
-const CORE_ABI_V4 = 4;
+const CORE_ABI_VERSIONS = Object.freeze([5]);
 const CORE_ABI_V5 = 5;
 const CORE_CAP_LAYOUT = 1 << 1;
 const CORE_CAP_ARENA_HANDOFF = 1 << 12;
-const CORE_KNOWN_MASK = 0xffe;
-const CORE_KNOWN_MASK_V3 = 0x1ffe;
-const CORE_KNOWN_MASK_V4 = 0x7ffe;
 const CORE_KNOWN_MASK_V5 = 0x3fffffe;
 const CORE_ABI_EXPORT = 'air_core_abi_version';
 const CORE_CAP_EXPORT = 'air_core_capabilities';
@@ -906,7 +887,7 @@ function checkLayoutAbiVersion(exportsObj) {
   }
 }
 
-function validateCapabilityMask(raw, source, coreVersion = null) {
+function validateCapabilityMask(raw, source) {
   if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 0xffffffff) {
     throw new RustLayoutError(
       `rust-layout: ${source} returned an invalid air_core capability mask ${String(raw)}`,
@@ -922,12 +903,7 @@ function validateCapabilityMask(raw, source, coreVersion = null) {
       { stage: 'init', source, mask },
     );
   }
-  const knownMask = coreVersion === CORE_ABI_V5
-    ? CORE_KNOWN_MASK_V5
-    : coreVersion === CORE_ABI_V4
-      ? CORE_KNOWN_MASK_V4
-      : coreVersion === CORE_ABI_V3 ? CORE_KNOWN_MASK_V3 : CORE_KNOWN_MASK;
-  const unknown = (mask & ~knownMask) >>> 0;
+  const unknown = (mask & ~CORE_KNOWN_MASK_V5) >>> 0;
   if (unknown !== 0) {
     throw new RustLayoutError(
       `rust-layout: ${source} carries unknown air_core capability bits (mask ${mask})`,
@@ -960,7 +936,6 @@ function validateUnifiedCoreBinding(exportsObj, wrapperCapabilities) {
   const hasAbi = coreAbi !== undefined;
   const hasCaps = coreCaps !== undefined;
   let exportMask = null;
-  let coreVersionValue = null;
   if (hasAbi || hasCaps) {
     if (!hasAbi || !hasCaps) {
       const missing = !hasAbi ? CORE_ABI_EXPORT : CORE_CAP_EXPORT;
@@ -999,10 +974,9 @@ function validateUnifiedCoreBinding(exportsObj, wrapperCapabilities) {
       throw new RustLayoutError(
         `rust-layout: unsupported air_core ABI version ${String(coreVersion)} (expected ${CORE_ABI_VERSIONS.join(' or ')})`,
         'AIR_LAYOUT_CORE_ABI_VERSION',
-        { stage: 'init', expected: CORE_ABI_V3, supported: CORE_ABI_VERSIONS, actual: coreVersion },
+        { stage: 'init', expected: CORE_ABI_V5, supported: CORE_ABI_VERSIONS, actual: coreVersion },
       );
     }
-    coreVersionValue = coreVersion >>> 0;
     let rawMask;
     try {
       rawMask = coreCaps();
@@ -1013,14 +987,14 @@ function validateUnifiedCoreBinding(exportsObj, wrapperCapabilities) {
         { stage: 'init', source: CORE_CAP_EXPORT, cause: err },
       );
     }
-    exportMask = validateCapabilityMask(rawMask, CORE_CAP_EXPORT, coreVersionValue);
+    exportMask = validateCapabilityMask(rawMask, CORE_CAP_EXPORT);
   }
   let wrapperMask = null;
   const wrapperValues = Array.isArray(wrapperCapabilities)
     ? wrapperCapabilities
     : (wrapperCapabilities === undefined || wrapperCapabilities === null ? [] : [wrapperCapabilities]);
   for (let i = 0; i < wrapperValues.length; i += 1) {
-    const mask = validateCapabilityMask(readWrapperCapabilityMask(wrapperValues[i]), 'capabilities', coreVersionValue);
+    const mask = validateCapabilityMask(readWrapperCapabilityMask(wrapperValues[i]), 'capabilities');
     if (wrapperMask === null) {
       wrapperMask = mask;
     } else if (wrapperMask !== mask) {
@@ -1059,11 +1033,6 @@ function bitsF32(bits) {
   u32View[0] = bits >>> 0;
   const v = f32View[0];
   return Number.isFinite(v) ? v : NaN;
-}
-
-function finiteOr(value, fallback) {
-  const n = Number(value);
-  return Number.isFinite(n) ? n : fallback;
 }
 
 function safeGet(obj, key) {
@@ -1110,39 +1079,6 @@ function isStyleRecordLike(value) {
   return !!value.f32 && !!value.u32 && ArrayBuffer.isView(value.f32) && ArrayBuffer.isView(value.u32);
 }
 
-function readV1Words(record) {
-  if (!record || typeof record !== 'object') return null;
-  const out = new Uint32Array(80);
-  try {
-    if (record instanceof ArrayBuffer || Object.prototype.toString.call(record) === '[object ArrayBuffer]') {
-      if (record.byteLength < 320) return null;
-      out.set(new Uint32Array(record, 0, 80));
-      return out;
-    }
-    if (ArrayBuffer.isView(record)) {
-      if (!(record instanceof Uint32Array) || record.length < 80) {
-        if (record.byteLength < 320) return null;
-        out.set(new Uint32Array(record.buffer, record.byteOffset, 80));
-        return out;
-      }
-      out.set(record.subarray(0, 80));
-      return out;
-    }
-    if (record.u32 && typeof record.u32.length === 'number' && record.u32.length >= 80) {
-      out.set(record.u32.subarray ? record.u32.subarray(0, 80) : Array.prototype.slice.call(record.u32, 0, 80));
-      return out;
-    }
-    if (record.buffer instanceof ArrayBuffer && record.buffer.byteLength >= 320) {
-      out.set(new Uint32Array(record.buffer, 0, 80));
-      return out;
-    }
-    for (let i = 0; i < 80; i += 1) out[i] = readStyleU32(record, i) >>> 0;
-    return out;
-  } catch (_readError) {
-    return null;
-  }
-}
-
 // StyleRecord v2 schema revs (M112/M136/M369 contract, mirrored by the Rust
 // layout kernel `typed_style_rev1_fields` / `typed_style_builder` and
 // `decodeStyleRecordV2Strict`):
@@ -1159,8 +1095,9 @@ function readV1Words(record) {
 // (presence bit 10 must equal `word 127 != 0`). Rev 3 (M441) reuses the rev 2
 // payload and assigns word 126 bit 20 to `background-clip: text` (known mask
 // 0x1fffff; bits 21..31 zero). Any other rev, or a rev1/rev2/rev3 word outside
-// its grammar, is rejected fail-closed (null) so the caller falls back to the
-// v1 conversion instead of feeding a record the kernel would refuse atomically.
+// its grammar, is rejected fail-closed (null): the 80-word StyleRecord v1
+// conversion path is retired (S6-5d), so a rejected record feeds the v2-only
+// default style instead of being converted.
 const V2_SCHEMA_REV_V1 = 1;
 const V2_SCHEMA_REV_V2 = 2;
 const V2_SCHEMA_REV_V3 = 3;
@@ -1296,86 +1233,6 @@ function writeUtf8(bytes, offset, text) {
   }
   return p;
 }
-
-// ---------------------------------------------------------------------------
-// Enum / length mapping (v1 → v2 typed words)
-// ---------------------------------------------------------------------------
-
-const LEGACY_DISPLAY_TO_V2 = Object.freeze({
-  [DISPLAY.NONE]: 'none',
-  [DISPLAY.BLOCK]: 'block',
-  [DISPLAY.INLINE]: 'inline',
-  [DISPLAY.INLINE_BLOCK]: 'inline-block',
-  [DISPLAY.FLEX]: 'flex',
-  [DISPLAY.INLINE_FLEX]: 'inline-flex',
-  [DISPLAY.GRID]: 'grid',
-  [DISPLAY.INLINE_GRID]: 'inline-grid',
-  [DISPLAY.CONTENTS]: 'contents',
-  [DISPLAY.TABLE]: 'table',
-  [DISPLAY.INLINE_TABLE]: 'inline-table',
-  [DISPLAY.TABLE_ROW_GROUP]: 'block',
-  [DISPLAY.TABLE_HEADER_GROUP]: 'block',
-  [DISPLAY.TABLE_FOOTER_GROUP]: 'block',
-  [DISPLAY.TABLE_ROW]: 'block',
-  [DISPLAY.TABLE_CELL]: 'table-cell',
-  [DISPLAY.TABLE_COLUMN_GROUP]: 'block',
-  [DISPLAY.TABLE_COLUMN]: 'block',
-  [DISPLAY.TABLE_CAPTION]: 'block',
-});
-
-const LEGACY_POSITION_TO_V2 = Object.freeze({
-  [POSITION.STATIC]: 'static',
-  [POSITION.RELATIVE]: 'relative',
-  [POSITION.ABSOLUTE]: 'absolute',
-  [POSITION.FIXED]: 'fixed',
-  [POSITION.STICKY]: 'sticky',
-});
-
-const LEGACY_BOX_SIZING_TO_V2 = Object.freeze({
-  [BOX_SIZING.CONTENT_BOX]: 'content-box',
-  [BOX_SIZING.BORDER_BOX]: 'border-box',
-});
-
-const LEGACY_OVERFLOW_TO_V2 = Object.freeze({
-  [OVERFLOW.VISIBLE]: 'visible',
-  [OVERFLOW.HIDDEN]: 'hidden',
-  [OVERFLOW.SCROLL]: 'scroll',
-  [OVERFLOW.AUTO]: 'auto',
-  [OVERFLOW.CLIP]: 'clip',
-});
-
-const LEGACY_FLEX_DIRECTION_TO_V2 = Object.freeze({
-  [FLEX_DIRECTION.ROW]: 'row',
-  [FLEX_DIRECTION.ROW_REVERSE]: 'row-reverse',
-  [FLEX_DIRECTION.COLUMN]: 'column',
-  [FLEX_DIRECTION.COLUMN_REVERSE]: 'column-reverse',
-});
-
-const LEGACY_FLEX_WRAP_TO_V2 = Object.freeze({
-  [FLEX_WRAP.NOWRAP]: 'nowrap',
-  [FLEX_WRAP.WRAP]: 'wrap',
-  [FLEX_WRAP.WRAP_REVERSE]: 'wrap-reverse',
-});
-
-const LEGACY_ALIGN_ITEMS_TO_V2 = Object.freeze({
-  0: 'stretch', 1: 'flex-start', 2: 'flex-end', 3: 'center', 4: 'baseline', 5: 'start', 6: 'end', 7: 'normal',
-});
-
-const LEGACY_JUSTIFY_TO_V2 = Object.freeze({
-  0: 'flex-start', 1: 'center', 2: 'flex-end', 3: 'space-between', 4: 'space-around', 5: 'space-evenly', 6: 'normal',
-});
-
-const LEGACY_TEXT_ALIGN_TO_V2 = Object.freeze({
-  0: 'left', 1: 'center', 2: 'right', 3: 'justify', 4: 'start', 5: 'end',
-});
-
-const LEGACY_WHITE_SPACE_TO_V2 = Object.freeze({
-  0: 'normal', 1: 'nowrap', 2: 'pre', 3: 'pre-wrap', 4: 'pre-line',
-});
-
-const TEXT_ALIGN_NAMES = Object.freeze(['left', 'center', 'right', 'justify', 'start', 'end']);
-const WHITE_SPACE_NAMES = Object.freeze(['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line']);
-const TEXT_TRANSFORM_NAMES = Object.freeze(['none', 'uppercase', 'lowercase', 'capitalize']);
 
 function enumCodeOf(table, keyword) {
   if (typeof keyword !== 'string') return 0;
@@ -1863,41 +1720,6 @@ function applyFlexBasis(words, value) {
   else writeLength(words, V2W.FLEX_BASIS_UNIT, len.tag, V2W.FLEX_BASIS_VALUE, len.value);
 }
 
-// ---------------------------------------------------------------------------
-// StyleRecord v1 (80 words) → typed StyleRecord v2 (128 words)
-// ---------------------------------------------------------------------------
-
-const V1_LENGTH_SLOTS = Object.freeze([
-  ['LEFT', V2W.LEFT_UNIT, V2W.LEFT_VALUE],
-  ['TOP', V2W.TOP_UNIT, V2W.TOP_VALUE],
-  ['RIGHT', V2W.RIGHT_UNIT, V2W.RIGHT_VALUE],
-  ['BOTTOM', V2W.BOTTOM_UNIT, V2W.BOTTOM_VALUE],
-  ['WIDTH', V2W.WIDTH_UNIT, V2W.WIDTH_VALUE],
-  ['HEIGHT', V2W.HEIGHT_UNIT, V2W.HEIGHT_VALUE],
-  ['MIN_W', V2W.MIN_WIDTH_UNIT, V2W.MIN_WIDTH_VALUE],
-  ['MAX_W', V2W.MAX_WIDTH_UNIT, V2W.MAX_WIDTH_VALUE],
-  ['MIN_H', V2W.MIN_HEIGHT_UNIT, V2W.MIN_HEIGHT_VALUE],
-  ['MAX_H', V2W.MAX_HEIGHT_UNIT, V2W.MAX_HEIGHT_VALUE],
-]);
-
-const V1_BORDER_FLOATS = Object.freeze([
-  [STYLE_U32.BT, V2W.BORDER_TOP_WIDTH_UNIT, V2W.BORDER_TOP_WIDTH_VALUE],
-  [STYLE_U32.BR, V2W.BORDER_RIGHT_WIDTH_UNIT, V2W.BORDER_RIGHT_WIDTH_VALUE],
-  [STYLE_U32.BB, V2W.BORDER_BOTTOM_WIDTH_UNIT, V2W.BORDER_BOTTOM_WIDTH_VALUE],
-  [STYLE_U32.BL, V2W.BORDER_LEFT_WIDTH_UNIT, V2W.BORDER_LEFT_WIDTH_VALUE],
-  [STYLE_U32.PT, V2W.PADDING_TOP_UNIT, V2W.PADDING_TOP_VALUE],
-  [STYLE_U32.PR, V2W.PADDING_RIGHT_UNIT, V2W.PADDING_RIGHT_VALUE],
-  [STYLE_U32.PB, V2W.PADDING_BOTTOM_UNIT, V2W.PADDING_BOTTOM_VALUE],
-  [STYLE_U32.PL, V2W.PADDING_LEFT_UNIT, V2W.PADDING_LEFT_VALUE],
-]);
-
-const V1_MARGIN_SLOTS = Object.freeze([
-  [STYLE_U32.MT, V2W.MARGIN_TOP_UNIT, V2W.MARGIN_TOP_VALUE],
-  [STYLE_U32.MR, V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE],
-  [STYLE_U32.MB, V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_BOTTOM_VALUE],
-  [STYLE_U32.ML, V2W.MARGIN_LEFT_UNIT, V2W.MARGIN_LEFT_VALUE],
-]);
-
 function buildDefaultWords() {
   const words = new Uint32Array(STYLE_WORDS);
   writeEnumWord(words, V2W.DISPLAY, 'display', 'block');
@@ -1919,101 +1741,6 @@ function buildDefaultWords() {
   words[V2W.LINE_HEIGHT_VALUE] = f32Bits(19.2);
   return words;
 }
-
-function v1WordsToV2(v1, node, env, record, capture = null) {
-  const words = new Uint32Array(STYLE_WORDS);
-  if (!v1) return words;
-  const u = (slot) => (v1[slot] >>> 0);
-  const fBits = (slot) => v1[slot] >>> 0;
-  const fVal = (slot) => bitsF32(v1[slot] >>> 0);
-
-  const displayName = LEGACY_DISPLAY_TO_V2[u(STYLE_U32.DISPLAY)];
-  if (displayName) writeEnumWord(words, V2W.DISPLAY, 'display', displayName);
-  const positionName = LEGACY_POSITION_TO_V2[u(STYLE_U32.POSITION)];
-  if (positionName) writeEnumWord(words, V2W.POSITION, 'position', positionName);
-  const boxSizingName = LEGACY_BOX_SIZING_TO_V2[u(STYLE_U32.BOX_SIZING)];
-  if (boxSizingName) writeEnumWord(words, V2W.BOX_SIZING, 'boxSizing', boxSizingName);
-  const ox = LEGACY_OVERFLOW_TO_V2[u(STYLE_U32.OVERFLOW_X)];
-  const oy = LEGACY_OVERFLOW_TO_V2[u(STYLE_U32.OVERFLOW_Y)];
-  if (ox) {
-    writeEnumWord(words, V2W.OVERFLOW_X, 'overflow', ox);
-    if (ox === oy) writeEnumWord(words, V2W.OVERFLOW, 'overflow', ox);
-  }
-  if (oy) writeEnumWord(words, V2W.OVERFLOW_Y, 'overflow', oy);
-
-  const flexDir = LEGACY_FLEX_DIRECTION_TO_V2[u(STYLE_U32.FLEX_DIR)];
-  if (flexDir) writeEnumWord(words, V2W.FLEX_DIRECTION, 'flexDirection', flexDir);
-  const flexWrap = LEGACY_FLEX_WRAP_TO_V2[u(STYLE_U32.FLEX_WRAP)];
-  if (flexWrap) writeEnumWord(words, V2W.FLEX_WRAP, 'flexWrap', flexWrap);
-  const alignItems = LEGACY_ALIGN_ITEMS_TO_V2[u(STYLE_U32.ALIGN_ITEMS)];
-  if (alignItems) writeEnumWord(words, V2W.ALIGN_ITEMS, 'alignment', alignItems);
-  const justify = LEGACY_JUSTIFY_TO_V2[u(STYLE_U32.JUSTIFY)];
-  if (justify) writeEnumWord(words, V2W.JUSTIFY_CONTENT, 'alignment', justify);
-  const textAlign = LEGACY_TEXT_ALIGN_TO_V2[u(STYLE_U32.TEXT_ALIGN)];
-  if (textAlign) writeEnumWord(words, V2W.TEXT_ALIGN, 'textAlign', textAlign);
-  const whiteSpace = LEGACY_WHITE_SPACE_TO_V2[u(STYLE_U32.WHITE_SPACE)];
-  if (whiteSpace) writeEnumWord(words, V2W.WHITE_SPACE, 'whiteSpace', whiteSpace);
-
-  for (const [key, unitWord, valueWord] of V1_LENGTH_SLOTS) {
-    const unit = u(STYLE_U32[`${key}_U`]);
-    const value = fVal(STYLE_U32[`${key}_V`]);
-    const tag = legacyUnitTag(unit);
-    if (!tag) continue;
-    if (tag === V2U.px && key === 'WIDTH' && Number.isNaN(value)) {
-      writeAutoKeyword(words, unitWord, valueWord);
-    } else if (Number.isFinite(value)) {
-      writeLength(words, unitWord, tag, valueWord, key === 'MIN_W' || key === 'MAX_W' || key === 'MIN_H' || key === 'MAX_H'
-        ? Math.max(0, value) : value);
-    }
-  }
-
-  for (const [slot, unitWord, valueWord] of V1_MARGIN_SLOTS) {
-    const value = fVal(slot);
-    if (Number.isNaN(value)) writeAutoKeyword(words, unitWord, valueWord);
-    else if (Number.isFinite(value)) writeLength(words, unitWord, V2U.px, valueWord, value);
-  }
-  for (const [slot, unitWord, valueWord] of V1_BORDER_FLOATS) {
-    const value = fVal(slot);
-    if (Number.isFinite(value) && value >= 0) {
-      writeLength(words, unitWord, V2U.px, valueWord, value);
-    }
-  }
-
-  const gapX = fVal(STYLE_U32.GAP_X);
-  const gapY = fVal(STYLE_U32.GAP_Y);
-  if (Number.isFinite(gapX) && gapX >= 0) writeLength(words, V2W.COLUMN_GAP_UNIT, V2U.px, V2W.COLUMN_GAP_VALUE, gapX);
-  if (Number.isFinite(gapY) && gapY >= 0) writeLength(words, V2W.ROW_GAP_UNIT, V2U.px, V2W.ROW_GAP_VALUE, gapY);
-
-  const grow = fVal(STYLE_U32.FLEX_GROW);
-  const shrink = fVal(STYLE_U32.FLEX_SHRINK);
-  if (Number.isFinite(grow) && grow !== 0) writeScalar(words, V2W.FLEX_GROW_KIND, V2W.FLEX_GROW_VALUE, Math.max(0, grow));
-  if (Number.isFinite(shrink) && shrink !== 1) writeScalar(words, V2W.FLEX_SHRINK_KIND, V2W.FLEX_SHRINK_VALUE, Math.max(0, shrink));
-
-  const fontSize = fVal(STYLE_U32.FONT_SIZE);
-  if (Number.isFinite(fontSize) && fontSize >= 0) {
-    writeScalar(words, V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE, fontSize);
-  }
-  const lineHeight = fVal(STYLE_U32.LINE_HEIGHT);
-  if (Number.isFinite(lineHeight) && lineHeight > 0) {
-    words[V2W.LINE_HEIGHT_KIND] = STYLE_V2_KIND.lineHeight.px;
-    words[V2W.LINE_HEIGHT_VALUE] = f32Bits(lineHeight);
-  }
-  const letterSpacing = fVal(STYLE_U32.LETTER_SPACING);
-  if (Number.isFinite(letterSpacing)) words[105] = f32Bits(letterSpacing);
-  const fontWeight = fVal(STYLE_U32.FONT_WEIGHT);
-  if (Number.isFinite(fontWeight)) words[106] = f32Bits(fontWeight);
-
-  const opacity = fVal(STYLE_U32.OPACITY);
-  if (Number.isFinite(opacity) && opacity !== 1) writeScalar(words, V2W.OPACITY_KIND, V2W.OPACITY_VALUE, opacity);
-  const zIndex = readI32FromWords(v1, STYLE_U32.Z_INDEX);
-  if (zIndex !== 0) {
-    words[V2W.Z_INDEX_KIND] = STYLE_V2_KIND.zIndex.integer;
-    words[V2W.Z_INDEX_VALUE] = zIndex >>> 0;
-  }
-  if (node && env) applySideChannelOverrides(words, node, env, null, record || null, null, capture);
-  return words;
-}
-
 
 function mathDecompForRow(env, node, record) {
   // Explicit hook contract first: `getMathLengthDecomps` / `mathLengthDecomps`
@@ -2132,29 +1859,6 @@ function resolveMathDecompValue(decomp, base, snapshot, vp, rootFontSize) {
     return px;
   }
   return null;
-}
-
-function readWordLengthPx(words, unitWord, valueWord, base, allowAuto) {
-  const tag = words[unitWord] >>> 0;
-  if (tag === V2U.px) {
-    const v = bitsF32(words[valueWord] >>> 0);
-    return Number.isFinite(v) ? v : null;
-  }
-  if (tag === V2U.percent) {
-    const v = bitsF32(words[valueWord] >>> 0);
-    if (!Number.isFinite(v) || base === null || base === undefined || !Number.isFinite(base)) return null;
-    return (base * v) / 100;
-  }
-  if (tag === V2U.em) {
-    const v = bitsF32(words[valueWord] >>> 0);
-    return Number.isFinite(v) ? v : null;
-  }
-  if (allowAuto && tag === V2U.autoKeyword) return null;
-  return null;
-}
-
-function readI32FromWords(v1, slot) {
-  return v1[slot] | 0;
 }
 
 function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, flags = null, capture = null) {
@@ -2351,74 +2055,6 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
 // JS engine snapshot exposed).
 // ---------------------------------------------------------------------------
 
-function styleSnapshotFromV1(v1) {
-  if (!v1) {
-    return {
-      display: DISPLAY.BLOCK,
-      position: POSITION.STATIC,
-      boxSizing: BOX_SIZING.CONTENT_BOX,
-      overflowX: OVERFLOW.VISIBLE,
-      overflowY: OVERFLOW.VISIBLE,
-      flexDir: FLEX_DIRECTION.ROW,
-      flexWrap: FLEX_WRAP.NOWRAP,
-      alignItems: 0,
-      justifyContent: 0,
-      flexGrow: 0,
-      flexShrink: 1,
-      gapX: 0,
-      gapY: 0,
-      fontSize: 16,
-      lineHeight: 19.2,
-      letterSpacing: 0,
-      fontWeight: 400,
-      textAlign: TEXT_ALIGN.LEFT,
-      whiteSpace: WHITE_SPACE.NORMAL,
-      textTransform: 0,
-      visibility: 0,
-      opacity: 1,
-      zIndex: 0,
-      fontFamilyStrId: AUX_NONE,
-      whiteSpaceKeyword: 'normal',
-      textAlignKeyword: 'left',
-      textTransformKeyword: 'none',
-    };
-  }
-  const u = (slot) => v1[slot] >>> 0;
-  const f = (slot) => bitsF32(v1[slot] >>> 0);
-  const wsCode = u(STYLE_U32.WHITE_SPACE);
-  const taCode = u(STYLE_U32.TEXT_ALIGN);
-  const ttCode = u(STYLE_U32.TEXT_TRANSFORM);
-  return {
-    display: u(STYLE_U32.DISPLAY),
-    position: u(STYLE_U32.POSITION),
-    boxSizing: u(STYLE_U32.BOX_SIZING),
-    overflowX: u(STYLE_U32.OVERFLOW_X),
-    overflowY: u(STYLE_U32.OVERFLOW_Y),
-    flexDir: u(STYLE_U32.FLEX_DIR),
-    flexWrap: u(STYLE_U32.FLEX_WRAP),
-    alignItems: u(STYLE_U32.ALIGN_ITEMS),
-    justifyContent: u(STYLE_U32.JUSTIFY),
-    flexGrow: finiteOr(f(STYLE_U32.FLEX_GROW), 0),
-    flexShrink: finiteOr(f(STYLE_U32.FLEX_SHRINK), 1),
-    gapX: finiteOr(f(STYLE_U32.GAP_X), 0),
-    gapY: finiteOr(f(STYLE_U32.GAP_Y), 0),
-    fontSize: finiteOr(f(STYLE_U32.FONT_SIZE), 16),
-    lineHeight: finiteOr(f(STYLE_U32.LINE_HEIGHT), 19.2),
-    letterSpacing: finiteOr(f(STYLE_U32.LETTER_SPACING), 0),
-    fontWeight: finiteOr(f(STYLE_U32.FONT_WEIGHT), 400),
-    textAlign: taCode,
-    whiteSpace: wsCode,
-    textTransform: ttCode,
-    visibility: u(STYLE_U32.VISIBILITY),
-    opacity: finiteOr(f(STYLE_U32.OPACITY), 1),
-    zIndex: v1[STYLE_U32.Z_INDEX] | 0,
-    fontFamilyStrId: u(STYLE_U32.FONT_FAMILY_STR_ID),
-    whiteSpaceKeyword: WHITE_SPACE_NAMES[wsCode] || 'normal',
-    textAlignKeyword: TEXT_ALIGN_NAMES[taCode] || 'left',
-    textTransformKeyword: TEXT_TRANSFORM_NAMES[ttCode] || 'none',
-  };
-}
-
 function styleSnapshotFromV2(words) {
   const w = words;
   const enumName = (tableName, word) => {
@@ -2447,11 +2083,11 @@ function styleSnapshotFromV2(words) {
   const taKw = enumName('textAlign', V2W.TEXT_ALIGN) || 'left';
   const ttKw = enumName('textTransform', 107) || 'none';
   return {
-    display: DISPLAY.BLOCK,
-    position: POSITION.STATIC,
-    boxSizing: BOX_SIZING.CONTENT_BOX,
-    overflowX: OVERFLOW.VISIBLE,
-    overflowY: OVERFLOW.VISIBLE,
+    display: 1,
+    position: 0,
+    boxSizing: 0,
+    overflowX: 0,
+    overflowY: 0,
     flexGrow: scalar(V2W.FLEX_GROW_KIND, V2W.FLEX_GROW_VALUE, 0),
     flexShrink: scalar(V2W.FLEX_SHRINK_KIND, V2W.FLEX_SHRINK_VALUE, 1),
     gapX: lenPx(V2W.COLUMN_GAP_UNIT, V2W.COLUMN_GAP_VALUE, 0),
@@ -2472,7 +2108,7 @@ function styleSnapshotFromV2(words) {
     visibility: 0,
     opacity: scalar(V2W.OPACITY_KIND, V2W.OPACITY_VALUE, 1),
     zIndex: (w[V2W.Z_INDEX_KIND] >>> 0) === STYLE_V2_KIND.zIndex.integer ? (w[V2W.Z_INDEX_VALUE] | 0) : 0,
-    fontFamilyStrId: AUX_NONE,
+    fontFamilyStrId: 0xffffffff,
     whiteSpaceKeyword: wsKw,
     textAlignKeyword: taKw,
     textTransformKeyword: ttKw,
@@ -2678,24 +2314,27 @@ function readPseudoSpecFor(env, origin, pseudo) {
   let content;
   try { content = normalizePseudoContentValue(state.contentRaw); } catch (_contentError) { content = { skip: false, text: '' }; }
   if (content.skip) return null;
-  const v1 = readV1Words(state.style);
-  const v2 = readV2Words(state.style);
-  if (!v1 && !v2) return null;
-  const displayWord = v2 ? v2[V2W.DISPLAY] : (v1 ? legacyDisplayToV2Code(v1[STYLE_U32.DISPLAY]) : 0);
-  if (displayWord === enumCodeOf(STYLE_V2_ENUM.display, 'none')) return null;
+  // S6-5d: pseudo rows consume StyleRecord v2 only. The pseudo hook style
+  // (getPseudoBox / getPseudoStyle) wins when it already carries a valid
+  // 128-word row; otherwise the canonical `getStyleRecordV2(origin, pseudo)`
+  // row is the pseudo input. A v1 80-word pseudo record without a v2 row
+  // yields no pseudo box.
+  let v2 = readV2Words(state.style);
+  if (!v2 && typeof env.getStyleRecordV2 === 'function') {
+    try { v2 = readV2Words(env.getStyleRecordV2(origin, pseudo)); } catch (_pseudoV2Err) { v2 = null; }
+  }
+  if (!v2) return null;
+  const displayWord = v2[V2W.DISPLAY] >>> 0;
+  const displayOverride = v2[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0;
+  if (displayWord === enumCodeOf(STYLE_V2_ENUM.display, 'none')
+    || displayOverride === STYLE_V2_REV1_DISPLAY_OVERRIDE.none) return null;
   return {
-    style: state.style,
-    v1,
+    style: v2,
     v2,
     text: content.text,
     marginAuto: state.marginAuto,
     verticalAlign: state.verticalAlign,
   };
-}
-
-function legacyDisplayToV2Code(code) {
-  const name = LEGACY_DISPLAY_TO_V2[code >>> 0];
-  return name ? enumCodeOf(STYLE_V2_ENUM.display, name) : 0;
 }
 
 function hasPseudoHooks(env) {
@@ -2842,9 +2481,11 @@ const SIDE_TRANSFORM_PCT_SCALE_X = 1 << 2;
 const SIDE_TRANSFORM_PCT_SCALE_Y = 1 << 3;
 const SIDE_TRANSFORM_PCT_MASK = SIDE_TRANSFORM_PCT_TRANSLATE_X | SIDE_TRANSFORM_PCT_TRANSLATE_Y
   | SIDE_TRANSFORM_PCT_SCALE_X | SIDE_TRANSFORM_PCT_SCALE_Y;
-const SIDE_LEGACY_DISPLAY_TO_CODE = Object.freeze({
-  9: 9, 10: 10, 11: 15, 12: 16, 13: 17, 14: 14, 15: 21, 16: 20, 17: 19, 18: 18,
-});
+// StyleRecord v2 rev1 displayOverride codes for the CSS table display family
+// (STYLE_V2_REV1_DISPLAY_OVERRIDE: table 9, inline-table 10, table-row 14,
+// table-row-group 15, table-header-group 16, table-footer-group 17,
+// table-caption 18, table-column 19, table-column-group 20, table-cell 21).
+const SIDE_TABLE_DISPLAY_OVERRIDE_CODES = Object.freeze([9, 10, 14, 15, 16, 17, 18, 19, 20, 21]);
 const SIDE_UNIT_CODE = Object.freeze({ px: 1, '%': 2, em: 3, rem: 4, vw: 5, vh: 6 });
 const SIDE_TRACK_LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%|em|rem|vw|vh)?$/i;
 const SIDE_TRACK_FR_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)fr$/i;
@@ -3277,44 +2918,6 @@ function sideTransformPctFlagsFromV2Row(row) {
   if (tx !== 0 || cx !== 0) flags |= SIDE_TRANSFORM_PCT_TRANSLATE_X;
   if (ty !== 0 || cy !== 0) flags |= SIDE_TRANSFORM_PCT_TRANSLATE_Y;
   return flags & SIDE_TRANSFORM_PCT_MASK;
-}
-
-function sideTransformPctFlagsFromLegacyEntry(entry) {
-  if (!entry || typeof entry !== 'object') return 0;
-  try {
-    const readPair = (value) => {
-      if (value === null || value === undefined) return null;
-      if (!Array.isArray(value) && !ArrayBuffer.isView(value)) return null;
-      if (value.length < 2) return null;
-      const a = Number(value[0]);
-      const b = Number(value[1]);
-      return Number.isFinite(a) && Number.isFinite(b) ? [a, b] : null;
-    };
-    const pw = readPair(entry.pctW);
-    const ph = readPair(entry.pctH);
-    let wx = pw ? pw[0] : 0;
-    let wy = pw ? pw[1] : 0;
-    let hx = ph ? ph[0] : 0;
-    let hy = ph ? ph[1] : 0;
-    if (!pw) {
-      if (typeof entry.pctX === 'number') {
-        if (!Number.isFinite(entry.pctX)) return 0;
-        wx = entry.pctX;
-      }
-    }
-    if (!ph) {
-      if (typeof entry.pctY === 'number') {
-        if (!Number.isFinite(entry.pctY)) return 0;
-        hy = entry.pctY;
-      }
-    }
-    let flags = 0;
-    if (wx !== 0 || hx !== 0) flags |= SIDE_TRANSFORM_PCT_TRANSLATE_X;
-    if (wy !== 0 || hy !== 0) flags |= SIDE_TRANSFORM_PCT_TRANSLATE_Y;
-    return flags & SIDE_TRANSFORM_PCT_MASK;
-  } catch (_entryErr) {
-    return 0;
-  }
 }
 
 function sidePickGridValue(gs, keys) {
@@ -3868,7 +3471,7 @@ function layoutHandoffContract(api) {
     }
   }
   const feature = coreProbes
-    && (coreAbiVersion === CORE_ABI_V3 || coreAbiVersion === CORE_ABI_V4 || coreAbiVersion === CORE_ABI_V5)
+    && coreAbiVersion === CORE_ABI_V5
     && capabilities !== null && (capabilities & CORE_CAP_ARENA_HANDOFF) !== 0;
   const hasExport = (name) => typeof safeGet(api, name) === 'function';
   const producer = feature
@@ -3932,7 +3535,7 @@ function resolveLayoutHandoffOption(api, raw) {
   const contract = layoutHandoffContract(api);
   if (!contract.feature || !contract.consumer) {
     throw new RustLayoutError(
-      'rust-layout: handoff segments require a core ABI v3 surface with CAP_ARENA_HANDOFF (0x1000) and the layout segment consumer exports',
+      'rust-layout: handoff segments require a core ABI v5 surface with CAP_ARENA_HANDOFF (0x1000) and the layout segment consumer exports',
       'AIR_LAYOUT_HANDOFF_UNAVAILABLE',
       {
         stage: 'layout',
@@ -4333,7 +3936,7 @@ export function createRustLayout(options = {}) {
     const contract = layoutHandoffContract(api);
     if (!contract.feature || !contract.producer) {
       throw new RustLayoutError(
-        'rust-layout: handoff segments require a core ABI v3 surface with CAP_ARENA_HANDOFF (0x1000) and air_layout_publish_segments / air_layout_segment_id',
+        'rust-layout: handoff segments require a core ABI v5 surface with CAP_ARENA_HANDOFF (0x1000) and air_layout_publish_segments / air_layout_segment_id',
         'AIR_LAYOUT_HANDOFF_UNAVAILABLE',
         {
           stage: 'publish',
@@ -4376,7 +3979,7 @@ export function createRustLayout(options = {}) {
     const contract = layoutHandoffContract(api);
     if (!contract.feature || !contract.producer) {
       throw new RustLayoutError(
-        'rust-layout: handoff segments require a core ABI v3 surface with CAP_ARENA_HANDOFF (0x1000) and air_layout_segment_id',
+        'rust-layout: handoff segments require a core ABI v5 surface with CAP_ARENA_HANDOFF (0x1000) and air_layout_segment_id',
         'AIR_LAYOUT_HANDOFF_UNAVAILABLE',
         {
           stage: 'segmentId',
@@ -5200,8 +4803,6 @@ export function createRustLayout(options = {}) {
       getPseudoStyle: hook(co, 'getPseudoStyle'),
       getPseudoBox: hook(co, 'getPseudoBox'),
       getPseudoContent: hook(co, 'getPseudoContent'),
-      getSideTables: hook(co, 'getSideTables'),
-      sideTables: safeGet(co, 'sideTables') !== undefined ? safeGet(co, 'sideTables') : safeGet(opts, 'sideTables'),
       getTextOverflow: hook(co, 'getTextOverflow'),
       getTextStyle: hook(co, 'getTextStyle'),
       getMathLengthDecomps: hook(co, 'getMathLengthDecomps'),
@@ -5288,12 +4889,6 @@ export function createRustLayout(options = {}) {
     return tables && typeof tables === 'object' ? tables : null;
   }
 
-  function wordsEqualV1(a, b) {
-    if (!a || !b) return false;
-    for (let i = 0; i < 80; i += 1) if (a[i] !== b[i]) return false;
-    return true;
-  }
-
   function pseudoStyleHasExplicitBox(words) {
     if (!words) return false;
     const positivePx = (unitWord, valueWord) => {
@@ -5336,11 +4931,7 @@ export function createRustLayout(options = {}) {
 
   function hasOwnStyleSource(node) {
     if (!node || typeof node !== 'object') return false;
-    if (readV2Words(safeGet(node, 'styleRecordV2'))) return true;
-    for (const key of ['styleRecord', 'record', 'style']) {
-      if (isStyleRecordLike(safeGet(node, key))) return true;
-    }
-    return false;
+    return readV2Words(safeGet(node, 'styleRecordV2')) !== null;
   }
 
   function resolveStyleFor(node, env, pseudoName, pseudoSpec) {
@@ -5353,91 +4944,53 @@ export function createRustLayout(options = {}) {
     } else if (pseudoSpec) {
       record = pseudoSpec.style || null;
     }
-    const recordV2 = readV2Words(record);
-    const recordV1 = recordV2 ? null : readV1Words(record);
-    let v1 = recordV1;
-    let v2 = recordV2;
-    let fromV2Record = v2 !== null;
-    let verticalAlignRaw = null;
-
-    if (!pseudoName && v2 === null) {
+    // S6-5d: layout style input is StyleRecord v2 only. The 80-word StyleRecord
+    // v1 conversion path is retired; a node without a valid 128-word row
+    // follows the documented v2-only default style below and a v1 record is
+    // never converted.
+    let v2 = readV2Words(record);
+    if (v2 === null) {
       let hookedV2 = null;
       if (env.getStyleRecordV2) {
-        try { hookedV2 = readV2Words(env.getStyleRecordV2(node, null)); } catch (_v2Err) { hookedV2 = null; }
+        try { hookedV2 = readV2Words(env.getStyleRecordV2(node, pseudoName || null)); } catch (_v2Err) { hookedV2 = null; }
       }
       if (hookedV2) {
         v2 = hookedV2;
-        fromV2Record = true;
-      } else {
+      } else if (!pseudoName) {
         const stamped = readV2Words(safeGet(node, 'styleRecordV2'));
         if (stamped) {
           const stampedSource = safeGet(node, 'styleRecord');
-          if (!record || !stampedSource || stampedSource === record) {
-            v2 = stamped;
-            fromV2Record = true;
-          } else {
-            const a = readV1Words(stampedSource);
-            const b = readV1Words(record);
-            if (a && b && wordsEqualV1(a, b)) {
-              v2 = stamped;
-              fromV2Record = true;
-            }
-          }
+          if (!record || !stampedSource || stampedSource === record) v2 = stamped;
         }
       }
     }
-
-    if (fromV2Record) {
+    let verticalAlignRaw = null;
+    let words;
+    if (v2 !== null) {
       // Consumer copy: the resolver caches and reuses the emitted record, while
       // the layout pass folds rem/vw/grid/math overrides into its row words.
       // The 128-word StyleRecord v2 (and its typed side tables) is the
       // authoritative input; only fields the record cannot carry yet consult
-      // the legacy side-channel hooks.
-      v2 = new Uint32Array(v2);
+      // the side-channel hooks.
+      words = new Uint32Array(v2);
       const vaCapture = { verticalAlignRaw: null };
-      applySideChannelOverrides(v2, pseudoName ? null : node, env, pseudoSpec || null, record, {
+      applySideChannelOverrides(words, pseudoName ? null : node, env, pseudoSpec || null, record, {
         onlyMissing: true,
       }, vaCapture);
       verticalAlignRaw = vaCapture.verticalAlignRaw;
-    } else if (!v2 && v1) {
-      const vaCapture = { verticalAlignRaw: null };
-      v2 = v1WordsToV2(v1, pseudoSpec ? null : node, pseudoSpec ? null : env, pseudoSpec ? null : record, vaCapture);
-      verticalAlignRaw = vaCapture.verticalAlignRaw;
-      if (pseudoSpec) {
-        const synthetic = pseudoSpec.syntheticPseudoNode || null;
-        if (pseudoSpec.marginAuto !== undefined) {
-          const sides = marginAutoSidesFromValue(pseudoSpec.marginAuto);
-          if (sides.top || sides.right || sides.bottom || sides.left) applyMarginAuto(v2, sides);
-        } else if (synthetic && env.getMarginAuto) {
-          try {
-            const ma = env.getMarginAuto(synthetic, null);
-            const sides = marginAutoSidesFromValue(ma);
-            if (sides.top || sides.right || sides.bottom || sides.left) applyMarginAuto(v2, sides);
-          } catch (_pseudoMarginErr) { /* ignore */ }
-        }
-        if (pseudoSpec.verticalAlign !== undefined) applyVerticalAlign(v2, pseudoSpec.verticalAlign);
-      }
+    } else {
+      // Documented v2-only default (block flow, contract defaults): a node
+      // lacking a StyleRecord v2 row never converts a v1 80-word record.
+      words = buildDefaultWords();
     }
-    if (!v1 && record && !recordV2) v1 = readV1Words(record);
-    const words = v2 || buildDefaultWords();
-    const snapshot = v1 ? styleSnapshotFromV1(v1) : styleSnapshotFromV2(words);
-    if (!v1 && snapshot.fontFamilyStrId === AUX_NONE && record && !recordV2) {
-      const v1Again = readV1Words(record);
-      if (v1Again) {
-        const snap2 = styleSnapshotFromV1(v1Again);
-        const outAgain = finishStyleMeta(node, env, words, v1Again, snap2, record, pseudoSpec);
-        outAgain.fromV2 = fromV2Record;
-        outAgain.verticalAlignRaw = verticalAlignRaw;
-        return outAgain;
-      }
-    }
-    const out = finishStyleMeta(node, env, words, v1, snapshot, record, pseudoSpec);
-    out.fromV2 = fromV2Record;
+    const snapshot = styleSnapshotFromV2(words);
+    const out = finishStyleMeta(node, env, words, snapshot, record, pseudoSpec);
+    out.fromV2 = v2 !== null;
     out.verticalAlignRaw = verticalAlignRaw;
     return out;
   }
 
-  function finishStyleMeta(node, env, words, v1, snapshot, record, pseudoSpec) {
+  function finishStyleMeta(node, env, words, snapshot, record, pseudoSpec) {
     const displayCode = words[V2W.DISPLAY] >>> 0;
     const positionCode = words[V2W.POSITION] >>> 0;
     const displayNone = displayCode === enumCodeOf(STYLE_V2_ENUM.display, 'none');
@@ -5458,20 +5011,16 @@ export function createRustLayout(options = {}) {
     const borderRight = pxOrZero(V2W.BORDER_RIGHT_WIDTH_UNIT, V2W.BORDER_RIGHT_WIDTH_VALUE);
     const borderBottom = pxOrZero(V2W.BORDER_BOTTOM_WIDTH_UNIT, V2W.BORDER_BOTTOM_WIDTH_VALUE);
     const hasOrder = (words[V2W.ORDER_KIND] >>> 0) === STYLE_V2_KIND.order.integer;
-    // v1 TRANSFORM_REF handles are 0-based (`AUX_NONE` means "no transform"),
-    // so handle 0 is a real transform. When a v1 record is present it is
-    // authoritative: `transform-origin` alone emits a v2 transforms row with
-    // an identity matrix but must not establish a containing block. Only
-    // pure-v2 nodes (no v1 record at all) fall back to the v2 ref word; the
-    // v2 transforms row carries no presence flag, so a v2-only origin-only
-    // node still reads as a transform CB until that contract changes.
+    // S6-5d: transform containing-block presence comes from the StyleRecord v2
+    // transforms ref word only (the v1 TRANSFORM_REF slot is retired). The v2
+    // transforms row carries no transform-presence flag, so a row referenced by
+    // word 110 (including a transform-origin-only row with an identity matrix)
+    // reads as a transform containing block until that contract gains a flag.
     const v2TransformRef = words[V2_TRANSFORM_REF_WORD] >>> 0;
-    const v1TransformRef = v1 ? (v1[STYLE_U32.TRANSFORM_REF] >>> 0) : AUX_NONE;
-    const transformCb = v1 ? v1TransformRef !== AUX_NONE : v2TransformRef !== 0;
+    const transformCb = v2TransformRef !== 0;
     return {
       node,
       words,
-      v1,
       record,
       snapshot,
       displayNone,
@@ -6126,8 +5675,6 @@ export function createRustLayout(options = {}) {
     // Display override / text-overflow / vertical-align / transform-pct flags ride
     // the StyleRecord rev1 words 120..125 (the resolver emits rev1 by default; the
     // bridge upgrades rev0 consumer copies when a legacy channel supplies a value).
-    let layoutLegacySideTables = null;
-    let layoutLegacyTransformTable = null;
     let layoutV2Transforms = null;
     let sideTableWords = new Uint32Array(0);
     let sideTableRowCounts = null;
@@ -6144,50 +5691,21 @@ export function createRustLayout(options = {}) {
       };
       const tableCtxViewport = { width: vp.width, height: vp.height };
 
-      // Legacy transform table (v1 hook channel), read once per pass.
-      if (typeof env.getSideTables === 'function') {
-        try { layoutLegacySideTables = env.getSideTables(); } catch (_sideErr) { layoutLegacySideTables = null; }
-      } else if (env.sideTables !== undefined && env.sideTables !== null) {
-        layoutLegacySideTables = typeof env.sideTables === 'function' ? env.sideTables() : env.sideTables;
-      }
-      layoutLegacyTransformTable = layoutLegacySideTables && typeof layoutLegacySideTables === 'object'
-        ? (layoutLegacySideTables.transforms !== undefined ? layoutLegacySideTables.transforms : layoutLegacySideTables.transform)
-        : null;
-      const hasLegacyTransformTable = !!layoutLegacyTransformTable && typeof layoutLegacyTransformTable === 'object';
+      // S6-5d: typed StyleRecord v2 side tables only. The legacy v1 side-table
+      // hook / option transform table channel is retired; transform rows arrive
+      // through `getStyleRecordV2SideTables` / `styleRecordV2SideTables` and
+      // the ref word 110.
       const resolvedSideTables = resolveV2SideTables(env);
       layoutV2Transforms = resolvedSideTables && Array.isArray(resolvedSideTables.transforms)
         ? resolvedSideTables.transforms
         : null;
-      const legacyTransformEntryAt = (ref) => {
-        if (!hasLegacyTransformTable) return undefined;
-        try {
-          if (Array.isArray(layoutLegacyTransformTable) || ArrayBuffer.isView(layoutLegacyTransformTable)) return layoutLegacyTransformTable[ref];
-          if (typeof layoutLegacyTransformTable.get === 'function') return layoutLegacyTransformTable.get(ref);
-          if (Object.prototype.hasOwnProperty.call(layoutLegacyTransformTable, ref)) return layoutLegacyTransformTable[ref];
-        } catch (_entryErr) { return undefined; }
-        return undefined;
-      };
       const transformPctFlagsForRow = (info) => {
-        let entry = null;
-        let fromV2 = false;
-        if (info.v1 && hasLegacyTransformTable) {
-          const ref = info.v1[STYLE_U32.TRANSFORM_REF] >>> 0;
-          if (ref !== AUX_NONE) {
-            const legacyEntry = legacyTransformEntryAt(ref);
-            if (legacyEntry) entry = legacyEntry;
-          }
-        }
-        if (!entry && layoutV2Transforms) {
-          const v2Ref = info.words[V2_REF_WORD.TRANSFORMS] >>> 0;
-          if (v2Ref > 0) {
-            const row = layoutV2Transforms[v2Ref - 1];
-            if (row && typeof row === 'object') { entry = row; fromV2 = true; }
-          }
-        }
-        if (!entry) return 0;
-        return fromV2
-          ? sideTransformPctFlagsFromV2Row(entry)
-          : sideTransformPctFlagsFromLegacyEntry(entry);
+        if (!layoutV2Transforms) return 0;
+        const v2Ref = info.words[V2_REF_WORD.TRANSFORMS] >>> 0;
+        if (v2Ref === 0) return 0;
+        const row = layoutV2Transforms[v2Ref - 1];
+        if (!row || typeof row !== 'object') return 0;
+        return sideTransformPctFlagsFromV2Row(row);
       };
 
       // UST1 document: resolver rows first (1:1 row ids), synthesized rows appended.
@@ -6302,16 +5820,8 @@ export function createRustLayout(options = {}) {
           continue;
         }
 
-        // Display override (rev1 word 120): an existing nonzero rev1 word wins;
-        // otherwise the legacy v1 raw table display maps onto the same code table.
-        if ((words[120] >>> 0) === 0) {
-          const rawV1Display0 = info.v1 ? (info.v1[STYLE_U32.DISPLAY] >>> 0) : 0;
-          if (rawV1Display0 >= DISPLAY.TABLE && rawV1Display0 <= DISPLAY.TABLE_CAPTION) {
-            const displayCode = SIDE_LEGACY_DISPLAY_TO_CODE[rawV1Display0];
-            if (displayCode && bumpRev1()) mutableWords()[120] = displayCode;
-          }
-        }
-        const rawV1Display = info.v1 ? (info.v1[STYLE_U32.DISPLAY] >>> 0) : 0;
+        // Display override (rev1 word 120) rides the StyleRecord v2 rev1 payload
+        // emitted by the resolver; no v1 display slot is read (S6-5d).
         const isContainer = isGridContainerRow(row);
         const parentRow = parentRows[row];
         const isGridChild = parentRow >= 0 && isGridContainerRow(parentRow);
@@ -6387,10 +5897,11 @@ export function createRustLayout(options = {}) {
           }
         }
         const v2Display = info.words[V2W.DISPLAY] >>> 0;
-        const isTableish = (rawV1Display >= DISPLAY.TABLE && rawV1Display <= DISPLAY.TABLE_CAPTION)
-          || v2Display === tableDisplayCode
+        const displayOverrideCode = info.words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0;
+        const isTableish = v2Display === tableDisplayCode
           || v2Display === inlineTableDisplayCode
-          || v2Display === tableCellDisplayCode;
+          || v2Display === tableCellDisplayCode
+          || SIDE_TABLE_DISPLAY_OVERRIDE_CODES.indexOf(displayOverrideCode) !== -1;
         if (isTableish) {
           const tableRef = words[V2_REF_WORD.TABLE_STYLES] >>> 0;
           // Base precedence: a resolver tableStyles row referenced by word 118 wins
@@ -7132,22 +6643,12 @@ export function createRustLayout(options = {}) {
 
     // 13b. Percent-bearing transform records: publish resolvedTransform and shift
     // pure-translation subtrees (M922 / M947 parity with the previous engine).
-    // The resolver's typed StyleRecord v2 `transforms` side table (ref word 110)
-    // is consumed first; legacy v1 `tables.transforms` stays the fallback.
+    // S6-5d: only the resolver's typed StyleRecord v2 `transforms` side table
+    // (ref word 110) is consumed; the legacy v1 `tables.transforms` channel is
+    // retired.
     {
       const v2Transforms = layoutV2Transforms;
-      const transformTable = layoutLegacyTransformTable;
-      const hasV1Table = !!transformTable && typeof transformTable === 'object';
-      if (v2Transforms || hasV1Table) {
-        const entryAt = (ref) => {
-          if (!hasV1Table) return undefined;
-          try {
-            if (Array.isArray(transformTable) || ArrayBuffer.isView(transformTable)) return transformTable[ref];
-            if (typeof transformTable.get === 'function') return transformTable.get(ref);
-            if (Object.prototype.hasOwnProperty.call(transformTable, ref)) return transformTable[ref];
-          } catch (_entryErr) { return undefined; }
-          return undefined;
-        };
+      if (v2Transforms) {
         const entryFromV2Row = (rowObj) => {
           if (!rowObj || typeof rowObj !== 'object') return null;
           const matrix = Array.isArray(rowObj.matrix) ? rowObj.matrix : null;
@@ -7184,14 +6685,8 @@ export function createRustLayout(options = {}) {
           const info = meta[row];
           if (!box || !info) continue;
           let entry = null;
-          if (info.v1 && hasV1Table) {
-            const ref = info.v1[STYLE_U32.TRANSFORM_REF] >>> 0;
-            if (ref !== AUX_NONE) entry = entryAt(ref);
-          }
-          if (!entry && v2Transforms) {
-            const v2Ref = info.words[V2_TRANSFORM_REF_WORD] >>> 0;
-            if (v2Ref > 0) entry = entryFromV2Row(v2Transforms[v2Ref - 1]);
-          }
+          const v2Ref = info.words[V2_TRANSFORM_REF_WORD] >>> 0;
+          if (v2Ref > 0) entry = entryFromV2Row(v2Transforms[v2Ref - 1]);
           if (!entry || typeof entry !== 'object') continue;
           let hasPct = false;
           try {
