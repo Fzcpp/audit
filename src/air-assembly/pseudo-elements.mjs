@@ -55,6 +55,7 @@
 
 import { normalizePseudoElementName, preparePseudoElements } from '../air-runtime/render-plan-pseudo.mjs';
 import { lookupPseudoBox } from '../air-layout/rust-layout.mjs';
+import { StyleKernelResolverError } from '../air-style/kernel-common.mjs';
 import {
   STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_RECORD_V2_SCHEMA_REV_V2,
@@ -595,7 +596,8 @@ export function createPseudoElementsFromLayout(input = {}) {
     if (typeof pseudoHooks.getPseudoBox === 'function') {
       try {
         boxValue = pseudoHooks.getPseudoBox(node, name);
-      } catch (_pseudoBoxError) {
+      } catch (error) {
+        if (error instanceof StyleKernelResolverError) throw error;
         boxValue = null;
       }
       // Match air-layout readPseudoSpec: only a non-null, non-array object return is
@@ -612,7 +614,8 @@ export function createPseudoElementsFromLayout(input = {}) {
       let value = null;
       try {
         value = pseudoHooks.getPseudoStyle(node, name);
-      } catch (_pseudoStyleHookError) {
+      } catch (error) {
+        if (error instanceof StyleKernelResolverError) throw error;
         value = null;
       }
       return preparedStyleFromHookValue(value);
@@ -629,14 +632,10 @@ export function createPseudoElementsFromLayout(input = {}) {
         normalizePseudoStyleValue(resolveHookStyle(node, name), resolver, node, name, options),
       );
     }
-    try {
-      const record = resolver.resolvePseudo(node, name, options);
-      return record && typeof record === 'object'
-        ? withPseudoV2Descriptor(normalizePseudoStyleValue(record, resolver, node, name, options))
-        : null;
-    } catch (_pseudoResolveError) {
-      return null;
-    }
+    const record = resolver.resolvePseudo(node, name, options);
+    return record && typeof record === 'object'
+      ? withPseudoV2Descriptor(normalizePseudoStyleValue(record, resolver, node, name, options))
+      : null;
   }
 
   function getPseudoContent(node, pseudo) {
@@ -650,16 +649,12 @@ export function createPseudoElementsFromLayout(input = {}) {
         // preparePseudoElements falls back to wrapper content/text fields (or ''), matching
         // air-layout's descriptor-content precedence in readPseudoSpec.
         return value === '' ? undefined : value;
-      } catch (_pseudoContentHookError) {
+      } catch (error) {
+        if (error instanceof StyleKernelResolverError) throw error;
         return undefined;
       }
     }
-    let info;
-    try {
-      info = resolver.getPseudoContent(node, name, contentOptions);
-    } catch (_pseudoContentError) {
-      info = null;
-    }
+    const info = resolver.getPseudoContent(node, name, contentOptions);
     return adaptPseudoContentForPaint(info);
   }
 
@@ -667,15 +662,10 @@ export function createPseudoElementsFromLayout(input = {}) {
     return lookupPseudoBox(layoutPseudos, node, pseudo);
   }
 
-  let descriptors;
-  try {
-    descriptors = preparePseudoElements(root, {
-      getPseudoStyle,
-      getPseudoContent,
-      layoutPseudoBox,
-    });
-  } catch (_prepareError) {
-    return null;
-  }
+  const descriptors = preparePseudoElements(root, {
+    getPseudoStyle,
+    getPseudoContent,
+    layoutPseudoBox,
+  });
   return Array.isArray(descriptors) && descriptors.length > 0 ? descriptors : null;
 }
