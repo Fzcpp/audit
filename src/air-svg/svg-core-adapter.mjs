@@ -1,10 +1,10 @@
 /**
  * Production adapter for the unified core SVG namespace (`air_svg_*`,
- * core ABI v3 `CAP_SVG 0x200`; core ABI v1/v2 handles stay accepted).
+ * core ABI v5 only, `CAP_SVG 0x200`; older ABI cores fail closed).
  *
  * The host loads the unified persistent core through the existing
- * `src/air-kernel-core/core-loader.mjs` (`loadCoreWasm({ abi: 3 })`) or
- * `core-bootstrap.mjs` (`bootstrapCore(core, { abi: 3 })`) and injects the
+ * `src/air-kernel-core/core-loader.mjs` (`loadCoreWasm({ abi: 5 })`) or
+ * `core-bootstrap.mjs` (`bootstrapCore(core, { abi: 5 })`) and injects the
  * resulting handle / namespace binding here; this module never loads or
  * instantiates wasm itself (no parallel standalone wasm loader). Accepted
  * binding shapes mirror the other namespace adapters (`style-core-adapter`,
@@ -30,11 +30,10 @@
  * Fail-closed validation:
  *   - every binding source is normalized to one exports table + one shared
  *     memory; conflicting bindings / memories throw typed errors;
- *   - the unified-core probes are required: `air_core_abi_version()` is a
- *     supported core ABI version (1, 2, 3, 4 or 5; current 3),
- *     `air_core_capabilities()` a valid mask for that ABI profile (bit 0
- *     reserved clear, no bits outside the per-ABI known mask: v1 0x7e /
- *     v2 0xffe / v3 0x1ffe / v4 0x7ffe / v5 0x3fffffe) carrying `CAP_SVG` (0x200); a wrapper-declared
+ *   - the unified-core probes are required: `air_core_abi_version()` must be
+ *     the unified core ABI version 5 (dist-v5), `air_core_capabilities()` a
+ *     valid mask for ABI 5 (bit 0 reserved clear, no bits outside the dist-v5
+ *     known mask 0x3fffffe) carrying `CAP_SVG` (0x200); a wrapper-declared
  *     capability mask must agree; a core lacking `CAP_SVG` fails closed with
  *     `SVG_CORE_ADAPTER_CAPABILITY_MISSING` before any SVG export is called;
  *   - all 9 `air_svg_*` exports must be callable and
@@ -82,10 +81,11 @@ export const SVG_CORE_ADAPTER_NAME = 'svg-core-adapter';
 export const SVG_CORE_NAMESPACE = 'svg';
 export const SVG_CORE_BACKEND = 'unified-core';
 export const SVG_CORE_ABI_VERSION = 1;
-export const SVG_CORE_CORE_ABI_VERSION = 3;
+// S5-7b (M484): the SVG adapter binds unified core ABI v5 only (dist-v5).
+export const SVG_CORE_CORE_ABI_VERSION = 5;
 export const SVG_CORE_CORE_ABI_VERSION_V4 = 4;
 export const SVG_CORE_CORE_ABI_VERSION_V5 = 5;
-export const SVG_CORE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3, 4, 5]);
+export const SVG_CORE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([5]);
 export const SVG_CORE_CAP_SVG = 0x200;
 export const SVG_CORE_CAPABILITY = Object.freeze({
   RESERVED: 1 << 0,
@@ -106,32 +106,11 @@ export const SVG_CORE_CAPABILITY = Object.freeze({
   RENDER_FILTER_MATRIX: 0x400000,
   RENDER_BG_GEOMETRY: 0x800000,
 });
-// M256: core ABI v3 known mask (bits 1..12 incl. CAP_ARENA_HANDOFF 0x1000);
-// ABI 1 (0x7e) / ABI 2 (0xffe) handles stay accepted with their per-ABI known
-// masks (see SVG_CORE_KNOWN_CAPABILITIES_BY_ABI). M376: core ABI v4 adds
-// bit 13 CAP_RENDER_FILTERS_GROUPS 0x2000 and bit 14 CAP_RENDER_RESOURCES
-// 0x4000 -> known mask 0x7ffe. M444: core ABI v5 adds bits 15..21 plus bit 22
-// CAP_RENDER_FILTER_MATRIX 0x400000 and bit 23 CAP_RENDER_BG_GEOMETRY
-// 0x800000. M456: dist-v5 links layout sticky-v1 and style selector-query,
-// adding bit 24 CAP_LAYOUT_STICKY_V1 0x1000000 and bit 25
-// CAP_STYLE_SELECTOR_QUERY 0x2000000 -> known mask 0x3fffffe.
-export const SVG_CORE_KNOWN_CAPABILITIES = 0x1ffe;
+// S5-7b (M484): ABI 5 known capability mask (bits 1..25 = 0x3fffffe), the
+// exact mask reported by the committed dist-v5 core.
+export const SVG_CORE_KNOWN_CAPABILITIES = 0x3fffffe;
 export const SVG_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
 export const SVG_CORE_KNOWN_CAPABILITIES_V5 = 0x3fffffe;
-const SVG_CORE_KNOWN_CAPABILITIES_BY_ABI = Object.freeze({
-  1: 0x7e,
-  2: 0xffe,
-  3: 0x1ffe,
-  4: 0x7ffe,
-  5: 0x3fffffe,
-});
-
-function knownCapabilitiesForAbi(abiVersion) {
-  if (typeof abiVersion === 'number' && SVG_CORE_KNOWN_CAPABILITIES_BY_ABI[abiVersion] !== undefined) {
-    return SVG_CORE_KNOWN_CAPABILITIES_BY_ABI[abiVersion];
-  }
-  return SVG_CORE_KNOWN_CAPABILITIES;
-}
 export const SVG_CORE_MAX_INPUT_BYTES = 64 * 1024 * 1024;
 export const SVG_CORE_MAX_INPUT_WORDS = SVG_CORE_MAX_INPUT_BYTES / 4;
 
@@ -401,7 +380,7 @@ function validateMemoryShape(memory, source) {
   return memory;
 }
 
-function readCapabilityMask(raw, source, abiVersion = null) {
+function readCapabilityMask(raw, source) {
   let value = raw;
   if (isObjectLike(value)) {
     const maskRes = safeRead(value, 'mask');
@@ -429,7 +408,7 @@ function readCapabilityMask(raw, source, abiVersion = null) {
       { source, reason: 'reserved-bit', capabilities: mask },
     );
   }
-  const unknownBits = (mask & ~knownCapabilitiesForAbi(abiVersion)) >>> 0;
+  const unknownBits = (mask & ~SVG_CORE_KNOWN_CAPABILITIES_V5) >>> 0;
   if (unknownBits !== 0) {
     fail(
       `svg-core-adapter: ${source} set unknown capability bits (mask ${mask}, unknown ${unknownBits})`,
@@ -625,12 +604,11 @@ function probeCapabilities(exportsObj, wrapperMaskInputs = []) {
       { exportName: 'air_core_capabilities', cause: error },
     );
   }
-  const probeMask = readCapabilityMask(rawMask, 'air_core_capabilities', abiVersion);
-  // M376: wrapper masks are validated against the probed core ABI's known mask
-  // (v4 0x7ffe), not the pre-probe default 0x1ffe.
+  const probeMask = readCapabilityMask(rawMask, 'air_core_capabilities');
+  // S5-7b (M484): wrapper masks are validated against the ABI 5 known mask.
   let wrapperMask = null;
   for (const raw of wrapperMaskInputs) {
-    const parsed = readCapabilityMask(raw, 'wrapper.capabilities', abiVersion);
+    const parsed = readCapabilityMask(raw, 'wrapper.capabilities');
     if (wrapperMask !== null && wrapperMask !== parsed) {
       fail(
         'svg-core-adapter: conflicting wrapper capability masks provided',
@@ -1330,7 +1308,7 @@ export function resolveSvgCoreAdapter(options) {
   }
   if (configuredAdapter !== null) return configuredAdapter;
   fail(
-    'svg-core-adapter: no unified core bound; load the ABI v3 core via src/air-kernel-core core-loader and pass svgCore/unifiedCore or call configureSvgCore(core)',
+    'svg-core-adapter: no unified core bound; load the ABI v5 core via src/air-kernel-core core-loader and pass svgCore/unifiedCore or call configureSvgCore(core)',
     SVG_CORE_ERROR.CORE_REQUIRED,
     { namespace: 'svg', requiredBit: SVG_CORE_CAP_SVG },
   );
