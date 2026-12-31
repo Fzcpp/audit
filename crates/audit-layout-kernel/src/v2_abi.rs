@@ -553,6 +553,13 @@ pub const V2_ABI_ERR_HANDOFF_BASE: u32 = 44;
 #[cfg(feature = "abi-v3")]
 pub const V2_ABI_ERR_HANDOFF_MAX: u32 = V2_ABI_ERR_HANDOFF_BASE + 10;
 
+/// `math-expr-v1` MXM1 stream decode/validation failure status base
+/// (`55 + detail_code`, `detail_code` in `1..=16` → statuses `56..=71`, disjoint
+/// from handoff `44..=54`). Pointer/null/alignment/capacity/arena failures use
+/// the standard `29`/`30`/`31`/`43` codes; success is `0`.
+#[cfg(feature = "math-expr-v1")]
+pub const V2_ABI_ERR_MATH_EXPR_BASE: u32 = 55;
+
 /// `flags_out` 附加位：`::before` 合成伪盒（与 `FLAG_PSEUDO` 同时置位）。
 pub const V2_ABI_FLAG_PSEUDO_BEFORE: u32 = 1 << 10;
 /// `flags_out` 附加位：`::after` 合成伪盒（与 `FLAG_PSEUDO` 同时置位）。
@@ -1124,6 +1131,8 @@ pub enum V2AbiError {
     /// (`44 + SegmentError::code()`, `44..=54`).
     #[cfg(feature = "abi-v3")]
     Handoff(audit_arena::handoff::SegmentError),
+    #[cfg(feature = "math-expr-v1")]
+    InvalidMathExpressions { detail_code: u32 },
 }
 
 impl V2AbiError {
@@ -1177,6 +1186,10 @@ impl V2AbiError {
             V2AbiError::FontChainDecode { .. } => V2_ABI_ERR_FONT_CHAIN_DECODE,
             #[cfg(feature = "abi-v3")]
             V2AbiError::Handoff(error) => V2_ABI_ERR_HANDOFF_BASE + error.code(),
+            #[cfg(feature = "math-expr-v1")]
+            V2AbiError::InvalidMathExpressions { detail_code } => {
+                V2_ABI_ERR_MATH_EXPR_BASE + detail_code
+            }
         }
     }
 }
@@ -1323,6 +1336,10 @@ impl fmt::Display for V2AbiError {
             #[cfg(feature = "abi-v3")]
             V2AbiError::Handoff(error) => {
                 write!(f, "handoff segment error: {error}")
+            }
+            #[cfg(feature = "math-expr-v1")]
+            V2AbiError::InvalidMathExpressions { detail_code } => {
+                write!(f, "invalid MXM1 math-expression stream (detail {detail_code})")
             }
         }
     }
@@ -2590,6 +2607,8 @@ struct OutputReuseKey {
     side_tables_gen: u64,
     #[cfg(feature = "hooks-v1")]
     layout_extras_gen: u64,
+    #[cfg(feature = "math-expr-v1")]
+    math_expr_gen: u64,
     clip_shapes_epoch: u64,
     font_asset_gen: u64,
     text_cache_revision: u64,
@@ -2611,6 +2630,8 @@ struct DriverReuseKey {
     side_tables_gen: u64,
     #[cfg(feature = "hooks-v1")]
     layout_extras_gen: u64,
+    #[cfg(feature = "math-expr-v1")]
+    math_expr_gen: u64,
     font_asset_gen: u64,
     text_cache_revision: u64,
     root_font_size_bits: u32,
@@ -4701,6 +4722,8 @@ impl V2AbiSession {
             side_tables_gen: self.side_tables_gen,
             #[cfg(feature = "hooks-v1")]
             layout_extras_gen: self.layout_extras_gen,
+            #[cfg(feature = "math-expr-v1")]
+            math_expr_gen: crate::v2_layout_driver::math_expr_table_snapshot().generation(),
             font_asset_gen: self.font_asset_gen,
             text_cache_revision: self.text_cache_revision,
             root_font_size_bits: header.root_font_size.to_bits(),
@@ -4713,6 +4736,8 @@ impl V2AbiSession {
             side_tables_gen: self.side_tables_gen,
             #[cfg(feature = "hooks-v1")]
             layout_extras_gen: self.layout_extras_gen,
+            #[cfg(feature = "math-expr-v1")]
+            math_expr_gen: crate::v2_layout_driver::math_expr_table_snapshot().generation(),
             clip_shapes_epoch: self.clip_shapes_epoch,
             font_asset_gen: self.font_asset_gen,
             text_cache_revision: self.text_cache_revision,
@@ -9572,6 +9597,80 @@ pub extern "C" fn air_layout_touched_range_count(handle: u32) -> u32 {
         usize_to_u32_saturating(slot.session.touched_ranges().len())
     })
     .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// M591 math-expr-v1: native CSS math-expression overrides
+// ---------------------------------------------------------------------------
+
+/// Install (or clear) the process/instance-wide native math-expression
+/// override table (`math-expr-v1`; MXM1 v1 byte stream, format in
+/// [`crate::v2_layout_driver::decode_mxm1_stream`]).
+///
+/// `ptr` points to `len` bytes readable in wasm linear memory. The bytes are
+/// copied immediately with a read-only `slice::from_raw_parts` into an owned
+/// `Vec<u8>` (never `Vec::from_raw_parts` over caller memory); `ptr` is never
+/// retained. `len == 0` clears all math overrides cleanly (any `ptr`, including
+/// null, is accepted) so stale math never leaks between frames.
+///
+/// Status: `0` ok; `29` (`V2_ABI_ERR_NULL_POINTER`) null pointer with `len > 0`;
+/// `31` (`V2_ABI_ERR_CAPACITY_EXCEEDED`) `len > V2_ABI_MAX_BYTES`; `55 + code`
+/// (`56..=71`, [`V2_ABI_ERR_MATH_EXPR_BASE`]) malformed MXM1 stream (bad magic,
+/// version, flags, counts, truncated/trailing bytes, invalid f32/UTF-8/prop
+/// code, duplicate keys, or invalid math expression). Atomic: on any failure
+/// the previous table stays unchanged.
+///
+/// The table maps `styleKey` (the style row index / `style_id` of the layout
+/// StyleTable) to up to 10 raw CSS math strings for width/height/min-width/
+/// max-width/min-height/max-height/left/right/top/bottom plus the original
+/// pre-fold margins and margin-auto mask. Layout applies the strings via
+/// `CompiledStyle` field overrides so the native `style::resolved` /
+/// `eval_math` evaluates them against the actual containing-block basis.
+#[cfg(feature = "math-expr-v1")]
+#[no_mangle]
+pub extern "C" fn air_layout_set_math_expressions(ptr: *const u8, len: u32) -> u32 {
+    ffi_status(|| {
+        if len == 0 {
+            crate::v2_layout_driver::replace_math_expr_table(Default::default());
+            return Ok(());
+        }
+        if ptr.is_null() {
+            return Err(V2AbiError::NullPointer {
+                what: "math_expressions",
+                len: len as usize,
+            });
+        }
+        let bytes_len = len as usize;
+        if bytes_len > V2_ABI_MAX_BYTES {
+            return Err(V2AbiError::CapacityExceeded {
+                what: "math_expressions",
+                requested: bytes_len,
+                limit: V2_ABI_MAX_BYTES,
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let memory_bytes = (core::arch::wasm32::memory_size(0) as usize)
+                .saturating_mul(65536);
+            let end = (ptr as usize).checked_add(bytes_len);
+            if end.map_or(true, |e| e > memory_bytes) {
+                return Err(V2AbiError::NullPointer {
+                    what: "math_expressions",
+                    len: bytes_len,
+                });
+            }
+        }
+        // SAFETY: null and capacity checked above (and wasm linear-memory
+        // bounds on wasm32). The slice is read-only and copied into an owned
+        // `Vec<u8>` before any further call; caller memory is never retained
+        // or freed by the kernel.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, bytes_len) };
+        let rows = crate::v2_layout_driver::decode_mxm1_stream(bytes).map_err(|detail_code| {
+            V2AbiError::InvalidMathExpressions { detail_code }
+        })?;
+        crate::v2_layout_driver::replace_math_expr_table(rows);
+        Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -19494,6 +19593,158 @@ mod tests {
             );
             assert_eq!(session.pseudo_kind_of(1), Some(0));
             assert_eq!(session.origin_row_of(1), Some(1));
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // M591 math-expr-v1: native CSS math-expression overrides
+    // -----------------------------------------------------------------
+
+    #[cfg(feature = "math-expr-v1")]
+    mod math_expr_v1_tests {
+        use super::*;
+
+        fn topic_header(node_count: u32, style_count: u32) -> V2AbiHeader {
+            let mut h = header(node_count, style_count, 0);
+            h.viewport_w = 300.0;
+            h.viewport_h = 200.0;
+            h
+        }
+
+        fn columns_from(parents: &[i32], style_ids: &[u32], externals: &[u32]) -> V2OwnedTreeColumns {
+            let n = parents.len();
+            let mut cols = V2OwnedTreeColumns::initialized(n);
+            for row in 0..n {
+                cols.parent_index[row] = parents[row];
+                cols.style_id[row] = style_ids[row];
+                cols.external_node_id[row] = externals[row];
+            }
+            cols
+        }
+
+        fn px_style(width: Option<f32>) -> Vec<u32> {
+            let mut w = words();
+            set_display(&mut w, "block");
+            if let Some(v) = width {
+                set_width(&mut w, v);
+            }
+            w
+        }
+
+        fn mxm1_math(records: &[(u32, u32, &str)], margins: &[(u32, [f32; 4], u32)]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&0x314d_584du32.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(records.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(margins.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            for (style_key, [t, r, b, l], mask) in margins {
+                out.extend_from_slice(&style_key.to_le_bytes());
+                for v in [t, r, b, l] {
+                    out.extend_from_slice(&v.to_bits().to_le_bytes());
+                }
+                out.extend_from_slice(&mask.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            for (style_key, prop, expr) in records {
+                out.extend_from_slice(&style_key.to_le_bytes());
+                out.extend_from_slice(&prop.to_le_bytes());
+                out.extend_from_slice(&(expr.len() as u32).to_le_bytes());
+                out.extend_from_slice(expr.as_bytes());
+            }
+            out
+        }
+
+        #[test]
+        fn min_width_math_evaluates_against_container_not_viewport() {
+            let mut session = V2AbiSession::new();
+            let mut root = words();
+            set_display(&mut root, "block");
+            set_width(&mut root, 30.0);
+            let child = px_style(Some(20.0));
+            let cols = columns_from(&[-1, 0], &[0, 1], &[10, 11]);
+            let h = topic_header(2, 2);
+            session.set_tree(&h, cols, vec![root, child]).expect("set_tree");
+            let mut header_now = *session.header().expect("header");
+            header_now.node_count = 2;
+            header_now.style_count = 2;
+
+            session.relayout(&header_now, &[]).expect("relayout");
+            assert_eq!(session.output_rows()[1].rect_border[2], 20.0, "v2 px width baseline");
+
+            let stream = mxm1_math(&[(1, 1, "min(20px, 50%)")], &[]);
+            assert_eq!(air_layout_set_math_expressions(stream.as_ptr(), stream.len() as u32), 0);
+            session.relayout(&header_now, &[]).expect("relayout with math");
+            assert_eq!(session.output_rows()[1].rect_border[2], 15.0, "min(20px, 50%) against 30px container");
+
+            assert_eq!(air_layout_set_math_expressions(std::ptr::null(), 0), 0);
+            session.relayout(&header_now, &[]).expect("relayout after clear");
+            assert_eq!(session.output_rows()[1].rect_border[2], 20.0, "cleared override");
+        }
+
+        #[test]
+        fn decode_and_reject_malformed_streams() {
+            let good = mxm1_math(&[(1, 1, "min(20px, 50%)")], &[(1, [1.0, 2.0, 3.0, 4.0], 0)]);
+            let rows = crate::v2_layout_driver::decode_mxm1_stream(&good).expect("valid stream");
+            let row = rows.get(&1).expect("styleKey 1");
+            assert_eq!(row.math[0].as_deref(), Some("min(20px, 50%)"));
+            assert_eq!(row.math_mask, 1);
+            assert_eq!(row.orig_margin_px, [1.0, 2.0, 3.0, 4.0]);
+
+            let mut bad = good.clone();
+            bad[0] = 88;
+            assert_eq!(air_layout_set_math_expressions(bad.as_ptr(), bad.len() as u32), 57);
+            let mut bad = good.clone();
+            bad[4] = 9;
+            assert_eq!(air_layout_set_math_expressions(bad.as_ptr(), bad.len() as u32), 58);
+            let mut bad = good.clone();
+            bad.push(0);
+            assert_eq!(air_layout_set_math_expressions(bad.as_ptr(), bad.len() as u32), 71);
+            let s = mxm1_math(&[(1, 11, "min(20px, 50%)")], &[]);
+            assert_eq!(air_layout_set_math_expressions(s.as_ptr(), s.len() as u32), 66);
+            let s = mxm1_math(&[(1, 1, "not-math")], &[]);
+            assert_eq!(air_layout_set_math_expressions(s.as_ptr(), s.len() as u32), 70);
+            assert_eq!(air_layout_set_math_expressions(std::ptr::null(), 8), 29);
+            let s = mxm1_math(&[(1, 1, "min(1px, 2px)"), (1, 1, "min(3px, 4px)")], &[]);
+            assert_eq!(air_layout_set_math_expressions(s.as_ptr(), s.len() as u32), 68);
+        }
+
+        #[test]
+        fn margin_restore_prevents_px_double_count() {
+            let mut root = words();
+            set_display(&mut root, "block");
+            set_position(&mut root, "relative");
+            set_width(&mut root, 400.0);
+            set_height(&mut root, 400.0);
+            let mut child = words();
+            set_display(&mut child, "block");
+            set_position(&mut child, "absolute");
+            // v2 inset word folded by cascade: calc(50% + 52px) at vw=306 -> 205px px unit,
+            // and cascade folded px=52 into margin-left (3 + 52 = 55px).
+            child[TYPED_STYLE_WORD_LEFT_UNIT] = TYPED_STYLE_UNIT_PX;
+            child[TYPED_STYLE_WORD_LEFT_VALUE] = 205.0f32.to_bits();
+            set_px(
+                &mut child,
+                TYPED_STYLE_WORD_MARGIN_LEFT_UNIT,
+                TYPED_STYLE_WORD_MARGIN_LEFT_VALUE,
+                55.0,
+            );
+
+            let mut session = V2AbiSession::new();
+            let cols = columns_from(&[-1, 0], &[0, 1], &[10, 11]);
+            let h = topic_header(2, 2);
+            session.set_tree(&h, cols, vec![root, child]).expect("set_tree");
+            let mut header_now = *session.header().expect("header");
+            header_now.node_count = 2;
+            header_now.style_count = 2;
+
+            let stream = mxm1_math(&[(1, 7, "calc(50% + 52px)")], &[(1, [0.0, 0.0, 0.0, 3.0], 0)]);
+            assert_eq!(air_layout_set_math_expressions(stream.as_ptr(), stream.len() as u32), 0);
+            session.relayout(&header_now, &[]).expect("relayout");
+            let row = &session.output_rows()[1];
+            assert_eq!(row.rect_border[0], 255.0, "left = 200 + 52 + 3 (no 52 double count)");
+            let _ = air_layout_set_math_expressions(std::ptr::null(), 0);
         }
     }
 }

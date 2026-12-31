@@ -62,8 +62,10 @@ use crate::layout::{
     run_layout_source, CacheScratch, CachedSubtree, CompiledStyle, LayoutCache, LayoutSource,
     TemplateMode, WASM_BODY10_FAST, WASM_BODY11_FAST,
 };
+#[cfg(all(not(feature = "math-expr-v1"), not(feature = "hooks-v1")))]
+use crate::style::style_from_typed_words_with_side;
 use crate::style::{
-    style_from_typed_words_with_side, TypedStyleError, TYPED_STYLE_DISPLAY_KEYWORDS,
+    TypedStyleError, TYPED_STYLE_DISPLAY_KEYWORDS,
     TYPED_STYLE_POSITION_KEYWORDS, TYPED_STYLE_STRIDE_WORDS, TYPED_STYLE_WORD_DISPLAY,
     TYPED_STYLE_WORD_POSITION,
 };
@@ -397,6 +399,7 @@ impl V2StyleTableCache {
         style_gens: &[u64],
         side_tables: &V2SideTables,
         #[cfg(feature = "hooks-v1")] layout_extras: &LayoutExtrasTable,
+        #[cfg(feature = "math-expr-v1")] math_exprs: &MathExprTable,
     ) -> Result<StyleSyncStats, V2LayoutDriverError> {
         let style_count = style_gens.len();
         let required = style_count
@@ -432,6 +435,17 @@ impl V2StyleTableCache {
                 mixed = mixed.rotate_left(17) ^ extras_hash;
                 mixed
             };
+            #[cfg(feature = "math-expr-v1")]
+            let side_hash = {
+                let math_hash = math_exprs.row_state_hash(id as u32);
+                if math_hash == 0 {
+                    side_hash
+                } else {
+                    let mut mixed = side_hash ^ 0x51ed_270b_8a7d_95b7u64;
+                    mixed = mixed.rotate_left(23) ^ math_hash;
+                    mixed
+                }
+            };
             side_hashes.push(side_hash);
             let cached = id < self.gens.len()
                 && id < styles.len()
@@ -443,7 +457,20 @@ impl V2StyleTableCache {
                 reused += 1;
             } else {
                 let side = side_tables.side_style_for_words(id as u32, words);
-                #[cfg(feature = "hooks-v1")]
+                #[cfg(feature = "math-expr-v1")]
+                let compiled = crate::style::style_from_typed_words_with_math(
+                    words,
+                    side.as_ref(),
+                    true,
+                    math_exprs.row(id as u32),
+                    #[cfg(feature = "hooks-v1")]
+                    layout_extras.style_for_row(id as u32).as_ref(),
+                )
+                .map_err(|source| V2LayoutDriverError::StyleDecode {
+                    style_id: id as u32,
+                    source,
+                })?;
+                #[cfg(all(not(feature = "math-expr-v1"), feature = "hooks-v1"))]
                 let compiled = {
                     let extras_style = layout_extras.style_for_row(id as u32);
                     crate::style::style_from_typed_words_with_side_and_extras(
@@ -457,7 +484,7 @@ impl V2StyleTableCache {
                     style_id: id as u32,
                     source,
                 })?;
-                #[cfg(not(feature = "hooks-v1"))]
+                #[cfg(all(not(feature = "math-expr-v1"), not(feature = "hooks-v1")))]
                 let compiled = style_from_typed_words_with_side(
                     words,
                     side.as_ref(),
@@ -499,6 +526,254 @@ fn hash_style_words(words: &[u32]) -> u64 {
         }
     }
     hash
+}
+
+#[cfg(feature = "math-expr-v1")]
+pub const MXM1_MAGIC: u32 = 0x314d_584d;
+#[cfg(feature = "math-expr-v1")]
+pub const MXM1_VERSION: u32 = 1;
+#[cfg(feature = "math-expr-v1")]
+pub const MXM1_HEADER_BYTES: usize = 24;
+#[cfg(feature = "math-expr-v1")]
+pub const MXM1_RECORD_WORDS: usize = 4;
+
+pub const MATH_EXPR_PROP_WIDTH: u32 = 1;
+pub const MATH_EXPR_PROP_HEIGHT: u32 = 2;
+pub const MATH_EXPR_PROP_MIN_WIDTH: u32 = 3;
+pub const MATH_EXPR_PROP_MAX_WIDTH: u32 = 4;
+pub const MATH_EXPR_PROP_MIN_HEIGHT: u32 = 5;
+pub const MATH_EXPR_PROP_MAX_HEIGHT: u32 = 6;
+pub const MATH_EXPR_PROP_LEFT: u32 = 7;
+pub const MATH_EXPR_PROP_RIGHT: u32 = 8;
+pub const MATH_EXPR_PROP_TOP: u32 = 9;
+pub const MATH_EXPR_PROP_BOTTOM: u32 = 10;
+
+#[cfg(feature = "math-expr-v1")]
+const MXM1_MAX_RECORDS: usize = 1024 * 1024;
+
+#[cfg(feature = "math-expr-v1")]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MathExprStyleRow {
+    pub math: [Option<String>; 10],
+    pub math_mask: u32,
+    pub orig_margin_px: [f32; 4],
+    pub margin_auto_mask: u32,
+}
+
+#[cfg(feature = "math-expr-v1")]
+impl MathExprStyleRow {
+    pub fn is_empty(&self) -> bool {
+        self.math_mask == 0 && self.margin_auto_mask == 0 && self.orig_margin_px.iter().all(|v| *v == 0.0)
+    }
+
+    pub fn state_hash(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |b: u8| {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        };
+        for b in self.math_mask.to_le_bytes() {
+            mix(b);
+        }
+        for v in self.orig_margin_px {
+            for b in v.to_bits().to_le_bytes() {
+                mix(b);
+            }
+        }
+        for b in self.margin_auto_mask.to_le_bytes() {
+            mix(b);
+        }
+        for expr in &self.math {
+            match expr {
+                Some(s) => {
+                    mix(1);
+                    for b in s.as_bytes() {
+                        mix(*b);
+                    }
+                }
+                None => mix(0),
+            }
+        }
+        hash
+    }
+}
+
+#[cfg(feature = "math-expr-v1")]
+thread_local! {
+    static MATH_EXPR_OVERRIDES: std::cell::RefCell<MathExprTable> =
+        const { std::cell::RefCell::new(MathExprTable::new()) };
+}
+
+#[cfg(feature = "math-expr-v1")]
+#[derive(Clone, Debug, Default)]
+pub struct MathExprTable {
+    rows: std::collections::BTreeMap<u32, MathExprStyleRow>,
+    generation: u64,
+}
+
+#[cfg(feature = "math-expr-v1")]
+impl MathExprTable {
+    pub const fn new() -> Self {
+        Self {
+            rows: std::collections::BTreeMap::new(),
+            generation: 0,
+        }
+    }
+
+    pub fn row(&self, style_key: u32) -> Option<&MathExprStyleRow> {
+        self.rows.get(&style_key)
+    }
+
+    pub fn row_state_hash(&self, style_key: u32) -> u64 {
+        match self.rows.get(&style_key) {
+            Some(row) => row.state_hash(),
+            None => 0,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
+#[cfg(feature = "math-expr-v1")]
+pub(crate) fn math_expr_table_snapshot() -> MathExprTable {
+    MATH_EXPR_OVERRIDES.with(|cell| cell.borrow().clone())
+}
+
+#[cfg(feature = "math-expr-v1")]
+pub(crate) fn replace_math_expr_table(
+    new_rows: std::collections::BTreeMap<u32, MathExprStyleRow>,
+) -> u64 {
+    MATH_EXPR_OVERRIDES.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.rows != new_rows {
+            guard.rows = new_rows;
+            guard.generation = guard.generation.saturating_add(1);
+        }
+        guard.generation
+    })
+}
+
+/// Decode an `MXM1` v1 byte stream into per-`style_key` override rows.
+///
+/// Exact layout (all integers little-endian):
+/// - Header (24 B): `[magic, version, recordCount C, marginRecordCount M, flags=0, reserved=0]`.
+/// - `M` margin records at offset 24, each 7 u32 words (28 B):
+///   `[styleKey u32, origTopPx f32bits, origRightPx f32bits, origBottomPx f32bits, origLeftPx f32bits, marginAutoMask u32 (0..=0xf), reserved u32 = 0]`.
+/// - Math records follow immediately at `24 + M * 28`, each `[styleKey u32, propCode u32 (1..=10), byteLen u32, utf8Bytes[byteLen]]` packed with NO alignment padding between records.
+/// - Total byte length must equal `24 + M * 28 + sum(12 + byteLen_i)` EXACTLY (no trailing bytes).
+/// - `styleKey` is `u32` non-zero or zero (any u32 style key / style row index); `propCode` in `1..=10` (1=width, 2=height, 3=minWidth, 4=maxWidth, 5=minHeight, 6=maxHeight, 7=left, 8=right, 9=top, 10=bottom); `utf8Bytes` must be non-empty valid UTF-8 CSS math expression (`calc(`/`min(`/`max(`/`clamp(` prefix); duplicate `(styleKey, propCode)` or duplicate `styleKey` margin records fail closed.
+#[cfg(feature = "math-expr-v1")]
+pub fn decode_mxm1_stream(bytes: &[u8]) -> Result<std::collections::BTreeMap<u32, MathExprStyleRow>, u32> {
+    if bytes.len() < MXM1_HEADER_BYTES {
+        return Err(1);
+    }
+    let word = |at: usize| -> u32 {
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    };
+    if word(0) != MXM1_MAGIC {
+        return Err(2);
+    }
+    if word(4) != MXM1_VERSION {
+        return Err(3);
+    }
+    let math_count = word(8) as usize;
+    let margin_count = word(12) as usize;
+    let flags = word(16);
+    let reserved = word(20);
+    if flags != 0 || reserved != 0 {
+        return Err(4);
+    }
+    if math_count > MXM1_MAX_RECORDS || margin_count > MXM1_MAX_RECORDS {
+        return Err(5);
+    }
+    let margin_bytes = margin_count.checked_mul(28).ok_or(6u32)?;
+    let mut offset = MXM1_HEADER_BYTES.checked_add(margin_bytes).ok_or(6u32)?;
+    if offset > bytes.len() {
+        return Err(6);
+    }
+    let mut rows: std::collections::BTreeMap<u32, MathExprStyleRow> = std::collections::BTreeMap::new();
+    let mut margin_keys = std::collections::HashSet::new();
+    let mut moffset = MXM1_HEADER_BYTES;
+    for _ in 0..margin_count {
+        let style_key = word(moffset);
+        let top = f32::from_bits(word(moffset + 4));
+        let right = f32::from_bits(word(moffset + 8));
+        let bottom = f32::from_bits(word(moffset + 12));
+        let left = f32::from_bits(word(moffset + 16));
+        let auto_mask = word(moffset + 20);
+        let m_reserved = word(moffset + 24);
+        moffset += 28;
+        if !top.is_finite() || !right.is_finite() || !bottom.is_finite() || !left.is_finite() {
+            return Err(7);
+        }
+        if auto_mask > 0xf || m_reserved != 0 {
+            return Err(8);
+        }
+        if !margin_keys.insert(style_key) {
+            return Err(9);
+        }
+        rows.entry(style_key).or_default().orig_margin_px = [top, right, bottom, left];
+        rows.get_mut(&style_key).unwrap().margin_auto_mask = auto_mask;
+    }
+
+    let mut seen_math = std::collections::HashSet::new();
+    for _ in 0..math_count {
+        if offset + 12 > bytes.len() {
+            return Err(10);
+        }
+        let style_key = word(offset);
+        let prop_code = word(offset + 4);
+        let byte_len = word(offset + 8) as usize;
+        offset += 12;
+        let end = offset.checked_add(byte_len).ok_or(10u32)?;
+        if end > bytes.len() {
+            return Err(10);
+        }
+        if !(1..=10).contains(&prop_code) {
+            return Err(11);
+        }
+        if byte_len == 0 {
+            return Err(12);
+        }
+        if !seen_math.insert((style_key, prop_code)) {
+            return Err(13);
+        }
+        let text = std::str::from_utf8(&bytes[offset..end]).map_err(|_| 14u32)?;
+        if !is_valid_math_expr_text(text) {
+            return Err(15);
+        }
+        offset = end;
+        let entry = rows.entry(style_key).or_default();
+        entry.math[(prop_code - 1) as usize] = Some(text.to_string());
+        entry.math_mask |= 1u32 << (prop_code - 1);
+    }
+    if offset != bytes.len() {
+        return Err(16);
+    }
+    rows.retain(|_, row| !row.is_empty());
+    Ok(rows)
+}
+
+#[cfg(feature = "math-expr-v1")]
+fn is_valid_math_expr_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    for name in ["calc", "min", "max", "clamp"] {
+        if trimmed.len() > name.len()
+            && trimmed.as_bytes()[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+        {
+            let rest = trimmed[name.len()..].trim_start();
+            if rest.starts_with('(') && rest.ends_with(')') {
+                return crate::style::resolved(trimmed, 100.0, 16.0, 8.0).is_some();
+            }
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1231,18 +1506,18 @@ impl V2LayoutDriver {
             self.styles.truncate(prev_base.min(self.styles.len()));
             self.override_map.clear();
         }
-        #[cfg(feature = "hooks-v1")]
+        #[cfg(feature = "math-expr-v1")]
+        let math_table = math_expr_table_snapshot();
         let sync_stats = self.style_cache.sync(
             &mut self.styles,
             flat_words,
             style_gens,
             &self.side_tables,
+            #[cfg(feature = "hooks-v1")]
             &self.layout_extras,
+            #[cfg(feature = "math-expr-v1")]
+            &math_table,
         )?;
-        #[cfg(not(feature = "hooks-v1"))]
-        let sync_stats = self
-            .style_cache
-            .sync(&mut self.styles, flat_words, style_gens, &self.side_tables)?;
         if style_count != prev_base {
             self.styles.truncate(style_count);
             self.override_map.clear();
@@ -1280,7 +1555,20 @@ impl V2LayoutDriver {
             // flags 覆盖样式：DISPLAY_NONE 变体必须压过侧表 raw display 覆盖，其余侧表
             // 字段（grid/table/position 等）照常生效。
             let side = self.side_tables.side_style_for_words(style_id, &words);
-            #[cfg(feature = "hooks-v1")]
+            #[cfg(feature = "math-expr-v1")]
+            let compiled = crate::style::style_from_typed_words_with_math(
+                &words,
+                side.as_ref(),
+                variant & OVERRIDE_DISPLAY_NONE == 0,
+                math_table.row(style_id),
+                #[cfg(feature = "hooks-v1")]
+                self.layout_extras.style_for_row(style_id).as_ref(),
+            )
+            .map_err(|source| V2LayoutDriverError::StyleDecode {
+                style_id,
+                source,
+            })?;
+            #[cfg(all(not(feature = "math-expr-v1"), feature = "hooks-v1"))]
             let compiled = {
                 let extras_style = self.layout_extras.style_for_row(style_id);
                 crate::style::style_from_typed_words_with_side_and_extras(
@@ -1294,7 +1582,7 @@ impl V2LayoutDriver {
                 style_id,
                 source,
             })?;
-            #[cfg(not(feature = "hooks-v1"))]
+            #[cfg(all(not(feature = "math-expr-v1"), not(feature = "hooks-v1")))]
             let compiled = style_from_typed_words_with_side(
                 &words,
                 side.as_ref(),
@@ -1577,14 +1865,16 @@ mod tests {
         gens: &[u64],
         side: &V2SideTables,
     ) -> Result<StyleSyncStats, V2LayoutDriverError> {
-        #[cfg(feature = "hooks-v1")]
-        {
-            cache.sync(styles, flat, gens, side, &LayoutExtrasTable::default())
-        }
-        #[cfg(not(feature = "hooks-v1"))]
-        {
-            cache.sync(styles, flat, gens, side)
-        }
+        cache.sync(
+            styles,
+            flat,
+            gens,
+            side,
+            #[cfg(feature = "hooks-v1")]
+            &LayoutExtrasTable::default(),
+            #[cfg(feature = "math-expr-v1")]
+            &MathExprTable::default(),
+        )
     }
     use crate::layout::Field;
     use crate::style::*;

@@ -1790,6 +1790,56 @@ impl<'a> TypedStyleBuilder<'a> {
         }
     }
 
+    /// M591 `math-expr-v1`: apply raw CSS math strings for the 10 length/inset
+    /// fields so layout's native `style::resolved` / `eval_math` evaluates them
+    /// against the actual containing-block basis at layout time. For inset
+    /// fields with a math override, restore the original margin px from SCX1
+    /// words `[42..45]` and `marginAutoMask` `[46]` so the calc px folded into
+    /// v2 margins by cascade is not applied twice.
+    #[cfg(feature = "math-expr-v1")]
+    fn apply_math_expr_overrides(&mut self, row: &crate::v2_layout_driver::MathExprStyleRow) {
+        // Order matches propCode 1..=10 and `row.math[0..10]`:
+        // 0=width(1), 1=height(2), 2=minWidth(3), 3=maxWidth(4), 4=minHeight(5),
+        // 5=maxHeight(6), 6=left(7), 7=right(8), 8=top(9), 9=bottom(10).
+        const PROP_FIELDS: [Field; 10] = [
+            Field::Width,
+            Field::Height,
+            Field::MinWidth,
+            Field::MaxWidth,
+            Field::MinHeight,
+            Field::MaxHeight,
+            Field::Left,
+            Field::Right,
+            Field::Top,
+            Field::Bottom,
+        ];
+        for (i, field) in PROP_FIELDS.iter().enumerate() {
+            if row.math_mask & (1u32 << i) != 0 {
+                if let Some(expr) = row.math[i].as_deref() {
+                    self.override_field(*field, expr);
+                }
+            }
+        }
+
+        // (math_index of inset prop, margin side index [top,right,bottom,left])
+        for (inset_idx, side_idx, field) in [
+            (8usize, 0usize, Field::MarginTop),
+            (7usize, 1usize, Field::MarginRight),
+            (9usize, 2usize, Field::MarginBottom),
+            (6usize, 3usize, Field::MarginLeft),
+        ] {
+            if row.math_mask & (1u32 << inset_idx) == 0 {
+                continue;
+            }
+            if row.margin_auto_mask & (1u32 << side_idx) != 0 {
+                self.override_field(field, "auto");
+            } else {
+                let raw = self.push_f32_with_suffix(row.orig_margin_px[side_idx], "px");
+                self.override_field_raw(field, raw);
+            }
+        }
+    }
+
     fn finish(self) -> CompiledStyle {
         CompiledStyle::from_typed_entries(self.arena, self.fields, self.extras)
     }
@@ -1951,6 +2001,47 @@ pub(crate) fn style_from_typed_words_with_side_and_extras(
     }
     if let Some(extras) = extras {
         builder.apply_layout_extras(extras);
+    }
+    Ok(builder.finish())
+}
+
+/// M591 `math-expr-v1`: typed decode + rev1/side overrides + math-expression
+/// overrides (applied after side overrides so native math strings win for
+/// their 10 length/inset fields and restored margins).
+#[cfg(feature = "math-expr-v1")]
+pub(crate) fn style_from_typed_words_with_math(
+    words: &[u32],
+    side: Option<&crate::layout::side_tables::V2SideStyle>,
+    apply_display_override: bool,
+    math: Option<&crate::v2_layout_driver::MathExprStyleRow>,
+    #[cfg(feature = "hooks-v1")] extras: Option<&crate::layout::extras::LayoutExtrasStyle<'_>>,
+) -> Result<CompiledStyle, TypedStyleError> {
+    let mut builder = typed_style_builder(words)?;
+    let rev1 = builder.rev1;
+    if let Some(rev1) = rev1 {
+        builder.apply_rev1_overrides(&rev1, apply_display_override);
+    }
+    if let Some(side) = side {
+        let mut side_only = side.clone();
+        if !apply_display_override
+            || rev1.is_some_and(|rev1| rev1.display_override_code != 0)
+        {
+            side_only.display_override = None;
+        }
+        if rev1.is_some_and(|rev1| rev1.text_overflow_code != TYPED_STYLE_TEXT_OVERFLOW_UNSET) {
+            side_only.text_overflow = None;
+        }
+        if rev1.is_some_and(|rev1| rev1.vertical_align_unit != TYPED_STYLE_UNIT_AUTO_NONE) {
+            side_only.vertical_align = None;
+        }
+        builder.apply_side_overrides(&side_only);
+    }
+    #[cfg(feature = "hooks-v1")]
+    if let Some(extras) = extras {
+        builder.apply_layout_extras(extras);
+    }
+    if let Some(math) = math {
+        builder.apply_math_expr_overrides(math);
     }
     Ok(builder.finish())
 }

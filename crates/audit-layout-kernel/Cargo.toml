@@ -43,6 +43,11 @@ sticky-v1 = []
 # Independent of abi-v2; default off so the committed default 34/37 artifact and every
 # existing surface stay unchanged.
 hooks-v1 = []
+# M591 CARR-A: native CSS math-expression overrides staged via
+# `air_layout_set_math_expressions(ptr: u32, len: u32) -> u32` (MXM1 stream).
+# Independent of abi-v2 / text-layout-v1 / hooks-v1; off by default so default,
+# abi-v2, abi-v3 and text-layout-v1 standalone surfaces stay byte-identical.
+math-expr-v1 = []
 
 [lib]
 name = "audit_layout_kernel"
