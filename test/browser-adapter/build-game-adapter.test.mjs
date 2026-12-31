@@ -38,7 +38,8 @@ import {
 } from '../../tools/browser-adapter/build-game-adapter.mjs';
 import { bakeGameSiteRulesSync } from '../../tools/air-compiler/bake-rules.mjs';
 import { decodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
-import { decodeFontAsset } from '../../tools/font-asset-bake/font-asset-format.mjs';
+import { decodeFontAsset, codePointInIntervals } from '../../tools/font-asset-bake/font-asset-format.mjs';
+import { extractCharsetFromSite } from '../../tools/air-font-bake/charset.mjs';
 import {
   createValueCoreAdapter,
   getValueCoreAdapterProvider,
@@ -162,30 +163,55 @@ function sha256Hex(bytes) {
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
 
-// 最小合法 TTF 夹具（纯字节构造，不提交任何字体二进制）：cmap format 4 覆盖全部可打印
-// ASCII 0x20..0x7E，各 95 个字形等宽 500 units，供应 FontAsset 烘焙测试。
-function makeAsciiTtf() {
+// 最小合法 TTF 夹具（纯字节构造，不提交任何字体二进制）：cmap format 4 覆盖给定
+// 连续/分散码点集合（默认全部可打印 ASCII 0x20..0x7E），每个字形等宽 500 units，
+// 供应 FontAsset 烘焙与字体栈回退测试。码点必须互不连续或按升序排列成连续段。
+function makeMinimalTtf(codePoints = null) {
   const pushU16 = (arr, v) => { arr.push((v >>> 8) & 0xff, v & 0xff); };
   const pushI16 = (arr, v) => pushU16(arr, v < 0 ? v + 0x10000 : v);
   const pushU32 = (arr, v) => {
     arr.push((v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
   };
   const bytesOf = (fn) => { const out = []; fn(out); return Uint8Array.from(out); };
-  const first = 0x20;
-  const last = 0x7e;
-  const glyphCount = last - first + 2;
+  let cps = codePoints === null
+    ? Array.from({ length: 0x7f - 0x20 }, (_, i) => 0x20 + i)
+    : codePoints.slice().sort((a, b) => a - b);
+  if (cps.length === 0) throw new Error('makeMinimalTtf: codePoints must be non-empty');
+  // 把连续码点切成 format 4 段（每段 start..end）。
+  const segments = [];
+  for (const cp of cps) {
+    const last = segments[segments.length - 1];
+    if (last && cp === last.end + 1) last.end = cp;
+    else segments.push({ start: cp, end: cp });
+  }
+  const glyphCount = cps.length + 1;
   const unitsPerEm = 1000;
+  const segCount = segments.length + 1;
   const cmap = bytesOf((b) => {
     pushU16(b, 0); pushU16(b, 2);
     pushU16(b, 0); pushU16(b, 3); pushU32(b, 20);
     pushU16(b, 3); pushU16(b, 1); pushU32(b, 20);
-    pushU16(b, 4); pushU16(b, 32); pushU16(b, 0);
-    pushU16(b, 4); pushU16(b, 4); pushU16(b, 1); pushU16(b, 0);
-    for (const e of [last, 0xffff]) pushU16(b, e);
+    let entrySelector = 0;
+    while ((1 << (entrySelector + 1)) <= segCount) entrySelector += 1;
+    const searchRange = (1 << entrySelector) * 2;
+    const rangeShift = segCount * 2 - searchRange;
+    const subLen = 16 + segCount * 8;
+    pushU16(b, 4); pushU16(b, subLen); pushU16(b, 0);
+    pushU16(b, segCount * 2); pushU16(b, searchRange); pushU16(b, entrySelector); pushU16(b, rangeShift);
+    for (const s of segments) pushU16(b, s.end);
+    pushU16(b, 0xffff);
     pushU16(b, 0);
-    for (const s of [first, 0xffff]) pushU16(b, s);
-    for (const d of [1 - first, 1]) pushI16(b, d);
-    for (let i = 0; i < 2; i += 1) pushU16(b, 0);
+    for (const s of segments) pushU16(b, s.start);
+    pushU16(b, 0xffff);
+    // idDelta: 段内字形 id = cp + delta，依次 1..cps.length（按段起点对齐）。
+    let nextGlyph = 1;
+    for (const s of segments) {
+      pushI16(b, nextGlyph - s.start);
+      nextGlyph += s.end - s.start + 1;
+    }
+    pushI16(b, 1);
+    // idRangeOffset 全 0。
+    for (let i = 0; i < segCount; i += 1) pushU16(b, 0);
   });
   const head = bytesOf((b) => {
     pushU32(b, 0x00010000); pushU32(b, 0x00010000); pushU32(b, 0); pushU32(b, 0x5f0f3cf5);
@@ -247,6 +273,10 @@ function makeAsciiTtf() {
     offset += (data.length + 3) & ~3;
   }
   return out;
+}
+
+function makeAsciiTtf() {
+  return makeMinimalTtf();
 }
 
 function makeGameWithSite(gamesRoot, id, title, entry) {
@@ -846,4 +876,271 @@ test('CLI standalone child process self-binds value-core adapter with no externa
   assert.equal(keyframesDoc.keyframes.length, 1);
   assert.equal(keyframesDoc.keyframes[0].name, 'spin');
   assert.equal(keyframesDoc.keyframes[0].frames.length, 2);
+});
+
+
+function makeFontStackGame(gamesRoot, id, bodyText) {
+  const gameDir = path.join(gamesRoot, id);
+  writeText(path.join(gameDir, 'lowpoly.json'), `${JSON.stringify({ id, title: 'Font Stack Game', entry: 'index.html' })}\n`);
+  writeText(
+    path.join(gameDir, 'site', 'index.html'),
+    `<!doctype html><html><head><style>.box { width: 24px; height: 12px; color: #ffffff; }</style></head><body><div class="box">${bodyText}</div></body></html>\n`,
+  );
+  return gameDir;
+}
+
+function decodeFileFontAsset(fileAbs) {
+  return decodeFontAsset(new Uint8Array(fs.readFileSync(fileAbs)));
+}
+
+test('字体栈：主字体 + 回退字体按真实覆盖子集烘焙，并集 100% 覆盖成功', (t) => {
+  const { tmp, gamesRoot, engineRoot, outRoot } = makeEnv(t);
+  // 站点请求：ASCII 可打印 + U+23F8（⏸）+ U+25C9（◉）+ U+2694（⚔）
+  const id = 'font-stack-game';
+  makeFontStackGame(gamesRoot, id, 'A V 1 2 3 \u23F8 \u25C9 \u2694');
+  const requestedCodePoints = extractCharsetFromSite(path.join(gamesRoot, id, 'site'), { excludeControlChars: true }).codePoints;
+  assert.equal(requestedCodePoints.includes(0x23f8), true);
+  assert.equal(requestedCodePoints.includes(0x25c9), true);
+  assert.equal(requestedCodePoints.includes(0x2694), true);
+
+  // 主字体只映射 ASCII；回退字体只映射 ASCII + 三个符号（与主字体互补覆盖）。
+  const primaryTtf = path.join(tmp, 'primary-ascii.ttf');
+  const fallbackTtf = path.join(tmp, 'fallback-symbols.ttf');
+  fs.writeFileSync(primaryTtf, makeMinimalTtf(Array.from({ length: 0x7f - 0x20 }, (_, i) => 0x20 + i)));
+  fs.writeFileSync(fallbackTtf, makeMinimalTtf([...Array.from({ length: 0x7f - 0x20 }, (_, i) => 0x20 + i), 0x23f8, 0x25c9, 0x2694]));
+
+  // 无回退字体：主字体缺符号 → fail-closed（不得被放宽）。
+  assert.throws(
+    () => buildGameAdapter({ gameId: id, gamesRoot, engineRoot, outRoot, fontPath: primaryTtf }),
+    /缺少.*字形.*FontAsset 烘焙 fail-closed/,
+  );
+  assert.equal(fs.existsSync(path.join(outRoot, id)), false, '缺字形失败不得留下半成品');
+
+  // 主字体 + 回退字体：并集覆盖 100% → 成功。
+  const built = buildGameAdapter({
+    gameId: id,
+    gamesRoot,
+    engineRoot,
+    outRoot,
+    fontPath: primaryTtf,
+    fontFallbackPaths: [fallbackTtf],
+    fontAssetFamily: 'StackPrimary',
+  });
+  assert.equal(built.ok, true);
+  const gameOut = path.join(outRoot, id);
+  const primaryPath = path.join(gameOut, PREBAKE_FONT_ASSET_FILENAME);
+  const fallbackPath = path.join(gameOut, 'font-fallback-1.faf1');
+  assert.equal(fs.existsSync(primaryPath), true, '应写出 font.faf1');
+  assert.equal(fs.existsSync(fallbackPath), true, '应写出 font-fallback-1.faf1');
+
+  const primaryBytes = fs.readFileSync(primaryPath);
+  const fallbackBytes = fs.readFileSync(fallbackPath);
+  const primaryDecoded = decodeFontAsset(new Uint8Array(primaryBytes));
+  const fallbackDecoded = decodeFontAsset(new Uint8Array(fallbackBytes));
+
+  // scene.prebake.fallbackFontAssets 形状与磁盘字节一致。
+  const manifest = built.scene.prebake.fallbackFontAssets;
+  assert.equal(Array.isArray(manifest), true);
+  assert.equal(manifest.length, 1);
+  assert.equal(manifest[0].file, 'font-fallback-1.faf1');
+  assert.equal(manifest[0].format, PREBAKE_FONT_ASSET_FORMAT);
+  assert.equal(manifest[0].formatVersion, 2);
+  assert.equal(manifest[0].family, null);
+  assert.equal(manifest[0].bytes, fallbackBytes.byteLength);
+  assert.equal(manifest[0].sha256, sha256Hex(fallbackBytes));
+  assert.equal(manifest[0].fontHash, fallbackDecoded.fontHash);
+  assert.equal(manifest[0].glyphCount, fallbackDecoded.glyphCount);
+  assert.equal(manifest[0].codePointCount, fallbackDecoded.codePoints.length);
+  assert.equal(built.scene.prebake.fontAsset.family, 'StackPrimary');
+  assertNoRuntimeMarker(JSON.stringify(manifest), 'scene.prebake.fallbackFontAssets');
+  assertNoMachineAbsPath(JSON.stringify(manifest), 'scene.prebake.fallbackFontAssets');
+
+  // 主字体 FAF1 只含它真实覆盖的字形（不含三个符号的假 .notdef 度量）。
+  for (const cp of primaryDecoded.codePoints) {
+    assert.equal(codePointInIntervals(primaryDecoded.coverageIntervals, cp), true, `主字体 U+${cp.toString(16)} 必须在自身覆盖区间内`);
+  }
+  assert.equal(primaryDecoded.codePoints.includes(0x23f8), false, '主字体 FAF1 不得包含缺失的 U+23F8');
+  assert.equal(primaryDecoded.codePoints.includes(0x25c9), false, '主字体 FAF1 不得包含缺失的 U+25C9');
+  assert.equal(primaryDecoded.codePoints.includes(0x2694), false, '主字体 FAF1 不得包含缺失的 U+2694');
+  // 回退字体 FAF1 的每个码点也在自身覆盖区间内（诚实子集）。
+  for (const cp of fallbackDecoded.codePoints) {
+    assert.equal(codePointInIntervals(fallbackDecoded.coverageIntervals, cp), true, `回退字体 U+${cp.toString(16)} 必须在自身覆盖区间内`);
+  }
+  assert.equal(fallbackDecoded.codePoints.includes(0x23f8), true);
+  assert.equal(fallbackDecoded.codePoints.includes(0x25c9), true);
+  assert.equal(fallbackDecoded.codePoints.includes(0x2694), true);
+
+  // 栈并集 100% 覆盖所有请求码点。
+  const uncovered = requestedCodePoints.filter(
+    (cp) => !codePointInIntervals(primaryDecoded.coverageIntervals, cp)
+      && !codePointInIntervals(fallbackDecoded.coverageIntervals, cp),
+  );
+  assert.deepEqual(uncovered, [], '主字体 + 回退字体并集必须 100% 覆盖请求码点');
+
+  // scene.json 落盘与返回对象一致。
+  const sceneOnDisk = JSON.parse(readText(path.join(gameOut, 'scene.json')));
+  assert.deepEqual(sceneOnDisk.prebake.fallbackFontAssets, manifest);
+
+  // 确定性：两次构建字节一致。
+  const before = snapshotDir(gameOut);
+  buildGameAdapter({
+    gameId: id,
+    gamesRoot,
+    engineRoot,
+    outRoot,
+    fontPath: primaryTtf,
+    fontFallbackPaths: [fallbackTtf],
+    fontAssetFamily: 'StackPrimary',
+  });
+  const after = snapshotDir(gameOut);
+  for (const [rel, buf] of before) {
+    assert.equal(Buffer.compare(buf, after.get(rel)), 0, `${rel} 两次构建应逐字节一致`);
+  }
+});
+
+test('字体栈 fail-closed：并集仍缺字形、回退覆盖 0 字形、无主字体均拒绝', (t) => {
+  const { tmp, gamesRoot, engineRoot, outRoot } = makeEnv(t);
+  const id = 'font-stack-gap-game';
+  makeFontStackGame(gamesRoot, id, 'A V \u23F8 \u25C9 \u2694');
+  const primaryTtf = path.join(tmp, 'gap-primary.ttf');
+  // 回退字体只补 U+23F8，仍缺 U+25C9/U+2694 → 栈并集未覆盖 100% → fail-closed。
+  const partialFallbackTtf = path.join(tmp, 'gap-fallback-partial.ttf');
+  fs.writeFileSync(primaryTtf, makeMinimalTtf(Array.from({ length: 0x7f - 0x20 }, (_, i) => 0x20 + i)));
+  fs.writeFileSync(partialFallbackTtf, makeMinimalTtf([...Array.from({ length: 0x7f - 0x20 }, (_, i) => 0x20 + i), 0x23f8]));
+
+  assert.throws(
+    () => buildGameAdapter({ gameId: id, gamesRoot, engineRoot, outRoot, fontPath: primaryTtf, fontFallbackPaths: [partialFallbackTtf] }),
+    /字体栈（含 1 个回退字体）仍缺少 2 个站点所需字形的覆盖：U\+25C9,U\+2694.*FontAsset 烘焙 fail-closed/,
+  );
+  assert.equal(fs.existsSync(path.join(outRoot, id)), false, '并集缺字形不得留下半成品');
+
+  // ASCII 站点 + 只映射 CJK 的回退字体（对站点请求 0 覆盖）→ fail-closed。
+  const asciiOnlyId = 'font-stack-zero-fallback';
+  makeFontStackGame(gamesRoot, asciiOnlyId, 'A V 1 2 3');
+  const zeroFallbackTtf = path.join(tmp, 'gap-fallback-zero.ttf');
+  fs.writeFileSync(zeroFallbackTtf, makeMinimalTtf([0x4e00, 0x4e01]));
+  assert.throws(
+    () => buildGameAdapter({ gameId: asciiOnlyId, gamesRoot, engineRoot, outRoot, fontPath: primaryTtf, fontFallbackPaths: [zeroFallbackTtf] }),
+    /回退字体 .* 未覆盖任何站点所需字形.*FontAsset 烘焙 fail-closed/,
+  );
+  assert.equal(fs.existsSync(path.join(outRoot, asciiOnlyId)), false, '0 覆盖回退字体不得留下半成品');
+
+  // 只有回退字体没有主字体：拒绝（回退栈不能脱离主字体单独烘焙）。
+  assert.throws(
+    () => buildGameAdapter({ gameId: asciiOnlyId, gamesRoot, engineRoot, outRoot, fontFallbackPaths: [zeroFallbackTtf] }),
+    /fontFallbackPaths 需要同时提供主字体/,
+  );
+  assert.throws(
+    () => parseArgs(['--game', 'g', '--games-root', '/g', '--out-root', '/o', '--font-fallback']),
+    /--font-fallback 缺少取值/,
+  );
+  assert.throws(
+    () => parseArgs(['--game', 'g', '--games-root', '/g', '--out-root', '/o', '--font-fallback', '   ']),
+    /--font-fallback 取值不能为空/,
+  );
+});
+
+test('parseArgs 可重复 --font-fallback 按顺序收集；CLI 构建写出回退 FAF1 与 scene 清单', (t) => {
+  const { tmp, gamesRoot, engineRoot, outRoot } = makeEnv(t);
+  const parsed = parseArgs([
+    '--game', 'g', '--games-root', '/g', '--out-root', '/o',
+    '--font', '/tmp/primary.ttf',
+    '--font-fallback', '/tmp/fb1.ttf',
+    '--font-fallback=/tmp/fb2.ttf',
+    '--font-fallback', '/tmp/fb3.ttf',
+  ]);
+  assert.deepEqual(parsed.fontFallbackPaths, ['/tmp/fb1.ttf', '/tmp/fb2.ttf', '/tmp/fb3.ttf']);
+  const none = parseArgs(['--game', 'g', '--games-root', '/g', '--out-root', '/o']);
+  assert.deepEqual(none.fontFallbackPaths, []);
+  // 无 --font 时 --font-fallback 仍被解析收集，构建阶段才 fail-closed。
+  const fallbackOnly = parseArgs(['--game', 'g', '--games-root', '/g', '--out-root', '/o', '--font-fallback', '/tmp/x.ttf']);
+  assert.equal(fallbackOnly.font, null);
+  assert.deepEqual(fallbackOnly.fontFallbackPaths, ['/tmp/x.ttf']);
+
+  const id = 'cli-font-stack';
+  makeFontStackGame(gamesRoot, id, 'A V \u23F8');
+  const primaryTtf = path.join(tmp, 'cli-primary.ttf');
+  const fallbackTtf = path.join(tmp, 'cli-fallback.ttf');
+  fs.writeFileSync(primaryTtf, makeMinimalTtf(Array.from({ length: 0x7f - 0x20 }, (_, i) => 0x20 + i)));
+  fs.writeFileSync(fallbackTtf, makeMinimalTtf([...Array.from({ length: 0x7f - 0x20 }, (_, i) => 0x20 + i), 0x23f8]));
+
+  const run = spawnSync(
+    process.execPath,
+    [BUILDER, '--game', id, '--games-root', gamesRoot, '--engine-root', engineRoot, '--out-root', outRoot, '--font', primaryTtf, '--font-fallback', fallbackTtf],
+    { encoding: 'utf8' },
+  );
+  assert.equal(run.status, 0, `CLI 字体栈构建应成功：${run.stderr}`);
+  const gameOut = path.join(outRoot, id);
+  assert.equal(fs.existsSync(path.join(gameOut, 'font-fallback-1.faf1')), true);
+  const scene = JSON.parse(readText(path.join(gameOut, 'scene.json')));
+  assert.equal(scene.prebake.fallbackFontAssets.length, 1);
+  assert.equal(scene.prebake.fallbackFontAssets[0].file, 'font-fallback-1.faf1');
+  assert.equal(scene.prebake.fontAsset.family, null);
+
+  // 单字体（无回退）CLI 构建同一站点仍 fail-closed 且不产出目录。
+  const singleRun = spawnSync(
+    process.execPath,
+    [BUILDER, '--game', id, '--games-root', gamesRoot, '--engine-root', engineRoot, '--out-root', path.join(tmp, 'single-out'), '--font', primaryTtf],
+    { encoding: 'utf8' },
+  );
+  assert.notEqual(singleRun.status, 0);
+  assert.match(singleRun.stderr, /缺少.*字形.*FontAsset 烘焙 fail-closed/);
+  assert.equal(fs.existsSync(path.join(tmp, 'single-out', id)), false);
+
+  // 单字体构建（100% 覆盖）不写 fallbackFontAssets 键，scene 保持向后兼容。
+  const plainId = 'plain-single-font';
+  makeFontStackGame(gamesRoot, plainId, 'A V 1 2 3');
+  const singleOk = buildGameAdapter({ gameId: plainId, gamesRoot, engineRoot, outRoot, fontPath: primaryTtf });
+  assert.equal('fallbackFontAssets' in singleOk.scene.prebake, false, '0 回退字体时 scene.prebake 不得出现 fallbackFontAssets 键');
+  const plainScene = JSON.parse(readText(path.join(outRoot, plainId, 'scene.json')));
+  assert.equal('fallbackFontAssets' in plainScene.prebake, false);
+  assert.equal(fs.existsSync(path.join(outRoot, plainId, 'font-fallback-1.faf1')), false);
+  const files = collectRelFiles(path.join(outRoot, plainId));
+  assert.equal(files.some((f) => f.startsWith('font-fallback-')), false, '0 回退字体不得产出任何 fallback FAF1');
+});
+
+test('字体栈：真实 Windows 系统字体组合（msyh + seguisym）覆盖多符号（存在则跑，缺失则跳过）', (t) => {
+  const msyh = 'C:/Windows/Fonts/msyh.ttc';
+  const seguisym = 'C:/Windows/Fonts/seguisym.ttf';
+  if (!fs.existsSync(msyh) || !fs.existsSync(seguisym)) {
+    t.skip('本机缺少 msyh.ttc / seguisym.ttf，跳过系统字体栈验证');
+    return;
+  }
+  const { gamesRoot, engineRoot, outRoot } = makeEnv(t);
+  const id = 'real-font-stack-game';
+  // msyh 缺 U+23FB/U+265B；seguisym 真实映射这两个码点（含 PUA U+E000 同宽字形场景）。
+  makeFontStackGame(gamesRoot, id, '开始游戏 \u23FB \u265B \u25C9 \u2694');
+  const requestedCodePoints = extractCharsetFromSite(path.join(gamesRoot, id, 'site'), { excludeControlChars: true }).codePoints;
+  for (const cp of [0x23fb, 0x265b, 0x25c9, 0x2694]) {
+    assert.equal(requestedCodePoints.includes(cp), true, `站点请求应含 U+${cp.toString(16).toUpperCase()}`);
+  }
+
+  // 单字体 msyh 缺符号 → fail-closed。
+  assert.throws(
+    () => buildGameAdapter({ gameId: id, gamesRoot, engineRoot, outRoot, fontPath: msyh }),
+    /字体 msyh\.ttc 缺少 \d+ 个站点所需字形的覆盖.*FontAsset 烘焙 fail-closed/,
+  );
+  const built = buildGameAdapter({
+    gameId: id,
+    gamesRoot,
+    engineRoot,
+    outRoot,
+    fontPath: msyh,
+    fontFallbackPaths: [seguisym],
+  });
+  assert.equal(built.ok, true);
+  const gameOut = path.join(outRoot, id);
+  const primaryDecoded = decodeFileFontAsset(path.join(gameOut, PREBAKE_FONT_ASSET_FILENAME));
+  const fallbackDecoded = decodeFileFontAsset(path.join(gameOut, 'font-fallback-1.faf1'));
+  const uncovered = requestedCodePoints.filter(
+    (cp) => !codePointInIntervals(primaryDecoded.coverageIntervals, cp)
+      && !codePointInIntervals(fallbackDecoded.coverageIntervals, cp),
+  );
+  assert.deepEqual(uncovered, [], 'msyh + seguisym 并集必须 100% 覆盖请求码点');
+  // 回退 FAF1 必须诚实包含 U+23FB（不被 PUA 同宽探针误杀）。
+  assert.equal(fallbackDecoded.codePoints.includes(0x23fb), true, 'seguisym 回退 FAF1 应含真实映射的 U+23FB');
+  assert.equal(fallbackDecoded.codePoints.includes(0x265b), true, 'seguisym 回退 FAF1 应含真实映射的 U+265B');
+  for (const cp of fallbackDecoded.codePoints) {
+    assert.equal(codePointInIntervals(fallbackDecoded.coverageIntervals, cp), true, `回退字体 U+${cp.toString(16)} 必须在自身覆盖区间内`);
+  }
 });
