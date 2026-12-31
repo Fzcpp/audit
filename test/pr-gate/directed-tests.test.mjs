@@ -125,7 +125,7 @@ test('crate 逐项映射（M150）：style/render/font-metrics 分别落到各�
   const style = resolveDirectedTests({ changedFiles: ['crates/audit-style-kernel/src/lib.rs'] });
   assert.deepEqual(style.mapped, ['air-style-kernel']);
   assert.equal(style.fallback, false);
-  assert.ok(style.testFiles.some((f) => f.endsWith(join('test', 'air-style-kernel', 'parity.test.mjs'))));
+  assert.ok(style.testFiles.some((f) => f.endsWith(join('test', 'air-style-kernel', 'rev1.test.mjs'))));
   const render = resolveDirectedTests({ changedFiles: ['crates/audit-render-plan-kernel/src/lib.rs'] });
   assert.deepEqual(render.mapped, ['air-render-plan-kernel']);
   assert.equal(render.fallback, false);
@@ -200,8 +200,8 @@ test('新增 crate 映射（M217）：svg/hit/anim/ust1/arena/render-plan/style/
     ['audit-hit-kernel', ['air-hit-kernel'], join('test', 'air-hit-kernel', 'hit-kernel-abi.test.mjs')],
     ['audit-anim-kernel', ['air-anim-kernel'], join('test', 'air-anim-kernel', 'parity.test.mjs')],
     ['audit-ust1', ['air-ust1'], join('test', 'air-ust1', 'ust1-rust-js-parity.test.mjs')],
-    ['audit-render-plan-kernel', ['air-render-plan-kernel'], join('test', 'air-render-plan-kernel', 'parity.test.mjs')],
-    ['audit-style-kernel', ['air-style-kernel'], join('test', 'air-style-kernel', 'parity.test.mjs')],
+    ['audit-render-plan-kernel', ['air-render-plan-kernel'], join('test', 'air-render-plan-kernel', 'abi.test.mjs')],
+    ['audit-style-kernel', ['air-style-kernel'], join('test', 'air-style-kernel', 'rev1.test.mjs')],
     ['audit-font-metrics', ['air-font'], join('test', 'air-font', 'm855-font-metrics.test.mjs')],
     [
       'audit-arena',
@@ -391,7 +391,6 @@ test('跨模块映射（M282）：render-plan-core 覆盖 air-runtime render-pla
   assert.deepEqual(core.unmapped, []);
   assert.deepEqual(core.pathMapped, ['src/air-runtime/render-plan-core.mjs']);
   for (const expected of [
-    join('test', 'air-runtime', 'render-plan-core-pseudo.test.mjs'),
     join('test', 'air-runtime', 'render-plan-core-runtime.test.mjs'),
     join('test', 'air-assembly', 'm266-render-plan-mode.test.mjs'),
   ]) {
@@ -404,14 +403,14 @@ test('跨模块映射（M282）：render-plan-core 覆盖 air-runtime render-pla
   assert.equal(adapter.fallback, false);
   assert.deepEqual(adapter.unmapped, []);
   assert.ok(adapter.testFiles.some((f) => f.endsWith(join('test', 'air-anim-kernel', 'adapter.test.mjs'))));
-  assert.ok(adapter.testFiles.some((f) => f.endsWith(join('test', 'air-runtime', 'anim-kernel-production.test.mjs'))));
+  assert.ok(adapter.testFiles.some((f) => f.endsWith(join('test', 'air-runtime', 'anim-kernel-adapter-anim-v2.test.mjs'))));
   assert.ok(adapter.testFiles.every((f) => existsSync(f)));
 });
 
 test('跨模块映射（M282）：统一核心命名空间适配器（hit/svg/style-core）追加各自 *-kernel 测试目录的适配器/输入 staging 测试【代码实证】', () => {
   const cases = [
     ['src/air-input/hit-core-adapter.mjs', 'air-input', join('test', 'air-hit-kernel', 'production-adapter-parity.test.mjs')],
-    ['src/air-svg/svg-core-adapter.mjs', 'air-svg', join('test', 'air-svg-kernel', 'adapter.test.mjs')],
+    ['src/air-svg/svg-core-adapter.mjs', 'air-svg', join('test', 'air-svg-kernel', 'parity.test.mjs')],
     ['src/air-style/style-core-adapter.mjs', 'air-style', join('test', 'air-style-kernel', 'input-staging.test.mjs')],
   ];
   for (const [file, dir, expected] of cases) {

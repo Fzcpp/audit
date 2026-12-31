@@ -107,7 +107,7 @@ export const PATH_TEST_MAP = Object.freeze({
     'air-hit-kernel/production-adapter-parity.test.mjs',
   ]),
   'src/air-svg/svg-core-adapter.mjs': Object.freeze([
-    'air-svg-kernel/adapter.test.mjs',
+    'air-svg-kernel/parity.test.mjs',
   ]),
   'src/air-style/style-core-adapter.mjs': Object.freeze([
     'air-style-kernel/input-staging.test.mjs',
