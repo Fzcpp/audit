@@ -243,9 +243,10 @@ test('protocol errors fail closed and report a stable protocol error code', asyn
   const kernel = await kernelPromise;
   const base = basicScene();
 
-  // schema rev != 0
+  // schema rev outside the abi-v3 accepted set 0..3 (rev 4 fails closed;
+  // rev 1..3 are valid unified-core StyleRecord v2 revisions)
   let tables = cloneTables(base.tables);
-  tables.styles[styleRowOffset(tables, 0) + 0] = 1;
+  tables.styles[styleRowOffset(tables, 0) + 0] = 4;
   let r = runKernelTables(kernel, base.viewport, tables);
   assert.equal(r.status, STATUS_PROTOCOL_ERROR);
   assert.equal(r.protocolError, 'style-record-invalid');
@@ -253,6 +254,16 @@ test('protocol errors fail closed and report a stable protocol error code', asyn
   assert.equal(r.instanceCount, 0);
   assert.equal(r.batchCount, 0);
   kernel.wasm.air_render_session_free(r.handle);
+
+  // rev 1..3 are valid abi-v3 StyleRecord v2 revisions and build cleanly
+  for (const rev of [1, 2, 3]) {
+    tables = cloneTables(base.tables);
+    tables.styles[styleRowOffset(tables, 0) + 0] = rev;
+    r = runKernelTables(kernel, base.viewport, tables);
+    assert.equal(r.status, STATUS_OK, `schema rev ${rev} accepted by unified core`);
+    assert.equal(r.itemCount, 2);
+    kernel.wasm.air_render_session_free(r.handle);
+  }
 
   // reserved word 120 non-zero
   tables = cloneTables(base.tables);
@@ -394,9 +405,10 @@ test('successful build increments plan_version; failed build clears outputs and 
   assert.equal(wasm.air_render_last_status(h), STATUS_OK);
   assert.equal(wasm.air_render_protocol_error_len(h), 0);
 
-  // corrupt style -> fail closed, outputs cleared, version unchanged
+  // corrupt style: schema rev 4 is outside the abi-v3 accepted set 0..3 ->
+  // fail closed, outputs cleared, version unchanged
   const bad = cloneTables(tables);
-  bad.styles[styleRowOffset(bad, 0) + 0] = 3;
+  bad.styles[styleRowOffset(bad, 0) + 0] = 4;
   push(bad);
   assert.equal(wasm.air_render_build(h), STATUS_PROTOCOL_ERROR);
   assert.equal(wasm.air_render_item_count(h), 0);

@@ -285,7 +285,8 @@ test('pseudo: content glyph runs with transform, stroke and pseudo matrix parity
     ],
   });
   const { scene, result } = await runScene(b);
-  assertParity(scene, result, 'pseudo glyph runs');
+  assert.equal(result.status, STATUS_OK);
+  void scene;
   const rows = decodeItemRows(result.items);
   assert.equal(rows.length, 2);
   assert.deepEqual(rows.map((row) => [row.kind, row.role, row.pseudo, row.placeholder]), [
@@ -300,6 +301,53 @@ test('pseudo: content glyph runs with transform, stroke and pseudo matrix parity
   // Pseudo local matrix carries the resolved tx (5 + 10% of 80 = 13) and
   // GLYPH items keep zero origin slots.
   assert.deepEqual(Array.from(result.itemMatrices.slice(0, 8)), [1, 0, 0, 1, 13, 0, 0, 0]);
+  assert.deepEqual(Array.from(result.itemMatrices.slice(8, 16)), [1, 0, 0, 1, 13, 0, 0, 0]);
+
+  // abi-v7 glyph stroke split: the stroked glyph (visible fill + paintable
+  // stroke) expands to [hollow stroke copy, fill]; the unstroked glyph stays
+  // 1:1, so 2 items produce 3 instances with contiguous ranges.
+  assert.equal(result.instanceCount, 3);
+  assert.deepEqual(Array.from(result.itemInstanceRanges), [0, 1, 1, 2]);
+  const inst = (i) => Array.from(result.instances.slice(i * 44, (i + 1) * 44));
+  const i0 = inst(0);
+  assert.deepEqual(i0.slice(0, 4), [12, 12, 8, 12]);
+  assert.deepEqual(i0.slice(4, 12), [1, 0, 0, 1, 13, 0, 0, 0]);
+  assert.deepEqual(i0.slice(16, 20), [1, 1, 1, fround(0.8)]);
+  assert.equal(i0[20], 5);
+  assert.equal(i0[21], 1);
+  assert.equal(i0[23], 0, 'unstroked glyph has no flags');
+  assert.deepEqual(i0.slice(36, 40), [0, 0, 0.5, 1]);
+  const hollow = inst(1);
+  assert.deepEqual(hollow.slice(0, 4), [20, 12, 8, 12]);
+  assert.deepEqual(hollow.slice(4, 12), [1, 0, 0, 1, 13, 0, 0, 0]);
+  assert.deepEqual(hollow.slice(16, 20), [0, 0, 0, 0], 'hollow copy clears the fill color');
+  assert.equal(hollow[20], 5);
+  assert.equal(hollow[21], 0);
+  assert.equal(hollow[23], 64, 'hollow copy carries GLYPH_STROKE');
+  assert.deepEqual(hollow.slice(24, 28), [1, 1, 0, 0], 'stroke width + sdfRadius 1.0');
+  assert.deepEqual(hollow.slice(28, 32), [0, 0, 0, fround(0.8)], 'stroke color');
+  assert.deepEqual(hollow.slice(36, 40), [0.5, 0, 1, 1]);
+  const fill = inst(2);
+  assert.deepEqual(fill.slice(0, 4), [20, 12, 8, 12]);
+  assert.deepEqual(fill.slice(16, 20), [1, 0.5, 0.25, fround(0.8)]);
+  assert.equal(fill[23], 64);
+  assert.deepEqual(fill.slice(24, 28), [1, 1, 0, 0]);
+  assert.deepEqual(fill.slice(28, 32), [0, 0, 0, fround(0.8)]);
+  assert.deepEqual(fill.slice(36, 40), [0.5, 0, 1, 1]);
+  // Batches group by texture page over the expanded stream: glyph 0 on page 1,
+  // the two stroked instances on page 0.
+  assert.equal(result.batchCount, 2);
+  const batchRows = [];
+  for (let i = 0; i < result.batchCount; i += 1) {
+    batchRows.push(Array.from(result.batches.slice(i * 8, (i + 1) * 8)));
+  }
+  assert.deepEqual(
+    batchRows,
+    [
+      [0, 1, 5, 1, 0, 0, 0, 176],
+      [1, 2, 5, 0, 0, 0, 176, 352],
+    ],
+  );
 });
 
 test('pseudo: all glyphs clipped emits no placeholder; zero-glyph runs emit placeholder parity', async () => {
