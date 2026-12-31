@@ -508,6 +508,10 @@ test('M499 adapter keeps every existing named export', () => {
     assert.equal(typeof styleCoreAdapterModule[name], type, `named export ${name} must stay a ${type}`);
   }
   assert.equal(styleCoreAdapterModule.default, createStyleCoreAdapter);
+  assert.equal(styleCoreAdapterModule.STYLE_CORE_DEFAULT_RESOLVER, 'kernel');
   assert.equal(resolveStyleCoreAdapter(undefined), null);
-  assert.equal(getStyleCoreAdapterReport(undefined).mode, 'js-resolver');
+  const unboundReport = getStyleCoreAdapterReport(undefined);
+  assert.equal(unboundReport.mode, 'kernel');
+  assert.equal(unboundReport.defaultResolver, 'kernel');
+  assert.equal(unboundReport.available, false);
 });

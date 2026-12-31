@@ -3,8 +3,9 @@
  * injected unified core `{ exports, memory }` pair (or a standalone style
  * exports injection).
  *
- * The adapter consumes the 15 style namespace exports of the unified
- * persistent core (or `crates/audit-style-kernel` standalone wasm when no
+ * The adapter consumes the 15 required style namespace session/record exports
+ * of the unified persistent core (`CORE_STYLE_EXPORTS_V5` superset in
+ * `src/air-kernel-core/core-loader.mjs`, or standalone style wasm when no
  * unified-core probes are present) plus one shared linear memory:
  *
  *   air_style_abi_version / session_new / session_free / input_ensure /
@@ -40,8 +41,8 @@
  * Fail-closed validation:
  *   - injection sources normalize to one exports table and one shared memory;
  *     differing bindings or memories throw typed errors;
- *   - all 15 `air_style_*` functions must be callable and
- *     `air_style_abi_version()` must be 1;
+ *   - all 15 required `air_style_*` functions must be callable and
+ *     `air_style_abi_version()` must be `STYLE_KERNEL_ABI_VERSION` (1);
  *   - memory must be a WebAssembly.Memory-like object with a live ArrayBuffer;
  *     every pointer/length pair is bounds- and alignment-checked, and the
  *     memory buffer is re-read after every call that may grow it;
@@ -55,12 +56,15 @@
  *   - ABI statuses map to typed errors: APR1 1..9, AST1 100+, 10 bad handle,
  *     11 out-of-bounds, 20 rules not set, 21 tree not set.
  *
- * Fallback / report interface: `resolveStyleCoreAdapter(options)` returns
- * `null` when no core source is injected, so hosts keep the default pure-JS
- * `StyleResolver` path (`resolver.mjs` is untouched by this module).
+ * Binding / report interface: `STYLE_CORE_DEFAULT_RESOLVER` is `'kernel'`.
+ * `resolveStyleCoreAdapter(options)` returns `null` when no core source is
+ * injected (unbound signal only, never a JS-resolver fallback); invalid
+ * option types or invalid sources throw typed fail-closed errors.
  * `getStyleCoreAdapterReport(options)` returns a frozen report describing
- * either the validated adapter or the `js-resolver` fallback, and
- * `adapter.report()` reports the active adapter state.
+ * either the validated adapter (`mode: 'unified-core'` or `'standalone'`) or
+ * the unbound report (`mode: 'kernel'`, `available: false`,
+ * `reason: 'no-core-source'`), and `adapter.report()` reports the active
+ * adapter state.
  *
  * Pure JS + WebAssembly only: no Node built-ins, no host globals, no
  * dynamic code generation, LF endings.
@@ -81,10 +85,11 @@ import {
 
 export const STYLE_CORE_ADAPTER_NAME = 'style-core-adapter';
 export const STYLE_CORE_NAMESPACE = 'style';
-export const STYLE_CORE_DEFAULT_RESOLVER = 'js';
+/** Kernel is the default style resolver; there is no JS resolver fallback. */
+export const STYLE_CORE_DEFAULT_RESOLVER = 'kernel';
 /** `air_core_abi_version()` accepted value (S5-7b: unified core ABI v5 only). */
 export const STYLE_CORE_ABI_VERSION = 5;
-/** Core ABI version v4 (M376; legacy, rejected by this adapter since S5-7b). */
+/** Historical core ABI v4 constant (M376); ABI 4 cores are rejected (`CORE_ABI_VERSION_MISMATCH`). */
 export const STYLE_CORE_ABI_VERSION_V4 = 4;
 /** Core ABI version v5 (M444): adds bits 22/23; M456 adds bits 24/25; M518 adds bits 26..30, caps 0x7ffffffe. */
 export const STYLE_CORE_ABI_VERSION_V5 = 5;
@@ -103,7 +108,7 @@ export const STYLE_CORE_SIDE_TABLE_KINDS = SIDE_TABLE_KIND;
 // `air_style_styles_ptr`; the row instance's 0-based position in that table is
 // the exact `nodeIndex` the style kernel's clip reference-box map keys on
 // (`air_style_clip_refbox_map_ptr` / `_len`, `[nodeIndex, code, ...]` pairs;
-// node 0 = document root). The index rides a WeakMap keyed by the exact
+// node 0 = root node). The index rides a WeakMap keyed by the exact
 // Uint32Array instance so it never appears in the row words and is GC'd with
 // the row; rows decoded from other sources (JS emitter, binary UST1) carry no
 // entry and read as `undefined`.
@@ -182,7 +187,7 @@ const TREE_ERROR = Object.freeze({
   BAD_FLAG: 7,
 });
 
-/** The 15 `air_style_*` function exports (core-loader `CORE_STYLE_EXPORTS` order). */
+/** The 15 required `air_style_*` session/record exports (subset of core-loader `CORE_STYLE_EXPORTS_V5`). */
 export const STYLE_CORE_FUNCTION_EXPORTS = Object.freeze([
   'air_style_abi_version',
   'air_style_errors_ptr',
@@ -1929,7 +1934,7 @@ function makeFallbackReport() {
     fallback: true,
     reason: 'no-core-source',
     defaultResolver: STYLE_CORE_DEFAULT_RESOLVER,
-    mode: 'js-resolver',
+    mode: STYLE_CORE_DEFAULT_RESOLVER,
     source: null,
     abiVersion: STYLE_KERNEL_ABI_VERSION,
     coreAbiVersion: null,
@@ -1957,9 +1962,9 @@ export function isStyleCoreAdapter(value) {
 
 /**
  * Resolve an optional style core adapter from injected options. Returns
- * `null` when no core source is supplied, leaving the default pure-JS
- * `StyleResolver` path in place. Any supplied source is validated fail-closed
- * before an adapter is returned.
+ * `null` as the unbound signal when no core source is supplied (the default
+ * resolver is `'kernel'`; this adapter never selects a JS resolver fallback).
+ * Any supplied source is validated fail-closed before an adapter is returned.
  */
 export function resolveStyleCoreAdapter(options) {
   if (options === undefined || options === null) return null;
@@ -2023,9 +2028,9 @@ export function createStyleCoreAdapter(options) {
 }
 
 /**
- * Report interface for hosts deciding between the style core adapter and the
- * default JS resolver. Returns the fallback report (`mode: 'js-resolver'`)
- * when no core source is supplied, otherwise the validated adapter report.
+ * Report interface for the style core adapter. Returns the unbound report
+ * (`mode: 'kernel'`, `defaultResolver: 'kernel'`, `available: false`) when no
+ * core source is supplied, otherwise the validated adapter report.
  * Invalid core sources still throw fail-closed typed errors.
  */
 export function getStyleCoreAdapterReport(options) {
