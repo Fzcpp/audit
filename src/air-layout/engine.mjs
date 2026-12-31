@@ -5,7 +5,6 @@
  */
 
 import { createRustLayout, RUST_LAYOUT_SOURCE } from './rust-layout.mjs';
-import { AUX_NONE, STYLE_U32, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
 import {
   STYLE_V2_REV2_BLEND_MAX,
   STYLE_V2_REV2_FLAG,
@@ -35,7 +34,7 @@ export function createWasmLayoutAdapter(options = {}) {
  *   - `layoutSticky(rootNode, options)` → 仅返回本次布局的 `sticky` Map（等价于 `layoutTree(...).sticky`，M845）
  *   - `getLayoutBox(node)` / `layoutOf(node)` → 最近一次成功布局的盒（未布局返回 `null`）；`layoutBoxes()` → 新鲜 `Map<node, LayoutBox>` 快照（key 集合与最近一次 `result.nodes` 完全一致）。查找顺序：先按对象身份直接命中 `result.nodes`（两个活对象共享同一 `nodeId` 也绝不混淆）；若实参是节点形态对象（带 `nodeType`/`tag`/`children`/`record`/`style` 等）但未在 `result.nodes` 中，返回 `null`（已脱离当前树或从未参与本趟布局的节点绝不顶替同 `nodeId` 的其他节点）；纯 `nodeId` 标识（整数实参或裸 `{ nodeId }` 对象）在当前 pass 内 `nodeId` 唯一时解析到对应节点（`nodeId` 重复时返回 `null`）。别名对象与历史节点不会混入 `layoutBoxes()` 的 key。
  *   - `invalidateCache()`：清缓存并回退到「未布局」状态（`getLayoutBox` 返回 `null`、`layoutBoxes()` 为空 Map），下次 `layoutTree` 必定重跑。
- *   - 结果缓存（M1044）：同根、同 viewport 尺寸、同 `rootFontSize`/`textOverflow` 默认值、相同节点拓扑且全部输入快照未变时，`layoutTree` 直接返回缓存结果（同一 `result`/`nodes`/`box` 引用稳定，`layoutPasses` 不增长，`cacheHits` 计数）。快照覆盖全部 80 字 StyleRecord（`ArrayBuffer`/`{buffer}`/TypedArray/`{buffer,f32,u32}` 统一视图读取）、文本（`text`/`textContent`/`data`/`nodeValue`）、布局引擎读取的 style 字符串/简写/数组字段（含 `marginLeft` 等 camelCase 与数组简写）、`pseudoMarginAuto` 等旁路字段、SVG viewBox/尺寸与表格 span 属性、`TRANSFORM_REF` 引用的侧表条目值快照。各 hook 在 miss 布局时按 `rust` 引擎**实际发起的调用**录制参数与返回值：effective hook 函数引用不变时不重放（同函数闭包内部状态变化请传 `dirtyNodes`）；函数引用变化（如 assembly/runtime 每趟新建的包装闭包）时只重放已录制调用，返回值一致才命中（因此不会多调用原本不会触发的 hook，也不改变伪元素启用门等契约）。非空 `dirtyNodes`（数组/Set/Map 等）或 `invalidateCache()` 强制重跑。注意：`measureTextRun` 内部闭包状态变化无法被缓存感知——宿主应传 `dirtyNodes` 强制失效。
+ *   - 结果缓存（M1044，S6-5d v2-only）：同根、同 viewport 尺寸、同 `rootFontSize`/`textOverflow` 默认值、相同节点拓扑且全部输入快照未变时，`layoutTree` 直接返回缓存结果（同一 `result`/`nodes`/`box` 引用稳定，`layoutPasses` 不增长，`cacheHits` 计数）。快照覆盖全部 128 字 StyleRecord v2 行（`getStyleRecordV2` hook / 节点 `styleRecordV2` 戳记，`ArrayBuffer`/`{buffer}`/TypedArray/`{buffer,f32,u32}` 统一视图读取；80 字 v1 记录不参与布局输入，也不被转换）、文本（`text`/`textContent`/`data`/`nodeValue`）、布局引擎读取的 style 字符串/简写/数组字段（含 `marginLeft` 等 camelCase 与数组简写）、`pseudoMarginAuto` 等旁路字段、SVG viewBox/尺寸与表格 span 属性、v2 ref 字（108..119）引用的类型化侧表条目值快照（`getStyleRecordV2SideTables` / `sideTablesV2`）。各 hook 在 miss 布局时按 `rust` 引擎**实际发起的调用**录制参数与返回值：effective hook 函数引用不变时不重放（同函数闭包内部状态变化请传 `dirtyNodes`）；函数引用变化（如 assembly/runtime 每趟新建的包装闭包）时只重放已录制调用，返回值一致才命中（因此不会多调用原本不会触发的 hook，也不改变伪元素启用门等契约）。非空 `dirtyNodes`（数组/Set/Map 等）或 `invalidateCache()` 强制重跑。注意：`measureTextRun` 内部闭包状态变化无法被缓存感知——宿主应传 `dirtyNodes` 强制失效。
  *   - `getStats()` → `{ nodeCount, measuredTextNodes, layoutPasses, cacheHits, cacheMisses, dirtyForced }`（`layoutPasses` 为底层 Rust 引擎真实布局趟数，缓存命中不增长）
  *   - `resetStats()`（清零统计计数，不清布局缓存；`invalidateCache()` 才清缓存）
  *   - `getCapabilities()` → 转发 `rust-layout` 的 `{ engine, source, wasm }` 能力报告
@@ -116,8 +115,6 @@ export function createLayoutEngine(options = {}) {
     WebAssemblyModule: opts.WebAssemblyModule,
     webAssemblyModule: opts.webAssemblyModule,
     viewport: opts.viewport,
-    sideTables: opts.sideTables,
-    getSideTables: opts.getSideTables,
   });
   // -- M1044: result cache + per-result box lookup --------------------------
   let cache = null;
@@ -187,39 +184,6 @@ export function createLayoutEngine(options = {}) {
     if (bufIsAB && (!value.u32 || !value.f32)) return true;
     return !!value.f32 && !!value.u32 && ArrayBuffer.isView(value.f32) && ArrayBuffer.isView(value.u32);
   }
-  // Raw 80-word snapshot via style-contract views (resolveViews parity for
-  // ArrayBuffer / TypedArray / {buffer} / {buffer,f32,u32}). Raw u32 words
-  // preserve every float bit pattern (NaN payloads, -0) and require no string
-  // building. Reads all 80 words once per record into a flat per-tree array.
-  function fillRecordWords(out, offset, record) {
-    if (record == null || typeof record !== 'object') {
-      for (let i = 0; i < 80; i++) out[offset + i] = 0xffffffff;
-      return false;
-    }
-    try {
-      let u32 = null;
-      if (record instanceof ArrayBuffer || Object.prototype.toString.call(record) === '[object ArrayBuffer]') {
-        if (record.byteLength >= 320) u32 = new Uint32Array(record, 0, 80);
-      } else if (ArrayBuffer.isView(record)) {
-        if (record.byteLength >= 320) u32 = new Uint32Array(record.buffer, record.byteOffset, 80);
-      } else if (record.buffer instanceof ArrayBuffer && (!record.u32 || !record.f32)) {
-        if (record.buffer.byteLength >= 320) u32 = new Uint32Array(record.buffer, 0, 80);
-      } else if (record.u32 && typeof record.u32.length === 'number' && record.u32.length >= 80) {
-        u32 = record.u32;
-      }
-      if (u32) {
-        for (let i = 0; i < 80; i++) out[offset + i] = u32[i] >>> 0;
-        return true;
-      }
-    } catch (_e) { /* fall through to style-contract readers */ }
-    try {
-      for (let i = 0; i < 80; i++) out[offset + i] = readStyleU32(record, i) >>> 0;
-      return true;
-    } catch (_e) {
-      for (let i = 0; i < 80; i++) out[offset + i] = 0xffffffff;
-      return false;
-    }
-  }
   function scalarValue(v, depth) {
     if (v == null) return v === null ? null : undefined;
     const t = typeof v;
@@ -257,16 +221,10 @@ export function createLayoutEngine(options = {}) {
   }
   function recordBitsText(record) {
     const v2 = rawV2Words(record);
-    if (v2) {
-      let s = '';
-      for (let i = 0; i < V2_WORDS; i++) s += (v2[i] >>> 0).toString(36) + '.';
-      return s;
-    }
-    try {
-      let s = '';
-      for (let i = 0; i < 80; i++) s += readStyleU32(record, i).toString(36) + '.';
-      return s;
-    } catch (_e) { return 'rec-err'; }
+    if (!v2) return 'rec-v1-unsupported';
+    let s = '';
+    for (let i = 0; i < V2_WORDS; i++) s += (v2[i] >>> 0).toString(36) + '.';
+    return s;
   }
   function styleFieldsPartsText(source) {
     const parts = [];
@@ -613,24 +571,18 @@ export function createLayoutEngine(options = {}) {
     const v = effectiveHook(co, 'getStyleRecordV2');
     return v;
   }
-  function v2RecordFor(node, getter, v1WordsRow, v1Ok, v1Record) {
-    // Mirror rust-layout resolveStyleFor precedence exactly:
-    // 1) the v1-channel record itself wins when it carries >=128 valid
-    //    v2 words (readV2Words acceptance: rev 0 with words 120..127 zero,
-    //    or a strictly valid rev 1 record) — hooked/stamped v2 are never
-    //    consulted in that case;
-    // 2) else hooked v2 wins; 3) else stamped v2 wins only when the
-    //    stamped source (node.styleRecord) is absent/equal to the hooked
-    //    v1 record or its v1 words equal the v1 record's; 4) else the
-    //    v1 words convert. View {buffer}/ArrayBuffer records compare by
-    //    identity here (same object => same words); a fresh-but-equal
-    //    view object on the next pass would fall through to v1
-    //    conversion — still a miss-safe fingerprint because the v1 row
-    //    is fingerprinted separately.
-    const carriesRecord = v1Record == null ? defaultRecordOf(node) : v1Record;
-    if (carriesRecord != null && typeof carriesRecord === 'object') {
+  function v2RecordFor(node, getter, carriedRecord) {
+    // Mirror rust-layout resolveStyleFor precedence (S6-5d v2-only):
+    // 1) the carried record (getStyleRecord / node field) wins when it is a
+    //    valid 128-word StyleRecord v2 row;
+    // 2) else the hooked `getStyleRecordV2` row wins;
+    // 3) else the stamped `node.styleRecordV2` row is accepted only when the
+    //    node has no separate `styleRecord` source (or it is the carried
+    //    record itself). A v1 80-word record is never converted.
+    const carried = carriedRecord == null ? defaultRecordOf(node) : carriedRecord;
+    if (carried != null && typeof carried === 'object') {
       const probe = new Uint32Array(V2_WORDS);
-      if (fillV2Words(probe, 0, carriesRecord)) return [carriesRecord, null];
+      if (fillV2Words(probe, 0, carried)) return [carried, null];
     }
     let hooked = null;
     if (getter) {
@@ -639,20 +591,8 @@ export function createLayoutEngine(options = {}) {
     if (hooked) return [hooked, null];
     const stamped = safeGet(node, 'styleRecordV2');
     if (!stamped) return [null, null];
-    // Swallow-check: stamped accepted only in the no-v1 / matching-v1 cases.
-    if (!v1Ok) return [null, stamped];
     const stampedSource = safeGet(node, 'styleRecord');
-    if (!stampedSource) return [null, stamped];
-    const a = new Uint32Array(80);
-    const b = new Uint32Array(80);
-    const aOk = fillRecordWords(a, 0, stampedSource);
-    const bOk = fillRecordWords(b, 0, v1WordsRow);
-    void bOk;
-    if (aOk) {
-      let equal = true;
-      for (let i = 0; i < 80; i++) if (a[i] !== v1WordsRow[i]) { equal = false; break; }
-      if (equal) return [null, stamped];
-    }
+    if (!stampedSource || stampedSource === carried) return [null, stamped];
     return [null, null];
   }
   function sideTablesV2Of(callOptions) {
@@ -665,13 +605,6 @@ export function createLayoutEngine(options = {}) {
       try { return opts.getStyleRecordV2SideTables() || null; } catch (_e) { return null; }
     }
     return safeGet(opts, 'sideTablesV2') || null;
-  }
-  function sideTablesFnOf(callOptions) {
-    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
-    if (typeof safeGet(co, 'getSideTables') === 'function') return safeGet(co, 'getSideTables');
-    if (safeGet(co, 'sideTables') !== undefined) return safeGet(co, 'sideTables');
-    if (typeof safeGet(opts, 'getSideTables') === 'function') return safeGet(opts, 'getSideTables');
-    return safeGet(opts, 'sideTables');
   }
   function typedRowIsArrayForm(table) {
     return Array.isArray(table);
@@ -711,48 +644,6 @@ export function createLayoutEngine(options = {}) {
     return out;
   }
 
-  function transformTableOf(callOptions) {
-    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
-    let raw;
-    if (typeof safeGet(co, 'getSideTables') === 'function') {
-      try { raw = co.getSideTables(); } catch (_e) { raw = null; }
-    } else if (safeGet(co, 'sideTables') !== undefined) {
-      raw = safeGet(co, 'sideTables');
-    } else if (typeof safeGet(opts, 'getSideTables') === 'function') {
-      try { raw = opts.getSideTables(); } catch (_e) { raw = null; }
-    } else {
-      raw = safeGet(opts, 'sideTables');
-    }
-    try {
-      let tables = typeof raw === 'function' ? raw() : raw;
-      if (tables && typeof tables === 'object') {
-        const t = tables.transforms !== undefined ? tables.transforms : tables.transform;
-        return t && typeof t === 'object' ? t : null;
-      }
-    } catch (_e) { return null; }
-    return null;
-  }
-  function transformEntryDesc(table, ref) {
-    if (!table || typeof table !== 'object') return 'none';
-    let entry;
-    try {
-      if (Array.isArray(table) || ArrayBuffer.isView(table)) entry = table[ref];
-      else if (typeof table.get === 'function') entry = table.get(ref);
-      else if (Object.prototype.hasOwnProperty.call(table, ref)) entry = table[ref];
-      else return 'missing';
-    } catch (_e) { return 'err'; }
-    if (!entry || typeof entry !== 'object') return 'none';
-    const m = safeGet(entry, 'matrix') !== undefined ? safeGet(entry, 'matrix') : entry;
-    let matrixKey = '';
-    if (Array.isArray(m) || ArrayBuffer.isView(m)) {
-      for (let i = 0; i < 6; i++) matrixKey += String(Number(m[i])) + ',';
-    } else {
-      matrixKey = scalarText(m, 2);
-    }
-    const pair = (v) => (v && typeof v === 'object' ? String(Number(v[0])) + ',' + String(Number(v[1])) : '');
-    return matrixKey + '|' + pair(safeGet(entry, 'pctW')) + '|' + pair(safeGet(entry, 'pctH'));
-  }
-
   function captureSnapshot(rootNode, callOptions) {
     const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
     const getter = styleGetterOf(co);
@@ -767,15 +658,11 @@ export function createLayoutEngine(options = {}) {
 
     // Capture live values into immutable snapshots (numbers/strings/arrays)
     // so later in-place mutations never mutate the cached snapshot itself.
-    const words = new Uint32Array(n * 80);
-    const recOk = new Array(n);
     const texts = new Array(n);
     const fields = new Array(n);
     const childShapes = new Array(n);
-    const transformRefs = [];
-    const seenRef = new Set();
-    // StyleRecord v2 fingerprints: [hooked, stamped] per node, 128 words
-    // each; plus the set of referenced typed side-table rows (kind, ref).
+    // StyleRecord v2 fingerprints: [carried/hooked, stamped] per node, 128
+    // words each; plus the set of referenced typed side-table rows (kind, ref).
     const v2Words = new Uint32Array(n * 2 * V2_WORDS);
     const v2Ok = new Array(n * 2);
     const refSeen = new Set();
@@ -783,22 +670,11 @@ export function createLayoutEngine(options = {}) {
     for (let i = 0; i < n; i++) {
       const node = nodes[i];
       const rec = recordFor(node, getter);
-      recOk[i] = fillRecordWords(words, i * 80, rec);
       texts[i] = isTextLike(node) ? nodeTextOf(node) : '';
       fields[i] = styleFieldsOfNode(node, rec);
       const kids = childListOf(node);
       childShapes[i] = kids ? kids.length : -1;
-      // v1 TRANSFORM_REF scan only applies to 80-word records; on a 128-word
-      // v2 row word 76 is FONT_SIZE_VALUE (v2 transform refs ride word 110 and
-      // are covered by typedRefs below).
-      if (recOk[i] && !rawV2Words(rec)) {
-        const ref = words[i * 80 + STYLE_U32.TRANSFORM_REF];
-        if (ref !== AUX_NONE && !seenRef.has(ref)) {
-          seenRef.add(ref);
-          transformRefs.push(ref);
-        }
-      }
-      const pair = v2RecordFor(node, v2Getter, words.subarray(i * 80, i * 80 + 80), recOk[i], rec);
+      const pair = v2RecordFor(node, v2Getter, rec);
       for (let s = 0; s < 2; s++) {
         const slot = i * 2 + s;
         v2Ok[slot] = fillV2Words(v2Words, slot * V2_WORDS, pair[s]);
@@ -813,16 +689,9 @@ export function createLayoutEngine(options = {}) {
         }
       }
     }
-    transformRefs.sort((a, b) => a - b);
-    const table = transformTableOf(co);
-    const transformVals = new Array(transformRefs.length);
-    for (let i = 0; i < transformRefs.length; i++) {
-      transformVals[i] = transformEntryDesc(table, transformRefs[i]);
-    }
     typedRefs.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
     const sideTablesV2 = sideTablesV2Of(co);
     const typedVals = typedSideEntries(sideTablesV2, typedRefs);
-    const sideTablesFn = sideTablesFnOf(co);
 
     // Hook identities + pseudoEnabled gate (hook outputs are captured by
     // recording during a real pass and replayed lazily on identity change).
@@ -831,7 +700,7 @@ export function createLayoutEngine(options = {}) {
     const pseudoEnabled = typeof hookFns[HOOK_NAMES.indexOf('getPseudoStyle')] === 'function'
       || typeof hookFns[HOOK_NAMES.indexOf('getPseudoBox')] === 'function';
 
-    return { rootNode, vp, meas, rfs, tod, pseudoEnabled, nodes, words, recOk, texts, fields, childShapes, hookFnIds, transformRefs, transformVals, v2Words, v2Ok, typedRefs, typedVals, sideTablesV2Fn: effectiveHook(co, 'getStyleRecordV2SideTables'), sideTablesV2Ref: sideTablesV2, sideTablesFn };
+    return { rootNode, vp, meas, rfs, tod, pseudoEnabled, nodes, texts, fields, childShapes, hookFnIds, v2Words, v2Ok, typedRefs, typedVals, sideTablesV2Fn: effectiveHook(co, 'getStyleRecordV2SideTables'), sideTablesV2Ref: sideTablesV2 };
   }
 
   function dirtyHinted(callOptions) {
@@ -854,18 +723,12 @@ export function createLayoutEngine(options = {}) {
     const n = cached.nodes.length;
     if (n !== fresh.nodes.length) return false;
 
-    // Fast node-identity & record-word pass first (cheapest rejection for
-    // structural, style and text edits).
-    const cw = cached.words;
-    const fw = fresh.words;
+    // Fast node-identity pass first (cheapest rejection for structural and
+    // text edits); StyleRecord v2 words are compared below.
     for (let i = 0; i < n; i++) {
       if (cached.nodes[i] !== fresh.nodes[i]) return false;
-      if (cached.recOk[i] !== fresh.recOk[i] || cached.childShapes[i] !== fresh.childShapes[i]) return false;
+      if (cached.childShapes[i] !== fresh.childShapes[i]) return false;
       if (cached.texts[i] !== fresh.texts[i]) return false;
-      const base = i * 80;
-      for (let j = 0; j < 80; j++) {
-        if (cw[base + j] !== fw[base + j]) return false;
-      }
     }
     for (let i = 0; i < n; i++) {
       if (!fieldsEqual(cached.fields[i], fresh.fields[i])) return false;
@@ -900,13 +763,6 @@ export function createLayoutEngine(options = {}) {
     // the row comparison gates reuse. Container identity alone never hits
     // when rows changed (descriptors compare by value).
 
-    // Transform side tables: compare value snapshots at referenced refs.
-    if (cached.transformRefs.length !== fresh.transformRefs.length) return false;
-    for (let i = 0; i < cached.transformRefs.length; i++) {
-      if (cached.transformRefs[i] !== fresh.transformRefs[i]) return false;
-      if (cached.transformVals[i] !== fresh.transformVals[i]) return false;
-    }
-
     // Hook comparison via recorded calls (only what the layout engine actually asked):
     // - same fn reference → skip replay (caller uses dirtyNodes for closure state);
     // - different fn reference (assembly/runtime per-call wrapper closures) →
@@ -938,15 +794,9 @@ export function createLayoutEngine(options = {}) {
     if (isStyleRecordLike(a) && isStyleRecordLike(b)) {
       const a2 = rawV2Words(a);
       const b2 = rawV2Words(b);
-      if (a2 || b2) {
-        if (!a2 || !b2) return false;
-        for (let i = 0; i < V2_WORDS; i++) {
-          if ((a2[i] >>> 0) !== (b2[i] >>> 0)) return false;
-        }
-      } else {
-        for (let i = 0; i < 80; i++) {
-          try { if (readStyleU32(a, i) !== readStyleU32(b, i)) return false; } catch (_e) { return false; }
-        }
+      if (!a2 || !b2) return a2 === b2;
+      for (let i = 0; i < V2_WORDS; i++) {
+        if ((a2[i] >>> 0) !== (b2[i] >>> 0)) return false;
       }
       const pa = [];
       const pb = [];
