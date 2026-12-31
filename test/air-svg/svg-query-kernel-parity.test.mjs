@@ -1,8 +1,9 @@
 /**
- * M393 SVG-1 parity: Rust `audit-svg-kernel` query exports (Cargo feature
- * `svg-query`, committed `crates/audit-svg-kernel/dist-query/audit_svg_kernel.wasm`)
- * vs the JS oracle helpers in `src/air-svg/svg-query.mjs`, plus the opt-in
- * `configureSvgQueryKernel` wiring and the SVGQ request negative matrix.
+ * M393 SVG-1 parity: Rust `air_svg_query_*` exports in the unified core
+ * (`crates/audit-core/dist-v5/audit_core.wasm`, resolved via
+ * `CORE_WASM_RELATIVE_PATH`) vs the JS oracle helpers in
+ * `src/air-svg/svg-query.mjs`, plus the opt-in `configureSvgQueryKernel`
+ * wiring and the SVGQ request negative matrix.
  */
 
 import test from 'node:test';
@@ -11,12 +12,10 @@ import { readFileSync } from 'node:fs';
 
 import { UNIT } from '../../src/air-contracts/style-contract.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import { CORE_WASM_RELATIVE_PATH } from '../../src/air-kernel-core/core-loader.mjs';
 import * as query from '../../src/air-svg/svg-query.mjs';
 
-const WASM_URL = new URL(
-  '../../crates/audit-svg-kernel/dist-query/audit_svg_kernel.wasm',
-  import.meta.url,
-);
+const WASM_URL = new URL(`../../${CORE_WASM_RELATIVE_PATH}`, import.meta.url);
 const wasmBytes = readFileSync(WASM_URL);
 const wasmModule = new WebAssembly.Module(wasmBytes);
 const wasmExports = new WebAssembly.Instance(wasmModule, {}).exports;
@@ -93,20 +92,18 @@ function stageAndRun(words) {
   return { status, bytes };
 }
 
-test('M393 svg-query wasm shape: 0 imports, 15 air_svg_* function exports + memory trio', () => {
+test('M393 svg-query surface on the unified core: 0 imports, 15 air_svg_* function exports, ABI 1', () => {
   assert.deepEqual(Array.from(wasmBytes.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
-  assert.deepEqual(WebAssembly.Module.imports(wasmModule), [], 'query wasm must have 0 imports');
-  const names = WebAssembly.Module.exports(wasmModule).map((e) => e.name).sort();
-  const expected = [
+  assert.deepEqual(WebAssembly.Module.imports(wasmModule), [], 'unified core wasm must have 0 imports');
+  const names = WebAssembly.Module.exports(wasmModule).map((e) => e.name);
+  const svgNames = names.filter((n) => n.startsWith('air_svg_')).sort();
+  const expectedSvg = [
     ...SERIALIZE_FUNCTION_EXPORTS,
     ...QUERY_FUNCTION_EXPORTS,
-    'memory',
-    '__data_end',
-    '__heap_base',
   ].sort();
-  assert.deepEqual(names, expected);
-  assert.equal(names.filter((n) => n.startsWith('air_svg_')).length, 15);
-  assert.equal(names.length, 18);
+  assert.deepEqual(svgNames, expectedSvg);
+  assert.equal(svgNames.length, 15);
+  assert.ok(names.includes('memory'), 'unified core exports memory');
   assert.equal(wasmExports.air_svg_query_abi_version(), query.SVG_QUERY_KERNEL_ABI_VERSION);
   assert.equal(wasmExports.air_svg_abi_version(), 1);
 });
