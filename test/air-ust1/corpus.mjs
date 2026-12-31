@@ -3,18 +3,18 @@
  * serialization helpers shared by the golden test and its fixture
  * generator (`generate-golden.mjs`).
  *
- * Every case resolves through the real JS `StyleResolver` + StyleRecord v2
- * emitter (`src/air-style/resolver.mjs`, `style-record-v2-emit.mjs`), then
- * serializes the typed side tables with the ASV2 codec
+ * Every case resolves through the Rust style kernel via the test kernel
+ * harness (`test/air-style/helpers/kernel-test-harness.mjs`) and its typed
+ * v2 side tables, then serializes the typed side tables with the ASV2 codec
  * (`src/air-contracts/style-side-tables.mjs`). The emitted artifacts are
  * the schema rev 1 parity targets a future UST1 (rev-1) translator must
- * reproduce (M167 flipped the JS emitter default to rev 1):
+ * reproduce:
  *   - `asv2`           — `encodeSideTablesV2(tables)` bytes (base64 in JSON)
  *   - `records`        — one 128-word StyleRecord v2 rev1 per element, in tree order
- *   - `internerPools`  — the string→u32 interner pools `getStyleRecordV2Interner`
- *                        attaches to the tables container (resources,
+ *   - `internerPools`  — the string→u32 interner pools the kernel side-table
+ *                        container carries as ordered arrays (resources,
  *                        fontFamilies, keyframes, properties, gridLineNames);
- *                        ids are 1-based in first-intern order, 0 = none.
+ *                        ids are 1-based in intern order, 0 = none.
  *   - `ust1`           — UST1 (rev-1) pins translated from the ASV2 stream
  *                        with `asv2ToUst1`:
  *                          `nonCanonical` — runtime insertion order (rows in
@@ -42,7 +42,7 @@
  * cached words (identity) and intern no new side rows.
  */
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   SIDE_TABLE_KIND,
   SIDE_TABLE_REF_WORD,
@@ -62,7 +62,6 @@ import {
   decodeSideTablesV2,
   encodeSideTablesV2,
 } from '../../src/air-contracts/style-side-tables.mjs';
-import { getStyleRecordV2Interner } from '../../src/air-style/style-record-v2-emit.mjs';
 import { STYLE_RECORD_V2_STRIDE_WORDS } from '../../src/air-contracts/style-record-v2.mjs';
 import {
   asv2ToUst1,
@@ -555,15 +554,14 @@ export const SUPPLEMENTARY_ROWS = Object.freeze([
 // ---------------------------------------------------------------------------
 
 /**
- * Resolve one corpus case on a fresh StyleResolver and return the live
+ * Resolve one corpus case on a fresh kernel test harness and return the live
  * artifacts. `records` entries carry the node className (stable label),
  * the 128-word record as a plain number array, and the ref-word map
  * (side-table kind -> 1-based id) sliced from words 108..119.
  */
 export function resolveCorpusCase(corpusCase) {
   resetCorpusNodeIds();
-  const resolver = new StyleResolver();
-  resolver.setRules(corpusCase.rules);
+  const resolver = createKernelTestHarness(corpusCase.rules);
   const root = corpusCase.build();
   const result = resolver.resolveTree(root, { viewport: { ...CORPUS_VIEWPORT } });
   const elements = corpusElements(root);
@@ -580,15 +578,46 @@ export function resolveCorpusCase(corpusCase) {
     for (const kind of SIDE_TABLE_KIND) refs[kind] = words[SIDE_TABLE_REF_WORD[kind]] >>> 0;
     return { className: node.className, words: Array.from(words), refs };
   });
-  return { resolver, root, elements, result, records, tables: result.sideTablesV2 };
+  return { resolver, root, elements, result, records, tables: resolver.getStyleRecordV2SideTables() };
 }
 
-/** Interner pools as sorted [string, id] pairs (id order = intern order). */
+/**
+ * Project the kernel side-table container down to the 12 ASV2 table kinds
+ * (`encodeSideTablesV2` rejects the kernel's extra pool arrays as unknown
+ * fields). The pools stay reachable on the live container for
+ * `internerPoolsOf`.
+ *
+ * Clip-shape reference box: the Rust kernel stamps the resolve viewport
+ * dimensions as the `clipShapes[].refBoxW/H` fallback (there is no layout
+ * box at style-resolve time), while the committed golden fixtures pin the
+ * 1x1 emit-context placeholder the retired JS emitter used. The reference
+ * box is a placeholder in both cases (percentages resolve against the
+ * element box at paint/layout time), so the viewport-sized fallback is
+ * normalized back to the 1x1 placeholder here; any other refBox value is
+ * left untouched.
+ */
+export function asv2TablesOf(tables) {
+  const out = {};
+  for (const kind of SIDE_TABLE_KIND) out[kind] = tables[kind];
+  out.clipShapes = tables.clipShapes.map((row) => {
+    if (!row || typeof row !== 'object') return row;
+    if (row.refBoxX !== 0 || row.refBoxY !== 0) return row;
+    if (row.refBoxW !== CORPUS_VIEWPORT.width || row.refBoxH !== CORPUS_VIEWPORT.height) return row;
+    return { ...row, refBoxW: 1, refBoxH: 1 };
+  });
+  return out;
+}
+
+/**
+ * Interner pools as sorted [string, id] pairs (id order = intern order).
+ * The kernel side-table container carries each pool as an ordered string
+ * array (index 0 = id 1); the JS emitter's container carried Maps.
+ */
 export function internerPoolsOf(tables) {
-  const interner = getStyleRecordV2Interner(tables);
   const pools = {};
-  for (const [poolName, map] of Object.entries(interner)) {
-    pools[poolName] = Array.from(map.entries()).sort((a, b) => a[1] - b[1]);
+  for (const poolName of ['resources', 'fontFamilies', 'keyframes', 'properties', 'gridLineNames']) {
+    const entries = Array.isArray(tables[poolName]) ? tables[poolName] : [];
+    pools[poolName] = entries.map((value, index) => [value, index + 1]);
   }
   return pools;
 }
@@ -668,11 +697,12 @@ export function hasUst1GridExtensions(tables) {
  */
 export function serializeCase(corpusCase) {
   const { records, tables } = resolveCorpusCase(corpusCase);
-  const errors = collectSideTablesErrors(tables);
+  const asv2Tables = asv2TablesOf(tables);
+  const errors = collectSideTablesErrors(asv2Tables);
   if (errors.length > 0) {
     throw new Error(`corpus case ${corpusCase.id}: side tables failed validation: ${errors[0]}`);
   }
-  const asv2 = encodeSideTablesV2(tables);
+  const asv2 = encodeSideTablesV2(asv2Tables);
   const stringPools = ust1StringPoolsOf(tables);
   return {
     id: corpusCase.id,

@@ -10,7 +10,7 @@ import {
   readSafeAreaInset,
 } from '../../src/viewport-env/safe-area.mjs';
 import { createEnvState } from '../../src/viewport-env/env-state.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 
@@ -147,13 +147,12 @@ test('EnvState setSafeAreaInsets / setSafeAreaInset invalidate memoized reads im
   assert.deepEqual(getSafeAreaInsets(env), { top: 9, right: 0, bottom: 1, left: 0 });
 });
 
-test('resolver safe-area integration: mutations between outer calls never stale; pass batches cut provider calls >=10x', () => {
+test('resolver safe-area integration: mutations between outer calls never stale; pass scope cuts provider calls >=10x', () => {
   const rules = [
     { selector: '.box', declarations: { paddingTop: 'env(safe-area-inset-top)', paddingLeft: 'calc(env(safe-area-inset-left) + 2px)', marginTop: 'auto' } },
     { selector: '.box', media: '(min-width: 800px)', declarations: { flexBasis: '40%' } },
   ];
-  const r = new StyleResolver();
-  r.setRules(rules);
+  const r = createKernelTestHarness(rules);
   const root = el('div', { className: 'root' });
   const nodes = [];
   for (let i = 0; i < 500; i++) {
@@ -172,14 +171,16 @@ test('resolver safe-area integration: mutations between outer calls never stale;
   const afterEnv = r.resolveNode(nodes[0], { viewport: env });
   assert.notEqual(afterEnv, first, 'env safe-area change produces fresh StyleRecord');
   assert.equal(readPaddingTop(afterEnv), 60);
-  const freshCheck = new StyleResolver().setRules(rules).resolveNode(nodes[0], { viewport: env });
+  const freshEnv = createKernelTestHarness(rules);
+  const freshCheck = freshEnv.resolveNode(nodes[0], { viewport: env });
   assert.deepEqual(Array.from(afterEnv), Array.from(freshCheck));
 
   const plainVp = { width: 1000, height: 800, safeAreaInsetTop: 12 };
   const p1 = r.resolveNode(nodes[1], { viewport: plainVp });
   plainVp.safeAreaInsetTop = 77;
   const p2 = r.resolveNode(nodes[1], { viewport: plainVp });
-  const p2Fresh = new StyleResolver().setRules(rules).resolveNode(nodes[1], { viewport: plainVp });
+  const freshPlain = createKernelTestHarness(rules);
+  const p2Fresh = freshPlain.resolveNode(nodes[1], { viewport: plainVp });
   assert.deepEqual(Array.from(p2), Array.from(p2Fresh));
   assert.notDeepEqual(Array.from(p1), Array.from(p2));
 
@@ -191,37 +192,50 @@ test('resolver safe-area integration: mutations between outer calls never stale;
     configurable: true,
   });
 
-  const ctrl = new StyleResolver().setRules(rules);
-  let uncachedReadsStart = 0;
-  ctrl.resolveTree(root, { viewport: spyVp });
-  for (let round = 0; round < 3; round++) {
-    for (const n of nodes) {
-      ctrl.invalidateAll();
-      ctrl.getMarginAuto(n, { viewport: spyVp });
-    }
+  const ctrl = createKernelTestHarness(rules);
+  // Control tree with one node: invalidateAll() + getMarginAuto() per read
+  // clears the kernel snapshot and re-resolves, re-reading the safe-area
+  // provider on every call.
+  const ctrlRoot = el('div', { className: 'root' });
+  const ctrlNode = el('div', { className: 'box' });
+  ctrlRoot.childNodes.push(ctrlNode);
+  ctrlNode.parentNode = ctrlRoot;
+  ctrl.resolveTree(ctrlRoot, { viewport: spyVp });
+  reads = 0;
+  for (let i = 0; i < 1500; i++) {
+    ctrl.invalidateAll();
+    ctrl.getMarginAuto(ctrlNode, { viewport: spyVp });
   }
-  uncachedReadsStart = reads - 0;
+  const uncachedReadsStart = reads;
   assert.ok(uncachedReadsStart >= 1500, `control uncached reads ${uncachedReadsStart}`);
 
   reads = 0;
   r.resolveTree(root, { viewport: spyVp });
   reads = 0;
-  r.beginResolvePass();
+  // One resolved snapshot serves every in-pass read: the pass-scoped
+  // safe-area cache reads the provider once instead of per call.
+  beginSafeAreaPass();
   try {
     for (let round = 0; round < 3; round++) {
       for (const n of nodes) {
         r.getMarginAuto(n, { viewport: spyVp });
         r.getFlexBasis(n, { viewport: spyVp });
-        r.resolveNode(n, { viewport: spyVp });
+        r.getStyleRecordV2(n);
       }
     }
   } finally {
-    r.endResolvePass();
+    endSafeAreaPass();
   }
   assert.ok(reads <= uncachedReadsStart / 10, `pass-scoped provider reads ${reads} must be >=10x fewer than uncached ${uncachedReadsStart}`);
 
   spyVp.width = 500;
   const afterResize = r.resolveNode(nodes[0], { viewport: spyVp });
-  const resizeFresh = new StyleResolver().setRules(rules).resolveNode(nodes[0], { viewport: spyVp });
+  const freshResize = createKernelTestHarness(rules);
+  const resizeFresh = freshResize.resolveNode(nodes[0], { viewport: spyVp });
   assert.deepEqual(Array.from(afterResize), Array.from(resizeFresh));
+  r.dispose();
+  freshEnv.dispose();
+  freshPlain.dispose();
+  ctrl.dispose();
+  freshResize.dispose();
 });

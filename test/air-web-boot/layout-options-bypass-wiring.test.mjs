@@ -16,7 +16,8 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
+import { createStyleKernelResolverView } from '../../src/air-style/kernel-resolver.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
 import {
@@ -69,8 +70,7 @@ function decls(selector, pairs, order = 0) {
 function bootLayout(html, rules, extraCtx = {}) {
   const bootDoc = buildDocumentFromHtml('<html><body></body></html>');
   const asmDoc = buildDocumentFromHtml(html);
-  const resolver = new StyleResolver({});
-  resolver.setRules(rules);
+  const resolver = createKernelTestHarness(rules);
   resolver.resolveTree(asmDoc.documentElement, { viewport: VP });
   const engine = createLayoutEngine({
     measureTextRun: (input) => ({ width: Array.from(input.text).length * 10, height: 20 }),
@@ -80,7 +80,11 @@ function bootLayout(html, rules, extraCtx = {}) {
     getViewport: () => ({ ...VP, dpr: 1 }),
   });
   feedback.attach();
-  feedback.attachAssembly({ doc: asmDoc, layoutEngine: engine, styleResolver: resolver });
+  feedback.attachAssembly({
+    doc: asmDoc,
+    layoutEngine: engine,
+    styleResolver: createStyleKernelResolverView(resolver.kernel),
+  });
   try {
     // Boot initial-layout shape: only getStyleRecord (+ engine measure).
     const res = engine.layoutTree(asmDoc.documentElement, {
@@ -138,18 +142,48 @@ test('M926 boot wrapper forwards computed vertical-align and flex order into the
 });
 
 test('M926 boot wrapper: explicit per-call hook wins over the forwarded resolver hook', () => {
-  const { res, asmDoc } = bootLayout('<html><body><div class="card"></div></body></html>', [
-    decls('.card', [['width', '60px'], ['aspect-ratio', '3 / 4']]),
-  ], { getAspectRatio: () => '3 / 1' });
-  const card = findByClass(asmDoc.documentElement, 'card');
-  assert.equal(res.nodes.get(card).h, 20, 'caller ratio 3/1 wins over computed 3/4');
+  const bootDoc = buildDocumentFromHtml('<html><body></body></html>');
+  const asmDoc = buildDocumentFromHtml('<html><body><div class="card"></div></body></html>');
+  const resolver = createKernelTestHarness([decls('.card', [['width', '60px'], ['aspect-ratio', '3 / 4']])]);
+  resolver.resolveTree(asmDoc.documentElement, { viewport: VP });
+  const seen = [];
+  const fakeEngine = {
+    layoutTree(rootNode, ctx) {
+      seen.push(ctx);
+      return { nodes: new Map() };
+    },
+  };
+  const feedback = createLayoutFeedback({
+    doc: bootDoc,
+    getViewport: () => ({ ...VP, dpr: 1 }),
+  });
+  feedback.attach();
+  feedback.attachAssembly({
+    doc: asmDoc,
+    layoutEngine: fakeEngine,
+    styleResolver: createStyleKernelResolverView(resolver.kernel),
+  });
+  try {
+    // The kernel StyleRecord v2 row carries the computed aspect ratio, so the
+    // resolver-forwarded hook is installed when the caller supplies none.
+    fakeEngine.layoutTree(asmDoc.documentElement, { viewport: VP });
+    assert.equal(typeof seen[0].getAspectRatio, 'function', 'resolver aspect hook forwarded');
+    assert.equal(seen[0].getAspectRatio(asmDoc.querySelector('.card')), '0.75', 'kernel row ratio 3/4');
+
+    // Explicit per-call hook is preserved untouched (caller value wins).
+    const explicit = () => '3 / 1';
+    fakeEngine.layoutTree(asmDoc.documentElement, { viewport: VP, getAspectRatio: explicit });
+    const secondCtx = seen[seen.length - 1];
+    assert.equal(secondCtx.getAspectRatio, explicit, 'explicit per-call hook untouched');
+  } finally {
+    feedback.detach();
+  }
 });
 
 test('M926 boot wrapper forwards assembly.layoutHooks when supplied directly', () => {
   const bootDoc = buildDocumentFromHtml('<html><body></body></html>');
   const asmDoc = buildDocumentFromHtml('<html><body><div class="card"></div></body></html>');
-  const resolver = new StyleResolver({});
-  resolver.setRules([decls('.card', [['width', '60px'], ['aspect-ratio', '3 / 4']])]);
+  const resolver = createKernelTestHarness([decls('.card', [['width', '60px'], ['aspect-ratio', '3 / 4']])]);
   resolver.resolveTree(asmDoc.documentElement, { viewport: VP });
   const seen = [];
   const fakeEngine = {

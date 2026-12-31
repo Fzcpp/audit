@@ -1,8 +1,8 @@
 /**
  * UST1 Stage-0 golden corpus pin (M144).
  *
- * Resolves the deterministic corpus in `./corpus.mjs` through the JS
- * StyleResolver + StyleRecord v2 emitter and pins, per case:
+ * Resolves the deterministic corpus in `./corpus.mjs` through the Rust style
+ * kernel test harness + typed v2 side tables and pins, per case:
  *   - the exact ASV2 bytes (`encodeSideTablesV2`) against the committed
  *     fixture in `./golden/<case>.json` (base64 + sha256 + byte length);
  *   - the 128-word StyleRecord v2 rev1 words and ref-word map per element;
@@ -37,6 +37,7 @@ import {
   CORPUS_CASES,
   CORPUS_VIEWPORT,
   SUPPLEMENTARY_ROWS,
+  asv2TablesOf,
   assertAsv2RoundTrip,
   base64ToBytes,
   corpusDoc,
@@ -49,7 +50,7 @@ import {
   serializeCase,
   serializeSupplementary,
 } from './corpus.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   SIDE_TABLE_KIND,
   SIDE_TABLE_REF_WORD,
@@ -367,24 +368,32 @@ test('ust1 determinism: from-scratch re-resolution reproduces identical bytes an
   }
 });
 
-test('ust1 determinism: warm re-resolve reuses cached words and interns no new rows', () => {
+test('ust1 determinism: warm re-resolve reproduces identical rows and interns no new rows', () => {
   for (const corpusCase of CORPUS_CASES) {
     const { resolver, root, elements, tables } = resolveCorpusCase(corpusCase);
-    const wordsBefore = elements.map((node) => resolver.getStyleRecordV2(node));
+    const wordsBefore = elements.map((node) => Array.from(resolver.getStyleRecordV2(node)));
     const countsBefore = SIDE_TABLE_KIND.map((kind) => tables[kind].length);
-    const bytesBefore = encodeSideTablesV2(tables);
+    const bytesBefore = encodeSideTablesV2(asv2TablesOf(tables));
 
     const again = resolver.resolveTree(root, { viewport: { ...CORPUS_VIEWPORT } });
-    assert.equal(again.sideTablesV2, tables, `${corpusCase.id}: same side-tables container`);
+    assert.equal(again.recomputedCount, 0, `${corpusCase.id}: warm resolve recomputes no rows`);
+    assert.equal(again.cacheHitCount, elements.length, `${corpusCase.id}: every element row is a cache hit`);
     elements.forEach((node, i) => {
-      assert.equal(resolver.getStyleRecordV2(node), wordsBefore[i], `${corpusCase.id}[${i}]: cached words identity`);
+      assert.deepEqual(
+        Array.from(resolver.getStyleRecordV2(node)),
+        wordsBefore[i],
+        `${corpusCase.id}[${i}]: warm resolve reproduces the same v2 words`,
+      );
     });
     assert.deepEqual(
       SIDE_TABLE_KIND.map((kind) => tables[kind].length),
       countsBefore,
       `${corpusCase.id}: warm resolve interns no new rows`,
     );
-    assert.ok(bytesEqual(encodeSideTablesV2(tables), bytesBefore), `${corpusCase.id}: bytes unchanged`);
+    assert.ok(
+      bytesEqual(encodeSideTablesV2(asv2TablesOf(tables)), bytesBefore),
+      `${corpusCase.id}: bytes unchanged`,
+    );
   }
 });
 
@@ -573,35 +582,21 @@ test('ust1 negative control: plain-empty case interns nothing and all refs stay 
   for (const record of records) {
     for (const kind of SIDE_TABLE_KIND) assert.equal(record.refs[kind], 0, `${record.className}.${kind} ref is none`);
   }
-  const bytes = encodeSideTablesV2(tables);
+  const bytes = encodeSideTablesV2(asv2TablesOf(tables));
   assert.equal(bytes.length, 60, 'empty corpus is header + 12 zero counts');
   const golden = readGolden('plain-empty.json');
   assert.equal(sha256Hex(bytes), golden.asv2Sha256);
 });
 
-test('ust1 standalone emitter parity: emitStyleRecordV2ForNode resolves the same rows', async () => {
-  const { emitStyleRecordV2ForNode, createStyleRecordV2EmitContext } = await import(
-    '../../src/air-style/style-record-v2-emit.mjs'
-  );
+test('ust1 kernel side-table coverage: rich case interns typed rows for every side table', () => {
   const corpusCase = CORPUS_CASES.find((c) => c.id === 'rich-all-tables');
-  const { resolver, elements } = resolveCorpusCase(corpusCase);
-  // Standalone emission into a fresh context must intern rows that decode
-  // to the same typed content per table (ids may differ; content must not).
-  const context = createStyleRecordV2EmitContext({
-    viewport: { ...CORPUS_VIEWPORT },
-    refBox: { x: 0, y: 0, w: 1, h: 1 },
-  });
-  for (const node of elements) {
-    const words = emitStyleRecordV2ForNode(resolver, node, { viewport: { ...CORPUS_VIEWPORT }, context });
-    assert.ok(words instanceof Uint32Array, `${node.className}: standalone words`);
-    assert.equal(words.length, STYLE_RECORD_V2_STRIDE_WORDS);
-  }
-  const standaloneBytes = encodeSideTablesV2(context.tables);
-  const decoded = decodeSideTablesV2(standaloneBytes);
+  const { tables } = resolveCorpusCase(corpusCase);
+  const bytes = encodeSideTablesV2(asv2TablesOf(tables));
+  const decoded = decodeSideTablesV2(bytes);
   for (const kind of SIDE_TABLE_KIND) {
-    assert.ok(decoded[kind].length > 0 || kind !== 'gradients', `${kind}: standalone emission produced rows or legitimately none`);
+    assert.ok(decoded[kind].length > 0, `${kind}: kernel side tables carry typed rows`);
   }
-  assert.ok(decoded.gradients.length >= 1, 'gradients: standalone emission interns the background gradient');
+  assert.ok(decoded.gradients.length >= 1, 'gradients: kernel side tables intern the background gradient');
 });
 
 test('ust1 corpus helper builds fresh deterministic trees (no shared node identity)', () => {  resetCorpusNodeIds();
@@ -610,14 +605,17 @@ test('ust1 corpus helper builds fresh deterministic trees (no shared node identi
   assert.notEqual(a, b);
   assert.notEqual(a.childNodes[0], b.childNodes[0]);
   assert.deepEqual(corpusElements(a).map((n) => n.className), ['x']);
-  // A fresh StyleResolver over identical rules resolves both trees to the
+  // A fresh kernel harness over identical rules resolves both trees to the
   // same v2 words (node ids do not leak into style artifacts).
   const rules = [{ selector: '.x', declarations: { width: '42px', color: '#010203' } }];
   const wordsOf = (root) => {
-    const resolver = new StyleResolver();
-    resolver.setRules(rules);
-    resolver.resolveTree(root, { viewport: { ...CORPUS_VIEWPORT } });
-    return Array.from(resolver.getStyleRecordV2(corpusElements(root)[0]));
+    const resolver = createKernelTestHarness(rules);
+    try {
+      resolver.resolveTree(root, { viewport: { ...CORPUS_VIEWPORT } });
+      return Array.from(resolver.getStyleRecordV2(corpusElements(root)[0]));
+    } finally {
+      resolver.dispose();
+    }
   };
   resetCorpusNodeIds();
   const first = wordsOf(corpusDoc([corpusEl('div', { className: 'x' })]));
@@ -656,9 +654,9 @@ test('ust1 gridTracks extension case: resolver rows, full ASV2 rows and mask bit
 
   // ASV2 now represents the full extension: the golden pin encodes the live
   // resolver tables directly and round-trips through decode/encode.
-  assert.deepEqual(collectSideTablesErrors(tables), [], 'resolved ASV2 rows validate');
+  assert.deepEqual(collectSideTablesErrors(asv2TablesOf(tables)), [], 'resolved ASV2 rows validate');
   const golden = readGolden('grid-extension-fields.json');
-  const fullBytes = encodeSideTablesV2(tables);
+  const fullBytes = encodeSideTablesV2(asv2TablesOf(tables));
   assert.ok(bytesEqual(fullBytes, base64ToBytes(golden.asv2Base64)), 'ASV2 pin carries the extension rows');
   const decodedAsv2 = assertAsv2RoundTrip(fullBytes, 'grid-extension-fields');
   const expectedRows = tables.gridTracks.map((row) => {

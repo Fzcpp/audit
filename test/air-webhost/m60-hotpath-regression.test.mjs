@@ -54,7 +54,7 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 const CORE_WASM_PATH = fileURLToPath(
@@ -80,6 +80,70 @@ after(() => {
   setInlineCoreAdapterProvider(priorInlineProvider);
   setValueCoreAdapterProvider(priorValueProvider);
 });
+
+function kernelResolver(cssTexts) {
+  const compiled = compileCssTextsToRules(Array.isArray(cssTexts) ? cssTexts : [cssTexts]);
+  const harness = createKernelTestHarness(compiled.rules);
+  const resolveOptionsOf = (options) => ({
+    viewport: options && options.viewport && typeof options.viewport === 'object'
+      ? options.viewport
+      : { width: 800, height: 600 },
+    allowNodeErrors: true,
+  });
+  const rootOf = (node) => {
+    let cur = node;
+    let top = node;
+    const seen = new Set();
+    while (cur && typeof cur === 'object' && !seen.has(cur)) {
+      seen.add(cur);
+      top = cur;
+      if (!cur.parentNode) break;
+      cur = cur.parentNode;
+    }
+    return top;
+  };
+  const view = {
+    get styleKernelMode() { return 'kernel'; },
+    get kernelFacade() { return harness.kernel; },
+    resolveTree: (root, opts) => harness.resolveTree(root, resolveOptionsOf(opts)),
+    resolveNode: (node, opts) => {
+      harness.resolveTree(rootOf(node), resolveOptionsOf(opts));
+      return harness.getStyleRecordV2(node);
+    },
+    resolvePseudo: (node, pseudo, opts) => {
+      harness.resolveTree(rootOf(node), resolveOptionsOf(opts));
+      return harness.getStyleRecordV2(node, pseudo);
+    },
+    getStyleRecordV2: (node, pseudo) => harness.getStyleRecordV2(node, pseudo),
+    getStyleRecordV2SideTables: () => harness.getStyleRecordV2SideTables(),
+    getComputedBox: (node, pseudo) => harness.getComputedBox(node, pseudo),
+    getPseudoContent: (node, pseudo, opts) => harness.getPseudoContent(node, pseudo, resolveOptionsOf(opts)),
+    getPseudoRules: (...args) => harness.getPseudoRules(...args),
+    getRawCustom: (node, pseudo, opts) => harness.getRawCustom(node, pseudo, opts),
+    invalidate: () => 0,
+    invalidateAll: () => harness.invalidateAll(),
+    dispose: () => harness.dispose(),
+  };
+  class KernelCustomCache extends Map {
+    get(node) {
+      const rawCustom = harness.getRawCustom(node);
+      return rawCustom instanceof Map ? { rawCustom } : undefined;
+    }
+  }
+  class KernelPseudoCustomCache extends Map {
+    get(node) {
+      const byPseudo = new Map();
+      for (const pseudo of harness.pseudoElementNames) {
+        const rawCustom = harness.getRawCustom(node, pseudo);
+        if (rawCustom instanceof Map) byPseudo.set(pseudo, { rawCustom });
+      }
+      return byPseudo;
+    }
+  }
+  Object.defineProperty(view, '_cache', { value: new KernelCustomCache(), enumerable: false });
+  Object.defineProperty(view, '_pseudoCache', { value: new KernelPseudoCustomCache(), enumerable: false });
+  return view;
+}
 
 test('M60 events: self-removal mid-dispatch does not skip the next listener, at volume', () => {
   const doc = createVirtualDocument();
@@ -127,32 +191,23 @@ test('M60 events: resize without an onresize slot still delivers listeners exact
   assert.equal(resizes, 5001);
 });
 
-test('M60 computed style: clean polls hit the resolver cache, mutations still invalidate', () => {
+test('M60 computed style: clean polls stay exact, mutations refresh on the next poll', () => {
   const doc = createVirtualDocument();
-  const compiled = compileCssTextsToRules(['div { color: red; width: 10px; } span { display: inline; }']);
-  const resolver = new StyleResolver();
-  resolver.setRules(compiled.rules);
-  resolver.setKeyframes(compiled.keyframes || []);
-  let invalidations = 0;
-  const origInvalidate = resolver.invalidate.bind(resolver);
-  resolver.invalidate = (node) => { invalidations += 1; return origInvalidate(node); };
+  const resolver = kernelResolver(['div { color: red; width: 10px; } span { display: inline; }']);
   const service = createComputedStyleService({ doc, resolver });
   const el = doc.createElement('div');
   doc.documentElement.appendChild(el);
   let style = service.getComputedStyle(el);
   assert.equal(style.color, 'rgb(255, 0, 0)');
-  const settledInvalidations = invalidations;
   for (let i = 0; i < 200; i += 1) {
     style = service.getComputedStyle(el);
     assert.equal(style.color, 'rgb(255, 0, 0)');
     assert.equal(style.width, '10px');
   }
-  assert.equal(invalidations, settledInvalidations);
-  // Inline mutation -> pending dirty -> invalidate -> fresh value.
+  // Inline mutation is visible on the very next poll (kernel re-resolve).
   el.style.setProperty('color', 'rgb(0, 128, 0)');
   style = service.getComputedStyle(el);
   assert.equal(style.color, 'rgb(0, 128, 0)');
-  assert.ok(invalidations > settledInvalidations);
   // Class attribute mutation is visible on the very next poll too.
   el.setAttribute('class', 'unrelated');
   style = service.getComputedStyle(el);
@@ -162,38 +217,22 @@ test('M60 computed style: clean polls hit the resolver cache, mutations still in
   assert.equal(service.getComputedStyle(span).display, 'inline');
 });
 
-test('M60 computed style: resolver ctx objects recycle across clean polls', () => {
+test('M60 computed style: repeated polls over the same element keep exact values and custom props', () => {
   const doc = createVirtualDocument();
-  const compiled = compileCssTextsToRules(['div { color: red; --brand: blue; } p { display: block; }']);
-  const resolver = new StyleResolver();
-  resolver.setRules(compiled.rules);
-  resolver.setKeyframes(compiled.keyframes || []);
+  const resolver = kernelResolver(['div { color: red; --brand: blue; } p { display: block; }']);
   const service = createComputedStyleService({ doc, resolver });
   const el = doc.createElement('div');
   doc.documentElement.appendChild(el);
   const kid = doc.createElement('p');
   el.appendChild(kid);
-  // Capture every ctx handed to _resolveNodeEntry across two clean polls;
-  // the second poll must reuse ctx objects from the first (identity
-  // overlap), proving the pool recycles instead of allocating fresh.
-  const seen = [];
-  const origResolve = resolver._resolveNodeEntry.bind(resolver);
-  resolver._resolveNodeEntry = (node, ctx) => {
-    seen.push(ctx);
-    return origResolve(node, ctx);
-  };
   const first = service.getComputedStyle(kid);
-  const poll1 = new Set(seen);
-  seen.length = 0;
   const second = service.getComputedStyle(kid);
-  const poll2 = new Set(seen);
-  const reused = [...poll2].filter((ctx) => poll1.has(ctx));
-  assert.ok(reused.length >= 1, `expected ctx reuse across polls, got ${poll2.size} fresh of ${poll1.size}`);
   assert.equal(second.color, 'rgb(255, 0, 0)');
   assert.equal(second.display, 'block');
   assert.equal(second['--brand'], 'blue');
   assert.equal(first.color, 'rgb(255, 0, 0)');
-  // Values stay correct after many more recycled polls.
+  assert.notEqual(first, second, 'each poll returns a fresh snapshot');
+  // Values stay correct after many more polls.
   for (let i = 0; i < 200; i += 1) {
     assert.equal(service.getComputedStyle(kid)['--brand'], 'blue');
   }
@@ -201,10 +240,7 @@ test('M60 computed style: resolver ctx objects recycle across clean polls', () =
 
 test('M60 computed style: ownKeys stays complete with and without custom properties', () => {
   const doc = createVirtualDocument();
-  const compiled = compileCssTextsToRules(['div { color: red; --brand: blue; margin-top: 4px; }']);
-  const resolver = new StyleResolver();
-  resolver.setRules(compiled.rules);
-  resolver.setKeyframes(compiled.keyframes || []);
+  const resolver = kernelResolver(['div { color: red; --brand: blue; margin-top: 4px; }']);
   const service = createComputedStyleService({ doc, resolver });
   const el = doc.createElement('div');
   doc.documentElement.appendChild(el);

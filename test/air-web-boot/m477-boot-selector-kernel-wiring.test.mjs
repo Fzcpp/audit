@@ -12,13 +12,13 @@
  *     surface required), boot.core stays null and the document queries fall back
  *     to the JS matcher oracle without any kernel call;
  *   - boot resolves the kernel selector parser from the core (selector-parse
- *     exports) and injects it into the JS StyleResolver after assembly
+ *     exports) and injects it into the style resolver after assembly
  *     creation; a core without the surface resolves no parser (null) and no
  *     parser is injected;
  *   - the retired `styleKernelMode: 'js'` option is rejected typed at factory
  *     time; the real-assembly kernel-mode boot on the committed dist-v5 core
  *     parses/queries through the kernel, renders the fixture, and resolves the
- *     same StyleRecord v2 paint words as the JS StyleResolver oracle.
+ *     StyleRecord v2 paint words for the fixture stylesheet.
  *
  * The committed dist-v5 core advertises the live ABI 5 capability mask
  * (`CORE_CAPABILITY_BITS_V5.KNOWN_MASK`); fixtures wrap its exports with that
@@ -33,8 +33,13 @@ import { fileURLToPath } from 'node:url';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { parseSelectorList, SELECTOR_KERNEL_FUNCTION_EXPORTS } from '../../src/air-style/selector.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { resolveStyleCoreSelectorParser } from '../../src/air-style/style-core-adapter.mjs';
+import {
+  STYLE_V2_ENUM,
+  STYLE_V2_KIND,
+  STYLE_V2_WORD,
+} from '../../src/air-contracts/style-record-v2.mjs';
+import { STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { QUERY_CORE_REQUIRED_EXPORTS } from '../../src/air-vnode/query-core-adapter.mjs';
 import {
   CORE_ABI_VERSION_V5,
@@ -318,7 +323,7 @@ test('M477 partial core without selector-parse exports resolves no parser and in
   }
 });
 
-test('M477 real-assembly kernel-mode boot: kernel selector parse/query, rendering and StyleRecord v2 paint parity with the JS oracle', async () => {
+test('M477 real-assembly kernel-mode boot: kernel selector parse/query, rendering and StyleRecord v2 paint words', async () => {
   const baked = bakeCssTextsToPrecompiledTable([STYLED_CSS]);
 
   // M510: styleKernelMode 'js' is retired and rejected typed at factory time.
@@ -371,7 +376,8 @@ test('M477 real-assembly kernel-mode boot: kernel selector parse/query, renderin
 
     // Kernel-mode resolver view: no JS selector parser injection path exists
     // on the kernel resolver (selector parsing is kernel-owned), and the
-    // resolved StyleRecord v2 paint words match the JS StyleResolver oracle.
+    // resolved StyleRecord v2 paint words match the CSS-spec literals for
+    // `.box{width:120px;height:40px;background:#ff0000}`.
     const resolver = runtimeHandle.styleResolver;
     assert.ok(resolver, 'style resolver exposed');
     assert.equal(resolver.styleKernelMode, 'kernel');
@@ -384,40 +390,26 @@ test('M477 real-assembly kernel-mode boot: kernel selector parse/query, renderin
     assert.ok(kernelRow, 'kernel resolver returns the 128-word StyleRecord v2 row');
     assert.equal(kernelRow.length, 128);
 
-    // JS oracle: resolve the same CSS rule with the pure JS StyleResolver.
-    let nextId = 1;
-    const el = (tag, cls) => ({
-      nodeType: 1,
-      nodeId: nextId++,
-      tagName: tag.toUpperCase(),
-      parentNode: null,
-      childNodes: [],
-      textContent: '',
-      className: cls || '',
-      attributes: {},
-      style: {},
-      flags: 0,
-    });
-    const root = el('div', '');
-    const box = el('div', 'box');
-    root.childNodes.push(box);
-    box.parentNode = root;
-    const jsResolver = new StyleResolver();
-    jsResolver.setRules([{
-      selector: '.box',
-      declarations: {
-        'background-color': 'rgb(255, 0, 0)',
-        width: '120px',
-        height: '40px',
-      },
-    }]);
-    const resolved = jsResolver.resolveTree(root, { viewport: { width: 400, height: 300, dpr: 1 } });
-    const jsRow = resolved.stylesV2.get(box);
-    assert.ok(jsRow, 'JS oracle StyleRecord v2 row resolved');
-    // Paint words: display (1), opacity (84), border style/visibility (86/87),
-    // background color (89..92), radius (101..104).
-    for (const word of [1, 84, 86, 87, 89, 90, 91, 92, 101, 102, 103, 104]) {
-      assert.equal(kernelRow[word] >>> 0, jsRow[word] >>> 0, `StyleRecord v2 paint word ${word} parity`);
+    // Paint words: display (block), opacity (1.0), border style (none),
+    // visibility (visible), background color rgb(255, 0, 0), radius (0).
+    assert.equal(kernelRow[STYLE_V2_WORD.DISPLAY] >>> 0, STYLE_V2_ENUM.display.block, 'display word is block');
+    assert.equal(kernelRow[STYLE_V2_WORD.OPACITY_KIND] >>> 0, STYLE_V2_KIND.scalar.value, 'opacity kind scalar');
+    const opacity = new Float32Array(new Uint32Array([kernelRow[STYLE_V2_WORD.OPACITY_VALUE] >>> 0]).buffer)[0];
+    assert.ok(Math.abs(opacity - 1) < 1e-6, `opacity defaults to 1, got ${opacity}`);
+    assert.equal(kernelRow[STYLE_V2_PAINT_WORD.BORDER_STYLE] >>> 0, 0, 'border-style none');
+    assert.equal(kernelRow[STYLE_V2_PAINT_WORD.VISIBILITY] >>> 0, 0, 'visibility visible');
+    const f32At = (word) => new Float32Array(new Uint32Array([kernelRow[word] >>> 0]).buffer)[0];
+    assert.ok(Math.abs(f32At(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R) - 1) < 1e-6, 'background red channel = 1');
+    assert.equal(kernelRow[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_G] >>> 0, 0, 'background green channel = 0');
+    assert.equal(kernelRow[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_B] >>> 0, 0, 'background blue channel = 0');
+    assert.ok(Math.abs(f32At(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_A) - 1) < 1e-6, 'background alpha = 1');
+    for (const word of [
+      STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_LEFT,
+      STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_RIGHT,
+      STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_RIGHT,
+      STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_LEFT,
+    ]) {
+      assert.equal(kernelRow[word] >>> 0, 0, `border radius word ${word} is 0`);
     }
   } finally {
     boot.dispose();

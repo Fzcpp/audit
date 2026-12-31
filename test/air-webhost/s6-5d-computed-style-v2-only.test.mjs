@@ -30,7 +30,7 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { STYLE_RECORD_V2_STRIDE_WORDS } from '../../src/air-contracts/style-record-v2.mjs';
 
@@ -76,10 +76,22 @@ function makeService(css, bodyHtml) {
   const doc = buildDocumentFromHtml(
     `<html><head><style>${css}</style></head><body>${bodyHtml}</body></html>`,
   );
-  const compiled = compileCssTextsToRules([css]);
-  const resolver = new StyleResolver();
-  resolver.setRules(compiled.rules);
-  resolver.setKeyframes(compiled.keyframes || []);
+  const harness = createKernelTestHarness(compileCssTextsToRules([css]).rules);
+  const resolver = {
+    get styleKernelMode() { return 'kernel'; },
+    resolveNode: (node, opts) => {
+      let top = node;
+      while (top && top.parentNode) top = top.parentNode;
+      harness.resolveTree(top, { viewport: opts && opts.viewport ? opts.viewport : VIEWPORT, allowNodeErrors: true });
+      return harness.getStyleRecordV2(node);
+    },
+    getStyleRecordV2: (node, pseudo) => harness.getStyleRecordV2(node, pseudo),
+    getStyleRecordV2SideTables: () => harness.getStyleRecordV2SideTables(),
+    getComputedBox: (node, pseudo) => harness.getComputedBox(node, pseudo),
+    getPseudoContent: (node, pseudo, opts) => harness.getPseudoContent(node, pseudo, opts),
+    invalidate: () => 0,
+    dispose: () => harness.dispose(),
+  };
   const service = createComputedStyleService({
     doc,
     getViewport: () => VIEWPORT,
@@ -132,7 +144,7 @@ test('M493 S6-5d: module loads in ESM and all named exports remain', async () =>
   assert.equal(text.includes('\r'), false, 'module is LF-normalized');
 });
 
-test('M493 S6-5d: representative computed properties read from real StyleResolver v2 rows', () => {
+test('M493 S6-5d: representative computed properties read from real kernel StyleRecord v2 rows', () => {
   const css = `
     html, body { margin: 0; }
     .card {
@@ -158,7 +170,7 @@ test('M493 S6-5d: representative computed properties read from real StyleResolve
   // The resolver really produced a 128-word v2 row for this node.
   resolver.resolveNode(el, { viewport: VIEWPORT });
   const row = resolver.getStyleRecordV2(el);
-  assert.ok(row instanceof Uint32Array, 'StyleResolver produced a StyleRecord v2 row');
+  assert.ok(row instanceof Uint32Array, 'kernel resolver produced a StyleRecord v2 row');
   assert.equal(row.length, STYLE_RECORD_V2_STRIDE_WORDS);
   const tables = resolver.getStyleRecordV2SideTables();
   assert.ok(tables && typeof tables === 'object', 'v2 side tables available');

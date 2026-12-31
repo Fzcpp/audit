@@ -18,7 +18,7 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 const CORE_WASM_PATH = fileURLToPath(
@@ -51,12 +51,73 @@ function docWith(html) {
   return buildDocumentFromHtml(html);
 }
 
-function makeResolver(cssTexts) {
+function kernelResolver(cssTexts) {
   const compiled = compileCssTextsToRules(Array.isArray(cssTexts) ? cssTexts : [cssTexts]);
-  const resolver = new StyleResolver();
-  resolver.setRules(compiled.rules);
-  resolver.setKeyframes(compiled.keyframes || []);
-  return resolver;
+  const harness = createKernelTestHarness(compiled.rules);
+  const fallbackViewport = { width: 800, height: 600 };
+  const resolveOptionsOf = (options) => ({
+    viewport: options && options.viewport && typeof options.viewport === 'object'
+      ? options.viewport
+      : fallbackViewport,
+    allowNodeErrors: true,
+  });
+  const rootOf = (node) => {
+    let cur = node;
+    let top = node;
+    const seen = new Set();
+    while (cur && typeof cur === 'object' && !seen.has(cur)) {
+      seen.add(cur);
+      top = cur;
+      if (!cur.parentNode) break;
+      cur = cur.parentNode;
+    }
+    return top;
+  };
+  const view = {
+    get styleKernelMode() { return 'kernel'; },
+    get kernelFacade() { return harness.kernel; },
+    resolveTree: (root, opts) => harness.resolveTree(root, resolveOptionsOf(opts)),
+    resolveNode: (node, opts) => {
+      harness.resolveTree(rootOf(node), resolveOptionsOf(opts));
+      return harness.getStyleRecordV2(node);
+    },
+    resolvePseudo: (node, pseudo, opts) => {
+      harness.resolveTree(rootOf(node), resolveOptionsOf(opts));
+      return harness.getStyleRecordV2(node, pseudo);
+    },
+    getStyleRecordV2: (node, pseudo) => harness.getStyleRecordV2(node, pseudo),
+    getStyleRecordV2SideTables: () => harness.getStyleRecordV2SideTables(),
+    getComputedBox: (node, pseudo) => harness.getComputedBox(node, pseudo),
+    getPseudoContent: (node, pseudo, opts) => harness.getPseudoContent(node, pseudo, resolveOptionsOf(opts)),
+    getPseudoRules: (...args) => harness.getPseudoRules(...args),
+    getRawCustom: (node, pseudo, opts) => harness.getRawCustom(node, pseudo, opts),
+    invalidate: () => 0,
+    invalidateAll: () => harness.invalidateAll(),
+    dispose: () => harness.dispose(),
+  };
+  class KernelCustomCache extends Map {
+    get(node) {
+      const rawCustom = harness.getRawCustom(node);
+      return rawCustom instanceof Map ? { rawCustom } : undefined;
+    }
+  }
+  class KernelPseudoCustomCache extends Map {
+    get(node) {
+      const byPseudo = new Map();
+      for (const pseudo of harness.pseudoElementNames) {
+        const rawCustom = harness.getRawCustom(node, pseudo);
+        if (rawCustom instanceof Map) byPseudo.set(pseudo, { rawCustom });
+      }
+      return byPseudo;
+    }
+  }
+  Object.defineProperty(view, '_cache', { value: new KernelCustomCache(), enumerable: false });
+  Object.defineProperty(view, '_pseudoCache', { value: new KernelPseudoCustomCache(), enumerable: false });
+  return view;
+}
+
+function makeResolver(cssTexts) {
+  return kernelResolver(cssTexts);
 }
 
 // M991 single-resolver semantics: games load CSS via
@@ -85,7 +146,8 @@ test('M991: stylesheet text for a <link> compiled into the borrowed resolver dri
   assert.equal(s.getPropertyValue('--tone'), '#0af');
   assert.equal(s.paddingLeft, '12px');
   assert.equal(s.color, 'rgb(0, 170, 255)');
-  assert.equal(el.styleRecord, resolver._cache.get(el).record, 'record is stamped on the same live node');
+  const row = resolver.getStyleRecordV2(el);
+  assert.ok(row instanceof Uint32Array && row.length === 128, 'kernel resolver returns the 128-word v2 row for the live node');
   host.dispose();
 });
 
@@ -187,7 +249,7 @@ test('M991: lazily supplied assembly resolver is adopted when it lands and drive
     '<html><head><link rel="stylesheet" href="./game.css"></head>'
     + '<body><div class="card" id="x"></div></body></html>',
   );
-  const emptyResolver = new StyleResolver();
+  const emptyResolver = makeResolver([]);
   const fetchedResolver = makeResolver(['.card { display: flex; }']);
   let supplied = emptyResolver;
   const host = createAirWebHost({
@@ -214,7 +276,7 @@ test('M991: lazily supplied resolver resolves the same live node (no tree mappin
   ]);
   const liveEl = doc.getElementById('live');
 
-  let supplied = new StyleResolver();
+  let supplied = makeResolver([]);
   const host = createAirWebHost({
     doc,
     viewport: VIEWPORT,
@@ -231,7 +293,8 @@ test('M991: lazily supplied resolver resolves the same live node (no tree mappin
   assert.equal(s.fontSize, '24px');
   assert.equal(s.transform, 'matrix(1, 0, 0, 1, 6, 0)');
   assert.equal(s.getPropertyValue('--tone'), 'blue');
-  assert.equal(liveEl.styleRecord, resolver._cache.get(liveEl).record, 'record stamped on the live node itself');
+  const liveRow = resolver.getStyleRecordV2(liveEl);
+  assert.ok(liveRow instanceof Uint32Array && liveRow.length === 128, 'kernel v2 row resolves on the live node itself');
   host.dispose();
 });
 
