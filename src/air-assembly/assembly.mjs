@@ -143,8 +143,8 @@
  *     closed at frame time (`KERNEL_UNAVAILABLE` / typed adapter error); there is no
  *     silent JS fallback. The normalized mode is always forwarded to runtime deps,
  *     including when the option was omitted.
- *   - `options.renderPlanMode: 'js'` keeps the pure-JS `buildRenderPlan` frame path byte-identical.
- *     Invalid `renderPlanMode` values fail closed at construction with
+ *   - `options.renderPlanMode` accepts `'kernel'` or undefined/null only; `'js'`
+ *     is retired and fails closed at construction with
  *     `AirAssemblyError(INVALID_OPTIONS)`.
  *
  * Pseudo-elements (M573):
@@ -248,8 +248,10 @@
  *     remaining facade gaps (`getBoxExtras`, `getTableSpan`, `getCalcLengths`,
  *     `getMathLengthDecomps`, `getSideTables`, `setRules`, JS-private
  *     `_lookup*`/`_tables`/`_cache` introspection) are omitted from the view:
- *     assembly/runtime providers gated on those members are not installed
- *     instead of being routed to the JS cascade.
+ *     assembly/runtime providers gated on those members are not installed.
+ *     Filter and backdrop-filter chains are emitted by the Rust style kernel
+ *     cascade into StyleRecord v2 ref words 112/113 and v2 side tables, and
+ *     render-plan-core stages them directly from those side tables (M562).
  *   - W3.5 S3 render unlock (M347): kernel mode renders. `styleOf` serves the
  *     128-word v2 rows (`styles` stays null; runtime v2-native access, M340
  *     S2), the render plan normalizes v2-only rows with the UST1 side tables
@@ -340,8 +342,8 @@ import {
 } from '../air-style/kernel-resolver.mjs';
 import { STYLE_KERNEL_RESOLVER_ERROR } from '../air-style/kernel-common.mjs';
 import { getStyleRecordV2Interner } from '../air-style/style-record-v2-emit.mjs';
-import { parseFilterList } from '../air-style/values.mjs';
 import {
+  VALUE_CORE_ADAPTER_ERROR,
   VALUE_CORE_REQUIRED_EXPORTS,
   ValueCoreAdapterError,
   getValueCoreAdapterProvider,
@@ -407,9 +409,7 @@ function isPlainObject(value) {
 // retired and fails closed with AirAssemblyError(INVALID_OPTIONS). No JS
 // cascade fallback is provided: a missing binding, missing STYLE capability,
 // malformed rules or a facade construction failure fail closed with
-// AirAssemblyError. STYLE_KERNEL_MODE_JS stays exported as the historical
-// string so the module's named export surface is unchanged.
-export const STYLE_KERNEL_MODE_JS = 'js';
+// AirAssemblyError.
 export const STYLE_KERNEL_MODE_KERNEL = 'kernel';
 const STYLE_CORE_CAP_STYLE = 1 << 2;
 
@@ -422,11 +422,9 @@ function normalizeStyleKernelModeOption(value) {
   );
 }
 
-// M266/M387: render-plan mode forwarding (M259 runtime deps). Default
-// 'kernel' routes the frame path through the production staging adapter;
-// explicit 'js' keeps the pure-JS buildRenderPlan frame path byte-identical.
-// No silent JS fallback in production.
-export const RENDER_PLAN_MODE_JS = 'js';
+// M266/M387/M482: render-plan mode forwarding (M259 runtime deps). Kernel is
+// the only render-plan mode: undefined/null resolve to 'kernel', and 'js' (the
+// retired pure-JS buildRenderPlan planner) fails closed with INVALID_OPTIONS.
 export const RENDER_PLAN_MODE_KERNEL = 'kernel';
 
 function describeRenderPlanOptionValue(value) {
@@ -440,10 +438,16 @@ function describeRenderPlanOptionValue(value) {
 
 function normalizeRenderPlanModeOption(value) {
   if (value === undefined || value === null) return RENDER_PLAN_MODE_KERNEL;
-  if (value === RENDER_PLAN_MODE_JS || value === RENDER_PLAN_MODE_KERNEL) return value;
+  if (value === RENDER_PLAN_MODE_KERNEL) return RENDER_PLAN_MODE_KERNEL;
+  if (value === 'js') {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      `createAir1RuntimeAssembly: options.renderPlanMode 'js' is retired and the kernel render-plan adapter is the only production render-plan mode (expected 'kernel' or omitted), got ${describeRenderPlanOptionValue(value)}`,
+    );
+  }
   throw airAssemblyError(
     AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-    `createAir1RuntimeAssembly: options.renderPlanMode must be 'js' or 'kernel', got ${describeRenderPlanOptionValue(value)}`,
+    `createAir1RuntimeAssembly: options.renderPlanMode must be 'kernel' (or omitted); got ${describeRenderPlanOptionValue(value)}`,
   );
 }
 
@@ -614,11 +618,10 @@ function sameViewport(a, b) {
 // paints at most N refresh resolves for N missing nodes — linear in the
 // missing set, never re-resolving the same node within one frame. The
 // generation bumps on every `handle.renderFrame` entry. The recovered raw text
-// is re-parsed through the bound value-core adapter when a value core provider
-// is installed (M540) and falls back to `parseFilterList` (values.mjs) when
-// unbound, so valid chains surface exactly as the resolver would emit them
-// while `none` / invalid values stay `[]`; typed `ValueCoreAdapterError`
-// kernel failures propagate instead of being swallowed. When the winning
+// is parsed exclusively through the value-core kernel `parseFilterList` adapter
+// (M540/M562); an unbound adapter fails closed with `ValueCoreAdapterError`, and
+// typed kernel failures propagate instead of degrading to `none` or a JS parse.
+// Invalid CSS filter syntax yields `null` (no chain recovered). When the winning
 // declaration is the CSS-wide `inherit` keyword, the value is read from the
 // nearest ancestor side entry instead (its effective map is freshly computed
 // for ancestors the plan already visited). Records that already carry a
@@ -879,43 +882,38 @@ function backdropFilterOptsForEntry(entry, viewport, resolver) {
   }
 }
 
-const BACKDROP_PARSE_CACHE_LIMIT = 1024;
-
-// M540: lazy value-core routing for recovered backdrop chains (mirrors M527).
-// When a value core provider is bound, the Rust values-parse kernel replaces
-// the canonical `parseFilterList` oracle with the same `{ currentColor,
-// lengthCtx }` option shape. Adapter `null` (kernel status 1/2) matches the
-// oracle's null-on-invalid contract; typed `ValueCoreAdapterError` kernel
-// failures propagate untouched instead of being folded into a silent JS parse.
+// M540/M562: filter chains are parsed exclusively by the bound value-core
+// kernel `parseFilterList` with the same `{ currentColor, lengthCtx }` option
+// shape. Adapter `null` (kernel status 1/2) means invalid CSS filter syntax and
+// stays `null`; an unbound adapter throws fail-closed `ValueCoreAdapterError`
+// instead of falling back to a JS parser, and typed kernel faults propagate.
 function parseBackdropFilterList(raw, opts) {
   const adapter = resolveValueCoreAdapter();
-  if (adapter !== null) {
-    const canonicalOpts = {};
-    if (opts && typeof opts === 'object') {
-      if (opts.currentColor !== undefined) canonicalOpts.currentColor = opts.currentColor;
-      if (opts.lengthCtx !== undefined) canonicalOpts.lengthCtx = opts.lengthCtx;
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      'assembly filter parse requires a bound value core adapter: resolveValueCoreAdapter() returned null (no JS parseFilterList fallback)',
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation: 'parseFilterList', reason: 'adapter-unbound' },
+    );
+  }
+  const canonicalOpts = {};
+  if (opts && typeof opts === 'object') {
+    if (opts.currentColor !== undefined && opts.currentColor !== null) {
+      const cc = opts.currentColor;
+      canonicalOpts.currentColor = { r: cc.r, g: cc.g, b: cc.b, a: cc.a };
     }
-    return adapter.parseFilterList(raw, canonicalOpts);
-  }
-  return parseFilterList(raw, opts);
-}
-
-function cachedParseBackdropFilter(raw, parseCache, opts) {
-  try {
-    if (parseCache && parseCache.has(raw)) return parseCache.get(raw);
-  } catch (_parseCacheReadError) {
-    // Hostile cache read: fall through to a fresh parse.
-  }
-  const parsed = parseBackdropFilterList(raw, opts);
-  try {
-    if (parseCache) {
-      if (parseCache.size >= BACKDROP_PARSE_CACHE_LIMIT) parseCache.clear();
-      parseCache.set(raw, parsed);
+    if (opts.lengthCtx !== undefined && opts.lengthCtx !== null && typeof opts.lengthCtx === 'object') {
+      const lc = opts.lengthCtx;
+      canonicalOpts.lengthCtx = {
+        parentFontSize: lc.parentFontSize,
+        rootFontSize: lc.rootFontSize,
+        viewport: lc.viewport && typeof lc.viewport === 'object'
+          ? { width: lc.viewport.width, height: lc.viewport.height }
+          : undefined,
+      };
     }
-  } catch (_parseCacheWriteError) {
-    // Best-effort cache write.
   }
-  return parsed;
+  return adapter.parseFilterList(raw, canonicalOpts);
 }
 
 function isCssWideKeywordValue(raw) {
@@ -1012,7 +1010,7 @@ function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recov
       if (raw === null || typeof raw !== 'string' || raw.trim() === '') return extras;
       if (raw.trim().toLowerCase() === 'none') return extras;
       const opts = backdropFilterOptsForEntry(entry, viewport, resolver);
-      const parsed = cachedParseBackdropFilter(raw, caches && caches.parseCache, opts);
+      const parsed = parseBackdropFilterList(raw, opts);
       if (!Array.isArray(parsed) || parsed.length === 0) return extras;
       const base = extras && typeof extras === 'object' ? extras : {
         objectFit: 'fill',
@@ -1071,7 +1069,7 @@ function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recov
     if (raw.trim().toLowerCase() === 'none') return extras;
 
     const opts = backdropFilterOptsForEntry(entry, viewport, resolver);
-    const parsed = cachedParseBackdropFilter(raw, caches && caches.parseCache, opts);
+    const parsed = parseBackdropFilterList(raw, opts);
     if (!Array.isArray(parsed) || parsed.length === 0) return extras;
     const base = extras && typeof extras === 'object' ? extras : {
       objectFit: 'fill',
@@ -2281,15 +2279,13 @@ function withSeededKernelSideTablePools(resolver) {
  * @param {string[]} [options.cssTexts] removed: non-empty CSS texts fail closed
  *   with `AirAssemblyError(INVALID_OPTIONS)` (runtime CSS text compilation
  *   is gone; bake rules with bake-rules.mjs).
- * @param {Uint8Array|ArrayBuffer|object} options.precompiledRules REQUIRED precompiled APR1
- *   CSS rule table bytes or an already-decoded `{ version: 1, rules }` table. The
- *   decoded rules (materialized selector ASTs, no selector string tokenization) feed
- *   `StyleResolver.setRules` directly after `BASE_HIDE_RULES`, and the clip/backdrop
- *   recovery lists and `setKeyframes` wiring keep the same assembly steps as the
- *   former text-compiled path. Missing, malformed or truncated bytes or a malformed
- *   table fail closed with `AirAssemblyError(CSS_TEXT_INVALID)`. Live DOM mutations
- *   (class / attribute / inline-style changes and pseudo states) still resolve
- *   incrementally on the same resolver. Static `@keyframes` and `@import` are not
+ * @param {Uint8Array|ArrayBuffer} options.precompiledRules REQUIRED precompiled APR1
+ *   v1 rule table bytes (decoded rule tables fail closed with
+ *   `AirAssemblyError(CSS_TEXT_INVALID)` in kernel style mode). The kernel style
+ *   facade decodes the APR1 bytes directly. Missing, malformed or truncated
+ *   bytes fail closed with `AirAssemblyError(CSS_TEXT_INVALID)`. Live DOM
+ *   mutations (class / attribute / inline-style changes and pseudo states)
+ *   resolve incrementally on the kernel facade. Static `@keyframes` and `@import` are not
  *   representable in APR1 (see the offline baker's diagnostics); `cssStats.precompiled`
  *   marks the path and `precompiledDiagnosticsCount` mirrors the table's diagnostics.
  * @param {'kernel'} [options.styleKernelMode='kernel'] M260 style kernel mode.
@@ -2324,12 +2320,12 @@ function withSeededKernelSideTablePools(resolver) {
  *   `allowNodeErrors`, ...). When it carries no kernel source, the validated
  *   unified-core binding (`unifiedCore`/`layoutCore`/`core`) is used when it
  *   advertises the STYLE capability bit.
- * @param {'js'|'kernel'} [options.renderPlanMode='kernel'] M266/M387 render-plan mode forwarded
- *   to runtime `deps.renderPlanMode` (M259). `'kernel'` (default since M387) selects
- *   the production staging adapter (`src/air-runtime/render-plan-core.mjs`), resolving
- *   its core adapter from `options.renderPlanCore` / `options.renderPlanKernel` or a
- *   RENDER-capable unified-core binding; explicit `'js'` keeps the pure-JS
- *   `buildRenderPlan` frame path byte-identical. Invalid values fail closed with
+ * @param {'kernel'} [options.renderPlanMode='kernel'] M266/M387 render-plan mode forwarded
+ *   to runtime `deps.renderPlanMode` (M259). `'kernel'` (default since M387; kernel-only
+ *   since M482) selects the production staging adapter
+ *   (`src/air-runtime/render-plan-core.mjs`), resolving its core adapter from
+ *   `options.renderPlanCore` / `options.renderPlanKernel` or a RENDER-capable
+ *   unified-core binding. `'js'` and all other non-kernel values fail closed with
  *   `AirAssemblyError(INVALID_OPTIONS)`.
  * @param {string} [options.baseUrl]
  * @param {{width:number,height:number,dpr?:number}|Function} [options.viewport]
@@ -2455,6 +2451,7 @@ export function createAir1RuntimeAssembly(options = {}) {
     );
   }
   const renderPlanMode = normalizeRenderPlanModeOption(options.renderPlanMode);
+  const styleKernelMode = normalizeStyleKernelModeOption(options.styleKernelMode);
 
   const providedDoc = options.doc !== undefined && options.doc !== null ? options.doc : null;
   if (providedDoc !== null
@@ -2488,7 +2485,6 @@ export function createAir1RuntimeAssembly(options = {}) {
       'createAir1RuntimeAssembly: options.precompiledRules (APR1 bytes or decoded rule table) is required; runtime CSS text compilation is removed (bake rules with bake-rules.mjs)',
     );
   }
-  const styleKernelMode = normalizeStyleKernelModeOption(options.styleKernelMode);
   const styleKernelOptions = normalizeStyleKernelOptions(options.styleKernel);
   const composite = normalizeComposite(options.composite);
   const compositeOptions = normalizeCompositeOptions(options.compositeOptions);

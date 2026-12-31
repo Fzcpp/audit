@@ -11,9 +11,9 @@
 //    background-color / font-size via `getStyleRecordV2`), exposes
 //    `handle.styleKernelMode === 'kernel'`, resolves `handle.ready` ok, keeps
 //    the lazy content-delegate `getPseudoContent` path, and renders.
-// 3. `src/air-assembly/assembly.mjs` keeps its exact named-export set vs the
-//    tower base (including the historical `STYLE_KERNEL_MODE_JS` constant), has
-//    0 `node:` imports, and stays LF-only.
+// 3. `src/air-assembly/assembly.mjs` keeps its named-export set minus the
+//    retired `STYLE_KERNEL_MODE_JS` / `RENDER_PLAN_MODE_JS` constants (M562),
+//    has 0 `node:` imports, and stays LF-only.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -39,9 +39,7 @@ const VIEWPORT = { width: 800, height: 600, dpr: 1 };
 const CORE_WASM_REL = 'crates/audit-core/dist-v5/audit_core.wasm';
 const EXPECTED_NAMED_EXPORTS = [
   'AIR1_ASSEMBLY_VERSION',
-  'RENDER_PLAN_MODE_JS',
   'RENDER_PLAN_MODE_KERNEL',
-  'STYLE_KERNEL_MODE_JS',
   'STYLE_KERNEL_MODE_KERNEL',
   'createAir1RuntimeAssembly',
   'decodePrecompiledRules',
@@ -136,19 +134,23 @@ test('M508 assembly rejects styleKernelMode js and every other non-kernel value 
 });
 
 test('M508 assembly rejects styleKernelMode js through the test helper passthrough too', () => {
-  const options = baseOptions({ styleKernelMode: 'js' });
+  // helpers.mjs defaults omitted renderPlanMode to 'js' (itself retired); pass
+  // explicit kernel renderPlanMode and APR1 bytes so the styleKernelMode check
+  // is what rejects the call.
+  const options = baseOptions({ styleKernelMode: 'js', renderPlanMode: 'kernel' });
   expectInvalidOptions(() => createHelperAssembly(options), 'helper passthrough');
   const baked = bakeCssTextsToPrecompiledTable(['.box { width: 120px; height: 40px }']);
   expectInvalidOptions(
     () => createHelperAssembly({
       platform: createFakePlatform({ gl: createMockGL2({}), viewport: VIEWPORT }),
       doc: buildDocumentFromHtml('<div class="box">hi</div>'),
-      precompiledRules: baked.table,
+      precompiledRules: baked.bytes,
       unifiedCore: distV5Core(),
       fontAsset: testFontAsset(),
+      renderPlanMode: 'kernel',
       styleKernelMode: 'js',
     }),
-    'helper decoded-table path',
+    'helper APR1 bytes path',
   );
 });
 
@@ -242,13 +244,14 @@ test('M508 kernel-mode assembly resolves v2 rows from the Rust style kernel and 
 // 3. Source invariants: exports unchanged, no node: imports, LF
 // ---------------------------------------------------------------------------
 
-test('M508 assembly.mjs named exports are identical to the tower base', async () => {
+test('M508/M562 assembly.mjs named exports equal the tower base minus the two retired js mode constants', async () => {
   const current = await import(pathToFileURL(ASSEMBLY_PATH).href);
   assert.deepEqual(Object.keys(current).sort(), EXPECTED_NAMED_EXPORTS, 'current named export set');
-  assert.equal(current.STYLE_KERNEL_MODE_JS, 'js', 'historical js constant stays exported unchanged');
+  assert.equal('STYLE_KERNEL_MODE_JS' in current, false, 'STYLE_KERNEL_MODE_JS export removed');
+  assert.equal('RENDER_PLAN_MODE_JS' in current, false, 'RENDER_PLAN_MODE_JS export removed');
   assert.equal(current.STYLE_KERNEL_MODE_KERNEL, 'kernel');
+  assert.equal(current.RENDER_PLAN_MODE_KERNEL, 'kernel');
 
-  // Compare the export surface against the tower base source (`git show`).
   const baseSource = execFileSync('git', ['show', 'audit-tower-base:src/air-assembly/assembly.mjs'], {
     cwd: AUDIT_ROOT,
     encoding: 'utf8',
@@ -257,19 +260,22 @@ test('M508 assembly.mjs named exports are identical to the tower base', async ()
   const baseExports = [...baseSource.matchAll(/^export\s+(?:const|function|class)\s+([A-Za-z0-9_$]+)/gm)]
     .map((match) => match[1]);
   const hasDefault = /^export\s+default\s+/m.test(baseSource);
-  const baseSet = [...baseExports, ...(hasDefault ? ['default'] : [])].sort();
-  assert.deepEqual(Object.keys(current).sort(), baseSet, 'named export set matches base exactly');
+  const baseSet = [...baseExports, ...(hasDefault ? ['default'] : [])]
+    .filter((name) => name !== 'STYLE_KERNEL_MODE_JS' && name !== 'RENDER_PLAN_MODE_JS')
+    .sort();
+  assert.deepEqual(Object.keys(current).sort(), baseSet, 'named export set matches base minus retired js constants');
   assert.equal(baseSource.includes('\r'), false, 'base source is LF');
 });
 
-test('M508 assembly.mjs has 0 node: imports and LF line endings', () => {
+test('M508/M562 assembly.mjs has 0 node: imports, no retired js mode constants, and LF line endings', () => {
   const bytes = fs.readFileSync(ASSEMBLY_PATH);
   const source = bytes.toString('utf8');
   assert.equal(/\bfrom\s+['"]node:/.test(source), false, 'no node: module imports');
   assert.equal(/\brequire\(\s*['"]node:/.test(source), false, 'no node: require calls');
   assert.equal(source.includes('\r'), false, 'LF-only line endings');
   assert.equal(bytes.includes(0x0d), false, 'no CR bytes');
-  assert.match(source, /export const STYLE_KERNEL_MODE_JS = 'js';/, 'historical js constant stays exported');
+  assert.equal(/export\s+const\s+STYLE_KERNEL_MODE_JS\b/.test(source), false, 'STYLE_KERNEL_MODE_JS not exported');
+  assert.equal(/export\s+const\s+RENDER_PLAN_MODE_JS\b/.test(source), false, 'RENDER_PLAN_MODE_JS not exported');
   assert.match(source, /export const STYLE_KERNEL_MODE_KERNEL = 'kernel';/);
   assert.equal(/styleKernelMode === STYLE_KERNEL_MODE_JS/.test(source), false, 'no js-mode branch remains');
   assert.equal(/styleKernelMode must be 'js' or 'kernel'/.test(source), false, 'stale js-or-kernel error text removed');
