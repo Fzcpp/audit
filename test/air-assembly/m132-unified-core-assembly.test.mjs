@@ -258,7 +258,7 @@ test('without the RENDER namespace capability no render-plan core adapter is wir
 test('renderPlanMode "js" and legacy wasm options are rejected fail-closed', () => {
   assert.throws(
     () => createAssembly({ unifiedCore: buildCoreHandle().handle, renderPlanMode: 'js' }),
-    (err) => err.name === 'AirAssemblyError' && err.code === AIR_ASSEMBLY_ERROR.RUNTIME_FAILED,
+    (err) => err.name === 'AirAssemblyError' && err.code === AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
   );
   for (const extra of [{ legacyWasm: true }, { layoutWasmUrl: 'https://games.test/layout.wasm' }]) {
     assert.throws(

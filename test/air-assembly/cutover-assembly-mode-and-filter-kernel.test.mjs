@@ -29,7 +29,7 @@
 //   into `filter: none` by the extras helper's catch), and invalid CSS filter
 //   syntax still yields `null` / leaves the chain unchanged without throwing.
 
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -42,7 +42,26 @@ import { AIR_ASSEMBLY_ERROR, AirAssemblyError } from '../../src/air-assembly/err
 import { SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
+
+const cssomCoreBytes = fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const cssomCoreExports = new WebAssembly.Instance(new WebAssembly.Module(cssomCoreBytes), {}).exports;
+const cssomInlineAdapter = createInlineCoreAdapter({ exports: cssomCoreExports, memory: cssomCoreExports.memory });
+let priorInlineProvider = null;
+
+before(() => {
+  priorInlineProvider = getInlineCoreAdapterProvider();
+  setInlineCoreAdapterProvider(cssomInlineAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+});
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import {
   VALUE_CORE_ADAPTER_ERROR,
@@ -309,7 +328,7 @@ test('M562 (b) element filter & backdrop-filter come from style-kernel v2 rows/s
   const handle = createAir1RuntimeAssembly(makeAssemblyOptions({
     doc,
     valueCore: adapter,
-    inlineCore: null,
+    inlineCore: createInlineCoreAdapter({ exports: cssomCoreExports, memory: cssomCoreExports.memory }),
     unifiedCore: binding,
     composite: capture.composite,
   }, ['#box { width: 120px; height: 40px; background: #204060; }']));
@@ -363,7 +382,7 @@ test('M562 (b) element filter & backdrop-filter come from style-kernel v2 rows/s
   const handle2 = createAir1RuntimeAssembly(makeAssemblyOptions({
     doc: buildDocumentFromHtml('<div id="box" style="width:100px;height:30px;background:#102030;filter:blur(3px)"></div>'),
     valueCore: a2,
-    inlineCore: null,
+    inlineCore: createInlineCoreAdapter({ exports: cssomCoreExports, memory: cssomCoreExports.memory }),
     unifiedCore: b2,
     composite: capture2.composite,
   }));
@@ -392,7 +411,7 @@ test('M562 (b2) ::before filter comes from style kernel side tables and renders 
     const handle = createAir1RuntimeAssembly(makeAssemblyOptions({
       doc: buildDocumentFromHtml('<div id="box" class="pb"></div>'),
       valueCore: bind ? binding : null,
-      inlineCore: null,
+      inlineCore: createInlineCoreAdapter({ exports: cssomCoreExports, memory: cssomCoreExports.memory }),
       unifiedCore: binding,
       composite: capture.composite,
     }, ['.pb::before { content: "x"; display: block; width: 30px; height: 20px; background: #ff0000; filter: blur(2px); }']));
@@ -440,7 +459,7 @@ test('M562 (b3) invalid CSS filter syntax stays none/empty without throwing on a
   const handle = createAir1RuntimeAssembly(makeAssemblyOptions({
     doc,
     valueCore: binding,
-    inlineCore: null,
+    inlineCore: createInlineCoreAdapter({ exports: cssomCoreExports, memory: cssomCoreExports.memory }),
     unifiedCore: binding,
     composite: capture.composite,
   }));
@@ -488,7 +507,7 @@ test('M562 (P1-1) specificity & !important filter:none losers never re-parse los
       const handle = createAir1RuntimeAssembly(makeAssemblyOptions({
         doc: buildDocumentFromHtml(scenario.html),
         valueCore: mode === 'unbound' ? null : binding,
-        inlineCore: null,
+        inlineCore: createInlineCoreAdapter({ exports: cssomCoreExports, memory: cssomCoreExports.memory }),
         unifiedCore: mode === 'unbound' ? binding : binding,
         composite: capture.composite,
       }, scenario.rules));
@@ -538,7 +557,7 @@ test('M562 (P1-3) plain non-filter pages make zero air_style_value_parse_filter 
     const handle = createAir1RuntimeAssembly(makeAssemblyOptions({
       doc: buildDocumentFromHtml('<div id="box" style="width:80px;height:30px;background:#204060"><span style="color:#ffffff">hi</span></div>'),
       valueCore: bind ? binding : null,
-      inlineCore: null,
+      inlineCore: createInlineCoreAdapter({ exports: cssomCoreExports, memory: cssomCoreExports.memory }),
       unifiedCore: binding,
       composite: capture.composite,
     }));
@@ -691,7 +710,7 @@ test('M562 (d2) unbound scope on real assembly keeps filters driven by kernel si
   const handle = createAir1RuntimeAssembly(makeAssemblyOptions({
     doc,
     valueCore: null,
-    inlineCore: null,
+    inlineCore: createInlineCoreAdapter({ exports: cssomCoreExports, memory: cssomCoreExports.memory }),
     unifiedCore: binding,
   }));
   try {
