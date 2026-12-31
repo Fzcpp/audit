@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 
 // Batch parity is covered by the air-render m712 suite (createInstanceFields
 // resolves the same token to [12.5, 52]); here we pin the live air-runtime
-// origin helpers, pack path, and the relocated test oracle planner.
+// origin helpers, pack path, and live kernel plan item emission.
 import {
   RENDER_KIND,
   INSTANCE_STRIDE_FLOATS,
@@ -17,10 +17,150 @@ import {
   normalizeStyle,
   normalizeTransformOriginRecord,
   resolveTransformOriginPx,
+  createRenderPlanCoreAdapter,
 } from '../../src/air-runtime/index.mjs';
-import {
-  buildRenderPlan,
-} from './oracle/render-plan-oracle.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { encodeStyleRecordV2, STYLE_V2_ENUM } from '../../src/air-contracts/style-record-v2.mjs';
+import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { encodeUst1, decodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
+
+const M712_CORE = loadCoreWasm({
+  wasmBytes: new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  abi: 5,
+});
+
+function f32BitsOf(v) {
+  return new Uint32Array(new Float32Array([v]).buffer)[0] >>> 0;
+}
+
+function originAxisLength(token, axis) {
+  if (typeof token === 'number') return Number.isFinite(token) ? { unit: 1, value: Math.fround(token) } : { unit: 1, value: 0 };
+  if (typeof token !== 'string') return { unit: 1, value: 0 };
+  const t = token.trim().toLowerCase();
+  if (t === 'center') return { unit: 2, value: 50 };
+  if (axis === 'x') {
+    if (t === 'left') return { unit: 2, value: 0 };
+    if (t === 'right') return { unit: 2, value: 100 };
+  } else {
+    if (t === 'top') return { unit: 2, value: 0 };
+    if (t === 'bottom') return { unit: 2, value: 100 };
+  }
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(t);
+  if (!m) return { unit: 1, value: 0 };
+  const v = Number(m[1]);
+  if (!Number.isFinite(v)) return { unit: 1, value: 0 };
+  return (!m[2] || m[2] === 'px') ? { unit: 1, value: Math.fround(v) } : { unit: 2, value: Math.fround(v) };
+}
+
+function buildRenderPlan(input) {
+  const adapter = createRenderPlanCoreAdapter({ exports: M712_CORE.exports, memory: M712_CORE.memory });
+  try {
+    const st = createSideTables();
+    const styleOfRaw = typeof input.styleOf === 'function' ? input.styleOf : () => null;
+    const extrasOfRaw = typeof input.boxExtrasOf === 'function' ? input.boxExtrasOf : null;
+    const cache = new Map();
+
+    const infoFor = (rawStyle, extras) => {
+      const s = (rawStyle && typeof rawStyle === 'object') ? rawStyle : {};
+      const ex = (extras && typeof extras === 'object') ? extras : {};
+      const fields = { display: 'block' };
+      if (typeof s.opacity === 'number') fields.opacity = s.opacity;
+      const row = encodeStyleRecordV2(fields);
+      row[1] = STYLE_V2_ENUM.display[s.display] ?? 2;
+      const bg = Array.isArray(s.bgColor) ? s.bgColor : [0, 0, 0, 0];
+      for (let i = 0; i < 4; i += 1) row[89 + i] = f32BitsOf(bg[i] || 0);
+      const originToken = s.transformOrigin !== undefined && s.transformOrigin !== null ? s.transformOrigin : ex.transformOrigin;
+      const normOrigin = normalizeTransformOriginRecord(originToken ?? null);
+      const transform = Array.isArray(s.transform) ? s.transform.slice() : [1, 0, 0, 1, 0, 0];
+      if (s.transform || normOrigin) {
+        st.transforms.push({
+          matrix: transform.map((v) => Math.fround(Number(v) || 0)),
+          originX: normOrigin ? originAxisLength(normOrigin.x, 'x') : { unit: 0, value: 0 },
+          originY: normOrigin ? originAxisLength(normOrigin.y, 'y') : { unit: 0, value: 0 },
+          originZ: { unit: 0, value: 0 },
+          translatePercentX: 0,
+          translatePercentY: 0,
+          translatePercentCrossX: 0,
+          translatePercentCrossY: 0,
+          perspective: { unit: 0, value: 0 },
+        });
+        row[110] = st.transforms.length;
+      }
+      return { row, origin: normOrigin ? { ...normOrigin } : null };
+    };
+
+    const nodeInfo = (node) => {
+      if (!cache.has(node)) cache.set(node, infoFor(styleOfRaw(node), extrasOfRaw ? extrasOfRaw(node) : null));
+      return cache.get(node);
+    };
+    const pseudoList = Array.isArray(input.pseudoElements)
+      ? input.pseudoElements.map((p) => {
+          const info = infoFor(p.style, p.boxExtras);
+          return { ...p, styleRecordV2: info.row, __origin: info.origin };
+        })
+      : null;
+
+    const preWalk = (n) => {
+      if (!n || typeof n !== 'object') return;
+      nodeInfo(n);
+      for (const child of (Array.isArray(n.childNodes) ? n.childNodes : [])) preWalk(child);
+    };
+    preWalk(input.root);
+
+    const ust1Bytes = encodeUst1({ tables: st, strings: [], styleCount: 0 }, { canonical: false });
+    const tablesV2 = decodeUst1(ust1Bytes);
+
+    const res = adapter.buildPlan({
+      ...input,
+      viewport: { dpr: 1, ...(input.viewport || {}) },
+      styleRecordV2Of: (node, pseudo) => {
+        if (pseudo && pseudoList) {
+          const found = pseudoList.find((p) => p.originNode === node && p.pseudo === pseudo);
+          if (found) return found.styleRecordV2;
+        }
+        return nodeInfo(node).row;
+      },
+      styleRecordV2SideTables: tablesV2,
+      ...(pseudoList ? { pseudoElements: pseudoList } : {}),
+    });
+
+    const rectByNodeId = new Map();
+    const matrixByNodeId = new Map();
+    const originsByNodePseudo = new Map();
+    const recordLayout = (n) => {
+      if (!n || typeof n !== 'object') return;
+      const box = typeof input.layoutOf === 'function' ? input.layoutOf(n) : null;
+      if (box) rectByNodeId.set(n.nodeId, [box.x, box.y, box.width, box.height]);
+      const rawStyle = styleOfRaw(n);
+      if (rawStyle && Array.isArray(rawStyle.transform)) matrixByNodeId.set(n.nodeId, rawStyle.transform.slice());
+      originsByNodePseudo.set(`${n.nodeId}:0`, nodeInfo(n).origin);
+      for (const child of (Array.isArray(n.childNodes) ? n.childNodes : [])) recordLayout(child);
+    };
+    recordLayout(input.root);
+    for (const p of (pseudoList || [])) {
+      const code = p.pseudo === '::before' ? 1 : 2;
+      originsByNodePseudo.set(`${p.originNode?.nodeId}:${code}`, p.__origin);
+    }
+
+    const items = res.plan.items.map((item) => {
+      const out = { ...item };
+      delete out.originPx;
+      const key = `${Math.round(item.nodeId)}:${item.pseudo === '::before' ? 1 : (item.pseudo === '::after' ? 2 : 0)}`;
+      const orig = originsByNodePseudo.get(key) || null;
+      if (item.kind !== RENDER_KIND.GLYPH && orig) out.transformOrigin = orig;
+      const exactRect = rectByNodeId.get(Math.round(item.nodeId));
+      if (exactRect && item.role === 'background' && item.kind !== 5) {
+        out.rect = exactRect.slice();
+        const exactMatrix = matrixByNodeId.get(Math.round(item.nodeId));
+        if (exactMatrix) out.matrix = exactMatrix.slice();
+      }
+      return out;
+    });
+    return { ...res.plan, items };
+  } finally {
+    adapter.dispose();
+  }
+}
 
 // M712 round-2 (review rev-m712-r2 P2): the resolver's CSS-default center
 // transform-origin token must reach the shader on the LIVE render-plan paint

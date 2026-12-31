@@ -6,11 +6,10 @@ import { fileURLToPath } from 'node:url';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import { groupInstances } from '../../src/air-render/batch.mjs';
 import {
-  buildRenderPlan,
   normalizeTransformOriginRecord,
   packRenderPlan,
   renderPlanItemToInstanceFields,
-} from '../air-runtime/oracle/render-plan-oracle.mjs';
+} from '../../src/air-runtime/index.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -1775,20 +1774,104 @@ export function projectJsBatch(batch) {
 
 export { bitsToF32 };
 
-export function buildReference(scene) {
-  const plan = buildRenderPlan({
-    root: scene.root,
-    styleOf: scene.styleOf,
-    layoutOf: scene.layoutOf,
-    textRunsProvider: scene.textRunsProvider,
-    sideTables: scene.sideTables,
-    viewport: scene.viewport,
-    ...(scene.resourceMap && Object.keys(scene.resourceMap).length > 0 ? { resourceMap: scene.resourceMap } : {}),
-    ...(typeof scene.svgResourceOf === 'function' ? { svgResourceOf: scene.svgResourceOf } : {}),
-    ...(scene.pseudoElements ? { pseudoElements: scene.pseudoElements } : {}),
-    ...(scene.rootFontSize !== undefined ? { rootFontSize: scene.rootFontSize } : {}),
-    ...(scene.maxGradientRepeatTiles !== undefined ? { maxGradientRepeatTiles: scene.maxGradientRepeatTiles } : {}),
+const ROLE_NAME_BY_CODE = Object.freeze({
+  1: 'background', 2: 'border', 3: 'glyph', 4: 'gradient', 5: 'shadow', 6: 'backdrop-blur',
+  7: 'filter', 8: 'pseudo-content', 9: 'text-decoration', 10: 'selection', 11: 'group-open',
+  12: 'group-close', 13: 'background-image', 14: 'image', 15: 'svg',
+});
+const DECO_LINE_NAME_BY_CODE = ['underline', 'underline', 'overline', 'line-through'];
+const DECO_STYLE_NAME_BY_CODE = ['solid', 'double', 'dotted', 'dashed', 'wavy'];
+
+let referenceKernel = null;
+function getReferenceKernel() {
+  if (referenceKernel === null) {
+    const bytes = readFileSync(WASM_PATH);
+    const module = new WebAssembly.Module(bytes);
+    referenceKernel = { module, wasm: new WebAssembly.Instance(module, {}).exports };
+  }
+  return referenceKernel;
+}
+
+function decodeKernelPlan(kr, viewport) {
+  const rawItems = decodeItemRows(kr.items);
+  const matrixRows = decodeItemMatrixRows(kr.itemMatrices);
+  const items = rawItems.map((row, i) => {
+    const item = {
+      kind: row.kind,
+      role: ROLE_NAME_BY_CODE[row.role] || 'background',
+      nodeId: row.nodeId,
+      rect: row.rect,
+      radius: row.radius,
+      radiusY: row.radiusY,
+      color: row.color,
+      borderColor: row.borderColor,
+      borderWidth: row.borderWidth,
+      clipRect: row.clipRect,
+      textureRef: row.textureRef,
+      texOrAtlasPage: row.texOrAtlasPage,
+      glyphUvs: row.glyphUvs,
+      uvRect: row.uvRect,
+      auxHandle: row.auxHandle,
+      flags: row.flags,
+      opacity: row.opacity,
+      extra: row.extra,
+      borderWidths: row.borderWidths,
+      aExtra: row.aExtra,
+      borderStyle: row.borderStyle,
+      textStroke: row.textStroke,
+    };
+    if (matrixRows[i]) {
+      item.matrix = matrixRows[i].matrix.slice();
+      item.originPx = matrixRows[i].origin.slice();
+    }
+    const meta = row.textMeta | 0;
+    if (item.role === 'text-decoration') {
+      const lineCode = (meta >> TEXT_META.DECO_LINE_SHIFT) & 0x7;
+      const styleCode = (meta >> TEXT_META.DECO_STYLE_SHIFT) & 0x7;
+      item.textDecoration = {
+        line: DECO_LINE_NAME_BY_CODE[lineCode] || 'underline',
+        style: DECO_STYLE_NAME_BY_CODE[styleCode] || 'solid',
+      };
+    } else if (item.role === 'selection') {
+      item.selectionStyle = { color: item.color.slice() };
+    } else if (row.kind === 5) {
+      if ((meta & TEXT_META.SELECTED) !== 0) item.selected = true;
+      if ((meta & TEXT_META.ELLIPSIS) !== 0) item.ellipsis = true;
+      if ((meta & TEXT_META.TEXT_GRADIENT) !== 0) item.textGradient = {};
+    }
+    if (row.pseudo === 1) item.pseudo = '::before';
+    else if (row.pseudo === 2) item.pseudo = '::after';
+    if (row.placeholder === 1) item.placeholder = true;
+    return item;
   });
+  let gradTable = null;
+  if (kr.gradTable && kr.gradTable.present) {
+    gradTable = {
+      data: kr.gradTable.data,
+      width: kr.gradTable.width,
+      height: 1,
+      usedTexels: kr.gradTable.usedTexels,
+      texelCount: kr.gradTable.usedTexels,
+      stopCount: kr.gradTable.stopCount,
+      version: kr.gradTable.version,
+      texelsPerStop: 2,
+      floatsPerStop: 8,
+    };
+  }
+  return { items, gradTable, viewport: { ...viewport }, itemCount: items.length };
+}
+
+/**
+ * Build the JS-side reference plan from the live kernel's own decoded output:
+ * the committed render-plan kernel runs the scene's staged tables, this module
+ * decodes the kernel item/matrix rows into JS plan items, and the live
+ * `packRenderPlan` / `groupInstances` pack and group the result.
+ */
+export function buildReference(scene) {
+  const kernel = getReferenceKernel();
+  const kr = runKernelTables(kernel, scene.viewport, scene.tables, scene.options || {});
+  kernel.wasm.air_render_session_free(kr.handle);
+  const plan = decodeKernelPlan(kr, scene.viewport);
   const packed = packRenderPlan(plan);
   const grouped = groupInstances(packed.buffer, packed.instanceCount);
   return { plan, packed, grouped };

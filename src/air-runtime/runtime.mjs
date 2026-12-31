@@ -120,7 +120,7 @@
  *     plan), `deps.viewport`,
  *     `deps.now`, `deps.requestFrame`, `deps.cancelFrame`, `deps.bootPrewarmMs`, `deps.packOptions`, `deps.scheduler`.
  *   - `deps.renderPlanMode` (M259/M387/M482): `'kernel'` only. The JS render-plan planner was retired from
- *     src (its code lives in the test oracle `test/air-runtime/oracle/render-plan-oracle.mjs`), so any other
+ *     src (the retired JS planner copy has been removed), so any other
  *     value (including the removed `'js'`) fails closed at option normalization with a typed
  *     `RenderPlanKernelError` (`INVALID_OPTIONS`). The frame build path calls `adapter.buildPlan(input)` from a core
  *     adapter resolved from `deps.renderPlanCore` / `deps.renderPlanKernel` (adapter handle) / `deps.unifiedCore`
