@@ -14,10 +14,11 @@
  *     closestMatch, collectElements/collectMatchingElements parity across
  *     combinators, structural/nth-of-S pseudos, :has, :not/:is/:where/:matches,
  *     attrs, lang/dir, all state pseudos, template inertness and :scope;
- *   - #id / bare-tag fast paths stay on the JS side (no kernel call);
+ *   - #id / bare-tag entry points also route through the bound kernel
+ *     (kernel-first, no JS fast-path shortcut);
  *   - SelectorSyntaxError semantics unchanged with the kernel injected;
- *   - fallback on absent provider / foreign shapes / provider errors, and
- *     module-level provider precedence.
+ *   - fallback on absent provider / provider returning null, fail-closed on
+ *     provider throw / foreign shapes, and module-level provider precedence.
  */
 
 import test, { afterEach } from 'node:test';
@@ -535,18 +536,22 @@ test('M451 document querySelector/querySelectorAll parity across corpus and kern
   }
   assert.ok(counts.queries > 0, 'kernel query export was exercised');
 
-  // Fast paths stay on the JS side (no kernel call).
+  // Kernel-first: the #id and bare-tag entry points also route through the
+  // bound kernel (M533 removed the JS fast-path shortcuts when a kernel is
+  // bound); every query increments the air_style_selector_query spy.
   const before = counts.queries;
   assert.strictEqual(doc.querySelector('#a'), doc.getElementById('a'));
   assert.strictEqual(doc.querySelector('#note'), doc.getElementById('note'));
-  assert.strictEqual(counts.queries, before, '#id document fast path must not call the kernel');
+  assert.ok(counts.queries > before, '#id query must route through the kernel');
+  const beforeTag = counts.queries;
   assert.strictEqual(doc.querySelector('li'), doc.getElementById('a'));
   assert.strictEqual(doc.querySelector('div'), doc.getElementById('root'));
-  assert.strictEqual(counts.queries, before, 'bare-tag fast path must not call the kernel');
+  assert.ok(counts.queries > beforeTag, 'bare-tag query must route through the kernel');
 
-  // General selectors do call the kernel.
+  // General selectors also call the kernel.
+  const beforeGeneral = counts.queries;
   doc.querySelectorAll('li.card');
-  assert.ok(counts.queries > before, 'querySelectorAll general selector must call the kernel');
+  assert.ok(counts.queries > beforeGeneral, 'querySelectorAll general selector must call the kernel');
   const beforeFirst = counts.queries;
   doc.querySelector('li.card');
   assert.ok(counts.queries > beforeFirst, 'querySelector general selector must call the kernel');
@@ -749,8 +754,13 @@ test('M451 SelectorSyntaxError semantics are preserved with the kernel injected'
   // Unsupported-but-legal pseudos stay non-matching (no throw, no kernel error).
   assert.equal(doc.querySelector('div:unknown-pseudo'), null);
   assert.deepEqual([...doc.querySelectorAll('div:unknown-pseudo')], []);
-  // Unpaired surrogate in an id selector falls back to the JS oracle instead of failing.
-  assert.equal(doc.querySelector('#\uD800'), null);
+  // Unpaired surrogate in an id selector is unrepresentable in the kernel
+  // parser and fails closed with QueryCoreAdapterError (M533 kernel-first).
+  assert.throws(
+    () => doc.querySelector('#\uD800'),
+    (err) => err instanceof QueryCoreAdapterError
+      && err.code === QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED,
+  );
 });
 
 test('M451 feature-detect fallback, foreign shapes and fail-closed wrong ABI', async () => {
@@ -770,7 +780,7 @@ test('M451 feature-detect fallback, foreign shapes and fail-closed wrong ABI', a
   // Absent provider => JS oracle path.
   assert.deepEqual(probe(), oracle);
 
-  // Partial core surface (like the default dist-v4/v5 core) => adapter null, JS fallback.
+  // Partial core surface (no selector-query namespace) => adapter null, JS fallback.
   doc.setQueryCoreProvider({ air_style_input_ensure: exports.air_style_input_ensure });
   assert.equal(resolveQueryCoreAdapter(doc), null);
   assert.deepEqual(probe(), oracle);
@@ -779,7 +789,9 @@ test('M451 feature-detect fallback, foreign shapes and fail-closed wrong ABI', a
   doc.setQueryCoreProvider(() => null);
   assert.deepEqual(probe(), oracle);
   doc.setQueryCoreProvider(() => { throw new Error('core not ready'); });
-  assert.deepEqual(probe(), oracle);
+  const isProviderThrow = (err) => err instanceof Error && err.message === 'core not ready';
+  assert.throws(() => doc.querySelector('li.card'), isProviderThrow);
+  assert.throws(() => doc.querySelectorAll('li.card'), isProviderThrow);
 
   // Present but wrong ABI => fail closed with typed error (and cached error rethrows).
   const wrongAbi = wrapExports(exports, { queries: 0, parses: 0, inputEnsures: 0 });
@@ -792,7 +804,9 @@ test('M451 feature-detect fallback, foreign shapes and fail-closed wrong ABI', a
   assert.throws(() => root.querySelectorAll('li'), isAbiError);
   assert.throws(() => li.matches('li.card'), isAbiError);
 
-  // Foreign-shape child falls back to the JS oracle even with a valid kernel injected.
+  // Foreign-shape child: with no provider the JS oracle runs; with a valid
+  // kernel bound the snapshot encoder fails closed with typed
+  // QueryCoreAdapterError(INVALID_ARGUMENT) instead of falling back (M533).
   const host = doc.getElementById('deep');
   const fakeChild = { nodeType: 1, parentNode: host, childNodes: [] };
   host.childNodes.push(fakeChild);
@@ -800,8 +814,13 @@ test('M451 feature-detect fallback, foreign shapes and fail-closed wrong ABI', a
   const oracleWithFakeAll = [...host.querySelectorAll('*')];
   const oracleWithFakeOne = host.querySelector('span.card');
   doc.setQueryCoreProvider(exports);
-  assertSameNodes([...host.querySelectorAll('*')], oracleWithFakeAll, 'foreign child fallback');
-  assert.strictEqual(host.querySelector('span.card'), oracleWithFakeOne, 'foreign child querySelector fallback');
+  const isForeignShape = (err) => err instanceof QueryCoreAdapterError
+    && err.code === QUERY_CORE_ADAPTER_ERROR.INVALID_ARGUMENT;
+  assert.throws(() => host.querySelectorAll('*'), isForeignShape, 'foreign child querySelectorAll fails closed');
+  assert.throws(() => host.querySelector('span.card'), isForeignShape, 'foreign child querySelector fails closed');
+  doc.setQueryCoreProvider(null);
+  assertSameNodes([...host.querySelectorAll('*')], oracleWithFakeAll, 'oracle path unchanged');
+  assert.strictEqual(host.querySelector('span.card'), oracleWithFakeOne, 'oracle path unchanged');
   host.childNodes.pop();
 });
 
