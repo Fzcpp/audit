@@ -31,11 +31,7 @@ import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs
 const CORE_WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
-const LAYOUT_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url),
-);
 const CORE_BYTES = new Uint8Array(readFileSync(CORE_WASM_PATH));
-const LAYOUT_WASM_BYTES = new Uint8Array(readFileSync(LAYOUT_WASM_PATH));
 const coreExports = new WebAssembly.Instance(new WebAssembly.Module(CORE_BYTES), {}).exports;
 const realAdapter = createValueCoreAdapter({ exports: coreExports, memory: coreExports.memory });
 const realInlineAdapter = createInlineCoreAdapter({ exports: coreExports, memory: coreExports.memory });
@@ -99,7 +95,7 @@ function el(recordSpec, children = []) {
 
 function layoutWithDecomp(root, decomp, options = {}) {
   const engine = createLayoutEngine({
-    layoutWasmBytes: LAYOUT_WASM_BYTES,
+    layoutWasmBytes: CORE_BYTES,
     measureTextRun: () => ({ width: 10, height: 10 }),
   });
   return engine.layoutTree(root, {
