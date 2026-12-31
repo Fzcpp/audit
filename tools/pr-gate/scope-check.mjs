@@ -28,15 +28,12 @@ const POLLUTION_PATTERNS = [
   'verify-output/**',
 ];
 
-const normalizePath = (p) => String(p ?? '')
+// 仅做仓库根相对路径规范化，不剥离任何前缀；`audit/` 若出现仅作字面目录名原样保留。
+export const normalizePath = (p) => String(p ?? '')
   .replace(/\\/g, '/')
   .replace(/^\.\//, '')
   .replace(/\/{2,}/g, '/')
   .trim();
-
-// 仅做仓库根相对路径规范化，不剥离任何前缀；`audit/` 若出现仅作字面目录名原样保留。
-// 保留导出别名以兼容既有 import，语义等同 normalizePath。
-export const stripAuditPrefix = (p) => normalizePath(p);
 
 const isUnsafeRepoPath = (p) => {
   const normalized = normalizePath(p);
@@ -47,7 +44,7 @@ const isUnsafeRepoPath = (p) => {
 
 // 把 glob（含 **、*、?）转成锚定首尾的 RegExp；不写 glob 库，保持零依赖（【代码实证】本仓零外部依赖）。
 export const globToRegExp = (pattern) => {
-  const p = stripAuditPrefix(pattern);
+  const p = normalizePath(pattern);
   let re = '^';
   for (let i = 0; i < p.length; i++) {
     const ch = p[i];
@@ -68,7 +65,7 @@ export const globToRegExp = (pattern) => {
 };
 
 export const matchGlob = (pattern, file) =>
-  globToRegExp(pattern).test(stripAuditPrefix(file));
+  globToRegExp(pattern).test(normalizePath(file));
 
 export const isPollutionFile = (file) =>
   POLLUTION_PATTERNS.some((pattern) => matchGlob(pattern, file));
@@ -104,8 +101,8 @@ export const parseDeclaredScope = (body) => {
 // 核心比对（纯函数）：changedFiles 为仓库根相对路径清单，declaredScope 为声明 glob 清单。
 // 返回 { ok, violations, pollution, unmatched }，只汇报事实不做 I/O。
 export const checkScope = ({ changedFiles = [], declaredScope = [] } = {}) => {
-  const files = changedFiles.map(stripAuditPrefix).filter(Boolean);
-  const declared = declaredScope.map(stripAuditPrefix).filter(Boolean);
+  const files = changedFiles.map(normalizePath).filter(Boolean);
+  const declared = declaredScope.map(normalizePath).filter(Boolean);
   const pollution = files.filter(isPollutionFile);
   const unmatched = files.filter(
     (file) => !declared.some((pattern) => globToRegExp(pattern).test(file)),

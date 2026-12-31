@@ -19,7 +19,7 @@
 
 ## 路径归一化与安全守卫（仓根即 audit 根）
 
-`scope-check.mjs` 与 `directed-tests.mjs` 只接受仓库根相对路径（如 `src/air-runtime/runtime.mjs`、`tools/pr-gate/**`）。路径规范化只做反斜杠转正斜杠、去开头 `./`、合并连续 `/` 与去首尾空白，**绝不剥离 `audit/` 前缀**：若输入字符串带 `audit/`，它被视为字面目录名原样处理（例如 `audit/src/x.mjs` 不会命中 `src/**`，在 `scope-check` 中判为超 scope，在 `directed-tests` 中记入 `unmapped` 走 smoke 兜底）。`scope-check.mjs` 还会拒绝任何含 `..` 路径段或绝对路径（POSIX `/...` 或盘符 `C:/...`）的改动文件与 Scope 声明（fail-closed，退出码 1）。`stripAuditPrefix` 导出保留为路径规范化别名以兼容既有 import，不再剥离任何前缀。
+`scope-check.mjs` 与 `directed-tests.mjs` 只接受仓库根相对路径（如 `src/air-runtime/runtime.mjs`、`tools/pr-gate/**`）。路径规范化只做反斜杠转正斜杠、去开头 `./`、合并连续 `/` 与去首尾空白，**绝不剥离 `audit/` 前缀**：若输入字符串带 `audit/`，它被视为字面目录名原样处理（例如 `audit/src/x.mjs` 不会命中 `src/**`，在 `scope-check` 中判为超 scope，在 `directed-tests` 中记入 `unmapped` 走 smoke 兜底）。`scope-check.mjs` 还会拒绝任何含 `..` 路径段或绝对路径（POSIX `/...` 或盘符 `C:/...`）的改动文件与 Scope 声明（fail-closed，退出码 1）。路径规范化统一由 `normalizePath`（`scope-check.mjs` 导出）完成，不保留剥离 `audit/` 前缀的兼容别名。
 
 ## 用法
 

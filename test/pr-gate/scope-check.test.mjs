@@ -1,20 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import * as scopeCheckNs from '../../tools/pr-gate/scope-check.mjs';
 import {
   checkScope,
   globToRegExp,
   isPollutionFile,
   matchGlob,
+  normalizePath,
   parseDeclaredScope,
-  stripAuditPrefix,
 } from '../../tools/pr-gate/scope-check.mjs';
 
 test('路径规范化：仓根即 audit 根，src/... 原样保留，audit/ 作为字面目录名不剥离（仅统一分隔符）【代码实证】', () => {
-  assert.equal(stripAuditPrefix('audit/src/air-runtime/runtime.mjs'), 'audit/src/air-runtime/runtime.mjs');
-  assert.equal(stripAuditPrefix('src/air-runtime/runtime.mjs'), 'src/air-runtime/runtime.mjs');
-  assert.equal(stripAuditPrefix('tools\\pr-gate\\scope-check.mjs'), 'tools/pr-gate/scope-check.mjs');
-  assert.equal(stripAuditPrefix('./src//a.mjs'), 'src/a.mjs');
+  assert.equal('stripAuditPrefix' in scopeCheckNs, false);
+  assert.equal(normalizePath('audit/src/air-runtime/runtime.mjs'), 'audit/src/air-runtime/runtime.mjs');
+  assert.equal(normalizePath('src/air-runtime/runtime.mjs'), 'src/air-runtime/runtime.mjs');
+  assert.equal(normalizePath('tools\\pr-gate\\scope-check.mjs'), 'tools/pr-gate/scope-check.mjs');
+  assert.equal(normalizePath('./src//a.mjs'), 'src/a.mjs');
 });
 
 test('正常用例：改动全部落在声明 scope 内时 ok', () => {
