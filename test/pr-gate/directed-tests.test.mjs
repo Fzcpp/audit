@@ -53,12 +53,17 @@ test('映射缺失用例：根级单文件与未知顶层目录同样走兜底�
   assert.ok(result.testFiles.length >= 1);
 });
 
-test('双形态归一化：audit/ 前缀清单与根相对清单得到同一映射', () => {
-  const a = resolveDirectedTests({ changedFiles: ['audit/tools/pr-gate/scope-check.mjs'] });
-  const b = resolveDirectedTests({ changedFiles: ['tools/pr-gate/scope-check.mjs'] });
-  assert.deepEqual(a.mapped, b.mapped);
-  assert.deepEqual(a.testFiles, b.testFiles);
-  assert.equal(a.fallback, false);
+test('路径规范化：仅统一分隔符与 ./ 前缀，audit/ 作为字面顶层目录不剥离（走 unmapped 兜底而非命中 tools）', () => {
+  const plain = resolveDirectedTests({ changedFiles: ['tools\\pr-gate\\scope-check.mjs'] });
+  const clean = resolveDirectedTests({ changedFiles: ['tools/pr-gate/scope-check.mjs'] });
+  assert.deepEqual(plain.mapped, clean.mapped);
+  assert.deepEqual(plain.testFiles, clean.testFiles);
+  assert.deepEqual(plain.unmapped, []);
+
+  const literalAudit = resolveDirectedTests({ changedFiles: ['audit/tools/pr-gate/scope-check.mjs'] });
+  assert.deepEqual(literalAudit.mapped, []);
+  assert.equal(literalAudit.fallback, true);
+  assert.deepEqual(literalAudit.unmapped, ['audit/tools/pr-gate/scope-check.mjs']);
 });
 
 test('多模块映射：多个子目录改动合并排序后一次定向执行', () => {
@@ -104,12 +109,16 @@ test('crate 映射：crates/audit-font-shaper/** 映射到 test/air-font【代�
   assert.ok(result.testFiles.every((f) => existsSync(f)));
 });
 
-test('crate 双形态归一化：audit/ 前缀的 crates 路径与根相对写法得到同一映射【代码实证】', () => {
-  const a = resolveDirectedTests({ changedFiles: ['audit/crates/audit-layout-kernel/src/lib.rs'] });
+test('crate 路径规范化：根相对 crates 路径映射到对应 crate，带 audit/ 字面目录的路径不冒充 crates/ 目录【代码实证】', () => {
   const b = resolveDirectedTests({ changedFiles: ['crates/audit-layout-kernel/src/lib.rs'] });
-  assert.deepEqual(a.mapped, b.mapped);
-  assert.deepEqual(a.testFiles, b.testFiles);
-  assert.equal(a.fallback, false);
+  assert.deepEqual(b.mapped, ['air-layout', 'kernel']);
+  assert.equal(b.fallback, false);
+
+  const literalAudit = resolveDirectedTests({ changedFiles: ['audit/crates/audit-layout-kernel/src/lib.rs'] });
+  assert.deepEqual(literalAudit.mapped, []);
+  assert.equal(literalAudit.fallback, true);
+  assert.deepEqual(literalAudit.unmapped, ['audit/crates/audit-layout-kernel/src/lib.rs']);
+  assert.deepEqual(resolveCargoTests({ changedFiles: ['audit/crates/audit-layout-kernel/src/lib.rs'] }), []);
 });
 
 test('工具映射纯 Node 安全前提：tools/air-gate 与 tools/air-sample-runner 映射到同名测试集（fake CDP，不启动真实 Chrome）【代码实证】', () => {
@@ -174,6 +183,11 @@ test('crate 映射表完整覆盖仓库 crates/ 目录：每个 crate 都有显�
     assert.equal(manifest, `crates/${crate}/Cargo.toml`);
     assert.ok(existsSync(join(auditRoot, manifest)), `${crate} Cargo.toml 不存在（死路径）`);
   }
+  assert.deepEqual(
+    CRATE_TEST_MAP['audit-core'].cargoTestArgs,
+    ['test', '--offline', '--locked', '--features', 'abi-v5', '--manifest-path', 'crates/audit-core/Cargo.toml'],
+    'audit-core cargoTestArgs 必须显式带 --features abi-v5（默认 features=[] 为已退役 ABI 1 profile）',
+  );
 });
 
 test('crate 逐项映射无死路径：改动任一 crates/<crate>/** 都解析到真实存在的 testFiles 并附带该 crate cargo test 命令【代码实证】', () => {
@@ -230,16 +244,17 @@ test('新增 crate 映射（M217）：svg/hit/anim/ust1/arena/render-plan/style/
   }
 });
 
-test('crates/audit-core/dist-v2/** 归入统一核心映射：覆盖 core-v2-dist-pin 与 ABI 5 core-abi5-no-legacy-aliases 测试【代码实证】', () => {
+test('crates/audit-core/dist-v5/** 归入统一核心映射：覆盖 core-v5-dist-pin 与 ABI 5 core-abi5-no-legacy-aliases 测试并带 abi-v5 cargo 参数【代码实证】', () => {
   const result = resolveDirectedTests({
-    changedFiles: ['crates/audit-core/dist-v2/audit_core.wasm', 'crates/audit-core/dist-v2/audit_core.wasm.br'],
+    changedFiles: ['crates/audit-core/dist-v5/audit_core.wasm', 'crates/audit-core/dist-v5/audit_core.wasm.br'],
   });
   assert.deepEqual(result.mapped, ['air-core-gate', 'air-kernel-core', 'air-render-plan-kernel', 'air-style-kernel']);
   assert.equal(result.fallback, false);
   assert.deepEqual(result.unmapped, []);
   assert.deepEqual(result.crates, ['audit-core']);
   assert.deepEqual(result.cargoTests.map((t) => t.crate), ['audit-core']);
-  assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'air-core-gate', 'core-v2-dist-pin.test.mjs'))));
+  assert.ok(result.cargoTests[0].args.join(' ').includes('--features abi-v5'));
+  assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'air-core-gate', 'core-v5-dist-pin.test.mjs'))));
   assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'air-kernel-core', 'core-abi5-no-legacy-aliases.test.mjs'))));
   assert.ok(result.testFiles.every((f) => existsSync(f)));
 });
@@ -274,7 +289,7 @@ test('未知 crate CLI 行为：非零退出并输出明确错误，不执行 sm
 
 test('cargo test 命令建模（M217）：逐 crate 解析出带真实 manifest 的 cargo test 命令，改动路径去重排序【代码实证】', () => {
   const single = resolveCargoTests({
-    changedFiles: ['crates/audit-svg-kernel/src/lib.rs', 'audit/crates/audit-svg-kernel/tests/svg_kernel.rs'],
+    changedFiles: ['crates/audit-svg-kernel/src/lib.rs', 'crates/audit-svg-kernel/tests/svg_kernel.rs'],
   });
   assert.deepEqual(single.map((t) => t.crate), ['audit-svg-kernel']);
   assert.deepEqual(single[0].args, [...CRATE_TEST_MAP['audit-svg-kernel'].cargoTestArgs]);
@@ -370,9 +385,11 @@ test('跨模块映射（M282）：src/air-kernel-core/handoff-segments.mjs 默�
   assert.equal(new Set(result.testFiles).size, result.testFiles.length);
   assert.ok(result.testFiles.every((f) => existsSync(f)));
 
-  // audit/ 前缀与根相对清单得到同一映射（PATH_TEST_MAP 同样走 stripAuditPrefix 归一化）。
-  const prefixed = resolveDirectedTests({ changedFiles: ['audit/src/air-kernel-core/handoff-segments.mjs'] });
-  assert.deepEqual(prefixed.testFiles, result.testFiles);
+  // audit/ 是字面顶层目录而非前缀：带 audit/ 的路径不命中 src/... 的 PATH_TEST_MAP 条目。
+  const literalAudit = resolveDirectedTests({ changedFiles: ['audit/src/air-kernel-core/handoff-segments.mjs'] });
+  assert.deepEqual(literalAudit.pathMapped, []);
+  assert.equal(literalAudit.fallback, true);
+  assert.deepEqual(literalAudit.unmapped, ['audit/src/air-kernel-core/handoff-segments.mjs']);
 
   // 同一测试文件既来自目录映射又来自 PATH_TEST_MAP 文件目标时去重。
   const overlap = resolveDirectedTests({
@@ -475,17 +492,17 @@ test('缺口补齐（M282）：tools/mountir（无 test/mountir 目录）映射�
   assert.ok(result.testFiles.every((f) => existsSync(f)));
 });
 
-test('crates/audit-core dist-v3 与 scripts 映射（M282 复核）：覆盖 core pins + abi5-tooling + kernel-core ABI 5 acceptance 与 handoff 测试，无需新增 crate 条目【代码实证】', () => {
-  for (const file of ['crates/audit-core/dist-v3/audit_core.wasm', 'crates/audit-core/scripts/verify-wasm.mjs']) {
+test('crates/audit-core dist-v5 与 scripts 映射：覆盖 core-v5-dist-pin + abi5-tooling + kernel-core ABI 5 acceptance 与 handoff 测试，无需新增 crate 条目【代码实证】', () => {
+  for (const file of ['crates/audit-core/dist-v5/audit_core.wasm', 'crates/audit-core/scripts/verify-wasm.mjs']) {
     const result = resolveDirectedTests({ changedFiles: [file] });
     assert.deepEqual(result.mapped, ['air-core-gate', 'air-kernel-core', 'air-render-plan-kernel', 'air-style-kernel'], file);
     assert.equal(result.fallback, false, file);
     assert.deepEqual(result.unmapped, [], file);
     assert.deepEqual(result.crates, ['audit-core'], file);
     assert.deepEqual(result.pathMapped, [], file);
+    assert.ok(result.cargoTests[0].args.join(' ').includes('--features abi-v5'));
     for (const expected of [
-      join('test', 'air-core-gate', 'core-v3-dist-pin.test.mjs'),
-      join('test', 'air-core-gate', 'core-v2-dist-pin.test.mjs'),
+      join('test', 'air-core-gate', 'core-v5-dist-pin.test.mjs'),
       join('test', 'air-core-gate', 'abi5-tooling.test.mjs'),
       join('test', 'air-kernel-core', 'core-abi-v5-acceptance.test.mjs'),
       join('test', 'air-kernel-core', 'handoff-segments.test.mjs'),
@@ -496,8 +513,8 @@ test('crates/audit-core dist-v3 与 scripts 映射（M282 复核）：覆盖 cor
   }
 });
 
-test('新测试归属（M282 复核）：style-kernel dist-v3、layout-kernel abi-v3、render-plan-kernel pseudo、air-style kernel-* 均落到各自 crate/目录映射【代码实证】', () => {
-  const style = resolveDirectedTests({ changedFiles: ['crates/audit-style-kernel/dist-v3/audit_style_kernel.wasm'] });
+test('新测试归属（M282 复核）：style-kernel src、layout-kernel、render-plan-kernel、air-style kernel-* 均落到各自 crate/目录映射【代码实证】', () => {
+  const style = resolveDirectedTests({ changedFiles: ['crates/audit-style-kernel/src/lib.rs'] });
   assert.deepEqual(style.mapped, ['air-style-kernel']);
   assert.equal(style.fallback, false);
   assert.ok(style.testFiles.some((f) => f.endsWith(join('test', 'air-style-kernel', 'abi-v3-handoff.test.mjs'))));

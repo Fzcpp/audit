@@ -1,22 +1,28 @@
-# PR Gate — 第一阶段仓库侧门禁（外层仓 audit/.github/workflows/，同步到内层仓 Fzcpp/audit 后即仓库根 .github/workflows/pr-gate.yml）
+# PR Gate — 仓库侧门禁（仓根即 audit 内容根，仓库根 .github/workflows/pr-gate.yml）
 #
-# 触发：pull_request 目标分支 main 与 release/**（GitLab Flow release-branch 模型，GitHub 托管）：
-#   main = 唯一长期开发/集成主干（仅经评审 PR 合入）；release/vX.Y = 里程碑冻结分支（仅接受 backport PR）；
-#   不设 dev/develop 等长期集成分支（见 docs/12-WORKFLOW-PR-FLOW.md）。
-#   合并准入见 tools/pr-gate/README.md（第一阶段为 review-clean 标签门 + 本门三 job 全绿）。
+# 触发：
+#   - pull_request 目标分支 main 与 release/**（可选 GitHub PR 评审/发布路径）；
+#   - push 到 main（ADR-033 日常集成：Tower 合入本地 audit-tower-base 后由 Chief 直推 main，post-push CI 真实运行）；
+#   - workflow_dispatch 手动触发。
+#   main = 唯一长期主干；release/vX.Y = 里程碑冻结分支（仅接受 backport PR）；不设 dev/develop（见 docs/12-WORKFLOW-PR-FLOW.md）。
+#   合并准入见 tools/pr-gate/README.md（PR 路径为 scope-guard + directed-tests + kernel-gate 全绿与评审结论）。
 #
 # 三个 job：
-#   scope-guard     读取 PR diff 文件清单与 PR 正文 Scope 段，超出声明 scope 或混入污染类文件直接失败。
-#   directed-tests  按改动路径映射到对应 test/ 子目录，单进程（--test-concurrency=1）执行，透传真实退出码；无映射跑 smoke。
-#   kernel-gate     Rust 内核门：layout-kernel cargo test（--locked）+ wasm32 release 构建 + 新构建与已提交 dist 两个 wasm 的
-#                   WebAssembly 导出冒烟（不比字节哈希：M1406 证实相同源码在不同构建路径下 md5 不同）；
-#                   并覆盖统一核心 crates/audit-core：cargo test --offline --locked + wasm32 双构建确定性比对
-#                   （同路径双 CARGO_TARGET_DIR 逐字节一致）+ verify-wasm 全量导出面/ABI 校验 +
-#                   tools/air-core-gate 对 committed dist 的 fail-closed 112 导出门（含 --probe-abi）。
+#   scope-guard     仅在 pull_request 事件比对 PR diff 文件清单与 PR 正文 Scope 段（push/workflow_dispatch 无 PR 正文，步骤跳过）；
+#                   超出声明 scope 或混入污染类文件直接失败。
+#   directed-tests  pull_request 按 PR diff、push 按 git diff before..sha 映射到对应 test/ 子目录，单进程（--test-concurrency=1）
+#                   执行，透传真实退出码；无映射跑 smoke。在 pull_request 与 push 上均执行，供 kernel-gate needs。
+#   kernel-gate     Rust 内核门：layout-kernel cargo test（--offline --locked）+ audit-core cargo test（--offline --locked --features abi-v5），
+#                   并直接校验已提交统一核心 crates/audit-core/dist-v5/audit_core.wasm：
+#                   verify-wasm.mjs --abi 5（291 导出 = 288 函数 + 3 linker / abi 5 / caps=0x7ffffffe）+
+#                   tools/air-core-gate/check-core.mjs --abi 5 --br-required（fail-closed 全量门 + .br 双生 Brotli 往返一致），
+#                   再对该 committed dist-v5 wasm 做实例化与 layout 导出冒烟（不比字节哈希）。
+#                   CI 不重跑 build-wasm 脚本改写 dist-v5，避免 .wasm 与 .br/manifest 失配。
 #
-# 路径过滤：src/**、tools/**、test/**、.github/**、crates/**、docs/**、reports/**、README.md、AGENTS.md 触发（含纯 docs-only、纯 reports-only 与纯根文档-only（仅改 README.md/AGENTS.md）PR：必需检查 scope-guard + directed-tests（unmapped→smoke）+ kernel-gate 须出现且全绿才能合入，避免根文档-only PR 永不触发必需检查而无法合并（PR #76/M299 复盘，M302 回归）；paths 仅扩大触发面，不放宽任何门禁判定）。已删除的 kernel/ 目录不再列入触发路径（M150）。
-# 注意：路径过滤在本文件写内层仓根相对形式（src/** 等）。若 workflows/ 被同步到外层 tower 仓的 audit/ 前缀之下，
-# 需保持触发过滤与仓库根一致；第一阶段以同步到内层仓 Fzcpp/audit 为准（路径写法依据见 tools/pr-gate/README.md）。
+# 路径过滤（pull_request）：src/**、tools/**、test/**、.github/**、crates/**、docs/**、reports/**、README.md、AGENTS.md 触发
+# （含纯 docs-only、纯 reports-only 与纯根文档-only PR：必需检查须出现且全绿才能合入，避免根文档-only PR 永不触发必需检查而无法合并）。
+# push 与 workflow_dispatch 不做 paths 过滤，确保 Chief 直推 main 的任何提交都有真实 post-push CI。
+# 注意：所有路径均为仓库根相对形式（仓根即 audit 内容根，ADR-027/ADR-033，无外层目录前缀）。
 
 name: PR Gate
 
@@ -34,6 +40,9 @@ on:
       - 'reports/**'
       - 'README.md'
       - 'AGENTS.md'
+  push:
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -50,6 +59,7 @@ jobs:
           fetch-depth: 0
 
       - name: 读取 PR 文件清单与正文 Scope 段并执行 scope-guard
+        if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -86,6 +96,7 @@ jobs:
           node-version: '20'
 
       - name: 读取 PR 文件清单并执行定向测试（单进程，透传真实退出码）
+        if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -98,6 +109,24 @@ jobs:
           else
             echo "[pr-gate] 文件清单来源：git diff ${PR_BASE_REF}...${PR_HEAD_REF}"
             git diff --name-only "${PR_BASE_REF}...${PR_HEAD_REF}" > pr-files.txt
+          fi
+          cat pr-files.txt
+          node tools/pr-gate/directed-tests.mjs --files-file pr-files.txt
+
+      - name: 读取 push diff 文件清单并执行定向测试（push 事件，单进程，透传真实退出码）
+        if: github.event_name == 'push'
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          zero_sha="0000000000000000000000000000000000000000"
+          if [ "${PUSH_BEFORE}" = "${zero_sha}" ] || ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            echo "[pr-gate] push 文件清单来源：git diff-tree ${PUSH_SHA}"
+            git diff-tree --no-commit-id --name-only -r "${PUSH_SHA}" > pr-files.txt
+          else
+            echo "[pr-gate] push 文件清单来源：git diff ${PUSH_BEFORE} ${PUSH_SHA}"
+            git diff --name-only "${PUSH_BEFORE}" "${PUSH_SHA}" > pr-files.txt
           fi
           cat pr-files.txt
           node tools/pr-gate/directed-tests.mjs --files-file pr-files.txt
@@ -125,57 +154,41 @@ jobs:
           rustup run stable cargo --version
           rustup run stable rustc --version
 
-      - name: cargo test（audit-layout-kernel，--locked：Cargo.lock 已入库）
+      - name: cargo test（audit-layout-kernel，--offline --locked：Cargo.lock 已入库）
         run: |
           set -euo pipefail
-          rustup run stable cargo test --manifest-path crates/audit-layout-kernel/Cargo.toml --locked
+          rustup run stable cargo test --offline --locked --manifest-path crates/audit-layout-kernel/Cargo.toml
 
-      - name: cargo test（audit-core，--offline --locked：零依赖 Cargo.lock 已入库）
+      - name: cargo test（audit-core --features abi-v5，--offline --locked：ABI 5 profile）
         run: |
           set -euo pipefail
-          rustup run stable cargo test --offline --locked --manifest-path crates/audit-core/Cargo.toml
+          rustup run stable cargo test --offline --locked --features abi-v5 --manifest-path crates/audit-core/Cargo.toml
 
-      - name: audit-core wasm32 release 双构建确定性比对 + 导出面校验（同路径双 target 逐字节一致；不与 committed dist 比字节哈希）
+      - name: 直接校验 committed dist-v5 统一核心（verify-wasm --abi 5 + air-core-gate --abi 5 --br-required）
         run: |
           set -euo pipefail
-          # build-wasm.mjs --deterministic 依次以 determinism-a / determinism-b 两个全新
-          # target 目录离线构建、要求逐字节一致。脚本内的 cargo 调用只认单 token 的
-          # $CARGO（默认 cargo），无法承载 "rustup run stable cargo" 双 token，故这里
-          # 先把 stable cargo 绝对路径钉进 PATH 前段并清空 CARGO_TARGET_DIR 覆盖，
-          # 让脚本自带的 determinism-a/b 子目录成为唯一定位（不受 runner 临时目录
-          # 绝对路径差异影响两次构建的内嵌路径——同一次运行内两次构建共用同一源码根）。
-          # cross-path 字节哈希不作门（ABI.md §9 / M1406）：两次构建同源码根逐字节比对，
-          # 再对安装后的 dist 跑 verify-wasm.mjs 校验导出面与 abi=1/caps=0x7e。
-          stable_bin="$(rustup which --toolchain stable cargo)"
-          stable_dir="$(dirname "${stable_bin}")"
-          export PATH="${stable_dir}:${PATH}"
-          unset CARGO_TARGET_DIR
-          build_output="$(node crates/audit-core/scripts/build-wasm.mjs --deterministic)"
-          printf '%s\n' "${build_output}"
-          node crates/audit-core/scripts/verify-wasm.mjs crates/audit-core/dist/audit_core.wasm
+          # 直接校验已提交的 crates/audit-core/dist-v5/audit_core.wasm 及其 .wasm.br 双生：
+          # ABI 5、291 导出（288 函数 + 3 linker）、caps=0x7ffffffe，缺导出/结构错误/Brotli 双生失配均 fail-closed 非零退出。
+          # 不在 CI 重编并覆盖 dist-v5：避免只写 .wasm 而不重打包 .br/manifest 造成双生失配。
+          node crates/audit-core/scripts/verify-wasm.mjs crates/audit-core/dist-v5/audit_core.wasm --abi 5
+          node tools/air-core-gate/check-core.mjs crates/audit-core/dist-v5/audit_core.wasm --abi 5 --br-required
 
-      - name: air-core-gate 对 committed dist 的 fail-closed 全量门（默认 112 导出期望 + ABI 探针，exit 0 才算过）
+      - name: 对已提交 dist-v5 统一核心做实例化与 layout 导出冒烟（ABI 5 / caps 0x7ffffffe / layout ABI 2）
         run: |
           set -euo pipefail
-          # audit-core 已接线命名空间：committed dist 为 112 导出全量核心（109 函数 +
-          # memory/__data_end/__heap_base，caps 0x7e）。直接以 check-core 默认钉住的
-          # 112 导出期望跑 committed dist 并要求 exit 0（见上一步 verify-wasm 的
-          # EXPECTED_FUNCTION_EXPORTS/abi=1/caps=0x7e 交叉口径）；缺导出 exit 1、
-          # 结构错误 exit 2 均使本步红（fail-closed）。
-          node tools/air-core-gate/check-core.mjs crates/audit-core/dist/audit_core.wasm --probe-abi
-
-      - name: 构建 wasm32 release 并冒烟验证新构建与已提交 dist 的导出面（不比字节哈希）
-        run: |
-          set -euo pipefail
-          rustup run stable cargo build --release --target wasm32-unknown-unknown --manifest-path crates/audit-layout-kernel/Cargo.toml --locked
+          # 统一核心内嵌 layout 命名空间：直接冒烟 committed dist-v5 wasm，
+          # 不依赖将随后续清理波次删除的独立 layout wasm 产物，也不比跨路径构建字节哈希。
           node --input-type=module -e '
             import { readFileSync } from "node:fs";
-            const targets = [
-              "crates/audit-layout-kernel/target/wasm32-unknown-unknown/release/audit_layout_kernel.wasm",
-              "crates/audit-layout-kernel/dist/audit_layout_kernel.wasm",
-            ];
+            const p = "crates/audit-core/dist-v5/audit_core.wasm";
+            const bytes = readFileSync(p);
+            const module = new WebAssembly.Module(bytes);
+            const names = new Set(WebAssembly.Module.exports(module).map((e) => e.name));
+            const layoutExports = [...names].filter((name) => name.startsWith("air_layout_"));
             const required = [
               "memory",
+              "air_core_abi_version",
+              "air_core_capabilities",
               "air_layout_abi_version",
               "air_layout_session_new",
               "air_layout_session_free",
@@ -184,23 +197,24 @@ jobs:
               "air_layout_output_stride",
               "air_layout_output_count",
             ];
-            for (const p of targets) {
-              const bytes = readFileSync(p);
-              const names = new Set(WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((e) => e.name));
-              for (const name of required) {
-                if (!names.has(name)) throw new Error(p + " missing export " + name);
-              }
-              for (const name of names) {
-                if (name.startsWith("audit_")) throw new Error(p + " unexpected legacy export " + name);
-              }
-              const { instance } = await WebAssembly.instantiate(bytes, {});
-              const abi = instance.exports.air_layout_abi_version();
-              if (abi !== 2) throw new Error(p + " air_layout_abi_version()=" + abi + " expected 2");
-              const stride = instance.exports.air_layout_output_stride();
-              if (!(stride > 0)) throw new Error(p + " air_layout_output_stride()=" + stride + " not positive");
-              const handle = instance.exports.air_layout_session_new();
-              if (!(handle > 0)) throw new Error(p + " air_layout_session_new()=" + handle + " expected non-zero handle");
-              instance.exports.air_layout_session_free(handle);
-              console.log("[pr-gate] kernel-gate wasm smoke PASS " + p + " bytes=" + bytes.length + " exports=" + names.size + " abi=" + abi + " stride=" + stride);
+            for (const name of required) {
+              if (!names.has(name)) throw new Error(p + " missing export " + name);
             }
+            if (layoutExports.length === 0) throw new Error(p + " has zero air_layout_* exports");
+            for (const name of names) {
+              if (name.startsWith("audit_")) throw new Error(p + " unexpected legacy export " + name);
+            }
+            const { instance } = await WebAssembly.instantiate(bytes, {});
+            const coreAbi = instance.exports.air_core_abi_version();
+            if (coreAbi !== 5) throw new Error(p + " air_core_abi_version()=" + coreAbi + " expected 5");
+            const caps = instance.exports.air_core_capabilities();
+            if (caps !== 0x7ffffffe) throw new Error(p + " air_core_capabilities()=0x" + caps.toString(16) + " expected 0x7ffffffe");
+            const layoutAbi = instance.exports.air_layout_abi_version();
+            if (layoutAbi !== 2) throw new Error(p + " air_layout_abi_version()=" + layoutAbi + " expected 2");
+            const stride = instance.exports.air_layout_output_stride();
+            if (!(stride > 0)) throw new Error(p + " air_layout_output_stride()=" + stride + " not positive");
+            const handle = instance.exports.air_layout_session_new();
+            if (!(handle > 0)) throw new Error(p + " air_layout_session_new()=" + handle + " expected non-zero handle");
+            instance.exports.air_layout_session_free(handle);
+            console.log("[pr-gate] kernel-gate committed dist-v5 smoke PASS " + p + " bytes=" + bytes.length + " exports=" + names.size + " layoutExports=" + layoutExports.length + " coreAbi=" + coreAbi + " caps=0x" + caps.toString(16) + " layoutAbi=" + layoutAbi + " stride=" + stride);
           '

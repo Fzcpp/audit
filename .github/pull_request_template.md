@@ -12,13 +12,12 @@
 
 ## 基线
 
-- 基线 commit（必填）：`________`（短 SHA 或完整 SHA，写明对应分支/基线名，如 `tower-base-20261224` 或内层仓 `main`）
+- 基线 commit（必填）：`________`（短 SHA 或完整 SHA，写明对应分支/基线名，如 `audit-tower-base` 或 `main`）
 
 ## Scope
 
 <!-- 在下方逐行声明本 PR 允许改动的文件/目录（仓库根相对路径，支持 ** 通配）。超出声明范围的 diff 将被 scope-guard 拦截。
-内层仓 Fzcpp/audit 根相对写法：src/**、tools/pr-gate/**、test/pr-gate/**
-外层 tower 仓 audit/ 前缀写法（audit/src/**）等价，scope-check 会归一化两种写法。 -->
+仓根即 audit 内容根（ADR-027/ADR-033）：直接写 src/**、tools/pr-gate/**、test/pr-gate/**，不加任何外层前缀。 -->
 
 - `路径/到/**`
 
