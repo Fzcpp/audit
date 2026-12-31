@@ -35,6 +35,14 @@
  * dynamic code generation, LF endings.
  */
 
+import {
+  SELECTOR_KERNEL_DIALECT,
+  SelectorError,
+  SelectorKernelError,
+  createSelectorKernelParser,
+  hasSelectorKernelExports,
+} from '../air-style/selector.mjs';
+
 export const QUERY_CORE_ADAPTER_NAME = 'query-core-adapter';
 export const QUERY_KERNEL_ABI_VERSION = 1;
 export const SELECTOR_KERNEL_ABI_VERSION = 1;
@@ -105,6 +113,9 @@ export const QUERY_CORE_ADAPTER_ERROR = Object.freeze({
   QUERY_REJECTED: 'QUERY_CORE_ADAPTER_QUERY_REJECTED',
   MALFORMED_OUTPUT: 'QUERY_CORE_ADAPTER_MALFORMED_OUTPUT',
   DISPOSED: 'QUERY_CORE_ADAPTER_DISPOSED',
+  SELECTOR_SYNTAX: 'QUERY_CORE_ADAPTER_SELECTOR_SYNTAX',
+  SELECTOR_PARSE_FAILED: 'QUERY_CORE_ADAPTER_SELECTOR_PARSE_FAILED',
+  SELECTOR_PARSER_UNAVAILABLE: 'QUERY_CORE_ADAPTER_SELECTOR_PARSER_UNAVAILABLE',
 });
 
 export class QueryCoreAdapterError extends Error {
@@ -118,6 +129,26 @@ export class QueryCoreAdapterError extends Error {
       }
     }
   }
+}
+
+/**
+ * Build the air-vnode `SelectorSyntaxError` shape (query.mjs re-exports its
+ * class; we avoid the import cycle by keeping this typed error duck-compatible
+ * and letting query.mjs wrap it into its own SelectorSyntaxError instance).
+ * Kernel parse failures already carry name/code/selector/position; this helper
+ * preserves `position` when the kernel reported a UTF-16 offset.
+ */
+function selectorSyntaxDetails(error, selectorText) {
+  const message = error && error.message ? String(error.message) : String(error);
+  const details = { selector: selectorText, message };
+  if (error && typeof error.position === 'number') details.position = error.position;
+  if (error && error.kernelStatus !== undefined) details.kernelStatus = error.kernelStatus;
+  if (error && error.kernelPosition !== undefined) details.kernelPosition = error.kernelPosition;
+  return details;
+}
+
+function isKernelSyntaxError(error) {
+  return !!(error && error.name === 'SelectorSyntaxError' && error.code === 'ERR_SELECTOR_SYNTAX');
 }
 
 const PROGRAM_CACHE_MAX = 2048;
@@ -176,6 +207,9 @@ function encodeUtf8(str) {
 function createAdapterInstance(exports, memory) {
   let disposed = false;
   const programCache = new Map();
+  const compiledCache = new Map();
+  let selectorParser = null;
+  let selectorParserError = null;
 
   const bufferOf = () => {
     const buf = memory.buffer;
@@ -194,6 +228,95 @@ function createAdapterInstance(exports, memory) {
     selectorAbiVersion: SELECTOR_KERNEL_ABI_VERSION,
     exports,
     memory,
+
+    /**
+     * Return the kernel-backed selector parser (query dialect, dialect 1)
+     * resolved lazily from the injected core exports/memory and cached for
+     * this adapter instance. Returns `null` when the core does not carry the
+     * full 8-export selector-parse surface (partial/absent => JS oracle
+     * stays in effect); a complete surface with a wrong selector ABI fails
+     * closed with QueryCoreAdapterError.
+     */
+    selectorKernelParser() {
+      if (disposed) {
+        throw new QueryCoreAdapterError(QUERY_CORE_ADAPTER_ERROR.DISPOSED, 'query core adapter disposed');
+      }
+      if (selectorParser !== null) return selectorParser;
+      if (selectorParserError !== null) throw selectorParserError;
+      if (!hasSelectorKernelExports(exports)) return null;
+      try {
+        selectorParser = createSelectorKernelParser({ exports, memory });
+      } catch (err) {
+        selectorParserError = new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED,
+          `selector kernel parser resolution failed: ${err && err.message ? err.message : String(err)}`,
+          { cause: err },
+        );
+        throw selectorParserError;
+      }
+      return selectorParser;
+    },
+
+    /**
+     * Parse `selectorText` through the Rust selector parser (query dialect,
+     * dialect 1) and return both the query.mjs-shaped AST (`groups`) and the
+     * CSP1 program bytes. Results (including typed syntax errors) are cached
+     * per selector string for this adapter instance. Returns `null` when the
+     * core has no selector-parse surface (caller keeps the JS oracle).
+     * Syntax failures throw QueryCoreAdapterError with
+     * `code = SELECTOR_SYNTAX`, `selector`, `position` (when reported); other
+     * kernel/ABI failures throw `SELECTOR_PARSE_FAILED` (fail closed). Never
+     * falls back to the JS parser on kernel errors.
+     */
+    compileSelector(selectorText) {
+      if (disposed) {
+        throw new QueryCoreAdapterError(QUERY_CORE_ADAPTER_ERROR.DISPOSED, 'query core adapter disposed');
+      }
+      const key = String(selectorText);
+      const cached = compiledCache.get(key);
+      if (cached !== undefined) {
+        if (cached.error) throw cached.error;
+        return cached;
+      }
+      if (hasUnpairedSurrogate(key)) return null;
+      const parser = this.selectorKernelParser();
+      if (!parser) return null;
+      let parsed;
+      try {
+        parsed = parser.parse(key, SELECTOR_KERNEL_DIALECT.QUERY);
+      } catch (err) {
+        if (isKernelSyntaxError(err) || err instanceof SelectorError) {
+          const mapped = new QueryCoreAdapterError(
+            QUERY_CORE_ADAPTER_ERROR.SELECTOR_SYNTAX,
+            err.message,
+            selectorSyntaxDetails(err, key),
+          );
+          if (compiledCache.size >= PROGRAM_CACHE_MAX) compiledCache.clear();
+          compiledCache.set(key, { error: mapped });
+          throw mapped;
+        }
+        const mapped = new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED,
+          `selector kernel parse failed: ${err && err.message ? err.message : String(err)}`,
+          { cause: err },
+        );
+        throw mapped;
+      }
+      const result = Object.freeze({ groups: parsed.ast, program: parsed.program });
+      if (compiledCache.size >= PROGRAM_CACHE_MAX) compiledCache.clear();
+      compiledCache.set(key, result);
+      return result;
+    },
+
+    /**
+     * Parse `selectorText` through the Rust selector parser (query dialect)
+     * and return the query.mjs-shaped complex group array. Same error and
+     * caching contract as `compileSelector`.
+     */
+    parseSelectorGroup(selectorText) {
+      const compiled = this.compileSelector(selectorText);
+      return compiled ? compiled.groups : null;
+    },
 
     /**
      * Return cached CSP1 query program bytes for `selectorText`, or `null`
@@ -394,6 +517,9 @@ function createAdapterInstance(exports, memory) {
     dispose() {
       disposed = true;
       programCache.clear();
+      compiledCache.clear();
+      selectorParser = null;
+      selectorParserError = null;
     },
 
     get isDisposed() {
@@ -487,6 +613,9 @@ let moduleProvider = null;
 let moduleAdapterSource = null;
 let moduleAdapter = null;
 let moduleAdapterError = null;
+let moduleSelectorParserSource = null;
+let moduleSelectorParser = null;
+let moduleSelectorParserError = null;
 
 /**
  * Register a global query kernel provider (core exports object, `{ exports,
@@ -500,6 +629,9 @@ export function setQueryKernelProvider(provider) {
   moduleAdapterSource = null;
   moduleAdapter = null;
   moduleAdapterError = null;
+  moduleSelectorParserSource = null;
+  moduleSelectorParser = null;
+  moduleSelectorParserError = null;
   return moduleProvider;
 }
 
@@ -548,6 +680,47 @@ function resolveModuleProviderAdapter() {
   return moduleAdapter;
 }
 
+function resolveModuleSelectorParser() {
+  const provider = moduleProvider;
+  if (!provider) {
+    moduleSelectorParserSource = null;
+    moduleSelectorParser = null;
+    moduleSelectorParserError = null;
+    return null;
+  }
+  let source = provider;
+  if (typeof provider === 'function') {
+    try {
+      source = provider();
+    } catch {
+      moduleSelectorParserSource = null;
+      moduleSelectorParser = null;
+      moduleSelectorParserError = null;
+      return null;
+    }
+  }
+  if (!source || typeof source !== 'object') {
+    moduleSelectorParserSource = null;
+    moduleSelectorParser = null;
+    moduleSelectorParserError = null;
+    return null;
+  }
+  if (source !== moduleSelectorParserSource) {
+    moduleSelectorParserSource = source;
+    moduleSelectorParserError = null;
+    try {
+      moduleSelectorParser = resolveQuerySelectorParserFromSource(source);
+    } catch (err) {
+      moduleSelectorParser = null;
+      moduleSelectorParserError = err;
+      throw err;
+    }
+  } else if (moduleSelectorParserError) {
+    throw moduleSelectorParserError;
+  }
+  return moduleSelectorParser;
+}
+
 /**
  * Resolve the query kernel adapter for a query root: document provider first
  * (`root._queryCoreAdapterFor()` / `root.ownerDocument._queryCoreAdapterFor()`),
@@ -560,4 +733,56 @@ export function resolveQueryCoreAdapter(root) {
     if (adapter) return adapter;
   }
   return resolveModuleProviderAdapter();
+}
+
+/**
+ * Resolve a kernel selector parser (query dialect) directly from a core
+ * handle / exports object, cached per source object. Returns `null` when the
+ * source lacks the 8-export selector-parse surface; a complete surface with a
+ * bad selector ABI fails closed with QueryCoreAdapterError.
+ */
+export function resolveQuerySelectorParser(root) {
+  const doc = root && (root.nodeType === 9 ? root : root.ownerDocument);
+  if (doc && typeof doc._querySelectorParserFor === 'function') {
+    const parser = doc._querySelectorParserFor();
+    if (parser) return parser;
+  }
+  return resolveModuleSelectorParser();
+}
+
+function resolveSelectorParserFromSource(source) {
+  const exports = (source.exports && typeof source.exports === 'object') ? source.exports : source;
+  if (!exports || typeof exports !== 'object') return null;
+  if (!hasSelectorKernelExports(exports)) return null;
+  let memory = source.memory;
+  if (memory === undefined) {
+    const exportsMem = exports.memory;
+    if (exportsMem !== undefined) memory = exportsMem;
+  }
+  if (memory === undefined || memory === null || !memory.buffer) {
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+      'query selector parser memory is missing or invalid',
+    );
+  }
+  try {
+    return createSelectorKernelParser({ exports, memory });
+  } catch (err) {
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED,
+      `selector kernel parser resolution failed: ${err && err.message ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
+}
+
+/**
+ * Resolve a kernel selector parser directly from a core handle / raw exports
+ * object (feature-detected via the 8-export selector-parse surface). Returns
+ * `null` when the surface is absent; a complete surface with invalid memory or
+ * a bad selector ABI fails closed with QueryCoreAdapterError.
+ */
+export function resolveQuerySelectorParserFromSource(source) {
+  if (!source || typeof source !== 'object') return null;
+  return resolveSelectorParserFromSource(source);
 }

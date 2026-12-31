@@ -69,9 +69,10 @@ test('runtime sources have no node: imports, no DOM globals, no dynamic codegen'
       const p = m[1];
       const isCanonicalColorImport = name === 'style-grammar.mjs' && p === '../air-style/values.mjs';
       const isHitCoreAdapterImport = name === 'document.mjs' && p === '../air-input/hit-core-adapter.mjs';
+      const isQuerySelectorParserImport = name === 'query-core-adapter.mjs' && p === '../air-style/selector.mjs';
       const isHitTestOracleImport = p.includes('air-input/hit-test') || p === './hit-test.mjs';
       assert.equal(isHitTestOracleImport, false, `${name} must not import the test-only hit-test oracle (${p})`);
-      assert.ok(p.startsWith('./') || p.startsWith('../air-contracts/') || isCanonicalColorImport || isHitCoreAdapterImport, `${name} has disallowed relative import ${p}`);
+      assert.ok(p.startsWith('./') || p.startsWith('../air-contracts/') || isCanonicalColorImport || isHitCoreAdapterImport || isQuerySelectorParserImport, `${name} has disallowed relative import ${p}`);
     }
   }
 });

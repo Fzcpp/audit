@@ -150,6 +150,9 @@ export class VirtualDocument extends VNode {
     this._queryCoreAdapter = null;
     this._queryCoreAdapterSource = null;
     this._queryCoreAdapterError = null;
+    this._querySelectorParser = null;
+    this._querySelectorParserSource = null;
+    this._querySelectorParserError = null;
     this._animations = [];
     this._animationClock = null;
     this._canvasBackend = null;
@@ -483,6 +486,17 @@ export class VirtualDocument extends VNode {
       throw this._queryCoreAdapterError;
     }
     return this._queryCoreAdapter;
+  }
+  /**
+   * M497: resolve the kernel selector parser for this document's core handle
+   * (cached on the adapter instance, so one parser per core handle). Returns
+   * null when no adapter is bound or the core lacks the selector-parse
+   * surface; a present but invalid selector surface fails closed.
+   */
+  _querySelectorParserFor() {
+    const adapter = this._queryCoreAdapterFor();
+    if (!adapter || typeof adapter.selectorKernelParser !== 'function') return null;
+    return adapter.selectorKernelParser();
   }
   _hitPoints(x, y) {
     const px = coerceDouble(x);

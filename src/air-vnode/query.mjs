@@ -44,8 +44,11 @@ import {
   isDefaultElement,
 } from './query-state.mjs';
 import {
+  QUERY_CORE_ADAPTER_ERROR,
   QUERY_KERNEL_MODE,
+  QueryCoreAdapterError,
   resolveQueryCoreAdapter,
+  resolveQuerySelectorParser,
 } from './query-core-adapter.mjs';
 import { encodeVq1Snapshot, Vq1EncodeError, VQ1_NO_INDEX } from './vq1-encode.mjs';
 export { hasAttrFastOk } from './query-state.mjs';
@@ -421,17 +424,87 @@ function toSelectorString(selector) {
   if (typeof selector === 'symbol') throw new SelectorSyntaxError('selector must not be a Symbol', selector);
   return String(selector);
 }
-export function parseSelectorGroup(selector) {
+
+// ---- M497 kernel-backed selector parse routing ----
+// When a query core adapter with the selector-parse surface is bound (document
+// `setQueryCoreProvider` for root-scoped queries, or module
+// `setQueryKernelProvider` for the standalone parse/compile exports), selector
+// AST production runs through the Rust selector parser (dialect 1) instead of
+// the JS oracle body below. Kernel syntax errors map to SelectorSyntaxError;
+// other kernel/ABI errors propagate fail-closed (QueryCoreAdapterError). The
+// JS oracle bodies stay as the unbound path.
+let JS_SELECTOR_PARSE_COUNT = 0;
+
+/** Diagnostic counter: number of times the JS selector parser oracle body ran. */
+export function selectorJsParseCount() { return JS_SELECTOR_PARSE_COUNT; }
+export function resetSelectorJsParseCount() { JS_SELECTOR_PARSE_COUNT = 0; }
+
+function toSelectorSyntaxErrorFromKernel(err, selectorArg) {
+  if (!(err instanceof QueryCoreAdapterError)) return null;
+  if (err.code !== QUERY_CORE_ADAPTER_ERROR.SELECTOR_SYNTAX) return null;
+  const mapped = new SelectorSyntaxError(err.message, selectorArg);
+  if (typeof err.position === 'number') mapped.position = err.position;
+  if (err.kernelStatus !== undefined) mapped.kernelStatus = err.kernelStatus;
+  if (err.kernelPosition !== undefined) mapped.kernelPosition = err.kernelPosition;
+  return mapped;
+}
+
+function hasUnpairedSurrogateText(s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) { i++; continue; }
+      return true;
+    }
+    if (c >= 0xdc00 && c <= 0xdfff) return true;
+  }
+  return false;
+}
+
+/**
+ * Parse `selector` with the bound kernel selector parser (query dialect).
+ * Returns the query.mjs-shaped group array, `null` when no kernel parser is
+ * bound (caller runs the JS oracle), and throws SelectorSyntaxError on kernel
+ * syntax errors (never falls back to the JS parser).
+ */
+function kernelParseSelectorGroup(selector, selectorArg) {
+  const parser = resolveQuerySelectorParser(null);
+  if (!parser) return null;
+  const key = toSelectorString(selector);
+  if (hasUnpairedSurrogateText(key)) return null;
+  try {
+    return parser.parseSelectorGroup(key);
+  } catch (err) {
+    if (err && err.name === 'SelectorSyntaxError' && err.code === 'ERR_SELECTOR_SYNTAX') {
+      const mapped = new SelectorSyntaxError(err.message, selectorArg === undefined ? selector : selectorArg);
+      if (typeof err.position === 'number') mapped.position = err.position;
+      if (err.kernelStatus !== undefined) mapped.kernelStatus = err.kernelStatus;
+      if (err.kernelPosition !== undefined) mapped.kernelPosition = err.kernelPosition;
+      throw mapped;
+    }
+    throw err;
+  }
+}
+
+function jsParseSelectorGroup(selector) {
+  JS_SELECTOR_PARSE_COUNT++;
   const s = toSelectorString(selector).trim();
   if (!s) throw new SelectorSyntaxError('selector must not be empty', selector);
   return splitTopLevel(s, ',').map((part) => {
     const t = part.trim();
     if (!t) throw new SelectorSyntaxError('empty selector in list', selector);
-    return parseComplexSelector(t, selector);
+    return jsParseComplexSelector(t, selector);
   });
 }
+export function parseSelectorGroup(selector) {
+  const kernelGroups = kernelParseSelectorGroup(selector);
+  if (kernelGroups !== null) return kernelGroups;
+  return jsParseSelectorGroup(selector);
+}
 /** 解析一个复杂选择器为 [{combinator, compound}]，首项 combinator 为 null。 */
-export function parseComplexSelector(text, selector) {
+function jsParseComplexSelector(text, selector) {
+  JS_SELECTOR_PARSE_COUNT++;
   const s = String(text);
   const parts = [];
   let i = 0;
@@ -466,6 +539,15 @@ export function parseComplexSelector(text, selector) {
   if (combinator !== null) throw new SelectorSyntaxError(`selector "${text}" ends with a combinator`, selector);
   if (parts.length === 0) throw new SelectorSyntaxError('empty selector', selector);
   return parts;
+}
+export function parseComplexSelector(text, selector) {
+  const kernelGroups = kernelParseSelectorGroup(text, selector);
+  if (kernelGroups !== null) {
+    if (kernelGroups.length === 1) return kernelGroups[0];
+    if (kernelGroups.length > 1) throw new SelectorSyntaxError(`unsupported selector syntax at "," in "${text}"`, selector);
+    throw new SelectorSyntaxError('empty selector', selector);
+  }
+  return jsParseComplexSelector(text, selector);
 }
 
 // ---- 编译缓存 ----
@@ -1144,7 +1226,7 @@ function snapshotScopeIndex(enc, scopeRoot) {
   return enc.documentElementIndex !== undefined ? enc.documentElementIndex : VQ1_NO_INDEX;
 }
 function runKernelQueryFor(root, includeRoot, compiled, mode, targetNode, scopeRoot) {
-  const adapter = resolveQueryCoreAdapter(root);
+  const adapter = compiled.adapter || resolveQueryCoreAdapter(root);
   if (!adapter) return null;
   const enc = encodeQuerySnapshot(root, includeRoot);
   if (!enc) return null;
@@ -1154,7 +1236,7 @@ function runKernelQueryFor(root, includeRoot, compiled, mode, targetNode, scopeR
     if (idx === undefined) return null;
     targetIndex = idx;
   }
-  const program = adapter.programFor(compiled.source);
+  const program = compiled.program || adapter.programFor(compiled.source);
   if (!program) return null;
   const results = adapter.runQuery({
     snapshotBytes: enc.bytes,
@@ -1165,6 +1247,41 @@ function runKernelQueryFor(root, includeRoot, compiled, mode, targetNode, scopeR
     nodeCount: enc.nodes.length,
   });
   return { enc, results };
+}
+
+/**
+ * M497: compile `selector` for a query root. When a query core adapter with the
+ * Rust selector-parse surface is bound to the root (document
+ * `setQueryCoreProvider` / module `setQueryKernelProvider`), AST + CSP1 program
+ * come from the kernel parser (dialect 1) and the JS parser body never runs.
+ * Kernel syntax errors map to SelectorSyntaxError; other kernel/ABI errors
+ * propagate fail-closed. Only when no adapter / no selector-parse surface is
+ * present does the JS oracle `compileSelector` run.
+ */
+function compileSelectorForRoot(root, selector) {
+  const adapter = resolveQueryCoreAdapter(root);
+  if (adapter) {
+    const key = toSelectorString(selector);
+    let parsed;
+    try {
+      parsed = adapter.compileSelector(key);
+    } catch (err) {
+      const mapped = toSelectorSyntaxErrorFromKernel(err, selector);
+      if (mapped) throw mapped;
+      throw err;
+    }
+    if (parsed) {
+      const groups = parsed.groups;
+      return {
+        groups,
+        idList: compileIdList(groups),
+        source: key,
+        program: parsed.program,
+        adapter,
+      };
+    }
+  }
+  return compileSelector(selector);
 }
 function runKernelWalk(root, includeRoot) {
   const adapter = resolveQueryCoreAdapter(root);
@@ -1184,7 +1301,7 @@ function runKernelWalk(root, includeRoot) {
   return results.map((i) => enc.nodes[i]);
 }
 export function queryAll(root, selector, includeRoot) {
-  const compiled = compileSelector(selector);
+  const compiled = compileSelectorForRoot(root, selector);
   const kernel = runKernelQueryFor(root, includeRoot, compiled, QUERY_KERNEL_MODE.ALL, null, root);
   if (kernel) return makeNodeList(kernel.results.map((i) => kernel.enc.nodes[i]));
   const groups = compiled.groups;
@@ -1204,7 +1321,7 @@ export function queryAll(root, selector, includeRoot) {
   return makeNodeList(out);
 }
 export function queryOne(root, selector, includeRoot) {
-  const compiled = compileSelector(selector);
+  const compiled = compileSelectorForRoot(root, selector);
   if (compiled.idList && compiled.idList.length === 1 && isDocumentScope(root, includeRoot)) {
     return queryDocumentById(root, compiled.idList[0]);
   }
@@ -1251,10 +1368,10 @@ export function queryOne(root, selector, includeRoot) {
 export function matchesElement(el, selector, scopeRoot = el) {
   if (!isElement(el)) {
     // 非元素恒不匹配；选择器仍须求值以便无效语法抛错（与 DOM 一致）。
-    compileSelector(selector);
+    compileSelectorForRoot(el, selector);
     return false;
   }
-  const compiled = compileSelector(selector);
+  const compiled = compileSelectorForRoot(el, selector);
   if (compiled.idList) {
     const id = readAttr(el, 'id');
     return compiled.idList.includes(id);
@@ -1270,7 +1387,7 @@ export function matchesElement(el, selector, scopeRoot = el) {
  *  抛错，与 Element.matches 对同一选择器的抛错口径一致。逐候选以候选自身为
  *  :scope 的求值是 Element.matches 的语义（候选即 this 时两者一致）。 */
 export function closestMatch(el, selector) {
-  const compiled = compileSelector(selector);
+  const compiled = compileSelectorForRoot(el, selector);
   if (!compiled.idList) {
     const kernel = runKernelQueryFor(el, true, compiled, QUERY_KERNEL_MODE.CLOSEST, el, el);
     if (kernel) return kernel.results.length ? kernel.enc.nodes[kernel.results[0]] : null;
