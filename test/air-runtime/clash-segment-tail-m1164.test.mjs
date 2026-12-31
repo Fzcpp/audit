@@ -22,21 +22,75 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
 import {
   createAirRuntime,
   planBackdropDrawSegments,
 } from '../../src/air-runtime/runtime.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  createSideTables,
+  SIDE_V2_FILTER_KIND,
+  STYLE_V2_PAINT_WORD,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
 
-function el(nodeId, tagName = 'DIV') { return { nodeId, tagName, childNodes: [] }; }
+const V5_WASM = new Uint8Array(
+  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+);
+const V5_CORE = (() => {
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(V5_WASM), {});
+  return { exports: instance.exports, memory: instance.exports.memory };
+})();
+
+function f32Bits(value) {
+  return new Uint32Array(new Float32Array([value]).buffer)[0] >>> 0;
+}
+
+function styleRow(fields, { bgColor = null, color = null, backdropRef = 0 } = {}) {
+  const row = encodeStyleRecordV2(fields);
+  if (bgColor) {
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R] = f32Bits(bgColor[0]);
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_G] = f32Bits(bgColor[1]);
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_B] = f32Bits(bgColor[2]);
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_A] = f32Bits(bgColor[3]);
+  }
+  if (color) {
+    row[STYLE_V2_PAINT_WORD.COLOR_R] = f32Bits(color[0]);
+    row[STYLE_V2_PAINT_WORD.COLOR_G] = f32Bits(color[1]);
+    row[STYLE_V2_PAINT_WORD.COLOR_B] = f32Bits(color[2]);
+    row[STYLE_V2_PAINT_WORD.COLOR_A] = f32Bits(color[3]);
+  }
+  if (backdropRef) row[113] = backdropRef;
+  return row;
+}
+
+function backdropFilterRow(blurPx) {
+  return {
+    steps: [{
+      kind: SIDE_V2_FILTER_KIND.blur,
+      value: blurPx,
+      blur: blurPx,
+      offsetX: 0,
+      offsetY: 0,
+      color: [0, 0, 0, 0],
+      resourceId: 0,
+      shadowRef: 0,
+    }],
+  };
+}
+
+function el(nodeId, tagName = 'DIV') { return { nodeId, tagName, nodeType: 1, childNodes: [] }; }
 function textNode(nodeId, text) { return { nodeId, nodeType: 3, textContent: text, childNodes: [] }; }
 
 // Tree: root(bg) -> [veil(bg), badge(blur10)+label, cta(blur8)+label,
 //                    deck(blur8)+label, footer(text)]
-// Plan order (buildRenderPlan): root bg, veil bg, badge-bg, badge BLUR,
-// badge label, cta-bg, cta BLUR, cta label, deck-bg, deck BLUR, deck label,
-// footer. Non-backdrop draw items in order are therefore known exactly.
+// Kernel plan order: root bg, veil bg, badge-bg, badge BLUR, badge label,
+// cta-bg, cta BLUR, cta label, deck-bg, deck BLUR, deck label, footer.
+// Backdrop heads are kind-8 items in the full plan (mirrored on
+// plan.backdropBlurs) and are segmented out of the draw view; the non-backdrop
+// draw items in order are therefore known exactly.
 function makeClashRuntime() {
   const root = el(1, 'BODY');
   const veil = el(2);
@@ -48,17 +102,35 @@ function makeClashRuntime() {
   cta.childNodes = [ctaLabel];
   deck.childNodes = [deckLabel];
   root.childNodes = [veil, badge, cta, deck, footer];
-  const styles = new Map([
-    [root, { bgColor: [6 / 255, 9 / 255, 14 / 255, 1] }],
-    [veil, { bgColor: [0, 0, 0, 0.35] }],
-    [badge, { bgColor: [1, 1, 1, 1], backdropBlur: 10 }],
-    [badgeLabel, { color: [1, 1, 1, 1] }],
-    [cta, { bgColor: [1, 1, 1, 1], backdropBlur: 8 }],
-    [ctaLabel, { color: [1, 1, 1, 1] }],
-    [deck, { bgColor: [1, 1, 1, 1], backdropBlur: 8 }],
-    [deckLabel, { color: [1, 1, 1, 1] }],
-    [footer, { color: [1, 1, 1, 1] }],
+  for (const [parent, child] of [
+    [badge, badgeLabel], [cta, ctaLabel], [deck, deckLabel],
+    [root, veil], [root, badge], [root, cta], [root, deck], [root, footer],
+  ]) child.parentNode = parent;
+  const white = [1, 1, 1, 1];
+  // Two blur radii (10 and 8); the cta and deck heads share the blur-8 row.
+  const sideTables = createSideTables();
+  sideTables.backdropFilters.push(backdropFilterRow(10), backdropFilterRow(8));
+  const rows = new Map([
+    [root, styleRow({ display: 'block', width: 1000, height: 900 }, { bgColor: [6 / 255, 9 / 255, 14 / 255, 1] })],
+    [veil, styleRow({ display: 'block', width: 1000, height: 900 }, { bgColor: [0, 0, 0, 0.35] })],
+    [badge, styleRow({ display: 'block', width: 320, height: 60 }, { bgColor: white, backdropRef: 1 })],
+    [badgeLabel, styleRow({ display: 'inline', fontSize: 16 }, { color: white })],
+    [cta, styleRow({ display: 'block', width: 460, height: 76 }, { bgColor: white, backdropRef: 2 })],
+    [ctaLabel, styleRow({ display: 'inline', fontSize: 16 }, { color: white })],
+    [deck, styleRow({ display: 'block', width: 460, height: 46 }, { bgColor: white, backdropRef: 2 })],
+    [deckLabel, styleRow({ display: 'inline', fontSize: 16 }, { color: white })],
+    [footer, styleRow({ display: 'inline', fontSize: 16 }, { color: white })],
   ]);
+  const resolvedRows = () => ({
+    styles: null,
+    stylesV2: rows,
+    sideTables: null,
+    sideTablesV2: sideTables,
+    recomputedNodes: [...rows.keys()],
+    recomputedCount: rows.size,
+    cacheHitCount: 0,
+    nodeErrors: [],
+  });
   const boxesMap = new Map([
     [root, { x: 0, y: 0, width: 1000, height: 900 }],
     [veil, { x: 0, y: 0, width: 1000, height: 900 }],
@@ -91,7 +163,8 @@ function makeClashRuntime() {
       events.push({
         t: 'snapshot', seg: ctx.segmentIndex,
         items: (ctx.backdropItems || []).length,
-        blurs: (ctx.backdropBlurs || []).map((b) => b.blur ?? b.backdropBlur),
+        // Kernel backdrop items carry the blur radius in aExtra[0] (`extra`).
+        blurs: (ctx.backdropBlurs || []).map((b) => b.blur ?? b.backdropBlur ?? (Array.isArray(b.extra) ? b.extra[0] : undefined)),
       });
       return { ok: true };
     },
@@ -101,11 +174,13 @@ function makeClashRuntime() {
     },
   };
   const runtime = createAirRuntime({
-    renderPlanMode: 'js',
+    unifiedCore: V5_CORE,
     styleResolver: {
-      styleOf: (n) => styles.get(n) || null,
-      resolveTree() { return true; },
-      resolveDirty() { return true; },
+      styleOf: (n) => rows.get(n) || null,
+      resolveTree: () => resolvedRows(),
+      resolveDirty: () => resolvedRows(),
+      getStyleRecordV2: (n, pseudo) => (pseudo === undefined || pseudo === null ? rows.get(n) || null : null),
+      getStyleRecordV2SideTables: () => sideTables,
     },
     layoutEngine: { layoutTree() { return { layoutOf: (n) => boxesMap.get(n) || null }; } },
     fontEngine: {
