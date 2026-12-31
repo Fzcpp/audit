@@ -590,7 +590,14 @@ export function v2ClipPositionToken(axis) {
 export function clipPathFromV2Row(row, refBox) {
   const withRefBox = (shape) => {
     if (typeof refBox === 'string' && refBox.length > 0) {
-      try { shape.refBox = refBox; } catch (_clipRefBoxError) { /* frozen record */ }
+      try {
+        Object.defineProperty(shape, 'refBox', {
+          value: refBox,
+          enumerable: false,
+          configurable: true,
+          writable: true,
+        });
+      } catch (_clipRefBoxError) { /* frozen record */ }
     }
     return shape;
   };
@@ -1869,11 +1876,13 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     backgroundLayersMeta = { available: true, layers: null };
   }
 
-  // clipShapes (word 111).
+  // clipShapes (word 111). The geometry-box keyword is per-node state keyed by
+  // this exact 128-word row instance (WeakMap); a copied/foreign words array
+  // has no entry and falls back to the CSS default border-box.
   const clipState = rows.clipShapes;
   let clipPath = null;
   if (clipState.id !== 0) {
-    const clipRefBox = getClipShapeRefBoxMeta(tables, clipState.id);
+    const clipRefBox = getClipShapeRefBoxMeta(words);
     const decoded = clipPathFromV2Row(clipState.row, clipRefBox);
     if (decoded === undefined) {
       throw new StyleRecordV2NormalizeError(

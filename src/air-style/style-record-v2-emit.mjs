@@ -2881,10 +2881,6 @@ export function buildStyleRecordV2FromComputed(bag, context) {
   if (boxPresent && computedBox.clipPath !== null && computedBox.clipPath !== undefined) {
     const clipRow = clipShapeRowFromPath(computedBox.clipPath, bag, ctx);
     refs.clipShapes = internSideRow(tables, 'clipShapes', clipRow);
-    const clipRefBox = computedBox.clipPath.refBox;
-    if (typeof clipRefBox === 'string' && clipRefBox.length > 0) {
-      setClipShapeRefBoxMeta(tables, refs.clipShapes, clipRefBox);
-    }
   }
 
   // filters / backdropFilters (words 112, 113)
@@ -3050,6 +3046,13 @@ export function buildStyleRecordV2FromComputed(bag, context) {
     expectedTransformPctFlags: transformPctFlags,
     gradientRegistrySize,
   });
+  // M502: the CSS `<geometry-box>` keyword rides the emitted row instance
+  // (WeakMap keyed by this Uint32Array) so per-node state never collides on
+  // the shared content-interned clipShapes side row.
+  const clipRefBoxKeyword = computedBox && computedBox.clipPath && typeof computedBox.clipPath.refBox === 'string'
+    ? computedBox.clipPath.refBox
+    : '';
+  if (clipRefBoxKeyword !== '') setClipShapeRefBoxMeta(words, clipRefBoxKeyword);
 
   return words;
 }

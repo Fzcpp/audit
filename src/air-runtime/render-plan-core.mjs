@@ -421,6 +421,7 @@ import {
   SIDE_V2_BG_ORIGIN,
   SIDE_V2_BG_REPEAT,
   SIDE_V2_BG_SIZE_KIND,
+  getClipShapeRefBoxMeta,
 } from '../air-contracts/style-side-tables-core.mjs';
 import { NODE_FLAGS } from '../air-contracts/abi.mjs';
 import { SVG_NS } from '../air-vnode/helpers.mjs';
@@ -2864,24 +2865,36 @@ function blendCodeForKeyword(keyword) {
 }
 
 // M502 GEOM-1: per-node clip reference-box staging (`air_render_set_clip_refbox`,
-// stride 16 u32). Every clipped element (clipShapes ref word 111 non-zero) gets
-// the CSS reference box for its geometry-box keyword resolved against its laid
-// out border box: the default (no keyword) and `border-box` map to kind 1,
-// `padding-box` to kind 2, `content-box` to kind 3; `margin-box` / `view-box`
-// follow the JS oracle fallback to the border box (kind 1). `fill-box` /
-// `stroke-box` are kernel-declined (feature 4) and stay kind 0 so the UST1 clip
-// row's stored refBox remains the fallback. Non-clipped node rows stay kind 0.
+// stride 16 u32). Every clipped element (clipShapes ref word 111 non-zero and a
+// positive laid-out border box) gets the CSS reference box for its geometry-box
+// keyword resolved against its laid-out border box:
+//   - `padding-box` -> kind 2 (border box shrunk by border widths)
+//   - `content-box` -> kind 3 (border box shrunk by border + padding widths)
+//   - `fill-box`    -> kind 3: CSS Masking 1 used value on an HTML layout box is
+//     the content box (the reference box the fill geometry would occupy)
+//   - `stroke-box`  -> kind 1: CSS Masking 1 used value on an HTML layout box is
+//     the border box (the stroke geometry's reference box)
+//   - `border-box`, `margin-box` (approximated by the border box, matching the
+//     existing JS oracle fallback), `view-box`, or no keyword -> kind 1
+// Kind 0 is reserved for node rows without a staged clip (the kernel then
+// falls back to the UST1 clip row's stored refBox); every staged clipped row
+// uses kind 1/2/3 so the placeholder stored refBox is never used on abi-v8
+// cores. The keyword is read per node from the exact 128-word StyleRecord v2
+// instance (`getClipShapeRefBoxMeta(words)`, WeakMap-keyed) and falls back to
+// the non-enumerable `clipPath.refBox` on normalized style / extras.
 const CLIP_REFBOX_STYLE_KEYWORD_TO_KIND = Object.freeze({
   'border-box': CLIP_REFBOX_KIND.BORDER_BOX,
   'padding-box': CLIP_REFBOX_KIND.PADDING_BOX,
   'content-box': CLIP_REFBOX_KIND.CONTENT_BOX,
   'margin-box': CLIP_REFBOX_KIND.BORDER_BOX,
   'view-box': CLIP_REFBOX_KIND.BORDER_BOX,
-  'fill-box': CLIP_REFBOX_KIND.NONE,
-  'stroke-box': CLIP_REFBOX_KIND.NONE,
+  'fill-box': CLIP_REFBOX_KIND.CONTENT_BOX,
+  'stroke-box': CLIP_REFBOX_KIND.BORDER_BOX,
 });
 
 function clipRefBoxKeywordOf(rec) {
+  const fromWords = getClipShapeRefBoxMeta(rec && rec.styleSourceRow);
+  if (typeof fromWords === 'string' && fromWords.length > 0) return fromWords.trim().toLowerCase();
   const normalized = rec && rec.normalized;
   if (normalized && normalized.clipPath && typeof normalized.clipPath === 'object') {
     const ref = normalized.clipPath.refBox;
@@ -5686,6 +5699,10 @@ export function preparePlanInput(input, env = {}) {
       index: styleRows.length - 1,
       row: staged.row,
       originalRow: resolverInfo.original,
+      // M502: the exact caller-owned 128-word row instance (resolver-emitted
+      // Uint32Array) so per-node WeakMap state (clip geometry-box keyword)
+      // stays reachable after the kernel staging copy is sliced.
+      sourceRow: rawRow instanceof Uint32Array ? rawRow : null,
     };
   }
   function normalizeRow(rawRow, nodeId, node, pseudo = null) {
@@ -5864,6 +5881,7 @@ export function preparePlanInput(input, env = {}) {
         blend,
         hidden,
         clipExtras: extras,
+        styleSourceRow: styleInfo.sourceRow,
       };
       nodes.push(rec);
       recordNodeTextShadowMeta(rec);
@@ -6512,6 +6530,7 @@ export function preparePlanInput(input, env = {}) {
       s2dProviderLayers: providerPseudoLayers,
       blend,
       clipExtras: extras,
+      styleSourceRow: styleInfo.sourceRow,
     };
     nodes.push(rec);
     stats.pseudoNodes += 1;
@@ -6939,13 +6958,12 @@ export function preparePlanInput(input, env = {}) {
   stats.pseudoNodes = stats.pseudoNodes || 0;
 
   // M502 GEOM-1: stage per-node clip reference-box rows (`air_render_set_clip_refbox`,
-  // stride 16 u32). A node with a clipShapes ref (word 111 > 0) whose clip shape
-  // carried an explicit CSS geometry-box keyword gets kind 1 border-box / 2
-  // padding-box / 3 content-box plus the laid-out border box and border/padding
-  // insets; every other node row keeps kind 0 (the kernel falls back to the UST1
-  // clip row's stored refBox). `fill-box` / `stroke-box` fail closed in the kernel
-  // (feature 4) and stay kind 0 so they keep the JS-oracle-declared gap instead of
-  // erroring the whole build.
+  // stride 16 u32). Every clipped element (word 111 > 0, laid-out border box)
+  // gets kind 1 border-box / 2 padding-box / 3 content-box plus the laid-out
+  // border box and border/padding insets (fill-box -> content box, stroke-box
+  // -> border box used values; see CLIP_REFBOX_STYLE_KEYWORD_TO_KIND). Node rows
+  // without a staged clip keep kind 0. Every clipped row therefore uses kind
+  // 1/2/3 so the kernel never falls back to the placeholder stored refBox.
   const clipRefboxWords = (() => {
     if (!clipRefboxEnabled) return null;
     const hasAny = nodes.some((rec) => clipRefboxKindForRecord(rec) !== 0);

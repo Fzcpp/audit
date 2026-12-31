@@ -4,13 +4,14 @@
 //   1. src/air-style/values.mjs parseClipPath accepts the <geometry-box>
 //      keywords (border-box / padding-box / content-box / margin-box /
 //      fill-box / stroke-box / view-box) as a prefix, suffix or bare keyword,
-//      carrying an enumerable `refBox` keyword; plain shapes keep the exact
-//      historical object shape (no `refBox` key).
-//   2. src/air-style/style-record-v2-emit.mjs clipShapes emission resolves the
-//      row's fallback refBoxX/Y/W/H against the padding/content box when the
-//      shape carries a geometry-box keyword and the element has px border /
-//      padding widths; src/air-runtime/style-record-v2-normalize.mjs decodes
-//      the keyword back onto the normalized symbolic clipPath.
+//      carrying a NON-ENUMERABLE `refBox` keyword (BoxExtras strict contract
+//      stays green); plain shapes keep the exact historical object shape (no
+//      `refBox` property at all).
+//   2. src/air-style/style-record-v2-emit.mjs clipShapes emission tags the
+//      emitted 128-word row instance with the geometry-box keyword (WeakMap
+//      keyed by the Uint32Array, per-node identity); clipPathFromV2Row in
+//      src/air-runtime/style-record-v2-normalize.mjs decodes it back onto the
+//      normalized symbolic clipPath (non-enumerable refBox).
 //   3. src/air-runtime/render-plan-core.mjs stages the per-node
 //      `air_render_set_clip_refbox` table (stride 16 u32) on cores exporting
 //      the abi-v8 surface (committed dist-v5) so the kernel resolves clip
@@ -20,8 +21,11 @@
 //      padding-box inset(0) to {x:5,y:5,w:120,h:80}, border-box to
 //      {x:0,y:0,w:130,h:90} and content-box to {x:15,y:15,w:100,h:60}.
 //   4. Regression: plain inset(2px) still resolves and the kernel path is used
-//      (0 JS planner fallback), on both real dist-v5 (refbox staging) and a
-//      core without the abi-v8 exports (dist-v3; stored-refBox fallback).
+//      (0 JS planner fallback); sibling nodes sharing one interned clipShapes
+//      row never cross-contaminate (per-node words WeakMap); cross-frame
+//      resolver reuse never leaves stale geometry-box tags; fill-box /
+//      stroke-box resolve to CSS used values instead of the 1x1 placeholder;
+//      cores without the abi-v8 exports keep the stored-refBox path.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -33,6 +37,7 @@ import {
   createRenderPlanCoreAdapter,
 } from '../../src/air-runtime/render-plan-core.mjs';
 import { normalizeStyleRecordV2Only } from '../../src/air-runtime/style-record-v2-normalize.mjs';
+import { validateBoxExtrasRecord } from '../../src/air-contracts/side-records.mjs';
 
 const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)));
 
@@ -141,33 +146,120 @@ function assertInsetRect(table, expected, label) {
   closeTo(rect.h, expected.h, `${label}.h`);
 }
 
+function clipSlotRect(table, slot) {
+  assert.ok(table, 'clip table must be present');
+  assert.ok(slot >= 0 && slot < table.height, `clip slot ${slot} out of range (height ${table.height})`);
+  const rowBase = slot * table.width * 4;
+  const kind = Math.round(table.data[rowBase]);
+  assert.equal(kind, 2, `clip table slot ${slot} must be an inset shape`);
+  return {
+    x: table.data[rowBase + 4],
+    y: table.data[rowBase + 5],
+    w: table.data[rowBase + 6],
+    h: table.data[rowBase + 7],
+  };
+}
+
+function assertSlotRect(table, slot, expected, label) {
+  const rect = clipSlotRect(table, slot);
+  closeTo(rect.x, expected.x, `${label}.x`);
+  closeTo(rect.y, expected.y, `${label}.y`);
+  closeTo(rect.w, expected.w, `${label}.w`);
+  closeTo(rect.h, expected.h, `${label}.h`);
+}
+
+// Sibling fixture: two 100x60 content-box divs with border:5px and padding:10px
+// (border box 130x90) at x=0 (a) and x=200 (b). Used for per-node refbox
+// isolation checks.
+function buildSiblingFixture(clipA, clipB) {
+  resetIds();
+  const root = el('div', 'root');
+  const a = el('div', 'a');
+  const b = el('div', 'b');
+  root.childNodes.push(a, b);
+  a.parentNode = root;
+  b.parentNode = root;
+  const base = {
+    'background-color': 'rgb(9, 9, 9)',
+    width: '100px',
+    height: '60px',
+    padding: '10px',
+    border: '5px solid rgb(0, 0, 0)',
+  };
+  const resolver = new StyleResolver();
+  resolver.setRules([
+    { selector: '.a', declarations: { ...base, 'clip-path': clipA } },
+    { selector: '.b', declarations: { ...base, 'clip-path': clipB } },
+  ]);
+  const boxes = new Map([
+    [root, { x: 0, y: 0, width: 400, height: 300 }],
+    [a, { x: 0, y: 0, width: 130, height: 90 }],
+    [b, { x: 200, y: 0, width: 130, height: 90 }],
+  ]);
+  const resolveFrame = () => resolver.resolveTree(root, { viewport: VP });
+  const buildInput = (res) => ({
+    root,
+    styleOf: (node) => res.styles.get(node) || null,
+    layoutOf: (node) => boxes.get(node) || null,
+    boxExtrasOf: (node) => resolver.getBoxExtras(node),
+    viewport: VP,
+    styleRecordV2Of: (node) => res.stylesV2.get(node) || null,
+    styleRecordV2SideTables: res.sideTablesV2,
+  });
+  return { root, a, b, resolver, boxes, resolveFrame, buildInput };
+}
+
+// Resolve per-node clip slot -> rect map for a kernel build output.
+function clipRectsByNodeId(out) {
+  const byNode = new Map();
+  for (const item of out.items) {
+    if ((item.flags & CLIP_PATH_FLAG) === 0) continue;
+    if (!byNode.has(item.nodeId)) {
+      byNode.set(item.nodeId, clipSlotRect(out.clipTable, Math.round(item.auxHandle)));
+    }
+  }
+  return byNode;
+}
+
 // ---------------------------------------------------------------------------
 // 1. values.mjs parseClipPath geometry-box grammar
 // ---------------------------------------------------------------------------
 
-test('M502 parseClipPath: geometry-box prefix/suffix/bare keyword with refBox, plain shapes unchanged', () => {
+test('M502 parseClipPath: geometry-box prefix/suffix/bare keyword with non-enumerable refBox, strict BoxExtras ok', () => {
   const prefix = parseClipPath('padding-box inset(0)');
   assert.ok(prefix, 'prefix form parses');
   assert.equal(prefix.type, 'inset');
   assert.equal(prefix.refBox, 'padding-box');
+  assert.equal(Object.prototype.propertyIsEnumerable.call(prefix, 'refBox'), false, 'refBox is non-enumerable');
+  assert.equal(Object.keys(prefix).includes('refBox'), false, 'Object.keys hides refBox');
   assert.deepEqual(prefix.top, { type: 'length', value: 0, unit: 'px' });
+  // Strict BoxExtras contract accepts the shape (unknown enumerable fields are
+  // rejected in strict mode; the non-enumerable stamp mirrors parseBasicClipPath).
+  assert.deepEqual(
+    validateBoxExtrasRecord({ clipPath: prefix }, { strict: true }),
+    { ok: true, errors: [] },
+    'strict validateBoxExtrasRecord accepts non-enumerable refBox',
+  );
 
   const suffix = parseClipPath('inset(0) padding-box');
   assert.ok(suffix, 'suffix form parses');
   assert.equal(suffix.type, 'inset');
   assert.equal(suffix.refBox, 'padding-box');
+  assert.equal(Object.prototype.propertyIsEnumerable.call(suffix, 'refBox'), false, 'suffix refBox non-enumerable');
   assert.deepEqual(suffix.top, prefix.top);
 
   const circle = parseClipPath('content-box circle(40%)');
   assert.ok(circle, 'circle prefix parses');
   assert.equal(circle.type, 'circle');
   assert.equal(circle.refBox, 'content-box');
+  assert.equal(Object.prototype.propertyIsEnumerable.call(circle, 'refBox'), false, 'circle refBox non-enumerable');
   assert.equal(circle.radius.value, 40);
 
   const bare = parseClipPath('padding-box');
   assert.ok(bare, 'bare geometry-box parses as inset(0) on that box');
   assert.equal(bare.type, 'inset');
   assert.equal(bare.refBox, 'padding-box');
+  assert.equal(Object.prototype.propertyIsEnumerable.call(bare, 'refBox'), false, 'bare refBox non-enumerable');
   assert.deepEqual([bare.top, bare.right, bare.bottom, bare.left], [
     { type: 'length', value: 0, unit: 'px' },
     { type: 'length', value: 0, unit: 'px' },
@@ -180,19 +272,21 @@ test('M502 parseClipPath: geometry-box prefix/suffix/bare keyword with refBox, p
     const parsed = parseClipPath(`${keyword} inset(0)`);
     assert.ok(parsed, `${keyword} prefix accepted`);
     assert.equal(parsed.refBox, keyword, `${keyword} refBox`);
+    assert.equal(Object.prototype.propertyIsEnumerable.call(parsed, 'refBox'), false, `${keyword} refBox non-enumerable`);
     assert.equal(parseClipPath(`inset(0) ${keyword}`).refBox, keyword, `${keyword} suffix refBox`);
     assert.equal(parseClipPath(keyword).refBox, keyword, `${keyword} bare refBox`);
   }
 
-  // Plain shapes keep the exact historical object shape: no refBox key.
+  // Plain shapes keep the exact historical object shape: no refBox property.
   const plainInset = parseClipPath('inset(2px)');
   assert.ok(plainInset);
-  assert.equal(Object.prototype.hasOwnProperty.call(plainInset, 'refBox'), false, 'plain inset has no refBox');
+  assert.equal('refBox' in plainInset, false, 'plain inset has no refBox property');
   assert.deepEqual(Object.keys(plainInset), ['type', 'top', 'right', 'bottom', 'left', 'round']);
   const plainCircle = parseClipPath('circle(10px at center)');
-  assert.equal(Object.prototype.hasOwnProperty.call(plainCircle, 'refBox'), false, 'plain circle has no refBox');
+  assert.equal('refBox' in plainCircle, false, 'plain circle has no refBox property');
   const plainPoly = parseClipPath('polygon(0 0, 100% 0, 0 100%)');
-  assert.equal(Object.prototype.hasOwnProperty.call(plainPoly, 'refBox'), false, 'plain polygon has no refBox');
+  assert.equal('refBox' in plainPoly, false, 'plain polygon has no refBox property');
+  assert.deepEqual(validateBoxExtrasRecord({ clipPath: plainInset }, { strict: true }), { ok: true, errors: [] });
 
   // Unsupported / malformed inputs stay null.
   assert.equal(parseClipPath('none'), null);
@@ -221,24 +315,32 @@ test('M502 v2 emit/normalize: geometry-box refBox reaches the normalized clipPat
   closeTo(row.refBoxH, 1, 'emitted refBoxH keeps placeholder ctx refBox');
 
   // v2-only normalization decodes the row back and keeps the keyword on the
-  // symbolic clipPath (the UST1 row field set itself is unchanged).
+  // symbolic clipPath as a non-enumerable property (strict BoxExtras stays
+  // green); the UST1 row field set itself is unchanged.
   const normalized = normalizeStyleRecordV2Only({ words, tables: fixture.res.sideTablesV2 });
   assert.ok(normalized.clipPath, 'normalized clipPath decoded');
   assert.equal(normalized.clipPath.type, 'inset');
   assert.equal(normalized.clipPath.refBox, 'padding-box');
+  assert.equal(Object.prototype.propertyIsEnumerable.call(normalized.clipPath, 'refBox'), false, 'normalized refBox non-enumerable');
+  assert.deepEqual(
+    validateBoxExtrasRecord({ clipPath: normalized.clipPath }, { strict: true }),
+    { ok: true, errors: [] },
+    'strict BoxExtras accepts normalized clipPath',
+  );
 
   // Plain clip-path without a geometry box: no keyword is attached.
   const plain = buildClipFixture('inset(2px)');
   const plainWords = plain.res.stylesV2.get(plain.card);
   const plainNormalized = normalizeStyleRecordV2Only({ words: plainWords, tables: plain.res.sideTablesV2 });
   assert.equal(plainNormalized.clipPath.type, 'inset');
-  assert.equal(Object.prototype.hasOwnProperty.call(plainNormalized.clipPath, 'refBox'), false, 'plain normalized clip has no refBox');
+  assert.equal('refBox' in plainNormalized.clipPath, false, 'plain normalized clip has no refBox property');
 
   // content-box keeps the same keyword round-trip.
   const content = buildClipFixture('content-box inset(0)');
   const contentWords = content.res.stylesV2.get(content.card);
   const contentNormalized = normalizeStyleRecordV2Only({ words: contentWords, tables: content.res.sideTablesV2 });
   assert.equal(contentNormalized.clipPath.refBox, 'content-box');
+  assert.equal(Object.prototype.propertyIsEnumerable.call(contentNormalized.clipPath, 'refBox'), false, 'content normalized refBox non-enumerable');
 });
 
 // ---------------------------------------------------------------------------
@@ -344,6 +446,117 @@ test('M502 no-refbox-export fallback: a core without air_render_set_clip_refbox 
     closeTo(rect.w, 1, 'stored-refBox fallback w');
     closeTo(rect.h, 1, 'stored-refBox fallback h');
     assert.equal(out.stats.clipRefboxStaged, undefined, 'no refbox staging without the exports');
+  } finally {
+    adapter.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 4. Reviewer r1 regressions: per-node refbox isolation, cross-frame reuse,
+//    fill-box / stroke-box used values, non-enumerable refBox
+// ---------------------------------------------------------------------------
+
+test('M502 review r1 P1-1: sibling nodes sharing one interned clipShapes row keep their own reference boxes', () => {
+  const adapter = createRenderPlanCoreAdapter(V5_CORE);
+  try {
+    // Both orders of declaration/DOM: a first, then b; and swapped rules.
+    const pairs = [
+      ['padding-box inset(0)', 'inset(0)', { a: { x: 5, y: 5, w: 120, h: 80 }, b: { x: 200, y: 0, w: 130, h: 90 } }],
+      ['inset(0)', 'padding-box inset(0)', { a: { x: 0, y: 0, w: 130, h: 90 }, b: { x: 205, y: 5, w: 120, h: 80 } }],
+      ['content-box inset(0)', 'inset(0)', { a: { x: 15, y: 15, w: 100, h: 60 }, b: { x: 200, y: 0, w: 130, h: 90 } }],
+      ['content-box inset(0)', 'padding-box inset(0)', { a: { x: 15, y: 15, w: 100, h: 60 }, b: { x: 205, y: 5, w: 120, h: 80 } }],
+    ];
+    for (const [clipA, clipB, expected] of pairs) {
+      const fixture = buildSiblingFixture(clipA, clipB);
+      const res = fixture.resolveFrame();
+      const wordsA = res.stylesV2.get(fixture.a);
+      const wordsB = res.stylesV2.get(fixture.b);
+      assert.notEqual(wordsA, wordsB, `${clipA} / ${clipB}: per-node words instances differ`);
+      assert.equal(wordsA[111] >>> 0, 1, `${clipA} / ${clipB}: a shares interned clip row 1`);
+      assert.equal(wordsB[111] >>> 0, 1, `${clipA} / ${clipB}: b shares interned clip row 1`);
+
+      const out = adapter.buildPlan(fixture.buildInput(res));
+      const byNode = clipRectsByNodeId(out);
+      const rectA = byNode.get(fixture.a.nodeId);
+      const rectB = byNode.get(fixture.b.nodeId);
+      assert.ok(rectA, `${clipA} / ${clipB}: a clip rect present`);
+      assert.ok(rectB, `${clipA} / ${clipB}: b clip rect present`);
+      closeTo(rectA.x, expected.a.x, `${clipA} / ${clipB}: a.x`);
+      closeTo(rectA.y, expected.a.y, `${clipA} / ${clipB}: a.y`);
+      closeTo(rectA.w, expected.a.w, `${clipA} / ${clipB}: a.w`);
+      closeTo(rectA.h, expected.a.h, `${clipA} / ${clipB}: a.h`);
+      closeTo(rectB.x, expected.b.x, `${clipA} / ${clipB}: b.x`);
+      closeTo(rectB.y, expected.b.y, `${clipA} / ${clipB}: b.y`);
+      closeTo(rectB.w, expected.b.w, `${clipA} / ${clipB}: b.w`);
+      closeTo(rectB.h, expected.b.h, `${clipA} / ${clipB}: b.h`);
+
+      // Normalized per-node clipPaths keep independent keywords (a keyword only
+      // where declared; b undefined for plain shapes).
+      const normA = normalizeStyleRecordV2Only({ words: wordsA, tables: res.sideTablesV2 });
+      const normB = normalizeStyleRecordV2Only({ words: wordsB, tables: res.sideTablesV2 });
+      const expectRefA = clipA.includes('padding-box') ? 'padding-box' : (clipA.includes('content-box') ? 'content-box' : undefined);
+      const expectRefB = clipB.includes('padding-box') ? 'padding-box' : (clipB.includes('content-box') ? 'content-box' : undefined);
+      assert.equal(normA.clipPath.refBox, expectRefA, `${clipA} / ${clipB}: normalized a refBox`);
+      assert.equal(normB.clipPath.refBox, expectRefB, `${clipA} / ${clipB}: normalized b refBox`);
+      if (expectRefA === undefined) assert.equal('refBox' in normA.clipPath, false, `${clipA}: plain a has no refBox`);
+      if (expectRefB === undefined) assert.equal('refBox' in normB.clipPath, false, `${clipB}: plain b has no refBox`);
+    }
+  } finally {
+    adapter.dispose();
+  }
+});
+
+test('M502 review r1 P1-1: cross-frame resolver reuse never leaves stale geometry-box tags', () => {
+  const adapter = createRenderPlanCoreAdapter(V5_CORE);
+  try {
+    const fixture = buildSiblingFixture('padding-box inset(0)', 'inset(0)');
+    // Frame 1: a padding-box, b plain.
+    let res = fixture.resolveFrame();
+    let out = adapter.buildPlan(fixture.buildInput(res));
+    assertSlotRect(out.clipTable, Math.round(out.items.find((it) => it.nodeId === fixture.a.nodeId).auxHandle), { x: 5, y: 5, w: 120, h: 80 }, 'frame1 a');
+    assertSlotRect(out.clipTable, Math.round(out.items.find((it) => it.nodeId === fixture.b.nodeId).auxHandle), { x: 200, y: 0, w: 130, h: 90 }, 'frame1 b');
+
+    // Frame 2: a's inline style flips to plain inset(0) — both resolve border-box.
+    fixture.a.style['clip-path'] = 'inset(0)';
+    res = fixture.resolveFrame();
+    out = adapter.buildPlan(fixture.buildInput(res));
+    const itemA2 = out.items.find((it) => it.nodeId === fixture.a.nodeId);
+    const itemB2 = out.items.find((it) => it.nodeId === fixture.b.nodeId);
+    assertSlotRect(out.clipTable, Math.round(itemA2.auxHandle), { x: 0, y: 0, w: 130, h: 90 }, 'frame2 a border-box');
+    assertSlotRect(out.clipTable, Math.round(itemB2.auxHandle), { x: 200, y: 0, w: 130, h: 90 }, 'frame2 b border-box');
+
+    // Frame 3: b flips to padding-box, a stays plain — a border-box, b padding-box.
+    fixture.b.style['clip-path'] = 'padding-box inset(0)';
+    res = fixture.resolveFrame();
+    out = adapter.buildPlan(fixture.buildInput(res));
+    const itemA3 = out.items.find((it) => it.nodeId === fixture.a.nodeId);
+    const itemB3 = out.items.find((it) => it.nodeId === fixture.b.nodeId);
+    assertSlotRect(out.clipTable, Math.round(itemA3.auxHandle), { x: 0, y: 0, w: 130, h: 90 }, 'frame3 a border-box');
+    assertSlotRect(out.clipTable, Math.round(itemB3.auxHandle), { x: 205, y: 5, w: 120, h: 80 }, 'frame3 b padding-box');
+  } finally {
+    adapter.dispose();
+  }
+});
+
+test('M502 review r1 P1-2: fill-box / stroke-box resolve to CSS used values (never the 1x1 placeholder)', () => {
+  const adapter = createRenderPlanCoreAdapter(V5_CORE);
+  try {
+    const fixture = buildSiblingFixture('fill-box inset(0)', 'stroke-box inset(0)');
+    const res = fixture.resolveFrame();
+    const out = adapter.buildPlan(fixture.buildInput(res));
+    const itemA = out.items.find((it) => it.nodeId === fixture.a.nodeId);
+    const itemB = out.items.find((it) => it.nodeId === fixture.b.nodeId);
+    assert.ok(itemA && itemB, 'both clipped items emitted');
+    // fill-box on an HTML layout box uses the content box: 15,15,100,60.
+    assertSlotRect(out.clipTable, Math.round(itemA.auxHandle), { x: 15, y: 15, w: 100, h: 60 }, 'fill-box -> content box');
+    // stroke-box on an HTML layout box uses the border box: 200,0,130,90.
+    assertSlotRect(out.clipTable, Math.round(itemB.auxHandle), { x: 200, y: 0, w: 130, h: 90 }, 'stroke-box -> border box');
+    assert.ok(out.stats.clipRefboxStaged >= 2, 'both fill-box/stroke-box rows staged');
+    assert.equal(out.stats.clipRefboxRows, out.stats.nodes, 'refbox row count matches node rows');
+    // Neither shape may resolve to the placeholder 1x1 rect.
+    for (const rect of clipRectsByNodeId(out).values()) {
+      assert.ok(rect.w > 1 && rect.h > 1, 'never a 1x1 placeholder clip');
+    }
   } finally {
     adapter.dispose();
   }

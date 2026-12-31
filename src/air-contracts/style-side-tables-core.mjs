@@ -624,50 +624,35 @@ export function createSideTables() {
 }
 
 // M502: CSS `clip-path` `<geometry-box>` keyword side channel for JS-side
-// clipShapes rows. The UST1 clipShapes row field set is frozen (refBoxX/Y/W/H
-// stay the stored fallback rect), so the explicit geometry-box keyword rides a
-// WeakMap keyed by the side-tables container + 1-based row id and is read back
-// by `clipPathFromV2Row` / render-plan refbox staging. Rows decoded from a
-// kernel or binary UST1 stream carry no entry (default CSS border-box).
-const CLIP_SHAPE_REFBOX_META = new WeakMap();
+// StyleRecord v2 rows. The UST1 clipShapes row field set is frozen
+// (refBoxX/Y/W/H stay the stored fallback rect), and clip rows are interned by
+// content across nodes, so the keyword cannot live on the side row. Every
+// resolver entry allocates its own 128-word `Uint32Array` (`entry.styleRecordV2`),
+// so the keyword rides a WeakMap keyed by that exact words instance: per-node
+// identity with no cross-node collision and automatic GC when the resolver
+// recomputes a new row for the next frame. Rows decoded from a kernel or
+// binary UST1 stream carry no entry (default CSS border-box).
+const CLIP_SHAPE_REFBOX_BY_WORDS = new WeakMap();
 const CLIP_SHAPE_REFBOX_KEYWORDS = new Set([
   'border-box', 'padding-box', 'content-box', 'margin-box',
   'fill-box', 'stroke-box', 'view-box',
 ]);
 
-/** Attach the explicit geometry-box keyword to a clipShapes row id. */
-export function setClipShapeRefBoxMeta(tables, rowId, keyword) {
-  if (!tables || typeof tables !== 'object') return false;
-  if (!Number.isInteger(rowId) || rowId <= 0) return false;
+/** Attach the explicit geometry-box keyword to a 128-word StyleRecord v2 row. */
+export function setClipShapeRefBoxMeta(words, keyword) {
+  if (!words || typeof words !== 'object') return false;
   if (typeof keyword !== 'string') return false;
   const low = keyword.trim().toLowerCase();
   if (!CLIP_SHAPE_REFBOX_KEYWORDS.has(low)) return false;
-  let byRow = CLIP_SHAPE_REFBOX_META.get(tables);
-  if (!byRow) {
-    byRow = new Map();
-    CLIP_SHAPE_REFBOX_META.set(tables, byRow);
-  }
-  const existing = byRow.get(rowId);
-  if (existing !== undefined && existing !== low) {
-    // Two nodes with different geometry boxes interned to the same row id
-    // (identical UST1 row fields); the keyword is ambiguous, so decode falls
-    // back to the default border-box instead of guessing.
-    byRow.set(rowId, null);
-    return false;
-  }
-  if (existing === null) return false;
-  byRow.set(rowId, low);
+  CLIP_SHAPE_REFBOX_BY_WORDS.set(words, low);
   return true;
 }
 
-/** Read the geometry-box keyword attached to a clipShapes row id. */
-export function getClipShapeRefBoxMeta(tables, rowId) {
-  if (!tables || typeof tables !== 'object') return null;
-  if (!Number.isInteger(rowId) || rowId <= 0) return null;
-  const byRow = CLIP_SHAPE_REFBOX_META.get(tables);
-  if (!byRow) return null;
-  const value = byRow.get(rowId);
-  return typeof value === 'string' ? value : null;
+/** Read the geometry-box keyword attached to a StyleRecord v2 row instance. */
+export function getClipShapeRefBoxMeta(words) {
+  if (!words || typeof words !== 'object') return undefined;
+  const value = CLIP_SHAPE_REFBOX_BY_WORDS.get(words);
+  return typeof value === 'string' ? value : undefined;
 }
 
 /**

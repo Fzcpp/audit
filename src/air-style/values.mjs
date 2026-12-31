@@ -4830,8 +4830,10 @@ function parseClipPosition(tokens) {
  * `view-box`) are accepted as a prefix (`padding-box inset(0)`), a suffix
  * (`inset(0) padding-box`) or a bare keyword (`padding-box`, equivalent to
  * `padding-box inset(0)`). When a geometry box was specified the returned
- * shape carries an enumerable `refBox` keyword string; plain shapes without a
- * geometry box keep the exact historical object shape (no `refBox` key).
+ * shape carries a non-enumerable `refBox` keyword string (the BoxExtras strict
+ * contract rejects unknown enumerable fields; see `parseBasicClipPath` which
+ * stamps it the same way); plain shapes without a geometry box keep the exact
+ * historical object shape (no `refBox` property at all).
  *
  * Returns null for `none`, unsupported shapes (`url()`, `path()`), fewer than
  * three polygon points, negative radii, or malformed input.
@@ -4888,7 +4890,12 @@ const CLIP_GEOMETRY_BOX_SET = new Set(CLIP_GEOMETRY_BOX_KEYWORDS);
 function withClipRefBox(shape, refBox) {
   if (!shape || typeof shape !== 'object' || typeof refBox !== 'string') return shape;
   try {
-    shape.refBox = refBox;
+    Object.defineProperty(shape, 'refBox', {
+      value: refBox,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
   } catch (_clipRefBoxError) {
     // Frozen shape records keep the plain shape.
   }
