@@ -133,18 +133,18 @@ function wasmWithMemoryNamed(name) {
   return Buffer.from(parts);
 }
 
-test('pinned final-form surface mirrors the wx-wasm-loader audit-core ABI v5 profile exactly (289/291)', () => {
+test('pinned final-form surface mirrors the wx-wasm-loader audit-core ABI v5 profile exactly (298/300)', () => {
   assert.deepEqual(Object.keys(AUDIT_WASM_FINAL_FORM), ['core']);
   const profiles = AUDIT_WASM_FINAL_FORM_CORE_PROFILES;
   assert.deepEqual(Object.keys(profiles), ['5']);
   assert.equal(profiles[3], undefined);
   assert.equal(profiles[4], undefined);
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 289);
-  assert.equal(AUDIT_CORE_EXPORTS.length, 291);
-  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 289);
-  assert.equal(AUDIT_CORE_V5_EXPORTS.length, 291);
-  assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.length, 286);
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 291);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 298);
+  assert.equal(AUDIT_CORE_EXPORTS.length, 300);
+  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 298);
+  assert.equal(AUDIT_CORE_V5_EXPORTS.length, 300);
+  assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.length, 295);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 300);
   assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.allNames].sort(), [...AUDIT_CORE_EXPORTS].sort());
   assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.requiredNames].sort(), [...AUDIT_CORE_REQUIRED_EXPORTS].sort());
   assert.deepEqual([...profiles[5].allNames].sort(), [...AUDIT_CORE_V5_EXPORTS].sort());
@@ -348,7 +348,7 @@ test('content-info trio is required: absent/partial trio fails closed, full v5 t
   const fullWasm = minimalWasm({ exportsList: [...baseNames.map(fnExport), memoryExport] });
   const fullVerdict = validateWasmModuleFinalForm(fullWasm, expectation);
   assert.equal(fullVerdict.pass, true, fullVerdict.message);
-  assert.equal(fullVerdict.exportCount, 289);
+  assert.equal(fullVerdict.exportCount, 298);
   assert.equal(Object.prototype.hasOwnProperty.call(fullVerdict, 'optionalExports'), false);
 
   // Trio-less surface (legacy 175-export base) fails closed with all 3 missing.

@@ -1,6 +1,6 @@
 // wx wasm loader unified audit-core ABI 5 profile tests (L1-static-host-shim).
 // Covers the single accepted unified core contract: ABI v5 only
-// (286 namespace exports + 2 core ABI + memory = 289 required / 291 allowed;
+// (295 namespace exports + 2 core ABI + memory = 298 required / 300 allowed;
 // caps known and required 0x7ffffffe; air_core_abi_version() must return 5).
 // Retired ABI v1-v4 probes fail closed. Covers strict fail-closed rejection of
 // missing / extra / malformed exports (a missing/partial content-info trio fails
@@ -52,8 +52,8 @@ const CORE_V5_BR_PATH = `${CORE_V5_PATH}.br`;
 
 const CONTENT_INFO = ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr'];
 const GROUP_COUNTS = {
-  'air_layout_': 53,
-  'air_style_': 69,
+  'air_layout_': 54,
+  'air_style_': 77,
   'air_render_': 101,
   'fs_': 18,
   'air_hit_': 11,
@@ -98,7 +98,7 @@ function createBytePathHost(entries) {
 const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError
   && e.code === code && e.errCode === code;
 
-test('audit-core profile: ABI v5 only (286 namespace / 291 allowed / 289 required)', () => {
+test('audit-core profile: ABI v5 only (295 namespace / 300 allowed / 298 required)', () => {
   assert.equal(WX_WASM_CORE_ABI_VERSION, 5);
   assert.equal(WX_WASM_CORE_CAPABILITY_MASK, 0x7ffffffe);
   assert.equal(WX_WASM_CORE_REQUIRED_CAPABILITY_MASK, 0x7ffffffe);
@@ -106,12 +106,12 @@ test('audit-core profile: ABI v5 only (286 namespace / 291 allowed / 289 require
   assert.equal(WX_WASM_CORE_CAPABILITY_MASK_V5, 0x7ffffffe);
   assert.equal(WX_WASM_CORE_REQUIRED_CAPABILITY_MASK_V5, 0x7ffffffe);
   assert.deepEqual([...WX_WASM_CORE_SUPPORTED_ABI_VERSIONS], [5]);
-  assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.length, 286);
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 289);
-  assert.equal(AUDIT_CORE_EXPORTS.length, 291);
-  assert.equal(new Set(AUDIT_CORE_NAMESPACE_EXPORTS).size, 286);
-  assert.equal(new Set(AUDIT_CORE_REQUIRED_EXPORTS).size, 289);
-  assert.equal(new Set(AUDIT_CORE_EXPORTS).size, 291);
+  assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.length, 295);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 298);
+  assert.equal(AUDIT_CORE_EXPORTS.length, 300);
+  assert.equal(new Set(AUDIT_CORE_NAMESPACE_EXPORTS).size, 295);
+  assert.equal(new Set(AUDIT_CORE_REQUIRED_EXPORTS).size, 298);
+  assert.equal(new Set(AUDIT_CORE_EXPORTS).size, 300);
 
   assert.equal(AUDIT_CORE_V5_NAMESPACE_EXPORTS, AUDIT_CORE_NAMESPACE_EXPORTS);
   assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS, AUDIT_CORE_REQUIRED_EXPORTS);
@@ -128,7 +128,7 @@ test('audit-core profile: ABI v5 only (286 namespace / 291 allowed / 289 require
   }
   assert.equal(
     Object.keys(GROUP_COUNTS).reduce((sum, prefix) => sum + AUDIT_CORE_NAMESPACE_EXPORTS.filter((n) => n.startsWith(prefix)).length, 0),
-    286,
+    295,
     'namespace list contains only the eight kernel namespaces',
   );
 
@@ -154,8 +154,8 @@ test('audit-core profile: ABI v5 only (286 namespace / 291 allowed / 289 require
   assert.equal(profile.exportNames, AUDIT_CORE_EXPORTS);
   assert.equal(profile.requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);
   assert.equal(Object.prototype.hasOwnProperty.call(profile, 'optionalExports'), false);
-  assert.equal(profile.expectedExportCount, 291);
-  assert.equal(profile.requiredExportCount, 289);
+  assert.equal(profile.expectedExportCount, 300);
+  assert.equal(profile.requiredExportCount, 298);
   assert.equal(profile.rejectUnexpectedExports, true);
   assert.equal(Object.isFrozen(profile), true);
   assert.equal(Object.isFrozen(AUDIT_CORE_NAMESPACE_EXPORTS), true);
@@ -179,18 +179,18 @@ test('audit-core profile: ABI v5 only (286 namespace / 291 allowed / 289 require
 test('audit-core namespace list matches committed dist-v5 core exports', () => {
   const mod = new WebAssembly.Module(fs.readFileSync(CORE_V5_PATH));
   const v5Exports = WebAssembly.Module.exports(mod).map((e) => e.name);
-  assert.equal(v5Exports.length, 291);
-  assert.equal(new Set(v5Exports).size, 291, 'no duplicate export names in dist-v5');
+  assert.equal(v5Exports.length, 300);
+  assert.equal(new Set(v5Exports).size, 300, 'no duplicate export names in dist-v5');
   for (const name of AUDIT_CORE_REQUIRED_EXPORTS) assert.ok(v5Exports.includes(name), `dist-v5 must carry required export ${name}`);
   for (const name of v5Exports) assert.ok(AUDIT_CORE_EXPORTS.includes(name), `dist-v5 export ${name} must be inside the pinned v5 allowed surface`);
   const namespaceV5 = v5Exports.filter((n) => AUDIT_CORE_NAMESPACE_EXPORTS.includes(n));
   assert.deepEqual([...namespaceV5].sort(), [...AUDIT_CORE_NAMESPACE_EXPORTS].sort());
-  assert.equal(namespaceV5.length, 286);
+  assert.equal(namespaceV5.length, 295);
   assert.equal(namespaceV5.includes('air_core_abi_version'), false);
   assert.equal(namespaceV5.includes('air_core_capabilities'), false);
 });
 
-test('audit-core profile accepts required-only and full allowed mock exports for ABI v5 (289/291)', async () => {
+test('audit-core profile accepts required-only and full allowed mock exports for ABI v5 (298/300)', async () => {
   const required = makeMockExports(AUDIT_CORE_REQUIRED_EXPORTS);
   assert.equal(validateWasmExports(required, { profile: 'audit-core' }), required);
   assert.equal(validateWasmExports({ exports: required }, { profile: 'audit-core' }), required);
@@ -211,13 +211,13 @@ test('audit-core profile accepts required-only and full allowed mock exports for
   assert.equal(hostCalls.length, 1);
   assert.equal(res.profile, 'audit-core');
   assert.equal(res.validatedExports, true);
-  assert.equal(res.expectedExports.length, 289);
-  assert.equal(res.exportCount, 289);
+  assert.equal(res.expectedExports.length, 298);
+  assert.equal(res.exportCount, 298);
   assert.equal(res.expectedExports.includes('__data_end'), false);
 
   const fullHost = { instantiate: () => ({ instance: { exports: makeMockExports(AUDIT_CORE_EXPORTS) } }) };
   const fullRes = await instantiateWxWasm('audit_core.wasm', { host: fullHost, profile: 'audit-core' });
-  assert.equal(fullRes.exportCount, 291);
+  assert.equal(fullRes.exportCount, 300);
   assert.ok(fullRes.exportNames.includes('__data_end'));
   assert.ok(fullRes.exportNames.includes('__heap_base'));
 
@@ -612,7 +612,7 @@ test('loadWxCoreWasm validates the committed dist-v5 audit_core.wasm and .br twi
   const fromPlain = await loadWxCoreWasm({ host: plainHost.host });
   assert.deepEqual(plainHost.calls, ['audit-wasm/audit_core.wasm']);
   assert.equal(fromPlain.profile, 'audit-core');
-  assert.equal(fromPlain.exportCount, 291);
+  assert.equal(fromPlain.exportCount, 300);
   assert.equal(fromPlain.coreAbiVersion, 5);
   assert.equal(fromPlain.capabilities, 0x7ffffffe);
   assert.equal(fromPlain.coreBrFallback, false);
@@ -622,16 +622,16 @@ test('loadWxCoreWasm validates the committed dist-v5 audit_core.wasm and .br twi
   assert.deepEqual(brHost.calls, ['audit-wasm/audit_core.wasm', 'audit-wasm/audit_core.wasm.br']);
   assert.equal(viaHost.coreBrFallback, true);
   assert.equal(viaHost.corePath, 'audit-wasm/audit_core.wasm.br');
-  assert.equal(viaHost.exportCount, 291);
+  assert.equal(viaHost.exportCount, 300);
   assert.equal(viaHost.coreAbiVersion, 5);
   assert.equal(viaHost.capabilities, 0x7ffffffe);
   assert.ok(viaHost.exports.memory.buffer.byteLength > 0);
 });
 
-test('audit-core content-info trio is required: absent/partial trio fails closed, full v5 291 passes', async () => {
+test('audit-core content-info trio is required: absent/partial trio fails closed, full v5 300 passes', async () => {
   const baseNames = [...AUDIT_CORE_REQUIRED_EXPORTS, '__data_end', '__heap_base']
     .filter((name) => !CONTENT_INFO.includes(name));
-  assert.equal(baseNames.length, 288);
+  assert.equal(baseNames.length, 297);
   const base = makeMockExports(baseNames);
   assert.throws(
     () => validateWasmExports(base, { profile: 'audit-core' }),
