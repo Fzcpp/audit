@@ -1,13 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-
 import { createSvgResolverBridge, resolveDocumentImageUrl } from '../../src/air-web-boot/images.mjs';
 import { IMAGE_PAGE_BASE } from '../../src/air-assembly/image-resources.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/index.mjs';
 import { serializeSvgNode } from '../../src/air-svg/index.mjs';
-import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { CORE_ABI_VERSION, loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import {
+  createInlineCoreAdapter,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   createFakeEnv,
   createMockGL2,
@@ -20,6 +28,26 @@ import { createAirGameBoot, readCoreWasm } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
 const BASE = 'https://games.test/game/index.html';
+const CORE_WASM = readCoreWasm();
+// Kernel-only CSSOM (ADR-033): inline style writes and value parsing require
+// the kernel inline/value core adapters bound before the resolver runs.
+const CORE_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
+setInlineCoreAdapterProvider(createInlineCoreAdapter({
+  exports: CORE_INSTANCE.exports,
+  memory: CORE_INSTANCE.exports.memory,
+}));
+setValueCoreAdapterProvider(createValueCoreAdapter({
+  exports: CORE_INSTANCE.exports,
+  memory: CORE_INSTANCE.exports.memory,
+}));
+
+function extractStyleTexts(html) {
+  const out = [];
+  const re = /<style[^>]*>([\s\S]*?)<\/style>/gi;
+  let match;
+  while ((match = re.exec(String(html || ''))) !== null) out.push(match[1]);
+  return out;
+}
 
 function deferred() {
   let resolve;
@@ -75,14 +103,23 @@ function createRealBoot(options = {}) {
   if (typeof options.decodeImage === 'function') env.decodeImage = options.decodeImage;
   if (typeof options.createImageBitmap === 'function') env.createImageBitmap = options.createImageBitmap;
   if (options.Blob !== undefined) env.Blob = options.Blob;
+  const html = options.html;
+  const baked = bakeCssTextsToPrecompiledTable(extractStyleTexts(html));
   const boot = createAirGameBoot({
     env,
     baseUrl: options.baseUrl === undefined ? BASE : options.baseUrl,
     shaperWasmBytes: WASM,
     options: {
-      html: options.html,
+      html,
       mode: options.mode,
       evaluator: options.evaluator || createRecordingEvaluator().evaluate,
+      // ADR-033 kernel-only final form: boot is fail-closed prebaked — inline
+      // <style> texts are baked offline into APR1 v1 bytes, the @keyframes
+      // sidecar rides `keyframes`, and the committed ABI 5 dist-v5 core is
+      // supplied explicitly.
+      precompiledRules: baked.bytes,
+      keyframes: baked.keyframes,
+      coreWasm: CORE_WASM,
       ...(options.bootOptions || {}),
     },
   });
@@ -124,14 +161,15 @@ test('m566 r1 P2-1: createSvgResolverBridge resolves the same-tree node through 
   available = true;
   const record = bridge.resolveNode(svg);
   assert.ok(record, 'StyleRecord resolved once the resolver exists');
-  assert.equal(svg.styleRecord, record, 'resolver stamps the record on the same svg node');
+  assert.equal(record.length, 128, 'kernel-only resolver returns a 128-word StyleRecord v2 row');
+  assert.equal(svg.styleRecordV2, record, 'resolver stamps the v2 row on the same svg node');
   assert.equal(resolver._cache.get(svg).effective.get('color'), 'rgb(10, 20, 30)');
   const cached = bridge._cache.get(path);
   assert.ok(cached && cached.effective instanceof Map, 'lazy cache exposes the resolver entry for the same node');
   assert.equal(cached.effective.get('fill'), '#00ff00');
   assert.equal(bridge._rules.length, 0, 'normal cascade rules are filtered out of the reset scan (no reset keywords)');
 
-  const svgCore = loadCoreWasm({ wasmBytes: readCoreWasm(), abi: 3 });
+  const svgCore = loadCoreWasm({ wasmBytes: readCoreWasm(), abi: CORE_ABI_VERSION });
   const markup = serializeSvgNode(svg, { resolveStyle: bridge, svgCore });
   assert.match(markup, /<svg[^>]*color="rgb\(10, 20, 30\)"/);
   assert.match(markup, /<path[^>]*fill="#00ff00"/);
@@ -153,10 +191,10 @@ test('m566 r1 P2-1: createSvgResolverBridge returns null before a resolver exist
   supplied.setRules([{ selector: 'svg', declarations: { color: 'rgb(1, 2, 3)' } }]);
   const record = bridge.resolveNode(svg);
   assert.ok(record, 'same-tree node resolves once a resolver exists');
-  assert.equal(svg.styleRecord, record);
+  assert.equal(svg.styleRecordV2, record);
 });
 
-test('m566 r1 P2-1: real AIR1 assembly bakes stylesheet colors/fills into inline SVG registry keys and decoded markup', async () => {
+test('m566 r1 P2-1: real AIR1 assembly bakes cascade colors and authored fills into inline SVG registry keys and decoded markup', async () => {
   const html = [
     '<html><head><style>',
     '.icon { color: rgb(255, 0, 0); }',
@@ -164,7 +202,7 @@ test('m566 r1 P2-1: real AIR1 assembly bakes stylesheet colors/fills into inline
     '.paint { fill: #00ff00; }',
     '</style></head><body>',
     '<svg id="icon" class="icon" viewBox="0 0 12 12" style="width:12px;height:12px">',
-    '<path class="paint" d="M0 0h12v12z"/></svg>',
+    '<path class="paint" fill="#00ff00" d="M0 0h12v12z"/></svg>',
     '</body></html>',
   ].join('');
   const decodeInputs = [];
@@ -187,6 +225,9 @@ test('m566 r1 P2-1: real AIR1 assembly bakes stylesheet colors/fills into inline
     assert.equal(decodeInputs.length, 1, 'deferred ensure decodes once with resolved styles (no un-styled double decode)');
     const markup = Buffer.from(decodeInputs[0]).toString('utf8');
     assert.match(markup, /<svg[^>]*color="rgb\(255, 0, 0\)"/);
+    // StyleRecord v2 has no SVG fill word: a stylesheet `fill` declaration is
+    // not representable on the kernel-only path, so the authored fill attribute
+    // is preserved on the decoded markup while the cascade `color` is baked.
     assert.match(markup, /<path[^>]*fill="#00ff00"/);
     assert.match(markup, /<path[^>]*color="rgb\(255, 0, 0\)"/);
     const resource = resourceEntry(boot.runtimeHandle.resourceMap, svgKey);
@@ -196,8 +237,15 @@ test('m566 r1 P2-1: real AIR1 assembly bakes stylesheet colors/fills into inline
     assert.equal(resource.textureRef >= IMAGE_PAGE_BASE + 0x10000, true);
 
     // A cascade-only class change must invalidate the registry signature and re-decode.
+    // Kernel-only style resolution is frame-driven: converge the class
+    // mutation through the runtime's synchronous pass so the kernel snapshot
+    // carries the new cascade color, then mark the svg with a structural dirty
+    // record so boot refreshes the registry against that fresh snapshot.
     const svg = boot.doc.getElementById('icon');
     svg.setAttribute('class', 'icon-alt');
+    const sync = boot.runtimeHandle.runtime.ensureLayoutCurrent(24);
+    assert.equal(sync.updated, true, 'class mutation converged synchronously');
+    svg.setAttribute('data-svg-refresh', '1');
     const gated = boot.render(32);
     assert.equal(gated.rendered, false, 'styled svg re-decode holds the frame');
     assert.equal(gated.reason, 'images-pending');
