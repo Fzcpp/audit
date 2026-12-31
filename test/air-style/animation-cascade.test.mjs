@@ -1,16 +1,39 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
-  expandShorthand,
-  parseAnimationShorthand,
-  parseTransitionShorthand,
-  serializeAnimationShorthand,
-  serializeTransitionShorthand,
-} from '../../src/air-style/values.mjs';
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { validateAnimationRecord, validateTransitionRecord } from '../../src/air-contracts/side-records.mjs';
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import { doc, el } from './helpers.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
+});
+const expandShorthand = (prop, value, options) => valueCoreAdapter.expandShorthand(prop, value, options);
+const parseAnimationShorthand = (text, options) => valueCoreAdapter.parseAnimationShorthand(text, options);
+const parseTransitionShorthand = (text, options) => valueCoreAdapter.parseTransitionShorthand(text, options);
+const serializeAnimationShorthand = (record) => valueCoreAdapter.serializeAnimationShorthand(record);
+const serializeTransitionShorthand = (record) => valueCoreAdapter.serializeTransitionShorthand(record);
 
 const VP = { width: 800, height: 600 };
 

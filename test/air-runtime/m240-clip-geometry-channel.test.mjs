@@ -9,10 +9,15 @@
 // - retired BoxExtras fields on extras are ignored by normalization.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { attachResolvedClipPath } from '../../src/air-assembly/clip-path.mjs';
-import { parseClipPath } from '../../src/air-style/values.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import {
   normalizeBoxExtras,
   normalizeStyle,
@@ -21,6 +26,26 @@ import {
   validateBoxExtrasRecord,
   validateClipGeometryRecord,
 } from '../../src/air-contracts/side-records.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
+});
+const parseClipPath = (text, options) => valueCoreAdapter.parseClipPath(text, options);
 
 const VP = { width: 400, height: 300 };
 

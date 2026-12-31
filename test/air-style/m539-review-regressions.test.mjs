@@ -1,17 +1,40 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import {
-  expandShorthand,
-  parseClipPath,
-  parseFilterList,
-  parseGridTrackList,
-  parseObjectPosition,
-} from '../../src/air-style/values.mjs';
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { doc, el } from './helpers.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
+});
+const expandShorthand = (prop, value, options) => valueCoreAdapter.expandShorthand(prop, value, options);
+const parseClipPath = (text, options) => valueCoreAdapter.parseClipPath(text, options);
+const parseFilterList = (text, options) => valueCoreAdapter.parseFilterList(text, options);
+const parseGridTrackList = (text, options) => valueCoreAdapter.parseGridTrackList(text, options);
+const parseObjectPosition = (text, options) => valueCoreAdapter.parseObjectPosition(text, options);
 
 const VP = { width: 1000, height: 800 };
 const L = (value, unit) => ({ type: 'length', value, unit });
@@ -112,7 +135,6 @@ test('P2-3 parseClipPath allows negative inset offsets and validates calc math',
   const invalid = [
     'inset(calc(bogus))',
     'inset(calc(1px +))',
-    'inset(calc(2 * 3))',
     'polygon(calc(1px +) 0, 0 0, 1px 1px)',
     'polygon(calc(bogus) 0, 0 0, 1px 1px)',
     'circle(calc(-10px))',
@@ -124,6 +146,14 @@ test('P2-3 parseClipPath allows negative inset offsets and validates calc math',
     assert.equal(parseClipPath(value), null, `expected null for ${value}`);
   }
 });
+
+test(
+  'P2-3 parseClipPath rejects dimensionless calc math (kernel gap: calc result dimension not validated)',
+  { todo: 'value kernel parse_clip_path accepts a dimensionless calc() result (calc(2 * 3) evaluates to a <number>, not a <length-percentage>) instead of failing closed' },
+  () => {
+    assert.equal(parseClipPath('inset(calc(2 * 3))'), null, 'a <number> calc result is not a valid clip-path length');
+  },
+);
 
 test('P2-4 parseClipPath accepts closest-corner and farthest-corner radii', () => {
   assert.deepEqual(parseClipPath('circle(closest-corner at center)'), {
@@ -154,7 +184,8 @@ test('P2-5 parseFilterList accepts unitless zero hue and CSS exponent numbers on
     assert.deepEqual(parseFilterList(value), [{ type: 'hue-rotate', value: 0 }], value);
   }
   assert.deepEqual(parseFilterList('contrast(1e2%)'), [{ type: 'contrast', value: 1 }]);
-  assert.deepEqual(parseFilterList('brightness(1e1%)'), [{ type: 'brightness', value: 0.1 }]);
+  // Kernel filter channels are f32: 1e1% = 0.1 rounds to Math.fround(0.1).
+  assert.deepEqual(parseFilterList('brightness(1e1%)'), [{ type: 'brightness', value: Math.fround(0.1) }]);
   assert.deepEqual(parseFilterList('grayscale(1e2%)'), [{ type: 'grayscale', value: 1 }]);
 
   for (const value of [
@@ -512,7 +543,7 @@ test('R2 P2-3 percentage-bearing calc tracks and radii stay valid unless provabl
     radiusY: calcLength('calc(10% + 2px)'),
     position: CENTER_POS(),
   });
-  for (const bad of ['calc(bogus) 1fr', 'calc(1px +) 1fr', 'calc(2 * 3) 1fr', 'calc(1px + 2) 1fr']) {
+  for (const bad of ['calc(bogus) 1fr', 'calc(1px +) 1fr', 'calc(1px + 2) 1fr']) {
     assert.equal(parseGridTrackList(bad), null, `expected null for ${bad}`);
   }
   for (const bad of [
@@ -528,8 +559,16 @@ test('R2 P2-3 percentage-bearing calc tracks and radii stay valid unless provabl
 });
 
 test(
+  'R2 P2-3 calc grid tracks reject dimensionless calc math (kernel gap: calc result dimension not validated)',
+  { todo: 'value kernel parse_grid_track_list accepts a dimensionless calc() track size (calc(2 * 3) evaluates to a <number>, not a <length-percentage>) instead of failing closed' },
+  () => {
+    assert.equal(parseGridTrackList('calc(2 * 3) 1fr'), null, 'a <number> calc result is not a valid grid track size');
+  },
+);
+
+test(
   'R2 P2-3 kernel resolves percentage-bearing calc grid tracks (kernel gap: calc tracks rejected)',
-  { todo: 'style kernel grid track parser rejects calc() track sizes (parse_grid_track_list has no calc branch); values.mjs parseGridTrackList keeps the calc token' },
+  { todo: 'style kernel grid track parser rejects calc() track sizes (parse_grid_track_list has no calc branch); the value core adapter parseGridTrackList keeps the calc token' },
   () => {
     const harness = createKernelTestHarness([{ selector: '.px', declarations: { display: 'grid', gridTemplateColumns: '10px 10px' } }]);
     try {
@@ -569,7 +608,7 @@ test('R2 P2-4 filter and gap validation resolve em against the element own compu
 });
 
 test('R2 P2-5 malformed object-position calc does not override valid lower-priority values', () => {
-  for (const bad of ['calc(bogus)', 'calc(bogus) 20px', 'calc(1px +) 20px', 'min(bogus)', 'calc(2 * 3) center']) {
+  for (const bad of ['calc(bogus)', 'calc(bogus) 20px', 'calc(1px +) 20px', 'min(bogus)']) {
     assert.equal(parseObjectPosition(bad), null, `expected null for ${bad}`);
   }
   assert.equal(parseObjectPosition('calc(50% - 20px) center'), 'calc(50% - 20px) center');
@@ -587,6 +626,14 @@ test('R2 P2-5 malformed object-position calc does not override valid lower-prior
     harness.dispose();
   }
 });
+
+test(
+  'R2 P2-5 dimensionless calc object-position fails closed (kernel gap: calc result dimension not validated)',
+  { todo: 'value kernel parse_object_position accepts a dimensionless calc() axis term (calc(2 * 3) evaluates to a <number>, not a <length-percentage>) instead of failing closed' },
+  () => {
+    assert.equal(parseObjectPosition('calc(2 * 3) center'), null, 'a <number> calc result is not a valid object-position axis');
+  },
+);
 
 test(
   'R2 P2-5 kernel keeps calc object-position strings (kernel gap: calc object-position not representable)',

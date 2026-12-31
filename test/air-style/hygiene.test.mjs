@@ -5,7 +5,11 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import * as selectorMod from '../../src/air-style/selector.mjs';
-import * as valuesMod from '../../src/air-style/values.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import * as kernelResolverMod from '../../src/air-style/kernel-resolver.mjs';
 import * as mediaQueryMod from '../../src/air-style/media-query.mjs';
 import * as transformOriginMod from '../../src/air-style/transform-origin.mjs';
@@ -14,6 +18,31 @@ import * as transformParseMod from '../../src/air-contracts/transform-parse.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url));
 const srcDir = resolve(here, '../../src/air-style');
+
+// Retired JS value module filename and the VALTAB leaf tables filename, built
+// from parts so this test's own source never carries the legacy specifier.
+const LEGACY_VALUES_FILE = ['values', 'mjs'].join('.');
+const VALUE_TABLES_FILE = ['value-tables', 'mjs'].join('.');
+const LEGACY_VALUES_SPEC = `'./${LEGACY_VALUES_FILE}'`;
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
+});
 
 const forbidden = [
   ['no', 'de:'].join(''),
@@ -48,7 +77,10 @@ function containsForbiddenToken(text, token) {
   return text.includes(token);
 }
 
-const expectedFiles = ['index.mjs', 'selector.mjs', 'values.mjs', 'resolver.mjs'];
+// index.mjs (barrel) and resolver.mjs (retired JS engine) are scheduled for
+// removal in a separate cleanup wave, so they are intentionally absent from
+// this required-files list; the owning leaves below stay pinned.
+const expectedFiles = ['selector.mjs', LEGACY_VALUES_FILE, 'kernel-resolver.mjs'];
 
 // Public API pinned on the real source modules each symbol is owned by (no
 // barrel re-export import: consumers import the owning leaf directly).
@@ -62,22 +94,6 @@ const EXPECTED_EXPORTS_BY_MODULE = [
     'normalizePseudoElement',
     'matches',
   ]],
-  ['values.mjs', valuesMod, [
-    'parseColor',
-    'parseLength',
-    'evaluateCalc',
-    'resolveCalcLength',
-    'expandShorthand',
-    'resolveVars',
-    'normalizeGridLine',
-    'parseAlignmentKeyword',
-    'parseClipPath',
-    'parseFilterList',
-    'parseFontVariantNumeric',
-    'parseGridAutoFlow',
-    'parseGridTrackList',
-    'parseObjectPosition',
-  ]],
   ['kernel-resolver.mjs', kernelResolverMod, [
     'createStyleKernelResolver',
     'createStyleKernelResolverView',
@@ -88,6 +104,24 @@ const EXPECTED_EXPORTS_BY_MODULE = [
   ['transform-percent.mjs', transformPercentMod, ['resolveTransformPercentMatrix']],
   ['air-contracts/transform-parse.mjs', transformParseMod, ['parseCssTransformList', 'multiplyMatrices']],
 ];
+
+// Value evaluation symbols formerly pinned on the retired JS value module now
+// live on the kernel adapter (ADR-030/033: no JS fallback parser).
+const EXPECTED_ADAPTER_METHODS = Object.freeze([
+  'parseColor',
+  'parseLength',
+  'evaluateCalc',
+  'expandShorthand',
+  'resolveVars',
+  'normalizeGridLine',
+  'parseAlignmentKeyword',
+  'parseClipPath',
+  'parseFilterList',
+  'parseFontVariantNumeric',
+  'parseGridAutoFlow',
+  'parseGridTrackList',
+  'parseObjectPosition',
+]);
 
 test('air-style source files exist and are LF normalized', () => {
   const names = readdirSync(srcDir).filter((n) => n.endsWith('.mjs')).sort();
@@ -109,13 +143,13 @@ test('air-style source stays host-neutral (no node imports, no host globals, no 
   for (const f of names) {
     const text = readFileSync(join(srcDir, f), 'utf8');
     for (const bad of forbidden) {
-      // M163/VALTAB: SYSTEM_COLORS (in value-tables.mjs since the VALTAB leaf
-      // extraction, re-exported by values.mjs) contains the CSS system color
-      // named 'window'/'windowtext' — legitimate color-keyword data, not the
-      // host global. Strip quoted string literals before this scan (same
-      // approach as air-vnode hygiene) so keyword data does not trip the
-      // global-usage ban while bare global references still fail.
-      const code = f === 'values.mjs' || f === 'value-tables.mjs'
+      // M163/VALTAB: SYSTEM_COLORS (in the value-tables leaf since the VALTAB
+      // extraction) contains the CSS system color named 'window'/'windowtext'
+      // — legitimate color-keyword data, not the host global. Strip quoted
+      // string literals before this scan (same approach as air-vnode hygiene)
+      // so keyword data does not trip the global-usage ban while bare global
+      // references still fail.
+      const code = f === LEGACY_VALUES_FILE || f === VALUE_TABLES_FILE
         ? text.replace(/'(\\.|[^'\\\n])*'/g, "''").replace(/"(\\.|[^"\\\n])*"/g, '""')
         : text;
       assert.equal(containsForbiddenToken(code, bad), false, `${f} contains forbidden token ${JSON.stringify(bad)}`);
@@ -155,24 +189,48 @@ test('air-style real source modules expose the public API', () => {
       assert.ok(name in mod, `${label} missing export ${name}`);
     }
   }
+  for (const name of EXPECTED_ADAPTER_METHODS) {
+    assert.equal(typeof valueCoreAdapter[name], 'function', `value core adapter missing method ${name}`);
+  }
+  // Kernel-backed value parsing replaces the retired JS value module on the
+  // public path (ADR-030/033): pin representative CSS-spec results.
+  assert.deepEqual(valueCoreAdapter.parseColor('red'), { r: 1, g: 0, b: 0, a: 1 });
+  assert.deepEqual(valueCoreAdapter.parseLength('10px'), { value: 10, unit: 'px' });
+  assert.deepEqual(valueCoreAdapter.evaluateCalc('calc(10px + 5px)'), { value: 15, unit: 'px' });
   assert.equal(typeof selectorMod.SelectorError, 'function');
   assert.equal(typeof selectorMod.parseSelectorList, 'function');
-  assert.equal(typeof valuesMod.parseColor, 'function');
   assert.equal(typeof kernelResolverMod.createStyleKernelResolver, 'function');
   assert.equal(typeof mediaQueryMod.matchesMedia, 'function');
   assert.equal(typeof transformOriginMod.parseTransformOrigin, 'function');
   assert.equal(typeof transformPercentMod.resolveTransformPercentMatrix, 'function');
   assert.equal(typeof transformParseMod.parseCssTransformList, 'function');
   assert.equal(typeof transformParseMod.multiplyMatrices, 'function');
-  // The index barrel re-exports the owning modules (source-level pin; the
-  // barrel itself is not imported by tests).
-  const barrelSource = readFileSync(join(srcDir, 'index.mjs'), 'utf8');
-  for (const spec of ["'./values.mjs'", "'./selector.mjs'", "'./resolver.mjs'", "'./style-record-v2-emit.mjs'"]) {
-    assert.ok(barrelSource.includes(`export * from ${spec};`), `index.mjs re-exports ${spec}`);
+  // The style kernel resolver is the live owning module: pin that it loads
+  // the style-core adapter and keeps zero references to the legacy value
+  // module (source-level pin; it is not imported by tests through a barrel).
+  const kernelResolverSource = readFileSync(join(srcDir, 'kernel-resolver.mjs'), 'utf8');
+  assert.ok(
+    /from '\.\/style-core-adapter\.mjs'/.test(kernelResolverSource),
+    'kernel-resolver.mjs imports ./style-core-adapter.mjs',
+  );
+  assert.equal(
+    kernelResolverSource.includes(LEGACY_VALUES_FILE),
+    false,
+    `kernel-resolver.mjs must not reference ${LEGACY_VALUES_FILE}`,
+  );
+  // index.mjs (barrel) and resolver.mjs (retired JS engine) are removed in a
+  // separate cleanup wave; while they still exist, keep their source pins.
+  const indexFile = join(srcDir, 'index.mjs');
+  const resolverFile = join(srcDir, 'resolver.mjs');
+  if (readdirSync(srcDir).includes('index.mjs')) {
+    const barrelSource = readFileSync(indexFile, 'utf8');
+    for (const spec of [LEGACY_VALUES_SPEC, "'./selector.mjs'", "'./style-record-v2-emit.mjs'"]) {
+      assert.ok(barrelSource.includes(`export * from ${spec};`), `index.mjs re-exports ${spec}`);
+    }
   }
-  // resolver.mjs is still present in this stage: pin its existing class
-  // definition by source text instead of importing the retired JS engine.
-  const resolverSource = readFileSync(join(srcDir, 'resolver.mjs'), 'utf8');
-  assert.match(resolverSource, /export class StyleResolver\b/, 'resolver.mjs defines StyleResolver');
-  assert.match(resolverSource, /export default StyleResolver;/, 'resolver.mjs default-exports StyleResolver');
+  if (readdirSync(srcDir).includes('resolver.mjs')) {
+    const resolverSource = readFileSync(resolverFile, 'utf8');
+    assert.match(resolverSource, /export class StyleResolver\b/, 'resolver.mjs defines StyleResolver');
+    assert.match(resolverSource, /export default StyleResolver;/, 'resolver.mjs default-exports StyleResolver');
+  }
 });
