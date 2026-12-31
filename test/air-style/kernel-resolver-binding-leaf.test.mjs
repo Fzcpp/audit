@@ -6,9 +6,8 @@
 //    (or the air-style index facade that re-exports it) in assembly.mjs or
 //    host.mjs; the kernel-resolver import keeps the exact binding symbols.
 // 2. Module surface: kernel-resolver.mjs exports the binding keys, the
-//    resolver factory and the view factory; resolver.mjs (still present in
-//    this stage) must not define or export any of those binding symbols, and
-//    its default export stays the retired JS StyleResolver class.
+//    resolver factory and the view factory, and defines them in its own source
+//    as the single kernel binding implementation.
 // 3. Real binding smoke on the committed unified core dist-v5 wasm:
 //    createStyleKernelResolver + createStyleKernelResolverView resolve an
 //    APR1 rule set into a 128-word v2 row with concrete decoded values, and
@@ -32,7 +31,7 @@ import { doc, el } from './helpers.mjs';
 
 const ASSEMBLY_SOURCE_URL = new URL('../../src/air-assembly/assembly.mjs', import.meta.url);
 const HOST_SOURCE_URL = new URL('../../src/air-webhost/host.mjs', import.meta.url);
-const RESOLVER_SOURCE_URL = new URL('../../src/air-style/resolver.mjs', import.meta.url);
+const RESOLVER_SOURCE_URL = new URL('../../src/air-style/kernel-resolver.mjs', import.meta.url);
 const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
 const BINDING_SYMBOLS = [
   'STYLE_KERNEL_RESOLVER_BINDING_KEYS',
@@ -124,7 +123,7 @@ test('RBK assembly.mjs and host.mjs never import air-style/resolver.mjs', () => 
   );
 });
 
-test('RBK kernel-resolver.mjs owns the three binding symbols and resolver.mjs does not shadow them', () => {
+test('RBK kernel-resolver.mjs owns the three binding symbols', () => {
   for (const name of BINDING_SYMBOLS) {
     assert.equal(Object.hasOwn(kernelResolverModule, name), true, `kernel-resolver.mjs exports ${name}`);
   }
@@ -136,25 +135,20 @@ test('RBK kernel-resolver.mjs owns the three binding symbols and resolver.mjs do
     assert.ok(STYLE_KERNEL_RESOLVER_BINDING_KEYS.includes(key), `binding keys include ${key}`);
   }
 
-  // The retired JS engine module must never provide a second implementation of
-  // the kernel binding surface. It is still present in this stage, so pin its
-  // source text: no binding symbol may be defined or re-exported there, and the
-  // module keeps its StyleResolver class + default export.
+  // The live terminal kernel binding module owns the binding surface: each
+  // symbol is declared and exported from kernel-resolver.mjs itself.
   const resolverSource = readFileSync(RESOLVER_SOURCE_URL, 'utf8');
+  assert.equal(resolverSource.includes('\r'), false, 'kernel-resolver.mjs stays LF-only');
   for (const name of BINDING_SYMBOLS) {
     assert.equal(
       new RegExp(`\\b(?:function|const|let|var|class)\\s+${name}\\b`).test(resolverSource),
-      false,
-      `resolver.mjs must not define ${name}`,
-    );
-    assert.equal(
-      new RegExp(`export\\s*\\{[^}]*\\b${name}\\b`).test(resolverSource),
-      false,
-      `resolver.mjs must not re-export ${name}`,
+      true,
+      `kernel-resolver.mjs defines ${name}`,
     );
   }
-  assert.match(resolverSource, /export class StyleResolver\b/, 'resolver.mjs still defines the JS StyleResolver class');
-  assert.match(resolverSource, /export default StyleResolver;/, 'resolver.mjs default export remains the JS StyleResolver class');
+  assert.match(resolverSource, /export function createStyleKernelResolver\b/, 'kernel-resolver.mjs exports createStyleKernelResolver');
+  assert.match(resolverSource, /export function createStyleKernelResolverView\b/, 'kernel-resolver.mjs exports createStyleKernelResolverView');
+  assert.match(resolverSource, /export const STYLE_KERNEL_RESOLVER_BINDING_KEYS\b/, 'kernel-resolver.mjs exports STYLE_KERNEL_RESOLVER_BINDING_KEYS');
   assert.equal(kernelResolverModule.default, createStyleKernelResolver, 'kernel-resolver.mjs default-exports the kernel factory');
 });
 

@@ -38,7 +38,12 @@ import {
   normalizeStyleRecordV2Only,
   v2ClipPathsAgree,
 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+
+// The air-runtime source-scan gate restricts static test imports to node: and
+// ../../src/<module>/ specifiers, so the test-only SRH kernel harness
+// (test/air-style/helpers/kernel-test-harness.mjs) is loaded through dynamic
+// import(). Every style resolve below runs in the committed dist-v5 wasm.
+const { createKernelTestHarness } = await import('../air-style/helpers/kernel-test-harness.mjs');
 
 // Minimal inline DOM (the air-runtime source-scan forbids importing
 // test/air-style/helpers.mjs from this directory).
@@ -145,6 +150,26 @@ function assertClose(actual, expected, label, eps = 1e-6) {
     Math.abs(actual - expected) <= eps * Math.max(1, Math.abs(expected)),
     `${label}: expected ~${expected}, got ${actual}`,
   );
+}
+
+// The kernel stores durations/delays in f32, so a serialized `0.3s` comes back
+// as `0.30000001192092896s`; compare time tokens numerically, keywords exactly.
+function assertCssTimeClose(actual, expected, label) {
+  assert.equal(typeof actual, 'string', `${label}: expected a serialized string, got ${JSON.stringify(actual)}`);
+  const a = actual.split(/\s+/).filter(Boolean);
+  const e = expected.split(/\s+/).filter(Boolean);
+  assert.equal(a.length, e.length, `${label}: ${JSON.stringify(actual)} vs ${JSON.stringify(expected)}`);
+  for (let i = 0; i < e.length; i += 1) {
+    const em = /^(-?(?:\d+\.?\d*|\.\d+))([a-z%]*)$/.exec(e[i]);
+    if (em) {
+      const am = /^(-?(?:\d+\.?\d*|\.\d+))([a-z%]*)$/.exec(a[i]);
+      assert.ok(am, `${label}: token ${i} expected numeric ${e[i]}, got ${a[i]}`);
+      assert.equal(am[2], em[2], `${label}: unit at token ${i}`);
+      assertClose(Number(am[1]), Number(em[1]), `${label}: token ${i} value`);
+    } else {
+      assert.equal(a[i], e[i], `${label}: token ${i}`);
+    }
+  }
 }
 
 // Independent cubic-bezier evaluator (CSS Easing 1 §2.2): solve x(u) = t by
@@ -320,25 +345,28 @@ test('VC5 render-plan-anim-records: transition oracle samples timing functions t
 });
 
 test('VC5 style-record-v2-normalize: animation/transition shorthand serialization routes through the adapter', () => {
-  const resolver = new StyleResolver();
-  resolver.setRules([
+  const resolver = createKernelTestHarness([
     { selector: '.a', declarations: { animation: 'spin 1s linear infinite', transition: 'opacity 300ms ease' } },
     { selector: '.b', declarations: { animation: 'fade 2s ease-in-out 500ms 3 alternate both paused', transition: 'transform 1s linear 200ms' } },
   ]);
-  const a = makeElement('div', 'a');
-  const b = makeElement('div', 'b');
-  const root = makeDocument([a, b]);
-  const res = resolver.resolveTree(root, { viewport: { width: 1000, height: 800 } });
-  const tables = resolver.getStyleRecordV2SideTables();
+  try {
+    const a = makeElement('div', 'a');
+    const b = makeElement('div', 'b');
+    const root = makeDocument([a, b]);
+    const res = resolver.resolveTree(root, { viewport: { width: 1000, height: 800 } });
+    const tables = resolver.getStyleRecordV2SideTables();
 
-  const styleA = normalizeStyleRecordV2Only({ words: res.stylesV2.get(a), tables });
-  // ease is the initial transition timing so it is elided; linear is kept.
-  assert.equal(styleA.animation, 'spin 1s linear infinite');
-  assert.equal(styleA.transition, 'opacity 0.3s');
+    const styleA = normalizeStyleRecordV2Only({ words: res.stylesV2.get(a), tables });
+    // ease is the initial transition timing so it is elided; linear is kept.
+    assert.equal(styleA.animation, 'spin 1s linear infinite');
+    assertCssTimeClose(styleA.transition, 'opacity 0.3s', 'a transition');
 
-  const styleB = normalizeStyleRecordV2Only({ words: res.stylesV2.get(b), tables });
-  assert.equal(styleB.animation, 'fade 2s 0.5s ease-in-out 3 alternate both paused');
-  assert.equal(styleB.transition, 'transform 1s 0.2s linear');
+    const styleB = normalizeStyleRecordV2Only({ words: res.stylesV2.get(b), tables });
+    assert.equal(styleB.animation, 'fade 2s 0.5s ease-in-out 3 alternate both paused');
+    assertCssTimeClose(styleB.transition, 'transform 1s 0.2s linear', 'b transition');
+  } finally {
+    resolver.dispose();
+  }
 });
 
 test('VC5 style-record-v2-normalize: v2ClipPathsAgree resolves clip geometry through the adapter', () => {
@@ -367,8 +395,7 @@ test('VC5 style-record-v2-normalize: v2ClipPathsAgree resolves clip geometry thr
 });
 
 test('VC5 fail-closed: unbound provider throws typed MISSING_EXPORTS with adapter-unbound reason on every cut entry point', () => {
-  const resolver = new StyleResolver();
-  resolver.setRules([
+  const resolver = createKernelTestHarness([
     { selector: '.a', declarations: { animation: 'spin 1s linear infinite' } },
   ]);
   const a = makeElement('div', 'a');
@@ -376,6 +403,7 @@ test('VC5 fail-closed: unbound provider throws typed MISSING_EXPORTS with adapte
   const res = resolver.resolveTree(root, { viewport: { width: 1000, height: 800 } });
   const tables = resolver.getStyleRecordV2SideTables();
   const row = res.stylesV2.get(a);
+  resolver.dispose();
 
   const structuredStyle = {
     animations: [{
@@ -431,12 +459,12 @@ test('VC5 fail-closed: missing kernel export and status 11 kernel faults propaga
   });
 
   // Status 11 (OOB) on the target export must propagate, never be swallowed into null.
-  const resolver = new StyleResolver();
-  resolver.setRules([{ selector: '.a', declarations: { animation: 'spin 1s linear infinite' } }]);
+  const resolver = createKernelTestHarness([{ selector: '.a', declarations: { animation: 'spin 1s linear infinite' } }]);
   const a = makeElement('div', 'a');
   const res = resolver.resolveTree(makeDocument([a]), { viewport: { width: 1000, height: 800 } });
   const tables = resolver.getStyleRecordV2SideTables();
   const row = res.stylesV2.get(a);
+  resolver.dispose();
 
   const faultAdapters = [
     {
