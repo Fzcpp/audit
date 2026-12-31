@@ -17,6 +17,27 @@ import {
   createFakeHostCanvas,
   createFakeHostCanvasFactory,
 } from './helpers.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const valueCoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  )))),
+  {},
+);
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: valueCoreInstance.exports,
+  memory: valueCoreInstance.exports.memory,
+});
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(valueCoreAdapter);
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 test('P2-1 draw and getTextureHandle refuse stale handle after zero-size transition and release old GPU texture', () => {
   const gl = createMockGL();

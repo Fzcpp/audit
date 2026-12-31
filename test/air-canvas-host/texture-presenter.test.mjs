@@ -6,7 +6,7 @@ import {
   CANVAS_HOST_ERROR_CODES as CODES,
   PRESENTER_ORIENTATION,
 } from '../../src/air-canvas-host/index.mjs';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import {
@@ -16,6 +16,27 @@ import {
   createFakeHostCanvasFactory,
   createVirtualCanvasElement,
 } from './helpers.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const valueCoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  )))),
+  {},
+);
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: valueCoreInstance.exports,
+  memory: valueCoreInstance.exports.memory,
+});
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(valueCoreAdapter);
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 test('presenter constructor validates gl and format with structured errors', () => {
   assert.throws(
