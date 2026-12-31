@@ -15,7 +15,11 @@
  *       `normalizeSelectionStyle` normalizers intentionally catch field parse
  *       errors fail-soft to null (documented in-test, and the kernel is still
  *       invoked, so the oracle never substitutes);
- *   (d) `setValueCoreAdapterProvider(null)` restores unbound oracle behavior.
+ *   (d) `setValueCoreAdapterProvider(null)` restores unbound oracle behavior;
+ *   (e) kernel-only named colors: all 149 CSS named colors (bare, UPPERCASE and
+ *       nested inside `color-mix()`) resolve natively in the Rust kernel with
+ *       no JS named-color fallback;
+ *   (f) invalid colors / currentColor parity and fail-closed kernel status 11.
  */
 
 import test from 'node:test';
@@ -36,6 +40,7 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
+import { NAMED_COLORS } from '../../src/air-style/values.mjs';
 
 const WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-style-kernel/dist-values-parse/audit_style_kernel.wasm', import.meta.url),
@@ -373,6 +378,161 @@ test('M521 setValueCoreAdapterProvider(null) restores unbound oracle behavior cl
     const restoredRadius = resolveBoxRadii({ radiusRaw: '50% 1em' }, { w: 120, h: 80 }, { parentFontSize: 16, rootFontSize: 16, viewport: { width: 800, height: 600 } });
     assert.deepEqual(restoredDeco, baselineDeco, 'unbound decoration restored exactly');
     assert.deepEqual(restoredRadius, baselineRadius, 'unbound box radii restored exactly');
+  } finally {
+    setValueCoreAdapterProvider(prior);
+  }
+});
+
+test('M521 all 149 CSS named colors resolve through the kernel only (no JS named-color fallback)', () => {
+  const prior = getValueCoreAdapterProvider();
+  const names = Object.keys(NAMED_COLORS);
+  try {
+    assert.equal(names.length, 149, 'values.mjs NAMED_COLORS carries 149 CSS named colors');
+
+    setValueCoreAdapterProvider(null);
+    const oracleByName = new Map();
+    for (const name of names) {
+      const unbound = normalizeSelectionStyle({ backgroundColor: name });
+      assert.ok(unbound && Array.isArray(unbound.backgroundColor), `unbound oracle resolves ${name}`);
+      oracleByName.set(name, unbound.backgroundColor);
+    }
+    const oracleUpper = normalizeSelectionStyle({ backgroundColor: 'GOLDENROD' });
+    assert.ok(oracleUpper && Array.isArray(oracleUpper.backgroundColor), 'unbound oracle resolves GOLDENROD');
+
+    let kernelColorCalls = 0;
+    const countingExports = buildWrappedExports({
+      onParseColor: (real, args) => {
+        kernelColorCalls += 1;
+        return real.air_style_value_parse_color(...args);
+      },
+    });
+    setValueCoreAdapterProvider(makeAdapter(countingExports));
+
+    const callsBefore = kernelColorCalls;
+    for (const name of names) {
+      const bound = normalizeSelectionStyle({ backgroundColor: name });
+      assert.ok(bound && Array.isArray(bound.backgroundColor), `bound kernel resolves ${name}`);
+      assertApproxDeep(bound.backgroundColor, oracleByName.get(name), `named color ${name}`);
+    }
+    assert.equal(
+      kernelColorCalls - callsBefore,
+      names.length,
+      'kernel parseColor called exactly once per named color (no JS fallback)',
+    );
+
+    const boundUpper = normalizeSelectionStyle({ backgroundColor: 'GOLDENROD' });
+    assert.ok(boundUpper && Array.isArray(boundUpper.backgroundColor), 'bound kernel resolves GOLDENROD');
+    assertApproxDeep(boundUpper.backgroundColor, oracleUpper.backgroundColor, 'uppercase GOLDENROD');
+  } finally {
+    setValueCoreAdapterProvider(prior);
+  }
+});
+
+test('M521 nested named colors inside color-mix resolve through the kernel (P1 reproductions)', () => {
+  const prior = getValueCoreAdapterProvider();
+  try {
+    const decoRaw = 'underline color-mix(in srgb, goldenrod 50%, blue) 2px';
+    const decoOptions = { fontSize: 16 };
+    const selectionBg = { backgroundColor: 'color-mix(in srgb, goldenrod 50%, blue)' };
+    const selectionColor = { color: 'color-mix(in srgb, red 30%, aliceblue)' };
+    const mixTokens = [
+      'color-mix(in srgb, goldenrod 50%, blue)',
+      'color-mix(in srgb, red 30%, aliceblue)',
+      'color-mix(in oklch, aliceblue, black)',
+      'color-mix(in lab, tan, orchid)',
+      'color-mix(in hsl, sienna, navy)',
+      'color-mix(in srgb, color-mix(in srgb, tan, white), blue)',
+      'color-mix(in srgb, #ff0000 50%, goldenrod)',
+    ];
+
+    setValueCoreAdapterProvider(null);
+    const unboundDeco = normalizeTextDecoration(decoRaw, decoOptions);
+    const unboundSelectionBg = normalizeSelectionStyle(selectionBg);
+    const unboundSelectionColor = normalizeSelectionStyle(selectionColor);
+    const unboundMixes = mixTokens.map((token) => normalizeSelectionStyle({ backgroundColor: token }));
+
+    let kernelColorCalls = 0;
+    const countingExports = buildWrappedExports({
+      onParseColor: (real, args) => {
+        kernelColorCalls += 1;
+        return real.air_style_value_parse_color(...args);
+      },
+    });
+    setValueCoreAdapterProvider(makeAdapter(countingExports));
+
+    const boundDeco = normalizeTextDecoration(decoRaw, decoOptions);
+    assert.ok(boundDeco && Array.isArray(boundDeco.color), 'bound decoration color is non-null for nested named color');
+    assertApproxDeep(boundDeco, unboundDeco, 'decoration nested color-mix parity');
+    assertApproxDeep(boundDeco.color, [0.42745, 0.32353, 0.56275, 1], 'decoration color-mix value');
+
+    const boundSelectionBg = normalizeSelectionStyle(selectionBg);
+    assert.ok(boundSelectionBg && Array.isArray(boundSelectionBg.backgroundColor), 'bound selection background non-null');
+    assertApproxDeep(boundSelectionBg, unboundSelectionBg, 'selection backgroundColor nested color-mix parity');
+
+    const boundSelectionColor = normalizeSelectionStyle(selectionColor);
+    assert.ok(boundSelectionColor && Array.isArray(boundSelectionColor.color), 'bound selection color non-null');
+    assertApproxDeep(boundSelectionColor, unboundSelectionColor, 'selection color nested color-mix parity');
+
+    for (let i = 0; i < mixTokens.length; i += 1) {
+      const bound = normalizeSelectionStyle({ backgroundColor: mixTokens[i] });
+      assert.ok(bound && Array.isArray(bound.backgroundColor), `bound kernel resolves ${mixTokens[i]}`);
+      assertApproxDeep(bound, unboundMixes[i], `color-mix parity ${mixTokens[i]}`);
+    }
+    assert.ok(kernelColorCalls > 0, 'nested color-mix cases reached kernel parseColor');
+  } finally {
+    setValueCoreAdapterProvider(prior);
+  }
+});
+
+test('M521 invalid colors and currentColor stay kernel-only; kernel status 11 fails closed', () => {
+  const prior = getValueCoreAdapterProvider();
+  try {
+    const invalidTokens = ['notacolor', '', 'rgb(bad)'];
+    setValueCoreAdapterProvider(null);
+    const unboundInvalid = invalidTokens.map((token) => normalizeSelectionStyle({ backgroundColor: token }));
+    const unboundCurrent = normalizeSelectionStyle(
+      { backgroundColor: 'currentColor' },
+      { currentColor: [0.1, 0.2, 0.3, 1] },
+    );
+
+    setValueCoreAdapterProvider({ exports: realExports, memory: realMemory });
+    const boundInvalid = invalidTokens.map((token) => normalizeSelectionStyle({ backgroundColor: token }));
+    assert.deepEqual(boundInvalid, unboundInvalid, 'invalid color tokens return null like the oracle');
+    assert.deepEqual(boundInvalid, [null, null, null], 'invalid color tokens stay null');
+    const boundCurrent = normalizeSelectionStyle(
+      { backgroundColor: 'currentColor' },
+      { currentColor: [0.1, 0.2, 0.3, 1] },
+    );
+    assert.ok(boundCurrent && Array.isArray(boundCurrent.backgroundColor), 'currentColor resolves when bound');
+    assertApproxDeep(boundCurrent.backgroundColor, [0.1, 0.2, 0.3, 1], 'currentColor value');
+    assertApproxDeep(boundCurrent, unboundCurrent, 'currentColor parity');
+
+    // Kernel status 11 (OOB) on parse_color must not be replaced by an oracle
+    // result: fail-soft outer normalizers return null, and the typed error
+    // propagates on non-fail-soft length paths.
+    const oobColorExports = buildWrappedExports({
+      onParseColor: () => 11,
+    });
+    oobColorExports.air_style_value_error_code = () => 11;
+    setValueCoreAdapterProvider(makeAdapter(oobColorExports));
+    assert.equal(
+      normalizeSelectionStyle({ backgroundColor: 'red' }),
+      null,
+      'kernel status 11 on parse_color is not replaced by the oracle red',
+    );
+
+    const oobLengthExports = buildWrappedExports({
+      onParseLength: () => 11,
+    });
+    oobLengthExports.air_style_value_error_code = () => 11;
+    setValueCoreAdapterProvider(makeAdapter(oobLengthExports));
+    assert.throws(
+      () => shadowHasPercentageLength('0 0 10px'),
+      (error) => error instanceof ValueCoreAdapterError
+        && error.code === VALUE_CORE_ADAPTER_ERROR.OOB
+        && error.status === 11,
+      'kernel status 11 on parse_length propagates ValueCoreAdapterError',
+    );
   } finally {
     setValueCoreAdapterProvider(prior);
   }

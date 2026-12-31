@@ -87,14 +87,11 @@ import {
 export { OBJECT_FIT, backdropBlurFromFilterChain, formatFontFamilyList, normalizeColor4, parseFontFamilyList, parseFontFamilyName } from './style-record-v2-normalize.mjs';
 
 // M521: when a value-core adapter provider is bound, color and length tokens
-// parse through the Rust values-parse kernel. Adapter throws fail closed (the
-// typed ValueCoreAdapterError propagates; there is no JS-oracle fallback on
-// throw). Lengths have no known kernel subset gap, so an adapter null is
-// returned as null. For colors the kernel's named-color table is a subset of
-// CSS (e.g. `goldenrod`, `aliceblue` parse to null), so a null on a plain
-// named-color identifier falls back to the JS oracle; every other color form
-// stays kernel-only. With no provider bound the original values.mjs parsers
-// run unchanged.
+// parse through the Rust values-parse kernel only: the adapter result is
+// returned directly (null for invalid CSS, `{ r, g, b, a }` / `{ value, unit }`
+// otherwise) and typed ValueCoreAdapterError throws propagate unchanged (fail
+// closed, no JS-oracle fallback). With no provider bound the original
+// values.mjs parsers run unchanged.
 function adapterCurrentColorOption(currentColor) {
   if (currentColor === null || currentColor === undefined) return null;
   if (typeof currentColor === 'string') return currentColor;
@@ -119,13 +116,8 @@ function parseColorViaKernelOrOracle(text, currentColor) {
   if (adapter !== null) {
     const option = adapterCurrentColorOption(currentColor);
     const parsed = option === null ? adapter.parseColor(text) : adapter.parseColor(text, { currentColor: option });
-    if (parsed !== null && parsed !== undefined) {
-      return { r: parsed.r, g: parsed.g, b: parsed.b, a: parsed.a };
-    }
-    if (typeof text === 'string' && /^[a-z]+$/i.test(text.trim())) {
-      return parseColor(text, currentColor);
-    }
-    return null;
+    if (parsed === null || parsed === undefined) return null;
+    return { r: parsed.r, g: parsed.g, b: parsed.b, a: parsed.a };
   }
   return parseColor(text, currentColor);
 }
