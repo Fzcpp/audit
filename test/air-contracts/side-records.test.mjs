@@ -31,7 +31,7 @@ import {
 } from '../../src/air-contracts/side-records.mjs';
 import { GRID_AUTO_FLOW, GRID_TRACK_KIND, TRANSFORM_ORIGIN } from '../../src/air-contracts/style-contract.mjs';
 import { validateSideRecordContracts } from '../../src/air-contracts/validate.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { parseAnimationShorthand, parseGridTrackList, parseTransitionLonghands, parseTransitionShorthand, serializeAnimationShorthand, serializeTransitionShorthand } from '../../src/air-style/values.mjs';
 import { resolveTransformOrigin } from '../../src/air-input/transform.mjs';
 import { normalizeBoxExtras } from '../../src/air-runtime/render-plan-style.mjs';
@@ -63,8 +63,7 @@ function el(className, style = {}) {
 }
 
 function resolveWithRules(rules) {
-  const resolver = new StyleResolver();
-  resolver.setRules(rules);
+  const resolver = createKernelTestHarness(rules);
   const nodes = rules.map((rule, i) => el(`c${i}`));
   const doc = {
     nodeId: 900,
@@ -79,8 +78,9 @@ function resolveWithRules(rules) {
   };
   for (const node of nodes) node.parentNode = doc;
   for (let i = 0; i < nodes.length; i += 1) nodes[i].className = `c${i}`;
-  resolver.resolveTree(doc, { viewport: VP });
-  return { resolver, nodes };
+  const res = resolver.resolveTree(doc, { viewport: VP });
+  assert.equal(res.nodeErrors.length, 0, 'kernel resolve produced no node errors');
+  return { resolver, nodes, res };
 }
 
 test('side-record enums are frozen, unique and contiguous from 0', () => {
@@ -525,7 +525,7 @@ test('grid template/auto track lists match real parseGridTrackList outputs', () 
   }
 });
 
-test('real resolver getGridStyle output validates in strict mode', () => {
+test('real kernel getGridStyle output validates in strict mode', () => {
   const { resolver, nodes } = resolveWithRules([
     { selector: '.c0', declarations: { display: 'grid' } },
     {
@@ -559,15 +559,33 @@ test('real resolver getGridStyle output validates in strict mode', () => {
   const s0 = resolver.getGridStyle(nodes[0]);
   const s1 = resolver.getGridStyle(nodes[1]);
   const s2 = resolver.getGridStyle(nodes[2]);
+  // The kernel emits no grid side row when no grid-* longhand is declared.
+  assert.equal(s0, null, 'display:grid alone carries no grid style side row');
   assert.deepEqual(validateGridStyleRecord(s0, { strict: true }), { ok: true, errors: [] });
   assert.deepEqual(validateGridStyleRecord(s1, { strict: true }), { ok: true, errors: [] });
   assert.deepEqual(validateGridStyleRecord(s2, { strict: true }), { ok: true, errors: [] });
-  assert.equal(s1.columnEnd, 'auto', 'normalizeGridLine rejects 0 and resolver falls back to auto');
+  // CSS-spec literals: columnGap 1rem -> 16px, rowGap 12px, grid line
+  // '0' is not a valid line so it normalizes to auto, grid-auto-flow
+  // 'dense column' canonicalizes to 'column dense'.
+  assert.equal(s1.columnEnd, 'auto', 'grid-column-end 0 normalizes to auto');
+  assert.equal(s1.columnStart, 'span 2');
+  assert.equal(s1.rowStart, '3');
+  assert.equal(s1.rowEnd, '-1');
+  assert.equal(s1.columnGap, 16);
+  assert.equal(s1.rowGap, 12);
+  assert.equal(s1.autoFlow, 'column dense');
+  assert.deepEqual(s1.autoColumns, [{ type: 'length', unit: 'px', value: 60 }]);
   assert.equal(s1.autoRows[0].type, 'minmax', 'grid-auto-rows never contains repeat/line-names in producer output');
   assert.equal(s1.autoRows.some((t) => t.type === 'repeat' || t.type === 'line-names'), false);
+  // grid-auto-rows cannot repeat: the repeat(auto-fill, ...) declaration is
+  // not representable as an auto row and falls back to the initial auto track.
+  assert.deepEqual(s2.autoRows, [{ type: 'auto' }]);
+  assert.equal(s2.templateColumns[0].type, 'repeat');
+  assert.equal(s2.templateColumns[0].count, 2);
+  assert.equal(s2.templateColumns[1].type, 'fit-content');
 });
 
-test('real resolver getBoxExtras and normalizeBoxExtras outputs validate in strict mode', () => {
+test('real kernel computedBox and normalizeBoxExtras outputs validate in strict mode', () => {
   const { resolver, nodes } = resolveWithRules([
     {
       selector: '.c0',
@@ -580,10 +598,28 @@ test('real resolver getBoxExtras and normalizeBoxExtras outputs validate in stri
     },
     { selector: '.c1', declarations: { animation: 'spin 2s linear infinite' } },
   ]);
-  const raw = resolver.getBoxExtras(nodes[0]);
-  assert.ok(raw && raw.textStroke && typeof raw.textStroke.width === 'number');
-  assert.equal(typeof raw.animation, 'string');
+  const box0 = resolver.getComputedBox(nodes[0]);
+  const anim0 = resolver.getAnimationStyle(nodes[0]);
+  assert.ok(box0 && box0.textStroke && typeof box0.textStroke.width === 'number');
+  assert.deepEqual(box0.textStroke, { width: 2, color: { r: 1, g: 0, b: 0, a: 1 } });
+  assert.equal(box0.objectFit, 'contain');
+  const raw = {
+    objectFit: box0.objectFit,
+    objectPosition: box0.objectPosition,
+    clipPath: box0.clipPath,
+    filter: box0.filter,
+    backdropFilter: box0.backdropFilter,
+    fontVariantNumeric: box0.fontVariantNumeric,
+    fontStyle: box0.fontStyle,
+    textStroke: box0.textStroke,
+    textFillColor: box0.textFillColor,
+    backgroundLayers: box0.backgroundLayers,
+    animation: serializeAnimationShorthand(anim0.animations),
+    transition: serializeTransitionShorthand(anim0.transitions),
+  };
+  assert.equal(raw.animation, 'fade 1s ease-in 2');
   assert.equal(typeof raw.transition, 'string');
+  assert.match(raw.transition, /^opacity 0\.2\d*s$/, 'transition serializes opacity .2s (f32 channel)');
   assert.deepEqual(validateBoxExtrasRecord(raw, { strict: true }), { ok: true, errors: [] });
   assert.deepEqual(validateTextStrokeRecord(raw.textStroke, { strict: true }), { ok: true, errors: [] });
   const normalized = normalizeBoxExtras(raw);
@@ -601,26 +637,35 @@ test('real resolver getBoxExtras and normalizeBoxExtras outputs validate in stri
   assert.equal(normalizeBoxExtras(objectForm).animation, null);
   assert.equal(normalizeBoxExtras(objectForm).transition, null);
   assert.equal(validateBoxExtrasRecord(objectForm).ok, false);
-  const second = resolver.getBoxExtras(nodes[1]);
-  assert.deepEqual(validateBoxExtrasRecord(second, { strict: true }), { ok: true, errors: [] });
+  const box1 = resolver.getComputedBox(nodes[1]);
+  const anim1 = resolver.getAnimationStyle(nodes[1]);
+  assert.equal(anim1.animations.name, 'spin');
+  assert.equal(anim1.animations.duration, 2);
+  assert.equal(anim1.animations.timingFunction, 'linear');
+  assert.equal(anim1.animations.iterationCount, 'infinite');
+  assert.deepEqual(
+    validateBoxExtrasRecord({ animation: serializeAnimationShorthand(anim1.animations) }, { strict: true }),
+    { ok: true, errors: [] },
+  );
+  assert.ok(box1, 'second node computed box present');
 });
 
-test('real resolver fontStyle variants validate in strict mode (M620)', () => {
+test('real kernel fontStyle variants validate in strict mode (M620)', () => {
   const { resolver, nodes } = resolveWithRules([
     { selector: '.c0', declarations: { 'font-style': 'italic', 'transform-origin': 'left top' } },
     { selector: '.c1', declarations: { 'font-style': 'oblique 20deg' } },
     { selector: '.c2', declarations: { 'font-style': 'normal' } },
   ]);
-  const italic = resolver.getBoxExtras(nodes[0]);
+  const italic = resolver.getComputedBox(nodes[0]);
   assert.equal(italic.fontStyle, 'italic');
   assert.deepEqual(italic.transformOrigin, { x: '0%', y: '0%', z: null });
-  assert.deepEqual(validateBoxExtrasRecord(italic, { strict: true }), { ok: true, errors: [] });
-  const oblique = resolver.getBoxExtras(nodes[1]);
+  assert.deepEqual(validateBoxExtrasRecord({ fontStyle: italic.fontStyle, transformOrigin: italic.transformOrigin }, { strict: true }), { ok: true, errors: [] });
+  const oblique = resolver.getComputedBox(nodes[1]);
   assert.equal(oblique.fontStyle, 'oblique', 'oblique <angle> normalizes to oblique at the producer');
-  assert.deepEqual(validateBoxExtrasRecord(oblique, { strict: true }), { ok: true, errors: [] });
-  const normal = resolver.getBoxExtras(nodes[2]);
+  assert.deepEqual(validateBoxExtrasRecord({ fontStyle: oblique.fontStyle }, { strict: true }), { ok: true, errors: [] });
+  const normal = resolver.getComputedBox(nodes[2]);
   assert.equal(normal.fontStyle, 'normal');
-  assert.deepEqual(validateBoxExtrasRecord(normal, { strict: true }), { ok: true, errors: [] });
+  assert.deepEqual(validateBoxExtrasRecord({ fontStyle: normal.fontStyle }, { strict: true }), { ok: true, errors: [] });
 });
 
 test('plain-object boundary: Map/Date/Set/class instances rejected, null-prototype objects accepted', () => {
