@@ -659,20 +659,31 @@ function normalizePlayStateToken(value) {
 }
 
 
-// Resolve animation records for `style`:
-// 1. Structured records (`style.animations` / `style.animationStyle.animations`) win when present
-//    (preserves keyword-colliding names like `paused` that the shorthand string cannot carry).
-// 2. Explicit `style.animationPlayState` / `style['animation-play-state']` (string or comma list,
-//    cycling modulo record count per CSS list rules) overrides per-record playState.
-export function resolveAnimationRecordsForStyle(style) {
+// Shorthand resolvers route through the value core adapter when a provider is bound
+// (options `{ strict?: boolean }`, default false = return null on invalid CSS, matching
+// the values.mjs oracle) and use the oracle only when no adapter is bound.
+function parseAnimShorthandViaCoreOrOracle(text, opts) {
+  const adapter = resolveValueCoreAdapter();
+  return adapter !== null ? adapter.parseAnimationShorthand(text, opts) : parseAnimationShorthand(text);
+}
+
+
+function parseTransShorthandViaCoreOrOracle(text, opts) {
+  const adapter = resolveValueCoreAdapter();
+  return adapter !== null ? adapter.parseTransitionShorthand(text, opts) : parseTransitionShorthand(text);
+}
+
+
+function resolveAnimationRecordsWith(style, parseShorthand) {
   if (!style || typeof style !== 'object') return null;
   let records = structuredAnimationRecords(style);
   if (!records) {
     if (typeof style.animation !== 'string' || !style.animation.trim()) return null;
     let parsed = null;
     try {
-      parsed = parseAnimationShorthand(style.animation);
-    } catch (_parseError) {
+      parsed = parseShorthand(style.animation);
+    } catch (parseError) {
+      if (parseError instanceof ValueCoreAdapterError) throw parseError;
       return null;
     }
     if (parsed === null) return null;
@@ -688,6 +699,16 @@ export function resolveAnimationRecordsForStyle(style) {
     records = records.map((r, i) => ({ ...r, playState: states[i % states.length] }));
   }
   return records;
+}
+
+
+// Resolve animation records for `style`:
+// 1. Structured records (`style.animations` / `style.animationStyle.animations`) win when present
+//    (preserves keyword-colliding names like `paused` that the shorthand string cannot carry).
+// 2. Explicit `style.animationPlayState` / `style['animation-play-state']` (string or comma list,
+//    cycling modulo record count per CSS list rules) overrides per-record playState.
+export function resolveAnimationRecordsForStyle(style) {
+  return resolveAnimationRecordsWith(style, parseAnimShorthandViaCoreOrOracle);
 }
 
 
@@ -836,7 +857,7 @@ export function sampleAnimatedStyle(input = {}) {
     }
     : keyframesLookupOf(input.keyframesOf !== undefined ? input.keyframesOf : input.getKeyframes);
   if (!lookup) return null;
-  const records = resolveAnimationRecordsForStyle(style);
+  const records = resolveAnimationRecordsWith(style, parseAnimationShorthand);
   if (!records) return null;
   const startMs = Number.isFinite(Number(input.startMs)) ? Number(input.startMs) : 0;
   const elapsedMs = timeMs - startMs;
@@ -1379,8 +1400,9 @@ export function resolveTransitionRecordsForStyle(style, structured) {
   if (!style || typeof style.transition !== 'string' || !style.transition.trim()) return null;
   let parsed = null;
   try {
-    parsed = parseTransitionShorthand(style.transition);
-  } catch (_transitionParseError) {
+    parsed = parseTransShorthandViaCoreOrOracle(style.transition);
+  } catch (transitionParseError) {
+    if (transitionParseError instanceof ValueCoreAdapterError) throw transitionParseError;
     parsed = null;
   }
   if (parsed === null) return null;
