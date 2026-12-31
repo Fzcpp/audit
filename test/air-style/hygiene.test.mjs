@@ -89,12 +89,13 @@ test('air-style source stays host-neutral (no node imports, no host globals, no 
   for (const f of names) {
     const text = readFileSync(join(srcDir, f), 'utf8');
     for (const bad of forbidden) {
-      // M163: SYSTEM_COLORS contains the CSS system color named
-      // 'window'/'windowtext' — legitimate color-keyword data, not the
+      // M163/VALTAB: SYSTEM_COLORS (in value-tables.mjs since the VALTAB leaf
+      // extraction, re-exported by values.mjs) contains the CSS system color
+      // named 'window'/'windowtext' — legitimate color-keyword data, not the
       // host global. Strip quoted string literals before this scan (same
       // approach as air-vnode hygiene) so keyword data does not trip the
       // global-usage ban while bare global references still fail.
-      const code = f === 'values.mjs'
+      const code = f === 'values.mjs' || f === 'value-tables.mjs'
         ? text.replace(/'(?:\\.|[^'\\\n])*'/g, "''").replace(/"(?:\\.|[^"\\\n])*"/g, '""')
         : text;
       assert.equal(containsForbiddenToken(code, bad), false, `${f} contains forbidden token ${JSON.stringify(bad)}`);

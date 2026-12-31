@@ -1,6 +1,8 @@
 /**
  * M163: dedupe color grammar tables between air-vnode/style-grammar.mjs
- * and the single parser air-style/values.mjs.
+ * and the single parser air-style/values.mjs (VALTAB: canonical tables now
+ * live in the pure leaf air-style/value-tables.mjs and are re-exported by
+ * values.mjs with === reference identity).
  *
  * Before M163, style-grammar.mjs carried its own copies of NAMED_COLORS
  * (148 names), SYSTEM_COLORS (42) and COLOR_FUNCTION_NAMES (14) while
@@ -40,8 +42,9 @@ test('M163: style-grammar no longer carries duplicated color tables', () => {
   assert.equal(grammarSrc.includes('aliceblue antiquewhite aqua'), false);
   assert.equal(grammarSrc.includes('accentcolor accentcolortext activetext'), false);
   assert.equal(/const COLOR_FUNCTION_NAMES = new Set\(\[/.test(grammarSrc), false);
-  // ... and the canonical single-parser import is present.
-  assert.ok(/from '\.\.\/air-style\/values\.mjs'/.test(grammarSrc), 'must import canonical tables from air-style/values.mjs');
+  // ... and the canonical single-parser leaf import is present (VALTAB).
+  assert.ok(/from '\.\.\/air-style\/value-tables\.mjs'/.test(grammarSrc), 'must import canonical tables from air-style/value-tables.mjs');
+  assert.equal(/from '\.\.\/air-style\/values\.mjs'/.test(grammarSrc), false, 'must not import color tables from air-style/values.mjs');
   assert.ok(!/from\s+['"]node:/.test(grammarSrc), 'must stay browser-safe (no node: imports)');
 });
 
