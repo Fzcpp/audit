@@ -1700,15 +1700,19 @@ pub fn clip_parse_box_kind_arena(ptr: *const u8, len: usize) -> i32 {
 }
 
 /// Parse probe for CSS `clip-path` `<geometry-box>` grammar
-/// (`clip-geometry-box` feature, M514): stages a UTF-8 declaration in the
-/// shared `audit-arena` Style slot (`air_style_input_ensure`) and returns
-/// `1..=5` when an explicit geometry-box keyword was present and the shape
-/// parsed (`1` border-box/margin-box/view-box, `2` padding-box,
-/// `3` content-box, `4` fill-box, `5` stroke-box), `0` for a valid plain shape
-/// without a geometry-box keyword, `-1` for an invalid declaration, or the
-/// typed input status (`3` invalid UTF-8, `11` out-of-bounds, `12` misaligned)
-/// on a bad staged span.
-#[cfg(feature = "clip-geometry-box")]
+/// (`clip-parse-box-probe` feature, M545; implies `clip-geometry-box`):
+/// stages a UTF-8 declaration in the shared `audit-arena` Style slot
+/// (`air_style_input_ensure`) and returns `1..=5` when an explicit
+/// geometry-box keyword was present and the shape parsed (`1`
+/// border-box/margin-box/view-box, `2` padding-box, `3` content-box, `4`
+/// fill-box, `5` stroke-box), `0` for a valid plain shape without a
+/// geometry-box keyword, `-1` for an invalid declaration, or the typed input
+/// status (`3` invalid UTF-8, `11` out-of-bounds, `12` misaligned) on a bad
+/// staged span. Gated on its own probe-only feature so the unified core
+/// (`clip-geometry-box` without the probe feature) never exports the test
+/// symbol while the standalone `dist-clip-geometry-box` profile builds with
+/// `--features clip-parse-box-probe` and keeps the probe export.
+#[cfg(feature = "clip-parse-box-probe")]
 #[no_mangle]
 pub extern "C" fn air_style_clip_parse_box_kind(ptr: u32, len: u32) -> i32 {
     clip_parse_box_kind_arena(ptr as usize as *const u8, len as usize)

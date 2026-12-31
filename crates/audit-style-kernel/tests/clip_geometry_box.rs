@@ -564,6 +564,7 @@ fn default_feature_off_parse_still_rejects_geometry_boxes() {
 // 3. Raw ABI probe
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "clip-parse-box-probe")]
 fn stage(bytes: &[u8]) -> *const u8 {
     let base = audit_arena::stage_ensure(audit_arena::STYLE_SLOT, bytes.len()).expect("stage Style slot");
     if !bytes.is_empty() {
@@ -574,6 +575,7 @@ fn stage(bytes: &[u8]) -> *const u8 {
     base as *const u8
 }
 
+#[cfg(feature = "clip-parse-box-probe")]
 #[test]
 fn abi_parse_probe_handles_valid_invalid_and_bad_spans() {
     let text = b"padding-box inset(0)";

@@ -3,14 +3,16 @@
 //
 // Layers:
 //   1. Committed crates/audit-core/dist-v5/audit_core.wasm (built with the
-//      `abi-v5` feature, which now enables
+//      `abi-v5` feature, which enables
 //      `audit-style-kernel/clip-geometry-box`) exports the two style map
-//      exports `air_style_clip_refbox_map_ptr` / `air_style_clip_refbox_map_len`
-//      (plus the linked `#[no_mangle]` test probe
-//      `air_style_clip_parse_box_kind`): 280 exports = 277 functions + memory
-//      + __data_end + __heap_base, style namespace 58 functions, caps
-//      unchanged 0x7ffffffe. The export set is EXACT-equal to the production
-//      pin lists (core-loader, core-gate, wx-wasm-loader, package-gate).
+//      exports `air_style_clip_refbox_map_ptr` / `air_style_clip_refbox_map_len`:
+//      291 exports = 288 functions + memory + __data_end + __heap_base (M545
+//      linked style `values-parse-ext` + `inline-parse-ext` and moved the
+//      `#[no_mangle]` test probe `air_style_clip_parse_box_kind` behind its
+//      own `clip-parse-box-probe` feature, so the probe is NOT in dist-v5),
+//      style namespace 69 functions, caps unchanged 0x7ffffffe. The export set
+//      is EXACT-equal to the production pin lists (core-loader, core-gate,
+//      wx-wasm-loader, package-gate).
 //   2. render-plan-core consumes the kernel map for kernel-resolved style rows
 //      (style kernel resolver -> style-core-adapter rows, where the JS M502
 //      WeakMap keyword channel is empty): per-node CSS codes translate
@@ -194,30 +196,31 @@ function assertRect(rect, expected, label) {
 // 1. dist-v5 export surface + production pin Set equality
 // ---------------------------------------------------------------------------
 
-test('M531 dist-v5 surface: 280 exports / style 58 with the 2 refbox map exports + probe, exact-equal to every pin list', () => {
+test('M531/M545 dist-v5 surface: 291 exports / style 69 with the 2 refbox map exports and probe absent, exact-equal to every pin list', () => {
   const module = new WebAssembly.Module(V5_WASM);
   assert.deepEqual(WebAssembly.Module.imports(module), [], 'dist-v5 must have 0 imports');
   const entries = WebAssembly.Module.exports(module);
   const names = entries.map((e) => e.name);
   const fns = entries.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(names.length, 280, '280 exports = 277 functions + memory + __data_end + __heap_base');
-  assert.equal(fns.length, 277, '277 function exports');
+  assert.equal(names.length, 291, '291 exports = 288 functions + memory + __data_end + __heap_base');
+  assert.equal(fns.length, 288, '288 function exports');
   const styleNames = fns.filter((n) => n.startsWith('air_style_'));
-  assert.equal(styleNames.length, 58, 'style namespace 58 functions (55 + 3 clip-geometry-box)');
-  for (const name of ['air_style_clip_refbox_map_ptr', 'air_style_clip_refbox_map_len', 'air_style_clip_parse_box_kind']) {
+  assert.equal(styleNames.length, 69, 'style namespace 69 functions (67 + 2 clip-geometry-box map exports)');
+  for (const name of ['air_style_clip_refbox_map_ptr', 'air_style_clip_refbox_map_len']) {
     assert.ok(styleNames.includes(name), `dist-v5 must export ${name}`);
   }
+  assert.equal(styleNames.includes('air_style_clip_parse_box_kind'), false, 'M545: the clip-parse-box-probe test probe is not compiled into dist-v5');
   assert.equal(V5_CORE.exports.air_style_abi_version(), 1);
   assert.equal(V5_CORE.exports.air_core_abi_version(), 5);
   assert.equal(V5_CORE.exports.air_core_capabilities(), 0x7ffffffe);
 
   const sortedNames = [...names].sort();
-  // core-loader: 277 function exports + memory = 278 required; memory + 2
-  // linker globals complete the 280-name surface.
-  assert.equal(coreLoader.CORE_FUNCTION_EXPORTS_V5.length, 277);
-  assert.equal(coreLoader.CORE_FUNCTION_EXPORT_COUNT_V5, 277);
-  assert.equal(coreLoader.CORE_REQUIRED_EXPORTS_V5.length, 278);
-  assert.equal(coreLoader.CORE_STYLE_EXPORTS_V5.length, 58);
+  // core-loader: 288 function exports + memory = 289 required; memory + 2
+  // linker globals complete the 291-name surface.
+  assert.equal(coreLoader.CORE_FUNCTION_EXPORTS_V5.length, 288);
+  assert.equal(coreLoader.CORE_FUNCTION_EXPORT_COUNT_V5, 288);
+  assert.equal(coreLoader.CORE_REQUIRED_EXPORTS_V5.length, 289);
+  assert.equal(coreLoader.CORE_STYLE_EXPORTS_V5.length, 69);
   assert.deepEqual([...coreLoader.CORE_FUNCTION_EXPORTS_V5].sort(), [...fns].sort(), 'core-loader function set equals dist-v5');
   assert.deepEqual(
     [...coreLoader.CORE_REQUIRED_EXPORTS_V5, '__data_end', '__heap_base'].sort(),
@@ -225,21 +228,21 @@ test('M531 dist-v5 surface: 280 exports / style 58 with the 2 refbox map exports
     'core-loader required + linker globals equals dist-v5',
   );
   // core-gate
-  assert.equal(coreGate.EXPECTED_EXPORTS_V5.length, 280);
-  assert.equal(coreGate.EXPECTED_EXPORT_COUNT_V5, 280);
+  assert.equal(coreGate.EXPECTED_EXPORTS_V5.length, 291);
+  assert.equal(coreGate.EXPECTED_EXPORT_COUNT_V5, 291);
   assert.deepEqual(
     coreGate.EXPECTED_EXPORTS_V5.filter((e) => e.kind === 'function').map((e) => e.name).sort(),
     [...fns].sort(),
     'core-gate function table equals dist-v5',
   );
   // wx loader
-  assert.equal(wxLoader.AUDIT_CORE_V5_EXPORTS.length, 280);
-  assert.equal(wxLoader.AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 278);
-  assert.equal(wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS.length, 84);
+  assert.equal(wxLoader.AUDIT_CORE_V5_EXPORTS.length, 291);
+  assert.equal(wxLoader.AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 289);
+  assert.equal(wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS.length, 95);
   assert.deepEqual([...wxLoader.AUDIT_CORE_V5_EXPORTS].sort(), sortedNames, 'wx loader allowed set equals dist-v5');
   // package gate
-  assert.equal(packageGate.AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 280);
-  assert.equal(packageGate.AUDIT_WASM_FINAL_FORM.core.requiredNames.length, 278);
+  assert.equal(packageGate.AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 291);
+  assert.equal(packageGate.AUDIT_WASM_FINAL_FORM.core.requiredNames.length, 289);
   assert.deepEqual([...packageGate.AUDIT_WASM_FINAL_FORM.core.allowedExports].sort(), sortedNames, 'package-gate allowed set equals dist-v5');
 });
 

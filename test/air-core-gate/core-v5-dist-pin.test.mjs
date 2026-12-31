@@ -6,18 +6,21 @@
 // implies render abi-v12 -> abi-v11 -> abi-v10 -> abi-v9 -> abi-v8 -> abi-v7
 // -> abi-v6 -> abi-v5 -> abi-v4 -> abi-v3 -> abi-v2, plus layout
 // text-layout-v1 + sticky-v1, style selector-parse + selector-query +
-// values-parse + inline-parse, SVG svg-query and font atlas-plan):
-//   280 exports = 277 functions + memory / __data_end / __heap_base,
+// values-parse + values-parse-ext + inline-parse + inline-parse-ext, SVG
+// svg-query and font atlas-plan; M545 also drops the clip-parse-box-probe
+// test probe air_style_clip_parse_box_kind from the core):
+//   291 exports = 288 functions + memory / __data_end / __heap_base,
 //   0 imports, ABI version 5, capabilities 0x7ffffffe (bits 1..30; bit 26
 //   CAP_RENDER_FILTER_STEP_MATRIX 0x4000000, bit 27 CAP_RENDER_BG_CONIC
 //   0x8000000, bit 28 CAP_RENDER_GROUP_BOUNDS 0x10000000, bit 29
 //   CAP_STYLE_VALUES_PARSE 0x20000000, bit 30 CAP_STYLE_INLINE_PARSE
 //   0x40000000).
-//   277 functions = core 2 + arena 7 + layout 53 + style 58 + render 101 +
-//   font 18 + hit 11 + svg 15 + anim 12; + 3 linker = 280 exports.
-//   The 84 additive v5 exports over v4 are 5 layout text-layout + 4 layout
+//   288 functions = core 2 + arena 7 + layout 53 + style 69 + render 101 +
+//   font 18 + hit 11 + svg 15 + anim 12; + 3 linker = 291 exports.
+//   The 95 additive v5 exports over v4 are 5 layout text-layout + 4 layout
 //   sticky-v1 + 8 style selector-parse + 5 style selector-query + 11 style
-//   values-parse + 11 style inline-parse + 28 render (4 S2f + 3 S2i Stage B +
+//   values-parse + 9 style values-parse-ext + 11 style inline-parse + 3 style
+//   inline-parse-ext + 2 style clip-geometry-box refbox map + 28 render (4 S2f + 3 S2i Stage B +
 //   2 GEOM-1 clip + 3 COMP-1 filter-matrix + 3 GEOM-2 bg-geometry + 3 COMP-1a
 //   filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d group-bounds) + 6 SVG
 //   query + 3 font atlas-plan.
@@ -98,7 +101,7 @@ const PINNED_EXPORT_COUNTS_V5 = {
   host: 3,
   layout: 53,
   render: 101,
-  style: 58,
+  style: 69,
   svg: 15,
 };
 
@@ -135,6 +138,15 @@ const V5_ADDED_STYLE_VALUES_NAMES = Object.freeze([
   'air_style_value_text_ptr',
   'air_style_value_text_len',
   'air_style_value_error_code',
+  'air_style_value_parse_shadow_list',
+  'air_style_value_parse_font_style',
+  'air_style_value_parse_gradient',
+  'air_style_value_parse_object_position',
+  'air_style_value_parse_background_position',
+  'air_style_value_parse_background_size',
+  'air_style_value_parse_clip_path',
+  'air_style_value_parse_animation_shorthand',
+  'air_style_value_parse_transition_shorthand',
 ]);
 const V5_ADDED_STYLE_INLINE_NAMES = Object.freeze([
   'air_style_inline_abi_version',
@@ -148,6 +160,9 @@ const V5_ADDED_STYLE_INLINE_NAMES = Object.freeze([
   'air_style_inline_text_pool_ptr',
   'air_style_inline_text_pool_len',
   'air_style_inline_error_code',
+  'air_style_inline_serialize_entries',
+  'air_style_inline_serialize_result_ptr',
+  'air_style_inline_serialize_result_len',
 ]);
 // M456: the 9 v5 feature exports added over the previous M439 surface: 4
 // layout sticky-v1 (M423) + 5 style selector-query (M432).
@@ -238,7 +253,7 @@ function v5PassingWasm(overrides = {}) {
   });
 }
 
-test('M456/M518/M531 core ABI v5 tables: 280 exports / 277 functions / caps 0x7ffffffe; gate and verify-wasm agree', () => {
+test('M456/M518/M531/M545 core ABI v5 tables: 291 exports / 288 functions / caps 0x7ffffffe; gate and verify-wasm agree', () => {
   const profile = ABI_PROFILES[5];
   assert.ok(profile, 'core-gate ABI_PROFILES[5] must exist');
   assert.equal(resolveAbiProfile(5), profile);
@@ -249,16 +264,16 @@ test('M456/M518/M531 core ABI v5 tables: 280 exports / 277 functions / caps 0x7f
   assert.equal(profile.abiVersion, 5);
   assert.equal(profile.capabilities, 0x7ffffffe);
   assert.equal(profile.knownCapabilities, 0x7ffffffe);
-  assert.equal(profile.functionCount, 277);
-  assert.equal(profile.exportCount, 280);
+  assert.equal(profile.functionCount, 288);
+  assert.equal(profile.exportCount, 291);
   assert.equal(profile.optionalExports.length, 0);
   assert.equal(profile.optionalExportCount, 0);
-  assert.equal(profile.exportCountWithOptional, 280);
-  assert.equal(profile.functionCountWithOptional, 277);
-  assert.equal(EXPECTED_EXPORT_COUNT_V5, 280);
-  assert.equal(EXPECTED_EXPORTS_V5.length, 280);
-  assert.equal(EXPECTED_EXPORTS_V5.filter((e) => e.kind === 'function').length, 277);
-  assert.equal(new Set(EXPECTED_EXPORTS_V5.map((e) => e.name)).size, 280);
+  assert.equal(profile.exportCountWithOptional, 291);
+  assert.equal(profile.functionCountWithOptional, 288);
+  assert.equal(EXPECTED_EXPORT_COUNT_V5, 291);
+  assert.equal(EXPECTED_EXPORTS_V5.length, 291);
+  assert.equal(EXPECTED_EXPORTS_V5.filter((e) => e.kind === 'function').length, 288);
+  assert.equal(new Set(EXPECTED_EXPORTS_V5.map((e) => e.name)).size, 291);
 
   assert.equal(CAP_RENDER_FILTER_MATRIX, 0x400000);
   assert.equal(CAP_RENDER_BG_GEOMETRY, 0x800000);
@@ -295,9 +310,9 @@ test('M456/M518/M531 core ABI v5 tables: 280 exports / 277 functions / caps 0x7f
   assert.equal(VERIFY_CAP_RENDER_GROUP_BOUNDS, CAP_RENDER_GROUP_BOUNDS);
   assert.equal(VERIFY_CAP_STYLE_VALUES_PARSE, CAP_STYLE_VALUES_PARSE);
   assert.equal(VERIFY_CAP_STYLE_INLINE_PARSE, CAP_STYLE_INLINE_PARSE);
-  assert.equal(EXPECTED_FUNCTION_EXPORTS_V5.length, 277);
+  assert.equal(EXPECTED_FUNCTION_EXPORTS_V5.length, 288);
   assert.equal(LAYOUT_FUNCTION_EXPORTS_V5.length, 53);
-  assert.equal(STYLE_FUNCTION_EXPORTS_V5.length, 58);
+  assert.equal(STYLE_FUNCTION_EXPORTS_V5.length, 69);
   assert.equal(RENDER_FUNCTION_EXPORTS_V5.length, 101);
   assert.deepEqual(
     EXPECTED_EXPORTS_V5.filter((e) => e.kind === 'function').map((e) => e.name).sort(),
@@ -305,18 +320,20 @@ test('M456/M518/M531 core ABI v5 tables: 280 exports / 277 functions / caps 0x7f
     'core-gate v5 function table must equal the verify-wasm v5 surface',
   );
 
-  // v5 is strictly additive over v4: 84 added names, 28 of them render
+  // v5 is strictly additive over v4: 95 added names, 28 of them render
   // exports (4 S2f + 3 S2i Stage B + 2 GEOM-1 clip + 3 COMP-1 filter-matrix
   // + 3 GEOM-2 bg-geometry + 3 COMP-1a filter-step-matrix + 3 COMP-1b
   // bg-conic + 7 COMP-1d group-bounds), 9 layout (5 text-layout + 4
-  // sticky-v1), 38 style (8 selector-parse + 5 selector-query + 11
-  // values-parse + 11 inline-parse + 2 clip-geometry-box refbox map + the
-  // linked #[no_mangle] test probe air_style_clip_parse_box_kind) and 9
+  // sticky-v1), 49 style (8 selector-parse + 5 selector-query + 11
+  // values-parse + 9 values-parse-ext + 11 inline-parse + 3 inline-parse-ext
+  // + 2 clip-geometry-box refbox map; M545: the clip-parse-box-probe test
+  // probe air_style_clip_parse_box_kind is not compiled into the core) and 9
   // svg/font.
   const v4Names = new Set(V4_EXPORT_NAMES);
   const added = EXPECTED_EXPORTS_V5.filter((e) => !v4Names.has(e.name)).map((e) => e.name).sort();
-  assert.equal(added.length, 84);
-  assert.equal(EXPECTED_FUNCTION_EXPORTS_V5.length - EXPECTED_FUNCTION_EXPORTS_V4.length, 84);
+  assert.equal(added.length, 95);
+  assert.equal(EXPECTED_FUNCTION_EXPORTS_V5.length - EXPECTED_FUNCTION_EXPORTS_V4.length, 95);
+  assert.equal(added.includes('air_style_clip_parse_box_kind'), false, 'M545: probe must be absent from dist-v5');
   assert.deepEqual(
     added.filter((name) => name.startsWith('air_render_')),
     [...V5_RENDER_EXPORTS_OVER_V4].sort(),
@@ -347,7 +364,7 @@ test('M456/M518/M531 core ABI v5 tables: 280 exports / 277 functions / caps 0x7f
   assert.throws(() => buildCargoArgs({ abi: 6 }), /unsupported core ABI profile/);
 });
 
-test('M456/M518/M531 core ABI v5 dist pin: committed dist-v5 passes the gate (280 exports, abi 5, 0x7ffffffe) with twin and manifest', async () => {
+test('M456/M518/M531/M545 core ABI v5 dist pin: committed dist-v5 passes the gate (291 exports, abi 5, 0x7ffffffe) with twin and manifest', async () => {
   const bytes = readBytes(CORE_V5_DIST, 'committed dist-v5 wasm');
   const brBytes = readBytes(CORE_V5_BR_DIST, 'committed dist-v5 brotli twin');
   const report = await evaluateCoreGate(bytes, {
@@ -364,8 +381,8 @@ test('M456/M518/M531 core ABI v5 dist pin: committed dist-v5 passes the gate (28
   assert.deepEqual(report.failures, []);
   assert.equal(report.imports.count, 0);
   assert.equal(report.memory.count, 1);
-  assert.equal(report.exports.expectedCount, 280);
-  assert.equal(report.exports.actualCount, 280);
+  assert.equal(report.exports.expectedCount, 291);
+  assert.equal(report.exports.actualCount, 291);
   assert.equal(report.exports.optionalCount, 0);
   assert.equal(report.exports.optionalGroupPresent, false);
   assert.deepEqual(report.exports.missing, []);
@@ -395,7 +412,7 @@ test('M456/M518/M531 core ABI v5 dist pin: committed dist-v5 passes the gate (28
 
   const text = formatReport(report);
   assert.match(text, /pass=true/);
-  assert.match(text, /exports expected=280 actual=280/);
+  assert.match(text, /exports expected=291 actual=291/);
   assert.match(text, /abiProbe status=ok abiVersion=5 capabilities=2147483646/);
 
   assert.equal(fs.existsSync(CORE_V5_MANIFEST), true, `committed dist-v5 manifest must exist: ${CORE_V5_MANIFEST}`);
@@ -424,17 +441,17 @@ test('M456/M518 core ABI v5 dist pin: retired v4 profile fails closed and verify
   const v4AsV5 = await evaluateCoreGate(v4Bytes, { abi: 5 });
   assert.equal(v4AsV5.pass, false);
   assert.ok(v4AsV5.failures.some((f) => f.code === 'exports-missing'));
-  assert.equal(v4AsV5.exports.missing.length, 84);
+  assert.equal(v4AsV5.exports.missing.length, 95);
 
   const verified = verifyCoreWasm(v5Bytes, { abi: 5 });
   assert.equal(verified.abi, 5);
-  assert.equal(verified.exportCount, 280);
-  assert.equal(verified.functionCount, 277);
+  assert.equal(verified.exportCount, 291);
+  assert.equal(verified.functionCount, 288);
   assert.equal(verified.abiVersion, 5);
   assert.equal(verified.capabilities, 0x7ffffffe);
   // verify-wasm still carries the historical v4 table (193 functions).
-  assert.throws(() => verifyCoreWasm(v5Bytes, { abi: 4 }), /function export mismatch: expected 193, got 277/);
-  assert.throws(() => verifyCoreWasm(v4Bytes, { abi: 5 }), /function export mismatch: expected 277, got 193/);
+  assert.throws(() => verifyCoreWasm(v5Bytes, { abi: 4 }), /function export mismatch: expected 193, got 288/);
+  assert.throws(() => verifyCoreWasm(v4Bytes, { abi: 5 }), /function export mismatch: expected 288, got 193/);
 });
 
 test('M456 core ABI v5 synthetic module: wrong abi/caps and missing new render exports fail closed', async () => {
@@ -466,8 +483,8 @@ test('M456 core ABI v5 synthetic module: wrong abi/caps and missing new render e
 
   // verify-wasm accepts the synthetic v5 module and rejects the v4 surface.
   const verified = verifyCoreWasm(wasm, { abi: 5 });
-  assert.equal(verified.exportCount, 280);
-  assert.equal(verified.functionCount, 277);
+  assert.equal(verified.exportCount, 291);
+  assert.equal(verified.functionCount, 288);
   assert.equal(verified.capabilities, 0x7ffffffe);
 });
 
@@ -475,7 +492,7 @@ test('M456/M518 check-core CLI --abi 5: committed dist-v5 passes with --probe-ab
   const ok = runNode(CHECK_CORE_CLI, [CORE_V5_DIST, '--abi', '5', '--probe-abi', '--br-off']);
   assert.equal(ok.status, 0, `${ok.stdout}\n${ok.stderr}`);
   assert.match(ok.stdout, /abiProfile abi=5 abiVersion=5 capabilities=2147483646/);
-  assert.match(ok.stdout, /exports expected=280 actual=280/);
+  assert.match(ok.stdout, /exports expected=291 actual=291/);
   assert.match(ok.stdout, /abiProbe status=ok abiVersion=5 capabilities=2147483646/);
 
   const v5AsV4 = runNode(CHECK_CORE_CLI, [CORE_V5_DIST, '--abi', '4', '--br-off']);
