@@ -8,7 +8,6 @@ import {
   parseColorRGBA,
   normalizeStops,
 } from '../../src/air-render/batch.mjs';
-import { parseColor as parseCanonicalColor } from '../../src/air-style/values.mjs';
 import {
   createValueCoreAdapter,
   getValueCoreAdapterProvider,
@@ -27,17 +26,26 @@ test.after(() => {
 });
 
 // M1446: per-property golden parity between air-render/batch.mjs parseColor
-// and the canonical owner air-style/values.mjs parseColor (blueprint §3.2:
-// spec + canonical parser win, never first-implementation-wins). The batch
-// wrapper must reproduce the canonical {r,g,b,a} result as a [r,g,b,a] float
-// array within 1e-6 per channel for every valid corpus entry, keep throwing
-// (RangeError for color-shaped but malformed strings, TypeError otherwise)
-// for invalid input, and never throw on supported color-mix forms.
+// and the bound value core kernel adapter (`value-core-adapter.mjs` parseColor
+// over crates/audit-core/dist-v5/audit_core.wasm). The retired JS canonical
+// parser is no longer imported: literal CSS Color 4 spec goldens below pin the
+// expected channels per family (hex/rgb/hsl/hwb/lab/oklch/color()/color-mix/
+// named), while the corpus loop proves the batch wrapper forwards every valid
+// corpus entry to the kernel within 1e-6 per channel without throwing.
+// Independent literal spec coverage for the color-mix interpolation spaces and
+// color() spaces lives in test/air-style/color-mix-spaces.test.mjs and
+// test/air-style-kernel/cutover-final-color-length-parse.test.mjs.
 const EPS = 1e-6;
 
+function kernelReferenceColor(css, currentColor) {
+  return currentColor === undefined
+    ? valueCoreAdapter.parseColor(css)
+    : valueCoreAdapter.parseColor(css, { currentColor });
+}
+
 function assertBatchParity(css, currentColor) {
-  const expected = parseCanonicalColor(css, currentColor ?? null);
-  assert.ok(expected, `canonical parser accepts ${css}`);
+  const expected = kernelReferenceColor(css, currentColor);
+  assert.ok(expected, `bound kernel adapter accepts ${css}`);
   let actual;
   try {
     actual = currentColor === undefined ? parseColor(css) : parseColor(css, currentColor);
@@ -193,12 +201,12 @@ const RANGE_ERROR_STRINGS = [
 
 test('M1446 malformed color-shaped strings still throw RangeError', () => {
   for (const css of RANGE_ERROR_STRINGS) {
-    assert.equal(parseCanonicalColor(css), null, `canonical rejects ${css}`);
+    assert.equal(valueCoreAdapter.parseColor(css), null, `kernel rejects ${css}`);
     assert.throws(() => parseColor(css), RangeError, `batch RangeError for ${css}`);
   }
 });
 
-test('M1502 batch parseColor matches canonical for hsl/oklab/oklch/lab/lch/hwb color-mix within 1e-6', () => {
+test('M1502 batch parseColor matches bound kernel for hsl/oklab/oklch/lab/lch/hwb color-mix within 1e-6', () => {
   for (const css of [
     'color-mix(in hsl, red, blue)',
     'color-mix(in hsl longer hue, red, blue)',
@@ -210,22 +218,17 @@ test('M1502 batch parseColor matches canonical for hsl/oklab/oklch/lab/lch/hwb c
     'color-mix(in hwb, hwb(0 20% 40%), hwb(120 40% 20%))',
     'color-mix(in oklch, color-mix(in hsl, red, yellow), blue)',
   ]) assertBatchParity(css);
-  // display-p3 mix stays unsupported in both parsers (canonical null, batch RangeError).
-  assert.equal(parseCanonicalColor('color-mix(in display-p3, red, blue)'), null);
+  // display-p3 mix stays unsupported (kernel null, batch RangeError).
+  assert.equal(valueCoreAdapter.parseColor('color-mix(in display-p3, red, blue)'), null);
   assert.throws(() => parseColor('color-mix(in display-p3, red, blue)'), RangeError);
 });
 
-test('M1467 color(display-p3 1 0 0) canonical + batch parity (no longer malformed)', () => {
-  const canonical = parseCanonicalColor('color(display-p3 1 0 0)');
-  assert.ok(canonical, 'canonical parses color(display-p3 1 0 0)');
-  for (const [k, want] of [['r', 1], ['g', 0], ['b', 0], ['a', 1]]) {
-    assert.ok(Math.abs(canonical[k] - want) <= 1e-6, `canonical ${k}: ${canonical[k]} vs ${want}`);
-  }
+test('M1467 color(display-p3 1 0 0) resolves to sRGB red (no longer malformed)', () => {
   const batch = parseColor('color(display-p3 1 0 0)');
   assert.ok(Array.isArray(batch) && batch.length === 4, `batch array: ${JSON.stringify(batch)}`);
-  const want = [canonical.r, canonical.g, canonical.b, canonical.a];
+  const want = [1, 0, 0, 1];
   for (let i = 0; i < 4; i += 1) {
-    assert.ok(Math.abs(batch[i] - want[i]) <= 1e-6, `batch[${i}]: ${batch[i]} vs canonical ${want[i]}`);
+    assert.ok(Math.abs(batch[i] - want[i]) <= 1e-6, `batch[${i}]: ${batch[i]} vs ${want[i]}`);
   }
 });
 
@@ -270,16 +273,18 @@ test('M1446 gradient stops accept color-mix without throwing', () => {
     { color: 'color-mix(in srgb-linear, red, blue)', pos: 0.5 },
     { color: 'color-mix(in srgb, color-mix(in srgb, red, blue), green)', pos: 1 },
   ]);
+  // Expected CSS Color 4 values: srgb midpoint red/blue; srgb-linear midpoint
+  // 0.5 linear -> gamma 1.055*0.5^(1/2.4)-0.055 = 0.73535698; nested srgb mix
+  // of [0.5,0,0.5] with CSS green #008000 (0, 128/255, 0) -> [0.25, 64/255, 0.25].
   const want = [
-    parseCanonicalColor('color-mix(in srgb, red 50%, blue)'),
-    parseCanonicalColor('color-mix(in srgb-linear, red, blue)'),
-    parseCanonicalColor('color-mix(in srgb, color-mix(in srgb, red, blue), green)'),
+    [0.5, 0, 0.5, 1],
+    [0.7353569830524495, 0, 0.7353569830524495, 1],
+    [0.25, 64 / 255, 0.25, 1],
   ];
   for (let i = 0; i < stops.length; i += 1) {
-    const expected = [want[i].r, want[i].g, want[i].b, want[i].a];
     for (let ch = 0; ch < 4; ch += 1) {
-      assert.ok(Math.abs(stops[i].color[ch] - expected[ch]) <= EPS,
-        `stop[${i}][${ch}]: expected ${expected[ch]}, got ${stops[i].color[ch]}`);
+      assert.ok(Math.abs(stops[i].color[ch] - want[i][ch]) <= EPS,
+        `stop[${i}][${ch}]: expected ${want[i][ch]}, got ${stops[i].color[ch]}`);
     }
   }
   // String stop entries and mixed stop shapes go through the same parser.
@@ -297,4 +302,55 @@ test('M1446 spot golden values (spec examples)', () => {
   assert.deepEqual(parseColor('transparent'), [0, 0, 0, 0]);
   assert.deepEqual(parseColor('rgb(255, 50%, 0)'), [1, 0.5, 0, 1]);
   assert.deepEqual(parseColor('hsl(120 50% 50%)'), [0.25, 0.75, 0.25, 1]);
+});
+
+// Hand-verified CSS Color 4 spec goldens per color family (independent of the
+// kernel adapter): hex nibbles, rgb() channel/255 + clamping, hsl()/hwb()
+// definitions, named table entries (CSS Color 4 sRGB values), color() sRGB
+// clamping, and color-mix() srgb / srgb-linear midpoints. Tolerance 1e-6 for
+// f32 kernel channels.
+test('M1446 spec goldens: each color family resolves to CSS Color 4 literals', () => {
+  const goldens = [
+    ['#f00', [1, 0, 0, 1]],
+    ['#0f8', [0, 1, 136 / 255, 1]],
+    ['#1234', [17 / 255, 34 / 255, 51 / 255, 68 / 255]],
+    ['#ff000080', [1, 0, 0, 128 / 255]],
+    ['#336699', [0.2, 0.4, 0.6, 1]],
+    ['rgb(255, 50%, 0)', [1, 0.5, 0, 1]],
+    ['rgb(10 20 30 / 50%)', [10 / 255, 20 / 255, 30 / 255, 0.5]],
+    ['rgb(300, -10, 0)', [1, 0, 0, 1]],
+    ['rgba(0, 0, 0, 2)', [0, 0, 0, 1]],
+    ['hsl(120 50% 50%)', [0.25, 0.75, 0.25, 1]],
+    ['hsl(0 0% 100%)', [1, 1, 1, 1]],
+    ['hsl(0.5turn 50% 50% / 25%)', [0.25, 0.75, 0.75, 0.25]],
+    ['hwb(120 20% 30%)', [0.2, 0.7, 0.2, 1]],
+    ['hwb(0 60% 60%)', [0.5, 0.5, 0.5, 1]],
+    ['lab(100% 0 0)', [1, 1, 1, 1]],
+    ['lab(0% 0 0)', [0, 0, 0, 1]],
+    ['oklab(1 0 0)', [1, 1, 1, 1]],
+    ['oklab(0 0 0)', [0, 0, 0, 1]],
+    ['color(srgb 1 0 0.5)', [1, 0, 0.5, 1]],
+    ['color(srgb 2 0 0)', [1, 0, 0, 1]],
+    ['color(srgb -1 0 0)', [0, 0, 0, 1]],
+    ['color(display-p3 1 0 0)', [1, 0, 0, 1]],
+    ['color-mix(in srgb, red, blue)', [0.5, 0, 0.5, 1]],
+    ['color-mix(in srgb-linear, red, blue)', [0.7353569830524495, 0, 0.7353569830524495, 1]],
+    ['color-mix(in srgb, red 25%, blue 75%)', [0.25, 0, 0.75, 1]],
+    ['transparent', [0, 0, 0, 0]],
+    ['red', [1, 0, 0, 1]],
+    ['rebeccapurple', [0.4, 0.2, 0.6, 1]],
+    ['goldenrod', [218 / 255, 165 / 255, 32 / 255, 1]],
+    ['aliceblue', [240 / 255, 248 / 255, 1, 1]],
+    ['  #F00  ', [1, 0, 0, 1]],
+    [' RGB(255, 0, 0) ', [1, 0, 0, 1]],
+  ];
+  for (const [css, want] of goldens) {
+    const actual = parseColor(css);
+    for (let i = 0; i < 4; i += 1) {
+      assert.ok(
+        Math.abs(actual[i] - want[i]) <= EPS,
+        `${JSON.stringify(css)}[${i}]: expected ${want[i]}, got ${actual[i]}`,
+      );
+    }
+  }
 });
