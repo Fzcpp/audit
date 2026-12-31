@@ -18,7 +18,7 @@ import {
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { createComputedStyleService } from '../../src/air-webhost/computed-style.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   createValueCoreAdapter,
   getValueCoreAdapterProvider,
@@ -184,14 +184,76 @@ test('VC4 rust-layout: typed kernel fault on evaluateCalc propagates (never swal
 
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
 
+function kernelResolverView(cssTexts) {
+  const compiled = compileCssTextsToRules(Array.isArray(cssTexts) ? cssTexts : [cssTexts]);
+  const harness = createKernelTestHarness(compiled.rules);
+  const fallbackViewport = { width: 800, height: 600 };
+  const resolveOptionsOf = (options) => ({
+    viewport: options && options.viewport && typeof options.viewport === 'object'
+      ? options.viewport
+      : fallbackViewport,
+    allowNodeErrors: true,
+  });
+  const rootOf = (node) => {
+    let cur = node;
+    let top = node;
+    const seen = new Set();
+    while (cur && typeof cur === 'object' && !seen.has(cur)) {
+      seen.add(cur);
+      top = cur;
+      if (!cur.parentNode) break;
+      cur = cur.parentNode;
+    }
+    return top;
+  };
+  const view = {
+    get styleKernelMode() { return 'kernel'; },
+    get kernelFacade() { return harness.kernel; },
+    resolveTree: (root, opts) => harness.resolveTree(root, resolveOptionsOf(opts)),
+    resolveNode: (node, opts) => {
+      harness.resolveTree(rootOf(node), resolveOptionsOf(opts));
+      return harness.getStyleRecordV2(node);
+    },
+    resolvePseudo: (node, pseudo, opts) => {
+      harness.resolveTree(rootOf(node), resolveOptionsOf(opts));
+      return harness.getStyleRecordV2(node, pseudo);
+    },
+    getStyleRecordV2: (node, pseudo) => harness.getStyleRecordV2(node, pseudo),
+    getStyleRecordV2SideTables: () => harness.getStyleRecordV2SideTables(),
+    getComputedBox: (node, pseudo) => harness.getComputedBox(node, pseudo),
+    getPseudoContent: (node, pseudo, opts) => harness.getPseudoContent(node, pseudo, resolveOptionsOf(opts)),
+    getPseudoRules: (...args) => harness.getPseudoRules(...args),
+    getRawCustom: (node, pseudo, opts) => harness.getRawCustom(node, pseudo, opts),
+    invalidate: () => 0,
+    invalidateAll: () => harness.invalidateAll(),
+    dispose: () => harness.dispose(),
+  };
+  class KernelCustomCache extends Map {
+    get(node) {
+      const rawCustom = harness.getRawCustom(node);
+      return rawCustom instanceof Map ? { rawCustom } : undefined;
+    }
+  }
+  class KernelPseudoCustomCache extends Map {
+    get(node) {
+      const byPseudo = new Map();
+      for (const pseudo of harness.pseudoElementNames) {
+        const rawCustom = harness.getRawCustom(node, pseudo);
+        if (rawCustom instanceof Map) byPseudo.set(pseudo, { rawCustom });
+      }
+      return byPseudo;
+    }
+  }
+  Object.defineProperty(view, '_cache', { value: new KernelCustomCache(), enumerable: false });
+  Object.defineProperty(view, '_pseudoCache', { value: new KernelPseudoCustomCache(), enumerable: false });
+  return view;
+}
+
 function makeService(css, bodyHtml) {
   const doc = buildDocumentFromHtml(
     `<html><head><style>${css}</style></head><body>${bodyHtml}</body></html>`,
   );
-  const compiled = compileCssTextsToRules([css]);
-  const resolver = new StyleResolver();
-  resolver.setRules(compiled.rules);
-  resolver.setKeyframes(compiled.keyframes || []);
+  const resolver = kernelResolverView(css);
   const service = createComputedStyleService({
     doc,
     getViewport: () => VIEWPORT,
