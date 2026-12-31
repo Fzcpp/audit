@@ -9,10 +9,10 @@
 // - Splitting a layer list on commas happens ONLY at top level: commas
 //   inside `linear-gradient(90deg, red, blue)`, `rgba(...)`, or quoted
 //   `url("a,b.png")` text must never split layers. The upstream parser
-//   (`air-style/values.splitTopLevel` + `parseBackgroundImageLayers`) is
-//   pinned here end-to-end together with the adapter's local mirror
-//   (`splitBackgroundLayerList`), so a naive `value.split(',')` regression
-//   at either boundary turns this file red.
+//   (`value-core-adapter` `parseBackgroundImageLayers` over the Rust value
+//   kernel) is pinned here end-to-end together with the adapter's local
+//   mirror (`splitBackgroundLayerList`), so a naive `value.split(',')`
+//   regression at either boundary turns this file red.
 // - Shorter per-layer lists (repeat/size/position/…) CYCLE modulo their
 //   length over the layer count (§3.4): `background-repeat: no-repeat`
 //   applies to every layer, never `undefined` past the list end. Pinned at
@@ -27,6 +27,7 @@
 //   the shorthand invalid (null) instead of leaking into a layer.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   adaptBackgroundLayersForPaint,
@@ -36,7 +37,18 @@ import {
   splitBackgroundLayerList,
 } from '../../src/air-assembly/background-layers-adapter.mjs';
 import { resolveBackgroundGeometry } from '../../src/air-assembly/background-geometry.mjs';
-import { expandShorthand, parseBackgroundImageLayers } from '../../src/air-style/values.mjs';
+import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+).exports;
+const adapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const parseBackgroundImageLayers = (text, options) => adapter.parseBackgroundImageLayers(text, options);
+const expandShorthand = (prop, value, options) => adapter.expandShorthand(prop, value, options);
 
 const STOPS = [
   { color: { r: 1, g: 0, b: 0, a: 1 }, position: 0 },
@@ -170,7 +182,11 @@ test('M1039 upstream parser never splits layers on inner gradient/rgba/url comma
       ['gradient:linear', 'url:card.png']],
     ['url("a,b.png"), linear-gradient(90deg, red, blue)', ['url:a,b.png', 'gradient:linear']],
     ["url('a,b.png'), url(c.png)", ['url:a,b.png', 'url:c.png']],
-    ['repeating-linear-gradient(45deg, red 0 10px, blue 10px 20px), radial-gradient(circle, red, blue)',
+    // Double-position stop spellings keep extra commas inside the gradient
+    // parens; percent fractions are used because the kernel gradient-layer
+    // decoder only carries fraction stop positions (length stops are covered
+    // by the `parseGradient` adapter path).
+    ['repeating-linear-gradient(45deg, red 0 10%, blue 10% 20%), radial-gradient(circle, red, blue)',
       ['gradient:linear', 'gradient:radial']],
     ['conic-gradient(from 10deg at 50% 50%, red, blue), linear-gradient(90deg, red, blue)',
       ['gradient:conic', 'gradient:linear']],

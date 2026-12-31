@@ -18,6 +18,7 @@
 //   their indexes, handles, and metadata.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   CONIC_PAINT_UNSUPPORTED_TYPE,
@@ -26,7 +27,17 @@ import {
   attachConicParamsToLayers,
   backgroundLayerPaintOrder,
 } from '../../src/air-assembly/background-layers-adapter.mjs';
-import { parseBackgroundImageLayers } from '../../src/air-style/values.mjs';
+import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+).exports;
+const adapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const parseBackgroundImageLayers = (text, options) => adapter.parseBackgroundImageLayers(text, options);
 
 // --- Self-contained layer factories (distinct metadata per layer) ----------
 
@@ -221,7 +232,12 @@ test('M1361 parsed CSS triple [linear(red), url, linear(blue)] survives adaptati
   assert.deepEqual(adapted.map((layer) => layer.type), ['gradient', 'url', 'gradient']);
   assert.equal(adapted[0].gradient.stops[0].color.r, 1, 'first parsed layer is the red gradient');
   assert.equal(adapted[1].url, 'img.png', 'middle parsed layer is the url');
-  assert.equal(adapted[2].gradient.stops[1].color.g, 128 / 255, 'last parsed layer is the blue→green gradient');
+  // Kernel colors are decoded f32 values: green 128/255 rounds to f32.
+  const lastStopGreen = adapted[2].gradient.stops[1].color.g;
+  assert.ok(
+    Math.abs(lastStopGreen - 128 / 255) <= 1e-6,
+    `last parsed layer is the blue→green gradient (got ${lastStopGreen})`,
+  );
   adapted.forEach((layer, i) => assertOwnMetadata(layer, metas[i], `parsed layer ${i}`));
 });
 
