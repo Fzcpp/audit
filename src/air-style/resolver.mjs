@@ -297,9 +297,6 @@ import {
   UNIT,
   VISIBILITY,
   WHITE_SPACE,
-  readStyleF32,
-  readStyleI32,
-  readStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import { DIRTY, DIRTY_MASK, mergeDirtyMask } from '../air-contracts/vnode-contract.mjs';
 import { resolveSafeAreaLengthPx } from '../viewport-env/env-state.mjs';
@@ -371,7 +368,7 @@ import {
   extrasRev2FromEffective,
 } from './style-record-v2-emit.mjs';
 
-export { readStyleF32, readStyleI32, readStyleU32, resolveClipPath };
+export { resolveClipPath };
 
 const parsedLengthCache = new Map();
 const PARSED_LENGTH_CACHE_LIMIT = 512;

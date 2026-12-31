@@ -9,7 +9,7 @@
  * lives in `svg-query.mjs`; this file keeps the oracle serializer
  * traversal and re-exports `svgToDataUrl` from the shared helper module.
  */
-import { STYLE_U32, UNIT, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
+import { UNIT } from '../air-contracts/style-contract.mjs';
 import { matchSelector } from '../air-style/selector.mjs';
 import { matchesMedia } from '../air-style/resolver.mjs';
 import { SVG_NS, canonicalAttrName, canonicalSvgTagName, kebabToCamel } from '../air-vnode/helpers.mjs';
