@@ -3,7 +3,7 @@
 //
 // Covers: default kernel mode (unset/null resolves to 'kernel' and forwards to
 // runtime deps), explicit 'js' rejected with AirAssemblyError(INVALID_OPTIONS),
-// option validation fail-closed INVALID_OPTIONS, kernel mode on a dist-v5
+// option validation fail-closed INVALID_OPTIONS, kernel mode on a dist
 // unified-core binding and via an explicit renderPlanCore binding with frame
 // parity, fail-closed without a RENDER-capable core at frame time, and M413
 // fail-closed semantics: the removed `renderPlanFallback` escape hatch is no
@@ -25,7 +25,7 @@ import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { createFakePlatform, createMockGL2 } from './helpers.mjs';
 
 const CORE_V5_WASM = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
 const BOX_HTML = '<div id="box"></div>';
@@ -177,7 +177,7 @@ test('M266 validation: invalid renderPlanMode (including js) fails closed INVALI
   }
 });
 
-test('M266/M482 kernel mode: dist-v5 unifiedCore forwards to runtime kernel adapter (ABI 5, default and explicit kernel)', async () => {
+test('M266/M482 kernel mode: dist unifiedCore forwards to runtime kernel adapter (ABI 5, default and explicit kernel)', async () => {
   const defaultHandle = buildAssembly({ extra: { unifiedCore: freshCoreBinding() } });
   const kernelHandle = buildAssembly({
     extra: { unifiedCore: freshCoreBinding(), renderPlanMode: 'kernel' },
@@ -188,13 +188,13 @@ test('M266/M482 kernel mode: dist-v5 unifiedCore forwards to runtime kernel adap
     assert.equal(defaultHandle.runtime.renderPlanMode, 'kernel');
     assert.equal('renderPlanFallback' in defaultHandle, false);
     assert.ok(defaultHandle.runtime.renderPlanCore, 'default kernel mode resolved a render-plan core adapter');
-    assert.equal(defaultHandle.runtime.renderPlanCore.coreAbiVersion, 5, 'dist-v5 core adapter reports ABI 5');
+    assert.equal(defaultHandle.runtime.renderPlanCore.coreAbiVersion, 5, 'dist core adapter reports ABI 5');
     assert.equal(kernelHandle.renderPlanMode, 'kernel');
     assert.equal(kernelHandle.runtime.renderPlanMode, 'kernel');
     assert.equal('renderPlanFallback' in kernelHandle, false);
     assert.ok(kernelHandle.runtime.renderPlanCore, 'kernel mode resolved a render-plan core adapter');
     assert.equal(kernelHandle.runtime.renderPlanCore, kernelHandle.runtime.renderPlanKernel, 'adapter exposed through both accessors');
-    assert.equal(kernelHandle.runtime.renderPlanCore.coreAbiVersion, 5, 'dist-v5 core adapter reports ABI 5');
+    assert.equal(kernelHandle.runtime.renderPlanCore.coreAbiVersion, 5, 'dist core adapter reports ABI 5');
 
     const defaultFrame = defaultHandle.renderFrame(16);
     const kernelFrame = kernelHandle.renderFrame(16);

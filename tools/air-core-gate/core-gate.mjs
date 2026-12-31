@@ -119,7 +119,7 @@ function fnEntries(names) {
   return names.map((name) => ({ name, kind: 'function' }));
 }
 
-// The pinned unified-core export surface (ABI 5 / dist-v5: 322 entries =
+// The pinned unified-core export surface (ABI 5 / dist: 322 entries =
 // 321 functions + memory). Composition:
 //   core   2  air_core_abi_version, air_core_capabilities
 //   arena  7  air_arena_* (handoff registry)
@@ -144,7 +144,7 @@ function fnEntries(names) {
 // optional-group handling and per-ABI gate profiles are retired; every gate
 // run validates against this exact surface (or a caller-supplied
 // --expect-file) and an ABI 1-4 artifact fails closed on missing exports.
-// The test suite anchors this list to the committed dist-v5 export table so
+// The test suite anchors this list to the committed dist export table so
 // any drift turns red.
 export const EXPECTED_EXPORTS = Object.freeze([
   ...fnEntries([

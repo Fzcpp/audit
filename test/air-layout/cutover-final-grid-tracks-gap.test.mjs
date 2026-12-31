@@ -1,6 +1,6 @@
 // M61 KT08: kernel-only verification of layout-kernel grid semantics
 // (explicit tracks, fr distribution, repeat, gap) on the committed unified
-// core `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5, layout ABI 2).
+// core `crates/audit-core/dist/audit_core.wasm` (ABI 5, layout ABI 2).
 //
 // Paths exercised: style kernel (`air_style_*` via style-core-adapter +
 // kernel-resolver facade) -> 128-word StyleRecord v2 rows + UST1 gridTracks
@@ -48,7 +48,7 @@ import {
   STYLE_V2_WORD,
 } from '../../src/air-contracts/style-record-v2.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const WASM_BYTES = new Uint8Array(fs.readFileSync(WASM_URL));
 const WASM_MODULE = new WebAssembly.Module(WASM_BYTES);
 
@@ -829,7 +829,7 @@ test('KT08-11 style-kernel resolver facade reconstructs the same grid style and 
 // 12. Fail-closed: fault-injected layout exports
 // ---------------------------------------------------------------------------
 
-test('KT08-12 layout adapter fails closed on fault-injected or invalid dist-v5 exports', () => {
+test('KT08-12 layout adapter fails closed on fault-injected or invalid dist exports', () => {
   const root = { tag: 'DIV', children: [], record: null };
   const baseOpts = { viewport: VIEWPORT, getStyleRecord: () => null };
 
@@ -926,7 +926,7 @@ test('KT08-12 layout adapter fails closed on fault-injected or invalid dist-v5 e
 // 13. Fail-closed: fault-injected style kernel exports
 // ---------------------------------------------------------------------------
 
-test('KT08-13 style core adapter fails closed on fault-injected dist-v5 exports', () => {
+test('KT08-13 style core adapter fails closed on fault-injected dist exports', () => {
   const tree = gridTree(1);
   const rulesBytes = encodePrecompiledRules({ version: 1, rules: [] });
   const treeBytes = encodeTree(tree.doc, { viewport: VIEWPORT });
@@ -1096,10 +1096,10 @@ test('KT08-14 invalid rules/tree/viewport inputs and direct wasm calls return ty
 // 15. Hygiene: export surface, immutability of wasm exports, determinism
 // ---------------------------------------------------------------------------
 
-test('KT08-15 dist-v5 export surface, non-writable wasm exports, determinism and module hygiene', () => {
+test('KT08-15 dist export surface, non-writable wasm exports, determinism and module hygiene', () => {
   const real = freshExports();
   const names = Object.keys(real);
-  assert.equal(names.length, 322, 'committed dist-v5 export count (321 functions + memory)');
+  assert.equal(names.length, 322, 'committed dist export count (321 functions + memory)');
   assert.equal(real.air_core_abi_version(), 5, 'core ABI version');
   assert.equal(real.air_core_capabilities(), 0x7ffffffe, 'core capabilities mask');
   assert.equal(real.air_layout_abi_version(), 2, 'layout ABI version');
@@ -1185,5 +1185,5 @@ test('KT08-15 dist-v5 export surface, non-writable wasm exports, determinism and
   assert.equal(importLines.includes('air-style/values.mjs'), false, 'must not import air-style/values.mjs');
   assert.equal(importLines.includes('air-style/resolver.mjs'), false, 'must not import air-style/resolver.mjs');
   assert.equal(/\bnew\s+StyleResolver\b/.test(source), false, 'must not construct StyleResolver');
-  assert.ok(source.includes('crates/audit-core/dist-v5/audit_core.wasm'), 'suite pins the committed dist-v5 wasm path');
+  assert.ok(source.includes('crates/audit-core/dist/audit_core.wasm'), 'suite pins the committed dist wasm path');
 });

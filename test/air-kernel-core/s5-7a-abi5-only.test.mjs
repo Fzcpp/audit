@@ -1,4 +1,4 @@
-// M483 S5-7a: core ABI 1-4 JS profile retirement. Core ABI 5 (dist-v5, 322
+// M483 S5-7a: core ABI 1-4 JS profile retirement. Core ABI 5 (dist, 322
 // exports / caps 0x7ffffffe) is the only accepted profile across
 // core-loader, capability-router, core-bootstrap, handoff-segments and the
 // air-core-gate tool; the retired ABI 1-4 profile values fail closed with
@@ -54,11 +54,11 @@ import {
 } from '../../src/air-kernel-core/handoff-segments.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const DIST_V5 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const DIST_V5 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 const DIST_V4 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm');
 const DIST_V3 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm');
 const DIST_V2 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
-const DIST_V1 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+const DIST_V1 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v1', 'audit_core.wasm');
 
 const V5_BYTES = fs.readFileSync(DIST_V5);
 
@@ -74,7 +74,7 @@ test('M483 core-loader: ABI 5 is the default and only profile (CORE_ABI_PROFILES
   assert.deepEqual(Object.keys(CORE_ABI_PROFILES), ['5']);
   assert.equal(CORE_ABI_VERSION, 5);
   assert.equal(CORE_ABI_VERSION_V5, 5);
-  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
+  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist/audit_core.wasm');
   assert.equal(CORE_WASM_RELATIVE_PATH_V5, CORE_WASM_RELATIVE_PATH);
   assert.equal(CORE_ABI_PROFILES[5].functionExportCount, 321);
   assert.equal(CORE_ABI_PROFILES[5].abiVersion, 5);
@@ -141,7 +141,7 @@ test('M483 core-loader: options.abi 1..4 fail closed with typed CORE_LOADER_INVA
   assertLoaderInvalidOptions(() => loadCoreWasm({ wasmBytes: V5_BYTES, abi: '5' }), 'abi "5"');
 });
 
-test('M483 core-loader: committed dist-v5 passes resolution (322 exports / caps 0x7ffffffe)', () => {
+test('M483 core-loader: committed dist passes resolution (322 exports / caps 0x7ffffffe)', () => {
   const loaded = loadCoreWasm({ wasmBytes: V5_BYTES });
   assert.equal(loaded.exports.air_core_abi_version(), 5);
   assert.equal(loaded.exports.air_core_capabilities(), 0x7ffffffe);
@@ -218,7 +218,7 @@ test('M483 capability-router: CORE_CAPABILITY_PROFILES only ABI 5; abi != 5 fail
   );
 });
 
-test('M483 core-bootstrap: profiles 1..4 retired, default/only 5; dist-v5 bootstraps', () => {
+test('M483 core-bootstrap: profiles 1..4 retired, default/only 5; dist bootstraps', () => {
   assert.deepEqual(Object.keys(CORE_BOOTSTRAP_ABI_PROFILES), ['5']);
   assert.equal(CORE_BOOTSTRAP_ABI_PROFILES[5].abiVersion, 5);
   assert.equal(CORE_NAMESPACE_ABI_VERSION_V5.layout, 2);
@@ -255,7 +255,7 @@ test('M483 core-bootstrap: profiles 1..4 retired, default/only 5; dist-v5 bootst
   }
 });
 
-test('M483 handoff-segments: supported ABI versions = [5]; ABI 5 known mask 0x7ffffffe; dist-v5 binds', () => {
+test('M483 handoff-segments: supported ABI versions = [5]; ABI 5 known mask 0x7ffffffe; dist binds', () => {
   assert.deepEqual([...CORE_HANDOFF_SUPPORTED_ABI_VERSIONS], [5]);
   assert.equal(CORE_HANDOFF_KNOWN_CAPABILITIES, 0x7ffffffe);
   assert.equal(CORE_HANDOFF_KNOWN_CAPABILITIES_V5, 0x7ffffffe);

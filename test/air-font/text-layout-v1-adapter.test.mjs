@@ -1,6 +1,6 @@
 // M401 TEXT-1: feature-detect adapter for the layout kernel `text-layout-v1`
 // slice (5 additive air_layout_text_* exports, linked into the unified core
-// dist-v5). The JS oracle path is pinned against the committed parity corpus
+// dist). The JS oracle path is pinned against the committed parity corpus
 // everywhere; the kernel path runs against the committed unified core (or
 // AUDIT_LAYOUT_TEXT_V1_WASM when overridden).
 import test from 'node:test';
@@ -38,7 +38,7 @@ const DEFAULT_DIST_WASM = path.join(
   AUDIT_DIR,
   'crates',
   'audit-core',
-  'dist-v5',
+  'dist',
   'audit_core.wasm',
 );
 const FEATURE_WASM = process.env.AUDIT_LAYOUT_TEXT_V1_WASM || DEFAULT_DIST_WASM;

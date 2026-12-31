@@ -5,7 +5,7 @@
 // `cargo build --release --offline --locked --target wasm32-unknown-unknown
 // --features text-layout-v1`); M131 retired the standalone layout dist, so when
 // no feature-built artifact is present the parity matrix runs against the
-// committed unified core (`crates/audit-core/dist-v5/audit_core.wasm`), which
+// committed unified core (`crates/audit-core/dist/audit_core.wasm`), which
 // links the 5 additive `air_layout_text_*` exports.
 // Every corpus case (grapheme clusters, break opportunities, kinsoku intervals,
 // letter-spacing / word-spacing / tabular-nums advances + metrics) is compared
@@ -23,7 +23,7 @@ import {
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const OUT_WASM = path.join(AUDIT_DIR, 'out', 'text-layout-v1', 'audit_layout_kernel.wasm');
-const UNIFIED_CORE_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const UNIFIED_CORE_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 const TEXT_LAYOUT_EXPORTS = Object.freeze([
   'air_layout_text_abi_version',

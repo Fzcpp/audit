@@ -39,9 +39,9 @@ import {
 import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from '../../src/platform/wx/wx-entry.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const FONT_SHAPER_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
-const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
-const CORE_BR_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm.br');
+const FONT_SHAPER_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+const CORE_BR_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm.br');
 const ARIAL_FONT_BYTES = 1045956;
 const MAIN_PACKAGE_WARNING_BYTES = Math.floor(3.8 * 1024 * 1024);
 
@@ -136,9 +136,9 @@ test('M478 minimal probe font: pure-JS deterministic 400 B sfnt byte-identical t
   assert.throws(() => buildProbeFont('huge'), /unknown probe font variant/);
 });
 
-test('M478 minimal probe font is accepted by FontShaper openFont/getAdvance (unified dist-v5 core)', async () => {
+test('M478 minimal probe font is accepted by FontShaper openFont/getAdvance (unified dist core)', async () => {
   const wasmBytes = fs.readFileSync(FONT_SHAPER_WASM_PATH);
-  assert.ok(wasmBytes.byteLength > 1000, 'committed unified dist-v5 core must exist');
+  assert.ok(wasmBytes.byteLength > 1000, 'committed unified dist core must exist');
   const shaper = await createFontShaperAsync({ wasmBytes: new Uint8Array(wasmBytes) });
   const meta = shaper.openFont(buildProbeFont('minimal'), { fontSizePx: 16 });
   assert.equal(meta.unitsPerEm, 1000);

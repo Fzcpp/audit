@@ -34,7 +34,7 @@ import {
 const BASE = 'https://games.test/box/';
 
 const CORE_V5_BYTES = new Uint8Array(
-  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 const CORE_V5_EXPORTS = new WebAssembly.Instance(
   new WebAssembly.Module(CORE_V5_BYTES),

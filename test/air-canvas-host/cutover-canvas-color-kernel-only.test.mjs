@@ -1,10 +1,10 @@
 /**
  * M560: canvas host color parsing is kernel-only through the bound value-core
- * adapter (`resolveValueCoreAdapter().parseColor`) on the committed dist-v5
- * unified core (`crates/audit-core/dist-v5/audit_core.wasm`).
+ * adapter (`resolveValueCoreAdapter().parseColor`) on the committed dist
+ * unified core (`crates/audit-core/dist/audit_core.wasm`).
  *
  * Covers:
- *  1. Real dist-v5 kernel spy (`air_style_value_parse_color` wrapped BEFORE
+ *  1. Real dist kernel spy (`air_style_value_parse_color` wrapped BEFORE
  *     `createValueCoreAdapter`, bound via `setValueCoreAdapterProvider`):
  *     `parseShadowColorAlpha` AND draw calls alone (`fillRect`/`strokeRect`/
  *     `fillText`, with no manual helper calls inside draw assertions) reach
@@ -55,7 +55,7 @@ import {
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
 
-const DIST_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const DIST_V5_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const distV5Bytes = new Uint8Array(readFileSync(fileURLToPath(DIST_V5_URL)));
 const distV5Module = new WebAssembly.Module(distV5Bytes);
 const realExports = new WebAssembly.Instance(distV5Module, {}).exports;
@@ -190,7 +190,7 @@ test('M560 canvas-backend module named exports are unchanged and src importers i
   assert.ok(bootNs && typeof bootNs === 'object');
 });
 
-test('M560 parseShadowColorAlpha routes every color form (incl. #f00 short hex) through dist-v5 kernel with parity', () => {
+test('M560 parseShadowColorAlpha routes every color form (incl. #f00 short hex) through dist kernel with parity', () => {
   const previous = getValueCoreAdapterProvider();
   const { spy, adapter } = createSpyBinding();
   try {
@@ -599,13 +599,13 @@ test('M560 throwing kernel parse_color export propagates typed ValueCoreAdapterE
   const previous = getValueCoreAdapterProvider();
   const throwingExports = wrapExports({
     air_style_value_parse_color: () => {
-      throw new Error('injected dist-v5 parse_color crash');
+      throw new Error('injected dist parse_color crash');
     },
   });
   const isKernelFailure = (err) => err instanceof ValueCoreAdapterError
     && err.code === VALUE_CORE_ADAPTER_ERROR.KERNEL_FAILURE
     && err.cause instanceof Error
-    && err.cause.message === 'injected dist-v5 parse_color crash';
+    && err.cause.message === 'injected dist parse_color crash';
   try {
     const adapter = createValueCoreAdapter({ exports: throwingExports, memory: realMemory });
     setValueCoreAdapterProvider(adapter);

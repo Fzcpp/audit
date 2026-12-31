@@ -3,7 +3,7 @@
 // memory aliases) at the top level or inside layoutOptions, forwards them to
 // createLayoutEngine, skips the standalone auto-loader, and fails closed on
 // conflicting/invalid bindings. Kernel-only ABI 5: the injected binding is the
-// committed dist-v5 unified core (`crates/audit-core/dist-v5/audit_core.wasm`,
+// committed dist unified core (`crates/audit-core/dist/audit_core.wasm`,
 // capabilities 0x7ffffffe), render-plan and style kernel modes are the only
 // supported modes, and the retired standalone layout auto-load path fails
 // closed. wx-air-boot instance wiring stays compatible.
@@ -38,7 +38,7 @@ const EMPTY_RULES = bakeCssTextsToPrecompiledTable([]).bytes;
 const LAYOUT_WASM = readLayoutWasm();
 const BOX_HTML = '<div id="box" style="width:120px;height:40px;background:#ff0000"></div>';
 const CORE_V5_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 const CORE_V5_CAPS = 0x7ffffffe;
 
@@ -426,7 +426,7 @@ test('M132 real createWxAirBoot forwards the injected unified core through the a
   }
 });
 
-test('M132 kernel-only default path: dist-v5 unified core renders without fetches and absent sources fail closed typed', async () => {
+test('M132 kernel-only default path: dist unified core renders without fetches and absent sources fail closed typed', async () => {
   {
     const { handle, platform } = createAssembly({ unifiedCore: freshLayoutBinding() });
     try {

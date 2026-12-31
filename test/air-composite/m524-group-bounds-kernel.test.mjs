@@ -1,7 +1,7 @@
 // M524: render kernel abi-v13 group paint bounds / outset wiring in
 // `src/air-composite/group-layer.mjs`.
 //
-// Loads the unified core wasm (`crates/audit-core/dist-v5/audit_core.wasm`,
+// Loads the unified core wasm (`crates/audit-core/dist/audit_core.wasm`,
 // resolved via `CORE_WASM_RELATIVE_PATH`), whose render namespace links the
 // abi-v13 group-bounds slice (the standalone render-plan-kernel dist
 // directories are retired, ADR-033), and verifies:
@@ -168,8 +168,8 @@ function mulberry32(seed) {
 // 1. Unified core wasm: group-bounds export surface; retired standalone dists gone
 // ---------------------------------------------------------------------------
 
-test('m524: unified core dist-v5 exposes the abi-v13 group-bounds surface (0 imports, 7 group exports, strides 8/5, abi 1, max dim 16384)', () => {
-  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
+test('m524: unified core dist exposes the abi-v13 group-bounds surface (0 imports, 7 group exports, strides 8/5, abi 1, max dim 16384)', () => {
+  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist/audit_core.wasm');
   const imports = WebAssembly.Module.imports(wasmModule);
   const exports = WebAssembly.Module.exports(wasmModule);
   const fnNames = exports.filter((e) => e.kind === 'function').map((e) => e.name);

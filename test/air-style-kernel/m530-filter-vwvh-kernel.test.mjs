@@ -1,6 +1,6 @@
 // M530: literal `vw` / `vh` filter lengths in the Rust values kernel.
 //
-// Instantiates the committed unified core wasm (`crates/audit-core/dist-v5/audit_core.wasm`)
+// Instantiates the committed unified core wasm (`crates/audit-core/dist/audit_core.wasm`)
 // through `node:fs` and drives `value-core-adapter` `parseFilterList` over
 // >= 40 cases: vw, vh, negative and decimal lengths, mixed filter chains,
 // drop-shadow offsets, viewports 800x600 / 375x812 / 0x0, missing / unusable
@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const wasmBytes = new Uint8Array(readFileSync(WASM_PATH));
 const wasmModule = new WebAssembly.Module(wasmBytes);

@@ -2,7 +2,7 @@
  * M252 `content-info` feature: CSS `content` / counter-stack resolution on the
  * Rust style kernel (`SCT1` content-table wire format and the
  * `air_style_content_*` export surface of the unified core
- * `crates/audit-core/dist-v5/audit_core.wasm`, ABI 5).
+ * `crates/audit-core/dist/audit_core.wasm`, ABI 5).
  *
  * Expected rows are CSS-spec literals (`content` grammar, counter scope and
  * `::before`/`::after` origin semantics), not a JS resolver oracle.
@@ -29,7 +29,7 @@ import {
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 
 const CORE_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 
 const CORE_BYTES = new Uint8Array(readFileSync(CORE_WASM_PATH));
@@ -201,10 +201,10 @@ function assertContentParity(rules, root, expected) {
   return { run, decoded, expected };
 }
 
-test('M252 content-info surface: unified core dist-v5 links air_style_content_* with style ABI 1 and 0 imports', () => {
-  assert.ok(CORE_BYTES.length > 0, 'dist-v5 must exist');
+test('M252 content-info surface: unified core dist links air_style_content_* with style ABI 1 and 0 imports', () => {
+  assert.ok(CORE_BYTES.length > 0, 'dist must exist');
   assert.deepEqual(Array.from(CORE_BYTES.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
-  assert.ok(CORE_BYTES.length < 4 * 1024 * 1024, 'dist-v5 size budget');
+  assert.ok(CORE_BYTES.length < 4 * 1024 * 1024, 'dist size budget');
   assert.deepEqual(WebAssembly.Module.imports(CORE_MODULE), []);
 
   const namesOf = (module) => WebAssembly.Module.exports(module).map((e) => e.name);
@@ -220,7 +220,7 @@ test('M252 content-info surface: unified core dist-v5 links air_style_content_* 
     'air_style_publish_segments',
     'air_style_segment_id',
   ]) {
-    assert.ok(coreNames.includes(name), `dist-v5 must export ${name}`);
+    assert.ok(coreNames.includes(name), `dist must export ${name}`);
   }
   const ex = new WebAssembly.Instance(CORE_MODULE, {}).exports;
   assert.equal(ex.air_core_abi_version(), 5);

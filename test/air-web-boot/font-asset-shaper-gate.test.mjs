@@ -75,7 +75,7 @@ function makeRealBoot(extraOptions = {}, extraInput = {}) {
       // FontAsset/shaper gate is exercised in isolation (no core capability).
       layoutWasmBytes: LAYOUT_WASM,
       // Kernel-only style resolution needs a unified core; inject the ABI v5
-      // dist-v5 core for FontAsset-backed boots (the no-metrics/empty-slot
+      // dist core for FontAsset-backed boots (the no-metrics/empty-slot
       // gate tests below stay core-less so they still reach SHAPER_REQUIRED).
       ...(hasFontMetricsOption(extraOptions) ? { coreWasm: readCoreWasm() } : {}),
       ...extraOptions,

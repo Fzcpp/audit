@@ -2,7 +2,7 @@
  * M547 cssText serialization through the inline kernel serializer when supported.
  *
  * Self-contained Node suite (no cargo): instantiates the committed unified core
- * `crates/audit-core/dist-v5/audit_core.wasm` (full inline-parse-ext surface),
+ * `crates/audit-core/dist/audit_core.wasm` (full inline-parse-ext surface),
  * plus a binding derived from it without the `air_style_inline_serialize_*`
  * exports for the missing-ext fail-closed path.
  */
@@ -35,7 +35,7 @@ function instantiateExports(relativePath) {
   return new WebAssembly.Instance(mod, {}).exports;
 }
 
-const extExports = instantiateExports('../../crates/audit-core/dist-v5/audit_core.wasm');
+const extExports = instantiateExports('../../crates/audit-core/dist/audit_core.wasm');
 const plainExports = { ...extExports };
 delete plainExports.air_style_inline_serialize_entries;
 delete plainExports.air_style_inline_serialize_result_ptr;

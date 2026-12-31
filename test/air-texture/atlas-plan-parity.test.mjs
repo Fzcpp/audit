@@ -8,7 +8,7 @@
 //     single-page `alloc` sequence with arbitrary `gap`.
 //
 // The Rust planner is the additive `atlas-plan` slice of the unified core
-// (`crates/audit-core/dist-v5/audit_core.wasm`; the standalone font-shaper
+// (`crates/audit-core/dist/audit_core.wasm`; the standalone font-shaper
 // dist-atlas-plan artifact is retired).
 
 import test from 'node:test';
@@ -20,7 +20,7 @@ import { createAtlasPlanKernel } from '../../src/air-texture/atlas-plan-kernel.m
 import { createGlyphPageSurface } from '../../src/air-texture/atlas-dirty.mjs';
 import { createGlyphAtlas } from '../../src/air-font/glyph-atlas.mjs';
 
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const CORE_BYTES = new Uint8Array(readFileSync(CORE_WASM_URL));
 const KERNEL = createAtlasPlanKernel(new WebAssembly.Instance(new WebAssembly.Module(CORE_BYTES), {}));
 

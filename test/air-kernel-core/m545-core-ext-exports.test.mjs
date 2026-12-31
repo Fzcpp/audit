@@ -1,7 +1,7 @@
-// M545/M142: dist-v5 links values-parse-ext (9 + 24 VALABI = 33 exports) and inline-parse-ext
+// M545/M142: dist links values-parse-ext (9 + 24 VALABI = 33 exports) and inline-parse-ext
 // (3 exports) under existing caps 0x7ffffffe, and drops the clip test probe
 // air_style_clip_parse_box_kind (moved to default-off clip-parse-box-probe).
-// Pure Node, self-contained: reads committed dist-v5/audit_core.wasm.
+// Pure Node, self-contained: reads committed dist/audit_core.wasm.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -21,7 +21,7 @@ const coreGate = await import('../../tools/air-core-gate/core-gate.mjs');
 const wxLoader = await import('../../src/platform/wx/wx-wasm-loader.mjs');
 const packageGate = await import('../../tools/wx-package-gate/package-gate.mjs');
 
-const WASM_BYTES = readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const WASM_BYTES = readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 
 const EXT_VALUE_EXPORTS = Object.freeze([
   'air_style_value_parse_shadow_list',
@@ -35,7 +35,7 @@ const EXT_VALUE_EXPORTS = Object.freeze([
   'air_style_value_parse_transition_shorthand',
 ]);
 
-// M142 VALABI: the 24 additive value-kernel exports linked into dist-v5.
+// M142 VALABI: the 24 additive value-kernel exports linked into dist.
 const VALABI_VALUE_EXPORTS = Object.freeze([
   'air_style_value_evaluate_calc',
   'air_style_value_resolve_length',
@@ -71,7 +71,7 @@ const EXT_INLINE_EXPORTS = Object.freeze([
 
 function instantiate() {
   const module = new WebAssembly.Module(WASM_BYTES);
-  assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist-v5 must have zero imports');
+  assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist must have zero imports');
   const instance = new WebAssembly.Instance(module, {});
   return instance.exports;
 }
@@ -107,7 +107,7 @@ function readResultText(ex) {
   return new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ptr, len));
 }
 
-test('dist-v5 export surface matches pins: 322 total / 321 fns / 101 style, probe absent, 33 value ext present', () => {
+test('dist export surface matches pins: 322 total / 321 fns / 101 style, probe absent, 33 value ext present', () => {
   const ex = instantiate();
   const moduleExports = WebAssembly.Module.exports(new WebAssembly.Module(WASM_BYTES));
   const allNames = moduleExports.map((entry) => entry.name);
@@ -123,7 +123,7 @@ test('dist-v5 export surface matches pins: 322 total / 321 fns / 101 style, prob
 
   assert.equal(ex.air_core_abi_version(), 5);
   assert.equal(ex.air_core_capabilities() >>> 0, 0x7ffffffe);
-  assert.equal(ex.air_style_clip_parse_box_kind, undefined, 'clip probe must not be compiled into dist-v5');
+  assert.equal(ex.air_style_clip_parse_box_kind, undefined, 'clip probe must not be compiled into dist');
 
   assertSameSet(CORE_FUNCTION_EXPORTS_V5, fnNames, 'CORE_FUNCTION_EXPORTS_V5');
   assertSameSet(CORE_REQUIRED_EXPORTS_V5, [...fnNames, 'memory'], 'CORE_REQUIRED_EXPORTS_V5');
@@ -139,7 +139,7 @@ test('dist-v5 export surface matches pins: 322 total / 321 fns / 101 style, prob
   assert.equal(wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS.length, 119);
   assert.equal(new Set(wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS).size, 119);
   for (const name of wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS) {
-    assert.ok(fnNames.includes(name), `dist-v5 must export additive v5 symbol ${name}`);
+    assert.ok(fnNames.includes(name), `dist must export additive v5 symbol ${name}`);
   }
   for (const name of [...EXT_VALUE_EXPORTS, ...VALABI_VALUE_EXPORTS, ...EXT_INLINE_EXPORTS]) {
     assert.ok(wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS.includes(name), `additive list must include ext export ${name}`);
@@ -310,7 +310,7 @@ test('nine air_style_value_parse_* ext exports parse valid and reject invalid in
   }
 });
 
-test('inline ext serialize round-trip and pre-existing color/filter/clip map still work on dist-v5', () => {
+test('inline ext serialize round-trip and pre-existing color/filter/clip map still work on dist', () => {
   const ex = instantiate();
   const seed = 'color: red; margin-top: 4px; opacity: 0.5;';
   const staged = stageUtf8(ex, seed);
@@ -326,7 +326,7 @@ test('inline ext serialize round-trip and pre-existing color/filter/clip map sti
   assert.equal(css, 'color: red; margin-top: 4px; opacity: 0.5');
 });
 
-test('149-color table, filter vw/vh and clip refbox map still work on dist-v5', () => {
+test('149-color table, filter vw/vh and clip refbox map still work on dist', () => {
   const ex = instantiate();
   const adapter = createValueCoreAdapter({ exports: ex, memory: ex.memory });
 
@@ -372,10 +372,10 @@ test('149-color table, filter vw/vh and clip refbox map still work on dist-v5', 
 });
 
 // M591: SCX1 (48-word computed extras) and SCR1 (raw custom properties)
-// carriers linked into dist-v5 behind `computed-extras`, plus the layout
+// carriers linked into dist behind `computed-extras`, plus the layout
 // native math override setter behind `math-expr-v1`. Exercises the raw C ABI
-// on a real style session over the committed dist-v5 wasm.
-test('M591 carriers on dist-v5: SCX1/SCR1 headers, stride exports and math clear call', () => {
+// on a real style session over the committed dist wasm.
+test('M591 carriers on dist: SCX1/SCR1 headers, stride exports and math clear call', () => {
   const ex = instantiate();
   assert.equal(ex.air_style_extras_stride_u32(), 48);
   assert.equal(ex.air_style_custom_props_stride_u32(), 5);

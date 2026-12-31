@@ -1,7 +1,7 @@
 /**
  * KT21 (M74): kernel-only verification for SVG viewBox → viewport transform
  * matrices, CSS transform matrices, colors and easing against the committed
- * unified core `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5, 322 exports
+ * unified core `crates/audit-core/dist/audit_core.wasm` (ABI 5, 322 exports
  * incl. memory; 321 functions, 0 imports).
  *
  * Every expected value below is derived from spec semantics (SVG 1.1 §7.8 /
@@ -75,7 +75,7 @@ import {
   VALUE_CORE_STRIDE,
 } from '../../src/air-style/value-core-adapter.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const WASM_BYTES = new Uint8Array(readFileSync(fileURLToPath(WASM_URL)));
 const CORE = loadCoreWasm({ wasmBytes: WASM_BYTES.slice(), abi: 5 });
 const EX = CORE.exports;
@@ -1581,10 +1581,10 @@ test('KT21 T2d: SVGQ request negative matrix and query adapter fail-closed surfa
   assert.deepEqual(override.parseViewBox('0 0 5 5'), { minX: 0, minY: 0, width: 5, height: 5 }, 'memoryOverride binding');
 });
 
-test('KT21 T2e: hygiene — committed dist-v5 surface, non-writable exports, determinism, LF and no retired imports', () => {
+test('KT21 T2e: hygiene — committed dist surface, non-writable exports, determinism, LF and no retired imports', () => {
   // Export surface: 321 functions + memory = 322, 0 imports.
   const module = new WebAssembly.Module(WASM_BYTES);
-  assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist-v5 has 0 imports');
+  assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist has 0 imports');
   const names = WebAssembly.Module.exports(module).map((entry) => entry.name);
   assert.equal(names.length, 322, '322 total exports');
   assert.equal(
@@ -1604,10 +1604,10 @@ test('KT21 T2e: hygiene — committed dist-v5 surface, non-writable exports, det
     'air_style_value_parse_transition_shorthand',
     'air_anim_abi_version',
   ]) {
-    assert.ok(names.includes(required), `dist-v5 exports ${required}`);
+    assert.ok(names.includes(required), `dist exports ${required}`);
   }
   assert.equal(EX.air_core_abi_version(), 5, 'core ABI 5');
-  assert.equal(EX.air_core_capabilities(), 0x7ffffffe, 'dist-v5 capability mask');
+  assert.equal(EX.air_core_capabilities(), 0x7ffffffe, 'dist capability mask');
   assert.equal(EX.air_svg_abi_version(), 1, 'SVG serializer ABI 1');
   assert.equal(EX.air_svg_query_abi_version(), 1, 'SVG query ABI 1');
   assert.equal(EX.air_style_value_abi_version(), 1, 'style value ABI 1');

@@ -14,7 +14,7 @@
 //      normalized symbolic clipPath (non-enumerable refBox).
 //   3. src/air-runtime/render-plan-core.mjs stages the per-node
 //      `air_render_set_clip_refbox` table (stride 16 u32) on cores exporting
-//      the abi-v8 surface (committed dist-v5) so the kernel resolves clip
+//      the abi-v8 surface (committed dist) so the kernel resolves clip
 //      shapes against the element's laid-out border box and CSS reference box
 //      instead of the emitter's placeholder refBox. A 100x60 content box with
 //      padding:10px and border:5px (border box 130x90 at 0,0) resolves
@@ -43,7 +43,7 @@ import {
 import { normalizeStyleRecordV2Only } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { validateBoxExtrasRecord } from '../../src/air-contracts/side-records.mjs';
 
-const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)));
+const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)));
 
 const VP = Object.freeze({ width: 400, height: 300, dpr: 1 });
 const CLIP_PATH_FLAG = 128;
@@ -361,13 +361,13 @@ test('M502 v2 emit/normalize: geometry-box keyword is consumed by the kernel ref
 });
 
 // ---------------------------------------------------------------------------
-// 3. render-plan-core kernel staging on real dist-v5
+// 3. render-plan-core kernel staging on real dist
 // ---------------------------------------------------------------------------
 
-test('M502 dist-v5 kernel: padding-box / border-box / content-box refbox rows resolve the clip rect (both orders)', () => {
+test('M502 dist kernel: padding-box / border-box / content-box refbox rows resolve the clip rect (both orders)', () => {
   const adapter = createRenderPlanCoreAdapter(V5_CORE);
   try {
-    assert.equal(adapter.clipRefboxAvailable, true, 'dist-v5 exposes air_render_set_clip_refbox');
+    assert.equal(adapter.clipRefboxAvailable, true, 'dist exposes air_render_set_clip_refbox');
 
     const cases = [
       ['padding-box inset(0)', { x: 5, y: 5, w: 120, h: 80 }],
@@ -409,7 +409,7 @@ test('M502 dist-v5 kernel: padding-box / border-box / content-box refbox rows re
   }
 });
 
-test('M502 dist-v5 kernel: plain inset(2px) still resolves against the border box, 0 JS-planner fallback', () => {
+test('M502 dist kernel: plain inset(2px) still resolves against the border box, 0 JS-planner fallback', () => {
   const adapter = createRenderPlanCoreAdapter(V5_CORE);
   try {
     const fixture = buildClipFixture('inset(2px)');

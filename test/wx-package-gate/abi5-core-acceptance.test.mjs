@@ -1,5 +1,5 @@
 // M418/M442/M485/M518: wx package gate accepts the committed core ABI v5
-// artifact (dist-v5: 322 exports = 319 namespace functions + 2 core ABI +
+// artifact (dist: 322 exports = 319 namespace functions + 2 core ABI +
 // memory, 0 linker globals, caps known+required 0x7ffffffe) through the
 // probe-selected ABI 5-only final-form profile.
 import test from 'node:test';
@@ -22,7 +22,7 @@ import {
 import { buildWasm, customSection, signedConstReturnBody } from '../air-core-gate/fixtures.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const DIST_V5 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const DIST_V5 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 function syntheticCoreBytes(abiVersion, capabilities = 0x7ffffffe) {
   const profile = AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5];
@@ -63,13 +63,13 @@ test('M418/M442/M485/M518/M531/M545 package-gate final-form profile is ABI 5 onl
   assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 322);
 });
 
-test('M418/M442/M485/M518 package-gate accepts the committed dist-v5 core, rejects ABI 4 and ABI 3 cores (synthetic)', () => {
+test('M418/M442/M485/M518 package-gate accepts the committed dist core, rejects ABI 4 and ABI 3 cores (synthetic)', () => {
   const expectation = resolveWasmFinalFormExpectation('core');
   const distEntries = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(DIST_V5)));
-  assert.equal(distEntries.length, 322, 'committed dist-v5 exports 322 names');
-  assert.equal(distEntries.filter((e) => e.kind === 'function').length, 321, 'committed dist-v5 exports 321 functions');
-  assert.equal(distEntries.filter((e) => e.kind === 'memory').length, 1, 'committed dist-v5 exports exactly one memory');
-  assert.equal(distEntries.filter((e) => e.kind === 'global').length, 0, 'committed dist-v5 exports 0 linker globals');
+  assert.equal(distEntries.length, 322, 'committed dist exports 322 names');
+  assert.equal(distEntries.filter((e) => e.kind === 'function').length, 321, 'committed dist exports 321 functions');
+  assert.equal(distEntries.filter((e) => e.kind === 'memory').length, 1, 'committed dist exports exactly one memory');
+  assert.equal(distEntries.filter((e) => e.kind === 'global').length, 0, 'committed dist exports 0 linker globals');
   const v5 = validateWasmModuleFinalForm(fs.readFileSync(DIST_V5), expectation);
   assert.equal(v5.pass, true, v5.message);
   assert.equal(v5.exportCount, 322);
@@ -80,7 +80,7 @@ test('M418/M442/M485/M518 package-gate accepts the committed dist-v5 core, rejec
   assert.equal(v3.pass, false);
   assert.equal(v3.code, 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH');
 
-  // The br twin of dist-v5 passes through the same final-form surface.
+  // The br twin of dist passes through the same final-form surface.
   const expectationBr = resolveWasmFinalFormExpectation('core-br');
   const v5Br = validateWasmModuleFinalForm(fs.readFileSync(DIST_V5), expectationBr);
   assert.equal(v5Br.pass, true, v5Br.message);

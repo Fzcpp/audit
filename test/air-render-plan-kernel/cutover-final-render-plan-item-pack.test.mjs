@@ -1,5 +1,5 @@
 // KT26: kernel-only verification of render-plan core `buildPlan` item packing
-// and ordering against the committed `crates/audit-core/dist-v5/audit_core.wasm`.
+// and ordering against the committed `crates/audit-core/dist/audit_core.wasm`.
 //
 // Exercises `createRenderPlanCoreAdapter` from `src/air-runtime/render-plan-core.mjs`
 // (the production Rust kernel/facade/adapter path) plus direct `air_render_*`
@@ -36,7 +36,7 @@ import {
 import { createStyleKernelResolver } from '../../src/air-style/kernel-resolver.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 
-const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)));
+const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)));
 const V5_MODULE = new WebAssembly.Module(V5_WASM);
 const VP = Object.freeze({ width: 200, height: 120, dpr: 1 });
 const EPS = 1e-4;
@@ -172,12 +172,12 @@ function expectCoreError(fn, code, check) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Committed dist-v5 surface + adapter binding probes
+// 1. Committed dist surface + adapter binding probes
 // ---------------------------------------------------------------------------
 
-test('KT26 T1: dist-v5 committed core binds as ABI 5 render-plan core with exact export surface', () => {
+test('KT26 T1: dist committed core binds as ABI 5 render-plan core with exact export surface', () => {
   const { core, exportsObj, instance } = instantiateCore();
-  assert.deepEqual(WebAssembly.Module.imports(V5_MODULE), [], 'dist-v5 has zero imports');
+  assert.deepEqual(WebAssembly.Module.imports(V5_MODULE), [], 'dist has zero imports');
   const entries = WebAssembly.Module.exports(V5_MODULE);
   const fns = entries.filter((e) => e.kind === 'function').map((e) => e.name);
   assert.equal(entries.length, 322, '322 module exports = 321 functions + memory');
@@ -214,7 +214,7 @@ test('KT26 T1: dist-v5 committed core binds as ABI 5 render-plan core with exact
       's2fAvailable', 's2iAvailable', 'clipRefboxAvailable', 'styleRefboxMapAvailable',
       'filterMatrixAvailable', 'bgGeometryAvailable', 'filterStepMatrixAvailable', 'bgConicAvailable',
     ]) {
-      assert.equal(info[flag], true, `${flag} detected on dist-v5`);
+      assert.equal(info[flag], true, `${flag} detected on dist`);
       assert.equal(Object.prototype.propertyIsEnumerable.call(info, flag), false, `${flag} non-enumerable`);
     }
     assert.equal(adapter.hasCapability(0x8), true, 'RENDER bit');

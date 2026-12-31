@@ -1,6 +1,6 @@
 // M1456 (bggeomcanon): background-geometry size/position/conic-center
 // convergence onto the canonical Rust value kernel parsers
-// (value-core-adapter over crates/audit-core/dist-v5/audit_core.wasm).
+// (value-core-adapter over crates/audit-core/dist/audit_core.wasm).
 //
 // - CSS Backgrounds 3 spec golden fixtures with explicit expected x/y/size
 //   numbers: `right 10px bottom 20px`, calc() positions, cover/contain on
@@ -46,7 +46,7 @@ import {
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)))),
   {},
 ).exports;
 const adapter = createValueCoreAdapter({

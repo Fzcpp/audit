@@ -2,13 +2,13 @@
  * M244/M606 unified-core M236 style gridTracks + env() safe-area acceptance test
  * (pure Node, read-only on committed artifacts).
  *
- * The committed unified core (`crates/audit-core/dist-v5/audit_core.wasm`,
+ * The committed unified core (`crates/audit-core/dist/audit_core.wasm`,
  * ABI 5) links the M236 style kernel (gridTracks side-table emission and
  * env(safe-area-inset-*) resolution); the standalone M236 style kernel
  * (`crates/audit-style-kernel/dist/audit_style_kernel.wasm`, retired by SDBA)
  * was the parity baseline and is no longer on disk.
  *
- * Pins through the committed dist-v5 core:
+ * Pins through the committed dist core:
  *   - the linked style namespace emits non-empty gridTracks side-table rows
  *     (UST1 gridTracks field mask 0x1f with autoColumns + autoRows) and the
  *     whole 128-word record array, per-node errors and side-table bytes;
@@ -31,8 +31,8 @@ import { doc, el } from '../air-style/helpers.mjs';
 import { encodeTree, elementNodeIndices } from '../air-style-kernel/tree-encode.mjs';
 import { decodeSideTables } from '../air-style-kernel/wasm.mjs';
 
-const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
-const STYLE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
+const STYLE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 
 const VIEWPORT = { width: 1000, height: 800 };
 const INSETS = Object.freeze({ top: 47, right: 5, bottom: 34, left: 2 });
@@ -129,7 +129,7 @@ function f32Bits(value) {
   return new Uint32Array(new Float32Array([value]).buffer)[0];
 }
 
-test('M244/M606 dist-v5 core (ABI 5) style namespace emits M236 gridTracks + env() parity with the standalone style kernel', async () => {
+test('M244/M606 dist core (ABI 5) style namespace emits M236 gridTracks + env() parity with the standalone style kernel', async () => {
   const coreBytes = readBytes(CORE_V5_WASM_URL);
   const { instance: coreInstance } = await WebAssembly.instantiate(coreBytes, {});
   const coreExports = coreInstance.exports;
@@ -149,7 +149,7 @@ test('M244/M606 dist-v5 core (ABI 5) style namespace emits M236 gridTracks + env
     'air_style_side_bytes_ptr',
     'air_style_side_bytes_len',
   ]) {
-    assert.equal(typeof coreExports[name], 'function', `dist-v5 core must export ${name}`);
+    assert.equal(typeof coreExports[name], 'function', `dist core must export ${name}`);
   }
   assert.equal(coreExports.air_style_abi_version(), 1, 'style namespace ABI version');
 

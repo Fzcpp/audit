@@ -1,6 +1,6 @@
 // M536: module-level atlas-plan kernel default provider wiring.
 //
-// The committed unified core (`crates/audit-core/dist-v5/audit_core.wasm`)
+// The committed unified core (`crates/audit-core/dist/audit_core.wasm`)
 // carries the additive `fs_atlas_plan` / `fs_atlas_plan_output_ptr` /
 // `fs_atlas_plan_output_len` exports. This suite pins:
 //   1. `setAtlasPlanKernelProvider` binds a core binding for standalone
@@ -34,7 +34,7 @@ import {
 } from '../../src/air-font/glyph-atlas.mjs';
 import { createAssemblyFontEngine } from '../../src/air-assembly/font-engine.mjs';
 
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const FAF1_FIXTURE_URL = new URL(
   '../../crates/audit-layout-kernel/tests/fixtures/text_layout_v1_font.faf1',
   import.meta.url,
@@ -67,7 +67,7 @@ function coreExportsWithoutAtlasPlan() {
   return out;
 }
 
-// Wraps the real dist-v5 exports so every `fs_atlas_plan` call is counted while
+// Wraps the real dist exports so every `fs_atlas_plan` call is counted while
 // the underlying kernel still runs against the shared core memory.
 function spyAtlasPlanExports(exports) {
   const counts = { plan: 0, outputPtr: 0, outputLen: 0 };
@@ -170,7 +170,7 @@ function assertPlanInvariants(plan, sizes, { pageWidth, pageHeight, padding }) {
   }
 }
 
-test('M536 dist-v5 core exports the fs_atlas_plan* surface', () => {
+test('M536 dist core exports the fs_atlas_plan* surface', () => {
   const exports = instantiateCore();
   assert.equal(typeof exports.fs_atlas_plan, 'function');
   assert.equal(typeof exports.fs_atlas_plan_output_ptr, 'function');
@@ -381,7 +381,7 @@ test('M536 fontEngine leaves the provider untouched for a core without fs_atlas_
   }
   assert.equal(getAtlasPlanKernelProvider(), sentinel);
 
-  // dist-v5 core with explicit atlasPlanKernel: null disables kernel binding.
+  // dist core with explicit atlasPlanKernel: null disables kernel binding.
   const core = instantiateCore();
   const { exports: spied, counts } = spyAtlasPlanExports(core);
   spied.memory = core.memory;

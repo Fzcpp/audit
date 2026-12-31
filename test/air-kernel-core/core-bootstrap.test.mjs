@@ -6,7 +6,7 @@
  * shared memory identity), capability-gated binding construction for the eight
  * ABI 5 namespaces (layout/style/render/font/hit/svg/anim/arena), injection
  * payload shapes verified against the committed
- * crates/audit-core/dist-v5/audit_core.wasm and its adapters, M103 session
+ * crates/audit-core/dist/audit_core.wasm and its adapters, M103 session
  * registries, non-allocating rust-owned arena metadata, retired ABI 1-4 profile
  * rejection (resolveBootstrapAbiProfile / bootstrapCore / validateBootstrapCore),
  * and fail-closed missing export / ABI / memory / option errors.
@@ -62,7 +62,7 @@ import { createFontCoreAdapter } from '../../src/air-font/font-core-adapter.mjs'
 import { createFontShaper } from '../../src/air-font/font-shaper.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 
-const DIST_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const DIST_V5_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const ABI5_CAPS = 0x7ffffffe;
 
 const EXPECTED_ABI_ACTUAL = Object.freeze({
@@ -182,7 +182,7 @@ test('retired ABI 1, 2, 3 and 4 profiles fail closed with CoreBootstrapError INV
   }
 });
 
-test('real committed dist-v5 audit-core (abi 5, caps 0x7ffffffe, 322 exports = 321 fn + 1 memory) validates with all bindings and no default switch', () => {
+test('real committed dist audit-core (abi 5, caps 0x7ffffffe, 322 exports = 321 fn + 1 memory) validates with all bindings and no default switch', () => {
   const loaded = loadCoreWasm({ wasmBytes: readFileSync(DIST_V5_URL) });
   const real = loaded.exports;
   assert.equal(real.air_core_abi_version(), 5);
@@ -795,7 +795,7 @@ test('namespace ABI version probes fail closed for every versioned namespace; fo
   assert.equal(bootstrapCore(mockCore({ mask: CORE_CAP.FONT })).namespaces.font.abiVersion, null);
 });
 
-test('real dist-v5 layout namespace: binding.layout drives createRustLayout and M103 sessions', () => {
+test('real dist layout namespace: binding.layout drives createRustLayout and M103 sessions', () => {
   const realCore = loadCoreWasm({ wasmBytes: readFileSync(DIST_V5_URL) });
   const boot = bootstrapCore(realCore);
   const descriptor = boot.namespaces.layout;
@@ -850,7 +850,7 @@ test('render namespace bootstrap: renderPlan/runtime bindings feed createAirRunt
   assert.equal(boot.bindings.runtime.unifiedCore.memory, core.memory);
   assert.equal(boot.bindings.runtime.unifiedCore.capabilities, CORE_CAP.RENDER);
 
-  // Real dist-v5 runtime binding constructs a kernel-mode runtime.
+  // Real dist runtime binding constructs a kernel-mode runtime.
   const realCore = loadCoreWasm({ wasmBytes: readFileSync(DIST_V5_URL) });
   const realBoot = bootstrapCore(realCore);
   const rt = createAirRuntime({
@@ -885,7 +885,7 @@ test('render namespace bootstrap: renderPlan/runtime bindings feed createAirRunt
   }
 });
 
-test('real dist-v5 style/font namespaces: bindings feed style-core and font adapters and expose sessions only where applicable', () => {
+test('real dist style/font namespaces: bindings feed style-core and font adapters and expose sessions only where applicable', () => {
   const realCore = loadCoreWasm({ wasmBytes: readFileSync(DIST_V5_URL) });
   const boot = bootstrapCore(realCore);
   const styleDescriptor = boot.namespaces.style;

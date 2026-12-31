@@ -1,7 +1,7 @@
 /**
  * KT05 (M58): kernel-only verification of StyleRecord v2 128-word emission
  * from the Rust style kernel on the committed unified core wasm
- * `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5, 322 exports = 321
+ * `crates/audit-core/dist/audit_core.wasm` (ABI 5, 322 exports = 321
  * functions + memory, 0 imports, 101 `air_style_*` exports).
  *
  * Every expectation is a literal value derived from CSS / StyleRecord v2
@@ -136,7 +136,7 @@ import {
 } from '../../src/air-style/kernel-tree-encode.mjs';
 
 const CORE_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const CORE_BYTES = new Uint8Array(readFileSync(CORE_WASM_PATH));
 const CORE_MODULE = new WebAssembly.Module(CORE_BYTES);
@@ -298,13 +298,13 @@ function assertF32Word(words, word, expected, label) {
 // Artifact / export surface
 // ---------------------------------------------------------------------------
 
-test('KT05 committed dist-v5 core: 0 imports, 322 exports (321 fns), ABI 5 / caps 0x7ffffffe, style namespace present', () => {
+test('KT05 committed dist core: 0 imports, 322 exports (321 fns), ABI 5 / caps 0x7ffffffe, style namespace present', () => {
   assert.deepEqual(Array.from(CORE_BYTES.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00], 'wasm magic + version 1');
   assert.deepEqual(WebAssembly.Module.imports(CORE_MODULE), [], 'unified core wasm must have 0 imports');
 
   const moduleExports = WebAssembly.Module.exports(CORE_MODULE);
   const names = moduleExports.map((entry) => entry.name);
-  assert.equal(names.length, 322, 'dist-v5 core exports 322 entries (321 functions + memory)');
+  assert.equal(names.length, 322, 'dist core exports 322 entries (321 functions + memory)');
   assert.equal(moduleExports.filter((entry) => entry.kind === 'function').length, 321, '321 function exports');
   assert.equal(moduleExports.filter((entry) => entry.kind === 'memory').length, 1, 'one shared linear memory export');
   assert.ok(names.includes('memory'));
@@ -312,7 +312,7 @@ test('KT05 committed dist-v5 core: 0 imports, 322 exports (321 fns), ABI 5 / cap
   assert.equal(names.includes('__heap_base'), false);
 
   const styleNames = names.filter((name) => name.startsWith('air_style_'));
-  assert.equal(styleNames.length, 101, 'dist-v5 links 101 air_style_* exports');
+  assert.equal(styleNames.length, 101, 'dist links 101 air_style_* exports');
   for (const name of STYLE_KERNEL_REQUIRED_EXPORTS) {
     assert.ok(names.includes(name), `unified core must export ${name}`);
   }
@@ -321,7 +321,7 @@ test('KT05 committed dist-v5 core: 0 imports, 322 exports (321 fns), ABI 5 / cap
   }
   assert.ok(
     names.some((name) => name.startsWith('air_style_extras_')),
-    'committed dist-v5 carries the M591 air_style_extras_* exports',
+    'committed dist carries the M591 air_style_extras_* exports',
   );
 
   const exports = freshExports();
@@ -1436,7 +1436,7 @@ test('KT05 style-core-adapter and kernel-resolver facade emit the same 128-word 
   assert.equal(adapter2.coreAbiVersion, 5, 'adapter core ABI 5');
   assert.equal(adapter2.capabilities >>> 0, STYLE_CORE_KNOWN_CAPABILITIES_V5, 'adapter capabilities 0x7ffffffe');
   assert.equal(adapter2.hasCapability(STYLE_CORE_CAPABILITY.STYLE), true, 'adapter advertises style namespace capability');
-  assert.equal(adapter2.selectorParseAvailable, true, 'dist-v5 carries the selector-parse surface');
+  assert.equal(adapter2.selectorParseAvailable, true, 'dist carries the selector-parse surface');
   const adapterOut = adapter2.resolve({ rules: rulesBytes, tree, allowNodeErrors: true });
   assert.equal(adapterOut.status, 0, 'adapter resolve status');
   assert.equal(adapterOut.nodeCount, direct.nodeCount, 'adapter node count matches direct run');
@@ -1482,8 +1482,8 @@ test('KT05 style-core-adapter and kernel-resolver facade emit the same 128-word 
   });
   assert.equal(facade.mode, 'unified-core', 'facade mode unified-core');
   assert.equal(facade.report().kernelKind, 'adapter', 'facade kernelKind adapter');
-  assert.equal(facade.report().schemaRev, 3, 'facade negotiates AST1 schema rev 3 with dist-v5');
-  assert.equal(facade.report().hasKernelContent, true, 'dist-v5 exposes the SCT1 content table');
+  assert.equal(facade.report().schemaRev, 3, 'facade negotiates AST1 schema rev 3 with dist');
+  assert.equal(facade.report().hasKernelContent, true, 'dist exposes the SCT1 content table');
   const facadeOut = facade.resolveTree(root, { viewport: VIEWPORT, allowNodeErrors: true });
   assert.equal(facadeOut.nodeCount, direct.nodeCount, 'facade node count');
   assert.equal(facadeOut.nodeErrors.length, 1, 'facade reports one typed node error');

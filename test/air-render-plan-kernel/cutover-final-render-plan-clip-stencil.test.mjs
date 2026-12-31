@@ -1,6 +1,6 @@
 // M80 KT27: kernel-only verification of render-plan clip IDs / clip shapes /
 // reference-box propagation on the committed unified core
-// `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5, render abi 3).
+// `crates/audit-core/dist/audit_core.wasm` (ABI 5, render abi 3).
 //
 // Every case drives the Rust kernel through the production facade / adapter
 // (`createStyleKernelResolver` + `createRenderPlanCoreAdapter`) or through
@@ -46,10 +46,10 @@ import {
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const MANIFEST_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/wasm-core-pack.manifest.json', import.meta.url),
+  new URL('../../crates/audit-core/dist/wasm-core-pack.manifest.json', import.meta.url),
 );
 const TEST_SOURCE_PATH = fileURLToPath(import.meta.url);
 
@@ -447,8 +447,8 @@ function readDirectOutputs(wasm, handle) {
 // 1. Export surface / manifest hygiene
 // ---------------------------------------------------------------------------
 
-test('dist-v5 export surface: 0 imports, 322 exports / 321 functions, render abi 3, clip refbox stride 16, manifest sha256 matches', () => {
-  assert.deepEqual(WebAssembly.Module.imports(WASM_MODULE), [], 'dist-v5 has zero imports');
+test('dist export surface: 0 imports, 322 exports / 321 functions, render abi 3, clip refbox stride 16, manifest sha256 matches', () => {
+  assert.deepEqual(WebAssembly.Module.imports(WASM_MODULE), [], 'dist has zero imports');
   const entries = WebAssembly.Module.exports(WASM_MODULE);
   assert.equal(entries.length, 322, '322 exports (321 functions + memory)');
   const fnNames = entries.filter((e) => e.kind === 'function').map((e) => e.name);
@@ -477,7 +477,7 @@ test('dist-v5 export surface: 0 imports, 322 exports / 321 functions, render abi
   ]) {
     assert.ok(fnNames.includes(name), `missing export ${name}`);
   }
-  assert.ok(fnNames.some((n) => n.startsWith('air_style_extras_')), 'M591 air_style_extras_* exports present in dist-v5');
+  assert.ok(fnNames.some((n) => n.startsWith('air_style_extras_')), 'M591 air_style_extras_* exports present in dist');
 
   const actualSha = createHash('sha256').update(WASM_BYTES).digest('hex');
   assert.equal(actualSha, MANIFEST.files[0].sha256, 'committed wasm bytes match wasm-core-pack manifest sha256');
@@ -488,12 +488,12 @@ test('dist-v5 export surface: 0 imports, 322 exports / 321 functions, render abi
 // 2. Adapter feature detection / partial-surface fallback
 // ---------------------------------------------------------------------------
 
-test('adapter feature detection: clipRefboxAvailable + styleRefboxMapAvailable on dist-v5; stripped surface falls back to stored refBox', () => {
+test('adapter feature detection: clipRefboxAvailable + styleRefboxMapAvailable on dist; stripped surface falls back to stored refBox', () => {
   const realCore = instantiateCore();
   const adapter = createRenderPlanCoreAdapter(realCore);
   try {
-    assert.equal(adapter.clipRefboxAvailable, true, 'real dist-v5 exposes the abi-v8 clip refbox staging');
-    assert.equal(adapter.styleRefboxMapAvailable, true, 'real dist-v5 exposes the style clip refbox map');
+    assert.equal(adapter.clipRefboxAvailable, true, 'real dist exposes the abi-v8 clip refbox staging');
+    assert.equal(adapter.styleRefboxMapAvailable, true, 'real dist exposes the style clip refbox map');
     assert.equal(adapter.describe().styleRefboxMapAvailable, true, 'describe mirrors the style map flag');
     assert.equal(adapter.describe().schema, 'render-plan-core/1', 'describe schema');
     assert.equal(adapter.describe().abiVersion, 3, 'describe render abi');

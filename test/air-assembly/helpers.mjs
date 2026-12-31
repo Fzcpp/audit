@@ -64,8 +64,8 @@ export function createBackdropCapableGL2(baseGl = createMockGL2({})) {
   return gl;
 }
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
-const LAYOUT_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
+const LAYOUT_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 
 export function readFontShaperWasm() {
   return new Uint8Array(fs.readFileSync(WASM_URL));
@@ -712,7 +712,7 @@ import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-ru
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 
-const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 let coreModuleCache = null;
 function defaultUnifiedCoreBinding() {
   if (coreModuleCache === null) coreModuleCache = new WebAssembly.Module(fs.readFileSync(CORE_V5_WASM_URL));

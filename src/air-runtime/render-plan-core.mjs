@@ -15,7 +15,7 @@
  * Core binding validation (fail-closed, typed `RenderPlanCoreError`):
  *   - Core ABI version 5 only (`air_core_abi_version() === 5`); ABI 1/2/3/4
  *     cores are rejected with `CORE_ABI_VERSION_UNSUPPORTED`. The capability
- *     mask is validated against the committed dist-v5 known mask `0x7ffffffe`
+ *     mask is validated against the committed dist known mask `0x7ffffffe`
  *     (bits 1..25: the v4 bits 1..14 plus additive feature bits 15..23
  *     `CAP_RENDER_S2F_CONTEXT` 0x8000, `CAP_RENDER_S2I_INSTANCE_RANGE`
  *     0x10000, `CAP_RENDER_GEOM_CLIP` 0x20000, `CAP_LAYOUT_TEXT` 0x40000,
@@ -31,7 +31,7 @@
  *     render kernel ABI version must be 3;
  *   - required render exports on ABI 5: the 55-export abi-v3 base
  *     (`CORE_RENDER_EXPORTS_V3`, the exact hard-required subset of the
- *     committed dist-v5 280-export surface; the 43-export surface lacks
+ *     committed dist 280-export surface; the 43-export surface lacks
  *     RENDER_EXT and fails closed). The additive abi-v4 S2e exports (13),
  *     abi-v5 S2d exports (5), abi-v6 S2f exports (4), abi-v7 S2i exports (3),
  *     abi-v8 GEOM-1 exports (2), abi-v9 COMP-1 filter-matrix exports (3),
@@ -320,7 +320,7 @@
  *   - Binding: when the bound core exports the 3 abi-v9 entry points
  *     (`air_render_filter_matrix_count` / `_ptr` / `_stride_floats`, probed
  *     to stride 20 f32) the adapter marks `filterMatrixAvailable`; a partial
- *     surface (an abi-v8-or-lower kernel export surface; dist-v5 carries the
+ *     surface (an abi-v8-or-lower kernel export surface; dist carries the
  *     abi-v9 exports) leaves it false
  *     and never calls the abi-v9 exports. A wrong stride fails closed with
  *     `STRIDE_MISMATCH`, a throwing probe with `STRIDE_PROBE_FAILED`.
@@ -341,7 +341,7 @@
  *   - Binding: when the bound core exports the 3 abi-v10 entry points
  *     (`air_render_bg_geometry_count` / `_ptr` / `_stride_floats`, probed to
  *     stride 24 f32) the adapter marks `bgGeometryAvailable`; a partial
- *     surface (an abi-v9-or-lower kernel export surface; dist-v5 carries the
+ *     surface (an abi-v9-or-lower kernel export surface; dist carries the
  *     abi-v10 exports) leaves it false and the adapter never calls the
  *     abi-v10 exports. A wrong stride fails closed with `STRIDE_MISMATCH`, a
  *     throwing probe with `STRIDE_PROBE_FAILED`.
@@ -467,7 +467,7 @@ export const RENDER_PLAN_CORE_SCHEMA = 'render-plan-core/1';
 export const RENDER_PLAN_CORE_RENDER_ABI_VERSION = 3;
 export const RENDER_PLAN_CORE_CORE_ABI_VERSION_V4 = 4;
 export const RENDER_PLAN_CORE_CORE_ABI_VERSION_V5 = 5;
-// S5-7b (M496): the adapter binds unified core ABI 5 only (committed dist-v5:
+// S5-7b (M496): the adapter binds unified core ABI 5 only (committed dist:
 // 280 exports, capabilities 0x7ffffffe). ABI 2/3/4 bindings fail closed with
 // CORE_ABI_VERSION_UNSUPPORTED.
 export const RENDER_PLAN_CORE_SUPPORTED_CORE_ABI = Object.freeze([
@@ -481,7 +481,7 @@ export const RENDER_PLAN_CORE_CAPABILITY = Object.freeze({
 // Core ABI v4 capability bits (M367 / crates/audit-core ABI.md): bit 13
 // CAP_RENDER_FILTERS_GROUPS (S2e) and bit 14 CAP_RENDER_RESOURCES (S2d).
 // Historical values only: S5-7b (M496) validates ABI 5 masks against the
-// dist-v5 known mask 0x7ffffffe.
+// dist known mask 0x7ffffffe.
 export const RENDER_PLAN_CORE_CAPABILITY_V4 = Object.freeze({
   RENDER_FILTERS_GROUPS: 0x2000,
   RENDER_RESOURCES: 0x4000,
@@ -490,15 +490,15 @@ export const RENDER_PLAN_CORE_CAPABILITY_V4 = Object.freeze({
 // Core ABI v5 capability bits (M396 / crates/audit-core ABI.md §13.3, M439
 // 0xfffffe, M456 0x7ffffffe, M518 0x7ffffffe): the v4 bits 1..14 plus additive
 // feature bits 15..21 and bits 22 CAP_RENDER_FILTER_MATRIX 0x400000 (abi-v9
-// COMP-1 aggregated into dist-v5), 23 CAP_RENDER_BG_GEOMETRY 0x800000 (abi-v10
-// GEOM-2 aggregated into dist-v5), 24 CAP_LAYOUT_STICKY_V1 0x1000000 (layout
-// sticky-v1 linked into dist-v5), 25 CAP_STYLE_SELECTOR_QUERY 0x2000000
-// (style selector-query linked into dist-v5), 26 CAP_RENDER_FILTER_STEP_MATRIX
+// COMP-1 aggregated into dist), 23 CAP_RENDER_BG_GEOMETRY 0x800000 (abi-v10
+// GEOM-2 aggregated into dist), 24 CAP_LAYOUT_STICKY_V1 0x1000000 (layout
+// sticky-v1 linked into dist), 25 CAP_STYLE_SELECTOR_QUERY 0x2000000
+// (style selector-query linked into dist), 26 CAP_RENDER_FILTER_STEP_MATRIX
 // 0x4000000 (render abi-v11), 27 CAP_RENDER_BG_CONIC 0x8000000 (render
 // abi-v12), 28 CAP_RENDER_GROUP_BOUNDS 0x10000000 (render abi-v13), 29
 // CAP_STYLE_VALUES_PARSE 0x20000000 (style values-parse) and 30
 // CAP_STYLE_INLINE_PARSE 0x40000000 (style inline-parse). KNOWN_MASK is the
-// exact mask reported by the committed dist-v5 core.
+// exact mask reported by the committed dist core.
 export const RENDER_PLAN_CORE_CAPABILITY_V5 = Object.freeze({
   RENDER_S2F_CONTEXT: 0x8000,
   RENDER_S2I_INSTANCE_RANGE: 0x10000,
@@ -523,7 +523,7 @@ export const RENDER_PLAN_CORE_REQUIRED_CAPABILITIES = Object.freeze(
 );
 // S5-7b (M496): the adapter binds core ABI 5 only. The required render export
 // set on ABI 5 is the 55-export abi-v3 base (the exact hard-required subset of
-// the committed dist-v5 280-export surface); the additive S2d/S2e/S2f/S2i/
+// the committed dist 280-export surface); the additive S2d/S2e/S2f/S2i/
 // abi-v9/abi-v10/abi-v11 slices stay export feature-detected. The historical
 // per-ABI constants stay exported as pinned historical values only.
 export const RENDER_PLAN_CORE_REQUIRED_EXPORTS_43 = Object.freeze([
@@ -807,7 +807,7 @@ export const RENDER_PLAN_CORE_S2I_EXPORTS = Object.freeze([
 // `[kind, borderBox x,y,w,h (f32 bits), border t/r/b/l (f32 bits), padding
 // t/r/b/l (f32 bits), reserved x3]`). `kind` 0 = none (keep the UST1 clip row's
 // stored refBox), 1 = border-box, 2 = padding-box, 3 = content-box,
-// 4 = fill-box, 5 = stroke-box. dist-v5 carries the exports (CAP_RENDER_GEOM_CLIP);
+// 4 = fill-box, 5 = stroke-box. dist carries the exports (CAP_RENDER_GEOM_CLIP);
 // lower cores lack them and keep the stored-refBox path.
 export const CLIP_REFBOX_STRIDE_U32 = 16;
 export const RENDER_PLAN_CORE_CLIP_REFBOX_EXPORTS = Object.freeze([
@@ -853,7 +853,7 @@ export const CLIP_REFBOX_CODE_TO_KIND = Object.freeze({
 // (`[itemIndex, matrix 9, offset 3, alpha, blurPx, flags, reserved x4]`).
 // Lower cores (abi-v8 and below) lack these exports; a bound core that
 // resolves filter descriptors without kernel matrix rows fails closed
-// instead of re-deriving them in JS. dist-v5 carries them (M439).
+// instead of re-deriving them in JS. dist carries them (M439).
 export const FILTER_MATRIX_STRIDE_FLOATS = 20;
 export const FILTER_MATRIX_OFF = Object.freeze({
   ITEM_INDEX: 0,
@@ -879,7 +879,7 @@ export const RENDER_PLAN_CORE_ABI_V9_EXPORTS = Object.freeze([
 // layer (`tileCount = 0`) carrying the `BG_GEOMETRY_FLAG` outcome bits.
 // Lower cores (abi-v9 and below) lack
 // these exports and keep an empty mirror plus the JS
-// `applyBackgroundGeometryToPlan` re-derive path; dist-v5 carries them (M439).
+// `applyBackgroundGeometryToPlan` re-derive path; dist carries them (M439).
 export const BG_GEOMETRY_STRIDE_FLOATS = 24;
 export const BG_GEOMETRY_OFF = Object.freeze({
   NODE_ID: 0,
@@ -950,7 +950,7 @@ export const RENDER_PLAN_CORE_ABI_V10_EXPORTS = Object.freeze([
 // `_stride_floats` (`[itemIndex, stepIndex, matrix 9, offset 3, reserved x2]`).
 // Lower cores (abi-v10 and below) lack these exports; a bound core that
 // resolves filter steps without kernel per-step matrix rows fails closed
-// instead of re-deriving them in JS. dist-v5 carries them.
+// instead of re-deriving them in JS. dist carries them.
 export const FILTER_STEP_MATRIX_STRIDE_FLOATS = 16;
 export const FILTER_STEP_MATRIX_OFF = Object.freeze({
   ITEM_INDEX: 0,
@@ -1772,7 +1772,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
   }
   // composed filter-matrix table. All 3 entry points must be functions and
   // the row-stride probe must report 20 f32 words; a partial surface (an
-  // abi-v8-or-lower kernel export surface; dist-v5 carries the abi-v9
+  // abi-v8-or-lower kernel export surface; dist carries the abi-v9
   // exports) leaves `filterMatrixAvailable` false and never calls the
   // abi-v9 exports; filter descriptors without kernel matrix rows fail closed.
   const filterMatrixFns = {};
@@ -1809,7 +1809,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
   // M452 GEOM-2: export feature-detection for the kernel abi-v10
   // background-layer geometry table. All 3 entry points must be functions and
   // the row-stride probe must report 24 f32 words; a partial surface (an
-  // abi-v9-or-lower kernel export surface; dist-v5 carries the abi-v10
+  // abi-v9-or-lower kernel export surface; dist carries the abi-v10
   // exports) leaves `bgGeometryAvailable` false so the adapter keeps an empty
   // mirror, never calls the abi-v10 exports and leaves the JS
   // `applyBackgroundGeometryToPlan` re-derive path untouched.
@@ -2404,7 +2404,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
       // M431 COMP-1 phase 2: abi-v9 composed filter-matrix table (stride 20
       // f32, one row per filter-state descriptor row in the same order).
       // Only read when the bound core exposes the abi-v9 export surface
-      // (dist-v5 carries it, M439); filter descriptors without kernel
+      // (dist carries it, M439); filter descriptors without kernel
       // matrix rows fail closed in `decodeKernelOutputs`.
       if (binding.filterMatrixAvailable) {
         filterMatrixCount = e.air_render_filter_matrix_count(handle) >>> 0;
@@ -2421,7 +2421,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
       }
       // M478 COMP-1a: abi-v11 per-step filter-matrix table (stride 16 f32,
       // one row per filter-step descriptor row in the same order). Only read
-      // when the bound core exposes the abi-v11 export surface (dist-v5
+      // when the bound core exposes the abi-v11 export surface (dist
       // carries it); filter steps without kernel step-matrix rows fail closed.
       if (binding.filterStepMatrixAvailable) {
         filterStepMatrixCount = e.air_render_filter_step_matrix_count(handle) >>> 0;
@@ -9260,7 +9260,7 @@ function decodeKernelOutputs(out) {
     for (const entry of layerEntries) backgroundLayers.push(entry.entry);
   }
   // M452 GEOM-2: decode the abi-v10 background-layer geometry table when the
-  // bound core exposes the exports (dist-v5). Lower cores keep an empty
+  // bound core exposes the exports (dist). Lower cores keep an empty
   // mirror and never call the abi-v10 exports; the JS
   // `applyBackgroundGeometryToPlan` re-derive path stays untouched there.
   const bgGeometryAvailable = out.bgGeometryAvailable === true;
@@ -9269,7 +9269,7 @@ function decodeKernelOutputs(out) {
     ? decodeBgGeometryRows(out.bgGeometry, bgGeometryCount)
     : [];
   // M543 COMP-1b: decode the abi-v12 conic procedural-params table when the
-  // bound core exposes the exports (dist-v5) and attach kernel-computed
+  // bound core exposes the exports (dist) and attach kernel-computed
   // conic params onto plan items + backgroundLayers mirror layers. Cores
   // without the abi-v12 exports (or with `count === 0`) skip cleanly.
   const bgConicAvailable = out.bgConicAvailable === true;

@@ -1,5 +1,5 @@
 // KT12: containment overflow hidden/scroll verification against the committed
-// unified-core wasm `crates/audit-core/dist-v5/audit_core.wasm` in this worktree.
+// unified-core wasm `crates/audit-core/dist/audit_core.wasm` in this worktree.
 //
 // Two public paths are exercised without the retired JS style resolver:
 //   1. direct `air_layout_*` ABI v2 exports (arena staging + 136 B rich output
@@ -19,8 +19,8 @@ import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import { createRustLayout, RustLayoutError } from '../../src/air-layout/rust-layout.mjs';
 
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
-const MANIFEST_URL = new URL('../../crates/audit-core/dist-v5/wasm-core-pack.manifest.json', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
+const MANIFEST_URL = new URL('../../crates/audit-core/dist/wasm-core-pack.manifest.json', import.meta.url);
 const SELF_URL = new URL(import.meta.url);
 
 const WASM_BYTES = new Uint8Array(readFileSync(CORE_WASM_URL));
@@ -291,12 +291,12 @@ function expectRustLayoutError(fn, code, check) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Committed dist-v5 surface pin (exports checked before use).
+// 1. Committed dist surface pin (exports checked before use).
 // ---------------------------------------------------------------------------
-test('KT12 dist-v5 core: ABI 5, caps 0x7ffffffe, 322 exports (321 fn + 1 memory), layout namespace present', () => {
+test('KT12 dist core: ABI 5, caps 0x7ffffffe, 322 exports (321 fn + 1 memory), layout namespace present', () => {
   const names = WebAssembly.Module.exports(WASM_MODULE).map((entry) => entry.name);
-  assert.equal(names.length, 322, 'committed dist-v5 export count');
-  assert.equal(WebAssembly.Module.imports(WASM_MODULE).length, 0, 'dist-v5 core has zero imports');
+  assert.equal(names.length, 322, 'committed dist export count');
+  assert.equal(WebAssembly.Module.imports(WASM_MODULE).length, 0, 'dist core has zero imports');
   for (const required of [
     'air_core_abi_version',
     'air_core_capabilities',
@@ -330,7 +330,7 @@ test('KT12 dist-v5 core: ABI 5, caps 0x7ffffffe, 322 exports (321 fn + 1 memory)
 
   const manifest = JSON.parse(readFileSync(MANIFEST_URL, 'utf8'));
   const digest = createHash('sha256').update(WASM_BYTES).digest('hex');
-  assert.equal(digest, manifest.files[0].sha256, 'dist-v5 wasm sha256 matches wasm-core-pack.manifest.json');
+  assert.equal(digest, manifest.files[0].sha256, 'dist wasm sha256 matches wasm-core-pack.manifest.json');
   assert.equal(manifest.files[0].originalBytes, WASM_BYTES.byteLength, 'manifest originalBytes matches file size');
 });
 
@@ -1237,7 +1237,7 @@ test('KT12 hygiene: test source is LF-only, uses no retired JS resolver imports,
     engine.dispose();
   }
 
-  // Facade parity: createRustLayout over the same injected dist-v5 exports.
+  // Facade parity: createRustLayout over the same injected dist exports.
   const rust = createRustLayout({ layoutCore: { exports: REAL_EXPORTS, memory: REAL_EXPORTS.memory } });
   try {
     const facadeResult = rust.layoutTree(root, { viewport: scene.viewport });

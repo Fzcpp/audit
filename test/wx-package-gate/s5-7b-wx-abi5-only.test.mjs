@@ -1,5 +1,5 @@
 // M485 (S5-7b): wx core ABI 5-only contract. The loader, build-wx staged-core
-// validation and package gate admit exactly ABI 5 (dist-v5: 322 required /
+// validation and package gate admit exactly ABI 5 (dist: 322 required /
 // 322 allowed exports = 319 namespace functions + 2 core ABI + memory, 0
 // linker globals, caps known/required 0x7ffffffe) and reject ABI 4 (synthetic
 // retired ABI 4 cores, caps 0x7ffe) and older cores with typed errors. No dual
@@ -54,10 +54,10 @@ import {
 } from '../../tools/wx-package-gate/package-gate.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const DIST_V5 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
-const DIST_V5_BR = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm.br');
+const DIST_V5 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+const DIST_V5_BR = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm.br');
 // In-memory synthetic retired-ABI fixtures (never written to disk): the ABI
-// 5 committed dist/dist-v2/dist-v3/dist-v4 artifacts are deleted, so retired
+// 5 committed dist-v1..dist-v5 artifacts are deleted, so retired
 // profile rejection is proven with synthetic modules carrying the ABI 5
 // export surface with `air_core_abi_version()` returning 4/3/2/1 (or an
 // ABI 4-shaped export surface missing the 119 additive v5 functions).
@@ -177,10 +177,10 @@ test('M485 wx loader pins and profile tables are ABI 5-only (no ABI 4 pin or ali
 test('M485 wx loader admits only ABI 5 cores and rejects ABI 4 (dist-v4) with typed errors', async () => {
   const v5Bytes = new Uint8Array(fs.readFileSync(DIST_V5));
   const v5Entries = WebAssembly.Module.exports(new WebAssembly.Module(v5Bytes));
-  assert.equal(v5Entries.length, 322, 'committed dist-v5 exports 322 names');
-  assert.equal(v5Entries.filter((e) => e.kind === 'function').length, 321, 'committed dist-v5 exports 321 functions');
-  assert.equal(v5Entries.filter((e) => e.kind === 'memory').length, 1, 'committed dist-v5 exports exactly one memory');
-  assert.equal(v5Entries.filter((e) => e.kind === 'global').length, 0, 'committed dist-v5 exports 0 linker globals');
+  assert.equal(v5Entries.length, 322, 'committed dist exports 322 names');
+  assert.equal(v5Entries.filter((e) => e.kind === 'function').length, 321, 'committed dist exports 321 functions');
+  assert.equal(v5Entries.filter((e) => e.kind === 'memory').length, 1, 'committed dist exports exactly one memory');
+  assert.equal(v5Entries.filter((e) => e.kind === 'global').length, 0, 'committed dist exports 0 linker globals');
   const host5 = makeBytePathHost({ [CORE_PATH]: v5Bytes });
   const res5 = await loadWxCoreWasm({ host: host5.host, brFallback: false });
   assert.equal(res5.coreAbiVersion, 5);
@@ -233,7 +233,7 @@ test('M485 wx loader admits only ABI 5 cores and rejects ABI 4 (dist-v4) with ty
   );
 });
 
-test('M485 build-wx staged-core validation is ABI 5-only (dist-v5 passes, dist-v4 fails typed)', () => {
+test('M485 build-wx staged-core validation is ABI 5-only (dist passes, dist-v4 fails typed)', () => {
   const v5 = fs.readFileSync(DIST_V5);
   const v5Br = fs.readFileSync(DIST_V5_BR);
   const ok = validateAuditCoreArtifact(v5, v5Br);
@@ -254,12 +254,12 @@ test('M485 build-wx staged-core validation is ABI 5-only (dist-v5 passes, dist-v
     (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_AUDIT_CORE_ABI' && /expected 5/.test(e.message),
   );
 
-  // The staged default core pair still resolves to dist-v5.
-  assert.match(auditCoreDistWasmPath('wasm').replace(/\\/g, '/'), /crates\/audit-core\/dist-v5\/audit_core\.wasm$/);
-  assert.match(auditCoreDistWasmPath('br').replace(/\\/g, '/'), /crates\/audit-core\/dist-v5\/audit_core\.wasm\.br$/);
+  // The staged default core pair still resolves to dist.
+  assert.match(auditCoreDistWasmPath('wasm').replace(/\\/g, '/'), /crates\/audit-core\/dist\/audit_core\.wasm$/);
+  assert.match(auditCoreDistWasmPath('br').replace(/\\/g, '/'), /crates\/audit-core\/dist\/audit_core\.wasm\.br$/);
 });
 
-test('M485 package-gate final-form contract is ABI 5-only (dist-v5 passes, dist-v4 fails typed)', () => {
+test('M485 package-gate final-form contract is ABI 5-only (dist passes, dist-v4 fails typed)', () => {
   assert.equal(AUDIT_CORE_FINAL_FORM_ABI_VERSION, 5);
   assert.equal(AUDIT_CORE_FINAL_FORM_ABI_VERSION_V5, 5);
   assert.equal(AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK, 0x7ffffffe);
@@ -312,7 +312,7 @@ test('M485 package-gate final-form contract is ABI 5-only (dist-v5 passes, dist-
   assert.equal(v5WithV4Caps.code, 'AUDIT_WASM_FINAL_FORM_CAPABILITY_INVALID');
 });
 
-test('M485 package gate admits a dist-v5 package and rejects a dist-v4 package end-to-end', () => {
+test('M485 package gate admits a dist package and rejects a dist-v4 package end-to-end', () => {
   const v5 = fs.readFileSync(DIST_V5);
   const v5Br = fs.readFileSync(DIST_V5_BR);
   const pass5 = evaluateWxPackageSizes(

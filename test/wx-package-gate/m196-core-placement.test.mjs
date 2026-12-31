@@ -50,8 +50,8 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(HERE, '..', '..');
-const CORE_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v5/audit_core.wasm');
-const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v5/audit_core.wasm.br');
+const CORE_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist/audit_core.wasm');
+const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist/audit_core.wasm.br');
 
 const MANIFEST = {
   subpackages: [
@@ -231,7 +231,7 @@ test('core constants, ABI v5 final-form pin (298/300) and helper surfaces (singl
   assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, AUDIT_CORE_V5_EXPORTS.length);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.allNames.length, AUDIT_CORE_V5_EXPORTS.length);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredNames.includes('air_arena_handoff_abi_version'), true);
-  // Total export surface pin: the committed dist-v5 core's export set must
+  // Total export surface pin: the committed dist core's export set must
   // equal the ABI v5 required surface exactly (M115 stripped the linker
   // globals), and every export must sit inside the allowed surface so
   // additive ABI additions extend the constants and the artifact together.
@@ -240,12 +240,12 @@ test('core constants, ABI v5 final-form pin (298/300) and helper surfaces (singl
   assert.deepEqual(
     [...COMMITTED_CORE_EXPORT_NAMES].sort(),
     [...AUDIT_CORE_V5_REQUIRED_EXPORTS].sort(),
-    `committed dist-v5 core exports must equal the required ABI v5 surface (${COMMITTED_CORE_EXPORT_COUNT})`,
+    `committed dist core exports must equal the required ABI v5 surface (${COMMITTED_CORE_EXPORT_COUNT})`,
   );
   for (const name of COMMITTED_CORE_EXPORT_NAMES) {
     assert.ok(
       AUDIT_CORE_V5_EXPORTS.includes(name),
-      `committed dist-v5 core export ${name} must stay inside the allowed surface`,
+      `committed dist core export ${name} must stay inside the allowed surface`,
     );
   }
   assert.equal(AUDIT_WASM_FINAL_FORM.core.abiVersion, 5);

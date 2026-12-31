@@ -14,7 +14,7 @@ import { createFontShaper } from '../../src/air-font/font-shaper.mjs';
 import { buildMinimalTtf } from './fixture.mjs';
 
 const WASM_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 const ARENA_MAX_BYTES = 64 * 1024 * 1024;
 const SLOT_ALIGN = 64;

@@ -7,12 +7,12 @@
  * fails closed). Only a kernel binding that genuinely lacks the content-info
  * surface keeps the JS `contentDelegate` path.
  *
- * Covers the unified core `dist-v5` wasm content-info behavior (strings,
+ * Covers the unified core `dist` wasm content-info behavior (strings,
  * keywords, unsupported forms, counters, cascade, viewport/state-dependent
  * content) with CSS-spec literal expectations, kernel-only preference +
  * fail-closed row-error behavior, a kernel surface without content-info
  * (`hasKernelContent === false`, `getContentInfo() === undefined`) vs the ABI 5
- * dist-v5 unified core content-info (`hasKernelContent === true`,
+ * dist unified core content-info (`hasKernelContent === true`,
  * `contentSource === 'kernel'`), adapter path, fake-bridge keyed lookups and
  * malformed/present-but-missing content row negatives.
  */
@@ -36,7 +36,7 @@ import {
 } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
 import { doc, el, textNode } from './helpers.mjs';
 
-const CORE_WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const CORE_WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 const SMALL_VIEWPORT = Object.freeze({ width: 500, height: 400 });
@@ -58,7 +58,7 @@ function coreExportsOf() {
 }
 
 /**
- * The dist-v5 style namespace without the unified-core probes, as a bridge
+ * The dist style namespace without the unified-core probes, as a bridge
  * binding. `includeContent: false` drops the `air_style_content_*` exports to
  * model a kernel binding that genuinely lacks the content-info surface.
  */
@@ -440,7 +440,7 @@ test('M264 content-info: viewport/media and pseudo-state dependent content uses 
   assert.equal(facade.getPseudoContent(x, 'not-a-pseudo', { viewport: SMALL_VIEWPORT }), null);
 });
 
-test('M264 unified core dist-v5 bridge path also resolves content rows', () => {
+test('M264 unified core dist bridge path also resolves content rows', () => {
   const rules = [
     { selector: '.a::before', declarations: { content: '"V3"' } },
     { selector: '.b', declarations: { content: 'none' } },
@@ -538,7 +538,7 @@ test('M264/M534 kernel content is the only source: contentDelegate is inert on r
 // 6. Default kernel limitation / ABI 5 unified core content-info + view + adapter path
 // ---------------------------------------------------------------------------
 
-test('M264/M606 kernel surface without content-info keeps delegate fallback; dist-v5 unified core exposes it', async () => {
+test('M264/M606 kernel surface without content-info keeps delegate fallback; dist unified core exposes it', async () => {
   const rules = [{ selector: '.a::before', declarations: { content: '"X"', color: '#112233' } }];
   const rulesBytes = apr1FromRules(rules);
   const node = el('div', { className: 'a' });
@@ -584,7 +584,7 @@ test('M264/M606 kernel surface without content-info keeps delegate fallback; dis
   assert.equal(calls[0][1], '::before');
   assert.deepEqual(calls[0][2], { viewport });
 
-  // Unified core dist-v5 (ABI 5) carries the air_style_content_* exports
+  // Unified core dist (ABI 5) carries the air_style_content_* exports
   // (M289/M386), so the facade prefers kernel content rows.
   const coreExports = coreExportsOf();
   const coreFacade = createStyleKernelResolver({
@@ -617,7 +617,7 @@ test('M264/M606 kernel surface without content-info keeps delegate fallback; dis
   assert.equal(view.dispose(), true);
 });
 
-test('M264 content-info adapter path (injected dist-v5 exports) matches the bridge path', async () => {
+test('M264 content-info adapter path (injected dist exports) matches the bridge path', async () => {
   const rules = [
     { selector: '.card::before', declarations: { content: '"CARD"' } },
     { selector: '.list', declarations: { 'counter-reset': 'item' } },

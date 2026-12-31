@@ -2,7 +2,7 @@
  * JS helpers for the Core ABI 5 handoff registry (`CAP_ARENA_HANDOFF`,
  * M254/M375/M418; contract in `crates/audit-core/ABI.md` §11).
  *
- * The unified core module (ABI 5 `crates/audit-core/dist-v5/audit_core.wasm`,
+ * The unified core module (ABI 5 `crates/audit-core/dist/audit_core.wasm`,
  * the only committed artifact since M483 S5-7a)
  * links a thread-local segment registry (`crates/audit-arena/src/handoff.rs`)
  * exposed through seven `air_arena_*` exports. Producers (style / layout)
@@ -810,7 +810,7 @@ export const CORE_HANDOFF_ALL_EXPORTS = Object.freeze([
 
 /**
  * ABI 5 namespace export lists re-exported for bridge surface checks. The
- * name is kept for importers; the lists are the ABI 5 (dist-v5) surfaces.
+ * name is kept for importers; the lists are the ABI 5 (dist) surfaces.
  */
 export const CORE_HANDOFF_V3_SURFACE = Object.freeze({
   layout: CORE_LAYOUT_EXPORTS_V5,

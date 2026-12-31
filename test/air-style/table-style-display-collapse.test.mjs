@@ -33,7 +33,7 @@ const VP = { width: 1000, height: 800 };
 // adapter (no JS fallback). Bind the real unified core wasm for these tests
 // and restore the previous provider afterwards.
 const wasmModule = new WebAssembly.Module(
-  new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)))),
 );
 const wasmInstance = new WebAssembly.Instance(wasmModule, {});
 const valueCoreAdapter = createValueCoreAdapter({

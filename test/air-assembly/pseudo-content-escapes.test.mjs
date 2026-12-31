@@ -20,7 +20,7 @@ import {
 
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
   new WebAssembly.Module(
-    new Uint8Array(fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+    new Uint8Array(fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url))),
   ),
   {},
 ).exports;
@@ -36,7 +36,7 @@ const TEXT_TTF = buildTestTtf({
   codePoints: FONT_CPS,
   advances: FONT_CPS.map(() => 600),
 });
-const CORE_V5_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const CORE_V5_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
 const UNIFIED_CORE_V5 = {
   exports: CORE_V5_INSTANCE.exports,

@@ -35,7 +35,7 @@ import {
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 const CORE_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const coreExports = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_PATH))),

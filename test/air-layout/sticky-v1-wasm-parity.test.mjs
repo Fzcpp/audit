@@ -5,7 +5,7 @@
 // with `cargo build --release --offline --locked --target wasm32-unknown-unknown
 // --features sticky-v1`); M131 retired the standalone layout dist, so when no
 // feature-built artifact is present the parity matrix runs against the
-// committed unified core (`crates/audit-core/dist-v5/audit_core.wasm`), which
+// committed unified core (`crates/audit-core/dist/audit_core.wasm`), which
 // links the 4 additive sticky exports.
 //
 // The oracle below is a JS f64 reimplementation of the CSS Position 3 sticky
@@ -24,7 +24,7 @@ import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
 const OUT_WASM = path.join(AUDIT_DIR, 'out', 'sticky-v1', 'audit_layout_kernel.wasm');
-const UNIFIED_CORE_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const UNIFIED_CORE_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 const STICKY_EXPORTS = Object.freeze([
   'air_layout_sticky_set_scroll',

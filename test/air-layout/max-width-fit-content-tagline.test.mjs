@@ -48,7 +48,7 @@ import {
 } from '../../src/air-style/value-core-adapter.mjs';
 
 const CORE_V5_BYTES = new Uint8Array(readFileSync(fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 )));
 const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
 const INLINE_CORE_ADAPTER = createInlineCoreAdapter({

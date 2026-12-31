@@ -136,7 +136,7 @@ test('serve-sample: resolveSamplePath maps runner, game, src, crates, tools moun
   assert.equal(src.ok, true);
   assert.equal(src.mount, 'src');
 
-  const crates = resolveSamplePath('/crates/audit-core/dist-v5/audit_core.wasm', GAME_DIR_OPT);
+  const crates = resolveSamplePath('/crates/audit-core/dist/audit_core.wasm', GAME_DIR_OPT);
   assert.equal(crates.ok, true);
   assert.equal(crates.mount, 'crates');
 
@@ -207,7 +207,7 @@ test('serve-sample: HTTP serves runner page, game files, src/crates/tools with n
       const srcRes = await fetch(`${srv.url}/src/air-web-boot/index.mjs`);
       assert.equal(srcRes.status, 200);
 
-      const wasmRes = await fetch(`${srv.url}/crates/audit-core/dist-v5/audit_core.wasm`);
+      const wasmRes = await fetch(`${srv.url}/crates/audit-core/dist/audit_core.wasm`);
       assert.equal(wasmRes.status, 200);
       assert.equal(wasmRes.headers.get('content-type'), 'application/wasm');
 

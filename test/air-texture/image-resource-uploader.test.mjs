@@ -582,7 +582,7 @@ test('render-plan resolves img textureRef/page from the uploader resourceMap', (
     [root, { x: 0, y: 0, width: 100, height: 100 }],
     [img, { x: 0, y: 0, width: 32, height: 32 }],
   ]);
-  const wasmBytes = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)));
+  const wasmBytes = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)));
   const instance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {});
   const adapter = createRenderPlanCoreAdapter({ exports: instance.exports, memory: instance.exports.memory });
   let out;

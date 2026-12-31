@@ -46,7 +46,7 @@ import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harnes
 import { doc, el } from '../air-style/helpers.mjs';
 
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)))),
   {},
 ).exports;
 const adapter = createValueCoreAdapter({

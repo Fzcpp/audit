@@ -1,6 +1,6 @@
 /**
  * KT03 kernel-only verification: style value kernel transform list / matrix
- * parsing on the committed unified core `crates/audit-core/dist-v5/audit_core.wasm`.
+ * parsing on the committed unified core `crates/audit-core/dist/audit_core.wasm`.
  *
  * Exercises the Rust kernel directly (through `air_style_value_parse_transform`
  * and the other value-parse exports) and cross-checks the public
@@ -38,7 +38,7 @@ import {
 } from '../../src/air-style/value-core-adapter.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const ADAPTER_SOURCE_PATH = fileURLToPath(
   new URL('../../src/air-style/value-core-adapter.mjs', import.meta.url),
@@ -154,22 +154,22 @@ function assertTypedError(fn, code) {
   return caught;
 }
 
-test('KT03 dist-v5 surface: 322 exports, 0 imports, pinned sha256, value ABI 1 and transform export present', () => {
-  assert.equal(wasmBytes.length > 0, true, 'committed dist-v5 wasm must be non-empty');
+test('KT03 dist surface: 322 exports, 0 imports, pinned sha256, value ABI 1 and transform export present', () => {
+  assert.equal(wasmBytes.length > 0, true, 'committed dist wasm must be non-empty');
   assert.deepEqual(
     Array.from(wasmBytes.slice(0, 8)),
     [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
     'wasm magic + version 1',
   );
-  assert.deepEqual(WebAssembly.Module.imports(wasmModule), [], 'dist-v5 must have 0 imports');
+  assert.deepEqual(WebAssembly.Module.imports(wasmModule), [], 'dist must have 0 imports');
   assert.equal(
     createHash('sha256').update(wasmBytes).digest('hex'),
     PINNED_WASM_SHA256,
-    'dist-v5 bytes must match the pinned artifact hash',
+    'dist bytes must match the pinned artifact hash',
   );
 
   const names = WebAssembly.Module.exports(wasmModule).map((entry) => entry.name);
-  assert.equal(names.length, PINNED_EXPORT_COUNT, 'dist-v5 export count');
+  assert.equal(names.length, PINNED_EXPORT_COUNT, 'dist export count');
   assert.equal(Object.keys(realExports).length, PINNED_EXPORT_COUNT);
   assert.equal(
     names.filter((name) => name.startsWith('air_style_value_')).length,

@@ -18,7 +18,7 @@ import {
 import { buildFilterState } from '../../src/air-composite/filters.mjs';
 
 const valueCoreExports = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)))),
   {},
 ).exports;
 const valueCoreAdapter = createValueCoreAdapter({ exports: valueCoreExports, memory: valueCoreExports.memory });

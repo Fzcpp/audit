@@ -1,7 +1,7 @@
 /**
  * Node harness for the linked style kernel namespace in the unified core.
  *
- * Loads `crates/audit-core/dist-v5/audit_core.wasm` (core ABI 5; the standalone
+ * Loads `crates/audit-core/dist/audit_core.wasm` (core ABI 5; the standalone
  * `crates/audit-style-kernel/dist/audit_style_kernel.wasm` is retired), stages
  * the APR1 rules blob + AST1 tree blob through the `air_style_*` exports and
  * returns the per-node 128-word records, row error codes and the side-table

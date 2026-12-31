@@ -1,6 +1,6 @@
 // Kernel-only cutover of filter-list parsing in src/air-composite/filters.mjs.
 //
-// Loads the committed unified core `crates/audit-core/dist-v5/audit_core.wasm`,
+// Loads the committed unified core `crates/audit-core/dist/audit_core.wasm`,
 // wraps its filter-list parse export (`air_style_value_parse_filter` — the ABI
 // export behind `adapter.parseFilterList`; also exposes the descriptive alias
 // `air_style_value_parse_filter_list` on the spy exports object) BEFORE calling
@@ -45,7 +45,7 @@ import {
   parseCssFilterChain,
 } from '../../src/air-composite/filters.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const wasmBytes = readFileSync(WASM_URL);
 const realExports = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(wasmBytes)), {}).exports;
 const realMemory = realExports.memory;
@@ -285,7 +285,7 @@ test('filters.mjs source hygiene and exported surface are kernel-only and intact
     assert.equal(typeof filters[name], 'function', `export ${name} preserved`);
   }
 
-  assert.equal(typeof realExports[FILTER_EXPORT], 'function', `dist-v5 provides ${FILTER_EXPORT}`);
+  assert.equal(typeof realExports[FILTER_EXPORT], 'function', `dist provides ${FILTER_EXPORT}`);
 });
 
 test('parseCssFilter and parseCssFilterChain invoke kernel spy and match adapter structures', () => {

@@ -25,7 +25,7 @@ const CRATE_DIR = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel');
 // M131: layout is linked into the unified core; the standalone layout dist is
 // retired. The unified core links abi-v3 + text-layout-v1 + sticky-v1 +
 // math-expr-v1, so the abi-v2 additive exports are present (not feature-off).
-const DIST_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const DIST_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 const ADDITIVE_EXPORTS = Object.freeze([
   'air_layout_glyphs_count',

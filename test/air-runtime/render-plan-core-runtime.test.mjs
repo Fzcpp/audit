@@ -4,7 +4,7 @@
 //
 // Covers: default kernel mode without a core failing closed; renderPlanMode
 // option validation (the retired 'js' planner value fails closed); kernel mode
-// via the committed ABI 5 core (`crates/audit-core/dist-v5/audit_core.wasm`)
+// via the committed ABI 5 core (`crates/audit-core/dist/audit_core.wasm`)
 // raw binding with frame output, cache reuse and text; render-only plan cache
 // reuse; backdrop composite draw view; fail-closed errors (no core, synthetic
 // unsupported feature, disposed adapter) with diagnostics.error +
@@ -35,7 +35,7 @@ import {
 import { RUNTIME_KERNEL_ERROR_CODES } from '../../src/air-runtime/runtime.mjs';
 import * as airRuntime from '../../src/air-runtime/index.mjs';
 
-const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)));
+const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)));
 
 const VP = Object.freeze({ width: 400, height: 300, dpr: 1 });
 

@@ -1,8 +1,8 @@
 // KT25 / M78: kernel-only verification for atlas-plan slot packing on the
-// committed unified core artifact `crates/audit-core/dist-v5/audit_core.wasm`.
+// committed unified core artifact `crates/audit-core/dist/audit_core.wasm`.
 //
 // Pins:
-//   1. the committed dist-v5 surface (322 exports / 0 imports / ABI 5) carries
+//   1. the committed dist surface (322 exports / 0 imports / ABI 5) carries
 //      `fs_atlas_plan`, `fs_atlas_plan_output_ptr`, `fs_atlas_plan_output_len`
 //      and `fs_input_ensure_capacity`; `air_style_extras_*` exports present;
 //   2. shelf packing geometry (slot placement, row wrap, arbitrary gap,
@@ -48,8 +48,8 @@ import {
   setAtlasPlanKernelProvider,
 } from '../../src/air-font/glyph-atlas.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
-const MANIFEST_URL = new URL('../../crates/audit-core/dist-v5/wasm-core-pack.manifest.json', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
+const MANIFEST_URL = new URL('../../crates/audit-core/dist/wasm-core-pack.manifest.json', import.meta.url);
 const WASM_BYTES = new Uint8Array(readFileSync(WASM_URL));
 const WASM_MODULE = new WebAssembly.Module(WASM_BYTES);
 const F32_EPS = 1e-4;
@@ -363,14 +363,14 @@ test.afterEach(() => {
   setAtlasPlanKernelProvider(INITIAL_PROVIDER);
 });
 
-test('KT25 dist-v5 surface: 322 exports / 0 imports / ABI 5 / atlas-plan functions, first 16x16 golden plan', () => {
+test('KT25 dist surface: 322 exports / 0 imports / ABI 5 / atlas-plan functions, first 16x16 golden plan', () => {
   const moduleExports = WebAssembly.Module.exports(WASM_MODULE);
   const names = moduleExports.map((entry) => entry.name).sort();
-  assert.equal(WebAssembly.Module.imports(WASM_MODULE).length, 0, 'dist-v5 must have 0 imports');
-  assert.equal(names.length, 322, 'committed dist-v5 exports exactly 322 symbols');
+  assert.equal(WebAssembly.Module.imports(WASM_MODULE).length, 0, 'dist must have 0 imports');
+  assert.equal(names.length, 322, 'committed dist exports exactly 322 symbols');
   assert.ok(names.some((name) => name.includes('air_style_extras_')), 'M591 air_style_extras_* exports present');
   for (const required of ['fs_atlas_plan', 'fs_atlas_plan_output_ptr', 'fs_atlas_plan_output_len', 'fs_input_ensure_capacity', 'fs_input_ptr', 'fs_input_capacity']) {
-    assert.ok(names.includes(required), `dist-v5 missing export ${required}`);
+    assert.ok(names.includes(required), `dist missing export ${required}`);
   }
   assert.equal(moduleExports.filter((entry) => entry.kind === 'memory').length, 1, 'single exported memory');
 
@@ -1215,7 +1215,7 @@ test('KT25 hygiene: LF sources, no forbidden imports, ABI pins, artifact sha256,
   assert.equal(glyphAtlasSource.includes('\r'), false, 'glyph-atlas.mjs must be LF only');
   assert.equal(glyphAtlasSource.includes('node:'), false, 'glyph-atlas.mjs must have no node: imports');
 
-  assert.equal(ATLAS_PLAN_ABI.ARTIFACT, 'crates/audit-core/dist-v5/audit_core.wasm');
+  assert.equal(ATLAS_PLAN_ABI.ARTIFACT, 'crates/audit-core/dist/audit_core.wasm');
   assert.equal(ATLAS_PLAN_ABI.FEATURE, 'atlas-plan');
   assert.equal(ATLAS_PLAN_ABI.MAX_GLYPHS, 262144);
   assert.equal(ATLAS_PLAN_ABI.HEADER_WORDS, 3);
@@ -1231,7 +1231,7 @@ test('KT25 hygiene: LF sources, no forbidden imports, ABI pins, artifact sha256,
   assert.equal(manifest.core, 'audit_core.wasm');
   assert.equal(manifest.files[0].originalBytes, 2957985);
   const sha256 = sha256Hex(WASM_BYTES);
-  assert.equal(sha256, manifest.files[0].sha256, 'dist-v5 bytes must match the pack manifest sha256');
+  assert.equal(sha256, manifest.files[0].sha256, 'dist bytes must match the pack manifest sha256');
 
   // Determinism: repeated calls on one instance and on two fresh instances
   // produce identical raw words.

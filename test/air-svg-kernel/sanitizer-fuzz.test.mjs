@@ -18,7 +18,7 @@ import { runRust, STATUS_OK } from './svg-kernel-wasm.mjs';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
-const coreBytes = readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const coreBytes = readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 const unifiedCore = loadCoreWasm({
   wasmBytes: new Uint8Array(coreBytes.buffer, coreBytes.byteOffset, coreBytes.byteLength).slice(),
   abi: 5,

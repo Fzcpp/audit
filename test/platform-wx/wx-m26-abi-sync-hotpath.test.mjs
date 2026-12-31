@@ -23,7 +23,7 @@ import {
 import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from '../../src/platform/wx/wx-entry.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const CORE_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const CORE_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 const LOADER_SRC = fs.readFileSync(path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-wasm-loader.mjs'), 'utf8');
 const BOOT_SRC = fs.readFileSync(path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-air-boot.mjs'), 'utf8');
 const ENGINE_ENTRY_SRC = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'wx-build', 'engine-entry.mjs'), 'utf8');
@@ -40,7 +40,7 @@ function fakeExports(names) {
   return out;
 }
 
-test('M26/M223/M232/M256/M386/M446: the audit-core profiles match the committed dist-v5 core (ABI v5 unified profile)', () => {
+test('M26/M223/M232/M256/M386/M446: the audit-core profiles match the committed dist core (ABI v5 unified profile)', () => {
   const coreBytes = fs.readFileSync(CORE_DIST);
   assert.ok(coreBytes.length > 0, 'core dist must exist and be non-empty');
   assert.deepEqual(
@@ -56,13 +56,13 @@ test('M26/M223/M232/M256/M386/M446: the audit-core profiles match the committed 
   const coreModule = new WebAssembly.Module(coreBytes);
   const distEntries = WebAssembly.Module.exports(coreModule);
   const distNames = distEntries.map((e) => e.name);
-  assert.equal(distNames.length, 322, 'committed dist-v5 exports 322 names');
-  assert.equal(distEntries.filter((e) => e.kind === 'function').length, 321, 'committed dist-v5 exports 321 functions');
-  assert.equal(distEntries.filter((e) => e.kind === 'memory').length, 1, 'committed dist-v5 exports exactly one memory');
-  assert.equal(distEntries.filter((e) => e.kind === 'global').length, 0, 'committed dist-v5 exports 0 linker globals');
+  assert.equal(distNames.length, 322, 'committed dist exports 322 names');
+  assert.equal(distEntries.filter((e) => e.kind === 'function').length, 321, 'committed dist exports 321 functions');
+  assert.equal(distEntries.filter((e) => e.kind === 'memory').length, 1, 'committed dist exports exactly one memory');
+  assert.equal(distEntries.filter((e) => e.kind === 'global').length, 0, 'committed dist exports 0 linker globals');
   assert.equal(AUDIT_CORE_EXPORTS.length, 322, 'pinned audit-core surface is 322 exports');
-  for (const name of AUDIT_CORE_V5_REQUIRED_EXPORTS) assert.ok(distNames.includes(name), 'committed dist-v5 carries required export ' + name);
-  for (const name of distNames) assert.ok(AUDIT_CORE_V5_EXPORTS.includes(name), 'committed dist-v5 export ' + name + ' is inside the pinned allowed surface');
+  for (const name of AUDIT_CORE_V5_REQUIRED_EXPORTS) assert.ok(distNames.includes(name), 'committed dist carries required export ' + name);
+  for (const name of distNames) assert.ok(AUDIT_CORE_V5_EXPORTS.includes(name), 'committed dist export ' + name + ' is inside the pinned allowed surface');
   assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core']);
   assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, AUDIT_CORE_EXPORTS.length);
   assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, 322);

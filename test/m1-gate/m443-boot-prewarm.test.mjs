@@ -60,7 +60,7 @@ import {
 const AUDIT_DIR = fileURLToPath(new URL('../..', import.meta.url));
 const RUNNER_PATH = path.join(AUDIT_DIR, 'tools', 'm1', 'formal-window-run.mjs');
 const LAUNCH_PATH = path.join(AUDIT_DIR, 'tools', 'm1', 'formal-window-launch.mjs');
-const LAYOUT_WASM_PATH = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const LAYOUT_WASM_PATH = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 const TOKEN = 'm443-boot-token-0123456789abcdef01234567';
 
 const RUNNER_RESULT_KEYS_LITERAL = [

@@ -38,7 +38,7 @@ test('ported Rust files carry typora c8b2f04 PolyForm attribution header and cra
   // M131: the standalone layout dist is retired; layout is linked into the
   // unified core artifact instead.
   assert.equal(existsSync(path.join(CRATE_DIR, 'dist', 'audit_layout_kernel.wasm')), false);
-  assert.ok(existsSync(path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm')));
+  assert.ok(existsSync(path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm')));
   assert.ok(existsSync(path.join(CRATE_DIR, 'Cargo.lock')));
 });
 

@@ -1,7 +1,7 @@
 /**
  * M511 PARSE-1d value core adapter: fail-closed JS bridge over the M489
  * `values-parse` Rust kernel ABI (`air_style_value_*` exports linked into
- * the unified core `crates/audit-core/dist-v5/audit_core.wasm`).
+ * the unified core `crates/audit-core/dist/audit_core.wasm`).
  *
  * The adapter consumes an injected `{ exports, memory }` binding (or a raw
  * wasm exports table carrying `memory`). The binding is validated once at

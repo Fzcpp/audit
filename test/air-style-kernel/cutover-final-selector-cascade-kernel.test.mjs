@@ -1,7 +1,7 @@
 /**
  * M57: kernel-only verification of style-kernel selector matching, specificity,
  * cascade, computed values and fail-closed behavior against the committed
- * unified core `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5, 322 exports,
+ * unified core `crates/audit-core/dist/audit_core.wasm` (ABI 5, 322 exports,
  * 0 imports) in this worktree.
  *
  * Every assertion is made through the Rust kernel surfaces directly:
@@ -63,10 +63,10 @@ import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rul
 import { append, doc, el } from '../air-style/helpers.mjs';
 
 const DIST_V5_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const DIST_V5_MANIFEST_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/wasm-core-pack.manifest.json', import.meta.url),
+  new URL('../../crates/audit-core/dist/wasm-core-pack.manifest.json', import.meta.url),
 );
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 
@@ -1171,7 +1171,7 @@ test('M57 adapter cross-checks: value-core, inline-core, query-core and provider
   // query-core adapter: Rust selector query kernel over a VQ1 snapshot.
   const queryAdapter = createQueryCoreAdapter({ core: { exports: CORE.exports, memory: CORE.memory } });
   try {
-    assert.ok(queryAdapter !== null, 'query adapter binds to dist-v5 selector-query surface');
+    assert.ok(queryAdapter !== null, 'query adapter binds to dist selector-query surface');
     assert.equal(queryAdapter.name, 'query-core-adapter');
     const vdoc = createVirtualDocument();
     vdoc.body.innerHTML = '<div id="root" class="wrap item"><ul id="list"><li id="a" class="item card" data-n="1">one</li><li id="b" class="card" data-n="2">two</li><li id="c" class="item card" data-n="3">three</li></ul><p id="note" class="card">note</p></div>';
@@ -1846,15 +1846,15 @@ test('M57 negative: kernel row errors and facade lifecycle fail closed', () => {
   }
 });
 
-test('M57 hygiene: dist-v5 pin, determinism, LF and no values/resolver imports', () => {
+test('M57 hygiene: dist pin, determinism, LF and no values/resolver imports', () => {
   const exports = CORE.exports;
 
-  // Committed dist-v5 pin: sha256 matches manifest, 0 imports, 322 exports (321 functions).
+  // Committed dist pin: sha256 matches manifest, 0 imports, 322 exports (321 functions).
   const manifest = JSON.parse(readFileSync(DIST_V5_MANIFEST_PATH, 'utf8'));
   const sha256 = createHash('sha256').update(DIST_V5_BYTES).digest('hex');
-  assert.equal(sha256, manifest.files[0].sha256, 'dist-v5 sha256 matches wasm-core-pack manifest');
+  assert.equal(sha256, manifest.files[0].sha256, 'dist sha256 matches wasm-core-pack manifest');
   assert.deepEqual(Array.from(DIST_V5_BYTES.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00], 'wasm magic + version 1');
-  assert.deepEqual(WebAssembly.Module.imports(DIST_V5_MODULE), [], 'dist-v5 has 0 imports');
+  assert.deepEqual(WebAssembly.Module.imports(DIST_V5_MODULE), [], 'dist has 0 imports');
   const exportInfo = WebAssembly.Module.exports(DIST_V5_MODULE);
   assert.equal(exportInfo.length, 322, '322 total exports');
   assert.equal(exportInfo.filter((entry) => entry.kind === 'function').length, 321, '321 functions');

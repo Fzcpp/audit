@@ -1,7 +1,7 @@
-// Core ABI v5 handoff segments end-to-end against the committed dist-v5 core
+// Core ABI v5 handoff segments end-to-end against the committed dist core
 // (air_core_abi_version() === 5, caps 0x7ffffffe, CAP_ARENA_HANDOFF 0x1000).
 //
-//   - Core ABI5 style segments: the dist-v5 `air_style_*` session publishes
+//   - Core ABI5 style segments: the dist `air_style_*` session publishes
 //     STYLE_ROWS (kind 1) + STYLE_UST1 (kind 2) with byte parity to staged
 //     kernel outputs; `createCoreHandoffBinding` reads descriptors/bytes over
 //     a single shared memory and enforces fail-closed validation, staleness
@@ -10,7 +10,7 @@
 //     bridge segments, provider proof with poisoned staged getters, session
 //     lifecycle, handoffRequired / missing-export / bad-kind fail-closed
 //     negatives, and standalone non-handoff capability checks.
-//   - Layout consumer (`air-layout/rust-layout.mjs`) consumes dist-v5
+//   - Layout consumer (`air-layout/rust-layout.mjs`) consumes dist
 //     STYLE_ROWS / STYLE_UST1 segments with box parity to the staged path,
 //     publishes LAYOUT_TREE_LINKS (11) + LAYOUT_CHILDREN (12) and siblings,
 //     and fails closed with typed errors on stale/invalid segment ids.
@@ -52,7 +52,7 @@ import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { CORPUS_RULES, VIEWPORT, buildCorpus } from '../air-style-kernel/corpus.mjs';
 
-const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 
 function readBytes(url) {
   const buf = readFileSync(url);
@@ -126,7 +126,7 @@ function stageBytes(ex, bytes) {
 }
 
 /**
- * Drive the committed dist-v5 style namespace directly on its own session,
+ * Drive the committed dist style namespace directly on its own session,
  * publish handoff segments and return the live ids plus staged reference
  * outputs (captured before any further calls).
  */
@@ -177,7 +177,7 @@ function publishDistV5StyleSegments({ rules = EMPTY_RULES, tree, publish = true 
   }
 }
 
-/** Bridge over the dist-v5 style namespace without core probes (handoff-capable). */
+/** Bridge over the dist style namespace without core probes (handoff-capable). */
 function createCoreStyleSurfaceBridge(core = loadCoreV5()) {
   const exportsObj = { ...core.exports };
   delete exportsObj.air_core_abi_version;
@@ -229,7 +229,7 @@ function expectHandoffError(fn, code) {
 }
 
 // ---------------------------------------------------------------------------
-// ABI5 handoff registry + dist-v5 style producer
+// ABI5 handoff registry + dist style producer
 // ---------------------------------------------------------------------------
 
 test('handoff binding enforces ABI5-only core profile, CAP_ARENA_HANDOFF and shared memory', () => {
@@ -244,7 +244,7 @@ test('handoff binding enforces ABI5-only core profile, CAP_ARENA_HANDOFF and sha
   assert.equal(CORE_HANDOFF_CAPABILITY, 0x1000);
   assert.equal(CORE_HANDOFF_KNOWN_CAPABILITIES, 0x7ffffffe);
   assert.deepEqual([...CORE_HANDOFF_SUPPORTED_ABI_VERSIONS], [5]);
-  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
+  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist/audit_core.wasm');
 
   const hb = handoffBinding(core);
   assert.equal(hb.abiVersion, 5);
@@ -288,20 +288,20 @@ test('handoff binding enforces ABI5-only core profile, CAP_ARENA_HANDOFF and sha
   }
 });
 
-test('dist-v5 style producer publishes STYLE_ROWS/STYLE_UST1 segments with byte parity and fail-closed staleness', () => {
+test('dist style producer publishes STYLE_ROWS/STYLE_UST1 segments with byte parity and fail-closed staleness', () => {
   const core = loadCoreV5();
   assert.ok((core.capabilities & CORE_NAMESPACE_CAPABILITY.style) !== 0);
   assert.ok((core.capabilities & CORE_NAMESPACE_CAPABILITY.arena) !== 0);
   for (const name of STYLE_KERNEL_HANDOFF_EXPORTS) {
-    assert.equal(typeof core.exports[name], 'function', `dist-v5 exports ${name}`);
+    assert.equal(typeof core.exports[name], 'function', `dist exports ${name}`);
   }
 
   const hb = handoffBinding(core);
   const scratch = scratchResolver(core);
   const scene = publishDistV5StyleSegments({ rules: CORPUS_RULES_BYTES, tree: CORPUS_TREE_BYTES });
   try {
-    assert.ok(scene.count > 0, 'dist-v5 corpus resolved nodes');
-    assert.ok(scene.sideBytes.length > 0, 'dist-v5 side bytes emitted');
+    assert.ok(scene.count > 0, 'dist corpus resolved nodes');
+    assert.ok(scene.sideBytes.length > 0, 'dist side bytes emitted');
     const rowsDesc = hb.desc(scene.rowsId, scratch);
     assert.equal(rowsDesc.kind, SEGMENT_KIND.STYLE_ROWS);
     assert.equal(rowsDesc.slotName, 'STYLE');
@@ -524,7 +524,7 @@ test('style bridge handoff surfaces fail closed on missing handoff exports, miss
 });
 
 // ---------------------------------------------------------------------------
-// Layout consumer chain on dist-v5 handoff segments
+// Layout consumer chain on dist handoff segments
 // ---------------------------------------------------------------------------
 
 function gridSceneAst() {
@@ -543,7 +543,7 @@ function gridSceneAst() {
   };
 }
 
-test('layout consumer on dist-v5 handoff segments matches staged boxes and publishes layout segments', () => {
+test('layout consumer on dist handoff segments matches staged boxes and publishes layout segments', () => {
   const core = loadCoreV5();
   const hb = handoffBinding(core);
   const scratch = scratchResolver(core);

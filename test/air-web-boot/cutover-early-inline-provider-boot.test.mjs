@@ -1,5 +1,5 @@
 // BOOTFIX cutover regression: inline + value kernel adapter providers must be
-// bound on the loaded ABI v5 dist-v5 unified core BEFORE air-web-boot builds the
+// bound on the loaded ABI v5 dist unified core BEFORE air-web-boot builds the
 // initial VirtualDocument (`buildDocumentFromHtml`) and runs page scripts via
 // webhost `runScripts` (both precede `createAir1RuntimeAssembly`).
 //
@@ -10,7 +10,7 @@
 //      `document.createElement`, `element.style.setProperty`,
 //      `element.style.cssText` (setter + getter via `serialize_entries`) and 2D
 //      canvas color draws succeed and match direct inline/value kernel oracles.
-//   2. Kernel spies on dist-v5 `air_style_inline_parse_css_text`,
+//   2. Kernel spies on dist `air_style_inline_parse_css_text`,
 //      `air_style_inline_set_property` and `air_style_value_parse_color` prove
 //      the pre-assembly script phase executes the kernel exports from the boot's
 //      loaded core, with module providers already installed before scripts run.
@@ -57,7 +57,7 @@ import {
 
 const BASE = 'https://games.test/cutover-early/index.html';
 const CORE_URL = resolveCoreWasmUrl(BASE);
-const CORE_BYTES = readDist('crates/audit-core/dist-v5/audit_core.wasm');
+const CORE_BYTES = readDist('crates/audit-core/dist/audit_core.wasm');
 const CORE_RAW_EXPORTS = new WebAssembly.Instance(new WebAssembly.Module(CORE_BYTES), {}).exports;
 const CSS_TEXT = 'margin: 1px 2px; color: rgb(10, 20, 30)';
 const HTML_WITH_STYLE = `<html><body><div id="box" style="${CSS_TEXT}">box</div><script>bootfixProbe</script></body></html>`;
@@ -138,7 +138,7 @@ function baseOptions(overrides = {}) {
   };
 }
 
-test('cutover early provider boot: default fetch loads dist-v5 core before HTML style parse and pre-assembly scripts', async () => {
+test('cutover early provider boot: default fetch loads dist core before HTML style parse and pre-assembly scripts', async () => {
   setInlineCoreAdapterProvider(null);
   setValueCoreAdapterProvider(null);
   const oracle = makeKernelOracles();
@@ -206,7 +206,7 @@ test('cutover early provider boot: default fetch loads dist-v5 core before HTML 
   try {
     await boot.init();
     assert.equal(boot.state, 'ready');
-    assert.deepEqual(fetchCalls, [CORE_URL], 'boot fetched only the dist-v5 unified core candidate');
+    assert.deepEqual(fetchCalls, [CORE_URL], 'boot fetched only the dist unified core candidate');
     assert.ok(boot.core, 'unified core exposed on boot');
     assert.ok(boot.runtimeHandle, 'real AIR1 assembly handle created after pre-assembly script phase');
 
@@ -248,7 +248,7 @@ test('cutover early provider boot: default fetch loads dist-v5 core before HTML 
   );
 });
 
-test('cutover early provider boot: kernel spies prove pre-assembly script phase uses the boot dist-v5 core exports', async () => {
+test('cutover early provider boot: kernel spies prove pre-assembly script phase uses the boot dist core exports', async () => {
   const counts = { parseCssText: 0, setProperty: 0, serialize: 0, valueParseColor: 0 };
   const spiedExports = makeSpiedCoreExports(counts);
   const sentinels = makeSentinelAdapters();
@@ -294,10 +294,10 @@ test('cutover early provider boot: kernel spies prove pre-assembly script phase 
     assert.notEqual(seenInScript.valueProvider, null);
     assert.notEqual(seenInScript.valueProvider, sentinels.value, 'boot replaced sentinel value provider before runScripts');
 
-    assert.ok(counts.parseCssText > seenInScript.parseBefore, 'script cssText assignment called dist-v5 parse_css_text export');
-    assert.ok(counts.setProperty > seenInScript.setBefore, 'script setProperty called dist-v5 set_property export');
-    assert.ok(counts.serialize > 0, 'script cssText getter called dist-v5 serialize_entries export');
-    assert.ok(counts.valueParseColor > seenInScript.valueBefore, 'pre-assembly canvas color draw called dist-v5 value parse_color export');
+    assert.ok(counts.parseCssText > seenInScript.parseBefore, 'script cssText assignment called dist parse_css_text export');
+    assert.ok(counts.setProperty > seenInScript.setBefore, 'script setProperty called dist set_property export');
+    assert.ok(counts.serialize > 0, 'script cssText getter called dist serialize_entries export');
+    assert.ok(counts.valueParseColor > seenInScript.valueBefore, 'pre-assembly canvas color draw called dist value parse_color export');
     assert.equal(boot.core.exports.air_style_inline_parse_css_text !== undefined, true);
     const activeAdapter = resolveInlineCoreAdapter();
     assert.ok(activeAdapter && typeof activeAdapter.parseCssText === 'function');

@@ -343,7 +343,7 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
    - **ABI 1–4 profiles**（旧 ABI 1/2/3/4 profile 常量表、分支、loader 兼容判断与测试 profile 参数）——唯一权威 ABI profile 以实时契约文件为准（当前 ABI 5）；
    - 已退役的多 rev / 多版本解码兼容分支——格式/schema 升版后旧 rev 解码分支同步删除，只保留当前唯一 rev；
    - 已退役的 standalone dist wasm 二进制（不再被终态加载链引用的独立 wasm 及 `.br`/manifest 副本；仍在役 crate 的 `dist/*.wasm` 按其自身终态职责处理）；
-   - 历史 profile 目录命名（清理旧 `dist-v1..v4`（含旧 ABI 1 `dist` 档）目录后将 `dist-v5` 归一化为唯一权威 `crates/audit-core/dist`），并在**同一波次/同一提交原子更新全部代码、loader、构建脚本、测试、打包配置与 manifest 引用**，严禁留下悬空引用或长期 `dist-vN` 并存；
+   - 历史 profile 目录命名（已清理旧 `dist-v1..v4`（含旧 ABI 1 `dist` 档）目录并将 `dist-v5` 归一化为唯一权威 `crates/audit-core/dist`），并在**同一波次/同一提交原子更新全部代码、loader、构建脚本、测试、打包配置与 manifest 引用**，严禁留下悬空引用或长期 `dist-vN` 并存；
    - 已删契约的过时测试与测试专用死 oracle（如 `test/air-contracts/oracle/v1-style-contract-oracle.mjs`、legacy `test/air-runtime/oracle/render-plan-oracle.mjs`，随其所服务的旧契约退役一并删除）；
    - 被取代的文档快照块（执行指令文件中已被取代的历史坐标/速查块物理删除，历史追溯走 git 历史）。
 3. **迁移期允许回归（仅限仍保留的终态契约测试）**：默认路径切换、删旧双轨/旧格式/旧适配器、输入 staging 改造引起的**仍保留的终态测试**转红或临时退化允许存在，由 worker 在交付报告（及获 scope 授权的台账任务在 `docs/09` §0.1i）如实登记，架构收敛后统一修绿；**已删契约的测试直接随契约删除**，不得用「跳过/容忍失败」把已判死刑的旧契约测试永久留在树里或 backlog 里。严禁隐瞒回归或把红测写成通过。
@@ -351,7 +351,7 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 5. **评审阻塞面收窄为四类（ABI 契约按现行 ABI 5 统一核心核验）**：终态迁移期间评审**只阻塞四类问题**：① **架构偏离**（新增 JS 重复计算、保留/引入终态已判死刑的双轨或兼容开关或 ABI 1–4/JS mode 回退、偏离 ADR-030/ADR-028 终态）；② **数据完整性**（错误编码、静默截断/丢数据、非法输入 fail-open）；③ **内存安全**（越界、悬垂/过期指针、`memory.grow` 后旧视图、`Vec::from_raw_parts` 接管共享指针、`static mut`）；④ **ABI 契约**——以**现行 ABI 5 统一核心**为唯一基准：
    - **唯一 ABI profile = ABI 5**（`CORE_ABI_VERSION = 5`，`CORE_ABI_VERSIONS` 仅 `[5]`；ABI 1–4 已退役，重新引入 `abi 1..4` 多 profile 或兼容分支属架构/ABI 偏离）；
    - **能力掩码 `caps = 0x7ffffffe`**（`KNOWN_MASK = 0x7ffffffe`，bits 1..30；bit 0 保留必须为 0，mask 之外未知位拒绝，不得宽松 mask 掉未知位）；
-   - **产物路径以实时 loader 为准**：当前 `src/air-kernel-core/core-loader.mjs` `CORE_WASM_RELATIVE_PATH = 'crates/audit-core/dist-v5/audit_core.wasm'`（ADR-033 目录归一波次后由 `core-loader.mjs` 实时指向唯一权威 `crates/audit-core/dist`，以 live loader 为准）；
+   - **产物路径以实时 loader 为准**：`src/air-kernel-core/core-loader.mjs` `CORE_WASM_RELATIVE_PATH = 'crates/audit-core/dist/audit_core.wasm'`（ADR-033 目录归一已完成，由 `core-loader.mjs` 实时指向唯一权威 `crates/audit-core/dist`，以 live loader 为准）；
    - **导出数量与导出面读 live pin，不写死数字**：函数导出表/必需导出表/数量实时读取 `src/air-kernel-core/core-loader.mjs`（`CORE_FUNCTION_EXPORTS_V5` / `CORE_REQUIRED_EXPORTS_V5` / `CORE_FUNCTION_EXPORT_COUNT`），门禁 pin 读取 `tools/air-core-gate/core-gate.mjs`（`EXPECTED_EXPORTS` / `EXPECTED_EXPORT_COUNT`）并用 `node tools/air-core-gate/check-core.mjs <core.wasm> --abi 5 --probe-abi` 实测核验；**严禁把历史 `112 exports` 或任一静态导出数（如 291）硬编码成现行门阈值**——后续链接波次（如 Mission A 等）会增加导出，导出面随权威 core 重编与 pin 同步原子更新；
    - 其余 ABI 不变量：`0 imports`、单一 `memory`、`.wasm.br` 孪生与 `.wasm` 逐字节往返一致、`air_core_abi_version()=5` / `air_core_capabilities()` 与 `0x7ffffffe` 契约一致、协议线格式与跨语言 codec 兼容。
    代码风格、覆盖面不足、测试缺失、性能/计时红测与文档措辞**不作为阻塞项**（可作 P2 附注）。

@@ -9,7 +9,7 @@ import { createLayoutEngine, createWasmLayoutAdapter } from '../../src/air-layou
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 
 const WASM_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 
 function len(spec) {

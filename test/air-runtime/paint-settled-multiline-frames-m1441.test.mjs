@@ -16,7 +16,7 @@
 // paint-text-offset-double-center-1.test.mjs).
 //
 // Kernel-only runtime: the mock scene binds the committed unified core
-// `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5) as `renderPlanCore` and
+// `crates/audit-core/dist/audit_core.wasm` (ABI 5) as `renderPlanCore` and
 // serves 128-word StyleRecord v2 rows; the real assembly injects the same core
 // as `unifiedCore` with baked APR1 `precompiledRules` bytes.
 import '../air-layout/wasm-default.mjs';
@@ -39,7 +39,7 @@ const { bakeCssTextsToPrecompiledTable } = await import('../../tools/air-compile
 const { encodeFontAsset } = await import('../../src/air-font/font-asset.mjs');
 
 const CORE_WASM = new Uint8Array(readFileSync(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 ));
 const CORE_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
 const CORE_BINDING = { exports: CORE_INSTANCE.exports, memory: CORE_INSTANCE.exports.memory };

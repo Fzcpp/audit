@@ -58,7 +58,7 @@ export function usageText() {
     'Usage:',
     '  node tools/air-core-gate/check-core.mjs <core.wasm> [--abi 5] [--br-required|--br-auto|--br-off] [--expect-file <json>] [--probe-abi] [--json-out <path>] [--allow-reports-write]',
     '',
-    'Checks (fail-closed): magic/version, 0 imports, single memory, expected exports (only ABI 5 / dist-v5: pinned 322 = 321 functions + memory, exact single surface; ABI 1-4 profiles are retired), brotli twin, optional ABI probe asserting abi 5 / caps 0x7ffffffe.',
+    'Checks (fail-closed): magic/version, 0 imports, single memory, expected exports (only ABI 5 / dist: pinned 322 = 321 functions + memory, exact single surface; ABI 1-4 profiles are retired), brotli twin, optional ABI probe asserting abi 5 / caps 0x7ffffffe.',
     '',
     'Twin lookup: <input>.wasm.br next to the input. Default --br-auto: absent twin passes, present twin must round-trip.',
     '',

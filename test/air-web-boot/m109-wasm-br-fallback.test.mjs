@@ -443,7 +443,7 @@ test('M109 loader.fetchWasm integrates with pending tracking (whenReady drains a
 test('M109 boot: unified core loads from .wasm.br when the plain candidate 404s (real assembly)', async () => {
   const html = '<html><body><div class="x">x</div></body></html>';
   const BASE = 'https://games.test/m109/index.html';
-  const CORE_PLAIN = 'https://games.test/crates/audit-core/dist-v5/audit_core.wasm';
+  const CORE_PLAIN = 'https://games.test/crates/audit-core/dist/audit_core.wasm';
   const CORE_BR = `${CORE_PLAIN}.br`;
   const coreBytes = readCoreWasm();
   const coreBr = brotli(coreBytes, 1);

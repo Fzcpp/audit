@@ -7,7 +7,7 @@
  *   - 通过 `createAirGameBoot` 在 VirtualDocument 单树上运行原游戏整页（新 Rust ABI v2
  *     布局 + WebGL2 统一 pass 图），真实页面 DOM 只由引擎创建的唯一 `#air-canvas` 组成；
  *   - wasm 源只有统一持久核心 ABI v5 `audit_core.wasm`（`../__engine/crates/audit-core/
- *     dist-v5/audit_core.wasm`，plain 优先、失败后回退 `.wasm.br`）：经 core-loader 校验/
+ *     dist/audit_core.wasm`，plain 优先、失败后回退 `.wasm.br`）：经 core-loader 校验/
  *     实例化得到 `{ exports, memory, capabilities }` handle，以 `unifiedCore` 交给
  *     `createAirGameBoot` 并转发装配层（layout/font/render 能力由同一核心提供）；不再
  *     抓取任何独立 layout / font-shaper 内核 dist。退役的
@@ -47,7 +47,7 @@ export const ADAPTER_ERROR_ELEMENT_ID = 'air-adapter-error';
 export const MIN_ADAPTER_DPR = 1;
 export const MAX_ADAPTER_DPR = 2;
 export const FALLBACK_VIEWPORT = Object.freeze({ width: 1280, height: 720, dpr: 1 });
-export const CORE_WASM_REL_PATH = 'crates/audit-core/dist-v5/audit_core.wasm';
+export const CORE_WASM_REL_PATH = 'crates/audit-core/dist/audit_core.wasm';
 
 /** 统一核心 ABI v5：abi 5 + 完整 0x7ffffffe capability 掩码（required+known）。 */
 export const CORE_ABI_VERSION = 5;

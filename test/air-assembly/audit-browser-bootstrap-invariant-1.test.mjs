@@ -14,7 +14,7 @@ import {
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 
-const DIST_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const DIST_V5_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const distV5Bytes = new Uint8Array(readFileSync(fileURLToPath(DIST_V5_URL)));
 const distV5Exports = new WebAssembly.Instance(
   new WebAssembly.Module(distV5Bytes),

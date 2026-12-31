@@ -8,7 +8,7 @@
 // renderFrame(16) with HOST_SAMPLER_KERNEL.
 //
 // All core bindings read the committed ABI 5 core
-// (`crates/audit-core/dist-v5/audit_core.wasm`).
+// (`crates/audit-core/dist/audit_core.wasm`).
 //
 // Regression coverage:
 //   - plain 12-array side tables (JS resolver shape) keep working;
@@ -39,7 +39,7 @@ import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 const { bakeCssTextsToPrecompiledTable } = await import('../../tools/air-compiler/bake-rules.mjs');
 const { createBackdropCapableGL2, createFakePlatform, createMockGL2 } = await import('../air-assembly/helpers.mjs');
 
-const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)));
+const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)));
 
 function instantiate(bytes) {
   const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});

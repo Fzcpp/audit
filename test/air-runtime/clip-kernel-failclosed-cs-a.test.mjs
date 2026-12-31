@@ -13,7 +13,7 @@
 //      `code: 'CLIP_PATH_KERNEL_ERROR'`, error message carries the kernel fault
 //      prefix/reason, the renderer is never asked to draw (no unclipped draw
 //      items), diagnostics/stats record the failed frame;
-//   c) a valid kernel clip (real dist-v5 core) and a clean no-clip element /
+//   c) a valid kernel clip (real dist core) and a clean no-clip element /
 //      clean null kernel result still render normally in the same frame.
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -34,7 +34,7 @@ import {
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 
 const V5_WASM = new Uint8Array(
-  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 const V5_CORE = (() => {
   const instance = new WebAssembly.Instance(new WebAssembly.Module(V5_WASM), {});
@@ -74,7 +74,7 @@ function assertKernelFault(error, label, expectedReason) {
   return true;
 }
 
-// Full runtime rig: root + clipped `.card` + unclipped `.plain`, real dist-v5
+// Full runtime rig: root + clipped `.card` + unclipped `.plain`, real dist
 // unified core, real style-kernel facade through the shared test harness. The
 // clip kernel installed via `configureClipPathKernel` is the module-global
 // adapter that `attachResolvedClipPath` consults while the runtime resolves

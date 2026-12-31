@@ -13,7 +13,7 @@
 //     and covers corpus parity + the negative matrix.
 //
 // M131: the committed layout dist is retired and layout is linked into the
-// unified core (`crates/audit-core/dist-v5/audit_core.wasm`), which already
+// unified core (`crates/audit-core/dist/audit_core.wasm`), which already
 // carries the abi-v3 handoff exports; the wasm-level assertions below probe
 // that unified core artifact.
 import test from 'node:test';
@@ -25,7 +25,7 @@ import { fileURLToPath } from 'node:url';
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
 const CRATE_DIR = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel');
-const DIST_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const DIST_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 const VS_WASM = path.join(AUDIT_DIR, 'out', 'abi-v3-layout', 'audit_layout_kernel.wasm');
 
 const V3_EXPORTS = Object.freeze([

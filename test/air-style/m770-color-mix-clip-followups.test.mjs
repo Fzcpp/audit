@@ -6,7 +6,7 @@ import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.m
 
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
   new WebAssembly.Module(
-    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url))),
   ),
   {},
 ).exports;

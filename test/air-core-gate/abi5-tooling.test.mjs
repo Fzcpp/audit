@@ -1,5 +1,5 @@
 // ABI 5-only tooling / gate tests (ported from retired abi-v2-tooling.test.mjs).
-// Pure Node, no Rust toolchain invocation: uses committed dist-v5 and synthetic
+// Pure Node, no Rust toolchain invocation: uses committed dist and synthetic
 // fixtures, and checks core-gate / check-core / verify-wasm / build-wasm ABI 5
 // profile selection and fail-closed negatives.
 
@@ -58,7 +58,7 @@ const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
 const VERIFY_CLI = path.join(AUDIT_DIR, 'crates', 'audit-core', 'scripts', 'verify-wasm.mjs');
 const BUILD_CLI = path.join(AUDIT_DIR, 'crates', 'audit-core', 'scripts', 'build-wasm.mjs');
 const CHECK_CORE_CLI = path.join(AUDIT_DIR, 'tools', 'air-core-gate', 'check-core.mjs');
-const V5_CORE_DIST = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const V5_CORE_DIST = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 const V5_HOST_EXPORTS = Object.freeze([
   { name: 'memory', kind: 'memory' },
@@ -183,7 +183,7 @@ test('ABI 5 expected tables: core-gate 321+1=322, verify-wasm 322, caps 0x7fffff
   assert.equal(CORE_NAMESPACE_PREFIX_V5.arena, 'air_arena_');
 });
 
-test('ABI 5 verifyCoreWasm and verify-wasm CLI --abi 5 accept dist-v5 and reject wrong abi/caps/surface', () => {
+test('ABI 5 verifyCoreWasm and verify-wasm CLI --abi 5 accept dist and reject wrong abi/caps/surface', () => {
   const bytes = readV5Dist();
   const verified = verifyCoreWasm(bytes, { abi: 5 });
   assert.equal(verified.abi, 5);
@@ -234,7 +234,7 @@ test('ABI 5 verifyCoreWasm and verify-wasm CLI --abi 5 accept dist-v5 and reject
   });
 });
 
-test('ABI 5 build-wasm args and --verify-only CLI select dist-v5 without any --features flag', () => {
+test('ABI 5 build-wasm args and --verify-only CLI select dist without any --features flag', () => {
   const args = parseBuildArgs(['--abi', '5', '--out-dir', path.join('out', 'custom-v5'), '--deterministic']);
   assert.equal(args.abi, 5);
   assert.equal(args.deterministic, true);
@@ -242,7 +242,7 @@ test('ABI 5 build-wasm args and --verify-only CLI select dist-v5 without any --f
 
   const defaultOut = parseBuildArgs(['--abi=5']);
   assert.equal(defaultOut.abi, 5);
-  assert.ok(defaultOut.outDir.endsWith(path.join('crates', 'audit-core', 'dist-v5')));
+  assert.ok(defaultOut.outDir.endsWith(path.join('crates', 'audit-core', 'dist')));
 
   const cargoArgs = buildCargoArgs({ abi: 5 });
   assert.ok(cargoArgs.includes('--locked'));
@@ -270,7 +270,7 @@ test('ABI 5 build-wasm args and --verify-only CLI select dist-v5 without any --f
   });
 });
 
-test('ABI 5 core-gate passes synthetic 322-export abi 5 / 0x7ffffffe module and dist-v5', async () => {
+test('ABI 5 core-gate passes synthetic 322-export abi 5 / 0x7ffffffe module and dist', async () => {
   const report = await evaluateCoreGate(syntheticWasm(), { abi: 5, probeAbi: true, brMode: 'off' });
   assert.equal(report.pass, true, JSON.stringify(report.failures));
   assert.deepEqual(report.failures, []);

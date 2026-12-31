@@ -47,7 +47,7 @@ import {
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 
 const WASM = new Uint8Array(fs.readFileSync(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 ));
 const CORE_V5_EXPORTS = new WebAssembly.Instance(new WebAssembly.Module(WASM), {}).exports;
 const UNIFIED_CORE_V5 = { exports: CORE_V5_EXPORTS, memory: CORE_V5_EXPORTS.memory };

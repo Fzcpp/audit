@@ -1,7 +1,7 @@
 /**
  * M160 VALCUT VC1: table-style, transform-percent and style-record-v2-emit
  * evaluate exclusively through the bound value core adapter (real unified core
- * `crates/audit-core/dist-v5/audit_core.wasm`), with zero `values.mjs` imports
+ * `crates/audit-core/dist/audit_core.wasm`), with zero `values.mjs` imports
  * and no JS fallback: an unbound adapter fails closed with a typed
  * `ValueCoreAdapterError`.
  *
@@ -45,7 +45,7 @@ import {
 import { STYLE_V2_SIDE_REF } from '../../src/air-contracts/style-record-v2.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const wasmModule = new WebAssembly.Module(new Uint8Array(readFileSync(WASM_PATH)));
 const wasmInstance = new WebAssembly.Instance(wasmModule, {});

@@ -1,7 +1,7 @@
 // M139 (GBW): production group-bounds kernel wiring in the layer compositor
 // path (`src/air-composite/composite-pipeline.mjs`).
 //
-// Loads the committed unified core (`crates/audit-core/dist-v5/audit_core.wasm`)
+// Loads the committed unified core (`crates/audit-core/dist/audit_core.wasm`)
 // and verifies:
 //   1. ambient default: a unified core installed through the value-core
 //      adapter provider (the production boot/assembly path) is auto-bound as
@@ -43,7 +43,7 @@ import {
 const VIEWPORT = Object.freeze({ width: 800, height: 600, dpr: 1 });
 
 const CORE_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const wasmModule = new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_PATH)));
 const coreInstance = new WebAssembly.Instance(wasmModule, {});
@@ -60,7 +60,7 @@ const GROUP_BOUNDS_EXPORTS = [
   'air_render_input_ensure_capacity',
 ];
 
-// Counting spy wrapper over the real dist-v5 exports: every call increments
+// Counting spy wrapper over the real dist exports: every call increments
 // the counter and forwards to the real wasm export.
 function makeSpiedCore({ overrides = {} } = {}) {
   const counts = new Map();

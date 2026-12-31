@@ -78,7 +78,7 @@ export function isNonCanonicalWasmPath(relPath) {
 export const AUDIT_WASM_PLACEMENT_MODE = 'core';
 
 // M92/M196/M223/M232/M256/M289/M349/M367/M375/M386/M485/M518/M531/M545: pinned
-// final-form export surface for the single unified core (ABI 5 only, dist-v5:
+// final-form export surface for the single unified core (ABI 5 only, dist:
 // 322 required / 322 allowed — 319 namespace functions incl. the 128 additive v5
 // slice exports + 2 core ABI exports + memory required; __data_end/__heap_base
 // allowed but optional; the 3 style content-info exports air_style_content_count
@@ -723,7 +723,7 @@ export function validateWasmModuleFinalForm(bytes, expected = {}) {
   // (map of core ABI version -> pinned profile), the module is instantiated
   // once and its air_core_abi_version() probe selects the exact profile. The
   // map holds only ABI 5 (322 required / 322 allowed / caps known+required
-  // 0x7ffffffe, dist-v5); any other ABI version (v4/v3/v2/v1) fails closed.
+  // 0x7ffffffe, dist); any other ABI version (v4/v3/v2/v1) fails closed.
   const abiProfiles = rawExpectation.abiProfiles !== undefined && rawExpectation.abiProfiles !== null
     ? rawExpectation.abiProfiles
     : null;

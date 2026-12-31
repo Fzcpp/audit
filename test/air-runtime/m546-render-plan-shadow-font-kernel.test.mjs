@@ -17,11 +17,11 @@ import {
 
 // Kernel-only contract: text-shadow and font-style parsing route through the
 // bound value core adapter on the committed unified core
-// `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5). Unbound parsing fails
+// `crates/audit-core/dist/audit_core.wasm` (ABI 5). Unbound parsing fails
 // closed with a typed ValueCoreAdapterError (no JS oracle fallback).
 
 const wasmBytes = readFileSync(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const wasmModule = new WebAssembly.Module(wasmBytes);
 const realExports = new WebAssembly.Instance(wasmModule, {}).exports;

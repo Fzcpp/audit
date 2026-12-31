@@ -5,7 +5,7 @@
 // aspect-ratio (kind 73 / f32 word 74) and text-overflow (rev1 word 121).
 // `getComputedStyle` must decode them from the 128-word v2 row and fall back
 // to CSS initial values when a word is unset. Rows come from the committed
-// dist-v5 unified core (`crates/audit-core/dist-v5/audit_core.wasm`).
+// dist unified core (`crates/audit-core/dist/audit_core.wasm`).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -29,7 +29,7 @@ import {
 } from '../../src/air-contracts/style-record-v2.mjs';
 
 const CORE_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const VIEWPORT = Object.freeze({ width: 800, height: 600, dpr: 1 });
 

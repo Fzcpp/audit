@@ -7,7 +7,7 @@
 // failures; local kernel feature label map for codes 25..29; M413 fail-closed
 // semantics (the removed renderPlanFallback cannot rescue a typed failure);
 // non-typed KERNEL_UNAVAILABLE exclusion; host-sampled animations against the
-// committed ABI 5 core (`crates/audit-core/dist-v5/audit_core.wasm`); the
+// committed ABI 5 core (`crates/audit-core/dist/audit_core.wasm`); the
 // STAGING_UNSUPPORTED_ANIMATION pre-scan path reached through a core without
 // the air_anim_* namespace; kernel build UNSUPPORTED_FEATURE via the real ABI 5
 // core or a synthetic status-3 mock.
@@ -20,7 +20,7 @@ import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harnes
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import { RENDER_PLAN_CORE_ERROR } from '../../src/air-runtime/render-plan-core.mjs';
 
-const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)));
+const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)));
 const VP = Object.freeze({ width: 400, height: 300, dpr: 1 });
 
 function instantiate(bytes) {

@@ -88,7 +88,7 @@ const RETIRED_VALUES_IMPORT = (symbol) => new RegExp(
 );
 
 const wasmBytes = fs.readFileSync(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const wasmModule = new WebAssembly.Module(wasmBytes);
 const realExports = new WebAssembly.Instance(wasmModule, {}).exports;

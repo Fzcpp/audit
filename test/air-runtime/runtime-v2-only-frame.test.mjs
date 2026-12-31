@@ -5,7 +5,7 @@
 // with non-empty frame options re-runs a full-tree resolve. These tests run a
 // kernel-shaped v2-only resolver through the kernel render-plan mode (the only
 // production mode; bound to the committed unified core
-// `crates/audit-core/dist-v5/audit_core.wasm`, ABI 5) with the real Rust
+// `crates/audit-core/dist/audit_core.wasm`, ABI 5) with the real Rust
 // layout engine and assert:
 //   - O(1) kernel resolves per frame (no per-node resolveNode calls, one
 //     resolveTree, kernelRecomputedCount unchanged on clean frames);
@@ -38,17 +38,17 @@ import { createSideTables } from '../../src/air-contracts/style-side-tables-core
 // The air-runtime source-scan gate restricts static test imports to node: and
 // ../../src/<module>/ specifiers, so the test-only SRH kernel harness
 // (test/air-style/helpers/kernel-test-harness.mjs) is loaded through dynamic
-// import(). Every style resolve below runs in the committed dist-v5 wasm.
+// import(). Every style resolve below runs in the committed dist wasm.
 const { createKernelTestHarness } = await import('../air-style/helpers/kernel-test-harness.mjs');
 
 const CORE_WASM = new Uint8Array(readFileSync(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 ));
 const CORE_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
 const CORE_BINDING = { exports: CORE_INSTANCE.exports, memory: CORE_INSTANCE.exports.memory };
 
 setDefaultLayoutWasmSource(new Uint8Array(
-  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 ));
 
 const VP = Object.freeze({ width: 400, height: 300, dpr: 1 });

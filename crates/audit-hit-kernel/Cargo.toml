@@ -9,7 +9,7 @@ description = "Audit core ABI v2 Phase 5 hit-test kernel slice: HIT1 scene blob 
 
 [lib]
 name = "audit_hit_kernel"
-# rlib-only: linked into the unified audit-core wasm (crates/audit-core/dist-v5)
+# rlib-only: linked into the unified audit-core wasm (crates/audit-core/dist)
 # with default-features = false so the eleven air_hit_* exports stay out of the
 # core v1 module.
 crate-type = ["rlib"]

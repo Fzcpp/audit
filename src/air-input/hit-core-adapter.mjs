@@ -1,17 +1,17 @@
 /**
  * Production adapter for the unified core `air_hit_*` hit-test namespace
  * (core ABI v5 only, `CAP_HIT_TEST = 0x100`, `crates/audit-hit-kernel` linked
- * into `crates/audit-core/dist-v5/audit_core.wasm`).
+ * into `crates/audit-core/dist/audit_core.wasm`).
  *
  * The adapter consumes an injected unified core handle `{ exports, memory,
  * capabilities }` (or the core exports object) validated through the existing
  * `src/air-kernel-core` loader/capability contract:
  *
  *   - `air_core_abi_version()` must be the unified core ABI version 5
- *     (`HIT_CORE_ABI_VERSION`, dist-v5); older ABI cores (v1..v4) fail closed
+ *     (`HIT_CORE_ABI_VERSION`, dist); older ABI cores (v1..v4) fail closed
  *     as `HIT_CORE_ADAPTER_CORE_ABI_VERSION_MISMATCH`;
  *   - `air_core_capabilities()` is a valid ABI 5 mask (reserved bit 0 clear,
- *     no bits outside the dist-v5 known mask 0x7ffffffe) and agrees with the
+ *     no bits outside the dist known mask 0x7ffffffe) and agrees with the
  *     supplied `capabilities` when both are present;
  *   - the HIT_TEST capability bit (`0x100`) must be set — a core without it
  *     fails closed with `HIT_CORE_ADAPTER_CAPABILITY_MISSING`;
@@ -52,7 +52,7 @@ import { packHit1 } from './hit1-pack.mjs';
 
 export const HIT_CORE_ADAPTER_NAME = 'hit-core-adapter';
 export const HIT_CORE_NAMESPACE = 'hit';
-// S5-7b (M484): the hit-test adapter binds unified core ABI v5 only (dist-v5,
+// S5-7b (M484): the hit-test adapter binds unified core ABI v5 only (dist,
 // known capability mask 0x7ffffffe). Older ABI cores (v1..v4) fail closed as
 // CORE_ABI_VERSION_MISMATCH.
 export const HIT_CORE_ABI_VERSION = CORE_ABI_VERSION_V5;
@@ -191,7 +191,7 @@ function errorMessage(error) {
   }
 }
 
-// S5-7b (M484): ABI 5-only capability validation against the dist-v5 known
+// S5-7b (M484): ABI 5-only capability validation against the dist known
 // mask 0x7ffffffe (u32, reserved bit 0 clear, no unknown bits).
 function validateHitCapabilities(raw) {
   if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 0xffffffff) {

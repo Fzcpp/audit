@@ -1,7 +1,7 @@
 /**
  * Standalone browser / WeChat mini-game safe loader for the unified
  * `audit_core.wasm` persistent core (ABI 5:
- * `crates/audit-core/dist-v5/audit_core.wasm`).
+ * `crates/audit-core/dist/audit_core.wasm`).
  *
  * Pure ESM leaf: no built-in module imports, no filesystem, no DOM access, no
  * dynamic code generation. Callers supply the wasm bytes, a
@@ -35,7 +35,7 @@
  * no error is collapsed into a silent default.
  */
 
-export const CORE_WASM_RELATIVE_PATH = 'crates/audit-core/dist-v5/audit_core.wasm';
+export const CORE_WASM_RELATIVE_PATH = 'crates/audit-core/dist/audit_core.wasm';
 /** The only unified core ABI version this loader accepts (ABI 5). */
 export const CORE_ABI_VERSION = 5;
 export const CORE_MEMORY_EXPORT = 'memory';
@@ -48,8 +48,8 @@ export const CORE_CORE_EXPORTS = Object.freeze([
 // ---------------------------------------------------------------------------
 // Core ABI v5 export surface (M396, M418, M439, M456; the only profile this
 // loader accepts since M483 S5-7a). The ABI 1-4 profiles and their artifacts
-// (`crates/audit-core/{dist,dist-v2,dist-v3,dist-v4}`) are retired: every
-// export table below is the exact committed dist-v5 surface.
+// (`crates/audit-core/{dist-v1,dist-v2,dist-v3,dist-v4,dist-v5}`) are retired: every
+// export table below is the exact committed dist surface.
 //
 //   321 required function exports = core 2 + arena 7 + layout 54 (44 v3 +
 //   5 text-layout-v1 + 4 sticky-v1 + 1 math-expr-v1) + style 101 (20 v4 + 8 selector-parse +

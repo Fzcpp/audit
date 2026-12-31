@@ -1,6 +1,6 @@
 /**
  * M487 PARSE-1b: offline bake selector parsing through the Rust selector-parse
- * kernel (dist-v5 unified core, selector ABI 1).
+ * kernel (dist unified core, selector ABI 1).
  *
  * Covers:
  *   - `parseResolverSelectorList` (rule-adapter.mjs) parses a representative
@@ -178,17 +178,17 @@ function assertKernelParserMode(parser, label) {
 test('PARSE-1b: default resolver selector parsing is the Rust selector-parse kernel (ABI 1)', () => {
   clearSelectorKernelParser();
   const parser = loadSelectorKernelParser();
-  assertKernelParserMode(parser, 'dist-v5 unified core');
+  assertKernelParserMode(parser, 'dist unified core');
   // The cached parser is the same frozen kernel instance on repeat loads.
   assert.equal(loadSelectorKernelParser(), parser);
-  // The unified core dist-v5 carries the selector-parse surface (raw exports
+  // The unified core dist carries the selector-parse surface (raw exports
   // and { exports, memory } bindings); the standalone dist-selector artifact
   // is retired (ADR-033).
   const rawCore = instantiateKernel(CORE_V5_WASM_PATH);
-  assertKernelParserMode(createSelectorParser(rawCore.exports), 'dist-v5 raw exports');
+  assertKernelParserMode(createSelectorParser(rawCore.exports), 'dist raw exports');
   assertKernelParserMode(
     createSelectorParser({ exports: rawCore.exports, memory: rawCore.memory }),
-    'dist-v5 { exports, memory }',
+    'dist { exports, memory }',
   );
 });
 

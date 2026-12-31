@@ -8,7 +8,7 @@
  * `details.reason === 'value-core-adapter-unbound'`).
  *
  * Self-contained (no cargo, never skipped): instantiates the committed unified
- * core `crates/audit-core/dist-v5/audit_core.wasm` and drives
+ * core `crates/audit-core/dist/audit_core.wasm` and drives
  * the public resolver/running-state surfaces:
  *   1. kernel shorthand parsing against literal CSS Animations/Transitions
  *      spec expectations across 48 animation shorthands and 31 transition
@@ -47,7 +47,7 @@ import {
 } from '../../src/air-runtime/render-plan-anim-records.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const wasmBytes = new Uint8Array(readFileSync(WASM_PATH));
 const wasmModule = new WebAssembly.Module(wasmBytes);

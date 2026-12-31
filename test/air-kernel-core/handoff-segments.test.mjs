@@ -54,7 +54,7 @@ import {
   loadCoreWasm,
 } from '../../src/air-kernel-core/core-loader.mjs';
 
-const V5_WASM = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const V5_WASM = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 
 function readBytes(url) {
   const buf = readFileSync(url);
@@ -103,8 +103,8 @@ test('M254 handoff-segments constants mirror ABI §11.5/§11.6 kinds, slots, err
   assert.equal(CORE_HANDOFF_NAMESPACE_EXPORTS.layout.length, 4);
   assert.equal(CORE_HANDOFF_NAMESPACE_EXPORTS.render.length, 3);
 
-  // The re-exported ABI 5 surfaces are the exact core-loader dist-v5 tables and
-  // every name is exported by the committed dist-v5 wasm (ABI §13.2: layout 54
+  // The re-exported ABI 5 surfaces are the exact core-loader dist tables and
+  // every name is exported by the committed dist wasm (ABI §13.2: layout 54
   // incl. math-expr-v1, style 101 incl. VALABI, render 101, arena 7).
   assert.equal(CORE_HANDOFF_V3_SURFACE.layout, CORE_LAYOUT_EXPORTS_V5);
   assert.equal(CORE_HANDOFF_V3_SURFACE.style, CORE_STYLE_EXPORTS_V5);
@@ -116,7 +116,7 @@ test('M254 handoff-segments constants mirror ABI §11.5/§11.6 kinds, slots, err
     assert.equal(names.length, count, `${namespace} surface length`);
     assert.equal(new Set(names).size, count, `${namespace} surface entries unique`);
     const inWasm = V5_EXPORT_NAMES.filter((name) => name.startsWith(`air_${namespace}_`)).sort();
-    assert.deepEqual([...names].sort(), inWasm, `${namespace} surface equals the dist-v5 exports`);
+    assert.deepEqual([...names].sort(), inWasm, `${namespace} surface equals the dist exports`);
   }
   for (const [namespace, names] of Object.entries(CORE_HANDOFF_NAMESPACE_EXPORTS)) {
     for (const name of names) {
@@ -124,7 +124,7 @@ test('M254 handoff-segments constants mirror ABI §11.5/§11.6 kinds, slots, err
     }
   }
   for (const name of CORE_HANDOFF_ALL_EXPORTS) {
-    assert.ok(wasmExports.has(name), `dist-v5 exports handoff function ${name}`);
+    assert.ok(wasmExports.has(name), `dist exports handoff function ${name}`);
   }
 
   assert.deepEqual({ ...SEGMENT_KIND }, {
@@ -315,7 +315,7 @@ test('M254 status mappers cover the style 31..41 and layout 44..54 bands and ren
   assert.equal(renderProtocolErrorToSegmentError(''), null);
 });
 
-test('M254/M606 loadCoreHandoff binds committed dist-v5 (ABI 5) and exposes the live air_arena_* registry helpers', () => {
+test('M254/M606 loadCoreHandoff binds committed dist (ABI 5) and exposes the live air_arena_* registry helpers', () => {
   const bytes = readBytes(V5_WASM);
   const binding = loadCoreHandoff({ wasmBytes: bytes });
   assert.equal(binding.abiVersion, 5);
@@ -486,7 +486,7 @@ test('M254/M606 loadCoreHandoff fails closed on retired ABI profiles, bad abi op
   expectHandoffError(() => loadCoreHandoff({}), CORE_HANDOFF_ERROR.INVALID_OPTIONS);
 });
 
-test('M254/M606 loadCoreHandoffAsync loads dist-v5 and rejects retired non-ABI5 profiles; source stays a pure ESM leaf', async () => {
+test('M254/M606 loadCoreHandoffAsync loads dist and rejects retired non-ABI5 profiles; source stays a pure ESM leaf', async () => {
   const v5Bytes = readBytes(V5_WASM);
   const binding = await loadCoreHandoffAsync({ wasmBytes: v5Bytes });
   assert.equal(binding.abiVersion, 5);

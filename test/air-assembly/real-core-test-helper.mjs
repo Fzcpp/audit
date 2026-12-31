@@ -9,7 +9,7 @@
  *     adapter installed with `setAnimKernelAdapter` (boot.mjs and wx-air-boot
  *     bind the same loaded core).
  *
- * The committed ABI v5 core (`crates/audit-core/dist-v5/audit_core.wasm`) is
+ * The committed ABI v5 core (`crates/audit-core/dist/audit_core.wasm`) is
  * loaded through the existing `src/air-kernel-core` loader: tests never take a
  * parallel wasm loading path, and no JS metric/sampling fallback is revived.
  */
@@ -27,12 +27,12 @@ import {
 } from '../../src/air-runtime/render-plan-anim-records.mjs';
 
 export const TEST_CORE_V3_WASM_URL = new URL(
-  '../../crates/audit-core/dist-v5/audit_core.wasm',
+  '../../crates/audit-core/dist/audit_core.wasm',
   import.meta.url,
 );
 
 export const TEST_CORE_V4_WASM_URL = new URL(
-  '../../crates/audit-core/dist-v5/audit_core.wasm',
+  '../../crates/audit-core/dist/audit_core.wasm',
   import.meta.url,
 );
 

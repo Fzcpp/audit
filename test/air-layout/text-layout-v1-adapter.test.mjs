@@ -2,7 +2,7 @@
 // capability. `engine.getTextLayoutCapabilities()` feature-detects the 5
 // additive `air_layout_text_*` exports on the resolved layout wasm and
 // `engine.createTextLayoutKernel(...)` builds a kernel facade over the same
-// exports/memory. The committed unified core (dist-v5) links the text-layout-v1
+// exports/memory. The committed unified core (dist) links the text-layout-v1
 // slice, so the default binding reports it available; a binding stripped of the
 // 5 exports reports unavailable and fails closed on kernel creation.
 import test from 'node:test';
@@ -29,7 +29,7 @@ const DEFAULT_DIST_WASM = path.join(
   AUDIT_DIR,
   'crates',
   'audit-core',
-  'dist-v5',
+  'dist',
   'audit_core.wasm',
 );
 const FEATURE_WASM = process.env.AUDIT_LAYOUT_TEXT_V1_WASM || DEFAULT_DIST_WASM;

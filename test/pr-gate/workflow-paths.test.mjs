@@ -164,21 +164,21 @@ test('kernel-gate 配置：ubuntu + 15 分钟超时 + needs directed-tests + rus
   assert.doesNotMatch(kernelGate, /--features abi-v5/, 'audit-core 统一核心不再有 abi-v5 meta-feature，kernel-gate 不得再传 --features abi-v5');
   assert.doesNotMatch(kernelGate, /crates\/audit-layout-kernel\/dist/, '不得再依赖独立 layout dist');
   assert.doesNotMatch(kernelGate, /crates\/audit-layout-kernel\/target/, '不得再依赖独立 layout release target wasm 路径');
-  assert.doesNotMatch(kernelGate, /build-wasm\.mjs/, 'CI 不得再跑 build-wasm.mjs 改写 dist-v5 而不重打包 .br');
+  assert.doesNotMatch(kernelGate, /build-wasm\.mjs/, 'CI 不得再跑 build-wasm.mjs 改写 dist 而不重打包 .br');
   assert.doesNotMatch(kernelGate, /(sha256|md5)\s*[-=]/i);
 });
 
-test('air-core-gate 与 verify-wasm 直接校验 committed dist-v5：--abi 5 + --br-required + 内嵌 layout 冒烟（abi=5 / caps=0x7ffffffe / layout abi=2），拒绝非 dist-v5 旧路径【代码实证】', () => {
+test('air-core-gate 与 verify-wasm 直接校验 committed dist：--abi 5 + --br-required + 内嵌 layout 冒烟（abi=5 / caps=0x7ffffffe / layout abi=2），拒绝已退役 dist-vN 旧路径【代码实证】', () => {
   const kernelGate = jobBlock(workflowText, 'kernel-gate');
   assert.match(
     kernelGate,
-    /node crates\/audit-core\/scripts\/verify-wasm\.mjs crates\/audit-core\/dist-v5\/audit_core\.wasm --abi 5/,
+    /node crates\/audit-core\/scripts\/verify-wasm\.mjs crates\/audit-core\/dist\/audit_core\.wasm --abi 5/,
   );
   assert.match(
     kernelGate,
-    /node tools\/air-core-gate\/check-core\.mjs crates\/audit-core\/dist-v5\/audit_core\.wasm --abi 5 --br-required/,
+    /node tools\/air-core-gate\/check-core\.mjs crates\/audit-core\/dist\/audit_core\.wasm --abi 5 --br-required/,
   );
-  assert.match(kernelGate, /crates\/audit-core\/dist-v5\/audit_core\.wasm/);
+  assert.match(kernelGate, /crates\/audit-core\/dist\/audit_core\.wasm/);
   assert.match(kernelGate, /instance\.exports\.air_core_abi_version\(\)/);
   assert.match(kernelGate, /coreAbi !== 5/);
   assert.match(kernelGate, /caps !== 0x7ffffffe/);
@@ -189,8 +189,8 @@ test('air-core-gate 与 verify-wasm 直接校验 committed dist-v5：--abi 5 + -
   assert.match(kernelGate, /air_layout_output_stride/);
   assert.match(kernelGate, /air_layout_output_count/);
   assert.ok(kernelGate.includes("startsWith(\"air_layout_\")"), 'kernel-gate 冒烟须断言非零 air_layout_* 导出存在');
-  assert.doesNotMatch(kernelGate, /crates\/audit-core\/dist\/(?!v5)/, '不得引用非 dist-v5 的 crates/audit-core/dist/ 路径');
-  assert.doesNotMatch(workflowText, /crates\/audit-core\/dist\/(?!v5)/, '整个 workflow 不得出现非 dist-v5 的 crates/audit-core/dist/ 路径');
+  assert.doesNotMatch(kernelGate, /crates\/audit-core\/dist-v\d+\//, '不得引用已退役版本化 crates/audit-core/dist-vN/ 路径');
+  assert.doesNotMatch(workflowText, /crates\/audit-core\/dist-v\d+\//, '整个 workflow 不得出现已退役版本化 crates/audit-core/dist-vN/ 路径');
   assert.doesNotMatch(kernelGate, /integrated_rc/);
   assert.doesNotMatch(kernelGate, /--expect-file/);
   assert.doesNotMatch(kernelGate, /bootstrap/);

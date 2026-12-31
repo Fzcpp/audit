@@ -2,7 +2,7 @@
  * M511 PARSE-1d value core adapter tests.
  *
  * Self-contained (no cargo, never skipped): instantiates the committed
- * unified core `crates/audit-core/dist-v5/audit_core.wasm`
+ * unified core `crates/audit-core/dist/audit_core.wasm`
  * through `WebAssembly.instantiate` and exercises
  * `src/air-style/value-core-adapter.mjs`:
  *   1. binding validation (missing / partial exports, wrong ABI, bad memory);
@@ -44,7 +44,7 @@ import {
 import { parseCssTransformList } from '../../src/air-contracts/transform-parse.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const wasmBytes = new Uint8Array(readFileSync(WASM_PATH));
 const wasmModule = new WebAssembly.Module(wasmBytes);

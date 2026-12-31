@@ -5,7 +5,7 @@
  * provider is bound (no JS parser fallback in production).
  *
  * Self-contained (no cargo, never skipped): instantiates the committed
- * `crates/audit-core/dist-v5/audit_core.wasm` and drives the public
+ * `crates/audit-core/dist/audit_core.wasm` and drives the public
  * `sampleAnimatedStyle` surface:
  *   1. bound kernel color results match the CSS Color 4 literal expectations
  *      across 50+ cases (all 149 named colors from the canonical color table,
@@ -46,7 +46,7 @@ import * as animRecords from '../../src/air-runtime/render-plan-anim-records.mjs
 import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan-anim-records.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const wasmBytes = new Uint8Array(readFileSync(WASM_PATH));
 const wasmModule = new WebAssembly.Module(wasmBytes);

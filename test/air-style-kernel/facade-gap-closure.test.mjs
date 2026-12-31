@@ -52,9 +52,9 @@ import {
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 
 // The layout-options text getters parse font-style through the value kernel
-// only, so bind a value core adapter from the dist-v5 unified core for this
+// only, so bind a value core adapter from the dist unified core for this
 // suite (restoring any prior provider afterwards).
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const valueCoreInstance = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_URL))),
   {},

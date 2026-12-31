@@ -57,7 +57,7 @@ import {
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, '..', '..');
-const DIST_V5_PATH = path.join(REPO_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const DIST_V5_PATH = path.join(REPO_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 const VALUE_CORE_INSTANCE = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(DIST_V5_PATH))),
   {},

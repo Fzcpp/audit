@@ -47,7 +47,7 @@ import {
 } from '../../src/air-kernel-core/core-loader.mjs';
 
 const SRC_URL = new URL('../../src/air-kernel-core/core-loader.mjs', import.meta.url);
-const DIST_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const DIST_V5_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const ABI5_CAPS = 0x7ffffffe;
 
 function readBytes(url) {
@@ -236,11 +236,11 @@ function assertLoaderError(fn, code, check) {
 // 1. Contract constants (frozen exported names, ABI 5 surface)
 // ---------------------------------------------------------------------------
 
-test('export contract: 321 ABI 5 function exports across 8 namespaces + core probes, 322 dist-v5 exports', () => {
+test('export contract: 321 ABI 5 function exports across 8 namespaces + core probes, 322 dist exports', () => {
   assert.equal(CORE_ABI_VERSION, 5);
   assert.equal(CORE_ABI_VERSION_V5, 5);
   assert.equal(CORE_MEMORY_EXPORT, 'memory');
-  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
+  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist/audit_core.wasm');
   assert.equal(CORE_WASM_RELATIVE_PATH_V5, CORE_WASM_RELATIVE_PATH);
 
   assert.deepEqual(CORE_CORE_EXPORTS, ['air_core_abi_version', 'air_core_capabilities']);
@@ -334,9 +334,9 @@ test('export contract: 321 ABI 5 function exports across 8 namespaces + core pro
   assert.deepEqual(resolveCoreAbiProfiles([5, 5]), [CORE_ABI_PROFILES[5]]);
 });
 
-test('ABI 5 contract matches the committed crates/audit-core/dist-v5/audit_core.wasm export table', () => {
+test('ABI 5 contract matches the committed crates/audit-core/dist/audit_core.wasm export table', () => {
   const module = new WebAssembly.Module(V5_BYTES);
-  assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist-v5 must have 0 imports');
+  assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist must have 0 imports');
   const entries = WebAssembly.Module.exports(module);
   assert.equal(entries.length, 322);
   const nonFunctions = entries
@@ -353,7 +353,7 @@ test('ABI 5 contract matches the committed crates/audit-core/dist-v5/audit_core.
   for (const [ns, expectedList] of Object.entries(CORE_NAMESPACE_EXPORTS_V5)) {
     const prefix = ns === 'font' ? 'fs_' : `air_${ns}_`;
     const actual = fnNames.filter((name) => name.startsWith(prefix)).sort();
-    assert.deepEqual(actual, [...expectedList].sort(), `${ns} export list drifted from dist-v5`);
+    assert.deepEqual(actual, [...expectedList].sort(), `${ns} export list drifted from dist`);
   }
 
   const loaded = loadCoreWasm({ wasmBytes: V5_BYTES });
@@ -741,10 +741,10 @@ test('loadCoreWasm rejects non-byte explicit module/bytes source misuse', () => 
 });
 
 // ---------------------------------------------------------------------------
-// 6. Real wasm paths (synthetic 321-function ABI 5 module + committed dist-v5)
+// 6. Real wasm paths (synthetic 321-function ABI 5 module + committed dist)
 // ---------------------------------------------------------------------------
 
-test('loadCoreWasm loads committed dist-v5 bytes across accepted byte source shapes', () => {
+test('loadCoreWasm loads committed dist bytes across accepted byte source shapes', () => {
   const inputs = [
     ['wasmBytes', V5_BYTES],
     ['bytes', V5_BYTES],
@@ -789,7 +789,7 @@ test('loadCoreWasm loads synthetic ABI 5 bytes and accepts ABI 5 capability subs
     assert.equal(loadCoreWasm({ wasmBytes: buildCoreWasm({ capabilities: mask }) }).capabilities, mask);
   }
 
-  // Non-function extras (__data_end / __heap_base are globals in dist-v5) are permitted.
+  // Non-function extras (__data_end / __heap_base are globals in dist) are permitted.
   const withFnExtras = loadCoreWasm({
     wasmBytes: buildCoreWasm({ extraFunctionExports: ['__extra_a', '__extra_b'] }),
   });
@@ -1131,7 +1131,7 @@ test('loadCoreWasm supports loadBytes / loadWasmBytes (sync fn, bytes value, mod
 // 8. Async loader
 // ---------------------------------------------------------------------------
 
-test('loadCoreWasmAsync resolves committed dist-v5 and synthetic ABI 5 sources and rejects ABI 1-4 probes', async () => {
+test('loadCoreWasmAsync resolves committed dist and synthetic ABI 5 sources and rejects ABI 1-4 probes', async () => {
   const fromDist = await loadCoreWasmAsync({ wasmBytes: V5_BYTES, abi: 5 });
   assert.equal(fromDist.capabilities, ABI5_CAPS);
   assert.equal(fromDist.exports.air_core_abi_version(), 5);

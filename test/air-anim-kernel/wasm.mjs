@@ -1,6 +1,6 @@
 /**
  * Node harness for the unified core `air_anim_*` wasm exports
- * (`crates/audit-core/dist-v5/audit_core.wasm`, 0 imports; resolved through
+ * (`crates/audit-core/dist/audit_core.wasm`, 0 imports; resolved through
  * `CORE_WASM_RELATIVE_PATH` — the standalone `crates/audit-anim-kernel/dist`
  * artifact is retired).
  *

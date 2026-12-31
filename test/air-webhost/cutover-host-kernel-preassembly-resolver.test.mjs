@@ -4,8 +4,8 @@
 //      substrings, no JS engine module import (`'../air-style/resolver.mjs'`
 //      exact path; the terminal kernel module `kernel-resolver.mjs` is the
 //      expected clean static import), 0 `node:` imports, LF only.
-//   2. Spy probe on the committed dist-v5 unified core
-//      (`crates/audit-core/dist-v5/audit_core.wasm`): host-owned pre-assembly
+//   2. Spy probe on the committed dist unified core
+//      (`crates/audit-core/dist/audit_core.wasm`): host-owned pre-assembly
 //      `getComputedStyle` drives the Rust kernel resolve export
 //      (`air_style_resolve`) and produces the expected computed CSS values
 //      through the host-owned kernel resolver.
@@ -37,7 +37,7 @@ import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-ru
 
 const HOST_SOURCE_PATH = fileURLToPath(new URL('../../src/air-webhost/host.mjs', import.meta.url));
 const CORE_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
 
@@ -108,7 +108,7 @@ test('HOSTKR source hygiene: host.mjs has 0 StyleResolver, no JS engine import, 
   assert.equal(source.includes('"node:'), false, 'host.mjs must not reference node: specifiers');
 });
 
-test('HOSTKR host-owned pre-assembly resolver drives air_style_resolve on real dist-v5 and produces kernel values', () => {
+test('HOSTKR host-owned pre-assembly resolver drives air_style_resolve on real dist and produces kernel values', () => {
   const core = makeSpiedCore();
   const rules = apr1FromRules([
     {
@@ -170,9 +170,9 @@ test('HOSTKR host-owned pre-assembly resolver drives air_style_resolve on real d
         'air_style_value_resolve_length',
         'air_style_value_resolve_vars',
       ],
-      'the kernel style-resolve exports on dist-v5 are air_style_resolve plus the three M142 value-kernel resolve exports',
+      'the kernel style-resolve exports on dist are air_style_resolve plus the three M142 value-kernel resolve exports',
     );
-    assert.equal(typeof core.exports.air_style_resolve, 'function', 'the kernel resolve export on dist-v5 is air_style_resolve');
+    assert.equal(typeof core.exports.air_style_resolve, 'function', 'the kernel resolve export on dist is air_style_resolve');
   } finally {
     host.dispose();
   }
@@ -236,7 +236,7 @@ test('HOSTKR boot smoke: APR1 bytes + loaded unified core resolve init-time getC
   try {
     await boot.init();
     assert.equal(boot.state, 'ready');
-    assert.equal(boot.core.exports, core.exports, 'boot uses the injected dist-v5 core exports');
+    assert.equal(boot.core.exports, core.exports, 'boot uses the injected dist core exports');
     assert.ok(boot.unifiedCore === boot.core);
 
     // Init-time script getComputedStyle ran before the assembly handle existed

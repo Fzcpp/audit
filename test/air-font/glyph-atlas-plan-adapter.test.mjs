@@ -8,7 +8,7 @@
 //      `adapter.hasAtlasPlan === false`, `planAtlas` fails closed with
 //      `ATLAS_PLAN_UNAVAILABLE`, and `planGlyphAtlas` stays on the JS shelf
 //      packing fallback;
-//   2. the unified `dist-v5` core (`crates/audit-core/dist-v5/audit_core.wasm`)
+//   2. the unified `dist` core (`crates/audit-core/dist/audit_core.wasm`)
 //      carries the atlas-plan slice exports and is detected: the adapter stages
 //      request pairs in the shared Font slot and decodes the output word
 //      layout, and `planGlyphAtlas` routes to the kernel;
@@ -45,7 +45,7 @@ import {
 } from '../../src/air-texture/atlas-plan-kernel.mjs';
 import { createGlyphPageSurface } from '../../src/air-texture/atlas-dirty.mjs';
 
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const CORE_BYTES = new Uint8Array(readFileSync(CORE_WASM_URL));
 const CORE_MODULE = new WebAssembly.Module(CORE_BYTES);
 
@@ -287,7 +287,7 @@ test('a core without the atlas-plan surface: adapter and glyph-atlas stay on the
   assert.equal(planGlyphAtlas(request, { adapter }).backend, GLYPH_ATLAS_PLAN_BACKEND.JS);
 });
 
-test('unified dist-v5 core is detected: adapter exposes planAtlas and stages/decodes the ABI words', () => {
+test('unified dist core is detected: adapter exposes planAtlas and stages/decodes the ABI words', () => {
   const mod = CORE_MODULE;
   assert.equal(WebAssembly.Module.imports(mod).length, 0);
   const coreNames = WebAssembly.Module.exports(mod).map((entry) => entry.name);

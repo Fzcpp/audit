@@ -1,7 +1,7 @@
 /**
  * KT01 (M54): kernel-only verification for style value parsing — CSS colors and
  * lengths — against the committed unified core
- * `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5, 288 functions / 291
+ * `crates/audit-core/dist/audit_core.wasm` (ABI 5, 288 functions / 291
  * exports incl. memory, __data_end, __heap_base).
  *
  * Every expected value below is computed from CSS spec semantics (CSS Color 4
@@ -13,7 +13,7 @@
  *   - direct raw ABI calls (`air_style_value_parse_color` /
  *     `air_style_value_parse_length` with ptr/len memory staging, views
  *     refreshed after every call that may grow memory);
- *   - `createValueCoreAdapter` over the committed dist-v5 exports;
+ *   - `createValueCoreAdapter` over the committed dist exports;
  *   - `createStyleCoreAdapter` sessions (`air_style_*` full cascade) proving
  *     parsed lengths/colors land as concrete StyleRecord v2 words;
  *   - `createStyleKernelResolver` facade and `createInlineCoreAdapter` CSSOM
@@ -67,8 +67,8 @@ import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rul
 import { doc, el } from '../air-style/helpers.mjs';
 import { encodeTree, elementNodeIndices } from './tree-encode.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
-const MANIFEST_URL = new URL('../../crates/audit-core/dist-v5/wasm-core-pack.manifest.json', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
+const MANIFEST_URL = new URL('../../crates/audit-core/dist/wasm-core-pack.manifest.json', import.meta.url);
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 
 const WASM_BYTES = new Uint8Array(readFileSync(fileURLToPath(WASM_URL)));
@@ -292,7 +292,7 @@ function assertTypedValueError(fn, code, label = '') {
 // T1: positive spec-semantics cases
 // ---------------------------------------------------------------------------
 
-test('KT01 T1a: raw dist-v5 ABI length parse resolves every CSS unit family to spec values', () => {
+test('KT01 T1a: raw dist ABI length parse resolves every CSS unit family to spec values', () => {
   assert.equal(realExports.air_style_value_abi_version() >>> 0, 1, 'value ABI version 1');
 
   // [input, expected unit code, expected numeric value]
@@ -352,7 +352,7 @@ test('KT01 T1a: raw dist-v5 ABI length parse resolves every CSS unit family to s
   }
 });
 
-test('KT01 T1b: raw dist-v5 ABI color parse resolves hex/rgb/hsl/hwb/color-mix to spec RGBA', () => {
+test('KT01 T1b: raw dist ABI color parse resolves hex/rgb/hsl/hwb/color-mix to spec RGBA', () => {
   const cases = [
     // hex: #rgb / #rgba / #rrggbb / #rrggbbaa
     ['#ff0000', [1, 0, 0, 1]],
@@ -752,7 +752,7 @@ test('KT01 T1f: style-kernel resolver facade resolves color and length declarati
   }
 });
 
-test('KT01 T1g: inline CSSOM adapter over dist-v5 validates and expands color/length values through the kernel', () => {
+test('KT01 T1g: inline CSSOM adapter over dist validates and expands color/length values through the kernel', () => {
   const inline = createInlineCoreAdapter({ exports: realExports, memory: realMemory });
   assert.equal(inline.name, 'inline-core-adapter');
 
@@ -1240,10 +1240,10 @@ test('KT01 T2b: fault-injected export wrappers produce typed errors and never si
   }
 });
 
-test('KT01 T2c: hygiene — committed dist-v5 surface, manifest integrity, determinism, LF, no retired imports', () => {
+test('KT01 T2c: hygiene — committed dist surface, manifest integrity, determinism, LF, no retired imports', () => {
   // Committed unified core surface: 321 functions + memory = 322 exports,
   // zero globals, zero imports; M591 air_style_extras_* exports are present.
-  assert.equal(WebAssembly.Module.imports(WASM_MODULE).length, 0, 'dist-v5 has 0 imports');
+  assert.equal(WebAssembly.Module.imports(WASM_MODULE).length, 0, 'dist has 0 imports');
   const names = WebAssembly.Module.exports(WASM_MODULE).map((entry) => entry.name);
   assert.equal(names.length, 322, '322 total exports');
   assert.equal(
@@ -1266,7 +1266,7 @@ test('KT01 T2c: hygiene — committed dist-v5 surface, manifest integrity, deter
     'air_style_set_tree',
     'air_style_resolve',
   ]) {
-    assert.ok(names.includes(required), `dist-v5 must export ${required}`);
+    assert.ok(names.includes(required), `dist must export ${required}`);
   }
   assert.equal(realExports.air_core_abi_version(), 5, 'core ABI 5');
   assert.equal(realExports.air_style_abi_version(), 1, 'style kernel ABI 1');

@@ -4,7 +4,7 @@
  * public selector entry point (querySelector/querySelectorAll, element
  * querySelector/querySelectorAll/matches/closest, getElementsBy* collect
  * walks) must execute the Rust selector-query kernel (`air_style_selector_query`
- * over the committed dist-v5 `crates/audit-core/dist-v5/audit_core.wasm`) —
+ * over the committed dist `crates/audit-core/dist/audit_core.wasm`) —
  * including single `#id` and bare-tag selectors that previously took JS
  * fast paths. Kernel-path failures while bound fail closed with typed errors
  * (never a silent JS-walk fallback), partial selector-query surfaces throw
@@ -35,7 +35,7 @@ import {
 } from '../../src/air-vnode/query-core-adapter.mjs';
 import { Vq1EncodeError } from '../../src/air-vnode/vq1-encode.mjs';
 
-const CORE_V5_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const CORE_V5_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 
 let coreV5Promise = null;
 function loadCoreV5() {
@@ -94,7 +94,7 @@ function idsOf(list) {
   return [...list].map((el) => el.id);
 }
 
-test('M533 kernel-first: #id / bare-tag / class / compound / nth selectors all execute air_style_selector_query on committed dist-v5', async () => {
+test('M533 kernel-first: #id / bare-tag / class / compound / nth selectors all execute air_style_selector_query on committed dist', async () => {
   const realExports = await loadCoreV5();
   const doc = buildDoc();
   const counts = { queries: 0, programEnsures: 0, parses: 0 };

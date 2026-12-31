@@ -91,17 +91,17 @@ function closeHandle(handle) {
 
 function loadUnifiedCore() {
   return loadCoreWasm({
-    wasmBytes: readDist('crates/audit-core/dist-v5/audit_core.wasm'),
+    wasmBytes: readDist('crates/audit-core/dist/audit_core.wasm'),
     abi: 5,
   });
 }
 
 function loadInlineExports() {
-  return instantiateWasm('crates/audit-core/dist-v5/audit_core.wasm');
+  return instantiateWasm('crates/audit-core/dist/audit_core.wasm');
 }
 
 function loadValueExports() {
-  return instantiateWasm('crates/audit-core/dist-v5/audit_core.wasm');
+  return instantiateWasm('crates/audit-core/dist/audit_core.wasm');
 }
 
 function makeAssemblyOptions(core, extra = {}) {

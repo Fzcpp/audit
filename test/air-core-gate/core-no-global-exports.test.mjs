@@ -1,4 +1,4 @@
-// M115: dist-v5 linker-global strip pin.
+// M115: dist linker-global strip pin.
 // Asserts both at the raw section-7 byte level and at runtime
 // (WebAssembly.Module.exports) that the committed unified core carries
 // 322 exports = 321 functions + 1 memory, 0 global exports, 0 imports,
@@ -15,7 +15,7 @@ import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.m
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
-const DIST_V5_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const DIST_V5_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 const EXPORT_KINDS = ['function', 'table', 'memory', 'global', 'tag'];
 
@@ -61,7 +61,7 @@ function parseExportSectionEntries(bytes) {
   return found;
 }
 
-test('M115 dist-v5 raw section 7: no global export entries, 321 functions + 1 memory', () => {
+test('M115 dist raw section 7: no global export entries, 321 functions + 1 memory', () => {
   const bytes = fs.readFileSync(DIST_V5_WASM);
   const entries = parseExportSectionEntries(bytes);
   const globals = entries.filter((entry) => entry.kind === 3);
@@ -74,7 +74,7 @@ test('M115 dist-v5 raw section 7: no global export entries, 321 functions + 1 me
   assert.equal(entries.filter((entry) => entry.kind === 2)[0].name, 'memory');
 });
 
-test('M115 dist-v5 runtime surface: 322 exports = 321 functions + memory, 0 globals, 0 imports', () => {
+test('M115 dist runtime surface: 322 exports = 321 functions + memory, 0 globals, 0 imports', () => {
   const bytes = fs.readFileSync(DIST_V5_WASM);
   const module = new WebAssembly.Module(bytes);
   const exports = WebAssembly.Module.exports(module);

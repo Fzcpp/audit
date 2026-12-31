@@ -1,6 +1,6 @@
 // M512 TEXT-1: default Rust text-layout kernel consumption in the assembly font
-// engine (`createAssemblyFontEngine`) over the committed dist-v5 unified core
-// (`crates/audit-core/dist-v5/audit_core.wasm` links the 5 `air_layout_text_*`
+// engine (`createAssemblyFontEngine`) over the committed dist unified core
+// (`crates/audit-core/dist/audit_core.wasm` links the 5 `air_layout_text_*`
 // exports + layout session/arena exports).
 //
 // Locks:
@@ -31,7 +31,7 @@ import {
   layoutText as rawLayoutText,
 } from '../../src/air-font/text-layout.mjs';
 
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const FAF1_FIXTURE_URL = new URL(
   '../../crates/audit-layout-kernel/tests/fixtures/text_layout_v1_font.faf1',
   import.meta.url,
@@ -118,18 +118,18 @@ const PARITY_CASES = [
   { name: 'CJK punctuation kinsoku', text: '中文。文', style: { whiteSpace: 'normal' } },
 ];
 
-test('M512 dist-v5 core exports the full text-layout-v1 + session/arena surface', () => {
+test('M512 dist core exports the full text-layout-v1 + session/arena surface', () => {
   const ex = instantiateCore();
   for (const name of TEXT_LAYOUT_KERNEL_ABI.FUNCTIONS) {
-    assert.equal(typeof ex[name], 'function', `missing ${name} in dist-v5`);
+    assert.equal(typeof ex[name], 'function', `missing ${name} in dist`);
   }
   for (const name of TEXT_LAYOUT_KERNEL_ABI.SESSION_FUNCTIONS) {
-    assert.equal(typeof ex[name], 'function', `missing ${name} in dist-v5`);
+    assert.equal(typeof ex[name], 'function', `missing ${name} in dist`);
   }
   assert.equal(ex.air_layout_text_abi_version(), TEXT_LAYOUT_KERNEL_ABI.ABI_VERSION);
 });
 
-test('M512 fontEngine layout/measure path consumes the Rust text-layout kernel (real dist-v5)', () => {
+test('M512 fontEngine layout/measure path consumes the Rust text-layout kernel (real dist)', () => {
   const { engine, calls } = createKernelEngine();
   try {
     const style = { family: 'FixtureSans', sizePx: 16, lineHeight: 20, whiteSpace: 'normal' };
@@ -314,7 +314,7 @@ test('M512 facade session is released on fontEngine.dispose()', () => {
   assert.equal(calls.sessionFree, calls.sessionNew, 'no double free on repeated dispose');
 });
 
-test('M512 kernel measure failure fails closed typed (no silent JS fallback on dist-v5)', () => {
+test('M512 kernel measure failure fails closed typed (no silent JS fallback on dist)', () => {
   const real = instantiateCore();
   const failing = {
     air_layout_text_measure: () => TEXT_LAYOUT_KERNEL_ABI.STATUS.FONT_ADVANCE,

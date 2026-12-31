@@ -4322,7 +4322,7 @@ function svgQueryOptionalString(value) {
 /**
  * Build a high-level query-kernel adapter over a wasm exports object carrying
  * the 6 `air_svg_query_*` functions + `memory` (e.g. the `air_svg_query_*`
- * surface of the unified core `crates/audit-core/dist-v5/audit_core.wasm`,
+ * surface of the unified core `crates/audit-core/dist/audit_core.wasm`,
  * resolved through `src/air-kernel-core/core-loader.mjs`). Fail-closed:
  * missing exports / wrong ABI version throw a TypeError; non-OK op statuses
  * throw a RangeError (except the typed `UNRESOLVED` result of

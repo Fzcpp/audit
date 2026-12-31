@@ -1,6 +1,6 @@
 // M271: layout kernel text gaps contract (soft-hyphen line-end replacement,
 // text-align justify expansion, ellipsis provider-glyph metric authority).
-// Runs against the committed unified core (`crates/audit-core/dist-v5`): the
+// Runs against the committed unified core (`crates/audit-core/dist`): the
 // retired standalone layout dist is gone, and the new semantics ride existing
 // outputs/inputs only (no new air_layout_* exports were added for M271).
 import test from 'node:test';
@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
 const CRATE_DIR = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel');
-const DIST_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const DIST_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 function readCrateFile(rel) {
   return readFileSync(path.join(CRATE_DIR, rel), 'utf8').replace(/\r\n?/g, '\n');

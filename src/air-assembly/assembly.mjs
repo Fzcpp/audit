@@ -126,7 +126,7 @@
  *     precedence over the raw binding forwarding (`null` counts as absent).
  *   - M450/M540 GEOM-1 clip kernel: when the unified-core binding exposes the render abi-v8 clip
  *     exports (`air_render_set_clip_refbox` / `air_render_clip_refbox_stride_u32` +
- *     `air_render_abi_version() === 3`, e.g. dist-v5 `CAP_RENDER_GEOM_CLIP`), the assembly
+ *     `air_render_abi_version() === 3`, e.g. dist `CAP_RENDER_GEOM_CLIP`), the assembly
  *     installs the clip-path kernel adapter via `configureClipPathKernel`; a core whose
  *     abi-v8 surface is genuinely absent returns `null` (no kernel installed). A thrown
  *     configuration failure fails closed with a typed `AirAssemblyError` instead of
@@ -237,7 +237,7 @@
  *     128-word rev1 v2 rows and decoded UST1 side tables are authoritative and
  *     no v1 80-word records exist in kernel mode.
  *   - Content/counter lookups resolve kernel SCT1 content rows through the facade
- *     (`air_style_content_*` content-info slice, linked in dist-v5); M540 removed
+ *     (`air_style_content_*` content-info slice, linked in dist); M540 removed
  *     the assembly's lazy JS `contentDelegate` resolver, so no JS resolver is
  *     constructed for content. A kernel binding without content-info exports
  *     fails closed with the facade's typed CONTENT_UNSUPPORTED error.
@@ -497,7 +497,7 @@ function coreExportsCarryRequiredSurface(exportsObj, requiredExports) {
 // An explicit option (binding, adapter instance or null) always wins; when the
 // option is undefined the resolved unified core binding is feature-detected
 // against the adapter's required export list so partial/synthetic cores and
-// pre-expansion dist-v5 keep working with the module provider untouched.
+// pre-expansion dist keep working with the module provider untouched.
 function resolveCoreAdapterProviderOption(optionValue, coreBinding, requiredExports) {
   if (optionValue !== undefined) return { install: true, provider: optionValue };
   if (coreBinding === null || coreBinding === undefined) return { install: false, provider: null };
@@ -3023,7 +3023,7 @@ export function createAir1RuntimeAssembly(options = {}) {
       );
     }
     // M540: the JS StyleResolver content delegate is retired. The unified core
-    // (dist-v5) links the kernel content-info slice (air_style_content_*), so
+    // (dist) links the kernel content-info slice (air_style_content_*), so
     // `getPseudoContent` resolves SCT1 content rows from the style kernel
     // facade directly and the assembly constructs no JS resolver at all.
     try {
@@ -3170,7 +3170,7 @@ export function createAir1RuntimeAssembly(options = {}) {
       ? layoutCoreBinding.capabilities
       : null;
     // M450/M540 GEOM-1: the unified core's render abi-v8 clip-path slice
-    // (dist-v5 CAP_RENDER_GEOM_CLIP: air_render_set_clip_refbox +
+    // (dist CAP_RENDER_GEOM_CLIP: air_render_set_clip_refbox +
     // air_render_clip_refbox_stride_u32, air_render_abi_version() === 3) feeds
     // the clip-path kernel adapter installed by clip-path.mjs. Feature
     // detection lives in configureClipPathKernel: a core whose abi-v8 surface
@@ -3414,7 +3414,7 @@ export function createAir1RuntimeAssembly(options = {}) {
         let drawPacked = packedArg;
         try {
           // M460: prefer the kernel abi-v10 bg-geometry rows when the draw
-          // view carries them (render-plan-core dist-v5); the JS oracle
+          // view carries them (render-plan-core dist); the JS oracle
           // re-derive stays the fallback when rows are absent or rejected.
           const kernelBgRows = Boolean(planArg && Array.isArray(planArg.bgGeometry) && planArg.bgGeometry.length > 0);
           if (kernelBgRows || backgroundInfoByKey.size > 0) {

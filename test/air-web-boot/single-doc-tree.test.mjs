@@ -18,7 +18,7 @@ import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-ru
 
 const DISPLAY = STYLE_V2_ENUM.display;
 const CORE_WASM_BYTES = new Uint8Array(
-  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 import {
   createFakeEnv,

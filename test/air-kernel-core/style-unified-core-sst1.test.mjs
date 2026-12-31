@@ -1,6 +1,6 @@
 /**
  * M116/M195/M606 end-to-end: the committed unified core wasm
- * (`crates/audit-core/dist-v5/audit_core.wasm`, ABI 5) hosts the linked style
+ * (`crates/audit-core/dist/audit_core.wasm`, ABI 5) hosts the linked style
  * kernel; `createStyleCoreAdapter` accepts the unified core binding/loader
  * shapes (ABI 5, caps 0x7ffffffe) and resolves the live non-canonical UST1 v1
  * side-table payload (M182) plus all four reconstructed string pools,
@@ -46,7 +46,7 @@ import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { CORPUS_RULES, VIEWPORT, buildCorpus } from '../air-style-kernel/corpus.mjs';
 
-const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const STYLE_WASM_URL = CORE_V5_WASM_URL;
 
 function readBytes(url) {
@@ -123,8 +123,8 @@ function assertCoreParity(out, baseline, label) {
   assertUst1V1Pools(out, baseline, label);
 }
 
-test('M116/M195/M606 committed dist-v5 (ABI 5) exposes the linked style namespace and resolves UST1 v1 through the adapter', () => {
-  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
+test('M116/M195/M606 committed dist (ABI 5) exposes the linked style namespace and resolves UST1 v1 through the adapter', () => {
+  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist/audit_core.wasm');
   assert.equal(CORE_ABI_VERSION, 5);
   const coreBytes = readBytes(CORE_V5_WASM_URL);
   const core = loadCoreWasm({ wasmBytes: coreBytes });
@@ -212,7 +212,7 @@ test('M116/M195/M606 committed dist-v5 (ABI 5) exposes the linked style namespac
   );
 });
 
-test('M116/M195/M606 committed dist-v5 resolves UST1 v1 through async unified-core loader shapes', async () => {
+test('M116/M195/M606 committed dist resolves UST1 v1 through async unified-core loader shapes', async () => {
   const coreBytes = readBytes(CORE_V5_WASM_URL);
   const core = await loadCoreWasmAsync({ wasmBytes: coreBytes });
   assert.equal(core.exports.air_core_abi_version(), 5);

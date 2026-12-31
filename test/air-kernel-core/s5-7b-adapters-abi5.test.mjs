@@ -1,16 +1,16 @@
 // M484 (S5-7b): the five namespace adapters (style / font / svg / hit / anim)
 // bind the unified core ABI v5 ONLY.
 //
-// Accepts: the committed crates/audit-core/dist-v5/audit_core.wasm
+// Accepts: the committed crates/audit-core/dist/audit_core.wasm
 // (air_core_abi_version() == 5, air_core_capabilities() == 0x7ffffffe) is
 // accepted by every adapter, and each adapter's ABI/known-mask constants
-// pin the exact dist-v5 value.
+// pin the exact dist value.
 //
 // Rejects: synthetic ABI 4 core bindings (and ABI 1..3) fail closed with each
 // adapter's typed core-ABI error code; out-of-mask / reserved-bit capability
 // masks fail closed too.
 //
-// The rejection cases are synthetic on top of the real dist-v5 exports/memory
+// The rejection cases are synthetic on top of the real dist exports/memory
 // (no dependency on legacy dist-v1..v4 artifacts), so this test stays valid
 // after S5-7a retires those artifacts.
 import test from 'node:test';
@@ -75,17 +75,17 @@ import {
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
-const DIST_V5 = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const DIST_V5 = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 const V5_BYTES = fs.readFileSync(DIST_V5);
 
 const DIST_V5_CAPABILITIES = 0x7ffffffe;
 
-// Real committed dist-v5 core, loaded through the canonical core loader.
+// Real committed dist core, loaded through the canonical core loader.
 const CORE_V5 = loadCoreWasm({ wasmBytes: V5_BYTES, abi: 5 });
 
 /**
- * Synthetic core binding: real dist-v5 exports/memory with the ABI probe and
+ * Synthetic core binding: real dist exports/memory with the ABI probe and
  * capability mask overridden to simulate an older-ABI or malformed core.
  */
 function syntheticCore(abi, caps) {
@@ -133,7 +133,7 @@ const ADAPTERS = Object.freeze([
   },
 ]);
 
-test('M484 S5-7b adapter constants pin ABI 5 only and the dist-v5 known mask 0x7ffffffe', () => {
+test('M484 S5-7b adapter constants pin ABI 5 only and the dist known mask 0x7ffffffe', () => {
   assert.equal(CORE_V5.exports.air_core_abi_version(), 5);
   assert.equal(CORE_V5.exports.air_core_capabilities(), DIST_V5_CAPABILITIES);
 
@@ -167,7 +167,7 @@ test('M484 S5-7b adapter constants pin ABI 5 only and the dist-v5 known mask 0x7
   assert.equal(ANIM_KERNEL_KNOWN_CAPABILITIES_V5, DIST_V5_CAPABILITIES);
 });
 
-test('M484 S5-7b all five adapters accept the real committed dist-v5 core', () => {
+test('M484 S5-7b all five adapters accept the real committed dist core', () => {
   const style = createStyleCoreAdapter({ core: CORE_V5 });
   assert.equal(style.mode, 'unified-core');
   assert.equal(style.coreAbiVersion, 5);
@@ -240,7 +240,7 @@ test('M484 S5-7b an ABI 4 core carrying the dist-v4 mask 0x7ffe is rejected by e
   }
 });
 
-test('M484 S5-7b ABI 5 masks outside the dist-v5 known mask or with reserved bit 0 fail closed', () => {
+test('M484 S5-7b ABI 5 masks outside the dist known mask or with reserved bit 0 fail closed', () => {
   const coreAbi5 = (caps) => syntheticCore(5, caps);
   // 0x80000001 sets reserved bit 0 and bit 31 (outside 0x7ffffffe).
   for (const adapter of ADAPTERS) {

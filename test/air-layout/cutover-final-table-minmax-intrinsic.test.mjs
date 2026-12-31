@@ -1,6 +1,6 @@
 // KT10: kernel-only verification of the layout kernel's CSS table layout and
 // min/max intrinsic width sizing on the committed ABI 5 unified core
-// `crates/audit-core/dist-v5/audit_core.wasm` (291 exports = 288 functions +
+// `crates/audit-core/dist/audit_core.wasm` (291 exports = 288 functions +
 // memory/__data_end/__heap_base; no `air_style_extras_*` exports exist).
 //
 // The kernel pipeline under test is:
@@ -46,7 +46,7 @@ import {
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
 
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const CORE_BYTES = new Uint8Array(fs.readFileSync(fileURLToPath(CORE_WASM_URL)));
 const CORE_MODULE = new WebAssembly.Module(CORE_BYTES);
 const CORE_INSTANCE = new WebAssembly.Instance(CORE_MODULE, {});
@@ -145,12 +145,12 @@ function assertRect(result, node, expected, label = '') {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Committed dist-v5 core surface: 291 exports, ABI 5, caps 0x7ffffffe,
+// 1. Committed dist core surface: 291 exports, ABI 5, caps 0x7ffffffe,
 //    layout ABI 2, text-layout-v1 ABI 1; no unmerged air_style_extras_*.
 // ---------------------------------------------------------------------------
-test('KT10 core surface: committed dist-v5 has 322 exports (321 functions), ABI 5, layout ABI 2, text ABI 1', () => {
+test('KT10 core surface: committed dist has 322 exports (321 functions), ABI 5, layout ABI 2, text ABI 1', () => {
   const keys = Object.keys(REAL_EXPORTS);
-  assert.equal(keys.length, 322, 'dist-v5 export count (321 functions + memory)');
+  assert.equal(keys.length, 322, 'dist export count (321 functions + memory)');
   assert.ok(keys.some((k) => k.startsWith('air_style_extras_')), 'M591 air_style_extras_* exports present');
   const fnCount = keys.filter((k) => typeof REAL_EXPORTS[k] === 'function').length;
   assert.equal(fnCount, 321, '321 callable exports');

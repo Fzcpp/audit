@@ -5,7 +5,7 @@
  * ValueCoreAdapterError (no JS oracle fallback).
  *
  * Self-contained (no cargo, never skipped): instantiates the committed unified
- * core `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5, caps 0x7ffffffe) and
+ * core `crates/audit-core/dist/audit_core.wasm` (ABI 5, caps 0x7ffffffe) and
  * drives the public `sampleAnimatedStyle` surface:
  *   1. bound interpolation parity against adapter.parseTransform endpoints
  *      across transform function families;
@@ -38,7 +38,7 @@ import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan-anim-reco
 import { normalizeMatrix } from '../../src/air-runtime/render-plan-base.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const wasmBytes = new Uint8Array(readFileSync(WASM_PATH));
 const wasmModule = new WebAssembly.Module(wasmBytes);

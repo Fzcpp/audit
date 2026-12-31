@@ -2,7 +2,7 @@
  * M523: complete 149 CSS named colors in the Rust values kernel.
  *
  * Reads the committed unified core wasm
- * (`crates/audit-core/dist-v5/audit_core.wasm`, which links the `values-parse`
+ * (`crates/audit-core/dist/audit_core.wasm`, which links the `values-parse`
  * kernel) and verifies that
  * `air_style_value_parse_color` resolves every one of the 149 CSS named
  * colors (148 named colors + `transparent`) to the exact RGBA values in the
@@ -27,7 +27,7 @@ import { NAMED_COLORS } from '../../src/air-style/value-tables.mjs';
 import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
 
 const VALUES_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const GRAMMAR_PATH = fileURLToPath(
   new URL('../../crates/audit-style-kernel/src/inline_grammar.rs', import.meta.url),

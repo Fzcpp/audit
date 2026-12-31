@@ -21,7 +21,7 @@ const PRIOR_PROVIDER = getValueCoreAdapterProvider();
 let boundAdapter = null;
 
 test.before(() => {
-  const wasmBytes = readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+  const wasmBytes = readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
   const instance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {});
   boundAdapter = createValueCoreAdapter({ exports: instance.exports, memory: instance.exports.memory });
   setValueCoreAdapterProvider(boundAdapter);

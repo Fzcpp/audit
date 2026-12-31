@@ -7,8 +7,8 @@
 // `ensureSpaceFor` / `fitsBlankPage`) for a fresh atlas with
 // `overflowPolicy: 'fail'`. The JS implementation stays the oracle; this adapter only consumes the
 // `fs_atlas_plan` / `fs_atlas_plan_output_ptr` / `fs_atlas_plan_output_len`
-// exports. The atlas-plan slice exports live in the unified `dist-v5`
-// artifact (`crates/audit-core/dist-v5/audit_core.wasm`, the default artifact
+// exports. The atlas-plan slice exports live in the unified `dist`
+// artifact (`crates/audit-core/dist/audit_core.wasm`, the default artifact
 // in `ATLAS_PLAN_ABI.ARTIFACT`) alongside `fs_input_ensure_capacity` and shared
 // `memory`; the standalone `audit-font-shaper` dist builds are retired.
 // Export availability is feature-detected at runtime through the adapter
@@ -75,7 +75,7 @@ export const ATLAS_PLAN_ERROR = Object.freeze({
 
 export const ATLAS_PLAN_ABI = Object.freeze({
   FEATURE: 'atlas-plan',
-  ARTIFACT: 'crates/audit-core/dist-v5/audit_core.wasm',
+  ARTIFACT: 'crates/audit-core/dist/audit_core.wasm',
   FUNCTIONS: Object.freeze([
     'fs_atlas_plan',
     'fs_atlas_plan_output_ptr',
@@ -143,7 +143,7 @@ function readFunction(exportsTable, name) {
 /**
  * Whether an exports table carries the full `atlas-plan` additive surface
  * (`fs_atlas_plan` + output pointer/length + shared Font slot staging).
- * The unified `dist-v5` artifact (`ATLAS_PLAN_ABI.ARTIFACT`) returns `true`;
+ * The unified `dist` artifact (`ATLAS_PLAN_ABI.ARTIFACT`) returns `true`;
  * a binding without the atlas-plan exports returns `false`.
  */
 export function hasAtlasPlanExports(exports) {
@@ -182,7 +182,7 @@ function resolveBinding(source) {
   }
   if (missing.length > 0) {
     throw atlasPlanError(
-      `missing atlas-plan exports: ${missing.join(', ')} (use crates/audit-core/dist-v5/audit_core.wasm or a build with --features atlas-plan)`,
+      `missing atlas-plan exports: ${missing.join(', ')} (use crates/audit-core/dist/audit_core.wasm or a build with --features atlas-plan)`,
       ATLAS_PLAN_ERROR.MISSING_EXPORTS,
       { missing },
     );
@@ -234,7 +234,7 @@ function normalizeGlyphSize(glyph, index) {
 
 /**
  * Build an `atlas-plan` kernel facade over an injected wasm binding (such as
- * the unified `dist-v5` core exports).
+ * the unified `dist` core exports).
  *
  * `source` accepts a raw exports table, a `{ exports, memory }` wrapper or a
  * wasm Instance-like object. Missing exports / memory fail closed with

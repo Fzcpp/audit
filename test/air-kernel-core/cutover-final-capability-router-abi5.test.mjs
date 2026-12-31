@@ -1,7 +1,7 @@
 /**
  * KT13 cutover-final kernel-only verification for capability-router.mjs ABI 5.
  *
- * Exercises the committed `crates/audit-core/dist-v5/audit_core.wasm` (322
+ * Exercises the committed `crates/audit-core/dist/audit_core.wasm` (322
  * exports = 321 functions + memory, air_core ABI 5,
  * capabilities 0x7ffffffe) directly through:
  *   - the ABI 5 namespace router (`capability-router.mjs`) with the live
@@ -93,7 +93,7 @@ import {
   makeStyleRow,
 } from '../air-anim-kernel/wasm.mjs';
 
-const DIST_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const DIST_V5_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const WASM_BYTES = new Uint8Array(readFileSync(DIST_V5_URL));
 const WASM_MODULE = new WebAssembly.Module(WASM_BYTES);
 const REAL_EXPORTS = new WebAssembly.Instance(WASM_MODULE, {}).exports;
@@ -322,10 +322,10 @@ afterEach(() => {
 });
 
 // ---------------------------------------------------------------------------
-// 1. ABI 5 namespace routing against the live dist-v5 capability probe
+// 1. ABI 5 namespace routing against the live dist capability probe
 // ---------------------------------------------------------------------------
 
-test('KT13 ABI5: dist-v5 probe exports abi 5 + capabilities 0x7ffffffe and routes all 8 namespaces', () => {
+test('KT13 ABI5: dist probe exports abi 5 + capabilities 0x7ffffffe and routes all 8 namespaces', () => {
   assert.equal(Object.keys(REAL_EXPORTS).length, 322);
   const functions = Object.keys(REAL_EXPORTS).filter((key) => typeof REAL_EXPORTS[key] === 'function');
   assert.equal(functions.length, CORE_FUNCTION_EXPORT_COUNT_V5);
@@ -1055,7 +1055,7 @@ test('KT13 direct wasm ABI: value parse exports write f32 records at documented 
 // 8. Provider binding + try/finally restore (value + inline)
 // ---------------------------------------------------------------------------
 
-test('KT13 provider hygiene: set*Provider binds real dist-v5 adapters and try/finally restores prior state', () => {
+test('KT13 provider hygiene: set*Provider binds real dist adapters and try/finally restores prior state', () => {
   const beforeValue = getValueCoreAdapterProvider();
   const beforeInline = getInlineCoreAdapterProvider();
 

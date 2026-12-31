@@ -31,8 +31,8 @@
 //   audit-core family profile 优先加载统一核心 audit_core.wasm（plain），宿主无法
 //   实例化时回退 .wasm.br 孪生一次；导出/ABI（air_core_abi_version 为 5、
 //   air_core_capabilities 携带已知掩码与必需 CAP 位 0x7ffffffe）校验失败绝不重试
-//   掩盖，双缺失抛 WX_WASM_CORE_UNAVAILABLE。默认核心产物为 ABI v5 dist-v5
-//   （M446 翻转：tools/wx-build/build-wx.mjs stage dist-v5；web boot 默认
+//   掩盖，双缺失抛 WX_WASM_CORE_UNAVAILABLE。默认核心产物为 ABI v5 dist
+//   （M446 翻转：tools/wx-build/build-wx.mjs stage dist；web boot 默认
 //   src/air-web-boot/resources.mjs CORE_WASM_REL 同源）。M329 规范
 //   包路径规则：只有规范统一核心 audit-wasm/audit_core.wasm[.br] 可加载，显式
 //   packagePath/brPackagePath 亦须归一化落在这两个规范路径内，其余任意 wasm
@@ -61,9 +61,9 @@ export const WX_WASM_ERROR_CODES = Object.freeze({
 
 export const WX_WASM_CORE_PROFILE = 'audit-core';
 // M485 (S5-7b): wx core ABI 5-only. The unified core loader accepts exactly
-// ABI 5 — the committed dist-v5 pair (crates/audit-core/dist-v5/audit_core.wasm,
+// ABI 5 — the committed dist pair (crates/audit-core/dist/audit_core.wasm,
 // the M446 default staged artifact; the web boot default
-// src/air-web-boot/resources.mjs CORE_WASM_REL points at dist-v5 too).
+// src/air-web-boot/resources.mjs CORE_WASM_REL points at dist too).
 // v5 (M396/M442/M456/M518/M531/M545/M591/M142): 322 required exports (319 namespace
 // functions incl. the 128 additive v5 slice exports + 2 core ABI + memory), 322 allowed
 // names (incl. __data_end/__heap_base), caps known/required 0x7ffffffe.
@@ -150,7 +150,7 @@ export class WxWasmLoaderError extends Error {
   }
 }
 
-// 统一 audit-core 命名空间基面（P6 persistent core，ABI 5 dist-v5 的 191 个
+// 统一 audit-core 命名空间基面（P6 persistent core，ABI 5 dist 的 191 个
 // v4 基面导出 + 128 个 v5 切片导出 = 319 个命名空间函数；M485 起 ABI 5 唯一）：
 // 44 air_layout_*（v4 基面）+ 20 air_style_* + 73 air_render_*（55 v3 + 13 S2e
 // filters/groups + 5 S2d resources/image-item）+ 15 fs_* + 11 air_hit_* +

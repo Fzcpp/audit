@@ -4,7 +4,7 @@
  * JS oracle import and its `*ViaCoreOrOracle` fallback branches are gone.
  *
  * Self-contained (no cargo, never skipped): instantiates the committed unified core
- * `crates/audit-core/dist-v5/audit_core.wasm` and drives the public shorthand-resolving
+ * `crates/audit-core/dist/audit_core.wasm` and drives the public shorthand-resolving
  * surfaces:
  *   1. bound real adapter: `resolveAnimationRecordsForStyle` / `resolveTransitionRecordsForStyle`
  *      decode CSS literal shorthands to spec-accurate records (duration, delay, easing,
@@ -42,7 +42,7 @@ const MODULE_PATH = fileURLToPath(
 );
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const wasmModule = new WebAssembly.Module(new Uint8Array(readFileSync(WASM_PATH)));
 const realExports = new WebAssembly.Instance(wasmModule, {}).exports;

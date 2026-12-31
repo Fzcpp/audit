@@ -1,6 +1,6 @@
 /**
  * M55 KT02: kernel-only verification of CSS `filter` and shadow-list parsing
- * on the committed unified core artifact `crates/audit-core/dist-v5/audit_core.wasm`.
+ * on the committed unified core artifact `crates/audit-core/dist/audit_core.wasm`.
  *
  * Three independent kernel surfaces are exercised without importing the JS
  * value oracle (`values.mjs`) or `resolver.mjs`:
@@ -60,7 +60,7 @@ import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 
-const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 const FILTER_EXPORT = 'air_style_value_parse_filter';
 const SHADOW_EXPORT = 'air_style_value_parse_shadow_list';
 const FILTER_STRIDE = VALUE_CORE_STRIDE.filter;
@@ -239,11 +239,11 @@ function wrapExports(overrides = {}) {
 // Artifact / ABI sanity
 // ---------------------------------------------------------------------------
 
-test('dist-v5 artifact exports the value filter and shadow-list ABI surface', () => {
+test('dist artifact exports the value filter and shadow-list ABI surface', () => {
   assert.deepEqual(Array.from(wasmBytes.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
-  assert.equal(WebAssembly.Module.imports(wasmModule).length, 0, 'dist-v5 core must have zero imports');
+  assert.equal(WebAssembly.Module.imports(wasmModule).length, 0, 'dist core must have zero imports');
   const names = WebAssembly.Module.exports(wasmModule).map((entry) => entry.name);
-  assert.equal(names.length, 322, 'dist-v5 core exposes exactly 322 exports');
+  assert.equal(names.length, 322, 'dist core exposes exactly 322 exports');
   for (const name of [
     'memory',
     'air_core_abi_version',
@@ -260,7 +260,7 @@ test('dist-v5 artifact exports the value filter and shadow-list ABI surface', ()
     'air_style_input_ensure',
     'air_style_input_ptr',
   ]) {
-    assert.ok(names.includes(name), `dist-v5 must export ${name}`);
+    assert.ok(names.includes(name), `dist must export ${name}`);
   }
   assert.equal(wasmExports.air_core_abi_version(), 5, 'unified core ABI version is 5');
   assert.equal(wasmExports.air_style_abi_version(), 1, 'style namespace ABI version is 1');
@@ -736,7 +736,7 @@ test('style kernel resolver facade resolves filter and box/text-shadow side tabl
     { selector: '.c', declarations: { filter: 'blur(10vw)' } },
     { selector: '.d', declarations: { 'box-shadow': '1px 2px 3px -4px black' } },
   ]);
-  assert.equal(facade.report().mode, 'unified-core', 'facade binds the unified dist-v5 core');
+  assert.equal(facade.report().mode, 'unified-core', 'facade binds the unified dist core');
   assert.equal(facade.report().abiVersion, 1, 'facade reports style kernel ABI 1');
   assert.equal(facade.report().recordWords, 128, 'facade emits 128-word StyleRecord v2 rows');
 

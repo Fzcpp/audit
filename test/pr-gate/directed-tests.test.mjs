@@ -245,9 +245,9 @@ test('新增 crate 映射（M217）：svg/hit/anim/ust1/arena/render-plan/style/
   }
 });
 
-test('crates/audit-core/dist-v5/** 归入统一核心映射：覆盖 core-v5-dist-pin 与 ABI 5 core-abi5-no-legacy-aliases 测试且 cargo 参数不带 --features【代码实证】', () => {
+test('crates/audit-core/dist/** 归入统一核心映射：覆盖 core-v5-dist-pin 与 ABI 5 core-abi5-no-legacy-aliases 测试且 cargo 参数不带 --features【代码实证】', () => {
   const result = resolveDirectedTests({
-    changedFiles: ['crates/audit-core/dist-v5/audit_core.wasm', 'crates/audit-core/dist-v5/audit_core.wasm.br'],
+    changedFiles: ['crates/audit-core/dist/audit_core.wasm', 'crates/audit-core/dist/audit_core.wasm.br'],
   });
   assert.deepEqual(result.mapped, ['air-core-gate', 'air-kernel-core', 'air-render-plan-kernel', 'air-style-kernel']);
   assert.equal(result.fallback, false);
@@ -494,8 +494,8 @@ test('缺口补齐（M282）：tools/mountir（无 test/mountir 目录）映射�
   assert.ok(result.testFiles.every((f) => existsSync(f)));
 });
 
-test('crates/audit-core dist-v5 与 scripts 映射：覆盖 core-v5-dist-pin + abi5-tooling + kernel-core ABI 5 acceptance 与 handoff 测试，无需新增 crate 条目【代码实证】', () => {
-  for (const file of ['crates/audit-core/dist-v5/audit_core.wasm', 'crates/audit-core/scripts/verify-wasm.mjs']) {
+test('crates/audit-core dist 与 scripts 映射：覆盖 core-v5-dist-pin + abi5-tooling + kernel-core ABI 5 acceptance 与 handoff 测试，无需新增 crate 条目【代码实证】', () => {
+  for (const file of ['crates/audit-core/dist/audit_core.wasm', 'crates/audit-core/scripts/verify-wasm.mjs']) {
     const result = resolveDirectedTests({ changedFiles: [file] });
     assert.deepEqual(result.mapped, ['air-core-gate', 'air-kernel-core', 'air-render-plan-kernel', 'air-style-kernel'], file);
     assert.equal(result.fallback, false, file);

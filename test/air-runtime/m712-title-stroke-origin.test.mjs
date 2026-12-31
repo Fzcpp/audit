@@ -25,7 +25,7 @@ import { createSideTables } from '../../src/air-contracts/style-side-tables-core
 import { encodeUst1, decodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 
 const M712_CORE = loadCoreWasm({
-  wasmBytes: new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  wasmBytes: new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url))),
   abi: 5,
 });
 

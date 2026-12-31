@@ -20,7 +20,7 @@ const WASM = readFontShaperWasm();
 const BASE = 'https://games.test/real/index.html';
 const BAKED_RULES = bakeCssTextsToPrecompiledTable([]);
 const CORE_WASM_BYTES = new Uint8Array(
-  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 
 test('real AIR1 runtime assembly renders the original DOM page in dom-ui mode and disposes cleanly', async () => {

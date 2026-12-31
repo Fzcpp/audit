@@ -43,7 +43,7 @@ import { normalizeBoxExtras } from '../../src/air-runtime/render-plan-style.mjs'
 import { encodeStyleRecordV2, STYLE_RECORD_V2_STRIDE_WORDS } from '../../src/air-contracts/style-record-v2.mjs';
 
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)))),
   {},
 ).exports;
 const adapter = createValueCoreAdapter({

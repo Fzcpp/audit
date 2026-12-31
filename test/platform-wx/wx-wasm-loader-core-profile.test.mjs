@@ -7,7 +7,7 @@
 // missing / extra / malformed exports (a missing/partial content-info trio fails
 // closed), copy-on-write safety for caller-supplied expectedExports, and that
 // only the canonical core package paths (audit-wasm/audit_core.wasm[.br]) are
-// loadable. Pure Node unit tests; only crates/audit-core/dist-v5 is read from disk.
+// loadable. Pure Node unit tests; only crates/audit-core/dist is read from disk.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -48,7 +48,7 @@ import * as indexExports from '../../src/platform/wx/index.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
-const CORE_V5_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const CORE_V5_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 const CORE_V5_BR_PATH = `${CORE_V5_PATH}.br`;
 
 const CONTENT_INFO = ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr'];
@@ -177,22 +177,22 @@ test('audit-core profile: ABI v5 only (319 namespace / 322 allowed / 322 require
   }
 });
 
-test('audit-core namespace list matches committed dist-v5 core exports', () => {
+test('audit-core namespace list matches committed dist core exports', () => {
   const mod = new WebAssembly.Module(fs.readFileSync(CORE_V5_PATH));
   const entries = WebAssembly.Module.exports(mod);
   const v5Exports = entries.map((e) => e.name);
   assert.equal(v5Exports.length, 322);
-  assert.equal(new Set(v5Exports).size, 322, 'no duplicate export names in dist-v5');
-  assert.equal(entries.filter((e) => e.kind === 'function').length, 321, 'dist-v5 exports 321 functions');
-  assert.equal(entries.filter((e) => e.kind === 'memory').length, 1, 'dist-v5 exports exactly one memory');
-  assert.equal(entries.filter((e) => e.kind === 'global').length, 0, 'dist-v5 exports 0 linker globals (__data_end/__heap_base stripped)');
-  assert.equal(WebAssembly.Module.imports(mod).length, 0, 'dist-v5 stays import-free');
-  for (const name of AUDIT_CORE_REQUIRED_EXPORTS) assert.ok(v5Exports.includes(name), `dist-v5 must carry required export ${name}`);
-  for (const name of v5Exports) assert.ok(AUDIT_CORE_EXPORTS.includes(name), `dist-v5 export ${name} must be inside the pinned v5 allowed surface`);
+  assert.equal(new Set(v5Exports).size, 322, 'no duplicate export names in dist');
+  assert.equal(entries.filter((e) => e.kind === 'function').length, 321, 'dist exports 321 functions');
+  assert.equal(entries.filter((e) => e.kind === 'memory').length, 1, 'dist exports exactly one memory');
+  assert.equal(entries.filter((e) => e.kind === 'global').length, 0, 'dist exports 0 linker globals (__data_end/__heap_base stripped)');
+  assert.equal(WebAssembly.Module.imports(mod).length, 0, 'dist stays import-free');
+  for (const name of AUDIT_CORE_REQUIRED_EXPORTS) assert.ok(v5Exports.includes(name), `dist must carry required export ${name}`);
+  for (const name of v5Exports) assert.ok(AUDIT_CORE_EXPORTS.includes(name), `dist export ${name} must be inside the pinned v5 allowed surface`);
   const namespaceV5 = v5Exports.filter((n) => AUDIT_CORE_NAMESPACE_EXPORTS.includes(n));
   assert.deepEqual([...namespaceV5].sort(), [...AUDIT_CORE_NAMESPACE_EXPORTS].sort());
   assert.equal(namespaceV5.length, 319);
-  assert.equal(v5Exports.filter((n) => n.startsWith('air_style_')).length, 101, 'dist-v5 style namespace is 101 exports');
+  assert.equal(v5Exports.filter((n) => n.startsWith('air_style_')).length, 101, 'dist style namespace is 101 exports');
   assert.equal(namespaceV5.includes('air_core_abi_version'), false);
   assert.equal(namespaceV5.includes('air_core_capabilities'), false);
 });
@@ -610,7 +610,7 @@ test('loadWxCoreWasm loads plain, falls back to .wasm.br once, and fails closed 
   assert.deepEqual(disabledCalls, ['audit-wasm/audit_core.wasm']);
 });
 
-test('loadWxCoreWasm validates the committed dist-v5 audit_core.wasm and .br twin through an injected path host', async () => {
+test('loadWxCoreWasm validates the committed dist audit_core.wasm and .br twin through an injected path host', async () => {
   const plain = new Uint8Array(fs.readFileSync(CORE_V5_PATH));
   const br = new Uint8Array(fs.readFileSync(CORE_V5_BR_PATH));
   const decompressed = new Uint8Array(brotliDecompressSync(br));

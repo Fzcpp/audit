@@ -59,7 +59,7 @@
  *   打包 oracle（createGlyphAtlas / createGlyphPageSurface）；createGlyphAtlas /
  *   addGlyph 的生产默认路径不变。
  * - 默认内核 provider（M536）：模块级 provider（setAtlasPlanKernelProvider /
- *   getAtlasPlanKernelProvider）让统一核心（dist-v5）在未显式传入 kernel 选项时
+ *   getAtlasPlanKernelProvider）让统一核心（dist）在未显式传入 kernel 选项时
  *   默认绑定 fs_atlas_plan 内核；显式 options.kernel / atlasPlanKernel / planKernel
  *   仍然优先，显式 null 为本次调用关闭内核（回退 JS）；provider 返回无效源时
  *   fail-closed 抛 TypeError，绝不静默回退 JS shelf 打包。

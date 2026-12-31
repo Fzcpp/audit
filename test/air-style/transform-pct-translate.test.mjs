@@ -18,12 +18,12 @@ import { doc, el } from './helpers.mjs';
 // shape behind TRANSFORM_REF. resolveTransformPercentMatrix folds a record
 // (or a plain matrix) back to a 6-number matrix for a concrete border box.
 //
-// parseTransform is the real value kernel (unified dist-v5 core bound through
+// parseTransform is the real value kernel (unified dist core bound through
 // value-core-adapter); the JS values.mjs parser is not used as an oracle.
 
 const VP = { width: 1000, height: 900 };
 
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const coreInstance = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(CORE_WASM_URL)))),
   {},

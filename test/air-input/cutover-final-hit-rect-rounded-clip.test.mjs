@@ -1,7 +1,7 @@
 /**
  * KT16 kernel-only verification: hit kernel rectangle / rounded-rect and
  * clip-exclusion hit testing on the committed unified core artifact
- * `crates/audit-core/dist-v5/audit_core.wasm` (core ABI 5, caps 0x7ffffffe,
+ * `crates/audit-core/dist/audit_core.wasm` (core ABI 5, caps 0x7ffffffe,
  * `air_hit_*` namespace ABI 1).
  *
  * Every case exercises the production adapter (`createHitCoreAdapter`) and/or
@@ -11,7 +11,7 @@
  * literals with f32 tolerance.
  *
  * Coverage map:
- *  1. dist-v5 artifact contract: 0 imports, 291 exports, abi 5 / hit abi 1,
+ *  1. dist artifact contract: 0 imports, 291 exports, abi 5 / hit abi 1,
  *     caps 0x7ffffffe with CAP_HIT_TEST, non-writable wasm export table.
  *  2. Half-open rect containment on f32-rounded layout boxes (left/top
  *     inclusive, right/bottom exclusive).
@@ -55,7 +55,7 @@ import { createAirInputBridge } from '../../src/air-input/bridge.mjs';
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(TEST_DIR, '..', '..');
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const WASM_BYTES = readFileSync(WASM_URL);
 const WASM_MODULE = new WebAssembly.Module(WASM_BYTES);
 const CORE = loadCoreWasm({ bytes: WASM_BYTES, abi: 5 });
@@ -136,13 +136,13 @@ function readResultRows(ex, handle, countFn, ptrFn) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Committed dist-v5 artifact contract
+// 1. Committed dist artifact contract
 // ---------------------------------------------------------------------------
 
-test('KT16-1 dist-v5 artifact: 0 imports, 322 exports (321 fn + 1 memory), core ABI 5 / hit ABI 1, CAP_HIT_TEST', () => {
-  assert.deepEqual(WebAssembly.Module.imports(WASM_MODULE), [], 'dist-v5 must be self-contained (0 imports)');
+test('KT16-1 dist artifact: 0 imports, 322 exports (321 fn + 1 memory), core ABI 5 / hit ABI 1, CAP_HIT_TEST', () => {
+  assert.deepEqual(WebAssembly.Module.imports(WASM_MODULE), [], 'dist must be self-contained (0 imports)');
   const entries = WebAssembly.Module.exports(WASM_MODULE);
-  assert.equal(entries.length, 322, 'dist-v5 export count is pinned at 322');
+  assert.equal(entries.length, 322, 'dist export count is pinned at 322');
   const kinds = { function: 0, memory: 0, global: 0 };
   for (const entry of entries) kinds[entry.kind] = (kinds[entry.kind] || 0) + 1;
   assert.deepEqual(kinds, { function: 321, memory: 1, global: 0 });
@@ -1202,7 +1202,7 @@ test('KT16-13 hygiene: production hit path is kernel-backed and test file stays 
   const forbiddenClass = ['Style', 'Resolver'].join('');
   assert.equal(testSrc.includes(forbiddenClass), false, `test must not reference ${forbiddenClass}`);
 
-  // The committed dist-v5 artifact is the one the adapter binds.
+  // The committed dist artifact is the one the adapter binds.
   assert.equal(CORE.exports.air_hit_abi_version(), 1);
   assert.equal(CORE.capabilities, 0x7ffffffe);
   assert.equal(HIT_CORE_STATUS.OK, 0);

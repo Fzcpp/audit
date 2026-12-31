@@ -1,6 +1,6 @@
 /**
  * SRH kernel test harness self-test: literal CSS-spec assertions against the
- * real unified core `crates/audit-core/dist-v5/audit_core.wasm` through
+ * real unified core `crates/audit-core/dist/audit_core.wasm` through
  * `test/air-style/helpers/kernel-test-harness.mjs`.
  *
  * No `StyleResolver` oracle is imported: every expected value is a handwritten

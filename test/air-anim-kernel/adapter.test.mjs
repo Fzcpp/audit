@@ -1,7 +1,7 @@
 /**
  * M225 adapter tests: the unified-core animation kernel adapter
  * (`src/air-runtime/anim-kernel-adapter.mjs`) against the real unified core
- * (`crates/audit-core/dist-v5/audit_core.wasm`, core ABI v5, caps 0x7ffffffe,
+ * (`crates/audit-core/dist/audit_core.wasm`, core ABI v5, caps 0x7ffffffe,
  * CAP_ANIM 0x400)
  * and the JS parity oracle (`./oracle.mjs`: production JS `sampleAnimatedStyle`
  * + `createTransitionRegistryOracle`).
@@ -89,7 +89,7 @@ import {
 } from './oracle.mjs';
 
 const CORE_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 
 let cachedCore = null;

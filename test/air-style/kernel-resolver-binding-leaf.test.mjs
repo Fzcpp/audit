@@ -8,7 +8,7 @@
 // 2. Module surface: kernel-resolver.mjs exports the binding keys, the
 //    resolver factory and the view factory, and defines them in its own source
 //    as the single kernel binding implementation.
-// 3. Real binding smoke on the committed unified core dist-v5 wasm:
+// 3. Real binding smoke on the committed unified core dist wasm:
 //    createStyleKernelResolver + createStyleKernelResolverView resolve an
 //    APR1 rule set into a 128-word v2 row with concrete decoded values, and
 //    missing kernel bindings fail closed with a typed error.
@@ -32,7 +32,7 @@ import { doc, el } from './helpers.mjs';
 const ASSEMBLY_SOURCE_URL = new URL('../../src/air-assembly/assembly.mjs', import.meta.url);
 const HOST_SOURCE_URL = new URL('../../src/air-webhost/host.mjs', import.meta.url);
 const RESOLVER_SOURCE_URL = new URL('../../src/air-style/kernel-resolver.mjs', import.meta.url);
-const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 const BINDING_SYMBOLS = [
   'STYLE_KERNEL_RESOLVER_BINDING_KEYS',
   'createStyleKernelResolver',

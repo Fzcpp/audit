@@ -2,7 +2,7 @@
  * M501 PARSE-1c: inline CSSOM parse + shorthand expansion ABI contract tests.
  *
  * Reads the committed unified core wasm
- * (`crates/audit-core/dist-v5/audit_core.wasm`, which links the `inline-parse`
+ * (`crates/audit-core/dist/audit_core.wasm`, which links the `inline-parse`
  * kernel) and verifies the bounded
  * `air_style_inline_*` C ABI over `src/inline.rs` + `src/inline_grammar.rs`
  * (Rust port of `src/air-vnode/style.mjs` parseCssText/_applyCssText/_setProp
@@ -40,7 +40,7 @@ import {
 } from '../../src/air-vnode/style-grammar.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 
 const INLINE_ABI_VERSION = 1;

@@ -51,7 +51,7 @@ const CORE_WASM = readCoreWasm();
 
 // Offline CSS baking (bakeCssTextsToPrecompiledTable) parses @keyframes
 // through the bound value core adapter (no JS fallback after VALCUT); bind
-// the real dist-v5 core like app boot does.
+// the real dist core like app boot does.
 const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
 const VALUE_CORE_ADAPTER = createValueCoreAdapter({
   exports: CORE_V5_INSTANCE.exports,
@@ -165,7 +165,7 @@ async function realBoot({ html, bootOptions = {}, viewportOption = undefined, gl
       // ADR-033 kernel-only final form: the boot path is always fail-closed
       // prebaked. The inline <style> texts are baked offline into APR1 v1
       // bytes (`precompiledRules`), the @keyframes sidecar is passed as
-      // `keyframes`, and the committed ABI 5 dist-v5 core is supplied.
+      // `keyframes`, and the committed ABI 5 dist core is supplied.
       precompiledRules: baked.bytes,
       keyframes: baked.keyframes,
       coreWasm: CORE_WASM,

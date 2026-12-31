@@ -2,7 +2,7 @@
 // kernel only (`adapter.parseBackgroundPosition` + `adapter.parseLength`),
 // with zero JS parseBackgroundPosition / parseLength fallback.
 //
-// Uses the committed unified core `crates/audit-core/dist-v5/audit_core.wasm`
+// Uses the committed unified core `crates/audit-core/dist/audit_core.wasm`
 // (which carries both `air_style_value_parse_background_position` and
 // `air_style_value_parse_length`; `air_style_value_parse_bg_position` does not
 // exist — confirmed against `value-core-adapter.mjs` and wasm exports).
@@ -33,7 +33,7 @@ const LENGTH_EXPORT = 'air_style_value_parse_length';
 assert.ok(VALUE_CORE_FUNCTION_EXPORTS.includes(LENGTH_EXPORT));
 assert.equal(VALUE_CORE_FUNCTION_EXPORTS.includes('air_style_value_parse_bg_position'), false);
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const wasmBytes = readFileSync(WASM_URL);
 const realInstance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {});
 const realExports = realInstance.exports;

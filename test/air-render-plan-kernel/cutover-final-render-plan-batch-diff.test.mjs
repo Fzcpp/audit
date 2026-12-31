@@ -1,6 +1,6 @@
 // KT28: kernel-only verification of render-plan instance/batch packing and
 // change/diff output consistency across frames on the committed unified core
-// `crates/audit-core/dist-v5/audit_core.wasm` (Core ABI 5, render abi 3).
+// `crates/audit-core/dist/audit_core.wasm` (Core ABI 5, render abi 3).
 //
 // Every case drives the Rust kernel through the production facade / adapter
 // (`createRenderPlanCoreAdapter`, `createStyleKernelResolver`) or through
@@ -312,12 +312,12 @@ function diffIndices(a, b) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. dist-v5 surface: no diff export, ABI 5, render abi 3, batch stride 8
+// 1. dist surface: no diff export, ABI 5, render abi 3, batch stride 8
 // ---------------------------------------------------------------------------
 
-test('KT28 T1: dist-v5 committed core binds as ABI 5 render-plan core (loader-pinned fns / no diff export, render abi 3, strides 44/8/72)', () => {
+test('KT28 T1: dist committed core binds as ABI 5 render-plan core (loader-pinned fns / no diff export, render abi 3, strides 44/8/72)', () => {
   const { core, exportsObj } = instantiateCore();
-  assert.deepEqual(WebAssembly.Module.imports(WASM_MODULE), [], 'dist-v5 has zero imports');
+  assert.deepEqual(WebAssembly.Module.imports(WASM_MODULE), [], 'dist has zero imports');
   const entries = WebAssembly.Module.exports(WASM_MODULE);
   const fns = entries.filter((e) => e.kind === 'function').map((e) => e.name);
   assert.equal(CORE_ABI_VERSION, 5, 'core-loader ABI profile is 5');
@@ -329,7 +329,7 @@ test('KT28 T1: dist-v5 committed core binds as ABI 5 render-plan core (loader-pi
   // Every export name the loader requires is present (live surface probe).
   const exportSet = new Set(fns);
   for (const name of CORE_FUNCTION_EXPORTS_V5) {
-    assert.ok(exportSet.has(name), `core-loader export ${name} present in dist-v5`);
+    assert.ok(exportSet.has(name), `core-loader export ${name} present in dist`);
   }
   // The core exposes no diff/change export: cross-frame diff is caller-side
   // comparison of packed instances / batch rows.

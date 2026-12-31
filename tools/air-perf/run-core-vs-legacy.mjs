@@ -2,7 +2,7 @@
 /**
  * M124: CLI driver for the core-vs-legacy ABBA measurement.
  *
- * Compares the unified persistent core (`crates/audit-core/dist-v5/
+ * Compares the unified persistent core (`crates/audit-core/dist/
  * audit_core.wasm`, ABI 5, ADR-030; arm `core`) against the legacy per-kernel
  * artifacts (arm `legacy`) in a strict A B B A paired schedule. Arm A is
  * always `legacy` and arm B is always `core`: swapped or custom labels

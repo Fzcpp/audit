@@ -1,6 +1,6 @@
 /**
  * Standalone JS adapter for the style kernel namespace linked into the unified
- * core (`crates/audit-core/dist-v5/audit_core.wasm`, core ABI 5, 0 imports).
+ * core (`crates/audit-core/dist/audit_core.wasm`, core ABI 5, 0 imports).
  * The former standalone artifact (`crates/audit-style-kernel/dist/audit_style_kernel.wasm`)
  * is retired; `STYLE_KERNEL_WASM_RELATIVE_PATH` now points at the unified core.
  *

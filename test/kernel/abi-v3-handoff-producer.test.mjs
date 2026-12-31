@@ -16,7 +16,7 @@
 //     cfg(abi-v3) gated and covers parity + the negative matrix.
 //
 // M131: the committed layout dist is retired and layout is linked into the
-// unified core (`crates/audit-core/dist-v5/audit_core.wasm`), which carries
+// unified core (`crates/audit-core/dist/audit_core.wasm`), which carries
 // the producer exports; the wasm-level lifecycle test below runs against it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -27,7 +27,7 @@ import { fileURLToPath } from 'node:url';
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
 const CRATE_DIR = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel');
-const DIST_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const DIST_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 const VS_WASM = path.join(AUDIT_DIR, 'out', 'abi-v3-layout', 'audit_layout_kernel.wasm');
 
 const PRODUCER_EXPORTS = Object.freeze([

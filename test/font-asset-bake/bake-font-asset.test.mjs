@@ -22,7 +22,7 @@ import {
   codePointInIntervals,
 } from '../../tools/font-asset-bake/font-asset-format.mjs';
 
-const WASM_PATH = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_PATH = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 
 function readWasmBytes() {
   return new Uint8Array(fs.readFileSync(WASM_PATH));
@@ -128,9 +128,9 @@ test('M1451 baker sample-spec and kern-pool helpers', () => {
   assert.deepEqual(selectKernPool([0x20, 0x41, 0x4e2d], 'none', 512), []);
   assert.deepEqual(selectKernPool([1, 2, 3, 4], 'top-n', 2), [1, 2]);
   assert.equal(
-    DEFAULT_WASM_PATH.replace(/\\/g, '/').endsWith('crates/audit-core/dist-v5/audit_core.wasm'),
+    DEFAULT_WASM_PATH.replace(/\\/g, '/').endsWith('crates/audit-core/dist/audit_core.wasm'),
     true,
-    `default wasm is the unified dist-v5 core: ${DEFAULT_WASM_PATH}`,
+    `default wasm is the unified dist core: ${DEFAULT_WASM_PATH}`,
   );
   assert.ok(fs.existsSync(DEFAULT_WASM_PATH), `default wasm resolves: ${DEFAULT_WASM_PATH}`);
 });

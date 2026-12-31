@@ -56,11 +56,11 @@ import {
 const VP = { width: 400, height: 300 };
 
 // The v2 emitter serializes length values through the bound value core
-// adapter (parseLength, no JS fallback after VALCUT); bind the real dist-v5
+// adapter (parseLength, no JS fallback after VALCUT); bind the real dist
 // core like app boot does.
 const CORE_V5_INSTANCE = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
-    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+    new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
   )))),
   {},
 );

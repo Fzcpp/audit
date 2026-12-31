@@ -31,8 +31,8 @@
  *   - every binding source is normalized to one exports table + one shared
  *     memory; conflicting bindings / memories throw typed errors;
  *   - the unified-core probes are required: `air_core_abi_version()` must be
- *     the unified core ABI version 5 (dist-v5), `air_core_capabilities()` a
- *     valid mask for ABI 5 (bit 0 reserved clear, no bits outside the dist-v5
+ *     the unified core ABI version 5 (dist), `air_core_capabilities()` a
+ *     valid mask for ABI 5 (bit 0 reserved clear, no bits outside the dist
  *     known mask 0x7ffffffe) carrying `CAP_SVG` (0x200); a wrapper-declared
  *     capability mask must agree; a core lacking `CAP_SVG` fails closed with
  *     `SVG_CORE_ADAPTER_CAPABILITY_MISSING` before any SVG export is called;
@@ -82,7 +82,7 @@ export const SVG_CORE_ADAPTER_NAME = 'svg-core-adapter';
 export const SVG_CORE_NAMESPACE = 'svg';
 export const SVG_CORE_BACKEND = 'unified-core';
 export const SVG_CORE_ABI_VERSION = 1;
-// S5-7b (M484): the SVG adapter binds unified core ABI v5 only (dist-v5).
+// S5-7b (M484): the SVG adapter binds unified core ABI v5 only (dist).
 export const SVG_CORE_CORE_ABI_VERSION = 5;
 export const SVG_CORE_CORE_ABI_VERSION_V5 = 5;
 export const SVG_CORE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([5]);
@@ -107,7 +107,7 @@ export const SVG_CORE_CAPABILITY = Object.freeze({
   RENDER_BG_GEOMETRY: 0x800000,
 });
 // S5-7b (M484): ABI 5 known capability mask (bits 1..30 = 0x7ffffffe), the
-// exact mask reported by the committed dist-v5 core.
+// exact mask reported by the committed dist core.
 export const SVG_CORE_KNOWN_CAPABILITIES = 0x7ffffffe;
 export const SVG_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
 export const SVG_CORE_KNOWN_CAPABILITIES_V5 = 0x7ffffffe;

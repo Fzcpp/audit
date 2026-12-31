@@ -20,7 +20,7 @@ const DEFAULT_TARGET_DIR = path.join(CRATE_DIR, 'target');
 const WASM_REL = path.join('wasm32-unknown-unknown', 'release', 'audit_core.wasm');
 
 export const DEFAULT_OUT_DIRS = Object.freeze({
-  5: path.join(CRATE_DIR, 'dist-v5'),
+  5: path.join(CRATE_DIR, 'dist'),
 });
 
 export function parseBuildArgs(argv) {

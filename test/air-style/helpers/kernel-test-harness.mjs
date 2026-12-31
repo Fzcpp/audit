@@ -4,7 +4,7 @@
  * kernel facade (`createStyleKernelResolver`).
  *
  * Every resolve/cascade runs inside the committed unified core wasm
- * `crates/audit-core/dist-v5/audit_core.wasm`; this module contains no JS
+ * `crates/audit-core/dist/audit_core.wasm`; this module contains no JS
  * cascade and never imports the JS `StyleResolver`.
  *
  * Usage:

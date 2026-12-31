@@ -82,7 +82,7 @@
  * per-node `SCT1` v1 content table (`air_style_content_count` /
  * `air_style_content_ptr` / `air_style_content_len`, decoded by the bridge)
  * when the kernel binding exposes the content-info surface (the unified core
- * dist-v5 links `air_style_content_*`; standalone `dist-content*` profiles
+ * dist links `air_style_content_*`; standalone `dist-content*` profiles
  * expose it, the default standalone dist does not). On bindings without the
  * surface `hasKernelContent` is false and `getContentInfo` returns
  * `undefined`. `getPseudoContent(node, pseudo, options)` reads the resolved
@@ -1355,7 +1355,7 @@ function buildFacade(options, binding) {
   // M264/M534: a kernel binding built with the `content-info` feature exposes
   // the air_style_content_* exports and a per-node SCT1 content table. Probe
   // the surface once (partial/non-callable surfaces fail closed). The unified
-  // core dist-v5 and the standalone `dist-content*` profiles expose it, so on
+  // core dist and the standalone `dist-content*` profiles expose it, so on
   // those bindings the JS `contentDelegate` is INERT: it is accepted but never
   // invoked (kernel row misses return null, typed row errors fail closed).
   // Only bindings that genuinely lack the content-info surface (e.g. the

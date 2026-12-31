@@ -1,5 +1,5 @@
 // M418/M442/M456/M485/M518: wx wasm loader accepts only core ABI 5 (the
-// committed dist-v5 artifact: 322 exports = 321 functions + memory, 0 linker
+// committed dist artifact: 322 exports = 321 functions + memory, 0 linker
 // globals, 322 required, caps known/required 0x7ffffffe)
 // selected by the core's own air_core_abi_version() probe. L1-static-host-shim
 // (pure Node mock/byte-host tests; no simulator/browser).
@@ -32,12 +32,12 @@ import {
 } from '../../src/platform/wx/wx-wasm-loader.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const DIST_V5 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const DIST_V5 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 const V5_BYTES = new Uint8Array(fs.readFileSync(DIST_V5));
 
 // M555: dist-v4 is deleted from the tree. The retired ABI 4 core is emulated
-// in memory by dropping the 119 additive v5 slice exports from dist-v5
+// in memory by dropping the 119 additive v5 slice exports from dist
 // (203 remaining exports = 200 v4 base functions + 2 core ABI + memory), so
 // the ABI 5 strict profile reports the 119 missing functions.
 function readLeb(bytes, offset) {
@@ -158,13 +158,13 @@ test('M418/M442/M485/M518/M531/M545 wx loader ABI 5 profile tables (322 exports 
   assert.equal(Object.keys(WASM_EXPORT_PROFILES).length, 1);
 });
 
-test('M418/M442/M485/M518 wx loader accepts the committed dist-v5 (abi 5 / caps 0x7ffffffe) and rejects dist-v4', async () => {
+test('M418/M442/M485/M518 wx loader accepts the committed dist (abi 5 / caps 0x7ffffffe) and rejects dist-v4', async () => {
   const v5Bytes = new Uint8Array(fs.readFileSync(DIST_V5));
   const v5Entries = WebAssembly.Module.exports(new WebAssembly.Module(v5Bytes));
-  assert.equal(v5Entries.length, 322, 'committed dist-v5 exports 322 names');
-  assert.equal(v5Entries.filter((e) => e.kind === 'function').length, 321, 'committed dist-v5 exports 321 functions');
-  assert.equal(v5Entries.filter((e) => e.kind === 'memory').length, 1, 'committed dist-v5 exports exactly one memory');
-  assert.equal(v5Entries.filter((e) => e.kind === 'global').length, 0, 'committed dist-v5 exports 0 linker globals');
+  assert.equal(v5Entries.length, 322, 'committed dist exports 322 names');
+  assert.equal(v5Entries.filter((e) => e.kind === 'function').length, 321, 'committed dist exports 321 functions');
+  assert.equal(v5Entries.filter((e) => e.kind === 'memory').length, 1, 'committed dist exports exactly one memory');
+  assert.equal(v5Entries.filter((e) => e.kind === 'global').length, 0, 'committed dist exports 0 linker globals');
   const host5 = makeBytePathHost({ 'audit-wasm/audit_core.wasm': v5Bytes });
   const res5 = await loadWxCoreWasm({ host: host5.host, brFallback: false });
   assert.equal(res5.coreAbiVersion, 5);

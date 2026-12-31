@@ -11,7 +11,7 @@
 //   - readStyleRecordV2Metrics returns the expected v2 word metrics (fontSize 75/76,
 //     overflow 5/6, padding 27-34, border 35-42, display 1, flex-direction 57) and
 //     returns null for v1-shaped 80-word inputs, which are never read via v1 slots;
-//   - kernel-mode frames with a real dist-v5 core read style metrics from the v2
+//   - kernel-mode frames with a real dist core read style metrics from the v2
 //     rows only: sticky scroller overflow/border insets, text container padding +
 //     border insets and flex-parent display/flex-direction all come from v2 words,
 //     and a v1-only style record where style is required fails soft without
@@ -41,7 +41,7 @@ const RUNTIME_PATH = path.join(SRC_DIR, 'air-runtime', 'runtime.mjs');
 const RUNTIME_SOURCE = readFileSync(RUNTIME_PATH, 'utf8');
 const VP = Object.freeze({ width: 400, height: 300, dpr: 1 });
 
-const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)));
+const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)));
 
 function instantiate(bytes) {
   const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});

@@ -22,7 +22,7 @@ import {
 const WASM = readFontShaperWasm();
 const EMPTY_RULES = bakeCssTextsToPrecompiledTable([]).bytes;
 
-const CORE_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_V5_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 let coreModuleCache = null;
 function kernelCoreBinding() {
   if (coreModuleCache === null) coreModuleCache = new WebAssembly.Module(fs.readFileSync(CORE_V5_URL));

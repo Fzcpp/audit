@@ -2,7 +2,7 @@
  * M245 / core ABI 5 slice S5-1: style kernel handoff producer.
  *
  * Exercises the handoff exports linked into the unified core
- * `crates/audit-core/dist-v5/audit_core.wasm` (`air_style_publish_segments` /
+ * `crates/audit-core/dist/audit_core.wasm` (`air_style_publish_segments` /
  * `air_style_segment_id`, style ABI version 1). Each test instantiates a fresh
  * core instance so the thread-local handoff registry starts empty.
  *
@@ -29,7 +29,7 @@ const STATUS_TABLE_FULL = 38; // 31 + SegmentError::TableFullOrOom (7)
 const VIEWPORT = { width: 1000, height: 800 };
 
 const CORE_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const CORE_BYTES = new Uint8Array(readFileSync(CORE_WASM_PATH));
 const CORE_MODULE = new WebAssembly.Module(CORE_BYTES);
@@ -102,10 +102,10 @@ function resolveSession(ex, handle, rules, tree) {
   assert.equal(ex.air_style_resolve(handle), STATUS_OK);
 }
 
-test('M245 unified core dist-v5: 0 imports, style handoff exports linked, style ABI 1, abi-v3 feature stays default-off', () => {
+test('M245 unified core dist: 0 imports, style handoff exports linked, style ABI 1, abi-v3 feature stays default-off', () => {
   assert.ok(CORE_BYTES.length > 0, `${CORE_WASM_PATH} must exist and be non-empty`);
   assert.deepEqual(Array.from(CORE_BYTES.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
-  assert.deepEqual(WebAssembly.Module.imports(CORE_MODULE), [], 'unified core dist-v5 must have 0 imports');
+  assert.deepEqual(WebAssembly.Module.imports(CORE_MODULE), [], 'unified core dist must have 0 imports');
   const exportNames = WebAssembly.Module.exports(CORE_MODULE).map((e) => e.name);
   const required = [
     'memory',
@@ -130,7 +130,7 @@ test('M245 unified core dist-v5: 0 imports, style handoff exports linked, style 
     'air_style_segment_id',
   ];
   for (const name of required) {
-    assert.ok(exportNames.includes(name), `dist-v5 wasm exports must include ${name}`);
+    assert.ok(exportNames.includes(name), `dist wasm exports must include ${name}`);
   }
   const ex = freshCore();
   assert.equal(ex.air_core_abi_version(), 5);

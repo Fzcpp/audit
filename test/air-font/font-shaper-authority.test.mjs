@@ -42,7 +42,7 @@ import { createFontShaper } from '../../src/air-font/font-shaper.mjs';
 
 const MODULE_URL = new URL('../../src/air-font/font-shaper-authority.mjs', import.meta.url);
 const WASM_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 const MINIMAL_TTF = buildMinimalTtf();
 
@@ -291,7 +291,7 @@ test('source hygiene: pure JS, only the canonical local adapter import, no node 
 test('module contract: constants, required export surface, error table and default export', () => {
   assert.equal(defaultExport, createFontShaperAuthority);
   // M484 (S5-7b): canonical core adapter constants bind core ABI v5 only and
-  // the dist-v5 known capability mask 0x7ffffffe.
+  // the dist known capability mask 0x7ffffffe.
   assert.equal(AIR_CORE_ABI_VERSION, 5);
   assert.equal(AIR_CORE_ABI_VERSION_V4, 4);
   assert.deepEqual(AIR_CORE_SUPPORTED_ABI_VERSIONS, Object.freeze([5]));
@@ -1327,7 +1327,7 @@ test('unified core: missing probes and capability/version mismatches fail closed
       },
     );
   }
-  // M484: the dist-v5 known mask is 0x7ffffffe (bits 1..30); reserved bit 0
+  // M484: the dist known mask is 0x7ffffffe (bits 1..30); reserved bit 0
   // and any bit above bit 30 stay rejected.
   {
     const m = createMockCore();

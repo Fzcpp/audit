@@ -51,7 +51,7 @@
  *     `air_core_abi_version` (must be the unified core ABI version 5;
  *     older ABI cores fail closed as `CORE_ABI_VERSION_MISMATCH`) and
  *     `air_core_capabilities` with reserved bit 0 clear, no unknown bits
- *     against the dist-v5 known mask 0x7ffffffe (bits 1..30), and the STYLE
+ *     against the dist known mask 0x7ffffffe (bits 1..30), and the STYLE
  *     bit (bit 2) set;
  *   - ABI statuses map to typed errors: APR1 1..9, AST1 100+, 10 bad handle,
  *     11 out-of-bounds, 20 rules not set, 21 tree not set.
@@ -158,7 +158,7 @@ export const STYLE_CORE_CAPABILITY = Object.freeze({
 });
 
 // S5-7b (M484): ABI 5 known capability mask (bits 1..30 = 0x7ffffffe), the
-// exact mask reported by the committed dist-v5 core. The v3/v4 constants are
+// exact mask reported by the committed dist core. The v3/v4 constants are
 // kept as exported historical values only; validation always uses the ABI 5
 // mask.
 export const STYLE_CORE_KNOWN_CAPABILITIES = 0x7ffffffe;

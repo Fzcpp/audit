@@ -3,7 +3,7 @@
  * of `opacity`, `transform`/translate and numeric paint properties
  * (`border-width`, `border-radius`, plus discrete `border-style`/`visibility`)
  * sampled by the committed unified core
- * `crates/audit-core/dist-v5/audit_core.wasm` (291 exports, 0 imports, 12
+ * `crates/audit-core/dist/audit_core.wasm` (291 exports, 0 imports, 12
  * `air_anim_*` exports).
  *
  * The expected values are CSS/Web Animations spec semantics computed
@@ -54,8 +54,8 @@ import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan-anim-reco
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
-const MANIFEST_URL = new URL('../../crates/audit-core/dist-v5/wasm-core-pack.manifest.json', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
+const MANIFEST_URL = new URL('../../crates/audit-core/dist/wasm-core-pack.manifest.json', import.meta.url);
 const ADAPTER_URL = new URL('../../src/air-runtime/anim-kernel-adapter.mjs', import.meta.url);
 const THIS_FILE_URL = import.meta.url;
 
@@ -371,16 +371,16 @@ function rawReadU32(raw, ptr, count) {
 }
 
 // ---------------------------------------------------------------------------
-// T1: substantive interpolation cases against committed dist-v5
+// T1: substantive interpolation cases against committed dist
 // ---------------------------------------------------------------------------
 
-test('KT19 T1.1 dist-v5 artifact surface: 0 imports, 12 air_anim_* exports, committed manifest sha matches', () => {
-  assert.equal(WebAssembly.Module.imports(wasmModule).length, 0, 'dist-v5 wasm has zero imports');
+test('KT19 T1.1 dist artifact surface: 0 imports, 12 air_anim_* exports, committed manifest sha matches', () => {
+  assert.equal(WebAssembly.Module.imports(wasmModule).length, 0, 'dist wasm has zero imports');
   const moduleExports = WebAssembly.Module.exports(wasmModule);
   assert.ok(moduleExports.length >= 291, `expected the full unified-core surface (~291 exports), got ${moduleExports.length}`);
   const byName = new Map(moduleExports.map((entry) => [entry.name, entry]));
   for (const name of ANIM_EXPORTS) {
-    assert.ok(byName.has(name), `dist-v5 exports ${name}`);
+    assert.ok(byName.has(name), `dist exports ${name}`);
     assert.equal(byName.get(name).kind, 'function', `${name} is a function export`);
   }
   assert.equal(typeof realExports.memory, 'object', 'exports memory');

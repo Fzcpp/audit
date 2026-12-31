@@ -1,5 +1,5 @@
-// M129: unified audit_core.wasm loading path in air-web-boot (ABI v5 / dist-v5 only).
-// The committed crates/audit-core/dist-v5/audit_core.wasm is the linked unified
+// M129: unified audit_core.wasm loading path in air-web-boot (ABI v5 / dist only).
+// The committed crates/audit-core/dist/audit_core.wasm is the linked unified
 // ABI v5 core (abi 5, capabilities 0x7ffffffe, 321 function exports + memory).
 // Boot validates cores strictly against profile [5] and requires the complete
 // 0x7ffffffe capability mask; retired ABI 1-4 probes/profiles fail closed.
@@ -71,7 +71,7 @@ function createAirGameBoot(input = {}) {
   return createRealAirGameBoot({ ...input, options });
 }
 
-function readDistV5(rel = 'crates/audit-core/dist-v5/audit_core.wasm') {
+function readDistV5(rel = 'crates/audit-core/dist/audit_core.wasm') {
   const buf = readFileSync(new URL(`../../${rel}`, import.meta.url));
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
 }
@@ -133,18 +133,18 @@ function stubBoot(extra = {}) {
   return { boot, stubAssembly };
 }
 
-test('M129 candidate resolution mirrors the dist-v5 layout contract (default rel + override)', () => {
+test('M129 candidate resolution mirrors the dist layout contract (default rel + override)', () => {
   assert.equal(
     resolveCoreWasmUrl('https://games.test/m129/index.html'),
-    'https://games.test/crates/audit-core/dist-v5/audit_core.wasm',
+    'https://games.test/crates/audit-core/dist/audit_core.wasm',
     'root-relative candidate wins first for absolute bases',
   );
   const defaults = resolveCoreWasmUrlCandidates('https://games.test/m129/index.html');
   assert.deepEqual(defaults, [
-    'https://games.test/crates/audit-core/dist-v5/audit_core.wasm',
-    'https://games.test/m129/crates/audit-core/dist-v5/audit_core.wasm',
-    '/crates/audit-core/dist-v5/audit_core.wasm',
-    'crates/audit-core/dist-v5/audit_core.wasm',
+    'https://games.test/crates/audit-core/dist/audit_core.wasm',
+    'https://games.test/m129/crates/audit-core/dist/audit_core.wasm',
+    '/crates/audit-core/dist/audit_core.wasm',
+    'crates/audit-core/dist/audit_core.wasm',
   ]);
   const custom = resolveCoreWasmUrlCandidates(BASE, CORE_PLAIN);
   assert.deepEqual(custom, [CORE_PLAIN], 'explicit override resolves against bases only');
@@ -175,7 +175,7 @@ test('M129 default stub-assembly boot without a core form: no core fetch, no ass
   assert.equal(boot.core, null);
 });
 
-test('M129 URL opt-in fetches plain dist-v5 audit_core.wasm and exposes the validated handle', async () => {
+test('M129 URL opt-in fetches plain dist audit_core.wasm and exposes the validated handle', async () => {
   const calls = [];
   const stubAssembly = createStubAssemblyFactory();
   let seenCoreOptions = null;
@@ -307,7 +307,7 @@ test('M129 prebuilt unifiedCore handle validates and forwards to the assembly', 
 test('M349 web-boot core validation: content-info trio is required; absent/partial trio fails closed on ABI v5 surface', async () => {
   const CONTENT = ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr'];
   const full = { ...CORE_V5_RAW_EXPORTS };
-  for (const name of CONTENT) assert.equal(typeof full[name], 'function', `real dist-v5 exports ${name}`);
+  for (const name of CONTENT) assert.equal(typeof full[name], 'function', `real dist exports ${name}`);
 
   const ok = stubBoot({ options: { unifiedCore: { exports: full } } });
   try {
@@ -377,7 +377,7 @@ test('M129 explicit coreWasmUrl with every candidate missing fails closed CORE_W
   }
 });
 
-test('M129 committed dist-v5 audit_core.wasm loads through the real core-loader contract (abi 5, caps 0x7ffffffe)', async () => {
+test('M129 committed dist audit_core.wasm loads through the real core-loader contract (abi 5, caps 0x7ffffffe)', async () => {
   const stubAssembly = createStubAssemblyFactory();
   const boot = createAirGameBoot({
     env: createFakeEnv().env,
@@ -747,7 +747,7 @@ test('M129 core path forwards explicit layout bytes alongside unifiedCore; legac
   );
 });
 
-test('M132 real assembly core-only boot consumes dist-v5 unifiedCore in layout, font and render-plan kernel without legacy wasm', async () => {
+test('M132 real assembly core-only boot consumes dist unifiedCore in layout, font and render-plan kernel without legacy wasm', async () => {
   const coreExports = { ...CORE_V5_RAW_EXPORTS };
   const coreCalls = { setTree: 0 };
   const rawSetTree = CORE_V5_RAW_EXPORTS.air_layout_set_tree;

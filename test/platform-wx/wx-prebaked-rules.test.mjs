@@ -40,12 +40,12 @@ import {
 } from '../../src/air-style/value-core-adapter.mjs';
 
 // The wx-build prebake path parses @keyframes through the bound value core
-// adapter (no JS fallback after VALCUT); bind the real dist-v5 core like the
+// adapter (no JS fallback after VALCUT); bind the real dist core like the
 // production boot does.
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CORE_V5_INSTANCE = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(fs.readFileSync(
-    path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm'),
+    path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm'),
   ))),
   {},
 );

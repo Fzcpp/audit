@@ -155,7 +155,7 @@
  *     the extras record (mirroring `clipReferenceInsets`).
  *
  * M400 GEOM-1 kernel adapter (render kernel Cargo feature `abi-v8`, default
- * off; shipped in dist-v5 / `CAP_RENDER_GEOM_CLIP`): the module also carries
+ * off; shipped in dist / `CAP_RENDER_GEOM_CLIP`): the module also carries
  * an adapter over the render kernel's `abi-v8` clip-path resolution slice
  * (`air_render_set_clip_refbox` / `air_render_clip_refbox_stride_u32` + the
  * `air_render_*` build session). `configureClipPathKernel(source)` installs
@@ -192,7 +192,7 @@
  *
  * M450: `src/air-assembly/assembly.mjs` calls `configureClipPathKernel` with
  * the validated unified core binding when the core exposes the abi-v8 clip
- * exports (dist-v5 / `CAP_RENDER_GEOM_CLIP`), so production clip resolution
+ * exports (dist / `CAP_RENDER_GEOM_CLIP`), so production clip resolution
  * routes through the kernel; cores without the abi-v8 surface keep the JS
  * oracle path, and the assembly clears the kernel it installed on dispose.
  * The module-level `activeClipPathKernel` remains the opt-in override for

@@ -21,7 +21,7 @@ const rootDir = resolve(here, '../..');
 // The serialize.mjs candidate walk reads the VNode style proxy, which is
 // kernel-only, so the serializer fixture needs an inline core provider.
 const coreInstance = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)))),
   {},
 );
 const coreBinding = { exports: coreInstance.exports, memory: coreInstance.exports.memory };

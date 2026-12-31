@@ -5,7 +5,7 @@
  *   - boot.mjs wires `doc.setQueryCoreProvider(() => boot.core)` next to the
  *     hit-core provider: document querySelector/querySelectorAll/matches route
  *     through the selector-query kernel when the unified core advertises the
- *     query exports (dist-v5), the provider is cleared on dispose, and the
+ *     query exports (dist), the provider is cleared on dispose, and the
  *     document keeps working on the JS matcher oracle without a bound core;
  *   - a partial ABI 5 core surface without the selector-query / selector-parse
  *     exports fails closed at boot core load (ABI 5 only, live function export
@@ -16,11 +16,11 @@
  *     creation; a core without the surface resolves no parser (null) and no
  *     parser is injected;
  *   - the retired `styleKernelMode: 'js'` option is rejected typed at factory
- *     time; the real-assembly kernel-mode boot on the committed dist-v5 core
+ *     time; the real-assembly kernel-mode boot on the committed dist core
  *     parses/queries through the kernel, renders the fixture, and resolves the
  *     StyleRecord v2 paint words for the fixture stylesheet.
  *
- * The committed dist-v5 core advertises the live ABI 5 capability mask
+ * The committed dist core advertises the live ABI 5 capability mask
  * (`CORE_CAPABILITY_BITS_V5.KNOWN_MASK`); fixtures wrap its exports with that
  * mask while keeping every real wasm function (and shared memory) intact.
  */
@@ -56,7 +56,7 @@ import {
   createStubAssemblyFactory,
 } from './helpers.mjs';
 
-const CORE_V5_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const CORE_V5_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 
 const KNOWN_MASK_V5 = CORE_CAPABILITY_BITS_V5.KNOWN_MASK;
 
@@ -68,7 +68,7 @@ function instantiate(path) {
 
 const coreV5 = instantiate(CORE_V5_PATH);
 
-// Live ABI 5 pins: the committed dist-v5 artifact reports the live core ABI
+// Live ABI 5 pins: the committed dist artifact reports the live core ABI
 // version and capability mask, exposes the live function surface, and every
 // selector-query / selector-parse export is part of that function surface.
 assert.equal(coreV5.air_core_abi_version(), CORE_ABI_VERSION_V5);
@@ -78,15 +78,15 @@ assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, CORE_FUNCTION_EXPORTS_V5.length);
 assert.equal(
   Object.keys(coreV5).filter((key) => typeof coreV5[key] === 'function').length,
   CORE_FUNCTION_EXPORT_COUNT_V5,
-  'committed dist-v5 exposes the live ABI 5 function surface',
+  'committed dist exposes the live ABI 5 function surface',
 );
 for (const name of [...QUERY_CORE_REQUIRED_EXPORTS, ...SELECTOR_KERNEL_FUNCTION_EXPORTS]) {
   assert.ok(CORE_FUNCTION_EXPORTS_V5.includes(name), `${name} is part of the ABI 5 function surface`);
-  assert.equal(typeof coreV5[name], 'function', `committed dist-v5 exposes ${name}`);
+  assert.equal(typeof coreV5[name], 'function', `committed dist exposes ${name}`);
 }
 
 /**
- * Wrap the real dist-v5 exports: count selector parse/query kernel calls,
+ * Wrap the real dist exports: count selector parse/query kernel calls,
  * optionally drop named exports to build a partial surface, and pin
  * air_core_capabilities() to the live known mask.
  */

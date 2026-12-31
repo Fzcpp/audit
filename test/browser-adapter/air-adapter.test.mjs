@@ -442,7 +442,7 @@ test('bootAirAdapter 默认抓取统一核心路径，不再抓取独立 shaper/
   assert.equal(adapter.ready, false);
   assert.equal(adapter.error && adapter.error.name, 'AirAdapterError');
   assert.equal(adapter.error.code, 'ADAPTER_CORE_WASM_FETCH_FAILED');
-  const coreUrl = 'https://example.github.io/lowpoly-game/audit/__engine/crates/audit-core/dist-v5/audit_core.wasm';
+  const coreUrl = 'https://example.github.io/lowpoly-game/audit/__engine/crates/audit-core/dist/audit_core.wasm';
   assert.equal(fetchCalls.includes(coreUrl), true, `默认应抓取统一核心：${fetchCalls.join(' , ')}`);
   assert.equal(fetchCalls.some((u) => u.includes('audit_font_shaper')), false, '默认不再抓取独立 font shaper wasm');
   assert.equal(fetchCalls.some((u) => u.includes('audit_layout_kernel')), false, '默认不再抓取独立 layout kernel wasm');
@@ -515,7 +515,7 @@ test('air-adapter 源码静态检查：浏览器安全、无绝对 /src、无旧
   assert.equal(src.includes("'../../../src/air-runtime/index.mjs'"), false, 'adapter 通过 boot 内部解析 render-plan core adapter，不直接导入 runtime 桶文件');
   // M197/M215: unified audit_core.wasm(+.wasm.br) is the only wasm source; the
   // standalone per-kernel dist paths are gone and legacy requests fail closed.
-  assert.equal(src.includes("CORE_WASM_REL_PATH = 'crates/audit-core/dist-v5/audit_core.wasm'"), true);
+  assert.equal(src.includes("CORE_WASM_REL_PATH = 'crates/audit-core/dist/audit_core.wasm'"), true);
   assert.equal(src.includes('fetchAdapterCoreWasmBytes'), true);
   assert.equal(src.includes('loadCoreWasmAsync'), true);
   assert.equal(src.includes('unifiedCore'), true);
@@ -563,7 +563,7 @@ test('resolveAdapterWasmUrls：仅统一核心 URL 相对 __engine 基址解析'
   assert.equal(urls.coreBrUrl, `${base}${CORE_WASM_REL_PATH}.br`);
   assert.equal('shaperUrl' in urls, false);
   assert.equal('layoutWasmUrl' in urls, false);
-  assert.equal(urls.coreUrl.includes('/crates/audit-core/dist-v5/audit_core.wasm'), true);
+  assert.equal(urls.coreUrl.includes('/crates/audit-core/dist/audit_core.wasm'), true);
 });
 
 function makeFetchEnv(handler) {
@@ -667,7 +667,7 @@ test('fetchAdapterCoreWasmBytes：无解压器/双失败/解压失败均 fail-cl
 });
 
 function readCoreV5Bytes() {
-  const buf = readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm'));
+  const buf = readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm'));
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 }
 
@@ -720,7 +720,7 @@ function syntheticProbeWasm(abi, caps) {
   ]);
 }
 
-test('loadAdapterCoreWasm：真实 ABI v5 统一核心 (dist-v5) 经 core-loader 校验并带 layout/font/render 能力', async () => {
+test('loadAdapterCoreWasm：真实 ABI v5 统一核心 (dist) 经 core-loader 校验并带 layout/font/render 能力', async () => {
   const handle = await loadAdapterCoreWasm(readCoreV5Bytes());
   assert.equal(handle.capabilities, 0x7ffffffe);
   assert.equal(handle.exports.air_core_abi_version(), 5);
@@ -761,7 +761,7 @@ test('loadAdapterCoreWasm：退役 ABI 4 探针与缺失 ABI v5 导出面均 fai
   }
 });
 
-test('unified 核心 boot 契约：adapter 的 dist-v5 unifiedCore handle + FontAsset + APR1 直接渲染一帧', async () => {
+test('unified 核心 boot 契约：adapter 的 dist unifiedCore handle + FontAsset + APR1 直接渲染一帧', async () => {
   const coreHandle = await loadAdapterCoreWasm(readCoreV5Bytes());
   const ttf = buildTestTtf();
   const baked = bakeFontAssetSync({

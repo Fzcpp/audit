@@ -1,5 +1,5 @@
 // M450 GEOM-1: production wiring of the render kernel abi-v8 clip-path slice
-// on the ABI 5 unified core (`crates/audit-core/dist-v5/audit_core.wasm`,
+// on the ABI 5 unified core (`crates/audit-core/dist/audit_core.wasm`,
 // caps bit 17 CAP_RENDER_GEOM_CLIP 0x20000). The core exports the abi-v8 clip
 // surface (`air_render_set_clip_refbox` /
 // `air_render_clip_refbox_stride_u32` + `air_render_abi_version() === 3`) and
@@ -7,7 +7,7 @@
 // `configureClipPathKernel` for the validated binding.
 //
 // Layers:
-//   1. dist-v5 feature detection + adapter parity vs the JS oracle
+//   1. dist feature detection + adapter parity vs the JS oracle
 //      (`resolveClipPathForBox`): rect / xywh kinds, em/rem/vw/vh/ch units,
 //      per-node reference-box insets (padding-box / content-box), explicit
 //      referenceBox, calc, var(), and kernel-declined records.
@@ -16,7 +16,7 @@
 //      exports, and malformed shapes from a prebuilt adapter all throw a typed
 //      `ClipPathKernelError` (`code: 'CLIP_PATH_KERNEL_ERROR'`, message prefix
 //      `CLIP_PATH_KERNEL_FAULT:`) — never JS oracle geometry.
-//   3. Kernel-only ABI5 assembly wiring: a dist-v5 unified core installs the
+//   3. Kernel-only ABI5 assembly wiring: a dist unified core installs the
 //      kernel adapter (`handle.clipPathKernel`, `getClipPathKernel()`) and
 //      frame clip resolution routes clip geometry through the kernel exports
 //      (`air_render_set_clip_refbox` / `air_render_build`, clip table shapes
@@ -60,7 +60,7 @@ import {
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, '..', '..');
-const DIST_V5_PATH = path.join(REPO_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const DIST_V5_PATH = path.join(REPO_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 const CAP_RENDER_GEOM_CLIP = 0x20000;
 const CLIP_PATH_FLAG = 128;
 
@@ -174,10 +174,10 @@ function assertShapeClose(actual, expected, label, eps = 1e-3) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. dist-v5 feature detection + adapter parity vs JS oracle
+// 1. dist feature detection + adapter parity vs JS oracle
 // ---------------------------------------------------------------------------
 
-test('M450/M550 dist-v5 exposes the abi-v8 clip surface; a core missing the clip exports installs no kernel', () => {
+test('M450/M550 dist exposes the abi-v8 clip surface; a core missing the clip exports installs no kernel', () => {
   const v5 = loadCore(DIST_V5_PATH);
   assert.equal(v5.air_render_abi_version(), CLIP_PATH_KERNEL_ABI_VERSION);
   assert.equal(v5.air_render_clip_refbox_stride_u32(), CLIP_PATH_KERNEL_REFBOX_STRIDE_U32);
@@ -212,7 +212,7 @@ test('M450/M550 dist-v5 exposes the abi-v8 clip surface; a core missing the clip
   );
 });
 
-test('M450 dist-v5 adapter parity vs JS oracle (rect/xywh, units, refBox/insets)', () => {
+test('M450 dist adapter parity vs JS oracle (rect/xywh, units, refBox/insets)', () => {
   const v5 = loadCore(DIST_V5_PATH);
   const cases = [
     ['polygon px', 'polygon(10px 10px, 90px 10px, 50px 40px)', CTX, true],
@@ -259,7 +259,7 @@ test('M450 dist-v5 adapter parity vs JS oracle (rect/xywh, units, refBox/insets)
     const jsShape = resolveClipPathForBox(record, BOX, { ...context });
     configureClipPathKernel(v5);
     const adapter = getClipPathKernel();
-    assert.ok(adapter, `${label}: dist-v5 must install the clip kernel adapter`);
+    assert.ok(adapter, `${label}: dist must install the clip kernel adapter`);
     const kernelShape = adapter.resolveClipPath(record, BOX, { ...context });
     const viaBox = resolveClipPathForBox(record, BOX, { ...context });
     assert.equal(kernelShape !== null, expectRouted, `${label}: kernel routing decision`);
@@ -610,7 +610,7 @@ function assertAnalyticShapeClose(actual, expected, label, eps = 1e-3) {
   closeTo(actual.radius, expected.radius, `${label}.radius`, eps);
 }
 
-test('M450/M550 assembly installs the clip kernel from a dist-v5 unified core and routes frame clip resolution through it', async () => {
+test('M450/M550 assembly installs the clip kernel from a dist unified core and routes frame clip resolution through it', async () => {
   const v5 = loadCore(DIST_V5_PATH);
   const calls = { refbox: 0, build: 0, sessionNew: 0 };
   const counted = { ...v5 };
@@ -630,7 +630,7 @@ test('M450/M550 assembly installs the clip kernel from a dist-v5 unified core an
   try {
     assert.equal((await handle.ready).ok, true);
     const adapter = getClipPathKernel();
-    assert.ok(adapter, 'dist-v5 unified core must install the clip kernel adapter');
+    assert.ok(adapter, 'dist unified core must install the clip kernel adapter');
     assert.equal(handle.clipPathKernel, adapter);
     assert.equal(adapter.abiVersion, CLIP_PATH_KERNEL_ABI_VERSION);
     assert.equal(adapter.abiV8, true);

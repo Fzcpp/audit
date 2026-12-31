@@ -2,7 +2,7 @@
 // ADR-033 final form.
 //
 // Pure Node only (no browser tooling): a real air-assembly document running on
-// the committed ABI 5 unified core (`crates/audit-core/dist-v5/audit_core.wasm`
+// the committed ABI 5 unified core (`crates/audit-core/dist/audit_core.wasm`
 // via `CORE_WASM_RELATIVE_PATH`: kernel style resolver + kernel layout + kernel
 // render-plan staging; no JS fallbacks) renders a ~290-node virtual tree on a
 // fake host platform. Every dirty-incremental frame is checked against a fresh
@@ -43,7 +43,7 @@ import {
 const EPS = 1e-6;
 const DEFAULT_VIEWPORT = Object.freeze({ width: 800, height: 600, dpr: 1 });
 const WASM_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
 const CORE_WASM_BYTES = new Uint8Array(
   fs.readFileSync(new URL(`../../${CORE_WASM_RELATIVE_PATH}`, import.meta.url)),
@@ -671,8 +671,8 @@ function textColorForElement(rig, element) {
 // 0. Unified core contract (ADR-033 kernel-only final form)
 // ---------------------------------------------------------------------------
 
-test('M1493 unified core: ABI 5 dist-v5 binding, capabilities and export count from the core loader contract', () => {
-  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist-v5/audit_core.wasm', 'canonical dist-v5 core path');
+test('M1493 unified core: ABI 5 dist binding, capabilities and export count from the core loader contract', () => {
+  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist/audit_core.wasm', 'canonical dist core path');
   assert.equal(CORE_ABI_VERSION, 5, 'only ABI 5 is accepted');
   const core = loadCoreWasm({ wasmBytes: CORE_WASM_BYTES, abi: CORE_ABI_VERSION });
   assert.equal(core.exports.air_core_abi_version(), CORE_ABI_VERSION, 'core reports ABI 5');

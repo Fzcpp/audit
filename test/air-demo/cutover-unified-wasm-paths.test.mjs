@@ -35,9 +35,9 @@ import { buildMinimalTtf } from '../air-font/fixture.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(TEST_DIR, '..', '..');
-const DIST_V5_REL = 'crates/audit-core/dist-v5/audit_core.wasm';
-const DIST_V5_BR_REL = 'crates/audit-core/dist-v5/audit_core.wasm.br';
-const DELETED_CORE_SUBSTR = 'audit-core/dist/audit_core.wasm';
+const DIST_V5_REL = 'crates/audit-core/dist/audit_core.wasm';
+const DIST_V5_BR_REL = 'crates/audit-core/dist/audit_core.wasm.br';
+const DELETED_CORE_SUBSTR = 'audit-core/dist-v5/audit_core.wasm';
 
 function readRepoFile(rel) {
   return fs.readFileSync(path.join(ROOT, rel));
@@ -47,14 +47,16 @@ function readCoreWasm() {
   return new Uint8Array(readRepoFile(DIST_V5_REL));
 }
 
-test('WP-UNI (a): demo boot.mjs references dist-v5 paths only and .br twin round-trips byte-identical', () => {
+test('WP-UNI (a): demo boot.mjs references dist paths only and .br twin round-trips byte-identical', () => {
   const source = fs.readFileSync(path.join(ROOT, 'demo', 'air1-static', 'boot.mjs'), 'utf8');
-  assert.equal(source.includes(DELETED_CORE_SUBSTR), false, 'demo boot must not reference deleted audit-core/dist');
-  assert.equal(source.includes('audit-core/dist/'), false, 'demo boot must not reference legacy audit-core/dist/');
+  assert.equal(source.includes(DELETED_CORE_SUBSTR), false, 'demo boot must not reference retired audit-core/dist-v5');
+  assert.equal(source.includes('audit-core/dist-v2/'), false, 'demo boot must not reference retired audit-core/dist-v2/');
+  assert.equal(source.includes('audit-core/dist-v3/'), false, 'demo boot must not reference retired audit-core/dist-v3/');
+  assert.equal(source.includes('audit-core/dist-v4/'), false, 'demo boot must not reference retired audit-core/dist-v4/');
   assert.equal(source.includes('crates/audit-font-shaper/dist/'), false, 'demo boot must not reference standalone font dist');
   assert.equal(source.includes('LEGACY_SHAPER_URL'), false, 'demo boot must not retain legacy standalone shaper URL');
-  assert.ok(source.includes('../../crates/audit-core/dist-v5/audit_core.wasm'), 'demo boot references dist-v5 wasm path');
-  assert.ok(source.includes('../../crates/audit-core/dist-v5/audit_core.wasm.br'), 'demo boot references dist-v5 .wasm.br path');
+  assert.ok(source.includes('../../crates/audit-core/dist/audit_core.wasm'), 'demo boot references dist wasm path');
+  assert.ok(source.includes('../../crates/audit-core/dist/audit_core.wasm.br'), 'demo boot references dist .wasm.br path');
 
   assert.equal(CORE_WASM_RELATIVE_PATH, DIST_V5_REL);
   assert.equal(CORE_WASM_BR_RELATIVE_PATH, DIST_V5_BR_REL);
@@ -70,7 +72,7 @@ test('WP-UNI (a): demo boot.mjs references dist-v5 paths only and .br twin round
   assert.ok(decompressed.equals(plain), '.wasm.br decompresses byte-identical to committed .wasm');
 });
 
-test('WP-UNI (a): demo fetchCoreWasm loads dist-v5 plain and falls back to dist-v5 .br with byte equality', async () => {
+test('WP-UNI (a): demo fetchCoreWasm loads dist plain and falls back to dist .br with byte equality', async () => {
   const plain = readRepoFile(DIST_V5_REL);
   const compressed = readRepoFile(DIST_V5_BR_REL);
 
@@ -101,7 +103,7 @@ test('WP-UNI (a): demo fetchCoreWasm loads dist-v5 plain and falls back to dist-
   assert.deepEqual(brCalls, [DEFAULT_CORE_URL, DEFAULT_CORE_BR_URL]);
 });
 
-test('WP-UNI (a): demo precompiled rules match DEMO_CSS_TEXTS and boot instantiates committed dist-v5 once', async () => {
+test('WP-UNI (a): demo precompiled rules match DEMO_CSS_TEXTS and boot instantiates committed dist once', async () => {
   const baked = await bakeCssTextsToPrecompiled([...DEMO_CSS_TEXTS]);
   assert.deepEqual(Array.from(getDemoPrecompiledRules()), Array.from(baked));
 
@@ -147,10 +149,10 @@ test('WP-UNI (a): demo precompiled rules match DEMO_CSS_TEXTS and boot instantia
   assert.equal(buildDemoHtml({ includeText: false }).includes('demo-label'), false);
 });
 
-test('WP-UNI (b): committed dist-v5 exports all required fs_*, all 3 fs_atlas_plan* functions and ABI 5', () => {
+test('WP-UNI (b): committed dist exports all required fs_*, all 3 fs_atlas_plan* functions and ABI 5', () => {
   const bytes = readCoreWasm();
   const mod = new WebAssembly.Module(bytes);
-  assert.equal(WebAssembly.Module.imports(mod).length, 0, 'dist-v5 must have 0 imports');
+  assert.equal(WebAssembly.Module.imports(mod).length, 0, 'dist must have 0 imports');
   const names = new Set(WebAssembly.Module.exports(mod).map((entry) => entry.name));
 
   const requiredFontShaperFunctions = [
@@ -174,13 +176,13 @@ test('WP-UNI (b): committed dist-v5 exports all required fs_*, all 3 fs_atlas_pl
     'fs_atlas_plan_output_len',
   ];
   for (const name of requiredFontShaperFunctions) {
-    assert.equal(names.has(name), true, `dist-v5 missing export ${name}`);
+    assert.equal(names.has(name), true, `dist missing export ${name}`);
   }
   for (const name of ['fs_atlas_plan', 'fs_atlas_plan_output_ptr', 'fs_atlas_plan_output_len']) {
-    assert.equal(names.has(name), true, `dist-v5 missing atlas-plan export ${name}`);
+    assert.equal(names.has(name), true, `dist missing atlas-plan export ${name}`);
   }
-  assert.ok(names.has('memory'), 'dist-v5 exports memory');
-  assert.ok(names.has('air_core_abi_version'), 'dist-v5 exports air_core_abi_version');
+  assert.ok(names.has('memory'), 'dist exports memory');
+  assert.ok(names.has('air_core_abi_version'), 'dist exports air_core_abi_version');
 
   const instance = new WebAssembly.Instance(mod, {});
   assert.equal(instance.exports.air_core_abi_version(), 5);
@@ -192,7 +194,7 @@ test('WP-UNI (b): committed dist-v5 exports all required fs_*, all 3 fs_atlas_pl
   assert.equal(plan.placedCount, 2);
 });
 
-test('WP-UNI (c): ATLAS_PLAN_ABI.ARTIFACT is the unified dist-v5 path and exists on disk', () => {
+test('WP-UNI (c): ATLAS_PLAN_ABI.ARTIFACT is the unified dist path and exists on disk', () => {
   assert.equal(ATLAS_PLAN_ABI.ARTIFACT, DIST_V5_REL);
   assert.ok(fs.existsSync(path.join(ROOT, ATLAS_PLAN_ABI.ARTIFACT)));
   const kernelSource = fs.readFileSync(path.join(ROOT, 'src', 'air-texture', 'atlas-plan-kernel.mjs'), 'utf8');
@@ -241,5 +243,5 @@ test('WP-UNI (d): bake-font-asset default wasm path resolves and runs production
   assert.equal(assets.ownRust.fontShaperWasm.path, DIST_V5_REL);
   assert.equal(fs.existsSync(path.join(ROOT, assets.ownRust.kernelWasm.path)), true);
   assert.equal(fs.existsSync(path.join(ROOT, assets.ownRust.fontShaperWasm.path)), true);
-  assert.ok(buildPrototypePath({ kernelMode: 'own-rust' }).includes(encodeURIComponent('dist-v5')));
+  assert.ok(buildPrototypePath({ kernelMode: 'own-rust' }).includes(encodeURIComponent('dist')));
 });

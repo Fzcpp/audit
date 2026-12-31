@@ -5,7 +5,7 @@
  * prior failed parse.
  *
  * Self-contained (no cargo, never skipped): instantiates the committed unified
- * core `crates/audit-core/dist-v5/audit_core.wasm` and drives both the raw
+ * core `crates/audit-core/dist/audit_core.wasm` and drives both the raw
  * exports and the public `createValueCoreAdapter` surface:
  *   1. stale-error-then-sample sequence: a failing parse (invalid color /
  *      length / shadow) leaves the error slot non-zero, then a valid
@@ -32,7 +32,7 @@ import {
 } from '../../src/air-style/value-core-adapter.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 const wasmBytes = new Uint8Array(readFileSync(WASM_PATH));
 const wasmModule = new WebAssembly.Module(wasmBytes);

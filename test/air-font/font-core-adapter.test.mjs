@@ -28,7 +28,7 @@ import {
 import { buildMinimalTtf } from './fixture.mjs';
 import { buildCustomTtf } from './ttf-builder.mjs';
 
-const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 
 function freshRealInstance() {
   const bytes = new Uint8Array(fs.readFileSync(WASM_URL));
@@ -1342,7 +1342,7 @@ test('M131 dispose invalidates every operation and is idempotent', () => {
 // Real committed dist wasm
 // ---------------------------------------------------------------------------
 
-test('M131 real unified dist-v5 core works through an injected Instance (unified-core)', () => {
+test('M131 real unified dist core works through an injected Instance (unified-core)', () => {
   const instance = freshRealInstance();
   const adapter = createFontCoreAdapter(instance);
   assert.equal(adapter.mode, 'unified-core');
@@ -1420,7 +1420,7 @@ test('M131 real unified dist-v5 core works through an injected Instance (unified
   expectError(() => adapter.advanceOf(65), FONT_CORE_ERROR.DISPOSED);
 });
 
-test('M131 real unified dist-v5 core glyphBBox outlines and unified-core wrapper shape', () => {
+test('M131 real unified dist core glyphBBox outlines and unified-core wrapper shape', () => {
   const instance = freshRealInstance();
   const wrapped = withCoreProbes(funcsOnly(instance.exports), {
     abi: () => 5,
@@ -1449,7 +1449,7 @@ test('M131 real unified dist-v5 core glyphBBox outlines and unified-core wrapper
     );
   }
 
-  // M484: the dist-v5 known mask is 0x7ffffffe (bits 1..30); reserved bit 0
+  // M484: the dist known mask is 0x7ffffffe (bits 1..30); reserved bit 0
   // and any bit above bit 30 stay rejected.
   const wrappedV5 = withCoreProbes(funcsOnly(instance.exports), {
     abi: () => 5,

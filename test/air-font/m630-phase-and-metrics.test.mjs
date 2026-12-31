@@ -58,7 +58,7 @@ test('M630 K1: missing phase variant stays missing (no fallback); default phases
 
 test('M630 K1: real planGlyphAtlas four-phase manifest feeds emitGlyphQuads end-to-end', async () => {
   const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
-  const WASM_BYTES = fs.readFileSync(path.join(TEST_DIR, '../../crates/audit-core/dist-v5/audit_core.wasm'));
+  const WASM_BYTES = fs.readFileSync(path.join(TEST_DIR, '../../crates/audit-core/dist/audit_core.wasm'));
   const font = buildCustomTtf({
     unitsPerEm: 1000, ascender: 800, descender: -200, lineGap: 100, glyph0Advance: 500,
     charAdvances: { A: 600 },

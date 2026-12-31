@@ -3,7 +3,7 @@
  *
  * Covers:
  *   - kernel-backed selector parse resolution on the real committed
- *     crates/audit-core/dist-v5/audit_core.wasm (242 exports, caps 0x3fffffe):
+ *     crates/audit-core/dist/audit_core.wasm (242 exports, caps 0x3fffffe):
  *     the adapter exposes a cached kernel parser that parses BOTH the style
  *     dialect (parseSelectorList) and the query dialect (parseSelectorGroup);
  *   - differential AST parity on >=50 valid + >=20 invalid selectors between
@@ -49,7 +49,7 @@ import {
 import { parseSelectorList as parseStyleListOracle } from '../../src/air-style/selector.mjs';
 
 const CORE_V5_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
 );
 
 let cachedCore = null;
@@ -251,14 +251,14 @@ const INVALID_SELECTORS = [
   'div::before(',
 ];
 
-test('M497 dist-v5 real core: adapter resolves a cached kernel selector parser for both dialects', () => {
+test('M497 dist real core: adapter resolves a cached kernel selector parser for both dialects', () => {
   const core = loadCoreV5();
   assert.equal(typeof core.exports.air_style_selector_parse, 'function');
   assert.equal(typeof core.exports.air_style_selector_query, 'function');
   const adapter = createQueryCoreAdapter({ core });
-  assert.ok(adapter, 'query core adapter must be non-null on dist-v5');
+  assert.ok(adapter, 'query core adapter must be non-null on dist');
   const parser = adapter.selectorKernelParser();
-  assert.ok(parser, 'kernel selector parser must resolve on dist-v5');
+  assert.ok(parser, 'kernel selector parser must resolve on dist');
   assert.equal(parser.mode, 'kernel');
   assert.equal(parser.abiVersion, 1);
   assert.strictEqual(adapter.selectorKernelParser(), parser, 'parser cached per core handle');

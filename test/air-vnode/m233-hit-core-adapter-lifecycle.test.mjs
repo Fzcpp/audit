@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 
-const CORE_BYTES = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)));
+const CORE_BYTES = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)));
 
 function countedCore() {
   const real = new WebAssembly.Instance(new WebAssembly.Module(CORE_BYTES), {}).exports;

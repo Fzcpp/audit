@@ -265,7 +265,7 @@ test('M67 bridge source is host-neutral: no host imports/globals, no dynamic cod
   for (const token of forbidden) {
     assert.equal(source.includes(token), false, `bridge source must not contain ${JSON.stringify(token)}`);
   }
-  assert.equal(STYLE_KERNEL_WASM_RELATIVE_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
+  assert.equal(STYLE_KERNEL_WASM_RELATIVE_PATH, 'crates/audit-core/dist/audit_core.wasm');
   assert.equal(STYLE_KERNEL_ABI_VERSION, 1);
   assert.equal(STYLE_KERNEL_RECORD_WORDS, 128);
   assert.equal(STYLE_KERNEL_SIDE_TABLE_COUNT, 12);

@@ -1,7 +1,7 @@
 /**
  * M534 style-kernel resolver facade: kernel-only content path and terminal
  * facade boundary, exercised against the real committed unified core
- * `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5, links
+ * `crates/audit-core/dist/audit_core.wasm` (ABI 5, links
  * `air_style_content_count/ptr/len` + the selector/cascade kernel).
  *
  * What this test proves on real kernel data:
@@ -63,7 +63,7 @@ import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { doc, el } from './helpers.mjs';
 
-const DIST_V5_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const DIST_V5_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 
 const TERMINAL_UNSUPPORTED = Object.freeze([
@@ -115,7 +115,7 @@ async function makeDistV5Facade(rules, options = {}) {
 // (a) contentDelegate is inert when kernel content-info is active
 // ---------------------------------------------------------------------------
 
-test('M534 dist-v5: contentDelegate spy stays at 0; kernel content rows are the only source', async () => {
+test('M534 dist: contentDelegate spy stays at 0; kernel content rows are the only source', async () => {
   const rules = [
     { selector: '.has-before::before', declarations: { content: '"KERNEL-BEFORE"' } },
     { selector: '.has-after::after', declarations: { content: 'none' } },
@@ -129,7 +129,7 @@ test('M534 dist-v5: contentDelegate spy stays at 0; kernel content rows are the 
   const facade = await makeDistV5Facade(rules, { contentDelegate: bogusDelegate });
   assert.equal(facade.mode, 'unified-core');
   assert.equal(facade.kernelKind, 'adapter');
-  assert.equal(facade.hasKernelContent, true, 'dist-v5 links air_style_content_*');
+  assert.equal(facade.hasKernelContent, true, 'dist links air_style_content_*');
   assert.equal(facade.report().contentSource, 'kernel');
   assert.equal(facade.hasContentDelegate, true, 'contentDelegate option still accepted');
 
@@ -164,7 +164,7 @@ test('M534 dist-v5: contentDelegate spy stays at 0; kernel content rows are the 
   assert.equal(spyCalls, 0, 'contentDelegate spy was never invoked');
 });
 
-test('M534 dist-v5: typed kernel row error fails closed without consulting contentDelegate', async () => {
+test('M534 dist: typed kernel row error fails closed without consulting contentDelegate', async () => {
   const rules = [
     { selector: '.err::before', declarations: { content: '"ERR"', 'padding-left': 'env(no-such-var)' } },
     { selector: '.ok::before', declarations: { content: '"OK"' } },
@@ -205,7 +205,7 @@ test('M534 dist-v5: typed kernel row error fails closed without consulting conte
 // (b) resolveNode on real nodes returns the kernel v2 row
 // ---------------------------------------------------------------------------
 
-test('M534 dist-v5: default view resolveNode returns the kernel v2 row consistent with getStyleRecordV2', async () => {
+test('M534 dist: default view resolveNode returns the kernel v2 row consistent with getStyleRecordV2', async () => {
   const rules = [
     { selector: '.a', declarations: { color: '#112233', display: 'flex', width: '120px' } },
     { selector: '.a::before', declarations: { content: '"x"' } },
@@ -238,7 +238,7 @@ test('M534 dist-v5: default view resolveNode returns the kernel v2 row consisten
 // (c) genuine kernel-backed getters decode real v2/UST1 data
 // ---------------------------------------------------------------------------
 
-test('M534 dist-v5: kernel-backed getters decode real v2 words and UST1 side tables', async () => {
+test('M534 dist: kernel-backed getters decode real v2 words and UST1 side tables', async () => {
   const rules = [
     {
       selector: '.box',

@@ -1,7 +1,7 @@
 // Shared ABI 5 unified-core fixture for air-vnode hit-test tests.
 // Production document.elementFromPoint / elementsFromPoint route through
 // src/air-input/hit-core-adapter.mjs with an injected core; tests load the
-// committed crates/audit-core/dist-v5/audit_core.wasm (CORE_WASM_RELATIVE_PATH)
+// committed crates/audit-core/dist/audit_core.wasm (CORE_WASM_RELATIVE_PATH)
 // once per process at the only supported core ABI profile (ABI 5).
 import { readFileSync } from 'node:fs';
 import {

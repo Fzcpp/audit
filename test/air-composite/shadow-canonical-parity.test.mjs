@@ -18,7 +18,7 @@ import {
 } from '../../src/air-runtime/render-plan-style.mjs';
 import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan-anim-records.mjs';
 
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 const coreModule = new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_URL)));
 const coreInstance = new WebAssembly.Instance(coreModule, {});
 const valueCoreBinding = { exports: coreInstance.exports, memory: coreInstance.exports.memory };
@@ -28,7 +28,7 @@ const valueCoreAdapter = createValueCoreAdapter(valueCoreBinding);
 
 // Kernel-backed replacements for the retired JS value parser helpers: the
 // reference layers come from the real Rust kernel (value-core-adapter over
-// crates/audit-core/dist-v5/audit_core.wasm), never from a JS oracle.
+// crates/audit-core/dist/audit_core.wasm), never from a JS oracle.
 const parseLength = (text) => valueCoreAdapter.parseLength(text);
 const parseShadowList = (text, opts) => valueCoreAdapter.parseShadowList(text, opts);
 
