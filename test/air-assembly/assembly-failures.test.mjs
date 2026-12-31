@@ -6,6 +6,7 @@ import path from 'node:path';
 
 import { validateDiagnosticsSnapshot } from '../../src/air-contracts/diagnostics-contract.mjs';
 import { createBrowserHost } from '../../src/air-platform/browser-host.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   browserBootstrapAir1,
   AIR_ASSEMBLY_ERROR,
@@ -22,10 +23,17 @@ import {
   decodeNewInstances,
   colorMatches,
   assertClose,
+  NO_DEFAULT_UNIFIED_CORE,
 } from './helpers.mjs';
+import { loadTestUnifiedCoreV4 } from './real-core-test-helper.mjs';
 
 const WASM = readFontShaperWasm();
-const EMPTY_RULES = { version: 1, rules: [] };
+const EMPTY_RULES = bakeCssTextsToPrecompiledTable([]).bytes;
+
+function unifiedCoreBinding() {
+  const core = loadTestUnifiedCoreV4();
+  return { exports: core.exports, memory: core.memory };
+}
 
 function expectAssemblyError(fn, code, messagePattern = null) {
   let caught = null;
@@ -72,16 +80,18 @@ test('option validation rejects bad html, cssTexts, viewport and composite shape
 
 test('missing or invalid shaper wasm fails closed before creating GL resources', () => {
   const platform = createFakePlatform({});
+  const styleKernel = unifiedCoreBinding();
+  const noCore = { ...NO_DEFAULT_UNIFIED_CORE, styleKernel };
   expectAssemblyError(
-    () => createAir1RuntimeAssembly({ platform, html: '<div></div>', precompiledRules: EMPTY_RULES }),
+    () => createAir1RuntimeAssembly({ ...noCore, platform, html: '<div></div>', precompiledRules: EMPTY_RULES }),
     AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED,
   );
   expectAssemblyError(
-    () => createAir1RuntimeAssembly({ platform, html: '<div></div>', shaperWasmBytes: new Uint8Array(0), precompiledRules: EMPTY_RULES }),
+    () => createAir1RuntimeAssembly({ ...noCore, platform, html: '<div></div>', shaperWasmBytes: new Uint8Array(0), precompiledRules: EMPTY_RULES }),
     AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED,
   );
   const err = expectAssemblyError(
-    () => createAir1RuntimeAssembly({ platform, html: '<div></div>', shaperWasmBytes: new Uint8Array([1, 2, 3, 4]), precompiledRules: EMPTY_RULES }),
+    () => createAir1RuntimeAssembly({ ...noCore, platform, html: '<div></div>', shaperWasmBytes: new Uint8Array([1, 2, 3, 4]), precompiledRules: EMPTY_RULES }),
     AIR_ASSEMBLY_ERROR.SHAPER_FAILED,
   );
   assert.ok(err.cause instanceof Error, 'shaper error preserves original cause');
@@ -215,11 +225,11 @@ test('browserBootstrapAir1 renders through the browser host shell and publishes 
   const fetchCalls = [];
   const handle = browserBootstrapAir1({
     env: fake.env,
+    unifiedCore: unifiedCoreBinding(),
     html: '<div style="width:100%;height:30px;background:#123456"></div>',
     viewport: { width: 320, height: 240, dpr: 1 },
     shaperWasmBytes: WASM,
     precompiledRules: EMPTY_RULES,
-    renderPlanMode: 'js',
     fetchBytes: (url) => {
       fetchCalls.push(url);
       return Promise.resolve(new Uint8Array([4, 5, 6]));
@@ -254,7 +264,13 @@ test('browserBootstrapAir1 renders through the browser host shell and publishes 
 test('browserBootstrapAir1 surfaces WebGL2 absence as WEBGL2_UNAVAILABLE', () => {
   const fake = createFakeBrowserEnv({ webgl2: null });
   const err = expectAssemblyError(
-    () => browserBootstrapAir1({ env: fake.env, html: '<div></div>', shaperWasmBytes: WASM, precompiledRules: EMPTY_RULES }),
+    () => browserBootstrapAir1({
+      env: fake.env,
+      unifiedCore: unifiedCoreBinding(),
+      html: '<div></div>',
+      shaperWasmBytes: WASM,
+      precompiledRules: EMPTY_RULES,
+    }),
     AIR_ASSEMBLY_ERROR.WEBGL2_UNAVAILABLE,
     /WebGL2 required: no fallback/,
   );
@@ -267,10 +283,10 @@ test('browserBootstrapAir1 accepts a prebuilt host without env and exposes host/
   const host = createBrowserHost(fake.env);
   const handle = browserBootstrapAir1({
     host,
+    unifiedCore: unifiedCoreBinding(),
     html: '<div style="width:100%;height:10px;background:#ff0000"></div>',
     shaperWasmBytes: WASM,
     precompiledRules: EMPTY_RULES,
-    renderPlanMode: 'js',
   });
   try {
     assert.equal(handle.host, host);
@@ -421,6 +437,9 @@ test('test files stay pure Node with no third-party imports', () => {
     for (const spec of imports) {
       const ok = spec.startsWith('node:') || spec.startsWith('../../src/air-') || spec.startsWith('./')
         || spec.startsWith('../air-compiler/') || spec.startsWith('../../tools/air-compiler/')
+        || spec.startsWith('../../tools/browser-adapter/') || spec === '../../tools/air-sample-runner/browser-boot.mjs'
+        || spec === '../air-style/helpers.mjs' || spec === '../air-style/helpers/kernel-test-harness.mjs'
+        || spec === '../air-web-boot/helpers.mjs'
         || spec === '../../src/platform/wx/wx-air-boot.mjs';
       assert.ok(ok, `${file} imports disallowed module ${spec}`);
     }
