@@ -1,31 +1,53 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
-import {
-  evaluateTimingFunction,
-  parseAnimationLonghands,
-  parseAnimationShorthand,
-  parseCssTime,
-  parseTransitionLonghands,
-  parseTransitionShorthand,
-  sampleAnimationProgress,
-} from '../../src/air-style/values.mjs';
+import { createValueCoreAdapter, ValueCoreAdapterError } from '../../src/air-style/value-core-adapter.mjs';
 import { validateAnimationRecord, validateTransitionRecord } from '../../src/air-contracts/side-records.mjs';
 
-test('m612 parseCssTime converts s/ms and rejects non-times', () => {
-  assert.equal(parseCssTime('2s'), 2);
-  assert.equal(parseCssTime('.2s'), 0.2);
-  assert.equal(parseCssTime('200ms'), 0.2);
-  assert.equal(parseCssTime('-50ms'), -0.05);
-  assert.equal(parseCssTime('5'), null);
-  assert.equal(parseCssTime('ease'), null);
-  assert.equal(parseCssTime(null), null);
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const evaluateTimingFunction = (spec, progress) => VALUE_CORE_ADAPTER.evaluateTimingFunction(spec, progress);
+const parseAnimationLonghands = (decls) => VALUE_CORE_ADAPTER.parseAnimationLonghands(decls);
+const parseAnimationShorthand = (text) => VALUE_CORE_ADAPTER.parseAnimationShorthand(text);
+const parseTransitionLonghands = (decls) => VALUE_CORE_ADAPTER.parseTransitionLonghands(decls);
+const parseTransitionShorthand = (text) => VALUE_CORE_ADAPTER.parseTransitionShorthand(text);
+const sampleAnimationProgress = (spec, elapsedMs) => VALUE_CORE_ADAPTER.sampleAnimationProgress(spec, elapsedMs);
+
+// Kernel duration/delay context scalars are f32, so literal seconds literals
+// such as 2.6 come back as Math.fround(2.6); expectations stay exact f32.
+const f32 = Math.fround;
+
+test('m612 CSS time tokens parse to seconds through kernel longhands and reject non-times', () => {
+  const duration = (text) => {
+    const rec = parseTransitionLonghands({ transitionDuration: text });
+    return rec ? rec.duration : null;
+  };
+  const delay = (text) => {
+    const rec = parseTransitionLonghands({ transitionDelay: text });
+    return rec ? rec.delay : null;
+  };
+  assert.equal(duration('2s'), 2);
+  assert.equal(duration('.2s'), f32(0.2));
+  assert.equal(duration('200ms'), f32(0.2));
+  assert.equal(delay('-50ms'), f32(-0.05));
+  assert.equal(duration('5'), null);
+  assert.equal(duration('ease'), null);
+  assert.equal(duration(null), null);
 });
 
 test('m612 animation shorthand parses brick/boxhead forms into valid records', () => {
   const banner = parseAnimationShorthand('banner-in 2.6s cubic-bezier(.2, .7, .2, 1) both');
   assert.deepEqual(banner, {
-    name: 'banner-in', duration: 2.6, delay: 0,
+    name: 'banner-in', duration: f32(2.6), delay: 0,
     timingFunction: 'cubic-bezier(.2, .7, .2, 1)', iterationCount: 1,
     direction: 'normal', fillMode: 'both', playState: 'running',
   });
@@ -55,7 +77,11 @@ test('m612 animation shorthand rejects malformed values', () => {
   assert.equal(parseAnimationShorthand('x y 1s'), null, 'second name invalid');
   assert.equal(parseAnimationShorthand('x 1s bogus-token!'), null);
   assert.equal(parseAnimationShorthand(''), null);
-  assert.equal(parseAnimationShorthand(null), null);
+  // Non-string input fails closed with a typed kernel adapter error.
+  assert.throws(
+    () => parseAnimationShorthand(null),
+    (error) => error instanceof ValueCoreAdapterError && error.code === 'VALUE_CORE_ADAPTER_INPUT_INVALID',
+  );
   assert.equal(parseAnimationShorthand('x 1s cubic-bezier(2,0,0,1)'), null, 'bezier x out of range');
 });
 
@@ -94,7 +120,7 @@ test('m612 animation shorthand none/fill keyword collision matches Chrome', () =
 test('m612 transition shorthand parses lists and delays', () => {
   const tr = parseTransitionShorthand('transform .2s ease, opacity 1s');
   assert.equal(tr.length, 2);
-  assert.deepEqual(tr[0], { property: 'transform', duration: 0.2, delay: 0, timingFunction: 'ease' });
+  assert.deepEqual(tr[0], { property: 'transform', duration: f32(0.2), delay: 0, timingFunction: 'ease' });
   assert.equal(validateTransitionRecord(tr[0]).ok, true);
   assert.equal(validateTransitionRecord(tr[1]).ok, true);
 
@@ -110,7 +136,7 @@ test('m612 transition shorthand parses lists and delays', () => {
 
 test('m612 longhand normalization handles reduced-motion overrides and lists', () => {
   const rm = parseAnimationLonghands({ 'animation-duration': '.01ms', 'animation-iteration-count': '1' });
-  assert.equal(rm.duration, 0.00001);
+  assert.equal(rm.duration, f32(0.00001));
   assert.equal(rm.iterationCount, 1);
   assert.equal(validateAnimationRecord(rm).ok, true);
 
@@ -123,14 +149,17 @@ test('m612 longhand normalization handles reduced-motion overrides and lists', (
   assert.equal(cycled[0].name, 'a');
   assert.equal(cycled[0].duration, 1);
   assert.equal(cycled[1].name, 'b');
-  assert.equal(cycled[1].delay, 0.1);
+  assert.equal(cycled[1].delay, f32(0.1));
 
   assert.equal(parseAnimationLonghands({ 'animation-duration': '-1s' }), null);
   assert.equal(parseAnimationLonghands({ animationDirection: 'bogus' }), null);
-  assert.equal(parseAnimationLonghands(null), null);
+  assert.throws(
+    () => parseAnimationLonghands(null),
+    (error) => error instanceof ValueCoreAdapterError && error.code === 'VALUE_CORE_ADAPTER_INPUT_INVALID',
+  );
 
   const trh = parseTransitionLonghands({ transitionProperty: 'opacity', transitionDuration: '200ms', transitionDelay: '-50ms' });
-  assert.deepEqual(trh, { property: 'opacity', duration: 0.2, delay: -0.05, timingFunction: 'ease' });
+  assert.deepEqual(trh, { property: 'opacity', duration: f32(0.2), delay: f32(-0.05), timingFunction: 'ease' });
   assert.equal(validateTransitionRecord(trh).ok, true);
 });
 
@@ -176,5 +205,8 @@ test('m612 sampler covers delay, direction, iteration and fill on a virtual cloc
   assert.equal(sampleAnimationProgress({ duration: 1, iterationCount: 0 }, 0), null);
   assert.equal(sampleAnimationProgress({ duration: 1, direction: 'sideways' }, 0), null);
   assert.equal(sampleAnimationProgress(base, NaN), null);
-  assert.equal(sampleAnimationProgress(null, 0), null);
+  assert.throws(
+    () => sampleAnimationProgress(null, 0),
+    (error) => error instanceof ValueCoreAdapterError && error.code === 'VALUE_CORE_ADAPTER_INPUT_INVALID',
+  );
 });
