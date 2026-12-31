@@ -2,12 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver, matchesMedia } from '../../src/air-style/resolver.mjs';
-import { DISPLAY, STYLE_U32, readStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { DISPLAY } from '../../src/air-contracts/style-contract.mjs';
+import { normalizeStyle } from '../../src/air-runtime/render-plan-style.mjs';
 import { createEnvState } from '../../src/viewport-env/env-state.mjs';
 import { doc, el } from './helpers.mjs';
 
 const VP = { width: 800, height: 600 };
-const disp = (res, node) => readStyleU32(res.styles.get(node), STYLE_U32.DISPLAY);
+const disp = (res, node) => normalizeStyle(null, null, null, { words: res.stylesV2.get(node), tables: res.sideTablesV2 }).display;
 const coarseVp = (overrides = {}) => ({ ...VP, pointer: 'coarse', ...overrides });
 const noPointerVp = (overrides = {}) => ({ ...VP, pointer: 'none', ...overrides });
 const noHoverVp = (overrides = {}) => ({ ...VP, hover: 'none', ...overrides });

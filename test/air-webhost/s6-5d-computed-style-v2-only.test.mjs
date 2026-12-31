@@ -22,12 +22,6 @@ import {
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
-import {
-  createStyleRecord,
-  writeStyleF32,
-  writeStyleU32,
-  STYLE_U32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { STYLE_RECORD_V2_STRIDE_WORDS } from '../../src/air-contracts/style-record-v2.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -192,16 +186,18 @@ test('M493 S6-5d: v2 side rows drive transform/filter/visibility and defaults wi
   service.dispose();
 });
 
-test('M493 S6-5d: a node with only a v1 StyleRecord and no v2 row fails closed to initial values', () => {
-  // A resolver that only knows the retired v1 80-word record (no
-  // getStyleRecordV2) must never leak v1 slot values into a snapshot.
+test('M493 S6-5d: a node with only a retired 80-word record and no v2 row fails closed to initial values', () => {
+  // A resolver that only knows a retired 80-word buffer record (no
+  // getStyleRecordV2) must never leak legacy slot values into a snapshot.
   const doc = buildDocumentFromHtml('<html><body><div id="x"></div></body></html>');
   const el = doc.getElementById('x');
-  const v1Record = createStyleRecord();
-  writeStyleU32(v1Record, STYLE_U32.DISPLAY, 4); // flex
-  writeStyleF32(v1Record, STYLE_U32.OPACITY, 0.25);
-  writeStyleF32(v1Record, STYLE_U32.WIDTH_U + 1, 123);
-  writeStyleU32(v1Record, STYLE_U32.WIDTH_U, 0); // px
+  const buffer = new ArrayBuffer(80 * 4);
+  const u32 = new Uint32Array(buffer);
+  const f32 = new Float32Array(buffer);
+  u32[0] = 4; // legacy display slot
+  f32[31] = 0.25; // legacy opacity slot
+  f32[24] = 123; // legacy width slot
+  const v1Record = { buffer, u32, f32 };
   const v1OnlyResolver = {
     resolveNode: () => v1Record,
     _resolveNodeEntry: () => ({

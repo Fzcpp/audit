@@ -21,7 +21,7 @@ import { getHitRect, normalizeTransformMatrix, readStyleTransform } from '../../
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { parseTransform, resolveTransformPercentMatrix, StyleResolver } from '../../src/air-style/resolver.mjs';
 import { layoutTree } from '../air-layout/helpers.mjs';
-import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_V2_SIDE_REF } from '../../src/air-contracts/style-record-v2.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 
 function assertClose(actual, expected, eps = 1e-9, msg = 'value') {
@@ -371,29 +371,37 @@ test('M922/M947 {matrix, pctW, pctH} records and descriptors keep percent coeffi
   root.documentElement = child;
   root.ownerDocument = root;
   child.ownerDocument = root;
-  const res = new StyleResolver().resolveTree(root, { viewport: { width: 1000, height: 900 } });
+  const resolver = new StyleResolver();
+  const res = resolver.resolveTree(root, { viewport: { width: 1000, height: 900 } });
+  const v2Tables = resolver.getStyleRecordV2SideTables();
   const layout = layoutTree(root, {
     viewport: { width: 1000, height: 900 },
-    getStyleRecord: (n) => res.styles.get(n) || null,
-    sideTables: res.sideTables,
+    getStyleRecordV2: (n) => res.stylesV2.get(n) || null,
+    getStyleRecordV2SideTables: () => v2Tables,
   });
   const layoutBox = layout.nodes.get(child);
-  const ref = res.styles.get(child).u32[STYLE_U32.TRANSFORM_REF];
-  const sideRecord = res.sideTables.transforms[ref];
-  assert.ok(sideRecord && sideRecord.pctW, 'side table stores {matrix, pctW, pctH} record');
+  const row = res.stylesV2.get(child);
+  const ref = row[STYLE_V2_SIDE_REF.transformTableId] >>> 0;
+  const rawSideRecord = v2Tables.transforms[ref - 1];
+  assert.ok(rawSideRecord && rawSideRecord.matrix, 'v2 side table stores transform record');
+  const sideRecord = {
+    matrix: rawSideRecord.matrix,
+    pctW: [rawSideRecord.translatePercentX || 0, rawSideRecord.translatePercentCrossY || 0],
+    pctH: [rawSideRecord.translatePercentCrossX || 0, rawSideRecord.translatePercentY || 0],
+  };
   const preBox = {
     x: layoutBox.x - (layoutBox.resolvedTransform ? layoutBox.resolvedTransform[4] : 0),
     y: layoutBox.y - (layoutBox.resolvedTransform ? layoutBox.resolvedTransform[5] : 0),
     width: layoutBox.w,
     height: layoutBox.h,
   };
-  const info = readStyleTransform(res.styles.get(child), res.sideTables, { boxWidth: preBox.width, boxHeight: preBox.height });
+  const info = readStyleTransform(row, v2Tables, { boxWidth: preBox.width, boxHeight: preBox.height });
   assert.ok(info);
   const viaSideRecord = localToDocumentPoint(preBox, sideRecord, 10, 20);
   const viaResolvedInfo = localToDocumentPoint(preBox, { matrix: info.matrix, origin: info.origin }, 10, 20);
   assertPointClose(viaSideRecord, viaResolvedInfo, 1e-9);
   assertPointClose(
-    screenToLocalPoint(preBox, sideRecord, viaSideRecord),
+    screenToLocalPoint(preBox, info.matrix, viaResolvedInfo),
     { x: 10, y: 20 },
     1e-9,
   );

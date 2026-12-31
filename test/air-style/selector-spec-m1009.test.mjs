@@ -10,7 +10,7 @@ import {
   specificityOf,
 } from '../../src/air-style/selector.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { readStyleF32, STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { normalizeStyle } from '../../src/air-runtime/render-plan-style.mjs';
 import { append, el } from './helpers.mjs';
 
 const manyClasses = (n) => Array.from({ length: n }, (_, i) => `.c${i}`).join('');
@@ -270,7 +270,7 @@ test('M1009 cascade preserves resolver tuple format: 120 classes still lose to o
     { selector: '#winner', declarations: { color: 'rgb(0, 0, 200)' } },
   ]);
   const res = r.resolveTree(node, { viewport: { width: 800, height: 600 } });
-  const blue = readStyleF32(res.styles.get(node), STYLE_U32.COLOR_B);
+  const blue = normalizeStyle(null, null, null, { words: res.stylesV2.get(node), tables: res.sideTablesV2 }).color[2];
   assert.ok(Math.abs(blue - 200 / 255) < 1e-4, `expected id rule to win, got blue=${blue}`);
   const m = matchSelector(parseSelectorList('#winner'), node);
   assert.deepEqual(m.specificity, [1, 0, 0]);

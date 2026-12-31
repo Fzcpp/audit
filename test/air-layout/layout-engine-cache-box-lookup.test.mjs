@@ -1,23 +1,52 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { el, text, charMeasurer, makeStyle } from './helpers.mjs';
+import { charMeasurer } from './helpers.mjs';
+import './helpers.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
-import { STYLE_U32, writeStyleF32, writeStyleU32, UNIT } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
 
 // M1044 (layengrect): engine.mjs result cache + per-result box lookup.
 // The survey reported layoutBoxes() carrying non-zero rects while
 // getLayoutBox(liveDocEl) returned null, and layoutCount staying 1 after
 // dynamic mutations. The JS layout core (js-layout.mjs) has no whole-tree
 // cache — engine.mjs caches the last successful pass per engine instance,
-// keyed on node identity/topology + all 80 StyleRecord words + text content +
+// keyed on node identity/topology + all 128 StyleRecord v2 words + text content +
 // style side fields + transform side-table values + viewport + recorded hook
 // calls, and resolves getLayoutBox()/layoutOf() against the same lastResult.nodes
 // Map that layoutBoxes() snapshots (object identity first, unique nodeId only
 // for pure id tokens).
 
+const rowCache = new Map();
+
+function makeV2Row(styleSpec = {}, fresh = false) {
+  const declarations = {};
+  for (const [key, value] of Object.entries(styleSpec)) {
+    if (value === undefined || value === null) continue;
+    const cssName = key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+    declarations[cssName] = typeof value === 'number' && key !== 'lineHeight' ? `${value}px` : String(value);
+  }
+  const cacheKey = JSON.stringify(declarations);
+  if (!fresh && rowCache.has(cacheKey)) return rowCache.get(cacheKey);
+  const resolver = new StyleResolver();
+  resolver.setRules([{ selector: 'div', declarations }]);
+  const dummy = { nodeType: 1, tagName: 'DIV', className: '', childNodes: [], attributes: {}, style: {} };
+  resolver.resolveTree(dummy, { viewport: { width: 800, height: 600 } });
+  const row = resolver.getStyleRecordV2(dummy);
+  if (!fresh) rowCache.set(cacheKey, row);
+  return row;
+}
+
+function el(styleSpec = {}, children = [], extra = {}) {
+  return Object.assign({ tag: 'DIV', nodeType: 1, children, _spec: { ...styleSpec }, record: makeV2Row(styleSpec) }, extra);
+}
+
+function text(value, styleSpec = {}) {
+  return { type: 'text', nodeType: 3, tagName: '#TEXT', text: value, textContent: value, children: [], _spec: { ...styleSpec }, record: makeV2Row(styleSpec) };
+}
+
 function setWidth(node, px) {
-  writeStyleU32(node.record, STYLE_U32.WIDTH_U, UNIT.PX);
-  writeStyleF32(node.record, STYLE_U32.WIDTH_U + 1, px);
+  node._spec = { ...node._spec, width: px };
+  node.record = makeV2Row(node._spec, true);
 }
 
 test('M1044 unchanged inputs reuse cached layout: same Map identity, layoutPasses frozen', () => {
@@ -47,7 +76,7 @@ test('M1044 value-equal fresh call options still hit (viewport by value, fresh r
   const r2 = engine.layoutTree(root, { getStyleRecord: getter, viewport: { width: 100, height: 100 } });
   assert.equal(r2.nodes, r1.nodes, 'fresh viewport object with equal values hits');
   // A getter that interns a brand-new record object per call with identical words.
-  const dyn = (n) => (n === child ? makeStyle({ width: 50, height: 20 }) : n.record);
+  const dyn = (n) => (n === child ? makeV2Row({ width: 50, height: 20 }, true) : n.record);
   const r3 = engine.layoutTree(root, { getStyleRecord: dyn, viewport: { width: 100, height: 100 } });
   assert.equal(r3.nodes, r1.nodes, 'word-equal records hit regardless of getter/record identity');
   const r4 = engine.layoutTree(root, { getStyleRecord: dyn, viewport: { width: 100, height: 100 } });
@@ -97,7 +126,7 @@ test('M1044 text mutation dirties the cache and the text box updates', () => {
 
 test('M1044 textContent-form text nodes are tracked too (getNodeText precedence)', () => {
   const engine = createLayoutEngine();
-  const t = { type: 'text', textContent: 'ab', record: makeStyle({}) };
+  const t = { type: 'text', nodeType: 3, tagName: '#TEXT', text: 'ab', textContent: 'ab', children: [], _spec: {}, record: makeV2Row({}) };
   const root = el({ width: 200 }, [t]);
   const opts = {
     getStyleRecord: (n) => n.record,
@@ -106,6 +135,7 @@ test('M1044 textContent-form text nodes are tracked too (getNodeText precedence)
   };
   const r1 = engine.layoutTree(root, opts);
   assert.equal(r1.nodes.get(t).w, 20);
+  t.text = 'abcdef';
   t.textContent = 'abcdef';
   const r2 = engine.layoutTree(root, opts);
   assert.notEqual(r2.nodes, r1.nodes);
@@ -266,8 +296,7 @@ test('M1044 measurer identity change reruns; same-function closure state is serv
 
 test('M1044 pseudo hooks: per-call suppression reruns, engine defaults hit, closure-value changes need dirtyNodes', () => {
   const engine = createLayoutEngine({
-    getPseudoStyle: (node, pseudo) => (pseudo === '::before' ? makeStyle({ display: 'block', width: 30, height: 20 }) : null),
-    getPseudoContent: (node, pseudo) => (pseudo === '::before' ? 'XY' : undefined),
+    getPseudoStyle: (node, pseudo) => (pseudo === '::before' ? { style: makeV2Row({ display: 'block', width: 30, height: 20 }), content: 'XY' } : null),
   });
   const root = el({ width: 100 }, []);
   const opts = {
@@ -290,7 +319,7 @@ test('M1044 pseudo hooks: per-call suppression reruns, engine defaults hit, clos
   // Same hook function, changed closure value: invisible until forced.
   let pw = 30;
   const engine2 = createLayoutEngine({
-    getPseudoStyle: (node, pseudo) => (pseudo === '::before' ? makeStyle({ display: 'block', width: pw, height: 20 }) : null),
+    getPseudoStyle: (node, pseudo) => (pseudo === '::before' ? { style: makeV2Row({ display: 'block', width: pw, height: 20 }, true), content: 'XY' } : null),
   });
   const root2 = el({ width: 100 }, []);
   const opts2 = { getStyleRecord: (n) => n.record, viewport: { width: 100, height: 50 } };

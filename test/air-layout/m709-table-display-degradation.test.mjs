@@ -9,12 +9,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import {
-  DISPLAY,
-  STYLE_U32,
-  readStyleU32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
-import { el, layout, charMeasurer, text } from './helpers.mjs';
+import { DISPLAY } from '../../src/air-contracts/style-contract.mjs';
+import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
+import { normalizeStyle } from '../../src/air-runtime/render-plan-style.mjs';
+import './helpers.mjs';
 
 const VP = { width: 800, height: 600 };
 
@@ -36,11 +34,51 @@ function rectOf(res, node) {
   return box ? [box.x, box.y, box.w, box.h] : null;
 }
 
+function v2RowForStyle(styleSpec) {
+  const declarations = {};
+  for (const [prop, value] of Object.entries(styleSpec)) {
+    const cssName = prop.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+    declarations[cssName] = typeof value === 'number' && prop !== 'lineHeight' ? `${value}px` : String(value);
+  }
+  const resolver = new StyleResolver();
+  resolver.setRules([{ selector: 'div', declarations }]);
+  const dummy = { nodeType: 1, tagName: 'DIV', className: '', childNodes: [], attributes: {}, style: {} };
+  resolver.resolveTree(dummy, { viewport: VP });
+  return resolver.getStyleRecordV2(dummy);
+}
+
+function layoutWithV2(root, options = {}) {
+  const engine = createLayoutEngine();
+  return engine.layoutTree(root, {
+    viewport: VP,
+    getStyleRecordV2: (node) => node._v2Row || null,
+    ...options,
+  });
+}
+
+function layoutNode(styleSpec, children = []) {
+  const node = {
+    nodeId: layoutNode.nextId++,
+    nodeType: 1,
+    tagName: 'DIV',
+    type: undefined,
+    text: '',
+    textContent: '',
+    children,
+    childNodes: children,
+    parentNode: null,
+    _v2Row: v2RowForStyle(styleSpec),
+  };
+  for (const child of children) child.parentNode = node;
+  return node;
+}
+layoutNode.nextId = 1;
+
 test('M868 orphan table-cell pair under a plain div still stacks as blocks (no table context)', () => {
-  const td1 = el({ display: 'table-cell', width: 100, height: 10 });
-  const td2 = el({ display: 'table-cell', width: 80, height: 15 });
-  const root = el({ width: 300 }, [td1, td2]);
-  const res = layout(root);
+  const td1 = layoutNode({ display: 'table-cell', width: 100, height: 10 });
+  const td2 = layoutNode({ display: 'table-cell', width: 80, height: 15 });
+  const root = layoutNode({ display: 'block', width: 300 }, [td1, td2]);
+  const res = layoutWithV2(root);
   assert.deepEqual(rectOf(res, td1), [0, 0, 100, 10]);
   assert.deepEqual(rectOf(res, td2), [0, 10, 80, 15]);
   assert.equal(res.nodes.get(root).h, 25);
@@ -48,10 +86,10 @@ test('M868 orphan table-cell pair under a plain div still stacks as blocks (no t
 
 test('M868 orphan table display ignores grid props and never calls options.getGridStyle', () => {
   let gridCalls = 0;
-  const cell = el({ display: 'table-cell', width: 120, height: 20 });
-  const after = el({ width: 40, height: 5 });
-  const root = el({ width: 300 }, [cell, after]);
-  const res = layout(root, {
+  const cell = layoutNode({ display: 'table-cell', width: 120, height: 20 });
+  const after = layoutNode({ display: 'block', width: 40, height: 5 });
+  const root = layoutNode({ display: 'block', width: 300 }, [cell, after]);
+  const res = layoutWithV2(root, {
     getGridStyle: () => {
       gridCalls += 1;
       return { gridTemplateColumns: '50px 50px' };
@@ -62,23 +100,14 @@ test('M868 orphan table display ignores grid props and never calls options.getGr
   assert.deepEqual(rectOf(res, after), [0, 20, 40, 5]);
 });
 
-function domNode(tagName, style = {}, children = []) {
-  const node = {
-    nodeId: domNode.nextId,
-    tagName: tagName.toUpperCase(),
-    parentNode: null,
-    childNodes: [],
-    textContent: '',
-    className: '',
-    attributes: {},
-    style,
-    flags: 0,
-  };
-  domNode.nextId += 1;
-  for (const child of children) {
-    child.parentNode = node;
-    node.childNodes.push(child);
-  }
-  return node;
-}
-domNode.nextId = 1;
+test('M709 resolver keeps table-cell enum in v2 style rows while orphan layout stacks as blocks', () => {
+  const resolver = new StyleResolver();
+  resolver.setRules([{ selector: '.t', declarations: { display: 'table-cell' } }]);
+  const node = { nodeId: 1, nodeType: 1, tagName: 'DIV', parentNode: null, childNodes: [], className: 't', attributes: {}, style: {} };
+  resolver.resolveTree(node, { viewport: VP });
+  const row = resolver.getStyleRecordV2(node);
+  assert.equal(
+    normalizeStyle(null, null, null, { words: row, tables: resolver.getStyleRecordV2SideTables() }).display,
+    DISPLAY.TABLE_CELL,
+  );
+});

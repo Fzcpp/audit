@@ -25,22 +25,22 @@ import assert from 'node:assert/strict';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import {
-  createStyleRecord,
-  writeStyleF32,
-  STYLE_U32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { createResolverLayoutHooks } from '../../src/air-assembly/layout-options.mjs';
+import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 
 const VP = { width: 800, height: 600 };
 const ELEMENT = { nodeType: 1, tagName: 'DIV' };
 
 function recordWithValues({ fontSize, lineHeight, letterSpacing } = {}) {
-  const record = createStyleRecord();
-  if (fontSize !== undefined) writeStyleF32(record, STYLE_U32.FONT_SIZE, fontSize);
-  if (lineHeight !== undefined) writeStyleF32(record, STYLE_U32.LINE_HEIGHT, lineHeight);
-  if (letterSpacing !== undefined) writeStyleF32(record, STYLE_U32.LETTER_SPACING, letterSpacing);
-  return record;
+  const declarations = {};
+  if (fontSize !== undefined) declarations['font-size'] = `${fontSize}px`;
+  if (lineHeight !== undefined) declarations['line-height'] = `${lineHeight}px`;
+  if (letterSpacing !== undefined) declarations['letter-spacing'] = `${letterSpacing}px`;
+  const resolver = new StyleResolver();
+  resolver.setRules([{ selector: 'div', declarations }]);
+  const node = { nodeType: 1, tagName: 'DIV', className: '', childNodes: [], attributes: {}, style: {} };
+  resolver.resolveTree(node, { viewport: VP });
+  return resolver.getStyleRecordV2(node);
 }
 
 function accessorHooks(value, extra = {}) {
@@ -249,7 +249,8 @@ test('M1375 invalid fontSize values are omitted (no NaN, negative, CSS-wide keyw
   const symbolStyle = accessorHooks({ fontSize: Symbol('bad') }).getTextStyle(ELEMENT, VP);
   assert.equal(symbolStyle, undefined, 'Symbol fontSize is rejected');
 
-  const record = recordWithValues({ fontSize: NaN });
+  const record = recordWithValues({ fontSize: 16 });
+  record[STYLE_V2_WORD.FONT_SIZE_VALUE] = 0x7fc00000;
   const nanStyle = createResolverLayoutHooks({ resolveNode: () => record }, { viewport: VP })
     .getTextStyle(ELEMENT, VP);
   assert.equal('fontSize' in nanStyle, false, 'NaN binary slot is omitted');
