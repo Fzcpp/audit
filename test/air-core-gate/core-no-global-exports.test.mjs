@@ -1,7 +1,7 @@
 // M115: dist-v5 linker-global strip pin.
 // Asserts both at the raw section-7 byte level and at runtime
 // (WebAssembly.Module.exports) that the committed unified core carries
-// 298 exports = 297 functions + 1 memory, 0 global exports, 0 imports,
+// 322 exports = 321 functions + 1 memory, 0 global exports, 0 imports,
 // and that the skewY parse_transform arm returns the spec shear matrix
 // through the real value core adapter.
 
@@ -61,28 +61,28 @@ function parseExportSectionEntries(bytes) {
   return found;
 }
 
-test('M115 dist-v5 raw section 7: no global export entries, 297 functions + 1 memory', () => {
+test('M115 dist-v5 raw section 7: no global export entries, 321 functions + 1 memory', () => {
   const bytes = fs.readFileSync(DIST_V5_WASM);
   const entries = parseExportSectionEntries(bytes);
   const globals = entries.filter((entry) => entry.kind === 3);
   assert.deepEqual(globals, [], 'export section must contain no kind===3 (global) entries');
   assert.equal(entries.some((entry) => entry.name === '__data_end'), false);
   assert.equal(entries.some((entry) => entry.name === '__heap_base'), false);
-  assert.equal(entries.length, 298, 'raw export section entry count');
-  assert.equal(entries.filter((entry) => entry.kind === 0).length, 297);
+  assert.equal(entries.length, 322, 'raw export section entry count');
+  assert.equal(entries.filter((entry) => entry.kind === 0).length, 321);
   assert.equal(entries.filter((entry) => entry.kind === 2).length, 1);
   assert.equal(entries.filter((entry) => entry.kind === 2)[0].name, 'memory');
 });
 
-test('M115 dist-v5 runtime surface: 298 exports = 297 functions + memory, 0 globals, 0 imports', () => {
+test('M115 dist-v5 runtime surface: 322 exports = 321 functions + memory, 0 globals, 0 imports', () => {
   const bytes = fs.readFileSync(DIST_V5_WASM);
   const module = new WebAssembly.Module(bytes);
   const exports = WebAssembly.Module.exports(module);
   const imports = WebAssembly.Module.imports(module);
   assert.equal(imports.length, 0, '0 imports');
-  assert.equal(exports.length, 298, 'total exports');
+  assert.equal(exports.length, 322, 'total exports');
   assert.equal(exports.filter((entry) => entry.kind === 'global').length, 0, '0 global exports');
-  assert.equal(exports.filter((entry) => entry.kind === 'function').length, 297, '297 functions');
+  assert.equal(exports.filter((entry) => entry.kind === 'function').length, 321, '321 functions');
   const memories = exports.filter((entry) => entry.kind === 'memory');
   assert.equal(memories.length, 1, 'exactly 1 memory');
   assert.equal(memories[0].name, 'memory');

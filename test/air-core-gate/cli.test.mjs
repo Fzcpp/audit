@@ -76,8 +76,8 @@ test('CLI happy path on synthetic ABI 5 copy in temp dir: exit 0, JSON report ma
     assert.equal(report.abiProfile.abi, 5);
     assert.equal(report.abiProfile.capabilities, 0x7ffffffe);
     assert.equal(report.input.bytes, wasm.length);
-    assert.equal(report.exports.expectedCount, 298);
-    assert.equal(report.exports.actualCount, 298);
+    assert.equal(report.exports.expectedCount, 322);
+    assert.equal(report.exports.actualCount, 322);
     assert.equal(report.brTwin.status, 'ok');
     assert.deepEqual(report.abiProbe, { status: 'ok', abiVersion: 5, capabilities: 0x7ffffffe, error: null });
     assert.equal(raw.includes(dir), false);
@@ -227,7 +227,7 @@ test('CLI refuses REPORTS/ uppercase variant on win32 (case-insensitive reports 
   });
 });
 
-test('CLI --expect-file overrides the pinned 298 list; malformed expect file exits 2', () => {
+test('CLI --expect-file overrides the pinned 322 list; malformed expect file exits 2', () => {
   withTempDir('m572-cli-expect-', (dir) => {
     const wasmPath = path.join(dir, 'small.wasm');
     fs.writeFileSync(wasmPath, buildWasm({

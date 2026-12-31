@@ -77,13 +77,13 @@ function partialNamespaceWasm(namespaces) {
   });
 }
 
-test('ABI 5 expected list pins 298 entries (297 functions + 1 host) and agrees with core-loader *_V5 tables', () => {
-  assert.equal(EXPECTED_EXPORT_COUNT, 298);
+test('ABI 5 expected list pins 322 entries (321 functions + 1 host) and agrees with core-loader *_V5 tables', () => {
+  assert.equal(EXPECTED_EXPORT_COUNT, 322);
   assert.equal(EXPECTED_EXPORT_COUNT_V5, EXPECTED_EXPORT_COUNT);
-  assert.equal(EXPECTED_EXPORTS.length, 298);
+  assert.equal(EXPECTED_EXPORTS.length, 322);
   assert.equal(EXPECTED_EXPORTS_V5, EXPECTED_EXPORTS);
   const names = EXPECTED_EXPORTS.map((e) => e.name);
-  assert.equal(new Set(names).size, 298, 'expected names must be unique');
+  assert.equal(new Set(names).size, 322, 'expected names must be unique');
   assert.ok(names.includes('air_core_abi_version'));
   assert.ok(names.includes('air_core_capabilities'));
   assert.deepEqual(
@@ -97,7 +97,7 @@ test('ABI 5 expected list pins 298 entries (297 functions + 1 host) and agrees w
     core: 2,
     arena: 7,
     layout: 54,
-    style: 77,
+    style: 101,
     render: 101,
     font: 18,
     hit: 11,
@@ -111,7 +111,7 @@ test('ABI 5 expected list pins 298 entries (297 functions + 1 host) and agrees w
 
   const gateFns = EXPECTED_EXPORTS.filter((e) => e.kind === 'function').map((e) => e.name).sort();
   assert.deepEqual(gateFns, [...CORE_FUNCTION_EXPORTS_V5].sort());
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 297);
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 321);
   assert.deepEqual(
     EXPECTED_EXPORTS.map((e) => e.name).sort(),
     [...CORE_REQUIRED_EXPORTS_V5].sort(),
@@ -122,8 +122,8 @@ test('ABI 5 expected list pins 298 entries (297 functions + 1 host) and agrees w
   assert.equal(ABI_PROFILES[5].abiVersion, 5);
   assert.equal(ABI_PROFILES[5].capabilities, KNOWN_CAPABILITIES_V5);
   assert.equal(KNOWN_CAPABILITIES_V5, 0x7ffffffe);
-  assert.equal(ABI_PROFILES[5].exportCount, 298);
-  assert.equal(ABI_PROFILES[5].functionCount, 297);
+  assert.equal(ABI_PROFILES[5].exportCount, 322);
+  assert.equal(ABI_PROFILES[5].functionCount, 321);
   assert.equal(ABI_PROFILES[5].optionalExportCount, 0);
   assert.equal(resolveAbiProfile(undefined), ABI_PROFILES[5]);
   assert.equal(resolveAbiProfile(null), ABI_PROFILES[5]);
@@ -147,12 +147,12 @@ test('ABI 5 expected list anchors exactly to committed crates/audit-core/dist-v5
   const platform = WebAssembly.Module.exports(new WebAssembly.Module(bytes))
     .map((e) => `${e.name}:${e.kind}`).sort();
   const mine = parsed.exports.map((e) => `${e.name}:${e.kind}`).sort();
-  assert.equal(platform.length, 298);
+  assert.equal(platform.length, 322);
   assert.equal(platform.filter((entry) => entry.endsWith(':global')).length, 0);
   assert.deepEqual(mine, platform, 'hand parser must agree with WebAssembly.Module on dist-v5');
 
   const expectedMap = new Map(EXPECTED_EXPORTS.map((e) => [e.name, e.kind]));
-  assert.equal(expectedMap.size, 298);
+  assert.equal(expectedMap.size, 322);
   for (const e of parsed.exports) {
     assert.equal(expectedMap.get(e.name), e.kind, `kind drift on ${e.name}`);
   }
@@ -188,8 +188,8 @@ test('gate passes on committed dist-v5 with probeAbi and optional br twin', asyn
   assert.equal(report.abiProfile.abiVersion, 5);
   assert.equal(report.abiProfile.capabilities, 0x7ffffffe);
   assert.deepEqual(report.abiProbe, { status: 'ok', abiVersion: 5, capabilities: 0x7ffffffe, error: null });
-  assert.equal(report.exports.expectedCount, 298);
-  assert.equal(report.exports.actualCount, 298);
+  assert.equal(report.exports.expectedCount, 322);
+  assert.equal(report.exports.actualCount, 322);
   assert.deepEqual(report.exports.missing, []);
   assert.deepEqual(report.exports.extra, []);
   assert.equal(report.exports.optionalCount, 0);
@@ -240,8 +240,8 @@ test('M111 synthetic passing ABI 5 module: all checks pass, deterministic report
   assert.equal(report.header.version, 1);
   assert.equal(report.imports.count, 0);
   assert.equal(report.memory.count, 1);
-  assert.equal(report.exports.expectedCount, 298);
-  assert.equal(report.exports.actualCount, 298);
+  assert.equal(report.exports.expectedCount, 322);
+  assert.equal(report.exports.actualCount, 322);
   assert.equal(report.exports.optionalCount, 0);
   assert.equal(report.exports.optionalGroupPresent, false);
   assert.equal(report.brTwin.status, 'absent');
@@ -352,7 +352,7 @@ test('synthetic partial-namespace and ABI 1-4 artifacts fail the unified gate on
   const report = await evaluateCoreGate(layoutOnly, { inputLabel: 'layout-only.wasm' });
   assert.equal(report.pass, false);
   assert.deepEqual(report.exports.extra, []);
-  assert.equal(report.exports.missing.length, 298 - 54 - 1);
+  assert.equal(report.exports.missing.length, 322 - 54 - 1);
   assert.ok(report.exports.missing.includes('air_core_abi_version'));
   assert.ok(report.exports.missing.includes('air_style_resolve'));
   assert.equal(report.exports.namespaces.layout.present, 54);
@@ -532,7 +532,7 @@ function structureFailure(report) {
   return report.failures.find((f) => f.code === 'export-index-out-of-range' || f.code === 'section-order');
 }
 
-test('M111-r1 export function index 999 (only 297 defined) fails closed', async () => {
+test('M111-r1 export function index 999 (only 321 defined) fails closed', async () => {
   const exportsList = passingExports().map((e) =>
     (e.name === 'air_core_abi_version' ? { ...e, index: 999 } : e));
   const wasm = passingWasm({ exports: exportsList });
@@ -542,7 +542,7 @@ test('M111-r1 export function index 999 (only 297 defined) fails closed', async 
   assert.equal(report.checks.find((c) => c.name === 'structure').ok, false);
   assert.ok(report.failures.some((f) => f.code === 'export-index-out-of-range'));
   assert.deepEqual(report.structure.exportIndexErrors, [
-    { name: 'air_core_abi_version', kind: 'function', index: 999, spaceSize: 297 },
+    { name: 'air_core_abi_version', kind: 'function', index: 999, spaceSize: 321 },
   ]);
   assert.deepEqual(report.structure.sectionOrderErrors, []);
   assert.ok(structureFailure(report));
