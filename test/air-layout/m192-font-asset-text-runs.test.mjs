@@ -8,7 +8,54 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRustLayout, setDefaultLayoutWasmSource } from '../../src/air-layout/rust-layout.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
-import { el, text } from './helpers.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+
+const f32Scratch = new Float32Array(1);
+const u32Scratch = new Uint32Array(f32Scratch.buffer);
+function f32Bits(v) { f32Scratch[0] = Math.fround(v); return u32Scratch[0] >>> 0; }
+
+function len(spec) {
+  if (typeof spec === 'number') return spec;
+  const s = String(spec).trim().toLowerCase();
+  if (s === 'auto') return 'auto';
+  if (s === 'none') return 'none';
+  if (s.endsWith('%')) return { value: Number(s.slice(0, -1)), unit: 'percent' };
+  if (s.endsWith('px')) return { value: Number(s.slice(0, -2)), unit: 'px' };
+  return { value: Number(s), unit: 'px' };
+}
+
+const LENGTH_PROPS = [
+  'left', 'top', 'right', 'bottom', 'width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
+  'marginTop', 'marginRight', 'marginBottom', 'marginLeft',
+  'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+  'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+];
+const ENUM_PROPS = ['display', 'position', 'boxSizing', 'overflowX', 'overflowY', 'flexDirection', 'flexWrap', 'alignItems', 'justifyContent', 'whiteSpace'];
+const SCALAR_PROPS = ['flexGrow', 'flexShrink', 'fontSize', 'opacity'];
+
+function makeStyle(spec = {}) {
+  const fields = {};
+  for (const prop of LENGTH_PROPS) if (spec[prop] !== undefined) fields[prop] = len(spec[prop]);
+  for (const prop of ENUM_PROPS) if (spec[prop] !== undefined) fields[prop] = spec[prop];
+  for (const prop of SCALAR_PROPS) if (spec[prop] !== undefined) fields[prop] = spec[prop];
+  if (spec.overflow !== undefined) { fields.overflowX = spec.overflow; fields.overflowY = spec.overflow; }
+  if (spec.lineHeight !== undefined) {
+    fields.lineHeight = { value: spec.lineHeight, unit: 'px' };
+  }
+  const rec = encodeStyleRecordV2(fields);
+  if (spec.letterSpacing !== undefined) rec[105] = f32Bits(spec.letterSpacing);
+  return rec;
+}
+
+function el(styleSpec, children = [], extra = {}) {
+  const record = makeStyle(styleSpec || {});
+  return Object.assign({ tag: 'DIV', nodeType: 1, children, childNodes: children, record }, extra);
+}
+
+function text(value, styleSpec = {}) {
+  const record = makeStyle(styleSpec);
+  return { type: 'text', text: value, record, styleRecordV2: record };
+}
 
 const WASM_BYTES = new Uint8Array(
   fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url)),

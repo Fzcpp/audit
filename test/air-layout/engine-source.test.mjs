@@ -3,13 +3,71 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { el, text, layout, layoutTree, charMeasurer, createRawLayout } from './helpers.mjs';
+import { layoutTree, createRawLayout } from './helpers.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
   createLayoutEngine,
   createWasmLayoutAdapter,
   LAYOUT_ENGINE_NAME,
 } from '../../src/air-layout/engine.mjs';
 import * as indexExports from '../../src/air-layout/index.mjs';
+
+function len(spec) {
+  if (typeof spec === 'number') return spec;
+  const s = String(spec).trim().toLowerCase();
+  if (s === 'auto') return 'auto';
+  if (s === 'none') return 'none';
+  if (s.endsWith('%')) return { value: Number(s.slice(0, -1)), unit: 'percent' };
+  if (s.endsWith('px')) return { value: Number(s.slice(0, -2)), unit: 'px' };
+  return { value: Number(s), unit: 'px' };
+}
+
+const LENGTH_PROPS = [
+  'left', 'top', 'right', 'bottom', 'width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
+  'marginTop', 'marginRight', 'marginBottom', 'marginLeft',
+  'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+  'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+];
+const ENUM_PROPS = ['display', 'position', 'boxSizing', 'overflowX', 'overflowY', 'flexDirection', 'flexWrap', 'alignItems', 'justifyContent', 'whiteSpace'];
+const SCALAR_PROPS = ['flexGrow', 'flexShrink', 'fontSize', 'opacity'];
+
+function makeStyle(spec = {}) {
+  const fields = {};
+  for (const prop of LENGTH_PROPS) if (spec[prop] !== undefined) fields[prop] = len(spec[prop]);
+  for (const prop of ENUM_PROPS) if (spec[prop] !== undefined) fields[prop] = spec[prop];
+  for (const prop of SCALAR_PROPS) if (spec[prop] !== undefined) fields[prop] = spec[prop];
+  if (spec.gapX !== undefined) fields.columnGap = len(spec.gapX);
+  if (spec.gapY !== undefined) fields.rowGap = len(spec.gapY);
+  if (spec.overflow !== undefined) { fields.overflowX = spec.overflow; fields.overflowY = spec.overflow; }
+  return encodeStyleRecordV2(fields);
+}
+
+function el(styleSpec, children = [], extra = {}) {
+  const record = makeStyle(styleSpec || {});
+  return Object.assign({ tag: 'DIV', nodeType: 1, children, childNodes: children, record }, extra);
+}
+
+function text(value, styleSpec = {}) {
+  const record = makeStyle(styleSpec);
+  return { type: 'text', text: value, record, styleRecordV2: record };
+}
+
+function charMeasurer(charWidth = 10, lineHeight = 20) {
+  const calls = [];
+  const fn = (input) => {
+    calls.push(input);
+    return { width: input.text.length * charWidth, height: lineHeight };
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+const getStyleRecord = (node) => (node && node.record ? node.record : null);
+
+function layout(root, options = {}) {
+  const { viewport = { width: 800, height: 600 }, ...rest } = options;
+  return layoutTree(root, { getStyleRecord, viewport, ...rest });
+}
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = path.resolve(HERE, '../../src/air-layout');

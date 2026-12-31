@@ -3,13 +3,56 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import './wasm-default.mjs';
 import { createRustLayout, RustLayoutError } from '../../src/air-layout/rust-layout.mjs';
 import { createLayoutEngine, createWasmLayoutAdapter } from '../../src/air-layout/engine.mjs';
-import { el, text, charMeasurer } from './helpers.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 
 const WASM_BYTES = new Uint8Array(
   fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url)),
 );
+
+function len(spec) {
+  if (typeof spec === 'number') return spec;
+  const s = String(spec).trim().toLowerCase();
+  if (s === 'auto') return 'auto';
+  if (s.endsWith('%')) return { value: Number(s.slice(0, -1)), unit: 'percent' };
+  if (s.endsWith('px')) return { value: Number(s.slice(0, -2)), unit: 'px' };
+  return { value: Number(s), unit: 'px' };
+}
+
+const LENGTH_PROPS = [
+  'left', 'top', 'right', 'bottom', 'width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
+  'marginTop', 'marginRight', 'marginBottom', 'marginLeft',
+  'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+  'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+];
+const ENUM_PROPS = ['display', 'position', 'boxSizing', 'overflowX', 'overflowY', 'flexDirection', 'flexWrap', 'alignItems', 'justifyContent', 'whiteSpace'];
+const SCALAR_PROPS = ['flexGrow', 'flexShrink', 'fontSize', 'opacity'];
+
+function makeStyle(spec = {}) {
+  const fields = {};
+  for (const prop of LENGTH_PROPS) if (spec[prop] !== undefined) fields[prop] = len(spec[prop]);
+  for (const prop of ENUM_PROPS) if (spec[prop] !== undefined) fields[prop] = spec[prop];
+  for (const prop of SCALAR_PROPS) if (spec[prop] !== undefined) fields[prop] = spec[prop];
+  if (spec.gapX !== undefined) fields.columnGap = len(spec.gapX);
+  if (spec.gapY !== undefined) fields.rowGap = len(spec.gapY);
+  return encodeStyleRecordV2(fields);
+}
+
+function el(styleSpec, children = [], extra = {}) {
+  const record = makeStyle(styleSpec || {});
+  return Object.assign({ tag: 'DIV', nodeType: 1, children, childNodes: children, record }, extra);
+}
+
+function text(value, styleSpec = {}) {
+  const record = makeStyle(styleSpec);
+  return { type: 'text', text: value, record, styleRecordV2: record };
+}
+
+function charMeasurer(charWidth = 10, lineHeight = 20) {
+  return (input) => ({ width: input.text.length * charWidth, height: lineHeight });
+}
 
 function freshExports() {
   return new WebAssembly.Instance(new WebAssembly.Module(WASM_BYTES)).exports;
@@ -180,12 +223,12 @@ test('M113 injection aliases (exports/instance/layoutCore/memory options) and en
   }
 });
 
-test('M113 unified core mock: air_core_abi_version 1 + layout capability bit + shared memory', () => {
+test('M113 unified core mock: air_core_abi_version 5 + layout capability bit + shared memory', () => {
   const expected = layoutWith(createRustLayout());
   const engines = [];
   {
     const real = freshExports();
-    const core = withCore(funcsOnly(real), () => 1, () => 0x22);
+    const core = withCore(funcsOnly(real), () => 5, () => 0x22);
     engines.push(createRustLayout({ layoutExports: { exports: core, memory: real.memory } }));
     engines.push(createRustLayout({ layoutCore: { exports: core, memory: real.memory, capabilities: 0x22 } }));
     engines.push(createRustLayout({ layoutCore: { exports: core, memory: real.memory, capabilities: { mask: 0x22 } } }));
@@ -332,12 +375,12 @@ test('M113 layout and unified-core ABI/capability checks fail closed', () => {
       createRustLayout({ layoutExports: { exports: withCore(funcs, () => 6, () => 0x02), memory: real.memory } }),
       'AIR_LAYOUT_CORE_ABI_VERSION',
       (err) => {
-        assert.equal(err.details.expected, 3);
+        assert.equal(err.details.expected, 5);
         assert.equal(err.details.actual, 6);
       },
     );
     expectLayoutError(
-      createRustLayout({ layoutExports: { exports: withCore(funcs, () => 1, undefined), memory: real.memory } }),
+      createRustLayout({ layoutExports: { exports: withCore(funcs, () => 5, undefined), memory: real.memory } }),
       'AIR_LAYOUT_CORE_EXPORTS_INCOMPLETE',
       (err) => assert.equal(err.details.missing, 'air_core_capabilities'),
     );
@@ -348,26 +391,26 @@ test('M113 layout and unified-core ABI/capability checks fail closed', () => {
     );
     expectLayoutError(
       createRustLayout({
-        layoutExports: { exports: withCore(funcs, () => 1, () => (1 << 2) | (1 << 3)), memory: real.memory },
+        layoutExports: { exports: withCore(funcs, () => 5, () => (1 << 2) | (1 << 3)), memory: real.memory },
       }),
       'AIR_LAYOUT_CAPABILITY_MISSING',
       (err) => assert.equal(err.details.mask, 0x0c),
     );
     for (const capsFn of [
       () => 0x03,
-      () => 0x1002,
+      () => 0x80000002,
       () => -1,
       () => '2',
       () => 1.5,
       () => { throw new Error('caps boom'); },
     ]) {
       expectLayoutError(
-        createRustLayout({ layoutExports: { exports: withCore(funcs, () => 1, capsFn), memory: real.memory } }),
+        createRustLayout({ layoutExports: { exports: withCore(funcs, () => 5, capsFn), memory: real.memory } }),
         'AIR_LAYOUT_CAPABILITY_INVALID',
       );
     }
     expectLayoutError(
-      createRustLayout({ layoutExports: { exports: withCore(funcs, () => 1, 0x02), memory: real.memory } }),
+      createRustLayout({ layoutExports: { exports: withCore(funcs, () => 5, 0x02), memory: real.memory } }),
       'AIR_LAYOUT_CAPABILITY_INVALID',
     );
   }
@@ -389,7 +432,7 @@ test('M113 layout and unified-core ABI/capability checks fail closed', () => {
     expectLayoutError(
       createRustLayout({
         layoutCore: {
-          exports: withCore(funcs, () => 1, () => 0x06),
+          exports: withCore(funcs, () => 5, () => 0x06),
           memory: real.memory,
           capabilities: 0x02,
         },
@@ -555,7 +598,7 @@ test('M113 getCapabilities surfaces cached ABI/capability validation failures', 
   {
     const real = freshExports();
     const engine = createRustLayout({
-      layoutExports: { exports: withCore(funcsOnly(real), () => 1, undefined), memory: real.memory },
+      layoutExports: { exports: withCore(funcsOnly(real), () => 5, undefined), memory: real.memory },
     });
     expectLayoutError(engine, 'AIR_LAYOUT_CORE_EXPORTS_INCOMPLETE');
     const caps = engine.getCapabilities();
@@ -565,7 +608,7 @@ test('M113 getCapabilities surfaces cached ABI/capability validation failures', 
   {
     const real = freshExports();
     const engine = createRustLayout({
-      layoutExports: { exports: withCore(funcsOnly(real), () => 1, () => 0x0c), memory: real.memory },
+      layoutExports: { exports: withCore(funcsOnly(real), () => 5, () => 0x0c), memory: real.memory },
     });
     expectLayoutError(engine, 'AIR_LAYOUT_CAPABILITY_MISSING');
     const caps = engine.getCapabilities();
@@ -576,7 +619,7 @@ test('M113 getCapabilities surfaces cached ABI/capability validation failures', 
     const real = freshExports();
     const engine = createRustLayout({
       layoutExports: {
-        exports: withCore(funcsOnly(real), () => 1, () => 0x02),
+        exports: withCore(funcsOnly(real), () => 5, () => 0x02),
         memory: real.memory,
         capabilities: 0x06,
       },
@@ -588,24 +631,32 @@ test('M113 getCapabilities surfaces cached ABI/capability validation failures', 
   }
 });
 
-test('M376 layout accepts core ABI v4 (caps 0x7ffe) and keeps v3 at 0x1ffe', () => {
+test('M376/M606 layout accepts core ABI v5 (caps 0x7ffffffe) and rejects retired ABI 1-4 and unknown bits', () => {
   const real = freshExports();
   const funcs = funcsOnly(real);
-  const v4 = createRustLayout({
-    layoutExports: { exports: withCore(funcs, () => 4, () => 0x7ffe), memory: real.memory },
+  const v5 = createRustLayout({
+    layoutExports: { exports: withCore(funcs, () => 5, () => 0x7ffffffe), memory: real.memory },
   });
-  const caps = v4.getCapabilities();
+  const caps = v5.getCapabilities();
   assert.equal(caps.wasm.available, true);
-  v4.dispose();
-  // v3 unchanged: 0x7ffe rejected as unknown bits; v4 rejects >0x7ffe.
+  v5.dispose();
+  // S6-5d: ABI 1..4 acceptance branches are retired; every legacy version fails closed.
+  for (const legacy of [1, 2, 3, 4]) {
+    expectLayoutError(
+      createRustLayout({ layoutExports: { exports: withCore(funcs, () => legacy, () => 0x7ffffffe), memory: real.memory } }),
+      'AIR_LAYOUT_CORE_ABI_VERSION',
+      (err) => err.details.actual === legacy,
+    );
+  }
+  // v5 rejects any bit outside the known mask 0x7ffffffe (bit 0 and bit 31).
   expectLayoutError(
-    createRustLayout({ layoutExports: { exports: withCore(funcs, () => 3, () => 0x7ffe), memory: real.memory } }),
+    createRustLayout({ layoutExports: { exports: withCore(funcs, () => 5, () => 0x80000002), memory: real.memory } }),
     'AIR_LAYOUT_CAPABILITY_INVALID',
-    (err) => err.details.unknownBits === 0x6000,
+    (err) => err.details.unknownBits === 0x80000000,
   );
   expectLayoutError(
-    createRustLayout({ layoutExports: { exports: withCore(funcs, () => 4, () => 0xfffe), memory: real.memory } }),
+    createRustLayout({ layoutExports: { exports: withCore(funcs, () => 5, () => 0x7fffffff), memory: real.memory } }),
     'AIR_LAYOUT_CAPABILITY_INVALID',
-    (err) => err.details.unknownBits === 0x8000,
+    (err) => err.details.mask === 0x7fffffff,
   );
 });
