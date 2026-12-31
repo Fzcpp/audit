@@ -55,7 +55,27 @@
  */
 
 import { createSvgResourceRegistry } from '../air-svg/registry.mjs';
+import { getConfiguredSvgCore } from '../air-svg/svg-core-adapter.mjs';
+import {
+  INLINE_CORE_REQUIRED_EXPORTS,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../air-vnode/inline-core-adapter.mjs';
 import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
+
+function inlineCoreExportsComplete(exportsObj) {
+  if (!exportsObj || typeof exportsObj !== 'object') return false;
+  for (const name of INLINE_CORE_REQUIRED_EXPORTS) {
+    let value;
+    try {
+      value = exportsObj[name];
+    } catch (_exportReadError) {
+      return false;
+    }
+    if (typeof value !== 'function') return false;
+  }
+  return true;
+}
 
 export { AIR_ASSEMBLY_ERROR };
 
@@ -240,7 +260,54 @@ export function createAssemblySvgResources(options = {}) {
     return inactive;
   }
 
+  // The registry's inline style signature reads `VStyleDeclaration.cssText`,
+  // which is kernel-only (no JS serializer fallback). An assembly host binds
+  // the module inline core provider before constructing this loader; a
+  // standalone caller (`configureSvgCore` + `createAssemblySvgResources`)
+  // has no provider yet, so the loader installs one from the configured SVG
+  // core for its own lifetime and restores the previous provider on
+  // dispose()/construction failure. `options.inlineCore === null` (assembly
+  // explicit opt-out) leaves the provider untouched so CSSOM stays fail-closed.
+  let inlineProviderInstalled = false;
+  let inlineProviderInstalledValue = null;
+  let inlineProviderPrevious = null;
+
+  function installInlineCoreProvider() {
+    if (opts.inlineCore === null) return;
+    if (getInlineCoreAdapterProvider() !== null) return;
+    let core = null;
+    try {
+      core = getConfiguredSvgCore();
+    } catch (_configuredCoreReadError) {
+      core = null;
+    }
+    if (!core || typeof core !== 'object' || !inlineCoreExportsComplete(core.exports)) return;
+    const provider = { exports: core.exports, memory: core.memory };
+    const previous = getInlineCoreAdapterProvider();
+    const installed = setInlineCoreAdapterProvider(provider);
+    inlineProviderPrevious = previous;
+    inlineProviderInstalledValue = installed === undefined ? provider : installed;
+    inlineProviderInstalled = true;
+  }
+
+  function restoreInlineCoreProvider() {
+    if (!inlineProviderInstalled) return;
+    inlineProviderInstalled = false;
+    const installed = inlineProviderInstalledValue;
+    const previous = inlineProviderPrevious;
+    inlineProviderInstalledValue = null;
+    inlineProviderPrevious = null;
+    try {
+      if (getInlineCoreAdapterProvider() === installed) {
+        setInlineCoreAdapterProvider(previous ?? null);
+      }
+    } catch (_inlineProviderRestoreError) {
+      // Best-effort teardown.
+    }
+  }
+
   let registry = null;
+  installInlineCoreProvider();
   try {
     registry = createSvgResourceRegistry({
       doc,
@@ -259,6 +326,7 @@ export function createAssemblySvgResources(options = {}) {
           : {})),
     });
   } catch (err) {
+    restoreInlineCoreProvider();
     throw airAssemblyError(
       AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
       `createAir1RuntimeAssembly: inline svg registry construction failed: ${errorMessage(err)}`,
@@ -663,6 +731,7 @@ export function createAssemblySvgResources(options = {}) {
       } catch (_disposeError) {
         // Best-effort teardown.
       }
+      restoreInlineCoreProvider();
       return { disposed: true, alreadyDisposed: false };
     },
   };
