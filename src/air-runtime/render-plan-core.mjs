@@ -2421,8 +2421,8 @@ export function createRenderPlanCoreAdapter(coreInput) {
       }
       // M478 COMP-1a: abi-v11 per-step filter-matrix table (stride 16 f32,
       // one row per filter-step descriptor row in the same order). Only read
-      // when the bound core exposes the abi-v11 export surface; every
-      // committed core lacks it and keeps the JS `filterMatrixFor` path.
+      // when the bound core exposes the abi-v11 export surface (dist-v5
+      // carries it); filter steps without kernel step-matrix rows fail closed.
       if (binding.filterStepMatrixAvailable) {
         filterStepMatrixCount = e.air_render_filter_step_matrix_count(handle) >>> 0;
         if (filterStepMatrixCount > 0) {
@@ -2495,9 +2495,9 @@ export function createRenderPlanCoreAdapter(coreInput) {
       }
     }
     // M543 COMP-1b: abi-v12 conic table. `_count` is the number of 16-f32
-    // header rows; each header's `stopCount` word gives the number of
+    // header rows; the `stopCount` word in each header gives the number of
     // trailing 8-f32 stop rows before the next header. Because there is no
-    // byte-length export, read a bounded window from the current
+    // byte-length export, read a bounded slice from the current
     // `memory.buffer` starting at `_ptr` (range-checked before viewing),
     // walk `bgConicCount` headers, and slice out exactly the consumed floats.
     let bgConicCount = 0;
