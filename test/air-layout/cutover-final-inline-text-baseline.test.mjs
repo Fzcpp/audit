@@ -322,10 +322,10 @@ function geometrySummary(result) {
 // ---------------------------------------------------------------------------
 // 1. Committed dist-v5 core surface and layout binding
 // ---------------------------------------------------------------------------
-test('KT11 core: committed dist-v5 surface (291 exports, ABI 5/2/1, caps 0x7ffffffe, no extras exports)', () => {
+test('KT11 core: committed dist-v5 surface (298 exports, ABI 5/2/1, caps 0x7ffffffe, extras present)', () => {
   const core = freshCore();
   const api = core.exports;
-  assert.equal(Object.keys(api).length, 291, 'committed dist-v5 export count');
+  assert.equal(Object.keys(api).length, 298, 'committed dist-v5 export count');
   assert.equal(api.air_core_abi_version(), 5, 'air_core ABI');
   assert.equal(api.air_layout_abi_version(), 2, 'air_layout ABI');
   assert.equal(api.air_style_abi_version(), 1, 'air_style ABI');
@@ -333,7 +333,7 @@ test('KT11 core: committed dist-v5 surface (291 exports, ABI 5/2/1, caps 0x7ffff
   assert.equal(api.air_style_value_abi_version(), 1, 'air_style value ABI');
   assert.equal(api.air_core_capabilities(), 0x7ffffffe, 'core capability mask');
   const extras = Object.keys(api).filter((name) => name.startsWith('air_style_extras_'));
-  assert.deepEqual(extras, [], 'no unmerged air_style_extras_* exports on this wasm');
+  assert.ok(extras.length > 0, 'M591 air_style_extras_* exports present on unified core');
 
   const engine = createRustLayout({ layoutCore: core });
   try {
