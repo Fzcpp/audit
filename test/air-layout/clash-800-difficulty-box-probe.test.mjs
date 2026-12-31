@@ -493,7 +493,11 @@ for (const { label, vp } of VIEWPORTS) {
     assert.deepEqual([battleBox.x, battleBox.y, battleBox.w, battleBox.h], [0, 0, vp.width, vp.height], 'battle screen fills the viewport');
   });
 
-  test(`M1487 reduced fixture ${label}: incremental hidden->visible dirty layout keeps #difficulty-picker non-zero`, { todo: 'kernel style facade omits getMathLengthDecomps (min/max/clamp fold to v2 viewport length words), so the min(1180px,100%) wrapper cannot fold against the containing block; filed as finding' }, () => {
+  // 1000x900 sizes the picker from the fixed 332px deck-side track, so the
+  // kernel's viewport-folded wrapper width does not affect it and the
+  // incremental dirty layout matches the full resolve; the 800x997 viewport
+  // depends on the min(1180px, 100%) fold against the 920px content box.
+  test(`M1487 reduced fixture ${label}: incremental hidden->visible dirty layout keeps #difficulty-picker non-zero`, label === '1000x900' ? {} : { todo: 'kernel style facade omits getMathLengthDecomps (min/max/clamp fold to v2 viewport length words), so the min(1180px,100%) wrapper cannot fold against the containing block; filed as finding' }, () => {
     const parsed = parseRules([FIXTURE_CSS]);
     const doc = buildDocumentFromHtml(FIXTURE_HTML);
     doc.getElementById('screen-title').hidden = false;
