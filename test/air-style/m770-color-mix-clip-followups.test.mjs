@@ -1,9 +1,30 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
-import { parseColor, parseClipPath, resolveClipPath } from '../../src/air-style/values.mjs';
+import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
 
-function closeColor(actual, expected, eps = 1e-9) {
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const parseColor = (text, currentColor) => (
+  currentColor === undefined || currentColor === null
+    ? VALUE_CORE_ADAPTER.parseColor(text)
+    : VALUE_CORE_ADAPTER.parseColor(text, { currentColor })
+);
+const parseClipPath = (text) => VALUE_CORE_ADAPTER.parseClipPath(text);
+const resolveClipPath = (shape, box) => VALUE_CORE_ADAPTER.resolveClipPath(shape, box);
+
+// Kernel colour channels are f32: literals like 0.3 come back as
+// 0.30000001192092896, so comparisons carry f32 quantization slack.
+function closeColor(actual, expected, eps = 1e-6) {
   assert.ok(actual, 'color present');
   for (const k of ['r', 'g', 'b', 'a']) {
     assert.ok(Math.abs(actual[k] - expected[k]) < eps, `${k}: ${actual[k]} != ${expected[k]}`);
