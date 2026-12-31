@@ -194,7 +194,7 @@ test('M552 layout-options binds to committed unified dist-v5 with parseLength an
   assert.equal(adapter.parseFontStyle('oblique 15deg'), 'oblique');
 });
 
-test('M552 canonicalTrackUnit routes non-table parseLength probes through bound kernel and keeps unbound oracle', () => {
+test('M552 canonicalTrackUnit routes non-table parseLength probes through bound kernel and fails closed when unbound', () => {
   const { calls, binding } = makeSpyHarness();
   assert.ok(LENGTH_TRACK_CASES.filter((c) => c.kernelProbe).length >= 10);
 
@@ -202,11 +202,21 @@ test('M552 canonicalTrackUnit routes non-table parseLength probes through bound 
   try {
     setValueCoreAdapterProvider(null);
     for (const item of LENGTH_TRACK_CASES) {
-      assert.equal(
-        serializeGridTrack({ type: 'length', value: 4, unit: item.unit }),
-        item.expected,
-        `unbound unit ${JSON.stringify(item.unit)}`,
-      );
+      if (item.kernelProbe) {
+        assert.throws(
+          () => serializeGridTrack({ type: 'length', value: 4, unit: item.unit }),
+          (error) => error instanceof ValueCoreAdapterError
+            && error.code === VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS
+            && error.reason === 'value-core-adapter-unbound',
+          `unbound non-table unit ${JSON.stringify(item.unit)} must fail closed`,
+        );
+      } else {
+        assert.equal(
+          serializeGridTrack({ type: 'length', value: 4, unit: item.unit }),
+          item.expected,
+          `canonical fast-path unit ${JSON.stringify(item.unit)}`,
+        );
+      }
     }
     assert.equal(calls.length, 0, 'unbound must execute zero kernel parseLength calls');
 
@@ -260,11 +270,16 @@ function reachesParseFontStyle(text) {
   return !keyword.startsWith('var(') && !keyword.startsWith('calc(');
 }
 
-test('M552 parseFontStyle validation through getTextStyle hooks matches unbound outcomes with kernel spy counts', () => {
+test('M552 parseFontStyle validation through getTextStyle hooks uses kernel and fails closed when unbound', () => {
   assert.ok(FONT_STYLE_STRINGS.length >= 30);
   assert.ok(FONT_STYLE_STRINGS.filter(reachesParseFontStyle).length >= 25);
   const { calls, binding } = makeSpyHarness();
   const prior = getValueCoreAdapterProvider();
+  const assertUnboundMissing = (fn) => assert.throws(fn, (error) => (
+    error instanceof ValueCoreAdapterError
+    && error.code === VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS
+    && error.reason === 'value-core-adapter-unbound'
+  ));
   try {
     for (const text of FONT_STYLE_STRINGS) {
       const accessorHooks = createResolverLayoutHooks(makeFontStyleAccessorResolver(text));
@@ -272,9 +287,16 @@ test('M552 parseFontStyle validation through getTextStyle hooks matches unbound 
 
       setValueCoreAdapterProvider(null);
       const beforeFs = calls.fontStyle;
-      const unboundAccessor = accessorHooks.getTextStyle({ nodeType: 1, tagName: 'div' });
-      const unboundEffective = effectiveHooks.getTextStyle({ nodeType: 1, tagName: 'div' });
-      assert.equal(calls.fontStyle - beforeFs, 0, `unbound oracle path must make 0 kernel calls for ${JSON.stringify(text)}`);
+      if (reachesParseFontStyle(text)) {
+        assertUnboundMissing(() => accessorHooks.getTextStyle({ nodeType: 1, tagName: 'div' }));
+        assertUnboundMissing(() => effectiveHooks.getTextStyle({ nodeType: 1, tagName: 'div' }));
+      } else {
+        const unboundAccessor = accessorHooks.getTextStyle({ nodeType: 1, tagName: 'div' });
+        const unboundEffective = effectiveHooks.getTextStyle({ nodeType: 1, tagName: 'div' });
+        assert.equal(unboundAccessor && unboundAccessor.fontStyle, undefined);
+        assert.equal(unboundEffective && unboundEffective.fontStyle, undefined);
+      }
+      assert.equal(calls.fontStyle - beforeFs, 0, `unbound path must make 0 kernel calls for ${JSON.stringify(text)}`);
 
       setValueCoreAdapterProvider(binding);
       const boundBeforeFs = calls.fontStyle;
@@ -287,9 +309,7 @@ test('M552 parseFontStyle validation through getTextStyle hooks matches unbound 
         assert.ok(accessorKernelCalls > 0, `bound getTextStyle (accessor) must invoke kernel for ${JSON.stringify(text)}`);
         assert.ok(effectiveKernelCalls > 0, `bound getTextStyle (effective) must invoke kernel for ${JSON.stringify(text)}`);
       }
-
-      assert.deepEqual(boundAccessor, unboundAccessor, `accessor parity for ${JSON.stringify(text)}`);
-      assert.deepEqual(boundEffective, unboundEffective, `effective parity for ${JSON.stringify(text)}`);
+      assert.equal(boundAccessor && boundAccessor.fontStyle, boundEffective && boundEffective.fontStyle, `accessor/effective agreement for ${JSON.stringify(text)}`);
       const expectedValue = (() => {
         if (typeof text !== 'string') return undefined;
         const keyword = text.trim().toLowerCase().replace(/\s*!important\s*$/, '').trim();
@@ -309,7 +329,7 @@ test('M552 parseFontStyle validation through getTextStyle hooks matches unbound 
     setValueCoreAdapterProvider(null);
     const afterUnbind = calls.fontStyle;
     const hooks = createResolverLayoutHooks(makeFontStyleAccessorResolver('italic'));
-    hooks.getTextStyle({ nodeType: 1, tagName: 'div' });
+    assertUnboundMissing(() => hooks.getTextStyle({ nodeType: 1, tagName: 'div' }));
     assert.equal(calls.fontStyle, afterUnbind, 'kernel spy count stays flat once unbound');
   } finally {
     setValueCoreAdapterProvider(prior);
@@ -325,8 +345,12 @@ test('M552 buildLayoutCallContext getTextStyle and collectLayoutExtrasRow exerci
 
     setValueCoreAdapterProvider(null);
     const ctxUnbound = buildLayoutCallContext({ viewport: { width: 800, height: 600 } }, hooks);
-    const unbound = ctxUnbound.getTextStyle(node);
-    const rowUnbound = collectLayoutExtrasRow(node, hooks, { width: 800, height: 600 });
+    assert.throws(() => ctxUnbound.getTextStyle(node), (error) => (
+      error instanceof ValueCoreAdapterError && error.code === VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS
+    ));
+    assert.throws(() => collectLayoutExtrasRow(node, hooks, { width: 800, height: 600 }), (error) => (
+      error instanceof ValueCoreAdapterError && error.code === VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS
+    ));
     assert.equal(calls.fontStyle, 0);
 
     setValueCoreAdapterProvider(adapter);
@@ -339,8 +363,8 @@ test('M552 buildLayoutCallContext getTextStyle and collectLayoutExtrasRow exerci
     const rowBound = collectLayoutExtrasRow(node, hooks, { width: 800, height: 600 });
     assert.ok(calls.fontStyle > beforeExtras, 'bound collectLayoutExtrasRow must reach kernel via getTextStyle');
 
-    assert.deepEqual(bound, unbound);
-    assert.deepEqual(rowBound, rowUnbound);
+    assert.deepEqual(bound, { fontStyle: 'oblique 12deg' });
+    assert.ok(rowBound !== null && typeof rowBound === 'object');
   } finally {
     setValueCoreAdapterProvider(prior);
   }
@@ -391,11 +415,15 @@ test('M552 status 11 kernel faults raise ValueCoreAdapterError instead of silent
       ));
     }
 
-    // Unbinding restores the JS oracle path (no fault, no throw).
     setValueCoreAdapterProvider(null);
-    assert.equal(serializeGridTrack({ type: 'length', value: 4, unit: 'pt' }), 'auto');
+    assert.throws(() => serializeGridTrack({ type: 'length', value: 4, unit: 'pt' }), (error) => (
+      error instanceof ValueCoreAdapterError && error.code === VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS
+    ));
     const unboundHooks = createResolverLayoutHooks(makeFontStyleAccessorResolver('italic'));
-    assert.equal(unboundHooks.getTextStyle({ nodeType: 1, tagName: 'div' }).fontStyle, 'italic');
+    assert.throws(() => unboundHooks.getTextStyle({ nodeType: 1, tagName: 'div' }), (error) => (
+      error instanceof ValueCoreAdapterError && error.code === VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS
+    ));
+    assert.equal(serializeGridTrack({ type: 'length', value: 4, unit: 'px' }), '4px');
   } finally {
     setValueCoreAdapterProvider(prior);
   }
