@@ -12,7 +12,7 @@ import {
   parseCaptionSide,
   parseTableLayout,
 } from '../../src/air-style/table-style.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import {
   STYLE_V2_REV1_DISPLAY_OVERRIDE,
   STYLE_V2_REV1_WORD,
@@ -20,7 +20,6 @@ import {
 import { doc, el } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
-const LAYOUT_ENV = { viewport: VP, rootFontSize: 16 };
 // KELVIN SIGN folds to 'k' under JS toLowerCase but never under CSS ASCII
 // folding; NBSP/VT are JS whitespace but not CSS whitespace.
 const KELVIN = String.fromCharCode(0x212A);
@@ -41,8 +40,7 @@ const TABLE_DISPLAY_CSS = Object.freeze({
 });
 
 function resolveNodes(nodes, rules = []) {
-  const resolver = new StyleResolver();
-  if (rules.length > 0) resolver.setRules(rules);
+  const resolver = createKernelTestHarness(rules);
   const res = resolver.resolveTree(doc(nodes), { viewport: VP });
   return { resolver, res };
 }
@@ -56,10 +54,14 @@ test('M1310 all ten table display keywords normalize (case/whitespace) to rev1 d
   assert.equal(keywords.length, 10);
   assert.deepEqual(Object.values(TABLE_DISPLAY_CSS), [9, 10, 15, 16, 17, 14, 21, 20, 19, 18]);
   const nodes = keywords.map((kw) => el('div', { style: { display: kw } }));
-  const { res } = resolveNodes(nodes);
-  keywords.forEach((kw, i) => {
-    assert.equal(displayOf(res, nodes[i]), TABLE_DISPLAY_CSS[kw], kw);
-  });
+  const { resolver, res } = resolveNodes(nodes);
+  try {
+    keywords.forEach((kw, i) => {
+      assert.equal(displayOf(res, nodes[i]), TABLE_DISPLAY_CSS[kw], kw);
+    });
+  } finally {
+    resolver.dispose();
+  }
 
   const variants = [
     '  Table-Cell  ',
@@ -78,10 +80,14 @@ test('M1310 all ten table display keywords normalize (case/whitespace) to rev1 d
     STYLE_V2_REV1_DISPLAY_OVERRIDE['table-footer-group'],
   ];
   const vnodes = variants.map((v) => el('div', { style: { display: v } }));
-  const { res: res2 } = resolveNodes(vnodes);
-  variants.forEach((v, i) => {
-    assert.equal(displayOf(res2, vnodes[i]), expected[i], JSON.stringify(v));
-  });
+  const { resolver: r2, res: res2 } = resolveNodes(vnodes);
+  try {
+    variants.forEach((v, i) => {
+      assert.equal(displayOf(res2, vnodes[i]), expected[i], JSON.stringify(v));
+    });
+  } finally {
+    r2.dispose();
+  }
 });
 
 test('M1310 leaderboard: table display family + collapse/spacing/caption-side together', () => {
@@ -100,21 +106,25 @@ test('M1310 leaderboard: table display family + collapse/spacing/caption-side to
     },
     { selector: 'caption', declarations: { captionSide: ' Bottom ' } },
   ]);
-  assert.equal(displayOf(res, table), STYLE_V2_REV1_DISPLAY_OVERRIDE.table);
-  assert.equal(displayOf(res, caption), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-caption']);
-  assert.equal(displayOf(res, head), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-header-group']);
-  assert.equal(displayOf(res, body), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-row-group']);
-  assert.equal(displayOf(res, headRow), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-row']);
-  assert.equal(displayOf(res, cell), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-cell']);
-  assert.equal(displayOf(res, headCell), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-cell']);
-  assert.deepEqual(resolver.getTableStyle(table), {
-    tableLayout: 'fixed',
-    borderCollapse: 'collapse',
-    borderSpacing: '4px 8px',
-    captionSide: 'top',
-    emptyCells: 'show',
-  });
-  assert.equal(resolver.getTableStyle(caption).captionSide, 'bottom');
+  try {
+    assert.equal(displayOf(res, table), STYLE_V2_REV1_DISPLAY_OVERRIDE.table);
+    assert.equal(displayOf(res, caption), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-caption']);
+    assert.equal(displayOf(res, head), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-header-group']);
+    assert.equal(displayOf(res, body), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-row-group']);
+    assert.equal(displayOf(res, headRow), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-row']);
+    assert.equal(displayOf(res, cell), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-cell']);
+    assert.equal(displayOf(res, headCell), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-cell']);
+    assert.deepEqual(resolver.getTableStyle(table), {
+      tableLayout: 'fixed',
+      borderCollapse: 'collapse',
+      borderSpacing: '4px 8px',
+      captionSide: 'top',
+      emptyCells: 'show',
+    });
+    assert.equal(resolver.getTableStyle(caption).captionSide, 'bottom');
+  } finally {
+    resolver.dispose();
+  }
 });
 
 test('M1310 border-collapse collapse/separate normalize case and CSS whitespace only', () => {
@@ -166,6 +176,7 @@ test('M1310 border-spacing 4px feeds both axes; 4px 8px stays [horizontal, verti
   assert.equal(pair.borderSpacing, '4px 8px');
 
   // The reversed pair must not swap axes.
+  assert.deepEqual(parseBorderSpacing('8px 4px'), ['8px', '4px']);
 });
 
 test('M1310 border-spacing rejects invalid tokens; calc sums require CSS whitespace around +/-', () => {
