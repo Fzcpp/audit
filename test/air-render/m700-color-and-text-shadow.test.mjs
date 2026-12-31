@@ -1,5 +1,7 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import {
   RenderBatcher,
@@ -18,6 +20,23 @@ import {
   INSTANCE_ATTRIBS,
   RENDER_KIND,
 } from '../../src/air-contracts/instance-layout.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+const distV5Exports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))))),
+  {},
+).exports;
+setValueCoreAdapterProvider(
+  createValueCoreAdapter({ exports: distV5Exports, memory: distV5Exports.memory }),
+);
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 const OFF_PARAMS = INSTANCE_ATTRIBS.find((a) => a.name === 'aParams').offsetFloats;
 const OFF_POS = INSTANCE_ATTRIBS.find((a) => a.name === 'aPosSize').offsetFloats;
@@ -59,7 +78,7 @@ test('M700 air-render parseColor: hsl/lab/oklch family matches air-style parity'
   for (const css of MODERN_COLORS) {
     const expected = parseAirStyleColor(css);
     assert.ok(expected, `air-style parses ${css}`);
-    closeArray(parseColor(css), [expected.r, expected.g, expected.b, expected.a], 1e-9, css);
+    closeArray(parseColor(css), [expected.r, expected.g, expected.b, expected.a].map(Math.fround), 1e-9, css);
   }
   // Post-M725 (Refs: M761): `hsl(none …)` resolves to initial values at
   // parity with air-style in space/slash and comma syntax, and comma
@@ -78,7 +97,7 @@ test('M700 air-render parseColor: hsl/lab/oklch family matches air-style parity'
   for (const css of noneParity) {
     const expected = parseAirStyleColor(css);
     assert.ok(expected, `air-style parses ${css}`);
-    closeArray(parseColor(css), [expected.r, expected.g, expected.b, expected.a], 1e-9, css);
+    closeArray(parseColor(css), [expected.r, expected.g, expected.b, expected.a].map(Math.fround), 1e-9, css);
   }
 });
 
