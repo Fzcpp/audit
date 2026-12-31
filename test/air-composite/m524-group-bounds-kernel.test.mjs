@@ -1,13 +1,13 @@
 // M524: render kernel abi-v13 group paint bounds / outset wiring in
 // `src/air-composite/group-layer.mjs`.
 //
-// Reads the committed standalone `abi-v13` feature profile wasm
-// (`crates/audit-render-plan-kernel/dist-group-bounds/audit_render_plan_kernel.wasm`,
-// built with `--features abi-v13`) and verifies:
-//   1. export surface: 0 imports, 101 function exports / 104 total, all 7
-//      `air_render_group_*` exports present, abi version 1, strides 8/5,
-//      max dimension 16384; the committed default `dist/` artifact stays
-//      untouched (same bytes as its pinned 43-function surface);
+// Loads the unified core wasm (`crates/audit-core/dist-v5/audit_core.wasm`,
+// resolved via `CORE_WASM_RELATIVE_PATH`), whose render namespace links the
+// abi-v13 group-bounds slice (the standalone render-plan-kernel dist
+// directories are retired, ADR-033), and verifies:
+//   1. export surface: 0 imports, all 7 `air_render_group_*` exports present
+//      as functions, abi version 1, strides 8/5, max dimension 16384; the
+//      retired standalone rpk dist wasm artifacts are gone;
 //   2. parity matrix (>= 60 cases) of drop-shadow / box-shadow / blur
 //      combinations (0 blur, large blur, negative spread, negative offsets,
 //      fractional values, multi-shadow lists, chained filters) comparing the
@@ -26,10 +26,11 @@
 // Pure Node, self-contained: no cargo needed, nothing skipped.
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { createMockGL, srcModuleUrl } from './helpers.mjs';
+import { CORE_WASM_RELATIVE_PATH } from '../../src/air-kernel-core/core-loader.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import { RenderContractError } from '../../src/air-contracts/scene-validate.mjs';
 import {
@@ -59,12 +60,13 @@ const {
   GROUP_BOUNDS_KERNEL_INSET_SENTINEL,
 } = groupLayer;
 
-const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-render-plan-kernel/dist-group-bounds/audit_render_plan_kernel.wasm', import.meta.url),
+const CORE_WASM_PATH = fileURLToPath(
+  new URL(`../../${CORE_WASM_RELATIVE_PATH}`, import.meta.url),
 );
-const DEFAULT_DIST_PATH = fileURLToPath(
-  new URL('../../crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm', import.meta.url),
-);
+const RETIRED_DIST_PATHS = [
+  fileURLToPath(new URL('../../crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm', import.meta.url)),
+  fileURLToPath(new URL('../../crates/audit-render-plan-kernel/dist-group-bounds/audit_render_plan_kernel.wasm', import.meta.url)),
+];
 
 const GROUP_BOUNDS_EXPORTS = [
   'air_render_group_bounds_abi_version',
@@ -81,17 +83,12 @@ const GROUP_BOUNDS_EXPORTS = [
 // kernel f32 ULP is ~1.19e-7 relative, the extra outward ulp doubles it).
 const REL_EPS = 1e-5;
 
-const bytes = new Uint8Array(readFileSync(WASM_PATH));
+const bytes = new Uint8Array(readFileSync(CORE_WASM_PATH));
 const wasmModule = new WebAssembly.Module(bytes);
 const wasmInstance = new WebAssembly.Instance(wasmModule, {});
 const wasmExports = wasmInstance.exports;
 
-const valueCoreInstance = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
-    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
-  )))),
-  {},
-);
+const valueCoreInstance = new WebAssembly.Instance(wasmModule, {});
 const valueCoreAdapter = createValueCoreAdapter({
   exports: valueCoreInstance.exports,
   memory: valueCoreInstance.exports.memory,
@@ -168,17 +165,15 @@ function mulberry32(seed) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Committed wasm profiles: export surface + dist untouched
+// 1. Unified core wasm: group-bounds export surface; retired standalone dists gone
 // ---------------------------------------------------------------------------
 
-test('m524: committed dist-group-bounds wasm is the abi-v13 profile (0 imports, 101/104, 7 group exports, strides 8/5, abi 1, max dim 16384)', () => {
-  const module = new WebAssembly.Module(bytes);
-  const imports = WebAssembly.Module.imports(module);
-  const exports = WebAssembly.Module.exports(module);
+test('m524: unified core dist-v5 exposes the abi-v13 group-bounds surface (0 imports, 7 group exports, strides 8/5, abi 1, max dim 16384)', () => {
+  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
+  const imports = WebAssembly.Module.imports(wasmModule);
+  const exports = WebAssembly.Module.exports(wasmModule);
   const fnNames = exports.filter((e) => e.kind === 'function').map((e) => e.name);
   assert.equal(imports.length, 0, '0 imports');
-  assert.equal(fnNames.length, 101, '101 function exports');
-  assert.equal(exports.length, 104, '104 total exports');
   for (const name of GROUP_BOUNDS_EXPORTS) {
     assert.ok(fnNames.includes(name), `missing export ${name}`);
   }
@@ -188,6 +183,8 @@ test('m524: committed dist-group-bounds wasm is the abi-v13 profile (0 imports, 
   assert.equal(wasmExports.air_render_group_bounds_max_dimension(), 16384);
   assert.equal(wasmExports.air_render_group_bounds_max_dimension(), GROUP_LAYER_MAX_DIMENSION);
   assert.equal(wasmExports.air_render_abi_version(), 3);
+  assert.equal(wasmExports.air_core_abi_version(), 5);
+  assert.equal(wasmExports.air_core_capabilities() >>> 0, 0x7ffffffe);
   assert.equal(GROUP_BOUNDS_KERNEL_ABI_VERSION, 1);
   assert.equal(GROUP_BOUNDS_KERNEL_IN_STRIDE_FLOATS, 8);
   assert.equal(GROUP_BOUNDS_KERNEL_OUT_STRIDE_FLOATS, 5);
@@ -195,16 +192,9 @@ test('m524: committed dist-group-bounds wasm is the abi-v13 profile (0 imports, 
   assert.equal(typeof wasmExports.air_render_input_ensure_capacity, 'function');
 });
 
-test('m524: existing committed dist/ wasm is unchanged (43 functions / 46 exports, no abi-v13 exports)', () => {
-  const defaultBytes = readFileSync(DEFAULT_DIST_PATH);
-  const module = new WebAssembly.Module(defaultBytes);
-  const exports = WebAssembly.Module.exports(module);
-  const fnNames = exports.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(WebAssembly.Module.imports(module).length, 0);
-  assert.equal(fnNames.length, 43, '43 function exports');
-  assert.equal(exports.length, 46, '46 total exports');
-  for (const name of GROUP_BOUNDS_EXPORTS) {
-    assert.ok(!fnNames.includes(name), `default dist must not export ${name}`);
+test('m524: retired standalone render-plan-kernel dist wasm artifacts are deleted (ADR-033)', () => {
+  for (const path of RETIRED_DIST_PATHS) {
+    assert.equal(existsSync(path), false, `retired standalone dist must be gone: ${path}`);
   }
 });
 
@@ -442,7 +432,7 @@ test('m524: computeGroupPaintBounds outward non-shrink on adversarial f32 roundi
       bounds: [100.3, 50.7, 80.1, 40.9],
       filter: 'drop-shadow(2.25px -3.75px 7.5px 1.25px black)',
     },
-    // Very large but finite reach near the standalone 16384 cap.
+    // Very large but finite reach near the kernel 16384 cap.
     {
       bounds: [100, 50, 80, 40],
       boxShadow: { offsetX: 8000, offsetY: 6000, blur: 500, spread: 10 },
@@ -519,7 +509,7 @@ test('m524 P1-1: kernel bounds never under-cover JS bounds for |coord| >= 2^24 (
 });
 
 test('m524 P1-1: deterministic large-coordinate edge fuzz (>= 50,000 cases, |coord| near and above 2^24) never shrinks', () => {
-  // Geometry is kept inside the standalone 16384 per-axis cap (children sit
+  // Geometry is kept inside the kernel 16384 per-axis cap (children sit
   // near the base, widths <= 10000, blur/spread <= 500) so the pure JS
   // `computeGroupPaintBounds` cap window cannot shift; the invariant under
   // test is the kernel edge decode: kernel edges must cover the pure JS
@@ -545,7 +535,7 @@ test('m524 P1-1: deterministic large-coordinate edge fuzz (>= 50,000 cases, |coo
       const n = Math.floor(rng() * 3);
       for (let c = 0; c < n; c += 1) {
         // Children stay inside the base box so the union cannot exceed the
-        // standalone 16384 cap (f32 staging adds <= 64 px per edge at 1e9).
+        // kernel 16384 cap (f32 staging adds <= 64 px per edge at 1e9).
         const child = {
           bounds: [
             base.x + rng() * base.width * 0.5,
