@@ -559,7 +559,7 @@ import {
   DISPLAY,
   OVERFLOW,
   VISIBILITY,
-} from '../air-contracts/style-contract.mjs';
+} from '../../../src/air-contracts/style-contract.mjs';
 import {
   decodeRowOverrides,
   encodeKey1Keyframes,
@@ -567,10 +567,10 @@ import {
   keyframesFromLookup,
   packUst1SideTables,
   pseudoCodeOf,
-} from './anim-kernel-adapter.mjs';
-import { NODE_FLAGS } from '../air-contracts/abi.mjs';
-import { RENDER_KIND } from '../air-contracts/instance-layout.mjs';
-import { SVG_NS } from '../air-vnode/helpers.mjs';
+} from '../../../src/air-runtime/anim-kernel-adapter.mjs';
+import { NODE_FLAGS } from '../../../src/air-contracts/abi.mjs';
+import { RENDER_KIND } from '../../../src/air-contracts/instance-layout.mjs';
+import { SVG_NS } from '../../../src/air-vnode/helpers.mjs';
 import {
   OBJECT_FIT,
   attachStyleV2Meta,
@@ -588,7 +588,7 @@ import {
   styleV2MetaOf,
   v2AnimationStyleFromRow,
   v2RowState,
-} from './style-record-v2-normalize.mjs';
+} from '../../../src/air-runtime/style-record-v2-normalize.mjs';
 
 import {
   RENDER_PLAN_DEFAULT_ROOT_FONT_SIZE as DEFAULT_ROOT_FONT_SIZE,
@@ -608,7 +608,7 @@ import {
   resolveStyleGradientRaw,
   resolveStyleShadowSide,
   resolveStyleTransformSide,
-} from './render-plan-base.mjs';
+} from '../../../src/air-runtime/render-plan-base.mjs';
 import {
   AIR_PLAN_ANIMATION_META,
   AIR_PLAN_TRANSITION_META,
@@ -622,7 +622,7 @@ import {
   isBackdropBlurRenderItem,
   isFilterRenderItem,
   isGroupRenderItem,
-} from './render-plan-view.mjs';
+} from '../../../src/air-runtime/render-plan-view.mjs';
 import {
   DEFAULT_SELECTION_STYLE,
   ELLIPSIS_CODE_POINT,
@@ -667,7 +667,7 @@ import {
   selectionSegmentsForRun,
   textDecorationBars,
   truncateRunGlyphs,
-} from './render-plan-style.mjs';
+} from '../../../src/air-runtime/render-plan-style.mjs';
 import {
   PSEUDO_BEFORE,
   PSEUDO_DESCRIPTOR_KEYS,
@@ -675,7 +675,7 @@ import {
   normalizePseudoDescriptor,
   normalizePseudoElementName,
   preparePseudoElements,
-} from './render-plan-pseudo.mjs';
+} from '../../../src/air-runtime/render-plan-pseudo.mjs';
 import {
   animationRecordIsRunning,
   applyTransitionStyleOverrides,
@@ -691,13 +691,13 @@ import {
   resolveTransitionRecordsForStyle,
   sampleAnimatedStyle,
   setAnimKernelAdapter,
-} from './render-plan-anim-records.mjs';
+} from '../../../src/air-runtime/render-plan-anim-records.mjs';
 import {
   INSTANCE_FLAGS,
   packRenderPlan,
   renderPlanItemToInstanceFields,
   resolveTransformOriginPx,
-} from './render-plan-pack.mjs';
+} from '../../../src/air-runtime/render-plan-pack.mjs';
 
 export {
   OBJECT_FIT,
