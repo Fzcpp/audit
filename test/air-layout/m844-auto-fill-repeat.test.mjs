@@ -1,6 +1,76 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { el, layout } from './helpers.mjs';
+import { layoutTree } from './helpers.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+
+function lenSpec(spec) {
+  if (spec === null || spec === undefined) return spec;
+  if (typeof spec === 'number') return { value: spec, unit: 'px' };
+  if (typeof spec === 'string') {
+    const s = spec.trim().toLowerCase();
+    if (s === 'auto' || s === 'none') return s;
+    if (s.endsWith('%')) return { value: Number(s.slice(0, -1)), unit: 'percent' };
+    if (s.endsWith('px')) return { value: Number(s.slice(0, -2)), unit: 'px' };
+    if (s.endsWith('rem')) return { value: Number(s.slice(0, -3)), unit: 'rem' };
+    if (s.endsWith('em')) return { value: Number(s.slice(0, -2)), unit: 'em' };
+    if (s.endsWith('vw')) return { value: Number(s.slice(0, -2)), unit: 'vw' };
+    if (s.endsWith('vh')) return { value: Number(s.slice(0, -2)), unit: 'vh' };
+    return { value: Number(s), unit: 'px' };
+  }
+  if (typeof spec === 'object') {
+    const unit = spec.unit !== undefined ? spec.unit : (spec.u !== undefined ? spec.u : 'px');
+    const value = spec.value !== undefined ? spec.value : spec.v;
+    return { value: Number(value), unit };
+  }
+  return spec;
+}
+
+function makeV2Style(spec = {}) {
+  const fields = {};
+  for (const prop of ['width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight', 'left', 'top', 'right', 'bottom']) {
+    if (spec[prop] !== undefined) fields[prop] = lenSpec(spec[prop]);
+  }
+  for (const prop of ['marginTop', 'marginRight', 'marginBottom', 'marginLeft', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft']) {
+    if (spec[prop] !== undefined) fields[prop] = lenSpec(spec[prop]);
+  }
+  for (const prop of ['borderTop', 'borderRight', 'borderBottom', 'borderLeft']) {
+    if (spec[prop] !== undefined) fields[`${prop}Width`] = lenSpec(spec[prop]);
+  }
+  if (spec.border !== undefined) for (const side of ['Top', 'Right', 'Bottom', 'Left']) fields[`border${side}Width`] = lenSpec(spec.border);
+  if (spec.padding !== undefined) for (const side of ['Top', 'Right', 'Bottom', 'Left']) fields[`padding${side}`] = lenSpec(spec.padding);
+  if (spec.margin !== undefined) for (const side of ['Top', 'Right', 'Bottom', 'Left']) fields[`margin${side}`] = lenSpec(spec.margin);
+  if (spec.gapX !== undefined) fields.columnGap = lenSpec(spec.gapX);
+  if (spec.gapY !== undefined) fields.rowGap = lenSpec(spec.gapY);
+  if (spec.gap !== undefined) fields.gap = lenSpec(spec.gap);
+  if (spec.flexGrow !== undefined) fields.flexGrow = spec.flexGrow;
+  if (spec.flexShrink !== undefined) fields.flexShrink = spec.flexShrink;
+  if (spec.fontSize !== undefined) fields.fontSize = spec.fontSize;
+  if (spec.lineHeight !== undefined) fields.lineHeight = spec.lineHeight;
+  if (spec.opacity !== undefined) fields.opacity = spec.opacity;
+  if (spec.aspectRatio !== undefined) fields.aspectRatio = spec.aspectRatio;
+  if (spec.order !== undefined) fields.order = spec.order;
+  for (const prop of ['display', 'position', 'boxSizing', 'overflowX', 'overflowY', 'flexDirection', 'flexWrap', 'alignItems', 'justifyContent', 'alignSelf', 'alignContent', 'justifyItems', 'whiteSpace', 'textAlign', 'verticalAlign']) {
+    if (spec[prop] !== undefined) fields[prop] = spec[prop];
+  }
+  if (spec.overflow !== undefined) {
+    fields.overflowX = spec.overflow;
+    fields.overflowY = spec.overflow;
+  }
+  return encodeStyleRecordV2(fields);
+}
+
+function el(styleSpec, children = [], extra = {}) {
+  const node = Object.assign({ tag: 'DIV', nodeType: 1, children, childNodes: children, styleRecordV2: makeV2Style(styleSpec || {}) }, extra);
+  for (const child of children) if (child && typeof child === 'object') child.parentNode = node;
+  return node;
+}
+
+const getStyleRecord = (node) => (node && node.styleRecordV2 ? node.styleRecordV2 : null);
+
+function layout(root, options = {}) {
+  const { viewport = { width: 800, height: 600 }, ...rest } = options;
+  return layoutTree(root, { getStyleRecord, viewport, ...rest });
+}
 
 function gridLayout(root, styleEntries, options = {}) {
   const map = styleEntries instanceof Map ? styleEntries : new Map(styleEntries);

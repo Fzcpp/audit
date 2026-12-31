@@ -13,8 +13,10 @@
 // CJK = fontSize, space = 0.28em, uppercase = 0.62em, digits = 0.55em,
 // lowercase/other = 0.5em.
 import './wasm-default.mjs';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
@@ -32,6 +34,29 @@ import {
   STYLE_V2_KIND,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+
+const CORE_V5_BYTES = new Uint8Array(readFileSync(fileURLToPath(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+)));
+const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
+const INLINE_CORE_ADAPTER = createInlineCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
+const PRIOR_INLINE_PROVIDER = getInlineCoreAdapterProvider();
+
+before(() => {
+  setInlineCoreAdapterProvider(INLINE_CORE_ADAPTER);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(PRIOR_INLINE_PROVIDER);
+});
 
 const WS_NAMES = ['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line'];
 const VP1000 = { width: 1000, height: 900, dpr: 1 };

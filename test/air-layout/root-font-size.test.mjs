@@ -3,7 +3,64 @@ import assert from 'node:assert/strict';
 
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { el, getStyleRecord, layout, layoutTree } from './helpers.mjs';
+import { layoutTree } from './helpers.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+
+const LENGTH_PROPS = ['width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight', 'left', 'top', 'right', 'bottom'];
+
+function lenSpec(spec) {
+  if (spec === null || spec === undefined) return spec;
+  if (typeof spec === 'number') return { value: spec, unit: 'px' };
+  if (typeof spec === 'string') {
+    const s = spec.trim().toLowerCase();
+    if (s === 'auto' || s === 'none') return s;
+    if (s.endsWith('%')) return { value: Number(s.slice(0, -1)), unit: 'percent' };
+    if (s.endsWith('px')) return { value: Number(s.slice(0, -2)), unit: 'px' };
+    if (s.endsWith('rem')) return { value: Number(s.slice(0, -3)), unit: 'rem' };
+    if (s.endsWith('em')) return { value: Number(s.slice(0, -2)), unit: 'em' };
+    if (s.endsWith('vw')) return { value: Number(s.slice(0, -2)), unit: 'vw' };
+    if (s.endsWith('vh')) return { value: Number(s.slice(0, -2)), unit: 'vh' };
+    return { value: Number(s), unit: 'px' };
+  }
+  if (typeof spec === 'object') {
+    const unit = spec.unit !== undefined ? spec.unit : (spec.u !== undefined ? spec.u : 'px');
+    const value = spec.value !== undefined ? spec.value : spec.v;
+    return { value: Number(value), unit };
+  }
+  return spec;
+}
+
+function makeV2Style(spec = {}) {
+  const fields = {};
+  for (const prop of LENGTH_PROPS) if (spec[prop] !== undefined) fields[prop] = lenSpec(spec[prop]);
+  for (const prop of ['marginTop', 'marginRight', 'marginBottom', 'marginLeft', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft']) {
+    if (spec[prop] !== undefined) fields[prop] = lenSpec(spec[prop]);
+  }
+  if (spec.fontSize !== undefined) fields.fontSize = spec.fontSize;
+  if (spec.lineHeight !== undefined) fields.lineHeight = spec.lineHeight;
+  if (spec.opacity !== undefined) fields.opacity = spec.opacity;
+  for (const prop of ['display', 'position', 'boxSizing', 'overflowX', 'overflowY', 'flexDirection', 'flexWrap', 'alignItems', 'justifyContent', 'alignSelf', 'alignContent', 'justifyItems', 'whiteSpace', 'textAlign', 'verticalAlign']) {
+    if (spec[prop] !== undefined) fields[prop] = spec[prop];
+  }
+  if (spec.overflow !== undefined) {
+    fields.overflowX = spec.overflow;
+    fields.overflowY = spec.overflow;
+  }
+  return encodeStyleRecordV2(fields);
+}
+
+function el(styleSpec, children = [], extra = {}) {
+  const node = Object.assign({ tag: 'DIV', nodeType: 1, children, childNodes: children, styleRecordV2: makeV2Style(styleSpec || {}) }, extra);
+  for (const child of children) if (child && typeof child === 'object') child.parentNode = node;
+  return node;
+}
+
+const getStyleRecord = (node) => (node && node.styleRecordV2 ? node.styleRecordV2 : null);
+
+function layout(root, options = {}) {
+  const { viewport = { width: 800, height: 600 }, ...rest } = options;
+  return layoutTree(root, { getStyleRecord, viewport, ...rest });
+}
 
 test('rem resolves against computed root font-size from root style record; em uses own fontSize', () => {
   const child = el({ width: { unit: 'rem', value: 2 } });
