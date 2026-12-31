@@ -19,7 +19,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import {
   RENDER_PLAN_CORE_ERROR,
@@ -108,8 +108,7 @@ function makeRig(options = {}) {
     };
     card.childNodes.push(text);
   }
-  const baseResolver = new StyleResolver();
-  baseResolver.setRules(options.rules || BASE_RULES);
+  const baseResolver = createKernelTestHarness(options.rules || BASE_RULES);
   const boxes = new Map([
     [root, { x: 0, y: 0, width: 400, height: 300 }],
     [card, { x: 10, y: 20, width: 100, height: 40 }],
@@ -118,7 +117,7 @@ function makeRig(options = {}) {
   let lastResult = null;
   const styleResolver = {
     styleOf(node) {
-      return lastResult && lastResult.styles ? lastResult.styles.get(node) || null : null;
+      return lastResult && lastResult.stylesV2 ? lastResult.stylesV2.get(node) || null : null;
     },
     resolveTree(rootNode, ctx) {
       lastResult = baseResolver.resolveTree(rootNode, { viewport: ctx && ctx.viewport });
@@ -514,7 +513,7 @@ test('M259/M437 index re-exports the render-plan core adapter API; kernel-mode r
   );
 });
 
-test('M259 runtime: kernel mode works directly with the real StyleResolver (unconditional pseudo/background providers are not pseudo usage)', () => {
+test('M259 runtime: kernel mode works directly with the real style-kernel resolver facade (unconditional pseudo/background providers are not pseudo usage)', () => {
   let nextId = 1;
   const el = (tag, cls) => ({
     nodeType: 1, nodeId: nextId++, tagName: tag.toUpperCase(), parentNode: null, childNodes: [],
@@ -524,8 +523,7 @@ test('M259 runtime: kernel mode works directly with the real StyleResolver (unco
   const card = el('div', 'card');
   root.childNodes.push(card);
   card.parentNode = root;
-  const resolver = new StyleResolver();
-  resolver.setRules([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', border: '2px solid rgb(255, 0, 0)' } }]);
+  const resolver = createKernelTestHarness([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', border: '2px solid rgb(255, 0, 0)' } }]);
   const boxes = new Map([[root, { x: 0, y: 0, width: 400, height: 300 }], [card, { x: 10, y: 20, width: 100, height: 40 }]]);
   let drawCount = 0;
   const runtime = createAirRuntime({
@@ -600,7 +598,7 @@ test('M259 P2: typed corrupt-core INVALID_OUTPUT_POINTER fails closed (no render
   staleFallback.runtime.stop();
 });
 
-test('M315 runtime: kernel mode stages pseudo elements (before/after) from the real StyleResolver', () => {
+test('M315 runtime: kernel mode stages pseudo elements (before/after) from the real style-kernel resolver facade', () => {
   const rules = [
     { selector: '.root', declarations: { 'background-color': 'rgb(10, 20, 30)' } },
     { selector: '.card', declarations: { 'background-color': 'rgb(40, 50, 60)', width: '100px', height: '40px' } },
@@ -633,8 +631,7 @@ test('M315 runtime: kernel mode stages pseudo elements (before/after) from the r
   const card = el('div', 'card');
   root.childNodes.push(card);
   card.parentNode = root;
-  const resolver = new StyleResolver();
-  resolver.setRules(rules);
+  const resolver = createKernelTestHarness(rules);
   const boxes = new Map([[root, { x: 0, y: 0, width: 400, height: 300 }], [card, { x: 10, y: 20, width: 100, height: 40 }]]);
   const state = { rig: null };
   const pseudoProvider = (node, ctx) => {
