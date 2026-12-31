@@ -6,7 +6,7 @@ import {
   createSvgResourceRegistry,
   SvgRegistryError,
 } from '../../src/air-svg/index.mjs';
-import { StyleResolver } from '../../src/air-style/index.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { parseSvg, makeDoc, deferred, fakeDecoder } from './helpers.mjs';
 import {
   createInlineCoreAdapter,
@@ -901,42 +901,46 @@ test('regression P1-3: dirty-batch registration does not evict ready entries and
   assert.equal(registry.has(incoming), true);
 });
 
-test('regression P2-1: StyleRecord colors from a real StyleResolver drive key color and baked markup', async () => {
+test('regression P2-1: kernel StyleRecord colors drive key color and baked markup', async () => {
   const doc = makeDoc();
   const host = doc.createElement('div');
   host.innerHTML = '<svg class="icon" viewBox="0 0 24 24"><path d="M0 0" fill="currentColor"/></svg>';
   doc.body.appendChild(host);
   const svg = host.firstChild;
-  const resolver = new StyleResolver();
-  resolver.setRules([{ selector: '.icon', declarations: { color: 'rgb(10, 20, 30)' } }]);
-  const fake = fakeDecoder();
-  const registry = createSvgResourceRegistry({
-    doc,
-    decodeImage: fake.decodeImage,
-    resolveStyle: resolver,
-  });
-  const entry = registry.get(svg);
-  assert.equal(entry.color, 'rgb(10, 20, 30)');
-  assert.match(entry.key, /\|rgb\(10%2C%2020%2C%2030\)\|v1$/);
-  const resource = await registry.ensure(svg);
-  assert.equal(resource.src, entry.key);
-  const markup = decodeURIComponent(fake.calls[0].slice(PREFIX.length));
-  assert.match(markup, /<svg[^>]*color="rgb\(10, 20, 30\)"/);
-  assert.match(markup, /<path[^>]*fill="rgb\(10, 20, 30\)"/);
+  const h = createKernelTestHarness([{ selector: '.icon', declarations: { color: 'rgb(10, 20, 30)' } }]);
+  try {
+    h.resolveTree(svg, { viewport: { width: 1000, height: 800 } });
+    const fake = fakeDecoder();
+    const registry = createSvgResourceRegistry({
+      doc,
+      decodeImage: fake.decodeImage,
+      resolveStyle: h.kernel,
+    });
+    const entry = registry.get(svg);
+    assert.equal(entry.color, 'rgb(10, 20, 30)');
+    assert.match(entry.key, /\|rgb\(10%2C%2020%2C%2030\)\|v1$/);
+    const resource = await registry.ensure(svg);
+    assert.equal(resource.src, entry.key);
+    const markup = decodeURIComponent(fake.calls[0].slice(PREFIX.length));
+    assert.match(markup, /<svg[^>]*color="rgb\(10, 20, 30\)"/);
+    assert.match(markup, /<path[^>]*fill="rgb\(10, 20, 30\)"/);
 
-  const record = resolver.resolveNode(svg);
-  const fake2 = fakeDecoder();
-  const registry2 = createSvgResourceRegistry({
-    doc,
-    decodeImage: fake2.decodeImage,
-    resolveStyle: new Map([[svg, record]]),
-  });
-  const entry2 = registry2.get(svg);
-  assert.equal(entry2.color, 'rgb(10, 20, 30)');
-  assert.match(entry2.key, /\|rgb\(10%2C%2020%2C%2030\)\|v1$/);
-  await registry2.ensure(svg);
-  const markup2 = decodeURIComponent(fake2.calls[0].slice(PREFIX.length));
-  assert.match(markup2, /<svg[^>]*color="rgb\(10, 20, 30\)"/);
+    const record = h.kernel.resolveNode(svg);
+    const fake2 = fakeDecoder();
+    const registry2 = createSvgResourceRegistry({
+      doc,
+      decodeImage: fake2.decodeImage,
+      resolveStyle: new Map([[svg, record]]),
+    });
+    const entry2 = registry2.get(svg);
+    assert.equal(entry2.color, 'rgb(10, 20, 30)');
+    assert.match(entry2.key, /\|rgb\(10%2C%2020%2C%2030\)\|v1$/);
+    await registry2.ensure(svg);
+    const markup2 = decodeURIComponent(fake2.calls[0].slice(PREFIX.length));
+    assert.match(markup2, /<svg[^>]*color="rgb\(10, 20, 30\)"/);
+  } finally {
+    h.dispose();
+  }
 });
 
 test('regression P2-1: explicit color option overrides authored root color in key and markup', async () => {
