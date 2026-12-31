@@ -3,7 +3,7 @@
 // (audit_font_shaper.wasm only for FontAsset baking) bridged through mock WXWebAssembly;
 // no Chrome, no browser, no WeChat DevTools.
 
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -30,6 +30,11 @@ import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-ru
 import { bakeFontAsset } from '../../tools/font-asset-bake/bake-font-asset.mjs';
 import { createWxEntry } from '../../src/platform/wx/wx-entry.mjs';
 import { AUDIT_CORE_EXPORTS } from '../../src/platform/wx/wx-wasm-loader.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -571,6 +576,24 @@ function buildTestTtf() {
 const WASM = readWasmBytes();
 const CORE_WASM = readCoreWasmBytes();
 const TTF = buildTestTtf();
+
+// Offline CSS baking in this suite parses @keyframes through the bound value
+// core adapter (no JS fallback after VALCUT); bind the real dist-v5 core like
+// the production boot does.
+const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
+const PRIOR_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+
+before(() => {
+  setValueCoreAdapterProvider(VALUE_CORE_ADAPTER);
+});
+
+after(() => {
+  setValueCoreAdapterProvider(PRIOR_VALUE_CORE_PROVIDER ?? null);
+});
 
 // ---------------------------------------------------------------------------
 // Mock wx host (canvas/webgl2, FS, fonts, touch, resize, rAF, WXWebAssembly)

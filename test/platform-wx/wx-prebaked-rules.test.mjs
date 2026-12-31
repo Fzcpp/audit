@@ -2,12 +2,13 @@
 // into game subpackages, manifest sha256/bytes parity, main-package zero
 // increment, real site baking, CLI parse and bootGame consumption.
 // Pure Node (L1-static-file-bytes-only / L1-static-host-shim).
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   WX_BUILD_AIR_KEYFRAMES_FORMAT,
@@ -32,6 +33,35 @@ import {
   createWxEntry,
 } from '../../src/platform/wx/wx-entry.mjs';
 import { createWxEnv } from '../../src/platform/wx/wx-env.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+// The wx-build prebake path parses @keyframes through the bound value core
+// adapter (no JS fallback after VALCUT); bind the real dist-v5 core like the
+// production boot does.
+const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const CORE_V5_INSTANCE = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(fs.readFileSync(
+    path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm'),
+  ))),
+  {},
+);
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
+const PRIOR_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+
+before(() => {
+  setValueCoreAdapterProvider(VALUE_CORE_ADAPTER);
+});
+
+after(() => {
+  setValueCoreAdapterProvider(PRIOR_VALUE_CORE_PROVIDER ?? null);
+});
 
 function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));

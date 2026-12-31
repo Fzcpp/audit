@@ -12,11 +12,16 @@
 //   resolved stop offsets/colors) consumable by the render/shader path,
 //   and the layer adapter must stamp concrete `conicStops` on the
 //   metadata-only marker instead of leaving raw var() tokens behind.
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createAir1RuntimeAssembly } from './helpers.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
@@ -44,6 +49,22 @@ const UNIFIED_CORE_V5 = {
   memory: CORE_V5_INSTANCE.exports.memory,
   capabilities: CORE_V5_INSTANCE.exports.air_core_capabilities() >>> 0,
 };
+
+// Conic/var resolution runs through the bound value core adapter (no JS
+// fallback after VALCUT); bind the real dist-v5 core like app boot does.
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
+const PRIOR_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+
+before(() => {
+  setValueCoreAdapterProvider(VALUE_CORE_ADAPTER);
+});
+
+after(() => {
+  setValueCoreAdapterProvider(PRIOR_VALUE_CORE_PROVIDER ?? null);
+});
 
 function build(options = {}) {
   const gl = options.gl || createMockGL2({});
@@ -142,8 +163,12 @@ test('M899 conicParamsFromBackgroundImage parses the crossy charge-orb declarati
   assert.equal(params.kind, 'conic');
   assert.equal(params.fromAngleDeg, -90);
   assert.equal(params.angleDeg, 270);
-  assert.deepEqual(params.stops.map((s) => s.offset), [0.62, 0.62]);
-  assert.ok(Math.abs(params.stops[0].color[0] - 79 / 255) < 1e-9, 'green-2 color resolved');
+  // The kernel parses the conic stop offsets into f32 fractions, so pin the
+  // exact f32 representation of 62% (matching the parity suite's tolerance
+  // and the anim tests' Math.fround pin idiom).
+  assert.deepEqual(params.stops.map((s) => s.offset), [Math.fround(0.62), Math.fround(0.62)]);
+  // Kernel-parsed gradient colors are decoded f32 channels.
+  assert.equal(params.stops[0].color[0], Math.fround(79 / 255), 'green-2 color resolved');
 
   const idle = conicParamsFromBackgroundImage(text, new Map());
   assert.deepEqual(idle.get(0).stops.map((s) => s.offset), [0, 0], 'fallback 0% before first charge frame');
