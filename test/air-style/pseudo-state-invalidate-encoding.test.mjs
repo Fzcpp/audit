@@ -2,15 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
-import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_RECORD_V2_STRIDE_WORDS, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { el } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
 
 function opacityOf(rec) {
   assert.ok(rec, 'style record exists');
-  return readStyleF32(rec, STYLE_U32.OPACITY);
+  return new Float32Array(rec.buffer, rec.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS)[STYLE_V2_WORD.OPACITY_VALUE];
 }
 
 function near(record, expected, msg) {
@@ -23,14 +22,16 @@ function assertMatchesFresh(cachedR, node, opts, rules, label) {
   const want = fresh.resolveNode(node, opts);
   const got = cachedR.resolveNode(node, opts);
   assert.ok(got && want, `${label}: records exist`);
-  for (let i = 0; i < 80; i++) {
-    const a = got.f32[i];
-    const b = want.f32[i];
+  const ga = new Float32Array(got.buffer, got.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
+  const gb = new Float32Array(want.buffer, want.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
+  for (let i = 0; i < STYLE_RECORD_V2_STRIDE_WORDS; i++) {
+    const a = ga[i];
+    const b = gb[i];
     const ok = (Number.isNaN(a) && Number.isNaN(b))
       || (Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1e-5);
     assert.ok(ok, `${label}: word ${i} cached ${a} != fresh ${b}`);
   }
-  assert.deepEqual(Array.from(got.u32), Array.from(want.u32), `${label}: u32 words match fresh`);
+  assert.deepEqual(Array.from(got), Array.from(want), `${label}: u32 words match fresh`);
 }
 
 // Round-2 P2-1: depPseudoKey / pseudoKey encoding must be injective. A state

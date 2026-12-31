@@ -2,13 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
-import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
+import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { append, el, textNode } from './helpers.mjs';
 
 function styleWords(rec) {
-  return rec ? Array.from(rec.u32) : null;
+  return rec ? Array.from(rec) : null;
 }
 
 function freshRec(rules, node, options) {
@@ -21,12 +22,14 @@ function assertEqualsFresh(memo, rules, node, vp, label) {
   return memoRec;
 }
 
-function bgR(rec) {
-  return Math.round(readStyleF32(rec, STYLE_U32.BG_COLOR_R) * 255);
+function f32At(rec, word) {
+  return new Float32Array(rec.buffer, rec.byteOffset, rec.length)[word];
 }
-
+function bgR(rec) {
+  return Math.round(f32At(rec, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R) * 255);
+}
 function ml(rec) {
-  return readStyleF32(rec, STYLE_U32.ML);
+  return decodeStyleRecordV2Fields(rec).lengths.marginLeft.value;
 }
 
 // --- Round-2 P1 case 1 (:empty text-child content) -------------------------
