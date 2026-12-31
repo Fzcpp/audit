@@ -1,11 +1,35 @@
-import test from 'node:test';
+import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { createVirtualDocument, parseStyleTextToEntries } from '../../src/air-vnode/index.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 
 const BS = String.fromCharCode(92);
 const LF = String.fromCharCode(10);
 const CR = String.fromCharCode(13);
+
+const v5Instance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  )))),
+  {},
+);
+const v5Adapter = createInlineCoreAdapter({ exports: v5Instance.exports, memory: v5Instance.exports.memory });
+const initialProvider = getInlineCoreAdapterProvider();
+
+before(() => {
+  setInlineCoreAdapterProvider(() => v5Adapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(initialProvider);
+});
 
 function makeEl() {
   return createVirtualDocument().createElement('div');
@@ -33,6 +57,7 @@ test('CSS hex escape with 6 digits plus space terminator preserves following cha
 
 test('CSS hex escape space terminator is consumed, following hex letter joins value', () => {
   const entries = parseStyleTextToEntries(`--x: ${BS}72 a; color: red`);
+  assert.deepEqual(entries, v5Adapter.parseCssText(`--x: ${BS}72 a; color: red`));
   assert.deepEqual(entries[0], ['--x', `${BS}72 a`, '']);
   const el = makeEl();
   el.style.cssText = `--x: ${BS}72 a; color: red`;
@@ -73,12 +98,19 @@ test('CSS escaped newline is a line continuation and stays inside the value', ()
 });
 
 test('CSS comment inside an identifier glues it (u/**/rl stays one token)', () => {
-  const entries = parseStyleTextToEntries('color: u/**/rl(x); margin-top: 1px');
-  assert.deepEqual(entries[0], ['color', 'url(x)', '']);
+  const entries = parseStyleTextToEntries('background-image: u/**/rl(x); margin-top: 1px');
+  assert.deepEqual(entries, v5Adapter.parseCssText('background-image: u/**/rl(x); margin-top: 1px'));
+  assert.deepEqual(entries, [['backgroundImage', 'url(x)', ''], ['marginTop', '1px', '']]);
   const el = makeEl();
   el.style.cssText = '--x: u/**/rl(y); color: red';
   assert.equal(el.style.getPropertyValue('--x'), 'url(y)');
   assert.equal(el.style.getPropertyValue('color'), 'red');
+  // On color, the glued url(x) token is not a valid color value, so the kernel
+  // drops the color declaration without disturbing the neighbour.
+  const colored = makeEl();
+  colored.style.cssText = 'color: u/**/rl(x); margin-top: 1px';
+  assert.equal(colored.style.getPropertyValue('color'), '');
+  assert.equal(colored.style.getPropertyValue('margin-top'), '1px');
 });
 
 test('CSS comments between declarations still strip without breaking neighbours', () => {
@@ -111,6 +143,7 @@ test('trailing lone backslash escapes the semicolon per CSS lexing (declaration 
   // never leaking a forged later declaration. A backslash at true end-of-input
   // (nothing after it) is a lone escape kept verbatim.
   const entries = parseStyleTextToEntries(`--x: trail${BS}; color: red`);
+  assert.deepEqual(entries, v5Adapter.parseCssText(`--x: trail${BS}; color: red`));
   assert.deepEqual(entries, [['--x', `trail${BS}; color: red`, '']]);
   const el = makeEl();
   el.style.cssText = `--x: trail${BS}`;
