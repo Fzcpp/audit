@@ -259,11 +259,11 @@ function rustRegisterStatus(bytes) {
 // 1. Committed dist-v5 surface the codec/kernel binding relies on
 // ---------------------------------------------------------------------------
 
-test('KT24 dist-v5 exports the FAF1 kernel binding surface: ABI 5, caps 0x7ffffffe, 291 exports, 0 imports', () => {
+test('KT24 dist-v5 exports the FAF1 kernel binding surface: ABI 5, caps 0x7ffffffe, 300 exports, 0 imports', () => {
   const exports = freshCoreExports();
   const names = Object.keys(exports);
 
-  assert.equal(names.length, 291, 'dist-v5 carries exactly 291 exports');
+  assert.equal(names.length, 300, 'dist-v5 carries exactly 300 exports');
   assert.equal(WebAssembly.Module.imports(CORE_MODULE).length, 0, 'dist-v5 is import-free');
   assert.equal(typeof exports.memory, 'object');
   assert.ok(exports.memory.buffer.byteLength > 0);
@@ -304,8 +304,7 @@ test('KT24 dist-v5 exports the FAF1 kernel binding surface: ABI 5, caps 0x7fffff
     assert.equal(typeof exports[name], 'function', `${name} must be callable`);
   }
 
-  // M591's unmerged air_style_extras_* exports are NOT part of this committed core.
-  assert.equal(names.some((name) => name.startsWith('air_style_extras_')), false);
+  assert.ok(names.some((name) => name.startsWith('air_style_extras_')), 'M591 air_style_extras_* exports present');
 });
 
 // ---------------------------------------------------------------------------

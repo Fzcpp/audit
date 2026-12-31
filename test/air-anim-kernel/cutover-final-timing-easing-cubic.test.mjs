@@ -979,11 +979,11 @@ test('T2 hygiene: test file imports no JS oracle modules and module surface stay
   assert.equal(oracleImport.test(adapterSource), false, 'anim adapter imports no value/resolver oracle');
   assert.equal(/\bStyle\w*Resolver\b/.test(adapterSource), false, 'anim adapter does not reference the style resolver class');
 
-  // The committed wasm has the expected surface and no unmerged extras exports.
+  // The committed wasm has the expected unified-core surface including M591 extras.
   const exportNames = WebAssembly.Module.exports(wasmModule).map((e) => e.name);
-  assert.ok(exportNames.length >= 288, `dist-v5 export count ${exportNames.length}`);
+  assert.ok(exportNames.length >= 300, `dist-v5 export count ${exportNames.length}`);
   assert.equal(exportNames.filter((name) => name.startsWith('air_anim_')).length, 12, 'exactly 12 air_anim_* exports');
-  assert.equal(exportNames.filter((name) => name.startsWith('air_style_extras_')).length, 0, 'no unmerged extras exports');
+  assert.ok(exportNames.some((name) => name.startsWith('air_style_extras_')), 'M591 extras exports present');
   for (const name of ['air_style_value_parse_animation_shorthand', 'air_style_value_parse_transition_shorthand']) {
     assert.ok(exportNames.includes(name), `dist-v5 exports ${name}`);
   }

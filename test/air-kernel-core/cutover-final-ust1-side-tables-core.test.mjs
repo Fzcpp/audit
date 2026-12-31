@@ -122,8 +122,8 @@ const CORE_BYTES = readFileSync(CORE_V5_WASM_URL);
 
 const CORE_ABI_VERSION = 5;
 const CORE_CAPABILITIES = 0x7ffffffe;
-const CORE_EXPORT_COUNT = 291;
-const CORE_FUNCTION_COUNT = 288;
+const CORE_EXPORT_COUNT = 300;
+const CORE_FUNCTION_COUNT = 297;
 const STYLE_KERNEL_ABI_VERSION = 1;
 const STYLE_NAMESPACE_BIT = 0x4;
 const RECORD_WORDS = 128;
@@ -352,8 +352,8 @@ test('KT15/M68 T1.1 dist-v5 core surface and unified-core style adapter binding'
   const fnNames = moduleExports.filter((entry) => entry.kind === 'function').map((entry) => entry.name);
   assert.equal(allNames.length, CORE_EXPORT_COUNT);
   assert.equal(fnNames.length, CORE_FUNCTION_COUNT);
-  assert.equal(fnNames.filter((name) => name.startsWith('air_style_extras_')).length, 0,
-    'unmerged air_style_extras_* exports must not exist on this committed wasm');
+  assert.ok(fnNames.some((name) => name.startsWith('air_style_extras_')),
+    'M591 air_style_extras_* exports exist on this committed unified wasm');
 
   const ex = instantiateCore();
   assert.equal(ex.air_core_abi_version(), CORE_ABI_VERSION);

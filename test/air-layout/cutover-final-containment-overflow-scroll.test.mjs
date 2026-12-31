@@ -293,9 +293,9 @@ function expectRustLayoutError(fn, code, check) {
 // ---------------------------------------------------------------------------
 // 1. Committed dist-v5 surface pin (exports checked before use).
 // ---------------------------------------------------------------------------
-test('KT12 dist-v5 core: ABI 5, caps 0x7ffffffe, 291 exports, layout namespace present, no unmerged extras', () => {
+test('KT12 dist-v5 core: ABI 5, caps 0x7ffffffe, 300 exports, layout namespace present', () => {
   const names = WebAssembly.Module.exports(WASM_MODULE).map((entry) => entry.name);
-  assert.equal(names.length, 291, 'committed dist-v5 export count');
+  assert.equal(names.length, 300, 'committed dist-v5 export count');
   assert.equal(WebAssembly.Module.imports(WASM_MODULE).length, 0, 'dist-v5 core has zero imports');
   for (const required of [
     'air_core_abi_version',
@@ -321,7 +321,7 @@ test('KT12 dist-v5 core: ABI 5, caps 0x7ffffffe, 291 exports, layout namespace p
   ]) {
     assert.ok(names.includes(required), `missing export ${required}`);
   }
-  assert.deepEqual(names.filter((name) => name.startsWith('air_style_extras_')), [], 'no unmerged air_style_extras_* exports');
+  assert.ok(names.some((name) => name.startsWith('air_style_extras_')), 'M591 air_style_extras_* exports present');
   assert.equal(REAL_EXPORTS.air_core_abi_version() >>> 0, 5, 'core ABI version');
   assert.equal(REAL_EXPORTS.air_core_capabilities() >>> 0, 0x7ffffffe, 'core capability mask');
   assert.equal(REAL_EXPORTS.air_layout_abi_version() >>> 0, 2, 'layout ABI version');

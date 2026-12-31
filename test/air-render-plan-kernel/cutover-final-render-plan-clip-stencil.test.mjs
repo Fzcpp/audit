@@ -447,12 +447,12 @@ function readDirectOutputs(wasm, handle) {
 // 1. Export surface / manifest hygiene
 // ---------------------------------------------------------------------------
 
-test('dist-v5 export surface: 0 imports, 291 exports / 288 functions, render abi 3, clip refbox stride 16, manifest sha256 matches', () => {
+test('dist-v5 export surface: 0 imports, 300 exports / 297 functions, render abi 3, clip refbox stride 16, manifest sha256 matches', () => {
   assert.deepEqual(WebAssembly.Module.imports(WASM_MODULE), [], 'dist-v5 has zero imports');
   const entries = WebAssembly.Module.exports(WASM_MODULE);
-  assert.equal(entries.length, 291, '291 exports (288 functions + memory + __data_end + __heap_base)');
+  assert.equal(entries.length, 300, '300 exports (297 functions + memory + __data_end + __heap_base)');
   const fnNames = entries.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(fnNames.length, 288, '288 function exports');
+  assert.equal(fnNames.length, 297, '297 function exports');
   assert.equal(entries.filter((e) => e.kind === 'memory').length, 1, 'one memory export');
   assert.deepEqual(
     entries.filter((e) => e.kind === 'global').map((e) => e.name).sort(),
@@ -477,8 +477,7 @@ test('dist-v5 export surface: 0 imports, 291 exports / 288 functions, render abi
   ]) {
     assert.ok(fnNames.includes(name), `missing export ${name}`);
   }
-  // M591's air_style_extras_* exports are not linked into this committed wasm.
-  assert.deepEqual(fnNames.filter((n) => n.startsWith('air_style_extras_')), [], 'no air_style_extras_* exports in dist-v5');
+  assert.ok(fnNames.some((n) => n.startsWith('air_style_extras_')), 'M591 air_style_extras_* exports present in dist-v5');
 
   const actualSha = createHash('sha256').update(WASM_BYTES).digest('hex');
   assert.equal(actualSha, MANIFEST.files[0].sha256, 'committed wasm bytes match wasm-core-pack manifest sha256');

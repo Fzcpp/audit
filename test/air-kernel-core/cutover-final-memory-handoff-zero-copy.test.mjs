@@ -229,12 +229,12 @@ function boxesOf(result) {
 // 1. Unified core surface pins and CoreArena slot layout
 // ---------------------------------------------------------------------------
 
-test('dist-v5 unified core pins: 291 exports, 7 arena registry exports, 16 handoff exports, 64-byte input slots', () => {
+test('dist-v5 unified core pins: 300 exports, 7 arena registry exports, 16 handoff exports, 64-byte input slots', () => {
   const ex = freshExports();
   const moduleExports = WebAssembly.Module.exports(WASM_MODULE);
   assert.equal(WebAssembly.Module.imports(WASM_MODULE).length, 0, 'dist-v5 must have zero imports');
-  assert.equal(moduleExports.length, 291, '288 functions + memory + __data_end + __heap_base');
-  assert.equal(moduleExports.filter((entry) => entry.kind === 'function').length, 288);
+  assert.equal(moduleExports.length, 300, '297 functions + memory + __data_end + __heap_base');
+  assert.equal(moduleExports.filter((entry) => entry.kind === 'function').length, 297);
   const names = moduleExports.map((entry) => entry.name);
   assert.equal(names.filter((name) => name.startsWith('air_arena_')).length, 7);
   for (const name of CORE_HANDOFF_REQUIRED_EXPORTS) {

@@ -299,33 +299,30 @@ function assertF32Word(words, word, expected, label) {
 // Artifact / export surface
 // ---------------------------------------------------------------------------
 
-test('KT05 committed dist-v5 core: 0 imports, 291 exports (288 fns), ABI 5 / caps 0x7ffffffe, style namespace present, no air_style_extras_*', () => {
+test('KT05 committed dist-v5 core: 0 imports, 300 exports (297 fns), ABI 5 / caps 0x7ffffffe, style namespace present', () => {
   assert.deepEqual(Array.from(CORE_BYTES.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00], 'wasm magic + version 1');
   assert.deepEqual(WebAssembly.Module.imports(CORE_MODULE), [], 'unified core wasm must have 0 imports');
 
   const moduleExports = WebAssembly.Module.exports(CORE_MODULE);
   const names = moduleExports.map((entry) => entry.name);
-  assert.equal(names.length, 291, 'dist-v5 core exports 291 entries (288 functions + memory + __data_end + __heap_base)');
-  assert.equal(moduleExports.filter((entry) => entry.kind === 'function').length, 288, '288 function exports');
+  assert.equal(names.length, 300, 'dist-v5 core exports 300 entries (297 functions + memory + __data_end + __heap_base)');
+  assert.equal(moduleExports.filter((entry) => entry.kind === 'function').length, 297, '297 function exports');
   assert.equal(moduleExports.filter((entry) => entry.kind === 'memory').length, 1, 'one shared linear memory export');
   assert.ok(names.includes('memory'));
   assert.ok(names.includes('__data_end'));
   assert.ok(names.includes('__heap_base'));
 
   const styleNames = names.filter((name) => name.startsWith('air_style_'));
-  assert.equal(styleNames.length, 69, 'dist-v5 links 69 air_style_* exports');
+  assert.equal(styleNames.length, 77, 'dist-v5 links 77 air_style_* exports');
   for (const name of STYLE_KERNEL_REQUIRED_EXPORTS) {
     assert.ok(names.includes(name), `unified core must export ${name}`);
   }
   for (const name of STYLE_CORE_FUNCTION_EXPORTS) {
     assert.ok(names.includes(name), `unified core must export adapter function ${name}`);
   }
-  // M591's unmerged `air_style_extras_*` surface is NOT part of this artifact:
-  // the tests below only use exports that really exist here.
-  assert.equal(
+  assert.ok(
     names.some((name) => name.startsWith('air_style_extras_')),
-    false,
-    'committed dist-v5 must not be assumed to carry the unmerged air_style_extras_* exports',
+    'committed dist-v5 carries the M591 air_style_extras_* exports',
   );
 
   const exports = freshExports();

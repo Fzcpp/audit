@@ -1014,18 +1014,17 @@ test('KT09 T2b: fault-injected sticky-v1 set_scroll fails closed and missing sti
 });
 
 test('KT09 T2c: hygiene — committed dist-v5 surface, test determinism, and source LF/no-retired-imports', () => {
-  // Export surface: 288 functions + memory + __data_end + __heap_base = 291,
-  // zero imports; M591 unmerged air_style_extras_* exports must not be assumed.
+  // Export surface: 297 functions + memory + __data_end + __heap_base = 300, zero imports.
   const module = new WebAssembly.Module(WASM_BYTES);
   assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist-v5 has 0 imports');
   const names = WebAssembly.Module.exports(module).map((entry) => entry.name);
-  assert.equal(names.length, 291, '291 total exports');
-  assert.equal(names.filter((n) => !['memory', '__data_end', '__heap_base'].includes(n)).length, 288, '288 functions');
+  assert.equal(names.length, 300, '300 total exports');
+  assert.equal(names.filter((n) => !['memory', '__data_end', '__heap_base'].includes(n)).length, 297, '297 functions');
   assert.ok(names.includes('memory'));
   assert.ok(names.includes('air_layout_sticky_set_scroll'));
   assert.ok(names.includes('air_layout_sticky_disp_ptr'));
   assert.ok(names.includes('air_layout_sticky_ptr'));
-  assert.equal(names.some((n) => n.startsWith('air_style_extras_')), false, 'M591 extras exports absent in committed dist-v5');
+  assert.ok(names.some((n) => n.startsWith('air_style_extras_')), 'M591 extras exports present in committed dist-v5');
   assert.equal(CORE.exports.air_core_abi_version(), 5);
   assert.equal(CORE.exports.air_core_capabilities(), 0x7ffffffe);
   assert.equal(CORE.exports.air_layout_abi_version(), 2);

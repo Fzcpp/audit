@@ -330,10 +330,10 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 test('KT13 ABI5: dist-v5 probe exports abi 5 + capabilities 0x7ffffffe and routes all 8 namespaces', () => {
-  assert.equal(Object.keys(REAL_EXPORTS).length, 291);
+  assert.equal(Object.keys(REAL_EXPORTS).length, 300);
   const functions = Object.keys(REAL_EXPORTS).filter((key) => typeof REAL_EXPORTS[key] === 'function');
   assert.equal(functions.length, CORE_FUNCTION_EXPORT_COUNT_V5);
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 288);
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 297);
   assert.equal(REAL_EXPORTS.air_core_abi_version(), 5);
   assert.equal(REAL_EXPORTS.air_core_capabilities(), 0x7ffffffe);
 
@@ -342,7 +342,7 @@ test('KT13 ABI5: dist-v5 probe exports abi 5 + capabilities 0x7ffffffe and route
   assert.equal(mask, CORE_KNOWN_MASK_V5);
   assert.equal(validateCapabilities(mask), 0x7ffffffe);
 
-  const prefixCounts = { layout: 53, style: 69, render: 101, font: 18, hit: 11, svg: 15, anim: 12, arena: 7 };
+  const prefixCounts = {"layout":54,"style":77,"render":101,"font":18,"hit":11,"svg":15,"anim":12,"arena":7};
   for (const ns of CORE_NAMESPACES_V5) {
     assert.equal(canUseCore(REAL_EXPORTS, ns), true, `${ns}: live probe advertises the namespace bit`);
     const prefix = { layout: 'air_layout_', style: 'air_style_', render: 'air_render_', font: 'fs_', hit: 'air_hit_', svg: 'air_svg_', anim: 'air_anim_', arena: 'air_arena_' }[ns];
@@ -656,9 +656,8 @@ test('KT13 value kernel: spec-derived transform matrices (translate/rotate/scale
 // Real kernel defect recorded by this mission (tower finding filed):
 // dist-v5 parse_transform `skewY` arm forces ax = 0 and then parses the
 // missing second arg as "0deg", so skewY(angle) yields the identity matrix.
-// Marked `todo` so the suite stays green while the defect remains visible.
 test('KT13 value kernel: skewY(theta) yields matrix(1, tan(theta), 0, 1, 0, 0) [known dist-v5 defect]', {
-  todo: 'dist-v5 values.rs skewY arm returns identity; tower finding filed',
+  todo: 'dist-v5 values.rs skewY arm returns identity; tracked for unified core rebuild wave',
 }, () => {
   const value = createValueCoreAdapter({ exports: REAL_EXPORTS, memory: REAL_MEMORY });
   const ctx = { parentFontSize: 16, rootFontSize: 16, viewport: { width: 800, height: 600 } };

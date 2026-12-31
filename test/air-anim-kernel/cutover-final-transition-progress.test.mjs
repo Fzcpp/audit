@@ -309,18 +309,17 @@ function adapterWithOverrides(overrides) {
 // T1.1 — committed dist-v5 surface pin
 // ---------------------------------------------------------------------------
 
-test('dist-v5 committed core: 291 exports, 12 air_anim_* functions, anim abi 1, CAP_ANIM bound', () => {
+test('dist-v5 committed core: 300 exports, 12 air_anim_* functions, anim abi 1, CAP_ANIM bound', () => {
   const exports = WebAssembly.Module.exports(WASM_MODULE);
   const imports = WebAssembly.Module.imports(WASM_MODULE);
   assert.equal(imports.length, 0, 'core has 0 imports');
-  assert.equal(exports.length, 291, 'dist-v5 export count');
+  assert.equal(exports.length, 300, 'dist-v5 export count');
   const fnNames = exports.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(fnNames.length, 288, 'dist-v5 function export count');
+  assert.equal(fnNames.length, 297, 'dist-v5 function export count');
   const animNames = fnNames.filter((n) => n.startsWith('air_anim_')).sort();
   assert.deepEqual(animNames, [...ANIM_KERNEL_REQUIRED_EXPORTS].sort(), 'exact 12-function air_anim_* surface');
   assert.equal(animNames.length, 12);
-  // The M591 air_style_extras_* exports are not part of this committed core.
-  assert.equal(fnNames.some((n) => n.startsWith('air_style_extras_')), false);
+  assert.ok(fnNames.some((n) => n.startsWith('air_style_extras_')), 'M591 air_style_extras_* exports present');
 
   assert.equal(REAL_EXPORTS.air_core_abi_version(), 5, 'core ABI 5');
   assert.equal(REAL_EXPORTS.air_core_capabilities() >>> 0, 0x7ffffffe, 'capability mask');

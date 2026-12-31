@@ -1582,19 +1582,18 @@ test('KT21 T2d: SVGQ request negative matrix and query adapter fail-closed surfa
 });
 
 test('KT21 T2e: hygiene — committed dist-v5 surface, non-writable exports, determinism, LF and no retired imports', () => {
-  // Export surface: 288 functions + memory + __data_end + __heap_base = 291,
-  // 0 imports; M591 unmerged air_style_extras_* exports must not be assumed.
+  // Export surface: 297 functions + memory + __data_end + __heap_base = 300, 0 imports.
   const module = new WebAssembly.Module(WASM_BYTES);
   assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist-v5 has 0 imports');
   const names = WebAssembly.Module.exports(module).map((entry) => entry.name);
-  assert.equal(names.length, 291, '291 total exports');
+  assert.equal(names.length, 300, '300 total exports');
   assert.equal(
     names.filter((n) => !['memory', '__data_end', '__heap_base'].includes(n)).length,
-    288,
-    '288 function exports',
+    297,
+    '297 function exports',
   );
   assert.ok(names.includes('memory'), 'memory exported');
-  assert.equal(names.some((n) => n.startsWith('air_style_extras_')), false, 'M591 extras exports absent');
+  assert.ok(names.some((n) => n.startsWith('air_style_extras_')), 'M591 extras exports present');
   for (const required of [
     'air_svg_abi_version',
     'air_svg_serialize',

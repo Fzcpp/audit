@@ -165,12 +165,12 @@ const svgAdapter = createSvgCoreAdapter({
 // 1. Module/ABI surface of the committed dist-v5 core (kernel-only)
 // ---------------------------------------------------------------------------
 
-test('KT22 core surface: 291 exports, 0 imports, ABI 5, CAP_SVG, SVG/query/value/inline ABI 1', () => {
-  assert.equal(coreBytes.length, 2810471, 'committed dist-v5 wasm byte length');
+test('KT22 core surface: 300 exports, 0 imports, ABI 5, CAP_SVG, SVG/query/value/inline ABI 1', () => {
+  assert.equal(coreBytes.length, 2853733, 'committed dist-v5 wasm byte length');
   assert.deepEqual(Array.from(coreBytes.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
   assert.deepEqual(WebAssembly.Module.imports(coreModule), [], 'wasm32 core must have 0 imports');
   const exportNames = WebAssembly.Module.exports(coreModule).map((entry) => entry.name);
-  assert.equal(exportNames.length, 291, 'dist-v5 core export count');
+  assert.equal(exportNames.length, 300, 'dist-v5 core export count');
   for (const required of [
     'air_core_abi_version',
     'air_core_capabilities',
@@ -188,7 +188,7 @@ test('KT22 core surface: 291 exports, 0 imports, ABI 5, CAP_SVG, SVG/query/value
   ]) {
     assert.ok(exportNames.includes(required), `dist-v5 core must export ${required}`);
   }
-  assert.equal(exportNames.some((n) => /extras/.test(n)), false, 'no unmerged air_style_extras_* exports in this wasm');
+  assert.ok(exportNames.some((n) => n.startsWith('air_style_extras_')), 'M591 extras exports present in this wasm');
   assert.equal(coreExports.air_core_abi_version(), 5, 'unified core ABI 5');
   assert.equal(coreExports.air_core_capabilities() >>> 0, 0x7ffffffe, 'dist-v5 capability mask');
   assert.equal((coreExports.air_core_capabilities() & SVG_CORE_CAP_SVG) >>> 0, SVG_CORE_CAP_SVG);

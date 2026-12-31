@@ -148,12 +148,12 @@ function assertRect(result, node, expected, label = '') {
 // 1. Committed dist-v5 core surface: 291 exports, ABI 5, caps 0x7ffffffe,
 //    layout ABI 2, text-layout-v1 ABI 1; no unmerged air_style_extras_*.
 // ---------------------------------------------------------------------------
-test('KT10 core surface: committed dist-v5 has 291 exports (288 functions), ABI 5, layout ABI 2, text ABI 1', () => {
+test('KT10 core surface: committed dist-v5 has 300 exports (297 functions), ABI 5, layout ABI 2, text ABI 1', () => {
   const keys = Object.keys(REAL_EXPORTS);
-  assert.equal(keys.length, 291, 'dist-v5 export count');
-  assert.equal(keys.filter((k) => k.startsWith('air_style_extras_')).length, 0, 'no unmerged air_style_extras_* exports');
+  assert.equal(keys.length, 300, 'dist-v5 export count');
+  assert.ok(keys.some((k) => k.startsWith('air_style_extras_')), 'M591 air_style_extras_* exports present');
   const fnCount = keys.filter((k) => typeof REAL_EXPORTS[k] === 'function').length;
-  assert.equal(fnCount, 288, '288 callable exports');
+  assert.equal(fnCount, 297, '297 callable exports');
   assert.equal(REAL_EXPORTS.air_core_abi_version(), 5, 'unified core ABI version');
   assert.equal(REAL_EXPORTS.air_core_capabilities() >>> 0, 0x7ffffffe, 'known capability mask');
   assert.equal(REAL_EXPORTS.air_layout_abi_version(), 2, 'layout namespace ABI version');
@@ -161,9 +161,9 @@ test('KT10 core surface: committed dist-v5 has 291 exports (288 functions), ABI 
   assert.equal(REAL_EXPORTS.air_layout_output_stride() >>> 0, 136, '136-byte layout output rows');
   assert.equal(REAL_EXPORTS.air_layout_lines_stride() >>> 0, 40, '40-byte line rows');
   assert.equal(REAL_EXPORTS.air_layout_glyphs_stride() >>> 0, 64, '64-byte glyph rows');
-  // The 53 layout exports include the table/span/side-table ABI surface.
+  // The 54 layout exports include the table/span/side-table ABI surface.
   const layoutExports = keys.filter((k) => k.startsWith('air_layout_'));
-  assert.equal(layoutExports.length, 53, '53 air_layout_* exports');
+  assert.equal(layoutExports.length, 54, '54 air_layout_* exports');
   for (const name of [
     'air_layout_set_tree',
     'air_layout_set_side_tables',

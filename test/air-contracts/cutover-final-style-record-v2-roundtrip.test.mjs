@@ -331,10 +331,9 @@ test('KT29 kernel surface: committed dist-v5 wasm exports the style/layout/value
   const exportNames = WebAssembly.Module.exports(CORE_MODULE).map((entry) => entry.name);
   assert.equal(WebAssembly.Module.imports(CORE_MODULE).length, 0, 'kernel wasm must stay import-free');
   assert.equal(new Set(exportNames).size, exportNames.length, 'export names must be unique');
-  assert.equal(exportNames.length, 291, 'base dist-v5 export count is 291');
+  assert.equal(exportNames.length, 300, 'base dist-v5 export count is 300');
 
-  // Only exports present in this committed wasm are required; M591's unmerged
-  // air_style_extras_* surface is intentionally absent and never called.
+  // Required unified-core exports are asserted present below.
   for (const name of [
     'air_core_abi_version',
     'air_core_capabilities',
@@ -372,8 +371,8 @@ test('KT29 kernel surface: committed dist-v5 wasm exports the style/layout/value
   ]) {
     assert.ok(exportNames.includes(name), `${name} must be exported by the committed wasm`);
   }
-  assert.equal(exportNames.some((name) => name.startsWith('air_style_extras_')), false,
-    'M591 unmerged air_style_extras_* exports must not be referenced by this base test');
+  assert.ok(exportNames.some((name) => name.startsWith('air_style_extras_')),
+    'M591 air_style_extras_* exports are present on unified core');
 
   assert.equal(EXPORTS.air_core_abi_version(), 5);
   assert.equal(EXPORTS.air_core_capabilities() >>> 0, 0x7ffffffe);

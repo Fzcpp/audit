@@ -302,23 +302,22 @@ test('KT30 cross-module DIRTY_CLASS_MASK/DIRTY_LEVEL conversions and declared in
 // 2. dist-v5 ABI surface + platform/ABI/capability validators
 // ---------------------------------------------------------------------------
 
-test('KT30 committed dist-v5 exports 291 entries with ABI 5 capabilities and namespace ABI versions', () => {
+test('KT30 committed dist-v5 exports 300 entries with ABI 5 capabilities and namespace ABI versions', () => {
   assert.equal(distV5Bytes[0], 0x00);
   assert.equal(distV5Bytes[1], 0x61);
   assert.equal(distV5Bytes[2], 0x73);
   assert.equal(distV5Bytes[3], 0x6d);
   assert.equal(WebAssembly.Module.imports(distV5Module).length, 0);
-  assert.equal(WebAssembly.Module.exports(distV5Module).length, 291);
+  assert.equal(WebAssembly.Module.exports(distV5Module).length, 300);
   const exportNames = Object.keys(realExports);
-  assert.equal(exportNames.length, 291);
+  assert.equal(exportNames.length, 300);
   const functionNames = exportNames.filter((name) => typeof realExports[name] === 'function');
-  assert.equal(functionNames.length, 288);
+  assert.equal(functionNames.length, 297);
   assert.deepEqual(
     exportNames.filter((name) => typeof realExports[name] !== 'function').sort(),
     ['__data_end', '__heap_base', 'memory'],
   );
-  // Base dist-v5 does not ship the unmerged M591 air_style_extras_* surface.
-  assert.deepEqual(exportNames.filter((name) => name.startsWith('air_style_extras_')), []);
+  assert.ok(exportNames.some((name) => name.startsWith('air_style_extras_')), 'M591 extras exports present');
 
   assert.equal(realExports.air_core_abi_version(), 5);
   assert.equal(realExports.air_core_capabilities(), 0x7ffffffe);
