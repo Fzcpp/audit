@@ -2,14 +2,14 @@
 // safety on the unified ABI 5 core.
 //
 // Pure Node suite against the committed `crates/audit-core/dist-v5/audit_core.wasm`
-// present in this worktree (291 exports = 288 functions + memory + __data_end +
-// __heap_base; air_core_abi_version() == 5, air_core_capabilities() == 0x7ffffffe,
+// present in this worktree (322 exports = 321 functions + memory;
+// air_core_abi_version() == 5, air_core_capabilities() == 0x7ffffffe,
 // air_arena_handoff_abi_version() == 1). It exercises the Rust kernel, the
 // ABI 5 core handoff binding and the public adapters directly; it never imports
 // the JS style oracle modules.
 //
 // Covered:
-//   1. unified core surface pins (291 exports, 7 air_arena_* registry exports,
+//   1. unified core surface pins (322 exports, 7 air_arena_* registry exports,
 //      16 handoff exports, 64-byte aligned input slots, 64 MiB cap);
 //   2. CoreArena input slot ptr/len alignment and exact align-up growth across
 //      the font/style/layout/render slots (no doubling, no 4 KiB floor);
@@ -229,12 +229,12 @@ function boxesOf(result) {
 // 1. Unified core surface pins and CoreArena slot layout
 // ---------------------------------------------------------------------------
 
-test('dist-v5 unified core pins: 300 exports, 7 arena registry exports, 16 handoff exports, 64-byte input slots', () => {
+test('dist-v5 unified core pins: 322 exports (321 fn + 1 memory), 7 arena registry exports, 16 handoff exports, 64-byte input slots', () => {
   const ex = freshExports();
   const moduleExports = WebAssembly.Module.exports(WASM_MODULE);
   assert.equal(WebAssembly.Module.imports(WASM_MODULE).length, 0, 'dist-v5 must have zero imports');
-  assert.equal(moduleExports.length, 298, '297 functions + memory + __data_end + __heap_base');
-  assert.equal(moduleExports.filter((entry) => entry.kind === 'function').length, 297);
+  assert.equal(moduleExports.length, 322, '321 functions + memory');
+  assert.equal(moduleExports.filter((entry) => entry.kind === 'function').length, 321);
   const names = moduleExports.map((entry) => entry.name);
   assert.equal(names.filter((name) => name.startsWith('air_arena_')).length, 7);
   for (const name of CORE_HANDOFF_REQUIRED_EXPORTS) {

@@ -135,7 +135,7 @@ test('M116/M195/M606 committed dist-v5 (ABI 5) exposes the linked style namespac
   assert.equal(core.memory, core.exports.memory);
   assert.equal(typeof core.exports.air_layout_abi_version, 'function');
   assert.equal(typeof core.exports.air_render_abi_version, 'function');
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT, 297);
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT, 321);
   for (const name of STYLE_KERNEL_REQUIRED_EXPORTS) {
     if (name === 'memory') continue;
     assert.equal(typeof core.exports[name], 'function', `unified core must export ${name}`);
