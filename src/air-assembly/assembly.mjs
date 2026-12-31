@@ -3344,6 +3344,10 @@ export function createAir1RuntimeAssembly(options = {}) {
           : (typeof effectivePlatform.decodeImage === 'function' ? (input) => effectivePlatform.decodeImage(input) : null),
         svgOptions,
         viewport: initialViewport,
+        // M166: an explicit `inlineCore: null` opt-out keeps the module inline
+        // provider unset for the scope; the loader must not re-install one from
+        // the configured SVG core in that case.
+        inlineCore: options.inlineCore === null ? null : undefined,
       })
       : null;
     svgResources = bootSvgMap && bootSvgMap.active ? bootSvgMap : null;
