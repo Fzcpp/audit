@@ -219,6 +219,24 @@
 //! are in the same order as the filter-step table (one row per step row, same
 //! `itemIndex` / `stepIndex`). Existing table strides / offsets are untouched
 //! and `air_render_abi_version` stays 3.
+//!
+//! Cargo feature `abi-v12 = ["abi-v11"]` (default off, M488 COMP-1b) adds the
+//! conic procedural-params table (94 functions / 97 exports with `abi-v12` on;
+//! the 43/46, 52/55, 55/58, 68/71, 73/76, 77/80, 80/83, 82/85, 85/88, 88/91
+//! and 91/94 lower-profile surfaces stay unchanged): for every conic
+//! `backgroundLayers` layer (UST1 gradient kinds 3 / 6) the kernel computes
+//! the JS `conicProceduralParams` shape from the staged `backgroundLayers` /
+//! `gradients` side tables — one 16-float header row
+//! `[nodeId, layerIndex, layerCount, gradientKind, flags, fromAngleDeg,
+//! angleDeg, centerX unit/value/pxTerm/0, centerY unit/value/pxTerm/0,
+//! stopCount]` plus `stopCount` 8-float stop rows
+//! `[offset, r, g, b, a, flags, 0, 0]` — exposed through
+//! `air_render_bg_conic_count` / `_ptr` / `_stride_floats` (header stride 16
+//! f32). Stops mirror JS `fixupConicStops` (percent offsets fold to /100,
+//! length stops stay unresolved, omitted runs spread, offsets clamp
+//! non-decreasing); values are computed in f64 and rounded once to f32.
+//! Existing table strides / offsets are untouched and
+//! `air_render_abi_version` stays 3.
 
 pub mod core_embed;
 pub mod gradient;
@@ -238,6 +256,8 @@ pub mod s2f;
 pub mod s2i;
 #[cfg(feature = "abi-v10")]
 pub mod bg_geometry;
+#[cfg(feature = "abi-v12")]
+pub mod bg_conic;
 #[cfg(feature = "abi-v2")]
 pub use side_tables::{
     FILTER_KIND_BLUR, FILTER_KIND_BRIGHTNESS, FILTER_KIND_CONTRAST, FILTER_KIND_DROP_SHADOW,
@@ -313,6 +333,53 @@ pub const BG_GEOMETRY_FLAG_TILE_BUDGET: u32 = crate::bg_geometry::BG_GEOMETRY_FL
 pub const BG_GEOMETRY_FLAG_CLIP_TEXT: u32 = crate::bg_geometry::BG_GEOMETRY_FLAG_CLIP_TEXT;
 #[cfg(feature = "abi-v10")]
 pub const MAX_BACKGROUND_TILES: usize = crate::bg_geometry::MAX_BACKGROUND_TILES;
+
+/// Conic procedural-params header row stride in f32 words (64 B, feature
+/// `abi-v12`): `[nodeId, layerIndex, layerCount, gradientKind, flags,
+/// fromAngleDeg, angleDeg, centerX unit/value/pxTerm/0, centerY
+/// unit/value/pxTerm/0, stopCount]`, followed by `stopCount` 8-float stop
+/// rows `[offset, r, g, b, a, flags, 0, 0]`.
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_STRIDE_FLOATS: usize = crate::bg_conic::BG_CONIC_STRIDE_FLOATS;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_OFF_NODE_ID: usize = crate::bg_conic::BG_CONIC_OFF_NODE_ID;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_OFF_LAYER_INDEX: usize = crate::bg_conic::BG_CONIC_OFF_LAYER_INDEX;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_OFF_LAYER_COUNT: usize = crate::bg_conic::BG_CONIC_OFF_LAYER_COUNT;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_OFF_KIND: usize = crate::bg_conic::BG_CONIC_OFF_KIND;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_OFF_FLAGS: usize = crate::bg_conic::BG_CONIC_OFF_FLAGS;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_OFF_FROM_ANGLE_DEG: usize = crate::bg_conic::BG_CONIC_OFF_FROM_ANGLE_DEG;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_OFF_ANGLE_DEG: usize = crate::bg_conic::BG_CONIC_OFF_ANGLE_DEG;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_OFF_CENTER_X: usize = crate::bg_conic::BG_CONIC_OFF_CENTER_X;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_OFF_CENTER_Y: usize = crate::bg_conic::BG_CONIC_OFF_CENTER_Y;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_OFF_STOP_COUNT: usize = crate::bg_conic::BG_CONIC_OFF_STOP_COUNT;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_STOP_STRIDE_FLOATS: usize = crate::bg_conic::BG_CONIC_STOP_STRIDE_FLOATS;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_STOP_OFF_OFFSET: usize = crate::bg_conic::BG_CONIC_STOP_OFF_OFFSET;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_STOP_OFF_COLOR: usize = crate::bg_conic::BG_CONIC_STOP_OFF_COLOR;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_STOP_OFF_FLAGS: usize = crate::bg_conic::BG_CONIC_STOP_OFF_FLAGS;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_FLAG_REPEATING: u32 = crate::bg_conic::BG_CONIC_FLAG_REPEATING;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_FLAG_FROM_ANGLE_NULL: u32 = crate::bg_conic::BG_CONIC_FLAG_FROM_ANGLE_NULL;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_FLAG_CENTER_X_FALLBACK: u32 = crate::bg_conic::BG_CONIC_FLAG_CENTER_X_FALLBACK;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_FLAG_CENTER_Y_FALLBACK: u32 = crate::bg_conic::BG_CONIC_FLAG_CENTER_Y_FALLBACK;
+#[cfg(feature = "abi-v12")]
+pub const BG_CONIC_STOP_FLAG_OFFSET_UNRESOLVED: u32 =
+    crate::bg_conic::BG_CONIC_STOP_FLAG_OFFSET_UNRESOLVED;
 
 /// Input node row stride in u32 words (48 B).
 pub const NODE_STRIDE_U32: usize = 12;

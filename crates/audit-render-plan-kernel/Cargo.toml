@@ -54,6 +54,15 @@ abi-v10 = ["abi-v9"]
 # `filterMatrixFor`) and exposes it through
 # `air_render_filter_step_matrix_count` / `_ptr` / `_stride_floats`.
 abi-v11 = ["abi-v10"]
+# M488 COMP-1b: conic procedural-params table on top of the abi-v11 surface
+# (94 functions / 97 exports with abi-v12 on; lower-profile surfaces stay
+# unchanged): one 16-float header row per conic `backgroundLayers` layer
+# (from the staged UST1 `backgroundLayers` / `gradients` rows) carrying the
+# symbolic `from` angle, repeating flag and `at` center axis tokens, plus a
+# trailing 8-float stop region holding the CSS-fixed-up stop offsets and
+# raw colors, exposed through `air_render_bg_conic_count` / `_ptr` /
+# `_stride_floats`.
+abi-v12 = ["abi-v11"]
 
 [dependencies]
 audit-arena = { path = "../audit-arena" }

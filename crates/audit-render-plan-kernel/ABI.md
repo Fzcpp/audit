@@ -3971,3 +3971,165 @@ imports, 94 exports (91 functions), sha256
 with `--offline --locked --release --target wasm32-unknown-unknown --features
 abi-v11` from this tree. Size / sha are provenance only — no exact pin is
 asserted by tests (M429 policy).
+## ABI v12 — COMP-1b conic procedural-params table (Cargo feature `abi-v12`, M488)
+
+Compiled only under Cargo feature `abi-v12 = ["abi-v11"]` (default off). The
+v1 (43/46), abi-v2 (52/55), abi-v3 (55/58), abi-v4 (68/71), abi-v5 (73/76),
+abi-v6 (77/80), abi-v7 (80/83), abi-v8 (82/85), abi-v9 (85/88), abi-v10
+(88/91) and abi-v11 (91/94) artifacts stay unchanged in behavior; `abi-v12`
+adds 3 exports (94 functions / 97 exports). Every existing table stride /
+offset is untouched (item 72, instance 44, batch 8, bg-layer-info 12,
+filter-state 8, filter-step 4, filter-function 12, filter-matrix 20,
+filter-step-matrix 16, group 12, clip-refbox 16, image-item 12, bg-geometry
+24), and `air_render_abi_version` stays 3.
+
+For every conic `backgroundLayers` layer (a layer of kind 2 — gradient —
+whose referenced `gradients` row has UST1 kind 3 conic / 6 repeating-conic)
+the kernel computes the JS `conicProceduralParams` shape from the already
+staged `backgroundLayers` / `gradients` side tables
+(`src/air-assembly/background-geometry.mjs`), so the consumer no longer
+re-derives conic params from the resolver gradient record.
+
+### New exports (3)
+
+| Export | Signature | Contract |
+| --- | --- | --- |
+| `air_render_bg_conic_count` | `(handle: u32) -> u32` | Number of conic header rows (one per painted conic `backgroundLayers` layer). Walks the flat table by each header's `stopCount`. Invalid handles return 0. |
+| `air_render_bg_conic_ptr` | `(handle: u32) -> *const f32` | f32 pointer to the conic table payload (gate on `air_render_bg_conic_count`; valid until the next mutating call; null for invalid handles). |
+| `air_render_bg_conic_stride_floats` | `() -> u32` | Header row stride = 16 f32 words (64 B). |
+
+### Conic table layout
+
+The table is a flat f32 vector: each conic layer emits one 16-float header
+row followed by `stopCount` 8-float stop rows (so payload length is
+`sum(16 + stopCount * 8)` floats per conic layer; there is no separate
+byte-length export).
+
+#### Header row (stride 16 f32 words)
+
+| Word | Field | Meaning |
+| --- | --- | --- |
+| 0 | `nodeId` | Node id of the painted node (a pseudo shares the origin element id) |
+| 1 | `layerIndex` | 0-based CSS layer index within the `backgroundLayers` row |
+| 2 | `layerCount` | Number of layers in the `backgroundLayers` row |
+| 3 | `gradientKind` | UST1 gradients kind: 3 conic, 6 repeating-conic |
+| 4 | `flags` | `BG_CONIC_FLAG_*` bitfield (below) |
+| 5 | `fromAngleDeg` | Authored `from` angle in degrees (0 when omitted; see `FROM_ANGLE_NULL`) |
+| 6 | `angleDeg` | `fromAngleDeg` wrapped into `[0, 360)` (0 when omitted) |
+| 7..10 | `centerX` | X center token: `[unit, value, pxTerm, 0]` (UST1 `SIDE_V2_UNIT` code; unit 0 = `center` fallback) |
+| 11..14 | `centerY` | Y center token: `[unit, value, pxTerm, 0]` |
+| 15 | `stopCount` | Number of trailing 8-float stop rows for this layer |
+
+`BG_CONIC_FLAG_*` bits:
+
+| Bit | Name | Meaning |
+| --- | --- | --- |
+| 0 | `REPEATING` | `gradientKind == 6` (repeating-conic; the M974 single-sweep approximation applies at paint time) |
+| 1 | `FROM_ANGLE_NULL` | The authored `from` angle was omitted (JS `fromAngleDeg: null`); words 5/6 are 0 |
+| 2 | `CENTER_X_FALLBACK` | The X center token degraded to the `center` fallback (unit word 0) |
+| 3 | `CENTER_Y_FALLBACK` | The Y center token degraded to the `center` fallback (unit word 0) |
+
+#### Stop row (stride 8 f32 words)
+
+| Word | Field | Meaning |
+| --- | --- | --- |
+| 0 | `offset` | CSS-fixed-up stop offset fraction in `[0, 1]` (0 when unresolved) |
+| 1..4 | `color` | Clamped raw `r, g, b, a` channels |
+| 5 | `flags` | `BG_CONIC_STOP_FLAG_OFFSET_UNRESOLVED` (bit 0) when the stop is a length stop kept as `offset: null` |
+| 6..7 | reserved | 0 |
+
+### Math and fail-closed behavior
+
+- `fromAngleDeg` is the raw UST1 `gradients.angle` value when the unit is
+  deg (1); unit 0 (unset) sets `FROM_ANGLE_NULL` and stores 0. Any other
+  angle unit fails closed with `RowResolveError::Unsupported` (feature 7
+  `FEATURE_BACKGROUND_LAYERS`).
+- Center tokens come from the staged `gradients` row `center_x` /
+  `center_y` lengths: unit 0 (unset) degrades to the `center` fallback (unit
+  word 0 + `CENTER_X/Y_FALLBACK`), concrete units 1..=9 keep their symbolic
+  unit (`px` 1, `%` 2, `em` 3, `rem` 4, `vw` 5, `vh` 6, `linear` 8 with
+  `pxTerm`, `ch` 9); unknown units degrade to the `center` fallback,
+  mirroring JS `parseConicCenter`.
+- Stops mirror JS `conicStopOffset` + `fixupConicStops`: percent offsets
+  (unit 2) fold to `value / 100`; length-unit stops (1, 3..=6, 8, 9) stay
+  unresolved (`offset = 0`, `OFFSET_UNRESOLVED` flag set) and are excluded
+  from the fixup (`resolvable = offset === null && !length`); the auto
+  keyword unit (7) fails closed with `Unsupported` (feature 7); unknown
+  units fail closed as protocol `gradient-row-invalid`. First / last
+  resolvable stops default to 0 / 1, omitted resolvable runs spread evenly
+  between specified neighbors, and numeric offsets clamp non-decreasing
+  (length stops are skipped by the clamp pass).
+- Colors clamp to `[0, 1]` (the UST1 validator already enforces finite
+  `[0, 1]` channels).
+- A layer whose `gradientRef` is out of range fails closed with protocol
+  `background-layers-ref-out-of-range`; a non-conic gradient layer (linear /
+  radial) emits no conic row.
+- All arithmetic is f64; every stored word is rounded once to f32
+  (`out_f32`, `-0` canonicalized to `+0`). Relative rounding bound `<= 2^-24`
+  for non-zero entries; the JS parity test asserts header / stop values
+  within `1e-6` absolute. No `f64` output variant is emitted.
+- The table is cleared on a failed build (`session.fail` clears
+  `bg_conic`), mirroring every other output table.
+
+### Export surface / embedding under `abi-v12`
+
+`core_embed::EXPORT_FUNCTION_COUNT` = 94, `WASM_EXPORT_COUNT` = 97,
+`EXPORT_FUNCTION_NAMES` / `export_symbols()` include the 3 new names sorted;
+cfg splits are 43/46 (default), 52/55 (`abi-v2` only), 55/58 (`abi-v3`
+without `abi-v4`), 68/71 (`abi-v4` without `abi-v5`), 73/76 (`abi-v5`
+without `abi-v6`), 77/80 (`abi-v6` without `abi-v7`), 80/83 (`abi-v7`
+without `abi-v8`), 82/85 (`abi-v8` without `abi-v9`), 85/88 (`abi-v9`
+without `abi-v10`), 88/91 (`abi-v10` without `abi-v11`), 91/94 (`abi-v11`
+without `abi-v12`), 94/97 (`abi-v12`). `crates/audit-core` is NOT touched by
+M488: enabling `audit-render-plan-kernel/abi-v12` in a core profile and
+updating the pinned core export tables / dist rebuild is a follow-up (next
+wave links abi-v12 into core dist-v5 and consumes the table in assembly).
+
+### Build / test (M488)
+
+```bash
+cargo test --offline --locked --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v12 --manifest-path crates/audit-render-plan-kernel/Cargo.toml --test abi_v12
+cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v12 \
+  --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+mkdir -p out/abi-v12 && cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_render_plan_kernel.wasm out/abi-v12/
+node --test test/air-render-plan-kernel/abi-v12-bg-conic.test.mjs
+```
+
+M488 coverage: Rust `tests/abi_v12.rs` (10 tests): export surface / stride /
+offset probes (94/97, header stride 16, stop stride 8, existing strides
+untouched, invalid handles); conic header + stop row parity (from angle,
+center tokens, percent stops, colors); omitted from angle + repeating kind 6
+flags + negative angle wrap + em/rem center units; JS `fixupConicStops`
+parity (concrete / length / omitted / clamp); non-conic layers emit no rows
+and multi-layer indexes are preserved; empty table without conic layers and
+cleared on a failed build; fail-closed on unsupported angle unit / auto stop
+unit (feature 7) and non-conic layer (no row); linear (calc) center unit
+carries `pxTerm`; module constant consistency. JS
+`test/air-render-plan-kernel/abi-v12-bg-conic.test.mjs` (8 tests): committed
+feature-off dist structure (46 exports / 43 functions / 0 imports, no abi-v12
+exports — never skips); abi-v12 surface (94/97, 0 imports, stride 16, abi
+version 3); header + stop parity; omitted angle / repeating flags / negative
+wrap; stop fixup parity; only conic layers emit rows + empty/failed-build
+clearing; fail-closed feature 7 rejections; multi-layer indexes + linear
+center `pxTerm`. Pre-existing base failures (unchanged by M488, present under
+any higher feature): `tests/abi_v2.rs
+js_encoded_ust1_fixture_decodes_and_resolves` (`ust1-non-canonical-field-mask`)
+and the lower-profile export-count arms in `tests/abi_v5.rs` / `abi_v6.rs` /
+`abi_v7.rs` / `abi_v8.rs`.
+
+### Provenance (M488, 2026-12-31)
+
+Committed feature-off `dist/audit_render_plan_kernel.wasm` is NOT rebuilt by
+M488 (all new code is `cfg(feature = "abi-v12")`): stays **165,908 B**, sha256
+`8d1b4e4f0caeb751f4e91f195dccd8268a2a5f006184048038e87bb4c236b597`, 0
+imports, 46 exports. A feature-off release rebuild from this tree for sanity
+check measured 165,908 B / 46 exports / 0 imports (sha256
+`e46c73e9c87b024bf35986bf134f2ccd732a5bc190f4a3014e2242fb1b749983`, differing
+only by the embedded worktree path). The `abi-v12` feature-on artifact built
+for the JS suite (not committed, no new wasm dist added): **431,169 B**, 0
+imports, 97 exports (94 functions), sha256
+`dba4bbb0f151ee41f08c7053ddd530b4acc229828325b3d38171f75caf57689e`, built
+with `--offline --locked --release --target wasm32-unknown-unknown --features
+abi-v12` from this tree. Size / sha are provenance only — no exact pin is
+asserted by tests (M429 policy).

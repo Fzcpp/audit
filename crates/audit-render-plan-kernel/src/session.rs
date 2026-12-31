@@ -153,6 +153,11 @@ pub struct RenderSession {
     /// successful build (feature `abi-v10`).
     #[cfg(feature = "abi-v10")]
     pub bg_geometry: Vec<f32>,
+    /// Conic procedural-params table (feature `abi-v12`): 16-float header
+    /// rows (`bg_conic::BG_CONIC_STRIDE_FLOATS`) each followed by its
+    /// 8-float stop rows of the last successful build.
+    #[cfg(feature = "abi-v12")]
+    pub bg_conic: Vec<f32>,
     /// Per-item instance-range table rows (u32 stride
     /// `s2i::ITEM_INSTANCE_RANGE_STRIDE_U32` = 2: `[instanceStart,
     /// instanceCount]`) of the last successful build (feature `abi-v7`).
@@ -248,6 +253,8 @@ impl RenderSession {
             bg_layer_info: Vec::new(),
             #[cfg(feature = "abi-v10")]
             bg_geometry: Vec::new(),
+            #[cfg(feature = "abi-v12")]
+            bg_conic: Vec::new(),
             #[cfg(feature = "abi-v7")]
             item_instance_ranges: Vec::new(),
             #[cfg(feature = "abi-v8")]
@@ -524,6 +531,10 @@ impl RenderSession {
         {
             self.bg_geometry.clear();
         }
+        #[cfg(feature = "abi-v12")]
+        {
+            self.bg_conic.clear();
+        }
         #[cfg(feature = "abi-v7")]
         {
             self.item_instance_ranges.clear();
@@ -676,6 +687,8 @@ impl RenderSession {
         let bg_layer_info = output.bg_layer_info;
         #[cfg(feature = "abi-v10")]
         let bg_geometry = output.bg_geometry;
+        #[cfg(feature = "abi-v12")]
+        let bg_conic = output.bg_conic;
         let items = output.items;
 
         let mut item_table: Vec<f32> = Vec::with_capacity(items.len() * ITEM_STRIDE_FLOATS);
@@ -776,6 +789,10 @@ impl RenderSession {
         #[cfg(feature = "abi-v10")]
         {
             self.bg_geometry = bg_geometry;
+        }
+        #[cfg(feature = "abi-v12")]
+        {
+            self.bg_conic = bg_conic;
         }
         self.plan_version = self.plan_version.wrapping_add(1);
         self.last_status = STATUS_OK;
