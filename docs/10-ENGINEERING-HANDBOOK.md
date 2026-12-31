@@ -1,56 +1,69 @@
 # 10 · 工程手册：仓库拓扑、命令、Chrome 锁/槽、腾讯云执行机与数据格式契约
 
-## 0. 当前工程操作 SOP（2026-12-29 ADR-027 后唯一现行版）
+## 0. 当前工程操作 SOP（ADR-033 对齐后的现行版）
 
-> 下方早期条目中含 `tower-base-20261224`、`audit/...` 外层前缀、`audit-inner` 内嵌 `.git`、Chief 子树导出镜像脚本等字样均属**历史时点记录**。现行规则以本节、`AGENTS.md` 与 ADR-027 为准。所有下列参数名均已实读源码核对。
+> 现行规则以本节、`AGENTS.md`（§1A/§1B/§2/§7）与 `docs/DECISIONS.md` **ADR-033**（细化 **ADR-032**，保留 **ADR-027** 的「`Fzcpp/audit` 远端唯一源码真源 + 外层标准 submodule gitlink 发布节点 bump + 退役子树镜像导出脚本」核心拓扑）为准。**下方 §0.0 之后仍保留的早期条目与快照注记**（含 `tower-base-20261224`、`:audit` 子树树哈希、`audit/...` 外层路径前缀、`audit-inner` 内嵌 `.git`、Chief 子树导出镜像脚本、`D:/Projects2027/lowpoly-game/audit` 内层仓 SOP 等字样）均属**历史时点记录或仅用于可选 GitHub PR 路径**，不再作为日常 Tower 操作指令；现行日常操作一律使用仓根即 audit 内容的 `audit-tower-base` 与 `.tower/worktrees/wt-N/`。
 
-### 0.0 激进终态策略与 2026-12-30 当前坐标（ADR-032，as-of `6ac5cc67909a46a1fcbf5b76b94f5fcea29971d7`，M263 同步）
+### 0.0 激进终态策略、100% 零历史包袱政策与现行 ABI 5 工程坐标（ADR-032 经 ADR-033 细化，2026-12-31 起现行）
 
-> **最新坐标（`6ac5cc6` 树实测，M263 同步）**：`src/` **25 目录 / 187 个 `.mjs`**、`tools/` **34 目录 / 232 文件**、`test/` **69 个测试子目录 + `smoke.test.mjs`**（1,293 个 `.test.mjs` / 1,339 个 `.mjs`）、`crates/` **11 个 crate**、`reports/` **23 目录**、`prototypes/` 4 目录。统一核心 v1 `crates/audit-core/dist/audit_core.wasm` **1,722,438 B / 112 exports / 0 imports / ABI 1 / caps `0x7e`**（sha256 `133a6637…`）+ `.br` **466,548 B**（`28870d22…`）；ABI v2 `crates/audit-core/dist-v2/audit_core.wasm` **2,293,158 B / 159 exports / 0 imports / ABI 2 / caps `0xffe`**（`9ca21802…`）+ `.br` **575,349 B**（`df3fb8fc…`）；**ABI v3 `dist-v3/audit_core.wasm` 2,315,944 B / 175 exports（172 函数 + 3 linker）/ 0 imports / ABI 3 / caps `0x1ffe`（`CAP_ARENA_HANDOFF 0x1000`）/ 7 `air_arena_*`**（`c0c563eb…`）+ `.br` **581,686 B**（`0e6578f9…`）；三 profile 为 M257 重编、`abi-v2`/`abi-v3` feature 默认 off，**Web/wx/tools 运行默认已切 `dist-v3`（M256）**。独立 dist：布局 **1,015,696 B / 37**（M247）、样式 **687,690 B / 18**（M252）、渲染计划 **134,954 B / 46**（M258）、字体 197,284 B / 18、`audit-ust1` 216,960 B / 14、hit 62,473 B / 14、svg 272,233 B / 12、anim **468,851 B / 15**（M244），均 0 imports。`e415afee4..6ac5cc6` 合入 17 merge + 20 非 merge（M240–M258）；在途 M259/M260/M261（completed 待评审）、M262（active）；详见 `docs/09` §0.1l。下方为上一轮 `e415afee4` 与更早 `e6e223f7` / `820de50b` 快照保留。
->
-> **上一轮坐标（`e415afee4` 树实测，M246；已被上方 supersede，原文保留）**：`src/` **25 目录 / 182 个 `.mjs`**、`tools/` **34 目录 / 232 文件**、`test/` **69 个测试子目录 + `smoke.test.mjs`**（1,270 个 `.test.mjs` / 1,316 个 `.mjs`）、`crates/` **11 个 crate**、`reports/` **23 目录**、`prototypes/` 4 目录。统一核心 v1 `crates/audit-core/dist/audit_core.wasm` **1,655,589 B / 112 exports / 0 imports / ABI 1 / caps `0x7e`**（sha256 `580754ae…`）+ `.br` **449,732 B**（`32deb9e8…`）；ABI v2 `crates/audit-core/dist-v2/audit_core.wasm` **2,197,205 B / 159 exports / 0 imports / ABI 2 / caps `0xffe`**（`2f8df939…`）+ `.br` **558,910 B**（`3ade25dd…`），`abi-v2` feature 默认 off、v1 不变（M239 重编）；Web/wx 运行默认已切 `dist-v2`（M232/M233）。`e6e223f7..e415afee4` 合入 21 merge + 29 非 merge（M212–M241）；在途 M240/M242/M243/M244/M245；详见 `docs/09` §0.1k。下方两条为上一轮 `e6e223f7` / `820de50b` 快照保留。
->
-> 政策单一事实源为 [`12-WORKFLOW-PR-FLOW.md`](12-WORKFLOW-PR-FLOW.md) §10 与 `DECISIONS.md` ADR-032；本节只做工程操作层面的落地口径同步。
+> 政策单一事实源为 [`12-WORKFLOW-PR-FLOW.md`](12-WORKFLOW-PR-FLOW.md) §10（含 ADR-033 对齐）与 `docs/DECISIONS.md` **ADR-033**、**ADR-032**、**ADR-030**；本节只做工程操作层面的落地口径同步。
 
-- **政策（2026-12-30 用户指令）**：架构优先；终态迁移期**允许回归**；逐任务定向测试与全量 `npm test` **延后到稳定化阶段**；**wall-clock/性能/计时阈值类测试失败（timer ceilings、microbenchmark 等）不修、不重跑、不阻塞**，性能优化与计时门禁整体延后；评审只阻塞**架构偏离 / 数据完整性 / 内存安全 / ABI 契约**四类；波次制每波最多 **32 个并行 worker**、每波收尾由 Tower/Chief 统一 **commit+push**；默认 worker 模型 **UnseeFast DeepSeek V4.1 Flash 1214**、视觉任务 **Unsee K3.2 Flash**。硬门数值与诚实口径红线不放宽，稳定化阶段恢复全部质量门。
-- **工程坐标（本树实测，as-of `6ac5cc6`）**：`src/` **25 目录 / 187 个 `.mjs`**（0 个 `node:` 导入）、`tools/` **34 目录 / 232 文件**、`test/` **69 个测试子目录 + `smoke.test.mjs`**（1,293 个 `.test.mjs` / 1,339 个 `.mjs`）、`crates/` **11 个 crate**（`audit-core`、`audit-layout-kernel`、`audit-style-kernel`、`audit-render-plan-kernel`、`audit-font-shaper`、`audit-font-metrics`、`audit-ust1`、`audit-arena`、`audit-hit-kernel`、`audit-svg-kernel`、`audit-anim-kernel`）、`reports/` **23 目录**、`prototypes/` 4 目录。统一核心 v1 1,722,438 B / 112 exports / ABI 1 / `0x7e`（`133a6637…`）＋ `.br` 466,548 B（`28870d22…`）；v2 `dist-v2` 2,293,158 B / 159 exports / ABI 2 / `0xffe`（`9ca21802…`）＋ `.br` 575,349 B（`df3fb8fc…`）；**v3 `dist-v3` 2,315,944 B / 175 exports / ABI 3 / `0x1ffe`（`c0c563eb…`）＋ `.br` 581,686 B（`0e6578f9…`）**；`.br` 往返逐字节一致，manifest `audit-wasm-core-pack/1`。其余 dist（布局 1,015,696 B / 37、样式 687,690 B / 18、渲染 134,954 B / 46、anim 468,851 B / 15 等）见 `docs/09` §0.1l / `docs/13` §0.1c。
-- **上一轮工程坐标（as-of `e415afee4`，历史保留）**：`src/` **25 目录 / 182 个 `.mjs`**、`tools/` **34 目录 / 232 文件**、`test/` **69 个测试子目录 + `smoke.test.mjs`**（1,270 个 `.test.mjs` / 1,316 个 `.mjs`）、`crates/` **11 个 crate**（`audit-core`、`audit-layout-kernel`、`audit-style-kernel`、`audit-render-plan-kernel`、`audit-font-shaper`、`audit-font-metrics`、`audit-ust1`、`audit-arena`、`audit-hit-kernel`、`audit-svg-kernel`、`audit-anim-kernel`）、`reports/` **23 目录**、`prototypes/` 4 目录。统一核心 v1 `crates/audit-core/dist/audit_core.wasm` **1,655,589 B / 112 exports / 0 imports / ABI 1 / caps `0x7e`**（sha256 `580754ae50…3715`）＋ `audit_core.wasm.br` **449,732 B**（sha256 `32deb9e8a4…a67d`）；ABI v2 `dist-v2/audit_core.wasm` **2,197,205 B / 159 exports / 0 imports / ABI 2 / caps `0xffe`**（`2f8df939a3…fe20`）＋ `.br` **558,910 B**（`3ade25dd81…6ab1`）；`.br` 往返逐字节一致，manifest `audit-wasm-core-pack/1`。其余 dist 见 `docs/09` §0.1k / `docs/13` §0.1b。
-- **迁移期操作建议**：改 Rust 仍须同一提交重编并提交 `dist/*.wasm`（§2C 四件套的「源码 + dist 同提交」不变；`cargo test` 可延后）；CI 的 `scope-guard`/`directed-tests`/`kernel-gate` 在迁移期按 Tower 波次政策执行，`kernel-gate` 的 112 导出/0 imports/ABI 检查仍属 **ABI 契约阻塞项**，不得绕过；延后测试与已知回归登记到 `docs/09` §0.1i。
-- **上一轮已合入（as-of `820de50b`，历史保留）**：UST1 Rust/JS codec + 跨语言 parity（M134/M135/M168）、StyleRecord rev1 全链（M136/M141/M142/M151/M157/M167/M174/M178）、FAF1 v2 默认链（M139/M140/M158/M159/M160/M166/M171）、audit-arena 单例与 layout/style/render 输入 staging（M138/M146/M169/M170/M175/M176/M177/M179）、BoxExtras Wave A（M172）与 M150/M152/M153/M155/M161/M162/M163 移除/收尾；**M180–M184 在途**，详见 `docs/09` §0.1g。本波（`e6e223f7..e415afee4`）已合入 M212–M241，见 `docs/09` §0.1k；本波（`e415afee4..6ac5cc6`）已合入 M240–M258，见 `docs/09` §0.1l。
+- **现行政策（2026-12-31 ADR-033 用户指令，细化 ADR-032）**：
+  - **目标 = 100% 最终形态、零历史包袱（非 99%）**：覆盖生产代码（`src/`/`crates/`）、测试（`test/`）、构建链（`tools/` 与构建/打包/重编脚本）、产物目录命名与文档；终态只允许一套权威实现、一套权威契约、一套权威产物路径。架构方向继续遵循 ADR-030（重 Rust 轻 JS）与 ADR-028（双端同核心）。
+  - **过渡包袱立即专项清理（细化 ADR-032 延期删债条款）**：过渡代码与判死刑的双轨/回退、假兼容别名（`*_V2 = *_V5` 等）、`*_MODE_JS` 常量与 JS 回退开关、**ABI 1–4 profiles**、已退役多 rev 解码分支、已退役 standalone dist wasm、历史 profile 目录（删旧 `dist-v1..v4` 后将 `dist-v5` 原子归一到唯一权威 `crates/audit-core/dist` 并同提交更新全部引用）、已删契约的过时测试、测试专用死 oracle 与被取代的文档快照块，**立即在专项清理波次物理删除或重写为最终形态**，不留作长期 backlog 挂账到稳定化阶段。
+  - **迁移期允许回归与验收后置**：仍保留的终态契约测试因默认切换/删旧转红允许如实登记，不隐瞒；已删契约的测试直接删除。**浏览器冒烟测试、像素/盒对齐（pixel/box）、性能优化与 wall-clock/performance 计时硬门（timer ceilings、microbenchmark 等），以及 M1/M2/M3/L3/L4 硬门验收，全部在架构达到 100% 最终形态之后运行**；当前这些硬门不用于阻塞迁移，但在架构收敛后会完整执行。诚实口径红线（未测填 `null` 不填 `0`、`windowValid=false` 不升格、绝不伪造通过）与 **M1/M2/M3/L3/L4 当前未通过/未验（NOT-passed）状态保持不变**；硬门数值（`00` §3/§4）与 PolyForm Noncommercial 1.0.0、`c8b2f04` 只读纪律不放宽。
+  - **迁移期保留底线与评审四类阻塞面**：build 成功 + **架构偏离 / 数据完整性 / 内存安全 / ABI 契约**正确；文档/白名单任务仍跑 `node --test test/smoke.test.mjs`（6/6）与 `git diff --check`。评审只阻塞上述四类问题，风格、覆盖面、测试缺失、计时红测与文档措辞只作 P2 附注。
+  - **波次制与日常集成拓扑（ADR-033 第 5 项）**：每波最多 **32 个并行 worker**（取代旧 6–8 目标）。日常链路：worker 在 `.tower/worktrees/wt-N/` 按 scope 提交（**worker 绝不执行 `git push`、不开 PR**）→ 独立 Tower reviewer 评审（`tower.review`）→ `tower.merge` 合入本地 **`audit-tower-base`** → **Chief** 用临时 token `http.extraheader` 与 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` 执行 `git push https://github.com/Fzcpp/audit.git audit-tower-base:main`（**绝不推本地 `main`**——本地 `main` 属外层 `lowpoly-game` 历史；**绝不推默认 `origin`**——`origin` 可能指向 `Fzcpp/lowpoly-game`）。GitHub PR 流（`scope-guard`/`directed-tests`/`kernel-gate`、标签门、squash/merge、串行队列）是**可选评审/发布路径**（外部协作、用户点名或里程碑发布 backport PR 时启用），Tower 直推不会运行这些 PR 检查，严禁谎称已跑；里程碑发布仍按 `docs/12` §5 release-branch（`release/vX.Y` `cherry-pick -x`、annotated tag `vX.Y.Z`、upstream first）执行。
+  - **全员统一模型（ADR-033 第 4 项，取代 ADR-032 第 7 条）**：所有 worker 与 reviewer（编码、清理、文档、视觉及独立评审）统一使用 **`Unsee/kimi-k3.2-flash`**（模型标识 `kimi-k3.2-flash`，渠道 `Unsee`）。理由简述：用户 2026-12-31 拍板（「用unsee的kimi没问题，加油」【用户裁决】）；会话运行观测中旧 UnseeFast DeepSeek 通道反复出现工具结果映射失败（tool-result mapping failures）、幻觉空 `/workspace` 与纯文本结束回合（工具结果映射不稳定），而 Unsee K3.2 Flash 能稳定发出原生工具调用（native tool calls stable）（通道表现为会话观测记录，非本仓代码单测事实）。原「UnseeFast 默认 + K3.2 仅视觉」分工仅作被取代的历史说明，不再执行。
+- **现行 ABI 5 统一核心门禁基准（ABI 契约阻塞项）**：
+  - **唯一 ABI profile = ABI 5**：`CORE_ABI_VERSION = 5`（`src/air-kernel-core/core-loader.mjs`），ABI 1–4 profile 已退役；重新引入 ABI 1–4 loader 分支、profile 参数或旧 caps 阈值属架构/ABI 偏离。
+  - **产物路径读 live loader**：当前 `core-loader.mjs` `CORE_WASM_RELATIVE_PATH = 'crates/audit-core/dist-v5/audit_core.wasm'`；按 ADR-033 完成目录归一后，`crates/audit-core/dist/audit_core.wasm` 将成为唯一权威路径，一律以 `core-loader.mjs` 实时指向为准。
+  - **caps = `0x7ffffffe`**（bits 1..30，`CORE_CAPABILITY_BITS_V5.KNOWN_MASK = 0x7ffffffe`；bit 0 为 0、未知位拒绝），`air_core_abi_version()=5`、`air_core_capabilities()` 与契约一致、`0 imports`、单 `memory`、`.wasm.br` 孪生逐字节往返一致。
+  - **导出数量读 live pin（绝不写死 112 或 291）**：函数导出表与数量实时读取 `src/air-kernel-core/core-loader.mjs`（`CORE_FUNCTION_EXPORTS_V5` / `CORE_REQUIRED_EXPORTS_V5` / `CORE_FUNCTION_EXPORT_COUNT`），门禁 pin 读取 `tools/air-core-gate/core-gate.mjs`（`EXPECTED_EXPORTS` / `EXPECTED_EXPORT_COUNT`），并用 `node tools/air-core-gate/check-core.mjs <core.wasm> --abi 5 --probe-abi` 实测验证；Mission A 等后续链接波次会继续增加导出，必须随权威 core 重编在同一提交原子同步 loader 与门禁 pin。
+  - **历史坐标与旧 CI 阈值声明**：本节下方曾列的 `112 exports / 0x7e`、v2 `dist-v2`、v3 `dist-v3`、v4 `dist-v4` 及任何固定 `242`/`291` 数字均为历史时点 provenance 或将被取代的旧 pin，**不得作为现行 ABI 契约门禁阈值**。此外，本任务实读 `.github/workflows/pr-gate.yml` 发现其 `kernel-gate` 步骤注释与脚本行仍指向旧 `crates/audit-core/dist/audit_core.wasm` 与历史 112/`0x7e` 注释（scope 外文件，本任务不改）；启用可选 PR 路径或跑 `kernel-gate` 前，须由对应 CI owner 确认其已对齐 live `core-loader.mjs`/ABI 5 gate pin，绝不拿旧脚本内历史注释充当现行 ABI 阈值。
+- **历史工程坐标快照（仅 provenance 留档，不作现行门禁依据）**：
+  - 以下三条保留 M263/M246/M180 时点台账摘要供追溯，均已被后续 wave 超越：其中 `dist-v1`（旧 `dist`）、`dist-v2`、`dist-v3` 与 ABI 1–4 profile 均属于 ADR-033 专项清理对象（详见 `docs/09` 现行状态与 `DECISIONS.md` ADR-033）。
+  - 历史 M263 快照（as-of `6ac5cc67909a46a1fcbf5b76b94f5fcea29971d7`，2026-12-30）：当时 `src/` 25 目录 / 187 `.mjs`、`crates/` 11 crate；统一核心当时并存 v1 `dist/audit_core.wasm` `1,722,438 B / 112 exports / ABI 1 / caps 0x7e` 与 v2 `dist-v2`（159 exports / `0xffe`）、v3 `dist-v3`（175 exports / `0x1ffe`），Web/wx/tools 当时默认 `dist-v3`。**其中 `112 exports` 与 `0x7e` 均为已退役 ABI 1 的历史 provenance，绝非现行阈值**；现行 ABI 5 为 `caps 0x7ffffffe` 与 live `core-loader.mjs`/gate pin 导出面。合入 M240–M258，详见 `docs/09` §0.1l。
+  - 历史 M246 快照（as-of `e415afee4`，2026-12-30）：当时 v1 `1,655,589 B / 112 exports / ABI 1 / caps 0x7e`（同样为已退役 ABI 1 的历史 provenance）、v2 `dist-v2` `2,197,205 B`，Web/wx 默认 `dist-v2`，合入 M212–M241，详见 `docs/09` §0.1k。
+  - 历史 `820de50b` 已合入记录（2026-12-30 时点）：UST1 Rust/JS codec + 跨语言 parity（M134/M135/M168）、StyleRecord rev1 全链（M136/M141/M142/M151/M157/M167/M174/M178）、FAF1 v2 默认链（M139/M140/M158/M159/M160/M166/M171）、audit-arena 单例与 layout/style/render 输入 staging（M138/M146/M169/M170/M175/M176/M177/M179）等在历史批次合入，详见 `docs/09` §0.1g/§0.1k/§0.1l；当前进展一律以 `git log` 与 `docs/09` 实时实测为准。
 
 ### 0.1 仓库与目录纪律
 
-- **开发根目录（2026-12-29 用户拍板）**：`D:/Projects2027/lowpoly-game/audit`（`Fzcpp/audit` 在本机的**唯一工作区**，外层 `lowpoly-game` 的标准 submodule，`origin` 指向 `https://github.com/Fzcpp/audit.git`；仓根即 `package.json`/`src/`/`test/` 所在目录）。日常开发在这里从 `origin/main` 切短命分支编辑、commit，并 `git push origin <分支>` 到 `Fzcpp/audit` 开 PR。
-- **路径与指针纪律**：**禁止**在 `D:\Projects2027` 顶层创建 `audit`、`audit-inner` 或任何 `audit-*` 目录（这些路径均已删除退役）；如需临时 worktree，放在 `lowpoly-game` 的 `verify-output/` 或 `.tower/worktrees/` 下并在任务完成后 `git worktree remove`。日常在子模块内切分支后，外层 `lowpoly-game` 会显示 `M audit`（本地子模块指针移动），非发布节点不得在外层提交夹带它；发布节点在 `lowpoly-game/audit` checkout 到已推送远端提交后，外层 `git add audit` bump gitlink 走外层 PR。`typora/` 及各 `typora-wt-*` 只读目录、`games/*` 源码严禁越界改动。
-- **分支与提交**：从最新 `origin/main` 切 `feat/<slug>`/`fix/<slug>`/`docs/<slug>`/`chore/<slug>`；提交用显式 `git add <path1> <path2>`（禁 `git add -A`/`git commit -a` 于混合工作树，禁提交 `target/`、`out/`、`node_modules/`、字体二进制 `.ttf/.otf/.ttc`）；Conventional Commits；合并走 PR 到 `main`（禁直推受保护 `main`）。
-- **防登录弹窗**：所有访问 GitHub 的 git 子进程必须设 `GIT_TERMINAL_PROMPT=0` 并临时注入认证 extraheader（不改 global git config，不把 token 拼进 URL），REST 用 `Authorization: Bearer` + `User-Agent`；严禁打印 token。
+- **工作区与仓根（ADR-033 当前拓扑）**：worker 的日常开发位置是自己的 Tower worktree **`D:/Projects2027/lowpoly-game/.tower/worktrees/wt-N/`**（由 Tower 分配），其**仓根就是 `Fzcpp/audit` 内容树**（`package.json`、`src/`、`crates/`、`tools/`、`test/`、`docs/`、`AGENTS.md` 直接在根下，**无 `audit/` 外层目录前缀**）。Chief 日常集成使用的本地主检出（当前 `D:/Projects2027/lowpoly-game`）检出本地分支 **`audit-tower-base`**，仓根同样是 audit 内容。**`D:/Projects2027/lowpoly-game/audit`（外层 `lowpoly-game` 标准 submodule 目录）不是当前唯一工作区，也不是当前 Tower 日常开发位置**（本任务实查该路径当前甚至不存在）；外层 `audit` submodule 挂载点只在发布/验收节点由 Chief 用于 gitlink 对齐。
+- **`origin` 与本地 `main` 的真实指向（勿想当然）**：本 checkout 的 `origin` 实测为 `https://github.com/Fzcpp/lowpoly-game.git`（外层仓），并非 `Fzcpp/audit`；本地分支 `main`（`refs/heads/main`）承载外层 `lowpoly-game` 历史（含 `audit` gitlink，与 `audit-tower-base` 无共同祖先）。因此：**worker 绝不执行 `git push`（任何目标都不推）、不裸跑依赖默认 `origin` 的 push/fetch**；只有 **Chief** 在推送时用临时 token `http.extraheader` + `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` 显式执行 `git push https://github.com/Fzcpp/audit.git audit-tower-base:main`。
+- **路径与指针纪律**：**禁止**在 `D:\Projects2027` 顶层创建 `audit`、`audit-inner` 或任何 `audit-*` 同级目录；Tower worktree 统一放在外层 `lowpoly-game/.tower/worktrees/wt-N`（由 Tower 创建与 `tower.teardown`/`git worktree remove` 清理）。外层 `lowpoly-game` 标准 submodule `audit` 的 gitlink（`160000`）**只在用户点名或发布节点由 Chief bump**（先确认目标 commit 已由 Chief 推到远端 `Fzcpp/audit`，再由 Chief 在外层发布分支 bump gitlink 走外层 `Build check`/`audit-visual-gate` PR 与 `Deploy game hub`）；非发布节点严禁在外层提交夹带 gitlink 变更。外层 `typora/` 及各 `typora-wt-*`（含只读基线 `D:/Projects2027/lowpoly-game/typora-wt-audit`，`c8b2f04`）只读目录、外层 `games/*` 源码严禁越界改动。
+- **分支与提交**：日常 Tower 分支由 Tower 从 `audit-tower-base`（或 Tower 分配基点）切出（形如 `feat/<mission>-<slug>`）；提交用显式 `git add <path1> <path2>`（禁 `git add -A`/`git add .`/`git commit -a`，禁提交 `target/`、`out/`、`node_modules/`、字体二进制 `.ttf/.otf/.ttc`）；Conventional Commits（带 mission 编号）。日常合入走独立 Tower 评审（`tower.review`）+ `tower.merge` 入本地 `audit-tower-base`，随后由 Chief 直推 `audit-tower-base:main` 到 `Fzcpp/audit`（worker 不直推任何 `main`、不 push）；GitHub PR 合入 `main` 为可选路径（§0.2/§9.1），里程碑发布 backport PR 按 `docs/12` §5。
+- **防登录弹窗**：所有访问 GitHub 的 git 子进程必须设 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` 并临时注入认证 extraheader（不改 global git config，不把 token 拼进 URL 或持久 remote URL，不把 token 打印进报告），REST 用 `Authorization: Bearer` + `User-Agent`；严禁打印 token。
 
-### 0.2 PR 前必跑本地预检（与 CI 同口径）
+### 0.2 提交前本地预检（日常 Tower 口径 + 可选 GitHub PR 预检）
 
-CI 定义见 `.github/workflows/pr-gate.yml`：串行三 job —— `scope-guard` → `directed-tests`（**Node 20** Ubuntu，`--test-concurrency=1`）→ `kernel-gate`（Rust `cargo test --locked` + `wasm32-unknown-unknown` release 构建 + 新构建和 `dist` wasm 导出冒烟）。
+**日常 Tower 路径（现行默认）**：worker 交卷前按任务类型执行：① 文档/白名单任务在 worktree 根下跑 `node --test test/smoke.test.mjs`（6 pass / 0 fail）与 `git diff --check`，确认 LF 行尾（0 CR）与 `git status --short` 仅 Scope 文件；② 代码任务保证 build 成功与架构/数据完整性/内存安全/ABI 契约正确（§0.0 ABI 5 门禁基准），逐任务定向测试与全量 `npm test` 按 ADR-033 在迁移期不强制每单跑（计时/性能测试不修不重跑不阻塞）。日常合入不要求运行 GitHub PR 的 `scope-guard`/`directed-tests`/`kernel-gate`，也**严禁在交卷或台账里声称这些检查已在 Tower 直推上通过**。
+
+**可选 GitHub PR 路径预检（启用 PR 流时与 CI 同口径）**：
+
+CI 定义见 `.github/workflows/pr-gate.yml`（`pull_request` 到 `main`/`release/**` 触发）：三个 job `scope-guard`、`directed-tests`（`--test-concurrency=1`）、`kernel-gate`（`kernel-gate` `needs` 前置 job，含 Rust `cargo test --locked` + `wasm32-unknown-unknown` release 构建 + 核心 wasm 导出面/ABI 门）。
 
 1. **生成 PR 文件清单与正文 `## Scope`**：
-   - 先 commit 后取三点 diff：`git diff --name-only origin/main...HEAD > <临时文件>`。
-   - 正文必须有 `## Scope` 小节，每行用反引号写 glob：目录改动声明 `` `src/<dir>/**` ``、`` `test/<dir>/**` ``、`` `crates/<crate>/src/**` ``、`` `crates/<crate>/dist/**` ``，根文件写 `` `AGENTS.md` ``、`` `docs/DECISIONS.md` `` 等精确路径（`tools/pr-gate/scope-check.mjs` 实读源码核对：裸 token 无 `/` 不解析，根文件须用反引号包裹）。**禁把 `out/` 等产物放进 PR**（`scope-check` 的 `POLLUTION_PATTERNS` 无条件拦截 `**/out/**`、`**/target/**` 等，内部 `.gitignore` 已忽略 `out/`）。
+   - 先 commit 后取三点 diff（PR 分支对目标分支的远端/本地 ref，注意默认 `origin` 可能指外层仓，须用指向 `Fzcpp/audit` 的 remote 或 URL ref）：`git diff --name-only <目标分支>...HEAD > <临时文件>`。
+   - 正文必须有 `## Scope` 小节，每行用反引号写 glob：目录改动声明 `` `src/<dir>/**` ``、`` `test/<dir>/**` ``、`` `crates/<crate>/src/**` ``、`` `crates/<crate>/dist/**` ``，根文件写 `` `AGENTS.md` ``、`` `docs/DECISIONS.md` `` 等精确路径（`tools/pr-gate/scope-check.mjs` 实读源码核对：裸 token 无 `/` 不解析，根文件须用反引号包裹）。**禁把 `out/` 等产物放进 PR**（`scope-check` 的 `POLLUTION_PATTERNS` 无条件拦截 `**/out/**`、`**/target/**` 等，`.gitignore` 已忽略 `out/`）。
 2. **跑 scope-check**：`node tools/pr-gate/scope-check.mjs --files-file <files.txt> --body-file <pr-body.md>` → 必须真实退出码 `0`。
 3. **跑 directed-tests（CI 同脚本）**：`node tools/pr-gate/directed-tests.mjs --files-file <files.txt>`。
    - Linux（含 CI）单进程参数 `--test-concurrency=1` 直接跑所有映射文件。
    - **Windows 本地注意 32K `CreateProcess` 命令行上限**：大 PR 映射出约 947 个测试文件（命令行约 6.6 万字符）在 Windows 直接 `spawn` 会超 32,767 字符限制而 `ENAMETOOLONG`（Linux `ARG_MAX` 无此问题）。本地预检可 `import { resolveDirectedTests } from './tools/pr-gate/directed-tests.mjs'`（Windows ESM 动态 import 本地文件路径须写 `pathToFileURL(...).href`，不能直接 `'D:/...'`）取得**同一个 `testFiles` 数组**，切成 ≤190 个文件的小批、批间严格串行 `spawnSync(process.execPath, ['--test', '--test-concurrency=1', ...batch])` 执行，记录真实 `status`（禁 `|| true`）与 TAP 汇总行，全部批次 `status===0` 且 `fail===0` 才算本地通过。
    - **Node 20 兼容静态自查**：CI 是 Node 20，本机 Node 是 v24。推前 grep 改动 `.mjs` 是否用了 Node 21+/22+ 才有的 API：`Object.groupBy`、`Map.groupBy`、`Promise.withResolvers` 及 `Set.prototype` 的 `intersection/union/difference/symmetricDifference/isSubsetOf/isSupersetOf/isDisjointFrom`（命中即改回 ES2022 写法）；并避免「只等一个被 `unref()` 的 timer 且其余全为微任务」导致事件循环提前退出漏测（timer 须保持 ref'd 或显式持有句柄，`finally` 清理）。
-4. **跑文档与门禁专项测试**（改文档/工作流时）：`node --test test/smoke.test.mjs test/pr-gate/workflow-paths.test.mjs test/pr-gate/directed-tests.test.mjs`。
-   - `smoke.test.mjs` 硬规则：`README.md` 须含 `c8b2f04`、`PolyForm`、`AUDIT_TYPORA_ROOT`、`AUDIT_GAMES_ROOT`、`git rev-parse --path-format=absolute --git-common-dir`、`npm run m0:template-scan` 与全部 14 篇 `docs/<name>` 子串；`README.md`/`AGENTS.md`/`00`/`01`/`DECISIONS.md` 内不得含绝对路径 markdown 链接（`D:/...` 路径一律写行内代码反引号，不写 `[x](D:/...)`），不得引用 14 篇以外的 `\d{2}-XXX.md` 文件名（`ARCHITECTURE-NO-COMPROMISE.md` 不以数字开头，不受此正则限制，但**禁止**新建 `13-*.md`）；`00` 保留 `inkMassMax`/`0.15`/`97.5`/`115.7`/`49.03`/`preChromeCount=16`；`AGENTS.md` 保留 `## 5A. 腾讯云 Linux 执行机` 及 §5A 锚点且不得出现 `password:`/`password=` 或 `sshpass` 样式文本。
-5. **Rust `kernel-gate` 等价本地预检**（改 `.rs` 必做，纯 Rust 改动未碰 JS 时可单独跑）：
-   - 设 `CARGO_TARGET_DIR` 到仓外临时目录（如 `D:/temp/...`），跑 `cargo test --offline --locked --manifest-path crates/audit-layout-kernel/Cargo.toml` 与 `cargo build --release --offline --locked --target wasm32-unknown-unknown --manifest-path crates/audit-layout-kernel/Cargo.toml`。
-   - 复制重编产物覆盖 `crates/audit-layout-kernel/dist/audit_layout_kernel.wasm` 并与源码同提交（§2C 硬规）；在干净临时 `CARGO_TARGET_DIR` 重编核 sha256（评审要求）并确认导出列表符合 `src/platform/wx/wx-wasm-loader.mjs` `WASM_EXPORT_PROFILES`（**2026-12-30 更新**：布局内核现为 **37 exports**（34 `air_layout_*` + memory + `__data_end`/`__heap_base`），dist 898,054 B；`cargo test` 在迁移期可延后但「源码 + dist 同提交 + 0 imports/导出面核验」仍属 ABI 契约红线；历史 584,723 B 预算已无自动测试读取，以 `docs/13` §0 实测 provenance 为准；M150 起 CI `kernel-gate` 对 `audit_core.wasm` 默认跑全量 112 导出 `check-core --probe-abi` 并要求 exit 0）。
-   - 本机实测基准（2026-12-29，`main` `d1e0d71`）：`cargo test` **553 passed / 0 failed**；重编与 `dist` wasm 均为 **548,830 B、26 exports、`audit_output_stride()=12`**，通过 CI `kernel-gate` 脚本的 4 项必需导出与 `audit_session_new` 冒烟。
-   - 跑完清理临时 `CARGO_TARGET_DIR`，确认仓内 `git status` 0 脏、零 `target/` 残留。
+4. **跑文档与门禁专项测试**（文档/白名单任务始终跑 smoke；改 `.github/workflows/` 或 PR 网关时加跑 PR 测试）：`node --test test/smoke.test.mjs`（改 PR 网关/workflow 时另加 `test/pr-gate/workflow-paths.test.mjs test/pr-gate/directed-tests.test.mjs`）。
+   - `test/smoke.test.mjs` 现行硬规则（实读源码核对）：`README.md` 须含 `c8b2f04`、`PolyForm`、`AUDIT_TYPORA_ROOT`、`AUDIT_GAMES_ROOT`、`git rev-parse --path-format=absolute --git-common-dir`、`npm run m0:template-scan` 与全部 **16 篇白名单** `docs/<name>` 子串（`00`～`14` + `DECISIONS.md`）；`README.md`/`AGENTS.md`/`00`/`01`/`DECISIONS.md` 内不得含绝对路径 markdown 链接（`D:/...` 路径一律写行内代码反引号，不写 `[x](D:/...)`），不得引用 16 篇白名单以外的 `\d{2}-XXX.md` 文件名（`ARCHITECTURE-NO-COMPROMISE.md` 不以数字开头，不受此正则限制，但**禁止**新建 `15-*.md` 或其他白名单外文档）；`00` 保留 `inkMassMax`/`0.15`/`97.5`/`115.7`/`49.03`/`preChromeCount=16`；`AGENTS.md` 保留 `## 5A. 腾讯云 Linux 执行机`、`audit-tencent`、`~/.ssh/audit_tencent_ed25519`、`~/audit-work/`、`/opt/audit-runner-tools`、`registry.npmmirror.com` 及 `c8b2f04`/`PolyForm` 锚点，且不得出现私钥块、`password:`/`password=` 或 `sshpass` 样式文本。
+5. **Rust / 核心 ABI 契约本地核验**（改 `.rs` 时；迁移期按 ADR-033 保持 build + ABI/内存安全/契约正确，dist 必须与源码同提交，评审在干净临时目录重编核对）：
+   - 设 `CARGO_TARGET_DIR` 到仓外临时目录（如 `$(mktemp -d)`，用完删除，**绝不**在仓内留 `target/`），跑对应 crate 的 `cargo test --offline --locked --manifest-path crates/<crate>/Cargo.toml`（涉及外部 registry 的 crate 不带 `--offline`）与 `cargo build --release --offline --locked --target wasm32-unknown-unknown --manifest-path crates/<crate>/Cargo.toml`（改统一核心时按其构建脚本 `crates/audit-core/scripts/build-wasm.mjs` 重编）。
+   - 统一核心产物同步到 `core-loader.mjs` 实时指向的权威目录（当前 `crates/audit-core/dist-v5/audit_core.wasm` 及 `.wasm.br`/manifest；目录归一后以其指向的 `crates/audit-core/dist/` 为准）并与源码同提交；导出面与 caps 核验运行 `node tools/air-core-gate/check-core.mjs <core.wasm> --abi 5 --probe-abi`（内部 pin 取自 `tools/air-core-gate/core-gate.mjs` `EXPECTED_EXPORTS` 与 `core-loader.mjs`，**不再钉死历史 112 导出或 `0x7e`**）。独立布局 crate 若仍被终态引用，其导出面按 `src/air-layout/rust-layout.mjs` 实时契约核验（旧 23/26 导出与 `audit_output_stride` 描述为早期历史快照，非当前 `air_layout_*` 面）；改 Rust 仍须「源码 + 对应 `dist/*.wasm` 同提交 + 0 imports/导出面核验」。
+   - 跑完清理临时 `CARGO_TARGET_DIR`，确认仓内 `git status` 只含 Scope 文件、零 `target/` 残留。
 
-### 0.3 微信构建与包体检查（当前单栈 AIR1）
+### 0.3 微信构建与包体检查（当前单栈 AIR1 + ABI 5 统一核心）
 
-- 构建命令（在 `D:/Projects2027/lowpoly-game/audit` 下执行，**只在纯 Node / 临时目录，不启 Chrome**）：
+- 构建命令（在你的 Tower worktree 根下或 Chief 指定的 audit 内容树根下执行——仓根即 `package.json` 所在目录，无 `audit/` 外层前缀，**只在纯 Node / 临时目录，不启 Chrome**）：
   `node tools/wx-build/build-wx.mjs --synthetic --game audit-smoke --appid <appid或测试号> --out <系统临时或 out/ 专用子目录>`
-  - 模式三选一：`--synthetic` / `--ir <file>` / `--templates <dir>`；真实游戏页模板用 `--template-html <file>`（或内联配置）；`--wasm` / `--font` 指定宿主 wasm/字体文件拷入分包；保留目录守卫默认开启，重刷受控产物用 `--force`（明确来源安全时才用）。
-  - 产物布局（M1491 单栈）：主包根 `game.js`（ES5 薄 launcher，加载 `audit-engine` 与 `audit-wasm` 普通分包 → prewarm → 各游戏分包并 `bootGame`）；`audit-engine/game.js` 为 CJS 引擎 bundle（`engine-entry.mjs` 入口，`attachGlobalKey` 挂 `GameGlobal`/`globalThis` 文档槽 `__AUDIT_WX_AIR_ENGINE__`，纯 barrel 模块剪枝 + 循环依赖 late-binding + 默认 `minifyWhitespace`）；`audit-wasm/` 放 `audit_layout_kernel.wasm`、`audit_font_shaper.wasm` 与 stub `game.js`；各游戏分包 `games/<id>/` 含 `template.html`、`package.bin`（如模式携带）与字体。
+  - 模式三选一：`--synthetic` / `--ir <file>` / `--templates <dir>`；真实游戏页模板用 `--template-html <file>`（或内联配置）；`--wasm` / `--wasm-out` 仅允许规范 `audit_core.wasm[.br]` 路径（严格 staging 白名单），`--font` / `--probe-font` 指定字体探针/资产；保留目录守卫默认开启，重刷受控产物用 `--force`（明确来源安全时才用）。
+  - 产物布局（现行单栈 AIR1，实读 `tools/wx-build/build-wx.mjs` 头注释核对）：主包根 `game.js`（极小启动器，`wx.loadSubpackage` 依次加载 `audit-engine` 与 `audit-wasm` 分包 → 引擎级零模板 AIR1 boot 预热 → 各游戏分包）；`audit-engine/game.js` 为 ES2018 CJS 引擎 bundle（默认入口 `tools/wx-build/engine-entry.mjs`，挂全局槽 `__AUDIT_WX_AIR_ENGINE__`）；`audit-wasm/` 只放**统一核心对 `audit_core.wasm` + `audit_core.wasm.br` 与极小 `game.js` 占位**（默认来自 `crates/audit-core/dist-v5/`，经 `wx-wasm-loader` 的 `audit-core` profile 实例化，**现行 ABI 5** `WX_WASM_CORE_ABI_VERSION = 5`、known mask `WX_WASM_CORE_CAPABILITY_MASK = 0x7ffffffe`；不再打包 `audit_layout_kernel.wasm`/`audit_font_shaper.wasm` 双旧 wasm）；各游戏分包 `games/<id>/` 含 `game.js`（AIR1 薄工厂）、`template.html`、`package.bin`、`rules.apr1`、`keyframes.json` 与可选分包字体。
 - 包体门禁：`node tools/wx-package-gate/check-wx-package.mjs --dir <产物目录> --json`（也支持 `--zip`、`--manifest`、`--require-audit-wasm`）。超限 `exitCode !== 0` fail；阈值分官方硬门（主包 4 MiB、总包 30 MiB、独立分包 4 MiB）三项官方硬限（主包 4 MiB、总包 30 MiB、独立分包 4 MiB）+ 3.8 MiB 主包 warning；普通分包无单包上限（自设 3.85 MiB 舒适目标 PR #291 与 4 MiB 工程预算 PR #293/ADR-029 均已移除，仅受 30 MiB 总包硬限约束）。
 - `vm` 禁动态代码测试：`test/platform-wx/wx-entry-air1-cutover.test.mjs` 用 Node `vm` `codeGeneration: { strings: false, wasm: true }` 执行真实 bundle 并跑出 `drawCalls>0`；**严禁**给入口/打包器引入 `eval(`、`new Function` 或 `require('node:...')`（`wx-wasm-loader` 路径 `WASM_URL_RE` 字符串由 `engine-entry` 包装避免静态环）。
 
@@ -123,9 +136,32 @@ CI 定义见 `.github/workflows/pr-gate.yml`：串行三 job —— `scope-guard
 
 ---
 
-## 1. 仓库拓扑与双 `.git` 同步 SOP
+## 1. 仓库拓扑与同步 SOP
 
-### 1.1 三层 `.git` 结构图解（最容易搞错的地方）
+> **现行拓扑以 §0.1 与 ADR-033 为准**：日常 Tower 内容树仓根即 audit（`audit-tower-base` 本地分支 + `.tower/worktrees/wt-N/` worktree，无 `audit/` 外层前缀、无嵌套内层 `.git`），日常发布由 Chief 直接推送 `audit-tower-base:main` 到 `https://github.com/Fzcpp/audit.git`。下方 §1.1–§1.2 的「外层 `tower-base-20261224` 普通文件跟踪 `audit/` + 主检出 `lowpoly-game/audit` 内层 `.git` 镜像同步」流程自 **ADR-027（2026-12-29）起已退役**，仅作历史操作记录留档（其中 `audit-lab` 的 `games/audit-lab` 子模块发布规则仍按 ADR-022 仅由 Chief 在发布节点执行）。
+
+### 1.1 【历史归档】旧三层 `.git` 结构图解（`tower-base-20261224` 普通文件跟踪时期，ADR-027 起退役）
+
+现行实际 `.git` 形态（本任务实测）：
+
+```text
+D:/Projects2027/lowpoly-game/                         ← 本地 git 仓库主检出（当前检出本地分支 audit-tower-base）
+│  分支：audit-tower-base（承载 Fzcpp/audit 内容；由 Chief 推 audit-tower-base:main 到 Fzcpp/audit）
+│        本地另一分支 main 属于外层 Fzcpp/lowpoly-game 历史（含 audit 160000 gitlink，与 audit-tower-base 无 merge-base）
+│  origin = https://github.com/Fzcpp/lowpoly-game.git  ← origin 指向外层仓！推 Fzcpp/audit 必须显式写 URL + refspec
+│  当前 audit-tower-base 检出下，仓根直接是：AGENTS.md、README.md、package.json、src/、crates/、tools/、test/、docs/、reports/、prototypes/
+│
+└── .tower/worktrees/wt-N/                            ← 每个 Tower worker / reviewer 的独立 git worktree
+     - 共享同一仓库的 git common dir（git rev-parse --git-common-dir 定位主仓 .git）
+     - worktree 根目录本身就是 audit 仓根（无 audit/ 子目录、无嵌套内层 .git）
+     - 只改自己 mission Scope 内文件并显式 git add <path> + git commit；绝不 git push
+
+外部只读基线（不在 audit-tower-base 树内）：
+D:/Projects2027/lowpoly-game/typora-wt-audit/          ← typora 锁定只读工作树（c8b2f04，绝不写入）
+.team/（主工作树根下）                                  ← 浏览器 chrome.lock 与 slots/（见 §3）
+```
+
+以下为 ADR-027 之前的历史双 `.git` 结构图（历史留档，勿按此在 `lowpoly-game/audit` 建内层仓或提交）：
 
 ```text
 D:/Projects2027/lowpoly-game/                         ← 外层主工作树（根仓 Fzcpp/lowpoly-game 的本地克隆）
@@ -173,9 +209,28 @@ D:/Projects2027/lowpoly-game/.tower/worktrees/wt-N/   ← 每个 Tower worker �
 | `audit-lab` 内层独立仓（公开开源）+ 总站子模块 | `D:\Projects2027\lowpoly-game\audit-lab\.git`（仅主检出内层仓） | `https://github.com/Fzcpp/audit-lab.git`（**public**，`main`，ADR-022 由私有转公开） | 普通仓库文件；`data/`、`tools/` 入库，`site/` 不入库。接入总站后在根仓 `main` 上以 **`games/audit-lab`** `160000` gitlink 登记（用户点名授权，ADR-022） | 内层仓由 Chief 同步发布到 `Fzcpp/audit-lab`；`games/audit-lab` 子模块 gitlink 与根仓 `.gitmodules`/`main` 推送由 Chief 按根仓发布流程执行 |
 | 外部只读基线 | `typora-wt-audit/`、`games/<id>/` | typora / 各游戏各自 git | 只读 | **只读**，audit 代码与测试绝不写这些目录 |
 
-### 1.2 每次 Tower 合并后，从主检出 `audit/` 同步发布到 `Fzcpp/audit` 的安全 SOP（Chief / 获授权执行者专用）
+### 1.2 Chief 推送到 `Fzcpp/audit` 的安全 SOP（Chief 专用；worker 绝不执行 `git push`）
 
-> **普通 worker 不做本节发布**：worker 只在自己的 worktree 内 `git add -- <明确路径>` + `git commit`（不 push），然后 `tower.complete`。本节供 Chief 在 Tower 分支合并进 `tower-base-20261224` 之后执行，把外层已合并内容镜像进主检出的内层 `.git` 并**同步公开仓 `Fzcpp/audit` 推送**。
+> **现行日常推送（ADR-033）**：Tower 分支经独立评审与 `tower.merge` 合入本地 `audit-tower-base`（主检出 `D:/Projects2027/lowpoly-game` 即其检出目录，仓根即 audit 内容）后，由 **Chief** 用临时 token `http.extraheader` 与 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` 执行：
+>
+> ```bash
+> export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
+> # 1) 确认当前分支是 audit-tower-base 而非本地 main，且仓根即 audit 内容（无 audit/ 子树前缀）
+> test "$(git branch --show-current)" = "audit-tower-base"
+> test -f AGENTS.md && test -f package.json
+> git rev-parse HEAD
+> # 2) 用 GitHub API 核对远端 Fzcpp/audit main 的当前 SHA（下方步骤 2 的 REST 脚本同样适用），确认推送为 fast-forward、不强推
+> # 3) 显式 URL + refspec 推送（绝不写 origin、绝不写 main、绝不加 --force）
+> GIT_CONFIG_COUNT=1 \
+> GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+> GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN:-$GH_TOKEN}" | base64 -w0)" \
+>   git push https://github.com/Fzcpp/audit.git audit-tower-base:main
+> # 4) 再次调 GET /repos/Fzcpp/audit/commits/main 核对 data.sha == 本地 git rev-parse audit-tower-base
+> ```
+>
+> 非交互 Node 子进程方式（避免 shell base64 差异；token 只从 env 读、不拼 URL）同样适用：`execFileSync("git", ["push", "https://github.com/Fzcpp/audit.git", "audit-tower-base:main"], { cwd: "<主检出路径>", env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader", GIT_CONFIG_VALUE_0: "AUTHORIZATION: basic " + Buffer.from("x-access-token:" + tok).toString("base64") }, stdio: "inherit" })`。若 `non-fast-forward` 被拒，**严禁 `--force`**，先用同样的临时 extraheader 与显式 URL `git fetch https://github.com/Fzcpp/audit.git main` 取回 `FETCH_HEAD` 查明远端新提交并与 Chief 确认集成方式后再推。若发生推送后 `Fzcpp/audit` `main` 领先外层 submodule gitlink 的情况，gitlink 仍只在用户点名或发布节点由 Chief bump。
+>
+> **worker 铁律**：普通 worker 只在自己的 `.tower/worktrees/wt-N/` 内 `git add -- <明确路径>` + `git commit`（**绝不执行任何 `git push`**），然后 `tower.complete`。下面「步骤 1–7」保留的是 ADR-027 之前从内层 `.git` 镜像同步的历史 SOP 原文（其中步骤 7 的 `audit-lab` / `games/audit-lab` 发布仅作 Chief 在相应授权节点的参考），**不再作为 `audit` 引擎日常发布步骤**。
 >
 > **铁律**：
 > - 全程只在 `D:/Projects2027/lowpoly-game/audit`（内层 `.git` 所在目录）里为 `Fzcpp/audit` 提交；在外层根仓目录里只为 Tower 提交 `audit/...` 相对路径普通文件。
@@ -183,7 +238,9 @@ D:/Projects2027/lowpoly-game/.tower/worktrees/wt-N/   ← 每个 Tower worker �
 > - **避免裸跑 `git ls-remote` 或不带认证的 `git fetch` 查远端（公开仓同样如此）**：目的是**避免凭据混乱与 Windows GitHub 登录框卡住 agent**，并非公开仓不带 token 不可读；远端查询一律用带 `Bearer` token 的 GitHub REST API，且先设 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never`。
 > - 禁止 `git add -A`、`git add .`、`git commit -a`、**禁止 `git add -f`**（防把 `out/`、`node_modules/` 或内层 `.git` 强塞进去）。
 
-#### 步骤 1：在内层仓确认 HEAD 与工作区现状（先盘点再同步，不盲目覆盖未推送提交）
+> **历史归档警示（除步骤 2 的只读 GitHub REST 查询脚本可直接复用外，以下「步骤 1、步骤 3–步骤 7」的目录切换、内层复制与 `git push origin HEAD:main` 代码均为退役内层 `.git` 流程原文留档，严禁照抄执行）**：以下历史代码块中的 `cd /d/Projects2027/lowpoly-game/audit`、`git push origin HEAD:main` 和 `cwd: "D:/Projects2027/lowpoly-game/audit"` 均属于 ADR-027 前内层 `.git` 镜像同步历史，不代表现行工作区或现行推送命令（现行 Chief 推送见本节上方「现行日常推送」框；现行 `audit-lab` 发布在 `games/audit-lab` 子模块工作区由 Chief 操作）。
+
+#### 步骤 1：【历史归档】在内层仓确认 HEAD 与工作区现状（退役内层 `.git` SOP 留档，勿执行）
 
 ```bash
 export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
@@ -533,7 +590,7 @@ npm run build       # 等价 node tools/build.mjs：data/ + 静态文件 → sit
 - audit 根解析优先级：`--audit-root <dir>` > 环境变量 `AUDIT_ROOT` > 默认 `path.resolve(<audit-lab>, "..", "audit")`。
   ```bash
   node tools/refresh.mjs --audit-root ../audit
-  AUDIT_ROOT=D:/Projects2027/lowpoly-game/audit npm run refresh
+  AUDIT_ROOT=/d/Projects2027/lowpoly-game/.tower/worktrees/wt-<N> npm run refresh   # 显式指向某个 audit 内容树 worktree 根（仓根即 audit 内容）
   ```
 - **M0a 基础源（必需，缺失或 schema 不对会中文报错并非零退出）**：`reports/m0a/m0a-results.json`（`schemaVersion === "m0a-static-1"`，4 款游戏及关键字段校验）、`reports/m0a/M0A-REPORT.md`、`typora-baseline.json`（读取 `commit` 写入 `source.typoraBaselineCommit`）。
 - **M0b/M1 扩展源（**M38 已合入 `tower-base-20261224`（merge `9d5137b`）**；在合入 M38 前的旧版 `tools/lib/refresh.mjs` 只收 M0a）**：M38 的 `extra-reports.mjs`（已合入）会按固定白名单扫描以下路径，存在才收进 `data/raw/` 和 `experiments`/`m0b` 字段：
@@ -1182,28 +1239,28 @@ ssh -o BatchMode=yes audit-tencent 'echo OK; whoami; lsb_release -ds; nproc; fre
 已实测远端 `github.com` 主站 HTML/HTTPS 偶发超时，**不要把「在远端 `git clone https://github.com/...`」当默认路径**。推荐在本地（Windows Git Bash）用 `tar` 管道直接传输指定目录到远端 `~/audit-work/<任务名>/`，**排除 `.git`、`node_modules`、`out`、`site`**：
 
 ```bash
-# 在本机 Git Bash 执行（以把某个 worktree 的 audit/ 传到远端 ~/audit-work/m44-check/audit 为例）
+# 在本机 Git Bash 执行（以把你的 Tower worktree（仓根即 audit 内容）传到远端 ~/audit-work/m44-check/src 为例）
 TASK=m44-check
-SRC=/d/Projects2027/lowpoly-game/.tower/worktrees/wt-44/audit   # 换成你要传的目录
+SRC=/d/Projects2027/lowpoly-game/.tower/worktrees/wt-44   # 换成你的 Tower worktree 根（仓根即 audit 内容，无 audit/ 子目录）
 
 # 1) 先在远端建好本任务专属目录（不要散落在家目录根、/tmp 根或 /opt/audit-runner-tools）
-ssh audit-tencent "mkdir -p ~/audit-work/$TASK/audit"
+ssh audit-tencent "mkdir -p ~/audit-work/$TASK/src"
 
 # 2) tar 管道传输（Windows bsdtar 支持 --exclude；在目标目录里打包当前 '.'，排除产物与 VCS）
 tar --exclude='./.git' --exclude='./node_modules' --exclude='./out' --exclude='./verify-output' \
-    --exclude='./site' --exclude='./.cache' -cf - -C "$SRC" . \
-  | ssh audit-tencent "tar -xf - -C ~/audit-work/$TASK/audit"
+    --exclude='./site' --exclude='./.cache' --exclude='./target' --exclude='*/target' -cf - -C "$SRC" . \
+  | ssh audit-tencent "tar -xf - -C ~/audit-work/$TASK/src"
 
-# 3) 若测试依赖 reports 和 typora-baseline.json，确认它们已被包含（audit/ 下 reports/ 与 typora-baseline.json 在仓内，会一起传过去）
+# 3) 若测试依赖 reports 和 typora-baseline.json，确认它们已被包含（仓根下 reports/ 与 typora-baseline.json 在仓内，会一起传过去）
 ```
 
 若需用 `git archive` 传某个干净 commit 快照（避免把工作区未提交改动或 CRLF 混入，且天然不含 `.git`）：
 
 ```bash
-# 在外层根仓执行，传 audit/ 子树（保留仓内 blob 的 LF 字节）
+# 在 Tower worktree 或 audit-tower-base 检出中执行，直接归档仓根 '.'（树即 audit 内容，无 audit/ 前缀，保留 LF 字节）
 TASK=<任务名>
-git archive <commit或分支> audit | ssh audit-tencent "mkdir -p ~/audit-work/$TASK && tar -xf - -C ~/audit-work/$TASK"
-# 解出后代码在 ~/audit-work/$TASK/audit
+git archive <commit或分支> | ssh audit-tencent "mkdir -p ~/audit-work/$TASK/src && tar -xf - -C ~/audit-work/$TASK/src"
+# 解出后代码在 ~/audit-work/$TASK/src（package.json 直接在其根下）
 ```
 
 > **不要用 `tar` 覆盖式同步到远端别人正在用的目录**：每个任务用唯一的 `~/audit-work/<任务名>/`（带任务号或时间戳）；重跑自己任务前确认远端旧目录属于本任务再清理重建。
@@ -1213,7 +1270,7 @@ git archive <commit或分支> audit | ssh audit-tencent "mkdir -p ~/audit-work/$
 `audit` 自身零第三方依赖，传到远端后**不需要 `npm install`**，直接跑 `npm test`（或 `/usr/local/bin/node --test`）：
 
 ```bash
-ssh audit-tencent 'cd ~/audit-work/<任务名>/audit && PATH=/usr/local/bin:$PATH npm test'
+ssh audit-tencent 'cd ~/audit-work/<任务名>/src && PATH=/usr/local/bin:$PATH npm test'
 ```
 
 **预期的外部依赖 `skip`（5 项）说明**：
@@ -1517,7 +1574,7 @@ try {
 | `node --test test/ir` 报 `fail 1` / `'test failed'` | Node 24 不把裸目录参数当目录递归 | 改用 `node --test "test/ir/*.test.mjs"` 或直接 `npm test` |
 | 远端 `npm test` 显示 `5 skipped` | 干净 `audit` 独立快照没有外部 `games/` 或 `typora-wt-audit/`，相关测试按设计 `t.skip` | 正常设计行为；确认 `fail = 0` 并记录实际 `pass/fail/skip`，需跑集成断言时配置 `AUDIT_TYPORA_ROOT`/`AUDIT_GAMES_ROOT` |
 | Windows 上 MD/JSON 测试字符串比较失败，Linux 全过 | `core.autocrlf=true` 把工作区文本检出成 CRLF | 测试读取后 `.replace(/\r\n?/g, '\n')`；仓库 `.gitattributes` 配 `* text=auto eol=lf`（`*.png binary`）并用 `git ls-files --eol` 核对 index 为 `lf` |
-| 外层 `git status` 把 `audit` 显示成单个子模块 / `git add` 警告 adding embedded git repository | 在带内层 `.git` 的目录里对外层用了裸 `git add audit` | 绝不 `git add audit`；用明确文件路径 `git add -- audit/docs/09-...md`；若已误 stage 成 gitlink，用 `git reset HEAD -- audit`（内层路径未提交修改不会丢）后重新逐文件 add，核对 mode `100644` |
+| 推送目标串到外层仓或本地 `main` 历史 / 外层把 `audit` 显示成子模块 | 误用默认 `origin`（实测指向 `Fzcpp/lowpoly-game`）、推本地 `main`（外层历史分支），或在外层历史分支对 gitlink 用裸 `git add audit` | worker 绝不 `git push`；日常推送只由 Chief 在 `audit-tower-base` 上显式 `git push https://github.com/Fzcpp/audit.git audit-tower-base:main`（配临时 `http.extraheader`）。worker 在 `.tower/worktrees/wt-N` 内用仓根相对路径 `git add -- docs/09-...md`（无 `audit/` 前缀），不碰任何 gitlink |
 | 查远端仓 `main` SHA 时命令卡住、弹出 GitHub 登录窗口（公开仓同样可能发生） | 裸跑了不带认证的 `git ls-remote` / `git fetch`（凭据混乱或 GCM 弹窗） | 停止裸 `git` 网络查询（公开仓统一走认证 API 是为了避免凭据混乱与弹窗，并非无 token 不可读）；远端核对改调 `GET https://api.github.com/repos/<owner>/<repo>/commits/<branch>` 带 `Authorization: Bearer` + `User-Agent`；push 必须带 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` 和临时 `http.extraheader` |
 | 远端 `git clone github.com/...` 长时间超时 | 腾讯云访问 GitHub 主站 HTML/HTTPS 偶发超时 | 本地 `git archive` 或 `tar --exclude` + SSH 管道传快照到 `~/audit-work/<任务>/` |
 | 远端 ESM 脚本 `import 'playwright'` 找不到包 | Playwright 在 `/opt/audit-runner-tools/node_modules`，ESM 不读 `NODE_PATH` | 用 `createRequire('/opt/audit-runner-tools/package.json')('playwright')`，并设 `PLAYWRIGHT_BROWSERS_PATH=/opt/audit-runner-tools/ms-playwright` |
@@ -1530,40 +1587,43 @@ try {
 
 ## 8. 文档文件名白名单（交叉链接唯一允许集合）
 
-`audit/docs/` 下固定 **14 篇（00～12 与 `DECISIONS.md`）**，任何 `docs/*.md` 交叉链接只能使用以下精确文件名，外加 `../README.md`（`README.md`）与 `../AGENTS.md`（`AGENTS.md`）：
+`docs/` 下交叉链接统一使用固定 **16 篇白名单（`00`～`14` 共 15 篇编号文档 + `DECISIONS.md`）**，外加根级 `README.md` 与 `AGENTS.md`：
 
-`00-VISION-AND-BOUNDARIES.md`、`01-ARCHITECTURE-OVERVIEW.md`、`02-IR-SPEC-AND-SLOTS.md`、`03-RENDERING-AND-BATCHING.md`、`04-LAYOUT-AND-TEXT-PIPELINE.md`、`05-DOM-BRIDGE-AND-FALLBACK.md`、`06-QUALITY-GATES-AND-MILESTONES.md`、`07-WEIXIN-PLATFORM-CONSTRAINTS.md`、`08-BASELINE-DIVERGENCES.md`、`09-CURRENT-STATUS-AND-ROADMAP.md`、`10-ENGINEERING-HANDBOOK.md`、`11-EVIDENCE-LEDGER.md`、`12-WORKFLOW-PR-FLOW.md`、`DECISIONS.md`。
+`00-VISION-AND-BOUNDARIES.md`、`01-ARCHITECTURE-OVERVIEW.md`、`02-IR-SPEC-AND-SLOTS.md`、`03-RENDERING-AND-BATCHING.md`、`04-LAYOUT-AND-TEXT-PIPELINE.md`、`05-DOM-BRIDGE-AND-FALLBACK.md`、`06-QUALITY-GATES-AND-MILESTONES.md`、`07-WEIXIN-PLATFORM-CONSTRAINTS.md`、`08-BASELINE-DIVERGENCES.md`、`09-CURRENT-STATUS-AND-ROADMAP.md`、`10-ENGINEERING-HANDBOOK.md`、`11-EVIDENCE-LEDGER.md`、`12-WORKFLOW-PR-FLOW.md`、`13-P6-PERSISTENT-CORE.md`、`14-P6-SIDETABLE-METRICS-DESIGN.md`、`DECISIONS.md`。
 
-禁止自造 `IR-SPEC.md`、`overview.md`、带日期后缀的报告 md 放进 `docs/`（实验报告统一放 `reports/<阶段>/`）。并行期其它 worker 负责的文档可能尚未合入当前 worktree，新增测试对文档的断言应遵守 `AGENTS.md` §2.4：本任务自建文件强制断言存在，对其他并行文件只校验链接拼写属于白名单（由 M40 在 `test/smoke.test.mjs` 统一更新，本文作者不改测试文件）。
+禁止自造 `15-*.md`、`IR-SPEC.md`、`overview.md`、带日期后缀的报告 md 放进 `docs/`（实验报告统一放 `reports/<阶段>/`；`ARCHITECTURE-NO-COMPROMISE.md` 为已存在的不以数字开头的专题文件，不在上述 `\d{2}-*.md` 正则内，但同样禁止另造新文件名）。新增测试对文档的断言应遵守 `AGENTS.md` §2.4 与现行 `test/smoke.test.mjs`（16 篇白名单）：本任务自建文件强制断言存在，对其他并行文件只校验链接拼写属于白名单；测试文件由对应测试 owner 维护，普通文档任务不改测试文件。
 
-## 9. 协作工作流：GitLab Flow（release-branch 模型，GitHub 托管，2026-12-25 起）
+## 9. 协作工作流：日常 Tower 集成（现行）+ GitLab Flow 里程碑发布 / 可选 GitHub PR 路径
 
-`main` 唯一长期开发/集成主干（受保护，仅 PR 合入）+ 短命 `feat/fix/docs/test/chore/ci` 分支（合并后自动删）+ PR 必需检查 `scope-guard`/`directed-tests` + `review-clean` 标签门 + 串行合并队列；**不设 `dev` 分支**（曾建远端 `dev` 已删除）。需要版本发布时从 `main` 切受保护 `release/vX.Y`，只接受自 `main` cherry-pick 的 backport PR 并打 annotated tag `vX.Y.Z`，遵循 **upstream first**（禁止 release 反向合回 main）。提交用 Conventional Commits，`main` 以 merge commit 合入。标签语义与 Tower 状态映射：`coding` / `review-needed` / `changes-requested` / `review-clean` / `ready-to-merge` / `ci-failing` / `blocked`。PR 模板、CODEOWNERS、网关脚本在 `.github/` 与 `tools/pr-gate/`（M188 已合入）；Tower→GitHub 自动化桥接 `pr-bridge.mjs` 属第二阶段（M198 已合入并经真实 PR 验证，默认 dry-run，`--apply` 才真实调用；细则见 §9.1 与 `docs/12-WORKFLOW-PR-FLOW.md` §7 更新注记）。过渡期 worker 仍不 push、不开 PR，由 Chief 按 `docs/12-WORKFLOW-PR-FLOW.md` 与 §6 双轨规则同步公开仓。
+> 本节与 `docs/12-WORKFLOW-PR-FLOW.md`、ADR-033 一致；历史冲突表述以本节和 `docs/12` §10 为准。
 
-### 9.1 PR 操作规程（开 PR、必需检查、合并与收尾；细则以 `docs/12-WORKFLOW-PR-FLOW.md` 与 `tools/pr-gate/README.md` 为准）
+- **日常路径（现行，ADR-033）**：远端 `https://github.com/Fzcpp/audit.git` 的 `main` 是唯一远端源码真源；本地日常集成分支为 **`audit-tower-base`**（承载 `Fzcpp/audit` 内容树，**仓根即 audit 内容，无 `audit/` 外层前缀**）。Tower worktree 位于 `D:/Projects2027/lowpoly-game/.tower/worktrees/wt-N/`；worker 在 worktree 内按 Scope 提交，**绝不执行 `git push`、不开 GitHub PR**。交付后由**独立 Tower reviewer 评审（`tower.review`）→ `tower.merge` 串行合入本地 `audit-tower-base`** → **Chief** 以临时 token `http.extraheader` 与 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` 执行 `git push https://github.com/Fzcpp/audit.git audit-tower-base:main` 推送到远端 `main`。**绝不推本地 `main`**（本地 `main` 属外层 `lowpoly-game` 历史分支）、**绝不推默认 `origin`**（`origin` 实测指向 `https://github.com/Fzcpp/lowpoly-game.git`）。该日常路径**不运行 GitHub PR 必需检查**（`scope-guard`/`directed-tests`/`kernel-gate`），实际质量闸为独立 Tower 评审 + Tower merge gate + `docs/12` §10.1 迁移期底线；汇报严禁声称上述 PR 检查已在 Tower 直推上运行或通过。**不设远端 `dev` 分支**（曾建远端 `dev` 已删除）；提交用 Conventional Commits（带 mission 号）；波次最多 32 个并行 worker；模型全员统一 **`Unsee/kimi-k3.2-flash`**（见 §0.0）。
+- **可选 GitHub PR 路径与里程碑发布政策（保留）**：外部协作评审、用户点名走 PR 或里程碑 backport 时，可启用 GitLab Flow GitHub PR 路径——短命 `feat/fix/docs/test/chore/ci` 分支（PR 合并后自动删）+ PR 必需检查 `scope-guard`/`directed-tests`/`kernel-gate` 全绿 + `review-clean` 标签门 + 串行合并（merge commit，docs/chore 单提交可 squash）。需要版本发布时从 `main` 切受保护 `release/vX.Y`，只接受自 `main` `git cherry-pick -x` 的 backport PR 并打 annotated tag `vX.Y.Z`，遵循 **upstream first**（禁止 release 反向合回 main；bugfix/hotfix 先修主干再 backport）。PR 标签语义：`coding` / `review-needed` / `changes-requested` / `review-clean` / `ready-to-merge` / `ci-failing` / `blocked`。PR 模板、CODEOWNERS、网关脚本在 `.github/` 与 `tools/pr-gate/`；Tower→GitHub PR 桥接 `tools/pr-gate/pr-bridge.mjs` 默认 dry-run，`--apply` 才真实调用（仅用于 PR 路径）。外层 `lowpoly-game` 标准 submodule `audit` 的 gitlink bump 只由 Chief 在用户点名或发布节点执行（ADR-027/ADR-033）。
 
-> 本节是可执行清单，不另立门值。所有阈值以 `00`/`06` 为准；本节出现的变化仅为流程动作（开 PR / 查 CI / 合并 / 删分支 / 同步台账），**不得**借流程调整放宽任何硬门阈值（含 `windowValid`、像素容差、退出码门），不得把局部或纯 Node 证据写成里程碑硬门全过。
+### 9.1 PR 操作规程（可选 GitHub PR 路径：开 PR、必需检查、合并与收尾；细则以 `docs/12-WORKFLOW-PR-FLOW.md` 与 `tools/pr-gate/README.md` 为准）
 
-#### 9.1.1 开 PR 前（作者自查）
+> 本节只适用于**启用了 GitHub PR 路径**的任务（外部协作评审、用户点名或里程碑 backport PR），**不是日常 Tower 合并的必经环节**。所有阈值以 `00`/`06` 为准；不得借流程调整放宽任何硬门阈值（含 `windowValid`、像素容差、退出码门），不得把局部或纯 Node 证据写成里程碑硬门全过。PR 路径中的核心 ABI 检查同样以现行 ABI 5 统一核心与 live `core-loader.mjs`/`core-gate.mjs` pin 为准（见 §0.0），不接受 `kernel-gate` 旧脚本注释里的历史 112/`0x7e` 阈值作为现行门值。
 
-1. 分支自最新 `main`（内层公开仓）切出，命名 `feat/<mission>-<slug>`、`fix/<mission>-<slug>`、`docs/<slug>`、`test/<slug>`、`chore/<slug>`、`ci/<slug>` 之一；Tower worktree 分支沿用 Tower 既有命名，推送到内层仓时须映射为上述短命分支名，不得把 `tower-base-20261224` 或长期集成名推为 PR head。
+#### 9.1.1 开 PR 前（作者自查，仅 PR 路径）
+
+1. 分支自最新 `Fzcpp/audit` `main`（backport 则自对应 `release/vX.Y`）切出，命名 `feat/<mission>-<slug>`、`fix/<mission>-<slug>`、`docs/<slug>`、`test/<slug>`、`chore/<slug>`、`ci/<slug>`（backport 用 `backport/...`）之一；若把 Tower 分支的成果转走 PR 路径，由获授权者把改动整理到从目标分支切出的上述短命分支上，不把本地 `audit-tower-base` 或外层本地 `main` 直接推为 PR head。
 2. 提交遵循 Conventional Commits（`type(scope): subject`，可选带 mission 编号）；`main` 以 merge commit 合入，仅 docs/chore 单提交可用 squash。
 3. 改动全在自身 mission `Scope` 与 PR 正文 `## Scope` 声明内；本地先跑本模块定向测试（单进程 `--test-concurrency=1`，重定向日志后查真实退出码，**禁止用管道 `tail` 覆盖退出码**），并把真实命令、退出码与 `tests/pass/fail/skipped` 计数写入 PR 正文「定向测试」段；未跑项如实标注，禁止写「应该能过」。
 4. PR 正文必填：mission 编号与标题、Scope 路径、基线 commit（短 SHA/完整 SHA + 基线名）、定向测试真实结果、硬门未改声明（逐项：未改容差/预算/`windowValid`、未手改已落盘报告 JSON、未伪造像素/计时通过）、证据分层标签【代码实证】【估算/推断】【未证实待验】；软上限 ≤400 行变更（不含测试/文档/lockfile/夹具），超出须在正文说明或拆 PR。
 5. 卫生：PR 不混入 `out/`、`verify-output/`、`.cache/`、`node_modules/`、`target/`、`.tower/`、`*.log` 与快照临时目录；token 只从环境变量 `GITHUB_TOKEN`/`GH_TOKEN` 读取，禁止拼进命令行/URL/文件，验证只输出登录名或布尔值。
 
-#### 9.1.2 必需检查 `scope-guard` 与 `directed-tests`（合并准入硬门）
+#### 9.1.2 必需检查 `scope-guard`、`directed-tests` 与 `kernel-gate`（GitHub PR 路径合并准入）
 
-| 检查 | 本地复现（在 `audit/` 下，单进程，重定向日志查退出码） | 失败处置 |
+| 检查 | 本地复现（在本 worktree 根下——仓根即 audit 内容，无 `audit/` 外层前缀；单进程，重定向日志查退出码） | 失败处置 |
 |---|---|---|
 | `scope-guard`（`tools/pr-gate/scope-check.mjs`） | `node tools/pr-gate/scope-check.mjs --files-file <清单文件> --scope '<Scope 声明>'`；清单一行一个路径（仓库根相对或 `audit/` 前缀写法均可，脚本归一）；污染类路径（`**/out/**`、`**/verify-output/**`、`**/.cache/**`、`**/node_modules/**`、`**/target/**`、`**/.tower/**`、`*.log`）任何 scope 均不放行；空清单/声明缺失判失败 | 超 scope 须拆分或补声明并重审；混入污染文件须移出 PR 后重推；挂 `ci-failing` 直至复跑全绿 |
 | `directed-tests`（`tools/pr-gate/directed-tests.mjs`） | `node tools/pr-gate/directed-tests.mjs --files-file <清单文件>`（按改动路径映射 `test/<module>/` 单进程跑，透传子进程真实退出码）；无映射且文件清单非空时改跑 `test/smoke.test.mjs` 并打出 `fallback=true` 与 `unmapped` 清单；无映射又无 smoke 直接失败；无任何映射的灰区路径须显式上报、不得静默跳过 | 定向测试非零退出即不得入队；按真实失败修代码或补测试后重跑；无映射路径须在正文标【未证实待验】并说明兜底口径 |
 
-两检查在 CI 侧由 `.github/workflows/pr-gate.yml` 的双 job 执行（触发 `main` 与 `release/**`，路径过滤 `src/**`、`tools/**`、`test/**`、`.github/**`、`crates/**`、`kernel/**`、`docs/**`、`reports/**`、`README.md`、`AGENTS.md`；`docs/**` 由 M222 merge `c11feb6` 补入、`reports/**` 由 M234 merge `a341643`（PR #33 merge `db4f945`）补入、根级 `README.md`/`AGENTS.md` 由 M302 merge `22577c7`（PR #78）补入，纯 docs-only、纯 reports-only 与纯根文档-only PR 均触发两 job 并以 `unmapped→smoke` 兜底，仅扩大触发面、不放宽判定）。本地复跑只是预演，以 CI 双 job 真实退出码为准入依据；本节不保存任何历史退出码数字（实时结果查对应 PR 的 checks）。
+PR 必需检查在 CI 侧由 `.github/workflows/pr-gate.yml` 的三个 job（`scope-guard`、`directed-tests`、`kernel-gate`）执行（触发 `main` 与 `release/**` 的 `pull_request`，路径过滤以 workflow 实时文件为准：本任务实读为 `src/**`、`tools/**`、`test/**`、`.github/**`、`crates/**`、`docs/**`、`reports/**`、`README.md`、`AGENTS.md`，纯 docs-only、纯 reports-only 与纯根文档-only PR 均触发三 job 且 `directed-tests` 以 `unmapped→smoke` 兜底，仅扩大触发面、不放宽判定）。本地复跑只是预演，PR 路径以 CI 真实退出码为准入依据；Tower 日常直推不运行这些 job，不得写成已通过。另注：`kernel-gate` 内统一核心 `check-core`/`verify-wasm` 命令行的目标路径与参数以 `pr-gate.yml` 实时脚本及 `tools/air-core-gate/` 实时 pin 为准（当前 `check-core.mjs` 只接受 `--abi 5` 并实时读取 `core-gate.mjs` 的 `EXPECTED_EXPORTS` pin；若 `pr-gate.yml` 步骤仍指向旧 `dist` 路径或历史 ABI 1 常量，由 CI owner 在 scope 内修正，不得据此把文档改成要求 ABI 1）。
 
 #### 9.1.3 评审、标签与串行合并队列
 
-1. PR 流程状态以标签表达：`coding`（编码中，可 Draft）→ `review-needed`（待评审）→ 评审结论落 PR 评论并打 `review-clean` 或 `changes-requested` → 双检查全绿且无 `blocked` 时打 `ready-to-merge` → 串行合并入队。`ci-failing` 优先级高于评审，任一检查红即先修门再送审。Tower 侧对应关系：worker 完工=PR Ready（`review-needed`）、独立 reviewer 结论同步为 PR 评论+标签（`review-clean`/`changes-requested`）、`tower.merge`=串行合并队列（一次一个 PR）。
+1. PR 流程状态以标签表达：`coding`（编码中，可 Draft）→ `review-needed`（待评审）→ 评审结论落 PR 评论并打 `review-clean` 或 `changes-requested` → `scope-guard`/`directed-tests`/`kernel-gate` 全绿且无 `blocked` 时打 `ready-to-merge` → 串行合并入队。`ci-failing` 优先级高于评审，任一检查红即先修门再送审。Tower 侧对应关系：worker 完工=PR Ready（`review-needed`）、独立 reviewer 结论同步为 PR 评论+标签（`review-clean`/`changes-requested`）、`tower.merge`=串行合并队列（一次一个 PR）。
 2. 第一阶段标签门：同一 GitHub 账号不能原生 Approve 自己的 PR，故以「独立评审结论成为 PR 评论 + `review-clean` 标签」为准入分量，不伪造 Approve、不自批；`ready-to-merge` 必须与 `review-clean` 成对出现（`pr-bridge.mjs` 在代码层强制：`--state ready-to-merge` 而 `--review` 非 `clean` 直接拒绝）。独立 bot 双人评审为后续升级项【未证实待验：bot 账号建立与分支保护 `required_approving_review_count>=1` 尚未落地】。
 3. 合入前 PR 须基于最新 `main`（up-to-date）；入队后基线推进导致冲突或检查变红，自动摘除 `ready-to-merge` 回 `ci-failing`/`changes-requested`，修复后重新检查全绿再入队。GitHub 合并队列 REST 端点在本仓计划下不支持（过渡期由 Tower 串行充当队列）。
 4. 桥接脚本调用纪律：`node tools/pr-gate/pr-bridge.mjs` 默认 dry-run 只打印计划（零网络、无需 token）；真实同步须显式 `--apply`（`PR_BRIDGE_APPLY` 环境变量不启用真实调用，fail-closed）；重复执行同状态零写调用（幂等，不重建 PR、不重发评论）。**默认 base 已改为 `main`**：M208（merge `a7223a7`，对应远端 PR #4）把脚本 `DEFAULT_BASE` 与 `tools/pr-gate/README.md` 从历史 `dev` 收紧为 `main`（`1321dc1` 的 `pr-bridge.mjs:35` 实测 `const DEFAULT_BASE = 'main'`），真实开 PR 默认即面向 `main`；backport 时显式传 `--base release/vX.Y`。历史「默认 `base=dev`、须显式 `--base main`」段落由 M227 按实测更新，旧行为保留为历史记录。
@@ -1574,8 +1634,8 @@ try {
 2. Chief 或桥脚本在合并后同步更新 `docs/09-CURRENT-STATUS-AND-ROADMAP.md`（现状/路线图）与 `docs/11-EVIDENCE-LEDGER.md`（证据账本末尾新节）对应条目：合入 SHA/merge 时间、定向测试命令与真实退出码/`tests` 计数、证据分层标签与适用边界一并落盘；未验证项标【未证实待验】，禁止改写历史快照行数字、禁止手改已落盘报告 JSON。
 3. 里程碑发布时按 `docs/12-WORKFLOW-PR-FLOW.md` §5 从 `main` 切受保护 `release/vX.Y`，只接受 `git cherry-pick -x <sha>` backport PR 并打 annotated tag `vX.Y.Z`，遵循 upstream first（禁止 release 反向 merge 回 `main`）。
 
-#### 9.1.5 内层 bump 自动化待办（未证实待验，不得写成已自动化）
+#### 9.1.5 发布 bump 自动化待办（未证实待验，不得写成已自动化）
 
-- 【未证实待验】「内层 bump 自动化」——即 Tower 本地集成分支（`tower-base-20261224`）合入后自动镜像到内层公开仓 `Fzcpp/audit` 并推进整仓 `main` 的自动流程——**尚未落地**：现状仍是 §1.2 的 Chief 手工 SOP（内层仓核对远端 SHA → 逐文件/`git archive` 同步清单 → 内层仓全量定向验证 → 精确 pathspec 提交 → 临时 extraheader 推送 → API 核对远端 SHA）。`pr-bridge.mjs` 只负责分支推送与 PR 开/更、评论镜像、标签同步，**不执行**内层整仓 bump（子树镜像/远端 SHA 推进仍由 Chief 按 §1.2 人工执行并在 `11` 记账）。待办验收标准：自动 bump 须做到「按清单增量同步、推送前全量定向验证 0 fail、推送后 API 核对 SHA 与本地一致、失败不强推不洗绿」四项齐全后才可在 `09`/`11` 改标已自动化；在此之前一律标【未证实待验】。
+- 【历史机制已退役】原「Tower 本地 `tower-base-20261224` 合入后自动子树镜像到内层 `.git` 再推进 `Fzcpp/audit` `main`」流程已随 ADR-027 与 ADR-033 退役；现行日常链路本身就是 `tower.merge` 合入本地 `audit-tower-base` 后由 Chief 直接推送 `audit-tower-base:main` 到 `https://github.com/Fzcpp/audit.git`（§1.2 现行 SOP），无需跨仓子树复制。`pr-bridge.mjs` 只负责 PR 路径的分支推送与 PR 开/更、评论镜像、标签同步，**不执行** `audit-tower-base:main` 日常推送。若未来要把 Chief 的 `audit-tower-base:main` 推送步骤也封装成自动脚本，验收标准须包括「确认当前分支为 `audit-tower-base`、显式 URL/refspec、临时 extraheader + 非交互环境变量、推送后 API 核对远端 `main` SHA 与本地 `audit-tower-base` 一致、失败不强推不洗绿」；在实测落地前标【未证实待验】。
 - 同理，外层根仓 `games/audit-lab` gitlink bump 属 ADR-022 单独授权的根仓发布步骤，只由 Chief 在根仓 `main` 发布分支操作，普通 worker 不 bump 任何 gitlink；其自动化同样未落地【未证实待验】。
 - 【代码实证 / 补同步待办】M227 对 `1321dc1:audit`（1034 blob）与远端 `main` `cf1db45`（1033 blob）逐 blob 比对：1031 个完全一致、0 个仅远端存在；差异 3 个文件全部来自 Tower 侧 11:56 合入、API 29 条 PR 中无对应条目的 M159（`ab0dde9`）——`tools/css-state-compiler/selector-ast.mjs` 与 `state-conditions.mjs` 远端仍为 M159 前（`ab0dde9^1`）版本，`test/css-state-compiler/adversarial-audit.test.mjs` 仅本地存在。说明手工镜像 SOP 存在漏同步缺口，由 Chief 按 §1.2 补同步（M227 仅记录证据，不改 scope 外文件；详见 `11` §14.37 B 节）。
