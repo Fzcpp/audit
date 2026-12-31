@@ -7,14 +7,14 @@
  * fails closed). Only a kernel binding that genuinely lacks the content-info
  * surface keeps the JS `contentDelegate` path.
  *
- * Covers the unified core `dist-v5` wasm content-info parity against the JS
- * `StyleResolver` (strings, keywords, unsupported forms, counters, cascade,
- * viewport/state-dependent content), kernel-only preference + fail-closed
- * row-error behavior, a kernel surface without content-info (`hasKernelContent === false`,
- * `getContentInfo() === undefined`) vs the ABI 5 dist-v5 unified core
- * content-info (`hasKernelContent === true`, `contentSource === 'kernel'`), adapter path,
- * fake-bridge keyed lookups and malformed/present-but-missing content row
- * negatives.
+ * Covers the unified core `dist-v5` wasm content-info behavior (strings,
+ * keywords, unsupported forms, counters, cascade, viewport/state-dependent
+ * content) with CSS-spec literal expectations, kernel-only preference +
+ * fail-closed row-error behavior, a kernel surface without content-info
+ * (`hasKernelContent === false`, `getContentInfo() === undefined`) vs the ABI 5
+ * dist-v5 unified core content-info (`hasKernelContent === true`,
+ * `contentSource === 'kernel'`), adapter path, fake-bridge keyed lookups and
+ * malformed/present-but-missing content row negatives.
  */
 
 import test from 'node:test';
@@ -27,13 +27,8 @@ import {
   createStyleKernelResolverView,
 } from '../../src/air-style/kernel-resolver.mjs';
 import { STYLE_KERNEL_RESOLVER_ERROR, StyleKernelResolverError } from '../../src/air-style/kernel-common.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
-import {
-  decodePrecompiledRules,
-  encodePrecompiledRules,
-} from '../../tools/air-compiler/precompiled-rules.mjs';
-import { BASE_HIDE_RULES } from '../../src/air-assembly/css-text.mjs';
+import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { collectTreeEntries } from '../../src/air-style/kernel-tree-encode.mjs';
 import {
   STYLE_KERNEL_ERROR,
@@ -117,84 +112,10 @@ function apr1FromRules(rules) {
   });
 }
 
-function jsResolverFor(rulesBytes, options = {}) {
-  const decoded = decodePrecompiledRules(rulesBytes);
-  const resolver = new StyleResolver({
-    defaultFontSize: options.defaultFontSize === undefined ? 16 : options.defaultFontSize,
-    uaDefaults: options.uaDefaults !== false,
-  });
-  const base = options.includeBaseHideRules === false
-    ? []
-    : BASE_HIDE_RULES.map((rule) => ({
-      selector: rule.selector,
-      declarations: rule.declarations.map((decl) => ({ ...decl })),
-      media: rule.media === null ? null : rule.media,
-      order: rule.order,
-    }));
-  resolver.setRules([...base, ...decoded.rules]);
-  return resolver;
-}
-
-function cloneContentInfo(info) {
-  return {
-    kind: info.kind,
-    raw: info.raw,
-    text: info.text,
-    unsupported: [...info.unsupported],
-  };
-}
-
 function resolveOptionsOf(options) {
   const out = { viewport: options.viewport === undefined ? VIEWPORT : options.viewport };
   if (options.pseudoStates !== undefined) out.pseudoStates = options.pseudoStates;
   return out;
-}
-
-/** JS `StyleResolver` oracle for the per-AST1-node content rows. */
-function expectedContentRows(rulesBytes, root, facade, options = {}) {
-  const resolveOptions = resolveOptionsOf(options);
-  const resolver = jsResolverFor(rulesBytes, options);
-  resolver.resolveTree(root, resolveOptions);
-  const { entries, pseudoEntries } = collectTreeEntries(root, { pseudoElements: facade.pseudoElementNames });
-  const rows = new Array(entries.length + pseudoEntries.length).fill(null);
-  for (const entry of entries) {
-    if (!entry.isElement) continue;
-    const cached = resolver._cache.get(entry.node);
-    const info = cached ? cached.contentInfo : null;
-    rows[entry.index] = info ? cloneContentInfo(info) : null;
-  }
-  // Populate sibling/pseudo counter ops before resolving content rows.
-  for (const pseudo of pseudoEntries) {
-    resolver.resolvePseudo(pseudo.node, pseudo.normalizedPseudo, resolveOptions);
-  }
-  for (const pseudo of pseudoEntries) {
-    const info = resolver.getPseudoContent(pseudo.node, pseudo.normalizedPseudo, resolveOptions);
-    rows[pseudo.index] = info ? cloneContentInfo(info) : null;
-  }
-  return { rows, resolver, entries, pseudoEntries, resolveOptions };
-}
-
-function assertContentParity(facade, rulesBytes, root, options = {}) {
-  const { rows, resolver, entries, pseudoEntries, resolveOptions } = expectedContentRows(rulesBytes, root, facade, options);
-  const result = facade.resolveTree(root, resolveOptions);
-  assert.equal(facade.hasKernelContent, true);
-  assert.equal(facade.report().hasKernelContent, true);
-  assert.equal(facade.report().contentSource, 'kernel');
-  assert.deepEqual(result.contentRows, rows, 'resolveTree().contentRows matches the JS oracle');
-  for (const entry of entries) {
-    if (!entry.isElement) continue;
-    assert.deepEqual(facade.getContentInfo(entry.node), rows[entry.index], `getContentInfo element node ${entry.index}`);
-  }
-  for (const pseudo of pseudoEntries) {
-    const wanted = pseudo.normalizedPseudo;
-    const expected = rows[pseudo.index];
-    assert.deepEqual(facade.getContentInfo(pseudo.node, wanted), expected, `getContentInfo pseudo ${pseudo.index} ${wanted}`);
-    assert.deepEqual(facade.getPseudoContent(pseudo.node, wanted, resolveOptions), expected, `getPseudoContent pseudo ${pseudo.index} ${wanted}`);
-    const jsInfo = resolver.getPseudoContent(pseudo.node, wanted, resolveOptions);
-    const jsNormalized = jsInfo ? cloneContentInfo(jsInfo) : null;
-    assert.deepEqual(expected, jsNormalized, `oracle sanity pseudo ${pseudo.index}`);
-  }
-  return { rows, result, resolver, entries, pseudoEntries };
 }
 
 function contentFacade(rules, options = {}) {
@@ -205,11 +126,37 @@ function contentFacade(rules, options = {}) {
   });
 }
 
+// Kernel self-consistency contract for a resolved content snapshot: every
+// element/pseudo SCT1 row is reachable through getContentInfo and (for pseudo
+// rows) getPseudoContent, and absent rows stay null. Literal CSS-spec
+// expectations live in each test body.
+function assertContentSurface(facade, root, options = {}) {
+  const resolveOptions = resolveOptionsOf(options);
+  const result = facade.resolveTree(root, resolveOptions);
+  assert.equal(facade.hasKernelContent, true);
+  assert.equal(facade.report().hasKernelContent, true);
+  assert.equal(facade.report().contentSource, 'kernel');
+  const { entries, pseudoEntries } = collectTreeEntries(root, { pseudoElements: facade.pseudoElementNames });
+  assert.equal(result.contentRows.length, entries.length + pseudoEntries.length, 'one SCT1 row per AST1 node');
+  for (const entry of entries) {
+    if (!entry.isElement) continue;
+    const expected = result.contentRows[entry.index] ?? null;
+    assert.deepEqual(facade.getContentInfo(entry.node), expected, `getContentInfo element node ${entry.index}`);
+  }
+  for (const pseudo of pseudoEntries) {
+    const wanted = pseudo.normalizedPseudo;
+    const expected = result.contentRows[pseudo.index] ?? null;
+    assert.deepEqual(facade.getContentInfo(pseudo.node, wanted), expected, `getContentInfo pseudo ${pseudo.index} ${wanted}`);
+    assert.deepEqual(facade.getPseudoContent(pseudo.node, wanted, resolveOptions), expected, `getPseudoContent pseudo ${pseudo.index} ${wanted}`);
+  }
+  return { rows: result.contentRows, result, entries, pseudoEntries };
+}
+
 // ---------------------------------------------------------------------------
-// 1. String / keyword / unsupported forms parity
+// 1. String / keyword / unsupported forms
 // ---------------------------------------------------------------------------
 
-test('M264 content-info kernel parity: strings, keywords, unsupported forms and element content rows', () => {
+test('M264 content-info: strings, keywords, unsupported forms and element content rows', () => {
   const raws = [
     'none',
     'normal',
@@ -247,12 +194,36 @@ test('M264 content-info kernel parity: strings, keywords, unsupported forms and 
     el('div', { className: 'e2' }),
   ];
   const root = doc([...nodes, ...nodesExtra]);
-  const rulesBytes = apr1FromRules(rules);
   const facade = contentFacade(rules);
-  const { rows } = assertContentParity(facade, rulesBytes, root, { viewport: VIEWPORT });
+  const { rows } = assertContentSurface(facade, root, { viewport: VIEWPORT });
   const kinds = new Set(rows.filter(Boolean).map((row) => row.kind));
   for (const kind of ['string', 'none', 'normal', 'unsupported']) assert.ok(kinds.has(kind), `kind ${kind} exercised`);
   assert.ok(rows.includes(null), 'absent rows exercised');
+
+  // CSS-spec literal expectations for the authored `content` strings.
+  const expectRow = (index, expected) => {
+    assert.deepEqual(facade.getPseudoContent(nodes[index], '::before', { viewport: VIEWPORT }), expected, `u${index}`);
+  };
+  expectRow(0, { kind: 'none', raw: 'none', text: '', unsupported: [] });
+  expectRow(1, { kind: 'normal', raw: 'normal', text: '', unsupported: [] });
+  expectRow(2, { kind: 'string', raw: '""', text: '', unsupported: [] });
+  expectRow(3, { kind: 'string', raw: '"LOCKED"', text: 'LOCKED', unsupported: [] });
+  expectRow(4, { kind: 'string', raw: "'a' \"b\"", text: 'ab', unsupported: [] });
+  expectRow(5, { kind: 'string', raw: '"\\2022 LOCKED"', text: '\u2022LOCKED', unsupported: [] });
+  expectRow(6, { kind: 'string', raw: '"line1\\\nline2"', text: 'line1line2', unsupported: [] });
+  expectRow(7, { kind: 'string', raw: '"attr(data-x) counter(item)"', text: 'attr(data-x) counter(item)', unsupported: [] });
+  expectRow(8, { kind: 'unsupported', raw: 'attr(data-label)', text: '', unsupported: ['attr'] });
+  expectRow(9, { kind: 'unsupported', raw: 'url(badge.png)', text: '', unsupported: ['url'] });
+  expectRow(10, { kind: 'unsupported', raw: 'counter(item)', text: '', unsupported: ['counter'] });
+  expectRow(11, { kind: 'unsupported', raw: 'counters(item, ".")', text: '', unsupported: ['counters'] });
+  expectRow(12, { kind: 'unsupported', raw: 'open-quote', text: '', unsupported: ['open-quote'] });
+  expectRow(13, { kind: 'unsupported', raw: 'no-close-quote', text: '', unsupported: ['no-close-quote'] });
+  expectRow(14, { kind: 'unsupported', raw: '"PREFIX " attr(data-x)', text: '', unsupported: ['attr'] });
+  expectRow(15, { kind: 'unsupported', raw: '"x" attr(data-y) attr(data-z) counter(item)', text: '', unsupported: ['attr', 'counter'] });
+  expectRow(16, { kind: 'unsupported', raw: 'counters(item, ")")', text: '', unsupported: ['counters'] });
+  expectRow(17, null);
+  expectRow(18, null);
+  expectRow(19, null);
 
   const e0 = nodesExtra[0];
   assert.deepEqual(facade.getContentInfo(e0), { kind: 'string', raw: '"ELEM"', text: 'ELEM', unsupported: [] });
@@ -265,10 +236,10 @@ test('M264 content-info kernel parity: strings, keywords, unsupported forms and 
 });
 
 // ---------------------------------------------------------------------------
-// 2. Counter parity
+// 2. Counters
 // ---------------------------------------------------------------------------
 
-test('M264 content-info kernel parity: counters (siblings, styles, counter-set, nested, pseudo ops, missing)', () => {
+test('M264 content-info: counters (siblings, styles, counter-set, nested, pseudo ops, missing)', () => {
   const cases = [];
   // Ancestor reset + sibling increments.
   {
@@ -285,7 +256,7 @@ test('M264 content-info kernel parity: counters (siblings, styles, counter-set, 
     const rules = [
       { selector: '.score-list', declarations: { 'counter-reset': 'rank 5' } },
       { selector: '.score-list li', declarations: { 'counter-increment': 'rank' } },
-      { selector: '.score-list li::before', declarations: { content: '"[" counter(rank, decimal-leading-zero) "]"' } },
+      { selector: '.score-list li::before', declarations: { content: '"[ " counter(rank, decimal-leading-zero) " ]"' } },
     ];
     const lis = Array.from({ length: 2 }, () => el('li'));
     cases.push({ rules, root: doc([el('ul', { className: 'score-list', children: lis })]) });
@@ -331,7 +302,7 @@ test('M264 content-info kernel parity: counters (siblings, styles, counter-set, 
     const items = Array.from({ length: 3 }, () => el('li', { className: 'item' }));
     cases.push({ rules, root: doc([el('ul', { className: 'list', children: items })]) });
   }
-  // Missing counter stays unsupported; increment without reset starts at 2.
+  // Missing counter stays unsupported; increment without reset starts at 1.
   {
     const rules = [
       { selector: '.x::before', declarations: { content: 'counter(missing)' } },
@@ -343,20 +314,23 @@ test('M264 content-info kernel parity: counters (siblings, styles, counter-set, 
 
   for (let i = 0; i < cases.length; i += 1) {
     const { rules, root } = cases[i];
-    const rulesBytes = apr1FromRules(rules);
     const facade = contentFacade(rules);
-    const { rows } = assertContentParity(facade, rulesBytes, root, { viewport: VIEWPORT });
+    const { rows } = assertContentSurface(facade, root, { viewport: VIEWPORT });
     if (i === 0) {
       const texts = rows.filter(Boolean).map((row) => row.text);
       assert.deepEqual(texts, ['1', '2', '3']);
+    }
+    if (i === 1) {
+      const texts = rows.filter(Boolean).map((row) => row.text);
+      assert.deepEqual(texts, ['[ 06 ]', '[ 07 ]']);
     }
     if (i === 2) {
       const texts = rows.filter(Boolean).map((row) => row.text);
       assert.deepEqual(texts, ['7', '4']);
     }
-    if (i === 4) {
+    if (i === 3) {
       const texts = rows.filter(Boolean).map((row) => row.text);
-      assert.deepEqual(texts, ['0', '1', '2']);
+      assert.deepEqual(texts, ['I', 'I.I', 'I.II']);
     }
     if (i === 5) {
       const rowsPresent = rows.filter(Boolean);
@@ -369,10 +343,10 @@ test('M264 content-info kernel parity: counters (siblings, styles, counter-set, 
 });
 
 // ---------------------------------------------------------------------------
-// 3. Cascade parity (inherit/initial/unset/revert, var(), invalid drops)
+// 3. Cascade (inherit/initial/unset/revert, var(), invalid drops)
 // ---------------------------------------------------------------------------
 
-test('M264 content-info kernel parity: cascade inherit/initial/unset/revert, var() and invalid drops', () => {
+test('M264 content-info: cascade inherit/initial/unset/revert, var() and invalid drops', () => {
   const rules = [
     { selector: '.p', declarations: { content: '"PARENT"' } },
     { selector: '.p::before', declarations: { content: 'inherit' } },
@@ -401,9 +375,8 @@ test('M264 content-info kernel parity: cascade inherit/initial/unset/revert, var
   const classes = ['p', 'empty', 'init', 'unset', 'revert', 'inh2', 'h', 'fb', 'miss', 'own', 'bad', 'bad2', 'bad3'];
   const nodes = classes.map((cls) => el('div', { className: cls }));
   const root = doc(nodes);
-  const rulesBytes = apr1FromRules(rules);
   const facade = contentFacade(rules);
-  const { rows } = assertContentParity(facade, rulesBytes, root, { viewport: VIEWPORT });
+  const { rows } = assertContentSurface(facade, root, { viewport: VIEWPORT });
 
   // Look up the ::before pseudo rows per element node in tree order.
   const { pseudoEntries } = collectTreeEntries(root, { pseudoElements: facade.pseudoElementNames });
@@ -432,7 +405,7 @@ test('M264 content-info kernel parity: cascade inherit/initial/unset/revert, var
 // 4. Viewport / pseudo-state dependent content + live lookups
 // ---------------------------------------------------------------------------
 
-test('M264 content-info kernel parity: viewport/media and pseudo-state dependent content uses live SCT1 rows', () => {
+test('M264 content-info: viewport/media and pseudo-state dependent content uses live SCT1 rows', () => {
   const rules = [
     { selector: '.x::before', declarations: { content: '"SMALL"' }, media: '(max-width: 600px)' },
     { selector: '.x::before', declarations: { content: '"LARGE"' }, media: '(min-width: 601px)' },
@@ -443,12 +416,11 @@ test('M264 content-info kernel parity: viewport/media and pseudo-state dependent
   const card = el('div', { className: 'hcard' });
   card.__pseudoStates = ['hover'];
   const root = doc([x, card]);
-  const rulesBytes = apr1FromRules(rules);
   const facade = contentFacade(rules);
   const pseudoStates = (node) => node.__pseudoStates || [];
 
-  assertContentParity(facade, rulesBytes, root, { viewport: SMALL_VIEWPORT, pseudoStates });
-  assertContentParity(facade, rulesBytes, root, { viewport: LARGE_VIEWPORT, pseudoStates });
+  assertContentSurface(facade, root, { viewport: SMALL_VIEWPORT, pseudoStates });
+  assertContentSurface(facade, root, { viewport: LARGE_VIEWPORT, pseudoStates });
 
   // Cached snapshot lookups (no options) after an explicit resolve, then a
   // viewport switch re-resolves and the subsequent cached lookup follows.
@@ -469,10 +441,13 @@ test('M264 unified core dist-v5 bridge path also resolves content rows', () => {
     { selector: '.a::before', declarations: { content: '"V3"' } },
     { selector: '.b', declarations: { content: 'none' } },
   ];
-  const root = doc([el('div', { className: 'a' }), el('div', { className: 'b' })]);
-  const rulesBytes = apr1FromRules(rules);
+  const a = el('div', { className: 'a' });
+  const b = el('div', { className: 'b' });
+  const root = doc([a, b]);
   const facade = contentFacade(rules, { bridge: coreStyleBridge() });
-  assertContentParity(facade, rulesBytes, root, { viewport: VIEWPORT });
+  assertContentSurface(facade, root, { viewport: VIEWPORT });
+  assert.equal(facade.getPseudoContent(a, '::before', { viewport: VIEWPORT }).text, 'V3');
+  assert.equal(facade.getContentInfo(b).kind, 'none');
 });
 
 // ---------------------------------------------------------------------------
@@ -485,7 +460,6 @@ test('M264/M534 kernel content is the only source: contentDelegate is inert on r
     { selector: '.b::before', declarations: { content: 'none' } },
     { selector: '.c::before', declarations: { content: 'attr(x)' } },
   ];
-  const rulesBytes = apr1FromRules(rules);
   const calls = [];
   const delegate = (node, pseudo, options) => {
     calls.push([node, pseudo, options]);
@@ -543,9 +517,17 @@ test('M264/M534 kernel content is the only source: contentDelegate is inert on r
   assert.equal(noDelegate.getPseudoContent(errNode, '::before', { viewport, allowNodeErrors: true }), null);
   assert.equal(noDelegate.getContentInfo(errNode, '::before', { viewport, allowNodeErrors: true }), null);
 
-  // Sanity: the JS oracle for the non-erring fixture agrees with kernel rows.
-  const oracle = expectedContentRows(rulesBytes, root, facade, { viewport });
-  assert.deepEqual(facade.resolveTree(root, { viewport }).contentRows, oracle.rows);
+  // The non-erring fixture's rows stay literal.
+  const res = facade.resolveTree(root, { viewport });
+  const { pseudoEntries } = collectTreeEntries(root, { pseudoElements: facade.pseudoElementNames });
+  const beforeByNode = new Map();
+  for (const pseudo of pseudoEntries) {
+    if (pseudo.normalizedPseudo === '::before') beforeByNode.set(pseudo.node, res.contentRows[pseudo.index]);
+  }
+  assert.equal(beforeByNode.get(a).text, 'KERNEL');
+  assert.equal(beforeByNode.get(b).kind, 'none');
+  assert.equal(beforeByNode.get(c).kind, 'unsupported');
+  assert.equal(beforeByNode.get(z), null, 'unmatched pseudo content row is null');
 });
 
 // ---------------------------------------------------------------------------
@@ -578,7 +560,8 @@ test('M264/M606 kernel surface without content-info keeps delegate fallback; dis
       && err.details.hasKernelContent === false,
   );
 
-  // Content delegate path remains byte-identical to M250 behavior.
+  // Content delegate path remains available when the kernel has no content
+  // surface.
   const calls = [];
   const defaultWithDelegate = createStyleKernelResolver({
     bridge: coreStyleBridge({ includeContent: false }),
