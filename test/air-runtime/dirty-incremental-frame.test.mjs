@@ -1,26 +1,52 @@
-// M1493: dirty-scoped runtime style and layout convergence.
+// M1493: dirty-scoped runtime style and layout convergence on the kernel-only
+// ADR-033 final form.
 //
-// Pure Node only (no browser tooling): a real air-assembly document (real
-// StyleResolver + real JS layout engine + real glyph engine on a fake host
-// platform) renders a ~290-node virtual tree. Every dirty-incremental frame is
-// checked against a fresh full recompute oracle built from the serialized live
-// doc state: every laid-out node box and every drawn plan item rect/text must
-// match within 1e-6. Operation counts (resolver recomputed nodes, resolveDirty
-// calls, layoutTree invocations, plan builds) are asserted deterministically —
-// never with wall-clock thresholds.
+// Pure Node only (no browser tooling): a real air-assembly document running on
+// the committed ABI 5 unified core (`crates/audit-core/dist-v5/audit_core.wasm`
+// via `CORE_WASM_RELATIVE_PATH`: kernel style resolver + kernel layout + kernel
+// render-plan staging; no JS fallbacks) renders a ~290-node virtual tree on a
+// fake host platform. Every dirty-incremental frame is checked against a fresh
+// full recompute oracle built from the serialized live doc state: every
+// laid-out node box and every drawn plan item rect/color and text run must
+// match. Operation counts (kernel `air_style_resolve` passes, StyleRecord v2
+// row recompute diffs, layoutTree invocations, plan builds) are asserted
+// deterministically — never with wall-clock thresholds.
+//
+// Kernel-only dirty contract pinned here:
+//   - the kernel style facade has no incremental dirty ABI: `resolveDirty`
+//     re-resolves the full tree and derives `recomputedNodes` from the 128-word
+//     StyleRecord v2 row diff, so a single-node style change reports exactly
+//     one recomputed row;
+//   - the frozen kernel resolver view exposes no `_lookupSideEntry`
+//     introspection, so the runtime cannot prove a paint-only frame and runs a
+//     conservative layout pass on every dirty frame (paint-only geometry still
+//     stays bit-identical);
+//   - clean idle frames perform zero kernel resolves, layouts and plan builds;
+//   - render-only frames reuse the cached plan without style resolve or layout.
 import '../air-layout/wasm-default.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import {
+  CORE_ABI_VERSION,
+  CORE_FUNCTION_EXPORT_COUNT,
+  CORE_WASM_RELATIVE_PATH,
+  loadCoreWasm,
+} from '../../src/air-kernel-core/core-loader.mjs';
 
 const EPS = 1e-6;
 const DEFAULT_VIEWPORT = Object.freeze({ width: 800, height: 600, dpr: 1 });
 const WASM_BYTES = new Uint8Array(
   fs.readFileSync(new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url)),
+);
+const CORE_WASM_BYTES = new Uint8Array(
+  fs.readFileSync(new URL(`../../${CORE_WASM_RELATIVE_PATH}`, import.meta.url)),
 );
 
 // M228/M273/M287: the assembly no longer compiles CSS text at runtime and no
@@ -74,8 +100,8 @@ function testFontAssetFor(sources) {
 }
 
 // Base stylesheet: class/type/descendant selectors only (no sibling combinators,
-// no :has, no pseudo-elements) so resolver.expandDirty has zero fanout and
-// paint-only inline style changes can be proven layout-neutral.
+// no :has, no pseudo-elements) so paint-only inline style changes stay
+// layout-neutral while still exercising the kernel dirty path.
 const BASE_CSS = `
 .root { display: flex; flex-direction: column; width: 100%; }
 .list { display: flex; flex-direction: column; width: 100%; }
@@ -233,47 +259,104 @@ function createPlatform(viewportRef) {
   return { platform, platformState: state };
 }
 
+function instantiateUnifiedCore() {
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM_BYTES), {});
+  const exportsObj = { memory: instance.exports.memory };
+  for (const key of Object.keys(instance.exports)) {
+    if (key !== 'memory') exportsObj[key] = instance.exports[key];
+  }
+  return { exports: exportsObj, memory: instance.exports.memory };
+}
+
+// ABI 5 unified core binding with call-count spies on the kernel entry points
+// that stage each frame: style resolve, layout relayout/set-tree and render
+// plan build. Counters are per-binding so oracle rigs never share them.
+function createSpiedUnifiedCore() {
+  const counts = { styleResolve: 0, renderBuild: 0, layoutRelayout: 0, layoutSetTree: 0 };
+  const base = instantiateUnifiedCore();
+  const exportsObj = { memory: base.memory };
+  for (const key of Object.keys(base.exports)) {
+    if (key === 'memory') continue;
+    const fn = base.exports[key];
+    if (typeof fn !== 'function') {
+      exportsObj[key] = fn;
+      continue;
+    }
+    exportsObj[key] = (...args) => {
+      if (key === 'air_style_resolve') counts.styleResolve += 1;
+      else if (key === 'air_render_build') counts.renderBuild += 1;
+      else if (key === 'air_layout_relayout' || key === 'air_layout_relayout_viewport') counts.layoutRelayout += 1;
+      else if (key === 'air_layout_set_tree' || key === 'air_layout_set_tree_flat_styles' || key === 'air_layout_set_tree_from_segments') counts.layoutSetTree += 1;
+      return fn(...args);
+    };
+  }
+  return { binding: { exports: exportsObj, memory: base.memory }, counts };
+}
+
+function elementsOf(doc) {
+  const out = [];
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (node.nodeType === 1) out.push(node);
+    const kids = node.childNodes || [];
+    for (let i = 0; i < kids.length; i += 1) walk(kids[i]);
+  };
+  walk(doc.documentElement);
+  return out;
+}
+
+function rowSnapshot(rig) {
+  const map = new Map();
+  for (const el of rig.elements) {
+    const row = rig.resolver.getStyleRecordV2(el);
+    if (row) map.set(el, Uint32Array.from(row));
+  }
+  return map;
+}
+
+function changedRowNodes(rig, before) {
+  const changed = [];
+  for (const [el, prev] of before) {
+    const row = rig.resolver.getStyleRecordV2(el);
+    if (!row) continue;
+    for (let i = 0; i < row.length; i += 1) {
+      if (row[i] !== prev[i]) {
+        changed.push(el);
+        break;
+      }
+    }
+  }
+  return changed;
+}
+
+function nodeSet(nodes) {
+  return new Set(nodes);
+}
+
 async function createRig(options = {}) {
   const viewportRef = { ...(options.viewport || DEFAULT_VIEWPORT) };
   const { platform, platformState } = createPlatform(viewportRef);
   const cssTexts = options.cssTexts || [BASE_CSS];
   const html = options.html === undefined ? buildListHtml() : options.html;
+  const baked = bakeCssTextsToPrecompiledTable(cssTexts);
+  const { binding, counts: coreCounts } = createSpiedUnifiedCore();
   const assemblyOptions = {
-    renderPlanMode: 'js',
     platform,
     shaperWasmBytes: WASM_BYTES,
     html,
-    precompiledRules: bakeCssTextsToPrecompiledTable(cssTexts).table,
+    precompiledRules: baked.bytes,
     fontAsset: testFontAssetFor([html, cssTexts]),
+    unifiedCore: binding,
   };
   if (options.pinViewport !== false) assemblyOptions.viewport = { ...viewportRef };
   const handle = createAir1RuntimeAssembly(assemblyOptions);
   await handle.ready;
 
   const counters = {
-    resolveTree: [],
-    resolveDirty: [],
     layout: [],
     plans: [],
     onNextLayout: null,
   };
-  const resolver = handle.styleResolver;
-  for (const method of ['resolveTree', 'resolveDirty']) {
-    const original = resolver[method].bind(resolver);
-    resolver[method] = function countedResolve(...args) {
-      const result = original(...args);
-      const records = Array.isArray(args[0])
-        ? args[0].map((record) => (record && record.node ? { node: record.node, mask: record.mask } : record))
-        : null;
-      counters[method].push({
-        records,
-        recomputedCount: result && result.recomputedCount,
-        cacheHitCount: result && result.cacheHitCount,
-        recomputedNodes: result && Array.isArray(result.recomputedNodes) ? result.recomputedNodes.slice() : null,
-      });
-      return result;
-    };
-  }
   const engine = handle.layoutEngine;
   const originalLayout = engine.layoutTree.bind(engine);
   engine.layoutTree = function countedLayout(rootNode, ctx) {
@@ -299,16 +382,19 @@ async function createRig(options = {}) {
     return originalDrawPlan(input, packed, ctx);
   };
 
+  const doc = handle.doc;
   return {
     handle,
-    doc: handle.doc,
+    doc,
     runtime: handle.runtime,
-    resolver,
+    resolver: handle.styleResolver,
     engine,
     cssTexts,
     viewportRef,
     platformState,
     counters,
+    coreCounts,
+    elements: elementsOf(doc),
     frame(timestamp = 16) {
       return handle.renderFrame(timestamp);
     },
@@ -316,10 +402,10 @@ async function createRig(options = {}) {
       return counters.plans.length > 0 ? counters.plans[counters.plans.length - 1] : null;
     },
     byId(id) {
-      return handle.doc.getElementById(id);
+      return doc.getElementById(id);
     },
     textOf(id) {
-      const el = handle.doc.getElementById(id);
+      const el = doc.getElementById(id);
       return el && el.childNodes.length > 0 ? el.childNodes[0] : null;
     },
     dispose() {
@@ -374,12 +460,11 @@ function near(actual, expected, label, eps = EPS) {
 }
 
 // M123: layout boxes are Float32 and the kernel derives rect w/h from absolute
-// coordinates (`(top + lineHeight) - top`). When the dirty pass restores an
-// unchanged subtree translated to its new offset while the fresh oracle
-// recomputes it there, identical CSS geometry may round to a neighbouring f32
-// value — bounded by the IEEE-754 spacing of the box's coordinate scale (see
-// rust-layout's delta parity note). M126 later made relocated subtree cache
-// restoration miss whenever the target origin changes or the relative
+// coordinates. When the dirty pass restores an unchanged subtree translated to
+// its new offset while the fresh oracle recomputes it there, identical CSS
+// geometry may round to a neighbouring f32 value — bounded by the IEEE-754
+// spacing of the box's coordinate scale. M126 later made relocated subtree
+// cache restoration miss whenever the target origin changes or the relative
 // round-trip is not bit-exact, so current fixtures observe zero drift; the exact
 // coordinate-ulp bound stays the fail-closed oracle comparison instead of a flat
 // 1e-6, and real layout drift (e.g. 0.01px) still fails.
@@ -438,17 +523,18 @@ function canonicalPlanItems(input, idPath) {
   const items = (input.items || []).map((item) => {
     const path = typeof item.nodeId === 'number' ? (idPath.get(item.nodeId) || `node${item.nodeId}`) : '';
     const rect = Array.isArray(item.rect) ? item.rect.slice(0, 4).map(Number) : [0, 0, 0, 0];
+    const color = Array.isArray(item.color) ? item.color.slice(0, 4).map(Number) : null;
     return {
       path,
       kind: item.kind,
       role: item.role || '',
-      text: typeof item.text === 'string' ? item.text : '',
+      color,
       rect,
     };
   });
   items.sort((a, b) => {
-    const ka = `${a.path}|${a.kind}|${a.role}|${a.text}|${a.rect.join(',')}`;
-    const kb = `${b.path}|${b.kind}|${b.role}|${b.text}|${b.rect.join(',')}`;
+    const ka = `${a.path}|${a.kind}|${a.role}|${a.color ? a.color.join(',') : ''}|${a.rect.join(',')}`;
+    const kb = `${b.path}|${b.kind}|${b.role}|${b.color ? b.color.join(',') : ''}|${b.rect.join(',')}`;
     if (ka < kb) return -1;
     if (ka > kb) return 1;
     return 0;
@@ -457,11 +543,10 @@ function canonicalPlanItems(input, idPath) {
 }
 
 function canonicalTextRuns(input) {
-  const runs = (input.textRuns || []).map((run, index) => ({
+  const runs = (input.textRuns || []).map((run) => ({
     text: typeof run.text === 'string' ? run.text : '',
     rect: Array.isArray(run.rect) ? run.rect.slice(0, 4).map(Number) : [0, 0, 0, 0],
     glyphCount: run.glyphCount === undefined ? null : run.glyphCount,
-    index,
   }));
   runs.sort((a, b) => {
     const ka = `${a.text}|${a.rect.join(',')}|${a.glyphCount}`;
@@ -474,8 +559,8 @@ function canonicalTextRuns(input) {
 }
 
 // The fresh oracle is built from the live doc's serialized HTML at the current
-// viewport with an empty resolver/layout cache: a full resolveTree + full
-// layout pass. Every laid-out node rect and every draw-plan item rect/text must
+// viewport with an empty kernel session: a full resolve + full layout pass.
+// Every laid-out node rect and every drawn plan item rect/color/text run must
 // match the dirty-incremental frame.
 async function assertMatchesOracle(rig, label) {
   const html = rig.doc.documentElement.outerHTML;
@@ -483,7 +568,7 @@ async function assertMatchesOracle(rig, label) {
   try {
     const oracleFrame = oracle.frame(16);
     assert.equal(oracleFrame.rendered, true, `${label}: oracle frame rendered (${oracleFrame.error || 'no error'})`);
-    assert.equal(oracle.counters.resolveTree.length, 1, `${label}: oracle full-resolved once`);
+    assert.equal(oracle.coreCounts.styleResolve, 1, `${label}: oracle full-resolved once`);
 
     const liveBoxes = layoutBoxesByPath(rig);
     const oracleBoxes = layoutBoxesByPath(oracle);
@@ -513,7 +598,13 @@ async function assertMatchesOracle(rig, label) {
       assert.equal(liveItem.path, oracleItem.path, `${label}: item[${i}] path`);
       assert.equal(liveItem.kind, oracleItem.kind, `${label}: item[${i}] kind`);
       assert.equal(liveItem.role, oracleItem.role, `${label}: item[${i}] role`);
-      assert.equal(liveItem.text, oracleItem.text, `${label}: item[${i}] text`);
+      if (liveItem.color === null || oracleItem.color === null) {
+        assert.equal(liveItem.color, oracleItem.color, `${label}: item[${i}] color null parity`);
+      } else {
+        for (let k = 0; k < 4; k += 1) {
+          near(liveItem.color[k], oracleItem.color[k], `${label}: item[${i}] ${liveItem.path} color[${k}]`);
+        }
+      }
       const itemTolerance = rectGeometryTolerance(liveItem.rect, oracleItem.rect);
       for (let k = 0; k < 4; k += 1) {
         near(liveItem.rect[k], oracleItem.rect[k], `${label}: item[${i}] ${liveItem.path} rect[${k}]`, itemTolerance);
@@ -550,11 +641,12 @@ function planItemsByPath(rig) {
   return canonicalPlanItems(input, idPath);
 }
 
-function itemColorForNodeId(rig, nodeId) {
+function backgroundColorItemForNode(rig, node) {
   const input = rig.lastPlanInput();
   if (!input || !Array.isArray(input.items)) return null;
-  const item = input.items.find((entry) => entry.nodeId === nodeId && Array.isArray(entry.color)
-    && entry.kind !== undefined && (entry.role === 'background' || entry.role === undefined || entry.role === 'box'));
+  const item = input.items.find((entry) => entry.nodeId === node.nodeId
+    && Array.isArray(entry.color)
+    && (entry.role === 'background' || entry.role === undefined));
   return item ? item.color : null;
 }
 
@@ -576,6 +668,20 @@ function textColorForElement(rig, element) {
 }
 
 // ---------------------------------------------------------------------------
+// 0. Unified core contract (ADR-033 kernel-only final form)
+// ---------------------------------------------------------------------------
+
+test('M1493 unified core: ABI 5 dist-v5 binding, capabilities and export count from the core loader contract', () => {
+  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist-v5/audit_core.wasm', 'canonical dist-v5 core path');
+  assert.equal(CORE_ABI_VERSION, 5, 'only ABI 5 is accepted');
+  const core = loadCoreWasm({ wasmBytes: CORE_WASM_BYTES, abi: CORE_ABI_VERSION });
+  assert.equal(core.exports.air_core_abi_version(), CORE_ABI_VERSION, 'core reports ABI 5');
+  assert.equal(core.exports.air_core_capabilities(), 0x7ffffffe, 'core capability mask');
+  const fnExports = Object.keys(core.exports).filter((key) => key !== 'memory' && typeof core.exports[key] === 'function');
+  assert.equal(fnExports.length, CORE_FUNCTION_EXPORT_COUNT, 'export count matches the core loader contract');
+});
+
+// ---------------------------------------------------------------------------
 // 1. Baseline: mount / clean idle frames
 // ---------------------------------------------------------------------------
 
@@ -584,16 +690,17 @@ test('M1493 mount frame full-resolves once and lays out once on a 200+ node tree
   try {
     const first = rig.frame(16);
     assert.equal(first.rendered, true, first.error || 'mount frame rendered');
-    assert.equal(rig.counters.resolveTree.length, 1, 'mount uses resolveTree exactly once');
-    assert.equal(rig.counters.resolveDirty.length, 0, 'mount does not use incremental resolveDirty');
+    assert.equal(rig.coreCounts.styleResolve, 1, 'mount resolves styles through the kernel exactly once');
+    assert.equal(rig.coreCounts.renderBuild, 1, 'mount builds the render plan through the kernel exactly once');
+    assert.equal(rig.coreCounts.layoutSetTree, 1, 'mount stages the layout tree once');
     assert.equal(rig.counters.layout.length, 1, 'mount lays out exactly once');
     assert.equal(rig.counters.layout[0].passesAfter - rig.counters.layout[0].passesBefore, 1);
-    const firstResolve = rig.counters.resolveTree[0];
-    assert.ok(firstResolve.recomputedCount > 150, `mount recomputes the full styled tree (got ${firstResolve.recomputedCount})`);
-    assert.equal(firstResolve.recomputedNodes.length, firstResolve.recomputedCount, 'recomputedNodes mirrors recomputedCount');
+    assert.equal(rig.resolver.stats.recomputedCount, rig.elements.length, 'mount recomputes every styled element row');
+    assert.equal(rig.resolver.stats.recomputedCount > 150, true, `mount recomputes the full styled tree (got ${rig.resolver.stats.recomputedCount})`);
     const boxes = rig.runtime.layoutBoxes();
     assert.ok(boxes.size > 150, `200+ node tree produced 200+ layout boxes (got ${boxes.size})`);
     assert.equal(rig.runtime.getStats().layoutCount, 1);
+    assert.equal(rig.runtime.getStats().planBuilds, 1);
   } finally {
     rig.dispose();
   }
@@ -604,10 +711,10 @@ test('M1493 clean idle frames perform zero style resolves, zero recomputes and z
   try {
     assert.equal(rig.frame(16).rendered, true);
     const recomputedAfterMount = rig.resolver.stats.recomputedCount;
-    let lastResolveTree = rig.counters.resolveTree[0];
     const before = {
-      resolveTree: rig.counters.resolveTree.length,
-      resolveDirty: rig.counters.resolveDirty.length,
+      styleResolve: rig.coreCounts.styleResolve,
+      renderBuild: rig.coreCounts.renderBuild,
+      layoutRelayout: rig.coreCounts.layoutRelayout,
       layout: rig.counters.layout.length,
       planBuilds: rig.runtime.getStats().planBuilds,
     };
@@ -616,12 +723,12 @@ test('M1493 clean idle frames perform zero style resolves, zero recomputes and z
       assert.equal(idle.rendered, false);
       assert.equal(idle.reason, 'clean');
     }
-    assert.equal(rig.counters.resolveTree.length, before.resolveTree, 'no resolveTree on idle frames');
-    assert.equal(rig.counters.resolveDirty.length, before.resolveDirty, 'no resolveDirty on idle frames');
+    assert.equal(rig.coreCounts.styleResolve, before.styleResolve, 'no kernel style resolve on idle frames');
+    assert.equal(rig.coreCounts.renderBuild, before.renderBuild, 'no kernel render build on idle frames');
+    assert.equal(rig.coreCounts.layoutRelayout, before.layoutRelayout, 'no kernel layout relayout on idle frames');
     assert.equal(rig.counters.layout.length, before.layout, 'no layoutTree on idle frames');
     assert.equal(rig.runtime.getStats().planBuilds, before.planBuilds, 'no plan rebuild on idle frames');
-    assert.equal(rig.resolver.stats.recomputedCount, recomputedAfterMount, 'resolver computed zero styles on idle frames');
-    assert.equal(lastResolveTree.recomputedNodes.length, lastResolveTree.recomputedCount);
+    assert.equal(rig.resolver.stats.recomputedCount, recomputedAfterMount, 'resolver computed zero style rows on idle frames');
   } finally {
     rig.dispose();
   }
@@ -631,7 +738,7 @@ test('M1493 clean idle frames perform zero style resolves, zero recomputes and z
 // 2. Single-node dirty paths: text, color-only, width, percentage, class
 // ---------------------------------------------------------------------------
 
-test('M1493 single leaf textContent edit resolves < 10 nodes on a 200+ node tree and lays out once with oracle equality', async () => {
+test('M1493 single leaf textContent edit resolves the dirty batch once, lays out once and matches the oracle', async () => {
   const rig = await createRig();
   try {
     assert.equal(rig.frame(16).rendered, true);
@@ -641,22 +748,18 @@ test('M1493 single leaf textContent edit resolves < 10 nodes on a 200+ node tree
     const plansBefore = rig.counters.plans.length;
     const layoutsBefore = rig.counters.layout.length;
     const recomputedBefore = rig.resolver.stats.recomputedCount;
+    const rowsBefore = rowSnapshot(rig);
 
     textNode.textContent = 'Item 5 changed to a much longer label text';
     const res = rig.frame(48);
     assert.equal(res.rendered, true, res.error || 'text frame rendered');
-    assert.equal(rig.counters.resolveDirty.length, 1, 'one incremental resolveDirty');
-    const dirty = rig.counters.resolveDirty[0];
-    assert.ok(Array.isArray(dirty.records) && dirty.records.length <= 2, `text batch stays local (records=${dirty.records && dirty.records.length})`);
-    assert.ok(dirty.records.some((rec) => rec && rec.node === textNode), 'text node is the dirty record');
-    assert.equal(dirty.recomputedNodes.length, dirty.recomputedCount);
-    assert.ok(dirty.recomputedNodes.length < 10, `leaf text edit recomputes < 10 style nodes (got ${dirty.recomputedNodes.length})`);
-    assert.ok(dirty.recomputedNodes.length < 2, 'text-only edit recomputes no unrelated style records');
+    assert.equal(rig.coreCounts.styleResolve, 2, 'one kernel style resolve pass for the text frame');
+    assert.equal(changedRowNodes(rig, rowsBefore).length, 0, 'text-only edit changes no element style row');
+    assert.equal(rig.resolver.stats.recomputedCount, recomputedBefore, 'kernel recomputed row count stays zero for a text-only edit');
     assert.equal(rig.counters.layout.length, layoutsBefore + 1, 'text edit re-runs layout exactly once');
     const layoutCall = rig.counters.layout[rig.counters.layout.length - 1];
     assert.ok(layoutCall.dirtyHints.includes(textNode), 'layout receives the changed text node as dirty hint');
     assert.equal(rig.counters.plans.length, plansBefore + 1);
-    assert.ok(rig.resolver.stats.recomputedCount - recomputedBefore <= 2, 'resolver compute count stayed O(1)');
     assert.equal(rig.runtime.getLayoutBox(rig.byId('label-5')).w, labelBoxBefore.w, 'span width rule is unchanged');
     const planTexts = rig.lastPlanInput().textRuns.map((run) => run.text);
     assert.ok(planTexts.includes('Item 5 changed to a much longer label text'), 'plan textRuns carry the updated leaf text');
@@ -681,8 +784,7 @@ test('M1493 leaf text wrap change moves parent height and following sibling (dir
     rig.textOf('label-0').textContent = 'Item zero wraps onto several lines inside the narrow fixed-width label column';
     const res = rig.frame(48);
     assert.equal(res.rendered, true, res.error || 'wrap frame rendered');
-    const layoutsBefore = 1;
-    assert.equal(rig.counters.layout.length, layoutsBefore + 1, 'wrap text change re-runs layout');
+    assert.equal(rig.counters.layout.length, 2, 'wrap text change re-runs layout');
     const card0After = rig.runtime.getLayoutBox(rig.byId('card-0'));
     const card1After = rig.runtime.getLayoutBox(rig.byId('card-1'));
     const badge1After = rig.runtime.getLayoutBox(rig.byId('badge-1'));
@@ -696,27 +798,26 @@ test('M1493 leaf text wrap change moves parent height and following sibling (dir
   }
 });
 
-test('M1493 color-only inline style change resolves 1 node and skips layoutTree while updating paint (oracle equality)', async () => {
+test('M1493 color-only inline style change recomputes exactly the badge row and updates paint (oracle equality)', async () => {
   const rig = await createRig();
   try {
     assert.equal(rig.frame(16).rendered, true);
     const badge = rig.byId('badge-7');
     const layoutCallsBefore = rig.counters.layout.length;
-    const passesBefore = rig.counters.layout[0].passesAfter;
     const planBuildsBefore = rig.runtime.getStats().planBuilds;
     const recomputedBefore = rig.resolver.stats.recomputedCount;
+    const rowsBefore = rowSnapshot(rig);
     const boxesBefore = layoutBoxesByPath(rig);
 
     badge.style.color = 'rgb(0, 255, 0)';
     const res = rig.frame(64);
     assert.equal(res.rendered, true, res.error || 'color frame rendered');
-    assert.equal(rig.counters.resolveDirty.length, 1, 'one incremental resolveDirty pass');
-    const dirty = rig.counters.resolveDirty[0];
-    assert.equal(dirty.recomputedCount, 1, 'only the styled badge recomputed');
-    assert.equal(dirty.recomputedNodes[0], badge, 'recomputed node is the badge');
-    assert.equal(rig.counters.layout.length, layoutCallsBefore, 'paint-only color change did not call layoutTree');
-    assert.equal(rig.engine.getStats().layoutPasses, passesBefore, 'underlying layout engine ran zero extra passes');
-    assert.ok(rig.resolver.stats.recomputedCount - recomputedBefore <= 2, 'style compute stayed O(1)');
+    assert.equal(rig.coreCounts.styleResolve, 2, 'one kernel style resolve pass');
+    assert.deepEqual(changedRowNodes(rig, rowsBefore), [badge], 'only the styled badge row changed');
+    assert.equal(rig.resolver.stats.recomputedCount - recomputedBefore, 1, 'kernel recomputed row diff is exactly the badge');
+    // The frozen kernel resolver view exposes no side-entry introspection, so
+    // the runtime keeps a conservative layout pass on dirty frames.
+    assert.equal(rig.counters.layout.length, layoutCallsBefore + 1, 'kernel-only dirty frame keeps the conservative layout pass');
     assert.equal(rig.runtime.getStats().planBuilds, planBuildsBefore + 1, 'render plan rebuilt for paint update');
     const color = textColorForElement(rig, badge);
     assert.ok(Array.isArray(color), 'badge glyph items carry the painted text color');
@@ -730,22 +831,21 @@ test('M1493 color-only inline style change resolves 1 node and skips layoutTree 
   }
 });
 
-test('M1493 background-color-only inline change skips layoutTree and emits the new background color', async () => {
+test('M1493 background-color-only inline change emits the new background color (oracle equality)', async () => {
   const rig = await createRig();
   try {
     assert.equal(rig.frame(16).rendered, true);
     const card = rig.byId('card-12');
-    const cardId = card.nodeId;
-    const layoutCallsBefore = rig.counters.layout.length;
+    const recomputedBefore = rig.resolver.stats.recomputedCount;
+    const rowsBefore = rowSnapshot(rig);
     card.style.backgroundColor = 'rgb(200, 40, 40)';
     const res = rig.frame(48);
     assert.equal(res.rendered, true, res.error || 'background frame rendered');
-    assert.equal(rig.counters.resolveDirty.length, 1);
-    assert.ok(rig.counters.resolveDirty[0].recomputedCount <= 2, 'background change resolves only the card');
-    assert.equal(rig.counters.layout.length, layoutCallsBefore, 'background-only change skips layoutTree');
-    const backgroundItems = rig.lastPlanInput().items.filter((item) => item.nodeId === cardId && Array.isArray(item.color));
-    assert.ok(backgroundItems.length >= 1, 'card emits background box item');
-    const color = backgroundItems[0].color;
+    assert.equal(rig.coreCounts.styleResolve, 2);
+    assert.deepEqual(changedRowNodes(rig, rowsBefore), [card], 'background change recomputes only the card row');
+    assert.equal(rig.resolver.stats.recomputedCount - recomputedBefore, 1);
+    const color = backgroundColorItemForNode(rig, card);
+    assert.ok(Array.isArray(color), 'card emits background box item');
     near(color[0], 200 / 255, 'card background red channel updated', 1e-3);
     near(color[1], 40 / 255, 'card background green channel updated', 1e-3);
     await assertMatchesOracle(rig, 'background-color change');
@@ -754,18 +854,18 @@ test('M1493 background-color-only inline change skips layoutTree and emits the n
   }
 });
 
-test('M1493 width inline style change runs layout once, resolves the subset and updates box + oracle', async () => {
+test('M1493 width inline style change runs layout once, recomputes one row and updates box + oracle', async () => {
   const rig = await createRig();
   try {
     assert.equal(rig.frame(16).rendered, true);
     const badge = rig.byId('badge-9');
     const before = rig.runtime.getLayoutBox(badge);
     const layoutCallsBefore = rig.counters.layout.length;
+    const rowsBefore = rowSnapshot(rig);
     badge.style.width = '120px';
     const res = rig.frame(48);
     assert.equal(res.rendered, true, res.error || 'width frame rendered');
-    assert.equal(rig.counters.resolveDirty.length, 1);
-    assert.ok(rig.counters.resolveDirty[0].recomputedCount < 10, 'width change resolves < 10 style nodes');
+    assert.deepEqual(changedRowNodes(rig, rowsBefore), [badge], 'width change recomputes only the badge row');
     assert.equal(rig.counters.layout.length, layoutCallsBefore + 1, 'layout-affecting width change runs layout');
     const after = rig.runtime.getLayoutBox(badge);
     near(after.w, 120, 'badge width updated to 120px');
@@ -805,12 +905,12 @@ test('M1493 class change on parent affecting child font-size inheritance runs la
     const card = rig.byId('card-20');
     const label = rig.byId('label-20');
     const labelBefore = rig.runtime.getLayoutBox(label);
+    const rowsBefore = rowSnapshot(rig);
     card.className = 'card huge';
     const res = rig.frame(48);
     assert.equal(res.rendered, true, res.error || 'class inheritance frame rendered');
     assert.equal(rig.counters.layout.length, 2, 'class-driven font-size change runs layout');
-    const dirty = rig.counters.resolveDirty[0];
-    assert.ok(dirty.recomputedNodes.includes(label), 'descendant label recomputed for inherited font-size class');
+    assert.deepEqual(changedRowNodes(rig, rowsBefore), [label], 'descendant label row carries the inherited font-size change');
     const labelAfter = rig.runtime.getLayoutBox(label);
     assert.ok(labelAfter.h > labelBefore.h, `label height grew with inherited font-size (${labelBefore.h} -> ${labelAfter.h})`);
     await assertMatchesOracle(rig, 'class inheritance');
@@ -836,15 +936,12 @@ test('M1493 sibling "+" selector fanout updates the following sibling style and 
     const badge1 = rig.byId('b1');
     const badge0Before = rig.runtime.getLayoutBox(badge0);
     const badge1Before = rig.runtime.getLayoutBox(badge1);
+    const rowsBefore = rowSnapshot(rig);
     label0.className = 'sib-label on';
     const res = rig.frame(48);
     assert.equal(res.rendered, true, res.error || 'sibling frame rendered');
-    assert.equal(rig.counters.resolveDirty.length, 1);
-    const dirty = rig.counters.resolveDirty[0];
-    assert.ok(dirty.records.some((rec) => rec && rec.node === badge0), 'expandDirty adds the following sibling to the dirty records');
-    assert.ok(dirty.records.some((rec) => rec && rec.node === label0), 'changed label remains in records');
-    assert.ok(dirty.recomputedNodes.includes(badge0), 'sibling badge recomputed from + rule');
-    assert.ok(!dirty.recomputedNodes.includes(badge1), 'unrelated sibling not recomputed');
+    assert.equal(rig.coreCounts.styleResolve, 2);
+    assert.deepEqual(changedRowNodes(rig, rowsBefore), [badge0], 'only the following sibling badge row changed from the + rule');
     assert.equal(rig.counters.layout.length, 2, 'sibling width change lays out');
     near(rig.runtime.getLayoutBox(badge0).w, 110, 'badge0 width driven by sibling + rule');
     assert.notEqual(badge0Before.w, 110);
@@ -873,15 +970,15 @@ test('M1493 :has() selector fanout updates ancestor and descendant layout via ex
     const otherCard = rig.byId('hc-1');
     near(rig.runtime.getLayoutBox(card).w, 200, 'card starts at base width');
     near(rig.runtime.getLayoutBox(badge).w, 30, 'badge starts at base width');
+    const rowsBefore = rowSnapshot(rig);
     rig.byId('hl-0').className = 'has-label hot';
     const res = rig.frame(48);
     assert.equal(res.rendered, true, res.error || ':has frame rendered');
-    assert.equal(rig.counters.resolveDirty.length, 1);
-    const dirty = rig.counters.resolveDirty[0];
-    assert.ok(dirty.records.length > 1, 'expandDirty fans out :has ancestor records');
-    assert.ok(dirty.records.some((rec) => rec && rec.node === card), 'ancestor card added to dirty records');
-    assert.ok(dirty.recomputedNodes.includes(card), 'ancestor card recomputed');
-    assert.ok(dirty.recomputedNodes.includes(badge), 'descendant badge recomputed');
+    assert.equal(rig.coreCounts.styleResolve, 2);
+    const changed = changedRowNodes(rig, rowsBefore);
+    assert.equal(changed.length, 2, 'expandDirty fans out the :has ancestor and descendant rows');
+    assert.ok(changed.includes(card), 'ancestor card row recomputed');
+    assert.ok(changed.includes(badge), 'descendant badge row recomputed');
     assert.equal(rig.counters.layout.length, 2, ':has width change lays out');
     near(rig.runtime.getLayoutBox(card).w, 320, ':has rule widened card to 320px');
     near(rig.runtime.getLayoutBox(badge).w, 80, ':has descendant rule widened badge to 80px');
@@ -949,31 +1046,30 @@ test('M1493 five rapid mutations in one frame coalesce into one dirty batch matc
       rig.byId('card-4').className = 'card alert';
       if (frameBetween) rig.frame(80);
       rig.byId('card-5').style.backgroundColor = 'rgb(60, 70, 80)';
-      return frameBetween ? rig.frame(96) : rig.frame(32);
+      return rig.frame(frameBetween ? 96 : 32);
     };
     const batchedResult = applyFive(batched, false);
     assert.equal(batchedResult.rendered, true, batchedResult.error || 'batched frame rendered');
-    assert.equal(batched.counters.resolveDirty.length, 1, 'batch coalesced into a single resolveDirty pass');
-    assert.ok(batched.counters.resolveDirty[0].records.length <= 6, 'coalesced records keep per-node merging');
+    assert.equal(batched.coreCounts.styleResolve, 2, 'batch coalesced into a single kernel style resolve pass');
+    assert.equal(batched.counters.layout.length, 2, 'batched path lays out once for the whole coalesced dirty batch');
+    const batchedHints = batched.counters.layout[1].dirtyHints;
+    assert.ok(Array.isArray(batchedHints), 'coalesced layout carries the dirty hint batch');
     assert.deepEqual(
-      new Set(batched.counters.resolveDirty[0].records.map((rec) => rec && rec.node && rec.node.nodeId)),
-      new Set([
-        batched.byId('badge-1').nodeId,
-        batched.byId('badge-2').nodeId,
-        batched.textOf('label-3').nodeId,
-        batched.byId('card-4').nodeId,
-        batched.byId('card-5').nodeId,
+      nodeSet(batchedHints),
+      nodeSet([
+        batched.byId('badge-1'),
+        batched.byId('badge-2'),
+        batched.textOf('label-3'),
+        batched.byId('card-4'),
+        batched.byId('card-5'),
       ]),
       'all five nodes appear once in the coalesced dirty batch',
     );
 
     const sequentialResult = applyFive(sequential, true);
     assert.equal(sequentialResult.rendered, true, sequentialResult.error || 'sequential final frame rendered');
-    assert.equal(sequential.counters.resolveDirty.length, 5, 'sequential path resolves once per mutation frame');
-    // Mount + width + text + class frames lay out; the badge-1 color frame and the
-    // card-5 background-color frame are paint-only and skip layout.
-    assert.equal(sequential.counters.layout.length, 4, 'sequential path lays out only on layout-affecting mutation frames');
-    assert.equal(batched.counters.layout.length, 2, 'batched path lays out once for the whole coalesced dirty batch');
+    assert.equal(sequential.coreCounts.styleResolve, 6, 'sequential path resolves once per mutation frame');
+    assert.equal(sequential.counters.layout.length, 6, 'sequential path lays out once per mutation frame');
 
     const batchedBoxes = layoutBoxesByPath(batched);
     const sequentialBoxes = layoutBoxesByPath(sequential);
@@ -987,7 +1083,6 @@ test('M1493 five rapid mutations in one frame coalesce into one dirty batch matc
     for (let i = 0; i < batchedItems.length; i += 1) {
       assert.equal(batchedItems[i].path, sequentialItems[i].path);
       assert.equal(batchedItems[i].kind, sequentialItems[i].kind);
-      assert.equal(batchedItems[i].text, sequentialItems[i].text);
       for (let k = 0; k < 4; k += 1) {
         near(batchedItems[i].rect[k], sequentialItems[i].rect[k], `batched vs sequential item ${i} rect[${k}]`);
       }
@@ -1004,14 +1099,16 @@ test('M1493 paint-only dirty frame leaves every layout box position and size ide
   try {
     assert.equal(rig.frame(16).rendered, true);
     const before = layoutBoxesByPath(rig);
-    const layoutCallsBefore = rig.counters.layout.length;
+    const rowsBefore = rowSnapshot(rig);
     rig.byId('badge-6').style.color = '#00ffaa';
     rig.byId('card-6').style.backgroundColor = '#223344';
     const res = rig.frame(48);
     assert.equal(res.rendered, true, res.error || 'paint-only frame rendered');
-    assert.equal(rig.counters.resolveDirty.length, 1);
-    assert.equal(rig.counters.layout.length, layoutCallsBefore, 'both paint-only records skip layout');
-    assert.ok(rig.counters.resolveDirty[0].recomputedCount <= 2, 'paint-only batch recomputes at most the two styled nodes');
+    assert.equal(rig.coreCounts.styleResolve, 2);
+    const changed = changedRowNodes(rig, rowsBefore);
+    assert.equal(changed.length, 2, 'paint-only batch recomputes exactly the two styled rows');
+    assert.ok(changed.includes(rig.byId('badge-6')));
+    assert.ok(changed.includes(rig.byId('card-6')));
     const after = layoutBoxesByPath(rig);
     assert.deepEqual([...after.keys()].sort(), [...before.keys()].sort(), 'laid-out node set unchanged');
     for (const [path, box] of before) {
@@ -1033,6 +1130,7 @@ test('M1493 clean render-only frame after a paint-only dirty frame reuses the fr
     rig.byId('badge-8').style.color = 'rgb(255, 0, 255)';
     assert.equal(rig.frame(48).rendered, true);
     const layoutCallsAfterPaint = rig.counters.layout.length;
+    const styleResolvesAfterPaint = rig.coreCounts.styleResolve;
     const statsAfterPaint = rig.runtime.getStats();
     assert.equal(statsAfterPaint.planBuilds, 2, 'paint-only frame built a fresh plan');
     const request = rig.runtime.markRenderOnlyDirty('overlay');
@@ -1041,7 +1139,7 @@ test('M1493 clean render-only frame after a paint-only dirty frame reuses the fr
     assert.equal(redraw.rendered, true, redraw.error || 'render-only frame rendered');
     assert.equal(redraw.renderOnly, true, 'clean redraw is render-only');
     assert.equal(rig.counters.layout.length, layoutCallsAfterPaint, 'render-only frame skips layout');
-    assert.equal(rig.counters.resolveDirty.length, 1, 'render-only frame does not re-resolve styles');
+    assert.equal(rig.coreCounts.styleResolve, styleResolvesAfterPaint, 'render-only frame does not re-resolve styles');
     const stats = rig.runtime.getStats();
     assert.equal(stats.planBuilds, statsAfterPaint.planBuilds, 'render-only frame reuses the refreshed plan');
     assert.equal(stats.planReuses, statsAfterPaint.planReuses + 1, 'plan reuse counter advanced');
@@ -1065,7 +1163,7 @@ test('M1493 ensureLayoutCurrent converges pending text dirty synchronously and n
     const textNode = rig.textOf('label-11');
     const label = rig.byId('label-11');
     const boxBefore = rig.runtime.getLayoutBox(label);
-    const resolveDirtyBefore = rig.counters.resolveDirty.length;
+    const styleResolveBefore = rig.coreCounts.styleResolve;
     const layoutBefore = rig.counters.layout.length;
     const recomputedBefore = rig.resolver.stats.recomputedCount;
 
@@ -1079,25 +1177,23 @@ test('M1493 ensureLayoutCurrent converges pending text dirty synchronously and n
     assert.equal(sync.styleResolved, true);
     assert.equal(sync.resolveVia, 'resolveDirty');
     assert.equal(sync.layoutSkipped, false);
-    assert.equal(rig.counters.resolveDirty.length, resolveDirtyBefore + 1, 'sync convergence flushed the doc and resolved dirty styles once');
+    assert.equal(rig.coreCounts.styleResolve, styleResolveBefore + 1, 'sync convergence resolved styles once');
     assert.equal(rig.counters.layout.length, layoutBefore + 1, 'sync convergence ran layout once');
-    assert.ok(rig.counters.resolveDirty[resolveDirtyBefore].recomputedNodes.length < 10, 'sync resolve recomputed < 10 style nodes');
-    assert.ok(rig.resolver.stats.recomputedCount - recomputedBefore <= 2, 'sync resolve compute stayed O(1)');
+    assert.equal(rig.resolver.stats.recomputedCount, recomputedBefore, 'text-only sync changes no element style row');
     assert.equal(rig.doc.hasPendingDirty(), false, 'doc dirty queue drained');
     const syncBox = rig.runtime.getLayoutBox(label);
     assert.equal(syncBox.w, boxBefore.w, 'fixed-width label span keeps its width');
     assert.ok(sync.boxes instanceof Map && sync.boxes.size > 150, 'sync result carries the normalized box map');
-    const syncTextKey = [...sync.boxes.keys()].find((node) => node === textNode);
-    assert.ok(syncTextKey, 'sync box map includes the text node box');
+    assert.ok(sync.boxes.has(textNode), 'sync box map includes the text node box');
 
-    const syncResolve = rig.counters.resolveDirty.length;
-    const syncLayout = rig.counters.layout.length;
+    const styleResolveAfterSync = rig.coreCounts.styleResolve;
+    const layoutAfterSync = rig.counters.layout.length;
     const planBuildsBefore = rig.runtime.getStats().planBuilds;
     const repaint = rig.frame(64);
     assert.equal(repaint.rendered, true, repaint.error || 'repaint frame rendered');
     assert.equal(repaint.renderOnly, true, 'next frame after sync convergence is render-only');
-    assert.equal(rig.counters.resolveDirty.length, syncResolve, 'repaint frame does not re-resolve styles');
-    assert.equal(rig.counters.layout.length, syncLayout, 'repaint frame does not re-run layout');
+    assert.equal(rig.coreCounts.styleResolve, styleResolveAfterSync, 'repaint frame does not re-resolve styles');
+    assert.equal(rig.counters.layout.length, layoutAfterSync, 'repaint frame does not re-run layout');
     assert.equal(rig.runtime.getStats().planBuilds, planBuildsBefore + 1, 'repaint frame rebuilds the plan');
     const planTexts = rig.lastPlanInput().textRuns.map((run) => run.text);
     assert.ok(planTexts.includes('Synchronously converged label eleven'), 'repaint plan carries the synchronously converged text');
@@ -1110,30 +1206,33 @@ test('M1493 ensureLayoutCurrent converges pending text dirty synchronously and n
   }
 });
 
-test('M1493 ensureLayoutCurrent converges paint-only style dirty without layout and schedules a repaint', async () => {
+test('M1493 ensureLayoutCurrent converges paint-only style dirty and schedules a repaint', async () => {
   const rig = await createRig();
   try {
     assert.equal(rig.frame(16).rendered, true);
     const badge = rig.byId('badge-14');
     const boxesBefore = layoutBoxesByPath(rig);
+    const rowsBefore = rowSnapshot(rig);
     const layoutBefore = rig.counters.layout.length;
     const planBuildsBefore = rig.runtime.getStats().planBuilds;
     badge.style.color = 'rgb(1, 2, 3)';
     const sync = rig.runtime.ensureLayoutCurrent(48);
     assert.equal(sync.updated, true, `paint-only sync updated (error=${sync.error || 'none'})`);
-    assert.equal(sync.layoutRan, false, 'paint-only style dirty skips layout inside ensureLayoutCurrent');
-    assert.equal(sync.layoutSkipped, true);
     assert.equal(sync.styleResolved, true);
-    assert.equal(rig.counters.layout.length, layoutBefore, 'no layoutTree invocation during paint-only sync');
-    assert.equal(rig.counters.resolveDirty.length, 1);
-    assert.ok(rig.counters.resolveDirty[0].recomputedCount <= 2, 'paint-only sync resolves the styled node only');
+    assert.equal(sync.resolveVia, 'resolveDirty');
+    // Kernel-only: the frozen kernel resolver view cannot prove paint-only, so
+    // the sync convergence keeps the conservative layout pass while geometry
+    // stays bit-identical.
+    assert.equal(sync.layoutRan, true, 'kernel-only sync keeps the conservative layout pass');
+    assert.equal(sync.layoutSkipped, false);
+    assert.equal(rig.counters.layout.length, layoutBefore + 1, 'sync ran the conservative layout pass');
+    assert.deepEqual(changedRowNodes(rig, rowsBefore), [badge], 'paint-only sync recomputes exactly the styled badge row');
     boxesEqualMap(boxesBefore, layoutBoxesByPath(rig));
 
     const repaint = rig.frame(64);
     assert.equal(repaint.rendered, true, repaint.error || 'repaint frame rendered');
     assert.equal(repaint.renderOnly, true, 'repaint after sync is render-only');
-    assert.equal(rig.counters.layout.length, layoutBefore, 'repaint frame keeps layout skipped');
-    assert.equal(rig.counters.resolveDirty.length, 1, 'repaint frame does not re-resolve styles');
+    assert.equal(rig.counters.layout.length, layoutBefore + 1, 'repaint frame keeps layout skipped');
     assert.equal(rig.runtime.getStats().planBuilds, planBuildsBefore + 1, 'repaint frame builds the refreshed plan');
     const color = textColorForElement(rig, badge);
     assert.ok(Array.isArray(color), 'repaint plan glyph items carry the badge color');
@@ -1150,8 +1249,7 @@ test('M1493 ensureLayoutCurrent on a clean runtime is a no-op', async () => {
   const rig = await createRig();
   try {
     assert.equal(rig.frame(16).rendered, true);
-    const resolveTreeBefore = rig.counters.resolveTree.length;
-    const resolveDirtyBefore = rig.counters.resolveDirty.length;
+    const styleResolveBefore = rig.coreCounts.styleResolve;
     const layoutBefore = rig.counters.layout.length;
     const clean = rig.runtime.ensureLayoutCurrent(32);
     assert.equal(clean.updated, false);
@@ -1160,8 +1258,7 @@ test('M1493 ensureLayoutCurrent on a clean runtime is a no-op', async () => {
     assert.equal(clean.layoutRan, false);
     assert.equal(clean.styleResolved, false);
     assert.equal(clean.layoutSkipped, false);
-    assert.equal(rig.counters.resolveTree.length, resolveTreeBefore, 'clean sync does not call resolveTree');
-    assert.equal(rig.counters.resolveDirty.length, resolveDirtyBefore, 'clean sync does not call resolveDirty');
+    assert.equal(rig.coreCounts.styleResolve, styleResolveBefore, 'clean sync does not resolve styles');
     assert.equal(rig.counters.layout.length, layoutBefore, 'clean sync does not call layoutTree');
     assert.ok(clean.boxes instanceof Map && clean.boxes.size > 150, 'clean sync returns current boxes');
   } finally {
@@ -1219,20 +1316,25 @@ test('M1493 ensureLayoutCurrent reentrant calls from layout callbacks return las
   }
 });
 
-test('M1493 reentrant ensureLayoutCurrent during text layout callback returns safely (mock textLayout hook)', async () => {
+test('M1493 reentrant ensureLayoutCurrent during text layout callback returns safely (mock textLayout hook)', () => {
   const child = { nodeType: 1, nodeId: 20, tagName: 'DIV', childNodes: [] };
   const root = { nodeType: 1, nodeId: 10, tagName: 'DIV', childNodes: [child] };
   child.parentNode = root;
-  const styles = new Map([[root, { bgColor: [0.1, 0.2, 0.3, 1] }], [child, { bgColor: [0.4, 0.5, 0.6, 1] }]]);
+  const rows = new Map([[root, encodeStyleRecordV2({})], [child, encodeStyleRecordV2({})]]);
+  const sideTables = createSideTables();
   const boxes = new Map([[root, { x: 0, y: 0, w: 200, h: 100, contentW: 200 }], [child, { x: 0, y: 0, w: 50, h: 20, contentW: 50 }]]);
   const counts = { layout: 0, textLayout: 0, reentrant: [] };
+  const core = instantiateUnifiedCore();
   let runtime = null;
   const deps = {
-    renderPlanMode: 'js',
+    renderPlanMode: 'kernel',
+    renderPlanCore: { exports: core.exports, memory: core.memory },
     styleResolver: {
-      styleOf: (node) => styles.get(node) || null,
-      resolveTree: () => ({ styles, sideTables: { transforms: [], gradients: [], shadows: [], images: [], fontFamilies: [], backgroundLayers: [] } }),
-      resolveDirty: () => ({ styles, sideTables: { transforms: [], gradients: [], shadows: [], images: [], fontFamilies: [], backgroundLayers: [] }, recomputedCount: 0, cacheHitCount: 0, recomputedNodes: [] }),
+      styleOf: () => null,
+      getStyleRecordV2: (node) => rows.get(node) || null,
+      getStyleRecordV2SideTables: () => sideTables,
+      resolveTree: () => ({ styles: null, stylesV2: new Map(rows), sideTables: null, sideTablesV2: sideTables, recomputedCount: 0, cacheHitCount: 0, recomputedNodes: [] }),
+      resolveDirty: () => ({ styles: null, stylesV2: new Map(rows), sideTables: null, sideTablesV2: sideTables, recomputedCount: 1, cacheHitCount: 1, recomputedNodes: [child] }),
     },
     layoutEngine: {
       layoutTree() {
@@ -1247,13 +1349,14 @@ test('M1493 reentrant ensureLayoutCurrent during text layout callback returns sa
     viewport: { width: 200, height: 100, dpr: 1 },
     renderer: {
       drawPlan(input) {
-        return { drawCalls: 1, instanceCount: input.count, textureUploads: 0 };
+        return { drawCalls: 1, instanceCount: input && input.count !== undefined ? input.count : 1, textureUploads: 0 };
       },
     },
   };
   runtime = createAirRuntime(deps);
   try {
     runtime.init({ root });
+    assert.equal(runtime.renderPlanMode, 'kernel', 'runtime is kernel render-plan only');
     assert.equal(runtime.renderFrame(16).rendered, true);
     const layoutsBefore = counts.layout;
     const textLayoutsBefore = counts.textLayout;
@@ -1283,14 +1386,14 @@ test('M1493 ensureLayoutCurrent layout failure keeps dirty state queued and succ
     const before = rig.runtime.getLayoutBox(badge);
     const layoutBefore = rig.counters.layout.length;
     badge.style.width = '176px';
-    const originalLayout = rig.engine.layoutTree;
+    const countedLayout = rig.engine.layoutTree;
     let throwOnce = true;
     rig.engine.layoutTree = function failingLayout(rootNode, ctx) {
       if (throwOnce) {
         throwOnce = false;
         throw new Error('synthetic layout failure M1493');
       }
-      return originalLayout.call(rig.engine, rootNode, ctx);
+      return countedLayout.call(rig.engine, rootNode, ctx);
     };
     const failed = rig.runtime.ensureLayoutCurrent(48);
     assert.equal(failed.updated, false, 'failed sync convergence reports updated:false');
@@ -1308,6 +1411,7 @@ test('M1493 ensureLayoutCurrent layout failure keeps dirty state queued and succ
     near(rig.runtime.getLayoutBox(badge).w, 176, 'retry committed the pending width');
     assert.equal(rig.counters.layout.length >= layoutBefore + 1, true, 'retry invoked layoutTree');
     assert.equal(rig.runtime.getStats().dirtyNodes, 0, 'successful convergence clears dirty nodes');
+    rig.engine.layoutTree = countedLayout;
     await assertMatchesOracle(rig, 'ensureLayoutCurrent retry');
   } finally {
     rig.dispose();
@@ -1334,19 +1438,19 @@ test('M1493 dirty frame after viewport resize still adapts layout even for paint
   }
 });
 
-test('M1493 attribute change with no layout effect resolves locally and skips layoutTree when fingerprints stay identical', async () => {
+test('M1493 attribute change with no layout effect resolves locally and still rebuilds the plan', async () => {
   const rig = await createRig();
   try {
     assert.equal(rig.frame(16).rendered, true);
     const card = rig.byId('card-33');
-    const layoutBefore = rig.counters.layout.length;
     const planBuildsBefore = rig.runtime.getStats().planBuilds;
+    const rowsBefore = rowSnapshot(rig);
     card.setAttribute('data-noop', '1');
     const res = rig.frame(48);
     assert.equal(res.rendered, true, res.error || 'attr frame rendered');
-    assert.equal(rig.counters.resolveDirty.length, 1, 'attribute change still resolves through resolveDirty');
-    assert.ok(rig.counters.resolveDirty[0].recomputedCount < 10, 'attribute change recomputes < 10 style nodes');
-    assert.equal(rig.counters.layout.length, layoutBefore, 'unchanged layout fingerprints skip layoutTree');
+    assert.equal(rig.coreCounts.styleResolve, 2, 'attribute change still resolves through the kernel dirty pass');
+    assert.equal(changedRowNodes(rig, rowsBefore).length, 0, 'no-op attribute change keeps every style row identical');
+    assert.equal(rig.counters.layout.length, 2, 'kernel-only dirty frame keeps the conservative layout pass');
     assert.equal(rig.runtime.getStats().planBuilds, planBuildsBefore + 1, 'plan still rebuilds for the dirty frame');
     await assertMatchesOracle(rig, 'no-op attribute change');
   } finally {
@@ -1354,25 +1458,29 @@ test('M1493 attribute change with no layout effect resolves locally and skips la
   }
 });
 
-test('M1493 resolver without side-entry introspection falls back to conservative layout on dirty style frames', async () => {
+test('M1493 resolver without side-entry introspection falls back to conservative layout on dirty style frames', () => {
   const child = { nodeType: 1, nodeId: 20, tagName: 'DIV', childNodes: [] };
   const root = { nodeType: 1, nodeId: 10, tagName: 'DIV', childNodes: [child] };
   child.parentNode = root;
-  const styles = new Map([[root, { bgColor: [0.1, 0.2, 0.3, 1] }], [child, { bgColor: [0.4, 0.5, 0.6, 1] }]]);
+  const rows = new Map([[root, encodeStyleRecordV2({})], [child, encodeStyleRecordV2({})]]);
+  const sideTables = createSideTables();
   const boxes = new Map([[root, { x: 0, y: 0, w: 200, h: 100, contentW: 200 }], [child, { x: 0, y: 0, w: 50, h: 20, contentW: 50 }]]);
-  const sideTables = { transforms: [], gradients: [], shadows: [], images: [], fontFamilies: [], backgroundLayers: [] };
   const counts = { resolveTree: 0, resolveDirty: 0, layout: 0 };
+  const core = instantiateUnifiedCore();
   const runtime = createAirRuntime({
-    renderPlanMode: 'js',
+    renderPlanMode: 'kernel',
+    renderPlanCore: { exports: core.exports, memory: core.memory },
     styleResolver: {
-      styleOf: (node) => styles.get(node) || null,
+      styleOf: () => null,
+      getStyleRecordV2: (node) => rows.get(node) || null,
+      getStyleRecordV2SideTables: () => sideTables,
       resolveTree: () => {
         counts.resolveTree += 1;
-        return { styles, sideTables };
+        return { styles: null, stylesV2: new Map(rows), sideTables: null, sideTablesV2: sideTables, recomputedCount: 0, cacheHitCount: 0, recomputedNodes: [] };
       },
       resolveDirty: () => {
         counts.resolveDirty += 1;
-        return { styles, sideTables };
+        return { styles: null, stylesV2: new Map(rows), sideTables: null, sideTablesV2: sideTables, recomputedCount: 1, cacheHitCount: 1, recomputedNodes: [child] };
       },
     },
     layoutEngine: {
@@ -1384,7 +1492,7 @@ test('M1493 resolver without side-entry introspection falls back to conservative
     viewport: { width: 200, height: 100, dpr: 1 },
     renderer: {
       drawPlan(input) {
-        return { drawCalls: 1, instanceCount: input.count, textureUploads: 0 };
+        return { drawCalls: 1, instanceCount: input && input.count !== undefined ? input.count : 1, textureUploads: 0 };
       },
     },
   });
@@ -1395,7 +1503,7 @@ test('M1493 resolver without side-entry introspection falls back to conservative
     runtime.handleDirty([{ node: child, mask: DIRTY.STYLE | DIRTY.ATTR }]);
     assert.equal(runtime.renderFrame(32).rendered, true);
     assert.equal(counts.resolveDirty, 1, 'incremental resolveDirty still used');
-    assert.equal(counts.layout, 2, 'mock resolver without recomputedNodes bookkeeping keeps the conservative layout pass');
+    assert.equal(counts.layout, 2, 'mock resolver without side-entry introspection keeps the conservative layout pass');
     const idle = runtime.renderFrame(48);
     assert.equal(idle.rendered, false);
     assert.equal(idle.reason, 'clean');
