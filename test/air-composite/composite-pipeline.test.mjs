@@ -11,7 +11,9 @@ const {
   COMPOSITE_PIPELINE_PHASES,
 } = await import(srcModuleUrl('composite-pipeline.mjs'));
 const { BACKDROP_BLUR_ERROR_CODES } = await import(srcModuleUrl('backdrop-blur-pass.mjs'));
-const indexModule = await import(srcModuleUrl('index.mjs'));
+const { createBackdropBlurPass } = await import(srcModuleUrl('backdrop-blur-pass.mjs'));
+const { runBackdropPass } = await import(srcModuleUrl('blur.mjs'));
+const { createLayerCompositor } = await import(srcModuleUrl('group-layer.mjs'));
 
 function makeItem(overrides = {}) {
   return {
@@ -70,16 +72,13 @@ function makeCtx(plan, extra = {}) {
   };
 }
 
-test('exports: createCompositePipeline is exported from module and index without breaking existing exports', () => {
+test('exports: createCompositePipeline is exported from its owning leaf module without breaking existing exports', () => {
   assert.equal(typeof createCompositePipeline, 'function');
-  assert.equal(indexModule.createCompositePipeline, createCompositePipeline);
-  assert.equal(indexModule.createCompositePipelineError, createCompositePipelineError);
-  assert.equal(indexModule.COMPOSITE_PIPELINE_ERROR_CODES, COMPOSITE_PIPELINE_ERROR_CODES);
-  assert.equal(indexModule.COMPOSITE_PIPELINE_PHASES, COMPOSITE_PIPELINE_PHASES);
-  assert.equal(typeof indexModule.createBackdropBlurPass, 'function');
-  assert.equal(typeof indexModule.createFboPool, 'function');
-  assert.equal(typeof indexModule.runBackdropPass, 'function');
-  assert.equal(typeof indexModule.createLayerCompositor, 'function');
+  assert.equal(typeof createCompositePipelineError, 'function');
+  assert.equal(typeof createBackdropBlurPass, 'function');
+  assert.equal(typeof createFboPool, 'function');
+  assert.equal(typeof runBackdropPass, 'function');
+  assert.equal(typeof createLayerCompositor, 'function');
   assert.ok(Object.isFrozen(COMPOSITE_PIPELINE_ERROR_CODES));
   assert.ok(Object.isFrozen(COMPOSITE_PIPELINE_PHASES));
   // M872: 'element-filter' internal phase sits between backdrop blur and

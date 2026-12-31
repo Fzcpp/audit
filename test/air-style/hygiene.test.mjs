@@ -23,7 +23,6 @@ const srcDir = resolve(here, '../../src/air-style');
 // from parts so this test's own source never carries the legacy specifier.
 const LEGACY_VALUES_FILE = ['values', 'mjs'].join('.');
 const VALUE_TABLES_FILE = ['value-tables', 'mjs'].join('.');
-const LEGACY_VALUES_SPEC = `'./${LEGACY_VALUES_FILE}'`;
 
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
   new WebAssembly.Module(
@@ -77,10 +76,7 @@ function containsForbiddenToken(text, token) {
   return text.includes(token);
 }
 
-// index.mjs (barrel) and resolver.mjs (retired JS engine) are scheduled for
-// removal in a separate cleanup wave, so they are intentionally absent from
-// this required-files list; the owning leaves below stay pinned. The retired
-// legacy JS values module is already deleted and is pinned absent below.
+// The retired JS value module is deleted and is pinned absent below.
 const expectedFiles = ['selector.mjs', 'kernel-resolver.mjs'];
 
 // Public API pinned on the real source modules each symbol is owned by (no
@@ -222,19 +218,4 @@ test('air-style real source modules expose the public API', () => {
     false,
     `kernel-resolver.mjs must not reference ${LEGACY_VALUES_FILE}`,
   );
-  // index.mjs (barrel) and resolver.mjs (retired JS engine) are removed in a
-  // separate cleanup wave; while they still exist, keep their source pins.
-  const indexFile = join(srcDir, 'index.mjs');
-  const resolverFile = join(srcDir, 'resolver.mjs');
-  if (readdirSync(srcDir).includes('index.mjs')) {
-    const barrelSource = readFileSync(indexFile, 'utf8');
-    for (const spec of [LEGACY_VALUES_SPEC, "'./selector.mjs'", "'./style-record-v2-emit.mjs'"]) {
-      assert.ok(barrelSource.includes(`export * from ${spec};`), `index.mjs re-exports ${spec}`);
-    }
-  }
-  if (readdirSync(srcDir).includes('resolver.mjs')) {
-    const resolverSource = readFileSync(resolverFile, 'utf8');
-    assert.match(resolverSource, /export class StyleResolver\b/, 'resolver.mjs defines StyleResolver');
-    assert.match(resolverSource, /export default StyleResolver;/, 'resolver.mjs default-exports StyleResolver');
-  }
 });

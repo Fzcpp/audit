@@ -42,7 +42,6 @@ const {
 } = await import(srcModuleUrl('filters.mjs'));
 const { createLayerCompositor, normalizeGroupFilter } = await import(srcModuleUrl('group-layer.mjs'));
 const { createCompositePipeline } = await import(srcModuleUrl('composite-pipeline.mjs'));
-const indexModule = await import(srcModuleUrl('index.mjs'));
 
 const VIEWPORT = Object.freeze({ width: 320, height: 240, dpr: 1 });
 
@@ -113,9 +112,6 @@ test('m958: identity helpers are exported consistently across module surfaces', 
   assert.equal(typeof isIdentityColorMatrix, 'function');
   assert.equal(isIdentityPlanFromPass, isIdentityFilterPlan);
   assert.equal(isIdentityDescFromPass, isIdentityFilterDescriptor);
-  assert.equal(indexModule.isIdentityFilterPlan, isIdentityFilterPlan);
-  assert.equal(indexModule.isIdentityFilterDescriptor, isIdentityFilterDescriptor);
-  assert.equal(indexModule.isIdentityColorMatrix, isIdentityColorMatrix);
 });
 
 test('m958: buildFilterState identity functions produce exact 0/1 matrices and classify identity', () => {
