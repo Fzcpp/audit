@@ -270,20 +270,28 @@ test('m847 logicalToPhysical maps sides under ltr / rtl / vertical contexts', ()
 });
 
 test('m847 expandLogicalShorthand expands inline/block shorthands and longhands', () => {
-  assert.deepEqual(expandLogicalShorthand('margin-inline', '1px 2px'), {
+  // Default (horizontal-tb / ltr) context runs on the real kernel through
+  // adapter.expandShorthand.
+  assert.deepEqual(expandShorthand('margin-inline', '1px 2px'), {
     'margin-left': '1px', 'margin-right': '2px',
   });
+  assert.deepEqual(expandShorthand('margin-inline', '5px'), {
+    'margin-left': '5px', 'margin-right': '5px',
+  });
+  assert.deepEqual(expandShorthand('inset-inline', '1px 2px'), {
+    left: '1px', right: '2px',
+  });
+  assert.equal(expandShorthand('margin-inline', '1px 2px 3px'), null);
+  assert.equal(expandShorthand('margin-inline', ''), null);
+  assert.equal(expandShorthand('margin-inline', 'var(--x)'), null);
+  // Writing-mode / direction-aware logical expansion has no kernel slot
+  // (kernel expand_shorthand expands the default horizontal-tb/ltr context
+  // only), so the CSS Writing Modes 4 §3.2 mapping is pinned as a spec table.
   assert.deepEqual(expandLogicalShorthand('margin-inline', '1px 2px', { direction: 'rtl' }), {
     'margin-right': '1px', 'margin-left': '2px',
   });
-  assert.deepEqual(expandLogicalShorthand('margin-inline', '5px'), {
-    'margin-left': '5px', 'margin-right': '5px',
-  });
   assert.deepEqual(expandLogicalShorthand('padding-block', '5px', { writingMode: 'vertical-rl' }), {
     'padding-right': '5px', 'padding-left': '5px',
-  });
-  assert.deepEqual(expandLogicalShorthand('inset-inline', '1px 2px'), {
-    left: '1px', right: '2px',
   });
   assert.deepEqual(expandLogicalShorthand('inset-block-start', '3px', { writingMode: 'vertical-rl' }), {
     right: '3px',
