@@ -196,7 +196,8 @@ test('M508 kernel-mode assembly resolves v2 rows from the Rust style kernel and 
     assert.equal(handle.styleResolver.name, 'style-kernel-resolver');
     assert.equal(handle.styleResolver.kernelFacade, handle.styleKernelFacade);
     assert.equal(handle.styleKernelFacade.report().mode, 'unified-core');
-    assert.equal(handle.styleKernelFacade.report().hasContentDelegate, true, 'lazy content delegate stays wired');
+    assert.equal(handle.styleKernelFacade.report().hasContentDelegate, false, 'M540 removed the lazy JS content delegate');
+    assert.equal(handle.styleKernelFacade.report().hasKernelContent, true, 'kernel SCT1 content rows are the content source');
 
     const ready = await handle.ready;
     assert.equal(ready.ok, true, `handle.ready resolves ok: ${ready.error && ready.error.message}`);

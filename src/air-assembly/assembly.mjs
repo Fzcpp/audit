@@ -124,12 +124,14 @@
  *     mode (the runtime resolves the core adapter from it directly); pre-resolved
  *     `options.renderPlanCore` / `options.renderPlanKernel` pass through directly and take
  *     precedence over the raw binding forwarding (`null` counts as absent).
- *   - M450 GEOM-1 clip kernel: when the unified-core binding exposes the render abi-v8 clip
+ *   - M450/M540 GEOM-1 clip kernel: when the unified-core binding exposes the render abi-v8 clip
  *     exports (`air_render_set_clip_refbox` / `air_render_clip_refbox_stride_u32` +
  *     `air_render_abi_version() === 3`, e.g. dist-v5 `CAP_RENDER_GEOM_CLIP`), the assembly
- *     installs the clip-path kernel adapter via `configureClipPathKernel`; cores without
- *     the abi-v8 surface keep the JS oracle path. `handle.clipPathKernel` exposes the
- *     installed adapter and `dispose()` clears it.
+ *     installs the clip-path kernel adapter via `configureClipPathKernel`; a core whose
+ *     abi-v8 surface is genuinely absent returns `null` (no kernel installed). A thrown
+ *     configuration failure fails closed with a typed `AirAssemblyError` instead of
+ *     falling back to the JS clip oracle. `handle.clipPathKernel` exposes the installed
+ *     adapter, and `dispose()`/rollback restores the previous module adapter (LIFO guard).
  *
  * Render-plan mode (M266/M387, M259 runtime deps forwarding):
  *   - `options.renderPlanMode: 'kernel'` (default since M387) selects the M259 production staging
@@ -234,9 +236,11 @@
  *     cacheHitCount, nodeErrors, nodeCount, kernelRecomputedCount }` — the
  *     128-word rev1 v2 rows and decoded UST1 side tables are authoritative and
  *     no v1 80-word records exist in kernel mode.
- *   - Content/counter lookups delegate through the facade's `contentDelegate`
- *     to the JS `getPseudoContent` path (documented kernel gap; the delegate
- *     StyleResolver is created lazily on first use and never resolves rows).
+ *   - Content/counter lookups resolve kernel SCT1 content rows through the facade
+ *     (`air_style_content_*` content-info slice, linked in dist-v5); M540 removed
+ *     the assembly's lazy JS `contentDelegate` resolver, so no JS resolver is
+ *     constructed for content. A kernel binding without content-info exports
+ *     fails closed with the facade's typed CONTENT_UNSUPPORTED error.
  *     M309 exposed the facade getters over the kernel's existing outputs
  *     (`getMarginAuto`, `getGridStyle`, `getBackgroundLayers`, `getStyleShadows`,
  *     `getAnimationStyle`, `getTextStyle`, `getComputedBox`, `getFlexStyle`,
@@ -328,7 +332,7 @@
 
 import { validatePlatform } from '../air-contracts/platform-contract.mjs';
 import { buildDocumentFromHtml } from '../air-vnode/html-builder.mjs';
-import { StyleResolver, matchesMedia } from '../air-style/resolver.mjs';
+import { matchesMedia } from '../air-style/resolver.mjs';
 import {
   STYLE_KERNEL_RESOLVER_BINDING_KEYS,
   createStyleKernelResolver,
@@ -339,7 +343,9 @@ import { getStyleRecordV2Interner } from '../air-style/style-record-v2-emit.mjs'
 import { parseFilterList } from '../air-style/values.mjs';
 import {
   VALUE_CORE_REQUIRED_EXPORTS,
+  ValueCoreAdapterError,
   getValueCoreAdapterProvider,
+  resolveValueCoreAdapter,
   setValueCoreAdapterProvider,
 } from '../air-style/value-core-adapter.mjs';
 import {
@@ -355,7 +361,6 @@ import { createAirRuntime } from '../air-runtime/runtime.mjs';
 import { createCompositePipeline } from '../air-composite/composite-pipeline.mjs';
 import { AIR_ASSEMBLY_ERROR, AirAssemblyError, airAssemblyError, errorMessage } from './errors.mjs';
 import { createPlatformView, normalizeViewportLoose, resolveViewportOption } from './platform-view.mjs';
-import { BASE_HIDE_RULES } from './css-text.mjs';
 import { createAssemblyFontEngine } from './font-engine.mjs';
 import { createAssemblyTexturePipeline } from './texture-pipeline.mjs';
 import {
@@ -609,12 +614,14 @@ function sameViewport(a, b) {
 // paints at most N refresh resolves for N missing nodes — linear in the
 // missing set, never re-resolving the same node within one frame. The
 // generation bumps on every `handle.renderFrame` entry. The recovered raw text
-// is re-parsed with the resolver's own `parseFilterList` (values.mjs), so
-// valid chains surface exactly as the resolver would emit them while
-// `none` / invalid values stay `[]`. When the winning declaration is the
-// CSS-wide `inherit` keyword, the value is read from the nearest ancestor
-// side entry instead (its effective map is freshly computed for ancestors
-// the plan already visited). Never throws; records that already carry a
+// is re-parsed through the bound value-core adapter when a value core provider
+// is installed (M540) and falls back to `parseFilterList` (values.mjs) when
+// unbound, so valid chains surface exactly as the resolver would emit them
+// while `none` / invalid values stay `[]`; typed `ValueCoreAdapterError`
+// kernel failures propagate instead of being swallowed. When the winning
+// declaration is the CSS-wide `inherit` keyword, the value is read from the
+// nearest ancestor side entry instead (its effective map is freshly computed
+// for ancestors the plan already visited). Records that already carry a
 // non-empty chain pass through untouched (same reference).
 function backdropExtrasSafeGet(target, key) {
   try {
@@ -874,16 +881,41 @@ function backdropFilterOptsForEntry(entry, viewport, resolver) {
 
 const BACKDROP_PARSE_CACHE_LIMIT = 1024;
 
+// M540: lazy value-core routing for recovered backdrop chains (mirrors M527).
+// When a value core provider is bound, the Rust values-parse kernel replaces
+// the canonical `parseFilterList` oracle with the same `{ currentColor,
+// lengthCtx }` option shape. Adapter `null` (kernel status 1/2) matches the
+// oracle's null-on-invalid contract; typed `ValueCoreAdapterError` kernel
+// failures propagate untouched instead of being folded into a silent JS parse.
+function parseBackdropFilterList(raw, opts) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter !== null) {
+    const canonicalOpts = {};
+    if (opts && typeof opts === 'object') {
+      if (opts.currentColor !== undefined) canonicalOpts.currentColor = opts.currentColor;
+      if (opts.lengthCtx !== undefined) canonicalOpts.lengthCtx = opts.lengthCtx;
+    }
+    return adapter.parseFilterList(raw, canonicalOpts);
+  }
+  return parseFilterList(raw, opts);
+}
+
 function cachedParseBackdropFilter(raw, parseCache, opts) {
   try {
     if (parseCache && parseCache.has(raw)) return parseCache.get(raw);
-    const parsed = parseFilterList(raw, opts);
-    if (parseCache && parseCache.size >= BACKDROP_PARSE_CACHE_LIMIT) parseCache.clear();
-    if (parseCache) parseCache.set(raw, parsed);
-    return parsed;
-  } catch {
-    return parseFilterList(raw, opts);
+  } catch (_parseCacheReadError) {
+    // Hostile cache read: fall through to a fresh parse.
   }
+  const parsed = parseBackdropFilterList(raw, opts);
+  try {
+    if (parseCache) {
+      if (parseCache.size >= BACKDROP_PARSE_CACHE_LIMIT) parseCache.clear();
+      parseCache.set(raw, parsed);
+    }
+  } catch (_parseCacheWriteError) {
+    // Best-effort cache write.
+  }
+  return parsed;
 }
 
 function isCssWideKeywordValue(raw) {
@@ -1050,7 +1082,8 @@ function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recov
       fontVariantNumeric: ['normal'],
     };
     return { ...base, backdropFilter: parsed };
-  } catch {
+  } catch (backdropError) {
+    if (backdropError instanceof ValueCoreAdapterError) throw backdropError;
     return extras;
   }
 }
@@ -2148,15 +2181,6 @@ function docHasSizedInlineSvg(rootNode) {
   return false;
 }
 
-function cloneRule(rule) {
-  return {
-    selector: rule.selector,
-    declarations: rule.declarations.map((d) => ({ prop: d.prop, value: d.value, important: d.important })),
-    media: rule.media,
-    order: rule.order,
-  };
-}
-
 function resolveInternedFontFamilyList(resolver, ref) {
   if (!resolver || typeof resolver !== 'object') return null;
   const numeric = Number(ref);
@@ -2280,10 +2304,10 @@ function withSeededKernelSideTablePools(resolver) {
  *   `resolvePseudo` / `getStyleRecordV2` / `getStyleRecordV2SideTables` / the
  *   computedBox-facing getters (`getRootFontSize`, `getTextOverflow`,
  *   `getVerticalAlign`, `getFlexBasis`, `getTableStyle`) / `expandDirty` /
- *   `invalidate*` through the facade. Content and counter lookups delegate through
- *   the facade's `contentDelegate` to the JS `getPseudoContent` path (documented
- *   kernel gap; the delegate resolver is created lazily and never resolves styles
- *   for rows). Kernel facade gaps (v1 80-word `styles`, BoxExtras
+ *   `invalidate*` through the facade. Content and counter lookups resolve the
+ *   kernel SCT1 content rows (`air_style_content_*` content-info slice); M540
+ *   removed the assembly's lazy JS `contentDelegate` resolver. Kernel facade
+ *   gaps (v1 80-word `styles`, BoxExtras
  *   `getBoxExtras`/`getComputedBox`, `getMarginAuto`, `getGridStyle`,
  *   `getBackgroundLayers`, `getStyleShadows`, `getAnimationStyle`, `getTableSpan`,
  *   `getTextStyle`, `getFlexStyle`, `getAlignSelf`, `getAlignContent`,
@@ -2529,6 +2553,8 @@ export function createAir1RuntimeAssembly(options = {}) {
   let runtimeStyleResolver = null;
   let kernelStyleFacade = null;
   let installedClipPathKernel = null;
+  let installedClipPathKernelPrevious = null;
+  let clipPathKernelConfigured = false;
   let layoutEngine = null;
   let layoutHooks = null;
   let originalLayoutTree = null;
@@ -2617,6 +2643,29 @@ export function createAir1RuntimeAssembly(options = {}) {
       } catch (_queryProviderRestoreError) {
         // Best-effort teardown.
       }
+    }
+  }
+
+  // M540: clip-path kernel lifecycle. The adapter installed from the unified
+  // core's abi-v8 surface is restored on dispose()/rollback via the same LIFO
+  // guard as the core adapter providers: the previous module adapter is put
+  // back only when the active kernel is still the exact adapter this assembly
+  // installed, so nested or concurrently constructed assemblies are never
+  // clobbered.
+  function restoreClipPathKernel() {
+    if (!clipPathKernelConfigured) return;
+    clipPathKernelConfigured = false;
+    const installed = installedClipPathKernel;
+    const previous = installedClipPathKernelPrevious;
+    installedClipPathKernel = null;
+    installedClipPathKernelPrevious = null;
+    try {
+      if (getClipPathKernel() === installed) {
+        if (previous !== null && previous !== undefined) configureClipPathKernel(previous);
+        else clearClipPathKernel();
+      }
+    } catch (_clipKernelRestoreError) {
+      // Best-effort teardown.
     }
   }
 
@@ -2940,40 +2989,15 @@ export function createAir1RuntimeAssembly(options = {}) {
         "createAir1RuntimeAssembly: options.styleKernelMode: 'kernel' requires a style kernel binding: a unified core advertising the STYLE capability (unifiedCore/layoutCore/core) or options.styleKernel (core/exports/memory/wasmBytes/wasmModule/bridge/adapter); no JS fallback is provided",
       );
     }
-    // Content / counter kernel gap (M250): the kernel emits no ContentInfo,
-    // so `getPseudoContent` delegates to the JS StyleResolver content path.
-    // The delegate resolver is built lazily on the first content lookup and
-    // never resolves rows for the assembly.
-    let contentDelegateResolver = null;
-    let contentDelegateError = null;
-    const ensureContentDelegateResolver = () => {
-      if (contentDelegateResolver !== null) return contentDelegateResolver;
-      if (contentDelegateError !== null) throw contentDelegateError;
-      try {
-        const delegate = new StyleResolver({ defaultFontSize: resolverDefaultFontSize });
-        delegate.setRules([...BASE_HIDE_RULES.map(cloneRule), ...compiled.rules]);
-        contentDelegateResolver = delegate;
-        return delegate;
-      } catch (err) {
-        contentDelegateError = err;
-        throw err;
-      }
-    };
-    const styleKernelContentDelegate = {
-      getPseudoContent(node, pseudoElement, opts) {
-        const delegate = ensureContentDelegateResolver();
-        const delegatedOptions = opts === undefined || opts === null
-          ? { viewport: resolvedViewport }
-          : opts;
-        return delegate.getPseudoContent(node, pseudoElement, delegatedOptions);
-      },
-    };
+    // M540: the JS StyleResolver content delegate is retired. The unified core
+    // (dist-v5) links the kernel content-info slice (air_style_content_*), so
+    // `getPseudoContent` resolves SCT1 content rows from the style kernel
+    // facade directly and the assembly constructs no JS resolver at all.
     try {
       kernelStyleFacade = createStyleKernelResolver({
         ...kernelBindingOptions,
         precompiledRules: kernelRulesBytes,
         defaultFontSize: resolverDefaultFontSize,
-        contentDelegate: styleKernelContentDelegate,
       });
     } catch (err) {
       const kernelErrorCode = err && err.code === STYLE_KERNEL_RESOLVER_ERROR.RULES_INVALID
@@ -3113,23 +3137,33 @@ export function createAir1RuntimeAssembly(options = {}) {
     const layoutCoreCapabilities = layoutCoreBinding && typeof layoutCoreBinding.capabilities === 'number'
       ? layoutCoreBinding.capabilities
       : null;
-    // M450 GEOM-1: the unified core's render abi-v8 clip-path slice (dist-v5
-    // CAP_RENDER_GEOM_CLIP: air_render_set_clip_refbox +
+    // M450/M540 GEOM-1: the unified core's render abi-v8 clip-path slice
+    // (dist-v5 CAP_RENDER_GEOM_CLIP: air_render_set_clip_refbox +
     // air_render_clip_refbox_stride_u32, air_render_abi_version() === 3) feeds
     // the clip-path kernel adapter installed by clip-path.mjs. Feature
-    // detection lives in configureClipPathKernel: cores without the abi-v8
-    // exports (e.g. the committed ABI 4 dist-v4) return null and every clip
-    // resolution stays on the JS oracle path.
+    // detection lives in configureClipPathKernel: a core whose abi-v8 surface
+    // is genuinely absent returns null (no kernel installed). A thrown
+    // configuration failure fails closed with a typed AirAssemblyError instead
+    // of being swallowed into a silent JS clip oracle. The previous module
+    // adapter is restored on dispose()/rollback (LIFO guard).
     if (layoutCoreBinding !== null) {
+      const previousClipKernel = typeof getClipPathKernel === 'function' ? getClipPathKernel() : null;
+      let clipKernelAdapter = null;
       try {
-        const clipKernelAdapter = configureClipPathKernel({
+        clipKernelAdapter = configureClipPathKernel({
           exports: layoutCoreBinding.exports,
           memory: layoutCoreBinding.memory,
         });
-        if (clipKernelAdapter !== null) installedClipPathKernel = clipKernelAdapter;
-      } catch (_clipKernelError) {
-        installedClipPathKernel = null;
+      } catch (clipKernelError) {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID,
+          `createAir1RuntimeAssembly: clip-path kernel configuration failed: ${errorMessage(clipKernelError)}`,
+          { cause: clipKernelError },
+        );
       }
+      installedClipPathKernel = clipKernelAdapter;
+      installedClipPathKernelPrevious = previousClipKernel;
+      clipPathKernelConfigured = true;
     }
     const fontCoreExports = layoutCoreBinding !== null
       && layoutCoreCapabilities !== null
@@ -4305,13 +4339,7 @@ export function createAir1RuntimeAssembly(options = {}) {
         kernelStyleFacade = null;
         try { toDispose.dispose(); } catch (_styleKernelDisposeError) { /* best-effort teardown */ }
       }
-      if (installedClipPathKernel !== null) {
-        const ownedClipKernel = installedClipPathKernel;
-        installedClipPathKernel = null;
-        try {
-          if (getClipPathKernel() === ownedClipKernel) clearClipPathKernel();
-        } catch (_clipKernelDisposeError) { /* best-effort teardown */ }
-      }
+      restoreClipPathKernel();
       restoreCoreAdapterProviders();
       return { disposed: true, alreadyDisposed: false };
     }
@@ -4472,13 +4500,7 @@ export function createAir1RuntimeAssembly(options = {}) {
       kernelStyleFacade = null;
       try { toDispose.dispose(); } catch (_styleKernelDisposeError) { /* best-effort rollback */ }
     }
-    if (installedClipPathKernel !== null) {
-      const ownedClipKernel = installedClipPathKernel;
-      installedClipPathKernel = null;
-      try {
-        if (getClipPathKernel() === ownedClipKernel) clearClipPathKernel();
-      } catch (_clipKernelRollbackError) { /* best-effort rollback */ }
-    }
+    restoreClipPathKernel();
     restoreCoreAdapterProviders();
     if (err instanceof AirAssemblyError) throw err;
     if (err && err.name === 'AirAssemblyError' && typeof err.code === 'string') throw err;
