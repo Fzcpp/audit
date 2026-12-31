@@ -442,7 +442,7 @@ test('m975: malformed shadow values fail closed; empty record degrades to a blac
     ['junk token', structuredState('junk 1px')],
     ['single length', structuredState('1px')],
     ['two colours', structuredState('1px 2px 3px 4px red blue')],
-    ['unknown named colour', structuredState('2px 3px 4px gold')],
+    ['unknown named colour', structuredState('2px 3px 4px definitelynotacsscolor')],
   ];
   for (const [label, state] of malformed) {
     const run = composite(state, {}, { throwOnError: false });
@@ -474,8 +474,8 @@ test('m975: colour spellings (percent rgba, hex, named, aliases, 0-255 object) n
   approxArray(
     shadowDraws(hex.env)[0].uniforms.u_shadowColor,
     [244 / 255, 196 / 255, 77 / 255, 153 / 255],
-    1e-9,
-    'hex8 colour',
+    1e-6,
+    'hex8 colour (f32 kernel channels)',
   );
   assertClean(hex.env, hex.pool);
 
@@ -495,8 +495,8 @@ test('m975: colour spellings (percent rgba, hex, named, aliases, 0-255 object) n
   approxArray(
     shadowDraws(byteObject.env)[0].uniforms.u_shadowColor,
     [244 / 255, 196 / 255, 77 / 255, 0.35],
-    1e-9,
-    '0-255 object rgb with 0..1 alpha (values.mjs colour object)',
+    1e-6,
+    '0-255 object rgb with 0..1 alpha (f32 kernel channels)',
   );
   assertClean(byteObject.env, byteObject.pool);
 });

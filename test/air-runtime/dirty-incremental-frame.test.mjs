@@ -43,7 +43,7 @@ import {
 const EPS = 1e-6;
 const DEFAULT_VIEWPORT = Object.freeze({ width: 800, height: 600, dpr: 1 });
 const WASM_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
 );
 const CORE_WASM_BYTES = new Uint8Array(
   fs.readFileSync(new URL(`../../${CORE_WASM_RELATIVE_PATH}`, import.meta.url)),
