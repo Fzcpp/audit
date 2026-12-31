@@ -13,7 +13,7 @@ import {
   isKnownEnvFeature,
 } from '../../src/viewport-env/env-state.mjs';
 import { EnvDependencyRegistry } from '../../src/viewport-env/dependency-tracker.mjs';
-import { matchesMedia } from '../../src/air-style/resolver.mjs';
+import { matchesMedia } from '../../src/air-style/media-query.mjs';
 
 test('M859 getter surface: kebab duck-typed reads match camelCase state', () => {
   const env = createEnvState({

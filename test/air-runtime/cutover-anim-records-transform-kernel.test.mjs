@@ -11,10 +11,25 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { parseTransform as oracleParseTransform } from '../../src/air-style/resolver.mjs';
+import { parseCssTransformList } from '../../src/air-contracts/transform-parse.mjs';
 import * as animRecords from '../../src/air-runtime/render-plan-anim-records.mjs';
 import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan-anim-records.mjs';
 import { normalizeMatrix } from '../../src/air-runtime/render-plan-base.mjs';
+
+// Resolver-free transform parse reference: the canonical pure-JS transform
+// leaf (CSS-spec skewY = tan(a)) is normalized into the resolver
+// `parseTransform` shape (bare 6-matrix, or { matrix, pctW, pctH } with a
+// percent translate).
+function leafParseTransform(raw, ctx) {
+  const leaf = parseCssTransformList(raw, {
+    viewport: ctx.viewport,
+    fontSize: ctx.parentFontSize,
+    rootFontSize: ctx.rootFontSize,
+  });
+  if (leaf === null) return null;
+  if (!leaf.hasPercent) return leaf.matrix.slice();
+  return { matrix: leaf.matrix.slice(), pctW: leaf.pctW.slice(), pctH: leaf.pctH.slice() };
+}
 
 const MODULE_URL = new URL('../../src/air-runtime/render-plan-anim-records.mjs', import.meta.url);
 const WASM_PATH = fileURLToPath(
@@ -193,34 +208,34 @@ test('M584 kernel spy: sampleAnimatedStyle interpolates transform endpoints via 
 
   const adapterA = normalizeMatrix(realAdapter.parseTransform('translate(10px, 20px) rotate(45deg)', ADAPTER_CTX));
   const adapterB = normalizeMatrix(realAdapter.parseTransform('scale(2)', ADAPTER_CTX));
-  const oracleA = normalizeMatrix(oracleParseTransform('translate(10px, 20px) rotate(45deg)', ORACLE_CTX));
-  const oracleB = normalizeMatrix(oracleParseTransform('scale(2)', ORACLE_CTX));
+  const leafA = normalizeMatrix(leafParseTransform('translate(10px, 20px) rotate(45deg)', ORACLE_CTX));
+  const leafB = normalizeMatrix(leafParseTransform('scale(2)', ORACLE_CTX));
 
   assert.ok(kernelCalls.transform > 0, `expected transform kernel calls > 0, got ${kernelCalls.transform}`);
   assertMatrixClose(out.transform, mixMatrices(adapterA, adapterB, 0.5), 'midpoint vs adapter');
-  assertMatrixClose(out.transform, mixMatrices(oracleA, oracleB, 0.5), 'midpoint vs resolver oracle');
+  assertMatrixClose(out.transform, mixMatrices(leafA, leafB, 0.5), 'midpoint vs transform leaf');
 
   kernelCalls.transform = 0;
   const atStart = withProvider(countingAdapter, () =>
     sampleTransform('translate(10px, 20px) rotate(45deg)', 'scale(2)', 0));
-  assertMatrixClose(atStart.transform, oracleA, 'start endpoint vs oracle');
+  assertMatrixClose(atStart.transform, leafA, 'start endpoint vs transform leaf');
   assert.ok(kernelCalls.transform > 0, 'start endpoint reaches transform kernel');
 
   kernelCalls.transform = 0;
   const nearEnd = withProvider(countingAdapter, () =>
     sampleTransform('scale(2)', 'scale(2)', 999));
-  assertMatrixClose(nearEnd.transform, oracleB, 'constant scale(2) sample vs oracle');
+  assertMatrixClose(nearEnd.transform, leafB, 'constant scale(2) sample vs transform leaf');
   assert.ok(kernelCalls.transform > 0, 'late active sample reaches transform kernel');
 });
 
-// CSS Transforms Level 1 skewY(a) = matrix(1, tan(a), 0, 1, 0, 0). The JS
-// resolver.mjs parseTransform still carries an old skewY identity bug, so these
-// cases are asserted against the CSS spec literal instead of that oracle.
+// CSS Transforms Level 1 skewY(a) = matrix(1, tan(a), 0, 1, 0, 0), pinned as a
+// handwritten spec literal so the parity loop never depends on a JS oracle for
+// the one function the legacy resolver got wrong.
 const CSS_SPEC_TRANSFORM_EXPECTATIONS = new Map([
   ['skewY(-10deg)', [1, Math.tan(-10 * Math.PI / 180), 0, 1, 0, 0]],
 ]);
 
-test('M584 parity: >=50 transform strings match adapter.parseTransform and resolver oracle (CSS-spec skewY) through sampleAnimatedStyle', () => {
+test('M584 parity: >=50 transform strings match adapter.parseTransform and transform leaf (CSS-spec skewY) through sampleAnimatedStyle', () => {
   const transformCases = [
     'matrix(1, 0, 0, 1, 10, 20)', 'matrix(1, 2, 3, 4, 5, 6)', 'matrix(-1, 0, 0, -1, -10, -20)',
     'matrix(0.5, 0.5, -0.5, 0.5, 0, 0)',
@@ -253,29 +268,28 @@ test('M584 parity: >=50 transform strings match adapter.parseTransform and resol
 
   for (const raw of transformCases) {
     const specMatrix = CSS_SPEC_TRANSFORM_EXPECTATIONS.get(raw) || null;
-    const oracleParsed = specMatrix ? null : oracleParseTransform(raw, ORACLE_CTX);
+    const leafParsed = specMatrix ? null : leafParseTransform(raw, ORACLE_CTX);
     const expectedMatrix = isIdentityKeywordOrEmpty(raw)
       ? IDENTITY
-      : (specMatrix || normalizeMatrix(oracleParsed));
+      : (specMatrix || normalizeMatrix(leafParsed));
 
     if (!isIdentityKeywordOrEmpty(raw)) {
       const adapterParsed = realAdapter.parseTransform(raw, ADAPTER_CTX);
       const adapterMatrix = normalizeMatrix(adapterParsed);
       if (specMatrix) {
-        // JS resolver.mjs parseTransform still returns the old skewY identity
-        // matrix, so this case is pinned to the CSS Transforms Level 1 spec
-        // literal instead of the oracle.
+        // skewY is pinned to the handwritten CSS Transforms Level 1 spec
+        // literal (matrix(1, tan(a), 0, 1, 0, 0)).
         assertMatrixClose(adapterMatrix, specMatrix, `adapter CSS-spec parity ${JSON.stringify(raw)}`);
         assert.equal(Array.isArray(adapterParsed) && Object.prototype.hasOwnProperty.call(adapterParsed, 'matrix'), false);
-      } else if (oracleParsed === null) {
+      } else if (leafParsed === null) {
         assert.equal(adapterMatrix, null, `adapter null parity for invalid ${JSON.stringify(raw)}`);
       } else {
-        assertMatrixClose(adapterMatrix, normalizeMatrix(oracleParsed), `adapter direct parity ${JSON.stringify(raw)}`);
+        assertMatrixClose(adapterMatrix, normalizeMatrix(leafParsed), `adapter direct parity ${JSON.stringify(raw)}`);
         assert.equal(Array.isArray(adapterParsed) && Object.prototype.hasOwnProperty.call(adapterParsed, 'matrix'), false);
         const apW = adapterParsed.pctW || [0, 0];
         const apH = adapterParsed.pctH || [0, 0];
-        const opW = oracleParsed.pctW || [0, 0];
-        const opH = oracleParsed.pctH || [0, 0];
+        const opW = leafParsed.pctW || [0, 0];
+        const opH = leafParsed.pctH || [0, 0];
         for (let k = 0; k < 2; k += 1) {
           assertClose(apW[k], opW[k], `pctW[${k}] ${raw}`);
           assertClose(apH[k], opH[k], `pctH[${k}] ${raw}`);

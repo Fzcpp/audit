@@ -35,7 +35,7 @@ import fs from 'node:fs';
 
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { STYLE_KERNEL_RESOLVER_VIEW_MODE } from '../../src/air-style/kernel-resolver.mjs';
 import { STYLE_KERNEL_RESOLVER_ERROR, StyleKernelResolverError } from '../../src/air-style/kernel-common.mjs';
 import {
   createStyleRecordV2EmitContext,
@@ -203,9 +203,9 @@ test('M260/M453 ABI5 kernel mode: default and kernel construct the facade, js fa
   try {
     assert.equal(defaultBuilt.handle.styleKernelMode, 'kernel', 'unset styleKernelMode defaults to kernel (M453)');
     assert.notEqual(defaultBuilt.handle.styleKernelFacade, null, 'default kernel mode built the facade');
-    assert.equal(defaultBuilt.handle.styleResolver instanceof StyleResolver, false, 'default resolver is the kernel view');
+    assert.equal(Object.isFrozen(defaultBuilt.handle.styleResolver), true, 'default resolver is the frozen kernel view');
+    assert.equal(defaultBuilt.handle.styleResolver.styleKernelMode, STYLE_KERNEL_RESOLVER_VIEW_MODE, 'resolver is the kernel mode view');
     assert.equal(defaultBuilt.handle.styleResolver.name, 'style-kernel-resolver');
-    assert.equal(defaultBuilt.handle.styleResolver.styleKernelMode, 'kernel');
     assert.equal(defaultBuilt.handle.styleResolver.kernelFacade, defaultBuilt.handle.styleKernelFacade);
     assert.equal(defaultBuilt.handle.styleKernelFacade.styleResolver, undefined, 'the underlying facade is not the resolver');
 
@@ -232,9 +232,9 @@ test('M260/M453 ABI5 kernel mode: default and kernel construct the facade, js fa
   try {
     const view = kernelBuilt.handle.styleResolver;
     assert.equal(kernelBuilt.handle.styleKernelMode, 'kernel');
-    assert.equal(view instanceof StyleResolver, false, 'kernel mode resolver is the facade view, not StyleResolver');
+    assert.equal(Object.isFrozen(view), true, 'kernel mode resolver is the frozen facade view');
+    assert.equal(view.styleKernelMode, STYLE_KERNEL_RESOLVER_VIEW_MODE, 'kernel mode view reports the kernel mode');
     assert.equal(view.name, 'style-kernel-resolver');
-    assert.equal(view.styleKernelMode, 'kernel');
     assert.equal(view.kernelFacade, kernelBuilt.handle.styleKernelFacade);
     // M309 facade getters are forwarded as functions; the remaining unsupported
     // members and JS-private internals stay omitted so consumers gate on `typeof`.

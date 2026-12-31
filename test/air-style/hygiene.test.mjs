@@ -4,7 +4,13 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import * as air from '../../src/air-style/index.mjs';
+import * as selectorMod from '../../src/air-style/selector.mjs';
+import * as valuesMod from '../../src/air-style/values.mjs';
+import * as kernelResolverMod from '../../src/air-style/kernel-resolver.mjs';
+import * as mediaQueryMod from '../../src/air-style/media-query.mjs';
+import * as transformOriginMod from '../../src/air-style/transform-origin.mjs';
+import * as transformPercentMod from '../../src/air-style/transform-percent.mjs';
+import * as transformParseMod from '../../src/air-contracts/transform-parse.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const srcDir = resolve(here, '../../src/air-style');
@@ -43,30 +49,44 @@ function containsForbiddenToken(text, token) {
 }
 
 const expectedFiles = ['index.mjs', 'selector.mjs', 'values.mjs', 'resolver.mjs'];
-const expectedExports = [
-  'StyleResolver',
-  'SelectorError',
-  'parseSelectorList',
-  'parseColor',
-  'parseLength',
-  'evaluateCalc',
-  'resolveCalcLength',
-  'expandShorthand',
-  'resolveVars',
-  'parseTransform',
-  'compareSpecificity',
-  'matchSelectorAst',
-  'matchPseudoElementSelector',
-  'normalizePseudoElement',
-  'matches',
-  'normalizeGridLine',
-  'parseAlignmentKeyword',
-  'parseClipPath',
-  'parseFilterList',
-  'parseFontVariantNumeric',
-  'parseGridAutoFlow',
-  'parseGridTrackList',
-  'parseObjectPosition',
+
+// Public API pinned on the real source modules each symbol is owned by (no
+// barrel re-export import: consumers import the owning leaf directly).
+const EXPECTED_EXPORTS_BY_MODULE = [
+  ['selector.mjs', selectorMod, [
+    'SelectorError',
+    'parseSelectorList',
+    'compareSpecificity',
+    'matchSelectorAst',
+    'matchPseudoElementSelector',
+    'normalizePseudoElement',
+    'matches',
+  ]],
+  ['values.mjs', valuesMod, [
+    'parseColor',
+    'parseLength',
+    'evaluateCalc',
+    'resolveCalcLength',
+    'expandShorthand',
+    'resolveVars',
+    'normalizeGridLine',
+    'parseAlignmentKeyword',
+    'parseClipPath',
+    'parseFilterList',
+    'parseFontVariantNumeric',
+    'parseGridAutoFlow',
+    'parseGridTrackList',
+    'parseObjectPosition',
+  ]],
+  ['kernel-resolver.mjs', kernelResolverMod, [
+    'createStyleKernelResolver',
+    'createStyleKernelResolverView',
+    'STYLE_KERNEL_RESOLVER_BINDING_KEYS',
+  ]],
+  ['media-query.mjs', mediaQueryMod, ['matchesMedia']],
+  ['transform-origin.mjs', transformOriginMod, ['parseTransformOrigin']],
+  ['transform-percent.mjs', transformPercentMod, ['resolveTransformPercentMatrix']],
+  ['air-contracts/transform-parse.mjs', transformParseMod, ['parseCssTransformList', 'multiplyMatrices']],
 ];
 
 test('air-style source files exist and are LF normalized', () => {
@@ -96,14 +116,14 @@ test('air-style source stays host-neutral (no node imports, no host globals, no 
       // approach as air-vnode hygiene) so keyword data does not trip the
       // global-usage ban while bare global references still fail.
       const code = f === 'values.mjs' || f === 'value-tables.mjs'
-        ? text.replace(/'(?:\\.|[^'\\\n])*'/g, "''").replace(/"(?:\\.|[^"\\\n])*"/g, '""')
+        ? text.replace(/'(\\.|[^'\\\n])*'/g, "''").replace(/"(\\.|[^"\\\n])*"/g, '""')
         : text;
       assert.equal(containsForbiddenToken(code, bad), false, `${f} contains forbidden token ${JSON.stringify(bad)}`);
     }
   }
   // Teeth: the stripped scan must still catch a bare host-global reference.
   const probe = `const x = ${['win', 'dow'].join('')}.innerWidth;`;
-  const probeCode = probe.replace(/'(?:\\.|[^'\\\n])*'/g, "''").replace(/"(?:\\.|[^"\\\n])*"/g, '""');
+  const probeCode = probe.replace(/'(\\.|[^'\\\n])*'/g, "''").replace(/"(\\.|[^"\\\n])*"/g, '""');
   assert.equal(containsForbiddenToken(probeCode, ['win', 'dow'].join('')), true);
 });
 
@@ -129,10 +149,30 @@ test('M372 forbidden-token scan ignores identifier substrings like documented/do
   assert.equal(containsForbiddenToken(`${['ev', 'al('].join('')}code)`, ['ev', 'al('].join('')), true);
 });
 
-test('air-style index exposes the public API', () => {
-  for (const name of expectedExports) {
-    assert.ok(name in air, `missing export ${name}`);
+test('air-style real source modules expose the public API', () => {
+  for (const [label, mod, names] of EXPECTED_EXPORTS_BY_MODULE) {
+    for (const name of names) {
+      assert.ok(name in mod, `${label} missing export ${name}`);
+    }
   }
-  assert.equal(typeof air.StyleResolver, 'function');
-  assert.equal(typeof air.parseSelectorList, 'function');
+  assert.equal(typeof selectorMod.SelectorError, 'function');
+  assert.equal(typeof selectorMod.parseSelectorList, 'function');
+  assert.equal(typeof valuesMod.parseColor, 'function');
+  assert.equal(typeof kernelResolverMod.createStyleKernelResolver, 'function');
+  assert.equal(typeof mediaQueryMod.matchesMedia, 'function');
+  assert.equal(typeof transformOriginMod.parseTransformOrigin, 'function');
+  assert.equal(typeof transformPercentMod.resolveTransformPercentMatrix, 'function');
+  assert.equal(typeof transformParseMod.parseCssTransformList, 'function');
+  assert.equal(typeof transformParseMod.multiplyMatrices, 'function');
+  // The index barrel re-exports the owning modules (source-level pin; the
+  // barrel itself is not imported by tests).
+  const barrelSource = readFileSync(join(srcDir, 'index.mjs'), 'utf8');
+  for (const spec of ["'./values.mjs'", "'./selector.mjs'", "'./resolver.mjs'", "'./style-record-v2-emit.mjs'"]) {
+    assert.ok(barrelSource.includes(`export * from ${spec};`), `index.mjs re-exports ${spec}`);
+  }
+  // resolver.mjs is still present in this stage: pin its existing class
+  // definition by source text instead of importing the retired JS engine.
+  const resolverSource = readFileSync(join(srcDir, 'resolver.mjs'), 'utf8');
+  assert.match(resolverSource, /export class StyleResolver\b/, 'resolver.mjs defines StyleResolver');
+  assert.match(resolverSource, /export default StyleResolver;/, 'resolver.mjs default-exports StyleResolver');
 });

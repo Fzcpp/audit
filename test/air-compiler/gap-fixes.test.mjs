@@ -7,7 +7,7 @@ import {
   normalizeDeclaration,
 } from '../../tools/air-compiler/selector-compile.mjs';
 import { extractRulesFromPage } from '../../tools/air-compiler/css-extract.mjs';
-import { matchesMedia } from '../../src/air-style/resolver.mjs';
+import { matchesMedia } from '../../src/air-style/media-query.mjs';
 
 function makeStyle(entries) {
   const props = entries.map(([prop]) => prop);
@@ -266,7 +266,7 @@ test('m590 extractRulesFromPage preserves duplicate selectors and order', async 
   assert.equal(data.stats.ruleCount, 3);
 });
 
-test('m590 extractRulesFromPage fails closed on unsupported-bearing media (paired with resolver matchesMedia)', async () => {
+test('m590 extractRulesFromPage fails closed on unsupported-bearing media (paired with media-query matchesMedia)', async () => {
   const doc = {
     styleSheets: [
       {

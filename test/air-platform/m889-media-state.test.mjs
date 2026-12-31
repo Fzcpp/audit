@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createBrowserHost, MEDIA_QUERY_FEATURES } from '../../src/air-platform/browser-host.mjs';
-import { matchesMedia } from '../../src/air-style/resolver.mjs';
+import { matchesMedia } from '../../src/air-style/media-query.mjs';
 import { createFakeEnv } from './helpers.mjs';
 
 function makeFakeWindowMatchMedia(initial) {
