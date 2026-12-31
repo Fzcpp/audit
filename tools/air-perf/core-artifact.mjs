@@ -2,18 +2,25 @@
  * M124: core-vs-legacy arm configuration + unified-core artifact metadata
  * validation for the air-perf ABBA/hardware measurement tooling.
  *
- * The unified persistent core (`crates/audit-core/dist/audit_core.wasm`,
- * ADR-030) is the "core" arm; the per-kernel legacy artifacts are the
+ * The unified persistent core (`crates/audit-core/dist-v5/audit_core.wasm`,
+ * ABI 5, ADR-030) is the "core" arm; the per-kernel legacy artifacts are the
  * "legacy" arm. This module pins that arm configuration (exactly
  * ['legacy', 'core'], A=legacy / B=core in that order) and validates the
  * caller's unified-core artifact *metadata* before any paired measurement
  * is allowed to run:
  *
- *   exportCount  == 112   (109 functions + memory + __data_end + __heap_base)
+ *   exportCount  == live total export count of the committed ABI 5 core wasm,
+ *                   measured with `WebAssembly.Module.exports` on the path
+ *                   from `core-loader.mjs` (`CORE_WASM_RELATIVE_PATH`); never
+ *                   a hardcoded integer, so linker-global changes cannot
+ *                   drift the pin. The live contract check also requires all
+ *                   CORE_FUNCTION_EXPORTS, memory=1, 0 imports, abi=5 and
+ *                   capabilities=0x7ffffffe.
  *   importCount  == 0
  *   memoryCount  == 1
- *   capabilities == 0x7e  (bits 1..6: layout|style|render|font|
- *                          shared-memory|zero-copy-arena; bit 0 reserved)
+ *   capabilities == 0x7ffffffe (ABI 5 known mask bits 1..30, probed live via
+ *                   `air_core_capabilities()`; bit 0 reserved and must be 0,
+ *                   unknown bits are rejected)
  *   rawBytes     positive integer (uncompressed .wasm size)
  *   brBytes      positive integer, <= rawBytes (.wasm.br twin size)
  *   sha256       lowercase hex sha256 of the raw .wasm bytes
@@ -43,13 +50,16 @@
  * Public surface:
  *   CORE_VS_LEGACY_SCHEMA            'air-core-vs-legacy/1'
  *   CORE_VS_LEGACY_ARMS              ['legacy', 'core']
- *   EXPECTED_CORE_*                  pinned artifact expectations
+ *   EXPECTED_CORE_*                  live-probed ABI 5 artifact expectations
  *   validateCoreArtifactMetadata(meta) -> { valid, reasons, expected, actual, artifact }
  *   validateCoreVsLegacyConfig(input)  -> { valid, reasons, arms, pairs, seed }
  *   buildCoreVsLegacyPlan(input)       -> frozen plan-only report
  *   runCoreVsLegacyMeasurement(input, deps) -> Promise<frozen report>
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   ABBA_DEFAULT_SEED,
   ABBA_MIN_PAIRS,
@@ -61,35 +71,151 @@ import {
   evaluateCleanWindowMetadata,
   runHardwareMeasurement,
 } from './hardware-measure-runner.mjs';
+import {
+  CORE_ABI_VERSION,
+  CORE_CAPABILITY_BITS as CORE_LOADER_CAPABILITY_BITS,
+  CORE_FUNCTION_EXPORT_COUNT,
+  CORE_FUNCTION_EXPORTS,
+  CORE_MEMORY_EXPORT,
+  CORE_WASM_RELATIVE_PATH,
+} from '../../src/air-kernel-core/core-loader.mjs';
 
 export const CORE_VS_LEGACY_SCHEMA = 'air-core-vs-legacy/1';
 export const CORE_VS_LEGACY_CONFIG = 'core-vs-legacy';
 export const CORE_VS_LEGACY_ARMS = Object.freeze(['legacy', 'core']);
 
-export const EXPECTED_CORE_EXPORT_COUNT = 112;
-export const EXPECTED_CORE_IMPORT_COUNT = 0;
-export const EXPECTED_CORE_MEMORY_COUNT = 1;
-export const EXPECTED_CORE_CAPABILITIES = 0x7e;
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+export const CORE_WASM_ARTIFACT_PATH = path.resolve(REPO_ROOT, CORE_WASM_RELATIVE_PATH);
+
+function probeLiveCoreContract() {
+  const problems = [];
+  const live = {
+    ok: false,
+    exportCount: null,
+    functionCount: null,
+    memoryCount: null,
+    importCount: null,
+    abiVersion: null,
+    capabilities: null,
+    missingFunctionExports: null,
+    problems,
+  };
+  let bytes;
+  try {
+    bytes = fs.readFileSync(CORE_WASM_ARTIFACT_PATH);
+  } catch (err) {
+    problems.push(`cannot read live ABI ${CORE_ABI_VERSION} core wasm at ${CORE_WASM_RELATIVE_PATH}: ${err && err.message ? err.message : String(err)}`);
+    return live;
+  }
+  let moduleObj;
+  try {
+    moduleObj = new WebAssembly.Module(bytes);
+  } catch (err) {
+    problems.push(`cannot compile live ABI ${CORE_ABI_VERSION} core wasm at ${CORE_WASM_RELATIVE_PATH}: ${err && err.message ? err.message : String(err)}`);
+    return live;
+  }
+  const exportsList = WebAssembly.Module.exports(moduleObj);
+  const importsList = WebAssembly.Module.imports(moduleObj);
+  const exportNames = new Set(exportsList.map((entry) => entry.name));
+  const functionNames = new Set(exportsList.filter((entry) => entry.kind === 'function').map((entry) => entry.name));
+  live.exportCount = exportsList.length;
+  live.functionCount = functionNames.size;
+  live.memoryCount = exportsList.filter((entry) => entry.kind === 'memory').length;
+  live.importCount = importsList.length;
+  live.missingFunctionExports = CORE_FUNCTION_EXPORTS.filter((name) => !functionNames.has(name));
+
+  if (live.importCount !== 0) {
+    problems.push(`live core wasm imports ${live.importCount} item(s); the unified core must have 0 imports`);
+  }
+  if (live.functionCount !== CORE_FUNCTION_EXPORT_COUNT) {
+    problems.push(`live core wasm exports ${live.functionCount} function(s); core-loader pins ${CORE_FUNCTION_EXPORT_COUNT}`);
+  }
+  if (live.missingFunctionExports.length > 0) {
+    problems.push(`live core wasm is missing ${live.missingFunctionExports.length} required function export(s): ${live.missingFunctionExports.join(', ')}`);
+  }
+  if (live.memoryCount !== 1) {
+    problems.push(`live core wasm exports ${live.memoryCount} memory export(s); exactly 1 (${CORE_MEMORY_EXPORT}) is required`);
+  } else if (!exportNames.has(CORE_MEMORY_EXPORT)) {
+    problems.push(`live core wasm memory export is not named "${CORE_MEMORY_EXPORT}"`);
+  }
+
+  try {
+    const instance = new WebAssembly.Instance(moduleObj, {});
+    const abiVersion = instance.exports.air_core_abi_version();
+    const capabilities = instance.exports.air_core_capabilities() >>> 0;
+    live.abiVersion = abiVersion;
+    live.capabilities = capabilities;
+    if (abiVersion !== CORE_ABI_VERSION) {
+      problems.push(`live core wasm reports abi ${abiVersion}; ABI ${CORE_ABI_VERSION} is required`);
+    }
+    if ((capabilities & CORE_LOADER_CAPABILITY_BITS.RESERVED) !== 0) {
+      problems.push(`live core wasm capabilities 0x${capabilities.toString(16)} set reserved bit 0`);
+    }
+    if (((capabilities & ~CORE_LOADER_CAPABILITY_BITS.KNOWN_MASK) >>> 0) !== 0) {
+      problems.push(`live core wasm capabilities 0x${capabilities.toString(16)} carry bits outside the ABI ${CORE_ABI_VERSION} known mask 0x${CORE_LOADER_CAPABILITY_BITS.KNOWN_MASK.toString(16)}`);
+    }
+  } catch (err) {
+    problems.push(`cannot instantiate live ABI ${CORE_ABI_VERSION} core wasm to probe abi/capabilities: ${err && err.message ? err.message : String(err)}`);
+    return live;
+  }
+
+  live.ok = problems.length === 0;
+  return live;
+}
+
+const LIVE_CORE_PROBE = probeLiveCoreContract();
+
+export const EXPECTED_CORE_EXPORT_COUNT = LIVE_CORE_PROBE.exportCount;
+export const EXPECTED_CORE_IMPORT_COUNT = LIVE_CORE_PROBE.importCount;
+export const EXPECTED_CORE_MEMORY_COUNT = LIVE_CORE_PROBE.memoryCount;
+export const EXPECTED_CORE_CAPABILITIES = LIVE_CORE_PROBE.capabilities;
+export const EXPECTED_CORE_ABI_VERSION = LIVE_CORE_PROBE.abiVersion;
+export const EXPECTED_CORE_FUNCTION_EXPORT_COUNT = LIVE_CORE_PROBE.functionCount;
+const EXPECTED_CORE_CAPABILITIES_HEX = `0x${EXPECTED_CORE_CAPABILITIES.toString(16)}`;
+const EXPECTED_CORE_KNOWN_MASK_HEX = `0x${CORE_LOADER_CAPABILITY_BITS.KNOWN_MASK.toString(16)}`;
+
+const CAPABILITY_BIT_LABELS = Object.freeze([
+  ['layout', 'LAYOUT'],
+  ['style', 'STYLE'],
+  ['render', 'RENDER'],
+  ['font', 'FONT'],
+  ['sharedMemory', 'SHARED_MEMORY'],
+  ['zeroCopyArena', 'ZERO_COPY_ARENA'],
+  ['text', 'TEXT'],
+  ['hitTest', 'HIT_TEST'],
+  ['svg', 'SVG'],
+  ['anim', 'ANIM'],
+  ['renderExt', 'RENDER_EXT'],
+  ['arenaHandoff', 'ARENA_HANDOFF'],
+  ['renderFiltersGroups', 'RENDER_FILTERS_GROUPS'],
+  ['renderResources', 'RENDER_RESOURCES'],
+  ['renderS2fContext', 'RENDER_S2F_CONTEXT'],
+  ['renderS2iInstanceRange', 'RENDER_S2I_INSTANCE_RANGE'],
+  ['renderGeomClip', 'RENDER_GEOM_CLIP'],
+  ['layoutText', 'LAYOUT_TEXT'],
+  ['styleSelectorParse', 'STYLE_SELECTOR_PARSE'],
+  ['svgQuery', 'SVG_QUERY'],
+  ['fontAtlasPlan', 'FONT_ATLAS_PLAN'],
+  ['renderFilterMatrix', 'RENDER_FILTER_MATRIX'],
+  ['renderBgGeometry', 'RENDER_BG_GEOMETRY'],
+  ['layoutStickyV1', 'LAYOUT_STICKY_V1'],
+  ['styleSelectorQuery', 'STYLE_SELECTOR_QUERY'],
+  ['renderFilterStepMatrix', 'RENDER_FILTER_STEP_MATRIX'],
+  ['renderBgConic', 'RENDER_BG_CONIC'],
+  ['renderGroupBounds', 'RENDER_GROUP_BOUNDS'],
+  ['styleValuesParse', 'STYLE_VALUES_PARSE'],
+  ['styleInlineParse', 'STYLE_INLINE_PARSE'],
+]);
 
 export const CORE_CAPABILITY_BITS = Object.freeze({
-  reserved: 0x01,
-  layout: 0x02,
-  style: 0x04,
-  render: 0x08,
-  font: 0x10,
-  sharedMemory: 0x20,
-  zeroCopyArena: 0x40,
-  knownMask: 0x7e,
+  reserved: CORE_LOADER_CAPABILITY_BITS.RESERVED,
+  ...Object.fromEntries(CAPABILITY_BIT_LABELS.map(([label, key]) => [label, CORE_LOADER_CAPABILITY_BITS[key]])),
+  knownMask: CORE_LOADER_CAPABILITY_BITS.KNOWN_MASK,
 });
 
-const CAPABILITY_BIT_NAMES = Object.freeze([
-  ['layout', CORE_CAPABILITY_BITS.layout],
-  ['style', CORE_CAPABILITY_BITS.style],
-  ['render', CORE_CAPABILITY_BITS.render],
-  ['font', CORE_CAPABILITY_BITS.font],
-  ['sharedMemory', CORE_CAPABILITY_BITS.sharedMemory],
-  ['zeroCopyArena', CORE_CAPABILITY_BITS.zeroCopyArena],
-]);
+const CAPABILITY_BIT_NAMES = Object.freeze(
+  CAPABILITY_BIT_LABELS.map(([label, key]) => [label, CORE_LOADER_CAPABILITY_BITS[key]]),
+);
 
 export const CORE_ARTIFACT_KEYS = Object.freeze([
   'exportCount',
@@ -186,6 +312,10 @@ function checkUnknownKeys(obj, allowed, subject, reasons) {
   }
 }
 
+function liveCoreContractReasons() {
+  return LIVE_CORE_PROBE.problems.map((problem) => `live unified-core contract: ${problem}`);
+}
+
 function expectedCoreArtifact() {
   return {
     exportCount: EXPECTED_CORE_EXPORT_COUNT,
@@ -216,7 +346,7 @@ function emptyActualCoreArtifact() {
  * without trusting the caller's object after the call.
  */
 export function validateCoreArtifactMetadata(meta, subject = 'coreArtifact') {
-  const reasons = [];
+  const reasons = liveCoreContractReasons();
   const expected = expectedCoreArtifact();
   const actual = emptyActualCoreArtifact();
   if (meta === undefined) {
@@ -250,9 +380,9 @@ export function validateCoreArtifactMetadata(meta, subject = 'coreArtifact') {
 
   const capabilitiesRaw = snap.capabilities;
   if (capabilitiesRaw === undefined) {
-    reasons.push(`${subject}.capabilities is required (expected 0x7e; got undefined)`);
+    reasons.push(`${subject}.capabilities is required (expected ${EXPECTED_CORE_CAPABILITIES_HEX} for ABI ${CORE_ABI_VERSION}; got undefined)`);
   } else if (!Number.isInteger(capabilitiesRaw) || capabilitiesRaw < 0 || capabilitiesRaw > 0xffffffff) {
-    reasons.push(`${subject}.capabilities must be a uint32 integer bitmask (expected 0x7e; got ${show(capabilitiesRaw)})`);
+    reasons.push(`${subject}.capabilities must be a uint32 integer bitmask (expected ${EXPECTED_CORE_CAPABILITIES_HEX}; got ${show(capabilitiesRaw)})`);
   } else {
     actual.capabilities = capabilitiesRaw;
     if (capabilitiesRaw !== EXPECTED_CORE_CAPABILITIES) {
@@ -264,7 +394,7 @@ export function validateCoreArtifactMetadata(meta, subject = 'coreArtifact') {
         .filter(([, bit]) => (capabilitiesRaw & bit) === 0)
         .map(([name]) => name);
       if (missing.length > 0) bits.push(`missing capability bit(s): ${missing.join(', ')}`);
-      reasons.push(`${subject}.capabilities must be exactly 0x7e for the integrated unified core (got 0x${capabilitiesRaw.toString(16)}${bits.length > 0 ? `: ${bits.join('; ')}` : ''})`);
+      reasons.push(`${subject}.capabilities must be exactly ${EXPECTED_CORE_CAPABILITIES_HEX} for the ABI ${CORE_ABI_VERSION} unified core (known mask ${EXPECTED_CORE_KNOWN_MASK_HEX}; got 0x${capabilitiesRaw.toString(16)}${bits.length > 0 ? `: ${bits.join('; ')}` : ''})`);
     }
   }
 
@@ -515,7 +645,9 @@ function buildCoreVsLegacyReport({
  *   pairs      ABBA pair blocks integer in [15, 1000] (default 15)
  *   seed       unsigned 32-bit scheduling seed (default 1592594996)
  *   coreArtifact unified-core artifact metadata, REQUIRED and validated
- *              fail-closed (112/0/1/0x7e + raw/br sizes + sha256 + label);
+ *              fail-closed against the live ABI 5 core wasm contract
+ *              (exportCount/importCount/memoryCount/capabilities probed from
+ *              `CORE_WASM_RELATIVE_PATH` + raw/br sizes + sha256 + label);
  *              malformed/forged metadata refuses before any execution
  *   windowMeta raw clean-window metadata evaluated via the hardware
  *              runner's window protocol (missing => reference-only)
