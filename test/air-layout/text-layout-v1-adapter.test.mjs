@@ -2,9 +2,9 @@
 // capability. `engine.getTextLayoutCapabilities()` feature-detects the 5
 // additive `air_layout_text_*` exports on the resolved layout wasm and
 // `engine.createTextLayoutKernel(...)` builds a kernel facade over the same
-// exports/memory. The committed default dist (34 air_layout_* exports) reports
-// unavailable and fails closed on kernel creation; the feature-built wasm
-// (optional artifact) drives the full committed corpus parity.
+// exports/memory. The committed unified core (dist-v5) links the text-layout-v1
+// slice, so the default binding reports it available; a binding stripped of the
+// 5 exports reports unavailable and fails closed on kernel creation.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
@@ -28,12 +28,11 @@ import {
 const DEFAULT_DIST_WASM = path.join(
   AUDIT_DIR,
   'crates',
-  'audit-layout-kernel',
-  'dist',
-  'audit_layout_kernel.wasm',
+  'audit-core',
+  'dist-v5',
+  'audit_core.wasm',
 );
-const FEATURE_WASM = process.env.AUDIT_LAYOUT_TEXT_V1_WASM
-  || path.join(AUDIT_DIR, 'out', 'text-layout-v1', 'audit_layout_kernel.wasm');
+const FEATURE_WASM = process.env.AUDIT_LAYOUT_TEXT_V1_WASM || DEFAULT_DIST_WASM;
 
 const TEXT_LAYOUT_EXPORTS = Object.freeze([
   'air_layout_text_abi_version',
@@ -55,7 +54,7 @@ function loadFeatureBytes() {
   return new Uint8Array(readFileSync(FEATURE_WASM));
 }
 
-test('M401 rust-layout default dist: getTextLayoutCapabilities reports unavailable and createTextLayoutKernel fails closed', () => {
+test('M401 rust-layout default dist: unified core exposes text-layout-v1; a binding without the 5 exports reports unavailable and fails closed', () => {
   const bytes = new Uint8Array(readFileSync(DEFAULT_DIST_WASM));
   const engine = createRustLayout({ layoutWasmBytes: bytes });
   try {
@@ -65,6 +64,37 @@ test('M401 rust-layout default dist: getTextLayoutCapabilities reports unavailab
     assert.equal(caps.wasm.injected, false);
 
     const textCaps = engine.getTextLayoutCapabilities();
+    assert.equal(textCaps.available, true, 'unified core links the text-layout-v1 slice');
+    assert.equal(textCaps.abiVersion, TEXT_LAYOUT_KERNEL_ABI.ABI_VERSION);
+    assert.deepEqual(textCaps.missing, []);
+    assert.deepEqual(textCaps.missingSessionExports, []);
+    assert.equal(textCaps.reason, null);
+    assert.equal(textCaps.layoutBindingAvailable, true);
+
+    const kernel = engine.createTextLayoutKernel({ fontAssetBytes: readCommittedFontBytes() });
+    try {
+      assert.equal(kernel.available, true);
+      assert.equal(kernel.abiVersion, 1);
+      assert.deepEqual(kernel.clusterBoundaries('中文日本'), [0, 1, 2, 3, 4]);
+    } finally {
+      kernel.dispose();
+    }
+    // The engine surface exposes the M401 entry points.
+    assert.equal(typeof engine.getTextLayoutCapabilities, 'function');
+    assert.equal(typeof engine.createTextLayoutKernel, 'function');
+  } finally {
+    engine.dispose();
+  }
+
+  // Binding stripped of the 5 additive exports: unavailable + fail closed.
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+  const stripped = {};
+  for (const key of Object.keys(instance.exports)) {
+    if (!TEXT_LAYOUT_EXPORTS.includes(key)) stripped[key] = instance.exports[key];
+  }
+  const strippedEngine = createRustLayout({ layoutExports: { exports: stripped, memory: instance.exports.memory } });
+  try {
+    const textCaps = strippedEngine.getTextLayoutCapabilities();
     assert.equal(textCaps.available, false);
     assert.equal(textCaps.abiVersion, null);
     assert.equal(textCaps.reason, 'missing-exports');
@@ -74,16 +104,13 @@ test('M401 rust-layout default dist: getTextLayoutCapabilities reports unavailab
     assert.equal(textCaps.error, undefined);
 
     assert.throws(
-      () => engine.createTextLayoutKernel({ fontAssetBytes: readCommittedFontBytes() }),
+      () => strippedEngine.createTextLayoutKernel({ fontAssetBytes: readCommittedFontBytes() }),
       (error) => error instanceof TextLayoutKernelError
         && error.code === TEXT_LAYOUT_KERNEL_ERROR.MISSING_EXPORTS
         && error.details.missing.length === TEXT_LAYOUT_EXPORTS.length,
     );
-    // The engine surface exposes the M401 entry points.
-    assert.equal(typeof engine.getTextLayoutCapabilities, 'function');
-    assert.equal(typeof engine.createTextLayoutKernel, 'function');
   } finally {
-    engine.dispose();
+    strippedEngine.dispose();
   }
 });
 

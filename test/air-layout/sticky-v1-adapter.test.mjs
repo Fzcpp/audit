@@ -8,10 +8,11 @@
 // `Symbol.for('air-layout.sticky-v1-solver')` so the runtime can prefer the
 // kernel over its pure-JS oracle.
 //
-// The committed default dist (34 air_layout_* exports) reports unavailable and
-// `solveStickyDisplacements` returns null; the feature-built wasm (optional
-// artifact: out/sticky-v1/audit_layout_kernel.wasm or
-// AUDIT_LAYOUT_STICKY_V1_WASM) drives the full parity matrix below.
+// The committed unified core (dist-v5) links the 4 additive `air_layout_sticky_*`
+// exports, so the default binding reports the sticky-v1 capability as available;
+// a binding stripped of those exports reports unavailable and
+// `solveStickyDisplacements` returns null. The parity matrix below runs against
+// the unified core (or AUDIT_LAYOUT_STICKY_V1_WASM when overridden).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
@@ -40,12 +41,11 @@ const AUDIT_DIR = path.resolve(HERE, '..', '..');
 const DEFAULT_DIST_WASM = path.join(
   AUDIT_DIR,
   'crates',
-  'audit-layout-kernel',
-  'dist',
-  'audit_layout_kernel.wasm',
+  'audit-core',
+  'dist-v5',
+  'audit_core.wasm',
 );
-const FEATURE_WASM = process.env.AUDIT_LAYOUT_STICKY_V1_WASM
-  || path.join(AUDIT_DIR, 'out', 'sticky-v1', 'audit_layout_kernel.wasm');
+const FEATURE_WASM = process.env.AUDIT_LAYOUT_STICKY_V1_WASM || DEFAULT_DIST_WASM;
 const SOLVER_SYMBOL = Symbol.for('air-layout.sticky-v1-solver');
 
 const STICKY_V1_EXPORTS = Object.freeze([
@@ -238,7 +238,7 @@ function snapshotBoxes(result) {
 // Feature-off default dist
 // ---------------------------------------------------------------------------
 
-test('M448 rust-layout default dist: getStickyCapabilities reports unavailable and solveStickyDisplacements returns null', () => {
+test('M448 rust-layout default dist: unified core exposes sticky-v1; a binding without the sticky exports reports unavailable and returns null', () => {
   const bytes = new Uint8Array(readFileSync(DEFAULT_DIST_WASM));
   const engine = createRustLayout({ layoutWasmBytes: bytes });
   try {
@@ -247,21 +247,45 @@ test('M448 rust-layout default dist: getStickyCapabilities reports unavailable a
     assert.equal(caps.wasm.available, true);
 
     const stickyCaps = engine.getStickyCapabilities();
+    assert.equal(stickyCaps.available, true, 'unified core exposes the sticky-v1 exports');
+    assert.equal(stickyCaps.strideU32, 4);
+    assert.deepEqual(stickyCaps.missing, []);
+    assert.equal(stickyCaps.reason, null);
+    assert.equal(stickyCaps.layoutBindingAvailable, true);
+
+    const scene = makeScrollerScene();
+    const result = layoutWith(engine, scene.root, { width: 300, height: 200 });
+    assert.equal(result.sticky instanceof Map, true);
+    assert.equal(result.sticky.size, 1, 'sticky side band emitted');
+    const solver = result.sticky[SOLVER_SYMBOL];
+    assert.ok(solver && solver.available === true, 'solver facade attached to the sticky Map');
+    const solved = engine.solveStickyDisplacements(new Map([[scene.sticky, { scrollX: 0, scrollY: 100, viewW: 300, viewH: 200 }]]));
+    assert.ok(solved && solved.rows.length > 0, 'unified-core sticky solver returns rows');
+  } finally {
+    engine.dispose();
+  }
+
+  // Binding stripped of the 4 additive exports: fail-soft unavailable + null solve.
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+  const stripped = {};
+  for (const key of Object.keys(instance.exports)) {
+    if (!STICKY_V1_EXPORTS.includes(key)) stripped[key] = instance.exports[key];
+  }
+  const engineNoSticky = createRustLayout({ layoutExports: { exports: stripped, memory: instance.exports.memory } });
+  try {
+    const stickyCaps = engineNoSticky.getStickyCapabilities();
     assert.equal(stickyCaps.available, false);
     assert.equal(stickyCaps.strideU32, null);
     assert.equal(stickyCaps.reason, 'missing-exports');
     assert.equal(stickyCaps.layoutBindingAvailable, true);
     assert.deepEqual(stickyCaps.missing, STICKY_V1_EXPORTS);
-
     const scene = makeScrollerScene();
-    const result = layoutWith(engine, scene.root, { width: 300, height: 200 });
-    assert.equal(result.sticky instanceof Map, true);
-    assert.equal(result.sticky.size, 1, 'sticky side band still emitted by the default dist');
-    assert.equal(result.sticky[SOLVER_SYMBOL], undefined, 'no solver facade on a feature-off wasm');
-    assert.equal(engine.solveStickyDisplacements(new Map([[scene.sticky, { scrollX: 0, scrollY: 100, viewW: 300, viewH: 200 }]])) , null);
-    assert.equal(engine.solveStickyDisplacements(), null);
+    const result = layoutWith(engineNoSticky, scene.root, { width: 300, height: 200 });
+    assert.equal(result.sticky.size, 1, 'sticky side band still emitted without the kernel solver');
+    assert.equal(result.sticky[SOLVER_SYMBOL], undefined, 'no solver facade without sticky exports');
+    assert.equal(engineNoSticky.solveStickyDisplacements(new Map([[scene.sticky, { scrollX: 0, scrollY: 100, viewW: 300, viewH: 200 }]])), null);
   } finally {
-    engine.dispose();
+    engineNoSticky.dispose();
   }
 });
 

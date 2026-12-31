@@ -144,11 +144,11 @@ function makeWasmPair(tmp) {
   // M92 final-form contract: builds that run the package gate now validate the
   // staged audit wasm as a genuine module (compiles, 0 imports, pinned export
   // surface), so header-only fakes fail with AUDIT_WASM_FINAL_FORM_COMPILE_FAILED.
-  // Stage the real committed dist bytes (the same copies the budget-probe test
-  // below uses directly) under the canonical basenames so build-wx maps them
-  // to the audit-wasm twin paths and the gate passes on genuine artifacts.
-  const layoutBytes = fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm'));
-  const fontBytes = fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm'));
+  // Stage the real committed unified core bytes under the canonical basenames so
+  // build-wx maps them to the audit-wasm twin paths and the gate passes on a
+  // genuine module (the standalone per-kernel dists are retired).
+  const layoutBytes = fs.readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm'));
+  const fontBytes = layoutBytes;
   fs.writeFileSync(layout, layoutBytes);
   fs.writeFileSync(font, fontBytes);
   return { layout, font, layoutBytes: layoutBytes.length, fontBytes: fontBytes.length };

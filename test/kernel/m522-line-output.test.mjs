@@ -13,7 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
-const WASM_PATH = path.resolve(TEST_DIR, '..', '..', 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
+const WASM_PATH = path.resolve(TEST_DIR, '..', '..', 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 
 const V2_ABI_VERSION = 2;
 const HEADER_FULL = 1;
@@ -248,15 +248,32 @@ function stageRun(api, arena, handle, runId, text, advances) {
   assert.equal(rc, ERR_OK, 'stage_text_run must succeed');
 }
 
-test('M522 v2 exports: 34 air_layout_* only (no legacy audit_*), line stride 40 and empty-at-start invariants', async () => {
+test('M522 v2 exports: air_layout_* namespace present (no legacy audit_*), line stride 40 and empty-at-start invariants', async () => {
   const bytes = wasmBytes();
   const module = new WebAssembly.Module(bytes);
   assert.equal(WebAssembly.Module.imports(module).length, 0, 'kernel wasm must stay import-free');
   const exportNames = WebAssembly.Module.exports(module).map((entry) => entry.name);
-  assert.equal(exportNames.length, 37, '34 air_layout_* + memory + __data_end + __heap_base');
-  assert.equal(exportNames.filter((name) => name.startsWith('air_layout_')).length, 34);
+  const airLayout = exportNames.filter((name) => name.startsWith('air_layout_'));
+  for (const name of [
+    'air_layout_abi_version',
+    'air_layout_lines_count',
+    'air_layout_lines_ptr',
+    'air_layout_lines_stride',
+    'air_layout_session_new',
+    'air_layout_session_free',
+    'air_layout_set_tree',
+    'air_layout_relayout',
+    'air_layout_relayout_viewport',
+    'air_layout_stage_text_run',
+    'air_layout_input_ensure_capacity',
+    'air_layout_input_capacity',
+  ]) {
+    assert.ok(airLayout.includes(name), `${name} must be exported`);
+  }
+  assert.equal(airLayout.length, 54, 'unified core exports the full 54-function air_layout_* namespace');
   assert.equal(exportNames.filter((name) => name.startsWith('audit_')).length, 0, 'legacy audit_* exports must be gone');
   assert.ok(exportNames.includes('memory'));
+  assert.equal(exportNames.filter((name) => name === '__data_end' || name === '__heap_base').length, 0, 'linker globals are stripped from the unified core');
 
   const api = await instantiateKernel();
   assert.equal(api.air_layout_lines_stride(), LINE_STRIDE);

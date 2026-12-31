@@ -21,7 +21,7 @@ import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs
 import { el, text, charMeasurer } from './helpers.mjs';
 
 const WASM_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
 );
 setDefaultLayoutWasmSource(WASM_BYTES);
 

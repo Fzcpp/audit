@@ -27,18 +27,15 @@ const withTempDir = async (fn) => {
 test('m728 pack: DEFAULT_INCLUDE ships crates/ so committed wasm reaches the remote', () => {
   assert.deepEqual(DEFAULT_INCLUDE, ['src', 'tools', 'test', 'crates', 'package.json']);
   return withTempDir((tmp) => {
-    mkdirSync(path.join(tmp, 'crates', 'audit-font-shaper', 'dist'), { recursive: true });
-    mkdirSync(path.join(tmp, 'crates', 'audit-layout-kernel', 'dist'), { recursive: true });
+    mkdirSync(path.join(tmp, 'crates', 'audit-core', 'dist-v5'), { recursive: true });
     mkdirSync(path.join(tmp, 'crates', 'audit-layout-kernel', 'target', 'release'), { recursive: true });
     mkdirSync(path.join(tmp, 'src'), { recursive: true });
-    writeFileSync(path.join(tmp, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm'), 'WASM');
-    writeFileSync(path.join(tmp, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm'), 'WASM');
+    writeFileSync(path.join(tmp, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm'), 'WASM');
     writeFileSync(path.join(tmp, 'crates', 'audit-layout-kernel', 'target', 'release', 'build.wasm'), 'WASM');
-    writeFileSync(path.join(tmp, 'crates', 'audit-font-shaper', 'Cargo.toml'), '[package]\n');
+    writeFileSync(path.join(tmp, 'crates', 'audit-core', 'Cargo.toml'), '[package]\n');
     writeFileSync(path.join(tmp, 'src', 'ok.mjs'), 'export const x = 1;\n');
     const files = collectPackFiles(tmp, DEFAULT_INCLUDE);
-    assert.ok(files.includes('crates/audit-font-shaper/dist/audit_font_shaper.wasm'), `missing shaper wasm in ${files.join(',')}`);
-    assert.ok(files.includes('crates/audit-layout-kernel/dist/audit_layout_kernel.wasm'));
+    assert.ok(files.includes('crates/audit-core/dist-v5/audit_core.wasm'), `missing unified core wasm in ${files.join(',')}`);
     assert.ok(!files.some((f) => f.includes('/target/')), 'cargo target output must stay out of the pack');
   });
 });

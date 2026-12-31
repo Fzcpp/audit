@@ -11,7 +11,7 @@ import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs
 import { text, charMeasurer } from '../air-layout/helpers.mjs';
 
 setDefaultLayoutWasmSource(new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
 ));
 
 const VP = { width: 800, height: 600 };

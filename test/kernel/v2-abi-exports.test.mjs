@@ -7,7 +7,7 @@ import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
-const WASM_PATH = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
+const WASM_PATH = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 const FAF1_FIXTURE_PATH = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel', 'tests', 'fixtures', 'font_asset_v1.faf1');
 
 const V2_ABI_VERSION = 2;
@@ -322,9 +322,11 @@ test('wasm exports the air_layout_* ABI v2 surface with zero imports and locked 
     assert.equal(name.startsWith('audit_'), false, `legacy v1 export ${name} must be removed`);
   }
   const airExports = exportNames.filter((name) => name.startsWith('air_layout_')).sort();
-  assert.deepEqual(airExports, [...AIR_LAYOUT_EXPORTS].sort(), 'all 34 ABI v2 air_layout_* exports must be present');
-  assert.equal(airExports.length, 34);
-  assert.equal(exportNames.length, 37, '34 air_layout_* + memory + __data_end + __heap_base');
+  assert.equal(airExports.length, 54, 'unified core exports the full 54-function air_layout_* namespace');
+  for (const name of AIR_LAYOUT_EXPORTS) {
+    assert.ok(airExports.includes(name), `${name} must be present in the unified core layout namespace`);
+  }
+  assert.equal(exportNames.length, 298, 'unified core exports 297 functions + memory (linker globals stripped)');
   assert.equal(new Set(exportNames).size, exportNames.length);
 
   const api = await WebAssembly.instantiate(bytes, {});

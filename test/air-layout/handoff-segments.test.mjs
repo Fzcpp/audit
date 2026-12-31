@@ -31,7 +31,7 @@ import { decodeSideTables, encodeTree } from '../../src/air-kernel-bridge/style-
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 
 const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
-const LAYOUT_WASM_URL = new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url);
+const LAYOUT_WASM_URL = CORE_V5_WASM_URL;
 
 const EMPTY_RULES = encodePrecompiledRules({ version: 1, rules: [] });
 const VIEWPORT = { width: 800, height: 600 };
@@ -376,11 +376,17 @@ test('M254/M606 layout: handoff fails closed on retired ABI 1-4 cores, standalon
   );
   const root = el({ width: 300 }, [el({ height: 50 })]);
 
-  // Standalone layout kernel wasm (no core probes): handoff unavailable.
-  const standaloneExports = new WebAssembly.Instance(
+  // A layout binding without the unified-core probes (standalone-style exports
+  // table): handoff unavailable.
+  const standaloneSource = new WebAssembly.Instance(
     new WebAssembly.Module(readBytes(LAYOUT_WASM_URL)),
     {},
   ).exports;
+  const standaloneExports = {};
+  for (const key of Object.keys(standaloneSource)) {
+    if (key === 'air_core_abi_version' || key === 'air_core_capabilities') continue;
+    standaloneExports[key] = standaloneSource[key];
+  }
   const standalone = createRustLayout({ layoutExports: standaloneExports });
   assert.equal(standalone.getHandoffCapabilities().available, false);
   expectLayoutError(

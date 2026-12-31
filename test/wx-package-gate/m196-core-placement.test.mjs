@@ -52,8 +52,6 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(HERE, '..', '..');
 const CORE_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v5/audit_core.wasm');
 const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v5/audit_core.wasm.br');
-const LAYOUT_DIST = path.join(AUDIT_ROOT, 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm');
-const FONT_DIST = path.join(AUDIT_ROOT, 'crates/audit-font-shaper/dist/audit_font_shaper.wasm');
 
 const MANIFEST = {
   subpackages: [
@@ -63,7 +61,8 @@ const MANIFEST = {
 };
 const CORE_PATH = 'audit-wasm/audit_core.wasm';
 const CORE_BR_PATH = 'audit-wasm/audit_core.wasm.br';
-const COMMITTED_CORE_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_DIST))).length;
+const COMMITTED_CORE_EXPORT_NAMES = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_DIST))).map((e) => e.name);
+const COMMITTED_CORE_EXPORT_COUNT = COMMITTED_CORE_EXPORT_NAMES.length;
 const LAYOUT_PATH = 'audit-wasm/audit_layout_kernel.wasm';
 const FONT_PATH = 'audit-wasm/audit_font_shaper.wasm';
 
@@ -73,8 +72,17 @@ function loadDist() {
     cachedDist = {
       core: fs.readFileSync(CORE_DIST),
       coreBr: fs.readFileSync(CORE_BR_DIST),
-      layout: fs.readFileSync(LAYOUT_DIST),
-      font: fs.readFileSync(FONT_DIST),
+      // Retired standalone per-kernel modules: synthetic import-free wasm with
+      // no unified-core namespace exports, used only as non-core / non-canonical
+      // byte fixtures (the standalone dists no longer exist on disk).
+      layout: buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, {
+        namespaceExports: [],
+        includeLinkerGlobals: true,
+      }),
+      font: buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 2000, {
+        namespaceExports: [],
+        includeLinkerGlobals: true,
+      }),
     };
   }
   return cachedDist;
@@ -221,8 +229,10 @@ test('core constants, ABI v5 final-form pin (298/300) and helper surfaces (singl
   assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 300);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.allNames.length, 300);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredNames.includes('air_arena_handoff_abi_version'), true);
-  assert.equal(COMMITTED_CORE_EXPORT_COUNT, 300, "committed dist-v5 core carries 300 exports, got " + COMMITTED_CORE_EXPORT_COUNT);
-  assert.equal(COMMITTED_CORE_EXPORT_COUNT, AUDIT_CORE_V5_EXPORTS.length);
+  assert.equal(COMMITTED_CORE_EXPORT_COUNT, AUDIT_CORE_V5_REQUIRED_EXPORTS.length, `committed dist-v5 core carries ${COMMITTED_CORE_EXPORT_COUNT} exports, expected ${AUDIT_CORE_V5_REQUIRED_EXPORTS.length}`);
+  for (const name of AUDIT_CORE_V5_REQUIRED_EXPORTS) {
+    assert.ok(COMMITTED_CORE_EXPORT_NAMES.includes(name), `committed dist-v5 core must export required ${name}`);
+  }
   assert.equal(AUDIT_WASM_FINAL_FORM.core.abiVersion, 5);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.capabilities, 0x7ffffffe);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredCapabilitiesMask, 0x7ffffffe);

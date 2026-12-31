@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
-const WASM_PATH = path.join(TEST_DIR, '..', '..', 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
+const WASM_PATH = path.join(TEST_DIR, '..', '..', 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 const ARENA_MAX_BYTES = 64 * 1024 * 1024;
 const SLOT_ALIGN = 64;
 

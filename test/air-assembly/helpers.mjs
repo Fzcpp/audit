@@ -64,8 +64,8 @@ export function createBackdropCapableGL2(baseGl = createMockGL2({})) {
   return gl;
 }
 
-const WASM_URL = new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url);
-const LAYOUT_WASM_URL = new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url);
+const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const LAYOUT_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
 
 export function readFontShaperWasm() {
   return new Uint8Array(fs.readFileSync(WASM_URL));
@@ -709,7 +709,36 @@ import {
   createAir1RuntimeAssembly as createRealAir1RuntimeAssembly,
 } from '../../src/air-assembly/assembly.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
+
+const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+let coreModuleCache = null;
+function defaultUnifiedCoreBinding() {
+  if (coreModuleCache === null) coreModuleCache = new WebAssembly.Module(fs.readFileSync(CORE_V5_WASM_URL));
+  const instance = new WebAssembly.Instance(coreModuleCache, {});
+  return { exports: instance.exports, memory: instance.exports.memory };
+}
+
+const EXPLICIT_LAYOUT_BINDING_KEYS = Object.freeze([
+  'layoutCore', 'core', 'unifiedCore',
+  'layoutExports', 'wasmExports', 'layoutWasmExports', 'exports', 'coreExports',
+  'layoutInstance', 'wasmInstance', 'layoutWasmInstance', 'instance',
+  'layoutWasmBytes', 'layoutWasmModule', 'wasmBytes', 'wasmModule',
+]);
+
+function hasExplicitLayoutBinding(rest) {
+  for (const key of EXPLICIT_LAYOUT_BINDING_KEYS) {
+    if (rest[key] !== undefined && rest[key] !== null) return true;
+  }
+  const layoutOptions = rest.layoutOptions;
+  if (layoutOptions && typeof layoutOptions === 'object') {
+    for (const key of EXPLICIT_LAYOUT_BINDING_KEYS) {
+      if (layoutOptions[key] !== undefined && layoutOptions[key] !== null) return true;
+    }
+  }
+  return false;
+}
 
 // M273: the legacy 0.5em/1.2em deterministic metric fallback is gone; assembly tests
 // that only pass shaper bytes get a baked FontAsset covering the code points in their
@@ -826,10 +855,12 @@ export function createAir1RuntimeAssembly(options = {}) {
       const defaultAsset = defaultTestFontAssetFor([html, cssTexts, doc]);
       if (defaultAsset) restPre.fontAsset = defaultAsset;
     }
-    // M387 flipped the assembly default to renderPlanMode 'kernel'; this
-    // harness is a JS-oracle harness (mock GL + JS plan internals), so keep the
-    // pre-M387 pure-JS render plan unless a test explicitly opts into kernel.
-    if (restPre.renderPlanMode === undefined || restPre.renderPlanMode === null) restPre.renderPlanMode = 'js';
+    if (!hasExplicitLayoutBinding(restPre)) {
+      restPre.unifiedCore = defaultUnifiedCoreBinding();
+    }
+    if (restPre.precompiledRules !== null && !(restPre.precompiledRules instanceof Uint8Array)) {
+      restPre.precompiledRules = encodePrecompiledRules(restPre.precompiledRules);
+    }
     return createRealAir1RuntimeAssembly(restPre);
   }
   const injected = Array.isArray(cssTexts) ? cssTexts : [];
@@ -839,7 +870,7 @@ export function createAir1RuntimeAssembly(options = {}) {
   const texts = [...derived, ...injected];
   const baked = texts.length > 0
     ? bakeCssTextsToPrecompiledTable(texts)
-    : { table: { version: 1, rules: [] }, keyframes: [] };
+    : { bytes: encodePrecompiledRules({ version: 1, rules: [] }), keyframes: [] };
   const rest = {};
   for (const key of Object.keys(options)) {
     if (key === 'cssTexts' || key === 'precompiledRules') continue;
@@ -853,17 +884,11 @@ export function createAir1RuntimeAssembly(options = {}) {
     const defaultAsset = defaultTestFontAssetFor([html, texts, doc]);
     if (defaultAsset) rest.fontAsset = defaultAsset;
   }
-  // M387 flipped the assembly default to renderPlanMode 'kernel'; this
-  // harness is a JS-oracle harness (mock GL + JS plan internals), so keep the
-  // pre-M387 pure-JS render plan unless a test explicitly opts into kernel.
-  if (rest.renderPlanMode === undefined || rest.renderPlanMode === null) rest.renderPlanMode = 'js';
-  const handle = createRealAir1RuntimeAssembly({ ...rest, precompiledRules: baked.table });
-  if (baked.keyframes.length > 0 && handle && handle.styleResolver && typeof handle.styleResolver.setKeyframes === 'function') {
-    try {
-      handle.styleResolver.setKeyframes(baked.keyframes);
-    } catch {
-      // resolver keeps its own keyframes validation
-    }
+  if (!hasExplicitLayoutBinding(rest)) {
+    rest.unifiedCore = defaultUnifiedCoreBinding();
   }
-  return handle;
+  if (baked.keyframes.length > 0 && rest.keyframesOf === undefined && rest.getKeyframes === undefined) {
+    rest.keyframesOf = baked.keyframes;
+  }
+  return createRealAir1RuntimeAssembly({ ...rest, precompiledRules: baked.bytes });
 }

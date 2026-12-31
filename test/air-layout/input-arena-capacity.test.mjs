@@ -10,7 +10,7 @@ import { createRustLayout, RustLayoutError } from '../../src/air-layout/rust-lay
 import { el, text, charMeasurer } from './helpers.mjs';
 
 const WASM_BYTES = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url)),
+  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
 );
 
 function freshExports() {

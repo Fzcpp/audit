@@ -10,9 +10,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(__dirname, '..', '..');
 const PROTO_URL_PATH = '/prototypes/mountir/index.html';
 
-// Standalone layout kernel wasm remains a separate session instance for mountIR;
-// font shaper exports are served from the unified ABI v5 core artifact.
-export const OWN_KERNEL_WASM_REL = 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm';
+// Both the layout kernel and the font shaper are served from the unified
+// ABI v5 core artifact (dist-v5); the standalone per-kernel dists are retired.
+export const OWN_KERNEL_WASM_REL = 'crates/audit-core/dist-v5/audit_core.wasm';
 export const FONT_SHAPER_WASM_REL = 'crates/audit-core/dist-v5/audit_core.wasm';
 export const MOUNTIR_FONT_ROUTE = '/__mountir-font';
 
