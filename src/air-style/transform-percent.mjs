@@ -2,24 +2,45 @@
  * Percentage transform matrix resolution leaf: resolveTransformPercentMatrix
  * plus the transform length/translate-part parsers and shared matrix cleanup
  * used by both this leaf and the style cascade module. Self-contained pure ESM
- * (browser / Node compatible, host-neutral); imports length primitives directly
- * from values.mjs and never imports the style cascade module.
+ * (browser / Node compatible, host-neutral); parses lengths through the bound
+ * value core adapter and never imports the style cascade module.
  */
-import { parseLength, resolveLength } from './values.mjs';
+import {
+  VALUE_CORE_ADAPTER_ERROR,
+  ValueCoreAdapterError,
+  resolveValueCoreAdapter,
+} from './value-core-adapter.mjs';
 
 const parsedLengthCache = new Map();
 const PARSED_LENGTH_CACHE_LIMIT = 512;
 
+function requireValueCoreAdapter(operation) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      `${operation} requires a bound value core adapter (no JS fallback)`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: 'adapter-unbound' },
+    );
+  }
+  return adapter;
+}
+
 // Call sites only read the normalized { value, unit, expression } fields, so
-// parsed lengths are safe to share by raw source text.
+// parsed lengths are safe to share by raw source text. Non-string inputs keep
+// the historical null result without reaching the kernel.
 function parseLengthMemo(text) {
-  if (typeof text !== 'string') return parseLength(text);
+  if (typeof text !== 'string') return null;
   const hit = parsedLengthCache.get(text);
   if (hit !== undefined) return hit;
-  const parsed = parseLength(text);
+  const parsed = requireValueCoreAdapter('parseLength').parseLength(text);
   if (parsedLengthCache.size >= PARSED_LENGTH_CACHE_LIMIT) parsedLengthCache.clear();
   parsedLengthCache.set(text, parsed);
   return parsed;
+}
+
+function resolveLengthViaAdapter(len, ctx) {
+  return requireValueCoreAdapter('resolveLength').resolveLength(len, ctx);
 }
 
 function parseTransformLength(raw, parentFontSize, rootFontSize, viewport, percentBase) {
@@ -27,7 +48,7 @@ function parseTransformLength(raw, parentFontSize, rootFontSize, viewport, perce
   if (s === '0') return 0;
   const len = parseLengthMemo(s);
   if (!len || len.unit === 'auto' || len.unit === 'none') return null;
-  return resolveLength(len, { parentFontSize, rootFontSize, viewport, percentBase });
+  return resolveLengthViaAdapter(len, { parentFontSize, rootFontSize, viewport, percentBase });
 }
 
 // True when a % term sits inside a min()/max()/clamp() branch (including
@@ -70,7 +91,7 @@ function parseTransformTranslateParts(raw, parentFontSize, rootFontSize, viewpor
   const len = parseLengthMemo(s);
   if (!len || len.unit === 'auto' || len.unit === 'none') return null;
   if (len.unit === 'calc' && mathHasPercentUnderBranchDecision(len.expression)) return null;
-  const at = (percentBase) => resolveLength(len, { parentFontSize, rootFontSize, viewport, percentBase });
+  const at = (percentBase) => resolveLengthViaAdapter(len, { parentFontSize, rootFontSize, viewport, percentBase });
   const v0 = at(0);
   if (v0 === null || !Number.isFinite(v0)) return null;
   const v100 = at(100);
