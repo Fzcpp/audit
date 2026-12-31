@@ -20,6 +20,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import {
   RENDER_PLAN_CORE_ERROR,
@@ -46,6 +51,18 @@ function instantiate(bytes) {
 
 const V5_CORE = instantiate(V5_WASM);
 const V5_BINDING = { exports: V5_CORE.exports, memory: V5_CORE.memory };
+
+// The v2-only style normalizer serializes animation/transition side rows
+// (word 116) through the bound value core adapter; the real app boot binds it
+// alongside the unified core, so the fixture does the same here.
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(createValueCoreAdapter(V5_BINDING));
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 const TEXT_PROVIDER = () => ({
   runs: [{
