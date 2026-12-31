@@ -11,15 +11,40 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 
 import { matchesMedia } from '../../src/air-style/media-query.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
-import { parseColor } from '../../src/air-style/values.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
+
+const valueCoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  )))),
+  {},
+);
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: valueCoreInstance.exports,
+  memory: valueCoreInstance.exports.memory,
+});
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+test.before(() => {
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
+const parseColor = (text, options) => valueCoreAdapter.parseColor(text, options);
 
 const STYLE_U32 = {
   COLOR_R: STYLE_V2_PAINT_WORD.COLOR_R,

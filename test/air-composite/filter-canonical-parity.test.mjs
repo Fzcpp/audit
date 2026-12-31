@@ -1,5 +1,5 @@
 // M1454: CSS filter chain parsing convergence to canonical parseFilterList
-// (air-style/values.mjs). Pure Node, no browser.
+// (kernel value-core adapter). Pure Node, no browser.
 //
 // Layers:
 //  1. Per-property golden fixtures from CSS Filter Effects Level 1 §6.1 as
@@ -44,12 +44,14 @@ const valueCoreAdapter = createValueCoreAdapter({
   memory: valueCoreInstance.exports.memory,
 });
 const priorValueCoreProvider = getValueCoreAdapterProvider();
-setValueCoreAdapterProvider(valueCoreAdapter);
+test.before(() => {
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
 test.after(() => {
   setValueCoreAdapterProvider(priorValueCoreProvider);
 });
 
-const { parseFilterList } = await import('../../src/air-style/values.mjs');
+const parseFilterList = (text, options) => valueCoreAdapter.parseFilterList(text, options);
 const {
   createElementFilterPass,
   computeElementFilterRegion,
@@ -226,7 +228,7 @@ test('M1454 golden: blur and drop-shadow canonical numeric fixtures', () => {
   assert.equal(steps[0].offsetY, 5);
   assert.equal(steps[0].blur, 6);
   const expectedColor = [244 / 255, 196 / 255, 77 / 255, 0.35];
-  approxArray([steps[0].color.r, steps[0].color.g, steps[0].color.b, steps[0].color.a], expectedColor, 1e-12);
+  approxArray([steps[0].color.r, steps[0].color.g, steps[0].color.b, steps[0].color.a], expectedColor.map(f32), 1e-12);
   const pc = parseCssFilter(css);
   assert.equal(pc.supported, true);
   assert.deepEqual(pc.unsupported, []);
