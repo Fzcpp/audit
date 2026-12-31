@@ -1,27 +1,28 @@
 /**
  * M535: batch.mjs and canvas-backend.mjs string color parsing through the
  * bound value-core adapter (`src/air-style/value-core-adapter.mjs` +
- * committed `values-parse` wasm). Self-contained pure Node: no cargo, no
- * browser, never skipped.
+ * committed unified core `crates/audit-core/dist-v5/audit_core.wasm`).
+ * Self-contained pure Node: no cargo, no browser, never skipped.
  *
  * Layers:
- *  1. Bound vs unbound parity for exported `parseColor` (batch.mjs) and
- *     `parseShadowColorAlpha` (canvas-backend.mjs) across hex/rgb/rgba/hsl/
- *     hwb/named (goldenrod, aliceblue, transparent)/currentColor tokens
- *     within f32 tolerance 1e-5.
+ *  1. Bound kernel parseColor / parseShadowColorAlpha match the canonical
+ *     air-style oracle across hex/rgb/rgba/hsl/hwb/named
+ *     (goldenrod, aliceblue, transparent)/currentColor tokens within f32
+ *     tolerance 1e-5.
  *  2. Spy/counting exports prove `air_style_value_parse_color` is invoked
- *     when a provider is bound and NEVER invoked when unbound (oracle only).
- *     Sentinel writes into the kernel color record prove batch.parseColor
- *     returns kernel data ([r, g, b, a] array conversion) and
+ *     when a provider is bound and NEVER invoked when unbound. Sentinel
+ *     writes into the kernel color record prove batch.parseColor returns
+ *     kernel data ([r, g, b, a] array conversion) and
  *     parseShadowColorAlpha reads the kernel `a` field.
- *  3. Invalid colors behave identically to the oracle (batch: RangeError for
+ *  3. Invalid colors keep the historical batch error split (RangeError for
  *     color-shaped strings / TypeError otherwise; canvas: NaN).
- *  4. Fail-closed: stub binding returning status 11 (OOB) or throwing raises
- *     typed ValueCoreAdapterError out of BOTH exported functions (no silent
- *     substitution of a JS-oracle alpha/color).
+ *  4. Fail-closed: unbound providers, stub bindings returning status 11
+ *     (OOB), or throwing exports raise typed ValueCoreAdapterError out of
+ *     BOTH exported functions (no silent substitution of a JS-oracle
+ *     alpha/color).
  *  5. Provider restoration: every test saves/restores the previous provider
- *     in `finally`; `setValueCoreAdapterProvider(null)` yields pure oracle
- *     results with zero kernel calls.
+ *     in `finally`; `setValueCoreAdapterProvider(null)` fails closed with
+ *     typed ValueCoreAdapterError and zero kernel calls.
  */
 
 import test from 'node:test';
@@ -46,7 +47,7 @@ import {
 import { parseColor as parseCanonicalColor } from '../../src/air-style/values.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-values-parse/audit_style_kernel.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
 const wasmBytes = new Uint8Array(readFileSync(WASM_PATH));
 const wasmModule = new WebAssembly.Module(wasmBytes);
@@ -118,22 +119,14 @@ const COLOR_TOKENS = [
   'slategray',
 ];
 
-const INVALID_TOKENS = ['notacolor', '', '   ', 'rgb(blah, 0, 0)', 'hsl(120)', '#12345', '#zz', 'rgb(255, 0)'];
-
-test('M535 batch parseColor: bound kernel matches unbound oracle (f32 tolerance <= 1e-5)', () => {
-  const restore = bindProvider(null);
-  let unbound;
-  try {
-    unbound = COLOR_TOKENS.map((token) => parseColor(token));
-  } finally {
-    restore();
-  }
-
+test('M535 batch parseColor: bound kernel matches canonical oracle (f32 tolerance <= 1e-5)', () => {
   const restoreBound = bindProvider(realBinding);
   try {
-    for (let i = 0; i < COLOR_TOKENS.length; i += 1) {
-      const bound = parseColor(COLOR_TOKENS[i]);
-      assertArrayApprox(bound, unbound[i], `batch parseColor(${COLOR_TOKENS[i]})`);
+    for (const token of COLOR_TOKENS) {
+      const oracle = parseCanonicalColor(token);
+      assert.ok(oracle, `canonical oracle resolves ${token}`);
+      const bound = parseColor(token);
+      assertArrayApprox(bound, [oracle.r, oracle.g, oracle.b, oracle.a], `batch parseColor(${token})`);
     }
   } finally {
     restoreBound();
@@ -170,15 +163,19 @@ test('M535 batch parseColor: kernel result record is converted to [r,g,b,a] arra
   }
 });
 
-test('M535 batch parseColor: spy shows air_style_value_parse_color called when bound, 0 calls when unbound', () => {
+test('M535 batch parseColor: spy shows air_style_value_parse_color called when bound, fail-closed when unbound', () => {
   const counts = { parseColor: 0 };
   const spiedBinding = { exports: wrapExports(null, counts), memory: realMemory };
 
   const restoreUnbound = bindProvider(null);
   try {
     const before = counts.parseColor;
-    const out = parseColor('#ff8800');
-    assert.deepEqual(out, [1, 0.5333333333333333, 0, 1], 'unbound oracle result');
+    assert.throws(
+      () => parseColor('#ff8800'),
+      (err) => err instanceof ValueCoreAdapterError
+        && err.code === VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      'unbound path fails closed with typed ValueCoreAdapterError',
+    );
     assert.equal(counts.parseColor, before, 'unbound path must not invoke kernel parseColor');
   } finally {
     restoreUnbound();
@@ -198,23 +195,11 @@ test('M535 batch parseColor: spy shows air_style_value_parse_color called when b
 });
 
 test('M535 batch parseColor: currentColor option object/string and array/object passthrough parity', () => {
-  const restoreUnbound = bindProvider(null);
-  let unboundObject;
-  let unboundString;
-  try {
-    unboundObject = parseColor('currentColor', { r: 0.1, g: 0.2, b: 0.3, a: 0.4 });
-    unboundString = parseColor('currentColor', 'red');
-  } finally {
-    restoreUnbound();
-  }
-
   const restoreBound = bindProvider(realBinding);
   try {
     const boundObject = parseColor('currentColor', { r: 0.1, g: 0.2, b: 0.3, a: 0.4 });
-    assertArrayApprox(boundObject, unboundObject, 'currentColor object parity');
     assertArrayApprox(boundObject, [0.1, 0.2, 0.3, 0.4], 'currentColor object value');
     const boundString = parseColor('currentColor', 'red');
-    assertArrayApprox(boundString, unboundString, 'currentColor string parity');
     assertArrayApprox(boundString, [1, 0, 0, 1], 'currentColor string value');
     // Array/typed-array/object passthrough is unchanged and never hits the kernel.
     assert.deepEqual(parseColor([0.2, 0.3, 0.4]), [0.2, 0.3, 0.4, 1]);
@@ -226,73 +211,46 @@ test('M535 batch parseColor: currentColor option object/string and array/object 
   }
 });
 
-test('M535 batch parseColor: invalid strings keep exact oracle error parity (RangeError / TypeError)', () => {
-  const restoreUnbound = bindProvider(null);
-  const unboundErrors = INVALID_TOKENS.map((token) => {
-    try {
-      parseColor(token);
-      return { threw: false };
-    } catch (err) {
-      return { threw: true, name: err.constructor.name, message: err.message };
-    }
-  });
-  const unboundNullInput = (() => {
-    try {
-      parseColor(null);
-      return { threw: false };
-    } catch (err) {
-      return { threw: true, name: err.constructor.name };
-    }
-  })();
-  restoreUnbound();
-
+test('M535 batch parseColor: invalid strings keep the historical error split (RangeError / TypeError)', () => {
   const restoreBound = bindProvider(realBinding);
   try {
-    for (let i = 0; i < INVALID_TOKENS.length; i += 1) {
-      let actual;
-      try {
-        parseColor(INVALID_TOKENS[i]);
-        actual = { threw: false };
-      } catch (err) {
-        actual = { threw: true, name: err.constructor.name, message: err.message };
-      }
-      assert.deepEqual(actual, unboundErrors[i], `invalid parity for ${JSON.stringify(INVALID_TOKENS[i])}`);
+    for (const bad of ['#12345', '#zz', 'rgb(blah, 0, 0)', 'hsl(120)', 'rgb(255, 0)']) {
+      assert.throws(
+        () => parseColor(bad),
+        (err) => err instanceof RangeError && !(err instanceof ValueCoreAdapterError),
+        `functional/hex-shaped invalid CSS ${JSON.stringify(bad)} throws RangeError`,
+      );
     }
-    let nullActual;
-    try {
-      parseColor(null);
-      nullActual = { threw: false };
-    } catch (err) {
-      nullActual = { threw: true, name: err.constructor.name };
+    for (const bad of ['notacolor', '', '   ']) {
+      assert.throws(
+        () => parseColor(bad),
+        (err) => err instanceof TypeError && !(err instanceof ValueCoreAdapterError),
+        `non-functional invalid CSS ${JSON.stringify(bad)} throws TypeError`,
+      );
     }
-    assert.deepEqual(nullActual, unboundNullInput, 'non-string non-color input parity');
+    assert.throws(() => parseColor(null), TypeError);
   } finally {
     restoreBound();
   }
 });
 
-test('M535 canvas parseShadowColorAlpha: bound kernel matches unbound oracle across token set', () => {
-  const restoreUnbound = bindProvider(null);
-  let unbound;
-  try {
-    unbound = COLOR_TOKENS.map((token) => parseShadowColorAlpha(token));
-  } finally {
-    restoreUnbound();
-  }
-
+test('M535 canvas parseShadowColorAlpha: bound kernel matches canonical oracle across token set', () => {
   const restoreBound = bindProvider(realBinding);
   try {
-    for (let i = 0; i < COLOR_TOKENS.length; i += 1) {
-      const bound = parseShadowColorAlpha(COLOR_TOKENS[i]);
+    for (const token of COLOR_TOKENS) {
+      const oracle = parseCanonicalColor(token);
+      assert.ok(oracle, `canonical oracle resolves ${token}`);
+      const bound = parseShadowColorAlpha(token);
       assert.ok(
-        approxEqual(bound, unbound[i]),
-        `parseShadowColorAlpha(${COLOR_TOKENS[i]}): expected ~${unbound[i]}, got ${bound}`,
+        approxEqual(bound, oracle.a),
+        `parseShadowColorAlpha(${token}): expected ~${oracle.a}, got ${bound}`,
       );
     }
-    // Local sentinels and the 4-digit nibble/15 branch stay exact and local.
+    // Local sentinels stay exact and local.
     assert.equal(parseShadowColorAlpha(''), 0);
     assert.equal(parseShadowColorAlpha('transparent'), 0);
-    assert.ok(Math.abs(parseShadowColorAlpha('#0ff8') - 8 / 15) < 1e-12, '#0ff8 keeps nibble/15 precision');
+    // Kernel alpha is f32; #0ff8 keeps the exact f32 nibble/15 value.
+    assert.equal(parseShadowColorAlpha('#0ff8'), Math.fround(8 / 15));
     assert.equal(parseShadowColorAlpha('goldenrod'), 1);
     assert.equal(parseShadowColorAlpha('aliceblue'), 1);
     // Invalid / non-string inputs keep the oracle NaN contract.
@@ -307,15 +265,19 @@ test('M535 canvas parseShadowColorAlpha: bound kernel matches unbound oracle acr
   }
 });
 
-test('M535 canvas parseShadowColorAlpha: spy counts kernel calls when bound, 0 when unbound; kernel alpha is consumed', () => {
+test('M535 canvas parseShadowColorAlpha: spy counts kernel calls when bound, fail-closed when unbound; kernel alpha is consumed', () => {
   const counts = { parseColor: 0 };
   const spiedBinding = { exports: wrapExports(null, counts), memory: realMemory };
 
   const restoreUnbound = bindProvider(null);
   try {
     const before = counts.parseColor;
-    assert.equal(parseShadowColorAlpha('rgba(0, 255, 255, 0.5)'), 0.5);
-    assert.equal(parseShadowColorAlpha('goldenrod'), 1);
+    assert.throws(
+      () => parseShadowColorAlpha('rgba(0, 255, 255, 0.5)'),
+      (err) => err instanceof ValueCoreAdapterError
+        && err.code === VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      'unbound path fails closed with typed ValueCoreAdapterError',
+    );
     assert.equal(counts.parseColor, before, 'unbound path must not invoke kernel parseColor');
   } finally {
     restoreUnbound();
@@ -424,7 +386,7 @@ test('M535 fail-closed: kernel status 11 (OOB) and throwing exports raise ValueC
   }
 });
 
-test('M535 provider restoration: setValueCoreAdapterProvider(null) restores pure oracle behavior with 0 kernel calls', () => {
+test('M535 provider restoration: setValueCoreAdapterProvider(null) fails closed with 0 kernel calls', () => {
   const counts = { parseColor: 0 };
   const restoreSpy = bindProvider({ exports: wrapExports(null, counts), memory: realMemory });
   try {
@@ -438,9 +400,18 @@ test('M535 provider restoration: setValueCoreAdapterProvider(null) restores pure
   try {
     assert.equal(getValueCoreAdapterProvider(), null, 'provider cleared');
     const before = counts.parseColor;
-    assert.deepEqual(parseColor('#ff8800'), [1, 0.5333333333333333, 0, 1], 'unbound batch oracle result');
-    assert.equal(parseShadowColorAlpha('rgba(0, 255, 255, 0.5)'), 0.5, 'unbound canvas oracle result');
-    assert.equal(parseShadowColorAlpha('goldenrod'), 1, 'unbound canvas named-color identifier fallback');
+    assert.throws(
+      () => parseColor('#ff8800'),
+      (err) => err instanceof ValueCoreAdapterError
+        && err.code === VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      'unbound batch parseColor fails closed',
+    );
+    assert.throws(
+      () => parseShadowColorAlpha('rgba(0, 255, 255, 0.5)'),
+      (err) => err instanceof ValueCoreAdapterError
+        && err.code === VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      'unbound canvas parseShadowColorAlpha fails closed',
+    );
     assert.equal(counts.parseColor, before, 'no kernel calls when unbound');
     assert.deepEqual(parseCanonicalColor('#ff8800'), { r: 1, g: 0.5333333333333333, b: 0, a: 1 }, 'oracle unchanged');
   } finally {

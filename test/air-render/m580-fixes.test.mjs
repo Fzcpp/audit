@@ -1,5 +1,7 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { createMockGL2 } from './mock-gl.mjs';
 import {
@@ -16,6 +18,23 @@ import {
   INSTANCE_STRIDE_BYTES,
   RENDER_KIND,
 } from '../../src/air-contracts/instance-layout.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+const distV5Exports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))))),
+  {},
+).exports;
+setValueCoreAdapterProvider(
+  createValueCoreAdapter({ exports: distV5Exports, memory: distV5Exports.memory }),
+);
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 function makeRenderer(opts = {}) {
   const gl = createMockGL2();
@@ -34,9 +53,9 @@ function packedInstances(specs) {
 test('M580 G2: mixed percent/number rgb channels scale per token', () => {
   assert.deepEqual(parseColor('rgb(255, 50%, 0)'), [1, 0.5, 0, 1]);
   assert.deepEqual(parseColor('rgb(255 50% 0)'), [1, 0.5, 0, 1]);
-  assert.deepEqual(parseColor('rgb(128, 0%, 0)'), [128 / 255, 0, 0, 1]);
+  assert.deepEqual(parseColor('rgb(128, 0%, 0)'), [Math.fround(128 / 255), 0, 0, 1]);
   // uniform forms unchanged
-  assert.deepEqual(parseColor('rgb(0, 128, 255)'), [0, 128 / 255, 1, 1]);
+  assert.deepEqual(parseColor('rgb(0, 128, 255)'), [0, Math.fround(128 / 255), 1, 1]);
   assert.deepEqual(parseColor('rgb(100% 0% 0% / 0.5)'), [1, 0, 0, 0.5]);
   assert.deepEqual(parseColor('rgb(255 0 0 / 50%)'), [1, 0, 0, 0.5]);
   assert.deepEqual(parseColor('rgba(255,0,0,50%)'), [1, 0, 0, 0.5]);
