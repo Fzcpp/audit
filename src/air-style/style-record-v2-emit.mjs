@@ -13,14 +13,14 @@
  * entry and stamping `node.styleRecordV2`; consumers read
  * `resolver.getStyleRecordV2(node)`, `resolver.getStyleRecordV2Error(node)`
  * and `resolver.getStyleRecordV2SideTables()` (or the `stylesV2` /
- * `sideTablesV2` resolve results). `emitStyleRecordV2ForNode` and
- * `buildStyleRecordV2FromResolved` below stay as the bridge / legacy oracle
- * entry (parity tests, stock-resolver emission): they normalize the legacy
- * 80-word record into the same bag shape and emit byte-identical words for
- * the same inputs. The legacy 80-word record and side getters stay
- * authoritative until the Phase C/D consumer switch; an
- * emitter-unrepresentable computed style is reported per-entry
- * (`styleRecordV2Error`), never by failing the v1 resolve.
+ * `sideTablesV2` resolve results). `emitStyleRecordV2ForNode` is the
+ * standalone bridge: it resolves the node and emits from the entry's
+ * `computedBag` through `buildStyleRecordV2FromComputed` (no legacy 80-word
+ * record is read). `buildStyleRecordV2FromResolved` is a retired entry that
+ * fails closed with a typed `StyleRecordV2EmitError`
+ * (`V1_RECORD_SNAPSHOT_UNSUPPORTED`) so legacy snapshot callers cannot fall
+ * back to v1 slots. An emitter-unrepresentable computed style is reported
+ * per-entry (`styleRecordV2Error`), never by failing the v1 resolve.
  *
  * Pure ESM leaf (browser / WeChat mini-game safe): zero Node built-ins, zero
  * host globals, no DOM access, no host encoding globals.
@@ -30,13 +30,14 @@
  * calls into this module, passing the resolved snapshot).
  *
  * What is emitted (all numeric — zero strings anywhere in words/side tables):
- *   - Words 0..85 (`STYLE_V2_WORD`): layout fields mapped from the frozen
- *     80-word legacy record (`STYLE_U32`) plus the structured side getters
- *     (`getMarginAuto` → margin unit tag 7 `auto`; `getFlexBasis` → flexBasis
- *     length slot; `getGridStyle` alignment words 69..72). `encodeStyleRecordV2`
- *     validates every field; `buildStyleRecordV2WithSideRefs` packs the ids.
+ *   - Words 0..85 (`STYLE_V2_WORD`): layout fields mapped from the computed
+ *     field bag (`createComputedFieldBag`) plus the structured side handles
+ *     (`marginAuto` → margin unit tag 7 `auto`; `flexBasis` → flexBasis
+ *     length slot; `gridStyle` alignment words 69..72).
+ *     `encodeStyleRecordV2` validates every field;
+ *     `buildStyleRecordV2WithSideRefs` packs the ids.
  *   - Words 89..106 (Rust `TYPED_STYLE_WORD_*` paint/font f32 payloads): the
- *     legacy record's background/color/border-color RGBA, border-radius px,
+ *     computed bag's background/color/border-color RGBA, border-radius px,
  *     letter-spacing and font-weight f32 values, exactly as specified in
  *     `crates/audit-layout-kernel/src/style.rs` `typed_style_v2`. Rust's
  *     `style_from_typed_words` ignores the paint/font region for layout but
@@ -46,9 +47,10 @@
  *     86..88, 107 are the paint/font
  *     *enum* words (`BORDER_STYLE`/`VISIBILITY`/`POINTER_EVENTS`/
  *     `TEXT_TRANSFORM`): `typed_style_v2` declares them as enum words with no
- *     keyword table, so they carry the frozen legacy enum code from
- *     `style-contract.mjs` verbatim (same code as the v1 record slot) and
- *     decode back through `decodeStyleRecordV2Fields().paint.*Code`.
+ *     keyword table, so they carry the frozen enum code from
+ *     `style-contract.mjs` verbatim (the same numeric codes the v1 record
+ *     slots used) and decode back through
+ *     `decodeStyleRecordV2Fields().paint.*Code`.
  *   - Words 108..119 (`SIDE_TABLE_REF_WORD`): 1-based u32 ids into the 12
  *     typed side tables (`style-side-tables.mjs`), 0 = none. Word 119
  *     (`images`) is paint-relevant only: emitted only when `object-fit` is
@@ -68,7 +70,7 @@
  *     word 124 fontChainId placeholder 0, word 125 transformPctFlags (percentage
  *     translate coefficients of the transforms side row). Words 126..127 stay
  *     reserved-zero. Words 1..119 keep the exact rev0 layout/paint/ref words.
- *   - Schema rev 2 (M369 W3.5 S4b, opt-in via `resolved.extrasRev2`): word 0
+ *   - Schema rev 2 (M369 W3.5 S4b, opt-in via `bag.extrasRev2`): word 0
  *     becomes STYLE_RECORD_V2_SCHEMA_REV_V2 (2), words 120..125 keep the exact
  *     rev1 payload, and words 126/127 carry the extras-only pack
  *     (`packStyleRecordV2Rev2Extras`): word 126 packs mixBlendMode code,
@@ -94,12 +96,12 @@
  * property names, grid line names) is interned to 1-based u32 ids in a
  * per-side-tables-container interner (kept outside the emitted artifacts).
  *
- * Math lengths (`calc()/min()/max()/clamp()`): the legacy record already folds
- * resolvable math into numeric px slots; remaining symbolic calc() lengths in
- * typed side rows (clip radii/coordinates, gradient stops, grid tracks,
- * transform-origin, background size/position) are evaluated once at this
- * emission boundary against the resolve context (font size / root font size
- * / viewport). Percentage-bearing math is decomposed exactly over the
+ * Math lengths (`calc()/min()/max()/clamp()`): the resolver folds resolvable
+ * math into numeric px values on the computed bag; remaining symbolic calc()
+ * lengths in typed side rows (clip radii/coordinates, gradient stops, grid
+ * tracks, transform-origin, background size/position) are evaluated once at
+ * this emission boundary against the resolve context (font size / root font
+ * size / viewport). Percentage-bearing math is decomposed exactly over the
  * non-negative percentage base domain (`decomposeAffinePercentCalc`): plain
  * calc() arithmetic, min()/max()/clamp() branches sharing one percentage
  * slope (e.g. `min(10% + 5px, 10% + 20px)`) and pure-percentage branches
@@ -216,7 +218,6 @@ import {
 } from '../air-contracts/style-side-tables-core.mjs';
 import {
   ALIGN,
-  AUX_NONE,
   BOX_SIZING,
   BORDER_STYLE,
   DISPLAY,
@@ -226,15 +227,11 @@ import {
   OVERFLOW,
   POINTER_EVENTS,
   POSITION,
-  STYLE_U32,
   TEXT_ALIGN,
   TEXT_TRANSFORM,
   UNIT,
   VISIBILITY,
   WHITE_SPACE,
-  readStyleF32,
-  readStyleI32,
-  readStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import {
   decomposeAffinePercentCalc,
@@ -247,6 +244,26 @@ import {
   splitTopLevel,
   splitValueTokens,
 } from './values.mjs';
+
+/**
+ * Typed fail-closed error raised by the StyleRecord v2 emitter when a caller
+ * passes a retired legacy snapshot or a resolver entry without a computed
+ * field bag. `code` is a stable machine-readable tag:
+ *   V1_RECORD_SNAPSHOT_UNSUPPORTED, COMPUTED_BAG_MISSING.
+ */
+export const STYLE_V2_EMIT_ERROR = Object.freeze({
+  V1_RECORD_SNAPSHOT_UNSUPPORTED: 'STYLE_V2_EMIT_V1_RECORD_SNAPSHOT_UNSUPPORTED',
+  COMPUTED_BAG_MISSING: 'STYLE_V2_EMIT_COMPUTED_BAG_MISSING',
+});
+
+export class StyleRecordV2EmitError extends TypeError {
+  constructor(code, message, details = {}) {
+    super(message);
+    this.name = 'StyleRecordV2EmitError';
+    this.code = code;
+    this.field = details.field === undefined ? null : details.field;
+  }
+}
 
 /**
  * Rust `typed_style_v2` paint/font word indices (`TYPED_STYLE_WORD_*` in
@@ -788,7 +805,7 @@ function rev3BackgroundClipText(raw) {
 
 /**
  * Snapshot the rev2 extras-only fields from a resolver effective map (the
- * same shape `buildStyleRecordV2FromResolved` reads). `selectionStyle` is
+ * same shape `entry.computedBag.extrasRev2` carries). `selectionStyle` is
  * true only for a `::selection` pseudo row. Returns null when `effective`
  * does not expose `get` (no declarations to read).
  */
@@ -813,34 +830,59 @@ export function extrasRev2FromEffective(effective, selectionStyle) {
   };
 }
 
-export function recordCurrentColor(record) {
+/**
+ * Current-color tuple `[r, g, b, a]` (f32-rounded) read from a computed-field
+ * bag. Legacy 80-word v1 records are no longer read: passing anything without
+ * a computed bag fails closed with a typed `StyleRecordV2EmitError`.
+ *
+ * @param {object} bag computed-field bag from createComputedFieldBag()
+ * @returns {number[]} [r, g, b, a]
+ */
+export function recordCurrentColor(bag) {
+  if (!bag || typeof bag !== 'object') {
+    throw new StyleRecordV2EmitError(
+      STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING,
+      'recordCurrentColor: expected a computed-field bag; v1 record slots are no longer read',
+      { field: 'bag' },
+    );
+  }
+  const source = Array.isArray(bag.currentColor) && bag.currentColor.length === 4
+    ? bag.currentColor
+    : (bag.color && typeof bag.color === 'object' ? [bag.color.r, bag.color.g, bag.color.b, bag.color.a] : null);
+  if (source === null) {
+    throw new StyleRecordV2EmitError(
+      STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING,
+      'recordCurrentColor: computed-field bag carries no currentColor or color',
+      { field: 'currentColor' },
+    );
+  }
   return [
-    readStyleF32(record, STYLE_U32.COLOR_R),
-    readStyleF32(record, STYLE_U32.COLOR_G),
-    readStyleF32(record, STYLE_U32.COLOR_B),
-    readStyleF32(record, STYLE_U32.COLOR_A),
+    Math.fround(finiteNumber(source[0], 'currentColor.r')),
+    Math.fround(finiteNumber(source[1], 'currentColor.g')),
+    Math.fround(finiteNumber(source[2], 'currentColor.b')),
+    Math.fround(finiteNumber(source[3], 'currentColor.a')),
   ];
 }
 
-const LEGACY_LENGTH_SLOTS = Object.freeze([
-  Object.freeze({ field: 'left', unitSlot: STYLE_U32.LEFT_U, allowAuto: true }),
-  Object.freeze({ field: 'top', unitSlot: STYLE_U32.TOP_U, allowAuto: true }),
-  Object.freeze({ field: 'right', unitSlot: STYLE_U32.RIGHT_U, allowAuto: true }),
-  Object.freeze({ field: 'bottom', unitSlot: STYLE_U32.BOTTOM_U, allowAuto: true }),
-  Object.freeze({ field: 'width', unitSlot: STYLE_U32.WIDTH_U, allowAuto: true }),
-  Object.freeze({ field: 'height', unitSlot: STYLE_U32.HEIGHT_U, allowAuto: true }),
-  Object.freeze({ field: 'minWidth', unitSlot: STYLE_U32.MIN_W_U, allowAuto: true }),
-  Object.freeze({ field: 'maxWidth', unitSlot: STYLE_U32.MAX_W_U, allowAuto: false }),
-  Object.freeze({ field: 'minHeight', unitSlot: STYLE_U32.MIN_H_U, allowAuto: true }),
-  Object.freeze({ field: 'maxHeight', unitSlot: STYLE_U32.MAX_H_U, allowAuto: false }),
+const LENGTH_FIELDS = Object.freeze([
+  Object.freeze({ field: 'left', allowAuto: true }),
+  Object.freeze({ field: 'top', allowAuto: true }),
+  Object.freeze({ field: 'right', allowAuto: true }),
+  Object.freeze({ field: 'bottom', allowAuto: true }),
+  Object.freeze({ field: 'width', allowAuto: true }),
+  Object.freeze({ field: 'height', allowAuto: true }),
+  Object.freeze({ field: 'minWidth', allowAuto: true }),
+  Object.freeze({ field: 'maxWidth', allowAuto: false }),
+  Object.freeze({ field: 'minHeight', allowAuto: true }),
+  Object.freeze({ field: 'maxHeight', allowAuto: false }),
 ]);
 
 const NO_MARGIN_AUTO = Object.freeze({ top: false, right: false, bottom: false, left: false });
-const MARGIN_SLOTS = Object.freeze([
-  Object.freeze({ field: 'marginTop', slot: STYLE_U32.MT, side: 'top' }),
-  Object.freeze({ field: 'marginRight', slot: STYLE_U32.MR, side: 'right' }),
-  Object.freeze({ field: 'marginBottom', slot: STYLE_U32.MB, side: 'bottom' }),
-  Object.freeze({ field: 'marginLeft', slot: STYLE_U32.ML, side: 'left' }),
+const MARGIN_FIELDS = Object.freeze([
+  Object.freeze({ field: 'marginTop', side: 'top' }),
+  Object.freeze({ field: 'marginRight', side: 'right' }),
+  Object.freeze({ field: 'marginBottom', side: 'bottom' }),
+  Object.freeze({ field: 'marginLeft', side: 'left' }),
 ]);
 
 function optionalEnumKeyword(enumTable, keyword, label) {
@@ -2532,8 +2574,7 @@ const TABLE_INTERNAL_DISPLAYS = new Set([
  * keyed by semantic field name (not by legacy 80-word slot index) plus the
  * side handles the v2 emitter consumes. Defaults mirror `createStyleRecord()`
  * (`writeStyleDefaultsToViews`) for every field the v2 builder reads, so a
- * resolver entry that leaves a property unset produces the same words as the
- * legacy v1 record path.
+ * resolver entry that leaves a property unset emits the default v2 words.
  *
  * Layout/paint fields hold the resolver's computed values (frozen legacy
  * enum codes for the enum fields, `{ unit, value }` for the ten length
@@ -2629,118 +2670,6 @@ export function createComputedFieldBag() {
   };
 }
 
-/**
- * Normalize a legacy resolved snapshot (one carrying the 80-word v1 record)
- * into the computed-field bag shape. Reads exactly the v1 slots the emitter
- * has always read; `buildStyleRecordV2FromResolved` keeps this path as the
- * legacy oracle while the resolver emits directly from its computed bag.
- */
-function computedBagFromResolved(resolved) {
-  const record = resolved.record;
-  const bag = createComputedFieldBag();
-  bag.display = readStyleU32(record, STYLE_U32.DISPLAY);
-  bag.position = readStyleU32(record, STYLE_U32.POSITION);
-  bag.boxSizing = readStyleU32(record, STYLE_U32.BOX_SIZING);
-  bag.overflowX = readStyleU32(record, STYLE_U32.OVERFLOW_X);
-  bag.overflowY = readStyleU32(record, STYLE_U32.OVERFLOW_Y);
-  bag.flexDirection = readStyleU32(record, STYLE_U32.FLEX_DIR);
-  bag.flexWrap = readStyleU32(record, STYLE_U32.FLEX_WRAP);
-  bag.alignItems = readStyleU32(record, STYLE_U32.ALIGN_ITEMS);
-  bag.justifyContent = readStyleU32(record, STYLE_U32.JUSTIFY);
-  bag.textAlign = readStyleU32(record, STYLE_U32.TEXT_ALIGN);
-  bag.whiteSpace = readStyleU32(record, STYLE_U32.WHITE_SPACE);
-  bag.textTransform = readStyleU32(record, STYLE_U32.TEXT_TRANSFORM);
-  bag.visibility = readStyleU32(record, STYLE_U32.VISIBILITY);
-  bag.pointerEvents = readStyleU32(record, STYLE_U32.POINTER_EVENTS);
-  bag.borderStyle = readStyleU32(record, STYLE_U32.BORDER_STYLE);
-  for (const slot of LEGACY_LENGTH_SLOTS) {
-    bag.lengths[slot.field] = {
-      unit: readStyleU32(record, slot.unitSlot),
-      value: readStyleF32(record, slot.unitSlot + 1),
-    };
-  }
-  bag.marginTop = readStyleF32(record, STYLE_U32.MT);
-  bag.marginRight = readStyleF32(record, STYLE_U32.MR);
-  bag.marginBottom = readStyleF32(record, STYLE_U32.MB);
-  bag.marginLeft = readStyleF32(record, STYLE_U32.ML);
-  bag.paddingTop = readStyleF32(record, STYLE_U32.PT);
-  bag.paddingRight = readStyleF32(record, STYLE_U32.PR);
-  bag.paddingBottom = readStyleF32(record, STYLE_U32.PB);
-  bag.paddingLeft = readStyleF32(record, STYLE_U32.PL);
-  bag.borderTopWidth = readStyleF32(record, STYLE_U32.BT);
-  bag.borderRightWidth = readStyleF32(record, STYLE_U32.BR);
-  bag.borderBottomWidth = readStyleF32(record, STYLE_U32.BB);
-  bag.borderLeftWidth = readStyleF32(record, STYLE_U32.BL);
-  bag.borderTopLeftRadius = readStyleF32(record, STYLE_U32.RADIUS_TL);
-  bag.borderTopRightRadius = readStyleF32(record, STYLE_U32.RADIUS_TR);
-  bag.borderBottomRightRadius = readStyleF32(record, STYLE_U32.RADIUS_BR);
-  bag.borderBottomLeftRadius = readStyleF32(record, STYLE_U32.RADIUS_BL);
-  bag.rowGap = readStyleF32(record, STYLE_U32.GAP_Y);
-  bag.columnGap = readStyleF32(record, STYLE_U32.GAP_X);
-  bag.flexGrow = readStyleF32(record, STYLE_U32.FLEX_GROW);
-  bag.flexShrink = readStyleF32(record, STYLE_U32.FLEX_SHRINK);
-  bag.fontSizeSlot = readStyleF32(record, STYLE_U32.FONT_SIZE);
-  bag.lineHeight = readStyleF32(record, STYLE_U32.LINE_HEIGHT);
-  bag.letterSpacing = readStyleF32(record, STYLE_U32.LETTER_SPACING);
-  bag.fontWeight = readStyleF32(record, STYLE_U32.FONT_WEIGHT);
-  bag.opacity = readStyleF32(record, STYLE_U32.OPACITY);
-  if (resolved && resolved.zIndexRaw !== undefined) {
-    const zRaw = String(resolved.zIndexRaw === null ? '' : resolved.zIndexRaw).trim().toLowerCase();
-    if (zRaw === '' || zRaw === 'auto' || zRaw === 'initial' || zRaw === 'unset' || zRaw === 'inherit') {
-      bag.zIndex = 'auto';
-    } else if (/^[+-]?\d+$/.test(zRaw)) {
-      bag.zIndex = parseInt(zRaw, 10) | 0;
-    } else {
-      bag.zIndex = 'auto';
-    }
-  } else {
-    const z = readStyleI32(record, STYLE_U32.Z_INDEX);
-    bag.zIndex = z === 0 ? 'auto' : z;
-  }
-  bag.backdropBlur = readStyleF32(record, STYLE_U32.BACKDROP_BLUR);
-  bag.color = {
-    r: readStyleF32(record, STYLE_U32.COLOR_R),
-    g: readStyleF32(record, STYLE_U32.COLOR_G),
-    b: readStyleF32(record, STYLE_U32.COLOR_B),
-    a: readStyleF32(record, STYLE_U32.COLOR_A),
-  };
-  bag.backgroundColor = {
-    r: readStyleF32(record, STYLE_U32.BG_COLOR_R),
-    g: readStyleF32(record, STYLE_U32.BG_COLOR_G),
-    b: readStyleF32(record, STYLE_U32.BG_COLOR_B),
-    a: readStyleF32(record, STYLE_U32.BG_COLOR_A),
-  };
-  bag.borderColor = {
-    r: readStyleF32(record, STYLE_U32.BORDER_COLOR_R),
-    g: readStyleF32(record, STYLE_U32.BORDER_COLOR_G),
-    b: readStyleF32(record, STYLE_U32.BORDER_COLOR_B),
-    a: readStyleF32(record, STYLE_U32.BORDER_COLOR_A),
-  };
-  bag.computedBox = resolved.computedBox === undefined ? null : resolved.computedBox;
-  bag.gridStyle = resolved.gridStyle === undefined ? null : resolved.gridStyle;
-  bag.tableStyle = resolved.tableStyle === undefined ? null : resolved.tableStyle;
-  bag.flexBasis = resolved.flexBasis === undefined ? null : resolved.flexBasis;
-  bag.marginAuto = resolved.marginAuto === undefined ? null : resolved.marginAuto;
-  bag.animationStyle = resolved.animationStyle === undefined ? null : resolved.animationStyle;
-  bag.backgroundLayers = resolved.backgroundLayers === undefined ? null : resolved.backgroundLayers;
-  bag.styleShadows = resolved.styleShadows === undefined ? null : resolved.styleShadows;
-  bag.transformRecord = resolved.transformRecord === undefined ? null : resolved.transformRecord;
-  bag.gradient = resolved.gradient === undefined ? null : resolved.gradient;
-  bag.image = resolved.image === undefined ? null : resolved.image;
-  bag.fontFamily = resolved.fontFamily === undefined ? null : resolved.fontFamily;
-  bag.fontSize = resolved.fontSize;
-  bag.rootFontSize = resolved.rootFontSize;
-  bag.background = resolved.background === undefined ? null : resolved.background;
-  bag.textOverflow = resolved.textOverflow;
-  bag.verticalAlign = resolved.verticalAlign;
-  bag.extrasRev2 = resolved.extrasRev2;
-  bag.currentColor = Array.isArray(resolved.currentColor) && resolved.currentColor.length === 4
-    ? resolved.currentColor
-    : recordCurrentColor(record);
-  bag.viewport = resolved.viewport;
-  return bag;
-}
-
 function bagLengthToFieldInput(length, allowAuto, label) {
   const unit = length && typeof length === 'object' ? (length.unit >>> 0) : NaN;
   const value = length && typeof length === 'object' ? Math.fround(length.value) : NaN;
@@ -2769,8 +2698,7 @@ function buildLayoutFields(bag, ctx) {
   if (!OWN.call(STYLE_V2_ENUM.display, display)) {
     // Frozen Rust display table has no table-internal keywords; like the
     // v1/air-layout degradation, emit block in the layout word. Table
-    // semantics survive only through the tableStyles side row, and parity
-    // manifests must read internal displays from the v1 record.
+    // semantics survive only through the tableStyles side row.
     if (!TABLE_INTERNAL_DISPLAYS.has(display)) {
       throw new RangeError(`style-record-v2-emit: display "${display}" has no StyleRecord v2 rev-0 enum code`);
     }
@@ -2830,12 +2758,12 @@ function buildLayoutFields(bag, ctx) {
     : legacyWhiteSpace;
   fields.whiteSpace = optionalEnumKeyword(STYLE_V2_ENUM.whiteSpace, computedWhiteSpace, 'whiteSpace');
 
-  for (const slot of LEGACY_LENGTH_SLOTS) {
+  for (const slot of LENGTH_FIELDS) {
     fields[slot.field] = bagLengthToFieldInput(bag.lengths[slot.field], slot.allowAuto, slot.field);
   }
 
   const marginAuto = bag.marginAuto || NO_MARGIN_AUTO;
-  for (const margin of MARGIN_SLOTS) {
+  for (const margin of MARGIN_FIELDS) {
     if (marginAuto[margin.side]) fields[margin.field] = 'auto';
     else fields[margin.field] = finiteNumber(f32(bag[margin.field]), margin.field);
   }
@@ -2864,7 +2792,7 @@ function buildLayoutFields(bag, ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// buildStyleRecordV2FromComputed / buildStyleRecordV2FromResolved
+// buildStyleRecordV2FromComputed
 // ---------------------------------------------------------------------------
 
 /**
@@ -3008,7 +2936,8 @@ export function buildStyleRecordV2FromComputed(bag, context) {
 
   // Paint/font f32 payload words (Rust typed_style_v2 words 89..106). Values
   // pass through Math.fround first so a raw computed double lands on the same
-  // IEEE-754 f32 bit pattern the legacy 80-word record held.
+  // IEEE-754 f32 bit pattern the legacy 80-word record held for the same
+  // computed values.
   const paintF32 = (word, value, label) => {
     words[word] = f32Bits(Math.fround(value), label);
   };
@@ -3101,52 +3030,47 @@ export function buildStyleRecordV2FromComputed(bag, context) {
 }
 
 /**
- * Build one StyleRecord v2 (Uint32Array(128)) + typed side-table rows from a
- * resolver resolved snapshot carrying the legacy 80-word record.
+ * Compatibility entry kept so existing ESM importers resolve. The v2 emitter
+ * reads only the computed-field bag (`buildStyleRecordV2FromComputed`): a
+ * caller that passes the computed bag (directly, or as `{ computedBag }`)
+ * emits through `buildStyleRecordV2FromComputed`; a legacy resolved snapshot
+ * carrying the 80-word v1 record (`.record`) has no v2 source and fails
+ * closed with a typed `StyleRecordV2EmitError` instead of reading v1 slots.
  *
- * `resolved` shape (all values are the resolver's existing public/getter
- * output; no strings are copied into the record):
- *   {
- *     record,            // legacy 80-word StyleRecord view (f32/u32/i32)
- *     computedBox,       // resolver computed box side channel (M240) | null
- *     gridStyle,         // getGridStyle(node) | null
- *     tableStyle,        // getTableStyle(node) | null
- *     flexBasis,         // getFlexBasis(node) | null
- *     marginAuto,        // getMarginAuto(node) | null
- *     animationStyle,    // getAnimationStyle(node) | null ({ animations, transitions })
- *     backgroundLayers,  // getBackgroundLayers(node) | null (parsed layer array)
- *     styleShadows,      // getStyleShadows(node) | null ({ boxShadow, textShadow, shadowRef })
- *     transformRecord,   // resolver transform side-table record | null (TRANSFORM_REF handle)
- *     gradient,          // resolver gradient side-table record | null (GRAD_REF handle)
- *     image,             // resolver image url | null (BG_IMAGE_RES_ID handle)
- *     fontFamily,        // resolver font-family string | null (FONT_FAMILY_STR_ID handle)
- *     fontSize,          // computed font size px (calc context)
- *     rootFontSize,      // root font size px (calc context)
- *     background,        // optional { size, position, repeat, clip, origin, attachment } raw effective strings
- *     textOverflow,      // optional raw effective `text-overflow` string (rev1 word 121)
- *     verticalAlign,     // optional raw effective `vertical-align` string (rev1 words 122/123)
- *   }
- *
- * This is the legacy oracle path: it normalizes the 80-word record into the
- * computed-field bag (`computedBagFromResolved`) and delegates to
- * `buildStyleRecordV2FromComputed`, so both paths emit byte-identical rows.
- *
- * @param {object} resolved resolved snapshot
+ * @param {object} resolved computed bag, `{ computedBag }`, or retired snapshot
  * @param {object} [context] from createStyleRecordV2EmitContext()
  * @returns {Uint32Array} 128-word StyleRecord v2 (shared context tables mutated)
+ * @throws {StyleRecordV2EmitError} on legacy v1 record snapshots / missing bag
  */
 export function buildStyleRecordV2FromResolved(resolved, context) {
-  if (!resolved || typeof resolved !== 'object') {
-    throw new TypeError('buildStyleRecordV2FromResolved: resolved snapshot must be an object');
+  if (!resolved || typeof resolved !== 'object' || Array.isArray(resolved)) {
+    throw new StyleRecordV2EmitError(
+      STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING,
+      'buildStyleRecordV2FromResolved: resolved snapshot must be an object',
+      { field: 'resolved' },
+    );
   }
-  if (!resolved.record || typeof resolved.record !== 'object') {
-    throw new TypeError('buildStyleRecordV2FromResolved: resolved.record must be a StyleRecord');
+  if (Object.prototype.hasOwnProperty.call(resolved, 'record')) {
+    throw new StyleRecordV2EmitError(
+      STYLE_V2_EMIT_ERROR.V1_RECORD_SNAPSHOT_UNSUPPORTED,
+      'buildStyleRecordV2FromResolved: legacy v1 record snapshots are unsupported; pass entry.computedBag to buildStyleRecordV2FromComputed',
+      { field: 'record' },
+    );
   }
-  const ctx = context || createStyleRecordV2EmitContext({ viewport: resolved.viewport });
-  if (!ctx.tables || typeof ctx.tables !== 'object') {
-    throw new TypeError('buildStyleRecordV2FromResolved: context.tables must be a side-tables container');
+  const bag = Object.prototype.hasOwnProperty.call(resolved, 'computedBag')
+    ? resolved.computedBag
+    : (Object.prototype.hasOwnProperty.call(resolved, 'lengths') && Object.prototype.hasOwnProperty.call(resolved, 'display')
+      ? resolved
+      : null);
+  if (!bag || typeof bag !== 'object') {
+    throw new StyleRecordV2EmitError(
+      STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING,
+      'buildStyleRecordV2FromResolved: resolved snapshot carries no computedBag; v1 record slots are no longer read',
+      { field: 'computedBag' },
+    );
   }
-  return buildStyleRecordV2FromComputed(computedBagFromResolved(resolved), ctx);
+  const ctx = context || createStyleRecordV2EmitContext({ viewport: bag.viewport });
+  return buildStyleRecordV2FromComputed(bag, ctx);
 }
 
 // ---------------------------------------------------------------------------
@@ -3172,15 +3096,17 @@ function topmostNode(node) {
 }
 
 /**
- * Emit a StyleRecord v2 for a resolved node by reading the resolver's public
- * getters (the same calls downstream layout/render make today) plus the
- * resolver's interned side-table entries.
+ * Emit a StyleRecord v2 for a resolved node from the resolver entry's
+ * computed-field bag (`entry.computedBag`) through
+ * `buildStyleRecordV2FromComputed` — no legacy 80-word v1 record slot is
+ * read. Fails closed with a typed `StyleRecordV2EmitError`
+ * (`COMPUTED_BAG_MISSING`) when the resolver exposes no computed entry bag.
  *
  * options: `{ viewport, env, media, pseudoStates, pseudoElement?, context?,
- * tables?, resolved? }`. Passing `context` from
- * `createStyleRecordV2EmitContext()` shares side tables across nodes (row
- * dedup + stable ids); without it a fresh context is created and only the
- * returned 128-word record is meaningful.
+ * tables? }`. Passing `context` from `createStyleRecordV2EmitContext()`
+ * shares side tables across nodes (row dedup + stable ids); without it a
+ * fresh context is created and only the returned 128-word record is
+ * meaningful.
  *
  * @param {object} resolver StyleResolver instance
  * @param {object} node element node
@@ -3196,69 +3122,30 @@ export function emitStyleRecordV2ForNode(resolver, node, options = {}) {
   const pseudoElement = opts.pseudoElement;
   const resolveOptions = resolveOptionsFrom(opts);
   const root = topmostNode(node);
-  const tree = resolver.resolveTree(root, resolveOptions);
-  const sideTables = tree && tree.sideTables ? tree.sideTables : null;
-  const record = pseudoElement
-    ? resolver.resolvePseudo(node, pseudoElement, resolveOptions)
-    : (tree && tree.styles ? tree.styles.get(node) : null);
-  if (!record) return null;
-  const entry = typeof resolver._lookupSideEntry === 'function'
-    ? resolver._lookupSideEntry(node, pseudoElement)
-    : null;
-  const transformHandle = readStyleU32(record, STYLE_U32.TRANSFORM_REF);
-  const gradientHandle = readStyleU32(record, STYLE_U32.GRAD_REF);
-  const imageHandle = readStyleU32(record, STYLE_U32.BG_IMAGE_RES_ID);
-  const fontHandle = readStyleU32(record, STYLE_U32.FONT_FAMILY_STR_ID);
-  const effective = entry && entry.effective && typeof entry.effective.get === 'function'
-    ? entry.effective
-    : null;
-  const background = effective
-    ? {
-      size: effective.get('background-size') ?? null,
-      position: effective.get('background-position') ?? null,
-      repeat: effective.get('background-repeat') ?? null,
-      clip: effective.get('background-clip') ?? null,
-      origin: effective.get('background-origin') ?? null,
-      attachment: effective.get('background-attachment') ?? null,
-    }
-    : null;
-  const resolved = {
-    record,
-    computedBox: entry ? entry.computedBox : null,
-    gridStyle: resolver.getGridStyle(node, pseudoElement),
-    tableStyle: resolver.getTableStyle(node, pseudoElement),
-    flexBasis: resolver.getFlexBasis(node, pseudoElement),
-    marginAuto: resolver.getMarginAuto(node, pseudoElement),
-    animationStyle: resolver.getAnimationStyle(node, pseudoElement),
-    backgroundLayers: resolver.getBackgroundLayers(node, pseudoElement),
-    styleShadows: resolver.getStyleShadows(node, pseudoElement),
-    transformRecord: transformHandle !== AUX_NONE && sideTables && Array.isArray(sideTables.transforms)
-      ? (sideTables.transforms[transformHandle] ?? null)
-      : null,
-    gradient: gradientHandle !== AUX_NONE && sideTables && Array.isArray(sideTables.gradients)
-      ? (sideTables.gradients[gradientHandle] ?? null)
-      : null,
-    image: imageHandle !== AUX_NONE && sideTables && Array.isArray(sideTables.images)
-      ? (sideTables.images[imageHandle] ?? null)
-      : null,
-    fontFamily: fontHandle !== AUX_NONE && sideTables && Array.isArray(sideTables.fontFamilies)
-      ? (sideTables.fontFamilies[fontHandle] ?? null)
-      : null,
-    fontSize: entry ? entry.fontSize : undefined,
-    rootFontSize: entry ? entry.rootFontSizeForChildren : undefined,
-    background,
-    textOverflow: effective ? effective.get('text-overflow') : undefined,
-    verticalAlign: effective ? effective.get('vertical-align') : undefined,
-    zIndexRaw: effective ? effective.get('z-index') : undefined,
-    extrasRev2: extrasRev2FromEffective(effective, pseudoElement === '::selection'),
-    currentColor: recordCurrentColor(record),
-    viewport: opts.viewport,
-  };
+  resolver.resolveTree(root, resolveOptions);
+  if (pseudoElement) resolver.resolvePseudo(node, pseudoElement, resolveOptions);
+  if (typeof resolver._lookupSideEntry !== 'function') {
+    throw new StyleRecordV2EmitError(
+      STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING,
+      'emitStyleRecordV2ForNode: resolver does not expose computed entry bags (_lookupSideEntry)',
+      { field: 'resolver' },
+    );
+  }
+  const entry = resolver._lookupSideEntry(node, pseudoElement);
+  if (!entry) return null;
+  const bag = entry.computedBag;
+  if (!bag || typeof bag !== 'object') {
+    throw new StyleRecordV2EmitError(
+      STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING,
+      'emitStyleRecordV2ForNode: resolved entry has no computedBag; v1 record slots are no longer read',
+      { field: 'computedBag' },
+    );
+  }
   const context = opts.context || createStyleRecordV2EmitContext({
     tables: opts.tables,
     viewport: opts.viewport,
   });
-  return buildStyleRecordV2FromResolved(resolved, context);
+  return buildStyleRecordV2FromComputed(bag, context);
 }
 
 // ---------------------------------------------------------------------------
