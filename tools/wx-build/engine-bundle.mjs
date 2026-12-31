@@ -566,6 +566,15 @@ function unwrapExportName(node) {
   return null;
 }
 
+const IDENTIFIER_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+function propertyAccess(objectCode, imported) {
+  if (typeof imported === 'string' && IDENTIFIER_NAME_RE.test(imported)) {
+    return `${objectCode}.${imported}`;
+  }
+  return `${objectCode}[${JSON.stringify(imported)}]`;
+}
+
 function collectPatternNames(pattern, out) {
   if (!pattern) return;
   switch (pattern.type) {
@@ -620,7 +629,7 @@ function validateEs2018Script(code, label, codeKind) {
 }
 
 // 单模块转换：输入 record { source, ast, relPath, depMap }；返回模块体、工厂代码与降级统计。
-function transformModule(record, cyclicDepIds) {
+function transformModule(record, cyclicDepIds, helpers) {
   const { source, ast, relPath, depMap } = record;
   const cyclicDeps = cyclicDepIds || null;
   const editor = new SourceEdits(source);
@@ -635,18 +644,18 @@ function transformModule(record, cyclicDepIds) {
   const newTemp = () => {
     let name;
     do {
-      name = `__wx_t${tempCounter}`;
+      name = `$t${tempCounter}`;
       tempCounter += 1;
     } while (usedNames.has(name));
     usedNames.add(name);
     return name;
   };
   const newCatchName = () => {
-    let name = '__wx_caught';
+    let name = '$c';
     let n = 0;
     while (usedNames.has(name)) {
       n += 1;
-      name = `__wx_caught${n}`;
+      name = `$c${n}`;
     }
     usedNames.add(name);
     return name;
@@ -875,7 +884,7 @@ function transformModule(record, cyclicDepIds) {
   const newDepVar = () => {
     let name;
     do {
-      name = `__wx_m${depVarCounter}`;
+      name = `$m${depVarCounter}`;
       depVarCounter += 1;
     } while (usedNames.has(name));
     usedNames.add(name);
@@ -1036,33 +1045,33 @@ function transformModule(record, cyclicDepIds) {
   validateEs2018Script(body, relPath, 'module body');
 
   // ---- 组装模块工厂（CommonJS）----
+  const h = helpers || { r: '$r', b: '$b', a: '$a', l: '$l' };
   const factoryLines = [];
   factoryLines.push(`// module ${record.id}: ${relPath}`);
-  factoryLines.push('function (module, exports, __require) {');
-  factoryLines.push("  'use strict';");
+  factoryLines.push(`function (exports, ${h.r}) {`);
   const depVars = depsUsed.map((depId) => depVar(depId));
   if (depVars.length > 0) factoryLines.push(`  var ${depVars.join(', ')};`);
   if (moduleScope.temps.length > 0) factoryLines.push(`  var ${moduleScope.temps.join(', ')};`);
   // 本地导出 getter 先于依赖 require 定义，循环依赖中已提升的函数声明可被对端读取；
   // const/let 在 TDZ 内被访问会与原生 ESM 一样抛错，不静默返回 undefined。
   for (const item of localExports) {
-    factoryLines.push(`  __exportBinding(exports, ${JSON.stringify(item.exported)}, function () { return ${item.local}; });`);
+    factoryLines.push(`  ${h.b}(exports, ${JSON.stringify(item.exported)}, ()=>${item.local});`);
   }
   for (let i = 0; i < depsUsed.length; i += 1) {
-    factoryLines.push(`  ${depVars[i]} = __require(${depsUsed[i]});`);
+    factoryLines.push(`  ${depVars[i]} = ${h.r}(${depsUsed[i]});`);
   }
   for (const item of reExports) {
     factoryLines.push(
-      `  __exportBinding(exports, ${JSON.stringify(item.exported)}, function () { return ${depVar(item.depId)}[${JSON.stringify(item.imported)}]; });`,
+      `  ${h.b}(exports, ${JSON.stringify(item.exported)}, ()=>${propertyAccess(depVar(item.depId), item.imported)});`,
     );
   }
   for (const item of namespaceExports) {
     factoryLines.push(
-      `  __exportBinding(exports, ${JSON.stringify(item.exported)}, function () { return ${depVar(item.depId)}; });`,
+      `  ${h.b}(exports, ${JSON.stringify(item.exported)}, ()=>${depVar(item.depId)});`,
     );
   }
   for (const depId of starExports) {
-    factoryLines.push(`  __exportAll(exports, ${depVar(depId)});`);
+    factoryLines.push(`  ${h.a}(exports, ${depVar(depId)});`);
   }
   if (importBindings.length > 0) {
     const eagerDecls = [];
@@ -1074,13 +1083,13 @@ function transformModule(record, cyclicDepIds) {
       } else if (item.imported === '*') {
         eagerDecls.push(`${item.local} = ${depVar(item.depId)}`);
       } else {
-        eagerDecls.push(`${item.local} = ${depVar(item.depId)}[${JSON.stringify(item.imported)}]`);
+        eagerDecls.push(`${item.local} = ${propertyAccess(depVar(item.depId), item.imported)}`);
       }
     }
     factoryLines.push(`  var ${eagerDecls.join(', ')};`);
     for (const item of lateBindings) {
       factoryLines.push(
-        `  __registerLateBinding(${item.depId}, function () { ${item.local} = ${depVar(item.depId)}[${JSON.stringify(item.imported)}]; });`,
+        `  ${h.l}(${item.depId}, ()=>{ ${item.local} = ${propertyAccess(depVar(item.depId), item.imported)}; });`,
       );
     }
   }
@@ -1603,8 +1612,36 @@ export function bundleEngine(options = {}) {
   // late-binding callback once the target module factory completes.
   const sameComponentDeps = computeSameComponentDeps(modules);
 
+  // Helper identifiers live in the outer bundle scope; pick names that no
+  // bundled module mentions so a module-local binding can never shadow them.
+  const helperUsedNames = new Set();
+  for (const record of modules) {
+    for (const name of collectIdentifierNames(record.ast)) helperUsedNames.add(name);
+  }
+  const pickHelperName = (base) => {
+    let name = base;
+    let n = 0;
+    while (helperUsedNames.has(name)) {
+      n += 1;
+      name = `${base}${n}`;
+    }
+    helperUsedNames.add(name);
+    return name;
+  };
+  const helpers = {
+    r: pickHelperName('$r'),
+    b: pickHelperName('$b'),
+    a: pickHelperName('$a'),
+    l: pickHelperName('$l'),
+    M: pickHelperName('$M'),
+    C: pickHelperName('$C'),
+    D: pickHelperName('$D'),
+    W: pickHelperName('$W'),
+    e: pickHelperName('$e'),
+  };
+
   const transformedModules = modules.map((record) => {
-    const transformed = transformModule(record, sameComponentDeps.get(record.id));
+    const transformed = transformModule(record, sameComponentDeps.get(record.id), helpers);
     return { record, ...transformed };
   });
 
@@ -1641,37 +1678,37 @@ export function bundleEngine(options = {}) {
 
   const hasLateBindings = sameComponentDeps.size > 0;
   const runtimePreludeLines = hasLateBindings ? [
-    '  var __completed = [];',
-    '  var __lateWaiters = [];',
-    '  function __registerLateBinding(targetId, apply) {',
-    '    if (__completed[targetId]) { apply(); return; }',
-    '    if (!__lateWaiters[targetId]) __lateWaiters[targetId] = [];',
-    '    __lateWaiters[targetId].push(apply);',
+    `  var ${helpers.D} = [];`,
+    `  var ${helpers.W} = [];`,
+    `  function ${helpers.l}(targetId, apply) {`,
+    `    if (${helpers.D}[targetId]) { apply(); return; }`,
+    `    if (!${helpers.W}[targetId]) ${helpers.W}[targetId] = [];`,
+    `    ${helpers.W}[targetId].push(apply);`,
     '  }',
-    '  function __require(id) {',
-    '    if (__cache[id]) return __cache[id].exports;',
-    '    var factory = __modules[id];',
+    `  function ${helpers.r}(id) {`,
+    `    if (${helpers.C}[id]) return ${helpers.C}[id].exports;`,
+    `    var factory = ${helpers.M}[id];`,
     "    if (typeof factory !== 'function') throw new Error('audit-engine bundle: unknown module id ' + id);",
-    '    var module = { id: id, exports: {} };',
-    '    __cache[id] = module;',
-    '    factory(module, module.exports, __require);',
-    '    __completed[id] = true;',
-    '    var waiters = __lateWaiters[id];',
+    '    var m = { exports: {} };',
+    `    ${helpers.C}[id] = m;`,
+    `    factory(m.exports, ${helpers.r});`,
+    `    ${helpers.D}[id] = true;`,
+    `    var waiters = ${helpers.W}[id];`,
     '    if (waiters) {',
-    '      __lateWaiters[id] = null;',
+    `      ${helpers.W}[id] = null;`,
     '      for (var w = 0; w < waiters.length; w += 1) waiters[w]();',
     '    }',
-    '    return module.exports;',
+    '    return m.exports;',
     '  }',
   ] : [
-    '  function __require(id) {',
-    '    if (__cache[id]) return __cache[id].exports;',
-    '    var factory = __modules[id];',
+    `  function ${helpers.r}(id) {`,
+    `    if (${helpers.C}[id]) return ${helpers.C}[id].exports;`,
+    `    var factory = ${helpers.M}[id];`,
     "    if (typeof factory !== 'function') throw new Error('audit-engine bundle: unknown module id ' + id);",
-    '    var module = { id: id, exports: {} };',
-    '    __cache[id] = module;',
-    '    factory(module, module.exports, __require);',
-    '    return module.exports;',
+    '    var m = { exports: {} };',
+    `    ${helpers.C}[id] = m;`,
+    `    factory(m.exports, ${helpers.r});`,
+    '    return m.exports;',
     '  }',
   ];
 
@@ -1679,29 +1716,29 @@ export function bundleEngine(options = {}) {
     header,
     '(function () {',
     "  'use strict';",
-    '  var __modules = [',
+    `  var ${helpers.M} = [`,
     moduleBlocks.join('\n'),
     '  ];',
-    '  var __cache = [];',
+    `  var ${helpers.C} = [];`,
     ...runtimePreludeLines,
-    '  function __exportBinding(target, name, getter) {',
+    `  function ${helpers.b}(target, name, getter) {`,
     '    Object.defineProperty(target, name, { enumerable: true, configurable: true, get: getter });',
     '  }',
-    '  function __exportAll(target, source) {',
+    `  function ${helpers.a}(target, source) {`,
     '    var keys = Object.keys(source);',
     '    for (var i = 0; i < keys.length; i += 1) {',
     '      var key = keys[i];',
     "      if (key === 'default') continue;",
     '      if (Object.prototype.hasOwnProperty.call(target, key)) continue;',
-    '      __exportBinding(target, key, (function (k) { return function () { return source[k]; }; })(key));',
+    `      ${helpers.b}(target, key, (k => () => source[k])(key));`,
     '    }',
     '  }',
-    '  var __entry = __require(0);',
+    `  var ${helpers.e} = ${helpers.r}(0);`,
     "  if (typeof module !== 'undefined' && module && typeof module === 'object') {",
-    '    module.exports = __entry;',
+    `    module.exports = ${helpers.e};`,
     '  }',
     ...(attachGlobalKey === null ? [] : [
-      `  if (typeof GameGlobal !== 'undefined' && GameGlobal) { GameGlobal[${JSON.stringify(attachGlobalKey)}] = __entry; }`,
+      `  if (typeof GameGlobal !== 'undefined' && GameGlobal) { GameGlobal[${JSON.stringify(attachGlobalKey)}] = ${helpers.e}; }`,
     ]),
     '})();',
     '',
