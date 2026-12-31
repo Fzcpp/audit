@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSvgRasterCache, createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
-import { StyleResolver } from '../../src/air-style/index.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { createInlineCoreAdapter, getInlineCoreAdapterProvider, setInlineCoreAdapterProvider } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { parseSvg, makeDoc, fakeDecoder, svgCore } from './helpers.mjs';
 
@@ -152,18 +152,25 @@ test('M54 opacity early-out keeps resolver > inline > attribute order', () => {
   assert.equal(serializeSvgNode(e, { width: 24, height: 24 }).includes('<path'), true);
 });
 
-test('M54 resolver candidate walk collects inline decls once per element', () => {
+test('M54 kernel candidate walk collects inline decls once per element', () => {
   const doc = makeDoc();
   const host = doc.createElement('div');
   host.innerHTML = '<svg viewBox="0 0 24 24"><path class="paint-me" style="fill: #111111" d="M0 0 L4 4"/></svg>';
   doc.body.appendChild(host);
-  const resolver = new StyleResolver();
-  resolver.setRules([{ selector: '.paint-me', declarations: { fill: '#00ff00', opacity: '0.5' } }]);
-  // StyleResolver keeps live state off the node; the serializer must still
-  // produce the cascaded bake exactly as before the reuse change.
-  const out = serializeSvgNode(host.firstChild, { width: 24, height: 24, resolveStyle: resolver });
-  assert.match(out, /fill: #111111|fill="#111111"/);
-  assert.match(out, /opacity="0\.5"|opacity: 0\.5/);
+  const h = createKernelTestHarness([
+    { selector: '.paint-me', declarations: { fill: '#00ff00', opacity: '0.5' } },
+  ]);
+  try {
+    h.resolveTree(host.firstChild, { viewport: { width: 1000, height: 800 } });
+    // Kernel resolution keeps live state off the node; the serializer must
+    // still produce the same inline fill and cascaded opacity as before the
+    // reuse change.
+    const out = serializeSvgNode(host.firstChild, { width: 24, height: 24, resolveStyle: h.kernel });
+    assert.match(out, /fill: #111111|fill="#111111"/);
+    assert.match(out, /opacity="0\.5"|opacity: 0\.5/);
+  } finally {
+    h.dispose();
+  }
 });
 
 test('M54 numeric paint values still emit (fast-path number branch)', () => {

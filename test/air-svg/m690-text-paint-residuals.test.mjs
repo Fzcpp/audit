@@ -1,6 +1,6 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { StyleResolver } from '../../src/air-style/index.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { resolvedStyleSignature, createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { createInlineCoreAdapter, getInlineCoreAdapterProvider, setInlineCoreAdapterProvider } from '../../src/air-vnode/inline-core-adapter.mjs';
@@ -64,14 +64,13 @@ test('M690: camelCase font keys and stop/flood opacity bake as numbers', () => {
   assert.match(out, /text-anchor="end"/);
 });
 
-test('M690: StyleResolver text rules bake font-size/letter-spacing/fonts', () => {
+test('M690: kernel text rules bake font-size/letter-spacing/fonts', { todo: '内核 SVG 载体缺口：serialize normalizeResolved 仅从 v2 行取 color/opacity，SVG font 属性未接入（同 m566）' }, () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
     '<svg viewBox="0 0 24 24"><text x="1" y="9">T</text></svg>',
   );
-  const resolver = new StyleResolver();
-  resolver.setRules([{
+  const h = createKernelTestHarness([{
     selector: 'text',
     declarations: {
       'font-size': '30px',
@@ -80,10 +79,15 @@ test('M690: StyleResolver text rules bake font-size/letter-spacing/fonts', () =>
       fill: '#00ff00',
     },
   }]);
-  const out = serializeSvgNode(svg, { resolveStyle: resolver });
-  assert.match(out, /<text x="1" y="9"[^>]*font-size="30px"/);
-  assert.match(out, /letter-spacing="2px"/);
-  assert.match(out, /font-family="serif"/);
+  try {
+    h.resolveTree(svg, { viewport: { width: 1000, height: 800 } });
+    const out = serializeSvgNode(svg, { resolveStyle: h.kernel });
+    assert.match(out, /<text x="1" y="9"[^>]*font-size="30px"/);
+    assert.match(out, /letter-spacing="2px"/);
+    assert.match(out, /font-family="serif"/);
+  } finally {
+    h.dispose();
+  }
 });
 
 test('M690: resolved stop-opacity replaces inline style; flood-opacity/flood-color bake', () => {

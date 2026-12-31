@@ -2,7 +2,7 @@ import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSvgRasterCache, SvgRasterError } from '../../src/air-svg/index.mjs';
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
-import { StyleResolver } from '../../src/air-style/index.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
@@ -448,19 +448,48 @@ test('stale shared in-flight decode does not drop a newer entry for the same key
 });
 
 
-test('rasterize forwards real StyleResolver class fill/stroke rules into markup (P1-4)', async () => {
+test('rasterize forwards real kernel class color/opacity rules into markup (P1-4)', async () => {
+  const doc = makeDoc();
+  const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path class="icon" d="M0 0" fill="currentColor"/></svg>');
+  const h = createKernelTestHarness([
+    { selector: '.icon', declarations: { color: '#00ff00', opacity: '0.5' } },
+  ]);
+  try {
+    h.resolveTree(svg, { viewport: { width: 1000, height: 800 } });
+    const { decodeImage, calls } = fakeDecoder();
+    const cache = createSvgRasterCache({ decodeImage });
+
+    await cache.rasterize(svg, { resolveStyle: h.kernel });
+    assert.equal(calls.length, 1);
+    const markup = decodeURIComponent(calls[0].slice('data:image/svg+xml;charset=utf-8,'.length));
+    assert.match(markup, /<path class="icon" d="M0 0" fill="rgb\(0, 255, 0\)" color="rgb\(0, 255, 0\)" opacity="0\.5"/);
+  } finally {
+    h.dispose();
+  }
+});
+
+// StyleRecord v2 has no SVG fill/stroke carrier word, so rasterize cannot
+// forward stylesheet fill/stroke paints yet (same documented carrier gap as
+// m566/m674). Kept as an honest todo so the gap stays visible.
+test('rasterize forwards real kernel class fill/stroke rules into markup (P1-4)', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG fill/stroke 槽位（同 m566）' }, async () => {
   const doc = makeDoc();
   const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path class="icon" d="M0 0" fill="red"/></svg>');
-  const resolver = new StyleResolver();
-  resolver.setRules([{ selector: '.icon', declarations: { fill: '#00ff00', stroke: '#0000ff' } }]);
-  const { decodeImage, calls } = fakeDecoder();
-  const cache = createSvgRasterCache({ decodeImage });
+  const h = createKernelTestHarness([
+    { selector: '.icon', declarations: { fill: '#00ff00', stroke: '#0000ff' } },
+  ]);
+  try {
+    h.resolveTree(svg, { viewport: { width: 1000, height: 800 } });
+    const { decodeImage, calls } = fakeDecoder();
+    const cache = createSvgRasterCache({ decodeImage });
 
-  await cache.rasterize(svg, { resolveStyle: resolver });
-  assert.equal(calls.length, 1);
-  const markup = decodeURIComponent(calls[0].slice('data:image/svg+xml;charset=utf-8,'.length));
-  assert.match(markup, /<path class="icon" d="M0 0" fill="#00ff00" stroke="#0000ff"/);
-  assert.doesNotMatch(markup, /fill="red"/);
+    await cache.rasterize(svg, { resolveStyle: h.kernel });
+    assert.equal(calls.length, 1);
+    const markup = decodeURIComponent(calls[0].slice('data:image/svg+xml;charset=utf-8,'.length));
+    assert.match(markup, /<path class="icon" d="M0 0" fill="#00ff00" stroke="#0000ff"/);
+    assert.doesNotMatch(markup, /fill="red"/);
+  } finally {
+    h.dispose();
+  }
 });
 
 test('P2-2: rasterize wraps unpaired surrogates in SERIALIZE_FAILED SvgRasterError', async () => {

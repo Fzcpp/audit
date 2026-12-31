@@ -2,7 +2,7 @@ import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { rootEffectiveColor, createSvgRasterCache, SvgRasterError, createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
-import { StyleResolver } from '../../src/air-style/index.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
@@ -49,20 +49,24 @@ const CLASH_CROWN = '<svg viewBox="0 0 24 24" aria-hidden="true">'
   + '<path d="M3 18.6 4.3 7.6l4.5 3.7L12 4.3l3.2 7 4.5-3.7L21 18.6H3Z"/>'
   + '<path d="M5.2 20.2h13.6v1.5H5.2z"/></svg>';
 
-test('M742 fruit HUD icons bake currentColor through a StyleResolver var color', () => {
+test('M742 fruit HUD icons bake currentColor through a kernel var color', () => {
   const doc = makeDoc();
   const svg = parseSvg(doc, FRUIT_SOUND);
-  const resolver = new StyleResolver();
-  resolver.setRules([
+  const h = createKernelTestHarness([
     { selector: ':root', declarations: { '--paper': '#f3ead8' } },
     { selector: 'svg', declarations: { color: 'var(--paper)' } },
   ]);
-  const out = serializeSvgNode(svg, { resolveStyle: resolver });
-  assert.doesNotMatch(out, /var\(--paper\)/);
-  assert.match(out, /color="rgb\(243, 234, 216\)"/);
-  assert.match(out, /fill="rgb\(243, 234, 216\)"/);
-  assert.match(out, /stroke="rgb\(243, 234, 216\)"/);
-  assert.ok((out.match(/rgb\(243, 234, 216\)/g) || []).length >= 3);
+  try {
+    h.resolveTree(svg, { viewport: { width: 1000, height: 800 } });
+    const out = serializeSvgNode(svg, { resolveStyle: h.kernel });
+    assert.doesNotMatch(out, /var\(--paper\)/);
+    assert.match(out, /color="rgb\(243, 234, 216\)"/);
+    assert.match(out, /fill="rgb\(243, 234, 216\)"/);
+    assert.match(out, /stroke="rgb\(243, 234, 216\)"/);
+    assert.ok((out.match(/rgb\(243, 234, 216\)/g) || []).length >= 3);
+  } finally {
+    h.dispose();
+  }
 });
 
 test('M742 fruit pause icon resolves var color with fallback from plain-object resolver', () => {

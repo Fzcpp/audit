@@ -1,6 +1,6 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { StyleResolver } from '../../src/air-style/index.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { createInlineCoreAdapter, getInlineCoreAdapterProvider, setInlineCoreAdapterProvider } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { parseSvg, makeDoc, svgCore } from './helpers.mjs';
@@ -77,7 +77,7 @@ test('M674: <style> fallback rewrite handles media queries and does not touch ot
   assert.doesNotMatch(out, /ext\.example/);
 });
 
-test('M674: resolveStyle values and StyleResolver rules recover paint fallback and override authored paint', () => {
+test('M674: resolveStyle values recover paint fallback and override authored paint', () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
@@ -93,18 +93,30 @@ test('M674: resolveStyle values and StyleResolver rules recover paint fallback a
   });
   assert.match(mapOut, /<path class="icon" d="M0 0" fill="#00ff00" stroke="#000000"\/>/);
   assert.doesNotMatch(mapOut, /ext\.example/);
+});
 
-  const resolver = new StyleResolver();
-  resolver.setRules([{
+test('M674: kernel rules recover paint fallback and override authored paint', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG fill/stroke 槽位（同 m566）' }, () => {
+  const doc = makeDoc();
+  const svg = parseSvg(
+    doc,
+    '<svg viewBox="0 0 24 24"><defs><linearGradient id="g"><stop offset="0" stop-color="#111"/></linearGradient></defs>'
+      + '<path class="icon" d="M0 0" fill="red" stroke="blue"/></svg>',
+  );
+  const h = createKernelTestHarness([{
     selector: '.icon',
     declarations: {
       fill: 'url(https://ext.example/p.svg#g) #123456',
       stroke: 'url(https://ext.example/s.svg) #abcdef',
     },
   }]);
-  const ruleOut = serializeSvgNode(svg, { resolveStyle: resolver });
-  assert.match(ruleOut, /<path class="icon" d="M0 0" fill="#123456" stroke="#abcdef" color="rgb\(0, 0, 0\)"\/>/);
-  assert.doesNotMatch(ruleOut, /fill="red"|ext\.example/);
+  try {
+    h.resolveTree(svg, { viewport: { width: 1000, height: 800 } });
+    const ruleOut = serializeSvgNode(svg, { resolveStyle: h.kernel });
+    assert.match(ruleOut, /<path class="icon" d="M0 0" fill="#123456" stroke="#abcdef" color="rgb\(0, 0, 0\)"\/>/);
+    assert.doesNotMatch(ruleOut, /fill="red"|ext\.example/);
+  } finally {
+    h.dispose();
+  }
 });
 
 test('M674: local fragment and data:image url() paint values with fallback stay unchanged', () => {

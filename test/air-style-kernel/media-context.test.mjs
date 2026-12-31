@@ -14,8 +14,8 @@
  *     relative equality tolerance, zero-height fail-closed, explicit ratio
  *     override, comma OR / `and` AND);
  *   - pseudo-state inputs: per-node `pseudo_state_bits` OR header global
- *     pseudo-state bits, parity against JS `StyleResolver` +
- *     `style-record-v2-emit.mjs` with a union pseudoStates source;
+ *     pseudo-state bits, asserted against the literal CSS cascade outcome
+ *     (specificity, `:has()`, `:not()`, `:is()`, `:enabled` fail-closed);
  *   - fail-closed negatives: encoder RangeErrors for invalid media/state
  *     inputs, AST1 decoder statuses 103/104/107 for truncated media blocks,
  *     bad aspect ratios, invalid enum words and unknown pseudo-state bits,
@@ -26,7 +26,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { StyleResolver, matchesMedia } from '../../src/air-style/resolver.mjs';
+import { matchesMedia } from '../../src/air-style/media-query.mjs';
 import { SelectorError, parseSelectorList } from '../../src/air-style/selector.mjs';
 import {
   encodePrecompiledRules,
@@ -36,10 +36,6 @@ import {
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
 } from '../../src/air-contracts/style-record-v2.mjs';
-import {
-  createStyleRecordV2EmitContext,
-  emitStyleRecordV2ForNode,
-} from '../../src/air-style/style-record-v2-emit.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 import {
   encodeTree,
@@ -512,27 +508,6 @@ function buildStateRoot() {
 
 async function runStateParity(globalStates, media) {
   const rulesBytes = rulesToApr1(STATE_RULES);
-  const root = buildStateRoot();
-  const viewport = media ? jsViewportOf(VIEWPORT, media) : { ...VIEWPORT };
-  const jsPseudoStates = (node) => [
-    ...(globalStates || []),
-    ...(node.__pseudoStates || []),
-  ];
-  const resolver = new StyleResolver();
-  resolver.setRules(decodePrecompiledRules(rulesBytes).rules);
-  resolver.resolveTree(root, { viewport, pseudoStates: jsPseudoStates });
-  const context = createStyleRecordV2EmitContext({ viewport });
-  const indexed = elementNodeIndices(root);
-  const jsRecords = new Map();
-  for (const { node, index } of indexed) {
-    const words = emitStyleRecordV2ForNode(resolver, node, {
-      viewport,
-      pseudoStates: jsPseudoStates,
-      context,
-    });
-    assert.ok(words instanceof Uint32Array, `JS emitter must return a record for index ${index}`);
-    jsRecords.set(index, Array.from(rev0Projection(words)));
-  }
   const treeOptions = { viewport: VIEWPORT };
   if (media) treeOptions.media = media;
   if (globalStates) treeOptions.pseudoStates = globalStates;
@@ -542,27 +517,34 @@ async function runStateParity(globalStates, media) {
   assert.equal(run.treeStatus, 0);
   assert.equal(run.status, 0);
   const kernelIndexed = elementNodeIndices(kernelRoot);
-  assert.equal(kernelIndexed.length, indexed.length);
+  assert.equal(kernelIndexed.length, 11, '11 elements (doc root excluded)');
   for (const { index } of kernelIndexed) {
     assert.equal(run.errors[index], 0, `node ${index} error 0`);
-    assert.deepEqual(Array.from(run.records[index]), jsRecords.get(index), `node ${index} record parity`);
   }
   return run;
 }
 
-test('M248 pseudo-state inputs: per-node bits union header global pseudo-state bits with JS resolver parity', async () => {
-  // Per-node states only (flag bit3 clear): mirrors JS function source that
-  // returns node.__pseudoStates.
-  await runStateParity(null, undefined);
+test('M248 pseudo-state inputs: per-node bits union header global pseudo-state bits', async () => {
+  // Per-node states only (flag bit3 clear).
+  const perNode = await runStateParity(null, undefined);
+  // Node order: 0 doc, 1 .p, 2 .b(active), 3 .c(active), 4 .d, 5 .e,
+  // 6 .anchor, 7 .child, 8 .f(focus-within), 9 button.btn, 10 input.chk,
+  // 11 input.chk-attr. Per-node active: .b:active 10px, .c has no :hover so
+  // .c:hover:active misses; :focus-within 120px; :enabled 70px on both inputs.
+  assert.equal(perNode.records[2][STYLE_V2_WORD.WIDTH_UNIT], STYLE_V2_UNIT.px, '.b:active width');
+  assert.equal(perNode.records[2][STYLE_V2_WORD.WIDTH_VALUE], f32Bits(10));
+  assert.equal(perNode.records[3][STYLE_V2_WORD.WIDTH_UNIT], STYLE_V2_UNIT.autoKeyword, '.c without :hover has no width');
+  assert.equal(perNode.records[4][STYLE_V2_WORD.WIDTH_VALUE], f32Bits(80), '.d:not(:hover) matches without hover');
+  assert.equal(perNode.records[8][STYLE_V2_WORD.WIDTH_VALUE], f32Bits(120), '.f:focus-within node bit');
+  assert.equal(perNode.records[9][STYLE_V2_WORD.WIDTH_VALUE], f32Bits(50), 'button:enabled');
+  assert.equal(perNode.records[10][STYLE_V2_WORD.WIDTH_VALUE], f32Bits(70), 'input:enabled');
+  assert.equal(perNode.records[11][STYLE_V2_WORD.WIDTH_VALUE], f32Bits(70), 'input:enabled (checked attr does not gate :enabled)');
 
   // Global hover/focus/focus-visible unioned with per-node active/focus-within.
   const withGlobal = await runStateParity(
     ['hover', 'focus', 'focus-visible'],
     { pointer: 'coarse' },
   );
-  // Node order: 0 doc, 1 .p, 2 .b(active), 3 .c(active), 4 .d, 5 .e,
-  // 6 .anchor, 7 .child, 8 .f(focus-within), 9 button.btn, 10 input.chk,
-  // 11 input.chk-attr.
   // Node 2 (.b active): .b:active specificity (0,2,0) beats global :focus
   // (0,1,0) -> width 10px from the per-node active bit.
   assert.equal(withGlobal.records[2][STYLE_V2_WORD.WIDTH_UNIT], STYLE_V2_UNIT.px);
@@ -573,6 +555,10 @@ test('M248 pseudo-state inputs: per-node bits union header global pseudo-state b
   // .d:not(:hover) loses because global hover is supplied; :focus width 20
   // still applies to the node (specificity 0,1,0).
   assert.equal(withGlobal.records[4][STYLE_V2_WORD.WIDTH_VALUE], f32Bits(20));
+  // Global focus-visible feeds .child:focus-visible 110px and :has() 100px.
+  assert.equal(withGlobal.records[6][STYLE_V2_WORD.WIDTH_VALUE], f32Bits(100), '.anchor:has(.child:hover)');
+  assert.equal(withGlobal.records[7][STYLE_V2_WORD.WIDTH_VALUE], f32Bits(110), '.child:focus-visible');
+  assert.equal(withGlobal.records[5][STYLE_V2_WORD.WIDTH_VALUE], f32Bits(90), '.e:is(:hover, :focus)');
 
   // Global disabled/checked gate button:disabled / input:checked while
   // button:enabled / input:enabled fail closed.

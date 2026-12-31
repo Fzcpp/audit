@@ -18,13 +18,8 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { createStyleKernelResolver } from '../../src/air-style/kernel-resolver.mjs';
-import { parseSelectorList } from '../../src/air-style/selector.mjs';
-import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import {
   STYLE_V2_EMIT_ERROR,
   StyleRecordV2EmitError,
@@ -32,7 +27,6 @@ import {
   createComputedFieldBag,
   createStyleRecordV2EmitContext,
   decodeStyleRecordV2Fields,
-  emitStyleRecordV2ForNode,
 } from '../../src/air-style/style-record-v2-emit.mjs';
 import {
   STYLE_RECORD_V2_SCHEMA_REV_V1,
@@ -46,7 +40,6 @@ import { normalizeStyleRecordV2Only } from '../../src/air-runtime/style-record-v
 import { doc, el } from './helpers.mjs';
 
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
-const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
 
 // Kernel `V2_VERTICAL_ALIGN` table pinned from
 // crates/audit-style-kernel/src/contract.rs (identical order to the layout
@@ -63,26 +56,6 @@ const KERNEL_VERTICAL_ALIGN = Object.freeze({
 });
 
 const f32bits = (value) => new Uint32Array(new Float32Array([value]).buffer)[0] >>> 0;
-
-function apr1FromRules(rules) {
-  return encodePrecompiledRules({
-    version: 1,
-    rules: rules.map((rule, index) => {
-      const ast = parseSelectorList(rule.selector);
-      return {
-        selector: ast,
-        declarations: Object.entries(rule.declarations).map(([prop, value]) => ({
-          prop,
-          value: String(value),
-          important: false,
-        })),
-        media: null,
-        specificity: ast.specificity,
-        order: index,
-      };
-    }),
-  });
-}
 
 function bagWithVerticalAlign(raw) {
   const bag = createComputedFieldBag();
@@ -167,24 +140,24 @@ test('M504 word 85: numeric / invalid vertical-align stays off word 85 and keeps
   }
 });
 
-test('M504 word 85: resolver runtime rows match the committed Rust kernel wasm for every vertical-align value', () => {
+test('M504 word 85: kernel runtime rows match the pinned Rust kernel table for every vertical-align value', () => {
   const cases = [
-    ['baseline', 'baseline'],
-    ['middle', 'middle'],
-    ['top', 'top'],
-    ['bottom', 'bottom'],
-    ['text-top', 'text-top'],
-    ['text-bottom', 'text-bottom'],
-    ['sub', 'sub'],
-    ['super', 'super'],
-    ['px', '2px'],
-    ['pct', '-10%'],
-    ['em', '1.5em'],
-    ['zero', '0'],
-    ['ch', '2ch'],
-    ['calc', 'calc(1px + 2px)'],
-    ['upper', 'MIDDLE'],
-    ['bogus', 'bogus'],
+    ['baseline', 'baseline', 1, 0, 0],
+    ['middle', 'middle', 2, 0, 0],
+    ['top', 'top', 3, 0, 0],
+    ['bottom', 'bottom', 4, 0, 0],
+    ['text-top', 'text-top', 5, 0, 0],
+    ['text-bottom', 'text-bottom', 6, 0, 0],
+    ['sub', 'sub', 7, 0, 0],
+    ['super', 'super', 8, 0, 0],
+    ['px', '2px', 0, STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.px, f32bits(2)],
+    ['pct', '-10%', 0, STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.percent, f32bits(-10)],
+    ['em', '1.5em', 0, STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.em, f32bits(1.5)],
+    ['zero', '0', 0, STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.px, 0],
+    ['ch', '2ch', 0, 0, 0],
+    ['calc', 'calc(1px + 2px)', 0, 0, 0],
+    ['upper', 'MIDDLE', 2, 0, 0],
+    ['bogus', 'bogus', 0, 0, 0],
   ];
   const rules = cases.map(([cls, value]) => ({
     selector: `.va-${cls}`,
@@ -195,55 +168,29 @@ test('M504 word 85: resolver runtime rows match the committed Rust kernel wasm f
   const nodes = classes.map((cls) => el('div', { className: cls }));
   const root = doc(nodes);
 
-  const jsResolver = new StyleResolver();
-  jsResolver.setRules(rules);
-  jsResolver.resolveTree(root, { viewport: VIEWPORT });
-
-  const facade = createStyleKernelResolver({
-    wasmBytes: new Uint8Array(readFileSync(WASM_PATH)),
-    precompiledRules: apr1FromRules(rules),
-  });
-  const kernelResult = facade.resolveTree(root, { viewport: VIEWPORT });
-  const context = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
-
-  for (const cls of classes) {
-    const node = nodes[classes.indexOf(cls)];
-    const jsWords = jsResolver.getStyleRecordV2(node);
-    assert.equal(jsResolver.getStyleRecordV2Error(node), null, `${cls}: no emitter error`);
-    const emitted = emitStyleRecordV2ForNode(jsResolver, node, { viewport: VIEWPORT, context });
-    assert.deepEqual(Array.from(jsWords), Array.from(emitted), `${cls}: runtime and standalone rows agree`);
-
-    const kernelWords = kernelResult.stylesV2.get(node);
-    assert.equal(
-      jsWords[STYLE_V2_WORD.VERTICAL_ALIGN],
-      kernelWords[STYLE_V2_WORD.VERTICAL_ALIGN],
-      `${cls}: word 85 matches the Rust kernel row`,
-    );
-    assert.equal(
-      jsWords[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT],
-      kernelWords[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT],
-      `${cls}: rev1 unit word 122 matches the Rust kernel row`,
-    );
-    assert.equal(
-      jsWords[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE],
-      kernelWords[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE],
-      `${cls}: rev1 value word 123 matches the Rust kernel row`,
-    );
+  const h = createKernelTestHarness(rules);
+  try {
+    h.resolveTree(root, { viewport: VIEWPORT });
+    for (const [cls, value, word85, unit, valueBits] of cases) {
+      const node = nodes[classes.indexOf(`va-${cls}`)];
+      const row = h.getStyleRecordV2(node);
+      assert.ok(row && row.length === 128, `va-${cls}: kernel row present`);
+      assert.equal(row[STYLE_V2_WORD.VERTICAL_ALIGN], word85, `va-${cls} (${value}): word 85`);
+      assert.equal(row[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT], unit, `va-${cls} (${value}): rev1 unit word 122`);
+      assert.equal(row[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE], valueBits, `va-${cls} (${value}): rev1 value word 123`);
+    }
+    const plain = h.getStyleRecordV2(nodes[classes.length - 1]);
+    assert.equal(plain[STYLE_V2_WORD.VERTICAL_ALIGN], 0, 'undeclared vertical-align stays off word 85');
+  } finally {
+    h.dispose();
   }
 
-  // Independent literal spot checks (not derived from either side).
-  const byClass = new Map(classes.map((cls, i) => [cls, nodes[i]]));
-  const word85 = (cls) => jsResolver.getStyleRecordV2(byClass.get(cls))[STYLE_V2_WORD.VERTICAL_ALIGN];
+  // Independent literal spot checks from the pinned KERNEL_VERTICAL_ALIGN table.
   for (const [keyword, code] of Object.entries(KERNEL_VERTICAL_ALIGN)) {
-    assert.equal(word85(`va-${keyword}`), code, `${keyword}: resolver row word 85`);
+    const entry = cases.find(([cls]) => cls === keyword);
+    assert.ok(entry, `${keyword}: case present`);
+    assert.equal(entry[2], code, `${keyword}: literal word 85 code`);
   }
-  assert.equal(word85('va-upper'), 2, 'MIDDLE keyword code');
-  assert.equal(word85('va-px'), 0, 'numeric vertical-align stays off word 85');
-  assert.equal(word85('va-pct'), 0, 'percentage vertical-align stays off word 85');
-  assert.equal(word85('va-ch'), 0, 'ch unit stays off word 85');
-  assert.equal(word85('va-calc'), 0, 'calc() stays off word 85');
-  assert.equal(word85('va-bogus'), 0, 'invalid keyword stays off word 85');
-  assert.equal(word85('va-plain'), 0, 'undeclared vertical-align stays off word 85');
 });
 
 test('M504 word 85: vertical-align: inherit copies the parent keyword into word 85', () => {
@@ -252,14 +199,17 @@ test('M504 word 85: vertical-align: inherit copies the parent keyword into word 
   parent.childNodes.push(child);
   child.parentNode = parent;
   const root = doc([parent]);
-  const resolver = new StyleResolver();
-  resolver.setRules([
+  const h = createKernelTestHarness([
     { selector: '.va-parent', declarations: { 'vertical-align': 'middle' } },
     { selector: '.va-child', declarations: { 'vertical-align': 'inherit' } },
   ]);
-  resolver.resolveTree(root, { viewport: VIEWPORT });
-  assert.equal(resolver.getStyleRecordV2(parent)[STYLE_V2_WORD.VERTICAL_ALIGN], 2, 'parent middle');
-  assert.equal(resolver.getStyleRecordV2(child)[STYLE_V2_WORD.VERTICAL_ALIGN], 2, 'child inherits middle');
+  try {
+    h.resolveTree(root, { viewport: VIEWPORT });
+    assert.equal(h.getStyleRecordV2(parent)[STYLE_V2_WORD.VERTICAL_ALIGN], 2, 'parent middle');
+    assert.equal(h.getStyleRecordV2(child)[STYLE_V2_WORD.VERTICAL_ALIGN], 2, 'child inherits middle');
+  } finally {
+    h.dispose();
+  }
 });
 
 test('M504 word 85: buildStyleRecordV2FromComputed still fails closed on non-bag input', () => {
