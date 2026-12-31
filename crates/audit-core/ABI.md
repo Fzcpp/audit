@@ -8,24 +8,27 @@ artifact in this repository.** Production `src/` and `tools/` load only
 `verify-wasm.mjs` are ABI 5 `dist-v5`-only (`--abi` omitted or `--abi 5`);
 `--abi 1|2|3|4` fails closed with a non-zero exit before any write.
 
-| Unified core profile | Cargo feature | Exports (fns + linker) | `air_core_abi_version` | `air_core_capabilities` | Committed artifact in tree |
+| Unified core profile | Core Cargo feature | Exports (fns + linker) | `air_core_abi_version` | `air_core_capabilities` | Committed artifact in tree |
 | --- | --- | --- | --- | --- | --- |
-| **ABI 5 (sole committed unified core profile)** | `abi-v5` (implies `abi-v4` → `abi-v3` → `abi-v2`) | **300** (297 + 3) | `5` | `0x7ffffffe` | **`crates/audit-core/dist-v5/audit_core.wasm`** (+ `.wasm.br` + manifest) |
+| **ABI 5 (sole unified core profile)** | none — unified default build (`default = []`; kernel slice features pinned directly in `[dependencies]`) | **300** (297 + 3) | `5` | `0x7ffffffe` | **`crates/audit-core/dist-v5/audit_core.wasm`** (+ `.wasm.br` + manifest) |
 
 **Retired ABI 1–4 (artifacts removed from tree; retained as historical note only).**
 The former committed unified core artifacts `dist/` (ABI 1), `dist-v2/`
 (ABI 2), `dist-v3/` (ABI 3) and `dist-v4/` (ABI 4) — including their
 `.wasm`, `.wasm.br` and manifest files — have been physically deleted from
-git tracking (M555). The Cargo features `abi-v2` / `abi-v3` / `abi-v4` remain
-in `Cargo.toml` unchanged because `abi-v5` chains through them to compile
-the namespace feature slices; the default-feature (`default = []`) Rust
-build also still compiles as core ABI version 1 (`air_core_abi_version()`
-returns `1`, `air_core_capabilities() == 0x7e`, 109 functions + 3 linker =
-112 combined exports), but **no ABI 1–4 unified core wasm artifact is
-committed, built, verified, or gated by this repository's scripts**. Sections
-§1–§9 and §10–§12 are retained for the Rust namespace contracts and as the
-**Retired ABI 1–4 (artifacts removed from tree; retained as historical note only)**
-reference; §13 specifies the sole committed ABI 5 `dist-v5` artifact.
+git tracking (M555). The former numeric core meta-features `abi-v2`,
+`abi-v3`, `abi-v4` and `abi-v5` have been flattened away (M111): the
+kernel feature closure that used to be reached through the `abi-v5` chain is
+now pinned directly in the `[dependencies]` feature lists of
+`crates/audit-core/Cargo.toml`, so the plain `cargo build` / `cargo test`
+default build compiles the unified core ABI 5 surface (`air_core_abi_version()`
+returns `5`, `air_core_capabilities() == 0x7ffffffe`, 297 functions + 3 linker
+= 300 combined exports). **No ABI 1–4 unified core wasm artifact is
+committed, built, verified, or gated by this repository's scripts**, and no
+ABI 1–4 Rust profile exists anymore. Sections §1–§7 are retained for the Rust
+namespace contracts and §10–§12 as the **Retired ABI 1–4 (artifacts removed
+from tree; retained as historical note only)** reference; §13 specifies the
+sole committed ABI 5 `dist-v5` artifact.
 
 Historical ABI 2/3/4 notes (Retired ABI 1–4 — artifacts removed from tree;
 retained as historical note only):
@@ -49,7 +52,9 @@ retained as historical note only):
 Core ABI version 5 (M396; M439 aggregates render `abi-v10`; M456 adds layout
 `sticky-v1` and style `selector-query`; M518 aggregates render `abi-v13` and
 style `values-parse` + `inline-parse`; M531 adds style `clip-geometry-box`)
-is an opt-in Cargo feature `abi-v5` (default off; implies `abi-v4`): it
+is the unified default build of this crate (`default = []`; the kernel slice
+features are pinned directly in `[dependencies]`, so there is no audit-core
+Cargo feature to enable): it
 aggregates every default-off kernel feature slice into one exact profile —
 render-plan `abi-v13` (implies `abi-v12` -> `abi-v11` -> `abi-v10` -> `abi-v9`
 -> `abi-v8` -> `abi-v7` -> `abi-v6` -> `abi-v5` -> `abi-v4` -> `abi-v3` ->
@@ -101,8 +106,9 @@ retired and removed from the tree.
   `init` / `force_link` hook so every C ABI export stays live through LTO and
   wasm section GC.
 - Target: `wasm32-unknown-unknown`; **sole committed unified core artifact**
-  `crates/audit-core/dist-v5/audit_core.wasm` (built with Cargo feature
-  `abi-v5`, 300 exports = 297 functions + 3 linker exports, ABI `5`, caps
+  `crates/audit-core/dist-v5/audit_core.wasm` (built by the unified default
+  build — kernel features pinned in `[dependencies]`, no `--features` flag —
+  300 exports = 297 functions + 3 linker exports, ABI `5`, caps
   `0x7ffffffe`). The ABI 1–4 directories formerly committed here are retired
   and deleted (Retired ABI 1–4: artifacts removed from tree; retained as
   historical note only).
@@ -407,7 +413,6 @@ ABI 5 `dist-v5` is the only profile supported by `scripts/build-wasm.mjs`,
 
 ```bash
 cargo test --offline --locked --manifest-path crates/audit-core/Cargo.toml
-cargo test --offline --locked --features abi-v5 --manifest-path crates/audit-core/Cargo.toml
 node crates/audit-core/scripts/build-wasm.mjs
 node crates/audit-core/scripts/build-wasm.mjs --abi 5 --deterministic
 node crates/audit-core/scripts/verify-wasm.mjs
@@ -415,14 +420,15 @@ node crates/audit-core/scripts/verify-wasm.mjs --abi 5 crates/audit-core/dist-v5
 node crates/audit-core/scripts/build-wasm.mjs --verify-only --abi 5
 ```
 
-Raw cargo equivalent of the ABI 5 wasm build:
+Raw cargo equivalent of the ABI 5 wasm build (no `--features`: the unified
+kernel slice closure is pinned in `[dependencies]`):
 
 ```bash
 cargo build --release --offline --locked --target wasm32-unknown-unknown \
-  --manifest-path crates/audit-core/Cargo.toml --features abi-v5
+  --manifest-path crates/audit-core/Cargo.toml
 ```
 
-`scripts/build-wasm.mjs` builds offline/locked with `--features abi-v5`,
+`scripts/build-wasm.mjs` builds offline/locked without any `--features` flag,
 copies the artifact to `crates/audit-core/dist-v5/audit_core.wasm` (or
 `--out-dir <dir>`), and runs the verifier (`0` imports, exactly one `memory`
 export, `__data_end` / `__heap_base` globals, exactly 300 exports with the
@@ -717,9 +723,10 @@ artifacts. Historical v2/v3/v4 contract details are kept in §10–§12 below.
 ## 10. Core ABI v2 (Cargo feature `abi-v2`, default off; M199 §7, M211) — Retired ABI 1–4 (artifacts removed from tree; retained as historical note only)
 
 > **Retired ABI 1–4 (artifacts removed from tree; retained as historical note only).**
-> The Cargo feature `abi-v2` still exists because `abi-v5` chains through it,
-> but the unified ABI v2 `dist-v2/` wasm artifact has been removed and is not
-> built or verified by `build-wasm.mjs` / `verify-wasm.mjs`.
+> The former Cargo feature `abi-v2` has been removed by M111 (its kernel slice
+> features are pinned directly in `[dependencies]`), and the unified ABI v2
+> `dist-v2/` wasm artifact has been removed and is not built or verified by
+> `build-wasm.mjs` / `verify-wasm.mjs`.
 
 Core ABI version 2 is a strictly additive profile selected at compile time
 by Cargo feature `abi-v2` (default off; `default = []`). `ABI_VERSION` is
@@ -993,9 +1000,10 @@ same source path (cross-path builds embed source paths, see §9).
 ## 11. Core ABI v3 (Cargo feature `abi-v3`, default off; M251, M289) — Retired ABI 1–4 (artifacts removed from tree; retained as historical note only)
 
 > **Retired ABI 1–4 (artifacts removed from tree; retained as historical note only).**
-> The Cargo feature `abi-v3` still exists because `abi-v5` chains through it,
-> but the unified ABI v3 `dist-v3/` wasm artifact has been removed and is not
-> built or verified by `build-wasm.mjs` / `verify-wasm.mjs`.
+> The former Cargo feature `abi-v3` has been removed by M111 (its kernel slice
+> features are pinned directly in `[dependencies]`), and the unified ABI v3
+> `dist-v3/` wasm artifact has been removed and is not built or verified by
+> `build-wasm.mjs` / `verify-wasm.mjs`.
 
 Core ABI version 3 is a strictly additive profile selected at compile time
 by Cargo feature `abi-v3` (default off; `default = []`; `abi-v3` implies
@@ -1347,9 +1355,10 @@ before a successful resolve the count and length are `0` and the pointer is
 ## 12. Core ABI v4 (Cargo feature `abi-v4`, default off; M367, M348 survey) — Retired ABI 1–4 (artifacts removed from tree; retained as historical note only)
 
 > **Retired ABI 1–4 (artifacts removed from tree; retained as historical note only).**
-> The Cargo feature `abi-v4` still exists because `abi-v5` depends on it,
-> but the unified ABI v4 `dist-v4/` wasm artifact has been removed and is not
-> built or verified by `build-wasm.mjs` / `verify-wasm.mjs`.
+> The former Cargo feature `abi-v4` has been removed by M111 (its kernel slice
+> features are pinned directly in `[dependencies]`), and the unified ABI v4
+> `dist-v4/` wasm artifact has been removed and is not built or verified by
+> `build-wasm.mjs` / `verify-wasm.mjs`.
 
 Core ABI version 4 is a strictly additive profile selected at compile time
 by Cargo feature `abi-v4` (default off; `default = []`; `abi-v4` implies
@@ -1527,44 +1536,51 @@ rebuilt by M382 (see §10.11 / §11.11). Size and sha256 are provenance
 only; tests gate the export surface, ABI probe, brotli round-trip and
 manifest.
 
-## 13. Core ABI v5 (Cargo feature `abi-v5`, default off; M396, M439, M456, M518)
+## 13. Core ABI v5 — unified default build (M396, M439, M456, M518; M111 flattened core features)
 
-Core ABI version 5 is a strictly additive profile selected at compile time by
-Cargo feature `abi-v5` (default off; `default = []`; `abi-v5` implies
-`abi-v4`). It is ONE aggregated profile that enables every default-off kernel
+Core ABI version 5 is the single unified build profile of this crate. The
+former numeric core meta-features `abi-v2`, `abi-v3`, `abi-v4` and `abi-v5`
+are retired: `crates/audit-core/Cargo.toml` declares `default = []` and no
+core ABI features at all — the kernel slice feature closure is pinned
+directly in the `[dependencies]` feature lists, so plain `cargo build` /
+`cargo test` / `build-wasm.mjs` compile the exact unified surface below. It
+enables every default-off kernel
 feature slice: the render-plan kernel's `abi-v13` (implies render `abi-v12` ->
 `abi-v11` -> `abi-v10` -> `abi-v9` -> `abi-v8` -> `abi-v7` -> `abi-v6` ->
 `abi-v5` -> `abi-v4` -> `abi-v3` -> `abi-v2`), the layout kernel's
-`text-layout-v1` (implies layout `abi-v2`) and `sticky-v1`, the style
-kernel's `selector-parse`, `selector-query` (implies `selector-parse`),
-`values-parse`, `inline-parse` and `clip-geometry-box`, the SVG kernel's
-`svg-query`, and the font-shaper's `atlas-plan`. `ABI_VERSION` is `5`,
+`abi-v2`, `abi-v3`, `text-layout-v1` (implies layout `abi-v2`), `sticky-v1`
+and `math-expr-v1`, the style
+kernel's `abi-v3`, `content-info`, `selector-parse`, `selector-query` (implies `selector-parse`),
+`values-parse`, `values-parse-ext`, `inline-parse`, `inline-parse-ext`,
+`clip-geometry-box` and `computed-extras`, the SVG kernel's `core-embed` and
+`svg-query`, the animation kernel's `wasm-abi` and `anim-v2`, the hit-test
+kernel's `wasm-abi`, and the font-shaper's `atlas-plan`. `ABI_VERSION` is `5`,
 `air_core_abi_version()` returns `5`, and `air_core_capabilities()` returns
-`0x7ffffffe`. The v1 (§1–§9), v2 (§10), v3 (§11) and v4 (§12) contracts stay
-authoritative for their profiles and their committed artifacts stay
-byte-identical.
+`0x7ffffffe`. The v1 (§1–§9), v2 (§10), v3 (§11) and v4 (§12) sections are
+retained as historical namespace contract reference only.
 
 ### 13.1 Cargo feature wiring
 
-`crates/audit-core/Cargo.toml`:
+`crates/audit-core/Cargo.toml` has no `abi-v2..abi-v5` features; the unified
+kernel slice closure is pinned directly on the path dependencies:
 
 ```toml
-abi-v5 = [
-  "abi-v4",
-  "audit-render-plan-kernel/abi-v13",
-  "audit-layout-kernel/text-layout-v1",
-  "audit-layout-kernel/sticky-v1",
-  "audit-style-kernel/selector-parse",
-  "audit-style-kernel/selector-query",
-  "audit-style-kernel/values-parse",
-  "audit-style-kernel/values-parse-ext",
-  "audit-style-kernel/inline-parse",
-  "audit-style-kernel/inline-parse-ext",
-  "audit-style-kernel/clip-geometry-box",
-  "audit-svg-kernel/svg-query",
-  "audit-font-shaper/atlas-plan",
-]
+[features]
+default = []
+
+[dependencies]
+audit-anim-kernel = { path = "../audit-anim-kernel", default-features = false, features = ["wasm-abi", "anim-v2"] }
+audit-arena = { path = "../audit-arena" }
+audit-font-shaper = { path = "../audit-font-shaper", features = ["atlas-plan"] }
+audit-hit-kernel = { path = "../audit-hit-kernel", default-features = false, features = ["wasm-abi"] }
+audit-layout-kernel = { path = "../audit-layout-kernel", features = ["abi-v2", "abi-v3", "text-layout-v1", "sticky-v1", "math-expr-v1"] }
+audit-render-plan-kernel = { path = "../audit-render-plan-kernel", features = ["abi-v2", "abi-v3", "abi-v4", "abi-v5", "abi-v6", "abi-v7", "abi-v8", "abi-v9", "abi-v10", "abi-v11", "abi-v12", "abi-v13"] }
+audit-style-kernel = { path = "../audit-style-kernel", features = ["abi-v3", "content-info", "selector-parse", "selector-query", "values-parse", "values-parse-ext", "inline-parse", "inline-parse-ext", "clip-geometry-box", "computed-extras"] }
+audit-svg-kernel = { path = "../audit-svg-kernel", default-features = false, features = ["wasm-abi", "core-embed", "svg-query"] }
 ```
+
+The resolved non-core package feature sets are identical to the former
+meta-feature build, and the compiled wasm is byte-identical.
 
 M545 deliberately does NOT enable the style kernel's probe-only feature
 `clip-parse-box-probe` (it implies `clip-geometry-box`): the `#[no_mangle]`
@@ -1573,10 +1589,11 @@ linked core, and the dist-v5 surface drops it cleanly (the standalone
 `dist-clip-geometry-box` artifact is built with `--features
 clip-parse-box-probe` and keeps its original 21 exports including the probe).
 
-`abi-v5` implies `abi-v4`, so the v2 namespaces (hit-test, SVG, animation
-with the `anim-v2` extension flags), the v3 handoff exports (7 `air_arena_*`
-registry exports, kernel handoff segments, the 3 required style content-info
-exports) and the v4 render S2e/S2d exports (18) are linked as well. The
+The unified build links the hit-test, SVG and animation namespaces
+(`audit-hit-kernel/wasm-abi`, `audit-svg-kernel/wasm-abi` + `core-embed` +
+`svg-query`, `audit-anim-kernel/wasm-abi` + `anim-v2`), the handoff exports
+(7 `air_arena_*` registry exports, kernel handoff segments, the 3 required
+style content-info exports) and the render S2e/S2d exports (18). The
 layout and font kernels' `core_embed` embedding surfaces were extended (M396)
 to retain the additive `text-layout-v1` (5) and `atlas-plan` (3) exports;
 M456 adds the layout kernel's `sticky-v1` (4) and the style kernel's
@@ -1598,7 +1615,7 @@ serialization exports, folded under
 `CAP_STYLE_INLINE_PARSE`) features and drops the `clip-parse-box-probe` test
 probe; the SVG
 kernel's `core_embed::force_link_query` hook is invoked by `src/svg.rs`
-under `abi-v5`. Namespace ABI versions are unchanged:
+unconditionally. Namespace ABI versions are unchanged:
 `air_render_abi_version()` stays `3`, `air_layout_abi_version()` stays `2`,
 `air_style_abi_version()` stays `1`, `air_svg_abi_version()` stays `1`; the
 additive v5 slices carry their own slice version exports
@@ -1607,7 +1624,7 @@ additive v5 slices carry their own slice version exports
 `air_style_inline_abi_version()` and `air_svg_query_abi_version()` all
 return `1`; `sticky-v1` has no version export).
 
-### 13.2 Union export count under `abi-v5` (297 functions)
+### 13.2 Union export count under the unified core (297 functions)
 
 | Namespace | Prefix | Functions | Capability | Source |
 | --- | --- | --- | --- | --- |
@@ -2129,7 +2146,7 @@ memory, and treat invalid handles as returning `0` / null without trapping.
 ### 13.11 Build, verification and committed v5 artifact
 
 ```bash
-cargo test --offline --locked --features abi-v5 --manifest-path crates/audit-core/Cargo.toml
+cargo test --offline --locked --manifest-path crates/audit-core/Cargo.toml
 node crates/audit-core/scripts/build-wasm.mjs --abi 5 --deterministic
 node crates/audit-core/scripts/verify-wasm.mjs --abi 5 crates/audit-core/dist-v5/audit_core.wasm
 node crates/audit-core/scripts/verify-wasm.mjs

@@ -17,7 +17,6 @@ const REPO_DIR = path.resolve(CRATE_DIR, '..', '..');
 const MANIFEST = path.join(CRATE_DIR, 'Cargo.toml');
 const DEFAULT_TARGET_DIR = path.join(CRATE_DIR, 'target');
 const WASM_REL = path.join('wasm32-unknown-unknown', 'release', 'audit_core.wasm');
-const ABI_V5_CARGO_FEATURE = 'abi-v5';
 
 export const DEFAULT_OUT_DIRS = Object.freeze({
   5: path.join(CRATE_DIR, 'dist-v5'),
@@ -91,8 +90,6 @@ export function buildCargoArgs({ abi = 5, manifestPath = MANIFEST } = {}) {
     'wasm32-unknown-unknown',
     '--manifest-path',
     manifestPath,
-    '--features',
-    ABI_V5_CARGO_FEATURE,
   ];
 }
 

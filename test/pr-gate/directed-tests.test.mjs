@@ -185,9 +185,10 @@ test('crate 映射表完整覆盖仓库 crates/ 目录：每个 crate 都有显�
   }
   assert.deepEqual(
     CRATE_TEST_MAP['audit-core'].cargoTestArgs,
-    ['test', '--offline', '--locked', '--features', 'abi-v5', '--manifest-path', 'crates/audit-core/Cargo.toml'],
-    'audit-core cargoTestArgs 必须显式带 --features abi-v5（默认 features=[] 为已退役 ABI 1 profile）',
+    ['test', '--offline', '--locked', '--manifest-path', 'crates/audit-core/Cargo.toml'],
+    'audit-core cargoTestArgs 不得带 --features（统一核心由 [dependencies] features 直接构建）',
   );
+  assert.equal(CRATE_TEST_MAP['audit-core'].cargoTestArgs.includes('--features'), false);
 });
 
 test('crate 逐项映射无死路径：改动任一 crates/<crate>/** 都解析到真实存在的 testFiles 并附带该 crate cargo test 命令【代码实证】', () => {
@@ -244,7 +245,7 @@ test('新增 crate 映射（M217）：svg/hit/anim/ust1/arena/render-plan/style/
   }
 });
 
-test('crates/audit-core/dist-v5/** 归入统一核心映射：覆盖 core-v5-dist-pin 与 ABI 5 core-abi5-no-legacy-aliases 测试并带 abi-v5 cargo 参数【代码实证】', () => {
+test('crates/audit-core/dist-v5/** 归入统一核心映射：覆盖 core-v5-dist-pin 与 ABI 5 core-abi5-no-legacy-aliases 测试且 cargo 参数不带 --features【代码实证】', () => {
   const result = resolveDirectedTests({
     changedFiles: ['crates/audit-core/dist-v5/audit_core.wasm', 'crates/audit-core/dist-v5/audit_core.wasm.br'],
   });
@@ -253,7 +254,8 @@ test('crates/audit-core/dist-v5/** 归入统一核心映射：覆盖 core-v5-dis
   assert.deepEqual(result.unmapped, []);
   assert.deepEqual(result.crates, ['audit-core']);
   assert.deepEqual(result.cargoTests.map((t) => t.crate), ['audit-core']);
-  assert.ok(result.cargoTests[0].args.join(' ').includes('--features abi-v5'));
+  assert.equal(result.cargoTests[0].args.includes('--features'), false);
+  assert.equal(result.cargoTests[0].args.join(' ').includes('abi-v5'), false);
   assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'air-core-gate', 'core-v5-dist-pin.test.mjs'))));
   assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'air-kernel-core', 'core-abi5-no-legacy-aliases.test.mjs'))));
   assert.ok(result.testFiles.every((f) => existsSync(f)));
@@ -500,7 +502,8 @@ test('crates/audit-core dist-v5 与 scripts 映射：覆盖 core-v5-dist-pin + a
     assert.deepEqual(result.unmapped, [], file);
     assert.deepEqual(result.crates, ['audit-core'], file);
     assert.deepEqual(result.pathMapped, [], file);
-    assert.ok(result.cargoTests[0].args.join(' ').includes('--features abi-v5'));
+    assert.equal(result.cargoTests[0].args.includes('--features'), false);
+    assert.equal(result.cargoTests[0].args.join(' ').includes('abi-v5'), false);
     for (const expected of [
       join('test', 'air-core-gate', 'core-v5-dist-pin.test.mjs'),
       join('test', 'air-core-gate', 'abi5-tooling.test.mjs'),

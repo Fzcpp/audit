@@ -2,8 +2,9 @@
 
 **Core ABI 5 `dist-v5` is the SOLE unified core profile and committed artifact
 in this repository**: `crates/audit-core/dist-v5/audit_core.wasm` (+ Brotli
-twin `.wasm.br` and `wasm-core-pack.manifest.json`), built with Cargo feature
-`abi-v5`, **300 exports = 297 function exports + 3 linker exports**
+twin `.wasm.br` and `wasm-core-pack.manifest.json`), built by the unified
+default build (kernel slice features pinned directly in `[dependencies]`, no
+`--features` flag), **300 exports = 297 function exports + 3 linker exports**
 (`memory`, `__data_end`, `__heap_base`), `air_core_abi_version() == 5`,
 `air_core_capabilities() == 0x7ffffffe`, 0 imports. Production `src/` and
 `tools/` load only `dist-v5`. `scripts/build-wasm.mjs` and
@@ -14,23 +15,26 @@ twin `.wasm.br` and `wasm-core-pack.manifest.json`), built with Cargo feature
 > The former committed unified core artifact directories `dist/` (ABI 1),
 > `dist-v2/` (ABI 2), `dist-v3/` (ABI 3) and `dist-v4/` (ABI 4) — all
 > `.wasm`, `.wasm.br` and manifest files — have been physically deleted from
-> git (M555). The Cargo features `abi-v2`, `abi-v3` and `abi-v4` remain
-> unchanged in `Cargo.toml` because `abi-v5` chains through them to compile
-> the kernel feature slices, and a default-feature (`default = []`) native
-> Rust build still compiles core ABI version 1 (`air_core_abi_version() == 1`,
-> caps `0x7e`, 109 functions + 3 linker = 112 combined exports). None of ABI
-> 1–4 is a committed or supported unified core wasm artifact anymore.
+> git (M555). The former numeric core meta-features `abi-v2`, `abi-v3`,
+> `abi-v4` and `abi-v5` have been flattened away (M111): the kernel feature
+> closure that used to be reached through the `abi-v5` chain is now pinned
+> directly in the `[dependencies]` feature lists of
+> `crates/audit-core/Cargo.toml`, so the plain `cargo build` / `cargo test`
+> default build (`default = []`) compiles the unified core ABI 5 surface
+> (`air_core_abi_version() == 5`, caps `0x7ffffffe`, 297 functions + 3 linker
+> = 300 combined exports). None of ABI 1–4 is a committed or supported
+> unified core wasm artifact anymore, and no ABI 1–4 Rust profile exists.
 
 Single Rust `cdylib` + `rlib` wasm core combining `audit-layout-kernel`,
 `audit-style-kernel`, `audit-render-plan-kernel` and `audit-font-shaper` into
-one module with one shared linear memory and 0 imports. Under `abi-v5` it
-additionally links `audit-hit-kernel`, `audit-svg-kernel` and
+one module with one shared linear memory and 0 imports. The unified build
+also links `audit-hit-kernel`, `audit-svg-kernel` and
 `audit-anim-kernel` plus every default-off kernel feature slice. Each
 namespace module re-exports the kernel's `core_embed` surface and invokes its
 `init` / `force_link` hook so all 297 C ABI exports survive LTO and wasm
 section GC.
 
-## Committed artifact profile: Core ABI 5 `dist-v5` (Cargo feature `abi-v5`; M396, M439, M456, M518, M531, M545)
+## Committed artifact profile: Core ABI 5 `dist-v5` (unified default build; M396, M439, M456, M518, M531, M545, M591, M111)
 
 - `air_core_abi_version() -> u32` — returns `5`.
 - `air_core_capabilities() -> u32` — returns `0x7ffffffe` (bits 1..30; bit 0
@@ -42,37 +46,21 @@ section GC.
   `dist-v5/audit_core.wasm.br` and `dist-v5/wasm-core-pack.manifest.json`).
   The full ABI 5 contract is [`ABI.md`](ABI.md) §13.
 
-## Base Rust namespaces (default-feature build, core ABI v1 Rust surface — no committed wasm artifact)
+## Retired ABI 1–4 base namespace notes (historical only — the default build is now unified ABI 5)
 
-In the default-feature (`default = []`) Rust build only (Retired ABI 1–4 as a
-committed unified core artifact — artifacts removed from tree; retained as
-historical note only):
+The former default-feature (`default = []`) core ABI v1 Rust profile has been
+retired by M111: the default build now compiles the unified core ABI 5 surface
+(297 functions / 300 exports / `0x7ffffffe`). The historical v1 base union was
+112 combined exports (109 functions: 2 core + 34 layout + 15 style + 43
+render-plan + 15 font + 3 linker exports), `air_core_abi_version() == 1`, caps
+`0x7e`; it is retained only as historical contract reference in
+[`ABI.md`](ABI.md) §1–§9.
 
-- `air_core_abi_version() -> u32` — returns `1` (returns `2` with feature
-  `abi-v2`).
-- `air_core_capabilities() -> u32` — linked-namespace bitmask; returns
-  `0x7e` in this build (all four namespaces linked, shared memory, zero-copy
-  arena):
-  - bit 0 `0x01`: reserved, must be 0 under core ABI v1
-  - bit 1 `0x02`: layout namespace (34 `air_layout_*` exports)
-  - bit 2 `0x04`: style namespace (15 `air_style_*` exports)
-  - bit 3 `0x08`: render-plan namespace (43 `air_render_*` exports)
-  - bit 4 `0x10`: font-shaper namespace (15 `fs_*` exports)
-  - bit 5 `0x20`: shared memory
-  - bit 6 `0x40`: zero-copy arena
-  - bits 7..31: reserved, must be 0 under core ABI v1 (known mask `0x7e`)
-- linker exports: `memory` (one shared memory), `__data_end`, `__heap_base`.
-- 0 imports; module instantiates with `{}`.
-- 112 combined exports in this default Rust feature set: 109 functions
-  (2 core + 34 + 15 + 43 + 15) + 3 linker exports (historical v1 base union;
-  no `dist/` wasm artifact is committed). The full contract is in
-  [`ABI.md`](ABI.md).
+## Retired ABI 1–4 (artifacts removed from tree; retained as historical note only) — former Core ABI v2 (Cargo feature `abi-v2`, default off; M199 §7, M211)
 
-## Core ABI v2 (Cargo feature `abi-v2`, default off; M199 §7, M211) — Retired ABI 1–4 (artifacts removed from tree; retained as historical note only)
-
-The `abi-v2` Cargo feature links the additive v2 surface into the Rust crate
-without changing the default-feature Rust build (`112` exports / ABI 1 /
-`0x7e`); its unified `dist-v2/` wasm artifact is retired and deleted:
+The former `abi-v2` Cargo feature (removed by M111) linked the additive v2
+surface into the Rust crate (`156` functions / 159 exports / ABI 2 /
+`0xffe`); its unified `dist-v2/` wasm artifact is retired and deleted:
 
 - `air_core_abi_version() -> u32` — returns `2`.
 - `air_core_capabilities() -> u32` — returns `0xffe` (bits 1..11):
@@ -167,14 +155,17 @@ deleted:
   retained as historical note only, no longer committed):
   `dist-v4/audit_core.wasm`. The historical v4 contract is ABI.md §12.
 
-## Core ABI v5 details (Cargo feature `abi-v5`; sole committed unified core profile; M396, M439, M456, M518)
+## Core ABI v5 details (unified default build — no Cargo feature; sole committed unified core profile; M396, M439, M456, M518, M531, M545, M591, M111)
 
-The `abi-v5` Cargo feature (implies `abi-v4`; enables
-`audit-render-plan-kernel/abi-v13`, `audit-layout-kernel/text-layout-v1`,
-`audit-layout-kernel/sticky-v1`, `audit-style-kernel/selector-parse`,
-`audit-style-kernel/selector-query`, `audit-style-kernel/values-parse`,
-`audit-style-kernel/inline-parse`, `audit-svg-kernel/svg-query` and
-`audit-font-shaper/atlas-plan`) aggregates every default-off kernel feature
+The unified default build (kernel slice features pinned directly in
+`[dependencies]` — `audit-render-plan-kernel/abi-v13`,
+`audit-layout-kernel/abi-v2` + `abi-v3` + `text-layout-v1` + `sticky-v1` +
+`math-expr-v1`, `audit-style-kernel/abi-v3` + `content-info` +
+`selector-parse` + `selector-query` + `values-parse` + `values-parse-ext` +
+`inline-parse` + `inline-parse-ext` + `clip-geometry-box` + `computed-extras`,
+`audit-svg-kernel/core-embed` + `svg-query`, `audit-anim-kernel/wasm-abi` +
+`anim-v2`, `audit-hit-kernel/wasm-abi`, `audit-font-shaper/atlas-plan`)
+aggregates every default-off kernel feature
 slice into one exact profile — the only committed unified core artifact:
 
 - `air_core_abi_version() -> u32` — returns `5`.
@@ -230,45 +221,27 @@ slice into one exact profile — the only committed unified core artifact:
 ## File map
 
 - `Cargo.toml`, `Cargo.lock` — isolated `[workspace]`, `cdylib` + `rlib`,
-  path dependencies on the `audit-arena` leaf crate and the four v1 kernel
-  crates (`audit-ust1` is linked transitively by `audit-layout-kernel` (M229
-  UST1 side-table consumer), `audit-style-kernel`, `audit-render-plan-kernel`
-  and `audit-anim-kernel` with `default-features = false`), `opt-level = "s"`, LTO,
-  `codegen-units = 1`, `panic = "abort"`, `strip = true`. Feature `abi-v2`
-  (default off) additionally enables `audit-layout-kernel/abi-v2`,
-  `audit-render-plan-kernel/abi-v2`, `audit-hit-kernel/wasm-abi`,
-  `audit-svg-kernel/wasm-abi`, `audit-svg-kernel/core-embed`,
-  `audit-anim-kernel/wasm-abi` and (M307) `audit-anim-kernel/anim-v2`; the
-  hit/svg/anim crates are linked with `default-features = false`. Feature
-  `abi-v3` (default off, M251) implies `abi-v2` and additionally enables
-  `audit-layout-kernel/abi-v3`, `audit-render-plan-kernel/abi-v3`,
-  `audit-style-kernel/abi-v3` and `audit-style-kernel/content-info` (M289).
-  Feature `abi-v4` (default off, M367) implies `abi-v3` and additionally
-  enables `audit-render-plan-kernel/abi-v5` (which implies render abi-v4 ->
-  abi-v3 -> abi-v2), aggregating the 13 S2e filters/groups exports and 5 S2d
-  resources/image-item exports (render 73 / style 20 required / 193 functions
-  / 196 exports / caps `0x7ffe`). Feature `abi-v5` (default off, M396; M439
-  aggregates render `abi-v10`; M456 adds layout `sticky-v1` and style
-  `selector-query`; M518 aggregates render `abi-v13` and style
-  `values-parse` + `inline-parse`) implies `abi-v4` and additionally enables
-  `audit-render-plan-kernel/abi-v13` (implies render abi-v12 -> abi-v11 ->
-  abi-v10 -> abi-v9 -> abi-v8 -> abi-v7 -> abi-v6 -> abi-v5 -> abi-v4 ->
-  abi-v3 -> abi-v2), `audit-layout-kernel/text-layout-v1` (implies layout
-  abi-v2), `audit-layout-kernel/sticky-v1`,
-  `audit-style-kernel/selector-parse`, `audit-style-kernel/selector-query`,
-  `audit-style-kernel/values-parse`, `audit-style-kernel/values-parse-ext`,
-  `audit-style-kernel/inline-parse`, `audit-style-kernel/inline-parse-ext`,
-  `audit-style-kernel/clip-geometry-box` (M545 does not enable the
-  style kernel's `clip-parse-box-probe` feature, so the test probe
-  `air_style_clip_parse_box_kind` is not compiled into the core),
-  `audit-svg-kernel/svg-query` and `audit-font-shaper/atlas-plan` (render 101 /
+  `[features] default = []` (no core ABI features), path dependencies on the
+  `audit-arena` leaf crate and the kernel crates (`audit-ust1` is linked
+  transitively by `audit-layout-kernel` (M229 UST1 side-table consumer),
+  `audit-style-kernel`, `audit-render-plan-kernel` and `audit-anim-kernel`
+  with `default-features = false`), `opt-level = "s"`, LTO,
+  `codegen-units = 1`, `panic = "abort"`, `strip = true`. The unified kernel
+  slice feature closure is pinned directly in the `[dependencies]` feature
+  lists (M111; the former core meta-features `abi-v2`..`abi-v5` are gone):
+  `audit-anim-kernel` `["wasm-abi", "anim-v2"]`,
+  `audit-font-shaper` `["atlas-plan"]`, `audit-hit-kernel` `["wasm-abi"]`,
+  `audit-layout-kernel` `["abi-v2", "abi-v3", "text-layout-v1", "sticky-v1", "math-expr-v1"]`,
+  `audit-render-plan-kernel` `["abi-v2".."abi-v13"]`,
+  `audit-style-kernel` `["abi-v3", "content-info", "selector-parse", "selector-query", "values-parse", "values-parse-ext", "inline-parse", "inline-parse-ext", "clip-geometry-box", "computed-extras"]`,
+  `audit-svg-kernel` `["wasm-abi", "core-embed", "svg-query"]` (the
+  hit/svg/anim crates are linked with `default-features = false`; the style
+  kernel's `clip-parse-box-probe` is NOT enabled, so the test probe
+  `air_style_clip_parse_box_kind` is not compiled into the core; render 101 /
   layout 54 / style 77 / svg 15 / font 18 / 297 functions / 300 exports / caps
   `0x7ffffffe`).
-- `src/lib.rs` — core ABI version/capability constants (v1 `1` / `0x7e` by
-  default; v2 `2` / `0xffe` under feature `abi-v2`; v3 `3` / `0x1ffe` with
-  `CAP_ARENA_HANDOFF 0x1000` under feature `abi-v3`; v4 `4` / `0x7ffe` with
-  `CAP_RENDER_FILTERS_GROUPS 0x2000` and `CAP_RENDER_RESOURCES 0x4000` under
-  feature `abi-v4`; v5 `5` / `0x7ffffffe` with `CAP_RENDER_S2F_CONTEXT 0x8000`,
+- `src/lib.rs` — core ABI version/capability constants for the unified core
+  (always `ABI_VERSION = 5` / `0x7ffffffe` with `CAP_RENDER_S2F_CONTEXT 0x8000`,
   `CAP_RENDER_S2I_INSTANCE_RANGE 0x10000`, `CAP_RENDER_GEOM_CLIP 0x20000`,
   `CAP_LAYOUT_TEXT 0x40000`, `CAP_STYLE_SELECTOR_PARSE 0x80000`,
   `CAP_SVG_QUERY 0x100000`, `CAP_FONT_ATLAS_PLAN 0x200000`,
@@ -276,27 +249,25 @@ slice into one exact profile — the only committed unified core artifact:
   `CAP_LAYOUT_STICKY_V1 0x1000000`, `CAP_STYLE_SELECTOR_QUERY 0x2000000`,
   `CAP_RENDER_FILTER_STEP_MATRIX 0x4000000`, `CAP_RENDER_BG_CONIC 0x8000000`,
   `CAP_RENDER_GROUP_BOUNDS 0x10000000`, `CAP_STYLE_VALUES_PARSE 0x20000000`
-  and `CAP_STYLE_INLINE_PARSE 0x40000000` under feature `abi-v5`), the two
-  `#[no_mangle] extern "C"` core exports, and `init_linked_namespaces`, which
-  calls each namespace's init/force-link hook.
-- `src/arena_handoff.rs` — feature `abi-v3` handoff registry namespace: the
+  and `CAP_STYLE_INLINE_PARSE 0x40000000`; no `#[cfg(feature = ...)]` gates),
+  the two `#[no_mangle] extern "C"` core exports, and
+  `init_linked_namespaces`, which calls each namespace's init/force-link hook.
+- `src/arena_handoff.rs` — handoff registry namespace: the
   7 `air_arena_*` exports over the thread-local `audit_arena::handoff`
   registry (`handoff_abi_version`, `segment_count`, `segment_desc`,
   `segment_ptr`, `segment_validate`, `segment_release`, `segment_epoch`) and
   the export-name table `EXPORT_NAMES`.
 - `src/layout.rs`, `src/style.rs`, `src/render_plan.rs`, `src/font.rs` —
   namespace modules re-exporting the linked kernel's `core_embed`, pinning
-  the export-name lists (34 / 15 / 43 / 15 under v1; layout 40 and
-  render-plan 52 under `abi-v2`; layout 44, style 20 and render-plan 55
-  under `abi-v3`; render-plan 73 under `abi-v4`; layout 53, style 33,
-  render-plan 88 and font 18 under `abi-v5`) and capability bits, and calling
-  the kernel's `init` / `force_link`.
-- `src/hit.rs`, `src/svg.rs`, `src/anim.rs` — feature `abi-v2` namespace
-  modules for the 11 `air_hit_*`, 9 `air_svg_*` (15 under `abi-v5` with the
-  6 `air_svg_query_*` exports) and 12 `air_anim_*` exports
+  the export-name lists (layout 54 / style 77 / render-plan 101 / font 18 in
+  the unified core) and capability bits, and calling the kernel's `init` /
+  `force_link`.
+- `src/hit.rs`, `src/svg.rs`, `src/anim.rs` — namespace
+  modules for the 11 `air_hit_*`, 15 `air_svg_*` (9 base + 6 `air_svg_query_*`)
+  and 12 `air_anim_*` exports
   (re-export each kernel's `core_embed`, pin the export-name lists and
-  capability bits `CAP_HIT_TEST` / `CAP_SVG` / `CAP_ANIM` (plus
-  `CAP_SVG_QUERY` under `abi-v5`), and call `init`).
+  capability bits `CAP_HIT_TEST` / `CAP_SVG` / `CAP_ANIM` plus
+  `CAP_SVG_QUERY`, and call `init`).
 - `src/arena.rs` — glob re-export of the `audit-arena` leaf crate (M170):
   `CoreArena` shared linear-memory byte arena for the four fixed namespace
   slots (`FONT`/`STYLE`/`LAYOUT`/`RENDER`) plus the thread-local singleton
@@ -314,21 +285,18 @@ slice into one exact profile — the only committed unified core artifact:
   bounds/alignment validation, the 64 MiB cap, frame commit/rollback and
   generation/checkpoint handling.
 - `tests/abi_contract.rs` — unit tests for core ABI version/capabilities,
-  capability bits, export counts (109 unique names, prefixes), namespace
+  capability bits, export counts (297 unique names, prefixes), namespace
   linkage to the embedded `core_embed` tables, init/force-link idempotence,
-  a linked-namespace ABI smoke, and `ABI.md` coverage; feature-gated
-  (`#[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]`) v2
-  live-linkage tests pin the 40 / 52 / 11 / 9 / 12 export tables,
-  156-function union, `0xffe` capabilities and hit/svg/anim init + session
-  lifecycles; feature-gated (`#[cfg(feature = "abi-v3")]`) v3 live-linkage
-  tests pin the 44 / 20 / 55 / 7 export tables, 175-function union, `0x1ffe`
-  capabilities and the live `air_arena_*` registry exports (including a
-  `handoff::publish` round-trip); v4 and v5 live-linkage tests pin the 73 /
-  101 render tables, the 54 / 77 / 15 / 18 v5 namespace tables, the 297-function
-  union and the `0x7ffe` / `0x7ffffffe` capability masks.
+  a linked-namespace ABI smoke, the live `air_arena_*` registry exports
+  (including a `handoff::publish` round-trip), the unified Cargo shape
+  (`default = []`, direct `[dependencies]` feature closure, retired meta-
+  features absent) and `ABI.md` coverage; all unconditional (no
+  `#[cfg(feature = ...)]` gates): the 54 / 77 / 101 / 18 / 11 / 15 / 12 / 7
+  namespace tables, the 297-function union and the `0x7ffffffe` capability
+  mask.
 - `scripts/build-wasm.mjs` — ABI 5-only offline/locked wasm release build
-  (`--features abi-v5`), `dist-v5` install, verification, and optional
-  two-build determinism check (`--abi 5` or omitted, `--out-dir`,
+  (plain `cargo build`, no `--features`), `dist-v5` install, verification, and
+  optional two-build determinism check (`--abi 5` or omitted, `--out-dir`,
   `--deterministic`, `--verify-only`; `--abi 1|2|3|4` exits 1 before any
   write with `ABI v1..v4 unified core artifacts are retired; build/verify
   ABI 5 dist-v5 only`).
@@ -355,7 +323,6 @@ only:
 
 ```bash
 cargo test --offline --locked --manifest-path crates/audit-core/Cargo.toml
-cargo test --offline --locked --features abi-v5 --manifest-path crates/audit-core/Cargo.toml
 node crates/audit-core/scripts/build-wasm.mjs
 node crates/audit-core/scripts/build-wasm.mjs --deterministic
 node crates/audit-core/scripts/build-wasm.mjs --abi 5 --deterministic
@@ -368,7 +335,8 @@ node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v5/audi
 ```
 
 `build-wasm.mjs` builds with
-`cargo build --release --offline --locked --target wasm32-unknown-unknown --features abi-v5`,
+`cargo build --release --offline --locked --target wasm32-unknown-unknown` (no
+`--features` flag: the kernel feature closure is pinned in `[dependencies]`),
 copies `audit_core.wasm` to `crates/audit-core/dist-v5/audit_core.wasm` (or
 `--out-dir <dir>`), and verifies it against the ABI 5 profile (300 exports /
 297 functions / ABI `5` / caps `0x7ffffffe`). `--deterministic` performs two
