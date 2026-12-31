@@ -20,13 +20,29 @@ import {
   safeAreaEdgeForEnvName,
 } from '../../src/viewport-env/env-state.mjs';
 import { EnvDependencyRegistry } from '../../src/viewport-env/dependency-tracker.mjs';
-import { evaluateCalc } from '../../src/air-style/values.mjs';
+import { readFileSync } from 'node:fs';
+import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
+
+// ADR-030/033: value math evaluation now runs on the real Rust value kernel
+// through value-core-adapter (the retired JS value parser had no fallback).
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  ))),
+  {},
+).exports;
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const evaluateCalc = (text, ctx) => valueCoreAdapter.evaluateCalc(text, ctx);
 
 // M744: env(safe-area-inset-*) padding resolves to 0 in Node probes
 // (M730 fruit B6 / M735 B5). The probes ran without a safe-area source, so
 // `max(16px, env(safe-area-inset-top))` fell back to the plain length on
 // notched devices. viewport-env now owns a configurable/simulated inset
-// source plus the resolver; air-style keeps its own evaluator.
+// source plus the resolver; air-style math evaluation runs on the Rust value
+// kernel (value-core-adapter) which consumes the same inset source.
 
 const NOTCHED = { top: 47, right: 0, bottom: 34, left: 0 };
 
@@ -222,9 +238,10 @@ test('M744 registry: usesSafeArea / per-edge opts flags and envMask opt-ins', ()
 
 test('M789 air-style wiring: evaluateCalc consumes env(safe-area-inset-*) via viewport-env', () => {
   // M744 pinned the pre-wiring boundary (evaluateCalc returned null, the
-  // M730/M735 symptom). M789 wires air-style evaluateCalc/resolveLength to
-  // viewport-env resolveSafeAreaLengthPx, so env() now resolves: desktop
-  // (inset 0) keeps the plain 16px length, notched (inset 47) wins the max().
+  // M730/M735 symptom). M789 wired air-style evaluateCalc/resolveLength to
+  // the viewport-env inset source, and the Rust value kernel now carries the
+  // four safe-area insets in its LengthCtx: desktop (inset 0) keeps the
+  // plain 16px length, notched (inset 47) wins the max().
   const env = createEnvState({ width: 390, height: 844, safeAreaInsets: NOTCHED });
   assert.deepEqual(evaluateCalc('max(16px, env(safe-area-inset-top))', { viewport: { width: 390, height: 844 } }), { value: 16, unit: 'px' });
   assert.deepEqual(evaluateCalc('max(16px, env(safe-area-inset-top))', { viewport: { width: 390, height: 844, safeAreaInsets: NOTCHED } }), { value: 47, unit: 'px' });

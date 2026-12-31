@@ -9,8 +9,8 @@ import {
   createValueCoreAdapter,
 } from '../../src/air-style/value-core-adapter.mjs';
 
-// ADR-030/033: the JS duplicate value parser (`src/air-style/values.mjs`) is
-// retired. Every parse/evaluate below runs on the real Rust kernel through
+// ADR-030/033: the JS duplicate value parser is retired. Every
+// parse/evaluate below runs on the real Rust kernel through
 // value-core-adapter (committed dist-v5 unified core). Expected values stay
 // hand-derived CSS literals; no expected value is produced by calling any
 // implementation under test.

@@ -182,17 +182,18 @@ test('evaluateCalc resolves var() values after resolveVars and fails safely on i
   ]) {
     assert.equal(evaluateCalc(bad, vp), null, `expected null for ${JSON.stringify(bad)}`);
   }
-  // `resolveCalcLength` was a values.mjs-only projection of evaluateCalc that
-  // kept px results and dropped unitless numbers; the same contract is pinned
-  // directly on the kernel result here.
+  // `resolveCalcLength` was a retired-JS-parser projection of evaluateCalc
+  // that kept px results and dropped unitless numbers; the same contract is
+  // pinned directly on the kernel result here.
   assert.deepEqual(evaluateCalc('calc(2px * 3)', vp), { value: 6, unit: 'px' });
   assert.deepEqual(evaluateCalc('calc(2 * 3)', vp), { value: 6, unit: 'number' });
 });
 
 test('UNIT enum indices stay frozen and resolveLength maps em/rem/%/vw/vh', () => {
-  // `lengthUnitToEnum` was a values.mjs-only projection onto the frozen UNIT
-  // enum. With the JS parser retired, the contract is pinned on the enum's
-  // literal indices plus parseLength's case-insensitive unit classification.
+  // `lengthUnitToEnum` was a retired-JS-parser projection onto the frozen
+  // UNIT enum. With the JS parser retired, the contract is pinned on the
+  // enum's literal indices plus parseLength's case-insensitive unit
+  // classification.
   assert.equal(UNIT.PX, 0);
   assert.equal(UNIT.PCT, 1);
   assert.equal(UNIT.AUTO, 2);
@@ -345,8 +346,9 @@ test('resolveVars substitutes values, nested props and fallbacks', () => {
   assert.equal(resolveVars('var(--missing)', lookup), null);
   assert.equal(resolveVars('var(--missing,)', lookup), '');
   assert.equal(resolveVars('calc(var(--a) * 2)', lookup), 'calc(red * 2)');
-  // VAR_MAX_DEPTH (10) was a values.mjs constant; the kernel's depth cap is
-  // pinned directly at the boundary: 9 nested hops resolve, 10 fail closed.
+  // VAR_MAX_DEPTH (10) was a retired-JS-parser constant; the kernel's depth
+  // cap is pinned directly at the boundary: 9 nested hops resolve, 10 fail
+  // closed.
   const chain = (depth) => {
     const vars = {};
     for (let i = 0; i < depth; i += 1) vars[`--c${i}`] = `var(--c${i + 1})`;
