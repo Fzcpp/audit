@@ -30,7 +30,7 @@ import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
 import { writeRenderInstance } from '../../src/air-render/batch.mjs';
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
-import { createFakeEnv, createRecordingEvaluator, createMockGL2 } from './helpers.mjs';
+import { createFakeEnv, createRecordingEvaluator, createMockGL2, readCoreWasm } from './helpers.mjs';
 import { createAirGameBoot } from './helpers.mjs';
 
 const WIDTH = 1000;
@@ -355,6 +355,7 @@ async function createBootScenario({ planMode = 'segRebegin' } = {}) {
       viewport: { width: WIDTH, height: HEIGHT, dpr: 1 },
       notifyResizeOnInit: false,
       evaluator,
+      coreWasm: readCoreWasm(),
       deps: { createAssembly },
     },
   });

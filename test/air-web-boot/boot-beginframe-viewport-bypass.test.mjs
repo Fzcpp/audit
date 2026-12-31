@@ -16,6 +16,7 @@ import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import {
   createFakeEnv,
   createRecordingEvaluator,
+  readCoreWasm,
 } from './helpers.mjs';
 import { createAirGameBoot } from './helpers.mjs';
 
@@ -131,6 +132,7 @@ function makeBoot() {
       html: letterboxHtml(),
       mode: 'webgl2',
       evaluator: evaluator.evaluate,
+      coreWasm: readCoreWasm(),
       deps: { createAssembly: stub },
     },
   });
