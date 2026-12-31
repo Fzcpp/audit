@@ -19,7 +19,6 @@ import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import {
   attachResolvedClipPath,
@@ -27,6 +26,7 @@ import {
   configureClipPathKernel,
   parseBasicClipPath,
 } from '../../src/air-assembly/clip-path.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 
 const V5_WASM = new Uint8Array(
   readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
@@ -57,9 +57,10 @@ function assertKernelFault(error, label, expectedReason) {
 }
 
 // Full runtime rig: root + clipped `.card` + unclipped `.plain`, real dist-v5
-// unified core, real StyleResolver. The clip kernel installed via
-// `configureClipPathKernel` is the module-global adapter that
-// `attachResolvedClipPath` consults while the runtime resolves extras.
+// unified core, real style-kernel facade through the shared test harness. The
+// clip kernel installed via `configureClipPathKernel` is the module-global
+// adapter that `attachResolvedClipPath` consults while the runtime resolves
+// extras.
 function makeRig({ clipDeclaration = 'polygon(0 0, 100% 0, 0 100%)', kernel = null } = {}) {
   clearClipPathKernel();
   if (kernel !== null) configureClipPathKernel(kernel);
@@ -82,14 +83,13 @@ function makeRig({ clipDeclaration = 'polygon(0 0, 100% 0, 0 100%)', kernel = nu
   root.childNodes.push(card, plain);
   card.parentNode = root;
   plain.parentNode = root;
-  const baseResolver = new StyleResolver();
   const cardDecls = {
     'background-color': 'rgb(200, 100, 50)',
     width: '100px',
     height: '40px',
   };
   if (clipDeclaration !== null) cardDecls['clip-path'] = clipDeclaration;
-  baseResolver.setRules([
+  const baseResolver = createKernelTestHarness([
     { selector: '.root', declarations: { 'background-color': 'rgb(10, 20, 30)' } },
     { selector: '.card', declarations: cardDecls },
     {
@@ -105,7 +105,7 @@ function makeRig({ clipDeclaration = 'polygon(0 0, 100% 0, 0 100%)', kernel = nu
   let lastResult = null;
   const styleResolver = {
     styleOf(node) {
-      return lastResult && lastResult.styles ? lastResult.styles.get(node) || null : null;
+      return lastResult && lastResult.stylesV2 ? lastResult.stylesV2.get(node) || null : null;
     },
     resolveTree(rootNode, ctx) {
       lastResult = baseResolver.resolveTree(rootNode, { viewport: ctx && ctx.viewport });
@@ -121,8 +121,11 @@ function makeRig({ clipDeclaration = 'polygon(0 0, 100% 0, 0 100%)', kernel = nu
     getStyleRecordV2SideTables() {
       return baseResolver.getStyleRecordV2SideTables();
     },
-    getBoxExtras(node) {
-      return baseResolver.getBoxExtras(node);
+    // The kernel emits no legacy BoxExtras record; the runtime's extras
+    // provider is fed the kernel computed box (it carries clipPath, the only
+    // field attachClipResolution reads here).
+    getBoxExtras(node, pseudo) {
+      return baseResolver.getComputedBox(node, pseudo);
     },
   };
   const drawn = [];

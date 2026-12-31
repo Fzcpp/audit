@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
 import { expandShadowSpecs } from '../../src/air-render/batch.mjs';
 import { normalizeStyle } from '../../src/air-runtime/render-plan-style.mjs';
@@ -18,12 +18,19 @@ function buildPlanFor(declarations, layout = { x: 10, y: 20, width: 100, height:
     nodeType: 1, nodeId: 1, tagName: 'DIV', parentNode: null, childNodes: [],
     className: '', attributes: {}, style: {}, flags: 0,
   };
-  const resolver = new StyleResolver();
-  resolver.setRules([{ selector: 'div', declarations }]);
-  resolver.resolveTree(root, { viewport: VP });
-  const words = resolver.getStyleRecordV2(root);
-  const extras = resolver.getBoxExtras(root);
-  const st = normalizeStyle(null, null, extras, { words, tables: resolver.getStyleRecordV2SideTables() });
+  const h = createKernelTestHarness([{ selector: 'div', declarations }]);
+  let words;
+  let tables;
+  let st;
+  try {
+    const res = h.resolveTree(root, { viewport: VP });
+    assert.equal(res.nodeErrors.length, 0, 'kernel resolve produced no node errors');
+    words = h.getStyleRecordV2(root);
+    tables = h.getStyleRecordV2SideTables();
+    st = normalizeStyle(null, null, null, { words, tables });
+  } finally {
+    h.dispose();
+  }
   const rect = [layout.x, layout.y, layout.width, layout.height];
   const maxBw = Math.max(st.borderWidths[0], st.borderWidths[1], st.borderWidths[2], st.borderWidths[3]);
   const borderColor = maxBw > 0 ? st.borderColor : [0, 0, 0, 0];
