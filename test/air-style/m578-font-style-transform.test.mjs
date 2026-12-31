@@ -225,10 +225,16 @@ test(
   () => {
     const child = el('span', { style: { font: 'bold 16px Arial' } });
     const parent = el('div', { style: { fontStyle: 'italic' }, children: [child] });
-    const inherited = resolve([parent]);
+    const em = el('em', { style: { font: 'bold 16px Arial' } });
+    const emItalic = el('em', { style: { font: 'italic bold 16px Arial' } });
+    const emExplicit = el('em', { style: { font: 'bold 16px Arial', fontStyle: 'oblique' } });
+    const inherited = resolve([parent, em, emItalic, emExplicit]);
     try {
       assert.equal(inherited.harness.getComputedBox(parent).fontStyle, 'italic');
       assert.equal(inherited.harness.getComputedBox(child).fontStyle, 'normal');
+      assert.equal(inherited.harness.getComputedBox(em).fontStyle, 'normal', 'UA em italic resets to normal');
+      assert.equal(inherited.harness.getComputedBox(emItalic).fontStyle, 'italic');
+      assert.equal(inherited.harness.getComputedBox(emExplicit).fontStyle, 'oblique');
     } finally {
       inherited.harness.dispose();
     }

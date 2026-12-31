@@ -9,7 +9,7 @@ import {
   parseObjectPosition,
 } from '../../src/air-style/values.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
-import { doc, el, textNode } from './helpers.mjs';
+import { doc, el, removeChild, textNode } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
 const L = (value, unit) => ({ type: 'length', value, unit });
@@ -642,6 +642,15 @@ test('computed box tracks resolveDirty updates, pseudo-elements and removed node
     assert.equal(harness.getAnimationStyle(q, '::before').animations.name, 'fade');
     assert.equal(harness.getComputedBox(q, '::after'), null);
     assert.equal(harness.getComputedBox(q, '!!'), null);
+
+    const holder = el('div', { children: [d] });
+    const attached = harness.resolveTree(holder, { viewport: VP });
+    assert.equal(attached.stylesV2.has(d), true, 'child node is part of the resolved snapshot');
+    assert.ok(harness.getStyleRecordV2(d) instanceof Uint32Array);
+    removeChild(holder, d);
+    const removed = harness.resolveTree(holder, { viewport: VP });
+    assert.equal(removed.stylesV2.has(d), false, 'removed node leaves the resolved snapshot');
+    assert.equal(harness.getStyleRecordV2(d), null, 'removed node has no snapshot v2 row');
   } finally {
     harness.dispose();
   }

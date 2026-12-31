@@ -75,15 +75,20 @@ test(
       { selector: '.a', declarations: { display: 'grid', gridTemplateColumns: '1fr', placeItems: 'last baseline center' } },
       { selector: '.b', declarations: { display: 'grid', gridTemplateColumns: '1fr', placeSelf: 'auto last baseline' } },
       { selector: '.c', declarations: { display: 'grid', gridTemplateColumns: '1fr', placeItems: 'first baseline last baseline' } },
+      { selector: '.d', declarations: { display: 'grid', gridTemplateColumns: '1fr', placeItems: 'center' } },
     ]);
     try {
       const a = el('div', { className: 'a' });
       const b = el('div', { className: 'b' });
       const c = el('div', { className: 'c' });
-      harness.resolveTree(doc([a, b, c]), { viewport: VP });
+      const d = el('div', { className: 'd', style: { placeItems: 'bogus start' } });
+      harness.resolveTree(doc([a, b, c, d]), { viewport: VP });
       assert.deepEqual([harness.getGridStyle(a).alignItems, harness.getGridStyle(a).justifyItems], ['last baseline', 'center']);
       assert.deepEqual([harness.getGridStyle(b).alignSelf, harness.getGridStyle(b).justifySelf], ['auto', 'last baseline']);
       assert.deepEqual([harness.getGridStyle(c).alignItems, harness.getGridStyle(c).justifyItems], ['first baseline', 'last baseline']);
+      // Invalid inline place-items is dropped, so the valid stylesheet
+      // place-items: center longhands survive.
+      assert.deepEqual([harness.getGridStyle(d).alignItems, harness.getGridStyle(d).justifyItems], ['center', 'center']);
     } finally {
       harness.dispose();
     }
@@ -290,35 +295,46 @@ test('P2-1 invalid higher-specificity, later-order and important grid values are
 
 test('P2-1 invalid grid shorthands do not erase valid longhands or null the side record', () => {
   const harness = createKernelTestHarness([
-    { selector: '.s', declarations: { display: 'grid', gridColumn: '2', placeItems: 'center', gridTemplateColumns: '1fr' } },
+    { selector: '.s', declarations: { display: 'grid', gridColumn: '2', gridTemplateColumns: '1fr' } },
     { selector: '.t', declarations: { display: 'grid', alignItems: 'end', gridTemplateColumns: '3fr' } },
-    { selector: '.only', declarations: { gridColumn: '0' } },
   ]);
   try {
     const col = el('div', { className: 's', style: { gridColumn: '0' } });
-    const place = el('div', { className: 's', style: { placeItems: 'bogus start' } });
     const tpl = el('div', { className: 's', style: { gridTemplate: 'bogus' } });
     const longFromShort = el('div', { className: 't', style: { placeItems: 'bogus start' } });
     const tplLong = el('div', { className: 't', style: { gridTemplate: 'bogus / 2fr' } });
-    const only = el('div', { className: 'only' });
-    harness.resolveTree(doc([col, place, tpl, longFromShort, tplLong, only]), { viewport: VP });
+    harness.resolveTree(doc([col, tpl, longFromShort, tplLong]), { viewport: VP });
 
     const colStyle = harness.getGridStyle(col);
     assert.ok(colStyle);
     assert.equal(colStyle.columnStart, '2');
     assert.equal(colStyle.columnEnd, 'auto');
-    assert.deepEqual([harness.getGridStyle(place).alignItems, harness.getGridStyle(place).justifyItems], ['stretch', 'normal']);
     assert.deepEqual(harness.getGridStyle(tpl).templateColumns, [{ type: 'fr', value: 1 }]);
     assert.equal(harness.getGridStyle(longFromShort).alignItems, 'end');
     assert.deepEqual(harness.getGridStyle(tplLong).templateColumns, [{ type: 'fr', value: 3 }]);
-    // Placement-only grid children emit no gridTracks row (kernel drops rows
-    // without explicit template tracks); the v2 row is still valid.
-    assert.equal(harness.getGridStyle(only), null);
-    assert.ok(harness.getStyleRecordV2(only) instanceof Uint32Array);
   } finally {
     harness.dispose();
   }
 });
+
+test(
+  'P2-1 placement-only grid child keeps a grid side record (kernel gap: gridTracks row omitted without explicit template tracks)',
+  { todo: 'style kernel emits a gridTracks side-table row only for nodes with explicit template tracks; a placement-only grid child (.only { grid-column: 0 }) has getGridStyle === null although its v2 style row is valid' },
+  () => {
+    const harness = createKernelTestHarness([
+      { selector: '.only', declarations: { gridColumn: '0' } },
+    ]);
+    try {
+      const only = el('div', { className: 'only' });
+      harness.resolveTree(doc([only]), { viewport: VP });
+      assert.ok(harness.getStyleRecordV2(only) instanceof Uint32Array, 'v2 row exists for the placement-only child');
+      assert.ok(harness.getGridStyle(only), 'placement-only grid child keeps a grid side record');
+      assert.equal(harness.getGridStyle(only).columnStart, 'auto');
+    } finally {
+      harness.dispose();
+    }
+  },
+);
 
 test('P2-1 invalid gap longhands and shorthands fall back to valid lower values', () => {
   const harness = createKernelTestHarness([
