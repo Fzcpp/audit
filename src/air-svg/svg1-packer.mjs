@@ -40,7 +40,6 @@ import {
   clamp01,
   fmtDim,
   fmtNum,
-  formatRecordColor,
   isCurrentColorValue,
   isStyleRecord,
   parseOpacityValue,
@@ -50,7 +49,6 @@ import {
   tagLowerOf,
   textDataOf,
 } from './svg-query.mjs';
-import { STYLE_U32, readStyleF32 } from '../air-contracts/style-contract.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS, STYLE_V2_KIND, STYLE_V2_WORD,
 } from '../air-contracts/style-record-v2.mjs';
@@ -312,6 +310,9 @@ function mapToPlainObject(map) {
 
 function normalizeResolvedPlain(raw) {
   if (raw === null || raw === undefined) return null;
+  // M492 (S6-5d): v2 rows are the sole record source. A legacy 80-word v1
+  // record has no v2 row and is never slot-read; it falls through to the
+  // plain-object path and yields the documented non-v1 default (no props).
   if (isV2StyleRecord(raw)) {
     const words = v2WordsOf(raw);
     if (words) {
@@ -324,17 +325,7 @@ function normalizeResolvedPlain(raw) {
       return { record: true, recordOpacityCascade: false, direct: null, props: [['color', color], ['opacity', fmtNum(op)]], custom: [] };
     }
   }
-  if (isStyleRecord(raw)) {
-    const color = formatRecordColor(raw);
-    let op = 1;
-    try {
-      const v = readStyleF32(raw, STYLE_U32.OPACITY);
-      if (typeof v === 'number' && Number.isFinite(v)) op = clamp01(v);
-    } catch {
-      op = 1;
-    }
-    return { record: true, recordOpacityCascade: false, direct: null, props: [['color', color], ['opacity', fmtNum(op)]], custom: [] };
-  }
+  if (isStyleRecord(raw)) return null;
   const source = raw instanceof Map ? mapToPlainObject(raw) : raw;
   if (!source || typeof source !== 'object') return null;
   const props = [];
@@ -425,7 +416,6 @@ function resolveForNode(node, resolveStyle) {
       } catch {
         raw = null;
       }
-      const base = normalizeResolvedPlain(raw);
       let entry = null;
       try {
         const cache = resolveStyle._cache;
@@ -433,6 +423,26 @@ function resolveForNode(node, resolveStyle) {
       } catch {
         entry = null;
       }
+      // M492 (S6-5d): the resolver's StyleRecord v2 row is the sole record
+      // source. A v1 80-word record returned by resolveNode has no v2 row and
+      // is never slot-read: fall back to getStyleRecordV2 / the cache entry's
+      // styleRecordV2, else the documented non-v1 default (entry props only).
+      let v2Row = raw;
+      if (!isV2StyleRecord(v2Row)) {
+        v2Row = null;
+        if (typeof resolveStyle.getStyleRecordV2 === 'function') {
+          try {
+            const fetched = resolveStyle.getStyleRecordV2(node);
+            if (isV2StyleRecord(fetched)) v2Row = fetched;
+          } catch {
+            v2Row = null;
+          }
+        }
+        if (v2Row === null && entry && isV2StyleRecord(entry.styleRecordV2)) {
+          v2Row = entry.styleRecordV2;
+        }
+      }
+      const base = normalizeResolvedPlain(v2Row);
       if (entry && typeof entry === 'object') {
         const merged = mergeResolverProps(base, entry);
         if (merged.props.length === 0 && merged.custom.length === 0) return null;

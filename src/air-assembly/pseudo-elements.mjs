@@ -56,12 +56,6 @@
 import { normalizePseudoElementName, preparePseudoElements } from '../air-runtime/render-plan-pseudo.mjs';
 import { lookupPseudoBox } from '../air-layout/rust-layout.mjs';
 import {
-  DISPLAY,
-  STYLE_U32,
-  readStyleF32,
-  readStyleU32,
-} from '../air-contracts/style-contract.mjs';
-import {
   STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_RECORD_V2_SCHEMA_REV_V2,
   STYLE_RECORD_V2_SCHEMA_REV_V3,
@@ -248,10 +242,11 @@ const INHERITED_RAW_STYLE_PROPS = [
   ['visibility', 'visibility'],
 ];
 
-function isStyleRecordShape(value) {
+// M492 (S6-5d): any StyleRecord shape (legacy 80-word v1 record or 128-word
+// v2 row). Only v2 rows are readable; a v1 record is detected solely so it is
+// never spread as a plain style object and never slot-read.
+function isAnyStyleRecordShape(value) {
   if (!value || typeof value !== 'object') return false;
-  // M466: a 128-word StyleRecord v2 row is never a v1 80-word record.
-  if (isStyleRecordV2Shape(value)) return false;
   if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return true;
   if (value.f32 && value.u32 && typeof value.f32.length === 'number' && typeof value.u32.length === 'number') {
     return true;
@@ -260,9 +255,8 @@ function isStyleRecordShape(value) {
 }
 
 // StyleRecord v2: 128-word rows. The kernel facade returns them from
-// `resolvePseudo` / `resolveNode` / `getStyleRecordV2`; they are NOT v1 80-word
-// records (v1 slot reads land on unrelated words), so every v1 branch below
-// must be skipped for them.
+// `resolvePseudo` / `resolveNode` / `getStyleRecordV2`; they are the only
+// record shape read here (v1 slot reads were deleted in M492).
 function isStyleRecordV2Shape(value) {
   if (!value || typeof value !== 'object') return false;
   if (value instanceof Uint32Array) return value.length >= STYLE_RECORD_V2_STRIDE_WORDS;
@@ -339,54 +333,6 @@ function cloneStyleRecordV2WithInlineDisplay(value) {
   }
 }
 
-function cloneStyleRecordWithDisplay(record, display) {
-  try {
-    let buffer = null;
-    let byteOffset = 0;
-    let wordLength = 0;
-    if (record instanceof ArrayBuffer) {
-      buffer = record;
-      wordLength = Math.floor(record.byteLength / 4);
-    } else if (ArrayBuffer.isView(record)) {
-      buffer = record.buffer;
-      byteOffset = record.byteOffset;
-      wordLength = Math.floor(record.byteLength / 4);
-    } else if (record && record.f32 && record.u32) {
-      if (record.buffer instanceof ArrayBuffer && record.u32.buffer === record.buffer) {
-        buffer = record.buffer;
-        byteOffset = record.u32.byteOffset || 0;
-        wordLength = record.u32.length;
-      } else {
-        if (record.u32.length <= STYLE_U32.DISPLAY) return record;
-        const f32 = Array.prototype.slice.call(record.f32);
-        const u32 = Array.prototype.slice.call(record.u32);
-        u32[STYLE_U32.DISPLAY] = display;
-        const i32 = record.i32 ? Array.prototype.slice.call(record.i32) : undefined;
-        return i32 ? { ...record, f32, u32, i32 } : { ...record, f32, u32 };
-      }
-    } else {
-      return record;
-    }
-    if (wordLength <= STYLE_U32.DISPLAY) return record;
-    const copyBuffer = buffer.slice(byteOffset, byteOffset + wordLength * 4);
-    const u32 = new Uint32Array(copyBuffer);
-    u32[STYLE_U32.DISPLAY] = display;
-    if (record instanceof ArrayBuffer) return copyBuffer;
-    if (ArrayBuffer.isView(record)) {
-      try { return new record.constructor(copyBuffer); } catch (_viewCloneError) { return copyBuffer; }
-    }
-    return {
-      ...record,
-      buffer: copyBuffer,
-      f32: new Float32Array(copyBuffer),
-      u32,
-      i32: new Int32Array(copyBuffer),
-    };
-  } catch (_recordCloneError) {
-    return record;
-  }
-}
-
 // True / false when the resolver can prove whether the winning pseudo declarations set `display`;
 // null when the resolver shape is opaque (non-StyleResolver custom resolvers).
 function pseudoDeclaredDisplay(resolver, node, name) {
@@ -407,47 +353,66 @@ function pseudoDeclaredDisplay(resolver, node, name) {
   return null;
 }
 
-// M466: read the inheritable color / font-size / font-weight of a resolver
-// record. 128-word StyleRecord v2 rows carry color (paint words 93..96) and
-// font-weight (word 106) as f32 payloads and font-size in the scalar slot
-// (kind 75 / value 76); 80-word v1 rows keep the legacy slots. Returns null
-// for any other shape.
-function recordInheritedStyleFields(record) {
-  if (!record || typeof record !== 'object') return null;
-  if (isStyleRecordV2Shape(record)) {
-    const words = styleRecordV2WordsOf(record);
-    if (!words) return null;
-    const fields = {};
-    const r = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_R);
-    const g = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_G);
-    const b = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_B);
-    const a = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_A);
-    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
-      fields.color = [r, g, b, a];
+// M492 (S6-5d): the resolver's StyleRecord v2 row for a node (or its pseudo
+// element). `getStyleRecordV2` is authoritative when present; the resolver
+// cache entry's `styleRecordV2` is the same row. Returns null when the
+// resolver exposes no v2 row (documented non-v1 default: no record reads).
+function resolverStyleRecordV2(resolver, node, pseudoElement) {
+  if (!resolver || typeof resolver !== 'object') return null;
+  if (typeof resolver.getStyleRecordV2 === 'function') {
+    try {
+      const row = resolver.getStyleRecordV2(node, pseudoElement === undefined ? null : pseudoElement);
+      if (isStyleRecordV2Shape(row)) return row;
+    } catch (_v2RowError) {
+      // fall through to the resolver cache entry
     }
-    if ((words[STYLE_V2_WORD.FONT_SIZE_KIND] >>> 0) === STYLE_V2_KIND.scalar.value) {
-      const fontSize = readV2F32Word(words, STYLE_V2_WORD.FONT_SIZE_VALUE);
-      if (Number.isFinite(fontSize) && fontSize > 0) fields.fontSize = fontSize;
-    }
-    const fontWeight = readV2F32Word(words, STYLE_V2_PAINT_WORD.FONT_WEIGHT);
-    if (Number.isFinite(fontWeight) && fontWeight > 0) fields.fontWeight = fontWeight;
-    return fields;
   }
-  if (!isStyleRecordShape(record)) return null;
   try {
-    return {
-      color: [
-        readStyleF32(record, STYLE_U32.COLOR_R),
-        readStyleF32(record, STYLE_U32.COLOR_G),
-        readStyleF32(record, STYLE_U32.COLOR_B),
-        readStyleF32(record, STYLE_U32.COLOR_A),
-      ],
-      fontSize: readStyleF32(record, STYLE_U32.FONT_SIZE),
-      fontWeight: readStyleF32(record, STYLE_U32.FONT_WEIGHT),
-    };
-  } catch (_recordReadError) {
-    return null;
+    let entry = null;
+    if (typeof resolver._lookupSideEntry === 'function') {
+      entry = resolver._lookupSideEntry(node, pseudoElement);
+    }
+    if (!entry && resolver._cache instanceof Map) {
+      const cached = resolver._cache.get(node);
+      if (cached && (pseudoElement === undefined || pseudoElement === null
+        || cached.pseudoElement === pseudoElement)) {
+        entry = cached;
+      }
+    }
+    if (entry && isStyleRecordV2Shape(entry.styleRecordV2)) return entry.styleRecordV2;
+  } catch (_v2EntryError) {
+    // Opaque resolver internals fall through to unknown.
   }
+  return null;
+}
+
+// M492 (S6-5d): read the inheritable color / font-size / font-weight from a
+// StyleRecord v2 row (paint words 93..96, word 106, scalar slot 75/76). A
+// legacy 80-word v1 record has no readable slots: the resolver's v2 row is
+// used when one exists, else null (documented non-v1 default; the resolver
+// entry fields below still supply inherited values).
+function recordInheritedStyleFields(record, resolver, node) {
+  if (!record || typeof record !== 'object') return null;
+  const v2Record = isStyleRecordV2Shape(record)
+    ? record
+    : resolverStyleRecordV2(resolver, node);
+  const words = v2Record ? styleRecordV2WordsOf(v2Record) : null;
+  if (!words) return null;
+  const fields = {};
+  const r = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_R);
+  const g = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_G);
+  const b = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_B);
+  const a = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_A);
+  if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)) {
+    fields.color = [r, g, b, a];
+  }
+  if ((words[STYLE_V2_WORD.FONT_SIZE_KIND] >>> 0) === STYLE_V2_KIND.scalar.value) {
+    const fontSize = readV2F32Word(words, STYLE_V2_WORD.FONT_SIZE_VALUE);
+    if (Number.isFinite(fontSize) && fontSize > 0) fields.fontSize = fontSize;
+  }
+  const fontWeight = readV2F32Word(words, STYLE_V2_PAINT_WORD.FONT_WEIGHT);
+  if (Number.isFinite(fontWeight) && fontWeight > 0) fields.fontWeight = fontWeight;
+  return fields;
 }
 
 // Build the inheritable plain-style fields of the originating element so pseudo styles returned as
@@ -469,7 +434,7 @@ function originInheritedStyle(resolver, node, options) {
   }
   if (record && typeof record === 'object') {
     try {
-      const fields = recordInheritedStyleFields(record);
+      const fields = recordInheritedStyleFields(record, resolver, node);
       if (fields) {
         if (fields.color !== undefined) base.color = fields.color;
         if (fields.fontSize !== undefined) base.fontSize = fields.fontSize;
@@ -521,20 +486,21 @@ function inheritPlainPseudoStyle(style, resolver, node, options) {
 // carry inheritance; when the pseudo rule omits `display`, patch a private copy to INLINE so the
 // shared cached origin/pseudo record is never mutated. Plain hook styles merge inherited fields and
 // fill the inline default directly.
+//
+// M492 (S6-5d): only StyleRecord v2 rows are read. A legacy 80-word v1 record
+// is resolved to the resolver's v2 row when one exists; when no v2 row is
+// available the pseudo has no readable style and this returns null (documented
+// non-v1 default: the descriptor is dropped, no v1 slot reads).
 function normalizePseudoStyleValue(value, resolver, node, name, options) {
   if (!value || typeof value !== 'object') return value;
   if (isStyleRecordV2Shape(value)) {
     if (pseudoDeclaredDisplay(resolver, node, name) !== false) return value;
     return cloneStyleRecordV2WithInlineDisplay(value);
   }
-  if (isStyleRecordShape(value)) {
-    if (pseudoDeclaredDisplay(resolver, node, name) !== false) return value;
-    try {
-      if (readStyleU32(value, STYLE_U32.DISPLAY) === DISPLAY.INLINE) return value;
-      return cloneStyleRecordWithDisplay(value, DISPLAY.INLINE);
-    } catch (_displayReadError) {
-      return value;
-    }
+  if (isAnyStyleRecordShape(value)) {
+    const v2Row = resolverStyleRecordV2(resolver, node, name);
+    if (!v2Row) return null;
+    return normalizePseudoStyleValue(v2Row, resolver, node, name, options);
   }
   for (const key of ['style', 'styleRecord', 'record']) {
     let inner;
@@ -545,10 +511,12 @@ function normalizePseudoStyleValue(value, resolver, node, name, options) {
       normalized = pseudoDeclaredDisplay(resolver, node, name) === false
         ? cloneStyleRecordV2WithInlineDisplay(inner)
         : inner;
-    } else if (isStyleRecordShape(inner)) {
+    } else if (isAnyStyleRecordShape(inner)) {
+      const v2Row = resolverStyleRecordV2(resolver, node, name);
+      if (!v2Row) return null;
       normalized = pseudoDeclaredDisplay(resolver, node, name) === false
-        ? cloneStyleRecordWithDisplay(inner, DISPLAY.INLINE)
-        : inner;
+        ? cloneStyleRecordV2WithInlineDisplay(v2Row)
+        : v2Row;
     } else {
       normalized = inheritPlainPseudoStyle(inner, resolver, node, options);
     }

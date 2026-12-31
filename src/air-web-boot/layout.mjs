@@ -54,12 +54,7 @@
  */
 
 import { createResolverLayoutHooks } from '../air-assembly/layout-options.mjs';
-import {
-  DISPLAY,
-  POSITION,
-  STYLE_U32,
-  readStyleU32,
-} from '../air-contracts/style-contract.mjs';
+import { DISPLAY } from '../air-contracts/style-contract.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS,
   STYLE_V2_REV1_WORD,
@@ -165,8 +160,9 @@ function isStyleRecordLikeForPosition(raw) {
 
 // StyleRecord v2 (128-word) rows: position lives at v2 word 2 as a 1-based
 // enum code (0 unset, static=1..sticky=5) and display at word 1 (rev1+ word
-// 120 displayOverride). Reading the v1 slots (position word 1, display word
-// 0 = schemaRev) off a 128-word row misclassifies every node.
+// 120 displayOverride). M492 (S6-5d): v1 slot reads were deleted; a legacy
+// 80-word record has no v2 row, so position reads yield null (callers keep
+// the default static shift) and the display check yields false (not hidden).
 function styleRecordWordLength(raw) {
   try {
     if (raw instanceof ArrayBuffer) return Math.floor(raw.byteLength / 4);
@@ -229,11 +225,9 @@ function recordPositionKeyword(record) {
       const words = v2WordsOf(record);
       if (words) return v2PositionKeyword(words);
     }
-    try {
-      return positionKeywordOfValue(readStyleU32(record, STYLE_U32.POSITION));
-    } catch {
-      return null;
-    }
+    // Legacy 80-word record without a v2 row: no position slot is read
+    // (documented non-v1 default -> null, callers apply the static shift).
+    return null;
   }
   if (record.position !== undefined) return positionKeywordOfValue(record.position);
   if (record.POSITION !== undefined) return positionKeywordOfValue(record.POSITION);
@@ -485,9 +479,9 @@ function nodeSelfDisplayNone(node) {
         if (isV2StyleRecord(candidate)) {
           const words = v2WordsOf(candidate);
           if (words && v2DisplayIsNone(words)) return true;
-        } else if (readStyleU32(candidate, STYLE_U32.DISPLAY) === DISPLAY.NONE) {
-          return true;
         }
+        // Legacy 80-word record without a v2 row: no display slot is read
+        // (documented non-v1 default -> not display:none).
       } catch {
         // Ignore malformed records.
       }
