@@ -10,11 +10,16 @@
  * serializeSvgNode on the configured dist-v5 core) works unchanged.
  */
 
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { STYLE_RECORD_V2_STRIDE_WORDS } from '../../src/air-contracts/style-record-v2.mjs';
 import { STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
@@ -92,6 +97,16 @@ const wasmModule = new WebAssembly.Module(coreBytes);
 const wasmInstance = new WebAssembly.Instance(wasmModule, {});
 const realExports = wasmInstance.exports;
 const memory = realExports.memory;
+
+// The VNode style proxy is kernel-only, so HTML inline-style parsing needs an
+// inline core provider bound for the test scope (restored afterwards).
+const initialInlineProvider = getInlineCoreAdapterProvider();
+before(() => {
+  setInlineCoreAdapterProvider(createInlineCoreAdapter({ exports: realExports, memory }));
+});
+after(() => {
+  setInlineCoreAdapterProvider(initialInlineProvider);
+});
 
 function snapshotState() {
   return { configured: sc.getConfiguredSvgCore(), kernel: sq.getSvgQueryKernel() };

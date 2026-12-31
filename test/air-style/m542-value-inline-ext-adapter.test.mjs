@@ -25,7 +25,7 @@
  *      `dist-inline-parse` binding.
  */
 
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -50,6 +50,8 @@ import {
   INLINE_CORE_ADAPTER_ERROR,
   InlineCoreAdapterError,
   createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { serializeStyleEntries } from '../../src/air-vnode/style.mjs';
 
@@ -67,6 +69,17 @@ const extModule = new WebAssembly.Module(new Uint8Array(readFileSync(EXT_WASM_PA
 const extExports = new WebAssembly.Instance(extModule, {}).exports;
 const extMemory = extExports.memory;
 const extAdapter = createValueCoreAdapter({ exports: extExports, memory: extMemory });
+
+// The style.mjs JS oracle is kernel-only now; bind it to its own ext-wasm
+// instance so oracle calls never reset the state of the adapter under test.
+const oracleInlineExports = new WebAssembly.Instance(extModule, {}).exports;
+const initialInlineProvider = getInlineCoreAdapterProvider();
+before(() => {
+  setInlineCoreAdapterProvider({ exports: oracleInlineExports, memory: oracleInlineExports.memory });
+});
+after(() => {
+  setInlineCoreAdapterProvider(initialInlineProvider);
+});
 
 const plainValueExports = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(PLAIN_VALUE_WASM_PATH))),

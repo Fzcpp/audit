@@ -7,7 +7,7 @@
  * binding path.
  */
 
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -31,9 +31,38 @@ import { doc, el, textNode } from './helpers.mjs';
 import { CORPUS_RULES, buildCorpus, VIEWPORT as CORPUS_VIEWPORT } from '../air-style-kernel/corpus.mjs';
 import { applyGapWords } from '../air-style-kernel/gap-oracle.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 const WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url));
 const CORE_WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+
+// The VNode style proxy and layout-options text getters are kernel-only, so
+// bind inline + value core providers from the dist-v5 unified core for this
+// suite (restoring any prior providers afterwards).
+const unifiedCoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_PATH))),
+  {},
+);
+const unifiedCoreBinding = { exports: unifiedCoreInstance.exports, memory: unifiedCoreInstance.exports.memory };
+const initialInlineProvider = getInlineCoreAdapterProvider();
+const initialValueProvider = getValueCoreAdapterProvider();
+before(() => {
+  setInlineCoreAdapterProvider(createInlineCoreAdapter(unifiedCoreBinding));
+  setValueCoreAdapterProvider(createValueCoreAdapter(unifiedCoreBinding));
+});
+after(() => {
+  setInlineCoreAdapterProvider(initialInlineProvider);
+  setValueCoreAdapterProvider(initialValueProvider);
+});
 
 let cachedWasmBytes = null;
 function wasmBytes() {
@@ -928,7 +957,7 @@ test('M250 kernel binding paths: standalone adapter + async loader + unified cor
   // Unified-core capability validation (STYLE bit missing) fails closed through
   // the shared style-core-adapter before any session exists.
   const noStyleCapExports = { ...styleInstance.exports };
-  noStyleCapExports.air_core_abi_version = () => 1;
+  noStyleCapExports.air_core_abi_version = () => 5;
   noStyleCapExports.air_core_capabilities = () => 2; // LAYOUT only, no STYLE bit
   assert.throws(
     () => createStyleKernelResolver({

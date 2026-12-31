@@ -23,12 +23,16 @@
  * plus hand-written differential corpus.
  */
 
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { createStyleDeclaration } from '../../src/air-vnode/style.mjs';
+import {
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 import {
   isValidLonghandValue,
   isDynamicDeclarationValue,
@@ -80,6 +84,17 @@ function loadModule(path) {
 
 const inlineProfile = loadModule(WASM_PATH);
 const ex = new WebAssembly.Instance(inlineProfile.module, {}).exports;
+
+// The style.mjs JS oracle is kernel-only now, so bind it to its own wasm
+// instance: sharing `ex` would let oracle calls reset the state under test.
+const oracleEx = new WebAssembly.Instance(inlineProfile.module, {}).exports;
+const initialInlineProvider = getInlineCoreAdapterProvider();
+before(() => {
+  setInlineCoreAdapterProvider({ exports: oracleEx, memory: oracleEx.memory });
+});
+after(() => {
+  setInlineCoreAdapterProvider(initialInlineProvider);
+});
 
 function stageText(text) {
   const bytes = encoder.encode(text);

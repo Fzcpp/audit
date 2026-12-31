@@ -27,6 +27,7 @@ import {
   STYLE_V2_REV2_RADIUS_CORNER,
   STYLE_V2_REV2_TEXT_DECORATION,
   STYLE_V2_REV2_WORD,
+  STYLE_V2_REV3_FLAG,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { doc, el } from './helpers.mjs';
@@ -536,7 +537,7 @@ test('M250 lifecycle/options negatives: disposed resolver, bad resolve roots, un
   );
 });
 
-test('M309/M369 extras-only props resolve as rev2 rows; background-clip:text stays NODE_UNSUPPORTED', () => {
+test('M309/M369/M441 extras-only props and background-clip:text resolve as negotiated rev3 rows', () => {
   const rules = [
     {
       selector: '.ok',
@@ -574,42 +575,40 @@ test('M309/M369 extras-only props resolve as rev2 rows; background-clip:text sta
   const root = doc([ok, ...extraNodes, bgclip, sel]);
   const viewport = { width: 1000, height: 800 };
 
-  expectError(
-    () => facade.resolveTree(root, { viewport }),
-    STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED,
-    'background-clip:text row error throws NODE_UNSUPPORTED by default',
-  );
-  const soft = facade.resolveTree(root, { viewport, allowNodeErrors: true });
+  // Extras-only declarations and background-clip:text all resolve cleanly
+  // under the negotiated rev3 kernel schema (no row errors).
+  assert.equal(facade.report().schemaRev, 3, 'standalone kernel negotiates rev3');
+  const soft = facade.resolveTree(root, { viewport });
+  assert.equal(soft.nodeErrors.length, 0, 'extras-only and background-clip:text rows resolve without errors');
   assert.equal(soft.stylesV2.get(ok) instanceof Uint32Array, true, 'supported sibling resolves');
   assert.equal(facade.getStyleRecordV2Error(ok), null);
   for (let index = 0; index < extras.length; index += 1) {
     const [className, expectedFlags] = extras[index];
     const node = extraNodes[index];
     const row = soft.stylesV2.get(node);
-    assert.ok(row instanceof Uint32Array, `${className} resolves to a rev2 row`);
+    assert.ok(row instanceof Uint32Array, `${className} resolves to a rev3 row`);
     assert.equal(facade.getStyleRecordV2Error(node), null, `${className} has no row error`);
-    assert.equal(row[0], 2, `${className} row is schemaRev 2`);
+    assert.equal(row[0], 3, `${className} row is schemaRev 3`);
     assert.equal(row[STYLE_V2_REV2_WORD.EXTRAS_FLAGS], expectedFlags, `${className} extras flags`);
     assert.equal(row[STYLE_V2_REV2_WORD.EXTRAS_REF], 0, `${className} extras ref`);
   }
-  // background-clip:text stays outside the rev2 payload and fails closed in
-  // every schema rev (cascade.rs extras_only_unsupported).
-  assert.equal(soft.stylesV2.get(bgclip), null, 'bgclip maps to null row');
-  const error = facade.getStyleRecordV2Error(bgclip);
-  assert.ok(error, 'bgclip exposes typed row error');
-  assert.equal(error.code, 2);
-  assert.equal(error.name, 'UNSUPPORTED');
-  assert.equal(error.errorCode, STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED);
-  assert.equal(error.kind, 'element');
-  assert.equal(facade.getStyleRecordV2(bgclip), null);
-  assert.equal(facade.resolveNode(bgclip, { viewport, allowNodeErrors: true }), null);
-  assert.equal(soft.nodeErrors.length, 1, 'only the background-clip:text row errors');
-  assert.equal(soft.nodeErrors[0].node, bgclip);
+  // background-clip:text carries word 126 bit 20 under rev3.
+  const bgclipRow = soft.stylesV2.get(bgclip);
+  assert.ok(bgclipRow instanceof Uint32Array, 'bgclip resolves to a rev3 row');
+  assert.equal(facade.getStyleRecordV2Error(bgclip), null, 'bgclip has no row error');
+  assert.equal(bgclipRow[0], 3, 'bgclip row is schemaRev 3');
+  assert.notEqual(
+    bgclipRow[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] & STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT,
+    0,
+    'bgclip sets EXTRAS_BACKGROUND_CLIP_TEXT bit 20',
+  );
+  assert.equal(facade.getStyleRecordV2(bgclip), bgclipRow);
+  assert.equal(facade.resolveNode(bgclip, { viewport }), bgclipRow);
 
-  // ::selection resolves through the rev2 selectionStyle bit.
+  // ::selection resolves through the rev2 selectionStyle bit under rev3.
   const pseudoRow = facade.getStyleRecordV2(sel, '::selection');
-  assert.ok(pseudoRow instanceof Uint32Array, '::selection resolves to a rev2 row');
-  assert.equal(pseudoRow[0], 2);
+  assert.ok(pseudoRow instanceof Uint32Array, '::selection resolves to a rev3 row');
+  assert.equal(pseudoRow[0], 3);
   assert.equal(pseudoRow[STYLE_V2_REV2_WORD.EXTRAS_FLAGS], STYLE_V2_REV2_FLAG.SELECTION_STYLE_BIT);
   assert.equal(facade.getStyleRecordV2Error(sel, '::selection'), null);
 
