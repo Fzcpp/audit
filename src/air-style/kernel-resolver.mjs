@@ -474,9 +474,24 @@ const GRID_LINE_KIND = Object.freeze({ 0: 'auto', 1: 'integer', 2: 'span', 3: 'n
 const GRID_AUTO_FLOW_COLUMN = SIDE_V2_GRID_AUTO_FLOW.column;
 const GRID_AUTO_FLOW_DENSE = SIDE_V2_GRID_AUTO_FLOW.dense;
 
+function linearCalcExpression(value, pxTerm) {
+  const pct = formatNumber(value);
+  const px = pxTerm === undefined ? 0 : pxTerm;
+  const inner = px === 0
+    ? `${pct}%`
+    : (px > 0 ? `${pct}% + ${formatNumber(px)}px` : `${pct}% - ${formatNumber(-px)}px`);
+  return `calc(${inner})`;
+}
+
 function sideLengthCss(length) {
   if (!length || typeof length !== 'object') return null;
   const unit = length.unit >>> 0;
+  if (unit === SIDE_V2_UNIT.linear) {
+    const value = Number(length.value);
+    const pxTerm = length.pxTerm === undefined ? 0 : Number(length.pxTerm);
+    if (!Number.isFinite(value) || !Number.isFinite(pxTerm)) return null;
+    return linearCalcExpression(value, pxTerm);
+  }
   const name = SIDE_LENGTH_UNIT_NAME[unit];
   if (name === undefined) return null;
   return `${formatNumber(length.value)}${name}`;
@@ -498,6 +513,14 @@ function axisPositionToCss(axis) {
 function clipLengthToken(length) {
   if (!length || typeof length !== 'object') return null;
   const unit = length.unit >>> 0;
+  if (unit === SIDE_V2_UNIT.linear) {
+    const pct = Number(length.value);
+    const pxTerm = length.pxTerm === undefined ? 0 : Number(length.pxTerm);
+    if (!Number.isFinite(pct) || !Number.isFinite(pxTerm)) return null;
+    if (pxTerm === 0) return { type: 'length', value: pct === 0 ? 0 : pct, unit: '%' };
+    if (pct === 0) return { type: 'length', value: pxTerm === 0 ? 0 : pxTerm, unit: 'px' };
+    return { type: 'length', value: 0, unit: 'calc', expression: linearCalcExpression(pct, pxTerm) };
+  }
   const name = SIDE_LENGTH_UNIT_NAME[unit];
   if (name === undefined) return null;
   const value = length.value;
@@ -897,8 +920,9 @@ function reconstructClipPath(clipRow) {
   const kind = clipRow.kind >>> 0;
   const type = CLIP_TYPE_BY_KIND[kind];
   if (type === undefined) return null;
-  const out = { type, fillRule: CLIP_FILL_RULE_BY_CODE[clipRow.fillRule >>> 0] || 'nonzero' };
+  const out = { type };
   if (kind === SIDE_V2_CLIP_KIND.polygon) {
+    out.fillRule = CLIP_FILL_RULE_BY_CODE[clipRow.fillRule >>> 0] || 'nonzero';
     out.points = (clipRow.points || []).map((point) => ({
       x: clipLengthToken(point.x),
       y: clipLengthToken(point.y),
