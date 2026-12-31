@@ -22,6 +22,11 @@ import {
   resolveLayerTileRects,
 } from '../../src/air-assembly/background-geometry.mjs';
 import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+import {
   createFakePlatform,
   createMockGL2,
   readFontShaperWasm,
@@ -37,6 +42,19 @@ const UNIFIED_CORE_V5 = {
   memory: CORE_V5_INSTANCE.exports.memory,
   capabilities: CORE_V5_INSTANCE.exports.air_core_capabilities() >>> 0,
 };
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
+const PRIOR_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+
+test.before(() => {
+  setValueCoreAdapterProvider(VALUE_CORE_ADAPTER);
+});
+
+test.after(() => {
+  setValueCoreAdapterProvider(PRIOR_VALUE_CORE_PROVIDER ?? null);
+});
 
 function inlineStyleTextsFromHtml(html) {
   const out = [];

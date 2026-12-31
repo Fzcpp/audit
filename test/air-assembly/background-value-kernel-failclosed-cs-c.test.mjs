@@ -11,7 +11,9 @@
 //     null / an empty Map.
 //  2. Non-kernel hostile input keeps the documented fail-safe contract: no
 //     conic -> null / empty Map; throwing getters / iterators degrade; an
-//     invalid CSS declaration still returns an empty Map.
+//     invalid CSS declaration still returns an empty Map. An unbound
+//     provider (M162 VC3, no JS fallback) fails closed with a typed
+//     `ValueCoreAdapterError` (`adapter-unbound`).
 //  3. `applyBackgroundGeometryToPlan` / `applyKernelBackgroundGeometryToPlan`
 //     propagate typed errors raised while resolving geometry instead of
 //     swallowing them into `{ changed: false }` / `invalid: true`.
@@ -247,11 +249,24 @@ test('CSC P0-3 non-kernel hostile input still degrades without throwing', () => 
     assert.equal(conicProceduralParams({ type: 'conic', angle: 0, stops: hostileStops }), null);
   });
 
-  // Non-kernel failures in the geometry helpers keep their fallbacks.
+  // M162 VC3: the background geometry parsers have no JS fallback; an unbound
+  // provider fails closed with a typed ValueCoreAdapterError (adapter-unbound)
+  // instead of silently resolving conic params through a JS parser.
   withProvider(null, () => {
-    assert.equal(conicProceduralParams(CONIC_GRADIENT) !== null, true, 'unbound JS path still resolves conic params');
-    assert.equal(conicParamsForLayers(CONIC_LAYERS).size, 1);
-    assert.equal(conicParamsFromBackgroundImage(CONIC_TEXT).size, 1);
+    for (const [label, call] of [
+      ['conicProceduralParams', () => conicProceduralParams(CONIC_GRADIENT)],
+      ['conicParamsForLayers', () => conicParamsForLayers(CONIC_LAYERS)],
+      ['conicParamsFromBackgroundImage', () => conicParamsFromBackgroundImage(CONIC_TEXT)],
+    ]) {
+      assert.throws(
+        call,
+        (err) => {
+          assert.ok(err instanceof ValueCoreAdapterError, `${label}: expected ValueCoreAdapterError, got ${err && err.name}`);
+          assert.equal(err.details && err.details.reason, 'adapter-unbound', `${label}: unbound adapter fails closed`);
+          return true;
+        },
+      );
+    }
   });
 });
 
@@ -319,14 +334,14 @@ test('CSC P0-3 applyBackgroundGeometryToPlan propagates ValueCoreAdapterError fr
 
   // A typed error surfacing inside the plan-apply try (the catch previously
   // returned { changed: false } and dropped the background) must rethrow.
-  const info = new Map([['6|', {
+  const info = withProvider(realAdapter(), () => new Map([['6|', {
     geometry: resolveBackgroundGeometry(
       new Map([['background-size', '20px 10px'], ['background-position', '5px 6px'], ['background-repeat', 'no-repeat']]),
       { layerCount: 1, viewport: VIEWPORT },
     ),
     conic: null,
     viewport: VIEWPORT,
-  }]]);
+  }]]));
   const typed = new ValueCoreAdapterError('typed plan fault', VALUE_CORE_ADAPTER_ERROR.KERNEL_FAILURE, { reason: 'test' });
   const hostilePlan = conicPlan();
   Object.defineProperty(hostilePlan, 'backgroundLayers', { enumerable: true, get() { throw typed; } });

@@ -6,6 +6,7 @@
 // exact number or rect derived from CSS Backgrounds 3 §§2.6-2.9.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   parseBackgroundPositionEntry,
@@ -16,6 +17,29 @@ import {
   resolveLayerImageGeometry,
   resolveLayerTileRects,
 } from '../../src/air-assembly/background-geometry.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const CORE_V5_INSTANCE = new WebAssembly.Instance(
+  new WebAssembly.Module(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  {},
+);
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
+const PRIOR_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+
+test.before(() => {
+  setValueCoreAdapterProvider(VALUE_CORE_ADAPTER);
+});
+
+test.after(() => {
+  setValueCoreAdapterProvider(PRIOR_VALUE_CORE_PROVIDER ?? null);
+});
 
 const VIEWPORT = { width: 800, height: 600 };
 const AREA = { w: 400, h: 200 };
