@@ -1,5 +1,11 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createMockGL, GL_CONSTANTS as GL } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import { createBackdropBlurPass } from '../../src/air-composite/backdrop-blur-pass.mjs';
@@ -10,6 +16,21 @@ import {
   buildSeparableKernelUpload,
 } from '../../src/air-composite/blur.mjs';
 import { buildFilterState } from '../../src/air-composite/filters.mjs';
+
+const valueCoreExports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+).exports;
+const valueCoreAdapter = createValueCoreAdapter({ exports: valueCoreExports, memory: valueCoreExports.memory });
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+
+before(() => {
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
+
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 // M87 (composite-hotpath round 3, after M36/M55): the remaining steady-state
 // allocations on the gaussian blur hot path were (1) a fresh kernel copy plus

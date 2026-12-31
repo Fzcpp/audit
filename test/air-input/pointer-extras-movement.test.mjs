@@ -18,10 +18,29 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 
 import {
   collect, ev, makeHarness, rect,
 } from './helpers.mjs';
+
+const inlineCoreExports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+).exports;
+const inlineCoreAdapter = createInlineCoreAdapter({ exports: inlineCoreExports, memory: inlineCoreExports.memory });
+const priorInlineCoreProvider = getInlineCoreAdapterProvider();
+
+setInlineCoreAdapterProvider(() => inlineCoreAdapter);
+
+test.after(() => {
+  setInlineCoreAdapterProvider(priorInlineCoreProvider);
+});
 
 function scene(bridgeOptions = {}) {
   const h = makeHarness({ bridge: bridgeOptions });

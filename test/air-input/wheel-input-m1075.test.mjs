@@ -1,10 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { createAirInputBridge as createAirInputBridgeCore, BRIDGE_INPUT_TYPES } from '../../src/air-input/index.mjs';
 import { makeHarness, addEl, rect } from './helpers.mjs';
 import { getHitCore } from './helpers.mjs';
 const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });
+
+const inlineCoreExports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+).exports;
+const inlineCoreAdapter = createInlineCoreAdapter({ exports: inlineCoreExports, memory: inlineCoreExports.memory });
+const priorInlineCoreProvider = getInlineCoreAdapterProvider();
+
+setInlineCoreAdapterProvider(() => inlineCoreAdapter);
+
+test.after(() => {
+  setInlineCoreAdapterProvider(priorInlineCoreProvider);
+});
 
 function wheelInput(x, y, extra = {}) {
   return { type: 'wheel', x, y, deltaX: 0, deltaY: 0, deltaMode: 0, timeStamp: 1000, ...extra };

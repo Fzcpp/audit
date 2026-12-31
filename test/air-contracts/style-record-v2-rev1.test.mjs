@@ -208,7 +208,7 @@ test('M136 rev1 constants: schema rev 1, words 120..125 and reserved words match
   assert.equal(STYLE_RECORD_V2_SCHEMA_REV, 0, 'rev0 constant must stay unchanged');
   assert.equal(STYLE_RECORD_V2_SCHEMA_REV_V1, 1);
   assert.equal(STYLE_RECORD_V2_SCHEMA_REV_V2, 2);
-  assert.deepEqual([...STYLE_RECORD_V2_SUPPORTED_SCHEMA_REVS], [0, 1, 2]);
+  assert.deepEqual([...STYLE_RECORD_V2_SUPPORTED_SCHEMA_REVS], [0, 1, 2, 3]);
   assert.equal(Object.isFrozen(STYLE_RECORD_V2_SUPPORTED_SCHEMA_REVS), true);
   assert.equal(STYLE_RECORD_V2_STRIDE_WORDS, 128);
   assert.equal(STYLE_RECORD_V2_LAYOUT_WORDS, 86);
@@ -649,7 +649,7 @@ test('M136 rev1 decoder: reserved words 126..127 must be zero and unsupported re
       );
     }
   }
-  for (const rev of [3, 4, 127, 0x80000000, 0xffffffff]) {
+  for (const rev of [4, 127, 0x80000000, 0xffffffff]) {
     const record = new Uint32Array(STYLE_RECORD_V2_STRIDE_WORDS);
     record[STYLE_V2_WORD.SCHEMA_REV] = rev;
     expectDecodeError(
@@ -731,7 +731,7 @@ test('M136 rev1 migration: rev0 words 0..119 stay byte-identical, rev1 overlay i
 
 test('M369 rev2 contract: schema rev 2 extras words 126/127, flag layout and enums match the style kernel contract', () => {
   assert.equal(STYLE_RECORD_V2_SCHEMA_REV_V2, 2);
-  assert.deepEqual([...STYLE_RECORD_V2_SUPPORTED_SCHEMA_REVS], [0, 1, 2]);
+  assert.deepEqual([...STYLE_RECORD_V2_SUPPORTED_SCHEMA_REVS], [0, 1, 2, 3]);
   assert.deepEqual({ ...STYLE_V2_REV2_WORD }, { EXTRAS_FLAGS: 126, EXTRAS_REF: 127 });
   assert.deepEqual({ ...STYLE_V2_REV2_FLAG }, {
     MIX_BLEND_SHIFT: 0,

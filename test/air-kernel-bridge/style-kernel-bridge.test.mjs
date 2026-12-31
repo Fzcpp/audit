@@ -37,6 +37,7 @@ import {
   STYLE_KERNEL_WASM_RELATIVE_PATH,
   TREE_FLAG_SCHEMA_REV1,
   TREE_FLAG_SCHEMA_REV2,
+  TREE_FLAG_SCHEMA_REV3,
   TREE_FLAG_SAFE_AREA_INSETS,
   TREE_FLAG_UA_DEFAULTS,
   apr1StatusToJsErrorName,
@@ -714,7 +715,20 @@ test('M67 encodeTree is byte-identical to the M15 harness and indices map to pre
     Array.from(encodeTree(CORPUS_TREE, { viewport: VIEWPORT, schemaRev: 2 })),
     Array.from(referenceEncodeTree(CORPUS_TREE, { viewport: VIEWPORT, schemaRev: 2 })),
   );
-  for (const badSchemaRev of [-1, 3, '1', null]) {
+  const rev3Options = { viewport: { width: 640, height: 480 }, defaultFontSize: 14, schemaRev: 3 };
+  const rev3Bytes = encodeTree(customRoot, rev3Options);
+  assert.deepEqual(Array.from(rev3Bytes), Array.from(referenceEncodeTree(customRoot, rev3Options)));
+  const rev3View = new DataView(rev3Bytes.buffer, rev3Bytes.byteOffset, rev3Bytes.byteLength);
+  assert.equal(
+    rev3View.getUint32(36, true),
+    TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2 | TREE_FLAG_SCHEMA_REV3,
+    'schemaRev 3 forwards TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2 | TREE_FLAG_SCHEMA_REV3',
+  );
+  assert.deepEqual(
+    Array.from(encodeTree(CORPUS_TREE, { viewport: VIEWPORT, schemaRev: 3 })),
+    Array.from(referenceEncodeTree(CORPUS_TREE, { viewport: VIEWPORT, schemaRev: 3 })),
+  );
+  for (const badSchemaRev of [-1, 4, '1', null]) {
     assert.throws(
       () => encodeTree(customRoot, { schemaRev: badSchemaRev }),
       hasCode(STYLE_KERNEL_ERROR.INVALID_TREE),
