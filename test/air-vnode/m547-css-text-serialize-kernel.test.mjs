@@ -23,6 +23,7 @@ import * as styleModule from '../../src/air-vnode/style.mjs';
 import {
   VStyleDeclaration,
   createStyleDeclaration,
+  parseStyleTextToEntries,
   serializeStyleEntries,
 } from '../../src/air-vnode/style.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
@@ -213,56 +214,67 @@ test('M547 bound on dist-values-ext: element style attribute sync and subsequent
   }
 });
 
-test('M547 unbound (provider null): cssText and serializeStyleEntries use legacy JS serializer with zero kernel calls', () => {
+test('M547 unbound (provider null): cssText and serializeStyleEntries fail closed with MISSING_EXPORTS (no JS fallback)', () => {
   try {
-    setInlineCoreAdapterProvider(null);
+    const { binding, counts } = makeSpyBinding(extExports);
+    setInlineCoreAdapterProvider(binding);
     const decl = createStyleDeclaration();
     decl.cssText = 'margin: 1px 2px; color: rgb(1, 2, 3); --x: a';
     const expected = 'margin-top: 1px; margin-right: 2px; margin-bottom: 1px; margin-left: 2px; color: rgb(1, 2, 3); --x: a';
     assert.equal(decl.cssText, expected);
-
-    const { binding, counts } = makeSpyBinding(extExports);
-    setInlineCoreAdapterProvider(binding);
-    assert.equal(decl.cssText, expected);
     assert.ok(counts.serialize > 0);
 
-    setInlineCoreAdapterProvider(null);
+    const snapshot = structuredClone(decl._entriesArray());
     const serializeBefore = counts.serialize;
-    assert.equal(decl.cssText, expected);
-    assert.equal(decl.cssText, expected);
-    assert.equal(serializeStyleEntries(decl._entriesArray()), expected);
-    assert.equal(serializeStyleEntries([]), '');
+    setInlineCoreAdapterProvider(null);
+    const isMissingExports = (err) => err instanceof InlineCoreAdapterError
+      && err.code === INLINE_CORE_ADAPTER_ERROR.MISSING_EXPORTS;
+    assert.throws(() => decl.cssText, isMissingExports);
+    assert.throws(() => serializeStyleEntries(decl._entriesArray()), isMissingExports);
+    assert.throws(() => serializeStyleEntries([]), isMissingExports);
+    assert.throws(() => { decl.cssText = 'color: blue'; }, isMissingExports);
+    assert.throws(() => decl.setProperty('color', 'blue'), isMissingExports);
+    assert.throws(() => parseStyleTextToEntries('color: blue'), isMissingExports);
+    assert.deepEqual(decl._entriesArray(), snapshot, 'unbound failures must leave stored entries untouched');
     assert.equal(counts.serialize, serializeBefore, 'unbound cssText must make zero kernel serialize calls');
+
+    setInlineCoreAdapterProvider(binding);
+    assert.equal(decl.cssText, expected);
+    assert.ok(counts.serialize > serializeBefore);
   } finally {
     restoreProvider();
   }
 });
 
-test('M547 bound to plain dist-inline-parse (no serialize ext): cssText falls back cleanly to legacy JS string', () => {
+test('M547 bound to plain dist-inline-parse (no serialize ext): cssText fails closed with MISSING_EXPORTS while parse works', () => {
   try {
     const plainBinding = { exports: plainExports, memory: plainExports.memory };
     const adapter = createInlineCoreAdapter(plainBinding);
+    const isMissingExports = (err) => err instanceof InlineCoreAdapterError
+      && err.code === INLINE_CORE_ADAPTER_ERROR.MISSING_EXPORTS;
     assert.throws(
       () => adapter.serializeEntries([['color', 'red', '']]),
-      (err) => err instanceof InlineCoreAdapterError && err.code === INLINE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      isMissingExports,
     );
 
     for (const provider of [plainBinding, createInlineCoreAdapter(plainBinding)]) {
       setInlineCoreAdapterProvider(provider);
       const decl = new VStyleDeclaration();
-      decl.cssText = 'margin: 1px 2px; color: red !important; border: 1px solid black';
+      const text = 'margin: 1px 2px; color: red !important; border: 1px solid black';
+      decl.cssText = text;
       const snapshot = structuredClone(decl._entriesArray());
+      assert.ok(snapshot.length > 0);
+      assert.deepEqual(adapter.parseCssText(text), snapshot);
 
-      setInlineCoreAdapterProvider(null);
-      const expectedLegacy = decl.cssText;
-      assert.ok(expectedLegacy.length > 0);
-      setInlineCoreAdapterProvider(provider);
-
-      assert.doesNotThrow(() => decl.cssText);
-      assert.equal(decl.cssText, expectedLegacy);
-      assert.equal(serializeStyleEntries(decl._entriesArray()), expectedLegacy);
+      assert.throws(() => decl.cssText, isMissingExports);
+      assert.throws(() => Object.getOwnPropertyDescriptor(decl, 'cssText').value, isMissingExports);
+      assert.throws(() => serializeStyleEntries(decl._entriesArray()), isMissingExports);
       assert.deepEqual(decl._entriesArray(), snapshot);
-      assert.deepEqual(adapter.parseCssText(decl.cssText), snapshot);
+
+      // setProperty still expands via the 12-export inline kernel.
+      decl.setProperty('width', '10px');
+      assert.equal(decl.getPropertyValue('width'), '10px');
+      assert.throws(() => decl.cssText, isMissingExports);
     }
 
     const partial = { ...plainExports };
@@ -270,13 +282,9 @@ test('M547 bound to plain dist-inline-parse (no serialize ext): cssText falls ba
     setInlineCoreAdapterProvider({ exports: partial, memory: plainExports.memory });
     const partialDecl = new VStyleDeclaration();
     partialDecl.cssText = 'margin: 1px 2px; color: red';
-    const expectedPartial = (() => {
-      setInlineCoreAdapterProvider(null);
-      const s = partialDecl.cssText;
-      setInlineCoreAdapterProvider({ exports: partial, memory: plainExports.memory });
-      return s;
-    })();
-    assert.equal(partialDecl.cssText, expectedPartial, 'missing serialize_result_ptr also triggers MISSING_EXPORTS fallback');
+    const partialSnapshot = structuredClone(partialDecl._entriesArray());
+    assert.throws(() => partialDecl.cssText, isMissingExports);
+    assert.deepEqual(partialDecl._entriesArray(), partialSnapshot);
   } finally {
     restoreProvider();
   }
