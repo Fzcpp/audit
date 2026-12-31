@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { createGlyphAtlas } from '../../src/air-font/glyph-atlas.mjs';
 import { invalidateAtlasContent, trackAtlasMutations } from '../../src/air-assembly/atlas-tracker.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
-import { createAir1RuntimeAssembly } from './helpers.mjs';
+import { createAir1RuntimeAssembly as createRealAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { createAssemblyTexturePipeline } from '../../src/air-assembly/texture-pipeline.mjs';
 import {
   createFakePlatform,
@@ -17,6 +20,108 @@ import {
   countRegionMismatches,
   decodeNewInstances,
 } from './helpers.mjs';
+
+const CORE_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+let coreModuleCache = null;
+function kernelCoreBinding() {
+  if (coreModuleCache === null) coreModuleCache = new WebAssembly.Module(fs.readFileSync(CORE_V5_URL));
+  const instance = new WebAssembly.Instance(coreModuleCache, {});
+  return { exports: instance.exports, memory: instance.exports.memory };
+}
+
+const DEFAULT_FONT_ASSET_CACHE = new Map();
+function collectCodePoints(sources) {
+  const seen = new Set();
+  for (let cp = 0x20; cp <= 0x7e; cp += 1) seen.add(cp);
+  const addString = (value) => {
+    if (typeof value !== 'string') return;
+    for (const ch of value) {
+      const cp = ch.codePointAt(0);
+      if (!Number.isInteger(cp) || cp < 0x20 || (cp >= 0xd800 && cp <= 0xdfff)) continue;
+      seen.add(cp);
+    }
+  };
+  for (const source of sources) {
+    if (Array.isArray(source)) {
+      for (const item of source) addString(item);
+    } else if (typeof source === 'string') {
+      addString(source);
+    } else if (source && typeof source === 'object') {
+      try {
+        addString(JSON.stringify(source));
+      } catch {
+        // ignore unserializable documents
+      }
+    }
+  }
+  return Array.from(seen).sort((a, b) => a - b);
+}
+
+function defaultTestFontAssetFor(sources) {
+  const codePoints = collectCodePoints(sources);
+  if (codePoints.length === 0) return null;
+  const key = codePoints.join(',');
+  let bytes = DEFAULT_FONT_ASSET_CACHE.get(key);
+  if (!bytes) {
+    bytes = encodeFontAsset({
+      version: 2,
+      unitsPerEm: 1000,
+      fontSizePx: 1000,
+      ascenderUnits: 800,
+      descenderUnits: 200,
+      lineGapUnits: 0,
+      faceIndex: 0,
+      fontHash: 0x05ec1735,
+      codePoints,
+      advancesUnits: codePoints.map(() => 500),
+    });
+    DEFAULT_FONT_ASSET_CACHE.set(key, bytes);
+  }
+  return bytes;
+}
+
+function collectInlineStyleTexts(html) {
+  const out = [];
+  const re = /<style[^>]*>([\s\S]*?)<\/style>/gi;
+  const source = String(html);
+  let match;
+  while ((match = re.exec(source)) !== null) out.push(match[1]);
+  return out;
+}
+
+function shouldInjectDefaultTestFontAsset(options) {
+  const hasFontSource = (options.fontAsset !== undefined && options.fontAsset !== null)
+    || (options.fontAssets !== undefined && options.fontAssets !== null)
+    || (options.fontBytes !== undefined && options.fontBytes !== null)
+    || (options.fontFaces !== undefined && options.fontFaces !== null)
+    || (options.fontFamilies !== undefined && options.fontFamilies !== null)
+    || (options.metricsProvider !== undefined && options.metricsProvider !== null);
+  const shaperBytes = options.shaperWasmBytes;
+  const hasShaperBytes = shaperBytes !== undefined && shaperBytes !== null
+    && (shaperBytes.byteLength === undefined || shaperBytes.byteLength > 0);
+  const hasShaperSource = hasShaperBytes
+    || (options.shaper !== undefined && options.shaper !== null)
+    || (options.shaperExports !== undefined && options.shaperExports !== null);
+  return !hasFontSource && hasShaperSource;
+}
+
+function createAir1RuntimeAssembly(options = {}) {
+  const html = typeof options.html === 'string' ? options.html : '';
+  const injected = Array.isArray(options.cssTexts) ? options.cssTexts : [];
+  const texts = [...collectInlineStyleTexts(html), ...injected];
+  const baked = bakeCssTextsToPrecompiledTable(texts);
+  const rest = {};
+  for (const key of Object.keys(options)) {
+    if (key === 'cssTexts' || key === 'precompiledRules') continue;
+    rest[key] = options[key];
+  }
+  if (rest.unifiedCore === undefined) rest.unifiedCore = kernelCoreBinding();
+  if (shouldInjectDefaultTestFontAsset(options)) {
+    const asset = defaultTestFontAssetFor([html, texts, options.doc]);
+    if (asset) rest.fontAsset = asset;
+  }
+  return createRealAir1RuntimeAssembly({ ...rest, precompiledRules: baked.bytes });
+}
 
 const WASM = readFontShaperWasm();
 
