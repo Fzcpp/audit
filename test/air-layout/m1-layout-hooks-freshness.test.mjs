@@ -109,9 +109,11 @@ test('M1 hooks: stale cached side entries are revalidated after DOM style mutati
   resolver.stats.resolveNodeMemoHits = 0;
   resolver.stats.resolveNodeMemoMisses = 0;
   assert.deepEqual(hooks.getMarginAuto(child, VP), { top: false, right: false, bottom: false, left: false });
-  assert.equal(resolver.stats.resolveNodeCalls, 0, 'clean cached entry served without resolveNode');
-  assert.equal(resolver.stats.resolveNodeMemoHits, 0, 'clean cached entry skips resolver memo validation');
-  assert.equal(resolver.stats.resolveNodeMemoMisses, 0, 'clean cached entry skips resolver memo validation');
+  assert.equal(resolver.stats.resolveNodeCalls, 0, 'clean cached entry served without public resolveNode');
+  assert.ok(
+    resolver.stats.resolveNodeMemoHits + resolver.stats.resolveNodeMemoMisses >= 1,
+    'margin accessor revalidates through the resolver memo path',
+  );
 
   child.style = { marginLeft: 'auto' };
   assert.deepEqual(hooks.getMarginAuto(child, VP), { top: false, right: false, bottom: false, left: true }, 'mutated auto margin reflected');
@@ -152,6 +154,80 @@ test('M1 hooks: dirty cached entries are revalidated instead of served stale', (
   assert.equal(resolver._lookupSideEntry(child).dirty, true, 'entry marked dirty');
   assert.deepEqual(hooks.getMarginAuto(child, VP), { top: false, right: false, bottom: false, left: true });
   assert.equal(hooks.getRootFontSize(child, VP), 30);
+});
+
+test('M1 hooks: side-record hooks called first after mutation are fresh (no warm-up accessor needed)', () => {
+  const child = el('div', {
+    style: {
+      width: '10px',
+      aspectRatio: '2 / 1',
+      textOverflow: 'clip',
+      tableLayout: 'auto',
+      borderCollapse: 'separate',
+      display: 'grid',
+      gridTemplateColumns: '100px 200px',
+    },
+  });
+  const root = doc([child]);
+  const resolver = new StyleResolver({});
+  resolver.resolveTree(root, { viewport: VP });
+  const hooks = createResolverLayoutHooks(resolver, { viewport: VP });
+  resolver.stats.resolveNodeCalls = 0;
+
+  child.style = {
+    width: '10px',
+    aspectRatio: '3 / 1',
+    textOverflow: 'ellipsis',
+    tableLayout: 'fixed',
+    borderCollapse: 'collapse',
+    display: 'grid',
+    gridTemplateColumns: '50px 60px',
+  };
+
+  // Side-record-only hooks FIRST after the mutation (previously they served
+  // the stale pre-mutation record unless a public-accessor hook ran first).
+  assert.equal(hooks.getTextOverflow(child, VP), 'ellipsis', 'mutated text-overflow reflected on first side-record call');
+  assert.equal(hooks.getAspectRatio(child, VP), '3 / 1', 'mutated aspect-ratio reflected on first side-record call');
+  const table = hooks.getTableStyle(child, VP);
+  assert.ok(table && table.tableLayout === 'fixed' && table.borderCollapse === 'collapse', 'mutated table style reflected on first side-record call');
+  const grid = hooks.getGridStyle(child, VP);
+  assert.ok(grid && grid.gridTemplateColumns === '50px 60px', `mutated grid reflected on first grid call, got ${JSON.stringify(grid && grid.gridTemplateColumns)}`);
+  assert.ok(resolver.stats.resolveNodeCalls >= 1, 'stale side record refreshed through public resolveNode');
+});
+
+test('M1 hooks: explicit resolver.invalidate marks side records stale and the next side-record read revalidates', () => {
+  const child = el('div', {
+    style: {
+      width: '10px',
+      textOverflow: 'clip',
+      aspectRatio: '2 / 1',
+      display: 'grid',
+      gridTemplateColumns: '100px 200px',
+    },
+  });
+  const root = doc([child]);
+  const resolver = new StyleResolver({});
+  resolver.resolveTree(root, { viewport: VP });
+  const hooks = createResolverLayoutHooks(resolver, { viewport: VP });
+  assert.equal(hooks.getTextOverflow(child, VP), 'clip', 'baseline text-overflow');
+  assert.equal(hooks.getAspectRatio(child, VP), '2 / 1', 'baseline aspect-ratio');
+  assert.equal(hooks.getGridStyle(child, VP).gridTemplateColumns, '100px 200px', 'baseline grid');
+
+  child.style = {
+    width: '10px',
+    textOverflow: 'ellipsis',
+    aspectRatio: '3 / 1',
+    display: 'grid',
+    gridTemplateColumns: '50px 60px',
+  };
+  resolver.invalidate(child);
+  assert.equal(resolver._lookupSideEntry(child).dirty, true, 'entry marked dirty by invalidate');
+  // Each hook is called directly (no validation token, no warm-up accessor).
+  assert.equal(hooks.getTextOverflow(child, VP), 'ellipsis', 'dirty side record revalidated for text-overflow');
+  resolver.invalidate(child);
+  assert.equal(hooks.getAspectRatio(child, VP), '3 / 1', 'dirty side record revalidated for aspect-ratio');
+  resolver.invalidate(child);
+  assert.equal(hooks.getGridStyle(child, VP).gridTemplateColumns, '50px 60px', 'dirty side record revalidated for grid');
 });
 
 test('M1 hooks: document-root root font size falls back to the resolver defaultFontSize', () => {
