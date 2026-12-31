@@ -339,6 +339,120 @@ test('M512 kernel measure failure fails closed typed (no silent JS fallback on d
   }
 });
 
+test('M512 facade creation failure is sticky: every later measure/layout throws the same typed error', () => {
+  const real = instantiateCore();
+  // Case 1: air_layout_text_abi_version returns 2 (ABI version mismatch).
+  const wrongAbi = {};
+  for (const key of Object.keys(real)) wrongAbi[key] = real[key];
+  wrongAbi.memory = real.memory;
+  wrongAbi.air_layout_text_abi_version = () => 2;
+  const engine1 = createAssemblyFontEngine({
+    shaperExports: wrongAbi,
+    fontAsset: FAF1_BYTES,
+    fontFamily: 'FixtureSans',
+    defaultFontSizePx: 16,
+  });
+  try {
+    let firstError = null;
+    for (let call = 0; call < 3; call += 1) {
+      let thrown = null;
+      try {
+        engine1.measureText('alpha beta', { family: 'FixtureSans', sizePx: 16, whiteSpace: 'nowrap' });
+      } catch (error) {
+        thrown = error;
+      }
+      assert.ok(thrown instanceof TextLayoutKernelError, `measure call ${call + 1}: expected typed TextLayoutKernelError, got ${thrown ? thrown.name : 'no error'}`);
+      assert.equal(thrown.code, TEXT_LAYOUT_KERNEL_ERROR.ABI_VERSION_MISMATCH, `measure call ${call + 1}: ABI mismatch code`);
+      if (firstError === null) firstError = thrown;
+      else assert.equal(thrown, firstError, `measure call ${call + 1}: same sticky error instance rethrown`);
+    }
+    assert.throws(
+      () => engine1.layoutText({
+        text: 'alpha beta',
+        font: { family: 'FixtureSans', sizePx: 16 },
+        whiteSpace: 'nowrap',
+        lineHeightPx: 20,
+      }),
+      (error) => error === firstError,
+      'layoutText after failed creation rethrows the sticky typed error (never a silent JS result)',
+    );
+    assert.equal(engine1.getStats().textLayoutKernel, 'error', 'stats report the failed kernel init');
+  } finally {
+    engine1.dispose();
+  }
+
+  // Case 2: air_layout_session_new removed (missing session export).
+  const noSession = {};
+  for (const key of Object.keys(real)) {
+    if (key !== 'air_layout_session_new') noSession[key] = real[key];
+  }
+  noSession.memory = real.memory;
+  const engine2 = createAssemblyFontEngine({
+    shaperExports: noSession,
+    fontAsset: FAF1_BYTES,
+    fontFamily: 'FixtureSans',
+    defaultFontSizePx: 16,
+  });
+  try {
+    let firstError = null;
+    for (let call = 0; call < 3; call += 1) {
+      let thrown = null;
+      try {
+        engine2.measureText('alpha beta', { family: 'FixtureSans', sizePx: 16, whiteSpace: 'nowrap' });
+      } catch (error) {
+        thrown = error;
+      }
+      assert.ok(thrown instanceof TextLayoutKernelError, `no-session call ${call + 1}: expected typed TextLayoutKernelError`);
+      assert.equal(thrown.code, TEXT_LAYOUT_KERNEL_ERROR.MISSING_EXPORTS, `no-session call ${call + 1}: missing exports code`);
+      if (firstError === null) firstError = thrown;
+      else assert.equal(thrown, firstError, `no-session call ${call + 1}: same sticky error instance rethrown`);
+    }
+    assert.throws(
+      () => engine2.layoutText({ text: 'alpha beta', font: { family: 'FixtureSans', sizePx: 16 }, whiteSpace: 'nowrap' }),
+      (error) => error === firstError,
+      'layoutText after missing-session creation failure rethrows the sticky typed error',
+    );
+    assert.equal(engine2.getStats().textLayoutKernel, 'error');
+  } finally {
+    engine2.dispose();
+  }
+});
+
+test('M512 string CSS length options (px/em/rem/%) match the unbound oracle width/rect/line.x', () => {
+  const kernel = createKernelEngine();
+  const oracle = createUnboundEngine();
+  try {
+    const base = { font: { family: 'FixtureSans', sizePx: 16 }, lineHeightPx: 20 };
+    const cases = [
+      { name: "width:'200px' center", opts: { text: 'alpha beta', whiteSpace: 'nowrap', textAlign: 'center', width: '200px' } },
+      { name: "width:'200px' right", opts: { text: 'alpha beta', whiteSpace: 'nowrap', textAlign: 'right', width: '200px' } },
+      { name: "width:'200px' left", opts: { text: 'alpha beta', whiteSpace: 'nowrap', textAlign: 'left', width: '200px' } },
+      { name: "maxWidth:'200px' right", opts: { text: 'alpha beta', whiteSpace: 'nowrap', textAlign: 'right', maxWidth: '200px' } },
+      { name: "maxWidth:'200px' center", opts: { text: 'alpha beta', whiteSpace: 'nowrap', textAlign: 'center', maxWidth: '200px' } },
+      { name: "maxWidth:'10em' wrap", opts: { text: 'alpha beta gamma', whiteSpace: 'normal', maxWidth: '10em' } },
+      { name: "width:'50%' center", opts: { text: 'alpha beta', whiteSpace: 'nowrap', textAlign: 'center', width: '50%' } },
+      { name: "width:'8rem' center", opts: { text: 'alpha beta', whiteSpace: 'nowrap', textAlign: 'center', width: '8rem' } },
+      { name: "maxWidth:'50%' wrap", opts: { text: 'alpha beta', whiteSpace: 'normal', maxWidth: '50%' } },
+    ];
+    for (const entry of cases) {
+      const kResult = kernel.engine.layoutText({ ...base, ...entry.opts });
+      const oResult = oracle.layoutText({ ...base, ...entry.opts });
+      closeTo(kResult.width, oResult.width, 0.5, `${entry.name}: result.width`);
+      assert.ok(kResult.rect && oResult.rect, `${entry.name}: rect present`);
+      closeTo(kResult.rect.width, oResult.rect.width, 0.5, `${entry.name}: result.rect.width`);
+      closeTo(kResult.height, oResult.height, 0.5, `${entry.name}: result.height`);
+      assert.equal(kResult.lines.length, oResult.lines.length, `${entry.name}: line count`);
+      for (let i = 0; i < kResult.lines.length; i += 1) {
+        closeTo(kResult.lines[i].x, oResult.lines[i].x, 0.5, `${entry.name}: line ${i}.x`);
+        closeTo(kResult.lines[i].width, oResult.lines[i].width, 0.5, `${entry.name}: line ${i}.width`);
+      }
+    }
+  } finally {
+    kernel.engine.dispose();
+    oracle.dispose();
+  }
+});
+
 test('M512 kernel width parity against raw layoutText oracle (direct call)', () => {
   const { engine } = createKernelEngine();
   try {

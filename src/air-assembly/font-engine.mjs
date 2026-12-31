@@ -1984,6 +1984,7 @@ export function createAssemblyFontEngine(options = {}) {
   // fails, the typed TextLayoutKernelError propagates (fail closed, never a silent JS fallback).
   let textLayoutKernelFacade = null;
   let textLayoutKernelResolved = false;
+  let textLayoutKernelInitError = null;
   let textLayoutKernelSource = 'pending';
 
   function unwrapKernelExportsCandidate(candidate, memoryHint) {
@@ -2000,6 +2001,7 @@ export function createAssemblyFontEngine(options = {}) {
   }
 
   function resolveTextLayoutKernelFacade() {
+    if (textLayoutKernelInitError !== null) throw textLayoutKernelInitError;
     if (textLayoutKernelResolved) return textLayoutKernelFacade;
     textLayoutKernelResolved = true;
     if (options.textLayoutKernel !== undefined) {
@@ -2062,8 +2064,16 @@ export function createAssemblyFontEngine(options = {}) {
       }
       registerBytes = container;
     }
-    // Surface + FAF1 bytes both present: facade creation failure is fail-closed typed.
-    textLayoutKernelFacade = createTextLayoutKernel(resolved, { fontAssetBytes: registerBytes });
+    // Surface + FAF1 bytes both present: facade creation failure is fail-closed typed and
+    // sticky — the typed error is rethrown on every later layout/measure call instead of
+    // silently degrading to the JS oracle.
+    try {
+      textLayoutKernelFacade = createTextLayoutKernel(resolved, { fontAssetBytes: registerBytes });
+    } catch (error) {
+      textLayoutKernelInitError = error;
+      textLayoutKernelSource = 'error';
+      throw error;
+    }
     textLayoutKernelSource = 'unified-core';
     return textLayoutKernelFacade;
   }
@@ -2107,6 +2117,38 @@ export function createAssemblyFontEngine(options = {}) {
     if (!fontSpec || typeof fontSpec !== 'object') return false;
     return isTabularNumeric(fontSpec.fontVariantNumeric) === true
       || isTabularNumeric(fontSpec.fontVariant) === true;
+  }
+
+  // Mirrors air-font/text-layout.mjs `parsePxNumber(value, fontSizePx, fallback, false)` for
+  // width/maxWidth options (px, rem × 16, em × fontSizePx, % of fontSizePx, bare numbers;
+  // non-negative finite or fallback) so kernel-side alignment boxes match the JS oracle.
+  function parseKernelLengthPx(value, fontSizePx, fallback) {
+    const ok = (n) => Number.isFinite(n) && n >= 0;
+    if (value === undefined || value === null || value === '' || value === 'normal') return fallback;
+    if (typeof value === 'number') return ok(value) ? value : fallback;
+    if (typeof value === 'string') {
+      const s = value.trim().toLowerCase();
+      if (!s || s === 'normal') return fallback;
+      if (s.endsWith('px')) {
+        const n = Number.parseFloat(s.slice(0, -2));
+        return ok(n) ? n : fallback;
+      }
+      if (s.endsWith('rem')) {
+        const n = Number.parseFloat(s.slice(0, -3));
+        return ok(n) ? n * 16 : fallback;
+      }
+      if (s.endsWith('em')) {
+        const n = Number.parseFloat(s.slice(0, -2));
+        return ok(n) ? n * fontSizePx : fallback;
+      }
+      if (s.endsWith('%')) {
+        const n = Number.parseFloat(s.slice(0, -1));
+        return ok(n) ? (n / 100) * fontSizePx : fallback;
+      }
+      const n = Number(s);
+      return ok(n) ? n : fallback;
+    }
+    return fallback;
   }
 
   // Kernel-authoritative reconciliation of a layoutText result: `air_layout_text_measure` advances
@@ -2175,10 +2217,8 @@ export function createAssemblyFontEngine(options = {}) {
       lineWidths[li] = sum;
       if (sum > contentWidth) contentWidth = sum;
     }
-    const fixedWidthRaw = Number(opts.width);
-    const fixedWidth = Number.isFinite(fixedWidthRaw) && fixedWidthRaw >= 0 ? fixedWidthRaw : NaN;
-    const maxWidthRaw = Number(opts.maxWidth);
-    const maxWidth = Number.isFinite(maxWidthRaw) && maxWidthRaw >= 0 ? maxWidthRaw : NaN;
+    const fixedWidth = parseKernelLengthPx(opts.width, font && Number.isFinite(font.sizePx) ? font.sizePx : defaultSizePx, NaN);
+    const maxWidth = parseKernelLengthPx(opts.maxWidth, font && Number.isFinite(font.sizePx) ? font.sizePx : defaultSizePx, NaN);
     const alignWidth = Number.isFinite(fixedWidth) ? fixedWidth : (Number.isFinite(maxWidth) ? maxWidth : contentWidth);
     const aligned = textAlign === 'center' || textAlign === 'right' || textAlign === 'justify';
     const rectWidth = aligned
