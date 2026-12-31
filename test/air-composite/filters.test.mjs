@@ -1,6 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { approxEqual, approxArray, srcModuleUrl } from './helpers.mjs';
+import {
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const coreExports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_URL))),
+  {},
+).exports;
+const CORE_VALUE_BINDING = { exports: coreExports, memory: coreExports.memory };
+
+let priorValueProvider = null;
+test.before(() => {
+  priorValueProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(CORE_VALUE_BINDING);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueProvider);
+});
 
 const {
   parseCssFilter,
@@ -16,9 +37,9 @@ const {
 
 test('filters: parseCssFilter parses chained brightness/grayscale/blur/contrast/saturate', () => {
   const r = parseCssFilter('brightness(0.8) grayscale(1) blur(4px) contrast(1.2) saturate(1.5)');
-  assert.equal(r.brightness, 0.8);
+  assert.equal(r.brightness, Math.fround(0.8));
   assert.equal(r.grayscale, 1);
-  assert.equal(r.contrast, 1.2);
+  assert.equal(r.contrast, Math.fround(1.2));
   assert.equal(r.saturate, 1.5);
   assert.equal(r.blurPx, 4);
   assert.equal(r.supported, true);
@@ -37,9 +58,9 @@ test('filters: parseCssFilter handles none, empty, whitespace, defaults and perc
     assert.equal(r.blurPx, 0);
   }
   const r = parseCssFilter('brightness(80%) grayscale(50%) contrast(1.1) saturate(0%) invert(100%) opacity(0.5) hue-rotate(90deg)');
-  assert.equal(r.brightness, 0.8);
+  assert.equal(r.brightness, Math.fround(0.8));
   assert.equal(r.grayscale, 0.5);
-  assert.equal(r.contrast, 1.1);
+  assert.equal(r.contrast, Math.fround(1.1));
   assert.equal(r.saturate, 0);
   assert.equal(r.invert, 1);
   assert.equal(r.opacity, 0.5);
@@ -82,7 +103,7 @@ test('filters: parseCssFilter records unsupported functions and rejects invalid 
   assert.equal(ds.functions[0].value.blur, 6);
   approxArray(
     [ds.functions[0].value.color.r, ds.functions[0].value.color.g, ds.functions[0].value.color.b, ds.functions[0].value.color.a],
-    [0, 0, 0, 0.35],
+    [0, 0, 0, Math.fround(0.35)],
     1e-12,
   );
 
@@ -93,7 +114,7 @@ test('filters: parseCssFilter records unsupported functions and rejects invalid 
   const unknown = parseCssFilter('bloom(2) brightness(1.1)');
   assert.equal(unknown.supported, false);
   assert.ok(unknown.unsupported.includes('bloom'));
-  assert.equal(unknown.brightness, 1.1, 'supported sibling functions still parse');
+  assert.equal(unknown.brightness, Math.fround(1.1), 'supported sibling functions still parse');
 
   for (const bad of [
     'brightness(-0.2)',
@@ -126,7 +147,7 @@ test('filters: FILTER_MAX_OPS counts only color matrix steps; opacity() always f
   const nineOpacity = parseCssFilter('opacity(0.9)'.repeat(9));
   assert.equal(nineOpacity.supported, true, '9 opacity() calls are within the 8 matrix-step budget');
   assert.deepEqual(nineOpacity.unsupported, []);
-  approxEqual(nineOpacity.opacity, 0.9 ** 9, 1e-12);
+  approxEqual(nineOpacity.opacity, Math.fround(0.9) ** 9, 1e-12);
 
   const nineMatrix = parseCssFilter('brightness(1.1)'.repeat(9));
   assert.equal(nineMatrix.supported, false);
@@ -155,11 +176,12 @@ test('filters: FILTER_MAX_OPS counts only color matrix steps; opacity() always f
   );
   approxEqual(mixed.alpha, 0.25, 1e-12);
   const mixedOut = applyFilterMatrix(mixed, [0.2, 0.4, 0.6]);
-  approxArray(mixedOut, [0.09898006805763519, 0.10302494956082611, 0.16533856735561292, 0.25], 1e-9, '7-step clamped chain + alpha 0.25');
+  approxArray(mixedOut, [0.09898006925604422, 0.10302495098059475, 0.1653385724662157, 0.25], 1e-9, '7-step clamped chain + alpha 0.25');
   let ref = [0.2, 0.4, 0.6];
   for (const [name, value] of [
-    ['brightness', 1.1], ['contrast', 1.1], ['saturate', 1.1], ['grayscale', 0.1],
-    ['sepia', 0.1], ['invert', 0.1], ['hue-rotate', 30],
+    ['brightness', Math.fround(1.1)], ['contrast', Math.fround(1.1)], ['saturate', Math.fround(1.1)],
+    ['grayscale', Math.fround(0.1)], ['sepia', Math.fround(0.1)], ['invert', Math.fround(0.1)],
+    ['hue-rotate', 30],
   ]) {
     ref = applyFilterMatrix(filterMatrixFor(name, value), ref).slice(0, 3);
   }
@@ -305,10 +327,10 @@ test('filters: stepwise clamp matches Chrome (brightness(2) contrast(0.5) on 0.8
 test('filters: buildFilterState tracks per-step matrices (preserving clamp semantics), combined matrix and alpha', () => {
   const st = buildFilterState('brightness(1.5) contrast(1.2) opacity(0.6) blur(3px)');
   assert.equal(st.brightness, 1.5);
-  assert.equal(st.contrast, 1.2);
+  assert.equal(st.contrast, Math.fround(1.2));
   assert.equal(st.blurPx, 3);
-  assert.equal(st.opacity, 0.6);
-  approxEqual(st.alpha, 0.6);
+  assert.equal(st.opacity, Math.fround(0.6));
+  approxEqual(st.alpha, Math.fround(0.6));
   assert.equal(st.clampEachStep, true);
   assert.equal(st.stepCount, 2);
   assert.equal(st.truncated, false);
