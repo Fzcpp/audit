@@ -426,12 +426,13 @@
  * the layout auto-loader exemption); pre-resolved `options.renderPlanCore` /
  * `options.renderPlanKernel` are forwarded verbatim to the assembly so the runtime
  * render-plan core adapter can resolve from the core. M266/M387: `options.renderPlanMode`
- * (`'kernel'` default since M387 | `'js'` explicit legacy oracle) is validated at
- * factory time (invalid values fail closed `AIR_WEB_BOOT_INVALID_OPTIONS`) and
- * forwarded verbatim to the assembly options (unset keys stay absent, so the
- * assembly's default kernel mode applies). M275: `options.styleKernelMode`
- * (`'kernel'` default since M453 | `'js'` explicit legacy oracle) is validated
- * at factory time the same way (invalid values fail closed
+ * (`'kernel'` default since M387; M510 kernel-only — `'js'` is retired and
+ * rejected at factory time) is validated at factory time (invalid values fail
+ * closed `AIR_WEB_BOOT_INVALID_OPTIONS`) and forwarded verbatim to the assembly
+ * options (unset keys stay absent, so the assembly's default kernel mode
+ * applies). M275: `options.styleKernelMode` (`'kernel'` default since M453;
+ * M510 kernel-only — `'js'` is retired and rejected at factory time) is
+ * validated at factory time the same way (invalid values fail closed
  * `AIR_WEB_BOOT_INVALID_OPTIONS`) and forwarded verbatim to the assembly
  * options (unset keys stay absent); the effective mode is reported in
  * diagnostics `styleKernelMode`. M320: diagnostics
@@ -965,11 +966,12 @@ function validateFactoryInput(input) {
   validateFn('findMainCanvas', options.findMainCanvas);
   validateFn('getStyleOf', options.getStyleOf);
   validateFn('decodeImage', options.decodeImage);
-  // M266/M387: render-plan mode (M259 runtime deps) validated fail-closed
-  // here and forwarded verbatim to the assembly, which forwards it to the
-  // runtime (default: mode 'kernel'; unset keys stay absent).
-  // M275: style kernel mode (M260 assembly option; default 'kernel' since M453)
-  // follows the same contract.
+  // M266/M387/M510: render-plan mode (M259 runtime deps) is kernel-only —
+  // 'js' is retired (M482 runtime rejects it) and rejected fail-closed here at
+  // entry; validated values forward verbatim to the assembly (unset keys stay
+  // absent, so the default 'kernel' mode applies).
+  // M275/M510: style kernel mode (M260 assembly option; default 'kernel' since
+  // M453) is kernel-only for the same reason (M508 assembly rejects 'js').
   const describeOptionValue = (value) => {
     try {
       const json = JSON.stringify(value);
@@ -979,17 +981,17 @@ function validateFactoryInput(input) {
     }
   };
   if (options.renderPlanMode !== undefined && options.renderPlanMode !== null
-    && options.renderPlanMode !== 'js' && options.renderPlanMode !== 'kernel') {
+    && options.renderPlanMode !== 'kernel') {
     throw airWebBootError(
       CODES.INVALID_OPTIONS,
-      `createAirGameBoot: options.renderPlanMode must be 'js' or 'kernel' (received ${describeOptionValue(options.renderPlanMode)})`,
+      `createAirGameBoot: options.renderPlanMode 'js' is retired; only 'kernel' is accepted (received ${describeOptionValue(options.renderPlanMode)})`,
     );
   }
   if (options.styleKernelMode !== undefined && options.styleKernelMode !== null
-    && options.styleKernelMode !== 'js' && options.styleKernelMode !== 'kernel') {
+    && options.styleKernelMode !== 'kernel') {
     throw airWebBootError(
       CODES.INVALID_OPTIONS,
-      `createAirGameBoot: options.styleKernelMode must be 'js' or 'kernel' (received ${describeOptionValue(options.styleKernelMode)})`,
+      `createAirGameBoot: options.styleKernelMode 'js' is retired; only 'kernel' is accepted (received ${describeOptionValue(options.styleKernelMode)})`,
     );
   }
   // M897: keyframes providers accept the shapes air-runtime's lookup accepts
@@ -8712,23 +8714,17 @@ export function createAirGameBoot(input = {}) {
     const activeBridge = boot.inputBridge;
     const activeLayout = boot.layout;
     const activeQueue = boot.frameQueue;
-    // M275: effective style resolver mode. The real assembly handle reports
-    // its normalized mode; before the handle exists (or with a stub factory)
-    // fall back to the validated option ('kernel' default since M453; explicit
-    // 'js' stays the JS oracle).
-    const styleKernelMode = activeHandle
-      && (activeHandle.styleKernelMode === 'js' || activeHandle.styleKernelMode === 'kernel')
-      ? activeHandle.styleKernelMode
-      : (cfg.styleKernelMode === 'js' ? 'js' : 'kernel');
-    // M320/M387: effective render-plan mode and fail-closed telemetry aggregate.
-    // Mirrors styleKernelMode; the aggregate comes from assembly getStats
-    // (runtime renderStats.renderPlan spread through the assembly) and is null
-    // when the active handle does not expose it (stub factories). The validated
-    // option default is 'kernel' (M387); explicit 'js' stays the JS oracle.
-    const renderPlanMode = activeHandle
-      && (activeHandle.renderPlanMode === 'js' || activeHandle.renderPlanMode === 'kernel')
-      ? activeHandle.renderPlanMode
-      : (options.renderPlanMode === 'js' ? 'js' : 'kernel');
+    // M275/M510: effective style resolver mode. Kernel-only: options are
+    // validated at factory time (only 'kernel' or unset) and the assembly
+    // rejects 'js' (M508), so the effective mode is always 'kernel' whether or
+    // not the handle exists yet.
+    const styleKernelMode = 'kernel';
+    // M320/M387/M510: effective render-plan mode and fail-closed telemetry
+    // aggregate. Kernel-only mirror of styleKernelMode (M482 runtime rejects
+    // 'js'); the aggregate comes from assembly getStats (runtime
+    // renderStats.renderPlan spread through the assembly) and is null when the
+    // active handle does not expose it (stub factories).
+    const renderPlanMode = 'kernel';
     const activeAssemblyStats = activeHandle && typeof activeHandle.getStats === 'function'
       ? enrichAssemblyBlock(safeCall(() => activeHandle.getStats(), null))
       : null;

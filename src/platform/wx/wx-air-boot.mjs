@@ -65,13 +65,13 @@
  *     transitions static (silent no-op). A core lacking CAP_ANIM fails closed
  *     with `WX_AIR_BOOT_ANIM_ADAPTER_FAILED`; dispose (and failed-boot
  *     cleanup) clears the binding when this boot still owns it.
- *   - Kernel modes (M269): `options.styleKernelMode` accepts `'js'` (explicit
- *     legacy oracle) or `'kernel'` (default since M453); `options.renderPlanMode`
- *     accepts `'kernel'` (default since M387) or `'js'` (explicit legacy oracle).
- *     Invalid values fail closed with `WX_AIR_BOOT_INVALID_OPTIONS` before any
- *     host/wasm work; valid values are forwarded verbatim to the assembly via
- *     `ASSEMBLY_OPTION_KEYS`, and unset keys stay absent so the assembly
- *     defaults (styleKernelMode 'kernel', renderPlanMode 'kernel') apply.
+ *   - Kernel modes (M269/M510): `options.styleKernelMode` accepts only
+ *     `'kernel'` (default since M453); `options.renderPlanMode` accepts only
+ *     `'kernel'` (default since M387). `'js'` is retired (M482 runtime / M508
+ *     assembly reject it) and any other value fails closed with
+ *     `WX_AIR_BOOT_INVALID_OPTIONS` before any host/wasm work; valid values are
+ *     forwarded verbatim to the assembly via `ASSEMBLY_OPTION_KEYS`, and unset
+ *     keys stay absent so the assembly defaults (both 'kernel') apply.
  *     M320: `getStats()` reports
  *     `renderedFrames`, `failedFrames` and `lastFailure` (frameIndex, code,
  *     error, phase + structured feature/featureName/nodeId/reason/stage) for the
@@ -352,18 +352,19 @@ function describeKernelModeOptionValue(value) {
   }
 }
 
-// M269: style/render-plan kernel-mode plumbing (mirrors the assembly option
-// contract). undefined/null leave the assembly keys absent so the assembly
-// defaults apply (styleKernelMode 'kernel' since M453, renderPlanMode 'kernel'
-// since M387); only explicit valid values are forwarded.
+// M269/M510: style/render-plan kernel-mode plumbing (mirrors the assembly
+// option contract). undefined/null leave the assembly keys absent so the
+// assembly defaults apply (both 'kernel' since M453/M387); kernel-only — 'js'
+// is retired (M482 runtime / M508 assembly reject it) and rejected fail-closed
+// here at entry; only explicit 'kernel' is forwarded.
 function validateKernelModeOptions(options) {
   if (options.styleKernelMode !== undefined && options.styleKernelMode !== null
-    && options.styleKernelMode !== 'js' && options.styleKernelMode !== 'kernel') {
-    throw optionError(`options.styleKernelMode must be 'js' or 'kernel' (received ${describeKernelModeOptionValue(options.styleKernelMode)})`);
+    && options.styleKernelMode !== 'kernel') {
+    throw optionError(`options.styleKernelMode 'js' is retired; only 'kernel' is accepted (received ${describeKernelModeOptionValue(options.styleKernelMode)})`);
   }
   if (options.renderPlanMode !== undefined && options.renderPlanMode !== null
-    && options.renderPlanMode !== 'js' && options.renderPlanMode !== 'kernel') {
-    throw optionError(`options.renderPlanMode must be 'js' or 'kernel' (received ${describeKernelModeOptionValue(options.renderPlanMode)})`);
+    && options.renderPlanMode !== 'kernel') {
+    throw optionError(`options.renderPlanMode 'js' is retired; only 'kernel' is accepted (received ${describeKernelModeOptionValue(options.renderPlanMode)})`);
   }
 }
 
