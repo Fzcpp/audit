@@ -25,6 +25,7 @@
 // dropping the point/center closure turns the strict-closure test red.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   validateBoxExtrasRecord,
@@ -35,10 +36,32 @@ import {
 import { attachResolvedClipPath, resolveClipPathForBox } from '../../src/air-assembly/clip-path.mjs';
 import { parseTransformOrigin } from '../../src/air-style/transform-origin.mjs';
 import { multiplyMatrices as leafMultiplyMatrices } from '../../src/air-contracts/transform-parse.mjs';
-import { parseClipPath } from '../../src/air-style/values.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { normalizeBoxExtras, normalizeTransformOriginRecord } from '../../src/air-runtime/render-plan-style.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+).exports;
+const adapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => adapter);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
+const parseClipPath = (text, options) => adapter.parseClipPath(text, options);
 
 const VP = { width: 1000, height: 800 };
 
