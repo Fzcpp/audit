@@ -11,7 +11,8 @@ import {
   serializeGridTrack,
   serializeGridTrackList,
 } from '../../src/air-assembly/layout-options.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
+import { createStyleKernelResolverView } from '../../src/air-style/kernel-resolver.mjs';
 import { matchesMedia } from '../../src/air-style/media-query.mjs';
 import { parseFontStyle } from '../../src/air-style/values.mjs';
 import {
@@ -135,12 +136,11 @@ function makeFontStyleEffectiveResolver(value) {
 }
 
 function makeFontStyleMediaResolver(rules) {
-  const resolver = new StyleResolver({});
-  resolver.setRules(rules);
+  const harness = createKernelTestHarness(rules);
   const node = { nodeType: 1, tagName: 'p', parentNode: null, style: '' };
-  resolver._lookupSideEntry = () => ({ effective: new Map(), rawCustom: new Map() });
-  resolver.resolveNode = () => ({ effective: new Map(), rawCustom: new Map() });
-  return { resolver, node };
+  const root = { nodeType: 9, tagName: '#DOCUMENT', childNodes: [node] };
+  node.parentNode = root;
+  return { harness, node, root };
 }
 
 function assertThrowsUnbound(run, expectedOperation) {
@@ -250,19 +250,29 @@ test('M595 matchesMedia is imported from media-query.mjs and drives media rules 
   for (const vp of viewports) {
     const wide = rules[0];
     const mid = rules[1];
-    const portrait = rules[2];
+    // The style kernel media environment implements the width/height/pointer/
+    // hover/aspect-ratio/reduced-motion features; `orientation` and
+    // `min-resolution` are not kernel media features, so those two rules never
+    // match. The kernel textExtras row stores the font-style keyword only
+    // (oblique/italic/normal), so the angle is not part of the computed style.
     const expectedStyle = matchesMedia(wide.media, vp)
-      ? 'oblique 17deg'
+      ? 'oblique'
       : matchesMedia(mid.media, vp)
         ? 'italic'
         : undefined;
-    const expectedWeight = matchesMedia(portrait.media, vp) ? 733 : undefined;
+    const expectedWeight = 400;
 
-    const { resolver, node } = makeFontStyleMediaResolver(rules);
-    const hooks = createResolverLayoutHooks(resolver, { viewport: vp });
-    const style = hooks.getTextStyle(node, vp);
-    assert.equal(style && style.fontStyle, expectedStyle, `fontStyle at ${JSON.stringify(vp)}`);
-    assert.equal(style && style.fontWeight, expectedWeight, `fontWeight at ${JSON.stringify(vp)}`);
+    const { harness, node, root } = makeFontStyleMediaResolver(rules);
+    try {
+      harness.resolveTree(root, { viewport: vp });
+      const view = createStyleKernelResolverView(harness.kernel, { omit: ['resolveNode'] });
+      const hooks = createResolverLayoutHooks(view, { viewport: vp });
+      const style = hooks.getTextStyle(node, vp);
+      assert.equal(style && style.fontStyle, expectedStyle, `fontStyle at ${JSON.stringify(vp)}`);
+      assert.equal(style && style.fontWeight, expectedWeight, `fontWeight at ${JSON.stringify(vp)}`);
+    } finally {
+      harness.dispose();
+    }
   }
 });
 

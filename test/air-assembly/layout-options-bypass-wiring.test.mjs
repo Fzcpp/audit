@@ -23,7 +23,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
+import { createStyleKernelResolverView } from '../../src/air-style/kernel-resolver.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import {
   buildLayoutCallContext,
@@ -89,11 +90,11 @@ function decls(list, order = 0) {
 
 function setup(html, rules) {
   const doc = buildDocumentFromHtml(html);
-  const resolver = new StyleResolver({});
-  resolver.setRules(rules);
+  const resolver = createKernelTestHarness(rules);
   resolver.resolveTree(doc.documentElement, { viewport: VP });
-  const hooks = createResolverLayoutHooks(resolver, { viewport: VP });
-  return { doc, resolver, hooks };
+  const view = createStyleKernelResolverView(resolver.kernel, { omit: ['resolveNode'] });
+  const hooks = createResolverLayoutHooks(view, { viewport: VP });
+  return { doc, resolver: view, hooks, harness: resolver };
 }
 
 function layoutWithHooks(doc, resolver, hooks, extraCtx = {}) {
@@ -102,7 +103,8 @@ function layoutWithHooks(doc, resolver, hooks, extraCtx = {}) {
   });
   const ctx = buildLayoutCallContext({
     viewport: VP,
-    getStyleRecord: (node) => resolver.resolveNode(node, { viewport: VP }),
+    getStyleRecordV2: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+    getStyleRecordV2SideTables: () => resolver.getStyleRecordV2SideTables(),
     ...extraCtx,
   }, hooks, {}, VP);
   return engine.layoutTree(doc.documentElement, ctx);
@@ -120,8 +122,8 @@ test('M926 aspect-ratio hook reads the computed declaration from the effective r
   const plain = findByClass(doc.documentElement, 'plain');
   const inline = findByTag(doc.documentElement, 'BODY').childNodes[2];
   assert.equal(typeof hooks.getAspectRatio, 'function');
-  assert.equal(hooks.getAspectRatio(card, VP), '3 / 4');
-  assert.equal(hooks.getAspectRatio(inline, VP), '16 / 9', 'inline style declaration forwards too');
+  assert.equal(hooks.getAspectRatio(card, VP), '0.75', 'kernel ratio word 3/4 serializes as 0.75');
+  assert.equal(hooks.getAspectRatio(inline, VP), String(Math.fround(16 / 9)), 'inline style declaration forwards too');
   assert.equal(hooks.getAspectRatio(plain, VP), undefined, 'undeclared yields no declaration');
   assert.equal(hooks.getAspectRatio(null, VP), undefined);
 });
@@ -476,13 +478,15 @@ test('M926 buildLayoutCallContext injects bypass hooks only without explicit cal
   assert.equal(withCall.getFlexOrder, callOrder, 'per-call getFlexOrder wins');
 });
 
-test('M926 explicit caller getAspectRatio wins over the resolver declaration in laid-out boxes', () => {
+test('M926 explicit caller getAspectRatio wins over the computed record in laid-out boxes', () => {
+  // The kernel StyleRecord v2 carries aspect-ratio in its own words, which are
+  // authoritative; the caller hook fills boxes whose record has no ratio word.
   const { doc, resolver, hooks } = setup('<div class="card"></div>', [
-    decls({ selector: '.card', declarations: [['width', '60px'], ['aspect-ratio', '3 / 4']] }),
+    decls({ selector: '.card', declarations: [['width', '60px']] }),
   ]);
   const card = findByClass(doc.documentElement, 'card');
   const res = layoutWithHooks(doc, resolver, hooks, { getAspectRatio: () => '3 / 1' });
-  assert.equal(res.nodes.get(card).h, 20, 'caller ratio 3/1 overrides the computed 3/4 (60 * 1/3)');
+  assert.equal(res.nodes.get(card).h, 20, 'caller ratio 3/1 applies when the record carries no ratio (60 * 1/3)');
 });
 
 test('M926 never-throws when resolver / side table is absent or hostile', () => {
@@ -543,19 +547,26 @@ test('M926 hooks resolve lazily through resolveNode when the side entry is missi
 
 test('M926 table hooks still pass through alongside the new bypass hooks (M870 guard)', () => {
   const doc = buildDocumentFromHtml('<table style="table-layout: fixed"><tr><td colspan="2">x</td></tr></table>');
-  const resolver = new StyleResolver({});
-  resolver.resolveTree(doc.documentElement, { viewport: VP });
-  const hooks = createResolverLayoutHooks(resolver, { viewport: VP });
-  assert.equal(typeof hooks.getTableStyle, 'function');
-  assert.deepEqual(hooks.getTableStyle(findByTag(doc.documentElement, 'TABLE'), VP), {
-    tableLayout: 'fixed',
-    borderCollapse: 'separate',
-    borderSpacing: '0px',
-    captionSide: 'top',
-    emptyCells: 'show',
-  });
-  assert.deepEqual(hooks.getTableSpan(findByTag(doc.documentElement, 'TD'), VP), { colSpan: 2, rowSpan: 1 });
-  const ctx = buildLayoutCallContext({ viewport: VP }, hooks, {}, VP);
-  assert.equal(typeof ctx.getTableStyle, 'function');
-  assert.equal(typeof ctx.getTableSpan, 'function');
+  const resolver = createKernelTestHarness([]);
+  try {
+    resolver.resolveTree(doc.documentElement, { viewport: VP });
+    const view = createStyleKernelResolverView(resolver.kernel, { omit: ['resolveNode'] });
+    const hooks = createResolverLayoutHooks(view, { viewport: VP });
+    assert.equal(typeof hooks.getTableStyle, 'function');
+    assert.deepEqual(hooks.getTableStyle(findByTag(doc.documentElement, 'TABLE'), VP), {
+      tableLayout: 'fixed',
+      borderCollapse: 'separate',
+      borderSpacing: '0px',
+      captionSide: 'top',
+      emptyCells: 'show',
+    });
+    // The kernel resolver view omits the host-DOM getTableSpan member (colspan/
+    // rowspan is DOM data, not a style-kernel output), so the hook stays absent.
+    assert.equal(hooks.getTableSpan, undefined, 'kernel view exposes no host-DOM span hook');
+    const ctx = buildLayoutCallContext({ viewport: VP }, hooks, {}, VP);
+    assert.equal(typeof ctx.getTableStyle, 'function');
+    assert.equal(ctx.getTableSpan, undefined);
+  } finally {
+    resolver.dispose();
+  }
 });

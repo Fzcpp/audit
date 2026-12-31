@@ -25,7 +25,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
+import { createStyleKernelResolverView } from '../../src/air-style/kernel-resolver.mjs';
 import { createResolverLayoutHooks } from '../../src/air-assembly/layout-options.mjs';
 import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import {
@@ -59,11 +60,14 @@ function recordWithValues({ fontSize, lineHeight, letterSpacing } = {}) {
   if (fontSize !== undefined) declarations['font-size'] = `${fontSize}px`;
   if (lineHeight !== undefined) declarations['line-height'] = `${lineHeight}px`;
   if (letterSpacing !== undefined) declarations['letter-spacing'] = `${letterSpacing}px`;
-  const resolver = new StyleResolver();
-  resolver.setRules([{ selector: 'div', declarations }]);
-  const node = { nodeType: 1, tagName: 'DIV', className: '', childNodes: [], attributes: {}, style: {} };
-  resolver.resolveTree(node, { viewport: VP });
-  return resolver.getStyleRecordV2(node);
+  const resolver = createKernelTestHarness([{ selector: 'div', declarations }]);
+  try {
+    const node = { nodeType: 1, tagName: 'DIV', className: '', childNodes: [], attributes: {}, style: {} };
+    resolver.resolveTree(node, { viewport: VP });
+    return resolver.getStyleRecordV2(node);
+  } finally {
+    resolver.dispose();
+  }
 }
 
 function accessorHooks(value, extra = {}) {
@@ -76,11 +80,11 @@ function entryHooks(entry, extra = {}) {
 
 function mockResolver(html, rules) {
   const doc = buildDocumentFromHtml(html);
-  const resolver = new StyleResolver({});
-  resolver.setRules(rules);
+  const resolver = createKernelTestHarness(rules);
   resolver.resolveTree(doc.documentElement, { viewport: VP });
-  const hooks = createResolverLayoutHooks(resolver, { viewport: VP });
-  return { doc, hooks };
+  const view = createStyleKernelResolverView(resolver.kernel, { omit: ['resolveNode'] });
+  const hooks = createResolverLayoutHooks(view, { viewport: VP });
+  return { doc, hooks, resolver };
 }
 
 function decls(selector, pairs, order = 0) {
