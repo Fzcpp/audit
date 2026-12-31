@@ -271,6 +271,175 @@ export const ANIMATION_DIRECTION_KEYWORDS = Object.freeze(['normal', 'reverse', 
 export const ANIMATION_FILL_MODE_KEYWORDS = Object.freeze(['none', 'forwards', 'backwards', 'both']);
 export const ANIMATION_PLAY_STATE_KEYWORDS = Object.freeze(['running', 'paused']);
 
+// VB0 pure-leaf tables mirrored verbatim from the air-style values module so
+// production consumers can move onto air-contracts without importing air-style.
+export const ANIMATION_LONGHAND_PROPS = Object.freeze([
+  'animation-name', 'animation-duration', 'animation-delay',
+  'animation-timing-function', 'animation-iteration-count', 'animation-direction',
+  'animation-fill-mode', 'animation-play-state',
+]);
+export const TRANSITION_LONGHAND_PROPS = Object.freeze([
+  'transition-property', 'transition-duration', 'transition-delay', 'transition-timing-function',
+]);
+
+const SHORTHAND_PROPS = Object.freeze([
+  'margin',
+  'padding',
+  'inset',
+  'margin-inline',
+  'margin-block',
+  'padding-inline',
+  'padding-block',
+  'inset-inline',
+  'inset-block',
+  'border-width',
+  'border-radius',
+  'border',
+  'border-top',
+  'border-right',
+  'border-bottom',
+  'border-left',
+  'flex',
+  'font',
+  'gap',
+  'grid-gap',
+  'background',
+  'text-stroke',
+  'overflow',
+  'place-items',
+  'place-self',
+  'grid-column',
+  'grid-row',
+  'grid-area',
+  'grid-template',
+  'animation',
+  'transition',
+]);
+
+const SHORTHAND_SET = new Set(SHORTHAND_PROPS);
+
+const TRBL_SHORTHANDS = Object.freeze({
+  margin: ['margin-top', 'margin-right', 'margin-bottom', 'margin-left'],
+  padding: ['padding-top', 'padding-right', 'padding-bottom', 'padding-left'],
+  inset: ['top', 'right', 'bottom', 'left'],
+  'border-width': ['border-top-width', 'border-right-width', 'border-bottom-width', 'border-left-width'],
+  'border-radius': ['border-top-left-radius', 'border-top-right-radius', 'border-bottom-right-radius', 'border-bottom-left-radius'],
+});
+
+const LOGICAL_SHORTHAND_PROPS = Object.freeze([
+  'margin-inline', 'margin-block',
+  'padding-inline', 'padding-block',
+  'inset-inline', 'inset-block',
+]);
+
+const shorthandLonghandsCache = new Map();
+const SHORTHAND_LONGHANDS_CACHE_LIMIT = 512;
+
+function logicalShorthandLonghands(prop) {
+  const p = String(prop).trim().toLowerCase();
+  switch (p) {
+    case 'margin-inline': return ['margin-inline-start', 'margin-inline-end'];
+    case 'margin-block': return ['margin-block-start', 'margin-block-end'];
+    case 'padding-inline': return ['padding-inline-start', 'padding-inline-end'];
+    case 'padding-block': return ['padding-block-start', 'padding-block-end'];
+    case 'inset-inline': return ['inset-inline-start', 'inset-inline-end'];
+    case 'inset-block': return ['inset-block-start', 'inset-block-end'];
+    default: return [p];
+  }
+}
+
+function shorthandLonghandsUncached(p) {
+  if (LOGICAL_SHORTHAND_PROPS.includes(p)) return logicalShorthandLonghands(p);
+  if (TRBL_SHORTHANDS[p]) return TRBL_SHORTHANDS[p].slice();
+  if (p === 'border' || p === 'border-top' || p === 'border-right' || p === 'border-bottom' || p === 'border-left') {
+    const sides = p === 'border' ? ['top', 'right', 'bottom', 'left'] : [p.slice('border-'.length)];
+    const out = [];
+    for (const side of sides) out.push(`border-${side}-width`, `border-${side}-style`, `border-${side}-color`);
+    return out;
+  }
+  if (p === 'flex') return ['flex-grow', 'flex-shrink', 'flex-basis'];
+  if (p === 'gap' || p === 'grid-gap') return ['row-gap', 'column-gap'];
+  if (p === 'overflow') return ['overflow-x', 'overflow-y'];
+  if (p === 'font') return ['font-style', 'font-weight', 'font-size', 'line-height', 'font-family'];
+  if (p === 'background') return [
+    'background-image', 'background-position', 'background-size',
+    'background-repeat', 'background-attachment', 'background-origin',
+    'background-clip', 'background-color',
+  ];
+  if (p === 'text-stroke') return ['text-stroke-width', 'text-stroke-color'];
+  if (p === 'place-items') return ['align-items', 'justify-items'];
+  if (p === 'place-self') return ['align-self', 'justify-self'];
+  if (p === 'grid-column') return ['grid-column-start', 'grid-column-end'];
+  if (p === 'grid-row') return ['grid-row-start', 'grid-row-end'];
+  if (p === 'grid-area') return ['grid-row-start', 'grid-column-start', 'grid-row-end', 'grid-column-end'];
+  if (p === 'grid-template') return ['grid-template-rows', 'grid-template-columns'];
+  if (p === 'animation') return ANIMATION_LONGHAND_PROPS.slice();
+  if (p === 'transition') return TRANSITION_LONGHAND_PROPS.slice();
+  return [p];
+}
+
+/**
+ * Whether `prop` is one of the 31 CSS shorthands expanded by `shorthandLonghands`
+ * (case-insensitive; non-string inputs fall back to `String(prop).toLowerCase()`
+ * exactly like the air-style `isShorthand`).
+ *
+ * @param {*} prop
+ * @returns {boolean}
+ */
+export function isShorthand(prop) {
+  if (typeof prop === 'string') {
+    if (SHORTHAND_SET.has(prop)) return true;
+    const lower = prop.toLowerCase();
+    return lower !== prop && SHORTHAND_SET.has(lower);
+  }
+  return SHORTHAND_SET.has(String(prop).toLowerCase());
+}
+
+/**
+ * Static list of longhand property names produced by a shorthand (or `[prop]`
+ * for a longhand / unknown property). Mirrored verbatim from the air-style
+ * `shorthandLonghands` (including the 512-entry cache and fresh-copy return so
+ * callers can mutate the result freely).
+ *
+ * @param {*} prop kebab-case property name
+ * @returns {string[]}
+ */
+export function shorthandLonghands(prop) {
+  const key = String(prop).toLowerCase();
+  const hit = shorthandLonghandsCache.get(key);
+  if (hit !== undefined) return hit.slice();
+  const result = shorthandLonghandsUncached(key);
+  if (shorthandLonghandsCache.size >= SHORTHAND_LONGHANDS_CACHE_LIMIT) shorthandLonghandsCache.clear();
+  shorthandLonghandsCache.set(key, result);
+  return result.slice();
+}
+
+const TEXT_OVERFLOW_MAX_TEXT_LENGTH = 4096;
+
+/**
+ * Normalize a raw `text-overflow` token to `'clip' | 'ellipsis' | null`
+ * (trim + lowercase + strip trailing `!important`; non-strings, >4096 chars and
+ * non-keyword tokens yield null). Mirrored verbatim from the air-style
+ * `parseTextOverflow`. Never throws.
+ *
+ * @param {*} text
+ * @returns {'clip'|'ellipsis'|null}
+ */
+export function parseTextOverflow(text) {
+  if (typeof text !== 'string') return null;
+  if (text.length > TEXT_OVERFLOW_MAX_TEXT_LENGTH) return null;
+  let token;
+  try {
+    token = text.trim().toLowerCase();
+  } catch {
+    return null;
+  }
+  if (token.endsWith('!important')) {
+    token = token.slice(0, -10).replace(/[\s\uFEFF]+$/, '');
+  }
+  return token === 'clip' ? 'clip' : (token === 'ellipsis' ? 'ellipsis' : null);
+}
+
 const ANIMATION_ACCEPTED_FIELDS = Object.freeze([...ANIMATION_FIELDS, 'property']);
 const CSS_PROPERTY_NAME_RE = /^(?:--[A-Za-z0-9_-]+|-?[A-Za-z][A-Za-z0-9-]*)$/;
 // Mirrors the CSS value parser's CSS_IDENT_RE (animation-name grammar): optional leading
