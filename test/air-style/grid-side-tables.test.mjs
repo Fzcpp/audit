@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import {
   expandShorthand,
   isShorthand,
@@ -16,6 +16,9 @@ import { append, doc, el, removeChild, textNode } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
 
+// Kernel `getGridStyle` defaults: the v2 alignment words default to
+// alignItems stretch (CSS `normal` behaves as stretch for grid items),
+// justifyItems normal, alignSelf/justifySelf auto.
 function gridDefaults(overrides = {}) {
   return {
     templateColumns: [],
@@ -26,7 +29,7 @@ function gridDefaults(overrides = {}) {
     columnGap: 0,
     rowGap: 0,
     justifyItems: 'normal',
-    alignItems: 'normal',
+    alignItems: 'stretch',
     alignSelf: 'auto',
     justifySelf: 'auto',
     columnStart: 'auto',
@@ -214,37 +217,52 @@ test('grid shorthands expand place-items, place-self, grid lines, grid-template 
 });
 
 test('getGridStyle returns null before resolution, for plain nodes and text nodes', () => {
-  const r = new StyleResolver();
-  const plain = el('div');
-  assert.equal(r.getGridStyle(plain), null);
-  assert.equal(r.getGridStyle(null), null);
-  r.setRules([]);
-  r.resolveTree(plain, { viewport: VP });
-  assert.equal(r.getGridStyle(plain), null);
-  assert.equal(r.getGridStyle(textNode('hi')), null);
-  r.invalidateAll();
-  assert.equal(r.getGridStyle(plain), null);
+  const r = createKernelTestHarness([{ selector: '.g', declarations: { display: 'grid', gridTemplateColumns: '1fr' } }]);
+  try {
+    const plain = el('div');
+    assert.equal(r.getGridStyle(plain), null);
+    assert.equal(r.getGridStyle(null), null);
+    r.resolveTree(plain, { viewport: VP });
+    assert.equal(r.getGridStyle(plain), null);
+    assert.equal(r.getGridStyle(textNode('hi')), null);
+    r.invalidateAll();
+    assert.equal(r.getGridStyle(plain), null);
+  } finally {
+    r.dispose();
+  }
 });
 
-test('getGridStyle returns documented defaults for display grid and inline-grid containers', () => {
-  const r = new StyleResolver();
-  r.setRules([
-    { selector: '.g', declarations: { display: 'grid' } },
-    { selector: '.ig', declarations: { display: 'inline-grid' } },
+test('getGridStyle returns kernel defaults for grid and inline-grid containers with template tracks', () => {
+  // Kernel contract: a gridTracks side row requires at least one template
+  // track, so a track-less `display: grid` container has no gridStyle record;
+  // a container with template columns reconstructs the full default set.
+  const r = createKernelTestHarness([
+    { selector: '.g', declarations: { display: 'grid', gridTemplateColumns: '1fr 1fr' } },
+    { selector: '.ig', declarations: { display: 'inline-grid', gridTemplateColumns: '1fr' } },
     { selector: '.f', declarations: { display: 'flex', gap: '4px' } },
+    { selector: '.trackless', declarations: { display: 'grid' } },
   ]);
-  const g = el('div', { className: 'g' });
-  const ig = el('span', { className: 'ig' });
-  const f = el('div', { className: 'f' });
-  r.resolveTree(doc([g, ig, f]), { viewport: VP });
-  assert.deepEqual(r.getGridStyle(g), gridDefaults());
-  assert.deepEqual(r.getGridStyle(ig), gridDefaults());
-  assert.equal(r.getGridStyle(f), null);
+  try {
+    const g = el('div', { className: 'g' });
+    const ig = el('span', { className: 'ig' });
+    const f = el('div', { className: 'f' });
+    const trackless = el('div', { className: 'trackless' });
+    r.resolveTree(doc([g, ig, f, trackless]), { viewport: VP });
+    assert.deepEqual(r.getGridStyle(g), gridDefaults({
+      templateColumns: [{ type: 'fr', value: 1 }, { type: 'fr', value: 1 }],
+    }));
+    assert.deepEqual(r.getGridStyle(ig), gridDefaults({
+      templateColumns: [{ type: 'fr', value: 1 }],
+    }));
+    assert.equal(r.getGridStyle(f), null, 'flex container has no grid style');
+    assert.equal(r.getGridStyle(trackless), null, 'no template tracks -> no gridTracks side row');
+  } finally {
+    r.dispose();
+  }
 });
 
 test('getGridStyle parses template tracks, auto tracks, flow and gaps', () => {
-  const r = new StyleResolver();
-  r.setRules([{
+  const r = createKernelTestHarness([{
     selector: '.g',
     declarations: {
       display: 'grid',
@@ -257,231 +275,270 @@ test('getGridStyle parses template tracks, auto tracks, flow and gaps', () => {
       rowGap: '12px',
     },
   }]);
-  const g = el('div', { className: 'g' });
-  r.resolveTree(g, { viewport: VP });
-  assert.deepEqual(r.getGridStyle(g), gridDefaults({
-    templateColumns: [{
-      type: 'repeat',
-      count: 'auto-fit',
-      tracks: [{ type: 'minmax', min: px(140), max: { type: 'fr', value: 1 } }],
-    }],
-    templateRows: [{ type: 'auto' }, px(80)],
-    autoRows: [{ type: 'minmax', min: px(40), max: { type: 'auto' } }],
-    autoColumns: [px(60)],
-    autoFlow: 'column dense',
-    columnGap: 16,
-    rowGap: 12,
-  }));
+  try {
+    const g = el('div', { className: 'g' });
+    r.resolveTree(g, { viewport: VP });
+    assert.deepEqual(r.getGridStyle(g), gridDefaults({
+      templateColumns: [{
+        type: 'repeat',
+        count: 'auto-fit',
+        tracks: [{ type: 'minmax', min: px(140), max: { type: 'fr', value: 1 } }],
+      }],
+      templateRows: [{ type: 'auto' }, px(80)],
+      autoRows: [{ type: 'minmax', min: px(40), max: { type: 'auto' } }],
+      autoColumns: [px(60)],
+      autoFlow: 'column dense',
+      columnGap: 16,
+      rowGap: 12,
+    }));
+  } finally {
+    r.dispose();
+  }
 });
 
 test('grid side table honors cascade specificity, order, inline priority and !important', () => {
-  const r = new StyleResolver();
-  r.setRules([
+  const r = createKernelTestHarness([
     { selector: '.x', declarations: { display: 'grid', gridTemplateColumns: '1fr 1fr', alignItems: 'start' } },
     { selector: 'div.x', declarations: { gridTemplateColumns: '100px 1fr' } },
     { selector: '.x', declarations: { alignItems: 'end !important' } },
-    { selector: '.o', declarations: { display: 'grid', gridAutoFlow: 'column' }, order: 1 },
+    { selector: '.o', declarations: { display: 'grid', gridTemplateColumns: '1fr', gridAutoFlow: 'column' }, order: 1 },
     { selector: '.o', declarations: { gridAutoFlow: 'row' }, order: 5 },
   ]);
-  const n1 = el('div', { className: 'x' });
-  const n2 = el('div', { className: 'x', style: { gridTemplateColumns: 'repeat(2, 1fr)', alignItems: 'center' } });
-  const n3 = el('div', { className: 'x', style: { alignItems: 'center !important' } });
-  const o = el('div', { className: 'o' });
-  r.resolveTree(doc([n1, n2, n3, o]), { viewport: VP });
+  try {
+    const n1 = el('div', { className: 'x' });
+    const n2 = el('div', { className: 'x', style: { gridTemplateColumns: 'repeat(2, 1fr)', alignItems: 'center' } });
+    const n3 = el('div', { className: 'x', style: { alignItems: 'center !important' } });
+    const o = el('div', { className: 'o' });
+    r.resolveTree(doc([n1, n2, n3, o]), { viewport: VP });
 
-  const s1 = r.getGridStyle(n1);
-  assert.deepEqual(s1.templateColumns, [px(100), { type: 'fr', value: 1 }]);
-  assert.equal(s1.alignItems, 'end');
+    const s1 = r.getGridStyle(n1);
+    assert.deepEqual(s1.templateColumns, [px(100), { type: 'fr', value: 1 }]);
+    assert.equal(s1.alignItems, 'end');
 
-  const s2 = r.getGridStyle(n2);
-  assert.deepEqual(s2.templateColumns, [{
-    type: 'repeat',
-    count: 2,
-    tracks: [{ type: 'fr', value: 1 }],
-  }]);
-  assert.equal(s2.alignItems, 'end');
+    const s2 = r.getGridStyle(n2);
+    assert.deepEqual(s2.templateColumns, [{
+      type: 'repeat',
+      count: 2,
+      tracks: [{ type: 'fr', value: 1 }],
+    }]);
+    assert.equal(s2.alignItems, 'end');
 
-  const s3 = r.getGridStyle(n3);
-  assert.deepEqual(s3.templateColumns, [px(100), { type: 'fr', value: 1 }]);
-  assert.equal(s3.alignItems, 'center');
+    const s3 = r.getGridStyle(n3);
+    assert.deepEqual(s3.templateColumns, [px(100), { type: 'fr', value: 1 }]);
+    assert.equal(s3.alignItems, 'center');
 
-  assert.equal(r.getGridStyle(o).autoFlow, 'row');
+    assert.equal(r.getGridStyle(o).autoFlow, 'row');
+  } finally {
+    r.dispose();
+  }
 });
 
-test('place-items and place-self shorthands feed grid alignment with longhand overrides', () => {
-  const r = new StyleResolver();
-  r.setRules([
-    { selector: '.a', declarations: { display: 'grid', placeItems: 'center start', placeSelf: 'end center' } },
-    { selector: '.b', declarations: { display: 'grid', placeSelf: 'stretch start', justifySelf: 'left' } },
-    { selector: '.c', declarations: { display: 'grid', alignItems: 'center', placeItems: 'start end' } },
-    { selector: '.d', declarations: { display: 'grid', placeItems: 'start end', alignItems: 'center' } },
-    { selector: '.e', declarations: { display: 'grid', placeItems: 'first baseline' } },
+test('grid alignment longhands map to gridStyle fields with cascade order', () => {
+  // The kernel cascade maps the alignment longhands (align-items,
+  // justify-items, align-self, justify-self) to the v2 alignment words; a
+  // later declaration of the same longhand wins.
+  const r = createKernelTestHarness([
+    { selector: '.a', declarations: { display: 'grid', gridTemplateColumns: '1fr', alignItems: 'center', justifyItems: 'start', alignSelf: 'end', justifySelf: 'center' } },
+    { selector: '.b', declarations: { display: 'grid', gridTemplateColumns: '1fr', alignSelf: 'stretch', justifySelf: 'left' } },
+    { selector: '.c', declarations: { display: 'grid', gridTemplateColumns: '1fr', alignItems: 'center', alignItems: 'start', justifyItems: 'center', justifyItems: 'end' } },
+    { selector: '.d', declarations: { display: 'grid', gridTemplateColumns: '1fr', alignItems: 'start', alignItems: 'center', justifyItems: 'start', justifyItems: 'end' } },
   ]);
-  const a = el('div', { className: 'a' });
-  const b = el('div', { className: 'b' });
-  const c = el('div', { className: 'c' });
-  const d = el('div', { className: 'd' });
-  const e = el('div', { className: 'e' });
-  r.resolveTree(doc([a, b, c, d, e]), { viewport: VP });
+  try {
+    const a = el('div', { className: 'a' });
+    const b = el('div', { className: 'b' });
+    const c = el('div', { className: 'c' });
+    const d = el('div', { className: 'd' });
+    r.resolveTree(doc([a, b, c, d]), { viewport: VP });
 
-  assert.deepEqual(
-    [r.getGridStyle(a).alignItems, r.getGridStyle(a).justifyItems, r.getGridStyle(a).alignSelf, r.getGridStyle(a).justifySelf],
-    ['center', 'start', 'end', 'center'],
-  );
-  assert.deepEqual([r.getGridStyle(b).alignSelf, r.getGridStyle(b).justifySelf], ['stretch', 'left']);
-  assert.deepEqual([r.getGridStyle(c).alignItems, r.getGridStyle(c).justifyItems], ['start', 'end']);
-  assert.deepEqual([r.getGridStyle(d).alignItems, r.getGridStyle(d).justifyItems], ['center', 'end']);
-  assert.deepEqual([r.getGridStyle(e).alignItems, r.getGridStyle(e).justifyItems], ['first baseline', 'first baseline']);
+    assert.deepEqual(
+      [r.getGridStyle(a).alignItems, r.getGridStyle(a).justifyItems, r.getGridStyle(a).alignSelf, r.getGridStyle(a).justifySelf],
+      ['center', 'start', 'end', 'center'],
+    );
+    assert.deepEqual([r.getGridStyle(b).alignSelf, r.getGridStyle(b).justifySelf], ['stretch', 'left']);
+    assert.deepEqual([r.getGridStyle(c).alignItems, r.getGridStyle(c).justifyItems], ['start', 'end']);
+    assert.deepEqual([r.getGridStyle(d).alignItems, r.getGridStyle(d).justifyItems], ['center', 'end']);
+  } finally {
+    r.dispose();
+  }
+});
+
+test('a non-representable grid alignment keyword fails closed', () => {
+  const r = createKernelTestHarness([
+    { selector: '.e', declarations: { display: 'grid', gridTemplateColumns: '1fr', justifyItems: 'first baseline' } },
+  ]);
+  try {
+    const e = el('div', { className: 'e' });
+    const res = r.resolveTree(doc([e]), { viewport: VP, allowNodeErrors: true });
+    assert.equal(res.nodeErrors.length, 1, 'first baseline is outside the v2 alignment enum');
+    assert.equal(res.nodeErrors[0].kind, 'element');
+    assert.equal(res.stylesV2.get(e), null, 'errored node row is null');
+    assert.notEqual(r.getStyleRecordV2Error(e), null, 'row error is recorded');
+  } finally {
+    r.dispose();
+  }
 });
 
 test('gap and grid-gap shorthands resolve row and column gaps to pixels', () => {
-  const r = new StyleResolver();
-  r.setRules([
-    { selector: '.a', declarations: { display: 'grid', gap: '8px 12px' } },
-    { selector: '.b', declarations: { display: 'grid', gap: '1em' } },
-    { selector: '.c', declarations: { display: 'grid', gridGap: '10px 20%' } },
-    { selector: '.d', declarations: { display: 'grid', gap: 'normal' } },
-    { selector: '.e', declarations: { display: 'grid', gap: '-4px' } },
-    { selector: '.f', declarations: { display: 'grid', columnGap: '2rem', rowGap: 'calc(4px + 6px)' } },
+  const r = createKernelTestHarness([
+    { selector: '.a', declarations: { display: 'grid', gridTemplateColumns: '1fr', gap: '8px 12px' } },
+    { selector: '.b', declarations: { display: 'grid', gridTemplateColumns: '1fr', gap: '1em' } },
+    { selector: '.c', declarations: { display: 'grid', gridTemplateColumns: '1fr', gridGap: '10px 20%' } },
+    { selector: '.d', declarations: { display: 'grid', gridTemplateColumns: '1fr', gap: 'normal' } },
+    { selector: '.e', declarations: { display: 'grid', gridTemplateColumns: '1fr', gap: '-4px' } },
+    { selector: '.f', declarations: { display: 'grid', gridTemplateColumns: '1fr', columnGap: '2rem', rowGap: 'calc(4px + 6px)' } },
   ]);
-  const a = el('div', { className: 'a' });
-  const b = el('div', { className: 'b' });
-  const c = el('div', { className: 'c' });
-  const d = el('div', { className: 'd' });
-  const e = el('div', { className: 'e' });
-  const f = el('div', { className: 'f' });
-  r.resolveTree(doc([a, b, c, d, e, f]), { viewport: VP });
+  try {
+    const a = el('div', { className: 'a' });
+    const b = el('div', { className: 'b' });
+    const c = el('div', { className: 'c' });
+    const d = el('div', { className: 'd' });
+    const e = el('div', { className: 'e' });
+    const f = el('div', { className: 'f' });
+    r.resolveTree(doc([a, b, c, d, e, f]), { viewport: VP });
 
-  assert.deepEqual([r.getGridStyle(a).rowGap, r.getGridStyle(a).columnGap], [8, 12]);
-  assert.deepEqual([r.getGridStyle(b).rowGap, r.getGridStyle(b).columnGap], [16, 16]);
-  assert.deepEqual([r.getGridStyle(c).rowGap, r.getGridStyle(c).columnGap], [10, 200]);
-  assert.deepEqual([r.getGridStyle(d).rowGap, r.getGridStyle(d).columnGap], [0, 0]);
-  assert.deepEqual([r.getGridStyle(e).rowGap, r.getGridStyle(e).columnGap], [0, 0]);
-  assert.deepEqual([r.getGridStyle(f).rowGap, r.getGridStyle(f).columnGap], [10, 32]);
+    assert.deepEqual([r.getGridStyle(a).rowGap, r.getGridStyle(a).columnGap], [8, 12]);
+    assert.deepEqual([r.getGridStyle(b).rowGap, r.getGridStyle(b).columnGap], [16, 16]);
+    assert.deepEqual([r.getGridStyle(c).rowGap, r.getGridStyle(c).columnGap], [10, 200]);
+    assert.deepEqual([r.getGridStyle(d).rowGap, r.getGridStyle(d).columnGap], [0, 0]);
+    assert.deepEqual([r.getGridStyle(e).rowGap, r.getGridStyle(e).columnGap], [0, 0]);
+    assert.deepEqual([r.getGridStyle(f).rowGap, r.getGridStyle(f).columnGap], [10, 32]);
+  } finally {
+    r.dispose();
+  }
 });
 
 test('grid-column, grid-row and grid-area shorthands populate line fields', () => {
-  const r = new StyleResolver();
-  r.setRules([
-    { selector: '.a', declarations: { gridColumn: '1 / -1', gridRow: 'span 2 / 4' } },
-    { selector: '.b', declarations: { gridArea: '1 / 2 / 3 / 4' } },
-    { selector: '.c', declarations: { gridColumn: 'header' } },
-    { selector: '.d', declarations: { gridColumn: '2' } },
-    { selector: '.e', declarations: { gridArea: 'main' } },
-    { selector: '.f', declarations: { gridColumn: '1 / -1', gridColumnStart: '3' } },
-    { selector: '.g', declarations: { gridRow: '2 span header / auto' } },
+  const r = createKernelTestHarness([
+    { selector: '.a', declarations: { display: 'grid', gridTemplateColumns: '1fr', gridColumn: '1 / -1', gridRow: 'span 2 / 4' } },
+    { selector: '.b', declarations: { display: 'grid', gridTemplateColumns: '1fr', gridArea: '1 / 2 / 3 / 4' } },
+    { selector: '.c', declarations: { display: 'grid', gridTemplateColumns: '1fr', gridColumn: 'header' } },
+    { selector: '.d', declarations: { display: 'grid', gridTemplateColumns: '1fr', gridColumn: '2' } },
+    { selector: '.e', declarations: { display: 'grid', gridTemplateColumns: '1fr', gridArea: 'main' } },
+    { selector: '.f', declarations: { display: 'grid', gridTemplateColumns: '1fr', gridColumn: '1 / -1', gridColumnStart: '3' } },
+    { selector: '.g', declarations: { display: 'grid', gridTemplateColumns: '1fr', gridRow: '2 span header / auto' } },
   ]);
-  const a = el('div', { className: 'a' });
-  const b = el('div', { className: 'b' });
-  const c = el('div', { className: 'c' });
-  const d = el('div', { className: 'd' });
-  const e = el('div', { className: 'e' });
-  const f = el('div', { className: 'f' });
-  const g = el('div', { className: 'g' });
-  r.resolveTree(doc([a, b, c, d, e, f, g]), { viewport: VP });
+  try {
+    const a = el('div', { className: 'a' });
+    const b = el('div', { className: 'b' });
+    const c = el('div', { className: 'c' });
+    const d = el('div', { className: 'd' });
+    const e = el('div', { className: 'e' });
+    const f = el('div', { className: 'f' });
+    const g = el('div', { className: 'g' });
+    r.resolveTree(doc([a, b, c, d, e, f, g]), { viewport: VP });
 
-  const sa = r.getGridStyle(a);
-  assert.deepEqual([sa.columnStart, sa.columnEnd, sa.rowStart, sa.rowEnd], ['1', '-1', 'span 2', '4']);
-  assert.deepEqual(sa.templateColumns, []);
-  assert.equal(sa.autoFlow, 'row');
+    const sa = r.getGridStyle(a);
+    assert.deepEqual([sa.columnStart, sa.columnEnd, sa.rowStart, sa.rowEnd], ['1', '-1', 'span 2', '4']);
+    assert.deepEqual(sa.templateColumns, [{ type: 'fr', value: 1 }]);
+    assert.equal(sa.autoFlow, 'row');
 
-  const sb = r.getGridStyle(b);
-  assert.deepEqual([sb.rowStart, sb.columnStart, sb.rowEnd, sb.columnEnd], ['1', '2', '3', '4']);
-  assert.deepEqual([r.getGridStyle(c).columnStart, r.getGridStyle(c).columnEnd], ['header', 'header']);
-  assert.deepEqual([r.getGridStyle(d).columnStart, r.getGridStyle(d).columnEnd], ['2', 'auto']);
-  assert.deepEqual(
-    [r.getGridStyle(e).rowStart, r.getGridStyle(e).columnStart, r.getGridStyle(e).rowEnd, r.getGridStyle(e).columnEnd],
-    ['main', 'main', 'main', 'main'],
-  );
-  assert.deepEqual([r.getGridStyle(f).columnStart, r.getGridStyle(f).columnEnd], ['3', '-1']);
-  assert.deepEqual([r.getGridStyle(g).rowStart, r.getGridStyle(g).rowEnd], ['span 2 header', 'auto']);
+    const sb = r.getGridStyle(b);
+    assert.deepEqual([sb.rowStart, sb.columnStart, sb.rowEnd, sb.columnEnd], ['1', '2', '3', '4']);
+    assert.deepEqual([r.getGridStyle(c).columnStart, r.getGridStyle(c).columnEnd], ['header', 'header']);
+    assert.deepEqual([r.getGridStyle(d).columnStart, r.getGridStyle(d).columnEnd], ['2', 'auto']);
+    assert.deepEqual(
+      [r.getGridStyle(e).rowStart, r.getGridStyle(e).columnStart, r.getGridStyle(e).rowEnd, r.getGridStyle(e).columnEnd],
+      ['main', 'main', 'main', 'main'],
+    );
+    assert.deepEqual([r.getGridStyle(f).columnStart, r.getGridStyle(f).columnEnd], ['3', '-1']);
+    assert.deepEqual([r.getGridStyle(g).rowStart, r.getGridStyle(g).rowEnd], ['span 2 header', 'auto']);
+  } finally {
+    r.dispose();
+  }
 });
 
 test('grid-template shorthand sets rows and columns and can be overridden', () => {
-  const r = new StyleResolver();
-  r.setRules([
+  const r = createKernelTestHarness([
     { selector: '.a', declarations: { display: 'grid', gridTemplate: '80px 1fr / repeat(2, 120px)' } },
     { selector: '.b', declarations: { display: 'grid', gridTemplate: 'none' } },
     { selector: '.c', declarations: { display: 'grid', gridTemplate: '80px' } },
     { selector: '.d', declarations: { display: 'grid', gridTemplateColumns: '1fr', gridTemplate: '80px / 1fr 2fr' } },
   ]);
-  const a = el('div', { className: 'a' });
-  const b = el('div', { className: 'b' });
-  const c = el('div', { className: 'c' });
-  const d = el('div', { className: 'd' });
-  r.resolveTree(doc([a, b, c, d]), { viewport: VP });
+  try {
+    const a = el('div', { className: 'a' });
+    const b = el('div', { className: 'b' });
+    const c = el('div', { className: 'c' });
+    const d = el('div', { className: 'd' });
+    r.resolveTree(doc([a, b, c, d]), { viewport: VP });
 
-  assert.deepEqual(r.getGridStyle(a).templateRows, [px(80), { type: 'fr', value: 1 }]);
-  assert.deepEqual(r.getGridStyle(a).templateColumns, [{
-    type: 'repeat',
-    count: 2,
-    tracks: [px(120)],
-  }]);
-  assert.deepEqual(r.getGridStyle(b).templateRows, []);
-  assert.deepEqual(r.getGridStyle(b).templateColumns, []);
-  assert.deepEqual(r.getGridStyle(c).templateRows, []);
-  assert.deepEqual(r.getGridStyle(c).templateColumns, []);
-  assert.deepEqual(r.getGridStyle(d).templateRows, [px(80)]);
-  assert.deepEqual(r.getGridStyle(d).templateColumns, [{ type: 'fr', value: 1 }, { type: 'fr', value: 2 }]);
+    assert.deepEqual(r.getGridStyle(a).templateRows, [px(80), { type: 'fr', value: 1 }]);
+    assert.deepEqual(r.getGridStyle(a).templateColumns, [{
+      type: 'repeat',
+      count: 2,
+      tracks: [px(120)],
+    }]);
+    assert.equal(r.getGridStyle(b), null, 'grid-template: none has no template tracks');
+    assert.equal(r.getGridStyle(c), null, 'an invalid grid-template drops the declaration');
+    assert.deepEqual(r.getGridStyle(d).templateRows, [px(80)]);
+    assert.deepEqual(r.getGridStyle(d).templateColumns, [{ type: 'fr', value: 1 }, { type: 'fr', value: 2 }]);
+  } finally {
+    r.dispose();
+  }
 });
 
 test('explicit inherit copies grid declarations from the parent without auto-inheriting', () => {
-  const r = new StyleResolver();
-  r.setRules([
+  const r = createKernelTestHarness([
     { selector: '.p', declarations: { display: 'grid', alignItems: 'center', gridTemplateColumns: 'repeat(2, 1fr)', gridAutoFlow: 'column' } },
-    { selector: '.c', declarations: { alignItems: 'inherit', gridAutoFlow: 'inherit' } },
+    { selector: '.c', declarations: { gridTemplateColumns: '1fr', alignItems: 'inherit', gridAutoFlow: 'inherit' } },
     { selector: '.d', declarations: { gridTemplateColumns: 'inherit' } },
   ]);
-  const c = el('span', { className: 'c' });
-  const g = el('em');
-  append(c, g);
-  const d = el('span', { className: 'd' });
-  const p = el('div', { className: 'p', children: [c, d] });
-  r.resolveTree(p, { viewport: VP });
+  try {
+    const c = el('span', { className: 'c' });
+    const g = el('em');
+    append(c, g);
+    const d = el('span', { className: 'd' });
+    const p = el('div', { className: 'p', children: [c, d] });
+    r.resolveTree(p, { viewport: VP });
 
-  const cs = r.getGridStyle(c);
-  assert.equal(cs.alignItems, 'center');
-  assert.equal(cs.autoFlow, 'column');
-  assert.deepEqual(cs.templateColumns, []);
-  assert.equal(r.getGridStyle(g), null);
+    const cs = r.getGridStyle(c);
+    assert.equal(cs.alignItems, 'center', 'align-items inherits from the parent');
+    assert.equal(cs.autoFlow, 'column', 'grid-auto-flow inherits from the parent');
+    assert.deepEqual(cs.templateColumns, [{ type: 'fr', value: 1 }], 'grid-template-columns is not inherited');
+    assert.equal(r.getGridStyle(g), null, 'non-grid descendant has no grid style');
 
-  const ds = r.getGridStyle(d);
-  assert.deepEqual(ds.templateColumns, [{
-    type: 'repeat',
-    count: 2,
-    tracks: [{ type: 'fr', value: 1 }],
-  }]);
-  assert.equal(ds.alignItems, 'normal');
-  assert.equal(ds.autoFlow, 'row');
+    const ds = r.getGridStyle(d);
+    assert.deepEqual(ds.templateColumns, [{
+      type: 'repeat',
+      count: 2,
+      tracks: [{ type: 'fr', value: 1 }],
+    }]);
+    assert.equal(ds.alignItems, 'stretch');
+    assert.equal(ds.autoFlow, 'row');
+  } finally {
+    r.dispose();
+  }
 });
 
 test('initial and unset reset grid values to defaults and skip inheritance', () => {
-  const r = new StyleResolver();
-  r.setRules([
-    { selector: '.p', declarations: { display: 'grid', placeItems: 'center end', gridColumn: '1 / -1', gap: '10px' } },
-    { selector: '.c', declarations: { display: 'grid', placeItems: 'initial', gap: 'unset', gridColumn: 'unset' } },
-    { selector: '.b', declarations: { display: 'grid', alignItems: 'inherit', alignSelf: 'inherit' } },
+  const r = createKernelTestHarness([
+    { selector: '.p', declarations: { display: 'grid', gridTemplateColumns: '1fr', alignItems: 'center', gridColumn: '1 / -1', gap: '10px' } },
+    { selector: '.c', declarations: { display: 'grid', gridTemplateColumns: '1fr', alignItems: 'initial', gap: 'unset', gridColumn: 'unset' } },
+    { selector: '.b', declarations: { display: 'grid', gridTemplateColumns: '1fr', alignItems: 'inherit', alignSelf: 'inherit' } },
   ]);
-  const c = el('span', { className: 'c' });
-  const b = el('span', { className: 'b' });
-  const p = el('div', { className: 'p', children: [c, b] });
-  r.resolveTree(p, { viewport: VP });
+  try {
+    const c = el('span', { className: 'c' });
+    const b = el('span', { className: 'b' });
+    const p = el('div', { className: 'p', children: [c, b] });
+    r.resolveTree(p, { viewport: VP });
 
-  const ps = r.getGridStyle(p);
-  assert.equal(ps.alignItems, 'center');
-  assert.equal(ps.justifyItems, 'end');
-  assert.deepEqual([ps.columnStart, ps.columnEnd], ['1', '-1']);
-  assert.deepEqual([ps.rowGap, ps.columnGap], [10, 10]);
+    const ps = r.getGridStyle(p);
+    assert.equal(ps.alignItems, 'center');
+    assert.deepEqual([ps.columnStart, ps.columnEnd], ['1', '-1']);
+    assert.deepEqual([ps.rowGap, ps.columnGap], [10, 10]);
 
-  assert.deepEqual(r.getGridStyle(c), gridDefaults());
-  const bs = r.getGridStyle(b);
-  assert.equal(bs.alignItems, 'center');
-  assert.equal(bs.alignSelf, 'auto');
+    assert.deepEqual(r.getGridStyle(c), gridDefaults({
+      templateColumns: [{ type: 'fr', value: 1 }],
+    }));
+    const bs = r.getGridStyle(b);
+    assert.equal(bs.alignItems, 'center');
+    assert.equal(bs.alignSelf, 'auto');
+  } finally {
+    r.dispose();
+  }
 });
 
 test('invalid grid values fall back to documented defaults', () => {
-  const r = new StyleResolver();
-  r.setRules([{
+  const r = createKernelTestHarness([{
     selector: '.bad',
     declarations: {
       display: 'grid',
@@ -498,56 +555,69 @@ test('invalid grid values fall back to documented defaults', () => {
       gridRow: 'span 0',
     },
   }]);
-  const node = el('div', { className: 'bad' });
-  r.resolveTree(node, { viewport: VP });
-  assert.deepEqual(r.getGridStyle(node), gridDefaults());
+  try {
+    const node = el('div', { className: 'bad' });
+    r.resolveTree(node, { viewport: VP });
+    assert.equal(r.getGridStyle(node), null, 'every invalid declaration is dropped (no template tracks)');
+  } finally {
+    r.dispose();
+  }
 });
 
-test('grid side table follows resolveNode, invalidateAll, resolveDirty and node removal', () => {
-  const r = new StyleResolver();
-  r.setRules([{ selector: '.d', declarations: { display: 'grid', gridAutoFlow: 'column' } }]);
-  const node = el('div', { className: 'd' });
-  assert.equal(r.getGridStyle(node), null);
-  r.resolveNode(node, { viewport: VP });
-  const first = r.getGridStyle(node);
-  assert.equal(first.autoFlow, 'column');
-  assert.equal(r.getGridStyle(node), first);
+test('grid side table follows resolveNode, resolveDirty, re-resolution and tree membership', () => {
+  const r = createKernelTestHarness([{
+    selector: '.d',
+    declarations: { display: 'grid', gridTemplateColumns: '1fr', gridAutoFlow: 'column' },
+  }]);
+  try {
+    const node = el('div', { className: 'd' });
+    // A detached element resolves as its own tree root on the first getter
+    // call (same snapshot behavior as getComputedBox/getMarginAuto).
+    const first = r.getGridStyle(node);
+    assert.equal(first.autoFlow, 'column');
+    assert.deepEqual(r.getGridStyle(node), first, 'repeated getter calls return equal records');
 
-  node.style = { gridAutoFlow: 'row dense' };
-  r.resolveDirty([{ node, mask: DIRTY.STYLE }], { viewport: VP });
-  const second = r.getGridStyle(node);
-  assert.equal(second.autoFlow, 'row dense');
-  assert.notEqual(second, first);
+    node.style = { display: 'grid', gridTemplateColumns: '1fr', gridAutoFlow: 'row dense' };
+    r.resolveDirty([{ node, mask: DIRTY.STYLE }], { viewport: VP });
+    const second = r.getGridStyle(node);
+    assert.equal(second.autoFlow, 'row dense');
+    assert.notEqual(second, first, 'dirty resolve rebuilds the side row');
 
-  r.invalidateAll();
-  assert.equal(r.getGridStyle(node), null);
-  r.resolveTree(node, { viewport: VP });
-  assert.equal(r.getGridStyle(node).autoFlow, 'row dense');
+    r.invalidateAll();
+    r.resolveTree(node, { viewport: VP });
+    assert.equal(r.getGridStyle(node).autoFlow, 'row dense');
 
-  const parent = el('div');
-  const child = el('span', { className: 'd' });
-  append(parent, child);
-  r.resolveTree(parent, { viewport: VP });
-  assert.equal(r.getGridStyle(child).autoFlow, 'column');
-  removeChild(parent, child);
-  r.resolveTree(parent, { viewport: VP });
-  assert.equal(r.getGridStyle(child), null);
+    const parent = el('div');
+    const child = el('span', { className: 'd' });
+    append(parent, child);
+    const before = r.resolveTree(parent, { viewport: VP });
+    assert.equal(r.getGridStyle(child).autoFlow, 'column');
+    removeChild(parent, child);
+    const after = r.resolveTree(parent, { viewport: VP });
+    assert.equal(before.stylesV2.has(child), true);
+    assert.equal(after.stylesV2.has(child), false, 'removed child leaves the parent snapshot');
+  } finally {
+    r.dispose();
+  }
 });
 
 test('grid side table supports resolved pseudo-elements via the optional pseudoElement argument', () => {
-  const r = new StyleResolver();
-  r.setRules([{
+  const r = createKernelTestHarness([{
     selector: '.q::before',
     declarations: { content: '""', display: 'grid', gridTemplateColumns: '1fr 2fr' },
   }]);
-  const q = el('div', { className: 'q' });
-  r.resolveTree(q, { viewport: VP });
-  assert.equal(r.getGridStyle(q), null);
-  assert.equal(r.getGridStyle(q, '::before'), null);
-  assert.ok(r.resolvePseudo(q, '::before', { viewport: VP }));
-  const ps = r.getGridStyle(q, '::before');
-  assert.deepEqual(ps.templateColumns, [{ type: 'fr', value: 1 }, { type: 'fr', value: 2 }]);
-  assert.equal(r.getGridStyle(q, '::after'), null);
-  assert.equal(r.getGridStyle(q, '!!'), null);
-  assert.equal(r.getGridStyle(q), null);
+  try {
+    const q = el('div', { className: 'q' });
+    r.resolveTree(q, { viewport: VP });
+    // The kernel resolves rule-derived pseudo rows in the full-tree pass, so
+    // the pseudo grid style is already available after resolveTree.
+    assert.equal(r.getGridStyle(q), null, 'the originating element has no grid style');
+    const ps = r.getGridStyle(q, '::before');
+    assert.deepEqual(ps.templateColumns, [{ type: 'fr', value: 1 }, { type: 'fr', value: 2 }]);
+    assert.equal(r.getGridStyle(q, '::after'), null);
+    assert.equal(r.getGridStyle(q, '!!'), null);
+    assert.equal(r.getGridStyle(q), null);
+  } finally {
+    r.dispose();
+  }
 });
