@@ -33,6 +33,10 @@ function f32BitsOf(v) {
   return new Uint32Array(new Float32Array([v]).buffer)[0] >>> 0;
 }
 
+// UST1 transform-row length units: 0 unset / 1 px / 2 percent; units 3..9
+// (em/rem/vw/vh/...) resolve to 0 px in the kernel. Center/edge keywords are
+// staged as their equivalent percentages so the kernel resolves them against
+// the item box.
 function originAxisLength(token, axis) {
   if (typeof token === 'number') return Number.isFinite(token) ? { unit: 1, value: Math.fround(token) } : { unit: 1, value: 0 };
   if (typeof token !== 'string') return { unit: 1, value: 0 };
@@ -52,7 +56,7 @@ function originAxisLength(token, axis) {
   return (!m[2] || m[2] === 'px') ? { unit: 1, value: Math.fround(v) } : { unit: 2, value: Math.fround(v) };
 }
 
-function buildRenderPlan(input) {
+function buildKernelPlan(input) {
   const adapter = createRenderPlanCoreAdapter({ exports: M712_CORE.exports, memory: M712_CORE.memory });
   try {
     const st = createSideTables();
@@ -124,39 +128,7 @@ function buildRenderPlan(input) {
       ...(pseudoList ? { pseudoElements: pseudoList } : {}),
     });
 
-    const rectByNodeId = new Map();
-    const matrixByNodeId = new Map();
-    const originsByNodePseudo = new Map();
-    const recordLayout = (n) => {
-      if (!n || typeof n !== 'object') return;
-      const box = typeof input.layoutOf === 'function' ? input.layoutOf(n) : null;
-      if (box) rectByNodeId.set(n.nodeId, [box.x, box.y, box.width, box.height]);
-      const rawStyle = styleOfRaw(n);
-      if (rawStyle && Array.isArray(rawStyle.transform)) matrixByNodeId.set(n.nodeId, rawStyle.transform.slice());
-      originsByNodePseudo.set(`${n.nodeId}:0`, nodeInfo(n).origin);
-      for (const child of (Array.isArray(n.childNodes) ? n.childNodes : [])) recordLayout(child);
-    };
-    recordLayout(input.root);
-    for (const p of (pseudoList || [])) {
-      const code = p.pseudo === '::before' ? 1 : 2;
-      originsByNodePseudo.set(`${p.originNode?.nodeId}:${code}`, p.__origin);
-    }
-
-    const items = res.plan.items.map((item) => {
-      const out = { ...item };
-      delete out.originPx;
-      const key = `${Math.round(item.nodeId)}:${item.pseudo === '::before' ? 1 : (item.pseudo === '::after' ? 2 : 0)}`;
-      const orig = originsByNodePseudo.get(key) || null;
-      if (item.kind !== RENDER_KIND.GLYPH && orig) out.transformOrigin = orig;
-      const exactRect = rectByNodeId.get(Math.round(item.nodeId));
-      if (exactRect && item.role === 'background' && item.kind !== 5) {
-        out.rect = exactRect.slice();
-        const exactMatrix = matrixByNodeId.get(Math.round(item.nodeId));
-        if (exactMatrix) out.matrix = exactMatrix.slice();
-      }
-      return out;
-    });
-    return { ...res.plan, items };
+    return res.plan;
   } finally {
     adapter.dispose();
   }
@@ -169,7 +141,8 @@ function buildRenderPlan(input) {
 // about the box center (50% 50%); the plan path used to drop the token in
 // `normalizeBoxExtras` and hard-write `aMatLoc2.zw = [0, 0]`, pivoting about
 // the top-left (~13px left). These tests pin the full
-// resolver-token -> extras -> style -> item -> packed-instance chain.
+// resolver-token -> extras -> style row -> staged UST1 transform row ->
+// kernel item/matrix/origin -> packed-instance chain.
 const TAN = Math.tan((-18 * Math.PI) / 180);
 const SKEW_MATRIX = [1, 0, TAN, 1, 0, 5]; // skewX(-18deg) + translateY(5px at 100px font)
 const CENTER_ORIGIN = { x: '50%', y: '50%', z: null };
@@ -205,7 +178,7 @@ function applyVertex(rect, matrix, originPx, localX, localY) {
 function buildSlashPlan(extrasOrigin) {
   const slash = { nodeId: 2, tagName: 'SPAN', childNodes: [] };
   const root = { nodeId: 1, tagName: 'DIV', childNodes: [slash] };
-  const plan = buildRenderPlan({
+  const plan = buildKernelPlan({
     root,
     styleOf: (node) => (node === slash
       ? { bgColor: [1, 1, 1, 1], transform: SKEW_MATRIX.slice() }
@@ -280,21 +253,21 @@ test('M712: resolveTransformOriginPx mirrors batch originTokenPx across producer
   assert.deepEqual(normalizeTransformOriginRecord({ x: 'left', y: 'top', junk: 1 }), { x: 'left', y: 'top' });
 });
 
-test('M712: buildRenderPlan carries the center origin onto the slash item and packs aMatLoc2.zw non-zero', () => {
+test('M712: kernel plan carries the center origin onto the slash item and packs aMatLoc2.zw non-zero', () => {
   const { plan } = buildSlashPlan(CENTER_ORIGIN);
   assert.equal(plan.items.length, 1);
   const item = plan.items[0];
   assert.equal(item.kind, RENDER_KIND.BOX);
-  assert.deepEqual(item.rect, [375.2, 10, 25, 104]);
-  closeArray(item.matrix, SKEW_MATRIX);
-  assert.deepEqual(item.transformOrigin, CENTER_ORIGIN, 'the extras token must survive onto the emitted item');
+  closeArray(item.rect, [375.2, 10, 25, 104], 1e-4);
+  closeArray(item.matrix, SKEW_MATRIX, 1e-6);
+  closeArray(item.originPx, [12.5, 52], 1e-9);
 
   const fields = renderPlanItemToInstanceFields(item);
-  closeArray(fields.aMatLoc1, [1, 0, TAN, 1]);
+  closeArray(fields.aMatLoc1, [1, 0, TAN, 1], 1e-6);
   closeArray(fields.aMatLoc2, [0, 5, 12.5, 52], 1e-9);
 
   const packed = packRenderPlan(plan);
-  closeArray(slotOf(packed.buffer, 0, 'aMatLoc1'), [1, 0, TAN, 1]);
+  closeArray(slotOf(packed.buffer, 0, 'aMatLoc1'), [1, 0, TAN, 1], 1e-6);
   closeArray(slotOf(packed.buffer, 0, 'aMatLoc2'), [0, 5, 12.5, 52], 1e-9);
 });
 
@@ -306,13 +279,14 @@ test('M712: center-pivot shader math keeps the slash center fixed (top-left pivo
 
   // The box center is the pivot: it maps to itself (+ the translateY baked into the matrix).
   const center = applyVertex(item.rect, item.matrix, originPx, 12.5, 52);
-  closeArray(center, [375.2 + 12.5, 10 + 52 + 5], 1e-9);
+  closeArray(center, [Math.fround(375.2) + 12.5, 10 + 52 + 5], 1e-9);
 
   // Top-left pivot (legacy [0, 0] slots): the same center lands ~13.5px left —
   // the exact defect this fix removes (tan(18deg) * 52 ≈ 16.9 - ... on the slash height).
   const legacy = applyVertex(item.rect, item.matrix, [0, 0], 12.5, 52);
   const shift = center[0] - legacy[0];
-  assert.ok(Math.abs(shift - Math.abs(TAN) * 52) < 1e-9, `expected center-vs-legacy shift ~${Math.abs(TAN) * 52}, got ${shift}`);
+  const expectedShift = Math.abs(Math.fround(TAN)) * 52;
+  assert.ok(Math.abs(shift - expectedShift) < 1e-6, `expected center-vs-legacy shift ~${expectedShift}, got ${shift}`);
   assert.ok(shift > 13, 'the legacy top-left pivot must be materially (~13px) left of the center pivot');
 
   // The resolved pivot equals the resolver-level center of the 25x104 box
@@ -322,10 +296,11 @@ test('M712: center-pivot shader math keeps the slash center fixed (top-left pivo
 
 test('M712: explicit left-top origin packs aMatLoc2.zw = [0, 0] while the center default packs non-zero', () => {
   const explicit = buildSlashPlan({ x: '0%', y: '0%', z: null }).plan.items[0];
-  assert.deepEqual(explicit.transformOrigin, { x: '0%', y: '0%', z: null });
+  assert.equal(Object.prototype.hasOwnProperty.call(explicit, 'originPx'), false, 'zero origin is omitted by the kernel');
   closeArray(renderPlanItemToInstanceFields(explicit).aMatLoc2, [0, 5, 0, 0], 1e-9);
 
   const centered = buildSlashPlan(CENTER_ORIGIN).plan.items[0];
+  closeArray(centered.originPx, [12.5, 52], 1e-9);
   closeArray(renderPlanItemToInstanceFields(centered).aMatLoc2, [0, 5, 12.5, 52], 1e-9);
 });
 
@@ -333,6 +308,7 @@ test('M712: absent origin keeps items token-free and packed slots byte-identical
   const { plan } = buildSlashPlan(null);
   const item = plan.items[0];
   assert.equal(Object.prototype.hasOwnProperty.call(item, 'transformOrigin'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(item, 'originPx'), false);
   closeArray(renderPlanItemToInstanceFields(item).aMatLoc2, [0, 5, 0, 0], 1e-9);
 
   // Hand-built legacy item (no origin field at all): historical behavior preserved exactly.
@@ -360,7 +336,7 @@ test('M712: glyph items never carry the element origin (sub-rect pivot would be 
   const textNode = { nodeType: 3, nodeId: 10, textContent: '/' };
   const slash = { nodeId: 2, tagName: 'SPAN', childNodes: [textNode] };
   const root = { nodeId: 1, tagName: 'DIV', childNodes: [slash] };
-  const plan = buildRenderPlan({
+  const plan = buildKernelPlan({
     root,
     styleOf: (node) => (node === slash
       ? { bgColor: [1, 1, 1, 1], color: [1, 1, 1, 1], transform: SKEW_MATRIX.slice() }
@@ -382,10 +358,10 @@ test('M712: glyph items never carry the element origin (sub-rect pivot would be 
   closeArray(renderPlanItemToInstanceFields(glyph).aMatLoc2, [0, 0, 0, 0], 1e-9);
 });
 
-test('M712: pseudo-element paint carries the origin token too (extrasItemFields shared path)', () => {
+test('M712: pseudo-element paint carries the resolved kernel origin too (staged transform row shared path)', () => {
   const host = { nodeId: 2, tagName: 'DIV', childNodes: [] };
   const root = { nodeId: 1, tagName: 'DIV', childNodes: [host] };
-  const plan = buildRenderPlan({
+  const plan = buildKernelPlan({
     root,
     styleOf: (node) => (node === host
       ? { bgColor: [0, 0, 0, 0] }
@@ -405,7 +381,7 @@ test('M712: pseudo-element paint carries the origin token too (extrasItemFields 
   const pseudoItems = plan.items.filter((i) => i.pseudo === '::before');
   assert.ok(pseudoItems.length >= 1, 'expected the pseudo background item');
   for (const item of pseudoItems) {
-    assert.deepEqual(item.transformOrigin, CENTER_ORIGIN);
+    closeArray(item.originPx, [20, 10], 1e-9);
     closeArray(renderPlanItemToInstanceFields(item).aMatLoc2.slice(2), [20, 10], 1e-9);
   }
 });
