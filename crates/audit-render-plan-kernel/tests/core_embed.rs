@@ -512,11 +512,11 @@ fn metadata_describes_46_export_abi_contract() {
 }
 
 #[test]
-fn cargo_manifest_keeps_cdylib_and_rlib_crate_types() {
+fn cargo_manifest_is_rlib_only() {
     let manifest = include_str!("../Cargo.toml");
     assert!(
-        manifest.contains("crate-type = [\"cdylib\", \"rlib\"]"),
-        "Cargo.toml must keep both cdylib (standalone wasm) and rlib (embedding)"
+        manifest.contains("crate-type = [\"rlib\"]"),
+        "Cargo.toml must declare rlib-only (leaf crate linked into audit-core)"
     );
     assert!(
         include_str!("../src/lib.rs").contains("pub mod core_embed;"),
