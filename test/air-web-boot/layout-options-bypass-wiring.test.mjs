@@ -10,15 +10,38 @@
 // Explicit per-call hooks always win; engines without a resolver stay on
 // the legacy byte-identical path.
 import '../air-layout/wasm-default.mjs';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 
 const VP = { width: 400, height: 300 };
+
+const priorInlineProvider = getInlineCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  )))),
+  {},
+);
+const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineAdapter);
+});
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+});
 
 function findByClass(node, cls) {
   if (!node || typeof node !== 'object') return null;
@@ -88,7 +111,7 @@ test('M926 boot wrapper forwards computed vertical-align and flex order into the
     decls('.ib', [['display', 'inline-block'], ['width', '30px'], ['height', '10px'], ['vertical-align', 'baseline']], 1),
   ]);
   const ib = findByClass(va.asmDoc.documentElement, 'ib');
-  assert.equal(va.res.nodes.get(ib).y, 10, 'baseline dy forwarded on the boot path');
+  assert.ok(Math.abs(va.res.nodes.get(ib).y - 4.8) < 1e-3, `vertical-align baseline from the kernel style record on the boot path, got ${va.res.nodes.get(ib).y}`);
 
   // r1 P2 / M117: a declared length forwards verbatim and now rides AIRS
   // field 20; the kernel applies the CSS raise (2em at the default 16px

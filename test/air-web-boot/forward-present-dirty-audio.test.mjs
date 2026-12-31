@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
@@ -8,10 +8,22 @@ import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createAudioShim } from '../../src/air-audio/index.mjs';
 import { hitTestDocument } from '../../src/air-input/hit-test.mjs';
 import { IMAGE_PAGE_BASE } from '../../src/air-assembly/image-resources.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import {
   createFakeEnv,
   createFakeHost,
   createMockGL2,
+  readCoreWasm,
   readFontShaperWasm,
   buildTestTtf,
   createRecordingEvaluator,
@@ -21,7 +33,42 @@ import {
 import { createAirGameBoot } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
+const CORE_WASM = readCoreWasm();
 const BASE = 'https://games.test/m552/index.html';
+
+const priorInlineProvider = getInlineCoreAdapterProvider();
+const priorValueProvider = getValueCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
+const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const valueAdapter = createValueCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineAdapter);
+  setValueCoreAdapterProvider(valueAdapter);
+});
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+  setValueCoreAdapterProvider(priorValueProvider);
+});
+
+function bakedRulesFor(html) {
+  const texts = [];
+  const re = /<style[^>]*>([\s\S]*?)<\/style>/gi;
+  let match;
+  while ((match = re.exec(html)) !== null) texts.push(match[1]);
+  return bakeCssTextsToPrecompiledTable(texts);
+}
+
+function kernelBootOptions(html, extra = {}) {
+  const baked = bakedRulesFor(html);
+  return {
+    html,
+    precompiledRules: baked.bytes,
+    keyframes: baked.keyframes,
+    coreWasm: CORE_WASM,
+    ...extra,
+  };
+}
 
 function expectBootError(fn, code) {
   let caught = null;
@@ -199,12 +246,11 @@ test('real assembly receives images/decodeImage and registers the decoded image 
   const boot = createAirGameBoot({
     env: envBundle.env,
     baseUrl: BASE,
-    options: {
-      html,
+    options: kernelBootOptions(html, {
       evaluator: evaluator.evaluate,
       images: [{ src: 'hero.png', filter: 'nearest' }],
       decodeImage,
-    },
+    }),
   });
   try {
     await boot.init();
@@ -412,7 +458,7 @@ test('real presenter default built-in draw keeps working on render-only canvas2d
     env: envBundle.env,
     baseUrl: undefined,
     shaperWasmBytes: WASM,
-    options: { html, evaluator: evaluator.evaluate },
+    options: kernelBootOptions(html, { evaluator: evaluator.evaluate }),
   });
   try {
     await boot.init();
@@ -467,7 +513,7 @@ test('webgl2-3d overlay redraws call runtime.markRenderOnlyDirty only for real r
     env: envBundle.env,
     baseUrl: undefined,
     shaperWasmBytes: WASM,
-    options: { html, evaluator: evaluator.evaluate },
+    options: kernelBootOptions(html, { evaluator: evaluator.evaluate }),
   });
   try {
     await boot.init();

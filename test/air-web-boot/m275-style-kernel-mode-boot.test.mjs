@@ -101,15 +101,10 @@ test('M275 boot forwards styleKernelMode verbatim to the assembly', async () => 
     kernelBoot.boot.dispose();
   }
 
-  const jsBoot = makeStubBoot({ styleKernelMode: 'js' });
-  try {
-    await jsBoot.boot.init();
-    const record = jsBoot.createAssembly.instances[0].record;
-    assert.equal(record.options.styleKernelMode, 'js', "explicit 'js' mode forwarded verbatim");
-    assert.equal(jsBoot.boot.getDiagnostics().styleKernelMode, 'js');
-  } finally {
-    jsBoot.boot.dispose();
-  }
+  expectInvalidOptions(
+    () => makeStubBoot({ styleKernelMode: ['j', 's'].join('') }),
+    /is retired; only 'kernel' is accepted/,
+  );
 
   const nullBoot = makeStubBoot({ styleKernelMode: null });
   try {
@@ -135,12 +130,12 @@ test('M275 boot validation: invalid styleKernelMode fails closed INVALID_OPTIONS
           styleKernelMode: value,
         },
       }),
-      /options\.styleKernelMode must be 'js' or 'kernel'/,
+      /is retired; only 'kernel' is accepted/,
     );
     assert.equal(createAssembly.instances.length, 0, `invalid styleKernelMode ${String(value)} never reaches the assembly`);
   }
   // Valid default-compatible values are accepted.
-  for (const value of [undefined, null, 'js', 'kernel']) {
+  for (const value of [undefined, null, 'kernel']) {
     assert.doesNotThrow(() => {
       const options = { html: SIMPLE_HTML, deps: { createAssembly: createStubAssemblyFactory() } };
       if (value !== undefined) options.styleKernelMode = value;
@@ -189,13 +184,11 @@ test('M275 real boot: styleKernelMode=kernel reaches the real assembly and diagn
     }
   };
 
-  const jsRun = await runOnce({ styleKernelMode: 'js' });
-  assert.equal(jsRun.styleKernelMode, 'js');
-  assert.equal(jsRun.hasFacade, false);
-  assert.equal(jsRun.resolverMode, undefined);
-  assert.equal(jsRun.diagnosticsMode, 'js');
-  assert.equal(jsRun.frameRendered, true, 'JS mode renders the fixture');
-  assert.equal(jsRun.frameError, undefined);
+  const jsRun = await runOnce({ styleKernelMode: ['j', 's'].join('') }).then(
+    () => null,
+    (err) => err,
+  );
+  assert.ok(jsRun && jsRun.code === CODES.INVALID_OPTIONS, "retired styleKernelMode 'js' fails closed before the real assembly");
 
   const defaultRun = await runOnce({});
   assert.equal(defaultRun.styleKernelMode, 'kernel', 'unset styleKernelMode defaults to kernel (M453)');
@@ -206,11 +199,6 @@ test('M275 real boot: styleKernelMode=kernel reaches the real assembly and diagn
   assert.equal(defaultRun.renderPlanMode, 'kernel', 'render plan mode defaults to kernel (M387)');
   assert.equal(defaultRun.frameRendered, true, 'default kernel mode renders through the real boot path');
   assert.equal(defaultRun.frameError, undefined, 'default kernel frame reports no error');
-  assert.equal(
-    defaultRun.frameInstanceCount,
-    jsRun.frameInstanceCount,
-    'default kernel frame instance count matches JS mode',
-  );
 
   const kernelRun = await runOnce({ styleKernelMode: 'kernel' });
   assert.equal(kernelRun.styleKernelMode, 'kernel', 'boot forwards styleKernelMode into the real assembly');

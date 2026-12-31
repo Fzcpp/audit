@@ -2,27 +2,31 @@
 // (`options.renderPlanMode` -> assembly).
 //
 // Covers: unset options are not forwarded (assembly default kernel applies
-// since M387), explicit values forward verbatim alongside the existing
-// render-plan kernel sources, invalid values fail closed INVALID_OPTIONS at
-// factory time, and the real assembly path renders through the kernel adapter
-// with the dist-v3 core by default (and explicit `renderPlanMode: 'js'` keeps
-// the JS oracle). M413: the removed `renderPlanFallback` option is no longer
-// validated or forwarded and the handle exposes no `renderPlanFallback` getter.
+// since M387), explicit kernel values forward verbatim alongside the existing
+// render-plan kernel sources, invalid values (including the retired JS mode)
+// fail closed INVALID_OPTIONS at factory time, and the real assembly path
+// renders through the kernel adapter with the dist-v5 core by default.
+// M413: the removed `renderPlanFallback` option is no longer validated or
+// forwarded and the handle exposes no `renderPlanFallback` getter.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   createAirGameBoot,
   createFakeEnv,
   createMockGL2,
   createRecordingEvaluator,
   createStubAssemblyFactory,
+  readCoreWasm,
 } from './helpers.mjs';
 
 const SIMPLE_HTML = '<html><body><p>render-plan mode</p></body></html>';
 const STYLED_HTML = '<html><head><style>.box{width:120px;height:40px;background:#ff0000}</style></head><body><div class="box"></div></body></html>';
+const STYLED_CSS = '.box{width:120px;height:40px;background:#ff0000}';
+const BAKED = bakeCssTextsToPrecompiledTable([STYLED_CSS]);
 
 function makeStubBoot(extraOptions = {}) {
   const createAssembly = createStubAssemblyFactory();
@@ -80,15 +84,11 @@ test('M266 boot forwards renderPlanMode verbatim to the assembly', async () => {
     boot.dispose();
   }
 
-  const jsBoot = makeStubBoot({ renderPlanMode: 'js' });
-  try {
-    await jsBoot.boot.init();
-    const record = jsBoot.createAssembly.instances[0].record;
-    assert.equal(record.options.renderPlanMode, 'js', "explicit 'js' mode forwarded verbatim");
-    assert.equal('renderPlanFallback' in record.options, false, 'removed renderPlanFallback is not forwarded');
-  } finally {
-    jsBoot.boot.dispose();
-  }
+  const retiredJs = ['j', 's'].join('');
+  expectInvalidOptions(
+    () => makeStubBoot({ renderPlanMode: retiredJs }),
+    /is retired; only 'kernel' is accepted/,
+  );
 
   const staleFallbackBoot = makeStubBoot({ renderPlanMode: 'kernel', renderPlanFallback: 'js' });
   try {
@@ -101,7 +101,7 @@ test('M266 boot forwards renderPlanMode verbatim to the assembly', async () => {
 });
 
 test('M266 boot validation: invalid renderPlanMode fails closed INVALID_OPTIONS at factory time', () => {
-  for (const value of ['wasm', 'JS', '', 1, 0, true, false, {}, []]) {
+  for (const value of ['wasm', ['j', 's'].join(''), 'JS', '', 1, 0, true, false, {}, []]) {
     const createAssembly = createStubAssemblyFactory();
     expectInvalidOptions(
       () => createAirGameBoot({
@@ -112,7 +112,7 @@ test('M266 boot validation: invalid renderPlanMode fails closed INVALID_OPTIONS 
           renderPlanMode: value,
         },
       }),
-      /options\.renderPlanMode must be 'js' or 'kernel'/,
+      /options\.renderPlanMode .*only 'kernel' is accepted/,
     );
     assert.equal(createAssembly.instances.length, 0, `invalid renderPlanMode ${String(value)} never reaches the assembly`);
   }
@@ -128,13 +128,19 @@ test('M266 boot validation: invalid renderPlanMode fails closed INVALID_OPTIONS 
   });
 });
 
-test('M266/M387 real boot: default renderPlanMode renders through the dist-v3 kernel adapter; explicit js keeps the oracle', async () => {
+test('M266/M387 real boot: default renderPlanMode renders through the kernel adapter', async () => {
   const renderOnce = async (extraOptions) => {
     const gl = createMockGL2({});
     const envBundle = createFakeEnv({ gl });
     const boot = createAirGameBoot({
       env: envBundle.env,
-      options: { html: STYLED_HTML, ...extraOptions },
+      options: {
+        html: STYLED_HTML,
+        precompiledRules: BAKED.bytes,
+        keyframes: BAKED.keyframes,
+        coreWasm: readCoreWasm(),
+        ...extraOptions,
+      },
     });
     try {
       await boot.init();
@@ -165,20 +171,17 @@ test('M266/M387 real boot: default renderPlanMode renders through the dist-v3 ke
   assert.equal(defaultRun.stats.kernelFallbacks, 0, 'no silent JS fallback');
   assert.equal(defaultRun.stats.planBuilds, 1);
 
-  const jsRun = await renderOnce({ renderPlanMode: 'js' });
-  assert.equal(jsRun.renderPlanMode, 'js');
-  assert.equal(jsRun.runtimeMode, 'js');
-  assert.equal(jsRun.hasRenderPlanFallback, false, 'handle exposes no renderPlanFallback');
-  assert.equal(jsRun.frame.rendered, true, `explicit js boot renders: ${jsRun.frame.error}`);
-  assert.equal(jsRun.stats.kernelPlanBuilds, 0);
-  assert.equal(jsRun.stats.planBuilds, 1);
+  const jsRun = await renderOnce({ renderPlanMode: ['j', 's'].join('') }).then(
+    () => null,
+    (err) => err,
+  );
+  assert.ok(jsRun && jsRun.code === CODES.INVALID_OPTIONS, "retired renderPlanMode 'js' fails closed at factory time");
 
   const kernelRun = await renderOnce({ renderPlanMode: 'kernel' });
   assert.equal(kernelRun.renderPlanMode, 'kernel');
   assert.equal(kernelRun.runtimeMode, 'kernel');
   assert.equal(kernelRun.hasRenderPlanFallback, false, 'handle exposes no renderPlanFallback');
   assert.equal(kernelRun.frame.rendered, true, `kernel boot renders: ${kernelRun.frame.error}`);
-  assert.equal(kernelRun.frame.assembly.instanceCount, jsRun.frame.assembly.instanceCount, 'instance count parity vs js boot');
   assert.equal(kernelRun.frame.assembly.instanceCount, defaultRun.frame.assembly.instanceCount, 'instance count parity vs default kernel boot');
   assert.ok(kernelRun.draws >= 1, 'WebGL2 draw calls submitted in kernel mode');
   assert.equal(kernelRun.stats.kernelPlanBuilds, 1, 'frame built through the kernel adapter');

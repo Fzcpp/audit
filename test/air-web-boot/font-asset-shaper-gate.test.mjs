@@ -13,16 +13,18 @@ import assert from 'node:assert/strict';
 
 import { createAirGameBoot, AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   createFakeEnv,
   createFetchTable,
   buildTestTtf,
+  readCoreWasm,
   readLayoutWasm,
 } from './helpers.mjs';
 
 const BASE = 'https://games.test/shaper-gate/index.html';
 const SIMPLE_HTML = '<html><body><div class="box">Hi</div></body></html>';
-const EMPTY_RULES = { version: 1, rules: [] };
+const EMPTY_RULES = bakeCssTextsToPrecompiledTable([]).bytes;
 const LAYOUT_WASM = readLayoutWasm();
 
 // FAF1 v2 units-shaped fixture (unitsPerEm 1000 / fontSizePx 1000 => units == px);
@@ -48,6 +50,18 @@ function simpleAssetBytes() {
   return encodeFontAsset(simpleAssetObject());
 }
 
+function hasFontMetricsOption(options) {
+  const nonEmptyBytes = (v) => v instanceof Uint8Array && v.byteLength > 0;
+  if (nonEmptyBytes(options.fontAsset)) return true;
+  if (options.fontAssetUrl !== undefined) return true;
+  if (options.fontAssets instanceof Map) return options.fontAssets.size > 0;
+  if (Array.isArray(options.fontAssets)) return options.fontAssets.length > 0;
+  if (options.fontAssets && typeof options.fontAssets === 'object') {
+    return Object.keys(options.fontAssets).length > 0;
+  }
+  return false;
+}
+
 function makeRealBoot(extraOptions = {}, extraInput = {}) {
   return createAirGameBoot({
     env: createFakeEnv().env,
@@ -60,6 +74,10 @@ function makeRealBoot(extraOptions = {}, extraInput = {}) {
       // Explicit layout wasm disables the default unified-core fetch so the
       // FontAsset/shaper gate is exercised in isolation (no core capability).
       layoutWasmBytes: LAYOUT_WASM,
+      // Kernel-only style resolution needs a unified core; inject the ABI v5
+      // dist-v5 core for FontAsset-backed boots (the no-metrics/empty-slot
+      // gate tests below stay core-less so they still reach SHAPER_REQUIRED).
+      ...(hasFontMetricsOption(extraOptions) ? { coreWasm: readCoreWasm() } : {}),
       ...extraOptions,
     },
   });

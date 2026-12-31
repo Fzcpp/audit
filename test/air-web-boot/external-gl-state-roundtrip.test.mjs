@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +7,17 @@ import { createAirGameBoot } from './helpers.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createWebGL2Renderer, WebGL2InstancedRenderer } from '../../src/air-render/renderer.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
-import { createFakeEnv, createRecordingEvaluator, createMockGL2 } from './helpers.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+import { createFakeEnv, createRecordingEvaluator, createMockGL2, readCoreWasm } from './helpers.mjs';
 
 const HERE = fileURLToPath(import.meta.url);
 const WIDTH = 1000;
@@ -16,6 +26,21 @@ const VP = [0, 0, WIDTH, HEIGHT];
 const GAME_VIEWPORT = [0, 0, WIDTH, HEIGHT];
 const ADDITIVE_BLEND = [1, 1]; // filled with gl enums per context
 const HTML = '<html><body style="margin:0;background:#111"><canvas id="stage" width="1000" height="900"></canvas><div id="hud">score</div><script>game</script></body></html>';
+
+const priorInlineProvider = getInlineCoreAdapterProvider();
+const priorValueProvider = getValueCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(new WebAssembly.Module(readCoreWasm()), {});
+const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const valueAdapter = createValueCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineAdapter);
+  setValueCoreAdapterProvider(valueAdapter);
+});
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+  setValueCoreAdapterProvider(priorValueProvider);
+});
 
 // Opt-in mutation switch used by the child-process non-vacuity test below.
 // Simulates restoring the stale _startFrame snapshot ([0,0,1,1] viewport +
