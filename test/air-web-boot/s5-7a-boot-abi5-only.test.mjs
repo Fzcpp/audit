@@ -1,0 +1,307 @@
+// M503 S5-7a: air-web-boot unified core loading is strictly ABI 5 only.
+//
+// Pins the boot core path against the committed dist-v5 artifact
+// (crates/audit-core/dist-v5/audit_core.wasm, air_core_abi_version() = 5,
+// air_core_capabilities() = 0x3fffffe, 242 exports) so the web boot path
+// stays valid both on the current core-loader (ABI 1..5 profiles) and after
+// the ABI 1-4 retirement (M483):
+//   - default real-assembly init (default kernel render-plan/style modes, no
+//     explicit renderPlanMode) fetches only the dist-v5 core candidate and
+//     loads core abi 5 / capabilities 0x3fffffe;
+//   - boot passes the single candidate profile `abi: [5]` to the core loader;
+//   - retired ABI v4 / v3 core artifacts, a synthetic abi 3/4 probe on a full
+//     v5 export surface, and non-v5 capability masks all fail closed with
+//     typed AIR_WEB_BOOT_CORE_WASM_* errors and never expose a boot.core.
+// Pure Node with mocked fetch/GL; no browser, no network.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+import { createAirGameBoot, resolveCoreWasmUrl } from '../../src/air-web-boot/index.mjs';
+import { AIR_WEB_BOOT_ERROR as CODES, isAirWebBootError } from '../../src/air-web-boot/errors.mjs';
+import {
+  CORE_ABI_VERSION_V5,
+  CORE_CAPABILITY_BITS_V5,
+} from '../../src/air-kernel-core/core-loader.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import { createFakeEnv, createMockGL2 } from './helpers.mjs';
+
+const BASE = 'https://games.test/s5-7a/index.html';
+const CORE_V5_URL = resolveCoreWasmUrl(BASE);
+const CORE_V5_BYTES = readDist('crates/audit-core/dist-v5/audit_core.wasm');
+const CORE_V4_BYTES = readDist('crates/audit-core/dist-v4/audit_core.wasm');
+const CORE_V3_BYTES = readDist('crates/audit-core/dist-v3/audit_core.wasm');
+
+const CSS = '.box{width:120px;height:40px;background:#ff0000}';
+const HTML = `<html><head><style>${CSS}</style></head><body><div class="box">A</div></body></html>`;
+const BAKED = bakeCssTextsToPrecompiledTable([CSS]);
+
+function readDist(rel) {
+  const buf = readFileSync(new URL(`../../${rel}`, import.meta.url));
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
+}
+
+function testFontAsset() {
+  return encodeFontAsset({
+    unitsPerEm: 1000,
+    fontSizePx: 1000,
+    ascenderUnits: 800,
+    descenderUnits: 200,
+    lineGapUnits: 0,
+    faceIndex: 0,
+    fontHash: 0x05ec1735,
+    codePoints: [0x20, 0x41],
+    advancesUnits: [500, 500],
+  });
+}
+
+function baseBootOptions(extra = {}) {
+  return {
+    html: HTML,
+    precompiledRules: BAKED.bytes,
+    keyframes: BAKED.keyframes,
+    fontAsset: testFontAsset(),
+    ...extra,
+  };
+}
+
+function instantiateV5Exports() {
+  const module = new WebAssembly.Module(CORE_V5_BYTES);
+  return new WebAssembly.Instance(module, {}).exports;
+}
+
+function v5ExportsWith(overrides = {}) {
+  const real = instantiateV5Exports();
+  const graft = {};
+  for (const key of Object.keys(real)) graft[key] = real[key];
+  return { exports: { ...graft, ...overrides }, memory: real.memory };
+}
+
+test('M503 boot core ABI pins: core-loader v5 constants match committed dist-v5 (abi 5 / caps 0x3fffffe)', () => {
+  assert.equal(CORE_ABI_VERSION_V5, 5);
+  assert.equal(CORE_CAPABILITY_BITS_V5.KNOWN_MASK, 0x3fffffe);
+  assert.equal(CORE_CAPABILITY_BITS_V5.RESERVED, 0x1);
+  assert.match(CORE_V5_URL, /\/crates\/audit-core\/dist-v5\/audit_core\.wasm$/);
+  const probe = instantiateV5Exports();
+  assert.equal(probe.air_core_abi_version(), CORE_ABI_VERSION_V5);
+  assert.equal(probe.air_core_capabilities() >>> 0, CORE_CAPABILITY_BITS_V5.KNOWN_MASK);
+});
+
+test('M503 default boot init (default kernel mode) loads real dist-v5 core abi 5 / caps 0x3fffffe and fetches only the dist-v5 URL', async () => {
+  const calls = [];
+  const envBundle = createFakeEnv({ gl: createMockGL2({}) });
+  let boot;
+  try {
+    boot = createAirGameBoot({
+      env: envBundle.env,
+      baseUrl: BASE,
+      fetchBytes: (url) => {
+        calls.push(String(url));
+        if (url === CORE_V5_URL) return Promise.resolve(CORE_V5_BYTES);
+        return Promise.reject(new Error(`404 ${url}`));
+      },
+      options: baseBootOptions(),
+    });
+    await boot.init();
+    assert.equal(boot.state, 'ready');
+    assert.ok(boot.core, 'default boot resolves the dist-v5 unified core');
+    assert.equal(boot.unifiedCore, boot.core, 'unifiedCore aliases core');
+    assert.equal(boot.core.exports.air_core_abi_version(), 5, 'core reports ABI 5');
+    assert.equal(boot.core.exports.air_core_capabilities() >>> 0, 0x3fffffe, 'core reports caps 0x3fffffe');
+    assert.equal(boot.core.capabilities >>> 0, 0x3fffffe, 'boot handle carries caps 0x3fffffe');
+    assert.ok(
+      typeof boot.core.exports.air_style_selector_query === 'function',
+      'ABI v5-only selector-query export is present on the loaded core',
+    );
+    assert.ok(Object.keys(boot.core.exports).length >= 242, 'ABI v5 export surface (239 functions + memory + linker globals)');
+
+    assert.deepEqual(calls, [CORE_V5_URL], 'only the dist-v5 core candidate is fetched');
+    assert.equal(calls.some((url) => url.includes('dist-v3') || url.includes('dist-v4')), false, 'no retired core URL fetched');
+    assert.equal(calls.some((url) => url.includes('audit_layout_kernel')), false, 'no standalone layout kernel fetch');
+
+    const diag = boot.getDiagnostics();
+    assert.deepEqual(
+      {
+        enabled: diag.core.enabled,
+        source: diag.core.source,
+        url: diag.core.url,
+        capabilities: diag.core.capabilities,
+        abiVersion: diag.core.abiVersion,
+      },
+      {
+        enabled: true,
+        source: 'plain',
+        url: CORE_V5_URL,
+        capabilities: 0x3fffffe,
+        abiVersion: 5,
+      },
+    );
+    assert.equal(diag.renderPlanMode, 'kernel', 'default render-plan mode stays kernel (not js)');
+    assert.equal(diag.styleKernelMode, 'kernel', 'default style kernel mode stays kernel');
+
+    const frame = boot.render(16);
+    assert.equal(frame.rendered, true, 'default kernel-mode boot renders a frame from the ABI v5 core');
+  } finally {
+    if (boot) boot.dispose();
+  }
+});
+
+test('M503 boot passes the single ABI 5 candidate profile to the core loader', async () => {
+  const calls = [];
+  const envBundle = createFakeEnv({ gl: createMockGL2({}) });
+  const real = instantiateV5Exports();
+  let seenCoreOptions = null;
+  let boot;
+  try {
+    boot = createAirGameBoot({
+      env: envBundle.env,
+      baseUrl: BASE,
+      fetchBytes: (url) => {
+        calls.push(String(url));
+        if (url === CORE_V5_URL) return Promise.resolve(CORE_V5_BYTES);
+        return Promise.reject(new Error(`404 ${url}`));
+      },
+      options: baseBootOptions({
+        deps: {
+          loadCoreWasm: async (coreOptions) => {
+            seenCoreOptions = coreOptions;
+            return { exports: real, memory: real.memory, capabilities: 0x3fffffe };
+          },
+        },
+      }),
+    });
+    await boot.init();
+    assert.ok(seenCoreOptions, 'injected core loader was used');
+    assert.deepEqual(seenCoreOptions.abi, [CORE_ABI_VERSION_V5], 'boot requests the ABI 5 profile only');
+    assert.deepEqual(seenCoreOptions.abi, [5]);
+    assert.equal(boot.core.exports, real, 're-validated injected v5 handle is exposed as boot.core');
+    assert.equal(boot.core.capabilities >>> 0, 0x3fffffe);
+    assert.equal(boot.core.exports.air_core_abi_version(), 5);
+  } finally {
+    if (boot) boot.dispose();
+  }
+});
+
+test('M503 retired ABI v4 / v3 core artifacts fail closed typed on the boot core path', async () => {
+  for (const [label, bytes] of [['dist-v4', CORE_V4_BYTES], ['dist-v3', CORE_V3_BYTES]]) {
+    const envBundle = createFakeEnv({ gl: createMockGL2({}) });
+    const boot = createAirGameBoot({
+      env: envBundle.env,
+      baseUrl: BASE,
+      fetchBytes: () => Promise.reject(new Error('no fetch expected for prebuilt core bytes')),
+      options: baseBootOptions({ coreWasm: bytes }),
+    });
+    try {
+      await assert.rejects(
+        boot.init(),
+        (err) => {
+          assert.equal(isAirWebBootError(err), true, `${label}: typed boot error`);
+          assert.equal(err.code, CODES.CORE_WASM_LOAD_FAILED, `${label}: CORE_WASM_LOAD_FAILED`);
+          assert.equal(err.details.coreCode, 'CORE_LOADER_MISSING_EXPORT', `${label}: core-loader rejects against the ABI v5 export surface`);
+          return true;
+        },
+        `${label} core must not load`,
+      );
+      assert.equal(boot.state, 'failed');
+      assert.equal(boot.core, null, `${label}: no core handle exposed`);
+      assert.equal(boot.unifiedCore, null);
+    } finally {
+      boot.dispose();
+    }
+  }
+});
+
+test('M503 synthetic ABI 4 / ABI 3 version probe on a full v5 export surface fails closed typed', async () => {
+  for (const abi of [4, 3]) {
+    const envBundle = createFakeEnv({ gl: createMockGL2({}) });
+    const handle = v5ExportsWith({ air_core_abi_version: () => abi });
+    const boot = createAirGameBoot({
+      env: envBundle.env,
+      baseUrl: BASE,
+      fetchBytes: () => Promise.reject(new Error('no fetch expected for prebuilt core exports')),
+      options: baseBootOptions({ coreWasm: { exports: handle.exports } }),
+    });
+    try {
+      await assert.rejects(
+        boot.init(),
+        (err) => {
+          assert.equal(isAirWebBootError(err), true, `abi ${abi}: typed boot error`);
+          assert.equal(err.code, CODES.CORE_WASM_LOAD_FAILED, `abi ${abi}: CORE_WASM_LOAD_FAILED`);
+          assert.equal(err.details.coreCode, 'CORE_LOADER_ABI_VERSION_MISMATCH', `abi ${abi}: ABI mismatch against the ABI 5 profile`);
+          return true;
+        },
+        `abi ${abi} probe must not load`,
+      );
+      assert.equal(boot.state, 'failed');
+      assert.equal(boot.core, null, `abi ${abi}: no core handle exposed`);
+    } finally {
+      boot.dispose();
+    }
+  }
+});
+
+test('M503 ABI 5 capability mask contract: accepts 0x3fffffe only, rejects v4 0x7ffe and unknown bits typed', async () => {
+  // v4 mask 0x7ffe on a full v5 surface: passes core-loader's known-mask check
+  // (it is a subset of 0x3fffffe) and is rejected by the boot-owned ABI v5 pin.
+  {
+    const envBundle = createFakeEnv({ gl: createMockGL2({}) });
+    const handle = v5ExportsWith({ air_core_capabilities: () => 0x7ffe });
+    const boot = createAirGameBoot({
+      env: envBundle.env,
+      baseUrl: BASE,
+      fetchBytes: () => Promise.reject(new Error('no fetch expected for prebuilt core exports')),
+      options: baseBootOptions({ coreWasm: { exports: handle.exports } }),
+    });
+    try {
+      await assert.rejects(
+        boot.init(),
+        (err) => {
+          assert.equal(isAirWebBootError(err), true);
+          assert.equal(err.code, CODES.CORE_WASM_INVALID, 'boot-owned capability pin rejects the v4 mask');
+          assert.equal(err.details.capabilities, 0x7ffe);
+          assert.equal(err.details.required, 0x3fffffe);
+          assert.equal(err.details.known, 0x3fffffe);
+          assert.equal(err.details.missing >>> 0, (0x3fffffe & ~0x7ffe) >>> 0);
+          return true;
+        },
+      );
+      assert.equal(boot.core, null);
+    } finally {
+      boot.dispose();
+    }
+  }
+  // Unknown bit 0x4000000 outside the v5 known mask: core-loader rejects typed.
+  {
+    const envBundle = createFakeEnv({ gl: createMockGL2({}) });
+    const handle = v5ExportsWith({ air_core_capabilities: () => 0x7fffffe });
+    const boot = createAirGameBoot({
+      env: envBundle.env,
+      baseUrl: BASE,
+      fetchBytes: () => Promise.reject(new Error('no fetch expected for prebuilt core exports')),
+      options: baseBootOptions({ coreWasm: { exports: handle.exports } }),
+    });
+    try {
+      await assert.rejects(
+        boot.init(),
+        (err) => {
+          assert.equal(isAirWebBootError(err), true);
+          assert.equal(err.code, CODES.CORE_WASM_LOAD_FAILED);
+          assert.equal(err.details.coreCode, 'CORE_LOADER_INVALID_CAPABILITIES');
+          return true;
+        },
+      );
+      assert.equal(boot.core, null);
+    } finally {
+      boot.dispose();
+    }
+  }
+});
+
+test('M503 ABI 5 core-only dist artifacts exist for the retired-core rejection fixtures', () => {
+  const v5Path = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+  assert.ok(v5Path.length > 0);
+  assert.ok(CORE_V4_BYTES.byteLength > 0, 'dist-v4 artifact present for the retired-core fixture');
+  assert.ok(CORE_V3_BYTES.byteLength > 0, 'dist-v3 artifact present for the retired-core fixture');
+});
