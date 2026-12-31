@@ -1,17 +1,20 @@
-// M395 RES-1: pure JS adapter for the default-off Rust glyph-atlas shelf
-// packing planner (`atlas-plan` Cargo feature of `crates/audit-font-shaper`,
-// profile artifact `crates/audit-font-shaper/dist-atlas-plan/audit_font_shaper.wasm`).
+// M395 RES-1: pure JS adapter for the Rust glyph-atlas shelf
+// packing planner (`atlas-plan` Cargo feature of `crates/audit-font-shaper`).
 //
 // The Rust planner is a pure integer port of the canonical JS shelf allocator
 // (`atlas-dirty.mjs` `createGlyphPageSurface.alloc`) plus the multi-page
 // glyph allocation loop of `glyph-atlas.mjs` (`addGlyph` ->
 // `ensureSpaceFor` / `fitsBlankPage`) for a fresh atlas with
-// `overflowPolicy: 'fail'`. The JS implementation stays the oracle and the
-// production default path; this adapter only consumes the additive
+// `overflowPolicy: 'fail'`. The JS implementation stays the oracle; this adapter only consumes the
 // `fs_atlas_plan` / `fs_atlas_plan_output_ptr` / `fs_atlas_plan_output_len`
-// exports that exist in the `atlas-plan` profile build (the default
-// `dist/audit_font_shaper.wasm` keeps its 18-export surface and is rejected
-// fail-closed here).
+// exports. The atlas-plan slice exports are included in the unified `dist-v5`
+// artifact (`crates/audit-core/dist-v5/audit_core.wasm`, the default artifact in
+// `ATLAS_PLAN_ABI.ARTIFACT`) alongside `fs_input_ensure_capacity` and shared
+// `memory`; standalone `crates/audit-font-shaper/dist-atlas-plan` builds also
+// carry them. Export availability is feature-detected at runtime through the
+// adapter (`hasAtlasPlanExports` / `createAtlasPlanKernel`), so a binding
+// without the atlas-plan exports (such as the 18-export standalone
+// `crates/audit-font-shaper/dist/audit_font_shaper.wasm`) is rejected fail-closed.
 //
 // ABI contract (see `crates/audit-font-shaper/ATLAS_PLAN_ABI.md`):
 //   - request staging reuses the shared `audit-arena` Font slot protocol:
@@ -73,7 +76,7 @@ export const ATLAS_PLAN_ERROR = Object.freeze({
 
 export const ATLAS_PLAN_ABI = Object.freeze({
   FEATURE: 'atlas-plan',
-  ARTIFACT: 'crates/audit-font-shaper/dist-atlas-plan/audit_font_shaper.wasm',
+  ARTIFACT: 'crates/audit-core/dist-v5/audit_core.wasm',
   FUNCTIONS: Object.freeze([
     'fs_atlas_plan',
     'fs_atlas_plan_output_ptr',
@@ -141,7 +144,9 @@ function readFunction(exportsTable, name) {
 /**
  * Whether an exports table carries the full `atlas-plan` additive surface
  * (`fs_atlas_plan` + output pointer/length + shared Font slot staging).
- * The default `dist/audit_font_shaper.wasm` returns `false`.
+ * The unified `dist-v5` artifact (`ATLAS_PLAN_ABI.ARTIFACT`) returns `true`;
+ * a standalone `dist/audit_font_shaper.wasm` built without `atlas-plan`
+ * returns `false`.
  */
 export function hasAtlasPlanExports(exports) {
   if (!isObjectLike(exports)) return false;
@@ -179,7 +184,7 @@ function resolveBinding(source) {
   }
   if (missing.length > 0) {
     throw atlasPlanError(
-      `missing atlas-plan exports: ${missing.join(', ')} (build crates/audit-font-shaper with --features atlas-plan)`,
+      `missing atlas-plan exports: ${missing.join(', ')} (use crates/audit-core/dist-v5/audit_core.wasm or a build with --features atlas-plan)`,
       ATLAS_PLAN_ERROR.MISSING_EXPORTS,
       { missing },
     );
@@ -230,7 +235,8 @@ function normalizeGlyphSize(glyph, index) {
 }
 
 /**
- * Build an `atlas-plan` kernel facade over an injected wasm binding.
+ * Build an `atlas-plan` kernel facade over an injected wasm binding (such as
+ * the unified `dist-v5` core exports).
  *
  * `source` accepts a raw exports table, a `{ exports, memory }` wrapper or a
  * wasm Instance-like object. Missing exports / memory fail closed with
