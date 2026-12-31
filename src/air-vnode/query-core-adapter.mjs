@@ -12,9 +12,9 @@
  *   - no selector-query surface present (zero selector-query-specific entry
  *     exports: `air_style_selector_query` and
  *     `air_style_selector_query_program_ensure` both absent, e.g. a core
- *     without `selector-query` linked such as dist-v4, or a selector-parse-only
- *     core): `createQueryCoreAdapter` returns `null` so callers keep the JS
- *     matcher oracle. The shared `air_style_input_ensure` and the selector-parse
+ *     without `selector-query` linked, or a selector-parse-only core):
+ *     `createQueryCoreAdapter` returns `null` so callers keep the JS matcher
+ *     oracle. The shared `air_style_input_ensure` and the selector-parse
  *     exports are ignored for absence detection;
  *   - partial selector-query surface (at least one selector-query-specific entry
  *     present but not all 14 `QUERY_CORE_REQUIRED_EXPORTS` callable): throws
@@ -590,8 +590,8 @@ function createAdapterInstance(exports, memory) {
  *
  * Absence is classified by the selector-query-specific entry exports only
  * (`air_style_selector_query`, `air_style_selector_query_program_ensure`):
- * both absent — e.g. dist-v4 (only the shared `air_style_input_ensure`) or a
- * selector-parse-only core — returns `null` so callers keep the JS matcher
+ * both absent — e.g. a core carrying only the shared `air_style_input_ensure`
+ * or a selector-parse-only core — returns `null` so callers keep the JS matcher
  * oracle. Once any selector-query entry is present the surface is treated as
  * bound: a partial surface (any of the 14 `QUERY_CORE_REQUIRED_EXPORTS`
  * missing/non-callable) throws `QueryCoreAdapterError` (`INVALID_EXPORTS`)

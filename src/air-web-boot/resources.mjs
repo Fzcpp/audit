@@ -64,11 +64,11 @@
  *   or a failed/oversized plain fetch are rethrown typed, nothing is
  *   invented. `maxBytes` caps the compressed payload first and the
  *   decompressed payload second; the wasm magic header is verified.
- * - `resolveCoreWasmUrlCandidates(baseUrl, override, envHref)` (M129/M386/M418/M446):
+ * - `resolveCoreWasmUrlCandidates(baseUrl, override, envHref)`:
  *   unified-core candidate resolution mirroring `resolveLayoutKernelUrlCandidates`
- *   with `crates/audit-core/dist-v5/audit_core.wasm` (ABI v5, the default core
- *   artifact since the M446 flip; ABI v3/v4 cores are still accepted by the
- *   loader) as the default relative path; an explicit override is
+ *   with the single `crates/audit-core` unified ABI 5 `audit_core.wasm`
+ *   (path pinned by `CORE_WASM_RELATIVE_PATH` in `core-loader.mjs`) as the
+ *   default relative path; an explicit override is
  *   resolved against the bases only (no root/relative fallbacks), mirroring
  *   the layout override contract.
  */
@@ -923,13 +923,12 @@ export function createWasmLoader(config) {
   };
 }
 
-// ---- unified core candidate resolution (M129/M386/M418/M446) ----
+// ---- unified core candidate resolution ----
 // Mirrors `resolveLayoutKernelUrlCandidates` in boot.mjs exactly, with the
-// unified persistent core (`crates/audit-core/dist-v5/audit_core.wasm`, ABI
-// v5, ADR-030) as the default relative path (M386 S3a flip: dist-v3 ->
-// dist-v4; M446 default flip: dist-v4 -> dist-v5; the boot core-loader
-// accepts ABI v3/v4/v5 candidates [3, 4, 5], selecting the profile from the
-// core's own air_core_abi_version() probe).
+// single unified persistent core (`crates/audit-core` ABI 5 `audit_core.wasm`,
+// path pinned by `CORE_WASM_RELATIVE_PATH` in `core-loader.mjs`, ADR-030) as
+// the default relative path (the boot core-loader accepts ABI 5 only,
+// selecting the profile from the core's own air_core_abi_version() probe).
 // An explicit override is resolved against the bases only (no root/`rel`
 // fallbacks), mirroring the layout override contract.
 export const CORE_WASM_REL = 'crates/audit-core/dist-v5/audit_core.wasm';
