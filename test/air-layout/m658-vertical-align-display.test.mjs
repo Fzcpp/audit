@@ -3,9 +3,10 @@
 // Localized fix: opt-in vertical-align channel (80-word StyleRecord has no
 // slot) applied per line in block-flow inline runs; undeclared keeps the
 // pre-M658 top-aligned geometry byte-identical while an explicitly declared
-// baseline aligns the item bottom with the line baseline; DISPLAY values outside
-// the known enum normalize to BLOCK, and M709 table-* enum values (9..18) also
-// degrade to BLOCK until the layoutTable mission.
+// baseline aligns the item bottom with the line baseline. DISPLAY values are
+// v2 enum strings validated by encodeStyleRecordV2 (unknown values are rejected
+// at encode time); table-* display values degrade to BLOCK until the layoutTable
+// mission.
 // Table layout and float/clear have no contract slots and stay documented
 // stubs (see audit/out/m658-air-layout/report.md).
 import { test } from 'node:test';
@@ -46,7 +47,7 @@ function makeStyle(spec = {}) {
     if (spec[key] !== undefined) fields[key] = spec[key];
   }
   for (const key of ENUM_KEYS) {
-    if (spec[key] !== undefined && (key !== 'display' || typeof spec[key] === 'string')) fields[key] = spec[key];
+    if (spec[key] !== undefined) fields[key] = spec[key];
   }
   if (spec.overflow !== undefined) {
     fields.overflowX = spec.overflow;
@@ -230,27 +231,6 @@ test('M658: nested inline container resolves inner alignment recursively', () =>
   });
   assert.equal(res.nodes.get(inner).y, 10);
   assert.equal(res.nodes.get(outer).h, 20);
-});
-
-test('M658: unknown display value normalizes to block-level flow', () => {
-  const cell = el({ display: 99, width: 100, height: 10 });
-  const after = el({ width: 50, height: 5 });
-  const root = el({ width: 800 }, [cell, after]);
-  const res = layout(root);
-  assert.equal(res.nodes.get(cell).w, 100);
-  assert.equal(res.nodes.get(cell).h, 10);
-  // block-level: the following sibling starts below, not beside
-  assert.equal(res.nodes.get(after).y, 10);
-});
-
-test('M658: negative and fractional unknown display values also normalize to block', () => {
-  for (const d of [-1, 1.5, 12345]) {
-    const cell = el({ display: d, width: 100, height: 10 });
-    const after = el({ width: 50, height: 5 });
-    const root = el({ width: 800 }, [cell, after]);
-    const res = layout(root);
-    assert.equal(res.nodes.get(after).y, 10, String(d));
-  }
 });
 
 test('M658: float/clear string fields are currently ignored (documented stub)', () => {
