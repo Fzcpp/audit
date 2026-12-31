@@ -262,7 +262,7 @@ test('filters.mjs source hygiene and exported surface are kernel-only and intact
   const source = readFileSync(new URL('../../src/air-composite/filters.mjs', import.meta.url), 'utf8');
   assert.ok(!source.includes('\r'), 'filters.mjs must use LF line endings');
   assert.ok(!/from\s+['"]node:|import\s*\(\s*['"]node:|require\s*\(\s*['"]node:/.test(source), 'filters.mjs must have 0 node: imports');
-  assert.ok(!source.includes(['air-style', 'values', 'mjs'].join('/')), 'filters.mjs must not import the legacy JS value module');
+  assert.ok(!source.includes(['air-style', ['values', 'mjs'].join('.')].join('/')), 'filters.mjs must not import the legacy JS value module');
   assert.ok(!/import\s*\{[^}]*\bparseFilterList\b[^}]*\}\s*from/.test(source), 'filters.mjs must not import JS parseFilterList');
 
   const groupLayer = await import('../../src/air-composite/group-layer.mjs');
