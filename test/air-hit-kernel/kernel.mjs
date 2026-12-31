@@ -1,24 +1,15 @@
 /**
- * Loader + thin wrapper around the standalone M201 hit-test wasm artifact
- * (`crates/audit-hit-kernel/dist/audit_hit_kernel.wasm`, 0 imports, 11
- * `air_hit_*` function exports + memory/__data_end/__heap_base).
+ * Loader + thin wrapper around the unified core `air_hit_*` exports
+ * (`crates/audit-core/dist-v5/audit_core.wasm`, core ABI 5, 0 imports; the
+ * standalone `crates/audit-hit-kernel/dist/audit_hit_kernel.wasm` is retired).
  */
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
+import { CORE_WASM_RELATIVE_PATH } from '../../src/air-kernel-core/core-loader.mjs';
 
-export const WASM_PATH = join(
-  HERE,
-  '..',
-  '..',
-  'crates',
-  'audit-hit-kernel',
-  'dist',
-  'audit_hit_kernel.wasm',
-);
+export const WASM_PATH = fileURLToPath(new URL(`../../${CORE_WASM_RELATIVE_PATH}`, import.meta.url));
 
 export const EXPECTED_FUNCTION_EXPORTS = [
   'air_hit_abi_version',
