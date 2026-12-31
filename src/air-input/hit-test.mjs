@@ -27,8 +27,9 @@
  *   原始布局记录的 `transform`（字符串/数组/矩阵对象）、`matrix` 字段或 `boxExtrasOf`/`getBoxExtras`
  *   返回记录上的 `localMatrix` / `transform` / `matrix`（`node.localMatrix` 在布局记录未给出
  *   `localMatrix` 时作为 `localMatrix` 来源）；均无有效局部矩阵时读取样式：普通样式对象的
- *   `style.transform`（矩阵数组/对象/CSS 字符串）或 `style.transformRef`，StyleRecord 的
- *   `TRANSFORM_REF` 句柄经 `sideTables.transform` / `sideTables.transforms` 解析；入参未提供
+ *   `style.transform`（矩阵数组/对象/CSS 字符串）或 `style.transformRef`，StyleRecord v2 的
+ *   side-ref 字 110（`STYLE_V2_SIDE_REF.transformTableId`）句柄经 v2 侧表
+ *   `sideTables.transform` / `sideTables.transforms` 解析；入参未提供
  *   侧表时回退到文档级 `doc._transformSideTables`（对象或返回对象的函数，与桥 `resolveSideTables`
  *   同一契约），显式入参优先；入参显式传 `sideTables: null`（或 getter 返回 null）表示「无覆盖」，
  *   同样回退到文档级侧表（不表示禁用）；矩阵约定 `[a, b, c, d, tx, ty]`（CSS matrix(a,b,c,d,e,f)）。
@@ -63,7 +64,7 @@
  *   `transform`、或 `isolation: isolate`）开启；`readStyleInfo` 的
  *   `stackingContext` / `effectiveZ` 字段即有效值，后者无有效值时为 0。上下文节点将其
  *   整棵子树键在自身键之后（`baseKey`），后代 zIndex 不再与上下文外兄弟跨界比较（CSS 隔离）。
- *   StyleRecord 特例：`TRANSFORM_REF` 只要非 0/非 `0xffffffff` 即按形成上下文处理（句柄本身
+ *   StyleRecord v2 特例：side-ref 字 110 只要非 0/非 `0xffffffff` 即按形成上下文处理（句柄本身
  *   无矩阵可判恒等），对象形态 `transform` 同理——二者会因句柄/对象存在而隔离子树，
  *   与对象字符串形态需矩阵非恒等才形成上下文不同，属有意保守口径。
  * - 同一层叠上下文内的绘制/命中优先级由扁平键 `[layer, zIndex, preorder]` 决定：
@@ -95,13 +96,13 @@ import {
   scaleCornerRadiiForOverlap,
 } from '../air-contracts/border-radius-geom.mjs';
 import {
-  DISPLAY, OVERFLOW, POSITION, POINTER_EVENTS, STYLE_STRIDE_U32, STYLE_U32, VISIBILITY,
-  readStyleF32, readStyleI32, readStyleU32,
+  DISPLAY, OVERFLOW, POSITION, POINTER_EVENTS, VISIBILITY,
 } from '../air-contracts/style-contract.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS,
   STYLE_V2_KIND,
   STYLE_V2_REV1_WORD,
+  STYLE_V2_SIDE_REF,
   STYLE_V2_WORD,
 } from '../air-contracts/style-record-v2.mjs';
 import { VStyleDeclaration } from '../air-vnode/style.mjs';
@@ -361,24 +362,29 @@ function roundedLocalContains(box, radii, px, py) {
   return pointInRoundedRect(px, py, box, radii);
 }
 
+// A StyleRecord v2 row (128 words) is the only typed style row read here.
+// Retired 80-word v1 records (S6-5d) are never read through the v1 slot table:
+// they fall through to the plain-object reader, whose property probes find no
+// fields and yield CSS defaults (visible / auto / no transform).
 function isStyleRecordLike(style) {
   if (!style || typeof style !== 'object') return false;
   if (typeof ArrayBuffer !== 'undefined') {
-    if (style instanceof ArrayBuffer) return true;
+    if (style instanceof ArrayBuffer) return style.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4;
     if (ArrayBuffer.isView(style)) {
-      return typeof style.length === 'number' && style.length >= STYLE_STRIDE_U32;
+      return typeof style.length === 'number' && style.length >= STYLE_RECORD_V2_STRIDE_WORDS;
     }
   }
-  return !!(style.f32 && style.u32 && typeof style.u32.length === 'number' && style.u32.length >= STYLE_STRIDE_U32);
+  return !!(style.f32 && style.u32 && typeof style.u32.length === 'number'
+    && style.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS);
 }
 
 // StyleRecord v2 (128-word) readers: v1 80-word slots do not line up with v2
 // layout/paint/ref words (word 0 is schemaRev, word 1 is the v2 display enum,
 // visibility/pointer-events are paint words 87/88, transform ref is side-ref
-// word 110). A 128-word row must never be read through the v1 slot table.
+// word 110). Paint word indices mirror STYLE_V2_PAINT_WORD in
+// air-style/style-record-v2-emit.mjs (air-input cannot import air-style).
 const V2_PAINT_VISIBILITY = 87;
 const V2_PAINT_POINTER_EVENTS = 88;
-const V2_SIDE_REF_TRANSFORM = 110;
 
 // v2 display enum word (STYLE_V2_ENUM.display) -> legacy DISPLAY code. v2
 // keywords without a legacy slot (list-item, flow-root) degrade to BLOCK.
@@ -473,7 +479,9 @@ function styleDisplayCodeOf(style) {
     const words = v2WordsOf(style);
     if (words) return v2DisplayCodeOf(words);
   }
-  return readStyleU32(style, STYLE_U32.DISPLAY);
+  // Retired v1 slots are never read; an unreadable typed row has no flex/grid
+  // container semantics (CSS default display is block).
+  return DISPLAY.BLOCK;
 }
 
 function zIndexApplies(positionValue, displayValue, hasPositionField) {
@@ -569,7 +577,7 @@ function readV2RecordStyleInfo(words) {
     const op = readV2F32(words, STYLE_V2_WORD.OPACITY_VALUE);
     if (typeof op === 'number' && Number.isFinite(op)) opacity = op;
   }
-  const ref = words[V2_SIDE_REF_TRANSFORM] >>> 0;
+  const ref = words[STYLE_V2_SIDE_REF.transformTableId] >>> 0;
   const hasTransform = ref !== 0 && ref !== 0xffffffff;
   const stackingContext = effectiveZ !== 0 || opacity < 1 || hasTransform;
   return defineStateAccessors({
@@ -584,52 +592,11 @@ function readV2RecordStyleInfo(words) {
 }
 
 function readRecordStyleInfo(style) {
-  if (isV2StyleRecordLike(style)) {
-    const words = v2WordsOf(style);
-    if (words) return readV2RecordStyleInfo(words);
-  }
-  const display = readStyleU32(style, STYLE_U32.DISPLAY);
-  const visibility = readStyleU32(style, STYLE_U32.VISIBILITY);
-  const pointerEvents = readStyleU32(style, STYLE_U32.POINTER_EVENTS);
-  const rawZ = readStyleI32(style, STYLE_U32.Z_INDEX);
-  const zIndex = typeof rawZ === 'number' && Number.isFinite(rawZ) ? Math.trunc(rawZ) : 0;
-  const position = readStyleU32(style, STYLE_U32.POSITION);
-  const visibilityState = (visibility === VISIBILITY.HIDDEN || visibility === VISIBILITY.COLLAPSE)
-    ? 'hidden' : 'visible';
-  const pointerState = pointerEvents === POINTER_EVENTS.NONE ? 'none' : 'auto';
-  let overflowClipX = false;
-  let overflowClipY = false;
-  try {
-    const ox = readStyleU32(style, STYLE_U32.OVERFLOW_X);
-    const oy = readStyleU32(style, STYLE_U32.OVERFLOW_Y);
-    const clipAxis = (v) => v === OVERFLOW.HIDDEN || v === OVERFLOW.CLIP
-      || v === OVERFLOW.SCROLL || v === OVERFLOW.AUTO;
-    overflowClipX = clipAxis(ox);
-    overflowClipY = clipAxis(oy);
-  } catch { overflowClipX = false; overflowClipY = false; }
-  // StyleRecord 旧语义：zIndex 直接定 rank（默认 STATIC 不忽略），保持向后兼容；
-  // 仅当调用方显式写入非 STATIC 的 POSITION 时才进入定位判定（结果仍为生效）。
-  const effectiveZ = zIndexApplies(position, display, position !== POSITION.STATIC) ? zIndex : 0;
-  let opacity = 1;
-  try {
-    const op = readStyleF32(style, STYLE_U32.OPACITY);
-    if (typeof op === 'number' && Number.isFinite(op)) opacity = op;
-  } catch { opacity = 1; }
-  let hasTransform = false;
-  try {
-    const ref = readStyleU32(style, STYLE_U32.TRANSFORM_REF);
-    hasTransform = typeof ref === 'number' && ref !== 0xffffffff && ref !== 0;
-  } catch { hasTransform = false; }
-  const stackingContext = effectiveZ !== 0 || opacity < 1 || hasTransform;
-  return defineStateAccessors({
-    displayNone: display === DISPLAY.NONE,
-    visibilityHidden: visibilityState === 'hidden',
-    pointerEventsNone: pointerState === 'none',
-    zIndex,
-    effectiveZ,
-    stackingContext,
-  }, visibilityState, pointerState, overflowClipX, overflowClipY, positionStringFromCode(position),
-  true, display === DISPLAY.CONTENTS);
+  const words = v2WordsOf(style);
+  if (words) return readV2RecordStyleInfo(words);
+  // A typed row whose words cannot be read (malformed / wrong length) fails
+  // closed to the empty style info: no v1 slot fallback (S6-5d).
+  return EMPTY_STYLE_INFO;
 }
 
 function lowerString(value) {
@@ -1307,10 +1274,11 @@ function isIdentityNormalized(m) {
 }
 
 /**
- * 从样式源读取命中相关字段：兼容 air-contracts 80-word StyleRecord（含 ArrayBuffer/TypedArray 视图）
+ * 从样式源读取命中相关字段：StyleRecord v2（128 字，含 ArrayBuffer/TypedArray 视图）
  * 与 CSS 风格对象（camelCase / kebab-case 键；数值枚举与字符串值均可）。空样式返回可见默认值。
- * `visibilityState`/`pointerState` 为三态：`'hidden'`/`'visible'` 与 `'none'`/`'auto'`
- * 为显式声明值，`null` 表示未声明（须按祖先继承值判定，见 `hitTestDocument`）。
+ * 退役的 80 字 v1 StyleRecord 不再按 v1 槽位读取（S6-5d）：无法解码的 typed 行按空样式
+ * 的可见默认值处理。`visibilityState`/`pointerState` 为三态：`'hidden'`/`'visible'` 与
+ * `'none'`/`'auto'` 为显式声明值，`null` 表示未声明（须按祖先继承值判定，见 `hitTestDocument`）。
  * 扩展字段（`visibilityState`/`pointerState`/`overflowClipX`/`overflowClipY`/`positionStr`/
  * `displaySpecified`/`displayContents`）以非枚举访问器挂载，保持可枚举旧形状不变。
  * @param {any} style

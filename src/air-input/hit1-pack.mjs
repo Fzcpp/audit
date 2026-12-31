@@ -1,7 +1,7 @@
 /**
  * Production HIT1 packer: walks a live virtual document tree, reads layout
- * rects (clipRect), computed style (StyleRecord v2 128-word rows, 80-word
- * StyleRecord v1 rows, or plain style objects) and transform inputs
+ * rects (clipRect), computed style (StyleRecord v2 128-word rows or plain
+ * style objects) and transform inputs
  * (layout/node/extras localMatrix + transform + transform-origin, style
  * transforms, side tables), and emits the HIT1 u32-word blob consumed by the
  * unified core `air_hit_*` namespace (`crates/audit-hit-kernel`, core ABI v2).
@@ -21,12 +21,15 @@
  *   visit so each context evaluates independently, matching the oracle.
  * - Style: a live node's `styleRecordV2` (128-word StyleRecord v2 rev0/rev1)
  *   is authoritative when present; otherwise the style provider result is
- *   used. 80-word StyleRecord v1 rows and plain style objects are mapped into
- *   a valid rev0 StyleRecord v2 hit row (display / position / overflow /
- *   z-index / opacity / visibility / pointer-events / border-radius /
- *   transform-ref). Computed visibility and pointer-events are baked into
- *   mapped rows (plain objects inherit through the ancestor context exactly
- *   like the oracle tri-state).
+ *   used. Plain style objects are mapped into a valid rev0 StyleRecord v2 hit
+ *   row (display / position / overflow / z-index / opacity / visibility /
+ *   pointer-events / border-radius / transform-ref). Computed visibility and
+ *   pointer-events are baked into mapped rows (plain objects inherit through
+ *   the ancestor context exactly like the oracle tri-state). Retired 80-word
+ *   StyleRecord v1 rows are never read through the v1 slot table (S6-5d):
+ *   such a typed row fails closed to CSS initial values (visible, auto
+ *   pointer-events, block display, no overflow clip, no z-index, no transform)
+ *   with visibility/pointer-events inherited through the ancestor context.
  * - Boxes: normalized with `normalizeLayoutBox` (multi-rect up to 64 boxes,
  *   first clipped box adopted as the node clip), packed as f32.
  * - Transforms: layout/node/extras localMatrix become scene-graph chain rows
@@ -48,8 +51,7 @@
  */
 
 import {
-  DISPLAY, OVERFLOW, POINTER_EVENTS, POSITION, STYLE_STRIDE_U32, STYLE_U32, VISIBILITY,
-  readStyleF32, readStyleI32, readStyleU32,
+  DISPLAY, OVERFLOW, POINTER_EVENTS, VISIBILITY,
 } from '../air-contracts/style-contract.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS, STYLE_V2_REV1_WORD,
@@ -143,7 +145,6 @@ const STRING_DISPLAY_TO_V2 = Object.freeze({
   'flow-root': 14,
 });
 
-const V1_POSITION_TO_V2 = Object.freeze({ 0: 0, 1: 2, 2: 3, 3: 4, 4: 5 });
 const PLAIN_NUMBER_POSITION_TO_V2 = Object.freeze({ 0: 1, 1: 2, 2: 3, 3: 4, 4: 5 });
 const STRING_POSITION_TO_V2 = Object.freeze({
   static: 1,
@@ -277,13 +278,14 @@ export function defaultHitLayoutOf(doc, node) {
   return null;
 }
 
-/** Default production style source: v2 record, then v1 record, then inline style. */
+/**
+ * Default production style source: StyleRecord v2 row, then inline style. A
+ * retired 80-word v1 `styleRecord` is never a style source (S6-5d).
+ */
 export function defaultHitStyleOfNode(node) {
   if (!node || typeof node !== 'object') return null;
   const v2 = safeGetProp(node, 'styleRecordV2');
   if (v2 !== undefined && v2 !== null) return v2;
-  const v1 = safeGetProp(node, 'styleRecord');
-  if (v1 !== undefined && v1 !== null) return v1;
   const inline = safeGetProp(node, 'style');
   if (inline && typeof inline === 'object') return inline;
   return null;
@@ -375,10 +377,16 @@ function isV2StyleSource(style) {
   return !!style && typeof style === 'object' && styleWordLength(style) >= STYLE_RECORD_V2_STRIDE_WORDS;
 }
 
-function isV1StyleSource(style) {
+// Any typed style row (ArrayBuffer / typed view / `{u32}` record). Retired
+// 80-word v1 StyleRecords are typed rows without a v2 word view: their v1
+// slots are never read (S6-5d), so they yield no declared hit semantics.
+function isTypedStyleRow(style) {
   if (!style || typeof style !== 'object') return false;
-  const len = styleWordLength(style);
-  return len >= STYLE_STRIDE_U32 && len < STYLE_RECORD_V2_STRIDE_WORDS;
+  if (typeof ArrayBuffer !== 'undefined') {
+    if (style instanceof ArrayBuffer) return true;
+    if (ArrayBuffer.isView(style)) return true;
+  }
+  return !!(style.u32 && typeof style.u32.length === 'number');
 }
 
 function v2WordsOf(style) {
@@ -592,8 +600,7 @@ function resolvePlainRadii(style, extras, rawFirst, box) {
   const sources = [style, extras, rawFirst];
   for (const src of sources) {
     if (!src || typeof src !== 'object') continue;
-    if (src === style && isV1StyleSource(src)) continue;
-    if (isV2StyleSource(src)) continue;
+    if (isTypedStyleRow(src)) continue;
     const shorthand = safeGetProp(src, 'borderRadius') ?? safeGetProp(src, 'border-radius')
       ?? safeGetProp(src, 'radius');
     if (shorthand !== undefined && shorthand !== null && shorthand !== '') {
@@ -658,58 +665,35 @@ function analyzeV2Style(words) {
   };
 }
 
-function analyzeV1Style(style) {
-  let rawDisplay = 0;
-  let rawPosition = 0;
-  let rawOx = 0;
-  let rawOy = 0;
-  let zIndex = 0;
-  let opacity = 1;
-  let rawVis = 0;
-  let rawPe = 0;
-  let transformRef = 0;
-  try {
-    rawDisplay = readStyleU32(style, STYLE_U32.DISPLAY) >>> 0;
-    rawPosition = readStyleU32(style, STYLE_U32.POSITION) >>> 0;
-    rawOx = readStyleU32(style, STYLE_U32.OVERFLOW_X) >>> 0;
-    rawOy = readStyleU32(style, STYLE_U32.OVERFLOW_Y) >>> 0;
-    zIndex = readStyleI32(style, STYLE_U32.Z_INDEX);
-    opacity = readStyleF32(style, STYLE_U32.OPACITY);
-    rawVis = readStyleU32(style, STYLE_U32.VISIBILITY) >>> 0;
-    rawPe = readStyleU32(style, STYLE_U32.POINTER_EVENTS) >>> 0;
-    transformRef = readStyleU32(style, STYLE_U32.TRANSFORM_REF) >>> 0;
-  } catch {
-    // Malformed record: fall through with defaults (no hit semantics).
-  }
-  const displayNone = rawDisplay === 0;
-  const displayContents = rawDisplay === 8;
-  const visibilityHidden = rawVis === VISIBILITY.HIDDEN || rawVis === VISIBILITY.COLLAPSE;
-  const pointerNone = rawPe === POINTER_EVENTS.NONE;
-  const z = typeof zIndex === 'number' && Number.isFinite(zIndex) ? clampI32(zIndex) : 0;
-  const op = typeof opacity === 'number' && Number.isFinite(opacity) ? opacity : 1;
+// Retired 80-word v1 StyleRecords and any other typed row that is not a
+// 128-word v2 row carry no readable style semantics here (S6-5d): the v1 slot
+// table is never consulted, so the row fails closed to CSS initial values
+// (visible, auto pointer-events, opacity 1, static position, block display,
+// no overflow clip, no z-index, no transform).
+function analyzeRetiredTypedRow() {
   return {
-    kind: 'v1',
+    kind: 'typed-unreadable',
     row: null,
-    displayCode: v1DisplayToV2(rawDisplay),
-    positionCode: V1_POSITION_TO_V2[rawPosition] ?? 0,
-    displayNone,
-    displayContents,
-    displaySpecified: true,
-    overflowClipX: rawOx === OVERFLOW.HIDDEN || rawOx === OVERFLOW.SCROLL
-      || rawOx === OVERFLOW.AUTO || rawOx === OVERFLOW.CLIP,
-    overflowClipY: rawOy === OVERFLOW.HIDDEN || rawOy === OVERFLOW.SCROLL
-      || rawOy === OVERFLOW.AUTO || rawOy === OVERFLOW.CLIP,
-    zIndex: z,
-    opacity: op,
-    explicitVisHidden: visibilityHidden,
-    explicitPtrNone: pointerNone,
-    visibilityWord: visibilityHidden ? (rawVis === VISIBILITY.COLLAPSE ? 2 : 1) : 0,
-    visibilityHidden,
-    pointerNone,
+    displayCode: 2,
+    positionCode: 0,
+    displayNone: false,
+    displayContents: false,
+    displaySpecified: false,
+    overflowClipX: false,
+    overflowClipY: false,
+    zIndex: 0,
+    opacity: 1,
+    // No declared visibility / pointer-events: inherit from the ancestor
+    // context exactly like an empty plain style object.
+    explicitVisHidden: null,
+    explicitPtrNone: null,
+    visibilityWord: 0,
+    visibilityHidden: false,
+    pointerNone: false,
     radius: [0, 0, 0, 0],
     isolation: false,
     transformCtxFlag: false,
-    transformRefWord: transformRef,
+    transformRefWord: 0,
   };
 }
 
@@ -752,8 +736,9 @@ function analyzeStyleSource(primary) {
   if (isV2StyleSource(primary)) {
     const words = v2WordsOf(primary);
     if (words) return analyzeV2Style(words);
+    return analyzeRetiredTypedRow();
   }
-  if (isV1StyleSource(primary)) return analyzeV1Style(primary);
+  if (isTypedStyleRow(primary)) return analyzeRetiredTypedRow();
   return analyzePlainStyle(primary);
 }
 
@@ -774,7 +759,7 @@ function encodeMappedStyleRow(desc, effVisHidden, effPtrNone) {
     row[83] = 1;
     row[84] = f32Bits(op);
   }
-  if (desc.kind === 'plain') {
+  if (desc.kind === 'plain' || desc.kind === 'typed-unreadable') {
     row[87] = effVisHidden ? 1 : 0;
     row[88] = effPtrNone ? 1 : 0;
   } else {
@@ -788,9 +773,10 @@ function encodeMappedStyleRow(desc, effVisHidden, effPtrNone) {
 
 /**
  * Read the display-none / visibility-hidden facts used by the input bridge's
- * focus exclusion checks (`isStyleExcluded`). Handles StyleRecord v2 rows,
- * 80-word StyleRecord v1 rows and plain style objects (including
- * VStyleDeclaration). Pure read, never throws.
+ * focus exclusion checks (`isStyleExcluded`). Handles StyleRecord v2 rows and
+ * plain style objects (including VStyleDeclaration). Retired 80-word v1
+ * StyleRecords never contribute slots (S6-5d) and read as visible. Pure read,
+ * never throws.
  */
 export function readHitStyleExclusion(style) {
   try {
@@ -801,11 +787,9 @@ export function readHitStyleExclusion(style) {
         const desc = analyzeV2Style(words);
         return { displayNone: desc.displayNone, visibilityHidden: desc.visibilityHidden };
       }
+      return { displayNone: false, visibilityHidden: false };
     }
-    if (isV1StyleSource(style)) {
-      const desc = analyzeV1Style(style);
-      return { displayNone: desc.displayNone, visibilityHidden: desc.visibilityHidden };
-    }
+    if (isTypedStyleRow(style)) return { displayNone: false, visibilityHidden: false };
     const rawDisplay = safeGetProp(style, 'display');
     const displayNone = rawDisplay === DISPLAY.NONE
       || (typeof rawDisplay === 'string' && rawDisplay.trim().toLowerCase() === 'none');
@@ -1125,17 +1109,12 @@ function resolveStyleSource(node, opts) {
   }
   const nodeV2 = safeGetProp(node, 'styleRecordV2');
   if (isV2StyleSource(nodeV2)) {
-    const nodeV1 = safeGetProp(node, 'styleRecord');
-    if (!usedProvider || provided === nodeV2 || (provided !== null && provided !== undefined && provided === nodeV1)) {
-      const fallback = provided !== null && provided !== undefined && provided !== nodeV2
-        ? provided
-        : (nodeV1 !== undefined && nodeV1 !== null ? nodeV1 : null);
-      return { primary: nodeV2, fallback };
-    }
+    // A provider that returns the node's own v2 row (or nothing) is not an
+    // override; the node's stamped v2 row stays authoritative. A retired v1
+    // `styleRecord` is never paired as a fallback (S6-5d).
+    if (!usedProvider || provided === nodeV2) return { primary: nodeV2, fallback: null };
   }
   if (!usedProvider) {
-    const v1 = safeGetProp(node, 'styleRecord');
-    if (v1 !== undefined && v1 !== null) return { primary: v1, fallback: null };
     const inline = safeGetProp(node, 'style');
     if (inline && typeof inline === 'object') return { primary: inline, fallback: null };
     return { primary: null, fallback: null };
@@ -1315,9 +1294,7 @@ export function packHit1(doc, options = {}) {
     const firstBox = boxes ? boxes[0] : null;
     let radii = [0, 0, 0, 0];
     if (firstBox && styleRaw && typeof styleRaw === 'object') {
-      if (desc && desc.kind === 'v2') {
-        radii = [0, 0, 0, 0];
-      } else if (desc && desc.kind === 'v1') {
+      if (desc && (desc.kind === 'v2' || desc.kind === 'typed-unreadable')) {
         radii = [0, 0, 0, 0];
       } else {
         radii = resolvePlainRadii(styleRaw, extrasObj, rawFirst, firstBox);
@@ -1399,7 +1376,7 @@ export function packHit1(doc, options = {}) {
 
     let radii = [0, 0, 0, 0];
     if (ownStyle && typeof ownStyle === 'object') {
-      if (desc && (desc.kind === 'v2' || desc.kind === 'v1')) {
+      if (desc && (desc.kind === 'v2' || desc.kind === 'typed-unreadable')) {
         radii = [0, 0, 0, 0];
       } else {
         radii = resolvePlainRadii(ownStyle, null, rawFirst, firstBox);

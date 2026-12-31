@@ -332,9 +332,7 @@
  */
 
 import { VEvent } from '../air-vnode/events.mjs';
-import {
-  OVERFLOW, STYLE_U32, readStyleU32,
-} from '../air-contracts/style-contract.mjs';
+import { OVERFLOW } from '../air-contracts/style-contract.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS, STYLE_V2_WORD,
 } from '../air-contracts/style-record-v2.mjs';
@@ -2110,20 +2108,21 @@ export function createAirInputBridge(options = {}) {
     return Math.min(Math.max(v, 0), m);
   }
 
-  function isStyleRecordLike(style) {
+  function isTypedStyleRow(style) {
     if (!style || typeof style !== 'object') return false;
     if (typeof ArrayBuffer !== 'undefined') {
       if (style instanceof ArrayBuffer) return true;
-      if (ArrayBuffer.isView(style)) return typeof style.length === 'number' && style.length >= 51;
+      if (ArrayBuffer.isView(style)) return true;
     }
-    return !!(style.u32 && typeof style.u32.length === 'number' && style.u32.length >= 52);
+    return !!(style.u32 && typeof style.u32.length === 'number');
   }
 
   // StyleRecord v2 (128-word) rows: overflow axes live at v2 words 5/6 as
   // 1-based enum codes (0 unset, visible=1, hidden=2, scroll=3, auto=4,
   // clip=5); map them onto the legacy OVERFLOW codes the classifiers below
-  // already understand. Reading v1 slots 50/51 off a v2 row would hit
-  // unrelated layout words (rowGap/columnGap values).
+  // already understand. Retired 80-word v1 records are never read through the
+  // v1 slot table (S6-5d): a typed row without a readable v2 word view has no
+  // declared overflow (CSS initial visible on both axes).
   const V2_OVERFLOW_TO_LEGACY = Object.freeze([
     OVERFLOW.VISIBLE, OVERFLOW.VISIBLE, OVERFLOW.HIDDEN, OVERFLOW.SCROLL,
     OVERFLOW.AUTO, OVERFLOW.CLIP,
@@ -2214,11 +2213,15 @@ export function createAirInputBridge(options = {}) {
       let ky;
       if (isV2StyleRecordLike(raw)) {
         const words = v2WordsOf(raw);
-        kx = overflowValueKind(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_X));
-        ky = overflowValueKind(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_Y));
-      } else if (isStyleRecordLike(raw)) {
-        kx = overflowValueKind(readStyleU32(raw, STYLE_U32.OVERFLOW_X));
-        ky = overflowValueKind(readStyleU32(raw, STYLE_U32.OVERFLOW_Y));
+        if (words) {
+          kx = overflowValueKind(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_X));
+          ky = overflowValueKind(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_Y));
+        }
+      } else if (isTypedStyleRow(raw)) {
+        // Typed row without a v2 word view (retired v1 record / malformed row):
+        // no declared overflow, CSS initial visible on both axes.
+        kx = 'visible';
+        ky = 'visible';
       } else {
         kx = overflowValueKind(readAxisOverflowRaw(raw, 'x'));
         ky = overflowValueKind(readAxisOverflowRaw(raw, 'y'));
@@ -2228,8 +2231,8 @@ export function createAirInputBridge(options = {}) {
       // CSS Overflow 3 computed-value conversion (M687): when one axis is
       // visible/clip and the other is not visible/clip, the first computes to
       // auto (visible) / hidden (clip) — both programmatically scrollable.
-      // String values already convert inside overflowValueKind; StyleRecord
-      // enum slots arrive per-axis, so the conversion happens here.
+      // String values already convert inside overflowValueKind; v2 enum
+      // words arrive per-axis, so the conversion happens here.
       if (kx === 'visible' && ky !== 'visible' && ky !== 'clip') kx = 'scrollable';
       if (ky === 'visible' && kx !== 'visible' && kx !== 'clip') ky = 'scrollable';
       if (kx === 'clip' && ky !== 'visible' && ky !== 'clip') kx = 'scrollable';
@@ -2301,11 +2304,15 @@ export function createAirInputBridge(options = {}) {
       let ky;
       if (isV2StyleRecordLike(raw)) {
         const words = v2WordsOf(raw);
-        kx = gestureKindOfNumber(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_X));
-        ky = gestureKindOfNumber(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_Y));
-      } else if (isStyleRecordLike(raw)) {
-        kx = gestureKindOfNumber(readStyleU32(raw, STYLE_U32.OVERFLOW_X));
-        ky = gestureKindOfNumber(readStyleU32(raw, STYLE_U32.OVERFLOW_Y));
+        if (words) {
+          kx = gestureKindOfNumber(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_X));
+          ky = gestureKindOfNumber(v2OverflowLegacyCode(words, STYLE_V2_WORD.OVERFLOW_Y));
+        }
+      } else if (isTypedStyleRow(raw)) {
+        // Typed row without a v2 word view (retired v1 record / malformed row):
+        // no declared overflow, so neither axis takes a touch gesture.
+        kx = 'visible';
+        ky = 'visible';
       } else {
         const axisKind = (axis) => {
           const shortKey = axis === 'x' ? 'overflowX' : 'overflowY';
@@ -2349,7 +2356,7 @@ export function createAirInputBridge(options = {}) {
   }
 
   function readOverscrollAxisRaw(raw, axis) {
-    if (!raw || typeof raw !== 'object' || isStyleRecordLike(raw)) return undefined;
+    if (!raw || typeof raw !== 'object' || isTypedStyleRow(raw)) return undefined;
     const shortKey = axis === 'x' ? 'overscrollBehaviorX' : 'overscrollBehaviorY';
     const kebabKey = axis === 'x' ? 'overscroll-behavior-x' : 'overscroll-behavior-y';
     let val = raw[shortKey];
@@ -2367,7 +2374,7 @@ export function createAirInputBridge(options = {}) {
     const fallback = { x: 'auto', y: 'auto' };
     try {
       const raw = styleOf(node);
-      if (!raw || typeof raw !== 'object' || isStyleRecordLike(raw)) return fallback;
+      if (!raw || typeof raw !== 'object' || isTypedStyleRow(raw)) return fallback;
       let shorthand;
       if (typeof raw.overscrollBehavior === 'string') shorthand = raw.overscrollBehavior;
       else if (typeof raw['overscroll-behavior'] === 'string') shorthand = raw['overscroll-behavior'];
@@ -2491,7 +2498,7 @@ export function createAirInputBridge(options = {}) {
   function readTouchActionRaw(node) {
     try {
       const raw = styleOf(node);
-      if (!raw || typeof raw !== 'object' || isStyleRecordLike(raw)) return undefined;
+      if (!raw || typeof raw !== 'object' || isTypedStyleRow(raw)) return undefined;
       let val = raw.touchAction;
       if (typeof val !== 'string' || val.trim() === '') val = raw['touch-action'];
       if ((typeof val !== 'string' || val.trim() === '') && typeof raw.getPropertyValue === 'function') {
