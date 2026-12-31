@@ -215,3 +215,17 @@ pub mod inline_grammar;
 // default-profile source line layout stays byte-stable).
 #[cfg(feature = "clip-geometry-box")]
 pub mod clip_geometry_box;
+
+// M537: extended values parse ABI over `values` (shadow list, font-style,
+// gradient, object/background position, background-size, clip-path,
+// animation/transition shorthand) behind the default-off `values-parse-ext`
+// feature (appended at end-of-file so the default-profile source line layout
+// stays byte-stable).
+#[cfg(feature = "values-parse-ext")]
+pub mod values_ext;
+
+// M537: inline serialization slice over `inline::serialize_entries` behind the
+// default-off `inline-parse-ext` feature (appended at end-of-file so the
+// default-profile source line layout stays byte-stable).
+#[cfg(feature = "inline-parse-ext")]
+pub mod inline_ext;

@@ -1735,3 +1735,330 @@ pub extern "C" fn air_style_clip_refbox_map_ptr() -> u32 {
 pub extern "C" fn air_style_clip_refbox_map_len() -> u32 {
     crate::clip_geometry_box::refbox_map_len()
 }
+
+// M537: extended values parse ABI behind the default-off `values-parse-ext`
+// feature (appended at end-of-file so every existing profile's source line
+// layout stays byte-stable). Reuses the `values-parse` input staging
+// (`borrow_style_input` UTF-8 span), result buffers
+// (`air_style_value_result_ptr/count/stride`) and text buffer
+// (`air_style_value_text_ptr/len`).
+
+#[cfg(feature = "values-parse-ext")]
+fn values_ext_input_text<'a>(ptr: *const u8, len: usize) -> Result<&'a str, u32> {
+    let bytes: &[u8] = match borrow_style_input(ptr, len) {
+        Ok(bytes) => bytes,
+        Err(err) => return Err(err.status()),
+    };
+    std::str::from_utf8(bytes).map_err(|_| crate::values_parse::VALUE_ERR_BAD_INPUT)
+}
+
+#[cfg(feature = "values-parse-ext")]
+fn values_ext_current(
+    has_current: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) -> Option<crate::values::Color> {
+    if has_current != 0 {
+        Some(crate::values::Color {
+            r: r as f64,
+            g: g as f64,
+            b: b as f64,
+            a: a as f64,
+        })
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "values-parse-ext")]
+fn values_ext_ctx(
+    parent_font_size: f32,
+    root_font_size: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> crate::values::LengthCtx {
+    crate::values::LengthCtx::new(
+        parent_font_size as f64,
+        root_font_size as f64,
+        viewport_w as f64,
+        viewport_h as f64,
+    )
+}
+
+/// Pointer/usize analogue of [`air_style_value_parse_shadow_list`]
+/// (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+pub fn values_ext_shadow_list_arena(
+    ptr: *const u8,
+    len: usize,
+    current: Option<crate::values::Color>,
+    ctx: &crate::values::LengthCtx,
+) -> u32 {
+    match values_ext_input_text(ptr, len) {
+        Ok(text) => crate::values_ext::parse_shadow_list_record(text, current, ctx),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// Parse a CSS `box-shadow` / `text-shadow` list staged in the shared
+/// Style-slot input window into 40-byte shadow records in the thread-local
+/// values buffer (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_shadow_list(
+    ptr: u32,
+    len: u32,
+    has_current: u32,
+    cur_r: f32,
+    cur_g: f32,
+    cur_b: f32,
+    cur_a: f32,
+    parent_font_size: f32,
+    root_font_size: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> u32 {
+    let current = values_ext_current(has_current, cur_r, cur_g, cur_b, cur_a);
+    let ctx = values_ext_ctx(parent_font_size, root_font_size, viewport_w, viewport_h);
+    values_ext_shadow_list_arena(ptr as usize as *const u8, len as usize, current, &ctx)
+}
+
+/// Pointer/usize analogue of [`air_style_value_parse_font_style`]
+/// (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+pub fn values_ext_font_style_arena(ptr: *const u8, len: usize) -> u32 {
+    match values_ext_input_text(ptr, len) {
+        Ok(text) => crate::values_ext::parse_font_style_record(text),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// Parse a CSS `font-style` value staged in the shared Style-slot input
+/// window into one 16-byte record in the thread-local values buffer
+/// (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_font_style(ptr: u32, len: u32) -> u32 {
+    values_ext_font_style_arena(ptr as usize as *const u8, len as usize)
+}
+
+/// Pointer/usize analogue of [`air_style_value_parse_gradient`]
+/// (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+pub fn values_ext_gradient_arena(
+    ptr: *const u8,
+    len: usize,
+    current: Option<crate::values::Color>,
+) -> u32 {
+    match values_ext_input_text(ptr, len) {
+        Ok(text) => crate::values_ext::parse_gradient_record(text, current),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// Parse a CSS gradient function staged in the shared Style-slot input window
+/// into one 1184-byte record (header + 32 inline stop slots) in the
+/// thread-local values buffer (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_gradient(
+    ptr: u32,
+    len: u32,
+    has_current: u32,
+    cur_r: f32,
+    cur_g: f32,
+    cur_b: f32,
+    cur_a: f32,
+) -> u32 {
+    let current = values_ext_current(has_current, cur_r, cur_g, cur_b, cur_a);
+    values_ext_gradient_arena(ptr as usize as *const u8, len as usize, current)
+}
+
+/// Pointer/usize analogue of [`air_style_value_parse_object_position`]
+/// (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+pub fn values_ext_object_position_arena(ptr: *const u8, len: usize) -> u32 {
+    match values_ext_input_text(ptr, len) {
+        Ok(text) => crate::values_ext::parse_object_position_record(text),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// Parse a CSS `object-position` value staged in the shared Style-slot input
+/// window into one 48-byte position record in the thread-local values buffer
+/// (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_object_position(ptr: u32, len: u32) -> u32 {
+    values_ext_object_position_arena(ptr as usize as *const u8, len as usize)
+}
+
+/// Pointer/usize analogue of [`air_style_value_parse_background_position`]
+/// (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+pub fn values_ext_background_position_arena(ptr: *const u8, len: usize) -> u32 {
+    match values_ext_input_text(ptr, len) {
+        Ok(text) => crate::values_ext::parse_background_position_record(text),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// Parse a CSS `background-position` list staged in the shared Style-slot
+/// input window into 48-byte position records (one per comma layer) in the
+/// thread-local values buffer (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_background_position(ptr: u32, len: u32) -> u32 {
+    values_ext_background_position_arena(ptr as usize as *const u8, len as usize)
+}
+
+/// Pointer/usize analogue of [`air_style_value_parse_background_size`]
+/// (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+pub fn values_ext_background_size_arena(ptr: *const u8, len: usize) -> u32 {
+    match values_ext_input_text(ptr, len) {
+        Ok(text) => crate::values_ext::parse_background_size_record(text),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// Parse a CSS `background-size` list staged in the shared Style-slot input
+/// window into 48-byte size records (one per comma layer) in the thread-local
+/// values buffer (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_background_size(ptr: u32, len: u32) -> u32 {
+    values_ext_background_size_arena(ptr as usize as *const u8, len as usize)
+}
+
+/// Pointer/usize analogue of [`air_style_value_parse_clip_path`]
+/// (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+pub fn values_ext_clip_path_arena(ptr: *const u8, len: usize) -> u32 {
+    match values_ext_input_text(ptr, len) {
+        Ok(text) => crate::values_ext::parse_clip_path_record(text),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// Parse a CSS `clip-path` declaration (basic shape + optional
+/// `<geometry-box>` keyword) staged in the shared Style-slot input window
+/// into one 2496-byte record in the thread-local values buffer
+/// (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_clip_path(ptr: u32, len: u32) -> u32 {
+    values_ext_clip_path_arena(ptr as usize as *const u8, len as usize)
+}
+
+/// Pointer/usize analogue of [`air_style_value_parse_animation_shorthand`]
+/// (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+pub fn values_ext_animation_shorthand_arena(ptr: *const u8, len: usize) -> u32 {
+    match values_ext_input_text(ptr, len) {
+        Ok(text) => crate::values_ext::parse_animation_shorthand_record(text),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// Parse a CSS `animation` shorthand list staged in the shared Style-slot
+/// input window into 64-byte records in the thread-local values buffer
+/// (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_animation_shorthand(ptr: u32, len: u32) -> u32 {
+    values_ext_animation_shorthand_arena(ptr as usize as *const u8, len as usize)
+}
+
+/// Pointer/usize analogue of [`air_style_value_parse_transition_shorthand`]
+/// (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+pub fn values_ext_transition_shorthand_arena(ptr: *const u8, len: usize) -> u32 {
+    match values_ext_input_text(ptr, len) {
+        Ok(text) => crate::values_ext::parse_transition_shorthand_record(text),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// Parse a CSS `transition` shorthand list staged in the shared Style-slot
+/// input window into 48-byte records in the thread-local values buffer
+/// (`values-parse-ext`, M537).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_transition_shorthand(ptr: u32, len: u32) -> u32 {
+    values_ext_transition_shorthand_arena(ptr as usize as *const u8, len as usize)
+}
+
+// M537: inline serialization ABI behind the default-off `inline-parse-ext`
+// feature (appended at end-of-file so every existing profile's source line
+// layout stays byte-stable).
+
+/// `air_style_inline_serialize_entries()` core (`inline-parse-ext`, M537).
+#[cfg(feature = "inline-parse-ext")]
+pub fn inline_serialize_entries_arena() -> u32 {
+    crate::inline_ext::serialize_entries_state()
+}
+
+/// Serialize the current thread-local inline entry list into the
+/// thread-local UTF-8 result buffer (`inline-parse-ext`, M537). Seed the
+/// entries first with `air_style_inline_parse_css_text` or
+/// `air_style_inline_set_property`. Status: `0` ok; `2` serializer rejected
+/// the entry list; `4` bounded limit exceeded (result buffer cleared
+/// fail-closed on either failure).
+#[cfg(feature = "inline-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_inline_serialize_entries() -> u32 {
+    inline_serialize_entries_arena()
+}
+
+/// Pointer to the thread-local inline serialization result bytes (`0` when
+/// empty; valid until the next inline call) (`inline-parse-ext`, M537).
+#[cfg(feature = "inline-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_inline_serialize_result_ptr() -> u32 {
+    crate::inline_ext::result_ptr()
+}
+
+/// Byte length of the thread-local inline serialization result (`0` when
+/// empty) (`inline-parse-ext`, M537).
+#[cfg(feature = "inline-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_inline_serialize_result_len() -> u32 {
+    crate::inline_ext::result_len()
+}
+
+/// Materialize the `inline-parse-ext` thread-local serialization state
+/// (embedder `init` hook; `inline-parse-ext` feature, M537).
+#[cfg(feature = "inline-parse-ext")]
+pub(crate) fn inline_ext_touch_state() {
+    crate::inline_ext::touch_state();
+}
