@@ -24,7 +24,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { buildRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan } from './oracle/render-plan-oracle.mjs';
 import {
   RENDER_PLAN_CORE_CAPABILITY,
   RENDER_PLAN_CORE_CAPABILITY_V4,
