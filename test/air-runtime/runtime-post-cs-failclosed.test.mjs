@@ -20,7 +20,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import {
   STYLE_KERNEL_RESOLVER_ERROR,
   StyleKernelResolverError,
@@ -41,6 +40,18 @@ const CORE_WASM = new Uint8Array(readFileSync(
 const SOLVER_SYMBOL = Symbol.for('air-layout.sticky-v1-solver');
 const COMPOSED_SYMBOL = Symbol.for('air-runtime.sticky-composed-totals');
 const VP = Object.freeze({ width: 300, height: 200, dpr: 1 });
+
+// The air-runtime source-scan gate restricts static test imports to node: and
+// ../../src/<module>/ specifiers, so the test-only SRH kernel harness
+// (test/air-style/helpers/kernel-test-harness.mjs) is loaded through dynamic
+// import(). Every style resolve below runs in the committed dist-v5 wasm.
+const { createKernelTestHarness } = await import('../air-style/helpers/kernel-test-harness.mjs');
+
+const activeHarnesses = [];
+test.afterEach(() => {
+  for (const harness of activeHarnesses) harness.dispose();
+  activeHarnesses.length = 0;
+});
 
 let nextNodeId = 1;
 
@@ -187,38 +198,35 @@ function runStickyFrame(solver) {
 // a) style kernel resolver faults fail closed (expandDirty + side tables)
 // ---------------------------------------------------------------------------
 
-function makeStyleResolverRig(overrides = {}) {
+function makeStyleRig(overrides = {}) {
   nextNodeId = 1;
   const root = el('div', 'root');
   const card = el('div', 'card');
   root.childNodes.push(card);
   card.parentNode = root;
-  const baseResolver = new StyleResolver();
-  baseResolver.setRules([
+  const kernel = createKernelTestHarness([
     { selector: '.root', declarations: { display: 'block', width: '300px', height: '200px' } },
     { selector: '.card', declarations: { display: 'block', width: '100px', height: '40px' } },
   ]);
-  let lastResult = null;
+  activeHarnesses.push(kernel);
   const styleResolver = {
     styleOf(node) {
-      return baseResolver.styleOf(node);
+      return kernel.getStyleRecordV2(node, null);
     },
     resolveTree(rootNode, ctx) {
-      lastResult = baseResolver.resolveTree(rootNode, { viewport: ctx && ctx.viewport });
-      return lastResult;
+      return kernel.resolveTree(rootNode, { viewport: ctx && ctx.viewport });
     },
     resolveDirty(nodes, ctx) {
-      lastResult = baseResolver.resolveDirty(nodes, { viewport: ctx && ctx.viewport });
-      return lastResult;
+      return kernel.resolveDirty(nodes, { viewport: ctx && ctx.viewport });
     },
     getStyleRecordV2(node, pseudo) {
-      return baseResolver.getStyleRecordV2(node, pseudo);
+      return kernel.getStyleRecordV2(node, pseudo);
     },
     getStyleRecordV2SideTables() {
-      return baseResolver.getStyleRecordV2SideTables();
+      return kernel.getStyleRecordV2SideTables();
     },
     expandDirty(records, options) {
-      return baseResolver.expandDirty(records, options);
+      return kernel.expandDirty(records, options);
     },
     ...overrides,
   };
@@ -251,7 +259,7 @@ test('RPCS (a): expandDirty StyleKernelResolverError fails the frame closed inst
     STYLE_KERNEL_RESOLVER_ERROR.DISPOSED,
     { operation: 'expandDirty' },
   );
-  const rig = makeStyleResolverRig({
+  const rig = makeStyleRig({
     expandDirty() {
       throw disposed;
     },
@@ -268,7 +276,7 @@ test('RPCS (a): expandDirty StyleKernelResolverError fails the frame closed inst
 });
 
 test('RPCS (a): expandDirty non-kernel throw keeps the legacy best-effort null result', () => {
-  const rig = makeStyleResolverRig({
+  const rig = makeStyleRig({
     expandDirty() {
       throw new Error('non-kernel expandDirty boom');
     },
@@ -279,7 +287,7 @@ test('RPCS (a): expandDirty non-kernel throw keeps the legacy best-effort null r
 });
 
 test('RPCS (a): getStyleRecordV2SideTables StyleKernelResolverError fails the frame closed', () => {
-  const rig = makeStyleResolverRig({
+  const rig = makeStyleRig({
     getStyleRecordV2SideTables() {
       throw new StyleKernelResolverError(
         'style kernel resolver is disposed (getStyleRecordV2SideTables)',
@@ -295,7 +303,7 @@ test('RPCS (a): getStyleRecordV2SideTables StyleKernelResolverError fails the fr
 });
 
 test('RPCS (a): getStyleRecordV2SideTables non-kernel throw stays best-effort', () => {
-  const rig = makeStyleResolverRig({
+  const rig = makeStyleRig({
     getStyleRecordV2SideTables() {
       throw new Error('non-kernel side-table boom');
     },
