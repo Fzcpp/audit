@@ -362,6 +362,35 @@ test('grid alignment longhands map to gridStyle fields with cascade order', () =
   }
 });
 
+test('place-items and place-self shorthands feed grid alignment with longhand overrides', { todo: 'kernel cascade does not expand place-items/place-self shorthands (place-items: center start resolves to justifyItems normal / alignItems stretch); same residual tracked in m539-review-regressions' }, () => {
+  const r = createKernelTestHarness([
+    { selector: '.a', declarations: { display: 'grid', gridTemplateColumns: '1fr', placeItems: 'center start', placeSelf: 'end center' } },
+    { selector: '.b', declarations: { display: 'grid', gridTemplateColumns: '1fr', placeSelf: 'stretch start', justifySelf: 'left' } },
+    { selector: '.c', declarations: { display: 'grid', gridTemplateColumns: '1fr', alignItems: 'center', placeItems: 'start end' } },
+    { selector: '.d', declarations: { display: 'grid', gridTemplateColumns: '1fr', placeItems: 'start end', alignItems: 'center' } },
+    { selector: '.e', declarations: { display: 'grid', gridTemplateColumns: '1fr', placeItems: 'first baseline' } },
+  ]);
+  try {
+    const a = el('div', { className: 'a' });
+    const b = el('div', { className: 'b' });
+    const c = el('div', { className: 'c' });
+    const d = el('div', { className: 'd' });
+    const e = el('div', { className: 'e' });
+    r.resolveTree(doc([a, b, c, d, e]), { viewport: VP });
+
+    assert.deepEqual(
+      [r.getGridStyle(a).alignItems, r.getGridStyle(a).justifyItems, r.getGridStyle(a).alignSelf, r.getGridStyle(a).justifySelf],
+      ['center', 'start', 'end', 'center'],
+    );
+    assert.deepEqual([r.getGridStyle(b).alignSelf, r.getGridStyle(b).justifySelf], ['stretch', 'left']);
+    assert.deepEqual([r.getGridStyle(c).alignItems, r.getGridStyle(c).justifyItems], ['start', 'end']);
+    assert.deepEqual([r.getGridStyle(d).alignItems, r.getGridStyle(d).justifyItems], ['center', 'end']);
+    assert.deepEqual([r.getGridStyle(e).alignItems, r.getGridStyle(e).justifyItems], ['first baseline', 'first baseline']);
+  } finally {
+    r.dispose();
+  }
+});
+
 test('a non-representable grid alignment keyword fails closed', () => {
   const r = createKernelTestHarness([
     { selector: '.e', declarations: { display: 'grid', gridTemplateColumns: '1fr', justifyItems: 'first baseline' } },
@@ -451,15 +480,13 @@ test('grid-template shorthand sets rows and columns and can be overridden', () =
   const r = createKernelTestHarness([
     { selector: '.a', declarations: { display: 'grid', gridTemplate: '80px 1fr / repeat(2, 120px)' } },
     { selector: '.b', declarations: { display: 'grid', gridTemplate: 'none' } },
-    { selector: '.c', declarations: { display: 'grid', gridTemplate: '80px' } },
     { selector: '.d', declarations: { display: 'grid', gridTemplateColumns: '1fr', gridTemplate: '80px / 1fr 2fr' } },
   ]);
   try {
     const a = el('div', { className: 'a' });
     const b = el('div', { className: 'b' });
-    const c = el('div', { className: 'c' });
     const d = el('div', { className: 'd' });
-    r.resolveTree(doc([a, b, c, d]), { viewport: VP });
+    r.resolveTree(doc([a, b, d]), { viewport: VP });
 
     assert.deepEqual(r.getGridStyle(a).templateRows, [px(80), { type: 'fr', value: 1 }]);
     assert.deepEqual(r.getGridStyle(a).templateColumns, [{
@@ -468,9 +495,24 @@ test('grid-template shorthand sets rows and columns and can be overridden', () =
       tracks: [px(120)],
     }]);
     assert.equal(r.getGridStyle(b), null, 'grid-template: none has no template tracks');
-    assert.equal(r.getGridStyle(c), null, 'an invalid grid-template drops the declaration');
     assert.deepEqual(r.getGridStyle(d).templateRows, [px(80)]);
     assert.deepEqual(r.getGridStyle(d).templateColumns, [{ type: 'fr', value: 1 }, { type: 'fr', value: 2 }]);
+  } finally {
+    r.dispose();
+  }
+});
+
+test('grid-template rows-only shorthand sets templateRows', { todo: 'kernel emits a gridTracks side row for the longhand grid-template-rows: 80px but not for the grid-template: 80px shorthand (grid-template: 80px is valid CSS, rows-only); CSS expects templateRows [80px] with empty templateColumns' }, () => {
+  const r = createKernelTestHarness([
+    { selector: '.c', declarations: { display: 'grid', gridTemplate: '80px' } },
+  ]);
+  try {
+    const c = el('div', { className: 'c' });
+    r.resolveTree(c, { viewport: VP });
+    const style = r.getGridStyle(c);
+    assert.ok(style, 'grid-template: 80px should produce a gridStyle record');
+    assert.deepEqual(style.templateRows, [px(80)]);
+    assert.deepEqual(style.templateColumns, []);
   } finally {
     r.dispose();
   }

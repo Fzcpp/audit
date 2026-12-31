@@ -202,8 +202,9 @@ test('calc flex-basis resolves to px through the viewport resolve context', () =
   // Kernel contract: a calc() flex-basis with no percentage is evaluated at
   // resolve time against font-size / root font-size / viewport; a calc() that
   // evaluates negative at a 0% base is dropped by the cascade filter; a
-  // percentage calc() folds against the viewport width (no linear px term
-  // carrier exists in the v2 flex-basis slot, ADR-030 terminal boundary).
+  // percentage calc() folds against the viewport width when it has an additive
+  // px term (no linear px term carrier exists in the v2 flex-basis slot,
+  // ADR-030 terminal boundary).
   const r = createKernelTestHarness([
     { selector: '.calc', declarations: { flexBasis: 'calc(100px + 20px)' } },
     { selector: '.pct', declarations: { flexBasis: 'calc(10% + 5px)' } },
@@ -223,6 +224,23 @@ test('calc flex-basis resolves to px through the viewport resolve context', () =
     assert.deepEqual(r.getFlexBasis(em), { unit: 'px', value: 22 });
     assert.equal(r.getFlexBasis(neg), null);
     assert.deepEqual(r.getFlexBasis(short), { unit: 'px', value: 40 });
+  } finally {
+    r.dispose();
+  }
+});
+
+test('calc flex-basis percentage subtraction resolves to px through the viewport resolve context', { todo: 'kernel drops percentage-subtraction calc() flex-basis (calc(50% - 200px) resolves to null); CSS expects 300px at a 1000px viewport and 200px at an 800px viewport' }, () => {
+  const r = createKernelTestHarness([
+    { selector: '.calc', declarations: { flexBasis: 'calc(50% - 200px)' } },
+  ]);
+  try {
+    const calc = el('div', { className: 'calc' });
+    r.resolveTree(calc, { viewport: VP });
+    assert.deepEqual(r.getFlexBasis(calc, { viewport: VP }), { unit: 'px', value: 300 });
+    assert.deepEqual(r.getFlexBasis(calc, { viewport: { width: 800, height: 800 } }), { unit: 'px', value: 200 });
+    assert.deepEqual(r.getFlexBasis(calc, { viewport: VP }), { unit: 'px', value: 300 });
+    const hooks = createResolverLayoutHooks(r, { viewport: VP });
+    assert.deepEqual(hooks.getFlexBasis(calc, VP), { unit: 'px', value: 300 });
   } finally {
     r.dispose();
   }
@@ -484,7 +502,7 @@ test('getFlexBasis accepts a resolve options object as the second argument', () 
     const calc = el('div', { className: 'calc' });
     assert.deepEqual(r.getFlexBasis(a, { viewport: VP }), { unit: '%', value: 50 });
     assert.deepEqual(r.getFlexBasis(a), { unit: '%', value: 50 });
-    // calc(50% + 200px) folds against the queried viewport width:
+    // Additive calc(50% + 200px) folds against the queried viewport width:
     // 1000px -> 700px, 800px -> 600px.
     assert.deepEqual(r.getFlexBasis(calc, { viewport: VP }), { unit: 'px', value: 700 });
     assert.deepEqual(r.getFlexBasis(calc, { viewport: { width: 800, height: 800 } }), { unit: 'px', value: 600 });
@@ -494,6 +512,26 @@ test('getFlexBasis accepts a resolve options object as the second argument', () 
     const hooks = createResolverLayoutHooks(r, { viewport: VP });
     assert.deepEqual(hooks.getFlexBasis(a, VP), { unit: '%', value: 50 });
     assert.deepEqual(hooks.getFlexBasis(calc, VP), { unit: 'px', value: 700 });
+  } finally {
+    r.dispose();
+  }
+});
+
+test('getFlexBasis resolve options fold percentage-subtraction calc(50% - 200px) against the queried viewport', { todo: 'kernel drops percentage-subtraction calc() flex-basis (calc(50% - 200px) resolves to null); CSS expects 300px at a 1000px viewport and 200px at an 800px viewport' }, () => {
+  const r = createKernelTestHarness([
+    { selector: '.a', declarations: { flexBasis: '25%', flex: '1 1 50%' } },
+    { selector: '.calc', declarations: { flexBasis: 'calc(50% - 200px)' } },
+  ]);
+  try {
+    const a = el('div', { className: 'a' });
+    const calc = el('div', { className: 'calc' });
+    assert.deepEqual(r.getFlexBasis(a, { viewport: VP }), { unit: '%', value: 50 });
+    assert.deepEqual(r.getFlexBasis(calc, { viewport: VP }), { unit: 'px', value: 300 });
+    assert.deepEqual(r.getFlexBasis(calc, { viewport: { width: 800, height: 800 } }), { unit: 'px', value: 200 });
+    assert.deepEqual(r.getFlexBasis(calc, { viewport: VP }), { unit: 'px', value: 300 });
+    const hooks = createResolverLayoutHooks(r, { viewport: VP });
+    assert.deepEqual(hooks.getFlexBasis(a, VP), { unit: '%', value: 50 });
+    assert.deepEqual(hooks.getFlexBasis(calc, VP), { unit: 'px', value: 300 });
   } finally {
     r.dispose();
   }
@@ -572,6 +610,32 @@ test('negative calc flex-basis is ignored consistently with constant negative ca
     assert.equal(r.getFlexBasis(onlyConst), null);
     assert.equal(r.getFlexBasis(onlyPct), null);
     assert.equal(r.getFlexBasis(onlyShort), null);
+  } finally {
+    r.dispose();
+  }
+});
+
+test('positive calc(1em - 20px) flex-basis resolves to 10px at font-size 30px', { todo: 'kernel drops subtraction calc() flex-basis (calc(1em - 20px) at font-size 30px resolves to null); CSS expects 10px' }, () => {
+  const r = createKernelTestHarness([
+    { selector: '.posem', declarations: { fontSize: '30px', flexBasis: 'calc(1em - 20px)' } },
+  ]);
+  try {
+    const posEm = el('div', { className: 'posem' });
+    r.resolveTree(posEm, { viewport: VP });
+    assert.deepEqual(r.getFlexBasis(posEm), { unit: 'px', value: 10 });
+  } finally {
+    r.dispose();
+  }
+});
+
+test('calc(50% - 2000px) flex-basis becomes valid in a 5000px viewport', { todo: 'kernel drops percentage-subtraction calc() flex-basis at every viewport (calc(50% - 2000px) resolves to null even at 5000px); CSS expects 500px' }, () => {
+  const r = createKernelTestHarness([
+    { selector: '.onlynegpct', declarations: { flexBasis: 'calc(50% - 2000px)' } },
+  ]);
+  try {
+    const pctNode = el('div', { className: 'onlynegpct' });
+    r.resolveTree(pctNode, { viewport: { width: 5000, height: 800 } });
+    assert.deepEqual(r.getFlexBasis(pctNode), { unit: 'px', value: 500 }, 'same calc is valid in a wider viewport');
   } finally {
     r.dispose();
   }

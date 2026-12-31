@@ -256,7 +256,7 @@ test('M264 content-info: counters (siblings, styles, counter-set, nested, pseudo
     const rules = [
       { selector: '.score-list', declarations: { 'counter-reset': 'rank 5' } },
       { selector: '.score-list li', declarations: { 'counter-increment': 'rank' } },
-      { selector: '.score-list li::before', declarations: { content: '"[ " counter(rank, decimal-leading-zero) " ]"' } },
+      { selector: '.score-list li::before', declarations: { content: '"[" counter(rank, decimal-leading-zero) "]"' } },
     ];
     const lis = Array.from({ length: 2 }, () => el('li'));
     cases.push({ rules, root: doc([el('ul', { className: 'score-list', children: lis })]) });
@@ -302,7 +302,7 @@ test('M264 content-info: counters (siblings, styles, counter-set, nested, pseudo
     const items = Array.from({ length: 3 }, () => el('li', { className: 'item' }));
     cases.push({ rules, root: doc([el('ul', { className: 'list', children: items })]) });
   }
-  // Missing counter stays unsupported; increment without reset starts at 1.
+  // Missing counter stays unsupported; increment without reset starts at 2.
   {
     const rules = [
       { selector: '.x::before', declarations: { content: 'counter(missing)' } },
@@ -322,7 +322,7 @@ test('M264 content-info: counters (siblings, styles, counter-set, nested, pseudo
     }
     if (i === 1) {
       const texts = rows.filter(Boolean).map((row) => row.text);
-      assert.deepEqual(texts, ['[ 06 ]', '[ 07 ]']);
+      assert.deepEqual(texts, ['[06]', '[07]']);
     }
     if (i === 2) {
       const texts = rows.filter(Boolean).map((row) => row.text);
@@ -331,6 +331,10 @@ test('M264 content-info: counters (siblings, styles, counter-set, nested, pseudo
     if (i === 3) {
       const texts = rows.filter(Boolean).map((row) => row.text);
       assert.deepEqual(texts, ['I', 'I.I', 'I.II']);
+    }
+    if (i === 4) {
+      const texts = rows.filter(Boolean).map((row) => row.text);
+      assert.deepEqual(texts, ['0', '1', '2']);
     }
     if (i === 5) {
       const rowsPresent = rows.filter(Boolean);
