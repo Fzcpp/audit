@@ -80,14 +80,13 @@
 import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
 import { parseUrl, resolveUrl } from '../air-webhost/url.mjs';
 import {
-  parseBackgroundPosition,
-  parseLength,
   resolveLength,
   splitValueTokens,
 } from '../air-style/values.mjs';
 import {
   resolveValueCoreAdapter,
   ValueCoreAdapterError,
+  VALUE_CORE_ADAPTER_ERROR,
 } from '../air-style/value-core-adapter.mjs';
 
 /** Reserved page-id base for decoded image textures (glyph atlas pages start at 0). */
@@ -455,42 +454,48 @@ export function normalizeImageRendering(value) {
   });
 }
 
-// --- M1500: object-position grammar converges on air-style/values.mjs ---
-// The position/length grammar (keywords, edge offsets, calc()/min()/max()/
-// clamp(), px/%/em/rem/vw/vh/ch lengths) lives only in `air-style/values.mjs`
-// (`parseBackgroundPosition` + `parseLength` + `resolveLength`); when a value
-// core adapter is bound via `value-core-adapter.mjs`, `parseBackgroundPosition`
-// and `parseLength` route through that adapter instead (values.mjs remains the
-// unbound oracle, with no JS fallback while bound). This module keeps just a
-// tiny adapter from the canonical text back into the local `{ percent, px }`
-// spec shape `specToOffset` consumes. Percentages resolve against
-// `(content - concrete)` so 50% centers, exactly like the canonical
+// --- M1500 / M565: object-position grammar via the value core kernel only ---
+// Position and length parsing route exclusively through the value core adapter
+// (`adapter.parseBackgroundPosition` + `adapter.parseLength`); resolved values
+// use `resolveLength` from `air-style/values.mjs` for arithmetic only. There is
+// no values.mjs parser fallback: when no adapter is bound (`adapter === null`),
+// both helpers throw a typed `ValueCoreAdapterError` (`MISSING_EXPORTS`) so
+// callers fail closed instead of silently running JS parsers. This module keeps
+// just a tiny adapter from the canonical text back into the local
+// `{ percent, px }` spec shape `specToOffset` consumes. Percentages resolve
+// against `(content - concrete)` so 50% centers, exactly like the canonical
 // background-position formula — the adapter therefore resolves every length
-// against the per-axis free space. Invalid text degrades to null specs and
-// the caller falls back to centered (the CSS initial 50% 50%); the exported
-// offsets stay finite and non-throwing on hostile input, except that typed
-// `ValueCoreAdapterError` kernel faults propagate to the caller.
+// against the per-axis free space. Invalid CSS (adapter returns null) degrades
+// to null specs and the caller falls back to centered (the CSS initial 50% 50%);
+// hostile non-parser inputs also keep finite fallbacks, while unbound-adapter
+// and `ValueCoreAdapterError` kernel faults always propagate to the caller.
 
 function rethrowValueCoreAdapterError(error) {
   if (error instanceof ValueCoreAdapterError) throw error;
 }
 
-function parseBackgroundPositionViaValueCore(text) {
+function requireValueCoreAdapter(operation) {
   const adapter = resolveValueCoreAdapter();
-  if (adapter !== null) return adapter.parseBackgroundPosition(text);
-  return parseBackgroundPosition(text);
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      `value core adapter: ${operation} requires a bound value core adapter (no JS parser fallback)`,
+      VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      { operation, reason: 'value-core-adapter-unbound' },
+    );
+  }
+  return adapter;
+}
+
+function parseBackgroundPositionViaValueCore(text) {
+  return requireValueCoreAdapter('parseBackgroundPosition').parseBackgroundPosition(text);
 }
 
 function parseLengthViaValueCore(text) {
-  const adapter = resolveValueCoreAdapter();
-  if (adapter !== null) {
-    const parsed = adapter.parseLength(text);
-    if (parsed === null || parsed === undefined) return null;
-    const out = { value: parsed.value, unit: parsed.unit };
-    if (parsed.expression !== undefined) out.expression = parsed.expression;
-    return out;
-  }
-  return parseLength(text);
+  const parsed = requireValueCoreAdapter('parseLength').parseLength(text);
+  if (parsed === null || parsed === undefined) return null;
+  const out = { value: parsed.value, unit: parsed.unit };
+  if (parsed.expression !== undefined) out.expression = parsed.expression;
+  return out;
 }
 
 function canonicalLengthToSpec(len, freeSpace, percentBase) {
@@ -662,8 +667,9 @@ function offsetsFromSpecs(xSpec, ySpec, contentW, contentH, concreteW, concreteH
  * Percentages resolve against `(content - concrete)` so 50% centers; any
  * invalid token or shape falls back to centered (the CSS initial 50% 50%).
  * Hostile content/concrete sizes degrade to 0 offsets — never NaN.
- * When a value core adapter is bound, typed `ValueCoreAdapterError` kernel
- * faults propagate instead of falling back to centered.
+ * Parsing runs through the bound value core adapter only: an unbound adapter
+ * or typed `ValueCoreAdapterError` kernel faults propagate instead of falling
+ * back to centered.
  */
 export function resolveObjectPositionOffsets(position, contentWidth, contentHeight, concreteWidth, concreteHeight) {
   const contentW = finiteNumberOf(contentWidth) || 0;
