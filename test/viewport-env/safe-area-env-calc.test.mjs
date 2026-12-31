@@ -29,8 +29,10 @@ import {
 } from '../../src/air-style/values.mjs';
 import {
   StyleResolver,
-  readStyleF32,
 } from '../../src/air-style/resolver.mjs';
+import {
+  readStyleF32,
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { el } from '../air-style/helpers.mjs';
 

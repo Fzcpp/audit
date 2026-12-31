@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { StyleResolver, readStyleU32 } from '../../src/air-style/resolver.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { readStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { parseShadowList } from '../../src/air-style/values.mjs';
 import { AUX_NONE, STYLE_U32, WHITE_SPACE } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
