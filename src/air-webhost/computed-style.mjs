@@ -152,6 +152,16 @@ import {
 } from '../air-contracts/style-side-tables-core.mjs';
 import { toCamelStyleProp } from '../air-vnode/helpers.mjs';
 
+// Kernel style-resolver failures are never "no row": they must fail closed and
+// propagate out of the computed-style service instead of degrading into a
+// default initial-value snapshot. Ordinary host resolver errors keep the
+// existing fail-soft CSSOM default snapshot contract.
+function isStyleKernelResolverError(error) {
+  if (!error || typeof error !== 'object') return false;
+  if (error.name === 'StyleKernelResolverError') return true;
+  return typeof error.code === 'string' && error.code.startsWith('STYLE_KERNEL_');
+}
+
 function reverseEnum(enumObject) {
   const out = {};
   for (const key of Object.keys(enumObject)) {
@@ -2708,7 +2718,8 @@ export function createComputedStyleService(options = {}) {
     try {
       acquired = acquireResolverCtx(resolver, resolveOptions);
       return resolver._resolveNodeEntry(node, acquired.ctx);
-    } catch {
+    } catch (error) {
+      if (isStyleKernelResolverError(error)) throw error;
       return null;
     } finally {
       if (acquired) releaseResolverCtx(resolver, acquired);
@@ -2732,7 +2743,8 @@ export function createComputedStyleService(options = {}) {
       } else if (typeof resolver.resolveNode === 'function') {
         resolver.resolveNode(node, resolveOptions);
       }
-    } catch {
+    } catch (error) {
+      if (isStyleKernelResolverError(error)) throw error;
       // a resolver error leaves the row absent: the snapshot fails closed
     }
   }
@@ -2745,7 +2757,8 @@ export function createComputedStyleService(options = {}) {
     let row = null;
     try {
       row = pseudoName ? resolver.getStyleRecordV2(node, pseudoName) : resolver.getStyleRecordV2(node);
-    } catch {
+    } catch (error) {
+      if (isStyleKernelResolverError(error)) throw error;
       row = null;
     }
     if (!(row instanceof Uint32Array) || row.length < STYLE_RECORD_V2_STRIDE_WORDS) return null;
@@ -2765,7 +2778,8 @@ export function createComputedStyleService(options = {}) {
     try {
       const tables = resolver.getStyleRecordV2SideTables();
       return tables && typeof tables === 'object' ? tables : null;
-    } catch {
+    } catch (error) {
+      if (isStyleKernelResolverError(error)) throw error;
       return null;
     }
   }
@@ -2775,7 +2789,8 @@ export function createComputedStyleService(options = {}) {
     try {
       const info = resolver.getPseudoContent(node, pseudoName, resolveOptions);
       return info && typeof info === 'object' ? info : null;
-    } catch {
+    } catch (error) {
+      if (isStyleKernelResolverError(error)) throw error;
       return null;
     }
   }
@@ -2835,7 +2850,8 @@ export function createComputedStyleService(options = {}) {
       if (resolver && typeof resolver.invalidate === 'function' && !docClean) {
         resolver.invalidate(element);
       }
-    } catch {
+    } catch (error) {
+      if (isStyleKernelResolverError(error)) throw error;
       // best effort: a read-only or foreign resolver keeps its own caching
     }
 
@@ -2863,7 +2879,8 @@ export function createComputedStyleService(options = {}) {
       if (resolver && typeof resolver.getComputedBox === 'function') {
         try {
           box = resolver.getComputedBox(element, pseudoName || undefined);
-        } catch {
+        } catch (error) {
+          if (isStyleKernelResolverError(error)) throw error;
           box = null;
         }
         if (!box || typeof box !== 'object') box = null;
