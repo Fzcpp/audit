@@ -1,4 +1,5 @@
 import { parseFilterList } from '../air-style/values.mjs';
+import { resolveValueCoreAdapter } from '../air-style/value-core-adapter.mjs';
 
 const LUMA_R = 0.2126;
 const LUMA_G = 0.7152;
@@ -1398,9 +1399,22 @@ function recordInvalidFilterToken(result, token) {
   result.warnings.push(`${token.name || 'filter'}: invalid filter function '${token.raw}'`);
 }
 
+// M527: lazy value core routing. When a value core provider is bound the
+// canonical `parseFilterList` oracle is replaced by the Rust values-parse
+// kernel adapter (same `{ currentColor, lengthCtx }` option shape, no JS
+// fallback). Adapter `null` (kernel status 1/2) matches the oracle's
+// null-on-invalid contract; typed `ValueCoreAdapterError` kernel failures
+// propagate untouched instead of being folded into invalid-token diagnostics.
+function parseCanonicalFilterList(text, canonicalOpts) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter) return adapter.parseFilterList(text, canonicalOpts);
+  return parseFilterList(text, canonicalOpts);
+}
+
 /**
  * Parse a CSS filter chain string through canonical `parseFilterList`
- * (air-style/values.mjs) and return the legacy summary/functions shape.
+ * (air-style/values.mjs, or the bound value core adapter) and return the
+ * legacy summary/functions shape.
  * `functions[]` entries are `{ name, value, raw }` with numeric values for
  * colour/blur/hue-rotate/opacity functions, the canonical structured record
  * (`{ type:'drop-shadow', offsetX, offsetY, blur, color }`) for drop-shadow and
@@ -1423,7 +1437,7 @@ export function parseCssFilter(input, options = {}) {
   if (opts.lengthCtx !== undefined) canonicalOpts.lengthCtx = opts.lengthCtx;
 
   const tokens = splitCssFilterTokens(source);
-  const canonicalChain = parseFilterList(source, canonicalOpts);
+  const canonicalChain = parseCanonicalFilterList(source, canonicalOpts);
   if (Array.isArray(canonicalChain)) {
     const fnTokens = tokens.filter((token) => token.type === 'fn');
     if (fnTokens.length === canonicalChain.length) {
@@ -1439,7 +1453,7 @@ export function parseCssFilter(input, options = {}) {
         pushUnsupported(result, token.detail, token.name || 'malformed');
         continue;
       }
-      const parsedToken = parseFilterList(token.raw, canonicalOpts);
+      const parsedToken = parseCanonicalFilterList(token.raw, canonicalOpts);
       if (Array.isArray(parsedToken)) {
         for (const step of parsedToken) mapCanonicalFilterStep(result, step, token.raw, opts);
       } else {
