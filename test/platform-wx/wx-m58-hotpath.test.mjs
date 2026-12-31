@@ -35,8 +35,8 @@ const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 const LOADER_SRC = fs.readFileSync(path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-wasm-loader.mjs'), 'utf8');
 const BUILD_SRC = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'wx-build', 'build-wx.mjs'), 'utf8');
 const BUNDLE_SRC = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'wx-build', 'engine-bundle.mjs'), 'utf8');
-const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm');
-const CORE_BR_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm.br');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const CORE_BR_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm.br');
 
 function fakeExports(names) {
   const out = {};

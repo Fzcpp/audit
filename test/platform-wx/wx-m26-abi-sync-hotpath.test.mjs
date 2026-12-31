@@ -37,8 +37,8 @@ function fakeExports(names) {
   for (const n of names) {
     if (n === 'memory') out.memory = { buffer: new ArrayBuffer(64) };
     else if (n.startsWith('__')) out[n] = 0;
-    else if (n === 'air_core_abi_version') out[n] = () => 4;
-    else if (n === 'air_core_capabilities') out[n] = () => 0x7ffe;
+    else if (n === 'air_core_abi_version') out[n] = () => 5;
+    else if (n === 'air_core_capabilities') out[n] = () => 0x7ffffffe;
     else out[n] = () => 0;
   }
   return out;
@@ -60,15 +60,14 @@ test('M26/M223/M232/M256/M386/M446: the audit-core profiles match the committed 
   const distNames = distExports(CORE_DIST);
   for (const name of AUDIT_CORE_V5_REQUIRED_EXPORTS) assert.ok(distNames.includes(name), 'committed dist-v5 carries required export ' + name);
   for (const name of distNames) assert.ok(AUDIT_CORE_V5_EXPORTS.includes(name), 'committed dist-v5 export ' + name + ' is inside the pinned allowed surface');
-  assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core', 'audit-core-v5']);
+  assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core']);
   assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, AUDIT_CORE_EXPORTS.length);
-  assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, 196);
+  assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, 291);
   assert.equal(WASM_EXPORT_PROFILES['audit-core'].requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 194);
-  assert.equal(WASM_EXPORT_PROFILES['audit-core-v5'].expectedExportCount, AUDIT_CORE_V5_EXPORTS.length);
-  assert.equal(WASM_EXPORT_PROFILES['audit-core-v5'].expectedExportCount, 242);
-  assert.equal(WASM_EXPORT_PROFILES['audit-core-v5'].requiredExports, AUDIT_CORE_V5_REQUIRED_EXPORTS);
-  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 240);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 289);
+  assert.equal(AUDIT_CORE_V5_EXPORTS, AUDIT_CORE_EXPORTS);
+  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS, AUDIT_CORE_REQUIRED_EXPORTS);
+  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 289);
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_layout_set_tree_flat_styles'));
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_layout_register_font_asset'));
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_core_abi_version'));
