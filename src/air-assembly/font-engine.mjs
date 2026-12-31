@@ -83,6 +83,19 @@
  *     their canonical FAF1 bytes (`{ family, familyKey, primary, label, bytes }`, shared
  *     read-only Uint8Array) so the Rust layout kernel registers them via
  *     `air_layout_register_font_asset` and computes text-run metrics with FontChain.
+ *   - Text-layout kernel (text-layout-v1, unified core ABI 5): when the exports table passed
+ *     through `options.shaperExports` / `options.unifiedCore` / `options.textLayoutExports` /
+ *     `options.layoutExports` (or the shaper's own exports) carries the 5 additive
+ *     `air_layout_text_*` exports, a `createTextLayoutKernel` facade is created lazily once
+ *     over those exports + the primary FAF1 bytes (an FCH1 chain container when several
+ *     FontAssets are supplied), cached, and disposed with the engine. `layoutText` /
+ *     `measureText` then take per-glyph advances and line-box metrics from the Rust
+ *     `air_layout_text_measure` export and query `air_layout_text_break_opportunities` for the
+ *     normalized run, while the JS `layoutText` oracle stays the line-layout orchestrator
+ *     (line splitting, alignment, justify). A caller-supplied `options.textLayoutKernel` wins
+ *     (`null`/`false` disables kernel consumption); `options.textLayoutKernel === undefined`
+ *     and a wasm without the text-layout surface keep the unbound JS oracle path. Facade
+ *     creation or kernel measure failures propagate as typed `TextLayoutKernelError`.
  *
  * All host access (font bytes, rasterizer, wasm) is injected; no ambient globals are read.
  */
@@ -90,7 +103,13 @@
 import { createFontShaper } from '../air-font/font-shaper.mjs';
 import { createFontCoreAdapter, FONT_CORE_ERROR } from '../air-font/font-core-adapter.mjs';
 import { createGlyphAtlas, emitGlyphQuads as emitGlyphQuadsImpl } from '../air-font/glyph-atlas.mjs';
-import { layoutText as layoutTextImpl } from '../air-font/text-layout.mjs';
+import {
+  breakOpportunities as textLayoutBreakOpportunities,
+  createTextLayoutKernel,
+  hasTextLayoutKernelExports,
+  isTabularNumeric,
+  layoutText as layoutTextImpl,
+} from '../air-font/text-layout.mjs';
 import {
   advanceForCodePoint,
   codePointInIntervals,
@@ -1953,6 +1972,267 @@ export function createAssemblyFontEngine(options = {}) {
   const baseFont = Object.freeze({ family: defaultFamily, weight: defaultWeight, style: defaultStyle, sizePx: defaultSizePx });
   let disposed = false;
 
+  // ---- Default Rust text-layout kernel (text-layout-v1, unified core ABI 5) ----------------------
+  // The committed dist-v5 unified core links the 5 additive `air_layout_text_*` exports plus the
+  // layout session/arena exports. The facade created here (lazily once, cached, disposed with the
+  // engine) is the authority for text run advances and line-box metrics (`air_layout_text_measure`)
+  // and structural soft-break opportunities (`air_layout_text_break_opportunities`); the JS
+  // `layoutText` oracle stays the line-layout orchestrator. A caller-supplied
+  // `options.textLayoutKernel` wins (and `null`/`false` explicitly disables kernel consumption).
+  // When the exports table carries no text-layout surface (e.g. dist-v4 or a font-shaper-only wasm)
+  // the engine keeps the unbound JS oracle path. When the surface IS present but facade creation
+  // fails, the typed TextLayoutKernelError propagates (fail closed, never a silent JS fallback).
+  let textLayoutKernelFacade = null;
+  let textLayoutKernelResolved = false;
+  let textLayoutKernelSource = 'pending';
+
+  function unwrapKernelExportsCandidate(candidate, memoryHint) {
+    if (!candidate || typeof candidate !== 'object') return null;
+    const wrapped = candidate.exports && typeof candidate.exports === 'object'
+      && typeof candidate.air_layout_text_abi_version !== 'function'
+      ? candidate.exports
+      : candidate;
+    if (!hasTextLayoutKernelExports(wrapped)) return null;
+    const memory = memoryHint
+      || (candidate.memory && typeof candidate.memory === 'object' ? candidate.memory : null)
+      || (wrapped.memory && typeof wrapped.memory === 'object' ? wrapped.memory : null);
+    return { exports: wrapped, memory };
+  }
+
+  function resolveTextLayoutKernelFacade() {
+    if (textLayoutKernelResolved) return textLayoutKernelFacade;
+    textLayoutKernelResolved = true;
+    if (options.textLayoutKernel !== undefined) {
+      const explicit = options.textLayoutKernel;
+      if (explicit === null || explicit === false
+        || (explicit && typeof explicit === 'object' && explicit.available === false && typeof explicit.measure !== 'function')) {
+        textLayoutKernelSource = 'disabled';
+        return null;
+      }
+      textLayoutKernelFacade = explicit;
+      textLayoutKernelSource = 'caller';
+      return textLayoutKernelFacade;
+    }
+    const unified = options.unifiedCore && typeof options.unifiedCore === 'object' ? options.unifiedCore : null;
+    const candidates = [
+      [options.textLayoutExports, null],
+      [options.layoutExports, null],
+      [options.shaperExports, null],
+      [unified, null],
+      [shaper && shaper.exports, shaper && shaper.memory],
+      [shaper && shaper.adapter && shaper.adapter.exports, shaper && shaper.adapter && shaper.adapter.memory],
+    ];
+    let resolved = null;
+    for (let i = 0; i < candidates.length && resolved === null; i += 1) {
+      resolved = unwrapKernelExportsCandidate(candidates[i][0], candidates[i][1]);
+    }
+    if (resolved === null) {
+      textLayoutKernelSource = 'js-oracle';
+      return null;
+    }
+    const entry = fontAssetPrimaryEntry || fontAssetEntries[0] || null;
+    const bytes = entry && entry.bytes instanceof Uint8Array && entry.bytes.byteLength > 0 ? entry.bytes : null;
+    if (!bytes) {
+      textLayoutKernelSource = 'js-oracle';
+      return null;
+    }
+    // Single asset registers its canonical FAF1 bytes; a multi-asset fallback chain registers an
+    // FCH1 container (magic 'FCH1', version 1, faceCount, [offset, length] table, 4-byte aligned
+    // faces) so the kernel's FontChain walks the same fallback order as the JS metrics provider.
+    let registerBytes = bytes;
+    if (fontAssetEntries.length > 1) {
+      const faces = fontAssetEntries.map((item) => item.bytes);
+      const headerBytes = 12 + faces.length * 8;
+      let total = headerBytes;
+      const offsets = [];
+      for (const face of faces) {
+        total = Math.ceil(total / 4) * 4;
+        offsets.push(total);
+        total += face.byteLength;
+      }
+      const container = new Uint8Array(total);
+      const view = new DataView(container.buffer);
+      container[0] = 0x46; container[1] = 0x43; container[2] = 0x48; container[3] = 0x31;
+      view.setUint32(4, 1, true);
+      view.setUint32(8, faces.length, true);
+      for (let i = 0; i < faces.length; i += 1) {
+        view.setUint32(12 + i * 8, offsets[i], true);
+        view.setUint32(16 + i * 8, faces[i].byteLength, true);
+        container.set(faces[i], offsets[i]);
+      }
+      registerBytes = container;
+    }
+    // Surface + FAF1 bytes both present: facade creation failure is fail-closed typed.
+    textLayoutKernelFacade = createTextLayoutKernel(resolved, { fontAssetBytes: registerBytes });
+    textLayoutKernelSource = 'unified-core';
+    return textLayoutKernelFacade;
+  }
+
+  function kernelWhiteSpaceKeyword(whiteSpace) {
+    if (typeof whiteSpace === 'number' && Number.isInteger(whiteSpace)) {
+      return ['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line'][whiteSpace] || 'normal';
+    }
+    if (typeof whiteSpace === 'string') {
+      const s = whiteSpace.trim().toLowerCase();
+      if (!s) return 'normal';
+      if (s === 'prewrap' || s === 'pre_wrap') return 'pre-wrap';
+      if (s === 'preline' || s === 'pre_line') return 'pre-line';
+      if (s === 'breakspaces' || s === 'break_spaces') return 'break-spaces';
+      if (s === 'normal' || s === 'nowrap' || s === 'pre' || s === 'pre-wrap' || s === 'pre-line') return s;
+    }
+    return 'normal';
+  }
+
+  function kernelTextAlignKeyword(textAlign) {
+    if (typeof textAlign === 'number' && Number.isInteger(textAlign)) {
+      return ['left', 'center', 'right', 'justify', 'left', 'right'][textAlign] || 'left';
+    }
+    if (typeof textAlign === 'string') {
+      const s = textAlign.trim().toLowerCase();
+      if (s === 'center' || s === 'right' || s === 'justify') return s;
+      if (s === 'end') return 'right';
+    }
+    return 'left';
+  }
+
+  function kernelKerningEnabled(fontSpec, opts) {
+    const raw = opts.fontKerning !== undefined ? opts.fontKerning : (fontSpec ? fontSpec.fontKerning : undefined);
+    if (raw === false) return false;
+    if (typeof raw === 'string' && raw.trim().toLowerCase() === 'none') return false;
+    if (opts.includeKerning === false || opts.kerning === false) return false;
+    return true;
+  }
+
+  function kernelTabularNumeric(fontSpec) {
+    if (!fontSpec || typeof fontSpec !== 'object') return false;
+    return isTabularNumeric(fontSpec.fontVariantNumeric) === true
+      || isTabularNumeric(fontSpec.fontVariant) === true;
+  }
+
+  // Kernel-authoritative reconciliation of a layoutText result: `air_layout_text_measure` advances
+  // replace each line's glyph advances / widths (and line-box metrics), `air_layout_text_break_
+  // opportunities` is queried for the normalized run. Lines with caller-side justification offsets
+  // or preserved tabs (text-layout-v1's tab stops are static, not pen-dependent — TEXT-1c) keep the
+  // JS oracle geometry.
+  function applyTextLayoutKernel(result, facade, opts, font) {
+    const rawText = opts.text == null ? '' : String(opts.text);
+    const whiteSpaceKeyword = kernelWhiteSpaceKeyword(opts.whiteSpace);
+    const textTransform = opts.textTransform === undefined || opts.textTransform === null ? 'none' : opts.textTransform;
+    const breakInfo = textLayoutBreakOpportunities(rawText, {
+      whiteSpace: whiteSpaceKeyword,
+      textTransform,
+      textLayoutKernel: facade,
+    });
+    const normalized = breakInfo.text;
+    const lineHeightInput = Number.isFinite(result.lineHeightPx) && result.lineHeightPx > 0 ? result.lineHeightPx : NaN;
+    const kernelOpts = {
+      fontSizePx: font && Number.isFinite(font.sizePx) && font.sizePx > 0 ? font.sizePx : defaultSizePx,
+      letterSpacing: Number.isFinite(result.letterSpacing) ? result.letterSpacing : 0,
+      wordSpacing: Number.isFinite(result.wordSpacing) ? result.wordSpacing : 0,
+      lineHeightPx: lineHeightInput,
+      whiteSpace: whiteSpaceKeyword,
+      textTransform: 'none',
+      tabSize: 8,
+      applyKerning: kernelKerningEnabled(font, opts),
+      clusterLetterSpacing: true,
+      tabularNumeric: kernelTabularNumeric(font),
+    };
+    const fullMeasure = facade.measure(normalized, kernelOpts);
+    const lines = Array.isArray(result.lines) ? result.lines : [];
+    const preserveSpaces = whiteSpaceKeyword === 'pre' || whiteSpaceKeyword === 'pre-wrap';
+    const textAlign = kernelTextAlignKeyword(opts.textAlign);
+    const lineWidths = new Array(lines.length);
+    let contentWidth = 0;
+    for (let li = 0; li < lines.length; li += 1) {
+      const line = lines[li];
+      const glyphs = Array.isArray(line.glyphs) ? line.glyphs : [];
+      const hasPreservedTab = preserveSpaces && glyphs.some((glyph) => glyph && glyph.codePoint === 0x09);
+      if (line.justifyExtra > 0 || hasPreservedTab) {
+        const w = Number.isFinite(line.width) ? line.width : 0;
+        lineWidths[li] = w;
+        if (w > contentWidth) contentWidth = w;
+        continue;
+      }
+      const lineText = typeof line.text === 'string' ? line.text : '';
+      const measured = lineText === normalized && lines.length === 1
+        && glyphs.length === (Array.isArray(fullMeasure.advances) ? fullMeasure.advances.length : -1)
+        ? fullMeasure
+        : facade.measure(lineText, kernelOpts);
+      const advances = measured && Array.isArray(measured.advances) ? measured.advances : [];
+      if (advances.length !== glyphs.length) {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+          `font-engine text layout: text-layout kernel advance count (${advances.length}) does not match glyph count (${glyphs.length})`,
+        );
+      }
+      let sum = 0;
+      for (let gi = 0; gi < advances.length; gi += 1) {
+        const advance = Number.isFinite(advances[gi]) ? advances[gi] : 0;
+        glyphs[gi].advancePx = advance;
+        sum += advance;
+      }
+      line.width = sum;
+      lineWidths[li] = sum;
+      if (sum > contentWidth) contentWidth = sum;
+    }
+    const fixedWidthRaw = Number(opts.width);
+    const fixedWidth = Number.isFinite(fixedWidthRaw) && fixedWidthRaw >= 0 ? fixedWidthRaw : NaN;
+    const maxWidthRaw = Number(opts.maxWidth);
+    const maxWidth = Number.isFinite(maxWidthRaw) && maxWidthRaw >= 0 ? maxWidthRaw : NaN;
+    const alignWidth = Number.isFinite(fixedWidth) ? fixedWidth : (Number.isFinite(maxWidth) ? maxWidth : contentWidth);
+    const aligned = textAlign === 'center' || textAlign === 'right' || textAlign === 'justify';
+    const rectWidth = aligned
+      ? Math.max(contentWidth, alignWidth)
+      : (Number.isFinite(fixedWidth) ? Math.max(contentWidth, fixedWidth) : contentWidth);
+    const lineHeightPx = Number.isFinite(result.lineHeightPx) && result.lineHeightPx > 0
+      ? result.lineHeightPx
+      : fullMeasure.normalLineHeight;
+    const ascent = Number.isFinite(fullMeasure.ascent) ? fullMeasure.ascent : result.ascentPx;
+    const descent = Number.isFinite(fullMeasure.descent) ? fullMeasure.descent : result.descentPx;
+    const lineAscent = fullMeasure.lineAscent !== null && Number.isFinite(fullMeasure.lineAscent)
+      ? fullMeasure.lineAscent
+      : (lineHeightPx - (ascent + descent)) / 2 + ascent;
+    for (let li = 0; li < lines.length; li += 1) {
+      const line = lines[li];
+      if (!(line.justifyExtra > 0)) {
+        const w = lineWidths[li];
+        let xOffset = 0;
+        if (textAlign === 'center') xOffset = (alignWidth - w) / 2;
+        else if (textAlign === 'right') xOffset = alignWidth - w;
+        if (xOffset === 0) xOffset = 0;
+        line.x = xOffset;
+        const glyphs = Array.isArray(line.glyphs) ? line.glyphs : [];
+        let pen = xOffset;
+        for (let gi = 0; gi < glyphs.length; gi += 1) {
+          glyphs[gi].x = pen;
+          pen += glyphs[gi].advancePx;
+        }
+      }
+      line.y = li * lineHeightPx;
+      line.lineTop = line.y;
+      line.height = lineHeightPx;
+      line.baselineY = line.y + lineAscent;
+    }
+    const height = lines.length * lineHeightPx;
+    result.lines = lines;
+    result.width = rectWidth;
+    result.height = height;
+    result.rect = { width: rectWidth, height };
+    result.lineHeightPx = lineHeightPx;
+    result.ascentPx = ascent;
+    result.descentPx = descent;
+    return result;
+  }
+
+  function runTextLayout(opts, font, provider, wordSpacing) {
+    const facade = resolveTextLayoutKernelFacade();
+    const layoutOpts = { ...opts, font, metricsProvider: provider, wordSpacing };
+    if (facade) layoutOpts.textLayoutKernel = facade;
+    const result = layoutTextImpl(layoutOpts);
+    if (!facade) return result;
+    return applyTextLayoutKernel(result, facade, opts, font);
+  }
+
   function assertAlive() {
     if (disposed) {
       throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, 'assembly font engine has been disposed');
@@ -2090,7 +2370,7 @@ export function createAssemblyFontEngine(options = {}) {
           ? opts.letterSpacing
           : safeNumber(opts.letterSpacing, 0);
       }
-      return layoutTextImpl({ ...opts, font, metricsProvider, wordSpacing });
+      return runTextLayout(opts, font, metricsProvider, wordSpacing);
     },
     /**
      * Layout-engine measure callback: returns `{ width, height, lines:[{x,y,w,h}] }`.
@@ -2137,7 +2417,7 @@ export function createAssemblyFontEngine(options = {}) {
         const maxWidth = safeNumber(rawMaxWidth, NaN);
         if (Number.isFinite(maxWidth) && maxWidth > 0) opts.maxWidth = maxWidth;
       }
-      const result = layoutTextImpl(opts);
+      const result = runTextLayout(opts, font, metricsProvider, wordSpacing);
       const width = Number.isFinite(result.width) ? Math.max(0, result.width) : 0;
       const height = Number.isFinite(result.height) ? Math.max(0, result.height) : 0;
       const lines = (Array.isArray(result.lines) ? result.lines : []).map((line) => ({
@@ -2166,6 +2446,7 @@ export function createAssemblyFontEngine(options = {}) {
         faceOpened,
         openedFamilies: [...openedFamilies],
         disposed,
+        textLayoutKernel: textLayoutKernelSource,
         glyphCount: atlasStats ? atlasStats.glyphCount : 0,
         atlas: atlasStats,
         atlasGeneration: atlasTracker ? atlasTracker.generation : 0,
@@ -2184,6 +2465,14 @@ export function createAssemblyFontEngine(options = {}) {
     dispose() {
       if (disposed) return { disposed: true, alreadyDisposed: true };
       disposed = true;
+      if (textLayoutKernelFacade && typeof textLayoutKernelFacade.dispose === 'function') {
+        try {
+          textLayoutKernelFacade.dispose();
+        } catch (_kernelError) {
+          // Best-effort session release.
+        }
+      }
+      textLayoutKernelFacade = null;
       if (atlas && typeof atlas.clear === 'function') {
         try {
           atlas.clear();
