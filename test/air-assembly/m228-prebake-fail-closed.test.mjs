@@ -7,10 +7,10 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-
 import * as airAssembly from '../../src/air-assembly/index.mjs';
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   createFakePlatform,
   createMockGL2,
@@ -18,6 +18,16 @@ import {
 } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
+const EMPTY_RULES_BYTES = bakeCssTextsToPrecompiledTable([]).bytes;
+const CORE_V5_INSTANCE = new WebAssembly.Instance(
+  new WebAssembly.Module(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  {},
+);
+const UNIFIED_CORE_V5 = {
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+  capabilities: CORE_V5_INSTANCE.exports.air_core_capabilities() >>> 0,
+};
 const HTML = '<html><body><div class="x">x</div></body></html>';
 
 function makeAssembly(extra = {}) {
@@ -29,6 +39,8 @@ function makeAssembly(extra = {}) {
     platform,
     shaperWasmBytes: WASM,
     html: HTML,
+    unifiedCore: UNIFIED_CORE_V5,
+    renderPlanMode: 'kernel',
     ...extra,
   });
 }
@@ -56,7 +68,7 @@ test('M228 assembly requires precompiledRules fail-closed (runtime CSS text comp
 });
 
 test('M228 non-empty cssTexts is rejected even when precompiledRules is supplied; empty cssTexts stays valid', () => {
-  const table = { version: 1, rules: [] };
+  const table = EMPTY_RULES_BYTES;
   assert.throws(
     () => makeAssembly({ precompiledRules: table, cssTexts: ['.x { color: red; }'] }),
     (err) => err.name === 'AirAssemblyError' && err.code === AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
@@ -70,7 +82,7 @@ test('M228 non-empty cssTexts is rejected even when precompiledRules is supplied
     () => makeAssembly({ precompiledRules: table, cssTexts: ['ok', 7] }),
     (err) => err.name === 'AirAssemblyError' && err.code === AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
   );
-  // Empty cssTexts + decoded rule table succeeds and exposes precompiled stats.
+  // Empty cssTexts + APR1 rule bytes succeeds and exposes precompiled stats.
   const handle = makeAssembly({ precompiledRules: table, cssTexts: [] });
   try {
     const css = handle.getStats().css;
@@ -137,8 +149,9 @@ test('M228 build-time baker remains the CSS text compile tool', async () => {
   assert.ok(bytes instanceof Uint8Array && bytes.byteLength > 16);
   const decoded = airAssembly.decodePrecompiledRules(bytes);
   assert.equal(decoded.rules.length, 1);
-  // The decoded table feeds the assembly directly.
-  const handle = makeAssembly({ precompiledRules: decoded });
+  // The baked APR1 bytes feed the assembly directly (decoded tables have no
+  // runtime encoder in kernel style mode).
+  const handle = makeAssembly({ precompiledRules: bytes });
   try {
     assert.equal(handle.getStats().css.ruleCount, 1);
   } finally {

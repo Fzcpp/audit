@@ -7,9 +7,11 @@
 //   must not paint conic as linear for elements or pseudo-elements.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { createAir1RuntimeAssembly } from './helpers.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   CONIC_PAINT_UNSUPPORTED_TYPE,
   adaptBackgroundLayersForPaint,
@@ -24,6 +26,27 @@ import {
 } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
+const CORE_V5_INSTANCE = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(fs.readFileSync(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  ))),
+  {},
+);
+const UNIFIED_CORE_V5 = {
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+  capabilities: CORE_V5_INSTANCE.exports.air_core_capabilities() >>> 0,
+};
+
+function rulesBytesFor(html, cssTexts) {
+  const texts = [];
+  const source = typeof html === 'string' ? html : '';
+  const re = /<style[^>]*>([\s\S]*?)<\/style>/gi;
+  let match;
+  while ((match = re.exec(source)) !== null) texts.push(match[1]);
+  if (Array.isArray(cssTexts)) texts.push(...cssTexts);
+  return bakeCssTextsToPrecompiledTable(texts).bytes;
+}
 
 function build(options = {}) {
   const gl = options.gl || createMockGL2({});
@@ -31,11 +54,14 @@ function build(options = {}) {
     gl,
     viewport: options.platformViewport || { width: 800, height: 600, dpr: 1 },
   });
+  const html = options.html === undefined ? '' : options.html;
   const handle = createAir1RuntimeAssembly({
     platform,
     shaperWasmBytes: WASM,
-    html: options.html === undefined ? '' : options.html,
-    cssTexts: options.cssTexts,
+    html,
+    precompiledRules: rulesBytesFor(html, options.cssTexts),
+    unifiedCore: UNIFIED_CORE_V5,
+    renderPlanMode: 'kernel',
     viewport: options.viewport,
   });
   return { gl, platform, handle };
@@ -183,79 +209,53 @@ test('M724-r2 adapter entry points never throw on revoked proxies or length-thro
   );
 });
 
-test('M724 assembly box-extras conic backgroundLayers never paint as linear (element)', () => {
+test('M724 assembly conic background layer never paints as linear (element)', () => {
   const { gl, handle } = build({
-    html: '<div class="x" style="width:40px;height:20px"></div>',
+    html: '<div class="x" style="width:40px;height:20px;background-image:conic-gradient(red, blue)"></div>',
   });
   try {
-    const resolver = handle.styleResolver;
-    const original = resolver.getBoxExtras.bind(resolver);
-    resolver.getBoxExtras = (node, pseudo) => ({
-      ...(original(node, pseudo) || {}),
-      backgroundLayers: [{ type: 'gradient', gradient: CONIC_GRADIENT }],
-    });
     const result = handle.renderFrame(10);
-    assert.equal(result.rendered, true);
+    assert.equal(result.rendered, true, result.error || 'frame rendered');
     const instances = decodeNewInstances(gl);
     assert.equal(
       instances.filter((i) => i.params[0] === RENDER_KIND.LINEAR_GRAD).length,
       0,
-      'conic carried on box extras must not paint as a linear gradient',
+      'conic carried on the background layer must not paint as a linear gradient',
     );
     assert.equal(instances.filter((i) => i.params[0] === RENDER_KIND.RADIAL_GRAD).length, 0);
+    assert.equal(instances.filter((i) => i.params[0] === 10).length, 1, 'conic paints once as conic');
   } finally {
     closeHandle(handle);
   }
 });
 
-test('M724 assembly pseudo-element box-extras conic backgroundLayers never paint as linear', () => {
+test('M724 assembly pseudo-element conic background layer never paints as linear', () => {
   const { gl, handle } = build({
-    html: '<style>.p::before { content: ""; position: absolute; left: 0; top: 0; width: 30px; height: 20px; }</style><div class="p" style="position: relative; width: 60px; height: 40px;"></div>',
+    html: '<style>.p::before { content: ""; position: absolute; left: 0; top: 0; width: 30px; height: 20px; background-image: conic-gradient(red, blue); }</style><div class="p" style="position: relative; width: 60px; height: 40px;"></div>',
   });
   try {
-    const resolver = handle.styleResolver;
-    const original = resolver.getBoxExtras.bind(resolver);
-    resolver.getBoxExtras = (node, pseudo) => ({
-      ...(original(node, pseudo) || {}),
-      backgroundLayers: [{ type: 'gradient', gradient: CONIC_GRADIENT }],
-    });
     const result = handle.renderFrame(10);
-    assert.equal(result.rendered, true);
+    assert.equal(result.rendered, true, result.error || 'frame rendered');
     const instances = decodeNewInstances(gl);
     assert.equal(
       instances.filter((i) => i.params[0] === RENDER_KIND.LINEAR_GRAD).length,
       0,
-      'pseudo conic carried on box extras must not paint as a linear gradient',
+      'pseudo conic carried on the background layer must not paint as a linear gradient',
     );
     assert.equal(instances.filter((i) => i.params[0] === RENDER_KIND.RADIAL_GRAD).length, 0);
+    assert.equal(instances.filter((i) => i.params[0] === 10).length, 1, 'pseudo conic paints as conic');
   } finally {
     closeHandle(handle);
   }
 });
 
-test('M724 assembly keeps a paintable linear box-extras backgroundLayers layer painting', () => {
+test('M724 assembly keeps a paintable linear background layer painting', () => {
   const { gl, handle } = build({
-    html: '<div class="x" style="width:40px;height:20px"></div>',
+    html: '<div class="x" style="width:40px;height:20px;background-image:linear-gradient(90deg, red, blue)"></div>',
   });
   try {
-    const resolver = handle.styleResolver;
-    const original = resolver.getBoxExtras.bind(resolver);
-    resolver.getBoxExtras = (node, pseudo) => ({
-      ...(original(node, pseudo) || {}),
-      backgroundLayers: [{
-        type: 'gradient',
-        gradient: {
-          type: 'linear',
-          angle: 90,
-          stops: [
-            { color: { r: 1, g: 0, b: 0, a: 1 }, position: 0 },
-            { color: { r: 0, g: 0, b: 1, a: 1 }, position: 1 },
-          ],
-        },
-      }],
-    });
     const result = handle.renderFrame(10);
-    assert.equal(result.rendered, true);
+    assert.equal(result.rendered, true, result.error || 'frame rendered');
     const instances = decodeNewInstances(gl);
     assert.ok(
       instances.filter((i) => i.params[0] === RENDER_KIND.LINEAR_GRAD).length >= 1,
