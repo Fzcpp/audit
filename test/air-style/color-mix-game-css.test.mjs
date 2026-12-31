@@ -1,9 +1,39 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-import { parseColor, parseShadowList, resolveVars } from '../../src/air-style/values.mjs';
+import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
 
-function closeColor(actual, expected, eps = 1e-9) {
+const WASM_PATH = fileURLToPath(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+);
+const wasmExports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(WASM_PATH))),
+  {},
+).exports;
+const adapter = createValueCoreAdapter({ exports: wasmExports, memory: wasmExports.memory });
+
+const parseColor = (text, options) => adapter.parseColor(text, options);
+const parseShadowList = (text, options) => adapter.parseShadowList(text, options);
+
+// The kernel's resolveVars takes a Map/plain object of custom properties
+// (callback lookups are not supported). Materialize every custom property
+// referenced by the text through the test's pure lookup function.
+const resolveVars = (text, lookup) => {
+  const vars = {};
+  for (const name of new Set(text.match(/--[\w-]+/g) ?? [])) {
+    const value = lookup(name);
+    if (value !== undefined) vars[name] = value;
+  }
+  return adapter.resolveVars(text, vars);
+};
+
+// Kernel channels are f32: 1e-6 absolute tolerance covers f32 rounding of
+// the double-precision spec expectations.
+const F32_EPS = 1e-6;
+
+function closeColor(actual, expected, eps = 1e-6) {
   assert.ok(actual, `color present (expected ${JSON.stringify(expected)})`);
   assert.deepEqual(Object.keys(actual).sort(), ['a', 'b', 'g', 'r'], 'color object shape is {r,g,b,a}');
   for (const k of ['r', 'g', 'b', 'a']) {
@@ -26,13 +56,13 @@ test('M1254 premultiplied with translucent operands un-premultiplies each channe
   closeColor(
     parseColor('color-mix(in srgb, rgba(255,0,0,0.5) 50%, blue 50%)'),
     { r: 1 / 3, g: 0, b: 2 / 3, a: 0.75 },
-    1e-9,
+    F32_EPS,
   );
   // reversed operand order must not change premultiplied result
   closeColor(
     parseColor('color-mix(in srgb, blue 50%, rgba(255,0,0,0.5) 50%)'),
     { r: 1 / 3, g: 0, b: 2 / 3, a: 0.75 },
-    1e-9,
+    F32_EPS,
   );
   // both translucent: rgb(100% 0% 0%/.7) 25% + rgb(0% 100% 0%/.2) 75%
   // premul: r=.175, g=.15, alpha=.325 => r=.175/.325, g=.15/.325 (CSS Color 5 §3.5 worked example)
@@ -102,10 +132,10 @@ test('M1254 sum < 100% renormalizes weights and multiplies alpha by sum/100 WITH
   // premulA=.75; linear red=(1*.5*.5)/.75=1/3, blue=(1*1*.5)/.75=2/3, gamma-encoded.
   const lin = parseColor('color-mix(in srgb-linear, rgba(255,0,0,0.5) 25%, blue 25%)');
   assert.ok(lin, 'srgb-linear under-total mix parses');
-  assert.ok(Math.abs(lin.a - 0.375) < 1e-9, `alpha ${lin.a} == 0.375`);
+  assert.ok(Math.abs(lin.a - 0.375) <= F32_EPS, `alpha ${lin.a} == 0.375`);
   const enc = (c) => 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
-  assert.ok(Math.abs(lin.r - enc(1 / 3)) < 1e-9, `red ${lin.r} == enc(1/3)=${enc(1 / 3)}`);
-  assert.ok(Math.abs(lin.b - enc(2 / 3)) < 1e-9, `blue ${lin.b} == enc(2/3)=${enc(2 / 3)}`);
+  assert.ok(Math.abs(lin.r - enc(1 / 3)) <= F32_EPS, `red ${lin.r} == enc(1/3)=${enc(1 / 3)}`);
+  assert.ok(Math.abs(lin.b - enc(2 / 3)) <= F32_EPS, `blue ${lin.b} == enc(2/3)=${enc(2 / 3)}`);
 });
 
 test('M1254 sum > 100% renormalizes weights with alpha multiplier 1 (no >1 alpha)', () => {
@@ -149,7 +179,7 @@ test('M1254/M1502 interpolation space gate: srgb/srgb-linear + lab/oklab/lch/okl
   }
   // Channel mixing spot checks: hsl red+blue is magenta; oklab midpoint is
   // the CSS Color 4 Oklab red/blue midpoint, not the srgb purple 0.5.
-  closeColor(parseColor('color-mix(in hsl, red, blue)'), { r: 1, g: 0, b: 1, a: 1 }, 1e-9);
+  closeColor(parseColor('color-mix(in hsl, red, blue)'), { r: 1, g: 0, b: 1, a: 1 }, F32_EPS);
   const oklabMid = parseColor('color-mix(in oklab, red, blue)');
   closeColor(oklabMid, { r: 0.5504410676, g: 0.3256206764, b: 0.6365006972, a: 1 }, 1e-5);
   assert.ok(Math.abs(oklabMid.r - 0.5) > 0.04, `oklab midpoint r=${oklabMid.r} differs from srgb purple 0.5`);
