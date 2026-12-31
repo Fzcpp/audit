@@ -1,16 +1,13 @@
 /**
  * M252 `content-info` feature: CSS `content` / counter-stack resolution
  * parity against JS `StyleResolver` (`getPseudoContent` + entry
- * `contentInfo`) plus the `SCT1` content-table wire format and the frozen
- * export surfaces of the default / `abi-v3` / `content-info` /
- * `abi-v3 + content-info` wasm artifacts.
+ * `contentInfo`) plus the `SCT1` content-table wire format and the
+ * `air_style_content_*` export surface of the unified core
+ * (`crates/audit-core/dist-v5/audit_core.wasm`, ABI 5).
  *
- * The content-info artifacts live in
- * `crates/audit-style-kernel/dist-content/audit_style_kernel.wasm`
- * (`--features content-info`: 18 `air_style_*` functions / 21 exports) and
- * `crates/audit-style-kernel/dist-content-v3/audit_style_kernel.wasm`
- * (`--features abi-v3,content-info`: 20 / 23). The committed default dist
- * stays 15 / 18 and `dist-v3` stays 17 / 20.
+ * The retired standalone `dist-content` / `dist-content-v3` / `dist-v3`
+ * artifacts are gone (ADR-033); the unified core is the only committed
+ * wasm that carries the style content-info surface.
  */
 
 import test from 'node:test';
@@ -31,26 +28,15 @@ import {
   pseudoNodeIndices,
   treeNodeCount,
 } from './tree-encode.mjs';
-import { WASM_PATH } from './wasm.mjs';
 
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 
-const CONTENT_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-content/audit_style_kernel.wasm', import.meta.url),
-);
-const CONTENT_V3_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-content-v3/audit_style_kernel.wasm', import.meta.url),
-);
-const V3_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-v3/audit_style_kernel.wasm', import.meta.url),
+const CORE_WASM_PATH = fileURLToPath(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
 
-const CONTENT_BYTES = new Uint8Array(readFileSync(CONTENT_WASM_PATH));
-const CONTENT_MODULE = new WebAssembly.Module(CONTENT_BYTES);
-const CONTENT_V3_BYTES = new Uint8Array(readFileSync(CONTENT_V3_WASM_PATH));
-const CONTENT_V3_MODULE = new WebAssembly.Module(CONTENT_V3_BYTES);
-const DEFAULT_BYTES = new Uint8Array(readFileSync(WASM_PATH));
-const V3_BYTES = new Uint8Array(readFileSync(V3_WASM_PATH));
+const CORE_BYTES = new Uint8Array(readFileSync(CORE_WASM_PATH));
+const CORE_MODULE = new WebAssembly.Module(CORE_BYTES);
 
 const STATUS_OK = 0;
 const SCT1_MAGIC = 'SCT1';
@@ -224,7 +210,7 @@ function assertContentParity(rules, root, options = {}) {
   const rulesBytes = rulesToApr1(rules);
   const treeBytes = encodeTree(root, { viewport: VIEWPORT });
   const expected = expectedRows(rulesBytes, root, options.pseudoStates);
-  const run = runContentKernel(CONTENT_MODULE, rulesBytes, treeBytes);
+  const run = runContentKernel(CORE_MODULE, rulesBytes, treeBytes);
   assert.equal(run.rulesStatus, 0);
   assert.equal(run.treeStatus, 0);
   assert.equal(run.status, STATUS_OK);
@@ -241,47 +227,33 @@ function assertContentParity(rules, root, options = {}) {
   return { run, decoded, expected };
 }
 
-test('M252 content-info artifacts: frozen surfaces per feature (default 15/18, abi-v3 17/20, content-info 18/21, combined 20/23)', () => {
-  for (const [label, bytes] of [
-    ['dist-content', CONTENT_BYTES],
-    ['dist-content-v3', CONTENT_V3_BYTES],
-  ]) {
-    assert.ok(bytes.length > 0, `${label} must exist`);
-    assert.deepEqual(Array.from(bytes.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
-    assert.ok(bytes.length < 2 * 1024 * 1024, `${label} size budget`);
-  }
-  assert.deepEqual(WebAssembly.Module.imports(CONTENT_MODULE), []);
-  assert.deepEqual(WebAssembly.Module.imports(CONTENT_V3_MODULE), []);
+test('M252 content-info surface: unified core dist-v5 links air_style_content_* with style ABI 1 and 0 imports', () => {
+  assert.ok(CORE_BYTES.length > 0, 'dist-v5 must exist');
+  assert.deepEqual(Array.from(CORE_BYTES.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  assert.ok(CORE_BYTES.length < 4 * 1024 * 1024, 'dist-v5 size budget');
+  assert.deepEqual(WebAssembly.Module.imports(CORE_MODULE), []);
 
   const namesOf = (module) => WebAssembly.Module.exports(module).map((e) => e.name);
   const contentNames = ['air_style_content_count', 'air_style_content_ptr', 'air_style_content_len'];
-  const v3Names = ['air_style_publish_segments', 'air_style_segment_id'];
-
-  const contentNamesList = namesOf(CONTENT_MODULE);
-  assert.equal(contentNamesList.filter((n) => n.startsWith('air_style_')).length, 18);
-  assert.equal(contentNamesList.length, 21);
-  for (const name of contentNames) assert.ok(contentNamesList.includes(name), name);
-  for (const name of v3Names) assert.ok(!contentNamesList.includes(name), name);
-
-  const combinedNames = namesOf(CONTENT_V3_MODULE);
-  assert.equal(combinedNames.filter((n) => n.startsWith('air_style_')).length, 20);
-  assert.equal(combinedNames.length, 23);
-  for (const name of [...contentNames, ...v3Names]) assert.ok(combinedNames.includes(name), name);
-
-  const defaultNames = namesOf(new WebAssembly.Module(DEFAULT_BYTES));
-  assert.equal(defaultNames.filter((n) => n.startsWith('air_style_')).length, 15);
-  assert.equal(defaultNames.length, 18);
-  for (const name of [...contentNames, ...v3Names]) assert.ok(!defaultNames.includes(name), name);
-
-  const v3List = namesOf(new WebAssembly.Module(V3_BYTES));
-  assert.equal(v3List.filter((n) => n.startsWith('air_style_')).length, 17);
-  assert.equal(v3List.length, 20);
-  for (const name of contentNames) assert.ok(!v3List.includes(name), name);
-
-  for (const ex of [new WebAssembly.Instance(CONTENT_MODULE, {}).exports, new WebAssembly.Instance(CONTENT_V3_MODULE, {}).exports]) {
-    assert.equal(ex.air_style_abi_version(), 1);
+  const coreNames = namesOf(CORE_MODULE);
+  for (const name of contentNames) assert.ok(coreNames.includes(name), name);
+  for (const name of [
+    'air_style_session_new',
+    'air_style_register_rules',
+    'air_style_set_tree',
+    'air_style_resolve',
+    'air_style_node_count',
+    'air_style_publish_segments',
+    'air_style_segment_id',
+  ]) {
+    assert.ok(coreNames.includes(name), `dist-v5 must export ${name}`);
   }
+  const ex = new WebAssembly.Instance(CORE_MODULE, {}).exports;
+  assert.equal(ex.air_core_abi_version(), 5);
+  assert.equal(ex.air_style_abi_version(), 1);
 
+  // The content-info Cargo features stay default-off (standalone profiles are
+  // retired; the unified core links them explicitly).
   const cargoToml = readFileSync(
     new URL('../../crates/audit-style-kernel/Cargo.toml', import.meta.url),
     'utf8',
@@ -495,7 +467,7 @@ test('M252 content cascade parity: inherit/initial/unset/revert, var() and inval
 });
 
 test('M252 content ABI fail-closed and atomicity: bad handles, pre-resolve, failed mutations, zero-node trees, determinism', () => {
-  const ex = new WebAssembly.Instance(CONTENT_MODULE, {}).exports;
+  const ex = new WebAssembly.Instance(CORE_MODULE, {}).exports;
   const rules = rulesToApr1([
     { selector: '.item', declarations: { 'counter-reset': 'rank 2' } },
     { selector: '.item', declarations: { 'counter-increment': 'rank' } },

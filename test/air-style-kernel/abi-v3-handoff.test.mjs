@@ -1,11 +1,10 @@
 /**
- * M245 / core ABI v3 slice S5-1: style kernel handoff producer.
+ * M245 / core ABI 5 slice S5-1: style kernel handoff producer.
  *
- * Exercises the `abi-v3` feature artifact
- * `crates/audit-style-kernel/dist-v3/audit_style_kernel.wasm`
- * (17 `air_style_*` functions / 20 module exports) while the committed
- * default dist keeps 15 / 18 (see hygiene.test.mjs). Each test instantiates a
- * fresh wasm instance so the thread-local handoff registry starts empty.
+ * Exercises the handoff exports linked into the unified core
+ * `crates/audit-core/dist-v5/audit_core.wasm` (`air_style_publish_segments` /
+ * `air_style_segment_id`, style ABI version 1). Each test instantiates a fresh
+ * core instance so the thread-local handoff registry starts empty.
  *
  * Covered: publish-before-resolve (22), bad handle (10), id monotonicity and
  * kind scoping, same-generation replacement, resolve/register_rules/set_tree/
@@ -29,14 +28,14 @@ const STATUS_OUTPUT_NOT_RESOLVED = 22;
 const STATUS_TABLE_FULL = 38; // 31 + SegmentError::TableFullOrOom (7)
 const VIEWPORT = { width: 1000, height: 800 };
 
-const V3_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-v3/audit_style_kernel.wasm', import.meta.url),
+const CORE_WASM_PATH = fileURLToPath(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
-const V3_BYTES = new Uint8Array(readFileSync(V3_WASM_PATH));
-const V3_MODULE = new WebAssembly.Module(V3_BYTES);
+const CORE_BYTES = new Uint8Array(readFileSync(CORE_WASM_PATH));
+const CORE_MODULE = new WebAssembly.Module(CORE_BYTES);
 
-function freshV3() {
-  return new WebAssembly.Instance(V3_MODULE, {}).exports;
+function freshCore() {
+  return new WebAssembly.Instance(CORE_MODULE, {}).exports;
 }
 
 function rulesToApr1(rules) {
@@ -103,13 +102,15 @@ function resolveSession(ex, handle, rules, tree) {
   assert.equal(ex.air_style_resolve(handle), STATUS_OK);
 }
 
-test('M245 abi-v3 dist artifact: 0 imports, 17 air_style_* functions / 20 exports, default-off feature', () => {
-  assert.ok(V3_BYTES.length > 0, `${V3_WASM_PATH} must exist and be non-empty`);
-  assert.deepEqual(Array.from(V3_BYTES.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
-  assert.deepEqual(WebAssembly.Module.imports(V3_MODULE), [], 'wasm32 abi-v3 build must have 0 imports');
-  const exportNames = WebAssembly.Module.exports(V3_MODULE).map((e) => e.name);
+test('M245 unified core dist-v5: 0 imports, style handoff exports linked, style ABI 1, abi-v3 feature stays default-off', () => {
+  assert.ok(CORE_BYTES.length > 0, `${CORE_WASM_PATH} must exist and be non-empty`);
+  assert.deepEqual(Array.from(CORE_BYTES.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+  assert.deepEqual(WebAssembly.Module.imports(CORE_MODULE), [], 'unified core dist-v5 must have 0 imports');
+  const exportNames = WebAssembly.Module.exports(CORE_MODULE).map((e) => e.name);
   const required = [
     'memory',
+    'air_core_abi_version',
+    'air_core_capabilities',
     'air_style_abi_version',
     'air_style_session_new',
     'air_style_session_free',
@@ -129,18 +130,12 @@ test('M245 abi-v3 dist artifact: 0 imports, 17 air_style_* functions / 20 export
     'air_style_segment_id',
   ];
   for (const name of required) {
-    assert.ok(exportNames.includes(name), `dist-v3 wasm exports must include ${name}`);
+    assert.ok(exportNames.includes(name), `dist-v5 wasm exports must include ${name}`);
   }
-  for (const name of exportNames) {
-    assert.ok(
-      name === 'memory' || name === '__data_end' || name === '__heap_base' || name.startsWith('air_style_'),
-      `unexpected dist-v3 wasm export ${name}`,
-    );
-  }
-  assert.equal(exportNames.filter((name) => name.startsWith('air_style_')).length, 17);
-  assert.equal(exportNames.length, 20);
-  assert.equal(freshV3().air_style_abi_version(), 1);
-  assert.ok(V3_BYTES.length < 2 * 1024 * 1024, `abi-v3 wasm size budget (actual ${V3_BYTES.length} B)`);
+  const ex = freshCore();
+  assert.equal(ex.air_core_abi_version(), 5);
+  assert.equal(ex.air_style_abi_version(), 1);
+  assert.ok(CORE_BYTES.length < 4 * 1024 * 1024, `unified core wasm size budget (actual ${CORE_BYTES.length} B)`);
 
   const cargoToml = readFileSync(
     new URL('../../crates/audit-style-kernel/Cargo.toml', import.meta.url),
@@ -152,7 +147,7 @@ test('M245 abi-v3 dist artifact: 0 imports, 17 air_style_* functions / 20 export
 });
 
 test('M245 abi-v3: publish requires a resolved output; ids are 1-based monotonic and kind-scoped', () => {
-  const ex = freshV3();
+  const ex = freshCore();
   const rules = greenRules();
   const tree = singleNodeTree();
 
@@ -185,7 +180,7 @@ test('M245 abi-v3: publish requires a resolved output; ids are 1-based monotonic
 });
 
 test('M245 abi-v3: same-generation publish replaces segments; resolve stales them and bumps generation', () => {
-  const ex = freshV3();
+  const ex = freshCore();
   const rules = greenRules();
   const tree = singleNodeTree();
   const h = ex.air_style_session_new();
@@ -216,7 +211,7 @@ test('M245 abi-v3: same-generation publish replaces segments; resolve stales the
 });
 
 test('M245 abi-v3: register_rules and set_tree invalidate published segments at entry', () => {
-  const ex = freshV3();
+  const ex = freshCore();
   const rules = greenRules();
   const tree = singleNodeTree();
   const h = ex.air_style_session_new();
@@ -266,7 +261,7 @@ test('M245 abi-v3: register_rules and set_tree invalidate published segments at 
 });
 
 test('M245 abi-v3: invalidation is scoped to the owner session', () => {
-  const ex = freshV3();
+  const ex = freshCore();
   const rules = greenRules();
   const tree = singleNodeTree();
   const h1 = ex.air_style_session_new();
@@ -292,7 +287,7 @@ test('M245 abi-v3: invalidation is scoped to the owner session', () => {
 });
 
 test('M245 abi-v3: zero-node tree publishes STYLE_ROWS with null pointer / zero length', () => {
-  const ex = freshV3();
+  const ex = freshCore();
   const h = ex.air_style_session_new();
   resolveSession(ex, h, greenRules(), emptyTreeBytes());
   assert.equal(ex.air_style_node_count(h), 0);
@@ -311,7 +306,7 @@ test('M245 abi-v3: zero-node tree publishes STYLE_ROWS with null pointer / zero 
 });
 
 test('M245 abi-v3: 64-entry handoff table fails closed with status 38 and keeps prior live segments', () => {
-  const ex = freshV3();
+  const ex = freshCore();
   const rules = greenRules();
   const tree = singleNodeTree();
 

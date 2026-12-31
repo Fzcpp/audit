@@ -5,8 +5,8 @@
  * synthetic valid/malformed tables (header/pool/rows/UTF-8/nibble codes), the
  * optional `air_style_content_*` export inspection and
  * `readStyleKernelContentTable` pointer/length/count checks with synthetic
- * export wrappers around the committed default style kernel wasm, and the
- * real `dist-content` content-info artifact parity against the JS resolver
+ * export wrappers around the committed unified core `dist-v5` style surface,
+ * and the real unified core content-info parity against the JS resolver
  * element `contentInfo` rows.
  */
 
@@ -40,11 +40,8 @@ import {
 } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { doc, el, textNode } from '../air-style/helpers.mjs';
 
-const DEFAULT_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url),
-);
-const CONTENT_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-content/audit_style_kernel.wasm', import.meta.url),
+const CORE_WASM_PATH = fileURLToPath(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 
@@ -374,14 +371,28 @@ function rulesToApr1(rules) {
   });
 }
 
-async function loadDefaultExports() {
-  const bytes = new Uint8Array(readFileSync(DEFAULT_WASM_PATH));
+async function loadCoreExports() {
+  const bytes = new Uint8Array(readFileSync(CORE_WASM_PATH));
   const { instance } = await WebAssembly.instantiate(bytes, {});
   return instance.exports;
 }
 
+function styleSurfaceOf(coreExports, { includeContent = true } = {}) {
+  const surface = {};
+  for (const key of Object.keys(coreExports)) {
+    if (key === 'air_core_abi_version' || key === 'air_core_capabilities') continue;
+    if (!includeContent && STYLE_KERNEL_CONTENT_EXPORTS.includes(key)) continue;
+    surface[key] = coreExports[key];
+  }
+  return surface;
+}
+
+async function loadNoContentExports() {
+  return styleSurfaceOf(await loadCoreExports(), { includeContent: false });
+}
+
 /**
- * Wrap the real default style kernel exports with synthetic content-info
+ * Wrap the real unified core style-surface exports with synthetic content-info
  * exports. Content bytes are staged lazily into a freshly grown memory page at
  * pointer-read time so kernel input staging cannot clobber them.
  */
@@ -415,7 +426,7 @@ function makeContentWrapper(baseExports, spec = {}) {
 }
 
 test('M264 content exports: absent -> available false / undefined; partial or non-callable -> MISSING_EXPORT', async () => {
-  const baseExports = await loadDefaultExports();
+  const baseExports = await loadNoContentExports();
   const absent = inspectStyleKernelContentExports(baseExports);
   assert.equal(absent.available, false);
   assert.equal(readStyleKernelContentTable(baseExports, 1), undefined);
@@ -444,7 +455,7 @@ test('M264 content exports: absent -> available false / undefined; partial or no
 });
 
 test('M264 readStyleKernelContentTable: synthetic pointer/length/count/bounds anomalies fail closed', async () => {
-  const baseExports = await loadDefaultExports();
+  const baseExports = await loadNoContentExports();
   const rows = [
     null,
     { kind: 'string', raw: '"HELLO"', text: 'HELLO', unsupported: [] },
@@ -462,7 +473,7 @@ test('M264 readStyleKernelContentTable: synthetic pointer/length/count/bounds an
   assert.equal(direct.flags, 0);
   assert.deepEqual(Array.from(direct.bytes), Array.from(sct1));
 
-  const bridgeExports = await loadDefaultExports();
+  const bridgeExports = await loadNoContentExports();
   const bridge = createStyleKernelBridge({ wasmExports: makeContentWrapper(bridgeExports, { bytes: sct1, count: 3 }) });
   assert.equal(bridge.contentInfoAvailable, true);
   assert.equal(bridge.createSession().contentInfoAvailable, true);
@@ -504,7 +515,7 @@ test('M264 readStyleKernelContentTable: synthetic pointer/length/count/bounds an
 
   // Session readOutputs validates the SCT1 row count against air_style_node_count.
   const twoRowSct1 = encodeSct1({ rows: rows.slice(0, 2) });
-  const mismatchExports = await loadDefaultExports();
+  const mismatchExports = await loadNoContentExports();
   const sessionCountMismatch = createStyleKernelBridge({
     wasmExports: makeContentWrapper(mismatchExports, { bytes: twoRowSct1, count: 2 }),
   });
@@ -520,8 +531,11 @@ test('M264 readStyleKernelContentTable: synthetic pointer/length/count/bounds an
 // ---------------------------------------------------------------------------
 
 test('M264 real content-info wasm: bridge.resolve exposes decoded contentRows matching the JS element contentInfo oracle', async () => {
-  const contentBytes = new Uint8Array(readFileSync(CONTENT_WASM_PATH));
-  const bridge = createStyleKernelBridge({ wasmBytes: contentBytes });
+  const coreExports = await loadCoreExports();
+  const bridge = createStyleKernelBridge({
+    exports: styleSurfaceOf(coreExports),
+    memory: coreExports.memory,
+  });
   assert.equal(bridge.contentInfoAvailable, true);
 
   const rules = [
@@ -579,8 +593,12 @@ test('M264 real content-info wasm: bridge.resolve exposes decoded contentRows ma
   assert.equal(result.contentRows[7].kind, 'string');
   assert.equal(result.contentRows[7].text, '\u2022\u2022');
 
-  // Default standalone dist exposes no content-info exports -> undefined, not error.
-  const defaultBridge = createStyleKernelBridge({ wasmBytes: new Uint8Array(readFileSync(DEFAULT_WASM_PATH)) });
+  // A kernel surface without the content-info exports returns undefined, not an error.
+  const noContentExports = await loadNoContentExports();
+  const defaultBridge = createStyleKernelBridge({
+    exports: noContentExports,
+    memory: noContentExports.memory,
+  });
   assert.equal(defaultBridge.contentInfoAvailable, false);
   const defaultOut = defaultBridge.resolve(rulesBytes, treeBytes);
   assert.equal(defaultOut.contentRows, undefined);
