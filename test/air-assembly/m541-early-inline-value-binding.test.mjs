@@ -13,9 +13,10 @@
 //    proves the early bind already ran before the failure.
 // 3. Nested assemblies with different explicit inlineCore bindings restore in
 //    LIFO order from the early binding point through dispose().
-// 4. Unbound fallback stays intact: without a bound inline provider (explicit
-//    `inlineCore: null` opts the scope out) HTML style attributes fall back to
-//    the JS parser and the provider stays unset.
+// 4. Unbound CSSOM fails closed: explicit `inlineCore: null` with no module inline
+//    provider leaves CSSOM unbound, so HTML style attribute parsing throws
+//    InlineCoreAdapterError (wrapped as cause by assembly) and assembly rolls back
+//    the installed provider; default assembly binds inline kernel early.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -29,10 +30,10 @@ import {
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
 import { createFakePlatform, createMockGL2 } from './helpers.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
-import { createStyleDeclaration } from '../../src/air-vnode/style.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import {
+  InlineCoreAdapterError,
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
@@ -101,7 +102,7 @@ function loadUnifiedCore() {
 }
 
 function loadInlineExports() {
-  return instantiateWasm('crates/audit-style-kernel/dist-inline-parse/audit_style_kernel.wasm');
+  return instantiateWasm('crates/audit-core/dist-v5/audit_core.wasm');
 }
 
 function loadValueExports() {
@@ -318,30 +319,67 @@ test('M541 nested assemblies with distinct early inlineCore bindings restore in 
 });
 
 // ---------------------------------------------------------------------------
-// 4. Unbound fallback stays intact
+// 4. Fail-closed unbound CSSOM and default kernel-bound HTML parse
 // ---------------------------------------------------------------------------
 
-test('M541 explicit inlineCore: null keeps the HTML style attribute on the JS fallback and leaves the provider unset', async () => {
+test('M541 explicit inlineCore: null with no module provider fails closed on HTML style parse and rolls back', () => {
   const core = loadUnifiedCore();
   setInlineCoreAdapterProvider(null);
 
-  const handle = createAir1RuntimeAssembly(makeHtmlAssemblyOptions(core, HTML_WITH_STYLE, {
-    inlineCore: null,
-  }));
-  try {
-    assert.equal(getInlineCoreAdapterProvider(), null, 'explicit inlineCore null keeps the provider unset during parse');
-    const ready = await handle.ready;
-    assert.equal(ready.ok, true);
+  assert.throws(
+    () => createAir1RuntimeAssembly(makeHtmlAssemblyOptions(core, HTML_WITH_STYLE, {
+      inlineCore: null,
+    })),
+    (err) => err
+      && err.name === 'AirAssemblyError'
+      && err.cause instanceof InlineCoreAdapterError,
+    'unbound HTML style attribute parse fails closed with InlineCoreAdapterError cause (no JS fallback)',
+  );
+  assert.equal(getInlineCoreAdapterProvider(), null, 'failed construction leaves the inline provider unset');
 
-    const oracle = createStyleDeclaration();
-    oracle.cssText = HTML_STYLE_VALUE;
-    const box = handle.doc.getElementById('box');
-    assert.deepEqual(box.style._entriesArray(), oracle._entriesArray(), 'JS fallback parse matches the unbound oracle');
-    assert.equal(box.style.getPropertyValue('margin-top'), '4px');
-    assert.equal(box.style.getPropertyValue('margin-left'), '8px');
-    assert.equal(box.style.getPropertyValue('color'), 'rgb(255, 0, 0)');
+  let handle = null;
+  try {
+    handle = createAir1RuntimeAssembly(makeHtmlAssemblyOptions(core, '<div id="plain"></div>', {
+      inlineCore: null,
+    }));
+    assert.equal(getInlineCoreAdapterProvider(), null, 'inlineCore: null keeps module inline provider unset');
+    assert.throws(
+      () => handle.doc.createElement('div').style.setProperty('color', 'red'),
+      InlineCoreAdapterError,
+      'style.setProperty is also fail-closed when inlineCore: null disables the provider',
+    );
+    assert.throws(
+      () => { handle.doc.createElement('div').style.cssText = 'color: red'; },
+      InlineCoreAdapterError,
+      'style.cssText setter is also fail-closed when inlineCore: null disables the provider',
+    );
   } finally {
     closeHandle(handle);
   }
-  assert.equal(getInlineCoreAdapterProvider(), null);
+  assert.equal(getInlineCoreAdapterProvider(), null, 'inline provider stays unset');
+});
+
+test('M541 default assembly without inlineCore opt-out binds inline kernel early and parses HTML style via Rust', async () => {
+  const core = loadUnifiedCore();
+  setInlineCoreAdapterProvider(null);
+
+  const handle = createAir1RuntimeAssembly(makeHtmlAssemblyOptions(core, HTML_WITH_STYLE));
+  try {
+    assert.notEqual(getInlineCoreAdapterProvider(), null, 'default assembly auto-binds inline provider from unified core');
+    const ready = await handle.ready;
+    assert.equal(ready.ok, true);
+
+    const oracleExports = loadInlineExports();
+    const oracle = createInlineCoreAdapter({ exports: oracleExports, memory: oracleExports.memory });
+    const box = handle.doc.getElementById('box');
+    assert.ok(box && box.style, 'parsed HTML exposes the element style declaration');
+    assert.deepEqual(box.style._entriesArray(), oracle.parseCssText(HTML_STYLE_VALUE), 'HTML style entries match the inline kernel');
+    assert.equal(box.style.getPropertyValue('margin-top'), '4px');
+    assert.equal(box.style.getPropertyValue('margin-left'), '8px');
+    assert.equal(box.style.getPropertyValue('color'), 'rgb(255, 0, 0)');
+    assert.equal(box.style.cssText, oracle.serializeEntries(oracle.parseCssText(HTML_STYLE_VALUE)));
+  } finally {
+    closeHandle(handle);
+  }
+  assert.equal(getInlineCoreAdapterProvider(), null, 'inline provider restored to prior null on dispose');
 });

@@ -2,7 +2,7 @@
 //
 // 1. Explicit options.inlineCore installs the provider for the assembly scope;
 //    cssText/setProperty writes route through the Rust inline kernel and match
-//    the unbound JS oracle.
+//    direct inline adapter results (unbound CSSOM fails closed with InlineCoreAdapterError).
 // 2. Explicit options.valueCore installs the provider; the resolved adapter
 //    parses lengths/colours matching the values.mjs oracle and is restored on
 //    dispose().
@@ -28,6 +28,7 @@ import { createStyleDeclaration } from '../../src/air-vnode/style.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import {
+  InlineCoreAdapterError,
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,
   resolveInlineCoreAdapter,
@@ -98,7 +99,7 @@ function loadUnifiedCore() {
 }
 
 function loadInlineExports() {
-  return instantiateWasm('crates/audit-style-kernel/dist-inline-parse/audit_style_kernel.wasm');
+  return instantiateWasm('crates/audit-core/dist-v5/audit_core.wasm');
 }
 
 function loadValueExports() {
@@ -110,7 +111,7 @@ function makeAssemblyOptions(core, extra = {}) {
     gl: createMockGL2({}),
     viewport: { width: 300, height: 200, dpr: 1 },
   });
-  const doc = buildDocumentFromHtml('<div id="box" style="width:100px;height:60px"></div>');
+  const doc = buildDocumentFromHtml('<div id="box"></div>');
   return {
     platform,
     doc,
@@ -131,6 +132,7 @@ function wrapInlineExportsSpy(realExports, counts) {
     spied[key] = (...args) => {
       if (key === 'air_style_inline_parse_css_text') counts.parseCssText += 1;
       if (key === 'air_style_inline_set_property') counts.setProperty += 1;
+      if (key === 'air_style_inline_serialize_entries') counts.serialize = (counts.serialize || 0) + 1;
       return fn(...args);
     };
   }
@@ -149,18 +151,30 @@ function approxEqual(actual, expected, eps = 1e-6) {
 test('M520 explicit inlineCore routes document-element style writes through the Rust inline kernel', async () => {
   const core = loadUnifiedCore();
   const inlineExports = loadInlineExports();
-  const counts = { parseCssText: 0, setProperty: 0 };
+  const counts = { parseCssText: 0, setProperty: 0, serialize: 0 };
   const spiedExports = wrapInlineExportsSpy(inlineExports, counts);
   const inlineBinding = { exports: spiedExports, memory: inlineExports.memory };
 
-  // Unbound oracle declaration, created with no provider installed.
+  // Unbound CSSOM is fail-closed (kernel-only, no JS oracle fallback).
   setInlineCoreAdapterProvider(null);
-  const oracle = createStyleDeclaration();
-  oracle.cssText = INLINE_CSS_TEXT;
-  oracle.setProperty(INLINE_SET_PROPERTY[0], INLINE_SET_PROPERTY[1]);
-  const oracleEntries = oracle._entriesArray();
-  const oracleCssText = oracle.cssText;
-  assert.ok(oracleEntries.length > 0, 'oracle produced style entries');
+  assert.throws(() => {
+    const unbound = createStyleDeclaration();
+    unbound.cssText = INLINE_CSS_TEXT;
+  }, InlineCoreAdapterError, 'unbound cssText assignment throws InlineCoreAdapterError');
+  assert.throws(() => {
+    const unbound = createStyleDeclaration();
+    unbound.setProperty(INLINE_SET_PROPERTY[0], INLINE_SET_PROPERTY[1]);
+  }, InlineCoreAdapterError, 'unbound setProperty throws InlineCoreAdapterError');
+
+  // Expected results computed directly from the Rust inline kernel adapter.
+  const oracleExports = loadInlineExports();
+  const kernelOracle = createInlineCoreAdapter({ exports: oracleExports, memory: oracleExports.memory });
+  const parsedEntries = kernelOracle.parseCssText(INLINE_CSS_TEXT);
+  const extraExpansion = kernelOracle.expandNewProperty(INLINE_SET_PROPERTY[0], INLINE_SET_PROPERTY[1], '');
+  assert.equal(extraExpansion.invalid, false);
+  const oracleEntries = [...parsedEntries, ...extraExpansion.entries];
+  const oracleCssText = kernelOracle.serializeEntries(oracleEntries);
+  assert.ok(oracleEntries.length > 0, 'kernel oracle produced style entries');
 
   const handle = createAir1RuntimeAssembly(makeAssemblyOptions(core, { inlineCore: inlineBinding }));
   try {
@@ -174,8 +188,8 @@ test('M520 explicit inlineCore routes document-element style writes through the 
     el.style.cssText = INLINE_CSS_TEXT;
     el.style.setProperty(INLINE_SET_PROPERTY[0], INLINE_SET_PROPERTY[1]);
 
-    assert.deepEqual(el.style._entriesArray(), oracleEntries, 'bound entries match the unbound oracle');
-    assert.equal(el.style.cssText, oracleCssText, 'bound cssText matches the unbound oracle');
+    assert.deepEqual(el.style._entriesArray(), oracleEntries, 'bound entries match the direct kernel adapter');
+    assert.equal(el.style.cssText, oracleCssText, 'bound cssText matches the direct kernel adapter');
     assert.ok(
       counts.parseCssText > before.parseCssText,
       'air_style_inline_parse_css_text was invoked by the style writes',
@@ -183,6 +197,10 @@ test('M520 explicit inlineCore routes document-element style writes through the 
     assert.ok(
       counts.setProperty > before.setProperty,
       'air_style_inline_set_property was invoked by setProperty',
+    );
+    assert.ok(
+      counts.serialize > before.serialize,
+      'air_style_inline_serialize_entries was invoked by the cssText getter',
     );
   } finally {
     closeHandle(handle);
