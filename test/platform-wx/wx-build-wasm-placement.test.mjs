@@ -24,7 +24,12 @@ import {
 } from '../../tools/wx-build/build-wx.mjs';
 import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from '../../src/platform/wx/wx-entry.mjs';
 import * as wxEntryModule from '../../src/platform/wx/wx-entry.mjs';
-import { AUDIT_CORE_V5_EXPORTS, cleanPackageWasmPath } from '../../src/platform/wx/wx-wasm-loader.mjs';
+import {
+  AUDIT_CORE_V5_EXPORTS,
+  WX_WASM_CORE_CAPABILITY_MASK,
+  WX_WASM_CORE_PROFILE,
+  cleanPackageWasmPath,
+} from '../../src/platform/wx/wx-wasm-loader.mjs';
 import {
   AUDIT_CORE_WASM_PACKAGE_PATHS,
   evaluateWxPackageSizes,
@@ -104,12 +109,14 @@ test('M186/M341 default staging: default real build stages ONLY the unified audi
     assert.equal(gate.auditWasmPlacement.checks.every((c) => c.pass === true), true, JSON.stringify(gate.auditWasmPlacement.checks));
     assert.ok(buildInfo.auditCore, 'buildInfo.auditCore must record the validated core pair');
     assert.equal(buildInfo.auditCore.validated, true);
-    assert.equal(buildInfo.auditCore.profile, 'audit-core-v5');
+    assert.equal(buildInfo.auditCore.profile, WX_WASM_CORE_PROFILE);
+    assert.equal(WX_WASM_CORE_PROFILE, 'audit-core');
     assert.equal(buildInfo.auditCore.exports, CORE_DIST_EXPORT_COUNT);
     assert.equal(buildInfo.auditCore.expectedExports, AUDIT_CORE_V5_EXPORTS.length);
     assert.equal(buildInfo.auditCore.imports, 0);
     assert.equal(buildInfo.auditCore.abiVersion, 5);
-    assert.equal(buildInfo.auditCore.capabilities, 0x3fffffe);
+    assert.equal(buildInfo.auditCore.capabilities, WX_WASM_CORE_CAPABILITY_MASK);
+    assert.equal(WX_WASM_CORE_CAPABILITY_MASK, 0x7ffffffe);
     assert.equal(buildInfo.auditCore.br.matchesPlain, true);
 
     const coreSrc = fs.readFileSync(CORE_DIST);
@@ -655,12 +662,14 @@ test('M186 validateAuditCoreArtifact: real committed pair passes; fake wasm / ba
   const core = fs.readFileSync(CORE_DIST);
   const br = fs.readFileSync(CORE_BR_DIST);
   const ok = validateAuditCoreArtifact(core, br);
-  assert.equal(ok.profile, 'audit-core-v5');
+  assert.equal(ok.profile, WX_WASM_CORE_PROFILE);
+  assert.equal(WX_WASM_CORE_PROFILE, 'audit-core');
   assert.equal(ok.exportCount, CORE_DIST_EXPORT_COUNT);
   assert.equal(ok.expectedExportCount, AUDIT_CORE_V5_EXPORTS.length);
   assert.equal(ok.importCount, 0);
   assert.equal(ok.abiVersion, 5);
-  assert.equal(ok.capabilities, 0x3fffffe);
+  assert.equal(ok.capabilities, WX_WASM_CORE_CAPABILITY_MASK);
+  assert.equal(WX_WASM_CORE_CAPABILITY_MASK, 0x7ffffffe);
   assert.equal(ok.decompressedBytes, core.byteLength);
 
   const isCode = (code) => (e) => e instanceof WxBuildError && e.code === code;

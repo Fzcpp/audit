@@ -1,10 +1,11 @@
-// M467: ES2018 wx source hygiene sweep over the 15 runtime modules that
+// M467: ES2018 wx source hygiene sweep over the runtime modules that
 // previously carried ES2019+ builtin references (globalThis, trimEnd,
 // trimStart, matchAll, flatMap, Promise.allSettled, Object.fromEntries).
-// Verifies the wx source scan (tools/wx-ir-audit/check-wx-sources.mjs) reports
-// zero no-es2019-builtins violations on each swept file and that the
-// replacements stay LF-only code. Evidence layer: static-source-scan only
-// (no wx runtime / L3 / L4 claims).
+// The retired render-plan.mjs monolith (M482 S5-D2) is covered through its
+// surviving render-plan-* partition modules. Verifies the wx source scan
+// (tools/wx-ir-audit/check-wx-sources.mjs) reports zero no-es2019-builtins
+// violations on each swept file and that the replacements stay LF-only code.
+// Evidence layer: static-source-scan only (no wx runtime / L3 / L4 claims).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -30,7 +31,12 @@ const SWEPT_FILES = [
   'src/air-input/hit-core-adapter.mjs',
   'src/air-runtime/render-anomaly-probe.mjs',
   'src/air-runtime/render-plan-core.mjs',
-  'src/air-runtime/render-plan.mjs',
+  'src/air-runtime/render-plan-anim-records.mjs',
+  'src/air-runtime/render-plan-base.mjs',
+  'src/air-runtime/render-plan-pack.mjs',
+  'src/air-runtime/render-plan-pseudo.mjs',
+  'src/air-runtime/render-plan-style.mjs',
+  'src/air-runtime/render-plan-view.mjs',
   'src/air-runtime/runtime.mjs',
   'src/air-style/style-record-v2-emit.mjs',
   'src/air-style/table-style.mjs',

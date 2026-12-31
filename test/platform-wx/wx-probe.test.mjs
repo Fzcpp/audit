@@ -23,11 +23,12 @@ import {
   validateWorkersOption,
 } from '../../tools/wx-build/build-wx.mjs';
 import { buildMinimalAir1BytesForTest } from './helpers.mjs';
+import { CORE_WASM_RELATIVE_PATH } from '../../src/air-kernel-core/core-loader.mjs';
 
 const AIR1_LOG_RE = /^\[audit-wx-build\] air1 sections=\d+ bytes=\d+ pool=ok poolCount=\d+ name=\S+$/m;
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm');
-const CORE_BR_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm.br');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, ...CORE_WASM_RELATIVE_PATH.split('/'));
+const CORE_BR_WASM_PATH = `${CORE_WASM_PATH}.br`;
 
 function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
