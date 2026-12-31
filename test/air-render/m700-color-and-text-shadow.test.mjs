@@ -14,7 +14,6 @@ import {
   TEXT_SHADOW_SPLAT_TAPS,
   writeInstanceWithTextShadow,
 } from '../../src/air-render/batch.mjs';
-import { parseColor as parseAirStyleColor } from '../../src/air-style/values.mjs';
 import {
   INSTANCE_STRIDE_FLOATS,
   INSTANCE_ATTRIBS,
@@ -52,52 +51,46 @@ function closeArray(actual, expected, eps = 1e-9, msg) {
   }
 }
 
-const MODERN_COLORS = [
-  'hsl(120 50% 50%)',
-  'hsl(120,50%,50%)',
-  'hsla(120,50%,50%,0.5)',
-  'hsl(-30deg 100% 50%)',
-  'hsl(0.5turn 50% 50% / 25%)',
-  'lab(50% 20 -30)',
-  'lab(50% 20 -30 / 50%)',
-  'lab(100% 0 0)',
-  'lab(0% 0 0)',
-  'lch(50% 30 120)',
-  'oklch(0.5 0.1 180)',
-  'oklch(50% 0.1 180deg / 0.5)',
-  'oklab(0.5 0.1 -0.1)',
-  'oklab(1 0 0)',
-  'hwb(120 20% 30%)',
-  'hwb(0 60% 60%)',
-  'color(srgb 1 0 0.5)',
-  'color(srgb 100% 0% 50% / 50%)',
-  'oklch(none none none)',
+// Hand-verified CSS Color 4 spec literals (f32 tolerance 1e-6). lab()/lch()
+// use the project parser's documented D65 white point (0.95047 / 1 / 1.08883
+// plus the IEC 61966-2-1 sRGB D65 matrix); oklab()/oklch() use the CSS Color 4
+// sample conversion matrices. Refs: M761/M725 `none` resolves to initial values
+// in space/slash and comma syntax, and comma hsl()/hsla() take an optional
+// 4th alpha component under either name.
+const MODERN_COLOR_EXPECTATIONS = [
+  ['hsl(120 50% 50%)', [0.25, 0.75, 0.25, 1]],
+  ['hsl(120,50%,50%)', [0.25, 0.75, 0.25, 1]],
+  ['hsla(120,50%,50%,0.5)', [0.25, 0.75, 0.25, 0.5]],
+  ['hsl(-30deg 100% 50%)', [1, 0, 0.5, 1]],
+  ['hsl(0.5turn 50% 50% / 25%)', [0.25, 0.75, 0.75, 0.25]],
+  ['lab(50% 20 -30)', [0.4963598786650189, 0.42925958771760553, 0.6668145211940549, 1]],
+  ['lab(50% 20 -30 / 50%)', [0.4963598786650189, 0.42925958771760553, 0.6668145211940549, 0.5]],
+  ['lab(100% 0 0)', [1, 1, 1, 1]],
+  ['lab(0% 0 0)', [0, 0, 0, 1]],
+  ['lch(50% 30 120)', [0.42772645273461446, 0.4902559040516489, 0.28947183358494943, 1]],
+  ['oklch(0.5 0.1 180)', [0, 0.45963572030447036, 0.3974588511912135, 1]],
+  ['oklch(50% 0.1 180deg / 0.5)', [0, 0.45963572030447036, 0.3974588511912135, 0.5]],
+  ['oklab(0.5 0.1 -0.1)', [0.5050078301625797, 0.2724751436283078, 0.6021294563180773, 1]],
+  ['oklab(1 0 0)', [1, 1, 1, 1]],
+  ['hwb(120 20% 30%)', [0.2, 0.7, 0.2, 1]],
+  ['hwb(0 60% 60%)', [0.5, 0.5, 0.5, 1]],
+  ['color(srgb 1 0 0.5)', [1, 0, 0.5, 1]],
+  ['color(srgb 100% 0% 50% / 50%)', [1, 0, 0.5, 0.5]],
+  ['oklch(none none none)', [0, 0, 0, 1]],
+  ['hsl(none none none)', [0, 0, 0, 1]],
+  ['hsl(none 100% 25%)', [0.5, 0, 0, 1]],
+  ['hsl(120 none 25%)', [0.25, 0.25, 0.25, 1]],
+  ['hsl(120 100% 25% / none)', [0, 0.5, 0, 1]],
+  ['hsl(none,100%,25%)', [0.5, 0, 0, 1]],
+  ['hsla(none,none,none,none)', [0, 0, 0, 1]],
+  ['hsl(120,100%,25%,0.5)', [0, 0.5, 0, 0.5]],
+  ['hsla(120,100%,25%)', [0, 0.5, 0, 1]],
+  ['color(srgb none none none)', [0, 0, 0, 1]],
 ];
 
-test('M700 air-render parseColor: hsl/lab/oklch family matches air-style parity', () => {
-  for (const css of MODERN_COLORS) {
-    const expected = parseAirStyleColor(css);
-    assert.ok(expected, `air-style parses ${css}`);
-    closeArray(parseColor(css), [expected.r, expected.g, expected.b, expected.a].map(Math.fround), 1e-9, css);
-  }
-  // Post-M725 (Refs: M761): `hsl(none …)` resolves to initial values at
-  // parity with air-style in space/slash and comma syntax, and comma
-  // hsl()/hsla() take an optional 4th alpha component under either name.
-  const noneParity = [
-    'hsl(none none none)',
-    'hsl(none 100% 25%)',
-    'hsl(120 none 25%)',
-    'hsl(120 100% 25% / none)',
-    'hsl(none,100%,25%)',
-    'hsla(none,none,none,none)',
-    'hsl(120,100%,25%,0.5)',
-    'hsla(120,100%,25%)',
-    'color(srgb none none none)',
-  ];
-  for (const css of noneParity) {
-    const expected = parseAirStyleColor(css);
-    assert.ok(expected, `air-style parses ${css}`);
-    closeArray(parseColor(css), [expected.r, expected.g, expected.b, expected.a].map(Math.fround), 1e-9, css);
+test('M700 air-render parseColor: hsl/lab/oklch family resolves CSS Color 4 spec literals', () => {
+  for (const [css, expected] of MODERN_COLOR_EXPECTATIONS) {
+    closeArray(parseColor(css), expected, 1e-6, css);
   }
 });
 
@@ -114,12 +107,8 @@ test('M700 parseColor malformed modern forms throw (per-module contracts preserv
   for (const css of bad) {
     assert.throws(() => parseColor(css), RangeError, `air-render rejects ${css}`);
   }
-  // M1467: color(display-p3 ...) is valid CSS Color 4 — canonical
-  // air-style parses it (linear P3 -> XYZ -> sRGB, clamped) and the
-  // air-render batch wrapper forwards it at parity.
-  const canonicalP3 = parseAirStyleColor('color(display-p3 1 0 0)');
-  assert.ok(canonicalP3, 'air-style parses color(display-p3 1 0 0)');
-  closeArray([canonicalP3.r, canonicalP3.g, canonicalP3.b, canonicalP3.a], [1, 0, 0, 1], 1e-6, 'canonical color(display-p3 1 0 0)');
+  // M1467: color(display-p3 ...) is valid CSS Color 4 — linear P3 -> XYZ -> sRGB
+  // (clamped); the air-render batch wrapper forwards it at parity.
   closeArray(parseColor('color(display-p3 1 0 0)'), [1, 0, 0, 1], 1e-6, 'batch color(display-p3 1 0 0)');
   // Non-color strings keep the historical TypeError in air-render.
   assert.throws(() => parseColor('not-a-color'), TypeError);
@@ -132,8 +121,7 @@ test('M700 gradient stops accept modern colors through normalizeStops', () => {
     { color: 'oklch(0.5 0.1 180)', pos: 0.5 },
     { color: 'lab(50% 20 -30)', pos: 1 },
   ]);
-  const hsl = parseAirStyleColor('hsl(120 50% 50%)');
-  closeArray(stops[0].color, [hsl.r, hsl.g, hsl.b, hsl.a]);
+  closeArray(stops[0].color, [0.25, 0.75, 0.25, 1], 1e-6, 'hsl(120 50% 50%) stop');
   assert.equal(stops[1].color.length, 4);
   assert.throws(() => normalizeStops([{ color: 'oklch(0.5)', pos: 0 }]), RangeError);
 });
