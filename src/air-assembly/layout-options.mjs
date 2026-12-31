@@ -240,6 +240,7 @@ import {
   ValueCoreAdapterError,
   resolveValueCoreAdapter,
 } from '../air-style/value-core-adapter.mjs';
+import { StyleKernelResolverError } from '../air-style/kernel-common.mjs';
 import {
   parseBorderCollapse,
   parseBorderSpacing,
@@ -272,6 +273,40 @@ import {
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// CSB P0-2: typed style-kernel failures (disposed session, kernel row errors,
+// side-table decode / protocol / resolve failures, typed adapter faults) must
+// propagate out of the layout hooks instead of collapsing into "no
+// declaration" defaults. Plain host-object errors keep the legacy fail-soft
+// hook contract. Detection is class-identity for `StyleKernelResolverError` /
+// `ValueCoreAdapterError` plus the kernel/adapter typed code namespaces so
+// wrapped or proxied kernel facades stay fail closed too.
+const KERNEL_FAILURE_CODE_PREFIXES = Object.freeze([
+  'STYLE_KERNEL_',
+  'STYLE_CORE_ADAPTER_',
+  'VALUE_CORE_ADAPTER_',
+]);
+
+function isKernelFailureError(error) {
+  if (error instanceof StyleKernelResolverError) return true;
+  if (error instanceof ValueCoreAdapterError) return true;
+  if (!error || typeof error !== 'object') return false;
+  let code;
+  try {
+    code = error.code;
+  } catch (_codeReadError) {
+    return false;
+  }
+  if (typeof code !== 'string') return false;
+  for (let i = 0; i < KERNEL_FAILURE_CODE_PREFIXES.length; i += 1) {
+    if (code.startsWith(KERNEL_FAILURE_CODE_PREFIXES[i])) return true;
+  }
+  return false;
+}
+
+function rethrowKernelFailure(error) {
+  if (isKernelFailureError(error)) throw error;
 }
 
 // M62: keyword membership tables that used to be allocated (and rebuilt)
@@ -447,6 +482,7 @@ function calcContextFor(context) {
       return value;
     }
   } catch (_calcContextError) {
+    rethrowKernelFailure(_calcContextError);
     // Best-effort evaluation context; failing to resolve degrades calc tracks to auto.
   }
   return null;
@@ -641,6 +677,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     try {
       return resolver._lookupSideEntry(node, pseudoElement);
     } catch (_lookupError) {
+      rethrowKernelFailure(_lookupError);
       return null;
     }
   }
@@ -654,6 +691,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       if (entry.dirty === true) return true;
       return typeof entry.contextKey === 'string';
     } catch (_entryProbeError) {
+      rethrowKernelFailure(_entryProbeError);
       return false;
     }
   }
@@ -670,6 +708,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     try {
       resolver.resolveNode(node, { viewport: vp });
     } catch (_resolveError) {
+      rethrowKernelFailure(_resolveError);
       // Unresolvable node: fall back to the raw lookup result.
     }
   }
@@ -720,6 +759,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       try {
         resolver.resolveNode(node, { viewport });
       } catch (_resolveError) {
+        rethrowKernelFailure(_resolveError);
         // Unresolvable node: no side record.
       }
       entry = sideEntryOf(node);
@@ -741,6 +781,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     try {
       structured = resolver.getGridStyle(node);
     } catch (_gridError) {
+      rethrowKernelFailure(_gridError);
       structured = null;
     }
     if ((structured === null || structured === undefined) && !revalidated) {
@@ -751,11 +792,13 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         try {
           resolver.resolveNode(node, { viewport: vp });
         } catch (_resolveError) {
+          rethrowKernelFailure(_resolveError);
           // Unresolvable node: no grid side record.
         }
         try {
           structured = resolver.getGridStyle(node);
         } catch (_gridErrorAfterResolve) {
+          rethrowKernelFailure(_gridErrorAfterResolve);
           structured = null;
         }
       }
@@ -776,6 +819,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
           if (resolved !== undefined) fontSize = resolved;
         }
       } catch (_fontSizeError) {
+        rethrowKernelFailure(_fontSizeError);
         // Default font size.
       }
     }
@@ -789,6 +833,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         const resolvedRoot = Number(resolver.getRootFontSize(node, { viewport: resolveViewport(viewport) }));
         if (Number.isFinite(resolvedRoot) && resolvedRoot > 0) rootFontSize = resolvedRoot;
       } catch (_rootFontError) {
+        rethrowKernelFailure(_rootFontError);
         // Default root font size.
       }
     }
@@ -808,6 +853,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
           try {
             resolver.resolvePseudo(origin, pseudoName, { viewport: vp });
           } catch (_pseudoResolveError) {
+            rethrowKernelFailure(_pseudoResolveError);
             // Unresolvable pseudo rule: no auto margins.
           }
           value = resolver.getMarginAuto(origin, pseudoName);
@@ -816,6 +862,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       }
       return vp ? resolver.getMarginAuto(node, { viewport: vp }) : resolver.getMarginAuto(node);
     } catch (_marginAutoError) {
+      rethrowKernelFailure(_marginAutoError);
       return undefined;
     }
   }
@@ -828,6 +875,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       const record = resolver.resolvePseudo(node, normalizePseudoName(pseudo), vp ? { viewport: vp } : undefined);
       return record && typeof record === 'object' ? record : null;
     } catch (_pseudoStyleError) {
+      rethrowKernelFailure(_pseudoStyleError);
       return null;
     }
   }
@@ -848,6 +896,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     try {
       info = resolver.getPseudoContent(target, pseudoName, vp ? { viewport: vp } : undefined);
     } catch (_pseudoContentError) {
+      rethrowKernelFailure(_pseudoContentError);
       info = null;
     }
     return adaptPseudoContentForLayout(info);
@@ -871,6 +920,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         inner = raw.textOverflow !== undefined ? raw.textOverflow
           : (raw['text-overflow'] !== undefined ? raw['text-overflow'] : (raw.value !== undefined ? raw.value : raw.text));
       } catch (_rawReadError) {
+        rethrowKernelFailure(_rawReadError);
         return undefined;
       }
       return normalizeTextOverflow(inner);
@@ -1001,6 +1051,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       }
       return found ? out : undefined;
     } catch (_mathLengthError) {
+      rethrowKernelFailure(_mathLengthError);
       return undefined;
     }
   }
@@ -1015,6 +1066,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         try {
           value = vp ? resolver.getTextOverflow(node, { viewport: vp }) : resolver.getTextOverflow(node);
         } catch (_accessorError) {
+          rethrowKernelFailure(_accessorError);
           value = undefined;
         }
         const normalized = normalizeTextOverflow(value);
@@ -1029,6 +1081,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         try {
           effective = entry.effective;
         } catch (_effectiveReadError) {
+          rethrowKernelFailure(_effectiveReadError);
           return undefined;
         }
         if (!effective || typeof effective.get !== 'function') return undefined;
@@ -1036,11 +1089,13 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         try {
           raw = effective.get('text-overflow');
         } catch (_effectiveGetError) {
+          rethrowKernelFailure(_effectiveGetError);
           return undefined;
         }
         return normalizeTextOverflow(raw);
       }
     } catch (_textOverflowError) {
+      rethrowKernelFailure(_textOverflowError);
       return undefined;
     }
     return undefined;
@@ -1081,6 +1136,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       const value = record[camel] !== undefined ? record[camel] : record[kebab];
       return value === undefined ? undefined : value;
     } catch (_tableFieldError) {
+      rethrowKernelFailure(_tableFieldError);
       return undefined;
     }
   }
@@ -1111,6 +1167,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         try {
           value = vp ? resolver.getTableStyle(node, { viewport: vp }) : resolver.getTableStyle(node);
         } catch (_accessorError) {
+          rethrowKernelFailure(_accessorError);
           value = undefined;
         }
         const normalized = normalizeTableStyleRecord(value);
@@ -1125,11 +1182,13 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         try {
           record = entry.tableStyle;
         } catch (_recordReadError) {
+          rethrowKernelFailure(_recordReadError);
           return undefined;
         }
         return normalizeTableStyleRecord(record);
       }
     } catch (_tableStyleError) {
+      rethrowKernelFailure(_tableStyleError);
       return undefined;
     }
     return undefined;
@@ -1180,6 +1239,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         try {
           value = vp ? resolver.getTableSpan(node, { viewport: vp }) : resolver.getTableSpan(node);
         } catch (_accessorError) {
+          rethrowKernelFailure(_accessorError);
           value = undefined;
         }
         if (value !== null && value !== undefined && typeof value === 'object') {
@@ -1202,11 +1262,13 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       try {
         idlCol = node.colSpan;
       } catch (_idlReadError) {
+        rethrowKernelFailure(_idlReadError);
         idlCol = undefined;
       }
       try {
         idlRow = node.rowSpan;
       } catch (_idlReadError) {
+        rethrowKernelFailure(_idlReadError);
         idlRow = undefined;
       }
       const idlColSpan = idlCol === undefined || idlCol === null ? undefined : spanFromNumber(idlCol, 1000);
@@ -1228,6 +1290,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         };
       }
     } catch (_tableSpanError) {
+      rethrowKernelFailure(_tableSpanError);
       return undefined;
     }
     return undefined;
@@ -1256,11 +1319,13 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         try {
           effective = entry.effective;
         } catch (_effectiveReadError) {
+          rethrowKernelFailure(_effectiveReadError);
           return undefined;
         }
         return effective && typeof effective.get === 'function' ? effective : undefined;
       }
     } catch (_sideError) {
+      rethrowKernelFailure(_sideError);
       return undefined;
     }
     return undefined;
@@ -1271,6 +1336,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     try {
       return effective.get(prop);
     } catch (_effectiveGetError) {
+      rethrowKernelFailure(_effectiveGetError);
       return undefined;
     }
   }
@@ -1282,6 +1348,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     try {
       return { present: true, value: vp ? fn.call(resolver, node, { viewport: vp }) : fn.call(resolver, node) };
     } catch (_accessorError) {
+      rethrowKernelFailure(_accessorError);
       return { present: true, value: undefined };
     }
   }
@@ -1310,6 +1377,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     try {
       return extract(value);
     } catch (_unwrapError) {
+      rethrowKernelFailure(_unwrapError);
       return undefined;
     }
   }
@@ -1357,6 +1425,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       const effective = sideEffectiveFor(node, viewport, validation);
       return normalizeAspectRatioBypass(sideEffectiveGet(effective, 'aspect-ratio'));
     } catch (_aspectRatioError) {
+      rethrowKernelFailure(_aspectRatioError);
       return undefined;
     }
   }
@@ -1398,6 +1467,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       const effective = sideEffectiveFor(node, viewport, validation);
       return normalizeVerticalAlignBypass(sideEffectiveGet(effective, 'vertical-align'));
     } catch (_verticalAlignError) {
+      rethrowKernelFailure(_verticalAlignError);
       return undefined;
     }
   }
@@ -1463,6 +1533,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       const value = source[camel] !== undefined ? source[camel] : source[kebab];
       return value === undefined ? undefined : value;
     } catch (_fieldReadError) {
+      rethrowKernelFailure(_fieldReadError);
       return undefined;
     }
   }
@@ -1500,6 +1571,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       if (order !== undefined) out.order = order;
       return Object.keys(out).length > 0 ? out : undefined;
     } catch (_flexStyleError) {
+      rethrowKernelFailure(_flexStyleError);
       return undefined;
     }
   }
@@ -1515,6 +1587,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       }
       return flexBypassFields(node, viewport, validation).alignSelf;
     } catch (_alignSelfError) {
+      rethrowKernelFailure(_alignSelfError);
       return undefined;
     }
   }
@@ -1530,6 +1603,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       }
       return flexBypassFields(node, viewport, validation).alignContent;
     } catch (_alignContentError) {
+      rethrowKernelFailure(_alignContentError);
       return undefined;
     }
   }
@@ -1545,6 +1619,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       }
       return flexBypassFields(node, viewport, validation).order;
     } catch (_flexOrderError) {
+      rethrowKernelFailure(_flexOrderError);
       return undefined;
     }
   }
@@ -1571,6 +1646,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     try {
       return record instanceof Uint32Array ? record : record.u32;
     } catch (_v2WordsError) {
+      rethrowKernelFailure(_v2WordsError);
       return null;
     }
   }
@@ -1589,6 +1665,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       const value = readV2F32Word(words, STYLE_V2_WORD.FONT_SIZE_VALUE);
       return Number.isFinite(value) && value >= 0 ? value : undefined;
     } catch (_v2FontSizeError) {
+      rethrowKernelFailure(_v2FontSizeError);
       return undefined;
     }
   }
@@ -1606,6 +1683,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       }
       return kind === STYLE_V2_KIND.lineHeight.px ? raw : undefined;
     } catch (_v2LineHeightError) {
+      rethrowKernelFailure(_v2LineHeightError);
       return undefined;
     }
   }
@@ -1621,6 +1699,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       const value = Number(resolver.getRootFontSize(node, { viewport: resolveViewport(viewport) }));
       return Number.isFinite(value) && value > 0 ? value : undefined;
     } catch (_rootFontSizeError) {
+      rethrowKernelFailure(_rootFontSizeError);
       return undefined;
     }
   }
@@ -1771,6 +1850,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       const value = read();
       return value === undefined ? undefined : value;
     } catch (_textFieldError) {
+      rethrowKernelFailure(_textFieldError);
       return undefined;
     }
   }
@@ -1810,6 +1890,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         const words = resolver.getStyleRecordV2(node, pseudoElement === undefined ? null : pseudoElement);
         if (words && typeof words.length === 'number' && words.length >= STYLE_RECORD_V2_STRIDE_WORDS) return words;
       } catch (_v2RecordError) {
+        rethrowKernelFailure(_v2RecordError);
         // fall through to the record argument
       }
     }
@@ -1825,6 +1906,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     try {
       row = entry.styleRecordV2;
     } catch (_entryRowError) {
+      rethrowKernelFailure(_entryRowError);
       row = null;
     }
     if (isStyleRecordV2Row(row)) return row;
@@ -1832,6 +1914,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     try {
       rec = entry.record;
     } catch (_entryRecError) {
+      rethrowKernelFailure(_entryRecError);
       rec = null;
     }
     return isStyleRecordV2Row(rec) ? rec : null;
@@ -2124,6 +2207,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     try {
       words = resolver.getStyleRecordV2(node, pseudoElement === undefined ? null : pseudoElement);
     } catch (_v2WordsError) {
+      rethrowKernelFailure(_v2WordsError);
       words = null;
     }
     if (!words || typeof words.length !== 'number' || words.length < STYLE_RECORD_V2_STRIDE_WORDS) return null;
@@ -2132,6 +2216,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     try {
       tables = resolver.getStyleRecordV2SideTables();
     } catch (_v2TablesError) {
+      rethrowKernelFailure(_v2TablesError);
       tables = null;
     }
     if (!tables || typeof tables !== 'object') return null;
@@ -2154,6 +2239,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         overflowWrap: overflowWrap.value,
       };
     } catch (_v2RowError) {
+      rethrowKernelFailure(_v2RowError);
       return null;
     }
   }
@@ -2183,6 +2269,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (kw !== undefined) return kw;
       } catch (ancestorError) {
         if (ancestorError instanceof ValueCoreAdapterError) throw ancestorError;
+        rethrowKernelFailure(ancestorError);
         return undefined;
       }
       current = safeTextField(() => current.parentNode);
@@ -2206,6 +2293,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
           try {
             record = resolver.resolvePseudo(targetNode, pseudoElement, vp ? { viewport: vp } : undefined);
           } catch (_pseudoResolveError) {
+            rethrowKernelFailure(_pseudoResolveError);
             record = null;
           }
         }
@@ -2213,6 +2301,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         try {
           record = resolver.resolveNode(targetNode, vp ? { viewport: vp } : undefined);
         } catch (_resolveError) {
+          rethrowKernelFailure(_resolveError);
           record = null;
         }
       }
@@ -2249,6 +2338,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
               resolver.resolveNode(parent, vp ? { viewport: vp } : undefined);
               pe = safeTextField(() => resolver._lookupSideEntry(parent)) || null;
             } catch (_parentResolveError) {
+              rethrowKernelFailure(_parentResolveError);
               pe = null;
             }
           }
@@ -2310,6 +2400,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
             resolver.resolveNode(ancestorNode, vp ? { viewport: vp } : undefined);
             ancestorEntry = safeTextField(() => resolver._lookupSideEntry(ancestorNode)) || null;
           } catch (_ancestorResolveError) {
+            rethrowKernelFailure(_ancestorResolveError);
             ancestorEntry = null;
           }
         }
@@ -2754,6 +2845,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       return Object.keys(out).length > 0 ? out : undefined;
     } catch (textStyleError) {
       if (textStyleError instanceof ValueCoreAdapterError) throw textStyleError;
+      rethrowKernelFailure(textStyleError);
       return undefined;
     }
   }
@@ -2778,6 +2870,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         const value = Number(resolver.getRootFontSize(node, { viewport: resolveViewport(viewport) }));
         return Number.isFinite(value) && value > 0 ? value : undefined;
       } catch (_rootFontError) {
+        rethrowKernelFailure(_rootFontError);
         return undefined;
       }
     },
@@ -2787,6 +2880,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (typeof resolver.getFlexBasis !== 'function') return undefined;
         return resolver.getFlexBasis(node, { viewport: resolveViewport(viewport) });
       } catch (_flexBasisError) {
+        rethrowKernelFailure(_flexBasisError);
         return undefined;
       }
     },
@@ -2802,6 +2896,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       try {
         return resolver.getStyleRecordV2(node, pseudoElement === undefined ? null : pseudoElement);
       } catch (_styleRecordV2Error) {
+        rethrowKernelFailure(_styleRecordV2Error);
         return null;
       }
     };
@@ -2811,6 +2906,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       try {
         return resolver.getStyleRecordV2SideTables();
       } catch (_styleRecordV2TablesError) {
+        rethrowKernelFailure(_styleRecordV2TablesError);
         return null;
       }
     };
@@ -3810,14 +3906,14 @@ export function collectLayoutExtrasRow(node, hooks, viewport, validation, option
   };
   if (!node || typeof node !== 'object' || !hooks || typeof hooks !== 'object') return row;
   if (typeof hooks.getMarginAuto === 'function') {
-    try { row.marginAuto = extrasMarginBits(hooks.getMarginAuto(node, viewport, validation)) >>> 0; } catch (_e) { /* unset */ }
+    try { row.marginAuto = extrasMarginBits(hooks.getMarginAuto(node, viewport, validation)) >>> 0; } catch (_e) { rethrowKernelFailure(_e); /* unset */ }
   }
   if (typeof hooks.getTableSpan === 'function') {
     try {
       const span = extrasTableSpan(hooks.getTableSpan(node, viewport));
       row.tableSpanCol = span.col;
       row.tableSpanRow = span.row;
-    } catch (_e) { /* unset */ }
+    } catch (_e) { rethrowKernelFailure(_e); /* unset */ }
   }
   if (typeof hooks.getTextStyle === 'function') {
     try {
@@ -3826,18 +3922,19 @@ export function collectLayoutExtrasRow(node, hooks, viewport, validation, option
       row.lineHeightBits = style.lineHeightBits;
     } catch (error) {
       if (error instanceof ValueCoreAdapterError) throw error;
+      rethrowKernelFailure(error);
     }
   }
   if (typeof hooks.getMathLengthDecomps === 'function') {
     try {
       row.math = extrasMathRows(hooks.getMathLengthDecomps(node, viewport, validation));
-    } catch (_e) { row.math = []; }
+    } catch (_e) { rethrowKernelFailure(_e); row.math = []; }
   }
   const collectPseudoContent = !options || options.pseudoContent !== false;
   if (collectPseudoContent && typeof hooks.getPseudoContent === 'function') {
     for (const pseudo of ['::before', '::after']) {
       let info;
-      try { info = hooks.getPseudoContent(node, pseudo, viewport, validation); } catch (_e) { info = undefined; }
+      try { info = hooks.getPseudoContent(node, pseudo, viewport, validation); } catch (_e) { rethrowKernelFailure(_e); info = undefined; }
       const text = extrasPseudoText(info);
       if (pseudo === '::before') row.pseudoBefore = text;
       else row.pseudoAfter = text;
