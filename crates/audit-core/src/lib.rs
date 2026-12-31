@@ -49,7 +49,7 @@
 //!   aggregates render `abi-v10`; M456 adds layout `sticky-v1` and style
 //!   `selector-query`; M518 aggregates render `abi-v13` and style
 //!   `values-parse` + `inline-parse`; M531 adds style `clip-geometry-box`).**
-//!   279 combined exports (276 functions: the 193 v4 functions + 4 S2f
+//!   280 combined exports (277 functions: the 193 v4 functions + 4 S2f
 //!   `air_render_*` context/bg-layer exports (render `abi-v6`) + 3 S2i Stage B
 //!   `air_render_*` instance-range exports (render `abi-v7`) + 2 GEOM-1
 //!   `air_render_*` clip-refbox exports (render `abi-v8`) + 3 COMP-1
@@ -63,7 +63,9 @@
 //!   `air_style_selector_query_*` selector-query exports + 11
 //!   `air_style_value_*` values-parse exports + 11 `air_style_inline_*`
 //!   inline-parse exports + 2 `air_style_clip_refbox_map_*` clip-geometry-box
-//!   exports = 57 style functions + 6 `air_svg_query_*` query exports = 15 SVG
+//!   map exports + the linked `#[no_mangle]` test probe
+//!   `air_style_clip_parse_box_kind` = 58 style functions + 6 `air_svg_query_*`
+//!   query exports = 15 SVG
 //!   functions + 3 `fs_atlas_plan*` atlas-plan exports = 18 font functions,
 //!   plus the three linker exports); capabilities `0x7ffffffe` (bits 1..30:
 //!   the v4 bits plus bit 15 `CAP_RENDER_S2F_CONTEXT` 0x8000, bit 16
@@ -76,7 +78,7 @@
 //!   0x2000000, bit 26 `CAP_RENDER_FILTER_STEP_MATRIX` 0x4000000, bit 27
 //!   `CAP_RENDER_BG_CONIC` 0x8000000, bit 28 `CAP_RENDER_GROUP_BOUNDS`
 //!   0x10000000, bit 29 `CAP_STYLE_VALUES_PARSE` 0x20000000 and bit 30
-//!   `CAP_STYLE_INLINE_PARSE` 0x40000000; the 2 clip refbox map exports fold
+//!   `CAP_STYLE_INLINE_PARSE` 0x40000000; the 3 clip-geometry-box exports fold
 //!   under `CAP_STYLE`). Exact single surface. Committed artifact:
 //!   `dist-v5/audit_core.wasm` (+ `.wasm.br` twin + manifest).
 //!
