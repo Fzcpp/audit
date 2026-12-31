@@ -1459,3 +1459,65 @@ pub extern "C" fn air_render_filter_step_matrix_ptr(handle: u32) -> *const f32 {
 pub extern "C" fn air_render_filter_step_matrix_stride_floats() -> u32 {
     crate::FILTER_STEP_MATRIX_STRIDE_FLOATS as u32
 }
+
+// ---- Render ABI v12 COMP-1b conic procedural-params table (M488) ----
+//
+// Compiled only under Cargo feature `abi-v12 = ["abi-v11"]` (default off):
+// the v1 (43/46), abi-v2 (52/55), abi-v3 (55/58), abi-v4 (68/71), abi-v5
+// (73/76), abi-v6 (77/80), abi-v7 (80/83), abi-v8 (82/85), abi-v9 (85/88),
+// abi-v10 (88/91) and abi-v11 (91/94) artifacts stay unchanged; abi-v12 adds
+// 3 exports (94 functions / 97 exports).
+
+/// Conic procedural-params header row count (each header row is
+/// `BG_CONIC_STRIDE_FLOATS` = 16 f32 words followed by its `stopCount`
+/// 8-float stop rows; feature `abi-v12`). One header row per painted conic
+/// `backgroundLayers` layer.
+#[cfg(feature = "abi-v12")]
+#[no_mangle]
+pub extern "C" fn air_render_bg_conic_count(handle: u32) -> u32 {
+    read_session(handle, |s| {
+        let mut count = 0u32;
+        let mut offset = 0usize;
+        while offset + crate::BG_CONIC_STRIDE_FLOATS <= s.bg_conic.len() {
+            let stop_count = s.bg_conic[offset + crate::BG_CONIC_OFF_STOP_COUNT];
+            let stop_count = if stop_count.is_finite() && stop_count >= 0.0 {
+                stop_count as usize
+            } else {
+                0
+            };
+            count += 1;
+            offset += crate::BG_CONIC_STRIDE_FLOATS
+                + stop_count * crate::BG_CONIC_STOP_STRIDE_FLOATS;
+        }
+        count
+    })
+    .unwrap_or(0)
+}
+
+/// Conic procedural-params table payload pointer (f32; gate on
+/// `air_render_bg_conic_count`; valid until the next mutating call on the
+/// session).
+#[cfg(feature = "abi-v12")]
+#[no_mangle]
+pub extern "C" fn air_render_bg_conic_ptr(handle: u32) -> *const f32 {
+    SESSIONS.with(|cell| {
+        let table = cell.borrow();
+        if handle == 0 {
+            return std::ptr::null();
+        }
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            Some(session) => session.bg_conic.as_ptr(),
+            None => std::ptr::null(),
+        }
+    })
+}
+
+/// Conic procedural-params header row stride in f32 words (16).
+#[cfg(feature = "abi-v12")]
+#[no_mangle]
+pub extern "C" fn air_render_bg_conic_stride_floats() -> u32 {
+    crate::BG_CONIC_STRIDE_FLOATS as u32
+}

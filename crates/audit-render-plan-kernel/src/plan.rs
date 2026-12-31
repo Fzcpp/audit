@@ -243,6 +243,11 @@ pub struct PlanOutput {
     /// `abi-v10`).
     #[cfg(feature = "abi-v10")]
     pub bg_geometry: Vec<f32>,
+    /// Conic procedural-params table (feature `abi-v12`): one 16-float
+    /// header row per conic `backgroundLayers` layer plus its
+    /// `BG_CONIC_STOP_STRIDE_FLOATS` stop rows (`bg_conic::push_conic_record`).
+    #[cfg(feature = "abi-v12")]
+    pub bg_conic: Vec<f32>,
     /// S2i Stage B side-channel data (feature `abi-v7`): glyph text-shadow
     /// halo layers (f64 alpha) and glyph text-gradient payloads keyed by item
     /// row index; consumed by `crate::s2i::expand_stream`.
@@ -1142,6 +1147,10 @@ struct PaintExtras<'a> {
     /// image natural size) resolved alongside `bg_layers` (feature `abi-v10`).
     #[cfg(feature = "abi-v10")]
     bg_geometry: Option<&'a [crate::bg_geometry::BgGeometryLayer]>,
+    /// Resolved conic procedural records for the node's `backgroundLayers`
+    /// conic layers (feature `abi-v12`).
+    #[cfg(feature = "abi-v12")]
+    bg_conic: Option<&'a [crate::bg_conic::BgConicRecord]>,
     #[cfg(not(feature = "abi-v2"))]
     _marker: core::marker::PhantomData<&'a ()>,
 }
@@ -1203,6 +1212,9 @@ struct Walker<'a> {
     /// Background-layer geometry rows (feature `abi-v10`).
     #[cfg(feature = "abi-v10")]
     bg_geometry: Vec<f32>,
+    /// Conic procedural-params rows (feature `abi-v12`).
+    #[cfg(feature = "abi-v12")]
+    bg_conic: Vec<f32>,
     /// S2i Stage B side-channel capture (feature `abi-v7`).
     #[cfg(feature = "abi-v7")]
     s2i: S2iSideData,
@@ -2398,6 +2410,12 @@ impl<'a> Walker<'a> {
         } else {
             None
         };
+        #[cfg(feature = "abi-v12")]
+        let bg_conic_records = if visible {
+            self.resolve_bg_conic_records(node, &style)?
+        } else {
+            None
+        };
         #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
         let filter_blur = if visible {
             self.resolve_filters(node, &style)?
@@ -2532,6 +2550,8 @@ impl<'a> Walker<'a> {
                             bg_layers: background_layers.as_ref().map(|(_, layers)| layers.as_slice()),
                             #[cfg(feature = "abi-v10")]
                             bg_geometry: bg_geometry_layers.as_deref(),
+                            #[cfg(feature = "abi-v12")]
+                            bg_conic: bg_conic_records.as_deref(),
                             backdrop_blur,
                             filter_state: filter_state.as_ref(),
                             #[cfg(feature = "abi-v5")]
@@ -2741,6 +2761,8 @@ impl<'a> Walker<'a> {
         let background_layers = self.resolve_background_layers(node, &style)?;
         #[cfg(feature = "abi-v10")]
         let bg_geometry_layers = self.resolve_bg_geometry_layers(node, &style)?;
+        #[cfg(feature = "abi-v12")]
+        let bg_conic_records = self.resolve_bg_conic_records(node, &style)?;
         #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
         let filter_blur = self.resolve_filters(node, &style)?;
         #[cfg(all(feature = "abi-v2", not(feature = "abi-v4")))]
@@ -2838,6 +2860,8 @@ impl<'a> Walker<'a> {
                 bg_layers: background_layers.as_ref().map(|(_, layers)| layers.as_slice()),
                 #[cfg(feature = "abi-v10")]
                 bg_geometry: bg_geometry_layers.as_deref(),
+                #[cfg(feature = "abi-v12")]
+                bg_conic: bg_conic_records.as_deref(),
                 backdrop_blur,
                 filter_state: filter_state.as_ref(),
                 #[cfg(feature = "abi-v5")]
@@ -4017,6 +4041,79 @@ impl<'a> Walker<'a> {
         gradient_ready || (paintable_url && (layers.len() > 1 || !has_legacy_image_ref))
     }
 
+    /// `abi-v12` conic procedural-params resolver: reads the node's UST1
+    /// `backgroundLayers` row and resolves every conic gradient layer
+    /// (UST1 kinds 3 / 6) through `bg_conic::resolve_conic_records` (mirrors
+    /// JS `conicProceduralParams`). A non-conic layer emits no record; a
+    /// dangling gradient ref / unsupported angle unit / auto stop unit fail
+    /// closed exactly like `resolve_background_layers`.
+    #[cfg(feature = "abi-v12")]
+    fn resolve_bg_conic_records(
+        &self,
+        node: &NodeRow,
+        style: &DecodedStyle,
+    ) -> Result<Option<Vec<crate::bg_conic::BgConicRecord>>, PlanError> {
+        let Some(bref) = style.background_layers_ref else {
+            return Ok(None);
+        };
+        let Some(view) = self.side.view else {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKGROUND_LAYERS,
+                node: node.node_id,
+            });
+        };
+        let rows = &view.ust1.document.tables.background_layers;
+        if rows.is_empty() {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKGROUND_LAYERS,
+                node: node.node_id,
+            });
+        }
+        let index = (bref - 1) as usize;
+        let Some(row) = rows.get(index) else {
+            return Err(PlanError::protocol("background-layers-ref-out-of-range"));
+        };
+        match crate::bg_conic::resolve_conic_records(
+            node.node_id,
+            row,
+            &view.ust1.document.tables.gradients,
+        ) {
+            Ok(records) => {
+                if records.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(records))
+                }
+            }
+            Err(RowResolveError::Unsupported) => Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKGROUND_LAYERS,
+                node: node.node_id,
+            }),
+            Err(RowResolveError::UnsupportedCode(code)) => Err(PlanError::Unsupported {
+                feature: code,
+                node: node.node_id,
+            }),
+            Err(RowResolveError::Protocol(msg)) => Err(PlanError::protocol(msg)),
+        }
+    }
+
+    /// Emit the `abi-v12` conic procedural-params rows for one painted node.
+    #[cfg(feature = "abi-v12")]
+    fn emit_bg_conic(
+        &mut self,
+        node_id: i32,
+        extras: &PaintExtras<'_>,
+    ) {
+        let Some(records) = extras.bg_conic else {
+            return;
+        };
+        for record in records {
+            let mut record = record.clone();
+            record.node_id = node_id;
+            crate::bg_conic::push_conic_record(&mut self.bg_conic, &record);
+        }
+    }
+
     /// Emit the `abi-v10` background-layer geometry rows for one painted node
     /// (mirrors JS `resolveLayerTileRects` / `resolveLayerImageGeometry` over
     /// the node's screen-space border box `screen`). One row per concrete tile,
@@ -4086,6 +4183,8 @@ impl<'a> Walker<'a> {
         let box_radius = resolve_box_radii(style, rect);
         #[cfg(feature = "abi-v10")]
         self.emit_bg_geometry(node_id, style, screen, extras);
+        #[cfg(feature = "abi-v12")]
+        self.emit_bg_conic(node_id, extras);
         // CSS backdrop-filter order: the backdrop snapshot is emitted BEFORE
         // this element's own outer shadows / background / border; the element's
         // filter composite item is emitted AFTER its own paint (before
@@ -6110,6 +6209,8 @@ fn build_plan_inner<'a>(
             bg_layer_info: Vec::new(),
             #[cfg(feature = "abi-v10")]
             bg_geometry: Vec::new(),
+            #[cfg(feature = "abi-v12")]
+            bg_conic: Vec::new(),
             #[cfg(feature = "abi-v7")]
             s2i: S2iSideData::default(),
         });
@@ -6251,6 +6352,8 @@ fn build_plan_inner<'a>(
         bg_layer_info: Vec::new(),
         #[cfg(feature = "abi-v10")]
         bg_geometry: Vec::new(),
+        #[cfg(feature = "abi-v12")]
+        bg_conic: Vec::new(),
         #[cfg(feature = "abi-v7")]
         s2i: S2iSideData::default(),
     };
@@ -6322,6 +6425,8 @@ fn build_plan_inner<'a>(
     };
     #[cfg(feature = "abi-v10")]
     let bg_geometry = walker.bg_geometry;
+    #[cfg(feature = "abi-v12")]
+    let bg_conic = walker.bg_conic;
     #[cfg(feature = "abi-v2")]
     let mut items = walker.items;
     #[cfg(feature = "abi-v2")]
@@ -6381,6 +6486,8 @@ fn build_plan_inner<'a>(
         bg_layer_info,
         #[cfg(feature = "abi-v10")]
         bg_geometry,
+        #[cfg(feature = "abi-v12")]
+        bg_conic,
         #[cfg(feature = "abi-v7")]
         s2i: walker.s2i,
     })
