@@ -81,6 +81,10 @@ const INHERITED_PROPS: &[&str] = &[
     "overflow-wrap",
     "border-collapse",
     "border-spacing",
+];
+
+#[cfg(feature = "computed-extras")]
+const EXTRA_INHERITED_PROPS: &[&str] = &[
     "cursor",
     "direction",
     "writing-mode",
@@ -88,6 +92,10 @@ const INHERITED_PROPS: &[&str] = &[
 ];
 
 fn is_inherited_prop(p: &str) -> bool {
+    #[cfg(feature = "computed-extras")]
+    if EXTRA_INHERITED_PROPS.contains(&p) {
+        return true;
+    }
     INHERITED_PROPS.contains(&p)
 }
 

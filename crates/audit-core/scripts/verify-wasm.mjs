@@ -403,22 +403,23 @@ export const EXPECTED_FUNCTION_EXPORTS_V4 = Object.freeze([
 //     air_render_group_bounds_in_stride_floats,
 //     air_render_group_bounds_out_stride_floats,
 //     air_render_group_bounds_compute, air_render_group_bounds_max_dimension);
-//   layout 53 = 44 v3 + 5 text-layout-v1 (air_layout_text_*) + 4 sticky-v1
+//   layout 54 = 44 v3 + 5 text-layout-v1 (air_layout_text_*) + 4 sticky-v1
 //     (air_layout_sticky_set_scroll / _disp_count / _disp_ptr /
-//     _disp_stride_u32);
-//   style 69 = 20 v4 + 8 selector-parse (air_style_selector_*) + 5
+//     _disp_stride_u32) + 1 math-expr-v1 (air_layout_set_math_expressions);
+//   style 77 = 20 v4 + 8 selector-parse (air_style_selector_*) + 5
 //     selector-query (air_style_selector_query_*) + 11 values-parse
 //     (air_style_value_*) + 9 values-parse-ext (air_style_value_parse_*)
 //     + 11 inline-parse (air_style_inline_*) + 3 inline-parse-ext
 //     (air_style_inline_serialize_*) + 2 clip-geometry-box map exports
-//     (air_style_clip_refbox_map_*); M545: the test probe
+//     (air_style_clip_refbox_map_*) + 8 computed-extras SCX1/SCR1 exports
+//     (air_style_extras_* / air_style_custom_props_*, M591); M545: the test probe
 //     air_style_clip_parse_box_kind is behind clip-parse-box-probe and is NOT
 //     compiled into the core;
 //   svg 15 = 9 + 6 svg-query (air_svg_query_*);
 //   font 18 = 15 + 3 atlas-plan (fs_atlas_plan*).
-// Exact single surface (no optional group): 288 function exports = core 2 +
-// arena 7 + layout 53 + style 69 + render 101 + font 18 + hit 11 + svg 15 +
-// anim 12; plus memory / __data_end / __heap_base = 291 exports.
+// Exact single surface (no optional group): 297 function exports = core 2 +
+// arena 7 + layout 54 + style 77 + render 101 + font 18 + hit 11 + svg 15 +
+// anim 12; plus memory / __data_end / __heap_base = 300 exports.
 // Capability mask 0x7ffffffe (bits 1..30): bit 15 CAP_RENDER_S2F_CONTEXT
 // 0x8000, bit 16 CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17
 // CAP_RENDER_GEOM_CLIP 0x20000, bit 18 CAP_LAYOUT_TEXT 0x40000, bit 19
@@ -461,6 +462,7 @@ export const EXPECTED_ABI_VERSION_V5 = 5;
 // 9 additive layout v5 exports: 5 text-layout-v1 (M389) + 4 sticky-v1 (M423).
 export const LAYOUT_FUNCTION_EXPORTS_V5 = Object.freeze([
   ...LAYOUT_FUNCTION_EXPORTS_V3,
+  'air_layout_set_math_expressions',
   'air_layout_sticky_disp_count',
   'air_layout_sticky_disp_ptr',
   'air_layout_sticky_disp_stride_u32',
@@ -528,6 +530,14 @@ export const STYLE_FUNCTION_EXPORTS_V5 = Object.freeze([
   'air_style_inline_serialize_result_len',
   'air_style_clip_refbox_map_len',
   'air_style_clip_refbox_map_ptr',
+  'air_style_custom_props_count',
+  'air_style_custom_props_len',
+  'air_style_custom_props_ptr',
+  'air_style_custom_props_stride_u32',
+  'air_style_extras_count',
+  'air_style_extras_len',
+  'air_style_extras_ptr',
+  'air_style_extras_stride_u32',
 ].sort());
 
 // 28 additive render exports: 4 S2f abi-v6 + 3 S2i Stage B abi-v7 + 2 GEOM-1

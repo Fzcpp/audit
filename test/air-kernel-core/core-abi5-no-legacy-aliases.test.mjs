@@ -1,6 +1,6 @@
 // M561: no fake ABI 2/3/4 compatibility aliases remain on the core-loader,
 // core-bootstrap, or capability-router namespaces; ABI 1-4 inputs fail closed
-// with typed errors; ABI 5 (dist-v5, 291 exports / caps 0x7ffffffe) is intact.
+// with typed errors; ABI 5 (dist-v5, 300 exports / caps 0x7ffffffe) is intact.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -150,12 +150,12 @@ test('M561: ABI 5 profile tables and *_V5 exports are unchanged', () => {
   assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
   assert.equal(CORE_WASM_RELATIVE_PATH_V5, CORE_WASM_RELATIVE_PATH);
   assert.deepEqual(Object.keys(CORE_ABI_PROFILES), ['5']);
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 288);
-  assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 288);
-  assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 289);
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 297);
+  assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 297);
+  assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 298);
   assert.equal(CORE_CAPABILITY_BITS_V5.KNOWN_MASK, 0x7ffffffe);
   assert.equal(CORE_ABI_PROFILES[5].abiVersion, 5);
-  assert.equal(CORE_ABI_PROFILES[5].functionExportCount, 288);
+  assert.equal(CORE_ABI_PROFILES[5].functionExportCount, 297);
   assert.equal(CORE_ABI_PROFILES[5].capabilityBits.KNOWN_MASK, 0x7ffffffe);
 
   assert.deepEqual(Object.keys(CORE_BOOTSTRAP_ABI_PROFILES), ['5']);
@@ -256,12 +256,12 @@ test('M561: profile resolvers and loadCoreWasm reject literal ABI 1,2,3,4 with t
   }
 });
 
-test('M561: dist-v5 loads and exposes ABI 5, caps 0x7ffffffe, 291 exports, and bootstraps cleanly', () => {
+test('M561: dist-v5 loads and exposes ABI 5, caps 0x7ffffffe, 300 exports, and bootstraps cleanly', () => {
   const loaded = loadCoreWasm({ wasmBytes: V5_BYTES });
   assert.equal(loaded.exports.air_core_abi_version(), 5);
   assert.equal(loaded.exports.air_core_capabilities(), 0x7ffffffe);
   assert.equal(loaded.capabilities, 0x7ffffffe);
-  assert.equal(Object.keys(loaded.exports).length, 291);
+  assert.equal(Object.keys(loaded.exports).length, 300);
   assert.equal(loaded.memory, loaded.exports.memory);
   assert.ok(loaded.memory.buffer.byteLength > 0);
 

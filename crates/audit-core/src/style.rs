@@ -1,13 +1,15 @@
 //! Style namespace (`air_style_*`, 15 exports by default and under
 //! `abi-v2`; 20 under Cargo feature `abi-v3` and `abi-v4`, which also enables
 //! the style kernel's `content-info` feature: 17 abi-v3 + 3
-//! `air_style_content_*` exports; 69 under Cargo feature `abi-v5`, which also
+//! `air_style_content_*` exports; 77 under Cargo feature `abi-v5`, which also
 //! enables the style kernel's `selector-parse`, `selector-query`,
-//! `values-parse`, `values-parse-ext`, `inline-parse`, `inline-parse-ext` and
-//! `clip-geometry-box` features: 20 + 8 `air_style_selector_*` + 5
-//! `air_style_selector_query_*` + 11 `air_style_value_*` + 9
-//! `air_style_value_parse_*` ext + 11 `air_style_inline_*` + 3
-//! `air_style_inline_serialize_*` + 2 `air_style_clip_refbox_map_*` exports)
+//! `values-parse`, `values-parse-ext`, `inline-parse`, `inline-parse-ext`,
+//! `clip-geometry-box` and `computed-extras` features: 20 + 8
+//! `air_style_selector_*` + 5 `air_style_selector_query_*` + 11
+//! `air_style_value_*` + 9 `air_style_value_parse_*` ext + 11
+//! `air_style_inline_*` + 3 `air_style_inline_serialize_*` + 2
+//! `air_style_clip_refbox_map_*` + 8 `air_style_extras_*` /
+//! `air_style_custom_props_*` exports)
 //! linked from `audit-style-kernel` as an `rlib` dependency.
 //!
 //! M545: the style kernel's `#[no_mangle]` test probe
@@ -97,7 +99,7 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_style_styles_ptr",
 ];
 
-/// The 69 `air_style_*` exports under core ABI v5: the 20 v4 exports plus
+/// The 77 `air_style_*` exports under core ABI v5: the 20 v4 exports plus
 /// the 8 M392 `selector-parse` VNODE-1a parser exports
 /// (`air_style_selector_abi_version`, `air_style_selector_parse`,
 /// `air_style_selector_program_ptr` / `_len`, `air_style_selector_error_code`
@@ -131,6 +133,8 @@ pub const EXPORT_NAMES: &[&str] = &[
 /// the test probe `air_style_clip_parse_box_kind` is gated on the style
 /// kernel's probe-only feature `clip-parse-box-probe` (not enabled by the core
 /// `abi-v5` profile), so it is no longer part of the linked core surface.
+/// M591 adds the 8 `computed-extras` SCX1/SCR1 exports (folded under
+/// `CAP_STYLE`).
 #[cfg(feature = "abi-v5")]
 pub const EXPORT_NAMES: &[&str] = &[
     "air_style_abi_version",
@@ -139,7 +143,15 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_style_content_count",
     "air_style_content_len",
     "air_style_content_ptr",
+    "air_style_custom_props_count",
+    "air_style_custom_props_len",
+    "air_style_custom_props_ptr",
+    "air_style_custom_props_stride_u32",
     "air_style_errors_ptr",
+    "air_style_extras_count",
+    "air_style_extras_len",
+    "air_style_extras_ptr",
+    "air_style_extras_stride_u32",
     "air_style_inline_abi_version",
     "air_style_inline_entry_count",
     "air_style_inline_entry_ptr",
@@ -234,6 +246,13 @@ pub const INLINE_PARSE_CAPABILITY_BIT: u32 = crate::CAP_STYLE_INLINE_PARSE;
 /// `clip-parse-box-probe` feature and is not compiled into the core.
 #[cfg(feature = "abi-v5")]
 pub const CLIP_GEOMETRY_BOX_CAPABILITY_BIT: u32 = crate::CAP_STYLE;
+/// The 8 additive `computed-extras` SCX1 / SCR1 side-table exports (M591:
+/// `air_style_extras_count` / `_ptr` / `_len` / `_stride_u32` and
+/// `air_style_custom_props_count` / `_ptr` / `_len` / `_stride_u32`) fold under
+/// the existing `CAP_STYLE` namespace bit (bit 2, `0x04`) just like the clip
+/// refbox map and content-info exports — no new capability bit is allocated.
+#[cfg(feature = "abi-v5")]
+pub const COMPUTED_EXTRAS_CAPABILITY_BIT: u32 = crate::CAP_STYLE;
 
 /// Retain every `air_style_*` C ABI export in the unified core artifact.
 ///

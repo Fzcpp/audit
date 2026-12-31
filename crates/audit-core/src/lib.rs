@@ -51,7 +51,7 @@
 //!   `values-parse` + `inline-parse`; M531 adds style `clip-geometry-box`;
 //!   M545 links style `values-parse-ext` + `inline-parse-ext` and drops the
 //!   `clip-parse-box-probe` test probe).**
-//!   291 combined exports (288 functions: the 193 v4 functions + 4 S2f
+//!   300 combined exports (297 functions: the 193 v4 functions + 4 S2f
 //!   `air_render_*` context/bg-layer exports (render `abi-v6`) + 3 S2i Stage B
 //!   `air_render_*` instance-range exports (render `abi-v7`) + 2 GEOM-1
 //!   `air_render_*` clip-refbox exports (render `abi-v8`) + 3 COMP-1
@@ -60,7 +60,8 @@
 //!   filter-step-matrix exports (render `abi-v11`) + 3 COMP-1b bg-conic
 //!   exports (render `abi-v12`) + 7 COMP-1d group-bounds exports (render
 //!   `abi-v13`) = 101 render functions + 5 `air_layout_text_*` text-layout
-//!   exports + 4 `air_layout_sticky_*` sticky-v1 exports = 53 layout functions
+//!   exports + 4 `air_layout_sticky_*` sticky-v1 exports + 1
+//!   `air_layout_set_math_expressions` math-expr-v1 export = 54 layout functions
 //!   + 8 `air_style_selector_*` selector-parse exports + 5
 //!   `air_style_selector_query_*` selector-query exports + 11
 //!   `air_style_value_*` values-parse exports + 9 `air_style_value_parse_*`
@@ -68,7 +69,9 @@
 //!   + 3 `air_style_inline_serialize_*` inline-parse-ext exports + 2
 //!   `air_style_clip_refbox_map_*` clip-geometry-box map exports (the
 //!   `air_style_clip_parse_box_kind` probe is behind `clip-parse-box-probe`
-//!   and not compiled into the core) = 69 style functions + 6 `air_svg_query_*`
+//!   and not compiled into the core) + 8 `air_style_extras_*` /
+//!   `air_style_custom_props_*` computed-extras SCX1/SCR1 exports = 77 style
+//!   functions + 6 `air_svg_query_*`
 //!   query exports = 15 SVG
 //!   functions + 3 `fs_atlas_plan*` atlas-plan exports = 18 font functions,
 //!   plus the three linker exports); capabilities `0x7ffffffe` (bits 1..30:

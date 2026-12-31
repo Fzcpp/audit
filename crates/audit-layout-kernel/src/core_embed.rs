@@ -118,15 +118,30 @@ const fn build_exports_with_math<const N: usize, const OUT: usize>(
 
 /// Generates `EXPORT_COUNT`, the sorted `EXPORTS` name array and
 /// `export_symbol_table` from one ident list (one arm per feature combination).
-/// The orthogonal default-off `math-expr-v1` feature inserts
-/// `air_layout_set_math_expressions` into every combination when enabled.
+/// The default (no `math-expr-v1`) expansion stays token-identical to the
+/// pre-M591 macro so the standalone default artifact stays byte-stable.
+#[cfg(not(feature = "math-expr-v1"))]
+macro_rules! define_exports {
+    ($count:expr, [$($name:ident),* $(,)?]) => {
+        /// Number of `air_layout_*` C ABI functions exported by the standalone
+        /// `cdylib` for the active feature combination.
+        pub const EXPORT_COUNT: usize = $count;
+        /// Sorted names of the `air_layout_*` C ABI exports for the active feature
+        /// combination.
+        pub const EXPORTS: [&str; EXPORT_COUNT] = [$(stringify!($name)),*];
+        fn export_symbol_table() -> [*const (); EXPORT_COUNT] {
+            [$(export_sym!($name) as *const ()),*]
+        }
+    };
+}
+
+/// `math-expr-v1` expansion: inserts `air_layout_set_math_expressions` into
+/// every feature combination at its sorted position.
+#[cfg(feature = "math-expr-v1")]
 macro_rules! define_exports {
     ($count:expr, [$($name:ident),* $(,)?]) => {
         /// Number of `air_layout_*` C ABI functions exported by the standalone
         /// `cdylib` for the active feature combination (plus `math-expr-v1`).
-        #[cfg(not(feature = "math-expr-v1"))]
-        pub const EXPORT_COUNT: usize = $count;
-        #[cfg(feature = "math-expr-v1")]
         pub const EXPORT_COUNT: usize = $count + 1;
         const BASE_EXPORT_NAMES: [&str; $count] = [$(stringify!($name)),*];
         const MATH_EXPR_INSERT_AT: usize = insert_math_expr_insert_index(&BASE_EXPORT_NAMES);
@@ -136,14 +151,12 @@ macro_rules! define_exports {
             build_exports_with_math::<$count, EXPORT_COUNT>(BASE_EXPORT_NAMES, MATH_EXPR_INSERT_AT);
         fn export_symbol_table() -> [*const (); EXPORT_COUNT] {
             let base: [usize; $count] = [$(export_sym!($name) as *const () as usize),*];
-            #[cfg(feature = "math-expr-v1")]
             let math_expr_sym: usize =
                 export_sym!(air_layout_set_math_expressions) as *const () as usize;
             let mut out = [0usize; EXPORT_COUNT];
             let mut bi = 0usize;
             let mut oi = 0usize;
             while oi < EXPORT_COUNT {
-                #[cfg(feature = "math-expr-v1")]
                 if oi == MATH_EXPR_INSERT_AT {
                     out[oi] = math_expr_sym;
                     oi += 1;

@@ -64,6 +64,8 @@ fn all_contract_exports() -> Vec<&'static str> {
             && !ABI_V5_ADDED_STYLE_INLINE_EXPORTS.contains(name)
             && !ABI_V5_ADDED_STYLE_INLINE_EXT_EXPORTS.contains(name)
             && !ABI_V5_ADDED_STYLE_CLIP_EXPORTS.contains(name)
+            && !ABI_V5_ADDED_STYLE_EXTRAS_EXPORTS.contains(name)
+            && !ABI_V5_ADDED_LAYOUT_MATH_EXPORTS.contains(name)
             && !ABI_V5_ADDED_RENDER_EXPORTS.contains(name)
             && !ABI_V5_ADDED_RENDER_STEP_MATRIX_EXPORTS.contains(name)
             && !ABI_V5_ADDED_RENDER_CONIC_EXPORTS.contains(name)
@@ -1913,21 +1915,23 @@ mod abi_v4_linked {
 //     3 GEOM-2 bg-geometry render abi-v10 + 3 COMP-1a filter-step-matrix
 //     render abi-v11 + 3 COMP-1b bg-conic render abi-v12 + 7 COMP-1d
 //     group-bounds render abi-v13;
-//   layout 53 = 44 v3 + 5 text-layout-v1 (air_layout_text_*) + 4 sticky-v1
+//   layout 54 = 44 v3 + 5 text-layout-v1 (air_layout_text_*) + 4 sticky-v1
 //     (air_layout_sticky_set_scroll / _disp_count / _disp_ptr /
-//     _disp_stride_u32);
-//   style 69 = 20 v4 + 8 selector-parse (air_style_selector_*) + 5
+//     _disp_stride_u32) + 1 math-expr-v1 (air_layout_set_math_expressions);
+//   style 77 = 20 v4 + 8 selector-parse (air_style_selector_*) + 5
 //     selector-query (air_style_selector_query_*) + 11 values-parse
 //     (air_style_value_*) + 9 values-parse-ext (air_style_value_parse_*)
 //     + 11 inline-parse (air_style_inline_*) + 3 inline-parse-ext
 //     (air_style_inline_serialize_*) + 2 clip-geometry-box map exports
-//     (air_style_clip_refbox_map_*); the test probe
+//     (air_style_clip_refbox_map_*) + 8 computed-extras exports M591
+//     (air_style_extras_count / _ptr / _len / _stride_u32,
+//     air_style_custom_props_count / _ptr / _len / _stride_u32); the test probe
 //     air_style_clip_parse_box_kind is NOT compiled into the core;
 //   svg 15 = 9 + 6 svg-query (air_svg_query_*);
 //   font 18 = 15 + 3 atlas-plan (fs_atlas_plan*).
-// Exact single surface (no optional group): 288 function exports = core 2 +
-// arena 7 + layout 53 + style 69 + render 101 + font 18 + hit 11 + svg 15 +
-// anim 12; + memory / __data_end / __heap_base = 291 exports.
+// Exact single surface (no optional group): 297 function exports = core 2 +
+// arena 7 + layout 54 + style 77 + render 101 + font 18 + hit 11 + svg 15 +
+// anim 12; + memory / __data_end / __heap_base = 300 exports.
 // caps 0x7ffffffe (bits 1..30): bit 15 CAP_RENDER_S2F_CONTEXT 0x8000, bit 16
 // CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17 CAP_RENDER_GEOM_CLIP 0x20000,
 // bit 18 CAP_LAYOUT_TEXT 0x40000, bit 19 CAP_STYLE_SELECTOR_PARSE 0x80000,
@@ -2026,6 +2030,21 @@ const ABI_V5_ADDED_STYLE_CLIP_EXPORTS: [&str; 2] = [
     "air_style_clip_refbox_map_ptr",
 ];
 
+// M591: computed-extras SCX1/SCR1 carriers (style) and the native
+// math-expression override setter (layout).
+const ABI_V5_ADDED_STYLE_EXTRAS_EXPORTS: [&str; 8] = [
+    "air_style_custom_props_count",
+    "air_style_custom_props_len",
+    "air_style_custom_props_ptr",
+    "air_style_custom_props_stride_u32",
+    "air_style_extras_count",
+    "air_style_extras_len",
+    "air_style_extras_ptr",
+    "air_style_extras_stride_u32",
+];
+
+const ABI_V5_ADDED_LAYOUT_MATH_EXPORTS: [&str; 1] = ["air_layout_set_math_expressions"];
+
 const ABI_V5_ADDED_RENDER_EXPORTS: [&str; 15] = [
     "air_render_bg_geometry_count",
     "air_render_bg_geometry_ptr",
@@ -2098,13 +2117,14 @@ const ABI_V5_CAP_RENDER_GROUP_BOUNDS: u32 = 0x10000000;
 const ABI_V5_CAP_STYLE_VALUES_PARSE: u32 = 0x20000000;
 const ABI_V5_CAP_STYLE_INLINE_PARSE: u32 = 0x40000000;
 const ABI_V5_KNOWN_CAPABILITIES: u32 = 0x7ffffffe;
-const ABI_V5_EXPECTED_FUNCTION_EXPORTS: usize = 288;
-const ABI_V5_EXPECTED_EXPORTS: usize = 291;
+const ABI_V5_EXPECTED_FUNCTION_EXPORTS: usize = 297;
+const ABI_V5_EXPECTED_EXPORTS: usize = 300;
 
 fn abi_v5_function_exports() -> Vec<&'static str> {
     let mut names = abi_v4_function_exports();
     names.extend_from_slice(&ABI_V5_ADDED_LAYOUT_EXPORTS);
     names.extend_from_slice(&ABI_V5_ADDED_LAYOUT_STICKY_EXPORTS);
+    names.extend_from_slice(&ABI_V5_ADDED_LAYOUT_MATH_EXPORTS);
     names.extend_from_slice(&ABI_V5_ADDED_STYLE_EXPORTS);
     names.extend_from_slice(&ABI_V5_ADDED_STYLE_QUERY_EXPORTS);
     names.extend_from_slice(&ABI_V5_ADDED_STYLE_VALUES_EXPORTS);
@@ -2112,6 +2132,7 @@ fn abi_v5_function_exports() -> Vec<&'static str> {
     names.extend_from_slice(&ABI_V5_ADDED_STYLE_INLINE_EXPORTS);
     names.extend_from_slice(&ABI_V5_ADDED_STYLE_INLINE_EXT_EXPORTS);
     names.extend_from_slice(&ABI_V5_ADDED_STYLE_CLIP_EXPORTS);
+    names.extend_from_slice(&ABI_V5_ADDED_STYLE_EXTRAS_EXPORTS);
     names.extend_from_slice(&ABI_V5_ADDED_RENDER_EXPORTS);
     names.extend_from_slice(&ABI_V5_ADDED_RENDER_STEP_MATRIX_EXPORTS);
     names.extend_from_slice(&ABI_V5_ADDED_RENDER_CONIC_EXPORTS);
@@ -2130,12 +2151,12 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
     assert_eq!(
         ABI_V5_EXPECTED_EXPORTS,
         ABI_V5_EXPECTED_FUNCTION_EXPORTS + 3,
-        "288 functions + memory/__data_end/__heap_base = 291 exports"
+        "297 functions + memory/__data_end/__heap_base = 300 exports"
     );
     assert_eq!(
         v5.len() - v4.len(),
-        95,
-        "v5 adds 5 layout text + 4 layout sticky + 8 style selector + 5 style selector-query + 11 style values-parse + 9 style values-parse-ext + 11 style inline-parse + 3 style inline-parse-ext + 2 style clip-geometry-box + 28 render (4 S2f + 3 S2i + 2 GEOM-1 + 3 COMP-1 + 3 GEOM-2 + 3 COMP-1a + 3 COMP-1b + 7 COMP-1d) + 6 svg query + 3 font atlas exports"
+        104,
+        "v5 adds 5 layout text + 4 layout sticky + 1 layout math-expr + 8 style selector + 5 style selector-query + 11 style values-parse + 9 style values-parse-ext + 11 style inline-parse + 3 style inline-parse-ext + 2 style clip-geometry-box + 8 style computed-extras + 28 render (4 S2f + 3 S2i + 2 GEOM-1 + 3 COMP-1 + 3 GEOM-2 + 3 COMP-1a + 3 COMP-1b + 7 COMP-1d) + 6 svg query + 3 font atlas exports"
     );
     assert!(
         !v5.contains(&"air_style_clip_parse_box_kind"),
@@ -2151,8 +2172,8 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
     let count = |prefix: &str| v5.iter().filter(|name| name.starts_with(prefix)).count();
     assert_eq!(count("air_core_"), 2);
     assert_eq!(count("air_arena_"), 7);
-    assert_eq!(count("air_layout_"), 53);
-    assert_eq!(count("air_style_"), 69);
+    assert_eq!(count("air_layout_"), 54);
+    assert_eq!(count("air_style_"), 77);
     assert_eq!(count("air_render_"), 101);
     assert_eq!(count("fs_"), 18);
     assert_eq!(count("air_hit_"), 11);
@@ -2180,6 +2201,8 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
     assert_eq!(ABI_V5_ADDED_STYLE_INLINE_EXPORTS.len(), 11);
     assert_eq!(ABI_V5_ADDED_STYLE_INLINE_EXT_EXPORTS.len(), 3);
     assert_eq!(ABI_V5_ADDED_STYLE_CLIP_EXPORTS.len(), 2);
+    assert_eq!(ABI_V5_ADDED_STYLE_EXTRAS_EXPORTS.len(), 8);
+    assert_eq!(ABI_V5_ADDED_LAYOUT_MATH_EXPORTS.len(), 1);
     assert_eq!(ABI_V5_ADDED_RENDER_EXPORTS.len(), 15);
     assert_eq!(ABI_V5_ADDED_RENDER_STEP_MATRIX_EXPORTS.len(), 3);
     assert_eq!(ABI_V5_ADDED_RENDER_CONIC_EXPORTS.len(), 3);
@@ -2206,6 +2229,15 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
     }
     for name in ABI_V5_ADDED_STYLE_CLIP_EXPORTS {
         assert!(name.starts_with("air_style_clip_"), "v5 style export `{name}` prefix");
+    }
+    for name in ABI_V5_ADDED_STYLE_EXTRAS_EXPORTS {
+        assert!(
+            name.starts_with("air_style_extras_") || name.starts_with("air_style_custom_props_"),
+            "v5 style export `{name}` prefix"
+        );
+    }
+    for name in ABI_V5_ADDED_LAYOUT_MATH_EXPORTS {
+        assert!(name.starts_with("air_layout_set_math_"), "v5 layout export `{name}` prefix");
     }
     for name in ABI_V5_ADDED_RENDER_EXPORTS {
         assert!(name.starts_with("air_render_"), "v5 render export `{name}` prefix");
@@ -2315,6 +2347,8 @@ fn cargo_feature_abi_v5_is_default_off_implies_abi_v4_and_wires_kernel_features(
         "\"audit-style-kernel/selector-query\"",
         "\"audit-style-kernel/values-parse\"",
         "\"audit-style-kernel/inline-parse\"",
+        "\"audit-style-kernel/computed-extras\"",
+        "\"audit-layout-kernel/math-expr-v1\"",
         "\"audit-svg-kernel/svg-query\"",
         "\"audit-font-shaper/atlas-plan\"",
     ] {
@@ -2342,6 +2376,8 @@ fn cargo_feature_abi_v5_is_default_off_implies_abi_v4_and_wires_kernel_features(
     assert!(style_toml.contains("values-parse = []"));
     assert!(style_toml.contains("inline-parse = []"));
     assert!(style_toml.contains("clip-geometry-box = []"));
+    assert!(style_toml.contains("computed-extras = []"));
+    assert!(layout_toml.contains("math-expr-v1 = []"));
     let svg_toml = include_str!("../../audit-svg-kernel/Cargo.toml");
     assert!(svg_toml.contains("svg-query = [\"wasm-abi\"]"));
     let font_toml = include_str!("../../audit-font-shaper/Cargo.toml");
@@ -2358,8 +2394,8 @@ fn abi_md_and_readme_document_v5_profile() {
         );
     }
     for needle in [
-        "288",
-        "291",
+        "297",
+        "300",
         "0x7ffffffe",
         "0x8000",
         "0x10000",
@@ -2422,10 +2458,19 @@ fn abi_md_and_readme_document_v5_profile() {
         "air_style_clip_refbox_map_ptr",
         "air_style_clip_refbox_map_len",
         "air_style_clip_parse_box_kind",
+        "air_style_extras_count",
+        "air_style_extras_ptr",
+        "air_style_extras_len",
+        "air_style_extras_stride_u32",
+        "air_style_custom_props_count",
+        "air_style_custom_props_ptr",
+        "air_style_custom_props_len",
+        "air_style_custom_props_stride_u32",
+        "air_layout_set_math_expressions",
     ] {
         assert!(ABI_MD.contains(needle), "ABI.md must document v5 token {needle}");
     }
-    for needle in ["abi-v5", "dist-v5", "288", "291", "0x7ffffffe"] {
+    for needle in ["abi-v5", "dist-v5", "297", "300", "0x7ffffffe"] {
         assert!(README_MD.contains(needle), "README.md must mention v5 token {needle}");
     }
 }
@@ -2540,7 +2585,7 @@ mod abi_v5_linked {
     }
 
     #[test]
-    fn abi_v5_namespace_tables_match_linked_kernels_and_union_is_288() {
+    fn abi_v5_namespace_tables_match_linked_kernels_and_union_is_297() {
         let set = |names: &[&'static str]| names.iter().copied().collect::<BTreeSet<_>>();
         assert_eq!(set(layout::EXPORT_NAMES), set(&layout::core_embed::EXPORTS));
         // M545: the clip-geometry-box test probe air_style_clip_parse_box_kind
@@ -2567,16 +2612,16 @@ mod abi_v5_linked {
         );
         assert_eq!(set(&arena_handoff::EXPORT_NAMES), set(&ABI_V3_ADDED_ARENA_EXPORTS));
 
-        assert_eq!(layout::EXPORT_NAMES.len(), 53);
-        assert_eq!(style::EXPORT_NAMES.len(), 69);
+        assert_eq!(layout::EXPORT_NAMES.len(), 54);
+        assert_eq!(style::EXPORT_NAMES.len(), 77);
         assert_eq!(render_plan::EXPORT_NAMES.len(), 101);
         assert_eq!(font::EXPORT_NAMES.len(), 18);
         assert_eq!(hit::EXPORT_NAMES.len(), 11);
         assert_eq!(svg::EXPORT_NAMES.len(), 15);
         assert_eq!(anim::EXPORT_NAMES.len(), 12);
         assert_eq!(arena_handoff::EXPORT_NAMES.len(), 7);
-        assert_eq!(layout::core_embed::EXPORTS.len(), 53);
-        assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 69);
+        assert_eq!(layout::core_embed::EXPORTS.len(), 54);
+        assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 77);
         assert_eq!(render_plan::core_embed::EXPORT_FUNCTION_NAMES.len(), 101);
         assert_eq!(font::core_embed::EXPORTS.len(), 18);
         assert_eq!(hit::core_embed::EXPORT_FUNCTION_NAMES.len(), 11);
@@ -2613,6 +2658,12 @@ mod abi_v5_linked {
         }
         for name in ABI_V5_ADDED_STYLE_CLIP_EXPORTS {
             assert!(style_names.contains(name), "style table must include v5 export {name}");
+        }
+        for name in ABI_V5_ADDED_STYLE_EXTRAS_EXPORTS {
+            assert!(style_names.contains(name), "style table must include v5 export {name}");
+        }
+        for name in ABI_V5_ADDED_LAYOUT_MATH_EXPORTS {
+            assert!(layout_names.contains(name), "layout table must include v5 export {name}");
         }
         let render_names = set(render_plan::EXPORT_NAMES);
         for name in ABI_V5_ADDED_RENDER_EXPORTS {
@@ -2654,10 +2705,10 @@ mod abi_v5_linked {
 
     #[test]
     fn abi_v5_namespace_init_force_link_and_live_exports() {
-        assert_eq!(layout::force_link(), 53);
+        assert_eq!(layout::force_link(), 54);
         style::force_link();
         style::force_link();
-        assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 69);
+        assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 77);
         assert_eq!(render_plan::init(), 0);
         assert_eq!(render_plan::init(), 0);
         let render_symbols = render_plan::core_embed::export_symbols();
@@ -2706,6 +2757,14 @@ mod abi_v5_linked {
         );
         let sticky_handle = audit_layout_kernel::v2_abi::air_layout_session_new();
         assert_ne!(sticky_handle, 0);
+        assert_eq!(
+            audit_layout_kernel::v2_abi::air_layout_set_math_expressions(std::ptr::null(), 0),
+            0
+        );
+        assert_eq!(audit_style_kernel::abi::air_style_extras_stride_u32(), 48);
+        assert_eq!(audit_style_kernel::abi::air_style_custom_props_stride_u32(), 5);
+        assert_eq!(audit_style_kernel::abi::air_style_extras_count(0), 0);
+        assert_eq!(audit_style_kernel::abi::air_style_custom_props_count(0), 0);
         assert_eq!(
             audit_layout_kernel::v2_abi::air_layout_sticky_disp_count(sticky_handle),
             0

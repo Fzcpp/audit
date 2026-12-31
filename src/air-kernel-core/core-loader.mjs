@@ -17,8 +17,8 @@
  *   - `air_core_capabilities() -> u32` bitmask validated with the same rules
  *     as `capability-router.mjs`: bit 0 is reserved and must be 0, bits 1..30
  *     are known (0x7ffffffe), unknown bits are rejected instead of masked off;
- *   - all 288 required function exports (core 2 + arena 7 + layout 53 +
- *     style 69 + render 101 + font 18 + hit 11 + svg 15 + anim 12) plus the
+ *   - all 297 required function exports (core 2 + arena 7 + layout 54 +
+ *     style 77 + render 101 + font 18 + hit 11 + svg 15 + anim 12) plus the
  *     single `memory` export;
  *   - exactly one exported memory, named `memory`, exposing a `buffer` with a
  *     numeric `byteLength`; extra exports such as `__data_end` / `__heap_base`
@@ -51,18 +51,19 @@ export const CORE_CORE_EXPORTS = Object.freeze([
 // (`crates/audit-core/{dist,dist-v2,dist-v3,dist-v4}`) are retired: every
 // export table below is the exact committed dist-v5 surface.
 //
-//   288 required function exports = core 2 + arena 7 + layout 53 (44 v3 +
-//   5 text-layout-v1 + 4 sticky-v1) + style 69 (20 v4 + 8 selector-parse +
+//   297 required function exports = core 2 + arena 7 + layout 54 (44 v3 +
+//   5 text-layout-v1 + 4 sticky-v1 + 1 math-expr-v1) + style 77 (20 v4 + 8 selector-parse +
 //   5 selector-query + 11 values-parse + 9 values-parse-ext + 11 inline-parse
 //   + 3 inline-parse-ext + 2 clip-geometry-box refbox map; the test probe
 //   air_style_clip_parse_box_kind is behind clip-parse-box-probe and is NOT
-//   compiled into the core) + render 101 (73 v4
+//   compiled into the core, plus the 8 M591 computed-extras SCX1/SCR1 exports)
+//   + render 101 (73 v4
 //   + 4 S2f abi-v6 + 3 S2i Stage B abi-v7 + 2 GEOM-1 abi-v8 + 3 COMP-1
 //   filter-matrix abi-v9 + 3 GEOM-2 bg-geometry abi-v10 + 3 COMP-1a
 //   filter-step-matrix abi-v11 + 3 COMP-1b bg-conic abi-v12 + 7 COMP-1d
 //   group-bounds abi-v13) + font 18 (15 + 3 atlas-plan) + hit 11 + svg 15
-//   (9 + 6 svg-query) + anim 12; plus the single `memory` export = 289
-//   required; with the two linker globals (__data_end / __heap_base) = 291
+//   (9 + 6 svg-query) + anim 12; plus the single `memory` export = 298
+//   required; with the two linker globals (__data_end / __heap_base) = 300
 //   exports.
 //   Capability mask 0x7ffffffe (bits 1..30). No optional group remains.
 // ---------------------------------------------------------------------------
@@ -104,6 +105,7 @@ export const CORE_LAYOUT_EXPORTS_V5 = Object.freeze([
   'air_layout_session_free',
   'air_layout_session_new',
   'air_layout_set_clip_shapes',
+  'air_layout_set_math_expressions',
   'air_layout_set_pseudo_specs',
   'air_layout_set_side_tables',
   'air_layout_set_side_tables_ust1_from_segment',
@@ -140,7 +142,15 @@ export const CORE_STYLE_EXPORTS_V5 = Object.freeze([
   'air_style_content_count',
   'air_style_content_len',
   'air_style_content_ptr',
+  'air_style_custom_props_count',
+  'air_style_custom_props_len',
+  'air_style_custom_props_ptr',
+  'air_style_custom_props_stride_u32',
   'air_style_errors_ptr',
+  'air_style_extras_count',
+  'air_style_extras_len',
+  'air_style_extras_ptr',
+  'air_style_extras_stride_u32',
   'air_style_input_ensure',
   'air_style_input_ptr',
   'air_style_node_count',
@@ -395,7 +405,7 @@ export const CORE_NAMESPACE_EXPORTS_V5 = Object.freeze({
   arena: CORE_ARENA_EXPORTS,
 });
 
-/** All 288 required ABI 5 function exports. */
+/** All 297 required ABI 5 function exports. */
 export const CORE_FUNCTION_EXPORTS_V5 = Object.freeze([
   ...CORE_CORE_EXPORTS,
   ...CORE_ARENA_EXPORTS,
@@ -408,9 +418,9 @@ export const CORE_FUNCTION_EXPORTS_V5 = Object.freeze([
   ...CORE_ANIM_EXPORTS,
 ]);
 
-export const CORE_FUNCTION_EXPORT_COUNT_V5 = 288;
+export const CORE_FUNCTION_EXPORT_COUNT_V5 = 297;
 
-/** The 288 ABI 5 function exports plus the single required `memory` export (289). */
+/** The 297 ABI 5 function exports plus the single required `memory` export (298). */
 export const CORE_REQUIRED_EXPORTS_V5 = Object.freeze([
   ...CORE_FUNCTION_EXPORTS_V5,
   CORE_MEMORY_EXPORT,
@@ -1290,7 +1300,7 @@ function callCoreExport(exportsObj, name) {
 }
 
 /**
- * Validate an instantiated unified core exports object fail-closed: all 288
+ * Validate an instantiated unified core exports object fail-closed: all 297
  * ABI 5 function exports present and callable, exactly one memory export
  * named `memory` with a numeric-byteLength buffer,
  * `air_core_abi_version() === 5` and a valid `air_core_capabilities()`
@@ -1586,7 +1596,7 @@ async function instantiateCoreAsync(source, WA, opts, profile = CORE_ABI_PROFILE
  *     { instance }`; a Promise result throws `ASYNC_LOAD_REQUIRED`.
  *   - `imports`: wasm import object (default `{}`).
  *   - `abi`: core ABI profile; must be absent or `5` (the only profile since
- *     M483 S5-7a: 288 required functions / abi 5 / caps 0x7ffffffe). An array
+ *     M483 S5-7a: 297 required functions / abi 5 / caps 0x7ffffffe). An array
  *     of `5` is accepted for callers passing a candidate list. Retired ABI
  *     1-4 values fail closed with `CORE_LOADER_INVALID_OPTIONS`.
  *

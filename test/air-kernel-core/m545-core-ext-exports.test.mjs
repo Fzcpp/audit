@@ -78,15 +78,15 @@ function readResultText(ex) {
   return new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ptr, len));
 }
 
-test('dist-v5 export surface matches pins: 291 total / 288 fns / 69 style, probe absent, 12 ext present', () => {
+test('dist-v5 export surface matches pins: 300 total / 297 fns / 69 style, probe absent, 12 ext present', () => {
   const ex = instantiate();
   const moduleExports = WebAssembly.Module.exports(new WebAssembly.Module(WASM_BYTES));
   const allNames = moduleExports.map((entry) => entry.name);
   const fnNames = moduleExports.filter((entry) => entry.kind === 'function').map((entry) => entry.name);
   const styleNames = fnNames.filter((name) => name.startsWith('air_style_'));
 
-  assert.equal(allNames.length, 291);
-  assert.equal(fnNames.length, 288);
+  assert.equal(allNames.length, 300);
+  assert.equal(fnNames.length, 297);
   assert.equal(styleNames.length, 69);
   assert.ok(ex.memory instanceof WebAssembly.Memory);
   assert.equal(typeof ex.__data_end.value, 'number');
@@ -102,8 +102,8 @@ test('dist-v5 export surface matches pins: 291 total / 288 fns / 69 style, probe
 
   const gateV5Names = coreGate.EXPECTED_EXPORTS_V5.map((entry) => (typeof entry === 'string' ? entry : entry.name));
   assertSameSet(gateV5Names, allNames, 'core-gate EXPECTED_EXPORTS_V5');
-  assert.equal(coreGate.EXPECTED_EXPORT_COUNT_V5, 291);
-  assert.equal(coreGate.ABI_PROFILES[5].functionCount, 288);
+  assert.equal(coreGate.EXPECTED_EXPORT_COUNT_V5, 300);
+  assert.equal(coreGate.ABI_PROFILES[5].functionCount, 297);
 
   assertSameSet(wxLoader.AUDIT_CORE_V5_EXPORTS, allNames, 'wx AUDIT_CORE_V5_EXPORTS');
   assertSameSet(wxLoader.AUDIT_CORE_V5_REQUIRED_EXPORTS, [...fnNames, 'memory'], 'wx AUDIT_CORE_V5_REQUIRED_EXPORTS');

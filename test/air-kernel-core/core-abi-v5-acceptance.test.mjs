@@ -1,6 +1,6 @@
 // M418/M442/M456: core ABI v5 acceptance across core-loader,
 // capability-router, core-bootstrap and handoff-segments. Exercises the
-// committed crates/audit-core/dist-v5/audit_core.wasm (291 exports = 288
+// committed crates/audit-core/dist-v5/audit_core.wasm (300 exports = 297
 // functions + memory + __data_end + __heap_base, abi 5, caps 0x7ffffffe) and
 // the ABI 4/5 candidate selection; the default core artifact is dist-v5.
 import test from 'node:test';
@@ -73,16 +73,16 @@ const V5_ADDITIVE_NAMES = Object.freeze([
   'fs_atlas_plan',
 ]);
 
-test('M418/M442/M456/M518/M531/M545 core-loader ABI v5 profile tables: 288 functions / 289 required / caps 0x7ffffffe', () => {
+test('M418/M442/M456/M518/M531/M545 core-loader ABI v5 profile tables: 297 functions / 298 required / caps 0x7ffffffe', () => {
   const profile = CORE_ABI_PROFILES[5];
   assert.ok(profile);
   assert.equal(CORE_ABI_VERSION_V5, 5);
   assert.equal(profile.abi, 5);
   assert.equal(profile.abiVersion, 5);
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 288);
-  assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 288);
-  assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 289);
-  assert.equal(new Set(CORE_FUNCTION_EXPORTS_V5).size, 288, 'no duplicate v5 function names');
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 297);
+  assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 297);
+  assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 298);
+  assert.equal(new Set(CORE_FUNCTION_EXPORTS_V5).size, 297, 'no duplicate v5 function names');
   assert.equal(CORE_WASM_RELATIVE_PATH_V5, 'crates/audit-core/dist-v5/audit_core.wasm');
   assert.equal(CORE_CAPABILITY_BITS_V5.KNOWN_MASK, 0x7ffffffe);
   assert.equal(profile.capabilityBits.KNOWN_MASK, 0x7ffffffe);
@@ -103,7 +103,7 @@ test('M418/M442/M456/M518/M531/M545 core-loader ABI v5 profile tables: 288 funct
   assert.equal(CORE_CAPABILITY_BITS_V5.STYLE_VALUES_PARSE, 0x20000000);
   assert.equal(CORE_CAPABILITY_BITS_V5.STYLE_INLINE_PARSE, 0x40000000);
   const namespaceCount = Object.values(CORE_NAMESPACE_EXPORTS_V5).reduce((n, list) => n + list.length, 0);
-  assert.equal(namespaceCount, 286);
+  assert.equal(namespaceCount, 295);
   for (const name of V5_ADDITIVE_NAMES) {
     assert.ok(CORE_FUNCTION_EXPORTS_V5.includes(name), `v5 function surface includes ${name}`);
   }
@@ -127,7 +127,7 @@ test('M418/M442/M456/M518 core-loader loads the committed dist-v5 (abi 5 / 0x7ff
   assert.equal(v5.capabilities, 0x7ffffffe);
   assert.equal(v5.exports.air_core_abi_version(), 5);
   assert.equal(v5.exports.air_core_capabilities(), 0x7ffffffe);
-  assert.ok(Object.keys(v5.exports).length >= 291);
+  assert.ok(Object.keys(v5.exports).length >= 300);
 
   const viaCandidates = loadCoreWasm({ wasmBytes: V5_BYTES, abi: [5] });
   assert.equal(viaCandidates.capabilities, 0x7ffffffe);
