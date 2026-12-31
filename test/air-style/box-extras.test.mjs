@@ -395,7 +395,6 @@ test('clip-path side record is structured and none or invalid values fail safe',
     assert.equal(harness.getComputedBox(p).clipPath.points.length, 4);
     assert.deepEqual(harness.getComputedBox(i).clipPath, {
       type: 'inset',
-      fillRule: 'nonzero',
       top: L(10, 'px'),
       right: L(10, 'px'),
       bottom: L(10, 'px'),
@@ -404,13 +403,11 @@ test('clip-path side record is structured and none or invalid values fail safe',
     });
     assert.deepEqual(harness.getComputedBox(c).clipPath, {
       type: 'circle',
-      fillRule: 'nonzero',
       radius: L(30, '%'),
       position: { x: L(50, '%'), y: L(50, '%') },
     });
     assert.deepEqual(harness.getComputedBox(e).clipPath, {
       type: 'ellipse',
-      fillRule: 'nonzero',
       radiusX: L(50, '%'),
       radiusY: L(25, '%'),
       position: CENTER_POS(),
@@ -421,7 +418,6 @@ test('clip-path side record is structured and none or invalid values fail safe',
     assert.equal(harness.getComputedBox(bad).clipPath, null);
     assert.deepEqual(harness.getComputedBox(v).clipPath, {
       type: 'circle',
-      fillRule: 'nonzero',
       radius: L(10, 'px'),
       position: CENTER_POS(),
     });

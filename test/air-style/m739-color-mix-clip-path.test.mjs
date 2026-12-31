@@ -268,9 +268,14 @@ test('M739 resolveClipPath fails safe on bad box/shape and kernel keeps calc cli
     assert.equal(rawClipRow.points[1].x.unit, 8, 'calc-unit clip token in UST1 row');
     assert.ok(Math.abs(rawClipRow.points[1].x.value - 100) < 1e-6);
     assert.ok(Math.abs(rawClipRow.points[1].x.pxTerm + 8.32) < 1e-4);
-    // getComputedBox surfaces the calc token as null (unrepresentable string),
-    // so a resolved clip must be consumed from the structured row, not re-parsed.
-    assert.equal(box.clipPath.points[1].x, null);
+    // getComputedBox decodes the linear calc token into the symbolic calc length
+    // shape consumed by clipLengthToCss, so no resolution is needed here.
+    assert.deepEqual(box.clipPath.points[1].x, {
+      type: 'length',
+      value: 0,
+      unit: 'calc',
+      expression: 'calc(100% - 8.32px)',
+    });
   } finally {
     harness.dispose();
   }
