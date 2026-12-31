@@ -1,8 +1,16 @@
-import test from 'node:test';
+import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createMockGL, srcModuleUrl } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import { RenderContractError } from '../../src/air-contracts/scene-validate.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+  ValueCoreAdapterError,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 const {
   createLayerCompositor,
@@ -14,6 +22,26 @@ const {
   groupLayerShaderSources,
   GROUP_LAYER_MAX_DIMENSION,
 } = await import(srcModuleUrl('group-layer.mjs'));
+
+const valueCoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  )))),
+  {},
+);
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: valueCoreInstance.exports,
+  memory: valueCoreInstance.exports.memory,
+});
+
+let priorValueCoreProvider = null;
+before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(valueCoreAdapter);
+});
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 // P2-1 r4: program compiled from the built-in sources plus a patched fragment
 // declaring u_backdropPageShift, so the mock GL (which only exposes uniforms
@@ -84,6 +112,21 @@ test('m1045: CSS shadow parsing handles color-first order, spread and structured
   assert.equal(parseShadowOutsetInput('10px'), null);
   assert.equal(parseShadowOutsetInput(42), null);
   assert.equal(parseShadowOutsetInput(null), null);
+});
+
+test('unbound value core fails closed with ValueCoreAdapterError for CSS shadow strings', () => {
+  const prev = getValueCoreAdapterProvider();
+  try {
+    setValueCoreAdapterProvider(null);
+    assert.throws(() => parseShadowOutsetInput('0 10px 30px red'), ValueCoreAdapterError);
+    assert.throws(() => parseShadowOutset('0 10px 30px red'), ValueCoreAdapterError);
+    assert.throws(
+      () => computeGroupPaintBounds(PARENT, [{ bounds: [100, 50, 80, 40], boxShadow: '0 10px 30px red' }]),
+      ValueCoreAdapterError,
+    );
+  } finally {
+    setValueCoreAdapterProvider(prev);
+  }
 });
 
 test('m1045: union includes child drop-shadow halo outside the parent box (>= offset + 3*sigma)', () => {
