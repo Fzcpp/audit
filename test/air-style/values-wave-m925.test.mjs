@@ -278,6 +278,27 @@ test('m925 ch resolves through the 0.5em fallback; measured-ch context keys fail
   );
 });
 
+// CSS measured-advance expectations that the retired JS ch resolver honored.
+// The kernel LengthCtx has no measured-ch advance field, so these contexts
+// fail closed with typed INVALID_OPTIONS today; kept as failing todos.
+test('m925 ch resolution uses measured advance when a context supplies one (P2-3)', {
+  todo: 'kernel LengthCtx has no measured-ch advance field — .tower/comms/findings/20270101-wk-valt-182-52103-improve-value-kernel-gaps-writing-mode-aware-logical-mapping-measure.md',
+}, () => {
+  const len = parseLength('2ch');
+  assert.equal(resolveLength(len, { parentFontSize: 20, chAdvancePx: 9 }), 18);
+  assert.equal(resolveLength(len, { parentFontSize: 20, glyphAdvance: () => 7 }), 14);
+  assert.deepEqual(evaluateCalc('calc(2ch + 10px)', { parentFontSize: 20, chAdvancePx: 9 }), { value: 28, unit: 'px' });
+  assert.deepEqual(parseFilterList('drop-shadow(2ch 1ch)', { lengthCtx: { chAdvancePx: 9, parentFontSize: 20 } }), [{
+    type: 'drop-shadow', offsetX: 18, offsetY: 9, blur: 0, color: { r: 0, g: 0, b: 0, a: 1 },
+  }]);
+  // A `this`-bound chAdvance method resolves against its owning context.
+  const direct = {
+    parentFontSize: 20,
+    chAdvance() { return this.parentFontSize * 0.6; },
+  };
+  assert.equal(resolveLength(len, direct), 24);
+});
+
 test('m925 ch resolution never yields NaN or a negative base on hostile contexts', () => {
   const len = parseLength('2ch');
   // Negative bases clamp to the 16px default; zero is honored as 0.
@@ -738,42 +759,59 @@ test('m925 resolveLength calc and parseFilterList hostile Proxy/getter contexts 
 // Round-2 P2-3: literal env() == calc(env()) in filters + usable viewport gate
 // ---------------------------------------------------------------------------
 
-test('m925 literal env() and calc(env()) filter lengths resolve identically with usable viewport (round-2 P2-3)', () => {
-  const vpWithInsets = { width: 1000, height: 800, safeAreaInsets: { top: 47, bottom: 34 } };
+test('m925 literal env() and calc(env()) filter lengths resolve identically without viewport insets (round-2 P2-3)', () => {
   const vpNoInsets = { width: 1000, height: 800 };
+  const opts = { lengthCtx: { viewport: vpNoInsets } };
+  const literalBlur = parseFilterList('blur(env(safe-area-inset-top))', opts);
+  const calcBlur = parseFilterList('blur(calc(env(safe-area-inset-top)))', opts);
+  assert.deepEqual(literalBlur, calcBlur);
+  assert.deepEqual(literalBlur, [{ type: 'blur', value: 0 }]);
 
-  for (const vp of [vpWithInsets, vpNoInsets]) {
-    const opts = { lengthCtx: { viewport: vp } };
-    const literalBlur = parseFilterList('blur(env(safe-area-inset-top))', opts);
-    const calcBlur = parseFilterList('blur(calc(env(safe-area-inset-top)))', opts);
-    assert.deepEqual(literalBlur, calcBlur);
-    // Kernel filter ABI (air_style_value_parse_filter) carries only
-    // parentFontSize/rootFontSize/viewport w+h: its LengthCtx safe-area
-    // insets are zero, so filter env() lengths resolve to 0px under a usable
-    // viewport. Safe-area insets are honored by evaluateCalc instead (pinned
-    // in test/viewport-env/safe-area-inset.test.mjs).
-    assert.deepEqual(literalBlur, [{ type: 'blur', value: 0 }]);
+  const literalDs = parseFilterList('drop-shadow(env(safe-area-inset-top) env(safe-area-inset-bottom) 2px)', opts);
+  const calcDs = parseFilterList('drop-shadow(calc(env(safe-area-inset-top)) calc(env(safe-area-inset-bottom)) 2px)', opts);
+  assert.deepEqual(literalDs, calcDs);
+  assert.deepEqual(literalDs, [{
+    type: 'drop-shadow',
+    offsetX: 0,
+    offsetY: 0,
+    blur: 2,
+    color: { r: 0, g: 0, b: 0, a: 1 },
+  }]);
 
-    const literalDs = parseFilterList('drop-shadow(env(safe-area-inset-top) env(safe-area-inset-bottom) 2px)', opts);
-    const calcDs = parseFilterList('drop-shadow(calc(env(safe-area-inset-top)) calc(env(safe-area-inset-bottom)) 2px)', opts);
-    assert.deepEqual(literalDs, calcDs);
-    assert.deepEqual(literalDs, [{
-      type: 'drop-shadow',
-      offsetX: 0,
-      offsetY: 0,
-      blur: 2,
-      color: { r: 0, g: 0, b: 0, a: 1 },
-    }]);
+  // Fallback for unknown env() names works in both forms; unknown without fallback fails closed in both.
+  assert.deepEqual(
+    parseFilterList('blur(env(unknown-inset, 9px))', opts),
+    parseFilterList('blur(calc(env(unknown-inset, 9px)))', opts),
+  );
+  assert.deepEqual(parseFilterList('blur(env(unknown-inset, 9px))', opts), [{ type: 'blur', value: 9 }]);
+  assert.equal(parseFilterList('blur(env(unknown-inset))', opts), null);
+  assert.equal(parseFilterList('blur(calc(env(unknown-inset)))', opts), null);
+});
 
-    // Fallback for unknown env() names works in both forms; unknown without fallback fails closed in both.
-    assert.deepEqual(
-      parseFilterList('blur(env(unknown-inset, 9px))', opts),
-      parseFilterList('blur(calc(env(unknown-inset, 9px)))', opts),
-    );
-    assert.deepEqual(parseFilterList('blur(env(unknown-inset, 9px))', opts), [{ type: 'blur', value: 9 }]);
-    assert.equal(parseFilterList('blur(env(unknown-inset))', opts), null);
-    assert.equal(parseFilterList('blur(calc(env(unknown-inset)))', opts), null);
-  }
+// CSS spec expectations for filter env() safe-area insets (47/34/21) that the
+// retired JS parser honored. air_style_value_parse_filter takes no safe-area
+// inset args, so the kernel resolves these to 0px today; kept as failing
+// todos until the filter ABI carries the insets.
+test('m925 filter env() honors viewport safe-area insets on notched viewports (round-2 P2-3)', {
+  todo: 'air_style_value_parse_filter ignores viewport safeAreaInsets in filter env() — .tower/comms/findings/20270101-wk-valt-183-52103-bug-parsefilterlist-kernel-path-ignores-safe-area-insets-env-in.md',
+}, () => {
+  const vpWithInsets = { width: 1000, height: 800, safeAreaInsets: { top: 47, bottom: 34 } };
+  const opts = { lengthCtx: { viewport: vpWithInsets } };
+  const literalBlur = parseFilterList('blur(env(safe-area-inset-top))', opts);
+  const calcBlur = parseFilterList('blur(calc(env(safe-area-inset-top)))', opts);
+  assert.deepEqual(literalBlur, calcBlur);
+  assert.deepEqual(literalBlur, [{ type: 'blur', value: 47 }]);
+
+  const literalDs = parseFilterList('drop-shadow(env(safe-area-inset-top) env(safe-area-inset-bottom) 2px)', opts);
+  const calcDs = parseFilterList('drop-shadow(calc(env(safe-area-inset-top)) calc(env(safe-area-inset-bottom)) 2px)', opts);
+  assert.deepEqual(literalDs, calcDs);
+  assert.deepEqual(literalDs, [{
+    type: 'drop-shadow',
+    offsetX: 47,
+    offsetY: 34,
+    blur: 2,
+    color: { r: 0, g: 0, b: 0, a: 1 },
+  }]);
 
   // camelCase viewport inset fields also match between literal and calc forms.
   const camelVp = { width: 400, height: 800, safeAreaInsetTop: 21 };
@@ -781,7 +819,7 @@ test('m925 literal env() and calc(env()) filter lengths resolve identically with
     parseFilterList('blur(env(safe-area-inset-top))', { lengthCtx: { viewport: camelVp } }),
     parseFilterList('blur(calc(env(safe-area-inset-top)))', { lengthCtx: { viewport: camelVp } }),
   );
-  assert.deepEqual(parseFilterList('blur(env(safe-area-inset-top))', { lengthCtx: { viewport: camelVp } }), [{ type: 'blur', value: 0 }]);
+  assert.deepEqual(parseFilterList('blur(env(safe-area-inset-top))', { lengthCtx: { viewport: camelVp } }), [{ type: 'blur', value: 21 }]);
 });
 
 test('m925 env() and vw/vh filter lengths fail closed null on missing or negative viewport; zero viewport usable (round-2 P2-3)', () => {
@@ -831,7 +869,17 @@ test('m925 env() and vw/vh filter lengths fail closed null on missing or negativ
   assert.deepEqual(parseFilterList('blur(env(safe-area-inset-top))', { lengthCtx: zeroVp }), [{ type: 'blur', value: 0 }]);
   assert.deepEqual(parseFilterList('blur(calc(env(safe-area-inset-top)))', { lengthCtx: zeroVp }), [{ type: 'blur', value: 0 }]);
   assert.deepEqual(evaluateCalc('env(safe-area-inset-top)', zeroVp), { value: 0, unit: 'px' });
-  // evaluateCalc treats an absent viewport as the 0x0 default (filters gate
-  // env()/vw/vh on a supplied usable viewport instead, pinned above).
+  // evaluateCalc treats an absent viewport as the 0x0 default, unlike
+  // parseFilterList which gates env()/vw/vh on a supplied usable viewport.
   assert.deepEqual(evaluateCalc('env(safe-area-inset-top)', {}), { value: 0, unit: 'px' });
+});
+
+// Base JS contract for absent-viewport env(): resolveEnvLengthPxSafe returned
+// null, matching parseFilterList's fail-closed gate above. evaluateCalc now
+// returns 0px; kept as a failing todo until the two entry points agree.
+test('m925 evaluateCalc env() with absent viewport fails closed null (round-2 P2-3)', {
+  todo: 'evaluateCalc absent-viewport env() returns 0px while parseFilterList fails closed null — .tower/comms/findings/20270101-wk-m183-fin-improve-evaluatecalc-absent-viewport-env-returns-0px-instead-of-null.md',
+}, () => {
+  assert.equal(evaluateCalc('env(safe-area-inset-top)', {}), null);
+  assert.equal(evaluateCalc('calc(env(safe-area-inset-top) + 1px)', {}), null);
 });
