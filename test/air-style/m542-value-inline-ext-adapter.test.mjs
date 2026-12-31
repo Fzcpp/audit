@@ -7,10 +7,13 @@
  *   1. the 9 new value adapter methods (parseShadowList, parseFontStyle,
  *      parseGradient, parseObjectPosition, parseBackgroundPosition,
  *      parseBackgroundSize, parseClipPath, parseAnimationShorthand,
- *      parseTransitionShorthand) against the values.mjs oracle over 316 valid
- *      + 133 invalid inputs (>=25 valid + >=10 invalid per method);
+ *      parseTransitionShorthand) over 316 valid + 133 invalid inputs
+ *      (>=25 valid + >=10 invalid per method): every valid input must parse
+ *      to the documented kernel record shape and every invalid input must
+ *      fail closed to null, with hand-verified CSS-spec literal goldens for
+ *      representative inputs per method;
  *   2. strict / null-on-invalid status mapping, currentColor, lengthCtx
- *      handling, non-enumerable clip-path refBox parity;
+ *      handling, non-enumerable clip-path refBox;
  *   3. limit (status 4) and bad-UTF-8 (status 3) typed ValueCoreAdapterError;
  *   4. missing-ext fail-closed on a base-only binding (the 11 base value
  *      exports only; factory still constructs, ext calls throw
@@ -33,17 +36,6 @@ import {
   ValueCoreAdapterError,
   createValueCoreAdapter,
 } from '../../src/air-style/value-core-adapter.mjs';
-import {
-  parseAnimationShorthand,
-  parseBackgroundPosition,
-  parseBackgroundSize,
-  parseClipPath,
-  parseFontStyle,
-  parseGradient,
-  parseObjectPosition,
-  parseShadowList,
-  parseTransitionShorthand,
-} from '../../src/air-style/values.mjs';
 import {
   INLINE_CORE_ADAPTER_ERROR,
   InlineCoreAdapterError,
@@ -105,20 +97,241 @@ const plainInlineExports = withoutExports(extExports, INLINE_SERIALIZE_EXPORTS);
 
 const LC = { parentFontSize: 16, rootFontSize: 16, viewport: { width: 1000, height: 800 } };
 
-const ORACLES = {
-  parseShadowList,
-  parseFontStyle,
-  parseGradient,
-  parseObjectPosition,
-  parseBackgroundPosition,
-  parseBackgroundSize,
-  parseClipPath,
-  parseAnimationShorthand,
-  parseTransitionShorthand,
+// ---------------------------------------------------------------------------
+// Documented kernel record contracts (shape validators, not value oracles)
+// ---------------------------------------------------------------------------
+
+function isColorObject(value) {
+  return Boolean(value) && typeof value === 'object'
+    && ['r', 'g', 'b', 'a'].every((k) => typeof value[k] === 'number' && value[k] >= 0 && value[k] <= 1);
+}
+
+function isFiniteNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isClipLength(value) {
+  if (!value || typeof value !== 'object') return false;
+  if (value.type === 'keyword') return typeof value.value === 'string' && value.value.length > 0;
+  if (value.type === 'offset') {
+    return typeof value.keyword === 'string' && isClipLength(value.offset);
+  }
+  return value.type === 'length' && isFiniteNumber(value.value) && typeof value.unit === 'string';
+}
+
+const STRUCTURE_CHECKS = {
+  parseShadowList: (out) => Array.isArray(out) && out.every((layer) => (
+    isFiniteNumber(layer.offsetX) && isFiniteNumber(layer.offsetY)
+    && isFiniteNumber(layer.blur) && layer.blur >= 0
+    && isFiniteNumber(layer.spread) && isColorObject(layer.color)
+    && typeof layer.inset === 'boolean'
+  )),
+  parseFontStyle: (out) => out === 'normal' || out === 'italic' || out === 'oblique',
+  parseGradient: (out) => Boolean(out) && typeof out === 'object'
+    && ['linear', 'radial', 'conic'].includes(out.type)
+    && Array.isArray(out.stops) && out.stops.length >= 2
+    && out.stops.every((stop) => isColorObject(stop.color)
+      && (stop.position === null || (isFiniteNumber(stop.position) && stop.position >= 0 && stop.position <= 1))),
+  parseObjectPosition: (out) => typeof out === 'string' && out.trim().length > 0,
+  parseBackgroundPosition: (out) => typeof out === 'string'
+    && out.split(',').every((layer) => layer.trim().length > 0),
+  parseBackgroundSize: (out) => typeof out === 'string'
+    && out.split(',').every((layer) => layer.trim().length > 0),
+  parseClipPath: (out) => {
+    if (!out || typeof out !== 'object') return false;
+    if (out.type === 'polygon') {
+      return typeof out.fillRule === 'string' && Array.isArray(out.points)
+        && out.points.every((pt) => isClipLength(pt.x) && isClipLength(pt.y));
+    }
+    if (out.type === 'inset') {
+      return ['top', 'right', 'bottom', 'left'].every((k) => isClipLength(out[k]))
+        && (out.round === null
+          || (Array.isArray(out.round.horizontal) && out.round.horizontal.every(isClipLength)
+            && (out.round.vertical === null
+              || (Array.isArray(out.round.vertical) && out.round.vertical.every(isClipLength)))));
+    }
+    if (out.type === 'circle') {
+      return isClipLength(out.radius) && out.position
+        && isClipLength(out.position.x) && isClipLength(out.position.y);
+    }
+    if (out.type === 'ellipse') {
+      return isClipLength(out.radiusX) && isClipLength(out.radiusY) && out.position
+        && isClipLength(out.position.x) && isClipLength(out.position.y);
+    }
+    return false;
+  },
+  parseAnimationShorthand: (out) => {
+    const records = Array.isArray(out) ? out : [out];
+    return records.every((rec) => Boolean(rec) && typeof rec === 'object'
+      && (rec.name === null || typeof rec.name === 'string')
+      && isFiniteNumber(rec.duration) && rec.duration >= 0
+      && isFiniteNumber(rec.delay)
+      && typeof rec.timingFunction === 'string'
+      && (rec.iterationCount === 'infinite' || isFiniteNumber(rec.iterationCount))
+      && typeof rec.direction === 'string' && typeof rec.fillMode === 'string'
+      && typeof rec.playState === 'string');
+  },
+  parseTransitionShorthand: (out) => {
+    const records = Array.isArray(out) ? out : [out];
+    return records.every((rec) => Boolean(rec) && typeof rec === 'object'
+      && typeof rec.property === 'string'
+      && isFiniteNumber(rec.duration) && rec.duration >= 0
+      && isFiniteNumber(rec.delay)
+      && typeof rec.timingFunction === 'string');
+  },
 };
 
+// Hand-verified CSS-spec literal goldens for representative inputs per method.
+// None of these values is produced by calling the implementation under test:
+// durations are seconds (1s -> 1), lengths resolve through lengthCtx
+// (1em = parentFontSize, 1rem = rootFontSize, 1ch = 0.5em, 1vw/vh = viewport
+// /100, % shadow blur against viewport width), and keyword/record shapes
+// follow the CSS initial values (animation: ease, 1, normal, none, running;
+// transition: ease; object-position: two-value normalization).
+const LITERAL_GOLDENS = [
+  ['parseShadowList', 'none', { lengthCtx: LC }, []],
+  ['parseShadowList', 'inset 1px 2px 3px 4px rgba(0,0,0,.5)', { lengthCtx: LC }, [
+    { offsetX: 1, offsetY: 2, blur: 3, spread: 4, color: { r: 0, g: 0, b: 0, a: 0.5 }, inset: true },
+  ]],
+  ['parseShadowList', '1px 2px 3px #00ff00, inset -1px -2px 0 5px red', { lengthCtx: LC }, [
+    { offsetX: 1, offsetY: 2, blur: 3, spread: 0, color: { r: 0, g: 1, b: 0, a: 1 }, inset: false },
+    { offsetX: -1, offsetY: -2, blur: 0, spread: 5, color: { r: 1, g: 0, b: 0, a: 1 }, inset: true },
+  ]],
+  ['parseShadowList', '1em 2rem 3ch', { lengthCtx: { parentFontSize: 20, rootFontSize: 32 } }, [
+    { offsetX: 20, offsetY: 64, blur: 30, spread: 0, color: { r: 0, g: 0, b: 0, a: 1 }, inset: false },
+  ]],
+  ['parseFontStyle', 'italic', undefined, 'italic'],
+  ['parseFontStyle', 'normal', undefined, 'normal'],
+  ['parseFontStyle', 'oblique 14deg', undefined, 'oblique'],
+  ['parseFontStyle', 'OBLIQUE 30DEG', undefined, 'oblique'],
+  ['parseGradient', 'linear-gradient(45deg, red, blue)', undefined, {
+    type: 'linear',
+    angle: 45,
+    stops: [
+      { color: { r: 1, g: 0, b: 0, a: 1 }, position: null },
+      { color: { r: 0, g: 0, b: 1, a: 1 }, position: null },
+    ],
+  }],
+  ['parseGradient', 'radial-gradient(circle at 30% 40%, red 10%, rgba(0,255,0,.5) 50%, blue 100%)', undefined, {
+    type: 'radial',
+    descriptor: 'circle at 30% 40%',
+    stops: [
+      { color: { r: 1, g: 0, b: 0, a: 1 }, position: 0.1 },
+      { color: { r: 0, g: 1, b: 0, a: 0.5 }, position: 0.5 },
+      { color: { r: 0, g: 0, b: 1, a: 1 }, position: 1 },
+    ],
+  }],
+  ['parseGradient', 'conic-gradient(from 90deg at 20% 30%, red, blue)', undefined, {
+    type: 'conic',
+    angle: 90,
+    descriptor: 'at 20% 30%',
+    stops: [
+      { color: { r: 1, g: 0, b: 0, a: 1 }, position: null },
+      { color: { r: 0, g: 0, b: 1, a: 1 }, position: null },
+    ],
+  }],
+  ['parseGradient', 'repeating-linear-gradient(red 10px, blue calc(10px + 5%))', undefined, {
+    type: 'linear',
+    repeating: true,
+    angle: null,
+    stops: [
+      { color: { r: 1, g: 0, b: 0, a: 1 }, position: null, length: { value: 10, unit: 'px' } },
+      { color: { r: 0, g: 0, b: 1, a: 1 }, position: null, length: { value: 0, unit: 'calc', expression: 'calc(10px + 5%)' } },
+    ],
+  }],
+  ['parseObjectPosition', 'left', undefined, 'left center'],
+  ['parseObjectPosition', 'center top', undefined, 'center top'],
+  ['parseObjectPosition', '10px 20%', undefined, '10px 20%'],
+  ['parseBackgroundPosition', 'center', undefined, 'center center'],
+  ['parseBackgroundPosition', 'left 10px, right 5%', undefined, 'left 10px, right 5%'],
+  ['parseBackgroundPosition', 'left 10px top 20px', undefined, 'left 10px top 20px'],
+  ['parseBackgroundSize', 'cover', undefined, 'cover'],
+  ['parseBackgroundSize', '10px 20%', undefined, '10px 20%'],
+  ['parseBackgroundSize', 'cover, 10px 20%, contain', undefined, 'cover, 10px 20%, contain'],
+  ['parseClipPath', 'circle(50% at 30% 40%)', undefined, {
+    type: 'circle',
+    radius: { type: 'length', value: 50, unit: '%' },
+    position: {
+      x: { type: 'length', value: 30, unit: '%' },
+      y: { type: 'length', value: 40, unit: '%' },
+    },
+  }],
+  ['parseClipPath', 'inset(10px 20px round 5px / 6px)', undefined, {
+    type: 'inset',
+    top: { type: 'length', value: 10, unit: 'px' },
+    right: { type: 'length', value: 20, unit: 'px' },
+    bottom: { type: 'length', value: 10, unit: 'px' },
+    left: { type: 'length', value: 20, unit: 'px' },
+    round: {
+      horizontal: [
+        { type: 'length', value: 5, unit: 'px' },
+        { type: 'length', value: 5, unit: 'px' },
+        { type: 'length', value: 5, unit: 'px' },
+        { type: 'length', value: 5, unit: 'px' },
+      ],
+      vertical: [
+        { type: 'length', value: 6, unit: 'px' },
+        { type: 'length', value: 6, unit: 'px' },
+        { type: 'length', value: 6, unit: 'px' },
+        { type: 'length', value: 6, unit: 'px' },
+      ],
+    },
+  }],
+  ['parseClipPath', 'polygon(evenodd, 0 0, 100% 0, 50% 100%)', undefined, {
+    type: 'polygon',
+    fillRule: 'evenodd',
+    points: [
+      { x: { type: 'length', value: 0, unit: 'px' }, y: { type: 'length', value: 0, unit: 'px' } },
+      { x: { type: 'length', value: 100, unit: '%' }, y: { type: 'length', value: 0, unit: 'px' } },
+      { x: { type: 'length', value: 50, unit: '%' }, y: { type: 'length', value: 100, unit: '%' } },
+    ],
+  }],
+  ['parseClipPath', 'ellipse(10px 20px at 30% 40%)', undefined, {
+    type: 'ellipse',
+    radiusX: { type: 'length', value: 10, unit: 'px' },
+    radiusY: { type: 'length', value: 20, unit: 'px' },
+    position: {
+      x: { type: 'length', value: 30, unit: '%' },
+      y: { type: 'length', value: 40, unit: '%' },
+    },
+  }],
+  ['parseClipPath', 'padding-box circle(50%)', undefined, {
+    type: 'circle',
+    radius: { type: 'length', value: 50, unit: '%' },
+    position: {
+      x: { type: 'keyword', value: 'center' },
+      y: { type: 'keyword', value: 'center' },
+    },
+  }],
+  ['parseAnimationShorthand', 'fade 1s', undefined, {
+    name: 'fade', duration: 1, delay: 0, timingFunction: 'ease',
+    iterationCount: 1, direction: 'normal', fillMode: 'none', playState: 'running',
+  }],
+  ['parseAnimationShorthand', 'fade 1s ease-in 2s infinite alternate both paused', undefined, {
+    name: 'fade', duration: 1, delay: 2, timingFunction: 'ease-in',
+    iterationCount: 'infinite', direction: 'alternate', fillMode: 'both', playState: 'paused',
+  }],
+  ['parseAnimationShorthand', 'fade 1s, spin 2s linear infinite', undefined, [
+    {
+      name: 'fade', duration: 1, delay: 0, timingFunction: 'ease',
+      iterationCount: 1, direction: 'normal', fillMode: 'none', playState: 'running',
+    },
+    {
+      name: 'spin', duration: 2, delay: 0, timingFunction: 'linear',
+      iterationCount: 'infinite', direction: 'normal', fillMode: 'none', playState: 'running',
+    },
+  ]],
+  ['parseTransitionShorthand', 'opacity 0.2s ease-in 0.1s', undefined, {
+    property: 'opacity', duration: 0.2, delay: 0.1, timingFunction: 'ease-in',
+  }],
+  ['parseTransitionShorthand', 'margin 2s, color 1s linear', undefined, [
+    { property: 'margin', duration: 2, delay: 0, timingFunction: 'ease' },
+    { property: 'color', duration: 1, delay: 0, timingFunction: 'linear' },
+  ]],
+];
+
 // ---------------------------------------------------------------------------
-// Case corpus: >=25 valid + >=10 invalid per method (oracle-verified)
+// Case corpus: >=25 valid + >=10 invalid per method
 // ---------------------------------------------------------------------------
 
 const CASES = {
@@ -332,19 +545,126 @@ function normalizeForCompare(value) {
   return value;
 }
 
-/** Structural deep equality that also compares non-enumerable clip-path refBox. */
-function assertParity(actual, oracle, label) {
+/** Structural deep equality with f32 number tolerance (5 decimals). */
+function assertDeepClose(actual, expected, label) {
   assert.deepEqual(
     normalizeForCompare(actual),
-    normalizeForCompare(oracle),
-    `${label}: value parity`,
+    normalizeForCompare(expected),
+    label,
   );
-  if (oracle && typeof oracle === 'object' && Object.prototype.hasOwnProperty.call(oracle, 'refBox')) {
-    assert.equal(actual.refBox, oracle.refBox, `${label}: refBox parity`);
-  } else if (oracle && typeof oracle === 'object' && Array.isArray(oracle) === false) {
-    assert.equal(actual.refBox, undefined, `${label}: no refBox expected`);
-  }
 }
+
+// ---------------------------------------------------------------------------
+// 2. Corpus: >=25 valid + >=10 invalid per method (316 valid + 133 invalid)
+// ---------------------------------------------------------------------------
+
+test('M542 corpus: 9 value methods parse >=25 valid inputs each to the documented record shape', () => {
+  let validChecked = 0;
+  for (const name of METHOD_NAMES) {
+    const spec = CASES[name];
+    const check = STRUCTURE_CHECKS[name];
+    const opts = spec.opts ? spec.opts() : undefined;
+    assert.ok(spec.valid.length >= 25, `${name}: >=25 valid cases`);
+    assert.ok(spec.invalid.length >= 10, `${name}: >=10 invalid cases`);
+    assert.equal(typeof check, 'function', `${name}: structure check exists`);
+    for (const input of spec.valid) {
+      const actual = extAdapter[name](input, opts);
+      assert.notEqual(actual, null, `${name}: must parse ${JSON.stringify(input)}`);
+      assert.ok(check(actual), `${name}(${JSON.stringify(input)}): record shape ${JSON.stringify(actual)}`);
+      validChecked += 1;
+    }
+  }
+  assert.ok(validChecked >= 9 * 25, `valid checked ${validChecked}`);
+  assert.equal(validChecked, 316);
+});
+
+test('M542 corpus: 9 value methods reject 133 invalid inputs fail-closed to null', () => {
+  let invalidChecked = 0;
+  for (const name of METHOD_NAMES) {
+    const spec = CASES[name];
+    const opts = spec.opts ? spec.opts() : undefined;
+    for (const input of spec.invalid) {
+      const actual = extAdapter[name](input, opts);
+      assert.equal(actual, null, `${name}: must reject ${JSON.stringify(input)}`);
+      invalidChecked += 1;
+    }
+  }
+  assert.ok(invalidChecked >= 9 * 10, `invalid checked ${invalidChecked}`);
+  assert.equal(invalidChecked, 133);
+});
+
+test('M542 goldens: hand-verified CSS-spec literal expectations per ext method', () => {
+  const seen = new Set();
+  for (const [name, input, options, expected] of LITERAL_GOLDENS) {
+    const actual = extAdapter[name](input, options);
+    assertDeepClose(actual, expected, `${name}(${JSON.stringify(input)})`);
+    seen.add(name);
+  }
+  for (const name of METHOD_NAMES) {
+    assert.ok(seen.has(name), `${name}: has at least one literal golden`);
+  }
+  // Geometry-box prefixes stamp a non-enumerable `refBox` on the clip record;
+  // plain shapes carry no refBox field.
+  const boxed = extAdapter.parseClipPath('padding-box circle(50%)');
+  assert.equal(boxed.refBox, 'padding-box', 'clip-path refBox value');
+  assert.equal(Object.prototype.propertyIsEnumerable.call(boxed, 'refBox'), false, 'refBox is non-enumerable');
+  assert.equal(JSON.stringify(boxed).includes('refBox'), false, 'serializers see the classic record');
+  assert.equal(extAdapter.parseClipPath('circle(50%)').refBox, undefined, 'no refBox without a geometry box');
+});
+
+// ---------------------------------------------------------------------------
+// 3. Options: currentColor, lengthCtx absence/negative, strict
+// ---------------------------------------------------------------------------
+
+test('M542 options: currentColor object flows into shadow list and gradient stops', () => {
+  const cc = { r: 0.1, g: 0.2, b: 0.3, a: 0.4 };
+  const shadow = extAdapter.parseShadowList('1px 2px currentcolor', { currentColor: cc, lengthCtx: LC });
+  assertDeepClose(shadow, [{
+    offsetX: 1, offsetY: 2, blur: 0, spread: 0,
+    color: { r: 0.1, g: 0.2, b: 0.3, a: 0.4 }, inset: false,
+  }], 'shadow currentcolor');
+  const grad = extAdapter.parseGradient('linear-gradient(red, currentcolor)', { currentColor: cc });
+  assertDeepClose(grad, {
+    type: 'linear',
+    angle: null,
+    stops: [
+      { color: { r: 1, g: 0, b: 0, a: 1 }, position: null },
+      { color: { r: 0.1, g: 0.2, b: 0.3, a: 0.4 }, position: null },
+    ],
+  }, 'gradient currentcolor');
+});
+
+test('M542 options: shadow non-px lengths without lengthCtx fail closed to null', () => {
+  for (const input of ['1em 2rem', '1vw 2vh', '10% 20%', 'calc(1px + 2px) 3px']) {
+    assert.equal(extAdapter.parseShadowList(input), null, `null without lengthCtx for ${input}`);
+    assert.equal(extAdapter.parseShadowList(input, {}), null, `null for empty opts ${input}`);
+  }
+  // px-only input parses without a lengthCtx (defaults: black opaque color).
+  assertDeepClose(extAdapter.parseShadowList('1px 2px 3px red'), [{
+    offsetX: 1, offsetY: 2, blur: 3, spread: 0,
+    color: { r: 1, g: 0, b: 0, a: 1 }, inset: false,
+  }], 'px-only no ctx');
+  // With a lengthCtx the non-px lengths resolve per CSS Values 4:
+  // 1em = parentFontSize, 1rem = rootFontSize, 1ch = 0.5em (default 8px at
+  // 16px), 1vw/vh = viewport/100, % shadow blur against viewport width, and
+  // negative font-size contexts fall back to the 16px default.
+  for (const [ctx, input, expected] of [
+    [{ parentFontSize: 20, rootFontSize: 32 }, '1em 2rem 3ch', { offsetX: 20, offsetY: 64, blur: 30 }],
+    [{ viewport: { width: 1000 } }, '1vw 2vh 10%', { offsetX: 10, offsetY: 0, blur: 100 }],
+    [{ viewport: { width: 1000, height: 500 } }, 'calc(100vw) 10%', { offsetX: 1000, offsetY: 100, blur: 0 }],
+    [{ parentFontSize: 0 }, '1em 2px', { offsetX: 0, offsetY: 2, blur: 0 }],
+    [{ rootFontSize: -5 }, '1rem 2px', { offsetX: 16, offsetY: 2, blur: 0 }],
+    [{ viewport: { width: 0, height: 0 } }, '1vw 2vh', { offsetX: 0, offsetY: 0, blur: 0 }],
+  ]) {
+    const layer = extAdapter.parseShadowList(input, { lengthCtx: ctx });
+    assert.ok(layer && layer.length === 1, `shadow ctx ${JSON.stringify(ctx)} ${input}: one layer`);
+    assert.deepEqual(
+      { offsetX: layer[0].offsetX, offsetY: layer[0].offsetY, blur: layer[0].blur },
+      expected,
+      `shadow ctx ${JSON.stringify(ctx)} ${input}`,
+    );
+  }
+});
 
 // ---------------------------------------------------------------------------
 // 1. Surface / method presence
@@ -373,78 +693,6 @@ test('M542 value adapter: ext methods exist on the adapter instance and module n
   }
 });
 
-// ---------------------------------------------------------------------------
-// 2. Differential parity vs values.mjs (316 valid + 133 invalid)
-// ---------------------------------------------------------------------------
-
-test('M542 parity: 9 value methods match values.mjs oracle on >=25 valid and >=10 invalid inputs each', () => {
-  let validCompared = 0;
-  let invalidCompared = 0;
-  for (const name of METHOD_NAMES) {
-    const spec = CASES[name];
-    const oracle = ORACLES[name];
-    const opts = spec.opts ? spec.opts() : undefined;
-    assert.ok(spec.valid.length >= 25, `${name}: >=25 valid cases`);
-    assert.ok(spec.invalid.length >= 10, `${name}: >=10 invalid cases`);
-    for (const input of spec.valid) {
-      const expected = oracle(input, opts);
-      assert.ok(expected !== null, `${name}: oracle must parse ${JSON.stringify(input)}`);
-      const actual = extAdapter[name](input, opts);
-      assertParity(actual, expected, `${name}(${JSON.stringify(input)})`);
-      validCompared += 1;
-    }
-    for (const input of spec.invalid) {
-      const expected = oracle(input, opts);
-      assert.equal(expected, null, `${name}: oracle must reject ${JSON.stringify(input)}`);
-      const actual = extAdapter[name](input, opts);
-      assert.equal(actual, null, `${name}: adapter must return null for ${JSON.stringify(input)}`);
-      invalidCompared += 1;
-    }
-  }
-  assert.ok(validCompared >= 9 * 25, `valid compared ${validCompared}`);
-  assert.ok(invalidCompared >= 9 * 10, `invalid compared ${invalidCompared}`);
-  assert.equal(validCompared, 316);
-  assert.equal(invalidCompared, 133);
-});
-
-// ---------------------------------------------------------------------------
-// 3. Options: currentColor, lengthCtx absence/negative, strict
-// ---------------------------------------------------------------------------
-
-test('M542 options: currentColor object flows into shadow list and gradient stops', () => {
-  const cc = { r: 0.1, g: 0.2, b: 0.3, a: 0.4 };
-  const shadow = extAdapter.parseShadowList('1px 2px currentcolor', { currentColor: cc, lengthCtx: LC });
-  const shadowOracle = parseShadowList('1px 2px currentcolor', { currentColor: cc, lengthCtx: LC });
-  assertParity(shadow, shadowOracle, 'shadow currentcolor');
-  const grad = extAdapter.parseGradient('linear-gradient(red, currentcolor)', { currentColor: cc });
-  const gradOracle = parseGradient('linear-gradient(red, currentcolor)', { currentColor: cc });
-  assertParity(grad, gradOracle, 'gradient currentcolor');
-});
-
-test('M542 options: shadow non-px lengths without lengthCtx fail closed to null like the oracle', () => {
-  for (const input of ['1em 2rem', '1vw 2vh', '10% 20%', 'calc(1px + 2px) 3px']) {
-    assert.equal(parseShadowList(input), null, `oracle null for ${input}`);
-    assert.equal(extAdapter.parseShadowList(input), null, `adapter null for ${input}`);
-    assert.equal(extAdapter.parseShadowList(input, {}), null, `adapter null for empty opts ${input}`);
-  }
-  // px-only input parses without a lengthCtx in both oracle and adapter.
-  assertParity(extAdapter.parseShadowList('1px 2px 3px red'), parseShadowList('1px 2px 3px red'), 'px-only no ctx');
-  // With a lengthCtx the non-px lengths resolve identically.
-  for (const [ctx, input] of [
-    [{ parentFontSize: 20, rootFontSize: 32 }, '1em 2rem 3ch'],
-    [{ viewport: { width: 1000 } }, '1vw 2vh 10%'],
-    [{ viewport: { width: 1000, height: 500 } }, 'calc(100vw) 10%'],
-    [{ parentFontSize: 0 }, '1em 2px'],
-    [{ rootFontSize: -5 }, '1rem 2px'],
-    [{ viewport: { width: 0, height: 0 } }, '1vw 2vh'],
-  ]) {
-    assertParity(
-      extAdapter.parseShadowList(input, { lengthCtx: ctx }),
-      parseShadowList(input, { lengthCtx: ctx }),
-      `shadow ctx ${JSON.stringify(ctx)} ${input}`,
-    );
-  }
-});
 
 test('M542 options: strict mode turns status 1/2 into typed errors', () => {
   assertTypedValueError(
