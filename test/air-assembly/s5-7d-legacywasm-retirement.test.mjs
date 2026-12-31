@@ -1,19 +1,19 @@
-// S5-7d (M486): legacy standalone-wasm retirement and tools dist-v5 pin.
+// S5-7d (M486) + ADR-033 terminal ABI5 core contract:
 //
 // 1. The browser-adapter / build-game-adapter / sample-runner tools pin the
 //    unified core at `crates/audit-core/dist-v5/audit_core.wasm` (ABI v5,
-//    required capabilities 0x3fffffe), and the adapter loads the committed
-//    dist-v5 artifact while rejecting the retired dist-v3 one.
+//    required capabilities 0x7ffffffe), and the adapter loads the committed
+//    dist-v5 artifact while rejecting synthetic non-ABI5 / malformed wasm.
 // 2. `createAir1RuntimeAssembly` rejects the legacy `legacyWasm` opt-in and
 //    the standalone `layoutWasmUrl` (top-level or layoutOptions) fail-closed
 //    with typed `AIR_ASSEMBLY_INVALID_OPTIONS`, never fetches the standalone
-//    `audit_layout_kernel.wasm`, and fails closed `AIR_ASSEMBLY_LAYOUT_WASM_FAILED`
-//    when no unified-core layout source is supplied.
+//    `audit_layout_kernel.wasm`, and fails closed with a typed
+//    `AirAssemblyError` when no unified-core layout source is supplied.
 // 3. `createAirGameBoot` rejects `legacyWasm` and `layoutWasmUrl` fail-closed
 //    with typed `AIR_WEB_BOOT_INVALID_OPTIONS`; the retired
 //    `resolveLayoutKernelUrl*` exports stay importable but throw typed errors.
-// 4. The unified core layout path still resolves padding-box clip insets from
-//    the StyleRecord v2 row (the last v1 readStyle call is gone).
+// 4. The unified core layout path resolves padding-box clip insets from the
+//    StyleRecord row with no standalone layout fetch.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -22,7 +22,6 @@ import { fileURLToPath } from 'node:url';
 
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/index.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
-import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import {
   createAirGameBoot,
   resolveLayoutKernelUrl,
@@ -51,18 +50,15 @@ import {
   createAir1RuntimeAssembly,
   createFakePlatform,
   createMockGL2,
-  readLayoutWasm,
 } from './helpers.mjs';
 import { createFakeEnv } from '../air-web-boot/helpers.mjs';
-import {
-  clearDefaultLayoutWasmExports,
-  setDefaultLayoutWasmSource,
-} from '../../src/air-layout/rust-layout.mjs';
+import { clearDefaultLayoutWasmExports } from '../../src/air-layout/rust-layout.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const EMPTY_RULES = bakeCssTextsToPrecompiledTable([]).bytes;
 const BASE = 'https://games.test/s5-7d/index.html';
+const ABI5_CAPS = 0x7ffffffe;
 
 function readDist(rel) {
   const buf = fs.readFileSync(path.join(AUDIT_ROOT, ...rel.split('/')));
@@ -107,14 +103,58 @@ function expectAssemblyError(fn, code) {
   return caught;
 }
 
+function leb(value) {
+  const out = [];
+  let v = value >>> 0;
+  do {
+    let b = v & 0x7f;
+    v >>>= 7;
+    if (v) b |= 0x80;
+    out.push(b);
+  } while (v);
+  return out;
+}
+
+function wasmString(text) {
+  const bytes = Array.from(Buffer.from(text, 'utf8'));
+  return [...leb(bytes.length), ...bytes];
+}
+
+function wasmSection(id, payload) {
+  return [id, ...leb(payload.length), ...payload];
+}
+
+function syntheticCoreWasm(abi, caps = ABI5_CAPS) {
+  const type = wasmSection(1, [1, 0x60, 0, 1, 0x7f]);
+  const funcs = wasmSection(3, [2, 0, 0]);
+  const memory = wasmSection(5, [1, 0, 1]);
+  const exp = [3];
+  const pushExport = (name, kind, index) => { exp.push(...wasmString(name), kind, ...leb(index)); };
+  pushExport('memory', 2, 0);
+  pushExport('air_core_abi_version', 0, 0);
+  pushExport('air_core_capabilities', 0, 1);
+  const exportsSection = wasmSection(7, exp);
+  const body0 = [0, 0x41, ...leb(abi), 0x0b];
+  const body1 = [0, 0x41, ...leb(caps), 0x0b];
+  const code = wasmSection(10, [
+    2,
+    ...leb(body0.length), ...body0,
+    ...leb(body1.length), ...body1,
+  ]);
+  return new Uint8Array([
+    0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+    ...type, ...funcs, ...memory, ...exportsSection, ...code,
+  ]);
+}
+
 // ---------------------------------------------------------------------------
-// 1. Tools pin dist-v5 / ABI 5 / capabilities 0x3fffffe
+// 1. Tools pin dist-v5 / ABI 5 / capabilities 0x7ffffffe
 // ---------------------------------------------------------------------------
 
-test('S5-7d tools pin the unified core at dist-v5 with ABI 5 and capabilities 0x3fffffe', () => {
+test('S5-7d tools pin the unified core at dist-v5 with ABI 5 and capabilities 0x7ffffffe', () => {
   assert.equal(ADAPTER_CORE_WASM_REL_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
   assert.equal(ADAPTER_CORE_ABI_VERSION, 5);
-  assert.equal(ADAPTER_CORE_REQUIRED_CAPABILITIES, 0x3fffffe);
+  assert.equal(ADAPTER_CORE_REQUIRED_CAPABILITIES, 0x7ffffffe);
   assert.equal(BUILD_CORE_WASM_REL_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
   assert.equal(BUILD_CORE_WASM_BR_REL_PATH, 'crates/audit-core/dist-v5/audit_core.wasm.br');
   assert.equal(SAMPLE_CORE_WASM_PATH, '/crates/audit-core/dist-v5/audit_core.wasm');
@@ -125,15 +165,25 @@ test('S5-7d tools pin the unified core at dist-v5 with ABI 5 and capabilities 0x
   assert.equal(urls.coreBrUrl, `${urls.coreUrl}.br`);
 });
 
-test('S5-7d adapter loads the committed dist-v5 core and rejects the retired dist-v3 artifact', async () => {
+test('S5-7d adapter loads the committed dist-v5 core and rejects non-ABI5 or malformed wasm', async () => {
   const v5 = readDist('crates/audit-core/dist-v5/audit_core.wasm');
   const handle = await loadAdapterCoreWasm(v5);
   assert.equal(handle.exports.air_core_abi_version(), 5);
-  assert.equal(handle.capabilities >>> 0, 0x3fffffe);
+  assert.equal(handle.capabilities >>> 0, ABI5_CAPS);
 
-  const v3 = readDist('crates/audit-core/dist-v3/audit_core.wasm');
+  for (const abi of [1, 2, 3, 4, 6]) {
+    const bytes = syntheticCoreWasm(abi, ABI5_CAPS);
+    const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
+    assert.equal(inst.exports.air_core_abi_version(), abi);
+    await assert.rejects(
+      () => loadAdapterCoreWasm(bytes),
+      (err) => err && err.name === 'AirAdapterError' && err.code === 'ADAPTER_CORE_WASM_LOAD_FAILED',
+      `synthetic abi ${abi} must be rejected by the adapter loader`,
+    );
+  }
+
   await assert.rejects(
-    () => loadAdapterCoreWasm(v3),
+    () => loadAdapterCoreWasm(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x02, 0x03])),
     (err) => err && err.name === 'AirAdapterError' && err.code === 'ADAPTER_CORE_WASM_LOAD_FAILED',
   );
 });
@@ -228,16 +278,16 @@ test('S5-7d retired resolveLayoutKernelUrl* exports stay importable but throw ty
 });
 
 // ---------------------------------------------------------------------------
-// 4. Unified core path: v2 row drives clip reference insets; boot core loads
+// 4. Unified core path: StyleRecord drives clip insets; boot core loads
 // ---------------------------------------------------------------------------
 
 test('S5-7d assembly kernel clip resolves on unified core from StyleRecord v2 row with no standalone layout fetch', async () => {
   const core = loadCoreWasm({ wasmBytes: readDist('crates/audit-core/dist-v5/audit_core.wasm'), abi: 5 });
   const platform = createFakePlatform({ gl: createMockGL2({}), viewport: { width: 300, height: 200, dpr: 1 } });
-  const doc = buildDocumentFromHtml('<div id="inset" style="width:100px;height:60px;padding:10px;border:5px solid #000000;background:#00ff00;clip-path:inset(2px)"></div>');
+  const html = '<div id="inset" style="width:100px;height:60px;padding:10px;border:5px solid #000000;background:#00ff00;clip-path:inset(2px)"></div>';
   const handle = createAir1RuntimeAssembly({
     platform,
-    doc,
+    html,
     precompiledRules: EMPTY_RULES,
     styleKernelMode: 'kernel',
     renderPlanMode: 'kernel',
@@ -253,13 +303,14 @@ test('S5-7d assembly kernel clip resolves on unified core from StyleRecord v2 ro
       return original.call(handle.renderer, input, packed, ctx);
     };
     assert.equal(handle.renderFrame(10).rendered, true);
-    const resolved = handle.styleResolver.resolveTree(doc);
-    const rows = resolved && resolved.stylesV2
-      ? (resolved.stylesV2 instanceof Map ? Array.from(resolved.stylesV2.values()) : Array.from(resolved.stylesV2))
-      : [];
-    const f32At = (row, idx) => new Float32Array(new Uint32Array([row[idx] >>> 0]).buffer)[0];
-    assert.ok(rows.some((row) => row[27] === 1 && f32At(row, 28) === 10 && row[35] === 1 && f32At(row, 36) === 5), 'v2 row carries px padding/border widths');
-    const clipTable = plans[0].clipTable || (plans[1] && plans[1].clipTable) || null;
+    const resolved = handle.styleResolver.resolveTree(handle.root);
+    const insetNode = handle.doc.getElementById('inset');
+    const row = handle.styleResolver.getStyleRecordV2(insetNode) || (resolved && resolved.stylesV2 && resolved.stylesV2.get(insetNode)) || null;
+    assert.ok(row, 'resolved StyleRecord v2 row for #inset');
+    assert.equal(Array.from(row).join(','), Array.from(resolved.stylesV2.get(insetNode)).join(','), 'resolveTree row matches getStyleRecordV2');
+    const f32At = (r, idx) => new Float32Array(new Uint32Array([r[idx] >>> 0]).buffer)[0];
+    assert.ok(row[27] === 1 && f32At(row, 28) === 10 && row[35] === 1 && f32At(row, 36) === 5, 'row carries px padding/border widths');
+    const clipTable = (plans[0] && plans[0].clipTable) || (plans[1] && plans[1].clipTable) || null;
     assert.ok(clipTable && clipTable.shapeCount >= 1, 'kernel clip table has clip shapes');
     const clipped = plans[0].items.filter((item) => (item.flags & 128) !== 0 && item.auxHandle >= 0);
     assert.equal(clipped.length, 1, 'element staged with kernel CLIP_PATH flag and clip slot');
@@ -285,8 +336,8 @@ test('S5-7d real boot loads the dist-v5 unified core and forwards it to the asse
         return Promise.reject(new Error(`404 ${url}`));
       },
       options: {
-        html: '<html><body><div id="box" style="width:120px;height:40px;background:#ff0000"></div></body></html>',
-        precompiledRules: EMPTY_RULES,
+        html: '<html><body><div id="box" class="box"></div></body></html>',
+        precompiledRules: bakeCssTextsToPrecompiledTable(['.box { width:120px;height:40px;background:#ff0000 }']).bytes,
         keyframes: [],
         fontAsset: testFontAsset(),
         styleKernelMode: 'kernel',
@@ -296,7 +347,7 @@ test('S5-7d real boot loads the dist-v5 unified core and forwards it to the asse
     await boot.init();
     assert.ok(boot.core, 'default boot loads the dist-v5 unified core');
     assert.equal(boot.core.exports.air_core_abi_version(), 5);
-    assert.equal(boot.core.capabilities >>> 0, 0x3fffffe);
+    assert.equal(boot.core.capabilities >>> 0, ABI5_CAPS);
     assert.deepEqual(calls, [coreUrl], 'only the dist-v5 core candidate is fetched');
     assert.equal(calls.some((url) => url.includes('audit_layout_kernel')), false);
     const frame = boot.render(16);
