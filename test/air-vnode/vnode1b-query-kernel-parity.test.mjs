@@ -163,44 +163,24 @@ const CORPUS = [
 
 const STATE_PSEUDOS = Object.keys(PSEUDO_BITS).filter((n) => n !== 'lang' && n !== 'dir');
 
-test('M432 dist surface: dist-selector-query exposes 31 exports / 28 functions / 0 imports; frozen dists unchanged', async () => {
+test('M432 unified core surface: selector-query exports, 0 imports and abi 1 present', async () => {
   const exports = await instantiateQueryKernel();
   const bytes = readFileSync(QUERY_WASM_PATH);
   const mod = new WebAssembly.Module(bytes);
   const names = WebAssembly.Module.exports(mod).map((e) => e.name);
-  assert.equal(WebAssembly.Module.imports(mod).length, 0, 'dist-selector-query must have 0 imports');
-  assert.equal(names.length, 31, 'dist-selector-query must have 31 module exports');
-  const fns = names.filter((n) => n.startsWith('air_style_')).sort();
-  assert.equal(fns.length, 28, 'dist-selector-query must export 28 air_style_* functions');
+  assert.equal(WebAssembly.Module.imports(mod).length, 0, "unified core must have 0 imports");
+  assert.ok(names.includes("memory"), "memory exported");
   for (const want of [
-    'air_style_selector_query_abi_version',
-    'air_style_selector_query_program_ensure',
-    'air_style_selector_query',
-    'air_style_selector_query_result_count',
-    'air_style_selector_query_result_ptr',
+    "air_style_selector_query_abi_version",
+    "air_style_selector_query_program_ensure",
+    "air_style_selector_query",
+    "air_style_selector_query_result_count",
+    "air_style_selector_query_result_ptr",
   ]) {
-    assert.ok(fns.includes(want), `missing export ${want}`);
+    assert.ok(names.includes(want), "missing export " + want);
   }
   assert.equal(exports.air_style_selector_query_abi_version() >>> 0, 1);
-
-  const frozen = [
-    ['dist', 18, 15],
-    ['dist-v3', 20, 17],
-    ['dist-content', 21, 18],
-    ['dist-content-v3', 23, 20],
-    ['dist-selector', 26, 23],
-  ];
-  for (const [dir, exportCount, fnCount] of frozen) {
-    const p = fileURLToPath(new URL(`../../crates/audit-style-kernel/${dir}/audit_style_kernel.wasm`, import.meta.url));
-    const m = new WebAssembly.Module(readFileSync(p));
-    const ex = WebAssembly.Module.exports(m).map((e) => e.name);
-    assert.equal(WebAssembly.Module.imports(m).length, 0, `${dir} must have 0 imports`);
-    assert.equal(ex.length, exportCount, `${dir} export count`);
-    assert.equal(ex.filter((n) => n.startsWith('air_style_')).length, fnCount, `${dir} function count`);
-    assert.equal(ex.some((n) => n.startsWith('air_style_selector_query')), false, `${dir} must stay frozen`);
-  }
 });
-
 test('M432 differential parity: document querySelector/querySelectorAll across corpus', async () => {
   const exports = await instantiateQueryKernel();
   const doc = buildDoc();

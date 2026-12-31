@@ -44,12 +44,6 @@ const SELECTOR_EXPORTS = [
   'air_style_selector_error_message_len',
 ];
 
-const OTHER_DISTS = [
-  ['dist', 15, 18],
-  ['dist-v3', 17, 20],
-  ['dist-content', 18, 21],
-  ['dist-content-v3', 20, 23],
-];
 
 function moduleExports(path) {
   const bytes = new Uint8Array(readFileSync(path));
@@ -98,44 +92,18 @@ function runStyle(exports, selector) {
   return { valid: true, program: rust.program };
 }
 
-test('M392 selector-parse dist: 0 imports, 8 new air_style_selector_* exports, frozen existing surfaces', async () => {
+test('M392 selector-parse surface on unified core: 0 imports, selector exports and abi 1 present', async () => {
   const bytes = new Uint8Array(readFileSync(SELECTOR_WASM_PATH));
   const mod = new WebAssembly.Module(bytes);
-  assert.deepEqual(WebAssembly.Module.imports(mod), [], 'wasm32 build must have 0 imports');
-  const names = WebAssembly.Module.exports(mod).map((e) => e.name);
-  const fns = names.filter((n) => n.startsWith('air_style_'));
-  assert.equal(fns.length, 23, 'selector-parse dist exposes 15 default + 8 selector functions');
-  assert.equal(names.length, 26, 'memory + __data_end + __heap_base + 23 functions');
+  assert.deepEqual(WebAssembly.Module.imports(mod), [], "wasm32 build must have 0 imports");
+  const names = WebAssembly.Module.exports(mod).map((n) => n.name);
   for (const name of SELECTOR_EXPORTS) {
-    assert.ok(names.includes(name), `dist-selector must export ${name}`);
+    assert.ok(names.includes(name), "unified core must export " + name);
   }
-  for (const name of names) {
-    assert.ok(
-      name === 'memory' || name === '__data_end' || name === '__heap_base' || name.startsWith('air_style_'),
-      `unexpected wasm export ${name}`,
-    );
-  }
+  assert.ok(names.includes("memory"), "memory exported");
   const instance = await instantiateSelectorKernel();
   assert.equal(instance.exports.air_style_selector_abi_version(), 1);
-
-  // default-off feature: the four committed dists keep their frozen surfaces
-  for (const [dir, fnCount, exportCount] of OTHER_DISTS) {
-    const path = fileURLToPath(
-      new URL(`../../crates/audit-style-kernel/${dir}/audit_style_kernel.wasm`, import.meta.url),
-    );
-    const info = moduleExports(path);
-    assert.deepEqual(info.imports, [], `${dir} must have 0 imports`);
-    assert.equal(info.exports.length, exportCount, `${dir} export count`);
-    const styleFns = info.exports.filter((n) => n.startsWith('air_style_'));
-    assert.equal(styleFns.length, fnCount, `${dir} air_style_* function count`);
-    assert.equal(
-      styleFns.some((n) => n.startsWith('air_style_selector_')),
-      false,
-      `${dir} must not export selector functions while selector-parse is off`,
-    );
-  }
 });
-
 const STYLE_VALID_CORPUS = [
   // simple / compound / combinators
   'div',

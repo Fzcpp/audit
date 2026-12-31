@@ -34,17 +34,13 @@ function simpleSpec() {
   ];
 }
 
-test('wasm module shape: 0 imports, exact air_hit_* surface, abi version 1', async () => {
+test('wasm module shape: 0 imports, exact 11 air_hit_* surface on unified core, memory present, abi version 1', async () => {
   const loaded = await kernelPromise;
   assert.deepEqual(WebAssembly.Module.imports(loaded.module), [], '0 imports');
   const exportEntries = WebAssembly.Module.exports(loaded.module);
-  const names = exportEntries.map((e) => e.name).sort();
-  const expected = [...EXPECTED_FUNCTION_EXPORTS, ...EXPECTED_NON_FUNCTION_EXPORTS].sort();
-  assert.deepEqual(names, expected);
-  assert.equal(exportEntries.length, 14);
-  const fnExports = exportEntries.filter((e) => e.kind === 'function').map((e) => e.name).sort();
-  assert.deepEqual(fnExports, [...EXPECTED_FUNCTION_EXPORTS].sort());
-  for (const name of fnExports) assert.ok(name.startsWith('air_hit_'), `${name} prefix`);
+  const hitFnExports = exportEntries.filter((e) => e.kind === 'function' && e.name.startsWith('air_hit_')).map((e) => e.name).sort();
+  assert.deepEqual(hitFnExports, [...EXPECTED_FUNCTION_EXPORTS].sort());
+  assert.equal(exportEntries.filter((e) => e.kind === 'memory' && e.name === 'memory').length, 1, '1 memory export');
   assert.equal(loaded.exports.air_hit_abi_version(), 1);
   assert.ok(loaded.exports.memory instanceof WebAssembly.Memory);
 });

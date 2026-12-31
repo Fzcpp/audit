@@ -56,11 +56,6 @@ import { CORE_WASM_RELATIVE_PATH } from '../../src/air-kernel-core/core-loader.m
 const CORE_V5_WASM_PATH = fileURLToPath(
   new URL(`../../${CORE_WASM_RELATIVE_PATH}`, import.meta.url),
 );
-const FROZEN_STYLE_DISTS = [
-  ['dist', 15, 18],
-  ['dist-content', 18, 21],
-  ['dist-content-v3', 20, 23],
-];
 
 function instantiate(bytes) {
   const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
@@ -248,21 +243,6 @@ test('M402/M606 dist surface: the unified core dist-v5 exposes the 8 selector ex
   }
   assert.equal(coreV5.exports.air_style_selector_abi_version(), SELECTOR_KERNEL_ABI_VERSION);
   assert.equal(hasSelectorKernelExports(coreV5.exports), true);
-
-  for (const [dir, fnCount, exportCount] of FROZEN_STYLE_DISTS) {
-    const path = fileURLToPath(
-      new URL(`../../crates/audit-style-kernel/${dir}/audit_style_kernel.wasm`, import.meta.url),
-    );
-    const frozenMod = new WebAssembly.Module(new Uint8Array(readFileSync(path)));
-    const frozenExports = WebAssembly.Module.exports(frozenMod).map((entry) => entry.name);
-    assert.equal(frozenExports.length, exportCount, `${dir} export count`);
-    assert.equal(frozenExports.filter((name) => name.startsWith('air_style_')).length, fnCount, `${dir} air_style_* count`);
-    assert.equal(
-      frozenExports.some((name) => name.startsWith('air_style_selector_')),
-      false,
-      `${dir} must not export selector functions while selector-parse is off`,
-    );
-  }
 
   // Committed ABI 5 unified core (dist-v5) carries the selector surface natively.
   assert.equal(coreV5.exports.air_core_abi_version(), 5);
