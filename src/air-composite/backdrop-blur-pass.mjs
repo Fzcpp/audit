@@ -105,6 +105,7 @@ import {
   MAX_MASK_POINTS,
 } from './blur.mjs';
 import { createFboPool } from './fbo-pool.mjs';
+import { ValueCoreAdapterError } from '../air-style/value-core-adapter.mjs';
 import {
   readTrackedActiveTexture,
   readTrackedTextureBinding,
@@ -856,6 +857,7 @@ function parseTintColor(value, code) {
   try {
     return normalizeTintColor(value);
   } catch (err) {
+    if (err instanceof ValueCoreAdapterError) throw err;
     throw createBackdropBlurPassError(
       code,
       `invalid tintColor: ${err && err.message ? err.message : String(err)}`,
@@ -2464,6 +2466,7 @@ export function createBackdropBlurPass(options = {}) {
       if (segmentObserveDepth === 0) stats.runs += 1;
       return result;
     } catch (err) {
+      if (err instanceof ValueCoreAdapterError) throw err;
       const wrapped = isBackdropPassError(err)
         ? err
         : classifyStageError(err, 'backdrop-blur-pass', {

@@ -1,5 +1,10 @@
 import { createFboPool } from './fbo-pool.mjs';
 import {
+  resolveValueCoreAdapter,
+  ValueCoreAdapterError,
+  VALUE_CORE_ADAPTER_ERROR,
+} from '../air-style/value-core-adapter.mjs';
+import {
   readTrackedActiveTexture,
   readTrackedCurrentProgram,
   readTrackedMaxTextureSize,
@@ -328,6 +333,47 @@ export function normalizeRadii(radius, width, height) {
   return [0, 0, 0, 0];
 }
 
+// Kernel-only CSS color string parsing (M141): every color string (named
+// colors, #hex, rgb()/rgba(), hsl(), transparent, ...) goes through the bound
+// value-core adapter's `parseColor(text, { strict: false })`
+// (`air_style_value_parse_color`). Returns the normalized `[r, g, b, a]`
+// 0..1 array or `null` when the kernel rejects the text as invalid CSS
+// (status 1/2). An unbound adapter, invalid provider binding or kernel fault
+// throws `ValueCoreAdapterError` — never a JS fallback table/hex parser.
+export function parseColorStringViaValueCore(text) {
+  let adapter;
+  try {
+    adapter = resolveValueCoreAdapter();
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new ValueCoreAdapterError(
+      `value core adapter resolution failed: ${error && error.message ? error.message : String(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.KERNEL_FAILURE,
+      { operation: 'parseColor', reason: 'provider-resolve-failed', cause: error },
+    );
+  }
+  if (!adapter) {
+    throw new ValueCoreAdapterError(
+      'color string parsing requires a bound value core adapter (fail-closed, no JS color parser fallback)',
+      VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      { operation: 'parseColor', reason: 'value-core-adapter-unbound' },
+    );
+  }
+  let parsed;
+  try {
+    parsed = adapter.parseColor(text, { strict: false });
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new ValueCoreAdapterError(
+      `value core parseColor threw: ${error && error.message ? error.message : String(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.KERNEL_FAILURE,
+      { operation: 'parseColor', cause: error },
+    );
+  }
+  if (parsed === null || parsed === undefined) return null;
+  return [clamp01(parsed.r), clamp01(parsed.g), clamp01(parsed.b), clamp01(parsed.a)];
+}
+
 export function normalizeTintColor(tintColor) {
   if (tintColor === undefined || tintColor === null) return [0, 0, 0, 0];
   if (Array.isArray(tintColor) || ArrayBuffer.isView(tintColor)) {
@@ -355,16 +401,8 @@ export function normalizeTintColor(tintColor) {
     ];
   }
   if (typeof tintColor === 'string') {
-    const hex = /^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.exec(tintColor.trim());
-    if (hex) {
-      let h = hex[1];
-      if (h.length === 3 || h.length === 4) h = h.split('').map((c) => c + c).join('');
-      const r = parseInt(h.slice(0, 2), 16) / 255;
-      const g = parseInt(h.slice(2, 4), 16) / 255;
-      const b = parseInt(h.slice(4, 6), 16) / 255;
-      const a = h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1;
-      return [r, g, b, a];
-    }
+    const parsed = parseColorStringViaValueCore(tintColor);
+    if (parsed) return parsed;
     throw new TypeError(`normalizeTintColor: unsupported color string '${tintColor}'`);
   }
   if (typeof tintColor === 'object' && !ArrayBuffer.isView(tintColor)) {
