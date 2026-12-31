@@ -207,8 +207,8 @@ import {
   parseClipPath as parseStyleClipPath,
   resolveClipPath as resolveStyleClipPath,
   resolveVars,
-  splitValueTokens,
 } from '../air-style/values.mjs';
+import { splitValueTokens } from '../air-style/value-tokenize.mjs';
 import { encodeUst1 } from '../air-contracts/ust1-codec.mjs';
 import {
   SIDE_V2_AXIS_KIND,

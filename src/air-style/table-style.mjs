@@ -43,7 +43,8 @@
  * host global access.
  */
 
-import { evaluateCalc, parseLength, splitValueTokens } from './values.mjs';
+import { evaluateCalc, parseLength } from './values.mjs';
+import { splitValueTokens } from './value-tokenize.mjs';
 
 /** Cascade property names, kebab-case as normalized by the resolver. */
 export const TABLE_STYLE_PROPS = Object.freeze([

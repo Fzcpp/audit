@@ -13,9 +13,11 @@ import {
   parseTransitionShorthand,
   resolveLength,
   sampleAnimationProgress,
+} from '../air-style/values.mjs';
+import {
   splitTopLevel,
   splitValueTokens,
-} from '../air-style/values.mjs';
+} from '../air-style/value-tokenize.mjs';
 import {
   VALUE_CORE_ADAPTER_ERROR,
   ValueCoreAdapterError,
