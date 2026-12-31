@@ -2502,10 +2502,52 @@ export function parseOpacityValue(v) {
 // default (null / black) instead of reading v1 slots. Accept every v2 row
 // shape the contract emits (Uint32Array, ArrayBuffer, non-f32 views and
 // `{ buffer, f32, u32 }` wrappers whose u32 holds >= 128 words).
+// Cross-realm-safe ArrayBuffer / SharedArrayBuffer check: `instanceof` fails
+// for buffers created in another realm (node:vm, wx mini-game realm), so the
+// tag plus the intrinsic `byteLength` brand getter are used instead. Typed
+// array views and toStringTag-spoofed objects are rejected.
+function isArrayBufferLike(value, requireNonEmpty = false) {
+  if (!value || typeof value !== 'object') return false;
+  try {
+    const tag = Object.prototype.toString.call(value);
+    let proto = null;
+    if (tag === '[object ArrayBuffer]') proto = ArrayBuffer.prototype;
+    else if (tag === '[object SharedArrayBuffer]') {
+      if (typeof SharedArrayBuffer === 'undefined') return false;
+      proto = SharedArrayBuffer.prototype;
+    } else return false;
+    const desc = Object.getOwnPropertyDescriptor(proto, 'byteLength');
+    if (!desc || typeof desc.get !== 'function') return false;
+    const length = desc.get.call(value);
+    if (typeof length !== 'number' || !Number.isFinite(length)) return false;
+    return requireNonEmpty ? length > 0 : length >= 0;
+  } catch (_bufferError) {
+    return false;
+  }
+}
+
+function isUint32ArrayLike(value) {
+  try {
+    return ArrayBuffer.isView(value)
+      && Object.prototype.toString.call(value) === '[object Uint32Array]';
+  } catch (_viewError) {
+    return false;
+  }
+}
+
+function isFloat32ArrayLike(value) {
+  try {
+    return ArrayBuffer.isView(value)
+      && Object.prototype.toString.call(value) === '[object Float32Array]';
+  } catch (_viewError) {
+    return false;
+  }
+}
+
 function styleRecordV2WordsOf(value) {
   if (!value || typeof value !== 'object') return null;
   try {
-    if (value instanceof Uint32Array) {
+    if (isUint32ArrayLike(value)) {
       return value.length >= STYLE_RECORD_V2_STRIDE_WORDS
         ? value.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS)
         : null;
@@ -2513,12 +2555,12 @@ function styleRecordV2WordsOf(value) {
     if (value.u32 && typeof value.u32.length === 'number') {
       return value.u32.length >= STYLE_RECORD_V2_STRIDE_WORDS ? value.u32 : null;
     }
-    if (value instanceof ArrayBuffer) {
+    if (isArrayBufferLike(value)) {
       return value.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4
         ? new Uint32Array(value, 0, STYLE_RECORD_V2_STRIDE_WORDS)
         : null;
     }
-    if (ArrayBuffer.isView(value) && !(value instanceof Float32Array)) {
+    if (ArrayBuffer.isView(value) && !isFloat32ArrayLike(value)) {
       return value.byteLength >= STYLE_RECORD_V2_STRIDE_WORDS * 4
         ? new Uint32Array(value.buffer, value.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS)
         : null;
@@ -2544,7 +2586,7 @@ export function isStyleRecordV2(v) {
 export function isStyleRecord(v) {
   if (!v || typeof v !== 'object') return false;
   if (styleRecordV2WordsOf(v) !== null) return false;
-  return v.buffer instanceof ArrayBuffer
+  return isArrayBufferLike(v.buffer)
     && Boolean(v.f32) && Boolean(v.u32);
 }
 
@@ -2556,8 +2598,8 @@ function isStyleRecordValue(raw) {
   if (!raw || typeof raw !== 'object') return false;
   if (raw instanceof Map || Array.isArray(raw)) return false;
   if (styleRecordV2WordsOf(raw) !== null) return true;
-  if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) return true;
-  return raw.buffer instanceof ArrayBuffer && Boolean(raw.f32) && Boolean(raw.u32);
+  if (isArrayBufferLike(raw) || ArrayBuffer.isView(raw)) return true;
+  return isArrayBufferLike(raw.buffer) && Boolean(raw.f32) && Boolean(raw.u32);
 }
 
 // M492: resolve the StyleRecord v2 row for a node from any resolver shape.
@@ -4300,7 +4342,16 @@ export function createSvgQueryKernelAdapter(wasmExports, memoryOverride = undefi
     }
   }
   const memory = memoryOverride === undefined ? wasmExports.memory : memoryOverride;
-  if (!memory || !(memory.buffer instanceof ArrayBuffer)) {
+  if (!memory || typeof memory !== 'object' || isArrayBufferLike(memory) || ArrayBuffer.isView(memory)) {
+    throw new TypeError('createSvgQueryKernelAdapter: missing wasm memory');
+  }
+  let memoryBuffer;
+  try {
+    memoryBuffer = memory.buffer;
+  } catch (_memoryBufferError) {
+    memoryBuffer = undefined;
+  }
+  if (!isArrayBufferLike(memoryBuffer, true)) {
     throw new TypeError('createSvgQueryKernelAdapter: missing wasm memory');
   }
   const abi = wasmExports.air_svg_query_abi_version();
