@@ -139,13 +139,13 @@ function readResultRows(ex, handle, countFn, ptrFn) {
 // 1. Committed dist-v5 artifact contract
 // ---------------------------------------------------------------------------
 
-test('KT16-1 dist-v5 artifact: 0 imports, 300 exports, core ABI 5 / hit ABI 1, CAP_HIT_TEST', () => {
+test('KT16-1 dist-v5 artifact: 0 imports, 322 exports (321 fn + 1 memory), core ABI 5 / hit ABI 1, CAP_HIT_TEST', () => {
   assert.deepEqual(WebAssembly.Module.imports(WASM_MODULE), [], 'dist-v5 must be self-contained (0 imports)');
   const entries = WebAssembly.Module.exports(WASM_MODULE);
-  assert.equal(entries.length, 298, 'dist-v5 export count is pinned at 298');
+  assert.equal(entries.length, 322, 'dist-v5 export count is pinned at 322');
   const kinds = { function: 0, memory: 0, global: 0 };
   for (const entry of entries) kinds[entry.kind] = (kinds[entry.kind] || 0) + 1;
-  assert.deepEqual(kinds, { function: 297, memory: 1, global: 0 });
+  assert.deepEqual(kinds, { function: 321, memory: 1, global: 0 });
 
   const ex = CORE.exports;
   assert.equal(ex.air_core_abi_version(), 5);

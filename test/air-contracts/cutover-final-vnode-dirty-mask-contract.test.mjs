@@ -302,17 +302,17 @@ test('KT30 cross-module DIRTY_CLASS_MASK/DIRTY_LEVEL conversions and declared in
 // 2. dist-v5 ABI surface + platform/ABI/capability validators
 // ---------------------------------------------------------------------------
 
-test('KT30 committed dist-v5 exports 300 entries with ABI 5 capabilities and namespace ABI versions', () => {
+test('KT30 committed dist-v5 exports 322 entries (321 fn + 1 memory) with ABI 5 capabilities and namespace ABI versions', () => {
   assert.equal(distV5Bytes[0], 0x00);
   assert.equal(distV5Bytes[1], 0x61);
   assert.equal(distV5Bytes[2], 0x73);
   assert.equal(distV5Bytes[3], 0x6d);
   assert.equal(WebAssembly.Module.imports(distV5Module).length, 0);
-  assert.equal(WebAssembly.Module.exports(distV5Module).length, 298);
+  assert.equal(WebAssembly.Module.exports(distV5Module).length, 322);
   const exportNames = Object.keys(realExports);
-  assert.equal(exportNames.length, 298);
+  assert.equal(exportNames.length, 322);
   const functionNames = exportNames.filter((name) => typeof realExports[name] === 'function');
-  assert.equal(functionNames.length, 297);
+  assert.equal(functionNames.length, 321);
   assert.deepEqual(
     exportNames.filter((name) => typeof realExports[name] !== 'function').sort(),
     ['memory'],

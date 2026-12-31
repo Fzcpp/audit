@@ -293,10 +293,10 @@ function runRawScene(spec, probes, flags = 0) {
 // 1. dist-v5 export surface, ABI probes and session lifecycle
 // ---------------------------------------------------------------------------
 
-test('M70 dist-v5 committed wasm exports 300 symbols with core ABI 5 / caps 0x7ffffffe / hit ABI 1', () => {
+test('M70 dist-v5 committed wasm exports 322 symbols (321 fn + 1 memory) with core ABI 5 / caps 0x7ffffffe / hit ABI 1', () => {
   const ex = BASE_EXPORTS;
   const names = Object.keys(ex);
-  assert.equal(names.length, 298, 'committed dist-v5 export count');
+  assert.equal(names.length, 322, 'committed dist-v5 export count');
   assert.equal(ex.air_core_abi_version(), 5);
   assert.equal(ex.air_core_capabilities(), 0x7ffffffe);
   assert.equal(ex.air_core_capabilities(), 2147483646);
