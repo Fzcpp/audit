@@ -300,8 +300,8 @@
  *     `isolated` to both markers plus `itemStart` / `itemEnd` on the open
  *     marker. The filter-state tables (state stride 8 f32, step stride 4 f32,
  *     function stride 12 f32) rebuild the f64 `item.filterState` descriptor
- *     and its `item.filter` alias through the shared JS `filterMatrixFor` /
- *     `composeFilterMatrices` (functions `{name, value}` in authored order,
+ *     and its `item.filter` alias from the kernel filter-matrix and
+ *     filter-step-matrix tables (`functions` `{name, value}` in authored order,
  *     steps `{name, value, matrix, offset, alpha: 1}`, alpha folded from the
  *     `opacity()` functions, `unsupported` = first-occurrence drop-shadow /
  *     url then `chain>8`, `warnings` = `chain>8`, default scalar summaries) and
@@ -332,10 +332,9 @@
  *     zero reserved words). The descriptor's composed `matrix` / `offset` /
  *     `alpha` / `blurPx` (and `colorMatrix` / `colorOffset` / `filterAlpha`
  *     aliases) come straight from the kernel row; the per-step `steps`
- *     matrices stay on the shared JS `filterMatrixFor` because the composite
- *     filter-exec consumes descriptor step matrices directly. When the
- *     exports are absent the descriptor falls back to the JS
- *     `filterMatrixFor` / `composeFilterMatrices` re-derive path unchanged.
+ *     matrices come from the kernel abi-v11 filter-step-matrix rows because
+ *     the composite filter-exec consumes descriptor step matrices directly.
+ *     Filter descriptors without kernel matrix rows fail closed.
  *
  * M452 GEOM-2 background-layer geometry table (kernel Cargo feature
  * `abi-v10`, export feature-detection):
@@ -375,8 +374,24 @@
  *     stepIndex equality, finite matrix / offset, zero reserved words) and
  *     materialize `out.filterStepMatrices` / `out.filterStepMatrixCount`.
  *     The descriptor's per-step `steps[].matrix` / `steps[].offset` then come
- *     straight from the kernel rows; when the exports are absent they stay on
- *     the shared JS `filterMatrixFor` re-derive path unchanged.
+ *     straight from the kernel rows; filter steps without kernel step-matrix
+ *     rows fail closed with `INVALID_OUTPUT_RANGE`.
+ *
+ * M543 COMP-1b conic procedural-params table (kernel Cargo feature `abi-v12`,
+ * export feature-detection):
+ *   - Binding: when the bound core exports all 3 abi-v12 entry points
+ *     (`air_render_bg_conic_count` / `_ptr` / `_stride_floats`, probed to
+ *     header stride 16 f32) the adapter marks `bgConicAvailable`; cores without
+ *     them skip conic decode cleanly. A wrong stride fails closed with
+ *     `STRIDE_MISMATCH`, a throwing probe with `STRIDE_PROBE_FAILED`.
+ *   - Decode: `_count` is the number of 16-f32 header rows, each followed
+ *     inline by `stopCount` 8-f32 stop rows. Headers are decoded into the
+ *     `{ kind: 'conic', repeating, angleDeg, fromAngleDeg, center, stops }`
+ *     procedural shape and attached as `item.procedural` (plus `item.gradient`
+ *     with pre-interned `stopBase`/`stopCount`) on matching kind-10 plan items
+ *     and `procedural` on matching `plan.backgroundLayers[].layers[]` mirror
+ *     layers. Malformed stride / flags / units / stop fields or out-of-bounds
+ *     spans fail closed instead of recomputing in JS.
  *
  * Core ABI 5 handoff segments: `buildFromSegments(input, segments)` (or
  * `buildPlan({ ...input, segments })`) consumes `STYLE_ROWS` (kind 1),
@@ -430,7 +445,6 @@ import { legacyBackgroundLayersFromV2Row, styleV2MetaOf } from './style-record-v
 import { getStyleCoreRowIndex } from '../air-style/style-core-adapter.mjs';
 import { packUst1SideTables } from './anim-kernel-adapter.mjs';
 import { decodeOutputSideTables } from './anim-kernel-adapter.mjs';
-import { composeFilterMatrices, filterMatrixFor } from '../air-composite/filters.mjs';
 import {
   LINEAR_BLEND_ID_BY_MODE,
   LINEAR_BLEND_MODES,
@@ -837,9 +851,9 @@ export const CLIP_REFBOX_CODE_TO_KIND = Object.freeze({
 // one 20-f32 row per filter-state descriptor row through
 // `air_render_filter_matrix_count` / `_ptr` / `_stride_floats`
 // (`[itemIndex, matrix 9, offset 3, alpha, blurPx, flags, reserved x4]`).
-// Lower cores (abi-v8 and below) lack
-// these exports and keep the JS `filterMatrixFor` /
-// `composeFilterMatrices` re-derive path; dist-v5 carries them (M439).
+// Lower cores (abi-v8 and below) lack these exports; a bound core that
+// resolves filter descriptors without kernel matrix rows fails closed
+// instead of re-deriving them in JS. dist-v5 carries them (M439).
 export const FILTER_MATRIX_STRIDE_FLOATS = 20;
 export const FILTER_MATRIX_OFF = Object.freeze({
   ITEM_INDEX: 0,
@@ -934,9 +948,9 @@ export const RENDER_PLAN_CORE_ABI_V10_EXPORTS = Object.freeze([
 // resolved colour-matrix filter step holding that step's own 3x3 colour
 // matrix + 3 offset through `air_render_filter_step_matrix_count` / `_ptr` /
 // `_stride_floats` (`[itemIndex, stepIndex, matrix 9, offset 3, reserved x2]`).
-// Lower cores (abi-v10 and below) lack these exports and keep the JS
-// `filterMatrixFor` re-derive path for descriptor step matrices; no
-// committed core carries the abi-v11 exports yet.
+// Lower cores (abi-v10 and below) lack these exports; a bound core that
+// resolves filter steps without kernel per-step matrix rows fails closed
+// instead of re-deriving them in JS. dist-v5 carries them.
 export const FILTER_STEP_MATRIX_STRIDE_FLOATS = 16;
 export const FILTER_STEP_MATRIX_OFF = Object.freeze({
   ITEM_INDEX: 0,
@@ -950,6 +964,63 @@ export const RENDER_PLAN_CORE_ABI_V11_EXPORTS = Object.freeze([
   'air_render_filter_step_matrix_ptr',
   'air_render_filter_step_matrix_stride_floats',
 ]);
+// M543 COMP-1b (kernel Cargo feature `abi-v12`, export feature-detected): the
+// kernel computes the conic procedural-params table from the staged UST1
+// `backgroundLayers` / `gradients` side tables through
+// `air_render_bg_conic_count` / `_ptr` / `_stride_floats`. `_count` returns
+// the number of 16-f32 header rows; each header is followed inline by
+// `stopCount` 8-f32 stop rows, so total flat float length is
+// `sum(16 + stopCount * 8)` with no separate byte-length export. Header row:
+// `[nodeId, layerIndex, layerCount, gradientKind, flags, fromAngleDeg,
+// angleDeg, centerX unit/value/pxTerm/0, centerY unit/value/pxTerm/0,
+// stopCount]`. Stop row: `[offset, r, g, b, a, flags, 0, 0]`. The decoded
+// `procedural` params attach to matching plan kind-10 items and
+// `plan.backgroundLayers[].layers[]` mirror layers. Lower cores lack the
+// abi-v12 exports and cleanly skip conic decode.
+const BG_CONIC_STRIDE_FLOATS = 16;
+const BG_CONIC_STOP_STRIDE_FLOATS = 8;
+const BG_CONIC_OFF = Object.freeze({
+  NODE_ID: 0,
+  LAYER_INDEX: 1,
+  LAYER_COUNT: 2,
+  KIND: 3,
+  FLAGS: 4,
+  FROM_ANGLE_DEG: 5,
+  ANGLE_DEG: 6,
+  CENTER_X: 7,
+  CENTER_Y: 11,
+  STOP_COUNT: 15,
+});
+const BG_CONIC_STOP_OFF = Object.freeze({
+  OFFSET: 0,
+  COLOR: 1,
+  FLAGS: 5,
+});
+const BG_CONIC_FLAG = Object.freeze({
+  REPEATING: 1 << 0,
+  FROM_ANGLE_NULL: 1 << 1,
+  CENTER_X_FALLBACK: 1 << 2,
+  CENTER_Y_FALLBACK: 1 << 3,
+});
+const BG_CONIC_FLAG_KNOWN_MASK = 0xf;
+const BG_CONIC_STOP_FLAG = Object.freeze({ OFFSET_UNRESOLVED: 1 << 0 });
+const BG_CONIC_STOP_FLAG_KNOWN_MASK = 0x1;
+const RENDER_PLAN_CORE_ABI_V12_EXPORTS = Object.freeze([
+  'air_render_bg_conic_count',
+  'air_render_bg_conic_ptr',
+  'air_render_bg_conic_stride_floats',
+]);
+// UST1 SIDE_V2_UNIT code -> JS conic center length unit name (0 = center
+// fallback handled separately; 8 = linear calc handled via expression).
+const BG_CONIC_UNIT_NAME = Object.freeze({
+  1: 'px',
+  2: '%',
+  3: 'em',
+  4: 'rem',
+  5: 'vw',
+  6: 'vh',
+  9: 'ch',
+});
 // Enumerable marker attached to `packed` / `drawPacked` when the kernel
 // itself expanded the instance stream (abi-v7 range table present). Consumers
 // use it to skip JS renderer repack; enumerable so spread/clone wrappers keep
@@ -1702,10 +1773,8 @@ export function validateRenderPlanCoreBinding(coreInput) {
   // composed filter-matrix table. All 3 entry points must be functions and
   // the row-stride probe must report 20 f32 words; a partial surface (an
   // abi-v8-or-lower kernel export surface; dist-v5 carries the abi-v9
-  // exports) leaves
-  // `filterMatrixAvailable` false so the adapter keeps the JS
-  // `filterMatrixFor` / `composeFilterMatrices` re-derive path and never
-  // calls the abi-v9 exports.
+  // exports) leaves `filterMatrixAvailable` false and never calls the
+  // abi-v9 exports; filter descriptors without kernel matrix rows fail closed.
   const filterMatrixFns = {};
   let filterMatrixExportsPresent = true;
   for (const name of RENDER_PLAN_CORE_ABI_V9_EXPORTS) {
@@ -1779,8 +1848,8 @@ export function validateRenderPlanCoreBinding(coreInput) {
   // filter-matrix table. All 3 entry points must be functions and the
   // row-stride probe must report 16 f32 words; a partial surface (every
   // committed core, or an abi-v10 kernel) leaves `filterStepMatrixAvailable`
-  // false so the adapter keeps the JS `filterMatrixFor` re-derive path for
-  // descriptor step matrices and never calls the abi-v11 exports.
+  // false so the adapter never calls the abi-v11 exports; filter step
+  // descriptors without kernel step-matrix rows fail closed.
   const filterStepMatrixFns = {};
   let filterStepMatrixExportsPresent = true;
   for (const name of RENDER_PLAN_CORE_ABI_V11_EXPORTS) {
@@ -1812,6 +1881,43 @@ export function validateRenderPlanCoreBinding(coreInput) {
     }
     filterStepMatrixAvailable = true;
   }
+  // M543 COMP-1b: export feature-detection for the kernel abi-v12 conic
+  // procedural-params table (`air_render_bg_conic_count` / `_ptr` /
+  // `_stride_floats`, header stride 16 f32). A partial surface (a pre-v12
+  // kernel export surface) leaves `bgConicAvailable` false so the adapter
+  // cleanly skips conic decode; a wrong stride fails closed with
+  // STRIDE_MISMATCH, a throwing probe with STRIDE_PROBE_FAILED.
+  const bgConicFns = {};
+  let bgConicExportsPresent = true;
+  for (const name of RENDER_PLAN_CORE_ABI_V12_EXPORTS) {
+    const res = readProp(exportsObj, name);
+    if (!res.ok || typeof res.value !== 'function') {
+      bgConicExportsPresent = false;
+      break;
+    }
+    bgConicFns[name] = res.value;
+  }
+  let bgConicAvailable = false;
+  let bgConicStrideFloats = 0;
+  if (bgConicExportsPresent) {
+    try {
+      bgConicStrideFloats = bgConicFns.air_render_bg_conic_stride_floats.call(exportsObj);
+    } catch (error) {
+      throw coreError(
+        `render-plan abi-v12 bg-conic stride probe threw: ${errorText(error)}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_PROBE_FAILED,
+        { stride: 'bgConic', cause: error },
+      );
+    }
+    if (bgConicStrideFloats !== BG_CONIC_STRIDE_FLOATS) {
+      throw coreError(
+        `render-plan abi-v12 bg-conic stride mismatch: ${String(bgConicStrideFloats)} != ${BG_CONIC_STRIDE_FLOATS}`,
+        RENDER_PLAN_CORE_ERROR.STRIDE_MISMATCH,
+        { stride: 'bgConicFloats', actual: bgConicStrideFloats, expected: BG_CONIC_STRIDE_FLOATS },
+      );
+    }
+    bgConicAvailable = true;
+  }
   return Object.freeze({
     exports: exportsObj,
     memory,
@@ -1830,6 +1936,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
     filterMatrixAvailable,
     bgGeometryAvailable,
     filterStepMatrixAvailable,
+    bgConicAvailable,
     resourceStrideU32,
     imageItemStrideFloats,
     groupStrideFloats,
@@ -2296,9 +2403,9 @@ export function createRenderPlanCoreAdapter(coreInput) {
       }
       // M431 COMP-1 phase 2: abi-v9 composed filter-matrix table (stride 20
       // f32, one row per filter-state descriptor row in the same order).
-      // Only read when the bound core exposes the abi-v9 export surface; a
-      // partial surface stays on the JS re-derive path (dist-v5 carries it,
-      // M439).
+      // Only read when the bound core exposes the abi-v9 export surface
+      // (dist-v5 carries it, M439); filter descriptors without kernel
+      // matrix rows fail closed in `decodeKernelOutputs`.
       if (binding.filterMatrixAvailable) {
         filterMatrixCount = e.air_render_filter_matrix_count(handle) >>> 0;
         if (filterMatrixCount > 0) {
@@ -2387,6 +2494,58 @@ export function createRenderPlanCoreAdapter(coreInput) {
         );
       }
     }
+    // M543 COMP-1b: abi-v12 conic table. `_count` is the number of 16-f32
+    // header rows; each header's `stopCount` word gives the number of
+    // trailing 8-f32 stop rows before the next header. Because there is no
+    // byte-length export, read a bounded window from the current
+    // `memory.buffer` starting at `_ptr` (range-checked before viewing),
+    // walk `bgConicCount` headers, and slice out exactly the consumed floats.
+    let bgConicCount = 0;
+    let bgConic = new Float32Array(0);
+    if (binding.bgConicAvailable) {
+      bgConicCount = e.air_render_bg_conic_count(handle) >>> 0;
+      if (bgConicCount > 0) {
+        const ptr = e.air_render_bg_conic_ptr(handle) >>> 0;
+        const memoryBytes = memory.buffer.byteLength;
+        if (ptr === 0 || ptr % 4 !== 0 || ptr >= memoryBytes) {
+          throw coreError(
+            `air_render_* output bgConic pointer ${ptr} is invalid for ${bgConicCount} header row(s) in ${memoryBytes} bytes of wasm memory`,
+            RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+            { label: 'bgConic', pointer: ptr, count: bgConicCount, memoryBytes },
+          );
+        }
+        const availableFloats = Math.floor((memoryBytes - ptr) / 4);
+        const maxWords = Math.min(availableFloats, bgConicCount * (BG_CONIC_STRIDE_FLOATS + 65535 * BG_CONIC_STOP_STRIDE_FLOATS));
+        const raw = new Float32Array(memory.buffer, ptr, maxWords);
+        let cursor = 0;
+        for (let i = 0; i < bgConicCount; i += 1) {
+          if (cursor + BG_CONIC_STRIDE_FLOATS > maxWords) {
+            throw coreError(
+              `render-plan kernel bg-conic table is short of header row ${i} (${cursor + BG_CONIC_STRIDE_FLOATS} float(s) needed)`,
+              RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+              { label: 'bgConic', row: i, needed: cursor + BG_CONIC_STRIDE_FLOATS, available: maxWords },
+            );
+          }
+          const stopCount = raw[cursor + BG_CONIC_OFF.STOP_COUNT];
+          if (!Number.isInteger(stopCount) || stopCount < 0 || stopCount > 65535) {
+            throw coreError(
+              `render-plan kernel bg-conic header row ${i} has invalid stopCount ${String(stopCount)}`,
+              RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+              { label: 'bgConic', row: i, field: 'stopCount', value: stopCount },
+            );
+          }
+          cursor += BG_CONIC_STRIDE_FLOATS + stopCount * BG_CONIC_STOP_STRIDE_FLOATS;
+          if (cursor > maxWords) {
+            throw coreError(
+              `render-plan kernel bg-conic table payload ends at float ${cursor}, past readable memory (${maxWords} float(s) from pointer ${ptr})`,
+              RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+              { label: 'bgConic', row: i, needed: cursor, available: maxWords },
+            );
+          }
+        }
+        bgConic = raw.slice(0, cursor);
+      }
+    }
     return decodeKernelOutputs({
       planVersion,
       itemCount,
@@ -2425,6 +2584,11 @@ export function createRenderPlanCoreAdapter(coreInput) {
       bgGeometry,
       bgGeometryCount,
       bgGeometryAvailable: binding.bgGeometryAvailable,
+      // Read conic words from a freshly constructed view over the current
+      // `memory.buffer` (wasm memory growth detaches earlier buffers).
+      bgConic,
+      bgConicCount,
+      bgConicAvailable: binding.bgConicAvailable,
       prepared,
     });
   }
@@ -2691,6 +2855,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     // M478 COMP-1a: same non-enumerable convention for the abi-v11 per-step
     // filter-matrix table feature detection.
     Object.defineProperty(info, 'filterStepMatrixAvailable', { value: binding.filterStepMatrixAvailable, enumerable: false });
+    Object.defineProperty(info, 'bgConicAvailable', { value: binding.bgConicAvailable, enumerable: false });
     return Object.freeze(info);
   }
 
@@ -2713,6 +2878,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     get filterMatrixAvailable() { return binding.filterMatrixAvailable; },
     get bgGeometryAvailable() { return binding.bgGeometryAvailable; },
     get filterStepMatrixAvailable() { return binding.filterStepMatrixAvailable; },
+    get bgConicAvailable() { return binding.bgConicAvailable; },
     get requiredExports() { return binding.requiredExports; },
     get disposed() { return state.disposed; },
     get handle() { return state.handle; },
@@ -7625,8 +7791,6 @@ function buildTextRunsMirror(items, runsInfo, viewport) {
 // M377 S2e: group table + filter-state descriptor decode (kernel abi-v4)
 // ---------------------------------------------------------------------------
 
-const IDENTITY_FILTER_MATRIX = Object.freeze([1, 0, 0, 0, 1, 0, 0, 0, 1]);
-
 function decodeGroupRows(groupWords) {
   if (!(groupWords instanceof Float32Array) || groupWords.length === 0) return [];
   const count = Math.floor(groupWords.length / GROUP_STRIDE_FLOATS);
@@ -7788,16 +7952,12 @@ function decodeFilterStepMatrixRows(filterStepMatrixWords) {
 }
 
 // Rebuild the JS `item.filterState` descriptor from the kernel descriptor
-// tables. On abi-v9 cores the composed colour matrix / offset / alpha /
-// blurPx come straight from the kernel filter-matrix row (`matrixRow`); when
-// the matrix row is absent the f64 matrices / alpha
-// are re-derived through the shared JS `filterMatrixFor` /
-// `composeFilterMatrices` (mirrors the M297 parity contract and
-// `buildElementFilterState` + `buildFilterState`). Per-step `steps`
-// matrices come from the abi-v11 per-step filter-matrix rows (`stepMatrixByKey`)
-// when the bound core exposes them, otherwise from the shared JS
-// `filterMatrixFor`; the composite filter-exec consumes descriptor step
-// matrices directly.
+// tables. The composed colour matrix / offset / alpha / blurPx come strictly
+// from the kernel filter-matrix row (`matrixRow`) and per-step `steps`
+// matrices strictly from the kernel per-step filter-matrix rows
+// (`stepMatrixByKey`); a missing row fails closed with INVALID_OUTPUT_RANGE
+// (or is rejected by the table count/itemIndex invariants before this call)
+// rather than falling back to a JS matrix re-derive.
 function reconstructFilterStateDescriptor(state, stepRows, functionRows, strings, itemIndex, matrixRow, stepMatrixByKey) {
   const functions = functionRows
     .slice()
@@ -7844,34 +8004,31 @@ function reconstructFilterStateDescriptor(state, stepRows, functionRows, strings
       const stepMatrixRow = stepMatrixByKey
         ? stepMatrixByKey.get(`${row.itemIndex}:${row.stepIndex}`)
         : null;
-      const computed = stepMatrixRow
-        ? { matrix: stepMatrixRow.matrix, offset: stepMatrixRow.offset }
-        : filterMatrixFor(name, row.value);
+      if (!stepMatrixRow) {
+        throw coreError(
+          `render-plan kernel filter-step-matrix row is missing for item ${row.itemIndex} step ${row.stepIndex} (${name})`,
+          RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+          { label: 'filterStepMatrices', itemIndex: row.itemIndex, stepIndex: row.stepIndex, stepKind: name },
+        );
+      }
       return {
         name,
         value: row.value,
-        matrix: computed.matrix,
-        offset: computed.offset,
+        matrix: stepMatrixRow.matrix,
+        offset: stepMatrixRow.offset,
         alpha: 1,
       };
     });
-  let alpha;
-  let blurPx;
-  let composed;
-  if (matrixRow) {
-    alpha = matrixRow.alpha;
-    blurPx = matrixRow.blurPx;
-    composed = { matrix: matrixRow.matrix, offset: matrixRow.offset };
-  } else {
-    alpha = 1;
-    for (const fn of functions) {
-      if (fn.name === 'opacity') alpha *= filterMatrixFor('opacity', fn.value).alpha;
-    }
-    composed = steps.length > 0
-      ? composeFilterMatrices(steps)
-      : { matrix: IDENTITY_FILTER_MATRIX.slice(), offset: [0, 0, 0], alpha: 1 };
-    blurPx = state.blurPx;
+  if (!matrixRow) {
+    throw coreError(
+      `render-plan kernel filter-matrix row is missing for filter item ${itemIndex}`,
+      RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+      { label: 'filterMatrices', itemIndex },
+    );
   }
+  const alpha = matrixRow.alpha;
+  const blurPx = matrixRow.blurPx;
+  const composed = { matrix: matrixRow.matrix, offset: matrixRow.offset };
   const truncated = (state.flags & FILTER_STATE_FLAG.TRUNCATED) !== 0;
   const unsupported = [];
   for (const fn of functions) {
@@ -7911,6 +8068,344 @@ function reconstructFilterStateDescriptor(state, stepRows, functionRows, strings
     matrix: composed.matrix.slice(),
     offset: composed.offset.slice(),
   };
+}
+
+function bgConicNumber(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Object.is(value, -0) ? 0 : value;
+}
+
+function formatBgConicNumber(value) {
+  return String(Object.is(value, -0) ? 0 : value);
+}
+
+function decodeBgConicCenterAxis(words, base, label, recordIndex) {
+  const unit = words[base];
+  const value = words[base + 1];
+  const pxTerm = words[base + 2];
+  const reserved = words[base + 3];
+  if (!Number.isInteger(unit) || unit < 0 || unit > 9 || unit === 7) {
+    throw coreError(
+      `render-plan kernel bg-conic record ${recordIndex} ${label} has invalid center unit ${String(unit)}`,
+      RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+      { label: 'bgConic', record: recordIndex, field: `${label}.unit`, value: unit },
+    );
+  }
+  if (bgConicNumber(value) === null || bgConicNumber(pxTerm) === null || reserved !== 0) {
+    throw coreError(
+      `render-plan kernel bg-conic record ${recordIndex} ${label} has malformed value/pxTerm/reserved words`,
+      RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+      { label: 'bgConic', record: recordIndex, field: label },
+    );
+  }
+  if (unit === 0) {
+    return { token: { type: 'keyword', keyword: 'center' }, value: 0, unit: 0, pxTerm: 0, fallback: true };
+  }
+  if (unit === 8) {
+    const pct = formatBgConicNumber(value);
+    const inner = pxTerm === 0
+      ? `${pct}%`
+      : (pxTerm > 0 ? `${pct}% + ${formatBgConicNumber(pxTerm)}px` : `${pct}% - ${formatBgConicNumber(-pxTerm)}px`);
+    return {
+      token: { type: 'length', length: { value: 0, unit: 'calc', expression: `calc(${inner})` } },
+      value,
+      unit,
+      pxTerm,
+      fallback: false,
+    };
+  }
+  const unitName = BG_CONIC_UNIT_NAME[unit];
+  if (unitName === undefined) {
+    throw coreError(
+      `render-plan kernel bg-conic record ${recordIndex} ${label} has unsupported center unit ${unit}`,
+      RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+      { label: 'bgConic', record: recordIndex, field: `${label}.unit`, value: unit },
+    );
+  }
+  return { token: { type: 'length', length: { value, unit: unitName } }, value, unit, pxTerm, fallback: false };
+}
+
+function decodeBgConicRecords(words, headerCount) {
+  if (headerCount === 0) return [];
+  if (!(words instanceof Float32Array)) {
+    throw coreError(
+      'render-plan kernel bg-conic payload is not a Float32Array',
+      RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+      { label: 'bgConic', headerCount },
+    );
+  }
+  const fail = (record, field, value, message) => {
+    throw coreError(
+      `render-plan kernel bg-conic record ${record} invalid ${field} (${String(value)}): ${message}`,
+      RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+      { label: 'bgConic', record, field, value },
+    );
+  };
+  const records = new Array(headerCount);
+  let cursor = 0;
+  for (let i = 0; i < headerCount; i += 1) {
+    if (cursor + BG_CONIC_STRIDE_FLOATS > words.length) {
+      fail(i, 'headerBounds', cursor, `payload has ${words.length} floats`);
+    }
+    const base = cursor;
+    const nodeId = words[base + BG_CONIC_OFF.NODE_ID];
+    const layerIndex = words[base + BG_CONIC_OFF.LAYER_INDEX];
+    const layerCount = words[base + BG_CONIC_OFF.LAYER_COUNT];
+    const kind = words[base + BG_CONIC_OFF.KIND];
+    const flags = words[base + BG_CONIC_OFF.FLAGS];
+    const fromAngleRaw = words[base + BG_CONIC_OFF.FROM_ANGLE_DEG];
+    const angleDegRaw = words[base + BG_CONIC_OFF.ANGLE_DEG];
+    const stopCount = words[base + BG_CONIC_OFF.STOP_COUNT];
+    if (bgConicNumber(nodeId) === null || !Number.isInteger(nodeId)) fail(i, 'nodeId', nodeId, 'expected finite integer');
+    if (!Number.isInteger(layerIndex) || !Number.isInteger(layerCount) || layerCount < 1 || layerIndex < 0 || layerIndex >= layerCount) {
+      fail(i, 'layerIndex', layerIndex, `layerIndex/layerCount ${layerIndex}/${layerCount} out of range`);
+    }
+    if (kind !== 3 && kind !== 6) fail(i, 'gradientKind', kind, 'expected 3 (conic) or 6 (repeating-conic)');
+    if (!Number.isInteger(flags) || flags < 0 || (flags & ~BG_CONIC_FLAG_KNOWN_MASK) !== 0) {
+      fail(i, 'flags', flags, 'unknown header flag bits');
+    }
+    if (bgConicNumber(fromAngleRaw) === null || bgConicNumber(angleDegRaw) === null) {
+      fail(i, 'angle', fromAngleRaw, 'angle fields must be finite');
+    }
+    if (angleDegRaw < 0 || angleDegRaw >= 360) {
+      fail(i, 'angleDeg', angleDegRaw, 'angleDeg must be in [0, 360)');
+    }
+    const fromAngleNull = (flags & BG_CONIC_FLAG.FROM_ANGLE_NULL) !== 0;
+    if (fromAngleNull && (fromAngleRaw !== 0 || angleDegRaw !== 0)) {
+      fail(i, 'fromAngleDeg', fromAngleRaw, 'FROM_ANGLE_NULL requires zero angle words');
+    }
+    if ((flags & BG_CONIC_FLAG.REPEATING) !== 0 !== (kind === 6)) {
+      fail(i, 'flags', flags, 'REPEATING flag disagrees with gradientKind');
+    }
+    if (!Number.isInteger(stopCount) || stopCount < 1 || stopCount > 65535) {
+      fail(i, 'stopCount', stopCount, 'expected integer in [1, 65535]');
+    }
+    const cx = decodeBgConicCenterAxis(words, base + BG_CONIC_OFF.CENTER_X, 'centerX', i);
+    const cy = decodeBgConicCenterAxis(words, base + BG_CONIC_OFF.CENTER_Y, 'centerY', i);
+    if (cx.fallback !== ((flags & BG_CONIC_FLAG.CENTER_X_FALLBACK) !== 0)) {
+      fail(i, 'flags', flags, 'CENTER_X_FALLBACK flag disagrees with centerX unit');
+    }
+    if (cy.fallback !== ((flags & BG_CONIC_FLAG.CENTER_Y_FALLBACK) !== 0)) {
+      fail(i, 'flags', flags, 'CENTER_Y_FALLBACK flag disagrees with centerY unit');
+    }
+    cursor = base + BG_CONIC_STRIDE_FLOATS;
+    const stopEnd = cursor + stopCount * BG_CONIC_STOP_STRIDE_FLOATS;
+    if (stopEnd > words.length) {
+      fail(i, 'stopsBounds', stopEnd, `payload has ${words.length} floats`);
+    }
+    const stops = new Array(stopCount);
+    const paintStops = new Array(stopCount);
+    for (let s = 0; s < stopCount; s += 1) {
+      const sb = cursor + s * BG_CONIC_STOP_STRIDE_FLOATS;
+      const offset = words[sb + BG_CONIC_STOP_OFF.OFFSET];
+      const color = [
+        words[sb + BG_CONIC_STOP_OFF.COLOR],
+        words[sb + BG_CONIC_STOP_OFF.COLOR + 1],
+        words[sb + BG_CONIC_STOP_OFF.COLOR + 2],
+        words[sb + BG_CONIC_STOP_OFF.COLOR + 3],
+      ];
+      const stopFlags = words[sb + BG_CONIC_STOP_OFF.FLAGS];
+      const unresolved = (stopFlags & BG_CONIC_STOP_FLAG.OFFSET_UNRESOLVED) !== 0;
+      if (bgConicNumber(offset) === null || offset < 0 || offset > 1) {
+        fail(i, 'stopOffset', offset, `stop ${s} offset outside [0, 1]`);
+      }
+      if (!color.every((c) => typeof c === 'number' && Number.isFinite(c) && c >= 0 && c <= 1)) {
+        fail(i, 'stopColor', color.join(','), `stop ${s} color channel outside [0, 1]`);
+      }
+      if (!Number.isInteger(stopFlags) || stopFlags < 0 || (stopFlags & ~BG_CONIC_STOP_FLAG_KNOWN_MASK) !== 0) {
+        fail(i, 'stopFlags', stopFlags, `stop ${s} has unknown flag bits`);
+      }
+      if (words[sb + 6] !== 0 || words[sb + 7] !== 0) {
+        fail(i, 'stopReserved', `${words[sb + 6]},${words[sb + 7]}`, `stop ${s} reserved words must be 0`);
+      }
+      stops[s] = { offset: unresolved ? null : offset, color };
+      paintStops[s] = { offset, pos: offset, color };
+    }
+    const fromAngleDeg = fromAngleNull ? null : fromAngleRaw;
+    const angleDeg = bgConicNumber(angleDegRaw);
+    const repeating = (flags & BG_CONIC_FLAG.REPEATING) !== 0;
+    const center = { x: cx.token, y: cy.token };
+    const procedural = {
+      kind: 'conic',
+      repeating,
+      angleDeg,
+      fromAngleDeg,
+      center,
+      stops,
+    };
+    records[i] = {
+      nodeId: Math.round(nodeId),
+      layerIndex,
+      layerCount,
+      kind,
+      flags,
+      gradientKind: kind,
+      fromAngleDeg,
+      angleDeg,
+      repeating,
+      centerX: cx,
+      centerY: cy,
+      centerXUnit: cx.unit,
+      centerYUnit: cy.unit,
+      centerXValue: cx.value,
+      centerYValue: cy.value,
+      centerXPxTerm: cx.pxTerm,
+      centerYPxTerm: cy.pxTerm,
+      center,
+      stops,
+      stopCount,
+      procedural,
+      paintStops,
+    };
+    cursor = stopEnd;
+  }
+  if (cursor !== words.length) {
+    throw coreError(
+      `render-plan kernel bg-conic payload has ${words.length - cursor} trailing float(s) after ${headerCount} header row(s)`,
+      RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+      { label: 'bgConic', consumed: cursor, words: words.length, headerCount },
+    );
+  }
+  return records;
+}
+
+// Fallback px resolution for a decoded center token when `item.extra` does
+// not carry numeric kernel center slots; `conic_center_axis` in Rust mirrors
+// these unit codes (0 center, 1 px, 2 %, 3 em, 4 rem, 5 vw, 6 vh, 8 linear
+// calc, 9 ch).
+function bgConicCenterAxisPx(axis, axisSize, axisUnitBasePx, remBasePx, viewportPx) {
+  const size = Number.isFinite(axisSize) ? axisSize : 0;
+  const fontPx = Number.isFinite(axisUnitBasePx) ? axisUnitBasePx : 16;
+  const rootPx = Number.isFinite(remBasePx) ? remBasePx : 16;
+  const vp = Number.isFinite(viewportPx) ? viewportPx : size;
+  switch (axis.unit) {
+    case 0: return size * 0.5;
+    case 1: return axis.value;
+    case 2: return (axis.value / 100) * size;
+    case 3: return axis.value * fontPx;
+    case 4: return axis.value * rootPx;
+    case 5: return (axis.value / 100) * vp;
+    case 6: return (axis.value / 100) * vp;
+    case 8: return (axis.value / 100) * size + axis.pxTerm;
+    case 9: return axis.value * 0.5 * fontPx;
+    default: return size * 0.5;
+  }
+}
+
+// Attach decoded kernel conic params to the kind-10 (`CONIC_GRAD`) plan items
+// and the matching `plan.backgroundLayers[].layers[]` mirror entries.
+// Conic header word 0 carries the origin nodeId (pseudo conic layers share
+// the element's nodeId and carry no pseudo word). For any fixed
+// `(nodeId, layerIndex, layerCount)` triple, conic headers and kind-10 items
+// are both emitted once per painted surface that paints that layer (element
+// box surface first, then `::before` / children / `::after` in walk order,
+// ascending layerIndex in the header payload, `bg_layer_info` carrying each
+// kind-10 item's layerIndex/layerCount/pseudo), so matching each kind-10 item
+// in item order against the next unconsumed header of the same triple pairs
+// element and pseudo surfaces without cross-assignment.
+function attachBgConicToPlan(records, items, bgLayerInfoRecords, backgroundLayers, viewport, rootFontSize) {
+  if (records.length === 0) return;
+
+  const infoByItemIndex = new Map();
+  for (const info of bgLayerInfoRecords || []) {
+    if (!info || info.layerType !== BG_LAYER_TYPE_GRADIENT || typeof info.itemIndex !== 'number') continue;
+    if (!infoByItemIndex.has(info.itemIndex)) infoByItemIndex.set(info.itemIndex, info);
+  }
+
+  const queues = new Map();
+  for (const record of records) {
+    const key = `${record.nodeId}:${record.layerIndex}:${record.layerCount}`;
+    const queue = queues.get(key);
+    if (queue) queue.push(record);
+    else queues.set(key, [record]);
+  }
+
+  const proceduralByItemIndex = new Map();
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (!item || Math.round(item.kind) !== 10) continue;
+    const info = infoByItemIndex.get(i);
+    const layerIndex = info ? info.layerIndex : (Number.isInteger(item.layerIndex) ? item.layerIndex : 0);
+    const layerCount = info ? info.layerCount : (Number.isInteger(item.layerCount) ? item.layerCount : 1);
+    const key = `${Math.round(item.nodeId)}:${layerIndex}:${layerCount}`;
+    const queue = queues.get(key);
+    const record = queue && queue.length > 0 ? queue.shift() : null;
+    if (!record) continue;
+    attachBgConicRecordToItem(record, item, viewport, rootFontSize);
+    proceduralByItemIndex.set(i, record.procedural);
+  }
+
+  for (const entry of backgroundLayers || []) {
+    if (!entry || !Array.isArray(entry.layers)) continue;
+    for (const layer of entry.layers) {
+      if (!layer || typeof layer !== 'object') continue;
+      if (Number.isInteger(layer.itemIndex) && proceduralByItemIndex.has(layer.itemIndex)) {
+        layer.procedural = proceduralByItemIndex.get(layer.itemIndex);
+      }
+    }
+  }
+}
+
+function attachBgConicRecordToItem(record, item, viewport, rootFontSize) {
+  const rect = Array.isArray(item.rect) && item.rect.length >= 4 ? item.rect : [0, 0, 0, 0];
+  const w = Number.isFinite(rect[2]) ? rect[2] : 0;
+  const h = Number.isFinite(rect[3]) ? rect[3] : 0;
+  const prevExtra = Array.isArray(item.extra) ? item.extra : [];
+  const cx = Number.isFinite(prevExtra[1])
+    ? prevExtra[1]
+    : bgConicCenterAxisPx(record.centerX, w, 16, rootFontSize, viewport && viewport.width);
+  const cy = Number.isFinite(prevExtra[2])
+    ? prevExtra[2]
+    : bgConicCenterAxisPx(record.centerY, h, 16, rootFontSize, viewport && viewport.height);
+  const effectiveFrom = record.fromAngleDeg !== null ? record.fromAngleDeg : record.angleDeg;
+  const opacity = Number.isFinite(item.opacity) ? item.opacity : 1;
+  const clamp01 = (v) => Math.min(1, Math.max(0, v));
+
+  // `batch.mjs` `createInstanceFields` / `conicGradientGeometry` read
+  // `gradient.kind` / `angleDeg` / `fromAngleDeg` / `center` / `stops` and
+  // `extra` / `uvRect`; `renderer.mjs` `planItemHasConicGradient` keeps the
+  // direct pre-packed path whenever `gradient.stopBase` is present. Stamp
+  // the kernel's pre-interned stop range from `item.uvRect` so attaching
+  // `gradient` never triggers a stop re-intern repack, and keep
+  // `procedural.stops` verbatim from the kernel conic rows (`offset: null`
+  // for `OFFSET_UNRESOLVED` length stops).
+  const gradient = {
+    kind: 'conic',
+    type: 'conic',
+    angleDeg: effectiveFrom,
+    fromAngleDeg: effectiveFrom,
+    center: { x: cx, y: cy },
+    stops: record.paintStops.map((stop) => ({ offset: stop.offset, color: stop.color.slice() })),
+    repeating: record.repeating,
+  };
+  if (Array.isArray(item.uvRect) && Number.isFinite(item.uvRect[0]) && Number.isFinite(item.uvRect[1])) {
+    gradient.stopBase = item.uvRect[0];
+    gradient.stopCount = record.stopCount;
+  }
+  item.procedural = record.procedural;
+  item.gradient = gradient;
+  if (record.repeating) {
+    // GRADIENT_REPEAT = 8 (INSTANCE_FLAGS.GRADIENT_REPEAT in air-render/shaders).
+    item.flags = (item.flags | 0) | 8;
+  }
+  item.extra = [
+    Number.isFinite(prevExtra[0]) ? prevExtra[0] : effectiveFrom,
+    cx,
+    cy,
+    Number.isFinite(prevExtra[3]) ? prevExtra[3] : 0,
+  ];
+  if (Array.isArray(item.uvRect) && item.uvRect.length >= 4) {
+    item.uvRect = [item.uvRect[0], record.stopCount, item.uvRect[2], item.uvRect[3]];
+  }
+  const firstStop = record.stops[0];
+  if (firstStop) {
+    item.color = [
+      firstStop.color[0],
+      firstStop.color[1],
+      firstStop.color[2],
+      clamp01(firstStop.color[3] * opacity),
+    ];
+  }
 }
 
 function decodeKernelOutputs(out) {
@@ -8003,8 +8498,9 @@ function decodeKernelOutputs(out) {
   }
   // M377 S2e: decode the group table + filter-state descriptor tables, attach
   // the marker / filter item metadata, and materialize plan.groups /
-  // item.filterState / item.filter. The kernel owns the structural decisions;
-  // the f64 matrices / alpha are re-derived through the shared JS helpers.
+  // item.filterState / item.filter. The kernel owns the structural decisions
+  // and supplies composed + per-step matrices from the filter-matrix and
+  // filter-step-matrix tables; missing/malformed matrix rows fail closed.
   const groupRecords = decodeGroupRows(out.groups);
   const groups = [];
   for (const row of groupRecords) {
@@ -8086,6 +8582,13 @@ function decodeKernelOutputs(out) {
   // and zero reserved words; any violation fails closed.
   const filterMatrixAvailable = out.filterMatrixAvailable === true;
   const filterMatrices = filterMatrixAvailable ? decodeFilterMatrixRows(out.filterMatrices) : [];
+  if (filterStates.length > 0 && !filterMatrixAvailable) {
+    throw coreError(
+      `render-plan kernel filter-state table has ${filterStates.length} row(s) but the filter-matrix table is unavailable`,
+      RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+      { label: 'filterMatrices', stateCount: filterStates.length, matrixCount: 0 },
+    );
+  }
   if (filterMatrixAvailable) {
     if (filterMatrices.length !== filterStates.length) {
       throw coreError(
@@ -8139,6 +8642,13 @@ function decodeKernelOutputs(out) {
     ? decodeFilterStepMatrixRows(out.filterStepMatrices)
     : [];
   const filterStepMatrixByKey = new Map();
+  if (filterSteps.length > 0 && !filterStepMatrixAvailable) {
+    throw coreError(
+      `render-plan kernel filter-step table has ${filterSteps.length} row(s) but the filter-step-matrix table is unavailable`,
+      RENDER_PLAN_CORE_ERROR.INVALID_OUTPUT_RANGE,
+      { label: 'filterStepMatrices', stepCount: filterSteps.length, matrixCount: 0 },
+    );
+  }
   if (filterStepMatrixAvailable) {
     if (filterStepMatrices.length !== filterSteps.length) {
       throw coreError(
@@ -8204,8 +8714,8 @@ function decodeKernelOutputs(out) {
       filterFunctionsByItem.get(state.itemIndex) || [],
       filterStrings,
       state.itemIndex,
-      filterMatrixAvailable ? filterMatrices[stateIndex] : null,
-      filterStepMatrixAvailable ? filterStepMatrixByKey : null,
+      filterMatrices[stateIndex] || null,
+      filterStepMatrixByKey,
     );
     item.filterState = descriptor;
     item.filter = {
@@ -8758,6 +9268,25 @@ function decodeKernelOutputs(out) {
   const bgGeometryRows = bgGeometryAvailable
     ? decodeBgGeometryRows(out.bgGeometry, bgGeometryCount)
     : [];
+  // M543 COMP-1b: decode the abi-v12 conic procedural-params table when the
+  // bound core exposes the exports (dist-v5) and attach kernel-computed
+  // conic params onto plan items + backgroundLayers mirror layers. Cores
+  // without the abi-v12 exports (or with `count === 0`) skip cleanly.
+  const bgConicAvailable = out.bgConicAvailable === true;
+  const bgConicCount = bgConicAvailable ? (out.bgConicCount >>> 0) : 0;
+  const bgConicRecords = bgConicCount > 0
+    ? decodeBgConicRecords(out.bgConic, bgConicCount)
+    : [];
+  if (bgConicRecords.length > 0) {
+    attachBgConicToPlan(
+      bgConicRecords,
+      items,
+      bgLayerInfoRecords,
+      backgroundLayers,
+      viewport,
+      out.prepared ? out.prepared.rootFontSize : 16,
+    );
+  }
   const plan = {
     items,
     boxes,
@@ -8982,6 +9511,8 @@ function decodeKernelOutputs(out) {
     bgLayerInfoCount: bgLayerInfoRecords.length,
     bgGeometryRows,
     bgGeometryCount: bgGeometryRows.length,
+    bgConicRows: bgConicRecords,
+    bgConicCount: bgConicRecords.length,
     groups,
     groupCount: groups.length,
     filterStates,
