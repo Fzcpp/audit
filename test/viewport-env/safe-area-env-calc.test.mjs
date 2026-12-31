@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   ENV_SAFE_AREA_INSET_BOTTOM,
@@ -24,12 +25,39 @@ import {
   resolveSafeAreaLengthPx,
 } from '../../src/viewport-env/env-state.mjs';
 import {
-  evaluateCalc,
-  resolveVars,
-} from '../../src/air-style/values.mjs';
+  VALUE_CORE_ADAPTER_ERROR,
+  ValueCoreAdapterError,
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { el } from '../air-style/helpers.mjs';
+
+// ADR-030/033: math evaluation runs on the real Rust value kernel through
+// value-core-adapter (the retired JS value parser has no fallback).
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  ))),
+  {},
+).exports;
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const priorValueProvider = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(() => valueCoreAdapter);
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueProvider);
+});
+
+const evaluateCalc = (text, ctx) => valueCoreAdapter.evaluateCalc(text, ctx);
+// The kernel resolveVars takes a Map / plain object / [k, v] entries (no
+// callback lookup). This test only ever passes plain objects, so pass them
+// straight through.
+const resolveVars = (text, vars, options) => valueCoreAdapter.resolveVars(text, vars, options);
 
 const INSETS = { top: 47, right: 21, bottom: 34, left: 13 };
 const VIEWPORT = { width: 390, height: 844 };
@@ -196,35 +224,34 @@ test('M1070 fallback contract: unknown env names use fallback and fail closed (n
 test('M1070 nested var() resolution composes with env() fallback and calc()', () => {
   const env = notchedEnv();
   const vp = calcViewport(env);
-  const lookup = (vars) => (name) => vars[name];
 
   const missingVarFallbackEnv = resolveVars(
     'var(--missing-bottom, env(safe-area-inset-bottom, 0px))',
-    lookup({}),
+    {},
   );
   assert.equal(missingVarFallbackEnv, 'env(safe-area-inset-bottom, 0px)');
   assert.equal(resolveSafeAreaLengthPx(missingVarFallbackEnv, env), 34);
 
   const nestedVars = resolveVars(
     'calc(10px + var(--a, var(--b, env(safe-area-inset-bottom, 0px))))',
-    lookup({}),
+    {},
   );
   assert.equal(resolveSafeAreaLengthPx(nestedVars, env), 44);
   assert.deepEqual(evaluateCalc(nestedVars, { viewport: vp }), { value: 44, unit: 'px' });
 
   const definedVar = resolveVars(
     'calc(10px + var(--bottom-pad))',
-    lookup({ '--bottom-pad': 'env(safe-area-inset-bottom, 0px)' }),
+    { '--bottom-pad': 'env(safe-area-inset-bottom, 0px)' },
   );
   assert.equal(resolveSafeAreaLengthPx(definedVar, env), 44);
 
   const envFallbackVar = resolveVars(
     'env(unknown-inset, var(--safe-pad, var(--inner-pad, 5px)))',
-    lookup({ '--safe-pad': '7px' }),
+    { '--safe-pad': '7px' },
   );
   assert.equal(resolveSafeAreaLengthPx(envFallbackVar, env), 7);
 
-  const envFallbackMissingVar = resolveVars('env(unknown-inset, var(--missing-pad))', lookup({}));
+  const envFallbackMissingVar = resolveVars('env(unknown-inset, var(--missing-pad))', {});
   assert.equal(envFallbackMissingVar, null, 'unresolvable var() inside unknown env fallback stays fail-closed');
 
   const r = createKernelTestHarness([{
@@ -300,7 +327,15 @@ test('M1070 malformed env() inputs never produce NaN or throw', () => {
   for (const bad of [null, undefined, 123, NaN, {}, [], true]) {
     assert.equal(resolveSafeAreaLengthPx(bad, env), null);
     assert.equal(resolveSafeAreaEnv(bad, env), null);
-    assert.equal(evaluateCalc(bad, { viewport: vp }), null);
+    // The kernel adapter fails closed on non-string math input with a typed
+    // ValueCoreAdapterError (INPUT_INVALID) instead of coercing.
+    assert.throws(
+      () => evaluateCalc(bad, { viewport: vp }),
+      (error) => error instanceof ValueCoreAdapterError
+        && error.code === VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID
+        && error.details.operation === 'evaluateCalc',
+      `evaluateCalc(${String(bad)}) fails closed`,
+    );
   }
 });
 
@@ -341,8 +376,15 @@ test('M1070 safe-area source hardening: Symbol/coercion-throwing raws and hostil
   assert.doesNotThrow(() => {
     assert.deepEqual(getSafeAreaInsets(proxyEnv), { top: 0, right: 0, bottom: 0, left: 0 });
     assert.equal(readSafeAreaInset(proxyEnv, 'left'), 0);
-    assert.equal(evaluateCalc('calc(10px + env(safe-area-inset-left, 0px))', { viewport: proxyEnv }), null);
   });
+  // Hostile viewport getters fail closed with a typed adapter error rather
+  // than being swallowed into null.
+  assert.throws(
+    () => evaluateCalc('calc(10px + env(safe-area-inset-left, 0px))', { viewport: proxyEnv }),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS
+      && error.details.operation === 'evaluateCalc',
+  );
 
   for (const badEdge of ['', '   ', 'middle', 'unknown-inset', null, undefined, 42, Symbol('edge')]) {
     assert.doesNotThrow(() => {
