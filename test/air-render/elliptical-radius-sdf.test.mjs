@@ -15,8 +15,26 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { createMockGL2, fetchInstancedAttribute } from './mock-gl.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const priorValueProvider = getValueCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))))),
+  {},
+);
+const valueCoreAdapter = createValueCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+setValueCoreAdapterProvider(valueCoreAdapter);
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueProvider);
+});
 import {
   QUAD_ATTRIB,
   INSTANCE_ATTRIBS,
