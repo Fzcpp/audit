@@ -194,3 +194,9 @@ impl KernelSession {
         self.output.as_ref().map(|o| &o.side_tables)
     }
 }
+
+// M489 PARSE-1d: bounded CSS value parse ABI over `values` behind the
+// default-off `values-parse` feature (appended at end-of-file so the
+// default-profile source line layout stays byte-stable).
+#[cfg(feature = "values-parse")]
+pub mod values_parse;

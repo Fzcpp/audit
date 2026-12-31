@@ -599,6 +599,7 @@ bit):
 | `abi-v3,content-info` | 20 | 23 | `dist-content-v3/audit_style_kernel.wasm` |
 | `selector-parse` | 23 | 26 | `dist-selector/audit_style_kernel.wasm` |
 | `abi-v3,content-info,selector-parse` | 28 | 31 | (not committed; build on demand) |
+| `values-parse` | 26 | 29 | `dist-values-parse/audit_style_kernel.wasm` |
 
 Exports (stateless, thread-local last-program / last-error slot; the input
 selector text is borrowed from the shared `audit-arena` Style slot window
@@ -689,6 +690,95 @@ oracles, including differential fuzz):
   matcher / VQ1 snapshot, inline-style parsing (PARSE-1), linking the
   selector parser into `audit-core` (a future default-off `abi-v4` profile +
   `CAP_SELECTOR`), JS-side adapter wiring, and retiring the JS parser bodies.
+
+### Values parse exports (`values-parse` feature, default off, M489)
+
+Cargo feature `values-parse = []` (default features stay empty; not part of
+`abi-v3` / `content-info` / `selector-parse`) adds a bounded C ABI over the
+existing internal Rust value parsers in `src/values.rs` (`parse_length`,
+`parse_color`, `parse_filter_list`, `parse_transform`), implemented in
+`src/values_parse.rs` (`air_style_value_*` wasm exports are
+`#[cfg(feature = "values-parse")]`; the module itself is only compiled with
+the feature). The JS oracle `src/air-style/values.mjs` stays untouched (no
+runtime wiring in this slice; the next PARSE-1d wave consumes these exports
+from render-plan / anim / layout consumers).
+
+Export counts (all 0 imports, ABI version 1; new exports use the existing
+`air_style_*` namespace, no new capability bit): `values-parse` alone is
+**26 `air_style_*` functions / 29 module exports**
+(`dist-values-parse/audit_style_kernel.wasm`); the existing committed dists
+stay frozen (default 15 / 18, abi-v3 17 / 20, content-info 18 / 21,
+abi-v3+content-info 20 / 23, selector-parse 23 / 26, selector-query 28 / 31).
+
+Input/status contract (stateless, thread-local last-result slot; input text
+is UTF-8 borrowed from the shared `audit-arena` Style slot window exactly
+like `air_style_selector_parse`; `len == 0` is accepted at any pointer and
+reports `1` empty input; status `11` out-of-bounds / `12` misaligned on bad
+spans):
+
+| status | meaning |
+| --- | --- |
+| `0` | ok |
+| `1` | empty input (whitespace-only or `len == 0`) |
+| `2` | parser rejected the value (`VALUE_ERR_INVALID`) |
+| `3` | input is not valid UTF-8 (`VALUE_ERR_BAD_INPUT`) |
+| `4` | bounded limit exceeded or numeric field not representable as finite f32 (`VALUE_ERR_LIMIT`) |
+| `11` | out-of-bounds span |
+| `12` | misaligned pointer |
+
+On success the fixed-stride record buffer and the auxiliary UTF-8 text
+buffer replace the previous result and the error slot is cleared; on any
+failure both buffers are cleared fail-closed (no stale record can be read)
+and the error slot stores the status. Result pointers stay valid until the
+next `air_style_value_parse_*` call (they point into persistent wasm-owned
+thread-local `Vec`s; no caller pointer is ever wrapped in a `Vec` or freed).
+
+Exports:
+
+- `air_style_value_abi_version() -> 1`
+- `air_style_value_parse_length(ptr, len) -> status`: one 16-byte record
+  `[unit, value f32, exprOff, exprLen]`; unit codes `0 px, 1 em, 2 rem, 3 ch,
+  4 %, 5 vw, 6 vh, 7 auto, 8 none, 9 calc`; for `calc()` the expression text
+  is copied into the text buffer and `exprOff`/`exprLen` index it
+  (`exprOff = 0xffffffff` / `exprLen = 0` for every other unit).
+- `air_style_value_parse_color(ptr, len, has_current, r, g, b, a) -> status`:
+  one 16-byte record `[r, g, b, a]` as f32; `has_current != 0` supplies the
+  `currentcolor` / `color-mix()` current color from the f32 arguments.
+- `air_style_value_parse_filter(ptr, len, cur_r, cur_g, cur_b, cur_a,
+  parent_font_size, root_font_size, viewport_w, viewport_h) -> status`: one
+  44-byte record per step `[kind, value, offsetX, offsetY, blur, color r,
+  color g, color b, color a, urlOff, urlLen]` (f32 fields as f32 bits; kind
+  uses the `contract::FILTER_KIND_*` codes `1 blur, 2 brightness, 3 contrast,
+  4 grayscale, 5 invert, 6 opacity, 7 saturate, 8 sepia, 9 hue-rotate,
+  10 url, 11 drop-shadow`); `url()` text is copied into the text buffer
+  (`urlOff = 0xffffffff` / `urlLen = 0` for non-url steps); `none` yields 0
+  records (ok); capped at 1024 steps.
+- `air_style_value_parse_transform(ptr, len, parent_font_size,
+  root_font_size, viewport_w, viewport_h) -> status`: one 48-byte record
+  `[m0..m5, pctW0, pctW1, pctH0, pctH1, hasPercent, reserved]` (f32 fields
+  as f32 bits; `pctW`/`pctH` are the percent-unit translation coefficient
+  vectors matching JS `parseTransform`: `tx += (pctW[0]*W + pctH[0]*H)/100`,
+  `ty += (pctW[1]*W + pctH[1]*H)/100`; `none` and malformed input fail
+  closed with status 2).
+- `air_style_value_result_ptr() -> u32` (`0` when empty)
+- `air_style_value_result_count() -> u32` (record count; `0` after failure)
+- `air_style_value_result_stride() -> u32` (record byte stride `16` length /
+  color, `44` filter step, `48` transform; `0` after failure)
+- `air_style_value_text_ptr() -> u32` / `air_style_value_text_len() -> u32`
+  (auxiliary UTF-8 text buffer for `calc()` expressions and filter `url()`
+  strings; `0`/`0` when empty; capped at 4 MiB per call)
+- `air_style_value_error_code() -> u32` (`0` after success)
+
+Limits: `MAX_FILTER_STEPS = 1024`, `MAX_TEXT_BYTES = 4 MiB`; any numeric
+field that parses in f64 but overflows f32 fails closed with status `4`.
+Rust callers/tests use the pointer/usize analogues
+`values_parse_length_arena`, `values_parse_color_arena`,
+`values_parse_filter_arena`, `values_parse_transform_arena` and the
+`values_parse::abi_state` accessors. Tests:
+`crates/audit-style-kernel/tests/values_parse.rs` (Rust, `--features
+values-parse`) and `test/air-style-kernel/values-parse-abi.test.mjs`
+(self-contained Node suite over the committed `dist-values-parse` wasm, no
+cargo needed).
 
 ### Handoff producer exports (`abi-v3` feature, default off, M245)
 
@@ -1000,6 +1090,7 @@ CARGO_TARGET_DIR=target cargo test --offline --locked --features abi-v3   # + ha
 CARGO_TARGET_DIR=target cargo test --offline --locked --features content-info   # + content-info
 CARGO_TARGET_DIR=target cargo test --offline --locked --features abi-v3,content-info   # both
 CARGO_TARGET_DIR=target cargo test --offline --locked --features selector-parse   # + selector parser (M392)
+CARGO_TARGET_DIR=target cargo test --offline --locked --features values-parse   # + values parse ABI (M489)
 CARGO_TARGET_DIR=target cargo test --offline --locked --features abi-v3,content-info,selector-parse   # all
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist/audit_style_kernel.wasm
@@ -1011,6 +1102,8 @@ CARGO_TARGET_DIR=target cargo build --release --offline --locked --features abi-
 cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-content-v3/audit_style_kernel.wasm
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --features selector-parse --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-selector/audit_style_kernel.wasm
+CARGO_TARGET_DIR=target cargo build --release --offline --locked --features values-parse --target wasm32-unknown-unknown
+cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-values-parse/audit_style_kernel.wasm
 cd ../..
 node --test test/air-style-kernel/*.test.mjs
 node --test test/air-style/selector-parse-rust-parity.test.mjs test/air-vnode/query-selector-parse-rust-parity.test.mjs
@@ -1590,6 +1683,24 @@ node --test test/air-style/selector-parse-rust-parity.test.mjs test/air-vnode/qu
   M272 gap-word overlay (pre-existing on the M272 r1 base). All 79
   `test/air-style-kernel` tests and 33 `test/air-style/kernel-resolver*`
   tests pass on M309.
+- M489 wasm artifacts (PARSE-1d values parse ABI slice): adding the
+  default-off `values-parse` feature and `src/values_parse.rs` does not shift
+  the existing default/abi-v3/content-info/selector dists (append-only
+  feature-gated source changes, so every existing profile rebuilds to the
+  same bytes as the pre-M489 source at the same worktree; the six committed
+  dists are unchanged in this commit, i.e. the worktree path provenance of
+  the previous M479 rebuild stays as committed). New artifact:
+  - `dist-values-parse/audit_style_kernel.wasm` (new, M489):
+    `--features values-parse`, 714,671 B, sha256
+    `bd9a12ebc69da55a59c90f38e34eda011c3394ceedb4e59a8bb03abfcd49d100`,
+    0 imports, 29 exports (`memory`, 26 `air_style_*` = 15 default + 11
+    `air_style_value_*`, `__data_end`, `__heap_base`), ABI version 1.
+    Built in the M489 `wt-489` worktree (embedded source paths carry
+    `wt-489`); a rebuild from another worktree path differs only in those
+    embedded path strings and Cargo metadata.
+  - Core rebuild needed (out of scope, reported): `crates/audit-core` dists
+    do not link `values-parse`; wiring the values ABI into the unified core
+    is a future default-off profile/capability bit.
 
 ## Review round-2 rework notes (M40 r3)
 

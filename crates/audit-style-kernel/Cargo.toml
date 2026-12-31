@@ -34,6 +34,14 @@ selector-parse = []
 # default so the committed dists stay byte-identical (28 `air_style_*`
 # functions / 31 wasm exports with `selector-query` alone).
 selector-query = ["selector-parse"]
+# M489: PARSE-1d values parse slice — adds the 11 `air_style_value_*`
+# exports (abi_version, parse_length, parse_color, parse_filter,
+# parse_transform, result_ptr, result_count, result_stride, text_ptr,
+# text_len, error_code) backed by `src/values_parse.rs` (bounded C ABI over
+# `src/values.rs`). Off by default so the existing committed dists stay
+# byte-identical (26 `air_style_*` functions / 29 wasm exports with
+# `values-parse` alone).
+values-parse = []
 
 [lib]
 name = "audit_style_kernel"
