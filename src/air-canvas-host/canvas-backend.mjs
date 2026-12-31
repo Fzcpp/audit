@@ -189,8 +189,8 @@
 //   clip the blurred halo. With enhanceContext, shadowColor is tracked
 //   alongside shadowBlur/shadowOffsetX/Y (seeded from the host; any
 //   non-empty string write forwards verbatim — the host parser owns CSS
-//   color validity, so hsl()/lab()/color() glow forms the local alpha
-//   helper doesn't classify are never dropped here — while non-string
+//   color validity, so CSS color strings are never gated on the alpha
+//   helper's parse verdict here — while non-string
 //   and '' writes are ignored per CSSOM, leaving the previous color
 //   untouched), saved/restored with the stack, and written back to the
 //   host on restore so tracked and host state stay in sync even with
@@ -222,8 +222,8 @@
 //   throws, never paints.
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
-import { parseColor as parseCanonicalColor } from '../air-style/values.mjs';
 import {
+  VALUE_CORE_ADAPTER_ERROR,
   ValueCoreAdapterError,
   resolveValueCoreAdapter,
 } from '../air-style/value-core-adapter.mjs';
@@ -257,57 +257,45 @@ export function shadowHaloExtent(shadowBlur) {
   return 3 * shadowBlurSigma(shadowBlur);
 }
 
-// Parse a CSS color's alpha channel for the enhanced shadowColor tracker.
-// Returns the alpha in [0, 1] for every color the canonical parser
-// (air-style/values.mjs parseColor, M1464 single owner) resolves —
-// hex, rgb()/rgba() comma and space/slash, hsl()/hsla(), hwb(),
-// lab()/lch()/oklab()/oklch(), color(srgb ...), color-mix in
-// srgb/srgb-linear, transparent and the canonical named subset —
-// plus the backend's transparent sentinels ('' / 'transparent' /
-// rgba(0,0,0,0) / #00000000, mirroring contextHasShadowOrFilter).
-// Opaque named colors outside the canonical subset and every other
-// plain identifier (currentColor / system keyword) return 1: the host
-// parser owns that verdict. Anything else unparseable (hostile
-// toString, non-string, malformed) returns NaN so callers apply the
-// spec ignore rule instead of guessing. Alpha is reported exactly as
-// written — never forced to 1 — because the shadow composites
-// source-over with this alpha (a forced 1 would double-brighten
-// light glow colors). #rgb/#rgba 4-digit hex alpha keeps the
-// historical nibble/15 reading (canonical hex duplicates nibbles to
-// /255, i.e. 8/15 for #0ff8; both forms agree to <1e-12 there but the
-// tracker historically reported a/15, so that branch stays local).
-// M535: when a value-core adapter provider is bound, the canonical parse
-// below goes through the Rust values-parse kernel (`air_style_value_parse_color`)
-// and only the kernel's `a` channel is consumed (the adapter `{ r, g, b, a }`
-// record matches the canonical oracle shape field-for-field, so no array
-// conversion is needed here). Kernel failures (typed ValueCoreAdapterError:
-// status 11/12, bad UTF-8, throwing export, invalid provider binding) are
-// rethrown instead of degrading to NaN — the tracker must never substitute a
-// guessed alpha when the kernel path is active. With no provider bound the
-// canonical oracle runs unchanged. The local `''`/`transparent` sentinels and
-// the 4-digit-hex nibble/15 reading stay local: they are not grammar
-// duplicates, and the f32 kernel record would lose the exact nibble/15
-// precision the M980 pin asserts.
+// Parse a CSS color's alpha channel for the shadowColor alpha tracker.
+// Kernel-only (M560): every string color goes through the bound value-core
+// adapter's `parseColor(text, { strict: false })` (`air_style_value_parse_color`
+// in the Rust values-parse kernel, via lazy `resolveValueCoreAdapter()`).
+// There is no JS oracle fallback and no local hex-nibble shortcut, so #rgb,
+// #rgba, #rrggbb, #rrggbbaa, rgb()/rgba() comma and space/slash, hsl()/hsla(),
+// hwb(), lab()/lch()/oklab()/oklch(), color(), color-mix(), named colors and
+// transparent all consume the kernel `{ r, g, b, a }` record's `a` channel
+// (f32-rounded). Alpha is reported exactly as the kernel returns it — never
+// forced to 1 — because the shadow composites source-over with this alpha.
+// When `strict: false` parsing yields `null` (kernel status 1 empty or status 2
+// invalid CSS, never thrown), the existing canvas verdict applies: the `''`
+// transparent sentinel reports 0 (mirroring contextHasShadowOrFilter), a plain
+// identifier token (currentColor / system keyword the host owns) reports 1,
+// and anything else malformed (e.g. rgba(0,0), !!!not-a-color) reports NaN.
+// Non-string inputs report NaN while bound. With no bound adapter the helper
+// fails closed by throwing ValueCoreAdapterError. Every ValueCoreAdapterError
+// (unbound, invalid provider binding, status 11/12, bad UTF-8, throwing export)
+// is rethrown from the catch below instead of degrading to NaN.
+function requireKernelColorAdapter(operation) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter === null) {
+    throw new ValueCoreAdapterError(
+      `value core adapter: ${operation} requires a bound value core adapter (no JS color parser fallback)`,
+      VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      { operation: 'parseColor', reason: 'value-core-adapter-unbound' },
+    );
+  }
+  return adapter;
+}
+
 export function parseShadowColorAlpha(color) {
   try {
+    const adapter = requireKernelColorAdapter('parseShadowColorAlpha');
     if (typeof color !== 'string') return NaN;
-    const s = color.trim().toLowerCase();
-    if (s === '' || s === 'transparent') return 0;
-    if (s.startsWith('#')) {
-      const hex = s.slice(1);
-      if (hex.length === 4 && /^[0-9a-f]{4}$/.test(hex)) {
-        return parseInt(hex[3], 16) / 15;
-      }
-    }
-    const adapter = resolveValueCoreAdapter();
-    const parsed = adapter !== null
-      ? adapter.parseColor(color)
-      : parseCanonicalColor(color, null);
+    const parsed = adapter.parseColor(color, { strict: false });
     if (parsed) return parsed.a;
-    // Any other non-empty identifier (named color outside the canonical
-    // subset / currentColor / system keyword): the host parser owns the
-    // verdict. Report opaque (1) only for a plain identifier token;
-    // anything else is unparseable here.
+    const s = color.trim().toLowerCase();
+    if (s === '') return 0;
     return /^[a-z][a-z0-9-]*$/.test(s) ? 1 : NaN;
   } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
@@ -334,7 +322,7 @@ const NON_PAINTING_CONTEXT_METHODS = new Set([
 // numbers are never touched.
 const SOURCE_FIRST_METHODS = new Set(['drawImage', 'createPattern', 'putImageData']);
 
-// ---- M943 dirty sub-rect tracking (pure helpers, never throw) ----
+// ---- M943 dirty sub-rect tracking (pure helpers; rethrow ValueCoreAdapterError) ----
 // Sentinel returned by faultRectForOp for ops whose affected region cannot be
 // tightly bounded: the caller faults the whole canvas.
 const FULL_DIRTY = Symbol('m943.fullDirty');
@@ -464,14 +452,15 @@ const FULL_CANVAS_COMPOSITE_OPS = new Set([
 ]);
 
 // Tracked enhanced state value: throws / NaN / Symbol fault 'full' (never a
-// NaN dimension, never a throw once the host call has succeeded).
+// NaN dimension; ValueCoreAdapterError propagates from draw preflight).
 function trackedStateNum(obj, key) {
   try {
     const v = obj && typeof obj === 'object' ? obj[key] : undefined;
     if (typeof v === 'symbol' || typeof v === 'bigint') return FULL_DIRTY;
     const n = Number(v);
     return Number.isFinite(n) ? n : FULL_DIRTY;
-  } catch {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return FULL_DIRTY;
   }
 }
@@ -482,13 +471,30 @@ function readNumericProp(ctx, key, fallback) {
     if (typeof v === 'symbol' || typeof v === 'bigint') return NaN;
     const n = Number(v);
     return Number.isFinite(n) ? n : fallback;
-  } catch {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return NaN;
   }
 }
 
+// M560: shadowColor transparency comes from the kernel's parsed alpha
+// (`parseColor(text, { strict: false })`), never a local string/hex shortcut.
+// A null outcome (empty/invalid CSS or host-owned keyword) faults full
+// conservatively unless the string is empty — it never throws and never
+// blocks the host draw. ValueCoreAdapterError always propagates.
 function contextHasShadowOrFilter(ctx) {
   try {
+    let shadowVisible = false;
+    const color = ctx ? ctx.shadowColor : undefined;
+    if (color !== undefined && color !== null) {
+      if (typeof color !== 'string') {
+        shadowVisible = true;
+      } else {
+        const adapter = requireKernelColorAdapter('contextHasShadowOrFilter');
+        const parsed = adapter.parseColor(color, { strict: false });
+        shadowVisible = parsed ? parsed.a > 0 : color.trim() !== '';
+      }
+    }
     const blur = readNumericProp(ctx, 'shadowBlur', NaN);
     const ox = readNumericProp(ctx, 'shadowOffsetX', NaN);
     const oy = readNumericProp(ctx, 'shadowOffsetY', NaN);
@@ -499,22 +505,34 @@ function contextHasShadowOrFilter(ctx) {
       const lowerFilter = filter.trim().toLowerCase();
       if (lowerFilter !== '' && lowerFilter !== 'none') return true;
     }
-    const color = ctx ? ctx.shadowColor : undefined;
-    if (color === undefined || color === null) return false;
-    if (typeof color !== 'string') return true;
-    // Exact sentinel forms skip the whitespace-strip/lowercase regex on the
-    // default-state hot path; every other string still takes the full normalize.
-    if (color === '' || color === 'transparent' || color === 'rgba(0,0,0,0)' || color === '#00000000'
-      || color === 'rgba(0, 0, 0, 0)') {
-      return false;
-    }
-    const normalized = color.replace(/\s+/g, '').toLowerCase();
-    if (normalized === '' || normalized === 'transparent' || normalized === 'rgba(0,0,0,0)' || normalized === '#00000000') {
-      return false;
-    }
+    return shadowVisible;
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return true;
-  } catch {
-    return true;
+  }
+}
+
+const DRAW_PREFLIGHT_COLOR_PROPS = ['fillStyle', 'strokeStyle', 'shadowColor'];
+
+// M560 draw preflight (runs BEFORE any host paint call): string fillStyle,
+// strokeStyle and shadowColor are parsed through the kernel so a kernel fault
+// or unbound adapter fails closed with ValueCoreAdapterError and 0 new host
+// draw calls. Non-string values (CanvasGradient / CanvasPattern objects) are
+// skipped without parseColor. Invalid CSS (`strict: false` -> null) is not a
+// kernel fault and never throws here — the host applies CSSOM ignore rules.
+function preflightDrawColors(ctx) {
+  if (!ctx || (typeof ctx !== 'object' && typeof ctx !== 'function')) return;
+  const adapter = requireKernelColorAdapter('preflightDrawColors');
+  for (const prop of DRAW_PREFLIGHT_COLOR_PROPS) {
+    let value;
+    try {
+      value = ctx[prop];
+    } catch (error) {
+      if (error instanceof ValueCoreAdapterError) throw error;
+      continue;
+    }
+    if (typeof value !== 'string') continue;
+    adapter.parseColor(value, { strict: false });
   }
 }
 
@@ -522,7 +540,8 @@ function readFontPx(ctx) {
   try {
     const px = parseFontSizePx(ctx.font);
     return Number.isFinite(px) && px > 0 ? px : 10;
-  } catch {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return 10;
   }
 }
@@ -552,7 +571,8 @@ function readTextSpacingPx(ctx, key) {
       n = Number(v);
     }
     return Number.isFinite(n) && n > 0 ? n : 0;
-  } catch {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return 0;
   }
 }
@@ -567,7 +587,8 @@ function textRectForOp(ctx, name, args) {
     if (typeof text === 'symbol') return FULL_DIRTY;
     try {
       str = String(text);
-    } catch {
+    } catch (error) {
+      if (error instanceof ValueCoreAdapterError) throw error;
       return FULL_DIRTY;
     }
   }
@@ -595,7 +616,8 @@ function textRectForOp(ctx, name, args) {
   try {
     const a = ctx.textAlign;
     if (typeof a === 'string') align = a;
-  } catch {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return FULL_DIRTY;
   }
   let x0 = x;
@@ -639,7 +661,8 @@ function imageDataDestRect(args) {
     const src = args[0];
     imgW = safeNum(src && src.width);
     imgH = safeNum(src && src.height);
-  } catch {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return FULL_DIRTY;
   }
   const dx = safeNum(args[1]);
@@ -674,7 +697,8 @@ function faultRectForOp(ctx, state, name, args) {
         const src = args[0];
         sw = safeNum(src && src.width);
         sh = safeNum(src && src.height);
-      } catch {
+      } catch (error) {
+        if (error instanceof ValueCoreAdapterError) throw error;
         return FULL_DIRTY;
       }
       if (!Number.isFinite(sw) || !Number.isFinite(sh)) return FULL_DIRTY;
@@ -830,9 +854,9 @@ function registerWrappedOwner(context, owner) {
     }
   }
 
-  // M943: compute the dirty fault for a successful painting call (or update
-  // tracked transform state after a successful non-painting call). Never
-  // throws and never invokes methods on the host context.
+  // M943: compute the dirty fault for a painting call (or update tracked
+  // transform state after a non-painting call). Never invokes methods on the
+  // host context. ValueCoreAdapterError from kernel color parsing propagates.
   function noteCallForDirty(name, args) {
     try {
       const isTransform = name === 'save' || name === 'restore' || name === 'translate' || name === 'rotate'
@@ -844,6 +868,7 @@ function registerWrappedOwner(context, owner) {
       if (NON_PAINTING_CONTEXT_METHODS.has(name)) {
         return undefined;
       }
+      preflightDrawColors(context);
       // Painting op: decide the fault.
       if (name === 'putImageData') {
         // putImageData ignores transform, composite, shadow, and clip by spec.
@@ -853,7 +878,8 @@ function registerWrappedOwner(context, owner) {
       let comp = null;
       try {
         comp = context.globalCompositeOperation;
-      } catch {
+      } catch (error) {
+        if (error instanceof ValueCoreAdapterError) throw error;
         return FULL_DIRTY;
       }
       if (typeof comp !== 'string') return FULL_DIRTY;
@@ -864,7 +890,8 @@ function registerWrappedOwner(context, owner) {
       const moved = transformRectAABB(raw, state.dirtyMatrix);
       if (moved === FULL_DIRTY) return FULL_DIRTY;
       return moved;
-    } catch {
+    } catch (error) {
+      if (error instanceof ValueCoreAdapterError) throw error;
       return FULL_DIRTY;
     }
   }
@@ -885,22 +912,30 @@ function registerWrappedOwner(context, owner) {
       callArgs = callArgs.slice();
       callArgs[0] = resolved;
     }
-    // M911 P2-1: the enhanced path never throws. A missing host method or a
-    // host call that throws (hostile arg coercion inside the host) degrades
+    // M911 P2-1: a missing host method or a host call that throws degrades
     // to undefined with no dirty bump; tracked enhancements still apply.
+    // M560: draw color preflight + dirty fault computation run BEFORE the
+    // host call so ValueCoreAdapterError never reaches host draw; dirty
+    // version still bumps only after the host call succeeds (M694).
+    const paint = !NON_PAINTING_CONTEXT_METHODS.has(name);
+    let fault;
+    if (paint) fault = noteCallForDirty(name, callArgs);
     const fn = readStateProp(target, name);
     if (typeof fn !== 'function') return undefined;
     let result;
     try {
       result = Reflect.apply(fn, target, callArgs);
-    } catch {
+    } catch (error) {
+      if (error instanceof ValueCoreAdapterError) throw error;
       return undefined;
     }
-    const paint = !NON_PAINTING_CONTEXT_METHODS.has(name);
     if (paint) {
-      const fault = noteCallForDirty(name, callArgs);
       for (const owner of owners) {
-        try { owner.onMutate(fault); } catch { /* never throw on enhanced path */ }
+        try {
+          owner.onMutate(fault);
+        } catch (error) {
+          if (error instanceof ValueCoreAdapterError) throw error;
+        }
       }
     } else {
       noteCallForDirty(name, callArgs);
@@ -1049,7 +1084,8 @@ function registerWrappedOwner(context, owner) {
         if (typeof hostFn !== 'function') return undefined;
         try {
           Reflect.apply(hostFn, context, [list.slice()]);
-        } catch {
+        } catch (error) {
+          if (error instanceof ValueCoreAdapterError) throw error;
           return undefined;
         }
         state.dash = list.slice();
@@ -1121,8 +1157,8 @@ function registerWrappedOwner(context, owner) {
       // M980: tracked shadowColor answers verbatim (alpha untouched); the
       // host value wins whenever it reads back as a string, so a host
       // that normalized the write still reports its own form — including
-      // CSS color forms (hsl()/lab()/color()) the local alpha helper
-      // cannot classify. Non-string host reads fall back to tracked.
+      // CSS color forms (hsl()/lab()/color()) forwarded verbatim to the
+      // host. Non-string host reads fall back to tracked.
       if (state.enhance && prop === 'shadowColor') {
         const cur = readStateProp(target, prop);
         return typeof cur === 'string' ? cur : state.shadowColor;
@@ -1180,19 +1216,29 @@ function registerWrappedOwner(context, owner) {
             if (normalized === null) return undefined;
             callArgs = normalized;
           }
+          // M560: draw color preflight + dirty fault computation run BEFORE
+          // the host paint so kernel faults/unbound adapters throw
+          // ValueCoreAdapterError with zero new host draw calls.
+          let fault;
+          if (paint) {
+            try {
+              fault = noteCallForDirty(name, callArgs);
+            } catch (error) {
+              if (error instanceof ValueCoreAdapterError) throw error;
+              fault = FULL_DIRTY;
+            }
+          }
           const result = Reflect.apply(target[prop], target, callArgs);
           // Bump dirty only after the host call succeeds: a throwing paint or a
           // throwing source resolver must not advance the version (M694).
           if (paint) {
-            let fault;
-            try {
-              fault = noteCallForDirty(name, callArgs);
-            } catch {
-              fault = FULL_DIRTY;
-            }
             for (const owner of owners) owner.onMutate(fault === undefined ? FULL_DIRTY : fault);
           } else {
-            try { noteCallForDirty(name, callArgs); } catch { /* tracing must never throw */ }
+            try {
+              noteCallForDirty(name, callArgs);
+            } catch (error) {
+              if (error instanceof ValueCoreAdapterError) throw error;
+            }
           }
           return result;
         });
@@ -1219,29 +1265,35 @@ function registerWrappedOwner(context, owner) {
         } else if (prop === 'lineDashOffset') {
           state.dashOffset = n;
         }
-        try { target[prop] = n; } catch { /* tracked value still answers */ }
+        try { target[prop] = n; } catch (error) {
+          if (error instanceof ValueCoreAdapterError) throw error;
+        }
         return true;
       }
       if (state.enhance && prop === 'globalCompositeOperation') {
         if (typeof value !== 'string' || !VALID_COMPOSITE_OPS.has(value)) return true;
         state.composite = value;
-        try { target[prop] = value; } catch { /* tracked value still answers */ }
+        try { target[prop] = value; } catch (error) {
+          if (error instanceof ValueCoreAdapterError) throw error;
+        }
         return true;
       }
       // M980: shadowColor is a string state prop. Any non-empty string
       // forwards VERBATIM so the rgba alpha reaches the host exactly as
       // written (never forced to 1, never premultiplied twice — the host
       // composites source-over with it), and the host parser owns CSS
-      // color validity: hsl()/lab()/color() forms this backend's
-      // parseShadowColorAlpha helper cannot classify must not be dropped
-      // here, or their glow silently vanishes. Only non-string writes
+      // color validity: CSS color strings must never be gated on
+      // parseShadowColorAlpha's parse verdict or dropped here, or their
+      // glow silently vanishes. Only non-string writes
       // and '' are ignored per CSSOM, leaving the previous color
       // untouched; accepted writes are tracked verbatim for readback and
       // restore write-back (never thrown, hostile objects included).
       if (state.enhance && prop === 'shadowColor') {
         if (typeof value !== 'string' || value === '') return true;
         state.shadowColor = value;
-        try { target[prop] = value; } catch { /* tracked value still answers */ }
+        try { target[prop] = value; } catch (error) {
+          if (error instanceof ValueCoreAdapterError) throw error;
+        }
         return true;
       }
       // M1016: imageSmoothingEnabled writes are Boolean-coerced per
@@ -1249,7 +1301,9 @@ function registerWrappedOwner(context, owner) {
       // forwarded to the host verbatim so capable hosts keep the value.
       if (state.enhance && prop === 'imageSmoothingEnabled') {
         state.smoothing = Boolean(value);
-        try { target[prop] = state.smoothing; } catch { /* tracked value still answers */ }
+        try { target[prop] = state.smoothing; } catch (error) {
+          if (error instanceof ValueCoreAdapterError) throw error;
+        }
         return true;
       }
       target[prop] = value;
@@ -1280,7 +1334,8 @@ function unregisterWrappedOwner(context, owner) {
 function safeNum(value) {
   try {
     return Number(value);
-  } catch {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return NaN;
   }
 }
@@ -1290,7 +1345,8 @@ function safeNum(value) {
 function safePropNum(obj, key) {
   try {
     return safeNum(obj[key]);
-  } catch {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return NaN;
   }
 }
@@ -1299,7 +1355,8 @@ function safePropNum(obj, key) {
 function safeIndexNum(input, index) {
   try {
     return safeNum(input[index]);
-  } catch {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return NaN;
   }
 }
@@ -1374,7 +1431,9 @@ function seedEnhancedStateFromHost(state, context) {
       const coerced = coerceDashList(list);
       if (dashListValid(coerced)) state.dash = coerced.slice();
     }
-  } catch { /* keep [] */ }
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
+  }
   // Best-effort matrix seed via host getTransform (guarded). Hosts without
   // getTransform (or returning non-matrix shapes) keep identity.
   try {
@@ -1386,7 +1445,9 @@ function seedEnhancedStateFromHost(state, context) {
         if (nums) state.matrix = nums;
       }
     }
-  } catch { /* keep identity */ }
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
+  }
   state.stack.length = 0;
 }
 
@@ -1415,10 +1476,18 @@ const NUMERIC_STATE_PROPS = new Set([
 // M980: push the tracked shadow quad back to the host after restore
 // (values forward verbatim; guarded so a throwing host setter is a no-op).
 function writeShadowStateToHost(context, state) {
-  try { context.shadowBlur = state.shadowBlur; } catch { /* tracked value still answers */ }
-  try { context.shadowOffsetX = state.shadowOffsetX; } catch { /* tracked value still answers */ }
-  try { context.shadowOffsetY = state.shadowOffsetY; } catch { /* tracked value still answers */ }
-  try { context.shadowColor = state.shadowColor; } catch { /* tracked value still answers */ }
+  try { context.shadowBlur = state.shadowBlur; } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
+  }
+  try { context.shadowOffsetX = state.shadowOffsetX; } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
+  }
+  try { context.shadowOffsetY = state.shadowOffsetY; } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
+  }
+  try { context.shadowColor = state.shadowColor; } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
+  }
 }
 
 // M1276: host-owned style/text state props snapshotted at save() and written
@@ -1466,8 +1535,8 @@ function restoreHostStyleState(context, snapshot) {
     if (isColorStyle && typeof saved === 'string' && typeof current === 'string') continue;
     try {
       context[prop] = saved;
-    } catch {
-      /* host setter refused: readback stays best-effort, restore never throws */
+    } catch (error) {
+      if (error instanceof ValueCoreAdapterError) throw error;
     }
   }
 }
@@ -1480,24 +1549,38 @@ function restoreHostStyleState(context, snapshot) {
 // restore; tracked readbacks still answer.
 function writeTrackedStateToHost(context, state) {
   writeShadowStateToHost(context, state);
-  try { context.imageSmoothingEnabled = state.smoothing; } catch { /* tracked value still answers */ }
+  try { context.imageSmoothingEnabled = state.smoothing; } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
+  }
   // M1048: the host applies globalAlpha * colorAlpha once; the tracked value
   // was validated on write (finite, in [0, 1]) and the snapshot predates any
   // later invalid write, so exactly one validated value reaches the host.
-  try { context.globalAlpha = state.alpha; } catch { /* tracked value still answers */ }
-  try { context.lineWidth = state.lineWidth; } catch { /* tracked value still answers */ }
-  try { context.globalCompositeOperation = state.composite; } catch { /* tracked value still answers */ }
-  try { context.lineDashOffset = state.dashOffset; } catch { /* tracked value still answers */ }
+  try { context.globalAlpha = state.alpha; } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
+  }
+  try { context.lineWidth = state.lineWidth; } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
+  }
+  try { context.globalCompositeOperation = state.composite; } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
+  }
+  try { context.lineDashOffset = state.dashOffset; } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
+  }
   const setLineDashFn = readStateProp(context, 'setLineDash');
   if (typeof setLineDashFn === 'function' && Array.isArray(state.dash)) {
-    try { Reflect.apply(setLineDashFn, context, [state.dash.slice()]); } catch { /* tracked dash still answers */ }
+    try { Reflect.apply(setLineDashFn, context, [state.dash.slice()]); } catch (error) {
+      if (error instanceof ValueCoreAdapterError) throw error;
+    }
   }
   const setTransformFn = readStateProp(context, 'setTransform');
   if (typeof setTransformFn === 'function' && Array.isArray(state.matrix) && state.matrix.length >= 6) {
     try {
       const mm = state.matrix;
       Reflect.apply(setTransformFn, context, [mm[0], mm[1], mm[2], mm[3], mm[4], mm[5]]);
-    } catch { /* tracked matrix still answers */ }
+    } catch (error) {
+      if (error instanceof ValueCoreAdapterError) throw error;
+    }
   }
 }
 
@@ -1517,7 +1600,8 @@ function matrixMultiply(m1, m2) {
 function readStateProp(target, prop) {
   try {
     return target[prop];
-  } catch {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return undefined;
   }
 }
