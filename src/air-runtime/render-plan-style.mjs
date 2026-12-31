@@ -31,6 +31,7 @@ import {
   splitTopLevel,
   splitValueTokens,
 } from '../air-style/values.mjs';
+import { resolveValueCoreAdapter } from '../air-style/value-core-adapter.mjs';
 import {
   buildFilterState,
 } from '../air-composite/filters.mjs';
@@ -84,6 +85,54 @@ import {
 } from './render-plan-view.mjs';
 
 export { OBJECT_FIT, backdropBlurFromFilterChain, formatFontFamilyList, normalizeColor4, parseFontFamilyList, parseFontFamilyName } from './style-record-v2-normalize.mjs';
+
+// M521: when a value-core adapter provider is bound, color and length tokens
+// parse through the Rust values-parse kernel only: the adapter result is
+// returned directly (null for invalid CSS, `{ r, g, b, a }` / `{ value, unit }`
+// otherwise) and typed ValueCoreAdapterError throws propagate unchanged (fail
+// closed, no JS-oracle fallback). With no provider bound the original
+// values.mjs parsers run unchanged.
+function adapterCurrentColorOption(currentColor) {
+  if (currentColor === null || currentColor === undefined) return null;
+  if (typeof currentColor === 'string') return currentColor;
+  if (Array.isArray(currentColor) || ArrayBuffer.isView(currentColor)) {
+    const normalized = normalizeColor4(currentColor, null);
+    return normalized ? { r: normalized[0], g: normalized[1], b: normalized[2], a: normalized[3] } : null;
+  }
+  if (typeof currentColor === 'object') {
+    const r = currentColor.r;
+    const g = currentColor.g;
+    const b = currentColor.b;
+    const a = currentColor.a === undefined ? 1 : currentColor.a;
+    if ([r, g, b, a].every((v) => typeof v === 'number' && Number.isFinite(v))) {
+      return { r, g, b, a };
+    }
+  }
+  return null;
+}
+
+function parseColorViaKernelOrOracle(text, currentColor) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter !== null) {
+    const option = adapterCurrentColorOption(currentColor);
+    const parsed = option === null ? adapter.parseColor(text) : adapter.parseColor(text, { currentColor: option });
+    if (parsed === null || parsed === undefined) return null;
+    return { r: parsed.r, g: parsed.g, b: parsed.b, a: parsed.a };
+  }
+  return parseColor(text, currentColor);
+}
+
+function parseLengthViaKernelOrOracle(text) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter !== null) {
+    const parsed = adapter.parseLength(text);
+    if (parsed === null || parsed === undefined) return null;
+    const out = { value: parsed.value, unit: parsed.unit };
+    if (parsed.expression !== undefined) out.expression = parsed.expression;
+    return out;
+  }
+  return parseLength(text);
+}
 
 // M1474: CSS `mix-blend-mode` / `isolation` group isolation. The accepted
 // keyword set is the 15 CSS Compositing and Blending Level 1 blend keywords
@@ -425,12 +474,7 @@ function parseRadiusLengthToken(token, percentBase, lengthCtx) {
   const t = String(token).trim().toLowerCase();
   if (t === '') return null;
   if (t === '0') return 0;
-  let len = null;
-  try {
-    len = parseLength(t);
-  } catch (_radiusLengthError) {
-    return null;
-  }
+  const len = parseLengthViaKernelOrOracle(t);
   if (!len) return null;
   const needsBase = len.unit === '%'
     || (len.unit === 'calc' && typeof len.expression === 'string' && len.expression.includes('%'));
@@ -1112,15 +1156,13 @@ function parseDecorationColorToken(token, currentColor) {
     const current = normalizeColor4(currentColor, null);
     return current ? current.slice() : null;
   }
-  try {
-    const parsed = parseColor(t, normalizeColor4(currentColor, null)
-      ? { r: currentColor[0], g: currentColor[1], b: currentColor[2], a: currentColor[3] }
-      : currentColor);
-    if (parsed && typeof parsed === 'object') {
-      const color = normalizeColor4(parsed, null);
-      if (color) return color;
-    }
-  } catch (_e) { /* fall through */ }
+  const parsed = parseColorViaKernelOrOracle(t, normalizeColor4(currentColor, null)
+    ? { r: currentColor[0], g: currentColor[1], b: currentColor[2], a: currentColor[3] }
+    : currentColor);
+  if (parsed && typeof parsed === 'object') {
+    const color = normalizeColor4(parsed, null);
+    if (color) return color;
+  }
   const direct = normalizeColor4(token, null);
   return direct || undefined;
 }
@@ -1139,7 +1181,7 @@ function parseDecorationLengthToken(token, fontSize, rootFontSize, options = {})
   } else if (typeof token === 'string') {
     const t = stripImportantSuffix(token).toLowerCase();
     if (!t || t === 'auto' || t === 'from-font') return null;
-    const len = parseLength(t);
+    const len = parseLengthViaKernelOrOracle(t);
     if (!len || len.unit === 'auto' || len.unit === 'none') return null;
     value = resolveLength(len, {
       parentFontSize: fontSize,
@@ -2059,12 +2101,13 @@ export function normalizeTransformOriginRecord(raw) {
 // `parseShadowList`: its lengthCtx resolution accepts `%` lengths even though
 // CSS Backgrounds 3 / Text Decoration 3 forbid percentages in shadow <length>
 // slots, so the animated parser rejects them here. Uses the canonical
-// values.mjs tokenizer + parseLength; percentages inside color functions stay
-// one token and parseColor owns them.
+// values.mjs tokenizer + parseLength (routed through the bound value-core
+// adapter when one is present); percentages inside color functions stay one
+// token and parseColor owns them.
 export function shadowHasPercentageLength(text) {
   for (const layerText of splitTopLevel(text, ',')) {
     for (const tok of splitValueTokens(layerText.trim())) {
-      const len = parseLength(tok);
+      const len = parseLengthViaKernelOrOracle(tok);
       if (!len) continue;
       if (len.unit === '%') return true;
       if (len.unit === 'calc' && len.expression && len.expression.includes('%')) return true;
