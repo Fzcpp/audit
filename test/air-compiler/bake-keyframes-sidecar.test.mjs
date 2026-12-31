@@ -123,6 +123,37 @@ test('Phase F R-4b: keyframes with malformed/empty frames are excluded by the ba
   assert.deepEqual(Object.keys(aliasBaked.keyframes[0].frames[0].declarations), ['overflow-wrap']);
 });
 
+test('offline baker self-binds value-core adapter when global provider is unbound (CLI standalone contract)', () => {
+  const previous = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(null);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'phasef-unbound-'));
+  try {
+    const site = path.join(tmp, 'site');
+    fs.mkdirSync(site, { recursive: true });
+    fs.writeFileSync(path.join(site, 'index.html'), [
+      '<!doctype html><html><head><style>',
+      '@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }',
+      '.box { animation: spin 1s linear infinite; }',
+      '</style></head><body><div class="box">x</div></body></html>',
+    ].join('\n'));
+    assert.equal(getValueCoreAdapterProvider(), null, 'provider must start unbound');
+    const baked = bakeGameSiteRulesSync({ siteDir: site });
+    assert.equal(baked.keyframesCount, 1);
+    assert.equal(baked.keyframes.length, 1);
+    assert.equal(baked.keyframes[0].name, 'spin');
+    assert.equal(baked.keyframes[0].frames.length, 2);
+    assert.equal(baked.keyframes[0].frames[0].offset, 0);
+    assert.equal(baked.keyframes[0].frames[1].offset, 1);
+    assert.equal(baked.keyframes[0].frames[0].declarations.transform, 'rotate(0deg)');
+    assert.equal(baked.keyframes[0].frames[1].declarations.transform, 'rotate(360deg)');
+    assert.ok(baked.ruleCount >= 1, 'animation rule should be baked');
+    assert.equal(getValueCoreAdapterProvider(), null, 'offline baker must restore unbound provider state');
+  } finally {
+    setValueCoreAdapterProvider(previous ?? null);
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+});
+
 test('Phase F R-4b: sync site bake equals async bake (bytes, manifest, keyframes) and export scanner is deterministic', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'phasef-bake-'));
   try {

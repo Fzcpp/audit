@@ -766,3 +766,84 @@ test('parseArgs 支持 --font 与 --font-family，CLI 构建携带可选 FontAss
   const scene = JSON.parse(readText(path.join(outRoot, id, 'scene.json')));
   assert.equal(scene.prebake.fontAsset.family, 'CliFont');
 });
+
+test('offline baker self-binds value-core adapter when global provider is unbound (CLI standalone contract)', (t) => {
+  const { gamesRoot, engineRoot, outRoot } = makeEnv(t);
+  const id = 'unbound-keyframe-game';
+  const gameDir = path.join(gamesRoot, id);
+  writeText(path.join(gameDir, 'lowpoly.json'), `${JSON.stringify({ id, title: 'Unbound Keyframes', entry: 'index.html' })}\n`);
+  const siteDir = path.join(gameDir, 'site');
+  writeText(
+    path.join(siteDir, 'index.html'),
+    '<!doctype html><html><head><style>@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } } .box { animation: spin 1s linear infinite; }</style></head><body><div class="box">x</div></body></html>\n',
+  );
+
+  const previous = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(null);
+  try {
+    assert.equal(getValueCoreAdapterProvider(), null, 'provider must start unbound');
+    const baked = bakeGameSiteRulesSync({ siteDir, entryHtml: 'index.html' });
+    assert.equal(baked.keyframesCount, 1);
+    assert.equal(baked.keyframes.length, 1);
+    assert.equal(baked.keyframes[0].name, 'spin');
+    assert.equal(baked.keyframes[0].frames.length, 2);
+    assert.equal(baked.keyframes[0].frames[0].offset, 0);
+    assert.equal(baked.keyframes[0].frames[1].offset, 1);
+    assert.equal(baked.keyframes[0].frames[0].declarations.transform, 'rotate(0deg)');
+    assert.equal(baked.keyframes[0].frames[1].declarations.transform, 'rotate(360deg)');
+    assert.ok(baked.ruleCount >= 1, 'animation rule should be baked');
+    assert.equal(getValueCoreAdapterProvider(), null, 'offline baker must restore unbound provider state');
+
+    const built = buildGameAdapter({ gameId: id, gamesRoot, engineRoot, outRoot });
+    assert.equal(built.ok, true);
+    assert.equal(built.prebake.keyframesCount, 1);
+    assert.equal(built.scene.prebake.keyframesCount, 1);
+    assert.ok(built.scene.prebake.ruleCount >= 1, 'scene prebake should record baked rule count');
+    assert.equal(getValueCoreAdapterProvider(), null, 'adapter build must restore unbound provider state');
+    const keyframesDoc = JSON.parse(readText(path.join(outRoot, id, PREBAKE_KEYFRAMES_FILENAME)));
+    assert.equal(keyframesDoc.keyframes.length, 1);
+    assert.equal(keyframesDoc.keyframes[0].name, 'spin');
+    assert.equal(keyframesDoc.keyframes[0].frames.length, 2);
+    assert.equal(fs.existsSync(path.join(outRoot, id, PREBAKE_RULES_FILENAME)), true);
+    assert.equal(fs.existsSync(path.join(outRoot, id, 'scene.json')), true);
+  } finally {
+    setValueCoreAdapterProvider(previous ?? null);
+  }
+});
+
+test('CLI standalone child process self-binds value-core adapter with no external provider', (t) => {
+  const { tmp, gamesRoot, engineRoot } = makeEnv(t);
+  const id = 'cli-unbound-game';
+  const gameDir = path.join(gamesRoot, id);
+  writeText(path.join(gameDir, 'lowpoly.json'), `${JSON.stringify({ id, title: 'CLI Unbound', entry: 'index.html' })}\n`);
+  writeText(
+    path.join(gameDir, 'site', 'index.html'),
+    '<!doctype html><html><head><style>@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } } .box { animation: spin 1s linear infinite; }</style></head><body><div class="box">x</div></body></html>\n',
+  );
+  const ttfPath = path.join(tmp, 'cli-unbound.ttf');
+  fs.writeFileSync(ttfPath, makeAsciiTtf());
+  const cliOutRoot = path.join(tmp, 'cli-out');
+  const run = spawnSync(
+    process.execPath,
+    [BUILDER, '--game', id, '--games-root', gamesRoot, '--out-root', cliOutRoot, '--engine-root', engineRoot, '--font', ttfPath],
+    { encoding: 'utf8', env: { ...process.env } },
+  );
+  assert.equal(run.status, 0, `CLI 子进程应成功：${run.stderr}`);
+  const lines = run.stdout.trim().split(/\r?\n/).filter(Boolean);
+  assert.equal(lines.length, 1);
+  const payload = JSON.parse(lines[0]);
+  assert.equal(payload.game, id);
+  assert.equal(payload.ok, true);
+  const gameOut = path.join(cliOutRoot, id);
+  assert.equal(fs.existsSync(path.join(gameOut, PREBAKE_RULES_FILENAME)), true);
+  assert.equal(fs.existsSync(path.join(gameOut, 'scene.json')), true);
+  const scene = JSON.parse(readText(path.join(gameOut, 'scene.json')));
+  assert.notEqual(scene.prebake, null);
+  assert.notEqual(scene.prebake, undefined);
+  assert.equal(scene.prebake.keyframesCount, 1);
+  assert.ok(scene.prebake.ruleCount >= 1, 'scene prebake should record baked rule count');
+  const keyframesDoc = JSON.parse(readText(path.join(gameOut, PREBAKE_KEYFRAMES_FILENAME)));
+  assert.equal(keyframesDoc.keyframes.length, 1);
+  assert.equal(keyframesDoc.keyframes[0].name, 'spin');
+  assert.equal(keyframesDoc.keyframes[0].frames.length, 2);
+});

@@ -28,7 +28,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { bakeGameSiteRulesSync } from '../air-compiler/bake-rules.mjs';
+import { bakeGameSiteRulesSync, withOfflineValueCore } from '../air-compiler/bake-rules.mjs';
 import { unionCharsets, extractCharsetFromSite } from '../air-font-bake/charset.mjs';
 import {
   DEFAULT_FAF1_KERN_SCOPE,
@@ -235,7 +235,11 @@ export function bakeGameFontAsset({
   return { bytes, scene, decoded };
 }
 
-export function bakeGamePrebake({
+export function bakeGamePrebake(options) {
+  return withOfflineValueCore(() => bakeGamePrebakeInternal(options));
+}
+
+function bakeGamePrebakeInternal({
   siteDir,
   entry,
   fontPath = null,
@@ -398,6 +402,34 @@ export function renderSceneText(scene) {
 }
 
 export function buildGameAdapter({
+  gameId,
+  gamesRoot,
+  engineRoot,
+  outRoot,
+  entryArg,
+  fontPath = null,
+  fontAssetFamily = null,
+  fontAssetKernScope = undefined,
+  fontAssetKernTopN = undefined,
+  fontAssetExtraChars = undefined,
+  legacyWasm = undefined,
+}) {
+  return withOfflineValueCore(() => buildGameAdapterInternal({
+    gameId,
+    gamesRoot,
+    engineRoot,
+    outRoot,
+    entryArg,
+    fontPath,
+    fontAssetFamily,
+    fontAssetKernScope,
+    fontAssetKernTopN,
+    fontAssetExtraChars,
+    legacyWasm,
+  }));
+}
+
+function buildGameAdapterInternal({
   gameId,
   gamesRoot,
   engineRoot,
