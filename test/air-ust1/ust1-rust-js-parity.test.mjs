@@ -1,37 +1,38 @@
 /**
- * M168 UST1 cross-language parity harness (Rust `crates/audit-ust1` vs JS
- * `src/air-contracts/ust1-codec.mjs`).
+ * UST1 cross-language parity harness on the unified ABI 5 core.
  *
- * The Rust codec is compiled as a small `cdylib` (committed at
- * `crates/audit-ust1/dist/audit_ust1.wasm`, 0 imports, minimal byte-stream
- * ABI documented in `crates/audit-ust1/README.md`) and driven from Node
- * through raw `WebAssembly` — no runtime wiring, no host imports.
+ * The standalone `crates/audit-ust1/dist/audit_ust1.wasm` cdylib (M168 `ust1_*`
+ * byte-stream ABI) is retired under ADR-033; the Rust UST1 codec is linked into
+ * the unified core (`crates/audit-core/dist-v5/audit_core.wasm`, resolved via
+ * `CORE_WASM_RELATIVE_PATH` from `src/air-kernel-core/core-loader.mjs`) and is
+ * exercised through its three real UST1 surfaces, each driven from Node through
+ * raw `WebAssembly` with zero host imports:
  *
- * Coverage:
- *   - wasm module shape (0 imports, exact `ust1_*` export surface, size cap)
- *     and staging-buffer / invalid-argument / clear-semantics contract;
- *   - M144 corpus UST1 golden pins: for every `test/air-ust1/golden/*.json`
- *     fixture and the supplementary typed rows, Rust reproduces the pinned
- *     non-canonical (runtime insertion order) bytes, the separate canonical
- *     bytes, and every decode/re-encode fixed point;
- *   - insertion-order vs canonical separation: row order, cross-table ref
- *     remapping (gradientRef/imageRef/shadowRef) and UTF-8 byte-order string
- *     pool sorting with StringId remapping across tables;
- *   - error class alignment: a crafted corruption matrix covers all 44
- *     `Ust1Error` classes; Rust `ust1_error_class()` and the JS message
- *     classify identically and Rust/JS messages match (the one documented
- *     exception is the value token of float `invalid value` messages: JS
- *     prints the JS number, Rust prints the f32 bit pattern — same class and
- *     same context suffix, asserted explicitly);
- *   - corruption sweeps: every single-byte flip, every word-aligned prefix
- *     (raw and with repaired totalWords/checksum), every header/directory
- *     word flip and a deterministic PRNG fuzz compare accept/reject, error
- *     class/message, and — for mutants both sides accept — re-encoded bytes.
+ *   - layout strict decode (`air_layout_set_side_tables`): any non-empty UST1
+ *     stream is decoded by `audit_ust1::decode` and must agree with the JS
+ *     `decodeUst1` accept/reject verdict on the entire M144 corpus, every
+ *     single-byte flip, every word-aligned prefix (raw and with repaired
+ *     totalWords/checksum), every header/directory word flip, and a
+ *     deterministic PRNG fuzz sweep; failures stay fail-closed (status 36,
+ *     `V2_ABI_ERR_INVALID_RECORD`, atomic keep-old);
+ *   - anim session decode + output re-encode (`air_anim_set_side_tables` /
+ *     `air_anim_sample` / `air_anim_side_tables_ptr`): non-canonical UST1
+ *     streams are accepted only when JS accepts them and the flag bit0 is
+ *     clear (canonical streams and malformed streams fail closed with status
+ *     4); an animation transform override makes Rust re-encode the mutated
+ *     document, and the emitted UST1 bytes must equal the JS `encodeUst1`
+ *     bytes for the same decoded document;
+ *   - style emitter parity (`air_style_*` through `createStyleCoreAdapter`):
+ *     the non-canonical UST1 stream emitted by the linked style kernel must
+ *     re-encode byte-identically through the JS codec, canonicalize to a
+ *     different stream, and be accepted back by the layout decoder.
  *
- * The ABI is stream-level: it proves decode/validate/re-encode/canonicalize
- * parity on wire bytes. Rust encode-side document validation (typed
- * `Ust1Document`) and duplicate-row/string dedup on raw documents stay
- * covered by `crates/audit-ust1/tests/*` and the JS codec tests.
+ * Retired standalone-ABI assertions (module shape of `audit_ust1.wasm`, the
+ * `ust1_*` staging buffer, clear semantics and the 44-class numeric error
+ * table) have no counterpart on the unified core and are covered by the Rust
+ * `crates/audit-ust1/tests/*` suites and the JS codec tests; the JS-side
+ * 44-class message classifier is still asserted below against the corruption
+ * matrix to keep decode error classification aligned.
  */
 
 import test from 'node:test';
@@ -41,6 +42,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
+import { CORE_WASM_RELATIVE_PATH } from '../../src/air-kernel-core/core-loader.mjs';
 import {
   CORPUS_CASES,
   base64ToBytes,
@@ -54,138 +56,118 @@ import {
   UST1_TEXT_EXTRAS_CANONICAL_FIELD_MASK,
   asv2ToUst1,
   decodeUst1,
-  decodeUst1Clearable,
   encodeUst1,
   ust1GridTracksFieldMask,
   validateUst1,
 } from '../../src/air-contracts/ust1-codec.mjs';
-import { SIDE_V2_GRID_TRACK_KIND, createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
+import {
+  SIDE_V2_GRID_TRACK_KIND,
+  createSideTables,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import { createStyleCoreAdapter } from '../../src/air-style/style-core-adapter.mjs';
+import { encodeTree } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+import { parseSelectorList } from '../../src/air-style/selector.mjs';
+import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const WASM_PATH = join(HERE, '..', '..', 'crates', 'audit-ust1', 'dist', 'audit_ust1.wasm');
+const CORE_WASM_PATH = join(HERE, '..', '..', CORE_WASM_RELATIVE_PATH);
 const GOLDEN_DIR = join(HERE, 'golden');
 
-const UST1_ABI_VERSION = 1;
 const STATUS_OK = 0;
-const STATUS_ERROR = 1;
-const STATUS_INVALID_ARGUMENT = 2;
-const STATUS_CLEARED = 1;
-const STATUS_CLEARABLE_ERROR = 2;
-const STATUS_CLEARABLE_INVALID_ARGUMENT = 3;
+const LAYOUT_ERR_INVALID_RECORD = 36;
+const LAYOUT_ERR_NULL_POINTER = 29;
+const LAYOUT_ERR_MISALIGNED_POINTER = 30;
+const LAYOUT_ERR_CAPACITY_EXCEEDED = 31;
+const LAYOUT_ERR_INVALID_HANDLE = 32;
+const LAYOUT_ERR_ARENA_POINTER = 43;
+const ANIM_ERR_INVALID_HANDLE = 1;
+const ANIM_ERR_INVALID_ARGUMENT = 2;
+const ANIM_ERR_INVALID_SIDE_TABLES = 4;
+const CORE_ABI_VERSION = 5;
 
-const EXPECTED_FUNCTION_EXPORTS = [
-  'ust1_abi_version',
-  'ust1_decode',
-  'ust1_decode_clearable',
-  'ust1_encode',
-  'ust1_error_class',
-  'ust1_error_len',
-  'ust1_error_ptr',
-  'ust1_input_capacity',
-  'ust1_input_ensure_capacity',
-  'ust1_output_len',
-  'ust1_output_ptr',
+const JS_ERROR_CLASS_RULES = [
+  [/^empty UST1 stream$/, 'EMPTY_STREAM'],
+  [/^UST1 byte length \d+ is not a multiple of 4$/, 'UNALIGNED_LENGTH'],
+  [/^truncated UST1 header$/, 'TRUNCATED_HEADER'],
+  [/^truncated UST1 table directory$/, 'TRUNCATED_TABLE_DIRECTORY'],
+  [/^truncated UST1 stream at /, 'TRUNCATED'],
+  [/^bad UST1 magic 0x[0-9a-f]{8}$/, 'BAD_MAGIC'],
+  [/^unsupported UST1 version \d+$/, 'UNSUPPORTED_VERSION'],
+  [/^unsupported UST1 schemaRev \d+$/, 'UNSUPPORTED_SCHEMA_REV'],
+  [/^unsupported UST1 styleSchemaRev \d+$/, 'UNSUPPORTED_STYLE_SCHEMA_REV'],
+  [/^unknown UST1 flags 0x[0-9a-f]{8}$/, 'UNKNOWN_FLAGS'],
+  [/^string pool flag\/fields are inconsistent$/, 'STRING_POOL_FLAG_MISMATCH'],
+  [/^reserved header word (?:13|15) is non-zero$/, 'RESERVED_WORD_NON_ZERO'],
+  [/^UST1 word count \d+ exceeds maximum \d+$/, 'WORD_COUNT_OVERFLOW'],
+  [/^header totalWords \d+ does not match actual \d+$/, 'TOTAL_WORDS_MISMATCH'],
+  [/^unsupported tableCount \d+ \(expected 12\)$/, 'BAD_TABLE_COUNT'],
+  [/^unsupported tableDirOffsetWords \d+ \(expected 16\)$/, 'BAD_TABLE_DIR_OFFSET'],
+  [/^unsupported tableDirWordCount \d+ \(expected 72\)$/, 'BAD_TABLE_DIR_WORDS'],
+  [/^table directory entry \d+ has unexpected kind \d+$/, 'BAD_TABLE_KIND'],
+  [/^table \d+ has unsupported version \d+$/, 'UNSUPPORTED_TABLE_VERSION'],
+  [/^table \d+ field mask 0x[0-9a-f]{16} has unknown bits$/, 'UNKNOWN_FIELD_MASK'],
+  [/^table \d+ field mask 0x[0-9a-f]{16} is not canonical$/, 'NON_CANONICAL_FIELD_MASK'],
+  [/^table \d+ row count \d+ exceeds limit \d+$/, 'ROW_COUNT_LIMIT'],
+  [/^table \d+ row count \d+ cannot fit remaining words$/, 'ROW_COUNT_OVERFLOW'],
+  [/^table \d+ rowsOffsetWords \d+ != expected \d+$/, 'ROWS_OFFSET_MISMATCH'],
+  [/^string pool offset \d+ != expected \d+$/, 'STRING_POOL_OFFSET_MISMATCH'],
+  [/^string pool size \d+ exceeds available \d+$/, 'STRING_POOL_SIZE_MISMATCH'],
+  [/^stringCount \d+ does not fit pool words \d+$/, 'STRING_COUNT_MISMATCH'],
+  [/^string offset entry \d+ is not monotonic$/, 'STRING_OFFSETS_NOT_MONOTONIC'],
+  [/^string offset entry \d+ is out of bounds$/, 'STRING_OFFSET_OUT_OF_BOUNDS'],
+  [/^string pool padding is non-zero$/, 'STRING_POOL_PADDING_NONZERO'],
+  [/^string \d+ is not valid UTF-8$/, 'INVALID_UTF8'],
+  [/^string \d+ is a duplicate$/, 'DUPLICATE_STRING'],
+  [/^string \d+ is not in canonical ascending order$/, 'STRINGS_NOT_SORTED'],
+  [/^non-finite f32 at /, 'NON_FINITE_F32'],
+  [/^negative zero f32 in canonical stream at /, 'NON_CANONICAL_NEGATIVE_ZERO'],
+  [/^invalid bool word \d+ at /, 'INVALID_BOOL'],
+  [/^invalid enum code \d+ at /, 'INVALID_ENUM'],
+  [/^reference \d+ out of range \(limit \d+\) at /, 'INVALID_REF'],
+  [/^value \d+ exceeds limit \d+ at /, 'LIMIT_EXCEEDED'],
+  [/^invalid value \S+ at /, 'INVALID_VALUE'],
+  [/^table \d+ row \d+ duplicates an earlier row$/, 'DUPLICATE_ROW'],
+  [/^table \d+ row \d+ is not in canonical ascending order$/, 'ROWS_NOT_SORTED'],
+  [/^checksum mismatch: declared 0x[0-9a-f]{8}, computed 0x[0-9a-f]{8}$/, 'CHECKSUM_MISMATCH'],
+  [/^\d+ trailing word\(s\) after the last section$/, 'TRAILING_WORDS'],
 ];
 
-// Mirrors `error_class()` in `crates/audit-ust1/src/wasm_abi.rs` (stable
-// numeric class per `Ust1Error` variant, index 0 = no error).
-const RUST_ERROR_CLASS_NAMES = [
-  'NONE',
-  'EMPTY_STREAM',
-  'UNALIGNED_LENGTH',
-  'TRUNCATED_HEADER',
-  'TRUNCATED',
-  'TRUNCATED_TABLE_DIRECTORY',
-  'BAD_MAGIC',
-  'UNSUPPORTED_VERSION',
-  'UNSUPPORTED_SCHEMA_REV',
-  'UNSUPPORTED_STYLE_SCHEMA_REV',
-  'UNKNOWN_FLAGS',
-  'STRING_POOL_FLAG_MISMATCH',
-  'RESERVED_WORD_NON_ZERO',
-  'WORD_COUNT_OVERFLOW',
-  'TOTAL_WORDS_MISMATCH',
-  'BAD_TABLE_COUNT',
-  'BAD_TABLE_DIR_OFFSET',
-  'BAD_TABLE_DIR_WORDS',
-  'BAD_TABLE_KIND',
-  'UNSUPPORTED_TABLE_VERSION',
-  'UNKNOWN_FIELD_MASK',
-  'NON_CANONICAL_FIELD_MASK',
-  'ROW_COUNT_LIMIT',
-  'ROW_COUNT_OVERFLOW',
-  'ROWS_OFFSET_MISMATCH',
-  'STRING_POOL_OFFSET_MISMATCH',
-  'STRING_POOL_SIZE_MISMATCH',
-  'STRING_COUNT_MISMATCH',
-  'STRING_OFFSETS_NOT_MONOTONIC',
-  'STRING_OFFSET_OUT_OF_BOUNDS',
-  'STRING_POOL_PADDING_NONZERO',
-  'INVALID_UTF8',
-  'DUPLICATE_STRING',
-  'STRINGS_NOT_SORTED',
-  'NON_FINITE_F32',
-  'NON_CANONICAL_NEGATIVE_ZERO',
-  'INVALID_BOOL',
-  'INVALID_ENUM',
-  'INVALID_REF',
-  'LIMIT_EXCEEDED',
-  'INVALID_VALUE',
-  'DUPLICATE_ROW',
-  'ROWS_NOT_SORTED',
-  'CHECKSUM_MISMATCH',
-  'TRAILING_WORDS',
-];
+// ---- unified core loading + UST1 surface wrappers ----
 
-// ---- wasm loading + ABI wrapper ----
+const coreBytes = readFileSync(CORE_WASM_PATH);
+const coreModule = new WebAssembly.Module(coreBytes);
+const coreExports = new WebAssembly.Instance(coreModule, {}).exports;
 
-const wasmBytes = readFileSync(WASM_PATH);
-const wasmModule = new WebAssembly.Module(wasmBytes);
-const wasmExports = new WebAssembly.Instance(wasmModule, {}).exports;
-const textDecoder = new TextDecoder('utf-8');
-
-function stageInput(bytes) {
-  const ptr = wasmExports.ust1_input_ensure_capacity(bytes.length);
-  if (bytes.length > 0) {
-    assert.notEqual(ptr, 0, 'ust1_input_ensure_capacity returned null for a valid size');
-    new Uint8Array(wasmExports.memory.buffer, ptr, bytes.length).set(bytes);
+function layoutSetStatus(bytes) {
+  const handle = coreExports.air_layout_session_new();
+  assert.notEqual(handle, 0, 'air_layout_session_new must return a handle');
+  try {
+    if (bytes.length === 0) {
+      return coreExports.air_layout_set_side_tables(handle, 0, 0) >>> 0;
+    }
+    const ptr = coreExports.air_layout_input_ensure_capacity(bytes.length + 64);
+    assert.notEqual(ptr, 0, 'layout staging capacity must cover the stream');
+    new Uint8Array(coreExports.memory.buffer, ptr, bytes.length).set(bytes);
+    return coreExports.air_layout_set_side_tables(handle, ptr, bytes.length / 4) >>> 0;
+  } finally {
+    coreExports.air_layout_session_free(handle);
   }
-  return bytes.length;
 }
 
-function readBuffer(ptrFn, lenFn) {
-  const len = lenFn();
-  if (len === 0) return new Uint8Array(0);
-  const ptr = ptrFn();
-  assert.notEqual(ptr, 0, 'buffer pointer must be non-null when length > 0');
-  return new Uint8Array(wasmExports.memory.buffer, ptr, len).slice();
-}
-
-function snapshotResult(status) {
-  return {
-    status,
-    output: readBuffer(wasmExports.ust1_output_ptr, wasmExports.ust1_output_len),
-    error: (() => {
-      const bytes = readBuffer(wasmExports.ust1_error_ptr, wasmExports.ust1_error_len);
-      return bytes.length === 0 ? null : textDecoder.decode(bytes);
-    })(),
-    errorClass: wasmExports.ust1_error_class(),
-  };
-}
-
-function rustDecode(bytes) {
-  const len = stageInput(bytes);
-  return snapshotResult(wasmExports.ust1_decode(len));
-}
-
-function rustDecodeClearable(bytes) {
-  const len = stageInput(bytes);
-  return snapshotResult(wasmExports.ust1_decode_clearable(len));
-}
-
-function rustEncode(bytes, canonical) {
-  const len = stageInput(bytes);
-  return snapshotResult(wasmExports.ust1_encode(len, canonical ? 1 : 0));
+function animSetStatus(bytes) {
+  const handle = coreExports.air_anim_session_new();
+  assert.notEqual(handle, 0, 'air_anim_session_new must return a handle');
+  try {
+    if (bytes.length === 0) {
+      return coreExports.air_anim_set_side_tables(handle, 0, 0) >>> 0;
+    }
+    const ptr = coreExports.air_anim_input_ensure(bytes.length + 64);
+    assert.notEqual(ptr, 0, 'anim staging capacity must cover the stream');
+    new Uint8Array(coreExports.memory.buffer, ptr, bytes.length).set(bytes);
+    return coreExports.air_anim_set_side_tables(handle, ptr, bytes.length / 4) >>> 0;
+  } finally {
+    coreExports.air_anim_session_free(handle);
+  }
 }
 
 // ---- byte/word helpers ----
@@ -264,6 +246,12 @@ function headerOnlyStream({ flags = 0, stringCount = 0, poolOffset = 0, poolWord
   return withChecksum(wordsToBytes(words));
 }
 
+function f32Bits(value) {
+  const buf = new ArrayBuffer(4);
+  new Float32Array(buf)[0] = Math.fround(value);
+  return new Uint32Array(buf)[0] >>> 0;
+}
+
 // ---- JS-side error helpers ----
 
 function jsDecodeOutcome(bytes) {
@@ -275,53 +263,6 @@ function jsDecodeOutcome(bytes) {
   }
 }
 
-const JS_ERROR_CLASS_RULES = [
-  [/^empty UST1 stream$/, 'EMPTY_STREAM'],
-  [/^UST1 byte length \d+ is not a multiple of 4$/, 'UNALIGNED_LENGTH'],
-  [/^truncated UST1 header$/, 'TRUNCATED_HEADER'],
-  [/^truncated UST1 table directory$/, 'TRUNCATED_TABLE_DIRECTORY'],
-  [/^truncated UST1 stream at /, 'TRUNCATED'],
-  [/^bad UST1 magic 0x[0-9a-f]{8}$/, 'BAD_MAGIC'],
-  [/^unsupported UST1 version \d+$/, 'UNSUPPORTED_VERSION'],
-  [/^unsupported UST1 schemaRev \d+$/, 'UNSUPPORTED_SCHEMA_REV'],
-  [/^unsupported UST1 styleSchemaRev \d+$/, 'UNSUPPORTED_STYLE_SCHEMA_REV'],
-  [/^unknown UST1 flags 0x[0-9a-f]{8}$/, 'UNKNOWN_FLAGS'],
-  [/^string pool flag\/fields are inconsistent$/, 'STRING_POOL_FLAG_MISMATCH'],
-  [/^reserved header word (?:13|15) is non-zero$/, 'RESERVED_WORD_NON_ZERO'],
-  [/^UST1 word count \d+ exceeds maximum \d+$/, 'WORD_COUNT_OVERFLOW'],
-  [/^header totalWords \d+ does not match actual \d+$/, 'TOTAL_WORDS_MISMATCH'],
-  [/^unsupported tableCount \d+ \(expected 12\)$/, 'BAD_TABLE_COUNT'],
-  [/^unsupported tableDirOffsetWords \d+ \(expected 16\)$/, 'BAD_TABLE_DIR_OFFSET'],
-  [/^unsupported tableDirWordCount \d+ \(expected 72\)$/, 'BAD_TABLE_DIR_WORDS'],
-  [/^table directory entry \d+ has unexpected kind \d+$/, 'BAD_TABLE_KIND'],
-  [/^table \d+ has unsupported version \d+$/, 'UNSUPPORTED_TABLE_VERSION'],
-  [/^table \d+ field mask 0x[0-9a-f]{16} has unknown bits$/, 'UNKNOWN_FIELD_MASK'],
-  [/^table \d+ field mask 0x[0-9a-f]{16} is not canonical$/, 'NON_CANONICAL_FIELD_MASK'],
-  [/^table \d+ row count \d+ exceeds limit \d+$/, 'ROW_COUNT_LIMIT'],
-  [/^table \d+ row count \d+ cannot fit remaining words$/, 'ROW_COUNT_OVERFLOW'],
-  [/^table \d+ rowsOffsetWords \d+ != expected \d+$/, 'ROWS_OFFSET_MISMATCH'],
-  [/^string pool offset \d+ != expected \d+$/, 'STRING_POOL_OFFSET_MISMATCH'],
-  [/^string pool size \d+ exceeds available \d+$/, 'STRING_POOL_SIZE_MISMATCH'],
-  [/^stringCount \d+ does not fit pool words \d+$/, 'STRING_COUNT_MISMATCH'],
-  [/^string offset entry \d+ is not monotonic$/, 'STRING_OFFSETS_NOT_MONOTONIC'],
-  [/^string offset entry \d+ is out of bounds$/, 'STRING_OFFSET_OUT_OF_BOUNDS'],
-  [/^string pool padding is non-zero$/, 'STRING_POOL_PADDING_NONZERO'],
-  [/^string \d+ is not valid UTF-8$/, 'INVALID_UTF8'],
-  [/^string \d+ is a duplicate$/, 'DUPLICATE_STRING'],
-  [/^string \d+ is not in canonical ascending order$/, 'STRINGS_NOT_SORTED'],
-  [/^non-finite f32 at /, 'NON_FINITE_F32'],
-  [/^negative zero f32 in canonical stream at /, 'NON_CANONICAL_NEGATIVE_ZERO'],
-  [/^invalid bool word \d+ at /, 'INVALID_BOOL'],
-  [/^invalid enum code \d+ at /, 'INVALID_ENUM'],
-  [/^reference \d+ out of range \(limit \d+\) at /, 'INVALID_REF'],
-  [/^value \d+ exceeds limit \d+ at /, 'LIMIT_EXCEEDED'],
-  [/^invalid value \S+ at /, 'INVALID_VALUE'],
-  [/^table \d+ row \d+ duplicates an earlier row$/, 'DUPLICATE_ROW'],
-  [/^table \d+ row \d+ is not in canonical ascending order$/, 'ROWS_NOT_SORTED'],
-  [/^checksum mismatch: declared 0x[0-9a-f]{8}, computed 0x[0-9a-f]{8}$/, 'CHECKSUM_MISMATCH'],
-  [/^\d+ trailing word\(s\) after the last section$/, 'TRAILING_WORDS'],
-];
-
 function classifyJsMessage(message) {
   for (const [pattern, className] of JS_ERROR_CLASS_RULES) {
     if (pattern.test(message)) return className;
@@ -329,60 +270,60 @@ function classifyJsMessage(message) {
   return null;
 }
 
-// The only known Rust/JS wording difference: `InvalidValue` carrying an f32
-// violation prints the JS number in JS (`invalid value 1 at ...`) while the
-// Rust enum carries the f32 bit pattern (`invalid value 1065353216 at ...`).
-// Class and context suffix still align; everything else must match verbatim.
-const FLOAT_INVALID_VALUE_RE = /^invalid value \S+ at (.+)$/;
-
-function messagesAlign(rustMessage, jsMessage) {
-  if (rustMessage === jsMessage) return true;
-  const rustMatch = FLOAT_INVALID_VALUE_RE.exec(rustMessage);
-  const jsMatch = FLOAT_INVALID_VALUE_RE.exec(jsMessage);
-  return rustMatch !== null && jsMatch !== null && rustMatch[1] === jsMatch[1];
-}
-
-function assertErrorParity(label, jsMessage, rustResult) {
-  assert.equal(rustResult.status, STATUS_ERROR, `${label}: rust must reject`);
-  assert.equal(rustResult.output.length, 0, `${label}: failed call clears output`);
-  assert.ok(rustResult.error !== null, `${label}: rust error message present`);
-  const rustClassName = RUST_ERROR_CLASS_NAMES[rustResult.errorClass];
-  assert.ok(rustClassName !== undefined && rustClassName !== 'NONE', `${label}: rust error class set`);
-  const jsClassName = classifyJsMessage(jsMessage);
-  assert.ok(jsClassName !== null, `${label}: JS message classified ("${jsMessage}")`);
-  assert.equal(rustClassName, jsClassName, `${label}: error class alignment (rust="${rustResult.error}", js="${jsMessage}")`);
-  assert.ok(
-    messagesAlign(rustResult.error, jsMessage),
-    `${label}: message alignment failed: rust="${rustResult.error}" js="${jsMessage}"`,
-  );
-  return rustClassName;
-}
-
-// ---- generic parity check used by the corruption sweeps ----
-
-function assertParity(label, bytes) {
+function assertLayoutParity(label, bytes) {
   const js = jsDecodeOutcome(bytes);
-  const rust = rustDecode(bytes);
-  assert.equal(rust.status === STATUS_OK, js.ok, `${label}: accept/reject parity (js=${js.ok ? 'ok' : js.message}, rust=${rust.status}/${rust.error})`);
-  assert.equal(rust.output.length, 0, `${label}: decode clears output buffer`);
-  if (!js.ok) {
-    assertErrorParity(label, js.message, rust);
+  const layoutStatus = layoutSetStatus(bytes);
+  if (bytes.length === 0) {
+    // The layout side-table entry point treats an empty stream as "clear".
+    assert.equal(layoutStatus, STATUS_OK, `${label}: empty stream clears layout side tables`);
+    return { js, rustAccepted: true };
+  }
+  assert.equal(
+    layoutStatus,
+    js.ok ? STATUS_OK : LAYOUT_ERR_INVALID_RECORD,
+    `${label}: layout accept/reject parity (js=${js.ok ? 'ok' : js.message}, layout=${layoutStatus})`,
+  );
+  if (js.ok) {
+    assert.equal(validateUst1(bytes).valid, true, `${label}: JS validate reports valid`);
+  }
+  return { js, rustAccepted: js.ok };
+}
+
+function assertAnimParity(label, bytes) {
+  const js = jsDecodeOutcome(bytes);
+  const animStatus = animSetStatus(bytes);
+  if (bytes.length === 0) {
+    assert.equal(animStatus, ANIM_ERR_INVALID_SIDE_TABLES, `${label}: anim rejects an empty side-table stream`);
     return;
   }
-  assert.equal(rust.error, null, `${label}: success clears error message`);
-  assert.equal(rust.errorClass, 0, `${label}: success clears error class`);
-  for (const canonical of [0, 1]) {
-    const jsBytes = encodeUst1(js.doc, { canonical: canonical === 1 });
-    const r = rustEncode(bytes, canonical);
-    assert.equal(r.status, STATUS_OK, `${label}: rust encode(${canonical}) status (error=${r.error})`);
-    assert.equal(r.error, null, `${label}: rust encode(${canonical}) clears error`);
-    assert.ok(bytesEqual(r.output, jsBytes), `${label}: encode(${canonical}) byte parity`);
+  if (!js.ok) {
+    assert.equal(
+      animStatus,
+      ANIM_ERR_INVALID_SIDE_TABLES,
+      `${label}: anim rejects a stream JS rejects (js=${js.message}, anim=${animStatus})`,
+    );
+    return;
   }
-  // JS `validateUst1` agrees with the strict decode used above.
-  assert.equal(validateUst1(bytes).valid, true, `${label}: JS validate reports valid`);
+  const canonical = (js.doc.header.flags & UST1_FLAG_CANONICAL_SORTED_ROWS) !== 0;
+  if (canonical) {
+    assert.equal(
+      animStatus,
+      ANIM_ERR_INVALID_SIDE_TABLES,
+      `${label}: anim rejects canonical UST1 streams (insertion-order contract)`,
+    );
+    return;
+  }
+  // Non-canonical JS-valid streams may still be rejected when the animation
+  // row payload fails the anim kernel's semantic validation; the only hard
+  // contract is that the verdict is one of the two documented statuses and a
+  // rejected stream never returns OK.
+  assert.ok(
+    animStatus === STATUS_OK || animStatus === ANIM_ERR_INVALID_SIDE_TABLES,
+    `${label}: anim status must be OK or INVALID_SIDE_TABLES, got ${animStatus}`,
+  );
 }
 
-// ---- fixture row builders for insertion-order / canonical tests ----
+// ---- fixture row builders ----
 
 const len = (value, unit) => ({ value, unit });
 const unsetLen = () => len(0, 0);
@@ -488,119 +429,95 @@ function poolsFromInterner(internerPools) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. wasm module shape + ABI contract
+// 1. unified core UST1 surface + layout decode contract
 // ---------------------------------------------------------------------------
 
-test('wasm module shape: 0 imports, exact ust1_* surface, small cdylib artifact', () => {
-  assert.equal(WebAssembly.Module.imports(wasmModule).length, 0, 'wasm must have zero imports');
-  const functions = WebAssembly.Module.exports(wasmModule)
+test('unified core UST1 surface: 0 imports, ABI 5, ust1 entry points present, retired standalone dist absent', () => {
+  assert.equal(WebAssembly.Module.imports(coreModule).length, 0, 'unified core must have zero imports');
+  assert.equal(coreExports.air_core_abi_version(), CORE_ABI_VERSION);
+  const functions = WebAssembly.Module.exports(coreModule)
     .filter((entry) => entry.kind === 'function')
-    .map((entry) => entry.name)
-    .sort();
-  assert.deepEqual(functions, [...EXPECTED_FUNCTION_EXPORTS].sort());
-  const globals = WebAssembly.Module.exports(wasmModule)
-    .filter((entry) => entry.kind === 'global')
-    .map((entry) => entry.name)
-    .sort();
-  assert.deepEqual(globals, ['__data_end', '__heap_base']);
-  assert.ok(WebAssembly.Module.exports(wasmModule).some((e) => e.kind === 'memory' && e.name === 'memory'));
-  assert.deepEqual([...wasmBytes.subarray(0, 8)], [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
-  assert.ok(wasmBytes.length > 1024 && wasmBytes.length < 512 * 1024, `unexpected wasm size ${wasmBytes.length}`);
-  assert.equal(wasmExports.ust1_abi_version(), UST1_ABI_VERSION);
+    .map((entry) => entry.name);
+  for (const name of [
+    'air_layout_set_side_tables',
+    'air_layout_set_side_tables_ust1_from_segment',
+    'air_anim_set_side_tables',
+    'air_anim_side_tables_ptr',
+    'air_anim_side_tables_word_count',
+    'air_style_side_bytes_ptr',
+    'air_style_side_bytes_len',
+  ]) {
+    assert.ok(functions.includes(name), `unified core must export ${name}`);
+  }
+  // The standalone M168 `ust1_*` test ABI is retired: none of its exports may
+  // reappear on the unified core.
+  for (const name of functions) {
+    assert.equal(name.startsWith('ust1_'), false, `retired standalone export ${name} must not exist`);
+  }
 });
 
-test('staging buffer contract: growth, oversize cap, invalid arguments fail closed', () => {
-  // growth keeps capacity >= requested and never shrinks
-  const first = wasmExports.ust1_input_ensure_capacity(8);
-  assert.notEqual(first, 0);
-  assert.ok(wasmExports.ust1_input_capacity() >= 8);
-  const grown = wasmExports.ust1_input_ensure_capacity(4096);
-  assert.notEqual(grown, 0);
-  assert.ok(wasmExports.ust1_input_capacity() >= 4096);
-  wasmExports.ust1_input_ensure_capacity(16);
-  assert.ok(wasmExports.ust1_input_capacity() >= 4096, 'capacity never shrinks');
+test('layout UST1 decode contract: staging caps, pointer/handle validation, fail-closed statuses', () => {
+  const handle = coreExports.air_layout_session_new();
+  assert.notEqual(handle, 0);
+  try {
+    // Staging capacity never shrinks and rejects oversized requests without
+    // allocating.
+    const first = coreExports.air_layout_input_ensure_capacity(8);
+    assert.notEqual(first, 0);
+    assert.equal(first % 4, 0, 'staging pointer must be 4-byte aligned');
+    assert.ok(coreExports.air_layout_input_capacity() >= 8);
+    const grown = coreExports.air_layout_input_ensure_capacity(4096);
+    assert.notEqual(grown, 0);
+    assert.ok(coreExports.air_layout_input_capacity() >= 4096);
+    coreExports.air_layout_input_ensure_capacity(16);
+    assert.ok(coreExports.air_layout_input_capacity() >= 4096, 'capacity never shrinks');
+    assert.equal(coreExports.air_layout_input_ensure_capacity(0xffffffff), 0);
+    assert.equal(coreExports.air_layout_input_ensure_capacity(64 * 1024 * 1024 + 4), 0);
 
-  // oversize requests are rejected without allocating
-  assert.equal(wasmExports.ust1_input_ensure_capacity(0xffffffff), 0);
-  assert.equal(wasmExports.ust1_input_ensure_capacity(UST1_MAX_WORDS * 4 + 4), 0);
+    // Invalid arguments fail closed with the documented layout statuses and
+    // leave no partial side-table state.
+    assert.equal(coreExports.air_layout_set_side_tables(0, 0, 0) >>> 0, LAYOUT_ERR_INVALID_HANDLE);
+    assert.equal(coreExports.air_layout_set_side_tables(handle, 0, 3) >>> 0, LAYOUT_ERR_NULL_POINTER);
+    const ptr = coreExports.air_layout_input_ensure_capacity(64);
+    assert.equal(coreExports.air_layout_set_side_tables(handle, ptr + 1, 1) >>> 0, LAYOUT_ERR_MISALIGNED_POINTER);
+    const capWords = coreExports.air_layout_input_capacity() / 4;
+    assert.equal(coreExports.air_layout_set_side_tables(handle, ptr, capWords + 1) >>> 0, LAYOUT_ERR_ARENA_POINTER);
+    assert.equal(coreExports.air_layout_set_side_tables(handle, ptr, UST1_MAX_WORDS + 1) >>> 0, LAYOUT_ERR_CAPACITY_EXCEEDED);
+    assert.equal(coreExports.air_layout_set_side_tables(handle, 0, 0) >>> 0, STATUS_OK, 'empty stream clears');
 
-  // invalid argument: input_len beyond staged capacity
-  const cap = wasmExports.ust1_input_capacity();
-  assert.equal(wasmExports.ust1_decode(cap + 1), STATUS_INVALID_ARGUMENT);
-  assert.equal(wasmExports.ust1_error_len(), 0);
-  assert.equal(wasmExports.ust1_error_class(), 0);
-  assert.equal(wasmExports.ust1_output_len(), 0);
-  assert.equal(wasmExports.ust1_encode(cap + 1, 0), STATUS_INVALID_ARGUMENT);
-  assert.equal(wasmExports.ust1_encode(cap + 1, 1), STATUS_INVALID_ARGUMENT);
-  assert.equal(wasmExports.ust1_decode_clearable(cap + 1), STATUS_CLEARABLE_INVALID_ARGUMENT);
+    // A non-empty stream that is not a valid UST1 document is rejected as
+    // INVALID_RECORD (one zero word = bad magic).
+    new Uint8Array(coreExports.memory.buffer, ptr, 4).fill(0);
+    assert.equal(coreExports.air_layout_set_side_tables(handle, ptr, 1) >>> 0, LAYOUT_ERR_INVALID_RECORD);
 
-  // invalid argument: canonical flag must be 0 or 1
-  const valid = wasmExports.ust1_input_ensure_capacity(0);
-  assert.notEqual(valid, 0);
-  assert.equal(wasmExports.ust1_encode(0, 2), STATUS_INVALID_ARGUMENT);
-  assert.equal(wasmExports.ust1_encode(0, 0xffffffff), STATUS_INVALID_ARGUMENT);
-  assert.equal(wasmExports.ust1_error_len(), 0);
-  assert.equal(wasmExports.ust1_output_len(), 0);
-
-  // a successful encode populates output and clears the error; a failing
-  // decode clears output and sets error + class; a later success clears both.
-  const golden = readGolden('plain-empty.json');
-  const bytes = goldenBytes(golden, 'nonCanonical');
-  const encoded = rustEncode(bytes, 1);
-  assert.equal(encoded.status, STATUS_OK);
-  assert.equal(encoded.error, null);
-  assert.equal(encoded.errorClass, 0);
-  assert.ok(bytesEqual(encoded.output, goldenBytes(golden, 'canonical')));
-  const badMagic = new Uint8Array(64);
-  new DataView(badMagic.buffer).setUint32(0, 0x04030201, true);
-  const failed = rustDecode(badMagic);
-  assert.equal(failed.status, STATUS_ERROR);
-  assert.equal(failed.output.length, 0, 'failing decode clears previous output');
-  assert.equal(failed.error, 'bad UST1 magic 0x04030201');
-  assert.equal(RUST_ERROR_CLASS_NAMES[failed.errorClass], 'BAD_MAGIC');
-  const decoded = rustDecode(bytes);
-  assert.equal(decoded.status, STATUS_OK);
-  assert.equal(decoded.output.length, 0);
-  assert.equal(decoded.error, null);
-  assert.equal(decoded.errorClass, 0);
-  assert.equal(wasmExports.ust1_output_len(), 0);
-});
-
-test('clear semantics parity: empty stream clears, malformed non-empty stays an error', () => {
-  const empty = new Uint8Array(0);
-  assert.equal(decodeUst1Clearable(empty), null);
-  const cleared = rustDecodeClearable(empty);
-  assert.equal(cleared.status, STATUS_CLEARED);
-  assert.equal(cleared.error, null);
-  assert.equal(cleared.errorClass, 0);
-
-  const golden = readGolden('plain-empty.json');
-  const bytes = goldenBytes(golden, 'nonCanonical');
-  assert.deepEqual(rustDecodeClearable(bytes), {
-    status: STATUS_OK,
-    output: new Uint8Array(0),
-    error: null,
-    errorClass: 0,
-  });
-  assert.deepEqual(decodeUst1Clearable(bytes), decodeUst1(bytes));
-
-  const malformed = new Uint8Array(64); // all zeros -> bad magic, non-empty
-  assert.throws(() => decodeUst1Clearable(malformed), /bad UST1 magic/);
-  const failed = rustDecodeClearable(malformed);
-  assert.equal(failed.status, STATUS_CLEARABLE_ERROR);
-  assert.equal(failed.error, 'bad UST1 magic 0x00000000');
-  assert.equal(RUST_ERROR_CLASS_NAMES[failed.errorClass], 'BAD_MAGIC');
+    // Anim namespace argument validation (statuses 1/2/4).
+    assert.equal(coreExports.air_anim_set_side_tables(0, 0, 0) >>> 0, ANIM_ERR_INVALID_HANDLE);
+    const animHandle = coreExports.air_anim_session_new();
+    assert.notEqual(animHandle, 0);
+    try {
+      assert.equal(coreExports.air_anim_set_side_tables(animHandle, 0, 3) >>> 0, ANIM_ERR_INVALID_ARGUMENT);
+      const animPtr = coreExports.air_anim_input_ensure(64);
+      assert.notEqual(animPtr, 0);
+      assert.equal(coreExports.air_anim_set_side_tables(animHandle, animPtr + 1, 1) >>> 0, ANIM_ERR_INVALID_ARGUMENT);
+      assert.equal(coreExports.air_anim_set_side_tables(animHandle, animPtr, UST1_MAX_WORDS + 1) >>> 0, ANIM_ERR_INVALID_ARGUMENT);
+      assert.equal(coreExports.air_anim_set_side_tables(animHandle, 0, 0) >>> 0, ANIM_ERR_INVALID_SIDE_TABLES);
+    } finally {
+      coreExports.air_anim_session_free(animHandle);
+    }
+  } finally {
+    coreExports.air_layout_session_free(handle);
+  }
 });
 
 // ---------------------------------------------------------------------------
-// 2. M144 corpus UST1 golden pins ↔ Rust <-> JS byte equality
+// 2. M144 corpus UST1 golden pins <-> unified core decode parity
 // ---------------------------------------------------------------------------
 
-test('M144 corpus UST1 pins: Rust reproduces non-canonical and canonical JS bytes for every fixture', () => {
-  assert.deepEqual(
-    [...RUST_ERROR_CLASS_NAMES.slice(1)].sort(),
-    JS_ERROR_CLASS_RULES.map(([, name]) => name).sort(),
-    'Rust class table and JS message classifier cover the same 44 classes',
+test('M144 corpus UST1 pins: JS pins re-derive, decode round-trips, and the unified core accepts every stream', () => {
+  assert.equal(
+    JS_ERROR_CLASS_RULES.length,
+    44,
+    'JS message classifier covers the 44 Ust1Error classes of crates/audit-ust1',
   );
   for (const corpusCase of CORPUS_CASES) {
     const golden = readGolden(`${corpusCase.id}.json`);
@@ -613,8 +530,7 @@ test('M144 corpus UST1 pins: Rust reproduces non-canonical and canonical JS byte
     assert.equal(golden.ust1.nonCanonical.flags & UST1_FLAG_CANONICAL_SORTED_ROWS, 0);
     assert.equal(golden.ust1.canonical.flags & UST1_FLAG_CANONICAL_SORTED_ROWS, UST1_FLAG_CANONICAL_SORTED_ROWS);
 
-    // Re-derive both pins from the pinned ASV2 stream + interner pools;
-    // ASV2 now carries the full gridTracks extension for every fixture.
+    // Re-derive both pins from the pinned ASV2 stream + interner pools.
     const asv2 = new Uint8Array(Buffer.from(golden.asv2Base64, 'base64'));
     const stringPools = poolsFromInterner(golden.internerPools);
     assert.equal(golden.ust1Extensions, undefined, `${corpusCase.id}: no projection-only marker`);
@@ -623,7 +539,7 @@ test('M144 corpus UST1 pins: Rust reproduces non-canonical and canonical JS byte
     assert.ok(bytesEqual(derivedNc, nc), `${corpusCase.id}: non-canonical UST1 pin re-derives from pinned ASV2`);
     assert.ok(bytesEqual(derivedCn, cn), `${corpusCase.id}: canonical UST1 pin re-derives from pinned ASV2`);
 
-    // JS decode → canonical matches the canonical pin; decoded metadata matches.
+    // JS decode -> canonical matches the canonical pin; decoded metadata matches.
     const decodedNc = decodeUst1(nc);
     const decodedCn = decodeUst1(cn);
     assert.deepEqual(decodedNc.strings, golden.ust1.nonCanonical.strings, `${corpusCase.id}: non-canonical strings`);
@@ -646,31 +562,16 @@ test('M144 corpus UST1 pins: Rust reproduces non-canonical and canonical JS byte
       assert.equal(decodedNc.directory[index].fieldMaskLo, expectedMask, `${corpusCase.id}: plain ${kind} mask`);
     }
 
-    // Rust wasm: decode accepts both, encode(0) preserves, encode(1) matches
-    // the pinned canonical bytes, and re-encoding the canonical stream
-    // without the flag equals the JS non-canonical re-encode of it.
-    assert.equal(rustDecode(nc).status, STATUS_OK, `${corpusCase.id}: rust decode non-canonical`);
-    assert.equal(rustDecode(cn).status, STATUS_OK, `${corpusCase.id}: rust decode canonical`);
-    const rustNc0 = rustEncode(nc, 0);
-    assert.equal(rustNc0.status, STATUS_OK, `${corpusCase.id}: rust encode(0) non-canonical`);
-    assert.ok(bytesEqual(rustNc0.output, nc), `${corpusCase.id}: Rust encode(0) preserves non-canonical bytes`);
-    const rustNc1 = rustEncode(nc, 1);
-    assert.equal(rustNc1.status, STATUS_OK, `${corpusCase.id}: rust encode(1) non-canonical`);
-    assert.ok(bytesEqual(rustNc1.output, cn), `${corpusCase.id}: Rust canonicalizes non-canonical pin to canonical pin`);
-    const rustCn1 = rustEncode(cn, 1);
-    assert.equal(rustCn1.status, STATUS_OK, `${corpusCase.id}: rust encode(1) canonical`);
-    assert.ok(bytesEqual(rustCn1.output, cn), `${corpusCase.id}: Rust canonical encode fixed point`);
-    const rustCn0 = rustEncode(cn, 0);
-    assert.equal(rustCn0.status, STATUS_OK, `${corpusCase.id}: rust encode(0) canonical input`);
-    assert.ok(
-      bytesEqual(rustCn0.output, encodeUst1(decodedCn)),
-      `${corpusCase.id}: Rust plain re-encode of canonical input matches JS`,
-    );
-    assert.equal((decodeUst1(rustCn0.output).header.flags & UST1_FLAG_CANONICAL_SORTED_ROWS), 0);
+    // Unified core: layout strict decode accepts both pins; anim accepts the
+    // non-canonical pin and rejects the canonical one.
+    assert.equal(layoutSetStatus(nc), STATUS_OK, `${corpusCase.id}: layout accepts non-canonical pin`);
+    assert.equal(layoutSetStatus(cn), STATUS_OK, `${corpusCase.id}: layout accepts canonical pin`);
+    assert.equal(animSetStatus(nc), STATUS_OK, `${corpusCase.id}: anim accepts non-canonical pin`);
+    assert.equal(animSetStatus(cn), ANIM_ERR_INVALID_SIDE_TABLES, `${corpusCase.id}: anim rejects canonical pin`);
   }
 });
 
-test('supplementary UST1 pins: Rust matches the pinned synthetic-pool translation', () => {
+test('supplementary UST1 pins: unified core accepts the pinned synthetic-pool translation', () => {
   const golden = readGolden('supplementary-typed-rows.json');
   const snapshot = serializeSupplementary();
   assert.deepEqual(golden.ust1StringPools, { keyframes: { 11: 'supp-keyframes-11' } });
@@ -689,12 +590,10 @@ test('supplementary UST1 pins: Rust matches the pinned synthetic-pool translatio
     decodeUst1(cn).header.flags,
     UST1_FLAG_HAS_STRING_POOL | UST1_FLAG_CANONICAL_SORTED_ROWS,
   );
-  assert.equal(rustDecode(nc).status, STATUS_OK);
-  assert.equal(rustDecode(cn).status, STATUS_OK);
-  assert.ok(bytesEqual(rustEncode(nc, 0).output, nc));
-  assert.ok(bytesEqual(rustEncode(nc, 1).output, cn));
-  assert.ok(bytesEqual(rustEncode(cn, 1).output, cn));
-  assert.ok(bytesEqual(rustEncode(cn, 0).output, encodeUst1(decodeUst1(cn))));
+  assert.equal(layoutSetStatus(nc), STATUS_OK);
+  assert.equal(layoutSetStatus(cn), STATUS_OK);
+  assertAnimParity('supplementary non-canonical pin', nc);
+  assert.equal(animSetStatus(cn), ANIM_ERR_INVALID_SIDE_TABLES);
 });
 
 // ---------------------------------------------------------------------------
@@ -719,13 +618,10 @@ test('non-canonical preserves runtime insertion order; canonical sorts and remap
   assert.equal(decodeUst1(aRaw).header.flags & UST1_FLAG_CANONICAL_SORTED_ROWS, 0);
   assert.equal(decodeUst1(aCanon).header.flags & UST1_FLAG_CANONICAL_SORTED_ROWS, UST1_FLAG_CANONICAL_SORTED_ROWS);
   for (const [label, raw, canon] of [['orderA', aRaw, aCanon], ['orderB', bRaw, bCanon]]) {
-    assert.equal(rustDecode(raw).status, STATUS_OK, `${label}: rust decode`);
-    const r0 = rustEncode(raw, 0);
-    assert.equal(r0.status, STATUS_OK);
-    assert.ok(bytesEqual(r0.output, raw), `${label}: Rust keeps insertion order on encode(0)`);
-    const r1 = rustEncode(raw, 1);
-    assert.equal(r1.status, STATUS_OK);
-    assert.ok(bytesEqual(r1.output, canon), `${label}: Rust canonical encode matches JS`);
+    assert.equal(layoutSetStatus(raw), STATUS_OK, `${label}: layout accepts non-canonical stream`);
+    assert.equal(layoutSetStatus(canon), STATUS_OK, `${label}: layout accepts canonical stream`);
+    assert.equal(animSetStatus(raw), STATUS_OK, `${label}: anim accepts non-canonical stream`);
+    assert.equal(animSetStatus(canon), ANIM_ERR_INVALID_SIDE_TABLES, `${label}: anim rejects canonical stream`);
   }
 
   // (b) Cross-table ref remapping: canonicalization sorts the target tables
@@ -755,11 +651,10 @@ test('non-canonical preserves runtime insertion order; canonical sorts and remap
     refCanonDecoded.tables.shadows[refCanonDecoded.tables.filters[0].steps[0].shadowRef - 1].layers[0].offsetX,
     1,
   );
-  assert.ok(bytesEqual(rustEncode(refRaw, 0).output, refRaw), 'Rust preserves non-canonical ref stream');
-  const rustRefCanon = rustEncode(refRaw, 1);
-  assert.equal(rustRefCanon.status, STATUS_OK);
-  assert.ok(bytesEqual(rustRefCanon.output, refCanon), 'Rust canonical ref remap matches JS bytes');
-  assert.equal(rustDecode(refCanon).status, STATUS_OK);
+  assert.equal(layoutSetStatus(refRaw), STATUS_OK, 'layout accepts non-canonical ref stream');
+  assert.equal(layoutSetStatus(refCanon), STATUS_OK, 'layout accepts canonical ref stream');
+  assert.equal(animSetStatus(refRaw), STATUS_OK, 'anim accepts non-canonical ref stream');
+  assert.equal(animSetStatus(refCanon), ANIM_ERR_INVALID_SIDE_TABLES, 'anim rejects canonical ref stream');
 
   // (c) String pool order: non-canonical keeps insertion order; canonical
   // sorts by UTF-8 bytes (not JS UTF-16 code units) and remaps StringIds
@@ -790,14 +685,10 @@ test('non-canonical preserves runtime insertion order; canonical sorts and remap
   assert.equal(strCanonDecoded.tables.images[0].resourceId, 3, 'images StringId remapped');
   assert.equal(strCanonDecoded.tables.filters[0].steps[0].resourceId, 1, 'filter StringId remapped');
   assert.ok('😀' < '\uE000', 'JS UTF-16 order would place the emoji first');
-  for (const [label, bytes] of [['raw', strRaw], ['canonical', strCanon]]) {
-    assert.equal(rustDecode(bytes).status, STATUS_OK, `${label}: rust decode string stream`);
-  }
-  assert.ok(bytesEqual(rustEncode(strRaw, 0).output, strRaw), 'Rust preserves string insertion order');
-  const rustStrCanon = rustEncode(strRaw, 1);
-  assert.equal(rustStrCanon.status, STATUS_OK);
-  assert.ok(bytesEqual(rustStrCanon.output, strCanon), 'Rust UTF-8 string sort + StringId remap matches JS bytes');
-  assert.ok(bytesEqual(rustEncode(strCanon, 1).output, strCanon), 'Rust canonical string stream fixed point');
+  assert.equal(layoutSetStatus(strRaw), STATUS_OK, 'layout accepts non-canonical string stream');
+  assert.equal(layoutSetStatus(strCanon), STATUS_OK, 'layout accepts canonical string stream');
+  assert.equal(animSetStatus(strRaw), STATUS_OK, 'anim accepts non-canonical string stream');
+  assert.equal(animSetStatus(strCanon), ANIM_ERR_INVALID_SIDE_TABLES, 'anim rejects canonical string stream');
 });
 
 // ---------------------------------------------------------------------------
@@ -1002,49 +893,52 @@ function buildCorruptionMatrix() {
   return cases;
 }
 
-test('error class alignment: crafted corruption matrix covers all 44 classes with aligned messages', () => {
+test('error class alignment: corruption matrix covers all 44 JS classes and the unified core rejects every case fail-closed', () => {
   const cases = buildCorruptionMatrix();
   const covered = new Set();
   for (const entry of cases) {
     const js = jsDecodeOutcome(entry.bytes);
     assert.equal(js.ok, false, `${entry.label}: JS must reject`);
-    const rust = rustDecode(entry.bytes);
-    const className = assertErrorParity(entry.label, js.message, rust);
+    const className = classifyJsMessage(js.message);
+    assert.ok(className !== null, `${entry.label}: JS message classified ("${js.message}")`);
     assert.equal(className, entry.expectedClass, `${entry.label}: expected class ${entry.expectedClass}`);
     assert.equal(classifyJsMessage(js.message), entry.expectedClass, `${entry.label}: JS class`);
-    if (entry.floatValueToken) {
-      const rustMatch = FLOAT_INVALID_VALUE_RE.exec(rust.error);
-      const jsMatch = FLOAT_INVALID_VALUE_RE.exec(js.message);
-      assert.ok(rustMatch && jsMatch, `${entry.label}: float invalid value shape`);
-      assert.equal(rustMatch[1], 'textExtras.flexBasisPxTerm');
-      assert.equal(jsMatch[1], 'textExtras.flexBasisPxTerm');
-      assert.match(js.message, /^invalid value 1 at textExtras\.flexBasisPxTerm$/);
-      assert.equal(rust.error, `invalid value ${0x3f800000} at textExtras.flexBasisPxTerm`);
+
+    // Unified core layout: an empty stream clears; every other case is a
+    // malformed non-empty stream and must fail closed with INVALID_RECORD.
+    // (The 3-byte unaligned case is not representable at the word-level
+    // layout API: `word_count = 0` means "clear".)
+    if (entry.expectedClass === 'UNALIGNED_LENGTH') {
+      assert.equal(layoutSetStatus(entry.bytes), STATUS_OK, `${entry.label}: word-level API sees zero words (clear)`);
+    } else if (entry.bytes.length === 0) {
+      assert.equal(layoutSetStatus(entry.bytes), STATUS_OK, `${entry.label}: empty stream clears`);
     } else {
-      assert.equal(rust.error, js.message, `${entry.label}: exact Rust/JS message parity`);
+      assert.equal(layoutSetStatus(entry.bytes), LAYOUT_ERR_INVALID_RECORD, `${entry.label}: layout rejects fail-closed`);
     }
+    assert.equal(animSetStatus(entry.bytes), ANIM_ERR_INVALID_SIDE_TABLES, `${entry.label}: anim rejects fail-closed`);
     covered.add(className);
   }
-  const allClasses = RUST_ERROR_CLASS_NAMES.slice(1);
-  assert.deepEqual([...covered].sort(), [...allClasses].sort(), 'corruption matrix reaches every error class');
+  const allClasses = JS_ERROR_CLASS_RULES.map(([, name]) => name);
+  assert.deepEqual([...covered].sort(), [...allClasses].sort(), 'corruption matrix reaches every JS error class');
 });
 
 // ---------------------------------------------------------------------------
-// 5. Corruption sweeps + deterministic fuzz
+// 5. Corruption sweeps + deterministic fuzz on the unified core
 // ---------------------------------------------------------------------------
 
-test('corruption parity sweeps: byte flips, word prefixes, header/dir word flips and fuzz all agree', () => {
+test('corruption parity sweeps: byte flips, word prefixes, header/dir word flips and fuzz all agree with the unified core', () => {
   const rich = readGolden('rich-all-tables.json');
   const nc = goldenBytes(rich, 'nonCanonical');
   const cn = goldenBytes(rich, 'canonical');
 
   // Single-byte flips of both forms (no checksum repair): every flip must be
-  // rejected identically (class + aligned message).
+  // rejected identically by JS and by the unified core.
   for (const [form, base] of [['non-canonical', nc], ['canonical', cn]]) {
     for (let i = 0; i < base.length; i += 1) {
       const mutated = new Uint8Array(base);
       mutated[i] ^= 0x01;
-      assertParity(`${form} byte flip ${i}`, mutated);
+      assertLayoutParity(`${form} byte flip ${i}`, mutated);
+      assertAnimParity(`${form} byte flip ${i}`, mutated);
     }
   }
 
@@ -1052,18 +946,18 @@ test('corruption parity sweeps: byte flips, word prefixes, header/dir word flips
   // totalWords/checksum repaired.
   for (let words = 0; words <= nc.length / 4; words += 1) {
     const rawPrefix = new Uint8Array(nc.slice(0, words * 4));
-    assertParity(`non-canonical raw prefix ${words} words`, rawPrefix);
+    assertLayoutParity(`non-canonical raw prefix ${words} words`, rawPrefix);
     if (words >= 16) {
       const repaired = new Uint8Array(rawPrefix);
       new DataView(repaired.buffer).setUint32(20, words, true);
-      assertParity(`non-canonical repaired prefix ${words} words`, withChecksum(repaired));
+      assertLayoutParity(`non-canonical repaired prefix ${words} words`, withChecksum(repaired));
     }
   }
 
   // Header/directory word flips with repaired checksum.
   for (let word = 0; word < 88; word += 1) {
     for (const mask of [0x00000001, 0x80000000, 0x01010101]) {
-      assertParity(
+      assertLayoutParity(
         `header/dir word ${word} ^ 0x${mask.toString(16)}`,
         mutateWords(nc, (w) => { w[word] = (w[word] ^ mask) >>> 0; }),
       );
@@ -1106,9 +1000,11 @@ test('corruption parity sweeps: byte flips, word prefixes, header/dir word flips
       new DataView(buf.buffer).setUint32(word * 4, 0, true);
     }
     if (next() % 2 === 0) buf = withChecksum(buf);
-    assertParity(`fuzz iter ${iter}`, buf);
+    assertLayoutParity(`fuzz iter ${iter}`, buf);
+    assertAnimParity(`fuzz iter ${iter}`, buf);
   }
 });
+
 // ---------------------------------------------------------------------------
 // 6. M224 gridTracks extension round-trip parity
 // ---------------------------------------------------------------------------
@@ -1169,7 +1065,8 @@ test('M224 gridTracks extension parity: canonical base, derived bits, invalid ma
     ['base non-canonical', baseNc],
     ['base canonical', baseCn],
   ]) {
-    assertParity(`M224 gridTracks ${label}`, bytes);
+    assertLayoutParity(`M224 gridTracks ${label}`, bytes);
+    assertAnimParity(`M224 gridTracks ${label}`, bytes);
   }
   const decoded = decodeUst1(nc);
   const row = decoded.tables.gridTracks[0];
@@ -1181,11 +1078,8 @@ test('M224 gridTracks extension parity: canonical base, derived bits, invalid ma
   assert.deepEqual(decoded.strings, ['line-a', 'header']);
   assert.deepEqual(row.columnStart, { kind: 3, value: 1, name: 2 });
   assert.equal(row.rowTracks[0].nameIds[0], 1);
-  const rustCanon = rustEncode(nc, 1);
-  assert.equal(rustCanon.status, STATUS_OK);
-  assert.ok(bytesEqual(rustCanon.output, cn), 'Rust canonicalization matches JS grid extension bytes');
 
-  // Invalid masks fail identically in JS and Rust.
+  // Invalid masks fail identically in JS and the unified core.
   const negativeMasks = [
     ['unknown bit5 (old templateAreas slot)', mutateWords(baseNc, (w) => { w[gridMaskWord] = 0x07 | 0x20; })],
     ['unknown bit6 (old area slot)', mutateWords(baseNc, (w) => { w[gridMaskWord] = 0x07 | 0x40; })],
@@ -1195,7 +1089,8 @@ test('M224 gridTracks extension parity: canonical base, derived bits, invalid ma
     ['canonical mask missing derived autoColumns bit', mutateWords(cn, (w) => { w[gridMaskWord] = 0x07 | 0x10; })],
   ];
   for (const [label, bytes] of negativeMasks) {
-    assertParity(`M224 gridTracks ${label}`, bytes);
+    assertLayoutParity(`M224 gridTracks ${label}`, bytes);
+    assertAnimParity(`M224 gridTracks ${label}`, bytes);
   }
 
   // Truncated gridTracks rows: cut trailing words inside the gridTracks rows
@@ -1208,6 +1103,251 @@ test('M224 gridTracks extension parity: canonical base, derived bits, invalid ma
     const cutWords = gridRowsEnd - shortBy;
     const cut = new Uint8Array(nc.slice(0, cutWords * 4));
     new DataView(cut.buffer).setUint32(20, cutWords, true);
-    assertParity(`M224 gridTracks truncated row (${shortBy} words short)`, withChecksum(cut));
+    assertLayoutParity(`M224 gridTracks truncated row (${shortBy} words short)`, withChecksum(cut));
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 7. Rust UST1 encode parity through the unified core's live emitters
+// ---------------------------------------------------------------------------
+
+function rulesToApr1(rules) {
+  return encodePrecompiledRules({
+    version: 1,
+    rules: rules.map((rule, index) => {
+      const ast = parseSelectorList(rule.selector);
+      return {
+        selector: ast,
+        declarations: Object.entries(rule.declarations).map(([prop, value]) => ({
+          prop,
+          value: String(value),
+          important: false,
+        })),
+        media: null,
+        specificity: ast.specificity,
+        order: index,
+      };
+    }),
+  });
+}
+
+function elNode(nodeId, className, children = []) {
+  const node = {
+    nodeType: 1,
+    nodeId,
+    tagName: 'DIV',
+    parentNode: null,
+    className,
+    attributes: {},
+    style: {},
+    childNodes: [],
+  };
+  for (const child of children) {
+    child.parentNode = node;
+    node.childNodes.push(child);
+  }
+  return node;
+}
+
+test('Rust UST1 encode parity: style-kernel emit and anim output re-encode match JS encodeUst1 byte-for-byte', () => {
+  // (a) Style kernel emits a non-canonical UST1 stream for a rich corpus; the
+  // JS codec must reproduce those exact bytes from the decoded document.
+  const rules = [
+    {
+      selector: '.a',
+      declarations: {
+        display: 'block',
+        width: '100px',
+        height: '50px',
+        'background-image': 'linear-gradient(90deg, #ff0000 0%, #0000ff 100%)',
+        'background-position': '10% 20%',
+        'background-size': '100px 50px',
+        'background-repeat': 'no-repeat',
+        'box-shadow': '2px 3px 4px rgba(0, 0, 0, 0.5)',
+        transform: 'translate(10px, 20px) scale(1.5)',
+        'transform-origin': '25% 75%',
+        'clip-path': 'inset(10px 20px)',
+        filter: 'blur(2px) brightness(120%)',
+        'backdrop-filter': 'blur(4px)',
+        animation: 'fade 1s ease-in 0.5s 2 alternate both',
+        transition: 'opacity 0.3s ease',
+        'font-family': '"Test Font", monospace',
+        'object-fit': 'cover',
+        'object-position': '25% 75%',
+        '-webkit-text-stroke': '1px #ff0000',
+        'font-variant-numeric': 'tabular-nums',
+        'font-style': 'italic',
+        'white-space': 'nowrap',
+        'word-break': 'break-all',
+        'overflow-wrap': 'anywhere',
+      },
+    },
+    {
+      selector: '.g',
+      declarations: {
+        display: 'grid',
+        'grid-template-columns': '100px 1fr',
+        'grid-template-rows': '40px',
+        'column-gap': '10px',
+        'row-gap': '4px',
+      },
+    },
+    { selector: '.cell', declarations: { display: 'block' } },
+  ];
+  const root = elNode(1, 'a', [
+    elNode(2, 'g', [elNode(3, 'cell'), elNode(4, 'cell')]),
+  ]);
+  const treeBytes = encodeTree(root, { viewport: { width: 1000, height: 800 } });
+  const adapter = createStyleCoreAdapter({ core: coreExports });
+  const styleOut = adapter.resolve({ rules: rulesToApr1(rules), tree: treeBytes });
+  assert.equal(styleOut.status, 0);
+  assert.ok(styleOut.sideBytes.length > 0, 'style kernel must emit a UST1 side-table stream');
+  assert.equal(styleOut.sideBytes.length % 4, 0);
+  const styleDecoded = decodeUst1(styleOut.sideBytes);
+  assert.equal(styleDecoded.header.flags & UST1_FLAG_CANONICAL_SORTED_ROWS, 0, 'emitted stream is non-canonical');
+  assert.equal(styleDecoded.header.flags & UST1_FLAG_HAS_STRING_POOL, UST1_FLAG_HAS_STRING_POOL);
+  assert.ok(styleDecoded.strings.length > 0, 'rich corpus must intern strings');
+  const jsReencoded = encodeUst1({
+    tables: styleDecoded.tables,
+    strings: styleDecoded.strings,
+    styleCount: styleDecoded.header.styleCount,
+  });
+  assert.ok(
+    bytesEqual(jsReencoded, styleOut.sideBytes),
+    'JS encodeUst1 must reproduce the style-kernel-emitted UST1 bytes exactly',
+  );
+  // The canonical JS form differs (sorted rows/strings, flags bit0 set), is
+  // accepted by the layout decoder, and is rejected by the anim namespace.
+  const jsCanonical = encodeUst1({
+    tables: styleDecoded.tables,
+    strings: styleDecoded.strings,
+    styleCount: styleDecoded.header.styleCount,
+  }, { canonical: true });
+  assert.ok(!bytesEqual(jsCanonical, styleOut.sideBytes));
+  assert.equal(layoutSetStatus(styleOut.sideBytes), STATUS_OK, 'layout accepts the kernel-emitted stream');
+  assert.equal(layoutSetStatus(jsCanonical), STATUS_OK, 'layout accepts the canonical form');
+  assert.equal(animSetStatus(styleOut.sideBytes), STATUS_OK, 'anim accepts the kernel-emitted stream');
+  assert.equal(animSetStatus(jsCanonical), ANIM_ERR_INVALID_SIDE_TABLES, 'anim rejects the canonical form');
+
+  // (b) Anim kernel re-encodes the UST1 document when a transform override is
+  // sampled; the emitted output stream must equal JS encodeUst1 for the same
+  // decoded document.
+  const animTables = createSideTables();
+  animTables.animations = [{
+    entries: [{
+      entryKind: 1, // animation
+      keyframesRef: 1,
+      propertyId: 0,
+      duration: 1,
+      delay: 0,
+      easingKind: 1,
+      easingKeyword: 1,
+      bezierX1: 0, bezierY1: 0, bezierX2: 0, bezierY2: 0,
+      stepsCount: 0, stepsPosition: 0,
+      iterationKind: 1,
+      iterationCount: 1,
+      direction: 1,
+      fillMode: 1,
+      playState: 1,
+      easingStops: [],
+    }],
+  }];
+  const inputBytes = encodeUst1({ tables: animTables, strings: ['mv'], styleCount: 0 });
+  const handle = coreExports.air_anim_session_new();
+  assert.notEqual(handle, 0);
+  const stageWords = (words) => {
+    const ptr = coreExports.air_anim_input_ensure(words.length * 4);
+    assert.notEqual(ptr, 0);
+    new Uint8Array(coreExports.memory.buffer, ptr, words.length * 4)
+      .set(new Uint8Array(words.buffer, words.byteOffset, words.length * 4));
+    return ptr;
+  };
+  try {
+    const sideWords = new Uint32Array(inputBytes.length / 4);
+    new Uint8Array(sideWords.buffer).set(inputBytes);
+    const sidePtr = stageWords(sideWords);
+    assert.equal(coreExports.air_anim_set_side_tables(handle, sidePtr, sideWords.length) >>> 0, STATUS_OK);
+
+    // KEY1 blob with one keyframe row: mv { 0: opacity 0; transform translateX(0px), 1: ... translateX(20px) }
+    const decl0 = 'opacity: 0; transform: translateX(0px)';
+    const decl1 = 'opacity: 1; transform: translateX(20px)';
+    const enc = new TextEncoder();
+    const stringBytes = ['mv', decl0, decl1].map((text) => enc.encode(text));
+    const poolWords = [];
+    for (const bytes of stringBytes) {
+      poolWords.push(bytes.length >>> 0);
+      for (let i = 0; i < bytes.length; i += 4) {
+        let word = 0;
+        for (let j = 0; j < 4 && i + j < bytes.length; j += 1) word |= bytes[i + j] << (8 * j);
+        poolWords.push(word >>> 0);
+      }
+    }
+    const kfOff = 12;
+    const stopOff = kfOff + 4;
+    const poolOff = stopOff + 8;
+    const total = poolOff + poolWords.length;
+    const key1 = new Uint32Array(total);
+    key1[0] = 0x3159454b; // "KEY1"
+    key1[1] = 1;
+    key1[3] = total;
+    key1[4] = 3; // strings
+    key1[5] = poolOff;
+    key1[6] = 1; // keyframe rows
+    key1[7] = kfOff;
+    key1[8] = 2; // stops
+    key1[9] = stopOff;
+    key1.set([1, 0, 2, 0], kfOff); // nameId 1, start 0, count 2
+    key1.set([f32Bits(0), 2, 0, 0], stopOff); // offset 0, declId 2
+    key1.set([f32Bits(1), 3, 0, 0], stopOff + 4); // offset 1, declId 3
+    key1.set(poolWords, poolOff);
+    const key1Ptr = stageWords(key1);
+    assert.equal(coreExports.air_anim_set_keyframes(handle, key1Ptr, key1.length) >>> 0, STATUS_OK);
+
+    const styleRow = new Uint32Array(128);
+    styleRow[0] = 0;
+    styleRow[75] = 1;
+    styleRow[76] = f32Bits(16);
+    styleRow[83] = 1;
+    styleRow[84] = f32Bits(1);
+    styleRow[93] = f32Bits(0);
+    styleRow[94] = f32Bits(0);
+    styleRow[95] = f32Bits(0);
+    styleRow[96] = f32Bits(1);
+    styleRow[116] = 1; // animationsRef
+    const nodeRow = new Uint32Array(8);
+    nodeRow[0] = 0xffffffff;
+    nodeRow[3] = 1; // nodeId
+    nodeRow[4] = 0; // styleRow
+    const base = coreExports.air_anim_input_ensure(styleRow.length * 4 + nodeRow.length * 4);
+    assert.notEqual(base, 0);
+    new Uint8Array(coreExports.memory.buffer, base, styleRow.length * 4)
+      .set(new Uint8Array(styleRow.buffer));
+    new Uint8Array(coreExports.memory.buffer, base + styleRow.length * 4, nodeRow.length * 4)
+      .set(new Uint8Array(nodeRow.buffer));
+    assert.equal(
+      coreExports.air_anim_sample(handle, 500, base, styleRow.length, base + styleRow.length * 4, nodeRow.length, 1) >>> 0,
+      STATUS_OK,
+    );
+    const outWords = coreExports.air_anim_side_tables_word_count(handle) >>> 0;
+    assert.ok(outWords > 0, 'a transform override must produce an output UST1 stream');
+    const outPtr = coreExports.air_anim_side_tables_ptr(handle) >>> 0;
+    assert.notEqual(outPtr, 0);
+    const outBytes = new Uint8Array(coreExports.memory.buffer, outPtr, outWords * 4).slice();
+    const outDecoded = decodeUst1(outBytes);
+    assert.equal(outDecoded.header.flags & UST1_FLAG_CANONICAL_SORTED_ROWS, 0);
+    assert.equal(outDecoded.tables.transforms.length, 1, 'override appends one transforms row');
+    assert.deepEqual(outDecoded.tables.transforms[0].matrix, [1, 0, 0, 1, 10, 0]);
+    const jsAnimOut = encodeUst1({
+      tables: outDecoded.tables,
+      strings: outDecoded.strings,
+      styleCount: outDecoded.header.styleCount,
+    });
+    assert.ok(
+      bytesEqual(jsAnimOut, outBytes),
+      'JS encodeUst1 must reproduce the anim-kernel re-encoded UST1 bytes exactly',
+    );
+    assert.equal(layoutSetStatus(outBytes), STATUS_OK, 'layout accepts the anim output stream');
+  } finally {
+    coreExports.air_anim_session_free(handle);
   }
 });
