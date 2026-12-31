@@ -507,7 +507,7 @@ test('M1491/M359 bundle: attachGlobalKey exposes the export namespace on GameGlo
   });
 });
 
-test('M1491/M232/M256/M355/M409 real engine bundle: AIR1 export surface, 114-module pruned closure (117 loaded), size bounds, ES2018 + scan clean, locked-vm load', () => {
+test('M1491/M232/M256/M355/M409 real engine bundle: AIR1 export surface, 123-module pruned closure (125 loaded), size bounds, ES2018 + scan clean, locked-vm load', () => {
   const bundle = getRealEngineBundle();
   assert.equal(bundle.schemaVersion, ENGINE_BUNDLE_SCHEMA_VERSION);
   assert.equal(bundle.targetEcmaVersion, 2018);
@@ -519,18 +519,18 @@ test('M1491/M232/M256/M355/M409 real engine bundle: AIR1 export surface, 114-mod
   assert.equal(bundle.sha256, sha256(bundle.code));
   assert.equal(bundle.bytes, Buffer.byteLength(bundle.code, 'utf8'));
   assert.ok(bundle.bytes < bundle.unminifiedBytes);
-  // Phase E closure with Phase B runtime v2 emission (resolver statically
-  // reaches style-record-v2-emit + style-record-v2 + style-side-tables-core;
-  // rust-layout reaches ust1-codec, which in turn pulls the side-table
-  // validate + codec modules into the graph; the facade + schema modules stay
-  // out of the graph):
-  // M409 re-pin against the current base (225ee052) build output: 117 loaded
-  // modules / 3 pure-barrel-only pruned / 114 bundled (M355 was 116/3/113; the
+  // Phase E closure with Phase B runtime v2 emission (the kernel resolver
+  // reaches style-record-v2 + style-side-tables-core; rust-layout reaches
+  // ust1-codec, which in turn pulls the side-table validate + codec modules
+  // into the graph; the retired JS resolver.mjs and the air-style index
+  // facade stay out of the graph):
+  // M409/SRLAST re-pin against the current base build output: 125 loaded
+  // modules / 2 pure-barrel-only pruned / 123 bundled (M409 was 117/3/114; the
   // graph growth comes from later src/** modules on this base, not from these
-  // tests).
-  assert.equal(bundle.loadedModuleCount, 117);
-  assert.equal(bundle.prunedModuleCount, 3);
-  assert.equal(bundle.moduleCount, 114, `real engine closure must be 114 modules, got ${bundle.moduleCount}`);
+  // tests, and the retired JS resolver.mjs left the graph with SR2).
+  assert.equal(bundle.loadedModuleCount, 125);
+  assert.equal(bundle.prunedModuleCount, 2);
+  assert.equal(bundle.moduleCount, 123, `real engine closure must be 123 modules, got ${bundle.moduleCount}`);
   assert.equal(bundle.attachGlobalKey, ENGINE_BUNDLE_GLOBAL_KEY);
 
   // Budget: engine bundle is the audit-engine normal subpackage root game.js.
@@ -540,10 +540,10 @@ test('M1491/M232/M256/M355/M409 real engine bundle: AIR1 export surface, 114-mod
 
   // Down-level counts stay in the expected range.
   assert.ok(bundle.downgrades.nullishCoalescing >= 300, `?? downgraded = ${bundle.downgrades.nullishCoalescing}`);
-  assert.ok(bundle.downgrades.optionalChaining >= 20, `?. downgraded = ${bundle.downgrades.optionalChaining}`);
+  assert.ok(bundle.downgrades.optionalChaining >= 15, `?. downgraded = ${bundle.downgrades.optionalChaining}`);
   assert.ok(bundle.downgrades.optionalCatchBinding > 0);
   assert.ok(bundle.downgrades.modulesWithNullishCoalescing >= 30);
-  assert.ok(bundle.downgrades.modulesWithOptionalChaining >= 5);
+  assert.ok(bundle.downgrades.modulesWithOptionalChaining >= 4);
 
   const byPath = new Map(bundle.modules.map((m) => [m.path, m]));
   for (const rel of [
@@ -555,7 +555,6 @@ test('M1491/M232/M256/M355/M409 real engine bundle: AIR1 export surface, 114-mod
     'src/platform/wx/wx-wasm-loader.mjs',
     'src/air-assembly/assembly.mjs',
     'src/air-layout/rust-layout.mjs',
-    'src/air-style/resolver.mjs',
     'src/air-render/renderer.mjs',
     'src/air-runtime/runtime.mjs',
     'src/air-vnode/html-builder.mjs',
@@ -566,15 +565,17 @@ test('M1491/M232/M256/M355/M409 real engine bundle: AIR1 export surface, 114-mod
     'src/air-kernel-core/capability-router.mjs',
     'src/air-font/font-shaper.mjs',
     'src/air-font/font-core-adapter.mjs',
-    // Phase B runtime emission: resolver -> emitter -> core; rust-layout ->
+    'src/air-style/kernel-resolver.mjs',
+    // Phase B runtime emission: kernel resolver -> style-record-v2 core; rust-layout ->
     // ust1-codec -> side-table validate + codec (all reachable from the AIR1
-    // runtime graph). The facade + schema modules stay out (below).
-    'src/air-style/style-record-v2-emit.mjs',
+    // runtime graph). The retired JS resolver, the air-style index facade and
+    // the style-side-tables facade + schema stay out (below).
     'src/air-contracts/style-record-v2.mjs',
     'src/air-contracts/style-side-tables-core.mjs',
     'src/air-contracts/ust1-codec.mjs',
     'src/air-contracts/style-side-tables-validate.mjs',
     'src/air-contracts/style-side-tables-codec.mjs',
+    'src/air-contracts/side-records.mjs',
   ]) {
     assert.ok(byPath.has(rel), `real engine closure must include ${rel}`);
   }
@@ -597,8 +598,13 @@ test('M1491/M232/M256/M355/M409 real engine bundle: AIR1 export surface, 114-mod
     'src/package-validator/validate-bundle.mjs',
     // M1491 pure-barrel pruning: only reachable via unused air-contracts/gpu-uploader barrel names.
     'src/air-contracts/validate.mjs',
-    'src/air-contracts/side-records.mjs',
     'src/gpu-uploader/renderer-stats.mjs',
+    // SRLAST: the retired JS resolver engine and the air-style index facade
+    // have zero live importers, so neither enters the bundle graph (the pin
+    // holds before and after those two files are deleted from disk).
+    'src/air-style/resolver.mjs',
+    'src/air-style/index.mjs',
+    'src/air-style/style-record-v2-emit.mjs',
     // Phase B split: the style-side-tables facade + declarative schema stay out
     // of the runtime graph (the facade/schema are tools/tests only; the runtime
     // reaches style-side-tables-core, plus validate + codec via ust1-codec).
