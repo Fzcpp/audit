@@ -275,14 +275,27 @@ test('M564 source hygiene: exports keys unchanged, 4 JS parser imports removed, 
     assert.equal(importers.length, 1, `${leafSym} imported from exactly one module`);
   }
 
-  const resolveLengthImports = imports.filter((entry) => entry.names.includes('resolveLength'));
-  assert.equal(resolveLengthImports.length, 1, 'resolveLength imported from exactly one module');
-  assert.match(
-    resolveLengthImports[0].specifier,
-    /^\.\.\/air-style\/[a-z-]+\.mjs$/,
-    'resolveLength imported from an air-style module',
+  // M164 cutover: render-plan-style.mjs no longer imports values.mjs; every
+  // value parser and resolveLength route through the bound value core adapter
+  // (`requireValueCoreAdapter(...)`).
+  assert.equal(source.includes('values.mjs'), false, 'render-plan-style.mjs has 0 values.mjs imports/references');
+  const adapterImports = imports.filter((entry) => entry.specifier === '../air-style/value-core-adapter.mjs');
+  assert.equal(adapterImports.length, 1, 'value-core-adapter.mjs imported exactly once');
+  assert.ok(
+    adapterImports[0].names.includes('resolveValueCoreAdapter'),
+    'resolveValueCoreAdapter imported from value-core-adapter.mjs',
   );
-  assert.deepEqual(resolveLengthImports[0].names, ['resolveLength'], 'only resolveLength remains in the air-style import clause');
+  assert.equal(
+    importedSomewhere('resolveLength'),
+    false,
+    'resolveLength is an adapter method, not a named import',
+  );
+  for (const operation of ['parseColor', 'parseLength', 'parseShadowList', 'parseFontStyle', 'resolveLength']) {
+    assert.ok(
+      source.includes(`requireValueCoreAdapter('${operation}')`),
+      `${operation} routes through the bound value core adapter`,
+    );
+  }
   assert.ok(source.split(/\bresolveLength\b/).length > 2, 'resolveLength has live call sites');
 });
 
