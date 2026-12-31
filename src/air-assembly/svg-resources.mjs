@@ -209,8 +209,9 @@ export function stampAssemblySvgBridge(target, svgResourceOf) {
  * @param {function} [options.decodeImage] `(srcOrBytes, meta?) => Promise<{image,width,height}>`
  * @param {object} [options.svgOptions] normalized `options.svg` config
  * @param {object} [options.viewport] initial viewport `{ width, height, dpr }`
- * @param {object|null} [options.inlineCore] explicit `null` opts out of the
- *   loader's inline core provider install (assembly `inlineCore: null` scope)
+ * @param {object|null} [options.inlineCore] explicit inline core binding to
+ *   install for the loader lifetime; `null` opts out of the install entirely
+ *   (assembly `inlineCore: null` scope)
  * @returns {object} loader facade `{ active, registry, resourceMap, svgResourceOf, load, sync, getStats, dispose }`
  */
 export function createAssemblySvgResources(options = {}) {
@@ -277,14 +278,19 @@ export function createAssemblySvgResources(options = {}) {
   function installInlineCoreProvider() {
     if (opts.inlineCore === null) return;
     if (getInlineCoreAdapterProvider() !== null) return;
-    let core = null;
-    try {
-      core = getConfiguredSvgCore();
-    } catch (_configuredCoreReadError) {
-      core = null;
+    let provider = null;
+    if (opts.inlineCore !== undefined && opts.inlineCore !== null) {
+      provider = opts.inlineCore;
+    } else {
+      let core = null;
+      try {
+        core = getConfiguredSvgCore();
+      } catch (_configuredCoreReadError) {
+        core = null;
+      }
+      if (!core || typeof core !== 'object' || !inlineCoreExportsComplete(core.exports)) return;
+      provider = { exports: core.exports, memory: core.memory };
     }
-    if (!core || typeof core !== 'object' || !inlineCoreExportsComplete(core.exports)) return;
-    const provider = { exports: core.exports, memory: core.memory };
     const previous = getInlineCoreAdapterProvider();
     const installed = setInlineCoreAdapterProvider(provider);
     inlineProviderPrevious = previous;
