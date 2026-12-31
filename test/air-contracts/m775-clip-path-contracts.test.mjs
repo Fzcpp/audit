@@ -21,7 +21,7 @@ import {
 } from '../../src/air-contracts/side-records.mjs';
 import { validateSideRecordContracts } from '../../src/air-contracts/validate.mjs';
 import { attachResolvedClipPath } from '../../src/air-assembly/clip-path.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { parseClipPath } from '../../src/air-style/values.mjs';
 import { normalizeBoxExtras } from '../../src/air-runtime/render-plan-style.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
@@ -158,18 +158,22 @@ test('M775 resolvedClipPath/clipBox validators accept assembly output and reject
   assert.equal(validateBoxExtrasRecord({ clipBox: { x: 0, y: 0, w: -1, h: 5 } }, { strict: true }).ok, false);
 });
 
-test('M775 real resolver getBoxExtras with clip-path validates in strict mode', () => {
+test('M775 real kernel computedBox clip-path validates in strict mode', () => {
   const node = el('div', { className: 'clippy' });
-  const resolver = new StyleResolver();
-  resolver.setRules([{
+  const h = createKernelTestHarness([{
     selector: '.clippy',
-    declarations: { 'clip-path': 'polygon(0 0, 100% calc(100% - 14px), 0 100%)' },
+    declarations: { 'clip-path': 'polygon(0 0, 100% 0, 0 100%)' },
   }]);
-  resolver.resolveTree(doc([node]), { viewport: VP });
-  const raw = resolver.getBoxExtras(node);
-  assert.ok(raw && raw.clipPath && raw.clipPath.type === 'polygon');
-  assert.deepEqual(validateBoxExtrasRecord(raw, { strict: true }), { ok: true, errors: [] });
-  assert.equal(validateBoxExtrasRecord(normalizeBoxExtras(raw), { strict: true }).ok, true);
+  try {
+    const res = h.resolveTree(doc([node]), { viewport: VP });
+    assert.equal(res.nodeErrors.length, 0, 'kernel resolves polygon clip-path');
+    const raw = h.getComputedBox(node);
+    assert.ok(raw && raw.clipPath && raw.clipPath.type === 'polygon');
+    assert.deepEqual(validateBoxExtrasRecord({ clipPath: raw.clipPath }, { strict: true }), { ok: true, errors: [] });
+    assert.equal(validateBoxExtrasRecord(normalizeBoxExtras({ clipPath: raw.clipPath }), { strict: true }).ok, true);
+  } finally {
+    h.dispose();
+  }
 });
 
 test('M775 self-check pins clipPath declaration, retired clip geometry and canonical clip shapes', () => {

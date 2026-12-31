@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BOX_EXTRAS_FIELDS, validateBoxExtrasRecord } from '../../src/air-contracts/side-records.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 const VP = { width: 1000, height: 800 };
 
@@ -17,10 +17,22 @@ test('M732 BoxExtras contract declares and validates backgroundClip/textFillColo
   assert.equal(validateBoxExtrasRecord({ textFillColor: null }).ok, true);
   assert.ok(BOX_EXTRAS_FIELDS.includes('backgroundClip'));
   assert.ok(BOX_EXTRAS_FIELDS.includes('textFillColor'));
-  // resolver output shape validates in strict mode
+  // kernel computed box carries backgroundClip:'text' and the transparent textFillColor
   const node = el('h1', { className: 'logo' });
-  const r = new StyleResolver();
-  r.setRules([{ selector: '.logo', declarations: { 'background-clip': 'text', '-webkit-text-fill-color': 'transparent' } }]);
-  r.resolveTree(doc([node]), { viewport: VP });
-  assert.equal(validateBoxExtrasRecord(r.getBoxExtras(node), { strict: true }).ok, true);
+  const h = createKernelTestHarness([
+    { selector: '.logo', declarations: { 'background-clip': 'text', '-webkit-text-fill-color': 'transparent' } },
+  ]);
+  try {
+    const res = h.resolveTree(doc([node]), { viewport: VP });
+    assert.equal(res.nodeErrors.length, 0, 'kernel resolves background-clip:text via rev3 extras');
+    const box = h.getComputedBox(node);
+    assert.equal(box.backgroundClip, 'text');
+    assert.deepEqual(box.textFillColor, [0, 0, 0, 0]);
+    assert.equal(
+      validateBoxExtrasRecord({ backgroundClip: box.backgroundClip, textFillColor: box.textFillColor }, { strict: true }).ok,
+      true,
+    );
+  } finally {
+    h.dispose();
+  }
 });
