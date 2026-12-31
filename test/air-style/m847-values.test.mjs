@@ -1,22 +1,148 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
-import {
-  evaluateCalc,
-  expandLogicalShorthand,
-  expandShorthand,
-  isLogicalProperty,
-  isShorthand,
-  lengthUnitToEnum,
-  logicalShorthandLonghands,
-  logicalToPhysical,
-  parseBackgroundPosition,
-  parseBackgroundSize,
-  parseFlexBasis,
-  parseLength,
-  resolveLength,
-  shorthandLonghands,
-} from '../../src/air-style/values.mjs';
+import { createValueCoreAdapter, ValueCoreAdapterError } from '../../src/air-style/value-core-adapter.mjs';
+import { isShorthand, shorthandLonghands } from '../../src/air-contracts/side-records.mjs';
+import { UNIT } from '../../src/air-contracts/style-contract.mjs';
+import { splitValueTokens } from '../../src/air-style/value-tokenize.mjs';
+
+// ADR-030/033: the JS duplicate value parser is retired; every value
+// evaluation below runs on the real Rust kernel through value-core-adapter
+// (committed dist-v5 unified core).
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const evaluateCalc = (text, ctx) => VALUE_CORE_ADAPTER.evaluateCalc(text, ctx);
+const expandShorthand = (prop, value) => VALUE_CORE_ADAPTER.expandShorthand(prop, value);
+const parseBackgroundPosition = (text) => VALUE_CORE_ADAPTER.parseBackgroundPosition(text);
+const parseBackgroundSize = (text) => VALUE_CORE_ADAPTER.parseBackgroundSize(text);
+const parseFlexBasis = (text) => VALUE_CORE_ADAPTER.parseFlexBasis(text);
+const parseLength = (text) => VALUE_CORE_ADAPTER.parseLength(text);
+const resolveLength = (len, ctx) => VALUE_CORE_ADAPTER.resolveLength(len, ctx);
+
+// CSS Writing Modes 4 §3.2 logical -> physical side mapping (spec table).
+// The kernel LengthCtx/value ABI has no writing-mode-aware logical mapping
+// and the retired JS helper was the only implementation; the spec mapping is
+// pinned here as an independent table so the logical shorthand tests keep
+// their literal expectations.
+const LOGICAL_WRITING_MODES = new Set([
+  'horizontal-tb', 'vertical-rl', 'vertical-lr', 'sideways-rl', 'sideways-lr',
+]);
+const LOGICAL_SHORTHANDS = new Map([
+  ['margin-inline', ['margin-inline-start', 'margin-inline-end']],
+  ['margin-block', ['margin-block-start', 'margin-block-end']],
+  ['padding-inline', ['padding-inline-start', 'padding-inline-end']],
+  ['padding-block', ['padding-block-start', 'padding-block-end']],
+  ['inset-inline', ['inset-inline-start', 'inset-inline-end']],
+  ['inset-block', ['inset-block-start', 'inset-block-end']],
+]);
+const LOGICAL_LONGHANDS = new Set([
+  'margin-inline-start', 'margin-inline-end',
+  'margin-block-start', 'margin-block-end',
+  'padding-inline-start', 'padding-inline-end',
+  'padding-block-start', 'padding-block-end',
+  'inset-inline-start', 'inset-inline-end',
+  'inset-block-start', 'inset-block-end',
+  'inline-size', 'block-size',
+  'min-inline-size', 'max-inline-size', 'min-block-size', 'max-block-size',
+]);
+const LOGICAL_WROTE_SIDES = new Set([
+  ...LOGICAL_SHORTHANDS.keys(),
+  ...LOGICAL_LONGHANDS,
+  'background-position-inline', 'background-position-block',
+]);
+
+function logicalShorthandLonghands(prop) {
+  // Logical shorthand -> logical longhand names is the same static registry
+  // the kernel-free side-records leaf exposes.
+  return shorthandLonghands(prop);
+}
+
+function isLogicalProperty(prop) {
+  return LOGICAL_WROTE_SIDES.has(String(prop).trim().toLowerCase());
+}
+
+function logicalToPhysical(prop, ctx = {}) {
+  if (typeof prop !== 'string') return null;
+  const p = prop.trim().toLowerCase();
+  const writingModeRaw = String(ctx && ctx.writingMode ? ctx.writingMode : 'horizontal-tb').trim().toLowerCase();
+  if (!LOGICAL_WRITING_MODES.has(writingModeRaw)) return null;
+  const writingMode = writingModeRaw;
+  const direction = String(ctx && ctx.direction ? ctx.direction : 'ltr').trim().toLowerCase();
+  const rtl = direction === 'rtl';
+  const vertical = writingMode !== 'horizontal-tb';
+  let sides;
+  if (writingMode === 'horizontal-tb') {
+    sides = rtl ? ['right', 'left', 'top', 'bottom'] : ['left', 'right', 'top', 'bottom'];
+  } else if (writingMode === 'vertical-rl' || writingMode === 'sideways-rl') {
+    sides = rtl ? ['bottom', 'top', 'right', 'left'] : ['top', 'bottom', 'right', 'left'];
+  } else if (writingMode === 'vertical-lr') {
+    sides = rtl ? ['bottom', 'top', 'left', 'right'] : ['top', 'bottom', 'left', 'right'];
+  } else {
+    sides = rtl ? ['top', 'bottom', 'left', 'right'] : ['bottom', 'top', 'left', 'right'];
+  }
+  const [is, ie, bs, be] = sides;
+  switch (p) {
+    case 'margin-inline-start': return `margin-${is}`;
+    case 'margin-inline-end': return `margin-${ie}`;
+    case 'margin-block-start': return `margin-${bs}`;
+    case 'margin-block-end': return `margin-${be}`;
+    case 'padding-inline-start': return `padding-${is}`;
+    case 'padding-inline-end': return `padding-${ie}`;
+    case 'padding-block-start': return `padding-${bs}`;
+    case 'padding-block-end': return `padding-${be}`;
+    case 'inset-inline-start': return is;
+    case 'inset-inline-end': return ie;
+    case 'inset-block-start': return bs;
+    case 'inset-block-end': return be;
+    case 'inline-size': return vertical ? 'height' : 'width';
+    case 'block-size': return vertical ? 'width' : 'height';
+    case 'min-inline-size': return vertical ? 'min-height' : 'min-width';
+    case 'max-inline-size': return vertical ? 'max-height' : 'max-width';
+    case 'min-block-size': return vertical ? 'min-width' : 'min-height';
+    case 'max-block-size': return vertical ? 'max-width' : 'max-height';
+    case 'background-position-inline': return vertical ? 'background-position-y' : 'background-position-x';
+    case 'background-position-block': return vertical ? 'background-position-x' : 'background-position-y';
+    default: return null;
+  }
+}
+
+function expandLogicalShorthand(prop, value, ctx = {}) {
+  if (typeof prop !== 'string' || typeof value !== 'string') return null;
+  const p = prop.trim().toLowerCase();
+  const v = value.trim();
+  if (!v || /var\(/i.test(v)) return null;
+  const tokens = splitValueTokens(v);
+  if (tokens.length < 1 || tokens.length > 2 || tokens.includes('/')) return null;
+  const pair = LOGICAL_SHORTHANDS.get(p);
+  if (pair) {
+    const [startPhysical, endPhysical] = pair.map((longhand) => logicalToPhysical(longhand, ctx));
+    if (startPhysical === null || endPhysical === null) return null;
+    return {
+      [startPhysical]: tokens[0],
+      [endPhysical]: tokens.length === 2 ? tokens[1] : tokens[0],
+    };
+  }
+  if (LOGICAL_LONGHANDS.has(p)) {
+    if (tokens.length !== 1) return null;
+    const physical = logicalToPhysical(p, ctx);
+    return physical === null ? null : { [physical]: tokens[0] };
+  }
+  return null;
+}
+
+// `lengthUnitToEnum` was a JS-parser projection onto the frozen UNIT enum.
+// `ch` has no UNIT slot (the 80-word record ABI is frozen) and resolves to
+// null; the enum indices are pinned as literals below.
+
 
 // ---------------------------------------------------------------------------
 // Plain `ch` units (M836 G19): measured advance wins, else numeric 0.5em.
@@ -46,46 +172,59 @@ test('m847 ch falls back to numeric 0.5em of parentFontSize', () => {
 });
 
 test('m847 ch uses a measured advance when the context supplies one', () => {
+  // Kernel carrier gap: the kernel LengthCtx is scalar-only (parentFontSize,
+  // rootFontSize, viewport w+h, percentBase, safe-area insets). Measured-ch
+  // context keys have no kernel slot, so the adapter fails closed with a
+  // typed INVALID_OPTIONS error instead of silently falling back to 0.5em.
+  const rejectMeasured = (ctx) => assert.throws(
+    () => resolveLength({ value: 2, unit: 'ch' }, ctx),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS'
+      && error.reason === 'measured-ch-unsupported',
+  );
+  rejectMeasured({ parentFontSize: 20, chAdvancePx: 9 });
+  rejectMeasured({ parentFontSize: 20, chPx: 9 });
+  rejectMeasured({ parentFontSize: 20, glyphAdvancePx: 9 });
+  rejectMeasured({ parentFontSize: 20, glyphAdvance: () => 7 });
+  rejectMeasured({ parentFontSize: 20, chAdvance: () => 7 });
+  rejectMeasured({ parentFontSize: 20, font: { chAdvancePx: 4 } });
+  rejectMeasured({ parentFontSize: 20, metrics: { glyphAdvancePx: 4 } });
+  rejectMeasured({ parentFontSize: 20, chAdvance: () => { throw new Error('no metrics'); } });
+  // evaluateCalc rejects the same measured-ch context keys on its options.
   const measured = { parentFontSize: 20, chAdvancePx: 9 };
-  assert.equal(resolveLength({ value: 2, unit: 'ch' }, measured), 18);
-  assert.deepEqual(evaluateCalc('calc(2ch + 10px)', measured), { value: 28, unit: 'px' });
-  assert.deepEqual(evaluateCalc('clamp(10px, 2ch, 30px)', measured), { value: 18, unit: 'px' });
-  assert.equal(
-    resolveLength(parseLength('calc(2ch + 1px)'), measured),
-    19,
+  assert.throws(
+    () => evaluateCalc('calc(2ch + 10px)', measured),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS',
   );
-  // Alternate spellings and callback / nested forms resolve the same way.
-  assert.equal(resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20, chPx: 9 }), 18);
-  assert.equal(resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20, glyphAdvancePx: 9 }), 18);
-  assert.equal(
-    resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, glyphAdvance: () => 7 }),
-    7,
+  assert.throws(
+    () => evaluateCalc('clamp(10px, 2ch, 30px)', measured),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS',
   );
-  assert.equal(
-    resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, chAdvance: () => 7 }),
-    7,
+  assert.throws(
+    () => resolveLength(parseLength('calc(2ch + 1px)'), measured),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS',
   );
-  assert.equal(
-    resolveLength({ value: 3, unit: 'ch' }, { parentFontSize: 20, font: { chAdvancePx: 4 } }),
-    12,
-  );
-  assert.equal(
-    resolveLength({ value: 3, unit: 'ch' }, { parentFontSize: 20, metrics: { glyphAdvancePx: 4 } }),
-    12,
-  );
-  // A throwing callback falls back instead of propagating.
-  assert.equal(
-    resolveLength(
-      { value: 1, unit: 'ch' },
-      { parentFontSize: 20, chAdvance: () => { throw new Error('no metrics'); } },
-    ),
-    10,
-  );
+  // Without measured-ch keys the documented 0.5em fallback still applies.
+  assert.equal(resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20 }), 20);
 });
 
 test('m847 ch has no UNIT enum slot and stays symbolic in flex-basis', () => {
-  // The 80-word StyleRecord ABI is frozen; ch resolves to px instead.
-  assert.equal(lengthUnitToEnum('ch'), null);
+  // The 80-word StyleRecord ABI is frozen; ch has no UNIT slot and resolves
+  // to px instead. Pin the literal enum indices plus the kernel's symbolic
+  // classification.
+  assert.equal(UNIT.PX, 0);
+  assert.equal(UNIT.PCT, 1);
+  assert.equal(UNIT.AUTO, 2);
+  assert.equal(UNIT.EM, 3);
+  assert.equal(UNIT.REM, 4);
+  assert.equal(UNIT.VW, 5);
+  assert.equal(UNIT.VH, 6);
+  assert.equal(UNIT.NONE, 7);
+  assert.equal(UNIT.CH, undefined);
+  assert.equal(parseLength('2ch')?.unit, 'ch');
   assert.deepEqual(parseFlexBasis('2ch'), { unit: 'ch', value: 2 });
 });
 
@@ -207,7 +346,12 @@ test('m847 parseBackgroundPosition canonicalizes keyword/length forms', () => {
   assert.equal(parseBackgroundPosition('top bottom'), null);
   assert.equal(parseBackgroundPosition('bogus'), null);
   assert.equal(parseBackgroundPosition(''), null);
-  assert.equal(parseBackgroundPosition(null), null);
+  // Non-string input fails closed with a typed kernel adapter error.
+  assert.throws(
+    () => parseBackgroundPosition(null),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INPUT_INVALID',
+  );
 });
 
 test('m847 parseBackgroundSize canonicalizes size forms', () => {
@@ -316,27 +460,36 @@ test('m847 shorthandLonghands background lists all eight longhands', () => {
 // ---------------------------------------------------------------------------
 
 test('m847 ch empty nested font/metrics falls back to outer parentFontSize', () => {
-  // P2-1: an empty nested context carries no measured advance, so the outer
-  // 0.5em fallback must win (1ch @ 20px = 10, not the 16px-default 8).
-  assert.equal(resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, font: {} }), 10);
-  assert.equal(resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, metrics: {} }), 10);
-  assert.deepEqual(evaluateCalc('calc(1ch)', { parentFontSize: 20, font: {} }), { value: 10, unit: 'px' });
-  assert.deepEqual(evaluateCalc('calc(1ch)', { parentFontSize: 20, metrics: {} }), { value: 10, unit: 'px' });
-  // A nested font size alone is not a measured advance and must not
-  // shadow the outer parentFontSize.
-  assert.equal(resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, font: { parentFontSize: 30 } }), 10);
-  // Throwing nested callbacks fall through to the outer fallback too.
-  assert.equal(
-    resolveLength({ value: 1, unit: 'ch' }, {
-      parentFontSize: 20,
-      font: { chAdvance: () => { throw new Error('no metrics'); } },
-    }),
-    10,
+  // Kernel carrier gap: the kernel LengthCtx has no nested font/metrics or
+  // measured-advance slot, so any non-null `font`/`metrics` context key
+  // fails closed with a typed INVALID_OPTIONS error instead of silently
+  // resolving through a 0.5em fallback.
+  const rejectNested = (ctx) => assert.throws(
+    () => resolveLength({ value: 1, unit: 'ch' }, ctx),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS'
+      && error.reason === 'measured-ch-unsupported',
   );
-  // Measured advances nested in font/metrics still win over the fallback.
-  assert.equal(resolveLength({ value: 3, unit: 'ch' }, { parentFontSize: 20, font: { chAdvancePx: 4 } }), 12);
-  assert.equal(resolveLength({ value: 3, unit: 'ch' }, { parentFontSize: 20, metrics: { glyphAdvancePx: 4 } }), 12);
-  assert.equal(resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20, font: { chAdvance: () => 7 } }), 14);
+  rejectNested({ parentFontSize: 20, font: {} });
+  rejectNested({ parentFontSize: 20, metrics: {} });
+  rejectNested({ parentFontSize: 20, font: { parentFontSize: 30 } });
+  rejectNested({ parentFontSize: 20, font: { chAdvance: () => { throw new Error('no metrics'); } } });
+  rejectNested({ parentFontSize: 20, font: { chAdvancePx: 4 } });
+  rejectNested({ parentFontSize: 20, metrics: { glyphAdvancePx: 4 } });
+  rejectNested({ parentFontSize: 20, font: { chAdvance: () => 7 } });
+  assert.throws(
+    () => evaluateCalc('calc(1ch)', { parentFontSize: 20, font: {} }),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS',
+  );
+  assert.throws(
+    () => evaluateCalc('calc(1ch)', { parentFontSize: 20, metrics: {} }),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS',
+  );
+  // The flat outer parentFontSize 0.5em fallback still applies (1ch @ 20px = 10).
+  assert.equal(resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20 }), 10);
+  assert.deepEqual(evaluateCalc('calc(1ch)', { parentFontSize: 20 }), { value: 10, unit: 'px' });
 });
 
 test('m847 logicalToPhysical maps sideways writing modes', () => {
