@@ -141,7 +141,7 @@ import {
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
 } from '../air-contracts/style-record-v2.mjs';
-import { resolveTransformPercentMatrix } from '../air-style/resolver.mjs';
+import { resolveTransformPercentMatrix } from '../air-style/transform-percent.mjs';
 import { evaluateCalc } from '../air-style/values.mjs';
 import {
   collectLayoutExtrasRow,
