@@ -1,16 +1,17 @@
 /**
  * Runtime style resolver: rule cascade, inheritance, shorthand expansion,
- * value computation into the frozen StyleRecord (STYLE_STRIDE_U32 = 80) plus
- * side tables for shadows / transforms / gradients / images / font families /
- * background layer metadata and node-keyed side tables for grid layout, box
- * extras, background layers, margin auto markers and pseudo-element content.
- * Phase B: every computed entry also emits a StyleRecord v2 (128 u32 words)
+ * value computation into the entry's computed-field bag plus side tables for
+ * shadows / transforms / gradients / images / font families / background
+ * layer metadata and node-keyed side tables for grid layout, box extras,
+ * background layers, margin auto markers and pseudo-element content.
+ * Phase B (S6-5c): every computed entry emits a StyleRecord v2 (128 u32 words)
  * plus typed side-table rows at compute time (see `getStyleRecordV2`,
  * `getStyleRecordV2SideTables`, and the `stylesV2` / `sideTablesV2`
  * resolve results) — built directly from the entry's computed-field bag
  * (the resolver's computed values plus side handles), cached with the entry,
- * so cache hits never re-emit and the 80-word record / side getters keep
- * working unchanged.
+ * so cache hits never re-emit. No v1 80-word StyleRecord is allocated: the
+ * resolve results return `styles: null`, `resolveNode` / `resolvePseudo` /
+ * `styleOf` serve the 128-word v2 row, and the side getters read the entry.
  *
  * Pure JS (browser / Node compatible): no host builtin module imports, no host global
  * access. Viewport, pseudo states and inline style are passed in via arguments.
@@ -85,7 +86,7 @@
  * `getPseudoContent(node, pseudoElement)` exposes the parsed winning `content`
  * declaration (see below).
  *
- * Node-keyed side tables (StyleRecord stays 80 words; none of these add slots):
+ * Node-keyed side tables (none of these add StyleRecord v2 slots):
  *
  *   resolver.getGridStyle(node, pseudoElement?) -> GridStyle | null
  *     Returns the grid side record for a resolved node (optionally a resolved
@@ -242,8 +243,8 @@
  *     !important, `inherit` copying the parent/origin element computed value
  *     and `initial`/`unset` resetting to non-auto. Invalid declarations are
  *     ignored by the cascade, so a valid lower-priority declaration still
- *     wins. The 80-word StyleRecord layout is unchanged: the MT/ML/MR/MB float
- *     slots keep their existing value 0 for `auto` margins. A resolved element
+ *     wins. The v2 margin words carry unit tag 7 (`auto`) while the f32
+ *     margin payloads stay 0 for `auto` margins. A resolved element
  *     (or a resolved pseudo-element when `pseudoElement` is given, e.g.
  *     `'::before'`) without auto margins yields the shared all-false object;
  *     null is returned when the node is unresolved / not an element or the
@@ -291,19 +292,14 @@ import {
   OVERFLOW,
   POINTER_EVENTS,
   POSITION,
-  STYLE_U32,
   TEXT_ALIGN,
   TEXT_TRANSFORM,
   UNIT,
   VISIBILITY,
   WHITE_SPACE,
-  createStyleRecord,
   readStyleF32,
   readStyleI32,
   readStyleU32,
-  writeStyleF32,
-  writeStyleI32,
-  writeStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import { DIRTY, DIRTY_MASK, mergeDirtyMask } from '../air-contracts/vnode-contract.mjs';
 import { resolveSafeAreaLengthPx } from '../viewport-env/env-state.mjs';
@@ -450,39 +446,7 @@ const INHERITED_PROPS = Object.freeze([
 ]);
 const INHERITED_SET = new Set(INHERITED_PROPS);
 
-const UNIT_SLOTS = Object.freeze({
-  left: STYLE_U32.LEFT_U,
-  top: STYLE_U32.TOP_U,
-  right: STYLE_U32.RIGHT_U,
-  bottom: STYLE_U32.BOTTOM_U,
-  width: STYLE_U32.WIDTH_U,
-  height: STYLE_U32.HEIGHT_U,
-  'min-width': STYLE_U32.MIN_W_U,
-  'max-width': STYLE_U32.MAX_W_U,
-  'min-height': STYLE_U32.MIN_H_U,
-  'max-height': STYLE_U32.MAX_H_U,
-});
-
 const PROP_HEIGHT_BASE = new Set(['top', 'bottom', 'height', 'min-height', 'max-height']);
-
-const FLOAT_PX_SLOTS = Object.freeze({
-  'margin-top': STYLE_U32.MT,
-  'margin-left': STYLE_U32.ML,
-  'margin-right': STYLE_U32.MR,
-  'margin-bottom': STYLE_U32.MB,
-  'padding-top': STYLE_U32.PT,
-  'padding-left': STYLE_U32.PL,
-  'padding-right': STYLE_U32.PR,
-  'padding-bottom': STYLE_U32.PB,
-  'border-top-width': STYLE_U32.BT,
-  'border-left-width': STYLE_U32.BL,
-  'border-right-width': STYLE_U32.BR,
-  'border-bottom-width': STYLE_U32.BB,
-  'border-top-left-radius': STYLE_U32.RADIUS_TL,
-  'border-top-right-radius': STYLE_U32.RADIUS_TR,
-  'border-bottom-right-radius': STYLE_U32.RADIUS_BR,
-  'border-bottom-left-radius': STYLE_U32.RADIUS_BL,
-});
 
 const OVERFLOW_MAP = Object.freeze({
   visible: OVERFLOW.VISIBLE,
@@ -492,8 +456,12 @@ const OVERFLOW_MAP = Object.freeze({
   clip: OVERFLOW.CLIP,
 });
 
-const ENUM_SLOTS = Object.freeze({
-  display: [STYLE_U32.DISPLAY, {
+// S6-5c: enum keyword -> frozen enum code maps. The computed-field bag is the
+// only sink for the mapped values (the resolver no longer writes an 80-word
+// v1 record); the bag field names live in ENUM_BAG_FIELDS /
+// INHERITED_ENUM_BAG_FIELDS below.
+const ENUM_VALUE_MAPS = Object.freeze({
+  display: Object.freeze({
     none: DISPLAY.NONE,
     block: DISPLAY.BLOCK,
     inline: DISPLAY.INLINE,
@@ -513,32 +481,32 @@ const ENUM_SLOTS = Object.freeze({
     'table-column-group': DISPLAY.TABLE_COLUMN_GROUP,
     'table-column': DISPLAY.TABLE_COLUMN,
     'table-caption': DISPLAY.TABLE_CAPTION,
-  }],
-  position: [STYLE_U32.POSITION, {
+  }),
+  position: Object.freeze({
     static: POSITION.STATIC,
     relative: POSITION.RELATIVE,
     absolute: POSITION.ABSOLUTE,
     fixed: POSITION.FIXED,
     sticky: POSITION.STICKY,
-  }],
-  'box-sizing': [STYLE_U32.BOX_SIZING, {
+  }),
+  'box-sizing': Object.freeze({
     'content-box': BOX_SIZING.CONTENT_BOX,
     'border-box': BOX_SIZING.BORDER_BOX,
-  }],
-  'overflow-x': [STYLE_U32.OVERFLOW_X, OVERFLOW_MAP],
-  'overflow-y': [STYLE_U32.OVERFLOW_Y, OVERFLOW_MAP],
-  'flex-direction': [STYLE_U32.FLEX_DIR, {
+  }),
+  'overflow-x': OVERFLOW_MAP,
+  'overflow-y': OVERFLOW_MAP,
+  'flex-direction': Object.freeze({
     row: FLEX_DIRECTION.ROW,
     'row-reverse': FLEX_DIRECTION.ROW_REVERSE,
     column: FLEX_DIRECTION.COLUMN,
     'column-reverse': FLEX_DIRECTION.COLUMN_REVERSE,
-  }],
-  'flex-wrap': [STYLE_U32.FLEX_WRAP, {
+  }),
+  'flex-wrap': Object.freeze({
     nowrap: FLEX_WRAP.NOWRAP,
     wrap: FLEX_WRAP.WRAP,
     'wrap-reverse': FLEX_WRAP.WRAP_REVERSE,
-  }],
-  'align-items': [STYLE_U32.ALIGN_ITEMS, {
+  }),
+  'align-items': Object.freeze({
     stretch: ALIGN.STRETCH,
     'flex-start': ALIGN.FLEX_START,
     'flex-end': ALIGN.FLEX_END,
@@ -547,8 +515,8 @@ const ENUM_SLOTS = Object.freeze({
     start: ALIGN.START,
     end: ALIGN.END,
     normal: ALIGN.NORMAL,
-  }],
-  'justify-content': [STYLE_U32.JUSTIFY, {
+  }),
+  'justify-content': Object.freeze({
     'flex-start': JUSTIFY.FLEX_START,
     start: JUSTIFY.FLEX_START,
     center: JUSTIFY.CENTER,
@@ -558,7 +526,7 @@ const ENUM_SLOTS = Object.freeze({
     'space-around': JUSTIFY.SPACE_AROUND,
     'space-evenly': JUSTIFY.SPACE_EVENLY,
     normal: JUSTIFY.NORMAL,
-  }],
+  }),
 });
 
 const TEXT_ALIGN_MAP = Object.freeze({
@@ -649,16 +617,44 @@ const BORDER_STYLE_MAP = Object.freeze({
 });
 
 const INHERITED_ENUM_SLOTS = Object.freeze([
-  ['text-align', STYLE_U32.TEXT_ALIGN, TEXT_ALIGN_MAP, TEXT_ALIGN.LEFT],
-  ['white-space', STYLE_U32.WHITE_SPACE, WHITE_SPACE_MAP, WHITE_SPACE.NORMAL],
-  ['text-transform', STYLE_U32.TEXT_TRANSFORM, TEXT_TRANSFORM_MAP, TEXT_TRANSFORM.NONE],
-  ['visibility', STYLE_U32.VISIBILITY, VISIBILITY_MAP, VISIBILITY.VISIBLE],
-  ['pointer-events', STYLE_U32.POINTER_EVENTS, POINTER_EVENTS_MAP, POINTER_EVENTS.AUTO],
+  ['text-align', TEXT_ALIGN_MAP, TEXT_ALIGN.LEFT],
+  ['white-space', WHITE_SPACE_MAP, WHITE_SPACE.NORMAL],
+  ['text-transform', TEXT_TRANSFORM_MAP, TEXT_TRANSFORM.NONE],
+  ['visibility', VISIBILITY_MAP, VISIBILITY.VISIBLE],
+  ['pointer-events', POINTER_EVENTS_MAP, POINTER_EVENTS.AUTO],
 ]);
 
-const ENUM_SLOT_PROPS = Object.freeze(Object.keys(ENUM_SLOTS));
-const UNIT_SLOT_PROPS = Object.freeze(Object.keys(UNIT_SLOTS));
-const FLOAT_PX_SLOT_PROPS = Object.freeze(Object.keys(FLOAT_PX_SLOTS));
+const ENUM_SLOT_PROPS = Object.freeze(Object.keys(ENUM_VALUE_MAPS));
+const UNIT_SLOT_PROPS = Object.freeze([
+  'left',
+  'top',
+  'right',
+  'bottom',
+  'width',
+  'height',
+  'min-width',
+  'max-width',
+  'min-height',
+  'max-height',
+]);
+const FLOAT_PX_SLOT_PROPS = Object.freeze([
+  'margin-top',
+  'margin-left',
+  'margin-right',
+  'margin-bottom',
+  'padding-top',
+  'padding-left',
+  'padding-right',
+  'padding-bottom',
+  'border-top-width',
+  'border-left-width',
+  'border-right-width',
+  'border-bottom-width',
+  'border-top-left-radius',
+  'border-top-right-radius',
+  'border-bottom-right-radius',
+  'border-bottom-left-radius',
+]);
 const BORDER_COLOR_EFFECTIVE_PROPS = Object.freeze([
   'border-color',
   'border-top-color',
@@ -673,14 +669,11 @@ const BORDER_STYLE_EFFECTIVE_PROPS = Object.freeze([
   'border-bottom-style',
   'border-left-style',
 ]);
-const FLEX_FACTOR_SLOTS = Object.freeze([
-  ['flex-grow', STYLE_U32.FLEX_GROW],
-  ['flex-shrink', STYLE_U32.FLEX_SHRINK],
-]);
+const FLEX_FACTOR_PROPS = Object.freeze(['flex-grow', 'flex-shrink']);
 
-// S6-5b computed-field bag field names for the resolver's slot tables. The
+// S6-5c computed-field bag field names for the resolver's slot tables. The
 // bag is keyed by semantic field (not by legacy 80-word slot index); these
-// maps let the existing write loops populate it alongside the v1 record.
+// maps let the compute loops populate it.
 const ENUM_BAG_FIELDS = Object.freeze({
   display: 'display',
   position: 'position',
@@ -3440,13 +3433,6 @@ function buildFlexBasis(effective, hasDeclaration, fontSize, rootFontSize, viewp
   return { unit: parsed.unit, value: parsed.value };
 }
 
-function writeColor(rec, baseSlot, color) {
-  writeStyleF32(rec, baseSlot, color.r);
-  writeStyleF32(rec, baseSlot + 1, color.g);
-  writeStyleF32(rec, baseSlot + 2, color.b);
-  writeStyleF32(rec, baseSlot + 3, color.a);
-}
-
 function ruleMatchesMediaForCtx(rule, ctx) {
   const rm = rule.media;
   if (rm === null || rm === undefined || rm === '') return true;
@@ -3743,11 +3729,11 @@ const CALC_INSET_PROPS = new Set(['left', 'right', 'top', 'bottom']);
 // M1441: min/max-width and min/max-height math expressions keep their
 // percentage terms for layout instead of folding them against the viewport.
 // The decomposition travels on the typed side channel: `entry.mathLengthDecomps`
-// (read through `getMathLengthDecomps`) mirrored as the declared, frozen
-// `record.mathLengthDecomps` field consumed by air-layout's mathDecompForRow,
-// and is folded against the containing block in clampWidthConstraint /
-// clampHeightConstraint and the flex main-size paths. The plain PX slot still
-// carries the viewport-folded value for every other reader.
+// (read through `getMathLengthDecomps`) consumed by air-layout's
+// mathDecompForRow, and is folded against the containing block in
+// clampWidthConstraint / clampHeightConstraint and the flex main-size paths.
+// The v2 length words still carry the viewport-folded value for every other
+// reader.
 const MATH_CONSTRAINT_KEYS = Object.freeze({
   'min-width': 'minWidth',
   'max-width': 'maxWidth',
@@ -5591,10 +5577,10 @@ function nodePseudoKeyFast(pseudoStates, node, ctx) {
 
 // Phase B runtime emission: build the 128-word StyleRecord v2 directly from
 // the entry's computed-field bag (the resolver's computed values plus side
-// handles) into the resolver's typed side-tables container. No v1 record is
-// read. Runs exactly once per computed entry — cache hits reuse the words.
-// An unrepresentable computed style yields null words plus the emitter error
-// on the entry; it never fails the v1 resolve.
+// handles) into the resolver's typed side-tables container. Runs exactly once
+// per computed entry — cache hits reuse the words. An unrepresentable computed
+// style yields null words plus the emitter error on the entry; it never fails
+// the resolve.
 function emitEntryStyleRecordV2(resolver, entry, viewport) {
   try {
     entry.styleRecordV2 = buildStyleRecordV2FromComputed(entry.computedBag, resolver._styleRecordV2Context);
@@ -5609,7 +5595,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   if (resolver._computeSpy) resolver._computeSpy(node, pseudoElement);
   const viewport = ctx.viewport;
   const table = resolver._tables;
-  const rec = createStyleRecord();
   const computedBag = createComputedFieldBag();
 
   const decls = [];
@@ -5859,7 +5844,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     if (effective.has(p)) inheritedEffective.set(p, effective.get(p));
   }
 
-  writeStyleF32(rec, STYLE_U32.FONT_SIZE, fontSize);
   computedBag.fontSize = fontSize;
   computedBag.fontSizeSlot = fontSize;
 
@@ -5869,7 +5853,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     const c = parseColor(colorRaw, parentColor);
     if (c) color = c;
   }
-  writeColor(rec, STYLE_U32.COLOR_R, color);
   computedBag.color = { r: color.r, g: color.g, b: color.b, a: color.a };
   computedBag.currentColor = [
     Math.fround(color.r),
@@ -5882,7 +5865,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   if (bgRaw !== undefined) {
     const c = parseColor(bgRaw, color);
     if (c) {
-      writeColor(rec, STYLE_U32.BG_COLOR_R, c);
       computedBag.backgroundColor = { r: c.r, g: c.g, b: c.b, a: c.a };
     }
   }
@@ -5891,7 +5873,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   if (borderColorRaw !== undefined) {
     const c = parseColor(borderColorRaw, color);
     if (c) {
-      writeColor(rec, STYLE_U32.BORDER_COLOR_R, c);
       computedBag.borderColor = { r: c.r, g: c.g, b: c.b, a: c.a };
     }
   }
@@ -5900,7 +5881,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   if (borderStyleRaw !== undefined) {
     const e = BORDER_STYLE_MAP[borderStyleRaw.trim().toLowerCase()];
     if (e !== undefined) {
-      writeStyleU32(rec, STYLE_U32.BORDER_STYLE, e);
       computedBag.borderStyle = e;
     }
   }
@@ -5915,7 +5895,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       if (w !== null) fontWeight = w;
     }
   }
-  writeStyleF32(rec, STYLE_U32.FONT_WEIGHT, fontWeight);
   computedBag.fontWeight = fontWeight;
 
   let lineHeight = fontSize * 1.2;
@@ -5924,7 +5903,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     const lh = resolveLineHeight(lhRaw, fontSize, parentFontSize, remBase, viewport);
     if (lh !== null) lineHeight = lh;
   }
-  writeStyleF32(rec, STYLE_U32.LINE_HEIGHT, lineHeight);
   computedBag.lineHeight = lineHeight;
 
   let letterSpacing = initialSet.has('letter-spacing') ? 0 : (parentEntry ? parentEntry.letterSpacing : 0);
@@ -5937,11 +5915,10 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       if (px !== null) letterSpacing = px;
     }
   }
-  writeStyleF32(rec, STYLE_U32.LETTER_SPACING, letterSpacing);
   computedBag.letterSpacing = letterSpacing;
 
   const enumComputed = {};
-  for (const [prop, slot, map, fallback] of INHERITED_ENUM_SLOTS) {
+  for (const [prop, map, fallback] of INHERITED_ENUM_SLOTS) {
     let value;
     const raw = effective.get(prop);
     if (raw !== undefined) {
@@ -5953,17 +5930,15 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       else value = fallback;
     }
     enumComputed[prop] = value;
-    writeStyleU32(rec, slot, value);
     computedBag[INHERITED_ENUM_BAG_FIELDS[prop]] = value;
   }
 
   for (const prop of ENUM_SLOT_PROPS) {
     const raw = effective.get(prop);
     if (raw === undefined) continue;
-    const [slot, map] = ENUM_SLOTS[prop];
+    const map = ENUM_VALUE_MAPS[prop];
     const mapped = map[raw.trim().toLowerCase()];
     if (mapped !== undefined) {
-      writeStyleU32(rec, slot, mapped);
       computedBag[ENUM_BAG_FIELDS[prop]] = mapped;
     }
   }
@@ -5972,7 +5947,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   if (ffRaw !== undefined) {
     const family = ffRaw.trim();
     const id = internFontFamily(table, family);
-    writeStyleU32(rec, STYLE_U32.FONT_FAMILY_STR_ID, id);
     computedBag.fontFamily = table.fontFamilies[id] ?? null;
   }
 
@@ -6003,15 +5977,14 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   if (textShadow.length > 0 || boxShadow.length > 0) {
     shadowGroup = { boxShadow, textShadow };
     shadowRef = internShadow(table, shadowGroup);
-    writeStyleU32(rec, STYLE_U32.AUX_SHADOW_REF, shadowRef);
   }
   computedBag.styleShadows = {
     boxShadow: boxShadow || EMPTY_SHADOWS,
     textShadow: textShadow || EMPTY_SHADOWS,
     shadowRef: shadowRef === null || shadowRef === undefined ? 0xffffffff : shadowRef,
   };
-  // M819 computed typography strings. white-space mirrors the u32 slot written
-  // above from enumComputed, except unmapped keywords (break-spaces) survive
+  // M819 computed typography strings. white-space mirrors the computed enum
+  // from enumComputed, except unmapped keywords (break-spaces) survive
   // verbatim; word-break / overflow-wrap resolve through the effective
   // inherited string, default 'normal'. The legacy `word-wrap` spelling is
   // folded onto `overflow-wrap` in normalizePropertyName, so both names
@@ -6029,7 +6002,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       const matrix = parseTransform(transformRaw, { parentFontSize, rootFontSize: remBase, viewport });
       if (matrix) {
         const handle = internTransform(table, matrix);
-        writeStyleU32(rec, STYLE_U32.TRANSFORM_REF, handle);
         computedBag.transformRecord = table.transforms[handle] ?? null;
       }
     }
@@ -6049,12 +6021,10 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
           const hasLengthStop = grad.stops.some((stop) => stop.length !== undefined);
           if (!hasLengthStop && grad.type !== 'conic') {
             const handle = internGradient(table, grad);
-            writeStyleU32(rec, STYLE_U32.GRAD_REF, handle);
             computedBag.gradient = table.gradients[handle] ?? null;
           }
         } else if (layer.type === 'url') {
           const handle = internImage(table, layer.url);
-          writeStyleU32(rec, STYLE_U32.BG_IMAGE_RES_ID, handle);
           computedBag.image = table.images[handle] ?? null;
         }
       }
@@ -6068,14 +6038,11 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   for (const prop of UNIT_SLOT_PROPS) {
     const raw = effective.get(prop);
     if (raw === undefined) continue;
-    const slot = UNIT_SLOTS[prop];
     const bagLength = UNIT_BAG_FIELDS[prop];
     if (typeof raw === 'string' && SAFE_AREA_ENV_CALL_RE.test(raw)) {
       const percentBase = PROP_HEIGHT_BASE.has(prop) ? viewport.height : viewport.width;
       const px = resolveEnvLengthPx(raw, parentFontSize, remBase, viewport, percentBase);
       if (px === null || !Number.isFinite(px)) continue;
-      writeStyleU32(rec, slot, UNIT.PX);
-      writeStyleF32(rec, slot + 1, px);
       computedBag.lengths[bagLength] = { unit: UNIT.PX, value: px };
       continue;
     }
@@ -6083,8 +6050,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     if (!len) continue;
     if (len.unit === 'none') {
       if (prop !== 'max-width' && prop !== 'max-height') continue;
-      writeStyleU32(rec, slot, UNIT.NONE);
-      writeStyleF32(rec, slot + 1, 0);
       computedBag.lengths[bagLength] = { unit: UNIT.NONE, value: 0 };
       continue;
     }
@@ -6104,8 +6069,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
             // (CSS2 §10.3.7 / §9.4.3) whenever the margin is not auto.
             calcLengths[prop] = { pct: decomp.pct, px: decomp.px, expression: len.expression };
             hasCalcLengths = true;
-            writeStyleU32(rec, slot, UNIT.PCT);
-            writeStyleF32(rec, slot + 1, decomp.pct);
             computedBag.lengths[bagLength] = { unit: UNIT.PCT, value: decomp.pct };
             continue;
           }
@@ -6113,8 +6076,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       }
       const px = resolveLength(len, { parentFontSize, rootFontSize: remBase, viewport, percentBase });
       if (px === null || !Number.isFinite(px)) continue;
-      writeStyleU32(rec, slot, UNIT.PX);
-      writeStyleF32(rec, slot + 1, px);
       computedBag.lengths[bagLength] = { unit: UNIT.PX, value: px };
       const constraintKey = MATH_CONSTRAINT_KEYS[prop];
       if (constraintKey) {
@@ -6128,8 +6089,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     }
     if (len.unit === 'auto') {
       if (prop === 'max-width' || prop === 'max-height') continue;
-      writeStyleU32(rec, slot, UNIT.AUTO);
-      writeStyleF32(rec, slot + 1, 0);
       computedBag.lengths[bagLength] = { unit: UNIT.AUTO, value: 0 };
       continue;
     }
@@ -6145,8 +6104,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       default: unitEnum = null;
     }
     if (unitEnum === null) continue;
-    writeStyleU32(rec, slot, unitEnum);
-    writeStyleF32(rec, slot + 1, v);
     computedBag.lengths[bagLength] = { unit: unitEnum, value: v };
   }
   if (constraintMath) {
@@ -6163,9 +6120,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     }
     Object.freeze(constraintMath);
   }
-  // Typed side channel: a declared, frozen record field instead of a hidden
-  // property; the resolver side entry mirrors the same object.
-  rec.mathLengthDecomps = constraintMath;
 
   for (const prop of FLOAT_PX_SLOT_PROPS) {
     const raw = effective.get(prop);
@@ -6183,30 +6137,25 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       px = resolvePxValue(raw, parentFontSize, remBase, viewport);
     }
     if (px !== null) {
-      writeStyleF32(rec, FLOAT_PX_SLOTS[prop], px);
       computedBag[FLOAT_PX_BAG_FIELDS[prop]] = px;
     }
   }
   // M898: fold the constant term of a decomposed percentage calc() inset into
-  // the corresponding margin slot (see the UNIT_SLOTS loop above). Runs after
-  // FLOAT_PX_SLOTS so the decomposition adds to the declared margin instead
-  // of being overwritten by it; auto margins were excluded above.
+  // the corresponding margin slot (see the UNIT_SLOT_PROPS loop above). Runs
+  // after the float-px loop so the decomposition adds to the declared margin
+  // instead of being overwritten by it; auto margins were excluded above.
   for (const prop of Object.keys(calcLengths)) {
-    const marginSlot = FLOAT_PX_SLOTS[`margin-${prop}`];
-    if (marginSlot === undefined) continue;
     const marginField = FLOAT_PX_BAG_FIELDS[`margin-${prop}`];
+    if (marginField === undefined) continue;
     const bagValue = Math.fround(computedBag[marginField]);
     const base = Number.isFinite(bagValue) ? bagValue : 0;
-    const folded = base + calcLengths[prop].px;
-    writeStyleF32(rec, marginSlot, folded);
-    computedBag[marginField] = folded;
+    computedBag[marginField] = base + calcLengths[prop].px;
   }
 
   const rowGapRaw = effective.get('row-gap');
   if (rowGapRaw !== undefined && rowGapRaw.trim().toLowerCase() !== 'normal') {
     const px = resolvePxValue(rowGapRaw, fontSize, remBase, viewport, viewport.height);
     if (px !== null && Number.isFinite(px) && px >= 0) {
-      writeStyleF32(rec, STYLE_U32.GAP_Y, px);
       computedBag.rowGap = px;
     }
   }
@@ -6214,7 +6163,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   if (colGapRaw !== undefined && colGapRaw.trim().toLowerCase() !== 'normal') {
     const px = resolvePxValue(colGapRaw, fontSize, remBase, viewport, viewport.width);
     if (px !== null && Number.isFinite(px) && px >= 0) {
-      writeStyleF32(rec, STYLE_U32.GAP_X, px);
       computedBag.columnGap = px;
     }
   }
@@ -6224,7 +6172,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     const v = parseNumberOrPercent(opacityRaw, { parentFontSize, rootFontSize: remBase, viewport });
     if (v !== null) {
       const opacity = Math.min(1, Math.max(0, v));
-      writeStyleF32(rec, STYLE_U32.OPACITY, opacity);
       computedBag.opacity = opacity;
     }
   }
@@ -6237,16 +6184,14 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   if (zIndexRaw !== undefined) {
     const s = zIndexRaw.trim().toLowerCase();
     if (s === 'auto') {
-      writeStyleI32(rec, STYLE_U32.Z_INDEX, 0);
       computedBag.zIndex = 'auto';
     } else if (/^[+-]?\d+$/.test(s)) {
       const z = parseInt(s, 10);
-      writeStyleI32(rec, STYLE_U32.Z_INDEX, z);
       computedBag.zIndex = z | 0;
     }
   }
 
-  for (const [prop, slot] of FLEX_FACTOR_SLOTS) {
+  for (const prop of FLEX_FACTOR_PROPS) {
     const raw = effective.get(prop);
     if (raw === undefined) continue;
     const bagField = FLEX_FACTOR_BAG_FIELDS[prop];
@@ -6255,7 +6200,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     if (lower.startsWith('calc(') || lower.startsWith('clamp(') || lower.startsWith('min(') || lower.startsWith('max(')) {
       const res = evaluateCalc(s, { parentFontSize, rootFontSize: remBase, viewport });
       if (res && res.unit === 'number' && Number.isFinite(res.value) && res.value >= 0) {
-        writeStyleF32(rec, slot, res.value);
         computedBag[bagField] = res.value;
       }
       continue;
@@ -6263,7 +6207,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     if (!NUMBER_RE.test(s)) continue;
     const n = Number(s);
     if (Number.isFinite(n) && n >= 0) {
-      writeStyleF32(rec, slot, n);
       computedBag[bagField] = n;
     }
   }
@@ -6272,7 +6215,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   if (backdropRaw !== undefined) {
     const s = backdropRaw.trim().toLowerCase();
     if (s === 'none') {
-      writeStyleF32(rec, STYLE_U32.BACKDROP_BLUR, 0);
       computedBag.backdropBlur = 0;
     } else {
       const blurMatch = /blur\(/i.exec(backdropRaw);
@@ -6290,9 +6232,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
         if (argEnd >= 0) {
           const px = resolvePxValue(backdropRaw.slice(argStart, argEnd).trim(), parentFontSize, remBase, viewport);
           if (px !== null) {
-            const blur = Math.max(0, px);
-            writeStyleF32(rec, STYLE_U32.BACKDROP_BLUR, blur);
-            computedBag.backdropBlur = blur;
+            computedBag.backdropBlur = Math.max(0, px);
           }
         }
       }
@@ -6345,7 +6285,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   const gridStyle = buildGridStyle(
     effective,
     hasLonghandDeclaration,
-    readStyleU32(rec, STYLE_U32.DISPLAY),
+    computedBag.display,
     fontSize,
     remBase,
     viewport,
@@ -6429,9 +6369,9 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     + ',"tbl":' + tableStyleJson
     + '}';
 
-  // S6-5b: complete the computed-field bag with the resolver's side handles
-  // and effective-derived strings so the direct v2 builder never reads the
-  // legacy 80-word record.
+  // S6-5b/S6-5c: complete the computed-field bag with the resolver's side
+  // handles and effective-derived strings — the v2 builder reads this bag and
+  // nothing else (no v1 record exists).
   computedBag.computedBox = computedBox;
   computedBag.gridStyle = gridStyle;
   computedBag.tableStyle = tableStyle;
@@ -6460,7 +6400,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
 
   const entry = {
     node,
-    record: rec,
     computedBag,
     contextKey: ctx.contextKey,
     pseudoKey,
@@ -6976,7 +6915,6 @@ export class StyleResolver {
     this._tables = createSideTables();
     this._styleRecordV2Context = createStyleRecordV2EmitContext();
     this._styleRecordV2Tables = this._styleRecordV2Context.tables;
-    this._styles = null;
     this._keyframes = new Map();
     this._generation = 1;
     this._lastContextKey = null;
@@ -7332,8 +7270,8 @@ export class StyleResolver {
    * Read the typed constraint math-length decomposition of a resolved node
    * (or of its resolved pseudo-element): `{ minWidth?, maxWidth?, minHeight?,
    * maxHeight? }` where each entry is the affine `{ pct, px }` / branch
-   * decomposition produced by the resolver (the declared frozen side channel —
-   * also mirrored on `record.mathLengthDecomps` for air-layout). Returns null when the node has
+   * decomposition produced by the resolver (the declared frozen side channel
+   * consumed by air-layout). Returns null when the node has
    * no math min/max constraint, is unresolved, or is not an element. Mirrors
    * `getCalcLengths`'s argument handling (pseudo-element string or options).
    *
@@ -7361,9 +7299,9 @@ export class StyleResolver {
    * booleans flagging the sides whose computed margin is `auto`. Derived from
    * the winning `margin` / `margin-*` cascade (shorthand/longhand, inline,
    * var(), !important, inherit copying the parent computed value, initial/unset
-   * resetting to non-auto, invalid declarations ignored). The 80-word
-   * StyleRecord layout is unchanged and its MT/ML/MR/MB float slots stay 0 for
-   * `auto` margins. Returns null when the node is unresolved, not an element,
+   * resetting to non-auto, invalid declarations ignored). The v2 margin words
+   * carry unit tag 7 (`auto`) and the f32 payloads stay 0 for `auto` margins.
+   * Returns null when the node is unresolved, not an element,
    * or the pseudo-element name is malformed / not resolved; a resolved node
    * without auto margins yields the shared all-false object.
    *
@@ -7687,15 +7625,14 @@ export class StyleResolver {
   /**
    * Read the runtime-emitted StyleRecord v2 (128 u32 words) of a resolved
    * node (or of its resolved pseudo-element when `pseudoElement` is given).
-   * The record is built once, alongside the entry's v1 StyleRecord, by the
-   * production v2 emitter and cached on the entry — reading it here never
-   * recomputes the cascade or re-emits. Ref words 108..119 address rows in
-   * `getStyleRecordV2SideTables()` (this resolver's typed side tables).
+   * The record is built once by the production v2 emitter and cached on the
+   * entry — reading it here never recomputes the cascade or re-emits. Ref
+   * words 108..119 address rows in `getStyleRecordV2SideTables()` (this
+   * resolver's typed side tables).
    * Returns null when the node is unresolved / not an element / the
    * pseudo-element is malformed or not resolved, or when the v2 emitter
    * cannot represent this node's computed style (see
-   * `getStyleRecordV2Error`); the legacy 80-word record and side getters
-   * stay available in that case.
+   * `getStyleRecordV2Error`); the side getters stay available in that case.
    *
    * @param {object} node
    * @param {string} [pseudoElement]
@@ -7704,6 +7641,36 @@ export class StyleResolver {
   getStyleRecordV2(node, pseudoElement) {
     const entry = this._lookupSideEntry(node, pseudoElement);
     return entry ? (entry.styleRecordV2 || null) : null;
+  }
+
+  /**
+   * M340 v2-native `styleOf(node)` facade: the resolver's answer to the
+   * runtime/layout style lookup is the 128-word StyleRecord v2 row, never a
+   * v1 80-word record (S6-5c removed v1 allocation). Elements return their own
+   * resolved row; text nodes inherit the nearest ancestor element's row. A
+   * node whose computed style is unrepresentable (or that is unresolved)
+   * yields null so consumers take their fail-soft v2 defaults.
+   *
+   * @param {object} node
+   * @returns {Uint32Array|null}
+   */
+  styleOf(node) {
+    if (!node || typeof node !== 'object') return null;
+    if (isElementNode(node)) {
+      const entry = this._cache.get(node);
+      return entry ? (entry.styleRecordV2 || null) : null;
+    }
+    let parent = node.parentNode && typeof node.parentNode === 'object' ? node.parentNode : null;
+    let guard = 0;
+    while (parent && guard < 100000) {
+      if (isElementNode(parent)) {
+        const entry = this._cache.get(parent);
+        return entry ? (entry.styleRecordV2 || null) : null;
+      }
+      parent = parent.parentNode && typeof parent.parentNode === 'object' ? parent.parentNode : null;
+      guard += 1;
+    }
+    return null;
   }
 
   /**
@@ -7835,7 +7802,6 @@ export class StyleResolver {
       pseudoStates: prepared.pseudoStates,
       contextKey: prepared.contextKey,
       vpMediaKey: prepared.vpMediaKey,
-      styles: this._styles || (this._styles = new Map()),
       counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
       visited: null,
       mediaCache: this._mediaCache,
@@ -7857,7 +7823,6 @@ export class StyleResolver {
     ctx.pseudoStates = prepared.pseudoStates;
     ctx.contextKey = prepared.contextKey;
     ctx.vpMediaKey = prepared.vpMediaKey;
-    ctx.styles = this._styles || (this._styles = new Map());
     ctx.counters.recomputed = 0;
     ctx.counters.cacheHits = 0;
     ctx.counters.recomputedNodes.length = 0;
@@ -8045,9 +8010,7 @@ export class StyleResolver {
         if (nodeMatchesInputs(node, cached.inputSnap)) {
           ctx.counters.cacheHits += 1;
           this.stats.cacheHitCount += 1;
-          ctx.styles.set(node, cached.record);
           if (ctx.stylesV2) ctx.stylesV2.set(node, cached.styleRecordV2);
-          if (node.styleRecord !== cached.record) node.styleRecord = cached.record;
           if (node.styleRecordV2 !== cached.styleRecordV2) node.styleRecordV2 = cached.styleRecordV2;
           if (ctx.visited) ctx.visited.add(node);
           return cached;
@@ -8059,9 +8022,7 @@ export class StyleResolver {
     const snap = captureNodeInputs(node, this._needSiblingSnap, this._needDescSnap, this._needEmptySnap);
     const entry = this._computeEntryMemoized(node, parentEntry, ctx, pseudoKey, null, snap, depPseudoKey);
     this._cache.set(node, entry);
-    ctx.styles.set(node, entry.record);
     if (ctx.stylesV2) ctx.stylesV2.set(node, entry.styleRecordV2);
-    if (node.styleRecord !== entry.record) node.styleRecord = entry.record;
     if (node.styleRecordV2 !== entry.styleRecordV2) node.styleRecordV2 = entry.styleRecordV2;
     if (ctx.visited) ctx.visited.add(node);
     ctx.counters.recomputed += 1;
@@ -8085,34 +8046,33 @@ export class StyleResolver {
   }
 
   /**
-   * Resolve the whole tree into StyleRecords. Entries that are still valid
-   * against the previous resolve (same viewport / pseudo source / parent
-   * inherited state and not invalidated) are reused and counted as cache hits.
+   * Resolve the whole tree into StyleRecord v2 rows. Entries that are still
+   * valid against the previous resolve (same viewport / pseudo source /
+   * parent inherited state and not invalidated) are reused and counted as
+   * cache hits.
    *
    * @param {object} root
    * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*} } [options]
    * `env` / `media` duck-types carry pointer/hover/any/aspect state
    * for media evaluation (viewport fields win; M848).
-   * @returns {{styles: Map<object, object>, stylesV2: Map<object, Uint32Array|null>, sideTables: object, sideTablesV2: object, recomputedCount: number, cacheHitCount: number, recomputedNodes: object[]}}
-   * `stylesV2` mirrors `styles` node-for-node (null where the v2 emitter
-   * cannot represent the node — see `getStyleRecordV2Error`);
-   * `sideTablesV2` is the resolver's typed side-table container addressed
-   * by those records' ref words 108..119.
+   * @returns {{styles: null, stylesV2: Map<object, Uint32Array|null>, sideTables: object, sideTablesV2: object, recomputedCount: number, cacheHitCount: number, recomputedNodes: object[]}}
+   * `styles` is always null (S6-5c: no v1 80-word records exist);
+   * `stylesV2` maps every resolved node to its 128-word StyleRecord v2 row
+   * (null where the v2 emitter cannot represent the node — see
+   * `getStyleRecordV2Error`); `sideTablesV2` is the resolver's typed
+   * side-table container addressed by those records' ref words 108..119.
    */
   resolveTree(root, options = {}) {
     this._enterPass();
     try {
       this._resetResolveNodeMemo();
       const prepared = this._prepareContext(options);
-      const styles = new Map();
-      this._styles = styles;
       const stylesV2 = new Map();
       const ctx = {
         viewport: prepared.viewport,
         pseudoStates: prepared.pseudoStates,
         contextKey: prepared.contextKey,
         vpMediaKey: prepared.vpMediaKey,
-        styles,
         stylesV2,
         counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
         visited: new Set(),
@@ -8129,7 +8089,7 @@ export class StyleResolver {
         if (!ctx.visited.has(node)) this._pseudoCache.delete(node);
       }
       return {
-        styles,
+        styles: null,
         stylesV2,
         sideTables: sideTablesView(this._tables),
         sideTablesV2: this._styleRecordV2Tables,
@@ -8210,9 +8170,7 @@ export class StyleResolver {
         const count = entries.length;
         for (let i = 0; i < count; i++) {
           const e = entries[i];
-          if (ctx.styles) ctx.styles.set(memo.chainNodes[i], e.record);
           if (ctx.stylesV2) ctx.stylesV2.set(memo.chainNodes[i], e.styleRecordV2);
-          if (memo.chainNodes[i].styleRecord !== e.record) memo.chainNodes[i].styleRecord = e.record;
           if (memo.chainNodes[i].styleRecordV2 !== e.styleRecordV2) memo.chainNodes[i].styleRecordV2 = e.styleRecordV2;
         }
         ctx.counters.cacheHits += count;
@@ -8265,7 +8223,10 @@ export class StyleResolver {
    *
    * @param {object} node
    * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*} } [options]
-   * @returns {object|null} the node's StyleRecord (`{buffer,f32,u32,i32}`)
+   * @returns {Uint32Array|null} the node's 128-word StyleRecord v2 row (M340
+   * kernel-mode contract: no v1 80-word record exists; null when the node is
+   * not an element, is unresolved, or its computed style is unrepresentable —
+   * see `getStyleRecordV2Error`)
    */
   resolveNode(node, options = {}) {
     if (!node || typeof node !== 'object') return null;
@@ -8274,7 +8235,7 @@ export class StyleResolver {
     try {
       this.stats.resolveNodeCalls += 1;
       const entry = this._resolveNodeEntryMemo(node, acq.ctx);
-      return entry ? entry.record : null;
+      return entry ? (entry.styleRecordV2 || null) : null;
     } finally {
       this._releaseQueryContext(acq.ctx, acq.pooled);
       this._leavePass();
@@ -8301,11 +8262,12 @@ export class StyleResolver {
    * @param {object} node originating element
    * @param {string} pseudoElement e.g. '::before', ':after', '::placeholder'
    * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*} } [options]
-   * @returns {object|null} StyleRecord (`{buffer,f32,u32,i32}`)
+   * @returns {Uint32Array|null} the pseudo-element's 128-word StyleRecord v2
+   * row (null when unresolved or unrepresentable)
    */
   resolvePseudo(node, pseudoElement, options = {}) {
     const entry = this._resolvePseudoEntry(node, pseudoElement, options);
-    return entry ? entry.record : null;
+    return entry ? (entry.styleRecordV2 || null) : null;
   }
 
   _resolvePseudoEntry(node, pseudoElement, options = {}) {
@@ -8446,9 +8408,7 @@ export class StyleResolver {
       if (depPseudoKey !== null && cached.depPseudoKey === depPseudoKey && nodeMatchesInputs(node, cached.inputSnap)) {
         ctx.counters.cacheHits += 1;
         this.stats.cacheHitCount += 1;
-        ctx.styles.set(node, cached.record);
         if (ctx.stylesV2) ctx.stylesV2.set(node, cached.styleRecordV2);
-        if (node.styleRecord !== cached.record) node.styleRecord = cached.record;
         if (node.styleRecordV2 !== cached.styleRecordV2) node.styleRecordV2 = cached.styleRecordV2;
         if (ctx.passThrough && ctx.passThrough.has(node)) {
           const passKids = Array.isArray(node.childNodes) ? node.childNodes : [];
@@ -8464,9 +8424,7 @@ export class StyleResolver {
     const snap = captureNodeInputs(node, this._needSiblingSnap, this._needDescSnap, this._needEmptySnap);
     const entry = this._computeEntryMemoized(node, parentEntry, ctx, pseudoKey, null, snap, depPseudoKey);
     this._cache.set(node, entry);
-    ctx.styles.set(node, entry.record);
     if (ctx.stylesV2) ctx.stylesV2.set(node, entry.styleRecordV2);
-    if (node.styleRecord !== entry.record) node.styleRecord = entry.record;
     if (node.styleRecordV2 !== entry.styleRecordV2) node.styleRecordV2 = entry.styleRecordV2;
     ctx.counters.recomputed += 1;
     this.stats.recomputedCount += 1;
@@ -8710,8 +8668,9 @@ export class StyleResolver {
    *
    * @param {Array<object>|object} dirtyNodes
    * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*} } [options]
-   * @returns {{styles: Map<object, object>, stylesV2: Map<object, Uint32Array|null>, sideTables: object, sideTablesV2: object, recomputedCount: number, cacheHitCount: number, recomputedNodes: object[]}}
-   * `stylesV2` / `sideTablesV2` mirror `resolveTree` (see there).
+   * @returns {{styles: null, stylesV2: Map<object, Uint32Array|null>, sideTables: object, sideTablesV2: object, recomputedCount: number, cacheHitCount: number, recomputedNodes: object[]}}
+   * `styles` is always null; `stylesV2` / `sideTablesV2` mirror `resolveTree`
+   * (see there).
    */
   resolveDirty(dirtyNodes, options = {}) {
     this._enterPass();
@@ -8724,14 +8683,12 @@ export class StyleResolver {
 
   _resolveDirtyInner(dirtyNodes, options) {
     const prepared = this._prepareContext(options);
-    const styles = this._styles || (this._styles = new Map());
     const stylesV2 = new Map();
     const ctx = {
       viewport: prepared.viewport,
       pseudoStates: prepared.pseudoStates,
       contextKey: prepared.contextKey,
       vpMediaKey: prepared.vpMediaKey,
-      styles,
       stylesV2,
       counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
       mediaCache: this._mediaCache,
@@ -8852,7 +8809,7 @@ export class StyleResolver {
       this._traverseDirty(s, parentEntry, ctx);
     }
     return {
-      styles,
+      styles: null,
       stylesV2,
       sideTables: sideTablesView(this._tables),
       sideTablesV2: this._styleRecordV2Tables,
