@@ -10,10 +10,8 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { parseColor, parseLength, parseShadowList, resolveLength } from '../../src/air-style/values.mjs';
 import * as animRecords from '../../src/air-runtime/render-plan-anim-records.mjs';
 import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan-anim-records.mjs';
-import { canonicalShadowLayerToRuntimeLayer } from '../../src/air-runtime/render-plan-style.mjs';
 
 const WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
@@ -144,13 +142,6 @@ function assertTypedError(fn, code) {
   return caught;
 }
 
-const LENGTH_CTX = {
-  parentFontSize: 20,
-  rootFontSize: 10,
-  viewport: { width: 800, height: 600 },
-  percentBase: 800,
-};
-
 test('M557 spy: sampleAnimatedStyle invokes air_style_value_parse_shadow_list / parse_color / parse_length', () => {
   kernelCalls.shadow = 0;
   kernelCalls.color = 0;
@@ -183,54 +174,142 @@ test('M557 spy: sampleAnimatedStyle invokes air_style_value_parse_shadow_list / 
   assert.equal(kernelCalls.shadow + kernelCalls.color + kernelCalls.length, 0, 'opacity-only sampling stays lazy');
 });
 
-test('M557 shadow parity: box-shadow and text-shadow canonical layers match values.mjs oracle', () => {
+test('M557 shadow parity: box-shadow and text-shadow canonical layers match the CSS spec', () => {
   const cases = [
-    { prop: 'box-shadow', raw: '2px 4px 6px #ff0000', cc: { r: 0.2, g: 0.4, b: 0.6, a: 1 } },
-    { prop: 'box-shadow', raw: '0 0 8px rgba(10, 20, 30, 0.5)', cc: { r: 0.2, g: 0.4, b: 0.6, a: 1 } },
-    { prop: 'box-shadow', raw: 'inset 1px 2px 3px 4px rgba(255, 0, 0, 0.25)', cc: { r: 0.2, g: 0.4, b: 0.6, a: 1 } },
-    { prop: 'box-shadow', raw: '1px 2px 3px red, -2px -4px 5px rgba(0, 0, 255, 0.5), inset 0 1px currentColor', cc: { r: 0.1, g: 0.2, b: 0.3, a: 0.8 } },
-    { prop: 'box-shadow', raw: '0 1px 2px currentColor', cc: { r: 0.3, g: 0.6, b: 0.9, a: 0.75 } },
-    { prop: 'box-shadow', raw: '0 0 4px currentColor', cc: null },
-    { prop: 'box-shadow', raw: '0 0 4px transparent', cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 } },
-    { prop: 'box-shadow', raw: '0 0 2px color-mix(in srgb, red 50%, blue 50%)', cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 } },
-    { prop: 'box-shadow', raw: 'none', cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 } },
-    { prop: 'box-shadow', raw: '0.5em 1rem 2px red', cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 } },
-    { prop: 'box-shadow', raw: 'not-a-shadow', cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 } },
-    { prop: 'box-shadow', raw: '10% 2px red', cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 } },
-    { prop: 'box-shadow', raw: 'calc(10% + 2px) 2px red', cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 } },
-    { prop: 'box-shadow', raw: '1px 2px rgb(100%, 0%, 50%)', cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 } },
-    { prop: 'text-shadow', raw: '1px 2px 3px rgba(10, 20, 30, 0.5)', cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 } },
-    { prop: 'text-shadow', raw: '0 0 4px currentColor, 2px 0 0 #00ff00', cc: { r: 0.4, g: 0.2, b: 0.1, a: 1 } },
-    { prop: 'text-shadow', raw: 'inset 1px 2px red', cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 } },
-    { prop: 'text-shadow', raw: '1px 2px 3px 4px red', cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 } },
+    {
+      prop: 'box-shadow',
+      raw: '2px 4px 6px #ff0000',
+      cc: { r: 0.2, g: 0.4, b: 0.6, a: 1 },
+      expected: [{ x: 2, y: 4, blur: 6, spread: 0, color: [1, 0, 0, 1], inset: false }],
+    },
+    {
+      prop: 'box-shadow',
+      raw: '0 0 8px rgba(10, 20, 30, 0.5)',
+      cc: { r: 0.2, g: 0.4, b: 0.6, a: 1 },
+      expected: [{ x: 0, y: 0, blur: 8, spread: 0, color: [10 / 255, 20 / 255, 30 / 255, 0.5], inset: false }],
+    },
+    {
+      prop: 'box-shadow',
+      raw: 'inset 1px 2px 3px 4px rgba(255, 0, 0, 0.25)',
+      cc: { r: 0.2, g: 0.4, b: 0.6, a: 1 },
+      expected: [{ x: 1, y: 2, blur: 3, spread: 4, color: [1, 0, 0, 0.25], inset: true }],
+    },
+    {
+      prop: 'box-shadow',
+      raw: '1px 2px 3px red, -2px -4px 5px rgba(0, 0, 255, 0.5), inset 0 1px currentColor',
+      cc: { r: 0.1, g: 0.2, b: 0.3, a: 0.8 },
+      expected: [
+        { x: 1, y: 2, blur: 3, spread: 0, color: [1, 0, 0, 1], inset: false },
+        { x: -2, y: -4, blur: 5, spread: 0, color: [0, 0, 1, 0.5], inset: false },
+        { x: 0, y: 1, blur: 0, spread: 0, color: [0.1, 0.2, 0.3, 0.8], inset: true },
+      ],
+    },
+    {
+      prop: 'box-shadow',
+      raw: '0 1px 2px currentColor',
+      cc: { r: 0.3, g: 0.6, b: 0.9, a: 0.75 },
+      expected: [{ x: 0, y: 1, blur: 2, spread: 0, color: [0.3, 0.6, 0.9, 0.75], inset: false }],
+    },
+    {
+      // No static color context: currentColor resolves to the initial `color` black.
+      prop: 'box-shadow',
+      raw: '0 0 4px currentColor',
+      cc: null,
+      expected: [{ x: 0, y: 0, blur: 4, spread: 0, color: [0, 0, 0, 1], inset: false }],
+    },
+    {
+      prop: 'box-shadow',
+      raw: '0 0 4px transparent',
+      cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 },
+      expected: [{ x: 0, y: 0, blur: 4, spread: 0, color: [0, 0, 0, 0], inset: false }],
+    },
+    {
+      prop: 'box-shadow',
+      raw: '0 0 2px color-mix(in srgb, red 50%, blue 50%)',
+      cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 },
+      expected: [{ x: 0, y: 0, blur: 2, spread: 0, color: [0.5, 0, 0.5, 1], inset: false }],
+    },
+    {
+      prop: 'box-shadow',
+      raw: 'none',
+      cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 },
+      expected: [],
+    },
+    {
+      // lengthCtx: parentFontSize 20, rootFontSize 10 -> 0.5em = 10px, 1rem = 10px.
+      prop: 'box-shadow',
+      raw: '0.5em 1rem 2px red',
+      cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 },
+      expected: [{ x: 10, y: 10, blur: 2, spread: 0, color: [1, 0, 0, 1], inset: false }],
+    },
+    {
+      prop: 'box-shadow',
+      raw: 'not-a-shadow',
+      cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 },
+      expected: null,
+    },
+    {
+      // M684: CSS forbids percentage lengths in box-shadow.
+      prop: 'box-shadow',
+      raw: '10% 2px red',
+      cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 },
+      expected: null,
+    },
+    {
+      prop: 'box-shadow',
+      raw: 'calc(10% + 2px) 2px red',
+      cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 },
+      expected: null,
+    },
+    {
+      // Percentages inside a color function are legal.
+      prop: 'box-shadow',
+      raw: '1px 2px rgb(100%, 0%, 50%)',
+      cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 },
+      expected: [{ x: 1, y: 2, blur: 0, spread: 0, color: [1, 0, 0.5, 1], inset: false }],
+    },
+    {
+      prop: 'text-shadow',
+      raw: '1px 2px 3px rgba(10, 20, 30, 0.5)',
+      cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 },
+      expected: [{ x: 1, y: 2, blur: 3, color: [10 / 255, 20 / 255, 30 / 255, 0.5] }],
+    },
+    {
+      prop: 'text-shadow',
+      raw: '0 0 4px currentColor, 2px 0 0 #00ff00',
+      cc: { r: 0.4, g: 0.2, b: 0.1, a: 1 },
+      expected: [
+        { x: 0, y: 0, blur: 4, color: [0.4, 0.2, 0.1, 1] },
+        { x: 2, y: 0, blur: 0, color: [0, 1, 0, 1] },
+      ],
+    },
+    {
+      // CSS text-shadow has no inset keyword.
+      prop: 'text-shadow',
+      raw: 'inset 1px 2px red',
+      cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 },
+      expected: null,
+    },
+    {
+      // CSS text-shadow has no spread length.
+      prop: 'text-shadow',
+      raw: '1px 2px 3px 4px red',
+      cc: { r: 0.1, g: 0.2, b: 0.3, a: 1 },
+      expected: null,
+    },
   ];
 
-  for (const { prop, raw, cc } of cases) {
+  for (const { prop, raw, cc, expected } of cases) {
     const style = cc ? { color: [cc.r, cc.g, cc.b, cc.a] } : { color: null };
     const out = withProvider(realAdapter, () => sampleProperty(prop, raw, raw, style, 0));
     const key = prop === 'box-shadow' ? 'shadowRef' : 'textShadowRef';
     const actual = out && out[key] !== undefined ? out[key] : null;
 
-    const canonicalOpts = cc
-      ? { currentColor: cc, lengthCtx: LENGTH_CTX }
-      : { currentColor: { r: 0, g: 0, b: 0, a: 1 }, lengthCtx: LENGTH_CTX };
-    let oracle = parseShadowList(raw, canonicalOpts);
-    if (oracle !== null && (prop === 'box-shadow')) {
-      // M684 percentage-length rejection applies on top of the canonical parse.
-      if (raw === '10% 2px red' || raw === 'calc(10% + 2px) 2px red') oracle = null;
-    }
-    if (oracle !== null && prop === 'text-shadow') {
-      if (oracle.some((layer) => layer.inset === true || layer.spread !== 0)) oracle = null;
-    }
-
-    if (oracle === null) {
+    if (expected === null) {
       assert.equal(actual, null, `${prop} ${JSON.stringify(raw)} should be rejected (absent/null)`);
       continue;
     }
-    const expectedRuntime = oracle.map((layer) => canonicalShadowLayerToRuntimeLayer(layer)).map((layer) => (
-      prop === 'text-shadow' ? { x: layer.x, y: layer.y, blur: layer.blur, color: layer.color } : layer
-    ));
-    assertDeepClose(actual, expectedRuntime, `${prop} ${JSON.stringify(raw)}`, 1e-5);
+    assertDeepClose(actual, expected, `${prop} ${JSON.stringify(raw)}`, 1e-5);
   }
 
   assert.deepEqual(
@@ -239,34 +318,88 @@ test('M557 shadow parity: box-shadow and text-shadow canonical layers match valu
   );
 });
 
-test('M557 color parity: >=50 string colors route through adapter.parseColor and match values.mjs', () => {
-  const named = [
-    'red', 'blue', 'green', 'lime', 'yellow', 'cyan', 'aqua', 'magenta', 'fuchsia', 'black',
-    'white', 'gray', 'silver', 'maroon', 'olive', 'purple', 'teal', 'navy', 'orange', 'rebeccapurple',
+test('M557 color parity: >=50 string colors route through adapter.parseColor and match the CSS spec', () => {
+  // Each expected RGBA is the CSS Color 4 value (channels normalized 0..1;
+  // f32 kernel output compared within 1e-5). `currentColor` resolves against
+  // the static style color [0.2, 0.4, 0.6, 0.8] passed to sampleProperty.
+  // lab()/lch() pin the kernel's legacy D65-matrix Lab pipeline (see
+  // srgb_from_lab in crates/audit-style-kernel/src/values.rs; documented
+  // deviation from the CSS Color 4 D50 Bradford adaptation).
+  const cases = [
+    ['red', [1, 0, 0, 1]],
+    ['blue', [0, 0, 1, 1]],
+    ['green', [0, 128 / 255, 0, 1]],
+    ['lime', [0, 1, 0, 1]],
+    ['yellow', [1, 1, 0, 1]],
+    ['cyan', [0, 1, 1, 1]],
+    ['aqua', [0, 1, 1, 1]],
+    ['magenta', [1, 0, 1, 1]],
+    ['fuchsia', [1, 0, 1, 1]],
+    ['black', [0, 0, 0, 1]],
+    ['white', [1, 1, 1, 1]],
+    ['gray', [128 / 255, 128 / 255, 128 / 255, 1]],
+    ['silver', [192 / 255, 192 / 255, 192 / 255, 1]],
+    ['maroon', [128 / 255, 0, 0, 1]],
+    ['olive', [128 / 255, 128 / 255, 0, 1]],
+    ['purple', [128 / 255, 0, 128 / 255, 1]],
+    ['teal', [0, 128 / 255, 128 / 255, 1]],
+    ['navy', [0, 0, 128 / 255, 1]],
+    ['orange', [1, 165 / 255, 0, 1]],
+    ['rebeccapurple', [102 / 255, 51 / 255, 153 / 255, 1]],
+    ['currentColor', [0.2, 0.4, 0.6, 0.8]],
+    ['transparent', [0, 0, 0, 0]],
+    ['#f00', [1, 0, 0, 1]],
+    ['#0f08', [0, 1, 0, 136 / 255]],
+    ['#00ff00', [0, 1, 0, 1]],
+    ['#11223344', [0x11 / 255, 0x22 / 255, 0x33 / 255, 0x44 / 255]],
+    ['#aabbcc', [170 / 255, 187 / 255, 204 / 255, 1]],
+    ['#aabbccdd', [170 / 255, 187 / 255, 204 / 255, 221 / 255]],
+    ['rgb(255, 0, 0)', [1, 0, 0, 1]],
+    ['rgba(10, 20, 30, 0.5)', [10 / 255, 20 / 255, 30 / 255, 0.5]],
+    ['rgb(100%, 0%, 50%)', [1, 0, 0.5, 1]],
+    ['rgb(255 0 0 / 25%)', [1, 0, 0, 0.25]],
+    ['hsl(120, 50%, 50%)', [0.25, 0.75, 0.25, 1]],
+    ['hsla(240, 100%, 50%, 0.5)', [0, 0, 1, 0.5]],
+    ['hsl(0 100% 50% / 25%)', [1, 0, 0, 0.25]],
+    ['hwb(120 20% 30%)', [0.2, 0.7, 0.2, 1]],
+    ['lab(50% 20 30)', [0.64412582, 0.41115028, 0.26946926, 1]],
+    ['lch(50% 40 30)', [0.70952432, 0.36664400, 0.34046801, 1]],
+    ['oklab(0.5 0.1 0.05)', [0.59907516, 0.27628617, 0.25002611, 1]],
+    ['oklch(0.6 0.1 120)', [0.47273464, 0.53685379, 0.25155514, 1]],
+    ['color(srgb 1 0 0 / 0.5)', [1, 0, 0, 0.5]],
+    ['color-mix(in srgb, red 50%, blue 50%)', [0.5, 0, 0.5, 1]],
+    // Premultiplied mix: alpha = .25*.8 + .75*1 = .95;
+    // r = (.25*.2*.8 + .75*0)/.95, g = (.25*.4*.8 + .75*1)/.95, b = (.25*.6*.8 + 0)/.95.
+    ['color-mix(in srgb, currentColor 25%, #00ff00 75%)', [0.04 / 0.95, 0.83 / 0.95, 0.12 / 0.95, 0.95]],
+    [' RED ', [1, 0, 0, 1]],
+    ['Red', [1, 0, 0, 1]],
+    ['blueviolet', [138 / 255, 43 / 255, 226 / 255, 1]],
+    ['cadetblue', [95 / 255, 158 / 255, 160 / 255, 1]],
+    ['chocolate', [210 / 255, 105 / 255, 30 / 255, 1]],
+    ['coral', [1, 127 / 255, 80 / 255, 1]],
+    ['crimson', [220 / 255, 20 / 255, 60 / 255, 1]],
+    ['darkcyan', [0, 139 / 255, 139 / 255, 1]],
+    ['darkgoldenrod', [184 / 255, 134 / 255, 11 / 255, 1]],
+    ['darkgray', [169 / 255, 169 / 255, 169 / 255, 1]],
+    ['darkgreen', [0, 100 / 255, 0, 1]],
+    ['darkkhaki', [189 / 255, 183 / 255, 107 / 255, 1]],
+    ['not-a-color', null],
+    ['#zzz', null],
+    ['rgb(1, 2', null],
+    ['', null],
+    ['   ', null],
+    ['rgb()', null],
   ];
-  const functional = [
-    'currentColor', 'transparent', '#f00', '#0f08', '#00ff00', '#11223344', '#aabbcc', '#aabbccdd',
-    'rgb(255, 0, 0)', 'rgba(10, 20, 30, 0.5)', 'rgb(100%, 0%, 50%)', 'rgb(255 0 0 / 25%)',
-    'hsl(120, 50%, 50%)', 'hsla(240, 100%, 50%, 0.5)', 'hsl(0 100% 50% / 25%)',
-    'hwb(120 20% 30%)', 'lab(50% 20 30)', 'lch(50% 40 30)', 'oklab(0.5 0.1 0.05)', 'oklch(0.6 0.1 120)',
-    'color(srgb 1 0 0 / 0.5)', 'color-mix(in srgb, red 50%, blue 50%)',
-    'color-mix(in srgb, currentColor 25%, #00ff00 75%)', ' RED ', 'Red', 'blueviolet', 'cadetblue',
-    'chocolate', 'coral', 'crimson', 'darkcyan', 'darkgoldenrod', 'darkgray', 'darkgreen', 'darkkhaki',
-    'not-a-color', '#zzz', 'rgb(1, 2', '', '   ', 'rgb()',
-  ];
-  const colorCases = [...named, ...functional];
-  assert.ok(colorCases.length >= 50, `expected >= 50 colors, got ${colorCases.length}`);
+  assert.ok(cases.length >= 50, `expected >= 50 colors, got ${cases.length}`);
 
-  const currentColor = { r: 0.2, g: 0.4, b: 0.6, a: 0.8 };
-  for (const raw of colorCases) {
+  for (const [raw, expected] of cases) {
     kernelCalls.color = 0;
     const out = withProvider(countingAdapter, () => sampleProperty('color', raw, raw, { color: [0.2, 0.4, 0.6, 0.8] }));
-    const expected = parseColor(raw, currentColor);
     if (expected === null) {
       assert.equal(out === null || out.color === undefined, true, `invalid color ${JSON.stringify(raw)} must omit color`);
     } else {
       assert.ok(out && Array.isArray(out.color), `valid color ${JSON.stringify(raw)} must produce color`);
-      assertDeepClose(out.color, [expected.r, expected.g, expected.b, expected.a], `color ${JSON.stringify(raw)}`);
+      assertDeepClose(out.color, expected, `color ${JSON.stringify(raw)}`);
     }
     if (raw.trim() !== '') {
       assert.ok(kernelCalls.color > 0, `color ${JSON.stringify(raw)} must reach parse_color kernel (calls=${kernelCalls.color})`);
@@ -274,25 +407,83 @@ test('M557 color parity: >=50 string colors route through adapter.parseColor and
   }
 });
 
-test('M557 length parity: >=50 string lengths route through adapter.parseLength and match values.mjs', () => {
-  const lengthCases = [
-    '12px', '1.5em', '2rem', '50%', '2vw', '3vh', 'calc(100% - 10px)', '0px', '-0px', '0',
-    '0.5px', '1px', '2.5px', '10em', '0.75rem', '100%', '25%', '100vw', '50vh', '1ch', '3.25ch',
-    '-5px', '10', '1E2PX', ' 12px ', 'auto', 'none',
-    'calc(2em + 4px)', 'calc(50% - 2vw)', 'calc(1rem * 2)', 'calc(10px + 20px)', 'calc(2 * 3em)',
-    'min(10px, 2em)', 'max(5px, 1%)', 'clamp(1px, 2vw, 20px)', 'min(1px, 2px, 3px)', 'clamp(10px, 5vw, 100px)',
-    'max(10px)', 'min(10px)', 'calc(100%/3)', 'calc((10px + 2px) * 2)', '1.0e2px', '1e3px', '.5em',
-    '+5px', '5e-1em', '0.0001px', '1000000px', '0.0px', '0em', '0%', '0vw', '0vh', '0ch', '-0', '+0px',
-    'garbage', '12', '12 px', '10PX', '10deg', '10pt', 'var(--x)', 'calc(100% - 10px',
+test('M557 length parity: >=50 string lengths route through adapter.parseLength and match the CSS spec', () => {
+  // Expected px values under the sampleProperty length context:
+  // parentFontSize 20 (em), rootFontSize 10 (rem), viewport 800x600
+  // (vw/vh, % base = viewport width 800), ch fallback 0.5em = 10px; the
+  // sampler clamps negative results to 0 and rejects unsupported units
+  // (pt/deg/var/non-zero unitless/whitespace-separated) to null.
+  const cases = [
+    ['12px', 12],
+    ['1.5em', 30],
+    ['2rem', 20],
+    ['50%', 400],
+    ['2vw', 16],
+    ['3vh', 18],
+    ['calc(100% - 10px)', 790],
+    ['0px', 0],
+    ['-0px', 0],
+    ['0', 0],
+    ['0.5px', 0.5],
+    ['1px', 1],
+    ['2.5px', 2.5],
+    ['10em', 200],
+    ['0.75rem', 7.5],
+    ['100%', 800],
+    ['25%', 200],
+    ['100vw', 800],
+    ['50vh', 300],
+    ['1ch', 10],
+    ['3.25ch', 32.5],
+    ['-5px', 0],
+    ['10', null],
+    ['1E2PX', 100],
+    [' 12px ', 12],
+    ['auto', null],
+    ['none', null],
+    ['calc(2em + 4px)', 44],
+    ['calc(50% - 2vw)', 384],
+    ['calc(1rem * 2)', 20],
+    ['calc(10px + 20px)', 30],
+    ['calc(2 * 3em)', 120],
+    ['min(10px, 2em)', 10],
+    ['max(5px, 1%)', 8],
+    ['clamp(1px, 2vw, 20px)', 16],
+    ['min(1px, 2px, 3px)', 1],
+    ['clamp(10px, 5vw, 100px)', 40],
+    ['max(10px)', 10],
+    ['min(10px)', 10],
+    ['calc(100%/3)', 800 / 3],
+    ['calc((10px + 2px) * 2)', 24],
+    ['1.0e2px', 100],
+    ['1e3px', 1000],
+    ['.5em', 10],
+    ['+5px', 5],
+    ['5e-1em', 10],
+    ['0.0001px', 0.0001],
+    ['1000000px', 1000000],
+    ['0.0px', 0],
+    ['0em', 0],
+    ['0%', 0],
+    ['0vw', 0],
+    ['0vh', 0],
+    ['0ch', 0],
+    ['-0', 0],
+    ['+0px', 0],
+    ['garbage', null],
+    ['12', null],
+    ['12 px', null],
+    ['10PX', 10],
+    ['10deg', null],
+    ['10pt', null],
+    ['var(--x)', null],
+    ['calc(100% - 10px', null],
   ];
-  assert.ok(lengthCases.length >= 50, `expected >= 50 lengths, got ${lengthCases.length}`);
+  assert.ok(cases.length >= 50, `expected >= 50 lengths, got ${cases.length}`);
 
-  for (const raw of lengthCases) {
+  for (const [raw, expected] of cases) {
     kernelCalls.length = 0;
     const out = withProvider(countingAdapter, () => sampleProperty('border-width', raw));
-    const oracleLen = parseLength(raw);
-    const oraclePx = oracleLen ? resolveLength(oracleLen, LENGTH_CTX) : null;
-    const expected = oraclePx !== null && Number.isFinite(oraclePx) ? Math.max(0, oraclePx) : null;
     if (expected === null) {
       assert.equal(out === null || out.borderWidth === undefined, true, `invalid/unresolvable length ${JSON.stringify(raw)} must omit borderWidth`);
     } else {

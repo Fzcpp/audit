@@ -14,7 +14,7 @@ import {
 } from '../../src/air-render/batch.mjs';
 import { packRenderPlan } from '../../src/air-runtime/render-plan-pack.mjs';
 import { normalizeBoxShadows } from '../../src/air-runtime/render-plan-style.mjs';
-import { NAMED_COLORS, parseColor as parseStyleColor } from '../../src/air-style/values.mjs';
+import { NAMED_COLORS } from '../../src/air-style/value-tables.mjs';
 import {
   createValueCoreAdapter,
   getValueCoreAdapterProvider,
@@ -35,8 +35,9 @@ const LOC = Object.fromEntries(INSTANCE_ATTRIBS.map((a) => [a.name, a.location])
 
 const LAYER = { x: 0, y: 6, blur: 12, spread: 4, color: [0, 0, 0, 0.5] };
 
-// Kernel value-core parseColor returns f32 channels, so parity with JS f64
-// values.mjs uses 1e-6 (same tolerance as batch-color-canonical-parity).
+// Kernel value-core parseColor returns f32 channels, so parity with the
+// canonical color table literals uses 1e-6 (same tolerance as
+// batch-color-canonical-parity).
 const KERNEL_COLOR_EPS = 1e-6;
 
 const priorValueProvider = getValueCoreAdapterProvider();
@@ -86,9 +87,10 @@ test('M772 parseColor: CSS named colors resolve; currentColor and unknown names 
 });
 
 test('M163 named-color parity: every canonical name resolves identically in air-render', () => {
-  // M163: the canonical air-style NAMED_COLORS is the single source of
-  // truth (149 keys incl. transparent, expanded 47 -> 149); air-render
-  // delegates to it, so every name it knows must agree exactly.
+  // M163: the canonical air-style NAMED_COLORS table (149 keys incl.
+  // transparent, expanded 47 -> 149) is the single source of truth; every
+  // name air-render resolves through the kernel must agree with the table's
+  // RGBA bytes (f32 channels within 1e-6).
   const shared = ['transparent', 'black', 'white', 'red', 'green', 'lime', 'blue', 'yellow',
     'cyan', 'aqua', 'magenta', 'fuchsia', 'gray', 'grey', 'silver', 'maroon', 'olive', 'teal',
     'navy', 'purple', 'orange', 'gold', 'pink', 'brown', 'indigo', 'violet', 'coral', 'tomato',
@@ -105,17 +107,17 @@ test('M163 named-color parity: every canonical name resolves identically in air-
   const missing = shared.filter((name) => !(name in NAMED_COLORS));
   assert.deepEqual(missing, [], 'every parity-fixture name exists in the canonical table');
   assert.equal(Object.keys(NAMED_COLORS).length, 149, 'canonical table has 149 keys (incl. transparent)');
+  const expectedRgba = (name) => {
+    const rgba = NAMED_COLORS[name];
+    return [rgba[0] / 255, rgba[1] / 255, rgba[2] / 255, rgba[3]];
+  };
   for (const name of shared) {
-    const style = parseStyleColor(name);
-    assert.ok(style, `air-style knows ${name}`);
-    closeArray(parseColor(name), [style.r, style.g, style.b, style.a], KERNEL_COLOR_EPS, `parity ${name}`);
+    closeArray(parseColor(name), expectedRgba(name), KERNEL_COLOR_EPS, `parity ${name}`);
   }
   // M163 additionally pins every key of the canonical table, so a future
   // removal or batch-parser break cannot hide behind a subset fixture.
   for (const name of Object.keys(NAMED_COLORS)) {
-    const style = parseStyleColor(name);
-    assert.ok(style, `air-style knows canonical ${name}`);
-    closeArray(parseColor(name), [style.r, style.g, style.b, style.a], KERNEL_COLOR_EPS, `canonical parity ${name}`);
+    closeArray(parseColor(name), expectedRgba(name), KERNEL_COLOR_EPS, `canonical parity ${name}`);
   }
 });
 

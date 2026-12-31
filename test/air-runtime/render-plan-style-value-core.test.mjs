@@ -36,7 +36,8 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { NAMED_COLORS, resolveLength, splitTopLevel, splitValueTokens } from '../../src/air-style/values.mjs';
+import { NAMED_COLORS } from '../../src/air-style/value-tables.mjs';
+import { splitTopLevel, splitValueTokens } from '../../src/air-style/value-tokenize.mjs';
 
 const WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
@@ -212,7 +213,7 @@ function expectedDecoration(adapter, raw, options, colorToken, lengthToken) {
   const parsedLength = adapter.parseLength(lengthToken);
   const thickness = parsedLength === null
     ? null
-    : resolveLength(parsedLength, {
+    : adapter.resolveLength(parsedLength, {
       parentFontSize: options.fontSize,
       rootFontSize: options.rootFontSize,
       percentBase: 0,
@@ -243,7 +244,7 @@ function expectedRadius(adapter, style, rect, lengthCtx) {
       : vTokens;
   const axis = (tokens, base) => tokens.map((tok) => {
     const parsed = adapter.parseLength(tok.toLowerCase());
-    return Math.max(0, resolveLength(parsed, { ...lengthCtx, percentBase: base }));
+    return Math.max(0, adapter.resolveLength(parsed, { ...lengthCtx, percentBase: base }));
   });
   return { radius: axis(hQuad, rect.w), radiusY: axis(vQuad, rect.h) };
 }
@@ -467,7 +468,7 @@ test('M521 all 149 CSS named colors resolve through the kernel only (no JS named
   const prior = getValueCoreAdapterProvider();
   const names = Object.keys(NAMED_COLORS);
   try {
-    assert.equal(names.length, 149, 'values.mjs NAMED_COLORS carries 149 CSS named colors');
+    assert.equal(names.length, 149, 'value-tables.mjs NAMED_COLORS carries 149 CSS named colors');
     const adapter = realAdapter();
 
     let kernelColorCalls = 0;

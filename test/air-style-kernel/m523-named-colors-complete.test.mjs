@@ -6,8 +6,8 @@
  * kernel) and verifies that
  * `air_style_value_parse_color` resolves every one of the 149 CSS named
  * colors (148 named colors + `transparent`) to the exact RGBA values in the
- * canonical `NAMED_COLORS` map in `src/air-style/values.mjs`, so the host
- * needs zero JS color-name fallback.
+ * canonical `NAMED_COLORS` table in `src/air-style/value-tables.mjs`, so the
+ * host needs zero JS color-name fallback.
  *
  * Call convention mirrors `src/air-style/value-core-adapter.mjs` exactly:
  * stage UTF-8 into `air_style_input_ensure(len)`, call
@@ -23,7 +23,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { NAMED_COLORS } from '../../src/air-style/values.mjs';
+import { NAMED_COLORS } from '../../src/air-style/value-tables.mjs';
 import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
 
 const VALUES_WASM_PATH = fileURLToPath(
@@ -141,8 +141,8 @@ test('M523 unified core: 0 imports, value exports present, ABI version 1', () =>
   assert.equal(valuesExports.air_style_value_abi_version() >>> 0, VALUE_ABI_VERSION);
 });
 
-test('M523 named color table: values.mjs has 149 entries matching inline_grammar.rs NAMED_COLORS', () => {
-  assert.equal(NAMES.length, 149, 'values.mjs NAMED_COLORS must hold 148 named colors + transparent');
+test('M523 named color table: value-tables.mjs has 149 entries matching inline_grammar.rs NAMED_COLORS', () => {
+  assert.equal(NAMES.length, 149, 'value-tables.mjs NAMED_COLORS must hold 148 named colors + transparent');
   const grammarSource = readFileSync(GRAMMAR_PATH, 'utf8');
   const block = grammarSource.match(/pub const NAMED_COLORS: \[&str; 149\] = \[([\s\S]*?)\];/);
   assert.ok(block, 'inline_grammar.rs must declare NAMED_COLORS: [&str; 149]');
@@ -152,7 +152,7 @@ test('M523 named color table: values.mjs has 149 entries matching inline_grammar
   assert.deepEqual(NAMED_COLORS.transparent, [0, 0, 0, 0], 'transparent is fully transparent');
 });
 
-test('M523 kernel resolves all 149 CSS named colors to values.mjs RGBA (lowercase)', () => {
+test('M523 kernel resolves all 149 CSS named colors to canonical value-tables.mjs RGBA (lowercase)', () => {
   for (const name of NAMES) {
     const { status, color } = parseColorKernel(name);
     assert.equal(status, VALUE_OK, `kernel rejected named color ${JSON.stringify(name)}`);
