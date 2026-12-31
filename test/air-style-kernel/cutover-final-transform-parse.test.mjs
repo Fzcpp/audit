@@ -43,8 +43,8 @@ const WASM_PATH = fileURLToPath(
 const ADAPTER_SOURCE_PATH = fileURLToPath(
   new URL('../../src/air-style/value-core-adapter.mjs', import.meta.url),
 );
-const PINNED_WASM_SHA256 = 'f584076556eccbb12d5498cf69c4c8cb9d43c207049c0219374ecadb1cc01c4b';
-const PINNED_EXPORT_COUNT = 291;
+const PINNED_WASM_SHA256 = '251be4a7ad17d5dd899bdcdf1872d1aeca33884ea5ba3cc217539a7300241d09';
+const PINNED_EXPORT_COUNT = 300;
 const TRANSFORM_STRIDE = 48;
 const FILTER_STRIDE = 44;
 const LENGTH_STRIDE = 16;
@@ -154,7 +154,7 @@ function assertTypedError(fn, code) {
   return caught;
 }
 
-test('KT03 dist-v5 surface: 291 exports, 0 imports, pinned sha256, value ABI 1 and transform export present', () => {
+test('KT03 dist-v5 surface: 300 exports, 0 imports, pinned sha256, value ABI 1 and transform export present', () => {
   assert.equal(wasmBytes.length > 0, true, 'committed dist-v5 wasm must be non-empty');
   assert.deepEqual(
     Array.from(wasmBytes.slice(0, 8)),
@@ -193,7 +193,7 @@ test('KT03 dist-v5 surface: 291 exports, 0 imports, pinned sha256, value ABI 1 a
   ]) {
     assert.equal(typeof realExports[required], 'function', `${required} must be exported`);
   }
-  assert.equal(names.some((name) => name.startsWith('air_style_extras_')), false, 'unmerged M591 extras must not be referenced');
+  assert.ok(names.some((name) => name.startsWith('air_style_extras_')), 'M591 extras exports are present on unified core');
   assert.equal(realExports.air_style_value_abi_version() >>> 0, 1, 'values-parse ABI version');
   assert.equal(realExports.air_style_abi_version() >>> 0, 1, 'style kernel ABI version');
   assert.equal(realExports.air_core_abi_version() >>> 0, 5, 'unified core ABI version');

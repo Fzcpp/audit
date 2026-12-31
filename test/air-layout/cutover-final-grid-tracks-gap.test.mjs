@@ -1099,17 +1099,16 @@ test('KT08-14 invalid rules/tree/viewport inputs and direct wasm calls return ty
 test('KT08-15 dist-v5 export surface, non-writable wasm exports, determinism and module hygiene', () => {
   const real = freshExports();
   const names = Object.keys(real);
-  assert.equal(names.length, 291, 'committed dist-v5 export count');
+  assert.equal(names.length, 300, 'committed dist-v5 export count');
   assert.equal(real.air_core_abi_version(), 5, 'core ABI version');
   assert.equal(real.air_core_capabilities(), 0x7ffffffe, 'core capabilities mask');
   assert.equal(real.air_layout_abi_version(), 2, 'layout ABI version');
   assert.equal(real.air_style_abi_version(), 1, 'style ABI version');
-  assert.equal(names.filter((name) => name.startsWith('air_layout_')).length, 53, 'layout export count');
-  assert.equal(names.filter((name) => name.startsWith('air_style_')).length, 69, 'style export count');
-  assert.deepEqual(
-    names.filter((name) => /^air_style_extras_/.test(name)),
-    [],
-    'unmerged air_style_extras_* exports are absent and must not be assumed',
+  assert.equal(names.filter((name) => name.startsWith('air_layout_')).length, 54, 'layout export count');
+  assert.equal(names.filter((name) => name.startsWith('air_style_')).length, 77, 'style export count');
+  assert.ok(
+    names.some((name) => /^air_style_extras_/.test(name)),
+    'M591 air_style_extras_* exports are present on the unified core',
   );
 
   // WebAssembly exports are non-writable: fault injection must build a plain

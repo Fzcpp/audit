@@ -260,13 +260,13 @@ function directLayout(styles, parents, viewport = VIEWPORT, mutate = null) {
 // T1: committed dist-v5 core surface + concrete box-model geometry
 // ---------------------------------------------------------------------------
 
-test('dist-v5 core surface: 291 exports, ABI 5, caps 0x7ffffffe, no M591 extras', () => {
+test('dist-v5 core surface: 300 exports, ABI 5, caps 0x7ffffffe, M591 extras present', () => {
   const names = Object.keys(CORE.exports);
-  assert.equal(names.length, 291, 'dist-v5 export table has 291 entries');
+  assert.equal(names.length, 300, 'dist-v5 export table has 300 entries');
   assert.equal(CORE.exports.air_core_abi_version(), 5, 'core ABI is 5');
   assert.equal(CORE.capabilities, 0x7ffffffe, 'core capability mask is 0x7ffffffe');
-  assert.equal(names.filter((name) => name.startsWith('air_style_extras_')).length, 0,
-    'M591 air_style_extras_* exports are not part of this wasm');
+  assert.ok(names.some((name) => name.startsWith('air_style_extras_')),
+    'M591 air_style_extras_* exports are part of this wasm');
   for (const required of [
     'air_layout_session_new',
     'air_layout_session_free',
