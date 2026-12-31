@@ -2746,7 +2746,34 @@ export function createAirRuntime(deps) {
   // viewport; on the layout-needed path layoutOfFn is adopted before
   // plan build, and render-only frames reuse the adopted layout. Any
   // failure (no layout yet, throwing provider/getters) keeps the record
-  // unchanged. Never throws into the frame path.
+  // unchanged.
+  //
+  // CSA P0-1: clip-path kernel faults are the exception. A typed
+  // `ClipPathKernelError` (`code: 'CLIP_PATH_KERNEL_ERROR'`: kernel throw or
+  // malformed kernel shape) must fail the frame closed instead of painting
+  // the element unclipped. The fault is stashed on the frame and rethrown
+  // after the kernel plan build returns, because the plan build's extras
+  // provider wrapper swallows provider throws.
+  let frameClipResolutionFault = null;
+
+  function clipKernelFaultOf(error) {
+    if (!error || (typeof error !== 'object' && typeof error !== 'function')) return null;
+    let code = null;
+    let name = null;
+    try {
+      code = error.code;
+    } catch (_clipFaultCodeError) {
+      code = null;
+    }
+    try {
+      name = error.name;
+    } catch (_clipFaultNameError) {
+      name = null;
+    }
+    if (code === 'CLIP_PATH_KERNEL_ERROR' || name === 'ClipPathKernelError') return error;
+    return null;
+  }
+
   function attachClipResolution(extras, box) {
     if (!extras || !extras.clipPath || !box) return extras;
     try {
@@ -2772,7 +2799,12 @@ export function createAirRuntime(deps) {
         rootFontSize,
         viewport: frameClipViewport,
       });
-    } catch (_clipResolveError) {
+    } catch (clipResolveError) {
+      const kernelFault = clipKernelFaultOf(clipResolveError);
+      if (kernelFault !== null) {
+        if (frameClipResolutionFault === null) frameClipResolutionFault = kernelFault;
+        throw kernelFault;
+      }
       return extras;
     }
   }
@@ -5606,6 +5638,7 @@ export function createAirRuntime(deps) {
     frameBackgroundLayersCache = backgroundLayersProvider ? new Map() : null;
     framePseudoBackgroundLayersCache = pseudoBackgroundLayersProvider ? new Map() : null;
     invalidateFrameSideTables();
+    frameClipResolutionFault = null;
     let phase = 'viewport';
     frameActive = true;
     try {
@@ -5785,7 +5818,14 @@ export function createAirRuntime(deps) {
           if (isCoreTypedError(error)) {
             recordKernelFailClosed(error, phase);
           }
+          if (frameClipResolutionFault !== null) throw frameClipResolutionFault;
           throw error;
+        }
+        // CSA P0-1: the plan build's extras provider wrapper swallows provider
+        // throws, so a clip kernel fault recorded during clip resolution is
+        // rethrown here and fails the frame closed (no unclipped paint).
+        if (frameClipResolutionFault !== null) {
+          throw frameClipResolutionFault;
         }
         if (kernelResult === null) {
           throw runtimeKernelError(
