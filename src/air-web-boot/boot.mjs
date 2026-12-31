@@ -51,8 +51,13 @@
  *
  * Boot sequence (`init()`):
  *   1. Resolve the host platform (`options.host` or air-platform BrowserHost over `env`).
- *   2. Fetch the game HTML from `baseUrl` (or use `options.html`) and build the live
- *      VirtualDocument with air-vnode `buildDocumentFromHtml`.
+ *   2. Fetch the game HTML from `baseUrl` (or use `options.html`). When the unified
+ *      core is enabled, load/validate ABI v5 `audit_core.wasm` (dist-v5) and install
+ *      its inline + value core adapters on the module providers BEFORE building the
+ *      live VirtualDocument with air-vnode `buildDocumentFromHtml` and before
+ *      `runScripts`, so kernel-only `VStyleDeclaration` and value consumers work
+ *      pre-assembly. Boot restores the prior providers on failed init or `dispose()`
+ *      after the assembly is disposed (assembly M541 LIFO nests on top of boot's).
  *   3. Attach the air-canvas-host 2D/WebGL2 canvas backend to the document (`doc.setCanvasBackend`)
  *      so game scripts calling `canvas.getContext('2d')` receive host-canvas backed contexts and
  *      `canvas.getContext('webgl2')` receives the shared WebGL2 context (passthrough).
@@ -464,6 +469,16 @@ import { createCompositePipeline } from '../air-composite/composite-pipeline.mjs
 import { collectBackdropBlurItems, isBackdropBlurItem } from '../air-composite/backdrop-blur-pass.mjs';
 import { createAirInputBridge } from '../air-input/bridge.mjs';
 import { resolveStyleCoreSelectorParser } from '../air-style/style-core-adapter.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../air-vnode/inline-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../air-style/value-core-adapter.mjs';
 import { createAir1RuntimeAssembly, normalizePrecompiledRulesOption as decodePrecompiledRuleTable } from '../air-assembly/assembly.mjs';
 import { setAnimKernelAdapter, getAnimKernelAdapter } from '../air-runtime/render-plan-anim-records.mjs';
 import { normalizeSafeAreaInsetsInput } from '../viewport-env/safe-area.mjs';
@@ -1591,6 +1606,12 @@ export function createAirGameBoot(input = {}) {
   let inputBridge = null;
   let handle = null;
   let coreInfo = null;
+  let inlineCoreAdapterBoot = null;
+  let inlineCorePreviousProvider = null;
+  let inlineCoreInstalledProvider = null;
+  let valueCoreAdapterBoot = null;
+  let valueCorePreviousProvider = null;
+  let valueCoreInstalledProvider = null;
   let layoutFeedback = null;
   let bootPlatform = null;
   let bootClock = null;
@@ -6601,6 +6622,19 @@ export function createAirGameBoot(input = {}) {
       handle = null;
       attempt('assembly', () => { if (typeof h.dispose === 'function') h.dispose(); });
     }
+    attempt('inlineCoreProvider', restoreBootInlineCoreProvider);
+    attempt('valueCoreProvider', restoreBootValueCoreProvider);
+    const disposeBootAdapters = () => {
+      if (inlineCoreAdapterBoot !== null) {
+        const adapter = inlineCoreAdapterBoot;
+        inlineCoreAdapterBoot = null;
+        try { if (typeof adapter.dispose === 'function') adapter.dispose(); } catch { /* best-effort */ }
+      }
+      if (valueCoreAdapterBoot !== null) {
+        valueCoreAdapterBoot = null;
+      }
+    };
+    attempt('coreAdapters', disposeBootAdapters);
     // M129: boot owns the unified-core handle it loaded (URL/prebuilt forms);
     // drop the reference after assembly teardown so post-dispose diagnostics
     // still report `core.enabled` from `coreInfo` without retaining
@@ -6652,6 +6686,286 @@ export function createAirGameBoot(input = {}) {
     return errors;
   }
 
+  function restoreBootInlineCoreProvider() {
+    if (inlineCoreInstalledProvider === null) return;
+    const installed = inlineCoreInstalledProvider;
+    const previous = inlineCorePreviousProvider;
+    inlineCoreInstalledProvider = null;
+    inlineCorePreviousProvider = null;
+    try {
+      if (getInlineCoreAdapterProvider() === installed) {
+        setInlineCoreAdapterProvider(previous ?? null);
+      }
+    } catch { /* best-effort restore */ }
+  }
+
+  function restoreBootValueCoreProvider() {
+    if (valueCoreInstalledProvider === null) return;
+    const installed = valueCoreInstalledProvider;
+    const previous = valueCorePreviousProvider;
+    valueCoreInstalledProvider = null;
+    valueCorePreviousProvider = null;
+    try {
+      if (getValueCoreAdapterProvider() === installed) {
+        setValueCoreAdapterProvider(previous ?? null);
+      }
+    } catch { /* best-effort restore */ }
+  }
+
+  function bindEarlyCoreAdapterProviders(coreHandle) {
+    if (!coreHandle || typeof coreHandle !== 'object' || !coreHandle.exports || typeof coreHandle.exports !== 'object') {
+      throw airWebBootError(
+        CODES.CORE_WASM_LOAD_FAILED,
+        'air-web-boot: unified core handle is missing exports for inline/value kernel adapter binding',
+      );
+    }
+    const binding = { exports: coreHandle.exports, memory: coreHandle.memory };
+    const inlineAdapter = createInlineCoreAdapter(binding);
+    let valueAdapter = null;
+    try {
+      valueAdapter = createValueCoreAdapter(binding);
+      inlineCoreAdapterBoot = inlineAdapter;
+      valueCoreAdapterBoot = valueAdapter;
+      if (inlineCoreInstalledProvider === null) {
+        const previousInline = getInlineCoreAdapterProvider();
+        const installedInline = setInlineCoreAdapterProvider(inlineAdapter);
+        inlineCorePreviousProvider = previousInline;
+        inlineCoreInstalledProvider = installedInline === undefined ? inlineAdapter : installedInline;
+      }
+      if (valueCoreInstalledProvider === null) {
+        const previousValue = getValueCoreAdapterProvider();
+        const installedValue = setValueCoreAdapterProvider(valueAdapter);
+        valueCorePreviousProvider = previousValue;
+        valueCoreInstalledProvider = installedValue === undefined ? valueAdapter : installedValue;
+      }
+    } catch (err) {
+      restoreBootInlineCoreProvider();
+      restoreBootValueCoreProvider();
+      inlineCoreAdapterBoot = null;
+      valueCoreAdapterBoot = null;
+      try { if (typeof inlineAdapter.dispose === 'function') inlineAdapter.dispose(); } catch { /* best-effort */ }
+      throw airWebBootError(
+        CODES.CORE_WASM_LOAD_FAILED,
+        `air-web-boot: inline/value kernel adapter binding failed: ${errorMessage(err)}`,
+        { cause: err, coreCode: err && err.code ? err.code : null },
+      );
+    }
+  }
+
+  async function loadUnifiedCoreEarly() {
+    let resolvedCore = null;
+    if (cfg.coreEnabled) {
+      // M375/M418/M442/M446/M503: the boot core path is strictly ABI v5 only:
+      // the aggregated ABI v5 core (dist-v5, 288 functions / 291 exports, caps
+      // 0x7ffffffe, the default path since the M446 flip) is the single
+      // accepted candidate. The candidate list is passed to the core-loader,
+      // which selects the profile from the core's own air_core_abi_version()
+      // probe; anything else (retired ABI v1..v4 cores) fails closed.
+      const CORE_ACCEPTED_ABI_VERSIONS = Object.freeze([CORE_ABI_VERSION_V5]);
+      const loadCore = async (coreOptions) => {
+        if (cfg.loadCoreWasmFn) {
+          let loaded;
+          try {
+            loaded = await cfg.loadCoreWasmFn(coreOptions);
+          } catch (err) {
+            throw airWebBootError(
+              CODES.CORE_WASM_LOAD_FAILED,
+              `air-web-boot: injected core loader failed: ${errorMessage(err)}`,
+              { cause: err },
+            );
+          }
+          if (!loaded || typeof loaded !== 'object' || !loaded.exports || typeof loaded.exports !== 'object') {
+            throw airWebBootError(
+              CODES.CORE_WASM_LOAD_FAILED,
+              'air-web-boot: injected core loader did not return a validated { exports, memory, capabilities } core handle',
+              {},
+            );
+          }
+          // M233/M256/M375/M418/M503: re-validate injected handles against the
+          // ABI v5 export contract (single candidate profile [5]; the profile
+          // is selected from the handle's air_core_abi_version() probe, full
+          // function surface, memory, capabilities).
+          let validated;
+          try {
+            validated = validateCoreExports(loaded.exports, { abi: [...CORE_ACCEPTED_ABI_VERSIONS] });
+          } catch (err) {
+            throw airWebBootError(
+              CODES.CORE_WASM_LOAD_FAILED,
+              `air-web-boot: injected core loader returned an invalid ABI v5 core: ${errorMessage(err)}`,
+              { cause: err, coreCode: err && err.code ? err.code : null },
+            );
+          }
+          if (loaded.capabilities !== undefined && loaded.capabilities !== null) {
+            const declared = typeof loaded.capabilities === 'number' ? (loaded.capabilities >>> 0) : null;
+            if (declared === null || declared !== validated.capabilities) {
+              throw airWebBootError(
+                CODES.CORE_WASM_INVALID,
+                `air-web-boot: injected core handle capabilities ${String(loaded.capabilities)} disagree with air_core_capabilities() mask ${validated.capabilities}`,
+                { capabilities: loaded.capabilities, expected: validated.capabilities },
+              );
+            }
+          }
+          return validated;
+        }
+        try {
+          return await loadCoreWasmAsync(coreOptions);
+        } catch (err) {
+          throw airWebBootError(
+            CODES.CORE_WASM_LOAD_FAILED,
+            `air-web-boot: unified core wasm failed to load: ${errorMessage(err)}`,
+            { cause: err, coreCode: err && err.code ? err.code : null },
+          );
+        }
+      };
+      const coreOptionsFor = (extra) => {
+        const coreOptions = { ...extra, abi: [...CORE_ACCEPTED_ABI_VERSIONS] };
+        if (cfg.coreWebAssembly !== undefined) coreOptions.WebAssembly = cfg.coreWebAssembly;
+        return coreOptions;
+      };
+      // ABI v5 core contract (M233/M256/M375/M418/M442/M503): the boot path
+      // consumes the complete linked namespace set from the unified core
+      // (layout, style, render, font, shared memory, zero-copy arena, text,
+      // hit-test, SVG, anim, render-ext, arena handoff; ABI v5 additionally
+      // requires the eleven v5 slice feature bits 0x8000..0x2000000). Reserved
+      // bit 0 must stay clear; unknown bits fail closed. The only accepted
+      // core is the committed dist-v5 (ABI 5, 0x7ffffffe) artifact; retired ABI
+      // v3/v4 cores (0x1ffe / 0x7ffe) fail closed.
+      const CORE_CAPABILITY_CONTRACTS = Object.freeze({
+        [CORE_ABI_VERSION_V5]: Object.freeze({
+          label: 'ABI v5',
+          reserved: CORE_CAPABILITY_BITS_V5.RESERVED,
+          known: CORE_CAPABILITY_BITS_V5.KNOWN_MASK,
+          required: CORE_CAPABILITY_BITS_V5.KNOWN_MASK,
+        }),
+      });
+      const coreAbiVersionOf = (handleObj) => {
+        let fn;
+        try {
+          fn = handleObj && handleObj.exports ? handleObj.exports.air_core_abi_version : undefined;
+        } catch {
+          fn = undefined;
+        }
+        if (typeof fn !== 'function') return null;
+        let value;
+        try {
+          value = fn.call(handleObj.exports);
+        } catch {
+          return null;
+        }
+        return typeof value === 'number' && Number.isInteger(value) ? value : null;
+      };
+      const assertCoreCapabilities = (handleObj, abiVersion) => {
+        const contract = CORE_CAPABILITY_CONTRACTS[abiVersion];
+        if (!contract) {
+          throw airWebBootError(
+            CODES.CORE_WASM_INVALID,
+            `air-web-boot: unified core ABI version ${String(abiVersion)} is unsupported (expected ${CORE_ACCEPTED_ABI_VERSIONS.join(' or ')})`,
+            { abiVersion, supported: [...CORE_ACCEPTED_ABI_VERSIONS] },
+          );
+        }
+        const capabilities = handleObj && typeof handleObj.capabilities === 'number' ? handleObj.capabilities >>> 0 : null;
+        const missing = capabilities === null ? contract.required : (contract.required & ~capabilities) >>> 0;
+        const unknown = capabilities === null ? 0 : (capabilities & ~contract.known) >>> 0;
+        const invalid = capabilities === null
+          || (capabilities & contract.reserved) !== 0
+          || unknown !== 0
+          || missing !== 0;
+        if (invalid) {
+          throw airWebBootError(
+            CODES.CORE_WASM_INVALID,
+            `air-web-boot: unified core capabilities ${capabilities} do not satisfy the ${contract.label} contract (required/known mask 0x${contract.known.toString(16)}, reserved bit 0 = 0, missing 0x${missing.toString(16)}, unknown 0x${unknown.toString(16)})`,
+            { capabilities, required: contract.required, known: contract.known, missing, unknown },
+          );
+        }
+      };
+      if (cfg.unifiedCore !== null) {
+        // A prebuilt handle ({ exports, memory, capabilities }) contributes
+        // its exports table; a bare exports table / instance passes through.
+        const prebuiltExports = cfg.unifiedCore && typeof cfg.unifiedCore === 'object'
+          && cfg.unifiedCore.exports && typeof cfg.unifiedCore.exports === 'object'
+          ? cfg.unifiedCore.exports
+          : cfg.unifiedCore;
+        resolvedCore = await loadCore(coreOptionsFor({ exports: prebuiltExports }));
+        const prebuiltAbi = coreAbiVersionOf(resolvedCore);
+        assertCoreCapabilities(resolvedCore, prebuiltAbi);
+        coreInfo = { source: 'prebuilt', url: null, capabilities: resolvedCore.capabilities >>> 0, abiVersion: prebuiltAbi };
+      } else if (cfg.coreWasm !== null) {
+        resolvedCore = await loadCore(coreOptionsFor({ loadBytes: cfg.coreWasm }));
+        const coreWasmAbi = coreAbiVersionOf(resolvedCore);
+        assertCoreCapabilities(resolvedCore, coreWasmAbi);
+        coreInfo = { source: 'prebuilt', url: null, capabilities: resolvedCore.capabilities >>> 0, abiVersion: coreWasmAbi };
+      } else {
+        const coreEnvHref = env && env.location && typeof env.location.href === 'string' && env.location.href.length > 0
+          ? env.location.href
+          : null;
+        const coreUrls = resolveCoreWasmUrlCandidates(baseUrlResolved, cfg.coreWasmUrl, coreEnvHref);
+        let fetchedCore = null;
+        let lastCoreError = null;
+        let lastCoreUrl = coreUrls[0] || null;
+        for (const candidateUrl of coreUrls) {
+          try {
+            if (typeof loader.fetchWasm === 'function') {
+              fetchedCore = await loader.fetchWasm(candidateUrl, { maxBytes: 64 * 1024 * 1024, preferBr: cfg.wasmBr === true });
+            } else {
+              const fetchedBytes = await loader.fetchBytes(candidateUrl, { maxBytes: 64 * 1024 * 1024 });
+              const bytes = await unwrapLayoutWasmBytes(fetchedBytes, candidateUrl);
+              fetchedCore = { bytes, url: candidateUrl, source: 'plain', compressedBytes: bytes.byteLength, decompressedBytes: bytes.byteLength };
+            }
+            lastCoreUrl = fetchedCore && typeof fetchedCore.url === 'string' ? fetchedCore.url : candidateUrl;
+            lastCoreError = null;
+            break;
+          } catch (err) {
+            fetchedCore = null;
+            lastCoreError = err;
+            lastCoreUrl = candidateUrl;
+            checkDisposed('core-wasm');
+          }
+        }
+        if (!fetchedCore || !fetchedCore.bytes || fetchedCore.bytes.byteLength === 0) {
+          throw airWebBootError(
+            CODES.CORE_WASM_FETCH_FAILED,
+            `air-web-boot: failed to fetch unified core wasm from ${lastCoreUrl}: ${errorMessage(lastCoreError)}`,
+            { url: lastCoreUrl, cause: lastCoreError },
+          );
+        }
+        checkDisposed('core-wasm');
+        resolvedCore = await loadCore(coreOptionsFor({ wasmBytes: fetchedCore.bytes }));
+        const fetchedAbi = coreAbiVersionOf(resolvedCore);
+        assertCoreCapabilities(resolvedCore, fetchedAbi);
+        coreInfo = {
+          source: fetchedCore.source || 'plain',
+          url: lastCoreUrl,
+          capabilities: resolvedCore.capabilities >>> 0,
+          abiVersion: fetchedAbi,
+          compressedBytes: typeof fetchedCore.compressedBytes === 'number' ? fetchedCore.compressedBytes : null,
+          decompressedBytes: typeof fetchedCore.decompressedBytes === 'number' ? fetchedCore.decompressedBytes : fetchedCore.bytes.byteLength,
+        };
+      }
+      boot.core = resolvedCore;
+      boot.unifiedCore = resolvedCore;
+      // M233/M256/M214: bind the ABI v5 core to the SVG namespace adapter. The
+      // registry/raster cache resolve the module-configured core per raster, so
+      // this binding covers the registry created before the core loaded.
+      try {
+        bootSvgCoreAdapter = configureSvgCore(resolvedCore);
+      } catch (err) {
+        bootSvgCoreAdapter = null;
+        pushError({ phase: 'svg-core', message: errorMessage(err) });
+      }
+      // M233/M256/M225: bind the ABI v5 core as the module-level animation kernel
+      // adapter so buildRenderPlan @keyframes sampling and the assembly-owned
+      // transition registry sample through air_anim_* (CAP_ANIM 0x400).
+      try {
+        bootAnimKernelAdapter = setAnimKernelAdapter(resolvedCore);
+      } catch (err) {
+        bootAnimKernelAdapter = null;
+        pushError({ phase: 'anim-core', message: errorMessage(err) });
+      }
+      checkDisposed('core-wasm');
+    }
+    return resolvedCore;
+  }
+
   async function runInit() {
     // 1. Host platform
     if (cfg.host) {
@@ -6683,7 +6997,6 @@ export function createAirGameBoot(input = {}) {
     viewport = { ...vpResolved.viewport };
     refreshSafeAreaInsets(viewport.width, viewport.height);
     boot.viewport = { ...viewport };
-    applyScreenCanvasSizing();
 
     // 3. Resource loader + HTML
     loader = createResourceLoader({
@@ -6718,6 +7031,34 @@ export function createAirGameBoot(input = {}) {
     }
     boot.html = htmlText;
     boot.baseUrl = baseUrlResolved;
+
+    // 3c. Unified core + early inline/value kernel adapter providers (BOOTFIX):
+    //     M571 made VStyleDeclaration kernel-only (unbound CSSOM throws
+    //     InlineCoreAdapterError; value parsing in canvas/layout helpers fails
+    //     closed without a bound value adapter), while assembly creation runs
+    //     after HTML DOM parsing, webhost creation and runScripts. Load and
+    //     validate the ABI v5 dist-v5 unified core and install its inline/value
+    //     adapters BEFORE buildDocumentFromHtml, applyScreenCanvasSizing's DOM
+    //     consumers, createAirWebHost and runScripts. Boot's providers stay
+    //     alive for the boot lifetime (assembly's M541 binding nests over them
+    //     and restores them on assembly.dispose()); cleanupResources restores
+    //     the prior providers AFTER assembly disposal on failed init or
+    //     dispose(). Also defer step-2 screen-canvas CSS sizing until providers
+    //     are bound so a virtual-canvas host style never parses unbound.
+    let resolvedCore = null;
+    try {
+      resolvedCore = await loadUnifiedCoreEarly();
+    } catch (coreErr) {
+      try {
+        doc = buildDocumentFromHtml(htmlText);
+        boot.doc = doc;
+      } catch { /* leave doc null when core is unavailable */ }
+      throw coreErr;
+    }
+    if (resolvedCore !== null) {
+      bindEarlyCoreAdapterProviders(resolvedCore);
+    }
+    applyScreenCanvasSizing();
 
     // 4. VirtualDocument + canvas backend
     doc = buildDocumentFromHtml(htmlText);
@@ -7465,225 +7806,6 @@ export function createAirGameBoot(input = {}) {
       || hasFontAssetMetricsValue(resolvedFontAssets);
     if (usingRealAssembly && !cfg.coreEnabled && !fontAssetOnlyMetrics) {
       throw airWebBootError(CODES.SHAPER_REQUIRED, 'air-web-boot: a FontAsset (options.fontAsset/options.fontAssets or their URL forms) or the unified core is required for the AIR1 runtime assembly (legacy shaperWasmBytes/shaper options are removed)', {});
-    }
-    // M183 unified core (default): resolve/fetch `audit_core.wasm` through the
-    // same candidate + M109 br-fallback discipline as the layout kernel,
-    // instantiate via the air-kernel-core loader contract, and expose the
-    // validated handle on `boot.core` / `boot.unifiedCore`. The real AIR1
-    // assembly boots this way unless explicit legacy layout wasm inputs were
-    // supplied, or one of the
-    // explicit core forms (`coreWasmUrl`/`unifiedCore`/`coreWasm`) selects the
-    // source. A core that cannot load fails closed with a typed
-    // `AIR_WEB_BOOT_CORE_WASM_*` code — never a silent standalone fallback.
-    let resolvedCore = null;
-    if (cfg.coreEnabled) {
-      // M375/M418/M442/M446/M503: the boot core path is strictly ABI v5 only:
-      // the aggregated ABI v5 core (dist-v5, 288 functions / 291 exports, caps
-      // 0x7ffffffe, the default path since the M446 flip) is the single
-      // accepted candidate. The candidate list is passed to the core-loader,
-      // which selects the profile from the core's own air_core_abi_version()
-      // probe; anything else (retired ABI v1..v4 cores) fails closed.
-      const CORE_ACCEPTED_ABI_VERSIONS = Object.freeze([CORE_ABI_VERSION_V5]);
-      const loadCore = async (coreOptions) => {
-        if (cfg.loadCoreWasmFn) {
-          let loaded;
-          try {
-            loaded = await cfg.loadCoreWasmFn(coreOptions);
-          } catch (err) {
-            throw airWebBootError(
-              CODES.CORE_WASM_LOAD_FAILED,
-              `air-web-boot: injected core loader failed: ${errorMessage(err)}`,
-              { cause: err },
-            );
-          }
-          if (!loaded || typeof loaded !== 'object' || !loaded.exports || typeof loaded.exports !== 'object') {
-            throw airWebBootError(
-              CODES.CORE_WASM_LOAD_FAILED,
-              'air-web-boot: injected core loader did not return a validated { exports, memory, capabilities } core handle',
-              {},
-            );
-          }
-          // M233/M256/M375/M418/M503: re-validate injected handles against the
-          // ABI v5 export contract (single candidate profile [5]; the profile
-          // is selected from the handle's air_core_abi_version() probe, full
-          // function surface, memory, capabilities).
-          let validated;
-          try {
-            validated = validateCoreExports(loaded.exports, { abi: [...CORE_ACCEPTED_ABI_VERSIONS] });
-          } catch (err) {
-            throw airWebBootError(
-              CODES.CORE_WASM_LOAD_FAILED,
-              `air-web-boot: injected core loader returned an invalid ABI v5 core: ${errorMessage(err)}`,
-              { cause: err, coreCode: err && err.code ? err.code : null },
-            );
-          }
-          if (loaded.capabilities !== undefined && loaded.capabilities !== null) {
-            const declared = typeof loaded.capabilities === 'number' ? (loaded.capabilities >>> 0) : null;
-            if (declared === null || declared !== validated.capabilities) {
-              throw airWebBootError(
-                CODES.CORE_WASM_INVALID,
-                `air-web-boot: injected core handle capabilities ${String(loaded.capabilities)} disagree with air_core_capabilities() mask ${validated.capabilities}`,
-                { capabilities: loaded.capabilities, expected: validated.capabilities },
-              );
-            }
-          }
-          return validated;
-        }
-        try {
-          return await loadCoreWasmAsync(coreOptions);
-        } catch (err) {
-          throw airWebBootError(
-            CODES.CORE_WASM_LOAD_FAILED,
-            `air-web-boot: unified core wasm failed to load: ${errorMessage(err)}`,
-            { cause: err, coreCode: err && err.code ? err.code : null },
-          );
-        }
-      };
-      const coreOptionsFor = (extra) => {
-        const coreOptions = { ...extra, abi: [...CORE_ACCEPTED_ABI_VERSIONS] };
-        if (cfg.coreWebAssembly !== undefined) coreOptions.WebAssembly = cfg.coreWebAssembly;
-        return coreOptions;
-      };
-      // ABI v5 core contract (M233/M256/M375/M418/M442/M503): the boot path
-      // consumes the complete linked namespace set from the unified core
-      // (layout, style, render, font, shared memory, zero-copy arena, text,
-      // hit-test, SVG, anim, render-ext, arena handoff; ABI v5 additionally
-      // requires the eleven v5 slice feature bits 0x8000..0x2000000). Reserved
-      // bit 0 must stay clear; unknown bits fail closed. The only accepted
-      // core is the committed dist-v5 (ABI 5, 0x7ffffffe) artifact; retired ABI
-      // v3/v4 cores (0x1ffe / 0x7ffe) fail closed.
-      const CORE_CAPABILITY_CONTRACTS = Object.freeze({
-        [CORE_ABI_VERSION_V5]: Object.freeze({
-          label: 'ABI v5',
-          reserved: CORE_CAPABILITY_BITS_V5.RESERVED,
-          known: CORE_CAPABILITY_BITS_V5.KNOWN_MASK,
-          required: CORE_CAPABILITY_BITS_V5.KNOWN_MASK,
-        }),
-      });
-      const coreAbiVersionOf = (handleObj) => {
-        let fn;
-        try {
-          fn = handleObj && handleObj.exports ? handleObj.exports.air_core_abi_version : undefined;
-        } catch {
-          fn = undefined;
-        }
-        if (typeof fn !== 'function') return null;
-        let value;
-        try {
-          value = fn.call(handleObj.exports);
-        } catch {
-          return null;
-        }
-        return typeof value === 'number' && Number.isInteger(value) ? value : null;
-      };
-      const assertCoreCapabilities = (handleObj, abiVersion) => {
-        const contract = CORE_CAPABILITY_CONTRACTS[abiVersion];
-        if (!contract) {
-          throw airWebBootError(
-            CODES.CORE_WASM_INVALID,
-            `air-web-boot: unified core ABI version ${String(abiVersion)} is unsupported (expected ${CORE_ACCEPTED_ABI_VERSIONS.join(' or ')})`,
-            { abiVersion, supported: [...CORE_ACCEPTED_ABI_VERSIONS] },
-          );
-        }
-        const capabilities = handleObj && typeof handleObj.capabilities === 'number' ? handleObj.capabilities >>> 0 : null;
-        const missing = capabilities === null ? contract.required : (contract.required & ~capabilities) >>> 0;
-        const unknown = capabilities === null ? 0 : (capabilities & ~contract.known) >>> 0;
-        const invalid = capabilities === null
-          || (capabilities & contract.reserved) !== 0
-          || unknown !== 0
-          || missing !== 0;
-        if (invalid) {
-          throw airWebBootError(
-            CODES.CORE_WASM_INVALID,
-            `air-web-boot: unified core capabilities ${capabilities} do not satisfy the ${contract.label} contract (required/known mask 0x${contract.known.toString(16)}, reserved bit 0 = 0, missing 0x${missing.toString(16)}, unknown 0x${unknown.toString(16)})`,
-            { capabilities, required: contract.required, known: contract.known, missing, unknown },
-          );
-        }
-      };
-      if (cfg.unifiedCore !== null) {
-        // A prebuilt handle ({ exports, memory, capabilities }) contributes
-        // its exports table; a bare exports table / instance passes through.
-        const prebuiltExports = cfg.unifiedCore && typeof cfg.unifiedCore === 'object'
-          && cfg.unifiedCore.exports && typeof cfg.unifiedCore.exports === 'object'
-          ? cfg.unifiedCore.exports
-          : cfg.unifiedCore;
-        resolvedCore = await loadCore(coreOptionsFor({ exports: prebuiltExports }));
-        const prebuiltAbi = coreAbiVersionOf(resolvedCore);
-        assertCoreCapabilities(resolvedCore, prebuiltAbi);
-        coreInfo = { source: 'prebuilt', url: null, capabilities: resolvedCore.capabilities >>> 0, abiVersion: prebuiltAbi };
-      } else if (cfg.coreWasm !== null) {
-        resolvedCore = await loadCore(coreOptionsFor({ loadBytes: cfg.coreWasm }));
-        const coreWasmAbi = coreAbiVersionOf(resolvedCore);
-        assertCoreCapabilities(resolvedCore, coreWasmAbi);
-        coreInfo = { source: 'prebuilt', url: null, capabilities: resolvedCore.capabilities >>> 0, abiVersion: coreWasmAbi };
-      } else {
-        const coreEnvHref = env && env.location && typeof env.location.href === 'string' && env.location.href.length > 0
-          ? env.location.href
-          : null;
-        const coreUrls = resolveCoreWasmUrlCandidates(baseUrlResolved, cfg.coreWasmUrl, coreEnvHref);
-        let fetchedCore = null;
-        let lastCoreError = null;
-        let lastCoreUrl = coreUrls[0] || null;
-        for (const candidateUrl of coreUrls) {
-          try {
-            if (typeof loader.fetchWasm === 'function') {
-              fetchedCore = await loader.fetchWasm(candidateUrl, { maxBytes: 64 * 1024 * 1024, preferBr: cfg.wasmBr === true });
-            } else {
-              const fetchedBytes = await loader.fetchBytes(candidateUrl, { maxBytes: 64 * 1024 * 1024 });
-              const bytes = await unwrapLayoutWasmBytes(fetchedBytes, candidateUrl);
-              fetchedCore = { bytes, url: candidateUrl, source: 'plain', compressedBytes: bytes.byteLength, decompressedBytes: bytes.byteLength };
-            }
-            lastCoreUrl = fetchedCore && typeof fetchedCore.url === 'string' ? fetchedCore.url : candidateUrl;
-            lastCoreError = null;
-            break;
-          } catch (err) {
-            fetchedCore = null;
-            lastCoreError = err;
-            lastCoreUrl = candidateUrl;
-            checkDisposed('core-wasm');
-          }
-        }
-        if (!fetchedCore || !fetchedCore.bytes || fetchedCore.bytes.byteLength === 0) {
-          throw airWebBootError(
-            CODES.CORE_WASM_FETCH_FAILED,
-            `air-web-boot: failed to fetch unified core wasm from ${lastCoreUrl}: ${errorMessage(lastCoreError)}`,
-            { url: lastCoreUrl, cause: lastCoreError },
-          );
-        }
-        checkDisposed('core-wasm');
-        resolvedCore = await loadCore(coreOptionsFor({ wasmBytes: fetchedCore.bytes }));
-        const fetchedAbi = coreAbiVersionOf(resolvedCore);
-        assertCoreCapabilities(resolvedCore, fetchedAbi);
-        coreInfo = {
-          source: fetchedCore.source || 'plain',
-          url: lastCoreUrl,
-          capabilities: resolvedCore.capabilities >>> 0,
-          abiVersion: fetchedAbi,
-          compressedBytes: typeof fetchedCore.compressedBytes === 'number' ? fetchedCore.compressedBytes : null,
-          decompressedBytes: typeof fetchedCore.decompressedBytes === 'number' ? fetchedCore.decompressedBytes : fetchedCore.bytes.byteLength,
-        };
-      }
-      boot.core = resolvedCore;
-      boot.unifiedCore = resolvedCore;
-      // M233/M256/M214: bind the ABI v5 core to the SVG namespace adapter. The
-      // registry/raster cache resolve the module-configured core per raster, so
-      // this binding covers the registry created before the core loaded.
-      try {
-        bootSvgCoreAdapter = configureSvgCore(resolvedCore);
-      } catch (err) {
-        bootSvgCoreAdapter = null;
-        pushError({ phase: 'svg-core', message: errorMessage(err) });
-      }
-      // M233/M256/M225: bind the ABI v5 core as the module-level animation kernel
-      // adapter so buildRenderPlan @keyframes sampling and the assembly-owned
-      // transition registry sample through air_anim_* (CAP_ANIM 0x400).
-      try {
-        bootAnimKernelAdapter = setAnimKernelAdapter(resolvedCore);
-      } catch (err) {
-        bootAnimKernelAdapter = null;
-        pushError({ phase: 'anim-core', message: errorMessage(err) });
-      }
-      checkDisposed('core-wasm');
     }
     // M477: when the unified core advertises the selector-parse surface
     // (dist-v5), build the kernel selector parser once and hand it to the
