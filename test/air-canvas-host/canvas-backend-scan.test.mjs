@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -7,9 +7,27 @@ import {
   createCanvasBackend,
 } from '../../src/air-canvas-host/index.mjs';
 import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+import {
   createFakeHostCanvas,
   createFakeHostCanvasFactory,
 } from './helpers.mjs';
+
+const DIST_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const distV5Exports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(DIST_V5_URL)))),
+  {},
+).exports;
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(
+  createValueCoreAdapter({ exports: distV5Exports, memory: distV5Exports.memory }),
+);
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 const here = dirname(fileURLToPath(import.meta.url));
 const auditRoot = join(here, '..', '..');
