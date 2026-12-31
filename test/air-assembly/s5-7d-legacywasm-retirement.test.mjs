@@ -21,6 +21,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/index.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import {
   createAirGameBoot,
@@ -60,7 +61,7 @@ import {
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
-const EMPTY_RULES = { version: 1, rules: [] };
+const EMPTY_RULES = bakeCssTextsToPrecompiledTable([]).bytes;
 const BASE = 'https://games.test/s5-7d/index.html';
 
 function readDist(rel) {
@@ -147,7 +148,7 @@ test('S5-7d assembly rejects legacyWasm and layoutWasmUrl fail-closed at constru
     platform,
     html: '<div></div>',
     precompiledRules: EMPTY_RULES,
-    styleKernelMode: 'js',
+    styleKernelMode: 'kernel',
     renderPlanMode: 'kernel',
   };
   for (const [label, extra] of [
@@ -167,34 +168,26 @@ test('S5-7d assembly rejects legacyWasm and layoutWasmUrl fail-closed at constru
   }
 });
 
-test('S5-7d assembly fails closed LAYOUT_WASM_FAILED with no layout source and never fetches standalone layout wasm', async () => {
+test('S5-7d assembly without unified core fails closed typed at construction and never fetches standalone layout wasm', () => {
   clearDefaultLayoutWasmExports();
   const platform = createFakePlatform({});
-  const handle = createAir1RuntimeAssembly({
-    platform,
-    html: '<div style="width:10px;height:10px"></div>',
-    precompiledRules: EMPTY_RULES,
-    styleKernelMode: 'js',
-    renderPlanMode: 'kernel',
-    fontAsset: testFontAsset(),
-  });
-  try {
-    const ready = await handle.ready;
-    assert.equal(ready.ok, false);
-    assert.equal(ready.layoutWasm && ready.layoutWasm.ok, false);
-    assert.equal(ready.layoutWasm && ready.layoutWasm.error && ready.layoutWasm.error.code, AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED);
-    const frame = handle.renderFrame(16);
-    assert.equal(frame.rendered, false);
-    assert.equal(frame.code, AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED);
-    assert.equal(
-      platform.__state.fetchCalls.some((url) => String(url).includes('audit_layout_kernel')),
-      false,
-      'no standalone layout kernel fetch on the retired path',
-    );
-  } finally {
-    closeHandle(handle);
-    setDefaultLayoutWasmSource(readLayoutWasm());
-  }
+  assert.throws(
+    () => createAir1RuntimeAssembly({
+      platform,
+      html: '<div style="width:10px;height:10px"></div>',
+      precompiledRules: EMPTY_RULES,
+      styleKernelMode: 'kernel',
+      renderPlanMode: 'kernel',
+      fontAsset: testFontAsset(),
+    }),
+    (err) => err && err.name === 'AirAssemblyError' && typeof err.code === 'string',
+    'kernel-only assembly without unified core fails closed with typed AirAssemblyError',
+  );
+  assert.equal(
+    platform.__state.fetchCalls.some((url) => String(url).includes('audit_layout_kernel')),
+    false,
+    'no standalone layout kernel fetch attempted',
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -246,7 +239,7 @@ test('S5-7d assembly kernel clip resolves on unified core from StyleRecord v2 ro
     platform,
     doc,
     precompiledRules: EMPTY_RULES,
-    styleKernelMode: 'js',
+    styleKernelMode: 'kernel',
     renderPlanMode: 'kernel',
     fontAsset: testFontAsset(),
     unifiedCore: core,
@@ -296,7 +289,7 @@ test('S5-7d real boot loads the dist-v5 unified core and forwards it to the asse
         precompiledRules: EMPTY_RULES,
         keyframes: [],
         fontAsset: testFontAsset(),
-        styleKernelMode: 'js',
+        styleKernelMode: 'kernel',
         renderPlanMode: 'kernel',
       },
     });
