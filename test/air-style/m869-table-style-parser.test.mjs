@@ -1,6 +1,13 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import {
   TABLE_STYLE_INITIAL,
   TABLE_STYLE_PROPS,
@@ -12,6 +19,25 @@ import {
   parseEmptyCells,
   parseTableLayout,
 } from '../../src/air-style/table-style.mjs';
+
+// M160 VALCUT VC1: border-spacing lengths evaluate through the bound value
+// core adapter (no JS fallback). Bind the real unified core wasm for these
+// tests and restore the previous provider afterwards.
+const wasmModule = new WebAssembly.Module(
+  new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+);
+const wasmInstance = new WebAssembly.Instance(wasmModule, {});
+const adapter = createValueCoreAdapter({
+  exports: wasmInstance.exports,
+  memory: wasmInstance.exports.memory,
+});
+const initialProvider = getValueCoreAdapterProvider();
+before(() => {
+  setValueCoreAdapterProvider(() => adapter);
+});
+after(() => {
+  setValueCoreAdapterProvider(initialProvider);
+});
 
 test('table keyword parsers normalize case and reject unknown values', () => {
   assert.equal(parseTableLayout('auto'), 'auto');
