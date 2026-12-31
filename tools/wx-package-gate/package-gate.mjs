@@ -79,12 +79,12 @@ export const AUDIT_WASM_PLACEMENT_MODE = 'core';
 
 // M92/M196/M223/M232/M256/M289/M349/M367/M375/M386/M485/M518/M531/M545: pinned
 // final-form export surface for the single unified core (ABI 5 only, dist-v5:
-// 298 required / 300 allowed — 295 namespace functions incl. the 104 additive v5
+// 322 required / 322 allowed — 319 namespace functions incl. the 128 additive v5
 // slice exports + 2 core ABI exports + memory required; __data_end/__heap_base
 // allowed but optional; the 3 style content-info exports air_style_content_count
 // / _len / _ptr are required namespace exports; render namespace 101 = 55 v3 +
 // 13 filters/groups + 5 resources/image-item + 28 v5 slice exports; layout
-// namespace 54; style namespace 77 = 20 v4 + 13 selector + 11 values-parse + 9
+// namespace 54; style namespace 101 = 20 v4 + 13 selector + 11 values-parse + 9
 // values-parse-ext + 11 inline-parse + 3 inline-parse-ext + 2 clip-geometry-box
 // refbox map + 8 computed-extras SCX1/SCR1; M545:
 // the clip-parse-box-probe test probe air_style_clip_parse_box_kind is NOT
@@ -298,8 +298,8 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
 // M485: unified core ABI 5 contract pinned at gate level (mirrors wx-wasm-loader
 // WX_WASM_CORE_ABI_VERSION / WX_WASM_CORE_CAPABILITY_MASK /
 // WX_WASM_CORE_REQUIRED_CAPABILITY_MASK; self-contained literal). ABI 5 is
-// strictly additive over v4: 295 namespace exports (the 191 v4 names + the 104
-// additive v5 slice exports) + 2 core ABI + memory = 298 required / 300
+// strictly additive over v4: 319 namespace exports (the 191 v4 names + the 128
+// additive v5 slice exports) + 2 core ABI + memory = 322 required / 322
 // allowed; caps known/required 0x7ffffffe (every linked v5 bit). ABI 4
 // (dist-v4) and ABI v3/v2/v1 cores fail closed with
 // AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH.
@@ -313,7 +313,7 @@ export const AUDIT_CORE_FINAL_FORM_ABI_VERSION_V5 = AUDIT_CORE_FINAL_FORM_ABI_VE
 export const AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK_V5 = AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK;
 export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES_V5 = AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES;
 
-// M418/M442/M456/M518/M531/M545: the 95 additive core ABI v5 slice exports
+// M418/M442/M456/M518/M531/M545/M142: the 119 additive core ABI v5 slice exports
 // (5 layout text-layout-v1 + 4 layout sticky-v1, 8 style selector-parse + 5
 // style selector-query + 11 style values-parse + 9 style values-parse-ext +
 // 11 style inline-parse + 3 style inline-parse-ext + 2 style clip-geometry-box
@@ -321,24 +321,68 @@ export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES_V5 = AUDIT_CORE_FINAL_F
 // 6 SVG svg-query, 3 font-shaper atlas-plan). M545: the clip-parse-box-probe
 // test probe air_style_clip_parse_box_kind is not compiled into the core.
 const AUDIT_CORE_V5_ADDITIVE_EXPORT_NAMES = Object.freeze([
-  'air_style_extras_stride_u32',
-  'air_style_extras_ptr',
-  'air_style_extras_len',
-  'air_style_extras_count',
-  'air_style_custom_props_stride_u32',
-  'air_style_custom_props_ptr',
-  'air_style_custom_props_len',
-  'air_style_custom_props_count',
   'air_layout_set_math_expressions',
+  'air_layout_sticky_disp_count',
+  'air_layout_sticky_disp_ptr',
+  'air_layout_sticky_disp_stride_u32',
+  'air_layout_sticky_set_scroll',
   'air_layout_text_abi_version',
   'air_layout_text_break_opportunities',
   'air_layout_text_cluster_boundaries',
   'air_layout_text_kinsoku_intervals',
   'air_layout_text_measure',
-  'air_layout_sticky_disp_count',
-  'air_layout_sticky_disp_ptr',
-  'air_layout_sticky_disp_stride_u32',
-  'air_layout_sticky_set_scroll',
+  'air_render_bg_conic_count',
+  'air_render_bg_conic_ptr',
+  'air_render_bg_conic_stride_floats',
+  'air_render_bg_geometry_count',
+  'air_render_bg_geometry_ptr',
+  'air_render_bg_geometry_stride_floats',
+  'air_render_bg_layer_info_count',
+  'air_render_bg_layer_info_ptr',
+  'air_render_bg_layer_info_stride_floats',
+  'air_render_clip_refbox_stride_u32',
+  'air_render_filter_matrix_count',
+  'air_render_filter_matrix_ptr',
+  'air_render_filter_matrix_stride_floats',
+  'air_render_filter_step_matrix_count',
+  'air_render_filter_step_matrix_ptr',
+  'air_render_filter_step_matrix_stride_floats',
+  'air_render_group_blur_outset',
+  'air_render_group_bounds_abi_version',
+  'air_render_group_bounds_compute',
+  'air_render_group_bounds_in_stride_floats',
+  'air_render_group_bounds_max_dimension',
+  'air_render_group_bounds_out_stride_floats',
+  'air_render_group_shadow_outset',
+  'air_render_item_instance_range_count',
+  'air_render_item_instance_range_ptr',
+  'air_render_item_instance_range_stride_u32',
+  'air_render_set_clip_refbox',
+  'air_render_set_context',
+  'air_style_clip_refbox_map_len',
+  'air_style_clip_refbox_map_ptr',
+  'air_style_custom_props_count',
+  'air_style_custom_props_len',
+  'air_style_custom_props_ptr',
+  'air_style_custom_props_stride_u32',
+  'air_style_extras_count',
+  'air_style_extras_len',
+  'air_style_extras_ptr',
+  'air_style_extras_stride_u32',
+  'air_style_inline_abi_version',
+  'air_style_inline_entry_count',
+  'air_style_inline_entry_ptr',
+  'air_style_inline_entry_stride_u32',
+  'air_style_inline_error_code',
+  'air_style_inline_is_dynamic',
+  'air_style_inline_parse_css_text',
+  'air_style_inline_serialize_entries',
+  'air_style_inline_serialize_result_len',
+  'air_style_inline_serialize_result_ptr',
+  'air_style_inline_set_property',
+  'air_style_inline_text_pool_len',
+  'air_style_inline_text_pool_ptr',
+  'air_style_inline_validate_longhand',
   'air_style_selector_abi_version',
   'air_style_selector_error_code',
   'air_style_selector_error_message_len',
@@ -353,69 +397,49 @@ const AUDIT_CORE_V5_ADDITIVE_EXPORT_NAMES = Object.freeze([
   'air_style_selector_query_result_count',
   'air_style_selector_query_result_ptr',
   'air_style_value_abi_version',
+  'air_style_value_decompose_affine_percent_calc',
   'air_style_value_error_code',
-  'air_style_value_parse_color',
-  'air_style_value_parse_filter',
-  'air_style_value_parse_length',
-  'air_style_value_parse_transform',
-  'air_style_value_result_count',
-  'air_style_value_result_ptr',
-  'air_style_value_result_stride',
-  'air_style_value_text_len',
-  'air_style_value_text_ptr',
-  'air_style_inline_abi_version',
-  'air_style_inline_entry_count',
-  'air_style_inline_entry_ptr',
-  'air_style_inline_entry_stride_u32',
-  'air_style_inline_error_code',
-  'air_style_inline_is_dynamic',
-  'air_style_inline_parse_css_text',
-  'air_style_inline_set_property',
-  'air_style_inline_text_pool_len',
-  'air_style_inline_text_pool_ptr',
-  'air_style_inline_validate_longhand',
-  'air_style_inline_serialize_entries',
-  'air_style_inline_serialize_result_len',
-  'air_style_inline_serialize_result_ptr',
+  'air_style_value_evaluate_calc',
+  'air_style_value_evaluate_timing_function',
+  'air_style_value_expand_shorthand',
+  'air_style_value_is_valid_isolation',
+  'air_style_value_is_valid_mix_blend_mode',
+  'air_style_value_is_valid_text_decoration',
+  'air_style_value_normalize_grid_line',
+  'air_style_value_parse_alignment_keyword',
+  'air_style_value_parse_animation_longhands',
   'air_style_value_parse_animation_shorthand',
+  'air_style_value_parse_background_image_layers',
   'air_style_value_parse_background_position',
   'air_style_value_parse_background_size',
   'air_style_value_parse_clip_path',
+  'air_style_value_parse_color',
+  'air_style_value_parse_css_content',
+  'air_style_value_parse_filter',
+  'air_style_value_parse_flex_basis',
   'air_style_value_parse_font_style',
+  'air_style_value_parse_font_variant_numeric',
   'air_style_value_parse_gradient',
+  'air_style_value_parse_grid_auto_flow',
+  'air_style_value_parse_grid_track_list',
+  'air_style_value_parse_keyframes',
+  'air_style_value_parse_length',
   'air_style_value_parse_object_position',
   'air_style_value_parse_shadow_list',
+  'air_style_value_parse_transform',
+  'air_style_value_parse_transition_longhands',
   'air_style_value_parse_transition_shorthand',
-  'air_style_clip_refbox_map_len',
-  'air_style_clip_refbox_map_ptr',
-  'air_render_bg_geometry_count',
-  'air_render_bg_geometry_ptr',
-  'air_render_bg_geometry_stride_floats',
-  'air_render_bg_layer_info_count',
-  'air_render_bg_layer_info_ptr',
-  'air_render_bg_layer_info_stride_floats',
-  'air_render_clip_refbox_stride_u32',
-  'air_render_filter_matrix_count',
-  'air_render_filter_matrix_ptr',
-  'air_render_filter_matrix_stride_floats',
-  'air_render_item_instance_range_count',
-  'air_render_item_instance_range_ptr',
-  'air_render_item_instance_range_stride_u32',
-  'air_render_set_clip_refbox',
-  'air_render_set_context',
-  'air_render_bg_conic_count',
-  'air_render_bg_conic_ptr',
-  'air_render_bg_conic_stride_floats',
-  'air_render_filter_step_matrix_count',
-  'air_render_filter_step_matrix_ptr',
-  'air_render_filter_step_matrix_stride_floats',
-  'air_render_group_blur_outset',
-  'air_render_group_bounds_abi_version',
-  'air_render_group_bounds_compute',
-  'air_render_group_bounds_in_stride_floats',
-  'air_render_group_bounds_max_dimension',
-  'air_render_group_bounds_out_stride_floats',
-  'air_render_group_shadow_outset',
+  'air_style_value_resolve_clip_path',
+  'air_style_value_resolve_length',
+  'air_style_value_resolve_vars',
+  'air_style_value_result_count',
+  'air_style_value_result_ptr',
+  'air_style_value_result_stride',
+  'air_style_value_sample_animation_progress',
+  'air_style_value_serialize_animation_shorthand',
+  'air_style_value_serialize_transition_shorthand',
+  'air_style_value_text_len',
+  'air_style_value_text_ptr',
   'air_svg_query_abi_version',
   'air_svg_query_input_ensure',
   'air_svg_query_last_status',
@@ -427,9 +451,9 @@ const AUDIT_CORE_V5_ADDITIVE_EXPORT_NAMES = Object.freeze([
   'fs_atlas_plan_output_ptr',
 ]);
 
-// M485/M545: the audit-core ABI 5 namespace surface = the 191 v4 base namespace
-// names (AUDIT_CORE_NAMESPACE_EXPORT_NAMES) + the 104 additive v5 slice exports
-// = 295 names.
+// M485/M545/M142: the audit-core ABI 5 namespace surface = the 191 v4 base
+// namespace names (AUDIT_CORE_NAMESPACE_EXPORT_NAMES) + the 128 additive v5
+// slice exports = 319 names.
 const AUDIT_CORE_V5_NAMESPACE_EXPORT_NAMES = Object.freeze([
   ...AUDIT_CORE_NAMESPACE_EXPORT_NAMES,
   ...AUDIT_CORE_V5_ADDITIVE_EXPORT_NAMES,
@@ -451,7 +475,7 @@ function pinnedExports(allNames, requiredNames, abiPin = null) {
 }
 
 // M418/M442/M456/M485/M518/M531/M545: ABI 5 final-form profile — the only
-// profile (295 namespace exports + 2 core ABI + memory = 298 required / 298
+// profile (319 namespace exports + 2 core ABI + memory = 322 required / 322
 // allowed, 0 linker globals; caps known+required 0x7ffffffe).
 const AUDIT_CORE_FINAL_FORM_CORE_V5 = pinnedExports(
   [...AUDIT_CORE_V5_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory'],
@@ -698,7 +722,7 @@ export function validateWasmModuleFinalForm(bytes, expected = {}) {
   // M485 ABI 5-only final form: when the expectation carries `abiProfiles`
   // (map of core ABI version -> pinned profile), the module is instantiated
   // once and its air_core_abi_version() probe selects the exact profile. The
-  // map holds only ABI 5 (298 required / 300 allowed / caps known+required
+  // map holds only ABI 5 (322 required / 322 allowed / caps known+required
   // 0x7ffffffe, dist-v5); any other ABI version (v4/v3/v2/v1) fails closed.
   const abiProfiles = rawExpectation.abiProfiles !== undefined && rawExpectation.abiProfiles !== null
     ? rawExpectation.abiProfiles

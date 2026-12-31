@@ -275,3 +275,9 @@ pub mod values_ext;
 // default-profile source line layout stays byte-stable).
 #[cfg(feature = "inline-parse-ext")]
 pub mod inline_ext;
+
+// M142 VALABI: share the anim kernel's easing engine source via `#[path]`
+// (easing.rs is self-contained: no crate:: references) so the style kernel can
+// evaluate timing functions without a Cargo dependency cycle.
+#[path = "../../audit-anim-kernel/src/easing.rs"]
+pub mod easing;

@@ -1108,3 +1108,1491 @@ pub fn parse_transition_shorthand_record(text: &str) -> u32 {
 pub fn text_bytes_len() -> usize {
     abi_state::text().len()
 }
+
+// ---------------------------------------------------------------------------
+// M142 VALABI: 24 value-kernel records (evaluate/resolve/expand/serialize/...)
+// ---------------------------------------------------------------------------
+
+use crate::grid::{normalize_grid_line, parse_grid_auto_flow, parse_grid_track_list, GridTrack, RepeatCount};
+use crate::values::{
+    decompose_affine_percent_calc, evaluate_calc, evaluate_timing_function_value, expand_shorthand,
+    is_valid_isolation, is_valid_mix_blend_mode, is_valid_text_decoration,
+    parse_alignment_keyword, parse_animation_longhands, parse_background_image_layers,
+    parse_flex_basis, parse_font_variant_numeric, parse_keyframes, parse_transition_longhands,
+    resolve_clip_path, resolve_length, resolve_vars_with_table, sample_animation_progress,
+    serialize_animation_shorthand, serialize_transition_shorthand, AnimationRecord, FlexBasis,
+    Length, ResolveBox, ResolvedClipPath, SampleDirection, SampleFillMode, SampleSpec,
+    TransitionRecord,
+};
+
+use std::collections::HashMap;
+
+/// `R16_F64`: `[flags u32, reserved u32, value f64 lo, hi]` (16 bytes).
+pub const F64_WORDS: usize = 4;
+pub const F64_STRIDE: u32 = 16;
+/// `R24_DECOMP`: `[flags=1, 0, pct f64 lo, hi, px f64 lo, hi]` (24 bytes).
+pub const DECOMP_WORDS: usize = 6;
+pub const DECOMP_STRIDE: u32 = 24;
+/// `R16_BOOL`: `[valid u32, 0, 0, 0]` (16 bytes).
+pub const BOOL_WORDS: usize = 4;
+pub const BOOL_STRIDE: u32 = 16;
+/// `R16_STR`: `[off u32, len u32, 0, 0]` (16 bytes).
+pub const STR_WORDS: usize = 4;
+pub const STR_STRIDE: u32 = 16;
+/// `R32_SAMPLE`: `[flags, phaseCode, 0, progress f64 lo,hi, iteration f64 lo,hi, 0]`.
+pub const SAMPLE_WORDS: usize = 8;
+pub const SAMPLE_STRIDE: u32 = 32;
+/// `R32_CONTENT` record stride: 8 words (32 bytes).
+pub const CONTENT_WORDS: usize = 8;
+pub const CONTENT_STRIDE: u32 = 32;
+/// Tagged keyframes / clip-path stream record stride: 6 words (24 bytes).
+pub const TAGGED_WORDS: usize = 6;
+pub const TAGGED_STRIDE: u32 = 24;
+/// `background_image_layers` layer stride: 4 header words + gradient record.
+pub const BG_IMAGE_HEADER_WORDS: usize = 4;
+pub const BG_IMAGE_WORDS: usize = BG_IMAGE_HEADER_WORDS + GRADIENT_WORDS;
+pub const BG_IMAGE_STRIDE: u32 = (BG_IMAGE_WORDS * 4) as u32;
+/// `grid_track_list` tagged record stride: 8 words (32 bytes).
+pub const GRID_TRACK_WORDS: usize = 8;
+pub const GRID_TRACK_STRIDE: u32 = 32;
+pub const MAX_GRID_TRACK_RECORDS: usize = 1024;
+/// `serialize_animation_shorthand` input record: 18 words (72 bytes).
+pub const SER_ANIM_WORDS: usize = 18;
+pub const SER_ANIM_BYTES: usize = SER_ANIM_WORDS * 4;
+/// `serialize_transition_shorthand` input record: 10 words (40 bytes).
+pub const SER_TRANS_WORDS: usize = 10;
+pub const SER_TRANS_BYTES: usize = SER_TRANS_WORDS * 4;
+/// `sample_animation_progress` input blob header: 12 words (48 bytes).
+pub const SAMPLE_SPEC_WORDS: usize = 12;
+pub const SAMPLE_SPEC_BYTES: usize = SAMPLE_SPEC_WORDS * 4;
+/// `parse_flex_basis` record stride: 4 words (16 bytes).
+pub const FLEX_BASIS_WORDS: usize = 4;
+pub const FLEX_BASIS_STRIDE: u32 = 16;
+/// Maximum shorthand expansion / longhand list / keyframes records.
+pub const MAX_EXPAND_RECORDS: usize = 256;
+pub const MAX_FONT_VARIANT_TOKENS: usize = 32;
+pub const MAX_KEYFRAMES_RECORDS: usize = 4096;
+pub const MAX_GRID_TRACK_RECORDS_LIMIT: usize = MAX_GRID_TRACK_RECORDS;
+
+pub const FLEX_KIND_AUTO: u32 = 1;
+pub const FLEX_KIND_CONTENT: u32 = 2;
+pub const FLEX_KIND_LENGTH: u32 = 3;
+pub const FLEX_KIND_CALC: u32 = 4;
+
+pub const GRID_TRACK_KIND_AUTO: u32 = 1;
+pub const GRID_TRACK_KIND_MIN_CONTENT: u32 = 2;
+pub const GRID_TRACK_KIND_MAX_CONTENT: u32 = 3;
+pub const GRID_TRACK_KIND_LENGTH: u32 = 4;
+pub const GRID_TRACK_KIND_FR: u32 = 5;
+pub const GRID_TRACK_KIND_MINMAX: u32 = 6;
+pub const GRID_TRACK_KIND_FIT_CONTENT: u32 = 7;
+pub const GRID_TRACK_KIND_REPEAT: u32 = 8;
+pub const GRID_TRACK_KIND_LINE_NAMES: u32 = 9;
+pub const GRID_TRACK_KIND_NAME: u32 = 10;
+
+pub const REPEAT_COUNT_INTEGER: u32 = 0;
+pub const REPEAT_COUNT_AUTO_FILL: u32 = 1;
+pub const REPEAT_COUNT_AUTO_FIT: u32 = 2;
+
+pub const CLIP_TAG_HEADER: u32 = 1;
+pub const CLIP_TAG_SCALAR: u32 = 2;
+pub const CLIP_TAG_POINT: u32 = 3;
+
+pub const SAMPLE_FLAG_PRESENT: u32 = 1;
+
+pub const SAMPLE_DIRECTION_NORMAL: u32 = 1;
+pub const SAMPLE_DIRECTION_REVERSE: u32 = 2;
+pub const SAMPLE_DIRECTION_ALTERNATE: u32 = 3;
+pub const SAMPLE_DIRECTION_ALTERNATE_REVERSE: u32 = 4;
+
+pub const SAMPLE_FILL_NONE: u32 = 1;
+pub const SAMPLE_FILL_FORWARDS: u32 = 2;
+pub const SAMPLE_FILL_BACKWARDS: u32 = 3;
+pub const SAMPLE_FILL_BOTH: u32 = 4;
+
+fn f64_words(value: f64) -> (u32, u32) {
+    let v = if value == 0.0 { 0.0 } else { value };
+    let bits = v.to_bits();
+    ((bits & 0xffff_ffff) as u32, (bits >> 32) as u32)
+}
+
+fn push_f64(out: &mut Vec<u32>, value: f64) -> Result<(), u32> {
+    if !value.is_finite() {
+        return Err(VALUE_ERR_LIMIT);
+    }
+    let (lo, hi) = f64_words(value);
+    out.push(lo);
+    out.push(hi);
+    Ok(())
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    if offset + 4 > bytes.len() {
+        return None;
+    }
+    Some(u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ]))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    if offset + 8 > bytes.len() {
+        return None;
+    }
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(&bytes[offset..offset + 8]);
+    Some(u64::from_le_bytes(buf))
+}
+
+fn read_f64_le(bytes: &[u8], offset: usize) -> Option<f64> {
+    read_u64_le(bytes, offset).map(f64::from_bits)
+}
+
+fn read_text_span(bytes: &[u8], offset: usize, len: usize) -> Option<&str> {
+    let end = offset.checked_add(len)?;
+    if end > bytes.len() {
+        return None;
+    }
+    std::str::from_utf8(&bytes[offset..end]).ok()
+}
+
+fn validate_blob_header(bytes: &[u8], header_words: usize) -> Option<()> {
+    if bytes.len() < header_words * 4 {
+        return None;
+    }
+    Some(())
+}
+
+fn length_unit_from_code(code: u32) -> Option<LenUnit> {
+    match code {
+        LEN_UNIT_PX => Some(LenUnit::Px),
+        LEN_UNIT_EM => Some(LenUnit::Em),
+        LEN_UNIT_REM => Some(LenUnit::Rem),
+        LEN_UNIT_CH => Some(LenUnit::Ch),
+        LEN_UNIT_PERCENT => Some(LenUnit::Percent),
+        LEN_UNIT_VW => Some(LenUnit::Vw),
+        LEN_UNIT_VH => Some(LenUnit::Vh),
+        LEN_UNIT_AUTO => Some(LenUnit::Auto),
+        LEN_UNIT_NONE => Some(LenUnit::None),
+        LEN_UNIT_CALC => Some(LenUnit::Calc),
+        _ => None,
+    }
+}
+
+/// `evaluate_calc` record: `R16_F64` (`flags` bit0 = `is_length`).
+pub fn evaluate_calc_record(text: &str, ctx: &LengthCtx) -> u32 {
+    if trim_ws(text).is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_evaluate_calc(text, ctx))
+}
+
+fn build_evaluate_calc(
+    text: &str,
+    ctx: &LengthCtx,
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    let result = evaluate_calc(text, ctx).ok_or(VALUE_ERR_INVALID)?;
+    let mut record = vec![if result.is_length { 1u32 } else { 0u32 }, 0];
+    push_f64(&mut record, result.value)?;
+    Ok((record, 1, F64_STRIDE, Vec::new()))
+}
+
+/// `resolve_length` record: `R16_F64` (`flags = 1`, value = resolved px).
+pub fn resolve_length_record(
+    text: &str,
+    unit_code: u32,
+    value: f64,
+    ctx: &LengthCtx,
+) -> u32 {
+    if !value.is_finite() {
+        abi_state::set_err(VALUE_ERR_LIMIT);
+        return VALUE_ERR_LIMIT;
+    }
+    let unit = match length_unit_from_code(unit_code) {
+        Some(u) => u,
+        None => {
+            abi_state::set_err(VALUE_ERR_INVALID);
+            return VALUE_ERR_INVALID;
+        }
+    };
+    if unit == LenUnit::Calc && trim_ws(text).is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_resolve_length(text, unit, value, ctx))
+}
+
+fn build_resolve_length(
+    text: &str,
+    unit: LenUnit,
+    value: f64,
+    ctx: &LengthCtx,
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    let expression = if unit == LenUnit::Calc {
+        trim_ws(text).to_string()
+    } else {
+        String::new()
+    };
+    let len = Length {
+        value,
+        unit,
+        expression,
+    };
+    let px = resolve_length(&len, ctx).ok_or(VALUE_ERR_INVALID)?;
+    let mut record = vec![1u32, 0];
+    push_f64(&mut record, px)?;
+    Ok((record, 1, F64_STRIDE, Vec::new()))
+}
+
+/// `resolve_vars` blob: `[u32 textLen, u32 entryCount, text, entries...]`.
+pub fn resolve_vars_record(blob: &[u8], max_depth: u32) -> u32 {
+    if blob.is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_resolve_vars(blob, max_depth as usize))
+}
+
+fn build_resolve_vars(
+    blob: &[u8],
+    max_depth: usize,
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    validate_blob_header(blob, 2).ok_or(VALUE_ERR_INVALID)?;
+    let text_len = read_u32_le(blob, 0).ok_or(VALUE_ERR_INVALID)? as usize;
+    let entry_count = read_u32_le(blob, 4).ok_or(VALUE_ERR_INVALID)? as usize;
+    if entry_count > 4096 {
+        return Err(VALUE_ERR_LIMIT);
+    }
+    let text = read_text_span(blob, 8, text_len).ok_or(VALUE_ERR_INVALID)?;
+    let mut cursor = 8 + text_len;
+    let mut table: HashMap<String, String> = HashMap::new();
+    for _ in 0..entry_count {
+        let name_len = read_u32_le(blob, cursor).ok_or(VALUE_ERR_INVALID)? as usize;
+        let value_len = read_u32_le(blob, cursor + 4).ok_or(VALUE_ERR_INVALID)? as usize;
+        cursor += 8;
+        let name = read_text_span(blob, cursor, name_len).ok_or(VALUE_ERR_INVALID)?;
+        cursor += name_len;
+        let value = read_text_span(blob, cursor, value_len).ok_or(VALUE_ERR_INVALID)?;
+        cursor += value_len;
+        table.insert(name.to_string(), value.to_string());
+    }
+    if cursor != blob.len() {
+        return Err(VALUE_ERR_INVALID);
+    }
+    let resolved = resolve_vars_with_table(text, &table, max_depth).ok_or(VALUE_ERR_INVALID)?;
+    let mut text_buf = TextBuf::new();
+    let (off, len) = text_buf.push(&resolved).ok_or(VALUE_ERR_LIMIT)?;
+    let record = vec![off, len, 0, 0];
+    Ok((record, 1, STR_STRIDE, text_buf.bytes))
+}
+
+/// `expand_shorthand` blob: `[u32 propLen, u32 valueLen, prop, value]`.
+pub fn expand_shorthand_record(blob: &[u8]) -> u32 {
+    if blob.is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_expand_shorthand(blob))
+}
+
+fn build_expand_shorthand(
+    blob: &[u8],
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    validate_blob_header(blob, 2).ok_or(VALUE_ERR_INVALID)?;
+    let prop_len = read_u32_le(blob, 0).ok_or(VALUE_ERR_INVALID)? as usize;
+    let value_len = read_u32_le(blob, 4).ok_or(VALUE_ERR_INVALID)? as usize;
+    let prop = read_text_span(blob, 8, prop_len).ok_or(VALUE_ERR_INVALID)?;
+    let value = read_text_span(blob, 8 + prop_len, value_len).ok_or(VALUE_ERR_INVALID)?;
+    if 8 + prop_len + value_len != blob.len() {
+        return Err(VALUE_ERR_INVALID);
+    }
+    let expanded = expand_shorthand(prop, value, None).ok_or(VALUE_ERR_INVALID)?;
+    if expanded.len() > MAX_EXPAND_RECORDS {
+        return Err(VALUE_ERR_LIMIT);
+    }
+    let mut text_buf = TextBuf::new();
+    let mut records: Vec<u32> = Vec::with_capacity(expanded.len() * STR_WORDS);
+    for (key, val) in &expanded {
+        let (k_off, k_len) = text_buf.push(key).ok_or(VALUE_ERR_LIMIT)?;
+        let (v_off, v_len) = text_buf.push(val).ok_or(VALUE_ERR_LIMIT)?;
+        records.extend_from_slice(&[k_off, k_len, v_off, v_len]);
+    }
+    Ok((records, expanded.len() as u32, STR_STRIDE, text_buf.bytes))
+}
+
+/// `decompose_affine_percent_calc` record: `R24_DECOMP` (`[1, 0, pct f64, px f64]`).
+pub fn decompose_affine_percent_calc_record(text: &str, ctx: &LengthCtx) -> u32 {
+    if trim_ws(text).is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_decompose_affine(text, ctx))
+}
+
+fn build_decompose_affine(
+    text: &str,
+    ctx: &LengthCtx,
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    let (pct, px) = decompose_affine_percent_calc(text, ctx).ok_or(VALUE_ERR_INVALID)?;
+    let mut record = vec![1u32, 0];
+    push_f64(&mut record, pct)?;
+    push_f64(&mut record, px)?;
+    Ok((record, 1, DECOMP_STRIDE, Vec::new()))
+}
+
+/// `parse_background_image_layers` record: 300-word layer records (1200 bytes).
+pub fn parse_background_image_layers_record(text: &str, current: Option<Color>) -> u32 {
+    if trim_ws(text).is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_background_image_layers(text, current))
+}
+
+fn build_gradient_into(
+    record: &mut [u32],
+    base: usize,
+    gradient: &crate::values::Gradient,
+    text_buf: &mut TextBuf,
+) -> Result<(), u32> {
+    record[base] = match gradient.kind {
+        crate::values::GradientType::Linear => GRADIENT_KIND_LINEAR,
+        crate::values::GradientType::Radial => GRADIENT_KIND_RADIAL,
+        crate::values::GradientType::Conic => GRADIENT_KIND_CONIC,
+    };
+    record[base + 1] = if gradient.repeating { 1 } else { 0 };
+    if let Some(angle) = gradient.angle {
+        record[base + 2] = 1;
+        record[base + 3] = f32_bits(angle).ok_or(VALUE_ERR_LIMIT)?;
+    }
+    match &gradient.descriptor {
+        Some(descriptor) => {
+            let (off, len) = text_buf.push(descriptor).ok_or(VALUE_ERR_LIMIT)?;
+            record[base + 4] = off;
+            record[base + 5] = len;
+        }
+        None => record[base + 4] = NO_TEXT,
+    }
+    record[base + 6] = gradient.stops.len() as u32;
+    for slot in 0..MAX_GRADIENT_STOPS {
+        record[base + GRADIENT_HEADER_WORDS + slot * GRADIENT_STOP_WORDS + 7] = NO_TEXT;
+    }
+    for (i, stop) in gradient.stops.iter().enumerate() {
+        let b = base + GRADIENT_HEADER_WORDS + i * GRADIENT_STOP_WORDS;
+        let color = stop.color;
+        record[b] = f32_bits(color.r).ok_or(VALUE_ERR_LIMIT)?;
+        record[b + 1] = f32_bits(color.g).ok_or(VALUE_ERR_LIMIT)?;
+        record[b + 2] = f32_bits(color.b).ok_or(VALUE_ERR_LIMIT)?;
+        record[b + 3] = f32_bits(color.a).ok_or(VALUE_ERR_LIMIT)?;
+        if let Some(position) = stop.position {
+            record[b + 4] = 1;
+            record[b + 5] = f32_bits(position).ok_or(VALUE_ERR_LIMIT)?;
+        } else if let Some(length) = &stop.length {
+            record[b + 4] = 2;
+            let value = if length.unit == LenUnit::Calc {
+                0.0
+            } else {
+                length.value
+            };
+            record[b + 5] = f32_bits(value).ok_or(VALUE_ERR_LIMIT)?;
+            record[b + 6] = length_unit_code(&length.unit);
+            if length.unit == LenUnit::Calc {
+                let (off, len) = text_buf.push(&length.expression).ok_or(VALUE_ERR_LIMIT)?;
+                record[b + 7] = off;
+                record[b + 8] = len;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_background_image_layers(
+    text: &str,
+    current: Option<Color>,
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    if let Some(cur) = current {
+        if !color_finite(&cur) {
+            return Err(VALUE_ERR_INVALID);
+        }
+    }
+    let layers = parse_background_image_layers(text, current).ok_or(VALUE_ERR_INVALID)?;
+    if layers.len() > MAX_SHORTHAND_RECORDS {
+        return Err(VALUE_ERR_LIMIT);
+    }
+    let mut text_buf = TextBuf::new();
+    let mut records: Vec<u32> = Vec::with_capacity(layers.len() * BG_IMAGE_WORDS);
+    for layer in &layers {
+        let mut record = vec![0u32; BG_IMAGE_WORDS];
+        match layer {
+            crate::values::BgImageLayer::Url(url) => {
+                let (off, len) = text_buf.push(url).ok_or(VALUE_ERR_LIMIT)?;
+                record[0] = 1;
+                record[1] = off;
+                record[2] = len;
+                record[3] = 0;
+                for slot in 0..MAX_GRADIENT_STOPS {
+                    record[BG_IMAGE_HEADER_WORDS + GRADIENT_HEADER_WORDS
+                        + slot * GRADIENT_STOP_WORDS
+                        + 7] = NO_TEXT;
+                }
+            }
+            crate::values::BgImageLayer::Gradient(gradient) => {
+                if gradient.stops.len() > MAX_GRADIENT_STOPS {
+                    return Err(VALUE_ERR_LIMIT);
+                }
+                record[0] = 2;
+                record[1] = NO_TEXT;
+                record[2] = 0;
+                record[3] = 0;
+                build_gradient_into(&mut record, BG_IMAGE_HEADER_WORDS, gradient, &mut text_buf)?;
+            }
+        }
+        records.extend_from_slice(&record);
+    }
+    Ok((
+        records,
+        layers.len() as u32,
+        BG_IMAGE_STRIDE,
+        text_buf.bytes,
+    ))
+}
+
+/// `parse_keyframes` tagged stream: stride 24 bytes (6 words).
+pub fn parse_keyframes_record(text: &str) -> u32 {
+    if trim_ws(text).is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_parse_keyframes(text))
+}
+
+fn build_parse_keyframes(
+    text: &str,
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    let blocks = parse_keyframes(text).ok_or(VALUE_ERR_INVALID)?;
+    let mut text_buf = TextBuf::new();
+    let mut records: Vec<u32> = Vec::new();
+    let mut count = 0usize;
+    for block in &blocks {
+        let (name_off, name_len) = text_buf.push(&block.name).ok_or(VALUE_ERR_LIMIT)?;
+        records.extend_from_slice(&[
+            1u32,
+            name_off,
+            name_len,
+            block.frames.len() as u32,
+            0,
+            0,
+        ]);
+        count += 1;
+        for frame in &block.frames {
+            let (lo, hi) = f64_words(frame.offset);
+            records.extend_from_slice(&[
+                2u32,
+                lo,
+                hi,
+                frame.declarations.len() as u32,
+                0,
+                0,
+            ]);
+            count += 1;
+            for (key, val) in &frame.declarations {
+                let (k_off, k_len) = text_buf.push(key).ok_or(VALUE_ERR_LIMIT)?;
+                let (v_off, v_len) = text_buf.push(val).ok_or(VALUE_ERR_LIMIT)?;
+                records.extend_from_slice(&[3u32, k_off, k_len, v_off, v_len, 0]);
+                count += 1;
+            }
+        }
+        if count > MAX_KEYFRAMES_RECORDS {
+            return Err(VALUE_ERR_LIMIT);
+        }
+    }
+    Ok((records, count as u32, TAGGED_STRIDE, text_buf.bytes))
+}
+
+/// `resolve_clip_path` tagged stream: header + scalar + point records (24 B).
+pub fn resolve_clip_path_record(blob: &[u8], box_: &ResolveBox) -> u32 {
+    if blob.is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_resolve_clip_path(blob, box_))
+}
+
+fn decode_clip_length_at(blob: &[u8], text: &[u8], word_offset: usize) -> Option<ClipLength> {
+    let base = word_offset * 4;
+    let value_bits = read_u32_le(blob, base)?;
+    let unit_code = read_u32_le(blob, base + 4)?;
+    let calc_off = read_u32_le(blob, base + 8)?;
+    let calc_len = read_u32_le(blob, base + 12)?;
+    let unit = length_unit_from_code(unit_code)?;
+    let value = f32::from_bits(value_bits) as f64;
+    if !value.is_finite() {
+        return None;
+    }
+    let expression = if unit == LenUnit::Calc {
+        if calc_off == NO_TEXT || calc_len == 0 {
+            return None;
+        }
+        let bytes = text.get(calc_off as usize..(calc_off as usize).checked_add(calc_len as usize)?)?;
+        std::str::from_utf8(bytes).ok()?.to_string()
+    } else {
+        if calc_off != NO_TEXT || calc_len != 0 {
+            return None;
+        }
+        String::new()
+    };
+    Some(ClipLength {
+        value,
+        unit,
+        expression,
+    })
+}
+
+fn decode_clip_value_at(blob: &[u8], text: &[u8], word_offset: usize) -> Option<ClipValue> {
+    let base = word_offset * 4;
+    let kind = read_u32_le(blob, base)?;
+    let keyword_code = read_u32_le(blob, base + 4)?;
+    let value_bits = read_u32_le(blob, base + 8)?;
+    let unit_code = read_u32_le(blob, base + 12)?;
+    let calc_off = read_u32_le(blob, base + 16)?;
+    let calc_len = read_u32_le(blob, base + 20)?;
+    let reserved6 = read_u32_le(blob, base + 24)?;
+    let reserved7 = read_u32_le(blob, base + 28)?;
+    if reserved6 != 0 || reserved7 != 0 {
+        return None;
+    }
+    let keyword_of = |code: u32| -> Option<String> {
+        match code {
+            CLIP_KEYWORD_LEFT => Some("left".to_string()),
+            CLIP_KEYWORD_RIGHT => Some("right".to_string()),
+            CLIP_KEYWORD_TOP => Some("top".to_string()),
+            CLIP_KEYWORD_BOTTOM => Some("bottom".to_string()),
+            CLIP_KEYWORD_CENTER => Some("center".to_string()),
+            CLIP_KEYWORD_CLOSEST_SIDE => Some("closest-side".to_string()),
+            CLIP_KEYWORD_FARTHEST_SIDE => Some("farthest-side".to_string()),
+            CLIP_KEYWORD_CLOSEST_CORNER => Some("closest-corner".to_string()),
+            CLIP_KEYWORD_FARTHEST_CORNER => Some("farthest-corner".to_string()),
+            _ => None,
+        }
+    };
+    let value = f32::from_bits(value_bits) as f64;
+    if !value.is_finite() {
+        return None;
+    }
+    match kind {
+        CLIP_VALUE_KEYWORD => {
+            if value != 0.0 || unit_code != 0 || calc_off != NO_TEXT || calc_len != 0 {
+                return None;
+            }
+            Some(ClipValue::Keyword(keyword_of(keyword_code)?))
+        }
+        CLIP_VALUE_LENGTH => {
+            if keyword_code != 0 {
+                return None;
+            }
+            let len = decode_clip_length_at(blob, text, word_offset + 2)?;
+            Some(ClipValue::Length(len))
+        }
+        CLIP_VALUE_KEYWORD_OFFSET => {
+            let keyword = keyword_of(keyword_code)?;
+            let len = decode_clip_length_at(blob, text, word_offset + 2)?;
+            Some(ClipValue::Offset {
+                keyword,
+                offset: len,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn decode_clip_shape(blob: &[u8], text: &[u8]) -> Option<ClipShape> {
+    let word = |i: usize| read_u32_le(blob, i * 4);
+    let shape_kind = word(0)?;
+    let fill_rule_code = word(2)?;
+    let point_count = word(3)? as usize;
+    let has_round = word(4)?;
+    let has_round_vertical = word(5)?;
+    for i in 6..16 {
+        if word(i)? != 0 {
+            return None;
+        }
+    }
+    match shape_kind {
+        CLIP_SHAPE_POLYGON => {
+            if fill_rule_code > 1 || has_round != 0 || has_round_vertical != 0 {
+                return None;
+            }
+            if point_count < 3 || point_count > MAX_CLIP_POINTS {
+                return None;
+            }
+            let mut points = Vec::with_capacity(point_count);
+            for i in 0..point_count {
+                let base = CLIP_POINT_BASE + i * CLIP_POINT_WORDS;
+                let x = decode_clip_length_at(blob, text, base)?;
+                let y = decode_clip_length_at(blob, text, base + CLIP_LENGTH_WORDS)?;
+                points.push((x, y));
+            }
+            Some(ClipShape::Polygon {
+                fill_rule: if fill_rule_code == 1 { "evenodd" } else { "nonzero" },
+                points,
+            })
+        }
+        CLIP_SHAPE_INSET => {
+            if fill_rule_code != 0 || point_count != 0 {
+                return None;
+            }
+            if has_round > 1 || has_round_vertical > 1 {
+                return None;
+            }
+            if has_round_vertical == 1 && has_round == 0 {
+                return None;
+            }
+            let top = decode_clip_length_at(blob, text, CLIP_INSET_BASE)?;
+            let right = decode_clip_length_at(blob, text, CLIP_INSET_BASE + 4)?;
+            let bottom = decode_clip_length_at(blob, text, CLIP_INSET_BASE + 8)?;
+            let left = decode_clip_length_at(blob, text, CLIP_INSET_BASE + 12)?;
+            let mut round_horizontal: Option<[ClipLength; 4]> = None;
+            let mut round_vertical: Option<[ClipLength; 4]> = None;
+            if has_round == 1 {
+                let mut h: Vec<ClipLength> = Vec::with_capacity(4);
+                for k in 0..4 {
+                    h.push(decode_clip_length_at(blob, text, CLIP_INSET_BASE + 16 + k * 4)?);
+                }
+                round_horizontal = Some([h[0].clone(), h[1].clone(), h[2].clone(), h[3].clone()]);
+                if has_round_vertical == 1 {
+                    let mut v: Vec<ClipLength> = Vec::with_capacity(4);
+                    for k in 0..4 {
+                        v.push(decode_clip_length_at(blob, text, CLIP_INSET_BASE + 32 + k * 4)?);
+                    }
+                    round_vertical = Some([v[0].clone(), v[1].clone(), v[2].clone(), v[3].clone()]);
+                }
+            }
+            Some(ClipShape::Inset {
+                top,
+                right,
+                bottom,
+                left,
+                round_horizontal,
+                round_vertical,
+            })
+        }
+        CLIP_SHAPE_CIRCLE => {
+            if fill_rule_code != 0
+                || point_count != 0
+                || has_round != 0
+                || has_round_vertical != 0
+            {
+                return None;
+            }
+            let radius = decode_clip_value_at(blob, text, CLIP_VALUE_BASE)?;
+            let position_x = decode_clip_value_at(blob, text, CLIP_VALUE_BASE + 24)?;
+            let position_y = decode_clip_value_at(blob, text, CLIP_VALUE_BASE + 32)?;
+            Some(ClipShape::Circle {
+                radius,
+                position_x,
+                position_y,
+            })
+        }
+        CLIP_SHAPE_ELLIPSE => {
+            if fill_rule_code != 0
+                || point_count != 0
+                || has_round != 0
+                || has_round_vertical != 0
+            {
+                return None;
+            }
+            let radius_x = decode_clip_value_at(blob, text, CLIP_VALUE_BASE + 8)?;
+            let radius_y = decode_clip_value_at(blob, text, CLIP_VALUE_BASE + 16)?;
+            let position_x = decode_clip_value_at(blob, text, CLIP_VALUE_BASE + 24)?;
+            let position_y = decode_clip_value_at(blob, text, CLIP_VALUE_BASE + 32)?;
+            Some(ClipShape::Ellipse {
+                radius_x,
+                radius_y,
+                position_x,
+                position_y,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn push_clip_scalar(records: &mut Vec<u32>, value: f64) -> Result<(), u32> {
+    let (lo, hi) = f64_words(value);
+    records.extend_from_slice(&[CLIP_TAG_SCALAR, lo, hi, 0, 0, 0]);
+    Ok(())
+}
+
+fn build_resolve_clip_path(
+    blob: &[u8],
+    box_: &ResolveBox,
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    if blob.len() < CLIP_STRIDE as usize {
+        return Err(VALUE_ERR_INVALID);
+    }
+    let (record, text) = blob.split_at(CLIP_STRIDE as usize);
+    let shape = decode_clip_shape(record, text).ok_or(VALUE_ERR_INVALID)?;
+    let resolved = resolve_clip_path(&shape, box_).ok_or(VALUE_ERR_INVALID)?;
+    let mut records: Vec<u32> = Vec::new();
+    let mut count = 0usize;
+    match resolved {
+        ResolvedClipPath::Polygon { fill_rule, points } => {
+            let fill_code = if fill_rule == "evenodd" { 1u32 } else { 0u32 };
+            records.extend_from_slice(&[
+                CLIP_TAG_HEADER,
+                1,
+                fill_code,
+                points.len() as u32,
+                0,
+                0,
+            ]);
+            count += 1;
+            for (x, y) in &points {
+                let (x_lo, x_hi) = f64_words(*x);
+                let (y_lo, y_hi) = f64_words(*y);
+                records.extend_from_slice(&[CLIP_TAG_POINT, x_lo, x_hi, y_lo, y_hi, 0]);
+                count += 1;
+            }
+        }
+        ResolvedClipPath::Inset {
+            top,
+            right,
+            bottom,
+            left,
+            round,
+        } => {
+            let item_count = match &round {
+                Some(_) => 12u32,
+                None => 4u32,
+            };
+            records.extend_from_slice(&[CLIP_TAG_HEADER, 2, 0, item_count, 0, 0]);
+            count += 1;
+            for value in [top, right, bottom, left] {
+                push_clip_scalar(&mut records, value)?;
+                count += 1;
+            }
+            if let Some((horizontal, vertical)) = round {
+                for value in horizontal {
+                    push_clip_scalar(&mut records, value)?;
+                    count += 1;
+                }
+                for value in vertical {
+                    push_clip_scalar(&mut records, value)?;
+                    count += 1;
+                }
+            }
+        }
+        ResolvedClipPath::Circle {
+            radius,
+            center_x,
+            center_y,
+        } => {
+            records.extend_from_slice(&[CLIP_TAG_HEADER, 3, 0, 3, 0, 0]);
+            count += 1;
+            for value in [radius, center_x, center_y] {
+                push_clip_scalar(&mut records, value)?;
+                count += 1;
+            }
+        }
+        ResolvedClipPath::Ellipse {
+            radius_x,
+            radius_y,
+            center_x,
+            center_y,
+        } => {
+            records.extend_from_slice(&[CLIP_TAG_HEADER, 4, 0, 4, 0, 0]);
+            count += 1;
+            for value in [radius_x, radius_y, center_x, center_y] {
+                push_clip_scalar(&mut records, value)?;
+                count += 1;
+            }
+        }
+    }
+    Ok((records, count as u32, TAGGED_STRIDE, Vec::new()))
+}
+
+/// `serialize_animation_shorthand` blob:
+/// `[u32 recordCount, u32 textLen, records..., text UTF-8]`.
+pub fn serialize_animation_shorthand_record(blob: &[u8]) -> u32 {
+    if blob.is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_serialize_animation(blob))
+}
+
+fn build_serialize_animation(
+    blob: &[u8],
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    validate_blob_header(blob, 2).ok_or(VALUE_ERR_INVALID)?;
+    let record_count = read_u32_le(blob, 0).ok_or(VALUE_ERR_INVALID)? as usize;
+    let text_len = read_u32_le(blob, 4).ok_or(VALUE_ERR_INVALID)? as usize;
+    if record_count == 0 || record_count > MAX_SHORTHAND_RECORDS {
+        return Err(VALUE_ERR_LIMIT);
+    }
+    let records_bytes = record_count.checked_mul(SER_ANIM_BYTES).ok_or(VALUE_ERR_LIMIT)?;
+    let text_start = 8usize.checked_add(records_bytes).ok_or(VALUE_ERR_LIMIT)?;
+    let text_end = text_start.checked_add(text_len).ok_or(VALUE_ERR_LIMIT)?;
+    if text_end != blob.len() {
+        return Err(VALUE_ERR_INVALID);
+    }
+    let text = &blob[text_start..text_end];
+    let mut records: Vec<AnimationRecord> = Vec::with_capacity(record_count);
+    for i in 0..record_count {
+        let base = 8 + i * SER_ANIM_BYTES;
+        let name_off = read_u32_le(blob, base).ok_or(VALUE_ERR_INVALID)?;
+        let name_len = read_u32_le(blob, base + 4).ok_or(VALUE_ERR_INVALID)? as usize;
+        let name = if name_off == NO_TEXT {
+            if name_len != 0 {
+                return Err(VALUE_ERR_INVALID);
+            }
+            None
+        } else {
+            Some(
+                read_text_span(text, name_off as usize, name_len)
+                    .ok_or(VALUE_ERR_INVALID)?
+                    .to_string(),
+            )
+        };
+        let duration = read_f64_le(blob, base + 8).ok_or(VALUE_ERR_INVALID)?;
+        let delay = read_f64_le(blob, base + 16).ok_or(VALUE_ERR_INVALID)?;
+        let iteration_kind = read_u32_le(blob, base + 24).ok_or(VALUE_ERR_INVALID)?;
+        let iteration_value = read_f64_le(blob, base + 28).ok_or(VALUE_ERR_INVALID)?;
+        let iteration_count = match iteration_kind {
+            ITERATION_FINITE => crate::values::AnimationIteration::Finite(iteration_value),
+            ITERATION_INFINITE => crate::values::AnimationIteration::Infinite,
+            _ => return Err(VALUE_ERR_INVALID),
+        };
+        let timing_off = read_u32_le(blob, base + 36).ok_or(VALUE_ERR_INVALID)?;
+        let timing_len = read_u32_le(blob, base + 40).ok_or(VALUE_ERR_INVALID)? as usize;
+        let direction_off = read_u32_le(blob, base + 44).ok_or(VALUE_ERR_INVALID)?;
+        let direction_len = read_u32_le(blob, base + 48).ok_or(VALUE_ERR_INVALID)? as usize;
+        let fill_off = read_u32_le(blob, base + 52).ok_or(VALUE_ERR_INVALID)?;
+        let fill_len = read_u32_le(blob, base + 56).ok_or(VALUE_ERR_INVALID)? as usize;
+        let play_off = read_u32_le(blob, base + 60).ok_or(VALUE_ERR_INVALID)?;
+        let play_len = read_u32_le(blob, base + 64).ok_or(VALUE_ERR_INVALID)? as usize;
+        let timing_function = read_text_span(text, timing_off as usize, timing_len)
+            .ok_or(VALUE_ERR_INVALID)?
+            .to_string();
+        let direction = read_text_span(text, direction_off as usize, direction_len)
+            .ok_or(VALUE_ERR_INVALID)?
+            .to_string();
+        let fill_mode = read_text_span(text, fill_off as usize, fill_len)
+            .ok_or(VALUE_ERR_INVALID)?
+            .to_string();
+        let play_state = read_text_span(text, play_off as usize, play_len)
+            .ok_or(VALUE_ERR_INVALID)?
+            .to_string();
+        records.push(AnimationRecord {
+            name,
+            duration,
+            delay,
+            timing_function,
+            iteration_count,
+            direction,
+            fill_mode,
+            play_state,
+        });
+    }
+    let serialized = serialize_animation_shorthand(&records).ok_or(VALUE_ERR_INVALID)?;
+    let mut text_buf = TextBuf::new();
+    let (off, len) = text_buf.push(&serialized).ok_or(VALUE_ERR_LIMIT)?;
+    Ok((vec![off, len, 0, 0], 1, STR_STRIDE, text_buf.bytes))
+}
+
+/// `serialize_transition_shorthand` blob:
+/// `[u32 recordCount, u32 textLen, records..., text UTF-8]`.
+pub fn serialize_transition_shorthand_record(blob: &[u8]) -> u32 {
+    if blob.is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_serialize_transition(blob))
+}
+
+fn build_serialize_transition(
+    blob: &[u8],
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    validate_blob_header(blob, 2).ok_or(VALUE_ERR_INVALID)?;
+    let record_count = read_u32_le(blob, 0).ok_or(VALUE_ERR_INVALID)? as usize;
+    let text_len = read_u32_le(blob, 4).ok_or(VALUE_ERR_INVALID)? as usize;
+    if record_count == 0 || record_count > MAX_SHORTHAND_RECORDS {
+        return Err(VALUE_ERR_LIMIT);
+    }
+    let records_bytes = record_count.checked_mul(SER_TRANS_BYTES).ok_or(VALUE_ERR_LIMIT)?;
+    let text_start = 8usize.checked_add(records_bytes).ok_or(VALUE_ERR_LIMIT)?;
+    let text_end = text_start.checked_add(text_len).ok_or(VALUE_ERR_LIMIT)?;
+    if text_end != blob.len() {
+        return Err(VALUE_ERR_INVALID);
+    }
+    let text = &blob[text_start..text_end];
+    let mut records: Vec<TransitionRecord> = Vec::with_capacity(record_count);
+    for i in 0..record_count {
+        let base = 8 + i * SER_TRANS_BYTES;
+        let prop_off = read_u32_le(blob, base).ok_or(VALUE_ERR_INVALID)?;
+        let prop_len = read_u32_le(blob, base + 4).ok_or(VALUE_ERR_INVALID)? as usize;
+        let property = read_text_span(text, prop_off as usize, prop_len)
+            .ok_or(VALUE_ERR_INVALID)?
+            .to_string();
+        let duration = read_f64_le(blob, base + 8).ok_or(VALUE_ERR_INVALID)?;
+        let delay = read_f64_le(blob, base + 16).ok_or(VALUE_ERR_INVALID)?;
+        let timing_off = read_u32_le(blob, base + 24).ok_or(VALUE_ERR_INVALID)?;
+        let timing_len = read_u32_le(blob, base + 28).ok_or(VALUE_ERR_INVALID)? as usize;
+        let reserved_a = read_u32_le(blob, base + 32).ok_or(VALUE_ERR_INVALID)?;
+        let reserved_b = read_u32_le(blob, base + 36).ok_or(VALUE_ERR_INVALID)?;
+        if reserved_a != 0 || reserved_b != 0 {
+            return Err(VALUE_ERR_INVALID);
+        }
+        let timing_function = read_text_span(text, timing_off as usize, timing_len)
+            .ok_or(VALUE_ERR_INVALID)?
+            .to_string();
+        records.push(TransitionRecord {
+            property,
+            duration,
+            delay,
+            timing_function,
+        });
+    }
+    let serialized = serialize_transition_shorthand(&records).ok_or(VALUE_ERR_INVALID)?;
+    let mut text_buf = TextBuf::new();
+    let (off, len) = text_buf.push(&serialized).ok_or(VALUE_ERR_LIMIT)?;
+    Ok((vec![off, len, 0, 0], 1, STR_STRIDE, text_buf.bytes))
+}
+
+/// `evaluate_timing_function` record: `R16_F64` (`flags = 1`).
+pub fn evaluate_timing_function_record(spec: &str, progress: f64) -> u32 {
+    finish(build_evaluate_timing_function(spec, progress))
+}
+
+fn build_evaluate_timing_function(
+    spec: &str,
+    progress: f64,
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    if !progress.is_finite() {
+        return Err(VALUE_ERR_INVALID);
+    }
+    let value = evaluate_timing_function_value(spec, progress).ok_or(VALUE_ERR_INVALID)?;
+    let mut record = vec![1u32, 0];
+    push_f64(&mut record, value)?;
+    Ok((record, 1, F64_STRIDE, Vec::new()))
+}
+
+/// `sample_animation_progress` blob: 12-word header + name UTF-8.
+pub fn sample_animation_progress_record(blob: &[u8], elapsed_ms: f64) -> u32 {
+    if blob.is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_sample_animation_progress(blob, elapsed_ms))
+}
+
+fn build_sample_animation_progress(
+    blob: &[u8],
+    elapsed_ms: f64,
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    validate_blob_header(blob, SAMPLE_SPEC_WORDS).ok_or(VALUE_ERR_INVALID)?;
+    if !elapsed_ms.is_finite() {
+        return Err(VALUE_ERR_INVALID);
+    }
+    let name_off = read_u32_le(blob, 0).ok_or(VALUE_ERR_INVALID)?;
+    let name_len = read_u32_le(blob, 4).ok_or(VALUE_ERR_INVALID)? as usize;
+    if name_off != NO_TEXT && name_len > 0 {
+        read_text_span(blob, name_off as usize, name_len).ok_or(VALUE_ERR_INVALID)?;
+    }
+    let duration = read_f64_le(blob, 8).ok_or(VALUE_ERR_INVALID)?;
+    let delay = read_f64_le(blob, 16).ok_or(VALUE_ERR_INVALID)?;
+    let iteration_kind = read_u32_le(blob, 24).ok_or(VALUE_ERR_INVALID)?;
+    let iteration_value = read_f64_le(blob, 28).ok_or(VALUE_ERR_INVALID)?;
+    let direction_code = read_u32_le(blob, 36).ok_or(VALUE_ERR_INVALID)?;
+    let fill_code = read_u32_le(blob, 40).ok_or(VALUE_ERR_INVALID)?;
+    let play_code = read_u32_le(blob, 44).ok_or(VALUE_ERR_INVALID)?;
+    if play_code != 0 && play_code > 2 {
+        return Err(VALUE_ERR_INVALID);
+    }
+    let direction = match direction_code {
+        SAMPLE_DIRECTION_NORMAL => SampleDirection::Normal,
+        SAMPLE_DIRECTION_REVERSE => SampleDirection::Reverse,
+        SAMPLE_DIRECTION_ALTERNATE => SampleDirection::Alternate,
+        SAMPLE_DIRECTION_ALTERNATE_REVERSE => SampleDirection::AlternateReverse,
+        _ => return Err(VALUE_ERR_INVALID),
+    };
+    let fill_mode = match fill_code {
+        SAMPLE_FILL_NONE => SampleFillMode::None,
+        SAMPLE_FILL_FORWARDS => SampleFillMode::Forwards,
+        SAMPLE_FILL_BACKWARDS => SampleFillMode::Backwards,
+        SAMPLE_FILL_BOTH => SampleFillMode::Both,
+        _ => return Err(VALUE_ERR_INVALID),
+    };
+    let (infinite, iteration_count) = match iteration_kind {
+        ITERATION_FINITE => (false, Some(iteration_value)),
+        ITERATION_INFINITE => (true, None),
+        _ => return Err(VALUE_ERR_INVALID),
+    };
+    let spec = SampleSpec {
+        duration,
+        delay,
+        iteration_count,
+        infinite,
+        direction,
+        fill_mode,
+    };
+    let sample = sample_animation_progress(&spec, elapsed_ms).ok_or(VALUE_ERR_INVALID)?;
+    let mut record = vec![SAMPLE_FLAG_PRESENT, sample.phase.code(), 0];
+    push_f64(&mut record, sample.progress)?;
+    push_f64(&mut record, sample.iteration)?;
+    record.push(0);
+    Ok((record, 1, SAMPLE_STRIDE, Vec::new()))
+}
+
+fn build_bool_record(valid: bool) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    Ok((vec![if valid { 1 } else { 0 }, 0, 0, 0], 1, BOOL_STRIDE, Vec::new()))
+}
+
+/// `is_valid_mix_blend_mode` record: `R16_BOOL`.
+pub fn is_valid_mix_blend_mode_record(text: &str) -> u32 {
+    finish(build_bool_record(is_valid_mix_blend_mode(text)))
+}
+
+/// `is_valid_isolation` record: `R16_BOOL`.
+pub fn is_valid_isolation_record(text: &str) -> u32 {
+    finish(build_bool_record(is_valid_isolation(text)))
+}
+
+/// `is_valid_text_decoration` record: `R16_BOOL`.
+pub fn is_valid_text_decoration_record(text: &str) -> u32 {
+    finish(build_bool_record(is_valid_text_decoration(text)))
+}
+
+fn build_str_record(value: &str) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    let mut text_buf = TextBuf::new();
+    let (off, len) = text_buf.push(value).ok_or(VALUE_ERR_LIMIT)?;
+    Ok((vec![off, len, 0, 0], 1, STR_STRIDE, text_buf.bytes))
+}
+
+/// `normalize_grid_line` record: `R16_STR`.
+pub fn normalize_grid_line_record(text: &str) -> u32 {
+    if trim_ws(text).is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_normalize_grid_line(text))
+}
+
+fn build_normalize_grid_line(
+    text: &str,
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    let value = normalize_grid_line(text).ok_or(VALUE_ERR_INVALID)?;
+    build_str_record(&value)
+}
+
+/// `parse_alignment_keyword` blob: `[u32 propLen, u32 textLen, prop, text]`.
+pub fn parse_alignment_keyword_record(blob: &[u8]) -> u32 {
+    if blob.is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_parse_alignment_keyword(blob))
+}
+
+fn build_parse_alignment_keyword(
+    blob: &[u8],
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    validate_blob_header(blob, 2).ok_or(VALUE_ERR_INVALID)?;
+    let prop_len = read_u32_le(blob, 0).ok_or(VALUE_ERR_INVALID)? as usize;
+    let text_len = read_u32_le(blob, 4).ok_or(VALUE_ERR_INVALID)? as usize;
+    let prop = read_text_span(blob, 8, prop_len).ok_or(VALUE_ERR_INVALID)?;
+    let text = read_text_span(blob, 8 + prop_len, text_len).ok_or(VALUE_ERR_INVALID)?;
+    if 8 + prop_len + text_len != blob.len() {
+        return Err(VALUE_ERR_INVALID);
+    }
+    let value = parse_alignment_keyword(prop, text).ok_or(VALUE_ERR_INVALID)?;
+    build_str_record(&value)
+}
+
+fn decode_decls_blob(blob: &[u8]) -> Option<std::collections::BTreeMap<String, String>> {
+    validate_blob_header(blob, 1)?;
+    let entry_count = read_u32_le(blob, 0)? as usize;
+    if entry_count > MAX_EXPAND_RECORDS {
+        return None;
+    }
+    let mut cursor = 4usize;
+    let mut decls = std::collections::BTreeMap::new();
+    for _ in 0..entry_count {
+        let key_len = read_u32_le(blob, cursor)? as usize;
+        let val_len = read_u32_le(blob, cursor + 4)? as usize;
+        cursor += 8;
+        let key = read_text_span(blob, cursor, key_len)?;
+        cursor += key_len;
+        let value = read_text_span(blob, cursor, val_len)?;
+        cursor += val_len;
+        decls.insert(key.to_string(), value.to_string());
+    }
+    if cursor != blob.len() {
+        return None;
+    }
+    Some(decls)
+}
+
+/// `parse_animation_longhands` record: N × 64-byte ANIMATION records.
+pub fn parse_animation_longhands_record(blob: &[u8]) -> u32 {
+    if blob.is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_parse_animation_longhands(blob))
+}
+
+fn build_animation_records(
+    records_in: &[AnimationRecord],
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    if records_in.is_empty() || records_in.len() > MAX_SHORTHAND_RECORDS {
+        return Err(VALUE_ERR_LIMIT);
+    }
+    let mut text_buf = TextBuf::new();
+    let mut records: Vec<u32> = Vec::with_capacity(records_in.len() * ANIMATION_WORDS);
+    for rec in records_in {
+        let mut out = vec![0u32; ANIMATION_WORDS];
+        match &rec.name {
+            Some(name) => {
+                let (off, len) = text_buf.push(name).ok_or(VALUE_ERR_LIMIT)?;
+                out[0] = off;
+                out[1] = len;
+            }
+            None => out[0] = NO_TEXT,
+        }
+        out[2] = f32_bits(rec.duration).ok_or(VALUE_ERR_LIMIT)?;
+        out[3] = f32_bits(rec.delay).ok_or(VALUE_ERR_LIMIT)?;
+        let (off, len) = text_buf.push(&rec.timing_function).ok_or(VALUE_ERR_LIMIT)?;
+        out[4] = off;
+        out[5] = len;
+        match rec.iteration_count {
+            crate::values::AnimationIteration::Finite(count) => {
+                out[6] = ITERATION_FINITE;
+                out[7] = f32_bits(count).ok_or(VALUE_ERR_LIMIT)?;
+            }
+            crate::values::AnimationIteration::Infinite => {
+                out[6] = ITERATION_INFINITE;
+                out[7] = 0;
+            }
+        }
+        let (off, len) = text_buf.push(&rec.direction).ok_or(VALUE_ERR_LIMIT)?;
+        out[8] = off;
+        out[9] = len;
+        let (off, len) = text_buf.push(&rec.fill_mode).ok_or(VALUE_ERR_LIMIT)?;
+        out[10] = off;
+        out[11] = len;
+        let (off, len) = text_buf.push(&rec.play_state).ok_or(VALUE_ERR_LIMIT)?;
+        out[12] = off;
+        out[13] = len;
+        out[14] = timing_kind_code(&rec.timing_function);
+        records.extend_from_slice(&out);
+    }
+    Ok((
+        records,
+        records_in.len() as u32,
+        ANIMATION_STRIDE,
+        text_buf.bytes,
+    ))
+}
+
+fn build_parse_animation_longhands(
+    blob: &[u8],
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    let decls = decode_decls_blob(blob).ok_or(VALUE_ERR_INVALID)?;
+    let records_in = parse_animation_longhands(&decls).ok_or(VALUE_ERR_INVALID)?;
+    build_animation_records(&records_in)
+}
+
+/// `parse_transition_longhands` record: N × 48-byte TRANSITION records.
+pub fn parse_transition_longhands_record(blob: &[u8]) -> u32 {
+    if blob.is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_parse_transition_longhands(blob))
+}
+
+fn build_transition_records(
+    records_in: &[TransitionRecord],
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    if records_in.is_empty() || records_in.len() > MAX_SHORTHAND_RECORDS {
+        return Err(VALUE_ERR_LIMIT);
+    }
+    let mut text_buf = TextBuf::new();
+    let mut records: Vec<u32> = Vec::with_capacity(records_in.len() * TRANSITION_WORDS);
+    for rec in records_in {
+        let mut out = vec![0u32; TRANSITION_WORDS];
+        let (off, len) = text_buf.push(&rec.property).ok_or(VALUE_ERR_LIMIT)?;
+        out[0] = off;
+        out[1] = len;
+        out[2] = f32_bits(rec.duration).ok_or(VALUE_ERR_LIMIT)?;
+        out[3] = f32_bits(rec.delay).ok_or(VALUE_ERR_LIMIT)?;
+        let (off, len) = text_buf.push(&rec.timing_function).ok_or(VALUE_ERR_LIMIT)?;
+        out[4] = off;
+        out[5] = len;
+        out[6] = timing_kind_code(&rec.timing_function);
+        records.extend_from_slice(&out);
+    }
+    Ok((
+        records,
+        records_in.len() as u32,
+        TRANSITION_STRIDE,
+        text_buf.bytes,
+    ))
+}
+
+fn build_parse_transition_longhands(
+    blob: &[u8],
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    let decls = decode_decls_blob(blob).ok_or(VALUE_ERR_INVALID)?;
+    let records_in = parse_transition_longhands(&decls).ok_or(VALUE_ERR_INVALID)?;
+    build_transition_records(&records_in)
+}
+
+/// `parse_flex_basis` record: `[kind, unit, value f64 lo, hi]`.
+pub fn parse_flex_basis_record(text: &str) -> u32 {
+    if trim_ws(text).is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_parse_flex_basis(text))
+}
+
+fn build_parse_flex_basis(
+    text: &str,
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    let parsed = parse_flex_basis(text).ok_or(VALUE_ERR_INVALID)?;
+    let mut text_buf = TextBuf::new();
+    let mut record = vec![0u32; FLEX_BASIS_WORDS];
+    match parsed {
+        FlexBasis::Auto => {
+            record[0] = FLEX_KIND_AUTO;
+            record[1] = LEN_UNIT_AUTO;
+        }
+        FlexBasis::Content => {
+            record[0] = FLEX_KIND_CONTENT;
+            record[1] = LEN_UNIT_NONE;
+        }
+        FlexBasis::Length { value, unit } => {
+            record[0] = FLEX_KIND_LENGTH;
+            record[1] = length_unit_code(&unit);
+            let (lo, hi) = f64_words(value);
+            record[2] = lo;
+            record[3] = hi;
+        }
+        FlexBasis::Calc { expression } => {
+            record[0] = FLEX_KIND_CALC;
+            record[1] = LEN_UNIT_CALC;
+            let (off, len) = text_buf.push(&expression).ok_or(VALUE_ERR_LIMIT)?;
+            record[2] = off;
+            record[3] = len;
+        }
+    }
+    Ok((record, 1, FLEX_BASIS_STRIDE, text_buf.bytes))
+}
+
+/// `parse_font_variant_numeric` record: N × `R16_STR`.
+pub fn parse_font_variant_numeric_record(text: &str) -> u32 {
+    if trim_ws(text).is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_parse_font_variant_numeric(text))
+}
+
+fn build_parse_font_variant_numeric(
+    text: &str,
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    let tokens = parse_font_variant_numeric(text).ok_or(VALUE_ERR_INVALID)?;
+    if tokens.len() > MAX_FONT_VARIANT_TOKENS {
+        return Err(VALUE_ERR_LIMIT);
+    }
+    let mut text_buf = TextBuf::new();
+    let mut records: Vec<u32> = Vec::with_capacity(tokens.len() * STR_WORDS);
+    for tok in &tokens {
+        let (off, len) = text_buf.push(tok).ok_or(VALUE_ERR_LIMIT)?;
+        records.extend_from_slice(&[off, len, 0, 0]);
+    }
+    Ok((records, tokens.len() as u32, STR_STRIDE, text_buf.bytes))
+}
+
+/// `parse_css_content` record: `R32_CONTENT` (rec0 + unsupported names).
+pub fn parse_css_content_record(text: &str) -> u32 {
+    if trim_ws(text).is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_parse_css_content(text))
+}
+
+fn build_parse_css_content(
+    text: &str,
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    let info = crate::content::parse_css_content(text).ok_or(VALUE_ERR_INVALID)?;
+    let mut text_buf = TextBuf::new();
+    let mut records: Vec<u32> = Vec::with_capacity((1 + info.unsupported.len()) * CONTENT_WORDS);
+    let (raw_off, raw_len) = text_buf.push(&info.raw).ok_or(VALUE_ERR_LIMIT)?;
+    let (text_off, text_len) = if info.text.is_empty() {
+        (NO_TEXT, 0u32)
+    } else {
+        let (o, l) = text_buf.push(&info.text).ok_or(VALUE_ERR_LIMIT)?;
+        (o, l)
+    };
+    records.extend_from_slice(&[
+        info.kind.code(),
+        raw_off,
+        raw_len,
+        text_off,
+        text_len,
+        info.unsupported.len() as u32,
+        0,
+        0,
+    ]);
+    for name in &info.unsupported {
+        let (off, len) = text_buf.push(name).ok_or(VALUE_ERR_LIMIT)?;
+        records.extend_from_slice(&[off, len, 0, 0, 0, 0, 0, 0]);
+    }
+    let count = 1 + info.unsupported.len();
+    Ok((records, count as u32, CONTENT_STRIDE, text_buf.bytes))
+}
+
+/// `parse_grid_auto_flow` record: `R16_STR`.
+pub fn parse_grid_auto_flow_record(text: &str) -> u32 {
+    if trim_ws(text).is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_parse_grid_auto_flow(text))
+}
+
+fn build_parse_grid_auto_flow(
+    text: &str,
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    let value = parse_grid_auto_flow(text).ok_or(VALUE_ERR_INVALID)?;
+    build_str_record(&value)
+}
+
+/// `parse_grid_track_list` preorder tagged stream: stride 32 bytes (8 words).
+pub fn parse_grid_track_list_record(text: &str, kind_auto: bool) -> u32 {
+    if trim_ws(text).is_empty() {
+        abi_state::set_err(VALUE_ERR_EMPTY);
+        return VALUE_ERR_EMPTY;
+    }
+    finish(build_parse_grid_track_list(text, kind_auto))
+}
+
+fn grid_track_word_kind(track: &GridTrack) -> u32 {
+    match track {
+        GridTrack::Auto => GRID_TRACK_KIND_AUTO,
+        GridTrack::MinContent => GRID_TRACK_KIND_MIN_CONTENT,
+        GridTrack::MaxContent => GRID_TRACK_KIND_MAX_CONTENT,
+        GridTrack::Length { .. } => GRID_TRACK_KIND_LENGTH,
+        GridTrack::Fr(_) => GRID_TRACK_KIND_FR,
+        GridTrack::MinMax { .. } => GRID_TRACK_KIND_MINMAX,
+        GridTrack::FitContent { .. } => GRID_TRACK_KIND_FIT_CONTENT,
+        GridTrack::Repeat { .. } => GRID_TRACK_KIND_REPEAT,
+        GridTrack::LineNames { .. } => GRID_TRACK_KIND_LINE_NAMES,
+    }
+}
+
+fn emit_grid_track(
+    track: &GridTrack,
+    records: &mut Vec<u32>,
+    text_buf: &mut TextBuf,
+    budget: &mut usize,
+) -> Result<(), u32> {
+    if *budget == 0 {
+        return Err(VALUE_ERR_LIMIT);
+    }
+    *budget -= 1;
+    let mut rec = [0u32; GRID_TRACK_WORDS];
+    rec[0] = grid_track_word_kind(track);
+    match track {
+        GridTrack::Auto | GridTrack::MinContent | GridTrack::MaxContent => {}
+        GridTrack::Length {
+            value,
+            unit,
+            expression,
+        } => {
+            rec[1] = length_unit_code(unit);
+            if *unit == LenUnit::Calc {
+                let (off, len) = text_buf.push(expression).ok_or(VALUE_ERR_LIMIT)?;
+                rec[4] = off;
+                rec[5] = len;
+            } else {
+                let (lo, hi) = f64_words(*value);
+                rec[2] = lo;
+                rec[3] = hi;
+            }
+        }
+        GridTrack::Fr(value) => {
+            let (lo, hi) = f64_words(*value);
+            rec[2] = lo;
+            rec[3] = hi;
+        }
+        GridTrack::MinMax { min, max } => {
+            rec[6] = 2;
+            records.extend_from_slice(&rec);
+            emit_grid_track(min, records, text_buf, budget)?;
+            emit_grid_track(max, records, text_buf, budget)?;
+            return Ok(());
+        }
+        GridTrack::FitContent { value } => {
+            rec[6] = 1;
+            records.extend_from_slice(&rec);
+            emit_grid_track(value, records, text_buf, budget)?;
+            return Ok(());
+        }
+        GridTrack::Repeat { count, tracks } => {
+            match count {
+                RepeatCount::Integer(n) => {
+                    rec[1] = REPEAT_COUNT_INTEGER;
+                    let (lo, hi) = f64_words(*n as f64);
+                    rec[2] = lo;
+                    rec[3] = hi;
+                }
+                RepeatCount::AutoFill => rec[1] = REPEAT_COUNT_AUTO_FILL,
+                RepeatCount::AutoFit => rec[1] = REPEAT_COUNT_AUTO_FIT,
+            }
+            rec[6] = tracks.len() as u32;
+            records.extend_from_slice(&rec);
+            for child in tracks {
+                emit_grid_track(child, records, text_buf, budget)?;
+            }
+            return Ok(());
+        }
+        GridTrack::LineNames { names } => {
+            rec[6] = names.len() as u32;
+            records.extend_from_slice(&rec);
+            for name in names {
+                if *budget == 0 {
+                    return Err(VALUE_ERR_LIMIT);
+                }
+                *budget -= 1;
+                let (off, len) = text_buf.push(name).ok_or(VALUE_ERR_LIMIT)?;
+                records.extend_from_slice(&[GRID_TRACK_KIND_NAME, 0, off, len, 0, 0, 0, 0]);
+            }
+            return Ok(());
+        }
+    }
+    records.extend_from_slice(&rec);
+    Ok(())
+}
+
+fn build_parse_grid_track_list(
+    text: &str,
+    kind_auto: bool,
+) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
+    let tracks = parse_grid_track_list(text, kind_auto).ok_or(VALUE_ERR_INVALID)?;
+    let mut text_buf = TextBuf::new();
+    let mut records: Vec<u32> = Vec::new();
+    let mut budget = MAX_GRID_TRACK_RECORDS;
+    for track in &tracks {
+        emit_grid_track(track, &mut records, &mut text_buf, &mut budget)?;
+    }
+    let count = (records.len() / GRID_TRACK_WORDS) as u32;
+    Ok((records, count, GRID_TRACK_STRIDE, text_buf.bytes))
+}

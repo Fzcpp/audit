@@ -3575,6 +3575,10 @@ pub fn expand_shorthand(prop: &str, value: &str, current: Option<Color>) -> Opti
         "grid-column" | "grid-row" => crate::grid::expand_grid_line_shorthand(&p, v),
         "grid-area" => crate::grid::expand_grid_area(v),
         "grid-template" => crate::grid::expand_grid_template(v),
+        "font" => expand_font(v),
+        "place-items" | "place-self" => expand_place(&p, v),
+        "margin-inline" | "margin-block" | "padding-inline" | "padding-block" | "inset-inline"
+        | "inset-block" => expand_logical_shorthand_default(&p, v),
         _ => None,
     }
 }
@@ -3885,21 +3889,379 @@ pub fn check_math_expression_valid(expression: &str) -> bool {
     evaluate_calc(expression, &ctx).is_some()
 }
 
-/// Conservative "provably negative in every non-negative base" probe used by
-/// the PoC in place of the JS interval analysis: evaluate at zero bases.
+/// Port of the JS interval analysis `isProvablyNegativeMathExpression`
+/// (`src/air-style/values.mjs`): true only when the expression's interval upper
+/// bound stays below zero for every non-negative percentage/viewport base.
+/// Expressions whose sign depends on the context (`calc(100% - 10px)`,
+/// `calc(50% - 2000px)`) stay symbolic (false) exactly like the JS oracle.
 pub fn check_math_provably_negative(expression: &str) -> bool {
-    let ctx = LengthCtx {
-        parent_font_size: 0.0,
-        root_font_size: 0.0,
-        viewport_w: 0.0,
-        viewport_h: 0.0,
-        percent_base: Some(0.0),
-        safe_area: [0.0; 4],
-    };
-    match evaluate_calc(expression, &ctx) {
-        Some(res) => res.value < 0.0,
-        None => true,
+    #[derive(Clone, Copy)]
+    struct Iv {
+        lo: f64,
+        hi: f64,
     }
+    #[derive(Clone, Copy)]
+    struct Val {
+        is_len: bool,
+        iv: Iv,
+    }
+    fn whole() -> Iv {
+        Iv {
+            lo: f64::NEG_INFINITY,
+            hi: f64::INFINITY,
+        }
+    }
+    fn exact(v: f64) -> Iv {
+        Iv { lo: v, hi: v }
+    }
+    fn tidy(lo: f64, hi: f64) -> Iv {
+        if lo.is_nan() || hi.is_nan() {
+            whole()
+        } else {
+            Iv { lo, hi }
+        }
+    }
+    fn base_interval(coeff: f64) -> Iv {
+        if coeff == 0.0 {
+            exact(0.0)
+        } else if coeff > 0.0 {
+            Iv {
+                lo: 0.0,
+                hi: f64::INFINITY,
+            }
+        } else {
+            Iv {
+                lo: f64::NEG_INFINITY,
+                hi: 0.0,
+            }
+        }
+    }
+    fn is_zero(a: Iv) -> bool {
+        a.lo == 0.0 && a.hi == 0.0
+    }
+    fn add_i(a: Iv, b: Iv) -> Iv {
+        tidy(a.lo + b.lo, a.hi + b.hi)
+    }
+    fn sub_i(a: Iv, b: Iv) -> Iv {
+        tidy(a.lo - b.hi, a.hi - b.lo)
+    }
+    fn scale_i(a: Iv, factor: f64) -> Iv {
+        if factor == 0.0 || is_zero(a) {
+            return exact(0.0);
+        }
+        if factor > 0.0 {
+            tidy(a.lo * factor, a.hi * factor)
+        } else {
+            tidy(a.hi * factor, a.lo * factor)
+        }
+    }
+    fn mul_i(a: Iv, b: Iv) -> Iv {
+        if is_zero(a) || is_zero(b) {
+            return exact(0.0);
+        }
+        let products = [a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi];
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for p in products {
+            if p.is_nan() {
+                return whole();
+            }
+            if p < lo {
+                lo = p;
+            }
+            if p > hi {
+                hi = p;
+            }
+        }
+        Iv { lo, hi }
+    }
+    fn div_i(a: Iv, b: Iv) -> Option<Iv> {
+        if b.lo == 0.0 && b.hi == 0.0 {
+            return None;
+        }
+        if is_zero(a) {
+            return Some(exact(0.0));
+        }
+        if b.lo == b.hi {
+            return Some(scale_i(a, 1.0 / b.hi));
+        }
+        Some(whole())
+    }
+    fn min_i(a: Iv, b: Iv) -> Iv {
+        Iv {
+            lo: a.lo.min(b.lo),
+            hi: a.hi.min(b.hi),
+        }
+    }
+    fn max_i(a: Iv, b: Iv) -> Iv {
+        Iv {
+            lo: a.lo.max(b.lo),
+            hi: a.hi.max(b.hi),
+        }
+    }
+
+    struct P {
+        chars: Vec<char>,
+        pos: usize,
+    }
+    impl P {
+        fn skip_ws(&mut self) {
+            while self.pos < self.chars.len() && self.chars[self.pos].is_whitespace() {
+                self.pos += 1;
+            }
+        }
+        fn parse_number(&mut self) -> Option<f64> {
+            let start = self.pos;
+            let mut saw_digit = false;
+            while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_digit() {
+                self.pos += 1;
+                saw_digit = true;
+            }
+            if self.pos < self.chars.len() && self.chars[self.pos] == '.' {
+                self.pos += 1;
+                while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                    saw_digit = true;
+                }
+            }
+            if !saw_digit {
+                self.pos = start;
+                return None;
+            }
+            if self.pos < self.chars.len()
+                && (self.chars[self.pos] == 'e' || self.chars[self.pos] == 'E')
+            {
+                let exp_start = self.pos;
+                self.pos += 1;
+                if self.pos < self.chars.len()
+                    && (self.chars[self.pos] == '+' || self.chars[self.pos] == '-')
+                {
+                    self.pos += 1;
+                }
+                if self.pos < self.chars.len() && self.chars[self.pos].is_ascii_digit() {
+                    while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_digit() {
+                        self.pos += 1;
+                    }
+                } else {
+                    self.pos = exp_start;
+                }
+            }
+            let text: String = self.chars[start..self.pos].iter().collect();
+            let value: f64 = text.parse().ok()?;
+            if value.is_finite() {
+                Some(value)
+            } else {
+                None
+            }
+        }
+        fn parse_number_with_unit(&mut self, sign: f64) -> Option<Val> {
+            if self.pos >= self.chars.len() {
+                return None;
+            }
+            let num = self.parse_number()?;
+            let signed = sign * num;
+            let mut unit = String::new();
+            if self.pos < self.chars.len() && self.chars[self.pos] == '%' {
+                unit.push('%');
+                self.pos += 1;
+            } else {
+                let u_start = self.pos;
+                while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_alphabetic() {
+                    self.pos += 1;
+                }
+                unit = self.chars[u_start..self.pos]
+                    .iter()
+                    .collect::<String>()
+                    .to_lowercase();
+            }
+            match unit.as_str() {
+                "" => Some(Val {
+                    is_len: false,
+                    iv: exact(signed),
+                }),
+                "px" => Some(Val {
+                    is_len: true,
+                    iv: exact(signed),
+                }),
+                "em" | "rem" | "ch" | "vw" | "vh" | "%" => Some(Val {
+                    is_len: true,
+                    iv: base_interval(signed),
+                }),
+                _ => None,
+            }
+        }
+        fn parse_sum(&mut self) -> Option<Val> {
+            let mut left = self.parse_product()?;
+            loop {
+                self.skip_ws();
+                let ch = self.chars.get(self.pos).copied();
+                if ch != Some('+') && ch != Some('-') {
+                    break;
+                }
+                self.pos += 1;
+                let right = self.parse_product()?;
+                if left.is_len != right.is_len {
+                    return None;
+                }
+                left.iv = if ch == Some('+') {
+                    add_i(left.iv, right.iv)
+                } else {
+                    sub_i(left.iv, right.iv)
+                };
+            }
+            Some(left)
+        }
+        fn parse_product(&mut self) -> Option<Val> {
+            let mut left = self.parse_value()?;
+            loop {
+                self.skip_ws();
+                let ch = self.chars.get(self.pos).copied();
+                if ch != Some('*') && ch != Some('/') {
+                    break;
+                }
+                self.pos += 1;
+                let right = self.parse_value()?;
+                if ch == Some('*') {
+                    if left.is_len && right.is_len {
+                        return None;
+                    }
+                    let is_len = left.is_len || right.is_len;
+                    left = Val {
+                        is_len,
+                        iv: mul_i(left.iv, right.iv),
+                    };
+                } else {
+                    if right.is_len {
+                        return None;
+                    }
+                    let iv = div_i(left.iv, right.iv)?;
+                    left = Val {
+                        is_len: left.is_len,
+                        iv,
+                    };
+                }
+            }
+            Some(left)
+        }
+        fn parse_function(&mut self) -> Option<Val> {
+            let name_start = self.pos;
+            while self.pos < self.chars.len()
+                && (self.chars[self.pos].is_ascii_alphabetic()
+                    || self.chars[self.pos].is_ascii_digit()
+                    || self.chars[self.pos] == '_'
+                    || self.chars[self.pos] == '-')
+            {
+                self.pos += 1;
+            }
+            let name: String = self.chars[name_start..self.pos]
+                .iter()
+                .collect::<String>()
+                .to_lowercase();
+            if name.is_empty() || self.chars.get(self.pos) != Some(&'(') {
+                return None;
+            }
+            if !matches!(name.as_str(), "calc" | "clamp" | "min" | "max") {
+                return None;
+            }
+            self.pos += 1;
+            self.skip_ws();
+            if self.pos >= self.chars.len() || self.chars[self.pos] == ')' {
+                return None;
+            }
+            let mut args: Vec<Val> = Vec::new();
+            loop {
+                let arg = self.parse_sum()?;
+                args.push(arg);
+                self.skip_ws();
+                if self.chars.get(self.pos) == Some(&',') {
+                    self.pos += 1;
+                    self.skip_ws();
+                    continue;
+                }
+                if self.chars.get(self.pos) == Some(&')') {
+                    self.pos += 1;
+                    break;
+                }
+                return None;
+            }
+            if name == "calc" {
+                return if args.len() == 1 { Some(args[0]) } else { None };
+            }
+            let is_len = args[0].is_len;
+            for arg in args.iter().skip(1) {
+                if arg.is_len != is_len {
+                    return None;
+                }
+            }
+            if name == "clamp" {
+                if args.len() != 3 {
+                    return None;
+                }
+                return Some(Val {
+                    is_len,
+                    iv: max_i(args[0].iv, min_i(args[1].iv, args[2].iv)),
+                });
+            }
+            let mut iv = args[0].iv;
+            for arg in args.iter().skip(1) {
+                iv = if name == "min" {
+                    min_i(iv, arg.iv)
+                } else {
+                    max_i(iv, arg.iv)
+                };
+            }
+            Some(Val { is_len, iv })
+        }
+        fn parse_value(&mut self) -> Option<Val> {
+            self.skip_ws();
+            if self.pos >= self.chars.len() {
+                return None;
+            }
+            let ch = self.chars[self.pos];
+            if ch == '(' {
+                self.pos += 1;
+                let inner = self.parse_sum()?;
+                self.skip_ws();
+                if self.chars.get(self.pos) != Some(&')') {
+                    return None;
+                }
+                self.pos += 1;
+                return Some(inner);
+            }
+            if ch == '+' || ch == '-' {
+                self.pos += 1;
+                return self.parse_number_with_unit(if ch == '-' { -1.0 } else { 1.0 });
+            }
+            if ch.is_ascii_digit() || ch == '.' {
+                return self.parse_number_with_unit(1.0);
+            }
+            if ch.is_ascii_alphabetic() || ch == '_' || ch == '-' {
+                return self.parse_function();
+            }
+            None
+        }
+    }
+
+    let source: Vec<char> = expression.trim().chars().collect();
+    if source.is_empty() {
+        return false;
+    }
+    let mut parser = P {
+        chars: source.clone(),
+        pos: 0,
+    };
+    let result = match parser.parse_sum() {
+        Some(r) => r,
+        None => return false,
+    };
+    parser.skip_ws();
+    if parser.pos != source.len() {
+        return false;
+    }
+    if !result.is_len {
+        return false;
+    }
+    result.iv.hi < 0.0
 }
 
 // ---------------------------------------------------------------------------
@@ -7905,4 +8267,1910 @@ pub fn parse_clip_path_with_box(text: &str) -> Option<(ClipShape, u32)> {
         }
     }
     parse_clip_path(s).map(|shape| (shape, 0))
+}
+
+// ---------------------------------------------------------------------------
+// M142 VALABI: 24 value-kernel C ABI ports and helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyframesBlock {
+    pub name: String,
+    pub frames: Vec<KeyframeFrame>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyframeFrame {
+    pub offset: f64,
+    pub declarations: Vec<(String, String)>,
+}
+
+fn strip_css_comments_for_keyframes(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < n {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            out.push(ch);
+            if ch == '\\' && i + 1 < n {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
+            let mut j = i + 2;
+            let mut end: Option<usize> = None;
+            while j + 1 < n {
+                if chars[j] == '*' && chars[j + 1] == '/' {
+                    end = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            i = match end {
+                Some(pos) => pos + 2,
+                None => n,
+            };
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn find_matching_brace(chars: &[char], open_index: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut i = open_index;
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_keyframe_selector_offset(token: &str) -> Option<f64> {
+    let t = trim_ws(token).to_lowercase();
+    if t == "from" {
+        return Some(0.0);
+    }
+    if t == "to" {
+        return Some(1.0);
+    }
+    let pct = t.strip_suffix('%')?;
+    if !is_number_token(pct) {
+        return None;
+    }
+    let value: f64 = pct.parse().ok()?;
+    if !value.is_finite() || value < 0.0 || value > 100.0 {
+        return None;
+    }
+    Some(value / 100.0)
+}
+
+fn normalize_keyframe_property_name(prop: &str) -> String {
+    let p = trim_ws(prop);
+    if p.is_empty() || p.starts_with("--") {
+        return p.to_string();
+    }
+    let chars: Vec<char> = p.chars().collect();
+    let mut out = String::new();
+    for (i, ch) in chars.iter().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if i > 0 {
+                let prev = chars[i - 1];
+                if prev.is_ascii_lowercase() || prev.is_ascii_digit() {
+                    out.push('-');
+                } else if prev.is_ascii_uppercase() {
+                    if matches!(chars.get(i + 1), Some(nc) if nc.is_ascii_lowercase()) {
+                        out.push('-');
+                    }
+                }
+            }
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    let stripped = out
+        .strip_prefix("-webkit-")
+        .or_else(|| out.strip_prefix("-moz-"))
+        .or_else(|| out.strip_prefix("-ms-"))
+        .or_else(|| out.strip_prefix("-o-"))
+        .unwrap_or(&out);
+    let stripped = stripped
+        .strip_prefix("webkit-")
+        .or_else(|| stripped.strip_prefix("moz-"))
+        .or_else(|| stripped.strip_prefix("ms-"))
+        .or_else(|| stripped.strip_prefix("o-"))
+        .unwrap_or(stripped);
+    stripped.to_string()
+}
+
+fn parse_keyframe_declarations(text: &str) -> Option<Vec<(String, String)>> {
+    let parts = split_top_level(text, ';');
+    let mut decls: Vec<(String, String)> = Vec::new();
+    for part in &parts {
+        let piece = trim_ws(part);
+        if piece.is_empty() {
+            continue;
+        }
+        let colon = piece.find(':')?;
+        if colon == 0 {
+            return None;
+        }
+        let prop = normalize_keyframe_property_name(&piece[..colon]);
+        let mut value = trim_ws(&piece[colon + 1..]).to_string();
+        if prop.is_empty() || value.is_empty() {
+            return None;
+        }
+        let lower = value.to_lowercase();
+        if lower.ends_with("!important") {
+            let cut = value.len() - "!important".len();
+            value = trim_ws(&value[..cut]).to_string();
+        }
+        if value.is_empty() {
+            return None;
+        }
+        let mut replaced = false;
+        for entry in decls.iter_mut() {
+            if entry.0 == prop {
+                entry.1 = value.clone();
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            decls.push((prop, value));
+        }
+    }
+    Some(decls)
+}
+
+fn parse_keyframe_body(body: &str) -> Option<Vec<KeyframeFrame>> {
+    let chars: Vec<char> = body.chars().collect();
+    let n = chars.len();
+    let mut frames: Vec<KeyframeFrame> = Vec::new();
+    let mut pos = 0usize;
+    while pos < n {
+        while pos < n && (chars[pos].is_whitespace() || chars[pos] == ';') {
+            pos += 1;
+        }
+        if pos >= n {
+            break;
+        }
+        let mut open: Option<usize> = None;
+        let mut k = pos;
+        while k < n {
+            if chars[k] == '{' {
+                open = Some(k);
+                break;
+            }
+            k += 1;
+        }
+        let open = open?;
+        let selector_raw: String = chars[pos..open].iter().collect();
+        let selector_raw = trim_ws(&selector_raw).to_string();
+        if selector_raw.is_empty() {
+            return None;
+        }
+        let close = find_matching_brace(&chars, open)?;
+        let decl_text: String = chars[open + 1..close].iter().collect();
+        let declarations = parse_keyframe_declarations(&decl_text)?;
+        let selectors: Vec<String> = selector_raw
+            .split(',')
+            .map(|s| trim_ws(s).to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if selectors.is_empty() {
+            return None;
+        }
+        for sel in &selectors {
+            let offset = parse_keyframe_selector_offset(sel)?;
+            frames.push(KeyframeFrame {
+                offset,
+                declarations: declarations.clone(),
+            });
+        }
+        pos = close + 1;
+    }
+    if frames.is_empty() {
+        None
+    } else {
+        Some(frames)
+    }
+}
+
+/// Match `^@(?:-(?:webkit|moz|ms|o)-)?keyframes\s+([^\s{]+)\s*\{` at the start
+/// of `rest`, returning `(name, matched_char_len)`.
+fn parse_keyframes_head(rest: &str) -> Option<(String, usize)> {
+    let chars: Vec<char> = rest.chars().collect();
+    let n = chars.len();
+    if n == 0 || chars[0] != '@' {
+        return None;
+    }
+    let mut i = 1usize;
+    if i < n && chars[i] == '-' {
+        let mut j = i + 1;
+        while j < n && chars[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        let name: String = chars[i + 1..j].iter().collect::<String>().to_lowercase();
+        if matches!(name.as_str(), "webkit" | "moz" | "ms" | "o") && chars.get(j) == Some(&'-') {
+            i = j + 1;
+        }
+    }
+    let kw = "keyframes";
+    if i + kw.len() > n {
+        return None;
+    }
+    let got: String = chars[i..i + kw.len()].iter().collect::<String>().to_lowercase();
+    if got != kw {
+        return None;
+    }
+    i += kw.len();
+    if i >= n || !chars[i].is_whitespace() {
+        return None;
+    }
+    while i < n && chars[i].is_whitespace() {
+        i += 1;
+    }
+    let name_start = i;
+    while i < n && !chars[i].is_whitespace() && chars[i] != '{' {
+        i += 1;
+    }
+    let name: String = chars[name_start..i].iter().collect();
+    if name.is_empty() {
+        return None;
+    }
+    while i < n && chars[i].is_whitespace() {
+        i += 1;
+    }
+    if i >= n || chars[i] != '{' {
+        return None;
+    }
+    Some((name, i + 1))
+}
+
+/// Port of `parseKeyframes` (`src/air-style/values.mjs`): accepts one or more
+/// `@keyframes <name> { ... }` blocks (vendor prefixes allowed) and yields
+/// structured frame records with kebab-case declaration maps.
+pub fn parse_keyframes(text: &str) -> Option<Vec<KeyframesBlock>> {
+    let src = strip_css_comments_for_keyframes(text);
+    let chars: Vec<char> = src.chars().collect();
+    let n = chars.len();
+    let mut blocks: Vec<KeyframesBlock> = Vec::new();
+    let mut pos = 0usize;
+    while pos < n {
+        while pos < n && (chars[pos].is_whitespace() || chars[pos] == ';') {
+            pos += 1;
+        }
+        if pos >= n {
+            break;
+        }
+        let rest: String = chars[pos..].iter().collect();
+        let (name, head_len) = parse_keyframes_head(&rest)?;
+        if name.is_empty() || name == "{" || name == "}" {
+            return None;
+        }
+        let open = pos + head_len - 1;
+        if chars.get(open) != Some(&'{') {
+            return None;
+        }
+        let close = find_matching_brace(&chars, open)?;
+        let body: String = chars[open + 1..close].iter().collect();
+        let frames = parse_keyframe_body(&body)?;
+        blocks.push(KeyframesBlock { name, frames });
+        pos = close + 1;
+    }
+    if blocks.is_empty() {
+        None
+    } else {
+        Some(blocks)
+    }
+}
+
+fn is_fill_mode_keyword(low: &str) -> bool {
+    matches!(low, "none" | "forwards" | "backwards" | "both")
+}
+
+fn is_animation_direction_keyword(low: &str) -> bool {
+    matches!(low, "normal" | "reverse" | "alternate" | "alternate-reverse")
+}
+
+fn is_animation_play_state_keyword(low: &str) -> bool {
+    matches!(low, "running" | "paused")
+}
+
+fn format_iteration_count(iteration: &AnimationIteration) -> String {
+    match iteration {
+        AnimationIteration::Infinite => "infinite".to_string(),
+        AnimationIteration::Finite(n) => format_js_number(*n),
+    }
+}
+
+/// Port of `serializeAnimationShorthand` (`src/air-style/values.mjs`):
+/// initial-value fields are elided; ambiguous names and fill-mode keywords are
+/// ordered so a parse round-trips; a fully default list serializes to `none`.
+pub fn serialize_animation_shorthand(records: &[AnimationRecord]) -> Option<String> {
+    if records.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(records.len());
+    for rec in records {
+        if !rec.duration.is_finite() || rec.duration < 0.0 || !rec.delay.is_finite() {
+            return None;
+        }
+        if !is_animation_timing_token(&rec.timing_function) {
+            return None;
+        }
+        match &rec.iteration_count {
+            AnimationIteration::Infinite => {}
+            AnimationIteration::Finite(n) => {
+                if !n.is_finite() || !(*n > 0.0) {
+                    return None;
+                }
+            }
+        }
+        let direction = rec.direction.to_lowercase();
+        let fill_mode = rec.fill_mode.to_lowercase();
+        let play_state = rec.play_state.to_lowercase();
+        if !is_animation_direction_keyword(&direction) {
+            return None;
+        }
+        if !is_fill_mode_keyword(&fill_mode) {
+            return None;
+        }
+        if !is_animation_play_state_keyword(&play_state) {
+            return None;
+        }
+        if let Some(name) = &rec.name {
+            if !is_css_ident(name) {
+                return None;
+            }
+        }
+        let mut tokens: Vec<String> = Vec::new();
+        let ambiguous = match &rec.name {
+            None => fill_mode != "none",
+            Some(name) => is_fill_mode_keyword(&name.to_lowercase()),
+        };
+        if ambiguous {
+            tokens.push(fill_mode.clone());
+        } else if let Some(name) = &rec.name {
+            tokens.push(name.clone());
+        }
+        if rec.duration != 0.0 || rec.delay != 0.0 {
+            tokens.push(format_css_seconds(rec.duration));
+        }
+        if rec.delay != 0.0 {
+            tokens.push(format_css_seconds(rec.delay));
+        }
+        if rec.timing_function.to_lowercase() != "ease" {
+            tokens.push(rec.timing_function.clone());
+        }
+        if rec.iteration_count != AnimationIteration::Finite(1.0) {
+            tokens.push(format_iteration_count(&rec.iteration_count));
+        }
+        if direction != "normal" {
+            tokens.push(direction.clone());
+        }
+        if ambiguous && rec.name.is_some() {
+            tokens.push(rec.name.clone().unwrap());
+        } else if ambiguous {
+            tokens.push("none".to_string());
+        } else if rec.name.is_none() {
+            tokens.push("none".to_string());
+        } else if fill_mode != "none" {
+            tokens.push(fill_mode.clone());
+        }
+        if play_state != "running" {
+            tokens.push(play_state.clone());
+        }
+        parts.push(tokens.join(" "));
+    }
+    Some(parts.join(", "))
+}
+
+/// Port of `serializeTransitionShorthand` (`src/air-style/values.mjs`).
+pub fn serialize_transition_shorthand(records: &[TransitionRecord]) -> Option<String> {
+    if records.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(records.len());
+    for rec in records {
+        let property = if rec.property.is_empty() {
+            "all".to_string()
+        } else {
+            rec.property.clone()
+        };
+        if !rec.duration.is_finite() || rec.duration < 0.0 || !rec.delay.is_finite() {
+            return None;
+        }
+        if !is_animation_timing_token(&rec.timing_function) {
+            return None;
+        }
+        if !(property == "all"
+            || property == "none"
+            || is_css_ident(&property)
+            || property.starts_with("--"))
+        {
+            return None;
+        }
+        let mut tokens: Vec<String> = vec![property];
+        if rec.duration != 0.0 || rec.delay != 0.0 {
+            tokens.push(format_css_seconds(rec.duration));
+        }
+        if rec.delay != 0.0 {
+            tokens.push(format_css_seconds(rec.delay));
+        }
+        if rec.timing_function.to_lowercase() != "ease" {
+            tokens.push(rec.timing_function.clone());
+        }
+        parts.push(tokens.join(" "));
+    }
+    Some(parts.join(", "))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleDirection {
+    Normal,
+    Reverse,
+    Alternate,
+    AlternateReverse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleFillMode {
+    None,
+    Forwards,
+    Backwards,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SamplePhase {
+    Before,
+    Active,
+    After,
+}
+
+impl SamplePhase {
+    pub const fn code(self) -> u32 {
+        match self {
+            SamplePhase::Before => 1,
+            SamplePhase::Active => 2,
+            SamplePhase::After => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SampleProgress {
+    pub phase: SamplePhase,
+    pub progress: f64,
+    pub iteration: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SampleSpec {
+    pub duration: f64,
+    pub delay: f64,
+    pub iteration_count: Option<f64>,
+    pub infinite: bool,
+    pub direction: SampleDirection,
+    pub fill_mode: SampleFillMode,
+}
+
+fn directed_progress(local_progress: f64, iteration_index: f64, direction: SampleDirection) -> f64 {
+    let odd = (iteration_index as i64) % 2 == 1;
+    match direction {
+        SampleDirection::Reverse => 1.0 - local_progress,
+        SampleDirection::Alternate => {
+            if odd {
+                1.0 - local_progress
+            } else {
+                local_progress
+            }
+        }
+        SampleDirection::AlternateReverse => {
+            if !odd {
+                1.0 - local_progress
+            } else {
+                local_progress
+            }
+        }
+        SampleDirection::Normal => local_progress,
+    }
+}
+
+fn sample_at_local(
+    local_ms: f64,
+    duration_ms: f64,
+    total_ms: f64,
+    iterations: f64,
+    direction: SampleDirection,
+    fill_mode: SampleFillMode,
+    infinite: bool,
+) -> Option<SampleProgress> {
+    let fills_forward = matches!(fill_mode, SampleFillMode::Forwards | SampleFillMode::Both);
+    if !(duration_ms > 0.0) {
+        if fills_forward {
+            let last_iteration = if infinite { 0.0 } else { iterations.ceil() - 1.0 };
+            let clamped = if last_iteration > 0.0 { last_iteration } else { 0.0 };
+            return Some(SampleProgress {
+                phase: SamplePhase::After,
+                progress: directed_progress(1.0, clamped, direction),
+                iteration: clamped,
+            });
+        }
+        return None;
+    }
+    let near_total = total_ms.is_finite() && total_ms - local_ms >= 0.0 && total_ms - local_ms < 1e-6;
+    if local_ms >= total_ms || near_total {
+        if fills_forward {
+            let last_iteration = iterations.ceil() - 1.0;
+            let frac = iterations - iterations.floor();
+            let end_local = if frac == 0.0 { 1.0 } else { frac };
+            return Some(SampleProgress {
+                phase: SamplePhase::After,
+                progress: directed_progress(end_local, last_iteration, direction),
+                iteration: last_iteration,
+            });
+        }
+        return None;
+    }
+    let mut iteration = (local_ms / duration_ms).floor();
+    let mut local_progress = (local_ms - iteration * duration_ms) / duration_ms;
+    if local_progress > 1.0 - 1e-9
+        && local_progress <= 1.0
+        && total_ms.is_finite()
+        && iteration == iterations.ceil() - 1.0
+    {
+        if fills_forward {
+            let last_iteration = iterations.ceil() - 1.0;
+            let frac = iterations - iterations.floor();
+            let end_local = if frac == 0.0 { 1.0 } else { frac };
+            return Some(SampleProgress {
+                phase: SamplePhase::After,
+                progress: directed_progress(end_local, last_iteration, direction),
+                iteration: last_iteration,
+            });
+        }
+        return None;
+    }
+    if local_progress > 1.0 - 1e-9 && local_progress <= 1.0 {
+        iteration += 1.0;
+        local_progress = 0.0;
+    } else if local_progress < 1e-9 && local_progress >= 0.0 {
+        local_progress = 0.0;
+    }
+    Some(SampleProgress {
+        phase: SamplePhase::Active,
+        progress: directed_progress(local_progress, iteration, direction),
+        iteration,
+    })
+}
+
+/// Port of `sampleAnimationProgress` (`src/air-style/values.mjs`): a pure
+/// virtual-clock sampler returning phase / direction-adjusted progress /
+/// zero-based iteration index.
+pub fn sample_animation_progress(spec: &SampleSpec, elapsed_ms: f64) -> Option<SampleProgress> {
+    if !elapsed_ms.is_finite() {
+        return None;
+    }
+    if !spec.duration.is_finite() || spec.duration < 0.0 {
+        return None;
+    }
+    if !spec.delay.is_finite() {
+        return None;
+    }
+    let (infinite, iterations) = if spec.infinite {
+        (true, 1.0)
+    } else {
+        let count = spec.iteration_count?;
+        if !count.is_finite() || !(count > 0.0) {
+            return None;
+        }
+        (false, count)
+    };
+    let local_ms = elapsed_ms - spec.delay * 1000.0;
+    let duration_ms = spec.duration * 1000.0;
+    let total_ms = if infinite {
+        f64::INFINITY
+    } else {
+        duration_ms * iterations
+    };
+    if local_ms < 0.0 && local_ms > -1e-6 {
+        return sample_at_local(
+            0.0,
+            duration_ms,
+            total_ms,
+            iterations,
+            spec.direction,
+            spec.fill_mode,
+            false,
+        );
+    }
+    if local_ms < 0.0 {
+        if matches!(spec.fill_mode, SampleFillMode::Backwards | SampleFillMode::Both) {
+            return Some(SampleProgress {
+                phase: SamplePhase::Before,
+                progress: directed_progress(0.0, 0.0, spec.direction),
+                iteration: 0.0,
+            });
+        }
+        return None;
+    }
+    sample_at_local(
+        local_ms,
+        duration_ms,
+        total_ms,
+        iterations,
+        spec.direction,
+        spec.fill_mode,
+        infinite,
+    )
+}
+
+/// JS `stripTrailingImportant` (values.mjs:3738) for the side-table keyword
+/// validators: trims, lowercases, rejects > 4096 chars and strips one trailing
+/// `!important`.
+pub fn strip_trailing_important(raw: &str) -> Option<String> {
+    if raw.len() > 4096 {
+        return None;
+    }
+    let mut token = trim_ws(raw).to_lowercase();
+    if token.is_empty() {
+        return None;
+    }
+    if token.ends_with("!important") {
+        let cut = token.len() - "!important".len();
+        token = token[..cut]
+            .trim_end_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+            .to_string();
+    }
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+pub const MIX_BLEND_MODE_KEYWORDS: &[&str] = &[
+    "normal",
+    "multiply",
+    "screen",
+    "overlay",
+    "darken",
+    "lighten",
+    "color-dodge",
+    "color-burn",
+    "hard-light",
+    "soft-light",
+    "difference",
+    "exclusion",
+    "hue",
+    "saturation",
+    "color",
+    "luminosity",
+];
+
+/// Port of `isValidMixBlendMode` (values.mjs:3768).
+pub fn is_valid_mix_blend_mode(text: &str) -> bool {
+    match strip_trailing_important(text) {
+        Some(token) => MIX_BLEND_MODE_KEYWORDS.contains(&token.as_str()),
+        None => false,
+    }
+}
+
+/// Normalized `mix-blend-mode` keyword (mirrors `normalizeMixBlendModeToken`).
+pub fn normalize_mix_blend_mode(text: &str) -> Option<String> {
+    let token = strip_trailing_important(text)?;
+    if MIX_BLEND_MODE_KEYWORDS.contains(&token.as_str()) {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+pub const ISOLATION_KEYWORDS: &[&str] = &["auto", "isolate"];
+
+/// Port of `isValidIsolation` (values.mjs:3814).
+pub fn is_valid_isolation(text: &str) -> bool {
+    match strip_trailing_important(text) {
+        Some(token) => ISOLATION_KEYWORDS.contains(&token.as_str()),
+        None => false,
+    }
+}
+
+/// Port of `isValidTextDecoration` (values.mjs:3907): `none` alone or up to
+/// two distinct `underline` / `line-through` keywords.
+pub fn is_valid_text_decoration(text: &str) -> bool {
+    let token = match strip_trailing_important(text) {
+        Some(t) => t,
+        None => return false,
+    };
+    let parts: Vec<&str> = token.split_whitespace().collect();
+    if parts.len() == 1 && parts[0] == "none" {
+        return true;
+    }
+    if parts.is_empty() || parts.len() > 2 {
+        return false;
+    }
+    let mut has_underline = false;
+    let mut has_line_through = false;
+    for part in &parts {
+        if *part == "underline" && !has_underline {
+            has_underline = true;
+        } else if *part == "line-through" && !has_line_through {
+            has_line_through = true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_logical_shorthand_prop(p: &str) -> bool {
+    matches!(
+        p,
+        "margin-inline"
+            | "margin-block"
+            | "padding-inline"
+            | "padding-block"
+            | "inset-inline"
+            | "inset-block"
+    )
+}
+
+fn is_logical_longhand_prop(p: &str) -> bool {
+    matches!(
+        p,
+        "margin-inline-start"
+            | "margin-inline-end"
+            | "margin-block-start"
+            | "margin-block-end"
+            | "padding-inline-start"
+            | "padding-inline-end"
+            | "padding-block-start"
+            | "padding-block-end"
+            | "inset-inline-start"
+            | "inset-inline-end"
+            | "inset-block-start"
+            | "inset-block-end"
+            | "inline-size"
+            | "block-size"
+            | "min-inline-size"
+            | "max-inline-size"
+            | "min-block-size"
+            | "max-block-size"
+    )
+}
+
+fn logical_shorthand_longhands(prop: &str) -> [&'static str; 2] {
+    match prop {
+        "margin-inline" => ["margin-inline-start", "margin-inline-end"],
+        "margin-block" => ["margin-block-start", "margin-block-end"],
+        "padding-inline" => ["padding-inline-start", "padding-inline-end"],
+        "padding-block" => ["padding-block-start", "padding-block-end"],
+        "inset-inline" => ["inset-inline-start", "inset-inline-end"],
+        _ => ["inset-block-start", "inset-block-end"],
+    }
+}
+
+/// Port of `logicalToPhysical` for the default writing context
+/// (`horizontal-tb` / `ltr`), matching the `expandLogicalShorthand(p, v, {})`
+/// call inside JS `expandShorthandUncached`.
+fn logical_to_physical_default(prop: &str) -> Option<&'static str> {
+    match prop {
+        "margin-inline-start" => Some("margin-left"),
+        "margin-inline-end" => Some("margin-right"),
+        "margin-block-start" => Some("margin-top"),
+        "margin-block-end" => Some("margin-bottom"),
+        "padding-inline-start" => Some("padding-left"),
+        "padding-inline-end" => Some("padding-right"),
+        "padding-block-start" => Some("padding-top"),
+        "padding-block-end" => Some("padding-bottom"),
+        "inset-inline-start" => Some("left"),
+        "inset-inline-end" => Some("right"),
+        "inset-block-start" => Some("top"),
+        "inset-block-end" => Some("bottom"),
+        "inline-size" => Some("width"),
+        "block-size" => Some("height"),
+        "min-inline-size" => Some("min-width"),
+        "max-inline-size" => Some("max-width"),
+        "min-block-size" => Some("min-height"),
+        "max-block-size" => Some("max-height"),
+        _ => None,
+    }
+}
+
+fn expand_logical_shorthand_default(prop: &str, value: &str) -> Option<Vec<(String, String)>> {
+    let v = trim_ws(value);
+    if v.is_empty() || v.to_lowercase().contains("var(") {
+        return None;
+    }
+    let tokens = split_value_tokens(v);
+    if tokens.is_empty() || tokens.len() > 2 || tokens.iter().any(|t| t.contains('/')) {
+        return None;
+    }
+    if is_logical_shorthand_prop(prop) {
+        let [start_prop, end_prop] = logical_shorthand_longhands(prop);
+        let start_physical = logical_to_physical_default(start_prop)?;
+        let end_physical = logical_to_physical_default(end_prop)?;
+        let end_value = if tokens.len() == 2 {
+            tokens[1].clone()
+        } else {
+            tokens[0].clone()
+        };
+        return Some(vec![
+            (start_physical.to_string(), tokens[0].clone()),
+            (end_physical.to_string(), end_value),
+        ]);
+    }
+    if is_logical_longhand_prop(prop) {
+        if tokens.len() != 1 {
+            return None;
+        }
+        let physical = logical_to_physical_default(prop)?;
+        return Some(vec![(physical.to_string(), tokens[0].clone())]);
+    }
+    None
+}
+
+/// Port of JS `expandPlace` (`place-items` / `place-self`).
+fn expand_place(prop: &str, value: &str) -> Option<Vec<(String, String)>> {
+    let tokens: Vec<String> = split_value_tokens(value)
+        .into_iter()
+        .map(|t| t.to_lowercase())
+        .collect();
+    if tokens.is_empty() || tokens.len() > 4 {
+        return None;
+    }
+    let (align_prop, justify_prop) = if prop == "place-items" {
+        ("align-items", "justify-items")
+    } else {
+        ("align-self", "justify-self")
+    };
+    let mut values: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if (tokens[i] == "first" || tokens[i] == "last")
+            && tokens.get(i + 1).map(|s| s.as_str()) == Some("baseline")
+        {
+            values.push(format!("{} baseline", tokens[i]));
+            i += 2;
+            continue;
+        }
+        values.push(tokens[i].clone());
+        i += 1;
+    }
+    if values.is_empty() || values.len() > 2 {
+        return None;
+    }
+    let (align_kw, justify_kw) = if values.len() == 1 {
+        let align = parse_alignment_keyword(align_prop, &values[0])?;
+        let justify = parse_alignment_keyword(justify_prop, &values[0])?;
+        (align, justify)
+    } else {
+        let align = parse_alignment_keyword(align_prop, &values[0])?;
+        let justify = parse_alignment_keyword(justify_prop, &values[1])?;
+        (align, justify)
+    };
+    Some(vec![
+        (align_prop.to_string(), align_kw),
+        (justify_prop.to_string(), justify_kw),
+    ])
+}
+
+/// Port of JS `expandFont` (values.mjs:2582): `<style>? <weight>? <size>
+/// [ / <line-height> ] <family>`.
+fn expand_font(value: &str) -> Option<Vec<(String, String)>> {
+    let s = trim_ws(value);
+    if s.is_empty() {
+        return None;
+    }
+    let low_all = s.to_lowercase();
+    if matches!(
+        low_all.as_str(),
+        "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar"
+    ) {
+        return None;
+    }
+    let tokens = split_value_tokens(s);
+    if tokens.is_empty() {
+        return None;
+    }
+    let is_size_token = |tok: &str| -> bool {
+        let low = tok.to_lowercase();
+        if matches!(
+            low.as_str(),
+            "xx-small"
+                | "x-small"
+                | "small"
+                | "medium"
+                | "large"
+                | "x-large"
+                | "xx-large"
+                | "smaller"
+                | "larger"
+        ) {
+            return true;
+        }
+        let base = match low.find('/') {
+            Some(idx) => &low[..idx],
+            None => &low[..],
+        };
+        if base.is_empty() {
+            return false;
+        }
+        parse_length(base).is_some()
+    };
+    let mut size_idx: Option<usize> = None;
+    for (i, tok) in tokens.iter().enumerate() {
+        if is_size_token(tok) {
+            size_idx = Some(i);
+            break;
+        }
+    }
+    let size_idx = size_idx?;
+    let size_tok = tokens[size_idx].clone();
+    let (size, line_height) = match size_tok.find('/') {
+        Some(idx) => (
+            size_tok[..idx].trim().to_string(),
+            Some(size_tok[idx + 1..].trim().to_string()),
+        ),
+        None => (size_tok.clone(), None),
+    };
+    if size.is_empty() {
+        return None;
+    }
+    if line_height.as_deref() == Some("") {
+        return None;
+    }
+    let family: String = tokens[size_idx + 1..].join(" ");
+    if family.is_empty() {
+        return None;
+    }
+    let mut out: Vec<(String, String)> = vec![
+        ("font-style".to_string(), "normal".to_string()),
+        ("font-size".to_string(), size),
+    ];
+    if let Some(lh) = line_height {
+        out.push(("line-height".to_string(), lh));
+    }
+    if size_idx > 0 {
+        let prefix = &tokens[..size_idx];
+        let mut ti = 0usize;
+        while ti < prefix.len() {
+            let tok = &prefix[ti];
+            let low = tok.to_lowercase();
+            if low == "italic" || low == "oblique" {
+                for entry in out.iter_mut() {
+                    if entry.0 == "font-style" {
+                        entry.1 = low.clone();
+                    }
+                }
+                if low == "oblique"
+                    && ti + 1 < prefix.len()
+                    && parse_angle_degrees(&prefix[ti + 1]).is_some()
+                {
+                    ti += 1;
+                }
+            } else if low == "bold" || low == "bolder" || low == "lighter" {
+                out.push(("font-weight".to_string(), low));
+            } else if matches!(
+                low.as_str(),
+                "100" | "200" | "300" | "400" | "500" | "600" | "700" | "800" | "900"
+            ) {
+                out.push(("font-weight".to_string(), low));
+            } else if low == "normal" || low == "small-caps" {
+                // accepted, no modeled slot
+            } else {
+                return None;
+            }
+            ti += 1;
+        }
+    }
+    out.push(("font-family".to_string(), family));
+    Some(out)
+}
+
+/// Port of `resolveClipPath` (`src/air-style/values.mjs`): resolve a parsed
+/// `clip-path` shape against a concrete reference box into absolute px
+/// geometry, including the CSS corner-overlap radius scaling rule.
+#[derive(Debug, Clone, Copy)]
+pub struct ResolveBox {
+    pub width: f64,
+    pub height: f64,
+    pub viewport_w: f64,
+    pub viewport_h: f64,
+    pub parent_font_size: f64,
+    pub root_font_size: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResolvedClipPath {
+    Polygon {
+        fill_rule: &'static str,
+        points: Vec<(f64, f64)>,
+    },
+    Inset {
+        top: f64,
+        right: f64,
+        bottom: f64,
+        left: f64,
+        round: Option<([f64; 4], [f64; 4])>,
+    },
+    Circle {
+        radius: f64,
+        center_x: f64,
+        center_y: f64,
+    },
+    Ellipse {
+        radius_x: f64,
+        radius_y: f64,
+        center_x: f64,
+        center_y: f64,
+    },
+}
+
+fn clip_ctx(box_: &ResolveBox, percent_base: f64) -> LengthCtx {
+    LengthCtx::new(
+        box_.parent_font_size,
+        box_.root_font_size,
+        box_.viewport_w,
+        box_.viewport_h,
+    )
+    .with_percent_base(percent_base)
+}
+
+fn clip_length_value_px(len: &ClipLength, axis_base: f64, box_: &ResolveBox) -> Option<f64> {
+    if len.unit == LenUnit::Calc {
+        let ctx = clip_ctx(box_, axis_base);
+        let res = evaluate_calc(&len.expression, &ctx)?;
+        if !res.is_length || !res.value.is_finite() {
+            return None;
+        }
+        return Some(res.value);
+    }
+    let parsed = Length {
+        value: len.value,
+        unit: len.unit.clone(),
+        expression: String::new(),
+    };
+    let ctx = clip_ctx(box_, axis_base);
+    let px = resolve_length(&parsed, &ctx)?;
+    if px.is_finite() {
+        Some(px)
+    } else {
+        None
+    }
+}
+
+fn clip_position_px(item: &ClipValue, axis_base: f64, box_: &ResolveBox, is_x: bool) -> Option<f64> {
+    match item {
+        ClipValue::Offset { keyword, offset } => {
+            let off = clip_length_value_px(offset, axis_base, box_)?;
+            match keyword.as_str() {
+                "left" => {
+                    if is_x {
+                        Some(off)
+                    } else {
+                        None
+                    }
+                }
+                "right" => {
+                    if is_x {
+                        Some(axis_base - off)
+                    } else {
+                        None
+                    }
+                }
+                "top" => {
+                    if is_x {
+                        None
+                    } else {
+                        Some(off)
+                    }
+                }
+                "bottom" => {
+                    if is_x {
+                        None
+                    } else {
+                        Some(axis_base - off)
+                    }
+                }
+                _ => None,
+            }
+        }
+        ClipValue::Length(len) => clip_length_value_px(len, axis_base, box_),
+        ClipValue::Keyword(keyword) => match keyword.as_str() {
+            "left" => {
+                if is_x {
+                    Some(0.0)
+                } else {
+                    None
+                }
+            }
+            "right" => {
+                if is_x {
+                    Some(axis_base)
+                } else {
+                    None
+                }
+            }
+            "top" => {
+                if is_x {
+                    None
+                } else {
+                    Some(0.0)
+                }
+            }
+            "bottom" => {
+                if is_x {
+                    None
+                } else {
+                    Some(axis_base)
+                }
+            }
+            "center" => Some(axis_base / 2.0),
+            _ => None,
+        },
+    }
+}
+
+fn clip_side_distance_px(
+    item: &ClipValue,
+    cx: f64,
+    cy: f64,
+    is_x: Option<bool>,
+    box_: &ResolveBox,
+) -> Option<f64> {
+    let keyword = match item {
+        ClipValue::Keyword(k) => k.as_str(),
+        _ => return None,
+    };
+    let width = box_.width;
+    let height = box_.height;
+    match keyword {
+        "closest-side" | "farthest-side" => {
+            if is_x.is_none() {
+                let distances = [cx, width - cx, cy, height - cy];
+                let value = if keyword == "closest-side" {
+                    distances.iter().cloned().fold(f64::INFINITY, f64::min)
+                } else {
+                    distances.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+                };
+                return Some(value);
+            }
+            let is_x = is_x.unwrap();
+            let base = if is_x { width } else { height };
+            let c = if is_x { cx } else { cy };
+            let value = if keyword == "closest-side" {
+                f64::min(c, base - c)
+            } else {
+                f64::max(c, base - c)
+            };
+            Some(value)
+        }
+        "closest-corner" => Some(
+            [
+                cx.hypot(cy),
+                (width - cx).hypot(cy),
+                cx.hypot(height - cy),
+                (width - cx).hypot(height - cy),
+            ]
+            .iter()
+            .cloned()
+            .fold(f64::INFINITY, f64::min),
+        ),
+        "farthest-corner" => Some(
+            [
+                cx.hypot(cy),
+                (width - cx).hypot(cy),
+                cx.hypot(height - cy),
+                (width - cx).hypot(height - cy),
+            ]
+            .iter()
+            .cloned()
+            .fold(f64::NEG_INFINITY, f64::max),
+        ),
+        _ => None,
+    }
+}
+
+fn clip_radius_px(
+    item: &ClipValue,
+    cx: f64,
+    cy: f64,
+    is_x: bool,
+    box_: &ResolveBox,
+) -> Option<f64> {
+    match item {
+        ClipValue::Length(len) => {
+            let base = if is_x { box_.width } else { box_.height };
+            let px = clip_length_value_px(len, base, box_)?;
+            Some(if px > 0.0 { px } else { 0.0 })
+        }
+        ClipValue::Keyword(_) => {
+            let value = clip_side_distance_px(item, cx, cy, Some(is_x), box_)?;
+            Some(if value > 0.0 { value } else { 0.0 })
+        }
+        ClipValue::Offset { .. } => None,
+    }
+}
+
+/// Resolve a parsed `clip-path` shape against a concrete reference box into
+/// absolute px geometry (JS `resolveClipPath`, values.mjs:4945).
+pub fn resolve_clip_path(shape: &ClipShape, box_: &ResolveBox) -> Option<ResolvedClipPath> {
+    if !box_.width.is_finite()
+        || !box_.height.is_finite()
+        || box_.width <= 0.0
+        || box_.height <= 0.0
+    {
+        return None;
+    }
+    if !box_.parent_font_size.is_finite() || !box_.root_font_size.is_finite() {
+        return None;
+    }
+    if !box_.viewport_w.is_finite() || !box_.viewport_h.is_finite() {
+        return None;
+    }
+    let width = box_.width;
+    let height = box_.height;
+    match shape {
+        ClipShape::Polygon { fill_rule, points } => {
+            if points.len() < 3 {
+                return None;
+            }
+            let mut out: Vec<(f64, f64)> = Vec::with_capacity(points.len());
+            for (x, y) in points {
+                let px = clip_position_px(&ClipValue::Length(x.clone()), width, box_, true)?;
+                let py = clip_position_px(&ClipValue::Length(y.clone()), height, box_, false)?;
+                out.push((px, py));
+            }
+            Some(ResolvedClipPath::Polygon {
+                fill_rule: if *fill_rule == "evenodd" {
+                    "evenodd"
+                } else {
+                    "nonzero"
+                },
+                points: out,
+            })
+        }
+        ClipShape::Inset {
+            top,
+            right,
+            bottom,
+            left,
+            round_horizontal,
+            round_vertical,
+        } => {
+            let top_px = clip_length_value_px(top, height, box_)?;
+            let right_px = clip_length_value_px(right, width, box_)?;
+            let bottom_px = clip_length_value_px(bottom, height, box_)?;
+            let left_px = clip_length_value_px(left, width, box_)?;
+            let mut round: Option<([f64; 4], [f64; 4])> = None;
+            if let Some(horiz_items) = round_horizontal {
+                let mut horizontal = [0.0f64; 4];
+                for (i, item) in horiz_items.iter().enumerate() {
+                    let px = clip_length_value_px(item, width, box_)?;
+                    horizontal[i] = if px > 0.0 { px } else { 0.0 };
+                }
+                let mut vertical = [0.0f64; 4];
+                match round_vertical {
+                    Some(vert_items) => {
+                        for (i, item) in vert_items.iter().enumerate() {
+                            let px = clip_length_value_px(item, height, box_)?;
+                            vertical[i] = if px > 0.0 { px } else { 0.0 };
+                        }
+                    }
+                    None => {
+                        for (i, item) in horiz_items.iter().enumerate() {
+                            let px = clip_length_value_px(item, height, box_)?;
+                            vertical[i] = if px > 0.0 { px } else { 0.0 };
+                        }
+                    }
+                }
+                let inner_w = f64::max(0.0, width - left_px - right_px);
+                let inner_h = f64::max(0.0, height - top_px - bottom_px);
+                let mut scale = 1.0f64;
+                let edge_checks = [
+                    (horizontal[0] + horizontal[1], inner_w),
+                    (horizontal[3] + horizontal[2], inner_w),
+                    (vertical[0] + vertical[3], inner_h),
+                    (vertical[1] + vertical[2], inner_h),
+                ];
+                for (sum, edge) in edge_checks {
+                    if sum > edge && sum > 0.0 {
+                        scale = f64::min(scale, edge / sum);
+                    }
+                }
+                if scale < 1.0 {
+                    for value in horizontal.iter_mut() {
+                        *value *= scale;
+                    }
+                    for value in vertical.iter_mut() {
+                        *value *= scale;
+                    }
+                }
+                round = Some((horizontal, vertical));
+            }
+            Some(ResolvedClipPath::Inset {
+                top: top_px,
+                right: right_px,
+                bottom: bottom_px,
+                left: left_px,
+                round,
+            })
+        }
+        ClipShape::Circle {
+            radius,
+            position_x,
+            position_y,
+        } => {
+            let cx = clip_position_px(position_x, width, box_, true)?;
+            let cy = clip_position_px(position_y, height, box_, false)?;
+            let value = match radius {
+                ClipValue::Length(len) => {
+                    let px = if len.unit == LenUnit::Percent || len.unit == LenUnit::Calc {
+                        let pct_base =
+                            (width * width + height * height).sqrt() / std::f64::consts::SQRT_2;
+                        clip_length_value_px(len, pct_base, box_)?
+                    } else {
+                        clip_length_value_px(len, width, box_)?
+                    };
+                    if px > 0.0 {
+                        px
+                    } else {
+                        0.0
+                    }
+                }
+                ClipValue::Keyword(keyword) => {
+                    let circle_is_x = if keyword == "closest-side" || keyword == "farthest-side" {
+                        None
+                    } else {
+                        Some(true)
+                    };
+                    let value = clip_side_distance_px(radius, cx, cy, circle_is_x, box_)?;
+                    if value > 0.0 {
+                        value
+                    } else {
+                        0.0
+                    }
+                }
+                ClipValue::Offset { .. } => return None,
+            };
+            Some(ResolvedClipPath::Circle {
+                radius: value,
+                center_x: cx,
+                center_y: cy,
+            })
+        }
+        ClipShape::Ellipse {
+            radius_x,
+            radius_y,
+            position_x,
+            position_y,
+        } => {
+            let cx = clip_position_px(position_x, width, box_, true)?;
+            let cy = clip_position_px(position_y, height, box_, false)?;
+            let rx = clip_radius_px(radius_x, cx, cy, true, box_)?;
+            let ry = clip_radius_px(radius_y, cx, cy, false, box_)?;
+            Some(ResolvedClipPath::Ellipse {
+                radius_x: rx,
+                radius_y: ry,
+                center_x: cx,
+                center_y: cy,
+            })
+        }
+    }
+}
+
+/// Evaluate a CSS timing function via the shared anim-kernel easing engine
+/// (`audit-anim-kernel/src/easing.rs`, `#[path]`-included as `crate::easing`).
+pub fn evaluate_timing_function_value(spec: &str, progress: f64) -> Option<f64> {
+    crate::easing::evaluate_timing_function(spec, progress)
+}
+
+/// Port of JS `resolveVars` with a plain `HashMap` custom-property table and
+/// an explicit max depth (the C ABI has no callback support).
+pub fn resolve_vars_with_table(
+    text: &str,
+    vars: &std::collections::HashMap<String, String>,
+    max_depth: usize,
+) -> Option<String> {
+    if !text.contains("var(") {
+        return Some(text.to_string());
+    }
+    resolve_vars_bounded(text, &|name| vars.get(name).cloned(), max_depth)
+}
+
+fn resolve_vars_bounded<F>(text: &str, lookup: &F, max_depth: usize) -> Option<String>
+where
+    F: Fn(&str) -> Option<String> + ?Sized,
+{
+    fn resolve_string<F: Fn(&str) -> Option<String> + ?Sized>(
+        input: &str,
+        depth: usize,
+        max_depth: usize,
+        active: &mut Vec<String>,
+        lookup: &F,
+    ) -> Option<String> {
+        if depth > max_depth {
+            return None;
+        }
+        let mut out = String::new();
+        let bytes = input.as_bytes();
+        let mut i = 0usize;
+        while i < input.len() {
+            let idx = match input[i..].find("var(") {
+                Some(rel) => i + rel,
+                None => {
+                    out.push_str(&input[i..]);
+                    break;
+                }
+            };
+            if idx > 0 {
+                let before = bytes[idx - 1] as char;
+                if before.is_ascii_alphanumeric() || before == '_' || before == '-' {
+                    out.push_str(&input[i..idx + 4]);
+                    i = idx + 4;
+                    continue;
+                }
+            }
+            out.push_str(&input[i..idx]);
+            let close = find_var_end(input, idx + 4)?;
+            let inner = &input[idx + 4..close];
+            let mut name = inner;
+            let mut fallback: Option<&str> = None;
+            let mut depth_paren: i32 = 0;
+            let mut quote: Option<u8> = None;
+            let inner_bytes = inner.as_bytes();
+            let mut k = 0usize;
+            while k < inner_bytes.len() {
+                let ch = inner_bytes[k];
+                if let Some(q) = quote {
+                    if ch == b'\\' {
+                        k += 2;
+                        continue;
+                    }
+                    if ch == q {
+                        quote = None;
+                    }
+                    k += 1;
+                    continue;
+                }
+                if ch == b'"' || ch == b'\'' {
+                    quote = Some(ch);
+                    k += 1;
+                    continue;
+                }
+                if ch == b'(' {
+                    depth_paren += 1;
+                } else if ch == b')' {
+                    depth_paren -= 1;
+                } else if ch == b',' && depth_paren == 0 {
+                    name = &inner[..k];
+                    fallback = Some(&inner[k + 1..]);
+                    break;
+                }
+                k += 1;
+            }
+            let name = name.trim();
+            let valid_name = name.starts_with("--")
+                && name.len() > 2
+                && name[2..]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if !valid_name {
+                return None;
+            }
+            let raw = lookup(name);
+            let replacement = match raw {
+                None => {
+                    let fb = fallback?;
+                    resolve_string(fb.trim(), depth + 1, max_depth, active, lookup)?
+                }
+                Some(value) => {
+                    if active.iter().any(|a| a == name) {
+                        return None;
+                    }
+                    active.push(name.to_string());
+                    let res = resolve_string(&value, depth + 1, max_depth, active, lookup);
+                    active.pop();
+                    res?
+                }
+            };
+            out.push_str(&replacement);
+            i = close + 1;
+        }
+        Some(out)
+    }
+    let mut active = Vec::new();
+    resolve_string(text, 0, max_depth, &mut active, lookup)
+}
+
+// M142 VALABI port unit tests (appended at end-of-file so the earlier line
+// layout stays byte-stable).
+#[cfg(test)]
+mod valabi_tests {
+    use super::*;
+
+    fn box_100x80() -> ResolveBox {
+        ResolveBox {
+            width: 100.0,
+            height: 80.0,
+            viewport_w: 1000.0,
+            viewport_h: 800.0,
+            parent_font_size: 16.0,
+            root_font_size: 16.0,
+        }
+    }
+
+    #[test]
+    fn keyframes_port_matches_oracle_shapes() {
+        let parsed = parse_keyframes(
+            "@keyframes pulse { from { opacity: 0 } 50% { opacity: .5 } to { opacity: 1 } }",
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "pulse");
+        assert_eq!(parsed[0].frames.len(), 3);
+        assert_eq!(parsed[0].frames[0].offset, 0.0);
+        assert_eq!(parsed[0].frames[1].offset, 0.5);
+        assert_eq!(parsed[0].frames[2].offset, 1.0);
+        assert_eq!(
+            parsed[0].frames[0].declarations,
+            vec![("opacity".to_string(), "0".to_string())]
+        );
+
+        // Vendor prefix, comment stripping, camelCase -> kebab, !important.
+        let vendor = parse_keyframes(
+            "/* c */ @-webkit-keyframes fade { 0% { backgroundColor: red !important; -webkit-transform: none; } }",
+        )
+        .unwrap();
+        assert_eq!(vendor[0].name, "fade");
+        assert_eq!(
+            vendor[0].frames[0].declarations,
+            vec![
+                ("background-color".to_string(), "red".to_string()),
+                ("transform".to_string(), "none".to_string()),
+            ]
+        );
+
+        // Multiple blocks and duplicate offsets keep every declaration in order.
+        let multi = parse_keyframes(
+            "@keyframes a { to { opacity: 1 } } @keyframes b { from, 50% { opacity: 0 } }",
+        )
+        .unwrap();
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[1].frames.len(), 2);
+        assert_eq!(multi[1].frames[0].offset, 0.0);
+        assert_eq!(multi[1].frames[1].offset, 0.5);
+
+        assert!(parse_keyframes("").is_none());
+        assert!(parse_keyframes("@keyframes bad { bogus { opacity: 0 } }").is_none());
+        assert!(parse_keyframes("not-keyframes").is_none());
+    }
+
+    #[test]
+    fn animation_and_transition_serializers_round_trip() {
+        let rec = AnimationRecord {
+            name: Some("fade".to_string()),
+            duration: 3.0,
+            delay: 0.0,
+            timing_function: "ease-in".to_string(),
+            iteration_count: AnimationIteration::Finite(2.0),
+            direction: "normal".to_string(),
+            fill_mode: "both".to_string(),
+            play_state: "running".to_string(),
+        };
+        let text = serialize_animation_shorthand(&[rec]).unwrap();
+        assert_eq!(text, "fade 3s ease-in 2 both");
+        let parsed = parse_animation_shorthand(&text).unwrap();
+        assert_eq!(parsed[0].name.as_deref(), Some("fade"));
+        assert_eq!(parsed[0].fill_mode, "both");
+
+        // Ambiguous fill-mode name goes last so the parse round-trips.
+        let ambiguous = AnimationRecord {
+            name: Some("none".to_string()),
+            ..AnimationRecord::defaults()
+        };
+        let text = serialize_animation_shorthand(&[ambiguous.clone()]).unwrap();
+        assert_eq!(text, "none none");
+        let parsed = parse_animation_shorthand(&text).unwrap();
+        assert_eq!(parsed[0].name.as_deref(), Some("none"));
+        assert_eq!(parsed[0].fill_mode, "none");
+
+        // Fully default list serializes to `none`.
+        let default = AnimationRecord::defaults();
+        assert_eq!(serialize_animation_shorthand(&[default]).unwrap(), "none");
+        // Malformed records fail closed.
+        let bad = AnimationRecord {
+            duration: -1.0,
+            ..AnimationRecord::defaults()
+        };
+        assert!(serialize_animation_shorthand(&[bad]).is_none());
+        assert!(serialize_animation_shorthand(&[]).is_none());
+
+        let trans = TransitionRecord {
+            property: "opacity".to_string(),
+            duration: 0.3,
+            delay: 0.0,
+            timing_function: "linear".to_string(),
+        };
+        assert_eq!(
+            serialize_transition_shorthand(&[trans]).unwrap(),
+            "opacity 0.3s linear"
+        );
+        let default_trans = TransitionRecord::defaults();
+        assert_eq!(
+            serialize_transition_shorthand(&[default_trans]).unwrap(),
+            "all"
+        );
+    }
+
+    #[test]
+    fn sample_animation_progress_matches_js_boundaries() {
+        let spec = SampleSpec {
+            duration: 2.0,
+            delay: 0.0,
+            iteration_count: Some(1.0),
+            infinite: false,
+            direction: SampleDirection::Normal,
+            fill_mode: SampleFillMode::Both,
+        };
+        let mid = sample_animation_progress(&spec, 1000.0).unwrap();
+        assert_eq!(mid.phase, SamplePhase::Active);
+        assert!((mid.progress - 0.5).abs() < 1e-12);
+        assert_eq!(mid.iteration, 0.0);
+        // 2.007s sampled at 2007ms snaps to the final `after` phase.
+        let edge = SampleSpec {
+            duration: 2.007,
+            delay: 0.0,
+            iteration_count: Some(1.0),
+            infinite: false,
+            direction: SampleDirection::Normal,
+            fill_mode: SampleFillMode::Forwards,
+        };
+        let done = sample_animation_progress(&edge, 2007.0).unwrap();
+        assert_eq!(done.phase, SamplePhase::After);
+        assert!((done.progress - 1.0).abs() < 1e-12);
+        // Before the delay with backwards fill.
+        let delayed = SampleSpec {
+            duration: 1.0,
+            delay: 2.0,
+            iteration_count: Some(1.0),
+            infinite: false,
+            direction: SampleDirection::Alternate,
+            fill_mode: SampleFillMode::Backwards,
+        };
+        let before = sample_animation_progress(&delayed, 500.0).unwrap();
+        assert_eq!(before.phase, SamplePhase::Before);
+        assert_eq!(before.progress, 0.0);
+        // Infinite iterations keep running.
+        let infinite = SampleSpec {
+            duration: 1.0,
+            delay: 0.0,
+            iteration_count: None,
+            infinite: true,
+            direction: SampleDirection::Alternate,
+            fill_mode: SampleFillMode::None,
+        };
+        let second = sample_animation_progress(&infinite, 1500.0).unwrap();
+        assert_eq!(second.phase, SamplePhase::Active);
+        assert_eq!(second.iteration, 1.0);
+        assert!((second.progress - 0.5).abs() < 1e-12);
+        assert!(sample_animation_progress(&spec, f64::NAN).is_none());
+    }
+
+    #[test]
+    fn keyword_validators_and_trim_important() {
+        assert!(is_valid_mix_blend_mode("multiply"));
+        assert!(is_valid_mix_blend_mode("  COLOR-DODGE !important "));
+        assert!(!is_valid_mix_blend_mode("bogus"));
+        assert!(!is_valid_mix_blend_mode(""));
+        assert_eq!(normalize_mix_blend_mode("Luminosity"), Some("luminosity".to_string()));
+        assert!(is_valid_isolation("isolate"));
+        assert!(is_valid_isolation("AUTO"));
+        assert!(!is_valid_isolation("none"));
+        assert!(is_valid_text_decoration("none"));
+        assert!(is_valid_text_decoration("underline line-through"));
+        assert!(is_valid_text_decoration("line-through underline"));
+        assert!(!is_valid_text_decoration("underline underline"));
+        assert!(!is_valid_text_decoration("none underline"));
+        assert!(!is_valid_text_decoration("underline overline"));
+    }
+
+    #[test]
+    fn resolve_clip_path_geometry_matches_js() {
+        let b = box_100x80();
+        let circle = parse_clip_path("circle(10px at 20px 30px)").unwrap();
+        match resolve_clip_path(&circle, &b).unwrap() {
+            ResolvedClipPath::Circle {
+                radius,
+                center_x,
+                center_y,
+            } => {
+                assert_eq!(radius, 10.0);
+                assert_eq!(center_x, 20.0);
+                assert_eq!(center_y, 30.0);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Circle percentage radius uses sqrt(w^2+h^2)/sqrt(2).
+        let pct = parse_clip_path("circle(50%)").unwrap();
+        match resolve_clip_path(&pct, &b).unwrap() {
+            ResolvedClipPath::Circle { radius, .. } => {
+                let expected = (100.0f64 * 100.0 + 80.0 * 80.0).sqrt() / std::f64::consts::SQRT_2 * 0.5;
+                assert!((radius - expected).abs() < 1e-9);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Inset with calc() offsets and corner-overlap radius scaling.
+        let inset = parse_clip_path("inset(10% 20px round 50px)").unwrap();
+        match resolve_clip_path(&inset, &b).unwrap() {
+            ResolvedClipPath::Inset {
+                top,
+                right,
+                bottom,
+                left,
+                round,
+            } => {
+                assert_eq!(top, 8.0);
+                assert_eq!(right, 20.0);
+                assert_eq!(bottom, 8.0);
+                assert_eq!(left, 20.0);
+                let (h, v) = round.unwrap();
+                // innerW = 60, innerH = 64; horizontal[0]+horizontal[1] = 100 -> scale 0.6.
+                assert!((h[0] - 30.0).abs() < 1e-9);
+                assert!((v[0] - 30.0).abs() < 1e-9);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Polygon points resolve against box width / height.
+        let poly = parse_clip_path("polygon(evenodd, 0 0, 50% 0, 100% 100%)").unwrap();
+        match resolve_clip_path(&poly, &b).unwrap() {
+            ResolvedClipPath::Polygon { fill_rule, points } => {
+                assert_eq!(fill_rule, "evenodd");
+                assert_eq!(points, vec![(0.0, 0.0), (50.0, 0.0), (100.0, 80.0)]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Non-positive boxes fail closed.
+        let mut bad = b;
+        bad.width = 0.0;
+        assert!(resolve_clip_path(&circle, &bad).is_none());
+    }
+
+    #[test]
+    fn shorthand_expansion_covers_font_place_and_logical_branches() {
+        let font = expand_shorthand("font", "italic bold 16px/1.5 'Inter', sans-serif", None).unwrap();
+        assert_eq!(
+            font,
+            vec![
+                ("font-style".to_string(), "italic".to_string()),
+                ("font-size".to_string(), "16px".to_string()),
+                ("line-height".to_string(), "1.5".to_string()),
+                ("font-weight".to_string(), "bold".to_string()),
+                ("font-family".to_string(), "'Inter', sans-serif".to_string()),
+            ]
+        );
+        assert!(expand_shorthand("font", "caption", None).is_none());
+        assert!(expand_shorthand("font", "16px", None).is_none());
+
+        let place = expand_shorthand("place-items", "center start", None).unwrap();
+        assert_eq!(
+            place,
+            vec![
+                ("align-items".to_string(), "center".to_string()),
+                ("justify-items".to_string(), "start".to_string()),
+            ]
+        );
+        let place_baseline = expand_shorthand("place-self", "first baseline", None).unwrap();
+        assert_eq!(place_baseline[0].1, "first baseline");
+        assert_eq!(place_baseline[1].1, "first baseline");
+
+        let margin_inline = expand_shorthand("margin-inline", "10px 20px", None).unwrap();
+        assert_eq!(
+            margin_inline,
+            vec![
+                ("margin-left".to_string(), "10px".to_string()),
+                ("margin-right".to_string(), "20px".to_string()),
+            ]
+        );
+        let inset_block = expand_shorthand("inset-block", "4px", None).unwrap();
+        assert_eq!(inset_block[0].0, "top");
+        assert_eq!(inset_block[1].0, "bottom");
+        // Existing branches stay intact.
+        assert_eq!(expand_shorthand("margin", "1px 2px", None).unwrap().len(), 4);
+        assert_eq!(expand_shorthand("flex", "1 0 120px", None).unwrap()[2].1, "120px");
+    }
+
+    #[test]
+    fn vars_table_and_timing_function_reuse() {
+        let mut vars = std::collections::HashMap::new();
+        vars.insert("--accent".to_string(), "#abcdef".to_string());
+        vars.insert("--width".to_string(), "calc(10px + var(--accent))".to_string());
+        assert_eq!(
+            resolve_vars_with_table("1px solid var(--accent)", &vars, 10),
+            Some("1px solid #abcdef".to_string())
+        );
+        assert_eq!(
+            resolve_vars_with_table("var(--missing, 4px)", &vars, 10),
+            Some("4px".to_string())
+        );
+        // Cycle fails closed.
+        let mut cyclic = std::collections::HashMap::new();
+        cyclic.insert("--a".to_string(), "var(--a)".to_string());
+        assert_eq!(resolve_vars_with_table("var(--a)", &cyclic, 10), None);
+
+        assert_eq!(evaluate_timing_function_value("linear", 0.25), Some(0.25));
+        assert!((evaluate_timing_function_value("ease", 0.5).unwrap() - 0.8024033875848567).abs() < 1e-12);
+        assert_eq!(evaluate_timing_function_value("bogus", 0.5), None);
+        assert_eq!(evaluate_timing_function_value("linear", f64::NAN), None);
+    }
+
+    #[test]
+    fn provably_negative_math_matches_js_interval_analysis() {
+        // Context-dependent signs stay symbolic (false).
+        assert!(!check_math_provably_negative("calc(100% - 10px)"));
+        assert!(!check_math_provably_negative("calc(50% - 2000px)"));
+        assert!(!check_math_provably_negative("clamp(10px, 2vw, 40px)"));
+        // Provably negative expressions are flagged.
+        assert!(check_math_provably_negative("calc(-5px)"));
+        assert!(check_math_provably_negative("calc(-10% - 5px)"));
+        assert!(check_math_provably_negative("min(-5px, -1px)"));
+        // Malformed / non-length expressions are not flagged (validity is a
+        // separate gate).
+        assert!(!check_math_provably_negative("calc(1px +)"));
+        assert!(!check_math_provably_negative("calc(1px + 2)"));
+        // parse_flex_basis keeps math symbolic like the JS oracle.
+        assert_eq!(
+            parse_flex_basis("calc(100% - 10px)"),
+            Some(FlexBasis::Calc { expression: "calc(100% - 10px)".to_string() })
+        );
+        assert!(parse_flex_basis("calc(-5px)").is_none());
+        assert!(parse_flex_basis("calc(1px +)").is_none());
+    }
 }

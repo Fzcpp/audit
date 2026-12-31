@@ -406,10 +406,11 @@ export const EXPECTED_FUNCTION_EXPORTS_V4 = Object.freeze([
 //   layout 54 = 44 v3 + 5 text-layout-v1 (air_layout_text_*) + 4 sticky-v1
 //     (air_layout_sticky_set_scroll / _disp_count / _disp_ptr /
 //     _disp_stride_u32) + 1 math-expr-v1 (air_layout_set_math_expressions);
-//   style 77 = 20 v4 + 8 selector-parse (air_style_selector_*) + 5
+//   style 101 = 20 v4 + 8 selector-parse (air_style_selector_*) + 5
 //     selector-query (air_style_selector_query_*) + 11 values-parse
 //     (air_style_value_*) + 9 values-parse-ext (air_style_value_parse_*)
-//     + 11 inline-parse (air_style_inline_*) + 3 inline-parse-ext
+//     + 24 M142 VALABI value-kernel exports (air_style_value_evaluate_calc
+//     and friends) + 11 inline-parse (air_style_inline_*) + 3 inline-parse-ext
 //     (air_style_inline_serialize_*) + 2 clip-geometry-box map exports
 //     (air_style_clip_refbox_map_*) + 8 computed-extras SCX1/SCR1 exports
 //     (air_style_extras_* / air_style_custom_props_*, M591); M545: the test probe
@@ -417,9 +418,9 @@ export const EXPECTED_FUNCTION_EXPORTS_V4 = Object.freeze([
 //     compiled into the core;
 //   svg 15 = 9 + 6 svg-query (air_svg_query_*);
 //   font 18 = 15 + 3 atlas-plan (fs_atlas_plan*).
-// Exact single surface (no optional group): 297 function exports = core 2 +
-// arena 7 + layout 54 + style 77 + render 101 + font 18 + hit 11 + svg 15 +
-// anim 12; plus memory = 298 exports (the __data_end / __heap_base linker
+// Exact single surface (no optional group): 321 function exports = core 2 +
+// arena 7 + layout 54 + style 101 + render 101 + font 18 + hit 11 + svg 15 +
+// anim 12; plus memory = 322 exports (the __data_end / __heap_base linker
 // global exports are stripped by build-wasm.mjs).
 // Capability mask 0x7ffffffe (bits 1..30): bit 15 CAP_RENDER_S2F_CONTEXT
 // 0x8000, bit 16 CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17
@@ -482,6 +483,30 @@ export const LAYOUT_FUNCTION_EXPORTS_V5 = Object.freeze([
 // air_style_clip_parse_box_kind is NOT compiled into the core artifact.
 export const STYLE_FUNCTION_EXPORTS_V5 = Object.freeze([
   ...STYLE_FUNCTION_EXPORTS_V4,
+  'air_style_clip_refbox_map_len',
+  'air_style_clip_refbox_map_ptr',
+  'air_style_custom_props_count',
+  'air_style_custom_props_len',
+  'air_style_custom_props_ptr',
+  'air_style_custom_props_stride_u32',
+  'air_style_extras_count',
+  'air_style_extras_len',
+  'air_style_extras_ptr',
+  'air_style_extras_stride_u32',
+  'air_style_inline_abi_version',
+  'air_style_inline_entry_count',
+  'air_style_inline_entry_ptr',
+  'air_style_inline_entry_stride_u32',
+  'air_style_inline_error_code',
+  'air_style_inline_is_dynamic',
+  'air_style_inline_parse_css_text',
+  'air_style_inline_serialize_entries',
+  'air_style_inline_serialize_result_len',
+  'air_style_inline_serialize_result_ptr',
+  'air_style_inline_set_property',
+  'air_style_inline_text_pool_len',
+  'air_style_inline_text_pool_ptr',
+  'air_style_inline_validate_longhand',
   'air_style_selector_abi_version',
   'air_style_selector_error_code',
   'air_style_selector_error_message_len',
@@ -496,49 +521,49 @@ export const STYLE_FUNCTION_EXPORTS_V5 = Object.freeze([
   'air_style_selector_query_result_count',
   'air_style_selector_query_result_ptr',
   'air_style_value_abi_version',
+  'air_style_value_decompose_affine_percent_calc',
   'air_style_value_error_code',
-  'air_style_value_parse_color',
-  'air_style_value_parse_filter',
-  'air_style_value_parse_length',
-  'air_style_value_parse_transform',
-  'air_style_value_result_count',
-  'air_style_value_result_ptr',
-  'air_style_value_result_stride',
-  'air_style_value_text_len',
-  'air_style_value_text_ptr',
-  'air_style_value_parse_shadow_list',
-  'air_style_value_parse_font_style',
-  'air_style_value_parse_gradient',
-  'air_style_value_parse_object_position',
+  'air_style_value_evaluate_calc',
+  'air_style_value_evaluate_timing_function',
+  'air_style_value_expand_shorthand',
+  'air_style_value_is_valid_isolation',
+  'air_style_value_is_valid_mix_blend_mode',
+  'air_style_value_is_valid_text_decoration',
+  'air_style_value_normalize_grid_line',
+  'air_style_value_parse_alignment_keyword',
+  'air_style_value_parse_animation_longhands',
+  'air_style_value_parse_animation_shorthand',
+  'air_style_value_parse_background_image_layers',
   'air_style_value_parse_background_position',
   'air_style_value_parse_background_size',
   'air_style_value_parse_clip_path',
-  'air_style_value_parse_animation_shorthand',
+  'air_style_value_parse_color',
+  'air_style_value_parse_css_content',
+  'air_style_value_parse_filter',
+  'air_style_value_parse_flex_basis',
+  'air_style_value_parse_font_style',
+  'air_style_value_parse_font_variant_numeric',
+  'air_style_value_parse_gradient',
+  'air_style_value_parse_grid_auto_flow',
+  'air_style_value_parse_grid_track_list',
+  'air_style_value_parse_keyframes',
+  'air_style_value_parse_length',
+  'air_style_value_parse_object_position',
+  'air_style_value_parse_shadow_list',
+  'air_style_value_parse_transform',
+  'air_style_value_parse_transition_longhands',
   'air_style_value_parse_transition_shorthand',
-  'air_style_inline_abi_version',
-  'air_style_inline_entry_count',
-  'air_style_inline_entry_ptr',
-  'air_style_inline_entry_stride_u32',
-  'air_style_inline_error_code',
-  'air_style_inline_is_dynamic',
-  'air_style_inline_parse_css_text',
-  'air_style_inline_set_property',
-  'air_style_inline_text_pool_len',
-  'air_style_inline_text_pool_ptr',
-  'air_style_inline_validate_longhand',
-  'air_style_inline_serialize_entries',
-  'air_style_inline_serialize_result_ptr',
-  'air_style_inline_serialize_result_len',
-  'air_style_clip_refbox_map_len',
-  'air_style_clip_refbox_map_ptr',
-  'air_style_custom_props_count',
-  'air_style_custom_props_len',
-  'air_style_custom_props_ptr',
-  'air_style_custom_props_stride_u32',
-  'air_style_extras_count',
-  'air_style_extras_len',
-  'air_style_extras_ptr',
-  'air_style_extras_stride_u32',
+  'air_style_value_resolve_clip_path',
+  'air_style_value_resolve_length',
+  'air_style_value_resolve_vars',
+  'air_style_value_result_count',
+  'air_style_value_result_ptr',
+  'air_style_value_result_stride',
+  'air_style_value_sample_animation_progress',
+  'air_style_value_serialize_animation_shorthand',
+  'air_style_value_serialize_transition_shorthand',
+  'air_style_value_text_len',
+  'air_style_value_text_ptr',
 ].sort());
 
 // 28 additive render exports: 4 S2f abi-v6 + 3 S2i Stage B abi-v7 + 2 GEOM-1

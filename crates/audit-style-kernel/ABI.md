@@ -13,8 +13,9 @@ values-parse-ext = ["values-parse"]
 inline-parse-ext = ["inline-parse"]
 ```
 
-- `values-parse-ext` adds 9 `air_style_value_parse_*` exports (module
-  `src/values_ext.rs` + cfg-gated `src/abi.rs` arms). It implies
+- `values-parse-ext` adds 33 exports (module `src/values_ext.rs` + cfg-gated
+  `src/abi.rs` arms): the 9 M537 `air_style_value_parse_*` records plus the 24
+  M142 VALABI value-kernel exports documented below. It implies
   `values-parse`, so the existing 11 `air_style_value_*` exports (input
   staging via the crate-wide `air_style_input_ensure` / `air_style_input_ptr`;
   result buffer accessors `air_style_value_result_ptr` / `_result_count` /
@@ -29,13 +30,13 @@ Export counts (all 0 imports, ABI version 1):
 
 | features | `air_style_*` functions | wasm exports | artifact |
 | --- | --- | --- | --- |
-| `values-parse-ext` | 15 + 11 + 9 = 35 | 38 | (not committed; build on demand) |
+| `values-parse-ext` | 15 + 11 + 33 = 59 | 62 | (not committed; build on demand) |
 | `inline-parse-ext` | 15 + 11 + 3 = 29 | 32 | (not committed; build on demand) |
-| `values-parse-ext,inline-parse-ext` | 15 + 11 + 11 + 9 + 3 = 49 | 52 | `dist-values-ext/audit_style_kernel.wasm` |
+| `values-parse-ext,inline-parse-ext` | 15 + 11 + 11 + 33 + 3 = 73 | 76 | `dist-values-ext/audit_style_kernel.wasm` |
 
-`core_embed::ABI_FUNCTION_EXPORT_COUNT` adds `+9` for `values-parse-ext` and
+`core_embed::ABI_FUNCTION_EXPORT_COUNT` adds `+33` for `values-parse-ext` and
 `+3` for `inline-parse-ext` (see `src/core_embed.rs`; the name arrays are
-appended after the pre-existing blocks and `force_link` retains all 12 new
+appended after the pre-existing blocks and `force_link` retains all new
 symbols).
 
 ## Input staging / status codes / buffer lifetime
@@ -80,7 +81,7 @@ little-endian IEEE-754 bit patterns (`-0.0` normalized to `+0.0`).
 `air_style_inline_serialize_result_ptr()` / `_len()` (both `0` when the
 result is the empty string `''`; valid until the next inline call).
 
-## `values-parse-ext` exports (9 functions)
+## `values-parse-ext` exports (33 functions: 9 M537 + 24 M142 VALABI)
 
 ### `air_style_value_parse_shadow_list(ptr: u32, len: u32, has_current: u32, cur_r: f32, cur_g: f32, cur_b: f32, cur_a: f32, parent_font_size: f32, root_font_size: f32, viewport_w: f32, viewport_h: f32) -> u32`
 
@@ -220,6 +221,148 @@ layout: `[0]` property byte offset, `[1]` property byte length, `[2]`
 duration f32 seconds, `[3]` delay f32 seconds, `[4]` timing-function byte
 offset, `[5]` timing-function byte length, `[6]` timing kind code (same codes
 as above), `[7..12]` reserved `0`. Limit: 256 records.
+
+## M142 VALABI value-kernel exports (24 functions)
+
+All 24 are `air_style_value_*` exports behind the existing `values-parse-ext`
+feature (no new Cargo feature, no new accessor, no capability bit: they fold
+under `CAP_STYLE_VALUES_PARSE` bit 29). Inputs are either UTF-8 text staged in
+the shared Style-slot input window (`air_style_input_ensure` /
+`air_style_input_ptr`) or a packed blob in the same window; outputs reuse the
+shared result record buffer (`air_style_value_result_ptr` / `_result_count` /
+`_result_stride`), the shared text buffer (`air_style_value_text_ptr` /
+`_text_len`) and `air_style_value_error_code()`, resetting fail-closed on every
+call. Status codes are the same `0/1/2/3/4/11/12` table as the M537 exports.
+
+Numeric fields returned to JS are **f64** stored as two little-endian u32 words
+(`lo`, `hi`); context scalar arguments stay f32 like the existing exports.
+
+Record primitives (byte stride):
+- `R16_F64` = 16B: `[flags u32, reserved u32, value f64 lo, hi]`
+- `R16_BOOL` = 16B: `[valid u32, 0, 0, 0]`
+- `R16_STR` = 16B: `[off u32, len u32, 0, 0]` (string in the text buffer)
+- `R24_DECOMP` = 24B: `[flags=1, 0, pct f64, px f64]`
+- `R32_SAMPLE` = 32B: `[flags u32(1), phaseCode u32(1 before/2 active/3 after), 0, progress f64, iteration f64, 0]`
+- `R32_CONTENT` = 32B: rec0 `[kind(1 string/2 none/3 normal/4 unsupported), rawOff, rawLen, textOff, textLen, unsupCount, 0, 0]`; rec1..unsupCount each `[off, len, 0, 0, 0, 0, 0, 0]`
+- Tagged streams (keyframes / resolved clip-path) use a 24B stride (6 words).
+- `R64_ANIM` / `R48_TRANSITION` reuse the M537 layouts.
+
+### `air_style_value_evaluate_calc(ptr, len, parentFontSize f32, rootFontSize f32, viewportW f32, viewportH f32, hasPercentBase u32, percentBase f32, safeTop f32, safeRight f32, safeBottom f32, safeLeft f32) -> u32`
+`R16_F64` (`flags` bit0 = `is_length`). Input = expression UTF-8.
+
+### `air_style_value_resolve_length(ptr, len, unit u32, value f32, ...ctx args...) -> u32`
+`R16_F64` (`flags = 1`, resolved px). Input = expression UTF-8 when `unit == 9`
+(calc), otherwise `len == 0`. `unit` = `values_parse::LEN_UNIT_*` 0..9.
+
+### `air_style_value_resolve_vars(ptr, len, maxDepth u32) -> u32`
+`R16_STR` (flags = 1), text = resolved string. Input blob =
+`[u32 textLen, u32 entryCount, text UTF-8, entryCount x (u32 nameLen, u32 valueLen, name UTF-8, value UTF-8)]`.
+
+### `air_style_value_expand_shorthand(ptr, len) -> u32`
+N x `R16_STR` `[keyOff, keyLen, valOff, valLen]`. Input blob =
+`[u32 propLen, u32 valueLen, prop UTF-8, value UTF-8]`; `currentColor` is always
+absent (None). Supports margin/padding/inset TRBL, border, flex, gap, overflow,
+font, background, text-stroke, place-items/place-self, logical
+margin/padding/inset-inline/block, grid*, animation, transition.
+
+### `air_style_value_decompose_affine_percent_calc(ptr, len, parentFontSize f32, rootFontSize f32, viewportW f32, viewportH f32) -> u32`
+`R24_DECOMP` -> `{ pct, px }`. Input = expression UTF-8.
+
+### `air_style_value_parse_background_image_layers(ptr, len, hasCurrent u32, curR f32, curG f32, curB f32, curA f32) -> u32`
+N x 1200B layer records (300 words): `w0` kind (`1` url / `2` gradient),
+`w1` urlOff, `w2` urlLen, `w3` reserved 0, `w4..299` inline `GRADIENT` record
+(same layout as `air_style_value_parse_gradient`; all zero for url layers).
+Count `0..256` (`none` -> 0).
+
+### `air_style_value_parse_keyframes(ptr, len) -> u32`
+Tagged stream, stride 24B: block `[1, nameOff, nameLen, frameCount, 0, 0]`;
+frame `[2, offset f64 lo, hi, declCount, 0, 0]`; decl
+`[3, keyOff, keyLen, valOff, valLen, 0]`. Order is block -> frames -> decls;
+`count` = total record count; strings live in the text buffer.
+
+### `air_style_value_resolve_clip_path(ptr, len, width f32, height f32, viewportW f32, viewportH f32, parentFontSize f32, rootFontSize f32) -> u32`
+Input = 2496B CLIP record (same layout as `air_style_value_parse_clip_path`,
+followed by the optional calc expression text bytes that the record's offsets
+index into). Output tagged stream, stride 24B: header
+`[1, shapeKind(1 polygon/2 inset/3 circle/4 ellipse), fillRule(0 nonzero/1 evenodd), itemCount, 0, 0]`;
+scalar `[2, f64 lo, hi, 0, 0, 0]`; point `[3, x f64, y f64, 0]`. polygon:
+header + N x point; inset: header + top,right,bottom,left (4 scalars) + round
+(`itemCount = 4 + (hasRound ? 8 : 0)`, round order horizontal[0..4] then
+vertical[0..4]); circle: header + radius, centerX, centerY; ellipse: header +
+radiusX, radiusY, centerX, centerY.
+
+### `air_style_value_serialize_animation_shorthand(ptr, len) -> u32`
+`R16_STR` (flags = 1), text = canonical shorthand. Input blob:
+`[u32 recordCount, u32 textLen, recordCount x 72B SER_ANIM records, text UTF-8]`;
+SER_ANIM = 18 words: `[nameOff, nameLen, duration f64(2w), delay f64(2w),
+iterationKind u32(0 finite/1 infinite), iterationCount f64(2w), timingOff,
+timingLen, directionOff, directionLen, fillModeOff, fillModeLen, playStateOff,
+playStateLen, reserved, reserved]`.
+
+### `air_style_value_serialize_transition_shorthand(ptr, len) -> u32`
+`R16_STR`. Input blob: `[u32 recordCount, u32 textLen, recordCount x 40B SER_TRANS records, text UTF-8]`;
+SER_TRANS = 10 words: `[propOff, propLen, duration f64(2w), delay f64(2w),
+timingOff, timingLen, reserved, reserved]`.
+
+### `air_style_value_evaluate_timing_function(ptr, len, progress f64) -> u32`
+`R16_F64` (`flags = 1`). Input = spec UTF-8 (`len == 0` / whitespace -> `ease`);
+non-finite progress or unknown spec -> status 2. Shares
+`audit-anim-kernel/src/easing.rs` via `#[path]` (`crate::easing`).
+
+### `air_style_value_sample_animation_progress(ptr, len, elapsedMs f64) -> u32`
+`R32_SAMPLE`. Input blob: 12-word header `[nameOff, nameLen, duration f64,
+delay f64, iterationKind u32, iterationCount f64, directionCode u32(1
+normal/2 reverse/3 alternate/4 alternate-reverse), fillModeCode u32(1 none/2
+forwards/3 backwards/4 both), playStateCode u32, reserved]` + name UTF-8;
+null -> status 2.
+
+### `air_style_value_is_valid_mix_blend_mode(ptr, len) -> u32`
+`R16_BOOL`.
+
+### `air_style_value_is_valid_isolation(ptr, len) -> u32`
+`R16_BOOL`.
+
+### `air_style_value_is_valid_text_decoration(ptr, len) -> u32`
+`R16_BOOL`.
+
+### `air_style_value_normalize_grid_line(ptr, len) -> u32`
+`R16_STR`.
+
+### `air_style_value_parse_alignment_keyword(ptr, len) -> u32`
+`R16_STR`. Input blob = `[u32 propLen, u32 textLen, prop UTF-8, text UTF-8]`.
+
+### `air_style_value_parse_animation_longhands(ptr, len) -> u32`
+K x 64B ANIMATION records (`1..256`), same layout as
+`air_style_value_parse_animation_shorthand`. Input blob =
+`[u32 entryCount, entryCount x (u32 keyLen, u32 valLen, key UTF-8, val UTF-8)]`.
+
+### `air_style_value_parse_transition_longhands(ptr, len) -> u32`
+K x 48B TRANSITION records; same input encoding as the animation longhands.
+
+### `air_style_value_parse_flex_basis(ptr, len) -> u32`
+`[kind u32(1 auto/2 content/3 length/4 calc), unit u32(length: LEN_UNIT 0..6;
+calc = 9), value f64 lo, hi]`; for `calc` the expression is pushed into the
+shared text buffer and its offset/length occupy the value f64 word slots
+(`[2]` = off, `[3]` = len).
+
+### `air_style_value_parse_font_variant_numeric(ptr, len) -> u32`
+N x `R16_STR` (token off/len).
+
+### `air_style_value_parse_css_content(ptr, len) -> u32`
+Stride 32B `R32_CONTENT` (`count = 1 + unsupCount`).
+
+### `air_style_value_parse_grid_auto_flow(ptr, len) -> u32`
+`R16_STR`.
+
+### `air_style_value_parse_grid_track_list(ptr, len, kindAuto u32) -> u32`
+Preorder tagged stream, stride 32B (8 words): `w0` kind (`1` auto, `2`
+min-content, `3` max-content, `4` length, `5` fr, `6` minmax, `7` fit-content,
+`8` repeat, `9` line-names, `10` name), `w1` aux (length: unit 0..9 / repeat:
+countKind 0 int, 1 auto-fill, 2 auto-fit), `w2-3` f64 value (length value / fr
+factor / repeat integer count), `w4` exprOff, `w5` exprLen, `w6` childCount
+(minmax = 2, fit-content = 1, repeat = track count, line-names = name count),
+`w7` reserved 0; kind 10 name records carry `w2 = nameOff`, `w3 = nameLen`;
+child records follow their parent. Limit 1024 records (status 4).
 
 ## `inline-parse-ext` exports (3 functions)
 

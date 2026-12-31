@@ -15,7 +15,7 @@
 //   宿主字节兜底：WXWebAssembly.instantiate 只接受代码包内相对路径
 //   字符串，字节实例化只存在于测试侧注入宿主 helper（test/platform-wx/**）。
 // - 导出名列表校验（统一 audit-core ABI 5 唯一表面，M375/M386/M418/M442/M456/M485）：
-//   audit-core family profile 只保留 ABI 5 一个 profile——298 必需导出 = 295 命名空间
+//   audit-core family profile 只保留 ABI 5 一个 profile——322 必需导出 = 319 命名空间
 //   （ABI v4 面 191 + 104 个 v5 增量导出：5 layout text-layout-v1 + 4 layout
 //   sticky-v1 / 8 style selector-parse + 5 style selector-query + 11 style
 //   values-parse + 9 style values-parse-ext + 11 style inline-parse + 3 style
@@ -64,8 +64,8 @@ export const WX_WASM_CORE_PROFILE = 'audit-core';
 // ABI 5 — the committed dist-v5 pair (crates/audit-core/dist-v5/audit_core.wasm,
 // the M446 default staged artifact; the web boot default
 // src/air-web-boot/resources.mjs CORE_WASM_REL points at dist-v5 too).
-// v5 (M396/M442/M456/M518/M531/M545/M591): 298 required exports (295 namespace
-// functions incl. the 104 additive v5 slice exports + 2 core ABI + memory), 300 allowed
+// v5 (M396/M442/M456/M518/M531/M545/M591/M142): 322 required exports (319 namespace
+// functions incl. the 128 additive v5 slice exports + 2 core ABI + memory), 322 allowed
 // names (incl. __data_end/__heap_base), caps known/required 0x7ffffffe.
 // ABI 4 (dist-v4) and the retired ABI v3/v2/v1 cores fail closed on both the
 // strict export surface and the air_core_abi_version() probe; no ABI 4
@@ -151,15 +151,15 @@ export class WxWasmLoaderError extends Error {
 }
 
 // 统一 audit-core 命名空间基面（P6 persistent core，ABI 5 dist-v5 的 191 个
-// v4 基面导出 + 104 个 v5 切片导出 = 295 个命名空间函数；M485 起 ABI 5 唯一）：
+// v4 基面导出 + 128 个 v5 切片导出 = 319 个命名空间函数；M485 起 ABI 5 唯一）：
 // 44 air_layout_*（v4 基面）+ 20 air_style_* + 73 air_render_*（55 v3 + 13 S2e
 // filters/groups + 5 S2d resources/image-item）+ 15 fs_* + 11 air_hit_* +
 // 9 air_svg_* + 12 air_anim_* + 7 air_arena_*，加 air_core_abi_version /
 // air_core_capabilities / memory / __data_end / __heap_base 共 300 个导出名；
-// 必需列表 298 项（295 命名空间函数 + 2 core ABI + memory）不强制
+// 必需列表 322 项（319 命名空间函数 + 2 core ABI + memory）不强制
 // __data_end/__heap_base。3 个 style content-info 导出（air_style_content_count
 // / _len / _ptr，SCT1 表访问器）自 M349 起为必需命名空间导出。ABI 4（dist-v4）
-// 及旧 v3/v2/v1 核心一律 fail-closed 拒绝（缺 104 个 v5 切片导出 + ABI 探针不符）。
+// 及旧 v3/v2/v1 核心一律 fail-closed 拒绝（缺 128 个 v5 切片导出 + ABI 探针不符）。
 const AUDIT_CORE_NAMESPACE_BASE_EXPORTS = Object.freeze([
   'air_anim_abi_version',
   'air_anim_input_ensure',
@@ -358,9 +358,10 @@ const AUDIT_CORE_RENDER_ADDITIVE_EXPORTS = Object.freeze([
   'air_render_set_resources',
 ]);
 
-// M396/M418/M442/M456/M518/M531/M545: the 95 additive core ABI v5 slice exports
+// M396/M418/M442/M456/M518/M531/M545/M142: the 119 additive core ABI v5 slice exports
 // (5 layout text-layout-v1 + 4 layout sticky-v1, 8 style selector-parse + 5
 // style selector-query + 11 style values-parse + 9 style values-parse-ext +
+// 24 M142 VALABI style value-kernel exports +
 // 11 style inline-parse + 3 style inline-parse-ext + 2 style clip-geometry-box
 // refbox map, 28 render S2f/S2i/GEOM-1/COMP-1/GEOM-2/COMP-1a/COMP-1b/COMP-1d,
 // 6 SVG svg-query, 3 font-shaper atlas-plan) over the ABI v4 base surface.
@@ -368,83 +369,18 @@ const AUDIT_CORE_RENDER_ADDITIVE_EXPORTS = Object.freeze([
 // not compiled into the core. M591's 9 carrier exports (8 computed-extras +
 // 1 math-expr-v1) fold directly into AUDIT_CORE_NAMESPACE_EXPORTS below.
 export const AUDIT_CORE_V5_ADDITIVE_EXPORTS = Object.freeze([
-  // 5 layout text-layout-v1 exports (M389).
+  'air_layout_sticky_disp_count',
+  'air_layout_sticky_disp_ptr',
+  'air_layout_sticky_disp_stride_u32',
+  'air_layout_sticky_set_scroll',
   'air_layout_text_abi_version',
   'air_layout_text_break_opportunities',
   'air_layout_text_cluster_boundaries',
   'air_layout_text_kinsoku_intervals',
   'air_layout_text_measure',
-  // 4 layout sticky-v1 exports (M423, folded into core abi-v5 by M456).
-  'air_layout_sticky_disp_count',
-  'air_layout_sticky_disp_ptr',
-  'air_layout_sticky_disp_stride_u32',
-  'air_layout_sticky_set_scroll',
-  // 8 style selector-parse exports (M392).
-  'air_style_selector_abi_version',
-  'air_style_selector_error_code',
-  'air_style_selector_error_message_len',
-  'air_style_selector_error_message_ptr',
-  'air_style_selector_error_position',
-  'air_style_selector_parse',
-  'air_style_selector_program_len',
-  'air_style_selector_program_ptr',
-  // 5 style selector-query exports (M432, folded into core abi-v5 by M456).
-  'air_style_selector_query',
-  'air_style_selector_query_abi_version',
-  'air_style_selector_query_program_ensure',
-  'air_style_selector_query_result_count',
-  'air_style_selector_query_result_ptr',
-  // 11 style values-parse exports (M489, folded into core abi-v5 by M518).
-  'air_style_value_abi_version',
-  'air_style_value_error_code',
-  'air_style_value_parse_color',
-  'air_style_value_parse_filter',
-  'air_style_value_parse_length',
-  'air_style_value_parse_transform',
-  'air_style_value_result_count',
-  'air_style_value_result_ptr',
-  'air_style_value_result_stride',
-  'air_style_value_text_len',
-  'air_style_value_text_ptr',
-  // 11 style inline-parse exports (M501, folded into core abi-v5 by M518).
-  'air_style_inline_abi_version',
-  'air_style_inline_entry_count',
-  'air_style_inline_entry_ptr',
-  'air_style_inline_entry_stride_u32',
-  'air_style_inline_error_code',
-  'air_style_inline_is_dynamic',
-  'air_style_inline_parse_css_text',
-  'air_style_inline_set_property',
-  'air_style_inline_text_pool_len',
-  'air_style_inline_text_pool_ptr',
-  'air_style_inline_validate_longhand',
-  // 9 style values-parse-ext exports (M537, folded into core abi-v5 by M545,
-  // under CAP_STYLE_VALUES_PARSE bit 29).
-  'air_style_value_parse_shadow_list',
-  'air_style_value_parse_font_style',
-  'air_style_value_parse_gradient',
-  'air_style_value_parse_object_position',
-  'air_style_value_parse_background_position',
-  'air_style_value_parse_background_size',
-  'air_style_value_parse_clip_path',
-  'air_style_value_parse_animation_shorthand',
-  'air_style_value_parse_transition_shorthand',
-  // 3 style inline-parse-ext exports (M537, folded into core abi-v5 by M545,
-  // under CAP_STYLE_INLINE_PARSE bit 30).
-  'air_style_inline_serialize_entries',
-  'air_style_inline_serialize_result_len',
-  'air_style_inline_serialize_result_ptr',
-  // 2 style clip-geometry-box refbox map exports (M514/M519, folded into core
-  // abi-v5 by M531 under CAP_STYLE). M545: the test probe
-  // air_style_clip_parse_box_kind is behind clip-parse-box-probe and NOT
-  // compiled into the core.
-  'air_style_clip_refbox_map_len',
-  'air_style_clip_refbox_map_ptr',
-  // 28 render exports: 4 S2f abi-v6 (M378) + 3 S2i Stage B abi-v7 (M381) +
-  // 2 GEOM-1 abi-v8 (M390) + 3 COMP-1 filter-matrix abi-v9 (M415) + 3 GEOM-2
-  // bg-geometry abi-v10 (M424), aggregated into core abi-v5 by M439, plus
-  // 3 COMP-1a filter-step-matrix abi-v11 (M478) + 3 COMP-1b bg-conic abi-v12
-  // (M488) + 7 COMP-1d group-bounds abi-v13 (M506), aggregated by M518.
+  'air_render_bg_conic_count',
+  'air_render_bg_conic_ptr',
+  'air_render_bg_conic_stride_floats',
   'air_render_bg_geometry_count',
   'air_render_bg_geometry_ptr',
   'air_render_bg_geometry_stride_floats',
@@ -455,14 +391,6 @@ export const AUDIT_CORE_V5_ADDITIVE_EXPORTS = Object.freeze([
   'air_render_filter_matrix_count',
   'air_render_filter_matrix_ptr',
   'air_render_filter_matrix_stride_floats',
-  'air_render_item_instance_range_count',
-  'air_render_item_instance_range_ptr',
-  'air_render_item_instance_range_stride_u32',
-  'air_render_set_clip_refbox',
-  'air_render_set_context',
-  'air_render_bg_conic_count',
-  'air_render_bg_conic_ptr',
-  'air_render_bg_conic_stride_floats',
   'air_render_filter_step_matrix_count',
   'air_render_filter_step_matrix_ptr',
   'air_render_filter_step_matrix_stride_floats',
@@ -473,21 +401,97 @@ export const AUDIT_CORE_V5_ADDITIVE_EXPORTS = Object.freeze([
   'air_render_group_bounds_max_dimension',
   'air_render_group_bounds_out_stride_floats',
   'air_render_group_shadow_outset',
-  // 6 SVG svg-query exports (M393).
+  'air_render_item_instance_range_count',
+  'air_render_item_instance_range_ptr',
+  'air_render_item_instance_range_stride_u32',
+  'air_render_set_clip_refbox',
+  'air_render_set_context',
+  'air_style_clip_refbox_map_len',
+  'air_style_clip_refbox_map_ptr',
+  'air_style_inline_abi_version',
+  'air_style_inline_entry_count',
+  'air_style_inline_entry_ptr',
+  'air_style_inline_entry_stride_u32',
+  'air_style_inline_error_code',
+  'air_style_inline_is_dynamic',
+  'air_style_inline_parse_css_text',
+  'air_style_inline_serialize_entries',
+  'air_style_inline_serialize_result_len',
+  'air_style_inline_serialize_result_ptr',
+  'air_style_inline_set_property',
+  'air_style_inline_text_pool_len',
+  'air_style_inline_text_pool_ptr',
+  'air_style_inline_validate_longhand',
+  'air_style_selector_abi_version',
+  'air_style_selector_error_code',
+  'air_style_selector_error_message_len',
+  'air_style_selector_error_message_ptr',
+  'air_style_selector_error_position',
+  'air_style_selector_parse',
+  'air_style_selector_program_len',
+  'air_style_selector_program_ptr',
+  'air_style_selector_query',
+  'air_style_selector_query_abi_version',
+  'air_style_selector_query_program_ensure',
+  'air_style_selector_query_result_count',
+  'air_style_selector_query_result_ptr',
+  'air_style_value_abi_version',
+  'air_style_value_decompose_affine_percent_calc',
+  'air_style_value_error_code',
+  'air_style_value_evaluate_calc',
+  'air_style_value_evaluate_timing_function',
+  'air_style_value_expand_shorthand',
+  'air_style_value_is_valid_isolation',
+  'air_style_value_is_valid_mix_blend_mode',
+  'air_style_value_is_valid_text_decoration',
+  'air_style_value_normalize_grid_line',
+  'air_style_value_parse_alignment_keyword',
+  'air_style_value_parse_animation_longhands',
+  'air_style_value_parse_animation_shorthand',
+  'air_style_value_parse_background_image_layers',
+  'air_style_value_parse_background_position',
+  'air_style_value_parse_background_size',
+  'air_style_value_parse_clip_path',
+  'air_style_value_parse_color',
+  'air_style_value_parse_css_content',
+  'air_style_value_parse_filter',
+  'air_style_value_parse_flex_basis',
+  'air_style_value_parse_font_style',
+  'air_style_value_parse_font_variant_numeric',
+  'air_style_value_parse_gradient',
+  'air_style_value_parse_grid_auto_flow',
+  'air_style_value_parse_grid_track_list',
+  'air_style_value_parse_keyframes',
+  'air_style_value_parse_length',
+  'air_style_value_parse_object_position',
+  'air_style_value_parse_shadow_list',
+  'air_style_value_parse_transform',
+  'air_style_value_parse_transition_longhands',
+  'air_style_value_parse_transition_shorthand',
+  'air_style_value_resolve_clip_path',
+  'air_style_value_resolve_length',
+  'air_style_value_resolve_vars',
+  'air_style_value_result_count',
+  'air_style_value_result_ptr',
+  'air_style_value_result_stride',
+  'air_style_value_sample_animation_progress',
+  'air_style_value_serialize_animation_shorthand',
+  'air_style_value_serialize_transition_shorthand',
+  'air_style_value_text_len',
+  'air_style_value_text_ptr',
   'air_svg_query_abi_version',
   'air_svg_query_input_ensure',
   'air_svg_query_last_status',
   'air_svg_query_output_len',
   'air_svg_query_output_ptr',
   'air_svg_query_run',
-  // 3 font-shaper atlas-plan exports (M395).
   'fs_atlas_plan',
   'fs_atlas_plan_output_len',
   'fs_atlas_plan_output_ptr',
 ]);
 
-// M485/M591: the audit-core namespace surface is the ABI 5 list — 295 sorted names
-// (191 base namespace exports + 95 additive v5 slice exports over v4 + 9 M591
+// M485/M591/M142: the audit-core namespace surface is the ABI 5 list — 319 sorted names
+// (191 base namespace exports + 119 additive v5 slice exports over v4 + 9 M591
 // carrier exports: 8 computed-extras + 1 math-expr-v1).
 export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
   ...AUDIT_CORE_NAMESPACE_BASE_EXPORTS,
@@ -507,8 +511,8 @@ export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
 export const AUDIT_CORE_LAYOUT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('air_layout_')));
 export const AUDIT_CORE_FONT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('fs_')));
 export const AUDIT_CORE_HIT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('air_hit_')));
-// M256/M349/M485/M545: there are no optional or linker-global exports in the audit-core profile —
-// 295 namespace exports + 2 core ABI + memory = 298 required and allowed (0 globals).
+// M256/M349/M485/M545/M142: there are no optional or linker-global exports in the audit-core profile —
+// 319 namespace exports + 2 core ABI + memory = 322 required and allowed (0 globals).
 export const AUDIT_CORE_EXPORTS = Object.freeze([
   ...AUDIT_CORE_NAMESPACE_EXPORTS,
   'air_core_abi_version',
@@ -994,7 +998,7 @@ export async function instantiateWxWasm(packagePath, options = {}) {
 
 // M186/M223/M232/M256/M386/M418/M442/M456/M485: single unified-core load path
 // (audit_core.wasm / audit_core.wasm.br, audit-core ABI 5-only profile:
-// 298 required / 300 allowed, caps known/required 0x7ffffffe). Plain
+// 322 required / 322 allowed, caps known/required 0x7ffffffe). Plain
 // `.wasm` is attempted first; when the
 // host cannot instantiate it (missing file / compile failure in path mode) the
 // brotli twin `.wasm.br` is attempted once. Export/ABI validation failures are
@@ -1082,7 +1086,7 @@ export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
 }
 
 // Load the unified persistent core through the wx wasm loader's `audit-core`
-// profile: ABI 5 only (298 required / 300 allowed, caps known/required
+// profile: ABI 5 only (322 required / 322 allowed, caps known/required
 // 0x7ffffffe); strict unexpected-export rejection and ABI probe. ABI 4
 // (dist-v4) and the retired ABI v3/v2/v1 cores fail closed (export surface
 // and ABI probe).

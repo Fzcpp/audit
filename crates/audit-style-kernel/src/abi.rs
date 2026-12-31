@@ -2179,3 +2179,462 @@ pub extern "C" fn air_style_inline_serialize_result_len() -> u32 {
 pub(crate) fn inline_ext_touch_state() {
     crate::inline_ext::touch_state();
 }
+
+// ---------------------------------------------------------------------------
+// M142 VALABI: 24 additional `air_style_value_*` exports
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "values-parse-ext")]
+fn values_ext_blob<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], u32> {
+    borrow_style_input(ptr, len).map_err(|err| err.status())
+}
+
+#[cfg(feature = "values-parse-ext")]
+fn values_ext_blob_ctx(
+    parent_font_size: f32,
+    root_font_size: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    has_percent_base: u32,
+    percent_base: f32,
+    safe_top: f32,
+    safe_right: f32,
+    safe_bottom: f32,
+    safe_left: f32,
+) -> crate::values::LengthCtx {
+    let mut ctx = crate::values::LengthCtx::new(
+        parent_font_size as f64,
+        root_font_size as f64,
+        viewport_w as f64,
+        viewport_h as f64,
+    )
+    .with_safe_area([
+        safe_top as f64,
+        safe_right as f64,
+        safe_bottom as f64,
+        safe_left as f64,
+    ]);
+    if has_percent_base != 0 {
+        ctx = ctx.with_percent_base(percent_base as f64);
+    }
+    ctx
+}
+
+/// `air_style_value_evaluate_calc(ptr, len, parentFontSize, rootFontSize,
+/// viewportW, viewportH, hasPercentBase, percentBase, safeTop, safeRight,
+/// safeBottom, safeLeft)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn air_style_value_evaluate_calc(
+    ptr: u32,
+    len: u32,
+    parent_font_size: f32,
+    root_font_size: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    has_percent_base: u32,
+    percent_base: f32,
+    safe_top: f32,
+    safe_right: f32,
+    safe_bottom: f32,
+    safe_left: f32,
+) -> u32 {
+    let ctx = values_ext_blob_ctx(
+        parent_font_size,
+        root_font_size,
+        viewport_w,
+        viewport_h,
+        has_percent_base,
+        percent_base,
+        safe_top,
+        safe_right,
+        safe_bottom,
+        safe_left,
+    );
+    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+        Ok(text) => crate::values_ext::evaluate_calc_record(text, &ctx),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_resolve_length(ptr, len, unit, value, ...)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn air_style_value_resolve_length(
+    ptr: u32,
+    len: u32,
+    unit: u32,
+    value: f32,
+    parent_font_size: f32,
+    root_font_size: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    has_percent_base: u32,
+    percent_base: f32,
+    safe_top: f32,
+    safe_right: f32,
+    safe_bottom: f32,
+    safe_left: f32,
+) -> u32 {
+    let ctx = values_ext_blob_ctx(
+        parent_font_size,
+        root_font_size,
+        viewport_w,
+        viewport_h,
+        has_percent_base,
+        percent_base,
+        safe_top,
+        safe_right,
+        safe_bottom,
+        safe_left,
+    );
+    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+        Ok(text) => crate::values_ext::resolve_length_record(text, unit, value as f64, &ctx),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_resolve_vars(ptr, len, maxDepth)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_resolve_vars(ptr: u32, len: u32, max_depth: u32) -> u32 {
+    match values_ext_blob(ptr as usize as *const u8, len as usize) {
+        Ok(blob) => crate::values_ext::resolve_vars_record(blob, max_depth),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_expand_shorthand(ptr, len)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_expand_shorthand(ptr: u32, len: u32) -> u32 {
+    match values_ext_blob(ptr as usize as *const u8, len as usize) {
+        Ok(blob) => crate::values_ext::expand_shorthand_record(blob),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_decompose_affine_percent_calc(ptr, len, parentFontSize,
+/// rootFontSize, viewportW, viewportH)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_decompose_affine_percent_calc(
+    ptr: u32,
+    len: u32,
+    parent_font_size: f32,
+    root_font_size: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> u32 {
+    let ctx = crate::values::LengthCtx::new(
+        parent_font_size as f64,
+        root_font_size as f64,
+        viewport_w as f64,
+        viewport_h as f64,
+    );
+    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+        Ok(text) => crate::values_ext::decompose_affine_percent_calc_record(text, &ctx),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_parse_background_image_layers(ptr, len, hasCurrent,
+/// curR, curG, curB, curA)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_background_image_layers(
+    ptr: u32,
+    len: u32,
+    has_current: u32,
+    cur_r: f32,
+    cur_g: f32,
+    cur_b: f32,
+    cur_a: f32,
+) -> u32 {
+    let current = values_ext_current(has_current, cur_r, cur_g, cur_b, cur_a);
+    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+        Ok(text) => crate::values_ext::parse_background_image_layers_record(text, current),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_parse_keyframes(ptr, len)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_keyframes(ptr: u32, len: u32) -> u32 {
+    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+        Ok(text) => crate::values_ext::parse_keyframes_record(text),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_resolve_clip_path(ptr, len, width, height, viewportW,
+/// viewportH, parentFontSize, rootFontSize)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn air_style_value_resolve_clip_path(
+    ptr: u32,
+    len: u32,
+    width: f32,
+    height: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    parent_font_size: f32,
+    root_font_size: f32,
+) -> u32 {
+    let box_ = crate::values::ResolveBox {
+        width: width as f64,
+        height: height as f64,
+        viewport_w: viewport_w as f64,
+        viewport_h: viewport_h as f64,
+        parent_font_size: parent_font_size as f64,
+        root_font_size: root_font_size as f64,
+    };
+    match values_ext_blob(ptr as usize as *const u8, len as usize) {
+        Ok(blob) => crate::values_ext::resolve_clip_path_record(blob, &box_),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_serialize_animation_shorthand(ptr, len)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_serialize_animation_shorthand(ptr: u32, len: u32) -> u32 {
+    match values_ext_blob(ptr as usize as *const u8, len as usize) {
+        Ok(blob) => crate::values_ext::serialize_animation_shorthand_record(blob),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_serialize_transition_shorthand(ptr, len)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_serialize_transition_shorthand(ptr: u32, len: u32) -> u32 {
+    match values_ext_blob(ptr as usize as *const u8, len as usize) {
+        Ok(blob) => crate::values_ext::serialize_transition_shorthand_record(blob),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_evaluate_timing_function(ptr, len, progress)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_evaluate_timing_function(
+    ptr: u32,
+    len: u32,
+    progress: f64,
+) -> u32 {
+    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+        Ok(text) => crate::values_ext::evaluate_timing_function_record(text, progress),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_sample_animation_progress(ptr, len, elapsedMs)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_sample_animation_progress(
+    ptr: u32,
+    len: u32,
+    elapsed_ms: f64,
+) -> u32 {
+    match values_ext_blob(ptr as usize as *const u8, len as usize) {
+        Ok(blob) => crate::values_ext::sample_animation_progress_record(blob, elapsed_ms),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_is_valid_mix_blend_mode(ptr, len)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_is_valid_mix_blend_mode(ptr: u32, len: u32) -> u32 {
+    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+        Ok(text) => crate::values_ext::is_valid_mix_blend_mode_record(text),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_is_valid_isolation(ptr, len)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_is_valid_isolation(ptr: u32, len: u32) -> u32 {
+    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+        Ok(text) => crate::values_ext::is_valid_isolation_record(text),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_is_valid_text_decoration(ptr, len)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_is_valid_text_decoration(ptr: u32, len: u32) -> u32 {
+    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+        Ok(text) => crate::values_ext::is_valid_text_decoration_record(text),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_normalize_grid_line(ptr, len)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_normalize_grid_line(ptr: u32, len: u32) -> u32 {
+    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+        Ok(text) => crate::values_ext::normalize_grid_line_record(text),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_parse_alignment_keyword(ptr, len)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_alignment_keyword(ptr: u32, len: u32) -> u32 {
+    match values_ext_blob(ptr as usize as *const u8, len as usize) {
+        Ok(blob) => crate::values_ext::parse_alignment_keyword_record(blob),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_parse_animation_longhands(ptr, len)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_animation_longhands(ptr: u32, len: u32) -> u32 {
+    match values_ext_blob(ptr as usize as *const u8, len as usize) {
+        Ok(blob) => crate::values_ext::parse_animation_longhands_record(blob),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_parse_transition_longhands(ptr, len)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_transition_longhands(ptr: u32, len: u32) -> u32 {
+    match values_ext_blob(ptr as usize as *const u8, len as usize) {
+        Ok(blob) => crate::values_ext::parse_transition_longhands_record(blob),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_parse_flex_basis(ptr, len)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_flex_basis(ptr: u32, len: u32) -> u32 {
+    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+        Ok(text) => crate::values_ext::parse_flex_basis_record(text),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_parse_font_variant_numeric(ptr, len)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_font_variant_numeric(ptr: u32, len: u32) -> u32 {
+    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+        Ok(text) => crate::values_ext::parse_font_variant_numeric_record(text),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_parse_css_content(ptr, len)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_css_content(ptr: u32, len: u32) -> u32 {
+    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+        Ok(text) => crate::values_ext::parse_css_content_record(text),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_parse_grid_auto_flow(ptr, len)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_grid_auto_flow(ptr: u32, len: u32) -> u32 {
+    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+        Ok(text) => crate::values_ext::parse_grid_auto_flow_record(text),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
+
+/// `air_style_value_parse_grid_track_list(ptr, len, kindAuto)` (`values-parse-ext`, M142).
+#[cfg(feature = "values-parse-ext")]
+#[no_mangle]
+pub extern "C" fn air_style_value_parse_grid_track_list(ptr: u32, len: u32, kind_auto: u32) -> u32 {
+    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+        Ok(text) => crate::values_ext::parse_grid_track_list_record(text, kind_auto != 0),
+        Err(status) => {
+            crate::values_parse::abi_state::set_err(status);
+            status
+        }
+    }
+}
