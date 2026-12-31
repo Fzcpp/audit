@@ -2324,6 +2324,14 @@ function withSeededKernelSideTablePools(resolver) {
  * @param {object} [options.externalTextures] extra page -> GL handle bindings
  * @param {object} [options.layoutOptions] air-layout engine options (passed through; explicit
  *   hooks win over resolver-backed grid/flex/root-font-size adapters)
+ * @param {object|null} [options.inlineCore] M520 explicit inline core adapter provider
+ *   (`{ exports, memory }`, adapter instance or `null` to disable for this assembly scope);
+ *   when omitted the resolved unified core is feature-detected against
+ *   `INLINE_CORE_REQUIRED_EXPORTS` and bound only when the full surface is present
+ * @param {object|null} [options.valueCore] M520 explicit value core adapter provider
+ *   (`{ exports, memory }`, adapter instance or `null` to disable for this assembly scope);
+ *   when omitted the resolved unified core is feature-detected against
+ *   `VALUE_CORE_REQUIRED_EXPORTS` and bound only when the full surface is present
  */
 export function createAir1RuntimeAssembly(options = {}) {
   if (!isPlainObject(options)) {
