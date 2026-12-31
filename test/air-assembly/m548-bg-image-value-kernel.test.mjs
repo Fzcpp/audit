@@ -9,15 +9,14 @@
 // `air_style_value_parse_gradient`).
 //
 // Coverage:
-//  1. Public surface parity (f32 tolerance 1e-5) between expected oracle values
-//     and adapter-bound runs over >25 position / size / object-position / length
-//     inputs (px, %, em, rem, vw, vh, ch, calc/min/clamp, keywords, edge offsets,
-//     cover / contain / auto, multi-layer lists, and invalid CSS strings), plus
-//     fail-closed unbound checks for image-resources position/length parsing.
+//  1. Public surface parity (f32 tolerance 1e-5) between expected kernel
+//     oracle values (independent real dist-v5 adapter) and adapter-bound runs
+//     over >25 position / size / object-position / length inputs (px, %, em,
+//     rem, vw, vh, ch, calc/min/clamp, keywords, edge offsets, cover / contain
+//     / auto, multi-layer lists, and invalid CSS strings), plus fail-closed
+//     unbound checks for every routed parser.
 //  2. Kernel spy counters prove the parse exports are called when bound and never
 //     called when unbound (provider null or a provider function returning null).
-//     Also proves the canonical-string memo never serves cached oracle strings
-//     while a provider is bound and is not poisoned for unbound runs.
 //  3. Fail-closed: unbound adapter and status 11 (`OOB`) / throwing stubs on each
 //     routed kernel parse export propagate typed `ValueCoreAdapterError` out of
 //     the exported entry points instead of degrading to fallback size/position
@@ -28,7 +27,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { splitValueTokens } from '../../src/air-style/value-tokenize.mjs';
+import { splitTopLevel, splitValueTokens } from '../../src/air-style/value-tokenize.mjs';
 import {
   createValueCoreAdapter,
   getValueCoreAdapterProvider,
@@ -84,58 +83,74 @@ function totalSpyCount(counts) {
   return SPY_EXPORT_NAMES.reduce((sum, name) => sum + counts[name], 0);
 }
 
-function makeSpyExports(counts, overrides = {}) {
-  const cache = new Map();
-  return new Proxy(Object.create(null), {
-    get(target, prop, receiver) {
-      if (typeof prop !== 'string') return Reflect.get(target, prop, receiver);
-      if (prop in overrides || Object.prototype.hasOwnProperty.call(overrides, prop)) {
-        if (!cache.has(prop)) {
-          cache.set(prop, (...args) => {
-            if (prop in counts) counts[prop] += 1;
-            const impl = overrides[prop] || realExports[prop];
-            return impl.apply(realExports, args);
-          });
-        }
-        return cache.get(prop);
-      }
-      if (!cache.has(prop)) {
-        const value = realExports[prop];
-        cache.set(prop, typeof value === 'function'
-          ? (...args) => {
-            if (prop in counts) counts[prop] += 1;
-            return value.apply(realExports, args);
-          }
-          : value);
-      }
-      return cache.get(prop);
-    },
-  });
+// Plain wrapper object (a raw Proxy over the wasm exports table is rejected by
+// JS Proxy invariants: wasm export properties are non-configurable data props).
+// `air_style_value_error_code` mirrors the status returned by every
+// status-returning value export, so faulting one endpoint never poisons a
+// different value parse running on the same bound adapter.
+const VALUE_ERROR_SLOT_ACCESSORS = new Set([
+  'air_style_value_abi_version',
+  'air_style_value_error_code',
+  'air_style_value_result_count',
+  'air_style_value_result_ptr',
+  'air_style_value_result_stride',
+  'air_style_value_text_len',
+  'air_style_value_text_ptr',
+]);
+function mirrorsErrorSlot(key) {
+  return key.startsWith('air_style_value_') && !VALUE_ERROR_SLOT_ACCESSORS.has(key);
+}
+function wrapExports(overrides = {}) {
+  let lastErrorCode = 0;
+  const out = { memory: realExports.memory };
+  for (const key of Object.keys(realExports)) {
+    if (key === 'memory' || key === 'air_style_value_error_code') continue;
+    out[key] = (...args) => {
+      const status = realExports[key](...args);
+      if (mirrorsErrorSlot(key)) lastErrorCode = status >>> 0;
+      return status;
+    };
+  }
+  for (const [key, value] of Object.entries(overrides)) {
+    if (key === 'air_style_value_error_code') continue;
+    out[key] = (...args) => {
+      const status = value(...args);
+      if (mirrorsErrorSlot(key)) lastErrorCode = status >>> 0;
+      return status;
+    };
+  }
+  out.air_style_value_error_code = () => lastErrorCode;
+  return out;
 }
 
-// Kernel-faithful fault binding: tracks the last parse status so the real
-// adapter `verifyErrorSlot` agrees with `air_style_value_error_code()`.
-function makeFaultExports(faultName, faultImpl, counts = zeroCounts()) {
-  let lastStatus = 0;
-  const target = Object.create(null);
-  for (const name of Object.keys(realExports)) {
-    const value = realExports[name];
-    if (name === 'air_style_value_error_code') {
-      target[name] = () => lastStatus;
-    } else if (typeof value === 'function' && name.startsWith('air_style_value_parse_')) {
-      target[name] = (...args) => {
-        if (counts && name in counts) counts[name] += 1;
-        const status = name === faultName
-          ? faultImpl(...args)
-          : value.apply(realExports, args);
-        lastStatus = typeof status === 'number' ? status >>> 0 : 0;
-        return status;
-      };
-    } else {
-      target[name] = value;
-    }
+function makeCountingExports(counts, overrides = {}) {
+  const wrapped = {};
+  for (const name of SPY_EXPORT_NAMES) {
+    if (Object.prototype.hasOwnProperty.call(overrides, name)) continue;
+    wrapped[name] = (...args) => {
+      if (counts && name in counts) counts[name] += 1;
+      return realExports[name](...args);
+    };
   }
-  return target;
+  for (const [name, impl] of Object.entries(overrides)) {
+    wrapped[name] = (...args) => {
+      if (counts && name in counts) counts[name] += 1;
+      return impl(...args);
+    };
+  }
+  return wrapExports(wrapped);
+}
+
+function makeSpyExports(counts, overrides = {}) {
+  return makeCountingExports(counts, overrides);
+}
+
+// Kernel-faithful fault binding: the named parse export returns the fault
+// status/throws while `air_style_value_error_code()` mirrors every status
+// returned by the real value exports, so the adapter's verifyErrorSlot
+// cross-check stays consistent and other endpoints stay unpoisoned.
+function makeFaultExports(faultName, faultImpl, counts = zeroCounts()) {
+  return makeCountingExports(counts, { [faultName]: faultImpl });
 }
 
 const INITIAL_PROVIDER = getValueCoreAdapterProvider();
@@ -169,7 +184,14 @@ test.afterEach(() => {
 
 function isUnboundValueCoreError(err) {
   return err instanceof ValueCoreAdapterError
-    && err.reason === 'value-core-adapter-unbound';
+    && (err.reason === 'value-core-adapter-unbound' || err.reason === 'adapter-unbound');
+}
+
+// background-geometry.mjs (M162) throws INVALID_OPTIONS/'adapter-unbound';
+// image-resources.mjs (M565) throws MISSING_EXPORTS/'value-core-adapter-unbound'.
+function isUnboundBackgroundError(err) {
+  return err instanceof ValueCoreAdapterError
+    && err.reason === 'adapter-unbound';
 }
 
 function assertParity(actual, expected, label, path = '') {
@@ -509,7 +531,10 @@ function oracleFitContain(text) {
 
 function runExpectedCase(entry) {
   if (entry.kind !== 'objectPosition') {
-    return withProvider(null, () => runCase(entry));
+    // background-geometry entry/px paths are kernel-only since M162: expected
+    // values come from the independent real dist-v5 adapter (never unspied
+    // production fallback), mirroring the object-position oracle below.
+    return withProvider(oracleAdapter, () => runCase(entry));
   }
   const offsets = oracleObjectPositionOffsets(entry.text, 300, 200, 120, 80);
   const offsetsArray = oracleObjectPositionOffsets([entry.text, 'center'], 300, 200, 120, 80);
@@ -520,6 +545,14 @@ function runExpectedCase(entry) {
     offsetsObject,
     fit: oracleFitContain(entry.text),
   };
+}
+
+// M162 bridge: a top-level comma list is not a single entry and degrades to
+// the documented fallback before reaching the adapter, so it is the only shape
+// that returns a value while unbound.
+function shortCircuitsBeforeAdapter(entry) {
+  if (entry.kind !== 'size') return false;
+  return splitTopLevel(entry.text, ',').length > 1;
 }
 
 test('M548 source surface: exact export lists, no node: imports, LF endings, wasm exports present', () => {
@@ -583,20 +616,21 @@ test('M548 parity: >25 position/size/objectPosition/length inputs bound vs unbou
   const binding = { exports: spyExports, memory: realExports.memory };
   const expectedResults = PARITY_CASES.map((entry) => runExpectedCase(entry));
 
-  // Unbound with explicit null provider: image-resources object-position fails
-  // closed with ValueCoreAdapterError (no JS parser fallback); background-geometry
-  // entry/px paths keep their JS oracle with zero kernel calls.
+  // Unbound with explicit null provider: every routed parser fails closed with
+  // ValueCoreAdapterError (no JS parser fallback). A top-level comma list is
+  // not a single entry and short-circuits to the documented fallback before
+  // reaching the adapter.
   withProvider(null, () => {
     const start = totalSpyCount(counts);
     for (let i = 0; i < PARITY_CASES.length; i += 1) {
-      if (PARITY_CASES[i].kind === 'objectPosition') {
-        assert.throws(() => runCase(PARITY_CASES[i]), isUnboundValueCoreError);
-        assert.throws(
-          () => resolveObjectPositionOffsets(PARITY_CASES[i].text, 300, 200, 120, 80),
-          (err) => isUnboundValueCoreError(err) && err.operation === 'parseBackgroundPosition',
-        );
-      } else {
+      if (shortCircuitsBeforeAdapter(PARITY_CASES[i])) {
         assertParity(runCase(PARITY_CASES[i]), expectedResults[i], `unbound-null[${i}]`);
+      } else {
+        assert.throws(
+          () => runCase(PARITY_CASES[i]),
+          isUnboundValueCoreError,
+          `unbound-null[${i}] ${PARITY_CASES[i].kind}(${PARITY_CASES[i].text}) must fail closed`,
+        );
       }
     }
     assert.equal(totalSpyCount(counts) - start, 0, 'unbound run must not call kernel parse exports');
@@ -606,10 +640,14 @@ test('M548 parity: >25 position/size/objectPosition/length inputs bound vs unbou
   withProvider(() => null, () => {
     const start = totalSpyCount(counts);
     for (let i = 0; i < PARITY_CASES.length; i += 1) {
-      if (PARITY_CASES[i].kind === 'objectPosition') {
-        assert.throws(() => runCase(PARITY_CASES[i]), isUnboundValueCoreError);
-      } else {
+      if (shortCircuitsBeforeAdapter(PARITY_CASES[i])) {
         assertParity(runCase(PARITY_CASES[i]), expectedResults[i], `provider-null[${i}]`);
+      } else {
+        assert.throws(
+          () => runCase(PARITY_CASES[i]),
+          isUnboundValueCoreError,
+          `provider-null[${i}] ${PARITY_CASES[i].kind}(${PARITY_CASES[i].text}) must fail closed`,
+        );
       }
     }
     assert.equal(totalSpyCount(counts) - start, 0, 'null-returning provider must not call kernel');
@@ -675,7 +713,7 @@ test('M548 object-position spec literals: CSS percentage formula on a 300x200 ar
   });
 });
 
-test('M548 routing: inner parseLength calls and canonical memo bypass route through adapter when bound', () => {
+test('M548 routing: inner parseLength calls and canonical parses route through adapter when bound', () => {
   const counts = zeroCounts();
   const spyExports = makeSpyExports(counts);
   const binding = { exports: spyExports, memory: realExports.memory };
@@ -698,15 +736,27 @@ test('M548 routing: inner parseLength calls and canonical memo bypass route thro
 
   for (const entries of geometryEntries) {
     const effective = effectiveOf(entries);
-    const unbound = withProvider(null, () => resolveBackgroundGeometry(effective, { layerCount: 2, ...CTX }));
+    // background-geometry is kernel-only since M162: unbound fails closed, the
+    // expected record comes from the independent real dist-v5 oracle adapter.
+    const expected = withProvider(oracleAdapter, () => resolveBackgroundGeometry(effective, { layerCount: 2, ...CTX }));
+    assert.throws(
+      () => withProvider(null, () => resolveBackgroundGeometry(effective, { layerCount: 2, ...CTX })),
+      isUnboundBackgroundError,
+      'unbound resolveBackgroundGeometry must fail closed',
+    );
     const bound = withProvider(binding, () => resolveBackgroundGeometry(effective, { layerCount: 2, ...CTX }));
-    assertParity(bound, unbound, `resolveBackgroundGeometry(${JSON.stringify(entries)})`);
+    assertParity(bound, expected, `resolveBackgroundGeometry(${JSON.stringify(entries)})`);
     const resolver = {
       _lookupSideEntry: () => ({ effective, fontSize: CTX.fontSize, rootFontSizeForChildren: CTX.rootFontSize }),
     };
-    const nodeUnbound = withProvider(null, () => backgroundGeometryForNode(resolver, {}, null, { layerCount: 2, viewport: CTX.viewport }));
+    const nodeExpected = withProvider(oracleAdapter, () => backgroundGeometryForNode(resolver, {}, null, { layerCount: 2, viewport: CTX.viewport }));
+    assert.throws(
+      () => withProvider(null, () => backgroundGeometryForNode(resolver, {}, null, { layerCount: 2, viewport: CTX.viewport })),
+      isUnboundBackgroundError,
+      'unbound backgroundGeometryForNode must fail closed',
+    );
     const nodeBound = withProvider(binding, () => backgroundGeometryForNode(resolver, {}, null, { layerCount: 2, viewport: CTX.viewport }));
-    assertParity(nodeBound, nodeUnbound, 'backgroundGeometryForNode');
+    assertParity(nodeBound, nodeExpected, 'backgroundGeometryForNode');
     // Routing background-position/length inside resolveObjectFitConcrete fails closed unbound.
     assert.throws(
       () => withProvider(null, () => resolveObjectFitConcrete({
@@ -724,22 +774,26 @@ test('M548 routing: inner parseLength calls and canonical memo bypass route thro
   assert.ok(counts.air_style_value_parse_background_size > 0);
   assert.ok(counts.air_style_value_parse_background_position > 0);
 
-  // Pre-populate the unbound oracle canonical caches, then confirm bound calls still
-  // reach the kernel on every call and unbound calls afterwards stay oracle-correct.
+  // Bound calls reach the kernel on every call (no canonical memo); after the
+  // bound run, an unbound call fails closed instead of serving a cached record.
   const text = 'right 7px bottom 13px';
-  const oracleEntry = withProvider(null, () => parseBackgroundPositionEntry(text));
+  const oracleEntry = withProvider(oracleAdapter, () => parseBackgroundPositionEntry(text));
   counts.air_style_value_parse_background_position = 0;
   withProvider(binding, () => {
     const first = parseBackgroundPositionEntry(text);
     const second = parseBackgroundPositionEntry(text);
-    assertParity(first, oracleEntry, 'memo-bypass-first');
-    assertParity(second, oracleEntry, 'memo-bypass-second');
+    assertParity(first, oracleEntry, 'kernel-parse-first');
+    assertParity(second, oracleEntry, 'kernel-parse-second');
   });
   assert.ok(
     counts.air_style_value_parse_background_position >= 2,
-    `expected kernel parse on every bound call despite memo, got ${counts.air_style_value_parse_background_position}`,
+    `expected kernel parse on every bound call, got ${counts.air_style_value_parse_background_position}`,
   );
-  assertParity(withProvider(null, () => parseBackgroundPositionEntry(text)), oracleEntry, 'unbound-after-bound');
+  assert.throws(
+    () => withProvider(null, () => parseBackgroundPositionEntry(text)),
+    isUnboundBackgroundError,
+    'unbound parseBackgroundPositionEntry after bound run must fail closed',
+  );
 
   // image-resources component objects go straight to parseLength (not background-position).
   // Unbound now fails closed with ValueCoreAdapterError on parseLength instead of JS fallback.
@@ -761,9 +815,14 @@ test('M548 routing: inner parseLength calls and canonical memo bypass route thro
   assert.equal(counts.air_style_value_parse_background_position, 0, 'component path does not parse whole-string position');
 
   // Layer image geometry exported entry also routes size/position strings via adapter.
-  const geomUnbound = withProvider(null, () => resolveLayerImageGeometry(BOX, { size: '10px 20%', position: 'left 10px top 20%', repeat: 'no-repeat' }, {}, NATURAL, CTX));
+  const geomExpected = withProvider(oracleAdapter, () => resolveLayerImageGeometry(BOX, { size: '10px 20%', position: 'left 10px top 20%', repeat: 'no-repeat' }, {}, NATURAL, CTX));
+  assert.throws(
+    () => withProvider(null, () => resolveLayerImageGeometry(BOX, { size: '10px 20%', position: 'left 10px top 20%', repeat: 'no-repeat' }, {}, NATURAL, CTX)),
+    isUnboundBackgroundError,
+    'unbound resolveLayerImageGeometry must fail closed',
+  );
   const geomBound = withProvider(binding, () => resolveLayerImageGeometry(BOX, { size: '10px 20%', position: 'left 10px top 20%', repeat: 'no-repeat' }, {}, NATURAL, CTX));
-  assertParity(geomBound, geomUnbound, 'resolveLayerImageGeometry');
+  assertParity(geomBound, geomExpected, 'resolveLayerImageGeometry');
 });
 
 test('M548 adapter surface: parseObjectPosition canonical text and parseGradient records (CSS literals)', () => {
@@ -804,10 +863,11 @@ test('M548 adapter surface: parseObjectPosition canonical text and parseGradient
   assert.equal(adapter.parseGradient('not-a-gradient'), null, 'parseGradient rejects non-gradient text');
 });
 
-test('M548 fail-closed: status 11 on parseBackgroundPosition raises ValueCoreAdapterError (no fallback, no cache hit)', () => {
-  // Warm unbound cache first — a cached canonical string must never hide a kernel fault.
+test('M548 fail-closed: status 11 on parseBackgroundPosition raises ValueCoreAdapterError (no fallback)', () => {
+  // Warm the oracle path first through the independent adapter — the kernel
+  // never serves a cached canonical string that could hide a kernel fault.
   const warm = 'left 10px top 20%';
-  const warmEntry = withProvider(null, () => parseBackgroundPositionEntry(warm));
+  const warmEntry = withProvider(oracleAdapter, () => parseBackgroundPositionEntry(warm));
   assert.notDeepEqual(warmEntry, { x: { type: 'length', length: { value: 0, unit: '%' } }, y: { type: 'length', length: { value: 0, unit: '%' } } });
 
   const spyExports = makeFaultExports('air_style_value_parse_background_position', () => 11);
@@ -855,7 +915,7 @@ test('M548 fail-closed: status 11 on parseBackgroundPosition raises ValueCoreAda
 
 test('M548 fail-closed: status 11 on parseBackgroundSize raises ValueCoreAdapterError (no fallback geometry)', () => {
   const warm = 'cover';
-  withProvider(null, () => parseBackgroundSizeEntry(warm));
+  withProvider(oracleAdapter, () => parseBackgroundSizeEntry(warm));
 
   const spyExports = makeFaultExports('air_style_value_parse_background_size', () => 11);
   const binding = { exports: spyExports, memory: realExports.memory };
