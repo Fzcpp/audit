@@ -3469,8 +3469,9 @@ export function recordLengthPx(record, unitSlot, rootFontSize) {
   // M492 (S6-5d): v1 slot reads are gone. A v2 row addresses lengths by named
   // word pairs (widthUnitValueOf), and a legacy v1 slot index has no v2
   // meaning, so this helper fails soft (null) for every record shape.
+  void record;
   void unitSlot;
-  if (styleRecordV2WordsOf(record) !== null) return null;
+  void rootFontSize;
   return null;
 }
 
