@@ -3,7 +3,7 @@
 **Core ABI 5 `dist-v5` is the SOLE unified core profile and committed artifact
 in this repository**: `crates/audit-core/dist-v5/audit_core.wasm` (+ Brotli
 twin `.wasm.br` and `wasm-core-pack.manifest.json`), built with Cargo feature
-`abi-v5`, **291 exports = 288 function exports + 3 linker exports**
+`abi-v5`, **300 exports = 297 function exports + 3 linker exports**
 (`memory`, `__data_end`, `__heap_base`), `air_core_abi_version() == 5`,
 `air_core_capabilities() == 0x7ffffffe`, 0 imports. Production `src/` and
 `tools/` load only `dist-v5`. `scripts/build-wasm.mjs` and
@@ -27,7 +27,7 @@ one module with one shared linear memory and 0 imports. Under `abi-v5` it
 additionally links `audit-hit-kernel`, `audit-svg-kernel` and
 `audit-anim-kernel` plus every default-off kernel feature slice. Each
 namespace module re-exports the kernel's `core_embed` surface and invokes its
-`init` / `force_link` hook so all 288 C ABI exports survive LTO and wasm
+`init` / `force_link` hook so all 297 C ABI exports survive LTO and wasm
 section GC.
 
 ## Committed artifact profile: Core ABI 5 `dist-v5` (Cargo feature `abi-v5`; M396, M439, M456, M518, M531, M545)
@@ -35,8 +35,8 @@ section GC.
 - `air_core_abi_version() -> u32` — returns `5`.
 - `air_core_capabilities() -> u32` — returns `0x7ffffffe` (bits 1..30; bit 0
   and bit 31 reserved = 0).
-- 0 imports; one shared `memory`; exactly **291 exports = 288 function
-  exports** (2 core + 7 arena + 53 layout + 69 style + 101 render-plan + 18
+- 0 imports; one shared `memory`; exactly **300 exports = 297 function
+  exports** (2 core + 7 arena + 54 layout + 77 style + 101 render-plan + 18
   font + 11 hit + 15 svg + 12 anim) **+ `memory`, `__data_end`, `__heap_base`**.
 - Committed artifact: `dist-v5/audit_core.wasm` (+ deterministic Brotli twin
   `dist-v5/audit_core.wasm.br` and `dist-v5/wasm-core-pack.manifest.json`).
@@ -202,8 +202,8 @@ slice into one exact profile — the only committed unified core artifact:
     0x40000000` (11 style inline-parse exports)
   - bit 0 and bit 31 reserved (must be 0); known mask `0x7ffffffe`
     (`KNOWN_CAPABILITIES`), namespace mask stays `0x71e`
-- 0 imports, one shared `memory`; 291 exports = 288 function exports
-  (2 core + 7 arena + 53 layout + 69 style + 101 render-plan + 18 font +
+- 0 imports, one shared `memory`; 300 exports = 297 function exports
+  (2 core + 7 arena + 54 layout + 77 style + 101 render-plan + 18 font +
   11 hit + 15 svg + 12 anim) + `memory`, `__data_end`, `__heap_base`. Exact
   single surface (no optional group).
 - Namespace ABI versions: layout 2, style 1, render-plan 3, hit 1, svg 1,
@@ -262,7 +262,7 @@ slice into one exact profile — the only committed unified core artifact:
   style kernel's `clip-parse-box-probe` feature, so the test probe
   `air_style_clip_parse_box_kind` is not compiled into the core),
   `audit-svg-kernel/svg-query` and `audit-font-shaper/atlas-plan` (render 101 /
-  layout 53 / style 69 / svg 15 / font 18 / 288 functions / 291 exports / caps
+  layout 54 / style 77 / svg 15 / font 18 / 297 functions / 300 exports / caps
   `0x7ffffffe`).
 - `src/lib.rs` — core ABI version/capability constants (v1 `1` / `0x7e` by
   default; v2 `2` / `0xffe` under feature `abi-v2`; v3 `3` / `0x1ffe` with
@@ -324,7 +324,7 @@ slice into one exact profile — the only committed unified core artifact:
   tests pin the 44 / 20 / 55 / 7 export tables, 175-function union, `0x1ffe`
   capabilities and the live `air_arena_*` registry exports (including a
   `handoff::publish` round-trip); v4 and v5 live-linkage tests pin the 73 /
-  101 render tables, the 53 / 69 / 15 / 18 v5 namespace tables, the 288-function
+  101 render tables, the 54 / 77 / 15 / 18 v5 namespace tables, the 297-function
   union and the `0x7ffe` / `0x7ffffffe` capability masks.
 - `scripts/build-wasm.mjs` — ABI 5-only offline/locked wasm release build
   (`--features abi-v5`), `dist-v5` install, verification, and optional
@@ -332,15 +332,15 @@ slice into one exact profile — the only committed unified core artifact:
   `--deterministic`, `--verify-only`; `--abi 1|2|3|4` exits 1 before any
   write with `ABI v1..v4 unified core artifacts are retired; build/verify
   ABI 5 dist-v5 only`).
-- `scripts/verify-wasm.mjs` — ABI 5-only 0-import / exact-291-export (288
+- `scripts/verify-wasm.mjs` — ABI 5-only 0-import / exact-300-export (297
   functions + 3 linker) / ABI 5 / `0x7ffffffe` verifier for committed
   `dist-v5/audit_core.wasm` (default input when omitted, or an explicit
   `.wasm` path with `--abi 5` or omitted `--abi`). `ABI_PROFILES` and
   `resolveAbiProfile` only resolve profile `5` (omitted/null defaults to 5).
 - `dist-v5/audit_core.wasm` + `dist-v5/audit_core.wasm.br` +
   `dist-v5/wasm-core-pack.manifest.json` — **SOLE committed** deterministic
-  unified core artifact (ABI 5: 291 exports / 288 functions / render 101 /
-  layout 53 / style 69 / svg 15 / font 18 / caps `0x7ffffffe`), its Brotli
+  unified core artifact (ABI 5: 300 exports / 297 functions / render 101 /
+  layout 54 / style 77 / svg 15 / font 18 / caps `0x7ffffffe`), its Brotli
   twin and its core-pack manifest.
 - Retired ABI 1–4 (artifacts removed from tree; retained as historical note
   only): former `dist/` (v1, 112 exports), `dist-v2/` (v2, 159 exports),
@@ -370,8 +370,8 @@ node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v5/audi
 `build-wasm.mjs` builds with
 `cargo build --release --offline --locked --target wasm32-unknown-unknown --features abi-v5`,
 copies `audit_core.wasm` to `crates/audit-core/dist-v5/audit_core.wasm` (or
-`--out-dir <dir>`), and verifies it against the ABI 5 profile (291 exports /
-288 functions / ABI `5` / caps `0x7ffffffe`). `--deterministic` performs two
+`--out-dir <dir>`), and verifies it against the ABI 5 profile (300 exports /
+297 functions / ABI `5` / caps `0x7ffffffe`). `--deterministic` performs two
 fresh-target-directory rebuilds and requires byte-identical output;
 `--verify-only` checks the committed `dist-v5` artifact without building.
 `--abi 1`, `--abi 2`, `--abi 3` and `--abi 4` are rejected with exit code 1
@@ -384,7 +384,7 @@ before cargo or any filesystem write.
 > historical build provenance of retired artifacts that have been deleted
 > from the repository; they are not build instructions and those files are
 > no longer committed. The sole committed unified core artifact is
-> `dist-v5/audit_core.wasm` (ABI 5, 291 exports / 288 functions / caps
+> `dist-v5/audit_core.wasm` (ABI 5, 300 exports / 297 functions / caps
 > `0x7ffffffe`).
 
 - `dist/audit_core.wasm` (M295 rebuild): 1760881 B, sha256
@@ -778,40 +778,48 @@ before cargo or any filesystem write.
   `selector-query`, refreshed by M518 to aggregate render `abi-v13` and style
   `values-parse` + `inline-parse`, refreshed by M531 to link style
   `clip-geometry-box`, refreshed by M545 to link style `values-parse-ext` +
-  `inline-parse-ext` and drop the `clip-parse-box-probe` test probe):
-  **2810471 B**, sha256
-  `f584076556eccbb12d5498cf69c4c8cb9d43c207049c0219374ecadb1cc01c4b`, 0
-  imports, 1 memory, 291 exports (`memory`, `__data_end`, `__heap_base` +
-  288 function exports), `air_core_abi_version` (-> 5),
-  `air_core_capabilities` (-> 0x7ffffffe). Rebuilt deterministically by M545
+  `inline-parse-ext` and drop the `clip-parse-box-probe` test probe, refreshed
+  by M591 to link style `computed-extras` SCX1/SCR1 carriers and layout
+  `math-expr-v1`):
+  **2853733 B**, sha256
+  `251be4a7ad17d5dd899bdcdf1872d1aeca33884ea5ba3cc217539a7300241d09`, 0
+  imports, 1 memory, 300 exports (`memory`, `__data_end`, `__heap_base` +
+  297 function exports), `air_core_abi_version` (-> 5),
+  `air_core_capabilities` (-> 0x7ffffffe). Rebuilt deterministically by M591
   via `node crates/audit-core/scripts/build-wasm.mjs --abi 5 --deterministic`
   (two fresh-target offline `--locked` builds byte-identical, both sha256
-  `f584076556eccbb12d5498cf69c4c8cb9d43c207049c0219374ecadb1cc01c4b`)
+  `251be4a7ad17d5dd899bdcdf1872d1aeca33884ea5ba3cc217539a7300241d09`)
   against the current merged kernels (render 101 = 55 v3 + 13 S2e + 5 S2d +
   4 S2f + 3 S2i Stage B + 2 GEOM-1 clip + 3 COMP-1 filter-matrix + 3 GEOM-2
   bg-geometry + 3 COMP-1a filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d
-  group-bounds; layout 53 = 44 v3 + 5 text-layout + 4 sticky-v1; style 69 =
+  group-bounds; layout 54 = 44 v3 + 5 text-layout + 4 sticky-v1 + 1 math-expr-v1; style 77 =
   20 + 8 selector-parse + 5 selector-query + 11 values-parse + 9
   values-parse-ext + 11 inline-parse + 3 inline-parse-ext + 2 clip-geometry-box
-  refbox map; svg 15 = 9 + 6 query; font 18 = 15 + 3 atlas-plan; arena 7;
+  refbox map + 8 computed-extras; svg 15 = 9 + 6 query; font 18 = 15 + 3 atlas-plan; arena 7;
   hit 11; anim 12; core 2). At the time of M396–M545 the then-committed v1
   (`dist/`), v2 (`dist-v2/`), v3 (`dist-v3/`) and v4 (`dist-v4/`) artifacts
   were unchanged by M396, M439, M456, M518, M531 and M545; they are now
   Retired ABI 1–4 (artifacts removed from tree; retained as historical note
-  only). Previous M531 build: 2786132 B, sha256
+  only). Previous M591 pre-cascade-fix build: 2853216 B, sha256
+  `456689052e7e6b96760e9cb08101defd8f68dac101159404f07082e7f683621b` (twin
+  712423 B / `2e1756bffb36589602f2eee31a21e2e0c04357e4928880c4a5d394b96ba54e24`);
+  previous M545 build: 2810471 B, sha256
+  `f584076556eccbb12d5498cf69c4c8cb9d43c207049c0219374ecadb1cc01c4b`
+  (twin 705098 B / `89e4c75be1a6b63851b8e4e2a98dabeaa554f4996194888d21f16c3b3c741fcf`);
+  previous M531 build: 2786132 B, sha256
   `308e784959ca01bb45d58f8b67b28697776bfe69755bd6e8245b0c0659fa5bba`
   (previous M456 build: 2654928 B, sha256
   `30d1d84ad98c21a143e816b46eb2ebe225a72afe191ce5ce6d2fb177ef743ef7`;
   previous M439 build: 2610600 B, sha256
   `1bcdceb8edc7b205c578dac404949327feac99437b8d117f5d2ccf3f1e445581`;
   M396/M435 build 2597230 B / `19093ce6e69fc20adb23562949e674d71735141d56a2507a51aaf5869c30bf14`).
-- `dist-v5/audit_core.wasm.br` (M396, refreshed by M439, M456, M518, M531 and
-  M545):
-  **705098 B**, sha256
-  `89e4c75be1a6b63851b8e4e2a98dabeaa554f4996194888d21f16c3b3c741fcf`,
+- `dist-v5/audit_core.wasm.br` (M396, refreshed by M439, M456, M518, M531,
+  M545 and M591):
+  **713040 B**, sha256
+  `81dda91df094c594fc02892fcfaf609729390daedaa8302b5dc5a2fae9796be4`,
   deterministic Brotli twin of the committed `dist-v5/audit_core.wasm`
   (schema `audit-wasm-core-pack/1`, brotli quality 11 / lgwin 22 / generic;
-  ratio 0.2509 vs the 2810471 B raw wasm), manifest
+  ratio 0.2499 vs the 2853733 B raw wasm), manifest
   `dist-v5/wasm-core-pack.manifest.json` committed alongside.
 - M382 rebuilt `dist-v2/audit_core.wasm` + twin (2357956 B / sha256
   `c03c56d8fa73a823606e80fc5a8cbda38008c9fb55296876ec5ed1255f2afe7e`; twin

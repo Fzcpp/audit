@@ -5,7 +5,7 @@
 //   2. zero imports (any kind, incl. imported memories/functions/globals/tables)
 //   3. exactly one memory in total (imported + defined), memory32, not shared
 //   4. expected export set: the ABI 5 pinned names in EXPECTED_EXPORTS
-//      (291 entries = 288 functions + memory + __data_end + __heap_base /
+//      (300 entries = 297 functions + memory + __data_end + __heap_base /
 //      abi 5 / caps 0x7ffffffe; exact single surface, no optional group),
 //      compared by name AND kind; missing / extra / kind-mismatch /
 //      duplicates all fail. M483 S5-7a: the ABI 1-4 profiles are retired —
@@ -118,15 +118,16 @@ function fnEntries(names) {
   return names.map((name) => ({ name, kind: 'function' }));
 }
 
-// The pinned unified-core export surface (ABI 5 / dist-v5: 291 entries =
-// 288 functions + memory + __data_end + __heap_base). Composition:
+// The pinned unified-core export surface (ABI 5 / dist-v5: 300 entries =
+// 297 functions + memory + __data_end + __heap_base). Composition:
 //   core   2  air_core_abi_version, air_core_capabilities
 //   arena  7  air_arena_* (handoff registry)
-//   layout 53 air_layout_*  (44 v3 + 5 text-layout-v1 + 4 sticky-v1)
-//   style  69 air_style_*   (20 v4 + 8 selector-parse + 5 selector-query +
+//   layout 54 air_layout_*  (44 v3 + 5 text-layout-v1 + 4 sticky-v1 + 1 math-expr-v1)
+//   style  77 air_style_*   (20 v4 + 8 selector-parse + 5 selector-query +
 //                            11 values-parse + 9 values-parse-ext + 11
 //                            inline-parse + 3 inline-parse-ext + 2
-//                            clip-geometry-box refbox map; the test probe
+//                            clip-geometry-box refbox map + 8 computed-extras
+//                            SCX1/SCR1 exports; the test probe
 //                            air_style_clip_parse_box_kind is behind
 //                            clip-parse-box-probe and not compiled in)
 //   render 101 air_render_* (73 v4 + 4 S2f + 3 S2i + 2 GEOM-1 + 3 COMP-1 +
@@ -179,6 +180,7 @@ export const EXPECTED_EXPORTS = Object.freeze([
     'air_layout_session_free',
     'air_layout_session_new',
     'air_layout_set_clip_shapes',
+    'air_layout_set_math_expressions',
     'air_layout_set_pseudo_specs',
     'air_layout_set_side_tables',
     'air_layout_set_tree',
@@ -216,7 +218,15 @@ export const EXPECTED_EXPORTS = Object.freeze([
     'air_style_abi_version',
     'air_style_clip_refbox_map_len',
     'air_style_clip_refbox_map_ptr',
+    'air_style_custom_props_count',
+    'air_style_custom_props_len',
+    'air_style_custom_props_ptr',
+    'air_style_custom_props_stride_u32',
     'air_style_errors_ptr',
+    'air_style_extras_count',
+    'air_style_extras_len',
+    'air_style_extras_ptr',
+    'air_style_extras_stride_u32',
     'air_style_input_ensure',
     'air_style_input_ptr',
     'air_style_node_count',
@@ -455,7 +465,7 @@ export const EXPECTED_EXPORTS = Object.freeze([
   Object.freeze({ name: '__heap_base', kind: 'global' }),
 ].map((e) => Object.freeze({ name: e.name, kind: e.kind, namespace: namespaceOf(e.name) })));
 
-export const EXPECTED_EXPORT_COUNT = EXPECTED_EXPORTS.length; // 291
+export const EXPECTED_EXPORT_COUNT = EXPECTED_EXPORTS.length; // 300
 
 /** Default (unversioned) expected table: the ABI 5 surface. */
 export const EXPECTED_EXPORTS_V5 = EXPECTED_EXPORTS;
@@ -1512,8 +1522,8 @@ async function runAbiProbe(bytes, parsedExports, profile) {
 }
 
 // Evaluate the full gate. Options:
-//   abi        core ABI profile; only 5 (the default) is accepted (291
-//              exports = 288 functions + 3 linker / abi 5 / caps 0x7ffffffe);
+//   abi        core ABI profile; only 5 (the default) is accepted (300
+//              exports = 297 functions + 3 linker / abi 5 / caps 0x7ffffffe);
 //              retired ABI 1-4 values throw a TypeError
 //   expected   normalized expected list (default: profile's pinned table)
 //   inputLabel short label stored in the report (default 'input.wasm')

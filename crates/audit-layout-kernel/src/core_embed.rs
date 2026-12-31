@@ -58,11 +58,69 @@ macro_rules! export_sym {
     (air_layout_text_cluster_boundaries) => { crate::text_layout::air_layout_text_cluster_boundaries };
     (air_layout_text_kinsoku_intervals) => { crate::text_layout::air_layout_text_kinsoku_intervals };
     (air_layout_text_measure) => { crate::text_layout::air_layout_text_measure };
+    (air_layout_set_math_expressions) => { crate::v2_abi::air_layout_set_math_expressions };
     ($name:ident) => { crate::v2_abi::$name };
+}
+
+/// Sorted insertion point of the `math-expr-v1` export
+/// (`air_layout_set_math_expressions` sits between `set_clip_shapes` and
+/// `set_pseudo_specs` in every combination list).
+const MATH_EXPR_V1_EXPORT_NAME: &str = "air_layout_set_math_expressions";
+
+const fn str_le(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    let mut i = 0usize;
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() <= b.len()
+}
+
+const fn insert_math_expr_insert_index<const N: usize>(base: &[&str; N]) -> usize {
+    if cfg!(feature = "math-expr-v1") {
+        let mut i = 0usize;
+        while i < N {
+            if !str_le(base[i], MATH_EXPR_V1_EXPORT_NAME) {
+                return i;
+            }
+            i += 1;
+        }
+        N
+    } else {
+        usize::MAX
+    }
+}
+
+const fn build_exports_with_math<const N: usize, const OUT: usize>(
+    base: [&'static str; N],
+    insert_at: usize,
+) -> [&'static str; OUT] {
+    let mut out = [""; OUT];
+    let mut i = 0usize;
+    let mut o = 0usize;
+    while o < OUT {
+        if insert_at != usize::MAX && o == insert_at {
+            out[o] = MATH_EXPR_V1_EXPORT_NAME;
+        } else if i < N {
+            out[o] = base[i];
+            i += 1;
+        } else {
+            out[o] = MATH_EXPR_V1_EXPORT_NAME;
+        }
+        o += 1;
+    }
+    out
 }
 
 /// Generates `EXPORT_COUNT`, the sorted `EXPORTS` name array and
 /// `export_symbol_table` from one ident list (one arm per feature combination).
+/// The default (no `math-expr-v1`) expansion stays token-identical to the
+/// pre-M591 macro so the standalone default artifact stays byte-stable.
+#[cfg(not(feature = "math-expr-v1"))]
 macro_rules! define_exports {
     ($count:expr, [$($name:ident),* $(,)?]) => {
         /// Number of `air_layout_*` C ABI functions exported by the standalone
@@ -73,6 +131,44 @@ macro_rules! define_exports {
         pub const EXPORTS: [&str; EXPORT_COUNT] = [$(stringify!($name)),*];
         fn export_symbol_table() -> [*const (); EXPORT_COUNT] {
             [$(export_sym!($name) as *const ()),*]
+        }
+    };
+}
+
+/// `math-expr-v1` expansion: inserts `air_layout_set_math_expressions` into
+/// every feature combination at its sorted position.
+#[cfg(feature = "math-expr-v1")]
+macro_rules! define_exports {
+    ($count:expr, [$($name:ident),* $(,)?]) => {
+        /// Number of `air_layout_*` C ABI functions exported by the standalone
+        /// `cdylib` for the active feature combination (plus `math-expr-v1`).
+        pub const EXPORT_COUNT: usize = $count + 1;
+        const BASE_EXPORT_NAMES: [&str; $count] = [$(stringify!($name)),*];
+        const MATH_EXPR_INSERT_AT: usize = insert_math_expr_insert_index(&BASE_EXPORT_NAMES);
+        /// Sorted names of the `air_layout_*` C ABI exports for the active feature
+        /// combination.
+        pub const EXPORTS: [&str; EXPORT_COUNT] =
+            build_exports_with_math::<$count, EXPORT_COUNT>(BASE_EXPORT_NAMES, MATH_EXPR_INSERT_AT);
+        fn export_symbol_table() -> [*const (); EXPORT_COUNT] {
+            let base: [usize; $count] = [$(export_sym!($name) as *const () as usize),*];
+            let math_expr_sym: usize =
+                export_sym!(air_layout_set_math_expressions) as *const () as usize;
+            let mut out = [0usize; EXPORT_COUNT];
+            let mut bi = 0usize;
+            let mut oi = 0usize;
+            while oi < EXPORT_COUNT {
+                if oi == MATH_EXPR_INSERT_AT {
+                    out[oi] = math_expr_sym;
+                    oi += 1;
+                    continue;
+                }
+                if bi < $count {
+                    out[oi] = base[bi];
+                    bi += 1;
+                }
+                oi += 1;
+            }
+            out.map(|addr| addr as *const ())
         }
     };
 }

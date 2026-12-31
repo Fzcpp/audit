@@ -83,7 +83,19 @@ const INHERITED_PROPS: &[&str] = &[
     "border-spacing",
 ];
 
+#[cfg(feature = "computed-extras")]
+const EXTRA_INHERITED_PROPS: &[&str] = &[
+    "cursor",
+    "direction",
+    "writing-mode",
+    "word-spacing",
+];
+
 fn is_inherited_prop(p: &str) -> bool {
+    #[cfg(feature = "computed-extras")]
+    if EXTRA_INHERITED_PROPS.contains(&p) {
+        return true;
+    }
     INHERITED_PROPS.contains(&p)
 }
 
@@ -1743,6 +1755,10 @@ pub struct ResolveOutput {
     /// the default-off `content-info` feature (M252).
     #[cfg(feature = "content-info")]
     pub content_rows: Vec<Option<crate::content::ContentInfo>>,
+    #[cfg(feature = "computed-extras")]
+    pub computed_extra_rows: Vec<crate::computed_extras::ComputedExtraRow>,
+    #[cfg(feature = "computed-extras")]
+    pub custom_prop_rows: Vec<(u32, BTreeMap<String, String>)>,
 }
 
 pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
@@ -1756,6 +1772,10 @@ pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
         resolved_nodes: 0,
         #[cfg(feature = "content-info")]
         content_rows: Vec::new(),
+        #[cfg(feature = "computed-extras")]
+        computed_extra_rows: Vec::new(),
+        #[cfg(feature = "computed-extras")]
+        custom_prop_rows: Vec::new(),
     };
     let mut entries: Vec<Option<ComputedEntry>> = vec![None; node_count]; #[cfg(feature = "clip-geometry-box")] crate::clip_geometry_box::begin_build();
     for node_index in 0..node_count {
@@ -1811,6 +1831,20 @@ pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
     #[cfg(feature = "content-info")]
     {
         out.content_rows = crate::content::build_content_rows(tree, &entries);
+    }
+    #[cfg(feature = "computed-extras")]
+    {
+        out.computed_extra_rows =
+            crate::computed_extras::build_computed_extra_rows(tree, &entries, &out.errors);
+        let mut custom_rows: Vec<(u32, BTreeMap<String, String>)> = Vec::new();
+        for (i, entry) in entries.iter().enumerate() {
+            if let Some(entry) = entry.as_ref() {
+                if !entry.raw_custom.is_empty() {
+                    custom_rows.push((i as u32, entry.raw_custom.clone()));
+                }
+            }
+        }
+        out.custom_prop_rows = custom_rows;
     }
     out
 }
@@ -2200,8 +2234,25 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             }
         }
     }
+    #[cfg(feature = "computed-extras")]
+    for p in EXTRA_INHERITED_PROPS {
+        if effective.contains_key(*p) || initial_set.contains(*p) {
+            continue;
+        }
+        if let Some(pi) = parent_inherited {
+            if let Some(v) = pi.get(*p) {
+                effective.insert((*p).to_string(), v.clone());
+            }
+        }
+    }
     let mut inherited_effective: BTreeMap<String, String> = BTreeMap::new();
     for p in INHERITED_PROPS {
+        if let Some(v) = effective.get(*p) {
+            inherited_effective.insert((*p).to_string(), v.clone());
+        }
+    }
+    #[cfg(feature = "computed-extras")]
+    for p in EXTRA_INHERITED_PROPS {
         if let Some(v) = effective.get(*p) {
             inherited_effective.insert((*p).to_string(), v.clone());
         }

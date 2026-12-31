@@ -15,13 +15,14 @@
 //   宿主字节兜底：WXWebAssembly.instantiate 只接受代码包内相对路径
 //   字符串，字节实例化只存在于测试侧注入宿主 helper（test/platform-wx/**）。
 // - 导出名列表校验（统一 audit-core ABI 5 唯一表面，M375/M386/M418/M442/M456/M485）：
-//   audit-core family profile 只保留 ABI 5 一个 profile——289 必需导出 = 286 命名空间
-//   （ABI v4 面 191 + 95 个 v5 切片导出：5 layout text-layout-v1 + 4 layout
+//   audit-core family profile 只保留 ABI 5 一个 profile——298 必需导出 = 295 命名空间
+//   （ABI v4 面 191 + 104 个 v5 增量导出：5 layout text-layout-v1 + 4 layout
 //   sticky-v1 / 8 style selector-parse + 5 style selector-query + 11 style
 //   values-parse + 9 style values-parse-ext + 11 style inline-parse + 3 style
-//   inline-parse-ext + 2 style clip-geometry-box / 28 render
+//   inline-parse-ext + 2 style clip-geometry-box + 8 style computed-extras
+//   SCX1/SCR1 + 1 layout math-expr-v1 / 28 render
 //   S2f+S2i+GEOM-1+COMP-1+GEOM-2+COMP-1a+COMP-1b+COMP-1d / 6 SVG svg-query /
-//   3 font atlas-plan）+ 2 core ABI + memory，允许面 291 含 __data_end/__heap_base，
+//   3 font atlas-plan）+ 2 core ABI + memory，允许面 300 含 __data_end/__heap_base，
 //   caps 已知/必需 0x7ffffffe。
 //   ABI 4（dist-v4）与旧 v3/v2/v1 核心在导出面与 ABI 探针两处 fail-closed 拒绝。
 //   缺导出、类型不符、结果形状畸形或 profile 出现额外未声明导出一律抛
@@ -63,8 +64,8 @@ export const WX_WASM_CORE_PROFILE = 'audit-core';
 // ABI 5 — the committed dist-v5 pair (crates/audit-core/dist-v5/audit_core.wasm,
 // the M446 default staged artifact; the web boot default
 // src/air-web-boot/resources.mjs CORE_WASM_REL points at dist-v5 too).
-// v5 (M396/M442/M456/M518/M531/M545): 289 required exports (286 namespace functions
-// incl. the 95 additive v5 slice exports + 2 core ABI + memory), 291 allowed
+// v5 (M396/M442/M456/M518/M531/M545/M591): 298 required exports (295 namespace
+// functions incl. the 104 additive v5 slice exports + 2 core ABI + memory), 300 allowed
 // names (incl. __data_end/__heap_base), caps known/required 0x7ffffffe.
 // ABI 4 (dist-v4) and the retired ABI v3/v2/v1 cores fail closed on both the
 // strict export surface and the air_core_abi_version() probe; no ABI 4
@@ -150,15 +151,15 @@ export class WxWasmLoaderError extends Error {
 }
 
 // 统一 audit-core 命名空间基面（P6 persistent core，ABI 5 dist-v5 的 191 个
-// v4 基面导出 + 95 个 v5 切片导出 = 286 个命名空间函数；M485 起 ABI 5 唯一）：
+// v4 基面导出 + 104 个 v5 切片导出 = 295 个命名空间函数；M485 起 ABI 5 唯一）：
 // 44 air_layout_*（v4 基面）+ 20 air_style_* + 73 air_render_*（55 v3 + 13 S2e
 // filters/groups + 5 S2d resources/image-item）+ 15 fs_* + 11 air_hit_* +
 // 9 air_svg_* + 12 air_anim_* + 7 air_arena_*，加 air_core_abi_version /
-// air_core_capabilities / memory / __data_end / __heap_base 共 291 个导出名；
-// 必需列表 289 项（286 命名空间函数 + 2 core ABI + memory）不强制
+// air_core_capabilities / memory / __data_end / __heap_base 共 300 个导出名；
+// 必需列表 298 项（295 命名空间函数 + 2 core ABI + memory）不强制
 // __data_end/__heap_base。3 个 style content-info 导出（air_style_content_count
 // / _len / _ptr，SCT1 表访问器）自 M349 起为必需命名空间导出。ABI 4（dist-v4）
-// 及旧 v3/v2/v1 核心一律 fail-closed 拒绝（缺 95 个 v5 切片导出 + ABI 探针不符）。
+// 及旧 v3/v2/v1 核心一律 fail-closed 拒绝（缺 104 个 v5 切片导出 + ABI 探针不符）。
 const AUDIT_CORE_NAMESPACE_BASE_EXPORTS = Object.freeze([
   'air_anim_abi_version',
   'air_anim_input_ensure',
@@ -364,7 +365,8 @@ const AUDIT_CORE_RENDER_ADDITIVE_EXPORTS = Object.freeze([
 // refbox map, 28 render S2f/S2i/GEOM-1/COMP-1/GEOM-2/COMP-1a/COMP-1b/COMP-1d,
 // 6 SVG svg-query, 3 font-shaper atlas-plan) over the ABI v4 base surface.
 // M545: the clip-parse-box-probe test probe air_style_clip_parse_box_kind is
-// not compiled into the core.
+// not compiled into the core. M591's 9 carrier exports (8 computed-extras +
+// 1 math-expr-v1) fold directly into AUDIT_CORE_NAMESPACE_EXPORTS below.
 export const AUDIT_CORE_V5_ADDITIVE_EXPORTS = Object.freeze([
   // 5 layout text-layout-v1 exports (M389).
   'air_layout_text_abi_version',
@@ -484,21 +486,30 @@ export const AUDIT_CORE_V5_ADDITIVE_EXPORTS = Object.freeze([
   'fs_atlas_plan_output_ptr',
 ]);
 
-// M485: the audit-core namespace surface is the ABI 5 list — 286 sorted names
-// (191 base namespace exports incl. the 18 additive render exports + 95
-// additive v5 slice exports).
+// M485/M591: the audit-core namespace surface is the ABI 5 list — 295 sorted names
+// (191 base namespace exports + 95 additive v5 slice exports over v4 + 9 M591
+// carrier exports: 8 computed-extras + 1 math-expr-v1).
 export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
   ...AUDIT_CORE_NAMESPACE_BASE_EXPORTS,
   ...AUDIT_CORE_RENDER_ADDITIVE_EXPORTS,
   ...AUDIT_CORE_V5_ADDITIVE_EXPORTS,
+  'air_layout_set_math_expressions',
+  'air_style_extras_count',
+  'air_style_extras_ptr',
+  'air_style_extras_len',
+  'air_style_extras_stride_u32',
+  'air_style_custom_props_count',
+  'air_style_custom_props_ptr',
+  'air_style_custom_props_len',
+  'air_style_custom_props_stride_u32',
 ].sort());
 
 export const AUDIT_CORE_LAYOUT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('air_layout_')));
 export const AUDIT_CORE_FONT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('fs_')));
 export const AUDIT_CORE_HIT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('air_hit_')));
 // M256/M349/M485/M545: there are no optional exports in the audit-core profile —
-// 286 namespace exports + 2 core ABI + memory = 289 required;
-// __data_end/__heap_base allowed but optional (291 allowed names).
+// 295 namespace exports + 2 core ABI + memory = 298 required;
+// __data_end/__heap_base allowed but optional (300 allowed names).
 export const AUDIT_CORE_EXPORTS = Object.freeze([
   ...AUDIT_CORE_NAMESPACE_EXPORTS,
   'air_core_abi_version',
@@ -986,7 +997,7 @@ export async function instantiateWxWasm(packagePath, options = {}) {
 
 // M186/M223/M232/M256/M386/M418/M442/M456/M485: single unified-core load path
 // (audit_core.wasm / audit_core.wasm.br, audit-core ABI 5-only profile:
-// 289 required / 291 allowed, caps known/required 0x7ffffffe). Plain
+// 298 required / 300 allowed, caps known/required 0x7ffffffe). Plain
 // `.wasm` is attempted first; when the
 // host cannot instantiate it (missing file / compile failure in path mode) the
 // brotli twin `.wasm.br` is attempted once. Export/ABI validation failures are
@@ -1074,7 +1085,7 @@ export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
 }
 
 // Load the unified persistent core through the wx wasm loader's `audit-core`
-// profile: ABI 5 only (289 required / 291 allowed, caps known/required
+// profile: ABI 5 only (298 required / 300 allowed, caps known/required
 // 0x7ffffffe); strict unexpected-export rejection and ABI probe. ABI 4
 // (dist-v4) and the retired ABI v3/v2/v1 cores fail closed (export surface
 // and ABI probe).

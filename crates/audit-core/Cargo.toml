@@ -67,6 +67,8 @@ abi-v4 = [
 #   audit-layout-kernel/text-layout-v1 (5 air_layout_text_* -> layout 49),
 #   audit-layout-kernel/sticky-v1 (M423: 4 air_layout_sticky_* displacement
 #     exports -> layout 53),
+#   audit-layout-kernel/math-expr-v1 (M591: 1 air_layout_set_math_expressions
+#     export -> layout 54; folded under CAP_LAYOUT),
 #   audit-style-kernel/selector-parse (8 air_style_selector_* -> style 28),
 #   audit-style-kernel/selector-query (M432, implies selector-parse: 5
 #     air_style_selector_query_* -> style 33),
@@ -81,9 +83,12 @@ abi-v4 = [
 #     refbox map exports -> style 69; the test probe
 #     air_style_clip_parse_box_kind is NOT compiled into the core because the
 #     probe-only feature clip-parse-box-probe is not enabled),
+#   audit-style-kernel/computed-extras (M591: 8 air_style_extras_* /
+#     air_style_custom_props_* SCX1/SCR1 exports -> style 77; folded under
+#     CAP_STYLE),
 #   audit-svg-kernel/svg-query (6 air_svg_query_* -> svg 15),
 #   audit-font-shaper/atlas-plan (3 fs_atlas_plan* -> font 18).
-# Exact single surface: 288 functions / 291 exports, caps 0x7ffffffe (bits
+# Exact single surface: 297 functions / 300 exports, caps 0x7ffffffe (bits
 # 1..30: the v4 bits plus bit 15 CAP_RENDER_S2F_CONTEXT 0x8000, bit 16
 # CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17 CAP_RENDER_GEOM_CLIP 0x20000,
 # bit 18 CAP_LAYOUT_TEXT 0x40000, bit 19 CAP_STYLE_SELECTOR_PARSE 0x80000,
@@ -103,6 +108,7 @@ abi-v5 = [
   "audit-render-plan-kernel/abi-v13",
   "audit-layout-kernel/text-layout-v1",
   "audit-layout-kernel/sticky-v1",
+  "audit-layout-kernel/math-expr-v1",
   "audit-style-kernel/selector-parse",
   "audit-style-kernel/selector-query",
   "audit-style-kernel/values-parse",
@@ -110,6 +116,7 @@ abi-v5 = [
   "audit-style-kernel/inline-parse",
   "audit-style-kernel/inline-parse-ext",
   "audit-style-kernel/clip-geometry-box",
+  "audit-style-kernel/computed-extras",
   "audit-svg-kernel/svg-query",
   "audit-font-shaper/atlas-plan",
 ]

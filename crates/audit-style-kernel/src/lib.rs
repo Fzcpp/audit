@@ -26,6 +26,8 @@ pub mod apr1;
 pub mod cascade;
 pub mod content;
 pub mod contract;
+#[cfg(feature = "computed-extras")]
+pub mod computed_extras;
 pub mod core_embed;
 pub mod emit;
 pub mod grid;
@@ -68,6 +70,21 @@ pub struct KernelSession {
     /// present with the default-off `content-info` feature (M252).
     #[cfg(feature = "content-info")]
     pub content_bytes: Vec<u8>,
+    /// Session-owned encoded SCX1 v1 table (`computed-extras` feature);
+    /// empty before the first successful `resolve`. Never shared across
+    /// sessions on the same wasm instance.
+    #[cfg(feature = "computed-extras")]
+    pub extras_bytes: Vec<u8>,
+    /// Session-owned encoded SCR1 v1 custom-properties table
+    /// (`computed-extras` feature); empty before the first successful
+    /// `resolve`. After a successful `resolve` with `E == 0` this holds the
+    /// valid 20-byte SCR1 header (`count = 0`, `len = 20`, `ptr != 0`).
+    #[cfg(feature = "computed-extras")]
+    pub custom_props_bytes: Vec<u8>,
+    /// Total SCR1 entry count `E` from the last successful `resolve`
+    /// (`0` before `resolve`).
+    #[cfg(feature = "computed-extras")]
+    pub custom_props_count: u32,
 }
 
 /// Value returned by `air_style_abi_version()` and `core_embed::abi_version()`.
@@ -149,12 +166,29 @@ impl KernelSession {
             Ok(bytes) => bytes,
             Err(_) => return STATUS_SIDE_ENCODE_FAILED,
         };
+        #[cfg(feature = "computed-extras")]
+        let (extras_bytes, custom_props_bytes, custom_props_count) = {
+            let extras = crate::computed_extras::encode_scx1_table(&out.computed_extra_rows);
+            let custom = crate::computed_extras::encode_scr1_table(&out.custom_prop_rows);
+            match (extras, custom) {
+                (Ok(extras_bytes), Ok((custom_props_bytes, custom_props_count))) => {
+                    (extras_bytes, custom_props_bytes, custom_props_count)
+                }
+                _ => return STATUS_SIDE_ENCODE_FAILED,
+            }
+        };
         self.side_bytes = side_words;
         self.output = Some(out);
         self.output_generation = next_generation;
         #[cfg(feature = "content-info")]
         {
             self.content_bytes = content_bytes;
+        }
+        #[cfg(feature = "computed-extras")]
+        {
+            self.extras_bytes = extras_bytes;
+            self.custom_props_bytes = custom_props_bytes;
+            self.custom_props_count = custom_props_count;
         }
         STATUS_OK
     }
@@ -164,6 +198,18 @@ impl KernelSession {
     #[cfg(feature = "content-info")]
     pub fn content_bytes(&self) -> &[u8] {
         &self.content_bytes
+    }
+
+    /// Session-owned `SCX1` byte slice (`computed-extras` feature).
+    #[cfg(feature = "computed-extras")]
+    pub fn extras_bytes(&self) -> &[u8] {
+        &self.extras_bytes
+    }
+
+    /// Session-owned `SCR1` byte slice (`computed-extras` feature).
+    #[cfg(feature = "computed-extras")]
+    pub fn custom_props_bytes(&self) -> &[u8] {
+        &self.custom_props_bytes
     }
 
     /// Copy of the UST1 side-table stream as bytes (little-endian words);
