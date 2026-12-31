@@ -251,15 +251,17 @@
  * the frame-viewport scroll only.
  *
  * M448 sticky-v1 kernel path: when the layout result's `sticky` Map carries the
- * `Symbol.for('air-layout.sticky-v1-solver')` facade (feature-on layout wasm
- * with the 4 additive `air_layout_sticky_*` exports), `computeStickyDisplacements`
- * builds per-node scroll/viewport rows from the same `resolveStickyScroll` /
- * `resolveStickyViewportSize` feeds and calls the kernel's scroll-only solve
- * (no reflow, no layout output change). The kernel table carries composed
- * ancestor-or-self totals, so `stickyPaintLayoutOf` applies them directly
- * instead of summing ancestors; the JS oracle above remains the fallback when
- * the exports are absent, the table does not cover every sticky node, or the
- * solve fails.
+ * `Symbol.for('air-layout.sticky-v1-solver')` facade (layout wasm with the 4
+ * additive `air_layout_sticky_*` exports, linked into the unified core),
+ * `computeStickyDisplacements` builds per-node scroll/viewport rows from the
+ * same `resolveStickyScroll` / `resolveStickyViewportSize` feeds and calls the
+ * kernel's scroll-only solve (no reflow, no layout output change). The kernel
+ * table carries composed ancestor-or-self totals, so `stickyPaintLayoutOf`
+ * applies them directly instead of summing ancestors. The kernel solver is the
+ * only authority once present: solver throws and malformed/incomplete tables
+ * fail the frame closed (`RustLayoutError` or `STICKY_KERNEL_ERROR`). The
+ * pure-JS formula only runs for hosts whose layout engine exposes no kernel
+ * sticky solver.
  *
  * Frame flow: viewport -> style resolve (full/incremental) -> layoutTree -> text layout -> kernel adapter buildPlan ->
  * texture upload -> renderer beginFrame/drawPlan/endFrame -> composite
@@ -334,10 +336,12 @@ function stickyFinite(value) {
 // facade to each layout result's `sticky` Map under this shared symbol
 // (non-enumerable, so wrapped engines and Map deep-equality are unaffected).
 // When present, `computeStickyDisplacements` feeds it per-node scroll/viewport
-// rows and paints the composed ancestor-or-self totals it returns; otherwise
-// the pure-JS oracle below stays in charge. Maps returned by the kernel path
-// carry `STICKY_COMPOSED_TOTALS` so `stickyPaintLayoutOf` applies totals
-// directly instead of summing ancestors again.
+// rows and paints the composed ancestor-or-self totals it returns. The kernel
+// solver is the sole authority for such frames: a solver throw or a malformed
+// table fails the frame closed. The pure-JS formula below only serves hosts
+// whose layout engine exposes no kernel sticky solver at all. Maps returned by
+// the kernel path carry `STICKY_COMPOSED_TOTALS` so `stickyPaintLayoutOf`
+// applies totals directly instead of summing ancestors again.
 const STICKY_SOLVER_SYMBOL = Symbol.for('air-layout.sticky-v1-solver');
 const STICKY_COMPOSED_TOTALS = Symbol.for('air-runtime.sticky-composed-totals');
 
@@ -348,7 +352,8 @@ function stickySolverOf(result) {
   let solver = null;
   try {
     solver = sideBand[STICKY_SOLVER_SYMBOL];
-  } catch (_stickySolverReadError) {
+  } catch (stickySolverReadError) {
+    if (isTypedKernelFault(stickySolverReadError)) throw stickySolverReadError;
     solver = null;
   }
   if (solver && solver.available === true && typeof solver.solve === 'function') return solver;
@@ -1415,6 +1420,7 @@ export const RUNTIME_KERNEL_ERROR_CODES = Object.freeze({
   INVALID_SOURCE: 'INVALID_SOURCE',
   DISPOSED: 'DISPOSED',
   KERNEL_UNAVAILABLE: 'KERNEL_UNAVAILABLE',
+  STICKY_KERNEL_ERROR: 'STICKY_KERNEL_ERROR',
 });
 
 export class RuntimeRenderPlanKernelError extends Error {
@@ -1474,6 +1480,50 @@ function isKernelTypedError(error) {
 
 function isCoreTypedError(error) {
   return error instanceof Error && error.name === 'RenderPlanCoreError' && typeof error.code === 'string';
+}
+
+// RPCS: typed kernel faults (style kernel resolver, layout kernel, render-plan
+// core) are never downgraded to silent null fallbacks by the runtime's
+// best-effort catches. Detection is name/code based so runtime.mjs keeps its
+// import surface unchanged (portable leaf, no air-style/air-layout imports).
+function isStyleKernelResolverFault(error) {
+  if (!error || (typeof error !== 'object' && typeof error !== 'function')) return false;
+  let name = null;
+  let code = null;
+  try {
+    name = error.name;
+  } catch (_styleFaultNameError) {
+    name = null;
+  }
+  try {
+    code = error.code;
+  } catch (_styleFaultCodeError) {
+    code = null;
+  }
+  if (name === 'StyleKernelResolverError') return true;
+  return typeof code === 'string' && code.startsWith('STYLE_KERNEL_RESOLVER_');
+}
+
+function isTypedKernelFault(error) {
+  if (!error || (typeof error !== 'object' && typeof error !== 'function')) return false;
+  let name = null;
+  let code = null;
+  try {
+    name = error.name;
+  } catch (_kernelFaultNameError) {
+    name = null;
+  }
+  try {
+    code = error.code;
+  } catch (_kernelFaultCodeError) {
+    code = null;
+  }
+  if (name === 'RustLayoutError' || name === 'RenderPlanKernelError'
+    || name === 'RenderPlanCoreError' || name === 'StyleKernelResolverError') {
+    return true;
+  }
+  return typeof code === 'string'
+    && (code.startsWith('AIR_LAYOUT_') || code.startsWith('STYLE_KERNEL_RESOLVER_'));
 }
 
 // M320 S3a: local kernel feature labels. The adapter RENDER_PLAN_CORE_FEATURE_NAME
@@ -2557,11 +2607,14 @@ export function createAirRuntime(deps) {
     if (styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getStyleRecordV2 === 'function') {
       // The resolver hook is authoritative: null/undefined means "no v2 record for
       // this node" (unresolved, non-element, or rev-0 unrepresentable). Node
-      // styleRecordV2 stamps are never consulted (S6-4a).
+      // styleRecordV2 stamps are never consulted (S6-4a). Typed style-kernel
+      // faults (e.g. a disposed facade) fail closed instead of reading as
+      // "no record".
       try {
         const words = styleResolver.getStyleRecordV2(node, pseudoKey);
         return words === undefined ? null : words;
-      } catch (_resolverV2LookupError) {
+      } catch (resolverV2LookupError) {
+        if (isStyleKernelResolverFault(resolverV2LookupError)) throw resolverV2LookupError;
         return null;
       }
     }
@@ -2712,8 +2765,10 @@ export function createAirRuntime(deps) {
       try {
         const hookTables = styleResolver.getStyleRecordV2SideTables();
         if (hookTables && typeof hookTables === 'object' && !sources.includes(hookTables)) sources.push(hookTables);
-      } catch (_resolverSideTablesV2Error) {
-        // Best-effort resolver hook; adopted result side tables still apply.
+      } catch (resolverSideTablesV2Error) {
+        // Typed style-kernel faults fail closed; a non-kernel provider error
+        // stays best-effort (adopted result side tables still apply).
+        if (isStyleKernelResolverFault(resolverSideTablesV2Error)) throw resolverSideTablesV2Error;
       }
     }
     // The adopted resolveTree / resolveDirty sideTablesV2 result is merged as an
@@ -3346,13 +3401,14 @@ export function createAirRuntime(deps) {
       }
     }
     if (discovered.size === 0) return null;
-    // M448: prefer the layout kernel's `sticky-v1` solver when the last layout
-    // result carried one (feature-on wasm). It re-solves the composed
+    // M448/RPCS: the layout kernel's `sticky-v1` solver is the sole authority
+    // when the last layout result carried one. It re-solves the composed
     // ancestor-or-self totals from the same per-node scroll/viewport feeds the
-    // JS oracle reads; any failure falls back to the JS oracle below.
+    // JS formula reads; a solver throw or broken table fails the frame closed
+    // (never a second set of positions from the JS formula). The JS formula
+    // below only serves hosts whose layout engine exposes no kernel solver.
     if (stickyKernelSolver) {
-      const viaKernel = computeStickyDisplacementsViaKernel(discovered, viewport);
-      if (viaKernel) return viaKernel;
+      return computeStickyDisplacementsViaKernel(discovered, viewport);
     }
     const displacements = new Map();
     for (const [node, meta] of discovered) {
@@ -3377,11 +3433,20 @@ export function createAirRuntime(deps) {
 
   // M448: kernel sticky-v1 path. Builds one scroll/viewport row per
   // discovered sticky node (from the same `resolveStickyScroll` /
-  // `resolveStickyViewportSize` feeds the JS oracle uses), calls the layout
+  // `resolveStickyViewportSize` feeds the JS formula uses), calls the layout
   // kernel's scroll-only solve, and returns the composed ancestor-or-self
-  // totals the kernel table carries. Returns null when the kernel table does
-  // not cover every discovered node or the solve fails, so the caller falls
-  // back to the JS oracle.
+  // totals the kernel table carries. Fail-closed: solver throws propagate
+  // (typed `RustLayoutError` / kernel errors rethrow as-is, anything else is
+  // wrapped as `STICKY_KERNEL_ERROR`) and a malformed or incomplete table
+  // throws `STICKY_KERNEL_ERROR`; there is no JS formula fallback here.
+  function stickyKernelTableError(message, cause) {
+    return runtimeKernelError(
+      `sticky-v1 kernel solver: ${message}`,
+      RUNTIME_KERNEL_ERROR_CODES.STICKY_KERNEL_ERROR,
+      { stage: 'sticky', cause },
+    );
+  }
+
   function computeStickyDisplacementsViaKernel(discovered, viewport) {
     const vp = viewport && typeof viewport === 'object' ? viewport : {};
     const frameScrollX = stickyFinite(Number(vp.scrollX)) ?? 0;
@@ -3393,8 +3458,9 @@ export function createAirRuntime(deps) {
       try {
         scroll = resolveStickyScroll(node, vp, meta);
         vpSize = resolveStickyViewportSize(node, vp, meta);
-      } catch (_stickyRowError) {
-        return null;
+      } catch (stickyRowError) {
+        if (isTypedKernelFault(stickyRowError)) throw stickyRowError;
+        throw stickyKernelTableError('sticky row inputs could not be resolved', stickyRowError);
       }
       const scrollX = scroll ? stickyFinite(Number(scroll.scrollX)) : null;
       const scrollY = scroll ? stickyFinite(Number(scroll.scrollY)) : null;
@@ -3412,13 +3478,20 @@ export function createAirRuntime(deps) {
     let solved = null;
     try {
       solved = stickyKernelSolver.solve(rows);
-    } catch (_stickySolveError) {
-      return null;
+    } catch (stickySolveError) {
+      if (isTypedKernelFault(stickySolveError)) throw stickySolveError;
+      throw stickyKernelTableError('solve threw', stickySolveError);
     }
-    if (!solved || typeof solved !== 'object' || !Array.isArray(solved.rows)) return null;
-    if (!solved.byNode || typeof solved.byNode.has !== 'function') return null;
+    if (!solved || typeof solved !== 'object' || !Array.isArray(solved.rows)) {
+      throw stickyKernelTableError('solve returned a malformed table (no rows array)', solved);
+    }
+    if (!solved.byNode || typeof solved.byNode.has !== 'function') {
+      throw stickyKernelTableError('solve returned a malformed table (no byNode index)', solved);
+    }
     for (const node of discovered.keys()) {
-      if (!solved.byNode.has(node)) return null;
+      if (!solved.byNode.has(node)) {
+        throw stickyKernelTableError('solve table does not cover every sticky node', null);
+      }
     }
     const out = new Map();
     for (let i = 0; i < solved.rows.length; i += 1) {
@@ -5281,7 +5354,10 @@ export function createAirRuntime(deps) {
       let expanded = null;
       try {
         expanded = styleResolver.expandDirty(frameDirtyRecords, { viewport, timestamp });
-      } catch (_expandDirtyError) {
+      } catch (expandDirtyError) {
+        // Typed style-kernel faults (e.g. a disposed facade) must fail the
+        // frame closed; swallowing them would silently drop dirty fan-out.
+        if (isStyleKernelResolverFault(expandDirtyError)) throw expandDirtyError;
         expanded = null;
       }
       if (Array.isArray(expanded) && expanded.length > 0) {
@@ -5710,7 +5786,10 @@ export function createAirRuntime(deps) {
       let stickyDisplacements = null;
       try {
         stickyDisplacements = computeStickyDisplacements(viewport);
-      } catch (_stickyError) {
+      } catch (stickyError) {
+        // RPCS: sticky kernel faults fail the frame closed instead of painting
+        // unscrolled / JS-formula positions.
+        if (isTypedKernelFault(stickyError)) throw stickyError;
         stickyDisplacements = null;
       }
       stickyModelSnapshot = stickyDisplacements;
