@@ -14,6 +14,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import { createFakePlatform, createMockGL2 } from './helpers.mjs';
 import {
   InlineCoreAdapterError,
   getInlineCoreAdapterProvider,
@@ -35,6 +40,7 @@ const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', impo
 const wasmBytes = new Uint8Array(fs.readFileSync(WASM_URL));
 const wasmInstance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {});
 const wasmExports = wasmInstance.exports;
+const unifiedCore = loadCoreWasm({ wasmBytes, abi: 5 });
 
 // Markup carries no inline `style` attribute: parsing an inline style needs the
 // kernel provider, and these tests deliberately start with no provider bound.
@@ -196,4 +202,50 @@ test('M166 registry construction without any configured SVG core still fails clo
     decodeImage: null,
     timers: null,
   });
+});
+
+test('M166 default createAir1RuntimeAssembly serializes inline CSSOM cssText and restores provider on dispose', async () => {
+  configureCore();
+  setInlineCoreAdapterProvider(null);
+  const platform = createFakePlatform({ gl: createMockGL2({}), viewport: { width: 300, height: 200, dpr: 1 } });
+  const handle = createAir1RuntimeAssembly({
+    platform,
+    html: '<div><svg width="32" height="32" viewBox="0 0 32 32">'
+      + '<rect width="32" height="32" fill="#ff0000"/></svg></div>',
+    precompiledRules: bakeCssTextsToPrecompiledTable([]).bytes,
+    unifiedCore,
+    fontAsset: encodeFontAsset({
+      unitsPerEm: 1000,
+      fontSizePx: 1000,
+      ascenderUnits: 800,
+      descenderUnits: 200,
+      lineGapUnits: 40,
+      xHeightUnits: 500,
+      faceIndex: 0,
+      fontHash: 0x0badf00d,
+      codePoints: [0x20, 0x41],
+      advancesUnits: [250, 620],
+      kernPairsUnits: [],
+      coverageIntervals: [{ start: 0x20, end: 0x7e }],
+    }),
+  });
+  try {
+    assert.notEqual(getInlineCoreAdapterProvider(), null, 'default assembly binds the inline provider');
+    const ready = await handle.ready;
+    assert.equal(ready.ok, true, `assembly ready: ${ready.error && ready.error.message}`);
+    assert.ok(handle.svgResources, 'assembly svg loader is active');
+    assert.equal(handle.getStats().svg.requested, 1);
+    assert.equal(handle.getStats().svg.loaded, 1);
+    const svg = handle.doc.querySelector('svg');
+    assert.ok(svg, 'inline svg element is present');
+    svg.style.cssText = 'color: red; margin: 1px 2px';
+    assert.equal(
+      svg.style.cssText,
+      'color: red; margin-top: 1px; margin-right: 2px; margin-bottom: 1px; margin-left: 2px',
+      'inline CSSOM cssText serializes through the kernel',
+    );
+  } finally {
+    handle.dispose();
+  }
+  assert.equal(getInlineCoreAdapterProvider(), null, 'dispose restores the previous provider');
 });

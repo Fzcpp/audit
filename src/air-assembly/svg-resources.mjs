@@ -209,6 +209,8 @@ export function stampAssemblySvgBridge(target, svgResourceOf) {
  * @param {function} [options.decodeImage] `(srcOrBytes, meta?) => Promise<{image,width,height}>`
  * @param {object} [options.svgOptions] normalized `options.svg` config
  * @param {object} [options.viewport] initial viewport `{ width, height, dpr }`
+ * @param {object|null} [options.inlineCore] explicit `null` opts out of the
+ *   loader's inline core provider install (assembly `inlineCore: null` scope)
  * @returns {object} loader facade `{ active, registry, resourceMap, svgResourceOf, load, sync, getStats, dispose }`
  */
 export function createAssemblySvgResources(options = {}) {
