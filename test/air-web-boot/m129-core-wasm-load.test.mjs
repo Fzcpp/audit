@@ -500,7 +500,7 @@ test('M418/M442/M518 committed audit_core.wasm dist-v5 (ABI v5 / caps 0x7ffffffe
     assert.equal(boot.core.capabilities, 0x7ffffffe);
     assert.equal(boot.core.exports.air_core_abi_version(), 5);
     assert.equal(boot.core.exports.air_core_capabilities(), 0x7ffffffe);
-    assert.ok(Object.keys(boot.core.exports).length >= 280, 'ABI v5 export surface (277 functions + memory + linker globals)');
+    assert.ok(Object.keys(boot.core.exports).length >= 291, 'ABI v5 export surface (288 functions + memory + linker globals)');
     assert.ok(boot.core.memory && typeof boot.core.memory.buffer.byteLength === 'number');
     assert.equal(stubAssembly.instances[0].record.options.unifiedCore, boot.core);
     const diag = boot.getDiagnostics().core;

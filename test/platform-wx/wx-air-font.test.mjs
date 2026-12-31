@@ -156,7 +156,7 @@ const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code 
 test('happy path: preloaded committed dist-v5 coreExports yields genuine AirFontShaper from the unified core namespace', async () => {
   assert.equal(WX_AIR_FONT_SCHEMA_VERSION, 'audit-wx-air-font/1');
   // M186/M223/M232/M256/M386/M446/M518: the unified audit-core family profile
-  // (ABI 5 only = 278 required / 280 allowed; probe-selected) is the only font
+  // (ABI 5 only = 289 required / 291 allowed; probe-selected) is the only font
   // wasm profile.
   assert.equal(WX_AIR_FONT_CORE_PROFILE, 'audit-core');
   assert.equal(WX_AIR_FONT_CORE_PACKAGE_PATH, 'audit-wasm/audit_core.wasm');

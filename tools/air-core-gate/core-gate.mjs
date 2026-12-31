@@ -5,7 +5,7 @@
 //   2. zero imports (any kind, incl. imported memories/functions/globals/tables)
 //   3. exactly one memory in total (imported + defined), memory32, not shared
 //   4. expected export set: the ABI 5 pinned names in EXPECTED_EXPORTS
-//      (280 entries = 277 functions + memory + __data_end + __heap_base /
+//      (291 entries = 288 functions + memory + __data_end + __heap_base /
 //      abi 5 / caps 0x7ffffffe; exact single surface, no optional group),
 //      compared by name AND kind; missing / extra / kind-mismatch /
 //      duplicates all fail. M483 S5-7a: the ABI 1-4 profiles are retired —
@@ -118,15 +118,17 @@ function fnEntries(names) {
   return names.map((name) => ({ name, kind: 'function' }));
 }
 
-// The pinned unified-core export surface (ABI 5 / dist-v5: 280 entries =
-// 277 functions + memory + __data_end + __heap_base). Composition:
+// The pinned unified-core export surface (ABI 5 / dist-v5: 291 entries =
+// 288 functions + memory + __data_end + __heap_base). Composition:
 //   core   2  air_core_abi_version, air_core_capabilities
 //   arena  7  air_arena_* (handoff registry)
 //   layout 53 air_layout_*  (44 v3 + 5 text-layout-v1 + 4 sticky-v1)
-//   style  58 air_style_*   (20 v4 + 8 selector-parse + 5 selector-query +
-//                            11 values-parse + 11 inline-parse + 2
-//                            clip-geometry-box refbox map + linked test probe
-//                            air_style_clip_parse_box_kind)
+//   style  69 air_style_*   (20 v4 + 8 selector-parse + 5 selector-query +
+//                            11 values-parse + 9 values-parse-ext + 11
+//                            inline-parse + 3 inline-parse-ext + 2
+//                            clip-geometry-box refbox map; the test probe
+//                            air_style_clip_parse_box_kind is behind
+//                            clip-parse-box-probe and not compiled in)
 //   render 101 air_render_* (73 v4 + 4 S2f + 3 S2i + 2 GEOM-1 + 3 COMP-1 +
 //                            3 GEOM-2 + 3 COMP-1a + 3 COMP-1b + 7 COMP-1d)
 //   font   18 fs_*          (15 + 3 atlas-plan)
@@ -212,7 +214,6 @@ export const EXPECTED_EXPORTS = Object.freeze([
   ]),
   ...fnEntries([
     'air_style_abi_version',
-    'air_style_clip_parse_box_kind',
     'air_style_clip_refbox_map_len',
     'air_style_clip_refbox_map_ptr',
     'air_style_errors_ptr',
@@ -258,6 +259,15 @@ export const EXPECTED_EXPORTS = Object.freeze([
     'air_style_value_text_ptr',
     'air_style_value_text_len',
     'air_style_value_error_code',
+    'air_style_value_parse_shadow_list',
+    'air_style_value_parse_font_style',
+    'air_style_value_parse_gradient',
+    'air_style_value_parse_object_position',
+    'air_style_value_parse_background_position',
+    'air_style_value_parse_background_size',
+    'air_style_value_parse_clip_path',
+    'air_style_value_parse_animation_shorthand',
+    'air_style_value_parse_transition_shorthand',
     'air_style_inline_abi_version',
     'air_style_inline_parse_css_text',
     'air_style_inline_set_property',
@@ -269,6 +279,9 @@ export const EXPECTED_EXPORTS = Object.freeze([
     'air_style_inline_text_pool_ptr',
     'air_style_inline_text_pool_len',
     'air_style_inline_error_code',
+    'air_style_inline_serialize_entries',
+    'air_style_inline_serialize_result_ptr',
+    'air_style_inline_serialize_result_len',
   ]),
   ...fnEntries([
     'air_render_abi_version',
@@ -442,7 +455,7 @@ export const EXPECTED_EXPORTS = Object.freeze([
   Object.freeze({ name: '__heap_base', kind: 'global' }),
 ].map((e) => Object.freeze({ name: e.name, kind: e.kind, namespace: namespaceOf(e.name) })));
 
-export const EXPECTED_EXPORT_COUNT = EXPECTED_EXPORTS.length; // 280
+export const EXPECTED_EXPORT_COUNT = EXPECTED_EXPORTS.length; // 291
 
 /** Default (unversioned) expected table: the ABI 5 surface. */
 export const EXPECTED_EXPORTS_V5 = EXPECTED_EXPORTS;
@@ -1499,8 +1512,8 @@ async function runAbiProbe(bytes, parsedExports, profile) {
 }
 
 // Evaluate the full gate. Options:
-//   abi        core ABI profile; only 5 (the default) is accepted (280
-//              exports = 277 functions + 3 linker / abi 5 / caps 0x7ffffffe);
+//   abi        core ABI profile; only 5 (the default) is accepted (291
+//              exports = 288 functions + 3 linker / abi 5 / caps 0x7ffffffe);
 //              retired ABI 1-4 values throw a TypeError
 //   expected   normalized expected list (default: profile's pinned table)
 //   inputLabel short label stored in the report (default 'input.wasm')

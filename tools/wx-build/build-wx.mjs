@@ -9,7 +9,7 @@
 //   `__AUDIT_WX_AIR_ENGINE__`）、`audit-wasm` 子包（M186 单一统一核心
 //   audit_core.wasm + audit_core.wasm.br 孪生 + 极小 game.js 占位），执行 AIR1
 //   引擎级零模板 boot 预热（bootWxAuditEngine：经 wx-wasm-loader 的 audit-core
-//   profile 单次实例化 ABI v5 统一核心（278 必需导出），plain 失败回退 .wasm.br，双缺失/
+//   profile 单次实例化 ABI v5 统一核心（289 必需导出），plain 失败回退 .wasm.br，双缺失/
 //   ABI 不符 fail-closed；不触碰模板/IR/旧 kernel 会话），随后才加载各游戏分包。
 // - 每个游戏分包 games/<id>/：package.bin（AIR1 容器原样入包，不压缩/不 JSON 化）
 //   + game.js（AIR1 薄工厂：从全局槽惰性取引擎，不跨分包 require，顶层零副作用）
@@ -26,8 +26,8 @@
 //   crates/audit-core/dist-v5 或显式核心覆盖（auditWasmOverrides / coreWasmPath /
 //   coreBrWasmPath）；--wasm 仅可指向 audit_core.wasm[.br] 且 --wasm-out 必须匹配
 //   规范路径，任何其他 wasm source/dest/wasmUrl 一律 fail-closed 拒绝
-//   （WX_BUILD_INVALID_WASM_URL）。plan 阶段校验探针 ABI exports（ABI 5 唯一 278 必需
-//   / 280 允许）/ 0 imports / core ABI / br 孪生逐字节一致。
+//   （WX_BUILD_INVALID_WASM_URL）。plan 阶段校验探针 ABI exports（ABI 5 唯一 289 必需
+//   / 291 允许）/ 0 imports / core ABI / br 孪生逐字节一致。
 // - 默认（唯一真实构建，M341）：始终打包引擎 bundle（默认入口
 //   tools/wx-build/engine-entry.mjs；也可 --engine-entry/--engine-bundle 指定）
 //   并强制 stage 规范统一核心对；不允许无 wasm 的真实构建。探针-only 构建
@@ -165,8 +165,8 @@ const AUDIT_CORE_DIST = Object.freeze({
   packagePath: WX_ENTRY_AUDIT_CORE_WASM_PATHS.core,
   packageBrPath: WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr,
   // M446: the default unified core is the ABI v5 artifact built from
-  // crates/audit-core with feature `abi-v5` (abi 5, caps 0x7ffffffe; 278 required
-  // exports, 280 allowed names including __data_end/__heap_base; 277 functions
+  // crates/audit-core with feature `abi-v5` (abi 5, caps 0x7ffffffe; 289 required
+  // exports, 291 allowed names including __data_end/__heap_base; 288 functions
   // + memory; flipped from dist-v4 by M446).
   distRel: ['crates', 'audit-core', 'dist-v5', 'audit_core.wasm'],
   distBrRel: ['crates', 'audit-core', 'dist-v5', 'audit_core.wasm.br'],
@@ -234,7 +234,7 @@ const CANONICAL_AUDIT_WASM_SOURCE_MAP = new Map([
 const AUDIT_CORE_ALLOWED_EXPORTS = new Set(AUDIT_CORE_EXPORTS);
 
 // M485 (S5-7b): the audit-core build contract is ABI 5 only (dist-v5, the
-// M446 default staged artifact): 278 required / 280 allowed exports, caps
+// M446 default staged artifact): 289 required / 291 allowed exports, caps
 // known+required 0x7ffffffe. ABI 4 (dist-v4) and older cores fail closed on the
 // export surface and the air_core_abi_version() probe.
 const AUDIT_CORE_ABI_CONTRACT = Object.freeze({
@@ -2051,7 +2051,7 @@ function resolveCoreWasmOverride(options, key) {
 // M186/M232/M256/M386/M418/M485 fail-closed build-time validation of the
 // unified core pair (ABI 5 only, the default staged artifact is dist-v5):
 //   - plain wasm compiles, 0 imports, audit-core ABI 5 profile surface:
-//     278 required / 280 allowed (275 namespace exports incl. the 84 additive
+//     289 required / 291 allowed (286 namespace exports incl. the 95 additive
 //     v5 slice exports, caps known+required 0x7ffffffe);
 //   - ABI probe: air_core_abi_version() is 5 and air_core_capabilities()
 //     satisfies the ABI 5 known/required capability contract (ABI 4 dist-v4
@@ -3172,7 +3172,7 @@ export function usageText() {
     'sourced from crates/audit-core/dist-v5 or an explicit core override',
     '(options.auditWasmOverrides {core, coreBr} / coreWasmPath / coreBrWasmPath).',
     'Every default real build (engine bundle) always stages ONLY that pair and',
-    'validates the ABI v5 export surface (278 required) / 0 imports / core ABI /',
+    'validates the ABI v5 export surface (289 required) / 0 imports / core ABI /',
     'byte-identical .wasm.br twin fail-closed in plan; stageAuditWasm:false is',
     'rejected in real builds. --probe-only evidence/test builds stage no wasm',
     'unless the canonical core is explicitly requested (stageAuditWasm:true, a',
@@ -3263,7 +3263,7 @@ export function usageText() {
     'other wasm source/destination is rejected fail-closed), runs the shared',
     'AIR1 engine-level zero-template boot prewarm (bootWxAuditEngine:',
     'wx-wasm-loader audit-core profile single instantiation of the',
-    'ABI v5 unified core (278 required exports); plain .wasm first, .wasm.br twin fallback,',
+    'ABI v5 unified core (289 required exports); plain .wasm first, .wasm.br twin fallback,',
     'fail-closed on missing both / ABI mismatch; no kernel session, no',
     'templates) and logs "[audit-wx-engine] boot prewarm ok bootPrewarmMs=...',
     'wasmCoreMs=... moduleLoadMs=... clock=..."; only then does it load',
