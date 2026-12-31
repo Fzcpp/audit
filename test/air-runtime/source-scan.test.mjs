@@ -6,11 +6,6 @@ import path from 'node:path';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = path.resolve(TEST_DIR, '../../src/air-runtime');
-const ORACLE_DIR = path.join(TEST_DIR, 'oracle');
-
-function readOracle(file) {
-  return readFileSync(path.join(ORACLE_DIR, file), 'utf8');
-}
 
 function readSource(file) {
   return readFileSync(path.join(SRC_DIR, file), 'utf8');
@@ -137,24 +132,28 @@ test('runtime.mjs render-plan kernel-mode graph: core adapter import contract (n
 });
 
 test('render-plan production sampling routes through the anim kernel adapter; JS sampler stays test-oracle only', () => {
-  // M482: the JS planner body (and its sampling site) lives in the test oracle.
-  const renderPlan = readOracle('render-plan-oracle.mjs');
+  // M596: the retired JS planner copy is deleted; production planning lives in
+  // render-plan-core.mjs and the sampler module is render-plan-anim-records.mjs.
+  const renderPlanCoreSrc = readSource('render-plan-core.mjs');
+  const runtime = readSource('runtime.mjs');
+  const index = readSource('index.mjs');
   const animRecords = readSource('render-plan-anim-records.mjs');
   const adapter = readSource('anim-kernel-adapter.mjs');
-  assert.match(renderPlan, /from '\.\.\/\.\.\/\.\.\/src\/air-runtime\/anim-kernel-adapter\.mjs'/);
-  assert.match(renderPlan, /\bsampleAnimatedStyleViaCore\b/);
+  assert.match(renderPlanCoreSrc, /from '\.\/anim-kernel-adapter\.mjs'/);
+  assert.match(runtime, /from '\.\/render-plan-core\.mjs'/);
+  assert.match(runtime, /\bcreateRenderPlanCoreAdapter\b/);
   assert.match(animRecords, /from '\.\/anim-kernel-adapter\.mjs'/);
   assert.match(animRecords, /\bcreateAnimTransitionRegistry\b/);
   assert.match(animRecords, /\bsetAnimKernelAdapter\b/);
-  // The pure-JS sampler is defined/exported for the test oracle only: the
-  // single definition lives in the anim-records leaf and no production call
-  // site (`sampleAnimatedStyle(`) remains in render-plan.mjs.
+  // The pure-JS sampler is defined/exported in the anim-records leaf; production
+  // render-plan-core.mjs and runtime.mjs must not call it directly.
   const jsCalls = animRecords.match(/\bsampleAnimatedStyle\s*\(/g) || [];
   assert.equal(jsCalls.length, 1, 'only the JS oracle definition remains (no production call sites)');
-  assert.doesNotMatch(renderPlan, /\bsampleAnimatedStyle\s*\(/);
+  assert.doesNotMatch(renderPlanCoreSrc, /\bsampleAnimatedStyle\s*\(/);
+  assert.doesNotMatch(runtime, /\bsampleAnimatedStyle\s*\(/);
   assert.match(animRecords, /export function createTransitionRegistryOracle\b/);
   assert.match(animRecords, /export function createTransitionRegistry\b/);
-  assert.match(renderPlan, /export \{[^}]*\bcreateTransitionRegistry\b[^}]*\}/);
+  assert.match(index, /export \* from '\.\/render-plan-anim-records\.mjs'/);
   assert.match(adapter, /from '\.\.\/air-kernel-core\/capability-router\.mjs'/);
   assert.match(adapter, /from '\.\.\/air-kernel-core\/core-loader\.mjs'/);
   assert.match(adapter, /ANIM_KERNEL_CAPABILITY/);

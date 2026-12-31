@@ -9,7 +9,7 @@
  *     adapter installed with `setAnimKernelAdapter` (boot.mjs and wx-air-boot
  *     bind the same loaded core).
  *
- * The committed ABI v3 core (`crates/audit-core/dist-v3/audit_core.wasm`) is
+ * The committed ABI v5 core (`crates/audit-core/dist-v5/audit_core.wasm`) is
  * loaded through the existing `src/air-kernel-core` loader: tests never take a
  * parallel wasm loading path, and no JS metric/sampling fallback is revived.
  */
@@ -24,15 +24,15 @@ import { createAnimKernelAdapter } from '../../src/air-runtime/anim-kernel-adapt
 import {
   getAnimKernelAdapter,
   setAnimKernelAdapter,
-} from '../air-runtime/oracle/render-plan-oracle.mjs';
+} from '../../src/air-runtime/render-plan-anim-records.mjs';
 
 export const TEST_CORE_V3_WASM_URL = new URL(
-  '../../crates/audit-core/dist-v3/audit_core.wasm',
+  '../../crates/audit-core/dist-v5/audit_core.wasm',
   import.meta.url,
 );
 
 export const TEST_CORE_V4_WASM_URL = new URL(
-  '../../crates/audit-core/dist-v4/audit_core.wasm',
+  '../../crates/audit-core/dist-v5/audit_core.wasm',
   import.meta.url,
 );
 
@@ -41,7 +41,7 @@ export function readTestCoreV4WasmBytes() {
 }
 
 export function loadTestUnifiedCoreV4() {
-  return loadCoreWasm({ wasmBytes: readTestCoreV4WasmBytes(), abi: 4 });
+  return loadCoreWasm({ wasmBytes: readTestCoreV4WasmBytes(), abi: 5 });
 }
 
 export function readTestCoreV3WasmBytes() {
@@ -49,7 +49,7 @@ export function readTestCoreV3WasmBytes() {
 }
 
 export function loadTestUnifiedCoreV3() {
-  return loadCoreWasm({ wasmBytes: readTestCoreV3WasmBytes(), abi: 3 });
+  return loadCoreWasm({ wasmBytes: readTestCoreV3WasmBytes(), abi: 5 });
 }
 
 /** Install the module-level SVG unified-core binding; returns a cleanup hook. */

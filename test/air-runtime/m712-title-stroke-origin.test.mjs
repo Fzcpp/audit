@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 
 // Batch parity is covered by the air-render m712 suite (createInstanceFields
 // resolves the same token to [12.5, 52]); here we pin the live air-runtime
-// origin helpers, pack path, and the relocated test oracle planner.
+// origin helpers, pack path, and live kernel plan item emission.
 import {
   RENDER_KIND,
   INSTANCE_STRIDE_FLOATS,
@@ -17,10 +17,122 @@ import {
   normalizeStyle,
   normalizeTransformOriginRecord,
   resolveTransformOriginPx,
+  createRenderPlanCoreAdapter,
 } from '../../src/air-runtime/index.mjs';
-import {
-  buildRenderPlan,
-} from './oracle/render-plan-oracle.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { encodeStyleRecordV2, STYLE_V2_ENUM } from '../../src/air-contracts/style-record-v2.mjs';
+import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { encodeUst1, decodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
+
+const M712_CORE = loadCoreWasm({
+  wasmBytes: new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  abi: 5,
+});
+
+function f32BitsOf(v) {
+  return new Uint32Array(new Float32Array([v]).buffer)[0] >>> 0;
+}
+
+// UST1 transform-row length units: 0 unset / 1 px / 2 percent; units 3..9
+// (em/rem/vw/vh/...) resolve to 0 px in the kernel. Center/edge keywords are
+// staged as their equivalent percentages so the kernel resolves them against
+// the item box.
+function originAxisLength(token, axis) {
+  if (typeof token === 'number') return Number.isFinite(token) ? { unit: 1, value: Math.fround(token) } : { unit: 1, value: 0 };
+  if (typeof token !== 'string') return { unit: 1, value: 0 };
+  const t = token.trim().toLowerCase();
+  if (t === 'center') return { unit: 2, value: 50 };
+  if (axis === 'x') {
+    if (t === 'left') return { unit: 2, value: 0 };
+    if (t === 'right') return { unit: 2, value: 100 };
+  } else {
+    if (t === 'top') return { unit: 2, value: 0 };
+    if (t === 'bottom') return { unit: 2, value: 100 };
+  }
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)?$/.exec(t);
+  if (!m) return { unit: 1, value: 0 };
+  const v = Number(m[1]);
+  if (!Number.isFinite(v)) return { unit: 1, value: 0 };
+  return (!m[2] || m[2] === 'px') ? { unit: 1, value: Math.fround(v) } : { unit: 2, value: Math.fround(v) };
+}
+
+function buildKernelPlan(input) {
+  const adapter = createRenderPlanCoreAdapter({ exports: M712_CORE.exports, memory: M712_CORE.memory });
+  try {
+    const st = createSideTables();
+    const styleOfRaw = typeof input.styleOf === 'function' ? input.styleOf : () => null;
+    const extrasOfRaw = typeof input.boxExtrasOf === 'function' ? input.boxExtrasOf : null;
+    const cache = new Map();
+
+    const infoFor = (rawStyle, extras) => {
+      const s = (rawStyle && typeof rawStyle === 'object') ? rawStyle : {};
+      const ex = (extras && typeof extras === 'object') ? extras : {};
+      const fields = { display: 'block' };
+      if (typeof s.opacity === 'number') fields.opacity = s.opacity;
+      const row = encodeStyleRecordV2(fields);
+      row[1] = STYLE_V2_ENUM.display[s.display] ?? 2;
+      const bg = Array.isArray(s.bgColor) ? s.bgColor : [0, 0, 0, 0];
+      for (let i = 0; i < 4; i += 1) row[89 + i] = f32BitsOf(bg[i] || 0);
+      const originToken = s.transformOrigin !== undefined && s.transformOrigin !== null ? s.transformOrigin : ex.transformOrigin;
+      const normOrigin = normalizeTransformOriginRecord(originToken ?? null);
+      const transform = Array.isArray(s.transform) ? s.transform.slice() : [1, 0, 0, 1, 0, 0];
+      if (s.transform || normOrigin) {
+        st.transforms.push({
+          matrix: transform.map((v) => Math.fround(Number(v) || 0)),
+          originX: normOrigin ? originAxisLength(normOrigin.x, 'x') : { unit: 0, value: 0 },
+          originY: normOrigin ? originAxisLength(normOrigin.y, 'y') : { unit: 0, value: 0 },
+          originZ: { unit: 0, value: 0 },
+          translatePercentX: 0,
+          translatePercentY: 0,
+          translatePercentCrossX: 0,
+          translatePercentCrossY: 0,
+          perspective: { unit: 0, value: 0 },
+        });
+        row[110] = st.transforms.length;
+      }
+      return { row, origin: normOrigin ? { ...normOrigin } : null };
+    };
+
+    const nodeInfo = (node) => {
+      if (!cache.has(node)) cache.set(node, infoFor(styleOfRaw(node), extrasOfRaw ? extrasOfRaw(node) : null));
+      return cache.get(node);
+    };
+    const pseudoList = Array.isArray(input.pseudoElements)
+      ? input.pseudoElements.map((p) => {
+          const info = infoFor(p.style, p.boxExtras);
+          return { ...p, styleRecordV2: info.row, __origin: info.origin };
+        })
+      : null;
+
+    const preWalk = (n) => {
+      if (!n || typeof n !== 'object') return;
+      nodeInfo(n);
+      for (const child of (Array.isArray(n.childNodes) ? n.childNodes : [])) preWalk(child);
+    };
+    preWalk(input.root);
+
+    const ust1Bytes = encodeUst1({ tables: st, strings: [], styleCount: 0 }, { canonical: false });
+    const tablesV2 = decodeUst1(ust1Bytes);
+
+    const res = adapter.buildPlan({
+      ...input,
+      viewport: { dpr: 1, ...(input.viewport || {}) },
+      styleRecordV2Of: (node, pseudo) => {
+        if (pseudo && pseudoList) {
+          const found = pseudoList.find((p) => p.originNode === node && p.pseudo === pseudo);
+          if (found) return found.styleRecordV2;
+        }
+        return nodeInfo(node).row;
+      },
+      styleRecordV2SideTables: tablesV2,
+      ...(pseudoList ? { pseudoElements: pseudoList } : {}),
+    });
+
+    return res.plan;
+  } finally {
+    adapter.dispose();
+  }
+}
 
 // M712 round-2 (review rev-m712-r2 P2): the resolver's CSS-default center
 // transform-origin token must reach the shader on the LIVE render-plan paint
@@ -29,7 +141,8 @@ import {
 // about the box center (50% 50%); the plan path used to drop the token in
 // `normalizeBoxExtras` and hard-write `aMatLoc2.zw = [0, 0]`, pivoting about
 // the top-left (~13px left). These tests pin the full
-// resolver-token -> extras -> style -> item -> packed-instance chain.
+// resolver-token -> extras -> style row -> staged UST1 transform row ->
+// kernel item/matrix/origin -> packed-instance chain.
 const TAN = Math.tan((-18 * Math.PI) / 180);
 const SKEW_MATRIX = [1, 0, TAN, 1, 0, 5]; // skewX(-18deg) + translateY(5px at 100px font)
 const CENTER_ORIGIN = { x: '50%', y: '50%', z: null };
@@ -65,7 +178,7 @@ function applyVertex(rect, matrix, originPx, localX, localY) {
 function buildSlashPlan(extrasOrigin) {
   const slash = { nodeId: 2, tagName: 'SPAN', childNodes: [] };
   const root = { nodeId: 1, tagName: 'DIV', childNodes: [slash] };
-  const plan = buildRenderPlan({
+  const plan = buildKernelPlan({
     root,
     styleOf: (node) => (node === slash
       ? { bgColor: [1, 1, 1, 1], transform: SKEW_MATRIX.slice() }
@@ -140,21 +253,21 @@ test('M712: resolveTransformOriginPx mirrors batch originTokenPx across producer
   assert.deepEqual(normalizeTransformOriginRecord({ x: 'left', y: 'top', junk: 1 }), { x: 'left', y: 'top' });
 });
 
-test('M712: buildRenderPlan carries the center origin onto the slash item and packs aMatLoc2.zw non-zero', () => {
+test('M712: kernel plan carries the center origin onto the slash item and packs aMatLoc2.zw non-zero', () => {
   const { plan } = buildSlashPlan(CENTER_ORIGIN);
   assert.equal(plan.items.length, 1);
   const item = plan.items[0];
   assert.equal(item.kind, RENDER_KIND.BOX);
-  assert.deepEqual(item.rect, [375.2, 10, 25, 104]);
-  closeArray(item.matrix, SKEW_MATRIX);
-  assert.deepEqual(item.transformOrigin, CENTER_ORIGIN, 'the extras token must survive onto the emitted item');
+  closeArray(item.rect, [375.2, 10, 25, 104], 1e-4);
+  closeArray(item.matrix, SKEW_MATRIX, 1e-6);
+  closeArray(item.originPx, [12.5, 52], 1e-9);
 
   const fields = renderPlanItemToInstanceFields(item);
-  closeArray(fields.aMatLoc1, [1, 0, TAN, 1]);
+  closeArray(fields.aMatLoc1, [1, 0, TAN, 1], 1e-6);
   closeArray(fields.aMatLoc2, [0, 5, 12.5, 52], 1e-9);
 
   const packed = packRenderPlan(plan);
-  closeArray(slotOf(packed.buffer, 0, 'aMatLoc1'), [1, 0, TAN, 1]);
+  closeArray(slotOf(packed.buffer, 0, 'aMatLoc1'), [1, 0, TAN, 1], 1e-6);
   closeArray(slotOf(packed.buffer, 0, 'aMatLoc2'), [0, 5, 12.5, 52], 1e-9);
 });
 
@@ -166,13 +279,14 @@ test('M712: center-pivot shader math keeps the slash center fixed (top-left pivo
 
   // The box center is the pivot: it maps to itself (+ the translateY baked into the matrix).
   const center = applyVertex(item.rect, item.matrix, originPx, 12.5, 52);
-  closeArray(center, [375.2 + 12.5, 10 + 52 + 5], 1e-9);
+  closeArray(center, [Math.fround(375.2) + 12.5, 10 + 52 + 5], 1e-9);
 
   // Top-left pivot (legacy [0, 0] slots): the same center lands ~13.5px left —
   // the exact defect this fix removes (tan(18deg) * 52 ≈ 16.9 - ... on the slash height).
   const legacy = applyVertex(item.rect, item.matrix, [0, 0], 12.5, 52);
   const shift = center[0] - legacy[0];
-  assert.ok(Math.abs(shift - Math.abs(TAN) * 52) < 1e-9, `expected center-vs-legacy shift ~${Math.abs(TAN) * 52}, got ${shift}`);
+  const expectedShift = Math.abs(Math.fround(TAN)) * 52;
+  assert.ok(Math.abs(shift - expectedShift) < 1e-6, `expected center-vs-legacy shift ~${expectedShift}, got ${shift}`);
   assert.ok(shift > 13, 'the legacy top-left pivot must be materially (~13px) left of the center pivot');
 
   // The resolved pivot equals the resolver-level center of the 25x104 box
@@ -182,10 +296,11 @@ test('M712: center-pivot shader math keeps the slash center fixed (top-left pivo
 
 test('M712: explicit left-top origin packs aMatLoc2.zw = [0, 0] while the center default packs non-zero', () => {
   const explicit = buildSlashPlan({ x: '0%', y: '0%', z: null }).plan.items[0];
-  assert.deepEqual(explicit.transformOrigin, { x: '0%', y: '0%', z: null });
+  assert.equal(Object.prototype.hasOwnProperty.call(explicit, 'originPx'), false, 'zero origin is omitted by the kernel');
   closeArray(renderPlanItemToInstanceFields(explicit).aMatLoc2, [0, 5, 0, 0], 1e-9);
 
   const centered = buildSlashPlan(CENTER_ORIGIN).plan.items[0];
+  closeArray(centered.originPx, [12.5, 52], 1e-9);
   closeArray(renderPlanItemToInstanceFields(centered).aMatLoc2, [0, 5, 12.5, 52], 1e-9);
 });
 
@@ -193,6 +308,7 @@ test('M712: absent origin keeps items token-free and packed slots byte-identical
   const { plan } = buildSlashPlan(null);
   const item = plan.items[0];
   assert.equal(Object.prototype.hasOwnProperty.call(item, 'transformOrigin'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(item, 'originPx'), false);
   closeArray(renderPlanItemToInstanceFields(item).aMatLoc2, [0, 5, 0, 0], 1e-9);
 
   // Hand-built legacy item (no origin field at all): historical behavior preserved exactly.
@@ -220,7 +336,7 @@ test('M712: glyph items never carry the element origin (sub-rect pivot would be 
   const textNode = { nodeType: 3, nodeId: 10, textContent: '/' };
   const slash = { nodeId: 2, tagName: 'SPAN', childNodes: [textNode] };
   const root = { nodeId: 1, tagName: 'DIV', childNodes: [slash] };
-  const plan = buildRenderPlan({
+  const plan = buildKernelPlan({
     root,
     styleOf: (node) => (node === slash
       ? { bgColor: [1, 1, 1, 1], color: [1, 1, 1, 1], transform: SKEW_MATRIX.slice() }
@@ -242,10 +358,10 @@ test('M712: glyph items never carry the element origin (sub-rect pivot would be 
   closeArray(renderPlanItemToInstanceFields(glyph).aMatLoc2, [0, 0, 0, 0], 1e-9);
 });
 
-test('M712: pseudo-element paint carries the origin token too (extrasItemFields shared path)', () => {
+test('M712: pseudo-element paint carries the resolved kernel origin too (staged transform row shared path)', () => {
   const host = { nodeId: 2, tagName: 'DIV', childNodes: [] };
   const root = { nodeId: 1, tagName: 'DIV', childNodes: [host] };
-  const plan = buildRenderPlan({
+  const plan = buildKernelPlan({
     root,
     styleOf: (node) => (node === host
       ? { bgColor: [0, 0, 0, 0] }
@@ -265,7 +381,7 @@ test('M712: pseudo-element paint carries the origin token too (extrasItemFields 
   const pseudoItems = plan.items.filter((i) => i.pseudo === '::before');
   assert.ok(pseudoItems.length >= 1, 'expected the pseudo background item');
   for (const item of pseudoItems) {
-    assert.deepEqual(item.transformOrigin, CENTER_ORIGIN);
+    closeArray(item.originPx, [20, 10], 1e-9);
     closeArray(renderPlanItemToInstanceFields(item).aMatLoc2.slice(2), [20, 10], 1e-9);
   }
 });

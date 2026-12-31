@@ -2,8 +2,8 @@
  * JS parity oracle for the animation kernel tests: decodes the same static
  * StyleRecord v2 + UST1 tables the Rust kernel consumes and runs the
  * production `sampleAnimatedStyle` / `createTransitionRegistry` code from
- * `src/air-runtime/render-plan.mjs`, then compares the resulting expected
- * paint values against the decoded Rust output row / side tables.
+ * `src/air-runtime/render-plan-anim-records.mjs`, then compares the resulting
+ * expected paint values against the decoded Rust output row / side tables.
  */
 
 import {
@@ -16,7 +16,7 @@ import {
   SIDE_V2_PLAY_STATE,
   SIDE_V2_STEPS_POSITION,
 } from '../../src/air-contracts/style-side-tables-core.mjs';
-import { sampleAnimatedStyle, createTransitionRegistryOracle } from '../air-runtime/oracle/render-plan-oracle.mjs';
+import { sampleAnimatedStyle, createTransitionRegistryOracle } from '../../src/air-runtime/render-plan-anim-records.mjs';
 import { decodeStyleRecordV2Strict } from '../../src/air-contracts/style-record-v2.mjs';
 import { f32OfWord, SIDE_REF_NONE, transformPctFlagsFromRow } from './wasm.mjs';
 
