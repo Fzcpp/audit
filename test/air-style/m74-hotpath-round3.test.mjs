@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { readStyleF32, readStyleI32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import {
   getAttribute,
   getId,
@@ -12,17 +13,27 @@ import {
   parseSelectorList,
 } from '../../src/air-style/selector.mjs';
 import { isShorthand, parseColor } from '../../src/air-style/values.mjs';
-import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+const V2_PAINT = {
+  COLOR: 93,
+  BG_COLOR: 89,
+};
+function readV2F32Slot(rec, word) {
+  return readV2F32(rec, word);
+}
+function readV2I32Slot(rec, word) {
+  return rec[word] | 0;
+}
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { append, doc, el, textNode } from './helpers.mjs';
 
 const VP = { width: 400, height: 300 };
 
 function rgb255(rec, prefix = 'COLOR') {
+  const base = V2_PAINT[prefix];
   return [
-    Math.round(readStyleF32(rec, STYLE_U32[`${prefix}_R`]) * 255),
-    Math.round(readStyleF32(rec, STYLE_U32[`${prefix}_G`]) * 255),
-    Math.round(readStyleF32(rec, STYLE_U32[`${prefix}_B`]) * 255),
+    Math.round(readV2F32Slot(rec, base) * 255),
+    Math.round(readV2F32Slot(rec, base + 1) * 255),
+    Math.round(readV2F32Slot(rec, base + 2) * 255),
   ];
 }
 
@@ -267,12 +278,12 @@ test('M74 per-call snapshot caches never serve stale sibling/descendant state in
 
     prev.className = 'hot';
     prev.attributes = { 'data-flag': '1' };
-    assert.equal(readStyleF32(resolver.resolveNode(item, { viewport: VP }), STYLE_U32.OPACITY), Math.fround(0.4), 'sibling attribute change seen in-pass');
+    assert.equal(readV2F32Slot(resolver.resolveNode(item, { viewport: VP }), STYLE_V2_WORD.OPACITY_VALUE), Math.fround(0.4), 'sibling attribute change seen in-pass');
     prev.attributes = {};
-    assert.equal(readStyleF32(resolver.resolveNode(item, { viewport: VP }), STYLE_U32.OPACITY), 1, 'sibling attribute removal seen in-pass');
+    assert.equal(readV2F32Slot(resolver.resolveNode(item, { viewport: VP }), STYLE_V2_WORD.OPACITY_VALUE), 1, 'sibling attribute removal seen in-pass');
 
     prev.tagName = 'SECTION';
-    assert.equal(readStyleI32(resolver.resolveNode(item, { viewport: VP }), STYLE_U32.Z_INDEX), 7, 'sibling tag change seen in-pass');
+    assert.equal(readV2I32Slot(resolver.resolveNode(item, { viewport: VP }), STYLE_V2_WORD.Z_INDEX_VALUE), 7, 'sibling tag change seen in-pass');
 
     leaf.className = 'deep';
     assert.deepEqual(rgb255(resolver.resolveNode(wrap, { viewport: VP })), [4, 4, 4], ':has() descendant class change seen in-pass');
@@ -286,7 +297,7 @@ test('M74 per-call snapshot caches never serve stale sibling/descendant state in
 
     listHost.childNodes.shift();
     c1.parentNode = null;
-    assert.equal(readStyleF32(resolver.resolveNode(c2, { viewport: VP }), STYLE_U32.ML), 9, 'structural sibling removal seen in-pass');
+    assert.equal(readV2F32Slot(resolver.resolveNode(c2, { viewport: VP }), STYLE_V2_WORD.MARGIN_LEFT_VALUE), 9, 'structural sibling removal seen in-pass');
   } finally {
     resolver.endResolvePass();
   }
@@ -330,7 +341,7 @@ test('M74 font shorthand and font-size cascade keep targeted resolution parity',
   resolver.resolveTree(parent, { viewport: VP });
   const sizes = Object.fromEntries(classes.map((cls, i) => [
     cls,
-    readStyleF32(resolver.resolveNode(children[i], { viewport: VP }), STYLE_U32.FONT_SIZE),
+    readV2F32Slot(resolver.resolveNode(children[i], { viewport: VP }), STYLE_V2_WORD.FONT_SIZE_VALUE),
   ]));
   assert.equal(sizes.f1, 20);
   assert.equal(sizes.f2, 30);
@@ -436,7 +447,7 @@ test('M74 equal-order font/font-size ties follow baseline filteredWinners order'
   ]);
   const tieNode1 = el('div', { className: 't' });
   assert.equal(
-    readStyleF32(tie1.resolveNode(tieNode1, { viewport: VP }), STYLE_U32.FONT_SIZE),
+    readV2F32Slot(tie1.resolveNode(tieNode1, { viewport: VP }), STYLE_V2_WORD.FONT_SIZE_VALUE),
     12,
     'equal-order tie applies the font shorthand in filteredWinners key order',
   );
@@ -448,7 +459,7 @@ test('M74 equal-order font/font-size ties follow baseline filteredWinners order'
   ]);
   const tieNode2 = el('div', { className: 't' });
   assert.equal(
-    readStyleF32(tie2.resolveNode(tieNode2, { viewport: VP }), STYLE_U32.FONT_SIZE),
+    readV2F32Slot(tie2.resolveNode(tieNode2, { viewport: VP }), STYLE_V2_WORD.FONT_SIZE_VALUE),
     24,
     'font: inherit tie resolves the final font-size winner to 24px',
   );
@@ -478,8 +489,8 @@ test('M74 plain attribute container fast path ignores inherited prototype keys',
   const protoRec = resolver.resolveNode(node, { viewport: VP });
   assert.deepEqual(rgb255(protoRec), [0, 0, 0], 'inherited class key matches no class rule');
   assert.deepEqual(rgb255(protoRec, 'BG_COLOR'), [0, 0, 0], 'inherited id key matches no id rule');
-  assert.equal(readStyleF32(protoRec, STYLE_U32.OPACITY), 1, 'inherited data-* key matches no attribute rule');
-  assert.equal(readStyleI32(protoRec, STYLE_U32.Z_INDEX), 0);
+  assert.equal(readV2F32Slot(protoRec, STYLE_V2_WORD.OPACITY_VALUE), 1, 'inherited data-* key matches no attribute rule');
+  assert.equal(readV2I32Slot(protoRec, STYLE_V2_WORD.Z_INDEX_VALUE), 0);
 
   const ownAttrs = { class: 'proto', id: 'proto-id', 'data-k': 'v' };
   const ownNode = el('div', { className: '' });
@@ -488,8 +499,8 @@ test('M74 plain attribute container fast path ignores inherited prototype keys',
   const ownRec = resolver.resolveNode(ownNode, { viewport: VP });
   assert.deepEqual(rgb255(ownRec), [1, 2, 3]);
   assert.deepEqual(rgb255(ownRec, 'BG_COLOR'), [4, 5, 6]);
-  assert.equal(readStyleF32(ownRec, STYLE_U32.OPACITY), Math.fround(0.4));
-  assert.equal(readStyleI32(ownRec, STYLE_U32.Z_INDEX), 9);
+  assert.equal(readV2F32Slot(ownRec, STYLE_V2_WORD.OPACITY_VALUE), Math.fround(0.4));
+  assert.equal(readV2I32Slot(ownRec, STYLE_V2_WORD.Z_INDEX_VALUE), 9);
 
   const nullProto = Object.create(null);
   nullProto.class = 'proto';

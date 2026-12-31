@@ -7,7 +7,9 @@ import {
   svgAspectRatioOf,
   svgCssWidthPxOf,
 } from '../../src/air-svg/index.mjs';
-import { createStyleRecord, writeStyleU32, writeStyleF32, STYLE_U32, UNIT } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+
+const UNIT = { PX: 'px', PCT: '%', AUTO: 'auto', REM: 'rem' };
 import { makeDoc, parseSvg, fakeDecoder } from './helpers.mjs';
 
 // M841: rasterize inline SVG at its layout/display size instead of the
@@ -37,10 +39,7 @@ function setupWithStyle(html, styleRecord) {
 }
 
 function widthRecord(unit, value) {
-  const rec = createStyleRecord();
-  writeStyleU32(rec, STYLE_U32.WIDTH_U, unit);
-  writeStyleF32(rec, STYLE_U32.WIDTH_U + 1, value);
-  return rec;
+  return encodeStyleRecordV2({ width: { unit, value } });
 }
 
 test('M841 svgIntrinsicSizeOf / svgAspectRatioOf: pair, one-axis rescale, viewBox, failures', () => {

@@ -15,9 +15,7 @@ import {
   isLabelableElement,
 } from '../../src/air-input/index.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import {
-  OVERFLOW, STYLE_U32, createStyleRecord, writeStyleU32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import { getHitCore } from './helpers.mjs';
 const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });
 
@@ -159,8 +157,7 @@ test('M671 SV-2: StyleRecord overflow slots drive scrolling', () => {
   layout.set(sc, rect(0, 0, 200, 100));
   layout.set(a, rect(10, 10, 50, 30));
   layout.set(b, rect(10, 150, 50, 30));
-  const rec = createStyleRecord();
-  writeStyleU32(rec, STYLE_U32.OVERFLOW_Y, OVERFLOW.AUTO);
+  const rec = encodeStyleRecordV2({ overflowY: 'auto' });
   const records = new Map([[sc, rec]]);
   const bridged = createAirInputBridge({
     doc: d,

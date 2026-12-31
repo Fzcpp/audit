@@ -12,9 +12,7 @@ import {
   rectContainsPoint,
 } from '../../src/air-input/index.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import {
-  DISPLAY, POINTER_EVENTS, STYLE_U32, VISIBILITY, createStyleRecord, writeStyleI32, writeStyleU32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import { readStyleInfo } from '../../src/air-input/hit-test.mjs';
 
 test('finiteNumber accepts only finite numbers', () => {
@@ -135,20 +133,18 @@ test('readStyleInfo handles CSS-style objects with camel/kebab keys and global k
   );
 });
 
-test('readStyleInfo handles numeric style-contract enums and 80-word StyleRecords', () => {
+test('readStyleInfo handles numeric style-contract enums and 128-word StyleRecord v2 rows', () => {
   assert.deepEqual(
-    readStyleInfo({ display: DISPLAY.NONE, visibility: VISIBILITY.HIDDEN, pointerEvents: POINTER_EVENTS.NONE, zIndex: 4 }),
+    readStyleInfo({ display: 'none', visibility: 'hidden', pointerEvents: 'none', zIndex: 4 }),
     { displayNone: true, visibilityHidden: true, pointerEventsNone: true, zIndex: 4, effectiveZ: 4, stackingContext: true },
   );
-  const rec = createStyleRecord();
-  writeStyleU32(rec, STYLE_U32.DISPLAY, DISPLAY.NONE);
-  writeStyleU32(rec, STYLE_U32.VISIBILITY, VISIBILITY.HIDDEN);
-  writeStyleU32(rec, STYLE_U32.POINTER_EVENTS, POINTER_EVENTS.NONE);
-  writeStyleI32(rec, STYLE_U32.Z_INDEX, -6);
+  const rec = encodeStyleRecordV2({ display: 'none', position: 'relative', zIndex: -6 });
+  rec[87] = 1; // visibility: hidden
+  rec[88] = 1; // pointer-events: none
   assert.deepEqual(readStyleInfo(rec), {
     displayNone: true, visibilityHidden: true, pointerEventsNone: true, zIndex: -6, effectiveZ: -6, stackingContext: true,
   });
-  const defaults = createStyleRecord();
+  const defaults = encodeStyleRecordV2({});
   assert.deepEqual(readStyleInfo(defaults), {
     displayNone: false, visibilityHidden: false, pointerEventsNone: false, zIndex: 0, effectiveZ: 0, stackingContext: false,
   });
