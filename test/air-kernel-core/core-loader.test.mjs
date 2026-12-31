@@ -3,44 +3,63 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
+  CORE_ABI_PROFILES,
   CORE_ABI_VERSION,
+  CORE_ABI_VERSION_V5,
+  CORE_ANIM_EXPORTS,
+  CORE_ARENA_EXPORTS,
   CORE_CAPABILITY_BITS,
+  CORE_CAPABILITY_BITS_V5,
   CORE_CORE_EXPORTS,
   CORE_FONT_EXPORTS,
+  CORE_FONT_EXPORTS_V5,
   CORE_FUNCTION_EXPORTS,
+  CORE_FUNCTION_EXPORTS_V5,
   CORE_FUNCTION_EXPORT_COUNT,
+  CORE_FUNCTION_EXPORT_COUNT_V5,
+  CORE_HIT_EXPORTS,
   CORE_LAYOUT_EXPORTS,
+  CORE_LAYOUT_EXPORTS_V5,
   CORE_LOADER_ERROR,
   CORE_MEMORY_EXPORT,
   CORE_NAMESPACE_CAPABILITY,
+  CORE_NAMESPACE_CAPABILITY_V5,
   CORE_NAMESPACE_EXPORTS,
+  CORE_NAMESPACE_EXPORTS_V5,
   CORE_RENDER_EXPORTS,
+  CORE_RENDER_EXPORTS_V5,
   CORE_REQUIRED_EXPORTS,
+  CORE_REQUIRED_EXPORTS_V5,
   CORE_STYLE_EXPORTS,
+  CORE_STYLE_EXPORTS_V5,
+  CORE_SVG_EXPORTS,
+  CORE_SVG_EXPORTS_V5,
   CORE_WASM_RELATIVE_PATH,
+  CORE_WASM_RELATIVE_PATH_V5,
   CoreLoaderError,
   loadCoreWasm,
   loadCoreWasmAsync,
+  resolveCoreAbiProfile,
+  resolveCoreAbiProfiles,
   validateCoreCapabilities,
   validateCoreExports,
   validateCoreModule,
 } from '../../src/air-kernel-core/core-loader.mjs';
 
 const SRC_URL = new URL('../../src/air-kernel-core/core-loader.mjs', import.meta.url);
-const FIXTURE_URLS = Object.freeze({
-  layout: new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url),
-  style: new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url),
-  render: new URL('../../crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm', import.meta.url),
-  font: new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url),
-});
+const DIST_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const ABI5_CAPS = 0x7ffffffe;
 
 function readBytes(url) {
   const buf = readFileSync(url);
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
 }
 
+const V5_BYTES = readBytes(DIST_V5_URL);
+
 // ---------------------------------------------------------------------------
-// Synthetic wasm builder (all 109 functions return i32; memory min 1 page)
+// Synthetic wasm builder (ABI 5 function export list; defaults are ABI 5, and
+// abiVersion/capabilities/omitExports override them for negative probes)
 // ---------------------------------------------------------------------------
 
 function uleb(value) {
@@ -79,8 +98,8 @@ const UTF8 = new TextEncoder();
 
 function buildCoreWasm(options = {}) {
   const {
-    abiVersion = 1,
-    capabilities = 0x7e,
+    abiVersion = 5,
+    capabilities = ABI5_CAPS,
     omitExports = [],
     memoryCount = 1,
     exportMemory = true,
@@ -91,12 +110,12 @@ function buildCoreWasm(options = {}) {
   } = options;
   const omit = new Set(omitExports);
   const wrongNames = new Set(Object.keys(wrongKindExports));
-  const funcIndex = new Map(CORE_FUNCTION_EXPORTS.map((name, index) => [name, index]));
+  const funcIndex = new Map(CORE_FUNCTION_EXPORTS_V5.map((name, index) => [name, index]));
 
   const typeSection = wasmSection(1, [1, 0x60, 0x00, 0x01, 0x7f]);
   const funcSection = wasmSection(3, [
-    ...uleb(CORE_FUNCTION_EXPORTS.length),
-    ...new Array(CORE_FUNCTION_EXPORTS.length).fill(0),
+    ...uleb(CORE_FUNCTION_EXPORTS_V5.length),
+    ...new Array(CORE_FUNCTION_EXPORTS_V5.length).fill(0),
   ]);
   const memoryPayload = [...uleb(memoryCount)];
   for (let i = 0; i < memoryCount; i += 1) memoryPayload.push(0x00, 0x01);
@@ -105,7 +124,7 @@ function buildCoreWasm(options = {}) {
   const exportsList = [];
   if (exportMemory) exportsList.push([memoryMemoryName, 0x02, 0]);
   extraMemoryExportNames.forEach((name, index) => exportsList.push([name, 0x02, index + 1]));
-  for (const name of CORE_FUNCTION_EXPORTS) {
+  for (const name of CORE_FUNCTION_EXPORTS_V5) {
     if (omit.has(name) || wrongNames.has(name)) continue;
     exportsList.push([name, 0x00, funcIndex.get(name)]);
   }
@@ -123,7 +142,7 @@ function buildCoreWasm(options = {}) {
   }
   const exportSection = wasmSection(7, exportPayload);
 
-  const bodies = CORE_FUNCTION_EXPORTS.map((name) => {
+  const bodies = CORE_FUNCTION_EXPORTS_V5.map((name) => {
     let constant = 0;
     if (name === 'air_core_abi_version') constant = abiVersion;
     else if (name === 'air_core_capabilities') constant = capabilities;
@@ -132,6 +151,29 @@ function buildCoreWasm(options = {}) {
   });
   const codeSection = wasmSection(10, [...uleb(bodies.length), ...bodies.flat()]);
 
+  return new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...typeSection,
+    ...funcSection,
+    ...memorySection,
+    ...exportSection,
+    ...codeSection,
+  ]);
+}
+
+// Minimal single-function wasm returning an i32 constant (used to probe ABI
+// and capability handling on real compiled modules with tiny bodies).
+function buildProbeWasm(exportName, value, { includeMemory = true } = {}) {
+  const nameBytes = Array.from(UTF8.encode(exportName));
+  const typeSection = wasmSection(1, [1, 0x60, 0x00, 0x01, 0x7f]);
+  const funcSection = wasmSection(3, [1, 0x00]);
+  const memorySection = includeMemory ? wasmSection(5, [1, 0x00, 0x01]) : [];
+  const exportsPayload = includeMemory
+    ? [2, ...uleb(nameBytes.length), ...nameBytes, 0x00, 0x00, 6, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00]
+    : [1, ...uleb(nameBytes.length), ...nameBytes, 0x00, 0x00];
+  const exportSection = wasmSection(7, exportsPayload);
+  const body = [0x00, 0x41, ...sleb(value), 0x0b];
+  const codeSection = wasmSection(10, [1, ...uleb(body.length), ...body]);
   return new Uint8Array([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
     ...typeSection,
@@ -157,9 +199,9 @@ function mockMemory() {
 
 function createMockExports(overrides = {}) {
   const exportsObj = { memory: mockMemory() };
-  for (const name of CORE_FUNCTION_EXPORTS) exportsObj[name] = () => 0;
-  exportsObj.air_core_abi_version = () => 1;
-  exportsObj.air_core_capabilities = () => 0x7e;
+  for (const name of CORE_FUNCTION_EXPORTS_V5) exportsObj[name] = () => 0;
+  exportsObj.air_core_abi_version = () => 5;
+  exportsObj.air_core_capabilities = () => ABI5_CAPS;
   Object.assign(exportsObj, overrides);
   return exportsObj;
 }
@@ -180,80 +222,149 @@ function captureThrow(fn) {
   return null;
 }
 
+function assertLoaderError(fn, code, check) {
+  assert.throws(fn, (err) => {
+    assert.ok(err instanceof CoreLoaderError, `expected CoreLoaderError, got ${err && err.name}: ${err && err.message}`);
+    assert.equal(err.name, 'CoreLoaderError');
+    assert.equal(err.code, code, `expected ${code}, got ${err.code}: ${err.message}`);
+    if (check) assert.notEqual(check(err), false, `detail check failed for ${code}`);
+    return true;
+  });
+}
+
 // ---------------------------------------------------------------------------
-// 1. Contract constants (frozen exported names)
+// 1. Contract constants (frozen exported names, ABI 5 surface)
 // ---------------------------------------------------------------------------
 
-test('export contract: 109 function exports across four namespaces + core probes', () => {
-  assert.equal(CORE_ABI_VERSION, 1);
+test('export contract: 288 ABI 5 function exports across 8 namespaces + core probes, 291 dist-v5 exports', () => {
+  assert.equal(CORE_ABI_VERSION, 5);
+  assert.equal(CORE_ABI_VERSION_V5, 5);
   assert.equal(CORE_MEMORY_EXPORT, 'memory');
-  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist/audit_core.wasm');
+  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
+  assert.equal(CORE_WASM_RELATIVE_PATH_V5, CORE_WASM_RELATIVE_PATH);
 
   assert.deepEqual(CORE_CORE_EXPORTS, ['air_core_abi_version', 'air_core_capabilities']);
-  assert.equal(CORE_LAYOUT_EXPORTS.length, 34);
-  assert.equal(CORE_STYLE_EXPORTS.length, 15);
-  assert.equal(CORE_RENDER_EXPORTS.length, 43);
-  assert.equal(CORE_FONT_EXPORTS.length, 15);
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT, 109);
-  assert.equal(CORE_FUNCTION_EXPORTS.length, 109);
-  assert.equal(CORE_REQUIRED_EXPORTS.length, 110);
-  assert.equal(CORE_REQUIRED_EXPORTS[109], 'memory');
-  assert.deepEqual(CORE_NAMESPACE_EXPORTS.layout, CORE_LAYOUT_EXPORTS);
-  assert.deepEqual(CORE_NAMESPACE_EXPORTS.style, CORE_STYLE_EXPORTS);
-  assert.deepEqual(CORE_NAMESPACE_EXPORTS.render, CORE_RENDER_EXPORTS);
-  assert.deepEqual(CORE_NAMESPACE_EXPORTS.font, CORE_FONT_EXPORTS);
+  assert.equal(CORE_ARENA_EXPORTS.length, 7);
+  assert.equal(CORE_LAYOUT_EXPORTS_V5.length, 53);
+  assert.equal(CORE_STYLE_EXPORTS_V5.length, 69);
+  assert.equal(CORE_RENDER_EXPORTS_V5.length, 101);
+  assert.equal(CORE_FONT_EXPORTS_V5.length, 18);
+  assert.equal(CORE_HIT_EXPORTS.length, 11);
+  assert.equal(CORE_SVG_EXPORTS_V5.length, 15);
+  assert.equal(CORE_ANIM_EXPORTS.length, 12);
+
+  // Unversioned names are the ABI 5 surface.
+  assert.equal(CORE_LAYOUT_EXPORTS, CORE_LAYOUT_EXPORTS_V5);
+  assert.equal(CORE_STYLE_EXPORTS, CORE_STYLE_EXPORTS_V5);
+  assert.equal(CORE_RENDER_EXPORTS, CORE_RENDER_EXPORTS_V5);
+  assert.equal(CORE_FONT_EXPORTS, CORE_FONT_EXPORTS_V5);
+  assert.equal(CORE_SVG_EXPORTS, CORE_SVG_EXPORTS_V5);
+  assert.equal(CORE_NAMESPACE_EXPORTS, CORE_NAMESPACE_EXPORTS_V5);
+  assert.equal(CORE_FUNCTION_EXPORTS, CORE_FUNCTION_EXPORTS_V5);
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT, CORE_FUNCTION_EXPORT_COUNT_V5);
+  assert.equal(CORE_REQUIRED_EXPORTS, CORE_REQUIRED_EXPORTS_V5);
+  assert.equal(CORE_CAPABILITY_BITS, CORE_CAPABILITY_BITS_V5);
+  assert.equal(CORE_NAMESPACE_CAPABILITY, CORE_NAMESPACE_CAPABILITY_V5);
+
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT, 288);
+  assert.equal(CORE_FUNCTION_EXPORTS.length, 288);
+  assert.equal(CORE_REQUIRED_EXPORTS.length, 289);
+  assert.equal(CORE_REQUIRED_EXPORTS[288], 'memory');
+  assert.deepEqual(Object.keys(CORE_NAMESPACE_EXPORTS).sort(), [
+    'anim', 'arena', 'font', 'hit', 'layout', 'render', 'style', 'svg',
+  ]);
+  for (const [ns, list] of Object.entries(CORE_NAMESPACE_EXPORTS)) {
+    assert.ok(Object.isFrozen(list), `${ns} list frozen`);
+    assert.ok(Object.isFrozen(CORE_NAMESPACE_EXPORTS));
+  }
+  assert.deepEqual([...CORE_FUNCTION_EXPORTS], [
+    ...CORE_CORE_EXPORTS,
+    ...CORE_ARENA_EXPORTS,
+    ...CORE_LAYOUT_EXPORTS_V5,
+    ...CORE_STYLE_EXPORTS_V5,
+    ...CORE_RENDER_EXPORTS_V5,
+    ...CORE_FONT_EXPORTS_V5,
+    ...CORE_HIT_EXPORTS,
+    ...CORE_SVG_EXPORTS_V5,
+    ...CORE_ANIM_EXPORTS,
+  ]);
 
   const all = new Set(CORE_FUNCTION_EXPORTS);
-  assert.equal(all.size, 109);
+  assert.equal(all.size, 288);
   for (const name of CORE_LAYOUT_EXPORTS) assert.ok(name.startsWith('air_layout_'), name);
   for (const name of CORE_STYLE_EXPORTS) assert.ok(name.startsWith('air_style_'), name);
   for (const name of CORE_RENDER_EXPORTS) assert.ok(name.startsWith('air_render_'), name);
   for (const name of CORE_FONT_EXPORTS) assert.ok(name.startsWith('fs_'), name);
-  for (const namespace of Object.keys(CORE_NAMESPACE_EXPORTS)) {
-    assert.ok(Object.isFrozen(CORE_NAMESPACE_EXPORTS[namespace]));
-    assert.ok(Object.isFrozen(CORE_NAMESPACE_EXPORTS));
-  }
+  for (const name of CORE_HIT_EXPORTS) assert.ok(name.startsWith('air_hit_'), name);
+  for (const name of CORE_SVG_EXPORTS) assert.ok(name.startsWith('air_svg_'), name);
+  for (const name of CORE_ANIM_EXPORTS) assert.ok(name.startsWith('air_anim_'), name);
+  for (const name of CORE_ARENA_EXPORTS) assert.ok(name.startsWith('air_arena_'), name);
+
   for (const list of [
     CORE_CORE_EXPORTS,
+    CORE_ARENA_EXPORTS,
     CORE_LAYOUT_EXPORTS,
     CORE_STYLE_EXPORTS,
     CORE_RENDER_EXPORTS,
     CORE_FONT_EXPORTS,
+    CORE_HIT_EXPORTS,
+    CORE_SVG_EXPORTS,
+    CORE_ANIM_EXPORTS,
     CORE_FUNCTION_EXPORTS,
     CORE_REQUIRED_EXPORTS,
     CORE_CAPABILITY_BITS,
     CORE_NAMESPACE_CAPABILITY,
     CORE_LOADER_ERROR,
+    CORE_ABI_PROFILES,
+    CORE_ABI_PROFILES[5],
   ]) {
     assert.ok(Object.isFrozen(list));
   }
+
+  assert.deepEqual(Object.keys(CORE_ABI_PROFILES), ['5']);
+  assert.equal(CORE_ABI_PROFILES[5].abi, 5);
+  assert.equal(CORE_ABI_PROFILES[5].abiVersion, 5);
+  assert.equal(CORE_ABI_PROFILES[5].functionExportCount, 288);
+  assert.equal(CORE_ABI_PROFILES[5].optionalFunctionExportCount, 0);
+  assert.equal(CORE_ABI_PROFILES[5].wasmRelativePath, CORE_WASM_RELATIVE_PATH);
+  assert.equal(resolveCoreAbiProfile(undefined), CORE_ABI_PROFILES[5]);
+  assert.equal(resolveCoreAbiProfile(null), CORE_ABI_PROFILES[5]);
+  assert.equal(resolveCoreAbiProfile(5), CORE_ABI_PROFILES[5]);
+  assert.deepEqual(resolveCoreAbiProfiles(undefined), [CORE_ABI_PROFILES[5]]);
+  assert.deepEqual(resolveCoreAbiProfiles([5, 5]), [CORE_ABI_PROFILES[5]]);
 });
 
-test('export contract matches the committed four-kernel dist artifacts (union = 107 + 2 core)', () => {
-  const namespaceToFile = ['layout', 'style', 'render', 'font'];
-  const namespaceToExpected = {
-    layout: CORE_LAYOUT_EXPORTS,
-    style: CORE_STYLE_EXPORTS,
-    render: CORE_RENDER_EXPORTS,
-    font: CORE_FONT_EXPORTS,
-  };
-  const union = [];
-  for (const namespace of namespaceToFile) {
-    const module = new WebAssembly.Module(readBytes(FIXTURE_URLS[namespace]));
-    assert.equal(WebAssembly.Module.imports(module).length, 0, `${namespace} dist must have 0 imports`);
-    const fnNames = WebAssembly.Module.exports(module)
-      .filter((entry) => entry.kind === 'function')
-      .map((entry) => entry.name)
-      .sort();
-    assert.deepEqual(fnNames, [...namespaceToExpected[namespace]].sort(), `${namespace} namespace list drifted`);
-    union.push(...fnNames);
+test('ABI 5 contract matches the committed crates/audit-core/dist-v5/audit_core.wasm export table', () => {
+  const module = new WebAssembly.Module(V5_BYTES);
+  assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist-v5 must have 0 imports');
+  const entries = WebAssembly.Module.exports(module);
+  assert.equal(entries.length, 291);
+  const nonFunctions = entries
+    .filter((entry) => entry.kind !== 'function')
+    .map((entry) => `${entry.name}:${entry.kind}`)
+    .sort();
+  assert.deepEqual(nonFunctions, ['__data_end:global', '__heap_base:global', 'memory:memory']);
+  const fnNames = entries.filter((entry) => entry.kind === 'function').map((entry) => entry.name);
+  assert.equal(fnNames.length, 288);
+  assert.equal(new Set(fnNames).size, 288);
+  assert.deepEqual([...fnNames].sort(), [...CORE_FUNCTION_EXPORTS_V5].sort());
+  assert.deepEqual([...CORE_REQUIRED_EXPORTS_V5].sort(), entries.map((entry) => entry.name).filter((n) => n !== '__data_end' && n !== '__heap_base').sort());
+
+  for (const [ns, expectedList] of Object.entries(CORE_NAMESPACE_EXPORTS_V5)) {
+    const prefix = ns === 'font' ? 'fs_' : `air_${ns}_`;
+    const actual = fnNames.filter((name) => name.startsWith(prefix)).sort();
+    assert.deepEqual(actual, [...expectedList].sort(), `${ns} export list drifted from dist-v5`);
   }
-  assert.equal(union.length, 107);
-  const expected = [...CORE_CORE_EXPORTS, ...union].sort();
-  assert.deepEqual([...CORE_FUNCTION_EXPORTS].sort(), expected);
+
+  const loaded = loadCoreWasm({ wasmBytes: V5_BYTES });
+  assert.equal(loaded.exports.air_core_abi_version(), 5);
+  assert.equal(loaded.exports.air_core_capabilities(), ABI5_CAPS);
+  assert.equal(loaded.capabilities, ABI5_CAPS);
+  assert.equal(loaded.memory, loaded.exports.memory);
+  assert.equal(loaded.memory.buffer.byteLength / 65536, 20);
 });
 
-test('capability bit constants align with the capability-router contract', () => {
+test('capability bit constants pin the ABI 5 layout (bits 1..30 known mask 0x7ffffffe)', () => {
   assert.equal(CORE_CAPABILITY_BITS.RESERVED, 1);
   assert.equal(CORE_CAPABILITY_BITS.LAYOUT, 2);
   assert.equal(CORE_CAPABILITY_BITS.STYLE, 4);
@@ -261,36 +372,48 @@ test('capability bit constants align with the capability-router contract', () =>
   assert.equal(CORE_CAPABILITY_BITS.FONT, 16);
   assert.equal(CORE_CAPABILITY_BITS.SHARED_MEMORY, 32);
   assert.equal(CORE_CAPABILITY_BITS.ZERO_COPY_ARENA, 64);
-  assert.equal(CORE_CAPABILITY_BITS.KNOWN_MASK, 0x7e);
+  assert.equal(CORE_CAPABILITY_BITS.TEXT, 0x80);
+  assert.equal(CORE_CAPABILITY_BITS.HIT_TEST, 0x100);
+  assert.equal(CORE_CAPABILITY_BITS.SVG, 0x200);
+  assert.equal(CORE_CAPABILITY_BITS.ANIM, 0x400);
+  assert.equal(CORE_CAPABILITY_BITS.ARENA_HANDOFF, 0x1000);
+  assert.equal(CORE_CAPABILITY_BITS.STYLE_INLINE_PARSE, 0x40000000);
+  assert.equal(CORE_CAPABILITY_BITS.KNOWN_MASK, 0x7ffffffe);
+  assert.deepEqual(CORE_NAMESPACE_CAPABILITY, {
+    layout: 2,
+    style: 4,
+    render: 8,
+    font: 16,
+    hit: 0x100,
+    svg: 0x200,
+    anim: 0x400,
+    arena: 0x1000,
+  });
   assert.equal(
-    CORE_NAMESPACE_CAPABILITY.layout
-      | CORE_NAMESPACE_CAPABILITY.style
-      | CORE_NAMESPACE_CAPABILITY.render
-      | CORE_NAMESPACE_CAPABILITY.font,
-    0x1e,
+    Object.values(CORE_NAMESPACE_CAPABILITY).reduce((acc, bit) => acc | bit, 0),
+    0x171e,
   );
 });
 
 // ---------------------------------------------------------------------------
-// 2. Capability mask validation (fail-closed)
+// 2. Capability mask validation + retired ABI 1-4 profile rejection
 // ---------------------------------------------------------------------------
 
-test('validateCoreCapabilities accepts valid masks (bit 0 clear, known bits only)', () => {
-  for (const mask of [0, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x1e, 0x3e, 0x7e]) {
+test('validateCoreCapabilities accepts valid ABI 5 masks (bit 0 clear, within 0x7ffffffe)', () => {
+  for (const mask of [0, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x1e, 0x3e, 0x7e, 0xffe, 0x1ffe, 0x7ffe, 0x171e, 0x40000000, 0x7ffffffe]) {
     assert.equal(validateCoreCapabilities(mask), mask);
+    assert.equal(validateCoreCapabilities(mask, { abi: 5 }), mask);
+    assert.equal(validateCoreCapabilities(mask, { abi: [5] }), mask);
   }
-  assert.equal(validateCoreCapabilities(0x0000007e), 0x7e);
 });
 
-test('validateCoreCapabilities rejects reserved bit, unknown bits and non-uint32 values', () => {
+test('validateCoreCapabilities rejects reserved bit, bits above 30, retired abi options and non-uint32 values', () => {
   const invalidValues = [
-    0x01, // reserved bit 0
-    0x03, // reserved bit 0 + layout
-    0x0f & ~0x0e | 0x01, // 0x01 again
-    0x80, // unknown bit 7
-    0x7e | 0x80, // known + unknown
-    0x100,
+    0x01,
+    0x03,
+    0x7fffffff,
     0x80000000,
+    0x80000002,
     0xffffffff,
     -1,
     -2,
@@ -300,23 +423,71 @@ test('validateCoreCapabilities rejects reserved bit, unknown bits and non-uint32
     -Infinity,
     0x100000000,
     '126',
-    '0x7e',
+    '0x7ffffffe',
     null,
     undefined,
     true,
     2n,
-    [0x7e],
-    { mask: 0x7e },
+    [0x7ffffffe],
+    { mask: 0x7ffffffe },
   ];
   for (const value of invalidValues) {
-    assert.throws(
+    assertLoaderError(
       () => validateCoreCapabilities(value),
-      (err) => {
-        assert.ok(err instanceof CoreLoaderError, `value ${String(value)}`);
-        assert.equal(err.code, CORE_LOADER_ERROR.INVALID_CAPABILITIES);
-        return true;
-      },
-      `expected reject for ${String(value)}`,
+      CORE_LOADER_ERROR.INVALID_CAPABILITIES,
+      (err) => Object.is(err.capabilities, value),
+    );
+  }
+  assertLoaderError(
+    () => validateCoreCapabilities(0x01),
+    CORE_LOADER_ERROR.INVALID_CAPABILITIES,
+    (err) => err.reservedBit === true,
+  );
+  assertLoaderError(
+    () => validateCoreCapabilities(0x80000000),
+    CORE_LOADER_ERROR.INVALID_CAPABILITIES,
+    (err) => err.unknownBits === 0x80000000,
+  );
+
+  for (const abi of [1, 2, 3, 4, 0, 6, '5', [1], [5, 2], []]) {
+    assertLoaderError(
+      () => validateCoreCapabilities(ABI5_CAPS, { abi }),
+      CORE_LOADER_ERROR.INVALID_OPTIONS,
+    );
+    assertLoaderError(() => resolveCoreAbiProfile(abi), CORE_LOADER_ERROR.INVALID_OPTIONS);
+    assertLoaderError(() => resolveCoreAbiProfiles(abi), CORE_LOADER_ERROR.INVALID_OPTIONS);
+  }
+});
+
+test('retired ABI 1, 2, 3 and 4 values fail closed with CoreLoaderError INVALID_OPTIONS on every entry point', async () => {
+  const syntheticLegacy = new Map([[1, 0x7e], [2, 0xffe], [3, 0x1ffe], [4, 0x7ffe]]);
+  for (const [abi, mask] of syntheticLegacy) {
+    const legacyBytes = buildCoreWasm({ abiVersion: abi, capabilities: mask });
+    assertLoaderError(() => loadCoreWasm({ wasmBytes: legacyBytes, abi }), CORE_LOADER_ERROR.INVALID_OPTIONS);
+    await assert.rejects(
+      loadCoreWasmAsync({ wasmBytes: legacyBytes, abi }),
+      (err) => err instanceof CoreLoaderError && err.code === CORE_LOADER_ERROR.INVALID_OPTIONS,
+    );
+    assertLoaderError(
+      () => validateCoreModule(new WebAssembly.Module(legacyBytes), { abi }),
+      CORE_LOADER_ERROR.INVALID_OPTIONS,
+    );
+    assertLoaderError(
+      () => validateCoreExports(createMockExports({ air_core_abi_version: () => abi, air_core_capabilities: () => mask }), { abi }),
+      CORE_LOADER_ERROR.INVALID_OPTIONS,
+    );
+    assertLoaderError(
+      () => loadCoreWasm({ wasmBytes: V5_BYTES, abi: [5, abi] }),
+      CORE_LOADER_ERROR.INVALID_OPTIONS,
+    );
+  }
+  // Without options.abi, ABI 1-4 probe words in an otherwise complete module are ABI_VERSION_MISMATCH.
+  for (const [abi, mask] of syntheticLegacy) {
+    const legacyBytes = buildCoreWasm({ abiVersion: abi, capabilities: mask });
+    assertLoaderError(
+      () => loadCoreWasm({ wasmBytes: legacyBytes }),
+      CORE_LOADER_ERROR.ABI_VERSION_MISMATCH,
+      (err) => err.abiVersion === abi && err.expected === 5,
     );
   }
 });
@@ -325,12 +496,12 @@ test('validateCoreCapabilities rejects reserved bit, unknown bits and non-uint32
 // 3. validateCoreExports — mock export objects
 // ---------------------------------------------------------------------------
 
-test('validateCoreExports returns { exports, memory, capabilities } for a valid mock exports object', () => {
+test('validateCoreExports returns { exports, memory, capabilities } for a valid ABI 5 mock exports object', () => {
   const mock = createMockExports();
   const result = validateCoreExports(mock);
   assert.equal(result.exports, mock);
   assert.equal(result.memory, mock.memory);
-  assert.equal(result.capabilities, 0x7e);
+  assert.equal(result.capabilities, ABI5_CAPS);
   assert.deepEqual(Object.keys(result).sort(), ['capabilities', 'exports', 'memory']);
   assert.ok(!('abiVersion' in result));
 
@@ -340,125 +511,94 @@ test('validateCoreExports returns { exports, memory, capabilities } for a valid 
   assert.equal(result2.memory, realMemory);
 });
 
-test('validateCoreExports rejects every missing function export (all 109 names)', () => {
-  for (const name of CORE_FUNCTION_EXPORTS) {
+test('validateCoreExports rejects every missing function export (all 288 names)', () => {
+  for (const name of CORE_FUNCTION_EXPORTS_V5) {
     const broken = createMockExports();
     delete broken[name];
-    assert.throws(
+    assertLoaderError(
       () => validateCoreExports(broken),
-      (err) => {
-        assert.equal(err.code, CORE_LOADER_ERROR.MISSING_EXPORT);
-        assert.deepEqual(err.missing, [name]);
-        assert.deepEqual(err.details.missing, [name]);
-        return true;
-      },
-      `deleting ${name} must fail closed`,
+      CORE_LOADER_ERROR.MISSING_EXPORT,
+      (err) => JSON.stringify(err.missing) === JSON.stringify([name])
+        && JSON.stringify(err.details.missing) === JSON.stringify([name]),
     );
   }
 });
 
-test('validateCoreExports rejects every non-function function export (all 109 names)', () => {
-  for (const name of CORE_FUNCTION_EXPORTS) {
+test('validateCoreExports rejects every non-function function export (all 288 names)', () => {
+  for (const name of CORE_FUNCTION_EXPORTS_V5) {
     const broken = createMockExports({ [name]: 42 });
-    assert.throws(
+    assertLoaderError(
       () => validateCoreExports(broken),
-      (err) => {
-        assert.equal(err.code, CORE_LOADER_ERROR.INVALID_EXPORT_TYPE);
-        assert.equal(err.invalid.length, 1);
-        assert.equal(err.invalid[0].name, name);
-        assert.match(err.invalid[0].reason, /expected function, got number/);
-        return true;
-      },
-      `non-function ${name} must fail closed`,
+      CORE_LOADER_ERROR.INVALID_EXPORT_TYPE,
+      (err) => err.invalid.length === 1
+        && err.invalid[0].name === name
+        && /expected function, got number/.test(err.invalid[0].reason),
     );
   }
-  // An explicit undefined value is reported as missing, not as a wrong type.
   const withUndefined = createMockExports({ fs_parse_face: undefined });
-  assert.throws(
+  assertLoaderError(
     () => validateCoreExports(withUndefined),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.includes('fs_parse_face'),
+    CORE_LOADER_ERROR.MISSING_EXPORT,
+    (err) => err.missing.includes('fs_parse_face'),
   );
 });
 
 test('validateCoreExports reports both missing and invalid exports distinctly (missing first)', () => {
   const broken = createMockExports({ fs_glyph_bbox: 'nope' });
   delete broken.air_render_build;
-  assert.throws(
+  assertLoaderError(
     () => validateCoreExports(broken),
-    (err) => {
-      assert.equal(err.code, CORE_LOADER_ERROR.MISSING_EXPORT);
-      assert.deepEqual(err.missing, ['air_render_build']);
-      return true;
-    },
+    CORE_LOADER_ERROR.MISSING_EXPORT,
+    (err) => JSON.stringify(err.missing) === JSON.stringify(['air_render_build']),
   );
   const onlyInvalid = createMockExports({ fs_glyph_bbox: 'nope' });
-  assert.throws(
+  assertLoaderError(
     () => validateCoreExports(onlyInvalid),
-    (err) => {
-      assert.equal(err.code, CORE_LOADER_ERROR.INVALID_EXPORT_TYPE);
-      assert.equal(err.invalid[0].name, 'fs_glyph_bbox');
-      assert.match(err.invalid[0].reason, /got string/);
-      return true;
-    },
+    CORE_LOADER_ERROR.INVALID_EXPORT_TYPE,
+    (err) => err.invalid[0].name === 'fs_glyph_bbox' && /got string/.test(err.invalid[0].reason),
   );
 });
 
 test('validateCoreExports enforces exactly one memory named memory', () => {
   const missing = createMockExports();
   delete missing.memory;
-  assert.throws(
-    () => validateCoreExports(missing),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_MEMORY,
-  );
+  assertLoaderError(() => validateCoreExports(missing), CORE_LOADER_ERROR.MISSING_MEMORY);
 
   for (const badMemory of [42, 'memory', () => {}, {}, { buffer: null, grow() {} }, { buffer: {}, grow() {} }, { buffer: new ArrayBuffer(8) }]) {
-    const broken = createMockExports({ memory: badMemory });
-    assert.throws(
-      () => validateCoreExports(broken),
-      (err) => err.code === CORE_LOADER_ERROR.INVALID_MEMORY,
-      `memory=${String(badMemory)} must be rejected`,
+    assertLoaderError(
+      () => validateCoreExports(createMockExports({ memory: badMemory })),
+      CORE_LOADER_ERROR.INVALID_MEMORY,
     );
   }
 
-  const secondFakeMemory = createMockExports({ memory2: mockMemory() });
-  assert.throws(
-    () => validateCoreExports(secondFakeMemory),
-    (err) => {
-      assert.equal(err.code, CORE_LOADER_ERROR.MULTIPLE_MEMORIES);
-      assert.deepEqual(err.memories, ['memory', 'memory2']);
-      return true;
-    },
+  assertLoaderError(
+    () => validateCoreExports(createMockExports({ memory2: mockMemory() })),
+    CORE_LOADER_ERROR.MULTIPLE_MEMORIES,
+    (err) => JSON.stringify(err.memories) === JSON.stringify(['memory', 'memory2']),
+  );
+  assertLoaderError(
+    () => validateCoreExports(createMockExports({ extraMemory: new WebAssembly.Memory({ initial: 1 }) })),
+    CORE_LOADER_ERROR.MULTIPLE_MEMORIES,
+    (err) => err.memories.includes('extraMemory'),
   );
 
-  const secondRealMemory = createMockExports({ extraMemory: new WebAssembly.Memory({ initial: 1 }) });
-  assert.throws(
-    () => validateCoreExports(secondRealMemory),
-    (err) => err.code === CORE_LOADER_ERROR.MULTIPLE_MEMORIES && err.memories.includes('extraMemory'),
-  );
-
-  // Extra non-memory exports (for example the __data_end / __heap_base globals
-  // or arbitrary metadata) are permitted.
   const withExtras = createMockExports({
     __data_end: { value: 1024 },
     __heap_base: { value: 2048 },
     extraMetadata: 'ok',
   });
-  assert.equal(validateCoreExports(withExtras).capabilities, 0x7e);
+  assert.equal(validateCoreExports(withExtras).capabilities, ABI5_CAPS);
 });
 
-test('validateCoreExports enforces air_core_abi_version === 1', () => {
-  for (const version of [0, 2, -1, 1.5, '1', null, undefined, NaN, 0x100000001]) {
+test('validateCoreExports enforces air_core_abi_version === 5 (ABI 1-4 rejected)', () => {
+  for (const version of [0, 1, 2, 3, 4, 6, -1, 1.5, '5', null, undefined, NaN, 0x100000001]) {
     const broken = createMockExports({ air_core_abi_version: () => version });
-    assert.throws(
+    assertLoaderError(
       () => validateCoreExports(broken),
-      (err) => {
-        assert.equal(err.code, CORE_LOADER_ERROR.ABI_VERSION_MISMATCH, `version ${String(version)}`);
-        assert.equal(err.expected, 1);
-        assert.equal(err.abiVersion, version);
-        assert.ok(Object.is(err.details.abiVersion, version));
-        return true;
-      },
-      `abi version ${String(version)} must mismatch`,
+      CORE_LOADER_ERROR.ABI_VERSION_MISMATCH,
+      (err) => err.expected === 5
+        && Object.is(err.abiVersion, version)
+        && Object.is(err.details.abiVersion, version),
     );
   }
   const throwing = createMockExports({
@@ -466,53 +606,46 @@ test('validateCoreExports enforces air_core_abi_version === 1', () => {
       throw new Error('trap');
     },
   });
-  assert.throws(
+  assertLoaderError(
     () => validateCoreExports(throwing),
-    (err) => {
-      assert.equal(err.code, CORE_LOADER_ERROR.EXPORT_CALL_FAILED);
-      assert.equal(err.exportName, 'air_core_abi_version');
-      assert.equal(err.cause.message, 'trap');
-      return true;
-    },
+    CORE_LOADER_ERROR.EXPORT_CALL_FAILED,
+    (err) => err.exportName === 'air_core_abi_version' && err.cause.message === 'trap',
   );
 });
 
 test('validateCoreExports validates air_core_capabilities fail-closed', () => {
-  for (const caps of [1, 3, 0x80, 0x7f, -1, 1.5, NaN, '0x7e', null, 0x100000000]) {
-    const broken = createMockExports({ air_core_capabilities: () => caps });
-    assert.throws(
-      () => validateCoreExports(broken),
-      (err) => {
-        assert.equal(err.code, CORE_LOADER_ERROR.INVALID_CAPABILITIES, `caps ${String(caps)}`);
-        return true;
-      },
-      `capabilities ${String(caps)} must be rejected`,
+  for (const caps of [0x7fffffff, 0x80000000, -1, 1.5, NaN, '0x7ffffffe', null, 0x100000000]) {
+    assertLoaderError(
+      () => validateCoreExports(createMockExports({ air_core_capabilities: () => caps })),
+      CORE_LOADER_ERROR.INVALID_CAPABILITIES,
     );
   }
-  const validZero = createMockExports({ air_core_capabilities: () => 0 });
-  assert.equal(validateCoreExports(validZero).capabilities, 0);
-
-  const validNamespacesOnly = createMockExports({ air_core_capabilities: () => 0x1e });
-  assert.equal(validateCoreExports(validNamespacesOnly).capabilities, 0x1e);
+  // Reserved bit 0 is rejected even when combined with ABI 1's known bits.
+  assertLoaderError(
+    () => validateCoreExports(createMockExports({ air_core_capabilities: () => 0x7f })),
+    CORE_LOADER_ERROR.INVALID_CAPABILITIES,
+    (err) => err.reservedBit === true,
+  );
+  for (const validCaps of [0, 0x1e, 0x7e, 0xffe, 0x1ffe, 0x7ffe, ABI5_CAPS]) {
+    const ok = createMockExports({ air_core_capabilities: () => validCaps });
+    assert.equal(validateCoreExports(ok).capabilities, validCaps);
+  }
 
   const throwing = createMockExports({
     air_core_capabilities: () => {
       throw new Error('caps trap');
     },
   });
-  assert.throws(
+  assertLoaderError(
     () => validateCoreExports(throwing),
-    (err) => err.code === CORE_LOADER_ERROR.EXPORT_CALL_FAILED && err.exportName === 'air_core_capabilities',
+    CORE_LOADER_ERROR.EXPORT_CALL_FAILED,
+    (err) => err.exportName === 'air_core_capabilities',
   );
 });
 
 test('validateCoreExports rejects non-object export values', () => {
   for (const bad of [null, undefined, 42, 'exports', true, new Uint8Array(4), []]) {
-    assert.throws(
-      () => validateCoreExports(bad),
-      (err) => err.code === CORE_LOADER_ERROR.INVALID_EXPORTS,
-      `exports=${String(bad)} must be rejected`,
-    );
+    assertLoaderError(() => validateCoreExports(bad), CORE_LOADER_ERROR.INVALID_EXPORTS);
   }
 });
 
@@ -520,63 +653,50 @@ test('validateCoreExports rejects non-object export values', () => {
 // 4. loadCoreWasm — options and direct exports / instances
 // ---------------------------------------------------------------------------
 
-test('loadCoreWasm validates invalid options fail-closed', () => {
+test('loadCoreWasm validates invalid options and retired abi values fail-closed', () => {
   for (const bad of [null, [], 'options', 42, true, () => {}]) {
-    assert.throws(
-      () => loadCoreWasm(bad),
-      (err) => err.code === CORE_LOADER_ERROR.INVALID_OPTIONS,
-      `options=${String(bad)}`,
-    );
+    assertLoaderError(() => loadCoreWasm(bad), CORE_LOADER_ERROR.INVALID_OPTIONS);
   }
   const mock = createMockExports();
-  assert.throws(
-    () => loadCoreWasm({ exports: mock, imports: 'bad' }),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_OPTIONS,
-  );
-  assert.throws(
-    () => loadCoreWasm({ exports: mock, instantiate: 'bad' }),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_OPTIONS,
-  );
-  assert.throws(
+  assertLoaderError(() => loadCoreWasm({ exports: mock, imports: 'bad' }), CORE_LOADER_ERROR.INVALID_OPTIONS);
+  assertLoaderError(() => loadCoreWasm({ exports: mock, instantiate: 'bad' }), CORE_LOADER_ERROR.INVALID_OPTIONS);
+  assertLoaderError(
     () => loadCoreWasm({}),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_WASM_SOURCE && err.expectedPath === CORE_WASM_RELATIVE_PATH,
+    CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
+    (err) => err.expectedPath === CORE_WASM_RELATIVE_PATH,
   );
-  assert.throws(
-    () => loadCoreWasm({ exports: 42 }),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
-  );
-  assert.throws(
-    () => loadCoreWasm({ exports: new Uint8Array(8) }),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
-  );
-  assert.throws(
-    () => loadCoreWasm({ instance: {} }),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
-  );
-  assert.throws(
-    () => loadCoreWasm({ instance: { exports: 'bad' } }),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
-  );
+  assertLoaderError(() => loadCoreWasm({ exports: 42 }), CORE_LOADER_ERROR.INVALID_WASM_SOURCE);
+  assertLoaderError(() => loadCoreWasm({ exports: new Uint8Array(8) }), CORE_LOADER_ERROR.INVALID_WASM_SOURCE);
+  assertLoaderError(() => loadCoreWasm({ instance: {} }), CORE_LOADER_ERROR.INVALID_WASM_SOURCE);
+  assertLoaderError(() => loadCoreWasm({ instance: { exports: 'bad' } }), CORE_LOADER_ERROR.INVALID_WASM_SOURCE);
+
+  for (const badAbi of [1, 2, 3, 4, 0, 6, '5', [], [1], [5, 4]]) {
+    assertLoaderError(() => loadCoreWasm({ wasmBytes: V5_BYTES, abi: badAbi }), CORE_LOADER_ERROR.INVALID_OPTIONS);
+  }
 });
 
-test('loadCoreWasm accepts direct exports/instance options and validates them', () => {
+test('loadCoreWasm accepts direct ABI 5 exports/instance options and validates them', () => {
   const mock = createMockExports();
   for (const key of ['exports', 'wasmExports']) {
     const result = loadCoreWasm({ [key]: mock });
     assert.equal(result.exports, mock);
     assert.equal(result.memory, mock.memory);
-    assert.equal(result.capabilities, 0x7e);
+    assert.equal(result.capabilities, ABI5_CAPS);
   }
   for (const key of ['instance', 'wasmInstance']) {
     const result = loadCoreWasm({ [key]: { exports: mock } });
     assert.equal(result.exports, mock);
-    assert.equal(result.capabilities, 0x7e);
+    assert.equal(result.capabilities, ABI5_CAPS);
   }
   const broken = withoutKey(mock, 'air_layout_set_tree');
-  assert.throws(
+  assertLoaderError(
     () => loadCoreWasm({ exports: broken }),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.includes('air_layout_set_tree'),
+    CORE_LOADER_ERROR.MISSING_EXPORT,
+    (err) => err.missing.includes('air_layout_set_tree'),
   );
+  for (const abi of [1, 2, 3, 4]) {
+    assertLoaderError(() => loadCoreWasm({ exports: mock, abi }), CORE_LOADER_ERROR.INVALID_OPTIONS);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -585,11 +705,7 @@ test('loadCoreWasm accepts direct exports/instance options and validates them', 
 
 test('loadCoreWasm rejects invalid byte sources and invalid wasm headers with typed errors', () => {
   for (const bad of ['wasm-bytes', {}, { length: 8 }, 42, true, [0, 1, 2, 999], [0, 1, 2, -1], [0, 1, 2, 1.5]]) {
-    assert.throws(
-      () => loadCoreWasm({ wasmBytes: bad }),
-      (err) => err.code === CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
-      `wasmBytes=${JSON.stringify(bad)}`,
-    );
+    assertLoaderError(() => loadCoreWasm({ wasmBytes: bad }), CORE_LOADER_ERROR.INVALID_WASM_SOURCE);
   }
   const validMagic = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
   const invalidHeaders = [
@@ -600,94 +716,100 @@ test('loadCoreWasm rejects invalid byte sources and invalid wasm headers with ty
     new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x02, 0x00, 0x00, 0x00]),
     new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x01, 0x00]),
     new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x00, 0x00, 0x00, 0x01]),
-    new Uint8Array(8), // zeros: bad magic
+    new Uint8Array(8),
   ];
   for (const bad of invalidHeaders) {
-    assert.throws(
-      () => loadCoreWasm({ wasmBytes: bad }),
-      (err) => err.code === CORE_LOADER_ERROR.INVALID_BYTES,
-      `header ${Array.from(bad).join(',')}`,
-    );
+    assertLoaderError(() => loadCoreWasm({ wasmBytes: bad }), CORE_LOADER_ERROR.INVALID_BYTES);
   }
-  // Valid header, malformed body: compile failure from WebAssembly.Module.
   const malformedBody = new Uint8Array([...validMagic, 0xff, 0xff, 0xff]);
-  assert.throws(
+  assertLoaderError(
     () => loadCoreWasm({ wasmBytes: malformedBody }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_COMPILE_FAILED && err.cause instanceof Error,
+    CORE_LOADER_ERROR.WASM_COMPILE_FAILED,
+    (err) => err.cause instanceof Error,
   );
-  // Empty / wrong-type wasmModule candidates are rejected as invalid sources.
   for (const bad of [{}, 'module', new Uint8Array(8)]) {
-    assert.throws(
-      () => loadCoreWasm({ wasmModule: bad }),
-      (err) => err.code === CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
-      `wasmModule=${String(bad)}`,
-    );
+    assertLoaderError(() => loadCoreWasm({ wasmModule: bad }), CORE_LOADER_ERROR.INVALID_WASM_SOURCE);
   }
+  // Minimal valid probe wasm confirms real WebAssembly compilation happens (before export-set checks).
+  const probeBytes = buildProbeWasm('air_core_abi_version', 1);
+  assert.ok(new WebAssembly.Module(probeBytes) instanceof WebAssembly.Module);
+  assertLoaderError(() => loadCoreWasm({ wasmBytes: probeBytes }), CORE_LOADER_ERROR.MISSING_EXPORT);
 });
 
 test('loadCoreWasm rejects non-byte explicit module/bytes source misuse', () => {
-  const mock = createMockExports();
-  assert.throws(
-    () => loadCoreWasm({ wasmBytes: mock }),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
-  );
+  assertLoaderError(() => loadCoreWasm({ wasmBytes: createMockExports() }), CORE_LOADER_ERROR.INVALID_WASM_SOURCE);
 });
 
 // ---------------------------------------------------------------------------
-// 6. Real wasm paths (synthetic 109-export module)
+// 6. Real wasm paths (synthetic 288-function ABI 5 module + committed dist-v5)
 // ---------------------------------------------------------------------------
 
-test('loadCoreWasm loads synthetic bytes (Uint8Array / ArrayBuffer / view / byte array) and returns contract shape', () => {
-  const bytes = buildCoreWasm({ capabilities: 0x1e });
+test('loadCoreWasm loads committed dist-v5 bytes across accepted byte source shapes', () => {
   const inputs = [
-    ['wasmBytes', bytes],
-    ['bytes', bytes],
-    ['embeddedBytes', new Uint8Array(bytes)], // copy
-    ['wasmBytes', bytes.buffer], // ArrayBuffer
-    ['wasmBytes', new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)],
-    ['wasmBytes', Array.from(bytes)], // plain byte array
+    ['wasmBytes', V5_BYTES],
+    ['bytes', V5_BYTES],
+    ['embeddedBytes', new Uint8Array(V5_BYTES)],
+    ['wasmBytes', V5_BYTES.buffer.slice(V5_BYTES.byteOffset, V5_BYTES.byteOffset + V5_BYTES.byteLength)],
+    ['wasmBytes', new DataView(V5_BYTES.buffer, V5_BYTES.byteOffset, V5_BYTES.byteLength)],
+    ['wasmBytes', Array.from(V5_BYTES)],
   ];
   for (const [key, value] of inputs) {
-    const result = loadCoreWasm({ [key]: value });
+    const result = loadCoreWasm({ [key]: value, abi: 5 });
     assert.equal(typeof result.exports, 'object');
     assert.ok(result.exports.memory instanceof WebAssembly.Memory);
     assert.equal(result.memory, result.exports.memory);
-    assert.equal(result.capabilities, 0x1e);
-    assert.equal(result.exports.air_core_abi_version(), 1);
+    assert.equal(result.capabilities, ABI5_CAPS);
+    assert.equal(result.exports.air_core_abi_version(), 5);
     assert.equal(typeof result.exports.air_core_capabilities, 'function');
-    assert.equal(result.exports.air_layout_relayout(), 0);
-    assert.equal(result.exports.fs_parse_face(), 0);
-    assert.equal(result.exports.air_style_resolve(), 0);
-    assert.equal(result.exports.air_render_build(), 0);
+    assert.equal(typeof result.exports.air_layout_relayout, 'function');
+    assert.equal(typeof result.exports.fs_parse_face, 'function');
+    assert.equal(typeof result.exports.air_style_resolve, 'function');
+    assert.equal(typeof result.exports.air_render_build, 'function');
     assert.deepEqual(Object.keys(result).sort(), ['capabilities', 'exports', 'memory']);
   }
 
-  // Sub-view with non-zero byteOffset is normalized correctly.
-  const padded = new Uint8Array(bytes.length + 8);
-  padded.set(bytes, 4);
-  const view = padded.subarray(4, 4 + bytes.length);
+  const padded = new Uint8Array(V5_BYTES.length + 8);
+  padded.set(V5_BYTES, 4);
+  const view = padded.subarray(4, 4 + V5_BYTES.length);
   const fromView = loadCoreWasm({ wasmBytes: view });
-  assert.equal(fromView.capabilities, 0x1e);
+  assert.equal(fromView.capabilities, ABI5_CAPS);
 });
 
-test('loadCoreWasm attaches extra exports transparently (__data_end / __heap_base)', () => {
-  const bytes = buildCoreWasm({ extraFunctionExports: ['__data_end', '__heap_base'] });
+test('loadCoreWasm loads synthetic ABI 5 bytes and accepts ABI 5 capability subsets (incl. legacy subset masks)', () => {
+  const bytes = buildCoreWasm({ capabilities: 0x1e });
   const result = loadCoreWasm({ wasmBytes: bytes });
-  assert.equal(result.capabilities, 0x7e);
-  assert.equal(typeof result.exports.__data_end, 'function');
-  assert.equal(typeof result.exports.__heap_base, 'function');
+  assert.equal(result.capabilities, 0x1e);
+  assert.equal(result.exports.air_core_abi_version(), 5);
+  assert.equal(result.exports.air_layout_relayout(), 0);
+  assert.equal(result.exports.fs_parse_face(), 0);
+  assert.equal(result.exports.air_style_resolve(), 0);
+  assert.equal(result.exports.air_render_build(), 0);
+
+  for (const mask of [0, 0x7e, 0xffe, 0x1ffe, 0x7ffe, ABI5_CAPS]) {
+    assert.equal(loadCoreWasm({ wasmBytes: buildCoreWasm({ capabilities: mask }) }).capabilities, mask);
+  }
+
+  // Non-function extras (__data_end / __heap_base are globals in dist-v5) are permitted.
+  const withFnExtras = loadCoreWasm({
+    wasmBytes: buildCoreWasm({ extraFunctionExports: ['__extra_a', '__extra_b'] }),
+  });
+  assert.equal(typeof withFnExtras.exports.__extra_a, 'function');
+  assert.equal(typeof withFnExtras.exports.__extra_b, 'function');
+  const fromReal = loadCoreWasm({ wasmBytes: V5_BYTES });
+  assert.equal(typeof fromReal.exports.__data_end, 'object');
+  assert.equal(typeof fromReal.exports.__heap_base, 'object');
 });
 
 test('loadCoreWasm validates WebAssembly.Module input before instantiation', () => {
-  const bytes = buildCoreWasm();
-  const module = new WebAssembly.Module(bytes);
+  const module = new WebAssembly.Module(V5_BYTES);
   for (const key of ['wasmModule', 'module', 'WebAssemblyModule', 'webAssemblyModule']) {
-    const result = loadCoreWasm({ [key]: module });
-    assert.equal(result.capabilities, 0x7e);
+    const result = loadCoreWasm({ [key]: module, abi: 5 });
+    assert.equal(result.capabilities, ABI5_CAPS);
     assert.ok(result.memory instanceof WebAssembly.Memory);
+    assert.equal(result.exports.air_core_abi_version(), 5);
   }
-  // validateCoreModule returns the validated module and does not instantiate.
   assert.equal(validateCoreModule(module), module);
+  assert.equal(validateCoreModule(module, { abi: 5 }), module);
 });
 
 test('validateCoreModule and loadCoreWasm reject missing exports, wrong kinds and memory violations before instantiation', () => {
@@ -697,98 +819,103 @@ test('validateCoreModule and loadCoreWasm reject missing exports, wrong kinds an
     instantiateCalls += 1;
     return { exports: createMockExports() };
   };
-  assert.throws(
+  assertLoaderError(
     () => loadCoreWasm({ wasmModule: missingExportModule, instantiate: spy }),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.length === 1 && err.missing[0] === 'air_style_resolve',
+    CORE_LOADER_ERROR.MISSING_EXPORT,
+    (err) => err.missing.length === 1 && err.missing[0] === 'air_style_resolve',
   );
   assert.equal(instantiateCalls, 0);
 
   const missingCapabilitiesModule = new WebAssembly.Module(buildCoreWasm({ omitExports: ['air_core_capabilities'] }));
-  assert.throws(
+  assertLoaderError(
     () => validateCoreModule(missingCapabilitiesModule),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.includes('air_core_capabilities'),
+    CORE_LOADER_ERROR.MISSING_EXPORT,
+    (err) => err.missing.includes('air_core_capabilities'),
   );
 
   const wrongKindModule = new WebAssembly.Module(
     buildCoreWasm({ omitExports: ['fs_glyph_bbox'], wrongKindExports: { fs_glyph_bbox: 0x02 } }),
   );
-  assert.throws(
+  assertLoaderError(
     () => loadCoreWasm({ wasmModule: wrongKindModule, instantiate: spy }),
-    (err) => {
-      assert.equal(err.code, CORE_LOADER_ERROR.INVALID_EXPORT_TYPE);
-      assert.equal(err.invalid[0].name, 'fs_glyph_bbox');
-      assert.match(err.invalid[0].reason, /expected export kind "function", got "memory"/);
-      return true;
-    },
+    CORE_LOADER_ERROR.INVALID_EXPORT_TYPE,
+    (err) => err.invalid[0].name === 'fs_glyph_bbox'
+      && /expected export kind "function", got "memory"/.test(err.invalid[0].reason),
   );
   assert.equal(instantiateCalls, 0);
 
-  const twoMemoriesModule = new WebAssembly.Module(
-    buildCoreWasm({ memoryCount: 2, extraMemoryExportNames: ['memory2'] }),
-  );
-  assert.throws(
-    () => loadCoreWasm({ wasmModule: twoMemoriesModule, instantiate: spy }),
-    (err) => {
-      assert.equal(err.code, CORE_LOADER_ERROR.MULTIPLE_MEMORIES);
-      assert.deepEqual(err.memories, ['memory', 'memory2']);
-      return true;
-    },
+  assertLoaderError(
+    () => loadCoreWasm({
+      wasmModule: new WebAssembly.Module(buildCoreWasm({ memoryCount: 2, extraMemoryExportNames: ['memory2'] })),
+      instantiate: spy,
+    }),
+    CORE_LOADER_ERROR.MULTIPLE_MEMORIES,
+    (err) => JSON.stringify(err.memories) === JSON.stringify(['memory', 'memory2']),
   );
   assert.equal(instantiateCalls, 0);
 
-  const noMemoryModule = new WebAssembly.Module(buildCoreWasm({ exportMemory: false }));
-  assert.throws(
-    () => loadCoreWasm({ wasmModule: noMemoryModule, instantiate: spy }),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_MEMORY,
+  assertLoaderError(
+    () => loadCoreWasm({ wasmModule: new WebAssembly.Module(buildCoreWasm({ exportMemory: false })), instantiate: spy }),
+    CORE_LOADER_ERROR.MISSING_MEMORY,
   );
+  assertLoaderError(
+    () => loadCoreWasm({ wasmModule: new WebAssembly.Module(buildCoreWasm({ memoryMemoryName: 'linear_memory' })), instantiate: spy }),
+    CORE_LOADER_ERROR.MISSING_MEMORY,
+    (err) => err.memoryExport === 'linear_memory' && err.expected === 'memory',
+  );
+  assertLoaderError(
+    () => validateCoreModule(new WebAssembly.Module(buildCoreWasm({ memoryCount: 0, exportMemory: false }))),
+    CORE_LOADER_ERROR.MISSING_MEMORY,
+  );
+  assertLoaderError(() => validateCoreModule({}), CORE_LOADER_ERROR.INVALID_MODULE);
+  assertLoaderError(() => validateCoreModule(new WebAssembly.Module(V5_BYTES), { abi: 4 }), CORE_LOADER_ERROR.INVALID_OPTIONS);
   assert.equal(instantiateCalls, 0);
-
-  const misnamedMemoryModule = new WebAssembly.Module(buildCoreWasm({ memoryMemoryName: 'linear_memory' }));
-  assert.throws(
-    () => loadCoreWasm({ wasmModule: misnamedMemoryModule, instantiate: spy }),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_MEMORY && err.memoryExport === 'linear_memory' && err.expected === 'memory',
-  );
-  assert.equal(instantiateCalls, 0);
-
-  const zeroMemoryModule = new WebAssembly.Module(buildCoreWasm({ memoryCount: 0, exportMemory: false }));
-  assert.throws(
-    () => validateCoreModule(zeroMemoryModule),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_MEMORY,
-  );
 });
 
-test('loadCoreWasm rejects ABI mismatch and invalid capability masks from compiled synthetic wasm', () => {
-  assert.throws(
-    () => loadCoreWasm({ wasmBytes: buildCoreWasm({ abiVersion: 2 }) }),
-    (err) => err.code === CORE_LOADER_ERROR.ABI_VERSION_MISMATCH && err.abiVersion === 2 && err.expected === 1,
-  );
-  assert.throws(
-    () => loadCoreWasm({ wasmBytes: buildCoreWasm({ abiVersion: 0 }) }),
-    (err) => err.code === CORE_LOADER_ERROR.ABI_VERSION_MISMATCH && err.abiVersion === 0,
-  );
-  assert.throws(
+test('loadCoreWasm rejects ABI 1-4 and invalid capability masks from compiled synthetic wasm', () => {
+  for (const abiVersion of [0, 1, 2, 3, 4]) {
+    assertLoaderError(
+      () => loadCoreWasm({ wasmBytes: buildCoreWasm({ abiVersion }) }),
+      CORE_LOADER_ERROR.ABI_VERSION_MISMATCH,
+      (err) => err.abiVersion === abiVersion && err.expected === 5,
+    );
+  }
+  assertLoaderError(
     () => loadCoreWasm({ wasmBytes: buildCoreWasm({ capabilities: 1 }) }),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_CAPABILITIES && err.reservedBit === true,
+    CORE_LOADER_ERROR.INVALID_CAPABILITIES,
+    (err) => err.reservedBit === true,
   );
-  assert.throws(
-    () => loadCoreWasm({ wasmBytes: buildCoreWasm({ capabilities: 0x80 }) }),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_CAPABILITIES && err.unknownBits === 0x80,
+  // wasm i32.const 0x80000000 returns the signed i32 -2147483648, rejected as negative;
+  // the unsigned unknownBits detail is observable on JS mock export objects.
+  assertLoaderError(
+    () => loadCoreWasm({ wasmBytes: buildCoreWasm({ capabilities: 0x80000000 }) }),
+    CORE_LOADER_ERROR.INVALID_CAPABILITIES,
+    (err) => err.capabilities === -2147483648,
   );
-  assert.equal(loadCoreWasm({ wasmBytes: buildCoreWasm({ capabilities: 0 }) }).capabilities, 0);
+  assertLoaderError(
+    () => loadCoreWasm({ exports: createMockExports({ air_core_capabilities: () => 0x80000000 }) }),
+    CORE_LOADER_ERROR.INVALID_CAPABILITIES,
+    (err) => err.unknownBits === 0x80000000,
+  );
+  // Reserved bit 0 set on a probe function is rejected once the full module validates.
+  const mockReserved = createMockExports({ air_core_capabilities: () => 0x7f });
+  assertLoaderError(() => loadCoreWasm({ exports: mockReserved }), CORE_LOADER_ERROR.INVALID_CAPABILITIES);
 });
 
 test('loadCoreWasm enforces module metadata validation on compiled bytes (multi-memory / missing export)', () => {
-  assert.throws(
+  assertLoaderError(
     () => loadCoreWasm({ wasmBytes: buildCoreWasm({ memoryCount: 2, extraMemoryExportNames: ['memory2'] }) }),
-    (err) => err.code === CORE_LOADER_ERROR.MULTIPLE_MEMORIES && err.memories.length === 2,
+    CORE_LOADER_ERROR.MULTIPLE_MEMORIES,
+    (err) => err.memories.length === 2,
   );
-  assert.throws(
+  assertLoaderError(
     () => loadCoreWasm({ wasmBytes: buildCoreWasm({ omitExports: ['fs_input_ptr'] }) }),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.includes('fs_input_ptr'),
+    CORE_LOADER_ERROR.MISSING_EXPORT,
+    (err) => err.missing.includes('fs_input_ptr'),
   );
-  assert.throws(
+  assertLoaderError(
     () => loadCoreWasm({ wasmBytes: buildCoreWasm({ exportMemory: false }) }),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_MEMORY,
+    CORE_LOADER_ERROR.MISSING_MEMORY,
   );
 });
 
@@ -817,7 +944,10 @@ test('loadCoreWasm uses injected WebAssembly namespace instead of the global', (
     }
   }
   const fakeWebAssembly = { Module: FakeModule, Instance: FakeInstance };
-  const result = loadCoreWasm({ wasmBytes: buildCoreWasm({ capabilities: 0x3e }), WebAssembly: fakeWebAssembly });
+  const result = loadCoreWasm({
+    wasmBytes: buildCoreWasm({ capabilities: 0x3e }),
+    WebAssembly: fakeWebAssembly,
+  });
   assert.equal(result.capabilities, 0x3e);
   assert.equal(calls.module, 1);
   assert.equal(calls.instance, 1);
@@ -833,29 +963,12 @@ test('loadCoreWasm uses injected WebAssembly namespace instead of the global', (
 test('loadCoreWasm fail-closed when WebAssembly is unavailable or injected namespace is incomplete', () => {
   const bytes = buildCoreWasm();
   const module = new WebAssembly.Module(bytes);
-  assert.throws(
-    () => loadCoreWasm({ wasmBytes: bytes, WebAssembly: null }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_UNAVAILABLE,
-  );
-  assert.throws(
-    () => loadCoreWasm({ wasmModule: module, WebAssembly: null }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_UNAVAILABLE,
-  );
-  assert.throws(
-    () => loadCoreWasm({ wasmBytes: bytes, WebAssembly: {} }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_UNAVAILABLE,
-  );
-  assert.throws(
-    () => loadCoreWasm({ wasmBytes: bytes, WebAssembly: { Module: class {} } }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_UNAVAILABLE,
-  );
-  assert.throws(
-    () => loadCoreWasm({ wasmBytes: bytes, WebAssembly: 'not-a-namespace' }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_UNAVAILABLE,
-  );
-  // Direct exports still validate without any WebAssembly namespace at all.
-  const mock = createMockExports();
-  assert.equal(loadCoreWasm({ exports: mock, WebAssembly: null }).capabilities, 0x7e);
+  assertLoaderError(() => loadCoreWasm({ wasmBytes: bytes, WebAssembly: null }), CORE_LOADER_ERROR.WASM_UNAVAILABLE);
+  assertLoaderError(() => loadCoreWasm({ wasmModule: module, WebAssembly: null }), CORE_LOADER_ERROR.WASM_UNAVAILABLE);
+  assertLoaderError(() => loadCoreWasm({ wasmBytes: bytes, WebAssembly: {} }), CORE_LOADER_ERROR.WASM_UNAVAILABLE);
+  assertLoaderError(() => loadCoreWasm({ wasmBytes: bytes, WebAssembly: { Module: class {} } }), CORE_LOADER_ERROR.WASM_UNAVAILABLE);
+  assertLoaderError(() => loadCoreWasm({ wasmBytes: bytes, WebAssembly: 'not-a-namespace' }), CORE_LOADER_ERROR.WASM_UNAVAILABLE);
+  assert.equal(loadCoreWasm({ exports: createMockExports(), WebAssembly: null }).capabilities, ABI5_CAPS);
 });
 
 test('loadCoreWasm wraps injected WebAssembly compile / instantiate failures with typed codes', () => {
@@ -870,9 +983,10 @@ test('loadCoreWasm wraps injected WebAssembly compile / instantiate failures wit
     },
     Instance: class {},
   };
-  assert.throws(
+  assertLoaderError(
     () => loadCoreWasm({ wasmBytes: bytes, WebAssembly: compileFail }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_COMPILE_FAILED && err.cause.message === 'bad binary',
+    CORE_LOADER_ERROR.WASM_COMPILE_FAILED,
+    (err) => err.cause.message === 'bad binary',
   );
   const instanceFail = {
     Module: class {
@@ -892,15 +1006,15 @@ test('loadCoreWasm wraps injected WebAssembly compile / instantiate failures wit
       }
     },
   };
-  assert.throws(
+  assertLoaderError(
     () => loadCoreWasm({ wasmBytes: bytes, WebAssembly: instanceFail }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_INSTANTIATE_FAILED && err.cause.message === 'link failure',
+    CORE_LOADER_ERROR.WASM_INSTANTIATE_FAILED,
+    (err) => err.cause.message === 'link failure',
   );
-  // Generic compile failure from injected Module ctor without CompileError name.
   const plainModuleFail = { Module: class { constructor() { throw new Error('boom'); } }, Instance: class {} };
-  assert.throws(
+  assertLoaderError(
     () => loadCoreWasm({ wasmBytes: bytes, WebAssembly: plainModuleFail }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_COMPILE_FAILED,
+    CORE_LOADER_ERROR.WASM_COMPILE_FAILED,
   );
 });
 
@@ -922,7 +1036,6 @@ test('loadCoreWasm supports injected sync instantiate(input, imports) and return
   assert.ok(seen[0].input instanceof Uint8Array);
   assert.deepEqual(seen[0].imports, { env: {} });
 
-  // Direct exports return shape and instance return shape.
   assert.equal(
     loadCoreWasm({ wasmBytes: bytes, WebAssembly: null, instantiate: () => mock }).exports,
     mock,
@@ -931,20 +1044,19 @@ test('loadCoreWasm supports injected sync instantiate(input, imports) and return
     loadCoreWasm({ wasmBytes: bytes, WebAssembly: null, instantiate: () => ({ exports: mock }) }).exports,
     mock,
   );
-  // Real instantiation through injected instantiate.
   const real = loadCoreWasm({
     wasmBytes: bytes,
     WebAssembly: null,
     instantiate: (input, imports) => new WebAssembly.Instance(new WebAssembly.Module(input), imports),
   });
-  assert.equal(real.capabilities, 0x7e);
+  assert.equal(real.capabilities, ABI5_CAPS);
   assert.ok(real.memory instanceof WebAssembly.Memory);
 
-  assert.throws(
+  assertLoaderError(
     () => loadCoreWasm({ wasmBytes: bytes, WebAssembly: null, instantiate: () => ({}) }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_INSTANTIATE_FAILED,
+    CORE_LOADER_ERROR.WASM_INSTANTIATE_FAILED,
   );
-  assert.throws(
+  assertLoaderError(
     () => loadCoreWasm({
       wasmBytes: bytes,
       WebAssembly: null,
@@ -954,9 +1066,9 @@ test('loadCoreWasm supports injected sync instantiate(input, imports) and return
         throw err;
       },
     }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_COMPILE_FAILED,
+    CORE_LOADER_ERROR.WASM_COMPILE_FAILED,
   );
-  assert.throws(
+  assertLoaderError(
     () => loadCoreWasm({
       wasmBytes: bytes,
       WebAssembly: null,
@@ -964,20 +1076,19 @@ test('loadCoreWasm supports injected sync instantiate(input, imports) and return
         throw new Error('instantiate gone');
       },
     }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_INSTANTIATE_FAILED,
+    CORE_LOADER_ERROR.WASM_INSTANTIATE_FAILED,
   );
-  assert.throws(
+  assertLoaderError(
     () => loadCoreWasm({ wasmBytes: bytes, WebAssembly: null, instantiate: async () => ({ exports: mock }) }),
-    (err) => err.code === CORE_LOADER_ERROR.ASYNC_LOAD_REQUIRED,
+    CORE_LOADER_ERROR.ASYNC_LOAD_REQUIRED,
   );
-  // Mock instantiate bypassing bytes still validates the header first.
-  assert.throws(
+  assertLoaderError(
     () => loadCoreWasm({
       wasmBytes: new Uint8Array(4),
       WebAssembly: null,
       instantiate: () => ({ exports: mock }),
     }),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_BYTES,
+    CORE_LOADER_ERROR.INVALID_BYTES,
   );
 });
 
@@ -995,49 +1106,36 @@ test('loadCoreWasm supports loadBytes / loadWasmBytes (sync fn, bytes value, mod
   assert.equal(loadCoreWasm({ loadBytes: () => ({ exports: mock }) }).exports, mock);
   assert.equal(loadCoreWasm({ loadBytes: () => new WebAssembly.Instance(module, {}) }).capabilities, 0x3e);
 
-  assert.throws(
-    () => loadCoreWasm({ loadBytes: () => null }),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
-  );
-  assert.throws(
-    () => loadCoreWasm({ loadBytes: () => undefined }),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
-  );
-  assert.throws(
+  assertLoaderError(() => loadCoreWasm({ loadBytes: () => null }), CORE_LOADER_ERROR.INVALID_WASM_SOURCE);
+  assertLoaderError(() => loadCoreWasm({ loadBytes: () => undefined }), CORE_LOADER_ERROR.INVALID_WASM_SOURCE);
+  assertLoaderError(
     () => loadCoreWasm({
       loadBytes: () => {
         throw new Error('read failed');
       },
     }),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_WASM_SOURCE && err.cause.message === 'read failed',
+    CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
+    (err) => err.cause.message === 'read failed',
   );
-  assert.throws(
-    () => loadCoreWasm({ loadBytes: async () => bytes }),
-    (err) => err.code === CORE_LOADER_ERROR.ASYNC_LOAD_REQUIRED,
-  );
-  assert.throws(
-    () => loadCoreWasm({ wasmBytes: Promise.resolve(bytes) }),
-    (err) => err.code === CORE_LOADER_ERROR.ASYNC_LOAD_REQUIRED,
-  );
-  assert.throws(
-    () => loadCoreWasm({ wasmModule: Promise.resolve(module) }),
-    (err) => err.code === CORE_LOADER_ERROR.ASYNC_LOAD_REQUIRED,
-  );
-  assert.throws(
+  assertLoaderError(() => loadCoreWasm({ loadBytes: async () => bytes }), CORE_LOADER_ERROR.ASYNC_LOAD_REQUIRED);
+  assertLoaderError(() => loadCoreWasm({ wasmBytes: Promise.resolve(bytes) }), CORE_LOADER_ERROR.ASYNC_LOAD_REQUIRED);
+  assertLoaderError(() => loadCoreWasm({ wasmModule: Promise.resolve(module) }), CORE_LOADER_ERROR.ASYNC_LOAD_REQUIRED);
+  assertLoaderError(
     () => loadCoreWasm({ loadBytes: () => new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0xff]) }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_COMPILE_FAILED,
+    CORE_LOADER_ERROR.WASM_COMPILE_FAILED,
   );
-  assert.throws(
-    () => loadCoreWasm({ loadBytes: () => ({ not: 'wasm' }) }),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
-  );
+  assertLoaderError(() => loadCoreWasm({ loadBytes: () => ({ not: 'wasm' }) }), CORE_LOADER_ERROR.INVALID_WASM_SOURCE);
 });
 
 // ---------------------------------------------------------------------------
 // 8. Async loader
 // ---------------------------------------------------------------------------
 
-test('loadCoreWasmAsync resolves Promise bytes, async loadBytes and async WebAssembly.instantiate', async () => {
+test('loadCoreWasmAsync resolves committed dist-v5 and synthetic ABI 5 sources and rejects ABI 1-4 probes', async () => {
+  const fromDist = await loadCoreWasmAsync({ wasmBytes: V5_BYTES, abi: 5 });
+  assert.equal(fromDist.capabilities, ABI5_CAPS);
+  assert.equal(fromDist.exports.air_core_abi_version(), 5);
+
   const bytes = buildCoreWasm({ capabilities: 0x3e });
   const fromPromise = await loadCoreWasmAsync({ wasmBytes: Promise.resolve(bytes) });
   assert.equal(fromPromise.capabilities, 0x3e);
@@ -1052,46 +1150,40 @@ test('loadCoreWasmAsync resolves Promise bytes, async loadBytes and async WebAss
   const fromLoadWasmBytes = await loadCoreWasmAsync({ loadWasmBytes: Promise.resolve(bytes) });
   assert.equal(fromLoadWasmBytes.capabilities, 0x3e);
 
-  await assert.rejects(
-    loadCoreWasmAsync({ wasmBytes: buildCoreWasm({ abiVersion: 2 }) }),
-    (err) => err instanceof CoreLoaderError && err.code === CORE_LOADER_ERROR.ABI_VERSION_MISMATCH,
-  );
+  for (const abiVersion of [1, 2, 3, 4]) {
+    await assert.rejects(
+      loadCoreWasmAsync({ wasmBytes: buildCoreWasm({ abiVersion }) }),
+      (err) => err instanceof CoreLoaderError
+        && err.code === CORE_LOADER_ERROR.ABI_VERSION_MISMATCH
+        && err.abiVersion === abiVersion
+        && err.expected === 5,
+    );
+    await assert.rejects(
+      loadCoreWasmAsync({ wasmBytes: V5_BYTES, abi: abiVersion }),
+      (err) => err instanceof CoreLoaderError && err.code === CORE_LOADER_ERROR.INVALID_OPTIONS,
+    );
+  }
 });
 
 test('loadCoreWasmAsync fail-closed on bad bytes, compile failures, missing exports and memory violations', async () => {
   const validMagic = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
-  await assert.rejects(
-    loadCoreWasmAsync({ wasmBytes: new Uint8Array(0) }),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_BYTES,
-  );
-  await assert.rejects(
-    loadCoreWasmAsync({ wasmBytes: new Uint8Array([...validMagic, 0xff, 0xff]) }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_COMPILE_FAILED,
-  );
-  await assert.rejects(
-    loadCoreWasmAsync({ wasmBytes: buildCoreWasm({ omitExports: ['air_layout_abi_version'] }) }),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.includes('air_layout_abi_version'),
-  );
-  await assert.rejects(
-    loadCoreWasmAsync({ wasmBytes: buildCoreWasm({ memoryCount: 2, extraMemoryExportNames: ['memory2'] }) }),
-    (err) => err.code === CORE_LOADER_ERROR.MULTIPLE_MEMORIES,
-  );
-  await assert.rejects(
-    loadCoreWasmAsync({ wasmBytes: buildCoreWasm({ memoryMemoryName: 'linear_memory' }) }),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_MEMORY,
-  );
-  await assert.rejects(
-    loadCoreWasmAsync({ wasmBytes: buildCoreWasm({ omitExports: ['fs_glyph_bbox'] }) }),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.includes('fs_glyph_bbox'),
-  );
-  await assert.rejects(
-    loadCoreWasmAsync({}),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
-  );
-  await assert.rejects(
-    loadCoreWasmAsync(null),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_OPTIONS,
-  );
+  const cases = [
+    [{ wasmBytes: new Uint8Array(0) }, CORE_LOADER_ERROR.INVALID_BYTES],
+    [{ wasmBytes: new Uint8Array([...validMagic, 0xff, 0xff]) }, CORE_LOADER_ERROR.WASM_COMPILE_FAILED],
+    [{ wasmBytes: buildCoreWasm({ omitExports: ['air_layout_abi_version'] }) }, CORE_LOADER_ERROR.MISSING_EXPORT],
+    [{ wasmBytes: buildCoreWasm({ memoryCount: 2, extraMemoryExportNames: ['memory2'] }) }, CORE_LOADER_ERROR.MULTIPLE_MEMORIES],
+    [{ wasmBytes: buildCoreWasm({ memoryMemoryName: 'linear_memory' }) }, CORE_LOADER_ERROR.MISSING_MEMORY],
+    [{ wasmBytes: buildCoreWasm({ omitExports: ['fs_glyph_bbox'] }) }, CORE_LOADER_ERROR.MISSING_EXPORT],
+    [{ wasmBytes: buildProbeWasm('air_core_abi_version', 1) }, CORE_LOADER_ERROR.MISSING_EXPORT],
+    [{}, CORE_LOADER_ERROR.INVALID_WASM_SOURCE],
+    [null, CORE_LOADER_ERROR.INVALID_OPTIONS],
+  ];
+  for (const [options, code] of cases) {
+    await assert.rejects(
+      loadCoreWasmAsync(options),
+      (err) => err instanceof CoreLoaderError && err.code === code,
+    );
+  }
 });
 
 test('loadCoreWasmAsync supports injected async WebAssembly / instantiate and rejects failures', async () => {
@@ -1123,11 +1215,16 @@ test('loadCoreWasmAsync supports injected async WebAssembly / instantiate and re
   assert.equal(injected.capabilities, 0x3e);
   assert.equal(injectedCalls, 1);
 
-  await assert.rejects(
-    loadCoreWasmAsync({ wasmBytes: bytes, WebAssembly: null }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_UNAVAILABLE,
-  );
-  await assert.rejects(
+  const rejectsCode = async (promise, code, check) => {
+    await assert.rejects(promise, (err) => {
+      assert.ok(err instanceof CoreLoaderError, `expected CoreLoaderError, got ${err}`);
+      assert.equal(err.code, code);
+      if (check) assert.notEqual(check(err), false);
+      return true;
+    });
+  };
+  await rejectsCode(loadCoreWasmAsync({ wasmBytes: bytes, WebAssembly: null }), CORE_LOADER_ERROR.WASM_UNAVAILABLE);
+  await rejectsCode(
     loadCoreWasmAsync({
       wasmBytes: bytes,
       WebAssembly: null,
@@ -1137,9 +1234,9 @@ test('loadCoreWasmAsync supports injected async WebAssembly / instantiate and re
         throw err;
       },
     }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_COMPILE_FAILED,
+    CORE_LOADER_ERROR.WASM_COMPILE_FAILED,
   );
-  await assert.rejects(
+  await rejectsCode(
     loadCoreWasmAsync({
       wasmBytes: bytes,
       WebAssembly: null,
@@ -1147,14 +1244,13 @@ test('loadCoreWasmAsync supports injected async WebAssembly / instantiate and re
         throw new Error('link err');
       },
     }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_INSTANTIATE_FAILED,
+    CORE_LOADER_ERROR.WASM_INSTANTIATE_FAILED,
   );
-  await assert.rejects(
+  await rejectsCode(
     loadCoreWasmAsync({ wasmBytes: bytes, WebAssembly: null, instantiate: async () => ({}) }),
-    (err) => err.code === CORE_LOADER_ERROR.WASM_INSTANTIATE_FAILED,
+    CORE_LOADER_ERROR.WASM_INSTANTIATE_FAILED,
   );
 
-  // Async loader falls back to Module+Instance when WA.instantiate is absent.
   class FakeModule {
     constructor(input) {
       this.inner = new WebAssembly.Module(input);
@@ -1174,68 +1270,81 @@ test('loadCoreWasmAsync supports injected async WebAssembly / instantiate and re
     wasmBytes: bytes,
     WebAssembly: { Module: FakeModule, Instance: FakeInstance },
   });
-  assert.equal(viaCtor.capabilities, 0x7e);
+  assert.equal(viaCtor.capabilities, ABI5_CAPS);
 
-  // Rejected source promises fail closed as invalid source.
-  await assert.rejects(
-    loadCoreWasmAsync({
-      wasmBytes: Promise.reject(new Error('network')),
-    }),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_WASM_SOURCE && err.cause.message === 'network',
+  await rejectsCode(
+    loadCoreWasmAsync({ wasmBytes: Promise.reject(new Error('network')) }),
+    CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
+    (err) => err.cause.message === 'network',
   );
-  await assert.rejects(
+  await rejectsCode(
     loadCoreWasmAsync({
       loadBytes: async () => {
         throw new Error('read err');
       },
     }),
-    (err) => err.code === CORE_LOADER_ERROR.INVALID_WASM_SOURCE && err.cause.message === 'read err',
+    CORE_LOADER_ERROR.INVALID_WASM_SOURCE,
+    (err) => err.cause.message === 'read err',
   );
   assert.equal((await loadCoreWasmAsync({ loadBytes: async () => mock })).exports, mock);
   assert.equal((await loadCoreWasmAsync({ exports: mock })).exports, mock);
 });
 
 // ---------------------------------------------------------------------------
-// 9. Existing committed wasm fixtures fail closed (partial kernels are rejected)
+// 9. Partial / single-namespace synthetic modules fail closed on missing exports
 // ---------------------------------------------------------------------------
 
-test('existing per-kernel dist wasm artifacts fail closed with the exact missing export list', () => {
-  const layoutBytes = readBytes(FIXTURE_URLS.layout);
-  const layoutError = captureThrow(() => loadCoreWasm({ wasmBytes: layoutBytes }));
+test('synthetic single-namespace and partial modules fail closed with exact missing export sets', async () => {
+  // A module exporting only the layout namespace's functions + memory.
+  const layoutOnlyExports = new Set(CORE_LAYOUT_EXPORTS_V5);
+  const omitExcept = (keep) => CORE_FUNCTION_EXPORTS_V5.filter((name) => !keep.has(name));
+
+  const layoutOnlyBytes = buildCoreWasm({ omitExports: omitExcept(layoutOnlyExports) });
+  const layoutError = captureThrow(() => loadCoreWasm({ wasmBytes: layoutOnlyBytes }));
+  assert.ok(layoutError instanceof CoreLoaderError);
   assert.equal(layoutError.code, CORE_LOADER_ERROR.MISSING_EXPORT);
-  assert.equal(layoutError.missing.length, 109 - 34);
+  assert.equal(layoutError.missing.length, 288 - CORE_LAYOUT_EXPORTS_V5.length);
   assert.ok(layoutError.missing.includes('air_core_abi_version'));
   assert.ok(layoutError.missing.includes('air_core_capabilities'));
   assert.ok(layoutError.missing.includes('air_style_abi_version'));
-  assert.ok(layoutError.missing.includes('air_render_abi_version'));
+  assert.ok(layoutError.missing.includes('air_render_build'));
   assert.ok(layoutError.missing.includes('fs_parse_face'));
   assert.ok(!layoutError.missing.some((name) => name.startsWith('air_layout_')));
 
-  const fontBytes = readBytes(FIXTURE_URLS.font);
-  const fontError = captureThrow(() => loadCoreWasm({ wasmBytes: fontBytes }));
+  const fontOnlyExports = new Set(CORE_FONT_EXPORTS_V5);
+  const fontError = captureThrow(() => loadCoreWasm({
+    wasmBytes: buildCoreWasm({ omitExports: omitExcept(fontOnlyExports) }),
+  }));
   assert.equal(fontError.code, CORE_LOADER_ERROR.MISSING_EXPORT);
-  assert.equal(fontError.missing.length, 109 - 15);
+  assert.equal(fontError.missing.length, 288 - CORE_FONT_EXPORTS_V5.length);
   assert.ok(fontError.missing.includes('air_core_abi_version'));
   assert.ok(fontError.missing.includes('air_layout_abi_version'));
   assert.ok(!fontError.missing.some((name) => name.startsWith('fs_')));
 
-  // Module metadata path produces the same fail-closed result without instantiation.
-  const moduleError = captureThrow(() => validateCoreModule(new WebAssembly.Module(layoutBytes)));
+  const moduleError = captureThrow(() => validateCoreModule(new WebAssembly.Module(layoutOnlyBytes)));
   assert.equal(moduleError.code, CORE_LOADER_ERROR.MISSING_EXPORT);
-  assert.equal(moduleError.missing.length, 75);
-});
+  assert.equal(moduleError.missing.length, 288 - CORE_LAYOUT_EXPORTS_V5.length);
 
-test('existing per-kernel dist wasm artifacts also fail closed through loadCoreWasmAsync', async () => {
-  const layoutBytes = readBytes(FIXTURE_URLS.layout);
   await assert.rejects(
-    loadCoreWasmAsync({ wasmBytes: layoutBytes }),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.length === 75,
+    loadCoreWasmAsync({ wasmBytes: layoutOnlyBytes }),
+    (err) => err instanceof CoreLoaderError
+      && err.code === CORE_LOADER_ERROR.MISSING_EXPORT
+      && err.missing.length === 288 - CORE_LAYOUT_EXPORTS_V5.length,
   );
-  const styleBytes = readBytes(FIXTURE_URLS.style);
+  const styleOnlyExports = new Set(CORE_STYLE_EXPORTS_V5);
   await assert.rejects(
-    loadCoreWasmAsync({ wasmBytes: styleBytes }),
-    (err) => err.code === CORE_LOADER_ERROR.MISSING_EXPORT && err.missing.length === 109 - 15,
+    loadCoreWasmAsync({ wasmBytes: buildCoreWasm({ omitExports: omitExcept(styleOnlyExports) }) }),
+    (err) => err instanceof CoreLoaderError
+      && err.code === CORE_LOADER_ERROR.MISSING_EXPORT
+      && err.missing.length === 288 - CORE_STYLE_EXPORTS_V5.length,
   );
+
+  // Even with only one extra missing export on an otherwise complete ABI 5 surface, it fails closed.
+  const oneMissing = captureThrow(() => loadCoreWasm({
+    wasmBytes: buildCoreWasm({ omitExports: ['air_arena_segment_ptr', 'air_hit_test'] }),
+  }));
+  assert.equal(oneMissing.code, CORE_LOADER_ERROR.MISSING_EXPORT);
+  assert.deepEqual([...oneMissing.missing].sort(), ['air_arena_segment_ptr', 'air_hit_test'].sort());
 });
 
 // ---------------------------------------------------------------------------

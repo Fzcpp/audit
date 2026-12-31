@@ -1,22 +1,33 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { brotliCompressSync } from 'node:zlib';
 
 import {
+  ABI_PROFILES,
   EXPECTED_EXPORTS,
+  EXPECTED_EXPORTS_V5,
   EXPECTED_EXPORT_COUNT,
+  EXPECTED_EXPORT_COUNT_V5,
   GATE_SCHEMA,
+  KNOWN_CAPABILITIES_V5,
   evaluateCoreGate,
   formatReport,
   namespaceOf,
   normalizeExpectedList,
   parseExpectFileDocument,
   parseWasm,
+  resolveAbiProfile,
   sha256Hex,
 } from '../../tools/air-core-gate/core-gate.mjs';
+import {
+  CORE_FUNCTION_EXPORTS_V5,
+  CORE_FUNCTION_EXPORT_COUNT_V5,
+  CORE_REQUIRED_EXPORTS_V5,
+} from '../../src/air-kernel-core/core-loader.mjs';
 import {
   buildWasm,
   codeSection,
@@ -33,38 +44,46 @@ import {
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
-
-const DIST_CRATES = [
-  'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm',
-  'crates/audit-style-kernel/dist/audit_style_kernel.wasm',
-  'crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm',
-  'crates/audit-font-shaper/dist/audit_font_shaper.wasm',
-];
+const DIST_V5_REL = 'crates/audit-core/dist-v5/audit_core.wasm';
+const DIST_V5_PATH = path.join(AUDIT_DIR, DIST_V5_REL);
 
 function passingExports() {
   return EXPECTED_EXPORTS.map((e) => ({ name: e.name, kind: e.kind }));
 }
 
-function passingWasm(overrides = {}) {
-  const funcs = passingExports().filter((e) => e.kind === 'function');
+function passingWasm({ abiVersion = 5, capabilities = KNOWN_CAPABILITIES_V5, ...overrides } = {}) {
+  const exportsList = overrides.exports ?? passingExports();
+  const funcs = exportsList.filter((e) => e.kind === 'function');
   return buildWasm({
-    exports: passingExports(),
     globals: 2,
     valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
-    functionBodies: funcs.map((e) => {
-      if (e.name === 'air_core_abi_version') return signedConstReturnBody(1);
-      if (e.name === 'air_core_capabilities') return signedConstReturnBody(0x7e);
-      return [0x0b]; // () -> (): bare end
-    }),
     ...overrides,
+    exports: exportsList,
+    functionBodies: funcs.map((e) => {
+      if (e.name === 'air_core_abi_version') return signedConstReturnBody(abiVersion);
+      if (e.name === 'air_core_capabilities') return signedConstReturnBody(capabilities);
+      return [0x0b];
+    }),
   });
 }
 
-test('M111 expected list is exactly 112 with the two air_core_* functions pinned', () => {
-  assert.equal(EXPECTED_EXPORT_COUNT, 112);
-  assert.equal(EXPECTED_EXPORTS.length, 112);
+function partialNamespaceWasm(namespaces) {
+  const keep = new Set(namespaces);
+  const entries = EXPECTED_EXPORTS.filter((e) => e.namespace !== 'core' && (e.namespace === 'host' || keep.has(e.namespace)));
+  return buildWasm({
+    exports: entries.map((e) => ({ name: e.name, kind: e.kind })),
+    globals: 2,
+    functionBodies: entries.filter((e) => e.kind === 'function').map(() => [0x0b]),
+  });
+}
+
+test('ABI 5 expected list pins 291 entries (288 functions + 3 host) and agrees with core-loader *_V5 tables', () => {
+  assert.equal(EXPECTED_EXPORT_COUNT, 291);
+  assert.equal(EXPECTED_EXPORT_COUNT_V5, EXPECTED_EXPORT_COUNT);
+  assert.equal(EXPECTED_EXPORTS.length, 291);
+  assert.equal(EXPECTED_EXPORTS_V5, EXPECTED_EXPORTS);
   const names = EXPECTED_EXPORTS.map((e) => e.name);
-  assert.equal(new Set(names).size, 112, 'expected names must be unique');
+  assert.equal(new Set(names).size, 291, 'expected names must be unique');
   assert.ok(names.includes('air_core_abi_version'));
   assert.ok(names.includes('air_core_capabilities'));
   assert.deepEqual(
@@ -73,56 +92,132 @@ test('M111 expected list is exactly 112 with the two air_core_* functions pinned
   );
   const counts = {};
   for (const e of EXPECTED_EXPORTS) counts[e.namespace] = (counts[e.namespace] ?? 0) + 1;
-  assert.deepEqual(counts, { core: 2, layout: 34, style: 15, render: 43, font: 15, host: 3 });
+  assert.deepEqual(counts, {
+    core: 2,
+    arena: 7,
+    layout: 53,
+    style: 69,
+    render: 101,
+    font: 18,
+    hit: 11,
+    svg: 15,
+    anim: 12,
+    host: 3,
+  });
+  assert.deepEqual(Object.keys(counts).sort(), [
+    'anim', 'arena', 'core', 'font', 'hit', 'host', 'layout', 'render', 'style', 'svg',
+  ]);
+
+  const gateFns = EXPECTED_EXPORTS.filter((e) => e.kind === 'function').map((e) => e.name).sort();
+  assert.deepEqual(gateFns, [...CORE_FUNCTION_EXPORTS_V5].sort());
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 288);
+  assert.deepEqual(
+    EXPECTED_EXPORTS.filter((e) => e.kind !== 'global').map((e) => e.name).sort(),
+    [...CORE_REQUIRED_EXPORTS_V5].sort(),
+  );
+
+  assert.deepEqual(Object.keys(ABI_PROFILES), ['5']);
+  assert.equal(ABI_PROFILES[5].abi, 5);
+  assert.equal(ABI_PROFILES[5].abiVersion, 5);
+  assert.equal(ABI_PROFILES[5].capabilities, KNOWN_CAPABILITIES_V5);
+  assert.equal(KNOWN_CAPABILITIES_V5, 0x7ffffffe);
+  assert.equal(ABI_PROFILES[5].exportCount, 291);
+  assert.equal(ABI_PROFILES[5].functionCount, 288);
+  assert.equal(ABI_PROFILES[5].optionalExportCount, 0);
+  assert.equal(resolveAbiProfile(undefined), ABI_PROFILES[5]);
+  assert.equal(resolveAbiProfile(null), ABI_PROFILES[5]);
+  assert.equal(resolveAbiProfile(5), ABI_PROFILES[5]);
 });
 
-test('M111 expected list anchors to the four committed dist wasm export tables', () => {
-  const expected = new Map(EXPECTED_EXPORTS.map((e) => [e.name, e.kind]));
-  const union = new Map();
-  for (const rel of DIST_CRATES) {
-    const bytes = fs.readFileSync(path.join(AUDIT_DIR, rel));
-    const parsed = parseWasm(bytes);
-    assert.deepEqual(parsed.errors, [], `${rel} must parse cleanly`);
-    assert.equal(parsed.imports.length, 0, `${rel} must have 0 imports`);
-    assert.equal(parsed.memories.length, 1, `${rel} must define exactly 1 memory`);
-    // Cross-check the hand parser against the platform parser.
-    const platform = WebAssembly.Module.exports(new WebAssembly.Module(bytes))
-      .map((e) => `${e.name}:${e.kind}`).sort();
-    const mine = parsed.exports.map((e) => `${e.name}:${e.kind}`).sort();
-    assert.deepEqual(mine, platform, `${rel}: hand parser disagrees with WebAssembly.Module`);
-    for (const e of parsed.exports) {
-      const prev = union.get(e.name);
-      assert.ok(prev === undefined || prev === e.kind, `kind conflict on ${e.name} across crates`);
-      union.set(e.name, e.kind);
-    }
+test('gate resolveAbiProfile and evaluateCoreGate reject retired abi 1, 2, 3 and 4 with TypeError', async () => {
+  for (const abi of [1, 2, 3, 4, 0, 6, '5', true]) {
+    assert.throws(() => resolveAbiProfile(abi), TypeError);
+    await assert.rejects(evaluateCoreGate(passingWasm(), { abi }), TypeError);
   }
-  assert.equal(union.size, 110);
-  const absentFromDists = EXPECTED_EXPORTS.filter((e) => !union.has(e.name)).map((e) => e.name).sort();
-  assert.deepEqual(absentFromDists, ['air_core_abi_version', 'air_core_capabilities']);
-  const extraInDists = [...union.keys()].filter((n) => !expected.has(n)).sort();
-  assert.deepEqual(extraInDists, []);
-  for (const [name, kind] of union) assert.equal(expected.get(name), kind, `kind drift on ${name}`);
 });
 
-test('M111 namespaceOf buckets every prefixed family', () => {
+test('ABI 5 expected list anchors exactly to committed crates/audit-core/dist-v5/audit_core.wasm', () => {
+  const bytes = fs.readFileSync(DIST_V5_PATH);
+  const parsed = parseWasm(bytes);
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(parsed.imports.length, 0, 'dist-v5 must have 0 imports');
+  assert.equal(parsed.memories.length, 1, 'dist-v5 must define exactly 1 memory');
+
+  const platform = WebAssembly.Module.exports(new WebAssembly.Module(bytes))
+    .map((e) => `${e.name}:${e.kind}`).sort();
+  const mine = parsed.exports.map((e) => `${e.name}:${e.kind}`).sort();
+  assert.equal(platform.length, 291);
+  assert.deepEqual(mine, platform, 'hand parser must agree with WebAssembly.Module on dist-v5');
+
+  const expectedMap = new Map(EXPECTED_EXPORTS.map((e) => [e.name, e.kind]));
+  assert.equal(expectedMap.size, 291);
+  for (const e of parsed.exports) {
+    assert.equal(expectedMap.get(e.name), e.kind, `kind drift on ${e.name}`);
+  }
+  assert.equal(mine.length, expectedMap.size);
+});
+
+test('M111 namespaceOf buckets every ABI 5 prefixed family and host exports', () => {
   assert.equal(namespaceOf('air_core_abi_version'), 'core');
+  assert.equal(namespaceOf('air_core_capabilities'), 'core');
+  assert.equal(namespaceOf('air_arena_segment_ptr'), 'arena');
   assert.equal(namespaceOf('air_layout_session_new'), 'layout');
   assert.equal(namespaceOf('air_style_resolve'), 'style');
   assert.equal(namespaceOf('air_render_build'), 'render');
   assert.equal(namespaceOf('fs_parse_face'), 'font');
+  assert.equal(namespaceOf('air_hit_test'), 'hit');
+  assert.equal(namespaceOf('air_svg_serialize'), 'svg');
+  assert.equal(namespaceOf('air_anim_sample'), 'anim');
   assert.equal(namespaceOf('memory'), 'host');
+  assert.equal(namespaceOf('__data_end'), 'host');
   assert.equal(namespaceOf('__heap_base'), 'host');
   assert.equal(namespaceOf('something_else'), 'other');
 });
 
-test('M111 synthetic passing module: all checks pass, deterministic report shape', async () => {
+test('gate passes on committed dist-v5 with probeAbi and optional br twin', async () => {
+  const bytes = fs.readFileSync(DIST_V5_PATH);
+  const report = await evaluateCoreGate(bytes, {
+    abi: 5,
+    inputLabel: 'audit_core.wasm',
+    probeAbi: true,
+  });
+  assert.equal(report.pass, true, JSON.stringify(report.failures));
+  assert.equal(report.abiProfile.abi, 5);
+  assert.equal(report.abiProfile.abiVersion, 5);
+  assert.equal(report.abiProfile.capabilities, 0x7ffffffe);
+  assert.deepEqual(report.abiProbe, { status: 'ok', abiVersion: 5, capabilities: 0x7ffffffe, error: null });
+  assert.equal(report.exports.expectedCount, 291);
+  assert.equal(report.exports.actualCount, 291);
+  assert.deepEqual(report.exports.missing, []);
+  assert.deepEqual(report.exports.extra, []);
+  assert.equal(report.exports.optionalCount, 0);
+  assert.equal(report.exports.optionalGroupPresent, false);
+  assert.match(formatReport(report), /pass=true/);
+
+  const twinPath = `${DIST_V5_PATH}.br`;
+  if (fs.existsSync(twinPath)) {
+    const withTwin = await evaluateCoreGate(bytes, {
+      abi: 5,
+      probeAbi: true,
+      brMode: 'required',
+      brBytes: fs.readFileSync(twinPath),
+    });
+    assert.equal(withTwin.pass, true, JSON.stringify(withTwin.failures));
+    assert.equal(withTwin.brTwin.status, 'ok');
+    assert.equal(withTwin.brTwin.roundTripOk, true);
+  }
+});
+
+test('M111 synthetic passing ABI 5 module: all checks pass, deterministic report shape', async () => {
   const wasm = passingWasm();
-  // The fixture must be a real, instantiable module.
   const instance = new WebAssembly.Instance(new WebAssembly.Module(wasm), {});
   assert.equal(instance.exports.memory instanceof WebAssembly.Memory, true);
+  assert.equal(instance.exports.air_core_abi_version(), 5);
+  assert.equal(instance.exports.air_core_capabilities(), 0x7ffffffe);
 
-  const report = await evaluateCoreGate(wasm, { inputLabel: 'core.wasm' });
+  const report = await evaluateCoreGate(wasm, { inputLabel: 'core.wasm', abi: 5 });
   assert.equal(report.schema, GATE_SCHEMA);
+  assert.equal(report.evidenceLevel, 'L1-static-bytes');
   assert.equal(report.pass, true, JSON.stringify(report.failures));
   assert.deepEqual(report.failures, []);
   assert.deepEqual(report.checks.map((c) => `${c.name}=${c.ok}`), [
@@ -138,12 +233,15 @@ test('M111 synthetic passing module: all checks pass, deterministic report shape
     globalInitOperandErrors: [],
     globalInitTypeMismatches: [],
   });
+  assert.deepEqual(report.abiProfile, { abi: 5, abiVersion: 5, capabilities: 0x7ffffffe });
   assert.equal(report.header.magicOk, true);
   assert.equal(report.header.version, 1);
   assert.equal(report.imports.count, 0);
   assert.equal(report.memory.count, 1);
-  assert.equal(report.exports.expectedCount, 112);
-  assert.equal(report.exports.actualCount, 112);
+  assert.equal(report.exports.expectedCount, 291);
+  assert.equal(report.exports.actualCount, 291);
+  assert.equal(report.exports.optionalCount, 0);
+  assert.equal(report.exports.optionalGroupPresent, false);
   assert.equal(report.brTwin.status, 'absent');
   assert.equal(report.abiProbe, null);
   assert.equal(report.input.sha256, sha256Hex(wasm));
@@ -246,18 +344,33 @@ test('M111 export gate: missing, extra, kind-mismatch and duplicate exports each
   assert.ok(rDup.failures.some((f) => f.code === 'exports-duplicate'));
 });
 
-test('M111 current dist wasm fails the unified gate as a strict subset (missing only)', async () => {
-  const layout = fs.readFileSync(path.join(AUDIT_DIR, DIST_CRATES[0]));
-  const report = await evaluateCoreGate(layout, { inputLabel: 'audit_layout_kernel.wasm' });
+test('synthetic partial-namespace and ABI 1-4 artifacts fail the unified gate on missing exports (strict subset)', async () => {
+  const layoutOnly = partialNamespaceWasm(['layout']);
+  assert.ok(new WebAssembly.Module(layoutOnly) instanceof WebAssembly.Module);
+  const report = await evaluateCoreGate(layoutOnly, { inputLabel: 'layout-only.wasm' });
   assert.equal(report.pass, false);
   assert.deepEqual(report.exports.extra, []);
+  assert.equal(report.exports.missing.length, 291 - 53 - 3);
   assert.ok(report.exports.missing.includes('air_core_abi_version'));
   assert.ok(report.exports.missing.includes('air_style_resolve'));
-  assert.equal(report.exports.namespaces.layout.present, 34);
+  assert.equal(report.exports.namespaces.layout.present, 53);
+  assert.equal(report.exports.namespaces.layout.expected, 53);
   assert.equal(report.exports.namespaces.core.present, 0);
-  // Everything except the export set itself passes on a healthy dist wasm.
   for (const c of report.checks.filter((x) => x.name !== 'exports')) {
-    assert.equal(c.ok, true, `${c.name} should pass on the layout dist: ${c.detail}`);
+    assert.equal(c.ok, true, `${c.name} should pass on a clean partial module: ${c.detail}`);
+  }
+
+  // Synthetic wasm carrying ABI 1-4 probe values with only that era's namespaces fails on missing ABI 5 exports.
+  for (const namespaces of [
+    ['layout', 'style', 'render', 'font'],
+    ['layout', 'style', 'render', 'font', 'hit', 'svg', 'anim'],
+  ]) {
+    const partial = partialNamespaceWasm(namespaces);
+    const r = await evaluateCoreGate(partial, { probeAbi: true });
+    assert.equal(r.pass, false);
+    assert.ok(r.exports.missing.length > 0);
+    assert.ok(r.failures.some((f) => f.code === 'exports-missing'));
+    assert.equal(r.abiProbe.status, 'missing-export');
   }
 });
 
@@ -303,75 +416,51 @@ test('M111 brotli twin: absent-auto passes, absent-required fails, corrupt fails
   assert.ok(corrupt.failures.some((f) => f.code === 'br-decompress-failed'));
 });
 
-test('M111 ABI probe: calls air_core_* on the synthetic module; profile mismatch and bad returns fail', async () => {
-  const funcs = passingExports().filter((e) => e.kind === 'function');
-  const bodies = funcs.map((e) => {
-    if (e.name === 'air_core_abi_version') return signedConstReturnBody(1);
-    if (e.name === 'air_core_capabilities') return signedConstReturnBody(0x7e);
-    return [0x0b];
-  });
-  const wasm = buildWasm({
-    exports: passingExports(),
-    globals: 2,
-    valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
-    functionBodies: bodies,
-  });
-  const ok = await evaluateCoreGate(wasm, { probeAbi: true });
+test('M111 ABI probe: calls air_core_* on ABI 5 modules; ABI 1-4 / caps mismatch / bad returns fail closed', async () => {
+  const wasm = passingWasm();
+  const ok = await evaluateCoreGate(wasm, { probeAbi: true, abi: 5 });
   assert.equal(ok.pass, true, JSON.stringify(ok.failures));
-  assert.deepEqual(ok.abiProbe, { status: 'ok', abiVersion: 1, capabilities: 0x7e, error: null });
+  assert.deepEqual(ok.abiProbe, { status: 'ok', abiVersion: 5, capabilities: 0x7ffffffe, error: null });
 
   const noProbe = await evaluateCoreGate(wasm, { probeAbi: false });
   assert.equal(noProbe.abiProbe, null);
   assert.equal(noProbe.checks.some((c) => c.name === 'abiProbe'), false);
 
-  // Probe values that disagree with the ABI v1 profile fail closed (abi/caps
-  // assertion); the static export set still matches so only the probe fails.
-  const mismatchBodies = funcs.map((e) => {
-    if (e.name === 'air_core_abi_version') return signedConstReturnBody(3);
-    if (e.name === 'air_core_capabilities') return signedConstReturnBody(42);
-    return [0x0b];
-  });
-  const mismatchWasm = buildWasm({
-    exports: passingExports(),
-    globals: 2,
-    valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
-    functionBodies: mismatchBodies,
-  });
-  const mismatch = await evaluateCoreGate(mismatchWasm, { probeAbi: true });
-  assert.equal(mismatch.pass, false);
-  assert.equal(mismatch.abiProbe.status, 'abi-mismatch');
-  assert.equal(mismatch.abiProbe.abiVersion, 3);
-  assert.equal(mismatch.abiProbe.capabilities, 42);
-  assert.ok(mismatch.failures.some((f) => f.code === 'abi-probe:abi-mismatch'));
+  // ABI 1, 2, 3 and 4 probe words with their legacy masks fail the ABI 5 probe on
+  // a module whose export names/kinds still match (so only abiProbe fails).
+  for (const [abiVersion, mask] of [[1, 0x7e], [2, 0xffe], [3, 0x1ffe], [4, 0x7ffe]]) {
+    const mismatch = await evaluateCoreGate(passingWasm({ abiVersion, capabilities: mask }), { probeAbi: true });
+    assert.equal(mismatch.pass, false);
+    assert.equal(mismatch.abiProbe.status, 'abi-mismatch');
+    assert.equal(mismatch.abiProbe.abiVersion, abiVersion);
+    assert.equal(mismatch.abiProbe.capabilities, mask);
+    assert.ok(mismatch.failures.some((f) => f.code === 'abi-probe:abi-mismatch'));
+    assert.deepEqual(mismatch.exports.missing, []);
+    assert.equal(mismatch.checks.find((c) => c.name === 'exports').ok, true);
+  }
+
+  // Wrong capability word on an abi=5 module also fails the probe (static export set still passes).
+  const wrongCaps = await evaluateCoreGate(passingWasm({ capabilities: 0x7e }), { probeAbi: true });
+  assert.equal(wrongCaps.pass, false);
+  assert.equal(wrongCaps.abiProbe.status, 'abi-mismatch');
+  assert.equal(wrongCaps.abiProbe.abiVersion, 5);
+  assert.equal(wrongCaps.abiProbe.capabilities, 0x7e);
 
   // air_core_* missing -> probe reports missing-export and fails closed.
   const missing = passingExports().filter((e) => e.name !== 'air_core_abi_version');
-  const rMissing = await evaluateCoreGate(
-    buildWasm({
-      exports: missing,
-      globals: 2,
-      valueReturningExports: ['air_core_capabilities'],
-      functionBodies: bodies.filter((_, i) => funcs[i].name !== 'air_core_abi_version'),
-    }),
-    { probeAbi: true },
-  );
+  const rMissing = await evaluateCoreGate(passingWasm({ exports: missing }), { probeAbi: true });
   assert.equal(rMissing.pass, false);
   assert.equal(rMissing.abiProbe.status, 'missing-export');
   assert.ok(rMissing.failures.some((f) => f.code === 'abi-probe:missing-export'));
 
   // Negative return -> invalid-return, never coerced to a pass.
-  const badReturnWasm = buildProbableBadReturnModule();
-  const rBad = await evaluateCoreGate(badReturnWasm, { probeAbi: true });
+  const rBad = await evaluateCoreGate(buildProbableBadReturnModule(), { probeAbi: true });
   assert.equal(rBad.pass, false);
   assert.equal(rBad.abiProbe.status, 'invalid-return');
   assert.ok(rBad.failures.some((f) => f.code === 'abi-probe:invalid-return'));
 });
 
 function buildProbableBadReturnModule() {
-  // (func (export "air_core_abi_version") (result i32) (i32.const -1))
-  // (func (export "air_core_capabilities") (result i32) (i32.const 0))
-  // (memory (export "memory") 1)
-  // Built with the shared fixture builder (correct LEB section sizes).
   return buildWasm({
     exports: [
       { name: 'air_core_abi_version', kind: 'function' },
@@ -380,8 +469,8 @@ function buildProbableBadReturnModule() {
     ],
     valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
     functionBodies: [
-      [0x41, 0x7f, 0x0b], // i32.const -1; end
-      [0x41, 0x00, 0x0b], // i32.const 0; end
+      [0x41, 0x7f, 0x0b],
+      [0x41, 0x00, 0x0b],
     ],
   });
 }
@@ -419,19 +508,20 @@ test('M111 custom expected list drives the export comparison (name-only entries)
 
 test('M111 determinism: identical inputs yield byte-identical JSON reports', async () => {
   const wasm = passingWasm();
-  const opts = { inputLabel: 'core.wasm', brMode: 'required', brBytes: brotliCompressSync(wasm), probeAbi: true };
+  const opts = { inputLabel: 'core.wasm', abi: 5, brMode: 'required', brBytes: brotliCompressSync(wasm), probeAbi: true };
   const a = await evaluateCoreGate(wasm, opts);
   const b = await evaluateCoreGate(wasm, { ...opts });
   assert.equal(JSON.stringify(a), JSON.stringify(b));
   assert.equal(a.pass, true, JSON.stringify(a.failures));
 });
 
-test('M111 API misuse throws (bad brMode, malformed expected) instead of passing vacuously', async () => {
+test('M111 API misuse throws (bad brMode, malformed expected, non-bytes) instead of passing vacuously', async () => {
   await assert.rejects(() => evaluateCoreGate(passingWasm(), { brMode: 'sometimes' }), /brMode/);
   await assert.rejects(
     () => evaluateCoreGate(passingWasm(), { expected: ['x', 'x'] }),
     /重复/,
   );
+  assert.throws(() => parseWasm('not-bytes'), TypeError);
 });
 
 // --- M111-r1 P1-1 regression: section order + export index spaces --------
@@ -440,26 +530,26 @@ function structureFailure(report) {
   return report.failures.find((f) => f.code === 'export-index-out-of-range' || f.code === 'section-order');
 }
 
-test('M111-r1 export function index 999 (only 109 defined) fails closed', async () => {
-  const exports = passingExports().map((e) =>
+test('M111-r1 export function index 999 (only 288 defined) fails closed', async () => {
+  const exportsList = passingExports().map((e) =>
     (e.name === 'air_core_abi_version' ? { ...e, index: 999 } : e));
-  const wasm = passingWasm({ exports });
-  // The platform loader must reject this binary -- the gate may not pass it.
+  const wasm = passingWasm({ exports: exportsList });
   assert.throws(() => new WebAssembly.Module(wasm), /out of bounds/);
   const report = await evaluateCoreGate(wasm);
   assert.equal(report.pass, false, JSON.stringify(report.failures));
   assert.equal(report.checks.find((c) => c.name === 'structure').ok, false);
   assert.ok(report.failures.some((f) => f.code === 'export-index-out-of-range'));
   assert.deepEqual(report.structure.exportIndexErrors, [
-    { name: 'air_core_abi_version', kind: 'function', index: 999, spaceSize: 109 },
+    { name: 'air_core_abi_version', kind: 'function', index: 999, spaceSize: 288 },
   ]);
   assert.deepEqual(report.structure.sectionOrderErrors, []);
+  assert.ok(structureFailure(report));
 });
 
 test('M111-r1 export memory index 7 (only 1 memory) fails closed', async () => {
-  const exports = passingExports().map((e) =>
+  const exportsList = passingExports().map((e) =>
     (e.name === 'memory' ? { ...e, index: 7 } : e));
-  const wasm = passingWasm({ exports });
+  const wasm = passingWasm({ exports: exportsList });
   assert.throws(() => new WebAssembly.Module(wasm), /invalid exported memory index 7/);
   const report = await evaluateCoreGate(wasm);
   assert.equal(report.pass, false, JSON.stringify(report.failures));
@@ -471,9 +561,6 @@ test('M111-r1 export memory index 7 (only 1 memory) fails closed', async () => {
 });
 
 test('M111-r1 export-before-memory section order fails with section-order', async () => {
-  // Hand-assembled out-of-order module: export (7) before memory (5).
-  // A custom expect list keeps every other check green so section-order
-  // is the sole reason for failure; the platform loader rejects it too.
   const wasm = Buffer.concat([
     headerBytes(),
     typeSection(),
@@ -508,7 +595,6 @@ test('M111-r1 datacount in its legal slot (after element, before code) passes st
       { name: 'only_func', kind: 'function', index: 0 },
     ]),
     datacountSection(0),
-    // code section (id 10) with one empty body: count 1, body size 2 (0 locals + end)
     rawSection(10, Buffer.from([0x01, 0x02, 0x00, 0x0b])),
   ]);
   assert.ok(new WebAssembly.Module(wasm) instanceof WebAssembly.Module);
@@ -520,7 +606,6 @@ test('M111-r1 datacount in its legal slot (after element, before code) passes st
 });
 
 test('M111-r1 global/table export indexes are validated against measured spaces', async () => {
-  // __heap_base at global index 5 with only 2 defined globals.
   const badGlobal = passingExports().map((e) =>
     (e.name === '__heap_base' ? { ...e, index: 5 } : e));
   const wasmBadGlobal = passingWasm({ exports: badGlobal });
@@ -531,16 +616,49 @@ test('M111-r1 global/table export indexes are validated against measured spaces'
     { name: '__heap_base', kind: 'global', index: 5, spaceSize: 2 },
   ]);
 
-  // Table space: 1 defined table; exporting index 3 must fail, index 0 passes.
   const base = passingExports();
   const rBadTable = await evaluateCoreGate(buildWasm({
     exports: [...base, { name: 'tbl', kind: 'table', index: 3 }],
     tables: [{ min: 0 }],
     globals: 2,
     valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
+    functionBodies: base.filter((e) => e.kind === 'function').map((e) => {
+      if (e.name === 'air_core_abi_version') return signedConstReturnBody(5);
+      if (e.name === 'air_core_capabilities') return signedConstReturnBody(0x7ffffffe);
+      return [0x0b];
+    }),
   }));
   assert.equal(rBadTable.pass, false);
   assert.deepEqual(rBadTable.structure.exportIndexErrors, [
     { name: 'tbl', kind: 'table', index: 3, spaceSize: 1 },
   ]);
+});
+
+test('synthetic ABI 1-4 wasm files in a cleaned os.tmpdir() directory fail the gate (never touching crates/ or worktree)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'm572-gate-synth-'));
+  try {
+    for (const [abi, mask] of [[1, 0x7e], [2, 0xffe], [3, 0x1ffe], [4, 0x7ffe]]) {
+      // Small module exporting only the two core probes and memory.
+      const wasm = buildWasm({
+        exports: [
+          { name: 'air_core_abi_version', kind: 'function' },
+          { name: 'air_core_capabilities', kind: 'function' },
+          { name: 'memory', kind: 'memory' },
+        ],
+        valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
+        functionBodies: [signedConstReturnBody(abi), signedConstReturnBody(mask)],
+      });
+      const file = path.join(dir, `abi-${abi}.wasm`);
+      fs.writeFileSync(file, wasm);
+      assert.ok(fs.existsSync(file));
+      const report = await evaluateCoreGate(fs.readFileSync(file), { probeAbi: true });
+      assert.equal(report.pass, false);
+      assert.ok(report.exports.missing.length > 0);
+      assert.equal(report.abiProbe.status, 'abi-mismatch');
+      assert.equal(report.abiProbe.abiVersion, abi);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+  assert.equal(fs.existsSync(dir), false);
 });

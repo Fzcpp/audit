@@ -7,28 +7,32 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { brotliCompressSync } from 'node:zlib';
 
-import { EXPECTED_EXPORTS } from '../../tools/air-core-gate/core-gate.mjs';
+import {
+  EXPECTED_EXPORTS,
+  KNOWN_CAPABILITIES_V5,
+} from '../../tools/air-core-gate/core-gate.mjs';
 import { parseArgs } from '../../tools/air-core-gate/check-core.mjs';
 import { buildWasm, signedConstReturnBody } from './fixtures.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
 const CLI_PATH = path.join(AUDIT_DIR, 'tools', 'air-core-gate', 'check-core.mjs');
+const DIST_V5_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 
 function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   try { return fn(dir); } finally { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); }
 }
 
-function passingWasm() {
+function passingWasm({ abiVersion = 5, capabilities = KNOWN_CAPABILITIES_V5 } = {}) {
   const funcs = EXPECTED_EXPORTS.filter((e) => e.kind === 'function');
   return buildWasm({
     exports: EXPECTED_EXPORTS.map((e) => ({ name: e.name, kind: e.kind })),
     globals: 2,
     valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
     functionBodies: funcs.map((e) => {
-      if (e.name === 'air_core_abi_version') return signedConstReturnBody(1);
-      if (e.name === 'air_core_capabilities') return signedConstReturnBody(0x7e);
+      if (e.name === 'air_core_abi_version') return signedConstReturnBody(abiVersion);
+      if (e.name === 'air_core_capabilities') return signedConstReturnBody(capabilities);
       return [0x0b];
     }),
   });
@@ -43,54 +47,124 @@ function runCli(args) {
   });
 }
 
-test('M111 CLI happy path: exit 0, JSON report matches stdout summary, probe values reported', () => {
-  withTempDir('m111-cli-ok-', (dir) => {
+test('CLI happy path on committed dist-v5 with --abi 5: exit 0, probe values reported, no reports/ writes', () => {
+  const distBefore = fs.readdirSync(path.dirname(DIST_V5_WASM)).sort();
+  const r = runCli([DIST_V5_WASM, '--abi', '5', '--probe-abi', '--br-auto']);
+  assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
+  assert.match(r.stdout, /\[air-core-gate\] schema=air-core-gate-report\/1/);
+  assert.match(r.stdout, /pass=true/);
+  assert.match(r.stdout, /abiProbe status=ok abiVersion=5 capabilities=2147483646/);
+  assert.deepEqual(fs.readdirSync(path.dirname(DIST_V5_WASM)).sort(), distBefore);
+});
+
+test('CLI happy path on synthetic ABI 5 copy in temp dir: exit 0, JSON report matches stdout summary', () => {
+  const createdDir = withTempDir('m572-cli-ok-', (dir) => {
     const wasmPath = path.join(dir, 'core.wasm');
     const wasm = passingWasm();
     fs.writeFileSync(wasmPath, wasm);
     fs.writeFileSync(`${wasmPath}.br`, brotliCompressSync(wasm));
     const jsonOut = path.join(dir, 'report.json');
-    const r = runCli([wasmPath, '--br-required', '--probe-abi', '--json-out', jsonOut]);
+    const r = runCli([wasmPath, '--abi', '5', '--br-required', '--probe-abi', '--json-out', jsonOut]);
     assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`);
     assert.match(r.stdout, /\[air-core-gate\] schema=air-core-gate-report\/1/);
     assert.match(r.stdout, /pass=true/);
-    assert.match(r.stdout, /abiProbe status=ok abiVersion=1 capabilities=126/);
+    assert.match(r.stdout, /abiProbe status=ok abiVersion=5 capabilities=2147483646/);
 
-    const report = JSON.parse(fs.readFileSync(jsonOut, 'utf8'));
-    assert.equal(report.pass, true);
-    assert.equal(report.input.bytes, wasm.length);
-    assert.equal(report.brTwin.status, 'ok');
-    assert.deepEqual(report.abiProbe, { status: 'ok', abiVersion: 1, capabilities: 0x7e, error: null });
-    // No absolute paths / timestamps leak into the deterministic report.
     const raw = fs.readFileSync(jsonOut, 'utf8');
+    const report = JSON.parse(raw);
+    assert.equal(report.pass, true);
+    assert.equal(report.abiProfile.abi, 5);
+    assert.equal(report.abiProfile.capabilities, 0x7ffffffe);
+    assert.equal(report.input.bytes, wasm.length);
+    assert.equal(report.exports.expectedCount, 291);
+    assert.equal(report.exports.actualCount, 291);
+    assert.equal(report.brTwin.status, 'ok');
+    assert.deepEqual(report.abiProbe, { status: 'ok', abiVersion: 5, capabilities: 0x7ffffffe, error: null });
     assert.equal(raw.includes(dir), false);
     assert.equal(raw.includes('D:\\') || raw.includes('D:/'), false);
+    return dir;
   });
+  assert.equal(fs.existsSync(createdDir), false, 'temp directory must be removed after the test');
 });
 
-test('M111 CLI gate failure exits 1 with a full report (missing exports on a dist subset)', () => {
-  withTempDir('m111-cli-fail-', (dir) => {
-    const src = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
-    const copy = path.join(dir, 'layout.wasm');
-    fs.copyFileSync(src, copy);
+test('CLI gate failure exits 1 with a full report (missing exports on a synthetic layout subset)', () => {
+  withTempDir('m572-cli-fail-', (dir) => {
+    const layoutEntries = [
+      ...EXPECTED_EXPORTS.filter((e) => e.namespace === 'layout'),
+      { name: 'memory', kind: 'memory' },
+      { name: '__data_end', kind: 'global' },
+      { name: '__heap_base', kind: 'global' },
+    ];
+    const wasm = buildWasm({
+      exports: layoutEntries.map((e) => ({ name: e.name, kind: e.kind })),
+      globals: 2,
+      functionBodies: layoutEntries.filter((e) => e.kind === 'function').map(() => [0x0b]),
+    });
+    const file = path.join(dir, 'layout-subset.wasm');
+    fs.writeFileSync(file, wasm);
     const jsonOut = path.join(dir, 'report.json');
-    const r = runCli([copy, '--json-out', jsonOut]);
+    const r = runCli([file, '--abi', '5', '--json-out', jsonOut]);
     assert.equal(r.status, 1, `${r.stdout}\n${r.stderr}`);
     assert.match(r.stdout, /pass=false/);
     assert.match(r.stdout, /FAIL exports-missing/);
     const report = JSON.parse(fs.readFileSync(jsonOut, 'utf8'));
     assert.equal(report.pass, false);
-    assert.equal(report.exports.namespaces.layout.present, 34);
+    assert.equal(report.exports.namespaces.layout.present, 53);
+    assert.equal(report.exports.namespaces.layout.expected, 53);
     assert.equal(report.exports.namespaces.core.present, 0);
-    assert.equal(report.input.label, 'layout.wasm');
+    assert.equal(report.input.label, 'layout-subset.wasm');
   });
 });
 
-test('M111 CLI structural errors exit 2 and write no report', () => {
-  withTempDir('m111-cli-struct-', (dir) => {
+test('CLI synthetic wrong-caps and ABI 1-4 wasm files exit 1 under --probe-abi and write full failing reports', () => {
+  withTempDir('m572-cli-probe-', (dir) => {
+    for (const [label, probe] of [
+      ['abi1', { abiVersion: 1, capabilities: 0x7e }],
+      ['abi2', { abiVersion: 2, capabilities: 0xffe }],
+      ['abi3', { abiVersion: 3, capabilities: 0x1ffe }],
+      ['abi4', { abiVersion: 4, capabilities: 0x7ffe }],
+      ['wrong-caps', { abiVersion: 5, capabilities: 0x7e }],
+    ]) {
+      const wasmPath = path.join(dir, `${label}.wasm`);
+      fs.writeFileSync(wasmPath, passingWasm(probe));
+      const jsonOut = path.join(dir, `${label}.json`);
+      const r = runCli([wasmPath, '--abi', '5', '--probe-abi', '--json-out', jsonOut]);
+      assert.equal(r.status, 1, `${label}: ${r.stdout}\n${r.stderr}`);
+      assert.match(r.stdout, /FAIL abi-probe:abi-mismatch/);
+      const report = JSON.parse(fs.readFileSync(jsonOut, 'utf8'));
+      assert.equal(report.pass, false);
+      assert.equal(report.abiProbe.status, 'abi-mismatch');
+    }
+  });
+});
+
+test('CLI --abi 1, 2, 3, 4 and malformed/missing input exit 2 (argument/input error, no report)', () => {
+  withTempDir('m572-cli-struct-', (dir) => {
     const jsonOut = path.join(dir, 'report.json');
+    const legacyAbiCases = [
+      ['--abi', '1'],
+      ['--abi', '2'],
+      ['--abi', '3'],
+      ['--abi', '4'],
+      ['--abi=1'],
+      ['--abi=4'],
+    ];
+    const validWasmPath = path.join(dir, 'ok.wasm');
+    fs.writeFileSync(validWasmPath, passingWasm());
+    for (const abiArgs of legacyAbiCases) {
+      const r = runCli([validWasmPath, ...abiArgs, '--json-out', jsonOut]);
+      assert.equal(r.status, 2, `args=${abiArgs.join(' ')} stdout=${r.stdout} stderr=${r.stderr}`);
+      assert.equal(fs.existsSync(jsonOut), false);
+    }
+
+    const malformedPath = path.join(dir, 'corrupt.wasm');
+    fs.writeFileSync(malformedPath, Buffer.from([0x00, 0x61, 0x73]));
+    const corruptReport = runCli([malformedPath, '--json-out', path.join(dir, 'corrupt.json')]);
+    assert.equal(corruptReport.status, 1, `${corruptReport.stdout}\n${corruptReport.stderr}`);
+    assert.match(corruptReport.stdout, /FAIL (truncated-header|bad-magic)/);
+
     const cases = [
-      [], // missing positional
+      [],
       ['--bogus-flag'],
       [path.join(dir, 'missing.wasm')],
       [path.join(dir, 'notwasm.txt')],
@@ -101,24 +175,21 @@ test('M111 CLI structural errors exit 2 and write no report', () => {
       assert.equal(r.status, 2, `args=${args.join(' ')} stdout=${r.stdout} stderr=${r.stderr}`);
       assert.equal(fs.existsSync(jsonOut), false, `no report may be written for args=${args.join(' ')}`);
     }
-    // Two positionals.
-    const wasmPath = path.join(dir, 'a.wasm');
-    fs.writeFileSync(wasmPath, passingWasm());
-    const r = runCli([wasmPath, wasmPath]);
+    const r = runCli([validWasmPath, validWasmPath]);
     assert.equal(r.status, 2, r.stderr);
-    // --json-out overwriting the input is refused (exit 2, input untouched).
-    const before = fs.readFileSync(wasmPath);
-    const r2 = runCli([wasmPath, '--json-out', wasmPath]);
+
+    const before = fs.readFileSync(validWasmPath);
+    const r2 = runCli([validWasmPath, '--json-out', validWasmPath]);
     assert.equal(r2.status, 2, r2.stderr);
-    assert.deepEqual(fs.readFileSync(wasmPath), before);
+    assert.deepEqual(fs.readFileSync(validWasmPath), before);
   });
 });
 
-test('M111 CLI refuses reports/ output without --allow-reports-write; json-out == twin path refused', () => {
-  withTempDir('m111-cli-reports-', (dir) => {
+test('CLI refuses reports/ output without --allow-reports-write; json-out == twin path refused', () => {
+  withTempDir('m572-cli-reports-', (dir) => {
     const wasmPath = path.join(dir, 'core.wasm');
     fs.writeFileSync(wasmPath, passingWasm());
-    const reportsJson = path.join(AUDIT_DIR, 'reports', 'm111-should-not-exist.json');
+    const reportsJson = path.join(AUDIT_DIR, 'reports', 'm572-should-not-exist.json');
     try {
       const r = runCli([wasmPath, '--json-out', reportsJson]);
       assert.equal(r.status, 2, `${r.stdout}\n${r.stderr}`);
@@ -132,20 +203,19 @@ test('M111 CLI refuses reports/ output without --allow-reports-write; json-out =
   });
 });
 
-test('M111-r1 CLI refuses REPORTS/ uppercase variant on win32 (case-insensitive reports guard)', () => {
-  if (process.platform !== 'win32') return; // NTFS path casing is the vector under test
-  withTempDir('m111-cli-reports-case-', (dir) => {
+test('CLI refuses REPORTS/ uppercase variant on win32 (case-insensitive reports guard)', () => {
+  if (process.platform !== 'win32') return;
+  withTempDir('m572-cli-reports-case-', (dir) => {
     const wasmPath = path.join(dir, 'core.wasm');
     fs.writeFileSync(wasmPath, passingWasm());
-    const reportsJson = path.join(AUDIT_DIR, 'REPORTS', 'm111-should-not-exist-case.json');
+    const reportsJson = path.join(AUDIT_DIR, 'REPORTS', 'm572-should-not-exist-case.json');
     try {
       const r = runCli([wasmPath, '--json-out', reportsJson]);
       assert.equal(r.status, 2, `${r.stdout}\n${r.stderr}`);
       assert.equal(fs.existsSync(reportsJson), false);
-      // Mixed-case spelling of the audit dir itself must be refused too.
-      const mixedJson = path.join(AUDIT_DIR, 'reports', 'm111-should-not-exist-mixed.json');
+      const mixedJson = path.join(AUDIT_DIR, 'reports', 'm572-should-not-exist-mixed.json');
       const upperAuditDir = AUDIT_DIR.toUpperCase();
-      const mixedPath = path.join(upperAuditDir, 'REPORTS', 'm111-should-not-exist-mixed.json');
+      const mixedPath = path.join(upperAuditDir, 'REPORTS', 'm572-should-not-exist-mixed.json');
       try {
         const rMixed = runCli([wasmPath, '--json-out', mixedPath]);
         assert.equal(rMixed.status, 2, `${rMixed.stdout}\n${rMixed.stderr}`);
@@ -159,8 +229,8 @@ test('M111-r1 CLI refuses REPORTS/ uppercase variant on win32 (case-insensitive 
   });
 });
 
-test('M111 CLI --expect-file overrides the pinned list; malformed expect file exits 2', () => {
-  withTempDir('m111-cli-expect-', (dir) => {
+test('CLI --expect-file overrides the pinned 291 list; malformed expect file exits 2', () => {
+  withTempDir('m572-cli-expect-', (dir) => {
     const wasmPath = path.join(dir, 'small.wasm');
     fs.writeFileSync(wasmPath, buildWasm({
       exports: [
@@ -171,10 +241,9 @@ test('M111 CLI --expect-file overrides the pinned list; malformed expect file ex
     }));
     const expectPath = path.join(dir, 'expect.json');
     fs.writeFileSync(expectPath, JSON.stringify(['memory:memory', 'only_func:function']));
-    const ok = runCli([wasmPath, '--expect-file', expectPath]);
+    const ok = runCli([wasmPath, '--abi', '5', '--expect-file', expectPath]);
     assert.equal(ok.status, 0, `${ok.stdout}\n${ok.stderr}`);
 
-    // Same wasm against the default 112 pin must fail the gate (exit 1).
     const gated = runCli([wasmPath]);
     assert.equal(gated.status, 1, `${gated.stdout}\n${gated.stderr}`);
 
@@ -187,11 +256,11 @@ test('M111 CLI --expect-file overrides the pinned list; malformed expect file ex
   });
 });
 
-test('M111 CLI twin modes: --br-required without twin exits 1; --br-off ignores a corrupt twin', () => {
-  withTempDir('m111-cli-twin-', (dir) => {
+test('CLI twin modes: --br-required without twin exits 1; --br-off ignores a corrupt twin', () => {
+  withTempDir('m572-cli-twin-', (dir) => {
     const wasmPath = path.join(dir, 'core.wasm');
     fs.writeFileSync(wasmPath, passingWasm());
-    const required = runCli([wasmPath, '--br-required']);
+    const required = runCli([wasmPath, '--abi', '5', '--br-required']);
     assert.equal(required.status, 1, `${required.stdout}\n${required.stderr}`);
     assert.match(required.stdout, /FAIL br-twin-missing/);
 
@@ -204,7 +273,14 @@ test('M111 CLI twin modes: --br-required without twin exits 1; --br-off ignores 
   });
 });
 
-test('M111 parseArgs: br-mode spellings, mutual exclusion, duplicate and missing values fail closed', () => {
+test('parseArgs: default abi is 5, --abi 5 accepted, --abi 1-4 rejected; br-mode/duplicate/value rules', () => {
+  assert.equal(parseArgs(['x.wasm']).abi, 5);
+  assert.equal(parseArgs(['x.wasm', '--abi', '5']).abi, 5);
+  assert.equal(parseArgs(['x.wasm', '--abi=5']).abi, 5);
+  for (const v of ['1', '2', '3', '4', '0', '6']) {
+    assert.throws(() => parseArgs(['x.wasm', '--abi', v]), /--abi/);
+    assert.throws(() => parseArgs(['x.wasm', `--abi=${v}`]), /--abi/);
+  }
   assert.equal(parseArgs(['x.wasm']).brMode, 'auto');
   assert.equal(parseArgs(['x.wasm', '--br-required']).brMode, 'required');
   assert.equal(parseArgs(['x.wasm', '--br-mode=off']).brMode, 'off');
