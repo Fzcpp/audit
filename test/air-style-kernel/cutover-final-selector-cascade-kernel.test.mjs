@@ -1,7 +1,7 @@
 /**
  * M57: kernel-only verification of style-kernel selector matching, specificity,
  * cascade, computed values and fail-closed behavior against the committed
- * unified core `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5, 300 exports,
+ * unified core `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5, 322 exports,
  * 0 imports) in this worktree.
  *
  * Every assertion is made through the Rust kernel surfaces directly:
@@ -1849,15 +1849,15 @@ test('M57 negative: kernel row errors and facade lifecycle fail closed', () => {
 test('M57 hygiene: dist-v5 pin, determinism, LF and no values/resolver imports', () => {
   const exports = CORE.exports;
 
-  // Committed dist-v5 pin: sha256 matches manifest, 0 imports, 300 exports (297 functions).
+  // Committed dist-v5 pin: sha256 matches manifest, 0 imports, 322 exports (321 functions).
   const manifest = JSON.parse(readFileSync(DIST_V5_MANIFEST_PATH, 'utf8'));
   const sha256 = createHash('sha256').update(DIST_V5_BYTES).digest('hex');
   assert.equal(sha256, manifest.files[0].sha256, 'dist-v5 sha256 matches wasm-core-pack manifest');
   assert.deepEqual(Array.from(DIST_V5_BYTES.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00], 'wasm magic + version 1');
   assert.deepEqual(WebAssembly.Module.imports(DIST_V5_MODULE), [], 'dist-v5 has 0 imports');
   const exportInfo = WebAssembly.Module.exports(DIST_V5_MODULE);
-  assert.equal(exportInfo.length, 298, '298 total exports');
-  assert.equal(exportInfo.filter((entry) => entry.kind === 'function').length, 297, '297 functions');
+  assert.equal(exportInfo.length, 322, '322 total exports');
+  assert.equal(exportInfo.filter((entry) => entry.kind === 'function').length, 321, '321 functions');
   assert.equal(exportInfo.filter((entry) => entry.kind === 'memory').length, 1, '1 memory export');
   const exportNames = exportInfo.map((entry) => entry.name);
   assert.ok(exportNames.some((name) => name.startsWith('air_style_extras_')), 'M591 air_style_extras_* exports are present in this wasm');

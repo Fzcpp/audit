@@ -1,6 +1,6 @@
 // M129: unified audit_core.wasm loading path in air-web-boot (ABI v5 / dist-v5 only).
 // The committed crates/audit-core/dist-v5/audit_core.wasm is the linked unified
-// ABI v5 core (abi 5, capabilities 0x7ffffffe, 297 function exports + memory).
+// ABI v5 core (abi 5, capabilities 0x7ffffffe, 321 function exports + memory).
 // Boot validates cores strictly against profile [5] and requires the complete
 // 0x7ffffffe capability mask; retired ABI 1-4 probes/profiles fail closed.
 // Pure Node with mocked fetchers/decompressors only: no browser, no network.
@@ -393,9 +393,9 @@ test('M129 committed dist-v5 audit_core.wasm loads through the real core-loader 
     assert.equal(boot.core.capabilities, CAPS_V5);
     assert.equal(boot.core.exports.air_core_abi_version(), 5);
     assert.equal(boot.core.exports.air_core_capabilities(), CAPS_V5);
-    assert.ok(CORE_FUNCTION_EXPORTS_V5.length === 297);
+    assert.ok(CORE_FUNCTION_EXPORTS_V5.length === 321);
     for (const name of CORE_FUNCTION_EXPORTS_V5) assert.equal(typeof boot.core.exports[name], 'function', name);
-    assert.ok(Object.keys(boot.core.exports).length >= 298, 'ABI v5 export surface (297 functions + memory + linker globals)');
+    assert.equal(Object.keys(boot.core.exports).length, 322, 'ABI v5 export surface (321 functions + memory)');
     assert.equal(typeof boot.core.exports.air_render_set_blend, 'function');
     assert.equal(typeof boot.core.exports.air_render_set_resources, 'function');
     assert.ok(boot.core.memory && typeof boot.core.memory.buffer.byteLength === 'number');

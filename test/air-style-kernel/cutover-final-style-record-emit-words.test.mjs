@@ -1,9 +1,8 @@
 /**
  * KT05 (M58): kernel-only verification of StyleRecord v2 128-word emission
  * from the Rust style kernel on the committed unified core wasm
- * `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5, 291 exports = 288
- * functions + memory + __data_end + __heap_base, 0 imports, 69 `air_style_*`
- * exports; no `air_style_extras_*` surface exists in this artifact).
+ * `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5, 322 exports = 321
+ * functions + memory, 0 imports, 101 `air_style_*` exports).
  *
  * Every expectation is a literal value derived from CSS / StyleRecord v2
  * contract semantics (f32 bit patterns via Math.fround, enum codes, side-table
@@ -299,21 +298,21 @@ function assertF32Word(words, word, expected, label) {
 // Artifact / export surface
 // ---------------------------------------------------------------------------
 
-test('KT05 committed dist-v5 core: 0 imports, 300 exports (297 fns), ABI 5 / caps 0x7ffffffe, style namespace present', () => {
+test('KT05 committed dist-v5 core: 0 imports, 322 exports (321 fns), ABI 5 / caps 0x7ffffffe, style namespace present', () => {
   assert.deepEqual(Array.from(CORE_BYTES.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00], 'wasm magic + version 1');
   assert.deepEqual(WebAssembly.Module.imports(CORE_MODULE), [], 'unified core wasm must have 0 imports');
 
   const moduleExports = WebAssembly.Module.exports(CORE_MODULE);
   const names = moduleExports.map((entry) => entry.name);
-  assert.equal(names.length, 298, 'dist-v5 core exports 298 entries (297 functions + memory + __data_end + __heap_base)');
-  assert.equal(moduleExports.filter((entry) => entry.kind === 'function').length, 297, '297 function exports');
+  assert.equal(names.length, 322, 'dist-v5 core exports 322 entries (321 functions + memory)');
+  assert.equal(moduleExports.filter((entry) => entry.kind === 'function').length, 321, '321 function exports');
   assert.equal(moduleExports.filter((entry) => entry.kind === 'memory').length, 1, 'one shared linear memory export');
   assert.ok(names.includes('memory'));
   assert.equal(names.includes('__data_end'), false);
   assert.equal(names.includes('__heap_base'), false);
 
   const styleNames = names.filter((name) => name.startsWith('air_style_'));
-  assert.equal(styleNames.length, 77, 'dist-v5 links 77 air_style_* exports');
+  assert.equal(styleNames.length, 101, 'dist-v5 links 101 air_style_* exports');
   for (const name of STYLE_KERNEL_REQUIRED_EXPORTS) {
     assert.ok(names.includes(name), `unified core must export ${name}`);
   }

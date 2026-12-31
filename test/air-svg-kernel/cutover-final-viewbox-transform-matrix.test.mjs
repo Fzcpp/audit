@@ -1,8 +1,8 @@
 /**
  * KT21 (M74): kernel-only verification for SVG viewBox → viewport transform
  * matrices, CSS transform matrices, colors and easing against the committed
- * unified core `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5, 291 exports
- * incl. memory, __data_end, __heap_base; 288 functions, 0 imports).
+ * unified core `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5, 322 exports
+ * incl. memory; 321 functions, 0 imports).
  *
  * Every expected value below is derived from spec semantics (SVG 1.1 §7.8 /
  * SVG2 §8 preserveAspectRatio viewport mapping; CSS Transforms L1 §5 matrix
@@ -1582,15 +1582,15 @@ test('KT21 T2d: SVGQ request negative matrix and query adapter fail-closed surfa
 });
 
 test('KT21 T2e: hygiene — committed dist-v5 surface, non-writable exports, determinism, LF and no retired imports', () => {
-  // Export surface: 297 functions + memory + __data_end + __heap_base = 300, 0 imports.
+  // Export surface: 321 functions + memory = 322, 0 imports.
   const module = new WebAssembly.Module(WASM_BYTES);
   assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist-v5 has 0 imports');
   const names = WebAssembly.Module.exports(module).map((entry) => entry.name);
-  assert.equal(names.length, 298, '298 total exports');
+  assert.equal(names.length, 322, '322 total exports');
   assert.equal(
-    names.filter((n) => !['memory', '__data_end', '__heap_base'].includes(n)).length,
-    297,
-    '297 function exports',
+    names.filter((n) => n !== 'memory').length,
+    321,
+    '321 function exports',
   );
   assert.ok(names.includes('memory'), 'memory exported');
   assert.ok(names.some((n) => n.startsWith('air_style_extras_')), 'M591 extras exports present');

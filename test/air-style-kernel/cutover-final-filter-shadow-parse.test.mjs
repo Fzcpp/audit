@@ -243,7 +243,7 @@ test('dist-v5 artifact exports the value filter and shadow-list ABI surface', ()
   assert.deepEqual(Array.from(wasmBytes.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
   assert.equal(WebAssembly.Module.imports(wasmModule).length, 0, 'dist-v5 core must have zero imports');
   const names = WebAssembly.Module.exports(wasmModule).map((entry) => entry.name);
-  assert.equal(names.length, 298, 'dist-v5 core exposes exactly 298 exports');
+  assert.equal(names.length, 322, 'dist-v5 core exposes exactly 322 exports');
   for (const name of [
     'memory',
     'air_core_abi_version',
