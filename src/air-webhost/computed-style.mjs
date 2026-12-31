@@ -1,8 +1,15 @@
 /**
  * Computed-style service for the virtual window: a `getComputedStyle` surface
- * backed by the air-style resolver cascade.
+ * backed by StyleRecord v2 rows and the resolver's typed v2 side tables.
  *
- * Contract (M903):
+ * Contract (M493 S6-5d):
+ * - Every standard property read is decoded from the 128-word StyleRecord v2
+ *   row (`getStyleRecordV2`) plus the resolver's v2 side tables
+ *   (`getStyleRecordV2SideTables` / `getComputedBox`). The legacy 80-word v1
+ *   StyleRecord is never read: there is no v1 slot fallback, no v1 projection
+ *   and no compatibility switch. An element (or pseudo) without a valid v2
+ *   row returns CSS initial/default values; a row rejected by the strict v2
+ *   decode contract fails closed the same way (never a word-derived value).
  * - Each call returns a fresh read-only snapshot declaration captured at call
  *   time. Mutating the document afterwards does not change an already
  *   returned snapshot; call again to poll for new values (the usual game
@@ -13,61 +20,52 @@
  *   `transitionDuration`, `transform`); `getPropertyValue` accepts kebab-case
  *   or camelCase names. Custom properties (`--name`) keep their case and
  *   return their computed value: the cascaded token stream with `var()`
- *   references substituted. An unresolvable `var()` or the `initial`
- *   keyword makes the property guaranteed-invalid, so it is omitted from
- *   the snapshot and reads return the empty string; `inherit`/`unset`
+ *   references substituted. Custom properties have no StyleRecord v2 slot;
+ *   they ride the resolver's `rawCustom` cascade map (the only custom-property
+ *   channel in the resolver; absent on kernel-mode views, where inline style
+ *   is the source), never a v1 record slot. An unresolvable `var()` or the
+ *   `initial` keyword makes the property guaranteed-invalid, so it is omitted
+ *   from the snapshot and reads return the empty string; `inherit`/`unset`
  *   take the parent's computed value. Unknown camelCase reads return
  *   `undefined`; unknown `getPropertyValue` reads return the empty string.
- * - Animation and transition longhands always serialize from the structured
- *   cascade records (comma lists joined with `, `, times in seconds such as
- *   `0.2s`), falling back to CSS initial values when nothing is declared.
- *   The `animation` and `transition` shorthands return the composed
- *   shorthand text, or the empty string when every longhand is at its
- *   initial value (mirroring the air-style box-extras convention).
- * - `transform` serializes the resolved 2D matrix as `matrix(a, b, c, d, e,
- *   f)`, or `none` when unset. Values the frozen 2D matrix cannot represent
- *   (for example a perspective list) return the declared text verbatim.
- * - Visual paint shorthands serialize from the live cascaded resolver
- *   result (structured side-table data first, the cascaded declaration text
- *   only as a fallback): `box-shadow` / `text-shadow` are `none` only with
- *   zero layers, otherwise a comma-separated `inset? offsetXpx offsetYpx
- *   [blurPx [spreadPx]] color` list (`inset` first, blur/spread omitted when
- *   zero and no later length follows, color from the shared `fmtColor`
- *   serializer; text-shadow has no spread/inset). `filter` /
- *   `backdrop-filter` are `none` when empty, otherwise the parsed function
- *   chain space-separated (`blur(4px)`, `brightness(1.2)`, `%` arguments
- *   normalized to unitless, `hue-rotate` in `deg`, `drop-shadow(...)` with
- *   resolved px and color). `clip-path` is `none` when unset, otherwise the
- *   structured polygon/inset/circle/ellipse shape (fill-rule, `round`
- *   radii and `at` positions preserved; lengths keep their authored unit
- *   except em/rem/calc(), which resolve to px).
+ * - Animation and transition longhands serialize from the animations side
+ *   table (`entries`), comma lists joined with `, `, times in seconds such as
+ *   `0.2s`; the `animation` and `transition` shorthands return the composed
+ *   shorthand text, or the empty string when every longhand is at its initial
+ *   value (mirroring the air-style box-extras convention).
+ * - `transform` serializes the transforms side-table matrix (percent translate
+ *   coefficients resolved against the live box context) as `matrix(a, b, c,
+ *   d, e, f)`, or `none` when unset.
+ * - Visual paint shorthands serialize from the v2 side rows: `box-shadow` /
+ *   `text-shadow` from the shadows row (`none` only with zero layers, else a
+ *   comma-separated `inset? offsetXpx offsetYpx [blurPx [spreadPx]] color`
+ *   list; text-shadow has no spread/inset). `filter` / `backdrop-filter` from
+ *   the filters / backdropFilters rows (`none` when empty, else the parsed
+ *   function chain space-separated; percent arguments normalized to unitless,
+ *   `hue-rotate` in `deg`, `drop-shadow(...)` with px and color). `clip-path`
+ *   from the clipShapes row (`none` when unset, else the structured
+ *   polygon/inset/circle/ellipse shape).
  * - `border` / `border-top` / `border-right` / `border-bottom` /
- *   `border-left` and `outline` compose `<width> <style> <color>` from the
- *   cascaded longhands (`border` requires uniform sides; per-side values
- *   join only when every side shares them). The `border-color` /
- *   `border-width` / `border-style` shorthands apply CSS 4-value
- *   replication (1→all, 2→vertical/horizontal, 3→top, horizontal, bottom,
- *   4→each side) token-by-token so a multi-token list never leaks verbatim
- *   onto a single side, and each shorthand re-derives from `collapse4` of
- *   its per-side longhands. A side whose computed border style is `none`
- *   or `hidden` computes `border-*-width` to `0px` (CSS 2.1 computed
- *   border-width rule). `outline-width` resolves
- *   thin/medium/thick to px (`outline-style: none|hidden` forces `0px`,
- *   mirroring Chrome), `outline-color` uses the shared color serializer
- *   (`invert`/`currentcolor` preserved), and `outline-offset` resolves to
- *   px. These properties are part of the indexable property list.
- * - Lengths backed by resolver slots serialize in px (em, rem and calc()
- *   already resolve to px in the StyleRecord; vw and vh resolve against the
- *   live viewport). Percentages stay percentages for box lengths because no
- *   containing-block size is available in the bare host. Other declared
- *   length values resolve em, rem, vw, vh and calc() against the computed
- *   font-size context; unresolved values return the declared text.
+ *   `border-left` compose `<width> <style> <color>` from the v2 border width
+ *   words, the paint border-style word and the paint border-color words; the
+ *   `border` shorthand is non-empty only when every side agrees. The v2
+ *   contract carries one border style and one border color for all four
+ *   sides, so per-side style/color declarations are not representable.
+ *   `border-color` / `border-width` / `border-style` apply CSS 4-value
+ *   collapse. A side whose computed border style is `none` computes
+ *   `border-*-width` to `0px` (CSS 2.1 computed border-width rule) when the
+ *   side widths agree. `outline-style` / `outline-width` presence come from
+ *   the rev2 extras flags; the exact outline width/color/offset are not in
+ *   the v2 contract.
+ * - Lengths serialize in px (`em`/`rem`/`vw`/`vh` resolve against the row's
+ *   computed font-size and the live viewport); percentages stay percentages
+ *   for box lengths.
  * - Pseudo-element queries (`::before` and friends, legacy `before`/`after`)
- *   resolve through the resolver pseudo cascade (including `content`); a
- *   pseudo-element with no matching rule still returns a declaration carrying
- *   values inherited from its originating element and initial values for
- *   non-inherited properties. Unknown or malformed pseudo-element names
- *   throw `TypeError`.
+ *   read the pseudo's v2 row when the resolver produced one (including
+ *   `content` from `getPseudoContent`); a pseudo without a v2 row returns
+ *   initial values plus the inherited properties of its originating
+ *   element's v2 row. Unknown or malformed pseudo-element names throw
+ *   `TypeError`.
  *
  * Resolver integration (single tree): the service borrows the one owned
  * `StyleResolver` (boot's assembly resolver on the shared VirtualDocument;
@@ -83,140 +81,252 @@
  * Pure JS: no host globals, no dynamic code generation and no host builtin
  * imports are used in this module.
  */
+import { resolveTransformPercentMatrix } from '../air-style/resolver.mjs';
 import {
-  parseTransform,
-  resolveTransformPercentMatrix,
-} from '../air-style/resolver.mjs';
-import {
-  ANIMATION_LONGHAND_PROPS,
-  TRANSITION_LONGHAND_PROPS,
-  parseAnimationShorthand,
-  parseAnimationLonghands,
-  parseTransitionShorthand,
-  parseTransitionLonghands,
-  parseColor,
-  parseClipPath,
-  parseFilterList,
-  parseLength,
-  parseFontStyle,
-  parseShadowList,
   resolveLength,
   resolveVars,
-  splitValueTokens,
   serializeAnimationShorthand,
   serializeTransitionShorthand,
 } from '../air-style/values.mjs';
 import { isElementNode, normalizePseudoElement } from '../air-style/selector.mjs';
 import {
-  ALIGN,
-  AUX_NONE,
-  BORDER_STYLE,
-  BOX_SIZING,
-  DISPLAY,
-  FLEX_DIRECTION,
-  FLEX_WRAP,
-  JUSTIFY,
-  OVERFLOW,
-  POINTER_EVENTS,
-  POSITION,
-  STYLE_U32,
-  TEXT_ALIGN,
-  TEXT_TRANSFORM,
-  UNIT,
-  VISIBILITY,
-  WHITE_SPACE,
-  createStyleRecord,
-  readStyleF32,
-  readStyleU32,
-} from '../air-contracts/style-contract.mjs';
-import {
   STYLE_RECORD_V2_STRIDE_WORDS,
   STYLE_V2_ENUM,
   STYLE_V2_KIND,
   STYLE_V2_REV1_DISPLAY_OVERRIDE,
+  STYLE_V2_REV1_VERTICAL_ALIGN_UNIT,
   STYLE_V2_REV1_WORD,
+  STYLE_V2_REV2_FLAG,
+  STYLE_V2_REV2_OUTLINE_STYLE,
+  STYLE_V2_REV2_WORD,
+  STYLE_V2_REV3_FLAG,
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
   decodeStyleRecordV2Strict,
 } from '../air-contracts/style-record-v2.mjs';
-import { SIDE_TABLE_REF_WORD } from '../air-contracts/style-side-tables-core.mjs';
-import { STYLE_V2_PAINT_WORD } from '../air-style/style-record-v2-emit.mjs';
+import {
+  SIDE_TABLE_REF_WORD,
+  SIDE_V2_ANIMATION_DIRECTION,
+  SIDE_V2_ANIMATION_ENTRY_KIND,
+  SIDE_V2_AXIS_KIND,
+  SIDE_V2_BG_ATTACHMENT,
+  SIDE_V2_BG_CLIP,
+  SIDE_V2_BG_LAYER_KIND,
+  SIDE_V2_BG_ORIGIN,
+  SIDE_V2_BG_REPEAT,
+  SIDE_V2_BG_SIZE_KIND,
+  SIDE_V2_BORDER_COLLAPSE,
+  SIDE_V2_CAPTION_SIDE,
+  SIDE_V2_CLIP_KIND,
+  SIDE_V2_CLIP_RADIUS_KEYWORD,
+  SIDE_V2_EASING_KEYWORD,
+  SIDE_V2_EASING_KIND,
+  SIDE_V2_EMPTY_CELLS,
+  SIDE_V2_FILL_MODE,
+  SIDE_V2_FILL_RULE,
+  SIDE_V2_FILTER_KIND,
+  SIDE_V2_FONT_STYLE,
+  SIDE_V2_FONT_VARIANT_NUMERIC_BITS,
+  SIDE_V2_FLEX_BASIS_KIND,
+  SIDE_V2_GRADIENT_KIND,
+  SIDE_V2_GRID_AUTO_FLOW,
+  SIDE_V2_GRID_TRACK_KIND,
+  SIDE_V2_ITERATION_KIND,
+  SIDE_V2_OBJECT_FIT,
+  SIDE_V2_OVERFLOW_WRAP,
+  SIDE_V2_PLAY_STATE,
+  SIDE_V2_POSITION_KEYWORD,
+  SIDE_V2_SHADOW_TARGET,
+  SIDE_V2_TABLE_LAYOUT,
+  SIDE_V2_UNIT,
+  SIDE_V2_WORD_BREAK,
+} from '../air-contracts/style-side-tables-core.mjs';
+import { STYLE_V2_PAINT_WORD, getStyleRecordV2Interner } from '../air-style/style-record-v2-emit.mjs';
 import { toCamelStyleProp } from '../air-vnode/helpers.mjs';
 
-function reverseEnum(enumObject, overrides = {}) {
+function reverseEnum(enumObject) {
   const out = {};
   for (const key of Object.keys(enumObject)) {
     const value = enumObject[key];
     if (typeof value !== 'number') continue;
-    out[value] = overrides[key] || key.toLowerCase().replace(/_/g, '-');
+    out[value] = key;
   }
   return Object.freeze(out);
 }
 
-const DISPLAY_NAMES = reverseEnum(DISPLAY);
-const POSITION_NAMES = reverseEnum(POSITION);
-const OVERFLOW_NAMES = reverseEnum(OVERFLOW);
-const FLEX_DIRECTION_NAMES = reverseEnum(FLEX_DIRECTION);
-const FLEX_WRAP_NAMES = reverseEnum(FLEX_WRAP);
-const ALIGN_NAMES = reverseEnum(ALIGN);
-const JUSTIFY_NAMES = reverseEnum(JUSTIFY);
-const TEXT_ALIGN_NAMES = reverseEnum(TEXT_ALIGN);
-const WHITE_SPACE_NAMES = reverseEnum(WHITE_SPACE);
-const TEXT_TRANSFORM_NAMES = reverseEnum(TEXT_TRANSFORM);
-const VISIBILITY_NAMES = reverseEnum(VISIBILITY);
-const POINTER_EVENTS_NAMES = reverseEnum(POINTER_EVENTS);
-const BOX_SIZING_NAMES = reverseEnum(BOX_SIZING);
-const BORDER_STYLE_NAMES = reverseEnum(BORDER_STYLE);
+function reverseKeywordTable(table) {
+  const out = {};
+  for (const key of Object.keys(table)) {
+    const value = table[key];
+    if (typeof value === 'number' && value !== 0 && out[value] === undefined) out[value] = key;
+  }
+  return Object.freeze(out);
+}
 
-const LENGTH_UNIT_SLOTS = Object.freeze({
-  left: STYLE_U32.LEFT_U,
-  top: STYLE_U32.TOP_U,
-  right: STYLE_U32.RIGHT_U,
-  bottom: STYLE_U32.BOTTOM_U,
-  width: STYLE_U32.WIDTH_U,
-  height: STYLE_U32.HEIGHT_U,
-  'min-width': STYLE_U32.MIN_W_U,
-  'max-width': STYLE_U32.MAX_W_U,
-  'min-height': STYLE_U32.MIN_H_U,
-  'max-height': STYLE_U32.MAX_H_U,
+const DISPLAY_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.display);
+const POSITION_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.position);
+const BOX_SIZING_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.boxSizing);
+const OVERFLOW_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.overflow);
+const FLEX_DIRECTION_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.flexDirection);
+const FLEX_WRAP_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.flexWrap);
+const ALIGNMENT_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.alignment);
+const TEXT_ALIGN_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.textAlign);
+const WHITE_SPACE_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.whiteSpace);
+const VERTICAL_ALIGN_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.verticalAlign);
+const DISPLAY_OVERRIDE_BY_CODE = reverseKeywordTable(STYLE_V2_REV1_DISPLAY_OVERRIDE);
+
+const VERTICAL_ALIGN_UNIT_SUFFIX = Object.freeze({
+  [STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.px]: 'px',
+  [STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.percent]: '%',
+  [STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.em]: 'em',
+  [STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.rem]: 'rem',
+  [STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.vw]: 'vw',
+  [STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.vh]: 'vh',
 });
 
-const FLOAT_PX_SLOTS = Object.freeze({
-  'margin-top': STYLE_U32.MT,
-  'margin-left': STYLE_U32.ML,
-  'margin-right': STYLE_U32.MR,
-  'margin-bottom': STYLE_U32.MB,
-  'padding-top': STYLE_U32.PT,
-  'padding-left': STYLE_U32.PL,
-  'padding-right': STYLE_U32.PR,
-  'padding-bottom': STYLE_U32.PB,
-  'border-top-width': STYLE_U32.BT,
-  'border-left-width': STYLE_U32.BL,
-  'border-right-width': STYLE_U32.BR,
-  'border-bottom-width': STYLE_U32.BB,
-  'border-top-left-radius': STYLE_U32.RADIUS_TL,
-  'border-top-right-radius': STYLE_U32.RADIUS_TR,
-  'border-bottom-right-radius': STYLE_U32.RADIUS_BR,
-  'border-bottom-left-radius': STYLE_U32.RADIUS_BL,
+const LEGACY_BORDER_STYLE_NAMES = Object.freeze(['none', 'solid', 'dashed', 'dotted']);
+const LEGACY_VISIBILITY_NAMES = Object.freeze(['visible', 'hidden', 'collapse']);
+const LEGACY_POINTER_EVENTS_NAMES = Object.freeze(['auto', 'none']);
+const LEGACY_TEXT_TRANSFORM_NAMES = Object.freeze(['none', 'uppercase', 'lowercase', 'capitalize']);
+
+const OUTLINE_STYLE_BY_CODE = Object.freeze({
+  [STYLE_V2_REV2_OUTLINE_STYLE.none]: 'none',
+  [STYLE_V2_REV2_OUTLINE_STYLE.auto]: 'auto',
+  [STYLE_V2_REV2_OUTLINE_STYLE.dotted]: 'dotted',
+  [STYLE_V2_REV2_OUTLINE_STYLE.dashed]: 'dashed',
+  [STYLE_V2_REV2_OUTLINE_STYLE.solid]: 'solid',
+  [STYLE_V2_REV2_OUTLINE_STYLE.double]: 'double',
+  [STYLE_V2_REV2_OUTLINE_STYLE.groove]: 'groove',
+  [STYLE_V2_REV2_OUTLINE_STYLE.ridge]: 'ridge',
+  [STYLE_V2_REV2_OUTLINE_STYLE.inset]: 'inset',
+  [STYLE_V2_REV2_OUTLINE_STYLE.outset]: 'outset',
 });
 
-const LENGTH_UNIT_SLOT_KEYS = Object.freeze(Object.keys(LENGTH_UNIT_SLOTS));
-const FLOAT_PX_SLOT_KEYS = Object.freeze(Object.keys(FLOAT_PX_SLOTS));
+const SIDE_LENGTH_UNIT_NAME = Object.freeze({
+  [SIDE_V2_UNIT.px]: 'px',
+  [SIDE_V2_UNIT.percent]: '%',
+  [SIDE_V2_UNIT.em]: 'em',
+  [SIDE_V2_UNIT.rem]: 'rem',
+  [SIDE_V2_UNIT.vw]: 'vw',
+  [SIDE_V2_UNIT.vh]: 'vh',
+  [SIDE_V2_UNIT.ch]: 'ch',
+});
 
-const COLOR_PROPS = new Set([
-  'color',
-  'background-color',
-  'border-top-color',
-  'border-right-color',
-  'border-bottom-color',
-  'border-left-color',
-  'border-color',
-  'outline-color',
-  'caret-color',
-  'text-stroke-color',
-  'column-rule-color',
-  'text-decoration-color',
+const POSITION_KEYWORD_BY_CODE = reverseKeywordTable(SIDE_V2_POSITION_KEYWORD);
+const FONT_STYLE_BY_CODE = reverseKeywordTable(SIDE_V2_FONT_STYLE);
+const WORD_BREAK_BY_CODE = reverseKeywordTable(SIDE_V2_WORD_BREAK);
+const OVERFLOW_WRAP_BY_CODE = reverseKeywordTable(SIDE_V2_OVERFLOW_WRAP);
+const TABLE_LAYOUT_BY_CODE = reverseKeywordTable(SIDE_V2_TABLE_LAYOUT);
+const BORDER_COLLAPSE_BY_CODE = reverseKeywordTable(SIDE_V2_BORDER_COLLAPSE);
+const CAPTION_SIDE_BY_CODE = reverseKeywordTable(SIDE_V2_CAPTION_SIDE);
+const EMPTY_CELLS_BY_CODE = reverseKeywordTable(SIDE_V2_EMPTY_CELLS);
+const CLIP_FILL_RULE_BY_CODE = reverseKeywordTable(SIDE_V2_FILL_RULE);
+const CLIP_RADIUS_KEYWORD_BY_CODE = reverseKeywordTable(SIDE_V2_CLIP_RADIUS_KEYWORD);
+const EASING_KEYWORD_BY_CODE = Object.freeze({
+  [SIDE_V2_EASING_KEYWORD.linear]: 'linear',
+  [SIDE_V2_EASING_KEYWORD.ease]: 'ease',
+  [SIDE_V2_EASING_KEYWORD.easeIn]: 'ease-in',
+  [SIDE_V2_EASING_KEYWORD.easeOut]: 'ease-out',
+  [SIDE_V2_EASING_KEYWORD.easeInOut]: 'ease-in-out',
+  [SIDE_V2_EASING_KEYWORD.stepStart]: 'step-start',
+  [SIDE_V2_EASING_KEYWORD.stepEnd]: 'step-end',
+});
+const ANIMATION_DIRECTION_BY_CODE = reverseKeywordTable(SIDE_V2_ANIMATION_DIRECTION);
+const FILL_MODE_BY_CODE = reverseKeywordTable(SIDE_V2_FILL_MODE);
+const PLAY_STATE_BY_CODE = reverseKeywordTable(SIDE_V2_PLAY_STATE);
+
+const FILTER_TYPE_BY_KIND = Object.freeze({
+  [SIDE_V2_FILTER_KIND.blur]: 'blur',
+  [SIDE_V2_FILTER_KIND.brightness]: 'brightness',
+  [SIDE_V2_FILTER_KIND.contrast]: 'contrast',
+  [SIDE_V2_FILTER_KIND.grayscale]: 'grayscale',
+  [SIDE_V2_FILTER_KIND.invert]: 'invert',
+  [SIDE_V2_FILTER_KIND.opacity]: 'opacity',
+  [SIDE_V2_FILTER_KIND.saturate]: 'saturate',
+  [SIDE_V2_FILTER_KIND.sepia]: 'sepia',
+  [SIDE_V2_FILTER_KIND.hueRotate]: 'hue-rotate',
+  [SIDE_V2_FILTER_KIND.url]: 'url',
+  [SIDE_V2_FILTER_KIND.dropShadow]: 'drop-shadow',
+});
+
+const OBJECT_FIT_BY_CODE = Object.freeze({
+  [SIDE_V2_OBJECT_FIT.fill]: 'fill',
+  [SIDE_V2_OBJECT_FIT.contain]: 'contain',
+  [SIDE_V2_OBJECT_FIT.cover]: 'cover',
+  [SIDE_V2_OBJECT_FIT.none]: 'none',
+  [SIDE_V2_OBJECT_FIT.scaleDown]: 'scale-down',
+});
+
+const BG_CLIP_BY_CODE = Object.freeze({
+  [SIDE_V2_BG_CLIP.borderBox]: 'border-box',
+  [SIDE_V2_BG_CLIP.paddingBox]: 'padding-box',
+  [SIDE_V2_BG_CLIP.contentBox]: 'content-box',
+  [SIDE_V2_BG_CLIP.text]: 'text',
+});
+
+const BG_ORIGIN_BY_CODE = Object.freeze({
+  [SIDE_V2_BG_ORIGIN.borderBox]: 'border-box',
+  [SIDE_V2_BG_ORIGIN.paddingBox]: 'padding-box',
+  [SIDE_V2_BG_ORIGIN.contentBox]: 'content-box',
+});
+
+const BG_ATTACHMENT_BY_CODE = Object.freeze({
+  [SIDE_V2_BG_ATTACHMENT.scroll]: 'scroll',
+  [SIDE_V2_BG_ATTACHMENT.fixed]: 'fixed',
+  [SIDE_V2_BG_ATTACHMENT.local]: 'local',
+});
+
+const BG_REPEAT_BY_CODE = Object.freeze({
+  [SIDE_V2_BG_REPEAT.repeat]: 'repeat',
+  [SIDE_V2_BG_REPEAT.noRepeat]: 'no-repeat',
+  [SIDE_V2_BG_REPEAT.space]: 'space',
+  [SIDE_V2_BG_REPEAT.round]: 'round',
+});
+
+const BG_SIZE_KIND_BY_CODE = Object.freeze({
+  [SIDE_V2_BG_SIZE_KIND.auto]: 'auto',
+  [SIDE_V2_BG_SIZE_KIND.cover]: 'cover',
+  [SIDE_V2_BG_SIZE_KIND.contain]: 'contain',
+});
+
+const GRADIENT_KIND_CSS = Object.freeze({
+  [SIDE_V2_GRADIENT_KIND.linear]: 'linear-gradient',
+  [SIDE_V2_GRADIENT_KIND.radial]: 'radial-gradient',
+  [SIDE_V2_GRADIENT_KIND.conic]: 'conic-gradient',
+  [SIDE_V2_GRADIENT_KIND.repeatingLinear]: 'repeating-linear-gradient',
+  [SIDE_V2_GRADIENT_KIND.repeatingRadial]: 'repeating-radial-gradient',
+  [SIDE_V2_GRADIENT_KIND.repeatingConic]: 'repeating-conic-gradient',
+});
+
+const FONT_VARIANT_BITS = Object.freeze([
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.normal, 'normal'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.liningNums, 'lining-nums'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.oldstyleNums, 'oldstyle-nums'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.proportionalNums, 'proportional-nums'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.tabularNums, 'tabular-nums'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.diagonalFractions, 'diagonal-fractions'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.stackedFractions, 'stacked-fractions'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.ordinal, 'ordinal'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.slashedZero, 'slashed-zero'],
 ]);
+
+const GRID_TRACK_KIND_LENGTH = SIDE_V2_GRID_TRACK_KIND.length;
+const GRID_TRACK_KIND_FR = SIDE_V2_GRID_TRACK_KIND.fr;
+const GRID_TRACK_KIND_AUTO = SIDE_V2_GRID_TRACK_KIND.auto;
+const GRID_TRACK_KIND_MIN_CONTENT = SIDE_V2_GRID_TRACK_KIND.minContent;
+const GRID_TRACK_KIND_MAX_CONTENT = SIDE_V2_GRID_TRACK_KIND.maxContent;
+const GRID_TRACK_KIND_MINMAX = SIDE_V2_GRID_TRACK_KIND.minmax;
+const GRID_TRACK_KIND_FIT_CONTENT = SIDE_V2_GRID_TRACK_KIND.fitContent;
+const GRID_TRACK_KIND_REPEAT = SIDE_V2_GRID_TRACK_KIND.repeat;
+
+const STEPS_POSITION_NAMES = Object.freeze({
+  1: 'jump-start',
+  2: 'jump-end',
+  3: 'jump-none',
+  4: 'jump-both',
+  5: 'start',
+  6: 'end',
+});
 
 export const COMPUTED_STYLE_PROPERTIES = Object.freeze([
   'display',
@@ -483,7 +593,7 @@ function fmtNum(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return '0';
   if (n === 0) return '0';
-  // StyleRecord numeric slots are float32 (0.3 reads back as
+  // StyleRecord v2 f32 words read back as float32 (0.3 reads back as
   // 0.30000001192092896, 16 * 1.2 as 19.200000762939453). Keep float32's
   // ~7 significant digits so serialized CSS matches authored values.
   const abs = Math.abs(n);
@@ -500,32 +610,35 @@ function fmtSeconds(value) {
   return `${fmtNum(value)}s`;
 }
 
-// Kernel v2 side-table rows store durations as float32 (0.3 reads back as
-// 0.30000001192092896); round the ~7 significant digits the same way fmtNum
-// does before handing records to the CSS shorthand serializers.
-function roundTimeSeconds(value) {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n === 0) return 0;
-  const abs = Math.abs(n);
-  const decimals = Math.max(0, Math.min(12, 6 - Math.floor(Math.log10(abs))));
-  return Number(n.toFixed(decimals));
+function fmtColor(color) {
+  if (!color || typeof color !== 'object') return 'rgba(0, 0, 0, 0)';
+  const channel = (v) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(0, Math.min(255, Math.round(n * 255)));
+  };
+  const alpha = color.a === undefined ? 1 : Number(color.a);
+  const r = channel(color.r);
+  const g = channel(color.g);
+  const b = channel(color.b);
+  if (!Number.isFinite(alpha) || alpha >= 1) return `rgb(${r}, ${g}, ${b})`;
+  return `rgba(${r}, ${g}, ${b}, ${fmtNum(Math.max(0, alpha))})`;
 }
 
-function roundRecordTimes(records) {
-  const list = normalizeRecords(records);
-  if (!list) return records;
-  return list.map((rec) => (rec && typeof rec === 'object'
-    ? {
-      ...rec,
-      duration: roundTimeSeconds(rec.duration === undefined ? 0 : rec.duration),
-      delay: roundTimeSeconds(rec.delay === undefined ? 0 : rec.delay),
-    }
-    : rec));
+function collapse4(values) {
+  const [a, b, c, d] = values;
+  if (a === b && b === c && c === d) return a;
+  if (a === c && b === d) return `${a} ${b}`;
+  if (b === d) return `${a} ${b} ${c}`;
+  return `${a} ${b} ${c} ${d}`;
 }
 
-const BORDER_STYLE_ONLY_KEYWORDS = new Set([
-  'none', 'hidden', 'solid', 'dashed', 'dotted', 'double', 'groove', 'ridge', 'inset', 'outset',
-]);
+function borderSideToCss(width, style, color) {
+  const w = width === undefined || width === null || width === '' ? '0px' : String(width);
+  const s = style === undefined || style === null || style === '' ? 'none' : String(style).toLowerCase();
+  const c = color === undefined || color === null || color === '' ? 'rgba(0, 0, 0, 0)' : String(color);
+  return `${w} ${s} ${c}`;
+}
 
 function shadowLayerToCss(layer, isBox) {
   if (!layer || typeof layer !== 'object') return null;
@@ -601,7 +714,6 @@ function clipLengthToCss(item, lengthCtx) {
       const px = lengthCtx ? resolveLength({ value: item.value, unit }, lengthCtx) : null;
       return px === null || px === undefined ? `${fmtNum(item.value)}${unit}` : fmtPx(px);
     }
-    if (unit === '%' || unit === 'px') return `${fmtNum(item.value)}${unit}`;
     return `${fmtNum(item.value)}${unit}`;
   }
   if (item.type === 'offset') {
@@ -683,28 +795,6 @@ function clipPathToCss(shape, lengthCtx) {
   return 'none';
 }
 
-function borderSideToCss(width, style, color) {
-  const w = width === undefined || width === null || width === '' ? '0px' : String(width);
-  const s = style === undefined || style === null || style === '' ? 'none' : String(style).toLowerCase();
-  const c = color === undefined || color === null || color === '' ? 'rgba(0, 0, 0, 0)' : String(color);
-  return `${w} ${s} ${c}`;
-}
-
-function fmtColor(color) {
-  if (!color || typeof color !== 'object') return 'rgba(0, 0, 0, 0)';
-  const channel = (v) => {
-    const n = Number(v);
-    if (!Number.isFinite(n)) return 0;
-    return Math.max(0, Math.min(255, Math.round(n * 255)));
-  };
-  const alpha = color.a === undefined ? 1 : Number(color.a);
-  const r = channel(color.r);
-  const g = channel(color.g);
-  const b = channel(color.b);
-  if (!Number.isFinite(alpha) || alpha >= 1) return `rgb(${r}, ${g}, ${b})`;
-  return `rgba(${r}, ${g}, ${b}, ${fmtNum(Math.max(0, alpha))})`;
-}
-
 function isDefaultAnimationRecord(rec) {
   return rec && (rec.name === null || rec.name === undefined || (typeof rec.name === 'string' && rec.name.toLowerCase() === 'none'))
     && rec.duration === 0 && rec.delay === 0
@@ -722,128 +812,32 @@ function recordsAllDefault(records, isDefault) {
   return list.length > 0 && list.every((rec) => isDefault(rec));
 }
 
-function normalizePropName(input) {
-  const text = String(input == null ? '' : input).trim();
-  if (!text) return '';
-  if (text.startsWith('--')) return text;
-  if (text === 'cssFloat') return 'float';
-  let kebab;
-  if (text.includes('-')) {
-    kebab = text.toLowerCase();
-  } else if (/^[A-Z0-9_]+$/.test(text) && /[A-Z]/.test(text)) {
-    const lowered = text.toLowerCase().replace(/_/g, '-');
-    kebab = lowered;
-    if (!lowered.includes('-')) {
-      const known = COMPUTED_STYLE_PROPERTIES.find((p) => p.replace(/-/g, '') === lowered);
-      if (known) kebab = known;
-    }
-  } else {
-    kebab = text
-      .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
-      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2')
-      .toLowerCase();
-  }
-  kebab = kebab.replace(/^-webkit-/, '').replace(/^-moz-/, '').replace(/^-ms-/, '').replace(/^-o-/, '');
-  if (kebab === 'word-wrap') return 'overflow-wrap';
-  return kebab;
-}
-
-const OUTLINE_STYLE_KEYWORDS = new Set([
-  'auto', 'none', 'hidden', 'solid', 'dashed', 'dotted', 'double', 'groove', 'ridge', 'inset', 'outset',
-]);
-
-function parseOutlineShorthandText(raw, currentColor) {
-  if (typeof raw !== 'string') return null;
-  const text = raw.trim();
-  if (!text) return null;
-  const lowText = text.toLowerCase();
-  if (lowText === 'none') return { width: '0px', style: 'none', color: fmtColor(currentColor) };
-  if (lowText === 'initial' || lowText === 'unset' || lowText === 'revert' || lowText === 'revert-layer' || lowText === 'inherit') return null;
-  let tokens;
-  try {
-    tokens = splitValueTokens(text);
-  } catch {
-    return null;
-  }
-  if (!Array.isArray(tokens) || tokens.length < 1 || tokens.length > 3) return null;
-  let width = null;
-  let style = null;
-  let color = null;
-  for (const tok of tokens) {
-    const low = String(tok).toLowerCase();
-    if (OUTLINE_STYLE_KEYWORDS.has(low)) {
-      if (style !== null) return null;
-      style = low;
-      continue;
-    }
-    if (low === 'thin' || low === 'medium' || low === 'thick') {
-      if (width !== null) return null;
-      width = low;
-      continue;
-    }
-    if (low === 'currentcolor' || low === 'invert' || low === 'auto') {
-      if (color !== null) return null;
-      color = tok;
-      continue;
-    }
-    const parsedColor = parseColor(tok, currentColor);
-    if (parsedColor) {
-      if (color !== null) return null;
-      color = tok;
-      continue;
-    }
-    const len = parseLength(tok);
-    if (len && len.unit !== 'auto' && len.unit !== 'none' && len.unit !== '%') {
-      if (width !== null) return null;
-      width = tok;
-      continue;
-    }
-    return null;
-  }
-  return {
-    width: width === null ? 'medium' : width,
-    style: style === null ? 'none' : style,
-    color: color === null ? 'currentcolor' : color,
-  };
-}
-
-function replicateFourValues(values) {
-  if (!Array.isArray(values) || values.length < 1 || values.length > 4) return undefined;
-  const [a, b, c, d] = values;
-  if (values.length === 1) return [a, a, a, a];
-  if (values.length === 2) return [a, b, a, b];
-  if (values.length === 3) return [a, b, c, b];
-  return [a, b, c, d];
-}
-
-function borderKeywordWidthPx(keyword) {
-  const low = String(keyword || '').toLowerCase();
-  if (low === 'thin') return '1px';
-  if (low === 'medium') return '3px';
-  if (low === 'thick') return '5px';
-  return null;
-}
-
-function collapse4(values) {
-  const [a, b, c, d] = values;
-  if (a === b && b === c && c === d) return a;
-  if (a === c && b === d) return `${a} ${b}`;
-  if (b === d) return `${a} ${b} ${c}`;
-  return `${a} ${b} ${c} ${d}`;
-}
-
 function normalizeRecords(value) {
   if (value === null || value === undefined) return null;
   return Array.isArray(value) ? value.slice() : [value];
 }
 
-function deepClonePlain(value) {
-  if (value === null || value === undefined) return null;
-  try {
-    return JSON.parse(JSON.stringify(value));
-  } catch {
-    return value;
-  }
+// Kernel v2 side-table rows store durations as float32 (0.3 reads back as
+// 0.30000001192092896); round the ~7 significant digits the same way fmtNum
+// does before handing records to the CSS shorthand serializers.
+function roundTimeSeconds(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n === 0) return 0;
+  const abs = Math.abs(n);
+  const decimals = Math.max(0, Math.min(12, 6 - Math.floor(Math.log10(abs))));
+  return Number(n.toFixed(decimals));
+}
+
+function roundRecordTimes(records) {
+  const list = normalizeRecords(records);
+  if (!list) return records;
+  return list.map((rec) => (rec && typeof rec === 'object'
+    ? {
+      ...rec,
+      duration: roundTimeSeconds(rec.duration === undefined ? 0 : rec.duration),
+      delay: roundTimeSeconds(rec.delay === undefined ? 0 : rec.delay),
+    }
+    : rec));
 }
 
 function animationLonghandsFromRecords(records) {
@@ -872,91 +866,8 @@ function transitionLonghandsFromRecords(records) {
   };
 }
 
-function unitSlotToCss(record, slot, viewport) {
-  const unit = readStyleU32(record, slot);
-  const value = readStyleF32(record, slot + 1);
-  switch (unit) {
-    case UNIT.AUTO:
-      return 'auto';
-    case UNIT.NONE:
-      return 'none';
-    case UNIT.PCT:
-      return `${fmtNum(value)}%`;
-    case UNIT.EM:
-      return fmtPx(value * readStyleF32(record, STYLE_U32.FONT_SIZE));
-    case UNIT.REM:
-      return fmtPx(value * 16);
-    case UNIT.VW:
-      return fmtPx((value / 100) * (viewport ? viewport.width : 0));
-    case UNIT.VH:
-      return fmtPx((value / 100) * (viewport ? viewport.height : 0));
-    case UNIT.PX:
-    default:
-      return fmtPx(value);
-  }
-}
-
-function lookupTransformTableEntry(table, ref) {
-  if (table === null || table === undefined) return undefined;
-  try {
-    if (typeof table === 'function') return table(ref);
-    if (Array.isArray(table) || ArrayBuffer.isView(table)) return table[ref];
-    if (typeof table.get === 'function') return table.get(ref);
-    if (typeof table === 'object' && Object.prototype.hasOwnProperty.call(table, ref)) return table[ref];
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
-
-function sideTransformMatrix(entry, boxContext) {
-  if (!entry || !entry.record) return null;
-  let ref;
-  try {
-    ref = readStyleU32(entry.record, STYLE_U32.TRANSFORM_REF);
-  } catch {
-    return null;
-  }
-  if (ref === AUX_NONE || ref === undefined || ref === null || ref === 0xffffffff) return null;
-  let raw = null;
-  const holders = [entry.sideTables, entry.tables];
-  for (const holder of holders) {
-    if (!holder || typeof holder !== 'object') continue;
-    try {
-      raw = lookupTransformTableEntry(holder.transforms, ref);
-      if (raw === undefined || raw === null) raw = lookupTransformTableEntry(holder.transform, ref);
-    } catch {
-      raw = null;
-    }
-    if (raw !== undefined && raw !== null) break;
-    raw = null;
-  }
-  if (!raw) return null;
-  try {
-    return resolveTransformPercentMatrix(
-      raw,
-      boxContext && boxContext.width,
-      boxContext && boxContext.height,
-    );
-  } catch {
-    return null;
-  }
-}
-
-function validMatrixSix(raw) {
-  try {
-    if (!Array.isArray(raw) && !ArrayBuffer.isView(raw)) return null;
-    if (raw.length !== 6) return null;
-    const out = [];
-    for (let i = 0; i < 6; i += 1) {
-      const n = Number(raw[i]);
-      if (!Number.isFinite(n)) return null;
-      out.push(n);
-    }
-    return out;
-  } catch {
-    return null;
-  }
+function formatMatrix(matrix) {
+  return `matrix(${matrix.map(fmtNum).join(', ')})`;
 }
 
 function boxDimsFromRaw(raw) {
@@ -969,60 +880,68 @@ function boxDimsFromRaw(raw) {
     return {
       width: Number.isFinite(w) && w >= 0 ? w : undefined,
       height: Number.isFinite(h) && h >= 0 ? h : undefined,
-      resolvedTransform: validMatrixSix(raw.resolvedTransform),
     };
   } catch {
     return null;
   }
 }
 
-function resolveElementBoxContext(entry, targetElement, layoutOfFn) {
+function elementBoxDims(targetElement, layoutOfFn) {
   const candidates = [];
-  if (entry && entry.layoutBox) candidates.push(entry.layoutBox);
-  if (entry && entry.box) candidates.push(entry.box);
-  const nodes = [];
-  if (entry && entry.node && typeof entry.node === 'object') nodes.push(entry.node);
-  if (targetElement && typeof targetElement === 'object' && !nodes.includes(targetElement)) {
-    nodes.push(targetElement);
-  }
   if (typeof layoutOfFn === 'function') {
-    for (const node of nodes) {
-      try {
-        const raw = layoutOfFn(node);
-        const dims = boxDimsFromRaw(raw);
-        if (dims) candidates.push(raw);
-      } catch { /* try next geometry source */ }
-    }
+    try {
+      const raw = layoutOfFn(targetElement);
+      if (raw && typeof raw === 'object') candidates.push(raw);
+    } catch { /* try next geometry source */ }
   }
-  for (const node of nodes) {
-    if (typeof node._layoutRect === 'function') {
+  if (targetElement && typeof targetElement === 'object') {
+    if (typeof targetElement._layoutRect === 'function') {
       try {
-        const rawRect = node._layoutRect();
-        if (rawRect && typeof rawRect === 'object') candidates.push(rawRect);
+        const raw = targetElement._layoutRect();
+        if (raw && typeof raw === 'object') candidates.push(raw);
+      } catch { /* ignore */ }
+    }
+    if (typeof targetElement.getBoundingClientRect === 'function') {
+      try {
+        const raw = targetElement.getBoundingClientRect();
+        if (raw && typeof raw === 'object') candidates.push(raw);
       } catch { /* ignore */ }
     }
   }
-  // Prefer candidates that carry layout resolvedTransform or non-zero size.
-  let fallbackDims = null;
+  let fallback = null;
   for (const raw of candidates) {
     const dims = boxDimsFromRaw(raw);
     if (!dims) continue;
-    if (dims.resolvedTransform || (dims.width !== undefined && dims.width > 0)) return dims;
-    if (!fallbackDims) fallbackDims = dims;
+    if (dims.width !== undefined && dims.width > 0) return dims;
+    if (!fallback) fallback = dims;
   }
-  for (const node of nodes) {
-    if (typeof node.getBoundingClientRect === 'function') {
-      try {
-        const dims = boxDimsFromRaw(node.getBoundingClientRect());
-        if (dims && dims.width !== undefined && dims.width > 0) return dims;
-      } catch { /* ignore */ }
-    }
-  }
-  return fallbackDims || { width: undefined, height: undefined, resolvedTransform: null };
+  return fallback || { width: undefined, height: undefined };
 }
 
-function formatMatrix(matrix) {
-  return `matrix(${matrix.map(fmtNum).join(', ')})`;
+function normalizePropName(input) {
+  const text = String(input == null ? '' : input).trim();
+  if (!text) return '';
+  if (text.startsWith('--')) return text;
+  if (text === 'cssFloat') return 'float';
+  let kebab;
+  if (text.includes('-')) {
+    kebab = text.toLowerCase();
+  } else if (/^[A-Z0-9_]+$/.test(text) && /[A-Z]/.test(text)) {
+    const lowered = text.toLowerCase().replace(/_/g, '-');
+    kebab = lowered;
+    if (!lowered.includes('-')) {
+      const known = COMPUTED_STYLE_PROPERTIES.find((p) => p.replace(/-/g, '') === lowered);
+      if (known) kebab = known;
+    }
+  } else {
+    kebab = text
+      .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2')
+      .toLowerCase();
+  }
+  kebab = kebab.replace(/^-webkit-/, '').replace(/^-moz-/, '').replace(/^-ms-/, '').replace(/^-o-/, '');
+  if (kebab === 'word-wrap') return 'overflow-wrap';
+  return kebab;
 }
 
 const SUPPORTED_PSEUDO_ELEMENT_BASES = new Set([
@@ -1064,14 +983,6 @@ function normalizePseudoArgument(pseudoElement) {
   return normalized;
 }
 
-function readEffective(entry) {
-  return entry && entry.effective instanceof Map ? entry.effective : null;
-}
-
-function readRawCustom(entry) {
-  return entry && entry.rawCustom instanceof Map ? entry.rawCustom : null;
-}
-
 // Node `style` read that cannot throw on hostile getters/Proxies.
 function safeNodeStyle(node) {
   try {
@@ -1088,6 +999,15 @@ function safeNameText(input) {
   } catch {
     return '';
   }
+}
+
+function isNonNegativeIntegerText(text) {
+  if (text === '') return false;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return true;
 }
 
 // Computed custom-property value for one entry: cascade winners already won
@@ -1147,60 +1067,1153 @@ function computeCustomValues(rawCustom, parentCustom, lookupMap, parentCustomCha
   return out;
 }
 
-// Resolve `inherit`/`unset` custom values for a parent entry against its
-// whole ancestor chain: walk `parentNode` links upward (cycle/depth
-// guarded) and compute each level's map with the level above it as
-// parent, nearest first. Returns `[parentComputed, grandparentComputed,
-// ...]` ordered nearest-first for `computeCustomValues`. The resolver's
-// own `_resolveNodeEntry` already chains `rawCustom` through the
-// ancestors, so walking the DOM upward from the parent is the only
-// reliable source of per-level keyword winners.
-function parentCustomChainFor(parentNode, resolver, resolveOptions, safeResolveEntry) {
-  const chain = [];
-  // Cycle guard without a Set allocation per call: ancestor chains are
-  // acyclic in a well-formed vnode tree, so compare against the (short)
-  // chain of nodes already walked. The depth cap bounds the scan.
-  const walked = [];
-  let childComputed = null;
-  let cur = parentNode;
-  let depth = 0;
-  while (cur && typeof cur === 'object' && depth < 64 && !walked.includes(cur)) {
-    walked.push(cur);
-    depth += 1;
-    let entry = null;
-    try {
-      entry = safeResolveEntry ? safeResolveEntry(resolver, cur, resolveOptions) : null;
-    } catch {
-      entry = null;
+// The resolver's raw custom-property cascade map for a resolved node (or its
+// resolved pseudo entry). This is the resolver's only custom-property
+// channel (custom properties have no StyleRecord v2 slot); kernel-mode
+// resolver views expose none, so callers fall back to inline style.
+function peekRawCustom(resolver, node, pseudoName) {
+  try {
+    if (!resolver || typeof resolver !== 'object' || !node || typeof node !== 'object') return null;
+    if (pseudoName) {
+      const byPseudo = resolver._pseudoCache instanceof Map ? resolver._pseudoCache.get(node) : null;
+      const entry = byPseudo instanceof Map ? byPseudo.get(pseudoName) : null;
+      return entry && entry.rawCustom instanceof Map ? entry.rawCustom : null;
     }
-    // Entries are element records with a rawCustom side map; a compute
-    // that yields no map at all stops the walk rather than guessing.
-    if (!entry || !readRawCustom(entry)) break;
-    const computed = computeCustomValues(readRawCustom(entry), childComputed);
-    chain.push(computed);
-    childComputed = computed;
+    const entry = resolver._cache instanceof Map ? resolver._cache.get(node) : null;
+    return entry && entry.rawCustom instanceof Map ? entry.rawCustom : null;
+  } catch {
+    return null;
+  }
+}
+
+function readInlineCustomMap(node) {
+  const out = new Map();
+  const styleObj = safeNodeStyle(node);
+  if (!styleObj) return out;
+  try {
+    const entries = typeof styleObj._entriesArray === 'function' ? styleObj._entriesArray() : null;
+    if (Array.isArray(entries)) {
+      for (const item of entries) {
+        if (item && typeof item[0] === 'string' && item[0].startsWith('--')) {
+          out.set(item[0], String(item[1]).trim());
+        }
+      }
+    }
+  } catch {
+    // inline custom read is best effort
+  }
+  return out;
+}
+
+// Walk the ancestor chain from `startNode` upward, resolving each level so
+// its raw custom map exists, then compute the maps root-down so `inherit`
+// keywords resolve against the nearest non-keyword ancestor value. Returns
+// `[parentComputed, grandparentComputed, ...]` nearest-first.
+function ancestorCustomChain(resolver, startNode, resolveOptions, resolveOne) {
+  const nodes = [];
+  let cur = startNode;
+  let depth = 0;
+  while (cur && typeof cur === 'object' && depth < 64 && !nodes.includes(cur)) {
+    nodes.push(cur);
+    depth += 1;
     cur = cur.parentNode;
+  }
+  const chain = [];
+  let child = null;
+  for (let i = nodes.length - 1; i >= 0; i -= 1) {
+    const node = nodes[i];
+    resolveOne(resolver, node, null, resolveOptions);
+    const raw = peekRawCustom(resolver, node, null);
+    if (!raw) break;
+    child = computeCustomValues(raw, child);
+    chain.unshift(child);
   }
   return chain;
 }
 
-function fontSizeOf(entry, fallback) {
-  if (entry && Number.isFinite(entry.fontSize)) return entry.fontSize;
-  return Number.isFinite(fallback) ? fallback : 16;
+// ---------------------------------------------------------------------------
+// StyleRecord v2 decode helpers.
+// ---------------------------------------------------------------------------
+
+const V2_F32_SCRATCH = new Float32Array(1);
+const V2_U32_SCRATCH = new Uint32Array(V2_F32_SCRATCH.buffer);
+
+function readV2F32Word(words, index) {
+  V2_U32_SCRATCH[0] = words[index] >>> 0;
+  const value = V2_F32_SCRATCH[0];
+  return Number.isFinite(value) ? (value === 0 ? 0 : value) : 0;
 }
 
-function rootFontSizeOf(entry, fallback) {
-  if (entry && Number.isFinite(entry.rootFontSizeForChildren)) return entry.rootFontSizeForChildren;
-  return Number.isFinite(fallback) ? fallback : 16;
+function viewportDims(viewport) {
+  const w = viewport && Number.isFinite(Number(viewport.width)) ? Number(viewport.width) : 0;
+  const h = viewport && Number.isFinite(Number(viewport.height)) ? Number(viewport.height) : 0;
+  return { width: w, height: h };
 }
 
-function isNonNegativeIntegerText(text) {
-  if (text === '') return false;
-  for (let i = 0; i < text.length; i += 1) {
-    const c = text.charCodeAt(i);
-    if (c < 48 || c > 57) return false;
+function rowFontSize(words) {
+  if ((words[STYLE_V2_WORD.FONT_SIZE_KIND] >>> 0) === STYLE_V2_KIND.scalar.value) {
+    const value = readV2F32Word(words, STYLE_V2_WORD.FONT_SIZE_VALUE);
+    if (Number.isFinite(value) && value >= 0) return value;
   }
-  return true;
+  return 16;
+}
+
+function lengthUnitCss(unit, value, ctx) {
+  switch (unit) {
+    case STYLE_V2_UNIT.px: return fmtPx(value);
+    case STYLE_V2_UNIT.percent: return `${fmtNum(value)}%`;
+    case STYLE_V2_UNIT.em: return fmtPx(value * ctx.fontSize);
+    case STYLE_V2_UNIT.rem: return fmtPx(value * 16);
+    case STYLE_V2_UNIT.vw: return fmtPx((value / 100) * ctx.viewport.width);
+    case STYLE_V2_UNIT.vh: return fmtPx((value / 100) * ctx.viewport.height);
+    default: return undefined;
+  }
+}
+
+function lengthUnitPx(unit, value, ctx, percentBase) {
+  switch (unit) {
+    case STYLE_V2_UNIT.px: return value;
+    case STYLE_V2_UNIT.percent: return (value / 100) * (percentBase === 'height' ? ctx.viewport.height : ctx.viewport.width);
+    case STYLE_V2_UNIT.em: return value * ctx.fontSize;
+    case STYLE_V2_UNIT.rem: return value * 16;
+    case STYLE_V2_UNIT.vw: return (value / 100) * ctx.viewport.width;
+    case STYLE_V2_UNIT.vh: return (value / 100) * ctx.viewport.height;
+    default: return 0;
+  }
+}
+
+function boxLengthCss(words, unitWord, valueWord, ctx, fallback, autoAllowed) {
+  const unit = words[unitWord] >>> 0;
+  if (unit === STYLE_V2_UNIT.autoNone) return fallback;
+  if (unit === STYLE_V2_UNIT.autoKeyword) return autoAllowed ? 'auto' : fallback;
+  const text = lengthUnitCss(unit, readV2F32Word(words, valueWord), ctx);
+  return text === undefined ? fallback : text;
+}
+
+function pxLengthCss(words, unitWord, valueWord, ctx, percentBase, allowAuto) {
+  const unit = words[unitWord] >>> 0;
+  if (unit === STYLE_V2_UNIT.autoNone) return '0px';
+  if (unit === STYLE_V2_UNIT.autoKeyword) return allowAuto ? 'auto' : '0px';
+  return fmtPx(lengthUnitPx(unit, readV2F32Word(words, valueWord), ctx, percentBase));
+}
+
+function gapCss(words, unitWord, valueWord, ctx, percentBase) {
+  const unit = words[unitWord] >>> 0;
+  if (unit === STYLE_V2_UNIT.autoNone) return 'normal';
+  const value = readV2F32Word(words, valueWord);
+  if (unit === STYLE_V2_UNIT.px) return value === 0 ? 'normal' : fmtPx(value);
+  const text = lengthUnitCss(unit, value, ctx);
+  return text === undefined ? 'normal' : text;
+}
+
+function readColorWords(words, baseWord) {
+  return {
+    r: readV2F32Word(words, baseWord),
+    g: readV2F32Word(words, baseWord + 1),
+    b: readV2F32Word(words, baseWord + 2),
+    a: readV2F32Word(words, baseWord + 3),
+  };
+}
+
+const INTERNER_REVERSE = new WeakMap();
+
+function internerReverseMap(tables, kind, rebuild) {
+  let byTables = INTERNER_REVERSE.get(tables);
+  if (!byTables) {
+    byTables = new Map();
+    INTERNER_REVERSE.set(tables, byTables);
+  }
+  if (!rebuild && byTables.has(kind)) return byTables.get(kind);
+  const rev = new Map();
+  try {
+    const interner = getStyleRecordV2Interner(tables);
+    const map = interner && interner[kind];
+    if (map instanceof Map) {
+      for (const [text, id] of map) rev.set(id, text);
+    }
+  } catch {
+    // interner unavailable: pool arrays below remain the only string source
+  }
+  byTables.set(kind, rev);
+  return rev;
+}
+
+function resolveInternedString(tables, kind, id) {
+  const n = id >>> 0;
+  if (n === 0 || !tables || typeof tables !== 'object') return null;
+  const pool = tables[kind];
+  if (Array.isArray(pool) && n <= pool.length && typeof pool[n - 1] === 'string') return pool[n - 1];
+  let hit = internerReverseMap(tables, kind, false).get(n);
+  if (typeof hit !== 'string') hit = internerReverseMap(tables, kind, true).get(n);
+  return typeof hit === 'string' ? hit : null;
+}
+
+function sideRowFor(words, tables, kind) {
+  if (!tables || typeof tables !== 'object') return null;
+  const refWord = SIDE_TABLE_REF_WORD[kind];
+  if (refWord === undefined) return null;
+  const id = words[refWord] >>> 0;
+  if (id === 0) return null;
+  const table = tables[kind];
+  if (!Array.isArray(table) || id > table.length) return null;
+  const row = table[id - 1];
+  return row && typeof row === 'object' ? row : null;
+}
+
+function sideLengthToken(length, refBox) {
+  if (!length || typeof length !== 'object') return null;
+  const unit = length.unit >>> 0;
+  if (unit === SIDE_V2_UNIT.unset) return null;
+  if (unit === SIDE_V2_UNIT.linear) {
+    const value = Number(length.value);
+    if (!Number.isFinite(value)) return null;
+    const pxTerm = Number(length.pxTerm === undefined ? 0 : length.pxTerm);
+    const base = refBox && Number.isFinite(refBox.w) ? refBox.w : 0;
+    return { type: 'length', value: (value / 100) * base + (Number.isFinite(pxTerm) ? pxTerm : 0), unit: 'px' };
+  }
+  const name = SIDE_LENGTH_UNIT_NAME[unit];
+  if (name === undefined) return null;
+  const value = Number(length.value);
+  if (!Number.isFinite(value)) return null;
+  return { type: 'length', value: value === 0 ? 0 : value, unit: name };
+}
+
+function sideLengthCss(length) {
+  if (!length || typeof length !== 'object') return null;
+  const unit = length.unit >>> 0;
+  if (unit === SIDE_V2_UNIT.unset) return null;
+  const name = SIDE_LENGTH_UNIT_NAME[unit];
+  if (name === undefined) return null;
+  const value = Number(length.value);
+  if (!Number.isFinite(value)) return null;
+  return `${fmtNum(value)}${name}`;
+}
+
+function axisToCss(axis, refBox) {
+  if (!axis || typeof axis !== 'object') return null;
+  const kind = axis.kind >>> 0;
+  if (kind === SIDE_V2_AXIS_KIND.keyword) {
+    return POSITION_KEYWORD_BY_CODE[axis.keyword >>> 0] || null;
+  }
+  if (kind === SIDE_V2_AXIS_KIND.length) return sideLengthCss(axis);
+  if (kind === SIDE_V2_AXIS_KIND.edgeOffset) {
+    const keyword = POSITION_KEYWORD_BY_CODE[axis.keyword >>> 0];
+    const token = sideLengthToken(axis, refBox);
+    if (keyword === undefined || token === null) return null;
+    return `${keyword} ${fmtNum(token.value)}${token.unit}`;
+  }
+  return null;
+}
+
+function clipRadiusToken(radius, refBox) {
+  if (!radius || typeof radius !== 'object') return { type: 'keyword', value: 'closest-side' };
+  const kind = radius.kind >>> 0;
+  if (kind === 1) {
+    const token = sideLengthToken(radius, refBox);
+    if (token !== null) return token;
+  }
+  if (kind === 2) {
+    const keyword = CLIP_RADIUS_KEYWORD_BY_CODE[radius.keyword >>> 0];
+    if (keyword !== undefined) return { type: 'keyword', value: keyword };
+  }
+  return { type: 'keyword', value: 'closest-side' };
+}
+
+function clipPositionAxis(axis, refBox) {
+  if (!axis || typeof axis !== 'object') return { type: 'keyword', value: 'center' };
+  const kind = axis.kind >>> 0;
+  if (kind === SIDE_V2_AXIS_KIND.keyword) {
+    const keyword = POSITION_KEYWORD_BY_CODE[axis.keyword >>> 0];
+    if (keyword !== undefined) return { type: 'keyword', value: keyword };
+  }
+  if (kind === SIDE_V2_AXIS_KIND.length) {
+    const token = sideLengthToken(axis, refBox);
+    if (token !== null) return token;
+  }
+  if (kind === SIDE_V2_AXIS_KIND.edgeOffset) {
+    const keyword = POSITION_KEYWORD_BY_CODE[axis.keyword >>> 0];
+    const offset = sideLengthToken(axis, refBox);
+    if (keyword !== undefined && offset !== null) return { type: 'offset', keyword, offset };
+  }
+  return { type: 'keyword', value: 'center' };
+}
+
+function clipShapeFromRow(clipRow) {
+  if (!clipRow || typeof clipRow !== 'object') return null;
+  const kind = clipRow.kind >>> 0;
+  const refBox = {
+    x: Number(clipRow.refBoxX) || 0,
+    y: Number(clipRow.refBoxY) || 0,
+    w: Number(clipRow.refBoxW) || 0,
+    h: Number(clipRow.refBoxH) || 0,
+  };
+  const fillRule = CLIP_FILL_RULE_BY_CODE[clipRow.fillRule >>> 0] || 'nonzero';
+  if (kind === SIDE_V2_CLIP_KIND.polygon) {
+    return {
+      type: 'polygon',
+      fillRule,
+      points: (Array.isArray(clipRow.points) ? clipRow.points : []).map((point) => ({
+        x: sideLengthToken(point && point.x, refBox),
+        y: sideLengthToken(point && point.y, refBox),
+      })),
+    };
+  }
+  if (kind === SIDE_V2_CLIP_KIND.inset) {
+    const horizontal = Array.isArray(clipRow.roundHorizontal) ? clipRow.roundHorizontal : [];
+    const vertical = Array.isArray(clipRow.roundVertical) ? clipRow.roundVertical : [];
+    return {
+      type: 'inset',
+      fillRule,
+      top: sideLengthToken(clipRow.insetTop, refBox),
+      right: sideLengthToken(clipRow.insetRight, refBox),
+      bottom: sideLengthToken(clipRow.insetBottom, refBox),
+      left: sideLengthToken(clipRow.insetLeft, refBox),
+      round: horizontal.length === 0
+        ? null
+        : {
+          horizontal: horizontal.map((len) => sideLengthToken(len, refBox)),
+          vertical: vertical.length === 0 ? null : vertical.map((len) => sideLengthToken(len, refBox)),
+        },
+    };
+  }
+  if (kind === SIDE_V2_CLIP_KIND.circle) {
+    return {
+      type: 'circle',
+      fillRule,
+      radius: clipRadiusToken(clipRow.radius, refBox),
+      position: {
+        x: clipPositionAxis(clipRow.positionX, refBox),
+        y: clipPositionAxis(clipRow.positionY, refBox),
+      },
+    };
+  }
+  if (kind === SIDE_V2_CLIP_KIND.ellipse) {
+    return {
+      type: 'ellipse',
+      fillRule,
+      radiusX: clipRadiusToken(clipRow.radiusX, refBox),
+      radiusY: clipRadiusToken(clipRow.radiusY, refBox),
+      position: {
+        x: clipPositionAxis(clipRow.positionX, refBox),
+        y: clipPositionAxis(clipRow.positionY, refBox),
+      },
+    };
+  }
+  return null;
+}
+
+function filterChainFromRow(filterRow, tables) {
+  if (!filterRow || !Array.isArray(filterRow.steps)) return [];
+  const steps = [];
+  for (const step of filterRow.steps) {
+    if (!step || typeof step !== 'object') continue;
+    const kind = step.kind >>> 0;
+    const type = FILTER_TYPE_BY_KIND[kind];
+    if (type === undefined) continue;
+    if (kind === SIDE_V2_FILTER_KIND.url) {
+      const id = step.resourceId >>> 0;
+      const url = resolveInternedString(tables, 'resources', id);
+      steps.push({ type: 'url', url: url === null ? '' : url });
+      continue;
+    }
+    if (kind === SIDE_V2_FILTER_KIND.dropShadow) {
+      const color = Array.isArray(step.color) ? step.color : [0, 0, 0, 0];
+      steps.push({
+        type: 'drop-shadow',
+        offsetX: Number(step.offsetX) || 0,
+        offsetY: Number(step.offsetY) || 0,
+        blur: Number(step.blur) || 0,
+        color: { r: color[0], g: color[1], b: color[2], a: color[3] },
+      });
+      continue;
+    }
+    steps.push({ type, value: Number(step.value) || 0 });
+  }
+  return steps;
+}
+
+function shadowLayersFromRow(shadowRow) {
+  const boxShadow = [];
+  const textShadow = [];
+  if (!shadowRow || !Array.isArray(shadowRow.layers)) return { boxShadow, textShadow };
+  const layers = shadowRow.layers.map((layer) => {
+    const color = Array.isArray(layer.color) ? layer.color : [0, 0, 0, 0];
+    return {
+      offsetX: Number(layer.offsetX) || 0,
+      offsetY: Number(layer.offsetY) || 0,
+      blur: Number(layer.blur) || 0,
+      spread: Number(layer.spread) || 0,
+      color: { r: color[0], g: color[1], b: color[2], a: color[3] },
+      inset: layer.inset === true,
+    };
+  });
+  const target = shadowRow.target >>> 0;
+  if (target === SIDE_V2_SHADOW_TARGET.box) return { boxShadow: layers, textShadow };
+  if (target === SIDE_V2_SHADOW_TARGET.text) return { boxShadow, textShadow: layers };
+  if (target === SIDE_V2_SHADOW_TARGET.combined) {
+    const boxCount = Math.max(0, Math.min(layers.length, shadowRow.boxLayers >>> 0));
+    return { boxShadow: layers.slice(0, boxCount), textShadow: layers.slice(boxCount) };
+  }
+  return { boxShadow, textShadow };
+}
+
+function transformRecordFromRow(transformRow) {
+  if (!transformRow || !Array.isArray(transformRow.matrix) || transformRow.matrix.length !== 6) return null;
+  const matrix = [];
+  for (let i = 0; i < 6; i += 1) {
+    const n = Number(transformRow.matrix[i]);
+    if (!Number.isFinite(n)) return null;
+    matrix.push(n);
+  }
+  return {
+    matrix,
+    pctW: [Number(transformRow.translatePercentX) || 0, Number(transformRow.translatePercentCrossY) || 0],
+    pctH: [Number(transformRow.translatePercentCrossX) || 0, Number(transformRow.translatePercentY) || 0],
+  };
+}
+
+function transformOriginFromRow(transformRow) {
+  if (!transformRow) return null;
+  const x = sideLengthCss(transformRow.originX);
+  const y = sideLengthCss(transformRow.originY);
+  if (x === null && y === null) return null;
+  const z = sideLengthCss(transformRow.originZ);
+  return { x: x === null ? '0px' : x, y: y === null ? '0px' : y, z };
+}
+
+function textExtrasFromRow(extrasRow) {
+  if (!extrasRow || typeof extrasRow !== 'object') return null;
+  const mask = extrasRow.fontVariantNumericMask >>> 0;
+  let fontVariantNumeric = [];
+  for (const [bit, keyword] of FONT_VARIANT_BITS) {
+    if ((mask & bit) !== 0) fontVariantNumeric.push(keyword);
+  }
+  if (fontVariantNumeric.length === 0) fontVariantNumeric = ['normal'];
+  const strokeColor = Array.isArray(extrasRow.textStrokeColor) ? extrasRow.textStrokeColor : [0, 0, 0, 0];
+  const fillColor = Array.isArray(extrasRow.textFillColor) ? extrasRow.textFillColor : [0, 0, 0, 0];
+  return {
+    fontFamilyId: extrasRow.fontFamilyId >>> 0,
+    fontStyle: FONT_STYLE_BY_CODE[extrasRow.fontStyle >>> 0] || 'normal',
+    fontVariantNumeric,
+    whiteSpace: WHITE_SPACE_BY_CODE[extrasRow.whiteSpace >>> 0] || null,
+    wordBreak: WORD_BREAK_BY_CODE[extrasRow.wordBreak >>> 0] || 'normal',
+    overflowWrap: OVERFLOW_WRAP_BY_CODE[extrasRow.overflowWrap >>> 0] || 'normal',
+    textStroke: extrasRow.hasTextStroke === true
+      ? {
+        width: Number(extrasRow.textStrokeWidth) || 0,
+        color: { r: strokeColor[0], g: strokeColor[1], b: strokeColor[2], a: strokeColor[3] },
+      }
+      : null,
+    textFillColor: extrasRow.hasTextFillColor === true
+      ? [fillColor[0], fillColor[1], fillColor[2], fillColor[3]]
+      : null,
+  };
+}
+
+function gradientToCss(gradientRow) {
+  if (!gradientRow || typeof gradientRow !== 'object') return 'none';
+  const name = GRADIENT_KIND_CSS[gradientRow.kind >>> 0] || 'linear-gradient';
+  const parts = [];
+  const angle = gradientRow.angle;
+  if (angle && (angle.unit >>> 0) === 1 && Number.isFinite(Number(angle.value))) {
+    parts.push(`${fmtNum(angle.value)}deg`);
+  }
+  const stops = Array.isArray(gradientRow.stops) ? gradientRow.stops : [];
+  for (const stop of stops) {
+    const color = Array.isArray(stop.color) ? stop.color : [0, 0, 0, 0];
+    let text = fmtColor({ r: color[0], g: color[1], b: color[2], a: color[3] });
+    const offset = stop.offset;
+    if (offset && (offset.unit >>> 0) === SIDE_V2_UNIT.percent && Number.isFinite(Number(offset.value))) {
+      text += ` ${fmtNum(offset.value)}%`;
+    }
+    parts.push(text);
+  }
+  return `${name}(${parts.join(', ')})`;
+}
+
+function backgroundLayersFromRow(layersRow, tables) {
+  if (!layersRow || !Array.isArray(layersRow.layers)) return { layers: [], boxLayers: null };
+  const gradients = tables && Array.isArray(tables.gradients) ? tables.gradients : [];
+  const boxLayers = [];
+  for (const layer of layersRow.layers) {
+    if (!layer || typeof layer !== 'object') continue;
+    const kind = layer.kind >>> 0;
+    if (kind === SIDE_V2_BG_LAYER_KIND.gradient) {
+      const id = layer.gradientRef >>> 0;
+      const row = id !== 0 && id <= gradients.length ? gradients[id - 1] : null;
+      boxLayers.push({ type: 'gradient', gradient: row });
+      continue;
+    }
+    if (kind === SIDE_V2_BG_LAYER_KIND.image) {
+      const imageId = layer.imageRef >>> 0;
+      const images = tables && Array.isArray(tables.images) ? tables.images : [];
+      const imageRow = imageId !== 0 && imageId <= images.length ? images[imageId - 1] : null;
+      const resourceId = imageRow ? imageRow.resourceId >>> 0 : 0;
+      const url = resolveInternedString(tables, 'resources', resourceId);
+      boxLayers.push({ type: 'url', url: url === null ? '' : url });
+    }
+  }
+  return { layers: layersRow.layers, boxLayers: boxLayers.length > 0 ? boxLayers : null };
+}
+
+function decodeComputedBox(words, tables) {
+  const shadows = shadowLayersFromRow(sideRowFor(words, tables, 'shadows'));
+  const transformRow = sideRowFor(words, tables, 'transforms');
+  const clipRow = sideRowFor(words, tables, 'clipShapes');
+  const filterRow = sideRowFor(words, tables, 'filters');
+  const backdropRow = sideRowFor(words, tables, 'backdropFilters');
+  const extras = textExtrasFromRow(sideRowFor(words, tables, 'textExtras'));
+  const imageRow = sideRowFor(words, tables, 'images');
+  const bg = backgroundLayersFromRow(sideRowFor(words, tables, 'backgroundLayers'), tables);
+  const extrasFlags = words[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] >>> 0;
+  const backgroundClipText = (extrasFlags & STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT) !== 0;
+
+  let objectFit = 'fill';
+  let objectPosition = '50% 50%';
+  if (imageRow) {
+    objectFit = OBJECT_FIT_BY_CODE[imageRow.objectFit >>> 0] || 'fill';
+    const x = axisToCss(imageRow.objectPositionX);
+    const y = axisToCss(imageRow.objectPositionY);
+    if (x !== null && y !== null) objectPosition = `${x} ${y}`;
+  }
+  const clipPath = clipRow ? clipShapeFromRow(clipRow) : null;
+  const filter = filterChainFromRow(filterRow, tables);
+  const backdropFilter = filterChainFromRow(backdropRow, tables);
+  const transformOrigin = transformOriginFromRow(transformRow);
+  const whiteSpace = (extras && extras.whiteSpace)
+    || WHITE_SPACE_BY_CODE[words[STYLE_V2_WORD.WHITE_SPACE] >>> 0]
+    || 'normal';
+  const fontStyle = extras ? extras.fontStyle : 'normal';
+  const fontVariantNumeric = extras ? extras.fontVariantNumeric : ['normal'];
+  const wordBreak = extras ? extras.wordBreak : 'normal';
+  const overflowWrap = extras ? extras.overflowWrap : 'normal';
+  const textStroke = extras ? extras.textStroke : null;
+  const textFillColor = extras ? extras.textFillColor : null;
+  const boxShadow = shadows.boxShadow;
+  const textShadow = shadows.textShadow;
+  const relevant = clipPath !== null
+    || filter.length > 0
+    || backdropFilter.length > 0
+    || transformOrigin !== null
+    || textStroke !== null
+    || textFillColor !== null
+    || boxShadow.length > 0
+    || textShadow.length > 0
+    || bg.boxLayers !== null
+    || backgroundClipText
+    || objectFit !== 'fill'
+    || objectPosition !== '50% 50%'
+    || fontStyle !== 'normal'
+    || whiteSpace !== 'normal'
+    || wordBreak !== 'normal'
+    || overflowWrap !== 'normal'
+    || !(fontVariantNumeric.length === 1 && fontVariantNumeric[0] === 'normal');
+
+  return {
+    relevant,
+    objectFit,
+    objectPosition,
+    clipPath,
+    filter,
+    backdropFilter,
+    fontVariantNumeric,
+    fontStyle,
+    whiteSpace,
+    wordBreak,
+    overflowWrap,
+    transformOrigin,
+    textStroke,
+    textFillColor,
+    boxShadow,
+    textShadow,
+    backgroundLayers: bg.boxLayers,
+    backgroundClipText,
+    layers: bg.layers,
+  };
+}
+
+function easingTimingString(entry) {
+  const kind = entry.easingKind >>> 0;
+  if (kind === SIDE_V2_EASING_KIND.keyword) {
+    return EASING_KEYWORD_BY_CODE[entry.easingKeyword >>> 0] || 'ease';
+  }
+  if (kind === SIDE_V2_EASING_KIND.cubicBezier) {
+    return `cubic-bezier(${fmtNum(entry.bezierX1)}, ${fmtNum(entry.bezierY1)}, ${fmtNum(entry.bezierX2)}, ${fmtNum(entry.bezierY2)})`;
+  }
+  if (kind === SIDE_V2_EASING_KIND.steps) {
+    const position = STEPS_POSITION_NAMES[entry.stepsPosition >>> 0] || 'end';
+    return `steps(${entry.stepsCount >>> 0}, ${position})`;
+  }
+  if (kind === SIDE_V2_EASING_KIND.linearStops) {
+    const stops = Array.isArray(entry.easingStops) ? entry.easingStops : [];
+    return `linear(${stops.map((value) => fmtNum(value)).join(', ')})`;
+  }
+  return 'ease';
+}
+
+function decodeAnimationsRow(animRow, tables) {
+  if (!animRow || !Array.isArray(animRow.entries)) return null;
+  const animations = [];
+  const transitions = [];
+  for (const entry of animRow.entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const kind = entry.entryKind >>> 0;
+    const timingFunction = easingTimingString(entry);
+    if (kind === SIDE_V2_ANIMATION_ENTRY_KIND.animation) {
+      const name = resolveInternedString(tables, 'keyframes', entry.keyframesRef);
+      const iterationKind = entry.iterationKind >>> 0;
+      const iterationCount = iterationKind === SIDE_V2_ITERATION_KIND.infinite
+        ? 'infinite'
+        : (iterationKind === SIDE_V2_ITERATION_KIND.finite ? Number(entry.iterationCount) : 1);
+      animations.push({
+        name,
+        duration: Number(entry.duration) || 0,
+        delay: Number(entry.delay) || 0,
+        timingFunction,
+        iterationCount,
+        direction: ANIMATION_DIRECTION_BY_CODE[entry.direction >>> 0] || 'normal',
+        fillMode: FILL_MODE_BY_CODE[entry.fillMode >>> 0] || 'none',
+        playState: PLAY_STATE_BY_CODE[entry.playState >>> 0] || 'running',
+      });
+      continue;
+    }
+    if (kind === SIDE_V2_ANIMATION_ENTRY_KIND.transition) {
+      const property = resolveInternedString(tables, 'properties', entry.propertyId);
+      transitions.push({
+        property: property === null ? 'all' : property,
+        duration: Number(entry.duration) || 0,
+        delay: Number(entry.delay) || 0,
+        timingFunction,
+      });
+    }
+  }
+  if (animations.length === 0 && transitions.length === 0) return null;
+  return {
+    animations: animations.length === 0 ? null : animations,
+    transitions: transitions.length === 0 ? null : transitions,
+  };
+}
+
+const BOX_LENGTH_SLOTS = Object.freeze([
+  ['left', STYLE_V2_WORD.LEFT_UNIT, STYLE_V2_WORD.LEFT_VALUE, 'auto', true],
+  ['top', STYLE_V2_WORD.TOP_UNIT, STYLE_V2_WORD.TOP_VALUE, 'auto', true],
+  ['right', STYLE_V2_WORD.RIGHT_UNIT, STYLE_V2_WORD.RIGHT_VALUE, 'auto', true],
+  ['bottom', STYLE_V2_WORD.BOTTOM_UNIT, STYLE_V2_WORD.BOTTOM_VALUE, 'auto', true],
+  ['width', STYLE_V2_WORD.WIDTH_UNIT, STYLE_V2_WORD.WIDTH_VALUE, 'auto', true],
+  ['height', STYLE_V2_WORD.HEIGHT_UNIT, STYLE_V2_WORD.HEIGHT_VALUE, 'auto', true],
+  ['min-width', STYLE_V2_WORD.MIN_WIDTH_UNIT, STYLE_V2_WORD.MIN_WIDTH_VALUE, 'auto', true],
+  ['max-width', STYLE_V2_WORD.MAX_WIDTH_UNIT, STYLE_V2_WORD.MAX_WIDTH_VALUE, 'none', false],
+  ['min-height', STYLE_V2_WORD.MIN_HEIGHT_UNIT, STYLE_V2_WORD.MIN_HEIGHT_VALUE, 'auto', true],
+  ['max-height', STYLE_V2_WORD.MAX_HEIGHT_UNIT, STYLE_V2_WORD.MAX_HEIGHT_VALUE, 'none', false],
+]);
+
+const PX_LENGTH_SLOTS = Object.freeze([
+  ['margin-top', STYLE_V2_WORD.MARGIN_TOP_UNIT, STYLE_V2_WORD.MARGIN_TOP_VALUE, 'width', true],
+  ['margin-right', STYLE_V2_WORD.MARGIN_RIGHT_UNIT, STYLE_V2_WORD.MARGIN_RIGHT_VALUE, 'width', true],
+  ['margin-bottom', STYLE_V2_WORD.MARGIN_BOTTOM_UNIT, STYLE_V2_WORD.MARGIN_BOTTOM_VALUE, 'width', true],
+  ['margin-left', STYLE_V2_WORD.MARGIN_LEFT_UNIT, STYLE_V2_WORD.MARGIN_LEFT_VALUE, 'width', true],
+  ['padding-top', STYLE_V2_WORD.PADDING_TOP_UNIT, STYLE_V2_WORD.PADDING_TOP_VALUE, 'width', false],
+  ['padding-right', STYLE_V2_WORD.PADDING_RIGHT_UNIT, STYLE_V2_WORD.PADDING_RIGHT_VALUE, 'width', false],
+  ['padding-bottom', STYLE_V2_WORD.PADDING_BOTTOM_UNIT, STYLE_V2_WORD.PADDING_BOTTOM_VALUE, 'width', false],
+  ['padding-left', STYLE_V2_WORD.PADDING_LEFT_UNIT, STYLE_V2_WORD.PADDING_LEFT_VALUE, 'width', false],
+  ['border-top-width', STYLE_V2_WORD.BORDER_TOP_WIDTH_UNIT, STYLE_V2_WORD.BORDER_TOP_WIDTH_VALUE, 'width', false],
+  ['border-right-width', STYLE_V2_WORD.BORDER_RIGHT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_RIGHT_WIDTH_VALUE, 'width', false],
+  ['border-bottom-width', STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_UNIT, STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_VALUE, 'width', false],
+  ['border-left-width', STYLE_V2_WORD.BORDER_LEFT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_LEFT_WIDTH_VALUE, 'width', false],
+]);
+
+const RADIUS_SLOTS = Object.freeze([
+  ['border-top-left-radius', STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_LEFT],
+  ['border-top-right-radius', STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_RIGHT],
+  ['border-bottom-right-radius', STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_RIGHT],
+  ['border-bottom-left-radius', STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_LEFT],
+]);
+
+const BORDER_SIDES = Object.freeze(['top', 'right', 'bottom', 'left']);
+
+function gridUnitName(code) {
+  const unit = code >>> 0;
+  if (unit === 1) return 'px';
+  if (unit === 2) return '%';
+  if (unit === 3) return 'em';
+  if (unit === 4) return 'rem';
+  if (unit === 5) return 'vw';
+  if (unit === 6) return 'vh';
+  if (unit === 9) return 'ch';
+  return null;
+}
+
+function gridTrackToCss(node) {
+  if (!node || typeof node !== 'object') return null;
+  const kind = node.kind >>> 0;
+  if (kind === GRID_TRACK_KIND_AUTO) return 'auto';
+  if (kind === GRID_TRACK_KIND_LENGTH) {
+    const unit = gridUnitName(node.unit);
+    if (unit === null) return null;
+    return `${fmtNum(node.value)}${unit}`;
+  }
+  if (kind === GRID_TRACK_KIND_FR) return `${fmtNum(node.value)}fr`;
+  if (kind === GRID_TRACK_KIND_MIN_CONTENT) return 'min-content';
+  if (kind === GRID_TRACK_KIND_MAX_CONTENT) return 'max-content';
+  if (kind === GRID_TRACK_KIND_MINMAX) {
+    const min = gridTrackToCss(node.min);
+    const max = gridTrackToCss(node.max);
+    return min !== null && max !== null ? `minmax(${min}, ${max})` : null;
+  }
+  if (kind === GRID_TRACK_KIND_FIT_CONTENT) {
+    const value = gridTrackToCss(node.fitValue);
+    return value !== null ? `fit-content(${value})` : null;
+  }
+  if (kind === GRID_TRACK_KIND_REPEAT) {
+    const tracks = Array.isArray(node.tracks) ? node.tracks.map(gridTrackToCss) : [];
+    if (tracks.length === 0 || tracks.some((item) => item === null)) return null;
+    const countKind = node.countKind >>> 0;
+    const count = countKind === 2 ? 'auto-fill' : (countKind === 3 ? 'auto-fit' : String(node.count >>> 0));
+    return `repeat(${count}, ${tracks.join(' ')})`;
+  }
+  return null;
+}
+
+function trackListCss(list) {
+  if (!Array.isArray(list) || list.length === 0) return 'none';
+  const parts = list.map(gridTrackToCss);
+  if (parts.some((part) => part === null)) return 'none';
+  return parts.join(' ');
+}
+
+function backgroundAxisCss(axis) {
+  if (!axis || typeof axis !== 'object') return null;
+  const kind = axis.kind >>> 0;
+  if (kind === SIDE_V2_AXIS_KIND.keyword) return POSITION_KEYWORD_BY_CODE[axis.keyword >>> 0] || null;
+  if (kind === SIDE_V2_AXIS_KIND.length) return sideLengthCss(axis);
+  if (kind === SIDE_V2_AXIS_KIND.edgeOffset) {
+    const keyword = POSITION_KEYWORD_BY_CODE[axis.keyword >>> 0];
+    const length = sideLengthCss(axis);
+    return keyword === undefined || length === null ? null : `${keyword} ${length}`;
+  }
+  return null;
+}
+
+function initialValuesObject() {
+  const values = {};
+  for (const [key, value] of Object.entries(INITIAL_VALUES)) values[key] = value;
+  values.display = 'block';
+  values.color = 'rgb(0, 0, 0)';
+  values['font-size'] = '16px';
+  values['font-weight'] = '400';
+  values['line-height'] = 'normal';
+  values['letter-spacing'] = 'normal';
+  values['text-stroke-color'] = '';
+  values['border-width'] = collapse4([
+    values['border-top-width'],
+    values['border-right-width'],
+    values['border-bottom-width'],
+    values['border-left-width'],
+  ]);
+  return values;
+}
+
+function buildValuesFromV2(words, tables, viewport, box) {
+  const values = {};
+  for (const [key, value] of Object.entries(INITIAL_VALUES)) values[key] = value;
+  const vp = viewportDims(viewport);
+  const fontSize = rowFontSize(words);
+  const ctx = { fontSize, viewport: vp };
+
+  let display = 'block';
+  const displayOverride = words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0;
+  if (displayOverride !== 0 && DISPLAY_OVERRIDE_BY_CODE[displayOverride] !== undefined) {
+    display = DISPLAY_OVERRIDE_BY_CODE[displayOverride];
+  } else {
+    const keyword = DISPLAY_BY_CODE[words[STYLE_V2_WORD.DISPLAY] >>> 0];
+    if (keyword !== undefined) display = keyword;
+  }
+  values.display = display;
+  values.position = POSITION_BY_CODE[words[STYLE_V2_WORD.POSITION] >>> 0] || 'static';
+  values['box-sizing'] = BOX_SIZING_BY_CODE[words[STYLE_V2_WORD.BOX_SIZING] >>> 0] || 'content-box';
+  values['overflow-x'] = OVERFLOW_BY_CODE[words[STYLE_V2_WORD.OVERFLOW_X] >>> 0] || 'visible';
+  values['overflow-y'] = OVERFLOW_BY_CODE[words[STYLE_V2_WORD.OVERFLOW_Y] >>> 0] || 'visible';
+  values.overflow = values['overflow-x'] === values['overflow-y']
+    ? values['overflow-x']
+    : `${values['overflow-x']} ${values['overflow-y']}`;
+  values['flex-direction'] = FLEX_DIRECTION_BY_CODE[words[STYLE_V2_WORD.FLEX_DIRECTION] >>> 0] || 'row';
+  values['flex-wrap'] = FLEX_WRAP_BY_CODE[words[STYLE_V2_WORD.FLEX_WRAP] >>> 0] || 'nowrap';
+  values['align-items'] = ALIGNMENT_BY_CODE[words[STYLE_V2_WORD.ALIGN_ITEMS] >>> 0] || 'stretch';
+  values['justify-content'] = ALIGNMENT_BY_CODE[words[STYLE_V2_WORD.JUSTIFY_CONTENT] >>> 0] || 'flex-start';
+  values['text-align'] = TEXT_ALIGN_BY_CODE[words[STYLE_V2_WORD.TEXT_ALIGN] >>> 0] || 'left';
+  values['text-transform'] = LEGACY_TEXT_TRANSFORM_NAMES[words[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM] >>> 0] || 'none';
+  values.visibility = LEGACY_VISIBILITY_NAMES[words[STYLE_V2_PAINT_WORD.VISIBILITY] >>> 0] || 'visible';
+  values['pointer-events'] = LEGACY_POINTER_EVENTS_NAMES[words[STYLE_V2_PAINT_WORD.POINTER_EVENTS] >>> 0] || 'auto';
+
+  for (const [prop, unitWord, valueWord, fallback, autoAllowed] of BOX_LENGTH_SLOTS) {
+    values[prop] = boxLengthCss(words, unitWord, valueWord, ctx, fallback, autoAllowed);
+  }
+  for (const [prop, unitWord, valueWord, percentBase, allowAuto] of PX_LENGTH_SLOTS) {
+    values[prop] = pxLengthCss(words, unitWord, valueWord, ctx, percentBase, allowAuto);
+  }
+  for (const [prop, word] of RADIUS_SLOTS) {
+    values[prop] = fmtPx(readV2F32Word(words, word));
+  }
+  values['column-gap'] = gapCss(words, STYLE_V2_WORD.COLUMN_GAP_UNIT, STYLE_V2_WORD.COLUMN_GAP_VALUE, ctx, 'width');
+  values['row-gap'] = gapCss(words, STYLE_V2_WORD.ROW_GAP_UNIT, STYLE_V2_WORD.ROW_GAP_VALUE, ctx, 'height');
+  values.gap = values['column-gap'] === values['row-gap']
+    ? values['row-gap']
+    : `${values['row-gap']} ${values['column-gap']}`;
+  values.margin = collapse4([
+    values['margin-top'],
+    values['margin-right'],
+    values['margin-bottom'],
+    values['margin-left'],
+  ]);
+  values.padding = collapse4([
+    values['padding-top'],
+    values['padding-right'],
+    values['padding-bottom'],
+    values['padding-left'],
+  ]);
+  values['border-radius'] = collapse4([
+    values['border-top-left-radius'],
+    values['border-top-right-radius'],
+    values['border-bottom-right-radius'],
+    values['border-bottom-left-radius'],
+  ]);
+
+  // The v2 paint border-style word carries one computed style for all sides;
+  // CSS 2.1 computes border-*-width to 0px while that style is none/hidden.
+  // Equal-width sides follow the rule (a single declared width on one side
+  // keeps its width, matching the host box-size consumers).
+  let borderStyle = LEGACY_BORDER_STYLE_NAMES[words[STYLE_V2_PAINT_WORD.BORDER_STYLE] >>> 0] || 'none';
+  const borderWidths = BORDER_SIDES.map((side) => values[`border-${side}-width`]);
+  if (borderStyle === 'none' && borderWidths.every((w) => w === borderWidths[0])) {
+    for (const side of BORDER_SIDES) values[`border-${side}-width`] = '0px';
+  }
+  for (const side of BORDER_SIDES) values[`border-${side}-style`] = borderStyle;
+  values['border-style'] = borderStyle;
+  const borderColor = fmtColor(readColorWords(words, STYLE_V2_PAINT_WORD.BORDER_COLOR_R));
+  for (const side of BORDER_SIDES) values[`border-${side}-color`] = borderColor;
+  values['border-color'] = borderColor;
+  values['border-width'] = collapse4([
+    values['border-top-width'],
+    values['border-right-width'],
+    values['border-bottom-width'],
+    values['border-left-width'],
+  ]);
+  for (const side of BORDER_SIDES) {
+    values[`border-${side}`] = borderSideToCss(
+      values[`border-${side}-width`],
+      values[`border-${side}-style`],
+      values[`border-${side}-color`],
+    );
+  }
+  values.border = (
+    values['border-top-width'] === values['border-right-width']
+    && values['border-top-width'] === values['border-bottom-width']
+    && values['border-top-width'] === values['border-left-width']
+    && values['border-top-style'] === values['border-right-style']
+    && values['border-top-style'] === values['border-bottom-style']
+    && values['border-top-style'] === values['border-left-style']
+    && values['border-top-color'] === values['border-right-color']
+    && values['border-top-color'] === values['border-bottom-color']
+    && values['border-top-color'] === values['border-left-color']
+  ) ? values['border-top'] : '';
+
+  const color = readColorWords(words, STYLE_V2_PAINT_WORD.COLOR_R);
+  values.color = fmtColor(color);
+  values['background-color'] = fmtColor(readColorWords(words, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R));
+
+  values['font-size'] = fmtPx(fontSize);
+  const fontWeight = readV2F32Word(words, STYLE_V2_PAINT_WORD.FONT_WEIGHT);
+  values['font-weight'] = fontWeight > 0 ? fmtNum(fontWeight) : '400';
+  const lineHeightKind = words[STYLE_V2_WORD.LINE_HEIGHT_KIND] >>> 0;
+  const lineHeightValue = readV2F32Word(words, STYLE_V2_WORD.LINE_HEIGHT_VALUE);
+  if (lineHeightKind === STYLE_V2_KIND.lineHeight.px) values['line-height'] = fmtPx(lineHeightValue);
+  else if (lineHeightKind === STYLE_V2_KIND.lineHeight.unitless) values['line-height'] = fmtPx(lineHeightValue * fontSize);
+  else values['line-height'] = fmtPx(fontSize * 1.2);
+  values['letter-spacing'] = fmtPx(readV2F32Word(words, STYLE_V2_PAINT_WORD.LETTER_SPACING));
+  values['word-spacing'] = 'normal';
+
+  const extrasRow = sideRowFor(words, tables, 'textExtras');
+  const extras = textExtrasFromRow(extrasRow);
+  if (extras) {
+    values['font-style'] = extras.fontStyle;
+    values['font-variant-numeric'] = extras.fontVariantNumeric.join(' ');
+    values['white-space'] = extras.whiteSpace || WHITE_SPACE_BY_CODE[words[STYLE_V2_WORD.WHITE_SPACE] >>> 0] || 'normal';
+    values['word-break'] = extras.wordBreak;
+    values['overflow-wrap'] = extras.overflowWrap;
+    const family = resolveInternedString(tables, 'fontFamilies', extras.fontFamilyId);
+    if (family !== null) values['font-family'] = family;
+    if (extras.textStroke) {
+      values['text-stroke-width'] = fmtPx(extras.textStroke.width);
+      values['text-stroke-color'] = fmtColor(extras.textStroke.color);
+    }
+  } else {
+    values['white-space'] = WHITE_SPACE_BY_CODE[words[STYLE_V2_WORD.WHITE_SPACE] >>> 0] || 'normal';
+    values['text-stroke-color'] = '';
+  }
+
+  const opacityKind = words[STYLE_V2_WORD.OPACITY_KIND] >>> 0;
+  values.opacity = fmtNum(opacityKind === STYLE_V2_KIND.scalar.value ? readV2F32Word(words, STYLE_V2_WORD.OPACITY_VALUE) : 1);
+  const zIndexKind = words[STYLE_V2_WORD.Z_INDEX_KIND] >>> 0;
+  values['z-index'] = zIndexKind === STYLE_V2_KIND.zIndex.integer
+    ? String(words[STYLE_V2_WORD.Z_INDEX_VALUE] | 0)
+    : 'auto';
+  values['flex-grow'] = fmtNum(
+    (words[STYLE_V2_WORD.FLEX_GROW_KIND] >>> 0) === STYLE_V2_KIND.scalar.value
+      ? readV2F32Word(words, STYLE_V2_WORD.FLEX_GROW_VALUE)
+      : 0,
+  );
+  values['flex-shrink'] = fmtNum(
+    (words[STYLE_V2_WORD.FLEX_SHRINK_KIND] >>> 0) === STYLE_V2_KIND.scalar.value
+      ? readV2F32Word(words, STYLE_V2_WORD.FLEX_SHRINK_VALUE)
+      : 1,
+  );
+  let flexBasis = boxLengthCss(
+    words,
+    STYLE_V2_WORD.FLEX_BASIS_UNIT,
+    STYLE_V2_WORD.FLEX_BASIS_VALUE,
+    ctx,
+    'auto',
+    true,
+  );
+  if (extrasRow) {
+    const flexKind = extrasRow.flexBasisKind >>> 0;
+    if (flexKind === SIDE_V2_FLEX_BASIS_KIND.content) flexBasis = 'content';
+    else if (flexKind === SIDE_V2_FLEX_BASIS_KIND.ch) flexBasis = `${fmtNum(Number(extrasRow.flexBasisValue) || 0)}ch`;
+    else if (flexKind === SIDE_V2_FLEX_BASIS_KIND.linear) {
+      const pct = Number(extrasRow.flexBasisValue) || 0;
+      const pxTerm = Number(extrasRow.flexBasisPxTerm) || 0;
+      flexBasis = `calc(${fmtNum(pct)}% ${pxTerm >= 0 ? '+' : '-'} ${fmtNum(Math.abs(pxTerm))}px)`;
+    }
+  }
+  values['flex-basis'] = flexBasis;
+
+  // vertical-align: keyword enum word, else the rev1 numeric unit/value words.
+  let verticalAlign = VERTICAL_ALIGN_BY_CODE[words[STYLE_V2_WORD.VERTICAL_ALIGN] >>> 0];
+  if (verticalAlign === undefined) {
+    const unit = words[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT] >>> 0;
+    const suffix = VERTICAL_ALIGN_UNIT_SUFFIX[unit];
+    if (suffix !== undefined) {
+      verticalAlign = `${fmtNum(readV2F32Word(words, STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE))}${suffix}`;
+    }
+  }
+  values['vertical-align'] = verticalAlign === undefined ? 'baseline' : verticalAlign;
+
+  // Background layers side row.
+  const bg = backgroundLayersFromRow(sideRowFor(words, tables, 'backgroundLayers'), tables);
+  const firstLayer = bg.layers.length > 0 ? bg.layers[0] : null;
+  if (bg.layers.length > 0) {
+    const imageParts = [];
+    for (const layer of bg.layers) {
+      const kind = layer.kind >>> 0;
+      if (kind === SIDE_V2_BG_LAYER_KIND.image) {
+        const imageId = layer.imageRef >>> 0;
+        const images = tables && Array.isArray(tables.images) ? tables.images : [];
+        const imageRow = imageId !== 0 && imageId <= images.length ? images[imageId - 1] : null;
+        const url = imageRow ? resolveInternedString(tables, 'resources', imageRow.resourceId >>> 0) : null;
+        if (url !== null) imageParts.push(`url("${url}")`);
+      } else if (kind === SIDE_V2_BG_LAYER_KIND.gradient) {
+        const gradients = tables && Array.isArray(tables.gradients) ? tables.gradients : [];
+        const id = layer.gradientRef >>> 0;
+        const row = id !== 0 && id <= gradients.length ? gradients[id - 1] : null;
+        imageParts.push(gradientToCss(row));
+      }
+    }
+    values['background-image'] = imageParts.length > 0 ? imageParts.join(', ') : 'none';
+  }
+  if (firstLayer) {
+    const px = backgroundAxisCss(firstLayer.positionX);
+    const py = backgroundAxisCss(firstLayer.positionY);
+    if (px !== null && py !== null) values['background-position'] = `${px} ${py}`;
+    const sizeKind = firstLayer.sizeKind >>> 0;
+    const keywordSize = BG_SIZE_KIND_BY_CODE[sizeKind];
+    if (keywordSize !== undefined) {
+      values['background-size'] = keywordSize;
+    } else if (sizeKind === SIDE_V2_BG_SIZE_KIND.explicit) {
+      const sx = sideLengthCss(firstLayer.sizeX);
+      const sy = sideLengthCss(firstLayer.sizeY);
+      if (sx !== null && sy !== null) values['background-size'] = `${sx} ${sy}`;
+      else if (sx !== null) values['background-size'] = sx;
+    }
+    const rx = BG_REPEAT_BY_CODE[firstLayer.repeatX >>> 0];
+    const ry = BG_REPEAT_BY_CODE[firstLayer.repeatY >>> 0];
+    if (rx !== undefined && ry !== undefined) {
+      values['background-repeat'] = rx === ry ? rx : `${rx} ${ry}`;
+    }
+    const clip = BG_CLIP_BY_CODE[firstLayer.clip >>> 0];
+    if (clip !== undefined) values['background-clip'] = clip;
+    const origin = BG_ORIGIN_BY_CODE[firstLayer.origin >>> 0];
+    if (origin !== undefined) values['background-origin'] = origin;
+    const attachment = BG_ATTACHMENT_BY_CODE[firstLayer.attachment >>> 0];
+    if (attachment !== undefined) values['background-attachment'] = attachment;
+  }
+  const extrasFlags = words[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] >>> 0;
+  if ((extrasFlags & STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT) !== 0) {
+    values['background-clip'] = 'text';
+  }
+
+  // Transform + transform-origin from the transforms side row.
+  const transformRow = sideRowFor(words, tables, 'transforms');
+  const transformRecord = transformRecordFromRow(transformRow);
+  if (transformRecord) {
+    const dims = elementBoxDims(undefined, undefined);
+    const resolved = resolveTransformPercentMatrix(transformRecord, dims.width, dims.height);
+    values.transform = resolved ? formatMatrix(resolved) : 'none';
+  } else {
+    values.transform = 'none';
+  }
+  const origin = box && box.transformOrigin ? box.transformOrigin : transformOriginFromRow(transformRow);
+  if (origin && (origin.x || origin.y)) {
+    values['transform-origin'] = origin.z
+      ? `${origin.x} ${origin.y} ${origin.z}`
+      : `${origin.x} ${origin.y}`;
+  }
+
+  // Animation / transition longhands and shorthands from the animations row.
+  const anim = decodeAnimationsRow(sideRowFor(words, tables, 'animations'), tables);
+  if (anim) {
+    if (anim.animations) {
+      Object.assign(values, animationLonghandsFromRecords(anim.animations));
+      values.animation = recordsAllDefault(anim.animations, isDefaultAnimationRecord)
+        ? ''
+        : (serializeAnimationShorthand(roundRecordTimes(anim.animations)) || '');
+    } else {
+      values.animation = '';
+    }
+    if (anim.transitions) {
+      Object.assign(values, transitionLonghandsFromRecords(anim.transitions));
+      values.transition = recordsAllDefault(anim.transitions, isDefaultTransitionRecord)
+        ? ''
+        : (serializeTransitionShorthand(roundRecordTimes(anim.transitions)) || '');
+    } else {
+      values.transition = '';
+    }
+  } else {
+    values.animation = '';
+    values.transition = '';
+  }
+
+  // Visual paint shorthands from the box side channel (getComputedBox when
+  // the resolver provides it, else the same v2 side rows decoded locally).
+  const boxData = box && typeof box === 'object' ? box : decodeComputedBox(words, tables);
+  values['box-shadow'] = shadowListToCss(boxData.boxShadow, true);
+  values['text-shadow'] = shadowListToCss(boxData.textShadow, false);
+  values.filter = filterListToCss(boxData.filter);
+  values['backdrop-filter'] = filterListToCss(boxData.backdropFilter);
+  values['clip-path'] = clipPathToCss(boxData.clipPath, { parentFontSize: fontSize, rootFontSize: 16, viewport: vp, percentBase: vp.width });
+  values['object-fit'] = boxData.objectFit || 'fill';
+  values['object-position'] = boxData.objectPosition || '50% 50%';
+  if (boxData.fontStyle) values['font-style'] = boxData.fontStyle;
+  if (Array.isArray(boxData.fontVariantNumeric) && boxData.fontVariantNumeric.length > 0) {
+    values['font-variant-numeric'] = boxData.fontVariantNumeric.join(' ');
+  }
+  if (boxData.whiteSpace) values['white-space'] = boxData.whiteSpace;
+  if (boxData.wordBreak) values['word-break'] = boxData.wordBreak;
+  if (boxData.overflowWrap) values['overflow-wrap'] = boxData.overflowWrap;
+
+  // Outline: rev2 extras flags carry the outline style code and a
+  // positive-width marker; the exact outline width/color/offset are not in
+  // the v2 contract, so they follow the CSS initial/medium conventions.
+  const outlineCode = (extrasFlags >>> STYLE_V2_REV2_FLAG.OUTLINE_STYLE_SHIFT) & STYLE_V2_REV2_FLAG.OUTLINE_STYLE_MASK;
+  const outlineStyle = OUTLINE_STYLE_BY_CODE[outlineCode] || 'none';
+  const outlineNone = outlineStyle === 'none' || outlineStyle === 'hidden';
+  values['outline-style'] = outlineStyle;
+  values['outline-width'] = outlineNone ? '0px' : '3px';
+  values['outline-color'] = outlineNone ? 'rgb(0, 0, 0)' : fmtColor(color);
+  values['outline-offset'] = '0px';
+  values.outline = outlineNone ? '' : `${values['outline-width']} ${outlineStyle} ${values['outline-color']}`;
+
+  // Table side row.
+  const tableRow = sideRowFor(words, tables, 'tableStyles');
+  if (tableRow) {
+    const tableLayout = TABLE_LAYOUT_BY_CODE[tableRow.tableLayout >>> 0];
+    if (tableLayout !== undefined) values['table-layout'] = tableLayout;
+    const borderCollapse = BORDER_COLLAPSE_BY_CODE[tableRow.borderCollapse >>> 0];
+    if (borderCollapse !== undefined) values['border-collapse'] = borderCollapse;
+    const captionSide = CAPTION_SIDE_BY_CODE[tableRow.captionSide >>> 0];
+    if (captionSide !== undefined) values['caption-side'] = captionSide;
+    const emptyCells = EMPTY_CELLS_BY_CODE[tableRow.emptyCells >>> 0];
+    if (emptyCells !== undefined) values['empty-cells'] = emptyCells;
+    const spacingX = sideLengthCss(tableRow.borderSpacingX);
+    const spacingY = sideLengthCss(tableRow.borderSpacingY);
+    const count = tableRow.borderSpacingCount >>> 0;
+    if (spacingX !== null) {
+      values['border-spacing'] = count >= 2 && spacingY !== null ? `${spacingX} ${spacingY}` : spacingX;
+    }
+  }
+
+  // Grid side row.
+  const gridRow = sideRowFor(words, tables, 'gridTracks');
+  if (gridRow) {
+    const autoFlowBits = gridRow.autoFlow >>> 0;
+    if (autoFlowBits !== 0) {
+      const parts = [(autoFlowBits & SIDE_V2_GRID_AUTO_FLOW.column) !== 0 ? 'column' : 'row'];
+      if ((autoFlowBits & SIDE_V2_GRID_AUTO_FLOW.dense) !== 0) parts.push('dense');
+      values['grid-auto-flow'] = parts.join(' ');
+    }
+    const axis = gridRow.axis >>> 0;
+    const columns = axis === 2
+      ? []
+      : (axis === 3 ? (Array.isArray(gridRow.columnTracks) ? gridRow.columnTracks : []) : (Array.isArray(gridRow.tracks) ? gridRow.tracks : []));
+    const rows = axis === 1
+      ? []
+      : (axis === 3 ? (Array.isArray(gridRow.rowTracks) ? gridRow.rowTracks : []) : (Array.isArray(gridRow.tracks) ? gridRow.tracks : []));
+    if (columns.length > 0) values['grid-template-columns'] = trackListCss(columns);
+    if (rows.length > 0) values['grid-template-rows'] = trackListCss(rows);
+  }
+
+  for (const prop of COMPUTED_STYLE_PROPERTIES) {
+    if (values[prop] === undefined) {
+      values[prop] = INITIAL_VALUES[prop] !== undefined ? INITIAL_VALUES[prop] : '';
+    }
+  }
+  return values;
+}
+
+function contentCss(info, pseudoName) {
+  const empty = pseudoName ? 'none' : 'normal';
+  if (!info || typeof info !== 'object') return empty;
+  if (info.kind === 'string') {
+    if (typeof info.raw === 'string' && info.raw.trim() !== '') return info.raw.trim();
+    const text = typeof info.text === 'string' ? info.text : '';
+    return `"${text.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  }
+  if (info.kind === 'none') return 'none';
+  if (info.kind === 'normal') return 'normal';
+  if (typeof info.raw === 'string' && info.raw.trim() !== '') return info.raw.trim();
+  return empty;
+}
+
+// Properties that inherit in CSS (mirrors the resolver's inherited set):
+// used to synthesize an unmatched pseudo-element's snapshot from the
+// originating element's v2 row.
+const INHERITED_PROPERTIES = Object.freeze([
+  'color',
+  'font-size',
+  'font-weight',
+  'font-family',
+  'font-style',
+  'line-height',
+  'letter-spacing',
+  'text-align',
+  'white-space',
+  'text-transform',
+  'visibility',
+  'pointer-events',
+  'text-shadow',
+  'font-variant-numeric',
+  'text-stroke-width',
+  'text-stroke-color',
+  'word-break',
+  'overflow-wrap',
+  'border-collapse',
+  'border-spacing',
+]);
+
+function applyInheritedFromOrigin(values, originValues) {
+  for (const prop of INHERITED_PROPERTIES) {
+    if (originValues[prop] !== undefined) values[prop] = originValues[prop];
+  }
+  return values;
 }
 
 // Module-level camel -> kebab lookup for the known property list, built once
@@ -1479,1537 +2492,6 @@ class ComputedStyleSnapshot {
 
 export { ComputedStyleSnapshot };
 
-// ---------------------------------------------------------------------------
-// StyleRecord v2 (128-word) support.
-//
-// Under the default kernel style mode the resolver view's `resolveNode` /
-// `resolvePseudo` return 128-word StyleRecord v2 rows (layout words 0..85,
-// paint/font words 86..107, side-table refs 108..119). The snapshot builder
-// below reads the legacy 80-word layout, so a v2 row is projected once per
-// query into an equivalent v1 record, while the v2-native side channels
-// (computed box, shadows, animation, grid/table, text extras) feed the entry
-// fields the JS resolver used to supply. The JS resolver's effective-map
-// path stays authoritative whenever it is present (explicit 'js' mode).
-// ---------------------------------------------------------------------------
-
-const V2_F32_SCRATCH = new Float32Array(1);
-const V2_U32_SCRATCH = new Uint32Array(V2_F32_SCRATCH.buffer);
-
-function isStyleRecordV2Row(record) {
-  return record instanceof Uint32Array && record.length >= STYLE_RECORD_V2_STRIDE_WORDS;
-}
-
-function readV2F32Word(words, index) {
-  V2_U32_SCRATCH[0] = words[index] >>> 0;
-  const value = V2_F32_SCRATCH[0];
-  return Number.isFinite(value) ? (value === 0 ? 0 : value) : 0;
-}
-
-function reverseV2KeywordTable(table) {
-  const out = {};
-  for (const key of Object.keys(table)) out[table[key]] = key;
-  return out;
-}
-
-function legacyKeywordCodeTable(namesByCode) {
-  const out = {};
-  for (const key of Object.keys(namesByCode)) out[namesByCode[key]] = Number(key);
-  return out;
-}
-
-const V2_DISPLAY_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.display);
-const V2_POSITION_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.position);
-const V2_BOX_SIZING_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.boxSizing);
-const V2_OVERFLOW_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.overflow);
-const V2_FLEX_DIRECTION_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.flexDirection);
-const V2_FLEX_WRAP_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.flexWrap);
-const V2_ALIGNMENT_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.alignment);
-const V2_TEXT_ALIGN_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.textAlign);
-const V2_WHITE_SPACE_KEYWORD = reverseV2KeywordTable(STYLE_V2_ENUM.whiteSpace);
-const V2_DISPLAY_OVERRIDE_KEYWORD = reverseV2KeywordTable(STYLE_V2_REV1_DISPLAY_OVERRIDE);
-
-const LEGACY_DISPLAY_CODE = legacyKeywordCodeTable(DISPLAY_NAMES);
-const LEGACY_POSITION_CODE = legacyKeywordCodeTable(POSITION_NAMES);
-const LEGACY_BOX_SIZING_CODE = legacyKeywordCodeTable(BOX_SIZING_NAMES);
-const LEGACY_OVERFLOW_CODE = legacyKeywordCodeTable(OVERFLOW_NAMES);
-const LEGACY_FLEX_DIRECTION_CODE = legacyKeywordCodeTable(FLEX_DIRECTION_NAMES);
-const LEGACY_FLEX_WRAP_CODE = legacyKeywordCodeTable(FLEX_WRAP_NAMES);
-const LEGACY_ALIGN_CODE = legacyKeywordCodeTable(ALIGN_NAMES);
-const LEGACY_JUSTIFY_CODE = legacyKeywordCodeTable(JUSTIFY_NAMES);
-const LEGACY_TEXT_ALIGN_CODE = legacyKeywordCodeTable(TEXT_ALIGN_NAMES);
-const LEGACY_WHITE_SPACE_CODE = legacyKeywordCodeTable(WHITE_SPACE_NAMES);
-
-const V2_UNIT_TO_V1_UNIT = Object.freeze({
-  [STYLE_V2_UNIT.px]: UNIT.PX,
-  [STYLE_V2_UNIT.percent]: UNIT.PCT,
-  [STYLE_V2_UNIT.em]: UNIT.EM,
-  [STYLE_V2_UNIT.rem]: UNIT.REM,
-  [STYLE_V2_UNIT.vw]: UNIT.VW,
-  [STYLE_V2_UNIT.vh]: UNIT.VH,
-  [STYLE_V2_UNIT.autoKeyword]: UNIT.AUTO,
-});
-
-const V2_UNIT_SLOT_SPECS = Object.freeze([
-  Object.freeze({ unitWord: STYLE_V2_WORD.LEFT_UNIT, valueWord: STYLE_V2_WORD.LEFT_VALUE, v1Slot: STYLE_U32.LEFT_U, noneDefault: false }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.TOP_UNIT, valueWord: STYLE_V2_WORD.TOP_VALUE, v1Slot: STYLE_U32.TOP_U, noneDefault: false }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.RIGHT_UNIT, valueWord: STYLE_V2_WORD.RIGHT_VALUE, v1Slot: STYLE_U32.RIGHT_U, noneDefault: false }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.BOTTOM_UNIT, valueWord: STYLE_V2_WORD.BOTTOM_VALUE, v1Slot: STYLE_U32.BOTTOM_U, noneDefault: false }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.WIDTH_UNIT, valueWord: STYLE_V2_WORD.WIDTH_VALUE, v1Slot: STYLE_U32.WIDTH_U, noneDefault: false }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.HEIGHT_UNIT, valueWord: STYLE_V2_WORD.HEIGHT_VALUE, v1Slot: STYLE_U32.HEIGHT_U, noneDefault: false }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.MIN_WIDTH_UNIT, valueWord: STYLE_V2_WORD.MIN_WIDTH_VALUE, v1Slot: STYLE_U32.MIN_W_U, noneDefault: false }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.MAX_WIDTH_UNIT, valueWord: STYLE_V2_WORD.MAX_WIDTH_VALUE, v1Slot: STYLE_U32.MAX_W_U, noneDefault: true }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.MIN_HEIGHT_UNIT, valueWord: STYLE_V2_WORD.MIN_HEIGHT_VALUE, v1Slot: STYLE_U32.MIN_H_U, noneDefault: false }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.MAX_HEIGHT_UNIT, valueWord: STYLE_V2_WORD.MAX_HEIGHT_VALUE, v1Slot: STYLE_U32.MAX_H_U, noneDefault: true }),
-]);
-
-const V2_PX_SLOT_SPECS = Object.freeze([
-  Object.freeze({ unitWord: STYLE_V2_WORD.MARGIN_TOP_UNIT, valueWord: STYLE_V2_WORD.MARGIN_TOP_VALUE, v1Slot: STYLE_U32.MT, percentBase: 'width' }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.MARGIN_LEFT_UNIT, valueWord: STYLE_V2_WORD.MARGIN_LEFT_VALUE, v1Slot: STYLE_U32.ML, percentBase: 'width' }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.MARGIN_RIGHT_UNIT, valueWord: STYLE_V2_WORD.MARGIN_RIGHT_VALUE, v1Slot: STYLE_U32.MR, percentBase: 'width' }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.MARGIN_BOTTOM_UNIT, valueWord: STYLE_V2_WORD.MARGIN_BOTTOM_VALUE, v1Slot: STYLE_U32.MB, percentBase: 'width' }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.PADDING_TOP_UNIT, valueWord: STYLE_V2_WORD.PADDING_TOP_VALUE, v1Slot: STYLE_U32.PT, percentBase: 'width' }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.PADDING_LEFT_UNIT, valueWord: STYLE_V2_WORD.PADDING_LEFT_VALUE, v1Slot: STYLE_U32.PL, percentBase: 'width' }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.PADDING_RIGHT_UNIT, valueWord: STYLE_V2_WORD.PADDING_RIGHT_VALUE, v1Slot: STYLE_U32.PR, percentBase: 'width' }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.PADDING_BOTTOM_UNIT, valueWord: STYLE_V2_WORD.PADDING_BOTTOM_VALUE, v1Slot: STYLE_U32.PB, percentBase: 'width' }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.BORDER_TOP_WIDTH_UNIT, valueWord: STYLE_V2_WORD.BORDER_TOP_WIDTH_VALUE, v1Slot: STYLE_U32.BT, percentBase: 'width' }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.BORDER_LEFT_WIDTH_UNIT, valueWord: STYLE_V2_WORD.BORDER_LEFT_WIDTH_VALUE, v1Slot: STYLE_U32.BL, percentBase: 'width' }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.BORDER_RIGHT_WIDTH_UNIT, valueWord: STYLE_V2_WORD.BORDER_RIGHT_WIDTH_VALUE, v1Slot: STYLE_U32.BR, percentBase: 'width' }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_UNIT, valueWord: STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_VALUE, v1Slot: STYLE_U32.BB, percentBase: 'width' }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.COLUMN_GAP_UNIT, valueWord: STYLE_V2_WORD.COLUMN_GAP_VALUE, v1Slot: STYLE_U32.GAP_X, percentBase: 'width' }),
-  Object.freeze({ unitWord: STYLE_V2_WORD.ROW_GAP_UNIT, valueWord: STYLE_V2_WORD.ROW_GAP_VALUE, v1Slot: STYLE_U32.GAP_Y, percentBase: 'height' }),
-]);
-
-function v2LengthToPx(words, spec, fontSize, viewport) {
-  const unit = words[spec.unitWord] >>> 0;
-  if (unit === STYLE_V2_UNIT.autoNone || unit === STYLE_V2_UNIT.autoKeyword) return 0;
-  const value = readV2F32Word(words, spec.valueWord);
-  switch (unit) {
-    case STYLE_V2_UNIT.px: return value;
-    case STYLE_V2_UNIT.percent: {
-      const base = spec.percentBase === 'height' ? viewport.height : viewport.width;
-      return (value / 100) * (Number.isFinite(base) ? base : 0);
-    }
-    case STYLE_V2_UNIT.em: return value * fontSize;
-    case STYLE_V2_UNIT.rem: return value * 16;
-    case STYLE_V2_UNIT.vw: return (value / 100) * (Number.isFinite(viewport.width) ? viewport.width : 0);
-    case STYLE_V2_UNIT.vh: return (value / 100) * (Number.isFinite(viewport.height) ? viewport.height : 0);
-    default: return 0;
-  }
-}
-
-function v2LengthCssText(words, unitWord, valueWord, fontSize, viewport) {
-  const unit = words[unitWord] >>> 0;
-  if (unit === STYLE_V2_UNIT.autoNone || unit === STYLE_V2_UNIT.autoKeyword) return undefined;
-  const value = readV2F32Word(words, valueWord);
-  const vpWidth = Number.isFinite(viewport.width) ? viewport.width : 0;
-  const vpHeight = Number.isFinite(viewport.height) ? viewport.height : 0;
-  switch (unit) {
-    case STYLE_V2_UNIT.px: return fmtPx(value);
-    case STYLE_V2_UNIT.percent: return `${fmtNum(value)}%`;
-    case STYLE_V2_UNIT.em: return fmtPx(value * fontSize);
-    case STYLE_V2_UNIT.rem: return fmtPx(value * 16);
-    case STYLE_V2_UNIT.vw: return fmtPx((value / 100) * vpWidth);
-    case STYLE_V2_UNIT.vh: return fmtPx((value / 100) * vpHeight);
-    default: return undefined;
-  }
-}
-
-function v2LengthTextMap(words, fontSize, viewport) {
-  const out = {};
-  const add = (prop, unitWord, valueWord) => {
-    const text = v2LengthCssText(words, unitWord, valueWord, fontSize, viewport);
-    if (text !== undefined) out[prop] = text;
-  };
-  add('margin-top', STYLE_V2_WORD.MARGIN_TOP_UNIT, STYLE_V2_WORD.MARGIN_TOP_VALUE);
-  add('margin-right', STYLE_V2_WORD.MARGIN_RIGHT_UNIT, STYLE_V2_WORD.MARGIN_RIGHT_VALUE);
-  add('margin-bottom', STYLE_V2_WORD.MARGIN_BOTTOM_UNIT, STYLE_V2_WORD.MARGIN_BOTTOM_VALUE);
-  add('margin-left', STYLE_V2_WORD.MARGIN_LEFT_UNIT, STYLE_V2_WORD.MARGIN_LEFT_VALUE);
-  add('padding-top', STYLE_V2_WORD.PADDING_TOP_UNIT, STYLE_V2_WORD.PADDING_TOP_VALUE);
-  add('padding-right', STYLE_V2_WORD.PADDING_RIGHT_UNIT, STYLE_V2_WORD.PADDING_RIGHT_VALUE);
-  add('padding-bottom', STYLE_V2_WORD.PADDING_BOTTOM_UNIT, STYLE_V2_WORD.PADDING_BOTTOM_VALUE);
-  add('padding-left', STYLE_V2_WORD.PADDING_LEFT_UNIT, STYLE_V2_WORD.PADDING_LEFT_VALUE);
-  add('border-top-width', STYLE_V2_WORD.BORDER_TOP_WIDTH_UNIT, STYLE_V2_WORD.BORDER_TOP_WIDTH_VALUE);
-  add('border-right-width', STYLE_V2_WORD.BORDER_RIGHT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_RIGHT_WIDTH_VALUE);
-  add('border-bottom-width', STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_UNIT, STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_VALUE);
-  add('border-left-width', STYLE_V2_WORD.BORDER_LEFT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_LEFT_WIDTH_VALUE);
-  // Gaps: the kernel emits px 0 for both unset and explicit 0, and the
-  // snapshot's `normal` fallback handles the unset case; only non-px units
-  // (percent/em/rem/vw/vh) are lifted here.
-  const addNonPx = (prop, unitWord, valueWord) => {
-    if ((words[unitWord] >>> 0) === STYLE_V2_UNIT.px) return;
-    add(prop, unitWord, valueWord);
-  };
-  addNonPx('column-gap', STYLE_V2_WORD.COLUMN_GAP_UNIT, STYLE_V2_WORD.COLUMN_GAP_VALUE);
-  addNonPx('row-gap', STYLE_V2_WORD.ROW_GAP_UNIT, STYLE_V2_WORD.ROW_GAP_VALUE);
-  return out;
-}
-
-function projectV2StyleRowToV1(words, viewport) {
-  const rec = createStyleRecord();
-  const u32 = rec.u32;
-  const f32 = rec.f32;
-  const vp = viewport && typeof viewport === 'object'
-    ? {
-      width: Number.isFinite(viewport.width) ? viewport.width : 0,
-      height: Number.isFinite(viewport.height) ? viewport.height : 0,
-    }
-    : { width: 0, height: 0 };
-
-  const fontSizeKind = words[STYLE_V2_WORD.FONT_SIZE_KIND] >>> 0;
-  const fontSize = fontSizeKind === STYLE_V2_KIND.scalar.value
-    ? readV2F32Word(words, STYLE_V2_WORD.FONT_SIZE_VALUE)
-    : 16;
-  f32[STYLE_U32.FONT_SIZE] = fontSize;
-
-  let displayCode = null;
-  const overrideCode = words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0;
-  if (overrideCode !== 0) {
-    const keyword = V2_DISPLAY_OVERRIDE_KEYWORD[overrideCode];
-    if (keyword !== undefined && LEGACY_DISPLAY_CODE[keyword] !== undefined) {
-      displayCode = LEGACY_DISPLAY_CODE[keyword];
-    }
-  }
-  if (displayCode === null) {
-    const keyword = V2_DISPLAY_KEYWORD[words[STYLE_V2_WORD.DISPLAY] >>> 0];
-    if (keyword !== undefined && LEGACY_DISPLAY_CODE[keyword] !== undefined) {
-      displayCode = LEGACY_DISPLAY_CODE[keyword];
-    }
-  }
-  u32[STYLE_U32.DISPLAY] = (displayCode === null ? DISPLAY.BLOCK : displayCode) >>> 0;
-
-  const setEnumSlot = (v2Word, keywordTable, legacyCodes, v1Slot, fallback) => {
-    const keyword = keywordTable[words[v2Word] >>> 0];
-    const code = keyword !== undefined ? legacyCodes[keyword] : undefined;
-    u32[v1Slot] = (code === undefined ? fallback : code) >>> 0;
-  };
-  setEnumSlot(STYLE_V2_WORD.POSITION, V2_POSITION_KEYWORD, LEGACY_POSITION_CODE, STYLE_U32.POSITION, POSITION.STATIC);
-  setEnumSlot(STYLE_V2_WORD.BOX_SIZING, V2_BOX_SIZING_KEYWORD, LEGACY_BOX_SIZING_CODE, STYLE_U32.BOX_SIZING, BOX_SIZING.CONTENT_BOX);
-  setEnumSlot(STYLE_V2_WORD.OVERFLOW_X, V2_OVERFLOW_KEYWORD, LEGACY_OVERFLOW_CODE, STYLE_U32.OVERFLOW_X, OVERFLOW.VISIBLE);
-  setEnumSlot(STYLE_V2_WORD.OVERFLOW_Y, V2_OVERFLOW_KEYWORD, LEGACY_OVERFLOW_CODE, STYLE_U32.OVERFLOW_Y, OVERFLOW.VISIBLE);
-  setEnumSlot(STYLE_V2_WORD.FLEX_DIRECTION, V2_FLEX_DIRECTION_KEYWORD, LEGACY_FLEX_DIRECTION_CODE, STYLE_U32.FLEX_DIR, FLEX_DIRECTION.ROW);
-  setEnumSlot(STYLE_V2_WORD.FLEX_WRAP, V2_FLEX_WRAP_KEYWORD, LEGACY_FLEX_WRAP_CODE, STYLE_U32.FLEX_WRAP, FLEX_WRAP.NOWRAP);
-  setEnumSlot(STYLE_V2_WORD.ALIGN_ITEMS, V2_ALIGNMENT_KEYWORD, LEGACY_ALIGN_CODE, STYLE_U32.ALIGN_ITEMS, ALIGN.STRETCH);
-  setEnumSlot(STYLE_V2_WORD.JUSTIFY_CONTENT, V2_ALIGNMENT_KEYWORD, LEGACY_JUSTIFY_CODE, STYLE_U32.JUSTIFY, JUSTIFY.FLEX_START);
-  setEnumSlot(STYLE_V2_WORD.TEXT_ALIGN, V2_TEXT_ALIGN_KEYWORD, LEGACY_TEXT_ALIGN_CODE, STYLE_U32.TEXT_ALIGN, TEXT_ALIGN.LEFT);
-  setEnumSlot(STYLE_V2_WORD.WHITE_SPACE, V2_WHITE_SPACE_KEYWORD, LEGACY_WHITE_SPACE_CODE, STYLE_U32.WHITE_SPACE, WHITE_SPACE.NORMAL);
-
-  for (const spec of V2_UNIT_SLOT_SPECS) {
-    const unitCode = words[spec.unitWord] >>> 0;
-    if (unitCode === STYLE_V2_UNIT.autoNone) {
-      u32[spec.v1Slot] = (spec.noneDefault ? UNIT.NONE : UNIT.AUTO) >>> 0;
-      f32[spec.v1Slot + 1] = 0;
-      continue;
-    }
-    const legacyUnit = V2_UNIT_TO_V1_UNIT[unitCode];
-    if (legacyUnit === undefined) continue;
-    u32[spec.v1Slot] = legacyUnit >>> 0;
-    f32[spec.v1Slot + 1] = readV2F32Word(words, spec.valueWord);
-  }
-
-  for (const spec of V2_PX_SLOT_SPECS) {
-    f32[spec.v1Slot] = v2LengthToPx(words, spec, fontSize, vp);
-  }
-
-  const flexGrowKind = words[STYLE_V2_WORD.FLEX_GROW_KIND] >>> 0;
-  f32[STYLE_U32.FLEX_GROW] = flexGrowKind === STYLE_V2_KIND.scalar.value
-    ? readV2F32Word(words, STYLE_V2_WORD.FLEX_GROW_VALUE)
-    : 0;
-  const flexShrinkKind = words[STYLE_V2_WORD.FLEX_SHRINK_KIND] >>> 0;
-  f32[STYLE_U32.FLEX_SHRINK] = flexShrinkKind === STYLE_V2_KIND.scalar.value
-    ? readV2F32Word(words, STYLE_V2_WORD.FLEX_SHRINK_VALUE)
-    : 1;
-  const opacityKind = words[STYLE_V2_WORD.OPACITY_KIND] >>> 0;
-  f32[STYLE_U32.OPACITY] = opacityKind === STYLE_V2_KIND.scalar.value
-    ? readV2F32Word(words, STYLE_V2_WORD.OPACITY_VALUE)
-    : 1;
-  const zIndexKind = words[STYLE_V2_WORD.Z_INDEX_KIND] >>> 0;
-  rec.i32[STYLE_U32.Z_INDEX] = zIndexKind === STYLE_V2_KIND.zIndex.integer
-    ? (words[STYLE_V2_WORD.Z_INDEX_VALUE] | 0)
-    : 0;
-
-  const lineHeightKind = words[STYLE_V2_WORD.LINE_HEIGHT_KIND] >>> 0;
-  if (lineHeightKind === STYLE_V2_KIND.lineHeight.unitless) {
-    f32[STYLE_U32.LINE_HEIGHT] = readV2F32Word(words, STYLE_V2_WORD.LINE_HEIGHT_VALUE) * fontSize;
-  } else if (lineHeightKind === STYLE_V2_KIND.lineHeight.px) {
-    f32[STYLE_U32.LINE_HEIGHT] = readV2F32Word(words, STYLE_V2_WORD.LINE_HEIGHT_VALUE);
-  } else {
-    f32[STYLE_U32.LINE_HEIGHT] = fontSize * 1.2;
-  }
-
-  f32[STYLE_U32.BG_COLOR_R] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R);
-  f32[STYLE_U32.BG_COLOR_G] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_G);
-  f32[STYLE_U32.BG_COLOR_B] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_B);
-  f32[STYLE_U32.BG_COLOR_A] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_A);
-  f32[STYLE_U32.COLOR_R] = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_R);
-  f32[STYLE_U32.COLOR_G] = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_G);
-  f32[STYLE_U32.COLOR_B] = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_B);
-  f32[STYLE_U32.COLOR_A] = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_A);
-  f32[STYLE_U32.BORDER_COLOR_R] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BORDER_COLOR_R);
-  f32[STYLE_U32.BORDER_COLOR_G] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BORDER_COLOR_G);
-  f32[STYLE_U32.BORDER_COLOR_B] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BORDER_COLOR_B);
-  f32[STYLE_U32.BORDER_COLOR_A] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BORDER_COLOR_A);
-  f32[STYLE_U32.RADIUS_TL] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_LEFT);
-  f32[STYLE_U32.RADIUS_TR] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_RIGHT);
-  f32[STYLE_U32.RADIUS_BR] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_RIGHT);
-  f32[STYLE_U32.RADIUS_BL] = readV2F32Word(words, STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_LEFT);
-  f32[STYLE_U32.LETTER_SPACING] = readV2F32Word(words, STYLE_V2_PAINT_WORD.LETTER_SPACING);
-  f32[STYLE_U32.FONT_WEIGHT] = readV2F32Word(words, STYLE_V2_PAINT_WORD.FONT_WEIGHT);
-  u32[STYLE_U32.BORDER_STYLE] = words[STYLE_V2_PAINT_WORD.BORDER_STYLE] >>> 0;
-  u32[STYLE_U32.VISIBILITY] = words[STYLE_V2_PAINT_WORD.VISIBILITY] >>> 0;
-  u32[STYLE_U32.POINTER_EVENTS] = words[STYLE_V2_PAINT_WORD.POINTER_EVENTS] >>> 0;
-  u32[STYLE_U32.TEXT_TRANSFORM] = words[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM] >>> 0;
-
-  const sideRef = (kind, v1Slot) => {
-    const id = words[SIDE_TABLE_REF_WORD[kind]] >>> 0;
-    u32[v1Slot] = id === 0 ? AUX_NONE : (id - 1) >>> 0;
-  };
-  sideRef('gradients', STYLE_U32.GRAD_REF);
-  sideRef('shadows', STYLE_U32.AUX_SHADOW_REF);
-  sideRef('transforms', STYLE_U32.TRANSFORM_REF);
-  sideRef('images', STYLE_U32.BG_IMAGE_RES_ID);
-
-  return rec;
-}
-
-function inheritedPseudoBoxExtras(boxExtras) {
-  if (!boxExtras || typeof boxExtras !== 'object') return null;
-  const inherited = {
-    fontStyle: boxExtras.fontStyle,
-    fontVariantNumeric: boxExtras.fontVariantNumeric,
-    whiteSpace: boxExtras.whiteSpace,
-    wordBreak: boxExtras.wordBreak,
-    overflowWrap: boxExtras.overflowWrap,
-  };
-  if (Array.isArray(boxExtras.textShadow) && boxExtras.textShadow.length > 0) {
-    inherited.textShadow = boxExtras.textShadow;
-  }
-  return inherited;
-}
-
-function inheritedPseudoRecordFrom(originEntry) {
-  const rec = createStyleRecord();
-  const src = originEntry && originEntry.record;
-  if (!src || !src.f32 || !src.u32) return rec;
-  const copyF32 = (slot) => {
-    const value = src.f32[slot];
-    if (Number.isFinite(value)) rec.f32[slot] = value;
-  };
-  const copyU32 = (slot) => {
-    rec.u32[slot] = src.u32[slot] >>> 0;
-  };
-  copyF32(STYLE_U32.COLOR_R);
-  copyF32(STYLE_U32.COLOR_G);
-  copyF32(STYLE_U32.COLOR_B);
-  copyF32(STYLE_U32.COLOR_A);
-  copyF32(STYLE_U32.FONT_SIZE);
-  copyF32(STYLE_U32.FONT_WEIGHT);
-  copyF32(STYLE_U32.LINE_HEIGHT);
-  copyF32(STYLE_U32.LETTER_SPACING);
-  copyU32(STYLE_U32.TEXT_ALIGN);
-  copyU32(STYLE_U32.TEXT_TRANSFORM);
-  copyU32(STYLE_U32.WHITE_SPACE);
-  copyU32(STYLE_U32.VISIBILITY);
-  copyU32(STYLE_U32.POINTER_EVENTS);
-  return rec;
-}
-
-function mapV2SideTablesForSnapshot(sideTables) {
-  if (!sideTables || typeof sideTables !== 'object') return null;
-  if (!Array.isArray(sideTables.transforms)) return sideTables;
-  const transforms = sideTables.transforms.map((row) => {
-    if (!row || typeof row !== 'object' || !Array.isArray(row.matrix) || row.matrix.length !== 6) return row;
-    const tx = Number(row.translatePercentX) || 0;
-    const ty = Number(row.translatePercentY) || 0;
-    const cx = Number(row.translatePercentCrossX) || 0;
-    const cy = Number(row.translatePercentCrossY) || 0;
-    if (tx === 0 && ty === 0 && cx === 0 && cy === 0) return row.matrix;
-    return { matrix: row.matrix, pctW: [tx, cy], pctH: [cx, ty] };
-  });
-  return { ...sideTables, transforms };
-}
-
-function adaptV2ResolverEntry(entry, resolver, node, pseudoName, resolveOptions, viewport) {
-  if (!entry || !isStyleRecordV2Row(entry.record)) return entry;
-  const words = entry.record;
-  // Strict v2 validation (schema rev 0..3, reserved words, enum/unit ranges)
-  // before projecting: the kernel row must satisfy the same contract the
-  // decode path enforces.
-  let v2DecodeError = null;
-  try {
-    const row = words.length === STYLE_RECORD_V2_STRIDE_WORDS
-      ? words
-      : words.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS);
-    decodeStyleRecordV2Strict(row);
-  } catch (err) {
-    v2DecodeError = err;
-  }
-  if (v2DecodeError !== null) {
-    // A row rejected by the strict v2 contract fails closed: drop the record
-    // and every word-derived lift so the snapshot reports initial values.
-    return { ...entry, record: null, v2DecodeError };
-  }
-  let rawSideTables = null;
-  try {
-    if (resolver && typeof resolver.getStyleRecordV2SideTables === 'function') {
-      rawSideTables = resolver.getStyleRecordV2SideTables();
-    }
-  } catch {
-    rawSideTables = null;
-  }
-  const sideTables = mapV2SideTablesForSnapshot(rawSideTables);
-  const next = {
-    ...entry,
-    record: projectV2StyleRowToV1(words, viewport),
-    sideTables,
-    tables: sideTables,
-    v2DecodeError,
-  };
-  const call = (name, ...args) => {
-    if (!resolver || typeof resolver[name] !== 'function') return undefined;
-    try {
-      return resolver[name](...args);
-    } catch {
-      return undefined;
-    }
-  };
-  const pseudoArg = pseudoName ? pseudoName : resolveOptions;
-
-  next.color = {
-    r: readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_R),
-    g: readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_G),
-    b: readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_B),
-    a: readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_A),
-  };
-  const fontSizeKind = words[STYLE_V2_WORD.FONT_SIZE_KIND] >>> 0;
-  if (fontSizeKind === STYLE_V2_KIND.scalar.value) {
-    next.fontSize = readV2F32Word(words, STYLE_V2_WORD.FONT_SIZE_VALUE);
-  }
-  const rootFontSize = call('getRootFontSize', node, resolveOptions);
-  if (Number.isFinite(rootFontSize)) next.rootFontSizeForChildren = rootFontSize;
-
-  const textStyle = call('getTextStyle', node, pseudoArg);
-  if (textStyle && typeof textStyle === 'object') {
-    if (typeof textStyle.whiteSpace === 'string') next.whiteSpace = textStyle.whiteSpace;
-    if (typeof textStyle.wordBreak === 'string') next.wordBreak = textStyle.wordBreak;
-    if (typeof textStyle.overflowWrap === 'string') next.overflowWrap = textStyle.overflowWrap;
-  }
-
-  const shadows = call('getStyleShadows', node, pseudoArg);
-  if (shadows && typeof shadows === 'object') {
-    if (Array.isArray(shadows.boxShadow)) next.boxShadow = shadows.boxShadow;
-    if (Array.isArray(shadows.textShadow)) next.textShadow = shadows.textShadow;
-  }
-
-  const marginAuto = call('getMarginAuto', node, pseudoArg);
-  if (marginAuto && typeof marginAuto === 'object') next.marginAuto = marginAuto;
-
-  const vp = viewport && typeof viewport === 'object'
-    ? {
-      width: Number.isFinite(viewport.width) ? viewport.width : 0,
-      height: Number.isFinite(viewport.height) ? viewport.height : 0,
-    }
-    : { width: 0, height: 0 };
-  const v2FontSize = fontSizeKind === STYLE_V2_KIND.scalar.value
-    ? readV2F32Word(words, STYLE_V2_WORD.FONT_SIZE_VALUE)
-    : 16;
-  next.v2LengthText = v2LengthTextMap(words, v2FontSize, vp);
-
-  const verticalAlign = call('getVerticalAlign', node, pseudoArg);
-  if (typeof verticalAlign === 'string') next.verticalAlign = verticalAlign;
-  try {
-    const textExtrasId = words[SIDE_TABLE_REF_WORD.textExtras] >>> 0;
-    if (textExtrasId !== 0 && sideTables
-      && Array.isArray(sideTables.textExtras) && Array.isArray(sideTables.fontFamilies)) {
-      const row = sideTables.textExtras[textExtrasId - 1];
-      const familyId = row && row.fontFamilyId !== undefined ? row.fontFamilyId >>> 0 : 0;
-      if (familyId !== 0 && typeof sideTables.fontFamilies[familyId - 1] === 'string') {
-        next.fontFamily = sideTables.fontFamilies[familyId - 1];
-      }
-    }
-  } catch {
-    // font-family is best effort (side-table interner shape may vary)
-  }
-
-  const zIndexKind = words[STYLE_V2_WORD.Z_INDEX_KIND] >>> 0;
-  const zIndexValue = words[STYLE_V2_WORD.Z_INDEX_VALUE] | 0;
-  // The style kernel emits integer kind with value 0 for unset/auto, so a
-  // zero value is indistinguishable from the CSS initial `auto`; report
-  // `auto` there and only trust provably non-zero integers (explicit integer
-  // declarations are preserved by the inline effective map path above).
-  if (zIndexKind === STYLE_V2_KIND.zIndex.integer && zIndexValue !== 0) {
-    next.v2ZIndex = String(zIndexValue);
-  } else {
-    next.v2ZIndex = 'auto';
-  }
-
-  const computedBox = call('getComputedBox', node, pseudoName || undefined);
-  const animationStyle = call('getAnimationStyle', node, pseudoName || undefined);
-  if (animationStyle && typeof animationStyle === 'object') next.animationStyle = animationStyle;
-
-  if (computedBox && typeof computedBox === 'object') {
-    const boxExtras = {
-      objectFit: computedBox.objectFit,
-      objectPosition: computedBox.objectPosition,
-      clipPath: computedBox.clipPath === undefined ? null : computedBox.clipPath,
-      filter: Array.isArray(computedBox.filter) ? computedBox.filter : [],
-      backdropFilter: Array.isArray(computedBox.backdropFilter) ? computedBox.backdropFilter : [],
-      fontVariantNumeric: computedBox.fontVariantNumeric,
-      fontStyle: computedBox.fontStyle,
-      whiteSpace: computedBox.whiteSpace,
-      wordBreak: computedBox.wordBreak,
-      overflowWrap: computedBox.overflowWrap,
-      animation: animationStyle && animationStyle.animationText !== undefined ? animationStyle.animationText : null,
-      transition: animationStyle && animationStyle.transitionText !== undefined ? animationStyle.transitionText : null,
-      backgroundClip: computedBox.backgroundClip || null,
-      textFillColor: computedBox.textFillColor === undefined ? null : computedBox.textFillColor,
-      transformOrigin: computedBox.transformOrigin || null,
-      textStroke: computedBox.textStroke || null,
-    };
-    if (Array.isArray(computedBox.boxShadow) && computedBox.boxShadow.length > 0) boxExtras.boxShadow = computedBox.boxShadow;
-    if (Array.isArray(computedBox.textShadow) && computedBox.textShadow.length > 0) boxExtras.textShadow = computedBox.textShadow;
-    if (computedBox.textStroke) next.textStroke = computedBox.textStroke;
-    const relevant = computedBox.relevant === true
-      || boxExtras.clipPath !== null
-      || boxExtras.filter.length > 0
-      || boxExtras.backdropFilter.length > 0
-      || boxExtras.transformOrigin !== null
-      || boxExtras.textStroke !== null
-      || (Array.isArray(boxExtras.boxShadow) && boxExtras.boxShadow.length > 0)
-      || (Array.isArray(boxExtras.textShadow) && boxExtras.textShadow.length > 0)
-      || boxExtras.backgroundClip !== null
-      || (typeof boxExtras.fontStyle === 'string' && boxExtras.fontStyle !== 'normal');
-    next.boxExtras = relevant ? boxExtras : null;
-  }
-
-  const tableStyle = call('getTableStyle', node, pseudoArg);
-  if (tableStyle && typeof tableStyle === 'object') next.tableStyle = tableStyle;
-  const gridStyle = call('getGridStyle', node, pseudoName || undefined);
-  if (gridStyle && typeof gridStyle === 'object') next.gridStyle = gridStyle;
-  const flexBasis = call('getFlexBasis', node, pseudoArg);
-  if (flexBasis !== undefined && flexBasis !== null) next.flexBasis = flexBasis;
-
-  return next;
-}
-
-function buildSnapshotValues(input) {
-  const {
-    entry,
-    originEntry,
-    parentEntry,
-    pseudoName,
-    viewport,
-    targetElement,
-    layoutOfFn,
-  } = input;
-  const values = {};
-  for (const [key, value] of Object.entries(INITIAL_VALUES)) values[key] = value;
-  values.display = 'block';
-
-  const record = entry && entry.record ? entry.record : null;
-  const effective = readEffective(entry);
-  const eff = (prop) => (effective && effective.has(prop) ? String(effective.get(prop)) : undefined);
-  const effTrim = (prop) => {
-    const v = eff(prop);
-    return v === undefined ? undefined : v.trim();
-  };
-
-  const fontSize = record ? readStyleF32(record, STYLE_U32.FONT_SIZE) : fontSizeOf(entry, 16);
-  const rootFontSize = rootFontSizeOf(entry, fontSize);
-  const parentFontSize = entry && entry.node && entry.node.parentNode && entry.node.parentNode
-    ? fontSizeOf(originEntry, 16)
-    : fontSize;
-  const color = entry && entry.color && typeof entry.color === 'object'
-    ? entry.color
-    : (record
-      ? {
-        r: readStyleF32(record, STYLE_U32.COLOR_R),
-        g: readStyleF32(record, STYLE_U32.COLOR_G),
-        b: readStyleF32(record, STYLE_U32.COLOR_B),
-        a: readStyleF32(record, STYLE_U32.COLOR_A),
-      }
-      : { r: 0, g: 0, b: 0, a: 1 });
-
-  function declared(prop) {
-    const raw = effTrim(prop);
-    if (raw === undefined) return undefined;
-    const low = raw.toLowerCase();
-    if (low === 'initial' || low === 'unset' || low === 'revert' || low === 'revert-layer') {
-      return INITIAL_VALUES[prop] !== undefined ? INITIAL_VALUES[prop] : raw;
-    }
-    if (low === 'inherit') {
-      return raw;
-    }
-    return raw;
-  }
-
-  function resolveDeclaredLengthPx(prop) {
-    const raw = declared(prop);
-    if (raw === undefined) return undefined;
-    const low = raw.toLowerCase();
-    if (low === 'auto' || low === 'none' || low === 'normal') return raw;
-    const len = parseLength(raw);
-    if (!len) return raw;
-    if (len.unit === '%') return raw;
-    const px = resolveLength(len, {
-      parentFontSize: fontSize,
-      rootFontSize,
-      viewport,
-      percentBase: viewport.width,
-    });
-    return px === null ? raw : fmtPx(px);
-  }
-
-  function colorCss(prop) {
-    const raw = declared(prop);
-    if (raw !== undefined) {
-      const parsed = parseColor(raw, color);
-      if (parsed && raw.toLowerCase() !== 'currentcolor') return fmtColor(parsed);
-      if (parsed) return fmtColor(parsed);
-      return raw;
-    }
-    return undefined;
-  }
-
-  if (!record) {
-    values['font-size'] = fmtPx(fontSize);
-    values.color = fmtColor(color);
-  }
-
-  if (record) {
-    values.display = DISPLAY_NAMES[readStyleU32(record, STYLE_U32.DISPLAY)] || 'block';
-    values.position = POSITION_NAMES[readStyleU32(record, STYLE_U32.POSITION)] || 'static';
-    for (let i = 0; i < LENGTH_UNIT_SLOT_KEYS.length; i += 1) {
-      const prop = LENGTH_UNIT_SLOT_KEYS[i];
-      values[prop] = unitSlotToCss(record, LENGTH_UNIT_SLOTS[prop], viewport);
-    }
-    for (let i = 0; i < FLOAT_PX_SLOT_KEYS.length; i += 1) {
-      const prop = FLOAT_PX_SLOT_KEYS[i];
-      values[prop] = fmtPx(readStyleF32(record, FLOAT_PX_SLOTS[prop]));
-    }
-    // Kernel mode: auto margins are a v2 unit tag, not a px value.
-    if (entry && entry.marginAuto && typeof entry.marginAuto === 'object') {
-      for (const side of ['top', 'right', 'bottom', 'left']) {
-        if (entry.marginAuto[side] === true) values[`margin-${side}`] = 'auto';
-      }
-    }
-    // Kernel mode: preserve authored percent/em length units (the projected
-    // v1 px slots lose them); the JS oracle keeps percent values verbatim.
-    if (entry && entry.v2LengthText && typeof entry.v2LengthText === 'object') {
-      for (let i = 0; i < FLOAT_PX_SLOT_KEYS.length; i += 1) {
-        const prop = FLOAT_PX_SLOT_KEYS[i];
-        const text = entry.v2LengthText[prop];
-        if (text !== undefined && effTrim(prop) === undefined) values[prop] = text;
-      }
-    }
-    values['border-style'] = collapse4([
-      BORDER_STYLE_NAMES[readStyleU32(record, STYLE_U32.BORDER_STYLE)] || 'none',
-      BORDER_STYLE_NAMES[readStyleU32(record, STYLE_U32.BORDER_STYLE)] || 'none',
-      BORDER_STYLE_NAMES[readStyleU32(record, STYLE_U32.BORDER_STYLE)] || 'none',
-      BORDER_STYLE_NAMES[readStyleU32(record, STYLE_U32.BORDER_STYLE)] || 'none',
-    ]);
-    const oneStyle = BORDER_STYLE_NAMES[readStyleU32(record, STYLE_U32.BORDER_STYLE)] || 'none';
-    values['border-top-style'] = oneStyle;
-    values['border-right-style'] = oneStyle;
-    values['border-bottom-style'] = oneStyle;
-    values['border-left-style'] = oneStyle;
-    values['border-style'] = oneStyle;
-    values.color = fmtColor(color);
-    values['background-color'] = fmtColor({
-      r: readStyleF32(record, STYLE_U32.BG_COLOR_R),
-      g: readStyleF32(record, STYLE_U32.BG_COLOR_G),
-      b: readStyleF32(record, STYLE_U32.BG_COLOR_B),
-      a: readStyleF32(record, STYLE_U32.BG_COLOR_A),
-    });
-    const borderColor = fmtColor({
-      r: readStyleF32(record, STYLE_U32.BORDER_COLOR_R),
-      g: readStyleF32(record, STYLE_U32.BORDER_COLOR_G),
-      b: readStyleF32(record, STYLE_U32.BORDER_COLOR_B),
-      a: readStyleF32(record, STYLE_U32.BORDER_COLOR_A),
-    });
-    values['border-top-color'] = borderColor;
-    values['border-right-color'] = borderColor;
-    values['border-bottom-color'] = borderColor;
-    values['border-left-color'] = borderColor;
-    values['border-color'] = borderColor;
-    values['border-radius'] = collapse4([
-      values['border-top-left-radius'],
-      values['border-top-right-radius'],
-      values['border-bottom-right-radius'],
-      values['border-bottom-left-radius'],
-    ]);
-    values.margin = collapse4([
-      values['margin-top'],
-      values['margin-right'],
-      values['margin-bottom'],
-      values['margin-left'],
-    ]);
-    values.padding = collapse4([
-      values['padding-top'],
-      values['padding-right'],
-      values['padding-bottom'],
-      values['padding-left'],
-    ]);
-    values.opacity = fmtNum(readStyleF32(record, STYLE_U32.OPACITY));
-    // Undeclared/`auto` z-index serializes as the CSS initial `auto`; the
-    // record slot stores 0 for both cases, so only an explicit integer
-    // declaration may produce a number.
-    const zRaw = effTrim('z-index');
-    values['z-index'] = zRaw !== undefined && /^[+-]?\d+$/.test(zRaw)
-      ? String(parseInt(zRaw, 10))
-      : (entry && typeof entry.v2ZIndex === 'string' ? entry.v2ZIndex : 'auto');
-    values['overflow-x'] = OVERFLOW_NAMES[readStyleU32(record, STYLE_U32.OVERFLOW_X)] || 'visible';
-    values['overflow-y'] = OVERFLOW_NAMES[readStyleU32(record, STYLE_U32.OVERFLOW_Y)] || 'visible';
-    values.overflow = values['overflow-x'] === values['overflow-y']
-      ? values['overflow-x']
-      : `${values['overflow-x']} ${values['overflow-y']}`;
-    values['flex-direction'] = FLEX_DIRECTION_NAMES[readStyleU32(record, STYLE_U32.FLEX_DIR)] || 'row';
-    values['flex-wrap'] = FLEX_WRAP_NAMES[readStyleU32(record, STYLE_U32.FLEX_WRAP)] || 'nowrap';
-    values['align-items'] = ALIGN_NAMES[readStyleU32(record, STYLE_U32.ALIGN_ITEMS)] || 'stretch';
-    values['justify-content'] = JUSTIFY_NAMES[readStyleU32(record, STYLE_U32.JUSTIFY)] || 'flex-start';
-    values['flex-grow'] = fmtNum(readStyleF32(record, STYLE_U32.FLEX_GROW));
-    values['flex-shrink'] = fmtNum(readStyleF32(record, STYLE_U32.FLEX_SHRINK));
-    const gapX = readStyleF32(record, STYLE_U32.GAP_X);
-    const gapY = readStyleF32(record, STYLE_U32.GAP_Y);
-    values['column-gap'] = gapX === 0 && effTrim('column-gap') === undefined ? 'normal' : fmtPx(gapX);
-    values['row-gap'] = gapY === 0 && effTrim('row-gap') === undefined ? 'normal' : fmtPx(gapY);
-    if (effTrim('column-gap') !== undefined) {
-      const resolved = resolveDeclaredLengthPx('column-gap');
-      if (resolved !== undefined) values['column-gap'] = resolved === 'normal' ? 'normal' : resolved;
-    }
-    if (effTrim('row-gap') !== undefined) {
-      const resolved = resolveDeclaredLengthPx('row-gap');
-      if (resolved !== undefined) values['row-gap'] = resolved === 'normal' ? 'normal' : resolved;
-    }
-    if (entry && entry.v2LengthText && typeof entry.v2LengthText === 'object') {
-      if (effTrim('column-gap') === undefined && entry.v2LengthText['column-gap'] !== undefined) {
-        values['column-gap'] = entry.v2LengthText['column-gap'];
-      }
-      if (effTrim('row-gap') === undefined && entry.v2LengthText['row-gap'] !== undefined) {
-        values['row-gap'] = entry.v2LengthText['row-gap'];
-      }
-    }
-    values.gap = values['column-gap'] === values['row-gap']
-      ? values['row-gap']
-      : `${values['row-gap']} ${values['column-gap']}`;
-    values['font-size'] = fmtPx(fontSize);
-    values['font-weight'] = fmtNum(readStyleF32(record, STYLE_U32.FONT_WEIGHT));
-    values['line-height'] = fmtPx(readStyleF32(record, STYLE_U32.LINE_HEIGHT));
-    values['letter-spacing'] = fmtPx(readStyleF32(record, STYLE_U32.LETTER_SPACING));
-    values['text-align'] = TEXT_ALIGN_NAMES[readStyleU32(record, STYLE_U32.TEXT_ALIGN)] || 'left';
-    values['text-transform'] = TEXT_TRANSFORM_NAMES[readStyleU32(record, STYLE_U32.TEXT_TRANSFORM)] || 'none';
-    values.visibility = VISIBILITY_NAMES[readStyleU32(record, STYLE_U32.VISIBILITY)] || 'visible';
-    values['pointer-events'] = POINTER_EVENTS_NAMES[readStyleU32(record, STYLE_U32.POINTER_EVENTS)] || 'auto';
-    values['box-sizing'] = BOX_SIZING_NAMES[readStyleU32(record, STYLE_U32.BOX_SIZING)] || 'content-box';
-    values['white-space'] = entry && entry.whiteSpace
-      ? String(entry.whiteSpace)
-      : (WHITE_SPACE_NAMES[readStyleU32(record, STYLE_U32.WHITE_SPACE)] || 'normal');
-    if (entry && entry.wordBreak) values['word-break'] = String(entry.wordBreak);
-    if (entry && entry.overflowWrap) values['overflow-wrap'] = String(entry.overflowWrap);
-    const blur = readStyleF32(record, STYLE_U32.BACKDROP_BLUR);
-    if (blur > 0) values['backdrop-filter'] = `blur(${fmtPx(blur)})`;
-  }
-
-  const styleDeclValues = (name) => {
-    if (pseudoName) return undefined;
-    const entryStyle = safeNodeStyle(entry && entry.node);
-    if (!entryStyle || typeof entryStyle.getPropertyValue !== 'function') {
-      return undefined;
-    }
-    try {
-      const v = entryStyle.getPropertyValue(name);
-      return v === '' || v === null || v === undefined ? undefined : String(v);
-    } catch {
-      return undefined;
-    }
-  };
-
-  {
-    const info = input.contentInfo && typeof input.contentInfo === 'object'
-      ? input.contentInfo
-      : (entry && entry.contentInfo && typeof entry.contentInfo === 'object' ? entry.contentInfo : null);
-    const rawContent = effTrim('content');
-    const lowContent = rawContent !== undefined ? rawContent.toLowerCase() : '';
-    const emptyKeyword = pseudoName ? 'none' : 'normal';
-    if (lowContent === 'none' || lowContent === 'normal') {
-      values.content = lowContent;
-    } else if (info && info.kind === 'string') {
-      if (typeof info.raw === 'string' && info.raw.trim() !== '') {
-        values.content = info.raw.trim();
-      } else {
-        const text = typeof info.text === 'string' ? info.text : '';
-        values.content = `"${text.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
-      }
-    } else if (info && (info.kind === 'none' || info.kind === 'normal')) {
-      values.content = info.kind === 'none' ? 'none' : 'normal';
-    } else if (rawContent !== undefined && rawContent !== '') {
-      values.content = lowContent === 'initial' || lowContent === 'inherit' || lowContent === 'unset'
-        ? emptyKeyword
-        : rawContent;
-    } else {
-      values.content = emptyKeyword;
-    }
-  }
-
-  const colorOverride = colorCss('color');
-  if (colorOverride !== undefined) values.color = colorOverride;
-  const bgOverride = colorCss('background-color');
-  if (bgOverride !== undefined) values['background-color'] = bgOverride;
-  for (const side of ['top', 'right', 'bottom', 'left']) {
-    const prop = `border-${side}-color`;
-    const override = colorCss(prop);
-    if (override !== undefined) values[prop] = override;
-  }
-  const borderSides = ['top', 'right', 'bottom', 'left'];
-  for (const side of borderSides) {
-    const styleProp = `border-${side}-style`;
-    const styleRaw = effTrim(styleProp);
-    if (styleRaw !== undefined) {
-      const lowStyle = styleRaw.toLowerCase().trim();
-      if (BORDER_STYLE_ONLY_KEYWORDS.has(lowStyle)) {
-        values[styleProp] = lowStyle;
-      } else if (lowStyle !== 'inherit' && lowStyle !== 'initial' && lowStyle !== 'unset') {
-        values[styleProp] = styleRaw;
-      }
-    }
-  }
-  const borderStyleRawAll = effTrim('border-style');
-  if (borderStyleRawAll !== undefined) {
-    const lowAll = borderStyleRawAll.toLowerCase().trim();
-    if (!BORDER_STYLE_ONLY_KEYWORDS.has(lowAll) && lowAll !== 'inherit' && lowAll !== 'initial' && lowAll !== 'unset') {
-      let styleTokens = null;
-      try {
-        styleTokens = splitValueTokens(borderStyleRawAll);
-      } catch {
-        styleTokens = null;
-      }
-      const replicatedStyles = styleTokens
-        ? replicateFourValues(styleTokens.map((tok) => String(tok).toLowerCase().trim()))
-        : undefined;
-      if (replicatedStyles && replicatedStyles.every((tok) => BORDER_STYLE_ONLY_KEYWORDS.has(tok))) {
-        borderSides.forEach((side, index) => {
-          if (effTrim(`border-${side}-style`) === undefined) {
-            values[`border-${side}-style`] = replicatedStyles[index];
-          }
-        });
-      }
-    }
-  }
-  values['border-style'] = collapse4([
-    values['border-top-style'],
-    values['border-right-style'],
-    values['border-bottom-style'],
-    values['border-left-style'],
-  ]);
-  const borderColorRawAll = effTrim('border-color');
-  if (borderColorRawAll !== undefined) {
-    const lowColorAll = borderColorRawAll.toLowerCase().trim();
-    if (lowColorAll !== 'inherit' && lowColorAll !== 'initial' && lowColorAll !== 'unset') {
-      let colorTokens = null;
-      try {
-        colorTokens = splitValueTokens(borderColorRawAll);
-      } catch {
-        colorTokens = null;
-      }
-      const replicatedColors = colorTokens
-        ? replicateFourValues(colorTokens.map((tok) => {
-          if (String(tok).toLowerCase().trim() === 'currentcolor') return fmtColor(color);
-          const parsedTok = parseColor(tok, color);
-          return parsedTok ? fmtColor(parsedTok) : null;
-        }))
-        : undefined;
-      if (replicatedColors && replicatedColors.every((tok) => tok !== null)) {
-        borderSides.forEach((side, index) => {
-          if (effTrim(`border-${side}-color`) === undefined) {
-            values[`border-${side}-color`] = replicatedColors[index];
-          }
-        });
-      }
-    }
-  }
-  values['border-color'] = collapse4([
-    values['border-top-color'],
-    values['border-right-color'],
-    values['border-bottom-color'],
-    values['border-left-color'],
-  ]);
-
-  for (const prop of [
-    'background-image',
-    'background-position',
-    'background-size',
-    'background-repeat',
-    'background-attachment',
-    'background-origin',
-    'background-clip',
-    'font-family',
-    'word-spacing',
-    'vertical-align',
-    'translate',
-    'rotate',
-    'scale',
-    'perspective',
-    'cursor',
-    'direction',
-    'writing-mode',
-    'caption-side',
-    'empty-cells',
-    'table-layout',
-    'border-collapse',
-  ]) {
-    const raw = effTrim(prop);
-    if (raw !== undefined) {
-      const low = raw.toLowerCase();
-      values[prop] = low === 'inherit' ? raw : raw;
-    } else if (entry) {
-      // Kernel mode: no effective map; lift the longhands the kernel exposes
-      // through its getters / side tables.
-      if (prop === 'vertical-align' && typeof entry.verticalAlign === 'string') {
-        values[prop] = entry.verticalAlign;
-      } else if (prop === 'font-family' && typeof entry.fontFamily === 'string' && entry.fontFamily !== '') {
-        values[prop] = entry.fontFamily;
-      }
-    }
-  }
-
-  const borderSpacingRaw = effTrim('border-spacing');
-  if (borderSpacingRaw !== undefined) {
-    const tokens = borderSpacingRaw.split(/\s+/).filter(Boolean);
-    const resolved = tokens.map((tok) => {
-      const len = parseLength(tok);
-      if (!len || len.unit === '%' || len.unit === 'auto' || len.unit === 'none') return tok;
-      const px = resolveLength(len, { parentFontSize: fontSize, rootFontSize, viewport, percentBase: viewport.width });
-      return px === null ? tok : fmtPx(px);
-    });
-    values['border-spacing'] = resolved.join(' ');
-  }
-
-  const wordSpacingRaw = effTrim('word-spacing');
-  if (wordSpacingRaw !== undefined && wordSpacingRaw.toLowerCase() !== 'normal' && wordSpacingRaw.toLowerCase() !== 'inherit') {
-    const resolved = resolveDeclaredLengthPx('word-spacing');
-    if (resolved !== undefined) values['word-spacing'] = resolved;
-  }
-  const letterSpacingRaw = effTrim('letter-spacing');
-  if (letterSpacingRaw !== undefined && letterSpacingRaw.toLowerCase() === 'normal') {
-    values['letter-spacing'] = 'normal';
-  } else if (letterSpacingRaw !== undefined && record) {
-    values['letter-spacing'] = fmtPx(readStyleF32(record, STYLE_U32.LETTER_SPACING));
-  }
-
-  const fontStyleRaw = effTrim('font-style');
-  if (fontStyleRaw !== undefined) {
-    const parsedStyle = parseFontStyle(fontStyleRaw);
-    values['font-style'] = parsedStyle || fontStyleRaw;
-  } else if (entry && entry.boxExtras && entry.boxExtras.fontStyle) {
-    values['font-style'] = String(entry.boxExtras.fontStyle);
-  }
-
-  const flexBasisRaw = effTrim('flex-basis');
-  if (entry && entry.flexBasis !== null && entry.flexBasis !== undefined) {
-    const fb = entry.flexBasis;
-    if (typeof fb === 'string') values['flex-basis'] = fb;
-    else if (typeof fb === 'number') values['flex-basis'] = fmtPx(fb);
-    else if (fb && typeof fb === 'object' && fb.unit === 'calc' && typeof fb.expression === 'string') {
-      values['flex-basis'] = fb.expression;
-    } else if (fb && typeof fb === 'object' && typeof fb.unit === 'string') {
-      if (fb.unit === '%') values['flex-basis'] = `${fmtNum(fb.value)}%`;
-      else if (fb.unit === 'px') values['flex-basis'] = fmtPx(fb.value);
-      else {
-        const px = resolveLength(
-          { value: fb.value, unit: fb.unit },
-          { parentFontSize: fontSize, rootFontSize, viewport, percentBase: viewport.width },
-        );
-        values['flex-basis'] = px === null ? `${fmtNum(fb.value)}${fb.unit}` : fmtPx(px);
-      }
-    }
-  } else if (flexBasisRaw !== undefined) {
-    values['flex-basis'] = flexBasisRaw.toLowerCase() === 'inherit' ? flexBasisRaw : flexBasisRaw;
-  }
-
-  const opacityRaw = effTrim('opacity');
-  if (opacityRaw !== undefined && record) {
-    values.opacity = fmtNum(readStyleF32(record, STYLE_U32.OPACITY));
-  }
-
-  const transformRaw = effTrim('transform');
-  const transformBox = resolveElementBoxContext(entry, targetElement, layoutOfFn);
-  const boxW = transformBox ? transformBox.width : undefined;
-  const boxH = transformBox ? transformBox.height : undefined;
-  let matrix = (transformBox && transformBox.resolvedTransform) || sideTransformMatrix(entry, transformBox);
-  if (matrix) {
-    values.transform = formatMatrix(matrix);
-  } else if (transformRaw !== undefined && transformRaw.trim() !== '') {
-    const low = transformRaw.toLowerCase();
-    if (low === 'none') values.transform = 'none';
-    else if (low === 'inherit') values.transform = transformRaw;
-    else {
-      let parsedMatrix = null;
-      try {
-        parsedMatrix = parseTransform(transformRaw, {
-          parentFontSize,
-          rootFontSize,
-          viewport,
-        });
-      } catch {
-        parsedMatrix = null;
-      }
-      if (parsedMatrix) {
-        try {
-          const resolved = resolveTransformPercentMatrix(parsedMatrix, boxW, boxH);
-          values.transform = resolved ? formatMatrix(resolved) : transformRaw;
-        } catch {
-          values.transform = transformRaw;
-        }
-      } else {
-        values.transform = transformRaw;
-      }
-    }
-  } else {
-    values.transform = 'none';
-  }
-
-  const transformOriginRaw = effTrim('transform-origin');
-  if (transformOriginRaw !== undefined) {
-    values['transform-origin'] = transformOriginRaw;
-  } else if (entry && entry.boxExtras && entry.boxExtras.transformOrigin) {
-    const o = entry.boxExtras.transformOrigin;
-    values['transform-origin'] = o.z ? `${o.x} ${o.y} ${o.z}` : `${o.x} ${o.y}`;
-  }
-
-  let animations = null;
-  let transitions = null;
-  let animationText = null;
-  let transitionText = null;
-  if (entry && entry.animationStyle) {
-    animations = entry.animationStyle.animations;
-    transitions = entry.animationStyle.transitions;
-  }
-  if ((animations === null || animations === undefined) && effective) {
-    const declsMap = {};
-    let relevant = false;
-    for (const p of ANIMATION_LONGHAND_PROPS) {
-      if (effective.has(p)) {
-        relevant = true;
-        declsMap[p] = effective.get(p);
-      }
-    }
-    if (relevant) animations = parseAnimationLonghands(declsMap);
-  }
-  if ((transitions === null || transitions === undefined) && effective) {
-    const declsMap = {};
-    let relevant = false;
-    for (const p of TRANSITION_LONGHAND_PROPS) {
-      if (effective.has(p)) {
-        relevant = true;
-        declsMap[p] = effective.get(p);
-      }
-    }
-    if (relevant) transitions = parseTransitionLonghands(declsMap);
-  }
-  const animShorthandRaw = effTrim('animation');
-  const transShorthandRaw = effTrim('transition');
-  if (entry && entry.boxExtras) {
-    if (entry.boxExtras.animation !== null && entry.boxExtras.animation !== undefined) {
-      animationText = String(entry.boxExtras.animation);
-    }
-    if (entry.boxExtras.transition !== null && entry.boxExtras.transition !== undefined) {
-      transitionText = String(entry.boxExtras.transition);
-    }
-  }
-  if (animationText === null && animations !== null && animShorthandRaw) {
-    animationText = animShorthandRaw;
-  }
-  if (transitionText === null && transitions !== null && transShorthandRaw) {
-    transitionText = transShorthandRaw;
-  }
-  if (animationText === null && animations !== null) {
-    if (recordsAllDefault(animations, isDefaultAnimationRecord)) {
-      animationText = '';
-    } else {
-      const serialized = serializeAnimationShorthand(roundRecordTimes(animations));
-      animationText = serialized || '';
-    }
-  }
-  if (transitionText === null && transitions !== null) {
-    if (recordsAllDefault(transitions, isDefaultTransitionRecord)) {
-      transitionText = '';
-    } else {
-      const serialized = serializeTransitionShorthand(roundRecordTimes(transitions));
-      transitionText = serialized || '';
-    }
-  }
-  if (animations === null && animations === undefined) {
-    const shorthandText = animShorthandRaw || styleDeclValues('animation');
-    if (shorthandText) {
-      const parsed = parseAnimationShorthand(shorthandText);
-      if (parsed) {
-        animations = parsed;
-        if (animationText === null) {
-          animationText = recordsAllDefault(parsed, isDefaultAnimationRecord) ? '' : shorthandText;
-        }
-      }
-    }
-  }
-  if (transitions === null && transitions === undefined) {
-    const shorthandText = transShorthandRaw || styleDeclValues('transition');
-    if (shorthandText) {
-      const parsed = parseTransitionShorthand(shorthandText);
-      if (parsed) {
-        transitions = parsed;
-        if (transitionText === null) {
-          transitionText = recordsAllDefault(parsed, isDefaultTransitionRecord) ? '' : shorthandText;
-        }
-      }
-    }
-  }
-  if (animations !== null && animations !== undefined
-    && recordsAllDefault(animations, isDefaultAnimationRecord)) {
-    animationText = '';
-  }
-  if (transitions !== null && transitions !== undefined
-    && recordsAllDefault(transitions, isDefaultTransitionRecord)) {
-    transitionText = '';
-  }
-
-  if (animations !== null && animations !== undefined) {
-    Object.assign(values, animationLonghandsFromRecords(animations));
-    values.animation = animationText || '';
-  } else {
-    values.animation = '';
-  }
-  if (transitions !== null && transitions !== undefined) {
-    Object.assign(values, transitionLonghandsFromRecords(transitions));
-    values.transition = transitionText || '';
-  } else {
-    values.transition = '';
-  }
-
-  if (entry && entry.boxExtras) {
-    const extras = entry.boxExtras;
-    if (extras.objectFit) values['object-fit'] = String(extras.objectFit);
-    if (extras.objectPosition) values['object-position'] = String(extras.objectPosition);
-    if (extras.filter && extras.filter.length > 0) {
-      values.filter = filterListToCss(extras.filter);
-    }
-    if (extras.backdropFilter && extras.backdropFilter.length > 0) {
-      values['backdrop-filter'] = filterListToCss(extras.backdropFilter);
-    }
-    if (extras.fontVariantNumeric) {
-      const fvn = extras.fontVariantNumeric;
-      values['font-variant-numeric'] = Array.isArray(fvn) ? fvn.join(' ') : String(fvn);
-    }
-    if (extras.backgroundClip) values['background-clip'] = String(extras.backgroundClip);
-  }
-
-  const tableStyle = entry && entry.tableStyle ? entry.tableStyle : null;
-  if (tableStyle) {
-    if (tableStyle.tableLayout) values['table-layout'] = String(tableStyle.tableLayout);
-    if (tableStyle.borderCollapse) values['border-collapse'] = String(tableStyle.borderCollapse);
-    if (tableStyle.borderSpacing !== undefined && tableStyle.borderSpacing !== null && tableStyle.borderSpacing !== '') {
-      const raw = String(tableStyle.borderSpacing);
-      const tokens = raw.split(/\s+/).filter(Boolean);
-      const resolved = tokens.map((tok) => {
-        const len = parseLength(tok);
-        if (!len || len.unit === '%' || len.unit === 'auto' || len.unit === 'none') return tok;
-        const px = resolveLength(len, { parentFontSize: fontSize, rootFontSize, viewport, percentBase: viewport.width });
-        return px === null ? tok : fmtPx(px);
-      });
-      values['border-spacing'] = resolved.join(' ') || raw;
-    }
-    if (tableStyle.captionSide) values['caption-side'] = String(tableStyle.captionSide);
-    if (tableStyle.emptyCells) values['empty-cells'] = String(tableStyle.emptyCells);
-  }
-
-  const gridStyle = entry && entry.gridStyle ? entry.gridStyle : null;
-  if (gridStyle) {
-    if (gridStyle.autoFlow) values['grid-auto-flow'] = String(gridStyle.autoFlow);
-  }
-
-  const textStrokeWidthRaw = effTrim('text-stroke-width');
-  if (textStrokeWidthRaw !== undefined) {
-    const resolved = resolveDeclaredLengthPx('text-stroke-width');
-    if (resolved !== undefined) values['text-stroke-width'] = resolved;
-  } else if (entry && entry.textStroke && entry.textStroke.width !== undefined) {
-    values['text-stroke-width'] = fmtPx(entry.textStroke.width);
-  }
-  const textStrokeColorRaw = effTrim('text-stroke-color');
-  if (textStrokeColorRaw !== undefined) {
-    const parsed = parseColor(textStrokeColorRaw, color);
-    values['text-stroke-color'] = parsed ? fmtColor(parsed) : textStrokeColorRaw;
-  } else if (entry && entry.textStroke && entry.textStroke.color) {
-    values['text-stroke-color'] = fmtColor(entry.textStroke.color);
-  }
-
-  const visualLengthCtx = {
-    parentFontSize: fontSize,
-    rootFontSize,
-    viewport,
-    percentBase: viewport && viewport.width,
-  };
-  const visualFilterOpts = { currentColor: color, lengthCtx: visualLengthCtx };
-  const extrasNow = entry && entry.boxExtras && typeof entry.boxExtras === 'object' ? entry.boxExtras : null;
-  const pickShadowLayers = (isBox) => {
-    if (isBox && Array.isArray(entry && entry.boxShadow)) return entry.boxShadow;
-    if (!isBox && Array.isArray(entry && entry.textShadow)) return entry.textShadow;
-    if (extrasNow) {
-      const fromExtras = isBox ? extrasNow.boxShadow : extrasNow.textShadow;
-      if (Array.isArray(fromExtras)) return fromExtras;
-    }
-    return null;
-  };
-  const serializeShadowProp = (prop, isBox) => {
-    const layers = pickShadowLayers(isBox);
-    const raw = effTrim(prop);
-    const low = raw !== undefined ? raw.toLowerCase().trim() : '';
-    if (Array.isArray(layers)) {
-      if (layers.length === 0) {
-        if (raw !== undefined && low !== 'none' && low !== 'initial' && low !== 'unset' && low !== 'revert' && low !== 'revert-layer') {
-          const parsed = parseShadowList(raw, { currentColor: color, lengthCtx: visualLengthCtx });
-          if (parsed && parsed.length > 0) return shadowListToCss(parsed, isBox);
-        }
-        return 'none';
-      }
-      return shadowListToCss(layers, isBox);
-    }
-    if (raw === undefined) return 'none';
-    if (low === 'none' || low === 'initial' || low === 'unset' || low === 'revert' || low === 'revert-layer') return 'none';
-    const parsed = parseShadowList(raw, { currentColor: color, lengthCtx: visualLengthCtx });
-    if (parsed) return shadowListToCss(parsed, isBox);
-    return raw;
-  };
-  values['box-shadow'] = serializeShadowProp('box-shadow', true);
-  values['text-shadow'] = serializeShadowProp('text-shadow', false);
-
-  const serializeFilterProp = (prop, extrasList) => {
-    const raw = effTrim(prop);
-    if (Array.isArray(extrasList) && extrasList.length > 0) {
-      return filterListToCss(extrasList);
-    }
-    if (raw === undefined) return 'none';
-    const low = raw.toLowerCase().trim();
-    if (low === 'none' || low === 'initial' || low === 'unset' || low === 'revert' || low === 'revert-layer') return 'none';
-    const parsed = parseFilterList(raw, visualFilterOpts);
-    if (parsed) return filterListToCss(parsed);
-    return raw;
-  };
-  values.filter = serializeFilterProp('filter', extrasNow ? extrasNow.filter : null);
-  values['backdrop-filter'] = serializeFilterProp('backdrop-filter', extrasNow ? extrasNow.backdropFilter : null);
-
-  const clipShapeFromExtras = extrasNow && extrasNow.clipPath && typeof extrasNow.clipPath === 'object'
-    ? extrasNow.clipPath
-    : null;
-  const clipPathRaw = effTrim('clip-path');
-  if (clipShapeFromExtras) {
-    values['clip-path'] = clipPathToCss(clipShapeFromExtras, visualLengthCtx);
-  } else if (clipPathRaw !== undefined) {
-    const lowClip = clipPathRaw.toLowerCase().trim();
-    if (lowClip === 'none' || lowClip === 'initial' || lowClip === 'unset' || lowClip === 'revert' || lowClip === 'revert-layer') {
-      values['clip-path'] = 'none';
-    } else {
-      const parsedClip = parseClipPath(clipPathRaw);
-      values['clip-path'] = parsedClip ? clipPathToCss(parsedClip, visualLengthCtx) : clipPathRaw;
-    }
-  } else {
-    values['clip-path'] = 'none';
-  }
-
-  const outlineRaw = effTrim('outline');
-  const outlineFromShorthand = outlineRaw !== undefined ? parseOutlineShorthandText(outlineRaw, color) : null;
-  const outlineStyleRaw = effTrim('outline-style');
-  let outlineStyle;
-  if (outlineStyleRaw !== undefined) {
-    const lowStyle = outlineStyleRaw.toLowerCase().trim();
-    outlineStyle = BORDER_STYLE_ONLY_KEYWORDS.has(lowStyle) || lowStyle === 'auto' ? lowStyle : outlineStyleRaw;
-  } else if (outlineFromShorthand) {
-    outlineStyle = outlineFromShorthand.style;
-  } else {
-    outlineStyle = 'none';
-  }
-  values['outline-style'] = outlineStyle;
-  const outlineStyleIsNone = outlineStyle === 'none' || outlineStyle === 'hidden';
-  const outlineWidthRaw = effTrim('outline-width');
-  if (outlineStyleIsNone) {
-    values['outline-width'] = '0px';
-  } else if (outlineWidthRaw === undefined) {
-    if (outlineFromShorthand) {
-      const kwShortWidth = borderKeywordWidthPx(outlineFromShorthand.width);
-      if (kwShortWidth !== null) {
-        values['outline-width'] = kwShortWidth;
-      } else {
-        const shortLen = parseLength(outlineFromShorthand.width);
-        if (shortLen && outlineFromShorthand.width.toLowerCase().trim() !== 'medium') {
-          const pxShort = resolveLength(shortLen, visualLengthCtx);
-          values['outline-width'] = pxShort === null ? outlineFromShorthand.width : fmtPx(pxShort);
-        } else {
-          values['outline-width'] = '3px';
-        }
-      }
-    } else {
-      values['outline-width'] = '3px';
-    }
-  } else {
-    const kwWidth = borderKeywordWidthPx(outlineWidthRaw);
-    if (kwWidth !== null) {
-      values['outline-width'] = kwWidth;
-    } else {
-      const resolvedWidth = resolveDeclaredLengthPx('outline-width');
-      values['outline-width'] = resolvedWidth !== undefined ? resolvedWidth : outlineWidthRaw;
-    }
-  }
-  const outlineColorRaw = effTrim('outline-color');
-  const effectiveOutlineColorRaw = outlineColorRaw !== undefined
-    ? outlineColorRaw
-    : (outlineFromShorthand ? outlineFromShorthand.color : undefined);
-  if (effectiveOutlineColorRaw === undefined) {
-    values['outline-color'] = outlineStyleRaw !== undefined ? fmtColor(color) : 'rgb(0, 0, 0)';
-  } else {
-    const lowOutlineColor = effectiveOutlineColorRaw.toLowerCase().trim();
-    if (lowOutlineColor === 'invert' || lowOutlineColor === 'auto') {
-      values['outline-color'] = lowOutlineColor;
-    } else if (lowOutlineColor === 'currentcolor') {
-      values['outline-color'] = fmtColor(color);
-    } else if (lowOutlineColor === 'initial' || lowOutlineColor === 'unset' || lowOutlineColor === 'revert' || lowOutlineColor === 'revert-layer') {
-      values['outline-color'] = fmtColor(color);
-    } else {
-      const parsedOutlineColor = parseColor(effectiveOutlineColorRaw, color);
-      values['outline-color'] = parsedOutlineColor ? fmtColor(parsedOutlineColor) : effectiveOutlineColorRaw;
-    }
-  }
-  const outlineOffsetRaw = effTrim('outline-offset');
-  if (outlineOffsetRaw === undefined) {
-    values['outline-offset'] = '0px';
-  } else {
-    const resolvedOffset = resolveDeclaredLengthPx('outline-offset');
-    values['outline-offset'] = resolvedOffset !== undefined ? resolvedOffset : outlineOffsetRaw;
-  }
-  if (outlineRaw !== undefined && outlineRaw.toLowerCase().trim() === 'none') {
-    values['outline-style'] = 'none';
-    values['outline-width'] = '0px';
-  }
-  values.outline = outlineStyle === 'none' || outlineStyle === 'hidden'
-    ? ''
-    : `${values['outline-width']} ${outlineStyle} ${values['outline-color']}`;
-  const objectFitRaw = effTrim('object-fit');
-  if (objectFitRaw !== undefined) values['object-fit'] = objectFitRaw;
-  const objectPositionRaw = effTrim('object-position');
-  if (objectPositionRaw !== undefined) values['object-position'] = objectPositionRaw;
-
-  for (const prop of Object.keys(LENGTH_UNIT_SLOTS)) {
-    if (effective && effective.has(prop) && record) continue;
-    const raw = effTrim(prop);
-    if (raw === undefined) continue;
-    const low = raw.toLowerCase();
-    if (low === 'inherit') continue;
-    if (low === 'auto' || low === 'none') {
-      values[prop] = low;
-      continue;
-    }
-    const resolved = resolveDeclaredLengthPx(prop);
-    if (resolved !== undefined) values[prop] = resolved;
-  }
-  for (const prop of Object.keys(FLOAT_PX_SLOTS)) {
-    const raw = effTrim(prop);
-    if (raw === undefined) continue;
-    const low = raw.toLowerCase();
-    if (low === 'inherit') continue;
-    if (prop.startsWith('border-') && prop.endsWith('-width')) {
-      const kw = low === 'thin' ? '1' : low === 'medium' ? '3' : low === 'thick' ? '5' : null;
-      if (kw !== null) {
-        values[prop] = fmtPx(kw);
-        continue;
-      }
-    }
-    const resolved = resolveDeclaredLengthPx(prop);
-    if (resolved !== undefined) values[prop] = resolved;
-  }
-
-  for (const side of borderSides) {
-    const widthProp = `border-${side}-width`;
-    const widthRaw = effTrim(widthProp);
-    if (widthRaw !== undefined) {
-      const kwSideWidth = borderKeywordWidthPx(widthRaw);
-      if (kwSideWidth !== null && values[widthProp] !== kwSideWidth) {
-        // Slot values already resolve thin/medium/thick; keep the explicit
-        // declaration authoritative when a side-table value disagrees.
-        const resolvedSideWidth = resolveDeclaredLengthPx(widthProp);
-        if (resolvedSideWidth !== undefined && resolvedSideWidth !== widthRaw.toLowerCase()) {
-          values[widthProp] = resolvedSideWidth;
-        } else if (kwSideWidth !== null) {
-          values[widthProp] = kwSideWidth;
-        }
-      }
-    }
-  }
-  const borderWidthRawAll = effTrim('border-width');
-  if (borderWidthRawAll !== undefined) {
-    const lowWidthAll = borderWidthRawAll.toLowerCase().trim();
-    if (lowWidthAll !== 'inherit' && lowWidthAll !== 'initial' && lowWidthAll !== 'unset') {
-      let widthTokens = null;
-      try {
-        widthTokens = splitValueTokens(borderWidthRawAll);
-      } catch {
-        widthTokens = null;
-      }
-      const replicatedWidths = widthTokens
-        ? replicateFourValues(widthTokens.map((tok) => {
-          const kwTok = borderKeywordWidthPx(tok);
-          if (kwTok !== null) return kwTok;
-          const lenTok = parseLength(tok);
-          if (!lenTok || lenTok.unit === '%' || lenTok.unit === 'auto' || lenTok.unit === 'none') return null;
-          const pxTok = resolveLength(lenTok, visualLengthCtx);
-          return pxTok === null ? null : fmtPx(pxTok);
-        }))
-        : undefined;
-      if (replicatedWidths && replicatedWidths.every((tok) => tok !== null)) {
-        borderSides.forEach((side, index) => {
-          if (effTrim(`border-${side}-width`) === undefined) {
-            values[`border-${side}-width`] = replicatedWidths[index];
-          }
-        });
-      }
-    }
-  }
-  // CSS 2.1 computed border-width: `border: none` (and any side whose
-  // style longhand was explicitly declared none/hidden) computes its
-  // width to 0px. A side that merely kept the initial `none` style while
-  // declaring only a width (e.g. `border-left-width: 2px` alone) keeps
-  // that width — the host's box-size consumers subtract declared border
-  // widths regardless of style, and Chrome's used-value path agrees.
-  const borderNoneAlone = (effTrim('border') || '').toLowerCase().trim() === 'none';
-  for (const side of borderSides) {
-    const sideStyle = String(values[`border-${side}-style`] || '').toLowerCase().trim();
-    const sideStyleDeclared = effTrim(`border-${side}-style`) !== undefined
-      || effTrim('border-style') !== undefined
-      || effTrim('border') !== undefined;
-    if ((sideStyle === 'none' || sideStyle === 'hidden') && (borderNoneAlone || sideStyleDeclared)) {
-      values[`border-${side}-width`] = '0px';
-    }
-  }
-  values['border-width'] = collapse4([
-    values['border-top-width'],
-    values['border-right-width'],
-    values['border-bottom-width'],
-    values['border-left-width'],
-  ]);
-  values['border-top'] = borderSideToCss(
-    values['border-top-width'],
-    values['border-top-style'],
-    values['border-top-color'],
-  );
-  values['border-right'] = borderSideToCss(
-    values['border-right-width'],
-    values['border-right-style'],
-    values['border-right-color'],
-  );
-  values['border-bottom'] = borderSideToCss(
-    values['border-bottom-width'],
-    values['border-bottom-style'],
-    values['border-bottom-color'],
-  );
-  values['border-left'] = borderSideToCss(
-    values['border-left-width'],
-    values['border-left-style'],
-    values['border-left-color'],
-  );
-  values.border = (
-    values['border-top-width'] === values['border-right-width']
-    && values['border-top-width'] === values['border-bottom-width']
-    && values['border-top-width'] === values['border-left-width']
-    && values['border-top-style'] === values['border-right-style']
-    && values['border-top-style'] === values['border-bottom-style']
-    && values['border-top-style'] === values['border-left-style']
-    && values['border-top-color'] === values['border-right-color']
-    && values['border-top-color'] === values['border-bottom-color']
-    && values['border-top-color'] === values['border-left-color']
-  ) ? values['border-top'] : '';
-
-  for (const prop of COMPUTED_STYLE_PROPERTIES) {
-    if (values[prop] === undefined) {
-      values[prop] = INITIAL_VALUES[prop] !== undefined ? INITIAL_VALUES[prop] : '';
-    }
-  }
-  if (values['border-color'] === undefined || values['border-color'] === '') {
-    values['border-color'] = collapse4([
-      values['border-top-color'] || 'rgba(0, 0, 0, 0)',
-      values['border-right-color'] || 'rgba(0, 0, 0, 0)',
-      values['border-bottom-color'] || 'rgba(0, 0, 0, 0)',
-      values['border-left-color'] || 'rgba(0, 0, 0, 0)',
-    ]);
-  }
-  if (values['border-style'] === undefined || values['border-style'] === '') {
-    values['border-style'] = values['border-top-style'] || 'none';
-  }
-  if (values.margin === undefined || values.margin === '') {
-    values.margin = collapse4([
-      values['margin-top'] || '0px',
-      values['margin-right'] || '0px',
-      values['margin-bottom'] || '0px',
-      values['margin-left'] || '0px',
-    ]);
-  }
-  if (values.padding === undefined || values.padding === '') {
-    values.padding = collapse4([
-      values['padding-top'] || '0px',
-      values['padding-right'] || '0px',
-      values['padding-bottom'] || '0px',
-      values['padding-left'] || '0px',
-    ]);
-  }
-  if (!values['border-radius']) {
-    values['border-radius'] = collapse4([
-      values['border-top-left-radius'] || '0px',
-      values['border-top-right-radius'] || '0px',
-      values['border-bottom-right-radius'] || '0px',
-      values['border-bottom-left-radius'] || '0px',
-    ]);
-  }
-
-  const rawCustom = readRawCustom(entry);
-  const parentCustomComputed = computeCustomValues(
-    readRawCustom(parentEntry),
-    null,
-    undefined,
-    Array.isArray(input.parentCustomChain) ? input.parentCustomChain : undefined,
-  );
-  const custom = computeCustomValues(
-    rawCustom,
-    parentCustomComputed,
-  );
-  // A resolver-produced rawCustom map already carries the winning cascade
-  // declarations (inline included, with CSS-wide keyword winners already
-  // applied). Re-merging inline values into names missing from that map
-  // would resurrect declarations that lost to an `!important` keyword
-  // winner (`initial`, or `inherit`/`unset` with no inherited value),
-  // which the resolver represents by omitting the name. Only synthesize from
-  // inline style when the entry carries no winner map at all.
-  const nodeForCustom = pseudoName ? originEntry : entry;
-  if (!rawCustom && nodeForCustom && nodeForCustom.node && safeNodeStyle(nodeForCustom.node)) {
-    try {
-      const styleObj = safeNodeStyle(nodeForCustom.node);
-      const entries = typeof styleObj._entriesArray === 'function' ? styleObj._entriesArray() : null;
-      if (Array.isArray(entries)) {
-        const inlineCustom = new Map();
-        for (const item of entries) {
-          if (item && typeof item[0] === 'string' && item[0].startsWith('--')) {
-            inlineCustom.set(item[0], String(item[1]).trim());
-          }
-        }
-        const inlineComputed = computeCustomValues(
-          inlineCustom,
-          parentCustomComputed,
-          inlineCustom,
-        );
-        for (const name of Object.keys(inlineComputed)) {
-          custom[name] = inlineComputed[name];
-        }
-      }
-    } catch {
-      // inline custom read is best effort
-    }
-  }
-
-  return { values, custom };
-}
-
 /**
  * Create the computed-style service bound to a host document and viewport
  * getter. Options:
@@ -3123,229 +2605,6 @@ export function createComputedStyleService(options = {}) {
     return undefined;
   }
 
-  function computeStyleFor(element, pseudoElement) {
-    if (!isElementNode(element)) {
-      throw new TypeError('getComputedStyle requires an Element');
-    }
-    const pseudoName = normalizePseudoArgument(pseudoElement);
-    const pendingDirty = hasPendingDirty();
-    flushPendingDirty(pendingDirty);
-    const resolver = activeResolver();
-    const viewport = getViewportFn() || { width: 0, height: 0 };
-    const targetNode = element;
-    const pseudoStates = pseudoStatesFor(element);
-    const resolveOptions = { viewport };
-    if (pseudoStates !== undefined) resolveOptions.pseudoStates = pseudoStates;
-    // Polling contract: every call re-resolves against the live document so
-    // inline style, class and attribute mutations since the last call are
-    // visible immediately. The resolver cache would otherwise serve the
-    // entry computed for an earlier tree state (its dirty flags are only
-    // maintained by explicit resolveDirty plumbing). Invalidating the
-    // target subtree is cheap relative to a full rebuild and mirrors the
-    // forced-reflow semantics browsers apply on computed-style reads.
-    // Freshness gate (M60): when the document reports no pending dirty
-    // records, the target node itself is also unmutated (pending dirty
-    // records are exactly the mutation channel for inline style, class
-    // and attribute edits, and flushPendingDirty above already delivered
-    // any that existed through the single dirty channel), so the
-    // resolver's own input snapshots revalidate the cached entry in
-    // _resolveElementInternal without a forced invalidation. Any pending
-    // dirty record keeps the old unconditional invalidate. The resolver
-    // cache also re-checks nodeMatchesInputs on every hit, so a direct
-    // node field poke that bypasses the dirty channel still misses the
-    // cache and recomputes. When the entry probe already saw a clean
-    // document that single probe is conclusive; after a flush the gate
-    // re-probes so it judges the post-flush state.
-    const docClean = !pendingDirty || !hasPendingDirty();
-    try {
-      if (resolver && typeof resolver.invalidate === 'function' && !docClean) {
-        resolver.invalidate(targetNode);
-      }
-    } catch {
-      // best effort: a read-only or foreign resolver keeps its own caching
-    }
-
-    let entry = null;
-    let originEntry = null;
-    try {
-      if (pseudoName) {
-        originEntry = resolver && resolver._resolveNodeEntry
-          ? safeResolveEntry(resolver, targetNode, resolveOptions)
-          : null;
-        // Kernel resolver view: no `_resolveNodeEntry`, but `resolveNode`
-        // returns the origin element's 128-word v2 row. Adapt it so a pseudo
-        // without a matching rule still inherits font-size/color from its
-        // originating element.
-        if (!originEntry && resolver && typeof resolver.resolveNode === 'function'
-          && typeof resolver.getStyleRecordV2 === 'function') {
-          try {
-            const originRecord = resolver.resolveNode(targetNode, resolveOptions);
-            if (originRecord) {
-              originEntry = { node: targetNode, record: originRecord, effective: null, rawCustom: null };
-            }
-          } catch {
-            originEntry = null;
-          }
-        }
-        if (originEntry && isStyleRecordV2Row(originEntry.record)) {
-          originEntry = adaptV2ResolverEntry(originEntry, resolver, targetNode, null, resolveOptions, viewport);
-        }
-        entry = resolvePseudoEntryFor(resolver, targetNode, pseudoName, resolveOptions, originEntry);
-        if (entry) {
-          if (!entry.node) entry = { ...entry, node: targetNode };
-          if (originEntry) {
-            if (!entry.rawCustom) entry = { ...entry, rawCustom: originEntry.rawCustom };
-            if (!Number.isFinite(entry.fontSize)) entry = { ...entry, fontSize: originEntry.fontSize };
-            if (!Number.isFinite(entry.rootFontSizeForChildren)) {
-              entry = { ...entry, rootFontSizeForChildren: originEntry.rootFontSizeForChildren };
-            }
-            if (!entry.color) entry = { ...entry, color: originEntry.color };
-          }
-        }
-      } else {
-        entry = resolver && resolver._resolveNodeEntry
-          ? safeResolveEntry(resolver, targetNode, resolveOptions)
-          : null;
-        if (!entry) {
-          const record = resolver && typeof resolver.resolveNode === 'function'
-            ? resolver.resolveNode(targetNode, resolveOptions)
-            : null;
-          entry = record ? { node: targetNode, record, effective: null, rawCustom: null } : null;
-        }
-        originEntry = entry;
-      }
-    } catch {
-      entry = null;
-    }
-
-    if (!entry) {
-      // Unresolvable node (detached foreign element): element snapshots carry
-      // inline declarations plus initial values; pseudo snapshots never copy
-      // the originating element's own inline declarations.
-      let record = null;
-      try {
-        record = resolver && typeof resolver.resolveNode === 'function'
-          ? resolver.resolveNode(targetNode, resolveOptions)
-          : null;
-      } catch {
-        record = null;
-      }
-      entry = {
-        node: targetNode,
-        record: pseudoName ? null : record,
-        effective: new Map(),
-        rawCustom: new Map(),
-        fontSize: 16,
-        rootFontSizeForChildren: 16,
-        color: { r: 0, g: 0, b: 0, a: 1 },
-      };
-      if (!pseudoName) {
-        const inline = readInlineEffective(element);
-        entry.effective = inline;
-        const rawCustom = new Map();
-        for (const [key, value] of inline.entries()) {
-          if (key.startsWith('--')) rawCustom.set(key, value);
-        }
-        entry.rawCustom = rawCustom;
-      }
-      originEntry = entry;
-    }
-
-    // Default kernel style mode: the resolver view returns 128-word
-    // StyleRecord v2 rows; project them to the legacy v1 record and lift the
-    // v2 side channels onto the entry the snapshot builder consumes.
-    if (entry && isStyleRecordV2Row(entry.record)) {
-      entry = adaptV2ResolverEntry(entry, resolver, targetNode, pseudoName, resolveOptions, viewport);
-      if (pseudoName) {
-        if (!originEntry || !originEntry.record) {
-          let originRecord = null;
-          try {
-            originRecord = resolver && typeof resolver.resolveNode === 'function'
-              ? resolver.resolveNode(targetNode, resolveOptions)
-              : null;
-          } catch {
-            originRecord = null;
-          }
-          if (originRecord) {
-            originEntry = adaptV2ResolverEntry(
-              { node: targetNode, record: originRecord, effective: null, rawCustom: null },
-              resolver,
-              targetNode,
-              null,
-              resolveOptions,
-              viewport,
-            );
-          }
-        } else if (isStyleRecordV2Row(originEntry.record)) {
-          originEntry = adaptV2ResolverEntry(originEntry, resolver, targetNode, null, resolveOptions, viewport);
-        }
-        if (originEntry) {
-          if (!entry.rawCustom) entry = { ...entry, rawCustom: originEntry.rawCustom };
-          if (!Number.isFinite(entry.fontSize)) entry = { ...entry, fontSize: originEntry.fontSize };
-          if (!Number.isFinite(entry.rootFontSizeForChildren)) {
-            entry = { ...entry, rootFontSizeForChildren: originEntry.rootFontSizeForChildren };
-          }
-          if (!entry.color) entry = { ...entry, color: originEntry.color };
-        }
-      } else {
-        originEntry = entry;
-      }
-    }
-
-    const resolverTables = resolver && resolver._tables ? resolver._tables : null;
-    const sideTables = resolverTables
-      ? { transforms: resolverTables.transforms }
-      : null;
-    const entryView = entry.sideTables
-      ? entry
-      : { ...entry, sideTables, tables: resolverTables };
-    if (!pseudoName && !entryView.effective && entryView.node) {
-      const inline = readInlineEffective(entryView.node);
-      if (inline.size > 0 && !(entry instanceof Object && entry.effective instanceof Map)) {
-        entryView.effective = inline;
-      }
-    }
-
-    let parentEntry = null;
-    let parentCustomChain = null;
-    try {
-      if (pseudoName && originEntry) {
-        // A pseudo-element inherits custom properties from its
-        // originating element, whose own keyword winners resolve
-        // against the element's parent chain.
-        parentEntry = originEntry;
-        const originParent = targetNode && targetNode.parentNode ? targetNode.parentNode : null;
-        parentCustomChain = originParent
-          ? parentCustomChainFor(originParent, resolver, resolveOptions, safeResolveEntry)
-          : [];
-      } else {
-        const parentNode = targetNode && targetNode.parentNode ? targetNode.parentNode : null;
-        parentEntry = parentNode
-          ? safeResolveEntry(resolver, parentNode, resolveOptions)
-          : null;
-        parentCustomChain = parentNode && parentNode.parentNode
-          ? parentCustomChainFor(parentNode.parentNode, resolver, resolveOptions, safeResolveEntry)
-          : [];
-      }
-    } catch {
-      parentEntry = null;
-      parentCustomChain = null;
-    }
-
-    const data = buildSnapshotValues({
-      entry: entryView,
-      originEntry: pseudoName ? originEntry : entryView,
-      parentEntry,
-      parentCustomChain,
-      pseudoName,
-      contentInfo: pseudoName ? readPseudoContentInfo(resolver, targetNode, pseudoName, resolveOptions, entryView) : null,
-      viewport,
-      targetElement: element,
-      layoutOfFn,
-    });
-    return new ComputedStyleSnapshot(data);
-  }
-
   // Per-service resolver context pool (M60): the resolver ctx object,
   // counters and visited set are per-call scratch (the resolver reads
   // counters/visited synchronously during _resolveNodeEntry and never
@@ -3409,7 +2668,6 @@ export function createComputedStyleService(options = {}) {
     pooledResolver = null;
     pooledCtxs = [];
   }
-
   function safeResolveEntry(resolver, node, resolveOptions) {
     if (!resolver) return null;
     let acquired = null;
@@ -3423,129 +2681,191 @@ export function createComputedStyleService(options = {}) {
     }
   }
 
-  function makeResolverCtx(resolver, resolveOptions) {
-    if (!resolver) return null;
-    // Pseudo resolution borrows the same pooled contexts; the caller
-    // passes `ctx` straight into the resolver and never returns it, so
-    // it must not be released back into the pool: used once and dropped.
-    return acquireResolverCtx(resolver, resolveOptions).ctx;
-  }
-
-  function resolvePseudoEntryFor(resolver, node, pseudoName, resolveOptions, originEntry) {
-    if (!resolver) return null;
-    let pseudoRecord = null;
-    if (typeof resolver.resolvePseudo === 'function') {
-      pseudoRecord = resolver.resolvePseudo(node, pseudoName, resolveOptions);
-    }
-    if (pseudoRecord) {
-      const cached = lookupEntry(resolver, node, pseudoName);
-      if (cached && cached.record) return cached;
-      if (typeof resolver._resolvePseudoEntry === 'function') {
-        const viaInternal = resolver._resolvePseudoEntry(node, pseudoName, resolveOptions);
-        if (viaInternal) return viaInternal;
-      }
-      return {
-        node,
-        pseudoElement: pseudoName,
-        record: pseudoRecord,
-        effective: null,
-        rawCustom: originEntry ? originEntry.rawCustom : null,
-        fontSize: originEntry ? originEntry.fontSize : 16,
-        rootFontSizeForChildren: originEntry ? originEntry.rootFontSizeForChildren : 16,
-        color: originEntry ? originEntry.color : null,
-      };
-    }
-    // No pseudo rule matched this element/pseudo pair: compute an entry that
-    // cascades ONLY pseudo rules (none matched) and inherits from the origin
-    // element, rather than copying the element's non-inherited styles.
-    if (originEntry && typeof resolver._computeEntryMemoized === 'function') {
-      try {
-        const ctx = makeResolverCtx(resolver, resolveOptions);
-        const pseudoKey = typeof originEntry.pseudoKey === 'string' ? originEntry.pseudoKey : '';
-        const computed = resolver._computeEntryMemoized(node, originEntry, ctx, pseudoKey, pseudoName, undefined);
-        if (computed && computed.record) return computed;
-      } catch {
-        // fall through to inherited-only synthesis below
-      }
-    }
-    if (originEntry) {
-      const inherited = originEntry.inheritedEffective instanceof Map
-        ? new Map(originEntry.inheritedEffective)
-        : new Map();
-      if (!inherited.has('color') && originEntry.color) {
-        inherited.set('color', fmtColor(originEntry.color));
-      }
-      if (!inherited.has('font-size') && Number.isFinite(originEntry.fontSize)) {
-        inherited.set('font-size', fmtPx(originEntry.fontSize));
-      }
-      return {
-        node,
-        pseudoElement: pseudoName,
-        // Kernel mode: no `_computeEntryMemoized`; synthesize an
-        // inherited-only record (defaults + inherited slots copied from the
-        // origin element) so every inherited property matches the JS oracle.
-        record: inheritedPseudoRecordFrom(originEntry),
-        effective: inherited,
-        rawCustom: originEntry.rawCustom instanceof Map ? new Map(originEntry.rawCustom) : new Map(),
-        fontSize: originEntry.fontSize,
-        rootFontSizeForChildren: originEntry.rootFontSizeForChildren,
-        color: originEntry.color,
-        whiteSpace: originEntry.whiteSpace,
-        wordBreak: originEntry.wordBreak,
-        overflowWrap: originEntry.overflowWrap,
-        fontFamily: originEntry.fontFamily,
-        textShadow: Array.isArray(originEntry.textShadow) ? originEntry.textShadow : undefined,
-        boxExtras: inheritedPseudoBoxExtras(originEntry.boxExtras),
-      };
-    }
-    return null;
-  }
-
-  function readPseudoContentInfo(resolver, node, pseudoName, resolveOptions, entry) {
-    if (entry && entry.contentInfo && typeof entry.contentInfo === 'object') return entry.contentInfo;
-    if (resolver && typeof resolver.getPseudoContent === 'function') {
-      try {
-        const info = resolver.getPseudoContent(node, pseudoName, resolveOptions);
-        if (info && typeof info === 'object') return info;
-      } catch {
-        // best effort
-      }
-    }
-    return null;
-  }
-
-  function lookupEntry(resolver, node, pseudoName) {
+  // Resolve the node/pseudo on the borrowed resolver so its v2 row exists in
+  // the resolver's cache/snapshot. Fail-soft: the v2 row read decides. The JS
+  // StyleResolver is driven through its internal entry path with a pooled
+  // ctx (the same single-tree path the resolver itself uses); kernel-mode
+  // views expose `resolveNode` / `resolvePseudo` instead.
+  function resolveOne(resolver, node, pseudoName, resolveOptions) {
+    if (!resolver || typeof resolver !== 'object') return;
     try {
-      const byPseudo = resolver && resolver._pseudoCache ? resolver._pseudoCache.get(node) : null;
-      return byPseudo ? (byPseudo.get(pseudoName) || null) : null;
+      if (pseudoName) {
+        if (typeof resolver.resolvePseudo === 'function') {
+          resolver.resolvePseudo(node, pseudoName, resolveOptions);
+        }
+      } else if (typeof resolver._resolveNodeEntry === 'function') {
+        safeResolveEntry(resolver, node, resolveOptions);
+      } else if (typeof resolver.resolveNode === 'function') {
+        resolver.resolveNode(node, resolveOptions);
+      }
+    } catch {
+      // a resolver error leaves the row absent: the snapshot fails closed
+    }
+  }
+
+  // Read and strictly validate the 128-word StyleRecord v2 row. Returns the
+  // canonical 128-word view, or null when the resolver has no v2 row, the row
+  // is malformed, or the strict decode contract rejects it (fail closed).
+  function readV2Row(resolver, node, pseudoName) {
+    if (!resolver || typeof resolver.getStyleRecordV2 !== 'function') return null;
+    let row = null;
+    try {
+      row = pseudoName ? resolver.getStyleRecordV2(node, pseudoName) : resolver.getStyleRecordV2(node);
+    } catch {
+      row = null;
+    }
+    if (!(row instanceof Uint32Array) || row.length < STYLE_RECORD_V2_STRIDE_WORDS) return null;
+    const words = row.length === STYLE_RECORD_V2_STRIDE_WORDS
+      ? row
+      : row.subarray(0, STYLE_RECORD_V2_STRIDE_WORDS);
+    try {
+      decodeStyleRecordV2Strict(words);
+    } catch {
+      return null;
+    }
+    return words;
+  }
+
+  function readSideTables(resolver) {
+    if (!resolver || typeof resolver.getStyleRecordV2SideTables !== 'function') return null;
+    try {
+      const tables = resolver.getStyleRecordV2SideTables();
+      return tables && typeof tables === 'object' ? tables : null;
     } catch {
       return null;
     }
   }
 
-  function readInlineEffective(node) {
-    const out = new Map();
-    const styleObj = safeNodeStyle(node);
-    if (!styleObj) return out;
+  function readPseudoContent(resolver, node, pseudoName, resolveOptions) {
+    if (!resolver || typeof resolver.getPseudoContent !== 'function') return null;
     try {
-      if (typeof styleObj._entriesArray === 'function') {
-        for (const item of styleObj._entriesArray()) {
-          if (item && typeof item[0] === 'string') {
-            out.set(normalizePropName(item[0]), String(item[1]));
-          }
-        }
-        return out;
+      const info = resolver.getPseudoContent(node, pseudoName, resolveOptions);
+      return info && typeof info === 'object' ? info : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function computeCustomFor(resolver, element, pseudoName, resolveOptions) {
+    const ancestors = resolver
+      ? ancestorCustomChain(resolver, element.parentNode, resolveOptions, resolveOne)
+      : [];
+    let rawCustom = resolver ? peekRawCustom(resolver, element, pseudoName) : null;
+    let parentComputed = ancestors[0] || null;
+    if (pseudoName) {
+      const originRaw = resolver ? peekRawCustom(resolver, element, null) : null;
+      if (!rawCustom && originRaw) rawCustom = originRaw;
+      if (originRaw) {
+        const originComputed = computeCustomValues(originRaw, ancestors[0] || null, undefined, ancestors);
+        parentComputed = originComputed;
       }
-      if (typeof styleObj.getPropertyValue === 'function') {
-        for (const prop of COMPUTED_STYLE_PROPERTIES) {
-          const value = styleObj.getPropertyValue(prop);
-          if (value) out.set(prop, String(value));
-        }
+    }
+    const custom = computeCustomValues(rawCustom, parentComputed, undefined, ancestors);
+    // A resolver-produced rawCustom map already carries the winning cascade
+    // declarations (inline included, with CSS-wide keyword winners already
+    // applied). Re-merging inline values into names missing from that map
+    // would resurrect declarations that lost to an `!important` keyword
+    // winner (`initial`, or `inherit`/`unset` with no inherited value),
+    // which the resolver represents by omitting the name. Only synthesize from
+    // inline style when the entry carries no winner map at all.
+    if (!rawCustom) {
+      const inlineNode = pseudoName ? element : element;
+      const inlineCustom = readInlineCustomMap(inlineNode);
+      if (inlineCustom.size > 0) {
+        const inlineComputed = computeCustomValues(inlineCustom, parentComputed, inlineCustom);
+        for (const name of Object.keys(inlineComputed)) custom[name] = inlineComputed[name];
+      }
+    }
+    return custom;
+  }
+
+  function computeStyleFor(element, pseudoElement) {
+    if (!isElementNode(element)) {
+      throw new TypeError('getComputedStyle requires an Element');
+    }
+    const pseudoName = normalizePseudoArgument(pseudoElement);
+    const pendingDirty = hasPendingDirty();
+    flushPendingDirty(pendingDirty);
+    const resolver = activeResolver();
+    const viewport = viewportDims(getViewportFn());
+    const pseudoStates = pseudoStatesFor(element);
+    const resolveOptions = { viewport };
+    if (pseudoStates !== undefined) resolveOptions.pseudoStates = pseudoStates;
+    // Polling contract: every call re-resolves against the live document so
+    // inline style, class and attribute mutations since the last call are
+    // visible immediately. A clean document skips the forced invalidation
+    // (the resolver's own input snapshots revalidate cached entries); any
+    // pending dirty record keeps the unconditional invalidate.
+    const docClean = !pendingDirty || !hasPendingDirty();
+    try {
+      if (resolver && typeof resolver.invalidate === 'function' && !docClean) {
+        resolver.invalidate(element);
       }
     } catch {
-      // best effort
+      // best effort: a read-only or foreign resolver keeps its own caching
     }
-    return out;
+
+    let row = null;
+    let originRow = null;
+    if (resolver) {
+      if (pseudoName) {
+        resolveOne(resolver, element, pseudoName, resolveOptions);
+        row = readV2Row(resolver, element, pseudoName);
+        if (!row) {
+          resolveOne(resolver, element, null, resolveOptions);
+          originRow = readV2Row(resolver, element, null);
+        }
+      } else {
+        resolveOne(resolver, element, null, resolveOptions);
+        row = readV2Row(resolver, element, null);
+      }
+    }
+    const sideTables = resolver ? readSideTables(resolver) : null;
+
+    let values;
+    let contentInfo = null;
+    if (row) {
+      let box = null;
+      if (resolver && typeof resolver.getComputedBox === 'function') {
+        try {
+          box = resolver.getComputedBox(element, pseudoName || undefined);
+        } catch {
+          box = null;
+        }
+        if (!box || typeof box !== 'object') box = null;
+      }
+      if (!box) box = decodeComputedBox(row, sideTables);
+      values = buildValuesFromV2(row, sideTables, viewport, box);
+      if (pseudoName) contentInfo = readPseudoContent(resolver, element, pseudoName, resolveOptions);
+    } else {
+      // No usable v2 row (unresolved node, resolver-less host, row rejected
+      // by the strict decode contract): fail closed to the v2/default table.
+      values = initialValuesObject();
+      if (pseudoName) {
+        contentInfo = readPseudoContent(resolver, element, pseudoName, resolveOptions);
+        if (originRow) {
+          const originBox = decodeComputedBox(originRow, sideTables);
+          const originValues = buildValuesFromV2(originRow, sideTables, viewport, originBox);
+          applyInheritedFromOrigin(values, originValues);
+        }
+      }
+    }
+    values.content = contentCss(contentInfo, pseudoName);
+
+    // Transform percent resolution needs the live box context of the target
+    // element, which is only known here (layoutOf / node layout rect).
+    if (row) {
+      const transformRow = sideRowFor(row, sideTables, 'transforms');
+      const transformRecord = transformRecordFromRow(transformRow);
+      if (transformRecord) {
+        const dims = elementBoxDims(element, layoutOfFn);
+        const resolved = resolveTransformPercentMatrix(transformRecord, dims.width, dims.height);
+        values.transform = resolved ? formatMatrix(resolved) : 'none';
+      }
+    }
+
+    const custom = computeCustomFor(resolver, element, pseudoName, resolveOptions);
+    return new ComputedStyleSnapshot({ values, custom });
   }
 
   function attachResolver(resolver) {
@@ -3554,13 +2874,11 @@ export function createComputedStyleService(options = {}) {
     hasDetached = true;
     manualResolver = resolver;
     borrowedResolver = resolver;
-    discardPooledCtxs();
     return true;
   }
 
   function detachResolver() {
     manualResolver = null;
-    discardPooledCtxs();
     if (!hasDetached) {
       borrowedResolver = null;
       return;
