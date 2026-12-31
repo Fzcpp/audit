@@ -23,15 +23,15 @@ import {
   OVERFLOW_WRAP_KEYWORDS,
   WHITE_SPACE_KEYWORDS,
   WORD_BREAK_KEYWORDS,
-  parseColor,
-  parseFontStyle,
-  parseLength,
-  parseShadowList,
   resolveLength,
   splitTopLevel,
   splitValueTokens,
 } from '../air-style/values.mjs';
-import { ValueCoreAdapterError, resolveValueCoreAdapter } from '../air-style/value-core-adapter.mjs';
+import {
+  VALUE_CORE_ADAPTER_ERROR,
+  ValueCoreAdapterError,
+  resolveValueCoreAdapter,
+} from '../air-style/value-core-adapter.mjs';
 import {
   buildFilterState,
 } from '../air-composite/filters.mjs';
@@ -86,12 +86,24 @@ import {
 
 export { OBJECT_FIT, backdropBlurFromFilterChain, formatFontFamilyList, normalizeColor4, parseFontFamilyList, parseFontFamilyName } from './style-record-v2-normalize.mjs';
 
-// M521: when a value-core adapter provider is bound, color and length tokens
-// parse through the Rust values-parse kernel only: the adapter result is
-// returned directly (null for invalid CSS, `{ r, g, b, a }` / `{ value, unit }`
-// otherwise) and typed ValueCoreAdapterError throws propagate unchanged (fail
-// closed, no JS-oracle fallback). With no provider bound the original
-// values.mjs parsers run unchanged.
+// M521 / M546 / M564: color, length, shadow-list and font-style values parse
+// through the Rust kernel via the bound value-core adapter only (null for
+// invalid CSS, decoded value otherwise); typed ValueCoreAdapterError throws
+// propagate unchanged. Kernel-only (fail closed, no values.mjs parser
+// fallback): when no adapter is bound, `requireValueCoreAdapter` throws
+// ValueCoreAdapterError.
+function requireValueCoreAdapter(operation) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      `value core adapter: ${operation} requires a bound value core adapter (no JS parser fallback)`,
+      VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      { operation, reason: 'value-core-adapter-unbound' },
+    );
+  }
+  return adapter;
+}
+
 function adapterCurrentColorOption(currentColor) {
   if (currentColor === null || currentColor === undefined) return null;
   if (typeof currentColor === 'string') return currentColor;
@@ -111,27 +123,20 @@ function adapterCurrentColorOption(currentColor) {
   return null;
 }
 
-function parseColorViaKernelOrOracle(text, currentColor) {
-  const adapter = resolveValueCoreAdapter();
-  if (adapter !== null) {
-    const option = adapterCurrentColorOption(currentColor);
-    const parsed = option === null ? adapter.parseColor(text) : adapter.parseColor(text, { currentColor: option });
-    if (parsed === null || parsed === undefined) return null;
-    return { r: parsed.r, g: parsed.g, b: parsed.b, a: parsed.a };
-  }
-  return parseColor(text, currentColor);
+function parseColorViaValueCore(text, currentColor) {
+  const adapter = requireValueCoreAdapter('parseColor');
+  const option = adapterCurrentColorOption(currentColor);
+  const parsed = option === null ? adapter.parseColor(text) : adapter.parseColor(text, { currentColor: option });
+  if (parsed === null || parsed === undefined) return null;
+  return { r: parsed.r, g: parsed.g, b: parsed.b, a: parsed.a };
 }
 
-function parseLengthViaKernelOrOracle(text) {
-  const adapter = resolveValueCoreAdapter();
-  if (adapter !== null) {
-    const parsed = adapter.parseLength(text);
-    if (parsed === null || parsed === undefined) return null;
-    const out = { value: parsed.value, unit: parsed.unit };
-    if (parsed.expression !== undefined) out.expression = parsed.expression;
-    return out;
-  }
-  return parseLength(text);
+function parseLengthViaValueCore(text) {
+  const parsed = requireValueCoreAdapter('parseLength').parseLength(text);
+  if (parsed === null || parsed === undefined) return null;
+  const out = { value: parsed.value, unit: parsed.unit };
+  if (parsed.expression !== undefined) out.expression = parsed.expression;
+  return out;
 }
 
 // M1474: CSS `mix-blend-mode` / `isolation` group isolation. The accepted
@@ -232,7 +237,7 @@ export function resolveBlendIsolationForStyle(style, nodeId) {
   return { mixBlendMode, isolation };
 }
 
-// M1461: adapt one canonical air-style `parseShadowList` layer record
+// M1461: adapt one canonical `parseShadowList` kernel layer record
 // (`{ offsetX, offsetY, blur, spread, color: { r, g, b, a }, inset }`) to the
 // runtime shadow layer shape (`{ x, y, blur, spread, color: [r, g, b, a],
 // inset }`). Geometry is finitized with blur clamped >= 0 and color channels
@@ -255,9 +260,10 @@ export function canonicalShadowLayerToRuntimeLayer(layer) {
 }
 
 // CSS `text-shadow` declaration strings (`0 0 36px rgba(255, 203, 99, .18)`,
-// `0 0 28px rgba(...), 0 4px 0 rgba(...)`, `none`) normalize through
-// air-style's canonical `parseShadowList` owner. The static normalizer has no
-// layout context, so only px lengths resolve (relative units reject the
+// `0 0 28px rgba(...), 0 4px 0 rgba(...)`, `none`) normalize through the bound
+// value core adapter's kernel `parseShadowList` only (unbound throws typed
+// `ValueCoreAdapterError`; kernel faults propagate). The static normalizer has
+// no layout context, so only px lengths resolve (relative units reject the
 // declaration), matching the animated endpoint parser. Spread/inset reject
 // the declaration (CSS text-shadow has neither). Layered `{ x, y, blur,
 // color }` output keeps the blur radius intact for glyph items and the
@@ -267,10 +273,8 @@ function parseTextShadowCssString(raw) {
   if (!text || text.toLowerCase() === 'none') return [];
   let parsed = null;
   try {
-    const adapter = resolveValueCoreAdapter();
-    parsed = adapter !== null
-      ? adapter.parseShadowList(text, { currentColor: { r: 0, g: 0, b: 0, a: 1 } })
-      : parseShadowList(text, { currentColor: { r: 0, g: 0, b: 0, a: 1 } });
+    parsed = requireValueCoreAdapter('parseShadowList')
+      .parseShadowList(text, { currentColor: { r: 0, g: 0, b: 0, a: 1 } });
   } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
     return [];
@@ -301,7 +305,8 @@ function parseTextShadowCssString(raw) {
 // normalizeColor4 (string colors rejected inside layer objects, like
 // normalizeTextStrokeRecord). Returns [] for absent/malformed input; layers
 // with non-finite geometry or a fully transparent/unparseable color are
-// dropped. Never throws.
+// dropped. CSS strings require a bound value core adapter: unbound parsing or
+// typed `ValueCoreAdapterError` kernel faults throw instead of returning [].
 export function normalizeTextShadowLayers(raw) {
   if (raw === null || raw === undefined) return [];
   if (typeof raw === 'string') return parseTextShadowCssString(raw);
@@ -387,10 +392,7 @@ function normalizeBoxKeyword(value, allowed) {
 
 function normalizeBoxFontStyle(value) {
   if (typeof value !== 'string') return null;
-  const low = value.trim().toLowerCase();
-  if (low === 'normal' || low === 'italic' || low === 'oblique') return low;
-  const adapter = resolveValueCoreAdapter();
-  const parsed = adapter !== null ? adapter.parseFontStyle(value) : parseFontStyle(value);
+  const parsed = requireValueCoreAdapter('parseFontStyle').parseFontStyle(value);
   return parsed === 'normal' || parsed === 'italic' || parsed === 'oblique' ? parsed : null;
 }
 
@@ -484,7 +486,7 @@ function parseRadiusLengthToken(token, percentBase, lengthCtx) {
   const t = String(token).trim().toLowerCase();
   if (t === '') return null;
   if (t === '0') return 0;
-  const len = parseLengthViaKernelOrOracle(t);
+  const len = parseLengthViaValueCore(t);
   if (!len) return null;
   const needsBase = len.unit === '%'
     || (len.unit === 'calc' && typeof len.expression === 'string' && len.expression.includes('%'));
@@ -1166,7 +1168,7 @@ function parseDecorationColorToken(token, currentColor) {
     const current = normalizeColor4(currentColor, null);
     return current ? current.slice() : null;
   }
-  const parsed = parseColorViaKernelOrOracle(t, normalizeColor4(currentColor, null)
+  const parsed = parseColorViaValueCore(t, normalizeColor4(currentColor, null)
     ? { r: currentColor[0], g: currentColor[1], b: currentColor[2], a: currentColor[3] }
     : currentColor);
   if (parsed && typeof parsed === 'object') {
@@ -1191,7 +1193,7 @@ function parseDecorationLengthToken(token, fontSize, rootFontSize, options = {})
   } else if (typeof token === 'string') {
     const t = stripImportantSuffix(token).toLowerCase();
     if (!t || t === 'auto' || t === 'from-font') return null;
-    const len = parseLengthViaKernelOrOracle(t);
+    const len = parseLengthViaValueCore(t);
     if (!len || len.unit === 'auto' || len.unit === 'none') return null;
     value = resolveLength(len, {
       parentFontSize: fontSize,
@@ -1275,6 +1277,8 @@ function applyDeclarationText(text, onProperty) {
  * or null for auto). Accepts shorthand strings (including `none` alone), declaration
  * strings (`text-decoration-line: ...`), pre-shaped `{ lines }` records, and longhand
  * fields (camelCase or kebab; longhands win over shorthand as in the CSS cascade).
+ * Color and length tokens parse through the bound value core adapter only:
+ * unbound parsing or typed `ValueCoreAdapterError` kernel faults throw.
  */
 export function normalizeTextDecoration(raw, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -1517,7 +1521,8 @@ export function normalizeTextDecoration(raw, options = {}) {
       thickness: resolvedThickness,
       offset,
     }, meta);
-  } catch (_e) {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return null;
   }
 }
@@ -1538,7 +1543,8 @@ function textDecorationFromFields(source, fontSize, rootFontSize, baseColor) {
       return normalizeTextDecoration(record, { fontSize: fontPx, rootFontSize: rootPx, currentColor: baseColor });
     }
     return normalizeTextDecoration(source, { fontSize: fontPx, rootFontSize: rootPx, currentColor: baseColor });
-  } catch (_e) {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return null;
   }
 }
@@ -1575,7 +1581,8 @@ function selectionColorValue(value, currentColor) {
       return parsed === undefined ? null : parsed;
     }
     return normalizeColor4(value, null);
-  } catch (_e) {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return null;
   }
 }
@@ -1589,7 +1596,8 @@ export function cloneSelectionStyle(record) {
     const color = record.color !== undefined ? selectionColorValue(record.color, null) : null;
     if (!backgroundColor && !color) return null;
     return { backgroundColor, color };
-  } catch (_e) {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return null;
   }
 }
@@ -1601,10 +1609,11 @@ export function cloneSelectionStyle(record) {
  * the `background` shorthand), a declaration record
  * (`{ backgroundColor | 'background-color' | background, color, … }`), or a
  * wrapper carrying `selectionStyle` / `'::selection'` / `selection`. Colors
- * accept CSS strings (via the decoration color parser, `currentColor`
+ * accept CSS strings (via the kernel decoration color parser, `currentColor`
  * resolved through `options.currentColor`) and array/object RGBA forms.
- * Returns null when neither channel declares a usable color; never throws
- * on hostile getters.
+ * Returns null when neither channel declares a usable color; hostile getters
+ * degrade to null, while unbound value-core parsing or typed
+ * `ValueCoreAdapterError` kernel faults throw (fail closed).
  */
 export function normalizeSelectionStyle(raw, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -1651,7 +1660,8 @@ export function normalizeSelectionStyle(raw, options = {}) {
     ]), currentColor);
     if (!backgroundColor && !color) return null;
     return { backgroundColor, color };
-  } catch (_e) {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return null;
   }
 }
@@ -1676,7 +1686,8 @@ function selectionStyleFromFields(source, currentColor) {
     const color = selectionColorValue(source.selectionColor, currentColor);
     if (!backgroundColor && !color) return null;
     return { backgroundColor, color };
-  } catch (_e) {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return null;
   }
 }
@@ -2107,17 +2118,17 @@ export function normalizeTransformOriginRecord(raw) {
 
 // True when a box-shadow / text-shadow value carries a percentage in a length
 // position (a bare `10%` token or a `calc()/clamp()/min()/max()` length
-// containing `%`). Kept (M1461) as a spec guard around air-style
-// `parseShadowList`: its lengthCtx resolution accepts `%` lengths even though
+// containing `%`). Kept (M1461) as a spec guard around canonical shadow-list
+// parsing: its lengthCtx resolution accepts `%` lengths even though
 // CSS Backgrounds 3 / Text Decoration 3 forbid percentages in shadow <length>
-// slots, so the animated parser rejects them here. Uses the canonical
-// values.mjs tokenizer + parseLength (routed through the bound value-core
-// adapter when one is present); percentages inside color functions stay one
-// token and parseColor owns them.
+// slots, so the animated parser rejects them here. Uses `splitTopLevel` /
+// `splitValueTokens` tokenization and `parseLength` through the bound value-core
+// adapter (kernel-only: unbound throws `ValueCoreAdapterError`); percentages
+// inside color functions stay one token and the color parser owns them.
 export function shadowHasPercentageLength(text) {
   for (const layerText of splitTopLevel(text, ',')) {
     for (const tok of splitValueTokens(layerText.trim())) {
-      const len = parseLengthViaKernelOrOracle(tok);
+      const len = parseLengthViaValueCore(tok);
       if (!len) continue;
       if (len.unit === '%') return true;
       if (len.unit === 'calc' && len.expression && len.expression.includes('%')) return true;
@@ -2343,7 +2354,8 @@ function mergeBoxExtrasFields(explicit, extras, options) {
   if (textOverflow === null && extras && typeof extras === 'object' && !Array.isArray(extras)) {
     try {
       textOverflow = textOverflowFromStyleFields(extras);
-    } catch (_textOverflowError) {
+    } catch (error) {
+      if (error instanceof ValueCoreAdapterError) throw error;
       textOverflow = null;
     }
   }
@@ -2353,7 +2365,8 @@ function mergeBoxExtrasFields(explicit, extras, options) {
       const fontSizeHint = explicit.fontSizeHint;
       const hintColor = explicit.colorHint !== undefined ? explicit.colorHint : null;
       textDecoration = textDecorationFromFields(extras, fontSizeHint, explicit.rootFontSizeHint, hintColor);
-    } catch (_decorationError) {
+    } catch (error) {
+      if (error instanceof ValueCoreAdapterError) throw error;
       textDecoration = null;
     }
   }
@@ -2363,7 +2376,8 @@ function mergeBoxExtrasFields(explicit, extras, options) {
   if (selectionStyle === null && extras && typeof extras === 'object' && !Array.isArray(extras)) {
     try {
       selectionStyle = selectionStyleFromFields(extras, null);
-    } catch (_selectionError) {
+    } catch (error) {
+      if (error instanceof ValueCoreAdapterError) throw error;
       selectionStyle = null;
     }
   }
@@ -2463,7 +2477,8 @@ function explicitBoxFieldsFromStyle(s) {
     selectionStyle: (() => {
       try {
         return selectionStyleFromFields(s, normalizeColor4(s.color !== undefined ? s.color : s.textColor, DEFAULT_COLOR));
-      } catch (_selectionError) {
+      } catch (error) {
+        if (error instanceof ValueCoreAdapterError) throw error;
         return null;
       }
     })(),
@@ -2532,7 +2547,8 @@ export function mergeV2HostExtrasFields(style, extras, words) {
       const hintColor = Array.isArray(style.color) ? style.color : null;
       const decoded = textDecorationFromFields(extras, fontSizeHint, DEFAULT_ROOT_FONT_SIZE, hintColor);
       if (decoded !== null && decoded !== undefined) style.textDecoration = decoded;
-    } catch (_decorationError) {
+    } catch (error) {
+      if (error instanceof ValueCoreAdapterError) throw error;
       // Keep the v2 default when extras textDecoration cannot be normalized.
     }
   }
@@ -2540,7 +2556,8 @@ export function mergeV2HostExtrasFields(style, extras, words) {
     try {
       const decoded = selectionStyleFromFields(extras, null);
       if (decoded !== null && decoded !== undefined) style.selectionStyle = decoded;
-    } catch (_selectionError) {
+    } catch (error) {
+      if (error instanceof ValueCoreAdapterError) throw error;
       // Keep the v2 default when extras selectionStyle cannot be normalized.
     }
   }
@@ -2552,7 +2569,8 @@ export function mergeV2HostExtrasFields(style, extras, words) {
     let box = null;
     try {
       box = normalizeBoxExtras(extras);
-    } catch (_boxError) {
+    } catch (error) {
+      if (error instanceof ValueCoreAdapterError) throw error;
       box = null;
     }
     if (box) {
@@ -3280,7 +3298,8 @@ export function resolveDecorationForPaint(rawValue, styleRecord, fontSize, rootF
       }
       return fromStyle;
     }
-  } catch (_e) {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return cloneTextDecoration(inheritedRecord);
   }
   return cloneTextDecoration(inheritedRecord);
