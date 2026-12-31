@@ -29,6 +29,11 @@ import {
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+import {
   buildLayoutCallContext,
   createResolverLayoutHooks,
 } from '../../src/air-assembly/layout-options.mjs';
@@ -53,13 +58,22 @@ const INLINE_CORE_ADAPTER = createInlineCoreAdapter({
   exports: CORE_V5_EXPORTS,
   memory: CORE_V5_EXPORTS.memory,
 });
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: CORE_V5_EXPORTS,
+  memory: CORE_V5_EXPORTS.memory,
+});
+const VALUE_CORE_PROVIDER = () => VALUE_CORE_ADAPTER;
 let priorInlineProvider = null;
+let priorValueCoreProvider = null;
 before(() => {
   priorInlineProvider = getInlineCoreAdapterProvider();
   setInlineCoreAdapterProvider(INLINE_CORE_ADAPTER);
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(VALUE_CORE_PROVIDER);
 });
 after(() => {
   setInlineCoreAdapterProvider(priorInlineProvider);
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
 });
 
 function findByTag(node, tag) {
