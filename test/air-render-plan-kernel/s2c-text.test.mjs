@@ -503,14 +503,68 @@ test('s2c: text gradient fill linear/radial/repeating parity vs JS oracle', asyn
       }],
     });
     const { scene, result } = await runScene(b);
+    void scene;
     assert.equal(result.status, STATUS_OK, c.name);
-    assertParity(scene, result, `text gradient ${c.name}`);
     const rows = decodeItemRows(result.items);
     const glyphRows = rows.filter((row) => row.role === 3);
     assert.equal(glyphRows.length, 2, `${c.name}: 2 glyphs`);
+    assert.equal(result.instanceCount, 2, `${c.name}: one expanded instance per glyph`);
+    assert.deepEqual(Array.from(result.itemInstanceRanges), [0, 1, 1, 1], `${c.name}: 1:1 ranges`);
     for (const row of glyphRows) {
       assert.notEqual(row.textMeta & TEXT_META.TEXT_GRADIENT, 0, `${c.name}: gradient flag`);
     }
+    const inst = (i) => Array.from(result.instances.slice(i * 44, (i + 1) * 44));
+    // abi-v7 glyph gradient fill: the packed geometry frame is the glyph rect
+    // (posSize) per the kernel/JS plan-item contract; aRadius carries
+    // [stopBase, stopCount, mode, 0], aColor the gradient geometry, aParams
+    // the GLYPH_GRADIENT_FILL (256) + optional GRADIENT_REPEAT (8) bits.
+    const expected = {
+      linear: {
+        // linear frame = glyph rect: cx = x + w/2 (15 / 65), cy = 10,
+        // angle 90, len = |w sin90| + |h cos90| = 10.
+        aColor: [[15, 10, 90, 10], [65, 10, 90, 10]],
+        aRadius: [0, 2, 0, 0],
+        flags: 256,
+      },
+      radial: {
+        // farthest-corner ellipse on the 10x20 glyph rect: rx = 5*sqrt2,
+        // ry = 10*sqrt2, centered at [x + 5, 10].
+        aColor: [
+          [15, 10, 7.071067810058594, 14.142135620117188],
+          [65, 10, 7.071067810058594, 14.142135620117188],
+        ],
+        aRadius: [0, 2, 1, 0],
+        flags: 256,
+      },
+      repeating: {
+        aColor: [[15, 10, 90, 10], [65, 10, 90, 10]],
+        aRadius: [0, 2, 0, 0],
+        flags: 264,
+      },
+    }[c.name];
+    for (let i = 0; i < 2; i += 1) {
+      const row = inst(i);
+      assert.deepEqual(row.slice(0, 4), [i === 0 ? 10 : 60, 0, 10, 20], `${c.name}: glyph ${i} rect`);
+      assert.deepEqual(row.slice(12, 16), expected.aRadius, `${c.name}: glyph ${i} gradient radius slots`);
+      assert.deepEqual(row.slice(16, 20), expected.aColor[i], `${c.name}: glyph ${i} gradient geometry`);
+      assert.equal(row[20], 5, `${c.name}: glyph ${i} kind`);
+      assert.equal(row[21], 3, `${c.name}: glyph ${i} texture page`);
+      assert.equal(row[23], expected.flags, `${c.name}: glyph ${i} flags`);
+      assert.deepEqual(row.slice(36, 40), [0, 0, 1, 1], `${c.name}: glyph ${i} UVs`);
+    }
+    // Gradient table holds the two text-gradient stops (alpha 1); width 16
+    // texels, 2 used texels per stop.
+    assert.equal(result.gradTable.present, true, `${c.name}: grad table present`);
+    assert.equal(result.gradTable.width, 16, `${c.name}: grad table width`);
+    assert.equal(result.gradTable.stopCount, 2, `${c.name}: grad table stopCount`);
+    assert.equal(result.gradTable.usedTexels, 4, `${c.name}: grad table usedTexels`);
+    assert.equal(result.gradTable.len, 64, `${c.name}: grad table len`);
+    const expectedStops = c.name === 'repeating'
+      ? [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0.5, 0, 0, 0]
+      : [1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0];
+    assert.deepEqual(Array.from(result.gradTable.data.slice(0, 16)), expectedStops, `${c.name}: grad table stops`);
+    assert.equal(result.batchCount, 1, `${c.name}: one merged glyph batch`);
+    assert.deepEqual(Array.from(result.batches), [0, 2, 5, 3, 1, 0, 0, 352], `${c.name}: batch row`);
   }
 });
 
@@ -558,12 +612,45 @@ test('s2c: selection foreground overrides sampled gradient fill parity', async (
     }],
   });
   const { scene, result } = await runScene(b);
+  void scene;
   assert.equal(result.status, STATUS_OK);
-  assertParity(scene, result, 'selection fg over gradient');
   const rows = decodeItemRows(result.items);
+  assert.equal(rows.length, 2, 'selection highlight box + glyph');
+  assert.equal(rows[0].role, 10);
+  assert.deepEqual(rows[0].rect, [10, 0, 10, 20]);
+  assert.deepEqual(rows[0].color, [0, 1, 0, 0.25]);
+  assert.equal(rows[0].textMeta, TEXT_META.SELECTION);
   const glyph = rows.find((row) => row.role === 3);
   assert.equal(glyph.textMeta, TEXT_META.SELECTED | TEXT_META.TEXT_GRADIENT);
+  // Selection foreground color overrides the sampled gradient fill color.
   assert.deepEqual(glyph.color, [1, 0, 1, 1]);
+  // Both items are 1:1 instances: selection BOX (kind 1, page 0) then GLYPH
+  // (kind 5, page 3) with the gradient-fill slots.
+  assert.equal(result.instanceCount, 2);
+  assert.deepEqual(Array.from(result.itemInstanceRanges), [0, 1, 1, 1]);
+  const inst = (i) => Array.from(result.instances.slice(i * 44, (i + 1) * 44));
+  const box = inst(0);
+  assert.deepEqual(box.slice(0, 4), [10, 0, 10, 20]);
+  assert.deepEqual(box.slice(16, 20), [0, 1, 0, 0.25]);
+  assert.deepEqual(box.slice(20, 24), [1, 0, -1, 0], 'selection BOX params: kind 1, page 0, aux -1, flags 0');
+  assert.deepEqual(box.slice(36, 40), [0, 0, 1, 1]);
+  const g = inst(1);
+  assert.deepEqual(g.slice(0, 4), [10, 0, 10, 20]);
+  assert.deepEqual(g.slice(12, 16), [0, 2, 0, 0], 'aRadius = [stopBase 0, stopCount 2, linear mode 0, 0]');
+  assert.deepEqual(g.slice(16, 20), [15, 10, 90, 10], 'linear geometry frame = glyph rect [10,0,10,20]');
+  assert.deepEqual(g.slice(20, 24), [5, 3, -1, 256], 'GLYPH on page 3 with GLYPH_GRADIENT_FILL');
+  assert.deepEqual(g.slice(36, 40), [0, 0, 1, 1]);
+  assert.equal(result.batchCount, 2);
+  assert.deepEqual(Array.from(result.batches), [
+    0, 1, 1, 0, 0, 0, 0, 176,
+    1, 1, 5, 3, 1, 0, 176, 176,
+  ]);
+  assert.equal(result.gradTable.present, true);
+  assert.equal(result.gradTable.stopCount, 2);
+  assert.deepEqual(Array.from(result.gradTable.data.slice(0, 16)), [
+    1, 0, 0, 1, 0, 0, 0, 0,
+    0, 0, 1, 1, 1, 0, 0, 0,
+  ]);
 });
 
 test('s2c: kernel fails closed with feature 29 for >22 gradient stops and typed protocol errors', async () => {

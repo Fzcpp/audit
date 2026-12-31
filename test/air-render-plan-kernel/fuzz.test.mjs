@@ -15,6 +15,7 @@ import {
   SceneBuilder,
   STYLE_STRIDE_U32,
   TRANSFORM_STRIDE_U32,
+  assertGradTableParity,
   assertParity,
   buildReference,
   decodeBatchRows,
@@ -22,6 +23,8 @@ import {
   decodeItemRows,
   fround,
   loadKernel,
+  projectJsItem,
+  projectJsItemMatrix,
   runKernelTables,
   stageTables,
 } from './helpers.mjs';
@@ -538,6 +541,195 @@ for (let i = 0; i < 16; i += 1) {
   SCENE_SEEDS.push((0x9e3779b1 ^ Math.imul(i + 1, 0x85ebca6b)) >>> 0);
 }
 
+const GLYPH_STROKE_FLAG = 64;
+
+// abi-v7 kernel-side instance expansion model, independent of the JS
+// packer: GLYPH items with a visible fill and a paintable stroke split into
+// [hollow stroke copy, fill]; BOX items with non-uniform solid per-side
+// borders expand to [fill, top, bottom, left, right] (clamped bands, radii
+// split, strip position = boxPos + M * (dx, dy)); every other item is 1:1.
+function expectedInstanceCount(row) {
+  if (row.kind === 5) {
+    const stroke = row.textStroke;
+    if (stroke && stroke.width > 0 && stroke.color[3] > 0 && row.color[3] > 0) return 2;
+    return 1;
+  }
+  if ((row.kind === 1 || row.kind === 0) && Array.isArray(row.borderWidths) && (row.flags & 3) === 0) {
+    const w = row.borderWidths;
+    if (w[0] === w[1] && w[1] === w[2] && w[2] === w[3]) return 1;
+    if (!(w[0] > 0 || w[1] > 0 || w[2] > 0 || w[3] > 0)) return 1;
+    const [, , bw, bh] = row.rect;
+    if (!(bw > 0) || !(bh > 0)) return 1;
+    const top = Math.min(w[0], bh);
+    const bottom = Math.max(0, Math.min(w[2], bh - top));
+    const sideH = Math.max(0, bh - top - bottom);
+    const left = Math.min(w[3], bw);
+    const right = Math.min(w[1], Math.max(0, bw - left));
+    let n = 1;
+    if (w[0] > 0 && top > 0) n += 1;
+    if (w[2] > 0 && bottom > 0) n += 1;
+    if (w[3] > 0 && left > 0 && sideH > 0) n += 1;
+    if (w[1] > 0 && right > 0 && sideH > 0) n += 1;
+    return n;
+  }
+  return 1;
+}
+
+function expectedInstance(row, matrixRow, overrides = {}) {
+  const kind = Math.round(row.kind);
+  const pos = row.rect.map(fround);
+  const mat1 = matrixRow.matrix.slice(0, 4).map(fround);
+  const mat2 = [...matrixRow.matrix.slice(4, 6), ...matrixRow.origin].map(fround);
+  let radius = row.radius.map((v) => fround(Math.max(0, v)));
+  let radiusY = (row.radiusY ?? row.radius).map((v) => fround(Math.max(0, v)));
+  let flags = row.flags;
+  let aColor = row.color.map(fround);
+  let aExtra;
+  const shadowFlags = (flags & 3) !== 0;
+  if (overrides.aExtra !== undefined) aExtra = overrides.aExtra.slice();
+  else if (row.aExtra) aExtra = row.aExtra.map(fround);
+  else if (shadowFlags) aExtra = row.extra.map(fround);
+  else if (kind === 1 || kind === 0) aExtra = [fround(Math.max(0, row.extra[0])), 0, 0, 0];
+  else if (kind === 2) {
+    aExtra = [
+      fround(row.extra[0]),
+      fround(row.extra[1]),
+      fround(Math.min(64, Math.max(0, row.extra[2]))),
+      fround(row.extra[3]),
+    ];
+  } else if (kind === 3 || kind === 10) aExtra = row.extra.map(fround);
+  else aExtra = [0, 0, 0, 0];
+  let aBorder = row.borderColor.map(fround);
+  const aClip = row.clipRect ? row.clipRect.map(fround) : [0, 0, -1, 0];
+  let aUV;
+  if (kind === 3 || kind === 10) {
+    const uvr = row.uvRect ?? [0, 0, 0, 0];
+    aUV = [fround(uvr[0]), fround(uvr[1]), fround(uvr[2]), fround(uvr[3])];
+  } else {
+    const uv = row.uvRect ?? row.glyphUvs ?? [0, 0, 1, 1];
+    aUV = uv.map(fround);
+  }
+  if (overrides.color) aColor = overrides.color.map(fround);
+  if (overrides.borderColor) aBorder = overrides.borderColor.map(fround);
+  if (overrides.radius) radius = overrides.radius.map(fround);
+  if (overrides.radiusY) radiusY = overrides.radiusY.map(fround);
+  if (overrides.flags !== undefined) flags = overrides.flags;
+  if (overrides.pos) {
+    for (let i = 0; i < 4; i += 1) pos[i] = fround(overrides.pos[i]);
+  }
+  if (overrides.mat2) {
+    for (let i = 0; i < 4; i += 1) mat2[i] = fround(overrides.mat2[i]);
+  }
+  if (kind === 5 && !overrides.hollow) {
+    const stroke = row.textStroke;
+    if (stroke && stroke.width > 0 && stroke.color[3] > 0 && !shadowFlags) {
+      flags |= GLYPH_STROKE_FLAG;
+      aExtra = [fround(Math.min(stroke.width, 1024)), 1, 0, 0];
+      aBorder = stroke.color.map(fround);
+    }
+  }
+  const texPage = Math.max(0, Math.round(row.texOrAtlasPage));
+  const aux = Math.round(row.auxHandle);
+  return [
+    ...pos, ...mat1, ...mat2, ...radius, ...aColor,
+    kind, texPage, aux, flags,
+    ...aExtra, ...aBorder, ...aClip, ...aUV, ...radiusY,
+  ].map(fround);
+}
+
+function expectedStream(row, matrixRow) {
+  const count = expectedInstanceCount(row);
+  if (count === 1) return [expectedInstance(row, matrixRow)];
+  if (row.kind === 5) {
+    const hollow = expectedInstance(row, matrixRow, {
+      hollow: true,
+      color: [0, 0, 0, 0],
+      flags: (row.flags & ~(256 | 8)) | GLYPH_STROKE_FLAG,
+      aExtra: [Math.min(row.textStroke.width, 1024), 1, 0, 0],
+      borderColor: row.textStroke.color,
+    });
+    const fill = expectedInstance(row, matrixRow);
+    return [hollow, fill];
+  }
+  const fill = expectedInstance(row, matrixRow, { aExtra: [0, 0, 0, 0], flags: row.flags });
+  const [bx, by, bw, bh] = row.rect;
+  const w = row.borderWidths;
+  const top = Math.min(w[0], bh);
+  const bottom = Math.max(0, Math.min(w[2], bh - top));
+  const sideH = Math.max(0, bh - top - bottom);
+  const left = Math.min(w[3], bw);
+  const right = Math.min(w[1], Math.max(0, bw - left));
+  const m = matrixRow.matrix;
+  const strips = [];
+  const mk = (rect, radius, radiusY) => {
+    const dx = rect[0] - bx;
+    const dy = rect[1] - by;
+    const pos = [
+      bx + m[0] * dx + m[2] * dy,
+      by + m[1] * dx + m[3] * dy,
+      rect[2],
+      rect[3],
+    ];
+    return expectedInstance(row, matrixRow, {
+      pos,
+      mat2: [m[4], m[5], matrixRow.origin[0], matrixRow.origin[1]],
+      radius,
+      radiusY,
+      color: row.borderColor,
+      aExtra: [0, 0, 0, 0],
+      borderColor: [0, 0, 0, 0],
+      flags: row.flags,
+      hollow: true,
+    });
+  };
+  if (w[0] > 0 && top > 0 && bw > 0) {
+    strips.push(mk([bx, by, bw, top], [row.radius[0], row.radius[1], 0, 0], [row.radius[0], row.radius[1], 0, 0]));
+  }
+  if (w[2] > 0 && bottom > 0 && bw > 0) {
+    strips.push(mk([bx, by + bh - bottom, bw, bottom], [0, 0, row.radius[2], row.radius[3]], [0, 0, row.radius[2], row.radius[3]]));
+  }
+  if (w[3] > 0 && left > 0 && sideH > 0) {
+    strips.push(mk([bx, by + top, left, sideH], [0, 0, 0, 0], [0, 0, 0, 0]));
+  }
+  if (w[1] > 0 && right > 0 && sideH > 0) {
+    strips.push(mk([bx + bw - right, by + top, right, sideH], [0, 0, 0, 0], [0, 0, 0, 0]));
+  }
+  return [fill, ...strips];
+}
+
+function assertExpandedParity(scene, result, label) {
+  const { plan } = buildReference(scene);
+  assert.equal(result.status, STATUS_OK, `${label}: build status ${result.status}`);
+  assert.equal(result.itemCount, plan.items.length, `${label}: item count`);
+  const rows = decodeItemRows(result.items);
+  const matrices = decodeItemMatrixRows(result.itemMatrices);
+  const ranges = Array.from(result.itemInstanceRanges);
+  assert.equal(ranges.length, rows.length * 2, `${label}: range table length`);
+  let offset = 0;
+  for (let k = 0; k < rows.length; k += 1) {
+    const expected = expectedStream(rows[k], matrices[k]);
+    assert.equal(ranges[k * 2], offset, `${label}: item ${k} range start`);
+    assert.equal(ranges[k * 2 + 1], expected.length, `${label}: item ${k} range count`);
+    for (let s = 0; s < expected.length; s += 1) {
+      const actual = Array.from(result.instances.slice((offset + s) * 44, (offset + s + 1) * 44)).map(fround);
+      assert.equal(actual.length, 44, `${label}: item ${k} instance ${s} stride`);
+      for (let f = 0; f < 44; f += 1) {
+        const tol = (f === 0 || f === 1) ? 1e-2 : 0;
+        assert.ok(
+          Math.abs(actual[f] - expected[s][f]) <= tol,
+          `${label}: item ${k} instance ${s} float ${f} ${actual[f]} != ${expected[s][f]}`,
+        );
+      }
+    }
+    offset += expected.length;
+  }
+  assert.equal(result.instanceCount, offset, `${label}: expanded instance count`);
+  assert.equal(result.instanceCount, result.instances.length / INSTANCE_STRIDE_FLOATS, `${label}: instance buffer length`);
+  assert.equal(result.batchCount, result.batches.length / BATCH_STRIDE_U32, `${label}: batch stride`);
+  assertBatchCoverage(decodeBatchRows(result.batches), result.instanceCount, label);
+  assertGradTableParity(result, plan.gradTable, label);
+}
+
 test('fuzz: randomized supported scenes match JS emitItem / packRenderPlan / groupInstances parity', async () => {
   const kernel = await kernelPromise;
   let sceneCount = 0;
@@ -554,7 +746,24 @@ test('fuzz: randomized supported scenes match JS emitItem / packRenderPlan / gro
       const builder = buildRandomScene(seed, options);
       const scene = builder.buildJsScene();
       const result = runAndFree(kernel, scene.viewport, scene.tables);
-      assertParity(scene, result, label);
+      const { plan } = buildReference(scene);
+      assert.equal(result.status, STATUS_OK, `${label}: build status`);
+      assert.equal(result.itemCount, plan.items.length, `${label}: item count`);
+      assert.deepEqual(
+        decodeItemRows(result.items),
+        plan.items.map(projectJsItem),
+        `${label}: item row parity`,
+      );
+      assert.deepEqual(
+        decodeItemMatrixRows(result.itemMatrices),
+        plan.items.map((item) => {
+          const row = projectJsItemMatrix(item);
+          return { matrix: row.slice(0, 6), origin: row.slice(6, 8) };
+        }),
+        `${label}: item matrix / origin table parity`,
+      );
+      assertGradTableParity(result, plan.gradTable, label);
+      assertExpandedParity(scene, result, label);
       sceneCount += 1;
     });
   }
@@ -813,7 +1022,19 @@ test('fuzz: mutated raw tables never trap and either build consistently or fail 
   }
   assert.ok(okCount > 0, 'mutation fuzz produced at least one successful build');
   assert.ok(protocolCount > 0, 'mutation fuzz produced at least one protocol error');
-  assert.ok(unsupportedCount > 0, 'mutation fuzz produced at least one unsupported-feature error');
+  // The unified core supports every feature reachable by these table
+  // mutations (abi-v2..v13), so unsupported-feature errors only surface for
+  // inputs outside the staged subset; every build must still land in one of
+  // the three fail-closed statuses, and the counts must cover all 220 runs.
+  assert.equal(okCount + protocolCount + unsupportedCount, 220, 'every mutation run classified');
+  // An explicit unsupported input (non-px border width unit, feature 13)
+  // still fails closed with a typed feature code + node.
+  const unsupported = cloneTables(interestingSeedTables(makeRng(0x5eed1234)));
+  unsupported.styles[unsupported.nodes[4] * STYLE_STRIDE_U32 + 35] = 2;
+  const unsupportedResult = runAndFree(kernel, { width: 100, height: 80, dpr: 1, scrollX: 0, scrollY: 0 }, unsupported);
+  assert.equal(unsupportedResult.status, STATUS_UNSUPPORTED_FEATURE);
+  assert.equal(unsupportedResult.unsupportedFeature, 13);
+  assertFailClosed(unsupportedResult, 'explicit non-px border unit');
 });
 
 function singleNodeTables({
