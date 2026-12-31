@@ -1105,6 +1105,26 @@ fn value_input_text<'a>(ptr: *const u8, len: usize) -> Result<&'a str, u32> {
     std::str::from_utf8(bytes).map_err(|_| crate::values_parse::VALUE_ERR_BAD_INPUT)
 }
 
+/// Boundary invariant for the values C ABI: the exported status code is
+/// always mirrored into the thread-local error slot. A successful parse keeps
+/// its record/text buffers intact (a success path that skipped `set_ok` only
+/// clears the stale slot); a failed parse fails closed via `set_err`.
+#[cfg(feature = "values-parse")]
+fn value_abi_status(status: u32) -> u32 {
+    if status == 0 {
+        if crate::values_parse::abi_state::error_code() != 0 {
+            let records = crate::values_parse::abi_state::records();
+            let count = crate::values_parse::abi_state::result_count();
+            let stride = crate::values_parse::abi_state::result_stride();
+            let text = crate::values_parse::abi_state::text();
+            crate::values_parse::abi_state::set_ok(records, count, stride, text);
+        }
+    } else {
+        crate::values_parse::abi_state::set_err(status);
+    }
+    status
+}
+
 /// `air_style_value_abi_version()` (`values-parse` feature, M489).
 #[cfg(feature = "values-parse")]
 #[no_mangle]
@@ -1132,7 +1152,9 @@ pub fn values_parse_length_arena(ptr: *const u8, len: usize) -> u32 {
 #[cfg(feature = "values-parse")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_length(ptr: u32, len: u32) -> u32 {
-    values_parse_length_arena(ptr as usize as *const u8, len as usize)
+    value_abi_status((|| {
+        values_parse_length_arena(ptr as usize as *const u8, len as usize)
+    })())
 }
 
 /// Pointer/usize analogue of [`air_style_value_parse_color`] (`values-parse`,
@@ -1167,17 +1189,19 @@ pub extern "C" fn air_style_value_parse_color(
     b: f32,
     a: f32,
 ) -> u32 {
-    let current = if has_current != 0 {
-        Some(crate::values::Color {
-            r: r as f64,
-            g: g as f64,
-            b: b as f64,
-            a: a as f64,
-        })
-    } else {
-        None
-    };
-    values_parse_color_arena(ptr as usize as *const u8, len as usize, current)
+    value_abi_status((|| {
+        let current = if has_current != 0 {
+            Some(crate::values::Color {
+                r: r as f64,
+                g: g as f64,
+                b: b as f64,
+                a: a as f64,
+            })
+        } else {
+            None
+        };
+        values_parse_color_arena(ptr as usize as *const u8, len as usize, current)
+    })())
 }
 
 /// Pointer/usize analogue of [`air_style_value_parse_filter`] (`values-parse`,
@@ -1215,19 +1239,21 @@ pub extern "C" fn air_style_value_parse_filter(
     viewport_w: f32,
     viewport_h: f32,
 ) -> u32 {
-    let current = crate::values::Color {
-        r: cur_r as f64,
-        g: cur_g as f64,
-        b: cur_b as f64,
-        a: cur_a as f64,
-    };
-    let ctx = crate::values::LengthCtx::new(
-        parent_font_size as f64,
-        root_font_size as f64,
-        viewport_w as f64,
-        viewport_h as f64,
-    );
-    values_parse_filter_arena(ptr as usize as *const u8, len as usize, current, &ctx)
+    value_abi_status((|| {
+        let current = crate::values::Color {
+            r: cur_r as f64,
+            g: cur_g as f64,
+            b: cur_b as f64,
+            a: cur_a as f64,
+        };
+        let ctx = crate::values::LengthCtx::new(
+            parent_font_size as f64,
+            root_font_size as f64,
+            viewport_w as f64,
+            viewport_h as f64,
+        );
+        values_parse_filter_arena(ptr as usize as *const u8, len as usize, current, &ctx)
+    })())
 }
 
 /// Pointer/usize analogue of [`air_style_value_parse_transform`]
@@ -1260,13 +1286,15 @@ pub extern "C" fn air_style_value_parse_transform(
     viewport_w: f32,
     viewport_h: f32,
 ) -> u32 {
-    let ctx = crate::values::LengthCtx::new(
-        parent_font_size as f64,
-        root_font_size as f64,
-        viewport_w as f64,
-        viewport_h as f64,
-    );
-    values_parse_transform_arena(ptr as usize as *const u8, len as usize, &ctx)
+    value_abi_status((|| {
+        let ctx = crate::values::LengthCtx::new(
+            parent_font_size as f64,
+            root_font_size as f64,
+            viewport_w as f64,
+            viewport_h as f64,
+        );
+        values_parse_transform_arena(ptr as usize as *const u8, len as usize, &ctx)
+    })())
 }
 
 /// Pointer to the thread-local values record buffer (`0` when empty; valid
@@ -1940,9 +1968,11 @@ pub extern "C" fn air_style_value_parse_shadow_list(
     viewport_w: f32,
     viewport_h: f32,
 ) -> u32 {
-    let current = values_ext_current(has_current, cur_r, cur_g, cur_b, cur_a);
-    let ctx = values_ext_ctx(parent_font_size, root_font_size, viewport_w, viewport_h);
-    values_ext_shadow_list_arena(ptr as usize as *const u8, len as usize, current, &ctx)
+    value_abi_status((|| {
+        let current = values_ext_current(has_current, cur_r, cur_g, cur_b, cur_a);
+        let ctx = values_ext_ctx(parent_font_size, root_font_size, viewport_w, viewport_h);
+        values_ext_shadow_list_arena(ptr as usize as *const u8, len as usize, current, &ctx)
+    })())
 }
 
 /// Pointer/usize analogue of [`air_style_value_parse_font_style`]
@@ -1964,7 +1994,9 @@ pub fn values_ext_font_style_arena(ptr: *const u8, len: usize) -> u32 {
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_font_style(ptr: u32, len: u32) -> u32 {
-    values_ext_font_style_arena(ptr as usize as *const u8, len as usize)
+    value_abi_status((|| {
+        values_ext_font_style_arena(ptr as usize as *const u8, len as usize)
+    })())
 }
 
 /// Pointer/usize analogue of [`air_style_value_parse_gradient`]
@@ -1998,8 +2030,10 @@ pub extern "C" fn air_style_value_parse_gradient(
     cur_b: f32,
     cur_a: f32,
 ) -> u32 {
-    let current = values_ext_current(has_current, cur_r, cur_g, cur_b, cur_a);
-    values_ext_gradient_arena(ptr as usize as *const u8, len as usize, current)
+    value_abi_status((|| {
+        let current = values_ext_current(has_current, cur_r, cur_g, cur_b, cur_a);
+        values_ext_gradient_arena(ptr as usize as *const u8, len as usize, current)
+    })())
 }
 
 /// Pointer/usize analogue of [`air_style_value_parse_object_position`]
@@ -2021,7 +2055,9 @@ pub fn values_ext_object_position_arena(ptr: *const u8, len: usize) -> u32 {
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_object_position(ptr: u32, len: u32) -> u32 {
-    values_ext_object_position_arena(ptr as usize as *const u8, len as usize)
+    value_abi_status((|| {
+        values_ext_object_position_arena(ptr as usize as *const u8, len as usize)
+    })())
 }
 
 /// Pointer/usize analogue of [`air_style_value_parse_background_position`]
@@ -2043,7 +2079,9 @@ pub fn values_ext_background_position_arena(ptr: *const u8, len: usize) -> u32 {
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_background_position(ptr: u32, len: u32) -> u32 {
-    values_ext_background_position_arena(ptr as usize as *const u8, len as usize)
+    value_abi_status((|| {
+        values_ext_background_position_arena(ptr as usize as *const u8, len as usize)
+    })())
 }
 
 /// Pointer/usize analogue of [`air_style_value_parse_background_size`]
@@ -2065,7 +2103,9 @@ pub fn values_ext_background_size_arena(ptr: *const u8, len: usize) -> u32 {
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_background_size(ptr: u32, len: u32) -> u32 {
-    values_ext_background_size_arena(ptr as usize as *const u8, len as usize)
+    value_abi_status((|| {
+        values_ext_background_size_arena(ptr as usize as *const u8, len as usize)
+    })())
 }
 
 /// Pointer/usize analogue of [`air_style_value_parse_clip_path`]
@@ -2088,7 +2128,9 @@ pub fn values_ext_clip_path_arena(ptr: *const u8, len: usize) -> u32 {
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_clip_path(ptr: u32, len: u32) -> u32 {
-    values_ext_clip_path_arena(ptr as usize as *const u8, len as usize)
+    value_abi_status((|| {
+        values_ext_clip_path_arena(ptr as usize as *const u8, len as usize)
+    })())
 }
 
 /// Pointer/usize analogue of [`air_style_value_parse_animation_shorthand`]
@@ -2110,7 +2152,9 @@ pub fn values_ext_animation_shorthand_arena(ptr: *const u8, len: usize) -> u32 {
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_animation_shorthand(ptr: u32, len: u32) -> u32 {
-    values_ext_animation_shorthand_arena(ptr as usize as *const u8, len as usize)
+    value_abi_status((|| {
+        values_ext_animation_shorthand_arena(ptr as usize as *const u8, len as usize)
+    })())
 }
 
 /// Pointer/usize analogue of [`air_style_value_parse_transition_shorthand`]
@@ -2132,7 +2176,9 @@ pub fn values_ext_transition_shorthand_arena(ptr: *const u8, len: usize) -> u32 
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_transition_shorthand(ptr: u32, len: u32) -> u32 {
-    values_ext_transition_shorthand_arena(ptr as usize as *const u8, len as usize)
+    value_abi_status((|| {
+        values_ext_transition_shorthand_arena(ptr as usize as *const u8, len as usize)
+    })())
 }
 
 // M537: inline serialization ABI behind the default-off `inline-parse-ext`
@@ -2240,25 +2286,27 @@ pub extern "C" fn air_style_value_evaluate_calc(
     safe_bottom: f32,
     safe_left: f32,
 ) -> u32 {
-    let ctx = values_ext_blob_ctx(
-        parent_font_size,
-        root_font_size,
-        viewport_w,
-        viewport_h,
-        has_percent_base,
-        percent_base,
-        safe_top,
-        safe_right,
-        safe_bottom,
-        safe_left,
-    );
-    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
-        Ok(text) => crate::values_ext::evaluate_calc_record(text, &ctx),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        let ctx = values_ext_blob_ctx(
+            parent_font_size,
+            root_font_size,
+            viewport_w,
+            viewport_h,
+            has_percent_base,
+            percent_base,
+            safe_top,
+            safe_right,
+            safe_bottom,
+            safe_left,
+        );
+        match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+            Ok(text) => crate::values_ext::evaluate_calc_record(text, &ctx),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_resolve_length(ptr, len, unit, value, ...)` (`values-parse-ext`, M142).
@@ -2281,51 +2329,57 @@ pub extern "C" fn air_style_value_resolve_length(
     safe_bottom: f32,
     safe_left: f32,
 ) -> u32 {
-    let ctx = values_ext_blob_ctx(
-        parent_font_size,
-        root_font_size,
-        viewport_w,
-        viewport_h,
-        has_percent_base,
-        percent_base,
-        safe_top,
-        safe_right,
-        safe_bottom,
-        safe_left,
-    );
-    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
-        Ok(text) => crate::values_ext::resolve_length_record(text, unit, value as f64, &ctx),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        let ctx = values_ext_blob_ctx(
+            parent_font_size,
+            root_font_size,
+            viewport_w,
+            viewport_h,
+            has_percent_base,
+            percent_base,
+            safe_top,
+            safe_right,
+            safe_bottom,
+            safe_left,
+        );
+        match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+            Ok(text) => crate::values_ext::resolve_length_record(text, unit, value as f64, &ctx),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_resolve_vars(ptr, len, maxDepth)` (`values-parse-ext`, M142).
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_resolve_vars(ptr: u32, len: u32, max_depth: u32) -> u32 {
-    match values_ext_blob(ptr as usize as *const u8, len as usize) {
-        Ok(blob) => crate::values_ext::resolve_vars_record(blob, max_depth),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_blob(ptr as usize as *const u8, len as usize) {
+            Ok(blob) => crate::values_ext::resolve_vars_record(blob, max_depth),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_expand_shorthand(ptr, len)` (`values-parse-ext`, M142).
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_expand_shorthand(ptr: u32, len: u32) -> u32 {
-    match values_ext_blob(ptr as usize as *const u8, len as usize) {
-        Ok(blob) => crate::values_ext::expand_shorthand_record(blob),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_blob(ptr as usize as *const u8, len as usize) {
+            Ok(blob) => crate::values_ext::expand_shorthand_record(blob),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_decompose_affine_percent_calc(ptr, len, parentFontSize,
@@ -2340,19 +2394,21 @@ pub extern "C" fn air_style_value_decompose_affine_percent_calc(
     viewport_w: f32,
     viewport_h: f32,
 ) -> u32 {
-    let ctx = crate::values::LengthCtx::new(
-        parent_font_size as f64,
-        root_font_size as f64,
-        viewport_w as f64,
-        viewport_h as f64,
-    );
-    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
-        Ok(text) => crate::values_ext::decompose_affine_percent_calc_record(text, &ctx),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        let ctx = crate::values::LengthCtx::new(
+            parent_font_size as f64,
+            root_font_size as f64,
+            viewport_w as f64,
+            viewport_h as f64,
+        );
+        match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+            Ok(text) => crate::values_ext::decompose_affine_percent_calc_record(text, &ctx),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_parse_background_image_layers(ptr, len, hasCurrent,
@@ -2368,27 +2424,31 @@ pub extern "C" fn air_style_value_parse_background_image_layers(
     cur_b: f32,
     cur_a: f32,
 ) -> u32 {
-    let current = values_ext_current(has_current, cur_r, cur_g, cur_b, cur_a);
-    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
-        Ok(text) => crate::values_ext::parse_background_image_layers_record(text, current),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        let current = values_ext_current(has_current, cur_r, cur_g, cur_b, cur_a);
+        match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+            Ok(text) => crate::values_ext::parse_background_image_layers_record(text, current),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_parse_keyframes(ptr, len)` (`values-parse-ext`, M142).
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_keyframes(ptr: u32, len: u32) -> u32 {
-    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
-        Ok(text) => crate::values_ext::parse_keyframes_record(text),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+            Ok(text) => crate::values_ext::parse_keyframes_record(text),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_resolve_clip_path(ptr, len, width, height, viewportW,
@@ -2406,47 +2466,53 @@ pub extern "C" fn air_style_value_resolve_clip_path(
     parent_font_size: f32,
     root_font_size: f32,
 ) -> u32 {
-    let box_ = crate::values::ResolveBox {
-        width: width as f64,
-        height: height as f64,
-        viewport_w: viewport_w as f64,
-        viewport_h: viewport_h as f64,
-        parent_font_size: parent_font_size as f64,
-        root_font_size: root_font_size as f64,
-    };
-    match values_ext_blob(ptr as usize as *const u8, len as usize) {
-        Ok(blob) => crate::values_ext::resolve_clip_path_record(blob, &box_),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        let box_ = crate::values::ResolveBox {
+            width: width as f64,
+            height: height as f64,
+            viewport_w: viewport_w as f64,
+            viewport_h: viewport_h as f64,
+            parent_font_size: parent_font_size as f64,
+            root_font_size: root_font_size as f64,
+        };
+        match values_ext_blob(ptr as usize as *const u8, len as usize) {
+            Ok(blob) => crate::values_ext::resolve_clip_path_record(blob, &box_),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_serialize_animation_shorthand(ptr, len)` (`values-parse-ext`, M142).
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_serialize_animation_shorthand(ptr: u32, len: u32) -> u32 {
-    match values_ext_blob(ptr as usize as *const u8, len as usize) {
-        Ok(blob) => crate::values_ext::serialize_animation_shorthand_record(blob),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_blob(ptr as usize as *const u8, len as usize) {
+            Ok(blob) => crate::values_ext::serialize_animation_shorthand_record(blob),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_serialize_transition_shorthand(ptr, len)` (`values-parse-ext`, M142).
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_serialize_transition_shorthand(ptr: u32, len: u32) -> u32 {
-    match values_ext_blob(ptr as usize as *const u8, len as usize) {
-        Ok(blob) => crate::values_ext::serialize_transition_shorthand_record(blob),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_blob(ptr as usize as *const u8, len as usize) {
+            Ok(blob) => crate::values_ext::serialize_transition_shorthand_record(blob),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_evaluate_timing_function(ptr, len, progress)` (`values-parse-ext`, M142).
@@ -2457,13 +2523,15 @@ pub extern "C" fn air_style_value_evaluate_timing_function(
     len: u32,
     progress: f64,
 ) -> u32 {
-    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
-        Ok(text) => crate::values_ext::evaluate_timing_function_record(text, progress),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+            Ok(text) => crate::values_ext::evaluate_timing_function_record(text, progress),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_sample_animation_progress(ptr, len, elapsedMs)` (`values-parse-ext`, M142).
@@ -2474,167 +2542,193 @@ pub extern "C" fn air_style_value_sample_animation_progress(
     len: u32,
     elapsed_ms: f64,
 ) -> u32 {
-    match values_ext_blob(ptr as usize as *const u8, len as usize) {
-        Ok(blob) => crate::values_ext::sample_animation_progress_record(blob, elapsed_ms),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_blob(ptr as usize as *const u8, len as usize) {
+            Ok(blob) => crate::values_ext::sample_animation_progress_record(blob, elapsed_ms),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_is_valid_mix_blend_mode(ptr, len)` (`values-parse-ext`, M142).
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_is_valid_mix_blend_mode(ptr: u32, len: u32) -> u32 {
-    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
-        Ok(text) => crate::values_ext::is_valid_mix_blend_mode_record(text),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+            Ok(text) => crate::values_ext::is_valid_mix_blend_mode_record(text),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_is_valid_isolation(ptr, len)` (`values-parse-ext`, M142).
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_is_valid_isolation(ptr: u32, len: u32) -> u32 {
-    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
-        Ok(text) => crate::values_ext::is_valid_isolation_record(text),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+            Ok(text) => crate::values_ext::is_valid_isolation_record(text),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_is_valid_text_decoration(ptr, len)` (`values-parse-ext`, M142).
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_is_valid_text_decoration(ptr: u32, len: u32) -> u32 {
-    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
-        Ok(text) => crate::values_ext::is_valid_text_decoration_record(text),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+            Ok(text) => crate::values_ext::is_valid_text_decoration_record(text),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_normalize_grid_line(ptr, len)` (`values-parse-ext`, M142).
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_normalize_grid_line(ptr: u32, len: u32) -> u32 {
-    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
-        Ok(text) => crate::values_ext::normalize_grid_line_record(text),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+            Ok(text) => crate::values_ext::normalize_grid_line_record(text),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_parse_alignment_keyword(ptr, len)` (`values-parse-ext`, M142).
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_alignment_keyword(ptr: u32, len: u32) -> u32 {
-    match values_ext_blob(ptr as usize as *const u8, len as usize) {
-        Ok(blob) => crate::values_ext::parse_alignment_keyword_record(blob),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_blob(ptr as usize as *const u8, len as usize) {
+            Ok(blob) => crate::values_ext::parse_alignment_keyword_record(blob),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_parse_animation_longhands(ptr, len)` (`values-parse-ext`, M142).
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_animation_longhands(ptr: u32, len: u32) -> u32 {
-    match values_ext_blob(ptr as usize as *const u8, len as usize) {
-        Ok(blob) => crate::values_ext::parse_animation_longhands_record(blob),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_blob(ptr as usize as *const u8, len as usize) {
+            Ok(blob) => crate::values_ext::parse_animation_longhands_record(blob),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_parse_transition_longhands(ptr, len)` (`values-parse-ext`, M142).
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_transition_longhands(ptr: u32, len: u32) -> u32 {
-    match values_ext_blob(ptr as usize as *const u8, len as usize) {
-        Ok(blob) => crate::values_ext::parse_transition_longhands_record(blob),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_blob(ptr as usize as *const u8, len as usize) {
+            Ok(blob) => crate::values_ext::parse_transition_longhands_record(blob),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_parse_flex_basis(ptr, len)` (`values-parse-ext`, M142).
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_flex_basis(ptr: u32, len: u32) -> u32 {
-    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
-        Ok(text) => crate::values_ext::parse_flex_basis_record(text),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+            Ok(text) => crate::values_ext::parse_flex_basis_record(text),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_parse_font_variant_numeric(ptr, len)` (`values-parse-ext`, M142).
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_font_variant_numeric(ptr: u32, len: u32) -> u32 {
-    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
-        Ok(text) => crate::values_ext::parse_font_variant_numeric_record(text),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+            Ok(text) => crate::values_ext::parse_font_variant_numeric_record(text),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_parse_css_content(ptr, len)` (`values-parse-ext`, M142).
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_css_content(ptr: u32, len: u32) -> u32 {
-    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
-        Ok(text) => crate::values_ext::parse_css_content_record(text),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+            Ok(text) => crate::values_ext::parse_css_content_record(text),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_parse_grid_auto_flow(ptr, len)` (`values-parse-ext`, M142).
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_grid_auto_flow(ptr: u32, len: u32) -> u32 {
-    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
-        Ok(text) => crate::values_ext::parse_grid_auto_flow_record(text),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+            Ok(text) => crate::values_ext::parse_grid_auto_flow_record(text),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }
 
 /// `air_style_value_parse_grid_track_list(ptr, len, kindAuto)` (`values-parse-ext`, M142).
 #[cfg(feature = "values-parse-ext")]
 #[no_mangle]
 pub extern "C" fn air_style_value_parse_grid_track_list(ptr: u32, len: u32, kind_auto: u32) -> u32 {
-    match values_ext_input_text(ptr as usize as *const u8, len as usize) {
-        Ok(text) => crate::values_ext::parse_grid_track_list_record(text, kind_auto != 0),
-        Err(status) => {
-            crate::values_parse::abi_state::set_err(status);
-            status
+    value_abi_status((|| {
+        match values_ext_input_text(ptr as usize as *const u8, len as usize) {
+            Ok(text) => crate::values_ext::parse_grid_track_list_record(text, kind_auto != 0),
+            Err(status) => {
+                crate::values_parse::abi_state::set_err(status);
+                status
+            }
         }
-    }
+    })())
 }

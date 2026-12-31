@@ -75,9 +75,21 @@ function withProvider(provider, fn) {
 
 // Plain wrapper object (a raw Proxy over the wasm exports table is rejected by
 // JS Proxy invariants: wasm export properties are non-configurable data props).
-// `air_style_value_error_code` mirrors the status of the most recent parse
-// export, so faulting one endpoint never poisons the animation shorthand parse
-// that runs on the same bound adapter.
+// `air_style_value_error_code` mirrors the status returned by every
+// status-returning value export, so faulting one endpoint never poisons the
+// animation shorthand parse that runs on the same bound adapter.
+const VALUE_ERROR_SLOT_ACCESSORS = new Set([
+  'air_style_value_abi_version',
+  'air_style_value_error_code',
+  'air_style_value_result_count',
+  'air_style_value_result_ptr',
+  'air_style_value_result_stride',
+  'air_style_value_text_len',
+  'air_style_value_text_ptr',
+]);
+function mirrorsErrorSlot(key) {
+  return key.startsWith('air_style_value_') && !VALUE_ERROR_SLOT_ACCESSORS.has(key);
+}
 function wrapExports(overrides = {}) {
   let lastErrorCode = 0;
   const out = { memory: realMemory };
@@ -85,7 +97,7 @@ function wrapExports(overrides = {}) {
     if (key === 'memory' || key === 'air_style_value_error_code') continue;
     out[key] = (...args) => {
       const status = realExports[key](...args);
-      if (key.startsWith('air_style_value_parse_')) lastErrorCode = status >>> 0;
+      if (mirrorsErrorSlot(key)) lastErrorCode = status >>> 0;
       return status;
     };
   }
@@ -93,7 +105,7 @@ function wrapExports(overrides = {}) {
     if (key === 'air_style_value_error_code') continue;
     out[key] = (...args) => {
       const status = value(...args);
-      if (key.startsWith('air_style_value_parse_')) lastErrorCode = status >>> 0;
+      if (mirrorsErrorSlot(key)) lastErrorCode = status >>> 0;
       return status;
     };
   }
