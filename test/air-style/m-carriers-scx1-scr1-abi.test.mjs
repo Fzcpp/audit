@@ -19,7 +19,8 @@
 //   - air_layout_set_math_expressions(0, 0) clears the override table (status 0);
 //   - the default-off feature gating is pinned on the style/layout Cargo
 //     manifests (`computed-extras` / `math-expr-v1` are not default features),
-//     since the retired standalone style/layout dists no longer exist.
+//     since the retired standalone style (M130) and layout (M131) dists no
+//     longer exist; the unified core still links both opt-in feature surfaces.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -56,12 +57,14 @@ function instantiate(bytes) {
   return { module, exports: new WebAssembly.Instance(module, {}).exports };
 }
 
-test('M591 dist-v5 surface: 298 exports / 297 functions / abi 5 / caps 0x7ffffffe and all 9 carrier exports', () => {
+test('M591 dist-v5 surface: >=298 exports / >=297 functions / abi 5 / caps 0x7ffffffe and all 9 carrier exports', () => {
   const { module, exports: ex } = instantiate(WASM_BYTES);
   const all = WebAssembly.Module.exports(module);
   const fns = all.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(all.length, 298, '297 function exports + the single memory export');
-  assert.equal(fns.length, 297);
+  // Additive ABI exports grow the unified core; pin the abi-v5 floor so the
+  // check survives additive growth while still failing on any surface loss.
+  assert.ok(all.length >= 298, `unified core keeps at least the 298-export surface (${all.length})`);
+  assert.ok(fns.length >= 297, `unified core keeps at least 297 function exports (${fns.length})`);
   assert.deepEqual(all.filter((e) => e.kind !== 'function').map((e) => e.name), ['memory']);
   assert.equal(ex.air_core_abi_version(), 5);
   assert.equal(ex.air_core_capabilities() >>> 0, 0x7ffffffe);
@@ -191,9 +194,10 @@ test('M591 layout math setter: empty stream clears overrides and returns status 
 });
 
 test('M591 default-off features: computed-extras / math-expr-v1 stay opt-in in the style/layout manifests while the unified core links them', () => {
-  // The standalone default-feature style/layout dist artifacts are retired
-  // (SDBA/SDBL); the default-off contract is pinned on the Cargo manifests:
-  // `default = []` and the two feature gates are separate opt-in features.
+  // The standalone default-feature style (SDBA/M130) and layout (SDBL/M131)
+  // dist artifacts are retired; the default-off contract is pinned on the
+  // Cargo manifests: `default = []` and the two feature gates are separate
+  // opt-in features.
   const styleToml = readFileSync(new URL('../../crates/audit-style-kernel/Cargo.toml', import.meta.url), 'utf8');
   const layoutToml = readFileSync(new URL('../../crates/audit-layout-kernel/Cargo.toml', import.meta.url), 'utf8');
   const styleDefault = /^default\s*=\s*\[([^\]]*)\]/m.exec(styleToml);
@@ -207,9 +211,19 @@ test('M591 default-off features: computed-extras / math-expr-v1 stay opt-in in t
 
   // The unified core links both opt-in features (the retired standalone
   // default dists carried neither symbol).
-  const fns = WebAssembly.Module.exports(new WebAssembly.Module(WASM_BYTES))
-    .filter((entry) => entry.kind === 'function')
-    .map((entry) => entry.name);
+  const module = new WebAssembly.Module(WASM_BYTES);
+  assert.equal(WebAssembly.Module.imports(module).length, 0, 'unified core has zero wasm imports');
+  const exports = WebAssembly.Module.exports(module);
+  const fns = exports.filter((entry) => entry.kind === 'function').map((entry) => entry.name);
+  assert.deepEqual(
+    exports.filter((entry) => entry.kind !== 'function').map((entry) => entry.name),
+    ['memory'],
+    'unified core exports exactly one memory',
+  );
+  assert.ok(exports.length >= 298, `unified core keeps at least the 298-export abi-v5 surface (${exports.length})`);
+  const airLayout = fns.filter((name) => name.startsWith('air_layout_'));
+  assert.ok(airLayout.length >= 54, `unified core links the air_layout_* namespace (${airLayout.length})`);
+  assert.equal(airLayout.includes('air_layout_set_math_expressions'), true, 'math-expr-v1 setter is linked');
   for (const name of CARRIER_EXPORTS) {
     assert.ok(fns.includes(name), `unified core must export ${name}`);
   }

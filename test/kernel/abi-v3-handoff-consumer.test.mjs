@@ -153,10 +153,21 @@ test('M242/M247 core_embed cfg splits 34 / 40 / 44 and lists the 4 abi-v3 export
     assert.equal(v2Names.includes(name), false, `${name} must not be in the abi-v2 table`);
   }
 
+  // `define_exports!` expands `export_sym!($name)` for every entry in the
+  // table, so the `abi-v3` table membership above is the mapping; pin the
+  // generic macro arm that routes those idents to `crate::v2_abi` and the
+  // matching `#[no_mangle] pub extern "C"` definitions in v2_abi.rs.
+  assert.match(
+    coreEmbed,
+    /\(\$name:ident\)\s*=>\s*\{\s*crate::v2_abi::\$name\s*\};/,
+    'export_sym! default arm maps idents to crate::v2_abi',
+  );
+  const v2Abi = readCrateFile('src/v2_abi.rs');
   for (const name of V3_EXPORTS) {
-    assert.ok(
-      coreEmbed.includes(`export_sym!(${name})`) || coreEmbedTable('abi-v3', V3_EXPORTS_COUNT).includes(name),
-      `${name} retained in the core_embed export table`,
+    assert.match(
+      v2Abi,
+      new RegExp(`pub extern "C" fn ${name}\\(`),
+      `${name} has a C ABI definition in v2_abi.rs`,
     );
   }
 });
