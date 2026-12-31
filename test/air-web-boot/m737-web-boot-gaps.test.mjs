@@ -23,8 +23,14 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 import { createCompositePipeline } from '../../src/air-composite/composite-pipeline.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { RenderContractError } from '../../src/air-contracts/scene-validate.mjs';
@@ -35,6 +41,24 @@ import {
   utf8Bytes,
 } from './helpers.mjs';
 import { createAirGameBoot, readCoreWasm } from './helpers.mjs';
+
+const CORE_V5_BYTES = new Uint8Array(readFileSync(fileURLToPath(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+)));
+const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
+const INLINE_CORE_ADAPTER = createInlineCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
+const ORIGINAL_INLINE_PROVIDER = getInlineCoreAdapterProvider();
+
+test.before(() => {
+  setInlineCoreAdapterProvider(() => INLINE_CORE_ADAPTER);
+});
+
+test.after(() => {
+  setInlineCoreAdapterProvider(ORIGINAL_INLINE_PROVIDER);
+});
 
 const BASE = 'https://games.test/game/index.html';
 const DOM_HTML = '<html><body><div id="menu" style="position:fixed;inset:0">MENU</div><script>setup</script></body></html>';
