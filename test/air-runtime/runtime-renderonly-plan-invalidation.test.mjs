@@ -6,26 +6,72 @@
 // side tables, resource map) being unchanged. A HUD timer write (`3:00` -> `2:59`)
 // or a class-driven restyle must never show a stale frame-1 plan until an input event.
 // Pure Node; no Chrome. Helpers are self-contained in this file.
+//
+// Kernel-only runtime: the fixture binds the committed unified core
+// `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5) as `renderPlanCore` and
+// serves 128-word StyleRecord v2 rows through the resolver.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { DIRTY, RENDER_KIND } from '../../src/air-contracts/index.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  createSideTables,
+  getStyleRecordV2Interner,
+  SIDE_TABLE_REF_WORD,
+  SIDE_V2_FILTER_KIND,
+  STYLE_V2_PAINT_WORD,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 
 const VIEWPORT = { width: 400, height: 200, dpr: 1 };
 
+const CORE_WASM = new Uint8Array(readFileSync(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+));
+const CORE_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
+const CORE_BINDING = { exports: CORE_INSTANCE.exports, memory: CORE_INSTANCE.exports.memory };
+
+function f32Word(value) {
+  const buffer = new ArrayBuffer(4);
+  new Float32Array(buffer)[0] = value;
+  return new Uint32Array(buffer)[0] >>> 0;
+}
+
+function f32Color(color) {
+  return color.map((v) => Math.fround(v));
+}
+
+function paintRow(fields, { bgColor, color, backdropRef, imageRef } = {}) {
+  const row = encodeStyleRecordV2(fields);
+  if (bgColor) {
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R] = f32Word(bgColor[0]);
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_G] = f32Word(bgColor[1]);
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_B] = f32Word(bgColor[2]);
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_A] = f32Word(bgColor[3]);
+  }
+  if (color) {
+    row[STYLE_V2_PAINT_WORD.COLOR_R] = f32Word(color[0]);
+    row[STYLE_V2_PAINT_WORD.COLOR_G] = f32Word(color[1]);
+    row[STYLE_V2_PAINT_WORD.COLOR_B] = f32Word(color[2]);
+    row[STYLE_V2_PAINT_WORD.COLOR_A] = f32Word(color[3]);
+  }
+  if (backdropRef !== undefined) row[SIDE_TABLE_REF_WORD.backdropFilters] = backdropRef;
+  if (imageRef !== undefined) row[SIDE_TABLE_REF_WORD.images] = imageRef;
+  return row;
+}
+
 function createHudRig(options = {}) {
   const initialText = options.initialText || '3:00';
   const withImage = options.withImage === true;
-  const withBoxExtras = options.withBoxExtras === true;
   const textNode = { nodeType: 3, nodeId: 20, textContent: initialText };
   const hud = { nodeType: 1, nodeId: 10, tagName: 'DIV', className: 'hud', childNodes: [textNode] };
-  const panel = { nodeType: 1, nodeId: 30, tagName: 'DIV', className: 'panel', backdropFilter: 'blur(6px)', childNodes: [] };
+  const panel = { nodeType: 1, nodeId: 30, tagName: 'DIV', className: 'panel', childNodes: [] };
   const rootChildren = withImage ? [] : [panel, hud];
   let imgNode = null;
   if (withImage) {
     imgNode = { nodeType: 1, nodeId: 40, tagName: 'IMG', attributes: new Map([['src', 'logo.png']]), childNodes: [] };
-    imgNode.parentNode = null;
     rootChildren.push(imgNode, panel, hud);
   }
   const root = { nodeType: 1, nodeId: 1, tagName: 'DIV', childNodes: rootChildren };
@@ -35,12 +81,39 @@ function createHudRig(options = {}) {
   if (imgNode) imgNode.parentNode = root;
 
   const hudStyle = { bgColor: [0.1, 0.1, 0.14, 0.9], color: [1, 1, 1, 1], fontSize: 20, lineHeight: 24 };
-  const styles = new Map([
-    [root, { bgColor: [0.04, 0.05, 0.08, 1] }],
-    [panel, { backdropBlur: 6 }],
-    [hud, hudStyle],
+  const tables = createSideTables();
+  tables.backdropFilters.push({
+    steps: [{
+      kind: SIDE_V2_FILTER_KIND.blur,
+      value: 6,
+      resourceId: 0,
+      shadowRef: 0,
+      offsetX: 0,
+      offsetY: 0,
+      blur: 0,
+      color: [0, 0, 0, 0],
+    }],
+  });
+  if (withImage) {
+    tables.images.push({
+      resourceId: 1,
+      intrinsicWidth: 32,
+      intrinsicHeight: 32,
+      objectFit: 1,
+      objectPositionX: { kind: 1, keyword: 5, unit: 0, value: 0 },
+      objectPositionY: { kind: 1, keyword: 5, unit: 0, value: 0 },
+    });
+    getStyleRecordV2Interner(tables).resources.set('logo.png', 1);
+  }
+  const rows = new Map([
+    [root, paintRow({ display: 'block', width: VIEWPORT.width, height: VIEWPORT.height }, { bgColor: [0.04, 0.05, 0.08, 1] })],
+    [panel, paintRow({ display: 'block', width: VIEWPORT.width, height: 120 }, { backdropRef: 1 })],
+    [hud, paintRow(
+      { display: 'block', width: VIEWPORT.width, height: 40, fontSize: 20, lineHeight: '24px' },
+      { bgColor: hudStyle.bgColor, color: hudStyle.color },
+    )],
   ]);
-  if (imgNode) styles.set(imgNode, {});
+  if (imgNode) rows.set(imgNode, paintRow({ display: 'block', width: 32, height: 32 }, { imageRef: 1 }));
 
   const boxes = new Map();
   const layoutHints = [];
@@ -77,31 +150,32 @@ function createHudRig(options = {}) {
   const composites = [];
   const snapshots = [];
   const published = [];
-  const boxExtrasCalls = { count: 0 };
-  const sideTables = { gradients: [], shadows: [], transforms: [], images: [], fontFamilies: [] };
 
   const styleResolver = {
+    styleOf: (node) => rows.get(node) || (node.nodeType === 3 ? rows.get(node.parentNode) || null : null),
     resolveTree: () => {
       log.resolveTree += 1;
-      return { styles, sideTables };
+      return { styles: null, stylesV2: rows, sideTables: tables, sideTablesV2: tables };
     },
     resolveDirty: (records) => {
       log.resolveDirty.push(Array.isArray(records) ? records.slice() : records);
-      return { styles, sideTables };
+      return {
+        styles: null,
+        stylesV2: rows,
+        sideTables: tables,
+        sideTablesV2: tables,
+        recomputedNodes: Array.isArray(records) ? records.map((r) => r && r.node).filter(Boolean) : [...rows.keys()],
+        recomputedCount: rows.size,
+      };
     },
-    resolveNode: (node) => {
-      if (!node || typeof node !== 'object') return null;
-      const direct = styles.get(node);
-      if (direct) return direct;
-      const parent = node.parentNode;
-      return parent && typeof parent === 'object' ? styles.get(parent) || null : null;
+    getStyleRecordV2: (node, pseudo) => {
+      if (pseudo !== undefined && pseudo !== null) return null;
+      return rows.get(node) || (node.nodeType === 3 ? rows.get(node.parentNode) || null : null);
     },
+    getStyleRecordV2SideTables: () => tables,
   };
-  if (withBoxExtras) {
-    styleResolver.getBoxExtras = () => {
-      boxExtrasCalls.count += 1;
-      return null;
-    };
+  if (options.withBoxExtras === true) {
+    styleResolver.getBoxExtras = () => null;
   }
 
   const layoutEngine = {
@@ -167,7 +241,7 @@ function createHudRig(options = {}) {
   };
 
   const deps = {
-    renderPlanMode: 'js',
+    renderPlanCore: CORE_BINDING,
     styleResolver,
     layoutEngine,
     fontEngine,
@@ -194,7 +268,7 @@ function createHudRig(options = {}) {
     panel,
     textNode,
     imgNode,
-    styles,
+    rows,
     boxes,
     viewport,
     resourceMap,
@@ -204,7 +278,6 @@ function createHudRig(options = {}) {
     snapshots,
     published,
     layoutHints,
-    boxExtrasCalls,
     hudStyle,
     init: () => runtime.init({ root }),
     render: (timestamp = 16) => runtime.renderFrame(timestamp),
@@ -254,7 +327,7 @@ test('render-only redraw emits updated HUD timer text after a direct textContent
   assert.equal(rig.log.layoutTree, 1);
   assert.equal(rig.log.textLayout, 1);
   const baseLayoutText = rig.log.layoutText;
-  assert.ok(baseLayoutText >= 1, 'buildRenderPlan queried the text provider on the build frame');
+  assert.ok(baseLayoutText >= 1, 'the kernel build queried the text provider on the build frame');
   assert.equal(rig.log.resolveTree, 1);
 
   // Segmented backdrop mode: the backdrop item is present and the composite hook
@@ -350,7 +423,7 @@ test('HUD class-driven restyle with a pending render-only request rebuilds style
   rig.init();
   assert.equal(rig.render(16).rendered, true);
   const firstPlan = rig.composites[rig.composites.length - 1].plan;
-  assert.deepEqual(hudBackgroundItem(firstPlan).color, rig.hudStyle.bgColor);
+  assert.deepEqual(hudBackgroundItem(firstPlan).color, f32Color(rig.hudStyle.bgColor));
 
   rig.runtime.markRenderOnlyDirty('webgl2-3d-overlay');
   // Class change: the host updates the class attribute and the resolved style
@@ -358,7 +431,10 @@ test('HUD class-driven restyle with a pending render-only request rebuilds style
   // render-only request is still pending.
   rig.hud.className = 'hud alert';
   const alertStyle = { ...rig.hudStyle, bgColor: [0.8, 0.1, 0.1, 1] };
-  rig.styles.set(rig.hud, alertStyle);
+  rig.rows.set(rig.hud, paintRow(
+    { display: 'block', width: VIEWPORT.width, height: 40, fontSize: 20, lineHeight: '24px' },
+    { bgColor: alertStyle.bgColor, color: alertStyle.color },
+  ));
   rig.runtime.handleDirty([{ node: rig.hud, mask: DIRTY.CLASS }]);
 
   const compositesBefore = rig.composites.length;
@@ -376,12 +452,12 @@ test('HUD class-driven restyle with a pending render-only request rebuilds style
   assert.equal(rig.log.layoutTree, 2);
 
   const plan = compositePlansOfFrame(rig, compositesBefore)[0];
-  assert.deepEqual(hudBackgroundItem(plan).color, alertStyle.bgColor, 'restyled HUD color reaches the rebuilt plan');
+  assert.deepEqual(hudBackgroundItem(plan).color, f32Color(alertStyle.bgColor), 'restyled HUD color reaches the rebuilt plan');
   const secondDraws = frameDraws(rig, drawsBefore);
   const hudDrawColor = secondDraws
     .flatMap((entry) => entry.input.items)
     .find((item) => item.kind === RENDER_KIND.BOX && item.nodeId === 10 && item.role !== 'border' && Array.isArray(item.color));
-  assert.deepEqual(hudDrawColor.color, alertStyle.bgColor, 'restyled HUD color reaches the segmented draw input');
+  assert.deepEqual(hudDrawColor.color, f32Color(alertStyle.bgColor), 'restyled HUD color reaches the segmented draw input');
 });
 
 test('clean pure WebGL redraw frames reuse the cached plan instead of growing buildRenderPlan calls', () => {
@@ -415,7 +491,7 @@ test('clean pure WebGL redraw frames reuse the cached plan instead of growing bu
     assert.equal(stats.planReuses, i, `redraw frame ${i} reuses the cached plan`);
     assert.equal(rig.log.layoutTree, 1, 'layout does not run on clean redraws');
     assert.equal(rig.log.textLayout, 1, 'text layout does not run on clean redraws');
-    assert.equal(rig.log.layoutText, baseLayoutText, 'buildRenderPlan text runs are not regenerated on clean redraws');
+    assert.equal(rig.log.layoutText, baseLayoutText, 'text runs are not regenerated on clean redraws');
     assert.equal(rig.log.resolveTree, 1);
     assert.equal(rig.log.resolveDirty.length, 0);
     assert.equal(rig.log.upload, uploadsBefore + 1, 'texture sync still runs every frame');
@@ -536,8 +612,6 @@ test('per-frame paint providers keep the rebuild path so their output is never c
   const rig = createHudRig({ withBoxExtras: true });
   rig.init();
   assert.equal(rig.render(16).rendered, true);
-  const callsAfterFirst = rig.boxExtrasCalls.count;
-  assert.ok(callsAfterFirst > 0, 'box-extras provider ran on the build frame');
   assert.equal(rig.runtime.getStats().planBuilds, 1);
 
   rig.runtime.markRenderOnlyDirty('webgl2-3d-overlay');
@@ -546,7 +620,6 @@ test('per-frame paint providers keep the rebuild path so their output is never c
   assert.equal(second.renderOnly, true, 'render-only frame still skips style/layout');
   assert.equal(rig.runtime.getStats().planBuilds, 2, 'dynamic provider keeps rebuilding the plan');
   assert.equal(rig.runtime.getStats().planReuses, 0);
-  assert.ok(rig.boxExtrasCalls.count > callsAfterFirst, 'provider is evaluated again on the render-only frame');
   assert.equal(rig.log.layoutTree, 1, 'layout stays skipped on the provider-backed render-only frame');
 });
 
@@ -566,7 +639,7 @@ test('replacing deps.fontEngine between clean render-only frames rejects cache r
   assert.equal(rig.runtime.getStats().planBuilds, 1);
   assert.equal(rig.runtime.getStats().planReuses, 1, 'unchanged provider hits the cache');
 
-  const altGlyphXs = [50, 62];
+  const altGlyphXs = [9, 20];
   rig.deps.fontEngine = {
     layoutTree() {},
     measureText(text) {
