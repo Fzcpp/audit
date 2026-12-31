@@ -66,7 +66,11 @@ import {
   STYLE_V2_REV1_WORD,
   STYLE_V2_WORD,
 } from '../air-contracts/style-record-v2.mjs';
-import { STYLE_V2_PAINT_WORD } from '../air-contracts/style-side-tables-core.mjs';
+import {
+  SIDE_TABLE_REF_WORD,
+  STYLE_V2_PAINT_WORD,
+  getStyleRecordV2Interner,
+} from '../air-contracts/style-side-tables-core.mjs';
 
 export const PSEUDO_LAYOUT_ELEMENTS = Object.freeze(['::before', '::after']);
 
@@ -387,6 +391,47 @@ function resolverStyleRecordV2(resolver, node, pseudoElement) {
   return null;
 }
 
+// Kernel side tables carry interned font-family strings as a 0-based
+// `fontFamilies` pool (id 1 -> pool[0]); the JS resolver keeps a live
+// string->id interner instead. Read the origin row's textExtras
+// `fontFamilyId` so plain pseudo styles inherit the kernel font family
+// without the JS resolver's `entry.effective` side entry.
+function recordV2FontFamily(words, resolver) {
+  if (!words || typeof resolver.getStyleRecordV2SideTables !== 'function') return undefined;
+  const extrasId = words[SIDE_TABLE_REF_WORD.textExtras] >>> 0;
+  if (extrasId === 0) return undefined;
+  let tables;
+  try {
+    tables = resolver.getStyleRecordV2SideTables();
+  } catch (error) {
+    if (error instanceof StyleKernelResolverError) throw error;
+    return undefined;
+  }
+  if (!tables || typeof tables !== 'object') return undefined;
+  const extras = Array.isArray(tables.textExtras) ? tables.textExtras[extrasId - 1] : null;
+  if (!extras || typeof extras !== 'object') return undefined;
+  const familyId = extras.fontFamilyId;
+  if (!Number.isInteger(familyId) || familyId <= 0) return undefined;
+  const pool = tables.fontFamilies;
+  if (Array.isArray(pool)) {
+    const value = pool[familyId - 1];
+    if (typeof value === 'string' && value !== '') return value;
+  }
+  let interner;
+  try {
+    interner = getStyleRecordV2Interner(tables);
+  } catch (_internerError) {
+    return undefined;
+  }
+  const families = interner && interner.fontFamilies;
+  if (families instanceof Map) {
+    for (const [value, id] of families) {
+      if (id === familyId && typeof value === 'string' && value !== '') return value;
+    }
+  }
+  return undefined;
+}
+
 // M492 (S6-5d): read the inheritable color / font-size / font-weight from a
 // StyleRecord v2 row (paint words 93..96, word 106, scalar slot 75/76). A
 // legacy 80-word v1 record has no readable slots: the resolver's v2 row is
@@ -413,6 +458,8 @@ function recordInheritedStyleFields(record, resolver, node) {
   }
   const fontWeight = readV2F32Word(words, STYLE_V2_PAINT_WORD.FONT_WEIGHT);
   if (Number.isFinite(fontWeight) && fontWeight > 0) fields.fontWeight = fontWeight;
+  const fontFamily = recordV2FontFamily(words, resolver);
+  if (fontFamily !== undefined) fields.fontFamily = fontFamily;
   return fields;
 }
 
@@ -424,7 +471,12 @@ function originInheritedStyle(resolver, node, options) {
   if (!resolver || typeof resolver !== 'object' || !node || typeof node !== 'object') return base;
   let record = null;
   if (typeof resolver.resolveNode === 'function') {
-    try { record = resolver.resolveNode(node, options); } catch (_originResolveError) { record = null; }
+    try {
+      record = resolver.resolveNode(node, options);
+    } catch (error) {
+      if (error instanceof StyleKernelResolverError) throw error;
+      record = null;
+    }
   }
   let entry = null;
   try {
@@ -440,8 +492,10 @@ function originInheritedStyle(resolver, node, options) {
         if (fields.color !== undefined) base.color = fields.color;
         if (fields.fontSize !== undefined) base.fontSize = fields.fontSize;
         if (fields.fontWeight !== undefined) base.fontWeight = fields.fontWeight;
+        if (fields.fontFamily !== undefined) base.fontFamily = fields.fontFamily;
       }
-    } catch (_recordReadError) {
+    } catch (error) {
+      if (error instanceof StyleKernelResolverError) throw error;
       // Non-contract record: rely on resolver entry fields below.
     }
   }
