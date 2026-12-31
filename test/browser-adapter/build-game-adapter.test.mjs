@@ -424,7 +424,7 @@ test('旧 overlay 运行时与 overrides 已从构建链清除', () => {
   assert.equal(adapterSrc.includes('assertNoLegacyAdapterWasm'), true, 'air-adapter 应对退役 legacy 请求 fail-closed');
   assert.equal(adapterSrc.includes('crates/audit-font-shaper'), false, 'air-adapter 不得引用独立 shaper dist');
   assert.equal(adapterSrc.includes('crates/audit-layout-kernel'), false, 'air-adapter 不得引用独立 layout dist');
-  assert.equal(adapterSrc.includes('resolveRenderPlanKernel'), true, 'air-adapter 应把 unifiedCore RENDER 能力接到 render-plan resolver');
+  assert.equal(adapterSrc.includes('bootInput.unifiedCore'), true, 'air-adapter 应向 boot 转发 unifiedCore handle，由 runtime 解析 render-plan core adapter');
 });
 
 test('真实引擎根构建：共享 __engine 复制统一核心 wasm(.br) 与运行时最小集合', (t) => {

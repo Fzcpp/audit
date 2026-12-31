@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 
 import { validateDiagnosticsSnapshot } from '../../src/air-contracts/diagnostics-contract.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   createFakeEnv,
   createMockGL2,
@@ -16,6 +18,10 @@ import { createAirGameBoot as createRealAirGameBoot } from '../../src/air-web-bo
 
 const WASM = readFontShaperWasm();
 const BASE = 'https://games.test/real/index.html';
+const BAKED_RULES = bakeCssTextsToPrecompiledTable([]);
+const CORE_WASM_BYTES = new Uint8Array(
+  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+);
 
 test('real AIR1 runtime assembly renders the original DOM page in dom-ui mode and disposes cleanly', async () => {
   const html = [
@@ -86,7 +92,7 @@ test('real AIR1 layout boxes feed air-input hit testing so pointer clicks reach 
     env: envBundle.env,
     baseUrl: undefined,
     shaperWasmBytes: WASM,
-    options: { html, evaluator: evaluator.evaluate },
+    options: { html, evaluator: evaluator.evaluate, precompiledRules: BAKED_RULES.bytes, keyframes: BAKED_RULES.keyframes, coreWasm: CORE_WASM_BYTES },
   });
   try {
     await boot.init();
@@ -149,6 +155,9 @@ test('real assembly + real canvas texture presenter upload game canvas frames an
     options: {
       html,
       evaluator: evaluator.evaluate,
+      precompiledRules: BAKED_RULES.bytes,
+      keyframes: BAKED_RULES.keyframes,
+      coreWasm: CORE_WASM_BYTES,
       drawGameTexture(handle, info, opts) {
         presented.push({ handle, info: { ...info }, timestamp: opts.timestamp, rect: opts.rect });
         return { drew: true };
@@ -232,7 +241,7 @@ test('real assembly in webgl2-3d mode shares the host context and skips renderer
     env: envBundle.env,
     baseUrl: undefined,
     shaperWasmBytes: WASM,
-    options: { html, evaluator: evaluator.evaluate },
+    options: { html, evaluator: evaluator.evaluate, precompiledRules: BAKED_RULES.bytes, keyframes: BAKED_RULES.keyframes, coreWasm: CORE_WASM_BYTES },
   });
   try {
     await boot.init();
@@ -267,7 +276,7 @@ test('real assembly with canvas2d and no present hook draws the built-in present
     env: envBundle.env,
     baseUrl: undefined,
     shaperWasmBytes: WASM,
-    options: { html, evaluator: evaluator.evaluate },
+    options: { html, evaluator: evaluator.evaluate, precompiledRules: BAKED_RULES.bytes, keyframes: BAKED_RULES.keyframes, coreWasm: CORE_WASM_BYTES },
   });
   try {
     await boot.init();

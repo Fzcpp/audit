@@ -57,7 +57,7 @@ test('M205 abi-v2 source gates the +6 exports, LayoutGlyphRow 64B and FCH1 const
       `#\\[cfg\\(feature = "abi-v2"\\)\\]\\n#\\[no_mangle\\]\\npub extern "C" fn ${name}\\b`,
     );
     assert.match(v2Abi, fnPattern, `${name} must be a cfg(feature = "abi-v2") export`);
-    assert.ok(coreEmbed.includes(`"${name}"`), `${name} must be listed in the abi-v2 core_embed table`);
+    assert.ok(coreEmbed.includes(`${name},`), `${name} must be listed in the abi-v2 core_embed table`);
   }
   assert.match(v2Abi, /pub const V2_TEXT_OPT_RUST_PIPELINE: u32 = 1 << 0;/);
   assert.match(v2Abi, /pub const V2_TEXT_OPT_EMIT_GLYPHS: u32 = 1 << 1;/);
@@ -74,15 +74,13 @@ test('M205 abi-v2 source gates the +6 exports, LayoutGlyphRow 64B and FCH1 const
   }
   // M242 cfg split: the 40-function v2 table is compiled only for
   // all(abi-v2, not(abi-v3)); abi-v3 (implies abi-v2) has its own table.
-  assert.match(
-    coreEmbed,
-    /#\[cfg\(all\(feature = "abi-v2", not\(feature = "abi-v3"\)\)\)\]\npub const EXPORT_COUNT: usize = 40;/,
+  const abiV2Start = coreEmbed.indexOf(
+    '#[cfg(all(feature = "abi-v2", not(feature = "abi-v3"), not(feature = "text-layout-v1"), not(feature = "sticky-v1"), not(feature = "hooks-v1")))]\n// abi-v2\ndefine_exports!(40, [',
   );
-  const abiV2Table = coreEmbed.slice(
-    coreEmbed.indexOf('#[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]\npub const EXPORTS'),
-  );
+  assert.ok(abiV2Start >= 0, 'abi-v2 define_exports!(40, [...]) table must exist');
+  const abiV2Table = coreEmbed.slice(abiV2Start, coreEmbed.indexOf(']);', abiV2Start));
   for (const name of ADDITIVE_EXPORTS) {
-    assert.ok(abiV2Table.includes(`"${name}"`), `${name} must be in the abi-v2 EXPORTS table`);
+    assert.ok(abiV2Table.includes(`${name},`), `${name} must be in the abi-v2 EXPORTS table`);
   }
 });
 
