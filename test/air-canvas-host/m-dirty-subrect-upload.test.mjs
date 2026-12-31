@@ -1,10 +1,30 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import {
   createCanvasBackend,
   createCanvasTexturePresenter,
 } from '../../src/air-canvas-host/index.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { GL, createFakeHostCanvas, createVirtualCanvasElement } from './helpers.mjs';
+
+const DIST_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const distV5Exports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(DIST_V5_URL)))),
+  {},
+).exports;
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(
+  createValueCoreAdapter({ exports: distV5Exports, memory: distV5Exports.memory }),
+);
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 // Pixel-simulating mock GL: holds a real RGBA pixel buffer per texture and
 // honours UNPACK_FLIP_Y_WEBGL / UNPACK_SKIP_PIXELS / UNPACK_SKIP_ROWS exactly

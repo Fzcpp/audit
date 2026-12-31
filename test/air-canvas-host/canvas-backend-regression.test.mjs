@@ -1,15 +1,35 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import {
   createCanvasBackend,
   CANVAS_HOST_ERROR_CODES as CODES,
 } from '../../src/air-canvas-host/index.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { VirtualDocument } from '../../src/air-vnode/document.mjs';
 import {
   createFakeHostCanvas,
   createFakeHostCanvasFactory,
   createVirtualCanvasElement,
 } from './helpers.mjs';
+
+const DIST_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const distV5Exports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(DIST_V5_URL)))),
+  {},
+).exports;
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(
+  createValueCoreAdapter({ exports: distV5Exports, memory: distV5Exports.memory }),
+);
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 function asciiWidthFromDataUrl(url) {
   const b64 = url.split(',')[1];

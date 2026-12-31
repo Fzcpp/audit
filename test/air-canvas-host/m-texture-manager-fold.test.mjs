@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -9,6 +9,11 @@ import {
   PRESENTER_QUAD_VERTEX_SHADER,
   PRESENTER_QUAD_FRAGMENT_SHADER,
 } from '../../src/air-canvas-host/index.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import {
   createTextureManager,
   TEXTURE_QUAD_VERTEX_SHADER,
@@ -21,6 +26,19 @@ import {
   createFakeHostCanvasFactory,
   createVirtualCanvasElement,
 } from './helpers.mjs';
+
+const DIST_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const distV5Exports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(DIST_V5_URL)))),
+  {},
+).exports;
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(
+  createValueCoreAdapter({ exports: distV5Exports, memory: distV5Exports.memory }),
+);
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 const here = dirname(fileURLToPath(import.meta.url));
 
