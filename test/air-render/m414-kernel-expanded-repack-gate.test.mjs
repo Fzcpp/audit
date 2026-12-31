@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
-import { buildRenderPlan, packRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan, packRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import { INSTANCE_ATTRIBS } from '../../src/air-contracts/instance-layout.mjs';
 import { createMockGL2, fetchInstancedAttribute } from './mock-gl.mjs';
 

@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
-import { createDrawRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { createDrawRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import {
   REPO_ROOT,
   STYLE_STRIDE_U32,

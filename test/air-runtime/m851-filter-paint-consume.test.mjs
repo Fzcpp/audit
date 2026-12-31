@@ -11,7 +11,7 @@ import {
   isFilterRenderItem,
   packRenderPlan,
   renderPlanItemToInstanceFields,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 // NOTE: air-composite is deliberately not imported here —
 // test/air-runtime/source-scan.test.mjs pins this directory's imports to
 // contracts/runtime/style/assembly. The composite contract is pinned by

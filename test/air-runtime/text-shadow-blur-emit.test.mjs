@@ -8,7 +8,7 @@ import {
   packRenderPlan,
   renderPlanItemToInstanceFields,
   sampleAnimatedStyle,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import {
   INSTANCE_ATTRIBS,
   INSTANCE_STRIDE_FLOATS,

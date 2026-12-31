@@ -9,7 +9,7 @@ import {
   normalizeStyle,
   normalizeTextShadowLayers,
   sampleAnimatedStyle,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 
 const CORE_WASM_PATH = new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url);

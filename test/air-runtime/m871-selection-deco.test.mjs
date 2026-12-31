@@ -22,7 +22,7 @@ import {
   normalizeStyle,
   normalizeTextDecoration,
   packRenderPlan,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 
 function glyphQuad(x, w = 10, extra = {}) {
   return {

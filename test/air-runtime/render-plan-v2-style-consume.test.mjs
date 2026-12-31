@@ -31,7 +31,7 @@ import {
   normalizeStyle,
   preparePseudoElements,
   sampleAnimatedStyle,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 
 let nextId = 1;
 

@@ -27,7 +27,7 @@ import {
 import { validateSideRecordContracts } from '../../src/air-contracts/validate.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseFilterList, parseObjectPosition } from '../../src/air-style/values.mjs';
-import { normalizeBoxExtras } from '../../src/air-runtime/render-plan.mjs';
+import { normalizeBoxExtras } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 
 const VP = { width: 1000, height: 800 };

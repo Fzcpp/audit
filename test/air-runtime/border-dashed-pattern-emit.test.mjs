@@ -30,7 +30,7 @@ import {
   normalizeStyle,
   packRenderPlan,
   renderPlanItemToInstanceFields,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 // `test/air-runtime/source-scan.test.mjs` allowlists only static imports from
 // node:/air-contracts//air-runtime//air-style//air-assembly, while this mission
 // must verify the air-render shader/pack contract from its scoped test path;

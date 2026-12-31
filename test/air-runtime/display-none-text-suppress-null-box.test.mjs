@@ -19,7 +19,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
-import { buildRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan } from './oracle/render-plan-oracle.mjs';
 
 const SECRET = '隐藏文字SECRET';
 const SECRET_DIRECT = '直属隐藏DIRECT';

@@ -50,7 +50,7 @@ import {
   createDrawRenderPlan,
   packRenderPlan,
   preparePseudoElements,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import {
   IMAGE_ITEM_FLAG,
   IMAGE_ITEM_STRIDE_FLOATS,

@@ -18,7 +18,7 @@ import {
   normalizeStyle,
   normalizeTransformOriginRecord,
   resolveTransformOriginPx,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 
 // M712 round-2 (review rev-m712-r2 P2): the resolver's CSS-default center
 // transform-origin token must reach the shader on the LIVE render-plan paint

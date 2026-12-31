@@ -10,7 +10,7 @@ import {
   normalizeTransformOriginRecord,
   packRenderPlan,
   renderPlanItemToInstanceFields,
-} from '../../src/air-runtime/render-plan.mjs';
+} from '../air-runtime/oracle/render-plan-oracle.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(TEST_DIR, '..', '..');

@@ -21,7 +21,7 @@ import { SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables-c
 import {
   buildRenderPlan,
   normalizeStyle,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import {
   StyleRecordV2NormalizeError,
   v2TransformIsIdentity,

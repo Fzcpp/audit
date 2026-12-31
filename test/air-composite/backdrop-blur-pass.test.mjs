@@ -4,7 +4,7 @@ import { createMockGL, GL_CONSTANTS as GL, approxArray, approxEqual, srcModuleUr
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import * as blurModule from '../../src/air-composite/blur.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
-import { buildRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
 
 const {
   createBackdropBlurPass,

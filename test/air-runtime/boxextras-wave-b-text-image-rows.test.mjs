@@ -27,7 +27,7 @@ import {
   buildRenderPlan,
   normalizeBoxExtras,
   normalizeStyle,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import { createResolverLayoutHooks } from '../../src/air-assembly/layout-options.mjs';
 
 let nextId = 1;

@@ -32,7 +32,7 @@ import {
   buildRenderPlan,
   packRenderPlan,
   renderPlanItemToInstanceFields,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import {
   RENDER_PLAN_CORE_CAPABILITY,
   RENDER_PLAN_CORE_ERROR,

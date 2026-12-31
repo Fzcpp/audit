@@ -580,7 +580,7 @@ test('m872: M851-shaped plan end-to-end through the default pipeline (real pool)
 });
 
 test('m872: real M851 buildRenderPlan emission executes end-to-end (brightness/grayscale)', async () => {
-  const rp = await import('../../src/air-runtime/render-plan.mjs');
+  const rp = await import('../air-runtime/oracle/render-plan-oracle.mjs');
   const { env, pool } = setup();
   const handle = createCompositePipeline({ gl: env.gl, fboPool: pool });
   const VP2 = { width: 400, height: 300, dpr: 1 };
@@ -608,7 +608,7 @@ test('m872: real M851 buildRenderPlan emission executes end-to-end (brightness/g
 });
 
 test('m872: real M851 drop-shadow emission executes with shadow composite', async () => {
-  const rp = await import('../../src/air-runtime/render-plan.mjs');
+  const rp = await import('../air-runtime/oracle/render-plan-oracle.mjs');
   const { env, pool } = setup();
   const handle = createCompositePipeline({ gl: env.gl, fboPool: pool });
   const root = { nodeType: 1, nodeId: 9, tagName: 'DIV', parentNode: null, childNodes: [], textContent: '', className: '', attributes: {}, style: {}, flags: 0 };
@@ -634,7 +634,7 @@ test('m872: real M851 drop-shadow emission executes with shadow composite', asyn
 });
 
 test('m872: scrolled plan viewport shifts nothing for filter items (screen coords)', async () => {
-  const rp = await import('../../src/air-runtime/render-plan.mjs');
+  const rp = await import('../air-runtime/oracle/render-plan-oracle.mjs');
   const { env, pool } = setup();
   const handle = createCompositePipeline({ gl: env.gl, fboPool: pool });
   const root = { nodeType: 1, nodeId: 7, tagName: 'DIV', parentNode: null, childNodes: [], textContent: '', className: '', attributes: {}, style: {}, flags: 0 };

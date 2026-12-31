@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { INSTANCE_FLAGS, buildRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { INSTANCE_FLAGS, buildRenderPlan } from './oracle/render-plan-oracle.mjs';
 
 const VP = Object.freeze({ width: 1000, height: 800 });
 

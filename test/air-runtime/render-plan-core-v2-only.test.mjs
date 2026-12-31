@@ -30,7 +30,7 @@ import fs from 'node:fs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { createStyleKernelResolver } from '../../src/air-style/kernel-resolver.mjs';
 import { getStyleRecordV2Interner } from '../../src/air-style/style-record-v2-emit.mjs';
-import { buildRenderPlan, packRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan, packRenderPlan } from './oracle/render-plan-oracle.mjs';
 import {
   RENDER_PLAN_CORE_ERROR,
   RenderPlanCoreError,

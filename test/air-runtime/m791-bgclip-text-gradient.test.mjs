@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { RENDER_KIND, createStyleRecord } from '../../src/air-contracts/index.mjs';
-import { buildRenderPlan, normalizeStyle, normalizeBoxExtras } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan, normalizeStyle, normalizeBoxExtras } from './oracle/render-plan-oracle.mjs';
 import { validateBoxExtrasRecord } from '../../src/air-contracts/side-records.mjs';
 
 let __id = 1;

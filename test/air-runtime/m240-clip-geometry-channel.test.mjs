@@ -16,7 +16,7 @@ import { parseClipPath } from '../../src/air-style/values.mjs';
 import {
   normalizeBoxExtras,
   normalizeStyle,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import {
   validateBoxExtrasRecord,
   validateClipGeometryRecord,

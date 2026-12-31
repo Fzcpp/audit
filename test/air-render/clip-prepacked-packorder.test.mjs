@@ -35,7 +35,7 @@ import {
   createDrawRenderPlan,
   packRenderPlan,
   renderPlanItemToInstanceFields,
-} from '../../src/air-runtime/render-plan.mjs';
+} from '../air-runtime/oracle/render-plan-oracle.mjs';
 import {
   createSegmentDrawPlan,
   createAirRuntime,

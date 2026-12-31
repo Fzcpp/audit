@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { DIRTY, validateDiagnosticsSnapshot } from '../../src/air-contracts/index.mjs';
-import { AIR_PLAN_ANIMATION_META } from '../../src/air-runtime/render-plan.mjs';
+import { AIR_PLAN_ANIMATION_META } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 
 function createRig(options = {}) {

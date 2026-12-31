@@ -30,7 +30,7 @@ import {
   AIR_PLAN_TRANSITION_META,
   createTransitionRegistryOracle,
   setAnimKernelAdapter,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import { RENDER_PLAN_CORE_ERROR } from '../../src/air-runtime/render-plan-core.mjs';
 import { RUNTIME_KERNEL_ERROR_CODES } from '../../src/air-runtime/runtime.mjs';
 import { HOST_SAMPLER_ERROR } from '../../src/air-runtime/host-animation-sampler.mjs';

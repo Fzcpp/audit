@@ -16,7 +16,7 @@ import {
   SIDE_V2_PLAY_STATE,
   SIDE_V2_STEPS_POSITION,
 } from '../../src/air-contracts/style-side-tables-core.mjs';
-import { sampleAnimatedStyle, createTransitionRegistryOracle } from '../../src/air-runtime/render-plan.mjs';
+import { sampleAnimatedStyle, createTransitionRegistryOracle } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import { decodeStyleRecordV2Strict } from '../../src/air-contracts/style-record-v2.mjs';
 import { f32OfWord, SIDE_REF_NONE, transformPctFlagsFromRow } from './wasm.mjs';
 

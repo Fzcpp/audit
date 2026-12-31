@@ -12,7 +12,7 @@ import {
   normalizeFontFamily,
   parseFamilyListInput,
 } from '../../src/air-assembly/font-engine.mjs';
-import { parseFontFamilyList, parseFontFamilyName } from '../../src/air-runtime/render-plan.mjs';
+import { parseFontFamilyList, parseFontFamilyName } from '../air-runtime/oracle/render-plan-oracle.mjs';
 import {
   assertClose,
   buildTestTtf,

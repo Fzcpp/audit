@@ -8,7 +8,7 @@ import {
   computeBackdropBlurRegion,
   BACKDROP_BLUR_ERROR_CODES,
 } from '../../src/air-composite/backdrop-blur-pass.mjs';
-import { buildRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { buildRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
 
 // M1489: backdrop-filter rounded border clip no bleed.
 //

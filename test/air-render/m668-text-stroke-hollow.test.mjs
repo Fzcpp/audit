@@ -16,7 +16,7 @@ import {
 import {
   packRenderPlan,
   renderPlanItemToInstanceFields,
-} from '../../src/air-runtime/render-plan.mjs';
+} from '../air-runtime/oracle/render-plan-oracle.mjs';
 import {
   createGlyphAtlas,
   emitGlyphQuads,

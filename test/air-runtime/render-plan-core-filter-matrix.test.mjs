@@ -39,7 +39,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { buildElementFilterState, buildRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { buildElementFilterState, buildRenderPlan } from './oracle/render-plan-oracle.mjs';
 import {
   FILTER_KIND_NAME_BY_CODE,
   FILTER_MATRIX_OFF,

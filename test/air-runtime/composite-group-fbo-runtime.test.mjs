@@ -7,7 +7,7 @@ import {
   buildRenderPlan,
   createDrawRenderPlan,
   isGroupRenderItem,
-} from '../../src/air-runtime/render-plan.mjs';
+} from './oracle/render-plan-oracle.mjs';
 import { RenderContractError } from '../../src/air-contracts/scene-validate.mjs';
 
 const { createCompositePipeline } = await import(
