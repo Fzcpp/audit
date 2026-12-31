@@ -1013,6 +1013,33 @@ export class VStyleDeclaration {
     return this._entries.map((e) => [e[0], e[1], e[2]]);
   }
   _replaceEntries(entries) {
+    // M539：绑定 inline core provider 时，属性路径 / cloneNode 的整块替换逐条
+    // 交 Rust inline kernel 的 expandNewProperty（shorthand 展开与长手校验由内核
+    // 完成；typed InlineCoreAdapterError 直接冒泡，不回退 JS）。绝不把已存
+    // [name,value,prio] 三元组拼回 CSS 文本再解析：存储值可合法含 `!important`
+    // 文本、`;`、注释、未闭合引号或尾反斜杠（自定义/未知属性原样存储），文本
+    // 往返会截断值、伪造优先级或吞掉后续声明（cloneNode 数据完整性）。返回的
+    // 三元组按下方 legacy 位置合并规则落入 next（同名原位覆盖，否则追加），
+    // 与 legacy 一致不触发 _onChange。未绑定 provider 时走下方原 JS 循环。
+    const adapter = resolveInlineCoreAdapter();
+    if (adapter) {
+      const next = [];
+      for (const e of entries || []) {
+        if (!e) continue;
+        const name = e[0];
+        if (typeof name !== 'string' || name === '') continue;
+        const v = String(e[1] == null ? '' : e[1]).trim();
+        if (v === '') continue;
+        const res = adapter.expandNewProperty(name, v, normalizePriority(e[2]));
+        if (res.invalid) continue;
+        for (const x of res.entries) {
+          const at = next.findIndex((y) => y[0] === x[0]);
+          if (at >= 0) next[at] = x; else next.push(x);
+        }
+      }
+      this._entries = next;
+      return;
+    }
     // 属性路径（setAttribute('style')）与克隆走这里：shorthand 条目在此展开，
     // 非法条目丢弃、其余按序后写覆盖先写（与 _applyCssText 同口径）。
     const next = [];
@@ -1033,6 +1060,19 @@ export class VStyleDeclaration {
       }
     }
     this._entries = next;
+  }
+  _replaceFromAttributeValue(rawValue) {
+    // M539：setAttribute('style') 属性路径（nodes.mjs）。绑定 inline core
+    // provider 时直接把原始属性串交内核解析（不再先跑 JS
+    // parseStyleTextToEntries），与 _applyCssText 绑定分支同口径；与 legacy
+    // 属性路径的 _replaceEntries 一致不触发 _onChange。未绑定回退 legacy
+    // JS 解析 + _replaceEntries。
+    const adapter = resolveInlineCoreAdapter();
+    if (adapter) {
+      this._entries = adapter.parseCssText(rawValue == null ? '' : String(rawValue));
+      return;
+    }
+    this._replaceEntries(parseStyleTextToEntries(rawValue));
   }
   get cssText() { return serializeEntries(this._entries); }
   set cssText(v) { this._applyCssText(v); }
