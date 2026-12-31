@@ -1,10 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { validateDiagnosticsSnapshot } from '../../src/air-contracts/diagnostics-contract.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import {
-  AIR_ASSEMBLY_ERROR, createAssemblyFontEngine, browserBootstrapAir1 } from '../../src/air-assembly/index.mjs';
+  AIR_ASSEMBLY_ERROR, createAssemblyFontEngine,
+  browserBootstrapAir1 as realBrowserBootstrapAir1 } from '../../src/air-assembly/index.mjs';
+import { createAir1RuntimeAssembly as realCreateAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import {
   createFakePlatform,
   createFakeBrowserEnv,
@@ -13,12 +18,80 @@ import {
   buildTestTtf,
   decodeDrawInstances,
 } from './helpers.mjs';
-import { createAir1RuntimeAssembly } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
-const EMPTY_RULES = { version: 1, rules: [] };
+const EMPTY_RULES = bakeCssTextsToPrecompiledTable([]).bytes;
+
+const CORE_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+let coreModuleCache = null;
+function kernelCoreBinding() {
+  if (coreModuleCache === null) coreModuleCache = new WebAssembly.Module(fs.readFileSync(CORE_V5_URL));
+  const instance = new WebAssembly.Instance(coreModuleCache, {});
+  return { exports: instance.exports, memory: instance.exports.memory };
+}
+
+function defaultTestFontAssetFor(html) {
+  const codePoints = new Set();
+  for (let cp = 0x20; cp <= 0x7e; cp += 1) codePoints.add(cp);
+  for (const ch of String(html)) {
+    const cp = ch.codePointAt(0);
+    if (Number.isInteger(cp) && cp >= 0x20 && !(cp >= 0xd800 && cp <= 0xdfff)) codePoints.add(cp);
+  }
+  const sorted = Array.from(codePoints).sort((a, b) => a - b);
+  return encodeFontAsset({
+    version: 2,
+    unitsPerEm: 1000,
+    fontSizePx: 1000,
+    ascenderUnits: 800,
+    descenderUnits: 200,
+    lineGapUnits: 0,
+    faceIndex: 0,
+    fontHash: 0x05ec1735,
+    codePoints: sorted,
+    advancesUnits: sorted.map(() => 500),
+  });
+}
+
+function shouldInjectDefaultTestFontAsset(options) {
+  const hasFontSource = (options.fontAsset !== undefined && options.fontAsset !== null)
+    || (options.fontAssets !== undefined && options.fontAssets !== null)
+    || (options.fontBytes !== undefined && options.fontBytes !== null)
+    || (options.fontFaces !== undefined && options.fontFaces !== null)
+    || (options.fontFamilies !== undefined && options.fontFamilies !== null)
+    || (options.metricsProvider !== undefined && options.metricsProvider !== null);
+  const shaperBytes = options.shaperWasmBytes;
+  const hasShaperBytes = shaperBytes !== undefined && shaperBytes !== null
+    && (shaperBytes.byteLength === undefined || shaperBytes.byteLength > 0);
+  const hasShaperSource = hasShaperBytes
+    || (options.shaper !== undefined && options.shaper !== null)
+    || (options.shaperExports !== undefined && options.shaperExports !== null);
+  return !hasFontSource && hasShaperSource;
+}
+
+function createAir1RuntimeAssembly(options = {}) {
+  const next = { ...options };
+  if (next.precompiledRules === undefined) next.precompiledRules = EMPTY_RULES;
+  if (next.unifiedCore === undefined) next.unifiedCore = kernelCoreBinding();
+  if (shouldInjectDefaultTestFontAsset(next) && typeof next.html === 'string') {
+    next.fontAsset = defaultTestFontAssetFor(next.html);
+  }
+  return realCreateAir1RuntimeAssembly(next);
+}
+
+function browserBootstrapAir1(options) {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    return realBrowserBootstrapAir1(options);
+  }
+  const next = { ...options };
+  if (next.unifiedCore === undefined) next.unifiedCore = kernelCoreBinding();
+  if (shouldInjectDefaultTestFontAsset(next) && typeof next.html === 'string') {
+    next.fontAsset = defaultTestFontAssetFor(next.html);
+  }
+  return realBrowserBootstrapAir1(next);
+}
+
 function bootBrowserAir1(options) {
-  return browserBootstrapAir1({ precompiledRules: EMPTY_RULES, renderPlanMode: 'js', ...options });
+  return browserBootstrapAir1({ precompiledRules: EMPTY_RULES, ...options });
 }
 const TTF = buildTestTtf();
 
