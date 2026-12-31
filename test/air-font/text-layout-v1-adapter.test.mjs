@@ -29,6 +29,10 @@ import {
   makeFixtureProvider,
 } from '../air-layout/text-layout-v1-corpus.mjs';
 import { decodeFontAsset } from '../../src/air-font/font-asset.mjs';
+import {
+  CORE_FUNCTION_EXPORT_COUNT_V5,
+  CORE_REQUIRED_EXPORTS_V5,
+} from '../../src/air-kernel-core/core-loader.mjs';
 
 const DEFAULT_DIST_WASM = path.join(
   AUDIT_DIR,
@@ -262,7 +266,11 @@ test('M401 kernel path parity against the committed corpus (feature-built wasm)'
   assert.deepEqual(detected.missing, []);
   const names = Object.keys(api);
   assert.equal(names.filter((name) => name.startsWith('air_layout_')).length, 54);
-  assert.equal(names.length, 298);
+  assert.equal(names.length, CORE_REQUIRED_EXPORTS_V5.length);
+  assert.equal(
+    names.filter((name) => name !== 'memory').length,
+    CORE_FUNCTION_EXPORT_COUNT_V5,
+  );
 
   const corpus = readCommittedCorpus();
   const kernel = createTextLayoutKernel(api, { fontAssetBytes: readCommittedFontBytes() });

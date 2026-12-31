@@ -4,6 +4,10 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
+import {
+  CORE_FUNCTION_EXPORT_COUNT_V5,
+  CORE_REQUIRED_EXPORTS_V5,
+} from '../../src/air-kernel-core/core-loader.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
@@ -326,7 +330,12 @@ test('wasm exports the air_layout_* ABI v2 surface with zero imports and locked 
   for (const name of AIR_LAYOUT_EXPORTS) {
     assert.ok(airExports.includes(name), `${name} must be present in the unified core layout namespace`);
   }
-  assert.equal(exportNames.length, 298, 'unified core exports 297 functions + memory (linker globals stripped)');
+  assert.equal(exportNames.length, CORE_REQUIRED_EXPORTS_V5.length, 'unified core exports the live required surface (functions + memory)');
+  assert.equal(
+    exportNames.filter((name) => name !== 'memory').length,
+    CORE_FUNCTION_EXPORT_COUNT_V5,
+    'unified core exports the live function count (linker globals stripped)',
+  );
   assert.equal(new Set(exportNames).size, exportNames.length);
 
   const api = await WebAssembly.instantiate(bytes, {});
