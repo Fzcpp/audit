@@ -56,6 +56,7 @@ const MANIFEST = {
 const CORE_PATH = AUDIT_CORE_WASM_PACKAGE_PATHS.core;
 const CORE_BR_PATH = AUDIT_CORE_WASM_BR_PACKAGE_PATHS['core-br'];
 const COMMITTED_CORE_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_DIST))).length;
+const COMMITTED_CORE_EXPORT_ENTRIES = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_DIST)));
 
 function loadPrimaryWasm() {
   return {
@@ -133,18 +134,18 @@ function wasmWithMemoryNamed(name) {
   return Buffer.from(parts);
 }
 
-test('pinned final-form surface mirrors the wx-wasm-loader audit-core ABI v5 profile exactly (298/300)', () => {
+test('pinned final-form surface mirrors the wx-wasm-loader audit-core ABI v5 profile exactly (322/322)', () => {
   assert.deepEqual(Object.keys(AUDIT_WASM_FINAL_FORM), ['core']);
   const profiles = AUDIT_WASM_FINAL_FORM_CORE_PROFILES;
   assert.deepEqual(Object.keys(profiles), ['5']);
   assert.equal(profiles[3], undefined);
   assert.equal(profiles[4], undefined);
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 298);
-  assert.equal(AUDIT_CORE_EXPORTS.length, 300);
-  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 298);
-  assert.equal(AUDIT_CORE_V5_EXPORTS.length, 300);
-  assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.length, 295);
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 300);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 322);
+  assert.equal(AUDIT_CORE_EXPORTS.length, 322);
+  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 322);
+  assert.equal(AUDIT_CORE_V5_EXPORTS.length, 322);
+  assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.length, 319);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 322);
   assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.allNames].sort(), [...AUDIT_CORE_EXPORTS].sort());
   assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.requiredNames].sort(), [...AUDIT_CORE_REQUIRED_EXPORTS].sort());
   assert.deepEqual([...profiles[5].allNames].sort(), [...AUDIT_CORE_V5_EXPORTS].sort());
@@ -217,6 +218,10 @@ test('M92 validateWasmModuleFinalForm: real core dist passes; stubs/corrupt/impo
   assert.equal(coreVerdict.pass, true, coreVerdict.message);
   assert.equal(coreVerdict.importCount, 0);
   assert.equal(coreVerdict.exportCount, COMMITTED_CORE_EXPORT_COUNT);
+  assert.equal(COMMITTED_CORE_EXPORT_COUNT, 322, 'committed dist-v5 exports 322 names');
+  assert.equal(COMMITTED_CORE_EXPORT_ENTRIES.filter((e) => e.kind === 'function').length, 321, 'committed dist-v5 exports 321 functions');
+  assert.equal(COMMITTED_CORE_EXPORT_ENTRIES.filter((e) => e.kind === 'memory').length, 1, 'committed dist-v5 exports exactly one memory');
+  assert.equal(COMMITTED_CORE_EXPORT_ENTRIES.filter((e) => e.kind === 'global').length, 0, 'committed dist-v5 exports 0 linker globals');
 
   // Zero-filled stub (the classic "renamed placeholder" trap).
   const stub = validateWasmModuleFinalForm(Buffer.alloc(60000, 0), AUDIT_WASM_FINAL_FORM.core);
@@ -348,10 +353,10 @@ test('content-info trio is required: absent/partial trio fails closed, full v5 t
   const fullWasm = minimalWasm({ exportsList: [...baseNames.map(fnExport), memoryExport] });
   const fullVerdict = validateWasmModuleFinalForm(fullWasm, expectation);
   assert.equal(fullVerdict.pass, true, fullVerdict.message);
-  assert.equal(fullVerdict.exportCount, 298);
+  assert.equal(fullVerdict.exportCount, 322);
   assert.equal(Object.prototype.hasOwnProperty.call(fullVerdict, 'optionalExports'), false);
 
-  // Trio-less surface (legacy 175-export base) fails closed with all 3 missing.
+  // Trio-less surface (legacy 319-export base) fails closed with all 3 missing.
   const absentNames = baseNames.filter((name) => !CONTENT_INFO.includes(name));
   const absentWasm = minimalWasm({ exportsList: [...absentNames.map(fnExport), memoryExport] });
   const absentVerdict = validateWasmModuleFinalForm(absentWasm, expectation);
@@ -383,7 +388,7 @@ test('content-info trio is required: absent/partial trio fails closed, full v5 t
   assert.equal(wrongKindVerdict.pass, false);
   assert.equal(wrongKindVerdict.code, 'AUDIT_WASM_FINAL_FORM_EXPORT_KIND_MISMATCH');
 
-  // Allowed surface is not widened: full 196 + a rogue export fails closed.
+  // Allowed surface is not widened: full 322 + a rogue export fails closed.
   const rogueWasm = minimalWasm({
     exportsList: [...baseNames.map(fnExport), fnExport('rogue_export'), memoryExport],
   });

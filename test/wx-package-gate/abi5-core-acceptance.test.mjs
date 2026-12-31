@@ -1,6 +1,6 @@
 // M418/M442/M485/M518: wx package gate accepts the committed core ABI v5
-// artifact (dist-v5: 300 exports = 295 namespace functions + 2 core ABI +
-// memory + 2 linker globals, caps known+required 0x7ffffffe) through the
+// artifact (dist-v5: 322 exports = 319 namespace functions + 2 core ABI +
+// memory, 0 linker globals, caps known+required 0x7ffffffe) through the
 // probe-selected ABI 5-only final-form profile.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -48,26 +48,31 @@ function syntheticCoreBytes(abiVersion, capabilities = 0x7ffffffe) {
   });
 }
 
-test('M418/M442/M485/M518/M531/M545 package-gate final-form profile is ABI 5 only (300 exports / 298 required / 0x7ffffffe)', () => {
+test('M418/M442/M485/M518/M531/M545 package-gate final-form profile is ABI 5 only (322 exports / 322 required / 0x7ffffffe)', () => {
   assert.equal(AUDIT_CORE_FINAL_FORM_ABI_VERSION, 5);
   assert.equal(AUDIT_CORE_FINAL_FORM_ABI_VERSION_V5, 5);
   assert.equal(AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK, 0x7ffffffe);
   assert.equal(AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK_V5, 0x7ffffffe);
   assert.equal(AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES_V5, 0x7ffffffe);
   assert.deepEqual(Object.keys(AUDIT_WASM_FINAL_FORM_CORE_PROFILES), ['5']);
-  assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].requiredNames.length, 298);
-  assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].allowedExports.length, 298);
+  assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].requiredNames.length, 322);
+  assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].allowedExports.length, 322);
   assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].abiVersion, 5);
   assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].capabilities, 0x7ffffffe);
   // Top-level pin is the ABI v5 surface.
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 298);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 322);
 });
 
 test('M418/M442/M485/M518 package-gate accepts the committed dist-v5 core, rejects ABI 4 and ABI 3 cores (synthetic)', () => {
   const expectation = resolveWasmFinalFormExpectation('core');
+  const distEntries = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(DIST_V5)));
+  assert.equal(distEntries.length, 322, 'committed dist-v5 exports 322 names');
+  assert.equal(distEntries.filter((e) => e.kind === 'function').length, 321, 'committed dist-v5 exports 321 functions');
+  assert.equal(distEntries.filter((e) => e.kind === 'memory').length, 1, 'committed dist-v5 exports exactly one memory');
+  assert.equal(distEntries.filter((e) => e.kind === 'global').length, 0, 'committed dist-v5 exports 0 linker globals');
   const v5 = validateWasmModuleFinalForm(fs.readFileSync(DIST_V5), expectation);
   assert.equal(v5.pass, true, v5.message);
-  assert.equal(v5.exportCount, 298);
+  assert.equal(v5.exportCount, 322);
   const v4 = validateWasmModuleFinalForm(syntheticCoreBytes(4, 0x7ffe), expectation);
   assert.equal(v4.pass, false);
   assert.equal(v4.code, 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH');

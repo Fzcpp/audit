@@ -1,6 +1,6 @@
 // M418/M442/M456/M485/M518: wx wasm loader accepts only core ABI 5 (the
-// committed dist-v5 artifact: 300 exports = 297 functions + memory +
-// __data_end + __heap_base, 298 required, caps known/required 0x7ffffffe)
+// committed dist-v5 artifact: 322 exports = 321 functions + memory, 0 linker
+// globals, 322 required, caps known/required 0x7ffffffe)
 // selected by the core's own air_core_abi_version() probe. L1-static-host-shim
 // (pure Node mock/byte-host tests; no simulator/browser).
 import test from 'node:test';
@@ -37,9 +37,9 @@ const DIST_V5 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_
 const V5_BYTES = new Uint8Array(fs.readFileSync(DIST_V5));
 
 // M555: dist-v4 is deleted from the tree. The retired ABI 4 core is emulated
-// in memory by dropping the 95 additive v5 slice exports from dist-v5
-// (205 remaining exports = 191 v4 base + 2 core ABI + memory + 2 linker
-// globals), so the ABI 5 strict profile reports the 95 missing functions.
+// in memory by dropping the 119 additive v5 slice exports from dist-v5
+// (203 remaining exports = 200 v4 base functions + 2 core ABI + memory), so
+// the ABI 5 strict profile reports the 119 missing functions.
 function readLeb(bytes, offset) {
   let value = 0;
   let shift = 0;
@@ -112,7 +112,7 @@ function makeBytePathHost(entries) {
   };
 }
 
-test('M418/M442/M485/M518/M531/M545 wx loader ABI 5 profile tables (300 exports / 298 required / caps 0x7ffffffe)', () => {
+test('M418/M442/M485/M518/M531/M545 wx loader ABI 5 profile tables (322 exports / 322 required / caps 0x7ffffffe)', () => {
   assert.equal(WX_WASM_CORE_ABI_VERSION, 5);
   assert.equal(WX_WASM_CORE_ABI_VERSION_V5, 5);
   assert.equal(WX_WASM_CORE_CAPABILITY_MASK, 0x7ffffffe);
@@ -120,10 +120,10 @@ test('M418/M442/M485/M518/M531/M545 wx loader ABI 5 profile tables (300 exports 
   assert.equal(WX_WASM_CORE_REQUIRED_CAPABILITY_MASK_V5, 0x7ffffffe);
   assert.deepEqual([...WX_WASM_CORE_SUPPORTED_ABI_VERSIONS], [5]);
 
-  assert.equal(AUDIT_CORE_V5_NAMESPACE_EXPORTS.length, 295);
-  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 298);
-  assert.equal(AUDIT_CORE_V5_EXPORTS.length, 298);
-  assert.equal(new Set(AUDIT_CORE_V5_EXPORTS).size, 298);
+  assert.equal(AUDIT_CORE_V5_NAMESPACE_EXPORTS.length, 319);
+  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 322);
+  assert.equal(AUDIT_CORE_V5_EXPORTS.length, 322);
+  assert.equal(new Set(AUDIT_CORE_V5_EXPORTS).size, 322);
   assert.equal(AUDIT_CORE_V5_EXPORTS, AUDIT_CORE_EXPORTS);
   assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS, AUDIT_CORE_REQUIRED_EXPORTS);
   for (const name of [
@@ -150,8 +150,8 @@ test('M418/M442/M485/M518/M531/M545 wx loader ABI 5 profile tables (300 exports 
   assert.equal(v5Profile.abiVersion, 5);
   assert.equal(v5Profile.exportNames, AUDIT_CORE_V5_EXPORTS);
   assert.equal(v5Profile.requiredExports, AUDIT_CORE_V5_REQUIRED_EXPORTS);
-  assert.equal(v5Profile.expectedExportCount, 298);
-  assert.equal(v5Profile.requiredExportCount, 298);
+  assert.equal(v5Profile.expectedExportCount, 322);
+  assert.equal(v5Profile.requiredExportCount, 322);
   assert.equal(v5Profile.rejectUnexpectedExports, true);
   assert.deepEqual(Object.keys(WASM_CORE_ABI_PROFILES), ['5']);
   assert.equal(WASM_CORE_ABI_PROFILES[5], v5Profile);
@@ -160,13 +160,18 @@ test('M418/M442/M485/M518/M531/M545 wx loader ABI 5 profile tables (300 exports 
 
 test('M418/M442/M485/M518 wx loader accepts the committed dist-v5 (abi 5 / caps 0x7ffffffe) and rejects dist-v4', async () => {
   const v5Bytes = new Uint8Array(fs.readFileSync(DIST_V5));
+  const v5Entries = WebAssembly.Module.exports(new WebAssembly.Module(v5Bytes));
+  assert.equal(v5Entries.length, 322, 'committed dist-v5 exports 322 names');
+  assert.equal(v5Entries.filter((e) => e.kind === 'function').length, 321, 'committed dist-v5 exports 321 functions');
+  assert.equal(v5Entries.filter((e) => e.kind === 'memory').length, 1, 'committed dist-v5 exports exactly one memory');
+  assert.equal(v5Entries.filter((e) => e.kind === 'global').length, 0, 'committed dist-v5 exports 0 linker globals');
   const host5 = makeBytePathHost({ 'audit-wasm/audit_core.wasm': v5Bytes });
   const res5 = await loadWxCoreWasm({ host: host5.host, brFallback: false });
   assert.equal(res5.coreAbiVersion, 5);
   assert.equal(res5.capabilities, 0x7ffffffe);
-  assert.equal(res5.exportCount, 298);
+  assert.equal(res5.exportCount, 322);
   assert.equal(res5.profile, 'audit-core');
-  assert.equal(res5.expectedExports.length, 298);
+  assert.equal(res5.expectedExports.length, 322);
 
   // The retired ABI 4 core fails closed on the strict ABI 5 export surface.
   const v4Bytes = V4_BYTES;
@@ -176,7 +181,7 @@ test('M418/M442/M485/M518 wx loader accepts the committed dist-v5 (abi 5 / caps 
     (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.MISSING_EXPORTS,
   );
 
-  // ABI 5 mock with the v4 surface fails closed on the missing 95 v5 exports.
+  // ABI 5 mock with the v4 surface fails closed on the missing 119 v5 exports.
   const mockV4Surface = {};
   const v4Module = new WebAssembly.Module(v4Bytes);
   for (const entry of WebAssembly.Module.exports(v4Module)) {
@@ -188,7 +193,7 @@ test('M418/M442/M485/M518 wx loader accepts the committed dist-v5 (abi 5 / caps 
   mockV4Surface.air_core_capabilities = () => 0xfffffe;
   assert.throws(
     () => validateWasmExports(mockV4Surface, { profile: 'audit-core' }),
-    (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.MISSING_EXPORTS && e.missing.length === 95,
+    (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.MISSING_EXPORTS && e.missing.length === 119,
   );
 
   // ABI 5 probe with a v4 capability mask fails verifyCoreWasmAbi.
