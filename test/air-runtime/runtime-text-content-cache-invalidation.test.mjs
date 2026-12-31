@@ -44,17 +44,15 @@ function makeBoxStyle({
   lineHeight = LINE_HEIGHT,
   textAlign = 'left',
 } = {}) {
-  const rec = createStyleRecord();
-  writeStyleU32(rec, STYLE_U32.DISPLAY, display === 'flex' ? DISPLAY.FLEX : DISPLAY.BLOCK);
-  writeStyleU32(rec, STYLE_U32.JUSTIFY, justifyContent === 'center' ? JUSTIFY.CENTER : JUSTIFY.FLEX_START);
-  writeStyleU32(rec, STYLE_U32.WIDTH_U, UNIT.PX);
-  writeStyleF32(rec, STYLE_U32.WIDTH_U + 1, width);
-  writeStyleU32(rec, STYLE_U32.HEIGHT_U, UNIT.PX);
-  writeStyleF32(rec, STYLE_U32.HEIGHT_U + 1, height);
-  writeStyleF32(rec, STYLE_U32.FONT_SIZE, fontSize);
-  writeStyleF32(rec, STYLE_U32.LINE_HEIGHT, lineHeight);
-  writeStyleU32(rec, STYLE_U32.TEXT_ALIGN, TEXT_ALIGN[textAlign.toUpperCase()]);
-  return rec;
+  return {
+    display: display === 'flex' ? DISPLAY.FLEX : DISPLAY.BLOCK,
+    justifyContent,
+    width,
+    height,
+    fontSize,
+    lineHeight,
+    textAlign,
+  };
 }
 
 function advanceOf(ch) {
@@ -220,21 +218,20 @@ function nodeText(node) {
   return '';
 }
 
-function readPx(rec, unitSlot, valueSlot) {
-  const unit = readStyleU32(rec, unitSlot);
-  const value = readStyleF32(rec, valueSlot);
-  return unit === UNIT.PX && Number.isFinite(value) && value >= 0 ? value : null;
+function readPx(rec, key) {
+  const value = rec && typeof rec === 'object' ? Number(rec[key]) : NaN;
+  return Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 function readTextStyle(rec) {
-  const fontSize = readStyleF32(rec, STYLE_U32.FONT_SIZE);
-  const lineHeight = readStyleF32(rec, STYLE_U32.LINE_HEIGHT);
+  const fontSize = Number(rec && rec.fontSize);
+  const lineHeight = Number(rec && rec.lineHeight);
   return {
     fontSize: Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 16,
     lineHeight: Number.isFinite(lineHeight) && lineHeight > 0
       ? lineHeight
       : (Number.isFinite(fontSize) && fontSize > 0 ? fontSize * 1.2 : 24),
-    textAlign: normalizeAlign(readStyleU32(rec, STYLE_U32.TEXT_ALIGN)),
+    textAlign: normalizeAlign(rec && rec.textAlign),
   };
 }
 
@@ -277,9 +274,9 @@ function createHonestLayoutEngine() {
     function layoutBox(node, x, y) {
       const rec = styleOf(node);
       if (!rec) return { x, y, w: 0, h: 0, contentX: x, contentY: y, contentW: 0, contentH: 0 };
-      const display = readStyleU32(rec, STYLE_U32.DISPLAY);
-      const w = readPx(rec, STYLE_U32.WIDTH_U, STYLE_U32.WIDTH_V) ?? (800 - x);
-      const declaredH = readPx(rec, STYLE_U32.HEIGHT_U, STYLE_U32.HEIGHT_V);
+      const display = rec.display === DISPLAY.FLEX || rec.display === 'flex' ? DISPLAY.FLEX : DISPLAY.BLOCK;
+      const w = readPx(rec, 'width') ?? (800 - x);
+      const declaredH = readPx(rec, 'height');
       const box = {
         x,
         y,
@@ -295,7 +292,7 @@ function createHonestLayoutEngine() {
       const textStyle = readTextStyle(rec);
 
       if (display === DISPLAY.FLEX) {
-        const justify = readStyleU32(rec, STYLE_U32.JUSTIFY);
+        const justify = rec.justifyContent === 'center' || rec.justifyContent === JUSTIFY.CENTER ? JUSTIFY.CENTER : JUSTIFY.FLEX_START;
         let rowWidth = 0;
         const items = [];
         for (const kid of kids) {

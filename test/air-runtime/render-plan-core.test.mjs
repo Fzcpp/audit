@@ -891,11 +891,11 @@ test('M259 kernel feature matrix: enum/border/visibility/filter/group codes and 
     const rev2Ok = v3.buildPlan(syntheticInput(syntheticRow({ 0: STYLE_RECORD_V2_SCHEMA_REV_V2 })));
     assert.equal(rev2Ok.ok, true);
     assert.equal(rev2Ok.itemCount, 1);
-    // rev > 2 rejected by the adapter pre-scan (typed code + nodeId).
+    // rev > 3 rejected by the adapter pre-scan (typed code + nodeId).
     expectCoreError(
-      () => v3.buildPlan(syntheticInput(syntheticRow({ 0: 3 }))),
+      () => v3.buildPlan(syntheticInput(syntheticRow({ 0: 4 }))),
       RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
-      (err) => err.reason === 'schema-rev-unsupported' && err.nodeId === 1 && err.schemaRev === 3,
+      (err) => err.reason === 'schema-rev-unsupported' && err.nodeId === 1 && err.schemaRev === 4,
     );
   });
 });
@@ -1031,18 +1031,31 @@ test('M259 pre-scan: residual legacy paint extras fail closed (mix-blend, isolat
     const decoOut = v3.buildPlan({ ...deco.input, boxExtrasOf: (node) => (node === deco.card ? { textDecoration: 'underline' } : null) });
     assert.equal(decoOut.ok, true);
     // Unsupported background-clip:text gradient sources / shapes stay typed fail-closed.
-    const clipCases = [
-      [{ backgroundClip: 'text', backgroundLayers: [{ type: 'gradient', gradient: { kind: 'linear', stops: [{ offset: 0, color: [1, 0, 0, 1] }, { offset: 1, color: [0, 0, 1, 1] }] } }] }, 'background-clip-text-layers'],
-      [{ backgroundClip: 'text', textGradient: { kind: 'linear', direction: 'to right', stops: [{ offset: 0, color: [1, 0, 0, 1] }, { offset: 1, color: [0, 0, 1, 1] }] } }, 'text-gradient-direction'],
-      [{ backgroundClip: 'text', textGradient: { kind: 'linear', stops: new Array(23).fill(0).map((_, i) => ({ offset: i / 22, color: [1, 1, 1, 1] })) } }, 'text-gradient-stops'],
-    ];
-    for (const [extras, reason] of clipCases) {
-      expectCoreError(
-        () => v3.buildPlan({ ...fixture.input, boxExtrasOf: (node) => (node === fixture.card ? extras : null) }),
-        RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_TEXT,
-        (err) => err.reason === reason && err.nodeId === fixture.card.nodeId,
-      );
-    }
+    const gradRefClip = buildFixture([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', 'background-image': 'linear-gradient(90deg, rgb(255, 0, 0), rgb(0, 0, 255))', 'background-clip': 'text' } }]);
+    expectCoreError(
+      () => v3.buildPlan(gradRefClip.input),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_TEXT,
+      (err) => err.reason === 'background-clip-text-gradient-ref' && err.nodeId === gradRefClip.card.nodeId,
+    );
+    const layersClip = buildFixture([{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', 'background-image': 'linear-gradient(90deg, rgb(255, 0, 0), rgb(0, 0, 255)), linear-gradient(0deg, rgb(0, 255, 0), rgb(255, 255, 255))', 'background-clip': 'text' } }]);
+    expectCoreError(
+      () => v3.buildPlan(layersClip.input),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_TEXT,
+      (err) => err.reason === 'background-clip-text-layers' && err.nodeId === layersClip.card.nodeId,
+    );
+    const stopsCss = `linear-gradient(90deg, ${Array.from({ length: 23 }, (_, i) => `rgb(${i}, ${i}, ${i}) ${(i * 100) / 22}%`).join(', ')})`;
+    const stopsClip = buildFixture([{ selector: '.card', declarations: { 'background-clip': 'text', 'text-gradient': stopsCss } }]);
+    expectCoreError(
+      () => v3.buildPlan(stopsClip.input),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_TEXT,
+      (err) => err.reason === 'text-gradient-stops' && err.nodeId === stopsClip.card.nodeId,
+    );
+    const lenClip = buildFixture([{ selector: '.card', declarations: { 'background-clip': 'text', 'text-gradient': 'linear-gradient(90deg, rgb(255, 0, 0) 0px, rgb(0, 0, 255) 10px)' } }]);
+    expectCoreError(
+      () => v3.buildPlan(lenClip.input),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_TEXT,
+      (err) => err.reason === 'text-gradient-stop-length' && err.nodeId === lenClip.card.nodeId,
+    );
   });
 });
 
@@ -1109,20 +1122,17 @@ test('M259 pre-scan: text run/glyph features without row slots, ellipsis, baked 
       RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
       (err) => err.nodeId === baked.card.nodeId && err.reason === 'resolved-transform-without-row',
     );
-    // legacy transform channel present but row word 110 == 0
+    // S6-4a: plain styleOf transform with row word 110 == 0 is ignored on v2-only staging.
     resetIds();
     const root = el('div', 'root');
-    expectCoreError(
-      () => v3.buildPlan({
-        root,
-        styleOf: () => ({ bgColor: [0, 0, 0, 1], transform: [1, 0, 0, 1, 5, 0] }),
-        layoutOf: () => ({ x: 0, y: 0, width: 50, height: 50 }),
-        viewport: VP,
-        styleRecordV2Of: () => syntheticRow(),
-      }),
-      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
-      (err) => err.reason === 'transform-not-in-row',
-    );
+    const plainTransformOnly = v3.buildPlan({
+      root,
+      styleOf: () => ({ bgColor: [0, 0, 0, 1], transform: [1, 0, 0, 1, 5, 0] }),
+      layoutOf: () => ({ x: 0, y: 0, width: 50, height: 50 }),
+      viewport: VP,
+      styleRecordV2Of: () => syntheticRow(),
+    });
+    assert.equal(plainTransformOnly.ok, true, 'plain styleOf transform does not diverge from v2 row staging');
     // missing v2 row
     expectCoreError(
       () => v3.buildPlan({
@@ -1998,7 +2008,24 @@ test('M268 S2c staging contract: descriptor rows, run meta refs and text paint r
   };
   const rowRoot = encodeStyleRecordV2({ display: 'block', overflow: 'visible' });
   const rowCard = encodeStyleRecordV2({ display: 'block', overflow: 'visible' });
-  const rowText = encodeStyleRecordV2({ display: 'inline', overflow: 'visible' });
+  rowCard[0] = 3;
+  rowCard[89] = f32Bits(0); rowCard[90] = f32Bits(0); rowCard[91] = f32Bits(0); rowCard[92] = f32Bits(0);
+  rowCard[93] = f32Bits(0.25); rowCard[94] = f32Bits(0.5); rowCard[95] = f32Bits(0.75); rowCard[96] = f32Bits(1);
+  rowCard[126] = (1 << 20) | (1 << 7) | (1 << 10);
+  rowCard[127] = 1;
+  const rowText = encodeStyleRecordV2({ display: 'inline', overflow: 'visible', whiteSpace: 'nowrap' });
+  rowText[0] = 2;
+  rowText[89] = f32Bits(0); rowText[90] = f32Bits(0); rowText[91] = f32Bits(1); rowText[92] = f32Bits(0.5);
+  rowText[93] = f32Bits(1); rowText[94] = f32Bits(1); rowText[95] = f32Bits(1); rowText[96] = f32Bits(1);
+  rowText[126] = (1 << 7) | (1 << 9) | (1 << 10);
+  rowText[127] = 1;
+  const baseResolver = new StyleResolver();
+  baseResolver.setRules([{ selector: '.card', declarations: { 'background-clip': 'text', 'text-gradient': 'linear-gradient(90deg, #ff0000 0%, #0000ff 100%)' } }]);
+  const baseRes = baseResolver.resolveTree(root, { viewport: VP });
+  const v2SideTables = baseRes.sideTablesV2;
+  assert.equal(v2SideTables.gradients.length, 1, 'emitter interned exactly one text-gradient row');
+  rowCard[127] = 1;
+  rowText[127] = 1;
   const layoutMap = new Map([
     [root, { x: 0, y: 0, width: 300, height: 200 }],
     [card, { x: 10, y: 20, width: 100, height: 20 }],
@@ -2038,6 +2065,7 @@ test('M268 S2c staging contract: descriptor rows, run meta refs and text paint r
     styleOf: (node) => styleMap.get(node) || null,
     layoutOf: (node) => layoutMap.get(node) || null,
     styleRecordV2Of: (node) => rowMap.get(node) || null,
+    styleRecordV2SideTables: v2SideTables,
     textRunsProvider: provider,
   };
   const prepared = preparePlanInput(input, { coreAbiVersion: 3 });
@@ -2066,8 +2094,8 @@ test('M268 S2c staging contract: descriptor rows, run meta refs and text paint r
   assert.equal(run[15], 0, 'reserved word');
   const decoRow = readRow(run[13]);
   assert.equal(decoRow[0], 0x53430001, 'DECORATION magic|kind');
-  // line bit 0 underline, style 0 solid, thickness bit + 2, color bit + style color.
-  assert.equal(decoRow[1], 1 | (1 << 7) | (1 << 9));
+  // line bit 0 underline + color flag bit 9 (v2 rev2 textDecoration has no thickness slot).
+  assert.equal(decoRow[1], 1 | (1 << 9));
   const ellRow = readRow(run[14]);
   assert.equal(ellRow[0], 0x53430003, 'ELLIPSIS magic|kind');
   assert.equal(ellRow[2], f32Bits(45), 'right edge contentX + contentW');

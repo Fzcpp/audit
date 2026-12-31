@@ -106,14 +106,10 @@ test('M625 normalizeBoxExtras/normalizeStyle carry textStroke with explicit-over
   const plainOnly = normalizeStyle({ color: [1, 1, 1, 1], textStroke: { widthPx: 2.5, color: [0.1, 0.2, 0.3, 0.4] } });
   assert.deepEqual(plainOnly.textStroke, { width: 2.5, color: [0.1, 0.2, 0.3, 0.4] });
   assert.equal(normalizeStyle({ color: [1, 1, 1, 1] }).textStroke, null);
-  // StyleRecord path: record has no stroke slot, extras still feed through.
+  // S6-4a: a bare v1 80-word record without a v2 context fails closed typed.
   const record = createStyleRecord();
   writeStyleF32(record, STYLE_U32.FONT_SIZE, 20);
-  assert.equal(normalizeStyle(record).textStroke, null);
-  assert.deepEqual(
-    normalizeStyle(record, null, { textStroke: { width: 3, color: [1, 0, 0, 1] } }).textStroke,
-    { width: 3, color: [1, 0, 0, 1] },
-  );
+  assert.throws(() => normalizeStyle(record), /v1 80-word StyleRecord/);
 });
 
 test('M625 GLYPH items carry textStroke: glyph > run > style, opacity-premultiplied, cloned', () => {
@@ -193,13 +189,7 @@ test('M625 runtime forwards style textStroke into real emitGlyphQuads (expanded 
   const text = textEl('AB', 20);
   const card = el('DIV', 11, [text]);
   const root = el('DIV', 1, [card]);
-  const cardRec = createStyleRecord();
-  writeStyleF32(cardRec, STYLE_U32.FONT_SIZE, 24);
-  writeStyleF32(cardRec, STYLE_U32.LINE_HEIGHT, 28);
-  writeStyleF32(cardRec, STYLE_U32.COLOR_R, 0.5);
-  writeStyleF32(cardRec, STYLE_U32.COLOR_G, 0.25);
-  writeStyleF32(cardRec, STYLE_U32.COLOR_B, 1);
-  writeStyleF32(cardRec, STYLE_U32.COLOR_A, 1);
+  const cardRec = { fontSize: 24, lineHeight: 28, color: [0.5, 0.25, 1, 1] };
   // Real assembly font engine (allowed import path) with a baked FAF1 v2
   // FontAsset carrying the fixed metrics (no metricsProvider, no shaper): at
   // sizePx 24 the 1200-upem asset scales 1100/1000 units to A=22px / B=20px
@@ -350,15 +340,14 @@ test('M625 pseudo placeholder box uses the content rect; StyleRecord padding fee
   assert.deepEqual(placeholder.rect, [35, 12, 85, 28]);
   assert.deepEqual(plan.boxes.find((b) => b.role === 'pseudo-content').rect, [35, 12, 85, 28]);
 
-  // StyleRecord pseudo style: padding comes from PT/PL slots.
-  const rec = createStyleRecord();
-  writeStyleF32(rec, STYLE_U32.PL, 30);
-  writeStyleF32(rec, STYLE_U32.PT, 10);
-  writeStyleF32(rec, STYLE_U32.BL, 5);
-  writeStyleF32(rec, STYLE_U32.BT, 2);
-  writeStyleF32(rec, STYLE_U32.COLOR_R, 1);
-  writeStyleF32(rec, STYLE_U32.COLOR_A, 1);
-  writeStyleF32(rec, STYLE_U32.FONT_SIZE, 16);
+  // Plain pseudo style: padding/border widths in [top, right, bottom, left] order.
+  const rec = {
+    paddingWidths: [10, 0, 0, 30],
+    borderWidths: [2, 0, 0, 5],
+    borderStyle: 'solid',
+    color: [1, 0, 0, 1],
+    fontSize: 16,
+  };
   const seen = [];
   buildRenderPlan({
     root: card,

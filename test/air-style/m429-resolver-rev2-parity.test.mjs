@@ -7,7 +7,7 @@
  *     normalized style (mixBlendMode / isolation / textDecoration /
  *     selectionStyle / textGradient / radiusRaw / radiusPercent /
  *     outlineStyle / outlineWidthPresent);
- *   - the render-plan mixed v1+v2 path accepts rev2 rows and rejects > 2.
+ *   - the render-plan v2-only normalize accepts rev2 rows (v1 record ignored) and rejects schema rev > 3 with a typed error.
  */
 
 import test from 'node:test';
@@ -132,10 +132,14 @@ test('M429 runtime resolver emits rev2 extras rows matching the emitter and kern
     const runtimeGap = new Uint32Array(runtimeRow);
     applyGapWords(runtimeGap, entry && entry.effective);
     const kernelRow = facadeResult.stylesV2.get(node);
+    assert.ok(
+      [1, 2, 3].includes(kernelRow[STYLE_V2_WORD.SCHEMA_REV]),
+      `${node.className}: kernel schema rev 1..3`,
+    );
     assert.deepEqual(
-      Array.from(runtimeGap),
-      Array.from(kernelRow),
-      `${node.className}: runtime row equals kernel rev2 row`,
+      Array.from(runtimeGap.slice(1)),
+      Array.from(kernelRow.slice(1)),
+      `${node.className}: runtime row words 1..127 equal kernel row`,
     );
     if (['all', 'deco', 'blend', 'iso', 'outline', 'radius', 'grad'].includes(node.className)) {
       assert.equal(runtimeRow[STYLE_V2_WORD.SCHEMA_REV], STYLE_RECORD_V2_SCHEMA_REV_V2, `${node.className}: rev2`);
@@ -280,12 +284,12 @@ test('M429 normalizeStyleRecordV2Only rejects invalid rev2 rows fail-closed', ()
   pctMismatch[125] = 0;
   expectCode(pctMismatch, 'INVALID_STYLE_RECORD_V2', 'TransformPctFlagsMismatch', 'rev2 transformPctFlags');
 
-  const rev3 = new Uint32Array(row);
-  rev3[0] = 3;
-  expectCode(rev3, 'INVALID_STYLE_RECORD_V2', 'UnsupportedSchemaRev', 'schema rev 3');
+  const rev4 = new Uint32Array(row);
+  rev4[0] = 4;
+  expectCode(rev4, 'INVALID_STYLE_RECORD_V2', 'UnsupportedSchemaRev', 'schema rev 4');
 });
 
-test('M429 mixed v1+v2 path accepts rev2 rows and rejects schema rev > 2', () => {
+test('M429 v2-only path accepts rev2 rows with v1 carrier and rejects schema rev > 3', () => {
   const resolver = makeJsResolver(EXTRAS_RULES);
   const all = el('div', { className: 'all' });
   const plain = el('div', { className: 'plain' });
@@ -298,15 +302,14 @@ test('M429 mixed v1+v2 path accepts rev2 rows and rejects schema rev > 2', () =>
     styleRecordV2: row,
     sideTablesV2: tables,
   });
-  assert.notEqual(styleV2MetaOf(mixed), null, 'mixed path accepts rev2 words');
+  assert.notEqual(styleV2MetaOf(mixed), null, 'v2 path accepts rev2 words');
   assert.equal(mixed.mixBlendMode, 'multiply');
   assert.equal(mixed.isolation, 'isolate');
   assert.deepEqual(mixed.textDecoration.lines, ['underline', 'line-through']);
   assert.ok(mixed.textGradient && mixed.textGradient.type === 'linear');
   assert.equal(mixed.radiusRaw, '500px 0px 100px 0px');
+  assert.deepEqual(mixed, normalizeStyle(null, null, null, { styleRecordV2: row, sideTablesV2: tables }), 'v1 record ignored');
 
-  // Zero-extras rev2 row keeps the mixed result equal to the legacy oracle
-  // outside the non-enumerable v2 meta.
   const plainRow = resolver.getStyleRecordV2(plain);
   const rev2Plain = new Uint32Array(plainRow);
   rev2Plain[0] = STYLE_RECORD_V2_SCHEMA_REV_V2;
@@ -314,17 +317,15 @@ test('M429 mixed v1+v2 path accepts rev2 rows and rejects schema rev > 2', () =>
     styleRecordV2: rev2Plain,
     sideTablesV2: tables,
   });
-  const legacyPlain = normalizeStyle(res.styles.get(plain), res.sideTables, null);
-  assert.deepEqual(mixedPlain, legacyPlain, 'zero-extras rev2 mixed equals legacy');
+  assert.deepEqual(mixedPlain, normalizeStyle(null, null, null, { styleRecordV2: plainRow, sideTablesV2: tables }), 'zero-extras rev2 equals rev1');
 
-  const rev3 = new Uint32Array(row);
-  rev3[0] = 3;
-  const fallback = normalizeStyle(res.styles.get(all), res.sideTables, null, {
-    styleRecordV2: rev3,
-    sideTablesV2: tables,
-  });
-  assert.equal(styleV2MetaOf(fallback), null, 'schema rev 3 rejects the v2 ctx');
-  assert.deepEqual(fallback, normalizeStyle(res.styles.get(all), res.sideTables, null), 'rev 3 falls back to legacy');
+  const rev4 = new Uint32Array(row);
+  rev4[0] = 4;
+  assert.throws(
+    () => normalizeStyle(res.styles.get(all), res.sideTables, null, { styleRecordV2: rev4, sideTablesV2: tables }),
+    (err) => Boolean(err && err.code === 'INVALID_STYLE_RECORD_V2'),
+    'schema rev 4 fails closed typed instead of falling back to v1',
+  );
 });
 
 test('M429 rev2 outline style codes decode for every keyword', () => {

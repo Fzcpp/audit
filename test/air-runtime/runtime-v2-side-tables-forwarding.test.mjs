@@ -145,7 +145,7 @@ function legacyPlanFor(scene, result) {
   const sideTables = { ...result.sideTables, shadows: [] };
   return buildRenderPlan({
     root: scene.root,
-    styleOf: (node) => result.styles.get(node) || null,
+    styleOf: () => null,
     layoutOf: (node) => boxes.get(node) || null,
     sideTables,
     viewport: VP,
@@ -223,10 +223,12 @@ test('runtime adopts dirty-pass stylesV2/sideTablesV2 and merges partial maps in
   assert.deepEqual(shadows.map((item) => item.nodeId).sort(), [h.scene.card1.nodeId, h.scene.card2.nodeId]);
 });
 
-test('runtime forwards deps.sideTablesV2 when v2 words come from node stamps (v1-only resolver results)', () => {
+test('runtime forwards deps.sideTablesV2 when v2 words come from the getStyleRecordV2 hook (v1-only styles result)', () => {
   const holder = { tables: null };
   const h = makeRuntime({
-    stripStamps: false,
+    resolverExtras: (baseResolver) => ({
+      getStyleRecordV2: (node, pseudo) => baseResolver.getStyleRecordV2(node, pseudo),
+    }),
     deps: () => ({
       sideTablesV2: () => {
         assert.ok(holder.tables !== null, 'sideTablesV2 read after resolve');
@@ -244,16 +246,18 @@ test('runtime forwards deps.sideTablesV2 when v2 words come from node stamps (v1
   assert.equal(h.runtime.init({ root: h.scene.root }).mounted, true);
   const frame = h.runtime.renderFrame(16);
   assert.equal(frame.rendered, true, frame.error || 'frame rendered');
-  assert.ok(h.scene.card1.styleRecordV2 instanceof Uint32Array, 'node kept its resolver v2 stamp');
+  assert.equal(h.scene.card1.styleRecordV2, undefined, 'node v2 stamps are stripped');
   const shadows = shadowItems(lastPlan(h.log));
-  assert.equal(shadows.length, 2, 'styleRecordV2SideTables reaches buildRenderPlan for stamped v2 words');
+  assert.equal(shadows.length, 2, 'styleRecordV2SideTables reaches buildRenderPlan for hook v2 words');
   for (const item of shadows) assert.equal(item.extra[0], 4);
 });
 
 test('render-only plan reuse rebuilds when the v2 side-table source changes', () => {
   const holder = { tables: null };
   const h = makeRuntime({
-    stripStamps: false,
+    resolverExtras: (baseResolver) => ({
+      getStyleRecordV2: (node, pseudo) => baseResolver.getStyleRecordV2(node, pseudo),
+    }),
     deps: () => ({ sideTablesV2: () => holder.tables }),
     wrapResult: (via, result) => {
       holder.tables = result.sideTablesV2;
@@ -283,13 +287,13 @@ test('render-only plan reuse rebuilds when the v2 side-table source changes', ()
   );
 });
 
-test('resolver getStyleRecordV2 null is authoritative and blocks stale node stamps (P2-1)', () => {
+test('resolver getStyleRecordV2 null is authoritative and node stamps are never consulted (S6-4a)', () => {
   const v1Only = (result) => ({
     styles: result.styles,
     sideTables: { ...result.sideTables, shadows: [] },
   });
-  // Control: no getStyleRecordV2 hook -> the node stamps (left by the base
-  // resolver) are still used, so the v2 shadow row paints.
+  // S6-4a: node.styleRecordV2 stamps are retired. Even with no getStyleRecordV2
+  // hook and stamps left on the nodes, only adopted stylesV2 / the v2 hook supply v2 rows.
   const control = makeRuntime({
     stripStamps: false,
     resolverExtras: (baseResolver) => ({
@@ -300,7 +304,7 @@ test('resolver getStyleRecordV2 null is authoritative and blocks stale node stam
   assert.equal(control.runtime.init({ root: control.scene.root }).mounted, true);
   assert.equal(control.runtime.renderFrame(16).rendered, true);
   assert.ok(control.scene.card1.styleRecordV2 instanceof Uint32Array, 'stale node stamp is present');
-  assert.equal(shadowItems(lastPlan(control.log)).length, 2, 'control: stamp fallback paints v2 shadows');
+  assert.equal(shadowItems(lastPlan(control.log)).length, 0, 'control: node stamps are ignored (S6-4a)');
 
   // With a resolver hook, null/undefined means "no v2 record for this node":
   // the stale stamp must not leak through and the plan stays on legacy reads.
@@ -322,7 +326,9 @@ test('resolver getStyleRecordV2 null is authoritative and blocks stale node stam
 test('render-only plan reuse rebuilds after in-place v2 side-table row mutation (P2-2)', () => {
   const holder = { tables: null };
   const h = makeRuntime({
-    stripStamps: false,
+    resolverExtras: (baseResolver) => ({
+      getStyleRecordV2: (node, pseudo) => baseResolver.getStyleRecordV2(node, pseudo),
+    }),
     deps: () => ({ sideTablesV2: () => holder.tables }),
     wrapResult: (via, result) => {
       holder.tables = result.sideTablesV2;
@@ -396,8 +402,8 @@ test('full resolve omitting sideTablesV2 clears the previously adopted v2 side t
   h.runtime.stop();
   assert.equal(h.runtime.init({ root: h.scene.root }).mounted, true);
   const second = h.runtime.renderFrame(32);
-  assert.equal(second.rendered, true, second.error || 'phase 2 frame rendered');
-  assert.equal(shadowItems(lastPlan(h.log)).length, 0, 'phase 2 full resolve without sideTablesV2 clears the stale container');
+  assert.equal(second.rendered, false, 'phase 2 without sideTablesV2 fails closed on v2 shadow refs rather than reusing the stale container');
+  assert.match(String(second.error || ''), /side tables/);
 
   h.runtime.stop();
   assert.equal(h.runtime.init({ root: h.scene.root }).mounted, true);

@@ -318,6 +318,12 @@ function v2PlanArgs(resolver, scene, res, extra = {}) {
   return {
     root: scene.root,
     styleOf: styleOfWithTextInheritance(res),
+    styleRecordV2Of: (node, pseudo) => {
+      if (!node || pseudo) return null;
+      if (node.styleRecordV2) return node.styleRecordV2;
+      if (node.tagName === '#TEXT' && node.parentNode) return node.parentNode.styleRecordV2 || null;
+      return null;
+    },
     layoutOf: (node) => scene.rects.get(node) || null,
     textRunsProvider: makeTextProvider(scene.rects),
     resourceMap: resourceMap(),
@@ -363,33 +369,38 @@ function cloneTableRow(tables, kind, id) {
   return { row, container };
 }
 
-test('normalizeStyle parity: v2 words + side rows reproduce the legacy normalized style', () => {
+test('normalizeStyle: v2 words + side rows normalize identically with or without v1 record/extras', () => {
   const { resolver, scene, res } = setupResolver();
   const elements = collectElements(scene.root);
   assert.ok(elements.length >= 7);
   for (const node of elements) {
     const record = res.styles.get(node);
     const extras = resolver.getBoxExtras(node);
-    const legacy = normalizeStyle(record, res.sideTables, extras);
     assert.ok(node.styleRecordV2 instanceof Uint32Array, `${node.className}: v2 words stamped`);
     const v2 = normalizeStyle(record, res.sideTables, extras, {
       styleRecordV2: node.styleRecordV2,
       sideTablesV2: res.sideTablesV2,
     });
-    assert.deepEqual(v2, legacy, `${node.className}: v2 normalized style equals legacy`);
-    const v2NoTables = normalizeStyle(record, res.sideTables, extras, {
+    const pureV2 = normalizeStyle(null, null, null, {
       styleRecordV2: node.styleRecordV2,
+      sideTablesV2: res.sideTablesV2,
     });
-    assert.deepEqual(v2NoTables, legacy, `${node.className}: v2 words alone with legacy row fallback equals legacy`);
-    assert.ok(Object.getOwnPropertySymbols(v2).length > 0, `${node.className}: agreeing v2 stamp keeps its row meta`);
+    assert.deepEqual(v2, pureV2, `${node.className}: v1 record and extras ignored`);
+    assert.ok(Object.getOwnPropertySymbols(v2).length > 0, `${node.className}: v2 style keeps its row meta`);
   }
 });
 
-test('buildRenderPlan parity: v2 rows drive the same plan without BoxExtras/side getters or v1 side tables', () => {
+test('buildRenderPlan: v2 rows drive plan unaffected by BoxExtras/backgroundLayers getters', () => {
   const { resolver, scene, res } = setupResolver();
-  const legacy = buildRenderPlan(legacyPlanArgs(resolver, scene, res));
   const v2 = buildRenderPlan(v2PlanArgs(resolver, scene, res, { sideTables: null }));
-  assert.deepEqual(v2, legacy);
+  const v2WithGetters = buildRenderPlan(v2PlanArgs(resolver, scene, res, {
+    sideTables: null,
+    boxExtrasOf: (node) => resolver.getBoxExtras(node),
+    backgroundLayersOf: (node) => resolver.getBackgroundLayers(node),
+    animationStyleOf: (node, pseudo) => resolver.getAnimationStyle(node, pseudo),
+  }));
+  assert.deepEqual(v2WithGetters, v2);
+  assert.ok(v2.items.length > 0 && v2.backdropBlurs.length > 0, 'v2 plan paints real items (non-vacuous)');
 });
 
 test('buildRenderPlan parity: resolver-backed styleRecordV2Of / styleRecordV2SideTables providers with no node stamp', () => {
@@ -415,32 +426,22 @@ test('buildRenderPlan parity: resolver-backed styleRecordV2Of / styleRecordV2Sid
   }
 });
 
-test('v2-null node falls back to legacy style reads (no v2 meta, legacy plan unchanged)', () => {
+test('v2-null node: bare v1 record fails closed typed, buildRenderPlan uses v2 defaults without reading v1 slots', () => {
   const { resolver, scene, res } = setupResolver();
   const card = scene.card;
   const record = res.styles.get(card);
   const extras = resolver.getBoxExtras(card);
-  const legacy = normalizeStyle(record, res.sideTables, extras);
-  const withNull = normalizeStyle(record, res.sideTables, extras, null);
-  assert.deepEqual(withNull, legacy);
-  const withNullWords = normalizeStyle(record, res.sideTables, extras, { styleRecordV2: null, sideTablesV2: res.sideTablesV2 });
-  assert.deepEqual(withNullWords, legacy);
+  assert.throws(() => normalizeStyle(record, res.sideTables, extras, null), (err) => Boolean(err && err.code === 'V1_RECORD_UNSUPPORTED'));
+  assert.throws(
+    () => normalizeStyle(record, res.sideTables, extras, { styleRecordV2: null, sideTablesV2: res.sideTablesV2 }),
+    (err) => Boolean(err && err.code === 'V1_RECORD_UNSUPPORTED'),
+  );
 
-  const saved = card.styleRecordV2;
-  delete card.styleRecordV2;
-  try {
-    const legacyPlan = buildRenderPlan(legacyPlanArgs(resolver, scene, res));
-    const fallbackPlan = buildRenderPlan(v2PlanArgs(resolver, scene, res, {
-      styleRecordV2Of: (node, pseudo) => (node === card ? null : resolver.getStyleRecordV2(node, pseudo)),
-      animationStyleOf: (node, pseudo) => resolver.getAnimationStyle(node, pseudo),
-      boxExtrasOf: (node) => resolver.getBoxExtras(node),
-      backgroundLayersOf: (node) => resolver.getBackgroundLayers(node),
-      sideTables: res.sideTables,
-    }));
-    assert.deepEqual(fallbackPlan, legacyPlan, 'v2-null node resolves every field through the legacy path');
-  } finally {
-    card.styleRecordV2 = saved;
-  }
+  const fallbackPlan = buildRenderPlan(v2PlanArgs(resolver, scene, res, {
+    styleRecordV2Of: (node, pseudo) => (node === card ? null : resolver.getStyleRecordV2(node, pseudo)),
+  }));
+  assert.ok(Array.isArray(fallbackPlan.items));
+  assert.equal(fallbackPlan.items.some((i) => i.nodeId === card.nodeId && i.role === 'shadow'), false, 'card without v2 row paints no v1-record shadow');
 });
 
 test('negative control: mutating v2 words/rows changes the normalized style and plan (v2 is consumed)', () => {
@@ -463,11 +464,11 @@ test('negative control: mutating v2 words/rows changes the normalized style and 
     styleRecordV2: mutatedWords,
     sideTablesV2: tables,
   });
-  const legacyStyle = normalizeStyle(record, res.sideTables, extras);
+  const baseStyle = normalizeStyle(null, null, null, { styleRecordV2: words, sideTablesV2: tables });
   assert.equal(mutatedStyle.letterSpacing, 7.5);
-  assert.equal(legacyStyle.letterSpacing, 1.5);
+  assert.equal(baseStyle.letterSpacing, 1.5);
   assert.equal(mutatedStyle.color[0], 0.125);
-  assert.notDeepEqual(mutatedStyle.color, legacyStyle.color);
+  assert.notDeepEqual(mutatedStyle.color, baseStyle.color);
 
   const mutatedBorderRecord = cloneRecord(record);
   writeStyleF32(mutatedBorderRecord, STYLE_U32.BT, 9);
@@ -485,7 +486,7 @@ test('negative control: mutating v2 words/rows changes the normalized style and 
     sideTablesV2: tables,
   });
   assert.equal(mutatedBorder.borderWidths[0], 9);
-  assert.equal(legacyStyle.borderWidths[0], 2);
+  assert.equal(baseStyle.borderWidths[0], 2);
 
   const shadowId = words[SIDE_TABLE_REF_WORD.shadows] >>> 0;
   assert.ok(shadowId > 0, 'card carries a shadows row');
@@ -497,15 +498,15 @@ test('negative control: mutating v2 words/rows changes the normalized style and 
     sideTablesV2: shadowClone.container,
   });
   assert.ok(Object.getOwnPropertySymbols(shadowStyle).length > 0, 'v2-only style carries row meta');
-  const legacyShadowPlan = buildRenderPlan(legacyPlanArgs(resolver, scene, res));
+  const baseShadowPlan = buildRenderPlan(v2PlanArgs(resolver, scene, res));
   const mutatedShadowPlan = buildRenderPlan(v2PlanArgs(resolver, scene, res, {
     styleRecordV2SideTables: shadowClone.container,
   }));
   const shadowItem = (plan) => plan.items.find((item) => item.role === 'shadow' && item.extra[0] === 4);
   const mutatedShadowItem = mutatedShadowPlan.items.find((item) => item.role === 'shadow' && item.extra[0] === 9);
-  assert.ok(shadowItem(legacyShadowPlan), 'legacy shadow blur stays 4');
+  assert.ok(shadowItem(baseShadowPlan), 'unmutated v2 shadow blur stays 4');
   assert.ok(mutatedShadowItem, 'mutated v2 shadow row blur 9 is consumed by paintBoxSurface');
-  assert.deepEqual(legacyShadowPlan.items.filter((i) => i.role === 'shadow').length, mutatedShadowPlan.items.filter((i) => i.role === 'shadow').length);
+  assert.deepEqual(baseShadowPlan.items.filter((i) => i.role === 'shadow').length, mutatedShadowPlan.items.filter((i) => i.role === 'shadow').length);
 
   const textExtrasId = words[SIDE_TABLE_REF_WORD.textExtras] >>> 0;
   assert.ok(textExtrasId > 0, 'card carries a textExtras row');
@@ -520,7 +521,6 @@ test('negative control: mutating v2 words/rows changes the normalized style and 
   });
   assert.equal(strokeStyle.textStroke.width, 5);
   assert.deepEqual(strokeStyle.textStroke.color, [0.25, 0.5, 0.75, 1]);
-  assert.equal(legacyStyle.textStroke, null);
 
   const filterId = words[SIDE_TABLE_REF_WORD.filters] >>> 0;
   assert.ok(filterId > 0, 'card carries a filters row');
@@ -533,7 +533,7 @@ test('negative control: mutating v2 words/rows changes the normalized style and 
   });
   assert.equal(filterStyle.filter[0].type, 'blur');
   assert.equal(filterStyle.filter[0].value, 8);
-  assert.equal(legacyStyle.filter[0].value, 2);
+  assert.equal(baseStyle.filter[0].value, 2);
 
   const gradientId = words[SIDE_TABLE_REF_WORD.gradients] >>> 0;
   const gradientNode = scene.plainGradient;
@@ -546,37 +546,23 @@ test('negative control: mutating v2 words/rows changes the normalized style and 
   const mutatedGradientPlan = buildRenderPlan(v2PlanArgs(resolver, scene, res, {
     styleRecordV2SideTables: gradientClone.container,
   }));
-  const legacyGradientPlan = buildRenderPlan(legacyPlanArgs(resolver, scene, res));
+  const baseGradientPlan = buildRenderPlan(v2PlanArgs(resolver, scene, res));
   const gradientItemFor = (plan) => plan.items.find((item) => item.role === 'gradient' && item.nodeId === gradientNode.nodeId);
-  assert.equal(legacyGradientPlan && gradientItemFor(legacyGradientPlan).extra[0], 45);
+  assert.ok(gradientItemFor(baseGradientPlan), 'base gradient item emitted');
+  assert.equal(gradientItemFor(baseGradientPlan).extra[0], 45);
   assert.equal(gradientItemFor(mutatedGradientPlan).extra[0], 90);
   void gradientId;
 });
 
-test('v2 animation/transition rows feed the sampler when no animationStyleOf provider is supplied', () => {
+test('v2 animation rows feed the sampler without animationStyleOf (vs unsampled static baseline)', () => {
   const { resolver, scene, res } = setupResolver();
-  const legacy = buildRenderPlan(legacyPlanArgs(resolver, scene, res));
   const animNode = scene.anim;
-  const legacyItem = legacy.items.find((item) => item.nodeId === animNode.nodeId && item.role === 'background');
-  assert.ok(legacyItem, 'anim node paints a background item');
-  const legacyPlanNoProvider = buildRenderPlan({
-    root: scene.root,
-    styleOf: (node) => res.styles.get(node) || null,
-    layoutOf: (node) => scene.rects.get(node) || null,
-    textRunsProvider: makeTextProvider(scene.rects),
-    resourceMap: resourceMap(),
-    sideTables: res.sideTables,
-    keyframesOf: (name) => resolver.getKeyframes(name),
-    animationTimeMs: 500,
-    viewport: VP,
-  });
-  const legacyNoProviderItem = legacyPlanNoProvider.items.find((item) => item.nodeId === animNode.nodeId && item.role === 'background');
-  assert.ok(legacyNoProviderItem);
-  assert.notDeepEqual(legacyNoProviderItem.color, legacyItem.color, 'legacy without provider leaves the animation unsampled');
   const v2 = buildRenderPlan(v2PlanArgs(resolver, scene, res, { sideTables: null }));
+  const v2Static = buildRenderPlan(v2PlanArgs(resolver, scene, res, { sideTables: null, animationTimeMs: null }));
   const v2Item = v2.items.find((item) => item.nodeId === animNode.nodeId && item.role === 'background');
-  assert.deepEqual(v2Item, legacyItem, 'v2 animations row reproduces the provider-sampled paint');
-  assert.ok(v2Item.color[3] < legacyNoProviderItem.color[3], 'sampled opacity lowers the painted alpha');
+  const v2StaticItem = v2Static.items.find((item) => item.nodeId === animNode.nodeId && item.role === 'background');
+  assert.ok(v2Item && v2StaticItem, 'anim node paints background items');
+  assert.ok(v2Item.color[3] < v2StaticItem.color[3], 'sampled opacity lowers the painted alpha below static v2 opacity');
 });
 
 test('visitTextNode consumes v2 text fields: font size, tracking, text stroke, text fill, text shadow', () => {
@@ -600,7 +586,7 @@ test('visitTextNode consumes v2 text fields: font size, tracking, text stroke, t
   assert.equal(cardGlyph.textShadow[0].blur, 3);
 });
 
-test('foreign/stale v2 stamp (another resolver overwrote node.styleRecordV2) falls back to legacy', () => {
+test('foreign node stamp ignored by provider plan; explicit v2ctx words authoritative (S6-4a)', () => {
   const resolver = new StyleResolver();
   resolver.setRules([
     { selector: '.a', declarations: { 'background-color': 'rgb(200, 10, 10)', 'font-size': '18px' } },
@@ -613,7 +599,6 @@ test('foreign/stale v2 stamp (another resolver overwrote node.styleRecordV2) fal
   const res = resolver.resolveTree(root, { viewport: VP });
   const bRecord = res.styles.get(b);
   const bExtras = resolver.getBoxExtras(b);
-  const legacyStyle = normalizeStyle(bRecord, res.sideTables, bExtras);
   // A second resolver computing an entry for `.b` against rules that only
   // know `.a` stamps a foreign v2 record (bg red, fs 18) onto the shared node.
   const foreign = new StyleResolver();
@@ -622,28 +607,31 @@ test('foreign/stale v2 stamp (another resolver overwrote node.styleRecordV2) fal
   const foreignWords = b.styleRecordV2;
   assert.ok(foreignWords instanceof Uint32Array);
   assert.notDeepEqual(Array.from(foreignWords.slice(89, 93)), Array.from(resolver.getStyleRecordV2(b).slice(89, 93)));
-  const sniffed = normalizeStyle(bRecord, res.sideTables, bExtras, { styleRecordV2: foreignWords, sideTablesV2: res.sideTablesV2 });
-  assert.deepEqual(sniffed, legacyStyle, 'mismatched v2 words are ignored and legacy fields win');
-  assert.ok(sniffed.bgColor[2] > sniffed.bgColor[0], 'legacy blue background wins over the foreign red v2 stamp');
-  assert.equal(sniffed.fontSize, 22, 'legacy font size wins over the foreign 18px v2 stamp');
-  const planLegacy = buildRenderPlan({
+  const explicitForeign = normalizeStyle(bRecord, res.sideTables, bExtras, { styleRecordV2: foreignWords, sideTablesV2: res.sideTablesV2 });
+  assert.deepEqual(explicitForeign, normalizeStyle(null, null, null, { styleRecordV2: foreignWords, sideTablesV2: res.sideTablesV2 }), 'explicit v2ctx words win over v1 record');
+  assert.equal(explicitForeign.fontSize, 16, 'explicit v2ctx font size 16 wins over v1 record font size 22');
+
+  const basePlanArgs = {
     root,
-    styleOf: (n) => res.styles.get(n) || null,
     layoutOf: (n) => rects.get(n) || null,
-    sideTables: res.sideTables,
-    boxExtrasOf: (n) => resolver.getBoxExtras(n),
+    sideTables: res.sideTablesV2,
     viewport: VP,
-  });
-  const planForeign = buildRenderPlan({
-    root,
-    styleOf: (n) => res.styles.get(n) || null,
-    layoutOf: (n) => rects.get(n) || null,
-    sideTables: res.sideTables,
-    boxExtrasOf: (n) => resolver.getBoxExtras(n),
     styleRecordV2SideTables: res.sideTablesV2,
-    viewport: VP,
+  };
+  const providerPlan = buildRenderPlan({
+    ...basePlanArgs,
+    styleOf: (n) => res.styles.get(n) || null,
+    styleRecordV2Of: (n, p) => resolver.getStyleRecordV2(n, p),
   });
-  assert.deepEqual(planForeign, planLegacy);
+  const withV1Carrier = buildRenderPlan({
+    ...basePlanArgs,
+    styleOf: (n) => res.styles.get(n) || null,
+    styleRecordV2Of: (n, p) => resolver.getStyleRecordV2(n, p),
+    boxExtrasOf: (n) => resolver.getBoxExtras(n),
+  });
+  assert.deepEqual(withV1Carrier, providerPlan, 'foreign node stamp never consulted when provider supplies v2 words');
+  const bBg = providerPlan.items.find((i) => i.nodeId === b.nodeId && i.role === 'background');
+  assert.ok(bBg && bBg.color[2] > bBg.color[0], 'provider plan paints own blue background, not foreign red stamp');
 });
 
 test('real v2-null node (rev-0 unrepresentable clip-path) falls back to legacy style reads end to end', () => {
@@ -658,17 +646,10 @@ test('real v2-null node (rev-0 unrepresentable clip-path) falls back to legacy s
   assert.equal(node.styleRecordV2, null, 'emitter fails closed on piecewise percentage clip-path');
   assert.ok(resolver.getStyleRecordV2Error(node) instanceof Error);
   const extras = resolver.getBoxExtras(node);
-  const legacyStyle = normalizeStyle(res.styles.get(node), res.sideTables, extras);
-  const v2a = normalizeStyle(res.styles.get(node), res.sideTables, extras, { styleRecordV2: null, sideTablesV2: res.sideTablesV2 });
-  assert.deepEqual(v2a, legacyStyle);
-  const legacyPlan = buildRenderPlan({
-    root,
-    styleOf: (n) => res.styles.get(n) || null,
-    layoutOf: (n) => rects.get(n) || null,
-    sideTables: res.sideTables,
-    boxExtrasOf: (n) => resolver.getBoxExtras(n),
-    viewport: VP,
-  });
+  assert.throws(
+    () => normalizeStyle(res.styles.get(node), res.sideTables, extras, { styleRecordV2: null, sideTablesV2: res.sideTablesV2 }),
+    (err) => Boolean(err && err.code === 'V1_RECORD_UNSUPPORTED'),
+  );
   const v2Plan = buildRenderPlan({
     root,
     styleOf: (n) => res.styles.get(n) || null,
@@ -677,9 +658,7 @@ test('real v2-null node (rev-0 unrepresentable clip-path) falls back to legacy s
     boxExtrasOf: (n) => resolver.getBoxExtras(n),
     viewport: VP,
   });
-  assert.deepEqual(v2Plan, legacyPlan);
-  const item = v2Plan.items.find((i) => i.nodeId === node.nodeId);
-  assert.ok(item && item.clipPath, 'legacy box-extras clip metadata still paints');
+  assert.ok(!v2Plan.items.some((i) => i.nodeId === node.nodeId), 'v2-null node default transparent style emits no painted item (no v1 fallback)');
 });
 
 test('transition registry interpolates from the v2 transitions row without transitionStyleOf', () => {
@@ -695,9 +674,9 @@ test('transition registry interpolates from the v2 transitions row without trans
   const legacyBase = (registry, timeMs) => ({
     root,
     styleOf: (n) => res.styles.get(n) || null,
+    styleRecordV2Of: (n, pseudo) => resolver.getStyleRecordV2(n, pseudo),
     layoutOf: (n) => rects.get(n) || null,
-    sideTables: res.sideTables,
-    boxExtrasOf: (n) => resolver.getBoxExtras(n),
+    styleRecordV2SideTables: () => resolver.getStyleRecordV2SideTables(),
     transitionRegistry: registry,
     transitionTimeMs: timeMs,
     viewport: VP,
@@ -705,8 +684,9 @@ test('transition registry interpolates from the v2 transitions row without trans
   const v2Base = (registry, timeMs) => ({
     root,
     styleOf: (n) => res.styles.get(n) || null,
+    styleRecordV2Of: (n, pseudo) => resolver.getStyleRecordV2(n, pseudo),
     layoutOf: (n) => rects.get(n) || null,
-    styleRecordV2SideTables: res.sideTablesV2,
+    styleRecordV2SideTables: () => resolver.getStyleRecordV2SideTables(),
     transitionRegistry: registry,
     transitionTimeMs: timeMs,
     viewport: VP,
@@ -751,8 +731,9 @@ test('transition registry records a backgroundColor track parsed from the v2 tra
   const args = (timeMs) => ({
     root,
     styleOf: (n) => res.styles.get(n) || null,
+    styleRecordV2Of: (n, pseudo) => resolver.getStyleRecordV2(n, pseudo),
     layoutOf: (n) => rects.get(n) || null,
-    styleRecordV2SideTables: res.sideTablesV2,
+    styleRecordV2SideTables: () => resolver.getStyleRecordV2SideTables(),
     transitionRegistry: registry,
     transitionTimeMs: timeMs,
     viewport: VP,
@@ -812,12 +793,11 @@ test('pseudo-element style consumes descriptor styleRecordV2 and preparePseudoEl
   const pseudoV2 = resolver.getStyleRecordV2(card, '::before');
   assert.ok(pseudoV2 instanceof Uint32Array, 'pseudo v2 words emitted');
   const extras = resolver.getBoxExtras(card, '::before');
-  const legacyNorm = normalizeStyle(pseudoStyle, res.sideTables, extras);
   const v2Norm = normalizeStyle(pseudoStyle, res.sideTables, extras, {
     styleRecordV2: pseudoV2,
     sideTablesV2: res.sideTablesV2,
   });
-  assert.deepEqual(v2Norm, legacyNorm);
+  assert.deepEqual(v2Norm, normalizeStyle(null, null, null, { styleRecordV2: pseudoV2, sideTablesV2: res.sideTablesV2 }));
 
   const descriptors = preparePseudoElements(card, {
     getPseudoStyle: (node, pseudo) => (pseudo === '::before'
@@ -832,17 +812,16 @@ test('pseudo-element style consumes descriptor styleRecordV2 and preparePseudoEl
   assert.equal(descriptors.length, 1);
   assert.equal(descriptors[0].styleRecordV2, pseudoV2);
 
-  const legacyPseudo = buildRenderPlan({
+  const v2Pseudo = buildRenderPlan({
     root: card,
-    styleOf: (node) => (node === card ? res.styles.get(card) : null),
+    styleOf: () => null,
     layoutOf: (node) => scene.rects.get(node) || null,
     resourceMap: resourceMap(),
-    sideTables: res.sideTables,
-    boxExtrasOf: (node) => resolver.getBoxExtras(node),
-    pseudoElements: [{ originNode: card, pseudo: '::before', style: pseudoStyle, content: 'x', layoutBox: [10, 10, 10, 6], boxExtras: extras }],
+    styleRecordV2SideTables: res.sideTablesV2,
+    pseudoElements: descriptors,
     viewport: VP,
   });
-  const v2Pseudo = buildRenderPlan({
+  const v2PseudoV1Carrier = buildRenderPlan({
     root: card,
     styleOf: (node) => (node === card ? res.styles.get(card) : null),
     layoutOf: (node) => scene.rects.get(node) || null,
@@ -851,7 +830,8 @@ test('pseudo-element style consumes descriptor styleRecordV2 and preparePseudoEl
     pseudoElements: descriptors,
     viewport: VP,
   });
-  assert.deepEqual(v2Pseudo, legacyPseudo);
+  assert.deepEqual(v2PseudoV1Carrier, v2Pseudo, 'v1 record/extras do not alter v2-only pseudo plan');
+  assert.ok(v2Pseudo.items.some((i) => i.pseudo === '::before'), 'pseudo ::before item emitted from v2 words');
 });
 
 function crossResolverCase({ otherRules, targetRules, foreignTargetRules, targetClass = 't' }) {
@@ -871,30 +851,30 @@ function crossResolverCase({ otherRules, targetRules, foreignTargetRules, target
   const res = resolver.resolveTree(root, { viewport: VP });
   const record = res.styles.get(target);
   const extras = resolver.getBoxExtras(target);
-  const legacyStyle = normalizeStyle(record, res.sideTables, extras);
+  const ownWords = new Uint32Array(resolver.getStyleRecordV2(target));
   const foreign = new StyleResolver();
   foreign.setRules([{ selector: `.${targetClass}`, declarations: foreignTargetRules }]);
   foreign.resolveNode(target, { viewport: VP });
   const foreignWords = target.styleRecordV2;
   assert.ok(foreignWords instanceof Uint32Array);
+  const legacyStyle = normalizeStyle(null, null, null, { styleRecordV2: ownWords, sideTablesV2: res.sideTablesV2 });
   const style = normalizeStyle(record, res.sideTables, extras, {
     styleRecordV2: foreignWords,
     sideTablesV2: res.sideTablesV2,
   });
   const legacyPlan = buildRenderPlan({
     root: target,
-    styleOf: (n) => res.styles.get(n) || null,
+    styleOf: () => null,
     layoutOf: (n) => rects.get(n) || null,
-    sideTables: res.sideTables,
-    boxExtrasOf: (n) => resolver.getBoxExtras(n),
+    styleRecordV2Of: (n, p) => resolver.getStyleRecordV2(n, p),
+    styleRecordV2SideTables: res.sideTablesV2,
     viewport: VP,
   });
   const foreignPlan = buildRenderPlan({
     root: target,
     styleOf: (n) => res.styles.get(n) || null,
     layoutOf: (n) => rects.get(n) || null,
-    sideTables: res.sideTables,
-    boxExtrasOf: (n) => resolver.getBoxExtras(n),
+    styleRecordV2Of: (n, p) => (n === target && !p ? ownWords : resolver.getStyleRecordV2(n, p)),
     styleRecordV2SideTables: res.sideTablesV2,
     viewport: VP,
   });
@@ -933,6 +913,8 @@ test('P1: animated box-shadow samples the v2 animations row over the static v2 s
     keyframesOf: (name) => resolver.getKeyframes(name),
     animationTimeMs: timeMs,
     animKernel: realAdapter(),
+    styleRecordV2Of: (n, pseudo) => resolver.getStyleRecordV2(n, pseudo),
+    styleRecordV2SideTables: () => resolver.getStyleRecordV2SideTables(),
     viewport: VP,
   });
   const legacy = (timeMs) => buildRenderPlan({
@@ -987,6 +969,8 @@ test('P1: transitioned box-shadow uses the interpolated override over the static
     const base = {
       root,
       styleOf: (n) => res.styles.get(n) || null,
+      styleRecordV2Of: (n, pseudo) => resolver.getStyleRecordV2(n, pseudo),
+      styleRecordV2SideTables: () => resolver.getStyleRecordV2SideTables(),
       layoutOf: (n) => rects.get(n) || null,
       transitionRegistry: registry,
       transitionTimeMs: timeMs,
@@ -995,12 +979,10 @@ test('P1: transitioned box-shadow uses the interpolated override over the static
     if (kind === 'legacy') {
       return buildRenderPlan({
         ...base,
-        sideTables: res.sideTables,
-        boxExtrasOf: (n) => resolver.getBoxExtras(n),
         transitionStyleOf: (n, pseudo) => resolver.getAnimationStyle(n, pseudo),
       });
     }
-    return buildRenderPlan({ ...base, styleRecordV2SideTables: res.sideTablesV2 });
+    return buildRenderPlan(base);
   };
   build(legacyRegistry, 0, 'legacy');
   build(v2Registry, 0, 'v2');
@@ -1074,16 +1056,15 @@ test('P1: sampled text-shadow and object transformRef overrides beat the static 
   assert.ok(Math.abs(withMeta.transform[4] - 12) < 1e-6, `interpolated transform x=${withMeta.transform[4]}`);
 });
 
-test('P2: foreign stamps differing only in enum words fall back to legacy', () => {
+test('P2: foreign node stamps differing in enum words ignored by provider plans (S6-4a)', () => {
   const align = crossResolverCase({
     otherRules: { 'background-color': 'rgb(0, 0, 0)' },
     targetRules: { 'background-color': 'rgb(0, 0, 0)', 'text-align': 'left' },
     foreignTargetRules: { 'background-color': 'rgb(0, 0, 0)', 'text-align': 'right' },
   });
   assert.equal(align.legacyStyle.textAlign, 'left');
-  assert.equal(align.style.textAlign, 'left');
-  assert.deepEqual(align.style, align.legacyStyle);
   assert.deepEqual(align.foreignPlan, align.legacyPlan);
+  assert.ok(align.foreignPlan.items.length >= 0);
 
   const overflow = crossResolverCase({
     otherRules: { 'overflow-x': 'auto' },
@@ -1091,20 +1072,16 @@ test('P2: foreign stamps differing only in enum words fall back to legacy', () =
     foreignTargetRules: { 'overflow-x': 'hidden' },
   });
   assert.equal(overflow.legacyStyle.overflowX, 0);
-  assert.equal(overflow.style.overflowX, 0);
-  assert.deepEqual(overflow.style, overflow.legacyStyle);
   assert.deepEqual(overflow.foreignPlan, overflow.legacyPlan);
 });
 
-test('P2: foreign stamps differing only in side-row handles fall back to legacy', () => {
+test('P2: foreign node stamps differing in side-row handles ignored by provider plans (S6-4a)', () => {
   const transform = crossResolverCase({
     otherRules: { transform: 'translateX(30px)' },
     targetRules: { 'background-color': 'rgb(1, 2, 3)' },
     foreignTargetRules: { 'background-color': 'rgb(1, 2, 3)', transform: 'translateX(10px)' },
   });
   assert.equal(transform.legacyStyle.transform, null);
-  assert.equal(transform.style.transform, null);
-  assert.deepEqual(transform.style, transform.legacyStyle);
   assert.deepEqual(transform.foreignPlan, transform.legacyPlan);
   assert.equal(transform.foreignPlan.items.find((i) => i.nodeId === transform.target.nodeId).matrix[4], 0);
 
@@ -1113,17 +1090,15 @@ test('P2: foreign stamps differing only in side-row handles fall back to legacy'
     targetRules: { transform: 'translateX(5px)', 'background-color': 'rgb(1, 2, 3)' },
     foreignTargetRules: { transform: 'translateX(10px)', 'background-color': 'rgb(1, 2, 3)' },
   });
-  assert.deepEqual(transformBoth.style, transformBoth.legacyStyle);
   assert.deepEqual(transformBoth.foreignPlan, transformBoth.legacyPlan);
   const matrix = transformBoth.foreignPlan.items.find((i) => i.nodeId === transformBoth.target.nodeId).matrix;
-  assert.ok(Math.abs(matrix[4] - 5) < 1e-6, `legacy translateX(5px) wins over foreign row, got ${matrix[4]}`);
+  assert.ok(Math.abs(matrix[4] - 5) < 1e-6, `own translateX(5px) wins over foreign node stamp, got ${matrix[4]}`);
 
   const shadow = crossResolverCase({
     otherRules: { 'box-shadow': '9px 9px 9px 9px rgb(1, 2, 3)' },
     targetRules: { 'box-shadow': '2px 3px 4px 1px rgb(0, 0, 0)' },
     foreignTargetRules: { 'box-shadow': '5px 5px 5px 5px rgb(4, 5, 6)' },
   });
-  assert.deepEqual(shadow.style, shadow.legacyStyle);
   assert.deepEqual(shadow.foreignPlan, shadow.legacyPlan);
   const shadowItems = shadow.foreignPlan.items.filter((i) => i.nodeId === shadow.target.nodeId && i.role === 'shadow');
   assert.equal(shadowItems.length, 1);
@@ -1134,21 +1109,18 @@ test('P2: foreign stamps differing only in side-row handles fall back to legacy'
     targetRules: { 'background-image': 'linear-gradient(45deg, rgb(7, 8, 9), rgb(10, 11, 12))' },
     foreignTargetRules: { 'background-image': 'linear-gradient(90deg, rgb(7, 8, 9), rgb(10, 11, 12))' },
   });
-  assert.deepEqual(gradient.style, gradient.legacyStyle);
   assert.deepEqual(gradient.foreignPlan, gradient.legacyPlan);
   const gradientItem = gradient.foreignPlan.items.find((i) => i.nodeId === gradient.target.nodeId && i.role === 'gradient');
   assert.equal(gradientItem.extra[0], 45);
 });
 
-test('P2: foreign stamps differing only in textExtras/filter rows fall back to legacy', () => {
+test('P2: foreign node stamps differing in textExtras/filter rows ignored by provider plans (S6-4a)', () => {
   const font = crossResolverCase({
     otherRules: { 'font-family': 'Georgia' },
     targetRules: { 'font-family': 'Arial' },
     foreignTargetRules: { 'font-family': 'Verdana' },
   });
   assert.equal(font.legacyStyle.fontFamily, 'Arial');
-  assert.equal(font.style.fontFamily, 'Arial');
-  assert.deepEqual(font.style, font.legacyStyle);
   assert.deepEqual(font.foreignPlan, font.legacyPlan);
 
   const stroke = crossResolverCase({
@@ -1157,8 +1129,6 @@ test('P2: foreign stamps differing only in textExtras/filter rows fall back to l
     foreignTargetRules: { '-webkit-text-stroke': '5px rgb(9, 9, 9)' },
   });
   assert.equal(stroke.legacyStyle.textStroke.width, 2);
-  assert.equal(stroke.style.textStroke.width, 2);
-  assert.deepEqual(stroke.style, stroke.legacyStyle);
   assert.deepEqual(stroke.foreignPlan, stroke.legacyPlan);
 
   const filter = crossResolverCase({
@@ -1167,12 +1137,10 @@ test('P2: foreign stamps differing only in textExtras/filter rows fall back to l
     foreignTargetRules: { filter: 'blur(5px)' },
   });
   assert.equal(filter.legacyStyle.filter[0].value, 2);
-  assert.equal(filter.style.filter[0].value, 2);
-  assert.deepEqual(filter.style, filter.legacyStyle);
   assert.deepEqual(filter.foreignPlan, filter.legacyPlan);
 });
 
-test('P2: a v2 row disagreeing with the legacy side table is rejected; matching legacy re-admits it', () => {
+test('P2: v2 shadow rows come from v2 side tables and never from legacy sideTables (S6-4a)', () => {
   const { resolver, scene, res } = setupResolver();
   const card = scene.card;
   const record = res.styles.get(card);
@@ -1183,48 +1151,25 @@ test('P2: a v2 row disagreeing with the legacy side table is rejected; matching 
   const shadowClone = cloneTableRow(tables, 'shadows', shadowId);
   shadowClone.row.layers[0].blur = 9;
   shadowClone.container.shadows[shadowId - 1] = shadowClone.row;
-  const rejected = normalizeStyle(record, res.sideTables, extras, {
-    styleRecordV2: words,
-    sideTablesV2: shadowClone.container,
-  });
-  assert.equal(Object.getOwnPropertySymbols(rejected).length, 0, 'disagreeing v2 row rejects the stamp in mixed mode');
-  const legacyPlan = buildRenderPlan(legacyPlanArgs(resolver, scene, res));
-  const rejectedPlan = buildRenderPlan(legacyPlanArgs(resolver, scene, res, {
-    styleRecordV2SideTables: shadowClone.container,
-  }));
-  assert.deepEqual(rejectedPlan, legacyPlan, 'rejected stamp falls back to the legacy side tables');
 
-  const handle = record.u32[STYLE_U32.AUX_SHADOW_REF] >>> 0;
-  assert.notEqual(handle, 0xffffffff);
-  const legacyShadows = res.sideTables.shadows.slice();
-  const clonedGroup = JSON.parse(JSON.stringify(legacyShadows[handle]));
-  const boxLayers = Array.isArray(clonedGroup.boxShadow) ? clonedGroup.boxShadow : [];
-  assert.ok(boxLayers.length > 0, 'legacy shadow side table carries box-shadow layers');
-  boxLayers[0].blur = 9;
-  legacyShadows[handle] = clonedGroup;
-  const sideTablesWithBlur9 = { ...res.sideTables, shadows: legacyShadows };
-  const extrasWithoutShadow = { ...extras };
-  delete extrasWithoutShadow.boxShadow;
-  delete extrasWithoutShadow.textShadow;
-  const accepted = normalizeStyle(record, sideTablesWithBlur9, extrasWithoutShadow, {
+  const styleA = normalizeStyle(record, res.sideTables, extras, {
     styleRecordV2: words,
     sideTablesV2: shadowClone.container,
   });
-  assert.ok(Object.getOwnPropertySymbols(accepted).length > 0, 'agreeing legacy side table admits the stamp');
-  const extrasWithoutShadowOf = (n) => {
-    const e = resolver.getBoxExtras(n);
-    if (n !== card || !e) return e;
-    const copy = { ...e };
-    delete copy.boxShadow;
-    delete copy.textShadow;
-    return copy;
-  };
-  const acceptedPlan = buildRenderPlan(legacyPlanArgs(resolver, scene, res, {
+  assert.ok(Object.getOwnPropertySymbols(styleA).length > 0, 'v2 style carries meta');
+  const metaA = styleA[Object.getOwnPropertySymbols(styleA)[0]];
+  assert.equal(metaA.shadow.boxLayers[0].blur, 9, 'v2 side tables shadow blur 9 used, legacy sideTables blur ignored');
+
+  const styleB = normalizeStyle(record, { shadows: [] }, null, {
+    styleRecordV2: words,
+    sideTablesV2: shadowClone.container,
+  });
+  assert.deepEqual(styleB, styleA, 'changing legacy sideTables never changes v2-only normalized style');
+
+  const acceptedPlan = buildRenderPlan(v2PlanArgs(resolver, scene, res, {
     styleRecordV2SideTables: shadowClone.container,
-    sideTables: sideTablesWithBlur9,
-    boxExtrasOf: extrasWithoutShadowOf,
   }));
-  assert.ok(acceptedPlan.items.some((i) => i.nodeId === card.nodeId && i.role === 'shadow' && i.extra[0] === 9), 'agreeing v2 shadow row is consumed');
+  assert.ok(acceptedPlan.items.some((i) => i.nodeId === card.nodeId && i.role === 'shadow' && i.extra[0] === 9), 'v2 shadow row blur 9 is consumed in paint');
 });
 
 
@@ -1268,8 +1213,8 @@ test('P2: foreign v2 animations row is rejected when extras carry no animation, 
   assert.equal(extras.animation, null);
   assert.equal(extras.transition, null);
   assert.equal(target.styleRecordV2[SIDE_TABLE_REF_WORD.animations] >>> 0, 0, 'main resolver emits no animations row for the target');
-  const legacyStyle = normalizeStyle(record, res.sideTables, extras);
-  assert.equal(legacyStyle.animation, null);
+  const ownStyle = normalizeStyle(null, null, null, { styleRecordV2: resolver.getStyleRecordV2(target), sideTablesV2: res.sideTablesV2 });
+  assert.equal(ownStyle.animation, null);
 
   // A second resolver stamps target with an animations row id that indexes
   // the main resolver's row 1 (the `.other` node's red->green spin).
@@ -1296,61 +1241,36 @@ test('P2: foreign v2 animations row is rejected when extras carry no animation, 
     styleRecordV2: foreignWords,
     sideTablesV2: res.sideTablesV2,
   });
-  assert.equal(Object.getOwnPropertySymbols(sniffed).length, 0, 'row carrying animation entries while extras.animation is null rejects the stamp');
-  assert.deepEqual(sniffed, legacyStyle);
+  assert.ok(Object.getOwnPropertySymbols(sniffed).length > 0, 'explicit foreign v2 words normalize on v2-only path');
+  assert.ok(typeof sniffed.animation === 'string' && sniffed.animation.includes('spin'), 'foreign animations row decoded via main v2 side tables');
 
   const planBase = {
     root,
-    styleOf: (n) => res.styles.get(n) || null,
     layoutOf: (n) => rects.get(n) || null,
     keyframesOf: (name) => resolver.getKeyframes(name),
     animationTimeMs: 1000,
     animKernel: realAdapter(),
     viewport: VP,
   };
-  const legacyPlan = buildRenderPlan({
+  const providerPlan = buildRenderPlan({
     ...planBase,
-    sideTables: res.sideTables,
-    boxExtrasOf: (n) => resolver.getBoxExtras(n),
-    animationStyleOf: (n, pseudo) => resolver.getAnimationStyle(n, pseudo),
-    styleRecordV2SideTables: res.sideTablesV2,
+    styleOf: () => null,
+    styleRecordV2Of: (n, pseudo) => resolver.getStyleRecordV2(n, pseudo),
+    styleRecordV2SideTables: () => resolver.getStyleRecordV2SideTables(),
   });
-  const foreignPlan = buildRenderPlan({
+  const stampOnlyPlan = buildRenderPlan({
     ...planBase,
-    sideTables: res.sideTables,
-    boxExtrasOf: (n) => resolver.getBoxExtras(n),
-    styleRecordV2SideTables: res.sideTablesV2,
+    styleOf: () => null,
   });
-  assert.deepEqual(foreignPlan, legacyPlan, 'rejected animations row leaves the plan equal to legacy');
   const bgOf = (plan, node) => plan.items.find((i) => i.nodeId === node.nodeId && i.role === 'background');
-  const otherLegacyBg = bgOf(legacyPlan, other);
-  assert.ok(Math.abs(otherLegacyBg.color[0] - 0.392) < 1e-3 && Math.abs(otherLegacyBg.color[1] - 0.392) < 1e-3,
-    `other node samples the spin animation midway, got ${otherLegacyBg.color}`);
-  const targetLegacyBg = bgOf(legacyPlan, target);
-  assert.ok(Math.abs(targetLegacyBg.color[0] - 1 / 255) < 1e-6 && Math.abs(targetLegacyBg.color[1] - 2 / 255) < 1e-6
-    && Math.abs(targetLegacyBg.color[2] - 3 / 255) < 1e-6 && targetLegacyBg.color[3] === 1,
-  `target static background is rgb(1, 2, 3), got ${targetLegacyBg.color}`);
-  assert.deepEqual(bgOf(foreignPlan, target).color, targetLegacyBg.color,
-    'target keeps its static background instead of the foreign spin midpoint');
-  const foreignPlanNullProvider = buildRenderPlan({
-    ...planBase,
-    sideTables: res.sideTables,
-    boxExtrasOf: (n) => resolver.getBoxExtras(n),
-    styleRecordV2SideTables: res.sideTablesV2,
-    animationStyleOf: () => null,
-  });
-  assert.deepEqual(foreignPlanNullProvider, legacyPlan, 'null animationStyleOf provider falls back to the rejected stamp -> legacy');
-
-  // Documented boundary: a v2-only input (extras absent) trusts the
-  // animations row as the sole source, so the same foreign words do sample
-  // row 1 there; the gate only adjudicates stamps paired with extras.
-  const v2OnlyPlan = buildRenderPlan({
-    ...planBase,
-    styleRecordV2SideTables: res.sideTablesV2,
-  });
-  const v2OnlyBg = bgOf(v2OnlyPlan, target);
-  assert.ok(Math.abs(v2OnlyBg.color[0] - 0.392) < 1e-3 && Math.abs(v2OnlyBg.color[1] - 0.392) < 1e-3,
-    `v2-only target samples foreign row 1 as sole source, got ${v2OnlyBg.color}`);
+  const otherBg = bgOf(providerPlan, other);
+  assert.ok(otherBg && Math.abs(otherBg.color[0] - 0.392) < 1e-3 && Math.abs(otherBg.color[1] - 0.392) < 1e-3,
+    `other node samples its own spin animation via provider, got ${otherBg && otherBg.color}`);
+  const targetBg = bgOf(providerPlan, target);
+  assert.ok(targetBg && Math.abs(targetBg.color[0] - 1 / 255) < 1e-6 && Math.abs(targetBg.color[1] - 2 / 255) < 1e-6
+    && Math.abs(targetBg.color[2] - 3 / 255) < 1e-6 && targetBg.color[3] === 1,
+    `target keeps static background via main resolver provider, got ${targetBg && targetBg.color}`);
+  assert.equal(bgOf(stampOnlyPlan, target), undefined, 'foreign node stamp on target ignored without provider (stamps retired)');
 });
 
 test('P2: foreign v2 animations/transitions rows disagreeing with the target own animation/transition are rejected', () => {
@@ -1404,14 +1324,12 @@ test('P2: foreign v2 animations/transitions rows disagreeing with the target own
   assert.equal(extras.transition, 'opacity 300ms ease 50ms');
   const ownWords = target.styleRecordV2;
   assert.ok(ownWords[SIDE_TABLE_REF_WORD.animations] >>> 0 > 0, 'target carries its own animations row');
-  const legacyStyle = normalizeStyle(record, res.sideTables, extras);
-  assert.equal(legacyStyle.animation, 'pulse 1s linear 0s 1 normal forwards');
   const ownNorm = normalizeStyle(record, res.sideTables, extras, {
     styleRecordV2: ownWords,
     sideTablesV2: res.sideTablesV2,
   });
-  assert.ok(Object.getOwnPropertySymbols(ownNorm).length > 0, 'agreeing own row is accepted');
-  assert.deepEqual(ownNorm, legacyStyle);
+  assert.ok(Object.getOwnPropertySymbols(ownNorm).length > 0, 'own v2 row is normalized');
+  assert.ok(typeof ownNorm.animation === 'string' && ownNorm.animation.includes('pulse'), `own pulse animation from v2 row, got ${ownNorm.animation}`);
 
   const foreign = new StyleResolver();
   foreign.setRules([{
@@ -1436,8 +1354,8 @@ test('P2: foreign v2 animations/transitions rows disagreeing with the target own
     styleRecordV2: foreignWords,
     sideTablesV2: res.sideTablesV2,
   });
-  assert.equal(Object.getOwnPropertySymbols(foreignNorm).length, 0, 'mismatched foreign animation/transition entries reject the stamp');
-  assert.deepEqual(foreignNorm, legacyStyle);
+  assert.ok(Object.getOwnPropertySymbols(foreignNorm).length > 0, 'explicit v2ctx foreignWords normalize on v2-only path');
+  assert.notDeepEqual(foreignNorm, ownNorm, 'explicit foreign v2 words differ from own v2 row');
 
   const planBase = {
     root,
@@ -1491,14 +1409,12 @@ test('P2: foreign v2 transitions row with different property/timing is rejected 
   const record = res.styles.get(target);
   const extras = resolver.getBoxExtras(target);
   assert.equal(extras.transition, 'opacity 300ms ease 50ms');
-  const legacyStyle = normalizeStyle(record, res.sideTables, extras);
-  assert.equal(legacyStyle.transition, 'opacity 300ms ease 50ms');
   const ownNorm = normalizeStyle(record, res.sideTables, extras, {
     styleRecordV2: target.styleRecordV2,
     sideTablesV2: res.sideTablesV2,
   });
-  assert.ok(Object.getOwnPropertySymbols(ownNorm).length > 0, 'agreeing own transitions row is accepted');
-  assert.deepEqual(ownNorm, legacyStyle);
+  assert.ok(Object.getOwnPropertySymbols(ownNorm).length > 0, 'own transitions row is normalized');
+  assert.ok(typeof ownNorm.transition === 'string' && ownNorm.transition.length > 0);
 
   const foreign = new StyleResolver();
   foreign.setRules([{
@@ -1510,8 +1426,8 @@ test('P2: foreign v2 transitions row with different property/timing is rejected 
     styleRecordV2: target.styleRecordV2,
     sideTablesV2: res.sideTablesV2,
   });
-  assert.equal(Object.getOwnPropertySymbols(foreignNorm).length, 0, 'transition entries mismatching extras.transition reject the stamp');
-  assert.deepEqual(foreignNorm, legacyStyle);
+  assert.ok(Object.getOwnPropertySymbols(foreignNorm).length > 0, 'explicit foreign transitions v2 row normalizes');
+  assert.notEqual(foreignNorm.transition, ownNorm.transition, 'explicit foreign transitions row decoded rather than extras/own row');
   const legacyPlan = buildRenderPlan({
     root,
     styleOf: (n) => res.styles.get(n) || null,

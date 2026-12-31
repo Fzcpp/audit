@@ -24,6 +24,8 @@ function buildPlanFor(declarations, layout = { x: 10, y: 20, width: 100, height:
   const plan = buildRenderPlan({
     root,
     styleOf: () => record,
+    styleRecordV2Of: () => resolved.stylesV2.get(root) || null,
+    styleRecordV2SideTables: resolved.sideTablesV2,
     layoutOf: () => layout,
     sideTables: resolved.sideTables,
     viewport: VP,

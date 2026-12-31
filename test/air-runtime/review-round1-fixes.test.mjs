@@ -63,6 +63,8 @@ function resolveWith(resolver, nodes, viewport = VP) {
     styles: resolved.styles,
     sideTables: resolved.sideTables,
     styleOf: (node) => resolved.styles.get(node) || null,
+    styleRecordV2Of: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+    styleRecordV2SideTables: resolved.sideTablesV2,
     extrasOf: (node) => resolver.getBoxExtras(node),
   };
 }
@@ -71,6 +73,8 @@ function imageInput(withExtras, resolver, img, resourceMap) {
   return buildRenderPlan({
     root: img,
     styleOf: resolver.styleOf,
+    styleRecordV2Of: resolver.styleRecordV2Of,
+    styleRecordV2SideTables: resolver.styleRecordV2SideTables,
     layoutOf: () => ({ x: 0, y: 0, width: 120, height: 100 }),
     resourceMap,
     boxExtrasOf: withExtras ? resolver.extrasOf : undefined,
@@ -378,10 +382,12 @@ test('inherited font-variant-numeric extras never alter an undeclared IMG rect o
   const resourceMap = { [IMG_SRC]: { page: 2, naturalWidth: 300, naturalHeight: 80 } };
 
   const layoutOf = () => ({ x: 0, y: 0, width: 120, height: 100 });
-  const without = buildRenderPlan({ root: img, styleOf: resolved.styleOf, layoutOf, resourceMap, viewport: VP });
+  const without = buildRenderPlan({ root: img, styleOf: resolved.styleOf, styleRecordV2Of: resolved.styleRecordV2Of, styleRecordV2SideTables: resolved.styleRecordV2SideTables, layoutOf, resourceMap, viewport: VP });
   const withExtras = buildRenderPlan({
     root: img,
     styleOf: resolved.styleOf,
+    styleRecordV2Of: resolved.styleRecordV2Of,
+    styleRecordV2SideTables: resolved.styleRecordV2SideTables,
     layoutOf,
     resourceMap,
     boxExtrasOf: resolved.extrasOf,
@@ -399,7 +405,7 @@ test('inherited font-variant-numeric extras never alter an undeclared IMG rect o
   assert.deepEqual(withExtras.images[0].rect, [0, 0, 120, 100]);
   assert.equal('objectFit' in withExtras.images[0], false);
   assert.deepEqual(extrasItem.fontVariantNumeric, ['tabular-nums'], 'inherited meaningful metadata still reaches the item');
-  assert.equal('fontVariantNumeric' in legacyItem, false);
+  assert.deepEqual(legacyItem.fontVariantNumeric, extrasItem.fontVariantNumeric, 'v2-only row supplies fontVariantNumeric with or without extras provider');
 });
 
 test('IMG extras carrying only resets (clip-path none, backdrop-filter none, animation) keep legacy geometry and silence default metadata', () => {

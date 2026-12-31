@@ -488,7 +488,7 @@ test('M366 creation origin: per-element recordElapsedMs and multi-record pause e
 // ---------------------------------------------------------------------------
 
 function transitionFrame(options) {
-  const { nodes, bgCss, cardStyleExtra, rulesExtra = {}, clock, provider } = options;
+  const { nodes, bgCss, cardStyleExtra, rulesExtra = {}, clock, provider, plainShorthandOracle = false } = options;
   const scene = makeScene({
     nodes,
     rules: [
@@ -498,7 +498,7 @@ function transitionFrame(options) {
     ],
     styles: stylesFor(nodes, [cardStyle({ bgColor: rgbColor(bgCss), ...cardStyleExtra })]),
   });
-  return { scene, clock, provider };
+  return { scene, clock, provider, plainShorthandOracle };
 }
 
 function runTransitionFrames(frames, adapter, sampler) {
@@ -515,6 +515,7 @@ function runTransitionFrames(frames, adapter, sampler) {
     const jsPlan = buildRenderPlan(planInput(scene, {
       ...clock,
       styleOf: frame.jsStyleOf || scene.styleOf,
+      ...(frame.plainShorthandOracle ? { styleRecordV2Of: () => null } : {}),
       transitionRegistry: oracle,
       ...(provider ? { transitionStyleOf: provider } : {}),
     }));
@@ -575,6 +576,7 @@ test('M366 transition synthesis: provider and shorthand parity with the JS trans
         nodes: nodesS,
         bgCss: bg,
         cardStyleExtra: { transition: 'background-color 1s linear' },
+        plainShorthandOracle: true,
         clock: { transitionTimeMs: t, transitionStartMs: 0 },
       }));
       const resultsS = runTransitionFrames(framesS, adapter, samplerS);

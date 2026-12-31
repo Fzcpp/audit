@@ -81,6 +81,8 @@ function resolveRules(rules, nodes, viewport = VP) {
     styles: resolved.styles,
     sideTables: resolved.sideTables,
     styleOf: (node) => resolved.styles.get(node) || null,
+    styleRecordV2Of: (node) => resolved.stylesV2.get(node) || null,
+    styleRecordV2SideTables: resolved.sideTablesV2,
     layersOf: (node) => resolver.getBackgroundLayers(node),
   };
 }
@@ -90,6 +92,8 @@ function planWith(scene, node, rect, extra = {}) {
   return buildRenderPlan({
     root: node,
     styleOf: scene.styleOf,
+    styleRecordV2Of: scene.styleRecordV2Of,
+    styleRecordV2SideTables: scene.styleRecordV2SideTables,
     layoutOf: typeof rect === 'function' ? rect : () => rect,
     sideTables: scene.sideTables,
     backgroundLayersOf: scene.layersOf,
@@ -287,13 +291,15 @@ test('legacy GRAD_REF parity: real resolver single gradient is byte-identical wi
     const legacy = buildRenderPlan({
       root: node,
       styleOf: scene.styleOf,
+      styleRecordV2Of: scene.styleRecordV2Of,
+      styleRecordV2SideTables: scene.styleRecordV2SideTables,
       layoutOf: () => rect,
       sideTables: scene.sideTables,
       viewport: VP,
     });
     const layered = planWith(scene, node, rect);
     assert.equal(JSON.stringify(layered.items), JSON.stringify(legacy.items), `${cls}: item bytes match legacy GRAD_REF`);
-    assert.equal(legacy.backgroundLayers.length, 0);
+    assert.equal(legacy.backgroundLayers.length, 1, 'v2-only word 114 side row supplies single-layer metadata without provider');
     assert.equal(layered.backgroundLayers.length, 1);
     assert.equal(layered.items[0].auxHandle, legacy.items[0].auxHandle, 'single-layer gradient keeps its GRAD_REF handle');
     for (const key of ['layerIndex', 'layerCount', 'tileIndex', 'tileCount', 'gradientRepeat', 'gradientFallback']) {
@@ -690,6 +696,8 @@ test('a single url layer keeps the legacy BG_IMAGE_RES_ID path even with a layer
   const legacy = buildRenderPlan({
     root: node,
     styleOf: scene.styleOf,
+    styleRecordV2Of: scene.styleRecordV2Of,
+    styleRecordV2SideTables: scene.styleRecordV2SideTables,
     layoutOf: () => rect,
     sideTables: scene.sideTables,
     resourceMap,

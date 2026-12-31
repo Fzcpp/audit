@@ -87,6 +87,8 @@ function resolveTree(rules, nodes, viewport = VP) {
     styles: resolved.styles,
     sideTables: resolved.sideTables,
     styleOf: (node) => resolved.styles.get(node) || null,
+    styleRecordV2Of: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+    styleRecordV2SideTables: resolved.sideTablesV2,
     layersOf: (node) => resolver.getBackgroundLayers(node),
     extrasOf: (node) => resolver.getBoxExtras(node),
   };
@@ -97,6 +99,8 @@ function planWithResolver(scene, root, layoutOf, extra = {}) {
   return buildRenderPlan({
     root,
     styleOf: scene.styleOf,
+    styleRecordV2Of: scene.styleRecordV2Of,
+    styleRecordV2SideTables: scene.styleRecordV2SideTables,
     layoutOf,
     sideTables: scene.sideTables,
     backgroundLayersOf: scene.layersOf,
@@ -343,6 +347,8 @@ test('inset box-shadow from resolved CSS carries the inset marker and honors anc
   const plan = buildRenderPlan({
     root: clipParent,
     styleOf: (node) => resolved.styles.get(node) || null,
+    styleRecordV2Of: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+    styleRecordV2SideTables: resolved.sideTablesV2,
     layoutOf: (node) => rects.get(node) || null,
     sideTables: resolved.sideTables,
     boxExtrasOf: (node) => resolver.getBoxExtras(node),
@@ -426,13 +432,18 @@ test('resolver text-shadow reaches glyph items in CSS layer order (StyleRecord p
       textShadow: '0 0 28px rgba(255, 0, 0, 0.8), 0 4px 0 rgb(0, 0, 0)',
     },
   }], [title]);
-  const record = scene.styles.get(title);
-  const normalized = normalizeStyle(record, scene.sideTables, scene.extrasOf(title));
-  assert.ok(Array.isArray(normalized.textShadowRef), 'normalized StyleRecord carries textShadowRef layers');
+  const normalized = normalizeStyle(null, null, null, {
+    styleRecordV2: scene.styleRecordV2Of(title),
+    sideTablesV2: scene.styleRecordV2SideTables,
+  });
+  assert.ok(Array.isArray(normalized.textShadowRef), 'normalized v2 record carries textShadowRef layers');
   assert.equal(normalized.textShadowRef.length, 2, 'both text-shadow layers survive style-record normalization');
   assert.deepEqual(normalized.textShadowRef[0], { x: 0, y: 0, blur: 28, color: [1, 0, 0, 0.8] });
   assert.deepEqual(normalized.textShadowRef[1], { x: 0, y: 4, blur: 0, color: [0, 0, 0, 1] });
-  const normalizedWithoutExtras = normalizeStyle(record, scene.sideTables);
+  const normalizedWithoutExtras = normalizeStyle(null, null, null, {
+    styleRecordV2: scene.styleRecordV2Of(title),
+    sideTablesV2: scene.styleRecordV2SideTables,
+  });
   assert.deepEqual(normalizedWithoutExtras.textShadowRef, normalized.textShadowRef,
     'grouped shadow side-table fallback recovers text-shadow even without box extras');
 

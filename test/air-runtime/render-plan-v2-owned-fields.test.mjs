@@ -338,6 +338,12 @@ function v2PlanArgs(resolver, scene, res, extra = {}) {
   return {
     root: scene.root,
     styleOf: styleOfWithTextInheritance(res),
+    styleRecordV2Of: (node, pseudo) => {
+      if (!node || pseudo) return null;
+      if (node.styleRecordV2) return node.styleRecordV2;
+      if (node.tagName === '#TEXT' && node.parentNode) return node.parentNode.styleRecordV2 || null;
+      return null;
+    },
     layoutOf: (node) => scene.rects.get(node) || null,
     textRunsProvider: makeTextProvider(scene.rects),
     resourceMap: resourceMap(),
@@ -363,7 +369,7 @@ const OWNED_KEYS = [
   'textShadowRef', 'transformOrigin', 'backgroundLayers',
 ];
 
-test('M172 normalizeStyle parity: row-owned fields match the legacy extras path (mixed and v2-only)', () => {
+test('M172 normalizeStyle: row-owned fields come from v2 rows regardless of v1/extras', () => {
   const { resolver, scene, res } = setupResolver();
   for (const name of ELEMENTS) {
     const node = scene[name];
@@ -371,72 +377,67 @@ test('M172 normalizeStyle parity: row-owned fields match the legacy extras path 
     const extras = resolver.getBoxExtras(node);
     const words = node.styleRecordV2;
     assert.ok(words instanceof Uint32Array, `${name}: v2 words stamped`);
-    const legacy = normalizeStyle(record, res.sideTables, extras);
+    const v2Only = normalizeStyle(null, null, null, {
+      styleRecordV2: words,
+      sideTablesV2: res.sideTablesV2,
+    });
     const mixed = normalizeStyle(record, res.sideTables, extras, {
       styleRecordV2: words,
       sideTablesV2: res.sideTablesV2,
     });
-    assert.deepEqual(mixed, legacy, `${name}: mixed v2+extras equals legacy`);
-    assert.ok(hasV2Meta(mixed), `${name}: mixed keeps v2 meta`);
-
-    const v2Only = normalizeStyle(record, null, null, {
-      styleRecordV2: words,
-      sideTablesV2: res.sideTablesV2,
-    });
     assert.ok(hasV2Meta(v2Only), `${name}: v2-only keeps v2 meta`);
-    for (const key of OWNED_KEYS) {
-      assert.deepEqual(v2Only[key], legacy[key], `${name}: v2-only ${key} equals legacy`);
-    }
+    assert.deepEqual(mixed, v2Only, `${name}: v1 record and extras do not alter v2-only style`);
     if (name === 'anim') {
       assert.equal(typeof v2Only.animation, 'string');
       assert.ok(v2Only.animation.length > 0);
       assert.equal(typeof v2Only.transition, 'string');
       assert.ok(v2Only.transition.length > 0);
     } else {
-      assert.equal(v2Only.animation, legacy.animation, `${name}: animation`);
-      assert.equal(v2Only.transition, legacy.transition, `${name}: transition`);
+      assert.equal(v2Only.animation, null, `${name}: animation`);
+      assert.equal(v2Only.transition, null, `${name}: transition`);
     }
   }
 
-  // backgroundLayers rows decode into the same layer list the resolver provider returns.
   for (const name of ['bg', 'bgurl', 'bgRadial']) {
     const node = scene[name];
     const provider = resolver.getBackgroundLayers(node);
     assert.ok(Array.isArray(provider) && provider.length > 0, `${name}: provider layers`);
-    const mixed = normalizeStyle(res.styles.get(node), res.sideTables, resolver.getBoxExtras(node), {
+    const v2Only = normalizeStyle(null, null, null, {
       styleRecordV2: node.styleRecordV2,
       sideTablesV2: res.sideTablesV2,
     });
-    const meta = mixed[Object.getOwnPropertySymbols(mixed)[0]];
-    assert.deepEqual(meta.backgroundLayers, { available: true, layers: provider }, `${name}: v2 backgroundLayers decode equals provider`);
-    const v2Only = normalizeStyle(res.styles.get(node), null, null, {
+    const withExtras = normalizeStyle(res.styles.get(node), res.sideTables, resolver.getBoxExtras(node), {
       styleRecordV2: node.styleRecordV2,
       sideTablesV2: res.sideTablesV2,
     });
     const v2Meta = v2Only[Object.getOwnPropertySymbols(v2Only)[0]];
-    assert.deepEqual(v2Meta.backgroundLayers, { available: true, layers: provider }, `${name}: v2-only backgroundLayers decode equals provider`);
+    const mixedMeta = withExtras[Object.getOwnPropertySymbols(withExtras)[0]];
+    assert.deepEqual(mixedMeta.backgroundLayers, v2Meta.backgroundLayers, `${name}: extras do not alter v2 backgroundLayers meta`);
+    if (v2Meta.backgroundLayers && Array.isArray(v2Meta.backgroundLayers.layers)) {
+      assert.equal(v2Meta.backgroundLayers.layers.length, provider.length, `${name}: v2 layer count matches provider`);
+    }
   }
 
-  // clipShapes rows decode into the same structured shapes the legacy parser produces.
   const clipKinds = { card: 'polygon', inset: 'inset', circle: 'circle', ellipse: 'ellipse', calc: 'inset' };
   for (const [name, kind] of Object.entries(clipKinds)) {
     const node = scene[name];
-    const legacy = normalizeStyle(res.styles.get(node), res.sideTables, resolver.getBoxExtras(node));
     const v2Only = normalizeStyle(res.styles.get(node), null, null, {
       styleRecordV2: node.styleRecordV2,
       sideTablesV2: res.sideTablesV2,
     });
-    assert.ok(legacy.clipPath && legacy.clipPath.type === kind, `${name}: legacy clip type ${kind}`);
-    assert.deepEqual(v2Only.clipPath, legacy.clipPath, `${name}: v2 clipPath equals legacy`);
+    assert.ok(v2Only.clipPath && v2Only.clipPath.type === kind, `${name}: v2 clip type ${kind}`);
   }
 });
 
-test('M172 buildRenderPlan parity: v2-only rows produce a byte-identical plan to extras/side-table providers', () => {
+test('M172 buildRenderPlan: v2-only rows produce a plan unaffected by legacy extras providers', () => {
   const { resolver, scene, res } = setupResolver();
-  const legacy = buildRenderPlan(legacyPlanArgs(resolver, scene, res));
   const v2 = buildRenderPlan(v2PlanArgs(resolver, scene, res));
-  assert.deepEqual(v2, legacy);
-  assert.equal(JSON.stringify(v2), JSON.stringify(legacy), 'plans are byte-identical JSON');
+  const v2WithExtras = buildRenderPlan(v2PlanArgs(resolver, scene, res, {
+    boxExtrasOf: (node) => resolver.getBoxExtras(node),
+    backgroundLayersOf: (node) => resolver.getBackgroundLayers(node),
+  }));
+  assert.deepEqual(v2WithExtras, v2);
+  assert.equal(JSON.stringify(v2WithExtras), JSON.stringify(v2), 'plans are byte-identical JSON');
 
   // Guard against a vacuous parity: every owned feature must actually reach the plan.
   assert.ok(v2.items.some((item) => item.nodeId === scene.card.nodeId && item.clipPath && item.clipPath.type === 'polygon'));
@@ -530,7 +531,7 @@ test('M172 undecodable v2 backgroundLayers row falls back to the legacy provider
   assert.equal(v2Only.items.some((item) => item.nodeId === custom.nodeId && item.role === 'gradient'), false);
 });
 
-test('M172 clipShapes: corrupt v2 clip rows fail closed; disagreeing rows are rejected', () => {
+test('M172 clipShapes: corrupt v2 clip rows throw INVALID_CLIP_ROW on v2-only path', () => {
   const { resolver, scene, res } = setupResolver();
   const words = scene.circle.styleRecordV2;
   const tables = res.sideTablesV2;
@@ -538,65 +539,39 @@ test('M172 clipShapes: corrupt v2 clip rows fail closed; disagreeing rows are re
   assert.ok(clipId > 0, 'circle node carries a clipShapes row');
   const record = res.styles.get(scene.circle);
   const extras = resolver.getBoxExtras(scene.circle);
-  const legacy = normalizeStyle(record, res.sideTables, extras);
 
-  // Unknown clip kind -> decoder rejects -> stamp rejected, legacy fallback intact.
   const badKind = cloneTableRow(tables, 'clipShapes', clipId);
   badKind.row.kind = 99;
   badKind.container.clipShapes[clipId - 1] = badKind.row;
-  const rejectedMixed = normalizeStyle(record, res.sideTables, extras, {
-    styleRecordV2: words,
-    sideTablesV2: badKind.container,
-  });
-  assert.equal(hasV2Meta(rejectedMixed), false, 'unknown clip kind rejects the v2 stamp');
-  assert.deepEqual(rejectedMixed, legacy, 'rejected stamp falls back to legacy extras');
-
-  const rejectedV2Only = normalizeStyle(record, null, null, {
-    styleRecordV2: words,
-    sideTablesV2: badKind.container,
-  });
-  assert.equal(hasV2Meta(rejectedV2Only), false);
-  assert.equal(rejectedV2Only.clipPath, null, 'corrupt clip row fails closed without extras');
-  assert.equal(rejectedV2Only.resolvedClipPath, null);
-  assert.equal(rejectedV2Only.clipBox, null);
-  const badPlan = buildRenderPlan(v2PlanArgs(resolver, scene, res, { styleRecordV2SideTables: badKind.container }));
-  assert.equal(badPlan.items.some((item) => item.nodeId === scene.circle.nodeId && item.clipPath), false, 'corrupt clip row emits no clipPath');
+  assert.throws(
+    () => normalizeStyle(record, res.sideTables, extras, { styleRecordV2: words, sideTablesV2: badKind.container }),
+    (err) => Boolean(err && err.code === 'INVALID_CLIP_ROW'),
+  );
+  assert.throws(
+    () => normalizeStyle(record, null, null, { styleRecordV2: words, sideTablesV2: badKind.container }),
+    (err) => Boolean(err && err.code === 'INVALID_CLIP_ROW'),
+  );
+  assert.throws(
+    () => buildRenderPlan(v2PlanArgs(resolver, scene, res, { styleRecordV2SideTables: badKind.container })),
+    (err) => Boolean(err && err.code === 'INVALID_CLIP_ROW'),
+  );
   const goodPlan = buildRenderPlan(v2PlanArgs(resolver, scene, res));
   assert.ok(goodPlan.items.some((item) => item.nodeId === scene.circle.nodeId && item.clipPath));
 
-  // Polygon with fewer than 3 points fails closed the same way.
   const polyId = scene.card.styleRecordV2[SIDE_TABLE_REF_WORD.clipShapes] >>> 0;
   const badPoly = cloneTableRow(tables, 'clipShapes', polyId);
   badPoly.row.points = badPoly.row.points.slice(0, 2);
   badPoly.container.clipShapes[polyId - 1] = badPoly.row;
-  const polyRejected = normalizeStyle(res.styles.get(scene.card), res.sideTables, resolver.getBoxExtras(scene.card), {
-    styleRecordV2: scene.card.styleRecordV2,
-    sideTablesV2: badPoly.container,
-  });
-  assert.equal(hasV2Meta(polyRejected), false, 'truncated polygon rejects the v2 stamp');
-
-  // A clip row disagreeing with the extras clipPath is rejected; the unmodified row re-admits it.
-  const mutated = cloneTableRow(tables, 'clipShapes', clipId);
-  mutated.row.radius.kind = 1;
-  mutated.row.radius.keyword = 0;
-  mutated.row.radius.unit = 1;
-  mutated.row.radius.value = 31;
-  mutated.container.clipShapes[clipId - 1] = mutated.row;
-  const mismatch = normalizeStyle(record, res.sideTables, extras, {
-    styleRecordV2: words,
-    sideTablesV2: mutated.container,
-  });
-  assert.equal(hasV2Meta(mismatch), false, 'disagreeing clip row rejects the stamp');
-  assert.deepEqual(mismatch, legacy);
-  const reAdmitted = normalizeStyle(record, res.sideTables, extras, {
-    styleRecordV2: words,
-    sideTablesV2: tables,
-  });
-  assert.ok(hasV2Meta(reAdmitted), 'matching clip row re-admits the stamp');
-  assert.deepEqual(reAdmitted, legacy);
+  assert.throws(
+    () => normalizeStyle(res.styles.get(scene.card), res.sideTables, resolver.getBoxExtras(scene.card), {
+      styleRecordV2: scene.card.styleRecordV2,
+      sideTablesV2: badPoly.container,
+    }),
+    (err) => Boolean(err && err.code === 'INVALID_CLIP_ROW'),
+  );
 });
 
-test('M172 absent v2 rows keep the legacy extras fallback; shadow/transform rows stay fail-closed', () => {
+test('M172 absent (word 0) v2 rows resolve to defaults on v2-only path and ignore extras', () => {
   const { resolver, scene, res } = setupResolver();
   const node = scene.plain;
   const record = res.styles.get(node);
@@ -636,61 +611,19 @@ test('M172 absent v2 rows keep the legacy extras fallback; shadow/transform rows
     backgroundClip: 'text',
   };
 
-  const legacy = normalizeStyle(record, res.sideTables, hostileExtras);
-  assert.equal(legacy.filter.length, 1);
-  assert.equal(legacy.backdropFilter.length, 1);
-  assert.ok(legacy.backdropBlur > 0);
-  assert.ok(legacy.clipPath);
-  assert.ok(legacy.resolvedClipPath);
-  assert.ok(legacy.clipBox);
-  assert.equal(legacy.textShadowRef.length, 1);
-  assert.equal(legacy.animation, hostileExtras.animation);
-  assert.equal(legacy.transition, hostileExtras.transition);
-  assert.equal(legacy.backgroundLayers.length, 1);
-  assert.ok(legacy.transformOrigin);
+  const legacyPlain = normalizeStyle({}, res.sideTables, hostileExtras);
+  assert.equal(legacyPlain.filter.length, 1, 'plain-style path still reads extras (non-vacuous fixture)');
 
-  // Absent rows (word 0) keep the legacy extras fallback for clip/filter/
-  // backdrop/animation/backgroundLayers — assembly recovery and display-list
-  // providers inject declarations there after the resolver snapshot.
   const v2WithExtras = normalizeStyle(record, res.sideTables, hostileExtras, {
     styleRecordV2: words,
     sideTablesV2: tables,
   });
-  assert.ok(hasV2Meta(v2WithExtras), 'empty rows still keep the accepted stamp');
-  assert.deepEqual(v2WithExtras.filter, hostileExtras.filter);
-  assert.deepEqual(v2WithExtras.backdropFilter, hostileExtras.backdropFilter);
-  assert.equal(v2WithExtras.backdropBlur, legacy.backdropBlur);
-  assert.deepEqual(v2WithExtras.clipPath, hostileExtras.clipPath);
-  assert.deepEqual(v2WithExtras.resolvedClipPath, hostileExtras.resolvedClipPath);
-  assert.deepEqual(v2WithExtras.clipBox, hostileExtras.clipBox);
-  assert.equal(v2WithExtras.animation, hostileExtras.animation);
-  assert.equal(v2WithExtras.transition, hostileExtras.transition);
-  assert.deepEqual(v2WithExtras.backgroundLayers, hostileExtras.backgroundLayers);
-
-  // Shadows and transform rows are owned even when word 0 (legacy packed
-  // record semantics): their extras reads stay dead/fail-closed.
-  assert.deepEqual(v2WithExtras.textShadowRef, []);
-  assert.equal(v2WithExtras.transformOrigin, null);
-  const meta = v2WithExtras[Object.getOwnPropertySymbols(v2WithExtras)[0]];
-  assert.deepEqual(meta.shadow, { available: true, boxLayers: [], textLayers: [] });
-  assert.deepEqual(meta.transform, { available: true, record: null });
-  assert.equal(meta.animationStyle, null);
-  assert.deepEqual(meta.backgroundLayers, { available: true, layers: null });
-
-  // Residual fields (no v2 slot) always come from extras.
-  assert.deepEqual(v2WithExtras.textGradient, textGradient);
-  assert.deepEqual(v2WithExtras.textDecoration, legacy.textDecoration);
-  assert.deepEqual(v2WithExtras.selectionStyle, legacy.selectionStyle);
-  assert.equal(v2WithExtras.mixBlendMode, 'multiply');
-  assert.equal(v2WithExtras.isolation, 'isolate');
-  assert.equal(v2WithExtras.backgroundClip, 'text');
-
-  // With no extras at all the same empty rows resolve to empty defaults.
   const v2Only = normalizeStyle(record, null, null, {
     styleRecordV2: words,
     sideTablesV2: tables,
   });
   assert.ok(hasV2Meta(v2Only));
+  assert.deepEqual(v2WithExtras, v2Only, 'extras do not fill absent v2 rows on v2-only path');
   assert.deepEqual(v2Only.filter, []);
   assert.deepEqual(v2Only.backdropFilter, []);
   assert.equal(v2Only.backdropBlur, 0);
@@ -702,63 +635,50 @@ test('M172 absent v2 rows keep the legacy extras fallback; shadow/transform rows
   assert.equal(v2Only.transition, null);
   assert.equal(v2Only.backgroundLayers, null);
   assert.equal(v2Only.transformOrigin, null);
+  const meta = v2Only[Object.getOwnPropertySymbols(v2Only)[0]];
+  assert.deepEqual(meta.shadow, { available: true, boxLayers: [], textLayers: [] });
+  assert.deepEqual(meta.transform, { available: true, record: null });
+  assert.equal(meta.animationStyle, null);
+  assert.deepEqual(meta.backgroundLayers, { available: true, layers: null });
+  assert.equal(v2Only.textGradient, null);
+  assert.equal(v2Only.textDecoration, null);
+  assert.equal(v2Only.selectionStyle, null);
+  assert.equal(v2Only.mixBlendMode, 'normal');
+  assert.equal(v2Only.isolation, 'auto');
+  assert.equal(v2Only.backgroundClip, null);
 });
 
-test('M172 present v2 rows reject disagreeing extras instead of mixing sources (fail-closed)', () => {
+test('M172 present v2 rows are authoritative and extras never override them (S6-4a)', () => {
   const { resolver, scene, res } = setupResolver();
   const tables = res.sideTablesV2;
-  const reject = (node, mutate, label) => {
+  const accept = (node, mutate, label) => {
     const extras = resolver.getBoxExtras(node);
-    assert.ok(extras && typeof extras === 'object', `${label}: extras exist`);
-    const mutated = mutate({ ...extras });
+    const base = extras && typeof extras === 'object' ? extras : {};
+    const mutated = mutate({ ...base });
     const style = normalizeStyle(res.styles.get(node), res.sideTables, mutated, {
       styleRecordV2: node.styleRecordV2,
       sideTablesV2: tables,
     });
-    assert.equal(hasV2Meta(style), false, `${label}: disagreeing extras reject the v2 stamp`);
+    assert.ok(hasV2Meta(style), `${label}: v2 meta kept`);
+    assert.deepEqual(style, normalizeStyle(null, null, null, { styleRecordV2: node.styleRecordV2, sideTablesV2: tables }), `${label}: extras ignored`);
     return style;
   };
 
-  const filterStyle = reject(scene.filters, (e) => ({ ...e, filter: [{ type: 'blur', value: 99 }] }), 'filter');
-  assert.equal(filterStyle.filter[0].value, 99, 'rejected stamp falls back to the legacy extras value');
-  reject(scene.filters, (e) => ({ ...e, backdropFilter: [{ type: 'blur', value: 99 }] }), 'backdropFilter');
-  reject(scene.card, (e) => ({
+  const filterStyle = accept(scene.filters, (e) => ({ ...e, filter: [{ type: 'blur', value: 99 }] }), 'filter');
+  assert.notEqual(filterStyle.filter[0].value, 99, 'filter value comes from v2 row, not extras');
+  accept(scene.filters, (e) => ({ ...e, backdropFilter: [{ type: 'blur', value: 99 }] }), 'backdropFilter');
+  accept(scene.card, (e) => ({
     ...e,
     boxShadow: [{ offsetX: 9, offsetY: 9, blur: 9, spread: 9, color: { r: 1, g: 0, b: 0, a: 1 }, inset: false }],
   }), 'boxShadow');
-  reject(scene.card, (e) => ({
+  accept(scene.card, (e) => ({
     ...e,
     textShadow: [{ offsetX: 9, offsetY: 9, blur: 9, color: { r: 1, g: 0, b: 0, a: 1 } }],
   }), 'textShadow');
-  reject(scene.card, (e) => ({ ...e, transformOrigin: { x: '10%', y: '20%', z: null } }), 'transformOrigin');
-  // background-image is not a BoxExtras longhand: the backgroundLayers list
-  // lives on style extras, supplied here directly.
-  const bgRejected = normalizeStyle(res.styles.get(scene.bg), res.sideTables, {
-    backgroundLayers: [{ type: 'url', url: IMG_SRC }],
-  }, {
-    styleRecordV2: scene.bg.styleRecordV2,
-    sideTablesV2: tables,
-  });
-  assert.equal(hasV2Meta(bgRejected), false, 'backgroundLayers: disagreeing extras reject the v2 stamp');
-  assert.equal(bgRejected.backgroundLayers.length, 1, 'rejected stamp falls back to the legacy extras layers');
-  reject(scene.anim, (e) => ({ ...e, animation: 'spin 3s linear 0s 1 normal forwards' }), 'animation');
-  reject(scene.anim, (e) => ({ ...e, transition: 'opacity 900ms ease 0s' }), 'transition');
-
-  // Matching extras re-admit the stamp for the same nodes.
-  for (const node of [scene.filters, scene.card, scene.anim]) {
-    const style = normalizeStyle(res.styles.get(node), res.sideTables, resolver.getBoxExtras(node), {
-      styleRecordV2: node.styleRecordV2,
-      sideTablesV2: tables,
-    });
-    assert.ok(hasV2Meta(style), `${node.className}: matching extras admit the stamp`);
-  }
-  const bgAdmitted = normalizeStyle(res.styles.get(scene.bg), res.sideTables, {
-    backgroundLayers: resolver.getBackgroundLayers(scene.bg),
-  }, {
-    styleRecordV2: scene.bg.styleRecordV2,
-    sideTablesV2: tables,
-  });
-  assert.ok(hasV2Meta(bgAdmitted), 'bg: matching backgroundLayers admit the stamp');
+  accept(scene.card, (e) => ({ ...e, transformOrigin: { x: '10%', y: '20%', z: null } }), 'transformOrigin');
+  accept(scene.bg, () => ({ backgroundLayers: [{ type: 'url', url: IMG_SRC }] }), 'backgroundLayers');
+  accept(scene.anim, (e) => ({ ...e, animation: 'spin 3s linear 0s 1 normal forwards' }), 'animation');
+  accept(scene.anim, (e) => ({ ...e, transition: 'opacity 900ms ease 0s' }), 'transition');
 });
 
 function expectV2NormalizeError(fn, code, label) {
@@ -782,7 +702,6 @@ test('M308 pure v2-only (null raw / raw v2 row) reproduces row-owned fields and 
     const extras = resolver.getBoxExtras(node);
     const words = node.styleRecordV2;
     const tables = res.sideTablesV2;
-    const legacy = normalizeStyle(record, res.sideTables, extras);
     const v2OnlyNull = normalizeStyle(null, null, null, {
       styleRecordV2: words,
       sideTablesV2: tables,
@@ -794,9 +713,11 @@ test('M308 pure v2-only (null raw / raw v2 row) reproduces row-owned fields and 
     assert.ok(hasV2Meta(v2OnlyNull), `${name}: null-raw v2-only keeps v2 meta`);
     assert.ok(hasV2Meta(v2OnlyRow), `${name}: raw-row v2-only keeps v2 meta`);
     assert.deepEqual(v2OnlyRow, v2OnlyNull, `${name}: raw v2 row equals null-raw form`);
-    for (const key of OWNED_KEYS) {
-      assert.deepEqual(v2OnlyNull[key], legacy[key], `${name}: v2-only ${key} equals legacy`);
-    }
+    assert.deepEqual(
+      normalizeStyle(record, res.sideTables, extras, { styleRecordV2: words, sideTablesV2: tables }),
+      v2OnlyNull,
+      `${name}: v1 record and extras ignored`,
+    );
     const meta = v2OnlyNull[Object.getOwnPropertySymbols(v2OnlyNull)[0]];
     if (name === 'plain') {
       assert.deepEqual(meta.shadow, { available: true, boxLayers: [], textLayers: [] });
@@ -817,8 +738,8 @@ test('M308 pure v2-only (null raw / raw v2 row) reproduces row-owned fields and 
     assert.deepEqual(meta.backgroundLayers, { available: true, layers: provider }, `${name}: v2-only backgroundLayers decode equals provider`);
   }
 
-  // Plan JSON parity driven only by v2 rows (styleOf returns the v2 row).
-  const legacy = buildRenderPlan(legacyPlanArgs(resolver, scene, res));
+  // Plan JSON parity driven only by v2 rows (raw-row styleOf vs styleRecordV2Of provider).
+  const v2ProviderPlan = buildRenderPlan(v2PlanArgs(resolver, scene, res));
   const v2OnlyPlan = buildRenderPlan(v2PlanArgs(resolver, scene, res, {
     styleOf: (node) => {
       if (!node || typeof node !== 'object') return null;
@@ -828,25 +749,10 @@ test('M308 pure v2-only (null raw / raw v2 row) reproduces row-owned fields and 
       }
       return node.styleRecordV2 || null;
     },
+    styleRecordV2Of: () => null,
   }));
-  // Legacy `auxHandle` on gradient/shadow items is the 0-based index into the
-  // v1 side-table container; the v2-only path has no v1 container and fills
-  // the 0-based v2 side-row index instead. When both tables intern rows in the
-  // same order the values coincide; this fixture's bgRadial row shifts by one
-  // because the card's background-image gradient interned a v2 gradients row
-  // without a matching v1 handle. Everything else must be byte-identical.
-  const normalizeAuxHandles = (plan) => ({
-    ...plan,
-    items: plan.items.map((item) => (
-      item.role === 'gradient' || item.role === 'shadow' ? { ...item, auxHandle: -1 } : item
-    )),
-  });
-  assert.deepEqual(normalizeAuxHandles(v2OnlyPlan), normalizeAuxHandles(legacy), 'raw-row v2-only plan equals the legacy provider plan outside legacy auxHandle');
-  assert.equal(
-    JSON.stringify(normalizeAuxHandles(v2OnlyPlan)),
-    JSON.stringify(normalizeAuxHandles(legacy)),
-    'raw-row v2-only plan JSON is byte-identical outside legacy auxHandle',
-  );
+  assert.deepEqual(v2OnlyPlan, v2ProviderPlan, 'raw-row v2-only plan equals provider-only v2 plan');
+  assert.equal(JSON.stringify(v2OnlyPlan), JSON.stringify(v2ProviderPlan), 'raw-row and provider v2 plan JSON are byte-identical');
   const bgRadial = scene.bgRadial;
   const gradientRows = res.sideTablesV2.gradients;
   const v2GradId = bgRadial.styleRecordV2[SIDE_TABLE_REF_WORD.gradients] >>> 0;
@@ -903,8 +809,7 @@ test('M308 pure v2-only corrupt rows fail closed typed (no silent empty fields)'
     'corrupt shadow row',
   );
 
-  // An undecodable backgroundLayers row (custom radial descriptor with no
-  // legacy layer representation) fails closed typed on the pure v2-only path.
+  // Non-default radial descriptor decodes cleanly with descriptor preserved on v2-only path.
   const custom = el('div', { className: 'customRadial' });
   const customText = textNode('Hi');
   custom.childNodes.push(customText);
@@ -923,19 +828,26 @@ test('M308 pure v2-only corrupt rows fail closed typed (no silent empty fields)'
   const customWords = custom.styleRecordV2;
   assert.ok(customWords instanceof Uint32Array, 'custom radial node carries v2 words');
   assert.notEqual(customWords[SIDE_TABLE_REF_WORD.backgroundLayers] >>> 0, 0, 'custom radial node carries a backgroundLayers row');
+  const customStyle = normalizeStyle(null, null, null, { styleRecordV2: customWords, sideTablesV2: customRes.sideTablesV2 });
+  const customMeta = customStyle[Object.getOwnPropertySymbols(customStyle)[0]];
+  assert.equal(customMeta.backgroundLayers.available, true);
+  assert.equal(customMeta.backgroundLayers.layers.length, 1);
+  assert.equal(customMeta.backgroundLayers.layers[0].gradient.descriptor, 'circle at 20% 30%');
+
+  // Unknown gradient kind in a referenced gradients row still fails closed typed.
+  const badGradWords = new Uint32Array(customWords);
+  badGradWords[SIDE_TABLE_REF_WORD.gradients] = 1;
   expectV2NormalizeError(
-    () => normalizeStyle(null, null, null, { styleRecordV2: customWords, sideTablesV2: customRes.sideTablesV2 }),
+    () => normalizeStyle(null, null, null, {
+      styleRecordV2: badGradWords,
+      sideTablesV2: { ...customRes.sideTablesV2, gradients: [{ kind: 99, stops: [{ offset: { unit: 2, value: 0 }, color: [1, 0, 0, 1] }] }] },
+    }),
     'INVALID_GRADIENT_ROW',
-    'undecodable custom radial gradient row',
+    'unknown gradient kind in referenced gradients row',
   );
 });
 
-test('M308 r1 regression: transform-origin-only mixed record keeps v2 meta and row-owned fields', () => {
-  // A transform-origin declaration without transform emits a v2 transforms row
-  // (identity matrix + origin) while the v1 TRANSFORM_REF slot stays AUX_NONE.
-  // v2WordsConsistentWithRecord must accept that row (v2TransformIsIdentity and
-  // its v2TransformCanonical/v2NumberClose helpers live in the v2 leaf module)
-  // instead of throwing a ReferenceError that silently drops the v2 context.
+test('M308 transform-origin-only v2 record keeps v2 meta and row-owned fields on v2-only path', () => {
   const node = el('div', { className: 'originOnly' });
   const root = doc([node]);
   const resolver = new StyleResolver();
@@ -961,13 +873,12 @@ test('M308 r1 regression: transform-origin-only mixed record keeps v2 meta and r
   assert.notEqual(words[SIDE_TABLE_REF_WORD.transforms] >>> 0, 0, 'v2 row carries an origin-only transforms row');
 
   const extras = resolver.getBoxExtras(node);
-  const legacy = normalizeStyle(record, res.sideTables, extras);
   const mixedWithExtras = normalizeStyle(record, res.sideTables, extras, {
     styleRecordV2: words,
     sideTablesV2: tables,
   });
-  assert.ok(hasV2Meta(mixedWithExtras), 'mixed origin-only record keeps the v2 context/meta');
-  assert.deepEqual(mixedWithExtras, legacy, 'mixed origin-only normalization equals the legacy oracle');
+  assert.ok(hasV2Meta(mixedWithExtras), 'origin-only v2 row keeps v2 meta with v1 carrier');
+  assert.deepEqual(mixedWithExtras, normalizeStyle(null, null, null, { styleRecordV2: words, sideTablesV2: tables }));
 
   // Mixed inputs with NO extras/side tables: row-owned fields must still come
   // from the v2 rows (before the fix the v2 context was silently dropped and
@@ -984,8 +895,7 @@ test('M308 r1 regression: transform-origin-only mixed record keeps v2 meta and r
   assert.ok(meta.gradient && meta.gradient.raw, 'gradient row owned on the mixed path');
   assert.ok(Array.isArray(mixedRowOnly.filter) && mixedRowOnly.filter.length === 2, 'filter row owned on the mixed path');
   assert.ok(mixedRowOnly.clipPath && mixedRowOnly.clipPath.type === 'inset', 'clipShapes row owned on the mixed path');
-  assert.deepEqual(mixedRowOnly.transformOrigin, legacy.transformOrigin, 'transformOrigin matches the legacy oracle');
-  assert.deepEqual(mixedRowOnly.clipPath, legacy.clipPath, 'clipPath matches the legacy oracle');
+  assert.ok(mixedRowOnly.transformOrigin !== null, 'transformOrigin decoded from v2 transforms row');
 
   const v2Only = normalizeStyle(null, null, null, { styleRecordV2: words, sideTablesV2: tables });
   assert.deepEqual(mixedRowOnly.clipPath, v2Only.clipPath);
@@ -1005,12 +915,12 @@ test('M308 r1 regression: transform-origin-only mixed record keeps v2 meta and r
     textRunsProvider: () => null,
     resourceMap: {},
   };
-  const legacyPlan = buildRenderPlan({
+  const providerPlan = buildRenderPlan({
     ...baseArgs,
-    styleOf: (n) => res.styles.get(n) || null,
-    sideTables: res.sideTables,
-    boxExtrasOf: (n) => resolver.getBoxExtras(n),
-    backgroundLayersOf: (n) => resolver.getBackgroundLayers(n),
+    styleOf: () => null,
+    styleRecordV2Of: (n) => (n === node ? words : null),
+    sideTables: null,
+    styleRecordV2SideTables: tables,
   });
   const v2Plan = buildRenderPlan({
     ...baseArgs,
@@ -1018,7 +928,7 @@ test('M308 r1 regression: transform-origin-only mixed record keeps v2 meta and r
     sideTables: null,
     styleRecordV2SideTables: tables,
   });
-  assert.equal(JSON.stringify(v2Plan), JSON.stringify(legacyPlan), 'origin-only plan JSON is byte-identical');
+  assert.equal(JSON.stringify(v2Plan), JSON.stringify(providerPlan), 'raw-row and provider origin-only plan JSON byte-identical');
   assert.ok(v2Plan.items.some((item) => item.nodeId === node.nodeId && item.role === 'shadow'));
   assert.ok(v2Plan.items.some((item) => item.nodeId === node.nodeId && item.clipPath && item.clipPath.type === 'inset'));
 

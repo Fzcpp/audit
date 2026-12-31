@@ -458,6 +458,7 @@ import {
 } from './render-plan-view.mjs';
 import { normalizeRect } from './render-plan-base.mjs';
 import {
+  mergeV2HostExtrasFields,
   normalizeStyle,
   normalizeTextDecoration,
   normalizeTextRuns,
@@ -5596,7 +5597,8 @@ export function preparePlanInput(input, env = {}) {
   }
   function safeNormalize(rawStyle, extras, v2Ctx, nodeId = -1, pseudo = null) {
     try {
-      return normalizeStyle(rawStyle, legacySideTables, extras, v2Ctx);
+      const style = normalizeStyle(v2Ctx && v2Ctx.words ? null : rawStyle, legacySideTables, extras, v2Ctx);
+      return v2Ctx && v2Ctx.words ? mergeV2HostExtrasFields(style, extras, v2Ctx.words) : style;
     } catch (error) {
       if (usesV2OnlyNormalization(rawStyle) && v2Ctx && v2Ctx.words) {
         failStyle(nodeId, 'v2-normalize-failed', {

@@ -33,6 +33,7 @@ import {
 } from '../../src/air-runtime/render-plan-core.mjs';
 
 const V3_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url)));
+const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)));
 const VP = Object.freeze({ width: 400, height: 300, dpr: 1 });
 const F32 = Math.fround;
 
@@ -47,9 +48,14 @@ function instantiate(bytes) {
 }
 
 const V3_CORE = instantiate(V3_WASM);
+const V5_CORE = instantiate(V5_WASM);
 
 function makeAdapter() {
   return createRenderPlanCoreAdapter(V3_CORE);
+}
+
+function makeV5Adapter() {
+  return createRenderPlanCoreAdapter(V5_CORE);
 }
 
 function expectCoreError(fn, code, check) {
@@ -507,9 +513,13 @@ test('M399 AD-vis: clip-path-descendants gate ignores hidden descendants but kee
 // ---------------------------------------------------------------------------
 
 function gradientScene(visibility) {
+  const textClipDecl = {
+    'background-clip': 'text',
+    'text-gradient': 'linear-gradient(90deg, rgb(255, 0, 0) 0%, rgb(0, 0, 255) 100%)',
+  };
   const rules = visibility === null
-    ? [{ selector: '.root', declarations: { color: 'rgb(255, 255, 255)' } }]
-    : [{ selector: '.root', declarations: { color: 'rgb(255, 255, 255)', visibility } }];
+    ? [{ selector: '.root', declarations: { color: 'rgb(255, 255, 255)', ...textClipDecl } }]
+    : [{ selector: '.root', declarations: { color: 'rgb(255, 255, 255)', visibility, ...textClipDecl } }];
   return resolveScene(
     rules,
     (root) => {
@@ -523,15 +533,7 @@ function gradientScene(visibility) {
         [root, { x: 0, y: 0, width: 100, height: 100 }],
         [text, { x: 0, y: 0, width: 50, height: 20 }],
       ]),
-      extrasOf: (node) => (node === undefined ? null : (node.className === 'root'
-        ? {
-          backgroundClip: 'text',
-          textGradient: {
-            kind: 'linear',
-            stops: [{ offset: 0, color: [1, 0, 0, 1] }, { offset: 1, color: [0, 0, 1, 1] }],
-          },
-        }
-        : null)),
+      extrasOf: () => null,
       provider: SIMPLE_TEXT_PROVIDER,
     },
   );
@@ -603,7 +605,7 @@ test('M399 AD-vis: hidden element does not publish inheritedTextGradient to visi
 });
 
 test('M399 AD-vis: visible background-clip:text element still publishes its text gradient (positive control)', () => {
-  const adapter = makeAdapter();
+  const adapter = makeV5Adapter();
   try {
     const scene = gradientScene(null);
     const { out, jsPlan } = assertItemParity(adapter, scene.input, 'visible textGradient');
@@ -667,15 +669,11 @@ test('M399 AD-vis: visible negative controls keep paint-only pre-scan fail-close
       (err) => err.field === 'mix-blend-mode',
     );
 
-    const clipLayersScene = resolveScene(baseRules, buildCard, {
-      boxes,
-      extrasOf: (node) => (node.className === 'card'
-        ? {
-          backgroundClip: 'text',
-          backgroundLayers: [{ type: 'gradient', gradient: { kind: 'linear', stops: [{ offset: 0, color: [1, 0, 0, 1] }, { offset: 1, color: [0, 0, 1, 1] }] } }],
-        }
-        : null),
-    });
+    const clipLayersScene = resolveScene(
+      [{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)', 'background-image': 'linear-gradient(90deg, rgb(255, 0, 0), rgb(0, 0, 255)), linear-gradient(0deg, rgb(0, 255, 0), rgb(255, 255, 255))', 'background-clip': 'text' } }],
+      buildCard,
+      { boxes },
+    );
     expectCoreError(
       () => adapter.buildPlan(clipLayersScene.input),
       RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_TEXT,

@@ -214,19 +214,21 @@ test('m947 buildRenderPlan hostile/cyclic transform records never throw and neve
   }
 });
 
-test('m947 style records with TRANSFORM_REF side-table percent records resolve against rect width', () => {
-  const root = { nodeType: 1, nodeId: 7, tagName: 'DIV', childNodes: [] };
-  const rec = createStyleRecord();
-  writeStyleU32(rec, STYLE_U32.TRANSFORM_REF, 0);
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_R, 1);
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_A, 1);
-  const entry = { matrix: [2, 0, 0, 2, 0, 0], pctW: [-25, 0], pctH: [0, 0] };
-  near(resolveTransformPercentMatrix(entry, 200, 80)[4], -50);
+test('m947 v2 transform side rows with percent records resolve against rect width', () => {
+  const root = { nodeType: 1, nodeId: 7, tagName: 'DIV', className: 't', childNodes: [], parentNode: null };
+  const docNode = { nodeType: 9, nodeId: 0, tagName: '#DOCUMENT', childNodes: [root], textContent: '', className: '', attributes: {}, style: {}, flags: 0 };
+  root.parentNode = docNode;
+  const resolver = new StyleResolver();
+  resolver.setRules([{ selector: '.t', declarations: { transform: 'translateX(-25%) scale(2)', backgroundColor: '#ff0000' } }]);
+  const res = resolver.resolveTree(docNode, { viewport: VP });
+  near(resolveTransformPercentMatrix({ matrix: [2, 0, 0, 2, 0, 0], pctW: [-25, 0], pctH: [0, 0] }, 200, 80)[4], -50);
   const plan = buildRenderPlan({
     root,
-    styleOf: () => rec,
+    styleOf: () => res.styles.get(root) || null,
+    styleRecordV2Of: () => resolver.getStyleRecordV2(root),
+    styleRecordV2SideTables: res.sideTablesV2,
     layoutOf: () => ({ x: 10, y: 20, w: 200, h: 80 }),
-    sideTables: { transforms: [entry] },
+    sideTables: res.sideTables,
     viewport: VP,
   });
   assert.ok(plan.items.length >= 1, 'background item emitted from StyleRecord');

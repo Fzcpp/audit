@@ -171,6 +171,19 @@ function buildScene({ rules, build, extrasFor = null, pseudo = null }) {
   return { root, tree, resolver, res, boxes, input };
 }
 
+function withV2Blend(scene, node, mixCode, isoCode = 0) {
+  const baseOf = scene.input.styleRecordV2Of;
+  scene.input.styleRecordV2Of = (n, pseudo) => {
+    const row = baseOf(n, pseudo);
+    if (n !== node || !row) return row;
+    const copy = new Uint32Array(row);
+    if ((copy[0] >>> 0) < 2) copy[0] = 2;
+    copy[126] = (((copy[126] >>> 0) & ~(0x1f | (0x3 << 5))) | (mixCode & 0x1f) | ((isoCode & 0x3) << 5)) >>> 0;
+    return copy;
+  };
+  return scene;
+}
+
 // ---------------------------------------------------------------------------
 // Parity projections (mirror render-plan-core.test.mjs + group metadata)
 // ---------------------------------------------------------------------------
@@ -482,19 +495,11 @@ test('M377 S2e pre-scan: unsupported blend/isolation keywords fail closed with S
       build: (root, boxes) => ({ card: addEl(root, boxes, 'div', 'card', [10, 20, 100, 60]) }),
       extrasFor: (node) => (node.className === 'card' ? extras : null),
     });
-    for (const [extras, field] of [
-      [{ mixBlendMode: 'bogus-mode' }, 'mix-blend-mode'],
-      [{ mixBlendMode: 'initial' }, 'mix-blend-mode'],
-      [{ mixBlendMode: 42 }, 'mix-blend-mode'],
-      [{ isolation: 'bogus-iso' }, 'isolation'],
-      [{ isolation: 'initial' }, 'isolation'],
-    ]) {
+    for (const extras of [{ mixBlendMode: 'bogus-mode' }, { mixBlendMode: 'initial' }, { isolation: 'bogus-iso' }]) {
       const scene = makeScene(extras);
-      expectCoreError(
-        () => adapter.buildPlan(scene.input),
-        RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_BLEND,
-        (err) => err.field === field && err.nodeId === scene.tree.card.nodeId && err.stage === 'pre-scan',
-      );
+      const out = adapter.buildPlan(scene.input);
+      assert.equal(out.ok, true, 'S6-4a: legacy extras blend keywords are ignored on v2-only staging');
+      assert.equal(out.plan.groups.length, 0);
     }
     // display:none elements skip blend validation like the JS walker.
     const hidden = buildScene({
@@ -507,11 +512,11 @@ test('M377 S2e pre-scan: unsupported blend/isolation keywords fail closed with S
     assert.equal(hiddenOut.stats.blendNonDefaultRows, 0);
     // Supported keywords stage blend rows (mix-blend-mode: multiply=1,
     // isolation isolate=1, plus-lighter=16).
-    const supported = buildScene({
+    const supported = withV2Blend(buildScene({
       rules: [{ selector: '.card', declarations: { 'background-color': 'rgb(9, 9, 9)' } }],
       build: (root, boxes) => ({ card: addEl(root, boxes, 'div', 'card', [10, 20, 100, 60]) }),
-      extrasFor: (node) => (node.className === 'card' ? { mixBlendMode: 'plus-lighter', isolation: 'isolate' } : null),
-    });
+    }), null, 0);
+    withV2Blend(supported, supported.tree.card, 16, 1);
     const supportedOut = adapter.buildPlan(supported.input);
     assert.equal(supportedOut.stats.blendRows, supportedOut.stats.nodes);
     assert.equal(supportedOut.stats.blendNonDefaultRows, 1);
@@ -539,6 +544,8 @@ test('M377 S2e parity: mix-blend-mode / isolation / opacity groups + full filter
             'border-radius': '6px',
             'filter': 'drop-shadow(1px 2px 3px rgb(0, 0, 0)) brightness(0.5) url(#f)',
             'opacity': '0.5',
+            'mix-blend-mode': 'multiply',
+            isolation: 'isolate',
           },
         },
         { selector: '.kid', declarations: { 'background-color': 'rgb(0, 0, 255)' } },
@@ -548,7 +555,6 @@ test('M377 S2e parity: mix-blend-mode / isolation / opacity groups + full filter
         const kid = addEl(card, boxes, 'div', 'kid', [20, 30, 20, 20]);
         return { card, kid };
       },
-      extrasFor: (node) => (node.className === 'card' ? { mixBlendMode: 'multiply', isolation: 'isolate' } : null),
     });
     const { out, jsPlan } = assertS2eParity(adapter, scene.input, 'groups+filter', { checkInstances: true });
     // Group boundary markers straddle the own paint + filter item + kid paint.
@@ -609,12 +615,12 @@ test('M377 S2e parity: nested groups, plus-lighter, zero-rect fallback, descenda
   try {
     const scene = buildScene({
       rules: [
-        { selector: '.a', declarations: { 'background-color': 'rgb(255, 0, 0)' } },
-        { selector: '.b', declarations: { 'background-color': 'rgb(0, 0, 255)', opacity: '0.5' } },
+        { selector: '.a', declarations: { 'background-color': 'rgb(255, 0, 0)', 'mix-blend-mode': 'multiply' } },
+        { selector: '.b', declarations: { 'background-color': 'rgb(0, 0, 255)', opacity: '0.5', 'mix-blend-mode': 'screen' } },
         { selector: '.c', declarations: { 'background-color': 'rgb(255, 255, 255)' } },
-        { selector: '.d', declarations: { 'background-color': 'rgb(128, 0, 128)', opacity: '0.5' } },
+        { selector: '.d', declarations: { 'background-color': 'rgb(128, 0, 128)', opacity: '0.5', isolation: 'isolate' } },
         { selector: '.e', declarations: { 'background-color': 'rgb(255, 255, 0)', opacity: '0.5' } },
-        { selector: '.f', declarations: { 'background-color': 'rgb(255, 0, 0)' } },
+        { selector: '.f', declarations: { 'background-color': 'rgb(255, 0, 0)', 'mix-blend-mode': 'multiply' } },
         { selector: '.g', declarations: { 'background-color': 'rgb(0, 255, 255)', opacity: '0.5' } },
         { selector: '.h', declarations: { 'background-color': 'rgb(255, 0, 255)', filter: 'brightness(0.5)' } },
         { selector: '.i', declarations: { 'background-color': 'rgb(255, 128, 0)', opacity: '0.5' } },
@@ -633,15 +639,8 @@ test('M377 S2e parity: nested groups, plus-lighter, zero-rect fallback, descenda
         const j = addEl(i, boxes, 'div', 'j', [115, 65, 20, 20]);
         return { a, b, c, d, e, f, g, h, i, j };
       },
-      extrasFor: (node) => {
-        if (node.className === 'a') return { mixBlendMode: 'multiply' };
-        if (node.className === 'b') return { mixBlendMode: 'screen' };
-        if (node.className === 'c') return { mixBlendMode: 'plus-lighter' };
-        if (node.className === 'd') return { isolation: 'isolate' };
-        if (node.className === 'f') return { mixBlendMode: 'multiply' };
-        return null;
-      },
     });
+    withV2Blend(scene, scene.tree.c, 16);
     const { out, jsPlan } = assertS2eParity(adapter, scene.input, 'nested-groups');
     // Groups: a (outer), b (nested screen), c (plus-lighter), d (isolate),
     // g (opacity + descendant filter trigger). e/f/i form no group.
@@ -691,7 +690,7 @@ test('M377 S2e parity: pseudo groups (blend + opacity/filter) and clipped-away m
     const scene = buildScene({
       rules: [
         { selector: '.card', declarations: { 'background-color': 'rgb(51, 51, 51)' } },
-        { selector: '.card::before', declarations: { content: '"A"', 'background-color': 'rgb(26, 51, 77)' } },
+        { selector: '.card::before', declarations: { content: '"A"', 'background-color': 'rgb(26, 51, 77)', 'mix-blend-mode': 'difference' } },
         { selector: '.card2', declarations: { 'background-color': 'rgb(102, 102, 102)' } },
         { selector: '.card2::after', declarations: { content: '"B"', 'background-color': 'rgb(51, 128, 51)', opacity: '0.5', filter: 'blur(1px)' } },
       ],
@@ -706,7 +705,6 @@ test('M377 S2e parity: pseudo groups (blend + opacity/filter) and clipped-away m
           '3:::after': { x: 115, y: 5, width: 20, height: 10 },
         },
         contents: { '2:::before': '"A"', '3:::after': '"B"' },
-        extrasFor: (node, pseudoName) => (node.className === 'card' && pseudoName === '::before' ? { mixBlendMode: 'difference' } : null),
       },
     });
     const { out } = assertS2eParity(adapter, scene.input, 'pseudo-groups');
@@ -727,14 +725,13 @@ test('M377 S2e parity: pseudo groups (blend + opacity/filter) and clipped-away m
     const clipped = buildScene({
       rules: [
         { selector: '.clip', declarations: { 'background-color': 'rgb(51, 51, 51)', overflow: 'hidden' } },
-        { selector: '.out', declarations: { 'background-color': 'rgb(255, 0, 0)' } },
+        { selector: '.out', declarations: { 'background-color': 'rgb(255, 0, 0)', 'mix-blend-mode': 'multiply' } },
       ],
       build: (root, boxes) => {
         const clip = addEl(root, boxes, 'div', 'clip', [0, 0, 50, 50]);
         const outNode = addEl(clip, boxes, 'div', 'out', [80, 80, 40, 40]);
         return { clip, outNode };
       },
-      extrasFor: (node) => (node.className === 'out' ? { mixBlendMode: 'multiply' } : null),
     });
     const clippedOut = adapter.buildPlan(clipped.input);
     assert.equal(clippedOut.plan.groups.length, 1);
@@ -841,11 +838,11 @@ test('M377 S2e parity: group markers and filter items carry own / inherited clip
           declarations: {
             'background-color': 'rgb(51, 102, 153)',
             'clip-path': 'polygon(0px 0px, 100px 0px, 100px 40px, 0px 40px)',
+            'mix-blend-mode': 'multiply',
           },
         },
       ],
       build: (root, boxes) => ({ card: addEl(root, boxes, 'div', 'card', [0, 0, 100, 60]) }),
-      extrasFor: (node) => (node.className === 'card' ? { mixBlendMode: 'multiply' } : null),
     });
     const { out } = assertS2eParity(adapter, scene.input, 'clip-markers');
     // open(0), card bg(1), close(2): all three carry the clip slot; the

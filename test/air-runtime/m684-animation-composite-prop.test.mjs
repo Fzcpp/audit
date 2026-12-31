@@ -218,6 +218,7 @@ test('M684 visibility end-to-end: forwards-hidden culls the subtree; mid-segment
       : { bgColor: [1, 1, 1, 1] }),
     layoutOf: () => makeRect(0, 0, 50, 50),
     ...sampling,
+    styleRecordV2Of: (n, pseudo) => (n === grandchild ? null : resolver.getStyleRecordV2(n, pseudo)),
     animationTimeMs: t,
   });
   const midIds = build(750).items.map((i) => i.nodeId);

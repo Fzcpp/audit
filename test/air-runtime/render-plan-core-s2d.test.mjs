@@ -919,25 +919,22 @@ test('M368 S2d resource absence fail-closed: stale rows cleared across builds; w
     assert.equal(withoutResource.imageItems[0].resourceRow, 0);
     assert.equal(withoutResource.plan.images[0].src, 'a.png');
 
-    // A residual legacy record-slot background-image ref with no word-119
-    // images row fails closed (the kernel only consumes the v2 row; JS would
-    // still resolve the legacy side ref).
+    // S6-4a: a plain-style bgImageResId with no word-119 images row is ignored
+    // on v2-only staging (both JS and kernel consume the v2 row only).
     nextNodeId = 1;
     const legacyRoot = el('div', 'root');
     const legacyRow = new Uint32Array(128);
     legacyRow[1] = 2;
     legacyRow[92] = 0x3f800000;
-    expectCoreError(
-      () => adapter.buildPlan({
-        root: legacyRoot,
-        styleOf: () => ({ bgColor: [0, 0, 0, 1], bgImageResId: 7 }),
-        layoutOf: () => ({ x: 0, y: 0, width: 50, height: 50 }),
-        viewport: VP,
-        styleRecordV2Of: () => legacyRow,
-      }),
-      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
-      (err) => err.reason === 'background-image-not-in-row' && err.nodeId === legacyRoot.nodeId,
-    );
+    const legacyOnly = adapter.buildPlan({
+      root: legacyRoot,
+      styleOf: () => ({ bgColor: [0, 0, 0, 1], bgImageResId: 7 }),
+      layoutOf: () => ({ x: 0, y: 0, width: 50, height: 50 }),
+      viewport: VP,
+      styleRecordV2Of: () => legacyRow,
+    });
+    assert.equal(legacyOnly.ok, true);
+    assert.equal(legacyOnly.imageItems.length, 0, 'plain styleOf bgImageResId is not staged without word 119');
 
     // Word 119 with no staged UST1 side tables keeps kernel feature 12.
     nextNodeId = 1;

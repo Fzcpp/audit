@@ -532,33 +532,23 @@ function createSiblingShapedHarness() {
   hiddenText.parentNode = hiddenBox;
   hiddenBox.parentNode = root;
 
-  const rootRec = createStyleRecord();
-  writeStyleF32(rootRec, STYLE_U32.BG_COLOR_R, 0.1);
-  writeStyleF32(rootRec, STYLE_U32.BG_COLOR_G, 0.1);
-  writeStyleF32(rootRec, STYLE_U32.BG_COLOR_B, 0.2);
-  writeStyleF32(rootRec, STYLE_U32.BG_COLOR_A, 1);
-  writeStyleU32(rootRec, STYLE_U32.BORDER_STYLE, BORDER_STYLE.SOLID);
-  writeStyleF32(rootRec, STYLE_U32.BT, 1);
-  writeStyleF32(rootRec, STYLE_U32.BORDER_COLOR_A, 1);
-  writeStyleF32(rootRec, STYLE_U32.BORDER_COLOR_R, 1);
-  writeStyleF32(rootRec, STYLE_U32.BORDER_COLOR_G, 1);
-  writeStyleF32(rootRec, STYLE_U32.BORDER_COLOR_B, 1);
-  writeStyleU32(rootRec, STYLE_U32.GRAD_REF, 0);
+  const rootRec = {
+    bgColor: [0.1, 0.1, 0.2, 1],
+    borderStyle: BORDER_STYLE.SOLID,
+    borderWidths: [1, 0, 0, 0],
+    borderColor: [1, 1, 1, 1],
+    gradRef: 0,
+  };
 
-  const cardRec = createStyleRecord();
-  writeStyleF32(cardRec, STYLE_U32.BG_COLOR_R, 0.8);
-  writeStyleF32(cardRec, STYLE_U32.BG_COLOR_G, 0.2);
-  writeStyleF32(cardRec, STYLE_U32.BG_COLOR_B, 0.2);
-  writeStyleF32(cardRec, STYLE_U32.BG_COLOR_A, 1);
-  writeStyleU32(cardRec, STYLE_U32.BORDER_STYLE, BORDER_STYLE.SOLID);
-  writeStyleF32(cardRec, STYLE_U32.BT, 2);
-  writeStyleF32(cardRec, STYLE_U32.COLOR_R, 1);
-  writeStyleF32(cardRec, STYLE_U32.COLOR_G, 1);
-  writeStyleF32(cardRec, STYLE_U32.COLOR_B, 1);
-  writeStyleU32(cardRec, STYLE_U32.AUX_SHADOW_REF, 0);
+  const cardRec = {
+    bgColor: [0.8, 0.2, 0.2, 1],
+    borderStyle: BORDER_STYLE.SOLID,
+    borderWidths: [2, 0, 0, 0],
+    color: [1, 1, 1, 1],
+    shadowRef: 0,
+  };
 
-  const hiddenRec = createStyleRecord();
-  writeStyleU32(hiddenRec, STYLE_U32.VISIBILITY, VISIBILITY.HIDDEN);
+  const hiddenRec = { visibility: VISIBILITY.HIDDEN };
 
   const tables = {
     shadows: [{
@@ -715,7 +705,7 @@ test('runtime integrates with M513-shaped style resolver ({styles, sideTables}) 
     angle: 45,
     stops: [{ color: { r: 0, g: 1, b: 0, a: 1 }, position: null }, { color: { r: 0, g: 0, b: 0, a: 1 }, position: null }],
   });
-  writeStyleU32(s.cardRec, STYLE_U32.GRAD_REF, 1);
+  s.cardRec.gradRef = 1;
   runtime.handleDirty([{ node: s.card, mask: DIRTY.STYLE }]);
   const second = runtime.renderFrame(32);
   assert.equal(second.rendered, true, second.error || 'dirty frame failed');
@@ -1041,7 +1031,7 @@ test('runtime draw contract carries M516 shadow/gradient slots and a built gradT
       { color: { r: 0, g: 0, b: 1, a: 1 }, position: 1 },
     ],
   });
-  writeStyleU32(s.cardRec, STYLE_U32.GRAD_REF, 1);
+  s.cardRec.gradRef = 1;
   runtime.handleDirty([{ node: s.card, mask: DIRTY.STYLE }]);
   const second = runtime.renderFrame(32);
   assert.equal(second.rendered, true, second.error || 'dirty frame failed');
@@ -1073,17 +1063,14 @@ function createTextInheritanceHarness() {
   textNode.parentNode = card;
   card.parentNode = root;
 
-  const rootRec = createStyleRecord();
-  const cardRec = createStyleRecord();
-  writeStyleF32(cardRec, STYLE_U32.FONT_SIZE, 30);
-  writeStyleF32(cardRec, STYLE_U32.LINE_HEIGHT, 36);
-  writeStyleF32(cardRec, STYLE_U32.COLOR_R, 1);
-  writeStyleF32(cardRec, STYLE_U32.COLOR_G, 0);
-  writeStyleF32(cardRec, STYLE_U32.COLOR_B, 0);
-  writeStyleF32(cardRec, STYLE_U32.COLOR_A, 1);
-  writeStyleF32(cardRec, STYLE_U32.OPACITY, 0.5);
-  writeStyleF32(cardRec, STYLE_U32.BG_COLOR_B, 1);
-  writeStyleF32(cardRec, STYLE_U32.BG_COLOR_A, 1);
+  const rootRec = {};
+  const cardRec = {
+    fontSize: 30,
+    lineHeight: 36,
+    color: [1, 0, 0, 1],
+    opacity: 0.5,
+    bgColor: [0, 0, 1, 1],
+  };
   const styles = new Map([[root, rootRec], [card, cardRec]]);
   const sideTables = { shadows: [], transforms: [], gradients: [], images: [], fontFamilies: [] };
 
@@ -1120,8 +1107,8 @@ function createTextInheritanceHarness() {
       nodes.set(rootNode, { x: 0, y: 0, w: 200, h: 100 });
       nodes.set(card, { x: 10, y: 10, w: 180, h: 60 });
       const record = opts.getStyleRecord(textNode);
-      const fontSize = record ? readStyleF32(record, STYLE_U32.FONT_SIZE) : 16;
-      const lineHeight = record ? readStyleF32(record, STYLE_U32.LINE_HEIGHT) : fontSize * 1.2;
+      const fontSize = record && Number.isFinite(Number(record.fontSize)) && Number(record.fontSize) > 0 ? Number(record.fontSize) : 16;
+      const lineHeight = record && Number.isFinite(Number(record.lineHeight)) && Number(record.lineHeight) > 0 ? Number(record.lineHeight) : fontSize * 1.2;
       const measured = opts.measureTextRun({ text: textNode.textContent, style: { fontSize, lineHeight }, record });
       const textBox = { x: 14, y: 16, w: measured.width, h: measured.height };
       nodes.set(textNode, textBox);
@@ -1280,14 +1267,12 @@ test('runtime bridges M514 layoutText(options) + emitGlyphQuads quads with atlas
   const root = { nodeType: 1, nodeId: 1, tagName: 'DIV', childNodes: [card] };
   textNode.parentNode = card;
   card.parentNode = root;
-  const rootRec = createStyleRecord();
-  const cardRec = createStyleRecord();
-  writeStyleF32(cardRec, STYLE_U32.FONT_SIZE, 30);
-  writeStyleF32(cardRec, STYLE_U32.LINE_HEIGHT, 36);
-  writeStyleF32(cardRec, STYLE_U32.COLOR_R, 0.25);
-  writeStyleF32(cardRec, STYLE_U32.COLOR_G, 0.5);
-  writeStyleF32(cardRec, STYLE_U32.COLOR_B, 0.75);
-  writeStyleF32(cardRec, STYLE_U32.COLOR_A, 1);
+  const rootRec = {};
+  const cardRec = {
+    fontSize: 30,
+    lineHeight: 36,
+    color: [0.25, 0.5, 0.75, 1],
+  };
   const styles = new Map([[root, rootRec], [card, cardRec]]);
   const sideTables = { gradients: [], shadows: [], transforms: [], images: [] };
   const boxes = new Map([
@@ -1419,14 +1404,8 @@ test('runtime options-only M514 layoutText lines fail closed without atlas UVs a
     const root = { nodeType: 1, nodeId: 1, tagName: 'DIV', childNodes: [card] };
     textNode.parentNode = card;
     card.parentNode = root;
-    const rootRec = createStyleRecord();
-    const cardRec = createStyleRecord();
-    writeStyleF32(cardRec, STYLE_U32.FONT_SIZE, 20);
-    writeStyleF32(cardRec, STYLE_U32.LINE_HEIGHT, 24);
-    writeStyleF32(cardRec, STYLE_U32.COLOR_R, 1);
-    writeStyleF32(cardRec, STYLE_U32.COLOR_G, 1);
-    writeStyleF32(cardRec, STYLE_U32.COLOR_B, 1);
-    writeStyleF32(cardRec, STYLE_U32.COLOR_A, 1);
+    const rootRec = {};
+    const cardRec = { fontSize: 20, lineHeight: 24, color: [1, 1, 1, 1] };
     const styles = new Map([[root, rootRec], [card, cardRec]]);
     const sideTables = { gradients: [], shadows: [], transforms: [], images: [] };
     const boxes = new Map([
@@ -1555,7 +1534,7 @@ test('runtime reuses gradTable storage across frames, scales stop alpha by opaci
   const version1 = table1.version;
   assert.deepEqual(Array.from(data1.slice(0, 16)), [1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0]);
 
-  writeStyleF32(s.rootRec, STYLE_U32.OPACITY, 0.5);
+  s.rootRec.opacity = 0.5;
   runtime.handleDirty([{ node: s.root, mask: DIRTY.STYLE }]);
   const f2 = runtime.renderFrame(32);
   assert.equal(f2.rendered, true, f2.error || 'frame 2 failed');
@@ -1577,14 +1556,14 @@ test('runtime reuses gradTable storage across frames, scales stop alpha by opaci
   assert.equal(inputs[2].gradTable.version, version2, 'identical stops on a dirty frame keep version stable');
   assert.deepEqual(Array.from(inputs[2].gradTable.data.slice(0, 16)), [1, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 1, 0.5, 1, 0, 0, 0]);
 
-  writeStyleU32(s.rootRec, STYLE_U32.GRAD_REF, 1);
+  s.rootRec.gradRef = 1;
   runtime.handleDirty([{ node: s.root, mask: DIRTY.STYLE }]);
   const f4 = runtime.renderFrame(64);
   assert.equal(f4.rendered, true, f4.error || 'frame 4 failed');
   assert.equal(inputs[3].gradTable, null, 'non-gradient frame reports null gradTable instead of allocating a table');
   assert.equal(inputs[3].packed.gradTable, null);
 
-  writeStyleF32(s.rootRec, STYLE_U32.OPACITY, 1);
+  s.rootRec.opacity = 1;
   s.tables.gradients.push({
     type: 'linear',
     angle: 45,
@@ -1593,7 +1572,7 @@ test('runtime reuses gradTable storage across frames, scales stop alpha by opaci
       { color: { r: 0, g: 0, b: 1, a: 1 }, position: 1 },
     ],
   });
-  writeStyleU32(s.rootRec, STYLE_U32.GRAD_REF, 1);
+  s.rootRec.gradRef = 1;
   runtime.handleDirty([{ node: s.root, mask: DIRTY.STYLE }]);
   const f5 = runtime.renderFrame(80);
   assert.equal(f5.rendered, true, f5.error || 'frame 5 failed');
@@ -1841,16 +1820,14 @@ test('runtime resolves M513 StyleRecord font-family via sideTables.fontFamilies 
   const root = { nodeType: 1, nodeId: 69, tagName: 'DIV', childNodes: [label] };
   textNode.parentNode = label;
   label.parentNode = root;
-  const rootRec = createStyleRecord();
-  const labelRec = createStyleRecord();
-  writeStyleF32(labelRec, STYLE_U32.FONT_SIZE, 20);
-  writeStyleF32(labelRec, STYLE_U32.LINE_HEIGHT, 24);
-  writeStyleF32(labelRec, STYLE_U32.FONT_WEIGHT, 400);
-  writeStyleF32(labelRec, STYLE_U32.COLOR_R, 1);
-  writeStyleF32(labelRec, STYLE_U32.COLOR_G, 1);
-  writeStyleF32(labelRec, STYLE_U32.COLOR_B, 1);
-  writeStyleF32(labelRec, STYLE_U32.COLOR_A, 1);
-  writeStyleU32(labelRec, STYLE_U32.FONT_FAMILY_STR_ID, 0);
+  const rootRec = {};
+  const labelRec = {
+    fontSize: 20,
+    lineHeight: 24,
+    fontWeight: 400,
+    color: [1, 1, 1, 1],
+    fontFamily: 'Arial, sans-serif',
+  };
   const styles = new Map([[root, rootRec], [label, labelRec]]);
   const sideTables = { fontFamilies: ['"Arial", sans-serif'], gradients: [], shadows: [], transforms: [], images: [] };
   const boxes = new Map([
@@ -2138,19 +2115,15 @@ test('runtime takes layoutText maxWidth/width from the containing block content 
   assert.equal(new Set(glyphs.map((g) => Math.round(g.rect[1]))).size, 3, 'text wraps into 3 lines inside the 120px container');
 
   // Container without contentW: subtract parent padding + border from its border box via styleOf(parent) StyleRecord.
-  const paddedRec = createStyleRecord();
-  writeStyleF32(paddedRec, STYLE_U32.PL, 8);
-  writeStyleF32(paddedRec, STYLE_U32.PR, 8);
-  writeStyleF32(paddedRec, STYLE_U32.BL, 2);
-  writeStyleF32(paddedRec, STYLE_U32.BR, 2);
-  writeStyleF32(paddedRec, STYLE_U32.FONT_SIZE, 20);
-  writeStyleF32(paddedRec, STYLE_U32.LINE_HEIGHT, 24);
-  writeStyleF32(paddedRec, STYLE_U32.COLOR_R, 1);
-  writeStyleF32(paddedRec, STYLE_U32.COLOR_G, 1);
-  writeStyleF32(paddedRec, STYLE_U32.COLOR_B, 1);
-  writeStyleF32(paddedRec, STYLE_U32.COLOR_A, 1);
-  writeStyleU32(paddedRec, STYLE_U32.FONT_FAMILY_STR_ID, 0);
-  writeStyleU32(paddedRec, STYLE_U32.TEXT_ALIGN, 2);
+  const paddedRec = {
+    padding: [0, 8, 0, 8],
+    borderWidths: [0, 2, 0, 2],
+    fontSize: 20,
+    lineHeight: 24,
+    color: [1, 1, 1, 1],
+    fontFamily: 'Arial',
+    textAlign: 'right',
+  };
   const padded = makeScene({
     containerBox: { x: 0, y: 0, w: 140, h: 200 },
     containStyle: paddedRec,

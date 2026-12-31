@@ -124,10 +124,11 @@
  * Coordinates: `layoutOf(node)` and text providers report in layout logical pixels; every emitted rect is
  * converted to screen logical pixels with `viewport.scrollX/scrollY` subtracted. Rect arrays are [x, y, w, h].
  *
- * Style input: `styleOf(node)` may return either a frozen style contract record
- * (`{ f32, u32 }` shared view, an ArrayBuffer or a typed view of STYLE_STRIDE_U32 words) or a plain resolved
- * style object `{ bgColor, color, borderColor, borderWidth(s), radius, opacity, zIndex, display, visibility,
+ * Style input: `styleRecordV2Of(node, pseudo)` + `styleRecordV2SideTables` supply authoritative StyleRecord v2
+ * rows; `styleOf(node)` may return a raw StyleRecord v2 `Uint32Array(128)` (consumed via `planV2Tables`) or a plain
+ * resolved style object `{ bgColor, color, borderColor, borderWidth(s), radius, opacity, zIndex, display, visibility,
  * overflowX/overflowY, transform/transformRef, shadow/shadowRef, gradient/gradRef, bgImage/bgImageResId, ... }`.
+ * Legacy 80-word v1 records returned by `styleOf` are never read (treated as no style -> defaults when no v2 row).
  *
  * Font-family lists: `parseFontFamilyName` stays the single-name helper (first family). `parseFontFamilyList`
  * reuses the air-font-stack CSS parser (quoted names, CSS escapes) with a lenient fallback for malformed
@@ -296,40 +297,23 @@
  *     `clear()` lifecycle hooks. Absent registry or clock leaves plans byte-identical and the
  *     registry untouched (plans without a clock never start tracks).
  *
- * `normalizeStyle(raw, sideTables, extras, v2?)` accepts an optional pre-fetched extras record directly.
- * `v2` is a StyleRecord v2 `Uint32Array(128)` or `{ styleRecordV2, sideTablesV2 }`; schema rev 0,
- * rev 1, rev 2 and rev 3 records are accepted (rev > 3 rejects the stamp). Rev 1 words 120..125 and the
- * rev 2/rev 3 words 126/127 extras payload are validated fail-closed
- * (`displayOverride`/`textOverflow` enum ranges, `verticalAlign` unit/value consistency,
- * `transformPctFlags` mask and transforms-row agreement, rev1 reserved words 126..127 zero, rev2/rev3
- * extras flags/enums and the word 127 gradient registry bound) and must not
- * contradict the paired legacy display / extras `text-overflow`; any violation rejects the stamp and
- * takes the legacy path. A rev 2/rev 3 row also supplies the extras-only fields (mix-blend-mode, isolation,
- * text-decoration lines, selectionStyle, textGradient, percentage radius, outline) when the payload
- * carries a non-default value, and rev 3 word 126 bit 20 supplies `backgroundClip: 'text'` (M441/M447). For a legacy
- * StyleRecord whose v2 words/rows agree with it (colour/font/spacing/geometry/opacity/z-index
- * words, display/overflow/text-align/white-space enums, shadow presence, and side-row payloads
- * checked against paired legacy handles/extras — including structured animation/transition
- * entries decoded and compared against the extras `animation`/`transition` shorthand strings),
- * paint/font/layout words and typed side rows (textExtras, shadows, filters,
- * backdropFilters, images, transforms, backgroundLayers, gradients, animations, clipShapes) are
- * preferred once the record+tables are accepted (M172): a row that is present and decodes owns its
- * style field (symbolic clip-path shape, filter, backdrop-filter, box/text shadows,
- * animation/transition shorthand + structured records, transform/transform-origin, background
- * layers), and the BoxExtras/extras reads for it are skipped; an absent (word 0) or undecodable row
- * keeps the legacy record/extras/side-table/provider fallback, which assembly recovery and the
- * display-list providers rely on. M184 extends the same ownership to the `images` row (word 119:
- * `objectFit` / `objectPosition`) and the `textExtras` row (word 117: `textStroke`, `textFillColor`,
- * `fontVariantNumeric`, `fontStyle`, `whiteSpace` incl. `break-spaces`, `wordBreak`, `overflowWrap`):
- * a present+decoded row skips those BoxExtras fields, while an absent (word 0) or undecodable row
- * falls back to extras. Unrepresented fields stay on the legacy path (textOverflow/decoration/selection, mix-blend/isolation,
- * backgroundClip, textGradient, radial gradients with authored descriptor, conic gradients, and the
- * M240 explicit clip-geometry computed channel `resolvedClipPath`/`clipBox`). A v2-only input (no extras record at
- * all) trusts a present row as the sole source. `buildRenderPlan` also accepts optional
- * `styleRecordV2Of(node, pseudo)` and `styleRecordV2SideTables` (or `sideTablesV2`) inputs and reads
- * the resolver-stamped `node.styleRecordV2` when no provider is given; explicit `boxExtrasOf` /
- * `backgroundLayersOf` values supply the fallback for absent/undecodable rows and the residual
- * blend/isolation fields.
+ * `normalizeStyle(raw, sideTables, extras, v2?)` (S6-4a design A, v2-only):
+ * `v2` is a StyleRecord v2 `Uint32Array(128)` or `{ styleRecordV2, sideTablesV2 }` (or `{ words, tables }`);
+ * schema rev 0, rev 1, rev 2 and rev 3 rows are accepted and strict-validated by `decodeStyleRecordV2Strict`
+ * (schema rev > 3 or invalid payload/ref/side-table row fails closed with `StyleRecordV2NormalizeError`).
+ * When a valid v2 context is present, normalization ALWAYS uses `normalizeStyleRecordV2Only(v2ctx)` as the
+ * sole style source: the paired v1 80-word `raw` record slots and legacy `sideTables`/`extras` fields are
+ * ignored. The only extras merge on this path is M240 clip geometry (`resolvedClipPath`/`clipBox`) and only
+ * when the v2 row supplies a non-empty `clipPath`.
+ * A bare v1 80-word `raw` record with NO v2 context fails closed typed (`V1_RECORD_UNSUPPORTED`). Inside
+ * `buildRenderPlan`, `getStyleOptional` and `pseudoStyleFor` never feed v1 record slots into `normalizeStyle`:
+ * a node without a v2 row normalizes from `null` (default style, or plain `extras` on the null-raw path).
+ * `node.styleRecordV2` stamps are NOT consulted by `buildRenderPlan`: v2 rows come from `styleRecordV2Of(node, pseudo)`,
+ * `styleOf` returning raw v2 words, or pseudo descriptor `styleRecordV2`, paired with `styleRecordV2SideTables` / `sideTablesV2`.
+ * For fields a present v2 row owns (`words` ref != 0 or non-null value), `boxExtrasOf` is not a fallback. For row-absent
+ * host extras channels (`textDecoration`, `selectionStyle`, `filter`, `backdropFilter`+`backdropBlur`, `textStroke` on
+ * word 0, `clipPath` on word 111 == 0), `buildRenderPlan` and `render-plan-core` apply `mergeV2HostExtrasFields` after
+ * normalization so JS extras painting and kernel fail-closed pre-scan gates (filter/backdrop-filter/text-extras/25/26) keep base semantics.
  * Family-list fields win on pre-normalized input: a non-empty `fontFamilyList` (or `fontFamilyCss` when
  * the list field is absent/empty) supplies the chain, `fontFamily` only supplies the list when both are
  * absent and its parsed first name otherwise derives from the preserved list, so normalizing an
@@ -576,7 +560,6 @@ import {
   OVERFLOW,
   VISIBILITY,
 } from '../air-contracts/style-contract.mjs';
-import { STYLE_RECORD_V2_STRIDE_WORDS } from '../air-contracts/style-record-v2.mjs';
 import {
   decodeRowOverrides,
   encodeKey1Keyframes,
@@ -648,6 +631,7 @@ import {
   allowsSoftWrapKeyword,
   buildElementFilterState,
   cloneFilterState,
+  mergeV2HostExtrasFields,
   cloneSelectionStyle,
   cloneTextDecoration,
   decorationMetaOf,
@@ -2078,30 +2062,8 @@ export function buildRenderPlan(input = {}) {
       if (!isStyleRecordV2Words(words)) return null;
       return planV2Tables ? { words, tables: planV2Tables } : { words, tables: null };
     }
-    if (!isStyleRecordV2Words(words)) {
-      // M308: `node.styleRecordV2` is an untrusted stamp. It is only used on
-      // the mixed v1+v2 path, paired with a v1 80-word record (where
-      // v2WordsConsistentWithRecord rejects foreign stamps). The pure v2-only
-      // path trusts provider rows only.
-      if (pseudo) return null;
-      let raw = null;
-      try {
-        raw = getRawStyle(node);
-      } catch (_rawForV2Error) {
-        raw = null;
-      }
-      if (!isStyleRecord(raw)) return null;
-      // A 128-word v2 row returned by styleOf is a provider row, never a v1
-      // record paired with a stamp: ignore any node.styleRecordV2 stamp so an
-      // untrusted/differing stamp cannot abort plan construction with
-      // V2_ROW_CONFLICT. getStyleOptional wires the raw row + tables instead.
-      if (raw instanceof Uint32Array && raw.length >= STYLE_RECORD_V2_STRIDE_WORDS) return null;
-      try {
-        words = node.styleRecordV2;
-      } catch (_v2NodeError) {
-        words = null;
-      }
-    }
+    // S6-4a: the v2 row comes from the provider (or an explicit row) only;
+    // the legacy `node.styleRecordV2` stamp path (mixed v1+v2) is retired.
     if (!isStyleRecordV2Words(words)) return null;
     return planV2Tables ? { words, tables: planV2Tables } : { words, tables: null };
   }
@@ -2432,6 +2394,27 @@ export function buildRenderPlan(input = {}) {
     return raw === undefined ? null : raw;
   }
 
+  function isMalformedTypedStyleRow(value) {
+    if (!value || typeof value !== 'object') return false;
+    if (isStyleRecordV2Row(value)) return false;
+    if (ArrayBuffer.isView(value)) return typeof value.length === 'number' && value.length !== 80;
+    if (value instanceof ArrayBuffer) return value.byteLength !== 80 * 4;
+    if (value.u32 && typeof value.u32.length === 'number') return value.u32.length !== 80;
+    return false;
+  }
+
+  function normalizePlanStyle(raw, extras, v2) {
+    if (!((raw && typeof raw === 'object') || v2 !== null)) return null;
+    const rawArg = isStyleRecordV2Row(raw) || isMalformedTypedStyleRow(raw)
+      ? raw
+      : (v2 !== null || isStyleRecord(raw) ? null : raw);
+    const normalized = normalizeStyle(rawArg, sideTables, extras, v2);
+    if (v2 !== null || isStyleRecordV2Row(raw)) {
+      return mergeV2HostExtrasFields(normalized, extras, (v2 && v2.words) || (isStyleRecordV2Row(raw) ? raw : null));
+    }
+    return normalized;
+  }
+
   function getStyleOptional(node) {
     if (node && typeof node === 'object') {
       if (styleCache.has(node)) return styleCache.get(node);
@@ -2441,9 +2424,7 @@ export function buildRenderPlan(input = {}) {
       if (v2 === null && planV2Tables && isStyleRecordV2Row(raw)) {
         v2 = { words: raw, tables: planV2Tables };
       }
-      const normalized = (raw && typeof raw === 'object') || v2 !== null
-        ? normalizeStyle(raw, sideTables, extras, v2)
-        : null;
+      const normalized = normalizePlanStyle(raw, extras, v2);
       styleCache.set(node, normalized);
       return normalized;
     }
@@ -2453,9 +2434,7 @@ export function buildRenderPlan(input = {}) {
     if (v2 === null && planV2Tables && isStyleRecordV2Row(raw)) {
       v2 = { words: raw, tables: planV2Tables };
     }
-    return (raw && typeof raw === 'object') || v2 !== null
-      ? normalizeStyle(raw, sideTables, extras, v2)
-      : null;
+    return normalizePlanStyle(raw, extras, v2);
   }
 
   function getStyle(node) {
@@ -3515,7 +3494,7 @@ export function buildRenderPlan(input = {}) {
     if (v2Pseudo === null && planV2Tables && isStyleRecordV2Row(entry.rawStyle)) {
       v2Pseudo = { words: entry.rawStyle, tables: planV2Tables };
     }
-    entry.normalizedStyle = normalizeStyle(entry.rawStyle, sideTables, extras, v2Pseudo);
+    entry.normalizedStyle = normalizePlanStyle(entry.rawStyle, extras, v2Pseudo);
     if (Array.isArray(entry.backgroundLayers)) {
       const nextStyle = copyStyleV2Meta(entry.normalizedStyle, { ...entry.normalizedStyle, backgroundLayers: entry.backgroundLayers });
       const meta = styleV2MetaOf(nextStyle);

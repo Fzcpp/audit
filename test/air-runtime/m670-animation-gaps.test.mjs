@@ -189,6 +189,8 @@ test('M670 multi-animation: structured records carry keyword-colliding names (pa
     {
       selector: '.box',
       declarations: {
+        'background-color': 'rgb(255, 0, 0)',
+        opacity: '1',
         'animation-name': 'paused, linear',
         'animation-duration': '2s, 4s',
         'animation-timing-function': 'linear, linear',

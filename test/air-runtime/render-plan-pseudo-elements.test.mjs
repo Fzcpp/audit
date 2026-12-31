@@ -1026,6 +1026,8 @@ test('preparePseudoElements enumerates non-null before/after styles in pre-order
   const plan = buildRenderPlan({
     root,
     styleOf: (node) => res.styles.get(node) || null,
+    styleRecordV2Of: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+    styleRecordV2SideTables: res.sideTablesV2,
     layoutOf: (node) => layoutRects.get(node.nodeId) || null,
     sideTables: res.sideTables,
     viewport: vp,
@@ -1189,6 +1191,8 @@ test('real StyleResolver resolvePseudo descriptors paint card bars, bullets and 
   const plan = buildRenderPlan({
     root,
     styleOf: (node) => res.styles.get(node) || null,
+    styleRecordV2Of: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+    styleRecordV2SideTables: res.sideTablesV2,
     layoutOf: (node) => rects.get(node) || null,
     textRunsProvider,
     sideTables: res.sideTables,
@@ -1270,6 +1274,8 @@ test('real StyleResolver pseudo visibility inherits from hidden origins and nume
   const plan = buildRenderPlan({
     root,
     styleOf: (node) => res.styles.get(node) || null,
+    styleRecordV2Of: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+    styleRecordV2SideTables: res.sideTablesV2,
     layoutOf: () => ({ x: 0, y: 0, w: 50, h: 50 }),
     sideTables: res.sideTables,
     viewport: vp,

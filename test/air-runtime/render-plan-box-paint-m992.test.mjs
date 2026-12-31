@@ -209,12 +209,7 @@ test('M992 large px pill clamps to the half-size pill radius', () => {
 
 test('M992 StyleRecord viewport-resolved 500px radius clamps to the box; explicit numeric radii preserved', () => {
   const node = el(1);
-  const rec = createStyleRecord();
-  for (const slot of [STYLE_U32.RADIUS_TL, STYLE_U32.RADIUS_TR, STYLE_U32.RADIUS_BR, STYLE_U32.RADIUS_BL]) {
-    writeStyleF32(rec, slot, 500);
-  }
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_R, 1);
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_A, 1);
+  const rec = { radius: [500, 500, 500, 500], bgColor: [1, 0, 0, 1] };
   const plan = buildRenderPlan({
     root: node,
     styleOf: () => rec,
@@ -242,14 +237,9 @@ test('M992 StyleRecord viewport-resolved 500px radius clamps to the box; explici
   assert.deepEqual(small.items[0].radius, [8, 8, 8, 8], 'fitting numeric radii untouched');
 });
 
-test('M992 raw declaration on a StyleRecord (via extras) wins over the px slots', () => {
+test('M992 raw declaration on a style (via extras) wins over the numeric radii', () => {
   const node = el(1);
-  const rec = createStyleRecord();
-  for (const slot of [STYLE_U32.RADIUS_TL, STYLE_U32.RADIUS_TR, STYLE_U32.RADIUS_BR, STYLE_U32.RADIUS_BL]) {
-    writeStyleF32(rec, slot, 500);
-  }
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_R, 1);
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_A, 1);
+  const rec = { radius: [500, 500, 500, 500], bgColor: [1, 0, 0, 1] };
   const plan = buildRenderPlan({
     root: node,
     styleOf: () => rec,
@@ -326,6 +316,8 @@ test('M992 real resolver integration: 50% pill paints 21px on background/gradien
     const plan = buildRenderPlan({
       root: node,
       styleOf: (n) => resolved.styles.get(n) || null,
+      styleRecordV2Of: (n, pseudo) => resolver.getStyleRecordV2(n, pseudo),
+      styleRecordV2SideTables: resolved.sideTablesV2,
       layoutOf: () => ({ x: 0, y: 0, width: 42, height: 42 }),
       sideTables: resolved.sideTables,
       backgroundLayersOf: (n) => resolver.getBackgroundLayers(n),
@@ -402,14 +394,12 @@ test('M992 inset box-shadow keeps the ancestor clip (own overflow still does not
 });
 
 test('M992 StyleRecord shadow-free plan keeps legacy radius slots byte-identical shape', () => {
-  const rec = createStyleRecord();
-  writeStyleF32(rec, STYLE_U32.RADIUS_TL, 3);
-  writeStyleU32(rec, STYLE_U32.BORDER_STYLE, BORDER_STYLE.SOLID);
-  writeStyleF32(rec, STYLE_U32.BT, 1.5);
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_R, 0.25);
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_G, 0.5);
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_B, 0.75);
-  writeStyleF32(rec, STYLE_U32.BG_COLOR_A, 1);
+  const rec = {
+    radius: [3, 0, 0, 0],
+    borderStyle: BORDER_STYLE.SOLID,
+    borderWidths: [1.5, 0, 0, 0],
+    bgColor: [0.25, 0.5, 0.75, 1],
+  };
   const node = el(1);
   const plan = buildRenderPlan({
     root: node,

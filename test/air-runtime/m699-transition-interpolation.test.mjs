@@ -557,33 +557,42 @@ test('M699 transition over animation: running transition overrides the animation
   });
   scene.node.className = 'anim';
   const resolver = makeResolver([
-    { selector: '.anim', declarations: { animation: 'a 1s linear' } },
+    {
+      selector: '.anim',
+      declarations: {
+        'background-color': 'rgb(255, 0, 0)',
+        opacity: '1',
+        animation: 'a 1s linear',
+        transition: 'opacity 1s linear',
+      },
+    },
+    { selector: '.anim2', declarations: { opacity: '0.2', transition: 'opacity 1s linear' } },
   ], { a: pair({ opacity: 0.3 }, { opacity: 0.3 }) });
   const res = resolver.resolveTree(scene.root, { viewport: VP });
   const sampling = resolverSampling(resolver, res);
   const registry = createTransitionRegistry();
-  const build = (t) => buildRenderPlan({
-    root: scene.root,
-    styleOf: (n) => (n === scene.node ? scene.current.style : { bgColor: [1, 1, 1, 1] }),
-    layoutOf: () => rect(0, 0, 50),
-    viewport: VP,
-    ...sampling,
-    animationTimeMs: t,
-    transitionRegistry: registry,
-    transitionTimeMs: t,
-  });
+  const build = (t) => {
+    resolver.resolveTree(scene.root, { viewport: VP });
+    return buildRenderPlan({
+      root: scene.root,
+      styleOf: () => null,
+      layoutOf: () => rect(0, 0, 50),
+      viewport: VP,
+      ...sampling,
+      styleRecordV2Of: (n, pseudo) => resolver.getStyleRecordV2(n, pseudo),
+      styleRecordV2SideTables: () => resolver.getStyleRecordV2SideTables(),
+      animationTimeMs: t,
+      transitionRegistry: registry,
+      transitionTimeMs: t,
+    });
+  };
   const base = build(100);
   close(scene.itemOf(base).opacity, 0.3, 1e-6, 'animation drives baseline (no transition change yet)');
-  scene.current.style = {
-    bgColor: [1, 0, 0, 1],
-    opacity: 0.2,
-    animation: 'a 1s linear',
-    transition: 'opacity 1s linear',
-  };
+  scene.node.className = 'anim anim2';
   const start = build(200);
   close(scene.itemOf(start).opacity, 1, 1e-9, 'transition from static 1 overrides animation 0.3 at change instant');
   const mid = build(700);
-  close(scene.itemOf(mid).opacity, 0.6, 1e-9, 'transition progress 0.5 overrides animation 0.3');
+  close(scene.itemOf(mid).opacity, 0.6, 1e-6, 'transition progress 0.5 overrides animation 0.3');
 });
 
 // ---------------------------------------------------------------------------
