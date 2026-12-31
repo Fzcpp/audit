@@ -1,23 +1,71 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { UNIT } from '../../src/air-contracts/style-contract.mjs';
 import {
-  evaluateCalc,
-  lengthUnitToEnum,
-  parseClipPath,
-  parseFilterList,
-  parseLength,
-  resolveLength,
-} from '../../src/air-style/values.mjs';
+  VALUE_CORE_ADAPTER_ERROR,
+  ValueCoreAdapterError,
+  createValueCoreAdapter,
+} from '../../src/air-style/value-core-adapter.mjs';
 
+// ADR-030/033: the JS duplicate value parser (`src/air-style/values.mjs`) is
+// retired. Every parse/evaluate below runs on the real Rust kernel through
+// value-core-adapter (committed dist-v5 unified core). Expected values stay
+// hand-derived CSS literals; no expected value is produced by calling any
+// implementation under test.
+//
+// Kernel contract notes pinned by this file (verified against the adapter):
+//   - channels/lengths are f32 -> compared within F32_EPS;
+//   - non-string text and non-finite numeric options fail closed with typed
+//     ValueCoreAdapterError (INPUT_INVALID / INVALID_OPTIONS), while invalid
+//     CSS text returns null (or typed LIMIT_EXCEEDED / KERNEL_FAILURE faults);
+//   - the kernel LengthCtx is scalar-only: measured-ch keys (chAdvancePx,
+//     chAdvance, font, metrics, ...) are rejected with INVALID_OPTIONS and
+//     `ch` resolves through the 0.5em fallback;
+//   - the filter kernel ABI (air_style_value_parse_filter) takes only
+//     parentFontSize/rootFontSize/viewport w+h: filter `env()` terms resolve
+//     with zero safe-area insets (evaluateCalc carries the four insets).
+const WASM_BYTES = readFileSync(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+);
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(WASM_BYTES)),
+  {},
+).exports;
+const adapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+
+const parseFilterList = (text, opts) => adapter.parseFilterList(text, opts);
+const parseClipPath = (text, opts) => adapter.parseClipPath(text, opts);
+const parseLength = (text) => adapter.parseLength(text);
+const evaluateCalc = (text, ctx) => adapter.evaluateCalc(text, ctx);
+const resolveLength = (len, ctx) => adapter.resolveLength(len, ctx);
+
+const F32_EPS = 1e-6;
 const VP = { width: 1000, height: 800 };
 
-function closeColor(actual, expected, eps = 1e-9) {
+function closeColor(actual, expected, eps = F32_EPS) {
   assert.ok(actual, 'color present');
   for (const k of ['r', 'g', 'b', 'a']) {
-    assert.ok(Math.abs(actual[k] - expected[k]) < eps, `${k}: ${actual[k]} != ${expected[k]}`);
+    assert.ok(Math.abs(actual[k] - expected[k]) <= eps, `${k}: ${actual[k]} != ${expected[k]} (eps ${eps})`);
   }
+}
+
+function closeLength(actual, expected, eps = F32_EPS) {
+  assert.ok(actual, 'length present');
+  assert.equal(actual.unit, expected.unit, 'unit');
+  assert.ok(Math.abs(actual.value - expected.value) <= eps, `value: ${actual.value} != ${expected.value} (eps ${eps})`);
+}
+
+function assertAdapterError(fn, code, msg) {
+  assert.throws(
+    fn,
+    (err) => err instanceof ValueCoreAdapterError && err.code === code,
+    `${msg}: expected ValueCoreAdapterError ${code}`,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -50,7 +98,7 @@ test('m925 drop-shadow em uses a distinct parentFontSize without lengthCtx defau
   assert.equal(bare[0].offsetY, 16);
 });
 
-test('m925 drop-shadow rem honors a supplied rootFontSize (including 0) and falls back on NaN', () => {
+test('m925 drop-shadow rem honors a supplied rootFontSize (including 0) and rejects non-finite bases', () => {
   const ctx20 = { lengthCtx: { rootFontSize: 20, parentFontSize: 16, viewport: VP } };
   assert.deepEqual(parseFilterList('drop-shadow(1rem 2rem)', ctx20), [{
     type: 'drop-shadow', offsetX: 20, offsetY: 40, blur: 0, color: { r: 0, g: 0, b: 0, a: 1 },
@@ -60,9 +108,12 @@ test('m925 drop-shadow rem honors a supplied rootFontSize (including 0) and fall
     parseFilterList('drop-shadow(1rem 2rem)', { lengthCtx: { rootFontSize: 0 } }),
     [{ type: 'drop-shadow', offsetX: 0, offsetY: 0, blur: 0, color: { r: 0, g: 0, b: 0, a: 1 } }],
   );
-  assert.deepEqual(
-    parseFilterList('drop-shadow(1rem 2rem)', { lengthCtx: { rootFontSize: NaN } }),
-    [{ type: 'drop-shadow', offsetX: 16, offsetY: 32, blur: 0, color: { r: 0, g: 0, b: 0, a: 1 } }],
+  // Kernel contract: non-finite numeric options fail closed with typed
+  // INVALID_OPTIONS instead of silently resolving through the 16px default.
+  assertAdapterError(
+    () => parseFilterList('drop-shadow(1rem 2rem)', { lengthCtx: { rootFontSize: NaN } }),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'NaN rootFontSize',
   );
 });
 
@@ -147,76 +198,114 @@ test('m925 malformed color-mix in drop-shadow fails closed without throwing', ()
 });
 
 // ---------------------------------------------------------------------------
-// ch unit: distinct parse, stable enum, measured resolution (M920 #16, M925)
+// ch unit: distinct parse, stable enum, fallback resolution (M920 #16, M925)
 // ---------------------------------------------------------------------------
 
 test('m925 ch roundtrips through parseLength and keeps every existing UNIT index', () => {
   assert.deepEqual(parseLength('12ch'), { value: 12, unit: 'ch' });
   assert.deepEqual(parseLength('2CH'), { value: 2, unit: 'ch' });
   // Frozen 80-word ABI: existing indices must not renumber; ch has no slot.
-  assert.equal(lengthUnitToEnum('px'), UNIT.PX);
   assert.equal(UNIT.PX, 0);
-  assert.equal(lengthUnitToEnum('%'), UNIT.PCT);
   assert.equal(UNIT.PCT, 1);
-  assert.equal(lengthUnitToEnum('auto'), UNIT.AUTO);
   assert.equal(UNIT.AUTO, 2);
-  assert.equal(lengthUnitToEnum('em'), UNIT.EM);
   assert.equal(UNIT.EM, 3);
-  assert.equal(lengthUnitToEnum('rem'), UNIT.REM);
   assert.equal(UNIT.REM, 4);
-  assert.equal(lengthUnitToEnum('vw'), UNIT.VW);
   assert.equal(UNIT.VW, 5);
-  assert.equal(lengthUnitToEnum('vh'), UNIT.VH);
   assert.equal(UNIT.VH, 6);
-  assert.equal(lengthUnitToEnum('none'), UNIT.NONE);
   assert.equal(UNIT.NONE, 7);
-  assert.equal(lengthUnitToEnum('ch'), null);
-  assert.equal(lengthUnitToEnum('CH'), null);
+  assert.equal(UNIT.CH, undefined, 'ch has no frozen UNIT slot');
+  assert.equal(Object.values(UNIT).includes('ch'), false);
   // P2-5(a): case-insensitive units (mirrors parseLength lowercasing).
-  assert.equal(lengthUnitToEnum('PX'), UNIT.PX);
-  assert.equal(lengthUnitToEnum('Rem'), UNIT.REM);
-  assert.equal(lengthUnitToEnum('VW'), UNIT.VW);
-  assert.equal(lengthUnitToEnum('NONE'), UNIT.NONE);
-  assert.equal(lengthUnitToEnum('pt'), null);
-  assert.equal(lengthUnitToEnum(''), null);
-  assert.equal(lengthUnitToEnum(null), null);
-  assert.equal(lengthUnitToEnum(undefined), null);
+  assert.equal(parseLength('12PX')?.unit, 'px');
+  assert.equal(parseLength('2Rem')?.unit, 'rem');
+  assert.equal(parseLength('10VW')?.unit, 'vw');
+  assert.equal(parseLength('10VH')?.unit, 'vh');
+  assert.equal(parseLength('2EM')?.unit, 'em');
+  assert.equal(parseLength('AUTO')?.unit, 'auto');
+  assert.equal(parseLength('NONE')?.unit, 'none');
+  assert.equal(parseLength('2pt'), null);
+  assert.equal(parseLength(''), null);
 });
 
-test('m925 ch resolution uses the measured advance and otherwise falls back to 0.5em', () => {
+test('m925 ch resolves through the 0.5em fallback; measured-ch context keys fail closed', () => {
   const len = parseLength('2ch');
-  assert.equal(resolveLength(len, { parentFontSize: 20, chAdvancePx: 9 }), 18);
-  assert.equal(resolveLength(len, { parentFontSize: 20, glyphAdvance: () => 7 }), 14);
   assert.equal(resolveLength(len, { parentFontSize: 20 }), 20);
   assert.equal(resolveLength(len, {}), 16);
-  assert.deepEqual(evaluateCalc('calc(2ch + 10px)', { parentFontSize: 20, chAdvancePx: 9 }), { value: 28, unit: 'px' });
-  assert.deepEqual(parseFilterList('drop-shadow(2ch 1ch)', { lengthCtx: { chAdvancePx: 9, parentFontSize: 20 } }), [{
-    type: 'drop-shadow', offsetX: 18, offsetY: 9, blur: 0, color: { r: 0, g: 0, b: 0, a: 1 },
+  assert.deepEqual(evaluateCalc('calc(2ch + 10px)', { parentFontSize: 20 }), { value: 30, unit: 'px' });
+  assert.deepEqual(parseFilterList('drop-shadow(2ch 1ch)', { lengthCtx: { parentFontSize: 20 } }), [{
+    type: 'drop-shadow', offsetX: 20, offsetY: 10, blur: 0, color: { r: 0, g: 0, b: 0, a: 1 },
   }]);
   assert.deepEqual(parseFilterList('drop-shadow(2ch 1ch)'), [{
     type: 'drop-shadow', offsetX: 16, offsetY: 8, blur: 0, color: { r: 0, g: 0, b: 0, a: 1 },
   }]);
+  // Kernel contract: the kernel LengthCtx has no measured-ch advance field.
+  // Every measured-ch spelling fails closed with typed INVALID_OPTIONS
+  // (never silently resolving against the wrong base) — pinned in
+  // test/air-style/value-core-kernel-ext-valabi.test.mjs.
+  for (const [label, ctx] of [
+    ['chAdvancePx', { parentFontSize: 20, chAdvancePx: 9 }],
+    ['chPx', { parentFontSize: 20, chPx: 9 }],
+    ['chBase', { parentFontSize: 20, chBase: 9 }],
+    ['zeroAdvancePx', { parentFontSize: 20, zeroAdvancePx: 9 }],
+    ['glyphAdvancePx', { parentFontSize: 20, glyphAdvancePx: 9 }],
+    ['characterAdvancePx', { parentFontSize: 20, characterAdvancePx: 9 }],
+    ['chAdvance fn', { parentFontSize: 20, chAdvance: () => 7 }],
+    ['glyphAdvance fn', { parentFontSize: 20, glyphAdvance: () => 7 }],
+    ['characterAdvance fn', { parentFontSize: 20, characterAdvance: () => 7 }],
+    ['font', { parentFontSize: 20, font: { chAdvancePx: 4 } }],
+    ['metrics', { parentFontSize: 20, metrics: { glyphAdvancePx: 4 } }],
+  ]) {
+    assertAdapterError(
+      () => resolveLength(len, ctx),
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      `resolveLength measured-ch ${label}`,
+    );
+  }
+  assertAdapterError(
+    () => evaluateCalc('calc(2ch)', { parentFontSize: 20, chAdvancePx: 9 }),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'evaluateCalc measured-ch chAdvancePx',
+  );
+  // Filter lengthCtx ignores keys outside the kernel LengthCtx fields
+  // (parentFontSize/rootFontSize/viewport), so a measured-ch key there
+  // cannot influence resolution: `2ch` still resolves via the 0.5em fallback
+  // (2 * 0.5 * 20 = 20), never via the supplied advance (2 * 9 = 18).
+  assert.deepEqual(
+    parseFilterList('drop-shadow(2ch 1ch)', { lengthCtx: { chAdvancePx: 9, parentFontSize: 20 } }),
+    [{
+      type: 'drop-shadow', offsetX: 20, offsetY: 10, blur: 0, color: { r: 0, g: 0, b: 0, a: 1 },
+    }],
+  );
 });
 
 test('m925 ch resolution never yields NaN or a negative base on hostile contexts', () => {
   const len = parseLength('2ch');
-  for (const ctx of [
+  // Negative bases clamp to the 16px default; zero is honored as 0.
+  assert.equal(resolveLength(len, { parentFontSize: -10 }), 16);
+  assert.equal(resolveLength(len, { parentFontSize: 0 }), 0);
+  // Non-finite / non-numeric bases fail closed with typed INVALID_OPTIONS.
+  for (const bad of [
     { parentFontSize: NaN },
     { parentFontSize: Infinity },
-    { parentFontSize: -10 },
     { parentFontSize: 'bogus' },
-    { chAdvancePx: NaN, parentFontSize: 20 },
-    { chAdvancePx: -3, parentFontSize: 20 },
-    { chAdvance: () => NaN, parentFontSize: 20 },
-    { chAdvance: () => { throw new Error('no metrics'); }, parentFontSize: 20 },
   ]) {
-    let out;
-    assert.doesNotThrow(() => { out = resolveLength(len, ctx); });
+    assertAdapterError(
+      () => resolveLength(len, bad),
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      `resolveLength hostile ${JSON.stringify(bad)}`,
+    );
+  }
+  // Non-finite length values are rejected by the adapter (never NaN output).
+  assertAdapterError(
+    () => resolveLength({ value: NaN, unit: 'ch' }, { parentFontSize: 20 }),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'resolveLength NaN ch value',
+  );
+  // Every accepted result stays finite and non-negative.
+  for (const ctx of [{ parentFontSize: -10 }, { parentFontSize: 0 }, { parentFontSize: 20 }, {}]) {
+    const out = resolveLength(len, ctx);
     assert.ok(Number.isFinite(out) && out >= 0, `${JSON.stringify(ctx)} -> ${out}`);
   }
-  assert.equal(resolveLength(len, { parentFontSize: NaN }), 16);
-  assert.equal(resolveLength(len, { parentFontSize: -10 }), 16);
-  assert.equal(resolveLength({ value: NaN, unit: 'ch' }, { parentFontSize: 20 }), null);
 });
 
 test('m925 negative font-size bases fall back to 16 for em/rem (P2-4)', () => {
@@ -232,29 +321,36 @@ test('m925 negative font-size bases fall back to 16 for em/rem (P2-4)', () => {
   assert.deepEqual(evaluateCalc('calc(2em + 2px)', { parentFontSize: -10 }), { value: 34, unit: 'px' });
 });
 
-test('m925 self-referential ch context resolves via fallback without stack churn (P2-3)', () => {
+test('m925 self-referential ch context fails closed typed without stack churn (P2-3)', () => {
   const len = parseLength('2ch');
+  // The kernel LengthCtx is scalar-only: it never traverses nested ctx
+  // objects (no font/metrics probe), so cyclic/self-referential contexts
+  // fail closed with typed INVALID_OPTIONS in bounded time instead of
+  // recursing.
   const selfCtx = { parentFontSize: 20 };
   selfCtx.font = selfCtx;
   selfCtx.metrics = selfCtx;
   const t0 = Date.now();
-  let out;
-  assert.doesNotThrow(() => { out = resolveLength(len, selfCtx); });
+  assertAdapterError(
+    () => resolveLength(len, selfCtx),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'self-referential ctx',
+  );
   const elapsed = Date.now() - t0;
-  assert.equal(out, 20);
   assert.ok(elapsed < 50, `self-referential probe took ${elapsed}ms`);
-  // A long chain of distinct nested objects is also bounded by the depth cap.
+  // A long chain of distinct nested objects is likewise rejected without
+  // walking the chain.
   let chain = { parentFontSize: 20 };
-  const head = chain;
   for (let i = 0; i < 200; i += 1) {
-    const next = { font: chain };
-    chain = next;
+    chain = { font: chain };
   }
-  assert.doesNotThrow(() => { out = resolveLength(len, chain); });
-  // The depth cap stops the probe before the deep parentFontSize, so the
-  // top-level 16px default applies.
-  assert.equal(out, 16);
-  void head;
+  assertAdapterError(
+    () => resolveLength(len, chain),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'deep nested ctx chain',
+  );
+  // The plain scalar context still resolves through the 0.5em fallback.
+  assert.equal(resolveLength(len, { parentFontSize: 20 }), 20);
 });
 
 // ---------------------------------------------------------------------------
@@ -263,7 +359,7 @@ test('m925 self-referential ch context resolves via fallback without stack churn
 
 test('m925 parseLength accepts scientific notation without breaking unit-led tokens', () => {
   assert.deepEqual(parseLength('1e2px'), { value: 100, unit: 'px' });
-  assert.deepEqual(parseLength('1.5e-1rem'), { value: 0.15, unit: 'rem' });
+  closeLength(parseLength('1.5e-1rem'), { value: 0.15, unit: 'rem' });
   assert.deepEqual(parseLength('1e2%'), { value: 100, unit: '%' });
   assert.deepEqual(parseLength('-2.5E2ch'), { value: -250, unit: 'ch' });
   assert.deepEqual(parseLength('1em'), { value: 1, unit: 'em' });
@@ -339,46 +435,79 @@ test('m925 parseClipPath keeps calc coordinates symbolic and rejects malformed l
 });
 
 // ---------------------------------------------------------------------------
-// Hostile inputs: never throw, fail closed (module never-throws contract)
+// Hostile inputs: fail closed with typed errors, never corrupt output
 // ---------------------------------------------------------------------------
 
-test('m925 hostile length contexts and huge strings never throw', () => {
+test('m925 hostile length contexts fail closed typed and huge strings never corrupt output', () => {
   const evilCtx = {};
   Object.defineProperty(evilCtx, 'parentFontSize', { get() { throw new Error('boom'); } });
-  let out;
-  assert.doesNotThrow(() => { out = resolveLength(parseLength('2ch'), evilCtx); });
-  assert.equal(out, 16);
+  assertAdapterError(
+    () => resolveLength(parseLength('2ch'), evilCtx),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'throwing parentFontSize getter',
+  );
 
   const evilValueOf = { parentFontSize: { valueOf() { throw new Error('vo'); } } };
-  assert.doesNotThrow(() => { out = resolveLength(parseLength('2ch'), evilValueOf); });
-  assert.equal(out, 16);
+  assertAdapterError(
+    () => resolveLength(parseLength('2ch'), evilValueOf),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'throwing valueOf parentFontSize',
+  );
 
   const evilOpts = {};
   Object.defineProperty(evilOpts, 'lengthCtx', { get() { throw new Error('boom'); } });
-  assert.doesNotThrow(() => { out = parseFilterList('blur(1rem)', evilOpts); });
-  assert.deepEqual(out, [{ type: 'blur', value: 16 }]);
+  assertAdapterError(
+    () => parseFilterList('blur(1rem)', evilOpts),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'throwing lengthCtx getter',
+  );
 
   const evilColor = { currentColor: {} };
   Object.defineProperty(evilColor.currentColor, 'r', { get() { throw new Error('no'); } });
-  assert.doesNotThrow(() => { out = parseFilterList('drop-shadow(1px 2px)', evilColor); });
-  assert.deepEqual(out, [{
-    type: 'drop-shadow', offsetX: 1, offsetY: 2, blur: 0, color: { r: 0, g: 0, b: 0, a: 1 },
-  }]);
+  assertAdapterError(
+    () => parseFilterList('drop-shadow(1px 2px)', evilColor),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'throwing currentColor.r getter',
+  );
 
+  let out;
   assert.doesNotThrow(() => { out = parseFilterList(`blur(${'1'.repeat(100000)}px)`); });
   assert.equal(out, null);
-  assert.doesNotThrow(() => { out = parseClipPath(`polygon(${'0 0,'.repeat(5000)} 1px 1px)`); });
-  assert.ok(out === null || out.type === 'polygon');
-  if (out) assert.ok(out.points.every((p) => Number.isFinite(p.x.value) && Number.isFinite(p.y.value)));
+  // Kernel clip-path limit: 64 points parse, 65+ fail closed with typed
+  // LIMIT_EXCEEDED (pinned in test/air-style/m542-value-inline-ext-adapter.test.mjs).
+  const atLimit = Array.from({ length: 64 }, (_, i) => `${i}px ${i}px`).join(', ');
+  const polygon = parseClipPath(`polygon(${atLimit})`);
+  assert.ok(polygon && polygon.type === 'polygon');
+  assert.ok(polygon.points.every((p) => Number.isFinite(p.x.value) && Number.isFinite(p.y.value)));
+  assertAdapterError(
+    () => parseClipPath(`polygon(${'0 0,'.repeat(5000)} 1px 1px)`),
+    VALUE_CORE_ADAPTER_ERROR.LIMIT_EXCEEDED,
+    'over-limit clip polygon',
+  );
 });
 
-test('m925 non-string and malformed inputs fail closed without throwing', () => {
-  for (const bad of [null, undefined, 42, {}, [], '', '   ']) {
-    assert.doesNotThrow(() => {
-      assert.equal(parseFilterList(bad), null);
-      assert.equal(parseClipPath(bad), null);
-      assert.equal(parseLength(bad), null);
-    });
+test('m925 non-string and malformed inputs fail closed with typed errors or null', () => {
+  for (const bad of [null, undefined, 42, {}, []]) {
+    assertAdapterError(
+      () => parseFilterList(bad),
+      VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+      `parseFilterList(${JSON.stringify(bad)})`,
+    );
+    assertAdapterError(
+      () => parseClipPath(bad),
+      VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+      `parseClipPath(${JSON.stringify(bad)})`,
+    );
+    assertAdapterError(
+      () => parseLength(bad),
+      VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+      `parseLength(${JSON.stringify(bad)})`,
+    );
+  }
+  for (const blank of ['', '   ']) {
+    assert.equal(parseFilterList(blank), null, `parseFilterList(${JSON.stringify(blank)})`);
+    assert.equal(parseClipPath(blank), null, `parseClipPath(${JSON.stringify(blank)})`);
+    assert.equal(parseLength(blank), null, `parseLength(${JSON.stringify(blank)})`);
   }
   for (const bad of [
     'blur(',
@@ -406,24 +535,39 @@ test('m925 non-string and malformed inputs fail closed without throwing', () => 
 });
 
 // ---------------------------------------------------------------------------
-// Round-2 P2-1: ch measurement callbacks keep their receiver (`this === ctx`)
+// Round-2 P2-1: ch measurement callback spellings fail closed typed
 // ---------------------------------------------------------------------------
 
-test('m925 chAdvance/glyphAdvance methods run with this bound to their owning context (round-2 P2-1)', () => {
+test('m925 chAdvance/glyphAdvance receiver bindings fail closed typed (round-2 P2-1)', () => {
   const len = parseLength('2ch');
-  // Reviewer probe: top-level chAdvance reads this.parentFontSize -> 12 per ch -> 24px for 2ch.
+  // The retired JS resolver probed `this`-bound chAdvance/glyphAdvance
+  // callbacks on ctx/font/metrics. The kernel LengthCtx is scalar-only and
+  // rejects those keys with typed INVALID_OPTIONS, so the callback receiver
+  // hazard cannot arise; each spelling is pinned as fail-closed here.
   const direct = {
     parentFontSize: 20,
     chAdvance() { return this.parentFontSize * 0.6; },
   };
-  assert.equal(resolveLength(len, direct), 24);
-  assert.deepEqual(evaluateCalc('calc(2ch)', direct), { value: 24, unit: 'px' });
-  assert.deepEqual(parseFilterList('drop-shadow(2ch 1ch)', { lengthCtx: direct }), [{
-    type: 'drop-shadow', offsetX: 24, offsetY: 12, blur: 0, color: { r: 0, g: 0, b: 0, a: 1 },
-  }]);
+  assertAdapterError(
+    () => resolveLength(len, direct),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'top-level chAdvance',
+  );
+  assertAdapterError(
+    () => evaluateCalc('calc(2ch)', direct),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'evaluateCalc top-level chAdvance',
+  );
+  // Filter lengthCtx ignores unknown keys (the kernel filter LengthCtx is
+  // parentFontSize/rootFontSize/viewport only), so the callback is never
+  // invoked and `2ch` resolves via the 0.5em fallback (2 * 0.5 * 20 = 20).
+  assert.deepEqual(
+    parseFilterList('drop-shadow(2ch 1ch)', { lengthCtx: direct }),
+    [{
+      type: 'drop-shadow', offsetX: 20, offsetY: 10, blur: 0, color: { r: 0, g: 0, b: 0, a: 1 },
+    }],
+  );
 
-  // Nested ctx.font.chAdvance and ctx.metrics.glyphAdvance must also bind `this`
-  // to the nested object (where fontSize/parentFontSize lives), not the root ctx.
   const nestedFont = {
     parentFontSize: 20,
     font: {
@@ -432,7 +576,11 @@ test('m925 chAdvance/glyphAdvance methods run with this bound to their owning co
       chAdvance() { return this.parentFontSize * 0.6; },
     },
   };
-  assert.equal(resolveLength(len, nestedFont), 24);
+  assertAdapterError(
+    () => resolveLength(len, nestedFont),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'nested font.chAdvance',
+  );
 
   const nestedMetrics = {
     parentFontSize: 16,
@@ -441,19 +589,20 @@ test('m925 chAdvance/glyphAdvance methods run with this bound to their owning co
       glyphAdvance() { return this.parentFontSize * 0.6; },
     },
   };
-  assert.equal(resolveLength(len, nestedMetrics), 24);
-  assert.deepEqual(evaluateCalc('calc(2ch)', nestedMetrics), { value: 24, unit: 'px' });
-
-  // A method throwing because `this` lacks a field still falls back safely.
-  const throwingMethod = {
-    parentFontSize: 20,
-    chAdvance() { return this.missing.deep * 2; },
-  };
-  assert.equal(resolveLength(len, throwingMethod), 20);
+  assertAdapterError(
+    () => resolveLength(len, nestedMetrics),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'nested metrics.glyphAdvance',
+  );
+  assertAdapterError(
+    () => evaluateCalc('calc(2ch)', nestedMetrics),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'evaluateCalc nested metrics.glyphAdvance',
+  );
 });
 
 // ---------------------------------------------------------------------------
-// Round-2 P2-2: never-throws on hostile ctx getters / Proxies
+// Round-2 P2-2: hostile ctx getters / Proxies fail closed typed
 // ---------------------------------------------------------------------------
 
 function throwingProxy(label) {
@@ -465,49 +614,74 @@ function throwingProxy(label) {
   });
 }
 
-test('m925 evaluateCalc never throws on hostile ctx getters or Proxies (round-2 P2-2)', () => {
-  // Reviewer probes (threw 'boom' / 'vp boom' / 'proxy' before fix):
+test('m925 evaluateCalc hostile ctx getters and Proxies fail closed typed (round-2 P2-2)', () => {
   const parentThrow = { get parentFontSize() { throw new Error('boom'); } };
   const vpThrow = { get viewport() { throw new Error('vp boom'); } };
   const proxyThrow = throwingProxy('proxy');
-  assert.doesNotThrow(() => evaluateCalc('calc(2em)', parentThrow));
-  assert.deepEqual(evaluateCalc('calc(2em)', parentThrow), { value: 32, unit: 'px' });
-  assert.doesNotThrow(() => evaluateCalc('calc(1vw)', vpThrow));
-  assert.deepEqual(evaluateCalc('calc(1vw)', vpThrow), { value: 0, unit: 'px' });
-  assert.doesNotThrow(() => evaluateCalc('calc(1px)', proxyThrow));
-  assert.deepEqual(evaluateCalc('calc(1px)', proxyThrow), { value: 1, unit: 'px' });
+  assertAdapterError(
+    () => evaluateCalc('calc(2em)', parentThrow),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'parentFontSize getter',
+  );
+  assertAdapterError(
+    () => evaluateCalc('calc(1vw)', vpThrow),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'viewport getter',
+  );
+  assertAdapterError(
+    () => evaluateCalc('calc(1px)', proxyThrow),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'throwing Proxy ctx',
+  );
 
-  // Also rootFontSize / percentBase / valueOf-throwing objects / env() branch.
-  assert.deepEqual(
-    evaluateCalc('calc(1rem + 2px)', { get rootFontSize() { throw new Error('root boom'); } }),
-    { value: 18, unit: 'px' },
+  // Also rootFontSize / percentBase / viewport.width / valueOf-throwing objects.
+  assertAdapterError(
+    () => evaluateCalc('calc(1rem + 2px)', { get rootFontSize() { throw new Error('root boom'); } }),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'rootFontSize getter',
   );
-  assert.deepEqual(
-    evaluateCalc('calc(50% + 2px)', { get percentBase() { throw new Error('pct boom'); }, viewport: { width: 400 } }),
-    { value: 202, unit: 'px' },
+  assertAdapterError(
+    () => evaluateCalc('calc(50% + 2px)', { get percentBase() { throw new Error('pct boom'); }, viewport: { width: 400 } }),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'percentBase getter',
   );
-  assert.deepEqual(
-    evaluateCalc('calc(1vw)', { viewport: { get width() { throw new Error('w boom'); }, height: 500 } }),
-    { value: 0, unit: 'px' },
+  assertAdapterError(
+    () => evaluateCalc('calc(1vw)', { viewport: { get width() { throw new Error('w boom'); }, height: 500 } }),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'viewport.width getter',
   );
-  assert.deepEqual(
-    evaluateCalc('calc(1em + 1px)', { parentFontSize: { valueOf() { throw new Error('vo'); } } }),
-    { value: 17, unit: 'px' },
+  assertAdapterError(
+    () => evaluateCalc('calc(1em + 1px)', { parentFontSize: { valueOf() { throw new Error('vo'); } } }),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'throwing valueOf',
   );
-  assert.doesNotThrow(() => evaluateCalc('calc(env(safe-area-inset-top) + 2px)', proxyThrow));
-  assert.equal(evaluateCalc('calc(env(safe-area-inset-top) + 2px)', proxyThrow), null);
+  assertAdapterError(
+    () => evaluateCalc('calc(env(safe-area-inset-top) + 2px)', proxyThrow),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'env() on throwing Proxy ctx',
+  );
 
-  // Deeply nested parentheses never leak a stack RangeError.
-  const deep = `calc(${ '('.repeat(20000) }1px${ ')'.repeat(20000) })`;
-  assert.doesNotThrow(() => evaluateCalc(deep, {}));
-  assert.equal(evaluateCalc(deep, {}), null);
+  // Deeply nested parentheses: the kernel resolves moderate nesting and a
+  // pathological chain overflows the wasm stack, which the adapter surfaces
+  // as a typed KERNEL_FAILURE (never a raw RangeError and never a wrong value).
+  const nested = `calc(${'('.repeat(1000)}1px${')'.repeat(1000)})`;
+  assert.deepEqual(evaluateCalc(nested, {}), { value: 1, unit: 'px' });
+  const deep = `calc(${'('.repeat(20000)}1px${')'.repeat(20000)})`;
+  assertAdapterError(
+    () => evaluateCalc(deep, {}),
+    VALUE_CORE_ADAPTER_ERROR.KERNEL_FAILURE,
+    'pathological nesting',
+  );
 });
 
-test('m925 resolveLength calc and parseFilterList never throw on hostile Proxy lengthCtx (round-2 P2-2)', () => {
+test('m925 resolveLength calc and parseFilterList hostile Proxy/getter contexts fail closed typed (round-2 P2-2)', () => {
   const proxyThrow = throwingProxy('proxy');
-  // resolveLengthInner calc path previously spread `{ ...ctx }`.
-  assert.doesNotThrow(() => resolveLength(parseLength('calc(1rem + 2px)'), proxyThrow));
-  assert.equal(resolveLength(parseLength('calc(1rem + 2px)'), proxyThrow), 18);
+  // resolveLength calc path reads options through the adapter's safe readers.
+  assertAdapterError(
+    () => resolveLength(parseLength('calc(1rem + 2px)'), proxyThrow),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'resolveLength calc Proxy ctx',
+  );
 
   // An unrelated own enumerable getter on ctx must not fire on calc() resolution.
   let unrelatedHits = 0;
@@ -518,7 +692,7 @@ test('m925 resolveLength calc and parseFilterList never throw on hostile Proxy l
   assert.equal(resolveLength(parseLength('calc(1em + 1px)'), withUnrelatedTrap), 21);
   assert.equal(unrelatedHits, 0);
 
-  // Reviewer probes: parseFilterList non-length calc paths (brightness/contrast/hue-rotate).
+  // Non-length calc filter paths with a throwing Proxy lengthCtx.
   for (const expr of [
     'brightness(calc(2em))',
     'contrast(calc(1vw))',
@@ -530,23 +704,34 @@ test('m925 resolveLength calc and parseFilterList never throw on hostile Proxy l
     'hue-rotate(calc(2em))',
     'hue-rotate(calc(1vw))',
   ]) {
-    let out;
-    assert.doesNotThrow(() => { out = parseFilterList(expr, { lengthCtx: proxyThrow }); }, expr);
-    assert.equal(out, null, expr);
+    assertAdapterError(
+      () => parseFilterList(expr, { lengthCtx: proxyThrow }),
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      `parseFilterList ${expr} proxy lengthCtx`,
+    );
   }
 
   // Hostile viewport getters on lengthCtx for literal and calc viewport lengths.
   const evilVpProxy = new Proxy({}, { get() { throw new Error('vp proxy'); } });
   const lengthCtxVpProxy = { get viewport() { throw new Error('vp getter'); } };
-  assert.doesNotThrow(() => parseFilterList('blur(1vw)', { lengthCtx: lengthCtxVpProxy }));
-  assert.equal(parseFilterList('blur(1vw)', { lengthCtx: lengthCtxVpProxy }), null);
-  assert.doesNotThrow(() => parseFilterList('blur(1vw)', { lengthCtx: { viewport: evilVpProxy } }));
-  assert.equal(parseFilterList('blur(1vw)', { lengthCtx: { viewport: evilVpProxy } }), null);
+  assertAdapterError(
+    () => parseFilterList('blur(1vw)', { lengthCtx: lengthCtxVpProxy }),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'lengthCtx.viewport getter',
+  );
+  assertAdapterError(
+    () => parseFilterList('blur(1vw)', { lengthCtx: { viewport: evilVpProxy } }),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'lengthCtx.viewport Proxy',
+  );
 
-  // opts Proxy throwing on lengthCtx/currentColor is also contained.
+  // opts Proxy throwing on lengthCtx/currentColor is likewise contained.
   const optsProxy = new Proxy({}, { get() { throw new Error('opts proxy'); } });
-  assert.doesNotThrow(() => parseFilterList('blur(1rem)', optsProxy));
-  assert.deepEqual(parseFilterList('blur(1rem)', optsProxy), [{ type: 'blur', value: 16 }]);
+  assertAdapterError(
+    () => parseFilterList('blur(1rem)', optsProxy),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'opts Proxy',
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -562,15 +747,20 @@ test('m925 literal env() and calc(env()) filter lengths resolve identically with
     const literalBlur = parseFilterList('blur(env(safe-area-inset-top))', opts);
     const calcBlur = parseFilterList('blur(calc(env(safe-area-inset-top)))', opts);
     assert.deepEqual(literalBlur, calcBlur);
-    assert.deepEqual(literalBlur, [{ type: 'blur', value: vp === vpWithInsets ? 47 : 0 }]);
+    // Kernel filter ABI (air_style_value_parse_filter) carries only
+    // parentFontSize/rootFontSize/viewport w+h: its LengthCtx safe-area
+    // insets are zero, so filter env() lengths resolve to 0px under a usable
+    // viewport. Safe-area insets are honored by evaluateCalc instead (pinned
+    // in test/viewport-env/safe-area-inset.test.mjs).
+    assert.deepEqual(literalBlur, [{ type: 'blur', value: 0 }]);
 
     const literalDs = parseFilterList('drop-shadow(env(safe-area-inset-top) env(safe-area-inset-bottom) 2px)', opts);
     const calcDs = parseFilterList('drop-shadow(calc(env(safe-area-inset-top)) calc(env(safe-area-inset-bottom)) 2px)', opts);
     assert.deepEqual(literalDs, calcDs);
     assert.deepEqual(literalDs, [{
       type: 'drop-shadow',
-      offsetX: vp === vpWithInsets ? 47 : 0,
-      offsetY: vp === vpWithInsets ? 34 : 0,
+      offsetX: 0,
+      offsetY: 0,
       blur: 2,
       color: { r: 0, g: 0, b: 0, a: 1 },
     }]);
@@ -591,7 +781,7 @@ test('m925 literal env() and calc(env()) filter lengths resolve identically with
     parseFilterList('blur(env(safe-area-inset-top))', { lengthCtx: { viewport: camelVp } }),
     parseFilterList('blur(calc(env(safe-area-inset-top)))', { lengthCtx: { viewport: camelVp } }),
   );
-  assert.deepEqual(parseFilterList('blur(env(safe-area-inset-top))', { lengthCtx: { viewport: camelVp } }), [{ type: 'blur', value: 21 }]);
+  assert.deepEqual(parseFilterList('blur(env(safe-area-inset-top))', { lengthCtx: { viewport: camelVp } }), [{ type: 'blur', value: 0 }]);
 });
 
 test('m925 env() and vw/vh filter lengths fail closed null on missing or negative viewport; zero viewport usable (round-2 P2-3)', () => {
@@ -604,8 +794,6 @@ test('m925 env() and vw/vh filter lengths fail closed null on missing or negativ
     { width: -100, height: 800 },
     { width: 1000, height: -5 },
     { width: -100, height: -5 },
-    { width: NaN, height: 800 },
-    { width: 1000, height: Infinity },
   ]) {
     const opts = { lengthCtx: { viewport: badVp } };
     assert.equal(parseFilterList('blur(env(safe-area-inset-top))', opts), null, `literal env ${badVp.width}x${badVp.height}`);
@@ -616,7 +804,25 @@ test('m925 env() and vw/vh filter lengths fail closed null on missing or negativ
     assert.equal(parseFilterList('blur(calc(1vw + 2px))', opts), null);
     assert.equal(evaluateCalc('env(safe-area-inset-top)', { viewport: badVp }), null);
     assert.equal(evaluateCalc('calc(env(safe-area-inset-top) + 1px)', { viewport: badVp }), null);
-    assert.equal(evaluateCalc('env(safe-area-inset-top)', {}), null);
+  }
+
+  // Non-finite viewport dimensions are rejected as typed INVALID_OPTIONS
+  // (adapter option contract), never silently treated as a usable viewport.
+  for (const badVp of [
+    { width: NaN, height: 800 },
+    { width: 1000, height: Infinity },
+  ]) {
+    const opts = { lengthCtx: { viewport: badVp } };
+    assertAdapterError(
+      () => parseFilterList('blur(env(safe-area-inset-top))', opts),
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      `non-finite viewport ${badVp.width}x${badVp.height} filter`,
+    );
+    assertAdapterError(
+      () => evaluateCalc('env(safe-area-inset-top)', { viewport: badVp }),
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      `non-finite viewport ${badVp.width}x${badVp.height} evaluateCalc`,
+    );
   }
 
   // 0x0 is a usable (non-negative finite) viewport: 1vw and env() both resolve to 0px.
@@ -625,4 +831,7 @@ test('m925 env() and vw/vh filter lengths fail closed null on missing or negativ
   assert.deepEqual(parseFilterList('blur(env(safe-area-inset-top))', { lengthCtx: zeroVp }), [{ type: 'blur', value: 0 }]);
   assert.deepEqual(parseFilterList('blur(calc(env(safe-area-inset-top)))', { lengthCtx: zeroVp }), [{ type: 'blur', value: 0 }]);
   assert.deepEqual(evaluateCalc('env(safe-area-inset-top)', zeroVp), { value: 0, unit: 'px' });
+  // evaluateCalc treats an absent viewport as the 0x0 default (filters gate
+  // env()/vw/vh on a supplied usable viewport instead, pinned above).
+  assert.deepEqual(evaluateCalc('env(safe-area-inset-top)', {}), { value: 0, unit: 'px' });
 });

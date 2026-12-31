@@ -1,40 +1,100 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
-  VAR_MAX_DEPTH,
-  evaluateCalc,
-  expandShorthand,
-  isShorthand,
-  lengthUnitToEnum,
-  parseColor,
-  parseGradient,
-  parseLength,
-  parseShadowList,
-  resolveCalcLength,
-  resolveLength,
-  resolveVars,
-  shorthandLonghands,
-  splitValueTokens,
-} from '../../src/air-style/values.mjs';
+  createValueCoreAdapter,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { UNIT } from '../../src/air-contracts/style-contract.mjs';
+import { isShorthand, shorthandLonghands } from '../../src/air-contracts/side-records.mjs';
+import { splitValueTokens } from '../../src/air-style/value-tokenize.mjs';
 import { approx } from './helpers.mjs';
+
+// ADR-030/033: the JS duplicate value parser was retired; every value
+// evaluation below runs on the real Rust kernel through value-core-adapter.
+const WASM_BYTES = readFileSync(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+);
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(WASM_BYTES)),
+  {},
+).exports;
+const adapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+
+// Kernel channels are f32; expected values below stay the hand-derived CSS
+// literals and are compared within f32 rounding tolerance.
+const F32_EPS = 1e-6;
+function assertColorClose(actual, expected, msg = 'color') {
+  assert.ok(actual, `${msg}: expected a parsed color, got ${JSON.stringify(actual)}`);
+  for (const channel of ['r', 'g', 'b', 'a']) {
+    assert.ok(
+      Math.abs(actual[channel] - expected[channel]) <= F32_EPS,
+      `${msg}.${channel}: ${actual[channel]} != ${expected[channel]} (f32 tolerance ${F32_EPS})`,
+    );
+  }
+}
+
+const parseColor = (text, currentColor) => adapter.parseColor(
+  text,
+  currentColor === undefined || currentColor === null ? undefined : { currentColor },
+);
+const parseLength = (text) => adapter.parseLength(text);
+const evaluateCalc = (text, ctx) => adapter.evaluateCalc(text, ctx);
+const resolveLength = (len, ctx) => adapter.resolveLength(len, ctx);
+const expandShorthand = (prop, value) => adapter.expandShorthand(prop, value);
+const parseShadowList = (text, opts) => adapter.parseShadowList(text, opts);
+const parseGradient = (text, opts) => adapter.parseGradient(text, opts);
+
+// The kernel resolveVars takes a Map / plain object / [name, value] entries.
+// This test helper materializes a lookup function into a plain object by
+// collecting every custom property name referenced in the text and,
+// transitively, in the values the lookup returns (cycles cut by the seen set).
+function materializeVars(text, lookup) {
+  const vars = {};
+  const pending = [];
+  const seen = new Set();
+  const enqueue = (source) => {
+    for (const match of String(source).matchAll(/--[\w-]+/g)) {
+      if (!seen.has(match[0])) {
+        seen.add(match[0]);
+        pending.push(match[0]);
+      }
+    }
+  };
+  enqueue(text);
+  while (pending.length > 0) {
+    const name = pending.shift();
+    const value = lookup(name);
+    if (value === undefined || value === null) continue;
+    vars[name] = String(value);
+    enqueue(value);
+  }
+  return vars;
+}
+const resolveVars = (text, lookup, options) => adapter.resolveVars(
+  text,
+  materializeVars(text, lookup),
+  options,
+);
 
 test('parseColor parses hex forms #rgb #rgba #rrggbb #rrggbbaa', () => {
   assert.deepEqual(parseColor('#f00'), { r: 1, g: 0, b: 0, a: 1 });
-  assert.deepEqual(parseColor('#0F08'), { r: 0, g: 1, b: 0, a: 0x88 / 255 });
-  assert.deepEqual(parseColor('#112233'), { r: 0x11 / 255, g: 0x22 / 255, b: 0x33 / 255, a: 1 });
-  assert.deepEqual(parseColor('#11223380'), { r: 0x11 / 255, g: 0x22 / 255, b: 0x33 / 255, a: 0x80 / 255 });
+  assertColorClose(parseColor('#0F08'), { r: 0, g: 1, b: 0, a: 0x88 / 255 }, '#0F08');
+  assertColorClose(parseColor('#112233'), { r: 0x11 / 255, g: 0x22 / 255, b: 0x33 / 255, a: 1 }, '#112233');
+  assertColorClose(parseColor('#11223380'), { r: 0x11 / 255, g: 0x22 / 255, b: 0x33 / 255, a: 0x80 / 255 }, '#11223380');
   assert.equal(parseColor('#12'), null);
   assert.equal(parseColor('#ggg'), null);
 });
 
 test('parseColor parses rgb()/rgba() comma and space/slash syntax', () => {
-  assert.deepEqual(parseColor('rgb(255, 0, 128)'), { r: 1, g: 0, b: 128 / 255, a: 1 });
+  assertColorClose(parseColor('rgb(255, 0, 128)'), { r: 1, g: 0, b: 128 / 255, a: 1 }, 'rgb(255, 0, 128)');
   assert.deepEqual(parseColor('rgba(0, 0, 0, 0.5)'), { r: 0, g: 0, b: 0, a: 0.5 });
   assert.deepEqual(parseColor('rgb(100% 0% 50%)'), { r: 1, g: 0, b: 0.5, a: 1 });
   assert.deepEqual(parseColor('rgb(0 0 255 / 50%)'), { r: 0, g: 0, b: 1, a: 0.5 });
-  assert.deepEqual(parseColor('rgba(10 20 30 / 0.25)'), { r: 10 / 255, g: 20 / 255, b: 30 / 255, a: 0.25 });
+  assertColorClose(parseColor('rgba(10 20 30 / 0.25)'), { r: 10 / 255, g: 20 / 255, b: 30 / 255, a: 0.25 }, 'rgba(10 20 30 / 0.25)');
   assert.equal(parseColor('rgb(1, 2)'), null);
   assert.equal(parseColor('rgba(0, 0, 0, bad)'), null);
   assert.equal(parseColor('rgba(0, 0, 0, 2)').a, 1);
@@ -42,8 +102,8 @@ test('parseColor parses rgb()/rgba() comma and space/slash syntax', () => {
 
 test('parseColor handles named colors, transparent and currentColor', () => {
   assert.deepEqual(parseColor('transparent'), { r: 0, g: 0, b: 0, a: 0 });
-  assert.deepEqual(parseColor('RebeccaPurple'), { r: 102 / 255, g: 51 / 255, b: 153 / 255, a: 1 });
-  assert.deepEqual(parseColor('gold'), { r: 1, g: 215 / 255, b: 0, a: 1 });
+  assertColorClose(parseColor('RebeccaPurple'), { r: 102 / 255, g: 51 / 255, b: 153 / 255, a: 1 }, 'RebeccaPurple');
+  assertColorClose(parseColor('gold'), { r: 1, g: 215 / 255, b: 0, a: 1 }, 'gold');
   const cur = { r: 1, g: 0, b: 0, a: 1 };
   assert.deepEqual(parseColor('currentColor', cur), cur);
   assert.deepEqual(parseColor('currentColor', 'blue'), { r: 0, g: 0, b: 1, a: 1 });
@@ -122,15 +182,33 @@ test('evaluateCalc resolves var() values after resolveVars and fails safely on i
   ]) {
     assert.equal(evaluateCalc(bad, vp), null, `expected null for ${JSON.stringify(bad)}`);
   }
-  assert.equal(resolveCalcLength('calc(2px * 3)', vp), 6);
-  assert.equal(resolveCalcLength('calc(2 * 3)', vp), null);
+  // `resolveCalcLength` was a values.mjs-only projection of evaluateCalc that
+  // kept px results and dropped unitless numbers; the same contract is pinned
+  // directly on the kernel result here.
+  assert.deepEqual(evaluateCalc('calc(2px * 3)', vp), { value: 6, unit: 'px' });
+  assert.deepEqual(evaluateCalc('calc(2 * 3)', vp), { value: 6, unit: 'number' });
 });
 
-test('lengthUnitToEnum and resolveLength map em/rem/%/vw/vh', () => {
-  assert.equal(lengthUnitToEnum('px'), UNIT.PX);
-  assert.equal(lengthUnitToEnum('%'), UNIT.PCT);
-  assert.equal(lengthUnitToEnum('none'), UNIT.NONE);
-  assert.equal(lengthUnitToEnum('pt'), null);
+test('UNIT enum indices stay frozen and resolveLength maps em/rem/%/vw/vh', () => {
+  // `lengthUnitToEnum` was a values.mjs-only projection onto the frozen UNIT
+  // enum. With the JS parser retired, the contract is pinned on the enum's
+  // literal indices plus parseLength's case-insensitive unit classification.
+  assert.equal(UNIT.PX, 0);
+  assert.equal(UNIT.PCT, 1);
+  assert.equal(UNIT.AUTO, 2);
+  assert.equal(UNIT.EM, 3);
+  assert.equal(UNIT.REM, 4);
+  assert.equal(UNIT.VW, 5);
+  assert.equal(UNIT.VH, 6);
+  assert.equal(UNIT.NONE, 7);
+  assert.equal(UNIT.CH, undefined);
+  for (const [text, unit] of [
+    ['12px', 'px'], ['50%', '%'], ['auto', 'auto'], ['2em', 'em'],
+    ['2rem', 'rem'], ['10vw', 'vw'], ['-4vh', 'vh'], ['none', 'none'],
+  ]) {
+    assert.equal(parseLength(text)?.unit, unit, `parseLength(${JSON.stringify(text)})`);
+  }
+  assert.equal(parseLength('2pt'), null);
   const ctx = { parentFontSize: 20, rootFontSize: 10, viewport: { width: 800, height: 600 } };
   assert.equal(resolveLength({ value: 2, unit: 'em' }, ctx), 40);
   assert.equal(resolveLength({ value: 2, unit: 'rem' }, ctx), 20);
@@ -267,7 +345,18 @@ test('resolveVars substitutes values, nested props and fallbacks', () => {
   assert.equal(resolveVars('var(--missing)', lookup), null);
   assert.equal(resolveVars('var(--missing,)', lookup), '');
   assert.equal(resolveVars('calc(var(--a) * 2)', lookup), 'calc(red * 2)');
-  assert.equal(VAR_MAX_DEPTH, 10);
+  // VAR_MAX_DEPTH (10) was a values.mjs constant; the kernel's depth cap is
+  // pinned directly at the boundary: 9 nested hops resolve, 10 fail closed.
+  const chain = (depth) => {
+    const vars = {};
+    for (let i = 0; i < depth; i += 1) vars[`--c${i}`] = `var(--c${i + 1})`;
+    vars[`--c${depth}`] = '1px';
+    return vars;
+  };
+  const atCap = chain(9);
+  assert.equal(resolveVars('var(--c0)', (n) => atCap[n]), '1px');
+  const overCap = chain(10);
+  assert.equal(resolveVars('var(--c0)', (n) => overCap[n]), null);
 });
 
 test('resolveVars protects against cycles and over-deep chains', () => {
