@@ -79,7 +79,7 @@ function passingWasm(overrides = {}) {
   const funcs = passingExports().filter((e) => e.kind === 'function');
   return buildWasm({
     exports: passingExports(),
-    globals: 2,
+    globals: 0,
     valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
     functionBodies: funcs.map((e) => {
       if (e.name === 'air_core_abi_version') return constReturnBody(3);

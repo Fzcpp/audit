@@ -1,8 +1,8 @@
 /**
  * KT13 cutover-final kernel-only verification for capability-router.mjs ABI 5.
  *
- * Exercises the committed `crates/audit-core/dist-v5/audit_core.wasm` (291
- * exports = 288 functions + memory + __data_end + __heap_base, air_core ABI 5,
+ * Exercises the committed `crates/audit-core/dist-v5/audit_core.wasm` (298
+ * exports = 297 functions + memory, air_core ABI 5,
  * capabilities 0x7ffffffe) directly through:
  *   - the ABI 5 namespace router (`capability-router.mjs`) with the live
  *     wasm `air_core_capabilities()` export and wrong-capability masks;
@@ -21,11 +21,7 @@
  *
  * The kernel returns f32 records, so numeric assertions use a tight absolute
  * tolerance (1e-4) against literal spec values computed independently (never
- * comparing a function to itself). A real kernel defect found during this
- * cutover (dist-v5 `skewY()` returns the identity matrix instead of
- * `matrix(1, tan(angle), 0, 1, 0, 0)`) is recorded as a `todo` test so the
- * suite stays green while the bug stays visible; see the tower finding filed
- * with this mission.
+ * comparing a function to itself).
  *
  * Pure Node + WebAssembly, LF only. No values.mjs / resolver.mjs /
  * StyleResolver imports: every assertion goes through the Rust kernel, the
@@ -330,7 +326,7 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 test('KT13 ABI5: dist-v5 probe exports abi 5 + capabilities 0x7ffffffe and routes all 8 namespaces', () => {
-  assert.equal(Object.keys(REAL_EXPORTS).length, 300);
+  assert.equal(Object.keys(REAL_EXPORTS).length, 298);
   const functions = Object.keys(REAL_EXPORTS).filter((key) => typeof REAL_EXPORTS[key] === 'function');
   assert.equal(functions.length, CORE_FUNCTION_EXPORT_COUNT_V5);
   assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 297);
@@ -653,12 +649,7 @@ test('KT13 value kernel: spec-derived transform matrices (translate/rotate/scale
   assert.equal(value.parseTransform('perspective(100px)', ctx), null, 'unsupported 3D transform is null');
 });
 
-// Real kernel defect recorded by this mission (tower finding filed):
-// dist-v5 parse_transform `skewY` arm forces ax = 0 and then parses the
-// missing second arg as "0deg", so skewY(angle) yields the identity matrix.
-test('KT13 value kernel: skewY(theta) yields matrix(1, tan(theta), 0, 1, 0, 0) [known dist-v5 defect]', {
-  todo: 'dist-v5 values.rs skewY arm returns identity; tracked for unified core rebuild wave',
-}, () => {
+test('KT13 value kernel: skewY(theta) yields matrix(1, tan(theta), 0, 1, 0, 0)', () => {
   const value = createValueCoreAdapter({ exports: REAL_EXPORTS, memory: REAL_MEMORY });
   const ctx = { parentFontSize: 16, rootFontSize: 16, viewport: { width: 800, height: 600 } };
   assertCloseArray(

@@ -4415,10 +4415,15 @@ pub fn parse_transform(text: &str, ctx: &LengthCtx) -> TransformOutcome {
                 } else {
                     parse_transform_angle(&args[0], &math_ctx)
                 };
+                let ay_arg = if fn_name == "skew" {
+                    if args.len() > 1 { args[1].as_str() } else { "0deg" }
+                } else {
+                    args[0].as_str()
+                };
                 let ay = if fn_name == "skewx" {
                     Some(0.0)
                 } else {
-                    parse_transform_angle(if args.len() > 1 { &args[1] } else { "0deg" }, &math_ctx)
+                    parse_transform_angle(ay_arg, &math_ctx)
                 };
                 let (ax, ay) = match (ax, ay) {
                     (Some(a), Some(b)) => (a, b),
@@ -7498,6 +7503,20 @@ mod tests {
             TransformOutcome::Ok(t) => {
                 assert!((t.matrix[1] - 0.36397023426620234).abs() < 1e-12);
                 assert!((t.matrix[2] - 0.17632698070846498).abs() < 1e-12);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_transform("skewY(30deg)", &c) {
+            TransformOutcome::Ok(t) => {
+                assert_eq!(t.matrix[2], 0.0);
+                assert!((t.matrix[1] - 0.5773502691896257).abs() < 1e-12);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_transform("skewX(30deg)", &c) {
+            TransformOutcome::Ok(t) => {
+                assert_eq!(t.matrix[1], 0.0);
+                assert!((t.matrix[2] - 0.5773502691896257).abs() < 1e-12);
             }
             other => panic!("unexpected {other:?}"),
         }
