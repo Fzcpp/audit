@@ -13,11 +13,32 @@
 // over a 3D backdrop) is modeled below; the GL audit asserts the whole
 // snapshot+present chain clears only to transparent black, never to a
 // debug/lime color, and issues zero GL errors.
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createMockGL, srcModuleUrl } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+
+const valueCoreExports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+).exports;
+const valueCoreAdapter = createValueCoreAdapter({ exports: valueCoreExports, memory: valueCoreExports.memory });
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+
+before(() => {
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
+
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 const {
   createBackdropBlurPass,
