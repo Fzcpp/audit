@@ -26,6 +26,11 @@ import {
   configureClipPathKernel,
   parseBasicClipPath,
 } from '../../src/air-assembly/clip-path.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 
 const V5_WASM = new Uint8Array(
@@ -35,6 +40,19 @@ const V5_CORE = (() => {
   const instance = new WebAssembly.Instance(new WebAssembly.Module(V5_WASM), {});
   return { exports: instance.exports, memory: instance.exports.memory };
 })();
+
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: V5_CORE.exports,
+  memory: V5_CORE.memory,
+});
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
+});
 
 const VP = Object.freeze({ width: 400, height: 300, dpr: 1 });
 const CLIP_PATH_FLAG = 128;
