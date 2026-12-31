@@ -146,6 +146,66 @@ test('M184 pure-unit clamp()/min() resolve to plain lengths and strict-validate'
   assert.deepEqual(minPct.box.transformOrigin, { x: '50%', y: '50%', z: null });
 });
 
+test('M184 non-polygon clip shapes omit fillRule (producer shape) and strict-validate', () => {
+  const circle = resolveOne({ 'clip-path': 'circle(calc(50% - 10px))' });
+  assert.equal('fillRule' in circle.box.clipPath, false, 'circle carries no fillRule field');
+  assert.deepEqual(
+    validateBoxExtrasRecord({ clipPath: circle.box.clipPath }, { strict: true }),
+    { ok: true, errors: [] },
+  );
+
+  const inset = resolveOne({ 'clip-path': 'inset(1px 2px 3px 4px)' });
+  assert.equal('fillRule' in inset.box.clipPath, false, 'inset carries no fillRule field');
+  assert.deepEqual(
+    validateBoxExtrasRecord({ clipPath: inset.box.clipPath }, { strict: true }),
+    { ok: true, errors: [] },
+  );
+
+  const ellipse = resolveOne({ 'clip-path': 'ellipse(calc(50% - 5px) calc(30% + 2px) at 25% 50%)' });
+  assert.equal('fillRule' in ellipse.box.clipPath, false, 'ellipse carries no fillRule field');
+  assert.deepEqual(ellipse.box.clipPath.radiusX, {
+    type: 'length',
+    value: 0,
+    unit: 'calc',
+    expression: 'calc(50% - 5px)',
+  });
+  assert.deepEqual(ellipse.box.clipPath.radiusY, {
+    type: 'length',
+    value: 0,
+    unit: 'calc',
+    expression: 'calc(30% + 2px)',
+  });
+  assert.deepEqual(
+    validateBoxExtrasRecord({ clipPath: ellipse.box.clipPath }, { strict: true }),
+    { ok: true, errors: [] },
+  );
+
+  const polygon = resolveOne({ 'clip-path': 'polygon(evenodd, 0 0, 100% 0, 0 100%)' });
+  assert.equal(polygon.box.clipPath.fillRule, 'evenodd');
+});
+
+test('M184 shared sideLengthCss decode also restores object-position and gradient centers', () => {
+  const objPos = resolveOne({ 'object-position': 'calc(10% + 5px) 25%' });
+  assert.equal(objPos.box.objectPosition, 'calc(10% + 5px) 25%');
+  assert.deepEqual(
+    validateBoxExtrasRecord({ objectPosition: objPos.box.objectPosition }, { strict: true }),
+    { ok: true, errors: [] },
+  );
+
+  const harness = createKernelTestHarness([{
+    selector: '.g',
+    declarations: { 'background-image': 'radial-gradient(circle at calc(10% + 2px) 20%, red, blue)' },
+  }]);
+  const node = el('div', { className: 'g' });
+  try {
+    harness.resolveTree(doc([node]), { viewport: VP });
+    const layers = harness.getBackgroundLayers(node);
+    assert.equal(layers[0].gradient.descriptor, 'circle at calc(10% + 2px) 20%');
+  } finally {
+    harness.dispose();
+  }
+});
+
 test('M184 negative control: malformed declarations never fabricate a length', () => {
   const badClip = resolveOne({ 'clip-path': 'polygon(0 0, 100% calc(bogus), 0 100%)' });
   assert.equal(badClip.box.clipPath, null);
