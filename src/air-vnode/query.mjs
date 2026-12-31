@@ -18,16 +18,20 @@
  *（querySelector 返回 null，querySelectorAll 返回空列表）。
  *
  * 语法错误抛 SelectorSyntaxError（TypeError 子类，带 code='ERR_SELECTOR_SYNTAX'）。
- * 编译结果按选择器字符串缓存；仅文档级单 `#id` querySelector 走 id 索引快路径
- * （getElementById 结果复核 id 属性；querySelectorAll 与元素作用域查询恒走树遍历，
- * 重复 id 与克隆模板场景与 DOM 树扫描语义一致）。
+ * 编译结果按选择器字符串缓存；未绑定查询内核时仅文档级单 `#id` querySelector 走
+ * id 索引快路径（getElementById 结果复核 id 属性；querySelectorAll 与元素作用域
+ * 查询恒走树遍历，重复 id 与克隆模板场景与 DOM 树扫描语义一致）。
  * `<template>` 内容惰性（M614）：文档/祖先作用域查询跳过 template 子树，
  * 仅 template 自身作用域与其 content 视图可查到内容元素。
  *
- * M451：查询入口在注入 Rust selector-query 内核适配器（document 的
- * setQueryCoreProvider 或模块级 setQueryKernelProvider）且 VQ1 快照编码成功时
- * 走 air_style_selector_query（ALL/FIRST/MATCHES/CLOSEST）；未注入、外部假节点
- * 或编码上限时保持下方 JS 匹配器 oracle。#id 与裸标签快路径仍在 JS 侧。
+ * M451/M533（kernel-first）：查询入口在注入 Rust selector-query 内核适配器（document 的
+ * setQueryCoreProvider 或模块级 setQueryKernelProvider）时，所有公开选择器入口
+ * （querySelector/querySelectorAll/matches/closest 及 getElementsBy* 的 collect 走查）
+ * 一律走 air_style_selector_query（ALL/FIRST/MATCHES/CLOSEST）；#id / 裸标签 / idList
+ * JS 快路径不再参与。绑定内核时快照编码失败（外部假节点/Vq1EncodeError）或 program
+ * 不可用一律抛类型化错误（QueryCoreAdapterError / Vq1EncodeError），不回退 JS 匹配器；
+ * 仅当 resolveQueryCoreAdapter(root) 返回 null（未绑定/核心无 selector-query 导出面）
+ * 时才走下方 JS 匹配器 oracle。
  *
  * M497：绑定内核且核心带 selector-parse 导出面时，绑定路径的选择器解析与
  * 编译（parseSelectorGroup / parseComplexSelector / compileSelector 及
@@ -1099,9 +1103,10 @@ export function matchesAnyGroup(el, groups, scopeRoot) {
  * template 元素自身、不进入其子节点（其内容须经 template.content 查询）。
  */
 export function collectElements(root, includeRoot) {
-  // M451: when the query kernel adapter is available the template-inert
-  // pre-order walk is evaluated by the Rust `*` ALL query over a VQ1 snapshot;
-  // the JS walk below stays the fallback (and the semantic oracle).
+  // M451/M533: when the query kernel adapter is available the template-inert
+  // pre-order walk is evaluated by the Rust `*` ALL query over a VQ1 snapshot
+  // and any snapshot/program failure fails closed (typed error) — the JS walk
+  // below only runs when no adapter is bound (unbound document/core).
   const kernelWalk = runKernelWalk(root, includeRoot);
   if (kernelWalk !== null) return kernelWalk;
   const out = [];
@@ -1122,9 +1127,10 @@ export function collectElements(root, includeRoot) {
 /**
  * M63: streaming collect with predicate (same document order + template inertness as collectElements,
  * but no full intermediate array). Used by getElementsByTagName/ClassName/Name/NS.
- * M451: with the query kernel adapter present the candidate walk is the
- * kernel `*` ALL walk (same order/inertness) and the predicate is applied in
- * JS; without an adapter the streaming JS walk below is unchanged.
+ * M451/M533: with the query kernel adapter bound the candidate walk is the
+ * kernel `*` ALL walk (same order/inertness, fail-closed on snapshot/program
+ * failure) and the caller-supplied predicate filters those kernel results in
+ * JS; without an adapter the streaming JS walk below runs unchanged.
  */
 export function collectMatchingElements(root, includeRoot, pred) {
   const kernelWalk = runKernelWalk(root, includeRoot);
@@ -1201,24 +1207,40 @@ function queryDocumentById(root, id) {
   return isWithinRoot(root, el, true) ? el : null;
 }
 
-// ---- M451 Rust selector query kernel routing ----
+// ---- M451 Rust selector query kernel routing (M533 kernel-first) ----
 // When a query kernel adapter is available (document provider or module
-// provider, see query-core-adapter.mjs) selector entry points build a VQ1
-// snapshot (vq1-encode.mjs) and evaluate the compiled selector through
-// `air_style_selector_query`; otherwise — or when the root/any visited
-// element is a foreign shape or the encoder hits its capacity limits — the
-// existing JS matcher below stays the oracle.
+// provider, see query-core-adapter.mjs) EVERY public selector entry point
+// (queryAll/queryOne/matchesElement/closestMatch and the collect walks behind
+// getElementsBy*) routes through `air_style_selector_query` over a VQ1
+// snapshot: the JS #id / bare-tag / idList fast paths and the JS matcher are
+// never consulted. Any kernel-path failure while an adapter is bound
+// (unsupported snapshot shape / Vq1EncodeError / unavailable program /
+// target not in snapshot) throws a typed error (QueryCoreAdapterError or
+// Vq1EncodeError) — never a silent fallback to the JS oracle. Only when
+// resolveQueryCoreAdapter(root) returns null (truly unbound document/core
+// without the selector-query surface) do the JS oracle paths below run.
 function encodeQuerySnapshot(root, includeRoot) {
+  let enc;
   try {
     // JS matcher treats includeRoot by truthiness (`if (includeSelf && ...)`);
     // encodeVq1Snapshot's own option defaults undefined to true, so coerce.
-    const enc = encodeVq1Snapshot(root, { includeRoot: !!includeRoot });
-    return enc && enc.supported ? enc : null;
+    enc = encodeVq1Snapshot(root, { includeRoot: !!includeRoot });
   } catch (err) {
-    // Vq1EncodeError capacity limits / hostile getters: keep the JS oracle.
-    if (err instanceof Vq1EncodeError || err instanceof Error) return null;
-    throw err;
+    if (err instanceof Vq1EncodeError || err instanceof QueryCoreAdapterError) throw err;
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.INVALID_ARGUMENT,
+      `query snapshot encoding failed: ${err && err.message ? err.message : String(err)}`,
+      { operation: 'encode_snapshot', cause: err },
+    );
   }
+  if (!enc || !enc.supported) {
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.INVALID_ARGUMENT,
+      'query snapshot encoding is unsupported for the query root (foreign element shape)',
+      { operation: 'encode_snapshot', reason: 'unsupported-root' },
+    );
+  }
+  return enc;
 }
 function snapshotScopeIndex(enc, scopeRoot) {
   if (scopeRoot) {
@@ -1235,15 +1257,26 @@ function runKernelQueryFor(root, includeRoot, compiled, mode, targetNode, scopeR
   const adapter = compiled.adapter || resolveQueryCoreAdapter(root);
   if (!adapter) return null;
   const enc = encodeQuerySnapshot(root, includeRoot);
-  if (!enc) return null;
   let targetIndex = 0;
   if (mode === QUERY_KERNEL_MODE.MATCHES || mode === QUERY_KERNEL_MODE.CLOSEST) {
     const idx = targetNode ? enc.indexByNode.get(targetNode) : undefined;
-    if (idx === undefined) return null;
+    if (idx === undefined) {
+      throw new QueryCoreAdapterError(
+        QUERY_CORE_ADAPTER_ERROR.INVALID_ARGUMENT,
+        'query target node is not part of the encoded VQ1 snapshot',
+        { operation: 'resolve_target', mode },
+      );
+    }
     targetIndex = idx;
   }
   const program = compiled.program || adapter.programFor(compiled.source);
-  if (!program) return null;
+  if (!program) {
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED,
+      `kernel selector program is unavailable for ${JSON.stringify(String(compiled.source))}`,
+      { operation: 'program_for', selector: String(compiled.source) },
+    );
+  }
   const results = adapter.runQuery({
     snapshotBytes: enc.bytes,
     programBytes: program,
@@ -1256,13 +1289,13 @@ function runKernelQueryFor(root, includeRoot, compiled, mode, targetNode, scopeR
 }
 
 /**
- * M497: compile `selector` for a query root. When a query core adapter with the
- * Rust selector-parse surface is bound to the root (document
- * `setQueryCoreProvider` / module `setQueryKernelProvider`), AST + CSP1 program
- * come from the kernel parser (dialect 1) and the JS parser body never runs.
- * Kernel syntax errors map to SelectorSyntaxError; other kernel/ABI errors
- * propagate fail-closed. Only when no adapter / no selector-parse surface is
- * present does the JS oracle `compileSelector` run.
+ * M497/M533: compile `selector` for a query root. When a query core adapter is
+ * bound to the root (document `setQueryCoreProvider` / module
+ * `setQueryKernelProvider`), AST + CSP1 program come from the kernel parser
+ * (dialect 1) and the JS parser body never runs; a selector the kernel cannot
+ * represent fails closed with QueryCoreAdapterError. Kernel syntax errors map
+ * to SelectorSyntaxError; other kernel/ABI errors propagate fail-closed. Only
+ * when no adapter is bound does the JS oracle `compileSelector` run.
  */
 function compileSelectorForRoot(root, selector) {
   const adapter = resolveQueryCoreAdapter(root);
@@ -1276,16 +1309,21 @@ function compileSelectorForRoot(root, selector) {
       if (mapped) throw mapped;
       throw err;
     }
-    if (parsed) {
-      const groups = parsed.groups;
-      return {
-        groups,
-        idList: compileIdList(groups),
-        source: key,
-        program: parsed.program,
-        adapter,
-      };
+    if (!parsed) {
+      throw new QueryCoreAdapterError(
+        QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED,
+        `kernel selector parser cannot represent selector ${JSON.stringify(key)}`,
+        { operation: 'compile_selector', selector: key, reason: 'unrepresentable' },
+      );
     }
+    const groups = parsed.groups;
+    return {
+      groups,
+      idList: compileIdList(groups),
+      source: key,
+      program: parsed.program,
+      adapter,
+    };
   }
   return compileSelector(selector);
 }
@@ -1293,9 +1331,14 @@ function runKernelWalk(root, includeRoot) {
   const adapter = resolveQueryCoreAdapter(root);
   if (!adapter) return null;
   const enc = encodeQuerySnapshot(root, includeRoot);
-  if (!enc) return null;
   const program = adapter.programFor('*');
-  if (!program) return null;
+  if (!program) {
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED,
+      'kernel selector program is unavailable for "*"',
+      { operation: 'program_for', selector: '*' },
+    );
+  }
   const results = adapter.runQuery({
     snapshotBytes: enc.bytes,
     programBytes: program,
@@ -1308,8 +1351,10 @@ function runKernelWalk(root, includeRoot) {
 }
 export function queryAll(root, selector, includeRoot) {
   const compiled = compileSelectorForRoot(root, selector);
-  const kernel = runKernelQueryFor(root, includeRoot, compiled, QUERY_KERNEL_MODE.ALL, null, root);
-  if (kernel) return makeNodeList(kernel.results.map((i) => kernel.enc.nodes[i]));
+  if (compiled.adapter) {
+    const kernel = runKernelQueryFor(root, includeRoot, compiled, QUERY_KERNEL_MODE.ALL, null, root);
+    return makeNodeList(kernel.results.map((i) => kernel.enc.nodes[i]));
+  }
   const groups = compiled.groups;
   // 流式收集：免 collectElements 全量数组 + filter 中间数组双分配（M32）。
   const out = [];
@@ -1328,6 +1373,11 @@ export function queryAll(root, selector, includeRoot) {
 }
 export function queryOne(root, selector, includeRoot) {
   const compiled = compileSelectorForRoot(root, selector);
+  if (compiled.adapter) {
+    // M533 kernel-first: no #id / bare-tag JS shortcut when a kernel is bound.
+    const kernel = runKernelQueryFor(root, includeRoot, compiled, QUERY_KERNEL_MODE.FIRST, null, root);
+    return kernel.results.length ? kernel.enc.nodes[kernel.results[0]] : null;
+  }
   if (compiled.idList && compiled.idList.length === 1 && isDocumentScope(root, includeRoot)) {
     return queryDocumentById(root, compiled.idList[0]);
   }
@@ -1359,8 +1409,6 @@ export function queryOne(root, selector, includeRoot) {
       return _found;
     }
   }
-  const kernel = runKernelQueryFor(root, includeRoot, compiled, QUERY_KERNEL_MODE.FIRST, null, root);
-  if (kernel) return kernel.results.length ? kernel.enc.nodes[kernel.results[0]] : null;
   // Multi-#id lists (e.g. "#note, #a") have no single-id fast path and fall
   // through to the tree-order scan below: matchesAnyGroup checks each element
   // in depth-first pre-order, so the result is the tree-order first match —
@@ -1378,12 +1426,15 @@ export function matchesElement(el, selector, scopeRoot = el) {
     return false;
   }
   const compiled = compileSelectorForRoot(el, selector);
+  if (compiled.adapter) {
+    // M533 kernel-first: no idList JS shortcut when a kernel is bound.
+    const kernel = runKernelQueryFor(el, true, compiled, QUERY_KERNEL_MODE.MATCHES, el, scopeRoot);
+    return kernel.results.length === 1 && kernel.results[0] === kernel.enc.indexByNode.get(el);
+  }
   if (compiled.idList) {
     const id = readAttr(el, 'id');
     return compiled.idList.includes(id);
   }
-  const kernel = runKernelQueryFor(el, true, compiled, QUERY_KERNEL_MODE.MATCHES, el, scopeRoot);
-  if (kernel) return kernel.results.length === 1 && kernel.results[0] === kernel.enc.indexByNode.get(el);
   return matchesAnyGroup(el, compiled.groups, scopeRoot);
 }
 /** closest 助手（nodes.mjs 调用）：自 el 起沿祖先链逐个求值。WHATWG DOM
@@ -1391,12 +1442,15 @@ export function matchesElement(el, selector, scopeRoot = el) {
  *  祖先链上恒绑定调用起点 el（el.closest(':scope') 命中起点自身；祖先候选
  *  永不等于 :scope，除非候选即 el 本身）。选择器预编译一次，无效语法在遍历前
  *  抛错，与 Element.matches 对同一选择器的抛错口径一致。逐候选以候选自身为
- *  :scope 的求值是 Element.matches 的语义（候选即 this 时两者一致）。 */
+ *  :scope 的求值是 Element.matches 的语义（候选即 this 时两者一致）。
+ *  M533：绑定查询内核时整个祖先链求值由内核 CLOSEST 模式一次完成（无 JS
+ *  idList/祖先循环捷径）。 */
 export function closestMatch(el, selector) {
   const compiled = compileSelectorForRoot(el, selector);
-  if (!compiled.idList) {
+  if (!isElement(el)) return null;
+  if (compiled.adapter) {
     const kernel = runKernelQueryFor(el, true, compiled, QUERY_KERNEL_MODE.CLOSEST, el, el);
-    if (kernel) return kernel.results.length ? kernel.enc.nodes[kernel.results[0]] : null;
+    return kernel.results.length ? kernel.enc.nodes[kernel.results[0]] : null;
   }
   let cur = el;
   while (cur && cur.nodeType === 1) {

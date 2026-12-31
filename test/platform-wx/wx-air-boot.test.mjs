@@ -833,6 +833,7 @@ test('hygiene: wx-air-boot source is pure ESM, LF-only, zero legacy-chain tokens
     '../../air-runtime/render-plan-anim-records.mjs',
     '../../air-input/bridge.mjs',
     '../../air-web-boot/layout.mjs',
+    '../../air-svg/svg-core-adapter.mjs',
   ]);
   assert.equal(/\bimport\s*\(/.test(source), false, 'no dynamic import');
   assert.equal(source.includes('selectCoreNamespaceExports'), false, 'must not project the layout namespace; assembly receives the full validated core exports');

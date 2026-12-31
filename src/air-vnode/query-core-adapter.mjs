@@ -9,11 +9,17 @@
  * wasm exports object (provider functions are resolved lazily by the caller).
  *
  * Feature detection vs fail-closed rules:
- *   - no query namespace present (e.g. a core without `selector-query` linked,
- *     such as the default dist-v4/v5 cores): `createQueryCoreAdapter` returns
- *     `null` so callers keep the JS matcher oracle;
- *   - partial query surface (some required exports missing): treated as
- *     absent (`null`) per the M427 survey contract;
+ *   - no selector-query surface present (zero selector-query-specific entry
+ *     exports: `air_style_selector_query` and
+ *     `air_style_selector_query_program_ensure` both absent, e.g. a core
+ *     without `selector-query` linked such as dist-v4, or a selector-parse-only
+ *     core): `createQueryCoreAdapter` returns `null` so callers keep the JS
+ *     matcher oracle. The shared `air_style_input_ensure` and the selector-parse
+ *     exports are ignored for absence detection;
+ *   - partial selector-query surface (at least one selector-query-specific entry
+ *     present but not all 14 `QUERY_CORE_REQUIRED_EXPORTS` callable): throws
+ *     `QueryCoreAdapterError` (`INVALID_EXPORTS`) — fail closed, never a silent
+ *     route to the JS matcher;
  *   - all required exports present but not callable, missing/invalid memory,
  *     ABI probe throwing or reporting a wrong version: throws a typed
  *     `QueryCoreAdapterError` (fail closed — never silently route to a
@@ -106,6 +112,16 @@ export const QUERY_CORE_REQUIRED_EXPORTS = Object.freeze([
   'air_style_selector_query',
   'air_style_selector_query_result_count',
   'air_style_selector_query_result_ptr',
+]);
+
+// Selector-query-specific entry exports used to classify surface absence: when
+// neither is callable the core has no selector-query namespace (shared
+// `air_style_input_ensure` / selector-parse-only cores are ignored) and the JS
+// matcher oracle stays in effect. Once either is callable the surface is bound
+// and the full 14-export requirement applies fail-closed.
+const QUERY_CORE_SELECTOR_QUERY_ENTRY_EXPORTS = Object.freeze([
+  'air_style_selector_query',
+  'air_style_selector_query_program_ensure',
 ]);
 
 export const QUERY_CORE_ADAPTER_ERROR = Object.freeze({
@@ -570,29 +586,48 @@ function createAdapterInstance(exports, memory) {
 
 /**
  * Validate an injected core handle / wasm exports object and return a query
- * adapter, or `null` when the query kernel surface is absent.
- * Throws `QueryCoreAdapterError` when the surface is present but invalid.
+ * adapter, or `null` when no selector-query surface is present.
+ *
+ * Absence is classified by the selector-query-specific entry exports only
+ * (`air_style_selector_query`, `air_style_selector_query_program_ensure`):
+ * both absent — e.g. dist-v4 (only the shared `air_style_input_ensure`) or a
+ * selector-parse-only core — returns `null` so callers keep the JS matcher
+ * oracle. Once any selector-query entry is present the surface is treated as
+ * bound: a partial surface (any of the 14 `QUERY_CORE_REQUIRED_EXPORTS`
+ * missing/non-callable) throws `QueryCoreAdapterError` (`INVALID_EXPORTS`)
+ * instead of silently falling back to JS.
  */
 export function createQueryCoreAdapter({ core } = {}) {
   if (!core || typeof core !== 'object') return null;
   const exports = (core.exports && typeof core.exports === 'object') ? core.exports : core;
   if (!exports || typeof exports !== 'object') return null;
 
-  let present = 0;
-  for (const name of QUERY_CORE_REQUIRED_EXPORTS) {
-    if (exports[name] !== undefined) present++;
+  let hasQueryEntry = false;
+  for (const name of QUERY_CORE_SELECTOR_QUERY_ENTRY_EXPORTS) {
+    let value;
+    try { value = exports[name]; } catch { value = undefined; }
+    if (typeof value === 'function') { hasQueryEntry = true; break; }
   }
-  // Absent or partial query surface: feature-detect as unavailable (JS
-  // oracle fallback). Only a complete surface proceeds to validation.
-  if (present === 0 || present < QUERY_CORE_REQUIRED_EXPORTS.length) return null;
+  if (!hasQueryEntry) return null;
+  const missing = [];
+  const invalid = [];
   for (const name of QUERY_CORE_REQUIRED_EXPORTS) {
-    if (typeof exports[name] !== 'function') {
-      throw new QueryCoreAdapterError(
-        QUERY_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
-        `query core export ${name} is not callable`,
-        { exportName: name },
-      );
-    }
+    if (exports[name] === undefined) missing.push(name);
+    else if (typeof exports[name] !== 'function') invalid.push(name);
+  }
+  if (missing.length > 0 || invalid.length > 0) {
+    const details = {
+      missing,
+      nonCallable: invalid,
+      present: QUERY_CORE_REQUIRED_EXPORTS.length - missing.length - invalid.length,
+      required: QUERY_CORE_REQUIRED_EXPORTS.length,
+    };
+    if (invalid.length > 0) details.exportName = invalid[0];
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.INVALID_EXPORTS,
+      `partial selector-query surface: ${missing.length} missing${missing.length ? ` (${missing.join(', ')})` : ''}, ${invalid.length} non-callable${invalid.length ? ` (${invalid.join(', ')})` : ''} of ${QUERY_CORE_REQUIRED_EXPORTS.length} required exports`,
+      details,
+    );
   }
 
   const coreMemory = core && core.memory;
@@ -691,7 +726,17 @@ function resolveModuleProviderAdapter() {
   if (typeof provider === 'function') {
     try {
       source = provider();
-    } catch {
+    } catch (err) {
+      moduleAdapterSource = null;
+      moduleAdapter = null;
+      moduleAdapterError = null;
+      throw new QueryCoreAdapterError(
+        QUERY_CORE_ADAPTER_ERROR.INVALID_CORE,
+        `query core provider threw: ${err && err.message ? err.message : String(err)}`,
+        { reason: 'provider-throw', cause: err },
+      );
+    }
+    if (source === null || source === undefined) {
       moduleAdapterSource = null;
       moduleAdapter = null;
       moduleAdapterError = null;
@@ -702,7 +747,11 @@ function resolveModuleProviderAdapter() {
     moduleAdapterSource = null;
     moduleAdapter = null;
     moduleAdapterError = null;
-    return null;
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.INVALID_CORE,
+      `query core provider returned an invalid binding (${source === null ? 'null' : typeof source})`,
+      { reason: 'provider-binding' },
+    );
   }
   if (source !== moduleAdapterSource) {
     moduleAdapterSource = source;
@@ -732,7 +781,17 @@ function resolveModuleSelectorParser() {
   if (typeof provider === 'function') {
     try {
       source = provider();
-    } catch {
+    } catch (err) {
+      moduleSelectorParserSource = null;
+      moduleSelectorParser = null;
+      moduleSelectorParserError = null;
+      throw new QueryCoreAdapterError(
+        QUERY_CORE_ADAPTER_ERROR.INVALID_CORE,
+        `query core provider threw: ${err && err.message ? err.message : String(err)}`,
+        { reason: 'provider-throw', cause: err },
+      );
+    }
+    if (source === null || source === undefined) {
       moduleSelectorParserSource = null;
       moduleSelectorParser = null;
       moduleSelectorParserError = null;
@@ -743,7 +802,11 @@ function resolveModuleSelectorParser() {
     moduleSelectorParserSource = null;
     moduleSelectorParser = null;
     moduleSelectorParserError = null;
-    return null;
+    throw new QueryCoreAdapterError(
+      QUERY_CORE_ADAPTER_ERROR.INVALID_CORE,
+      `query core provider returned an invalid binding (${source === null ? 'null' : typeof source})`,
+      { reason: 'provider-binding' },
+    );
   }
   if (source !== moduleSelectorParserSource) {
     moduleSelectorParserSource = source;
