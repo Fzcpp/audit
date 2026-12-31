@@ -4,7 +4,6 @@ import { readFileSync } from 'node:fs';
 
 import { parseCssTextToRules } from '../../src/air-assembly/css-text.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
-import { parseKeyframes } from '../../src/air-style/values.mjs';
 import {
   createValueCoreAdapter,
   getValueCoreAdapterProvider,
@@ -22,6 +21,7 @@ const valueCoreAdapter = createValueCoreAdapter({
   exports: VALUE_CORE_EXPORTS,
   memory: VALUE_CORE_EXPORTS.memory,
 });
+const parseKeyframes = (text) => valueCoreAdapter.parseKeyframes(text);
 let priorValueProvider = null;
 
 before(() => {
