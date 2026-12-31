@@ -235,8 +235,11 @@ test('WP-UNI (d): bake-font-asset default wasm path resolves and runs production
   assert.deepEqual(Array.from(defaultBake.bytes), Array.from(explicitBake.bytes));
 
   const assets = resolveOwnRustAssets({ kernelMode: 'own-rust' }, ROOT);
-  assert.equal(assets.ownRust.kernelWasm.path, OWN_KERNEL_WASM_REL);
-  assert.equal(assets.ownRust.fontShaperWasm.path, FONT_SHAPER_WASM_REL);
-  assert.notEqual(assets.ownRust.kernelWasm.path, assets.ownRust.fontShaperWasm.path);
+  assert.equal(OWN_KERNEL_WASM_REL, DIST_V5_REL);
+  assert.equal(FONT_SHAPER_WASM_REL, DIST_V5_REL);
+  assert.equal(assets.ownRust.kernelWasm.path, DIST_V5_REL);
+  assert.equal(assets.ownRust.fontShaperWasm.path, DIST_V5_REL);
+  assert.equal(fs.existsSync(path.join(ROOT, assets.ownRust.kernelWasm.path)), true);
+  assert.equal(fs.existsSync(path.join(ROOT, assets.ownRust.fontShaperWasm.path)), true);
   assert.ok(buildPrototypePath({ kernelMode: 'own-rust' }).includes(encodeURIComponent('dist-v5')));
 });
