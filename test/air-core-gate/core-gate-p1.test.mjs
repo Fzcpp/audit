@@ -83,7 +83,7 @@ test('M111-r2 P1-A default-112 with NO function section fails closed (spaceSize 
   assert.equal(report.checks.find((c) => c.name === 'structure').ok, false);
   assert.ok(report.failures.some((f) => f.code === 'export-index-out-of-range'));
   const fnErrors = report.structure.exportIndexErrors.filter((e) => e.kind === 'function');
-  assert.equal(fnErrors.length, 109);
+  assert.equal(fnErrors.length, exports.filter((e) => e.kind === 'function').length);
   assert.ok(fnErrors.every((e) => e.spaceSize === 0 && e.index === 0));
   assert.deepEqual(report.structure.sectionOrderErrors, []);
 });
