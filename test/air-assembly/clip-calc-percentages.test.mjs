@@ -27,7 +27,11 @@ import {
   resolveClipPathForBox,
   resolveClipPathString,
 } from '../../src/air-assembly/clip-path.mjs';
-import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
@@ -36,6 +40,14 @@ const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
 const adapter = createValueCoreAdapter({
   exports: VALUE_CORE_EXPORTS,
   memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => adapter);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
 });
 const parseClipPath = (text, options) => adapter.parseClipPath(text, options);
 const styleResolveClipPath = (shape, box) => (box && typeof box === 'object' ? adapter.resolveClipPath(shape, box) : null);

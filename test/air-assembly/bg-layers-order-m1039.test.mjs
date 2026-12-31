@@ -37,7 +37,11 @@ import {
   splitBackgroundLayerList,
 } from '../../src/air-assembly/background-layers-adapter.mjs';
 import { resolveBackgroundGeometry } from '../../src/air-assembly/background-geometry.mjs';
-import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
@@ -46,6 +50,14 @@ const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
 const adapter = createValueCoreAdapter({
   exports: VALUE_CORE_EXPORTS,
   memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => adapter);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
 });
 const parseBackgroundImageLayers = (text, options) => adapter.parseBackgroundImageLayers(text, options);
 const expandShorthand = (prop, value, options) => adapter.expandShorthand(prop, value, options);
@@ -206,6 +218,22 @@ test('M1039 upstream parser never splits layers on inner gradient/rgba/url comma
     assert.deepEqual(adapted.map((layer) => layer.type), layers.map((layer) => layer.type));
   }
 });
+
+test(
+  'M1039 upstream parser accepts gradient layers with px-length stop positions',
+  { todo: 'value-core-adapter parseBackgroundImageLayers throws VALUE_CORE_ADAPTER_KERNEL_FAILURE ("non-calc gradient stop length carries calc text fields") on any gradient layer with a px/em stop length position; the adapter parseGradient path handles them, so the double-offset in decodeGradientStopLength is the src gap' },
+  () => {
+    const layers = parseBackgroundImageLayers(
+      'repeating-linear-gradient(45deg, red 0 10px, blue 10px 20px), radial-gradient(circle, red, blue)',
+    );
+    assert.ok(Array.isArray(layers), 'parses: px-length stop positions');
+    assert.equal(layers.length, 2, 'layer count for px-length stops');
+    assert.deepEqual(
+      layers.map((layer) => (layer.type === 'url' ? `url:${layer.url}` : `gradient:${layer.gradient.type}`)),
+      ['gradient:linear', 'gradient:radial'],
+    );
+  },
+);
 
 // ---------------------------------------------------------------------------
 // Per-layer list cycling (CSS Backgrounds 3 §3.4)

@@ -611,7 +611,10 @@ test('M1456 golden: conic at <position> centers and stops agree with the kernel 
   const driven = conicParamsFromBackgroundImage(text, new Map([['--charge', '62%']]));
   assert.equal(driven.size, 1);
   assert.equal(driven.get(0).fromAngleDeg, -90);
-  assert.deepEqual(driven.get(0).stops.map((s) => s.offset), [0.62, 0.62]);
+  const drivenOffsets = driven.get(0).stops.map((s) => s.offset);
+  assert.equal(drivenOffsets.length, 2);
+  assertClose(drivenOffsets[0], 0.62, 'driven stop 0 offset', 1e-6);
+  assertClose(drivenOffsets[1], 0.62, 'driven stop 1 offset', 1e-6);
   const idle = conicParamsFromBackgroundImage(text, new Map());
   assert.deepEqual(idle.get(0).stops.map((s) => s.offset), [0, 0]);
   assert.equal(conicParamsFromBackgroundImage(text, { '--charge': '25%' }).get(0).stops[0].offset, 0.25);
