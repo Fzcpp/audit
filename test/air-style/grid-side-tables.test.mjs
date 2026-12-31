@@ -1,18 +1,46 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import {
-  expandShorthand,
   isShorthand,
-  normalizeGridLine,
-  parseAlignmentKeyword,
-  parseGridAutoFlow,
-  parseGridTrackList,
   shorthandLonghands,
-} from '../../src/air-style/values.mjs';
+} from '../../src/air-contracts/side-records.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+  ValueCoreAdapterError,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { append, doc, el, removeChild, textNode } from './helpers.mjs';
+
+// ADR-030/033: value parsing runs on the real Rust value kernel through
+// value-core-adapter (the legacy JS value parser is retired, no fallback).
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  ))),
+  {},
+).exports;
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueProvider = null;
+before(() => {
+  priorValueProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
+after(() => {
+  setValueCoreAdapterProvider(priorValueProvider ?? null);
+});
+const expandShorthand = (prop, value) => valueCoreAdapter.expandShorthand(prop, value);
+const normalizeGridLine = (text) => valueCoreAdapter.normalizeGridLine(text);
+const parseAlignmentKeyword = (prop, text) => valueCoreAdapter.parseAlignmentKeyword(prop, text);
+const parseGridAutoFlow = (text) => valueCoreAdapter.parseGridAutoFlow(text);
+const parseGridTrackList = (text, options) => valueCoreAdapter.parseGridTrackList(text, options);
 
 const VP = { width: 1000, height: 800 };
 
@@ -131,8 +159,14 @@ test('parseGridTrackList rejects malformed and unsupported track lists', () => {
   for (const value of invalid) {
     assert.equal(parseGridTrackList(value), null, `expected null for ${JSON.stringify(value)}`);
   }
-  assert.equal(parseGridTrackList(null), null);
-  assert.equal(parseGridTrackList(42), null);
+  for (const hostile of [null, 42]) {
+    assert.throws(
+      () => parseGridTrackList(hostile),
+      (error) => error instanceof ValueCoreAdapterError
+        && error.code === 'VALUE_CORE_ADAPTER_INPUT_INVALID',
+      `non-string input ${String(hostile)} fails closed with typed INPUT_INVALID`,
+    );
+  }
 });
 
 test('normalizeGridLine, parseGridAutoFlow and parseAlignmentKeyword validate keywords', () => {
