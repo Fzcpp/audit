@@ -142,7 +142,11 @@ import {
   STYLE_V2_WORD,
 } from '../air-contracts/style-record-v2.mjs';
 import { resolveTransformPercentMatrix } from '../air-style/transform-percent.mjs';
-import { evaluateCalc } from '../air-style/values.mjs';
+import {
+  resolveValueCoreAdapter,
+  VALUE_CORE_ADAPTER_ERROR,
+  ValueCoreAdapterError,
+} from '../air-style/value-core-adapter.mjs';
 import {
   collectLayoutExtrasRow,
   encodeLayoutExtrasStream,
@@ -1781,6 +1785,22 @@ function mathDecompForRow(env, node, record) {
   return table;
 }
 
+// Math-length expression evaluation runs exclusively through the bound
+// value-core kernel `evaluateCalc` (ADR-030/033). An unbound adapter fails
+// closed with a typed `ValueCoreAdapterError`; typed kernel faults propagate
+// out of the layout pass instead of degrading into a JS evaluation.
+function evaluateCalcViaValueCore(expression, options) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      'evaluateCalc requires a bound value core adapter (no JS fallback)',
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation: 'evaluateCalc', reason: 'adapter-unbound' },
+    );
+  }
+  return adapter.evaluateCalc(expression, options);
+}
+
 function mathDecompBranchValue(branch, base, snapshot, vp, rootFontSize) {
   if (!branch || typeof branch !== 'object') return null;
   const pct = Number.isFinite(branch.pct) ? branch.pct : null;
@@ -1791,17 +1811,15 @@ function mathDecompBranchValue(branch, base, snapshot, vp, rootFontSize) {
   }
   const expression = typeof branch.expression === 'string' ? branch.expression : '';
   if (expression) {
-    try {
-      const fs = snapshot && Number.isFinite(snapshot.fontSize) && snapshot.fontSize > 0 ? snapshot.fontSize : 16;
-      const remBase = Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
-      const res = evaluateCalc(expression, {
-        parentFontSize: fs,
-        rootFontSize: remBase,
-        viewport: vp || undefined,
-        percentBase: base === null || base === undefined ? 0 : base,
-      });
-      if (res && res.unit === 'px' && Number.isFinite(res.value)) return res.value;
-    } catch (_mathEvalErr) { return null; }
+    const fs = snapshot && Number.isFinite(snapshot.fontSize) && snapshot.fontSize > 0 ? snapshot.fontSize : 16;
+    const remBase = Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
+    const res = evaluateCalcViaValueCore(expression, {
+      parentFontSize: fs,
+      rootFontSize: remBase,
+      viewport: vp || undefined,
+      percentBase: base === null || base === undefined ? 0 : base,
+    });
+    if (res && res.unit === 'px' && Number.isFinite(res.value)) return res.value;
     return null;
   }
   return px;
@@ -1843,17 +1861,15 @@ function resolveMathDecompValue(decomp, base, snapshot, vp, rootFontSize) {
   }
   const expression = typeof decomp.expression === 'string' ? decomp.expression : '';
   if (expression) {
-    try {
-      const fs = snapshot && Number.isFinite(snapshot.fontSize) && snapshot.fontSize > 0 ? snapshot.fontSize : 16;
-      const remBase = Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
-      const res = evaluateCalc(expression, {
-        parentFontSize: fs,
-        rootFontSize: remBase,
-        viewport: vp || undefined,
-        percentBase: base === null || base === undefined ? 0 : base,
-      });
-      if (res && res.unit === 'px' && Number.isFinite(res.value)) return res.value;
-    } catch (_mathEvalErr2) { return null; }
+    const fs = snapshot && Number.isFinite(snapshot.fontSize) && snapshot.fontSize > 0 ? snapshot.fontSize : 16;
+    const remBase = Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
+    const res = evaluateCalcViaValueCore(expression, {
+      parentFontSize: fs,
+      rootFontSize: remBase,
+      viewport: vp || undefined,
+      percentBase: base === null || base === undefined ? 0 : base,
+    });
+    if (res && res.unit === 'px' && Number.isFinite(res.value)) return res.value;
     return null;
   }
   if (px !== null) {

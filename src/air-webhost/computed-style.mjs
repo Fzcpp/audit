@@ -89,11 +89,10 @@
  */
 import { resolveTransformPercentMatrix } from '../air-style/transform-percent.mjs';
 import {
-  resolveLength,
-  resolveVars,
-  serializeAnimationShorthand,
-  serializeTransitionShorthand,
-} from '../air-style/values.mjs';
+  resolveValueCoreAdapter,
+  VALUE_CORE_ADAPTER_ERROR,
+  ValueCoreAdapterError,
+} from '../air-style/value-core-adapter.mjs';
 import { isElementNode, normalizePseudoElement } from '../air-style/selector.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS,
@@ -160,6 +159,22 @@ function isStyleKernelResolverError(error) {
   if (!error || typeof error !== 'object') return false;
   if (error.name === 'StyleKernelResolverError') return true;
   return typeof error.code === 'string' && error.code.startsWith('STYLE_KERNEL_');
+}
+
+// Value-core operations (var() substitution, clip length resolution, animation
+// / transition shorthand serialization) run exclusively through the bound
+// kernel adapter (ADR-030/033). An unbound adapter fails closed with a typed
+// `ValueCoreAdapterError`; typed kernel faults propagate out of the read.
+function requireValueCoreAdapter(operation) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      `${operation} requires a bound value core adapter (no JS fallback)`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: 'adapter-unbound' },
+    );
+  }
+  return adapter;
 }
 
 function reverseEnum(enumObject) {
@@ -740,11 +755,17 @@ function clipLengthToCss(item, lengthCtx) {
   if (item.type === 'length') {
     const unit = typeof item.unit === 'string' ? item.unit.toLowerCase() : 'px';
     if (unit === 'calc' && typeof item.expression === 'string') {
-      const px = lengthCtx ? resolveLength({ value: 0, unit: 'calc', expression: item.expression }, lengthCtx) : null;
+      const px = lengthCtx
+        ? requireValueCoreAdapter('resolveLength')
+          .resolveLength({ value: 0, unit: 'calc', expression: item.expression }, lengthCtx)
+        : null;
       return px === null || px === undefined ? item.expression : fmtPx(px);
     }
     if (unit === 'em' || unit === 'rem' || unit === 'vw' || unit === 'vh' || unit === 'ch') {
-      const px = lengthCtx ? resolveLength({ value: item.value, unit }, lengthCtx) : null;
+      const numeric = Number(item.value);
+      const px = lengthCtx && Number.isFinite(numeric)
+        ? requireValueCoreAdapter('resolveLength').resolveLength({ value: numeric, unit }, lengthCtx)
+        : null;
       return px === null || px === undefined ? `${fmtNum(item.value)}${unit}` : fmtPx(px);
     }
     return `${fmtNum(item.value)}${unit}`;
@@ -1044,10 +1065,11 @@ function isNonNegativeIntegerText(text) {
 }
 
 // Computed custom-property value for one entry: cascade winners already won
-// in the resolver, so this only substitutes var() chains (with the resolver's
-// own resolveVars, same lookup it used internally) and applies the CSS-wide
-// keywords. Unresolvable var() / `initial` => guaranteed-invalid (omit);
-// `inherit`/`unset` => parent computed value (omit at the root).
+// in the resolver, so this only substitutes var() chains (through the bound
+// value-core kernel, with the lookup materialized into a Map the adapter
+// accepts) and applies the CSS-wide keywords. Unresolvable var() / `initial`
+// => guaranteed-invalid (omit); `inherit`/`unset` => parent computed value
+// (omit at the root).
 // `parentCustomChain` is the ordered list of ancestor computed maps
 // (nearest first, root last); a keyword winner walks it until a
 // non-keyword computed value is found, so `inherit`/`unset` survive
@@ -1084,6 +1106,14 @@ function computeCustomValues(rawCustom, parentCustom, lookupMap, parentCustomCha
     if (kw === 'initial') return undefined;
     return raw;
   };
+  // The kernel adapter takes a Map/plain object, not a callback: materialize
+  // the lookup result for every name in the source cascade map (the only
+  // names the callback can resolve) so resolution stays identical.
+  const vars = new Map();
+  for (const name of source.keys()) {
+    const value = lookup(name);
+    if (value !== undefined && value !== null) vars.set(name, String(value));
+  }
   for (const [name, rawValue] of rawCustom.entries()) {
     const declared = String(rawValue).trim();
     const keyword = declared.toLowerCase();
@@ -1093,7 +1123,7 @@ function computeCustomValues(rawCustom, parentCustom, lookupMap, parentCustomCha
       if (inherited !== undefined) out[name] = inherited;
       continue;
     }
-    const resolved = resolveVars(declared, lookup);
+    const resolved = requireValueCoreAdapter('resolveVars').resolveVars(declared, vars);
     if (resolved === null || resolved === undefined) continue;
     out[name] = String(resolved).trim();
   }
@@ -2119,7 +2149,8 @@ function buildValuesFromV2(words, tables, viewport, box) {
       Object.assign(values, animationLonghandsFromRecords(anim.animations));
       values.animation = recordsAllDefault(anim.animations, isDefaultAnimationRecord)
         ? ''
-        : (serializeAnimationShorthand(roundRecordTimes(anim.animations)) || '');
+        : (requireValueCoreAdapter('serializeAnimationShorthand')
+          .serializeAnimationShorthand(roundRecordTimes(anim.animations)) || '');
     } else {
       values.animation = '';
     }
@@ -2127,7 +2158,8 @@ function buildValuesFromV2(words, tables, viewport, box) {
       Object.assign(values, transitionLonghandsFromRecords(anim.transitions));
       values.transition = recordsAllDefault(anim.transitions, isDefaultTransitionRecord)
         ? ''
-        : (serializeTransitionShorthand(roundRecordTimes(anim.transitions)) || '');
+        : (requireValueCoreAdapter('serializeTransitionShorthand')
+          .serializeTransitionShorthand(roundRecordTimes(anim.transitions)) || '');
     } else {
       values.transition = '';
     }
