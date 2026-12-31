@@ -1,7 +1,7 @@
 // M502 GEOM-1: CSS clip-path <geometry-box> reference-box support end to end.
 //
 // Layers:
-//   1. src/air-style/values.mjs parseClipPath accepts the <geometry-box>
+//   1. the value core adapter parseClipPath accepts the <geometry-box>
 //      keywords (border-box / padding-box / content-box / margin-box /
 //      fill-box / stroke-box / view-box) as a prefix, suffix or bare keyword,
 //      carrying a NON-ENUMERABLE `refBox` keyword (BoxExtras strict contract
@@ -32,7 +32,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
-import { parseClipPath } from '../../src/air-style/values.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import {
   createRenderPlanCoreAdapter,
 } from '../../src/air-runtime/render-plan-core.mjs';
@@ -55,6 +59,16 @@ function instantiate(bytes) {
 }
 
 const V5_CORE = instantiate(V5_WASM);
+const valueCoreAdapter = createValueCoreAdapter({ exports: V5_CORE.exports, memory: V5_CORE.memory });
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
+const parseClipPath = (text, options) => valueCoreAdapter.parseClipPath(text, options);
 
 let nextNodeId = 1;
 function resetIds() {
@@ -226,7 +240,7 @@ function clipRectsByNodeId(out) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. values.mjs parseClipPath geometry-box grammar
+// 1. value core adapter parseClipPath geometry-box grammar
 // ---------------------------------------------------------------------------
 
 test('M502 parseClipPath: geometry-box prefix/suffix/bare keyword with non-enumerable refBox, strict BoxExtras ok', () => {

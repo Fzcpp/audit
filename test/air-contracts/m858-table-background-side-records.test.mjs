@@ -3,7 +3,7 @@
 // token validators, mirroring the real producers:
 // - air-vnode style-grammar.mjs keyword/length grammars + the
 //   CSSStyleDeclaration longhand store (author strings kept verbatim);
-// - air-style values.mjs parseLength grammar for length tokens.
+// - air-style value-core adapter (kernel parseLength grammar) for length tokens.
 // M240 retires the seven names from BOX_EXTRAS_FIELDS: the table record is
 // validated through validateTableStyleRecord (resolver getTableStyle / v2
 // tableStyles row), the background tokens through validateBackgroundSizeRecord
@@ -42,7 +42,11 @@ import {
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { isValidLonghandValue } from '../../src/air-vnode/style-grammar.mjs';
-import { parseLength } from '../../src/air-style/values.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { normalizeBoxExtras } from '../../src/air-runtime/render-plan-style.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
@@ -51,20 +55,26 @@ const VP = { width: 1000, height: 800 };
 const RETIRED_SEVEN = ['tableLayout', 'borderCollapse', 'borderSpacing', 'captionSide', 'emptyCells', 'backgroundSize', 'backgroundPosition'];
 
 const priorInlineProvider = getInlineCoreAdapterProvider();
+const priorValueCoreProvider = getValueCoreAdapterProvider();
 const coreInstance = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))))),
   {},
 );
 const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const valueCoreAdapter = createValueCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const parseLength = (text, options) => valueCoreAdapter.parseLength(text, options);
 
 before(() => {
   setInlineCoreAdapterProvider(inlineAdapter);
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
 });
 afterEach(() => {
   setInlineCoreAdapterProvider(inlineAdapter);
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
 });
 after(() => {
   setInlineCoreAdapterProvider(priorInlineProvider);
+  setValueCoreAdapterProvider(priorValueCoreProvider);
 });
 
 test('M858 keyword tables and defaults mirror the producer vocabularies', () => {

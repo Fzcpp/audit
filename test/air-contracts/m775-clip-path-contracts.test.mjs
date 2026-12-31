@@ -8,6 +8,7 @@
 // turns the strict acceptance and self-check tests red.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import * as air from '../../src/air-contracts/index.mjs';
 import {
@@ -23,9 +24,31 @@ import { validateSideRecordContracts } from '../../src/air-contracts/validate.mj
 import { attachResolvedClipPath } from '../../src/air-assembly/clip-path.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { normalizeStyleRecordV2Only } from '../../src/air-runtime/style-record-v2-normalize.mjs';
-import { parseClipPath } from '../../src/air-style/values.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { normalizeBoxExtras } from '../../src/air-runtime/render-plan-style.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+).exports;
+const adapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => adapter);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
+const parseClipPath = (text, options) => adapter.parseClipPath(text, options);
 
 const VP = { width: 1000, height: 800 };
 const LEN = (value, unit) => ({ type: 'length', value, unit });
