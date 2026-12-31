@@ -24,8 +24,9 @@
 // turns the var tests red (parse null); dropping the inherit-parent fallback
 // in resolveClipPathForBox turns the inherit tests red (null resolution);
 // resolving x% against height (or vice versa) turns every vertex assert red.
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   attachResolvedClipPath,
@@ -34,6 +35,32 @@ import {
   resolveClipPathForBox,
   resolveClipPathString,
 } from '../../src/air-assembly/clip-path.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const VALUE_CORE_INSTANCE = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  ))),
+  {},
+);
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_INSTANCE.exports,
+  memory: VALUE_CORE_INSTANCE.exports.memory,
+});
+let priorValueCoreProvider = null;
+
+before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(VALUE_CORE_ADAPTER);
+});
+
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
+});
 
 const BOX = { x: 0, y: 0, w: 200, h: 120 };
 const CTX = { fontSize: 16, rootFontSize: 16, viewport: { width: 1000, height: 1000 } };
@@ -41,6 +68,22 @@ const VAR_CTX = { ...CTX, vars: { '--cut': '12px' } };
 
 function len(value, unit = 'px', extra = {}) {
   return { type: 'length', value, unit, ...extra };
+}
+
+// Kernel clip-path length records travel through f32: 0.7rem at 16px is 11.2
+// in f64 but 11.199999809265137 as an f32. Compare resolved polygon vertices
+// with an f32-rounding tolerance while keeping the spec literals exact.
+function assertPointsMatchF32(actual, expected, label, eps = 1e-5) {
+  assert.ok(Array.isArray(actual), `${label}: points must be an array`);
+  assert.equal(actual.length, expected.length, `${label}: point count`);
+  for (let i = 0; i < expected.length; i += 1) {
+    for (const axis of ['x', 'y']) {
+      assert.ok(
+        Math.abs(actual[i][axis] - expected[i][axis]) <= eps,
+        `${label}.points[${i}].${axis}: ${actual[i][axis]} != ${expected[i][axis]} (eps ${eps})`,
+      );
+    }
+  }
 }
 
 // The clash .btn shape resolved against a 200x120 box at the origin.
@@ -101,14 +144,14 @@ test('M1259 boxhead var(--cut) with a rem value resolves against rootFontSize', 
   const resolved = resolveClipPathString(BOXHEAD_VAR, BOX, { ...CTX, vars: { '--cut': '0.7rem' } });
   assert.ok(resolved);
   // 0.7rem at 16px root = 11.2px: x = 200 - 11.2 = 188.8, y = 120 - 11.2 = 108.8.
-  assert.deepEqual(resolved.points, [
+  assertPointsMatchF32(resolved.points, [
     { x: 0, y: 0 },
     { x: 188.8, y: 0 },
     { x: 200, y: 11.2 },
     { x: 200, y: 120 },
     { x: 11.2, y: 120 },
     { x: 0, y: 108.8 },
-  ]);
+  ], 'rem cut polygon');
 });
 
 test('M1259 var() fallback resolves when the custom property is absent', () => {

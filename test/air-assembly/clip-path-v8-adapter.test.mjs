@@ -26,7 +26,7 @@
 //      `resolveClipPathForBox` within 1e-3 for polygon / inset / rect / xywh
 //      / circle / ellipse, px/%/em/rem/vw/vh/ch units, affine calc, and
 //      border-/padding-/content-box reference boxes.
-import test, { afterEach } from 'node:test';
+import test, { after, afterEach, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -49,9 +49,33 @@ import {
   resolveClipPathString,
 } from '../../src/air-assembly/clip-path.mjs';
 import { decodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, '..', '..');
+const DIST_V5_PATH = path.join(REPO_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
+const VALUE_CORE_INSTANCE = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(DIST_V5_PATH))),
+  {},
+);
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_INSTANCE.exports,
+  memory: VALUE_CORE_INSTANCE.exports.memory,
+});
+let priorValueCoreProvider = null;
+
+before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(VALUE_CORE_ADAPTER);
+});
+
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
+});
 const ABI_V8_WASM_PATH = process.env.AUDIT_RENDER_ABI_V8_WASM
   || path.join(REPO_ROOT, 'out', 'abi-v8', 'audit_render_plan_kernel.wasm');
 const ABI_V8_SKIP = existsSync(ABI_V8_WASM_PATH)
