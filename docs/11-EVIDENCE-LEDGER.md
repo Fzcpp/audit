@@ -1,8 +1,10 @@
 # 11 · 证据账本：历史参照、M0a/M0b/M1/M2 局部实测、MS1 与持续自治批次证据对照
 
-## 0. 最新证据坐标与未达标总表（2026-12-31，as-of base `452ea28e`；迁移期政策见 ADR-032 / `docs/12` §10）
+## 0. 最新证据坐标与未达标总表（2026-12-31，as-of base `c819601a`；迁移期政策见 ADR-032 / `docs/12` §10）
 
-> **2026-12-31 最新坐标（M500 同步，wave13）**：最新证据为 **§0.1y**（as-of base `452ea28ea3cf56d8a2248fb28e629184234229fb`（本 worktree `git rev-parse HEAD`；同步时 `audit-tower-base` 即本基点，无额外前进），`f34934b6..452ea28e` 为 19 merge + 34 非 merge = 53 提交；已合入 M462/M463/M464/M465/M466/M467/M471/M472/M473/M476/M477/M478/M479/M480/M481/**M482**/**M484**/**M485**/**M496**，**M489/M495 completed 未合入**、M483/M486/M487/M488/M490–M494/M497/M498/M499 在途；产物数字为 `452ea28e` 树实测【代码实证】：**`dist-v5` 2,658,730 B / 242 exports / 0 imports / ABI 5 / caps `0x3fffffe` / `de57ee84…c414`**（**M479 `78626cbd` 重建**，+3,802 B；`.br` 668,578 B `7cfa9c5f…276a`、manifest 1,259 B）**且 v1–v4 也被 M479 r1 `434292e0` 重建**（v1 1,775,858 / v2 2,364,759 / v3 2,410,483 / v4 2,445,210 B，exports 112/159/178/196 与 ABI 1/2/3/4 不变）、style 6 个 dist 重建为 **706,401 / 731,897 / 738,506 / 773,494 / 808,420 / 713,012 B**、layout 同尺寸重建 1,024,806 B（`c5c53c5e…15da`）、render-plan 165,908 B / anim 470,239 B 未变；**`src/air-runtime/render-plan.mjs` 已删**（M482，planner 体迁 `test/air-runtime/oracle/render-plan-oracle.mjs`，`renderPlanMode` kernel-only）；**5 个 namespace adapter + wx loader/build/gate + `render-plan-core` 全部 ABI 5-only**（M484/M485/M496）；**诚实登记红测**：M482 后 `test/` 117 个 `.mjs`（114 个 `.test.mjs`，级联并集 133 个 `.test.mjs`）仍 import 已删模块（实跑 `test/air-render-plan-kernel` 19/0/19）、41 个 `.test.mjs` 含 `renderPlanMode: 'js'`；M484/M485/M496 后实跑 `test/wx-package-gate` **84 / 78 pass / 5 fail / 1 skipped**、`test/platform-wx` **393 / 324 pass / 69 fail / 0 skipped**；**M1 正式 `windowValid=true` 硬门、M2 十五门、M3、L3/L4 均仍未通过/未验，无 L4 主张**；详见 §0.1y 与 `docs/09` §0.1aa）。
+> **2026-12-31 最新坐标（M525 同步，wave14）**：最新证据为 **§0.1z**（as-of base `c819601a57579d198594c7ce3c2496f17480fd40`（本 worktree `git rev-parse HEAD`；同步时 `audit-tower-base` 即本基点，无额外前进），`452ea28e..c819601a` 实测 **85 提交 = 32 merge + 53 非 merge**（`--first-parent` 36 = 32 merge + 4 merge-time integration）；已合入 **M483/M486–M495/M497–M517 + M520**（M516 survey 零 diff；M496 已在 wave13 合入），**M519/M521/M522 completed 未合入**（尖 `64f08f40`/`bd72fc61`/`df743408`）、**M518/M523/M524 在途**；产物数字为 `c819601a` 树实测【代码实证】：**`dist-v5` 2,658,730 B / 242 exports（239 函数 + 3 linker）/ 0 imports / `air_core_abi_version()=5` / caps `0x3fffffe` / `de57ee84…c414`**（**本轮 `crates/audit-core` 零改动**，`.br` 668,578 B `7cfa9c5f…276a`、manifest 1,259 B；v1–v4 字节同 `452ea28e`）、style kernel 新增 3 个默认-off feature dist（`dist-clip-geometry-box` 711,386 / `dist-inline-parse` 800,630 / `dist-values-parse` 714,671 B）、layout 1,024,806 / render-plan 165,908 / anim 470,239 B 未变；**M513 删 v1 80-word StyleRecord 契约**（`style-contract.mjs` 实测 19 exports = `AUX_NONE` + 18 冻结 enum）、**M517 建 v1 style-contract oracle**（627 行）并改指 154 个测试文件（当前 152 个 `.test.mjs` 引用）、**M505 改指 117 个测试文件到 render-plan oracle**（当前 117 个 `.test.mjs` 引用）、**M508/M510 `styleKernelMode`/`renderPlanMode` kernel-only**、**M507/M511/M520 inline/value core adapter 接线与生命周期绑定**、**M512 font-engine 默认消费 Rust text-layout 内核**、**M483/M503 ABI 1–4 硬关**；**诚实登记红债**：15 个测试文件仍从 `src/air-style/resolver.mjs` 导入已删 `readStyle*`（加载即 `SyntaxError`，M522 在途承接）、2 个测试仍 `readFileSync` 已删 `render-plan.mjs`、41 个 `.test.mjs` 含 `renderPlanMode: 'js'`、6 个含 `styleKernelMode: 'js'`、45 个引用 `dist-v4`、4 个含 `abiVersion: 4` mock；**开放缺口**：`getComputedStyle` 缺 5 个 v2 未携带属性（`cursor`/`direction`/`writing-mode`/`word-spacing`/`outline-offset`）、Rust `values.rs` `named_color()` 仅 47/149（缺 102 名，M523 在途）、`dist-v5` 未链 `inline-parse`/`values-parse`；**M1 正式 `windowValid=true` 硬门、M2 十五门、M3、L3/L4 均仍未通过/未验，无 L4 主张**；详见 §0.1z 与 `docs/09` §0.1ab）。
+>
+> **2026-12-31 上一轮坐标（M500 同步，wave13；已被上方 wave14 坐标 supersede，历史快照原文保留）**：最新证据为 **§0.1y**（as-of base `452ea28ea3cf56d8a2248fb28e629184234229fb`（本 worktree `git rev-parse HEAD`；同步时 `audit-tower-base` 即本基点，无额外前进），`f34934b6..452ea28e` 为 19 merge + 34 非 merge = 53 提交；已合入 M462/M463/M464/M465/M466/M467/M471/M472/M473/M476/M477/M478/M479/M480/M481/**M482**/**M484**/**M485**/**M496**，**M489/M495 completed 未合入**、M483/M486/M487/M488/M490–M494/M497/M498/M499 在途；产物数字为 `452ea28e` 树实测【代码实证】：**`dist-v5` 2,658,730 B / 242 exports / 0 imports / ABI 5 / caps `0x3fffffe` / `de57ee84…c414`**（**M479 `78626cbd` 重建**，+3,802 B；`.br` 668,578 B `7cfa9c5f…276a`、manifest 1,259 B）**且 v1–v4 也被 M479 r1 `434292e0` 重建**（v1 1,775,858 / v2 2,364,759 / v3 2,410,483 / v4 2,445,210 B，exports 112/159/178/196 与 ABI 1/2/3/4 不变）、style 6 个 dist 重建为 **706,401 / 731,897 / 738,506 / 773,494 / 808,420 / 713,012 B**、layout 同尺寸重建 1,024,806 B（`c5c53c5e…15da`）、render-plan 165,908 B / anim 470,239 B 未变；**`src/air-runtime/render-plan.mjs` 已删**（M482，planner 体迁 `test/air-runtime/oracle/render-plan-oracle.mjs`，`renderPlanMode` kernel-only）；**5 个 namespace adapter + wx loader/build/gate + `render-plan-core` 全部 ABI 5-only**（M484/M485/M496）；**诚实登记红测**：M482 后 `test/` 117 个 `.mjs`（114 个 `.test.mjs`，级联并集 133 个 `.test.mjs`）仍 import 已删模块（实跑 `test/air-render-plan-kernel` 19/0/19）、41 个 `.test.mjs` 含 `renderPlanMode: 'js'`；M484/M485/M496 后实跑 `test/wx-package-gate` **84 / 78 pass / 5 fail / 1 skipped**、`test/platform-wx` **393 / 324 pass / 69 fail / 0 skipped**；**M1 正式 `windowValid=true` 硬门、M2 十五门、M3、L3/L4 均仍未通过/未验，无 L4 主张**；详见 §0.1y 与 `docs/09` §0.1aa）。
 >
 > **2026-12-31 上一轮坐标（M476 同步，wave12g；已被上方 wave13 坐标 supersede，原文保留）**：最新证据为 **§0.1x**（as-of base `f34934b6e228d9dd9a2c2406483cd45991abd8c5`（worktree 基点，无额外前进），M456/M459/M460/M461 已合入、M462/M463/M464/M467 completed 未合入、M465/M466/M471/M472/M473 在途、M468/M469/M470 survey 已结案；产物数字为 `f34934b6` 树实测，dist 变化为 **3 文件**：`dist-v5` wasm **2,654,928 B / 242 exports / caps `0x3fffffe` / `30d1d84a…3ef7`**（M456 重建）+ `.br` 670,140 B `cbd0f5fc…eda6` + manifest 1,259 B；core v1–v4（v1 1,760,881 / v2 2,358,756 / v3 2,404,605 / v4 2,439,332 B）、layout 1,024,806 B / 37、render-plan 165,908 B / 46、anim 470,239 B / 15、style 6 个 dist 与其余独立 dist 字节未变；**M470 live finding：M464 之后仍有 7 个 namespace adapter  pin `0xfffffe`**（对 `dist-v5` 的 `0x3fffffe` 实测 THROW，M471 承接）；详见 §0.1x 与 `docs/09` §0.1z）。
 >
@@ -354,6 +356,62 @@
 | 在途（未合入 `6ac5cc6`，不预写） | M259（completed，尖 `7e932d1af`，merge-base `7cc924bfb`，S1 adapter+`renderPlanMode` opt-in，8 文件 +4,558/−34）、M260（completed，尖 `37d385175`，merge-base `7cc924bfb`，assembly `styleKernelMode` opt-in，4 文件 +1,767/−29）、M261（completed，尖 `04faff791`，merge-base `6ac5cc6`，core 重建带 M258：v1 1,730,856 / v2 2,303,020 / v3 2,325,915 B，15 文件 +208/−130）、M262（active，尖 `6ac5cc6` 无提交，S2a mirrors/text-shadow halo） | 均经 `git merge-base --is-ancestor`/分支尖复核非 base 祖先（M262 无提交）；分支提交声明数字未复跑、不合入不计完成。 |
 
 - **诚实红线（不变）**：M1 正式 `windowValid=true` 硬门、M2 十五门、M3、L3/L4 均仍未通过/未验；体积/sha 仅 provenance 不换算时延；本任务未跑 cargo/全量 `node --test`/浏览器；「已合入」为 `git log`/祖先关系事实，不冒称运行时全绿或测试全绿；评审/分支声明测试数已标注来源；M235/M237/M253 survey 报告未入库，仅以 tower 台账/收件箱与摘要为准。
+
+### 0.1z 2026-12-31 终态收敛第二十波次同步（wave14）：M483/M486–M495/M497–M517 + M520 已合入（M516 survey 零 diff；M496 已在 wave13 合入），M519/M521/M522 completed 未合入、M518/M523/M524 在途，as-of base `c819601a`，M525 文档同步
+
+> 基点 `audit-tower-base`（worktree 起点）= **`c819601a57579d198594c7ce3c2496f17480fd40`**（本 worktree `git rev-parse HEAD`，merge M520 `feat/assembly-inline-and-value-core-adapter-l`，2026-12-31 13:04:40 +0800 实查）；同步起点为 `452ea28e`（M500 文档同步 as-of）。`git rev-list --count 452ea28e..c819601a` = **85**，`--first-parent` **36 = 32 merge + 4 非 merge**（merge-time integration：`83da3907`/`285f4d81`/`e8432a5f`/`a77d43f2`）。本节产物数字与代码锚点为本任务在该树以 Node `WebAssembly.Module.exports/imports` + 实例化 + `stat` + `sha256` + 源码 grep 实测【代码实证】；合并事实以 `git log --first-parent` 与 `tower.missions`/分支尖实查；本任务未跑 cargo/全量 `node --test`/浏览器（仅 `node --test test/smoke.test.mjs` 6/6 exit 0、`git diff --check`）。
+
+**产物实测（`c819601a` 树，【代码实证】）**：
+
+| 产物 | 字节 / exports | 说明 |
+|---|---|---|
+| 统一核心 `dist-v5`（**未变**） | **2,658,730 B / 242 exports（239 函数 + 3 linker）/ 0 imports / `air_core_abi_version()=5` / `air_core_capabilities()=0x3fffffe` / handoff abi 1**，sha256 `de57ee8495c27da6afa77321e0a19a7827424189a7c7464478074bbd1476c414`、`.br` 668,578 B `7cfa9c5f…276a`、manifest 1,259 B（ratio 0.2515） | **`git diff 452ea28e..c819601a -- crates/audit-core/` 为空**；实测已链 `text-layout`（7 个 `air_layout_text_*`、abi 1）、`selector-parse`（abi 1）、`selector-query`（5 导出、abi 1）、`sticky-v1`、`svg-query`、`atlas-plan`；**未链 `inline-parse`/`values-parse`**（探针：真实 `dist-v5` 建 `createInlineCoreAdapter`/`createValueCoreAdapter` 均抛 typed `MISSING_EXPORTS`） |
+| 核心 v1–v4（**未变**） | 1,775,858 / 2,364,759 / 2,410,483 / 2,445,210 B（112/159/178/196 exports，ABI 1/2/3/4） | 字节同 `452ea28e`；JS 侧已拒 ABI 1–4（M483/M503） |
+| style kernel 新增 3 个默认-off feature dist | `dist-clip-geometry-box` **711,386 B / 21 exports**、`dist-inline-parse` **800,630 B / 29**、`dist-values-parse` **714,671 B / 29**（均 `air_style_abi_version()=1`） | 既有 6 个 dist 未变；探针：`dist-inline-parse` 可建 inline adapter、`dist-values-parse` 可建 value adapter |
+| layout / render-plan / anim（**未变**） | 1,024,806 B / 37；165,908 B / 46；470,239 B / 15 | M488 `abi-v12`、M506 `abi-v13` 为默认-off 内核切片 |
+
+**合并事实对照（`452ea28e..c819601a`，32 merge，由旧到新；全部【代码实证】）**：
+
+| 主题 | 任务 / merge | 证据与边界 |
+|---|---|---|
+| PARSE-1d style kernel `values-parse` ABI | M489 `6af44db4` | `values_parse.rs` + `dist-values-parse` 714,671 B / 29，默认-off |
+| S5-7d 退役 legacyWasm + tools pin `dist-v5` | M486 `369157cb` | `assembly.mjs`/`boot.mjs` 拒 `legacyWasm`/`layoutWasmUrl`；`tools/browser-adapter`、`air-sample-runner` pin ABI 5 |
+| style v2 emitter 只读 computedBag | M495 `34da40ee` | `style-record-v2-emit.mjs` 删 v1 slot bridge |
+| PARSE-1b 离线 bake selector 走 Rust 内核 | M487 `40e82253` | `tools/air-compiler/{bake-rules,rule-adapter}.mjs` |
+| S6-5d layout engine v1 reader 移除 | M491 `20e26570` | `rust-layout.mjs:190` `CORE_ABI_VERSIONS=[5]` |
+| style-core selector parse fail-closed | M499 `537db203` | `style-core-adapter.mjs:933` kernel-only、无 JS 回退 |
+| S6-5c resolver 移除 v1 record 分配 | M494 `2392f128` | `resolver.mjs:8089/8809` 只回 `styles: null` + `stylesV2` |
+| wave13 文档同步 | M500 `d0caa7c0` | 上一轮 as-of `452ea28e`（§0.1y） |
+| S5-7a 退役 core ABI 1–4 JS profiles | M483 `343c88bb` | `core-loader.mjs` 单 ABI 5 profile（239 required / 242 allowed / `0x3fffffe`） |
+| COMP-1b render `abi-v12` conic 表 | M488 `50e31817` | 默认-off 切片 |
+| S6-5d webhost computed-style v2-only | M493 `06d0b69b` | `computed-style.mjs` 只读 v2 行 |
+| S6-5d svg/pseudo/weblayout v1 reader 移除 | M492 `065642b6` | `src/air-svg/*` + assembly/web-boot |
+| PARSE-1c inline CSSOM parse + shorthand ABI | M501 `5092a8eb` | `inline.rs`/`inline_grammar.rs`（149 named colors 表）+ `dist-inline-parse` |
+| PARSE-1a query selector kernel parse | M497 `6618a7a8` | `src/air-vnode/*` 走内核解析 |
+| S6-5d runtime v1 slot reader 移除 | M498 `5a98e7b9` | `runtime.mjs` v2-only |
+| 测试 import 改指 render-plan oracle | M505 `017fea4b` | **117 文件（114 个 `.test.mjs` + 3 helper）** → `test/air-runtime/oracle/render-plan-oracle.mjs`（5,453 行 / 270,295 B）；当前 117 个 `.test.mjs` 引用 |
+| S5-7a Web boot 仅 ABI 5 | M503 `7bdf5295` | `src/air-web-boot/boot.mjs` |
+| assembly 退役 `styleKernelMode 'js'` | M508 `4e8bbc23` | `assembly.mjs:410` 仅 `'kernel'`，`'js'` 抛 `INVALID_OPTIONS`；`STYLE_KERNEL_MODE_JS` 仅历史导出 |
+| 清 dead v1 `readStyle` re-export | M509 `9f3efc65` | `resolver.mjs`/`air-svg` 0 处 `readStyle*` 导出 |
+| S6-5d input/transform v1 reader 移除 | M490 `23142c84` | `air-input/{hit-test,hit1-pack}.mjs` 读 v2 |
+| boot/wx-air-boot 入口拒 `'js'` | M510 `8dfae037` | `boot.mjs:983-994` |
+| COMP-1d render `abi-v13` group bounds | M506 `a84dc71f` | 默认-off 切片 |
+| 删 v1 StyleRecord 契约 | **M513 `c91f6180`** | `style-contract.mjs` 4 文件 +242/−550；实测 19 exports = `AUX_NONE` + 18 冻结 enum，`STYLE_STRIDE_U32`/`readStyle*`/`writeStyle*` 0 处；新 `v1-style-contract-deleted.test.mjs` |
+| PARSE-1d values-parse core adapter | M511 `ce39834e` | 新 `src/air-style/value-core-adapter.mjs`（52,485 B） |
+| PARSE-1c inline core adapter + style 接线 | M507 `8df967ca` | 新 `src/air-vnode/inline-core-adapter.mjs`（25,821 B）；`style.mjs:857/921` fail-closed 委托 |
+| 共享测试 helper 加载 `dist-v5` | M515 `334af332` | `test/air-web-boot/helpers.mjs` 等 3 文件 |
+| GEOM clip `refBox` 内核路径 | M502 `e2d63231` | `style-record-v2-emit.mjs:3071` WeakMap `setClipShapeRefBoxMeta`；`values.mjs:4890` 非枚举 `refBox` |
+| style v2 word 85 `vertical-align` | M504 `280ec298` | `style-record-v2-emit.mjs` |
+| style kernel `clip-path <geometry-box>` | M514 `1c81ce87` | `clip_geometry_box.rs` + `dist-clip-geometry-box` 711,386 B / 21 |
+| TEXT-1 font-engine 默认消费 text-layout 内核 | M512 `bbdd7c6b` | `font-engine.mjs:1975`；`textLayoutKernel: null/false` 可关 |
+| v1 style-contract oracle + 测试改指 | **M517 `8a89f2ef`** | 新 `test/air-contracts/oracle/v1-style-contract-oracle.mjs`（627 行 / 21,838 B）；154 文件（152 `.test.mjs` + 2 helper）改指；当前 152 个 `.test.mjs` 引用 |
+| assembly inline/value provider 生命周期绑定 | **M520 `c819601a`** | `assembly.mjs:2549` `bindCoreAdapterProviders`（`:4217` 构造成功后安装、dispose 回滚）；新 `inline-value-core-provider-wiring.test.mjs` 380 行 |
+
+- **资产计数（`c819601a` 实测）【代码实证】**：`src/` **25 目录 / 197 个 `.mjs`**（`452ea28e` 195；+2 新文件、0 删除；0 个 `node:` 导入）、`tools/` **34 目录 / 232 文件**（9 文件修改）、`test/` **69 子目录 + `smoke.test.mjs`**（**1,432 个 `.test.mjs` / 1,487 个 `.mjs`**；+29 = 28 个 `.test.mjs` + 1 oracle，0 删除；顶层 `^test(` 16,377）、`reports/` 23 / 278、`docs/` 17 篇、`crates/` 11 个 crate。
+- **oracle 策略（【代码实证】）**：v1 StyleRecord 契约删除后，历史测试仍读 80-word 槽位的场景迁到**独立 oracle 文件**（`test/air-contracts/oracle/v1-style-contract-oracle.mjs`，M517）与 render-plan JS planner oracle（`test/air-runtime/oracle/render-plan-oracle.mjs`，M482/M505）；`src/` 不再保留 v1 兼容层，oracle 只服务测试。
+- **在途（未合入 `c819601a`）**：**M519**（`completed`，尖 `64f08f40`）、**M521**（`completed`，尖 `bd72fc61`）、**M522**（`completed`，尖 `df743408`，改指 15 个 `resolver.mjs` `readStyle*` 测试到 v1 oracle）均不在祖先内；**M518**（core ABI5 原子链接 render `abi-v13` + style values/inline）、**M523**（补齐 Rust 149 named colors）、**M524**（`abi-v13` group bounds 接线）、M526（survey）`active`、M527/M528 `planned`，分支尖无自有提交。
+- **红债 / 开放缺口（本任务实测与静态扫描，【代码实证】）**：① 15 个测试文件仍从 `src/air-style/resolver.mjs` 导入已删 `readStyle*`（探针实测 `SyntaxError`，M522 在途）；② 2 个测试仍 `readFileSync` 已删 `src/air-runtime/render-plan.mjs`；③ 41 个 `.test.mjs` 含 `renderPlanMode: 'js'`、6 个含 `styleKernelMode: 'js'`、45 个引用 `dist-v4`、4 个含 `abiVersion: 4` mock；④ `getComputedStyle` 缺 5 个 v2 未携带属性（`cursor`/`direction`/`writing-mode`/`word-spacing`/`outline-offset`；`computed-style.mjs:1933/2122` 硬编码回初始值）；⑤ Rust `values.rs` `named_color()` 仅 47/149（缺 102 名，M523 在途）；⑥ `dist-v5` 未链 `inline-parse`/`values-parse`；`selector-query` 已链且 `createQueryCoreAdapter` 实测绑定成功（`boot.mjs:6739` 注入 `doc.setQueryCoreProvider`）。
+- **诚实红线（不变，【未证实待验】）**：**M1 正式 `windowValid=true` 硬门、M2 十五门、M3、L3 模拟器/L4 真机均仍未通过/未验**；本任务为纯文档同步，未跑 cargo/全量 `node --test`/浏览器；wasm 字节/sha 仅 provenance；「已合入」为 `git log`/祖先关系事实，不冒称运行时全绿或正式门通过；ADR-032 延后稳定化阶段统一恢复。
 
 ### 0.1y 2026-12-31 终态收敛第十九波次同步（wave13）：M462/M463/M464/M465/M466/M467/M471/M472/M473/M476/M477/M478/M479/M480/M481/M482/M484/M485/M496 已合入，M489/M495 completed 未合入、M483/M486/M487/M488/M490–M494/M497/M498/M499 在途，as-of base `452ea28e`，M500 文档同步
 
