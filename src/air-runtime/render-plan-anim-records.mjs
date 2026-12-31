@@ -7,12 +7,6 @@
 import { BORDER_STYLE, VISIBILITY } from '../air-contracts/style-contract.mjs';
 import { createAnimTransitionRegistry, isAnimKernelAdapter, resolveAnimKernelAdapter } from './anim-kernel-adapter.mjs';
 import {
-  evaluateTimingFunction,
-  expandShorthand,
-  resolveLength,
-  sampleAnimationProgress,
-} from '../air-style/values.mjs';
-import {
   splitTopLevel,
   splitValueTokens,
 } from '../air-style/value-tokenize.mjs';
@@ -64,6 +58,42 @@ function requireValueCoreAdapter(operation) {
 
 function rethrowValueCoreAdapterError(error) {
   if (error instanceof ValueCoreAdapterError) throw error;
+}
+
+function resolveLengthViaValueCore(len, ctx) {
+  const options = {};
+  if (ctx && typeof ctx === 'object') {
+    if (typeof ctx.parentFontSize === 'number' && Number.isFinite(ctx.parentFontSize)) {
+      options.parentFontSize = ctx.parentFontSize;
+    }
+    if (typeof ctx.rootFontSize === 'number' && Number.isFinite(ctx.rootFontSize)) {
+      options.rootFontSize = ctx.rootFontSize;
+    }
+    if (ctx.viewport && typeof ctx.viewport === 'object') {
+      const vw = Number(ctx.viewport.width);
+      const vh = Number(ctx.viewport.height);
+      options.viewport = {
+        width: Number.isFinite(vw) ? vw : 0,
+        height: Number.isFinite(vh) ? vh : 0,
+      };
+    }
+    if (typeof ctx.percentBase === 'number' && Number.isFinite(ctx.percentBase)) {
+      options.percentBase = ctx.percentBase;
+    }
+  }
+  return requireValueCoreAdapter('resolveLength').resolveLength(len, options);
+}
+
+function expandShorthandViaValueCore(prop, value) {
+  return requireValueCoreAdapter('expandShorthand').expandShorthand(prop, value);
+}
+
+function evaluateTimingFunctionViaValueCore(spec, progress) {
+  return requireValueCoreAdapter('evaluateTimingFunction').evaluateTimingFunction(spec, progress);
+}
+
+function sampleAnimationProgressViaValueCore(spec, elapsedMs) {
+  return requireValueCoreAdapter('sampleAnimationProgress').sampleAnimationProgress(spec, elapsedMs);
 }
 
 
@@ -170,8 +200,8 @@ function expandFourTokens(raw) {
 
 // Extract one side's border color/width for a keyframe block, expanding `border-color` (1-4
 // values, local because air-style TRBL_SHORTHANDS omits border-color) and `border` /
-// `border-<side>` shorthands via air-style `expandShorthand`. Explicit longhand keys on the
-// same block win over shorthand expansion.
+// `border-<side>` shorthands via the value core adapter's `expandShorthand`. Explicit longhand
+// keys on the same block win over shorthand expansion.
 function keyframeBorderSideValue(decls, side, kind) {
   if (!decls || typeof decls !== 'object') return undefined;
   const sideProp = `border-${side}-${kind}`;
@@ -187,7 +217,7 @@ function keyframeBorderSideValue(decls, side, kind) {
   const allShorthand = animatedPropertyValue(decls, 'border');
   const chosen = sideShorthand !== undefined ? sideShorthand : allShorthand;
   if (typeof chosen === 'string') {
-    const props = expandShorthand(sideShorthand !== undefined ? `border-${side}` : 'border', chosen);
+    const props = expandShorthandViaValueCore(sideShorthand !== undefined ? `border-${side}` : 'border', chosen);
     if (props && props[sideProp] !== undefined) return props[sideProp];
   }
   return undefined;
@@ -247,7 +277,7 @@ function parseAnimatedLengthPx(raw, lengthCtx) {
     return null;
   }
   if (!len) return null;
-  const px = resolveLength(len, lengthCtx || {});
+  const px = resolveLengthViaValueCore(len, lengthCtx || {});
   return px !== null && Number.isFinite(px) ? Math.max(0, px) : null;
 }
 
@@ -350,7 +380,7 @@ function keyframeBorderSideStyle(decls) {
   const allShorthand = animatedPropertyValue(decls, 'border');
   const chosen = sideShorthand !== undefined ? sideShorthand : allShorthand;
   if (typeof chosen === 'string') {
-    const props = expandShorthand(sideShorthand !== undefined ? 'border-top' : 'border', chosen);
+    const props = expandShorthandViaValueCore(sideShorthand !== undefined ? 'border-top' : 'border', chosen);
     if (props && props['border-top-style'] !== undefined) return props['border-top-style'];
   }
   return undefined;
@@ -374,7 +404,7 @@ function extractBackgroundColorDecl(decls) {
   if (direct !== undefined) return direct;
   const bg = animatedPropertyValue(decls, 'background');
   if (typeof bg === 'string') {
-    const expanded = expandShorthand('background', bg);
+    const expanded = expandShorthandViaValueCore('background', bg);
     if (expanded && expanded['background-color'] !== undefined) return expanded['background-color'];
   }
   return undefined;
@@ -807,16 +837,18 @@ export function hasRunningAnimationRecord(style, keyframesOf, elapsedMs, overrid
 function sampleRecordAtElapsed(spec, elapsedMs) {
   let sampled = null;
   try {
-    sampled = sampleAnimationProgress(spec, elapsedMs);
-  } catch (_sampleError) {
+    sampled = sampleAnimationProgressViaValueCore(spec, elapsedMs);
+  } catch (sampleError) {
+    rethrowValueCoreAdapterError(sampleError);
     sampled = null;
   }
   if (!sampled || !Number.isFinite(sampled.progress)) return null;
   const easeWith = (timingFunction, local) => {
     try {
-      const evaluated = evaluateTimingFunction(timingFunction, local);
+      const evaluated = evaluateTimingFunctionViaValueCore(timingFunction, local);
       return Number.isFinite(evaluated) ? evaluated : null;
-    } catch (_timingError) {
+    } catch (timingError) {
+      rethrowValueCoreAdapterError(timingError);
       return null;
     }
   };
@@ -886,7 +918,7 @@ function sampleRecordAtElapsed(spec, elapsedMs) {
  * only parity/oracle tests import this function. String shadow, color, length,
  * animation-shorthand and transition-shorthand values parse kernel-only through
  * the bound value core adapter (`resolveValueCoreAdapter()`); an unbound adapter
- * or kernel fault throws `ValueCoreAdapterError` (never a values.mjs fallback).
+ * or kernel fault throws `ValueCoreAdapterError`.
  *
  * @param {{ style: object, keyframesOf?: *, getKeyframes?: *, timeMs: number, startMs?: number, viewport?: object, rootFontSize?: number, sideTables?: object, staticTransform?: *, recordElapsedMs?: Array<number|null> }} input
  * @returns {object|null}
@@ -1389,8 +1421,9 @@ function sampleTransitionTrack(kind, track, nowMs) {
   const progress = track.durationMs > 0 ? elapsed / track.durationMs : 1;
   let eased = null;
   try {
-    eased = evaluateTimingFunction(track.timingFunction, progress);
-  } catch (_transitionTimingError) {
+    eased = evaluateTimingFunctionViaValueCore(track.timingFunction, progress);
+  } catch (transitionTimingError) {
+    rethrowValueCoreAdapterError(transitionTimingError);
     eased = null;
   }
   if (!Number.isFinite(eased)) eased = progress;

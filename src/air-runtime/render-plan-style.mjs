@@ -23,9 +23,6 @@ import {
 import { SIDE_TABLE_REF_WORD } from '../air-contracts/style-side-tables-core.mjs';
 
 import {
-  resolveLength,
-} from '../air-style/values.mjs';
-import {
   splitTopLevel,
   splitValueTokens,
 } from '../air-style/value-tokenize.mjs';
@@ -91,9 +88,8 @@ export { OBJECT_FIT, backdropBlurFromFilterChain, formatFontFamilyList, normaliz
 // M521 / M546 / M564: color, length, shadow-list and font-style values parse
 // through the Rust kernel via the bound value-core adapter only (null for
 // invalid CSS, decoded value otherwise); typed ValueCoreAdapterError throws
-// propagate unchanged. Kernel-only (fail closed, no values.mjs parser
-// fallback): when no adapter is bound, `requireValueCoreAdapter` throws
-// ValueCoreAdapterError.
+// propagate unchanged. Kernel-only (fail closed, no JS parser fallback): when
+// no adapter is bound, `requireValueCoreAdapter` throws ValueCoreAdapterError.
 function requireValueCoreAdapter(operation) {
   const adapter = resolveValueCoreAdapter();
   if (adapter === null || adapter === undefined) {
@@ -139,6 +135,30 @@ function parseLengthViaValueCore(text) {
   const out = { value: parsed.value, unit: parsed.unit };
   if (parsed.expression !== undefined) out.expression = parsed.expression;
   return out;
+}
+
+function resolveLengthViaValueCore(len, ctx) {
+  const options = {};
+  if (ctx && typeof ctx === 'object') {
+    if (typeof ctx.parentFontSize === 'number' && Number.isFinite(ctx.parentFontSize)) {
+      options.parentFontSize = ctx.parentFontSize;
+    }
+    if (typeof ctx.rootFontSize === 'number' && Number.isFinite(ctx.rootFontSize)) {
+      options.rootFontSize = ctx.rootFontSize;
+    }
+    if (ctx.viewport && typeof ctx.viewport === 'object') {
+      const vw = Number(ctx.viewport.width);
+      const vh = Number(ctx.viewport.height);
+      options.viewport = {
+        width: Number.isFinite(vw) ? vw : 0,
+        height: Number.isFinite(vh) ? vh : 0,
+      };
+    }
+    if (typeof ctx.percentBase === 'number' && Number.isFinite(ctx.percentBase)) {
+      options.percentBase = ctx.percentBase;
+    }
+  }
+  return requireValueCoreAdapter('resolveLength').resolveLength(len, options);
 }
 
 // M1474: CSS `mix-blend-mode` / `isolation` group isolation. The accepted
@@ -495,8 +515,9 @@ function parseRadiusLengthToken(token, percentBase, lengthCtx) {
   if (needsBase && !(percentBase > 0)) return null;
   let px = null;
   try {
-    px = resolveLength(len, { ...(lengthCtx || {}), percentBase });
-  } catch (_radiusResolveError) {
+    px = resolveLengthViaValueCore(len, { ...(lengthCtx || {}), percentBase });
+  } catch (radiusResolveError) {
+    if (radiusResolveError instanceof ValueCoreAdapterError) throw radiusResolveError;
     return null;
   }
   return px !== null && Number.isFinite(px) ? Math.max(0, px) : null;
@@ -1197,7 +1218,7 @@ function parseDecorationLengthToken(token, fontSize, rootFontSize, options = {})
     if (!t || t === 'auto' || t === 'from-font') return null;
     const len = parseLengthViaValueCore(t);
     if (!len || len.unit === 'auto' || len.unit === 'none') return null;
-    value = resolveLength(len, {
+    value = resolveLengthViaValueCore(len, {
       parentFontSize: fontSize,
       rootFontSize,
       percentBase: fontSize,
