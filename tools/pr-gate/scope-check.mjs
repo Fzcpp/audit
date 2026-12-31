@@ -1,9 +1,9 @@
 // PR scope-guard：比对 PR diff 文件清单与 PR 正文声明的 Scope。
 //
-// 双调用形态（仓库根相对路径入参可配置）：
-// - 内层仓 Fzcpp/audit（同步后最终形态）：仓库根即 audit 根，路径写 src/**、tools/**；
-// - 外层 tower 仓：仓库根在 audit/ 的上一级，路径写 audit/src/** 等价，
-//   本脚本在比对前会归一化去掉开头的 `audit/` 前缀再匹配。
+// 路径口径（ADR-027/ADR-033 仓根即 audit 内容根）：
+// - 改动文件与声明 glob 一律使用仓库根相对路径（src/**、tools/** 等），无外层前缀；
+// - 归一化只做斜杠/分隔符规范化，绝不剥离 `audit/`（若路径带 `audit/`，它就是字面目录名，按原样匹配）；
+// - `..` 路径段与绝对路径一律拒绝（fail-closed）。
 //
 // 纯函数（parseDeclaredScope / checkScope）不做任何 I/O，可被单测直接 import；
 // CLI 入口只负责取数（--files / --body-file / --scope / 环境变量）与退出码。
@@ -34,10 +34,15 @@ const normalizePath = (p) => String(p ?? '')
   .replace(/\/{2,}/g, '/')
   .trim();
 
-// 去掉外层仓调用时带的 `audit/` 前缀，使两种调用形态得到同一仓库根相对路径。
-export const stripAuditPrefix = (p) => {
+// 仅做仓库根相对路径规范化，不剥离任何前缀；`audit/` 若出现仅作字面目录名原样保留。
+// 保留导出别名以兼容既有 import，语义等同 normalizePath。
+export const stripAuditPrefix = (p) => normalizePath(p);
+
+const isUnsafeRepoPath = (p) => {
   const normalized = normalizePath(p);
-  return normalized.startsWith('audit/') ? normalized.slice('audit/'.length) : normalized;
+  return normalized.startsWith('/')
+    || /^[A-Za-z]:/.test(normalized)
+    || normalized.split('/').includes('..');
 };
 
 // 把 glob（含 **、*、?）转成锚定首尾的 RegExp；不写 glob 库，保持零依赖（【代码实证】本仓零外部依赖）。
@@ -105,9 +110,13 @@ export const checkScope = ({ changedFiles = [], declaredScope = [] } = {}) => {
   const unmatched = files.filter(
     (file) => !declared.some((pattern) => globToRegExp(pattern).test(file)),
   );
+  const unsafeFiles = files.filter(isUnsafeRepoPath);
+  const unsafeDeclared = declared.filter(isUnsafeRepoPath);
   const violations = [];
   if (!files.length) violations.push('changedFiles 为空：未取到 PR diff 文件清单，视为取数失败，不予放行');
   if (!declared.length) violations.push('declaredScope 为空：PR 正文缺少 Scope 段声明（或声明不可解析），请按模板补齐后重跑');
+  for (const f of unsafeFiles) violations.push(`非法路径 ${f}：拒绝含 '..' 路径段或绝对路径`);
+  for (const p of unsafeDeclared) violations.push(`非法声明路径 ${p}：Scope 声明不得含 '..' 路径段或绝对路径`);
   return { ok: violations.length === 0 && unmatched.length === 0 && pollution.length === 0, violations, unmatched, pollution };
 };
 

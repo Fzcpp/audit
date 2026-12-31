@@ -1,7 +1,6 @@
 # CODEOWNERS — 路径分工占位（第一阶段）
 #
-# 路径写法以内层仓 Fzcpp/audit 仓库根为准（src/**、tools/**、test/**）。
-# 同步到外层 tower 仓时整体位于 audit/ 前缀之下（audit/src/** 等价）。
+# 路径写法以仓库根为准（仓根即 audit 内容根，ADR-027/ADR-033）：/src/、/tools/、/test/。
 #
 # 第一阶段为单 owner 占位：全部路径归 @Fzcpp，作用是先行声明评审归属与
 # 分工边界。待引入独立 bot/评审账号后，再按模块拆分到具体 reviewer，

@@ -28,7 +28,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const hereDir = dirname(fileURLToPath(import.meta.url)); // tools/pr-gate
-const auditRoot = resolve(hereDir, '..', '..'); // audit 根（内层仓仓库根；外层仓为 audit/）
+const auditRoot = resolve(hereDir, '..', '..'); // 仓库根（仓根即 audit 内容根）
 
 // 显式 crate -> 定向测试映射（M217 枚举 crates/ 下全部 crate 后逐项登记，不再用通配兜底）。
 // testDirs 必须指向仓库真实存在且含 *.test.mjs 的 test/ 子目录；cargoTestArgs 是 `cargo` 之后的参数
@@ -45,10 +45,11 @@ export const CRATE_TEST_MAP = Object.freeze({
     cargoTestArgs: Object.freeze(['test', '--offline', '--locked', '--manifest-path', 'crates/audit-arena/Cargo.toml']),
   }),
   'audit-core': Object.freeze({
-    // 统一核心聚合 layout/style/render/font 四命名空间：自身门（air-kernel-core +
-    // air-core-gate）之外连带 style/render 两域测试（M150）；dist-v2/** 同属本 crate，一并覆盖。
+    // 统一核心聚合 layout/style/render/font 等命名空间：自身门（air-kernel-core +
+    // air-core-gate）之外连带 style/render 两域测试；dist-v5/** 同属本 crate，一并覆盖。
+    // cargo test 显式带 --features abi-v5（默认 features=[] 是已退役 ABI 1 profile）。
     testDirs: Object.freeze(['air-core-gate', 'air-kernel-core', 'air-render-plan-kernel', 'air-style-kernel']),
-    cargoTestArgs: Object.freeze(['test', '--offline', '--locked', '--manifest-path', 'crates/audit-core/Cargo.toml']),
+    cargoTestArgs: Object.freeze(['test', '--offline', '--locked', '--features', 'abi-v5', '--manifest-path', 'crates/audit-core/Cargo.toml']),
   }),
   'audit-font-metrics': Object.freeze({
     testDirs: Object.freeze(['air-font']),
@@ -86,7 +87,7 @@ export const CRATE_TEST_MAP = Object.freeze({
 });
 
 // 跨模块定向补充映射（M282）：默认目录映射只按源/工具目录同名解析测试目录，跨目录消费方与
-// 契约测试（如 Core ABI v3 handoff 注册表被 bridge/layout 测试直接 import、统一核心命名空间
+// 契约测试（如统一核心 handoff 注册表被 bridge/layout 测试直接 import、统一核心命名空间
 // 适配器在 *-kernel 测试目录、wx 宿主源码测试集中在 test/platform-wx、无同名测试目录的
 // tools/wx-build 与 tools/mountir）会漏跑。本表按精确源文件路径或目录前缀（`.../**`）追加
 // 额外测试目标（test/ 下相对路径：目录名或具体 *.test.mjs 文件），与默认映射取并集。
@@ -134,11 +135,9 @@ export const PATH_TEST_MAP = Object.freeze({
   ]),
 });
 
-const stripAuditPrefix = (p) => {
-  const normalized = String(p ?? '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/{2,}/g, '/').trim();
-  // 外层仓调用时文件清单可能带 audit/ 前缀；内层仓根相对路径不带。两种形态统一归一化。
-  return normalized.startsWith('audit/') ? normalized.slice('audit/'.length) : normalized;
-};
+// 仓根即 audit 内容根（ADR-027/ADR-033）：只做分隔符规范化，绝不剥离 `audit/` 字面目录名。
+const normalizeRepoPath = (p) =>
+  String(p ?? '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/{2,}/g, '/').trim();
 
 const listTestFiles = (dir) => {
   if (!existsSync(dir)) return [];
@@ -164,7 +163,7 @@ export const resolveCargoTests = ({ changedFiles = [] } = {}) => {
   const crates = new Set();
   const unknown = new Set();
   for (const raw of changedFiles) {
-    const file = stripAuditPrefix(raw);
+    const file = normalizeRepoPath(raw);
     const [head, second] = file.split('/');
     if (head !== 'crates' || !second || second.includes('.')) continue;
     if (Object.hasOwn(CRATE_TEST_MAP, second)) crates.add(second);
@@ -223,7 +222,7 @@ export const resolveDirectedTests = ({ changedFiles = [], testRoot } = {}) => {
   const extraFiles = new Set();
   const unmapped = [];
   for (const raw of changedFiles) {
-    const file = stripAuditPrefix(raw);
+    const file = normalizeRepoPath(raw);
     if (!file) continue;
     const segments = file.split('/');
     const [head, second] = segments;
