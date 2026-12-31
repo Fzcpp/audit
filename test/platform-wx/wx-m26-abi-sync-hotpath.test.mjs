@@ -58,16 +58,18 @@ test('M26/M223/M232/M256/M386/M446: the audit-core profiles match the committed 
     'core dist must stay import-free (0 imports)',
   );
   const distNames = distExports(CORE_DIST);
+  assert.equal(distNames.length, 322, 'committed dist-v5 exports 322 names');
+  assert.equal(AUDIT_CORE_EXPORTS.length, 322, 'pinned audit-core surface is 322 exports');
   for (const name of AUDIT_CORE_V5_REQUIRED_EXPORTS) assert.ok(distNames.includes(name), 'committed dist-v5 carries required export ' + name);
   for (const name of distNames) assert.ok(AUDIT_CORE_V5_EXPORTS.includes(name), 'committed dist-v5 export ' + name + ' is inside the pinned allowed surface');
   assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core']);
   assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, AUDIT_CORE_EXPORTS.length);
-  assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, 300);
+  assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, 322);
   assert.equal(WASM_EXPORT_PROFILES['audit-core'].requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 298);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 322);
   assert.equal(AUDIT_CORE_V5_EXPORTS, AUDIT_CORE_EXPORTS);
   assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS, AUDIT_CORE_REQUIRED_EXPORTS);
-  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 298);
+  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 322);
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_layout_set_tree_flat_styles'));
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_layout_register_font_asset'));
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_core_abi_version'));

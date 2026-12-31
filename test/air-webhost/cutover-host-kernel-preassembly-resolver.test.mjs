@@ -164,9 +164,15 @@ test('HOSTKR host-owned pre-assembly resolver drives air_style_resolve on real d
     assert.equal(core.calls.sessionNew, 1, 'session reused across all host-owned queries');
     assert.deepEqual(
       Object.keys(core.exports).filter((key) => key.includes('style') && key.includes('resolve')).sort(),
-      ['air_style_resolve'],
-      'the kernel resolve export on dist-v5 is air_style_resolve',
+      [
+        'air_style_resolve',
+        'air_style_value_resolve_clip_path',
+        'air_style_value_resolve_length',
+        'air_style_value_resolve_vars',
+      ],
+      'the kernel style-resolve exports on dist-v5 are air_style_resolve plus the three M142 value-kernel resolve exports',
     );
+    assert.equal(typeof core.exports.air_style_resolve, 'function', 'the kernel resolve export on dist-v5 is air_style_resolve');
   } finally {
     host.dispose();
   }
