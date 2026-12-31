@@ -1,6 +1,8 @@
 /**
- * Node harness for the `audit-anim-kernel` wasm artifact
- * (`crates/audit-anim-kernel/dist/audit_anim_kernel.wasm`, 0 imports).
+ * Node harness for the unified core `air_anim_*` wasm exports
+ * (`crates/audit-core/dist-v5/audit_core.wasm`, 0 imports; resolved through
+ * `CORE_WASM_RELATIVE_PATH` — the standalone `crates/audit-anim-kernel/dist`
+ * artifact is retired).
  *
  * Test-only helper (reads the wasm file through node:fs) that drives the
  * `air_anim_*` exports with the M199 §6 ABI:
@@ -16,11 +18,12 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
+import { CORE_WASM_RELATIVE_PATH } from '../../src/air-kernel-core/core-loader.mjs';
 import { encodeUst1, decodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
 
 export const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-anim-kernel/dist/audit_anim_kernel.wasm', import.meta.url),
+  new URL(`../../${CORE_WASM_RELATIVE_PATH}`, import.meta.url),
 );
 
 export const STATUS_OK = 0;
