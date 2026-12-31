@@ -3,15 +3,53 @@ import assert from 'node:assert/strict';
 
 import { createAirWebHost, createResizeObserverService } from '../../src/air-webhost/index.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 function makeResolver(cssTexts) {
   const compiled = compileCssTextsToRules(cssTexts);
-  const resolver = new StyleResolver();
-  resolver.setRules(compiled.rules);
-  resolver.setKeyframes(compiled.keyframes || []);
-  return resolver;
+  const harness = createKernelTestHarness(compiled.rules);
+  const fallbackViewport = { width: 800, height: 600 };
+  const resolveOptionsOf = (options) => ({
+    viewport: options && options.viewport && typeof options.viewport === 'object'
+      ? options.viewport
+      : fallbackViewport,
+    allowNodeErrors: true,
+  });
+  const rootOf = (node) => {
+    let cur = node;
+    let top = node;
+    const seen = new Set();
+    while (cur && typeof cur === 'object' && !seen.has(cur)) {
+      seen.add(cur);
+      top = cur;
+      if (!cur.parentNode) break;
+      cur = cur.parentNode;
+    }
+    return top;
+  };
+  return {
+    get styleKernelMode() { return 'kernel'; },
+    get kernelFacade() { return harness.kernel; },
+    resolveTree: (root, opts) => harness.resolveTree(root, resolveOptionsOf(opts)),
+    resolveNode: (node, opts) => {
+      harness.resolveTree(rootOf(node), resolveOptionsOf(opts));
+      return harness.getStyleRecordV2(node);
+    },
+    resolvePseudo: (node, pseudo, opts) => {
+      harness.resolveTree(rootOf(node), resolveOptionsOf(opts));
+      return harness.getStyleRecordV2(node, pseudo);
+    },
+    getStyleRecordV2: (node, pseudo) => harness.getStyleRecordV2(node, pseudo),
+    getStyleRecordV2SideTables: () => harness.getStyleRecordV2SideTables(),
+    getComputedBox: (node, pseudo) => harness.getComputedBox(node, pseudo),
+    getPseudoContent: (node, pseudo, opts) => harness.getPseudoContent(node, pseudo, resolveOptionsOf(opts)),
+    getPseudoRules: (...args) => harness.getPseudoRules(...args),
+    getRawCustom: (node, pseudo, opts) => harness.getRawCustom(node, pseudo, opts),
+    invalidate: () => 0,
+    invalidateAll: () => harness.invalidateAll(),
+    dispose: () => harness.dispose(),
+  };
 }
 
 // M1011 spec-hardening for the virtual ResizeObserver (resize-observer.mjs):

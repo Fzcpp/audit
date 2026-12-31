@@ -51,7 +51,7 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 const CORE_WASM_PATH = fileURLToPath(
@@ -77,6 +77,70 @@ after(() => {
   setInlineCoreAdapterProvider(priorInlineProvider);
   setValueCoreAdapterProvider(priorValueProvider);
 });
+
+function kernelResolver(cssTexts) {
+  const compiled = compileCssTextsToRules(Array.isArray(cssTexts) ? cssTexts : [cssTexts]);
+  const harness = createKernelTestHarness(compiled.rules);
+  const resolveOptionsOf = (options) => ({
+    viewport: options && options.viewport && typeof options.viewport === 'object'
+      ? options.viewport
+      : { width: 800, height: 600 },
+    allowNodeErrors: true,
+  });
+  const rootOf = (node) => {
+    let cur = node;
+    let top = node;
+    const seen = new Set();
+    while (cur && typeof cur === 'object' && !seen.has(cur)) {
+      seen.add(cur);
+      top = cur;
+      if (!cur.parentNode) break;
+      cur = cur.parentNode;
+    }
+    return top;
+  };
+  const view = {
+    get styleKernelMode() { return 'kernel'; },
+    get kernelFacade() { return harness.kernel; },
+    resolveTree: (root, opts) => harness.resolveTree(root, resolveOptionsOf(opts)),
+    resolveNode: (node, opts) => {
+      harness.resolveTree(rootOf(node), resolveOptionsOf(opts));
+      return harness.getStyleRecordV2(node);
+    },
+    resolvePseudo: (node, pseudo, opts) => {
+      harness.resolveTree(rootOf(node), resolveOptionsOf(opts));
+      return harness.getStyleRecordV2(node, pseudo);
+    },
+    getStyleRecordV2: (node, pseudo) => harness.getStyleRecordV2(node, pseudo),
+    getStyleRecordV2SideTables: () => harness.getStyleRecordV2SideTables(),
+    getComputedBox: (node, pseudo) => harness.getComputedBox(node, pseudo),
+    getPseudoContent: (node, pseudo, opts) => harness.getPseudoContent(node, pseudo, resolveOptionsOf(opts)),
+    getPseudoRules: (...args) => harness.getPseudoRules(...args),
+    getRawCustom: (node, pseudo, opts) => harness.getRawCustom(node, pseudo, opts),
+    invalidate: () => 0,
+    invalidateAll: () => harness.invalidateAll(),
+    dispose: () => harness.dispose(),
+  };
+  class KernelCustomCache extends Map {
+    get(node) {
+      const rawCustom = harness.getRawCustom(node);
+      return rawCustom instanceof Map ? { rawCustom } : undefined;
+    }
+  }
+  class KernelPseudoCustomCache extends Map {
+    get(node) {
+      const byPseudo = new Map();
+      for (const pseudo of harness.pseudoElementNames) {
+        const rawCustom = harness.getRawCustom(node, pseudo);
+        if (rawCustom instanceof Map) byPseudo.set(pseudo, { rawCustom });
+      }
+      return byPseudo;
+    }
+  }
+  Object.defineProperty(view, '_cache', { value: new KernelCustomCache(), enumerable: false });
+  Object.defineProperty(view, '_pseudoCache', { value: new KernelPseudoCustomCache(), enumerable: false });
+  return view;
+}
 
 function fullValues(overrides = {}) {
   const values = {};
@@ -248,10 +312,7 @@ test('M81 computed style: custom-property values are read once and coerced like 
 
 test('M81 computed style: dirty-probe memo keeps first-poll and clean-poll counts exact', () => {
   const doc = createVirtualDocument();
-  const compiled = compileCssTextsToRules(['div { color: red; }']);
-  const resolver = new StyleResolver();
-  resolver.setRules(compiled.rules);
-  resolver.setKeyframes(compiled.keyframes || []);
+  const resolver = kernelResolver(['div { color: red; }']);
   let probes = 0;
   let invalidations = 0;
   const originalProbe = doc.hasPendingDirty.bind(doc);
@@ -280,15 +341,16 @@ test('M81 computed style: dirty-probe memo keeps first-poll and clean-poll count
   assert.equal(style.color, 'rgb(255, 0, 0)');
   assert.equal(probes, 1);
   assert.equal(invalidations, 0);
-  // Inline mutation: flush runs, the post-flush re-probe still sees dirty
-  // work and invalidates exactly once, matching the pre-memo gate.
+  // Inline mutation: flush runs, the post-flush re-probe sees the now-clean
+  // document. The kernel resolver re-resolves every poll, so the fresh value
+  // lands without any invalidate() call (kernel invalidate is a no-op).
   probes = 0;
   invalidations = 0;
   el.style.setProperty('color', 'rgb(0, 128, 0)');
   style = service.getComputedStyle(el);
   assert.equal(style.color, 'rgb(0, 128, 0)');
   assert.equal(probes, 2);
-  assert.equal(invalidations, 1);
+  assert.equal(invalidations, 0, 'kernel polls refresh without invalidate');
   probes = 0;
   invalidations = 0;
   style = service.getComputedStyle(el);
@@ -299,10 +361,7 @@ test('M81 computed style: dirty-probe memo keeps first-poll and clean-poll count
 
 test('M81 computed style: service polls stay exact across the template path', () => {
   const doc = createVirtualDocument();
-  const compiled = compileCssTextsToRules(['div { color: red; --brand: blue; margin-top: 4px; } span { display: inline; }']);
-  const resolver = new StyleResolver();
-  resolver.setRules(compiled.rules);
-  resolver.setKeyframes(compiled.keyframes || []);
+  const resolver = kernelResolver(['div { color: red; --brand: blue; margin-top: 4px; } span { display: inline; }']);
   const service = createComputedStyleService({ doc, resolver });
   const el = doc.createElement('div');
   doc.documentElement.appendChild(el);
