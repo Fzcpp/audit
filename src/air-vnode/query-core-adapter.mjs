@@ -31,6 +31,15 @@
  * `air_style_selector_query`, validates and copies the `u32` node-index
  * results.
  *
+ * M497 selector parse kernel: `selectorKernelParser()` lazily wraps
+ * `createSelectorKernelParser` (src/air-style/selector.mjs) over the injected
+ * `{ exports, memory }` and caches one parser per core handle;
+ * `compileSelector()` / `parseSelectorGroup()` / `parseSelectorList()` parse
+ * the query (dialect 1) or style (dialect 0) dialect through it, caching AST +
+ * CSP1 program per selector and mapping kernel syntax failures to typed
+ * `QueryCoreAdapterError` (`SELECTOR_SYNTAX`, `selector`, `position` when
+ * available) with no JS parser fallback.
+ *
  * Pure JS + WebAssembly only: no `node:` imports, no host globals, no
  * dynamic code generation, LF endings.
  */
@@ -306,6 +315,37 @@ function createAdapterInstance(exports, memory) {
       if (compiledCache.size >= PROGRAM_CACHE_MAX) compiledCache.clear();
       compiledCache.set(key, result);
       return result;
+    },
+
+    /**
+     * Parse `selectorText` through the Rust selector parser in the style
+     * dialect (dialect 0) and return the style AST (`{ kind: 'list', ... }`).
+     * Returns `null` when the core has no selector-parse surface. Kernel
+     * syntax failures map to QueryCoreAdapterError SELECTOR_SYNTAX.
+     */
+    parseSelectorList(selectorText) {
+      if (disposed) {
+        throw new QueryCoreAdapterError(QUERY_CORE_ADAPTER_ERROR.DISPOSED, 'query core adapter disposed');
+      }
+      const parser = this.selectorKernelParser();
+      if (!parser) return null;
+      const key = String(selectorText);
+      try {
+        return parser.parseSelectorList(key);
+      } catch (err) {
+        if (err instanceof SelectorError) {
+          throw new QueryCoreAdapterError(
+            QUERY_CORE_ADAPTER_ERROR.SELECTOR_SYNTAX,
+            err.message,
+            selectorSyntaxDetails(err, key),
+          );
+        }
+        throw new QueryCoreAdapterError(
+          QUERY_CORE_ADAPTER_ERROR.SELECTOR_PARSE_FAILED,
+          `selector kernel style parse failed: ${err && err.message ? err.message : String(err)}`,
+          { cause: err },
+        );
+      }
     },
 
     /**

@@ -59,7 +59,9 @@
  * 选择器查询（M451）：querySelector/querySelectorAll/matches/closest 经
  * `setQueryCoreProvider(core | () => core)` 注入统一核心 selector-query 适配器
  * （`query-core-adapter.mjs`）；无 query 导出时回退 `query.mjs` 的 JS 匹配器
- * oracle，ABI 不匹配则 fail-closed 抛 QueryCoreAdapterError。
+ * oracle，ABI 不匹配则 fail-closed 抛 QueryCoreAdapterError。M497：同一
+ * provider 句柄同时缓存内核选择器解析器（`_querySelectorParserFor`），绑定
+ * 路径的选择器解析由 Rust 选择器解析器（dialect 1）产出。
  */
 import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
 import { VNode, VElement, VText, VComment, VFragment, VCDataSection, adoptInto, formElementsOf } from './nodes.mjs';

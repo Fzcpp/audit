@@ -27,8 +27,14 @@
  * M451：查询入口在注入 Rust selector-query 内核适配器（document 的
  * setQueryCoreProvider 或模块级 setQueryKernelProvider）且 VQ1 快照编码成功时
  * 走 air_style_selector_query（ALL/FIRST/MATCHES/CLOSEST）；未注入、外部假节点
- * 或编码上限时保持下方 JS 匹配器 oracle。#id 与裸标签快路径仍在 JS 侧，
- * SelectorSyntaxError 仍由 JS 解析先抛出（compileSelector）。
+ * 或编码上限时保持下方 JS 匹配器 oracle。#id 与裸标签快路径仍在 JS 侧。
+ *
+ * M497：绑定内核且核心带 selector-parse 导出面时，绑定路径的选择器解析与
+ * 编译（parseSelectorGroup / parseComplexSelector / compileSelector 及
+ * queryOne/queryAll/matchesElement/closestMatch 的预校验）全部改走 Rust
+ * 选择器解析器（dialect 1），不再先跑 JS 解析体；内核语法错误映射为
+ * SelectorSyntaxError（code ERR_SELECTOR_SYNTAX、.selector、可选 position），
+ * 不回退 JS 解析。未绑定（无 provider）时保留下方 JS 解析 oracle。
  */
 import { parseClassList, tagUpperMatches } from './helpers.mjs';
 import {
