@@ -39,7 +39,7 @@ export const VQ1_NODE_STRIDE = 80;
 export const VQ1_CLASS_REF_STRIDE = 8;
 export const VQ1_ATTR_REF_STRIDE = 16;
 export const VQ1_NO_INDEX = 0xffffffff;
-export const VQ1_MAX_NODES = 1_000_000;
+export const VQ1_MAX_NODES = 1000000;
 export const VQ1_MAX_BYTES = 64 * 1024 * 1024;
 
 export { VQ1_PSEUDO_BITS, VQ1_STATE_BITS };
