@@ -230,7 +230,7 @@ test('新增 crate 映射（M217）：svg/hit/anim/ust1/arena/render-plan/style/
   }
 });
 
-test('crates/audit-core/dist-v2/** 归入统一核心映射：覆盖 v2 产物测试（core-v2-dist-pin / core-abi-v2-artifact）【代码实证】', () => {
+test('crates/audit-core/dist-v2/** 归入统一核心映射：覆盖 core-v2-dist-pin 与 ABI 5 core-abi5-no-legacy-aliases 测试【代码实证】', () => {
   const result = resolveDirectedTests({
     changedFiles: ['crates/audit-core/dist-v2/audit_core.wasm', 'crates/audit-core/dist-v2/audit_core.wasm.br'],
   });
@@ -240,7 +240,7 @@ test('crates/audit-core/dist-v2/** 归入统一核心映射：覆盖 v2 产物�
   assert.deepEqual(result.crates, ['audit-core']);
   assert.deepEqual(result.cargoTests.map((t) => t.crate), ['audit-core']);
   assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'air-core-gate', 'core-v2-dist-pin.test.mjs'))));
-  assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'air-kernel-core', 'core-abi-v2-artifact.test.mjs'))));
+  assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'air-kernel-core', 'core-abi5-no-legacy-aliases.test.mjs'))));
   assert.ok(result.testFiles.every((f) => existsSync(f)));
 });
 
@@ -384,14 +384,14 @@ test('跨模块映射（M282）：src/air-kernel-core/handoff-segments.mjs 默�
   assert.ok(overlap.testFiles.every((f) => existsSync(f)));
 });
 
-test('跨模块映射（M282）：render-plan-core 覆盖 render-plan-core 测试与 assembly M266 消费方；anim-kernel-adapter 覆盖 air-anim-kernel/adapter【代码实证】', () => {
+test('跨模块映射（M282）：render-plan-core 覆盖 air-runtime render-plan-core-* 测试与 assembly M266 消费方；anim-kernel-adapter 覆盖 air-anim-kernel/adapter【代码实证】', () => {
   const core = resolveDirectedTests({ changedFiles: ['src/air-runtime/render-plan-core.mjs'] });
   assert.deepEqual(core.mapped, ['air-runtime']);
   assert.equal(core.fallback, false);
   assert.deepEqual(core.unmapped, []);
   assert.deepEqual(core.pathMapped, ['src/air-runtime/render-plan-core.mjs']);
   for (const expected of [
-    join('test', 'air-runtime', 'render-plan-core.test.mjs'),
+    join('test', 'air-runtime', 'render-plan-core-pseudo.test.mjs'),
     join('test', 'air-runtime', 'render-plan-core-runtime.test.mjs'),
     join('test', 'air-assembly', 'm266-render-plan-mode.test.mjs'),
   ]) {
@@ -424,11 +424,11 @@ test('跨模块映射（M282）：统一核心命名空间适配器（hit/svg/st
   }
 });
 
-test('跨模块映射（M282）：air-style/kernel-*.mjs 默认跑 test/air-style（kernel-*.test.mjs），并追加 assembly M260 与 air-runtime 消费测试【代码实证】', () => {
+test('跨模块映射（M282）：air-style/kernel-*.mjs 默认跑 test/air-style（kernel-*.test.mjs），并追加 assembly M260 与 air-kernel-core 消费测试【代码实证】', () => {
   for (const [file, expectedExtra] of [
     ['src/air-style/kernel-common.mjs', join('test', 'air-assembly', 'm260-style-kernel-mode.test.mjs')],
     ['src/air-style/kernel-resolver.mjs', join('test', 'air-assembly', 'm260-style-kernel-mode.test.mjs')],
-    ['src/air-style/kernel-tree-encode.mjs', join('test', 'air-runtime', 'render-plan-core.test.mjs')],
+    ['src/air-style/kernel-tree-encode.mjs', join('test', 'air-kernel-core', 'm545-core-ext-exports.test.mjs')],
   ]) {
     const result = resolveDirectedTests({ changedFiles: [file] });
     assert.deepEqual(result.mapped, ['air-style'], file);
@@ -476,7 +476,7 @@ test('缺口补齐（M282）：tools/mountir（无 test/mountir 目录）映射�
   assert.ok(result.testFiles.every((f) => existsSync(f)));
 });
 
-test('crates/audit-core dist-v3 与 scripts 映射（M282 复核）：覆盖 core-v3 pins + kernel-core ABI v3 artifact + tooling 测试，无需新增 crate 条目【代码实证】', () => {
+test('crates/audit-core dist-v3 与 scripts 映射（M282 复核）：覆盖 core pins + abi5-tooling + kernel-core ABI 5 acceptance 与 handoff 测试，无需新增 crate 条目【代码实证】', () => {
   for (const file of ['crates/audit-core/dist-v3/audit_core.wasm', 'crates/audit-core/scripts/verify-wasm.mjs']) {
     const result = resolveDirectedTests({ changedFiles: [file] });
     assert.deepEqual(result.mapped, ['air-core-gate', 'air-kernel-core', 'air-render-plan-kernel', 'air-style-kernel'], file);
@@ -487,8 +487,8 @@ test('crates/audit-core dist-v3 与 scripts 映射（M282 复核）：覆盖 cor
     for (const expected of [
       join('test', 'air-core-gate', 'core-v3-dist-pin.test.mjs'),
       join('test', 'air-core-gate', 'core-v2-dist-pin.test.mjs'),
-      join('test', 'air-core-gate', 'abi-v2-tooling.test.mjs'),
-      join('test', 'air-kernel-core', 'core-abi-v3-artifact.test.mjs'),
+      join('test', 'air-core-gate', 'abi5-tooling.test.mjs'),
+      join('test', 'air-kernel-core', 'core-abi-v5-acceptance.test.mjs'),
       join('test', 'air-kernel-core', 'handoff-segments.test.mjs'),
     ]) {
       assert.ok(result.testFiles.some((f) => f.endsWith(expected)), `${file} 应覆盖 ${expected}`);

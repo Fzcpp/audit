@@ -119,7 +119,7 @@ export const PATH_TEST_MAP = Object.freeze({
     'air-assembly/m260-style-kernel-mode.test.mjs',
   ]),
   'src/air-style/kernel-tree-encode.mjs': Object.freeze([
-    'air-runtime/render-plan-core.test.mjs',
+    'air-kernel-core/m545-core-ext-exports.test.mjs',
   ]),
   'src/platform/wx/**': Object.freeze([
     'platform-wx',
