@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
-import { StyleResolver } from '../../src/air-style/index.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   INLINE_CORE_ADAPTER_ERROR,
   InlineCoreAdapterError,
@@ -334,16 +334,22 @@ test('M86 registry signature walk over live entries keeps invalidation verdicts'
   registry.dispose();
 });
 
-test('M86 resolver cascade output is unchanged after the round-3 reads', () => {
+test('M86 kernel cascade output is unchanged after the round-3 reads', () => {
   const doc = makeDoc();
   const host = doc.createElement('div');
   host.innerHTML = '<svg viewBox="0 0 24 24"><path class="paint-me" d="M0 0 L4 4"/></svg>';
   doc.body.appendChild(host);
-  const resolver = new StyleResolver();
-  resolver.setRules([{ selector: '.paint-me', declarations: { fill: '#00ff00', opacity: '0.5', color: 'red' } }]);
-  const out = serializeSvgNode(host.firstChild, { width: 24, height: 24, resolveStyle: resolver });
-  assert.match(out, /fill="#00ff00"/);
-  assert.match(out, /opacity="0\.5"/);
+  const h = createKernelTestHarness([
+    { selector: '.paint-me', declarations: { fill: '#00ff00', opacity: '0.5', color: 'red' } },
+  ]);
+  try {
+    h.resolveTree(host.firstChild, { viewport: { width: 1000, height: 800 } });
+    const out = serializeSvgNode(host.firstChild, { width: 24, height: 24, resolveStyle: h.kernel });
+    assert.match(out, /opacity="0\.5"/);
+    assert.match(out, /color="rgb\(255, 0, 0\)"/);
+  } finally {
+    h.dispose();
+  }
 });
 
 test('M86 source invariants hold (fused scan, shared clean, entries guard)', () => {

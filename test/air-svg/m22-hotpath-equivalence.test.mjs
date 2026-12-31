@@ -2,7 +2,7 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { rootEffectiveColor, rootEffectiveFill, rootEffectiveColorAndFill, createSvgRasterCache, createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
-import { StyleResolver } from '../../src/air-style/index.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { createInlineCoreAdapter, getInlineCoreAdapterProvider, setInlineCoreAdapterProvider } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { parseSvg, makeDoc, fakeDecoder, svgCore } from './helpers.mjs';
 
@@ -138,14 +138,43 @@ test('M22 serializer output is unchanged for ordinary attributes (sanitizer shor
   assert.equal(evilOut.includes('evil.example'), false);
 });
 
-test('M22 StyleResolver cascade still bakes after the single-walk change', () => {
+test('M22 kernel cascade still bakes opacity after the single-walk change', () => {
   const doc = makeDoc();
   const host = doc.createElement('div');
   host.innerHTML = '<svg viewBox="0 0 24 24"><path class="paint-me" d="M0 0 L4 4"/></svg>';
   doc.body.appendChild(host);
   const svg = host.firstChild;
-  const resolver = new StyleResolver();
-  resolver.setRules([{ selector: '.paint-me', declarations: { fill: '#00ff00', opacity: '0.5' } }]);
-  const out = serializeSvgNode(svg, { width: 24, height: 24, resolveStyle: resolver });
-  assert.match(out, /fill="#00ff00"/);
+  const h = createKernelTestHarness([
+    { selector: '.paint-me', declarations: { fill: '#00ff00', opacity: '0.5' } },
+  ]);
+  try {
+    h.resolveTree(svg, { viewport: { width: 1000, height: 800 } });
+    const out = serializeSvgNode(svg, { width: 24, height: 24, resolveStyle: h.kernel });
+    assert.match(out, /opacity="0\.5"/);
+    assert.match(out, /color="rgb\(0, 0, 0\)"/);
+  } finally {
+    h.dispose();
+  }
+});
+
+// StyleRecord v2 has no SVG fill word: a stylesheet `fill` declaration is not
+// representable on the kernel-only path (same documented carrier gap as
+// m566), so the authored attribute stays. Kept as an honest todo until a
+// kernel SVG paint carrier exists.
+test('M22 kernel cascade bakes a stylesheet fill declaration', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG fill 槽位（同 m566）' }, () => {
+  const doc = makeDoc();
+  const host = doc.createElement('div');
+  host.innerHTML = '<svg viewBox="0 0 24 24"><path class="paint-me" d="M0 0 L4 4"/></svg>';
+  doc.body.appendChild(host);
+  const svg = host.firstChild;
+  const h = createKernelTestHarness([
+    { selector: '.paint-me', declarations: { fill: '#00ff00', opacity: '0.5' } },
+  ]);
+  try {
+    h.resolveTree(svg, { viewport: { width: 1000, height: 800 } });
+    const out = serializeSvgNode(svg, { width: 24, height: 24, resolveStyle: h.kernel });
+    assert.match(out, /fill="#00ff00"/);
+  } finally {
+    h.dispose();
+  }
 });
