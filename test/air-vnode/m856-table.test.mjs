@@ -13,8 +13,10 @@
  *   caption-side/empty-cells 五长手的 grammar 校验 + kebab<->camel 互转
  *   + cssText 往返 + captionSide CSS Tables 3 全集补齐 (M856 修正).
  */
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {
@@ -22,6 +24,28 @@ import {
   hasLonghandGrammar,
   LONGHAND_GRAMMAR_PROPERTIES,
 } from '../../src/air-vnode/style-grammar.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+
+const previousProvider = getInlineCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  )))),
+  {},
+);
+const coreAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(coreAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousProvider);
+});
 
 test('M856: td/th colSpan/rowSpan default to 1 and reflect content attributes', () => {
   const doc = createVirtualDocument();
