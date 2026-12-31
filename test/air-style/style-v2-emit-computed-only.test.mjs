@@ -1,18 +1,18 @@
 /**
- * M495 StyleRecord v2 emitter computed-only pins:
+ * M495 StyleRecord v2 emitter computed-only pins (kernel path):
  *   - `src/air-style/style-record-v2-emit.mjs` carries ZERO v1 80-word slot
  *     reads (`readStyleF32(` / `readStyleU32(` / `readStyleI32(`) and no
  *     legacy slot table constants;
- *   - `emitStyleRecordV2ForNode(resolver, node, { viewport, context })` on a
- *     real StyleResolver-resolved node emits valid 128-word rows decodable by
- *     `decodeStyleRecordV2Strict` / `decodeStyleRecordV2Fields`, word-for-word
- *     equal to the resolver's cached `getStyleRecordV2(node)` row, with typed
- *     side tables that binary round-trip identically;
+ *   - kernel-resolved rows are valid 128-word v2 rows decodable by
+ *     `decodeStyleRecordV2Strict` / `decodeStyleRecordV2Fields`, with typed
+ *     side tables that binary round-trip identically and intern the expected
+ *     transforms/shadows/backgroundLayers side refs;
  *   - `buildStyleRecordV2FromResolved` fails closed with a typed
  *     `StyleRecordV2EmitError` (`STYLE_V2_EMIT_ERROR.V1_RECORD_SNAPSHOT_UNSUPPORTED`)
  *     for legacy resolved snapshots — it never reads `.record` v1 slots;
- *   - a resolver entry without a `computedBag` fails closed with
- *     `STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING`.
+ *   - a snapshot without a computedBag fails closed with
+ *     `STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING`, and a direct
+ *     `buildStyleRecordV2FromComputed` build is deterministic.
  */
 
 import test from 'node:test';
@@ -20,12 +20,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import {
   STYLE_V2_EMIT_ERROR,
   StyleRecordV2EmitError,
   buildStyleRecordV2FromComputed,
   buildStyleRecordV2FromResolved,
+  createComputedFieldBag,
   createStyleRecordV2EmitContext,
   decodeStyleRecordV2Fields,
   emitStyleRecordV2ForNode,
@@ -35,6 +36,7 @@ import {
   decodeStyleRecordV2Strict,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
+  SIDE_TABLE_KIND,
   SIDE_TABLE_REF_WORD,
   decodeSideTablesV2,
   encodeSideTablesV2,
@@ -194,8 +196,14 @@ function collectElements(node, out = []) {
   return out;
 }
 
+function asv2Of(tables) {
+  const out = {};
+  for (const kind of SIDE_TABLE_KIND) out[kind] = tables[kind] || [];
+  return out;
+}
+
 function roundTripTables(tables) {
-  return decodeSideTablesV2(encodeSideTablesV2(tables));
+  return decodeSideTablesV2(encodeSideTablesV2(asv2Of(tables)));
 }
 
 function setup() {
@@ -217,10 +225,9 @@ function setup() {
     nodes.plain,
     nodes.pseudo,
   ]);
-  const resolver = new StyleResolver({ defaultFontSize: 16, uaDefaults: true });
-  resolver.setRules(RULES);
-  const res = resolver.resolveTree(root, { viewport: VIEWPORT });
-  return { nodes, root, resolver, res };
+  const harness = createKernelTestHarness(RULES, { defaultFontSize: 16, uaDefaults: true });
+  const res = harness.resolveTree(root, { viewport: VIEWPORT });
+  return { nodes, root, harness, res };
 }
 
 test('M495 emitter module carries zero v1 80-word slot reads', () => {
@@ -233,92 +240,70 @@ test('M495 emitter module carries zero v1 80-word slot reads', () => {
   assert.equal(source.includes('\r'), false, 'emit module must keep LF line endings');
 });
 
-test('M495 emitStyleRecordV2ForNode emits valid 128-word rows from entry.computedBag', () => {
-  const { nodes, root, resolver, res } = setup();
-  const elements = collectElements(root);
-  const context = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
-  const directContext = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
-  const rows = new Map();
+test('M495 kernel-resolved rows are valid 128-word v2 rows with typed side tables', () => {
+  const { nodes, root, harness, res } = setup();
+  try {
+    assert.equal(res.nodeErrors.length, 0, 'no kernel row errors');
+    const elements = collectElements(root);
+    const tables = harness.getStyleRecordV2SideTables();
+    const roundTripped = roundTripTables(tables);
+    const rows = new Map();
 
-  for (const node of elements) {
-    const label = node.className || 'plain';
-    const words = emitStyleRecordV2ForNode(resolver, node, { viewport: VIEWPORT, context });
-    assert.ok(words instanceof Uint32Array, `${label}: bridge returns a Uint32Array`);
-    assert.equal(words.length, 128, `${label}: bridge returns 128 words`);
+    for (const node of elements) {
+      const label = node.className || 'plain';
+      const words = harness.getStyleRecordV2(node);
+      assert.ok(words instanceof Uint32Array, `${label}: kernel row is a Uint32Array`);
+      assert.equal(words.length, 128, `${label}: kernel row is 128 words`);
+      assert.equal(words, res.stylesV2.get(node), `${label}: getStyleRecordV2 equals resolveTree stylesV2`);
+      assert.equal(harness.getStyleRecordV2Error(node), null, `${label}: no emit error`);
+
+      const decoded = decodeStyleRecordV2Strict(words, {
+        expectedTransformPctFlags: words[125],
+        gradientRegistrySize: Array.isArray(tables.gradients) ? tables.gradients.length : 0,
+      });
+      assert.equal(decoded.schemaRev, words[STYLE_V2_WORD.SCHEMA_REV], `${label}: schema rev decodes`);
+      const fields = decodeStyleRecordV2Fields(words, roundTripped);
+      assert.equal(fields.schemaRev, words[0], `${label}: decoded view schema rev`);
+      assert.ok(fields.enums.display >= 0, `${label}: decoded display enum`);
+      assert.ok(fields.scalars.fontSize.value > 0, `${label}: decoded fontSize scalar`);
+      rows.set(node, words);
+    }
+
+    assert.equal(rows.size, elements.length, 'every resolved element emitted a row');
+    assert.ok(roundTripped.transforms.length > 0, 'runtime typed side tables carry the interned transforms rows');
+    assert.ok(roundTripped.backgroundLayers.length > 0, 'runtime typed side tables carry the interned backgroundLayers rows');
     assert.deepEqual(
-      Array.from(words),
-      Array.from(resolver.getStyleRecordV2(node)),
-      `${label}: bridge row equals the resolver cached row word-for-word`,
-    );
-    assert.deepEqual(
-      Array.from(words),
-      Array.from(res.stylesV2.get(node)),
-      `${label}: bridge row equals resolveTree stylesV2`,
+      Array.from(encodeSideTablesV2(roundTripped)),
+      Array.from(encodeSideTablesV2(asv2Of(tables))),
+      'kernel side tables binary round-trip through the codec',
     );
 
-    const entry = resolver._lookupSideEntry(node);
-    assert.ok(entry && entry.computedBag && typeof entry.computedBag === 'object', `${label}: entry carries computedBag`);
-    const direct = buildStyleRecordV2FromComputed(entry.computedBag, directContext);
-    assert.deepEqual(Array.from(words), Array.from(direct), `${label}: bridge row equals direct computed-bag build`);
+    const richWords = rows.get(nodes.rich);
+    assert.ok(richWords[SIDE_TABLE_REF_WORD.transforms] > 0, 'rich node carries a transforms side ref');
+    assert.ok(richWords[SIDE_TABLE_REF_WORD.shadows] > 0, 'rich node carries a shadows side ref');
+    assert.ok(richWords[SIDE_TABLE_REF_WORD.backgroundLayers] > 0, 'rich node carries a backgroundLayers side ref');
+    assert.ok(richWords[SIDE_TABLE_REF_WORD.images] > 0, 'rich node carries an images side ref (single url + object-fit/position)');
 
-    const decoded = decodeStyleRecordV2Strict(words, {
-      expectedTransformPctFlags: words[125],
-      gradientRegistrySize: context.tables.gradients.length,
+    const pseudoWords = harness.getStyleRecordV2(nodes.pseudo, '::before');
+    assert.ok(pseudoWords instanceof Uint32Array, 'pseudo row is a Uint32Array');
+    assert.equal(pseudoWords.length, 128);
+    decodeStyleRecordV2Strict(pseudoWords, {
+      expectedTransformPctFlags: pseudoWords[125],
+      gradientRegistrySize: Array.isArray(tables.gradients) ? tables.gradients.length : 0,
     });
-    assert.equal(decoded.schemaRev, words[STYLE_V2_WORD.SCHEMA_REV], `${label}: schema rev decodes`);
-    const fields = decodeStyleRecordV2Fields(words, roundTripTables(context.tables));
-    assert.equal(fields.schemaRev, words[0], `${label}: decoded view schema rev`);
-    assert.ok(fields.enums.display >= 0, `${label}: decoded display enum`);
-    assert.ok(fields.scalars.fontSize.value > 0, `${label}: decoded fontSize scalar`);
-    rows.set(node, words);
+    assert.ok(harness.getStyleRecordV2(nodes.pseudo, '::selection') instanceof Uint32Array, '::selection row resolves');
+  } finally {
+    harness.dispose();
   }
-
-  assert.equal(rows.size, elements.length, 'every resolved element emitted a row');
-  assert.deepEqual(
-    Array.from(encodeSideTablesV2(context.tables)),
-    Array.from(encodeSideTablesV2(directContext.tables)),
-    'bridge side tables encode identically to the direct computed-bag build',
-  );
-  const runtimeTablesBytes = encodeSideTablesV2(resolver.getStyleRecordV2SideTables());
-  const runtimeDecoded = decodeSideTablesV2(runtimeTablesBytes);
-  assert.ok(runtimeDecoded.transforms.length > 0, 'runtime typed side tables carry the interned transforms rows');
-  assert.deepEqual(
-    Array.from(encodeSideTablesV2(roundTripTables(context.tables))),
-    Array.from(encodeSideTablesV2(context.tables)),
-    'bridge side tables binary round-trip through the codec',
-  );
-
-  const richWords = rows.get(nodes.rich);
-  assert.ok(richWords[SIDE_TABLE_REF_WORD.transforms] > 0, 'rich node carries a transforms side ref');
-  assert.ok(richWords[SIDE_TABLE_REF_WORD.shadows] > 0, 'rich node carries a shadows side ref');
-  assert.ok(richWords[SIDE_TABLE_REF_WORD.backgroundLayers] > 0, 'rich node carries a backgroundLayers side ref');
-
-  const pseudoWords = emitStyleRecordV2ForNode(resolver, nodes.pseudo, {
-    viewport: VIEWPORT,
-    pseudoElement: '::before',
-    context: createStyleRecordV2EmitContext({ viewport: VIEWPORT }),
-  });
-  assert.ok(pseudoWords instanceof Uint32Array, 'pseudo bridge returns a Uint32Array');
-  assert.deepEqual(
-    Array.from(pseudoWords),
-    Array.from(resolver.getStyleRecordV2(nodes.pseudo, '::before')),
-    'pseudo bridge row equals the resolver cached pseudo row',
-  );
-  decodeStyleRecordV2Strict(pseudoWords, {
-    expectedTransformPctFlags: pseudoWords[125],
-    gradientRegistrySize: resolver.getStyleRecordV2SideTables().gradients.length,
-  });
 });
 
 test('M495 buildStyleRecordV2FromResolved fails closed with a typed error (never reads .record)', () => {
-  const { nodes, resolver } = setup();
-  resolver.resolveTree(nodes.rich.parentNode, { viewport: VIEWPORT });
-  const entry = resolver._lookupSideEntry(nodes.rich);
-  const record = entry.styleRecordV2;
-  const legacySnapshot = { record, viewport: VIEWPORT };
+  const context = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
+  const legacyRecord = new Uint32Array(80);
+  const legacySnapshot = { record: legacyRecord, viewport: VIEWPORT };
 
   assert.throws(
-    () => buildStyleRecordV2FromResolved(legacySnapshot, createStyleRecordV2EmitContext({ viewport: VIEWPORT })),
+    () => buildStyleRecordV2FromResolved(legacySnapshot, context),
     (err) => err instanceof StyleRecordV2EmitError
       && err instanceof TypeError
       && err.code === STYLE_V2_EMIT_ERROR.V1_RECORD_SNAPSHOT_UNSUPPORTED
@@ -340,38 +325,30 @@ test('M495 buildStyleRecordV2FromResolved fails closed with a typed error (never
     'snapshot without computedBag fails closed with COMPUTED_BAG_MISSING',
   );
 
-  // Computed-bag wrapper: a caller passing the entry's computed bag (directly
-  // or wrapped as `{ computedBag }`) emits the same row as the direct builder.
+  // Computed-bag wrapper: a caller passing a computed bag (directly or wrapped
+  // as `{ computedBag }`) emits the same row as the direct builder.
+  const bag = createComputedFieldBag();
   const contextA = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
   const contextB = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
-  const direct = buildStyleRecordV2FromComputed(entry.computedBag, contextA);
-  const wrapped = buildStyleRecordV2FromResolved({ computedBag: entry.computedBag }, contextB);
+  const direct = buildStyleRecordV2FromComputed(bag, contextA);
+  const wrapped = buildStyleRecordV2FromResolved({ computedBag: bag }, contextB);
   assert.deepEqual(Array.from(wrapped), Array.from(direct), 'computed-bag wrapper matches the direct builder');
+  assert.equal(direct[STYLE_V2_WORD.SCHEMA_REV], 1, 'default computed bag emits rev1');
 });
 
-test('M495 emitStyleRecordV2ForNode fails closed when an entry has no computedBag', () => {
-  const { nodes, resolver } = setup();
-  const original = resolver._lookupSideEntry;
-  resolver._lookupSideEntry = function lookupWithoutBag(node, pseudoElement) {
-    const entry = original.call(this, node, pseudoElement);
-    if (!entry) return entry;
-    return { ...entry, computedBag: undefined };
-  };
+test('M495 emitStyleRecordV2ForNode fails closed for a resolver without computed bags', () => {
+  const harness = createKernelTestHarness([{ selector: '.plain', declarations: { width: '10px' } }]);
   try {
+    const node = el('div', { className: 'plain' });
+    harness.resolveTree(doc([node]), { viewport: VIEWPORT });
     assert.throws(
-      () => emitStyleRecordV2ForNode(resolver, nodes.plain, { viewport: VIEWPORT }),
+      () => emitStyleRecordV2ForNode(harness, node, { viewport: VIEWPORT }),
       (err) => err instanceof StyleRecordV2EmitError
         && err.code === STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING
-        && err.field === 'computedBag',
-      'entry without computedBag throws typed COMPUTED_BAG_MISSING',
+        && err.field === 'resolver',
+      'kernel facade without _lookupSideEntry throws typed COMPUTED_BAG_MISSING',
     );
   } finally {
-    resolver._lookupSideEntry = original;
+    harness.dispose();
   }
-
-  assert.throws(
-    () => emitStyleRecordV2ForNode({ resolveTree() {}, resolvePseudo() {} }, nodes.plain, { viewport: VIEWPORT }),
-    (err) => err instanceof StyleRecordV2EmitError && err.code === STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING,
-    'resolver without _lookupSideEntry throws typed COMPUTED_BAG_MISSING',
-  );
 });
