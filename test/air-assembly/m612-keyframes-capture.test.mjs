@@ -1,9 +1,36 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { parseCssTextToRules } from '../../src/air-assembly/css-text.mjs';
 import { keyframesLookupOf } from '../../src/air-runtime/render-plan-anim-records.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  ))),
+  {},
+).exports;
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueProvider = null;
+
+before(() => {
+  priorValueProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
+
+after(() => {
+  setValueCoreAdapterProvider(priorValueProvider ?? null);
+});
 
 test('m612 @keyframes are captured without producing rules', () => {
   const css = [
