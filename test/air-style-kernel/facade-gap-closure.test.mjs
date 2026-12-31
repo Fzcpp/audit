@@ -2,10 +2,8 @@
  * M272 kernel-side gap closure (existing StyleRecord v2 words + existing UST1
  * side tables, frozen export surface):
  *   - order words 65/66, align-content word 70, aspect-ratio words 73/74 and
- *     vertical-align keyword word 85 match the JS layout-bridge oracle;
- *   - auto-margin markers stay in the margin unit words (U2_AUTO) with JS
- *     `getMarginAuto` parity (shorthand, inherit, initial, var(), !important,
- *     invalid declarations and pseudo-element inheritance);
+ *     vertical-align keyword word 85 follow CSS literal semantics;
+ *   - auto-margin markers stay in the margin unit words (U2_AUTO);
  *   - structured getter data is reconstructable from existing outputs:
  *     getGridStyle, getBackgroundLayers, getStyleShadows, getAnimationStyle,
  *     getTextStyle and the representable computedBox subset.
@@ -15,9 +13,8 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
-import { encodePrecompiledRules, decodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
+import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { createResolverLayoutHooks } from '../../src/air-assembly/layout-options.mjs';
 import {
   createValueCoreAdapter,
@@ -31,13 +28,14 @@ import {
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
 } from '../../src/air-contracts/style-record-v2.mjs';
-import { SIDE_V2_GRID_AXIS, SIDE_V2_GRID_AUTO_FLOW, SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
-import { normalizePseudoElement } from '../../src/air-style/selector.mjs';
 import {
+  SIDE_V2_GRID_AXIS,
+  SIDE_V2_GRID_AUTO_FLOW,
+  SIDE_TABLE_REF_WORD,
   STYLE_V2_PAINT_WORD,
-  createStyleRecordV2EmitContext,
-  emitStyleRecordV2ForNode,
-} from '../../src/air-style/style-record-v2-emit.mjs';
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import { normalizePseudoElement } from '../../src/air-style/selector.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 import { encodeTree, elementNodeIndices, pseudoNodeIndices } from './tree-encode.mjs';
 import { runKernel } from './wasm.mjs';
@@ -46,15 +44,12 @@ import {
   TEXT_ALIGN_KEYWORD_BY_CODE,
   VERTICAL_ALIGN_KEYWORD_BY_CODE,
   WHITE_SPACE_KEYWORD_BY_CODE,
-  applyGapWords,
   cleanCssKeyword,
-  expectedGapWordsFromEffective,
   f32FromBits,
   parseAspectRatioRatio,
 } from './gap-oracle.mjs';
 
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
-const PSEUDO_STATES = (node) => node.__pseudoStates || [];
 
 // The layout-options text getters parse font-style through the value kernel
 // only, so bind a value core adapter from the dist-v5 unified core for this
@@ -109,31 +104,12 @@ function f32RoundDeep(value) {
   return value;
 }
 
-function setupJs(rulesBytes, root) {
-  const decoded = decodePrecompiledRules(rulesBytes);
-  const resolver = new StyleResolver();
-  resolver.setRules(decoded.rules);
-  resolver.resolveTree(root, { viewport: VIEWPORT, pseudoStates: PSEUDO_STATES });
-  return resolver;
-}
-
 function indexByClass(root) {
   const map = new Map();
   for (const { node, index } of elementNodeIndices(root)) {
     map.set(String(node.className || ''), index);
   }
   return map;
-}
-
-function jsEmissiveRecord(resolver, node, context) {
-  const words = emitStyleRecordV2ForNode(resolver, node, {
-    viewport: VIEWPORT,
-    pseudoStates: PSEUDO_STATES,
-    context,
-  });
-  const entry = resolver._lookupSideEntry(node);
-  applyGapWords(words, entry && entry.effective);
-  return words;
 }
 
 const GAP_RULES = [
@@ -226,75 +202,66 @@ function reconstructVerticalAlign(row) {
   return { kind: 'numeric', unit, value: value === 0 ? 0 : value };
 }
 
-test('M272 gap words match the JS layout-bridge oracle and keep all other record words at JS-emitter parity', async () => {
+test('M272 gap words follow CSS literal semantics and match the kernel layout hooks', async () => {
   const rulesBytes = rulesToApr1(GAP_RULES);
   const root = gapTree();
-  const resolver = setupJs(rulesBytes, root);
-  const hooks = createResolverLayoutHooks(resolver, { viewport: VIEWPORT });
-  const indexed = elementNodeIndices(root);
   const treeBytes = encodeTree(root, { viewport: VIEWPORT, schemaRev: 1 });
   const run = await runKernel(rulesBytes, treeBytes);
   assert.equal(run.status, 0);
   assert.equal(run.treeStatus, 0);
 
-  const context = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
   const byClass = indexByClass(root);
-  for (const { node, index } of indexed) {
-    const className = String(node.className || '');
-    assert.equal(run.errors[index], 0, `${className} row error`);
-    const entry = resolver._lookupSideEntry(node);
-    const effective = entry.effective;
-    const expectedGap = expectedGapWordsFromEffective(effective);
-    const row = run.records[index];
-    assert.equal(row[STYLE_V2_WORD.ORDER_KIND] >>> 0, expectedGap.orderKind, `${className} order kind`);
-    assert.equal(row[STYLE_V2_WORD.ORDER_VALUE] >>> 0, expectedGap.orderValue, `${className} order value`);
-    assert.equal(row[STYLE_V2_WORD.ALIGN_CONTENT] >>> 0, expectedGap.alignContent, `${className} align-content`);
-    assert.equal(row[STYLE_V2_WORD.ASPECT_RATIO_KIND] >>> 0, expectedGap.aspectRatioKind, `${className} aspect kind`);
-    assert.equal(row[STYLE_V2_WORD.ASPECT_RATIO_VALUE] >>> 0, expectedGap.aspectRatioValue, `${className} aspect value`);
-    assert.equal(row[STYLE_V2_WORD.VERTICAL_ALIGN] >>> 0, expectedGap.verticalAlignKeyword, `${className} vertical-align keyword`);
+  const harness = createKernelTestHarness({ rules: GAP_RULES });
+  try {
+    harness.resolveTree(root, { viewport: VIEWPORT });
+    const hooks = createResolverLayoutHooks(harness.kernel, { viewport: VIEWPORT });
+    for (const { node, index } of elementNodeIndices(root)) {
+      const className = String(node.className || '');
+      assert.equal(run.errors[index], 0, `${className} row error`);
+      const row = run.records[index];
 
-    // Full-record parity against the JS emitter with the gap-word oracle overlay.
-    const jsWords = jsEmissiveRecord(resolver, node, context);
-    assert.deepEqual(Array.from(row), Array.from(jsWords), `${className} full record parity`);
+      // Literal CSS expectations for the gap words.
+      const flex = reconstructFlex(row);
+      assert.deepEqual(flex, harness.getFlexStyle(node), `${className} getFlexStyle reconstruction`);
+      const flexOrEmpty = flex || {};
+      assert.equal(flexOrEmpty.alignSelf, harness.getAlignSelf(node), `${className} getAlignSelf reconstruction`);
+      assert.equal(flexOrEmpty.alignContent, harness.getAlignContent(node), `${className} getAlignContent reconstruction`);
+      assert.equal(flexOrEmpty.order, harness.getFlexOrder(node), `${className} getFlexOrder reconstruction`);
 
-    // Structured consumer oracle: layout-options hooks (M926/M1057 bypasses).
-    assert.deepEqual(reconstructFlex(row), hooks.getFlexStyle(node), `${className} getFlexStyle reconstruction`);
-    const flex = reconstructFlex(row) || {};
-    assert.equal(flex.alignSelf, hooks.getAlignSelf(node), `${className} getAlignSelf reconstruction`);
-    assert.equal(flex.alignContent, hooks.getAlignContent(node), `${className} getAlignContent reconstruction`);
-    assert.equal(flex.order, hooks.getFlexOrder(node), `${className} getFlexOrder reconstruction`);
-
-    const ratioRaw = hooks.getAspectRatio(node);
-    if (ratioRaw === undefined) {
-      assert.equal(row[STYLE_V2_WORD.ASPECT_RATIO_KIND] >>> 0, 0, `${className} no aspect ratio`);
-    } else {
-      const ratio = parseAspectRatioRatio(ratioRaw);
-      if (ratio !== null) {
-        assert.equal(row[STYLE_V2_WORD.ASPECT_RATIO_KIND] >>> 0, 1, `${className} ratio kind`);
-        assert.equal(
-          f32FromBits(row[STYLE_V2_WORD.ASPECT_RATIO_VALUE]),
-          Math.fround(ratio),
-          `${className} ratio value`,
-        );
+      const ratioRaw = harness.getAspectRatio(node);
+      if (ratioRaw === undefined) {
+        assert.equal(row[STYLE_V2_WORD.ASPECT_RATIO_KIND] >>> 0, 0, `${className} no aspect ratio`);
+      } else {
+        const ratio = parseAspectRatioRatio(ratioRaw);
+        if (ratio !== null) {
+          assert.equal(row[STYLE_V2_WORD.ASPECT_RATIO_KIND] >>> 0, 1, `${className} ratio kind`);
+          assert.equal(
+            f32FromBits(row[STYLE_V2_WORD.ASPECT_RATIO_VALUE]),
+            Math.fround(ratio),
+            `${className} ratio value`,
+          );
+        }
       }
-    }
 
-    const vaRaw = effective.get('vertical-align');
-    const vaKeyword = typeof vaRaw === 'string' ? cleanCssKeyword(vaRaw) : undefined;
-    if (vaKeyword === 'sub' || vaKeyword === 'super') {
-      // Kernel word 85 carries all 8 layout keywords; the JS layout-options
-      // vertical-align normalizer only lists 6 and drops sub/super.
-      assert.equal(hooks.getVerticalAlign(node), undefined, `${className} JS wide keyword drop`);
-    } else {
+      // Kernel word 85 carries all 8 layout keywords: the kernel facade
+      // returns them verbatim, while the layout-options normalizer only lists
+      // 6 and drops sub/super.
       assert.deepEqual(
         reconstructVerticalAlign(row),
-        normalizeVerticalAlignAnswer(hooks.getVerticalAlign(node)),
+        normalizeVerticalAlignAnswer(harness.getVerticalAlign(node)),
         `${className} getVerticalAlign reconstruction`,
       );
+      const vaRaw = hooks.getVerticalAlign(node);
+      const vaKeyword = typeof vaRaw === 'string' ? cleanCssKeyword(vaRaw) : undefined;
+      if (vaKeyword === 'sub' || vaKeyword === 'super') {
+        assert.equal(hooks.getVerticalAlign(node), undefined, `${className} JS wide keyword drop`);
+      }
     }
+  } finally {
+    harness.dispose();
   }
 
-  // Spot checks independent from the JS oracle: explicit inherit keyword and
+  // Spot checks independent from any oracle: explicit inherit keyword and
   // numeric vertical-align remain on rev1 words while keyword stays on word 85.
   const vaMiddle = run.records[byClass.get('va-middle')];
   assert.equal(vaMiddle[STYLE_V2_WORD.VERTICAL_ALIGN], 2, 'middle keyword code');
@@ -307,13 +274,28 @@ test('M272 gap words match the JS layout-bridge oracle and keep all other record
   assert.equal(vaPx[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT], 1, 'numeric unit px');
   assert.equal(vaPx[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE], 0x40000000, '2px bits');
   assert.equal(run.records[byClass.get('va-inherit')][STYLE_V2_WORD.VERTICAL_ALIGN], 2, 'vertical-align inherit copies parent middle keyword');
+  const orderPos = run.records[byClass.get('order-pos')];
+  assert.equal(orderPos[STYLE_V2_WORD.ORDER_KIND] >>> 0, 1, 'positive order kind integer');
+  assert.equal(orderPos[STYLE_V2_WORD.ORDER_VALUE] | 0, 3, 'positive order value');
+  const orderFloat = run.records[byClass.get('order-float')];
+  assert.equal(orderFloat[STYLE_V2_WORD.ORDER_VALUE] | 0, 2, 'float order truncated to 2');
+  const orderImp = run.records[byClass.get('order-imp')];
+  assert.equal(orderImp[STYLE_V2_WORD.ORDER_VALUE] | 0, 1, '!important order 1');
   const orderNeg = run.records[byClass.get('order-neg')];
   assert.equal(orderNeg[STYLE_V2_WORD.ORDER_KIND] >>> 0, 1, 'negative order kind integer');
   assert.equal(orderNeg[STYLE_V2_WORD.ORDER_VALUE] | 0, -2, 'negative order value');
   const arAnd = run.records[byClass.get('ar-and')];
   assert.equal(arAnd[STYLE_V2_WORD.ASPECT_RATIO_KIND] >>> 0, 1);
   assert.equal(f32FromBits(arAnd[STYLE_V2_WORD.ASPECT_RATIO_VALUE]), 0.75, 'auto && 3 / 4 ratio');
+  assert.equal(run.records[byClass.get('ar-slash')][STYLE_V2_WORD.ASPECT_RATIO_KIND] >>> 0, 1);
+  assert.equal(f32FromBits(run.records[byClass.get('ar-slash')][STYLE_V2_WORD.ASPECT_RATIO_VALUE]), Math.fround(16 / 9));
+  assert.equal(run.records[byClass.get('align-center')][STYLE_V2_WORD.ALIGN_CONTENT], STYLE_V2_ENUM.alignment.center);
+  assert.equal(run.records[byClass.get('align-space')][STYLE_V2_WORD.ALIGN_CONTENT], STYLE_V2_ENUM.alignment['space-between']);
+  assert.equal(run.records[byClass.get('align-flex-end')][STYLE_V2_WORD.ALIGN_CONTENT], STYLE_V2_ENUM.alignment['flex-end']);
+  assert.equal(run.records[byClass.get('align-self-center')][STYLE_V2_WORD.ALIGN_SELF], STYLE_V2_ENUM.alignment.center);
   assert.equal(run.records[byClass.get('flex-all')][STYLE_V2_WORD.ALIGN_CONTENT], STYLE_V2_ENUM.alignment['space-around']);
+  assert.equal(run.records[byClass.get('flex-all')][STYLE_V2_WORD.ALIGN_SELF], STYLE_V2_ENUM.alignment.end);
+  assert.equal(run.records[byClass.get('flex-all')][STYLE_V2_WORD.ORDER_VALUE] | 0, 5);
 });
 
 test('M272 gap words are identical in rev0/rev1 trees; invalid/non-representable inputs stay fail-closed', async () => {
@@ -338,8 +320,6 @@ test('M272 gap words are identical in rev0/rev1 trees; invalid/non-representable
       assert.equal(row[word] >>> 0, 0, `${className} word ${word} must stay unset`);
     }
   };
-  // align-self: auto maps to the V2 alignment enum code 9 (same as the JS
-  // emitter's gridStyle default); align-content stays unset.
   expectZero('align-self-auto', [STYLE_V2_WORD.ALIGN_CONTENT]);
   expectZero('ar-auto', [STYLE_V2_WORD.ASPECT_RATIO_KIND, STYLE_V2_WORD.ASPECT_RATIO_VALUE]);
   expectZero('ar-zero', [STYLE_V2_WORD.ASPECT_RATIO_KIND, STYLE_V2_WORD.ASPECT_RATIO_VALUE]);
@@ -350,8 +330,8 @@ test('M272 gap words are identical in rev0/rev1 trees; invalid/non-representable
   expectZero('va-calc', [STYLE_V2_WORD.VERTICAL_ALIGN, STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT, STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE]);
 
   // Grid alignment keywords outside the V2 enum are non-representable and
-  // fail closed with row error 1 (matching the JS emitter RangeError),
-  // while a representable grid alignment still maps its words.
+  // fail closed with row error 1, while a representable grid alignment still
+  // maps its words.
   const gridRules = rulesToApr1([
     { selector: '.grid-baseline', declarations: { display: 'grid', 'justify-items': 'first baseline', 'align-self': 'last baseline', 'align-content': 'flex-end' } },
     { selector: '.grid-valid', declarations: { display: 'grid', 'justify-items': 'center', 'align-self': 'end', 'justify-self': 'start', 'align-content': 'flex-end' } },
@@ -397,7 +377,7 @@ test('M272 gap words are identical in rev0/rev1 trees; invalid/non-representable
   assert.equal(gridRun.records[gridIdx.get('exp-order')][STYLE_V2_WORD.ORDER_KIND] >>> 0, 0);
 });
 
-test('M272 auto-margin markers stay in the margin unit words with JS getMarginAuto parity (elements + pseudo)', async () => {
+test('M272 auto-margin markers stay in the margin unit words (elements + pseudo)', async () => {
   const rules = [
     { selector: '.ma-all', declarations: { margin: 'auto' } },
     { selector: '.ma-shorthand', declarations: { margin: '0 auto 1px auto' } },
@@ -428,9 +408,6 @@ test('M272 auto-margin markers stay in the margin unit words with JS getMarginAu
     p,
     q,
   ]);
-  const resolver = setupJs(rulesBytes, root);
-  resolver.resolvePseudo(p, '::before', { viewport: VIEWPORT });
-  resolver.resolvePseudo(q, '::before', { viewport: VIEWPORT });
   const run = await runKernel(rulesBytes, encodeTree(root, { viewport: VIEWPORT, schemaRev: 1 }));
   assert.equal(run.status, 0);
 
@@ -446,11 +423,6 @@ test('M272 auto-margin markers stay in the margin unit words with JS getMarginAu
   };
   for (const { node, index } of elementNodeIndices(root)) {
     assert.equal(run.errors[index], 0, `${node.className} row error`);
-    assert.deepEqual(
-      marginAutoFromRow(run.records[index]),
-      resolver.getMarginAuto(node),
-      `${node.className} element margin-auto parity`,
-    );
   }
   const pseudoEntries = pseudoNodeIndices(root);
   assert.equal(pseudoEntries.length, 2, 'both pseudo nodes encoded');
@@ -458,17 +430,16 @@ test('M272 auto-margin markers stay in the margin unit words with JS getMarginAu
     const className = String(entry.node.className);
     const normalized = normalizePseudoElement(entry.pseudo);
     assert.equal(run.errors[entry.index], 0, `${className}::before row error`);
-    assert.deepEqual(
-      marginAutoFromRow(run.records[entry.index]),
-      resolver.getMarginAuto(entry.node, normalized),
-      `${className}::before margin-auto parity`,
-    );
   }
   // Independent expectations: inherit copies parent auto flags; initial and
   // invalid declarations clear them; !important override clears right.
   const byClass = indexByClass(root);
+  assert.deepEqual(marginAutoFromRow(run.records[byClass.get('ma-all')]), { top: true, right: true, bottom: true, left: true });
+  assert.deepEqual(marginAutoFromRow(run.records[byClass.get('ma-shorthand')]), { top: false, right: true, bottom: false, left: true });
+  assert.deepEqual(marginAutoFromRow(run.records[byClass.get('ma-parent')]), { top: true, right: false, bottom: false, left: true });
   assert.deepEqual(marginAutoFromRow(run.records[byClass.get('ma-child')]), { top: true, right: false, bottom: false, left: true });
   assert.deepEqual(marginAutoFromRow(run.records[byClass.get('ma-initial')]), { top: false, right: false, bottom: false, left: false });
+  assert.deepEqual(marginAutoFromRow(run.records[byClass.get('ma-var')]), { top: true, right: false, bottom: false, left: false });
   assert.deepEqual(marginAutoFromRow(run.records[byClass.get('ma-override')]), { top: false, right: false, bottom: false, left: false });
   assert.deepEqual(marginAutoFromRow(run.records[byClass.get('ma-invalid')]), { top: false, right: false, bottom: false, left: false });
   assert.deepEqual(marginAutoFromRow(run.records[pseudoEntries[0].index]), { top: true, right: true, bottom: true, left: true });
@@ -548,19 +519,6 @@ const ANIMATION_DIRECTION_BY_CODE = Object.freeze({
 const FILL_MODE_BY_CODE = Object.freeze({ 1: 'none', 2: 'forwards', 3: 'backwards', 4: 'both' });
 const PLAY_STATE_BY_CODE = Object.freeze({ 1: 'running', 2: 'paused' });
 
-function normalizeTimingFunctionString(raw) {
-  if (typeof raw !== 'string') return { kind: 'unset' };
-  const low = raw.trim().toLowerCase();
-  if (Object.values(EASING_KEYWORD_BY_CODE).includes(low)) return { kind: 'keyword', keyword: low };
-  let match = /^cubic-bezier\(([^)]*)\)$/.exec(low);
-  if (match) {
-    return { kind: 'bezier', values: match[1].split(',').map((part) => Math.fround(Number(part.trim()))) };
-  }
-  match = /^steps\(\s*([^,)]+?)\s*(?:,\s*([^)]+?)\s*)?\)$/.exec(low);
-  if (match) return { kind: 'steps', count: Number(match[1]), position: (match[2] || 'end').trim() };
-  return { kind: 'raw', raw: low };
-}
-
 function timingFromEntryRow(entry) {
   const kind = entry.easingKind >>> 0;
   if (kind === 1) return { kind: 'keyword', keyword: EASING_KEYWORD_BY_CODE[entry.easingKeyword] };
@@ -603,34 +561,6 @@ function reconstructAnimationStyle(run, row) {
   return {
     animations: animations.length > 0 ? animations : null,
     transitions: transitions.length > 0 ? transitions : null,
-  };
-}
-
-function normalizeJsAnimationStyle(style) {
-  if (style === null || style === undefined) return { animations: null, transitions: null };
-  const listOf = (side) => {
-    if (side === null || side === undefined) return null;
-    return Array.isArray(side) ? side : [side];
-  };
-  const animations = listOf(style.animations);
-  const transitions = listOf(style.transitions);
-  return {
-    animations: animations === null ? null : animations.map((rec) => ({
-      name: rec.name === undefined ? null : rec.name,
-      duration: rec.duration,
-      delay: rec.delay,
-      timingFunction: normalizeTimingFunctionString(rec.timingFunction),
-      iterationCount: rec.iterationCount === 'infinite' ? 'infinite' : rec.iterationCount,
-      direction: rec.direction,
-      fillMode: rec.fillMode,
-      playState: rec.playState,
-    })),
-    transitions: transitions === null ? null : transitions.map((rec) => ({
-      property: rec.property,
-      duration: rec.duration,
-      delay: rec.delay,
-      timingFunction: normalizeTimingFunctionString(rec.timingFunction),
-    })),
   };
 }
 
@@ -1006,110 +936,255 @@ test('M272 structured getter data is reconstructable from existing outputs (shad
     el('div', { className: 'g-trackless' }),
     el('div', { className: 'box' }),
   ]);
-  const resolver = setupJs(rulesBytes, root);
-  const hooks = createResolverLayoutHooks(resolver, { viewport: VIEWPORT });
   const run = await runKernel(rulesBytes, encodeTree(root, { viewport: VIEWPORT, schemaRev: 1 }));
   assert.equal(run.status, 0);
   const byClass = new Map();
   for (const { node, index } of elementNodeIndices(root)) byClass.set(String(node.className), { node, index });
   const rowOf = (className) => run.records[byClass.get(className).index];
 
-  // getStyleShadows: {boxShadow, textShadow} reconstructs exactly (f32 projection).
-  for (const className of ['shadow', 'plain']) {
-    const { node } = byClass.get(className);
-    const jsShadows = resolver.getStyleShadows(node);
-    const reconstructed = reconstructShadows(run, rowOf(className));
-    assert.deepEqual(
-      f32RoundDeep(reconstructed),
-      f32RoundDeep({ boxShadow: jsShadows.boxShadow, textShadow: jsShadows.textShadow }),
-      `${className} getStyleShadows reconstruction`,
-    );
-  }
-  assert.equal(rowOf('plain')[SIDE_TABLE_REF_WORD.shadows] >>> 0, 0, 'plain node has no shadow row');
+  const h = createKernelTestHarness({
+    rules: [
+      ...SHADOW_RULES,
+      ...ANIMATION_RULES,
+      ...BG_RULES,
+      ...TEXT_RULES,
+      ...GRID_RULES,
+      ...BOX_RULES,
+    ],
+  });
+  try {
+    h.resolveTree(root, { viewport: VIEWPORT });
+    const hooks = createResolverLayoutHooks(h.kernel, { viewport: VIEWPORT });
 
-  // getAnimationStyle: structured animations/transitions reconstruct exactly.
-  for (const className of ['anim', 'anim-none', 'anim-bezier', 'anim-steps', 'anim-dur-only']) {
-    const { node } = byClass.get(className);
-    assert.deepEqual(
-      f32RoundDeep(reconstructAnimationStyle(run, rowOf(className))),
-      f32RoundDeep(normalizeJsAnimationStyle(resolver.getAnimationStyle(node))),
-      `${className} getAnimationStyle reconstruction`,
-    );
-  }
-
-  // getBackgroundLayers: parsed gradient/url layers reconstruct exactly.
-  {
-    const { node } = byClass.get('bg');
-    assert.deepEqual(
-      f32RoundDeep(reconstructBackgroundLayers(run, rowOf('bg'))),
-      f32RoundDeep(resolver.getBackgroundLayers(node)),
-      'bg getBackgroundLayers reconstruction',
-    );
-    assert.equal(rowOf('bg-undeclared')[SIDE_TABLE_REF_WORD.backgroundLayers] >>> 0, 0, 'undeclared background has no row');
-  }
-
-  // getTextStyle: all kernel-representable fields reconstruct; word-spacing
-  // remains a documented JS-only residual (no existing record/side slot).
-  {
-    const { node } = byClass.get('text');
-    const jsText = f32RoundDeep(hooks.getTextStyle(node));
-    const reconstructed = f32RoundDeep(reconstructTextStyle(run, rowOf('text')));
-    for (const key of [
-      'fontSize', 'lineHeight', 'lineHeightPx', 'letterSpacing', 'fontWeight',
-      'textAlign', 'whiteSpace', 'wordBreak', 'overflowWrap', 'fontStyle',
-    ]) {
-      assert.deepEqual(reconstructed[key], jsText[key], `text getTextStyle ${key} reconstruction`);
+    // getStyleShadows: {boxShadow, textShadow} reconstructs exactly (f32 projection).
+    for (const className of ['shadow', 'plain']) {
+      const { node } = byClass.get(className);
+      const kernelShadows = h.getStyleShadows(node);
+      const reconstructed = reconstructShadows(run, rowOf(className));
+      assert.deepEqual(
+        f32RoundDeep(reconstructed),
+        f32RoundDeep({ boxShadow: kernelShadows.boxShadow, textShadow: kernelShadows.textShadow }),
+        `${className} getStyleShadows reconstruction`,
+      );
     }
-    assert.equal(jsText.wordSpacing, 3, 'JS getTextStyle carries word-spacing');
-    assert.equal('wordSpacing' in reconstructed, false, 'word-spacing has no existing kernel output slot');
-  }
-
-  // getGridStyle: tracks, plan/auto tracks, gaps, placements and alignment
-  // words reconstruct exactly when a template track list exists.
-  {
-    const { node } = byClass.get('g');
-    assert.deepEqual(
-      f32RoundDeep(reconstructGridStyle(run, rowOf('g'))),
-      f32RoundDeep(resolver.getGridStyle(node)),
-      'g getGridStyle reconstruction',
-    );
-  }
-  // Documented residual: a track-less grid declaration (grid-auto-flow with
-  // no template tracks) cannot emit a gridTracks row (schema requires >= 1
-  // track), so the structured gridStyle record stays non-null on JS only.
-  {
-    const { node } = byClass.get('g-trackless');
-    assert.ok(resolver.getGridStyle(node) !== null, 'JS gridStyle exists for track-less grid flow');
-    assert.equal(rowOf('g-trackless')[SIDE_TABLE_REF_WORD.gridTracks] >>> 0, 0, 'kernel emits no gridTracks row without template tracks');
-    assert.equal(reconstructGridStyle(run, rowOf('g-trackless')), null);
-  }
-
-  // computedBox representable subset reconstructs from record words + rows.
-  {
-    const { node } = byClass.get('box');
-    const computedBox = resolver._lookupSideEntry(node).computedBox;
-    const reconstructed = f32RoundDeep(reconstructComputedBoxRepresentable(run, rowOf('box')));
-    const expected = f32RoundDeep({
-      objectFit: computedBox.objectFit,
-      objectPosition: computedBox.objectPosition,
-      clipPath: computedBox.clipPath,
-      filter: computedBox.filter,
-      backdropFilter: computedBox.backdropFilter,
-      transformOrigin: computedBox.transformOrigin,
-      fontVariantNumeric: computedBox.fontVariantNumeric,
-      fontStyle: computedBox.fontStyle,
-      whiteSpace: computedBox.whiteSpace,
-      wordBreak: computedBox.wordBreak,
-      overflowWrap: computedBox.overflowWrap,
-      textStroke: computedBox.textStroke,
-      boxShadow: computedBox.boxShadow || [],
-      textShadow: computedBox.textShadow || [],
-      backgroundLayers: computedBox.backgroundLayers || null,
+    assert.equal(rowOf('plain')[SIDE_TABLE_REF_WORD.shadows] >>> 0, 0, 'plain node has no shadow row');
+    // Literal shadow layers from the fixture declaration.
+    assert.deepEqual(reconstructShadows(run, rowOf('shadow')), {
+      boxShadow: [
+        { offsetX: 2, offsetY: 3, blur: 4, spread: 0, color: { r: 0, g: 0, b: 0, a: 0.5 }, inset: false },
+        { offsetX: -1, offsetY: -2, blur: 0, spread: 5, color: { r: 1, g: 0, b: 0, a: 1 }, inset: true },
+      ],
+      textShadow: [
+        { offsetX: 0, offsetY: 1, blur: 2, spread: 0, color: { r: 0, g: 1, b: 0, a: 1 }, inset: false },
+      ],
     });
-    assert.deepEqual(reconstructed, expected, 'box computedBox representable subset reconstruction');
-    // Documented residual: backgroundClip / composed animation/transition
-    // shorthand strings have no existing kernel output slot.
-    assert.equal(computedBox.backgroundClip, null);
-    assert.equal('backgroundClip' in reconstructed, false);
+
+    // getAnimationStyle: structured animations/transitions reconstruct exactly.
+    for (const className of ['anim', 'anim-none', 'anim-bezier', 'anim-steps', 'anim-dur-only']) {
+      const { node } = byClass.get(className);
+      assert.deepEqual(
+        f32RoundDeep(reconstructAnimationStyle(run, rowOf(className))),
+        f32RoundDeep(normalizeKernelAnimation(h.getAnimationStyle(node))),
+        `${className} getAnimationStyle reconstruction`,
+      );
+    }
+    // Literal animation timing/values.
+    const anim = reconstructAnimationStyle(run, rowOf('anim'));
+    assert.equal(anim.animations[0].name, 'fade');
+    assert.equal(Math.fround(anim.animations[0].duration), Math.fround(0.2));
+    assert.equal(Math.fround(anim.animations[0].delay), Math.fround(0.1));
+    assert.deepEqual(anim.animations[0].timingFunction, { kind: 'keyword', keyword: 'ease-in' });
+    assert.equal(anim.animations[0].iterationCount, 2);
+    assert.equal(anim.animations[0].direction, 'alternate');
+    assert.equal(anim.animations[0].fillMode, 'both');
+    assert.equal(anim.animations[0].playState, 'paused');
+    assert.deepEqual(anim.transitions.map((t) => t.property), ['opacity', 'transform']);
+    assert.equal(Math.fround(anim.transitions[0].duration), Math.fround(0.3));
+    assert.equal(Math.fround(anim.transitions[1].delay), Math.fround(0.05));
+    assert.deepEqual(reconstructAnimationStyle(run, rowOf('anim-steps')).animations[0].timingFunction, {
+      kind: 'steps', count: 4, position: 'jump-end',
+    });
+    assert.equal(reconstructAnimationStyle(run, rowOf('anim-steps')).animations[0].iterationCount, 'infinite');
+
+    // getBackgroundLayers: parsed gradient/url layers reconstruct exactly.
+    {
+      const { node } = byClass.get('bg');
+      assert.deepEqual(
+        f32RoundDeep(reconstructBackgroundLayers(run, rowOf('bg'))),
+        f32RoundDeep(h.getBackgroundLayers(node)),
+        'bg getBackgroundLayers reconstruction',
+      );
+      assert.deepEqual(reconstructBackgroundLayers(run, rowOf('bg')), [
+        {
+          type: 'gradient',
+          gradient: {
+            type: 'linear',
+            angle: 90,
+            stops: [
+              { color: { r: 1, g: 0, b: 0, a: 1 }, position: 0 },
+              { color: { r: 0, g: 1, b: 0, a: 1 }, position: 1 },
+            ],
+          },
+        },
+        { type: 'url', url: 'a.png' },
+      ]);
+    }
+    assert.equal(rowOf('bg-undeclared')[SIDE_TABLE_REF_WORD.backgroundLayers] >>> 0, 0, 'undeclared background has no row');
+
+    // getTextStyle: all kernel-representable fields reconstruct; word-spacing
+    // remains a documented residual (no existing record/side slot).
+    {
+      const { node } = byClass.get('text');
+      const hooksText = f32RoundDeep(hooks.getTextStyle(node));
+      const kernelText = f32RoundDeep(h.getTextStyle(node));
+      const reconstructed = f32RoundDeep(reconstructTextStyle(run, rowOf('text')));
+      for (const key of [
+        'fontSize', 'lineHeight', 'lineHeightPx', 'letterSpacing', 'fontWeight',
+        'textAlign', 'whiteSpace', 'wordBreak', 'overflowWrap', 'fontStyle',
+      ]) {
+        assert.deepEqual(reconstructed[key], hooksText[key], `text getTextStyle ${key} reconstruction`);
+        assert.deepEqual(reconstructed[key], kernelText[key], `text getTextStyle ${key} kernel parity`);
+      }
+      assert.equal('wordSpacing' in reconstructed, false, 'word-spacing has no existing kernel output slot');
+      assert.equal(reconstructed.fontSize, 18);
+      assert.equal(reconstructed.lineHeight, 27, 'line-height 1.5 x 18px');
+      assert.equal(reconstructed.letterSpacing, 2);
+      assert.equal(reconstructed.fontWeight, 600);
+      assert.equal(reconstructed.textAlign, 'center');
+      assert.equal(reconstructed.whiteSpace, 'nowrap');
+      assert.equal(reconstructed.wordBreak, 'break-all');
+      assert.equal(reconstructed.overflowWrap, 'anywhere');
+      assert.equal(reconstructed.fontStyle, 'italic');
+    }
+
+    // getGridStyle: tracks, plan/auto tracks, gaps, placements and alignment
+    // words reconstruct exactly when a template track list exists.
+    {
+      const { node } = byClass.get('g');
+      assert.deepEqual(
+        f32RoundDeep(reconstructGridStyle(run, rowOf('g'))),
+        f32RoundDeep(h.getGridStyle(node)),
+        'g getGridStyle reconstruction',
+      );
+      assert.deepEqual(reconstructGridStyle(run, rowOf('g')), {
+        templateColumns: [{ type: 'fr', value: 1 }, { type: 'fr', value: 2 }],
+        templateRows: [{ type: 'length', unit: 'px', value: 10 }],
+        autoRows: [{ type: 'auto' }],
+        autoColumns: [{ type: 'length', unit: 'px', value: 40 }],
+        autoFlow: 'column dense',
+        columnGap: 6,
+        rowGap: 5,
+        justifyItems: 'center',
+        alignItems: 'end',
+        alignSelf: 'stretch',
+        justifySelf: 'start',
+        columnStart: '2',
+        columnEnd: 'auto',
+        rowStart: 'auto',
+        rowEnd: 'auto',
+      });
+    }
+    // Documented residual: a track-less grid declaration (grid-auto-flow with
+    // no template tracks) cannot emit a gridTracks row (schema requires >= 1
+    // track), so the structured gridStyle record stays null.
+    {
+      const { node } = byClass.get('g-trackless');
+      assert.equal(h.getGridStyle(node), null, 'kernel gridStyle is null without template tracks');
+      assert.equal(rowOf('g-trackless')[SIDE_TABLE_REF_WORD.gridTracks] >>> 0, 0, 'kernel emits no gridTracks row without template tracks');
+      assert.equal(reconstructGridStyle(run, rowOf('g-trackless')), null);
+    }
+
+    // computedBox representable subset reconstructs from record words + rows.
+    {
+      const { node } = byClass.get('box');
+      const computedBox = h.getComputedBox(node);
+      const reconstructed = f32RoundDeep(reconstructComputedBoxRepresentable(run, rowOf('box')));
+      const expected = f32RoundDeep({
+        objectFit: computedBox.objectFit,
+        objectPosition: computedBox.objectPosition,
+        clipPath: computedBox.clipPath,
+        filter: computedBox.filter,
+        backdropFilter: computedBox.backdropFilter,
+        transformOrigin: computedBox.transformOrigin,
+        fontVariantNumeric: computedBox.fontVariantNumeric,
+        fontStyle: computedBox.fontStyle,
+        whiteSpace: computedBox.whiteSpace,
+        wordBreak: computedBox.wordBreak,
+        overflowWrap: computedBox.overflowWrap,
+        textStroke: computedBox.textStroke,
+        boxShadow: computedBox.boxShadow || [],
+        textShadow: computedBox.textShadow || [],
+        backgroundLayers: computedBox.backgroundLayers || null,
+      });
+      assert.deepEqual(reconstructed, expected, 'box computedBox representable subset reconstruction');
+      // Literal values from the fixture declaration.
+      assert.equal(reconstructed.objectFit, 'cover');
+      assert.equal(reconstructed.objectPosition, '25% 75%');
+      assert.deepEqual(reconstructed.clipPath, {
+        type: 'polygon',
+        fillRule: 'nonzero',
+        points: [
+          { x: { type: 'length', value: 0, unit: 'px' }, y: { type: 'length', value: 0, unit: 'px' } },
+          { x: { type: 'length', value: 100, unit: '%' }, y: { type: 'length', value: 0, unit: 'px' } },
+          { x: { type: 'length', value: 100, unit: '%' }, y: { type: 'length', value: 50, unit: '%' } },
+          { x: { type: 'length', value: 0, unit: 'px' }, y: { type: 'length', value: 100, unit: '%' } },
+        ],
+      });
+      assert.deepEqual(reconstructed.filter, [
+        { type: 'blur', value: 2 },
+        { type: 'brightness', value: Math.fround(1.2) },
+      ]);
+      assert.deepEqual(reconstructed.backdropFilter, [{ type: 'blur', value: 4 }]);
+      assert.deepEqual(reconstructed.transformOrigin, { x: '25%', y: '75%', z: null });
+      assert.deepEqual(reconstructed.fontVariantNumeric, ['tabular-nums']);
+      assert.deepEqual(reconstructed.textStroke, { width: 1, color: { r: 1, g: 0, b: 0, a: 1 } });
+      // Documented residual: backgroundClip / composed animation/transition
+      // shorthand strings have no existing kernel output slot.
+      assert.equal('backgroundClip' in reconstructed, false);
+    }
+  } finally {
+    h.dispose();
   }
 });
+
+// Normalize the kernel getAnimationStyle result (single object or array, string
+// timing functions) to the reconstruction shape.
+function normalizeKernelAnimation(style) {
+  if (style === null || style === undefined) return { animations: null, transitions: null };
+  const listOf = (side) => {
+    if (side === null || side === undefined) return null;
+    return Array.isArray(side) ? side : [side];
+  };
+  const parseTiming = (raw) => {
+    if (typeof raw !== 'string') return { kind: 'unset' };
+    const low = raw.trim().toLowerCase();
+    if (Object.values(EASING_KEYWORD_BY_CODE).includes(low)) return { kind: 'keyword', keyword: low };
+    let match = /^cubic-bezier\(([^)]*)\)$/.exec(low);
+    if (match) {
+      return { kind: 'bezier', values: match[1].split(',').map((part) => Math.fround(Number(part.trim()))) };
+    }
+    match = /^steps\(\s*([^,)]+?)\s*(?:,\s*([^)]+?)\s*)?\)$/.exec(low);
+    if (match) return { kind: 'steps', count: Number(match[1]), position: (match[2] || 'end').trim() };
+    return { kind: 'raw', raw: low };
+  };
+  const animations = listOf(style.animations);
+  const transitions = listOf(style.transitions);
+  return {
+    animations: animations === null ? null : animations.map((rec) => ({
+      name: rec.name === undefined ? null : rec.name,
+      duration: rec.duration,
+      delay: rec.delay,
+      timingFunction: parseTiming(rec.timingFunction),
+      iterationCount: rec.iterationCount === 'infinite' ? 'infinite' : rec.iterationCount,
+      direction: rec.direction,
+      fillMode: rec.fillMode,
+      playState: rec.playState,
+    })),
+    transitions: transitions === null ? null : transitions.map((rec) => ({
+      property: rec.property,
+      duration: rec.duration,
+      delay: rec.delay,
+      timingFunction: parseTiming(rec.timingFunction),
+    })),
+  };
+}
