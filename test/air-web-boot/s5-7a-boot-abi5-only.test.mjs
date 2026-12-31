@@ -15,7 +15,7 @@
 // Pure Node with mocked fetch/GL; no browser, no network.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { createAirGameBoot, resolveCoreWasmUrl } from '../../src/air-web-boot/index.mjs';
@@ -24,6 +24,7 @@ import {
   CORE_ABI_VERSION_V5,
   CORE_CAPABILITY_BITS_V5,
 } from '../../src/air-kernel-core/core-loader.mjs';
+import { AUDIT_CORE_V5_ADDITIVE_EXPORTS } from '../../src/platform/wx/wx-wasm-loader.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { createFakeEnv, createMockGL2 } from './helpers.mjs';
@@ -31,8 +32,66 @@ import { createFakeEnv, createMockGL2 } from './helpers.mjs';
 const BASE = 'https://games.test/s5-7a/index.html';
 const CORE_V5_URL = resolveCoreWasmUrl(BASE);
 const CORE_V5_BYTES = readDist('crates/audit-core/dist-v5/audit_core.wasm');
-const CORE_V4_BYTES = readDist('crates/audit-core/dist-v4/audit_core.wasm');
-const CORE_V3_BYTES = readDist('crates/audit-core/dist-v3/audit_core.wasm');
+// In-memory retired-core fixtures built from dist-v5 (dist/ dist-v2/ dist-v3/
+// dist-v4/ unified core artifacts are deleted and never read): export section
+// filtered to drop the 95 additive v5 slice names so core-loader reports
+// CORE_LOADER_MISSING_EXPORT against its ABI 5 surface.
+const CORE_V4_BYTES = makeReducedCoreBytes();
+const CORE_V3_BYTES = makeReducedCoreBytes();
+
+function readLeb(bytes, offset) {
+  let value = 0;
+  let shift = 0;
+  let pos = offset;
+  for (;;) {
+    const b = bytes[pos++];
+    value |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return { value: value >>> 0, next: pos };
+    shift += 7;
+  }
+}
+
+function encodeLeb(value) {
+  const out = [];
+  let v = value >>> 0;
+  for (;;) {
+    let b = v & 0x7f;
+    v >>>= 7;
+    if (v !== 0) b |= 0x80;
+    out.push(b);
+    if (v === 0) return out;
+  }
+}
+
+function makeReducedCoreBytes() {
+  const drop = new Set(AUDIT_CORE_V5_ADDITIVE_EXPORTS);
+  const sections = [];
+  let offset = 8;
+  while (offset < CORE_V5_BYTES.length) {
+    const id = CORE_V5_BYTES[offset++];
+    const sizeInfo = readLeb(CORE_V5_BYTES, offset);
+    offset = sizeInfo.next;
+    let payload = CORE_V5_BYTES.slice(offset, offset + sizeInfo.value);
+    offset += sizeInfo.value;
+    if (id === 7) {
+      const countInfo = readLeb(payload, 0);
+      let p = countInfo.next;
+      const kept = [];
+      for (let i = 0; i < countInfo.value; i += 1) {
+        const start = p;
+        const lenInfo = readLeb(payload, p);
+        p = lenInfo.next + lenInfo.value;
+        const name = Buffer.from(payload.buffer, payload.byteOffset + lenInfo.next, lenInfo.value).toString('utf8');
+        const kind = payload[p++];
+        p = readLeb(payload, p).next;
+        if (!drop.has(name)) kept.push(payload.slice(start, p));
+      }
+      payload = Buffer.concat([Buffer.from(encodeLeb(kept.length)), ...kept]);
+    }
+    sections.push(Buffer.concat([Buffer.from([id, ...encodeLeb(payload.length)]), payload]));
+  }
+  return new Uint8Array(Buffer.concat([Buffer.from(CORE_V5_BYTES.slice(0, 8)), ...sections]));
+}
 
 const CSS = '.box{width:120px;height:40px;background:#ff0000}';
 const HTML = `<html><head><style>${CSS}</style></head><body><div class="box">A</div></body></html>`;
@@ -299,9 +358,12 @@ test('M503/M518 ABI 5 capability mask contract: accepts 0x7ffffffe only, rejects
   }
 });
 
-test('M503 ABI 5 core-only dist artifacts exist for the retired-core rejection fixtures', () => {
+test('M503/M555 ABI 5 core-only dist-v5 artifact exists and retired fixture bytes are in-memory synthetic', () => {
   const v5Path = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
   assert.ok(v5Path.length > 0);
-  assert.ok(CORE_V4_BYTES.byteLength > 0, 'dist-v4 artifact present for the retired-core fixture');
-  assert.ok(CORE_V3_BYTES.byteLength > 0, 'dist-v3 artifact present for the retired-core fixture');
+  for (const dir of ['dist', 'dist-v2', 'dist-v3', 'dist-v4']) {
+    assert.equal(existsSync(fileURLToPath(new URL(`../../crates/audit-core/${dir}/audit_core.wasm`, import.meta.url))), false, `${dir} artifact must not exist`);
+  }
+  assert.ok(CORE_V4_BYTES.byteLength > 0, 'synthetic retired-ABI fixture bytes built in memory');
+  assert.ok(CORE_V3_BYTES.byteLength > 0, 'synthetic retired-ABI fixture bytes built in memory');
 });

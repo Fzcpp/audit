@@ -34,6 +34,8 @@ import {
   auditCoreDistWasmPath,
   validateAuditCoreArtifact,
 } from '../../tools/wx-build/build-wx.mjs';
+import { brotliCompressSync } from 'node:zlib';
+import { buildWasm, customSection, signedConstReturnBody } from '../air-core-gate/fixtures.mjs';
 import {
   AUDIT_CORE_FINAL_FORM_ABI_VERSION,
   AUDIT_CORE_FINAL_FORM_ABI_VERSION_V5,
@@ -53,11 +55,33 @@ import {
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const DIST_V5 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 const DIST_V5_BR = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm.br');
-const DIST_V4 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm');
-const DIST_V4_BR = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm.br');
-const DIST_V3 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm');
-const DIST_V2 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
-const DIST_V1 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+// In-memory synthetic retired-ABI fixtures (never written to disk): the ABI
+// 5 committed dist/dist-v2/dist-v3/dist-v4 artifacts are deleted, so retired
+// profile rejection is proven with synthetic modules carrying the ABI 5
+// export surface with `air_core_abi_version()` returning 4/3/2/1 (or an
+// ABI 4-shaped export surface missing the 95 additive v5 functions).
+function syntheticRetiredCore(abiVersion, capabilities, { omitAdditive = false } = {}) {
+  const names = omitAdditive
+    ? AUDIT_CORE_EXPORTS.filter((n) => !loader.AUDIT_CORE_V5_ADDITIVE_EXPORTS.includes(n))
+    : AUDIT_CORE_EXPORTS;
+  const exports = names
+    .filter((n) => n !== '__data_end' && n !== '__heap_base')
+    .map((name) => ({ name, kind: name === 'memory' ? 'memory' : 'function' }));
+  exports.push({ name: '__data_end', kind: 'global' }, { name: '__heap_base', kind: 'global' });
+  const funcs = exports.filter((e) => e.kind === 'function');
+  const bytes = buildWasm({
+    exports,
+    globals: 2,
+    valueReturningExports: ['air_core_abi_version', 'air_core_capabilities'],
+    functionBodies: funcs.map((e) => {
+      if (e.name === 'air_core_abi_version') return signedConstReturnBody(abiVersion);
+      if (e.name === 'air_core_capabilities') return signedConstReturnBody(capabilities);
+      return [0x0b];
+    }),
+    extraSections: [customSection('synthetic-pad', Buffer.alloc(60000, 0x61))],
+  });
+  return { bytes, br: brotliCompressSync(bytes), names: exports.map((e) => e.name) };
+}
 
 const MANIFEST = {
   subpackages: [
@@ -159,16 +183,16 @@ test('M485 wx loader admits only ABI 5 cores and rejects ABI 4 (dist-v4) with ty
   assert.equal(res5.profile, 'audit-core');
   assert.equal(res5.expectedExports.length, 289);
 
-  const v4Bytes = new Uint8Array(fs.readFileSync(DIST_V4));
-  const host4 = makeBytePathHost({ [CORE_PATH]: v4Bytes });
+  const v4Artifact = syntheticRetiredCore(4, 0x7ffe, { omitAdditive: true });
+  const host4 = makeBytePathHost({ [CORE_PATH]: v4Artifact.bytes });
   await assert.rejects(
     () => loadWxCoreWasm({ host: host4.host, brFallback: false }),
     (e) => isLoaderCode(WX_WASM_ERROR_CODES.MISSING_EXPORTS)(e) && e.missing.length === 95,
   );
   assert.deepEqual(host4.calls, [CORE_PATH], 'ABI 4 export-surface failure must not be masked by a .br retry');
 
-  for (const retiredDist of [DIST_V3, DIST_V2, DIST_V1]) {
-    const bytes = new Uint8Array(fs.readFileSync(retiredDist));
+  for (const abiVersion of [3, 2, 1]) {
+    const { bytes } = syntheticRetiredCore(abiVersion, 0x7e, { omitAdditive: true });
     const host = makeBytePathHost({ [CORE_PATH]: bytes });
     await assert.rejects(
       () => loadWxCoreWasm({ host: host.host, brFallback: false }),
@@ -191,9 +215,9 @@ test('M485 wx loader admits only ABI 5 cores and rejects ABI 4 (dist-v4) with ty
     { abiVersion: 5, capabilities: 0x7ffffffe },
   );
 
-  // ABI 4 surface mock (the committed dist-v4 export list, 196 names) fails the
-  // ABI 5 strict profile with the 95 v5 slice exports missing.
-  const v4ExportNames = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(DIST_V4))).map((e) => e.name);
+  // ABI 4 surface mock (196 names, missing the 95 v5 slice exports) fails
+  // the ABI 5 strict profile with the 95 v5 slice exports missing.
+  const v4ExportNames = WebAssembly.Module.exports(new WebAssembly.Module(v4Artifact.bytes)).map((e) => e.name);
   assert.equal(v4ExportNames.length, 196);
   const v4SurfaceMock = makeCoreExports(v4ExportNames, { abi: 4, caps: 0x7ffe });
   assert.throws(
@@ -213,14 +237,13 @@ test('M485 build-wx staged-core validation is ABI 5-only (dist-v5 passes, dist-v
   assert.equal(ok.expectedExportCount, 291);
   assert.equal(ok.importCount, 0);
 
-  const v4 = fs.readFileSync(DIST_V4);
-  const v4Br = fs.readFileSync(DIST_V4_BR);
+  const { bytes: v4, br: v4Br } = syntheticRetiredCore(4, 0x7ffe);
   assert.throws(
     () => validateAuditCoreArtifact(v4, v4Br),
     (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_AUDIT_CORE_ABI',
   );
   assert.throws(
-    () => validateAuditCoreArtifact(v4, v4Br, 'dist-v4'),
+    () => validateAuditCoreArtifact(v4, v4Br, 'abi4-retired-core'),
     (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_AUDIT_CORE_ABI' && /expected 5/.test(e.message),
   );
 
@@ -255,14 +278,16 @@ test('M485 package-gate final-form contract is ABI 5-only (dist-v5 passes, dist-
   const v5Br = validateWasmBrFinalForm(fs.readFileSync(DIST_V5_BR), resolveWasmFinalFormExpectation('core-br'));
   assert.equal(v5Br.pass, true, v5Br.message);
 
-  const v4 = validateWasmModuleFinalForm(fs.readFileSync(DIST_V4), expectation);
+  const v4Fixture = syntheticRetiredCore(4, 0x7ffe);
+  const v4 = validateWasmModuleFinalForm(v4Fixture.bytes, expectation);
   assert.equal(v4.pass, false);
   assert.equal(v4.code, 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH');
-  const v4Br = validateWasmBrFinalForm(fs.readFileSync(DIST_V4_BR), resolveWasmFinalFormExpectation('core-br'));
+  const v4Br = validateWasmBrFinalForm(v4Fixture.br, resolveWasmFinalFormExpectation('core-br'));
   assert.equal(v4Br.pass, false);
   assert.equal(v4Br.code, 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH');
-  for (const retired of [DIST_V3, DIST_V2, DIST_V1]) {
-    const verdict = validateWasmModuleFinalForm(fs.readFileSync(retired), expectation);
+  for (const [abiVersion, caps] of [[3, 0x1ffe], [2, 0xffe], [1, 0x7e]]) {
+    const { bytes } = syntheticRetiredCore(abiVersion, caps);
+    const verdict = validateWasmModuleFinalForm(bytes, expectation);
     assert.equal(verdict.pass, false);
     assert.equal(verdict.code, 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH');
   }
@@ -293,8 +318,7 @@ test('M485 package gate admits a dist-v5 package and rejects a dist-v4 package e
   assert.equal(coreCheck.finalForm.performed, true);
   assert.equal(coreCheck.finalForm.exportCount, 291);
 
-  const v4 = fs.readFileSync(DIST_V4);
-  const v4Br = fs.readFileSync(DIST_V4_BR);
+  const { bytes: v4, br: v4Br } = syntheticRetiredCore(4, 0x7ffe);
   const fail4 = evaluateWxPackageSizes(
     inspectWxPackageFiles(corePackageFiles(v4, v4Br), { manifest: MANIFEST }),
     { requireAuditWasm: true },

@@ -107,15 +107,14 @@ test('dist-v5 export surface matches pins: 291 total / 288 fns / 69 style, probe
 
   assertSameSet(wxLoader.AUDIT_CORE_V5_EXPORTS, allNames, 'wx AUDIT_CORE_V5_EXPORTS');
   assertSameSet(wxLoader.AUDIT_CORE_V5_REQUIRED_EXPORTS, [...fnNames, 'memory'], 'wx AUDIT_CORE_V5_REQUIRED_EXPORTS');
-  const v4Bytes = readFileSync(new URL('../../crates/audit-core/dist-v4/audit_core.wasm', import.meta.url));
-  const v4Fns = new Set(
-    WebAssembly.Module.exports(new WebAssembly.Module(v4Bytes))
-      .filter((entry) => entry.kind === 'function')
-      .map((entry) => entry.name),
-  );
-  const expectedAdditive = fnNames.filter((name) => !v4Fns.has(name));
-  assert.equal(expectedAdditive.length, 95);
-  assertSameSet(wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS, expectedAdditive, 'wx AUDIT_CORE_V5_ADDITIVE_EXPORTS');
+  assert.equal(wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS.length, 95);
+  assert.equal(new Set(wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS).size, 95);
+  for (const name of wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS) {
+    assert.ok(fnNames.includes(name), `dist-v5 must export additive v5 symbol ${name}`);
+  }
+  for (const name of [...EXT_VALUE_EXPORTS, ...EXT_INLINE_EXPORTS]) {
+    assert.ok(wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS.includes(name), `additive list must include ext export ${name}`);
+  }
   assert.ok(!wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS.includes('air_style_clip_parse_box_kind'));
 
   const profile = packageGate.AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5];

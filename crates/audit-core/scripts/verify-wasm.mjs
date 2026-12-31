@@ -598,54 +598,6 @@ export const EXPECTED_FUNCTION_EXPORTS_V5 = Object.freeze([
 ]);
 
 export const ABI_PROFILES = Object.freeze({
-  1: Object.freeze({
-    abi: 1,
-    abiVersion: EXPECTED_ABI_VERSION,
-    capabilities: EXPECTED_CAPABILITIES,
-    knownCapabilities: KNOWN_CAPABILITIES,
-    functionExports: EXPECTED_FUNCTION_EXPORTS,
-    functionCount: EXPECTED_FUNCTION_EXPORTS.length,
-    exportCount: EXPECTED_FUNCTION_EXPORTS.length + REQUIRED_LINKER_EXPORTS.length,
-    optionalFunctionExports: Object.freeze([]),
-    functionCountWithOptional: EXPECTED_FUNCTION_EXPORTS.length,
-    exportCountWithOptional: EXPECTED_FUNCTION_EXPORTS.length + REQUIRED_LINKER_EXPORTS.length,
-  }),
-  2: Object.freeze({
-    abi: 2,
-    abiVersion: EXPECTED_ABI_VERSION_V2,
-    capabilities: EXPECTED_CAPABILITIES_V2,
-    knownCapabilities: KNOWN_CAPABILITIES_V2,
-    functionExports: EXPECTED_FUNCTION_EXPORTS_V2,
-    functionCount: EXPECTED_FUNCTION_EXPORTS_V2.length,
-    exportCount: EXPECTED_FUNCTION_EXPORTS_V2.length + REQUIRED_LINKER_EXPORTS.length,
-    optionalFunctionExports: Object.freeze([]),
-    functionCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V2.length,
-    exportCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V2.length + REQUIRED_LINKER_EXPORTS.length,
-  }),
-  3: Object.freeze({
-    abi: 3,
-    abiVersion: EXPECTED_ABI_VERSION_V3,
-    capabilities: EXPECTED_CAPABILITIES_V3,
-    knownCapabilities: KNOWN_CAPABILITIES_V3,
-    functionExports: EXPECTED_FUNCTION_EXPORTS_V3,
-    functionCount: EXPECTED_FUNCTION_EXPORTS_V3.length,
-    exportCount: EXPECTED_FUNCTION_EXPORTS_V3.length + REQUIRED_LINKER_EXPORTS.length,
-    optionalFunctionExports: STYLE_CONTENT_INFO_FUNCTION_EXPORTS,
-    functionCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V3_WITH_CONTENT.length,
-    exportCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V3_WITH_CONTENT.length + REQUIRED_LINKER_EXPORTS.length,
-  }),
-  4: Object.freeze({
-    abi: 4,
-    abiVersion: EXPECTED_ABI_VERSION_V4,
-    capabilities: EXPECTED_CAPABILITIES_V4,
-    knownCapabilities: KNOWN_CAPABILITIES_V4,
-    functionExports: EXPECTED_FUNCTION_EXPORTS_V4,
-    functionCount: EXPECTED_FUNCTION_EXPORTS_V4.length,
-    exportCount: EXPECTED_FUNCTION_EXPORTS_V4.length + REQUIRED_LINKER_EXPORTS.length,
-    optionalFunctionExports: Object.freeze([]),
-    functionCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V4.length,
-    exportCountWithOptional: EXPECTED_FUNCTION_EXPORTS_V4.length + REQUIRED_LINKER_EXPORTS.length,
-  }),
   5: Object.freeze({
     abi: 5,
     abiVersion: EXPECTED_ABI_VERSION_V5,
@@ -660,10 +612,12 @@ export const ABI_PROFILES = Object.freeze({
   }),
 });
 
+export const RETIRED_ABI_MESSAGE = 'ABI v1..v4 unified core artifacts are retired; build/verify ABI 5 dist-v5 only';
+
 export function resolveAbiProfile(abi) {
-  const key = abi === undefined || abi === null ? 1 : abi;
-  if (key !== 1 && key !== 2 && key !== 3 && key !== 4 && key !== 5) {
-    throw new Error(`unsupported core ABI profile ${String(abi)} (expected 1, 2, 3, 4 or 5)`);
+  const key = abi === undefined || abi === null ? 5 : abi;
+  if (key !== 5) {
+    throw new Error(`unsupported core ABI profile ${String(abi)} (expected 5): ${RETIRED_ABI_MESSAGE}`);
   }
   return ABI_PROFILES[key];
 }
@@ -901,15 +855,11 @@ export function verifyCoreWasm(input, options = {}) {
 }
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_DIST_V1 = path.resolve(HERE, '..', 'dist', 'audit_core.wasm');
-const DEFAULT_DIST_V2 = path.resolve(HERE, '..', 'dist-v2', 'audit_core.wasm');
-const DEFAULT_DIST_V3 = path.resolve(HERE, '..', 'dist-v3', 'audit_core.wasm');
-const DEFAULT_DIST_V4 = path.resolve(HERE, '..', 'dist-v4', 'audit_core.wasm');
 const DEFAULT_DIST_V5 = path.resolve(HERE, '..', 'dist-v5', 'audit_core.wasm');
-export const DEFAULT_DIST = DEFAULT_DIST_V1;
+export const DEFAULT_DIST = DEFAULT_DIST_V5;
 
 export function parseVerifyArgs(argv) {
-  const args = { abi: 1, input: null, help: false };
+  const args = { abi: 5, input: null, help: false };
   let abiExplicit = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -918,10 +868,13 @@ export function parseVerifyArgs(argv) {
       if (abiExplicit) throw new Error('--abi 重复指定');
       abiExplicit = true;
       const value = arg === '--abi' ? argv[++i] : arg.slice('--abi='.length);
-      if (value !== '1' && value !== '2' && value !== '3' && value !== '4' && value !== '5') {
-        throw new Error(`--abi 必须是 1、2、3、4 或 5，收到：${String(value)}`);
+      if (value !== '5') {
+        if (value === '1' || value === '2' || value === '3' || value === '4') {
+          throw new Error(`${RETIRED_ABI_MESSAGE} (received --abi ${value})`);
+        }
+        throw new Error(`--abi 必须是 5（${RETIRED_ABI_MESSAGE}），收到：${String(value)}`);
       }
-      args.abi = Number(value);
+      args.abi = 5;
       continue;
     }
     if (arg.startsWith('-')) throw new Error(`未知或不支持的参数：${arg}`);
@@ -929,15 +882,7 @@ export function parseVerifyArgs(argv) {
     args.input = arg;
   }
   if (args.input === null) {
-    args.input = args.abi === 5
-      ? DEFAULT_DIST_V5
-      : args.abi === 4
-        ? DEFAULT_DIST_V4
-        : args.abi === 3
-          ? DEFAULT_DIST_V3
-          : args.abi === 2
-            ? DEFAULT_DIST_V2
-            : DEFAULT_DIST_V1;
+    args.input = DEFAULT_DIST_V5;
   }
   return args;
 }
@@ -946,7 +891,7 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
   try {
     const args = parseVerifyArgs(process.argv.slice(2));
     if (args.help) {
-      console.log('Usage: node crates/audit-core/scripts/verify-wasm.mjs [--abi 1|2|3|4|5] [<core.wasm>]');
+      console.log('Usage: node crates/audit-core/scripts/verify-wasm.mjs [--abi 5] [<core.wasm>]');
     } else {
       const target = path.resolve(args.input);
       const summary = verifyCoreWasm(readFileSync(target), { abi: args.abi });

@@ -1,33 +1,52 @@
-# audit-core — unified persistent core (P6)
+# audit-core — unified persistent core (P6, ABI 5 `dist-v5`)
+
+**Core ABI 5 `dist-v5` is the SOLE unified core profile and committed artifact
+in this repository**: `crates/audit-core/dist-v5/audit_core.wasm` (+ Brotli
+twin `.wasm.br` and `wasm-core-pack.manifest.json`), built with Cargo feature
+`abi-v5`, **291 exports = 288 function exports + 3 linker exports**
+(`memory`, `__data_end`, `__heap_base`), `air_core_abi_version() == 5`,
+`air_core_capabilities() == 0x7ffffffe`, 0 imports. Production `src/` and
+`tools/` load only `dist-v5`. `scripts/build-wasm.mjs` and
+`scripts/verify-wasm.mjs` build/verify **ABI 5 `dist-v5` only** (default or
+`--abi 5`); `--abi 1|2|3|4` fails closed on stderr before any disk write.
+
+> **Retired ABI 1–4 (artifacts removed from tree; retained as historical note only).**
+> The former committed unified core artifact directories `dist/` (ABI 1),
+> `dist-v2/` (ABI 2), `dist-v3/` (ABI 3) and `dist-v4/` (ABI 4) — all
+> `.wasm`, `.wasm.br` and manifest files — have been physically deleted from
+> git (M555). The Cargo features `abi-v2`, `abi-v3` and `abi-v4` remain
+> unchanged in `Cargo.toml` because `abi-v5` chains through them to compile
+> the kernel feature slices, and a default-feature (`default = []`) native
+> Rust build still compiles core ABI version 1 (`air_core_abi_version() == 1`,
+> caps `0x7e`, 109 functions + 3 linker = 112 combined exports). None of ABI
+> 1–4 is a committed or supported unified core wasm artifact anymore.
 
 Single Rust `cdylib` + `rlib` wasm core combining `audit-layout-kernel`,
 `audit-style-kernel`, `audit-render-plan-kernel` and `audit-font-shaper` into
-one module with one shared linear memory and 0 imports. All four kernels are
-linked as path dependencies; each namespace module re-exports the kernel's
-`core_embed` surface and invokes its `init` / `force_link` hook so all 109 v1
-(156 v2) C ABI exports survive LTO and wasm section GC.
+one module with one shared linear memory and 0 imports. Under `abi-v5` it
+additionally links `audit-hit-kernel`, `audit-svg-kernel` and
+`audit-anim-kernel` plus every default-off kernel feature slice. Each
+namespace module re-exports the kernel's `core_embed` surface and invokes its
+`init` / `force_link` hook so all 288 C ABI exports survive LTO and wasm
+section GC.
 
-Cargo feature `abi-v2` (default off, M211) selects the additive core ABI
-version 2 profile: it enables the layout / render-plan `abi-v2` exports and
-links the `audit-hit-kernel`, `audit-svg-kernel` and `audit-anim-kernel`
-namespaces (159 exports = 156 functions + 3 linker exports, `air_core_abi_version`
-= 2, `air_core_capabilities` = `0xffe`). M307 also enables
-`audit-anim-kernel/anim-v2` inside `abi-v2` (inherited by `abi-v3`), so the
-linked `air_anim_sample` accepts flag bit2 (`ANC1` context input) and bit3
-(`ANM1` metadata output) while the 12 `air_anim_*` exports and capability
-masks stay unchanged.
+## Committed artifact profile: Core ABI 5 `dist-v5` (Cargo feature `abi-v5`; M396, M439, M456, M518, M531, M545)
 
-Cargo feature `abi-v3` (default off, M251; implies `abi-v2`; M289 adds
-style content-info) selects the additive core ABI version 3 handoff
-profile: 7 `air_arena_*` handoff registry exports, 4 layout / 5 style (2
-handoff + 3 content-info) / 3 render-plan exports (178 exports = 175
-functions + 3 linker exports, `air_core_abi_version` = 3,
-`air_core_capabilities` = `0x1ffe`, bit 12 `CAP_ARENA_HANDOFF 0x1000`). The
-3 content-info exports (`air_style_content_count`, `air_style_content_len`
-and `air_style_content_ptr`) are an optional additive group: base 172
-functions / 175 exports stay valid and a partial trio fails closed.
+- `air_core_abi_version() -> u32` — returns `5`.
+- `air_core_capabilities() -> u32` — returns `0x7ffffffe` (bits 1..30; bit 0
+  and bit 31 reserved = 0).
+- 0 imports; one shared `memory`; exactly **291 exports = 288 function
+  exports** (2 core + 7 arena + 53 layout + 69 style + 101 render-plan + 18
+  font + 11 hit + 15 svg + 12 anim) **+ `memory`, `__data_end`, `__heap_base`**.
+- Committed artifact: `dist-v5/audit_core.wasm` (+ deterministic Brotli twin
+  `dist-v5/audit_core.wasm.br` and `dist-v5/wasm-core-pack.manifest.json`).
+  The full ABI 5 contract is [`ABI.md`](ABI.md) §13.
 
-## Current exports (linked build, core ABI v1 default)
+## Base Rust namespaces (default-feature build, core ABI v1 Rust surface — no committed wasm artifact)
+
+In the default-feature (`default = []`) Rust build only (Retired ABI 1–4 as a
+committed unified core artifact — artifacts removed from tree; retained as
+historical note only):
 
 - `air_core_abi_version() -> u32` — returns `1` (returns `2` with feature
   `abi-v2`).
@@ -44,13 +63,16 @@ functions / 175 exports stay valid and a partial trio fails closed.
   - bits 7..31: reserved, must be 0 under core ABI v1 (known mask `0x7e`)
 - linker exports: `memory` (one shared memory), `__data_end`, `__heap_base`.
 - 0 imports; module instantiates with `{}`.
-- Exactly 112 exports: 109 functions (2 core + 34 + 15 + 43 + 15) + 3 linker
-  exports. The full union contract is in [`ABI.md`](ABI.md).
+- 112 combined exports in this default Rust feature set: 109 functions
+  (2 core + 34 + 15 + 43 + 15) + 3 linker exports (historical v1 base union;
+  no `dist/` wasm artifact is committed). The full contract is in
+  [`ABI.md`](ABI.md).
 
-## Core ABI v2 (Cargo feature `abi-v2`, default off; M199 §7, M211)
+## Core ABI v2 (Cargo feature `abi-v2`, default off; M199 §7, M211) — Retired ABI 1–4 (artifacts removed from tree; retained as historical note only)
 
-The `abi-v2` Cargo feature links the additive v2 surface without changing the
-default v1 build (`112` exports / ABI 1 / `0x7e`):
+The `abi-v2` Cargo feature links the additive v2 surface into the Rust crate
+without changing the default-feature Rust build (`112` exports / ABI 1 /
+`0x7e`); its unified `dist-v2/` wasm artifact is retired and deleted:
 
 - `air_core_abi_version() -> u32` — returns `2`.
 - `air_core_capabilities() -> u32` — returns `0xffe` (bits 1..11):
@@ -69,16 +91,16 @@ default v1 build (`112` exports / ABI 1 / `0x7e`):
   render-plan text-shadow output exports join the 50-name surface).
 - Namespace ABI versions: layout 2, style 1, render-plan 3, hit 1, svg 1,
   anim 1; font has no version export.
-- Committed artifact: `dist-v2/audit_core.wasm` (+ deterministic Brotli twin
-  `dist-v2/audit_core.wasm.br` and `dist-v2/wasm-core-pack.manifest.json`).
-  The full v2 contract is ABI.md §10.
+- Historical artifact (Retired ABI 1–4 — artifacts removed from tree;
+  retained as historical note only, no longer committed):
+  `dist-v2/audit_core.wasm`. The historical v2 contract is ABI.md §10.
 
-## Core ABI v3 (Cargo feature `abi-v3`, default off; M251, M289)
+## Core ABI v3 (Cargo feature `abi-v3`, default off; M251, M289) — Retired ABI 1–4 (artifacts removed from tree; retained as historical note only)
 
 The `abi-v3` Cargo feature (implies `abi-v2`) links the additive handoff
 surface and enables `audit-style-kernel/content-info` without changing the
-v1 or v2 builds (`112` exports / ABI 1 / `0x7e` and `159` exports / ABI 2 /
-`0xffe`):
+default-feature or `abi-v2` Rust feature builds; its unified `dist-v3/` wasm
+artifact is retired and deleted:
 
 - `air_core_abi_version() -> u32` — returns `3`.
 - `air_core_capabilities() -> u32` — returns `0x1ffe` (bits 1..12):
@@ -109,18 +131,18 @@ v1 or v2 builds (`112` exports / ABI 1 / `0x7e` and `159` exports / ABI 2 /
   render-plan handoff exports (`air_render_set_styles_from_segment`,
   `air_render_set_side_tables_from_segment`,
   `air_render_set_tree_from_segments`).
-- Committed artifact: `dist-v3/audit_core.wasm` (+ deterministic Brotli twin
-  `dist-v3/audit_core.wasm.br` and `dist-v3/wasm-core-pack.manifest.json`).
-  The full v3 contract is ABI.md §11.
+- Historical artifact (Retired ABI 1–4 — artifacts removed from tree;
+  retained as historical note only, no longer committed):
+  `dist-v3/audit_core.wasm`. The historical v3 contract is ABI.md §11.
 
-## Core ABI v4 (Cargo feature `abi-v4`, default off; M367, M348 survey)
+## Core ABI v4 (Cargo feature `abi-v4`, default off; M367, M348 survey) — Retired ABI 1–4 (artifacts removed from tree; retained as historical note only)
 
 The `abi-v4` Cargo feature (implies `abi-v3`; enables
 `audit-render-plan-kernel/abi-v5`, which implies render abi-v4 -> abi-v3 ->
 abi-v2) aggregates the 13 S2e filters/groups exports (M297) and the 5 S2d
-resources/image-item exports (M335) into one exact profile without changing
-the v1/v2/v3 builds (`112` exports / ABI 1 / `0x7e`, `159` exports / ABI 2 /
-`0xffe`, `178` exports / ABI 3 / `0x1ffe`):
+resources/image-item exports (M335) into one exact Rust feature profile
+(chained by `abi-v5`); its unified `dist-v4/` wasm artifact is retired and
+deleted:
 
 - `air_core_abi_version() -> u32` — returns `4`.
 - `air_core_capabilities() -> u32` — returns `0x7ffe` (bits 1..14):
@@ -141,11 +163,11 @@ the v1/v2/v3 builds (`112` exports / ABI 1 / `0x7e`, `159` exports / ABI 2 /
   table `air_render_group_*`, filter-state/step/function tables
   `air_render_filter_*`) + 5 S2d (`air_render_resource_stride_u32`,
   `air_render_set_resources`, `air_render_image_item_*`).
-- Committed artifact: `dist-v4/audit_core.wasm` (+ deterministic Brotli twin
-  `dist-v4/audit_core.wasm.br` and `dist-v4/wasm-core-pack.manifest.json`).
-  The full v4 contract is ABI.md §12.
+- Historical artifact (Retired ABI 1–4 — artifacts removed from tree;
+  retained as historical note only, no longer committed):
+  `dist-v4/audit_core.wasm`. The historical v4 contract is ABI.md §12.
 
-## Core ABI v5 (Cargo feature `abi-v5`, default off; M396, M439, M456, M518)
+## Core ABI v5 details (Cargo feature `abi-v5`; sole committed unified core profile; M396, M439, M456, M518)
 
 The `abi-v5` Cargo feature (implies `abi-v4`; enables
 `audit-render-plan-kernel/abi-v13`, `audit-layout-kernel/text-layout-v1`,
@@ -153,9 +175,7 @@ The `abi-v5` Cargo feature (implies `abi-v4`; enables
 `audit-style-kernel/selector-query`, `audit-style-kernel/values-parse`,
 `audit-style-kernel/inline-parse`, `audit-svg-kernel/svg-query` and
 `audit-font-shaper/atlas-plan`) aggregates every default-off kernel feature
-slice into one exact profile without changing the v1/v2/v3/v4 builds (`112`
-exports / ABI 1 / `0x7e`, `159` exports / ABI 2 / `0xffe`, `178` exports /
-ABI 3 / `0x1ffe`, `196` exports / ABI 4 / `0x7ffe`):
+slice into one exact profile — the only committed unified core artifact:
 
 - `air_core_abi_version() -> u32` — returns `5`.
 - `air_core_capabilities() -> u32` — returns `0x7ffffffe` (bits 1..30):
@@ -306,93 +326,66 @@ ABI 3 / `0x1ffe`, `196` exports / ABI 4 / `0x7ffe`):
   `handoff::publish` round-trip); v4 and v5 live-linkage tests pin the 73 /
   101 render tables, the 53 / 69 / 15 / 18 v5 namespace tables, the 288-function
   union and the `0x7ffe` / `0x7ffffffe` capability masks.
-- `scripts/build-wasm.mjs` — offline/locked wasm release build, dist install,
-  verification, and optional two-build determinism check (`--abi 1|2|3|4|5`,
-  `--out-dir`, `--verify-only`).
-- `scripts/verify-wasm.mjs` — 0-import / exact-112-export (v1) or
-  exact-159-export (v2) or v3 (base 175 exports / 172 functions, optional
-  content-info trio all-or-nothing accepted -> 178 exports / 175 functions)
-  or v4 (196 exports / 193 functions / `0x7ffe`) or v5 (291 exports / 288
-  functions / `0x7ffffffe`)
-  / ABI behavior verifier for
-  `dist/audit_core.wasm`, `dist-v2/audit_core.wasm`,
-  `dist-v3/audit_core.wasm`, `dist-v4/audit_core.wasm` or
-  `dist-v5/audit_core.wasm`.
-- `dist/audit_core.wasm` — committed linked v1 wasm artifact.
-- `dist/audit_core.wasm.br` + `dist/wasm-core-pack.manifest.json` —
-  committed deterministic Brotli twin of the v1 wasm and its core-pack
-  manifest (schema `audit-wasm-core-pack/1`; M173, refreshed by M179,
-  refreshed by M195, refreshed by M227, refreshed by M224, refreshed by
-  M234, refreshed by M239, refreshed by M244, refreshed by M251, refreshed
-  by M257, refreshed by M261, refreshed by M267, refreshed by M295, see
-  Provenance).
-- `dist-v2/audit_core.wasm` + `dist-v2/audit_core.wasm.br` +
-  `dist-v2/wasm-core-pack.manifest.json` — committed deterministic core ABI
-  v2 artifact (M211, refreshed by M227, refreshed by M224, refreshed by M234,
-  refreshed by M239, refreshed by M244, refreshed by M251, refreshed by
-  M257, refreshed by M261, refreshed by M267, refreshed by M295, refreshed
-  by M307, refreshed by M331, refreshed by M374, refreshed by M382; 159 exports / ABI 2 / `0xffe`)
-  and its Brotli twin and manifest.
-- `dist-v3/audit_core.wasm` + `dist-v3/audit_core.wasm.br` +
-  `dist-v3/wasm-core-pack.manifest.json` — committed deterministic core ABI
-  v3 artifact (M251, refreshed by M257, refreshed by M261, refreshed by
-  M267, refreshed by M289, refreshed by M295, refreshed by M307, refreshed
-  by M331, refreshed by M374, refreshed by M382; 178 exports
-  / 175 functions / ABI 3 / `0x1ffe`, base 175 / 172 surface still accepted)
-  and its Brotli twin and manifest.
-- `dist-v4/audit_core.wasm` + `dist-v4/audit_core.wasm.br` +
-  `dist-v4/wasm-core-pack.manifest.json` — committed deterministic core ABI
-  v4 artifact (M367, refreshed by M374, refreshed by M382; 196 exports / 193 functions / render 73 / style 20
-  required / ABI 4 / `0x7ffe`) and its Brotli twin and manifest.
+- `scripts/build-wasm.mjs` — ABI 5-only offline/locked wasm release build
+  (`--features abi-v5`), `dist-v5` install, verification, and optional
+  two-build determinism check (`--abi 5` or omitted, `--out-dir`,
+  `--deterministic`, `--verify-only`; `--abi 1|2|3|4` exits 1 before any
+  write with `ABI v1..v4 unified core artifacts are retired; build/verify
+  ABI 5 dist-v5 only`).
+- `scripts/verify-wasm.mjs` — ABI 5-only 0-import / exact-291-export (288
+  functions + 3 linker) / ABI 5 / `0x7ffffffe` verifier for committed
+  `dist-v5/audit_core.wasm` (default input when omitted, or an explicit
+  `.wasm` path with `--abi 5` or omitted `--abi`). `ABI_PROFILES` and
+  `resolveAbiProfile` only resolve profile `5` (omitted/null defaults to 5).
 - `dist-v5/audit_core.wasm` + `dist-v5/audit_core.wasm.br` +
-  `dist-v5/wasm-core-pack.manifest.json` — committed deterministic core ABI
-  v5 artifact (M396, refreshed by M439, M456, M518, M531 and M545; 291 exports / 288
-  functions / render 101 / layout 53 / style 69 / svg 15 / font 18 / ABI 5 /
-  `0x7ffffffe`) and its Brotli twin and manifest.
+  `dist-v5/wasm-core-pack.manifest.json` — **SOLE committed** deterministic
+  unified core artifact (ABI 5: 291 exports / 288 functions / render 101 /
+  layout 53 / style 69 / svg 15 / font 18 / caps `0x7ffffffe`), its Brotli
+  twin and its core-pack manifest.
+- Retired ABI 1–4 (artifacts removed from tree; retained as historical note
+  only): former `dist/` (v1, 112 exports), `dist-v2/` (v2, 159 exports),
+  `dist-v3/` (v3, 178 exports) and `dist-v4/` (v4, 196 exports) directories
+  and all `.wasm`, `.wasm.br` and `wasm-core-pack.manifest.json` files inside
+  them are deleted from git and no longer committed.
 
 ## Build and test
 
+All unified core wasm build, verify, gate and pack commands target `dist-v5`
+only:
+
 ```bash
 cargo test --offline --locked --manifest-path crates/audit-core/Cargo.toml
-cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-core/Cargo.toml
-cargo test --offline --locked --features abi-v3 --manifest-path crates/audit-core/Cargo.toml
-cargo test --offline --locked --features abi-v4 --manifest-path crates/audit-core/Cargo.toml
 cargo test --offline --locked --features abi-v5 --manifest-path crates/audit-core/Cargo.toml
 node crates/audit-core/scripts/build-wasm.mjs
 node crates/audit-core/scripts/build-wasm.mjs --deterministic
-node crates/audit-core/scripts/verify-wasm.mjs crates/audit-core/dist/audit_core.wasm
-node crates/audit-core/scripts/build-wasm.mjs --abi 2 --deterministic
-node crates/audit-core/scripts/verify-wasm.mjs --abi 2 crates/audit-core/dist-v2/audit_core.wasm
-node crates/audit-core/scripts/build-wasm.mjs --abi 3 --deterministic
-node crates/audit-core/scripts/verify-wasm.mjs --abi 3 crates/audit-core/dist-v3/audit_core.wasm
-node crates/audit-core/scripts/build-wasm.mjs --abi 4 --deterministic
-node crates/audit-core/scripts/verify-wasm.mjs --abi 4 crates/audit-core/dist-v4/audit_core.wasm
 node crates/audit-core/scripts/build-wasm.mjs --abi 5 --deterministic
+node crates/audit-core/scripts/build-wasm.mjs --verify-only --abi 5
+node crates/audit-core/scripts/verify-wasm.mjs
 node crates/audit-core/scripts/verify-wasm.mjs --abi 5 crates/audit-core/dist-v5/audit_core.wasm
-node tools/air-core-gate/check-core.mjs crates/audit-core/dist/audit_core.wasm --br-auto --probe-abi
-node tools/air-core-gate/check-core.mjs crates/audit-core/dist/audit_core.wasm --br-required --probe-abi
-node tools/air-core-gate/check-core.mjs crates/audit-core/dist-v2/audit_core.wasm --abi 2 --br-required --probe-abi
-node tools/air-core-gate/check-core.mjs crates/audit-core/dist-v3/audit_core.wasm --abi 3 --br-required --probe-abi
-node tools/air-core-gate/check-core.mjs crates/audit-core/dist-v4/audit_core.wasm --abi 4 --br-required --probe-abi
-node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist/audit_core.wasm --out crates/audit-core/dist
-node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v2/audit_core.wasm --out crates/audit-core/dist-v2
-node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v3/audit_core.wasm --out crates/audit-core/dist-v3
-node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v4/audit_core.wasm --out crates/audit-core/dist-v4
+node tools/air-core-gate/check-core.mjs crates/audit-core/dist-v5/audit_core.wasm --abi 5 --br-auto --probe-abi
+node tools/air-core-gate/check-core.mjs crates/audit-core/dist-v5/audit_core.wasm --abi 5 --br-required --probe-abi
 node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v5/audit_core.wasm --out crates/audit-core/dist-v5
 ```
 
 `build-wasm.mjs` builds with
-`cargo build --release --offline --locked --target wasm32-unknown-unknown`,
-copies `audit_core.wasm` to `dist/` (or `dist-v2/` with `--abi 2`,
-`dist-v3/` with `--abi 3`, `dist-v4/` with `--abi 4`, `dist-v5/` with
-`--abi 5`, appending `--features abi-v2` / `--features abi-v3` /
-`--features abi-v4` / `--features abi-v5`), and
-verifies the artifact for the selected ABI profile.
-`--deterministic` performs two fresh-target-directory rebuilds and requires
-byte-identical output; `--verify-only` checks the committed artifact without
-building.
+`cargo build --release --offline --locked --target wasm32-unknown-unknown --features abi-v5`,
+copies `audit_core.wasm` to `crates/audit-core/dist-v5/audit_core.wasm` (or
+`--out-dir <dir>`), and verifies it against the ABI 5 profile (291 exports /
+288 functions / ABI `5` / caps `0x7ffffffe`). `--deterministic` performs two
+fresh-target-directory rebuilds and requires byte-identical output;
+`--verify-only` checks the committed `dist-v5` artifact without building.
+`--abi 1`, `--abi 2`, `--abi 3` and `--abi 4` are rejected with exit code 1
+before cargo or any filesystem write.
 
 ## Provenance
+
+> **Retired ABI 1–4 (artifacts removed from tree; retained as historical note only).**
+> Entries below referencing `dist/`, `dist-v2/`, `dist-v3/` or `dist-v4/` are
+> historical build provenance of retired artifacts that have been deleted
+> from the repository; they are not build instructions and those files are
+> no longer committed. The sole committed unified core artifact is
+> `dist-v5/audit_core.wasm` (ABI 5, 291 exports / 288 functions / caps
+> `0x7ffffffe`).
 
 - `dist/audit_core.wasm` (M295 rebuild): 1760881 B, sha256
   `82c23aceefa63877f19ab55e6b5261a67466921867f755e12c628632a4c376fc`,
@@ -801,9 +794,11 @@ building.
   20 + 8 selector-parse + 5 selector-query + 11 values-parse + 9
   values-parse-ext + 11 inline-parse + 3 inline-parse-ext + 2 clip-geometry-box
   refbox map; svg 15 = 9 + 6 query; font 18 = 15 + 3 atlas-plan; arena 7;
-  hit 11; anim 12; core 2). The committed v1 (`dist/`), v2 (`dist-v2/`),
-  v3 (`dist-v3/`) and v4 (`dist-v4/`) artifacts are unchanged by M396, M439,
-  M456, M518, M531 and M545. Previous M531 build: 2786132 B, sha256
+  hit 11; anim 12; core 2). At the time of M396–M545 the then-committed v1
+  (`dist/`), v2 (`dist-v2/`), v3 (`dist-v3/`) and v4 (`dist-v4/`) artifacts
+  were unchanged by M396, M439, M456, M518, M531 and M545; they are now
+  Retired ABI 1–4 (artifacts removed from tree; retained as historical note
+  only). Previous M531 build: 2786132 B, sha256
   `308e784959ca01bb45d58f8b67b28697776bfe69755bd6e8245b0c0659fa5bba`
   (previous M456 build: 2654928 B, sha256
   `30d1d84ad98c21a143e816b46eb2ebe225a72afe191ce5ce6d2fb177ef743ef7`;

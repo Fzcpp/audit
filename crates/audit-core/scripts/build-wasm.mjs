@@ -9,7 +9,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { sha256Hex, verifyCoreWasm } from './verify-wasm.mjs';
+import { RETIRED_ABI_MESSAGE, sha256Hex, verifyCoreWasm } from './verify-wasm.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CRATE_DIR = path.resolve(HERE, '..');
@@ -17,22 +17,15 @@ const REPO_DIR = path.resolve(CRATE_DIR, '..', '..');
 const MANIFEST = path.join(CRATE_DIR, 'Cargo.toml');
 const DEFAULT_TARGET_DIR = path.join(CRATE_DIR, 'target');
 const WASM_REL = path.join('wasm32-unknown-unknown', 'release', 'audit_core.wasm');
-const ABI_V2_CARGO_FEATURE = 'abi-v2';
-const ABI_V3_CARGO_FEATURE = 'abi-v3';
-const ABI_V4_CARGO_FEATURE = 'abi-v4';
 const ABI_V5_CARGO_FEATURE = 'abi-v5';
 
 export const DEFAULT_OUT_DIRS = Object.freeze({
-  1: path.join(CRATE_DIR, 'dist'),
-  2: path.join(CRATE_DIR, 'dist-v2'),
-  3: path.join(CRATE_DIR, 'dist-v3'),
-  4: path.join(CRATE_DIR, 'dist-v4'),
   5: path.join(CRATE_DIR, 'dist-v5'),
 });
 
 export function parseBuildArgs(argv) {
   const args = {
-    abi: 1,
+    abi: 5,
     outDir: null,
     deterministic: false,
     verifyOnly: false,
@@ -57,10 +50,13 @@ export function parseBuildArgs(argv) {
       if (abiExplicit) throw new Error('--abi 重复指定');
       abiExplicit = true;
       const value = arg === '--abi' ? argv[++i] : arg.slice('--abi='.length);
-      if (value !== '1' && value !== '2' && value !== '3' && value !== '4' && value !== '5') {
-        throw new Error(`--abi 必须是 1、2、3、4 或 5，收到：${String(value)}`);
+      if (value !== '5') {
+        if (value === '1' || value === '2' || value === '3' || value === '4') {
+          throw new Error(`${RETIRED_ABI_MESSAGE} (received --abi ${value})`);
+        }
+        throw new Error(`--abi 必须是 5（${RETIRED_ABI_MESSAGE}），收到：${String(value)}`);
       }
-      args.abi = Number(value);
+      args.abi = 5;
       continue;
     }
     if (arg === '--out-dir' || arg.startsWith('--out-dir=')) {
@@ -82,11 +78,11 @@ export function parseBuildArgs(argv) {
   return args;
 }
 
-export function buildCargoArgs({ abi = 1, manifestPath = MANIFEST } = {}) {
-  if (abi !== 1 && abi !== 2 && abi !== 3 && abi !== 4 && abi !== 5) {
-    throw new Error(`unsupported core ABI profile ${String(abi)}`);
+export function buildCargoArgs({ abi = 5, manifestPath = MANIFEST } = {}) {
+  if (abi !== 5) {
+    throw new Error(`unsupported core ABI profile ${String(abi)}: ${RETIRED_ABI_MESSAGE}`);
   }
-  const args = [
+  return [
     'build',
     '--release',
     '--offline',
@@ -95,12 +91,9 @@ export function buildCargoArgs({ abi = 1, manifestPath = MANIFEST } = {}) {
     'wasm32-unknown-unknown',
     '--manifest-path',
     manifestPath,
+    '--features',
+    ABI_V5_CARGO_FEATURE,
   ];
-  if (abi === 2) args.push('--features', ABI_V2_CARGO_FEATURE);
-  else if (abi === 3) args.push('--features', ABI_V3_CARGO_FEATURE);
-  else if (abi === 4) args.push('--features', ABI_V4_CARGO_FEATURE);
-  else if (abi === 5) args.push('--features', ABI_V5_CARGO_FEATURE);
-  return args;
 }
 
 function buildCargo(targetDir, abi) {
@@ -156,8 +149,11 @@ function buildOnce(outDir, abi) {
 }
 
 function buildDeterministic(outDir, abi) {
-  const targetA = path.join(DEFAULT_TARGET_DIR, 'determinism-a');
-  const targetB = path.join(DEFAULT_TARGET_DIR, 'determinism-b');
+  const targetBase = process.env.CARGO_TARGET_DIR
+    ? path.resolve(process.env.CARGO_TARGET_DIR)
+    : DEFAULT_TARGET_DIR;
+  const targetA = path.join(targetBase, 'determinism-a');
+  const targetB = path.join(targetBase, 'determinism-b');
   for (const dir of [targetA, targetB]) rmSync(dir, { recursive: true, force: true });
   const artifactA = buildCargo(targetA, abi);
   const artifactB = buildCargo(targetB, abi);
@@ -189,7 +185,7 @@ function verifyOnly(outDir, abi) {
 export function main(argv = process.argv.slice(2)) {
   const args = parseBuildArgs(argv);
   if (args.help) {
-    console.log('Usage: node crates/audit-core/scripts/build-wasm.mjs [--abi 1|2|3|4|5] [--out-dir <dir>] [--deterministic | --verify-only]');
+    console.log('Usage: node crates/audit-core/scripts/build-wasm.mjs [--abi 5] [--out-dir <dir>] [--deterministic | --verify-only]');
     return { mode: 'help' };
   }
   const target = distPath(args.outDir);

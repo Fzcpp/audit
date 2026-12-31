@@ -382,9 +382,10 @@ fn readme_links_contract_and_build_entry_points() {
 
 // ---------------------------------------------------------------------------
 // Core ABI v2 expected tables (M199 §7-§8, dual-artifact compatibility
-// window C1, M231 additive render text-shadow output exports). The v1 tests
-// above stay authoritative for the committed v1 artifact; these tables pin
-// the additive v2 surface the kernel-export and cutover work compares
+// window C1, M231 additive render text-shadow output exports; retired
+// artifact profile — `abi-v2` remains a Cargo feature chained by `abi-v5`).
+// The v1 tests above stay authoritative for the default-feature Rust build;
+// these tables pin the additive v2 surface the kernel-export and cutover work compares
 // against:
 //   156 function exports + memory / __data_end / __heap_base = 159 exports
 //   caps 0xffe (bits 1..11; bit 0 reserved, bits 12..31 reserved)
@@ -672,11 +673,11 @@ fn abi_md_and_readme_document_v2_profile() {
         "CAP_RENDER_EXT",
         "KNOWN_CAPABILITIES",
         "abi-v2",
-        "dist-v2",
+        "Retired ABI 1–4",
     ] {
         assert!(ABI_MD.contains(needle), "ABI.md must document v2 token {needle}");
     }
-    for needle in ["abi-v2", "dist-v2", "159", "0xffe"] {
+    for needle in ["abi-v2", "Retired ABI 1–4", "159", "0xffe"] {
         assert!(README_MD.contains(needle), "README.md must mention v2 token {needle}");
     }
 }
@@ -1087,7 +1088,7 @@ fn abi_md_and_readme_document_v3_profile() {
         "CAP_ARENA_HANDOFF",
         "KNOWN_CAPABILITIES",
         "abi-v3",
-        "dist-v3",
+        "Retired ABI 1–4",
         "air_arena_handoff_abi_version",
         "air_arena_segment_count",
         "air_arena_segment_desc",
@@ -1122,7 +1123,7 @@ fn abi_md_and_readme_document_v3_profile() {
     ] {
         assert!(ABI_MD.contains(needle), "ABI.md must document v3 token {needle}");
     }
-    for needle in ["abi-v3", "dist-v3", "175", "178", "0x1ffe"] {
+    for needle in ["abi-v3", "Retired ABI 1–4", "175", "178", "0x1ffe"] {
         assert!(README_MD.contains(needle), "README.md must mention v3 token {needle}");
     }
 }
@@ -1638,7 +1639,7 @@ fn abi_md_and_readme_document_v4_profile() {
         "CAP_RENDER_RESOURCES",
         "KNOWN_CAPABILITIES",
         "abi-v4",
-        "dist-v4",
+        "Retired ABI 1–4",
         "air_render_set_blend",
         "air_render_set_resources",
         "air_render_group_count",
@@ -1650,7 +1651,7 @@ fn abi_md_and_readme_document_v4_profile() {
     ] {
         assert!(ABI_MD.contains(needle), "ABI.md must document v4 token {needle}");
     }
-    for needle in ["abi-v4", "dist-v4", "193", "196", "0x7ffe"] {
+    for needle in ["abi-v4", "Retired ABI 1–4", "193", "196", "0x7ffe"] {
         assert!(README_MD.contains(needle), "README.md must mention v4 token {needle}");
     }
 }
