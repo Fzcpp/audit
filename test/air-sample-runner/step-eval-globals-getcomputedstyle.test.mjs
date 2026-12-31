@@ -6,7 +6,7 @@
 // aliases stay intact, and host globals are never mutated outside eval scope.
 //
 // Pure Node, fake CDP + vm + real virtual webhost only: no Chrome is launched.
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -21,6 +21,27 @@ import {
 import { createAirWebHost } from '../../src/air-webhost/index.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+
+// The VNode style proxy is kernel-only, so inline `style.setProperty` on the
+// virtual document needs an inline core provider bound for this suite.
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(fs.readFileSync(CORE_WASM_URL))),
+  {},
+);
+const coreBinding = { exports: coreInstance.exports, memory: coreInstance.exports.memory };
+const initialInlineProvider = getInlineCoreAdapterProvider();
+before(() => {
+  setInlineCoreAdapterProvider(createInlineCoreAdapter(coreBinding));
+});
+after(() => {
+  setInlineCoreAdapterProvider(initialInlineProvider);
+});
 
 function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
