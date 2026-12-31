@@ -20,14 +20,38 @@
 //     specs onto one variant id, never throw a raw URIError out of
 //     ensure(), and never break get()/ensure() agreement.
 
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import {
   createSvgResourceRegistry,
   SvgRegistryError,
 } from '../../src/air-svg/index.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 import { fakeDecoder } from './helpers.mjs';
+
+const previousProvider = getInlineCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  )))),
+  {},
+);
+const coreAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(coreAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousProvider);
+});
 
 const PREFIX = 'data:image/svg+xml;charset=utf-8,';
 const CURRENT = '<svg viewBox="0 0 24 24"><path d="M0 0" fill="currentColor"/></svg>';
