@@ -19,8 +19,10 @@
  *   cycle-guarded, depth-capped at 256 and budgeted at 1,000,000 visits.
  *   Shared nodes (same object under several parents) are emitted once per
  *   visit so each context evaluates independently, matching the oracle.
- * - Style: a live node's `styleRecordV2` (128-word StyleRecord v2 rev0/rev1)
- *   is authoritative when present; otherwise the style provider result is
+ * - Style: a live node's `styleRecordV2` (128-word StyleRecord v2 rev0..rev3;
+ *   rev2/rev3 rows are downcast on a private copy to rev1 with words 126..127
+ *   zeroed because the hit kernel decodes rev0/rev1 only) is authoritative
+ *   when present; otherwise the style provider result is
  *   used. Plain style objects are mapped into a valid rev0 StyleRecord v2 hit
  *   row (display / position / overflow / z-index / opacity / visibility /
  *   pointer-events / border-radius / transform-ref). Computed visibility and
@@ -54,7 +56,11 @@ import {
   DISPLAY, OVERFLOW, POINTER_EVENTS, VISIBILITY,
 } from '../air-contracts/style-contract.mjs';
 import {
-  STYLE_RECORD_V2_STRIDE_WORDS, STYLE_V2_REV1_WORD,
+  STYLE_RECORD_V2_SCHEMA_REV_V1,
+  STYLE_RECORD_V2_SCHEMA_REV_V2,
+  STYLE_RECORD_V2_SCHEMA_REV_V3,
+  STYLE_RECORD_V2_STRIDE_WORDS,
+  STYLE_V2_REV1_WORD,
 } from '../air-contracts/style-record-v2.mjs';
 import {
   cornerRadiusPair, expandBorderRadiusValues,
@@ -630,9 +636,21 @@ function resolvePlainRadii(style, extras, rawFirst, box) {
 }
 
 function analyzeV2Style(words) {
-  const rev = words[0] >>> 0;
-  const base = words[1] >>> 0;
-  const override = rev === 1 ? (words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0) : 0;
+  const row = copyV2Row(words);
+  const rev = row[0] >>> 0;
+  // Hit decode_style accepts only rev0/rev1 (rev1 requires words 126..127 == 0
+  // and validates rev1 words 120..125, which rev2/rev3 share verbatim). Border
+  // radii are read from f32 px words 101..104, never from word 126 extras flags.
+  // Rev0/rev1 and unknown revs (which must still fail closed) copy verbatim.
+  if (rev === STYLE_RECORD_V2_SCHEMA_REV_V2 || rev === STYLE_RECORD_V2_SCHEMA_REV_V3) {
+    row[0] = STYLE_RECORD_V2_SCHEMA_REV_V1;
+    row[126] = 0;
+    row[127] = 0;
+  }
+  const base = row[1] >>> 0;
+  const override = row[0] === STYLE_RECORD_V2_SCHEMA_REV_V1
+    ? (row[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0)
+    : 0;
   let displayNone;
   let displayContents;
   let displaySpecified;
@@ -651,7 +669,7 @@ function analyzeV2Style(words) {
   const pointerNone = pointer === 1;
   return {
     kind: 'v2',
-    row: copyV2Row(words),
+    row,
     displayNone,
     displayContents,
     displaySpecified,
