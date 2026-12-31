@@ -2,12 +2,33 @@
 // Pure Node only: real air-vnode VirtualDocument with recording layout providers
 // (mock dirty-aware provider and the real air-web-boot layout feedback provider).
 
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { createVirtualDocument, DIRTY } from '../../src/air-vnode/index.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+
+const previousInlineProvider = getInlineCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+);
+const coreAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(coreAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousInlineProvider);
+});
 
 const STYLE_DIRTY_MASK = DIRTY.STYLE | DIRTY.CLASS | DIRTY.ATTR | DIRTY.TEXT
   | DIRTY.CHILD_LIST | DIRTY.REMOVE | DIRTY.SUBTREE | DIRTY.PSEUDO_CLASS;
