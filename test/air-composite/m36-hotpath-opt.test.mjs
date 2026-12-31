@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createMockGL, GL_CONSTANTS as GL } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import { createBackdropBlurPass } from '../../src/air-composite/backdrop-blur-pass.mjs';
@@ -12,6 +13,26 @@ import {
 import { buildSeparableKernel } from '../../src/air-composite/blur.mjs';
 import { buildFilterState } from '../../src/air-composite/filters.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+import {
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const coreExports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_URL))),
+  {},
+).exports;
+const CORE_VALUE_BINDING = { exports: coreExports, memory: coreExports.memory };
+
+let priorValueProvider = null;
+test.before(() => {
+  priorValueProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(CORE_VALUE_BINDING);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueProvider);
+});
 
 // M36 regression coverage for the post-M11 hot-path cleanup: every composite
 // entry point (pipeline, backdrop pass, element-filter pass, blur executor,

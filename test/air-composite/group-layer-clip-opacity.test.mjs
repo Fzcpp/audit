@@ -1,8 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createMockGL, srcModuleUrl } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import { RenderContractError } from '../../src/air-contracts/scene-validate.mjs';
+import {
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const coreExports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_URL))),
+  {},
+).exports;
+const CORE_VALUE_BINDING = { exports: coreExports, memory: coreExports.memory };
+
+let priorValueProvider = null;
+test.before(() => {
+  priorValueProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(CORE_VALUE_BINDING);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueProvider);
+});
 
 // Namespace import so a missing `shouldAllocateGroupLayer` export fails its own
 // assertions below instead of aborting the whole file at link time.

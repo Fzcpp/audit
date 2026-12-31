@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createMockGL, GL_CONSTANTS as GL, approxArray, approxEqual } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import { buildFilterState } from '../../src/air-composite/filters.mjs';
@@ -11,6 +12,26 @@ import {
 } from '../../src/air-composite/backdrop-blur-pass.mjs';
 import { createCompositePipeline } from '../../src/air-composite/composite-pipeline.mjs';
 import { backdropFilterPassPlan } from '../../src/air-composite/blur.mjs';
+import {
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const coreExports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_URL))),
+  {},
+).exports;
+const CORE_VALUE_BINDING = { exports: coreExports, memory: coreExports.memory };
+
+let priorValueProvider = null;
+test.before(() => {
+  priorValueProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(CORE_VALUE_BINDING);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueProvider);
+});
 
 // M1389: preceding cause of the clash +28px ghost header/badges and washed
 // backdrop panels. The FBO pool buckets sizes to a 32px quantum, so a
