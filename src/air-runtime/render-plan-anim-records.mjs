@@ -16,7 +16,6 @@ import {
   splitTopLevel,
   splitValueTokens,
 } from '../air-style/values.mjs';
-import { parseTransform as parseCssTransform } from '../air-style/resolver.mjs';
 import {
   VALUE_CORE_ADAPTER_ERROR,
   ValueCoreAdapterError,
@@ -70,8 +69,8 @@ function rethrowValueCoreAdapterError(error) {
 
 // Resolves a keyframes provider input into a frames lookup. Accepted shapes: a function
 // `(name) => frames | null`, a Map keyed by lowercase name, an array of `{ name, frames }`
-// blocks, or a plain object keyed by name. Lookups are case-insensitive (resolver.mjs
-// lowercases registry keys) and never throw: hostile providers yield null frames.
+// blocks, or a plain object keyed by name. Lookups are case-insensitive (the style
+// resolver lowercases registry keys) and never throw: hostile providers yield null frames.
 export function keyframesLookupOf(provider) {
   if (provider === null || provider === undefined) return null;
   if (typeof provider === 'function') {
@@ -559,19 +558,26 @@ function parseAnimatedTransform(raw, ctx) {
   if (typeof raw !== 'string') return normalizeMatrix(raw);
   const text = raw.trim();
   if (!text || text.toLowerCase() === 'none') return IDENTITY_MATRIX.slice();
+  const adapter = requireValueCoreAdapter('parseTransform');
+  const transformCtx = ctx && typeof ctx === 'object' ? ctx : {};
+  const options = {};
+  if (typeof transformCtx.parentFontSize === 'number' && Number.isFinite(transformCtx.parentFontSize) && transformCtx.parentFontSize >= 0) {
+    options.parentFontSize = transformCtx.parentFontSize;
+  }
+  if (typeof transformCtx.rootFontSize === 'number' && Number.isFinite(transformCtx.rootFontSize) && transformCtx.rootFontSize >= 0) {
+    options.rootFontSize = transformCtx.rootFontSize;
+  }
+  if (transformCtx.viewport && typeof transformCtx.viewport === 'object' && !Array.isArray(transformCtx.viewport)) {
+    const vw = transformCtx.viewport.width;
+    const vh = transformCtx.viewport.height;
+    options.viewport = {
+      width: typeof vw === 'number' && Number.isFinite(vw) ? vw : 0,
+      height: typeof vh === 'number' && Number.isFinite(vh) ? vh : 0,
+    };
+  }
   let parsed = null;
   try {
-    const adapter = resolveValueCoreAdapter();
-    if (adapter !== null) {
-      const transformCtx = ctx && typeof ctx === 'object' ? ctx : {};
-      parsed = adapter.parseTransform(text, {
-        parentFontSize: transformCtx.parentFontSize,
-        rootFontSize: transformCtx.rootFontSize,
-        viewport: transformCtx.viewport,
-      });
-    } else {
-      parsed = parseCssTransform(text, ctx);
-    }
+    parsed = adapter.parseTransform(text, options);
   } catch (transformError) {
     rethrowValueCoreAdapterError(transformError);
     return null;
