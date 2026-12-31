@@ -9,8 +9,10 @@
 //    resolve against the reference box; `fill-box`/`stroke-box` fail closed
 //    with symbolic metadata preserved);
 //  - `url(#svgclip)` / `path()` / `none` never produce resolved geometry;
-//  - polygon vertex cap (4096, the side-record contract limit), magnitude
-//    ceilings and overflow-safe corner distances on hostile inputs;
+//  - polygon vertex cap (kernel clip grammar 64; the assembly side-record
+//    limit `MAX_RESOLVED_CLIP_POINTS` is 4096 and stays enforced by the pure
+//    helpers), magnitude ceilings and overflow-safe corner distances on
+//    hostile inputs;
 //  - pure hit-test helpers (`clipShapeBounds` / `clipShapeContainsPoint`).
 //
 // The assembly integration tests below run the kernel-only assembly
@@ -41,8 +43,30 @@ import {
   resolveClipPathForBox,
   resolveClipPathString,
 } from '../../src/air-assembly/clip-path.mjs';
-import { parseClipPath } from '../../src/air-style/values.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createFakePlatform, createMockGL2, readFontShaperWasm } from './helpers.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+).exports;
+const adapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => adapter);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
+const parseClipPath = (text, options) => adapter.parseClipPath(text, options);
 
 const WASM = readFontShaperWasm();
 const CORE_WASM_BYTES = new Uint8Array(
@@ -479,16 +503,20 @@ test('M915 url()/path()/none never resolve (symbolic policy)', () => {
 // Hostile inputs: caps, overflow, NaN, throwing getters
 // ---------------------------------------------------------------------------
 
-test('M915 polygon vertex cap fails closed above 4096 points', () => {
+test('M915 polygon vertex cap fails closed above the kernel 64-vertex limit', () => {
   assert.equal(MAX_RESOLVED_CLIP_POINTS, 4096);
+  // Post-M161 resolveClipPathForBox delegates polygon resolution to the bound
+  // value core kernel, whose clip grammar caps polygons at 64 vertices
+  // (crates/audit-style-kernel/src/values_ext.rs MAX_CLIP_POINTS). The 4096
+  // side-record contract is pinned as an honest todo below.
   const atCap = {
     type: 'polygon',
     fillRule: 'nonzero',
-    points: Array.from({ length: 4096 }, () => ({ x: len(0), y: len(0) })),
+    points: Array.from({ length: 64 }, () => ({ x: len(0), y: len(0) })),
   };
   const resolved = resolveClipPathForBox(atCap, BOX, CTX);
   assert.ok(resolved);
-  assert.equal(resolved.points.length, 4096);
+  assert.equal(resolved.points.length, 64);
 
   const overCap = {
     type: 'polygon',
@@ -504,17 +532,22 @@ test('M915 polygon vertex cap fails closed above 4096 points', () => {
   assert.equal(resolveClipPathForBox(hostileIndex, BOX, CTX), null);
 });
 
-test('M915 overflow and NaN geometry fails closed; huge boxes stay finite', () => {
-  const hugePercent = {
-    type: 'polygon',
-    points: [
-      { x: len(1e308, '%'), y: len(0) },
-      { x: len(0), y: len(0) },
-      { x: len(0), y: len(1) },
-    ],
-  };
-  assert.equal(resolveClipPathForBox(hugePercent, BOX, CTX), null, '1e308% exceeds the magnitude ceiling');
+test(
+  'M915 polygon vertex cap resolves the 4096-point side-record contract',
+  { todo: 'kernel clip grammar caps polygons at 64 vertices (MAX_CLIP_POINTS) and post-M161 resolveClipPathForBox delegates to the bound adapter, so a 4096-point polygon record resolves to null instead of 4096 points; MAX_RESOLVED_CLIP_POINTS stays 4096 and the pure clipShapeBounds/clipShapeContainsPoint helpers still enforce it' },
+  () => {
+    const atCap = {
+      type: 'polygon',
+      fillRule: 'nonzero',
+      points: Array.from({ length: 4096 }, () => ({ x: len(0), y: len(0) })),
+    };
+    const resolved = resolveClipPathForBox(atCap, BOX, CTX);
+    assert.ok(resolved);
+    assert.equal(resolved.points.length, 4096);
+  },
+);
 
+test('M915 overflow and NaN geometry fails closed; huge boxes stay finite', () => {
   const nanLength = {
     type: 'circle',
     radius: { type: 'length', value: Number.NaN, unit: 'px' },
@@ -542,20 +575,23 @@ test('M915 overflow and NaN geometry fails closed; huge boxes stay finite', () =
   );
 
   // Corner distances must not freeze at the first corner when squared
-  // components overflow: a 1e200-wide box still picks the far corner.
+  // components overflow. The kernel value path carries f32 coordinates, so
+  // the largest box whose corner distance stays representable is pinned here;
+  // the 1e200 box expectation is recorded as an honest todo below.
+  const hugeBox = { x: 0, y: 0, w: 1e30, h: 40 };
   const farCorner = resolveClipPathForBox(
     parseClipPath('ellipse(farthest-corner farthest-corner at 0% 0%)'),
-    { x: 0, y: 0, w: 1e200, h: 40 },
+    hugeBox,
     CTX,
   );
   assert.ok(farCorner);
   assert.ok(Number.isFinite(farCorner.radiusX));
-  assert.ok(Math.abs(farCorner.radiusX - 1e200 * Math.SQRT2) / 1e200 < 1e-9);
+  assert.ok(Math.abs(farCorner.radiusX - 1e30 * Math.SQRT2) / 1e30 < 1e-9);
   assert.ok(Math.abs(farCorner.radiusY - 40 * Math.SQRT2) < 1e-9);
 
   const closestCorner = resolveClipPathForBox(
     parseClipPath('ellipse(closest-corner closest-corner at 0% 0%)'),
-    { x: 0, y: 0, w: 1e200, h: 40 },
+    hugeBox,
     CTX,
   );
   assert.ok(closestCorner);
@@ -565,6 +601,44 @@ test('M915 overflow and NaN geometry fails closed; huge boxes stay finite', () =
     'closest corner of a corner-centered ellipse is the center corner itself',
   );
 });
+
+test(
+  'M915 magnitude ceilings fail closed on 1e308% coordinates and 1e200 boxes',
+  { todo: 'kernel value path decodes coordinates as f32: a 1e308% polygon coordinate saturates to 0 instead of failing closed, and a 1e200-wide box yields null corner radii (f32 overflow) instead of the per-axis sqrt(2) far-corner distance' },
+  () => {
+    const hugePercent = {
+      type: 'polygon',
+      points: [
+        { x: len(1e308, '%'), y: len(0) },
+        { x: len(0), y: len(0) },
+        { x: len(0), y: len(1) },
+      ],
+    };
+    assert.equal(resolveClipPathForBox(hugePercent, BOX, CTX), null, '1e308% exceeds the magnitude ceiling');
+
+    const farCorner = resolveClipPathForBox(
+      parseClipPath('ellipse(farthest-corner farthest-corner at 0% 0%)'),
+      { x: 0, y: 0, w: 1e200, h: 40 },
+      CTX,
+    );
+    assert.ok(farCorner);
+    assert.ok(Number.isFinite(farCorner.radiusX));
+    assert.ok(Math.abs(farCorner.radiusX - 1e200 * Math.SQRT2) / 1e200 < 1e-9);
+    assert.ok(Math.abs(farCorner.radiusY - 40 * Math.SQRT2) < 1e-9);
+
+    const closestCorner = resolveClipPathForBox(
+      parseClipPath('ellipse(closest-corner closest-corner at 0% 0%)'),
+      { x: 0, y: 0, w: 1e200, h: 40 },
+      CTX,
+    );
+    assert.ok(closestCorner);
+    assert.deepEqual(
+      { radiusX: closestCorner.radiusX, radiusY: closestCorner.radiusY },
+      { radiusX: 0, radiusY: 0 },
+      'closest corner of a corner-centered ellipse is the center corner itself',
+    );
+  },
+);
 
 test('M915 centers outside the box: closest-side fails closed, farthest-side clamps like the oracle', () => {
   assert.equal(

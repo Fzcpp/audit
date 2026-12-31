@@ -7,8 +7,8 @@
 // the chamfer geometry differing. The remaining gap this mission closes is
 // `inset(... round <percentage>)`: a single radius list (no `/` pair) must
 // resolve horizontal radii against the width and vertical radii against the
-// height (CSS Backgrounds per-axis percentages, mirroring the air-style
-// `resolveClipPath` oracle pinned by M770), instead of leaving `vertical`
+// height (CSS Backgrounds per-axis percentages, mirroring the value core
+// kernel `resolveClipPath` pinned by M770), instead of leaving `vertical`
 // null so downstream code reuses the width-axis values for both axes.
 //
 // Mutation teeth: dropping the height-axis re-resolution in resolveInset
@@ -18,6 +18,7 @@
 // weakening the fail-closed nulls turns the invalid tests red.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   attachResolvedClipPath,
@@ -26,7 +27,30 @@ import {
   resolveClipPathForBox,
   resolveClipPathString,
 } from '../../src/air-assembly/clip-path.mjs';
-import { parseClipPath, resolveClipPath as styleResolveClipPath } from '../../src/air-style/values.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+).exports;
+const adapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => adapter);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
+const parseClipPath = (text, options) => adapter.parseClipPath(text, options);
+const styleResolveClipPath = (shape, box) => (box && typeof box === 'object' ? adapter.resolveClipPath(shape, box) : null);
 
 const BOX = { x: 10, y: 20, w: 200, h: 100 };
 const CTX = { fontSize: 20, rootFontSize: 16, viewport: { width: 1000, height: 1000 } };

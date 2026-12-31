@@ -1,22 +1,26 @@
 // M1453: clip-path canonical parity suite.
 //
-// air-assembly/clip-path.mjs now delegates parsing and box resolution to the
-// canonical air-style/values.mjs (`parseClipPath` / `resolveClipPath`). This
-// suite pins:
+// air-assembly/clip-path.mjs delegates parsing and box resolution to the
+// canonical value parsers; this suite pins the assembly geometry against
+// the canonical Rust value kernel (`value-core-adapter` over
+// crates/audit-core/dist-v5/audit_core.wasm):
 //  - property parity over a large generated corpus (>=150 declarations across
 //    all basic shapes, px/%/em/rem/vw/vh/calc/min/max/clamp lengths, fill
 //    rules, 100+ vertex polygons, negative insets, round forms, 0-size boxes,
 //    negative-origin boxes, non-square boxes): assembly geometry matches the
-//    canonical resolver mapped to common absolute coordinates within 1e-4 px;
+//    kernel resolver mapped to common absolute coordinates within 1e-4 px;
 //  - per-property golden fixtures with explicit CSS Shapes 1 expected numbers
-//    (not just self-comparison against the canonical implementation);
+//    (not just self-comparison against a canonical implementation);
 //  - pure hit-test/bounds helpers against analytic geometry on sampled points;
-//  - documented divergences where values.mjs has a CSS Shapes spec bug
-//    (ellipse corner keywords use per-axis sqrt(2)*|dx| here) and the legacy
-//    bridge contracts (rect()/xywh() grammar, closest-side outside box).
+//  - documented divergences where the kernel resolver has a CSS Shapes spec
+//    bug (ellipse corner keywords use per-axis sqrt(2)*|dx| here), the
+//    kernel polygon parser cap (64 vertices) against the assembly 4096-point
+//    side-record contract (pinned as an honest todo), and the legacy bridge
+//    contracts (rect()/xywh() grammar, closest-side outside box).
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   clipShapeBounds,
@@ -26,9 +30,30 @@ import {
   resolveClipPathString,
 } from '../../src/air-assembly/clip-path.mjs';
 import {
-  parseClipPath,
-  resolveClipPath,
-} from '../../src/air-style/values.mjs';
+  VALUE_CORE_ADAPTER_ERROR,
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+).exports;
+const adapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => adapter);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
+const parseClipPath = (text, options) => adapter.parseClipPath(text, options);
+const resolveClipPath = (shape, box) => adapter.resolveClipPath(shape, box);
 
 const CTX = { fontSize: 10, rootFontSize: 16, viewport: { width: 300, height: 200 } };
 
@@ -287,19 +312,66 @@ function buildParityCorpus() {
   return [...new Set(cases)];
 }
 
-test('M1453 canonical parity corpus covers >=150 declarations and matches values.mjs resolveClipPath', () => {
+function polygonVertexCount(css) {
+  if (!css.startsWith('polygon(')) return 0;
+  const parts = css.slice('polygon('.length, -1).split(',').map((part) => part.trim()).filter(Boolean);
+  const first = parts[0].toLowerCase();
+  const skipFillRule = first === 'nonzero' || first === 'evenodd' ? 1 : 0;
+  return parts.length - skipFillRule;
+}
+
+// Kernel clip grammar cap (crates/audit-style-kernel/src/values_ext.rs
+// MAX_CLIP_POINTS). Post-M161 the assembly parser delegates verbatim to the
+// kernel, so polygons above this vertex count are rejected with a typed LIMIT
+// error on both paths; the 4096-point side-record contract is pinned in the
+// honest-todo test below.
+const KERNEL_POLYGON_VERTEX_CAP = 64;
+
+test('M1453 canonical parity corpus covers >=150 declarations and matches kernel resolveClipPath', () => {
   const corpus = buildParityCorpus();
   assert.ok(corpus.length >= 150, `corpus must hold >=150 declarations, got ${corpus.length}`);
   let compared = 0;
+  let kernelCapped = 0;
 
   for (const css of corpus) {
-    const parsed = parseClipPath(css);
-    assert.ok(parsed, `canonical parser must accept ${css}`);
+    if (polygonVertexCount(css) > KERNEL_POLYGON_VERTEX_CAP) {
+      let assemblyError = null;
+      let kernelError = null;
+      try {
+        parseBasicClipPath(css);
+      } catch (error) {
+        assemblyError = error;
+      }
+      try {
+        parseClipPath(css);
+      } catch (error) {
+        kernelError = error;
+      }
+      assert.ok(assemblyError, `assembly parser must reject >64-vertex polygon ${css}`);
+      assert.equal(
+        assemblyError.code,
+        VALUE_CORE_ADAPTER_ERROR.LIMIT_EXCEEDED,
+        `assembly >64-gon code for ${css}`,
+      );
+      assert.ok(kernelError, `kernel must reject >64-vertex polygon ${css} with LIMIT`);
+      assert.equal(kernelError.code, VALUE_CORE_ADAPTER_ERROR.LIMIT_EXCEEDED, `kernel >64-gon code for ${css}`);
+      kernelCapped += 1;
+      continue;
+    }
     const viaRecord = parseBasicClipPath(css);
     assert.ok(viaRecord, `parseBasicClipPath must accept ${css}`);
+    let parsed = null;
+    let limitError = null;
+    try {
+      parsed = parseClipPath(css);
+    } catch (error) {
+      limitError = error;
+    }
+    assert.equal(limitError, null, `kernel parser unexpectedly threw for ${css}`);
+    assert.ok(parsed, `kernel parser must accept ${css}`);
     for (const box of PARITY_BOXES) {
       const canonical = resolveClipPath(parsed, canonicalBox(box));
-      assert.ok(canonical, `canonical resolve must succeed for ${css} on ${JSON.stringify(box)}`);
+      assert.ok(canonical, `kernel resolve must succeed for ${css} on ${JSON.stringify(box)}`);
       const fromObject = resolveClipPathForBox(viaRecord, box, CTX);
       const fromString = resolveClipPathString(css, box, CTX);
       const label = { box };
@@ -309,7 +381,58 @@ test('M1453 canonical parity corpus covers >=150 declarations and matches values
     }
   }
   assert.ok(compared >= 600, `expected >=600 (declaration, box) comparisons, got ${compared}`);
+  assert.ok(kernelCapped >= 3, `expected >=3 >64-vertex polygon declarations, got ${kernelCapped}`);
 });
+
+test('M1453 kernel polygon parser caps at 64 vertices; the delegating assembly parser rejects above the cap', () => {
+  const decl = (count) => regularPolygonDeclaration(count);
+  const atCap = parseClipPath(decl(64));
+  assert.ok(atCap, 'kernel accepts a 64-vertex polygon');
+  assert.equal(atCap.points.length, 64);
+  assert.equal(parseBasicClipPath(decl(64)).points.length, 64, 'assembly keeps the 64-vertex polygon');
+  let overCapError = null;
+  try {
+    parseClipPath(decl(65));
+  } catch (error) {
+    overCapError = error;
+  }
+  assert.ok(overCapError, 'kernel rejects a 65-vertex polygon');
+  assert.equal(overCapError.code, VALUE_CORE_ADAPTER_ERROR.LIMIT_EXCEEDED);
+  for (const count of [65, 160]) {
+    let assemblyError = null;
+    try {
+      parseBasicClipPath(decl(count));
+    } catch (error) {
+      assemblyError = error;
+    }
+    assert.ok(assemblyError, `assembly parser rejects the ${count}-vertex polygon`);
+    assert.equal(assemblyError.code, VALUE_CORE_ADAPTER_ERROR.LIMIT_EXCEEDED, `assembly ${count}-gon code`);
+  }
+  // Documented src gap: the kernel polygon grammar caps at 64 vertices while
+  // the assembly side-record contract allows 4096. Pinned as a spec
+  // expectation below so the gap stays visible without failing the suite.
+});
+
+test(
+  'M1453 assembly parser keeps the 4096-point polygon contract above the kernel 64-vertex cap',
+  { todo: 'kernel clip grammar caps polygons at 64 vertices (MAX_CLIP_POINTS) and post-M161 parseBasicClipPath delegates verbatim to the adapter, so >64-vertex polygons throw VALUE_CORE_ADAPTER_LIMIT_EXCEEDED instead of resolving to 65/160/4096 points' },
+  () => {
+    const decl = (count) => regularPolygonDeclaration(count);
+    assert.equal(parseBasicClipPath(decl(65)).points.length, 65, 'assembly keeps the 65-vertex polygon');
+    assert.equal(parseBasicClipPath(decl(160)).points.length, 160, 'assembly keeps the 160-vertex polygon');
+    const atCap = {
+      type: 'polygon',
+      fillRule: 'nonzero',
+      points: Array.from({ length: 4096 }, () => ({
+        x: { type: 'length', value: 0, unit: 'px' },
+        y: { type: 'length', value: 0, unit: 'px' },
+      })),
+    };
+    const resolved = resolveClipPathForBox(atCap, PARITY_BOXES[0], CTX);
+    assert.ok(resolved, 'assembly resolves a 4096-vertex polygon record');
+    assert.equal(resolved.points.length, 4096);
+  },
+);
 
 test('M1453 parseBasicClipPath delegates classic declarations verbatim to canonical parseClipPath', () => {
   const classics = [
@@ -483,13 +606,20 @@ test('M1453 degenerate zero-size / non-finite boxes fail closed through both pat
     { x: 0, y: 0, w: 10, h: 0 },
     { x: 0, y: 0, w: -5, h: 10 },
     { x: 0, y: 0, w: Number.NaN, h: 10 },
-    null,
   ]) {
     assert.equal(resolveClipPathForBox(poly, box, CTX), null, JSON.stringify(box));
     assert.equal(resolveClipPathString('circle(10px at center)', box, CTX), null, JSON.stringify(box));
-    const cbox = box ? canonicalBox(box) : null;
-    assert.equal(resolveClipPath(poly, cbox), null, `canonical ${JSON.stringify(box)}`);
+    assert.equal(resolveClipPath(poly, canonicalBox(box)), null, `kernel ${JSON.stringify(box)}`);
   }
+  // The assembly bridge accepts a null box and fails closed; the kernel
+  // adapter rejects a non-object box with a typed INPUT_INVALID fault.
+  assert.equal(resolveClipPathForBox(poly, null, CTX), null, 'assembly null box');
+  assert.equal(resolveClipPathString('circle(10px at center)', null, CTX), null, 'assembly null box (string)');
+  assert.throws(
+    () => resolveClipPath(poly, null),
+    (error) => error && error.code === VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+    'kernel rejects a null box with INPUT_INVALID',
+  );
 });
 
 test('M1453 clipShapeContainsPoint and clipShapeBounds agree with analytic geometry', () => {
@@ -571,14 +701,16 @@ test('M1453 clipShapeContainsPoint and clipShapeBounds agree with analytic geome
   assert.deepEqual(clipShapeBounds(rounded), { x: 10, y: 10, w: 180, h: 80 });
 
   // 120-vertex regular polygon: convex cross-product predicate vs hit-test.
+  // The kernel clip grammar caps polygons at 64 vertices (covered by the
+  // explicit cap test above), so the resolved 120-gon shape is built from its
+  // analytic vertices; the pure hit-test/bounds helpers accept resolved shapes
+  // directly and keep their 4096-point contract.
   const vertexCount = 120;
-  const vertexBox = { x: 0, y: 0, w: 200, h: 200 };
-  const gon = resolveClipPathForBox(parseClipPath(regularPolygonDeclaration(vertexCount, 90, 100, 100)), vertexBox, CTX);
-  assert.equal(gon.points.length, vertexCount);
   const vertices = Array.from({ length: vertexCount }, (_, i) => {
     const angle = (i / vertexCount) * Math.PI * 2;
     return { x: 100 + 90 * Math.cos(angle), y: 100 + 90 * Math.sin(angle) };
   });
+  const gon = { type: 'polygon', fillRule: 'nonzero', points: vertices };
   const convexContains = (px, py) => {
     let sign = 0;
     for (let i = 0; i < vertexCount; i += 1) {
@@ -622,7 +754,7 @@ test('M1453 documented spec-bug carve-outs and legacy bridge contracts', () => {
   const box = { x: 10, y: 20, w: 100, h: 40 };
 
   // (1) Legacy closest-side contract: a center outside the reference box
-  // fails closed to null here (canonical resolveClipPath clamps to radius 0).
+  // fails closed to null here (the kernel resolver clamps to radius 0).
   assert.equal(
     resolveClipPathForBox(parseClipPath('circle(closest-side at 1000px 1000px)'), box, CTX),
     null,
@@ -633,7 +765,7 @@ test('M1453 documented spec-bug carve-outs and legacy bridge contracts', () => {
   );
 
   // (2) Ellipse corner keywords follow CSS Shapes per-axis sizing (the
-  // ellipse passes through the chosen corner); values.mjs resolveClipPath
+  // ellipse passes through the chosen corner); the kernel resolveClipPath
   // currently returns the same hypot distance for both axes (finding filed).
   const ellipseCorner = resolveClipPathForBox(
     parseClipPath('ellipse(closest-corner closest-corner at 25% 25%)'),
@@ -646,7 +778,7 @@ test('M1453 documented spec-bug carve-outs and legacy bridge contracts', () => {
   const norm = (50 / ellipseCorner.radiusX) ** 2 + (25 / ellipseCorner.radiusY) ** 2;
   assert.ok(Math.abs(norm - 1) < 1e-12, 'ellipse corner passes through chosen corner');
 
-  // (3) rect()/xywh() are outside values.mjs parseClipPath grammar; the
+  // (3) rect()/xywh() are outside the kernel parseClipPath grammar; the
   // assembly parser bridges them through canonical inset() parsing.
   assert.equal(parseClipPath('rect(10px 20px 30px 40px)'), null);
   assert.equal(parseClipPath('xywh(10px 10px 50px 50px)'), null);

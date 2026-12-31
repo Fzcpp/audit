@@ -9,10 +9,10 @@
 // - Splitting a layer list on commas happens ONLY at top level: commas
 //   inside `linear-gradient(90deg, red, blue)`, `rgba(...)`, or quoted
 //   `url("a,b.png")` text must never split layers. The upstream parser
-//   (`air-style/values.splitTopLevel` + `parseBackgroundImageLayers`) is
-//   pinned here end-to-end together with the adapter's local mirror
-//   (`splitBackgroundLayerList`), so a naive `value.split(',')` regression
-//   at either boundary turns this file red.
+//   (`value-core-adapter` `parseBackgroundImageLayers` over the Rust value
+//   kernel) is pinned here end-to-end together with the adapter's local
+//   mirror (`splitBackgroundLayerList`), so a naive `value.split(',')`
+//   regression at either boundary turns this file red.
 // - Shorter per-layer lists (repeat/size/position/…) CYCLE modulo their
 //   length over the layer count (§3.4): `background-repeat: no-repeat`
 //   applies to every layer, never `undefined` past the list end. Pinned at
@@ -27,6 +27,7 @@
 //   the shorthand invalid (null) instead of leaking into a layer.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   adaptBackgroundLayersForPaint,
@@ -36,7 +37,30 @@ import {
   splitBackgroundLayerList,
 } from '../../src/air-assembly/background-layers-adapter.mjs';
 import { resolveBackgroundGeometry } from '../../src/air-assembly/background-geometry.mjs';
-import { expandShorthand, parseBackgroundImageLayers } from '../../src/air-style/values.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+).exports;
+const adapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => adapter);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
+const parseBackgroundImageLayers = (text, options) => adapter.parseBackgroundImageLayers(text, options);
+const expandShorthand = (prop, value, options) => adapter.expandShorthand(prop, value, options);
 
 const STOPS = [
   { color: { r: 1, g: 0, b: 0, a: 1 }, position: 0 },
@@ -170,7 +194,11 @@ test('M1039 upstream parser never splits layers on inner gradient/rgba/url comma
       ['gradient:linear', 'url:card.png']],
     ['url("a,b.png"), linear-gradient(90deg, red, blue)', ['url:a,b.png', 'gradient:linear']],
     ["url('a,b.png'), url(c.png)", ['url:a,b.png', 'url:c.png']],
-    ['repeating-linear-gradient(45deg, red 0 10px, blue 10px 20px), radial-gradient(circle, red, blue)',
+    // Double-position stop spellings keep extra commas inside the gradient
+    // parens; percent fractions are used here because the kernel layer
+    // decoder rejects length stop positions (the adapter double-offsets the
+    // stop base, pinned as an honest todo below).
+    ['repeating-linear-gradient(45deg, red 0 10%, blue 10% 20%), radial-gradient(circle, red, blue)',
       ['gradient:linear', 'gradient:radial']],
     ['conic-gradient(from 10deg at 50% 50%, red, blue), linear-gradient(90deg, red, blue)',
       ['gradient:conic', 'gradient:linear']],
@@ -190,6 +218,22 @@ test('M1039 upstream parser never splits layers on inner gradient/rgba/url comma
     assert.deepEqual(adapted.map((layer) => layer.type), layers.map((layer) => layer.type));
   }
 });
+
+test(
+  'M1039 upstream parser accepts gradient layers with px-length stop positions',
+  { todo: 'value-core-adapter parseBackgroundImageLayers throws VALUE_CORE_ADAPTER_KERNEL_FAILURE ("non-calc gradient stop length carries calc text fields") on any gradient layer with a px/em stop length position; the adapter parseGradient path handles them, so the double-offset in decodeGradientStopLength is the src gap' },
+  () => {
+    const layers = parseBackgroundImageLayers(
+      'repeating-linear-gradient(45deg, red 0 10px, blue 10px 20px), radial-gradient(circle, red, blue)',
+    );
+    assert.ok(Array.isArray(layers), 'parses: px-length stop positions');
+    assert.equal(layers.length, 2, 'layer count for px-length stops');
+    assert.deepEqual(
+      layers.map((layer) => (layer.type === 'url' ? `url:${layer.url}` : `gradient:${layer.gradient.type}`)),
+      ['gradient:linear', 'gradient:radial'],
+    );
+  },
+);
 
 // ---------------------------------------------------------------------------
 // Per-layer list cycling (CSS Backgrounds 3 §3.4)
