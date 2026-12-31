@@ -1,6 +1,7 @@
-import test from 'node:test';
+import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import { readFileSync } from 'node:fs';
 
 import { createAirWebHost } from '../../src/air-webhost/index.mjs';
 
@@ -19,8 +20,46 @@ import {
 import { createAirGameBoot } from './helpers.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createFakeEnv, createFetchTable, createStubAssemblyFactory } from './helpers.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 const BASE = 'https://games.test/box/';
+
+const CORE_V5_BYTES = new Uint8Array(
+  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+);
+const CORE_V5_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(CORE_V5_BYTES),
+  {},
+).exports;
+const INLINE_CORE_ADAPTER = createInlineCoreAdapter({
+  exports: CORE_V5_EXPORTS,
+  memory: CORE_V5_EXPORTS.memory,
+});
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: CORE_V5_EXPORTS,
+  memory: CORE_V5_EXPORTS.memory,
+});
+const INITIAL_INLINE_PROVIDER = getInlineCoreAdapterProvider();
+const INITIAL_VALUE_PROVIDER = getValueCoreAdapterProvider();
+
+before(() => {
+  setInlineCoreAdapterProvider(INLINE_CORE_ADAPTER);
+  setValueCoreAdapterProvider(VALUE_CORE_ADAPTER);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(INITIAL_INLINE_PROVIDER);
+  setValueCoreAdapterProvider(INITIAL_VALUE_PROVIDER);
+});
 
 function deferred() {
   let resolve;
