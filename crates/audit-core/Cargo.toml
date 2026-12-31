@@ -5,135 +5,24 @@ name = "audit-core"
 version = "0.1.0"
 edition = "2021"
 license = "PolyForm-Noncommercial-1.0.0"
-description = "Audit unified persistent core: layout, style, render-plan and font-shaper namespaces in one wasm module with shared linear memory, plus optional core ABI v2 hit-test, SVG and animation namespaces"
+description = "Audit unified persistent core: layout, style, render-plan, font-shaper, hit-test, SVG and animation namespaces in one wasm module with shared linear memory (ABI 5 unified core)"
 
 [features]
 default = []
-# M211: core ABI v2 (M199 §7 dual-artifact compatibility window C1). Enables
-# the additive layout/render abi-v2 exports and links the hit/svg/anim
-# namespaces (their `wasm-abi` C ABI modules). Off by default so the v1
-# artifact keeps its 112 exports / ABI 1 / capabilities 0x7e unchanged.
-# M307 (S2h-1): also enables `audit-anim-kernel/anim-v2` so the linked
-# `air_anim_sample` accepts flag bit2 (ANC1 context input) and bit3 (ANM1
-# metadata output); the 12 `air_anim_*` exports and capability mask stay
-# unchanged.
-abi-v2 = [
-  "audit-layout-kernel/abi-v2",
-  "audit-render-plan-kernel/abi-v2",
-  "audit-hit-kernel/wasm-abi",
-  "audit-svg-kernel/wasm-abi",
-  "audit-svg-kernel/core-embed",
-  "audit-anim-kernel/wasm-abi",
-  "audit-anim-kernel/anim-v2",
-]
-# M251/M289: core ABI v3 handoff profile. Implies abi-v2 and enables the
-# handoff-producer/consumer exports in the layout (44), style (20: 17 abi-v3
-# + 3 content-info) and render-plan (55) namespaces plus the 7 `air_arena_*`
-# registry exports in `src/arena_handoff.rs` (175 functions / 178 exports,
-# capabilities 0x1ffe, bit 12 CAP_ARENA_HANDOFF). The 3 style content-info
-# exports (`air_style_content_count/ptr/len`, SCT1 table) are an optional
-# additive group: gates accept either the 172-function base surface (175
-# exports) or the full trio (175 functions / 178 exports). Off by default so
-# the v1 (112 / 0x7e) and v2 (159 / 0xffe) artifacts keep their surfaces
-# unchanged.
-abi-v3 = [
-  "abi-v2",
-  "audit-layout-kernel/abi-v3",
-  "audit-render-plan-kernel/abi-v3",
-  "audit-style-kernel/abi-v3",
-  "audit-style-kernel/content-info",
-]
-# M367: core ABI v4 aggregated render profile (M348 survey). Implies abi-v3
-# and enables `audit-render-plan-kernel/abi-v5` (which implies render abi-v4
-# -> abi-v3 -> abi-v2), aggregating the 13 S2e filters/groups exports (M297
-# render abi-v4) and the 5 S2d resources/image-item exports (M335 render
-# abi-v5) into one exact core surface: 193 functions / 196 exports, caps
-# 0x7ffe (bit 13 CAP_RENDER_FILTERS_GROUPS 0x2000, bit 14
-# CAP_RENDER_RESOURCES 0x4000), style content-info required (20 style
-# functions). Off by default so the v1 (112 / 0x7e), v2 (159 / 0xffe) and
-# v3 (178 / 0x1ffe) artifacts keep their surfaces unchanged.
-abi-v4 = [
-  "abi-v3",
-  "audit-render-plan-kernel/abi-v5",
-]
-# M396/M439/M456/M518: core ABI v5 aggregated profile. Implies abi-v4 and
-# enables every default-off kernel feature slice in one exact surface:
-#   audit-render-plan-kernel/abi-v13 (render 101 = 73 v4 + 4 S2f abi-v6 +
-#     3 S2i Stage B abi-v7 + 2 GEOM-1 clip abi-v8 + 3 COMP-1 filter-matrix
-#     abi-v9 + 3 GEOM-2 bg-geometry abi-v10 + 3 COMP-1a filter-step-matrix
-#     abi-v11 + 3 COMP-1b bg-conic abi-v12 + 7 COMP-1d group-bounds abi-v13;
-#     abi-v13 implies abi-v12 -> abi-v11 -> abi-v10 -> abi-v9 -> abi-v8 ->
-#     abi-v7 -> abi-v6 -> abi-v5 -> abi-v4 -> abi-v3 -> abi-v2),
-#   audit-layout-kernel/text-layout-v1 (5 air_layout_text_* -> layout 49),
-#   audit-layout-kernel/sticky-v1 (M423: 4 air_layout_sticky_* displacement
-#     exports -> layout 53),
-#   audit-layout-kernel/math-expr-v1 (M591: 1 air_layout_set_math_expressions
-#     export -> layout 54; folded under CAP_LAYOUT),
-#   audit-style-kernel/selector-parse (8 air_style_selector_* -> style 28),
-#   audit-style-kernel/selector-query (M432, implies selector-parse: 5
-#     air_style_selector_query_* -> style 33),
-#   audit-style-kernel/values-parse (M489: 11 air_style_value_* -> style 44),
-#   audit-style-kernel/inline-parse (M501: 11 air_style_inline_* -> style 55),
-#   audit-style-kernel/values-parse-ext (M537/M545: 9 air_style_value_parse_*
-#     ext exports -> style 64; folded under CAP_STYLE_VALUES_PARSE),
-#   audit-style-kernel/inline-parse-ext (M537/M545: 3
-#     air_style_inline_serialize_* exports -> style 67; folded under
-#     CAP_STYLE_INLINE_PARSE),
-#   audit-style-kernel/clip-geometry-box (M514/M519/M531/M545: 2 air_style_clip_*
-#     refbox map exports -> style 69; the test probe
-#     air_style_clip_parse_box_kind is NOT compiled into the core because the
-#     probe-only feature clip-parse-box-probe is not enabled),
-#   audit-style-kernel/computed-extras (M591: 8 air_style_extras_* /
-#     air_style_custom_props_* SCX1/SCR1 exports -> style 77; folded under
-#     CAP_STYLE),
-#   audit-svg-kernel/svg-query (6 air_svg_query_* -> svg 15),
-#   audit-font-shaper/atlas-plan (3 fs_atlas_plan* -> font 18).
-# Exact single surface: 297 functions / 300 exports, caps 0x7ffffffe (bits
-# 1..30: the v4 bits plus bit 15 CAP_RENDER_S2F_CONTEXT 0x8000, bit 16
-# CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17 CAP_RENDER_GEOM_CLIP 0x20000,
-# bit 18 CAP_LAYOUT_TEXT 0x40000, bit 19 CAP_STYLE_SELECTOR_PARSE 0x80000,
-# bit 20 CAP_SVG_QUERY 0x100000, bit 21 CAP_FONT_ATLAS_PLAN 0x200000,
-# bit 22 CAP_RENDER_FILTER_MATRIX 0x400000, bit 23 CAP_RENDER_BG_GEOMETRY
-# 0x800000, bit 24 CAP_LAYOUT_STICKY_V1 0x1000000, bit 25
-# CAP_STYLE_SELECTOR_QUERY 0x2000000, bit 26 CAP_RENDER_FILTER_STEP_MATRIX
-# 0x4000000, bit 27 CAP_RENDER_BG_CONIC 0x8000000, bit 28
-# CAP_RENDER_GROUP_BOUNDS 0x10000000, bit 29 CAP_STYLE_VALUES_PARSE 0x20000000
-# and bit 30 CAP_STYLE_INLINE_PARSE 0x40000000; the values-parse-ext and
-# inline-parse-ext exports fold under bits 29/30 and the clip refbox map
-# exports fold under CAP_STYLE with no new capability bit). Off by default so
-# the v1 (112 / 0x7e), v2 (159 / 0xffe), v3 (178 / 0x1ffe) and v4 (196 /
-# 0x7ffe) artifacts keep their surfaces unchanged.
-abi-v5 = [
-  "abi-v4",
-  "audit-render-plan-kernel/abi-v13",
-  "audit-layout-kernel/text-layout-v1",
-  "audit-layout-kernel/sticky-v1",
-  "audit-layout-kernel/math-expr-v1",
-  "audit-style-kernel/selector-parse",
-  "audit-style-kernel/selector-query",
-  "audit-style-kernel/values-parse",
-  "audit-style-kernel/values-parse-ext",
-  "audit-style-kernel/inline-parse",
-  "audit-style-kernel/inline-parse-ext",
-  "audit-style-kernel/clip-geometry-box",
-  "audit-style-kernel/computed-extras",
-  "audit-svg-kernel/svg-query",
-  "audit-font-shaper/atlas-plan",
-]
 
 [lib]
 name = "audit_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-audit-anim-kernel = { path = "../audit-anim-kernel", default-features = false }
+audit-anim-kernel = { path = "../audit-anim-kernel", default-features = false, features = ["wasm-abi", "anim-v2"] }
 audit-arena = { path = "../audit-arena" }
-audit-font-shaper = { path = "../audit-font-shaper" }
-audit-hit-kernel = { path = "../audit-hit-kernel", default-features = false }
-audit-layout-kernel = { path = "../audit-layout-kernel" }
-audit-render-plan-kernel = { path = "../audit-render-plan-kernel" }
-audit-style-kernel = { path = "../audit-style-kernel" }
-audit-svg-kernel = { path = "../audit-svg-kernel", default-features = false }
+audit-font-shaper = { path = "../audit-font-shaper", features = ["atlas-plan"] }
+audit-hit-kernel = { path = "../audit-hit-kernel", default-features = false, features = ["wasm-abi"] }
+audit-layout-kernel = { path = "../audit-layout-kernel", features = ["abi-v2", "abi-v3", "text-layout-v1", "sticky-v1", "math-expr-v1"] }
+audit-render-plan-kernel = { path = "../audit-render-plan-kernel", features = ["abi-v2", "abi-v3", "abi-v4", "abi-v5", "abi-v6", "abi-v7", "abi-v8", "abi-v9", "abi-v10", "abi-v11", "abi-v12", "abi-v13"] }
+audit-style-kernel = { path = "../audit-style-kernel", features = ["abi-v3", "content-info", "selector-parse", "selector-query", "values-parse", "values-parse-ext", "inline-parse", "inline-parse-ext", "clip-geometry-box", "computed-extras"] }
+audit-svg-kernel = { path = "../audit-svg-kernel", default-features = false, features = ["wasm-abi", "core-embed", "svg-query"] }
 
 [profile.release]
 opt-level = "s"

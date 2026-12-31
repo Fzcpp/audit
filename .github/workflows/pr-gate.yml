@@ -12,7 +12,8 @@
 #                   超出声明 scope 或混入污染类文件直接失败。
 #   directed-tests  pull_request 按 PR diff、push 按 git diff before..sha 映射到对应 test/ 子目录，单进程（--test-concurrency=1）
 #                   执行，透传真实退出码；无映射跑 smoke。在 pull_request 与 push 上均执行，供 kernel-gate needs。
-#   kernel-gate     Rust 内核门：layout-kernel cargo test（--offline --locked）+ audit-core cargo test（--offline --locked --features abi-v5），
+#   kernel-gate     Rust 内核门：layout-kernel cargo test（--offline --locked）+ audit-core cargo test（--offline --locked，无 --features：
+#                   统一核心直接由 [dependencies] features 构建 ABI 5 profile），
 #                   并直接校验已提交统一核心 crates/audit-core/dist-v5/audit_core.wasm：
 #                   verify-wasm.mjs --abi 5（291 导出 = 288 函数 + 3 linker / abi 5 / caps=0x7ffffffe）+
 #                   tools/air-core-gate/check-core.mjs --abi 5 --br-required（fail-closed 全量门 + .br 双生 Brotli 往返一致），
@@ -159,10 +160,10 @@ jobs:
           set -euo pipefail
           rustup run stable cargo test --offline --locked --manifest-path crates/audit-layout-kernel/Cargo.toml
 
-      - name: cargo test（audit-core --features abi-v5，--offline --locked：ABI 5 profile）
+      - name: cargo test（audit-core，--offline --locked：统一 ABI 5 核心默认构建，无 --features）
         run: |
           set -euo pipefail
-          rustup run stable cargo test --offline --locked --features abi-v5 --manifest-path crates/audit-core/Cargo.toml
+          rustup run stable cargo test --offline --locked --manifest-path crates/audit-core/Cargo.toml
 
       - name: 直接校验 committed dist-v5 统一核心（verify-wasm --abi 5 + air-core-gate --abi 5 --br-required）
         run: |

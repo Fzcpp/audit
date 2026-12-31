@@ -152,7 +152,7 @@ test('事件隔离：读取 github.event.pull_request.* 的步骤均显式 gated
   assert.doesNotMatch(kernelGate, /if:\s*github\.event_name\s*==\s*'pull_request'/, 'kernel-gate 必须在 push/workflow_dispatch 上也运行');
 });
 
-test('kernel-gate 配置：ubuntu + 15 分钟超时 + needs directed-tests + rustup stable + layout 与 core(--features abi-v5) cargo test，不再依赖独立 layout dist【代码实证】', () => {
+test('kernel-gate 配置：ubuntu + 15 分钟超时 + needs directed-tests + rustup stable + layout 与 core（默认统一核心，无 --features）cargo test，不再依赖独立 layout dist【代码实证】', () => {
   const kernelGate = jobBlock(workflowText, 'kernel-gate');
   assert.match(kernelGate, /runs-on:\s*ubuntu-latest/);
   assert.match(kernelGate, /timeout-minutes:\s*15/);
@@ -160,7 +160,8 @@ test('kernel-gate 配置：ubuntu + 15 分钟超时 + needs directed-tests + rus
   assert.match(kernelGate, /node-version:\s*'20'/);
   assert.match(kernelGate, /rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown/);
   assert.match(kernelGate, /rustup run stable cargo test --offline --locked --manifest-path crates\/audit-layout-kernel\/Cargo\.toml/);
-  assert.match(kernelGate, /rustup run stable cargo test --offline --locked --features abi-v5 --manifest-path crates\/audit-core\/Cargo\.toml/);
+  assert.match(kernelGate, /rustup run stable cargo test --offline --locked --manifest-path crates\/audit-core\/Cargo\.toml/);
+  assert.doesNotMatch(kernelGate, /--features abi-v5/, 'audit-core 统一核心不再有 abi-v5 meta-feature，kernel-gate 不得再传 --features abi-v5');
   assert.doesNotMatch(kernelGate, /crates\/audit-layout-kernel\/dist/, '不得再依赖独立 layout dist');
   assert.doesNotMatch(kernelGate, /crates\/audit-layout-kernel\/target/, '不得再依赖独立 layout release target wasm 路径');
   assert.doesNotMatch(kernelGate, /build-wasm\.mjs/, 'CI 不得再跑 build-wasm.mjs 改写 dist-v5 而不重打包 .br');

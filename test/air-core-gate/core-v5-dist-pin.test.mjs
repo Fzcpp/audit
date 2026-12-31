@@ -1,8 +1,9 @@
 // M456/M518: pin test for the core ABI v5 profile (core-gate + verify-wasm
 // tables) and the committed artifact crates/audit-core/dist-v5/audit_core.wasm
 // (+ deterministic .wasm.br twin + manifest), built with
-// `build-wasm.mjs --abi 5 --deterministic` from the `abi-v5` Cargo feature
-// (implies `abi-v4`, enables `audit-render-plan-kernel/abi-v13`, which
+// `build-wasm.mjs --abi 5 --deterministic` from the unified default build
+// (no audit-core Cargo features; the kernel feature closure is pinned directly
+// in [dependencies], enabling `audit-render-plan-kernel/abi-v13`, which
 // implies render abi-v12 -> abi-v11 -> abi-v10 -> abi-v9 -> abi-v8 -> abi-v7
 // -> abi-v6 -> abi-v5 -> abi-v4 -> abi-v3 -> abi-v2, plus layout
 // text-layout-v1 + sticky-v1, style selector-parse + selector-query +
@@ -356,7 +357,7 @@ test('M456/M518/M531/M545 core ABI v5 tables: 300 exports / 297 functions / caps
     assert.ok(added.includes(name), `v5 must add style inline-parse export ${name}`);
   }
 
-  // build-wasm defaults to ABI 5 -> dist-v5 and --features abi-v5; --abi 1..4 retired.
+  // build-wasm defaults to ABI 5 -> dist-v5 with plain cargo build (no --features); --abi 1..4 retired.
   assert.deepEqual(Object.keys(DEFAULT_OUT_DIRS), ['5']);
   assert.ok(DEFAULT_OUT_DIRS[5].endsWith(path.join('crates', 'audit-core', 'dist-v5')));
   assert.equal(DEFAULT_DIST, CORE_V5_DIST);
@@ -365,7 +366,8 @@ test('M456/M518/M531/M545 core ABI v5 tables: 300 exports / 297 functions / caps
   assert.equal(parseBuildArgs(['--abi', '5']).abi, 5);
   assert.ok(parseBuildArgs(['--abi', '5']).outDir.endsWith(path.join('crates', 'audit-core', 'dist-v5')));
   const args = buildCargoArgs({ abi: 5 });
-  assert.equal(args[args.indexOf('--features') + 1], 'abi-v5');
+  assert.equal(args.includes('--features'), false, 'unified core build omits --features');
+  assert.equal(args.join(' ').includes('abi-v5'), false);
   for (const retired of ['1', '2', '3', '4']) {
     assert.throws(() => parseBuildArgs(['--abi', retired]), /ABI v1\.\.v4 unified core artifacts are retired/);
     assert.throws(() => buildCargoArgs({ abi: Number(retired) }), /unsupported core ABI profile/);

@@ -235,7 +235,7 @@ test('ABI 5 verifyCoreWasm and verify-wasm CLI --abi 5 accept dist-v5 and reject
   });
 });
 
-test('ABI 5 build-wasm args and --verify-only CLI select dist-v5 and feature abi-v5', () => {
+test('ABI 5 build-wasm args and --verify-only CLI select dist-v5 without any --features flag', () => {
   const args = parseBuildArgs(['--abi', '5', '--out-dir', path.join('out', 'custom-v5'), '--deterministic']);
   assert.equal(args.abi, 5);
   assert.equal(args.deterministic, true);
@@ -248,7 +248,8 @@ test('ABI 5 build-wasm args and --verify-only CLI select dist-v5 and feature abi
   const cargoArgs = buildCargoArgs({ abi: 5 });
   assert.ok(cargoArgs.includes('--locked'));
   assert.ok(cargoArgs.includes('--offline'));
-  assert.equal(cargoArgs[cargoArgs.indexOf('--features') + 1], 'abi-v5');
+  assert.equal(cargoArgs.includes('--features'), false, 'unified core has no abi-v5 meta-feature; build args must omit --features');
+  assert.equal(cargoArgs.join(' ').includes('abi-v5'), false);
 
   assert.throws(() => parseBuildArgs(['--abi', '6']), /--abi/);
   assert.throws(() => buildCargoArgs({ abi: 6 }), /core ABI profile/);
