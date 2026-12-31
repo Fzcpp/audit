@@ -320,7 +320,7 @@ test('M340 v2-only runtime frame: kernel render plan + real layout run with O(1)
     assert.deepEqual(Array.from(textStyle), Array.from(cardRow), 'text node inherits the parent v2 row');
     assert.equal(opts.getStyleRecord(scene.text1), textStyle, 'getStyleRecord mirrors styleOf');
 
-    // Layout boxes unchanged vs the v1 StyleResolver baseline.
+    // Layout boxes unchanged vs the kernel-harness baseline.
     const v1Boxes = v1.runtime.layoutBoxes();
     const v2Boxes = v2.runtime.layoutBoxes();
     assert.equal(v2Boxes.size, v1Boxes.size, 'same laid-out node count');
