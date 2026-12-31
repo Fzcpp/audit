@@ -582,10 +582,16 @@ test('M511 parseFilterList: url string pool, currentColor and lengthCtx options'
   assert.equal(adapter.parseFilterList('blur(calc(100vw))'), null);
   assert.equal(adapter.parseFilterList('blur(calc(100vw))', { lengthCtx: { viewport: { width: -1, height: 0 } } }), null);
 
-  // Documented kernel-vs-oracle gap: literal vw/vh filter lengths are rejected by the
-  // kernel while the oracle resolves them against a usable viewport.
-  assert.equal(adapter.parseFilterList('blur(1vw)', { lengthCtx: FILTER_LEN_CTX }), null);
-  assert.deepEqual(parseFilterList('blur(1vw)', { lengthCtx: FILTER_LEN_CTX }), [{ type: 'blur', value: 10 }]);
+  // Literal vw/vh filter lengths resolve against a usable viewport (M530)
+  // and fail closed without one; percent filter lengths stay rejected.
+  const literalVw = adapter.parseFilterList('blur(1vw)', { lengthCtx: FILTER_LEN_CTX });
+  assert.deepEqual(literalVw, [{ type: 'blur', value: 10 }]);
+  assert.deepEqual(literalVw, parseFilterList('blur(1vw)', { lengthCtx: FILTER_LEN_CTX }));
+  assert.equal(adapter.parseFilterList('blur(1vw)'), null);
+  assert.equal(adapter.parseFilterList('blur(1vw)', { lengthCtx: {} }), null);
+  assert.equal(adapter.parseFilterList('blur(1vw)', { lengthCtx: { viewport: { width: -1, height: 0 } } }), null);
+  assert.equal(adapter.parseFilterList('blur(10%)', { lengthCtx: FILTER_LEN_CTX }), null);
+  assert.equal(parseFilterList('blur(10%)', { lengthCtx: FILTER_LEN_CTX }), null);
 
   assertTypedError(
     () => adapter.parseFilterList('blur(2px)', { currentColor: 'red' }),
