@@ -38,6 +38,9 @@ import { dirname, join } from 'node:path';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
+import { doc, el } from '../air-style/helpers.mjs';
 import {
   createFakeEnv,
   createFakeHost,
@@ -163,15 +166,101 @@ test('audit module invariants the menu path depends on (M609/M669)', () => {
 });
 
 test('air-style parses the menu gradient/shadow/filter idioms', () => {
-  const values = read(join(auditRoot, 'src/air-style/values.mjs'));
-  assert.match(values, /export function parseGradient/, 'parseGradient exported');
-  assert.match(values, /repeating/, 'repeating gradients represented');
-  assert.match(values, /export function parseFilterList/, 'filter/backdrop-filter chains parsed');
-  const resolver = read(join(auditRoot, 'src/air-style/resolver.mjs'));
-  assert.match(resolver, /resolvePseudo/, '::before/::after resolution exists');
-  assert.match(resolver, /box-shadow/, 'box-shadow side table exists');
-  assert.match(resolver, /text-shadow/, 'text-shadow side table exists');
-  assert.match(resolver, /backdropFilter/, 'backdropFilter captured in StyleRecord');
+  const wasmExports = new WebAssembly.Instance(
+    new WebAssembly.Module(
+      new Uint8Array(readFileSync(join(auditRoot, 'crates/audit-core/dist-v5/audit_core.wasm'))),
+    ),
+    {},
+  ).exports;
+  const values = createValueCoreAdapter({ exports: wasmExports, memory: wasmExports.memory });
+
+  const gradient = values.parseGradient('linear-gradient(180deg, rgba(0,0,0,0.4), rgba(0,0,0,0.7))');
+  assert.ok(gradient, 'linear-gradient parsed by the Rust value kernel');
+  assert.equal(gradient.type, 'linear');
+  assert.equal(gradient.angle, 180);
+  assert.equal(gradient.stops.length, 2);
+  assert.equal(gradient.stops[0].color.a, Math.fround(0.4));
+  assert.equal(gradient.stops[1].color.a, Math.fround(0.7));
+
+  const repeating = values.parseGradient(
+    'repeating-linear-gradient(90deg, rgba(4,8,14,0.88) 0%, rgba(4,8,14,0.12) 100%)',
+  );
+  assert.equal(repeating.type, 'linear');
+  assert.equal(repeating.repeating, true);
+  assert.equal(repeating.stops[0].position, 0);
+  assert.equal(repeating.stops[1].position, 1);
+
+  const layers = values.parseBackgroundImageLayers(
+    'linear-gradient(180deg, rgba(0,0,0,0.4), rgba(0,0,0,0.7)), repeating-linear-gradient(90deg, red 0%, blue 25%)',
+  );
+  assert.equal(layers.length, 2);
+  assert.equal(layers[0].type, 'gradient');
+  assert.equal(layers[0].gradient.angle, 180);
+  assert.equal(layers[1].type, 'gradient');
+  assert.equal(layers[1].gradient.repeating, true);
+
+  const filters = values.parseFilterList('blur(8px) drop-shadow(0 2px 4px rgba(0,0,0,0.5))');
+  assert.deepEqual(filters.map((step) => step.type), ['blur', 'drop-shadow']);
+  assert.equal(filters[0].value, 8);
+  assert.equal(filters[1].offsetY, 2);
+  assert.equal(filters[1].blur, 4);
+
+  const harness = createKernelTestHarness([
+    {
+      selector: '.card',
+      declarations: {
+        boxShadow: '0 2px 4px rgba(0,0,0,0.3)',
+        textShadow: '0 1px 1px #000',
+        backdropFilter: 'blur(4px)',
+      },
+    },
+    {
+      selector: '.card::before',
+      declarations: { content: '""', boxShadow: '0 0 6px rgba(255,0,0,0.5)' },
+    },
+    {
+      selector: '.card::after',
+      declarations: { content: '"x"', textShadow: '0 3px 2px rgba(0,0,255,0.25)' },
+    },
+  ]);
+  try {
+    const card = el('div', { className: 'card' });
+    const viewport = { width: 1000, height: 800 };
+    harness.resolveTree(doc([card]), { viewport });
+
+    const box = harness.getComputedBox(card);
+    assert.equal(box.boxShadow.length, 1);
+    assert.equal(box.boxShadow[0].offsetY, 2);
+    assert.equal(box.boxShadow[0].blur, 4);
+    assert.equal(box.textShadow.length, 1);
+    assert.equal(box.textShadow[0].offsetY, 1);
+    assert.equal(box.textShadow[0].blur, 1);
+    assert.deepEqual(box.backdropFilter, [{ type: 'blur', value: 4 }]);
+
+    const beforeRow = harness.resolvePseudo(card, '::before', { viewport });
+    assert.ok(beforeRow instanceof Uint32Array, '::before resolves to a v2 row');
+    assert.equal(beforeRow.length, 128, '::before row is the 128-word v2 shape');
+    assert.deepEqual(harness.getPseudoContent(card, '::before'), {
+      kind: 'string',
+      raw: '""',
+      text: '',
+      unsupported: [],
+    });
+    const beforeBox = harness.getComputedBox(card, '::before');
+    assert.equal(beforeBox.boxShadow.length, 1);
+    assert.equal(beforeBox.boxShadow[0].blur, 6);
+    assert.equal(beforeBox.boxShadow[0].color.r, 1);
+
+    const afterRow = harness.resolvePseudo(card, '::after', { viewport });
+    assert.ok(afterRow instanceof Uint32Array, '::after resolves to a v2 row');
+    assert.equal(afterRow.length, 128, '::after row is the 128-word v2 shape');
+    const afterBox = harness.getComputedBox(card, '::after');
+    assert.equal(afterBox.textShadow.length, 1);
+    assert.equal(afterBox.textShadow[0].offsetY, 3);
+    assert.equal(afterBox.textShadow[0].color.b, 1);
+  } finally {
+    harness.dispose();
+  }
 });
 
 test('air-runtime/air-render paint backdrop-blur items and gradients', () => {
