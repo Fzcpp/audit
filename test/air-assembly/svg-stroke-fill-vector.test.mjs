@@ -1,17 +1,40 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { StyleResolver } from '../../src/air-style/index.mjs';
-import { serializeSvgNode, svgViewportTransform } from '../../src/air-svg/index.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import { serializeSvgNode, svgViewportTransform, configureSvgCore, clearConfiguredSvgCore } from '../../src/air-svg/index.mjs';
 import {
   normalizeSvgOptions, createAssemblySvgResources, SVG_PAGE_BASE,
 } from '../../src/air-assembly/svg-resources.mjs';
-import { installSvgCoreForTest } from './real-core-test-helper.mjs';
 
 // M214/M318: serializeSvgNode / svg-resources registry route through the
-// unified core `air_svg_*` namespace; bind the committed dist-v3 core like
+// unified core `air_svg_*` namespace; bind the committed dist-v5 core like
 // boot.mjs (no JS serializer fallback exists).
-installSvgCoreForTest();
+const CORE_V5_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
+const CORE_V5_EXPORTS = CORE_V5_INSTANCE.exports;
+const CORE_V5_MEMORY = CORE_V5_EXPORTS.memory;
+configureSvgCore({
+  exports: CORE_V5_EXPORTS,
+  memory: CORE_V5_MEMORY,
+  capabilities: CORE_V5_EXPORTS.air_core_capabilities() >>> 0,
+});
+const INLINE_CORE_ADAPTER = createInlineCoreAdapter({ exports: CORE_V5_EXPORTS, memory: CORE_V5_MEMORY });
+let priorInlineProvider = null;
+before(() => {
+  priorInlineProvider = getInlineCoreAdapterProvider();
+  setInlineCoreAdapterProvider(INLINE_CORE_ADAPTER);
+});
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+  clearConfiguredSvgCore();
+});
 
 // M982 assembly half: inline <svg> line icons flow through
 // svg-resources -> registry -> serialized markup -> decodeImage. The

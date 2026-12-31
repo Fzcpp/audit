@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { createAir1RuntimeAssembly } from './helpers.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   adaptPseudoContentForLayout,
   adaptPseudoContentForPaint,
@@ -22,6 +24,13 @@ const TEXT_TTF = buildTestTtf({
   codePoints: FONT_CPS,
   advances: FONT_CPS.map(() => 600),
 });
+const CORE_V5_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
+const UNIFIED_CORE_V5 = {
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+  capabilities: CORE_V5_INSTANCE.exports.air_core_capabilities() >>> 0,
+};
 
 function build(options = {}) {
   const gl = createMockGL2({});
@@ -29,12 +38,15 @@ function build(options = {}) {
     gl,
     viewport: { width: 300, height: 200, dpr: 1 },
   });
+  const cssTexts = Array.isArray(options.cssTexts) ? options.cssTexts : [];
   const handle = createAir1RuntimeAssembly({
     platform,
     shaperWasmBytes: WASM,
     fontBytes: options.fontBytes,
     html: options.html === undefined ? '' : options.html,
-    cssTexts: options.cssTexts,
+    precompiledRules: bakeCssTextsToPrecompiledTable(cssTexts).bytes,
+    unifiedCore: UNIFIED_CORE_V5,
+    renderPlanMode: 'kernel',
     layoutOptions: options.layoutOptions,
   });
   return { gl, handle };
@@ -356,7 +368,9 @@ test('layout and paint agree on the decoded escape text via layoutPseudos', asyn
     assert.equal(handle.renderFrame(10).rendered, true);
     const glyph = plans[0].items.find((item) => item.kind === RENDER_KIND.GLYPH && item.pseudo === '::before');
     assert.ok(glyph, 'astral escape glyph painted');
-    assert.deepEqual(codePointsOf(glyph.text), [0x1f512]);
+    const paintedRun = plans[0].textRuns.find((run) => run.pseudo === '::before');
+    assert.ok(paintedRun, 'astral escape pseudo text run painted');
+    assert.deepEqual(codePointsOf(paintedRun.text), [0x1f512]);
   } finally {
     closeHandle(handle);
   }

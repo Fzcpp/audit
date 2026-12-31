@@ -1,15 +1,24 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import { serializeSvgNode, svgViewportTransform } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode, svgViewportTransform, configureSvgCore, clearConfiguredSvgCore } from '../../src/air-svg/index.mjs';
 import {
   normalizeSvgOptions, createAssemblySvgResources, SVG_PAGE_BASE,
 } from '../../src/air-assembly/svg-resources.mjs';
-import { installSvgCoreForTest } from './real-core-test-helper.mjs';
 
 // M214/M318: serializeSvgNode routes through the unified core `air_svg_*`
-// namespace; bind the committed dist-v3 core like boot.mjs.
-installSvgCoreForTest();
+// namespace; bind the committed dist-v5 core like boot.mjs.
+const CORE_V5_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
+configureSvgCore({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+  capabilities: CORE_V5_INSTANCE.exports.air_core_capabilities() >>> 0,
+});
+after(() => {
+  clearConfiguredSvgCore();
+});
 
 function parseFirst(doc, html) {
   const host = doc.createElement('div');

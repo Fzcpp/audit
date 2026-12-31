@@ -14,9 +14,11 @@
 //   metadata-only marker instead of leaving raw var() tokens behind.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { createAir1RuntimeAssembly } from './helpers.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   CONIC_PAINT_UNSUPPORTED_TYPE,
   adaptBackgroundLayersForPaint,
@@ -35,6 +37,13 @@ import {
 } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
+const CORE_V5_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
+const UNIFIED_CORE_V5 = {
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+  capabilities: CORE_V5_INSTANCE.exports.air_core_capabilities() >>> 0,
+};
 
 function build(options = {}) {
   const gl = options.gl || createMockGL2({});
@@ -42,11 +51,14 @@ function build(options = {}) {
     gl,
     viewport: options.platformViewport || { width: 800, height: 600, dpr: 1 },
   });
+  const cssTexts = Array.isArray(options.cssTexts) ? options.cssTexts : [];
   const handle = createAir1RuntimeAssembly({
     platform,
     shaperWasmBytes: WASM,
     html: options.html === undefined ? '' : options.html,
-    cssTexts: options.cssTexts,
+    precompiledRules: bakeCssTextsToPrecompiledTable(cssTexts).bytes,
+    unifiedCore: UNIFIED_CORE_V5,
+    renderPlanMode: 'kernel',
     viewport: options.viewport,
   });
   return { gl, platform, handle };
@@ -377,7 +389,8 @@ test('M899 charge orb conic params track per-frame --charge writes', () => {
     const initial = orbMirror();
     assert.ok(initial, 'conic-only orb gains a mirror entry');
     assert.equal(initial.layers[0].type, 'gradient');
-    assert.equal(initial.layers[0].paint, 'single');
+    assert.equal(initial.layers[0].paint, 'tiles');
+    assert.equal(initial.layers[0].tileCount, 1);
     assert.equal(initial.layers[0].procedural.kind, 'conic');
     assert.equal(initial.layers[0].procedural.fromAngleDeg, -90);
     assert.equal(initial.layers[0].procedural.angleDeg, 270);
