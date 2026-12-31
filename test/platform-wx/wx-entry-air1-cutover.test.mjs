@@ -1178,7 +1178,13 @@ test('M1491 (b) engine bundle + createWxEntry().bootGame() renders AIR1 frames i
       const cardBox = controller.runtime.getLayoutBox(card);
       assert.ok(cardBox && cardBox.w === 240 && cardBox.h === 140, `card box after mutation ${JSON.stringify(cardBox)}`);
       assert.equal(card.ownerDocument, controller.doc);
-      assert.equal(card.styleRecord !== undefined, true);
+      // M481 S6-4a: the kernel resolver no longer stamps `styleRecord` on
+      // document nodes; the v2 row is served through the assembly resolver
+      // view (getStyleRecordV2) for the same live card node.
+      const cardRow = controller.assembly.styleResolver.getStyleRecordV2(card);
+      assert.notEqual(cardRow, null);
+      assert.notEqual(cardRow, undefined);
+      assert.ok(cardRow.length >= 128, `card v2 style row length ${cardRow && cardRow.length}`);
 
       const disposeResult = controller.dispose();
       assert.equal(disposeResult.disposed, true);
