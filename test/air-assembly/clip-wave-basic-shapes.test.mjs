@@ -41,8 +41,18 @@ import {
   resolveClipPathForBox,
   resolveClipPathString,
 } from '../../src/air-assembly/clip-path.mjs';
-import { parseClipPath } from '../../src/air-style/values.mjs';
+import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
 import { createFakePlatform, createMockGL2, readFontShaperWasm } from './helpers.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+).exports;
+const adapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const parseClipPath = (text, options) => adapter.parseClipPath(text, options);
 
 const WASM = readFontShaperWasm();
 const CORE_WASM_BYTES = new Uint8Array(

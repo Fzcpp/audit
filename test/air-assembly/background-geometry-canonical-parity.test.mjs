@@ -1,5 +1,6 @@
 // M1456 (bggeomcanon): background-geometry size/position/conic-center
-// convergence onto canonical air-style/values.mjs parsers.
+// convergence onto the canonical Rust value kernel parsers
+// (value-core-adapter over crates/audit-core/dist-v5/audit_core.wasm).
 //
 // - CSS Backgrounds 3 spec golden fixtures with explicit expected x/y/size
 //   numbers: `right 10px bottom 20px`, calc() positions, cover/contain on
@@ -9,13 +10,14 @@
 //   (`parseBackgroundPositionEntry`, `parseBackgroundSizeEntry`,
 //   `parsePositionToken`) and the resolved positions/sizes
 //   (`resolveBackgroundPositionPx`, `resolveBackgroundSizePx`) agree with
-//   canonical `parseBackgroundPosition` / `parseBackgroundSize` /
+//   the kernel adapter `parseBackgroundPosition` / `parseBackgroundSize` /
 //   `resolveLength` within 1e-4 px; conic center tokens and stops agree with
-//   canonical `parseBackgroundImageLayers` / `parseGradient`.
+//   the kernel `parseBackgroundImageLayers`.
 // - Hostile null/undefined/non-string inputs follow the documented
 //   non-throwing degradations.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   applyBackgroundGeometryToPlan,
@@ -33,16 +35,39 @@ import {
   resolveLayerTileRects,
 } from '../../src/air-assembly/background-geometry.mjs';
 import {
-  parseBackgroundImageLayers,
-  parseBackgroundPosition,
-  parseBackgroundSize,
-  parseLength,
-  resolveLength,
-  resolveVars,
   splitTopLevel,
   splitValueTokens,
-} from '../../src/air-style/values.mjs';
+} from '../../src/air-style/value-tokenize.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+).exports;
+const adapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const parseBackgroundImageLayers = (text, options) => adapter.parseBackgroundImageLayers(text, options);
+const parseBackgroundPosition = (text, options) => adapter.parseBackgroundPosition(text, options);
+const parseBackgroundSize = (text, options) => adapter.parseBackgroundSize(text, options);
+const parseLength = (text, options) => adapter.parseLength(text, options);
+const resolveLength = (len, options) => (len === null || len === undefined ? null : adapter.resolveLength(len, options));
+const resolveVars = (text, vars, options) => adapter.resolveVars(text, vars, options);
+
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => adapter);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 const EPS = 1e-4;
 const VIEWPORT = { width: 800, height: 600 };
@@ -74,7 +99,7 @@ function assertSizeClose(actual, expected, label, eps = EPS) {
 
 // ---------------------------------------------------------------------------
 // Independent canonical reference oracles (derive expected px from the
-// canonical parser text + values.mjs resolveLength only)
+// kernel canonical parser text + kernel resolveLength only)
 // ---------------------------------------------------------------------------
 
 const POSITION_KEYWORDS = new Set(['left', 'right', 'top', 'bottom', 'center']);
@@ -223,13 +248,22 @@ function referenceFixupOffsets(positions) {
   return out;
 }
 
-function testLookup(vars) {
-  return (name) => {
-    if (typeof vars === 'function') return vars(name);
-    if (vars instanceof Map) return vars.has(name) ? vars.get(name) : undefined;
-    if (vars && typeof vars === 'object') return vars[name];
-    return undefined;
-  };
+// The kernel `resolveVars` takes a Map / plain object / [k, v] entries (no
+// callback lookups). Materialize a lookup function's referenced `--name`
+// custom properties from the text so a function carrier still works here.
+function testLookup(vars, text) {
+  if (vars instanceof Map || (vars && typeof vars === 'object' && typeof vars !== 'function')) {
+    return vars;
+  }
+  const out = new Map();
+  if (typeof vars === 'function' && typeof text === 'string') {
+    const names = new Set(text.match(/--[\w-]+/g) || []);
+    for (const name of names) {
+      const value = vars(name);
+      if (value !== undefined) out.set(name, value);
+    }
+  }
+  return out;
 }
 
 // Turn a procedural conic record into the packed M900 item extra via the
@@ -572,7 +606,7 @@ test('M1456 golden: conic at <position> centers and stops agree with canonical p
   });
   assert.deepEqual(conicItemExtra(invalid, 100, 50).slice(1, 3), [50, 25]);
 
-  // var(--charge) re-parse through canonical resolveVars + parseBackgroundImageLayers.
+  // var(--charge) re-parse through kernel resolveVars + parseBackgroundImageLayers.
   const text = 'conic-gradient(from -90deg, #4fb32d var(--charge, 0%), rgba(49, 64, 42, .14) 0)';
   const driven = conicParamsFromBackgroundImage(text, new Map([['--charge', '62%']]));
   assert.equal(driven.size, 1);
@@ -841,15 +875,14 @@ test('M1456 parity: size/position/repeat lists resolve per layer and compose thr
 // Parity corpus: background-image layers, conic centers, conic stops
 // ---------------------------------------------------------------------------
 
-test('M1456 parity: conic params from background-image agree with canonical parseBackgroundImageLayers/parseGradient', () => {
+test('M1456 parity: conic params from background-image agree with kernel parseBackgroundImageLayers', () => {
   for (const entry of IMAGE_CASES) {
     const vars = entry.vars;
-    const lookup = testLookup(vars);
     let referenceText = entry.text;
     const declMatch = /background-image\s*:\s*([\s\S]+)$/i.exec(referenceText.trim());
     if (declMatch) referenceText = declMatch[1].trim().replace(/;\s*$/, '');
     if (vars !== undefined) {
-      const resolved = resolveVars(referenceText, lookup);
+      const resolved = resolveVars(referenceText, testLookup(vars, referenceText));
       assert.equal(typeof resolved, 'string', `reference vars resolve for ${entry.text}`);
       referenceText = resolved;
     }
@@ -883,20 +916,41 @@ test('M1456 parity: conic params from background-image agree with canonical pars
       const extra = conicItemExtra(params, 100, 50);
       assertClose(extra[1], expectedCenter.x, `center x for ${entry.text} ${gradient.descriptor || ''}`);
       assertClose(extra[2], expectedCenter.y, `center y for ${entry.text} ${gradient.descriptor || ''}`);
-      // Stop offset/color parity against canonical parseGradient stops + CSS fixup.
+      // Stop offset/color parity against kernel parseBackgroundImageLayers
+      // stops + CSS fixup. Kernel colors are decoded f32 values, so channels
+      // compare within f32 rounding tolerance.
       const expectedOffsets = referenceFixupOffsets(gradient.stops.map((stop) => stop.position));
       assert.equal(params.stops.length, gradient.stops.length, `stop count for ${entry.text}`);
       for (let s = 0; s < gradient.stops.length; s += 1) {
         assertClose(params.stops[s].offset, expectedOffsets[s], `stop ${s} offset for ${entry.text}`, 1e-6);
         const color = gradient.stops[s].color;
-        assert.deepEqual(params.stops[s].color, [color.r, color.g, color.b, color.a], `stop ${s} color for ${entry.text}`);
+        const expectedColor = [color.r, color.g, color.b, color.a];
+        for (let c = 0; c < 4; c += 1) {
+          assertClose(params.stops[s].color[c], expectedColor[c], `stop ${s} color[${c}] for ${entry.text}`, 1e-6);
+        }
       }
     }
     // Feeding canonical layers straight to conicParamsForLayers matches the text path.
+    // (Kernel layers carry decoded f32 stop colors, so channels compare with
+    // f32 tolerance; offsets/angles/centers are exact.)
     const direct = conicParamsForLayers(canonicalLayers, vars);
     assert.deepEqual([...direct.keys()].sort((a, b) => a - b), [...map.keys()].sort((a, b) => a - b));
     for (const index of direct.keys()) {
-      assert.deepEqual(direct.get(index), map.get(index), `layer-path parity for ${entry.text}`);
+      const directParams = direct.get(index);
+      const textParams = map.get(index);
+      assert.equal(directParams.kind, textParams.kind, `layer-path kind for ${entry.text}`);
+      assert.equal(directParams.fromAngleDeg, textParams.fromAngleDeg, `layer-path angle for ${entry.text}`);
+      assert.equal(directParams.repeating, textParams.repeating, `layer-path repeating for ${entry.text}`);
+      assert.deepEqual(directParams.center, textParams.center, `layer-path center for ${entry.text}`);
+      assert.equal(directParams.stops.length, textParams.stops.length, `layer-path stop count for ${entry.text}`);
+      for (let s = 0; s < directParams.stops.length; s += 1) {
+        const directStop = directParams.stops[s];
+        const textStop = textParams.stops[s];
+        assertClose(directStop.offset, textStop.offset, `layer-path stop ${s} offset for ${entry.text}`, 1e-6);
+        for (let c = 0; c < 4; c += 1) {
+          assertClose(directStop.color[c], textStop.color[c], `layer-path stop ${s} color[${c}] for ${entry.text}`, 1e-6);
+        }
+      }
     }
   }
 });
