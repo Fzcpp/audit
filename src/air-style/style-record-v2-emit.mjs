@@ -33,7 +33,9 @@
  *   - Words 0..85 (`STYLE_V2_WORD`): layout fields mapped from the computed
  *     field bag (`createComputedFieldBag`) plus the structured side handles
  *     (`marginAuto` → margin unit tag 7 `auto`; `flexBasis` → flexBasis
- *     length slot; `gridStyle` alignment words 69..72).
+ *     length slot; `gridStyle` alignment words 69..72; word 85 carries the
+ *     `vertical-align` keyword code from `STYLE_V2_ENUM.verticalAlign`, 0 for
+ *     numeric/invalid values which ride rev1 words 122/123).
  *     `encodeStyleRecordV2` validates every field;
  *     `buildStyleRecordV2WithSideRefs` packs the ids.
  *   - Words 89..106 (Rust `TYPED_STYLE_WORD_*` paint/font f32 payloads): the
@@ -583,6 +585,23 @@ function rev1TextOverflowCode(raw) {
   if (text === 'clip') return STYLE_V2_REV1_TEXT_OVERFLOW.clip;
   if (text === 'ellipsis') return STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis;
   return 0;
+}
+
+/**
+ * StyleRecord v2 word 85: `vertical-align` keyword -> `STYLE_V2_ENUM.verticalAlign`
+ * code (mirrors the Rust `clean_css_keyword` + `V2_VERTICAL_ALIGN` lookup in
+ * `crates/audit-style-kernel/src/emit.rs`). Non-keyword values (px/%/em/rem/
+ * vw/vh, plain zero, `ch`, calc(), invalid) return code 0 and ride the rev1
+ * numeric words 122/123 only.
+ */
+function v2VerticalAlignKeyword(raw) {
+  if (typeof raw !== 'string') return { keyword: null, code: 0 };
+  let text = raw.trim().toLowerCase();
+  if (!text) return { keyword: null, code: 0 };
+  const bang = text.lastIndexOf('!');
+  if (bang !== -1 && text.slice(bang + 1) === 'important') text = text.slice(0, bang).trim();
+  if (!OWN.call(STYLE_V2_ENUM.verticalAlign, text)) return { keyword: null, code: 0 };
+  return { keyword: text, code: STYLE_V2_ENUM.verticalAlign[text] };
 }
 
 /**
@@ -3018,6 +3037,12 @@ export function buildStyleRecordV2FromComputed(bag, context) {
   const rev2Pack = packStyleRecordV2Rev2Extras(extrasRev2, rev2TextGradientRef);
   const useRev3 = (rev2Pack.flags & STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT) !== 0;
   const useRev2 = useRev3 || rev2Pack.flags !== 0 || rev2Pack.textGradientRef !== 0;
+
+  // Layout word 85: `vertical-align` keyword code (STYLE_V2_ENUM.verticalAlign).
+  // Keyword values leave rev1 words 122/123 unset (0/0), numeric values keep
+  // word 85 at 0 — the same split the Rust style kernel emits.
+  const verticalAlignKeyword = v2VerticalAlignKeyword(bag.verticalAlign);
+  words[STYLE_V2_WORD.VERTICAL_ALIGN] = verticalAlignKeyword.code;
 
   // Schema rev 1 (M112/M136/M141) extension words 120..125; words 1..119 above
   // keep the exact rev0 semantics. Rev2 reuses the exact rev1 payload in
