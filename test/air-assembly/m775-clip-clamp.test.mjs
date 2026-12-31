@@ -14,7 +14,11 @@ import {
   attachResolvedClipPath,
   resolveClipPathForBox,
 } from '../../src/air-assembly/clip-path.mjs';
-import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createFakePlatform, createMockGL2, readFontShaperWasm } from './helpers.mjs';
 
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
@@ -29,6 +33,11 @@ const VALUE_CORE_ADAPTER = createValueCoreAdapter({
 });
 const parseClipPath = (text) => VALUE_CORE_ADAPTER.parseClipPath(text);
 const styleResolveClipPath = (shape, box) => VALUE_CORE_ADAPTER.resolveClipPath(shape, box);
+const INITIAL_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(() => VALUE_CORE_ADAPTER);
+test.after(() => {
+  setValueCoreAdapterProvider(INITIAL_VALUE_CORE_PROVIDER);
+});
 
 const WASM = readFontShaperWasm();
 const BOX = { x: 10, y: 20, w: 100, h: 40 };
@@ -112,9 +121,20 @@ test('M775 assembled plan carries radius-0 resolved geometry for a negative calc
     assert.equal(handle.renderFrame(10).rendered, true);
     const item = plans[0].items.find((entry) => entry.role === 'background');
     assert.ok(item);
-    assert.ok(item.resolvedClipPath, 'clamped geometry reaches the plan item');
-    assert.equal(item.resolvedClipPath.radius, 0);
-    assert.equal(item.clipPath.type, 'circle', 'symbolic clip preserved');
+    // M240: resolved geometry rides the kernel clip table (row indexed by the
+    // item auxHandle), not a per-item resolvedClipPath field. The kernel emits
+    // its empty-clip sentinel (circle radius 0) for a clamped-to-0 radius; the
+    // symbolic calc clip stays on the computed box channel.
+    const computed = handle.styleResolver.getComputedBox(handle.doc.querySelector('div'));
+    assert.equal(computed.clipPath.type, 'circle', 'symbolic clip preserved on the computed box channel');
+    assert.equal(computed.clipPath.radius.unit, 'calc');
+    assert.equal(item.flags & 128, 128, 'background carries the kernel clip-path flag');
+    assert.ok(item.auxHandle >= 0, 'background carries a kernel clip slot');
+    const table = plans[0].clipTable;
+    assert.ok(table, 'plan carries the kernel clip table');
+    const base = Math.round(item.auxHandle) * table.width * 4;
+    assert.equal(Math.round(table.data[base]), 3, 'clip row is the circle shape');
+    assert.equal(table.data[base + 6], 0, 'clamped negative calc radius is 0');
   } finally {
     try { handle.dispose(); } catch { /* cleanup only */ }
   }

@@ -314,21 +314,45 @@ test('per-call getMarginAuto on direct layoutTree wins over resolver-backed hook
 });
 
 test('resolver lacking or throwing getMarginAuto keeps legacy zero-margin placement', async () => {
-  for (const accessor of [undefined, () => { throw new Error('margin boom'); }]) {
-    const { gl, handle } = build({
-      html: '<div class="c"></div>',
-      cssTexts: ['.c { width: 80px; height: 20px; margin: 0 auto; background: #ff0000; }'],
-    });
-    try {
-      await handle.ready;
-      handle.styleResolver.getMarginAuto = accessor;
-      const result = handle.renderFrame(10);
-      assert.equal(result.rendered, true, result.error || 'frame failed');
-      const box = boxByColor(decodeDrawInstances(gl), [1, 0, 0, 1]);
-      assertClose(assert, box.posSize[0], 0, 1e-4, accessor ? 'throwing accessor degrades to no auto' : 'missing accessor degrades to no auto');
-    } finally {
-      closeHandle(handle);
+  // The assembly's handle.styleResolver is a frozen kernel resolver view, so
+  // the stub resolver cannot be injected onto it. The same layout contract is
+  // exercised through layoutTree with the stub resolver-backed hooks:
+  // createResolverLayoutHooks omits getMarginAuto when the resolver lacks the
+  // accessor and degrades to undefined when it throws a non-kernel error.
+  const { gl, handle } = build({
+    html: '<div class="c"></div>',
+    cssTexts: ['.c { width: 80px; height: 20px; margin: 0 auto; background: #ff0000; }'],
+  });
+  try {
+    await handle.ready;
+    const viewport = { width: 300, height: 200 };
+    const getStyleRecord = (node) => handle.styleResolver.resolveNode(node, { viewport });
+    const c = handle.doc.querySelector('.c');
+    for (const accessor of [undefined, () => { throw new Error('margin boom'); }]) {
+      const stub = accessor === undefined ? {} : { getMarginAuto: accessor };
+      const hooks = createResolverLayoutHooks(stub, { viewport });
+      if (accessor === undefined) {
+        assert.equal(hooks.getMarginAuto, undefined, 'missing accessor omits the margin-auto hook');
+      } else {
+        assert.equal(hooks.getMarginAuto(c, viewport), undefined, 'throwing accessor degrades to no auto');
+      }
+      // Forwarding the hook result verbatim (undefined when the hook is
+      // absent) is what buildLayoutCallContext injects into the layout call;
+      // the engine must keep legacy zero-margin placement for it.
+      const result = handle.layoutEngine.layoutTree(handle.root, {
+        viewport,
+        getStyleRecord,
+        getMarginAuto: (node) => (typeof hooks.getMarginAuto === 'function' ? hooks.getMarginAuto(node, viewport) : undefined),
+      });
+      assert.equal(result.nodes.get(c).x, 0, accessor ? 'throwing accessor degrades to no auto' : 'missing accessor degrades to no auto');
     }
+    // The assembly's own resolver-backed path still centers the box.
+    const result = handle.renderFrame(10);
+    assert.equal(result.rendered, true, result.error || 'frame failed');
+    const box = boxByColor(decodeDrawInstances(gl), [1, 0, 0, 1]);
+    assertClose(assert, box.posSize[0], 110, 1e-4);
+  } finally {
+    closeHandle(handle);
   }
 });
 
@@ -340,13 +364,29 @@ test('viewport resize re-resolves margin auto with the new viewport width', asyn
   });
   try {
     await handle.ready;
-    const seenWidths = [];
+    // Spy on the resolver accessor through a delegating resolver wrapper:
+    // the kernel resolver view is frozen, so a proxy object forwards to it and
+    // records the viewport widths the layout hooks request.
     const resolver = handle.styleResolver;
-    const originalGetMarginAuto = resolver.getMarginAuto.bind(resolver);
-    resolver.getMarginAuto = (node, options) => {
-      if (options && options.viewport) seenWidths.push(options.viewport.width);
-      return originalGetMarginAuto(node, options);
+    const seenWidths = [];
+    const spyResolver = {
+      getMarginAuto(node, options) {
+        if (options && options.viewport) seenWidths.push(options.viewport.width);
+        return resolver.getMarginAuto(node, options);
+      },
     };
+    const hooks = createResolverLayoutHooks(spyResolver, { viewport: { width: 300, height: 400 } });
+    const viewport = { width: 300, height: 400 };
+    const getStyleRecord = (node) => handle.styleResolver.resolveNode(node, { viewport });
+    const c = handle.doc.querySelector('.c');
+    const first = handle.layoutEngine.layoutTree(handle.root, {
+      viewport,
+      getStyleRecord,
+      getMarginAuto: (node) => hooks.getMarginAuto(node, viewport),
+    });
+    assert.equal(first.nodes.get(c).x, 110, 'centered inside the 300px viewport');
+    assert.ok(seenWidths.includes(300), 'initial viewport width passed to resolver hook');
+
     assert.equal(handle.renderFrame(10).rendered, true);
     let box = boxByColor(decodeDrawInstances(gl), [1, 0, 0, 1]);
     assertClose(assert, box.posSize[0], 110, 1e-4);
@@ -355,7 +395,14 @@ test('viewport resize re-resolves margin auto with the new viewport width', asyn
     assert.equal(handle.renderFrame(20).rendered, true);
     box = boxByColor(decodeNewInstances(gl, drawCursor), [1, 0, 0, 1]);
     assertClose(assert, box.posSize[0], 210, 1e-4, 'centered x after viewport widens to 500');
-    assert.ok(seenWidths.includes(300), 'initial viewport width passed to resolver hook');
+
+    const widened = { width: 500, height: 400 };
+    const second = handle.layoutEngine.layoutTree(handle.root, {
+      viewport: widened,
+      getStyleRecord: (node) => handle.styleResolver.resolveNode(node, { viewport: widened }),
+      getMarginAuto: (node) => hooks.getMarginAuto(node, widened),
+    });
+    assert.equal(second.nodes.get(c).x, 210, 'resized layout re-resolves margin auto against 500px');
     assert.ok(seenWidths.includes(500), 'resized viewport width passed to resolver hook');
   } finally {
     closeHandle(handle);
