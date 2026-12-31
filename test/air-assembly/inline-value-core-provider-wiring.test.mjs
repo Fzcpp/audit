@@ -4,8 +4,7 @@
 //    cssText/setProperty writes route through the Rust inline kernel and match
 //    direct inline adapter results (unbound CSSOM fails closed with InlineCoreAdapterError).
 // 2. Explicit options.valueCore installs the provider; the resolved adapter
-//    parses lengths/colours matching the values.mjs oracle and is restored on
-//    dispose().
+//    parses lengths/colours per the CSS literals and is restored on dispose().
 // 3. Previous providers (sentinels) are preserved and restored exactly;
 //    explicit null disables providers for the scope; nested assemblies and
 //    construction failures restore without clobbering.
@@ -40,7 +39,6 @@ import {
   resolveValueCoreAdapter,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { parseColor, parseLength } from '../../src/air-style/values.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -229,14 +227,16 @@ test('M520 explicit valueCore installs a working value adapter and restores the 
     assert.ok(resolved && typeof resolved.parseLength === 'function', 'resolveValueCoreAdapter returns an adapter');
 
     for (const adapter of [fromGetter, resolved]) {
-      assert.deepEqual(adapter.parseLength('12px'), parseLength('12px'), 'parseLength matches values.mjs oracle');
+      assert.deepEqual(adapter.parseLength('12px'), { value: 12, unit: 'px' }, 'parseLength parses the CSS 12px literal');
       const gotColor = adapter.parseColor('#336699');
-      const wantColor = parseColor('#336699');
-      assert.ok(gotColor && wantColor, 'parseColor returned a colour');
+      assert.ok(gotColor, 'parseColor returned a colour');
+      // CSS #336699 = rgb(51, 102, 153) = 0.2 / 0.4 / 0.6 with alpha 1
+      // (f32 kernel channels compared with 1e-6 tolerance).
+      const expectedChannels = { r: 0.2, g: 0.4, b: 0.6, a: 1 };
       for (const channel of ['r', 'g', 'b', 'a']) {
         assert.ok(
-          approxEqual(gotColor[channel], wantColor[channel]),
-          `parseColor.${channel} matches values.mjs oracle (${gotColor[channel]} vs ${wantColor[channel]})`,
+          approxEqual(gotColor[channel], expectedChannels[channel]),
+          `parseColor.${channel} matches #336699 literal (${gotColor[channel]} vs ${expectedChannels[channel]})`,
         );
       }
     }
@@ -374,7 +374,7 @@ test('M520 unified-core auto-bind leaves providers untouched when the export sur
       assert.notEqual(getValueCoreAdapterProvider(), sentinelValue, 'auto-bind installed the value provider');
       const adapter = resolveValueCoreAdapter();
       assert.ok(adapter && typeof adapter.parseLength === 'function', 'auto-bound value adapter resolves');
-      assert.deepEqual(adapter.parseLength('12px'), parseLength('12px'));
+      assert.deepEqual(adapter.parseLength('12px'), { value: 12, unit: 'px' });
     } else {
       assert.equal(getValueCoreAdapterProvider(), sentinelValue, 'absent value surface leaves provider untouched');
     }

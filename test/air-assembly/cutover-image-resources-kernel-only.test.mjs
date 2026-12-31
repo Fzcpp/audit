@@ -1,6 +1,6 @@
 // M565: image-resources position/length parsing runs through the value core
 // kernel only (`adapter.parseBackgroundPosition` + `adapter.parseLength`),
-// with zero values.mjs parseBackgroundPosition / parseLength fallback.
+// with zero JS parseBackgroundPosition / parseLength fallback.
 //
 // Uses the committed unified core `crates/audit-core/dist-v5/audit_core.wasm`
 // (which carries both `air_style_value_parse_background_position` and
@@ -19,7 +19,7 @@ import {
   VALUE_CORE_ADAPTER_ERROR,
   VALUE_CORE_FUNCTION_EXPORTS,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { resolveLength, splitValueTokens } from '../../src/air-style/values.mjs';
+import { splitValueTokens } from '../../src/air-style/value-tokenize.mjs';
 import * as imageResources from '../../src/air-assembly/image-resources.mjs';
 
 const {
@@ -160,7 +160,7 @@ function keywordPercent(token, axis) {
 function lengthPx(text, freeSpace, adapter) {
   const len = adapter.parseLength(text);
   assert.ok(len && len.unit !== 'auto' && len.unit !== 'none', `adapter.parseLength(${text}) expected length`);
-  const resolved = resolveLength(len, { percentBase: freeSpace, viewport: { width: 0, height: 0 } });
+  const resolved = adapter.resolveLength(len, { percentBase: freeSpace, viewport: { width: 0, height: 0 } });
   assert.ok(resolved !== null && Number.isFinite(resolved), `resolveLength(${text}) expected finite`);
   return resolved;
 }
@@ -223,19 +223,40 @@ function expectedOffsetsFromAdapter(text, adapter, cw = CW, ch = CH, iw = IW, ih
   return { x: freeX / 2, y: freeY / 2 };
 }
 
-test('M565 source hygiene: exports unchanged, no values.mjs position/length imports, LF, 0 node: imports', () => {
+test('M565 source hygiene: exports unchanged, no JS position/length parser imports, LF, 0 node: imports', () => {
   assert.deepEqual(Object.keys(imageResources).sort(), EXPECTED_EXPORT_KEYS);
   const source = readFileSync(new URL('../../src/air-assembly/image-resources.mjs', import.meta.url), 'utf8');
   assert.equal(source.includes('\r'), false, 'LF only');
   assert.equal(source.includes('node:'), false, 'no node: references in src file');
-  const importBlock = source.slice(source.indexOf("from '../air-style/values.mjs'") - 120, source.indexOf("from '../air-style/values.mjs'"));
-  assert.equal(importBlock.includes('parseBackgroundPosition'), false);
-  assert.equal(importBlock.includes('parseLength'), false);
-  assert.ok(importBlock.includes('resolveLength') && !importBlock.includes('splitValueTokens'));
-  const leafIdx = source.indexOf("from '../air-style/value-tokenize.mjs'");
-  assert.ok(leafIdx > 0, 'value-tokenize.mjs import present');
-  const leafBlock = source.slice(source.lastIndexOf('import', leafIdx), leafIdx);
-  assert.ok(leafBlock.includes('splitValueTokens'), 'splitValueTokens imported from value-tokenize.mjs leaf');
+  // Named-import scan: both position and length parsing route through the
+  // value core adapter, so neither parser may be imported from any module;
+  // `resolveLength` stays for arithmetic only and `splitValueTokens` comes
+  // from the pure tokenize leaf.
+  const namedImports = [];
+  for (const match of source.matchAll(/import\s*\{([^}]*)\}\s*from\s*'([^']+)'/g)) {
+    for (const raw of match[1].split(',')) {
+      const name = raw.trim();
+      if (name) namedImports.push({ name, from: match[2] });
+    }
+  }
+  assert.equal(
+    namedImports.some((entry) => entry.name === 'parseBackgroundPosition'),
+    false,
+    'parseBackgroundPosition is never imported',
+  );
+  assert.equal(
+    namedImports.some((entry) => entry.name === 'parseLength'),
+    false,
+    'parseLength is never imported',
+  );
+  const resolveLengthImport = namedImports.find((entry) => entry.name === 'resolveLength');
+  assert.ok(resolveLengthImport, 'resolveLength imported for arithmetic only');
+  const tokenizeImports = namedImports.filter((entry) => entry.name === 'splitValueTokens');
+  assert.ok(tokenizeImports.length > 0, 'splitValueTokens import present');
+  assert.ok(
+    tokenizeImports.every((entry) => entry.from.endsWith('value-tokenize.mjs')),
+    'splitValueTokens imported from the value-tokenize leaf',
+  );
 });
 
 test('M565 kernel routing + adapter parity: keywords, 2/4-value offsets (%/px/calc), and invalid CSS', () => {
