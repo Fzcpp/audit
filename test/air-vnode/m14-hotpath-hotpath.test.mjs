@@ -6,10 +6,31 @@
  * optimisation must keep (dirty masks, node identity, serialization,
  * grammar pass-through) so removing the shortcut turns the suite red.
  */
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createVirtualDocument, DIRTY } from '../../src/air-vnode/index.mjs';
 import { isValidLonghandValue, isDynamicDeclarationValue } from '../../src/air-vnode/style-grammar.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+
+const previousProvider = getInlineCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+);
+const coreAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(coreAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousProvider);
+});
 
 test('M14 textContent rewrite on a single text child preserves node identity and dirty masks', () => {
   const doc = createVirtualDocument();

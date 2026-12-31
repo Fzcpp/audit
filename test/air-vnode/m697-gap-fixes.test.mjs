@@ -20,13 +20,34 @@
  * snapshot identity, permissive '/' token in margin shorthand) were updated in
  * m673-gap-fixes.test.mjs to the M697 contract.
  */
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createVirtualDocument, parseStyleTextToEntries } from '../../src/air-vnode/index.mjs';
 import {
   isValidLonghandValue, hasLonghandGrammar, LONGHAND_GRAMMAR_PROPERTIES,
   isDynamicDeclarationValue,
 } from '../../src/air-vnode/style-grammar.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+
+const previousProvider = getInlineCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+);
+const coreAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(coreAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousProvider);
+});
 
 test('longhand grammar: M689 C1 probes rejected; prior entries survive invalid writes', () => {
   const doc = createVirtualDocument();
@@ -354,9 +375,10 @@ test('longhand grammar: cssText, style attribute and clone paths share validatio
   assert.equal(el.style.borderTopLeftRadius, '3px 5px');
   assert.ok(!el.getAttribute('style').includes('banana'));
   assert.ok(!el.getAttribute('style').includes('-5px'));
-  // parseStyleTextToEntries stays a raw parser; _replaceEntries validates.
+  // parseStyleTextToEntries delegates to adapter.parseCssText (kernel drops invalid declarations).
   const parsed = parseStyleTextToEntries('margin-top: banana; width: 12px');
-  assert.deepEqual(parsed, [['marginTop', 'banana', ''], ['width', '12px', '']]);
+  assert.deepEqual(parsed, coreAdapter.parseCssText('margin-top: banana; width: 12px'));
+  assert.deepEqual(parsed, [['width', '12px', '']]);
   const clone = el.cloneNode(false);
   assert.equal(clone.style.height, '10px');
   assert.equal(clone.style.borderTopLeftRadius, '3px 5px');
