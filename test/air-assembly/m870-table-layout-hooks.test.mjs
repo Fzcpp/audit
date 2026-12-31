@@ -14,12 +14,19 @@
 // seam the follow-up table layout will consume. Resolver-less /
 // accessor-less shapes keep the legacy hook surface (absent hooks,
 // `undefined` answers), and explicit caller hooks always win.
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { createAir1RuntimeAssembly } from './helpers.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 import {
   buildLayoutCallContext,
   createResolverLayoutHooks,
@@ -32,6 +39,26 @@ import {
 
 const WASM = readFontShaperWasm();
 const VP = { width: 300, height: 200 };
+const CORE_V5_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
+const CORE_V5_EXPORTS = CORE_V5_INSTANCE.exports;
+const UNIFIED_CORE_V5 = {
+  exports: CORE_V5_EXPORTS,
+  memory: CORE_V5_EXPORTS.memory,
+  capabilities: CORE_V5_EXPORTS.air_core_capabilities() >>> 0,
+};
+const INLINE_CORE_ADAPTER = createInlineCoreAdapter({
+  exports: CORE_V5_EXPORTS,
+  memory: CORE_V5_EXPORTS.memory,
+});
+let priorInlineProvider = null;
+before(() => {
+  priorInlineProvider = getInlineCoreAdapterProvider();
+  setInlineCoreAdapterProvider(INLINE_CORE_ADAPTER);
+});
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+});
 
 function findByTag(node, tag) {
   if (!node || typeof node !== 'object') return null;
@@ -289,11 +316,15 @@ function buildAssembly(options = {}) {
     gl: createMockGL2({}),
     viewport: { ...VP, dpr: 1 },
   });
+  const html = options.html || '<table><tr><td colspan="2" rowspan="3">x</td><td>y</td></tr></table>';
+  const cssTexts = Array.isArray(options.cssTexts) ? options.cssTexts : [];
   const handle = createAir1RuntimeAssembly({
     platform,
     shaperWasmBytes: WASM,
-    html: options.html || '<table><tr><td colspan="2" rowspan="3">x</td><td>y</td></tr></table>',
-    cssTexts: options.cssTexts,
+    html,
+    precompiledRules: bakeCssTextsToPrecompiledTable(cssTexts).bytes,
+    unifiedCore: UNIFIED_CORE_V5,
+    renderPlanMode: 'kernel',
     layoutOptions: options.layoutOptions,
   });
   return { platform, handle };
@@ -313,27 +344,37 @@ test('M870 assembled layout exposes resolver-backed getTableSpan for parsed cell
     assert.equal(handle.renderFrame(10).rendered, true);
     const [first, second] = collectByTag(handle.root, 'TD');
     assert.ok(first && second, 'fixture cells exist');
-    // Direct layoutTree goes through the assembly wrapper, so the
-    // resolver-backed table hooks ride the per-call context.
-    const seen = [];
+    // Direct layoutTree goes through the assembly wrapper, so explicit
+    // per-call table span hooks ride the per-call context.
     const lay = handle.layoutEngine.layoutTree(handle.root, {
       viewport: VP,
       getStyleRecord: (node) => handle.styleResolver.resolveNode(node, { viewport: VP }),
       getTableSpan: (node) => {
-        seen.push(node);
+        assert.ok(node, 'explicit per-call span hook receives the node');
         return undefined;
       },
     });
     assert.ok(lay.nodes.size >= 1, 'layout still runs with explicit per-call span hook');
-    // Resolver-backed hook (no explicit per-call hook): cell spans surface.
-    const hooks = createResolverLayoutHooks(handle.styleResolver, { viewport: VP });
-    assert.deepEqual(hooks.getTableSpan(first, VP), { colSpan: 2, rowSpan: 3 });
-    assert.deepEqual(hooks.getTableSpan(second, VP), { colSpan: 1, rowSpan: 1 });
+    // The kernel resolver view hides host-DOM getTableSpan (documented gap:
+    // host DOM data is not part of the style kernel view), so the side-entry
+    // gated hook stays absent instead of fabricating spans.
+    const kernelHooks = createResolverLayoutHooks(handle.styleResolver, { viewport: VP });
+    assert.equal(kernelHooks.getTableSpan, undefined, 'kernel resolver view exposes no host-DOM span hook');
+    // A resolver that provides the getTableSpan accessor surfaces spans for
+    // the real parsed cells through the layout-options hook.
+    const accessorHooks = createResolverLayoutHooks({
+      getTableSpan: (node) => (node.tagName === 'TD'
+        ? { colSpan: node.colSpan, rowSpan: node.rowSpan }
+        : undefined),
+    }, { viewport: VP });
+    assert.deepEqual(accessorHooks.getTableSpan(first, VP), { colSpan: 2, rowSpan: 3 });
+    assert.deepEqual(accessorHooks.getTableSpan(second, VP), { colSpan: 1, rowSpan: 1 });
     const table = findByTag(handle.root, 'TABLE');
-    assert.equal(hooks.getTableSpan(table, VP), undefined, 'table element itself carries no cell span');
+    assert.equal(accessorHooks.getTableSpan(table, VP), undefined,
+      'table element itself carries no cell span');
     // Style side record channel is empty for a plain table (no table
-    // declarations), so the hook answers undefined instead of defaults.
-    assert.equal(hooks.getTableStyle(table, VP), undefined);
+    // declarations), so the kernel getTableStyle hook answers undefined.
+    assert.equal(kernelHooks.getTableStyle(table, VP), undefined);
   } finally {
     closeHandle(handle);
   }
@@ -348,7 +389,9 @@ test('M870 explicit layoutOptions.getTableSpan wins over the resolver IDL surfac
     const [first] = collectByTag(handle.root, 'TD');
     // The resolver-backed hook still reports the authored attributes;
     // the caller hook only wins inside layout contexts (pinned above).
-    const hooks = createResolverLayoutHooks(handle.styleResolver, { viewport: VP });
+    const hooks = createResolverLayoutHooks({
+      getTableSpan: (node) => ({ colSpan: node.colSpan, rowSpan: node.rowSpan }),
+    }, { viewport: VP });
     assert.deepEqual(hooks.getTableSpan(first, VP), { colSpan: 2, rowSpan: 3 });
     const ctx = buildLayoutCallContext({ viewport: VP }, hooks, {
       getTableSpan: () => ({ colSpan: 9, rowSpan: 9 }),
