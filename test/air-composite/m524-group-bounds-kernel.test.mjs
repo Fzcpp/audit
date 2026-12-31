@@ -429,6 +429,190 @@ test('m524: computeGroupPaintBounds outward non-shrink on adversarial f32 roundi
 });
 
 // ---------------------------------------------------------------------------
+// 3b. P1-1: large-coordinate edge decode (|coord| >= 2^24) non-shrink
+// ---------------------------------------------------------------------------
+
+test('m524 P1-1: kernel bounds never under-cover JS bounds for |coord| >= 2^24 (reviewer repros)', () => {
+  // Exact reviewer repros: right edge must be >= the pure JS right edge.
+  const rectRepros = [
+    { x: 16777216, y: 0, width: 10, height: 10, pureRight: 16777226 },
+    { x: 20000000, y: 0, width: 10, height: 10, pureRight: 20000010 },
+    { x: 1000000000, y: 0, width: 10, height: 10, pureRight: 1000000010 },
+  ];
+  for (const { x, y, width, height, pureRight } of rectRepros) {
+    const pure = computeGroupPaintBounds({ x, y, width, height }, []);
+    assert.equal(pure.x + pure.width, pureRight, `pure right for x=${x}`);
+    const kernel = withKernel(() => computeGroupPaintBounds({ x, y, width, height }, []));
+    assert.ok(kernel !== null, `kernel bounds for x=${x}`);
+    assert.ok(kernel.x <= pure.x, `x=${x}: left edge ${kernel.x} <= ${pure.x}`);
+    assert.ok(kernel.x + kernel.width >= pureRight,
+      `x=${x}: kernel right ${kernel.x + kernel.width} >= pure right ${pureRight}`);
+    assert.ok(kernel.y <= pure.y, `x=${x}: top edge`);
+    assert.ok(kernel.y + kernel.height >= pure.y + pure.height, `x=${x}: bottom edge`);
+    assert.ok(Number.isInteger(kernel.x) && Number.isInteger(kernel.width), `x=${x}: integer fields`);
+  }
+  // beginGroup repro: clampToViewport:false at x=20,000,000 with a negative
+  // shadow offset; kernel layerRect right must be >= pure layerRect right.
+  const pureLr = (() => {
+    const env = createMockGL({ defaultViewportWidth: 800, defaultViewportHeight: 600 });
+    const pool = createFboPool({ gl: env.gl, maxWidth: 4096, maxHeight: 4096, bucketSize: 32 });
+    const comp = createLayerCompositor({ gl: env.gl, fboPool: pool, viewport: [0, 0, 800, 600], clampToViewport: false });
+    const h = comp.beginGroup({
+      clampToViewport: false,
+      bounds: [20000000, 100, 100, 100],
+      children: [{ bounds: [20000000, 100, 100, 100], boxShadow: '-40px 0 10px red' }],
+    });
+    const lr = h.layerRect;
+    comp.endGroup(h);
+    return lr;
+  })();
+  assert.equal(pureLr.x + pureLr.width, 20000155, 'pure beginGroup layerRect right');
+  const kernelLr = (() => {
+    const env = createMockGL({ defaultViewportWidth: 800, defaultViewportHeight: 600 });
+    const pool = createFboPool({ gl: env.gl, maxWidth: 4096, maxHeight: 4096, bucketSize: 32 });
+    const comp = createLayerCompositor({
+      gl: env.gl, fboPool: pool, viewport: [0, 0, 800, 600], clampToViewport: false, groupBoundsKernel: realBinding(),
+    });
+    const h = comp.beginGroup({
+      clampToViewport: false,
+      bounds: [20000000, 100, 100, 100],
+      children: [{ bounds: [20000000, 100, 100, 100], boxShadow: '-40px 0 10px red' }],
+    });
+    const lr = h.layerRect;
+    comp.endGroup(h);
+    return lr;
+  })();
+  assert.ok(kernelLr.x <= pureLr.x, `beginGroup left ${kernelLr.x} <= ${pureLr.x}`);
+  assert.ok(kernelLr.y <= pureLr.y, `beginGroup top ${kernelLr.y} <= ${pureLr.y}`);
+  assert.ok(kernelLr.x + kernelLr.width >= pureLr.x + pureLr.width,
+    `beginGroup right ${kernelLr.x + kernelLr.width} >= ${pureLr.x + pureLr.width}`);
+  assert.ok(kernelLr.y + kernelLr.height >= pureLr.y + pureLr.height,
+    `beginGroup bottom ${kernelLr.y + kernelLr.height} >= ${pureLr.y + pureLr.height}`);
+});
+
+test('m524 P1-1: deterministic large-coordinate edge fuzz (>= 50,000 cases, |coord| near and above 2^24) never shrinks', () => {
+  // Geometry is kept inside the standalone 16384 per-axis cap (children sit
+  // near the base, widths <= 10000, blur/spread <= 500) so the pure JS
+  // `computeGroupPaintBounds` cap window cannot shift; the invariant under
+  // test is the kernel edge decode: kernel edges must cover the pure JS
+  // edges on all four sides. The unclamped production path (`beginGroup`)
+  // is covered separately below.
+  const rng = mulberry32(0x524e1);
+  const mags = [1e6, 2e7, 2 ** 24, 2 ** 25, 1e9, -1e6, -2e7, -(2 ** 24), -(2 ** 25), -1e9];
+  let cases = 0;
+  let shrink = 0;
+  let worst = null;
+  setGroupBoundsKernel(realBinding());
+  try {
+    for (let i = 0; i < 50000; i += 1) {
+      const mx = mags[Math.floor(rng() * mags.length)];
+      const my = mags[Math.floor(rng() * mags.length)];
+      const base = {
+        x: mx >= 0 ? rng() * mx : -rng() * -mx,
+        y: my >= 0 ? rng() * my : -rng() * -my,
+        width: rng() * Math.min(Math.abs(mx), 10000),
+        height: rng() * Math.min(Math.abs(my), 10000),
+      };
+      const children = [];
+      const n = Math.floor(rng() * 3);
+      for (let c = 0; c < n; c += 1) {
+        // Children stay inside the base box so the union cannot exceed the
+        // standalone 16384 cap (f32 staging adds <= 64 px per edge at 1e9).
+        const child = {
+          bounds: [
+            base.x + rng() * base.width * 0.5,
+            base.y + rng() * base.height * 0.5,
+            rng() * Math.max(1, base.width * 0.5),
+            rng() * Math.max(1, base.height * 0.5),
+          ],
+        };
+        if (rng() < 0.5) {
+          child.boxShadow = {
+            offsetX: (rng() - 0.5) * 500,
+            offsetY: (rng() - 0.5) * 500,
+            blur: rng() * 500,
+            spread: (rng() - 0.5) * 500,
+          };
+        } else {
+          child.filter = `blur(${(rng() * 500).toFixed(3)}px)`;
+        }
+        children.push(child);
+      }
+      clearGroupBoundsKernel();
+      const pure = computeGroupPaintBounds(base, children);
+      setGroupBoundsKernel(realBinding());
+      const kernel = computeGroupPaintBounds(base, children);
+      cases += 1;
+      if (pure === null) {
+        assert.equal(kernel, null, `case ${i}: both null`);
+        continue;
+      }
+      assert.ok(kernel !== null, `case ${i}: kernel must produce bounds`);
+      if (kernel.x > pure.x || kernel.y > pure.y
+        || kernel.x + kernel.width < pure.x + pure.width
+        || kernel.y + kernel.height < pure.y + pure.height) {
+        shrink += 1;
+        if (worst === null) worst = { base, children, pure, kernel };
+      }
+    }
+  } finally {
+    clearGroupBoundsKernel();
+  }
+  assert.equal(shrink, 0, `under-coverage cases: ${shrink} ${worst ? JSON.stringify(worst) : ''}`);
+  assert.equal(cases, 50000, 'large-coordinate fuzz case count');
+});
+
+test('m524 P1-1: beginGroup unclamped layerRect at large coordinates never shrinks vs pure JS', () => {
+  // The production hot path uses the unclamped desired rect (no 16384 cap),
+  // so the kernel layerRect must cover the pure JS layerRect at huge coords.
+  const rng = mulberry32(0x524e2);
+  const mags = [2e7, 2 ** 24, 1e9, -2e7, -(2 ** 24), -1e9];
+  let checked = 0;
+  for (let i = 0; i < 400; i += 1) {
+    const mx = mags[Math.floor(rng() * mags.length)];
+    const my = mags[Math.floor(rng() * mags.length)];
+    const bx = mx >= 0 ? rng() * mx : -rng() * -mx;
+    const by = my >= 0 ? rng() * my : -rng() * -my;
+    const bw = 1 + rng() * 500;
+    const bh = 1 + rng() * 500;
+    const child = {
+      bounds: [bx + (rng() - 0.5) * 400, by + (rng() - 0.5) * 400, 1 + rng() * 400, 1 + rng() * 400],
+      boxShadow: {
+        offsetX: (rng() - 0.5) * 400,
+        offsetY: (rng() - 0.5) * 400,
+        blur: rng() * 400,
+        spread: (rng() - 0.5) * 400,
+      },
+    };
+    const makeCompositor = (kernelBinding) => {
+      const env = createMockGL({ defaultViewportWidth: 800, defaultViewportHeight: 600 });
+      const pool = createFboPool({ gl: env.gl, maxWidth: 65536, maxHeight: 65536, bucketSize: 32 });
+      const comp = createLayerCompositor({
+        gl: env.gl,
+        fboPool: pool,
+        viewport: [0, 0, 800, 600],
+        clampToViewport: false,
+        ...(kernelBinding ? { groupBoundsKernel: kernelBinding } : {}),
+      });
+      const h = comp.beginGroup({ clampToViewport: false, bounds: [bx, by, bw, bh], children: [child] });
+      const lr = h.layerRect;
+      comp.endGroup(h);
+      return lr;
+    };
+    const pure = makeCompositor(null);
+    const kernel = makeCompositor(realBinding());
+    assert.ok(kernel.x <= pure.x, `case ${i}: left ${kernel.x} > ${pure.x}`);
+    assert.ok(kernel.y <= pure.y, `case ${i}: top ${kernel.y} > ${pure.y}`);
+    assert.ok(kernel.x + kernel.width >= pure.x + pure.width,
+      `case ${i}: right ${kernel.x + kernel.width} < ${pure.x + pure.width}`);
+    assert.ok(kernel.y + kernel.height >= pure.y + pure.height,
+      `case ${i}: bottom ${kernel.y + kernel.height} < ${pure.y + pure.height}`);
+    checked += 1;
+  }
+  assert.equal(checked, 400);
+});
+
+// ---------------------------------------------------------------------------
 // 4. Kernel export spies: the wiring actually invokes the kernel
 // ---------------------------------------------------------------------------
 
@@ -696,4 +880,160 @@ test('m524: no kernel binding installed keeps the pure JS math (and clearing res
     computeGroupPaintBounds(PARENT, [{ bounds: [100, 50, 80, 40], filter: 'blur(20px)' }]),
     { x: 70, y: 20, width: 140, height: 100 },
   );
+});
+
+// ---------------------------------------------------------------------------
+// 7. P2-1: F32_MAX / huge finite outsets fail closed (no Infinity, no silent
+//    16384 sentinel under-coverage)
+// ---------------------------------------------------------------------------
+
+const F32_MAX = 3.4028234663852886e38;
+
+test('m524 P2-1: spread = F32_MAX never returns Infinity (finite clamped or typed throw)', () => {
+  const pure = shadowOutsetFor({ offsetX: 0, offsetY: 0, blur: 0, spread: F32_MAX });
+  assert.equal(pure, F32_MAX, 'pure JS reach is finite F32_MAX');
+  let kernel;
+  let threw = null;
+  try {
+    kernel = withKernel(() => shadowOutsetFor({ offsetX: 0, offsetY: 0, blur: 0, spread: F32_MAX }));
+  } catch (err) {
+    threw = err;
+  }
+  if (threw !== null) {
+    assert.ok(threw instanceof GroupBoundsKernelError, 'typed GroupBoundsKernelError');
+  } else {
+    assert.ok(Number.isFinite(kernel), 'widened kernel reach is finite (clamped to F32_MAX)');
+    assert.equal(kernel, F32_MAX);
+  }
+  // beginGroup with spread=F32_MAX must not silently produce a small layer.
+  const env = createMockGL({ defaultViewportWidth: 800, defaultViewportHeight: 600 });
+  const pool = createFboPool({ gl: env.gl, maxWidth: 2048, maxHeight: 2048, bucketSize: 32 });
+  const comp = createLayerCompositor({
+    gl: env.gl, fboPool: pool, viewport: [0, 0, 800, 600], groupBoundsKernel: realBinding(),
+  });
+  assert.throws(
+    () => comp.beginGroup({
+      opacity: 0.5,
+      bounds: [100, 50, 80, 40],
+      children: [{ bounds: [100, 50, 80, 40], boxShadow: { offsetX: 0, offsetY: 0, blur: 0, spread: F32_MAX } }],
+    }),
+    (err) => err instanceof GroupBoundsKernelError
+      && (err.code === GROUP_BOUNDS_KERNEL_ERROR_CODE.OVERFLOW_SENTINEL
+        || err.code === GROUP_BOUNDS_KERNEL_ERROR_CODE.NON_FINITE),
+    'beginGroup fails closed typed instead of returning a small layer rect',
+  );
+  assert.equal(pool.getStats().inUse, 0, 'no FBO leaked');
+  assert.equal(comp.getStackDepth(), 0);
+});
+
+test('m524 P2-1: huge finite blur/spread fails closed typed instead of returning the 16384 sentinel', () => {
+  // blur = 2.3e38 -> JS reach 3.45e38 exceeds F32_MAX; kernel returns its
+  // 16384 overflow sentinel. Wrapper must throw OVERFLOW_SENTINEL.
+  const pureBlur = filterBlurOutset(2.3e38);
+  assert.ok(Number.isFinite(pureBlur) && pureBlur > GROUP_LAYER_MAX_DIMENSION,
+    'pure JS reach exceeds the 16384 sentinel');
+  assert.throws(
+    () => withKernel(() => filterBlurOutset(2.3e38)),
+    (err) => err instanceof GroupBoundsKernelError
+      && err.code === GROUP_BOUNDS_KERNEL_ERROR_CODE.OVERFLOW_SENTINEL,
+    'huge finite blur() fails closed',
+  );
+  assert.throws(
+    () => withKernel(() => shadowOutsetFor({ offsetX: 0, offsetY: 0, blur: 2.3e38, spread: 0 })),
+    (err) => err instanceof GroupBoundsKernelError
+      && err.code === GROUP_BOUNDS_KERNEL_ERROR_CODE.OVERFLOW_SENTINEL,
+    'huge finite shadow blur fails closed',
+  );
+  // An input above the f32 range cannot be staged outward and fails closed.
+  assert.throws(
+    () => withKernel(() => filterBlurOutset(1e39)),
+    (err) => err instanceof GroupBoundsKernelError
+      && err.code === GROUP_BOUNDS_KERNEL_ERROR_CODE.NON_FINITE,
+    'out-of-f32-range blur fails closed',
+  );
+  // A genuine finite reach that rounds to exactly f32 16384 is NOT the
+  // sentinel and is accepted (blur = 16384 / 1.5).
+  const genuine = withKernel(() => filterBlurOutset(16384 / 1.5));
+  assert.ok(Number.isFinite(genuine) && genuine >= 16384 && genuine < 16400,
+    `genuine 16384 reach accepted: ${genuine}`);
+  // computeGroupPaintBounds with huge blur fails closed (never small rect).
+  assert.throws(
+    () => withKernel(() => computeGroupPaintBounds(
+      { x: 100, y: 50, width: 80, height: 40 },
+      [{ bounds: [100, 50, 80, 40], filter: 'blur(230000000000000000000000000000000000000px)' }],
+    )),
+    (err) => err instanceof GroupBoundsKernelError
+      && err.code === GROUP_BOUNDS_KERNEL_ERROR_CODE.OVERFLOW_SENTINEL,
+    'huge finite blur bounds fail closed',
+  );
+  // beginGroup with huge blur fails closed typed (no small fallback layer).
+  const env = createMockGL({ defaultViewportWidth: 800, defaultViewportHeight: 600 });
+  const pool = createFboPool({ gl: env.gl, maxWidth: 2048, maxHeight: 2048, bucketSize: 32 });
+  const comp = createLayerCompositor({
+    gl: env.gl, fboPool: pool, viewport: [0, 0, 800, 600], groupBoundsKernel: realBinding(),
+  });
+  assert.throws(
+    () => comp.beginGroup({
+      opacity: 0.5,
+      bounds: [100, 50, 80, 40],
+      children: [{ bounds: [100, 50, 80, 40], filter: 'blur(230000000000000000000000000000000000000px)' }],
+    }),
+    (err) => err instanceof GroupBoundsKernelError
+      && err.code === GROUP_BOUNDS_KERNEL_ERROR_CODE.OVERFLOW_SENTINEL,
+  );
+  assert.equal(pool.getStats().inUse, 0);
+  assert.equal(comp.getStackDepth(), 0);
+});
+
+// ---------------------------------------------------------------------------
+// 8. P2-2: explicit { groupBoundsKernel: null } disables the module provider
+// ---------------------------------------------------------------------------
+
+test('m524 P2-2: explicit { groupBoundsKernel: null } forces pure JS even with a module provider installed', () => {
+  const { counts, binding } = spyBinding();
+  const PARENT = { x: 100, y: 50, width: 80, height: 40 };
+  const children = [{ bounds: [100, 50, 80, 40], filter: 'drop-shadow(0 10px 30px red)' }];
+  // Pure JS expected values (module provider cleared).
+  clearGroupBoundsKernel();
+  const pureBounds = computeGroupPaintBounds(PARENT, children);
+  const pureShadow = shadowOutsetFor({ offsetX: 0, offsetY: 10, blur: 30 });
+  const pureBlur = filterBlurOutset(30);
+  const pureParse = parseShadowOutset('0 10px 30px red');
+  setGroupBoundsKernel(binding);
+  try {
+    counts.clear();
+    const nullBounds = computeGroupPaintBounds(PARENT, children, { groupBoundsKernel: null });
+    const nullShadow = shadowOutsetFor({ offsetX: 0, offsetY: 10, blur: 30 }, { groupBoundsKernel: null });
+    const nullBlur = filterBlurOutset(30, { groupBoundsKernel: null });
+    const nullParse = parseShadowOutset('0 10px 30px red', { groupBoundsKernel: null });
+    assert.deepEqual(nullBounds, pureBounds, 'explicit null bounds match pure JS');
+    assert.equal(nullShadow, pureShadow, 'explicit null shadow outset matches pure JS');
+    assert.equal(nullBlur, pureBlur, 'explicit null blur outset matches pure JS');
+    assert.equal(nullParse, pureParse, 'explicit null parseShadowOutset matches pure JS');
+    assert.equal(counts.size, 0, `explicit null must make 0 kernel calls, saw ${JSON.stringify([...counts])}`);
+
+    // createLayerCompositor({ groupBoundsKernel: null }) must not use the
+    // ambient module provider: 0 kernel calls and pure layerRect.
+    const env = createMockGL({ defaultViewportWidth: 800, defaultViewportHeight: 600 });
+    const pool = createFboPool({ gl: env.gl, maxWidth: 2048, maxHeight: 2048, bucketSize: 32 });
+    const comp = createLayerCompositor({
+      gl: env.gl, fboPool: pool, viewport: [0, 0, 800, 600], groupBoundsKernel: null,
+    });
+    const h = comp.beginGroup({
+      opacity: 0.5,
+      bounds: [100, 50, 80, 40],
+      children: [{ bounds: [100, 50, 80, 40], filter: 'drop-shadow(0 10px 30px red)' }],
+    });
+    assert.deepEqual(h.layerRect, { x: 45, y: -5, width: 190, height: 150 }, 'explicit null layerRect is pure JS');
+    assert.equal(counts.size, 0, 'explicit null compositor made 0 kernel calls');
+    comp.endGroup(h);
+
+    // An absent key still uses the module provider (kernel path).
+    counts.clear();
+    const provided = computeGroupPaintBounds(PARENT, children);
+    assert.ok((counts.get('air_render_group_bounds_compute') || 0) >= 1, 'absent key uses module provider');
+    assert.ok(provided.x <= pureBounds.x && provided.x + provided.width >= pureBounds.x + pureBounds.width);
+  } finally {
+    clearGroupBoundsKernel();
+  }
 });
