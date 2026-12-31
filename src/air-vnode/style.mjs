@@ -49,7 +49,11 @@
  */
 import { camelToKebab, toCamelStyleProp } from './helpers.mjs';
 import { isValidLonghandValue, isDynamicDeclarationValue } from './style-grammar.mjs';
-import { resolveInlineCoreAdapter } from './inline-core-adapter.mjs';
+import {
+  INLINE_CORE_ADAPTER_ERROR,
+  InlineCoreAdapterError,
+  resolveInlineCoreAdapter,
+} from './inline-core-adapter.mjs';
 
 function normalizePriority(p) {
   return String(p == null ? '' : p).trim().toLowerCase() === 'important' ? 'important' : '';
@@ -272,6 +276,21 @@ function serializeEntries(entries) {
     parts2[i] = `${styleNameToKebab(e[0])}: ${e[1]}${e[2] ? ' !important' : ''}`;
   }
   return parts2.join('; ');
+}
+
+function serializeEntriesForCssText(entries) {
+  const adapter = resolveInlineCoreAdapter();
+  if (adapter && typeof adapter.serializeEntries === 'function') {
+    try {
+      return adapter.serializeEntries(entries);
+    } catch (err) {
+      if (err instanceof InlineCoreAdapterError && err.code === INLINE_CORE_ADAPTER_ERROR.MISSING_EXPORTS) {
+        return serializeEntries(entries);
+      }
+      throw err;
+    }
+  }
+  return serializeEntries(entries);
 }
 
 /** 按顶层空白切分 shorthand 值（`()`、引号内空白不切，分隔符为 ASCII 空白）。 */
@@ -659,7 +678,7 @@ export class VStyleDeclaration {
     return new Proxy(this, {
       get(target, prop) {
         if (typeof prop !== 'string') return Reflect.get(target, prop, target);
-        if (prop === 'cssText') return serializeEntries(target._entries);
+        if (prop === 'cssText') return serializeEntriesForCssText(target._entries);
         if (prop === 'length') return target._entries.length;
         if (/^\d+$/.test(prop)) {
           const e = target._entries[Number(prop)];
@@ -728,7 +747,7 @@ export class VStyleDeclaration {
             const synth = target._synthesizeShorthand(camel);
             if (synth !== null) return { value: synth, writable: true, enumerable: true, configurable: true };
           }
-          if (prop === 'cssText') return { value: serializeEntries(target._entries), writable: true, enumerable: true, configurable: true };
+          if (prop === 'cssText') return { value: serializeEntriesForCssText(target._entries), writable: true, enumerable: true, configurable: true };
         }
         return Reflect.getOwnPropertyDescriptor(target, prop);
       },
@@ -1074,7 +1093,7 @@ export class VStyleDeclaration {
     }
     this._replaceEntries(parseStyleTextToEntries(rawValue));
   }
-  get cssText() { return serializeEntries(this._entries); }
+  get cssText() { return serializeEntriesForCssText(this._entries); }
   set cssText(v) { this._applyCssText(v); }
   setProperty(name, value, priority) {
     const camel = canonicalStyleName(name);
@@ -1146,5 +1165,5 @@ export function parseStyleTextToEntries(text) {
   return parseCssText(text);
 }
 export function serializeStyleEntries(entries) {
-  return serializeEntries(entries);
+  return serializeEntriesForCssText(entries || []);
 }
