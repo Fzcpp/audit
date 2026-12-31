@@ -14,7 +14,11 @@ import {
   attachResolvedClipPath,
   resolveClipPathForBox,
 } from '../../src/air-assembly/clip-path.mjs';
-import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createFakePlatform, createMockGL2, readFontShaperWasm } from './helpers.mjs';
 
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
@@ -29,6 +33,11 @@ const VALUE_CORE_ADAPTER = createValueCoreAdapter({
 });
 const parseClipPath = (text) => VALUE_CORE_ADAPTER.parseClipPath(text);
 const styleResolveClipPath = (shape, box) => VALUE_CORE_ADAPTER.resolveClipPath(shape, box);
+const INITIAL_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(() => VALUE_CORE_ADAPTER);
+test.after(() => {
+  setValueCoreAdapterProvider(INITIAL_VALUE_CORE_PROVIDER);
+});
 
 const WASM = readFontShaperWasm();
 const BOX = { x: 10, y: 20, w: 100, h: 40 };

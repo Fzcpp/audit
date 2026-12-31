@@ -19,7 +19,11 @@ import {
   attachResolvedClipPath,
   resolveClipPathForBox,
 } from '../../src/air-assembly/clip-path.mjs';
-import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import {
   createBackdropCapableGL2,
   createFakePlatform,
@@ -39,6 +43,11 @@ const VALUE_CORE_ADAPTER = createValueCoreAdapter({
   memory: VALUE_CORE_EXPORTS.memory,
 });
 const parseClipPath = (text) => VALUE_CORE_ADAPTER.parseClipPath(text);
+const INITIAL_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(() => VALUE_CORE_ADAPTER);
+test.after(() => {
+  setValueCoreAdapterProvider(INITIAL_VALUE_CORE_PROVIDER);
+});
 
 const WASM = readFontShaperWasm();
 const BOX = { x: 10, y: 20, w: 100, h: 40 };
