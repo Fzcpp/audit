@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import {
   RenderBatcher,
@@ -12,6 +14,22 @@ import {
   parseColor,
   normalizeStops,
 } from '../../src/air-render/batch.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const priorValueProvider = getValueCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))))),
+  {},
+);
+const valueCoreAdapter = createValueCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+setValueCoreAdapterProvider(valueCoreAdapter);
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueProvider);
+});
 import {
   INSTANCE_STRIDE_FLOATS,
   INSTANCE_STRIDE_BYTES,
@@ -303,7 +321,7 @@ test('writeRenderInstance wraps contract writeInstance and applies safe defaults
 test('parseColor and normalizeStops handle hex, rgb/rgba strings and CSS non-decreasing stop positions', () => {
   assert.deepEqual(parseColor('#ff0000'), [1, 0, 0, 1]);
   assert.deepEqual(parseColor('#00ff0080')[3].toFixed(3), (128 / 255).toFixed(3));
-  assert.deepEqual(parseColor('rgb(0, 128, 255)'), [0, 128 / 255, 1, 1]);
+  assert.deepEqual(parseColor('rgb(0, 128, 255)'), [0, Math.fround(128 / 255), 1, 1]);
   assert.deepEqual(parseColor('transparent'), [0, 0, 0, 0]);
   // CSS Images 3.4.1: explicit out-of-order stops clamp non-decreasing, never reorder colors.
   const clamped = normalizeStops([{ color: '#fff', pos: 1 }, { color: '#000', pos: 0 }]);

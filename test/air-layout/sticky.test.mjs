@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { el, text, layout, layoutTree, charMeasurer } from './helpers.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import { layoutTree } from './helpers.mjs';
 
 // M845 Phase A (plan: M822 §5 / §9.1): sticky boxes stay in flow at their
 // static position — insets never shift the LayoutBox and layoutTree takes
@@ -10,6 +11,55 @@ import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 // insets (null = auto or unresolved percentage), the clamp CB (parent
 // content box), the inset-resolution CB (parent content box, or the grid
 // area for grid items), and the [start, end) subtree record range.
+
+function makeStyle(spec = {}) {
+  const fields = {};
+  for (const [key, value] of Object.entries(spec)) {
+    if (key === 'padding' || key === 'margin' || key === 'border') continue;
+    fields[key] = value;
+  }
+  if (spec.padding !== undefined) {
+    for (const key of ['paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft']) fields[key] = spec.padding;
+  }
+  if (spec.margin !== undefined) {
+    for (const key of ['marginTop', 'marginRight', 'marginBottom', 'marginLeft']) fields[key] = spec.margin;
+  }
+  if (spec.border !== undefined) {
+    for (const key of ['borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth']) fields[key] = spec.border;
+  }
+  return encodeStyleRecordV2(fields);
+}
+
+function el(styleSpec = {}, children = []) {
+  const record = makeStyle(styleSpec);
+  const node = { tag: 'DIV', nodeType: 1, children, childNodes: children, record, styleRecordV2: record };
+  for (const child of children) child.parentNode = node;
+  return node;
+}
+
+function text(value, styleSpec = {}) {
+  const record = makeStyle(styleSpec);
+  return { type: 'text', nodeType: 3, text: value, textContent: value, record, styleRecordV2: record };
+}
+
+function charMeasurer(charWidth = 10, lineHeight = 20) {
+  const calls = [];
+  const fn = (input) => {
+    calls.push(input);
+    return { width: input.text.length * charWidth, height: lineHeight };
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+function layout(root, options = {}) {
+  const { viewport = { width: 800, height: 600 }, ...rest } = options;
+  return layoutTree(root, {
+    getStyleRecordV2: (node) => (node && node.styleRecordV2 ? node.styleRecordV2 : null),
+    viewport,
+    ...rest,
+  });
+}
 
 function boxOf(res, node) {
   const b = res.nodes.get(node);
@@ -211,7 +261,7 @@ test('Phase A: engine.mjs threads the sticky Map and exposes layoutSticky', () =
   assert.ok(viaHelper instanceof Map);
   assert.equal(viaHelper.get(st).insets.top, 10);
   // Direct layoutTree helper agrees.
-  const direct = layoutTree(root, { viewport: { width: 800, height: 600 } });
+  const direct = layout(root, { viewport: { width: 800, height: 600 } });
   assert.ok(direct.sticky instanceof Map);
   assert.equal(direct.sticky.size, 1);
 });
