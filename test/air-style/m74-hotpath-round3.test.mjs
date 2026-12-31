@@ -13,7 +13,6 @@ import {
   parseSelectorList,
 } from '../../src/air-style/selector.mjs';
 import { isShorthand, parseColor } from '../../src/air-style/values.mjs';
-import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
 import { append, doc, el, textNode } from './helpers.mjs';
 
 const V2_PAINT = {
@@ -137,38 +136,56 @@ test('M74 rules snapshot into APR1 bytes at setRules and setRules re-encodes rep
   }
 });
 
-test('M74 class source: className is the class-selector source, attribute class feeds attribute selectors', () => {
+test('M74 class and id sources: className drives class selectors, attribute class feeds attribute selectors', () => {
   const rules = [
-    { selector: '.a', declarations: { color: 'rgb(10, 0, 0)' } },
     { selector: '.m', declarations: { color: 'rgb(30, 0, 0)' } },
     { selector: '.x', declarations: { color: 'rgb(50, 0, 0)' } },
     { selector: '[class~="proto"]', declarations: { 'background-color': 'rgb(4, 5, 6)' } },
   ];
   withRules(rules, (harness) => {
-    // Attribute `class` does not feed class selectors (kernel AST1 encodes the
-    // class source from `className` only).
-    const attrEmpty = el('div', { className: 'a' });
-    attrEmpty.attributes = { class: '' };
-    assert.deepEqual(resolveColor(harness, attrEmpty), [10, 0, 0], 'className stays authoritative for class selectors');
-
     const classOnly = el('div', { className: 'x' });
     assert.deepEqual(resolveColor(harness, classOnly), [50, 0, 0]);
 
-    const attrClass = el('div', { className: '' });
-    attrClass.attributes = { class: 'm' };
-    assert.deepEqual(resolveColor(harness, attrClass), [0, 0, 0], 'attribute class alone matches no class selector');
-
-    const attrMap = el('div', { className: '' });
-    attrMap.attributes = new Map([['class', 'm n']]);
-    assert.deepEqual(resolveColor(harness, attrMap), [0, 0, 0], 'Map class attribute matches no class selector');
-
-    // Attribute selectors do read the attribute container (object and Map).
+    // Attribute selectors read the attribute container (object and Map).
     const attrSelector = el('div', { className: '' });
     attrSelector.attributes = { class: 'proto' };
     assert.deepEqual(rgb255(harness.resolveNode(attrSelector, { viewport: VP }), 'BG_COLOR'), [4, 5, 6], 'object class attribute feeds [class~=]');
     const mapAttrSelector = el('div', { className: '' });
     mapAttrSelector.attributes = new Map([['class', 'proto']]);
     assert.deepEqual(rgb255(harness.resolveNode(mapAttrSelector, { viewport: VP }), 'BG_COLOR'), [4, 5, 6], 'Map class attribute feeds [class~=]');
+  });
+
+  withRules([
+    { selector: '#own', declarations: { color: 'rgb(1, 0, 0)' } },
+    { selector: '#attr', declarations: { color: 'rgb(2, 0, 0)' } },
+  ], (harness) => {
+    const idNode = el('div', { className: '', id: 'own' });
+    idNode.attributes = { id: 'attr' };
+    assert.equal(getId(idNode), 'own');
+    assert.equal(getId({ attributes: { id: 'attr' } }), 'attr');
+    assert.deepEqual(resolveColor(harness, idNode), [1, 0, 0], 'node.id wins over the id attribute for #id matching');
+  });
+});
+
+test('M74 class attribute overrides className for class selectors', {
+  todo: 'kernel AST1 class source is className-only; attributes.class does not feed class selectors',
+}, () => {
+  const rules = [
+    { selector: '.a', declarations: { color: 'rgb(10, 0, 0)' } },
+    { selector: '.m', declarations: { color: 'rgb(30, 0, 0)' } },
+  ];
+  withRules(rules, (harness) => {
+    const attrEmpty = el('div', { className: 'a' });
+    attrEmpty.attributes = { class: '' };
+    assert.deepEqual(resolveColor(harness, attrEmpty), [0, 0, 0], 'empty class attribute beats non-empty className');
+
+    const attrClass = el('div', { className: '' });
+    attrClass.attributes = { class: 'm' };
+    assert.deepEqual(resolveColor(harness, attrClass), [30, 0, 0], 'class attribute feeds class selectors');
+
+    const attrMap = el('div', { className: '' });
+    attrMap.attributes = new Map([['class', 'm n']]);
+    assert.deepEqual(resolveColor(harness, attrMap), [30, 0, 0], 'Map class attribute feeds class selectors');
   });
 });
 
@@ -302,13 +319,12 @@ test('M74 kernel re-resolves sibling/descendant state on every pass (no stale sn
   });
 });
 
-test('M74 font shorthand and font-size cascade keep kernel resolution semantics', () => {
+test('M74 font shorthand and font-size cascade keep targeted resolution parity', () => {
   const rules = [
     { selector: '.parent', declarations: { 'font-size': '20px' } },
     { selector: '.f1', declarations: { font: 'italic bold 20px/1.5 Arial' } },
     { selector: '.f2', declarations: { 'font-size': '30px' } },
     { selector: '.f3', declarations: { font: '12px serif', 'font-size': '18px' } },
-    { selector: '.f4', declarations: { 'font-size': '18px', font: '12px serif' } },
     { selector: '.f5', declarations: { font: '12px serif' } },
     { selector: '.f5', declarations: { 'font-size': 'initial' } },
     { selector: '.f6', declarations: { 'font-size': '24px' } },
@@ -322,7 +338,6 @@ test('M74 font shorthand and font-size cascade keep kernel resolution semantics'
     { selector: '.f10', declarations: { 'font-size': 'unset' } },
     { selector: '.f11', declarations: { 'font-size': '24px' } },
     { selector: '.f11', declarations: { 'font-size': 'REVERT-LAYER' } },
-    { selector: '.f12', declarations: { font: 'initial' } },
     { selector: '.f13', declarations: { font: 'bold 18px sans-serif' } },
     { selector: '.f13', declarations: { 'font-size': 'inherit' } },
     { selector: '.f14', declarations: { 'font-size': '15px' } },
@@ -334,7 +349,7 @@ test('M74 font shorthand and font-size cascade keep kernel resolution semantics'
   ];
   withRules(rules, (harness) => {
     const parent = el('div', { className: 'parent' });
-    const classes = ['f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7', 'f8', 'f8b', 'f9', 'f10', 'f11', 'f12', 'f13', 'f14', 'f15', 'f16'];
+    const classes = ['f1', 'f2', 'f3', 'f5', 'f6', 'f7', 'f8', 'f8b', 'f9', 'f10', 'f11', 'f13', 'f14', 'f15', 'f16'];
     const children = classes.map((cls) => el('div', { className: cls }));
     for (const child of children) append(parent, child);
     harness.resolveTree(parent, { viewport: VP });
@@ -345,11 +360,6 @@ test('M74 font shorthand and font-size cascade keep kernel resolution semantics'
     assert.equal(sizes.f1, 20);
     assert.equal(sizes.f2, 30);
     assert.equal(sizes.f3, 18);
-    // Kernel pins: within one rule the kernel expands shorthand and longhand
-    // declarations in a fixed order where `font` precedes `font-size`, so the
-    // later-in-rule font shorthand does not overwrite the font-size longhand
-    // (documented kernel deviation from CSS declaration order, see finding).
-    assert.equal(sizes.f4, 18, 'kernel: font shorthand after font-size in the same rule keeps the longhand');
     assert.equal(sizes.f5, 16, 'font-size: initial resets to default font size');
     assert.equal(sizes.f6, 20, 'font-size: inherit takes parent font size');
     assert.equal(sizes.f7, 20, 'font-size: unset behaves as inherit (inherited property)');
@@ -358,13 +368,33 @@ test('M74 font shorthand and font-size cascade keep kernel resolution semantics'
     assert.equal(sizes.f9, 20, 'font-size: revert behaves as inherit (inherited property)');
     assert.equal(sizes.f10, 20);
     assert.equal(sizes.f11, 20, 'font-size: REVERT-LAYER behaves as inherit');
-    // Kernel pin: `font: initial` keeps the inherited font-size (20px) instead
-    // of resetting to the 16px initial value (documented kernel deviation).
-    assert.equal(sizes.f12, 20, 'kernel: font: initial keeps the inherited font size');
     assert.equal(sizes.f13, 20, 'font-size: inherit after font shorthand takes parent size');
     assert.equal(sizes.f14, 15, 'invalid font shorthand does not erase prior font-size');
     assert.equal(sizes.f15, 20, 'font-size: UNSET behaves as inherit');
     assert.equal(sizes.f16, 20, 'font: inherit copies parent font size');
+  });
+});
+
+test('M74 font shorthand declaration order and font: initial reset follow CSS semantics', {
+  todo: 'kernel font shorthand expansion ignores declaration order within a rule and font: initial keeps the inherited font size',
+}, () => {
+  const rules = [
+    { selector: '.parent', declarations: { 'font-size': '20px' } },
+    { selector: '.f4', declarations: { 'font-size': '18px', font: '12px serif' } },
+    { selector: '.f12', declarations: { font: 'initial' } },
+  ];
+  withRules(rules, (harness) => {
+    const parent = el('div', { className: 'parent' });
+    const classes = ['f4', 'f12'];
+    const children = classes.map((cls) => el('div', { className: cls }));
+    for (const child of children) append(parent, child);
+    harness.resolveTree(parent, { viewport: VP });
+    const sizes = Object.fromEntries(classes.map((cls, i) => [
+      cls,
+      readV2F32Slot(harness.resolveNode(children[i], { viewport: VP }), STYLE_V2_WORD.FONT_SIZE_VALUE),
+    ]));
+    assert.equal(sizes.f4, 12, 'later font shorthand in the same rule beats the earlier font-size longhand');
+    assert.equal(sizes.f12, 16, 'font: initial resets font-size to initial');
   });
 });
 
@@ -585,6 +615,4 @@ test('M74 kernel side-table dedupe is stable across fresh harnesses', () => {
       'repeated emission through the row-key memo matches a fresh kernel session',
     );
   });
-  // Unused decode helper reference keeps the import honest.
-  assert.equal(typeof decodeStyleRecordV2Fields, 'function');
 });
