@@ -29,7 +29,7 @@ use crate::emit::emit_node;
 use crate::selector::{get_attribute, node_id, pseudo_bit_for_name, MediaEnv, SelectorIndex};
 use crate::side_tables::SideTables;
 use crate::tree::Tree;
-use crate::values::{
+#[allow(unused_imports)] use crate::values::{
     self, clamp01, evaluate_calc, expand_shorthand, is_known_shorthand, is_number_token,
     parse_alignment_keyword, parse_animation_longhands, parse_background_image_layers,
     parse_border_collapse, parse_border_spacing, parse_caption_side, parse_clip_path, parse_color,
@@ -302,7 +302,7 @@ pub(crate) struct ComputedEntry {
     pub box_shadow: Vec<ShadowLayer>,
     pub text_stroke: Option<TextStroke>,
     pub text_paint: Option<TextPaint>,
-    pub clip_path: Option<ClipShape>,
+    pub clip_path: Option<ClipShape>, #[cfg(feature = "clip-geometry-box")] pub clip_refbox_code: u32,
     pub box_extras: Option<BoxExtras>,
     pub white_space: String,
     pub word_break: String,
@@ -358,7 +358,7 @@ impl Default for ComputedEntry {
             box_shadow: Vec::new(),
             text_stroke: None,
             text_paint: None,
-            clip_path: None,
+            clip_path: None, #[cfg(feature = "clip-geometry-box")] clip_refbox_code: 0,
             box_extras: None,
             white_space: "normal".to_string(),
             word_break: "normal".to_string(),
@@ -1109,7 +1109,7 @@ fn is_valid_side_value(prop: &str, text: &str, opts: &FilterOpts) -> bool {
         "grid-auto-flow" => crate::grid::parse_grid_auto_flow(t).is_some(),
         "object-fit" => matches!(low.as_str(), "fill" | "contain" | "cover" | "none" | "scale-down"),
         "object-position" => values::parse_object_position(t).is_some(),
-        "clip-path" => low == "none" || parse_clip_path(t).is_some(),
+        "clip-path" => low == "none" || { #[cfg(feature = "clip-geometry-box")] { crate::values::parse_clip_path_with_box(t).is_some() } #[cfg(not(feature = "clip-geometry-box"))] { parse_clip_path(t).is_some() } },
         "filter" | "backdrop-filter" => parse_filter_list(t, opts.current_color, &opts.length_ctx).is_some(),
         "background-clip" => matches!(low.as_str(), "border-box" | "padding-box" | "content-box" | "text"),
         "text-fill-color" => low == "currentcolor" || parse_color(t, Some(opts.current_color)).is_some(),
@@ -1757,7 +1757,7 @@ pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
         #[cfg(feature = "content-info")]
         content_rows: Vec::new(),
     };
-    let mut entries: Vec<Option<ComputedEntry>> = vec![None; node_count];
+    let mut entries: Vec<Option<ComputedEntry>> = vec![None; node_count]; #[cfg(feature = "clip-geometry-box")] crate::clip_geometry_box::begin_build();
     for node_index in 0..node_count {
         let node = &tree.nodes[node_index as usize];
         let source = if node.is_pseudo() {
@@ -1794,7 +1794,7 @@ pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
             Ok(words) => {
                 out.records[node_index] = words;
                 out.errors[node_index] = NODE_ERR_NONE;
-                out.resolved_nodes += 1;
+                out.resolved_nodes += 1; #[cfg(feature = "clip-geometry-box")] crate::clip_geometry_box::record(words[W_CLIP_SHAPE_REF], entry.clip_refbox_code);
             }
             Err(err) => {
                 out.side_tables.restore(side_snapshot);
@@ -3031,11 +3031,11 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
         }
         let parent_clip = parent.and_then(|p| p.clip_path.clone());
         if let Some(clip_raw) = effective.get("clip-path") {
-            if trim_ws(clip_raw).to_lowercase() != "none" {
-                if let Some(parsed) = parse_clip_path(clip_raw) {
+            if trim_ws(clip_raw).to_lowercase() != "none" { let clip_parsed = { #[cfg(feature = "clip-geometry-box")] { crate::values::parse_clip_path_with_box(clip_raw).map(|(shape, code)| { entry.clip_refbox_code = code; shape }) } #[cfg(not(feature = "clip-geometry-box"))] { parse_clip_path(clip_raw) } };
+                if let Some(parsed) = clip_parsed {
                     extras.clip_path = Some(parsed.clone());
                     entry.clip_path = Some(parsed);
-                } else if let Some(pc) = parent_clip {
+                } else if let Some(pc) = parent_clip { #[cfg(feature = "clip-geometry-box")] { entry.clip_refbox_code = parent.map(|p| p.clip_refbox_code).unwrap_or(0); }
                     extras.clip_path = Some(pc.clone());
                     entry.clip_path = Some(pc);
                 }
