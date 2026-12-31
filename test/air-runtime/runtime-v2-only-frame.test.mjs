@@ -3,9 +3,10 @@
 // The kernel style resolver has no v1 80-word `styles` map: resolveTree
 // returns `styles: null` with `stylesV2` / `sideTablesV2`, and `resolveNode`
 // with non-empty frame options re-runs a full-tree resolve. These tests run a
-// kernel-shaped v2-only resolver through the runtime's JS render-plan path
-// (explicit renderPlanMode:'js'; the default flipped to 'kernel' in M387) with
-// the real Rust layout engine and assert:
+// kernel-shaped v2-only resolver through the kernel render-plan mode (the only
+// production mode; bound to the committed unified core
+// `crates/audit-core/dist-v5/audit_core.wasm`, ABI 5) with the real Rust
+// layout engine and assert:
 //   - O(1) kernel resolves per frame (no per-node resolveNode calls, one
 //     resolveTree, kernelRecomputedCount unchanged on clean frames);
 //   - layoutOptions always carry getStyleRecordV2 / getStyleRecordV2SideTables
@@ -14,12 +15,6 @@
 //   - runtime v2 word readers (overflow 5/6, border 35-42, padding 27-34,
 //     fontSize 75/76, display 1, flex-direction 57) feed sticky insets, text
 //     container insets and flex-parent width.
-//
-// M453: styleKernelMode now defaults to 'kernel' in air-assembly; this M340
-// fixture still drives the runtime's JS render-plan path explicitly
-// (renderPlanMode:'js'). The v2-only renderPlanMode:'kernel' staging and
-// normalize extras channel are covered by render-plan-core-v2-only.test.mjs;
-// the fontSize word reads are pinned directly through readStyleRecordV2Metrics.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -40,6 +35,12 @@ import {
   encodeStyleRecordV2,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
+
+const CORE_WASM = new Uint8Array(readFileSync(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+));
+const CORE_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
+const CORE_BINDING = { exports: CORE_INSTANCE.exports, memory: CORE_INSTANCE.exports.memory };
 
 setDefaultLayoutWasmSource(new Uint8Array(
   readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url)),
@@ -232,7 +233,7 @@ function makeV1FrameRuntime(scene) {
   const draws = [];
   const runtime = createAirRuntime({
     styleResolver: resolver,
-    renderPlanMode: 'js',
+    renderPlanCore: CORE_BINDING,
     layoutEngine: engine,
     renderer: {
       drawPlan(input, packed) {
@@ -263,7 +264,7 @@ function makeV2FrameRuntime(scene) {
   const draws = [];
   const runtime = createAirRuntime({
     styleResolver: resolver,
-    renderPlanMode: 'js',
+    renderPlanCore: CORE_BINDING,
     layoutEngine,
     renderer: {
       drawPlan(input, packed) {
@@ -279,7 +280,7 @@ function makeV2FrameRuntime(scene) {
   return { runtime, baseResolver, resolver, stats, innerEngine, layoutOptions, draws };
 }
 
-test('M340 v2-only runtime frame: JS render plan + real layout run with O(1) kernel resolves and v1-parity boxes', () => {
+test('M340 v2-only runtime frame: kernel render plan + real layout run with O(1) kernel resolves and v1-parity boxes', () => {
   const scene = makeFrameScene();
   const v1 = makeV1FrameRuntime(scene);
   const v2 = makeV2FrameRuntime(scene);
@@ -325,7 +326,7 @@ test('M340 v2-only runtime frame: JS render plan + real layout run with O(1) ker
     }
     const cardBox = v2.runtime.getLayoutBox(scene.card1);
     assert.ok(cardBox && cardBox.w >= 120 && cardBox.h >= 40, 'card laid out from v2 row geometry');
-    assert.equal(v2.draws.length, 1, 'JS render-plan frame drew once');
+    assert.equal(v2.draws.length, 1, 'kernel render-plan frame drew once');
 
     // Clean idle frame: no dirty flags -> the runtime's clean path (zero resolves, zero layouts).
     const second = v2.runtime.renderFrame(32);
@@ -385,7 +386,7 @@ function runTextLayoutCapture(parentFields) {
   };
   const runtime = createAirRuntime({
     styleResolver: resolver,
-    renderPlanMode: 'js',
+    renderPlanCore: CORE_BINDING,
     layoutEngine: makeMockLayoutEngine(boxes),
     fontEngine,
     renderer: { drawPlan() { return { drawCalls: 0, instanceCount: 0, textureUploads: 0 }; } },
@@ -466,7 +467,7 @@ function runStickyFixture(scrollerFields) {
   }]]);
   const runtime = createAirRuntime({
     styleResolver: resolver,
-    renderPlanMode: 'js',
+    renderPlanCore: CORE_BINDING,
     layoutEngine: makeMockLayoutEngine(boxes, stickyMap),
     renderer: { drawPlan() { return { drawCalls: 0, instanceCount: 0, textureUploads: 0 }; } },
     viewport: { width: 300, height: 200, dpr: 1 },

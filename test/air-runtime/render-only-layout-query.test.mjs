@@ -1,12 +1,100 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   DIRTY,
   RENDER_KIND,
   validateDiagnosticsSnapshot,
 } from '../../src/air-contracts/index.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  createSideTables,
+  getStyleRecordV2Interner,
+  SIDE_TABLE_REF_WORD,
+  STYLE_V2_PAINT_WORD,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
+
+const CORE_WASM = new Uint8Array(readFileSync(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+));
+const CORE_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
+const CORE_BINDING = { exports: CORE_INSTANCE.exports, memory: CORE_INSTANCE.exports.memory };
+
+function f32Word(value) {
+  const buffer = new ArrayBuffer(4);
+  new Float32Array(buffer)[0] = value;
+  return new Uint32Array(buffer)[0] >>> 0;
+}
+
+function f32Color(color) {
+  return color.map((v) => Math.fround(v));
+}
+
+function paintRow(fields, { bgColor, color, radius, imageRef, gradientRef } = {}) {
+  const row = encodeStyleRecordV2(fields);
+  if (bgColor) {
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R] = f32Word(bgColor[0]);
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_G] = f32Word(bgColor[1]);
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_B] = f32Word(bgColor[2]);
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_A] = f32Word(bgColor[3]);
+  }
+  if (color) {
+    row[STYLE_V2_PAINT_WORD.COLOR_R] = f32Word(color[0]);
+    row[STYLE_V2_PAINT_WORD.COLOR_G] = f32Word(color[1]);
+    row[STYLE_V2_PAINT_WORD.COLOR_B] = f32Word(color[2]);
+    row[STYLE_V2_PAINT_WORD.COLOR_A] = f32Word(color[3]);
+  }
+  if (radius !== undefined) {
+    const r = Array.isArray(radius) ? radius : [radius, radius, radius, radius];
+    row[STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_LEFT] = f32Word(r[0]);
+    row[STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_RIGHT] = f32Word(r[1]);
+    row[STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_RIGHT] = f32Word(r[2]);
+    row[STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_LEFT] = f32Word(r[3]);
+  }
+  if (imageRef !== undefined) row[SIDE_TABLE_REF_WORD.images] = imageRef;
+  if (gradientRef !== undefined) row[SIDE_TABLE_REF_WORD.gradients] = gradientRef;
+  return row;
+}
+
+function gradientRow() {
+  return {
+    angle: { unit: 1, value: 90 },
+    center: { x: { unit: 2, value: 50 }, y: { unit: 2, value: 50 } },
+    end: { x: { unit: 0, value: 0 }, y: { unit: 0, value: 0 } },
+    kind: 1,
+    shape: 0,
+    sizeKind: 0,
+    sizeX: { unit: 0, value: 0 },
+    sizeY: { unit: 0, value: 0 },
+    stops: [
+      { color: [1, 0, 0, 1], offset: { unit: 2, value: 0 } },
+      { color: [0, 0, 1, 1], offset: { unit: 2, value: 100 } },
+    ],
+  };
+}
+
+function gradientLayerRow(gradientRef) {
+  return {
+    layers: [{
+      attachment: 1,
+      clip: 1,
+      color: [0, 0, 0, 0],
+      gradientRef,
+      imageRef: 0,
+      kind: 2,
+      origin: 2,
+      positionX: { keyword: 0, kind: 2, unit: 2, value: 0 },
+      positionY: { keyword: 0, kind: 2, unit: 2, value: 0 },
+      repeatX: 1,
+      repeatY: 1,
+      sizeKind: 1,
+      sizeX: { unit: 0, value: 0 },
+      sizeY: { unit: 0, value: 0 },
+    }],
+  };
+}
 
 function createFakeHost() {
   const requested = [];
@@ -42,10 +130,23 @@ function createRig(options = {}) {
   childNode.parentNode = root;
   imgNode.parentNode = root;
 
-  const styles = new Map([
-    [root, { bgColor: [0.1, 0.1, 0.2, 1], radius: 4, gradRef: 0 }],
-    [childNode, { bgColor: [0.8, 0.2, 0.2, 1], borderWidth: 1, color: [1, 1, 1, 1] }],
-    [imgNode, {}],
+  const tables = createSideTables();
+  tables.gradients.push(gradientRow());
+  tables.backgroundLayers.push(gradientLayerRow(1));
+  tables.images.push({
+    resourceId: 1,
+    intrinsicWidth: 32,
+    intrinsicHeight: 32,
+    objectFit: 1,
+    objectPositionX: { kind: 1, keyword: 5, unit: 0, value: 0 },
+    objectPositionY: { kind: 1, keyword: 5, unit: 0, value: 0 },
+  });
+  getStyleRecordV2Interner(tables).resources.set('logo.png', 1);
+
+  const rows = new Map([
+    [root, paintRow({ display: 'block', width: 200, height: 120 }, { bgColor: [0.1, 0.1, 0.2, 1], radius: 4, gradientRef: 1 })],
+    [childNode, paintRow({ display: 'block', width: 80, height: 24 }, { bgColor: [0.8, 0.2, 0.2, 1], color: [1, 1, 1, 1] })],
+    [imgNode, paintRow({ display: 'block', width: 32, height: 32 }, { imageRef: 1 })],
   ]);
   const boxes = options.boxes || new Map([
     [root, { x: 0, y: 0, width: 200, height: 120, contentW: 196 }],
@@ -53,20 +154,6 @@ function createRig(options = {}) {
     [textNode, { x: 12, y: 14, width: 60, height: 16 }],
     [imgNode, { x: 10, y: 50, width: 32, height: 32 }],
   ]);
-  const sideTables = {
-    gradients: [{
-      type: 'linear',
-      angle: 90,
-      stops: [
-        { color: { r: 1, g: 0, b: 0, a: 1 }, position: 0 },
-        { color: { r: 0, g: 0, b: 1, a: 1 }, position: 1 },
-      ],
-    }],
-    shadows: [],
-    transforms: [],
-    images: [],
-    fontFamilies: [],
-  };
   const resourceMap = options.resourceMap || { 'logo.png': { page: 3, uv: [0, 0, 1, 1] } };
   const uploadState = { textureUploads: 2, uploadMs: 0.25 };
   const log = {
@@ -85,23 +172,37 @@ function createRig(options = {}) {
   const drawHook = { fn: options.onDrawPlan || null };
 
   const styleResolver = {
-    styleOf: (node) => styles.get(node) || null,
+    styleOf: (node) => rows.get(node) || (node.nodeType === 3 ? rows.get(node.parentNode) || null : null),
     resolveTree(node, ctx) {
       log.resolveTree += 1;
       log.lastResolveTree = { node, ctx };
-      return { styles, sideTables };
+      return { styles: null, stylesV2: rows, sideTables: tables, sideTablesV2: tables };
     },
     resolveDirty(nodes, ctx) {
       log.resolveDirty.push(Array.isArray(nodes) ? nodes.slice() : nodes);
       log.lastResolveDirtyCtx = ctx;
-      return { styles, sideTables };
+      return {
+        styles: null,
+        stylesV2: rows,
+        sideTables: tables,
+        sideTablesV2: tables,
+        recomputedNodes: Array.isArray(nodes) ? nodes.map((r) => r && r.node).filter(Boolean) : [...rows.keys()],
+        recomputedCount: rows.size,
+      };
+    },
+    getStyleRecordV2(node, pseudo) {
+      if (pseudo !== undefined && pseudo !== null) return null;
+      return rows.get(node) || (node.nodeType === 3 ? rows.get(node.parentNode) || null : null);
+    },
+    getStyleRecordV2SideTables() {
+      return tables;
     },
   };
   const layoutEngine = {
     layoutTree(rootNode, ctx) {
       log.layoutTree += 1;
       log.lastLayoutCtx = ctx;
-      if (options.layoutTree) return options.layoutTree(rootNode, ctx, { boxes, styles, log });
+      if (options.layoutTree) return options.layoutTree(rootNode, ctx, { boxes, rows, log });
       return { nodes: boxes };
     },
   };
@@ -157,7 +258,7 @@ function createRig(options = {}) {
   const host = options.manual ? null : createFakeHost();
 
   const deps = {
-    renderPlanMode: 'js',
+    renderPlanCore: CORE_BINDING,
     styleResolver,
     layoutEngine,
     fontEngine,
@@ -186,9 +287,9 @@ function createRig(options = {}) {
     childNode,
     textNode,
     imgNode,
-    styles,
+    rows,
     boxes,
-    sideTables,
+    sideTables: tables,
     resourceMap,
     uploadState,
     drawHook,
@@ -204,7 +305,7 @@ function createRig(options = {}) {
 }
 
 function imageItems(frame) {
-  return frame.items.filter((item) => item.kind === RENDER_KIND.TEXTURE_QUAD && item.nodeId === 12);
+  return frame.items.filter((item) => item.kind === RENDER_KIND.TEXTURE_QUAD && item.nodeId === 12 && item.role === 'image');
 }
 
 function boxItemsOf(frame, nodeId) {
@@ -423,7 +524,7 @@ test('full dirty records still relayout after a render-only frame and refresh bo
   assert.equal(rig.render(2).renderOnly, true);
   assert.equal(rig.log.layoutTree, 1);
 
-  rig.styles.set(rig.childNode, { bgColor: [0.2, 0.9, 0.3, 1], borderWidth: 1, color: [1, 1, 1, 1] });
+  rig.rows.set(rig.childNode, paintRow({ display: 'block', width: 100, height: 28 }, { bgColor: [0.2, 0.9, 0.3, 1], color: [1, 1, 1, 1] }));
   rig.boxes.set(rig.childNode, { x: 20, y: 30, width: 100, height: 28, contentW: 96 });
   rig.boxes.set(rig.textNode, { x: 22, y: 34, width: 70, height: 16 });
   rig.runtime.handleDirty([{ node: rig.childNode, mask: DIRTY.STYLE }]);
@@ -444,7 +545,7 @@ test('full dirty records still relayout after a render-only frame and refresh bo
   }
   const childColorItem = boxItemsOf(thirdFrame, rig.childNode.nodeId).find((item) => item.role !== 'border');
   assert.ok(childColorItem, 'child box item emitted');
-  assert.deepEqual(childColorItem.color, [0.2, 0.9, 0.3, 1], 'updated style reaches the rebuilt plan');
+  assert.deepEqual(childColorItem.color, f32Color([0.2, 0.9, 0.3, 1]), 'updated style reaches the rebuilt plan');
 
   rig.runtime.markRenderOnlyDirty();
   const after = rig.render(4);
@@ -883,7 +984,9 @@ test('render-only frames pick up paint and texture layer changes without relayou
   assert.equal(imageItems(second)[0].texOrAtlasPage, 7, 'rebuilt plan reads the updated resource map');
   assert.deepEqual(imageItems(second)[0].uvRect, [0.25, 0.25, 0.75, 0.75]);
   assert.equal(second.textures[7], 'logo-v2', 'draw input carries updated texture bindings');
-  assert.equal(second.gradTable, first.gradTable, 'unchanged layers keep the reused gradient table');
+  assert.ok(second.gradTable, 'rebuilt plan carries a gradient table');
+  assert.equal(second.gradTable.version, first.gradTable.version, 'identical stops keep the gradient table version');
+  assert.deepEqual(Array.from(second.gradTable.data), Array.from(first.gradTable.data), 'identical stops keep identical gradient table data');
   const snap = rig.runtime.getDiagnostics();
   assert.equal(validateDiagnosticsSnapshot(snap).ok, true);
   assert.equal(snap.frameCount, 2);
@@ -898,27 +1001,36 @@ test('render-only frame without renderer or composite still updates diagnostics 
   const textNode = { nodeType: 3, nodeId: 20, textContent: 'Hi' };
   const root = { nodeType: 1, nodeId: 1, tagName: 'DIV', childNodes: [textNode] };
   textNode.parentNode = root;
-  const styles = new Map([[root, { bgColor: [0.1, 0.1, 0.2, 1] }]]);
+  const rows = new Map([
+    [root, paintRow({ display: 'block', width: 100, height: 50 }, { bgColor: [0.1, 0.1, 0.2, 1] })],
+  ]);
   const boxes = new Map([
     [root, { x: 0, y: 0, width: 100, height: 50 }],
     [textNode, { x: 2, y: 3, width: 30, height: 16 }],
   ]);
+  const tables = createSideTables();
   let resolveTreeCalls = 0;
   let layoutCalls = 0;
   let layoutResult = { nodes: boxes };
-  const runtime = createAirRuntime({
-    renderPlanMode: 'js',
-    styleResolver: {
-      styleOf: (node) => styles.get(node) || null,
-      resolveTree: () => {
-        resolveTreeCalls += 1;
-        return { styles, sideTables: {} };
-      },
-      resolveDirty: () => {
-        resolveTreeCalls += 1;
-        return { styles, sideTables: {} };
-      },
+  const styleResolver = {
+    styleOf: (node) => rows.get(node) || (node.nodeType === 3 ? rows.get(node.parentNode) || null : null),
+    resolveTree: () => {
+      resolveTreeCalls += 1;
+      return { styles: null, stylesV2: rows, sideTables: tables, sideTablesV2: tables };
     },
+    resolveDirty: () => {
+      resolveTreeCalls += 1;
+      return { styles: null, stylesV2: rows, sideTables: tables, sideTablesV2: tables };
+    },
+    getStyleRecordV2: (node, pseudo) => {
+      if (pseudo !== undefined && pseudo !== null) return null;
+      return rows.get(node) || (node.nodeType === 3 ? rows.get(node.parentNode) || null : null);
+    },
+    getStyleRecordV2SideTables: () => tables,
+  };
+  const runtime = createAirRuntime({
+    renderPlanCore: CORE_BINDING,
+    styleResolver,
     layoutEngine: {
       layoutTree: () => {
         layoutCalls += 1;

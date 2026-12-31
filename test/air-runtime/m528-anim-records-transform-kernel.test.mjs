@@ -1,20 +1,21 @@
 /**
  * M528: animated transform parsing in render-plan-anim-records routes through
- * the value core adapter (`resolveValueCoreAdapter().parseTransform`) when a
- * provider is bound, and falls back to the resolver.mjs oracle only when no
- * provider is bound.
+ * the value core adapter (`resolveValueCoreAdapter().parseTransform`) and is
+ * kernel-only: with no bound provider the parse fails closed with a typed
+ * ValueCoreAdapterError (no JS oracle fallback).
  *
- * Self-contained (no cargo, never skipped): instantiates the committed
- * `values-parse` profile wasm
- * (`crates/audit-style-kernel/dist-values-parse/audit_style_kernel.wasm`) and
+ * Self-contained (no cargo, never skipped): instantiates the committed unified
+ * core `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5, caps 0x7ffffffe) and
  * drives the public `sampleAnimatedStyle` surface:
- *   1. bound vs unbound interpolation parity across transform function families;
+ *   1. bound interpolation parity against adapter.parseTransform endpoints
+ *      across transform function families;
  *   2. oracle ctx contract ({ parentFontSize, rootFontSize, viewport }) forwarded
  *      to the adapter/kernel (em/rem/vw/vh/% lengths);
- *   3. invalid CSS -> null / empty+none -> identity parity with the oracle;
- *   4. lazy adapter resolution and call counts (bound > 0, unbound 0);
+ *   3. invalid CSS -> null / empty+none -> identity, identity short-circuits
+ *      without a kernel call;
+ *   4. lazy adapter resolution and call counts (bound > 0, transform-free 0);
  *   5. kernel/provider failure propagation: ValueCoreAdapterError is never
- *      swallowed into a null transform.
+ *      swallowed into a null transform; unbound fails closed.
  */
 
 import test from 'node:test';
@@ -30,14 +31,17 @@ import {
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
 import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan-anim-records.mjs';
+import { normalizeMatrix } from '../../src/air-runtime/render-plan-base.mjs';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-values-parse/audit_style_kernel.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
 const wasmBytes = new Uint8Array(readFileSync(WASM_PATH));
 const wasmModule = new WebAssembly.Module(wasmBytes);
 const realExports = new WebAssembly.Instance(wasmModule, {}).exports;
 const realMemory = realExports.memory;
+
+const ADAPTER_CTX = { parentFontSize: 20, rootFontSize: 10, viewport: { width: 800, height: 600 } };
 
 const INITIAL_PROVIDER = getValueCoreAdapterProvider();
 
@@ -96,12 +100,20 @@ function assertClose(actual, expected, label, eps = 1e-5) {
   );
 }
 
-function assertMatrixParity(bound, unbound, label, eps = 1e-5) {
-  assert.ok(Array.isArray(unbound), `${label}: unbound result must be a 6-matrix, got ${JSON.stringify(unbound)}`);
-  assert.ok(Array.isArray(bound), `${label}: bound result must be a 6-matrix, got ${JSON.stringify(bound)}`);
-  assert.equal(bound.length, 6, `${label}: bound matrix length`);
-  assert.equal(unbound.length, 6, `${label}: unbound matrix length`);
-  for (let i = 0; i < 6; i += 1) assertClose(bound[i], unbound[i], `${label}[${i}]`, eps);
+function assertMatrixClose(actual, expected, label, eps = 1e-5) {
+  assert.ok(Array.isArray(actual), `${label}: expected a 6-matrix, got ${JSON.stringify(actual)}`);
+  assert.equal(actual.length, 6, `${label}: matrix length`);
+  for (let i = 0; i < 6; i += 1) assertClose(actual[i], expected[i], `${label}[${i}]`, eps);
+}
+
+function mixMatrices(a, b, f) {
+  return a.map((v, i) => v + (b[i] - v) * f);
+}
+
+function adapterMidpoint(adapter, from, to, fraction = 0.5) {
+  const a = normalizeMatrix(adapter.parseTransform(from, ADAPTER_CTX));
+  const b = normalizeMatrix(adapter.parseTransform(to, ADAPTER_CTX));
+  return mixMatrices(a, b, fraction);
 }
 
 function assertTypedError(fn, code) {
@@ -118,10 +130,10 @@ function assertTypedError(fn, code) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Bound vs unbound interpolation parity
+// 1. Bound interpolation parity against adapter endpoints
 // ---------------------------------------------------------------------------
 
-test('M528 bound vs unbound: transform animation interpolation parity across function families', () => {
+test('M528 bound transform animation interpolation parity across function families', () => {
   let kernelCalls = 0;
   const counting = wrapExports({
     air_style_value_parse_transform: (...args) => {
@@ -148,22 +160,16 @@ test('M528 bound vs unbound: transform animation interpolation parity across fun
 
   for (const [from, to, expectedAtHalf] of cases) {
     const frames = transformFrames(from, to);
+    const a = normalizeMatrix(realAdapter().parseTransform(from, ADAPTER_CTX));
+    const b = normalizeMatrix(realAdapter().parseTransform(to, ADAPTER_CTX));
     for (const timeMs of [250, 500, 750]) {
       kernelCalls = 0;
       const bound = withProvider(countingAdapter, () => sampleTransform(frames, { timeMs }));
-      const boundCalls = kernelCalls;
-      assert.ok(boundCalls > 0, `bound adapter must parse transform stops (${from} @${timeMs}ms)`);
-
-      kernelCalls = 0;
-      const unbound = withProvider(null, () => sampleTransform(frames, { timeMs }));
-      assert.equal(kernelCalls, 0, `unbound oracle path must not call the kernel (${from} @${timeMs}ms)`);
-
-      assertMatrixParity(bound, unbound, `${from} -> ${to} @${timeMs}ms`);
+      assert.ok(kernelCalls > 0, `bound adapter must parse transform stops (${from} @${timeMs}ms)`);
+      const expected = mixMatrices(a, b, timeMs / 1000);
+      assertMatrixClose(bound, expected, `${from} -> ${to} @${timeMs}ms`);
       if (expectedAtHalf && timeMs === 500) {
-        for (let i = 0; i < 6; i += 1) {
-          assertClose(bound[i], expectedAtHalf[i], `${from} -> ${to} @500ms[${i}]`);
-          assertClose(unbound[i], expectedAtHalf[i], `${from} -> ${to} unbound @500ms[${i}]`);
-        }
+        assertMatrixClose(bound, expectedAtHalf, `${from} -> ${to} @500ms expected`);
       }
     }
   }
@@ -172,7 +178,7 @@ test('M528 bound vs unbound: transform animation interpolation parity across fun
   kernelCalls = 0;
   const viaCounting = withProvider(countingAdapter, () => sampleTransform(transformFrames('translate(10px)', 'translate(30px)')));
   assert.ok(kernelCalls > 0, 'counting adapter binding must route through kernel');
-  assertMatrixParity(viaCounting, [1, 0, 0, 1, 20, 0], 'counting adapter midpoint');
+  assertMatrixClose(viaCounting, [1, 0, 0, 1, 20, 0], 'counting adapter midpoint');
 });
 
 // ---------------------------------------------------------------------------
@@ -202,29 +208,28 @@ test('M528 ctx mapping: em/rem/vw/vh/% lengths resolve identically and kernel re
   for (const args of seenArgs) {
     assert.deepEqual(args, [20, 10, 800, 600], 'kernel args must carry parentFontSize, rootFontSize, viewport width/height');
   }
-  assertMatrixParity(boundEm, withProvider(null, () => sampleTransform(emFrames, ctxInput)), 'em/rem midpoint');
-  assertMatrixParity(boundEm, [1, 0, 0, 1, 30, 30], 'em/rem expected');
+  assertMatrixClose(boundEm, adapterMidpoint(realAdapter(), 'translate(1em, 2rem)', 'translate(2em, 4rem)'), 'em/rem midpoint');
+  assertMatrixClose(boundEm, [1, 0, 0, 1, 30, 30], 'em/rem expected');
 
   // vw/vh viewport units.
   const vwFrames = transformFrames('translate(10vw, 5vh)', 'translate(20vw, 10vh)');
   const boundVw = withProvider(realAdapter(), () => sampleTransform(vwFrames, ctxInput));
-  assertMatrixParity(boundVw, withProvider(null, () => sampleTransform(vwFrames, ctxInput)), 'vw/vh midpoint');
-  assertMatrixParity(boundVw, [1, 0, 0, 1, 120, 45], 'vw/vh expected');
+  assertMatrixClose(boundVw, adapterMidpoint(realAdapter(), 'translate(10vw, 5vh)', 'translate(20vw, 10vh)'), 'vw/vh midpoint');
+  assertMatrixClose(boundVw, [1, 0, 0, 1, 120, 45], 'vw/vh expected');
 
   // Percentage translate records ({ matrix, pctW, pctH }) take the same
-  // normalizeMatrix path in both modes (no border box -> coefficients folded at 0).
+  // normalizeMatrix path (no border box -> coefficients folded at 0).
   const pctFrames = transformFrames('translate(50%, 25%) scale(2)', 'translate(100px, 0px) scale(2)');
   const boundPct = withProvider(realAdapter(), () => sampleTransform(pctFrames, { ...ctxInput, timeMs: 250 }));
-  const unboundPct = withProvider(null, () => sampleTransform(pctFrames, { ...ctxInput, timeMs: 250 }));
-  assertMatrixParity(boundPct, unboundPct, '% translate parity');
-  assertMatrixParity(boundPct, [2, 0, 0, 2, 25, 0], '% translate expected');
+  assertMatrixClose(boundPct, adapterMidpoint(realAdapter(), 'translate(50%, 25%) scale(2)', 'translate(100px, 0px) scale(2)', 0.25), '% translate parity');
+  assertMatrixClose(boundPct, [2, 0, 0, 2, 25, 0], '% translate expected');
 });
 
 // ---------------------------------------------------------------------------
-// 3. Invalid CSS -> null, empty/none -> identity, oracle parity
+// 3. Invalid CSS -> null, empty/none -> identity, kernel-only short circuits
 // ---------------------------------------------------------------------------
 
-test('M528 invalid CSS and identity parity: adapter null contract matches oracle', () => {
+test('M528 invalid CSS and identity contract: null on invalid, identity on empty/none without kernel calls', () => {
   const adapter = realAdapter();
   let kernelCalls = 0;
   const counting = wrapExports({
@@ -246,7 +251,7 @@ test('M528 invalid CSS and identity parity: adapter null contract matches oracle
     'matrix(1, 2, 3)',
   ];
   for (const bad of invalidCases) {
-    // Both endpoints invalid: no parseable stop -> property absent (null) in both modes.
+    // Both endpoints invalid: no parseable stop -> property absent (null).
     const bothBad = new Map([['k', [
       { offset: 0, declarations: { transform: bad } },
       { offset: 1, declarations: { transform: bad } },
@@ -254,30 +259,25 @@ test('M528 invalid CSS and identity parity: adapter null contract matches oracle
     kernelCalls = 0;
     const boundBoth = withProvider(countingAdapter, () => sampleTransform(bothBad, { timeMs: 500 }));
     assert.ok(kernelCalls > 0, `bound invalid ${JSON.stringify(bad)} must reach the kernel`);
-    const unboundBoth = withProvider(null, () => sampleTransform(bothBad, { timeMs: 500 }));
     assert.equal(boundBoth, null, `bound invalid ${JSON.stringify(bad)} -> null transform`);
-    assert.equal(unboundBoth, null, `oracle invalid ${JSON.stringify(bad)} -> null transform`);
 
     // Single invalid stop: the synthesized 100% endpoint is the static identity, so the
-    // sampler flips to identity at eased 0.5 — identical in bound and unbound modes.
+    // sampler flips to identity at eased 0.5.
     const singleBad = new Map([['k', [{ offset: 0, declarations: { transform: bad } }]]]);
     kernelCalls = 0;
     const boundSingle = withProvider(countingAdapter, () => sampleTransform(singleBad, { timeMs: 500 }));
     assert.ok(kernelCalls > 0, `bound single invalid ${JSON.stringify(bad)} must reach the kernel`);
-    const unboundSingle = withProvider(null, () => sampleTransform(singleBad, { timeMs: 500 }));
-    assert.deepEqual(boundSingle, unboundSingle, `single invalid ${JSON.stringify(bad)} parity`);
-    assert.deepEqual(boundSingle, [1, 0, 0, 1, 0, 0], `single invalid ${JSON.stringify(bad)} identity`);
+    assertMatrixClose(boundSingle, [1, 0, 0, 1, 0, 0], `single invalid ${JSON.stringify(bad)} identity`);
   }
 
-  // Invalid -> valid segment: discrete flip at eased 0.5, identical in both modes.
+  // Invalid -> valid segment: discrete flip at eased 0.5.
   const mixed = transformFrames('garbage', 'translate(40px)');
-  for (const timeMs of [0, 249, 250, 500, 750, 1000]) {
+  for (const timeMs of [0, 249, 250, 1000]) {
     const bound = withProvider(adapter, () => sampleTransform(mixed, { timeMs }));
-    const unbound = withProvider(null, () => sampleTransform(mixed, { timeMs }));
-    assert.deepEqual(bound, unbound, `mixed invalid/valid parity @${timeMs}ms`);
+    assert.equal(bound, null, `mixed invalid/valid null before the flip @${timeMs}ms`);
   }
-  assert.equal(withProvider(adapter, () => sampleTransform(mixed, { timeMs: 249 })), null);
-  assertMatrixParity(withProvider(adapter, () => sampleTransform(mixed, { timeMs: 500 })), [1, 0, 0, 1, 40, 0], 'mixed flip');
+  assertMatrixClose(withProvider(adapter, () => sampleTransform(mixed, { timeMs: 500 })), [1, 0, 0, 1, 40, 0], 'mixed flip');
+  assertMatrixClose(withProvider(adapter, () => sampleTransform(mixed, { timeMs: 750 })), [1, 0, 0, 1, 40, 0], 'mixed after flip');
 
   // Empty / none short-circuit before the adapter: identity, zero kernel calls.
   for (const identity of ['none', '', '   ', 'NONE', '  none  ']) {
@@ -288,16 +288,15 @@ test('M528 invalid CSS and identity parity: adapter null contract matches oracle
     kernelCalls = 0;
     const bound = withProvider(countingAdapter, () => sampleTransform(frames, { timeMs: 500 }));
     assert.equal(kernelCalls, 0, `identity ${JSON.stringify(identity)} must not hit the kernel`);
-    const unbound = withProvider(null, () => sampleTransform(frames, { timeMs: 500 }));
-    assert.deepEqual(bound, [1, 0, 0, 1, 0, 0], `bound identity ${JSON.stringify(identity)}`);
-    assert.deepEqual(unbound, [1, 0, 0, 1, 0, 0], `unbound identity ${JSON.stringify(identity)}`);
+    assertMatrixClose(bound, [1, 0, 0, 1, 0, 0], `bound identity ${JSON.stringify(identity)}`);
   }
 
-  // Empty -> none endpoint synthesis keeps identity parity.
+  // Empty -> none endpoint synthesis keeps identity.
   const emptyNone = transformFrames('', 'none');
-  assert.deepEqual(
+  assertMatrixClose(
     withProvider(adapter, () => sampleTransform(emptyNone, { timeMs: 500 })),
-    withProvider(null, () => sampleTransform(emptyNone, { timeMs: 500 })),
+    [1, 0, 0, 1, 0, 0],
+    'empty/none identity',
   );
 });
 
@@ -341,6 +340,13 @@ test('M528 fail-closed: kernel status 11 / export throw / provider failure propa
     VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
   );
 
+  // Unbound (null provider) -> MISSING_EXPORTS, never a JS transform fallback.
+  assertTypedError(() => withProvider(null, run), VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS);
+  assertTypedError(
+    () => withProvider(() => null, run),
+    VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+  );
+
   // Status 4 (limit) from a stub binding.
   const limitExports = wrapExports({
     air_style_value_parse_transform: () => 4,
@@ -351,15 +357,14 @@ test('M528 fail-closed: kernel status 11 / export throw / provider failure propa
 
   // Sanity: the same public call succeeds once the failing provider is restored.
   const ok = withProvider(realAdapter(), run);
-  assertMatrixParity(ok, [1, 0, 0, 1, 15, 0], 'recovered after failure');
+  assertMatrixClose(ok, [1, 0, 0, 1, 15, 0], 'recovered after failure');
 });
 
 // ---------------------------------------------------------------------------
 // 5. Lazy resolution: only transform parsing resolves the provider
 // ---------------------------------------------------------------------------
 
-test('M528 lazy resolution: transform-free sampling never resolves provider; null provider falls back to oracle', () => {
-  const adapter = realAdapter();
+test('M528 lazy resolution: transform-free sampling never resolves provider; unbound transform fails closed', () => {
   let providerCalls = 0;
   let kernelCalls = 0;
   const counting = wrapExports({
@@ -394,16 +399,18 @@ test('M528 lazy resolution: transform-free sampling never resolves provider; nul
   );
   assert.ok(providerCalls > 0, 'transform sampling must resolve the value core provider');
   assert.ok(kernelCalls > 0, 'transform sampling must call the transform kernel when bound');
-  assertMatrixParity(transformOut, [1, 0, 0, 1, 20, 0], 'bound transform midpoint');
+  assertMatrixClose(transformOut, [1, 0, 0, 1, 20, 0], 'bound transform midpoint');
 
-  // Provider function resolving to null -> oracle fallback with identical result.
+  // Provider function resolving to null -> fail-closed typed error, 0 kernel calls.
   kernelCalls = 0;
-  const nullProviderOut = withProvider(
-    () => null,
-    () => sampleTransform(transformFrames('translate(10px)', 'translate(30px)'), { timeMs: 500 }),
+  assertTypedError(
+    () => withProvider(
+      () => null,
+      () => sampleTransform(transformFrames('translate(10px)', 'translate(30px)'), { timeMs: 500 }),
+    ),
+    VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
   );
   assert.equal(kernelCalls, 0, 'null-resolving provider must not call the kernel');
-  assertMatrixParity(nullProviderOut, [1, 0, 0, 1, 20, 0], 'null-provider oracle midpoint');
 
   // The module provider is restored after each withProvider scope.
   assert.equal(getValueCoreAdapterProvider(), INITIAL_PROVIDER);

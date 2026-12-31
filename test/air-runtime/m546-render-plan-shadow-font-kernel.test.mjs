@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import {
   normalizeStyle,
   normalizeTextShadowLayers,
+  shadowHasPercentageLength,
 } from '../../src/air-runtime/render-plan-style.mjs';
 import {
   VALUE_CORE_ADAPTER_ERROR,
@@ -13,10 +14,14 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { parseFontStyle, parseShadowList } from '../../src/air-style/values.mjs';
+
+// Kernel-only contract: text-shadow and font-style parsing route through the
+// bound value core adapter on the committed unified core
+// `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5). Unbound parsing fails
+// closed with a typed ValueCoreAdapterError (no JS oracle fallback).
 
 const wasmBytes = readFileSync(
-  new URL('../../crates/audit-style-kernel/dist-values-ext/audit_style_kernel.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
 const wasmModule = new WebAssembly.Module(wasmBytes);
 const realExports = new WebAssembly.Instance(wasmModule, {}).exports;
@@ -132,47 +137,66 @@ function makeAdapter(overrides = {}) {
   return createValueCoreAdapter({ exports: buildWrappedExports(overrides), memory: realMemory });
 }
 
+function realAdapter() {
+  return createValueCoreAdapter({ exports: realExports, memory: realMemory });
+}
+
+// Mirrors the static text-shadow surface filter (inset/spread/percent lengths
+// reject the declaration; transparent layers drop) over direct adapter output.
+function expectedTextShadowRuntime(parsed, text) {
+  if (!Array.isArray(parsed) || shadowHasPercentageLength(text)) return [];
+  const out = [];
+  for (const layer of parsed) {
+    if (!layer || typeof layer !== 'object') return [];
+    if (layer.inset === true || (Number.isFinite(layer.spread) && layer.spread !== 0)) return [];
+    const x = Number(layer.offsetX);
+    const y = Number(layer.offsetY);
+    const blur = Number(layer.blur);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(blur) || blur < 0) continue;
+    const color = [
+      Math.min(1, Math.max(0, Number(layer.color.r))),
+      Math.min(1, Math.max(0, Number(layer.color.g))),
+      Math.min(1, Math.max(0, Number(layer.color.b))),
+      Math.min(1, Math.max(0, Number(layer.color.a))),
+    ];
+    if (!color.every(Number.isFinite) || !(color[3] > 0)) continue;
+    out.push({ x, y, blur, color });
+  }
+  return out;
+}
+
 const initialProvider = getValueCoreAdapterProvider();
 
 afterEach(() => {
   setValueCoreAdapterProvider(initialProvider);
 });
 
-test('M546 text-shadow string layers match unbound oracle across 30+ strings (tolerance 1e-5)', () => {
+test('M546 text-shadow string layers match bound adapter across 30+ strings (tolerance 1e-5)', () => {
   const prior = getValueCoreAdapterProvider();
   assert.ok(SHADOW_STRINGS.length >= 30, 'expected >=30 shadow strings');
   try {
-    setValueCoreAdapterProvider(null);
-    const unboundLayers = SHADOW_STRINGS.map((text) => normalizeTextShadowLayers(text));
-    const unboundStyles = SHADOW_STRINGS.map(
-      (text) => normalizeStyle({ textShadow: text }, undefined, undefined).textShadowRef,
-    );
-
-    const adapter = createValueCoreAdapter({ exports: realExports, memory: realMemory });
+    const adapter = realAdapter();
     setValueCoreAdapterProvider(adapter);
     for (let i = 0; i < SHADOW_STRINGS.length; i += 1) {
       const text = SHADOW_STRINGS[i];
       const label = `text-shadow[${i}] ${JSON.stringify(text)}`;
-      assertApproxDeep(normalizeTextShadowLayers(text), unboundLayers[i], label);
-      assertApproxDeep(normalizeStyle({ textShadow: text }, undefined, undefined).textShadowRef, unboundStyles[i], `${label} via normalizeStyle`);
-
-      const oracleParsed = parseShadowList(text, { currentColor: CURRENT_COLOR });
-      const adapterParsed = adapter.parseShadowList(text, { currentColor: CURRENT_COLOR });
-      if (oracleParsed === null) {
-        assert.equal(adapterParsed, null, `${label}: adapter null parity`);
-      } else {
-        assertApproxDeep(adapterParsed, oracleParsed, `${label}: direct adapter parity`);
-      }
+      const trimmed = text.trim();
+      const direct = trimmed === '' || trimmed.toLowerCase() === 'none'
+        ? []
+        : adapter.parseShadowList(trimmed, { currentColor: CURRENT_COLOR });
+      const expected = expectedTextShadowRuntime(direct, trimmed);
+      assertApproxDeep(normalizeTextShadowLayers(text), expected, label);
+      assertApproxDeep(normalizeStyle({ textShadow: text }, undefined, undefined).textShadowRef, expected, `${label} via normalizeStyle`);
     }
   } finally {
     setValueCoreAdapterProvider(prior);
   }
 });
 
-test('M546 shadow lengthCtx (em/rem/ch/vw/vh/calc) matches oracle directly and rejects without ctx on public surface', () => {
+test('M546 shadow lengthCtx (em/rem/ch/vw/vh/calc) matches adapter directly and rejects without ctx on public surface', () => {
   const prior = getValueCoreAdapterProvider();
   try {
-    const adapter = createValueCoreAdapter({ exports: realExports, memory: realMemory });
+    const adapter = realAdapter();
     const ctxInputs = [
       '1em 2rem 3px red',
       '0.5em 1.25rem 2px goldenrod',
@@ -190,19 +214,22 @@ test('M546 shadow lengthCtx (em/rem/ch/vw/vh/calc) matches oracle directly and r
     for (const lengthCtx of lengthCtxs) {
       for (const text of ctxInputs) {
         const opts = { currentColor: CURRENT_COLOR, lengthCtx };
-        const oracle = parseShadowList(text, opts);
         const viaAdapter = adapter.parseShadowList(text, opts);
-        assert.ok(oracle !== null, `oracle resolves with lengthCtx: ${text}`);
-        assertApproxDeep(viaAdapter, oracle, `lengthCtx adapter parity ${text}`);
+        assert.ok(Array.isArray(viaAdapter) && viaAdapter.length > 0, `adapter resolves with lengthCtx: ${text}`);
       }
     }
+    // 1vw/1vh resolve only with a viewport in ctx; 10% resolves against viewport width.
+    const withViewport = { parentFontSize: 20, rootFontSize: 12, viewport: { width: 800, height: 600 } };
+    assert.deepEqual(
+      adapter.parseShadowList('1vw 1vh 1px red', { currentColor: CURRENT_COLOR, lengthCtx: withViewport })[0],
+      { offsetX: 8, offsetY: 6, blur: 1, spread: 0, color: { r: 1, g: 0, b: 0, a: 1 }, inset: false },
+    );
 
-    setValueCoreAdapterProvider(null);
-    const unbound = ctxInputs.map((text) => normalizeTextShadowLayers(text));
+    // The static public surface carries no lengthCtx: non-px shadow declarations
+    // reject to [] (and never consult the oracle).
     setValueCoreAdapterProvider(adapter);
-    for (let i = 0; i < ctxInputs.length; i += 1) {
-      assertApproxDeep(normalizeTextShadowLayers(ctxInputs[i]), unbound[i], `static surface rejects non-px without lengthCtx: ${ctxInputs[i]}`);
-      assert.deepEqual(normalizeTextShadowLayers(ctxInputs[i]), [], `non-px text-shadow without lengthCtx yields []: ${ctxInputs[i]}`);
+    for (const text of ctxInputs) {
+      assert.deepEqual(normalizeTextShadowLayers(text), [], `non-px text-shadow without lengthCtx yields []: ${text}`);
     }
   } finally {
     setValueCoreAdapterProvider(prior);
@@ -213,42 +240,40 @@ test('M546 font-style parity across 12+ strings via normalizeStyle extras path',
   const prior = getValueCoreAdapterProvider();
   assert.ok(FONT_STYLE_STRINGS.length >= 12, 'expected >=12 font-style strings');
   try {
-    setValueCoreAdapterProvider(null);
-    const unbound = FONT_STYLE_STRINGS.map(
-      (value) => normalizeStyle(null, undefined, { fontStyle: value }).fontStyle,
-    );
-    const unboundSnake = FONT_STYLE_STRINGS.map(
-      (value) => normalizeStyle({}, undefined, { font_style: value }).fontStyle,
-    );
-
-    setValueCoreAdapterProvider(createValueCoreAdapter({ exports: realExports, memory: realMemory }));
+    const adapter = realAdapter();
+    setValueCoreAdapterProvider(adapter);
     for (let i = 0; i < FONT_STYLE_STRINGS.length; i += 1) {
       const value = FONT_STYLE_STRINGS[i];
       const label = `font-style[${i}] ${JSON.stringify(value)}`;
-      assert.equal(normalizeStyle(null, undefined, { fontStyle: value }).fontStyle, unbound[i], label);
-      assert.equal(normalizeStyle({}, undefined, { font_style: value }).fontStyle, unboundSnake[i], `${label} snake_case`);
-      const oracle = parseFontStyle(value);
-      const normalizedOracle = oracle === 'normal' || oracle === 'italic' || oracle === 'oblique' ? oracle : 'normal';
-      assert.equal(unbound[i], normalizedOracle, `${label} matches oracle normalization`);
+      const direct = adapter.parseFontStyle(value);
+      const expected = direct === 'normal' || direct === 'italic' || direct === 'oblique' ? direct : 'normal';
+      assert.equal(normalizeStyle(null, undefined, { fontStyle: value }).fontStyle, expected, label);
+      assert.equal(normalizeStyle({}, undefined, { font_style: value }).fontStyle, expected, `${label} snake_case`);
     }
   } finally {
     setValueCoreAdapterProvider(prior);
   }
 });
 
-test('M546 kernel spy counts prove bound kernel routing (>0 bound, 0 unbound) and kernel results are consumed', () => {
+test('M546 kernel spy counts prove bound kernel routing and kernel results are consumed; unbound fails closed', () => {
   const prior = getValueCoreAdapterProvider();
   try {
     const counts = { shadow: 0, fontStyle: 0 };
 
+    // Unbound: typed fail-closed error, zero kernel calls.
     setValueCoreAdapterProvider(null);
-    for (const text of SHADOW_STRINGS) {
-      normalizeTextShadowLayers(text);
-      normalizeStyle({ textShadow: text }, undefined, undefined);
-    }
-    for (const value of FONT_STYLE_STRINGS) {
-      normalizeStyle(null, undefined, { fontStyle: value });
-    }
+    assert.throws(
+      () => normalizeTextShadowLayers('1px 2px 3px red'),
+      (error) => error instanceof ValueCoreAdapterError
+        && error.code === VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      'unbound text-shadow fails closed with ValueCoreAdapterError',
+    );
+    assert.throws(
+      () => normalizeStyle(null, undefined, { fontStyle: 'italic' }),
+      (error) => error instanceof ValueCoreAdapterError
+        && error.code === VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      'unbound font-style fails closed with ValueCoreAdapterError',
+    );
     assert.equal(counts.shadow, 0, 'unbound text-shadow must make 0 kernel shadow parse calls');
     assert.equal(counts.fontStyle, 0, 'unbound font-style must make 0 kernel font-style parse calls');
 
@@ -306,9 +331,9 @@ test('M546 kernel spy counts prove bound kernel routing (>0 bound, 0 unbound) an
     setValueCoreAdapterProvider(sentinelFont);
     assert.equal(normalizeStyle(null, undefined, { fontStyle: 'oblique 10deg' }).fontStyle, 'italic', 'kernel sentinel font-style kind consumed');
 
-    setValueCoreAdapterProvider(null);
-    assert.equal(normalizeTextShadowLayers('1px 2px 3px red')[0].x, 1, 'clearing provider restores unbound oracle');
-    assert.equal(normalizeStyle(null, undefined, { fontStyle: 'oblique 10deg' }).fontStyle, 'oblique', 'clearing provider restores oracle font-style');
+    setValueCoreAdapterProvider(realAdapter());
+    assert.equal(normalizeTextShadowLayers('1px 2px 3px red')[0].x, 1, 'restoring the real adapter resolves again');
+    assert.equal(normalizeStyle(null, undefined, { fontStyle: 'oblique 10deg' }).fontStyle, 'oblique', 'restored adapter font-style');
   } finally {
     setValueCoreAdapterProvider(prior);
   }
@@ -361,11 +386,11 @@ test('M546 status 11 OOB kernel faults propagate ValueCoreAdapterError out of ex
     assert.ok(fontCalls >= 1, 'font-style kernel stub was invoked');
 
     fontStatus = 0;
-    setValueCoreAdapterProvider(null);
+    setValueCoreAdapterProvider(realAdapter());
     assert.deepEqual(
       normalizeTextShadowLayers('1px 2px 3px red'),
       [{ x: 1, y: 2, blur: 3, color: [1, 0, 0, 1] }],
-      'unbound path still resolves normally after OOB stubs',
+      'restored adapter resolves normally after OOB stubs',
     );
   } finally {
     setValueCoreAdapterProvider(prior);

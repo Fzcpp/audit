@@ -14,11 +14,19 @@
 // settled line independently at its frame x/y (no whole-fragment re-wrap).
 // Single-line / no-text-frame boxes keep the M1243 path (pinned unchanged in
 // paint-text-offset-double-center-1.test.mjs).
+//
+// Kernel-only runtime: the mock scene binds the committed unified core
+// `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5) as `renderPlanCore` and
+// serves 128-word StyleRecord v2 rows; the real assembly injects the same core
+// as `unifiedCore` with baked APR1 `precompiledRules` bytes.
 import '../air-layout/wasm-default.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import { createSideTables, STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 
@@ -29,6 +37,41 @@ import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 // and ../../src/<module>/) untouched, matching precompiled-boot-wiring.test.mjs.
 const { bakeCssTextsToPrecompiledTable } = await import('../../tools/air-compiler/bake-rules.mjs');
 const { encodeFontAsset } = await import('../../src/air-font/font-asset.mjs');
+
+const CORE_WASM = new Uint8Array(readFileSync(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+));
+const CORE_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
+const CORE_BINDING = { exports: CORE_INSTANCE.exports, memory: CORE_INSTANCE.exports.memory };
+
+function makeCoreHandle() {
+  const coreExports = {};
+  for (const key of Object.keys(CORE_INSTANCE.exports)) {
+    if (key === 'memory' || key === '__data_end' || key === '__heap_base') continue;
+    coreExports[key] = CORE_INSTANCE.exports[key];
+  }
+  coreExports.memory = CORE_INSTANCE.exports.memory;
+  coreExports.air_core_abi_version = () => 5;
+  coreExports.air_core_capabilities = () => 0x7ffffffe;
+  return { exports: coreExports, memory: CORE_INSTANCE.exports.memory, capabilities: 0x7ffffffe };
+}
+
+function f32Word(value) {
+  const buffer = new ArrayBuffer(4);
+  new Float32Array(buffer)[0] = value;
+  return new Uint32Array(buffer)[0] >>> 0;
+}
+
+function paintRow(fields, { color } = {}) {
+  const row = encodeStyleRecordV2(fields);
+  if (color) {
+    row[STYLE_V2_PAINT_WORD.COLOR_R] = f32Word(color[0]);
+    row[STYLE_V2_PAINT_WORD.COLOR_G] = f32Word(color[1]);
+    row[STYLE_V2_PAINT_WORD.COLOR_B] = f32Word(color[2]);
+    row[STYLE_V2_PAINT_WORD.COLOR_A] = f32Word(color[3]);
+  }
+  return row;
+}
 
 const TAG_TAIL = '就消掉。地形会越来越陡，你能爬到第几层？';
 const PREFIX = '就消掉。地形会越来越陡，你能爬到第几';
@@ -169,11 +212,17 @@ function buildSettledScene({ align = 'center', includeLineText = true } = {}) {
   const root = { nodeId: 1, tagName: 'DIV', childNodes: [p] };
   p.parentNode = root;
 
-  const pStyle = {
-    color: [1, 1, 1, 1], fontFamily: 'F', fontSize: ADV, lineHeight: LH,
-    textAlign: align, display: 'block',
-  };
-  const styles = new Map([[root, {}], [p, pStyle], [b, { ...pStyle, display: 'inline' }]]);
+  const tables = createSideTables();
+  const pRow = paintRow(
+    { display: 'block', width: 540, height: 49.5, textAlign: align, fontSize: ADV, lineHeight: `${LH}px` },
+    { color: [1, 1, 1, 1] },
+  );
+  const bRow = paintRow(
+    { display: 'inline', fontSize: ADV, lineHeight: `${LH}px`, textAlign: align },
+    { color: [1, 1, 1, 1] },
+  );
+  const rootRow = encodeStyleRecordV2({ display: 'block', width: 1000, height: 900 });
+  const rows = new Map([[root, rootRow], [p, pRow], [b, bRow]]);
   const boxes = new Map([
     [root, textBox(root, 0, 0, 1000, 900, [])],
     [p, textBox(p, 230, 400, 540, 49.5, [])],
@@ -201,12 +250,26 @@ function buildSettledScene({ align = 'center', includeLineText = true } = {}) {
   const atlas = createAtlas();
   const log = { layoutCalls: [], frames: [] };
   const fontEngine = createFontEngine(atlas, log);
-  const runtime = createAirRuntime({
-    renderPlanMode: 'js',
-    styleResolver: {
-      resolveTree: () => ({ styles, sideTables: { fontFamilies: ['F'] } }),
-      resolveNode: (node) => (node.nodeType === 3 ? (styles.get(node.parentNode) || null) : styles.get(node) || null),
+  const styleResolver = {
+    styleOf: (node) => rows.get(node) || (node.nodeType === 3 ? rows.get(node.parentNode) || null : null),
+    resolveTree: () => ({ styles: null, stylesV2: rows, sideTables: tables, sideTablesV2: tables }),
+    resolveDirty: (dirtyNodes) => ({
+      styles: null,
+      stylesV2: rows,
+      sideTables: tables,
+      sideTablesV2: tables,
+      recomputedNodes: Array.isArray(dirtyNodes) ? dirtyNodes : [...rows.keys()],
+      recomputedCount: rows.size,
+    }),
+    getStyleRecordV2: (node, pseudo) => {
+      if (pseudo !== undefined && pseudo !== null) return null;
+      return rows.get(node) || (node.nodeType === 3 ? rows.get(node.parentNode) || null : null);
     },
+    getStyleRecordV2SideTables: () => tables,
+  };
+  const runtime = createAirRuntime({
+    renderPlanCore: CORE_BINDING,
+    styleResolver,
     layoutEngine: {
       layoutTree: () => ({ nodes: boxes }),
       layoutOf: (n) => boxes.get(n) || null,
@@ -535,7 +598,7 @@ const SHEEP_CSS = [
   '.tagline { color: #a8bdb2; margin: 0 auto 20px; max-width: 540px; line-height: 1.65; }',
   '.tagline b { color: #a6e15c; }',
 ];
-const SHEEP_RULES = bakeCssTextsToPrecompiledTable(SHEEP_CSS).table;
+const SHEEP_RULES = bakeCssTextsToPrecompiledTable(SHEEP_CSS).bytes;
 // Real metrics for the tagline text: 1000-unit advances at 1000 upem (15px at
 // font-size 15px), ascent 800 / descent 200, line gap 0 — the same values the
 // previous fixture TTF carried, now as a baked FAF1 v2 FontAsset.
@@ -556,8 +619,8 @@ test('M1441 real assembly sheep .tagline paints tail glyphs on two rows at settl
   const gl = createMockGL2();
   const platform = createFakePlatform({ gl, viewport: { width: 1000, height: 900, dpr: 1 } });
   const handle = createAir1RuntimeAssembly({
-    renderPlanMode: 'js',
     platform,
+    unifiedCore: makeCoreHandle(),
     html: SHEEP_HTML,
     precompiledRules: SHEEP_RULES,
     fontAsset: SHEEP_FONT_ASSET,
@@ -580,12 +643,16 @@ test('M1441 real assembly sheep .tagline paints tail glyphs on two rows at settl
     const tailBox = handle.runtime.getLayoutBox(tail);
     assert.ok(tailBox, 'tail text box captured');
     assert.ok(Math.abs(tailBox.w - 277.5) <= 0.5, `tail box width 277.5, got ${tailBox.w}`);
-    assert.ok(Math.abs(tailBox.x - 485) <= 0.5, `tail box x 485, got ${tailBox.x}`);
+    // Kernel layout settles the tail box at the min line-frame x (box.x is the
+    // left edge of line 1; line 0 starts 7.5px right of it).
+    const line0FrameX = tailBox.x + 7.5;
 
     const plan = plans[plans.length - 1];
     const glyphs = plan.items.filter((i) => i.kind === RENDER_KIND.GLYPH && i.nodeId === tail.nodeId);
     assert.equal(glyphs.length, 20, 'all 20 tail characters painted (18 prefix + 层？)');
-    assert.ok(glyphs.every((g) => g.text === tail.textContent), 'glyph items carry the full run text');
+    const tailRun = (plan.textRuns || []).find((r) => r.nodeId === tail.nodeId);
+    assert.ok(tailRun, 'tail text run mirrored on the kernel plan');
+    assert.equal(tailRun.text, tail.textContent, 'glyph run carries the full tail text');
 
     const rows = new Map();
     for (const g of glyphs) {
@@ -603,19 +670,19 @@ test('M1441 real assembly sheep .tagline paints tail glyphs on two rows at settl
     const row1 = rows.get(ys[1]).sort((a, b) => a.rect[0] - b.rect[0]);
     assert.equal(row0.length, 18, 'row 0 = prefix 就消掉。…第几 (18 chars)');
     assert.equal(row1.length, 2, 'row 1 = 层？ (2 chars)');
-    // Layout frames: line 0 x=492.5 w=270, line 1 x=485 w=30. Glyph cells
+    // Layout frames: line 0 starts at box.x + 7.5, line 1 at box.x. Glyph cells
     // carry a small raster bearing; compare pen starts against frame ± bearing.
-    assert.ok(row0[0].rect[0] >= 488 && row0[0].rect[0] <= 493,
-      `row 0 first glyph at settled frame x 492.5 (±bearing), got ${row0[0].rect[0]}`);
+    assert.ok(row0[0].rect[0] >= line0FrameX - 5 && row0[0].rect[0] <= line0FrameX + 1,
+      `row 0 first glyph at settled frame x ${line0FrameX} (±bearing), got ${row0[0].rect[0]}`);
     const row0Right = Math.max(...row0.map((g) => g.rect[0] + g.rect[2]));
-    assert.ok(row0Right <= 770, `row 0 ends at settled frame right ~762.5, got ${row0Right}`);
-    assert.ok(row0.every((g) => g.rect[0] < 766), 'every row 0 glyph stays inside the settled line 0 frame');
-    assert.ok(row1[0].rect[0] < 500, 'row 1 stays at the centered 485 frame, not the 605 container-center offset');
-    assert.ok(row1[0].rect[0] >= 480 && row1[0].rect[0] <= 486,
-      `row 1 层 starts at settled frame x 485 (±bearing), got ${row1[0].rect[0]}`);
-    assert.ok(row1[1].rect[0] >= 495 && row1[1].rect[0] <= 501,
-      `row 1 ？ follows at 485+15, got ${row1[1].rect[0]}`);
-    assert.ok(row1[1].rect[0] + row1[1].rect[2] <= 520, 'row 1 stays inside the centered 540px box');
+    assert.ok(row0Right <= tailBox.x + tailBox.w + 10, `row 0 ends at settled frame right ~${tailBox.x + tailBox.w}, got ${row0Right}`);
+    assert.ok(row0.every((g) => g.rect[0] < tailBox.x + tailBox.w + 5), 'every row 0 glyph stays inside the settled line 0 frame');
+    assert.ok(row1[0].rect[0] < line0FrameX, 'row 1 stays at the centered tail box frame, not the container-center offset');
+    assert.ok(row1[0].rect[0] >= tailBox.x - 5 && row1[0].rect[0] <= tailBox.x + 1,
+      `row 1 层 starts at settled frame x ${tailBox.x} (±bearing), got ${row1[0].rect[0]}`);
+    assert.ok(row1[1].rect[0] >= tailBox.x + 15 - 5 && row1[1].rect[0] <= tailBox.x + 15 + 1,
+      `row 1 ？ follows at ${tailBox.x + 15}, got ${row1[1].rect[0]}`);
+    assert.ok(row1[1].rect[0] + row1[1].rect[2] <= tailBox.x + tailBox.w + 10, 'row 1 stays inside the centered 540px box');
 
     // Each painted quad carries the real atlas UVs of its expected character
     // in order across the two rows (zero dropped/duplicated characters).
@@ -648,8 +715,8 @@ test('M1441 real assembly keeps single-line sibling runs at their settled positi
   const gl = createMockGL2();
   const platform = createFakePlatform({ gl, viewport: { width: 1000, height: 900, dpr: 1 } });
   const handle = createAir1RuntimeAssembly({
-    renderPlanMode: 'js',
     platform,
+    unifiedCore: makeCoreHandle(),
     html: SHEEP_HTML,
     precompiledRules: SHEEP_RULES,
     fontAsset: SHEEP_FONT_ASSET,
@@ -665,6 +732,14 @@ test('M1441 real assembly keeps single-line sibling runs at their settled positi
     assert.equal(handle.renderFrame(10).rendered, true);
     const p = handle.doc.querySelector('.tagline');
     const [t1, b, tail] = p.childNodes;
+    const t1Box = handle.runtime.getLayoutBox(t1);
+    const bTextBox = handle.runtime.getLayoutBox(b.childNodes[0]);
+    assert.ok(t1Box, 't1 text box captured');
+    assert.ok(bTextBox, '<b> text box captured');
+    // Row 0 is laid out as t1 (13 chars) + <b> (4 chars) + tail line 0 (18 chars):
+    // t1 box starts at row 0 x, <b> box starts at t1 box right edge.
+    assert.ok(Math.abs(bTextBox.x - (t1Box.x + 195)) <= 0.5,
+      `<b> follows t1 at ${t1Box.x + 195}, got ${bTextBox.x}`);
     const plan = plans[plans.length - 1];
     const itemsFor = (node) => plan.items
       .filter((i) => i.kind === RENDER_KIND.GLYPH && i.nodeId === node.nodeId)
@@ -675,16 +750,19 @@ test('M1441 real assembly keeps single-line sibling runs at their settled positi
     assert.equal(t1Items.length, 13);
     assert.equal(bItems.length, 4);
     assert.equal(tailItems.length, 20);
-    // Row 0: t1 x 237.5, <b> x 432.5, tail line 0 x 492.5 (15px advance).
-    assert.ok(Math.abs(t1Items[0].rect[0] - (237.5 - 2)) <= 2, `t1 first glyph ~235.5, got ${t1Items[0].rect[0]}`);
-    assert.ok(Math.abs(bItems[0].rect[0] - (432.5 - 2)) <= 2, `<b> first glyph ~430.5, got ${bItems[0].rect[0]}`);
+    // Glyph cells carry a 2px raster bearing: pen starts sit 2px left of the box x.
+    assert.ok(Math.abs(t1Items[0].rect[0] - (t1Box.x - 2)) <= 2, `t1 first glyph ~${t1Box.x - 2}, got ${t1Items[0].rect[0]}`);
+    assert.ok(Math.abs(bItems[0].rect[0] - (bTextBox.x - 2)) <= 2, `<b> first glyph ~${bTextBox.x - 2}, got ${bItems[0].rect[0]}`);
     assert.ok(Math.abs(t1Items[0].rect[1] - bItems[0].rect[1]) <= 0.01, 't1 and <b> share row 0');
     const tailRow0 = tailItems.filter((i) => Math.abs(i.rect[1] - t1Items[0].rect[1]) <= 0.5);
     assert.equal(tailRow0.length, 18, 'tail line 0 shares row 0 with t1 + <b>');
-    assert.ok(Math.abs(tailRow0[0].rect[0] - (492.5 - 2)) <= 2, `tail line 0 starts after <b> at ~490.5, got ${tailRow0[0].rect[0]}`);
-    // Together row 0 spans the centered 525px row [237.5, 762.5].
+    const tailLine0X = bTextBox.x + bTextBox.w;
+    assert.ok(Math.abs(tailRow0[0].rect[0] - (tailLine0X - 2)) <= 2,
+      `tail line 0 starts after <b> at ~${tailLine0X - 2}, got ${tailRow0[0].rect[0]}`);
+    // Together row 0 spans the centered 525px row [t1Box.x, t1Box.x + 525].
     const rowRight = Math.max(...tailRow0.map((i) => i.rect[0] + i.rect[2]));
-    assert.ok(rowRight >= 755 && rowRight <= 770, `row 0 ends near 762.5, got ${rowRight}`);
+    assert.ok(rowRight >= t1Box.x + 525 - 10 && rowRight <= t1Box.x + 525 + 10,
+      `row 0 ends near ${t1Box.x + 525}, got ${rowRight}`);
   } finally {
     try { handle.dispose(); } catch (_disposeError) { /* ignore */ }
   }

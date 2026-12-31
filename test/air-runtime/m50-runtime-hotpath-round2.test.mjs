@@ -2,12 +2,55 @@
 // counts view and plan-reuse diagnostics persistence must preserve the M25/M1275
 // contracts (document-ordered dirty promotion, cycle-safe bounded scan, snapshot
 // isolation, per-frame counters). Pure Node; helpers are self-contained here.
+//
+// Kernel-only runtime: the fixture binds the committed unified core
+// `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5) as `renderPlanCore` and
+// supplies 128-word StyleRecord v2 rows through the resolver.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { DIRTY, validateDiagnosticsSnapshot } from '../../src/air-contracts/index.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import { createSideTables, STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { createDiagnosticsCollector } from '../../src/air-runtime/diagnostics.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
+
+const CORE_WASM = new Uint8Array(readFileSync(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+));
+const CORE_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
+const CORE_BINDING = { exports: CORE_INSTANCE.exports, memory: CORE_INSTANCE.exports.memory };
+
+function f32Word(value) {
+  const buffer = new ArrayBuffer(4);
+  new Float32Array(buffer)[0] = value;
+  return new Uint32Array(buffer)[0] >>> 0;
+}
+
+function paintRow(fields, { bgColor, color, radius } = {}) {
+  const row = encodeStyleRecordV2(fields);
+  if (bgColor) {
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R] = f32Word(bgColor[0]);
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_G] = f32Word(bgColor[1]);
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_B] = f32Word(bgColor[2]);
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_A] = f32Word(bgColor[3]);
+  }
+  if (color) {
+    row[STYLE_V2_PAINT_WORD.COLOR_R] = f32Word(color[0]);
+    row[STYLE_V2_PAINT_WORD.COLOR_G] = f32Word(color[1]);
+    row[STYLE_V2_PAINT_WORD.COLOR_B] = f32Word(color[2]);
+    row[STYLE_V2_PAINT_WORD.COLOR_A] = f32Word(color[3]);
+  }
+  if (radius !== undefined) {
+    const r = Array.isArray(radius) ? radius : [radius, radius, radius, radius];
+    row[STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_LEFT] = f32Word(r[0]);
+    row[STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_RIGHT] = f32Word(r[1]);
+    row[STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_RIGHT] = f32Word(r[2]);
+    row[STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_LEFT] = f32Word(r[3]);
+  }
+  return row;
+}
 
 function textNode(nodeId, text) {
   return { nodeType: 3, nodeId, textContent: text };
@@ -27,11 +70,12 @@ function createRig() {
   const elC = elementNode(12, 'DIV', [textC]);
   const root = elementNode(1, 'DIV', [elA, textB, elC]);
 
-  const styles = new Map([
-    [root, { bgColor: [0.1, 0.1, 0.2, 1], radius: 4 }],
-    [elA, { bgColor: [0.8, 0.2, 0.2, 1], color: [1, 1, 1, 1] }],
-    [elC, { bgColor: [0.2, 0.8, 0.2, 1], color: [1, 1, 1, 1] }],
+  const rows = new Map([
+    [root, paintRow({ display: 'block', width: 200, height: 120 }, { bgColor: [0.1, 0.1, 0.2, 1], radius: 4 })],
+    [elA, paintRow({ display: 'block', width: 80, height: 24 }, { bgColor: [0.8, 0.2, 0.2, 1], color: [1, 1, 1, 1] })],
+    [elC, paintRow({ display: 'block', width: 80, height: 24 }, { bgColor: [0.2, 0.8, 0.2, 1], color: [1, 1, 1, 1] })],
   ]);
+  const tables = createSideTables();
   const boxes = new Map([
     [root, { x: 0, y: 0, width: 200, height: 120 }],
     [elA, { x: 10, y: 10, width: 80, height: 24 }],
@@ -58,14 +102,28 @@ function createRig() {
   };
 
   const styleResolver = {
-    styleOf: (node) => styles.get(node) || null,
+    styleOf: (node) => rows.get(node) || null,
     resolveTree() {
       counts.resolveTree += 1;
-      return true;
+      return { styles: null, stylesV2: rows, sideTables: tables, sideTablesV2: tables };
     },
-    resolveDirty() {
+    resolveDirty(nodes) {
       counts.resolveDirty += 1;
-      return true;
+      return {
+        styles: null,
+        stylesV2: rows,
+        sideTables: tables,
+        sideTablesV2: tables,
+        recomputedNodes: Array.isArray(nodes) ? nodes : [...rows.keys()],
+        recomputedCount: rows.size,
+      };
+    },
+    getStyleRecordV2(node, pseudo) {
+      if (pseudo !== undefined && pseudo !== null) return null;
+      return rows.get(node) || null;
+    },
+    getStyleRecordV2SideTables() {
+      return tables;
     },
   };
 
@@ -75,7 +133,7 @@ function createRig() {
       if (options && Array.isArray(options.dirtyNodes)) {
         layoutDirtyOrders.push(options.dirtyNodes.slice());
       }
-      return { layoutOf: (node) => boxes.get(node) || null };
+      return { layoutOf: (node) => boxes.get(node) || null, nodes: boxes };
     },
   };
 
@@ -114,7 +172,7 @@ function createRig() {
   };
 
   const runtime = createAirRuntime({
-    renderPlanMode: 'js',
+    renderPlanCore: CORE_BINDING,
     styleResolver,
     layoutEngine,
     fontEngine,
@@ -205,6 +263,8 @@ test('M50 duplicate text-node references promote the node once and keep frames c
 test('M50-r1 duplicate text refs never leave a stale snapshot key behind an equal entry count', () => {
   const rig = createRig();
   rig.root.childNodes = [rig.textA, rig.textB];
+  rig.textA.parentNode = rig.root;
+  rig.textB.parentNode = rig.root;
   assert.equal(rig.runtime.renderFrame(16).rendered, true);
 
   rig.root.childNodes = [rig.textA, rig.textA];
