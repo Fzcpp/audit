@@ -58,6 +58,11 @@
  *   内核（fresh atlas、overflowPolicy 'fail'、无 preset 页），否则回退到 JS shelf
  *   打包 oracle（createGlyphAtlas / createGlyphPageSurface）；createGlyphAtlas /
  *   addGlyph 的生产默认路径不变。
+ * - 默认内核 provider（M536）：模块级 provider（setAtlasPlanKernelProvider /
+ *   getAtlasPlanKernelProvider）让统一核心（dist-v5）在未显式传入 kernel 选项时
+ *   默认绑定 fs_atlas_plan 内核；显式 options.kernel / atlasPlanKernel / planKernel
+ *   仍然优先，显式 null 为本次调用关闭内核（回退 JS）；provider 返回无效源时
+ *   fail-closed 抛 TypeError，绝不静默回退 JS shelf 打包。
  */
 
 import {
@@ -461,7 +466,9 @@ const ATLAS_PLAN_KERNEL_SOURCE_KEYS = Object.freeze([
 // or a wasm binding (exports table, `{ exports, memory }` wrapper or Instance)
 // whose exports include the three additive `fs_atlas_plan*` functions. Returns
 // null when the source has no atlas-plan surface (e.g. the default 18-export
-// dist), which keeps the caller on the JS fallback path.
+// dist), which keeps the caller on the JS fallback path. A source that does
+// carry the surface but fails kernel construction (e.g. invalid memory) throws
+// fail-closed instead of degrading to null.
 function atlasPlanKernelFromSource(source) {
   if (source === undefined || source === null) return null;
   if (typeof source === 'function') return { plan: source };
@@ -485,37 +492,148 @@ function atlasPlanKernelFromSource(source) {
 /**
  * Feature-detect the optional atlas-plan kernel from an injected source.
  * Returns a `{ plan(request) }` facade or `null` when the source has no
- * atlas-plan surface (JS fallback).
+ * atlas-plan surface (JS fallback). A source that advertises the surface but
+ * fails kernel construction (invalid memory, malformed binding) throws the
+ * typed `AtlasPlanKernelError` instead of being swallowed into null.
  */
 export function detectAtlasPlanKernel(source) {
-  try {
-    return atlasPlanKernelFromSource(source);
-  } catch (_error) {
+  return atlasPlanKernelFromSource(source);
+}
+
+// Human-readable reason an explicitly supplied kernel source was rejected:
+// names the missing additive exports (e.g. an ABI-5 core without the
+// atlas-plan profile surface) instead of a generic type error.
+function atlasPlanSourceDefect(source) {
+  if (source === undefined || source === null) return 'source is empty';
+  if (typeof source !== 'object' && typeof source !== 'function') return `source is a ${typeof source}`;
+  const planAtlasFn = safeGet(source, 'planAtlas');
+  if (typeof planAtlasFn === 'function' && safeGet(source, 'hasAtlasPlan') !== true) {
+    const missing = safeGet(source, 'atlasPlanMissing');
+    if (missing && typeof missing.length === 'number') {
+      return `font-core adapter lacks atlas-plan exports: ${Array.from(missing).join(', ')}`;
+    }
+    return 'font-core adapter reports hasAtlasPlan=false';
+  }
+  const rawExports = safeGet(source, 'exports');
+  const exportsTable = rawExports && typeof rawExports === 'object' ? rawExports : source;
+  const missing = [];
+  for (let i = 0; i < KERNEL_ATLAS_PLAN_ABI.FUNCTIONS.length; i += 1) {
+    const name = KERNEL_ATLAS_PLAN_ABI.FUNCTIONS[i];
+    if (typeof safeGet(exportsTable, name) !== 'function') missing.push(name);
+  }
+  if (missing.length > 0 && missing.length < KERNEL_ATLAS_PLAN_ABI.FUNCTIONS.length) {
+    return `source is missing atlas-plan exports: ${missing.join(', ')}`;
+  }
+  return 'source carries no atlas-plan surface (expected plan(request), a font-core adapter with hasAtlasPlan, or wasm exports carrying fs_atlas_plan/fs_atlas_plan_output_ptr/fs_atlas_plan_output_len)';
+}
+
+// M536: module-level default atlas-plan kernel provider. `font-engine.mjs`
+// binds it for the lifetime of an assembly font engine that carries a core
+// with the `fs_atlas_plan*` surface so standalone `planGlyphAtlas` calls (and
+// atlases created without an explicit kernel option) use the Rust planner by
+// default. Explicit per-call options always win; an explicit null kernel
+// option disables the kernel for that call.
+let atlasPlanKernelProvider = null;
+
+/**
+ * Register the module-level atlas-plan kernel provider: a `{ plan }` facade,
+ * a font-core adapter (`hasAtlasPlan` + `planAtlas`), a wasm binding
+ * (`{ exports, memory }`, raw exports table or Instance), a zero-arg function
+ * returning one of those (or `null`), or `null`/`undefined` to clear.
+ * Stores the value verbatim (null/undefined normalize to null) and returns the
+ * stored value so callers can LIFO-restore by comparing
+ * `getAtlasPlanKernelProvider() === installed`.
+ */
+export function setAtlasPlanKernelProvider(provider) {
+  if (provider === null || provider === undefined) {
+    atlasPlanKernelProvider = null;
     return null;
   }
+  if (typeof provider !== 'function' && typeof provider !== 'object') {
+    throw new TypeError(
+      'glyph-atlas: atlas-plan kernel provider must be a function, binding object, adapter or null',
+    );
+  }
+  atlasPlanKernelProvider = provider;
+  return provider;
+}
+
+/** The exact value currently installed as the module atlas-plan kernel provider (or null). */
+export function getAtlasPlanKernelProvider() {
+  return atlasPlanKernelProvider;
+}
+
+/**
+ * Whether `options` explicitly carries an atlas-plan kernel/source option
+ * (`kernel` / `atlasPlanKernel` / `planKernel` or `adapter` / `fontCore` /
+ * `exports` / `instance` ...) with a defined value, including an explicit
+ * `null` disable. `createAssemblyFontEngine` uses this to decide whether it may
+ * inject its own kernel into atlas options.
+ */
+export function hasAtlasPlanKernelOption(options) {
+  if (!options || typeof options !== 'object') return false;
+  for (let i = 0; i < ATLAS_PLAN_KERNEL_OPTION_KEYS.length; i += 1) {
+    if (safeGet(options, ATLAS_PLAN_KERNEL_OPTION_KEYS[i]) !== undefined) return true;
+  }
+  for (let i = 0; i < ATLAS_PLAN_KERNEL_SOURCE_KEYS.length; i += 1) {
+    if (safeGet(options, ATLAS_PLAN_KERNEL_SOURCE_KEYS[i]) !== undefined) return true;
+  }
+  return false;
+}
+
+function resolveProviderAtlasPlanKernel() {
+  const provider = atlasPlanKernelProvider;
+  if (provider === null || provider === undefined) return null;
+  let source = provider;
+  if (typeof provider === 'function') {
+    try {
+      source = provider();
+    } catch (error) {
+      throw new TypeError(
+        `glyph-atlas: atlas-plan kernel provider threw: ${safeString(error && error.message) ?? 'unknown error'}`,
+        { cause: error },
+      );
+    }
+  }
+  if (source === null || source === undefined) return null;
+  const kernel = atlasPlanKernelFromSource(source);
+  if (!kernel) {
+    throw new TypeError(
+      `glyph-atlas: atlas-plan kernel provider returned an invalid source (${atlasPlanSourceDefect(source)})`,
+    );
+  }
+  return kernel;
 }
 
 function resolveAtlasPlanKernel(options) {
-  if (!options || typeof options !== 'object') return null;
-  for (let i = 0; i < ATLAS_PLAN_KERNEL_OPTION_KEYS.length; i += 1) {
-    const key = ATLAS_PLAN_KERNEL_OPTION_KEYS[i];
-    const raw = safeGet(options, key);
-    if (raw === undefined || raw === null) continue;
-    const kernel = atlasPlanKernelFromSource(raw);
-    if (!kernel) {
-      throw new TypeError(
-        `glyph-atlas: options.${key} is not an atlas-plan kernel (expected plan(request), a font-core adapter with hasAtlasPlan, or atlas-plan wasm exports)`,
-      );
+  if (options && typeof options === 'object') {
+    for (let i = 0; i < ATLAS_PLAN_KERNEL_OPTION_KEYS.length; i += 1) {
+      const key = ATLAS_PLAN_KERNEL_OPTION_KEYS[i];
+      const raw = safeGet(options, key);
+      // Explicit null disables the kernel (and the provider) for this call.
+      if (raw === null) return null;
+      if (raw === undefined) continue;
+      const kernel = atlasPlanKernelFromSource(raw);
+      if (!kernel) {
+        throw new TypeError(
+          `glyph-atlas: options.${key} is not an atlas-plan kernel (${atlasPlanSourceDefect(raw)})`,
+        );
+      }
+      return kernel;
     }
-    return kernel;
+    let explicitSource = false;
+    for (let i = 0; i < ATLAS_PLAN_KERNEL_SOURCE_KEYS.length; i += 1) {
+      const raw = safeGet(options, ATLAS_PLAN_KERNEL_SOURCE_KEYS[i]);
+      if (raw === undefined || raw === null) continue;
+      explicitSource = true;
+      const kernel = atlasPlanKernelFromSource(raw);
+      if (kernel) return kernel;
+    }
+    // An explicit source option wins over the provider even when it lacks the
+    // atlas-plan surface (feature-detected JS fallback for that call).
+    if (explicitSource) return null;
   }
-  for (let i = 0; i < ATLAS_PLAN_KERNEL_SOURCE_KEYS.length; i += 1) {
-    const raw = safeGet(options, ATLAS_PLAN_KERNEL_SOURCE_KEYS[i]);
-    if (raw === undefined || raw === null) continue;
-    const kernel = atlasPlanKernelFromSource(raw);
-    if (kernel) return kernel;
-  }
-  return null;
+  return resolveProviderAtlasPlanKernel();
 }
 
 function readAtlasPlanInteger(request, key, fallback, min, max, required = false) {
@@ -673,6 +791,9 @@ function planGlyphAtlasJs(normalized) {
       format: 'r8',
       maxPages,
       overflowPolicy: 'fail',
+      // The JS oracle never binds the module kernel provider: this call is the
+      // unbound reference path (M536).
+      kernel: null,
     });
     const outGlyphs = new Array(glyphs.length);
     let placedCount = 0;
@@ -769,7 +890,12 @@ function planGlyphAtlasJs(normalized) {
  *
  * Options may carry the kernel source as `kernel` / `atlasPlanKernel` /
  * `planKernel`, or as `adapter` / `fontCore` / `exports` / `instance` etc.
- * (feature-detected; a source without the atlas-plan surface falls back to JS).
+ * (feature-detected; a source without the atlas-plan surface falls back to JS
+ * for that call). When no kernel/source option is supplied, the module-level
+ * provider installed via `setAtlasPlanKernelProvider` supplies the kernel; an
+ * explicit `null` kernel option disables the kernel for this call. A provider
+ * that returns an invalid source throws a TypeError (fail-closed, never a
+ * silent JS fallback).
  */
 export function planGlyphAtlas(request, options = {}) {
   const normalized = normalizeAtlasPlanRequest(request);
@@ -836,8 +962,9 @@ export function createGlyphAtlas(options = {}) {
     throw new RangeError(`unknown overflowPolicy "${safeString(overflowPolicy) ?? typeof overflowPolicy}" (expected 'fail' or 'evict-lru')`);
   }
 
-  // M404 RES-1: feature-detect an optional atlas-plan kernel injected through
-  // options (kernel / atlasPlanKernel / adapter / fontCore / exports ...).
+  // M404 RES-1 / M536: feature-detect an optional atlas-plan kernel injected
+  // through options (kernel / atlasPlanKernel / adapter / fontCore / exports
+  // ...), or resolved from the module-level provider bound by the font engine.
   // Without an atlas-plan surface the atlas stays on the JS shelf packing path.
   const planKernel = resolveAtlasPlanKernel(opts);
 

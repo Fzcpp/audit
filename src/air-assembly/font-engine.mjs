@@ -102,7 +102,14 @@
 
 import { createFontShaper } from '../air-font/font-shaper.mjs';
 import { createFontCoreAdapter, FONT_CORE_ERROR } from '../air-font/font-core-adapter.mjs';
-import { createGlyphAtlas, emitGlyphQuads as emitGlyphQuadsImpl } from '../air-font/glyph-atlas.mjs';
+import {
+  createGlyphAtlas,
+  detectAtlasPlanKernel,
+  emitGlyphQuads as emitGlyphQuadsImpl,
+  getAtlasPlanKernelProvider,
+  hasAtlasPlanKernelOption,
+  setAtlasPlanKernelProvider,
+} from '../air-font/glyph-atlas.mjs';
 import {
   breakOpportunities as textLayoutBreakOpportunities,
   createTextLayoutKernel,
@@ -1186,9 +1193,82 @@ export function createAssemblyFontEngine(options = {}) {
   }
 
   let atlas = options.atlas && typeof options.atlas === 'object' ? options.atlas : null;
+
+  // M536: default atlas-plan kernel binding. When this engine's own unified-core
+  // binding (shaperExports / unifiedCore / textLayoutExports / layoutExports, or
+  // the shaper's exports/adapter) carries the additive `fs_atlas_plan*` surface,
+  // the atlas created below plans through the Rust kernel and the module
+  // provider is bound for the engine lifetime so standalone `planGlyphAtlas`
+  // calls use the same kernel. A binding without the surface leaves both the
+  // atlas and the module provider on the JS path; an explicit
+  // `options.atlasPlanKernel` (`null` disables) controls the binding directly.
+  function resolveAtlasPlanKernelSource() {
+    if (options.atlasPlanKernel !== undefined) {
+      if (options.atlasPlanKernel === null) return null;
+      const explicit = detectAtlasPlanKernel(options.atlasPlanKernel);
+      if (explicit === null) {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+          'createAssemblyFontEngine: options.atlasPlanKernel is not an atlas-plan kernel (expected plan(request), a font-core adapter with hasAtlasPlan, or wasm exports carrying fs_atlas_plan/fs_atlas_plan_output_ptr/fs_atlas_plan_output_len)',
+        );
+      }
+      return explicit;
+    }
+    const unified = options.unifiedCore && typeof options.unifiedCore === 'object' ? options.unifiedCore : null;
+    const candidates = [
+      [options.shaperExports, null],
+      [options.textLayoutExports, null],
+      [options.layoutExports, null],
+      [unified, null],
+      [shaper && shaper.exports, shaper && shaper.memory],
+      [shaper && shaper.adapter, null],
+    ];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const candidate = candidates[i][0];
+      const memoryHint = candidates[i][1];
+      if (!candidate || typeof candidate !== 'object') continue;
+      const wrapped = candidate.exports && typeof candidate.exports === 'object'
+        && typeof candidate.fs_atlas_plan !== 'function'
+        ? candidate.exports
+        : candidate;
+      const memory = memoryHint
+        || (candidate.memory && typeof candidate.memory === 'object' ? candidate.memory : null)
+        || (wrapped.memory && typeof wrapped.memory === 'object' ? wrapped.memory : null);
+      const binding = { exports: wrapped, memory };
+      // A source carrying the fs_atlas_plan* surface but failing kernel binding
+      // fails closed (typed error propagates); a source without the surface
+      // keeps the JS path.
+      const kernel = detectAtlasPlanKernel(binding);
+      if (kernel !== null) return kernel;
+    }
+    return null;
+  }
+
+  let atlasPlanKernelFacade = null;
+  try {
+    atlasPlanKernelFacade = resolveAtlasPlanKernelSource();
+  } catch (err) {
+    if (ownsShaper && typeof shaper.dispose === 'function') shaper.dispose();
+    if (err && err.name === 'AirAssemblyError') throw err;
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      `createAssemblyFontEngine: failed to resolve atlas-plan kernel: ${errorMessage(err)}`,
+      { cause: err },
+    );
+  }
   if (!atlas) {
+    const rawAtlasOptions = options.atlasOptions && typeof options.atlasOptions === 'object' ? options.atlasOptions : {};
+    let atlasOptions = rawAtlasOptions;
+    if (!hasAtlasPlanKernelOption(rawAtlasOptions)) {
+      if (atlasPlanKernelFacade !== null) {
+        atlasOptions = { ...rawAtlasOptions, atlasPlanKernel: atlasPlanKernelFacade };
+      } else if (options.atlasPlanKernel === null) {
+        // Explicit per-engine disable: the atlas never binds the module provider.
+        atlasOptions = { ...rawAtlasOptions, atlasPlanKernel: null };
+      }
+    }
     try {
-      atlas = createGlyphAtlas(options.atlasOptions && typeof options.atlasOptions === 'object' ? options.atlasOptions : {});
+      atlas = createGlyphAtlas(atlasOptions);
     } catch (err) {
       if (ownsShaper && typeof shaper.dispose === 'function') shaper.dispose();
       throw airAssemblyError(
@@ -1196,6 +1276,29 @@ export function createAssemblyFontEngine(options = {}) {
         `createAssemblyFontEngine: failed to create glyph atlas: ${errorMessage(err)}`,
         { cause: err },
       );
+    }
+  }
+
+  // Provider lifecycle state (installed once just before the engine is
+  // returned, restored by dispose() with an identity guard so nested engines
+  // and test sentinels are never clobbered).
+  let atlasPlanProviderInstalled = false;
+  let atlasPlanProviderInstalledValue = null;
+  let atlasPlanProviderPrevious = null;
+
+  function restoreAtlasPlanKernelProvider() {
+    if (!atlasPlanProviderInstalled) return;
+    const installed = atlasPlanProviderInstalledValue;
+    const previous = atlasPlanProviderPrevious;
+    atlasPlanProviderInstalled = false;
+    atlasPlanProviderInstalledValue = null;
+    atlasPlanProviderPrevious = null;
+    try {
+      if (getAtlasPlanKernelProvider() === installed) {
+        setAtlasPlanKernelProvider(previous ?? null);
+      }
+    } catch (_atlasPlanProviderRestoreError) {
+      // Best-effort teardown.
     }
   }
 
@@ -2505,31 +2608,48 @@ export function createAssemblyFontEngine(options = {}) {
     dispose() {
       if (disposed) return { disposed: true, alreadyDisposed: true };
       disposed = true;
-      if (textLayoutKernelFacade && typeof textLayoutKernelFacade.dispose === 'function') {
-        try {
-          textLayoutKernelFacade.dispose();
-        } catch (_kernelError) {
-          // Best-effort session release.
+      try {
+        if (textLayoutKernelFacade && typeof textLayoutKernelFacade.dispose === 'function') {
+          try {
+            textLayoutKernelFacade.dispose();
+          } catch (_kernelError) {
+            // Best-effort session release.
+          }
         }
-      }
-      textLayoutKernelFacade = null;
-      if (atlas && typeof atlas.clear === 'function') {
-        try {
-          atlas.clear();
-        } catch (_clearError) {
-          // Best-effort cleanup.
+        textLayoutKernelFacade = null;
+        if (atlas && typeof atlas.clear === 'function') {
+          try {
+            atlas.clear();
+          } catch (_clearError) {
+            // Best-effort cleanup.
+          }
         }
-      }
-      if (ownsShaper && typeof shaper.dispose === 'function') {
-        try {
-          shaper.dispose();
-        } catch (_shaperError) {
-          // Best-effort cleanup.
+        if (ownsShaper && typeof shaper.dispose === 'function') {
+          try {
+            shaper.dispose();
+          } catch (_shaperError) {
+            // Best-effort cleanup.
+          }
         }
+      } finally {
+        // M536: restore the module atlas-plan provider even if a teardown step
+        // above throws (identity-guarded so newer engines keep their provider).
+        restoreAtlasPlanKernelProvider();
       }
       return { disposed: true, alreadyDisposed: false };
     },
   };
+
+  // M536: bind the module atlas-plan provider for the engine lifetime only after
+  // every fallible construction step has completed, so a constructor failure can
+  // never leak the module-level provider. dispose() restores the previous value.
+  if (atlasPlanKernelFacade !== null && options.atlasPlanKernel === undefined) {
+    const installedProvider = () => atlasPlanKernelFacade;
+    atlasPlanProviderPrevious = getAtlasPlanKernelProvider();
+    const installed = setAtlasPlanKernelProvider(installedProvider);
+    atlasPlanProviderInstalledValue = installed === undefined ? null : installed;
+    atlasPlanProviderInstalled = true;
+  }
   return fontEngine;
 }
 
