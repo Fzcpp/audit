@@ -9,18 +9,19 @@
 // `air_style_value_parse_gradient`).
 //
 // Coverage:
-//  1. Public surface parity (f32 tolerance 1e-5) between unbound oracle runs and
-//     adapter-bound runs over >25 position / size / object-position / length inputs
-//     (px, %, em, rem, vw, vh, ch, calc/min/clamp, keywords, edge offsets, cover /
-//     contain / auto, multi-layer lists, and invalid CSS strings).
+//  1. Public surface parity (f32 tolerance 1e-5) between expected oracle values
+//     and adapter-bound runs over >25 position / size / object-position / length
+//     inputs (px, %, em, rem, vw, vh, ch, calc/min/clamp, keywords, edge offsets,
+//     cover / contain / auto, multi-layer lists, and invalid CSS strings), plus
+//     fail-closed unbound checks for image-resources position/length parsing.
 //  2. Kernel spy counters prove the parse exports are called when bound and never
 //     called when unbound (provider null or a provider function returning null).
 //     Also proves the canonical-string memo never serves cached oracle strings
 //     while a provider is bound and is not poisoned for unbound runs.
-//  3. Fail-closed: status 11 (`OOB`) and throwing stubs on each routed kernel
-//     parse export propagate typed `ValueCoreAdapterError` out of the exported
-//     entry points instead of degrading to fallback size/position specs, centered
-//     object-position offsets, or null geometry records.
+//  3. Fail-closed: unbound adapter and status 11 (`OOB`) / throwing stubs on each
+//     routed kernel parse export propagate typed `ValueCoreAdapterError` out of
+//     the exported entry points instead of degrading to fallback size/position
+//     specs, centered object-position offsets, or null geometry records.
 //  4. Source hygiene: module export lists unchanged, 0 `node:` imports, LF only.
 
 import test from 'node:test';
@@ -33,6 +34,8 @@ import {
   parseGradient,
   parseLength,
   parseObjectPosition,
+  resolveLength,
+  splitValueTokens,
 } from '../../src/air-style/values.mjs';
 import {
   createValueCoreAdapter,
@@ -141,6 +144,19 @@ function makeFaultExports(faultName, faultImpl, counts = zeroCounts()) {
 }
 
 const INITIAL_PROVIDER = getValueCoreAdapterProvider();
+let boundCoreAdapter = null;
+
+test.before(() => {
+  const coreBytes = readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+  const coreInstance = new WebAssembly.Instance(new WebAssembly.Module(coreBytes), {});
+  boundCoreAdapter = createValueCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+  setValueCoreAdapterProvider(boundCoreAdapter);
+});
+
+test.after(() => {
+  setValueCoreAdapterProvider(INITIAL_PROVIDER);
+  assert.equal(getValueCoreAdapterProvider(), INITIAL_PROVIDER);
+});
 
 function withProvider(provider, fn) {
   const previous = getValueCoreAdapterProvider();
@@ -153,8 +169,13 @@ function withProvider(provider, fn) {
 }
 
 test.afterEach(() => {
-  setValueCoreAdapterProvider(INITIAL_PROVIDER);
+  setValueCoreAdapterProvider(boundCoreAdapter);
 });
+
+function isUnboundValueCoreError(err) {
+  return err instanceof ValueCoreAdapterError
+    && err.reason === 'value-core-adapter-unbound';
+}
 
 function assertParity(actual, expected, label, path = '') {
   const where = path ? `${label}.${path}` : label;
@@ -289,6 +310,223 @@ function runCase(entry) {
   }
 }
 
+// Test-side values.mjs oracle for image-resources object-position geometry
+// (production image-resources.mjs is kernel-only since M565; this oracle is
+// used ONLY as an expected-value source inside tests, never as a src fallback).
+const POSITION_KEYWORDS = new Set(['left', 'right', 'top', 'bottom', 'center', 'start', 'end']);
+
+function oracleKeywordPercent(keyword, axis) {
+  const t = String(keyword).trim().toLowerCase();
+  if (t === 'center') return 0.5;
+  if (axis === 'x') {
+    if (t === 'left' || t === 'start') return 0;
+    if (t === 'right' || t === 'end') return 1;
+    return null;
+  }
+  if (t === 'top' || t === 'start') return 0;
+  if (t === 'bottom' || t === 'end') return 1;
+  return null;
+}
+
+function oracleLengthSpec(len, freeSpace) {
+  if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+  if (len.unit === '%') return { percent: len.value / 100 };
+  const resolved = resolveLength(len, { percentBase: freeSpace, viewport: { width: 0, height: 0 } });
+  return resolved === null || !Number.isFinite(resolved) ? null : { px: resolved };
+}
+
+function oracleAxisSpec(token, axis, freeSpace) {
+  const text = String(token).trim();
+  const lower = text.toLowerCase();
+  if (POSITION_KEYWORDS.has(lower)) {
+    const pct = oracleKeywordPercent(lower, axis);
+    return pct === null ? null : { percent: pct };
+  }
+  return oracleLengthSpec(parseLength(text), freeSpace);
+}
+
+function oracleEdgeSpec(keyword, axis, offsetLen, freeSpace) {
+  const basePct = oracleKeywordPercent(keyword, axis);
+  if (basePct === null) return null;
+  const offset = oracleLengthSpec(offsetLen, freeSpace);
+  if (!offset) return null;
+  const fromEnd = basePct === 1;
+  if (offset.percent !== undefined) return { percent: fromEnd ? 1 - offset.percent : offset.percent };
+  return fromEnd ? { percent: 1, px: -offset.px } : { px: offset.px };
+}
+
+function oracleSpecsFromCanonical(canonical, freeX, freeY) {
+  if (typeof canonical !== 'string' || !canonical.trim()) return null;
+  const tokens = splitValueTokens(canonical.trim());
+  if (tokens.some((token) => token.endsWith(','))) return null;
+  if (tokens.length === 2) {
+    const xSpec = oracleAxisSpec(tokens[0], 'x', freeX);
+    const ySpec = oracleAxisSpec(tokens[1], 'y', freeY);
+    return xSpec && ySpec ? { xSpec, ySpec } : null;
+  }
+  if (tokens.length !== 3 && tokens.length !== 4) return null;
+  let xSpec = null;
+  let ySpec = null;
+  let i = 0;
+  while (i < tokens.length) {
+    const keyword = tokens[i].trim().toLowerCase();
+    if (keyword === 'center') return null;
+    const isX = keyword === 'left' || keyword === 'right';
+    const isY = keyword === 'top' || keyword === 'bottom';
+    if (!isX && !isY) return null;
+    const axis = isX ? 'x' : 'y';
+    const free = isX ? freeX : freeY;
+    let spec = oracleAxisSpec(keyword, axis, free);
+    let consumed = 1;
+    if (spec && i + 1 < tokens.length) {
+      const offsetLen = parseLength(tokens[i + 1]);
+      if (offsetLen && offsetLen.unit !== 'auto' && offsetLen.unit !== 'none') {
+        spec = oracleEdgeSpec(keyword, axis, offsetLen, free);
+        consumed = 2;
+      }
+    }
+    if (!spec) return null;
+    if (axis === 'x') {
+      if (xSpec) return null;
+      xSpec = spec;
+    } else {
+      if (ySpec) return null;
+      ySpec = spec;
+    }
+    i += consumed;
+  }
+  return xSpec && ySpec ? { xSpec, ySpec } : null;
+}
+
+function oracleSpecForComponent(raw, axis, freeSpace) {
+  if (raw === undefined || raw === null) return null;
+  const text = String(raw).trim();
+  if (text === '') return null;
+  const lower = text.replace(/\s+/g, ' ').toLowerCase();
+  if (POSITION_KEYWORDS.has(lower)) {
+    const pct = oracleKeywordPercent(lower, axis);
+    return pct === null ? 'invalid' : { percent: pct };
+  }
+  const parts = splitValueTokens(text);
+  if (parts.length !== 1) {
+    const edge = parts[0] ? parts[0].trim().toLowerCase() : '';
+    if (parts.length === 2 && oracleKeywordPercent(edge, axis) !== null) {
+      const offsetLen = parseLength(parts[1]);
+      if (!offsetLen || offsetLen.unit === 'auto' || offsetLen.unit === 'none') return 'invalid';
+      return oracleEdgeSpec(edge, axis, offsetLen, freeSpace) || 'invalid';
+    }
+    return 'invalid';
+  }
+  const len = parseLength(parts[0]);
+  if (!len || len.unit === 'auto' || len.unit === 'none') return 'invalid';
+  return oracleLengthSpec(len, freeSpace) || 'invalid';
+}
+
+function oracleSpecToOffset(spec, freeSpace) {
+  const percent = spec && spec.percent !== undefined && spec.percent !== null ? Number(spec.percent) : 0;
+  const px = spec && spec.px !== undefined && spec.px !== null ? Number(spec.px) : 0;
+  const result = (Number.isFinite(percent) ? percent : 0) * freeSpace + (Number.isFinite(px) ? px : 0);
+  return Number.isFinite(result) ? result : 0;
+}
+
+function oracleObjectPositionOffsets(position, cw, ch, iw, ih) {
+  const freeX = cw - iw;
+  const freeY = ch - ih;
+  const fallback = { x: freeX / 2, y: freeY / 2 };
+  if (position === undefined || position === null) return fallback;
+  let specs = null;
+  if (Array.isArray(position)) {
+    const tokens = position
+      .map((t) => (t === undefined || t === null ? '' : String(t)))
+      .filter((t) => t.trim() !== '');
+    if (tokens.length === 0) return fallback;
+    const canonical = parseBackgroundPosition(tokens.join(' '));
+    specs = canonical === null ? null : oracleSpecsFromCanonical(canonical, freeX, freeY);
+  } else if (typeof position === 'object') {
+    const xRaw = position.x !== undefined ? position.x : position[0];
+    const yRaw = position.y !== undefined ? position.y : position[1];
+    const xSpec = oracleSpecForComponent(xRaw, 'x', freeX);
+    const ySpec = oracleSpecForComponent(yRaw, 'y', freeY);
+    if (xSpec === 'invalid' || ySpec === 'invalid') return fallback;
+    return {
+      x: xSpec ? oracleSpecToOffset(xSpec, freeX) : freeX / 2,
+      y: ySpec ? oracleSpecToOffset(ySpec, freeY) : freeY / 2,
+    };
+  } else if (typeof position === 'string') {
+    const trimmed = position.trim();
+    if (!trimmed) return fallback;
+    const canonical = parseBackgroundPosition(trimmed);
+    specs = canonical === null ? null : oracleSpecsFromCanonical(canonical, freeX, freeY);
+  } else {
+    return fallback;
+  }
+  if (!specs) return fallback;
+  return {
+    x: specs.xSpec ? oracleSpecToOffset(specs.xSpec, freeX) : freeX / 2,
+    y: specs.ySpec ? oracleSpecToOffset(specs.ySpec, freeY) : freeY / 2,
+  };
+}
+
+function oracleFitContain(text) {
+  const content = { x: 0, y: 0, w: 300, h: 200 };
+  const natural = { width: 120, height: 80 };
+  const scale = Math.min(content.w / natural.width, content.h / natural.height);
+  const w = natural.width * scale;
+  const h = natural.height * scale;
+  const offsets = oracleObjectPositionOffsets(text, content.w, content.h, w, h);
+  const x = content.x + offsets.x;
+  const y = content.y + offsets.y;
+  const clipW = Math.max(0, Math.min(x + w, content.x + content.w) - Math.max(x, content.x));
+  const clipH = Math.max(0, Math.min(y + h, content.y + content.h) - Math.max(y, content.y));
+  const visibleRect = {
+    x: Math.max(0, Math.min(x, content.x + content.w)),
+    y: Math.max(0, Math.min(y, content.y + content.h)),
+    w: clipW,
+    h: clipH,
+  };
+  const cropLeft = Math.max(0, content.x - x);
+  const cropTop = Math.max(0, content.y - y);
+  const cropRight = Math.max(0, x + w - (content.x + content.w));
+  const cropBottom = Math.max(0, y + h - (content.y + content.h));
+  return {
+    fit: 'contain',
+    broken: false,
+    concreteRect: { x, y, w, h },
+    rect: visibleRect,
+    visibleRect,
+    clipRect: { ...content },
+    contentRect: { ...content },
+    naturalSize: { ...natural },
+    uvFractions: [
+      Math.min(1, Math.max(0, cropLeft / w)),
+      Math.min(1, Math.max(0, cropTop / h)),
+      Math.min(1, Math.max(0, 1 - cropRight / w)),
+      Math.min(1, Math.max(0, 1 - cropBottom / h)),
+    ],
+    crop: { left: cropLeft, top: cropTop, right: cropRight, bottom: cropBottom },
+    imageRendering: 'auto',
+    sampling: 'linear',
+    filter: 'linear',
+    paddingBox: null,
+    borderRadius: null,
+  };
+}
+
+function runExpectedCase(entry) {
+  if (entry.kind !== 'objectPosition') {
+    return withProvider(null, () => runCase(entry));
+  }
+  const offsets = oracleObjectPositionOffsets(entry.text, 300, 200, 120, 80);
+  const offsetsArray = oracleObjectPositionOffsets([entry.text, 'center'], 300, 200, 120, 80);
+  const offsetsObject = oracleObjectPositionOffsets({ x: entry.text, y: '25%' }, 300, 200, 120, 80);
+  return {
+    offsets,
+    offsetsArray,
+    offsetsObject,
+    fit: oracleFitContain(entry.text),
+  };
+}
+
 test('M548 source surface: exact export lists, no node: imports, LF endings, wasm exports present', () => {
   assert.deepEqual(Object.keys(backgroundGeometry).sort(), [
     'KERNEL_BG_GEOMETRY_SOURCE',
@@ -348,20 +586,36 @@ test('M548 parity: >25 position/size/objectPosition/length inputs bound vs unbou
   const spyExports = makeSpyExports(counts);
   const adapter = createValueCoreAdapter({ exports: spyExports, memory: realExports.memory });
   const binding = { exports: spyExports, memory: realExports.memory };
+  const expectedResults = PARITY_CASES.map((entry) => runExpectedCase(entry));
 
-  // Unbound with explicit null provider: oracle runs, zero kernel calls.
-  const unboundResults = withProvider(null, () => {
+  // Unbound with explicit null provider: image-resources object-position fails
+  // closed with ValueCoreAdapterError (no JS parser fallback); background-geometry
+  // entry/px paths keep their JS oracle with zero kernel calls.
+  withProvider(null, () => {
     const start = totalSpyCount(counts);
-    const out = PARITY_CASES.map((entry) => runCase(entry));
+    for (let i = 0; i < PARITY_CASES.length; i += 1) {
+      if (PARITY_CASES[i].kind === 'objectPosition') {
+        assert.throws(() => runCase(PARITY_CASES[i]), isUnboundValueCoreError);
+        assert.throws(
+          () => resolveObjectPositionOffsets(PARITY_CASES[i].text, 300, 200, 120, 80),
+          (err) => isUnboundValueCoreError(err) && err.operation === 'parseBackgroundPosition',
+        );
+      } else {
+        assertParity(runCase(PARITY_CASES[i]), expectedResults[i], `unbound-null[${i}]`);
+      }
+    }
     assert.equal(totalSpyCount(counts) - start, 0, 'unbound run must not call kernel parse exports');
-    return out;
   });
 
-  // Unbound with a provider function returning null: still oracle, zero kernel calls.
+  // Unbound with a provider function returning null: same fail-closed behavior, zero kernel calls.
   withProvider(() => null, () => {
     const start = totalSpyCount(counts);
     for (let i = 0; i < PARITY_CASES.length; i += 1) {
-      assertParity(runCase(PARITY_CASES[i]), unboundResults[i], `provider-null[${i}]`);
+      if (PARITY_CASES[i].kind === 'objectPosition') {
+        assert.throws(() => runCase(PARITY_CASES[i]), isUnboundValueCoreError);
+      } else {
+        assertParity(runCase(PARITY_CASES[i]), expectedResults[i], `provider-null[${i}]`);
+      }
     }
     assert.equal(totalSpyCount(counts) - start, 0, 'null-returning provider must not call kernel');
   });
@@ -371,7 +625,7 @@ test('M548 parity: >25 position/size/objectPosition/length inputs bound vs unbou
     const start = totalSpyCount(counts);
     for (let i = 0; i < PARITY_CASES.length; i += 1) {
       const label = `${PARITY_CASES[i].kind}(${PARITY_CASES[i].text})`;
-      assertParity(runCase(PARITY_CASES[i]), unboundResults[i], label);
+      assertParity(runCase(PARITY_CASES[i]), expectedResults[i], label);
     }
     assert.ok(
       totalSpyCount(counts) - start > 0,
@@ -386,7 +640,7 @@ test('M548 parity: >25 position/size/objectPosition/length inputs bound vs unbou
   withProvider(binding, () => {
     for (let i = 0; i < PARITY_CASES.length; i += 1) {
       const label = `binding:${PARITY_CASES[i].kind}(${PARITY_CASES[i].text})`;
-      assertParity(runCase(PARITY_CASES[i]), unboundResults[i], label);
+      assertParity(runCase(PARITY_CASES[i]), expectedResults[i], label);
     }
   });
   assert.ok(counts.air_style_value_parse_background_position > 0, 'background-position kernel called');
@@ -426,6 +680,16 @@ test('M548 routing: inner parseLength calls and canonical memo bypass route thro
     const nodeUnbound = withProvider(null, () => backgroundGeometryForNode(resolver, {}, null, { layerCount: 2, viewport: CTX.viewport }));
     const nodeBound = withProvider(binding, () => backgroundGeometryForNode(resolver, {}, null, { layerCount: 2, viewport: CTX.viewport }));
     assertParity(nodeBound, nodeUnbound, 'backgroundGeometryForNode');
+    // Routing background-position/length inside resolveObjectFitConcrete fails closed unbound.
+    assert.throws(
+      () => withProvider(null, () => resolveObjectFitConcrete({
+        fit: 'contain',
+        position: entries[0][1],
+        contentRect: { x: 0, y: 0, w: 300, h: 200 },
+        natural: { width: 120, height: 80 },
+      })),
+      isUnboundValueCoreError,
+    );
   }
 
   // Insets exercise parseLength on em/rem/%/px/vw/vh tokens via lengthFromToken.
@@ -451,12 +715,21 @@ test('M548 routing: inner parseLength calls and canonical memo bypass route thro
   assertParity(withProvider(null, () => parseBackgroundPositionEntry(text)), oracleEntry, 'unbound-after-bound');
 
   // image-resources component objects go straight to parseLength (not background-position).
+  // Unbound now fails closed with ValueCoreAdapterError on parseLength instead of JS fallback.
   counts.air_style_value_parse_length = 0;
   counts.air_style_value_parse_background_position = 0;
   const comp = { x: 'calc(10px + 5%)', y: '2em' };
-  const objUnbound = withProvider(null, () => resolveObjectPositionOffsets(comp, 300, 200, 120, 80));
+  const startUnbound = totalSpyCount(counts);
+  withProvider(null, () => {
+    assert.throws(
+      () => resolveObjectPositionOffsets(comp, 300, 200, 120, 80),
+      (err) => isUnboundValueCoreError(err) && err.operation === 'parseLength',
+    );
+  });
+  assert.equal(totalSpyCount(counts) - startUnbound, 0, 'unbound component failure must not call kernel');
+  const objExpected = oracleObjectPositionOffsets(comp, 300, 200, 120, 80);
   const objBound = withProvider(binding, () => resolveObjectPositionOffsets(comp, 300, 200, 120, 80));
-  assertParity(objBound, objUnbound, 'objectPosition-component');
+  assertParity(objBound, objExpected, 'objectPosition-component');
   assert.ok(counts.air_style_value_parse_length >= 2, 'component lengths must route through kernel parseLength');
   assert.equal(counts.air_style_value_parse_background_position, 0, 'component path does not parse whole-string position');
 
@@ -579,8 +852,8 @@ test('M548 fail-closed: status 11 or throw on parseLength raises ValueCoreAdapte
   });
 });
 
-test('M548 cleanup: provider restored to pre-test value after all tests', () => {
-  assert.equal(getValueCoreAdapterProvider(), INITIAL_PROVIDER);
+test('M548 cleanup: provider restored to bound adapter between tests and pre-test value after all tests', () => {
+  assert.equal(getValueCoreAdapterProvider(), boundCoreAdapter);
   assert.equal(typeof parseBackgroundPosition, 'function');
   assert.equal(typeof parseBackgroundSize, 'function');
   assert.equal(typeof parseLength, 'function');

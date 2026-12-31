@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   normalizeObjectFitKeyword,
@@ -10,6 +11,26 @@ import {
   resolveSvgIntrinsicSize,
   normalizeImageDescriptors,
 } from '../../src/air-assembly/image-resources.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const PRIOR_PROVIDER = getValueCoreAdapterProvider();
+let boundAdapter = null;
+
+test.before(() => {
+  const wasmBytes = readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {});
+  boundAdapter = createValueCoreAdapter({ exports: instance.exports, memory: instance.exports.memory });
+  setValueCoreAdapterProvider(boundAdapter);
+});
+
+test.after(() => {
+  setValueCoreAdapterProvider(PRIOR_PROVIDER);
+  assert.equal(getValueCoreAdapterProvider(), PRIOR_PROVIDER);
+});
 
 test('normalizeObjectFitKeyword maps all five modes and degrades unknown to fill', () => {
   assert.equal(normalizeObjectFitKeyword('fill'), 'fill');
