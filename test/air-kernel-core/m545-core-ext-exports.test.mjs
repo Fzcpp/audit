@@ -1,4 +1,4 @@
-// M545: dist-v5 links values-parse-ext (9 exports) and inline-parse-ext
+// M545/M142: dist-v5 links values-parse-ext (9 + 24 VALABI = 33 exports) and inline-parse-ext
 // (3 exports) under existing caps 0x7ffffffe, and drops the clip test probe
 // air_style_clip_parse_box_kind (moved to default-off clip-parse-box-probe).
 // Pure Node, self-contained: reads committed dist-v5/audit_core.wasm.
@@ -33,6 +33,34 @@ const EXT_VALUE_EXPORTS = Object.freeze([
   'air_style_value_parse_clip_path',
   'air_style_value_parse_animation_shorthand',
   'air_style_value_parse_transition_shorthand',
+]);
+
+// M142 VALABI: the 24 additive value-kernel exports linked into dist-v5.
+const VALABI_VALUE_EXPORTS = Object.freeze([
+  'air_style_value_evaluate_calc',
+  'air_style_value_resolve_length',
+  'air_style_value_resolve_vars',
+  'air_style_value_expand_shorthand',
+  'air_style_value_decompose_affine_percent_calc',
+  'air_style_value_parse_background_image_layers',
+  'air_style_value_parse_keyframes',
+  'air_style_value_resolve_clip_path',
+  'air_style_value_serialize_animation_shorthand',
+  'air_style_value_serialize_transition_shorthand',
+  'air_style_value_evaluate_timing_function',
+  'air_style_value_sample_animation_progress',
+  'air_style_value_is_valid_mix_blend_mode',
+  'air_style_value_is_valid_isolation',
+  'air_style_value_is_valid_text_decoration',
+  'air_style_value_normalize_grid_line',
+  'air_style_value_parse_alignment_keyword',
+  'air_style_value_parse_animation_longhands',
+  'air_style_value_parse_transition_longhands',
+  'air_style_value_parse_flex_basis',
+  'air_style_value_parse_font_variant_numeric',
+  'air_style_value_parse_css_content',
+  'air_style_value_parse_grid_auto_flow',
+  'air_style_value_parse_grid_track_list',
 ]);
 
 const EXT_INLINE_EXPORTS = Object.freeze([
@@ -79,16 +107,16 @@ function readResultText(ex) {
   return new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ptr, len));
 }
 
-test('dist-v5 export surface matches pins: 300 total / 297 fns / 77 style, probe absent, 12 ext present', () => {
+test('dist-v5 export surface matches pins: 322 total / 321 fns / 101 style, probe absent, 33 value ext present', () => {
   const ex = instantiate();
   const moduleExports = WebAssembly.Module.exports(new WebAssembly.Module(WASM_BYTES));
   const allNames = moduleExports.map((entry) => entry.name);
   const fnNames = moduleExports.filter((entry) => entry.kind === 'function').map((entry) => entry.name);
   const styleNames = fnNames.filter((name) => name.startsWith('air_style_'));
 
-  assert.equal(allNames.length, 298);
-  assert.equal(fnNames.length, 297);
-  assert.equal(styleNames.length, 77);
+  assert.equal(allNames.length, 322);
+  assert.equal(fnNames.length, 321);
+  assert.equal(styleNames.length, 101);
   assert.ok(ex.memory instanceof WebAssembly.Memory);
   assert.equal(ex.__data_end, undefined, '__data_end global export stripped');
   assert.equal(ex.__heap_base, undefined, '__heap_base global export stripped');
@@ -103,17 +131,17 @@ test('dist-v5 export surface matches pins: 300 total / 297 fns / 77 style, probe
 
   const gateV5Names = coreGate.EXPECTED_EXPORTS_V5.map((entry) => (typeof entry === 'string' ? entry : entry.name));
   assertSameSet(gateV5Names, allNames, 'core-gate EXPECTED_EXPORTS_V5');
-  assert.equal(coreGate.EXPECTED_EXPORT_COUNT_V5, 298);
-  assert.equal(coreGate.ABI_PROFILES[5].functionCount, 297);
+  assert.equal(coreGate.EXPECTED_EXPORT_COUNT_V5, 322);
+  assert.equal(coreGate.ABI_PROFILES[5].functionCount, 321);
 
   assertSameSet(wxLoader.AUDIT_CORE_V5_EXPORTS, allNames, 'wx AUDIT_CORE_V5_EXPORTS');
   assertSameSet(wxLoader.AUDIT_CORE_V5_REQUIRED_EXPORTS, [...fnNames, 'memory'], 'wx AUDIT_CORE_V5_REQUIRED_EXPORTS');
-  assert.equal(wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS.length, 95);
-  assert.equal(new Set(wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS).size, 95);
+  assert.equal(wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS.length, 119);
+  assert.equal(new Set(wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS).size, 119);
   for (const name of wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS) {
     assert.ok(fnNames.includes(name), `dist-v5 must export additive v5 symbol ${name}`);
   }
-  for (const name of [...EXT_VALUE_EXPORTS, ...EXT_INLINE_EXPORTS]) {
+  for (const name of [...EXT_VALUE_EXPORTS, ...VALABI_VALUE_EXPORTS, ...EXT_INLINE_EXPORTS]) {
     assert.ok(wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS.includes(name), `additive list must include ext export ${name}`);
   }
   assert.ok(!wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS.includes('air_style_clip_parse_box_kind'));
@@ -122,7 +150,7 @@ test('dist-v5 export surface matches pins: 300 total / 297 fns / 77 style, probe
   assertSameSet(profile.allNames, allNames, 'package-gate allNames');
   assertSameSet(profile.requiredNames, [...fnNames, 'memory'], 'package-gate requiredNames');
 
-  for (const name of [...EXT_VALUE_EXPORTS, ...EXT_INLINE_EXPORTS]) {
+  for (const name of [...EXT_VALUE_EXPORTS, ...VALABI_VALUE_EXPORTS, ...EXT_INLINE_EXPORTS]) {
     assert.equal(typeof ex[name], 'function', `${name} must be exported`);
     assert.ok(CORE_FUNCTION_EXPORTS_V5.includes(name), `${name} must be in CORE_FUNCTION_EXPORTS_V5`);
   }

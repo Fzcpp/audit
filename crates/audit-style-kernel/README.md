@@ -602,9 +602,9 @@ bit):
 | `values-parse` | 26 | 29 | `dist-values-parse/audit_style_kernel.wasm` |
 | `inline-parse` | 26 | 29 | `dist-inline-parse/audit_style_kernel.wasm` |
 | `clip-geometry-box` | 18 | 21 | `dist-clip-geometry-box/audit_style_kernel.wasm` |
-| `values-parse-ext` | 35 | 38 | (not committed; build on demand) |
+| `values-parse-ext` | 59 | 62 | (not committed; build on demand) |
 | `inline-parse-ext` | 29 | 32 | (not committed; build on demand) |
-| `values-parse-ext,inline-parse-ext` | 49 | 52 | `dist-values-ext/audit_style_kernel.wasm` |
+| `values-parse-ext,inline-parse-ext` | 73 | 76 | `dist-values-ext/audit_style_kernel.wasm` |
 
 Exports (stateless, thread-local last-program / last-error slot; the input
 selector text is borrowed from the shared `audit-arena` Style slot window
@@ -942,7 +942,8 @@ mission wires them).
 unit/keyword/timing codes, strides, status codes and string buffer lifetime
 for every export). Summary:
 
-`values-parse-ext` (+9 `air_style_value_parse_*` exports; shares the
+`values-parse-ext` (+33 exports: the 9 `air_style_value_parse_*` records plus
+the 24 M142 VALABI value-kernel exports; shares the
 `values-parse` input staging, result buffer `air_style_value_result_ptr/
 count/stride`, text buffer `air_style_value_text_ptr/len` and
 `air_style_value_error_code`; status codes `0` ok / `1` empty / `2` invalid
@@ -959,6 +960,30 @@ CSS / `3` bad UTF-8 / `4` limit / `11` OOB / `12` misaligned):
 | `air_style_value_parse_clip_path` | 2496 = 624 | 16-word header + 12 ClipLength (4 words) + 6 ClipValue (8 words) + 64 points x 8 words; geometry-box codes 1..5 match M514/M519; max 64 vertices |
 | `air_style_value_parse_animation_shorthand` | 64 = 16 per record | name off/len, duration/delay f32, timing off/len, iter kind/count, direction off/len, fill off/len, play-state off/len, timing kind, 0 |
 | `air_style_value_parse_transition_shorthand` | 48 = 12 per record | property off/len, duration/delay f32, timing off/len, timing kind, reserved x5 |
+| `air_style_value_evaluate_calc` | 16 = 4 | R16_F64: flags (bit0 is_length), 0, value f64 lo/hi |
+| `air_style_value_resolve_length` | 16 = 4 | R16_F64: flags=1, 0, resolved px f64 lo/hi |
+| `air_style_value_resolve_vars` | 16 = 4 | R16_STR: resolved string off/len |
+| `air_style_value_expand_shorthand` | 16 = 4 per longhand | R16_STR [keyOff, keyLen, valOff, valLen] |
+| `air_style_value_decompose_affine_percent_calc` | 24 = 6 | R24_DECOMP: 1, 0, pct f64, px f64 |
+| `air_style_value_parse_background_image_layers` | 1200 = 300 per layer | kind (1 url / 2 gradient), urlOff, urlLen, 0 + inline gradient record |
+| `air_style_value_parse_keyframes` | 24 = 6 tagged | block/frame/decl tagged stream |
+| `air_style_value_resolve_clip_path` | 24 = 6 tagged | header/scalar/point tagged stream |
+| `air_style_value_serialize_animation_shorthand` | 16 = 4 | R16_STR canonical shorthand |
+| `air_style_value_serialize_transition_shorthand` | 16 = 4 | R16_STR canonical shorthand |
+| `air_style_value_evaluate_timing_function` | 16 = 4 | R16_F64 evaluated progress |
+| `air_style_value_sample_animation_progress` | 32 = 8 | R32_SAMPLE: flags, phaseCode, 0, progress f64, iteration f64, 0 |
+| `air_style_value_is_valid_mix_blend_mode` | 16 = 4 | R16_BOOL |
+| `air_style_value_is_valid_isolation` | 16 = 4 | R16_BOOL |
+| `air_style_value_is_valid_text_decoration` | 16 = 4 | R16_BOOL |
+| `air_style_value_normalize_grid_line` | 16 = 4 | R16_STR |
+| `air_style_value_parse_alignment_keyword` | 16 = 4 | R16_STR |
+| `air_style_value_parse_animation_longhands` | 64 = 16 per record | ANIMATION records (same layout as the shorthand record) |
+| `air_style_value_parse_transition_longhands` | 48 = 12 per record | TRANSITION records |
+| `air_style_value_parse_flex_basis` | 16 = 4 | kind, unit, value f64 lo/hi (calc expression in trailing text) |
+| `air_style_value_parse_font_variant_numeric` | 16 = 4 per token | R16_STR token off/len |
+| `air_style_value_parse_css_content` | 32 = 8 | R32_CONTENT rec0 + one 32B record per unsupported name |
+| `air_style_value_parse_grid_auto_flow` | 16 = 4 | R16_STR |
+| `air_style_value_parse_grid_track_list` | 32 = 8 per record | preorder tagged track stream (10 kinds), max 1024 records |
 
 `inline-parse-ext` (+3 exports): `air_style_inline_serialize_entries() ->
 status` serializes the current thread-local inline entry list with
@@ -972,17 +997,25 @@ as `air_style_inline_parse_css_text(0, 0)` + one
 validation stay in the kernel) followed by `serialize_entries` for the
 same-value check.
 
-Export counts (all 0 imports, ABI version 1): `values-parse-ext` alone 35 /
-38, `inline-parse-ext` alone 29 / 32, both together **49 / 52**
+Export counts (all 0 imports, ABI version 1): `values-parse-ext` alone 59 /
+62, `inline-parse-ext` alone 29 / 32, both together **73 / 76**
 (`dist-values-ext/audit_style_kernel.wasm`). `core_embed::
-ABI_FUNCTION_EXPORT_COUNT` adds `+9` / `+3`; `tests/core_embed.rs` and
+ABI_FUNCTION_EXPORT_COUNT` adds `+33` / `+3`; `tests/core_embed.rs` and
 `tests/clip_geometry_box.rs` count formulas were extended additively (M537
 scope extensions approved by the tower). Default and every pre-existing
 committed dist stay byte-unchanged.
 
 Tests: `crates/audit-style-kernel/tests/values_ext.rs` (41 integration
 tests: every new export on valid inputs, statuses 1/2/4/11/12, limit caps,
-string arena decode, fail-closed buffer reset, thread-local isolation).
+string arena decode, fail-closed buffer reset, thread-local isolation) plus
+the M142 VALABI port unit tests in `src/values.rs` (`valabi_tests`).
+
+M142 VALABI also adds the 24 `air_style_value_*` exports to the unified core
+(`crates/audit-core/dist-v5`): style namespace 77 -> 101, functions
+297 -> 321, exports 298 -> 322 (0 globals, 0 imports, caps 0x7ffffffe).
+The JS bridge is `src/air-style/value-core-adapter.mjs` (24 new camelCase
+methods; `VALUE_CORE_FUNCTION_EXPORTS` stays 11 and
+`VALUE_CORE_REQUIRED_EXPORTS` stays 13, new exports are feature-detected).
 
 ### Clip geometry-box parsing (`clip-geometry-box` feature, default off, M514/M519)
 

@@ -1,10 +1,11 @@
-//! Style namespace (`air_style_*`, 77 exports): the 20 base/handoff exports
+//! Style namespace (`air_style_*`, 101 exports): the 20 base/handoff exports
 //! (15 default + 2 `abi-v3` handoff producers + 3 `content-info` exports)
 //! plus the style kernel's `selector-parse`, `selector-query`, `values-parse`,
 //! `values-parse-ext`, `inline-parse`, `inline-parse-ext`, `clip-geometry-box`
 //! and `computed-extras` slices: 20 + 8 `air_style_selector_*` + 5
 //! `air_style_selector_query_*` + 11 `air_style_value_*` + 9
-//! `air_style_value_parse_*` ext + 11 `air_style_inline_*` + 3
+//! `air_style_value_parse_*` ext (9) + 24 M142 `air_style_value_*` VALABI
+//! exports + 11 `air_style_inline_*` + 3
 //! `air_style_inline_serialize_*` + 2 `air_style_clip_refbox_map_*` + 8
 //! `air_style_extras_*` / `air_style_custom_props_*` exports linked from
 //! `audit-style-kernel` as an `rlib` dependency.
@@ -42,7 +43,7 @@ pub use audit_style_kernel::core_embed;
 /// Capability bit set in `air_core_capabilities()` while this namespace is linked.
 pub const CAPABILITY_BIT: u32 = crate::CAP_STYLE;
 
-/// The 77 `air_style_*` exports of the unified core: the 20 base/handoff
+/// The 101 `air_style_*` exports of the unified core: the 20 base/handoff
 /// exports plus the 8 M392 `selector-parse` VNODE-1a parser exports
 /// (`air_style_selector_abi_version`, `air_style_selector_parse`,
 /// `air_style_selector_program_ptr` / `_len`, `air_style_selector_error_code`
@@ -137,23 +138,47 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_style_side_row_count",
     "air_style_styles_ptr",
     "air_style_value_abi_version",
+    "air_style_value_decompose_affine_percent_calc",
     "air_style_value_error_code",
+    "air_style_value_evaluate_calc",
+    "air_style_value_evaluate_timing_function",
+    "air_style_value_expand_shorthand",
+    "air_style_value_is_valid_isolation",
+    "air_style_value_is_valid_mix_blend_mode",
+    "air_style_value_is_valid_text_decoration",
+    "air_style_value_normalize_grid_line",
+    "air_style_value_parse_alignment_keyword",
+    "air_style_value_parse_animation_longhands",
     "air_style_value_parse_animation_shorthand",
+    "air_style_value_parse_background_image_layers",
     "air_style_value_parse_background_position",
     "air_style_value_parse_background_size",
     "air_style_value_parse_clip_path",
     "air_style_value_parse_color",
+    "air_style_value_parse_css_content",
     "air_style_value_parse_filter",
+    "air_style_value_parse_flex_basis",
     "air_style_value_parse_font_style",
+    "air_style_value_parse_font_variant_numeric",
     "air_style_value_parse_gradient",
+    "air_style_value_parse_grid_auto_flow",
+    "air_style_value_parse_grid_track_list",
+    "air_style_value_parse_keyframes",
     "air_style_value_parse_length",
     "air_style_value_parse_object_position",
     "air_style_value_parse_shadow_list",
     "air_style_value_parse_transform",
+    "air_style_value_parse_transition_longhands",
     "air_style_value_parse_transition_shorthand",
+    "air_style_value_resolve_clip_path",
+    "air_style_value_resolve_length",
+    "air_style_value_resolve_vars",
     "air_style_value_result_count",
     "air_style_value_result_ptr",
     "air_style_value_result_stride",
+    "air_style_value_sample_animation_progress",
+    "air_style_value_serialize_animation_shorthand",
+    "air_style_value_serialize_transition_shorthand",
     "air_style_value_text_len",
     "air_style_value_text_ptr",
 ];

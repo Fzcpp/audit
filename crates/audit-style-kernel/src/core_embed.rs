@@ -46,7 +46,7 @@ pub const ABI_FUNCTION_EXPORT_COUNT: usize = 15
     + if cfg!(feature = "values-parse") { 11 } else { 0 }
     + if cfg!(feature = "inline-parse") { 11 } else { 0 }
     + if cfg!(feature = "clip-geometry-box") { 2 } else { 0 }
-    + if cfg!(feature = "values-parse-ext") { 9 } else { 0 }
+    + if cfg!(feature = "values-parse-ext") { 33 } else { 0 }
     + if cfg!(feature = "inline-parse-ext") { 3 } else { 0 }
     + if cfg!(feature = "computed-extras") { 8 } else { 0 };
 
@@ -121,7 +121,7 @@ const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
         "air_style_clip_refbox_map_len",
         "air_style_clip_refbox_map_ptr",
     ];
-    const VALUES_PARSE_EXT: [&'static str; 9] = [
+    const VALUES_PARSE_EXT: [&'static str; 33] = [
         "air_style_value_parse_shadow_list",
         "air_style_value_parse_font_style",
         "air_style_value_parse_gradient",
@@ -131,6 +131,30 @@ const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
         "air_style_value_parse_clip_path",
         "air_style_value_parse_animation_shorthand",
         "air_style_value_parse_transition_shorthand",
+        "air_style_value_evaluate_calc",
+        "air_style_value_resolve_length",
+        "air_style_value_resolve_vars",
+        "air_style_value_expand_shorthand",
+        "air_style_value_decompose_affine_percent_calc",
+        "air_style_value_parse_background_image_layers",
+        "air_style_value_parse_keyframes",
+        "air_style_value_resolve_clip_path",
+        "air_style_value_serialize_animation_shorthand",
+        "air_style_value_serialize_transition_shorthand",
+        "air_style_value_evaluate_timing_function",
+        "air_style_value_sample_animation_progress",
+        "air_style_value_is_valid_mix_blend_mode",
+        "air_style_value_is_valid_isolation",
+        "air_style_value_is_valid_text_decoration",
+        "air_style_value_normalize_grid_line",
+        "air_style_value_parse_alignment_keyword",
+        "air_style_value_parse_animation_longhands",
+        "air_style_value_parse_transition_longhands",
+        "air_style_value_parse_flex_basis",
+        "air_style_value_parse_font_variant_numeric",
+        "air_style_value_parse_css_content",
+        "air_style_value_parse_grid_auto_flow",
+        "air_style_value_parse_grid_track_list",
     ];
     const INLINE_PARSE_EXT: [&'static str; 3] = [
         "air_style_inline_serialize_entries",
@@ -401,7 +425,7 @@ pub fn force_link() {
     }
     #[cfg(feature = "values-parse-ext")]
     {
-        let extra: [usize; 9] = [
+        let extra: [usize; 33] = [
             abi::air_style_value_parse_shadow_list as *const () as usize,
             abi::air_style_value_parse_font_style as *const () as usize,
             abi::air_style_value_parse_gradient as *const () as usize,
@@ -411,6 +435,30 @@ pub fn force_link() {
             abi::air_style_value_parse_clip_path as *const () as usize,
             abi::air_style_value_parse_animation_shorthand as *const () as usize,
             abi::air_style_value_parse_transition_shorthand as *const () as usize,
+            abi::air_style_value_evaluate_calc as *const () as usize,
+            abi::air_style_value_resolve_length as *const () as usize,
+            abi::air_style_value_resolve_vars as *const () as usize,
+            abi::air_style_value_expand_shorthand as *const () as usize,
+            abi::air_style_value_decompose_affine_percent_calc as *const () as usize,
+            abi::air_style_value_parse_background_image_layers as *const () as usize,
+            abi::air_style_value_parse_keyframes as *const () as usize,
+            abi::air_style_value_resolve_clip_path as *const () as usize,
+            abi::air_style_value_serialize_animation_shorthand as *const () as usize,
+            abi::air_style_value_serialize_transition_shorthand as *const () as usize,
+            abi::air_style_value_evaluate_timing_function as *const () as usize,
+            abi::air_style_value_sample_animation_progress as *const () as usize,
+            abi::air_style_value_is_valid_mix_blend_mode as *const () as usize,
+            abi::air_style_value_is_valid_isolation as *const () as usize,
+            abi::air_style_value_is_valid_text_decoration as *const () as usize,
+            abi::air_style_value_normalize_grid_line as *const () as usize,
+            abi::air_style_value_parse_alignment_keyword as *const () as usize,
+            abi::air_style_value_parse_animation_longhands as *const () as usize,
+            abi::air_style_value_parse_transition_longhands as *const () as usize,
+            abi::air_style_value_parse_flex_basis as *const () as usize,
+            abi::air_style_value_parse_font_variant_numeric as *const () as usize,
+            abi::air_style_value_parse_css_content as *const () as usize,
+            abi::air_style_value_parse_grid_auto_flow as *const () as usize,
+            abi::air_style_value_parse_grid_track_list as *const () as usize,
         ];
         let _ = core::hint::black_box(extra);
     }

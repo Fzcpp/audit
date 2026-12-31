@@ -178,6 +178,16 @@ const VALUE_CORE_EXT_STRIDE = Object.freeze({
   clipPath: 2496,
   animation: 64,
   transition: 48,
+  f64: 16,
+  decomp: 24,
+  bool: 16,
+  str: 16,
+  sample: 32,
+  content: 32,
+  tagged: 24,
+  bgImage: 1200,
+  gridTrack: 32,
+  flexBasis: 16,
 });
 const VALUE_CORE_EXT_MAX_LAYERS = 256;
 const VALUE_CORE_EXT_MAX_GRADIENT_STOPS = 32;
@@ -2676,6 +2686,1524 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     return settleOutcome(outcome, strict, 'parseTransitionShorthand');
   }
 
+
+  // ---- M142 VALABI value-kernel methods (24) ----
+
+  function encodeU32Words(words) {
+    const bytes = new Uint8Array(words.length * 4);
+    const view = new DataView(bytes.buffer);
+    for (let i = 0; i < words.length; i += 1) view.setUint32(i * 4, words[i] >>> 0, true);
+    return bytes;
+  }
+
+  function encodeF64Words(values) {
+    const bytes = new Uint8Array(values.length * 8);
+    const view = new DataView(bytes.buffer);
+    for (let i = 0; i < values.length; i += 1) view.setFloat64(i * 8, values[i], true);
+    return bytes;
+  }
+
+  function concatBytes(parts) {
+    let total = 0;
+    for (const part of parts) total += part.length;
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const part of parts) {
+      out.set(part, offset);
+      offset += part.length;
+    }
+    return out;
+  }
+
+  /** Read a `R16_F64` record: `[flags, reserved, value f64]`. */
+  function decodeF64Record(envelope, operation, label) {
+    const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.f64);
+    const flags = view.getUint32(0, true);
+    const reserved = view.getUint32(4, true);
+    const value = view.getFloat64(8, true);
+    if (reserved !== 0) {
+      throw structuralError(operation, `${label} record reserved word is non-zero`, { actual: reserved });
+    }
+    if (!Number.isFinite(value)) {
+      throw structuralError(operation, `${label} record carries a non-finite value`);
+    }
+    return { flags, value };
+  }
+
+  /** Run a blob-taking export: stage blob bytes, call, read envelope. */
+  function runExtBlob(exportName, blobBytes, extraArgs, countMode, maxCount, expectedStride, decoder, operation) {
+    extFunction(exportName, operation);
+    const span = stageInput(blobBytes, operation);
+    const status = callExtU32(exportName, [span.ptr, span.len, ...extraArgs], operation);
+    verifyErrorSlot(status, operation);
+    if (status === 0) {
+      const envelope = readExtEnvelope(expectedStride, countMode, maxCount, operation);
+      return { status, value: decoder(envelope, operation) };
+    }
+    if (status === 1 || status === 2) return { status, value: null };
+    throw kernelStatusError(status, operation);
+  }
+
+  function runExtText(exportName, text, extraArgs, countMode, maxCount, expectedStride, decoder, operation) {
+    extFunction(exportName, operation);
+    const encoded = encodeUtf8(text);
+    const span = stageInput(encoded, operation);
+    const status = callExtU32(exportName, [span.ptr, span.len, ...extraArgs], operation);
+    verifyErrorSlot(status, operation);
+    if (status === 0) {
+      const envelope = readExtEnvelope(expectedStride, countMode, maxCount, operation);
+      return { status, value: decoder(envelope, operation) };
+    }
+    if (status === 1 || status === 2) return { status, value: null };
+    throw kernelStatusError(status, operation);
+  }
+
+  function readExtCtxLength(opts, operation, requirePercentBase) {
+    const parent = readFiniteNumberOption(opts, 'parentFontSize', operation, 'options', 16);
+    const root = readFiniteNumberOption(opts, 'rootFontSize', operation, 'options', 16);
+    const viewport = readViewportOption(opts, operation, 'options', false);
+    let hasPercentBase = 0;
+    let percentBase = 0;
+    if (requirePercentBase) {
+      const res = readProp(opts, 'percentBase');
+      if (!res.ok) {
+        throw new ValueCoreAdapterError(
+          `value core adapter: ${operation} options.percentBase getter threw: ${errorText(res.error)}`,
+          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation, reason: 'percentBase-getter', cause: res.error },
+        );
+      }
+      if (res.value !== undefined && res.value !== null) {
+        if (typeof res.value !== 'number' || !Number.isFinite(res.value)
+          || !Number.isFinite(Math.fround(res.value))) {
+          throw new ValueCoreAdapterError(
+            `value core adapter: ${operation} options.percentBase must be a finite number`,
+            VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+            { operation, reason: 'percentBase-type' },
+          );
+        }
+        hasPercentBase = 1;
+        percentBase = res.value;
+      }
+    }
+    // env() safe-area insets: the kernel LengthCtx carries four f32 insets
+    // [top, right, bottom, left]; read them from the viewport (both kebab and
+    // camel spellings plus nested safeAreaInsets / safeArea objects).
+    const safe = [0, 0, 0, 0];
+    const safeIndex = {
+      safeAreaInsetTop: 0, 'safe-area-inset-top': 0,
+      safeAreaInsetRight: 1, 'safe-area-inset-right': 1,
+      safeAreaInsetBottom: 2, 'safe-area-inset-bottom': 2,
+      safeAreaInsetLeft: 3, 'safe-area-inset-left': 3,
+    };
+    const readSafeInset = (target, key, index, label) => {
+      const got = readProp(target, key);
+      if (!got.ok) {
+        throw new ValueCoreAdapterError(
+          `value core adapter: ${operation} ${label}.${key} getter threw: ${errorText(got.error)}`,
+          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation, reason: 'safearea-getter', cause: got.error },
+        );
+      }
+      if (got.value === undefined || got.value === null) return;
+      if (typeof got.value !== 'number' || !Number.isFinite(got.value)
+        || !Number.isFinite(Math.fround(got.value))) {
+        throw new ValueCoreAdapterError(
+          `value core adapter: ${operation} ${label}.${key} must be a finite number`,
+          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation, reason: 'safearea-type' },
+        );
+      }
+      safe[index] = got.value;
+    };
+    for (const [key, index] of Object.entries(safeIndex)) readSafeInset(opts, key, index, 'options');
+    const vpRaw = readProp(opts, 'viewport');
+    if (vpRaw.ok && vpRaw.value !== null && typeof vpRaw.value === 'object' && !Array.isArray(vpRaw.value)) {
+      for (const [key, index] of Object.entries(safeIndex)) {
+        readSafeInset(vpRaw.value, key, index, 'options.viewport');
+      }
+      for (const nested of ['safeAreaInsets', 'safeArea']) {
+        const got = readProp(vpRaw.value, nested);
+        if (!got.ok || got.value === undefined || got.value === null) continue;
+        if (typeof got.value !== 'object' || Array.isArray(got.value)) {
+          throw new ValueCoreAdapterError(
+            `value core adapter: ${operation} options.viewport.${nested} must be an object`,
+            VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+            { operation, reason: 'safearea-type' },
+          );
+        }
+        const sides = [['top', 0], ['right', 1], ['bottom', 2], ['left', 3]];
+        for (const [side, index] of sides) readSafeInset(got.value, side, index, `options.viewport.${nested}`);
+        for (const [key, index] of Object.entries(safeIndex)) {
+          readSafeInset(got.value, key, index, `options.viewport.${nested}`);
+        }
+      }
+    }
+    for (const key of [...VALUE_CORE_EXT_MEASURED_CH_NUMBER_KEYS, ...VALUE_CORE_EXT_MEASURED_CH_FN_KEYS, 'font', 'metrics']) {
+      const got = readProp(opts, key);
+      if (!got.ok) continue;
+      if (got.value !== undefined && got.value !== null) {
+        throw new ValueCoreAdapterError(
+          `value core adapter: ${operation} options.${key} is not supported by the kernel length context`,
+          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation, reason: 'measured-ch-unsupported' },
+        );
+      }
+    }
+    return {
+      parentFontSize: parent >= 0 ? parent : 16,
+      rootFontSize: root >= 0 ? root : 16,
+      viewportWidth: viewport.width,
+      viewportHeight: viewport.height,
+      hasPercentBase,
+      percentBase,
+      safeArea: safe,
+    };
+  }
+
+  // 1. evaluateCalc(text, options?) -> { value, unit: 'px'|'number' } | null
+  function evaluateCalc(text, options) {
+    const opts = normalizeOptions(options, 'evaluateCalc');
+    const strict = readStrictOption(opts, 'evaluateCalc');
+    assertText(text, 'evaluateCalc');
+    const ctx = readExtCtxLength(opts, 'evaluateCalc', true);
+    const extra = [
+      ctx.parentFontSize,
+      ctx.rootFontSize,
+      ctx.viewportWidth,
+      ctx.viewportHeight,
+      ctx.hasPercentBase,
+      ctx.percentBase,
+      ...ctx.safeArea,
+    ];
+    const outcome = runExtText(
+      'air_style_value_evaluate_calc',
+      text,
+      extra,
+      'one',
+      1,
+      VALUE_CORE_EXT_STRIDE.f64,
+      (envelope, operation) => {
+        const rec = decodeF64Record(envelope, operation, 'evaluate_calc');
+        if (rec.flags !== 0 && rec.flags !== 1) {
+          throw structuralError(operation, 'evaluate_calc flags contain unknown bits', { flags: rec.flags });
+        }
+        return { value: rec.value, unit: rec.flags === 1 ? 'px' : 'number' };
+      },
+      'evaluateCalc',
+    );
+    return settleOutcome(outcome, strict, 'evaluateCalc');
+  }
+
+  // 2. resolveLength(length, options?) -> number px | null
+  function resolveLength(length, options) {
+    const opts = normalizeOptions(options, 'resolveLength');
+    const strict = readStrictOption(opts, 'resolveLength');
+    if (typeof length !== 'object' || length === null || Array.isArray(length)) {
+      throw new ValueCoreAdapterError(
+        'value core adapter: resolveLength length must be a { value, unit } object',
+        VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+        { operation: 'resolveLength', reason: 'length-type' },
+      );
+    }
+    const unitRaw = readProp(length, 'unit');
+    if (!unitRaw.ok || typeof unitRaw.value !== 'string') {
+      throw new ValueCoreAdapterError(
+        'value core adapter: resolveLength length.unit must be a string',
+        VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+        { operation: 'resolveLength', reason: 'length-unit-type' },
+      );
+    }
+    const unitCode = VALUE_CORE_LENGTH_UNITS.indexOf(unitRaw.value.toLowerCase());
+    if (unitCode < 0) {
+      throw new ValueCoreAdapterError(
+        `value core adapter: resolveLength length.unit '${unitRaw.value}' is not a known unit`,
+        VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+        { operation: 'resolveLength', reason: 'length-unit-unknown' },
+      );
+    }
+    const valueRaw = readProp(length, 'value');
+    if (!valueRaw.ok) {
+      throw new ValueCoreAdapterError(
+        `value core adapter: resolveLength length.value getter threw: ${errorText(valueRaw.error)}`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation: 'resolveLength', reason: 'length-value-getter', cause: valueRaw.error },
+      );
+    }
+    let value = 0;
+    if (unitRaw.value.toLowerCase() === 'calc') {
+      const expr = readProp(length, 'expression');
+      if (!expr.ok || typeof expr.value !== 'string') {
+        throw new ValueCoreAdapterError(
+          'value core adapter: resolveLength calc length requires a string expression',
+          VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+          { operation: 'resolveLength', reason: 'length-expression-type' },
+        );
+      }
+      value = 0;
+      assertText(expr.value, 'resolveLength');
+      const ctx = readExtCtxLength(opts, 'resolveLength', true);
+      const extra = [
+        unitCode,
+        value,
+        ctx.parentFontSize,
+        ctx.rootFontSize,
+        ctx.viewportWidth,
+        ctx.viewportHeight,
+        ctx.hasPercentBase,
+        ctx.percentBase,
+        ...ctx.safeArea,
+      ];
+      const outcome = runExtText(
+        'air_style_value_resolve_length',
+        expr.value,
+        extra,
+        'one',
+        1,
+        VALUE_CORE_EXT_STRIDE.f64,
+        (envelope, operation) => decodeF64Record(envelope, operation, 'resolve_length').value,
+        'resolveLength',
+      );
+      return settleOutcome(outcome, strict, 'resolveLength');
+    }
+    if (valueRaw.value !== undefined && valueRaw.value !== null) {
+      if (typeof valueRaw.value !== 'number' || !Number.isFinite(valueRaw.value)) {
+        throw new ValueCoreAdapterError(
+          'value core adapter: resolveLength length.value must be a finite number',
+          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation: 'resolveLength', reason: 'length-value-type' },
+        );
+      }
+      if (!Number.isFinite(Math.fround(valueRaw.value))) {
+        throw new ValueCoreAdapterError(
+          'value core adapter: resolveLength length.value is not representable as a finite f32',
+          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation: 'resolveLength', reason: 'length-value-f32' },
+        );
+      }
+      value = valueRaw.value;
+    }
+    const ctx = readExtCtxLength(opts, 'resolveLength', true);
+    const extra = [
+      unitCode,
+      value,
+      ctx.parentFontSize,
+      ctx.rootFontSize,
+      ctx.viewportWidth,
+      ctx.viewportHeight,
+      ctx.hasPercentBase,
+      ctx.percentBase,
+      ...ctx.safeArea,
+    ];
+    const outcome = runExtText(
+      'air_style_value_resolve_length',
+      '',
+      extra,
+      'one',
+      1,
+      VALUE_CORE_EXT_STRIDE.f64,
+      (envelope, operation) => decodeF64Record(envelope, operation, 'resolve_length').value,
+      'resolveLength',
+    );
+    return settleOutcome(outcome, strict, 'resolveLength');
+  }
+
+  // 3. resolveVars(text, vars, options?) -> string | null
+  function resolveVars(text, vars, options) {
+    const opts = normalizeOptions(options, 'resolveVars');
+    const strict = readStrictOption(opts, 'resolveVars');
+    assertText(text, 'resolveVars');
+    if (typeof vars === 'function') {
+      throw new ValueCoreAdapterError(
+        'value core adapter: resolveVars does not support callback lookups; pass a Map, plain object or [k, v] entries',
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation: 'resolveVars', reason: 'vars-callback-unsupported' },
+      );
+    }
+    const maxDepthRaw = readProp(opts, 'maxDepth');
+    let maxDepth = 10;
+    if (!maxDepthRaw.ok) {
+      throw new ValueCoreAdapterError(
+        `value core adapter: resolveVars options.maxDepth getter threw: ${errorText(maxDepthRaw.error)}`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation: 'resolveVars', reason: 'maxDepth-getter', cause: maxDepthRaw.error },
+      );
+    }
+    if (maxDepthRaw.value !== undefined && maxDepthRaw.value !== null) {
+      if (typeof maxDepthRaw.value !== 'number' || !Number.isInteger(maxDepthRaw.value) || maxDepthRaw.value < 0) {
+        throw new ValueCoreAdapterError(
+          'value core adapter: resolveVars options.maxDepth must be a non-negative integer',
+          VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+          { operation: 'resolveVars', reason: 'maxDepth-type' },
+        );
+      }
+      maxDepth = maxDepthRaw.value;
+    }
+    const entries = [];
+    if (vars instanceof Map) {
+      for (const [k, v] of vars) entries.push([String(k), String(v)]);
+    } else if (Array.isArray(vars)) {
+      for (const entry of vars) {
+        if (!Array.isArray(entry) || entry.length < 2) {
+          throw new ValueCoreAdapterError(
+            'value core adapter: resolveVars vars entry arrays must be [name, value] pairs',
+            VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+            { operation: 'resolveVars', reason: 'vars-entry-type' },
+          );
+        }
+        entries.push([String(entry[0]), String(entry[1])]);
+      }
+    } else if (vars !== null && typeof vars === 'object') {
+      for (const key of Object.keys(vars)) entries.push([key, String(vars[key])]);
+    } else {
+      throw new ValueCoreAdapterError(
+        'value core adapter: resolveVars vars must be a Map, plain object or [k, v] entries',
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation: 'resolveVars', reason: 'vars-type' },
+      );
+    }
+    const textBytes = encodeUtf8(text);
+    const parts = [encodeU32Words([textBytes.length, entries.length]), textBytes];
+    for (const [name, val] of entries) {
+      const nb = encodeUtf8(name);
+      const vb = encodeUtf8(val);
+      parts.push(encodeU32Words([nb.length, vb.length]), nb, vb);
+    }
+    const blob = concatBytes(parts);
+    const outcome = runExtBlob(
+      'air_style_value_resolve_vars',
+      blob,
+      [maxDepth],
+      'one',
+      1,
+      VALUE_CORE_EXT_STRIDE.str,
+      (envelope, operation) => {
+        const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.str);
+        const off = view.getUint32(0, true);
+        const len = view.getUint32(4, true);
+        if (len === 0) {
+          if (off !== 0) {
+            throw structuralError(operation, 'resolve_vars empty result carries a non-zero offset', { offset: off });
+          }
+          return '';
+        }
+        return readTextSlice(envelope, off, len, operation, 'resolve_vars result');
+      },
+      'resolveVars',
+    );
+    return settleOutcome(outcome, strict, 'resolveVars');
+  }
+
+  // 4. expandShorthand(prop, value, options?) -> { [longhand]: value } | null
+  function expandShorthand(prop, value, options) {
+    const opts = normalizeOptions(options, 'expandShorthand');
+    const strict = readStrictOption(opts, 'expandShorthand');
+    assertText(prop, 'expandShorthand');
+    assertText(value, 'expandShorthand');
+    const pb = encodeUtf8(prop);
+    const vb = encodeUtf8(value);
+    const blob = concatBytes([encodeU32Words([pb.length, vb.length]), pb, vb]);
+    const outcome = runExtBlob(
+      'air_style_value_expand_shorthand',
+      blob,
+      [],
+      'many',
+      256,
+      VALUE_CORE_EXT_STRIDE.str,
+      (envelope, operation) => {
+        if (envelope.count === 0) {
+          throw structuralError(operation, 'expand_shorthand returned zero records');
+        }
+        const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * VALUE_CORE_EXT_STRIDE.str);
+        const out = {};
+        for (let i = 0; i < envelope.count; i += 1) {
+          const base = i * 16;
+          const key = readTextSlice(envelope, view.getUint32(base, true), view.getUint32(base + 4, true), operation, 'expand_shorthand key');
+          const val = readTextSlice(envelope, view.getUint32(base + 8, true), view.getUint32(base + 12, true), operation, 'expand_shorthand value');
+          out[key] = val;
+        }
+        return out;
+      },
+      'expandShorthand',
+    );
+    return settleOutcome(outcome, strict, 'expandShorthand');
+  }
+
+  // 5. decomposeAffinePercentCalc(text, options?) -> { pct, px } | null
+  function decomposeAffinePercentCalc(text, options) {
+    const opts = normalizeOptions(options, 'decomposeAffinePercentCalc');
+    const strict = readStrictOption(opts, 'decomposeAffinePercentCalc');
+    assertText(text, 'decomposeAffinePercentCalc');
+    const parent = readFiniteNumberOption(opts, 'parentFontSize', 'decomposeAffinePercentCalc', 'options', 16);
+    const root = readFiniteNumberOption(opts, 'rootFontSize', 'decomposeAffinePercentCalc', 'options', 16);
+    const viewport = readViewportOption(opts, 'decomposeAffinePercentCalc', 'options', false);
+    const extra = [
+      parent >= 0 ? parent : 16,
+      root >= 0 ? root : 16,
+      viewport.width,
+      viewport.height,
+    ];
+    const outcome = runExtText(
+      'air_style_value_decompose_affine_percent_calc',
+      text,
+      extra,
+      'one',
+      1,
+      VALUE_CORE_EXT_STRIDE.decomp,
+      (envelope, operation) => {
+        const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.decomp);
+        const flags = view.getUint32(0, true);
+        const reserved = view.getUint32(4, true);
+        const pct = view.getFloat64(8, true);
+        const px = view.getFloat64(16, true);
+        if (reserved !== 0) {
+          throw structuralError(operation, 'decompose record reserved word is non-zero', { actual: reserved });
+        }
+        if (flags !== 1) {
+          throw structuralError(operation, 'decompose record flags must be 1', { actual: flags });
+        }
+        if (!Number.isFinite(pct) || !Number.isFinite(px)) {
+          throw structuralError(operation, 'decompose record carries a non-finite value');
+        }
+        return { pct, px };
+      },
+      'decomposeAffinePercentCalc',
+    );
+    return settleOutcome(outcome, strict, 'decomposeAffinePercentCalc');
+  }
+
+  // 6. parseBackgroundImageLayers(text, options?) -> array | null
+  function parseBackgroundImageLayers(text, options) {
+    const opts = normalizeOptions(options, 'parseBackgroundImageLayers');
+    const strict = readStrictOption(opts, 'parseBackgroundImageLayers');
+    assertText(text, 'parseBackgroundImageLayers');
+    const current = readObjectColorOption(opts, 'currentColor', 'parseBackgroundImageLayers');
+    const extra = [
+      current ? 1 : 0,
+      current ? current.r : 0,
+      current ? current.g : 0,
+      current ? current.b : 0,
+      current ? current.a : 0,
+    ];
+    const outcome = runExtText(
+      'air_style_value_parse_background_image_layers',
+      text,
+      extra,
+      'many',
+      256,
+      VALUE_CORE_EXT_STRIDE.bgImage,
+      (envelope, operation) => {
+        if (envelope.count === 0) return [];
+        const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * VALUE_CORE_EXT_STRIDE.bgImage);
+        const word = (i) => view.getUint32(i * 4, true);
+        const layers = new Array(envelope.count);
+        for (let i = 0; i < envelope.count; i += 1) {
+          const base = i * 300;
+          const kind = word(base);
+          if (kind === 1) {
+            const off = word(base + 1);
+            const len = word(base + 2);
+            if (off === VALUE_CORE_NO_TEXT || len === 0) {
+              throw structuralError(operation, 'background-image url layer is missing its url span', { index: i });
+            }
+            const url = readTextSlice(envelope, off, len, operation, 'background-image url');
+            layers[i] = { type: 'url', url };
+            continue;
+          }
+          if (kind === 2) {
+            const gradBase = base + 4;
+            const gradWord = (k) => view.getUint32((gradBase + k) * 4, true);
+            const gradView = new DataView(envelope.buffer, envelope.ptr + gradBase * 4, VALUE_CORE_EXT_STRIDE.gradient);
+            const gkind = gradWord(0);
+            const type = VALUE_CORE_EXT_GRADIENT_TYPES[gkind];
+            if (type === undefined || type === null) {
+              throw structuralError(operation, `unknown gradient kind code ${gkind}`, { index: i });
+            }
+            const repeating = gradWord(1) === 1;
+            const hasAngle = gradWord(2) === 1;
+            const angle = hasAngle ? gradView.getFloat32(12, true) : null;
+            const descriptor = readOptionalTextSlice(envelope, gradWord(4), gradWord(5), operation, 'background-image gradient descriptor');
+            const stopCount = gradWord(6);
+            if (stopCount < 2 || stopCount > VALUE_CORE_EXT_MAX_GRADIENT_STOPS) {
+              throw structuralError(operation, `gradient stop count ${stopCount} is outside 2..${VALUE_CORE_EXT_MAX_GRADIENT_STOPS}`, { index: i });
+            }
+            const stops = new Array(stopCount);
+            for (let s = 0; s < stopCount; s += 1) {
+              const sb = VALUE_CORE_EXT_GRADIENT_HEADER_WORDS + s * VALUE_CORE_EXT_GRADIENT_STOP_WORDS;
+              const r = gradView.getFloat32(sb * 4, true);
+              const g = gradView.getFloat32((sb + 1) * 4, true);
+              const b = gradView.getFloat32((sb + 2) * 4, true);
+              const a = gradView.getFloat32((sb + 3) * 4, true);
+              const color = { r, g, b, a };
+              const pk = gradWord(sb + 4);
+              if (pk === 0) {
+                stops[s] = { color, position: null };
+              } else if (pk === 1) {
+                stops[s] = { color, position: gradView.getFloat32((sb + 5) * 4, true) };
+              } else if (pk === 2) {
+                const length = decodeGradientStopLength(envelope, gradView, gradBase + sb, operation, s);
+                stops[s] = { color, position: null, length };
+              } else {
+                throw structuralError(operation, `unknown gradient stop position kind ${pk}`, { index: i, stop: s });
+              }
+            }
+            const angleValue = hasAngle ? angle : null;
+            let gradient;
+            if (type === 'linear') {
+              gradient = repeating
+                ? { type, repeating: true, angle: angleValue, stops }
+                : { type, angle: angleValue, stops };
+            } else if (type === 'conic') {
+              gradient = repeating
+                ? { type, repeating: true, angle: angleValue, descriptor, stops }
+                : { type, angle: angleValue, descriptor, stops };
+            } else {
+              gradient = repeating
+                ? { type, repeating: true, descriptor, stops }
+                : { type, descriptor, stops };
+            }
+            layers[i] = { type: 'gradient', gradient };
+            continue;
+          }
+          throw structuralError(operation, `unknown background-image layer kind ${kind}`, { index: i });
+        }
+        return layers;
+      },
+      'parseBackgroundImageLayers',
+    );
+    return settleOutcome(outcome, strict, 'parseBackgroundImageLayers');
+  }
+
+  // 7. parseKeyframes(text, options?) -> array | null
+  function parseKeyframes(text, options) {
+    const opts = normalizeOptions(options, 'parseKeyframes');
+    const strict = readStrictOption(opts, 'parseKeyframes');
+    assertText(text, 'parseKeyframes');
+    const outcome = runExtText(
+      'air_style_value_parse_keyframes',
+      text,
+      [],
+      'at-least-one',
+      4096,
+      VALUE_CORE_EXT_STRIDE.tagged,
+      (envelope, operation) => {
+        const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * VALUE_CORE_EXT_STRIDE.tagged);
+        const word = (i) => view.getUint32(i * 4, true);
+        const blocks = [];
+        let currentBlock = null;
+        let currentFrame = null;
+        for (let i = 0; i < envelope.count; i += 1) {
+          const base = i * 6;
+          const tag = word(base);
+          if (tag === 1) {
+            const name = readTextSlice(envelope, word(base + 1), word(base + 2), operation, 'keyframes block name');
+            currentBlock = { name, frames: [] };
+            blocks.push(currentBlock);
+            currentFrame = null;
+          } else if (tag === 2) {
+            if (currentBlock === null) {
+              throw structuralError(operation, 'keyframes frame record precedes any block', { index: i });
+            }
+            const lo = word(base + 1);
+            const hi = word(base + 2);
+            const offset = new DataView(new Uint32Array([lo, hi]).buffer).getFloat64(0, true);
+            currentFrame = { offset, declarations: {} };
+            currentBlock.frames.push(currentFrame);
+          } else if (tag === 3) {
+            if (currentFrame === null) {
+              throw structuralError(operation, 'keyframes declaration record precedes any frame', { index: i });
+            }
+            const key = readTextSlice(envelope, word(base + 1), word(base + 2), operation, 'keyframes declaration key');
+            const val = readTextSlice(envelope, word(base + 3), word(base + 4), operation, 'keyframes declaration value');
+            currentFrame.declarations[key] = val;
+          } else {
+            throw structuralError(operation, `unknown keyframes record tag ${tag}`, { index: i });
+          }
+        }
+        return blocks;
+      },
+      'parseKeyframes',
+    );
+    return settleOutcome(outcome, strict, 'parseKeyframes');
+  }
+
+  // 8. resolveClipPath(shape, box) -> resolved geometry | null
+  function resolveClipPath(shape, box) {
+    if (shape === null || typeof shape !== 'object') {
+      throw new ValueCoreAdapterError(
+        'value core adapter: resolveClipPath shape must be a parsed clip-path object',
+        VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+        { operation: 'resolveClipPath', reason: 'shape-type' },
+      );
+    }
+    if (box === null || typeof box !== 'object') {
+      throw new ValueCoreAdapterError(
+        'value core adapter: resolveClipPath box must be an object',
+        VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+        { operation: 'resolveClipPath', reason: 'box-type' },
+      );
+    }
+    const widthRaw = readProp(box, 'width');
+    const heightRaw = readProp(box, 'height');
+    const width = typeof widthRaw.value === 'number' ? widthRaw.value : NaN;
+    const height = typeof heightRaw.value === 'number' ? heightRaw.value : NaN;
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
+    let viewportWidth = width;
+    let viewportHeight = height;
+    const vpRaw = readProp(box, 'viewport');
+    if (vpRaw.ok && vpRaw.value !== null && typeof vpRaw.value === 'object') {
+      const w = readProp(vpRaw.value, 'width');
+      const h = readProp(vpRaw.value, 'height');
+      if (typeof w.value === 'number' && Number.isFinite(w.value)) viewportWidth = w.value;
+      if (typeof h.value === 'number' && Number.isFinite(h.value)) viewportHeight = h.value;
+    }
+    const pfsRaw = readProp(box, 'parentFontSize');
+    const rfsRaw = readProp(box, 'rootFontSize');
+    const parentFontSize = pfsRaw.value === undefined ? 16 : Number(pfsRaw.value);
+    const rootFontSize = rfsRaw.value === undefined ? 16 : Number(rfsRaw.value);
+    if (!Number.isFinite(parentFontSize) || !Number.isFinite(rootFontSize)) return null;
+    const blob = encodeClipShapeRecord(shape, 'resolveClipPath');
+    if (blob === null) return null;
+    const extra = [width, height, viewportWidth, viewportHeight, parentFontSize, rootFontSize];
+    const outcome = runExtBlob(
+      'air_style_value_resolve_clip_path',
+      blob,
+      extra,
+      'at-least-one',
+      1024,
+      VALUE_CORE_EXT_STRIDE.tagged,
+      (envelope, operation) => decodeResolvedClipPath(envelope, operation),
+      'resolveClipPath',
+    );
+    return outcome.value;
+  }
+
+  function encodeClipLengthRecord(len, operation, label) {
+    if (!len || typeof len !== 'object') {
+      throw new ValueCoreAdapterError(
+        `value core adapter: ${operation} ${label} must be a length object`,
+        VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+        { operation, reason: 'clip-length-type' },
+      );
+    }
+    const unitName = len.unit;
+    const unitCode = VALUE_CORE_LENGTH_UNITS.indexOf(typeof unitName === 'string' ? unitName.toLowerCase() : unitName);
+    if (unitCode < 0) {
+      throw new ValueCoreAdapterError(
+        `value core adapter: ${operation} ${label} carries unknown unit '${String(unitName)}'`,
+        VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+        { operation, reason: 'clip-length-unit' },
+      );
+    }
+    return { unitCode, value: typeof len.value === 'number' ? len.value : 0, expression: typeof len.expression === 'string' ? len.expression : '' };
+  }
+
+  function encodeClipValueRecord(value, operation, label) {
+    if (!value || typeof value !== 'object') {
+      throw new ValueCoreAdapterError(
+        `value core adapter: ${operation} ${label} must be a clip value object`,
+        VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+        { operation, reason: 'clip-value-type' },
+      );
+    }
+    const kind = value.type;
+    const keywordCodes = {
+      left: 1, right: 2, top: 3, bottom: 4, center: 5,
+      'closest-side': 6, 'farthest-side': 7, 'closest-corner': 8, 'farthest-corner': 9,
+    };
+    if (kind === 'keyword') {
+      const code = keywordCodes[value.value];
+      if (code === undefined) {
+        throw new ValueCoreAdapterError(
+          `value core adapter: ${operation} ${label} carries unknown keyword '${String(value.value)}'`,
+          VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+          { operation, reason: 'clip-value-keyword' },
+        );
+      }
+      return { kind: 1, keywordCode: code };
+    }
+    if (kind === 'length') {
+      return { kind: 2, keywordCode: 0, len: encodeClipLengthRecord(value, operation, label) };
+    }
+    if (kind === 'offset') {
+      const code = keywordCodes[value.keyword];
+      if (code === undefined) {
+        throw new ValueCoreAdapterError(
+          `value core adapter: ${operation} ${label} carries unknown keyword '${String(value.keyword)}'`,
+          VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+          { operation, reason: 'clip-value-keyword' },
+        );
+      }
+      return { kind: 3, keywordCode: code, len: encodeClipLengthRecord(value.offset, operation, label) };
+    }
+    throw new ValueCoreAdapterError(
+      `value core adapter: ${operation} ${label} carries unknown clip value type '${String(kind)}'`,
+      VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+      { operation, reason: 'clip-value-kind' },
+    );
+  }
+
+  /** Re-encode a parsed clip-path shape into the 2496-byte CLIP record. */
+  function encodeClipShapeRecord(shape, operation) {
+    const words = new Uint32Array(VALUE_CORE_EXT_STRIDE.clipPath / 4);
+    const textParts = [];
+    let textLen = 0;
+    const pushText = (s) => {
+      const bytes = encodeUtf8(s);
+      const off = textLen;
+      textParts.push(bytes);
+      textLen += bytes.length;
+      return { off, len: bytes.length };
+    };
+    const setF32 = (wordIdx, value) => {
+      const v = Math.fround(value);
+      words[wordIdx] = new Uint32Array(new Float32Array([Number.isFinite(v) ? v : 0]).buffer)[0];
+    };
+    const writeLen = (wordIdx, rec) => {
+      setF32(wordIdx, rec.value);
+      words[wordIdx + 1] = rec.unitCode;
+      if (rec.unitCode === VALUE_CORE_LENGTH_UNIT.CALC) {
+        const span = pushText(rec.expression);
+        words[wordIdx + 2] = span.off;
+        words[wordIdx + 3] = span.len;
+      } else {
+        words[wordIdx + 2] = VALUE_CORE_NO_TEXT;
+        words[wordIdx + 3] = 0;
+      }
+    };
+    const writeValue = (wordIdx, rec) => {
+      words[wordIdx] = rec.kind;
+      words[wordIdx + 1] = rec.keywordCode || 0;
+      if (rec.len) {
+        setF32(wordIdx + 2, rec.len.value);
+        words[wordIdx + 3] = rec.len.unitCode;
+        if (rec.len.unitCode === VALUE_CORE_LENGTH_UNIT.CALC) {
+          const span = pushText(rec.len.expression);
+          words[wordIdx + 4] = span.off;
+          words[wordIdx + 5] = span.len;
+        } else {
+          words[wordIdx + 4] = VALUE_CORE_NO_TEXT;
+          words[wordIdx + 5] = 0;
+        }
+      } else {
+        setF32(wordIdx + 2, 0);
+        words[wordIdx + 3] = 0;
+        words[wordIdx + 4] = VALUE_CORE_NO_TEXT;
+        words[wordIdx + 5] = 0;
+      }
+    };
+    // Initialize all NO_TEXT calc offsets like the kernel encoder does.
+    for (let k = 0; k < 12; k += 1) words[16 + k * 4 + 2] = VALUE_CORE_NO_TEXT;
+    for (let s = 0; s < 6; s += 1) words[64 + s * 8 + 4] = VALUE_CORE_NO_TEXT;
+    for (let p = 0; p < 64; p += 1) {
+      words[112 + p * 8 + 2] = VALUE_CORE_NO_TEXT;
+      words[112 + p * 8 + 6] = VALUE_CORE_NO_TEXT;
+    }
+    if (shape.type === 'polygon') {
+      if (!Array.isArray(shape.points) || shape.points.length < 3 || shape.points.length > 64) return null;
+      words[0] = 1;
+      words[2] = shape.fillRule === 'evenodd' ? 1 : 0;
+      words[3] = shape.points.length;
+      for (let i = 0; i < shape.points.length; i += 1) {
+        const base = 112 + i * 8;
+        writeLen(base, encodeClipLengthRecord(shape.points[i].x, operation, `polygon point ${i} x`));
+        writeLen(base + 4, encodeClipLengthRecord(shape.points[i].y, operation, `polygon point ${i} y`));
+      }
+    } else if (shape.type === 'inset') {
+      words[0] = 2;
+      writeLen(16, encodeClipLengthRecord(shape.top, operation, 'inset top'));
+      writeLen(20, encodeClipLengthRecord(shape.right, operation, 'inset right'));
+      writeLen(24, encodeClipLengthRecord(shape.bottom, operation, 'inset bottom'));
+      writeLen(28, encodeClipLengthRecord(shape.left, operation, 'inset left'));
+      if (shape.round !== null && shape.round !== undefined) {
+        if (!Array.isArray(shape.round.horizontal) || shape.round.horizontal.length !== 4) return null;
+        words[4] = 1;
+        for (let i = 0; i < 4; i += 1) {
+          writeLen(32 + i * 4, encodeClipLengthRecord(shape.round.horizontal[i], operation, `inset round horizontal ${i}`));
+        }
+        if (shape.round.vertical !== null && shape.round.vertical !== undefined) {
+          if (!Array.isArray(shape.round.vertical) || shape.round.vertical.length !== 4) return null;
+          words[5] = 1;
+          for (let i = 0; i < 4; i += 1) {
+            writeLen(48 + i * 4, encodeClipLengthRecord(shape.round.vertical[i], operation, `inset round vertical ${i}`));
+          }
+        }
+      }
+    } else if (shape.type === 'circle') {
+      words[0] = 3;
+      writeValue(64, encodeClipValueRecord(shape.radius, operation, 'circle radius'));
+      writeValue(88, encodeClipValueRecord(shape.position.x, operation, 'circle position x'));
+      writeValue(96, encodeClipValueRecord(shape.position.y, operation, 'circle position y'));
+    } else if (shape.type === 'ellipse') {
+      words[0] = 4;
+      writeValue(72, encodeClipValueRecord(shape.radiusX, operation, 'ellipse radiusX'));
+      writeValue(80, encodeClipValueRecord(shape.radiusY, operation, 'ellipse radiusY'));
+      writeValue(88, encodeClipValueRecord(shape.position.x, operation, 'ellipse position x'));
+      writeValue(96, encodeClipValueRecord(shape.position.y, operation, 'ellipse position y'));
+    } else {
+      return null;
+    }
+    const header = new Uint8Array(words.buffer);
+    return concatBytes([header, ...textParts]);
+  }
+
+  function decodeResolvedClipPath(envelope, operation) {
+    const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * VALUE_CORE_EXT_STRIDE.tagged);
+    const word = (i) => view.getUint32(i * 4, true);
+    const readF64At = (baseWord) => new DataView(new Uint32Array([word(baseWord), word(baseWord + 1)]).buffer).getFloat64(0, true);
+    const header = word(0);
+    if (header !== 1) {
+      throw structuralError(operation, 'resolved clip-path stream must start with a header record', { actual: header });
+    }
+    const shapeKind = word(1);
+    const itemCount = word(3);
+    let cursor = 1;
+    const nextScalar = () => {
+      const base = cursor * 6;
+      if (word(base) !== 2) throw structuralError(operation, 'resolved clip-path scalar record expected', { index: cursor });
+      cursor += 1;
+      return readF64At(base + 1);
+    };
+    if (shapeKind === 1) {
+      const points = new Array(itemCount);
+      for (let i = 0; i < itemCount; i += 1) {
+        const base = cursor * 6;
+        if (word(base) !== 3) throw structuralError(operation, 'resolved clip-path point record expected', { index: cursor });
+        points[i] = { x: readF64At(base + 1), y: readF64At(base + 3) };
+        cursor += 1;
+      }
+      return { type: 'polygon', fillRule: word(2) === 1 ? 'evenodd' : 'nonzero', points };
+    }
+    if (shapeKind === 2) {
+      const top = nextScalar();
+      const right = nextScalar();
+      const bottom = nextScalar();
+      const left = nextScalar();
+      let round = null;
+      if (itemCount === 12) {
+        const horizontal = [nextScalar(), nextScalar(), nextScalar(), nextScalar()];
+        const vertical = [nextScalar(), nextScalar(), nextScalar(), nextScalar()];
+        round = { horizontal, vertical };
+      }
+      return { type: 'inset', top, right, bottom, left, round };
+    }
+    if (shapeKind === 3) {
+      const radius = nextScalar();
+      const centerX = nextScalar();
+      const centerY = nextScalar();
+      return { type: 'circle', radius, centerX, centerY };
+    }
+    if (shapeKind === 4) {
+      const radiusX = nextScalar();
+      const radiusY = nextScalar();
+      const centerX = nextScalar();
+      const centerY = nextScalar();
+      return { type: 'ellipse', radiusX, radiusY, centerX, centerY };
+    }
+    throw structuralError(operation, `unknown resolved clip-path shape kind ${shapeKind}`, { shapeKind });
+  }
+
+  // 9. serializeAnimationShorthand(record) -> string | null
+  function serializeAnimationShorthand(record) {
+    const records = Array.isArray(record) ? record : [record];
+    if (records.length === 0) return null;
+    const textParts = [];
+    let textLen = 0;
+    const pushText = (s) => {
+      const bytes = encodeUtf8(s);
+      const off = textLen;
+      textParts.push(bytes);
+      textLen += bytes.length;
+      return { off, len: bytes.length };
+    };
+    const recWords = new Uint32Array(records.length * 18);
+    const recView = new DataView(recWords.buffer);
+    for (let i = 0; i < records.length; i += 1) {
+      const rec = records[i];
+      if (!rec || typeof rec !== 'object') return null;
+      const base = i * 72;
+      const name = rec.name === undefined ? null : rec.name;
+      if (name !== null) {
+        const span = pushText(String(name));
+        recView.setUint32(base, span.off, true);
+        recView.setUint32(base + 4, span.len, true);
+      } else {
+        recView.setUint32(base, VALUE_CORE_NO_TEXT, true);
+        recView.setUint32(base + 4, 0, true);
+      }
+      const duration = rec.duration === undefined ? 0 : Number(rec.duration);
+      const delay = rec.delay === undefined ? 0 : Number(rec.delay);
+      recView.setFloat64(base + 8, duration, true);
+      recView.setFloat64(base + 16, delay, true);
+      const iterationCount = rec.iterationCount === undefined ? 1 : rec.iterationCount;
+      if (iterationCount === 'infinite') {
+        recView.setUint32(base + 24, 1, true);
+        recView.setFloat64(base + 28, 0, true);
+      } else {
+        recView.setUint32(base + 24, 0, true);
+        recView.setFloat64(base + 28, Number(iterationCount), true);
+      }
+      const timing = rec.timingFunction === undefined ? 'ease' : String(rec.timingFunction);
+      const dir = rec.direction === undefined ? 'normal' : String(rec.direction).toLowerCase();
+      const fill = rec.fillMode === undefined ? 'none' : String(rec.fillMode).toLowerCase();
+      const play = rec.playState === undefined ? 'running' : String(rec.playState).toLowerCase();
+      const ts = pushText(timing);
+      recView.setUint32(base + 36, ts.off, true);
+      recView.setUint32(base + 40, ts.len, true);
+      const ds = pushText(dir);
+      recView.setUint32(base + 44, ds.off, true);
+      recView.setUint32(base + 48, ds.len, true);
+      const fs = pushText(fill);
+      recView.setUint32(base + 52, fs.off, true);
+      recView.setUint32(base + 56, fs.len, true);
+      const ps = pushText(play);
+      recView.setUint32(base + 60, ps.off, true);
+      recView.setUint32(base + 64, ps.len, true);
+    }
+    const header = encodeU32Words([records.length, textLen]);
+    const blob = concatBytes([header, new Uint8Array(recWords.buffer), ...textParts]);
+    const outcome = runExtBlob(
+      'air_style_value_serialize_animation_shorthand',
+      blob,
+      [],
+      'one',
+      1,
+      VALUE_CORE_EXT_STRIDE.str,
+      (envelope, operation) => {
+        const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.str);
+        return readTextSlice(envelope, view.getUint32(0, true), view.getUint32(4, true), operation, 'serialize_animation_shorthand result');
+      },
+      'serializeAnimationShorthand',
+    );
+    return outcome.value;
+  }
+
+  // 10. serializeTransitionShorthand(record) -> string | null
+  function serializeTransitionShorthand(record) {
+    const records = Array.isArray(record) ? record : [record];
+    if (records.length === 0) return null;
+    const textParts = [];
+    let textLen = 0;
+    const pushText = (s) => {
+      const bytes = encodeUtf8(s);
+      const off = textLen;
+      textParts.push(bytes);
+      textLen += bytes.length;
+      return { off, len: bytes.length };
+    };
+    const recWords = new Uint32Array(records.length * 10);
+    const recView = new DataView(recWords.buffer);
+    for (let i = 0; i < records.length; i += 1) {
+      const rec = records[i];
+      if (!rec || typeof rec !== 'object') return null;
+      const base = i * 40;
+      const property = rec.property === undefined ? 'all' : String(rec.property);
+      const ps = pushText(property);
+      recView.setUint32(base, ps.off, true);
+      recView.setUint32(base + 4, ps.len, true);
+      const duration = rec.duration === undefined ? 0 : Number(rec.duration);
+      const delay = rec.delay === undefined ? 0 : Number(rec.delay);
+      recView.setFloat64(base + 8, duration, true);
+      recView.setFloat64(base + 16, delay, true);
+      const timing = rec.timingFunction === undefined ? 'ease' : String(rec.timingFunction);
+      const ts = pushText(timing);
+      recView.setUint32(base + 24, ts.off, true);
+      recView.setUint32(base + 28, ts.len, true);
+      recView.setUint32(base + 32, 0, true);
+      recView.setUint32(base + 36, 0, true);
+    }
+    const header = encodeU32Words([records.length, textLen]);
+    const blob = concatBytes([header, new Uint8Array(recWords.buffer), ...textParts]);
+    const outcome = runExtBlob(
+      'air_style_value_serialize_transition_shorthand',
+      blob,
+      [],
+      'one',
+      1,
+      VALUE_CORE_EXT_STRIDE.str,
+      (envelope, operation) => {
+        const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.str);
+        return readTextSlice(envelope, view.getUint32(0, true), view.getUint32(4, true), operation, 'serialize_transition_shorthand result');
+      },
+      'serializeTransitionShorthand',
+    );
+    return outcome.value;
+  }
+
+  // 11. evaluateTimingFunction(spec, progress, options?) -> number | null
+  function evaluateTimingFunction(spec, progress, options) {
+    const opts = normalizeOptions(options, 'evaluateTimingFunction');
+    const strict = readStrictOption(opts, 'evaluateTimingFunction');
+    const specText = typeof spec === 'string' ? spec : '';
+    if (typeof progress !== 'number' || !Number.isFinite(progress)) {
+      return settleOutcome({ status: 2, value: null }, strict, 'evaluateTimingFunction');
+    }
+    const outcome = runExtText(
+      'air_style_value_evaluate_timing_function',
+      specText,
+      [progress],
+      'one',
+      1,
+      VALUE_CORE_EXT_STRIDE.f64,
+      (envelope, operation) => decodeF64Record(envelope, operation, 'evaluate_timing_function').value,
+      'evaluateTimingFunction',
+    );
+    return settleOutcome(outcome, strict, 'evaluateTimingFunction');
+  }
+
+  // 12. sampleAnimationProgress(spec, elapsedMs) -> { phase, progress, iteration } | null
+  function sampleAnimationProgress(spec, elapsedMs) {
+    if (!spec || typeof spec !== 'object') {
+      throw new ValueCoreAdapterError(
+        'value core adapter: sampleAnimationProgress spec must be an animation record object',
+        VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+        { operation: 'sampleAnimationProgress', reason: 'spec-type' },
+      );
+    }
+    if (typeof elapsedMs !== 'number' || !Number.isFinite(elapsedMs)) return null;
+    const duration = spec.duration === undefined ? 0 : Number(spec.duration);
+    const delay = spec.delay === undefined ? 0 : Number(spec.delay);
+    const iterationCount = spec.iterationCount === undefined ? 1 : spec.iterationCount;
+    const direction = spec.direction === undefined ? 'normal' : String(spec.direction).toLowerCase();
+    const fillMode = spec.fillMode === undefined ? 'none' : String(spec.fillMode).toLowerCase();
+    const directionCodes = { normal: 1, reverse: 2, alternate: 3, 'alternate-reverse': 4 };
+    const fillCodes = { none: 1, forwards: 2, backwards: 3, both: 4 };
+    const dirCode = directionCodes[direction];
+    const fillCode = fillCodes[fillMode];
+    if (dirCode === undefined || fillCode === undefined) return null;
+    if (!Number.isFinite(duration) || duration < 0 || !Number.isFinite(delay)) return null;
+    let iterationKind = 0;
+    let iterationValue = 1;
+    if (iterationCount === 'infinite') {
+      iterationKind = 1;
+      iterationValue = 0;
+    } else {
+      iterationValue = Number(iterationCount);
+      if (!Number.isFinite(iterationValue) || !(iterationValue > 0)) return null;
+    }
+    const words = new Uint32Array(12);
+    const view = new DataView(words.buffer);
+    view.setUint32(0, VALUE_CORE_NO_TEXT, true);
+    view.setUint32(4, 0, true);
+    view.setFloat64(8, duration, true);
+    view.setFloat64(16, delay, true);
+    view.setUint32(24, iterationKind, true);
+    view.setFloat64(28, iterationValue, true);
+    view.setUint32(36, dirCode, true);
+    view.setUint32(40, fillCode, true);
+    view.setUint32(44, 0, true);
+    const outcome = runExtBlob(
+      'air_style_value_sample_animation_progress',
+      new Uint8Array(words.buffer),
+      [elapsedMs],
+      'one',
+      1,
+      VALUE_CORE_EXT_STRIDE.sample,
+      (envelope, operation) => {
+        const sv = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.sample);
+        const flags = sv.getUint32(0, true);
+        const phaseCode = sv.getUint32(4, true);
+        const progressValue = sv.getFloat64(12, true);
+        const iteration = sv.getFloat64(20, true);
+        if (flags !== 1) {
+          throw structuralError(operation, 'sample record flags must be 1', { actual: flags });
+        }
+        const phases = [null, 'before', 'active', 'after'];
+        const phase = phases[phaseCode];
+        if (!phase) {
+          throw structuralError(operation, `unknown sample phase code ${phaseCode}`);
+        }
+        return { phase, progress: progressValue, iteration };
+      },
+      'sampleAnimationProgress',
+    );
+    return outcome.value;
+  }
+
+  // 13-15. keyword validators (R16_BOOL)
+  function decodeBoolRecord(envelope, operation) {
+    const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.bool);
+    const valid = view.getUint32(0, true);
+    if (valid !== 0 && valid !== 1) {
+      throw structuralError(operation, 'bool record valid flag must be 0 or 1', { actual: valid });
+    }
+    return valid === 1;
+  }
+
+  function isValidMixBlendMode(text) {
+    assertText(text, 'isValidMixBlendMode');
+    const outcome = runExtText(
+      'air_style_value_is_valid_mix_blend_mode',
+      text,
+      [],
+      'one',
+      1,
+      VALUE_CORE_EXT_STRIDE.bool,
+      decodeBoolRecord,
+      'isValidMixBlendMode',
+    );
+    return outcome.value;
+  }
+
+  function isValidIsolation(text) {
+    assertText(text, 'isValidIsolation');
+    const outcome = runExtText(
+      'air_style_value_is_valid_isolation',
+      text,
+      [],
+      'one',
+      1,
+      VALUE_CORE_EXT_STRIDE.bool,
+      decodeBoolRecord,
+      'isValidIsolation',
+    );
+    return outcome.value;
+  }
+
+  function isValidTextDecoration(text) {
+    assertText(text, 'isValidTextDecoration');
+    const outcome = runExtText(
+      'air_style_value_is_valid_text_decoration',
+      text,
+      [],
+      'one',
+      1,
+      VALUE_CORE_EXT_STRIDE.bool,
+      decodeBoolRecord,
+      'isValidTextDecoration',
+    );
+    return outcome.value;
+  }
+
+  // 16. normalizeGridLine(text, options?) -> string | null
+  function normalizeGridLine(text, options) {
+    const opts = normalizeOptions(options, 'normalizeGridLine');
+    const strict = readStrictOption(opts, 'normalizeGridLine');
+    assertText(text, 'normalizeGridLine');
+    const outcome = runExtText(
+      'air_style_value_normalize_grid_line',
+      text,
+      [],
+      'one',
+      1,
+      VALUE_CORE_EXT_STRIDE.str,
+      (envelope, operation) => {
+        const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.str);
+        return readTextSlice(envelope, view.getUint32(0, true), view.getUint32(4, true), operation, 'normalize_grid_line result');
+      },
+      'normalizeGridLine',
+    );
+    return settleOutcome(outcome, strict, 'normalizeGridLine');
+  }
+
+  // 17. parseAlignmentKeyword(prop, text, options?) -> string | null
+  function parseAlignmentKeyword(prop, text, options) {
+    const opts = normalizeOptions(options, 'parseAlignmentKeyword');
+    const strict = readStrictOption(opts, 'parseAlignmentKeyword');
+    assertText(prop, 'parseAlignmentKeyword');
+    assertText(text, 'parseAlignmentKeyword');
+    const pb = encodeUtf8(prop);
+    const tb = encodeUtf8(text);
+    const blob = concatBytes([encodeU32Words([pb.length, tb.length]), pb, tb]);
+    const outcome = runExtBlob(
+      'air_style_value_parse_alignment_keyword',
+      blob,
+      [],
+      'one',
+      1,
+      VALUE_CORE_EXT_STRIDE.str,
+      (envelope, operation) => {
+        const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.str);
+        return readTextSlice(envelope, view.getUint32(0, true), view.getUint32(4, true), operation, 'parse_alignment_keyword result');
+      },
+      'parseAlignmentKeyword',
+    );
+    return settleOutcome(outcome, strict, 'parseAlignmentKeyword');
+  }
+
+  function encodeDeclsBlob(decls, operation) {
+    const entries = [];
+    for (const key of Object.keys(decls)) {
+      const normalized = key.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
+      entries.push([normalized, String(decls[key])]);
+    }
+    const parts = [encodeU32Words([entries.length])];
+    for (const [k, v] of entries) {
+      const kb = encodeUtf8(k);
+      const vb = encodeUtf8(v);
+      parts.push(encodeU32Words([kb.length, vb.length]), kb, vb);
+    }
+    return concatBytes(parts);
+  }
+
+  // 18. parseAnimationLonghands(decls, options?) -> record | array | null
+  function parseAnimationLonghands(decls, options) {
+    const opts = normalizeOptions(options, 'parseAnimationLonghands');
+    const strict = readStrictOption(opts, 'parseAnimationLonghands');
+    if (!decls || typeof decls !== 'object' || Array.isArray(decls)) {
+      throw new ValueCoreAdapterError(
+        'value core adapter: parseAnimationLonghands decls must be a plain declaration object',
+        VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+        { operation: 'parseAnimationLonghands', reason: 'decls-type' },
+      );
+    }
+    const blob = encodeDeclsBlob(decls, 'parseAnimationLonghands');
+    const outcome = runExtBlob(
+      'air_style_value_parse_animation_longhands',
+      blob,
+      [],
+      'at-least-one',
+      256,
+      VALUE_CORE_EXT_STRIDE.animation,
+      decodeAnimationShorthand,
+      'parseAnimationLonghands',
+    );
+    return settleOutcome(outcome, strict, 'parseAnimationLonghands');
+  }
+
+  // 19. parseTransitionLonghands(decls, options?) -> record | array | null
+  function parseTransitionLonghands(decls, options) {
+    const opts = normalizeOptions(options, 'parseTransitionLonghands');
+    const strict = readStrictOption(opts, 'parseTransitionLonghands');
+    if (!decls || typeof decls !== 'object' || Array.isArray(decls)) {
+      throw new ValueCoreAdapterError(
+        'value core adapter: parseTransitionLonghands decls must be a plain declaration object',
+        VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+        { operation: 'parseTransitionLonghands', reason: 'decls-type' },
+      );
+    }
+    const blob = encodeDeclsBlob(decls, 'parseTransitionLonghands');
+    const outcome = runExtBlob(
+      'air_style_value_parse_transition_longhands',
+      blob,
+      [],
+      'at-least-one',
+      256,
+      VALUE_CORE_EXT_STRIDE.transition,
+      decodeTransitionShorthand,
+      'parseTransitionLonghands',
+    );
+    return settleOutcome(outcome, strict, 'parseTransitionLonghands');
+  }
+
+  // 20. parseFlexBasis(text, options?) -> string | object | null
+  function parseFlexBasis(text, options) {
+    const opts = normalizeOptions(options, 'parseFlexBasis');
+    const strict = readStrictOption(opts, 'parseFlexBasis');
+    assertText(text, 'parseFlexBasis');
+    const outcome = runExtText(
+      'air_style_value_parse_flex_basis',
+      text,
+      [],
+      'one',
+      1,
+      VALUE_CORE_EXT_STRIDE.flexBasis,
+      (envelope, operation) => {
+        const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.flexBasis);
+        const kind = view.getUint32(0, true);
+        const unitCode = view.getUint32(4, true);
+        const value = view.getFloat64(8, true);
+        if (kind === 1) return 'auto';
+        if (kind === 2) return 'content';
+        if (kind === 3) {
+          const unit = VALUE_CORE_LENGTH_UNITS[unitCode];
+          if (unit === undefined || unit === 'auto' || unit === 'none' || unit === 'calc') {
+            throw structuralError(operation, `flex-basis length carries invalid unit code ${unitCode}`);
+          }
+          if (!Number.isFinite(value)) throw structuralError(operation, 'flex-basis length is non-finite');
+          return { unit, value };
+        }
+        if (kind === 4) {
+          const off = view.getUint32(8, true);
+          const len = view.getUint32(12, true);
+          const expression = readTextSlice(envelope, off, len, operation, 'flex-basis calc expression');
+          return { unit: 'calc', value: 0, expression };
+        }
+        throw structuralError(operation, `unknown flex-basis kind code ${kind}`);
+      },
+      'parseFlexBasis',
+    );
+    return settleOutcome(outcome, strict, 'parseFlexBasis');
+  }
+
+  // 21. parseFontVariantNumeric(text, options?) -> string[] | null
+  function parseFontVariantNumeric(text, options) {
+    const opts = normalizeOptions(options, 'parseFontVariantNumeric');
+    const strict = readStrictOption(opts, 'parseFontVariantNumeric');
+    assertText(text, 'parseFontVariantNumeric');
+    const outcome = runExtText(
+      'air_style_value_parse_font_variant_numeric',
+      text,
+      [],
+      'at-least-one',
+      32,
+      VALUE_CORE_EXT_STRIDE.str,
+      (envelope, operation) => {
+        const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * VALUE_CORE_EXT_STRIDE.str);
+        const tokens = new Array(envelope.count);
+        for (let i = 0; i < envelope.count; i += 1) {
+          const base = i * 16;
+          tokens[i] = readTextSlice(envelope, view.getUint32(base, true), view.getUint32(base + 4, true), operation, 'font-variant-numeric token');
+        }
+        return tokens;
+      },
+      'parseFontVariantNumeric',
+    );
+    return settleOutcome(outcome, strict, 'parseFontVariantNumeric');
+  }
+
+  // 22. parseCssContent(text, options?) -> content info | null
+  function parseCssContent(text, options) {
+    const opts = normalizeOptions(options, 'parseCssContent');
+    const strict = readStrictOption(opts, 'parseCssContent');
+    assertText(text, 'parseCssContent');
+    const outcome = runExtText(
+      'air_style_value_parse_css_content',
+      text,
+      [],
+      'at-least-one',
+      256,
+      VALUE_CORE_EXT_STRIDE.content,
+      (envelope, operation) => {
+        const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * VALUE_CORE_EXT_STRIDE.content);
+        const word = (i) => view.getUint32(i * 4, true);
+        const kindCode = word(0);
+        const kinds = [null, 'string', 'none', 'normal', 'unsupported'];
+        const kind = kinds[kindCode];
+        if (!kind) throw structuralError(operation, `unknown content kind code ${kindCode}`);
+        const raw = readTextSlice(envelope, word(1), word(2), operation, 'content raw');
+        const textOff = word(3);
+        const textLen = word(4);
+        const textValue = textOff === VALUE_CORE_NO_TEXT && textLen === 0
+          ? ''
+          : readTextSlice(envelope, textOff, textLen, operation, 'content text');
+        const unsupCount = word(5);
+        const unsupported = [];
+        for (let i = 0; i < unsupCount; i += 1) {
+          const base = (1 + i) * 8;
+          unsupported.push(readTextSlice(envelope, word(base), word(base + 1), operation, 'content unsupported'));
+        }
+        return { kind, raw, text: textValue, unsupported };
+      },
+      'parseCssContent',
+    );
+    return settleOutcome(outcome, strict, 'parseCssContent');
+  }
+
+  // 23. parseGridAutoFlow(text, options?) -> string | null
+  function parseGridAutoFlow(text, options) {
+    const opts = normalizeOptions(options, 'parseGridAutoFlow');
+    const strict = readStrictOption(opts, 'parseGridAutoFlow');
+    assertText(text, 'parseGridAutoFlow');
+    const outcome = runExtText(
+      'air_style_value_parse_grid_auto_flow',
+      text,
+      [],
+      'one',
+      1,
+      VALUE_CORE_EXT_STRIDE.str,
+      (envelope, operation) => {
+        const view = new DataView(envelope.buffer, envelope.ptr, VALUE_CORE_EXT_STRIDE.str);
+        return readTextSlice(envelope, view.getUint32(0, true), view.getUint32(4, true), operation, 'parse_grid_auto_flow result');
+      },
+      'parseGridAutoFlow',
+    );
+    return settleOutcome(outcome, strict, 'parseGridAutoFlow');
+  }
+
+  // 24. parseGridTrackList(text, options?) -> track array | null
+  function parseGridTrackList(text, options) {
+    const opts = normalizeOptions(options, 'parseGridTrackList');
+    const strict = readStrictOption(opts, 'parseGridTrackList');
+    assertText(text, 'parseGridTrackList');
+    const kindRaw = readProp(opts, 'kind');
+    const kindAuto = kindRaw.ok && kindRaw.value === 'auto';
+    const outcome = runExtText(
+      'air_style_value_parse_grid_track_list',
+      text,
+      [kindAuto ? 1 : 0],
+      'many',
+      1024,
+      VALUE_CORE_EXT_STRIDE.gridTrack,
+      (envelope, operation) => decodeGridTrackList(envelope, operation),
+      'parseGridTrackList',
+    );
+    return settleOutcome(outcome, strict, 'parseGridTrackList');
+  }
+
+  function decodeGridTrackList(envelope, operation) {
+    const view = new DataView(envelope.buffer, envelope.ptr, envelope.count * VALUE_CORE_EXT_STRIDE.gridTrack);
+    const word = (i) => view.getUint32(i * 4, true);
+    const f64At = (base) => new DataView(new Uint32Array([word(base), word(base + 1)]).buffer).getFloat64(0, true);
+    const parseAt = (index) => {
+      const base = index * 8;
+      const kind = word(base);
+      let track;
+      let next = index + 1;
+      if (kind === 1) track = { type: 'auto' };
+      else if (kind === 2) track = { type: 'min-content' };
+      else if (kind === 3) track = { type: 'max-content' };
+      else if (kind === 4) {
+        const unit = VALUE_CORE_LENGTH_UNITS[word(base + 1)];
+        if (unit === 'calc') {
+          const expression = readTextSlice(envelope, word(base + 4), word(base + 5), operation, 'grid track calc expression');
+          track = { type: 'length', unit: 'calc', value: 0, expression };
+        } else {
+          track = { type: 'length', unit, value: f64At(base + 2) };
+        }
+      } else if (kind === 5) {
+        track = { type: 'fr', value: f64At(base + 2) };
+      } else if (kind === 6) {
+        const a = parseAt(index + 1);
+        const b = parseAt(a.next);
+        track = { type: 'minmax', min: a.track, max: b.track };
+        next = b.next;
+      } else if (kind === 7) {
+        const child = parseAt(index + 1);
+        track = { type: 'fit-content', value: child.track };
+        next = child.next;
+      } else if (kind === 8) {
+        const countKind = word(base + 1);
+        let count;
+        if (countKind === 0) count = f64At(base + 2);
+        else if (countKind === 1) count = 'auto-fill';
+        else count = 'auto-fit';
+        const childCount = word(base + 6);
+        const tracks = [];
+        let cursor = index + 1;
+        for (let i = 0; i < childCount; i += 1) {
+          const child = parseAt(cursor);
+          tracks.push(child.track);
+          cursor = child.next;
+        }
+        track = { type: 'repeat', count, tracks };
+        next = cursor;
+      } else if (kind === 9) {
+        const count = word(base + 6);
+        const names = [];
+        let cursor = index + 1;
+        for (let i = 0; i < count; i += 1) {
+          const nb = cursor * 8;
+          names.push(readTextSlice(envelope, word(nb + 2), word(nb + 3), operation, 'grid line name'));
+          cursor += 1;
+        }
+        track = { type: 'line-names', names };
+        next = cursor;
+      } else {
+        throw structuralError(operation, `unknown grid track kind code ${kind}`, { index });
+      }
+      return { track, next };
+    };
+    const tracks = [];
+    let cursor = 0;
+    while (cursor < envelope.count) {
+      const parsed = parseAt(cursor);
+      tracks.push(parsed.track);
+      cursor = parsed.next;
+    }
+    return tracks;
+  }
+
   const adapter = {
     get name() { return VALUE_CORE_ADAPTER_NAME; },
     get abiVersion() { return VALUE_CORE_ADAPTER_ABI_VERSION; },
@@ -2694,6 +4222,30 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
     parseClipPath,
     parseAnimationShorthand,
     parseTransitionShorthand,
+    evaluateCalc,
+    resolveLength,
+    resolveVars,
+    expandShorthand,
+    decomposeAffinePercentCalc,
+    parseBackgroundImageLayers,
+    parseKeyframes,
+    resolveClipPath,
+    serializeAnimationShorthand,
+    serializeTransitionShorthand,
+    evaluateTimingFunction,
+    sampleAnimationProgress,
+    isValidMixBlendMode,
+    isValidIsolation,
+    isValidTextDecoration,
+    normalizeGridLine,
+    parseAlignmentKeyword,
+    parseAnimationLonghands,
+    parseTransitionLonghands,
+    parseFlexBasis,
+    parseFontVariantNumeric,
+    parseCssContent,
+    parseGridAutoFlow,
+    parseGridTrackList,
   };
   Object.freeze(adapter);
   ADAPTER_INSTANCES.add(adapter);
