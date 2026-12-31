@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
 import {
   parseLength,
   parseShadowList,
@@ -7,14 +9,29 @@ import {
   splitValueTokens,
 } from '../../src/air-style/values.mjs';
 import {
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+import {
   parseShadowOutset,
   parseShadowOutsetInput,
   shadowOutsetFor,
 } from '../../src/air-composite/group-layer.mjs';
 import {
   normalizeTextShadowLayers,
-  sampleAnimatedStyle,
-} from '../air-runtime/oracle/render-plan-oracle.mjs';
+} from '../../src/air-runtime/render-plan-style.mjs';
+import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan-anim-records.mjs';
+
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const coreModule = new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_URL)));
+const coreInstance = new WebAssembly.Instance(coreModule, {});
+const valueCoreBinding = { exports: coreInstance.exports, memory: coreInstance.exports.memory };
+const savedValueCoreProvider = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(valueCoreBinding);
+
+test.after(() => {
+  setValueCoreAdapterProvider(savedValueCoreProvider);
+});
 
 const EPS = 1e-6;
 const BLACK = Object.freeze({ r: 0, g: 0, b: 0, a: 1 });

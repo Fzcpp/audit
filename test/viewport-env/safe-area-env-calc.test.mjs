@@ -30,10 +30,7 @@ import {
 import {
   StyleResolver,
 } from '../../src/air-style/resolver.mjs';
-import {
-  readStyleF32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
-import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { el } from '../air-style/helpers.mjs';
 
 const INSETS = { top: 47, right: 21, bottom: 34, left: 13 };
@@ -245,17 +242,20 @@ test('M1070 nested var() resolution composes with env() fallback and calc()', ()
   }]);
   const node = el('div', { className: 'box' });
   const record = r.resolveNode(node, { viewport: env });
-  assert.equal(readStyleF32(record, STYLE_U32.PT), 59);
-  assert.equal(readStyleF32(record, STYLE_U32.PB), 44);
-  assert.equal(readStyleF32(record, STYLE_U32.PL), 13);
-  assert.equal(readStyleF32(record, STYLE_U32.PR), 21);
+  const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
+  const readValue = (rec, offset) => new DataView(rec.buffer, rec.byteOffset, rec.byteLength).getFloat32(offset * 4, true);
+  assert.ok(view.byteLength >= 128 * 4);
+  assert.equal(readValue(record, STYLE_V2_WORD.PADDING_TOP_VALUE), 59);
+  assert.equal(readValue(record, STYLE_V2_WORD.PADDING_BOTTOM_VALUE), 44);
+  assert.equal(readValue(record, STYLE_V2_WORD.PADDING_LEFT_VALUE), 13);
+  assert.equal(readValue(record, STYLE_V2_WORD.PADDING_RIGHT_VALUE), 21);
 
   const zeroEnv = notchedEnv({ top: 0, bottom: 0, left: 0, right: 0 });
   const zeroRecord = r.resolveNode(node, { viewport: zeroEnv });
-  assert.equal(readStyleF32(zeroRecord, STYLE_U32.PT), 12);
-  assert.equal(readStyleF32(zeroRecord, STYLE_U32.PB), 10);
-  assert.equal(readStyleF32(zeroRecord, STYLE_U32.PL), 0);
-  assert.equal(readStyleF32(zeroRecord, STYLE_U32.PR), 0);
+  assert.equal(readValue(zeroRecord, STYLE_V2_WORD.PADDING_TOP_VALUE), 12);
+  assert.equal(readValue(zeroRecord, STYLE_V2_WORD.PADDING_BOTTOM_VALUE), 10);
+  assert.equal(readValue(zeroRecord, STYLE_V2_WORD.PADDING_LEFT_VALUE), 0);
+  assert.equal(readValue(zeroRecord, STYLE_V2_WORD.PADDING_RIGHT_VALUE), 0);
 });
 
 test('M1070 malformed env() inputs never produce NaN or throw', () => {

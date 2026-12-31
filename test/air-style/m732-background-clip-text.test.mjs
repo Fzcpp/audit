@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { STYLE_U32, readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { normalizeStyle } from '../../src/air-runtime/render-plan-style.mjs';
 import { doc, el, textNode } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
@@ -20,7 +20,7 @@ function resolve(rules, nodes) {
 
 test('M732 sheep logo: background-clip:text + transparent fill resolve into BoxExtras', () => {
   const logo = el('h1', { className: 'logo', children: [textNode('羊了个羊')] });
-  const { r, res } = resolve([{
+  const { r } = resolve([{
     selector: '.logo',
     declarations: {
       color: 'transparent',
@@ -37,8 +37,9 @@ test('M732 sheep logo: background-clip:text + transparent fill resolve into BoxE
   assert.equal(extras.filter.length, 1);
   assert.equal(extras.filter[0].type, 'drop-shadow');
   // unprefixed background-clip also normalizes (vendor prefix stripped upstream)
-  const rec = res.styles.get(logo);
-  assert.equal(readStyleF32(rec, STYLE_U32.COLOR_A), 0);
+  const words = r.getStyleRecordV2(logo);
+  const style = normalizeStyle(null, null, extras, { words, tables: r.getStyleRecordV2SideTables() });
+  assert.equal(style.color[3], 0);
   // gradient layers still exposed as metadata for the clip-text paint gate
   assert.equal(r.getBackgroundLayers(logo)[0].type, 'gradient');
 });
