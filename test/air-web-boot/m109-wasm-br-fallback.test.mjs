@@ -18,11 +18,12 @@ import {
 import { AIR_WEB_BOOT_ERROR as CODES, isAirWebBootError } from '../../src/air-web-boot/errors.mjs';
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
-import { createFakeEnv, createMockGL2, readFontShaperWasm, readLayoutWasm } from './helpers.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import { createFakeEnv, createMockGL2, readCoreWasm } from './helpers.mjs';
 
 const PLAIN = 'https://cdn.test/game/kernel.wasm';
 const BR = 'https://cdn.test/game/kernel.wasm.br';
-const EMPTY_RULES = { version: 1, rules: [] };
+const EMPTY_RULES = bakeCssTextsToPrecompiledTable([]).bytes;
 function m109TestFontAssetBytes() {
   return encodeFontAsset({
     unitsPerEm: 1000, fontSizePx: 1000, ascenderUnits: 800, descenderUnits: 200, lineGapUnits: 40,
@@ -439,22 +440,13 @@ test('M109 loader.fetchWasm integrates with pending tracking (whenReady drains a
   assert.equal(stats.bytes, 2, 'plain + brotli variant fetches counted as bytes fetches');
 });
 
-test('M109 boot: layout wasm loads from .wasm.br when the plain candidate 404s (real assembly)', async () => {
+test('M109 boot: unified core loads from .wasm.br when the plain candidate 404s (real assembly)', async () => {
   const html = '<html><body><div class="x">x</div></body></html>';
-  const EMPTY_RULES = { version: 1, rules: [] };
-function m109TestFontAssetBytes() {
-  return encodeFontAsset({
-    unitsPerEm: 1000, fontSizePx: 1000, ascenderUnits: 800, descenderUnits: 200, lineGapUnits: 40,
-    xHeightUnits: 500, faceIndex: 0, fontHash: 0x0badf00d,
-    codePoints: [0x20, 0x78], advancesUnits: [250, 620], kernPairsUnits: [],
-    coverageIntervals: [{ start: 0x20, end: 0x7e }],
-  });
-}
-const BASE = 'https://games.test/m109/index.html';
-  const LAYOUT_PLAIN = 'https://games.test/m109/audit_layout_kernel.wasm';
-  const LAYOUT_BR = `${LAYOUT_PLAIN}.br`;
-  const layoutBytes = readLayoutWasm();
-  const layoutBr = brotli(layoutBytes, 1);
+  const BASE = 'https://games.test/m109/index.html';
+  const CORE_PLAIN = 'https://games.test/crates/audit-core/dist-v5/audit_core.wasm';
+  const CORE_BR = `${CORE_PLAIN}.br`;
+  const coreBytes = readCoreWasm();
+  const coreBr = brotli(coreBytes, 1);
   const calls = [];
   const envBundle = createFakeEnv({ gl: createMockGL2({}) });
   const boot = createAirGameBoot({
@@ -463,38 +455,55 @@ const BASE = 'https://games.test/m109/index.html';
     fetchText: (url) => (url === BASE ? Promise.resolve(html) : Promise.reject(new Error(`404 ${url}`))),
     fetchBytes: (url) => {
       calls.push(url);
-      if (url === LAYOUT_BR) return Promise.resolve(new Uint8Array(layoutBr));
+      if (url === CORE_BR) return Promise.resolve(new Uint8Array(coreBr));
       return Promise.reject(new Error(`404 ${url}`));
     },
-    layoutWasmUrl: LAYOUT_PLAIN,
-    options: { decompressBrotli: zlibDecompress, precompiledRules: EMPTY_RULES, keyframes: [], fontAsset: m109TestFontAssetBytes() },
+    options: {
+      decompressBrotli: zlibDecompress,
+      wasmBr: true,
+      precompiledRules: EMPTY_RULES,
+      keyframes: [],
+      fontAsset: m109TestFontAssetBytes(),
+    },
   });
   try {
     await boot.init();
-    assert.ok(calls.includes(LAYOUT_PLAIN), 'plain layout candidate probed first');
-    assert.ok(calls.includes(LAYOUT_BR), 'brotli layout candidate fetched after plain 404');
-    assert.ok(boot.runtimeHandle, 'real assembly created from the decompressed layout wasm');
+    assert.ok(calls.includes(CORE_PLAIN), 'plain core candidate probed first');
+    assert.ok(calls.includes(CORE_BR), 'brotli core candidate fetched after plain 404');
+    assert.ok(boot.core, 'unified core loaded from the decompressed .wasm.br payload');
+    assert.equal(boot.getDiagnostics().core.source, 'br', 'core diagnostics report the brotli source');
+    assert.ok(boot.runtimeHandle, 'real assembly created from the brotli-loaded unified core');
   } finally {
     boot.dispose();
   }
 });
 
-test('M109 boot: explicit layoutWasmUrl with plain+brotli both missing fails closed LAYOUT_WASM_FETCH_FAILED', async () => {
+test('M109 boot: retired layoutWasmUrl fails closed INVALID_OPTIONS and missing core candidates fail CORE_WASM_FETCH_FAILED', async () => {
   const html = '<html><body><p>x</p></body></html>';
   const BASE = 'https://games.test/m109/index.html';
   const LAYOUT_PLAIN = 'https://games.test/m109/audit_layout_kernel.wasm';
   const envBundle = createFakeEnv({ gl: createMockGL2({}) });
+  assert.throws(
+    () => createAirGameBoot({
+      env: envBundle.env,
+      baseUrl: BASE,
+      layoutWasmUrl: LAYOUT_PLAIN,
+      options: { decompressBrotli: zlibDecompress, precompiledRules: EMPTY_RULES, keyframes: [], fontAsset: m109TestFontAssetBytes() },
+    }),
+    (err) => err.name === 'AirWebBootError' && err.code === CODES.INVALID_OPTIONS,
+    'standalone layoutWasmUrl opt-in is retired',
+  );
+
   const boot = createAirGameBoot({
     env: envBundle.env,
     baseUrl: BASE,
     fetchText: (url) => (url === BASE ? Promise.resolve(html) : Promise.reject(new Error(`404 ${url}`))),
     fetchBytes: (url) => Promise.reject(new Error(`404 ${url}`)),
-    layoutWasmUrl: LAYOUT_PLAIN,
     options: { decompressBrotli: zlibDecompress, precompiledRules: EMPTY_RULES, keyframes: [], fontAsset: m109TestFontAssetBytes() },
   });
   try {
     await assert.rejects(boot.init(), (err) => {
-      assert.equal(err.code, CODES.LAYOUT_WASM_FETCH_FAILED);
+      assert.equal(err.code, CODES.CORE_WASM_FETCH_FAILED);
       return true;
     });
   } finally {

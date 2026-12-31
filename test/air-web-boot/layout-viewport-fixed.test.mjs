@@ -15,8 +15,10 @@
 // (StyleRecord v2 position word or a plain { position: 'fixed' } object).
 // Pure Node, self-contained helpers.
 import '../air-layout/wasm-default.mjs';
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
 import { layoutTree } from '../air-layout/helpers.mjs';
@@ -29,8 +31,29 @@ import {
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 
 const VP = { width: 800, height: 600 };
+
+const priorInlineProvider = getInlineCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  )))),
+  {},
+);
+const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineAdapter);
+});
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+});
 
 function decls(selector, pairs, order = 0) {
   return { selector, declarations: pairs.map(([prop, value]) => ({ prop, value })), media: null, order };
