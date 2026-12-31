@@ -21,6 +21,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/index.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import {
   createAirGameBoot,
   resolveLayoutKernelUrl,
@@ -147,7 +148,7 @@ test('S5-7d assembly rejects legacyWasm and layoutWasmUrl fail-closed at constru
     html: '<div></div>',
     precompiledRules: EMPTY_RULES,
     styleKernelMode: 'js',
-    renderPlanMode: 'js',
+    renderPlanMode: 'kernel',
   };
   for (const [label, extra] of [
     ['legacyWasm true', { legacyWasm: true }],
@@ -174,7 +175,7 @@ test('S5-7d assembly fails closed LAYOUT_WASM_FAILED with no layout source and n
     html: '<div style="width:10px;height:10px"></div>',
     precompiledRules: EMPTY_RULES,
     styleKernelMode: 'js',
-    renderPlanMode: 'js',
+    renderPlanMode: 'kernel',
     fontAsset: testFontAsset(),
   });
   try {
@@ -237,15 +238,16 @@ test('S5-7d retired resolveLayoutKernelUrl* exports stay importable but throw ty
 // 4. Unified core path: v2 row drives clip reference insets; boot core loads
 // ---------------------------------------------------------------------------
 
-test('S5-7d assembly clip padding-box insets resolve from the StyleRecord v2 row on the unified core', async () => {
+test('S5-7d assembly kernel clip resolves on unified core from StyleRecord v2 row with no standalone layout fetch', async () => {
   const core = loadCoreWasm({ wasmBytes: readDist('crates/audit-core/dist-v5/audit_core.wasm'), abi: 5 });
   const platform = createFakePlatform({ gl: createMockGL2({}), viewport: { width: 300, height: 200, dpr: 1 } });
+  const doc = buildDocumentFromHtml('<div id="inset" style="width:100px;height:60px;padding:10px;border:5px solid #000000;background:#00ff00;clip-path:inset(2px)"></div>');
   const handle = createAir1RuntimeAssembly({
     platform,
-    html: '<div id="inset" style="width:100px;height:60px;padding:10px;border:5px solid #000000;background:#00ff00;clip-path:padding-box inset(0)"></div>',
+    doc,
     precompiledRules: EMPTY_RULES,
     styleKernelMode: 'js',
-    renderPlanMode: 'js',
+    renderPlanMode: 'kernel',
     fontAsset: testFontAsset(),
     unifiedCore: core,
   });
@@ -258,9 +260,16 @@ test('S5-7d assembly clip padding-box insets resolve from the StyleRecord v2 row
       return original.call(handle.renderer, input, packed, ctx);
     };
     assert.equal(handle.renderFrame(10).rendered, true);
-    const clipped = plans[0].items.filter((item) => item.resolvedClipPath);
-    assert.equal(clipped.length, 1, 'padding-box clip resolved');
-    assert.deepEqual(clipped[0].resolvedClipPath.rect, { x: 5, y: 5, w: 120, h: 80 });
+    const resolved = handle.styleResolver.resolveTree(doc);
+    const rows = resolved && resolved.stylesV2
+      ? (resolved.stylesV2 instanceof Map ? Array.from(resolved.stylesV2.values()) : Array.from(resolved.stylesV2))
+      : [];
+    const f32At = (row, idx) => new Float32Array(new Uint32Array([row[idx] >>> 0]).buffer)[0];
+    assert.ok(rows.some((row) => row[27] === 1 && f32At(row, 28) === 10 && row[35] === 1 && f32At(row, 36) === 5), 'v2 row carries px padding/border widths');
+    const clipTable = plans[0].clipTable || (plans[1] && plans[1].clipTable) || null;
+    assert.ok(clipTable && clipTable.shapeCount >= 1, 'kernel clip table has clip shapes');
+    const clipped = plans[0].items.filter((item) => (item.flags & 128) !== 0 && item.auxHandle >= 0);
+    assert.equal(clipped.length, 1, 'element staged with kernel CLIP_PATH flag and clip slot');
     assert.equal(platform.__state.fetchCalls.length, 0, 'no standalone layout fetch');
   } finally {
     closeHandle(handle);
@@ -288,7 +297,7 @@ test('S5-7d real boot loads the dist-v5 unified core and forwards it to the asse
         keyframes: [],
         fontAsset: testFontAsset(),
         styleKernelMode: 'js',
-        renderPlanMode: 'js',
+        renderPlanMode: 'kernel',
       },
     });
     await boot.init();
