@@ -49,6 +49,7 @@
  */
 import { camelToKebab, toCamelStyleProp } from './helpers.mjs';
 import { isValidLonghandValue, isDynamicDeclarationValue } from './style-grammar.mjs';
+import { resolveInlineCoreAdapter } from './inline-core-adapter.mjs';
 
 function normalizePriority(p) {
   return String(p == null ? '' : p).trim().toLowerCase() === 'important' ? 'important' : '';
@@ -849,6 +850,25 @@ export class VStyleDeclaration {
     return expanded.map(([name, v]) => [name, v, prio]);
   }
   _applyCssText(value) {
+    // M507：绑定了 inline core provider 时，cssText 解析 / shorthand 展开 /
+    // 长手校验全部委托 Rust inline kernel（fail closed：adapter 抛出的 typed
+    // InlineCoreAdapterError 直接冒泡，不回退 JS 解析器）。内核 status 1（空
+    // 输入）等价于空条目集；无效声明由内核按 CSSOM 语义丢弃。
+    const adapter = resolveInlineCoreAdapter();
+    if (adapter) {
+      const next = adapter.parseCssText(value == null ? '' : String(value));
+      const cur = this._entries;
+      if (next.length === cur.length) {
+        let same = true;
+        for (let i = 0; i < next.length; i++) {
+          if (next[i][0] !== cur[i][0] || next[i][1] !== cur[i][1] || (next[i][2] || '') !== (cur[i][2] || '')) { same = false; break; }
+        }
+        if (same) return;
+      }
+      this._entries = next;
+      if (this._onChange) this._onChange();
+      return;
+    }
     const parsed = parseCssText(value);
     const next = [];
     for (const [name, v, p] of parsed) {
@@ -881,6 +901,17 @@ export class VStyleDeclaration {
     if (this._onChange) this._onChange();
   }
   _setProp(camelName, value, priority) {
+    // M507：绑定 inline core provider 时 setProperty / 属性写入委托 Rust
+    // inline kernel 的 set_property（校验、shorthand 展开、落位、同值 no-change
+    // 均由内核判定）；adapter 失败直接抛 typed 错误，不回退 JS 路径。
+    const adapter = resolveInlineCoreAdapter();
+    if (adapter) {
+      const result = adapter.setProperty(this._entriesArray(), camelName, value, priority);
+      if (!result.changed) return;
+      this._entries = result.entries;
+      if (this._onChange) this._onChange();
+      return;
+    }
     const prio = normalizePriority(priority);
     // 空值判定（M1004）：纯空白视为清除声明（与空串同路）；其余值原样保留
     // 存储（历史契约：' block ' 等带空白值按原文往返、grammar 自行 trim 校验）。
