@@ -496,6 +496,38 @@ test('M527 spec: kernel-bound parseCssFilter matches CSS Filter Effects §6 lite
   }
 });
 
+test('M527 spec: lengthCtx options resolve em/rem/vw filter lengths with CSS unit arithmetic', () => {
+  const lengthCtx = { parentFontSize: 10, rootFontSize: 20, viewport: { width: 800, height: 600 } };
+  const restore = bindProvider(realBinding);
+  try {
+    // 4em at parentFontSize 10 = 40px; 2rem at rootFontSize 20 = 40px;
+    // 2vw at viewport width 800 = 16px.
+    const em = parseCssFilter('blur(4em)', { lengthCtx });
+    assert.equal(em.supported, true);
+    assert.ok(approxEqual(em.blurPx, 40), `blur(4em) with parentFontSize 10 = 40px, got ${em.blurPx}`);
+
+    const rem = parseCssFilter('blur(2rem)', { lengthCtx });
+    assert.equal(rem.supported, true);
+    assert.ok(approxEqual(rem.blurPx, 40), `blur(2rem) with rootFontSize 20 = 40px, got ${rem.blurPx}`);
+
+    const vw = parseCssFilter('blur(2vw)', { lengthCtx });
+    assert.equal(vw.supported, true);
+    assert.ok(approxEqual(vw.blurPx, 16), `blur(2vw) at width 800 = 16px, got ${vw.blurPx}`);
+
+    const shadow = parseCssFilter('drop-shadow(1em 2rem 3px black)', { lengthCtx });
+    assert.equal(shadow.supported, true);
+    assertShapeParity(shadow, expectedFilterSummary({
+      functions: [{
+        name: 'drop-shadow',
+        value: { type: 'drop-shadow', offsetX: 10, offsetY: 40, blur: 3, color: { r: 0, g: 0, b: 0, a: 1 } },
+        raw: 'drop-shadow(1em 2rem 3px black)',
+      }],
+    }), 'drop-shadow(1em 2rem 3px black) with lengthCtx');
+  } finally {
+    restore();
+  }
+});
+
 test('M527 spec: invalid chains keep partial diagnosis through per-token kernel recovery', () => {
   const restore = bindProvider(realBinding);
   try {
