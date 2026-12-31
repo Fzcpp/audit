@@ -22,6 +22,8 @@ import { fileURLToPath } from 'node:url';
 
 import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
 import { layoutTree } from '../air-layout/helpers.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
+import { createStyleKernelResolverView } from '../../src/air-style/kernel-resolver.mjs';
 import { computeStickyDisplacement, normalizeStickyMeta } from '../../src/air-runtime/runtime.mjs';
 import {
   STYLE_V2_WORD,
@@ -29,7 +31,6 @@ import {
   encodeStyleRecordV2,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import {
   createInlineCoreAdapter,
@@ -80,9 +81,21 @@ function findByClass(node, cls) {
 function bootHarness(html, rules, viewport) {
   const bootDoc = buildDocumentFromHtml('<html><body></body></html>');
   const asmDoc = buildDocumentFromHtml(html);
-  const resolver = new StyleResolver({});
-  resolver.setRules(rules);
+  const resolver = createKernelTestHarness(rules);
   resolver.resolveTree(asmDoc.documentElement, { viewport: VP });
+  // The kernel resolver does not stamp `styleRecordV2` on document nodes (the
+  // retired JS resolver did); the boot layout feedback classifies fixed/sticky
+  // position from that node field, so mirror the resolver's v2 row onto each
+  // element exactly as the single-tree resolver used to stamp it.
+  const stampV2 = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (node.nodeType === 1) {
+      const row = resolver.getStyleRecordV2(node);
+      if (row) node.styleRecordV2 = row;
+    }
+    for (const child of node.childNodes || []) stampV2(child);
+  };
+  stampV2(asmDoc.documentElement);
   const engine = createLayoutEngine({
     measureTextRun: (input) => ({ width: Array.from(input.text).length * 10, height: 20 }),
   });
@@ -92,7 +105,11 @@ function bootHarness(html, rules, viewport) {
     getViewport: () => ({ ...VP, ...vp, dpr: 1 }),
   });
   feedback.attach();
-  feedback.attachAssembly({ doc: asmDoc, layoutEngine: engine, styleResolver: resolver });
+  feedback.attachAssembly({
+    doc: asmDoc,
+    layoutEngine: engine,
+    styleResolver: createStyleKernelResolverView(resolver.kernel),
+  });
   const res = engine.layoutTree(asmDoc.documentElement, {
     viewport: { ...VP, scrollX: vp.scrollX || 0, scrollY: vp.scrollY || 0 },
     getStyleRecord: (node) => resolver.resolveNode(node, { viewport: VP }),
