@@ -8,7 +8,82 @@
 // single-line nowrap clipping boxes with an explicit host declaration.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { el, text, layout, charMeasurer, makeStyle } from './helpers.mjs';
+import './wasm-default.mjs';
+import { createRustLayout } from '../../src/air-layout/rust-layout.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+
+const defaultEngine = createRustLayout();
+
+// Contract defaults matching the retired v1 helper's explicit slots so every
+// fixture node carries its own resolved values (the kernel never inherits).
+const STYLE_DEFAULTS = Object.freeze({
+  display: 'block', position: 'static', boxSizing: 'content-box',
+  overflowX: 'visible', overflowY: 'visible',
+  flexDirection: 'row', flexWrap: 'nowrap', alignItems: 'stretch', justifyContent: 'flex-start',
+  whiteSpace: 'normal', fontSize: 16, lineHeight: '19.2px', flexGrow: 0, flexShrink: 1,
+});
+const LEN_KEYS = ['width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight', 'left', 'top', 'right', 'bottom'];
+const NUMBER_KEYS = ['fontSize', 'opacity', 'flexGrow', 'flexShrink', 'marginTop', 'marginLeft', 'marginRight', 'marginBottom', 'paddingTop', 'paddingLeft', 'paddingRight', 'paddingBottom', 'borderTopWidth', 'borderLeftWidth', 'borderRightWidth', 'borderBottomWidth'];
+const ENUM_KEYS = ['display', 'position', 'boxSizing', 'overflowX', 'overflowY', 'flexDirection', 'flexWrap', 'alignItems', 'justifyContent', 'whiteSpace', 'verticalAlign'];
+
+function lengthValue(value) {
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string') {
+    if (value === 'auto') return 'auto';
+    if (value.endsWith('%')) return { value: Number(value.slice(0, -1)), unit: '%' };
+    if (value.endsWith('px')) return { value: Number(value.slice(0, -2)), unit: 'px' };
+    return Number(value);
+  }
+  return value;
+}
+
+function makeStyle(spec = {}) {
+  const fields = { ...STYLE_DEFAULTS };
+  for (const key of LEN_KEYS) {
+    if (spec[key] !== undefined) fields[key] = lengthValue(spec[key]);
+  }
+  for (const key of NUMBER_KEYS) {
+    if (spec[key] !== undefined) fields[key] = spec[key];
+  }
+  for (const key of ENUM_KEYS) {
+    if (spec[key] !== undefined) fields[key] = spec[key];
+  }
+  if (spec.overflow !== undefined) {
+    fields.overflowX = spec.overflow;
+    fields.overflowY = spec.overflow;
+  }
+  if (spec.lineHeight !== undefined) fields.lineHeight = typeof spec.lineHeight === 'number' ? `${spec.lineHeight}px` : spec.lineHeight;
+  if (spec.gapX !== undefined) fields.columnGap = spec.gapX;
+  if (spec.gapY !== undefined) fields.rowGap = spec.gapY;
+  if (spec.padding !== undefined) for (const key of ['paddingTop', 'paddingLeft', 'paddingRight', 'paddingBottom']) fields[key] = spec.padding;
+  if (spec.border !== undefined) for (const key of ['borderTopWidth', 'borderLeftWidth', 'borderRightWidth', 'borderBottomWidth']) fields[key] = spec.border;
+  return encodeStyleRecordV2(fields);
+}
+
+function el(styleSpec, children = [], extra = {}) {
+  return Object.assign({ tag: 'DIV', nodeType: 1, children, childNodes: children, record: makeStyle(styleSpec || {}) }, extra);
+}
+
+function text(value, styleSpec = {}) {
+  const record = makeStyle(styleSpec);
+  return {
+    type: 'text', nodeType: 3, text: value, textContent: value,
+    record, styleRecordV2: record, children: [], childNodes: [],
+  };
+}
+
+function layout(root, options = {}) {
+  const { viewport = { width: 800, height: 600 }, ...rest } = options;
+  return defaultEngine.layoutTree(root, {
+    getStyleRecord: (node) => (node && node.record ? node.record : null),
+    viewport,
+    ...rest,
+  });
+}
+
+function charMeasurer(charWidth = 10, lineHeight = 20) {
+  return (input) => ({ width: input.text.length * charWidth, height: lineHeight });
+}
 
 function rect(box) {
   return box ? [box.x, box.y, box.w, box.h] : null;
