@@ -143,8 +143,8 @@
  *     closed at frame time (`KERNEL_UNAVAILABLE` / typed adapter error); there is no
  *     silent JS fallback. The normalized mode is always forwarded to runtime deps,
  *     including when the option was omitted.
- *   - `options.renderPlanMode: 'js'` keeps the pure-JS `buildRenderPlan` frame path byte-identical.
- *     Invalid `renderPlanMode` values fail closed at construction with
+ *   - `options.renderPlanMode` accepts `'kernel'` or undefined/null only; `'js'`
+ *     is retired and fails closed at construction with
  *     `AirAssemblyError(INVALID_OPTIONS)`.
  *
  * Pseudo-elements (M573):
@@ -248,8 +248,9 @@
  *     remaining facade gaps (`getBoxExtras`, `getTableSpan`, `getCalcLengths`,
  *     `getMathLengthDecomps`, `getSideTables`, `setRules`, JS-private
  *     `_lookup*`/`_tables`/`_cache` introspection) are omitted from the view:
- *     assembly/runtime providers gated on those members are not installed
- *     instead of being routed to the JS cascade.
+ *     assembly/runtime providers gated on those members are not installed.
+ *     Filter chains still surface through `deps.boxExtrasOf` derived from
+ *     `getComputedBox` and parsed by the bound value-core kernel (M562).
  *   - W3.5 S3 render unlock (M347): kernel mode renders. `styleOf` serves the
  *     128-word v2 rows (`styles` stays null; runtime v2-native access, M340
  *     S2), the render plan normalizes v2-only rows with the UST1 side tables
@@ -340,8 +341,8 @@ import {
 } from '../air-style/kernel-resolver.mjs';
 import { STYLE_KERNEL_RESOLVER_ERROR } from '../air-style/kernel-common.mjs';
 import { getStyleRecordV2Interner } from '../air-style/style-record-v2-emit.mjs';
-import { parseFilterList } from '../air-style/values.mjs';
 import {
+  VALUE_CORE_ADAPTER_ERROR,
   VALUE_CORE_REQUIRED_EXPORTS,
   ValueCoreAdapterError,
   getValueCoreAdapterProvider,
@@ -407,9 +408,7 @@ function isPlainObject(value) {
 // retired and fails closed with AirAssemblyError(INVALID_OPTIONS). No JS
 // cascade fallback is provided: a missing binding, missing STYLE capability,
 // malformed rules or a facade construction failure fail closed with
-// AirAssemblyError. STYLE_KERNEL_MODE_JS stays exported as the historical
-// string so the module's named export surface is unchanged.
-export const STYLE_KERNEL_MODE_JS = 'js';
+// AirAssemblyError.
 export const STYLE_KERNEL_MODE_KERNEL = 'kernel';
 const STYLE_CORE_CAP_STYLE = 1 << 2;
 
@@ -422,11 +421,9 @@ function normalizeStyleKernelModeOption(value) {
   );
 }
 
-// M266/M387: render-plan mode forwarding (M259 runtime deps). Default
-// 'kernel' routes the frame path through the production staging adapter;
-// explicit 'js' keeps the pure-JS buildRenderPlan frame path byte-identical.
-// No silent JS fallback in production.
-export const RENDER_PLAN_MODE_JS = 'js';
+// M266/M387/M482: render-plan mode forwarding (M259 runtime deps). Kernel is
+// the only render-plan mode: undefined/null resolve to 'kernel', and 'js' (the
+// retired pure-JS buildRenderPlan planner) fails closed with INVALID_OPTIONS.
 export const RENDER_PLAN_MODE_KERNEL = 'kernel';
 
 function describeRenderPlanOptionValue(value) {
@@ -440,10 +437,16 @@ function describeRenderPlanOptionValue(value) {
 
 function normalizeRenderPlanModeOption(value) {
   if (value === undefined || value === null) return RENDER_PLAN_MODE_KERNEL;
-  if (value === RENDER_PLAN_MODE_JS || value === RENDER_PLAN_MODE_KERNEL) return value;
+  if (value === RENDER_PLAN_MODE_KERNEL) return RENDER_PLAN_MODE_KERNEL;
+  if (value === 'js') {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      `createAir1RuntimeAssembly: options.renderPlanMode 'js' is retired and the kernel render-plan adapter is the only production render-plan mode (expected 'kernel' or omitted), got ${describeRenderPlanOptionValue(value)}`,
+    );
+  }
   throw airAssemblyError(
     AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-    `createAir1RuntimeAssembly: options.renderPlanMode must be 'js' or 'kernel', got ${describeRenderPlanOptionValue(value)}`,
+    `createAir1RuntimeAssembly: options.renderPlanMode must be 'kernel' (or omitted); got ${describeRenderPlanOptionValue(value)}`,
   );
 }
 
@@ -614,11 +617,10 @@ function sameViewport(a, b) {
 // paints at most N refresh resolves for N missing nodes — linear in the
 // missing set, never re-resolving the same node within one frame. The
 // generation bumps on every `handle.renderFrame` entry. The recovered raw text
-// is re-parsed through the bound value-core adapter when a value core provider
-// is installed (M540) and falls back to `parseFilterList` (values.mjs) when
-// unbound, so valid chains surface exactly as the resolver would emit them
-// while `none` / invalid values stay `[]`; typed `ValueCoreAdapterError`
-// kernel failures propagate instead of being swallowed. When the winning
+// is parsed exclusively through the value-core kernel `parseFilterList` adapter
+// (M540); an unbound adapter fails closed with `ValueCoreAdapterError`, and
+// typed kernel failures propagate instead of degrading to `none` or a JS parse.
+// Invalid CSS filter syntax still yields `null` (no chain recovered). When the winning
 // declaration is the CSS-wide `inherit` keyword, the value is read from the
 // nearest ancestor side entry instead (its effective map is freshly computed
 // for ancestors the plan already visited). Records that already carry a
@@ -631,20 +633,33 @@ function backdropExtrasSafeGet(target, key) {
   }
 }
 
-function backdropDeclarationFromNodeStyle(node) {
+function filterDeclarationPattern(prop) {
+  return prop === 'filter'
+    ? /(?:^|;)\s*filter\s*:\s*([^;]+)/i
+    : /(?:^|;)\s*(?:-webkit-)?backdrop-filter\s*:\s*([^;]+)/i;
+}
+
+function filterStyleKeys(prop) {
+  return prop === 'filter'
+    ? ['filter']
+    : ['backdropFilter', 'backdrop-filter', '-webkit-backdrop-filter'];
+}
+
+function backdropDeclarationFromNodeStyle(node, prop = 'backdrop-filter') {
   try {
     if (!node || typeof node !== 'object') return null;
+    const pattern = filterDeclarationPattern(prop);
     const styleRes = backdropExtrasSafeGet(node, 'style');
     if (!styleRes.ok) return null;
     const style = styleRes.value;
     if (!style) return null;
     if (typeof style === 'string') {
-      const m = /(?:^|;)\s*(?:-webkit-)?backdrop-filter\s*:\s*([^;]+)/i.exec(style);
+      const m = pattern.exec(style);
       return m ? m[1].trim() : null;
     }
     if (typeof style !== 'object') return null;
     let value = null;
-    for (const key of ['backdropFilter', 'backdrop-filter', '-webkit-backdrop-filter']) {
+    for (const key of filterStyleKeys(prop)) {
       const direct = backdropExtrasSafeGet(style, key);
       if (direct.ok && typeof direct.value === 'string' && direct.value.trim()) {
         value = direct.value;
@@ -661,13 +676,13 @@ function backdropDeclarationFromNodeStyle(node) {
     if (value === null) {
       const cssText = backdropExtrasSafeGet(style, 'cssText');
       if (cssText.ok && typeof cssText.value === 'string') {
-        const m = /(?:^|;)\s*(?:-webkit-)?backdrop-filter\s*:\s*([^;]+)/i.exec(cssText.value);
+        const m = pattern.exec(cssText.value);
         if (m) value = m[1].trim();
       }
     }
     if (value === null && typeof style.getPropertyValue === 'function') {
       try {
-        const got = style.getPropertyValue('backdrop-filter');
+        const got = style.getPropertyValue(prop);
         if (typeof got === 'string' && got.trim()) value = got;
       } catch { /* fall through */ }
     }
@@ -677,7 +692,7 @@ function backdropDeclarationFromNodeStyle(node) {
   }
 }
 
-function backdropDeclarationFromAttribute(node) {
+function backdropDeclarationFromAttribute(node, prop = 'backdrop-filter') {
   try {
     if (!node || typeof node !== 'object' || typeof node.getAttribute !== 'function') return null;
     let raw = null;
@@ -687,7 +702,7 @@ function backdropDeclarationFromAttribute(node) {
       return null;
     }
     if (typeof raw !== 'string' || !raw.trim()) return null;
-    const m = /(?:^|;)\s*(?:-webkit-)?backdrop-filter\s*:\s*([^;]+)/i.exec(raw);
+    const m = filterDeclarationPattern(prop).exec(raw);
     return m ? m[1].trim() : null;
   } catch {
     return null;
@@ -704,14 +719,14 @@ function backdropLookupSideEntry(resolver, node, pseudo) {
   }
 }
 
-function backdropEffectiveRaw(entry) {
+function backdropEffectiveRaw(entry, prop = 'backdrop-filter') {
   try {
     if (!entry || typeof entry !== 'object') return null;
     const effectiveRes = backdropExtrasSafeGet(entry, 'effective');
     if (!effectiveRes.ok || !effectiveRes.value || typeof effectiveRes.value.get !== 'function') return null;
     let raw;
     try {
-      raw = effectiveRes.value.get('backdrop-filter');
+      raw = effectiveRes.value.get(prop);
     } catch {
       return null;
     }
@@ -731,7 +746,7 @@ function backdropEffectiveRaw(entry) {
 // a missing effective value is the computed answer, not a loss. Recovery
 // only proceeds on a missing/dirty entry (never resolved, pruned, or
 // invalidated before recompute).
-function backdropEntryProvesAbsent(entry) {
+function backdropEntryProvesAbsent(entry, prop = 'backdrop-filter') {
   try {
     if (!entry || typeof entry !== 'object') return false;
     const dirtyRead = backdropExtrasSafeGet(entry, 'dirty');
@@ -741,7 +756,7 @@ function backdropEntryProvesAbsent(entry) {
     if (!hasRead.ok || !hasRead.value || typeof hasRead.value.get !== 'function' || typeof hasRead.value.has !== 'function') return false;
     let present = false;
     try {
-      present = hasRead.value.has('backdrop-filter');
+      present = hasRead.value.has(prop);
     } catch {
       return false;
     }
@@ -751,7 +766,7 @@ function backdropEntryProvesAbsent(entry) {
   }
 }
 
-function backdropInheritedRaw(resolver, node, pseudo) {
+function backdropInheritedRaw(resolver, node, pseudo, prop = 'backdrop-filter') {
   try {
     if (pseudo) return null;
     if (!node || typeof node !== 'object') return null;
@@ -766,7 +781,7 @@ function backdropInheritedRaw(resolver, node, pseudo) {
       guard += 1;
       const entry = backdropLookupSideEntry(resolver, parent, null);
       if (entry) {
-        const raw = backdropEffectiveRaw(entry);
+        const raw = backdropEffectiveRaw(entry, prop);
         if (raw !== null) return raw;
       }
       try {
@@ -879,43 +894,38 @@ function backdropFilterOptsForEntry(entry, viewport, resolver) {
   }
 }
 
-const BACKDROP_PARSE_CACHE_LIMIT = 1024;
-
-// M540: lazy value-core routing for recovered backdrop chains (mirrors M527).
-// When a value core provider is bound, the Rust values-parse kernel replaces
-// the canonical `parseFilterList` oracle with the same `{ currentColor,
-// lengthCtx }` option shape. Adapter `null` (kernel status 1/2) matches the
-// oracle's null-on-invalid contract; typed `ValueCoreAdapterError` kernel
-// failures propagate untouched instead of being folded into a silent JS parse.
+// M540/M562: filter chains are parsed exclusively by the bound value-core
+// kernel `parseFilterList` with the same `{ currentColor, lengthCtx }` option
+// shape. Adapter `null` (kernel status 1/2) means invalid CSS filter syntax and
+// stays `null`; an unbound adapter throws fail-closed `ValueCoreAdapterError`
+// instead of falling back to a JS parser, and typed kernel faults propagate.
 function parseBackdropFilterList(raw, opts) {
   const adapter = resolveValueCoreAdapter();
-  if (adapter !== null) {
-    const canonicalOpts = {};
-    if (opts && typeof opts === 'object') {
-      if (opts.currentColor !== undefined) canonicalOpts.currentColor = opts.currentColor;
-      if (opts.lengthCtx !== undefined) canonicalOpts.lengthCtx = opts.lengthCtx;
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      'assembly filter parse requires a bound value core adapter: resolveValueCoreAdapter() returned null (no JS parseFilterList fallback)',
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation: 'parseFilterList', reason: 'adapter-unbound' },
+    );
+  }
+  const canonicalOpts = {};
+  if (opts && typeof opts === 'object') {
+    if (opts.currentColor !== undefined && opts.currentColor !== null) {
+      const cc = opts.currentColor;
+      canonicalOpts.currentColor = { r: cc.r, g: cc.g, b: cc.b, a: cc.a };
     }
-    return adapter.parseFilterList(raw, canonicalOpts);
-  }
-  return parseFilterList(raw, opts);
-}
-
-function cachedParseBackdropFilter(raw, parseCache, opts) {
-  try {
-    if (parseCache && parseCache.has(raw)) return parseCache.get(raw);
-  } catch (_parseCacheReadError) {
-    // Hostile cache read: fall through to a fresh parse.
-  }
-  const parsed = parseBackdropFilterList(raw, opts);
-  try {
-    if (parseCache) {
-      if (parseCache.size >= BACKDROP_PARSE_CACHE_LIMIT) parseCache.clear();
-      parseCache.set(raw, parsed);
+    if (opts.lengthCtx !== undefined && opts.lengthCtx !== null && typeof opts.lengthCtx === 'object') {
+      const lc = opts.lengthCtx;
+      canonicalOpts.lengthCtx = {
+        parentFontSize: lc.parentFontSize,
+        rootFontSize: lc.rootFontSize,
+        viewport: lc.viewport && typeof lc.viewport === 'object'
+          ? { width: lc.viewport.width, height: lc.viewport.height }
+          : undefined,
+      };
     }
-  } catch (_parseCacheWriteError) {
-    // Best-effort cache write.
   }
-  return parsed;
+  return adapter.parseFilterList(raw, canonicalOpts);
 }
 
 function isCssWideKeywordValue(raw) {
@@ -925,6 +935,26 @@ function isCssWideKeywordValue(raw) {
     || low === 'revert' || low === 'revert-layer';
 }
 
+function rawFilterChainForNode(resolver, node, pseudo, recoveredRules, pseudoRecoveredRules, viewport, prop) {
+  const entry = backdropLookupSideEntry(resolver, node, pseudo);
+  let raw = backdropEffectiveRaw(entry, prop);
+  if (!pseudo) {
+    const liveRaw = backdropDeclarationFromNodeStyle(node, prop) || backdropDeclarationFromAttribute(node, prop);
+    if (liveRaw !== null && liveRaw.trim().toLowerCase() !== 'inherit') raw = liveRaw;
+  }
+  if ((raw === null || typeof raw !== 'string') && entry === null) {
+    raw = backdropWinningRuleValue(pseudo ? pseudoRecoveredRules : recoveredRules, node, pseudo, viewport);
+  }
+  if (raw === null || typeof raw !== 'string' || raw.trim() === '') return null;
+  if (raw.trim().toLowerCase() === 'inherit') {
+    raw = backdropInheritedRaw(resolver, node, pseudo, prop);
+  }
+  if (raw === null || typeof raw !== 'string' || raw.trim() === '') return null;
+  const low = raw.trim().toLowerCase();
+  if (low === 'none' || isCssWideKeywordValue(low)) return null;
+  return raw;
+}
+
 function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recoveredRules, pseudoRecoveredRules, caches, viewport) {
   try {
     if (extras && typeof extras !== 'object') return extras;
@@ -932,9 +962,6 @@ function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recov
     if (!node || typeof node !== 'object') return extras;
     const isElement = typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
     if (!isElement) return extras;
-    // M1002 r2: a dirty entry's cached extras predate its invalidation — a
-    // non-empty chain on the record is stale, not proof of the current
-    // computed value, so clean-entry pass-through must not short-circuit it.
     let entryDirtyForPass = false;
     try {
       const passEntry = backdropLookupSideEntry(resolver, node, pseudo);
@@ -945,19 +972,6 @@ function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recov
     if (!entryDirtyForPass && existing.ok && Array.isArray(existing.value) && existing.value.length > 0) return extras;
 
     let entry = backdropLookupSideEntry(resolver, node, pseudo);
-    // Missing entry (unresolved/pruned, or invalidated before its recompute):
-    // refresh this single node with the CURRENT frame viewport so the cache
-    // is keyed correctly. Never resolve without a viewport (M953).
-    // Pseudo-elements refresh via resolvePseudo. An existing dirty entry is
-    // deliberately NOT refreshed here: the runtime style pass owns dirty
-    // recomputation, and a per-node resolve inside boxExtrasOf would defeat
-    // its batched invalidation (the clip recovery above keeps the same
-    // read-only discipline). Dirty entries fall through to the live-inline
-    // and stylesheet reads below, then to the proves-absent gate.
-    // M1002 r2: at most one refresh per node per assembly frame generation
-    // (deps.boxExtrasOf is normally called once per node per frame by the
-    // runtime, but a repeated call must not re-resolve). Frames without a
-    // generation stamp (direct unit calls) keep the plain one-shot refresh.
     if (!entry && resolver && typeof resolver === 'object') {
       let alreadyRefreshed = false;
       try {
@@ -981,19 +995,6 @@ function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recov
 
     const rules = pseudo ? pseudoRecoveredRules : recoveredRules;
     let raw = backdropEffectiveRaw(entry);
-    // Clean entry that computed WITHOUT a backdrop-filter: the cascade's
-    // answer under the current rules (no declaration, `none` winner, or a
-    // validator-dropped invalid value). Recovery must not resurrect a
-    // chain from the assembly's compile-time rule snapshot here — that is
-    // what keeps a host `setRules` swap authoritative. The one exception
-    // is a live inline declaration the entry predates (covers inline edits
-    // whose invalidation has not been folded into the side cache yet —
-    // the inline text is read straight off the node, so it cannot be
-    // staler than the entry).
-    // M1002 r2: a dirty entry predates its invalidation, so its raw text (or
-    // its proves-absent snapshot) is stale by construction. Dirty entries
-    // skip both snapshot reads below and fall through to the live-inline /
-    // stylesheet recovery, which reads current declarations off the node.
     let entryDirty = false;
     try {
       entryDirty = !!(entry && entry.dirty === true);
@@ -1012,7 +1013,7 @@ function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recov
       if (raw === null || typeof raw !== 'string' || raw.trim() === '') return extras;
       if (raw.trim().toLowerCase() === 'none') return extras;
       const opts = backdropFilterOptsForEntry(entry, viewport, resolver);
-      const parsed = cachedParseBackdropFilter(raw, caches && caches.parseCache, opts);
+      const parsed = parseBackdropFilterList(raw, opts);
       if (!Array.isArray(parsed) || parsed.length === 0) return extras;
       const base = extras && typeof extras === 'object' ? extras : {
         objectFit: 'fill',
@@ -1024,18 +1025,7 @@ function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recov
       };
       return { ...base, backdropFilter: parsed };
     }
-    // `inherit` (and `unset` on this non-inherited property, which computes to
-    // its initial `none`) must not be re-parsed as a filter chain: an
-    // inherited value comes from the ancestor chain, everything else
-    // CSS-wide means no chain.
-    // M1002 r2: a DIRTY entry's raw text predates its invalidation, and an
-    // `inherit` fold reads the ANCESTOR entry — which a parent inline edit
-    // (the very edit that dirtied this entry via inherit-dirty) has already
-    // staled. When the entry is dirty, prefer the node's own live inline
-    // declaration when it already resolves the keyword (an explicit chain
-    // beats the stale ancestor snapshot); a live `inherit` still resolves
-    // against the ancestor entry, the freshest ancestor read available
-    // without a re-resolve.
+
     let inherited = false;
     if (raw !== null && raw.trim().toLowerCase() === 'inherit') {
       inherited = true;
@@ -1071,7 +1061,7 @@ function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recov
     if (raw.trim().toLowerCase() === 'none') return extras;
 
     const opts = backdropFilterOptsForEntry(entry, viewport, resolver);
-    const parsed = cachedParseBackdropFilter(raw, caches && caches.parseCache, opts);
+    const parsed = parseBackdropFilterList(raw, opts);
     if (!Array.isArray(parsed) || parsed.length === 0) return extras;
     const base = extras && typeof extras === 'object' ? extras : {
       objectFit: 'fill',
@@ -2281,15 +2271,13 @@ function withSeededKernelSideTablePools(resolver) {
  * @param {string[]} [options.cssTexts] removed: non-empty CSS texts fail closed
  *   with `AirAssemblyError(INVALID_OPTIONS)` (runtime CSS text compilation
  *   is gone; bake rules with bake-rules.mjs).
- * @param {Uint8Array|ArrayBuffer|object} options.precompiledRules REQUIRED precompiled APR1
- *   CSS rule table bytes or an already-decoded `{ version: 1, rules }` table. The
- *   decoded rules (materialized selector ASTs, no selector string tokenization) feed
- *   `StyleResolver.setRules` directly after `BASE_HIDE_RULES`, and the clip/backdrop
- *   recovery lists and `setKeyframes` wiring keep the same assembly steps as the
- *   former text-compiled path. Missing, malformed or truncated bytes or a malformed
- *   table fail closed with `AirAssemblyError(CSS_TEXT_INVALID)`. Live DOM mutations
- *   (class / attribute / inline-style changes and pseudo states) still resolve
- *   incrementally on the same resolver. Static `@keyframes` and `@import` are not
+ * @param {Uint8Array|ArrayBuffer} options.precompiledRules REQUIRED precompiled APR1
+ *   v1 rule table bytes (decoded rule tables fail closed with
+ *   `AirAssemblyError(CSS_TEXT_INVALID)` in kernel style mode). Decoded rules feed the
+ *   kernel style facade and the clip/backdrop recovery lists. Missing, malformed or
+ *   truncated bytes fail closed with `AirAssemblyError(CSS_TEXT_INVALID)`. Live DOM
+ *   mutations (class / attribute / inline-style changes and pseudo states) resolve
+ *   incrementally on the same kernel facade. Static `@keyframes` and `@import` are not
  *   representable in APR1 (see the offline baker's diagnostics); `cssStats.precompiled`
  *   marks the path and `precompiledDiagnosticsCount` mirrors the table's diagnostics.
  * @param {'kernel'} [options.styleKernelMode='kernel'] M260 style kernel mode.
@@ -2324,12 +2312,12 @@ function withSeededKernelSideTablePools(resolver) {
  *   `allowNodeErrors`, ...). When it carries no kernel source, the validated
  *   unified-core binding (`unifiedCore`/`layoutCore`/`core`) is used when it
  *   advertises the STYLE capability bit.
- * @param {'js'|'kernel'} [options.renderPlanMode='kernel'] M266/M387 render-plan mode forwarded
- *   to runtime `deps.renderPlanMode` (M259). `'kernel'` (default since M387) selects
- *   the production staging adapter (`src/air-runtime/render-plan-core.mjs`), resolving
- *   its core adapter from `options.renderPlanCore` / `options.renderPlanKernel` or a
- *   RENDER-capable unified-core binding; explicit `'js'` keeps the pure-JS
- *   `buildRenderPlan` frame path byte-identical. Invalid values fail closed with
+ * @param {'kernel'} [options.renderPlanMode='kernel'] M266/M387 render-plan mode forwarded
+ *   to runtime `deps.renderPlanMode` (M259). `'kernel'` (default since M387; kernel-only
+ *   since M482) selects the production staging adapter
+ *   (`src/air-runtime/render-plan-core.mjs`), resolving its core adapter from
+ *   `options.renderPlanCore` / `options.renderPlanKernel` or a RENDER-capable
+ *   unified-core binding. `'js'` and all other non-kernel values fail closed with
  *   `AirAssemblyError(INVALID_OPTIONS)`.
  * @param {string} [options.baseUrl]
  * @param {{width:number,height:number,dpr?:number}|Function} [options.viewport]
@@ -2455,6 +2443,7 @@ export function createAir1RuntimeAssembly(options = {}) {
     );
   }
   const renderPlanMode = normalizeRenderPlanModeOption(options.renderPlanMode);
+  const styleKernelMode = normalizeStyleKernelModeOption(options.styleKernelMode);
 
   const providedDoc = options.doc !== undefined && options.doc !== null ? options.doc : null;
   if (providedDoc !== null
@@ -2488,7 +2477,6 @@ export function createAir1RuntimeAssembly(options = {}) {
       'createAir1RuntimeAssembly: options.precompiledRules (APR1 bytes or decoded rule table) is required; runtime CSS text compilation is removed (bake rules with bake-rules.mjs)',
     );
   }
-  const styleKernelMode = normalizeStyleKernelModeOption(options.styleKernelMode);
   const styleKernelOptions = normalizeStyleKernelOptions(options.styleKernel);
   const composite = normalizeComposite(options.composite);
   const compositeOptions = normalizeCompositeOptions(options.compositeOptions);
@@ -2542,6 +2530,8 @@ export function createAir1RuntimeAssembly(options = {}) {
   // primary cascade.
   let recoveredBackdropRules = [];
   let recoveredPseudoBackdropRules = [];
+  let recoveredFilterRules = [];
+  let recoveredPseudoFilterRules = [];
   // M1002 r2: bound the missing-entry refresh resolves — each node refreshes
   // at most once per assembly frame generation (stamped in a WeakMap; the
   // generation bumps per handle.renderFrame). See the adapter header.
@@ -2966,16 +2956,21 @@ export function createAir1RuntimeAssembly(options = {}) {
     recoveredPseudoClipRules = [];
     recoveredBackdropRules = [];
     recoveredPseudoBackdropRules = [];
+    recoveredFilterRules = [];
+    recoveredPseudoFilterRules = [];
     for (const rule of compiled.rules || []) {
       try {
         let winning = null;
         let winningBackdrop = null;
+        let winningFilter = null;
         for (const decl of rule.declarations || []) {
           if (!decl || typeof decl.prop !== 'string' || typeof decl.value !== 'string' || !decl.value.trim()) continue;
           const propName = decl.prop.trim().toLowerCase();
           if (propName === 'clip-path') winning = decl.value.trim();
           else if (propName === 'backdrop-filter' || propName === '-webkit-backdrop-filter') {
             winningBackdrop = decl.value.trim();
+          } else if (propName === 'filter') {
+            winningFilter = decl.value.trim();
           }
         }
         const selectorText = ruleSelectorTextOf(rule);
@@ -2989,6 +2984,11 @@ export function createAir1RuntimeAssembly(options = {}) {
           const item = { selector: rule.selector, value: winningBackdrop, media: rule.media };
           if (pseudoRecovery) recoveredPseudoBackdropRules.push(item);
           else recoveredBackdropRules.push(item);
+        }
+        if (winningFilter !== null) {
+          const item = { selector: rule.selector, value: winningFilter, media: rule.media };
+          if (pseudoRecovery) recoveredPseudoFilterRules.push(item);
+          else recoveredFilterRules.push(item);
         }
       } catch { /* skip hostile rule records */ }
     }
@@ -3696,6 +3696,69 @@ export function createAir1RuntimeAssembly(options = {}) {
         collectExtrasBackgroundInfo(node, null, extras);
         return adaptBoxExtrasForPaint(extras);
       };
+    } else if (typeof styleResolver.getComputedBox === 'function' || typeof kernelStyleFacade === 'object') {
+      // Kernel-only extras bridge (M562): the kernel resolver view omits
+      // getBoxExtras, so derive the extras record from the kernel computed
+      // box / v2 row and verify filter & backdrop-filter chains through the
+      // bound value-core adapter (parseFilterList). Filter chains are attached
+      // to the extras record only when the v2 row already carries that ref
+      // word, so render-plan staging never sees a ref mismatch.
+      const readKernelExtras = (node, pseudo) => {
+        const isElement = node && typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
+        if (!isElement) return null;
+        let computedBox = null;
+        if (typeof styleResolver.getComputedBox === 'function') {
+          try {
+            computedBox = styleResolver.getComputedBox(node, pseudo || undefined);
+          } catch (err) {
+            if (err instanceof ValueCoreAdapterError) throw err;
+            computedBox = null;
+          }
+        }
+        let row = null;
+        if (typeof styleResolver.getStyleRecordV2 === 'function') {
+          try {
+            row = styleResolver.getStyleRecordV2(node, pseudo || undefined);
+          } catch (err) {
+            if (err instanceof ValueCoreAdapterError) throw err;
+            row = null;
+          }
+        }
+        const backdropOpts = backdropFilterOptsForEntry(null, resolvedViewport, styleResolver);
+        const verifyFilterProp = (prop, existingChain, rowRefWord) => {
+          const raw = rawFilterChainForNode(
+            styleResolver, node, pseudo,
+            prop === 'filter' ? recoveredFilterRules : recoveredBackdropRules,
+            prop === 'filter' ? recoveredPseudoFilterRules : recoveredPseudoBackdropRules,
+            resolvedViewport, prop,
+          );
+          if (raw === null) return Array.isArray(existingChain) ? existingChain : [];
+          const parsed = parseBackdropFilterList(raw, backdropOpts);
+          if (!Array.isArray(parsed) || parsed.length === 0) {
+            return Array.isArray(existingChain) ? existingChain : [];
+          }
+          if (row && typeof row.length === 'number' && row.length >= 114 && (row[rowRefWord] >>> 0) === 0) {
+            return Array.isArray(existingChain) ? existingChain : [];
+          }
+          return parsed;
+        };
+        const filterChain = verifyFilterProp('filter', computedBox && computedBox.filter, 112);
+        const backdropChain = verifyFilterProp('backdrop-filter', computedBox && computedBox.backdropFilter, 113);
+        if (computedBox && typeof computedBox === 'object') {
+          return adaptBoxExtrasForPaint({ ...computedBox, filter: filterChain, backdropFilter: backdropChain });
+        }
+        if (filterChain.length === 0 && backdropChain.length === 0) return null;
+        return {
+          objectFit: 'fill',
+          objectPosition: '50% 50%',
+          clipPath: null,
+          filter: filterChain,
+          backdropFilter: backdropChain,
+          fontVariantNumeric: ['normal'],
+        };
+      };
+      deps.boxExtrasOf = (node) => readKernelExtras(node, null);
+      deps.pseudoBoxExtrasOf = (node, pseudo) => readKernelExtras(node, pseudo);
     }
     if (
       typeof styleResolver.resolvePseudo === 'function'
@@ -4151,11 +4214,62 @@ export function createAir1RuntimeAssembly(options = {}) {
       ? fontPromise
       : Promise.all(readyParts).then(combineReadyParts);
 
+    let filterChainFaultNode = null;
+    function verifyFilterChainsOutsideRuntimeGuard(dirtySeeds, fullPass) {
+      if (!runtimeDeps || typeof runtimeDeps.boxExtrasOf !== 'function') return;
+      const stack = [];
+      if (filterChainFaultNode) stack.push(filterChainFaultNode);
+      if (fullPass) {
+        stack.push(root);
+      } else {
+        for (const entry of dirtySeeds) {
+          const node = entry && typeof entry === 'object' && entry.node ? entry.node : entry;
+          if (node && typeof node === 'object') stack.push(node);
+        }
+      }
+      const seen = new Set();
+      let guard = 0;
+      try {
+        while (stack.length > 0) {
+          guard += 1;
+          if (guard > 200000) break;
+          const node = stack.pop();
+          if (!node || typeof node !== 'object' || seen.has(node)) continue;
+          seen.add(node);
+          const tagName = typeof node.tagName === 'string' ? node.tagName : '';
+          if (tagName.length > 0 && tagName[0] !== '#') {
+            runtimeDeps.boxExtrasOf(node);
+            if (node === filterChainFaultNode) filterChainFaultNode = null;
+          }
+          const kids = node.childNodes;
+          if (kids && typeof kids.length === 'number') {
+            for (let i = 0; i < kids.length; i += 1) stack.push(kids[i]);
+          }
+        }
+      } catch (error) {
+        if (error instanceof ValueCoreAdapterError) {
+          if (!filterChainFaultNode) filterChainFaultNode = root;
+          throw error;
+        }
+      }
+    }
+
     function renderFrame(timestamp) {
       if (disposed) return { rendered: false, reason: 'disposed' };
       // M1002 r2: new assembly frame generation bounds missing-entry refresh
       // resolves in deps.boxExtrasOf to one per node per frame.
       backdropExtrasCaches.frameGeneration = (backdropExtrasCaches.frameGeneration || 0) + 1;
+      let pendingDirtySnapshot = [];
+      try {
+        if (Array.isArray(doc._dirtyRecords) && doc._dirtyRecords.length > 0) {
+          pendingDirtySnapshot = doc._dirtyRecords.slice();
+        }
+      } catch (_dirtySnapshotError) {
+        pendingDirtySnapshot = [];
+      }
+      const hadEverRendered = typeof runtime.getStats === 'function'
+        ? (runtime.getStats().renderedFrames || 0) > 0
+        : true;
       if (typeof doc.flushDirtyBatch === 'function' && doc.dirtyPendingCount > 0) {
         doc.flushDirtyBatch();
       }
@@ -4171,6 +4285,12 @@ export function createAir1RuntimeAssembly(options = {}) {
       if (imagesState === 'pending') {
         return { rendered: false, reason: 'images-pending', pending: true };
       }
+      // M562: air-runtime wraps readBoxExtras in a broad try/catch that returns
+      // null (filter:none). Verify filter/backdrop-filter chains on dirty
+      // subtrees (and the full tree on the first frame) outside runtime's
+      // provider guard so unbound-adapter and kernel ValueCoreAdapterError
+      // faults propagate typed to the caller instead of dropping to none.
+      verifyFilterChainsOutsideRuntimeGuard(pendingDirtySnapshot, !hadEverRendered);
       if (svgResources) {
         // M821: reconcile newly appeared / mutated inline svgs on frame
         // entry; hold while their decodes are in flight.

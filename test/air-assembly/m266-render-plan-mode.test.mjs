@@ -1,59 +1,91 @@
-// M266/M413: render-plan mode plumbing through the runtime assembly
-// (`options.renderPlanMode` -> runtime deps).
+// M266/M387/M482/M562: render-plan mode plumbing through the runtime assembly
+// (`options.renderPlanMode` -> runtime deps) under the kernel-only contract.
 //
-// Covers: default kernel mode (M387; unset/null resolves to kernel and forwards
-// to runtime deps), explicit 'js' oracle mode, option validation fail-closed
-// INVALID_OPTIONS, kernel mode via a dist-v3 unified-core binding (no resolver
-// needed) and via an explicit renderPlanCore binding with frame parity vs the js
-// oracle, no-core fail-closed at frame time, and M413 fail-closed semantics:
-// the removed `renderPlanFallback` escape hatch is no longer exposed and cannot
-// rescue a typed kernel error.
+// Covers: default kernel mode (unset/null resolves to 'kernel' and forwards to
+// runtime deps), explicit 'js' rejected with AirAssemblyError(INVALID_OPTIONS),
+// option validation fail-closed INVALID_OPTIONS, kernel mode on a dist-v5
+// unified-core binding and via an explicit renderPlanCore binding with frame
+// parity, fail-closed without a RENDER-capable core at frame time, and M413
+// fail-closed semantics: the removed `renderPlanFallback` escape hatch is no
+// longer exposed and cannot rescue a typed kernel error.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 import {
-  RENDER_PLAN_MODE_JS,
   RENDER_PLAN_MODE_KERNEL,
   createAir1RuntimeAssembly,
 } from '../../src/air-assembly/assembly.mjs';
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
-import { RENDER_PLAN_CORE_ERROR } from '../../src/air-runtime/render-plan-core.mjs';
+import { RENDER_PLAN_CORE_ERROR, RENDER_PLAN_CORE_STATUS, createRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';
 import { RUNTIME_KERNEL_ERROR_CODES } from '../../src/air-runtime/runtime.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
-import { createFakePlatform, readFontShaperWasm } from './helpers.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
+import { createFakePlatform, createMockGL2 } from './helpers.mjs';
 
-const FONT_WASM = readFontShaperWasm();
-const CORE_V3_WASM = new Uint8Array(
-  fs.readFileSync(new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url)),
+const CORE_V5_WASM = new Uint8Array(
+  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
 );
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
 const BOX_HTML = '<div id="box"></div>';
 const BOX_RULES = ['#box { width: 120px; height: 40px; background-color: #090909; border: 2px solid #ff0000; }'];
-const FILTER_RULES = [
-  '#box { width: 120px; height: 40px; background-color: #090909; filter: drop-shadow(1px 2px 3px rgb(10, 20, 30)); }',
-];
+
+function testFontAsset() {
+  return encodeFontAsset({
+    unitsPerEm: 1000,
+    fontSizePx: 1000,
+    ascenderUnits: 800,
+    descenderUnits: 200,
+    lineGapUnits: 40,
+    faceIndex: 0,
+    fontHash: 0x0badf00d,
+    codePoints: [0x20, 0x41],
+    advancesUnits: [250, 620],
+    kernPairsUnits: [],
+    coverageIntervals: [{ start: 0x20, end: 0x7e }],
+  });
+}
 
 function freshCoreBinding() {
-  const instance = new WebAssembly.Instance(new WebAssembly.Module(CORE_V3_WASM), {});
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_WASM), {});
   return {
     exports: instance.exports,
     memory: instance.exports.memory,
-    capabilities: 0x1ffe,
+    capabilities: instance.exports.air_core_capabilities() >>> 0,
   };
+}
+
+function coreBindingWithoutRender() {
+  const core = freshCoreBinding();
+  const masked = (core.capabilities & ~(1 << 3)) >>> 0;
+  const exportsObj = {};
+  for (const key of Object.keys(core.exports)) {
+    Object.defineProperty(exportsObj, key, {
+      enumerable: true,
+      value: key === 'air_core_capabilities' ? () => masked : core.exports[key],
+    });
+  }
+  return { exports: exportsObj, memory: core.memory, capabilities: masked };
 }
 
 function buildAssembly({ html = BOX_HTML, rules = BOX_RULES, extra = {} } = {}) {
   const baked = bakeCssTextsToPrecompiledTable(rules);
-  return createAir1RuntimeAssembly({
-    platform: createFakePlatform({}),
-    shaperWasmBytes: FONT_WASM,
+  const options = {
+    platform: createFakePlatform({ gl: createMockGL2({}), viewport: VIEWPORT }),
     html,
-    precompiledRules: baked.table,
+    precompiledRules: baked.bytes,
+    fontAsset: testFontAsset(),
     viewport: VIEWPORT,
     ...extra,
-  });
+  };
+  if (!Object.prototype.hasOwnProperty.call(extra, 'unifiedCore')
+    && !Object.prototype.hasOwnProperty.call(extra, 'layoutCore')
+    && !Object.prototype.hasOwnProperty.call(extra, 'core')
+    && !Object.prototype.hasOwnProperty.call(extra, 'styleKernel')) {
+    options.unifiedCore = freshCoreBinding();
+  }
+  return createAir1RuntimeAssembly(options);
 }
 
 function disposeQuietly(handle) {
@@ -90,70 +122,52 @@ function expectInvalidOptions(fn, messagePattern) {
   return caught;
 }
 
-test('M387 default: unset renderPlanMode resolves to kernel and fails closed without a core; explicit js stays the oracle', () => {
+test('M387/M562 default: unset/null renderPlanMode resolves to kernel; explicit js fails closed typed', () => {
+  expectInvalidOptions(
+    () => buildAssembly({ extra: { renderPlanMode: 'js' } }),
+    /renderPlanMode.*'js'.*retired|renderPlanMode 'js'/,
+  );
+
   const unset = buildAssembly();
-  const explicitJs = buildAssembly({ extra: { renderPlanMode: 'js' } });
   const nullDefaults = buildAssembly({ extra: { renderPlanMode: null } });
+  const explicitKernel = buildAssembly({ extra: { renderPlanMode: 'kernel' } });
   try {
-    assert.equal(RENDER_PLAN_MODE_JS, 'js');
     assert.equal(RENDER_PLAN_MODE_KERNEL, 'kernel');
-    for (const [label, handle] of [['unset', unset], ['null defaults', nullDefaults]]) {
-      assert.equal(handle.renderPlanMode, RENDER_PLAN_MODE_KERNEL, `${label}: handle.renderPlanMode`);
-      assert.equal(handle.runtime.renderPlanMode, RENDER_PLAN_MODE_KERNEL, `${label}: runtime.renderPlanMode`);
+    for (const [label, handle] of [['unset', unset], ['null defaults', nullDefaults], ['explicit kernel', explicitKernel]]) {
+      assert.equal(handle.renderPlanMode, 'kernel', `${label}: handle.renderPlanMode`);
+      assert.equal(handle.runtime.renderPlanMode, 'kernel', `${label}: runtime.renderPlanMode`);
       assert.equal('renderPlanFallback' in handle, false, `${label}: handle exposes no renderPlanFallback`);
       assert.equal('renderPlanFallback' in handle.runtime, false, `${label}: runtime exposes no renderPlanFallback`);
-      assert.equal(handle.runtime.renderPlanCore, null, `${label}: no kernel adapter without a core`);
-      const frame = handle.renderFrame(16);
-      assert.equal(frame.rendered, false, `${label}: kernel default without a core fails closed`);
-      assert.equal(frame.code, RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE, `${label}: KERNEL_UNAVAILABLE`);
-      assert.match(String(frame.error), /render-plan core adapter/);
-      assert.equal(handle.getStats().kernelPlanBuilds, 0, `${label}: kernel plan builds stay 0`);
-      assert.equal(handle.getStats().kernelFallbacks, 0, `${label}: kernel fallbacks stay 0`);
-      assert.equal(handle.getStats().failedFrames, 1, `${label}: frame failed closed`);
+      assert.equal(handle.styleKernelMode, 'kernel', `${label}: style kernel mode`);
     }
-
-    assert.equal(explicitJs.renderPlanMode, RENDER_PLAN_MODE_JS, 'explicit js: handle.renderPlanMode');
-    assert.equal(explicitJs.runtime.renderPlanMode, RENDER_PLAN_MODE_JS, 'explicit js: runtime.renderPlanMode');
-    assert.equal('renderPlanFallback' in explicitJs, false, 'explicit js: handle exposes no renderPlanFallback');
-    assert.equal('renderPlanFallback' in explicitJs.runtime, false, 'explicit js: runtime exposes no renderPlanFallback');
-    assert.equal(explicitJs.runtime.renderPlanCore, null, 'explicit js: no kernel adapter');
-    const jsFrame = explicitJs.renderFrame(16);
-    assert.equal(jsFrame.rendered, true, 'explicit js: frame renders');
-    assert.equal(jsFrame.instanceCount, 1, 'explicit js: single box instance');
-    assert.equal(jsFrame.drawnBoxes, 1, 'explicit js: one drawn box');
-    const jsStats = explicitJs.getStats();
-    assert.equal(jsStats.kernelPlanBuilds, 0, 'explicit js: kernel plan builds stay 0');
-    assert.equal(jsStats.kernelFallbacks, 0, 'explicit js: kernel fallbacks stay 0');
-    assert.equal(jsStats.planBuilds, 1, 'explicit js: JS plan built once');
   } finally {
     disposeQuietly(unset);
-    disposeQuietly(explicitJs);
     disposeQuietly(nullDefaults);
+    disposeQuietly(explicitKernel);
   }
 });
 
-test('M266 validation: invalid renderPlanMode fails closed INVALID_OPTIONS', () => {
-  const platform = createFakePlatform({});
-  for (const value of ['wasm', 'JS', '', 1, 0, true, false, {}, []]) {
+test('M266 validation: invalid renderPlanMode (including js) fails closed INVALID_OPTIONS', () => {
+  const platform = createFakePlatform({ gl: createMockGL2({}), viewport: VIEWPORT });
+  for (const value of ['js', 'wasm', 'JS', '', 1, 0, true, false, {}, []]) {
     expectInvalidOptions(
       () => createAir1RuntimeAssembly({ platform, renderPlanMode: value }),
-      /renderPlanMode must be 'js' or 'kernel'/,
+      /renderPlanMode/,
     );
   }
-  // Invalid values also fail closed on a fully valid option set.
   const baked = bakeCssTextsToPrecompiledTable(BOX_RULES);
   expectInvalidOptions(
     () => createAir1RuntimeAssembly({
       platform,
-      shaperWasmBytes: FONT_WASM,
       html: BOX_HTML,
-      precompiledRules: baked.table,
+      precompiledRules: baked.bytes,
+      unifiedCore: freshCoreBinding(),
+      fontAsset: testFontAsset(),
       viewport: VIEWPORT,
       renderPlanMode: 'bogus',
     }),
     /renderPlanMode/,
   );
-  // Valid null/undefined values keep defaults.
   const handle = buildAssembly({ extra: { renderPlanMode: null } });
   try {
     assert.equal(handle.renderPlanMode, 'kernel');
@@ -163,59 +177,45 @@ test('M266 validation: invalid renderPlanMode fails closed INVALID_OPTIONS', () 
   }
 });
 
-test('M266/M387 kernel mode: dist-v3 unifiedCore forwards to runtime kernel adapter without a resolver (default and explicit kernel)', () => {
-  const jsHandle = buildAssembly({ extra: { renderPlanMode: 'js' } });
+test('M266/M482 kernel mode: dist-v5 unifiedCore forwards to runtime kernel adapter (ABI 5, default and explicit kernel)', async () => {
   const defaultHandle = buildAssembly({ extra: { unifiedCore: freshCoreBinding() } });
   const kernelHandle = buildAssembly({
     extra: { unifiedCore: freshCoreBinding(), renderPlanMode: 'kernel' },
   });
-  // Regression guard: explicit js mode without a resolver still keeps the raw
-  // unifiedCore binding out of the runtime render-plan sources (M132 contract unchanged).
-  const jsWithCore = buildAssembly({ extra: { unifiedCore: freshCoreBinding(), renderPlanMode: 'js' } });
   try {
-    assert.equal(jsHandle.renderPlanMode, 'js');
+    await Promise.all([defaultHandle.ready, kernelHandle.ready]);
     assert.equal(defaultHandle.renderPlanMode, 'kernel');
     assert.equal(defaultHandle.runtime.renderPlanMode, 'kernel');
     assert.equal('renderPlanFallback' in defaultHandle, false);
     assert.ok(defaultHandle.runtime.renderPlanCore, 'default kernel mode resolved a render-plan core adapter');
-    assert.equal(defaultHandle.runtime.renderPlanCore.coreAbiVersion, 3, 'dist-v3 core adapter reports ABI 3');
+    assert.equal(defaultHandle.runtime.renderPlanCore.coreAbiVersion, 5, 'dist-v5 core adapter reports ABI 5');
     assert.equal(kernelHandle.renderPlanMode, 'kernel');
     assert.equal(kernelHandle.runtime.renderPlanMode, 'kernel');
     assert.equal('renderPlanFallback' in kernelHandle, false);
     assert.ok(kernelHandle.runtime.renderPlanCore, 'kernel mode resolved a render-plan core adapter');
     assert.equal(kernelHandle.runtime.renderPlanCore, kernelHandle.runtime.renderPlanKernel, 'adapter exposed through both accessors');
-    assert.equal(kernelHandle.runtime.renderPlanCore.coreAbiVersion, 3, 'dist-v3 core adapter reports ABI 3');
+    assert.equal(kernelHandle.runtime.renderPlanCore.coreAbiVersion, 5, 'dist-v5 core adapter reports ABI 5');
 
-    const jsFrame = jsHandle.renderFrame(16);
     const defaultFrame = defaultHandle.renderFrame(16);
     const kernelFrame = kernelHandle.renderFrame(16);
-    assert.equal(jsFrame.rendered, true);
     assert.equal(defaultFrame.rendered, true, `default kernel frame rendered: ${defaultFrame.error}`);
     assert.equal(kernelFrame.rendered, true, `kernel frame rendered: ${kernelFrame.error}`);
-    assert.deepEqual(frameFingerprint(defaultFrame), frameFingerprint(jsFrame), 'default kernel frame parity vs js oracle');
-    assert.deepEqual(frameFingerprint(kernelFrame), frameFingerprint(jsFrame), 'kernel frame parity vs js oracle');
+    assert.deepEqual(frameFingerprint(defaultFrame), frameFingerprint(kernelFrame), 'default vs explicit kernel frame parity');
+    assert.equal(defaultFrame.instanceCount, 1, 'single box instance');
+    assert.equal(defaultFrame.drawnBoxes, 1, 'one drawn box');
     for (const [label, handle] of [['default', defaultHandle], ['explicit kernel', kernelHandle]]) {
       const stats = handle.getStats();
       assert.equal(stats.kernelPlanBuilds, 1, `${label}: frame built through the kernel adapter`);
       assert.equal(stats.kernelFallbacks, 0, `${label}: no silent JS fallback`);
-      assert.equal(stats.planBuilds, 1, `${label}: plan build counted once`);
+      assert.equal(stats.renderPlan.planBuilds, 1, `${label}: plan build counted once`);
     }
-
-    assert.equal(jsWithCore.renderPlanMode, 'js');
-    assert.equal(jsWithCore.runtime.renderPlanCore, null, 'js mode keeps renderPlanCore null without a resolver');
-    assert.equal(jsWithCore.runtime.renderPlanKernel, null, 'js mode keeps renderPlanKernel null without a resolver');
-    const jsCoreFrame = jsWithCore.renderFrame(16);
-    assert.equal(jsCoreFrame.rendered, true);
-    assert.equal(jsWithCore.getStats().kernelPlanBuilds, 0, 'js mode never touches the kernel adapter');
   } finally {
-    disposeQuietly(jsHandle);
     disposeQuietly(defaultHandle);
     disposeQuietly(kernelHandle);
-    disposeQuietly(jsWithCore);
   }
 });
 
-test('M266 kernel mode: explicit renderPlanCore binding renders and a missing core fails closed at frame time', () => {
+test('M266 kernel mode: explicit renderPlanCore binding renders and a missing render core fails closed at frame time', async () => {
   const core = freshCoreBinding();
   const kernelHandle = buildAssembly({
     extra: {
@@ -223,55 +223,63 @@ test('M266 kernel mode: explicit renderPlanCore binding renders and a missing co
       renderPlanCore: { exports: core.exports, memory: core.memory },
     },
   });
-  const noCoreHandle = buildAssembly({ extra: { renderPlanMode: 'kernel' } });
+  const noRenderCoreHandle = buildAssembly({
+    extra: { unifiedCore: coreBindingWithoutRender(), renderPlanMode: 'kernel' },
+  });
   try {
+    await Promise.all([kernelHandle.ready, noRenderCoreHandle.ready]);
     assert.equal(kernelHandle.renderPlanMode, 'kernel');
     const frame = kernelHandle.renderFrame(16);
     assert.equal(frame.rendered, true, `explicit renderPlanCore frame rendered: ${frame.error}`);
     assert.equal(frame.instanceCount, 1);
     assert.equal(kernelHandle.getStats().kernelPlanBuilds, 1);
-    assert.equal(kernelHandle.getStats().kernelFallbacks, 0);
 
-    assert.equal(noCoreHandle.renderPlanMode, 'kernel');
-    assert.equal(noCoreHandle.runtime.renderPlanCore, null, 'no core source resolved');
-    const failed = noCoreHandle.renderFrame(16);
-    assert.equal(failed.rendered, false, 'kernel mode without a core fails closed');
+    assert.equal(noRenderCoreHandle.renderPlanMode, 'kernel');
+    assert.equal(noRenderCoreHandle.runtime.renderPlanCore, null, 'no render-plan core resolved from non-RENDER binding');
+    const failed = noRenderCoreHandle.renderFrame(16);
+    assert.equal(failed.rendered, false, 'kernel mode without a render-plan core fails closed');
     assert.equal(failed.code, RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE);
     assert.match(String(failed.error), /render-plan core adapter/);
-    const stats = noCoreHandle.getStats();
+    const stats = noRenderCoreHandle.getStats();
     assert.equal(stats.kernelPlanBuilds, 0);
+    assert.equal(stats.kernelFallbacks, 0);
     assert.equal(stats.failedFrames, 1);
   } finally {
     disposeQuietly(kernelHandle);
-    disposeQuietly(noCoreHandle);
+    disposeQuietly(noRenderCoreHandle);
   }
 });
 
-test('M413 renderPlanFallback removal: unsupported kernel feature fails closed and cannot be rescued', () => {
-  const composite = { composite() {} };
-  const jsHandle = buildAssembly({ rules: FILTER_RULES, extra: { composite, renderPlanMode: 'js' } });
+test('M413 renderPlanFallback removal: unsupported kernel feature fails closed and cannot be rescued', async () => {
+  const core = freshCoreBinding();
+  const failingExports = {};
+  for (const key of Object.keys(core.exports)) {
+    Object.defineProperty(failingExports, key, {
+      enumerable: true,
+      value: key === 'air_render_build'
+        ? () => RENDER_PLAN_CORE_STATUS.UNSUPPORTED_FEATURE
+        : key === 'air_render_unsupported_feature'
+          ? () => 17
+          : core.exports[key],
+    });
+  }
+  const failingAdapter = createRenderPlanCoreAdapter({ exports: failingExports, memory: core.memory });
   const kernelHandle = buildAssembly({
-    rules: FILTER_RULES,
-    extra: { composite, renderPlanMode: 'kernel', renderPlanCore: freshCoreBinding() },
+    extra: { renderPlanMode: 'kernel', renderPlanCore: failingAdapter },
   });
-  // A stale renderPlanFallback option is no longer recognized: it is ignored
-  // and cannot route a typed kernel error back to the JS oracle.
   const staleFallbackHandle = buildAssembly({
-    rules: FILTER_RULES,
     extra: {
-      composite,
       renderPlanMode: 'kernel',
       renderPlanFallback: 'js',
-      renderPlanCore: freshCoreBinding(),
+      renderPlanCore: failingAdapter,
     },
   });
   try {
-    const jsFrame = jsHandle.renderFrame(16);
-    assert.equal(jsFrame.rendered, true, `js filter frame rendered: ${jsFrame.error}`);
-
+    await Promise.all([kernelHandle.ready, staleFallbackHandle.ready]);
     for (const [label, handle] of [['kernel', kernelHandle], ['stale fallback option', staleFallbackHandle]]) {
       assert.equal('renderPlanFallback' in handle, false, `${label}: handle exposes no renderPlanFallback`);
       assert.equal('renderPlanFallback' in handle.runtime, false, `${label}: runtime exposes no renderPlanFallback`);
+      assert.equal(handle.renderPlanMode, 'kernel');
       const frame = handle.renderFrame(16);
       assert.equal(frame.rendered, false, `${label}: unsupported feature fails closed`);
       assert.equal(frame.code, RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE);
@@ -284,8 +292,8 @@ test('M413 renderPlanFallback removal: unsupported kernel feature fails closed a
       assert.equal('fallback' in stats.renderPlan, false, `${label}: renderPlan aggregate has no fallback field`);
     }
   } finally {
-    disposeQuietly(jsHandle);
     disposeQuietly(kernelHandle);
     disposeQuietly(staleFallbackHandle);
+    failingAdapter.dispose();
   }
 });
