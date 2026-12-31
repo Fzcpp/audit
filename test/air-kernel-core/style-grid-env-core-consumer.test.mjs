@@ -4,18 +4,17 @@
  *
  * The committed unified core (`crates/audit-core/dist-v5/audit_core.wasm`,
  * ABI 5) links the M236 style kernel (gridTracks side-table emission and
- * env(safe-area-inset-*) resolution). The standalone M236 style kernel
- * (`crates/audit-style-kernel/dist/audit_style_kernel.wasm`) is the parity
- * baseline.
+ * env(safe-area-inset-*) resolution); the standalone M236 style kernel
+ * (`crates/audit-style-kernel/dist/audit_style_kernel.wasm`, retired by SDBA)
+ * was the parity baseline and is no longer on disk.
  *
  * Pins through the committed dist-v5 core:
  *   - the linked style namespace emits non-empty gridTracks side-table rows
  *     (UST1 gridTracks field mask 0x1f with autoColumns + autoRows) and the
- *     whole 128-word record array, per-node errors and side-table bytes are
- *     identical to the standalone M236 style kernel on the same rules+tree;
+ *     whole 128-word record array, per-node errors and side-table bytes;
  *   - env(safe-area-inset-*) resolves from the AST1 safe-area header
- *     (TREE_FLAG_SAFE_AREA_INSETS + four f64 insets) like the standalone
- *     kernel, and differs from the no-insets arm;
+ *     (TREE_FLAG_SAFE_AREA_INSETS + four f64 insets), and differs from the
+ *     no-insets arm;
  *   - unknown env() without a fallback fails closed (node error 2, zeroed
  *     row) inside the unified core.
  */
@@ -33,10 +32,7 @@ import { encodeTree, elementNodeIndices } from '../air-style-kernel/tree-encode.
 import { decodeSideTables } from '../air-style-kernel/wasm.mjs';
 
 const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
-const STYLE_WASM_URL = new URL(
-  '../../crates/audit-style-kernel/dist/audit_style_kernel.wasm',
-  import.meta.url,
-);
+const STYLE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
 
 const VIEWPORT = { width: 1000, height: 800 };
 const INSETS = Object.freeze({ top: 47, right: 5, bottom: 34, left: 2 });

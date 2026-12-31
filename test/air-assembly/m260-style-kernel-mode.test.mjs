@@ -55,7 +55,7 @@ import {
 } from './helpers.mjs';
 
 const CORE_WASM_PATH = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
-const STYLE_WASM_PATH = new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url);
+const STYLE_WASM_PATH = CORE_WASM_PATH;
 const CORE_ABI_VERSION = 5;
 const CORE_CAPS = 0x7ffffffe;
 const DEFAULT_VIEWPORT = { width: 800, height: 600, dpr: 1 };
@@ -951,12 +951,14 @@ test('M435 style kernel mode: extras-only declaration resolves via rev3 extras o
 // 5. Explicit standalone styleKernel bindings + BASE_HIDE_RULES merge opt-out
 // ---------------------------------------------------------------------------
 
-test('M260 kernel mode: explicit standalone styleKernel wasm/exports bindings and includeBaseHideRules opt-out', () => {
+test('M260 kernel mode: explicit styleKernel wasm/exports bindings and includeBaseHideRules opt-out', () => {
   const html = '<style>.x { color: red }</style><div id="x" class="x"></div>';
   const cssTexts = ['.x { color: #112233; width: 10px; }'];
-  assert.equal(fs.existsSync(STYLE_WASM_PATH), true, 'standalone style kernel wasm exists on disk');
+  assert.equal(fs.existsSync(STYLE_WASM_PATH), true, 'unified core wasm exists on disk');
 
-  // Explicit standalone style-kernel wasm (bridge path) over the dist-v5 core layout binding.
+  // Explicit style-kernel wasm (bridge path) over the unified core layout
+  // binding: the wasm bytes are the committed dist-v5 core, which links the
+  // style namespace (SCT1 content rows and SCX1/SCR1 extras included).
   const styleWasmBytes = new Uint8Array(fs.readFileSync(STYLE_WASM_PATH));
   const viaBridge = buildAssembly({
     html,
@@ -968,7 +970,7 @@ test('M260 kernel mode: explicit standalone styleKernel wasm/exports bindings an
     const report = resolver.report();
     assert.equal(report.kernelKind, 'bridge');
     assert.equal(report.mode, 'standalone-kernel');
-    assert.equal(report.hasKernelContent, false, 'standalone style kernel profile exposes no SCT1 content rows');
+    assert.equal(report.hasKernelContent, true, 'the unified core links the SCT1 content rows');
     assert.equal(report.hasContentDelegate, false, 'M540 removed the JS content delegate');
     const result = resolver.resolveTree(viaBridge.handle.root, { viewport: { width: 800, height: 600 } });
     assert.equal(result.nodeErrors.length, 0, 'bridge resolve has no kernel row errors');
@@ -977,16 +979,18 @@ test('M260 kernel mode: explicit standalone styleKernel wasm/exports bindings an
       result.sideTablesV2,
     );
     assert.equal(styleFields.enums.display, 1, 'BASE_HIDE_RULES merged on the bridge path: style element is display: none');
-    assert.throws(
-      () => resolver.getPseudoContent(viaBridge.doc.getElementById('x'), '::before', { viewport: { width: 800, height: 600 } }),
-      (err) => err instanceof StyleKernelResolverError && err.code === STYLE_KERNEL_RESOLVER_ERROR.CONTENT_UNSUPPORTED,
-      'standalone kernel without content-info fails closed on getPseudoContent',
+    // Kernel SCT1 content rows are the content source: an unmatched pseudo
+    // resolves to null (CSS no-content) instead of the retired delegate error.
+    assert.equal(
+      resolver.getPseudoContent(viaBridge.doc.getElementById('x'), '::before', { viewport: { width: 800, height: 600 } }),
+      null,
+      'kernel content rows resolve an unmatched ::before to null',
     );
   } finally {
     viaBridge.handle.dispose();
   }
 
-  // Explicit standalone style-kernel exports (adapter standalone path).
+  // Explicit style-kernel exports (adapter path over the unified core).
   const styleInstance = new WebAssembly.Instance(styleModule(), {});
   const viaExports = buildAssembly({
     html,
@@ -999,14 +1003,14 @@ test('M260 kernel mode: explicit standalone styleKernel wasm/exports bindings an
     const resolver = viaExports.handle.styleResolver;
     const report = resolver.report();
     assert.equal(report.kernelKind, 'adapter');
-    assert.equal(report.mode, 'standalone');
+    assert.equal(report.mode, 'unified-core');
     const result = resolver.resolveTree(viaExports.handle.root, { viewport: { width: 800, height: 600 } });
-    assert.equal(result.nodeErrors.length, 0, 'standalone adapter resolve has no kernel row errors');
+    assert.equal(result.nodeErrors.length, 0, 'adapter resolve has no kernel row errors');
     const styleFields = decodeStyleRecordV2Fields(
       result.stylesV2.get(viaExports.doc.querySelector('style')),
       result.sideTablesV2,
     );
-    assert.equal(styleFields.enums.display, 1, 'BASE_HIDE_RULES merged on the standalone adapter path');
+    assert.equal(styleFields.enums.display, 1, 'BASE_HIDE_RULES merged on the adapter path');
   } finally {
     viaExports.handle.dispose();
   }

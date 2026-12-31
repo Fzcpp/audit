@@ -3,8 +3,8 @@
 //
 // Exercises the committed crates/audit-core/dist-v5/audit_core.wasm via raw
 // WebAssembly (no browser, no cargo):
-//   - 300 exports = 297 functions + memory + __data_end + __heap_base, abi 5,
-//     caps 0x7ffffffe, zero imports;
+//   - 298 exports = 297 functions + memory (the __data_end/__heap_base linker
+//     globals are stripped at build time), abi 5, caps 0x7ffffffe, zero imports;
 //   - the 8 style computed-extras exports (air_style_extras_* /
 //     air_style_custom_props_*) and air_layout_set_math_expressions are
 //     exported; the stride accessors return 48 (SCX1 words/row) and 5
@@ -17,9 +17,9 @@
 //     with inherited custom properties;
 //   - pre-resolve / bad / freed handles read count=0 ptr=0 len=0;
 //   - air_layout_set_math_expressions(0, 0) clears the override table (status 0);
-//   - the committed default-feature standalone style kernel dist (18 exports)
-//     and layout kernel dist (37 exports) contain none of the new symbols,
-//     because `computed-extras` and `math-expr-v1` are default-off features.
+//   - the default-off feature gating is pinned on the style/layout Cargo
+//     manifests (`computed-extras` / `math-expr-v1` are not default features),
+//     since the retired standalone style/layout dists no longer exist.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -30,8 +30,6 @@ import { encodeTree } from '../air-style-kernel/tree-encode.mjs';
 const { bakeCssTextsToPrecompiledTable } = await import('../../tools/air-compiler/bake-rules.mjs');
 
 const WASM_BYTES = readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
-const STYLE_DIST_BYTES = readFileSync(new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url));
-const LAYOUT_DIST_BYTES = readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url));
 
 const SCX1_MAGIC = 0x31584353;
 const SCR1_MAGIC = 0x31524353;
@@ -58,12 +56,13 @@ function instantiate(bytes) {
   return { module, exports: new WebAssembly.Instance(module, {}).exports };
 }
 
-test('M591 dist-v5 surface: 300 exports / 297 functions / abi 5 / caps 0x7ffffffe and all 9 carrier exports', () => {
+test('M591 dist-v5 surface: 298 exports / 297 functions / abi 5 / caps 0x7ffffffe and all 9 carrier exports', () => {
   const { module, exports: ex } = instantiate(WASM_BYTES);
   const all = WebAssembly.Module.exports(module);
   const fns = all.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(all.length, 300);
+  assert.equal(all.length, 298, '297 function exports + the single memory export');
   assert.equal(fns.length, 297);
+  assert.deepEqual(all.filter((e) => e.kind !== 'function').map((e) => e.name), ['memory']);
   assert.equal(ex.air_core_abi_version(), 5);
   assert.equal(ex.air_core_capabilities() >>> 0, 0x7ffffffe);
   for (const name of CARRIER_EXPORTS) {
@@ -191,16 +190,27 @@ test('M591 layout math setter: empty stream clears overrides and returns status 
   assert.notEqual(ex.air_layout_set_math_expressions(0, 8), 0, 'null ptr + len > 0 must fail closed');
 });
 
-test('M591 default-off features: committed standalone style/layout default dists carry none of the new symbols', () => {
-  const styleFns = WebAssembly.Module.exports(new WebAssembly.Module(STYLE_DIST_BYTES)).map((e) => e.name);
-  const layoutFns = WebAssembly.Module.exports(new WebAssembly.Module(LAYOUT_DIST_BYTES)).map((e) => e.name);
-  assert.equal(styleFns.length, 18, 'default standalone style dist stays 18 exports');
-  assert.equal(layoutFns.length, 37, 'default standalone layout dist stays 37 exports');
-  for (const name of styleFns) {
-    assert.equal(name.includes('extras'), false, `default style dist must not export ${name}`);
-    assert.equal(name.includes('custom_props'), false, `default style dist must not export ${name}`);
-  }
-  for (const name of layoutFns) {
-    assert.equal(name.includes('set_math_expressions'), false, `default layout dist must not export ${name}`);
+test('M591 default-off features: computed-extras / math-expr-v1 stay opt-in in the style/layout manifests while the unified core links them', () => {
+  // The standalone default-feature style/layout dist artifacts are retired
+  // (SDBA/SDBL); the default-off contract is pinned on the Cargo manifests:
+  // `default = []` and the two feature gates are separate opt-in features.
+  const styleToml = readFileSync(new URL('../../crates/audit-style-kernel/Cargo.toml', import.meta.url), 'utf8');
+  const layoutToml = readFileSync(new URL('../../crates/audit-layout-kernel/Cargo.toml', import.meta.url), 'utf8');
+  const styleDefault = /^default\s*=\s*\[([^\]]*)\]/m.exec(styleToml);
+  const layoutDefault = /^default\s*=\s*\[([^\]]*)\]/m.exec(layoutToml);
+  assert.ok(styleDefault, 'audit-style-kernel declares a default feature list');
+  assert.ok(layoutDefault, 'audit-layout-kernel declares a default feature list');
+  assert.equal(styleDefault[1].trim(), '', 'audit-style-kernel default features stay empty');
+  assert.equal(layoutDefault[1].trim(), '', 'audit-layout-kernel default features stay empty');
+  assert.match(styleToml, /^computed-extras\s*=\s*\[\s*\]\s*$/m, 'computed-extras is an opt-in style feature');
+  assert.match(layoutToml, /^math-expr-v1\s*=\s*\[\s*\]\s*$/m, 'math-expr-v1 is an opt-in layout feature');
+
+  // The unified core links both opt-in features (the retired standalone
+  // default dists carried neither symbol).
+  const fns = WebAssembly.Module.exports(new WebAssembly.Module(WASM_BYTES))
+    .filter((entry) => entry.kind === 'function')
+    .map((entry) => entry.name);
+  for (const name of CARRIER_EXPORTS) {
+    assert.ok(fns.includes(name), `unified core must export ${name}`);
   }
 });

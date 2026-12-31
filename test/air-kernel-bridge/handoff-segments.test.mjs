@@ -17,8 +17,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
 
 import {
   STYLE_KERNEL_ERROR,
@@ -54,8 +53,6 @@ import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rul
 import { CORPUS_RULES, VIEWPORT, buildCorpus } from '../air-style-kernel/corpus.mjs';
 
 const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
-const STYLE_WASM_URL = new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url);
-const STYLE_WASM_PRESENT = existsSync(fileURLToPath(STYLE_WASM_URL));
 
 function readBytes(url) {
   const buf = readFileSync(url);
@@ -354,16 +351,21 @@ test('dist-v5 style producer publishes STYLE_ROWS/STYLE_UST1 segments with byte 
   }
 });
 
-test('standalone style kernel wasm path (when present) fails closed HANDOFF_UNAVAILABLE', (t) => {
-  if (!STYLE_WASM_PRESENT) {
-    t.skip('crates/audit-style-kernel/dist/audit_style_kernel.wasm not present');
-    return;
-  }
-  const standalone = createStyleKernelBridge({ wasmBytes: readBytes(STYLE_WASM_URL) });
+test('style kernel surface without handoff exports fails closed HANDOFF_UNAVAILABLE', () => {
+  // The standalone style dist is retired (SDBA); the same negative contract is
+  // modelled on the unified core's style surface with the handoff pair and the
+  // core probes stripped (a non-core style binding with no handoff exports).
+  const exportsObj = { ...loadCoreV5().exports };
+  delete exportsObj.air_core_abi_version;
+  delete exportsObj.air_core_capabilities;
+  delete exportsObj.air_style_publish_segments;
+  delete exportsObj.air_style_segment_id;
+  const memory = loadCoreV5().memory;
+  const standalone = createStyleKernelBridge({ exports: exportsObj, memory });
   assert.equal(standalone.coreAbiVersion, null);
   assert.equal(standalone.handoffAvailable, false);
   expectStyleError(
-    () => createStyleKernelBridge({ wasmBytes: readBytes(STYLE_WASM_URL), handoffRequired: true }),
+    () => createStyleKernelBridge({ exports: exportsObj, memory, handoffRequired: true }),
     STYLE_KERNEL_ERROR.HANDOFF_UNAVAILABLE,
   );
   expectStyleError(
@@ -482,19 +484,21 @@ test('style bridge handoff surfaces fail closed on missing handoff exports, miss
     );
   }
 
-  // Unified-core probe values of non-ABI5 (or ABI5) are rejected by this legacy
-  // bridge contract: ABI 1-4 probe surfaces are retired and ABI 5 is outside
-  // its accepted 1..4 probe range, so passing core probes never bypasses.
+  // A unified-core surface carrying the ABI 5 probes is accepted by the bridge
+  // contract (core ABI 5 is the only committed profile); a retired ABI 1-4
+  // probe is rejected fail-closed as ABI_VERSION_MISMATCH.
   const coreWithProbes = { ...loadCoreV5().exports };
-  expectStyleError(
-    () => createStyleKernelBridge({ exports: coreWithProbes, memory: loadCoreV5().memory }),
-    STYLE_KERNEL_ERROR.ABI_VERSION_MISMATCH,
-  );
-  const retiredAbiExports = { ...coreWithProbes, air_core_abi_version: () => 4 };
-  expectStyleError(
-    () => createStyleKernelBridge({ exports: retiredAbiExports, memory: loadCoreV5().memory }),
-    STYLE_KERNEL_ERROR.ABI_VIOLATION,
-  );
+  const coreProbeBridge = createStyleKernelBridge({ exports: coreWithProbes, memory: loadCoreV5().memory });
+  assert.equal(coreProbeBridge.coreAbiVersion, 5);
+  assert.equal(coreProbeBridge.capabilities, 0x7ffffffe);
+  assert.equal(coreProbeBridge.handoffAvailable, true);
+  for (const retiredAbi of [1, 2, 3, 4]) {
+    const retiredAbiExports = { ...coreWithProbes, air_core_abi_version: () => retiredAbi };
+    expectStyleError(
+      () => createStyleKernelBridge({ exports: retiredAbiExports, memory: loadCoreV5().memory }),
+      STYLE_KERNEL_ERROR.ABI_VERSION_MISMATCH,
+    );
+  }
 
   expectStyleError(
     () => bridge.resolveToSegments({ rules: undefined, tree: CORPUS_TREE_BYTES }),

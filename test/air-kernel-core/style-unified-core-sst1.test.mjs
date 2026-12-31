@@ -47,10 +47,7 @@ import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rul
 import { CORPUS_RULES, VIEWPORT, buildCorpus } from '../air-style-kernel/corpus.mjs';
 
 const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
-const STYLE_WASM_URL = new URL(
-  '../../crates/audit-style-kernel/dist/audit_style_kernel.wasm',
-  import.meta.url,
-);
+const STYLE_WASM_URL = CORE_V5_WASM_URL;
 
 function readBytes(url) {
   const buf = readFileSync(url);
@@ -145,12 +142,13 @@ test('M116/M195/M606 committed dist-v5 (ABI 5) exposes the linked style namespac
   }
   assert.equal(core.exports.air_style_abi_version(), STYLE_KERNEL_ABI_VERSION);
 
-  // The ABI 5 unified core is accepted only through the ABI 5 style adapter;
-  // the legacy ABI 1-4 bridge contract rejects it fail-closed.
-  assert.throws(
-    () => createStyleKernelBridge({ core }),
-    (err) => err && err.name === 'StyleKernelError' && err.code === 'STYLE_KERNEL_ABI_VERSION_MISMATCH',
-  );
+  // The bridge accepts the committed ABI 5 unified core binding directly
+  // (core ABI 5 is the only profile since the ABI 1-4 artifacts retired) and
+  // reports the handoff-capable core contract.
+  const coreBridge = createStyleKernelBridge({ core });
+  assert.equal(coreBridge.coreAbiVersion, 5);
+  assert.equal(coreBridge.capabilities, 0x7ffffffe);
+  assert.equal(coreBridge.handoffAvailable, true);
 
   const baseline = createStyleKernelBridge({ wasmBytes: readBytes(STYLE_WASM_URL) }).resolve({
     rules: RULES_BYTES,
