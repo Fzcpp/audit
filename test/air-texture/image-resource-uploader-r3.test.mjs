@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createImageResourceUploader } from '../../src/air-texture/image-resource-uploader.mjs';
 import { createTextureManager } from '../../src/air-texture/texture-manager.mjs';
-import { buildRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
-import { NODE_FLAGS } from '../../src/air-contracts/index.mjs';
+import { packRenderPlan } from '../../src/air-runtime/render-plan-pack.mjs';
+import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { createMockGL } from './helpers.mjs';
 
@@ -34,27 +34,34 @@ function makeFakeManager() {
   };
 }
 
-function planImageQuadsFor(uploader, src) {
-  const img = {
+function imageItemFor(uploader, src) {
+  const entry = uploader.resourceMap.get(src);
+  if (!entry) return null;
+  return {
+    kind: RENDER_KIND.TEXTURE_QUAD,
+    role: 'image',
     nodeId: 5,
-    tagName: 'IMG',
-    flags: NODE_FLAGS.IS_IMAGE,
-    attributes: new Map([['src', src]]),
-    childNodes: [],
+    rect: [0, 0, 32, 32],
+    radius: [0, 0, 0, 0],
+    color: [1, 1, 1, 1],
+    borderColor: [0, 0, 0, 0],
+    borderWidth: 0,
+    matrix: [1, 0, 0, 1, 0, 0],
+    clipRect: [0, 0, 100, 100],
+    textureRef: entry.textureRef,
+    texOrAtlasPage: entry.page ?? 0,
+    uvRect: entry.uvRect || [0, 0, 1, 1],
+    opacity: 1,
+    extra: [0, 0, 0, 0],
+    flags: 0,
+    auxHandle: -1,
   };
-  const root = { nodeId: 1, tagName: 'DIV', childNodes: [img] };
-  const rects = new Map([
-    [root, { x: 0, y: 0, width: 100, height: 100 }],
-    [img, { x: 0, y: 0, width: 32, height: 32 }],
-  ]);
-  const plan = buildRenderPlan({
-    root,
-    styleOf: () => ({}),
-    layoutOf: (n) => rects.get(n) || null,
-    resourceMap: uploader.resourceMap,
-    viewport: { width: 100, height: 100 },
-  });
-  return plan.items.filter((entry) => entry.role === 'image');
+}
+
+function packImagePlanFor(uploader, src) {
+  const item = imageItemFor(uploader, src);
+  const items = item ? [item] : [];
+  return packRenderPlan({ items, gradTable: null });
 }
 
 test('loader-loaded img uploaded via uploadFor prunes after cache eviction like upload(src)', () => {
@@ -89,7 +96,8 @@ test('loader-loaded img uploaded via uploadFor prunes after cache eviction like 
   assert.equal(uploader.resourceMap.has('b.png'), false);
   assert.equal(tm.getStats().textures, 0, 'both textures released');
   assert.equal(gl.callsTo('deleteTexture').length, 2);
-  assert.equal(planImageQuadsFor(uploader, 'b.png').length, 0);
+  assert.equal(imageItemFor(uploader, 'b.png'), null);
+  assert.equal(packImagePlanFor(uploader, 'b.png').instanceCount, 0);
 });
 
 test('cache-hit img via setDecodedImage uploaded via uploadFor prunes after cache eviction', () => {
@@ -115,7 +123,8 @@ test('cache-hit img via setDecodedImage uploaded via uploadFor prunes after cach
   assert.equal(uploader.has('hit.png'), false, 'cache-hit img entry must prune');
   assert.equal(uploader.resourceMap.has('hit.png'), false);
   assert.equal(tm.getStats().textures, 0);
-  assert.equal(planImageQuadsFor(uploader, 'hit.png').length, 0);
+  assert.equal(imageItemFor(uploader, 'hit.png'), null);
+  assert.equal(packImagePlanFor(uploader, 'hit.png').instanceCount, 0);
 });
 
 test('explicit upload(src, decoded) override for a cached src survives an unrelated dirty batch', () => {

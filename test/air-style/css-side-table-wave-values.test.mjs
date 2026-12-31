@@ -27,7 +27,7 @@ import {
 } from '../../src/air-style/values.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { classifyLayerBlendMode, LINEAR_BLEND_ID_BY_MODE } from '../../src/air-composite/group-layer.mjs';
-import { normalizeTextDecoration } from '../air-runtime/oracle/render-plan-oracle.mjs';
+import { normalizeTextDecoration } from '../../src/air-runtime/render-plan-style.mjs';
 import { el, doc } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };

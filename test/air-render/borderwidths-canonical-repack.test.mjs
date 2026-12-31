@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
 import { expandShadowSpecs } from '../../src/air-render/batch.mjs';
-import { buildRenderPlan, packRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
+import { normalizeStyle } from '../../src/air-runtime/render-plan-style.mjs';
+import { packRenderPlan } from '../../src/air-runtime/render-plan-pack.mjs';
 import { INSTANCE_ATTRIBS, INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { createMockGL2, fetchInstancedAttribute } from './mock-gl.mjs';
 
@@ -19,17 +20,37 @@ function buildPlanFor(declarations, layout = { x: 10, y: 20, width: 100, height:
   };
   const resolver = new StyleResolver();
   resolver.setRules([{ selector: 'div', declarations }]);
-  const resolved = resolver.resolveTree(root, {});
-  const record = resolved.styles.get(root);
-  const plan = buildRenderPlan({
-    root,
-    styleOf: () => record,
-    styleRecordV2Of: () => resolved.stylesV2.get(root) || null,
-    styleRecordV2SideTables: resolved.sideTablesV2,
-    layoutOf: () => layout,
-    sideTables: resolved.sideTables,
-    viewport: VP,
-  });
+  resolver.resolveTree(root, { viewport: VP });
+  const words = resolver.getStyleRecordV2(root);
+  const extras = resolver.getBoxExtras(root);
+  const st = normalizeStyle(null, null, extras, { words, tables: resolver.getStyleRecordV2SideTables() });
+  const rect = [layout.x, layout.y, layout.width, layout.height];
+  const maxBw = Math.max(st.borderWidths[0], st.borderWidths[1], st.borderWidths[2], st.borderWidths[3]);
+  const borderColor = maxBw > 0 ? st.borderColor : [0, 0, 0, 0];
+  const borderItem = {
+    kind: RENDER_KIND.BOX,
+    role: 'border',
+    nodeId: 1,
+    rect,
+    radius: st.radius,
+    radiusY: st.radius,
+    color: st.bgColor,
+    borderColor,
+    borderWidth: st.borderWidth,
+    ...(st.borderWidths.every((w) => w === st.borderWidths[0])
+      ? { extra: [st.borderWidth, 0, 0, 0] }
+      : { borderWidths: st.borderWidths.slice(), extra: [st.borderWidth, 0, 0, 0] }),
+    borderStyle: st.borderStyle,
+    matrix: [1, 0, 0, 1, 0, 0],
+    clipRect: [0, 0, VP.width, VP.height],
+    uvRect: [0, 0, 1, 1],
+    texOrAtlasPage: 0,
+    textureRef: 0,
+    auxHandle: -1,
+    opacity: st.opacity,
+    flags: 0,
+  };
+  const plan = { items: [borderItem], gradTable: null };
   const packed = packRenderPlan(plan);
   return { plan, packed };
 }

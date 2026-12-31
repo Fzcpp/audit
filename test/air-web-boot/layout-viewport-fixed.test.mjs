@@ -12,7 +12,7 @@
 //                                      scrolled overflow ancestor
 // Scroll comes from the viewport object ({ scrollX, scrollY } or
 // { scrollLeft, scrollTop }); position comes from the style record
-// (STYLE_U32.POSITION enum or a plain { position: 'fixed' } object).
+// (StyleRecord v2 position word or a plain { position: 'fixed' } object).
 // Pure Node, self-contained helpers.
 import '../air-layout/wasm-default.mjs';
 import test from 'node:test';
@@ -22,12 +22,10 @@ import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
 import { layoutTree } from '../air-layout/helpers.mjs';
 import { computeStickyDisplacement, normalizeStickyMeta } from '../../src/air-runtime/runtime.mjs';
 import {
-  POSITION,
-  STYLE_U32,
-  createStyleRecord,
-  writeStyleF32,
-  writeStyleU32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+  STYLE_V2_WORD,
+  STYLE_V2_ENUM,
+  encodeStyleRecordV2,
+} from '../../src/air-contracts/style-record-v2.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
@@ -100,7 +98,7 @@ function assertRect(rect, expected, label) {
 // --- Plain-node harness: hand-fed boxes + hand-fed style records. ---------
 // Mirrors how queryRuntimeBox/captureLayoutResult feed the provider in
 // production (runtime getLayoutBox / captured engine result), but with the
-// position channel supplied as a plain object or an 80-word style record.
+// position channel supplied as a plain object or a StyleRecord v2 row.
 // Scroll pinning: the module never reads getViewport() during capture or
 // rect queries (boot's readLiveViewport re-reads the host size and would
 // collapse explicit boot viewports mid-frame); the layout context
@@ -275,20 +273,18 @@ test('M1271 fixed descendant of a transformed/scrolled ancestor still ignores wi
   } finally { fb.detach(); }
 });
 
-test('M1271 position from an 80-word style record (POSITION enum) classifies fixed', () => {
+test('M1271 position from a StyleRecord v2 row (position word) classifies fixed', () => {
   const doc = buildDocumentFromHtml('<html><body></body></html>');
-  const rec = createStyleRecord();
-  writeStyleU32(rec, STYLE_U32.POSITION, POSITION.FIXED);
+  const rec = encodeStyleRecordV2({ position: 'fixed' });
   const bar = plainNode('div');
-  bar.styleRecord = rec;
+  bar.styleRecordV2 = rec;
   const body = plainBody([bar]);
   doc.body = body;
   const map = new Map([[bar, { x: 0, y: 552, w: 800, h: 48 }]]);
   const fb = feedbackWithBoxes(doc, map, { width: 800, height: 600, scrollY: 500 });
   try {
-    assertRect(fb.getRect(bar), { y: 552 }, 'style-record fixed');
-    // Sanity: the record really carries FIXED (guards a helper regression).
-    assert.equal(rec.u32[STYLE_U32.POSITION], POSITION.FIXED);
+    assertRect(fb.getRect(bar), { y: 552 }, 'style-record-v2 fixed');
+    assert.equal(rec[STYLE_V2_WORD.POSITION], STYLE_V2_ENUM.position.fixed);
   } finally { fb.detach(); }
 });
 
