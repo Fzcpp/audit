@@ -38,20 +38,20 @@ const ANGLE_UNITS = new Set(['deg', 'grad', 'rad', 'turn']);
 
 const CSS_WIDE_KEYWORDS = new Set(['inherit', 'initial', 'unset', 'revert', 'revert-layer']);
 
-// Color keyword / function grammar is owned by the single parser in
-// air-style/values.mjs (M163 dedupe): NAMED_COLORS (now the full 148-name
-// CSS table, `transparent` included), SYSTEM_COLORS and
+// Color keyword / function grammar is owned by the canonical color tables in
+// air-style/value-tables.mjs (M163 dedupe, VALTAB leaf): NAMED_COLORS (the
+// full 148-name CSS table, `transparent` included), SYSTEM_COLORS and
 // COLOR_FUNCTION_NAMES are imported from there instead of duplicating the
 // tables here. `transparent` was already accepted by isColorValue below,
 // so folding it into the named set changes nothing; previously accepted
-// names/functions are preserved 1:1. values.mjs is browser-safe (no node:
-// imports in its transitive deps) so this import keeps air-vnode
+// names/functions are preserved 1:1. value-tables.mjs is browser-safe (pure
+// data leaf, zero host-builtin imports) so this import keeps air-vnode
 // browser-safe; see test/air-vnode/hygiene.test.mjs allowlist.
 import {
   NAMED_COLORS as CANONICAL_NAMED_COLORS,
   SYSTEM_COLORS as CANONICAL_SYSTEM_COLORS,
   COLOR_FUNCTION_NAMES as CANONICAL_COLOR_FUNCTION_NAMES,
-} from '../air-style/values.mjs';
+} from '../air-style/value-tables.mjs';
 
 const NAMED_COLORS = new Set(Object.keys(CANONICAL_NAMED_COLORS));
 const SYSTEM_COLORS = new Set(CANONICAL_SYSTEM_COLORS);

@@ -59,7 +59,7 @@ test('runtime sources have no node: imports, no DOM globals, no dynamic codegen'
     // 硬编码盘符字面量（形如 X:/ 或 X:\\）禁止。
     assert.equal(/[A-Za-z]:[/\\]/.test(text), false, `${name} must not contain a drive-letter literal`);
     // 相对路径只能指向 air-contracts 或同目录模块；例外：style-grammar.mjs
-    // 导入 air-style/values.mjs 的 canonical 颜色表（M163 去重，browser-safe
+    // 导入 air-style/value-tables.mjs 的 canonical 颜色表（M163 去重、VALTAB 叶子，browser-safe
     // 单向依赖，values 传递依赖无 node: 导入）；M233 起 document.mjs 导入
     // air-input/hit-core-adapter.mjs（统一核心 air_hit_* 适配器），视口尺寸读取
     // 使用 ./helpers.mjs 的 readViewportSize。M274 起 air-vnode 的 hit-test.mjs
@@ -67,7 +67,7 @@ test('runtime sources have no node: imports, no DOM globals, no dynamic codegen'
     // 仅测试使用），生产模块不得导入任何 hit-test oracle 模块。
     for (const m of text.matchAll(/from\s+['"](\.[^'"]+)['"]/g)) {
       const p = m[1];
-      const isCanonicalColorImport = name === 'style-grammar.mjs' && p === '../air-style/values.mjs';
+      const isCanonicalColorImport = name === 'style-grammar.mjs' && p === '../air-style/value-tables.mjs';
       const isHitCoreAdapterImport = name === 'document.mjs' && p === '../air-input/hit-core-adapter.mjs';
       const isQuerySelectorParserImport = name === 'query-core-adapter.mjs' && p === '../air-style/selector.mjs';
       const isHitTestOracleImport = p.includes('air-input/hit-test') || p === './hit-test.mjs';
