@@ -174,8 +174,8 @@
  * Conversion limits (documented, fail-safe):
  *   - Grid tracks are serialized back to canonical CSS track strings because air-layout's
  *     `getGridStyle` consumes raw CSS declaration objects (structured `{ type }` track objects
- *     are ignored by its parser). Units are validated through values.mjs `parseLength` and
- *     numbers are exponent-free, so parse -> serialize -> parse is the identity for every shape
+ *     are ignored by its parser). Units are validated through `parseLength` (value core
+ *     when bound, else values.mjs) and numbers are exponent-free, so parse -> serialize -> parse is the identity for every shape
  *     `values.mjs parseGridTrackList` emits (M1494).
  *   - Named grid lines (`[name]`), custom line identifiers and `span N name` forms are preserved
  *     in the serialized track-list string only for line names; air-layout ignores line names and
@@ -237,6 +237,10 @@ import {
   resolveVars,
   shorthandLonghands,
 } from '../air-style/values.mjs';
+import {
+  ValueCoreAdapterError,
+  resolveValueCoreAdapter,
+} from '../air-style/value-core-adapter.mjs';
 import {
   parseBorderCollapse,
   parseBorderSpacing,
@@ -391,18 +395,28 @@ function formatTrackNumber(value) {
   return match[1] === '-' ? `-${expanded}` : expanded;
 }
 
-// Validate a track length unit through the canonical values.mjs `parseLength`
-// unit table (px/%/em/rem/vw/vh/ch) instead of keeping a duplicate list.
+// Validate a track length unit through canonical `parseLength` (value core
+// when bound, else values.mjs) unit table (px/%/em/rem/vw/vh/ch) instead of keeping a duplicate list.
 // M43: the seven canonical units resolve through a frozen membership table
 // (a pure speed-up of the same `parseLength` probe); every other string
 // still falls through to the probe, so exotic units keep byte-identical
 // validation (including quirks such as surrounding whitespace failing).
+function parseLengthValue(text) {
+  const adapter = resolveValueCoreAdapter();
+  return adapter !== null ? adapter.parseLength(text) : parseLength(text);
+}
+
+function parseFontStyleValue(text) {
+  const adapter = resolveValueCoreAdapter();
+  return adapter !== null ? adapter.parseFontStyle(text) : parseFontStyle(text);
+}
+
 const CANONICAL_TRACK_UNITS = new Set(['px', '%', 'em', 'rem', 'vw', 'vh', 'ch']);
 function canonicalTrackUnit(unit) {
   if (typeof unit !== 'string') return null;
   const lower = unit.toLowerCase();
   if (CANONICAL_TRACK_UNITS.has(lower)) return lower;
-  const probe = parseLength(`1${lower}`);
+  const probe = parseLengthValue(`1${lower}`);
   return probe && probe.unit === lower ? lower : null;
 }
 
@@ -450,7 +464,7 @@ const SIMPLE_TRACK_TYPES = new Set(['length', 'fr', 'auto', 'min-content', 'max-
  * air-layout's `getGridStyle` consumes raw CSS declaration objects and ignores structured track
  * objects (`{ type, ... }`), so the serializer must emit syntax its parser understands. Output is
  * canonical and lossless for every shape `parseGridTrackList` emits — units are validated through
- * values.mjs `parseLength` and numbers are exponent-free — so parse -> serialize -> parse is the
+ * `parseLength` (value core when bound, else values.mjs) and numbers are exponent-free — so parse -> serialize -> parse is the
  * identity. Unknown shapes degrade to `auto`. `calc()` tracks keep the documented contract:
  * evaluated to px when a calc context is available and the expression has no `%`, otherwise
  * `auto` (air-layout's track parser cannot read `calc()`, and `%` calc bases are container-sized).
@@ -2128,8 +2142,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   const normalizeWordBreakKeyword = keywordNormalizer(WORD_BREAK_KEYWORDS);
   const normalizeOverflowWrapKeyword = keywordNormalizer(OVERFLOW_WRAP_KEYWORDS);
 
-  // M1494: base keyword/angle validation delegates to canonical values.mjs
-  // `parseFontStyle` (rejects bare angles like `10deg` exactly like the
+  // M1494: base keyword/angle validation delegates to canonical `parseFontStyle`
+  // (value core when bound, else values.mjs; rejects bare angles like `10deg` exactly like the
   // resolver). An explicit `oblique <angle>` keeps its angle text for the
   // air-font descriptor consumers (locked by M1057 tests), while `parseFontStyle`
   // itself normalizes the angle to `oblique`.
@@ -2137,7 +2151,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     const keyword = cleanTextKeyword(raw);
     if (keyword === undefined || CSS_WIDE_KEYWORDS.has(keyword)) return undefined;
     if (keyword.startsWith('var(') || keyword.startsWith('calc(')) return undefined;
-    const parsed = parseFontStyle(keyword);
+    const parsed = parseFontStyleValue(keyword);
     if (parsed === 'normal' || parsed === 'italic') return parsed;
     if (parsed === 'oblique') {
       const angle = /^oblique\s+(.+)$/.exec(keyword);
@@ -2564,7 +2578,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (raw === undefined && entry && entry.effective) raw = sideEffectiveGet(entry.effective, 'font-style');
         const kw = normalizeFontStyleKeyword(raw);
         if (kw !== undefined) return kw;
-      } catch (_ancestorError) {
+      } catch (ancestorError) {
+        if (ancestorError instanceof ValueCoreAdapterError) throw ancestorError;
         return undefined;
       }
       current = safeTextField(() => current.parentNode);
@@ -3134,7 +3149,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (inherited !== undefined) out.wordSpacing = inherited;
       }
       return Object.keys(out).length > 0 ? out : undefined;
-    } catch (_textStyleError) {
+    } catch (textStyleError) {
+      if (textStyleError instanceof ValueCoreAdapterError) throw textStyleError;
       return undefined;
     }
   }
@@ -4227,7 +4243,9 @@ export function collectLayoutExtrasRow(node, hooks, viewport, validation, option
       const style = extrasTextStyle(hooks.getTextStyle(node, viewport, validation));
       row.textStyle = style.codes;
       row.lineHeightBits = style.lineHeightBits;
-    } catch (_e) { /* unset */ }
+    } catch (error) {
+      if (error instanceof ValueCoreAdapterError) throw error;
+    }
   }
   if (typeof hooks.getMathLengthDecomps === 'function') {
     try {
