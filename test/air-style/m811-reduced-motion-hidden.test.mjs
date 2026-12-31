@@ -3,12 +3,19 @@ import assert from 'node:assert/strict';
 
 import { StyleResolver, UA_DEFAULT_RULES, UA_HIDDEN_RULE, matchesMedia } from '../../src/air-style/resolver.mjs';
 import { BASE_HIDE_RULES, HIDDEN_SELECTOR } from '../../src/air-assembly/css-text.mjs';
-import { DISPLAY, STYLE_U32, readStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_V2_ENUM, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { createEnvState } from '../../src/viewport-env/env-state.mjs';
 import { append, doc, el } from './helpers.mjs';
 
 const VP = { width: 800, height: 600 };
-const disp = (res, node) => readStyleU32(res.styles.get(node), STYLE_U32.DISPLAY);
+const DISPLAY = {
+  NONE: STYLE_V2_ENUM.display.none,
+  BLOCK: STYLE_V2_ENUM.display.block,
+  FLEX: STYLE_V2_ENUM.display.flex,
+  GRID: STYLE_V2_ENUM.display.grid,
+  INLINE_BLOCK: STYLE_V2_ENUM.display['inline-block'],
+};
+const disp = (res, node) => res.stylesV2.get(node)[STYLE_V2_WORD.DISPLAY];
 const reduceVp = () => ({ ...VP, prefersReducedMotion: 'reduce' });
 const noPrefVp = () => ({ ...VP, prefersReducedMotion: 'no-preference' });
 

@@ -16,12 +16,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import {
-  STYLE_U32,
-  AUX_NONE,
-  createStyleRecord,
-  readStyleU32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_V2_SIDE_REF } from '../../src/air-contracts/style-record-v2.mjs';
 import {
   STYLE_V2_ENUM,
   STYLE_V2_UNIT,
@@ -42,7 +37,9 @@ import {
 } from '../../src/air-contracts/style-side-tables.mjs';
 import { validateBoxExtrasRecord } from '../../src/air-contracts/side-records.mjs';
 import {
+  buildStyleRecordV2FromComputed,
   buildStyleRecordV2FromResolved,
+  createComputedFieldBag,
   createStyleRecordV2EmitContext,
   decodeStyleRecordV2Fields,
   emitStyleRecordV2ForNode,
@@ -130,59 +127,18 @@ function roundTripped(tables) {
 }
 
 function snapshotFromEntry(resolver, res, node, overrides = {}) {
-  const record = res.styles.get(node);
   const entry = resolver._lookupSideEntry(node);
-  const handle = (slot) => readStyleU32(record, slot);
-  return {
-    record,
-    computedBox: entry.computedBox,
-    gridStyle: resolver.getGridStyle(node),
-    tableStyle: resolver.getTableStyle(node),
-    flexBasis: resolver.getFlexBasis(node),
-    marginAuto: resolver.getMarginAuto(node),
-    animationStyle: resolver.getAnimationStyle(node),
-    backgroundLayers: resolver.getBackgroundLayers(node),
-    styleShadows: resolver.getStyleShadows(node),
-    transformRecord: handle(STYLE_U32.TRANSFORM_REF) !== AUX_NONE ? res.sideTables.transforms[handle(STYLE_U32.TRANSFORM_REF)] : null,
-    gradient: handle(STYLE_U32.GRAD_REF) !== AUX_NONE ? res.sideTables.gradients[handle(STYLE_U32.GRAD_REF)] : null,
-    image: handle(STYLE_U32.BG_IMAGE_RES_ID) !== AUX_NONE ? res.sideTables.images[handle(STYLE_U32.BG_IMAGE_RES_ID)] : null,
-    fontFamily: handle(STYLE_U32.FONT_FAMILY_STR_ID) !== AUX_NONE ? res.sideTables.fontFamilies[handle(STYLE_U32.FONT_FAMILY_STR_ID)] : null,
-    fontSize: entry.fontSize,
-    rootFontSize: entry.rootFontSizeForChildren,
-    background: {
-      size: entry.effective.get('background-size') ?? null,
-      position: entry.effective.get('background-position') ?? null,
-      repeat: entry.effective.get('background-repeat') ?? null,
-      clip: entry.effective.get('background-clip') ?? null,
-      origin: entry.effective.get('background-origin') ?? null,
-      attachment: entry.effective.get('background-attachment') ?? null,
-    },
-    textOverflow: entry.effective.get('text-overflow'),
-    verticalAlign: entry.effective.get('vertical-align'),
-    ...overrides,
-  };
+  const bag = { ...entry.computedBag };
+  if ('boxExtras' in overrides) {
+    const rest = { ...overrides };
+    delete rest.boxExtras;
+    return { ...rest, computedBag: { ...bag, ...overrides } };
+  }
+  return bag;
 }
 
 function minimalSnapshot(overrides) {
-  return {
-    record: createStyleRecord(),
-    computedBox: null,
-    gridStyle: null,
-    tableStyle: null,
-    flexBasis: null,
-    marginAuto: null,
-    animationStyle: null,
-    backgroundLayers: null,
-    styleShadows: null,
-    transformRecord: null,
-    gradient: null,
-    image: null,
-    fontFamily: null,
-    fontSize: 16,
-    rootFontSize: 16,
-    background: null,
-    ...overrides,
-  };
+  return { computedBag: { ...createComputedFieldBag(), ...overrides } };
 }
 
 test('M240 computedBox carries every migrated box field and legacy getBoxExtras derives from it', () => {
@@ -351,7 +307,7 @@ test('M240 emitter ignores a legacy boxExtras snapshot: rows require computedBox
     textStroke: computedBox.textStroke,
   };
   const ctxLegacy = createStyleRecordV2EmitContext({ viewport: VP });
-  const withLegacy = buildStyleRecordV2FromResolved(minimalSnapshot({ boxExtras: legacyBoxExtras }), ctxLegacy);
+  const withLegacy = buildStyleRecordV2FromComputed({ ...createComputedFieldBag(), computedBox: null, boxExtras: legacyBoxExtras }, ctxLegacy);
   const decodedLegacy = decodeStyleRecordV2Fields(withLegacy, roundTripped(ctxLegacy.tables));
   assert.deepEqual(decodedLegacy.sideRefs, Object.fromEntries(SIDE_TABLE_KIND.map((kind) => [kind, 0])));
   assert.equal(decodedLegacy.side.clipShape, null, 'legacy boxExtras snapshot does not feed clipShapes');

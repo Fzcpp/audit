@@ -6,7 +6,7 @@ import {
   parseTransform,
   resolveTransformPercentMatrix,
 } from '../../src/air-style/resolver.mjs';
-import { STYLE_U32, readStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_V2_SIDE_REF } from '../../src/air-contracts/style-record-v2.mjs';
 import { doc, el } from './helpers.mjs';
 
 // M922: percentage translates resolve against the element's OWN border box
@@ -160,23 +160,27 @@ test('m922 percent translates intern as records behind TRANSFORM_REF', () => {
   const again = el('div', { style: { transform: 'translateX(-50%)' } });
   const root = doc([centered, shifted, again]);
   const res = new StyleResolver().resolveTree(root, { viewport: VP });
-  const refCentered = readStyleU32(res.styles.get(centered), STYLE_U32.TRANSFORM_REF);
-  const refAgain = readStyleU32(res.styles.get(again), STYLE_U32.TRANSFORM_REF);
-  const refShifted = readStyleU32(res.styles.get(shifted), STYLE_U32.TRANSFORM_REF);
+  const refCentered = res.stylesV2.get(centered)[STYLE_V2_SIDE_REF.transformTableId];
+  const refAgain = res.stylesV2.get(again)[STYLE_V2_SIDE_REF.transformTableId];
+  const refShifted = res.stylesV2.get(shifted)[STYLE_V2_SIDE_REF.transformTableId];
+  assert.ok(refCentered > 0, 'percent translate has a transforms side row ref');
   assert.equal(refCentered, refAgain, 'identical percent lists dedupe to one handle');
   assert.notEqual(refCentered, refShifted);
-  const entry = res.sideTables.transforms[refCentered];
+  const entry = res.sideTablesV2.transforms[refCentered - 1];
   assert.ok(entry && typeof entry === 'object' && !Array.isArray(entry));
   nearMatrix(entry.matrix, [1, 0, 0, 1, 0, 0]);
-  assert.deepEqual(entry.pctW, [-50, 0]);
-  assert.deepEqual(entry.pctH, [0, 0]);
-  // The plain px list keeps the historical bare-array side-table shape.
-  assert.ok(Array.isArray(res.sideTables.transforms[refShifted]));
-  nearMatrix(res.sideTables.transforms[refShifted], [1, 0, 0, 1, 10, 20]);
-  assert.equal(res.sideTables.transforms.length, 2);
+  assert.equal(entry.translatePercentX, -50);
+  assert.equal(entry.translatePercentY, 0);
+  assert.equal(entry.translatePercentCrossX, 0);
+  assert.equal(entry.translatePercentCrossY, 0);
+  const shiftedEntry = res.sideTablesV2.transforms[refShifted - 1];
+  nearMatrix(shiftedEntry.matrix, [1, 0, 0, 1, 10, 20]);
+  assert.equal(shiftedEntry.translatePercentX, 0);
+  assert.equal(shiftedEntry.translatePercentY, 0);
+  assert.equal(res.sideTablesV2.transforms.length, 2);
   // The record folds against the element box: -50% of 200px is -100px even
   // though the viewport is 1000px wide.
-  nearMatrix(resolveTransformPercentMatrix(entry, 200, 80), [1, 0, 0, 1, -100, 0]);
+  nearMatrix(resolveTransformPercentMatrix({ ...entry, pctW: [entry.translatePercentX, 0], pctH: [entry.translatePercentY, 0] }, 200, 80), [1, 0, 0, 1, -100, 0]);
 });
 
 test('m922 viewport resize does not change the deferred coefficient', () => {

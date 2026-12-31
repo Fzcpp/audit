@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 
 import { hitTestDocument, readStyleInfo } from '../../src/air-input/hit-test.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import {
-  POINTER_EVENTS, STYLE_U32, createStyleRecord, writeStyleU32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { POINTER_EVENTS } from '../../src/air-contracts/style-contract.mjs';
+import { encodeStyleRecordV2, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 
 // Self-contained harness: real VirtualDocument + per-node layout/style maps.
 // Plain-object style records mirror what `styleOf` callers / computed-style
@@ -112,23 +112,23 @@ test('M1266 stylesheet-class style record with pointer-events none passes throug
   assert.equal(s.idAt(160, 122), 'cta', 'class-record none overlay (with z-index) passes through');
 });
 
-test('M1266 StyleRecord pointer-events NONE slot overlay passes through', () => {
+test('M1266 StyleRecord v2 pointer-events NONE overlay passes through', () => {
   const s = makeScene();
   s.d.body.innerHTML = '<button id="cta"></button><div id="vignette"></div>';
   const cta = s.d.getElementById('cta');
   const vignette = s.d.getElementById('vignette');
-  const rec = createStyleRecord();
-  writeStyleU32(rec, STYLE_U32.POINTER_EVENTS, POINTER_EVENTS.NONE);
+  const rec = encodeStyleRecordV2({ display: 'block' });
+  rec[STYLE_V2_PAINT_WORD.POINTER_EVENTS] = POINTER_EVENTS.NONE;
   s.set(cta, 100, 100, 120, 44);
   s.set(vignette, 0, 0, 800, 600);
-  vignette.styleRecord = rec;
+  vignette.styleRecordV2 = rec;
   // Scene harness styleOf returns null for vignette (no map entry), so the
   // default styleOf path must be used for the record to be seen.
   const hit = hitTestDocument({
     doc: s.d, x: 160, y: 122,
     getLayoutOf: (n) => s.layout.get(n) || null,
   });
-  assert.equal(hit?.target?.id, 'cta', 'enum NONE slot overlay passes through');
+  assert.equal(hit?.target?.id, 'cta', 'enum NONE v2 word overlay passes through');
 });
 
 // ---------------------------------------------------------------------------

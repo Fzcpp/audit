@@ -4,7 +4,28 @@ import { createMockGL, GL_CONSTANTS as GL, approxArray, approxEqual, srcModuleUr
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import * as blurModule from '../../src/air-composite/blur.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
-import { buildRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
+import { readFileSync } from 'node:fs';
+
+import { createRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+
+const RENDER_PLAN_CORE_BYTES = new Uint8Array(
+  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+);
+const renderPlanCoreInstance = new WebAssembly.Instance(new WebAssembly.Module(RENDER_PLAN_CORE_BYTES), {});
+const RENDER_PLAN_CORE_BINDING = {
+  exports: renderPlanCoreInstance.exports,
+  memory: renderPlanCoreInstance.exports.memory,
+};
+
+function buildKernelPlan(input) {
+  const adapter = createRenderPlanCoreAdapter(RENDER_PLAN_CORE_BINDING);
+  try {
+    return adapter.buildPlan(input).plan;
+  } finally {
+    adapter.dispose();
+  }
+}
 
 const {
   createBackdropBlurPass,
@@ -398,20 +419,27 @@ test('viewport & DPR: viewport option and viewport.dpr scale logical CSS bounds 
   assert.equal(blurSpy.calls[1].blurPx, 2);
 });
 
-test('end-to-end render plan integration: buildRenderPlan BACKDROP_BLUR items applied after UI draw via composite(ctx)', () => {
+test('end-to-end render plan integration: kernel BACKDROP_BLUR items applied after UI draw via composite(ctx)', () => {
   const child = { nodeId: 2, tagName: 'DIV', childNodes: [] };
   const root = { nodeId: 1, tagName: 'DIV', childNodes: [child] };
-  const styles = new Map([
-    [root, { bgColor: [1, 0, 0, 1], backdropBlur: 8, radius: 6, opacity: 0.5 }],
-    [child, { bgColor: [0, 0, 1, 1] }],
+  root.className = 'root';
+  child.className = 'child';
+  child.parentNode = root;
+  const resolver = new StyleResolver().setRules([
+    { selector: '.root', declarations: { 'background-color': 'rgb(255, 0, 0)', 'backdrop-filter': 'blur(8px)', 'border-radius': '6px', opacity: '0.5', width: '100px', height: '80px' } },
+    { selector: '.child', declarations: { 'background-color': 'rgb(0, 0, 255)', width: '20px', height: '20px' } },
   ]);
+  const styleRes = resolver.resolveTree(root, { viewport: { width: 300, height: 200, dpr: 1 } });
   const rects = new Map([
     [root, { x: 5, y: 6, width: 100, height: 80 }],
     [child, { x: 10, y: 10, width: 20, height: 20 }],
   ]);
-  const plan = buildRenderPlan({
+  const plan = buildKernelPlan({
     root,
-    styleOf: (n) => styles.get(n) || null,
+    styleOf: (n) => styleRes.stylesV2.get(n) || null,
+    styleRecordV2Of: (n) => styleRes.stylesV2.get(n) || null,
+    styleRecordV2SideTables: styleRes.sideTablesV2,
+    boxExtrasOf: (n) => resolver.getBoxExtras(n),
     layoutOf: (n) => rects.get(n) || null,
     viewport: { width: 300, height: 200, dpr: 1 },
   });
@@ -815,17 +843,26 @@ test('stats ledger tracks applied/skipped counts and never leaks handles across 
 
 test('integration with air-runtime createAirRuntime: pass used directly as deps.composite receives composite(ctx) after UI draw', async () => {
   const { createAirRuntime } = await import('../../src/air-runtime/runtime.mjs');
-  const overlay = { nodeId: 2, tagName: 'DIV', childNodes: [] };
-  const root = { nodeId: 1, tagName: 'DIV', childNodes: [overlay] };
-  const styles = new Map([
-    [root, { bgColor: [0.2, 0.3, 0.4, 1] }],
-    [overlay, { backdropBlur: 10, radius: 8, opacity: 0.6 }],
+  const overlay = { nodeType: 1, nodeId: 2, tagName: 'DIV', className: 'overlay', childNodes: [] };
+  const root = { nodeType: 1, nodeId: 1, tagName: 'DIV', className: 'root', childNodes: [overlay] };
+  overlay.parentNode = root;
+  const baseResolver = new StyleResolver().setRules([
+    { selector: '.root', declarations: { 'background-color': 'rgba(0.2, 0.3, 0.4, 1)', width: '200px', height: '150px' } },
+    { selector: '.overlay', declarations: { 'backdrop-filter': 'blur(10px)', 'border-radius': '8px', opacity: '0.6', width: '80px', height: '50px' } },
   ]);
+  const res = baseResolver.resolveTree(root, { viewport: { width: 200, height: 150, dpr: 1 } });
   const boxes = new Map([
     [root, { x: 0, y: 0, width: 200, height: 150 }],
     [overlay, { x: 20, y: 30, width: 80, height: 50 }],
   ]);
-  const styleResolver = { styleOf: (n) => styles.get(n) || null, resolveTree() {}, resolveDirty() {} };
+  const styleResolver = {
+    styleOf: (n) => res.stylesV2.get(n) || null,
+    getStyleRecordV2: (n) => res.stylesV2.get(n) || null,
+    getStyleRecordV2SideTables: () => res.sideTablesV2,
+    getBoxExtras: (n) => baseResolver.getBoxExtras(n),
+    resolveTree: () => res,
+    resolveDirty: () => res,
+  };
   const layoutEngine = { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null }) };
   const env = createMockGL({ defaultViewportWidth: 200, defaultViewportHeight: 150 });
   env.gl.viewport(0, 0, 200, 150);
@@ -881,6 +918,7 @@ test('integration with air-runtime createAirRuntime: pass used directly as deps.
       },
     },
     now: (() => { let t = 0; return () => { t += 1; return t; }; })(),
+    renderPlanCore: RENDER_PLAN_CORE_BINDING,
   });
   runtime.init({ root });
   const frame = runtime.renderFrame();
@@ -893,17 +931,17 @@ test('integration with air-runtime createAirRuntime: pass used directly as deps.
   assert.equal(compositeResults[0].items[0].nodeId, 2);
   assert.equal(compositeResults[0].items[0].blurPx, 10);
   assert.equal(compositeResults[0].items[0].opacity, 1, 'inner backdrop item drawn with opacity 1, not group opacity 0.6');
-  assert.equal(passOpacityUploads.includes(0.6), false, 'backdrop pass never receives the pre-multiplied 0.6 group opacity');
+  assert.equal(passOpacityUploads.some((v) => Math.abs(v - 0.6) < 1e-6), false, 'backdrop pass never receives the pre-multiplied 0.6 group opacity');
   assert.equal(passOpacityUploads.includes(1), true, 'backdrop pass draws the inner item at opacity 1');
   assert.equal(groupEvents.length, 2);
   assert.equal(groupEvents[0].phase, 'begin');
   assert.equal(groupEvents[0].nodeId, 2);
-  assert.equal(groupEvents[0].opacity, 0.6);
+  assert.ok(Math.abs(groupEvents[0].opacity - 0.6) < 1e-6);
   assert.equal(groupEvents[1].phase, 'end');
-  assert.equal(groupEvents[1].opacity, 0.6, 'group opacity 0.6 applied once at the group composite');
+  assert.ok(Math.abs(groupEvents[1].opacity - 0.6) < 1e-6, 'group opacity 0.6 applied once at the group composite');
   assert.equal(groupEvents[1].mixBlendMode, 'normal');
   assert.equal(groupEvents[1].blendId, 0);
-  const groupHalfUploads = env.callsTo('uniform1f').filter((c) => c.args[0] && c.args[0].name === 'u_opacity' && c.args[1] === 0.6);
+  const groupHalfUploads = env.callsTo('uniform1f').filter((c) => c.args[0] && c.args[0].name === 'u_opacity' && Math.abs(c.args[1] - 0.6) < 1e-6);
   assert.equal(groupHalfUploads.length, 1, 'group opacity uploaded once at group composite level');
   assert.ok(env.state.copyHistory.length >= 1, 'backdrop snapshot copied from current target');
   assert.equal(pool.getStats().inUse, 0);

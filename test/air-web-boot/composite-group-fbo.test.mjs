@@ -18,7 +18,7 @@ import assert from 'node:assert/strict';
 
 import { createCompositePipeline } from '../../src/air-composite/composite-pipeline.mjs';
 import { createMockGL } from '../air-composite/helpers.mjs';
-import { packRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
+import { packRenderPlan } from '../../src/air-runtime/render-plan-pack.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { RenderContractError } from '../../src/air-contracts/scene-validate.mjs';
 import {

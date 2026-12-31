@@ -10,13 +10,9 @@ import {
   parseKeyframes,
 } from '../../src/air-style/values.mjs';
 import {
-  AUX_NONE,
-  STYLE_RECORD_BYTES,
-  STYLE_STRIDE_U32,
-  STYLE_U32,
-  readStyleF32,
-  readStyleU32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+  STYLE_RECORD_V2_STRIDE_WORDS,
+  STYLE_V2_SIDE_REF,
+} from '../../src/air-contracts/style-record-v2.mjs';
 import { doc, el, textNode } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
@@ -171,7 +167,7 @@ test('m604 background layers accept conic and calc stops, expand too', () => {
   assert.ok(expandedCalc['background-image'].includes('calc(50% - 10px)'));
 });
 
-test('m604 resolver interns calc-stop linear but keeps conic and calc stops out of GRAD_REF', () => {
+test('m604 resolver interns calc-stop linear but keeps conic and calc stops out of the gradient side-table ref', () => {
   const calcNode = el('div', { className: 'calcstop' });
   const conicNode = el('div', { className: 'conic' });
   const plainNode = el('div', { className: 'plain' });
@@ -180,15 +176,15 @@ test('m604 resolver interns calc-stop linear but keeps conic and calc stops out 
     { selector: '.conic', declarations: { backgroundImage: 'conic-gradient(red, blue)' } },
     { selector: '.plain', declarations: { backgroundImage: 'linear-gradient(red, blue)' } },
   ]);
-  assert.equal(readStyleU32(res.styles.get(calcNode), STYLE_U32.GRAD_REF), AUX_NONE);
-  assert.equal(readStyleU32(res.styles.get(conicNode), STYLE_U32.GRAD_REF), AUX_NONE);
-  assert.notEqual(readStyleU32(res.styles.get(plainNode), STYLE_U32.GRAD_REF), AUX_NONE);
+  assert.equal(res.stylesV2.get(calcNode)[STYLE_V2_SIDE_REF.gradientTableId] >>> 0, 0);
+  assert.equal(res.stylesV2.get(conicNode)[STYLE_V2_SIDE_REF.gradientTableId] >>> 0, 0);
+  assert.notEqual(res.stylesV2.get(plainNode)[STYLE_V2_SIDE_REF.gradientTableId] >>> 0, 0);
   const calcLayers = resolver.getBackgroundLayers(calcNode);
   assert.equal(calcLayers[0].gradient.stops[0].length.unit, 'calc');
   assert.equal(resolver.getBackgroundLayers(conicNode)[0].gradient.type, 'conic');
-  const rec = res.styles.get(plainNode);
-  assert.equal(rec.u32.length, STYLE_STRIDE_U32);
-  assert.equal(rec.buffer.byteLength, STYLE_RECORD_BYTES);
+  const rec = res.stylesV2.get(plainNode);
+  assert.equal(rec.length, STYLE_RECORD_V2_STRIDE_WORDS);
+  assert.equal(rec.buffer.byteLength, STYLE_RECORD_V2_STRIDE_WORDS * 4);
 });
 
 test('m604 parseTransformOrigin keyword and length forms', () => {
@@ -318,8 +314,8 @@ test('m604 many calc-stop and origin nodes stay linear', () => {
     },
   ]);
   for (const node of nodes) {
-    assert.equal(readStyleU32(res.styles.get(node), STYLE_U32.GRAD_REF), AUX_NONE);
+    assert.equal(res.stylesV2.get(node)[STYLE_V2_SIDE_REF.gradientTableId] >>> 0, 0);
     assert.deepEqual(resolver.getBoxExtras(node).transformOrigin, { x: '0%', y: '0%', z: null });
   }
-  assert.equal(res.styles.size, 1200);
+  assert.equal(res.stylesV2.size, 1200);
 });
