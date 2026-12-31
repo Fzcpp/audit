@@ -162,9 +162,9 @@ export const REPO_ROOT = path.resolve(TEST_DIR, '..', '..');
 export const WASM_PATH = path.join(
   REPO_ROOT,
   'crates',
-  'audit-render-plan-kernel',
-  'dist',
-  'audit_render_plan_kernel.wasm',
+  'audit-core',
+  'dist-v5',
+  'audit_core.wasm',
 );
 
 export const NODE_STRIDE_U32 = 12;

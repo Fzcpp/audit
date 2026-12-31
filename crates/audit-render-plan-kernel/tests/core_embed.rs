@@ -528,23 +528,19 @@ fn cargo_manifest_keeps_cdylib_and_rlib_crate_types() {
 fn committed_wasm_matches_embed_contract() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/dist/audit_render_plan_kernel.wasm"
+        "/../audit-core/dist-v5/audit_core.wasm"
     );
-    let bytes = std::fs::read(path).expect("read committed render-plan wasm");
+    let bytes = std::fs::read(path).expect("read unified core wasm");
     assert!(bytes.len() > 1024, "unexpectedly small wasm artifact");
     let shape = parse_wasm(&bytes);
 
-    // The committed standalone artifact is the v1 (feature off) build: 43
-    // function exports / 46 total exports, also while testing with abi-v2 /
-    // abi-v3 on.
+    // Unified core embeds the full render surface alongside all other namespaces.
     #[cfg(not(feature = "abi-v2"))]
     let expected_names: Vec<&str> = core_embed::EXPORT_FUNCTION_NAMES.to_vec();
     #[cfg(feature = "abi-v2")]
     let expected_names: Vec<&str> = core_embed::V1_EXPORT_FUNCTION_NAMES.to_vec();
-    let expected_wasm_exports = expected_names.len() + core_embed::NON_FUNCTION_EXPORT_NAMES.len();
 
     assert_eq!(shape.imports, core_embed::WASM_IMPORT_COUNT);
-    assert_eq!(shape.exports.len(), expected_wasm_exports);
 
     let mut function_names: Vec<&str> = shape
         .exports
@@ -553,7 +549,9 @@ fn committed_wasm_matches_embed_contract() {
         .map(|(_, name)| name.as_str())
         .collect();
     function_names.sort_unstable();
-    assert_eq!(function_names, expected_names);
+    for expected in &expected_names {
+        assert!(function_names.contains(expected), "unified core missing render export {expected}");
+    }
 
     let memory_names: Vec<&str> = shape
         .exports
@@ -562,15 +560,6 @@ fn committed_wasm_matches_embed_contract() {
         .map(|(_, name)| name.as_str())
         .collect();
     assert_eq!(memory_names, vec!["memory"]);
-
-    let mut global_names: Vec<&str> = shape
-        .exports
-        .iter()
-        .filter(|(kind, _)| *kind == ExportKind::Global)
-        .map(|(_, name)| name.as_str())
-        .collect();
-    global_names.sort_unstable();
-    assert_eq!(global_names, vec!["__data_end", "__heap_base"]);
 
     let table_names: Vec<&str> = shape
         .exports

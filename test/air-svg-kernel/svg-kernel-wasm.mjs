@@ -1,7 +1,7 @@
 /**
- * Node driver for the committed `audit_svg_kernel.wasm` (M202): loads the
- * standalone cdylib through raw `WebAssembly` (no runtime wiring, no host
- * imports) and exposes the 9 `air_svg_*` exports over the SVG1 word stream.
+ * Node driver for the unified core `dist-v5/audit_core.wasm` `air_svg_*` surface:
+ * loads the unified core through raw `WebAssembly` (0 imports) and exposes the
+ * SVG1 word-stream helpers.
  */
 
 import { readFileSync } from 'node:fs';
@@ -11,7 +11,7 @@ import { dirname, join } from 'node:path';
 const HERE = dirname(fileURLToPath(import.meta.url));
 
 export const WASM_PATH = join(
-  HERE, '..', '..', 'crates', 'audit-svg-kernel', 'dist', 'audit_svg_kernel.wasm',
+  HERE, '..', '..', 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm',
 );
 export const wasmBytes = readFileSync(WASM_PATH);
 export const wasmModule = new WebAssembly.Module(wasmBytes);

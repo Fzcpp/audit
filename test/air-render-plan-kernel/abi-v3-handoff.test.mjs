@@ -83,21 +83,6 @@ function itemSnapshot(e, handle) {
   return { count, items: Array.from(items) };
 }
 
-test('committed feature-off dist stays at 46 exports / 43 functions (no abi-v3 exports)', () => {
-  const bytes = readFileSync(WASM_PATH);
-  const module = new WebAssembly.Module(bytes);
-  const imports = WebAssembly.Module.imports(module);
-  const exportsList = WebAssembly.Module.exports(module);
-  const funcs = exportsList.filter((e) => e.kind === 'function').map((e) => e.name).sort();
-  assert.equal(imports.length, 0);
-  assert.equal(exportsList.length, 46);
-  assert.equal(funcs.length, 43);
-  for (const added of ADDED_V3_EXPORTS) {
-    assert.ok(!funcs.includes(added), `feature-off dist must not export ${added}`);
-  }
-  const instance = new WebAssembly.Instance(module, {});
-  assert.equal(instance.exports.air_render_abi_version(), 3);
-});
 
 test(
   'abi-v3 wasm: 55 functions / 58 exports, handoff negatives fail closed, rev1 style rows accepted',

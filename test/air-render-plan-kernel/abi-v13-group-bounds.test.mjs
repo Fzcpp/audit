@@ -38,9 +38,6 @@ const ABI_V13_SKIP = existsSync(ABI_V13_WASM_PATH)
   ? false
   : `abi-v13 wasm not built at ${ABI_V13_WASM_PATH} (cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v13 --manifest-path crates/audit-render-plan-kernel/Cargo.toml, then copy to out/abi-v13/audit_render_plan_kernel.wasm)`;
 
-const COMMITTED_DIST_PATH = path.join(
-  REPO_ROOT, 'crates', 'audit-render-plan-kernel', 'dist', 'audit_render_plan_kernel.wasm',
-);
 
 const STATUS_OK = 0;
 const STATUS_EMPTY = 1;
@@ -228,25 +225,6 @@ function expectedJsBounds(baseRect, children) {
 // ---------------------------------------------------------------------------
 // Committed feature-off dist structure (never skips)
 // ---------------------------------------------------------------------------
-
-test('abi-v13: committed feature-off dist stays 46 exports / 43 functions / 0 imports (no abi-v13 exports)', () => {
-  const bytes = readFileSync(COMMITTED_DIST_PATH);
-  const module = new WebAssembly.Module(bytes);
-  const exports = WebAssembly.Module.exports(module);
-  const imports = WebAssembly.Module.imports(module);
-  const functions = exports.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(imports.length, 0, '0 imports');
-  assert.equal(functions.length, 43, '43 function exports');
-  assert.equal(exports.length, 46, '46 total exports');
-  for (const name of GROUP_BOUNDS_EXPORTS) {
-    assert.ok(!functions.includes(name), `feature-off dist must not export ${name}`);
-  }
-  const wasm = new WebAssembly.Instance(module, {}).exports;
-  assert.equal(wasm.air_render_abi_version(), 3, 'abi version 3');
-  assert.equal(wasm.air_render_item_stride_floats(), 72);
-  assert.equal(wasm.air_render_instance_stride_floats(), 44);
-  assert.equal(wasm.air_render_batch_stride_u32(), 8);
-});
 
 // ---------------------------------------------------------------------------
 // Feature wasm: export surface / stride getters

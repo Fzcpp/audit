@@ -29,18 +29,15 @@ import {
   STATUS_SIDE_TABLES_NOT_SET,
 } from './wasm.mjs';
 
-test('wasm module shape: 12 air_anim_* exports + 3 linker exports, 0 imports', () => {
+test('wasm module shape: 12 air_anim_* exports on unified core, memory present, 0 imports', () => {
   const bytes = loadWasmBytes();
   const module = new WebAssembly.Module(bytes);
   const exports = WebAssembly.Module.exports(module);
   const imports = WebAssembly.Module.imports(module);
   assert.equal(imports.length, 0, '0 imports');
-  const names = exports.map((e) => e.name).sort();
-  const expected = [...EXPECTED_FUNCTION_EXPORTS, 'memory', '__data_end', '__heap_base'].sort();
-  assert.deepEqual(names, expected, 'exact export surface');
-  const functions = exports.filter((e) => e.kind === 'function').map((e) => e.name).sort();
-  assert.deepEqual(functions, [...EXPECTED_FUNCTION_EXPORTS].sort());
-  assert.equal(exports.filter((e) => e.kind === 'memory').length, 1);
+  const animFunctions = exports.filter((e) => e.kind === 'function' && e.name.startsWith('air_anim_')).map((e) => e.name).sort();
+  assert.deepEqual(animFunctions, [...EXPECTED_FUNCTION_EXPORTS].sort(), 'exact 12 air_anim_* function surface');
+  assert.equal(exports.filter((e) => e.kind === 'memory' && e.name === 'memory').length, 1, '1 memory export');
   assert.ok(bytes.length > 0);
   // Provenance hash (informational; printed in test output for reviewers).
   const sha = createHash('sha256').update(bytes).digest('hex');

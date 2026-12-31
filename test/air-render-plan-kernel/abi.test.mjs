@@ -119,20 +119,20 @@ function basicScene() {
   return { viewport, tables: b.encode() };
 }
 
-test('wasm module shape: 0 imports, exact export list, small PoC artifact', async () => {
+test('wasm module shape: unified core has 0 imports and exposes render surface and memory', async () => {
   const kernel = await kernelPromise;
   assert.equal(kernel.imports.length, 0, 'wasm must have zero imports');
-  const functions = kernel.exports.filter((e) => e.kind === 'function').map((e) => e.name).sort();
-  assert.deepEqual(functions, EXPECTED_FUNCTION_EXPORTS);
-  const globals = kernel.exports.filter((e) => e.kind === 'global').map((e) => e.name).sort();
-  assert.deepEqual(globals, ['__data_end', '__heap_base']);
+  const functions = kernel.exports.filter((e) => e.kind === 'function').map((e) => e.name);
+  for (const name of EXPECTED_FUNCTION_EXPORTS) {
+    assert.ok(functions.includes(name), `unified core exports render function ${name}`);
+  }
   assert.ok(kernel.exports.some((e) => e.kind === 'memory' && e.name === 'memory'));
   assert.equal(kernel.bytes[0], 0x00);
   assert.equal(kernel.bytes[1], 0x61);
   assert.equal(kernel.bytes[2], 0x73);
   assert.equal(kernel.bytes[3], 0x6d);
-  assert.ok(kernel.bytes.length > 1024 && kernel.bytes.length < 512 * 1024, `unexpected wasm size ${kernel.bytes.length}`);
-  assert.ok(WASM_PATH.endsWith('audit_render_plan_kernel.wasm'));
+  assert.ok(kernel.bytes.length > 1024, `unexpected wasm size ${kernel.bytes.length}`);
+  assert.ok(WASM_PATH.endsWith('audit_core.wasm'));
 });
 
 test('abi version and stride exports match helper contract constants', async () => {

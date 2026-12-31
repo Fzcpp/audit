@@ -566,13 +566,3 @@ test('pseudo: protocol negatives fail closed with stable codes', async () => {
   }
 });
 
-test('pseudo: committed feature-off dist export surface stays 43 functions / 46 exports', async () => {
-  const kernel = await kernelPromise;
-  assert.equal(kernel.imports.length, 0);
-  assert.equal(kernel.exports.length, 46);
-  assert.equal(kernel.exports.filter((e) => e.kind === 'function').length, 43);
-  const itemWords = Array.from({ length: ITEM_STRIDE_FLOATS }, () => 0);
-  assert.equal(itemWords.length, ITEM_STRIDE_FLOATS);
-  assert.equal(ITEM_OFF.PSEUDO, 68);
-  assert.equal(ITEM_OFF.PLACEHOLDER, 69);
-});

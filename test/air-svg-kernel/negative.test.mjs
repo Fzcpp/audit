@@ -83,20 +83,19 @@ function packBase() {
   return { root, pathNode, words };
 }
 
-test('wasm module shape: valid header, 0 imports, exactly the 9 air_svg_* exports + memory trio', () => {
-  assert.ok(wasmBytes.length > 0, `${WASM_PATH} must exist and be non-empty`);
-  assert.deepEqual(Array.from(wasmBytes.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
-  assert.deepEqual(WebAssembly.Module.imports(wasmModule), [], 'wasm32 build must have 0 imports');
-  const names = WebAssembly.Module.exports(wasmModule).map((e) => e.name).sort();
-  assert.deepEqual(names, EXPECTED_ALL_EXPORTS);
-  assert.equal(names.filter((n) => n.startsWith('air_svg_')).length, 9);
-  assert.equal(names.length, 12);
+test('wasm module shape: valid header, 0 imports, unified core exposes 15 air_svg_* exports and memory', () => {
+  const bytes = readFileSync(WASM_PATH);
+  const module = new WebAssembly.Module(bytes);
+  assert.ok(bytes.length > 0, WASM_PATH + " must exist and be non-empty");
+  assert.deepEqual(Array.from(bytes.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00], "wasm magic + version 1");
+  assert.deepEqual(WebAssembly.Module.imports(module), [], "wasm32 build must have 0 imports");
+  const exports = WebAssembly.Module.exports(module);
+  assert.equal(exports.filter((e) => e.kind === "function" && e.name.startsWith("air_svg_")).length, 15, "15 air_svg_* functions on unified core");
+  assert.equal(exports.filter((e) => e.kind === "memory" && e.name === "memory").length, 1, "1 memory export");
   assert.equal(wasmExports.air_svg_abi_version(), ABI_VERSION);
   assert.equal(ABI_VERSION, 1);
   assert.equal(CAP_SVG, 0x200);
-});
-
-test('crate hygiene: contract constants and export names stay pinned in source/README', () => {
+});test('crate hygiene: contract constants and export names stay pinned in source/README', () => {
   const libRs = readFileSync(join(CRATE_DIR, 'src', 'lib.rs'), 'utf8').replace(/\r\n?/g, '\n');
   const coreRs = readFileSync(join(CRATE_DIR, 'src', 'core_embed.rs'), 'utf8').replace(/\r\n?/g, '\n');
   const readme = readFileSync(join(CRATE_DIR, 'README.md'), 'utf8').replace(/\r\n?/g, '\n');
