@@ -67,6 +67,14 @@ inline-parse = []
 # functions with the feature on and stays 15 with it off). Off by default
 # so the existing committed dists stay byte-identical.
 clip-geometry-box = []
+# M545: parser probe `air_style_clip_parse_box_kind` split out of the
+# `clip-geometry-box` feature so the unified core (which links
+# `clip-geometry-box` for the refbox map exports) no longer exports the
+# test probe. Implies `clip-geometry-box`; off by default so the standalone
+# `dist-clip-geometry-box` profile keeps its exact 21 exports (probe included)
+# by building with `--features clip-parse-box-probe` while the core drops the
+# probe symbol cleanly at link time.
+clip-parse-box-probe = ["clip-geometry-box"]
 # M537: extended values parse slice — adds the 9 `air_style_value_parse_*`
 # exports (shadow_list, font_style, gradient, object_position,
 # background_position, background_size, clip_path, animation_shorthand,
