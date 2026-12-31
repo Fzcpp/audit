@@ -1,5 +1,8 @@
-import { parseFilterList } from '../air-style/values.mjs';
-import { resolveValueCoreAdapter } from '../air-style/value-core-adapter.mjs';
+import {
+  resolveValueCoreAdapter,
+  ValueCoreAdapterError,
+  VALUE_CORE_ADAPTER_ERROR,
+} from '../air-style/value-core-adapter.mjs';
 
 const LUMA_R = 0.2126;
 const LUMA_G = 0.7152;
@@ -163,7 +166,8 @@ function isNoopFunctionEntry(fn) {
     }
     const computed = filterMatrixFor(name, rawValue);
     return isIdentityColorMatrix(computed.matrix, computed.offset);
-  } catch {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return false;
   }
 }
@@ -427,7 +431,9 @@ function isIdentityDescriptorObject(descriptor, opts, depth) {
  * `undefined`/`null`/`'none'`/`''` mean "no filter declared" and are identity
  * (`true`). A field-less OBJECT carries no filter evidence and returns `false`
  * (fail-closed — no evidence is not proof of identity). Invalid/hostile inputs
- * return false (never throw).
+ * return false; `ValueCoreAdapterError` (kernel fault or unbound value core
+ * adapter while parsing a CSS filter string) propagates and is never swallowed
+ * into an identity/false verdict.
  */
 export function isIdentityFilterDescriptor(descriptor, options = {}, depth = 0) {
   if (descriptor === undefined || descriptor === null || descriptor === '') return true;
@@ -445,7 +451,8 @@ export function isIdentityFilterDescriptor(descriptor, options = {}, depth = 0) 
       return isIdentityFilterDescriptor(descriptor.filter, opts, depth + 1);
     }
     return isIdentityDescriptorObject(descriptor, opts, depth);
-  } catch {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return false;
   }
 }
@@ -569,7 +576,8 @@ export function isIdentityFilterPlan(input, depth = 0) {
 
     // Raw descriptor / state fallback (also verifies matrix/colorMatrix fields).
     return isIdentityFilterDescriptor(input);
-  } catch {
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
     return false;
   }
 }
@@ -1255,8 +1263,8 @@ function createEmptyFilterParse() {
   };
 }
 
-// M1454: single pure adapter from canonical `parseFilterList` steps
-// (air-style/values.mjs) to the executable function entries consumed by
+// M1454: single pure adapter from kernel `parseFilterList` steps
+// (value-core-adapter.mjs) to the executable function entries consumed by
 // `buildFilterState` / `filter-exec.mjs`. `drop-shadow` carries the canonical
 // structured record ({ type, offsetX, offsetY, blur, color:{r,g,b,a} });
 // `url()` is syntactically valid canonical syntax but has no renderer here, so
@@ -1327,8 +1335,8 @@ function mapCanonicalFilterStep(result, step, raw, options) {
 }
 
 // Lexical top-level split used only to recover raw token slices and per-function
-// error attribution when canonical `parseFilterList` rejects the whole chain.
-// Every function token is still parsed by canonical `parseFilterList`.
+// error attribution when kernel `parseFilterList` rejects the whole chain.
+// Every function token is still parsed by kernel `parseFilterList`.
 function splitCssFilterTokens(source) {
   const tokens = [];
   let i = 0;
@@ -1399,28 +1407,66 @@ function recordInvalidFilterToken(result, token) {
   result.warnings.push(`${token.name || 'filter'}: invalid filter function '${token.raw}'`);
 }
 
-// M527: lazy value core routing. When a value core provider is bound the
-// canonical `parseFilterList` oracle is replaced by the Rust values-parse
-// kernel adapter (same `{ currentColor, lengthCtx }` option shape, no JS
-// fallback). Adapter `null` (kernel status 1/2) matches the oracle's
-// null-on-invalid contract; typed `ValueCoreAdapterError` kernel failures
-// propagate untouched instead of being folded into invalid-token diagnostics.
+// Kernel-only value core routing: every filter-list parse goes through lazy
+// `resolveValueCoreAdapter().parseFilterList` with the verified adapter option
+// shape (`{ currentColor, lengthCtx, strict }`). No JS `parseFilterList` oracle
+// fallback exists. An unbound adapter throws typed `ValueCoreAdapterError`
+// (`MISSING_EXPORTS`, fail-closed); adapter `null` (kernel status 1/2 with
+// `strict: false`, the default) matches the oracle's null-on-invalid contract
+// while `strict: true` surfaces status 1/2 as typed `ValueCoreAdapterError`.
+// Kernel `ValueCoreAdapterError` faults (status 3/4/11/12, traps, structural
+// failures) always propagate untouched instead of folding into invalid-token
+// diagnostics, `'none'`, or an identity result.
 function parseCanonicalFilterList(text, canonicalOpts) {
-  const adapter = resolveValueCoreAdapter();
-  if (adapter) return adapter.parseFilterList(text, canonicalOpts);
-  return parseFilterList(text, canonicalOpts);
+  let adapter;
+  try {
+    adapter = resolveValueCoreAdapter();
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new ValueCoreAdapterError(
+      `value core adapter resolution failed: ${error && error.message ? error.message : String(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.KERNEL_FAILURE,
+      { operation: 'parseFilterList', reason: 'provider-resolve-failed', cause: error },
+    );
+  }
+  if (!adapter) {
+    throw new ValueCoreAdapterError(
+      'filter parsing requires a bound value core adapter (fail-closed, no JS parseFilterList fallback)',
+      VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      { operation: 'parseFilterList', reason: 'value-core-adapter-unbound' },
+    );
+  }
+  const opts = canonicalOpts && typeof canonicalOpts === 'object' ? canonicalOpts : {};
+  const adapterOpts = { strict: opts.strict !== undefined ? opts.strict : false };
+  if (opts.currentColor !== undefined) adapterOpts.currentColor = opts.currentColor;
+  if (opts.lengthCtx !== undefined && opts.lengthCtx !== null) {
+    adapterOpts.lengthCtx = opts.lengthCtx;
+  }
+  try {
+    return adapter.parseFilterList(text, adapterOpts);
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
+    throw new ValueCoreAdapterError(
+      `value core parseFilterList threw: ${error && error.message ? error.message : String(error)}`,
+      VALUE_CORE_ADAPTER_ERROR.KERNEL_FAILURE,
+      { operation: 'parseFilterList', cause: error },
+    );
+  }
 }
 
 /**
- * Parse a CSS filter chain string through canonical `parseFilterList`
- * (air-style/values.mjs, or the bound value core adapter) and return the
- * legacy summary/functions shape.
+ * Parse a CSS filter chain string kernel-only through the bound value core
+ * adapter's `parseFilterList` (`resolveValueCoreAdapter()`) and return the
+ * legacy summary/functions shape. Requires a bound value core adapter:
+ * when unbound, throws `ValueCoreAdapterError` (never calls the JS oracle).
  * `functions[]` entries are `{ name, value, raw }` with numeric values for
  * colour/blur/hue-rotate/opacity functions, the canonical structured record
  * (`{ type:'drop-shadow', offsetX, offsetY, blur, color }`) for drop-shadow and
- * the URL string for `url()`. Invalid tokens are reported per function in
- * `unsupported[]`/`warnings[]` (fail-closed, keeping valid siblings for
- * diagnostics), `url()` is recorded as unsupported because no SVG filter graph
+ * the URL string for `url()`. Invalid tokens (adapter `null` with default
+ * `strict: false`) are reported per function in `unsupported[]`/`warnings[]`
+ * (fail-closed, keeping valid siblings for diagnostics); pass `strict: true`
+ * to throw typed `ValueCoreAdapterError` (`STATUS_EMPTY` / `INVALID_VALUE`)
+ * instead. `url()` is recorded as unsupported because no SVG filter graph
  * is executable, and an over-budget colour chain (> FILTER_MAX_OPS matrix
  * steps) reports `chain>8`.
  */
@@ -1428,13 +1474,19 @@ export function parseCssFilter(input, options = {}) {
   const result = createEmptyFilterParse();
   const opts = options && typeof options === 'object' ? options : {};
   const source = input === undefined || input === null ? 'none' : String(input).trim();
-  if (source === '' || source.toLowerCase() === 'none') {
-    return result;
-  }
 
   const canonicalOpts = {};
   if (opts.currentColor !== undefined) canonicalOpts.currentColor = opts.currentColor;
   if (opts.lengthCtx !== undefined) canonicalOpts.lengthCtx = opts.lengthCtx;
+  if (opts.strict !== undefined) canonicalOpts.strict = opts.strict;
+
+  if (source === '' || source.toLowerCase() === 'none') {
+    // Route through the kernel too so unbound/kernel faults never silently
+    // degrade into an empty filter result; `''` yields kernel status 1 (null
+    // in non-strict mode, STATUS_EMPTY in strict mode), `'none'` yields [].
+    parseCanonicalFilterList(source, canonicalOpts);
+    return result;
+  }
 
   const tokens = splitCssFilterTokens(source);
   const canonicalChain = parseCanonicalFilterList(source, canonicalOpts);
@@ -1485,12 +1537,12 @@ export function parseCssFilterChain(input, options = {}) {
 }
 
 function normalizeParsedFilter(value) {
-  if (!value || typeof value !== 'object') return parseCssFilter('none');
+  const base = createEmptyFilterParse();
+  if (!value || typeof value !== 'object') return base;
   if (Array.isArray(value.functions)) {
-    const base = parseCssFilter('none');
     return { ...base, ...value };
   }
-  return parseCssFilter('none');
+  return base;
 }
 
 function pushUnsupported(result, name, raw) {
