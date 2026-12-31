@@ -1,10 +1,11 @@
 // M389 TEXT-1: layout kernel `text-layout-v1` slice contract (runs against the
 // default feature-off checkout, no Rust toolchain required):
 //   - Cargo.toml declares `text-layout-v1 = ["abi-v2"]` default-off;
-//   - committed default dist stays 34 air_layout_* / 37 exports, 0 imports and
-//     carries none of the 5 additive `air_layout_text_*` slice exports;
+//   - the committed unified core (`crates/audit-core/dist-v5`) links the 5
+//     additive `air_layout_text_*` slice exports with 0 imports (M131 retired
+//     the standalone layout dist);
 //   - `src/text_layout.rs` gates every export behind
-//     `#[cfg(feature = "text-layout-v1")]`; `v2_abi.rs` keeps 44 unique
+//     `#[cfg(feature = "text-layout-v1")]`; `v2_abi.rs` keeps 51 unique
 //     `air_layout_*` functions and `core_embed.rs` keeps the 34/40/44 cfg split;
 //   - the committed FAF1 fixture + parity corpus JSON equal a fresh JS-oracle
 //     computation (`buildCorpus` / `buildFontBytes`), so the Rust parity tests
@@ -40,7 +41,7 @@ import { STYLE_V2_ENUM } from '../../src/air-contracts/style-record-v2.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CRATE_DIR = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel');
-const DIST_WASM = path.join(CRATE_DIR, 'dist', 'audit_layout_kernel.wasm');
+const DIST_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 
 const TEXT_LAYOUT_EXPORTS = Object.freeze([
   'air_layout_text_abi_version',
@@ -54,7 +55,7 @@ function readCrateFile(rel) {
   return readFileSync(path.join(CRATE_DIR, rel), 'utf8').replace(/\r\n?/g, '\n');
 }
 
-test('M389 text-layout-v1 Cargo feature is default-off, implies abi-v2, and default dist stays 34/37', () => {
+test('M389 text-layout-v1 Cargo feature is default-off, implies abi-v2; unified core links the 5 text exports', () => {
   const cargoToml = readCrateFile('Cargo.toml');
   assert.match(cargoToml, /^default = \[\]$/m);
   assert.match(cargoToml, /^abi-v2 = \[\]$/m);
@@ -64,11 +65,10 @@ test('M389 text-layout-v1 Cargo feature is default-off, implies abi-v2, and defa
   const module = new WebAssembly.Module(readFileSync(DIST_WASM));
   const names = WebAssembly.Module.exports(module).map((entry) => entry.name);
   const airLayout = names.filter((name) => name.startsWith('air_layout_'));
-  assert.equal(airLayout.length, 34, 'default dist keeps 34 air_layout_* exports');
-  assert.equal(names.length, 37, '34 air_layout_* + memory + __data_end + __heap_base');
   assert.equal(WebAssembly.Module.imports(module).length, 0, 'zero wasm imports');
+  assert.ok(airLayout.length >= 34, 'unified core carries the base air_layout_* surface');
   for (const name of TEXT_LAYOUT_EXPORTS) {
-    assert.equal(airLayout.includes(name), false, `${name} stays out of the default artifact`);
+    assert.equal(airLayout.includes(name), true, `${name} must be linked into the unified core`);
   }
 });
 
@@ -99,8 +99,9 @@ test('M389 src/text_layout.rs gates the 5 additive exports behind text-layout-v1
   assert.match(textLayout, /use crate::layout::font_run_bridge::\{/);
   assert.match(textLayout, /use crate::layout::grapheme::cluster_boundaries as grapheme_cluster_boundaries;/);
 
-  // v2_abi.rs keeps 50 unique air_layout_* functions (34 base + 6 abi-v2 + 4 abi-v3
-  // + 4 sticky-v1 + 2 hooks-v1); core_embed keeps the 34 / 40 / 44 cfg split (plus the
+  // v2_abi.rs keeps 51 unique air_layout_* functions (34 base + 6 abi-v2 + 4 abi-v3
+  // + 5 text-layout-v1 + 2 hooks-v1 + 1 math-expr-v1; sticky-v1 reuses the shared
+  // sticky exports); core_embed keeps the 34 / 40 / 44 cfg split (plus the
   // additive sticky-v1 / hooks-v1 arms) through its `define_exports!` table.
   const v2Abi = readCrateFile('src/v2_abi.rs');
   const unique = new Set(

@@ -229,9 +229,22 @@ test('core constants, ABI v5 final-form pin (298/300) and helper surfaces (singl
   assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 300);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.allNames.length, 300);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredNames.includes('air_arena_handoff_abi_version'), true);
-  assert.equal(COMMITTED_CORE_EXPORT_COUNT, AUDIT_CORE_V5_REQUIRED_EXPORTS.length, `committed dist-v5 core carries ${COMMITTED_CORE_EXPORT_COUNT} exports, expected ${AUDIT_CORE_V5_REQUIRED_EXPORTS.length}`);
-  for (const name of AUDIT_CORE_V5_REQUIRED_EXPORTS) {
-    assert.ok(COMMITTED_CORE_EXPORT_NAMES.includes(name), `committed dist-v5 core must export required ${name}`);
+  // Total export surface pin: the committed dist-v5 core's export set must
+  // equal the ABI v5 required surface exactly (M115 stripped the linker
+  // globals), and every export must sit inside the allowed surface so
+  // additive ABI additions extend the constants and the artifact together.
+  // The required count (298) is pinned separately above.
+  assert.equal(COMMITTED_CORE_EXPORT_COUNT, COMMITTED_CORE_EXPORT_NAMES.length);
+  assert.deepEqual(
+    [...COMMITTED_CORE_EXPORT_NAMES].sort(),
+    [...AUDIT_CORE_V5_REQUIRED_EXPORTS].sort(),
+    `committed dist-v5 core exports must equal the required ABI v5 surface (${COMMITTED_CORE_EXPORT_COUNT})`,
+  );
+  for (const name of COMMITTED_CORE_EXPORT_NAMES) {
+    assert.ok(
+      AUDIT_CORE_V5_EXPORTS.includes(name),
+      `committed dist-v5 core export ${name} must stay inside the allowed surface`,
+    );
   }
   assert.equal(AUDIT_WASM_FINAL_FORM.core.abiVersion, 5);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.capabilities, 0x7ffffffe);

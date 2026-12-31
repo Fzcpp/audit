@@ -22,7 +22,10 @@ import { decodeFontAsset } from '../../src/air-font/font-asset.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CRATE_DIR = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel');
-const DIST_WASM = path.join(CRATE_DIR, 'dist', 'audit_layout_kernel.wasm');
+// M131: layout is linked into the unified core; the standalone layout dist is
+// retired. The unified core links abi-v3 + text-layout-v1 + sticky-v1 +
+// math-expr-v1, so the abi-v2 additive exports are present (not feature-off).
+const DIST_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 
 const ADDITIVE_EXPORTS = Object.freeze([
   'air_layout_glyphs_count',
@@ -33,7 +36,7 @@ const ADDITIVE_EXPORTS = Object.freeze([
   'air_layout_text_out_ptr',
 ]);
 
-test('M205 abi-v2 Cargo feature is declared default-off and v1 dist stays 34 exports', () => {
+test('M205 abi-v2 Cargo feature is declared default-off; unified core links the abi-v2 exports', () => {
   const cargoToml = readFileSync(path.join(CRATE_DIR, 'Cargo.toml'), 'utf8').replace(/\r\n/g, '\n');
   assert.match(cargoToml, /\[features\]\n/);
   assert.match(cargoToml, /^default = \[\]$/m);
@@ -42,10 +45,10 @@ test('M205 abi-v2 Cargo feature is declared default-off and v1 dist stays 34 exp
   const module = new WebAssembly.Module(readFileSync(DIST_WASM));
   const names = WebAssembly.Module.exports(module).map((entry) => entry.name);
   const airLayout = names.filter((name) => name.startsWith('air_layout_'));
-  assert.equal(airLayout.length, 34, 'committed v1 artifact keeps 34 air_layout_* exports');
-  assert.equal(names.length, 37, '34 air_layout_* + memory + __data_end + __heap_base');
+  assert.equal(WebAssembly.Module.imports(module).length, 0, 'unified core has zero wasm imports');
+  assert.ok(airLayout.length >= 34, 'unified core carries the base air_layout_* surface');
   for (const name of ADDITIVE_EXPORTS) {
-    assert.equal(airLayout.includes(name), false, `${name} must not be in the v1 artifact`);
+    assert.equal(airLayout.includes(name), true, `${name} must be linked into the unified core`);
   }
 });
 

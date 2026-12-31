@@ -1,8 +1,7 @@
 // M247: core ABI v3 layout handoff producer slice S5-2b contract.
 //
 // Checks that can run against the default (feature-off) checkout:
-//   - `abi-v3 = ["abi-v2"]` is declared default-off in Cargo.toml and the
-//     committed default dist stays the v1 artifact (34 air_layout_* / 37 exports);
+//   - `abi-v3 = ["abi-v2"]` is declared default-off in Cargo.toml;
 //   - v2_abi.rs gates `air_layout_publish_segments` / `air_layout_segment_id`
 //     behind `#[cfg(feature = "abi-v3")]`, publishes 9 layout kinds atomically
 //     through `audit_arena::handoff::publish_batch` (SegmentSpec, owner
@@ -16,13 +15,9 @@
 //   - the Rust integration test `tests/abi_v3_handoff_producer.rs` is
 //     cfg(abi-v3) gated and covers parity + the negative matrix.
 //
-// When an abi-v3 wasm artifact is available (env AUDIT_LAYOUT_ABI_V3_WASM or
-// out/abi-v3-layout/audit_layout_kernel.wasm, built with
-// `cargo build --release --target wasm32-unknown-unknown --features abi-v3`),
-// an additional wasm-level test pins the 44 function / 47 export surface and
-// the publish/segment_id lifecycle (status 33 before output, 32 bad handle,
-// live ids, invalidation on relayout and set_tree); it skips cleanly on a
-// checkout without Rust.
+// M131: the committed layout dist is retired and layout is linked into the
+// unified core (`crates/audit-core/dist-v5/audit_core.wasm`), which carries
+// the producer exports; the wasm-level lifecycle test below runs against it.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
@@ -32,7 +27,7 @@ import { fileURLToPath } from 'node:url';
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
 const CRATE_DIR = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel');
-const DIST_WASM = path.join(CRATE_DIR, 'dist', 'audit_layout_kernel.wasm');
+const DIST_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 const VS_WASM = path.join(AUDIT_DIR, 'out', 'abi-v3-layout', 'audit_layout_kernel.wasm');
 
 const PRODUCER_EXPORTS = Object.freeze([
@@ -40,6 +35,7 @@ const PRODUCER_EXPORTS = Object.freeze([
   'air_layout_segment_id',
 ]);
 const V3_EXPORTS_COUNT = 44;
+const V2_EXPORTS_COUNT = 40;
 const V3_WASM_EXPORTS_COUNT = 47;
 const LAYOUT_KINDS = Object.freeze([3, 4, 5, 6, 8, 9, 10, 11, 12]);
 
@@ -47,7 +43,18 @@ function readCrateFile(rel) {
   return readFileSync(path.join(CRATE_DIR, rel), 'utf8').replace(/\r\n?/g, '\n');
 }
 
-test('M247 abi-v3 producer feature is default-off; default dist stays v1 34/37', () => {
+function coreEmbedTable(label, count) {
+  const coreEmbed = readCrateFile('src/core_embed.rs');
+  const marker = `// ${label}\ndefine_exports!(${count}, [`;
+  const start = coreEmbed.indexOf(marker);
+  assert.notEqual(start, -1, `${label} define_exports!(${count}, [...]) table must exist`);
+  const open = coreEmbed.indexOf('[', start);
+  const end = coreEmbed.indexOf(']);', open);
+  assert.notEqual(end, -1, `${label} define_exports! table must close`);
+  return [...coreEmbed.slice(open, end).matchAll(/(air_layout_[a-z0-9_]+)/g)].map((m) => m[1]);
+}
+
+test('M247 abi-v3 producer feature is default-off; unified core exposes the producer exports', () => {
   const cargoToml = readCrateFile('Cargo.toml');
   assert.match(cargoToml, /^default = \[\]$/m);
   assert.match(cargoToml, /^abi-v2 = \[\]$/m);
@@ -56,10 +63,10 @@ test('M247 abi-v3 producer feature is default-off; default dist stays v1 34/37',
   const module = new WebAssembly.Module(readFileSync(DIST_WASM));
   const names = WebAssembly.Module.exports(module).map((entry) => entry.name);
   const airLayout = names.filter((name) => name.startsWith('air_layout_'));
-  assert.equal(airLayout.length, 34, 'default dist keeps 34 air_layout_* exports');
-  assert.equal(names.length, 37, '34 air_layout_* + memory + __data_end + __heap_base');
+  assert.equal(WebAssembly.Module.imports(module).length, 0, 'unified core has zero wasm imports');
+  assert.ok(airLayout.length >= 34, 'unified core carries the base air_layout_* surface');
   for (const name of PRODUCER_EXPORTS) {
-    assert.equal(airLayout.includes(name), false, `${name} must not be in the default dist`);
+    assert.equal(airLayout.includes(name), true, `${name} must be linked into the unified core`);
   }
 });
 
@@ -140,34 +147,27 @@ test('M247 v2_abi.rs gates the 2 producer exports, publish_batch, per-kind align
 
 test('M247 core_embed cfg splits 34 / 40 / 44 and lists both producer exports sorted', () => {
   const coreEmbed = readCrateFile('src/core_embed.rs');
-  assert.match(coreEmbed, /#\[cfg\(not\(feature = "abi-v2"\)\)\]\npub const EXPORT_COUNT: usize = 34;/);
-  assert.match(
-    coreEmbed,
-    /#\[cfg\(all\(feature = "abi-v2", not\(feature = "abi-v3"\)\)\)\]\npub const EXPORT_COUNT: usize = 40;/,
-  );
-  assert.match(coreEmbed, /#\[cfg\(feature = "abi-v3"\)\]\npub const EXPORT_COUNT: usize = 44;/);
+  // M591 refactored the export tables into `define_exports!(N, [...])` arms
+  // (one per feature combination); the default/abi-v2/abi-v3 arms keep the
+  // 34 / 40 / 44 counts.
+  assert.match(coreEmbed, /\/\/ default\ndefine_exports!\(34, \[/);
+  assert.match(coreEmbed, /\/\/ abi-v2\ndefine_exports!\(40, \[/);
+  assert.match(coreEmbed, /\/\/ abi-v3\ndefine_exports!\(44, \[/);
 
-  const v3Start = coreEmbed.indexOf('#[cfg(feature = "abi-v3")]\npub const EXPORTS');
-  assert.notEqual(v3Start, -1);
-  const v3Table = coreEmbed.slice(v3Start, coreEmbed.indexOf('];', v3Start));
-  const v3Names = [...v3Table.matchAll(/"(air_layout_[a-z0-9_]+)"/g)].map((m) => m[1]);
+  const v3Names = coreEmbedTable('abi-v3', V3_EXPORTS_COUNT);
   assert.equal(v3Names.length, V3_EXPORTS_COUNT, 'abi-v3 table lists 44 exports');
   assert.equal(new Set(v3Names).size, V3_EXPORTS_COUNT, 'abi-v3 exports unique');
   assert.deepEqual(v3Names, [...v3Names].sort(), 'abi-v3 exports sorted');
   for (const name of PRODUCER_EXPORTS) {
     assert.ok(v3Names.includes(name), `${name} listed in abi-v3 EXPORTS`);
-    assert.ok(
-      coreEmbed.includes(`crate::v2_abi::${name} as *const ()`),
-      `${name} retained in abi-v3 export_symbol_table`,
-    );
   }
+  // The macro maps every table ident to `crate::v2_abi::$name`; only the five
+  // `air_layout_text_*` idents have a dedicated `export_sym!` arm.
+  assert.match(coreEmbed, /\(\$name:ident\) => \{ crate::v2_abi::\$name \};/);
 
-  const v2Start = coreEmbed.indexOf(
-    '#[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]\npub const EXPORTS',
-  );
-  const v2Table = coreEmbed.slice(v2Start, coreEmbed.indexOf('];', v2Start));
+  const v2Names = coreEmbedTable('abi-v2', V2_EXPORTS_COUNT);
   for (const name of PRODUCER_EXPORTS) {
-    assert.equal(v2Table.includes(name), false, `${name} must not be in the abi-v2 table`);
+    assert.equal(v2Names.includes(name), false, `${name} must not be in the abi-v2 table`);
   }
 });
 

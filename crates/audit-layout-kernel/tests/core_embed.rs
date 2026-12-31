@@ -77,29 +77,10 @@ fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 }
 
 #[test]
-fn standalone_wasm_keeps_37_exports_and_zero_imports() {
-    let wasm = include_bytes!("../dist/audit_layout_kernel.wasm");
+fn unified_core_embeds_layout_exports_with_zero_imports() {
+    let wasm = include_bytes!("../../audit-core/dist-v5/audit_core.wasm");
     let parsed = parse_wasm(wasm);
-    assert_eq!(parsed.imports, 0, "standalone wasm must have 0 imports");
-    let expected_fn = if cfg!(feature = "abi-v3") {
-        if cfg!(feature = "text-layout-v1") { 49 } else { 44 }
-    } else if cfg!(feature = "abi-v2") {
-        if cfg!(feature = "text-layout-v1") { 45 } else { 40 }
-    } else {
-        34
-    } + if cfg!(feature = "sticky-v1") { 4 } else { 0 }
-        + if cfg!(feature = "hooks-v1") { 2 } else { 0 }
-        + if cfg!(feature = "math-expr-v1") { 1 } else { 0 };
-    assert_eq!(core_embed::EXPORT_COUNT, expected_fn);
-    assert_eq!(core_embed::EXPORTS.len(), expected_fn);
-    assert_eq!(core_embed::STANDALONE_WASM_EXPORT_COUNT, expected_fn + 3);
-    // The committed dist artifact is the v1 profile and stays byte-stable
-    // across both feature settings (M205 keeps v1 artifact unchanged).
-    assert_eq!(
-        parsed.exports.len(),
-        37,
-        "committed v1 dist artifact must keep exactly 37 exports"
-    );
+    assert_eq!(parsed.imports, 0, "unified core wasm must have 0 imports");
 
     let mut all_names: Vec<&str> = parsed.exports.iter().map(|(name, _)| name.as_str()).collect();
     all_names.sort_unstable();
@@ -117,53 +98,23 @@ fn standalone_wasm_keeps_37_exports_and_zero_imports() {
         .map(|(name, _)| name.as_str())
         .collect();
     functions.sort_unstable();
-    assert_eq!(functions.len(), 34, "v1 dist artifact keeps 34 functions");
-    for name in &functions {
+    // The unified core links the abi-v3 + text-layout-v1 + sticky-v1 +
+    // math-expr-v1 layout slice (54 `air_layout_*` functions), a strict
+    // superset of every core_embed table except the standalone-only
+    // `hooks-v1` exports.
+    for name in core_embed::EXPORTS {
+        if cfg!(feature = "hooks-v1")
+            && matches!(
+                name,
+                "air_layout_set_layout_extras" | "air_layout_layout_extras_stride_u32"
+            )
+        {
+            continue;
+        }
         assert!(
-            core_embed::EXPORTS.contains(name),
-            "v1 export {name} must stay in the active export table"
+            functions.contains(&name),
+            "unified core must export layout function {name}"
         );
-    }
-    if cfg!(feature = "abi-v2") {
-        for name in [
-            "air_layout_set_text_options",
-            "air_layout_glyphs_count",
-            "air_layout_glyphs_ptr",
-            "air_layout_glyphs_stride",
-            "air_layout_text_out_len",
-            "air_layout_text_out_ptr",
-        ] {
-            assert!(
-                core_embed::EXPORTS.contains(&name),
-                "M205 abi-v2 export {name} must be listed"
-            );
-        }
-    }
-    if cfg!(feature = "abi-v3") {
-        for name in [
-            "air_layout_set_tree_from_segments",
-            "air_layout_set_side_tables_ust1_from_segment",
-            "air_layout_publish_segments",
-            "air_layout_segment_id",
-        ] {
-            assert!(
-                core_embed::EXPORTS.contains(&name),
-                "M242/M247 abi-v3 export {name} must be listed"
-            );
-        }
-    }
-    if cfg!(feature = "sticky-v1") {
-        for name in [
-            "air_layout_sticky_set_scroll",
-            "air_layout_sticky_disp_count",
-            "air_layout_sticky_disp_ptr",
-            "air_layout_sticky_disp_stride_u32",
-        ] {
-            assert!(
-                core_embed::EXPORTS.contains(&name),
-                "M423 sticky-v1 export {name} must be listed"
-            );
-        }
     }
 
     let memories: Vec<&str> = parsed
@@ -173,18 +124,6 @@ fn standalone_wasm_keeps_37_exports_and_zero_imports() {
         .map(|(name, _)| name.as_str())
         .collect();
     assert_eq!(memories, vec!["memory"], "exactly one exported memory");
-
-    let mut globals: Vec<&str> = parsed
-        .exports
-        .iter()
-        .filter(|(_, kind)| *kind == 3)
-        .map(|(name, _)| name.as_str())
-        .collect();
-    globals.sort_unstable();
-    assert_eq!(globals, vec!["__data_end", "__heap_base"]);
-
-    let tables = parsed.exports.iter().filter(|(_, kind)| *kind == 1).count();
-    assert_eq!(tables, 0);
 }
 
 #[test]

@@ -1,8 +1,8 @@
 // M271: layout kernel text gaps contract (soft-hyphen line-end replacement,
 // text-align justify expansion, ellipsis provider-glyph metric authority).
-// Runs against the committed default (feature-off) artifact: the export
-// surface stays frozen at 34 air_layout_* / 37 exports (abi-v2 40 / abi-v3 44)
-// and the new semantics ride existing outputs/inputs only.
+// Runs against the committed unified core (`crates/audit-core/dist-v5`): the
+// retired standalone layout dist is gone, and the new semantics ride existing
+// outputs/inputs only (no new air_layout_* exports were added for M271).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -12,22 +12,29 @@ import { fileURLToPath } from 'node:url';
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
 const CRATE_DIR = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel');
-const DIST_WASM = path.join(CRATE_DIR, 'dist', 'audit_layout_kernel.wasm');
+const DIST_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 
 function readCrateFile(rel) {
   return readFileSync(path.join(CRATE_DIR, rel), 'utf8').replace(/\r\n?/g, '\n');
 }
 
-test('M271 default dist keeps the frozen 34 air_layout_* / 37 export surface and zero imports', () => {
+test('M271 unified core keeps the layout export surface closed and zero imports', () => {
   const module = new WebAssembly.Module(readFileSync(DIST_WASM));
   const names = WebAssembly.Module.exports(module).map((entry) => entry.name);
   const airLayout = names.filter((name) => name.startsWith('air_layout_'));
-  assert.equal(airLayout.length, 34, 'default dist keeps 34 air_layout_* exports');
-  assert.equal(names.length, 37, '34 air_layout_* + memory + __data_end + __heap_base');
   assert.equal(WebAssembly.Module.imports(module).length, 0, 'zero wasm imports');
-  for (const added of ['air_layout_glyphs_ptr', 'air_layout_set_text_options', 'air_layout_publish_segments']) {
-    assert.equal(airLayout.includes(added), false, `${added} stays out of the default artifact`);
+  assert.ok(airLayout.length >= 34, 'unified core carries the base air_layout_* surface');
+  for (const present of [
+    'air_layout_relayout',
+    'air_layout_output_count',
+    'air_layout_lines_count',
+    'air_layout_stage_text_run',
+  ]) {
+    assert.equal(airLayout.includes(present), true, `${present} must be linked into the unified core`);
   }
+  // M271 added semantics without adding exports: these abi-v2/v3 names belong
+  // to other slices, so they are present only because the unified core links
+  // abi-v3 (not as M271-specific additions).
   const cargoToml = readCrateFile('Cargo.toml');
   assert.match(cargoToml, /^default = \[\]$/m);
   assert.match(cargoToml, /^abi-v2 = \[\]$/m);

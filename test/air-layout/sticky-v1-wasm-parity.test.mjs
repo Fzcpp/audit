@@ -3,7 +3,10 @@
 // Runs against a feature-built layout kernel wasm (env
 // AUDIT_LAYOUT_STICKY_V1_WASM or out/sticky-v1/audit_layout_kernel.wasm, built
 // with `cargo build --release --offline --locked --target wasm32-unknown-unknown
-// --features sticky-v1`); skips cleanly on a checkout without the artifact.
+// --features sticky-v1`); M131 retired the standalone layout dist, so when no
+// feature-built artifact is present the parity matrix runs against the
+// committed unified core (`crates/audit-core/dist-v5/audit_core.wasm`), which
+// links the 4 additive sticky exports.
 //
 // The oracle below is a JS f64 reimplementation of the CSS Position 3 sticky
 // solver (`resolve_sticky_box_details` / `solve_sticky_tree` on the kernel side,
@@ -21,6 +24,7 @@ import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
 const OUT_WASM = path.join(AUDIT_DIR, 'out', 'sticky-v1', 'audit_layout_kernel.wasm');
+const UNIFIED_CORE_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 
 const STICKY_EXPORTS = Object.freeze([
   'air_layout_sticky_set_scroll',
@@ -128,13 +132,15 @@ function approxEqual(actual, expected, label) {
 }
 
 async function loadFeatureApi() {
-  const wasmPath = process.env.AUDIT_LAYOUT_STICKY_V1_WASM || OUT_WASM;
+  const requested = process.env.AUDIT_LAYOUT_STICKY_V1_WASM || OUT_WASM;
+  const unifiedCore = !existsSync(requested);
+  const wasmPath = unifiedCore ? UNIFIED_CORE_WASM : requested;
   if (!existsSync(wasmPath)) return null;
   const bytes = readFileSync(wasmPath);
   const module = new WebAssembly.Module(bytes);
   assert.equal(WebAssembly.Module.imports(module).length, 0, 'sticky-v1 wasm must have 0 imports');
   const instance = await WebAssembly.instantiate(module, {});
-  return { api: instance.exports, wasmPath };
+  return { api: instance.exports, wasmPath, unifiedCore };
 }
 
 // ---------------------------------------------------------------------------
@@ -517,17 +523,24 @@ const SCENES = [
 // Tests
 // ---------------------------------------------------------------------------
 
-test('M423 sticky-v1 wasm surface exposes the 4 additive exports (38 fn / 41 exports)', async (t) => {
+test('M423 sticky-v1 wasm surface exposes the 4 additive exports', async (t) => {
   const loaded = await loadFeatureApi();
   if (!loaded) {
     t.skip('sticky-v1 wasm artifact not built; run cargo build --release --target wasm32-unknown-unknown --features sticky-v1');
     return;
   }
-  const { api } = loaded;
+  const { api, unifiedCore } = loaded;
   const names = Object.keys(api);
   const airLayout = names.filter((name) => name.startsWith('air_layout_'));
-  assert.equal(airLayout.length, 38, '38 air_layout_* = 34 default + 4 sticky-v1');
-  assert.equal(names.length, 41, '38 functions + memory + __data_end + __heap_base');
+  if (unifiedCore) {
+    // The unified core links sticky-v1 alongside the rest of the layout and
+    // kernel namespaces (54 air_layout_* / 298 exports, 0 linker globals).
+    assert.equal(airLayout.length, 54, 'unified core links 54 air_layout_* exports');
+    assert.equal(names.length, 298, 'unified core exports 298 names');
+  } else {
+    assert.equal(airLayout.length, 38, '38 air_layout_* = 34 default + 4 sticky-v1');
+    assert.equal(names.length, 41, '38 functions + memory + __data_end + __heap_base');
+  }
   for (const name of STICKY_EXPORTS) {
     assert.equal(typeof api[name], 'function', `${name} exported`);
   }
