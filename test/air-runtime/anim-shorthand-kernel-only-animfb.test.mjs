@@ -15,8 +15,8 @@
  *      throwing a typed `ValueCoreAdapterError` all propagate out of the public entries
  *      (never a silent null / JS oracle fallback); kernel status 11 (OOB) propagates
  *      with `details.operation` naming the shorthand parse;
- *   4. source assertions: the module no longer imports the two shorthand parsers from
- *      values.mjs and carries no `ViaCoreOrOracle` fallback helper.
+ *   4. source assertions: the module no longer imports values.mjs at all and
+ *      carries no `ViaCoreOrOracle` fallback helper.
  */
 
 import test from 'node:test';
@@ -298,30 +298,21 @@ test('ANFB fail-closed: provider throwing ValueCoreAdapterError propagates by id
 // 4. Source assertions: no values.mjs shorthand import, no oracle fallback
 // ---------------------------------------------------------------------------
 
-test('ANFB source: render-plan-anim-records.mjs imports no shorthand parser from values.mjs and has no ViaCoreOrOracle fallback', () => {
+test('ANFB source: render-plan-anim-records.mjs imports nothing from values.mjs and has no ViaCoreOrOracle fallback', () => {
   const source = readFileSync(MODULE_PATH, 'utf8').replace(/\r\n?/g, '\n');
   assert.equal(source.includes('\r'), false, 'module source must be LF');
 
-  // The values.mjs import statement must not carry the shorthand parsers anymore.
+  // M164 cut the module off values.mjs entirely: no import statement may remain.
   const valuesImport = /import\s*\{([^}]*)\}\s*from\s*['"][^'"]*values\.mjs['"]/.exec(source);
-  assert.ok(valuesImport, 'module still imports values.mjs for non-shorthand symbols');
-  const importedNames = valuesImport[1]
-    .split(',')
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .map((part) => part.split(/\s+as\s+/)[0].trim());
-  assert.equal(
-    importedNames.includes('parseAnimationShorthand'),
-    false,
-    'parseAnimationShorthand must no longer be imported from values.mjs',
-  );
-  assert.equal(
-    importedNames.includes('parseTransitionShorthand'),
-    false,
-    'parseTransitionShorthand must no longer be imported from values.mjs',
-  );
-  for (const kept of ['evaluateTimingFunction', 'expandShorthand', 'resolveLength', 'sampleAnimationProgress']) {
-    assert.ok(importedNames.includes(kept), `values.mjs import must still carry ${kept}`);
+  assert.equal(valuesImport, null, 'module must not import values.mjs');
+  assert.equal(/from\s*['"][^'"]*values\.mjs['"]/.test(source), false, 'no values.mjs import specifier may remain');
+  assert.equal(source.includes('values.mjs'), false, 'no values.mjs reference may remain');
+  for (const gone of ['parseAnimationShorthand', 'parseTransitionShorthand']) {
+    assert.equal(
+      new RegExp(`\\b${gone}\\s*\\(`).test(source.replace(/adapter\.parse\w+\(/g, '')),
+      false,
+      `${gone} must not be called as a bare JS parser`,
+    );
   }
 
   // No `*ViaCoreOrOracle` helper or oracle fallback call sites remain.
