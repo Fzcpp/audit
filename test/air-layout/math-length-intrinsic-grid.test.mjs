@@ -29,6 +29,11 @@ import {
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 const VP800 = { width: 800, height: 997, dpr: 1 };
 const VP1000 = { width: 1000, height: 900, dpr: 1 };
@@ -41,14 +46,21 @@ const INLINE_CORE_ADAPTER = createInlineCoreAdapter({
   exports: CORE_V5_INSTANCE.exports,
   memory: CORE_V5_INSTANCE.exports.memory,
 });
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
 const PRIOR_INLINE_PROVIDER = getInlineCoreAdapterProvider();
+const PRIOR_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
 
 before(() => {
   setInlineCoreAdapterProvider(INLINE_CORE_ADAPTER);
+  setValueCoreAdapterProvider(VALUE_CORE_ADAPTER);
 });
 
 after(() => {
   setInlineCoreAdapterProvider(PRIOR_INLINE_PROVIDER);
+  setValueCoreAdapterProvider(PRIOR_VALUE_CORE_PROVIDER ?? null);
 });
 
 function lenSpec(spec) {
