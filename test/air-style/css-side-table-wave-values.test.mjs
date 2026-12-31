@@ -25,9 +25,10 @@ import {
   serializeMixBlendMode,
   serializeTextDecoration,
 } from '../../src/air-style/values.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import { classifyLayerBlendMode, LINEAR_BLEND_ID_BY_MODE } from '../../src/air-composite/group-layer.mjs';
 import { normalizeTextDecoration } from '../../src/air-runtime/render-plan-style.mjs';
+import { decodeStyleRecordV2Strict } from '../../src/air-contracts/style-record-v2.mjs';
 import { el, doc } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
@@ -67,11 +68,6 @@ function hostileValues() {
     new String('screen'), new String('underline'),
     ...(revokedProxy ? [revokedProxy] : []),
   ];
-}
-
-function effectiveOf(resolver, node, prop) {
-  const entry = resolver._lookupSideEntry(node);
-  return entry && entry.effective ? entry.effective.get(prop) : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -258,12 +254,18 @@ test('m964 text-decoration rejects out-of-subset and malformed values', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Real StyleResolver integration: stylesheet rules and inline declarations.
+// Kernel integration: stylesheet rules and inline declarations land in the
+// StyleRecord v2 rev2 extras pack (words 126/127).
 // ---------------------------------------------------------------------------
 
-test('m964 StyleResolver accepts mix-blend-mode, isolation and text-decoration in effective map', () => {
-  const r = new StyleResolver();
-  r.setRules([
+function extrasOf(harness, res, node) {
+  const row = res.stylesV2.get(node);
+  assert.ok(row, 'resolved v2 row');
+  return decodeStyleRecordV2Strict(row, { gradientRegistrySize: 0 });
+}
+
+test('m964 kernel resolves mix-blend-mode, isolation and text-decoration in the v2 extras pack', () => {
+  const harness = createKernelTestHarness([
     { selector: '.screen', declarations: { 'mix-blend-mode': 'screen' } },
     { selector: '.multiply', declarations: 'mix-blend-mode: multiply' },
     { selector: '.iso', declarations: { isolation: 'isolate' } },
@@ -271,49 +273,51 @@ test('m964 StyleResolver accepts mix-blend-mode, isolation and text-decoration i
     { selector: '.lt', declarations: 'text-decoration: line-through' },
     { selector: '.combo', declarations: { 'mix-blend-mode': 'SCREEN', isolation: 'ISOLATE', 'text-decoration': 'underline line-through' } },
   ]);
-  const screen = el('div', { className: 'screen' });
-  const multiply = el('div', { className: 'multiply' });
-  const iso = el('div', { className: 'iso' });
-  const ul = el('div', { className: 'ul' });
-  const lt = el('div', { className: 'lt' });
-  const combo = el('div', { className: 'combo' });
-  const inline = el('div', { style: 'mix-blend-mode: color-dodge; isolation: isolate; text-decoration: line-through underline' });
-  r.resolveTree(doc([screen, multiply, iso, ul, lt, combo, inline]), { viewport: VP });
+  try {
+    const screen = el('div', { className: 'screen' });
+    const multiply = el('div', { className: 'multiply' });
+    const iso = el('div', { className: 'iso' });
+    const ul = el('div', { className: 'ul' });
+    const lt = el('div', { className: 'lt' });
+    const combo = el('div', { className: 'combo' });
+    const inline = el('div', { style: 'mix-blend-mode: color-dodge; isolation: isolate; text-decoration: line-through underline' });
+    const inlineCamel = el('div', { style: { mixBlendMode: 'multiply', isolation: 'isolate', textDecoration: 'underline' } });
+    const res = harness.resolveTree(doc([screen, multiply, iso, ul, lt, combo, inline, inlineCamel]), { viewport: VP });
 
-  assert.equal(effectiveOf(r, screen, 'mix-blend-mode'), 'screen');
-  assert.equal(effectiveOf(r, multiply, 'mix-blend-mode'), 'multiply');
-  assert.equal(effectiveOf(r, iso, 'isolation'), 'isolate');
-  assert.equal(effectiveOf(r, ul, 'text-decoration'), 'underline');
-  assert.equal(effectiveOf(r, lt, 'text-decoration'), 'line-through');
+    assert.equal(extrasOf(harness, res, screen).mixBlendModeKeyword, 'screen');
+    assert.equal(extrasOf(harness, res, multiply).mixBlendModeKeyword, 'multiply');
+    assert.equal(extrasOf(harness, res, iso).isolationKeyword, 'isolate');
+    assert.equal(extrasOf(harness, res, ul).textDecoration.underline, true);
+    assert.equal(extrasOf(harness, res, ul).textDecoration.lineThrough, false);
+    assert.equal(extrasOf(harness, res, lt).textDecoration.lineThrough, true);
+    assert.equal(extrasOf(harness, res, lt).textDecoration.underline, false);
 
-  assert.equal(effectiveOf(r, combo, 'mix-blend-mode'), 'SCREEN');
-  assert.equal(parseMixBlendMode(effectiveOf(r, combo, 'mix-blend-mode')), 'screen');
-  assert.equal(parseIsolation(effectiveOf(r, combo, 'isolation')), 'isolate');
-  assert.deepEqual(normalizeTextDecoration(effectiveOf(r, combo, 'text-decoration')), {
-    lines: ['underline', 'line-through'],
-    style: 'solid',
-    color: null,
-    thickness: null,
-    offset: null,
-  });
+    const comboDecoded = extrasOf(harness, res, combo);
+    assert.equal(comboDecoded.mixBlendModeKeyword, 'screen', 'keywords normalize to lowercase');
+    assert.equal(comboDecoded.isolationKeyword, 'isolate');
+    assert.equal(comboDecoded.textDecoration.bits, 3);
+    assert.equal(comboDecoded.textDecoration.underline, true);
+    assert.equal(comboDecoded.textDecoration.lineThrough, true);
 
-  assert.equal(classifyLayerBlendMode(effectiveOf(r, screen, 'mix-blend-mode')).cssBlendMode, 'screen');
-  assert.equal(classifyLayerBlendMode(effectiveOf(r, multiply, 'mix-blend-mode')).cssBlendMode, 'multiply');
+    assert.equal(classifyLayerBlendMode(extrasOf(harness, res, screen).mixBlendModeKeyword).cssBlendMode, 'screen');
+    assert.equal(classifyLayerBlendMode(extrasOf(harness, res, multiply).mixBlendModeKeyword).cssBlendMode, 'multiply');
 
-  // Inline camelCase and CSS declaration strings both normalize to kebab longhands.
-  assert.equal(effectiveOf(r, inline, 'mix-blend-mode'), 'color-dodge');
-  assert.equal(effectiveOf(r, inline, 'isolation'), 'isolate');
-  assert.deepEqual(normalizeTextDecoration(effectiveOf(r, inline, 'text-decoration')).lines, ['underline', 'line-through']);
-  const inlineCamel = el('div', { style: { mixBlendMode: 'multiply', isolation: 'isolate', textDecoration: 'underline' } });
-  r.resolveTree(doc([inlineCamel]), { viewport: VP });
-  assert.equal(effectiveOf(r, inlineCamel, 'mix-blend-mode'), 'multiply');
-  assert.equal(effectiveOf(r, inlineCamel, 'isolation'), 'isolate');
-  assert.equal(effectiveOf(r, inlineCamel, 'text-decoration'), 'underline');
+    const inlineDecoded = extrasOf(harness, res, inline);
+    assert.equal(inlineDecoded.mixBlendModeKeyword, 'color-dodge');
+    assert.equal(inlineDecoded.isolationKeyword, 'isolate');
+    assert.deepEqual(normalizeTextDecoration(inlineDecoded.textDecoration.keyword).lines, ['underline', 'line-through']);
+
+    const camelDecoded = extrasOf(harness, res, inlineCamel);
+    assert.equal(camelDecoded.mixBlendModeKeyword, 'multiply');
+    assert.equal(camelDecoded.isolationKeyword, 'isolate');
+    assert.equal(camelDecoded.textDecoration.bits, 1);
+  } finally {
+    harness.dispose();
+  }
 });
 
-test('m964 StyleResolver rejects invalid mix-blend-mode, isolation and text-decoration values', () => {
-  const r = new StyleResolver();
-  r.setRules([
+test('m964 kernel drops invalid mix-blend-mode, isolation and text-decoration values', () => {
+  const harness = createKernelTestHarness([
     { selector: '.bad', declarations: { 'mix-blend-mode': 'banana', isolation: 'banana', 'text-decoration': 'banana' } },
     { selector: '.ood', declarations: { 'mix-blend-mode': 'plus-lighter', isolation: 'none', 'text-decoration': 'none underline' } },
     { selector: '.valid', declarations: { 'mix-blend-mode': 'screen', isolation: 'isolate', 'text-decoration': 'underline' } },
@@ -321,65 +325,84 @@ test('m964 StyleResolver rejects invalid mix-blend-mode, isolation and text-deco
     { selector: '.override-good', declarations: { 'mix-blend-mode': 'multiply' } },
     { selector: '.override-good', declarations: { 'mix-blend-mode': 'banana', 'text-decoration': 'underline !important extra' } },
   ]);
-  const bad = el('div', { className: 'bad' });
-  const ood = el('div', { className: 'ood' });
-  const validBad = el('div', { className: 'valid bad' });
-  const overrideGood = el('div', { className: 'override-good' });
-  const inlineBad = el('div', { style: 'mix-blend-mode: banana; isolation: banana; text-decoration: banana' });
-  r.resolveTree(doc([bad, ood, validBad, overrideGood, inlineBad]), { viewport: VP });
+  try {
+    const bad = el('div', { className: 'bad' });
+    const ood = el('div', { className: 'ood' });
+    const validBad = el('div', { className: 'valid bad' });
+    const overrideGood = el('div', { className: 'override-good' });
+    const inlineBad = el('div', { style: 'mix-blend-mode: banana; isolation: banana; text-decoration: banana' });
+    const res = harness.resolveTree(doc([bad, ood, validBad, overrideGood, inlineBad]), { viewport: VP });
 
-  for (const node of [bad, ood, inlineBad]) {
-    assert.equal(effectiveOf(r, node, 'mix-blend-mode'), undefined);
-    assert.equal(effectiveOf(r, node, 'isolation'), undefined);
-    assert.equal(effectiveOf(r, node, 'text-decoration'), undefined);
+    for (const node of [bad, ood, inlineBad]) {
+      const d = extrasOf(harness, res, node);
+      assert.equal(d.mixBlendModeKeyword, null, 'invalid mix-blend-mode is dropped by the cascade');
+      assert.equal(d.isolationKeyword, null);
+      assert.equal(d.textDecoration.bits, 0);
+    }
+    // Invalid higher-priority declarations are dropped at cascade filtering, so
+    // an earlier valid declaration of the same property still wins.
+    const validBadDecoded = extrasOf(harness, res, validBad);
+    assert.equal(validBadDecoded.mixBlendModeKeyword, 'screen');
+    assert.equal(validBadDecoded.isolationKeyword, 'isolate');
+    assert.equal(validBadDecoded.textDecoration.bits, 1);
+    const overrideDecoded = extrasOf(harness, res, overrideGood);
+    assert.equal(overrideDecoded.mixBlendModeKeyword, 'multiply');
+    assert.equal(overrideDecoded.textDecoration.bits, 0);
+  } finally {
+    harness.dispose();
   }
-  // Invalid higher-priority declarations are dropped at cascade filtering, so
-  // an earlier valid declaration of the same property still wins.
-  assert.equal(effectiveOf(r, validBad, 'mix-blend-mode'), 'screen');
-  assert.equal(effectiveOf(r, validBad, 'isolation'), 'isolate');
-  assert.equal(effectiveOf(r, validBad, 'text-decoration'), 'underline');
-  assert.equal(effectiveOf(r, overrideGood, 'mix-blend-mode'), 'multiply');
-  assert.equal(effectiveOf(r, overrideGood, 'text-decoration'), undefined);
 });
 
-test('m964 StyleResolver handles CSS-wide keywords, !important and no-pollution defaults', () => {
-  const r = new StyleResolver();
-  r.setRules([
+test('m964 kernel handles CSS-wide keywords, !important and no-pollution defaults', () => {
+  const harness = createKernelTestHarness([
     { selector: '.important', declarations: 'mix-blend-mode: screen !important; isolation: isolate !important; text-decoration: underline !important' },
     { selector: '.initial', declarations: { 'mix-blend-mode': 'initial', isolation: 'initial', 'text-decoration': 'initial' } },
     { selector: '.plain', declarations: { color: '#ff0000' } },
   ]);
-  const important = el('div', { className: 'important' });
-  const initial = el('div', { className: 'initial' });
-  const plain = el('div', { className: 'plain' });
-  r.resolveTree(doc([important, initial, plain]), { viewport: VP });
+  try {
+    const important = el('div', { className: 'important' });
+    const initial = el('div', { className: 'initial' });
+    const plain = el('div', { className: 'plain' });
+    const res = harness.resolveTree(doc([important, initial, plain]), { viewport: VP });
 
-  assert.equal(effectiveOf(r, important, 'mix-blend-mode'), 'screen');
-  assert.equal(effectiveOf(r, important, 'isolation'), 'isolate');
-  assert.equal(effectiveOf(r, important, 'text-decoration'), 'underline');
-  // CSS-wide keywords are handled by the resolver cascade (outside value validators).
-  assert.equal(effectiveOf(r, initial, 'mix-blend-mode'), undefined);
-  assert.equal(effectiveOf(r, initial, 'isolation'), undefined);
-  assert.equal(effectiveOf(r, initial, 'text-decoration'), undefined);
-  // Undeclared properties remain absent (no synthetic keys added to effective).
-  assert.equal(effectiveOf(r, plain, 'mix-blend-mode'), undefined);
-  assert.equal(effectiveOf(r, plain, 'isolation'), undefined);
-  assert.equal(effectiveOf(r, plain, 'text-decoration'), undefined);
+    const impDecoded = extrasOf(harness, res, important);
+    assert.equal(impDecoded.mixBlendModeKeyword, 'screen');
+    assert.equal(impDecoded.isolationKeyword, 'isolate');
+    assert.equal(impDecoded.textDecoration.bits, 1);
+    // CSS-wide `initial` resets to the initial value: no extras bits are set.
+    const initDecoded = extrasOf(harness, res, initial);
+    assert.equal(initDecoded.mixBlendModeKeyword, null);
+    assert.equal(initDecoded.isolationKeyword, null);
+    assert.equal(initDecoded.textDecoration.bits, 0);
+    // Undeclared properties remain absent.
+    const plainDecoded = extrasOf(harness, res, plain);
+    assert.equal(plainDecoded.mixBlendModeKeyword, null);
+    assert.equal(plainDecoded.isolationKeyword, null);
+    assert.equal(plainDecoded.textDecoration.bits, 0);
+  } finally {
+    harness.dispose();
+  }
 });
 
-test('m964 M945 text-overflow pass-through behavior in resolver stays unchanged', () => {
+test('m964 M945 text-overflow pass-through behavior in kernel stays unchanged', () => {
   assert.equal(isValidSideTableTextOverflowValue('text-overflow', 'banana'), false);
   assert.equal(isValidSideTableTextOverflowValue('text-overflow', 'ellipsis'), true);
 
-  const r = new StyleResolver();
-  r.setRules([
+  const harness = createKernelTestHarness([
     { selector: '.good', declarations: { 'text-overflow': 'ellipsis' } },
     { selector: '.bad', declarations: { 'text-overflow': 'banana' } },
   ]);
-  const good = el('div', { className: 'good' });
-  const bad = el('div', { className: 'bad' });
-  r.resolveTree(doc([good, bad]), { viewport: VP });
-
-  assert.equal(effectiveOf(r, good, 'text-overflow'), 'ellipsis');
-  assert.equal(effectiveOf(r, bad, 'text-overflow'), 'banana');
+  try {
+    const good = el('div', { className: 'good' });
+    const bad = el('div', { className: 'bad' });
+    const res = harness.resolveTree(doc([good, bad]), { viewport: VP });
+    assert.equal(harness.getTextOverflow(good), 'ellipsis');
+    assert.equal(res.stylesV2.get(good)[121], 2, 'rev1 textOverflow word = ellipsis (2)');
+    // Kernel cascade filters the invalid keyword out (CSS error handling), so
+    // the node keeps the unset initial value instead of a pass-through string.
+    assert.equal(harness.getTextOverflow(bad), undefined);
+    assert.equal(res.stylesV2.get(bad)[121], 0);
+  } finally {
+    harness.dispose();
+  }
 });
