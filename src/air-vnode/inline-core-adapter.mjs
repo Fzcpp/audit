@@ -417,6 +417,84 @@ function createAdapterInstance(exports, memory) {
     return out;
   };
 
+  /**
+   * Resolve an `inline-parse-ext` export at call time. Bindings built from the
+   * plain 12-export `inline-parse` profile still construct normally; calling
+   * `serializeEntries` on such a binding throws typed MISSING_EXPORTS (never a
+   * JS fallback).
+   */
+  const extExport = (name, operation) => {
+    const fn = exports[name];
+    if (typeof fn !== 'function') {
+      throw new InlineCoreAdapterError(
+        INLINE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+        `serializeEntries requires the inline-parse-ext export ${name} which this binding does not provide`,
+        { operation, exportName: name, missing: [name] },
+      );
+    }
+    return fn;
+  };
+
+  /** Decode the `air_style_inline_serialize_*` UTF-8 result buffer into a fresh string. */
+  const readSerializeResult = (operation) => {
+    const ptr = exports.air_style_inline_serialize_result_ptr() >>> 0;
+    const len = exports.air_style_inline_serialize_result_len() >>> 0;
+    if (len === 0) {
+      if (ptr !== 0) {
+        throw malformedOutput('serialize result pointer is non-null with an empty result', {
+          operation,
+          resultPtr: ptr,
+        });
+      }
+      return '';
+    }
+    if (ptr === 0) {
+      throw malformedOutput('serialize result pointer is null with a non-empty result', {
+        operation,
+        resultLen: len,
+      });
+    }
+    const buf = bufferOf();
+    if (ptr + len > buf.byteLength) {
+      throw malformedOutput('serialize result bytes exceed wasm memory', {
+        operation,
+        resultPtr: ptr,
+        resultLen: len,
+      });
+    }
+    const bytes = new Uint8Array(buf, ptr, len).slice();
+    return decodeUtf8Range(bytes, 0, len, operation);
+  };
+
+  /** Clear the thread-local kernel entry list (`parse_css_text(0, 0)` -> status 1). */
+  const clearKernelEntries = (operation) => {
+    const clearStatus = exports.air_style_inline_parse_css_text(0, 0) >>> 0;
+    if (clearStatus !== INLINE_STATUS_EMPTY) throwForKernelStatus(clearStatus, operation);
+    if ((exports.air_style_inline_entry_count() >>> 0) !== 0) {
+      throw malformedOutput('inline kernel state was not cleared', { operation });
+    }
+  };
+
+  /** Stage one `(name, value, priority)` triple into the kernel via `set_property`. */
+  const applyTriple = (name, value, priority, operation) => {
+    const encoded = [
+      encodeUtf8Strict(name, operation),
+      encodeUtf8Strict(value, operation),
+      encodeUtf8Strict(priority, operation),
+    ];
+    const spans = stageEncoded(encoded, operation);
+    const status = exports.air_style_inline_set_property(
+      spans[0].ptr, spans[0].len,
+      spans[1].ptr, spans[1].len,
+      spans[2].ptr, spans[2].len,
+    ) >>> 0;
+    if (status === INLINE_STATUS_OK || status === INLINE_STATUS_INVALID || status === INLINE_STATUS_NO_CHANGE) {
+      return status;
+    }
+    throwForKernelStatus(status, operation);
+    return status;
+  };
+
   const adapter = {
     name: INLINE_CORE_ADAPTER_NAME,
     abiVersion: INLINE_CORE_ADAPTER_ABI_VERSION,
@@ -515,6 +593,68 @@ function createAdapterInstance(exports, memory) {
       if (result === 1) return true;
       if (result === 0) return false;
       throwForKernelStatus(result, 'is_dynamic');
+    },
+
+    /**
+     * Serialize inline entries through `air_style_inline_serialize_entries`
+     * (the kernel `inline::serialize_entries` / JS `cssText` oracle,
+     * including the 9-longhand `background` shorthand synthesis) and return
+     * the canonical CSS text string.
+     *
+     * `serializeEntries()` serializes the current kernel entry state. With an
+     * `entries` array of `[name, value, priority]` triples the kernel entry
+     * list is first cleared via `air_style_inline_parse_css_text(0, 0)` and
+     * each triple applied through `air_style_inline_set_property` (kernel
+     * shorthand expansion and longhand validation; invalid declarations are
+     * dropped, status 5 no-change ignored), leaving only the caller's entries
+     * in the thread-local state before serializing. The clear + staging makes
+     * repeated calls independent (zero cross-call contamination).
+     *
+     * Typed `InlineCoreAdapterError`: MISSING_EXPORTS when the binding lacks
+     * the `inline-parse-ext` exports; LIMIT_EXCEEDED on kernel status 4;
+     * INVALID_UTF8 on status 3; OUT_OF_BOUNDS / MISALIGNED on 11 / 12;
+     * KERNEL_ERROR on any other serialize status; MALFORMED_OUTPUT on
+     * inconsistent result buffers.
+     */
+    serializeEntries(entries) {
+      assertLive();
+      // Resolve the inline-parse-ext exports at call time (plain inline-parse
+      // bindings still construct; the missing export fails closed here).
+      const serializeFn = extExport('air_style_inline_serialize_entries', 'serialize_entries');
+      extExport('air_style_inline_serialize_result_ptr', 'serialize_entries');
+      extExport('air_style_inline_serialize_result_len', 'serialize_entries');
+      if (entries !== undefined) {
+        if (!Array.isArray(entries)) {
+          throw new InlineCoreAdapterError(
+            INLINE_CORE_ADAPTER_ERROR.INVALID_INPUT,
+            'serializeEntries entries must be an array of [name, value, priority] triples',
+          );
+        }
+        clearKernelEntries('serialize_entries');
+        for (const entry of entries) {
+          if (!Array.isArray(entry)) {
+            throw new InlineCoreAdapterError(
+              INLINE_CORE_ADAPTER_ERROR.INVALID_INPUT,
+              'serializeEntries entries must be an array of [name, value, priority] triples',
+            );
+          }
+          const name = entry[0];
+          if (typeof name !== 'string') {
+            throw new InlineCoreAdapterError(
+              INLINE_CORE_ADAPTER_ERROR.INVALID_INPUT,
+              'serializeEntries entry name must be a string',
+            );
+          }
+          const value = entry[1] === undefined || entry[1] === null ? '' : String(entry[1]);
+          const priority = entry[2] === undefined || entry[2] === null ? '' : String(entry[2]);
+          applyTriple(name, value, priority, 'serialize_entries');
+        }
+      }
+      const status = serializeFn() >>> 0;
+      if (status !== INLINE_STATUS_OK) {
+        throwForKernelStatus(status, 'serialize_entries');
+      }
+      return readSerializeResult('serialize_entries');
     },
 
     dispose() {
