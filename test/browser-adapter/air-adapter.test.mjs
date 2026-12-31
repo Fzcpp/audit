@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { brotliCompressSync, brotliDecompressSync } from 'node:zlib';
 
 import {
@@ -30,7 +31,8 @@ import { isRenderPlanCoreAdapter, resolveRuntimeRenderPlanCore } from '../../src
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
 import { bakeFontAssetSync } from '../../tools/font-asset-bake/bake-font-asset.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
-import { buildTestTtf, createFakeEnv, createMockGL2 } from '../air-web-boot/helpers.mjs';
+import { buildTestTtf, createFake2DContext, createFakeEnv, createMockGL2 } from '../air-web-boot/helpers.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -120,6 +122,7 @@ test('resolveAdapterPrebakeBootOptions：scene.prebake → boot prebake URL / al
   });
   assert.equal(out.fontAssetUrl, 'https://example.github.io/lowpoly-game/audit/bravo/font.faf1');
   assert.equal(out.fontAssetFamily, 'Game Sans');
+  assert.deepEqual(out.fallbackFontAssetUrls, [], '无 fallbackFontAssets 时回退 URL 列表为空数组');
 
   // 显式 allowCssTextCompile 回退：adapter 选项或 scene 字段任一为 true。
   const fallback = resolveAdapterPrebakeBootOptions(config, { allowCssTextCompile: true }, page);
@@ -140,12 +143,66 @@ test('resolveAdapterPrebakeBootOptions：scene.prebake → boot prebake URL / al
   assert.deepEqual(rulesOnly.prebake, { rulesUrl: 'https://example.github.io/lowpoly-game/audit/bravo/rules.apr1' });
   assert.equal(rulesOnly.fontAssetUrl, null);
   assert.equal(rulesOnly.fontAssetFamily, null);
+  assert.deepEqual(rulesOnly.fallbackFontAssetUrls, []);
 
   // 非法 URL 相对引用 fail-closed。
   assert.throws(
     () => resolveAdapterPrebakeBootOptions({ prebake: { rules: 'http://[::1' } }, {}, page),
     (err) => err && err.name === 'AirAdapterError' && err.code === 'ADAPTER_INVALID_PREBAKE',
   );
+});
+
+test('resolveAdapterPrebakeBootOptions：fallbackFontAssets 有序解析为绝对 URL，非法形状 fail-closed', () => {
+  const page = 'https://example.github.io/lowpoly-game/audit/bravo/index.html';
+  const base = {
+    prebake: {
+      rules: 'rules.apr1',
+      keyframes: 'keyframes.json',
+      fontAsset: { file: 'font.faf1', family: 'Game Sans' },
+    },
+  };
+  const withFallbacks = {
+    prebake: {
+      ...base.prebake,
+      fallbackFontAssets: [
+        { file: 'font-fallback-1.faf1', format: 'FAF1', family: null },
+        { file: './font-fallback-2.faf1', format: 'FAF1', family: null },
+      ],
+    },
+  };
+  const out = resolveAdapterPrebakeBootOptions(withFallbacks, {}, page);
+  assert.deepEqual(out.fallbackFontAssetUrls, [
+    'https://example.github.io/lowpoly-game/audit/bravo/font-fallback-1.faf1',
+    'https://example.github.io/lowpoly-game/audit/bravo/font-fallback-2.faf1',
+  ], '回退字体 URL 必须按 scene 顺序解析');
+  assert.equal(out.fontAssetUrl, 'https://example.github.io/lowpoly-game/audit/bravo/font.faf1');
+  assert.equal(out.fontAssetFamily, 'Game Sans', '回退字体不得改变主字体家族绑定');
+
+  // 空数组：合法，解析为空 URL 列表。
+  const empty = resolveAdapterPrebakeBootOptions({ prebake: { ...base.prebake, fallbackFontAssets: [] } }, {}, page);
+  assert.deepEqual(empty.fallbackFontAssetUrls, []);
+  // null / undefined 视为缺省。
+  const nulled = resolveAdapterPrebakeBootOptions({ prebake: { ...base.prebake, fallbackFontAssets: null } }, {}, page);
+  assert.deepEqual(nulled.fallbackFontAssetUrls, []);
+
+  // 非法形状 fail-closed（ADAPTER_INVALID_PREBAKE）。
+  for (const bad of [
+    { fallbackFontAssets: 'font-fallback-1.faf1' },
+    { fallbackFontAssets: { file: 'font-fallback-1.faf1' } },
+    { fallbackFontAssets: [null] },
+    { fallbackFontAssets: ['font-fallback-1.faf1'] },
+    { fallbackFontAssets: [[]] },
+    { fallbackFontAssets: [{}] },
+    { fallbackFontAssets: [{ file: '' }] },
+    { fallbackFontAssets: [{ file: '   ' }] },
+    { fallbackFontAssets: [{ file: 42 }] },
+  ]) {
+    assert.throws(
+      () => resolveAdapterPrebakeBootOptions({ prebake: { ...base.prebake, ...bad } }, {}, page),
+      (err) => err && err.name === 'AirAdapterError' && err.code === 'ADAPTER_INVALID_PREBAKE',
+      JSON.stringify(bad),
+    );
+  }
 });
 
 test('wrapAdapterHost 委托平台契约、钳制视口并转发诊断发布', () => {
@@ -810,4 +867,367 @@ test('unified 核心 boot 契约：adapter 的 dist unifiedCore handle + FontAss
   } finally {
     if (boot) boot.dispose();
   }
+});
+
+function makeAdapterStubBootCopy(t) {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'audit-air-adapter-stub-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const fileUrl = (p) => pathToFileURL(p).href;
+  const bootIndexUrl = fileUrl(path.join(AUDIT_ROOT, 'src', 'air-web-boot', 'index.mjs'));
+  const stubPath = path.join(tmp, 'boot-stub.mjs');
+  writeFileSync(
+    stubPath,
+    [
+      `export { decompressWasmBr, wasmBrUrl } from '${bootIndexUrl}';`,
+      'export const __bootCalls = [];',
+      'export function createAirGameBoot(input) {',
+      '  __bootCalls.push(input);',
+      '  return {',
+      '    init: async () => {},',
+      '    start: async () => {},',
+      '    lastFrame: { rendered: true },',
+      '    errors: [],',
+      '    runtimeHandle: { diagnostics: () => ({ renderedRuns: [] }) },',
+      '  };',
+      '}',
+      '',
+    ].join('\n'),
+  );
+  let src = readFileSync(SOURCE_PATH, 'utf8');
+  const rewrites = [
+    ["from '../../../src/air-web-boot/index.mjs'", `from '${fileUrl(stubPath)}'`],
+    [
+      "from '../../../src/air-kernel-core/core-loader.mjs'",
+      `from '${fileUrl(path.join(AUDIT_ROOT, 'src', 'air-kernel-core', 'core-loader.mjs'))}'`,
+    ],
+    [
+      "from '../../../src/air-platform/browser-host.mjs'",
+      `from '${fileUrl(path.join(AUDIT_ROOT, 'src', 'air-platform', 'browser-host.mjs'))}'`,
+    ],
+    [
+      "from '../../air-sample-runner/browser-boot.mjs'",
+      `from '${fileUrl(path.join(AUDIT_ROOT, 'tools', 'air-sample-runner', 'browser-boot.mjs'))}'`,
+    ],
+  ];
+  for (const [from, to] of rewrites) {
+    assert.equal(src.includes(from), true, `air-adapter 导入行已变更，测试替身需同步：${from}`);
+    src = src.split(from).join(to);
+  }
+  const copyPath = path.join(tmp, 'air-adapter-copy.mjs');
+  writeFileSync(copyPath, src);
+  return { copyPath, stubUrl: fileUrl(stubPath), tmp };
+}
+
+function makeStubAdapterDoc() {
+  const appended = [];
+  const el = { id: '', textContent: '', style: {}, setAttribute(name, value) { this[name] = value; } };
+  const doc = {
+    documentElement: { dataset: {} },
+    body: {
+      children: [],
+      appendChild(node) { appended.push(node); this.children.push(node); return node; },
+    },
+    createElement(tag) {
+      if (tag === 'canvas') {
+        return {
+          width: 0,
+          height: 0,
+          getContext: () => null,
+          addEventListener() {},
+          removeEventListener() {},
+          getBoundingClientRect() { return { left: 0, top: 0, width: 0, height: 0 }; },
+        };
+      }
+      if (tag === 'div') return el;
+      return { tagName: String(tag).toUpperCase(), addEventListener() {}, removeEventListener() {} };
+    },
+    getElementById(id) { return id === 'air-adapter-error' && appended.includes(el) ? el : null; },
+  };
+  return { doc, el, appended };
+}
+
+function makeAdapterStubWin(doc, fetchImpl) {
+  const win = {
+    location: { href: 'https://example.github.io/lowpoly-game/audit/fake-game/index.html' },
+    document: doc,
+    performance: { now: () => 0 },
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    fetch: fetchImpl,
+  };
+  win.window = win;
+  return win;
+}
+
+function makeCoreWasmResponse() {
+  const buf = readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm'));
+  return { ok: true, status: 200, async arrayBuffer() { return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength); } };
+}
+
+test('bootAirAdapter：fallbackFontAssets 抓取字节以 bootOptions.fontAssets 数组注入，0 回退保持 undefined', async (t) => {
+  const { copyPath, stubUrl } = makeAdapterStubBootCopy(t);
+  const adapterMod = await import(pathToFileURL(copyPath).href);
+  const bootMod = await import(stubUrl);
+
+  const fallbackBytes = [9, 8, 7, 6, 5];
+  const fetchCalls = [];
+  const fetchImpl = async (url) => {
+    const href = String(url);
+    fetchCalls.push(href);
+    if (href.endsWith('/audit_core.wasm')) return makeCoreWasmResponse();
+    if (href.endsWith('/fake-game/game/index.html')) {
+      return { ok: true, status: 200, async text() { return '<!doctype html><html><body><div>x</div></body></html>'; } };
+    }
+    if (href.endsWith('/fake-game/font.faf1')) {
+      return { ok: true, status: 200, async arrayBuffer() { return new Uint8Array([1, 2, 3, 4]).buffer; } };
+    }
+    if (href.endsWith('/fake-game/font-fallback-1.faf1')) {
+      return { ok: true, status: 200, async arrayBuffer() { return new Uint8Array(fallbackBytes).buffer; } };
+    }
+    if (href.endsWith('/fake-game/font-fallback-2.faf1')) {
+      return { ok: true, status: 200, async arrayBuffer() { return new Uint8Array([4, 4]).buffer; } };
+    }
+    return { ok: false, status: 404, async arrayBuffer() { return new ArrayBuffer(0); }, async text() { return ''; } };
+  };
+
+  {
+    const { doc } = makeStubAdapterDoc();
+    const win = makeAdapterStubWin(doc, fetchImpl);
+    const adapter = await adapterMod.bootAirAdapter({
+      gameId: 'fake-game',
+      entry: 'index.html',
+      engineBase: '../__engine/',
+      gameBase: './game/',
+      prebake: {
+        rules: 'rules.apr1',
+        keyframes: 'keyframes.json',
+        fontAsset: { file: 'font.faf1', family: 'FakeSans' },
+        fallbackFontAssets: [
+          { file: 'font-fallback-1.faf1', format: 'FAF1', family: null },
+          { file: 'font-fallback-2.faf1', format: 'FAF1', family: null },
+        ],
+      },
+    }, { window: win, document: doc });
+    assert.equal(adapter.error, null, `fallback boot should not fail: ${JSON.stringify(adapter.error)}`);
+    assert.equal(adapter.ready, true);
+    assert.equal(bootMod.__bootCalls.length, 1);
+    const bootOptions = bootMod.__bootCalls[0].options;
+    assert.equal(Array.isArray(bootOptions.fontAssets), true, 'fontAssets 必须是数组');
+    assert.equal(bootOptions.fontAssets.length, 2, '两个回退字体按顺序注入');
+    assert.deepEqual(Array.from(bootOptions.fontAssets[0]), fallbackBytes, '回退字节应逐字节等于抓取内容');
+    assert.deepEqual(Array.from(bootOptions.fontAssets[1]), [4, 4]);
+    assert.equal(bootOptions.fontAssets.every((v) => v instanceof Uint8Array), true, '每个回退条目是 Uint8Array 字节');
+    assert.equal(bootOptions.fontAsset instanceof Uint8Array, true, '主字体仍是 fontAsset 单槽');
+    assert.equal(bootOptions.fontAssetFamily, 'FakeSans', '主字体家族绑定不变');
+    assert.equal('family' in bootOptions.fontAssets[0], false, '回退字节不得带家族绑定');
+    assert.equal(fetchCalls.includes('https://example.github.io/lowpoly-game/audit/fake-game/font-fallback-1.faf1'), true);
+    assert.equal(fetchCalls.includes('https://example.github.io/lowpoly-game/audit/fake-game/font-fallback-2.faf1'), true);
+  }
+
+  {
+    const { doc } = makeStubAdapterDoc();
+    const win = makeAdapterStubWin(doc, fetchImpl);
+    const adapter = await adapterMod.bootAirAdapter({
+      gameId: 'fake-game',
+      entry: 'index.html',
+      engineBase: '../__engine/',
+      gameBase: './game/',
+      prebake: {
+        rules: 'rules.apr1',
+        keyframes: 'keyframes.json',
+        fontAsset: { file: 'font.faf1', family: 'FakeSans' },
+      },
+    }, { window: win, document: doc });
+    assert.equal(adapter.error, null);
+    assert.equal(adapter.ready, true);
+    assert.equal(bootMod.__bootCalls.length, 2);
+    const bootOptions = bootMod.__bootCalls[1].options;
+    assert.equal(bootOptions.fontAssets, undefined, '无回退字体时不得设置 bootOptions.fontAssets');
+    assert.equal('fontAssets' in bootOptions, false);
+    assert.equal(bootOptions.fontAsset instanceof Uint8Array, true);
+  }
+});
+
+test('bootAirAdapter：回退 FontAsset 抓取失败（404 / 网络错误）fail-closed，不进入 boot', async (t) => {
+  const { copyPath, stubUrl } = makeAdapterStubBootCopy(t);
+  const adapterMod = await import(pathToFileURL(copyPath).href);
+  const bootMod = await import(stubUrl);
+
+  for (const mode of ['404', 'throw']) {
+    const fetchCalls = [];
+    const fetchImpl = async (url) => {
+      const href = String(url);
+      fetchCalls.push(href);
+      if (href.endsWith('/audit_core.wasm')) return makeCoreWasmResponse();
+      if (href.endsWith('/fake-game/game/index.html')) {
+        return { ok: true, status: 200, async text() { return '<!doctype html><html><body><div>x</div></body></html>'; } };
+      }
+      if (href.endsWith('/fake-game/font.faf1')) {
+        return { ok: true, status: 200, async arrayBuffer() { return new Uint8Array([1, 2, 3, 4]).buffer; } };
+      }
+      if (href.endsWith('/fake-game/font-fallback-1.faf1')) {
+        if (mode === 'throw') throw new Error('network down');
+        return { ok: false, status: 404, async arrayBuffer() { return new ArrayBuffer(0); } };
+      }
+      return { ok: false, status: 404, async arrayBuffer() { return new ArrayBuffer(0); }, async text() { return ''; } };
+    };
+    const { doc } = makeStubAdapterDoc();
+    const win = makeAdapterStubWin(doc, fetchImpl);
+    const adapter = await adapterMod.bootAirAdapter({
+      gameId: 'fake-game',
+      entry: 'index.html',
+      engineBase: '../__engine/',
+      gameBase: './game/',
+      prebake: {
+        rules: 'rules.apr1',
+        keyframes: 'keyframes.json',
+        fontAsset: { file: 'font.faf1', family: 'FakeSans' },
+        fallbackFontAssets: [{ file: 'font-fallback-1.faf1' }],
+      },
+    }, { window: win, document: doc });
+    assert.equal(adapter.ready, false, `${mode}: 回退字体抓取失败必须 fail-closed`);
+    assert.equal(adapter.error && adapter.error.name, 'AirAdapterError', mode);
+    assert.equal(adapter.error.code, 'ADAPTER_FONT_ASSET_FETCH_FAILED', `${mode}: got ${adapter.error.code}`);
+    assert.ok(adapter.error.message.includes('font-fallback-1.faf1'), `${mode}: 错误信息应含失败 URL`);
+    assert.equal(doc.documentElement.dataset.auditAdapterState, 'error', mode);
+  }
+  assert.equal(bootMod.__bootCalls.length, 0, '回退字体抓取失败不得创建 boot');
+});
+
+test('air-adapter 源码静态检查：回退字体栈接线（browser 安全，零 node: 导入）', () => {
+  const src = readFileSync(SOURCE_PATH, 'utf8');
+  assert.equal(/from\s+['"]node:/.test(src), false, '不得导入 node: 模块');
+  assert.equal(/\r/.test(src), false, '必须保持 LF 行尾');
+  assert.equal(src.includes('fallbackFontAssetUrls'), true, 'resolveAdapterPrebakeBootOptions 应解析 fallbackFontAssetUrls');
+  assert.equal(src.includes('bootOptions.fontAssets'), true, 'adapter 应把回退字体字节以 bootOptions.fontAssets 注入 boot');
+  assert.equal(src.includes('ADAPTER_INVALID_PREBAKE'), true, '非法 fallbackFontAssets 形状必须 fail-closed');
+});
+
+test('air-adapter 端到端：真实 boot + 统一核心 + 回退 FontAsset 让缺失字形可度量，无回退时文本 run 消失', async () => {
+  const mkAsset = (cps) => encodeFontAsset({
+    version: 2,
+    unitsPerEm: 1000,
+    fontSizePx: 16,
+    ascenderUnits: 800,
+    descenderUnits: 200,
+    lineGapUnits: 0,
+    faceIndex: 0,
+    fontHash: 0x12345678,
+    codePoints: cps,
+    advancesUnits: cps.map(() => 500),
+  });
+  const primaryAsset = mkAsset([0x20, 0x41, 0x56]);
+  const fallbackAsset = mkAsset([0x20, 0x41, 0x56, 0x23f8]);
+  const html = '<!doctype html><html><head><style>.box{width:200px;height:60px;font-family:TestSans;font-size:20px;color:#fff;background:#123456}</style></head><body><div class="box">A \u23F8</div></body></html>';
+  const apr1 = bakeCssTextsToPrecompiledTable(['.box{width:200px;height:60px;font-family:TestSans;font-size:20px;color:#fff;background:#123456}']).bytes;
+  const keyframesJson = JSON.stringify({ format: 'audit-web-keyframes/1', version: 1, keyframes: [] });
+  const coreBuf = readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm'));
+  const coreSlice = () => coreBuf.buffer.slice(coreBuf.byteOffset, coreBuf.byteOffset + coreBuf.byteLength);
+
+  async function runBoot(withFallback) {
+    const gl = createMockGL2({});
+    const rafQueue = [];
+    const doc = {
+      documentElement: { dataset: {} },
+      body: { children: [], appendChild(n) { this.children.push(n); return n; } },
+      fonts: { add(f) { return f; } },
+      createElement(tag) {
+        if (String(tag).toLowerCase() === 'canvas') {
+          return {
+            width: 300,
+            height: 150,
+            tagName: 'CANVAS',
+            _ctx: null,
+            getContext(kind) {
+              if (kind === 'webgl2') return gl;
+              if (kind === '2d') {
+                if (!this._ctx) this._ctx = createFake2DContext(this);
+                return this._ctx;
+              }
+              return null;
+            },
+            addEventListener() {},
+            removeEventListener() {},
+            getBoundingClientRect() { return { left: 0, top: 0, width: 300, height: 150, right: 300, bottom: 150 }; },
+            toDataURL() { return 'data:image/png;base64,AAAA'; },
+          };
+        }
+        if (String(tag).toLowerCase() === 'div') {
+          return { id: '', textContent: '', style: {}, setAttribute() {}, appendChild() {}, addEventListener() {}, removeEventListener() {} };
+        }
+        return { tagName: String(tag).toUpperCase(), addEventListener() {}, removeEventListener() {}, appendChild() {} };
+      },
+      getElementById() { return null; },
+    };
+    const win = {
+      location: { href: 'https://example.github.io/lowpoly-game/audit/fake-game/index.html' },
+      document: doc,
+      performance: { now: () => 0 },
+      requestAnimationFrame: (cb) => { rafQueue.push(cb); return rafQueue.length; },
+      cancelAnimationFrame: () => {},
+      innerWidth: 800,
+      innerHeight: 600,
+      devicePixelRatio: 1,
+      addEventListener() {},
+      removeEventListener() {},
+      fetch: async (url) => {
+        const u = String(url);
+        if (u.endsWith('/audit_core.wasm')) return { ok: true, status: 200, async arrayBuffer() { return coreSlice(); } };
+        if (u.endsWith('/fake-game/game/index.html')) return { ok: true, status: 200, async text() { return html; } };
+        if (u.endsWith('/fake-game/rules.apr1')) {
+          return { ok: true, status: 200, async arrayBuffer() { return apr1.buffer.slice(apr1.byteOffset, apr1.byteOffset + apr1.byteLength); } };
+        }
+        if (u.endsWith('/fake-game/keyframes.json')) return { ok: true, status: 200, async text() { return keyframesJson; } };
+        if (u.endsWith('/fake-game/font.faf1')) {
+          return { ok: true, status: 200, async arrayBuffer() { return primaryAsset.buffer.slice(primaryAsset.byteOffset, primaryAsset.byteOffset + primaryAsset.byteLength); } };
+        }
+        if (u.endsWith('/fake-game/font-fallback-1.faf1')) {
+          return { ok: true, status: 200, async arrayBuffer() { return fallbackAsset.buffer.slice(fallbackAsset.byteOffset, fallbackAsset.byteOffset + fallbackAsset.byteLength); } };
+        }
+        return { ok: false, status: 404, async arrayBuffer() { return new ArrayBuffer(0); }, async text() { return ''; } };
+      },
+    };
+    win.window = win;
+    const prebake = withFallback
+      ? {
+        rules: 'rules.apr1',
+        keyframes: 'keyframes.json',
+        fontAsset: { file: 'font.faf1', family: 'TestSans' },
+        fallbackFontAssets: [{ file: 'font-fallback-1.faf1', format: 'FAF1', family: null }],
+      }
+      : {
+        rules: 'rules.apr1',
+        keyframes: 'keyframes.json',
+        fontAsset: { file: 'font.faf1', family: 'TestSans' },
+      };
+    const adapter = await bootAirAdapter({
+      gameId: 'fake-game',
+      entry: 'index.html',
+      engineBase: '../__engine/',
+      gameBase: './game/',
+      prebake,
+    }, { window: win, document: doc });
+    for (let i = 0; i < 8 && rafQueue.length > 0; i += 1) {
+      const cb = rafQueue.shift();
+      try { cb(16 * (i + 1)); } catch { /* frame error surfaces via adapter state */ }
+    }
+    return adapter;
+  }
+
+  const withFallback = await runBoot(true);
+  assert.equal(withFallback.error, null, `有回退字体应成功：${JSON.stringify(withFallback.error)}`);
+  assert.equal(withFallback.ready, true);
+  assert.equal(
+    withFallback.renderedText.some((run) => run.text.includes('\u23F8')),
+    true,
+    `有回退字体时缺失字形应可度量并渲染文本 run：${JSON.stringify(withFallback.renderedText)}`,
+  );
+
+  const withoutFallback = await runBoot(false);
+  assert.equal(withoutFallback.error, null, `无回退字体时不应崩溃：${JSON.stringify(withoutFallback.error)}`);
+  assert.equal(
+    withoutFallback.renderedText.some((run) => run.text.includes('\u23F8')),
+    false,
+    `无回退字体时缺失字形不可度量，文本 run 不应包含该字形：${JSON.stringify(withoutFallback.renderedText)}`,
+  );
 });

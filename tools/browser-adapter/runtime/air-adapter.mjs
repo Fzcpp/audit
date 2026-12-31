@@ -13,7 +13,11 @@
  *     抓取任何独立 layout / font-shaper 内核 dist。退役的
  *     `config.legacyWasm`／`options.legacyWasm` 请求 fail-closed（`ADAPTER_LEGACY_WASM_RETIRED`）；
  *   - 字体度量唯一真源是构建期烘焙的 FontAsset：scene.prebake.fontAsset 指向 `font.faf1`，
- *     启动时抓取字节并以 FontAsset 注入 boot（FAF1 v2 authority）；字形栅格走 browser host
+ *     启动时抓取字节并以 FontAsset 注入 boot（FAF1 v2 authority）；可选
+ *     `scene.prebake.fallbackFontAssets` 是有序缺失字形回退链（`font-fallback-<n>.faf1`），
+ *     启动时逐项抓取并以 `bootOptions.fontAssets` 数组注入 boot（无家族绑定），
+ *     任一预烘焙回退资产抓取失败即 fail-closed（`ADAPTER_FONT_ASSET_FETCH_FAILED`）；
+ *     字形栅格走 browser host
  *     自带 canvas rasterizer，无需系统字体文件或 /fonts/manifest。缺少预烘焙 FontAsset 的
  *     产物启动即 fail-closed（`ADAPTER_FONT_ASSET_REQUIRED`），不再回退到 Canvas
  *     `measureText` 度量提供器；
@@ -81,7 +85,13 @@ export function resolveAdapterPrebakeBootOptions(config = {}, options = {}, page
   const opts = options && typeof options === 'object' ? options : {};
   const allowCssTextCompile = opts.allowCssTextCompile === true || cfg.allowCssTextCompile === true;
   const pb = cfg.prebake && typeof cfg.prebake === 'object' && !Array.isArray(cfg.prebake) ? cfg.prebake : null;
-  const result = { allowCssTextCompile, prebake: null, fontAssetUrl: null, fontAssetFamily: null };
+  const result = {
+    allowCssTextCompile,
+    prebake: null,
+    fontAssetUrl: null,
+    fontAssetFamily: null,
+    fallbackFontAssetUrls: [],
+  };
   if (!pb) return result;
   const base = typeof pageHref === 'string' && pageHref.length > 0 ? pageHref : 'http://localhost/index.html';
   const resolveRel = (value, label) => {
@@ -104,6 +114,22 @@ export function resolveAdapterPrebakeBootOptions(config = {}, options = {}, page
     result.fontAssetFamily = typeof pb.fontAsset.family === 'string' && pb.fontAsset.family.trim() !== ''
       ? pb.fontAsset.family.trim()
       : null;
+  }
+  if (pb.fallbackFontAssets !== undefined && pb.fallbackFontAssets !== null) {
+    if (!Array.isArray(pb.fallbackFontAssets)) {
+      throw adapterError('ADAPTER_INVALID_PREBAKE', '无效的预烘焙回退字体清单（prebake.fallbackFontAssets 必须是数组）');
+    }
+    for (let i = 0; i < pb.fallbackFontAssets.length; i += 1) {
+      const entry = pb.fallbackFontAssets[i];
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw adapterError('ADAPTER_INVALID_PREBAKE', `无效的预烘焙回退字体条目（prebake.fallbackFontAssets[${i}] 必须是对象）`);
+      }
+      const url = resolveRel(entry.file, `prebake.fallbackFontAssets[${i}].file`);
+      if (!url) {
+        throw adapterError('ADAPTER_INVALID_PREBAKE', `无效的预烘焙回退字体路径（prebake.fallbackFontAssets[${i}].file 必须是非空字符串）`);
+      }
+      result.fallbackFontAssetUrls.push(url);
+    }
   }
   return result;
 }
@@ -688,10 +714,16 @@ export async function bootAirAdapter(config = {}, options = {}) {
       const fetched = await fetchAdapterCoreWasmBytes(env, wasmUrls.coreUrl, decompressOptions);
       return loadAdapterCoreWasm(fetched.bytes);
     })();
-    const [wasmResult, html, fontAssetBytes] = await Promise.all([
+    const fallbackFontAssetUrls = Array.isArray(prebakeBoot.fallbackFontAssetUrls)
+      ? prebakeBoot.fallbackFontAssetUrls
+      : [];
+    const [wasmResult, html, fontAssetBytes, fallbackFontAssets] = await Promise.all([
       wasmPromise,
       fetchGameHtml(env, entryUrl),
       fetchEngineBytes(env, prebakeBoot.fontAssetUrl, 'ADAPTER_FONT_ASSET_FETCH_FAILED'),
+      Promise.all(
+        fallbackFontAssetUrls.map((url) => fetchEngineBytes(env, url, 'ADAPTER_FONT_ASSET_FETCH_FAILED')),
+      ),
     ]);
 
     baseHost = createBrowserHost(env, { contextAttributes: { preserveDrawingBuffer: true } });
@@ -709,6 +741,7 @@ export async function bootAirAdapter(config = {}, options = {}) {
     if (prebakeBoot.allowCssTextCompile) bootOptions.allowCssTextCompile = true;
     if (prebakeBoot.prebake) bootOptions.prebake = prebakeBoot.prebake;
     bootOptions.fontAsset = fontAssetBytes;
+    if (fallbackFontAssets.length > 0) bootOptions.fontAssets = fallbackFontAssets;
     if (prebakeBoot.fontAssetFamily) bootOptions.fontAssetFamily = prebakeBoot.fontAssetFamily;
 
     const bootInput = {

@@ -5,8 +5,10 @@
 //   - rules.apr1：离线预烘焙 APR1 规则表（bakeGameSiteRulesSync，Phase F R-5 默认预烘焙）
 //   - keyframes.json：@keyframes 旁路 sidecar（与规则表同源，防止切换预烘焙后静默丢动画）
 //   - font.faf1：FontAsset（显式 --font/options.fontPath 提供宿主 TTF 时烘焙），是浏览器
-//     适配运行时唯一的字体度量真源；未提供 --font 的产物运行时会 fail-closed
-//     （ADAPTER_FONT_ASSET_REQUIRED），不再回退 Canvas measureText 度量
+//     适配运行时唯一的字体度量真源；可选 --font-fallback/options.fontFallbackPaths 提供
+//     有序回退字体栈：每个字体只按它真实覆盖的站点字形子集烘焙（font-fallback-<n>.faf1），
+//     所有字体的覆盖并集必须 100% 覆盖站点所需字形，否则 fail-closed；未提供 --font 的
+//     产物运行时会 fail-closed（ADAPTER_FONT_ASSET_REQUIRED），不再回退 Canvas measureText 度量
 //   - scene.json：确定性元数据（schema=audit-air1-project/2，无时间戳/绝对路径；含 prebake 清单）
 // 共享引擎资产写入 <out-root>/__engine/（每次构建幂等重生成/覆盖，不删其它游戏目录）。
 // wasm 资产只有统一持久核心 ABI v5 `crates/audit-core/dist/audit_core.wasm` 及其
@@ -17,7 +19,7 @@
 // 用法（与总站 scripts/build-site.mjs 既有调用完全兼容）：
 //   node <auditDir>/tools/browser-adapter/build-game-adapter.mjs \
 //     --game <id> --games-root <abs gamesRoot> --engine-root <abs auditDir> \
-//     --out-root <abs site/audit> [--entry <entry>] [--font <ttf>] [--font-family <family>]
+//     --out-root <abs site/audit> [--entry <entry>] [--font <ttf>] [--font-fallback <ttf> ...] [--font-family <family>]
 //   node ... --games <id1,id2> ...
 //
 // stdout 成功时每款打印一行单行 JSON：{"game":"<id>","ok":true,"out":"<路径>"}
@@ -33,9 +35,11 @@ import { unionCharsets, extractCharsetFromSite } from '../air-font-bake/charset.
 import {
   DEFAULT_FAF1_KERN_SCOPE,
   DEFAULT_FAF1_KERN_TOP_N,
+  DEFAULT_WASM_PATH,
   bakeFontAssetSync,
 } from '../font-asset-bake/bake-font-asset.mjs';
 import { codePointInIntervals, decodeFontAsset } from '../font-asset-bake/font-asset-format.mjs';
+import { createFontShaper } from '../../src/air-font/font-shaper.mjs';
 
 const TOOL_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_ENGINE_ROOT = path.resolve(TOOL_DIR, '..', '..');
@@ -171,14 +175,7 @@ export function sha256Hex(bytes) {
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
 
-export function bakeGameFontAsset({
-  siteDir,
-  fontPath,
-  fontAssetFamily = null,
-  kernScope = undefined,
-  kernTopN = undefined,
-  extraChars = undefined,
-}) {
+function extractFontRequestedCodePoints({ siteDir, extraChars }) {
   let extracted;
   try {
     extracted = extractCharsetFromSite(siteDir, { excludeControlChars: true });
@@ -194,14 +191,20 @@ export function bakeGameFontAsset({
     }
   }
   if (codePoints.length === 0) fail('预烘焙 FontAsset 字符集为空（站点无文本且无 ASCII 可打印字符）');
+  return codePoints;
+}
+
+function bakeFontOnce({ fontPath, codePoints, kernScope, kernTopN, coverageIntervals = undefined }) {
+  const options = {
+    fontPath,
+    codePoints,
+    kernScope: kernScope !== undefined && kernScope !== null ? kernScope : DEFAULT_FAF1_KERN_SCOPE,
+    kernTopN: kernTopN !== undefined && kernTopN !== null ? kernTopN : DEFAULT_FAF1_KERN_TOP_N,
+  };
+  if (coverageIntervals !== undefined) options.coverageIntervals = coverageIntervals;
   let baked;
   try {
-    baked = bakeFontAssetSync({
-      fontPath,
-      codePoints,
-      kernScope: kernScope !== undefined && kernScope !== null ? kernScope : DEFAULT_FAF1_KERN_SCOPE,
-      kernTopN: kernTopN !== undefined && kernTopN !== null ? kernTopN : DEFAULT_FAF1_KERN_TOP_N,
-    });
+    baked = bakeFontAssetSync(options);
   } catch (err) {
     fail(`预烘焙 FontAsset 失败（${toPosix(fontPath)}）：${err && err.message ? err.message : String(err)}`);
   }
@@ -211,17 +214,129 @@ export function bakeGameFontAsset({
   } catch (err) {
     fail(`预烘焙 FontAsset 产物不是有效 FAF1：${err && err.message ? err.message : String(err)}`);
   }
-  const missing = codePoints.filter((cp) => !codePointInIntervals(decoded.coverageIntervals, cp));
-  if (missing.length > 0) {
-    const sample = missing.slice(0, 8).map((cp) => `U+${cp.toString(16).toUpperCase()}`).join(',');
-    fail(`字体 ${toPosix(path.basename(fontPath))} 缺少 ${missing.length} 个站点所需字形的覆盖：${sample}${missing.length > 8 ? ',...' : ''}（FontAsset 烘焙 fail-closed）`);
+  return { baked, decoded };
+}
+
+let cachedCoverageShaper = null;
+
+function getCoverageShaper() {
+  if (cachedCoverageShaper === null) {
+    let wasmBytes;
+    try {
+      wasmBytes = new Uint8Array(fs.readFileSync(DEFAULT_WASM_PATH));
+    } catch (err) {
+      fail(`字体覆盖探针无法读取统一核心 audit_core.wasm（${toPosix(DEFAULT_WASM_PATH)}）：${err && err.message ? err.message : String(err)}`);
+    }
+    try {
+      cachedCoverageShaper = createFontShaper({ wasmBytes });
+    } catch (err) {
+      fail(`字体覆盖探针无法实例化 font shaper：${err && err.message ? err.message : String(err)}`);
+    }
   }
-  const bytes = Buffer.from(baked.bytes);
-  const family = typeof fontAssetFamily === 'string' && fontAssetFamily.trim() !== ''
+  return cachedCoverageShaper;
+}
+
+/**
+ * 以统一核心 fs_glyph_bbox 的真实 cmap 映射判定字体覆盖：status 0（有轮廓）/3（无轮廓
+ * 但已映射）为覆盖，status 2（no glyph mapped）为缺字形。bake-font-asset 的 advance
+ * 碰撞探针会把映射到 PUA 探测码点同宽字形的真实符号误判为缺字形，这里用权威映射信号
+ * 判定，保证 FAF1 coverageIntervals 只声明该字体真正拥有的字形。
+ */
+function probeFontMappedCodePoints(fontPath, codePoints) {
+  const shaper = getCoverageShaper();
+  let face;
+  try {
+    const bytes = new Uint8Array(fs.readFileSync(path.resolve(String(fontPath))));
+    face = shaper.openFace(bytes, { faceIndex: 0, fontSizePx: 16 });
+  } catch (err) {
+    fail(`字体覆盖探针无法解析字体（${toPosix(fontPath)}）：${err && err.message ? err.message : String(err)}`);
+  }
+  if (!face || typeof face !== 'object') fail(`字体覆盖探针未返回有效 face（${toPosix(fontPath)}）`);
+  const exportsObj = shaper.exports;
+  if (!exportsObj || typeof exportsObj.fs_glyph_bbox !== 'function') {
+    fail('字体覆盖探针缺少 fs_glyph_bbox 导出（统一核心 ABI v5 契约不满足）');
+  }
+  const mapped = [];
+  for (let i = 0; i < codePoints.length; i += 1) {
+    const cp = codePoints[i];
+    let status;
+    try {
+      status = exportsObj.fs_glyph_bbox(cp >>> 0) | 0;
+    } catch (err) {
+      fail(`字体覆盖探针 fs_glyph_bbox 调用失败（${toPosix(fontPath)}，U+${cp.toString(16).toUpperCase()}）：${err && err.message ? err.message : String(err)}`);
+    }
+    if (status === 2) continue;
+    if (status !== 0 && status !== 3) {
+      fail(`字体覆盖探针 fs_glyph_bbox 返回异常状态 ${status}（${toPosix(fontPath)}，U+${cp.toString(16).toUpperCase()}）`);
+    }
+    mapped.push(cp);
+  }
+  return mapped;
+}
+
+function intervalsFromCodePoints(codePoints) {
+  const intervals = [];
+  for (let i = 0; i < codePoints.length; i += 1) {
+    const cp = codePoints[i];
+    const last = intervals[intervals.length - 1];
+    if (last && cp === last.end + 1) last.end = cp;
+    else intervals.push({ start: cp, end: cp });
+  }
+  return intervals;
+}
+
+/**
+ * 按字体真实覆盖的站点字形子集烘焙：先用统一核心 fs_glyph_bbox 权威判定映射子集；
+ * 该字体 100% 映射请求字符集时按原样（无显式 coverageIntervals）烘焙并校验覆盖区间
+ * （覆盖 100% 即直接返回，与单字体旧行为逐字节一致）；否则只在 mapped 子集上烘焙
+ * 并写入显式 coverageIntervals，使 FAF1 的 codePoints/advances/coverage 三者一致，
+ * 不含缺失字形的假 .notdef 度量，也防止 advance 探针碰撞造成的假覆盖。
+ */
+function bakeFontCoveredSubset({ fontPath, requestedCodePoints, kernScope, kernTopN }) {
+  const mapped = probeFontMappedCodePoints(fontPath, requestedCodePoints);
+  if (mapped.length === 0) {
+    return { baked: null, decoded: null, coveredCodePoints: [] };
+  }
+  if (mapped.length === requestedCodePoints.length) {
+    const full = bakeFontOnce({ fontPath, codePoints: requestedCodePoints, kernScope, kernTopN });
+    const bakerCovered = requestedCodePoints.filter(
+      (cp) => codePointInIntervals(full.decoded.coverageIntervals, cp),
+    );
+    if (bakerCovered.length === requestedCodePoints.length) {
+      return { baked: full.baked, decoded: full.decoded, coveredCodePoints: requestedCodePoints };
+    }
+  }
+  const coverageIntervals = intervalsFromCodePoints(mapped);
+  const final = bakeFontOnce({
+    fontPath,
+    codePoints: mapped,
+    kernScope,
+    kernTopN,
+    coverageIntervals,
+  });
+  const dishonest = final.decoded.codePoints.filter(
+    (cp) => !codePointInIntervals(final.decoded.coverageIntervals, cp),
+  );
+  if (dishonest.length > 0) {
+    fail(`字体 ${toPosix(path.basename(fontPath))} 的 FontAsset 覆盖子集不自洽：${formatCodePointSample(dishonest)}（FontAsset 烘焙 fail-closed）`);
+  }
+  return { baked: final.baked, decoded: final.decoded, coveredCodePoints: mapped };
+}
+
+function formatCodePointSample(codePoints) {
+  const sample = codePoints.slice(0, 8).map((cp) => `U+${cp.toString(16).toUpperCase()}`).join(',');
+  return `${sample}${codePoints.length > 8 ? ',...' : ''}`;
+}
+
+function normalizeFontAssetFamily(fontAssetFamily) {
+  return typeof fontAssetFamily === 'string' && fontAssetFamily.trim() !== ''
     ? fontAssetFamily.trim()
     : null;
-  const scene = {
-    file: PREBAKE_FONT_ASSET_FILENAME,
+}
+
+function buildFontAssetScene({ file, bytes, decoded, codePoints, family }) {
+  return {
+    file,
     format: PREBAKE_FONT_ASSET_FORMAT,
     formatVersion: PREBAKE_FONT_ASSET_VERSION,
     bytes: bytes.byteLength,
@@ -232,7 +347,114 @@ export function bakeGameFontAsset({
     codePointCount: codePoints.length,
     family,
   };
-  return { bytes, scene, decoded };
+}
+
+function fontFallbackFilename(index) {
+  return `font-fallback-${index}.faf1`;
+}
+
+function normalizeFontFallbackPaths(value) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) fail('options.fontFallbackPaths 必须是字体路径数组');
+  const out = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const raw = value[i];
+    if (typeof raw !== 'string' || raw.trim() === '') {
+      fail(`options.fontFallbackPaths[${i}] 必须是非空字体路径字符串`);
+    }
+    out.push(raw.trim());
+  }
+  return out;
+}
+
+export function bakeGameFontAsset({
+  siteDir,
+  fontPath,
+  fontAssetFamily = null,
+  kernScope = undefined,
+  kernTopN = undefined,
+  extraChars = undefined,
+}) {
+  const requestedCodePoints = extractFontRequestedCodePoints({ siteDir, extraChars });
+  const entry = bakeFontCoveredSubset({ fontPath, requestedCodePoints, kernScope, kernTopN });
+  const coveredIntervals = entry.decoded ? entry.decoded.coverageIntervals : [];
+  const missing = requestedCodePoints.filter(
+    (cp) => !codePointInIntervals(coveredIntervals, cp),
+  );
+  if (missing.length > 0 || !entry.baked) {
+    const missingList = missing.length > 0 ? missing : requestedCodePoints;
+    fail(`字体 ${toPosix(path.basename(fontPath))} 缺少 ${missingList.length} 个站点所需字形的覆盖：${formatCodePointSample(missingList)}（FontAsset 烘焙 fail-closed）`);
+  }
+  const bytes = Buffer.from(entry.baked.bytes);
+  const scene = buildFontAssetScene({
+    file: PREBAKE_FONT_ASSET_FILENAME,
+    bytes,
+    decoded: entry.decoded,
+    codePoints: requestedCodePoints,
+    family: normalizeFontAssetFamily(fontAssetFamily),
+  });
+  return { bytes, scene, decoded: entry.decoded };
+}
+
+function bakeGameFontAssetStack({
+  siteDir,
+  fontPath,
+  fontFallbackPaths = [],
+  fontAssetFamily = null,
+  kernScope = undefined,
+  kernTopN = undefined,
+  extraChars = undefined,
+}) {
+  const requestedCodePoints = extractFontRequestedCodePoints({ siteDir, extraChars });
+  const fallbackCount = fontFallbackPaths.length;
+  const primaryEntry = bakeFontCoveredSubset({ fontPath, requestedCodePoints, kernScope, kernTopN });
+  if (primaryEntry.coveredCodePoints.length === 0 && fallbackCount > 0) {
+    fail(`主字体 ${toPosix(path.basename(fontPath))} 未覆盖任何站点所需字形（FontAsset 烘焙 fail-closed）`);
+  }
+  const fallbackEntries = [];
+  for (let i = 0; i < fallbackCount; i += 1) {
+    const fallbackPath = fontFallbackPaths[i];
+    const entry = bakeFontCoveredSubset({ fontPath: fallbackPath, requestedCodePoints, kernScope, kernTopN });
+    if (entry.coveredCodePoints.length === 0) {
+      fail(`回退字体 ${toPosix(path.basename(fallbackPath))} 未覆盖任何站点所需字形（第 ${i + 1} 个回退字体，FontAsset 烘焙 fail-closed）`);
+    }
+    fallbackEntries.push({ path: fallbackPath, entry });
+  }
+  const decodedChain = [primaryEntry.decoded, ...fallbackEntries.map((item) => item.entry.decoded)];
+  const uncovered = requestedCodePoints.filter(
+    (cp) => !decodedChain.some((decoded) => decoded && codePointInIntervals(decoded.coverageIntervals, cp)),
+  );
+  if (uncovered.length > 0) {
+    if (fallbackCount === 0) {
+      fail(`字体 ${toPosix(path.basename(fontPath))} 缺少 ${uncovered.length} 个站点所需字形的覆盖：${formatCodePointSample(uncovered)}（FontAsset 烘焙 fail-closed）`);
+    }
+    fail(`字体栈（含 ${fallbackCount} 个回退字体）仍缺少 ${uncovered.length} 个站点所需字形的覆盖：${formatCodePointSample(uncovered)}（FontAsset 烘焙 fail-closed）`);
+  }
+  const primaryBytes = Buffer.from(primaryEntry.baked.bytes);
+  const fontAsset = {
+    bytes: primaryBytes,
+    scene: buildFontAssetScene({
+      file: PREBAKE_FONT_ASSET_FILENAME,
+      bytes: primaryBytes,
+      decoded: primaryEntry.decoded,
+      codePoints: primaryEntry.coveredCodePoints,
+      family: normalizeFontAssetFamily(fontAssetFamily),
+    }),
+    decoded: primaryEntry.decoded,
+  };
+  const fallbackFontAssets = fallbackEntries.map((item, idx) => {
+    const file = fontFallbackFilename(idx + 1);
+    const bytes = Buffer.from(item.entry.baked.bytes);
+    const scene = buildFontAssetScene({
+      file,
+      bytes,
+      decoded: item.entry.decoded,
+      codePoints: item.entry.coveredCodePoints,
+      family: null,
+    });
+    return { bytes, file, scene, decoded: item.entry.decoded };
+  });
+  return { fontAsset, fallbackFontAssets };
 }
 
 export function bakeGamePrebake(options) {
@@ -243,6 +465,7 @@ function bakeGamePrebakeInternal({
   siteDir,
   entry,
   fontPath = null,
+  fontFallbackPaths = [],
   fontAssetFamily = null,
   fontAssetKernScope = undefined,
   fontAssetKernTopN = undefined,
@@ -279,16 +502,28 @@ function bakeGamePrebakeInternal({
     keyframesCount: baked.keyframes.length,
   };
   let fontAsset = null;
+  let fallbackFontAssets = [];
   if (fontPath !== null && fontPath !== undefined && String(fontPath).trim() !== '') {
-    fontAsset = bakeGameFontAsset({
+    const resolvedFallbacks = normalizeFontFallbackPaths(fontFallbackPaths).map(
+      (p) => path.resolve(p),
+    );
+    const stack = bakeGameFontAssetStack({
       siteDir,
       fontPath: path.resolve(String(fontPath).trim()),
+      fontFallbackPaths: resolvedFallbacks,
       fontAssetFamily,
       kernScope: fontAssetKernScope,
       kernTopN: fontAssetKernTopN,
       extraChars: fontAssetExtraChars,
     });
+    fontAsset = stack.fontAsset;
+    fallbackFontAssets = stack.fallbackFontAssets;
     prebake.fontAsset = fontAsset.scene;
+    if (fallbackFontAssets.length > 0) {
+      prebake.fallbackFontAssets = fallbackFontAssets.map((item) => item.scene);
+    }
+  } else if (normalizeFontFallbackPaths(fontFallbackPaths).length > 0) {
+    fail('options.fontFallbackPaths 需要同时提供主字体 fontPath/--font（回退字体栈不能脱离主字体单独烘焙）');
   }
   return {
     rulesBytes,
@@ -297,6 +532,7 @@ function bakeGamePrebakeInternal({
     diagnostics: baked.diagnostics,
     prebake,
     fontAsset,
+    fallbackFontAssets,
   };
 }
 
@@ -408,6 +644,7 @@ export function buildGameAdapter({
   outRoot,
   entryArg,
   fontPath = null,
+  fontFallbackPaths = [],
   fontAssetFamily = null,
   fontAssetKernScope = undefined,
   fontAssetKernTopN = undefined,
@@ -421,6 +658,7 @@ export function buildGameAdapter({
     outRoot,
     entryArg,
     fontPath,
+    fontFallbackPaths,
     fontAssetFamily,
     fontAssetKernScope,
     fontAssetKernTopN,
@@ -436,6 +674,7 @@ function buildGameAdapterInternal({
   outRoot,
   entryArg,
   fontPath = null,
+  fontFallbackPaths = [],
   fontAssetFamily = null,
   fontAssetKernScope = undefined,
   fontAssetKernTopN = undefined,
@@ -465,6 +704,7 @@ function buildGameAdapterInternal({
     siteDir,
     entry,
     fontPath,
+    fontFallbackPaths,
     fontAssetFamily,
     fontAssetKernScope,
     fontAssetKernTopN,
@@ -502,6 +742,9 @@ function buildGameAdapterInternal({
   if (bakedPrebake.fontAsset) {
     fs.writeFileSync(path.join(gameOut, PREBAKE_FONT_ASSET_FILENAME), bakedPrebake.fontAsset.bytes);
   }
+  for (const fallback of bakedPrebake.fallbackFontAssets || []) {
+    fs.writeFileSync(path.join(gameOut, fallback.file), fallback.bytes);
+  }
 
   // 5) 确定性 scene 元数据与 AIR1 宿主页。
   const scene = buildSceneMetadata({ gameId, title, entry, prebake: bakedPrebake.prebake });
@@ -533,6 +776,7 @@ export function parseArgs(argv = []) {
     outRoot: null,
     entry: null,
     font: null,
+    fontFallbackPaths: [],
     fontFamily: null,
     help: false,
   };
@@ -579,6 +823,12 @@ export function parseArgs(argv = []) {
       const r = readValue(i, inlineVal, flag);
       opts.font = String(r.value).trim();
       i = r.nextIdx;
+    } else if (flag === '--font-fallback') {
+      const r = readValue(i, inlineVal, flag);
+      const value = String(r.value).trim();
+      if (!value) fail('命令行参数 --font-fallback 取值不能为空');
+      opts.fontFallbackPaths.push(value);
+      i = r.nextIdx;
     } else if (flag === '--font-family') {
       const r = readValue(i, inlineVal, flag);
       opts.fontFamily = String(r.value).trim();
@@ -597,7 +847,7 @@ export function main(argv = process.argv.slice(2)) {
   if (opts.help) {
     process.stdout.write([
       'Audit AIR1 浏览器适配版项目构建器',
-      '用法：node tools/browser-adapter/build-game-adapter.mjs --game <id> --games-root <dir> --out-root <dir> [--engine-root <dir>] [--entry <entry.html>] [--font <ttf>] [--font-family <family>]',
+      '用法：node tools/browser-adapter/build-game-adapter.mjs --game <id> --games-root <dir> --out-root <dir> [--engine-root <dir>] [--entry <entry.html>] [--font <ttf>] [--font-fallback <ttf> ...] [--font-family <family>]',
       '批量：node tools/browser-adapter/build-game-adapter.mjs --games <id1,id2> --games-root <dir> --out-root <dir>',
       '统一持久核心 audit_core.wasm + .wasm.br 是唯一 wasm 资产（--legacy-wasm 已退役并 fail-closed）。',
       '单款成功输出一行 JSON：{"game":"<id>","ok":true,"out":"<路径>"}；批量时每款一行。',
@@ -628,6 +878,7 @@ export function main(argv = process.argv.slice(2)) {
       outRoot,
       entryArg: opts.entry || undefined,
       fontPath: opts.font || undefined,
+      fontFallbackPaths: opts.fontFallbackPaths.length > 0 ? opts.fontFallbackPaths.slice() : undefined,
       fontAssetFamily: opts.fontFamily || undefined,
     });
     process.stdout.write(`${JSON.stringify({ game: result.game, ok: true, out: result.out })}\n`);
