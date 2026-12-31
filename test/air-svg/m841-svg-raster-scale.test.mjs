@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createSvgResourceRegistry,
@@ -8,9 +8,23 @@ import {
   svgCssWidthPxOf,
 } from '../../src/air-svg/index.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 
 const UNIT = { PX: 'px', PCT: '%', AUTO: 'auto', REM: 'rem' };
-import { makeDoc, parseSvg, fakeDecoder } from './helpers.mjs';
+import { makeDoc, parseSvg, fakeDecoder, svgCore } from './helpers.mjs';
+
+const previousInlineProvider = getInlineCoreAdapterProvider();
+
+before(() => {
+  setInlineCoreAdapterProvider({ exports: svgCore.exports, memory: svgCore.memory });
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousInlineProvider);
+});
 
 // M841: rasterize inline SVG at its layout/display size instead of the
 // raw viewBox size when CSS scales it up (~9x for the boxhead logo).

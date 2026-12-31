@@ -30,12 +30,26 @@
 // authored-token contract (literal fallbacks preserved; only defined
 // names / nested-var fallbacks substitute) — pinned below.
 
-import test from 'node:test';
+import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import { parseSvg, makeDoc, fakeDecoder } from './helpers.mjs';
+import {
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import { parseSvg, makeDoc, fakeDecoder, svgCore } from './helpers.mjs';
+
+const previousInlineProvider = getInlineCoreAdapterProvider();
+
+before(() => {
+  setInlineCoreAdapterProvider({ exports: svgCore.exports, memory: svgCore.memory });
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousInlineProvider);
+});
 
 test('M830 resolver opacity consumes literal var fallback (was dropped)', () => {
   const doc = makeDoc();

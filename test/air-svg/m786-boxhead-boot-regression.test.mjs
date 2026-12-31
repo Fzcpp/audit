@@ -18,11 +18,25 @@
 // tracked entry, (4) refresh() after a mid-flight ancestor var change
 // keeps exactly one entry per node and it settles ready.
 
-import test from 'node:test';
+import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import './helpers.mjs';
+import {
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import { svgCore } from './helpers.mjs';
+
+const previousInlineProvider = getInlineCoreAdapterProvider();
+
+before(() => {
+  setInlineCoreAdapterProvider({ exports: svgCore.exports, memory: svgCore.memory });
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousInlineProvider);
+});
 
 function deferred() {
   let resolve;
