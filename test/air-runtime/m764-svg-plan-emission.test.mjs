@@ -19,14 +19,14 @@ import { readFileSync } from 'node:fs';
 
 import { createRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';
 import { packRenderPlan, renderPlanItemToInstanceFields } from '../../src/air-runtime/render-plan-pack.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 
 const CORE_WASM_BYTES = new Uint8Array(
   readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
 );
 const coreInstance = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM_BYTES), {});
 const coreBinding = { exports: coreInstance.exports, memory: coreInstance.exports.memory };
-const styleResolver = new StyleResolver().setRules([]);
+const styleResolver = createKernelTestHarness([]);
 
 function buildRenderPlan(input) {
   const adapter = createRenderPlanCoreAdapter(coreBinding);
