@@ -1,15 +1,40 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import {
-  parseClipPath,
-  parseFilterList,
-  parseFontVariantNumeric,
-  parseObjectPosition,
-} from '../../src/air-style/values.mjs';
+  VALUE_CORE_ADAPTER_ERROR,
+  ValueCoreAdapterError,
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { doc, el, removeChild, textNode } from './helpers.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
+});
+const parseClipPath = (text, options) => valueCoreAdapter.parseClipPath(text, options);
+const parseFilterList = (text, options) => valueCoreAdapter.parseFilterList(text, options);
+const parseFontVariantNumeric = (text, options) => valueCoreAdapter.parseFontVariantNumeric(text, options);
+const parseObjectPosition = (text, options) => valueCoreAdapter.parseObjectPosition(text, options);
 
 const VP = { width: 1000, height: 800 };
 const L = (value, unit) => ({ type: 'length', value, unit });
@@ -149,7 +174,11 @@ test('parseClipPath rejects none, malformed and unsupported values', () => {
   for (const value of invalid) {
     assert.equal(parseClipPath(value), null, `expected null for ${JSON.stringify(value)}`);
   }
-  assert.equal(parseClipPath(null), null);
+  // Non-string input fails closed with the typed adapter error (kernel contract).
+  assert.throws(
+    () => parseClipPath(null),
+    (error) => error instanceof ValueCoreAdapterError && error.code === VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+  );
   // Geometry boxes are a supported prefix/suffix/bare keyword (bare keyword is
   // equivalent to `<box> inset(0)`), so `margin-box` parses as a zero inset.
   assert.deepEqual(parseClipPath('margin-box'), {
@@ -176,7 +205,10 @@ test('parseObjectPosition normalizes keywords and length values', () => {
   for (const bad of ['', 'left right', 'top bottom', 'left 10px top', 'middle', 'auto', '10', 'none', 'top 10px', '10px left']) {
     assert.equal(parseObjectPosition(bad), null, `expected null for ${JSON.stringify(bad)}`);
   }
-  assert.equal(parseObjectPosition(42), null);
+  assert.throws(
+    () => parseObjectPosition(42),
+    (error) => error instanceof ValueCoreAdapterError && error.code === VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+  );
 });
 
 test('parseFilterList parses blur, hue-rotate and adjustment functions with defaults', () => {
@@ -289,7 +321,10 @@ test('parseFilterList rejects invalid functions and values', () => {
   for (const value of invalid) {
     assert.equal(parseFilterList(value), null, `expected null for ${JSON.stringify(value)}`);
   }
-  assert.equal(parseFilterList(null), null);
+  assert.throws(
+    () => parseFilterList(null),
+    (error) => error instanceof ValueCoreAdapterError && error.code === VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+  );
 });
 
 test('parseFontVariantNumeric validates keywords, duplicates and conflicts', () => {
@@ -310,7 +345,10 @@ test('parseFontVariantNumeric validates keywords, duplicates and conflicts', () 
   ]) {
     assert.equal(parseFontVariantNumeric(bad), null, `expected null for ${JSON.stringify(bad)}`);
   }
-  assert.equal(parseFontVariantNumeric(null), null);
+  assert.throws(
+    () => parseFontVariantNumeric(null),
+    (error) => error instanceof ValueCoreAdapterError && error.code === VALUE_CORE_ADAPTER_ERROR.INPUT_INVALID,
+  );
 });
 
 test('computed box returns null for unresolved nodes and defaults for resolved ones', () => {
