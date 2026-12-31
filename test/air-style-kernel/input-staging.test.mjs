@@ -114,7 +114,7 @@ test('M176 adapter: over-cap input fails closed with ABI_VIOLATION and leaves th
   const instance = await instantiateKernel();
   const ex = instance.exports;
   const adapter = createStyleCoreAdapter({ exports: ex, memory: ex.memory });
-  assert.equal(adapter.mode, 'standalone');
+  assert.equal(adapter.mode, 'unified-core');
 
   const overCap = new Uint8Array(ARENA_MAX_BYTES + 1);
   const session = adapter.createSession();
