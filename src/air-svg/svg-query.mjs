@@ -127,7 +127,7 @@
  * viewBox-only inline <svg> as a replaced box with a real intrinsic size.
  */
 
-import { STYLE_U32, UNIT, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
+import { UNIT } from '../air-contracts/style-contract.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS,
   STYLE_V2_KIND,
@@ -2489,12 +2489,13 @@ export function parseOpacityValue(v) {
   return Number.isFinite(n) ? clamp01(n) : null;
 }
 
-// M466: StyleRecord v2 (128-word rows from the kernel-style resolver
-// `resolveNode` / `resolvePseudo` / `getStyleRecordV2`) is never a v1 80-word
-// record: v1 slot reads on a v2 row land on unrelated words. Accept every v2
-// row shape the contract emits (Uint32Array, ArrayBuffer, non-f32 views and
-// `{ buffer, f32, u32 }` wrappers whose u32 holds >= 128 words) and keep the
-// v1 slot readers strictly on 80-word records.
+// M492 (S6-5d): StyleRecord v2 (128-word rows from the kernel-style resolver
+// `resolveNode` / `resolvePseudo` / `getStyleRecordV2`) is the only record
+// shape read here. The v1 80-word slot readers were deleted: a v1 record has
+// no v2 row, so every record reader below yields its documented non-v1
+// default (null / black) instead of reading v1 slots. Accept every v2 row
+// shape the contract emits (Uint32Array, ArrayBuffer, non-f32 views and
+// `{ buffer, f32, u32 }` wrappers whose u32 holds >= 128 words).
 function styleRecordV2WordsOf(value) {
   if (!value || typeof value !== 'object') return null;
   try {
@@ -2541,29 +2542,51 @@ export function isStyleRecord(v) {
     && Boolean(v.f32) && Boolean(v.u32);
 }
 
+// M492 (S6-5d): true only for a StyleRecord value — a 128-word v2 row or a
+// legacy 80-word v1 record (wrapper `{buffer,f32,u32}`, ArrayBuffer or typed
+// array). Plain objects, Maps and arrays are resolved-style values and must
+// pass straight to normalizeResolved / normalizeResolvedPlain like before.
+function isStyleRecordValue(raw) {
+  if (!raw || typeof raw !== 'object') return false;
+  if (raw instanceof Map || Array.isArray(raw)) return false;
+  if (styleRecordV2WordsOf(raw) !== null) return true;
+  if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) return true;
+  return raw.buffer instanceof ArrayBuffer && Boolean(raw.f32) && Boolean(raw.u32);
+}
+
+// M492: resolve the StyleRecord v2 row for a node from any resolver shape.
+// `raw` is a StyleRecord value returned by resolveNode() (a v2 row or a
+// legacy v1 80-word record). A v1 record is never read: the row comes from
+// `resolver.getStyleRecordV2(node)` or the resolver cache entry's
+// `styleRecordV2` when present; otherwise null (documented non-v1 default).
+function styleRecordV2RowFromResolver(resolver, node, raw) {
+  if (styleRecordV2WordsOf(raw) !== null) return raw;
+  if (resolver && typeof resolver === 'object' && typeof resolver.getStyleRecordV2 === 'function') {
+    try {
+      const row = resolver.getStyleRecordV2(node);
+      if (styleRecordV2WordsOf(row) !== null) return row;
+    } catch (_v2RowError) {
+      // fall through to the resolver cache entry
+    }
+  }
+  const entry = readResolverEntry(resolver, node);
+  if (entry && styleRecordV2WordsOf(entry.styleRecordV2) !== null) return entry.styleRecordV2;
+  return null;
+}
+
+// M492: v2-only record color formatter. A non-v2 input (including a legacy
+// 80-word v1 record) yields the documented CSS initial black `rgb(0, 0, 0)`.
 export function formatRecordColor(rec) {
   const words = styleRecordV2WordsOf(rec);
-  if (words) {
-    const chan = (word) => {
-      const v = readV2F32Word(words, word);
-      return Number.isFinite(v) ? Math.round(clamp01(v) * 255) : 0;
-    };
-    const r = chan(STYLE_V2_PAINT_WORD.COLOR_R);
-    const g = chan(STYLE_V2_PAINT_WORD.COLOR_G);
-    const b = chan(STYLE_V2_PAINT_WORD.COLOR_B);
-    let a = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_A);
-    a = Number.isFinite(a) ? clamp01(a) : 1;
-    if (a >= 0.9995) return `rgb(${r}, ${g}, ${b})`;
-    return `rgba(${r}, ${g}, ${b}, ${fmtNum(a)})`;
-  }
-  const chan = (slot) => {
-    const v = readStyleF32(rec, slot);
+  if (!words) return 'rgb(0, 0, 0)';
+  const chan = (word) => {
+    const v = readV2F32Word(words, word);
     return Number.isFinite(v) ? Math.round(clamp01(v) * 255) : 0;
   };
-  const r = chan(STYLE_U32.COLOR_R);
-  const g = chan(STYLE_U32.COLOR_G);
-  const b = chan(STYLE_U32.COLOR_B);
-  let a = readStyleF32(rec, STYLE_U32.COLOR_A);
+  const r = chan(STYLE_V2_PAINT_WORD.COLOR_R);
+  const g = chan(STYLE_V2_PAINT_WORD.COLOR_G);
+  const b = chan(STYLE_V2_PAINT_WORD.COLOR_B);
+  let a = readV2F32Word(words, STYLE_V2_PAINT_WORD.COLOR_A);
   a = Number.isFinite(a) ? clamp01(a) : 1;
   if (a >= 0.9995) return `rgb(${r}, ${g}, ${b})`;
   return `rgba(${r}, ${g}, ${b}, ${fmtNum(a)})`;
@@ -2745,15 +2768,14 @@ export function resolvedCustomScopeFor(node, resolveStyle) {
 export function normalizeResolved(raw) {
   if (raw === null || raw === undefined) return null;
   const v2Words = styleRecordV2WordsOf(raw);
-  if (v2Words || isStyleRecord(raw)) {
+  if (v2Words) {
+    // M492 (S6-5d): v2 rows are the sole record source; a legacy 80-word v1
+    // record falls through to the plain-object path below (no presentation
+    // props -> null), never a v1 slot read.
     const out = { color: formatRecordColor(raw) };
-    let op;
-    if (v2Words) {
-      op = (v2Words[STYLE_V2_WORD.OPACITY_KIND] >>> 0) === STYLE_V2_KIND.scalar.value
-        ? readV2F32Word(v2Words, STYLE_V2_WORD.OPACITY_VALUE)
-        : 1;
-    } else {
-      op = readStyleF32(raw, STYLE_U32.OPACITY);
+    let op = 1;
+    if ((v2Words[STYLE_V2_WORD.OPACITY_KIND] >>> 0) === STYLE_V2_KIND.scalar.value) {
+      op = readV2F32Word(v2Words, STYLE_V2_WORD.OPACITY_VALUE);
     }
     out.opacity = fmtNum(clamp01(Number.isFinite(op) ? op : 1));
     out[RECORD_NORMALIZED] = true;
@@ -2997,7 +3019,15 @@ export function resolveStyleFor(node, resolveStyle, knownInlineDecls) {
     } catch {
       return null;
     }
-    const base = normalizeResolved(raw);
+    // M492 (S6-5d): a StyleRecord return reads the resolver's v2 row
+    // (returned v2 row, else getStyleRecordV2 / cache entry styleRecordV2).
+    // A legacy v1 80-word record is never slot-read: no v2 row -> null base
+    // and the entry's effective map wins. Plain-object and Map returns are
+    // resolved-style values and normalize directly, exactly as before.
+    const baseInput = isStyleRecordValue(raw)
+      ? styleRecordV2RowFromResolver(resolveStyle, node, raw)
+      : raw;
+    const base = normalizeResolved(baseInput);
     const entry = readResolverEntry(resolveStyle, node);
     // M22 hot-path: one resolver-candidate walk serves both the resets
     // and direct-cascade passes (previously collectResolverCandidates ran
@@ -3451,18 +3481,13 @@ function recordLengthPxFromUnit(unit, value, rootFontSize) {
 }
 
 export function recordLengthPx(record, unitSlot, rootFontSize) {
-  if (styleRecordV2WordsOf(record) !== null) {
-    // M466: v2 rows address lengths by named word pairs; a v1 slot index has
-    // no v2 meaning, so fail soft instead of reading unrelated words.
-    return null;
-  }
-  let unit;
-  let value;
-  try {
-    unit = readStyleU32(record, unitSlot);
-    value = readStyleF32(record, unitSlot + 1);
-  } catch { return null; }
-  return recordLengthPxFromUnit(unit, value, rootFontSize);
+  // M492 (S6-5d): v1 slot reads are gone. A v2 row addresses lengths by named
+  // word pairs (widthUnitValueOf), and a legacy v1 slot index has no v2
+  // meaning, so this helper fails soft (null) for every record shape.
+  void record;
+  void unitSlot;
+  void rootFontSize;
+  return null;
 }
 
 // M466: v2 length unit tags (STYLE_V2_UNIT) -> legacy v1 UNIT codes so the
@@ -3485,24 +3510,18 @@ function legacyUnitFromV2Unit(unit) {
 }
 
 function widthUnitValueOf(record) {
+  // M492 (S6-5d): only v2 rows carry readable length words; legacy v1 records
+  // yield null (documented non-v1 default) instead of v1 slot reads.
   const words = styleRecordV2WordsOf(record);
-  if (words) {
-    return {
-      unit: legacyUnitFromV2Unit(words[STYLE_V2_WORD.WIDTH_UNIT]),
-      value: readV2F32Word(words, STYLE_V2_WORD.WIDTH_VALUE),
-    };
-  }
-  let unit;
-  let value;
-  try {
-    unit = readStyleU32(record, STYLE_U32.WIDTH_U);
-    value = readStyleF32(record, STYLE_U32.WIDTH_U + 1);
-  } catch { return null; }
-  return { unit, value };
+  if (!words) return null;
+  return {
+    unit: legacyUnitFromV2Unit(words[STYLE_V2_WORD.WIDTH_UNIT]),
+    value: readV2F32Word(words, STYLE_V2_WORD.WIDTH_VALUE),
+  };
 }
 
 export function cssWidthFromRaw(raw, rootFontSize) {
-  if (styleRecordV2WordsOf(raw) !== null || isStyleRecord(raw)) {
+  if (styleRecordV2WordsOf(raw) !== null) {
     const width = widthUnitValueOf(raw);
     if (!width) return null;
     if (width.unit === UNIT.AUTO || width.unit === UNIT.NONE) return null;
@@ -3583,7 +3602,7 @@ export function svgCssWidthPxOf(node, options = {}) {
     try {
       if (typeof resolveStyle === 'function') {
         raw = resolveStyle(node);
-        if (isStyleRecord(raw) || isStyleRecordV2(raw)) {
+        if (isStyleRecordV2(raw)) {
           const ch = cssWidthRecordChannel(raw);
           if (ch) channels.push(ch);
         } else if (raw && typeof raw === 'object') {
@@ -3592,7 +3611,15 @@ export function svgCssWidthPxOf(node, options = {}) {
       }
       else if (typeof resolveStyle.resolveNode === 'function') {
         raw = resolveStyle.resolveNode(node);
-        if (raw === null || raw === undefined) {
+        if (isStyleRecordValue(raw)) {
+          const v2Row = styleRecordV2RowFromResolver(resolveStyle, node, raw);
+          if (v2Row !== null) {
+            const ch = cssWidthRecordChannel(v2Row);
+            if (ch) channels.push(ch);
+          }
+          // Legacy v1 record with no v2 row contributes no width channel
+          // (no v1 slot reads).
+        } else if (raw === null || raw === undefined) {
           // The live bridge returns the record from the assembly node; a
           // resolver without a paired entry may still expose the width
           // through its cascaded effective map.
@@ -3603,15 +3630,12 @@ export function svgCssWidthPxOf(node, options = {}) {
               channels.push({ kind: 'string', value: v });
             }
           }
-        } else if (isStyleRecord(raw) || isStyleRecordV2(raw)) {
-          const ch = cssWidthRecordChannel(raw);
-          if (ch) channels.push(ch);
         } else if (raw && typeof raw === 'object') {
           pushRawWidthChannels(channels, raw);
         }
       } else if (typeof resolveStyle.get === 'function') {
         raw = resolveStyle.get(node);
-        if (isStyleRecord(raw) || isStyleRecordV2(raw)) {
+        if (isStyleRecordV2(raw)) {
           const ch = cssWidthRecordChannel(raw);
           if (ch) channels.push(ch);
         }
