@@ -18,6 +18,15 @@ export const LAYOUT_ENGINE_SOURCE = RUST_LAYOUT_SOURCE;
 
 export const LAYOUT_ENGINE_NAME = 'air-layout';
 
+// Style-kernel resolver faults must fail the layout pass instead of degrading
+// to a missing side-table snapshot. Name/code check keeps this module free of
+// air-style kernel imports.
+function isStyleKernelResolverError(error) {
+  if (!error || typeof error !== 'object') return false;
+  if (error.name === 'StyleKernelResolverError') return true;
+  return typeof error.code === 'string' && error.code.startsWith('STYLE_KERNEL_');
+}
+
 /**
  * wasm 适配器接口（保留）。返回对接 Rust ABI v2 的布局引擎。
  * @param {{ wasmBytes?: any, WebAssemblyModule?: object, getStyleRecord?: Function, styleOf?: Function, measureTextRun?: Function, getFlexBasis?: Function, getGridStyle?: Function, getRootFontSize?: Function, rootFontSize?: number, getMarginAuto?: Function, getVerticalAlign?: Function, getAspectRatio?: Function, getIntrinsicSize?: Function, getPseudoStyle?: Function, getPseudoBox?: Function, getPseudoContent?: Function, getTableStyle?: Function, getTableSpan?: Function }} [options]
@@ -598,11 +607,17 @@ export function createLayoutEngine(options = {}) {
   function sideTablesV2Of(callOptions) {
     const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
     if (typeof safeGet(co, 'getStyleRecordV2SideTables') === 'function') {
-      try { return co.getStyleRecordV2SideTables() || null; } catch (_e) { return null; }
+      try { return co.getStyleRecordV2SideTables() || null; } catch (_e) {
+        if (isStyleKernelResolverError(_e)) throw _e;
+        return null;
+      }
     }
     if (safeGet(co, 'sideTablesV2') !== undefined) return safeGet(co, 'sideTablesV2') || null;
     if (typeof safeGet(opts, 'getStyleRecordV2SideTables') === 'function') {
-      try { return opts.getStyleRecordV2SideTables() || null; } catch (_e) { return null; }
+      try { return opts.getStyleRecordV2SideTables() || null; } catch (_e) {
+        if (isStyleKernelResolverError(_e)) throw _e;
+        return null;
+      }
     }
     return safeGet(opts, 'sideTablesV2') || null;
   }
