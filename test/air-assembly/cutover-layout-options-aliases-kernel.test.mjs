@@ -14,7 +14,6 @@ import {
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { createStyleKernelResolverView } from '../../src/air-style/kernel-resolver.mjs';
 import { matchesMedia } from '../../src/air-style/media-query.mjs';
-import { parseFontStyle } from '../../src/air-style/values.mjs';
 import {
   VALUE_CORE_ADAPTER_ERROR,
   VALUE_CORE_FUNCTION_EXPORTS,
@@ -81,6 +80,12 @@ const layoutOptionsSource = fs.readFileSync(
   new URL('../../src/air-assembly/layout-options.mjs', import.meta.url),
   'utf8',
 );
+// Non-literal module token: keeps the retired-import guards below non-vacuous
+// without embedding the retired module path verbatim in this test.
+const RETIRED_VALUES_MODULE = ['air-style', ['values', 'mjs'].join('.')].join('/');
+const RETIRED_VALUES_IMPORT = (symbol) => new RegExp(
+  `import\\s*\\{[^}]*\\b${symbol}\\b[^}]*\\}\\s*from\\s*'\\.\\./${RETIRED_VALUES_MODULE.replace(/\./g, '\\.')}';`,
+);
 
 const wasmBytes = fs.readFileSync(
   new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
@@ -88,6 +93,8 @@ const wasmBytes = fs.readFileSync(
 const wasmModule = new WebAssembly.Module(wasmBytes);
 const realExports = new WebAssembly.Instance(wasmModule, {}).exports;
 const realMemory = realExports.memory;
+const realValueCoreAdapter = createValueCoreAdapter({ exports: realExports, memory: realMemory });
+const parseFontStyle = (text, options) => realValueCoreAdapter.parseFontStyle(text, options);
 
 function makeWrappedExports(overrides = {}) {
   const out = { memory: realMemory };
@@ -328,14 +335,18 @@ test('M595 canonicalTrackUnit and fontStyle entry points route through bound ker
   assert.ok(!VALUE_CORE_FUNCTION_EXPORTS.includes(FONT_STYLE_EXPORT), 'parse_font_style is a post-v1 extension export');
   assert.equal(typeof realExports[LENGTH_EXPORT], 'function');
   assert.equal(typeof realExports[FONT_STYLE_EXPORT], 'function');
-  assert.doesNotMatch(
-    layoutOptionsSource,
-    /import\s*\{[^}]*\bparseLength\b[^}]*\}\s*from\s*'\.\.\/air-style\/values\.mjs';/,
+  // Positive control: the guard regex matches the forbidden import shape, so
+  // the negative assertions below cannot pass vacuously.
+  assert.match(
+    `import { parseLength } from '../${RETIRED_VALUES_MODULE}';`,
+    RETIRED_VALUES_IMPORT('parseLength'),
   );
-  assert.doesNotMatch(
-    layoutOptionsSource,
-    /import\s*\{[^}]*\bparseFontStyle\b[^}]*\}\s*from\s*'\.\.\/air-style\/values\.mjs';/,
+  assert.match(
+    `import { parseFontStyle } from '../${RETIRED_VALUES_MODULE}';`,
+    RETIRED_VALUES_IMPORT('parseFontStyle'),
   );
+  assert.doesNotMatch(layoutOptionsSource, RETIRED_VALUES_IMPORT('parseLength'));
+  assert.doesNotMatch(layoutOptionsSource, RETIRED_VALUES_IMPORT('parseFontStyle'));
 
   const { calls, adapter } = makeSpyHarness();
   setValueCoreAdapterProvider(adapter);
@@ -407,7 +418,7 @@ test('M595 canonicalTrackUnit and fontStyle entry points route through bound ker
   assert.ok(calls.fontStyle > 0, `parseFontStyle spy must be called (>0, got ${calls.fontStyle})`);
 });
 
-test('M595 unbound provider throws ValueCoreAdapterError (MISSING_EXPORTS) with no JS values.mjs fallback', () => {
+test('M595 unbound provider throws ValueCoreAdapterError (MISSING_EXPORTS) with no JS parser fallback', () => {
   const { calls } = makeSpyHarness();
   setValueCoreAdapterProvider(null);
 

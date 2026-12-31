@@ -23,7 +23,9 @@ const valueCoreAdapter = createValueCoreAdapter({
   memory: valueCoreInstance.exports.memory,
 });
 const priorValueCoreProvider = getValueCoreAdapterProvider();
-setValueCoreAdapterProvider(valueCoreAdapter);
+test.before(() => {
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
 test.after(() => {
   setValueCoreAdapterProvider(priorValueCoreProvider);
 });
@@ -33,7 +35,7 @@ const {
   ELEMENT_FILTER_ERROR_CODES,
   computeElementFilterRegion,
 } = await import(srcModuleUrl('filter-exec.mjs'));
-const { parseFilterList } = await import('../../src/air-style/values.mjs');
+const parseFilterList = (text, options) => valueCoreAdapter.parseFilterList(text, options);
 const { shaderSources, computeDropShadowComposite } = await import(srcModuleUrl('blur.mjs'));
 
 // Mission M975: drop-shadow must paint a blurred, OFFSET silhouette of the
@@ -125,18 +127,18 @@ function expectedShadowViewport(cssRegion, dx, dy) {
   ];
 }
 
-test('m975: values.mjs parseFilterList shape feeds filter-exec geometry (golden rgba)', () => {
+test('m975: kernel parseFilterList shape feeds filter-exec geometry (golden rgba)', () => {
   const parsed = parseFilterList('drop-shadow(0px 6px 0px rgba(244,196,77,0.35))');
   assert.equal(parsed.length, 1);
   assert.equal(parsed[0].type, 'drop-shadow');
   assert.equal(parsed[0].offsetX, 0);
   assert.equal(parsed[0].offsetY, 6);
   assert.equal(parsed[0].blur, 0);
-  // values.mjs parseColor emits 0..1 floats (244/255 etc.), alpha verbatim.
+  // Kernel colour records emit 0..1 f32 channels (244/255 etc.), alpha verbatim.
   approxArray(
     [parsed[0].color.r, parsed[0].color.g, parsed[0].color.b, parsed[0].color.a],
-    [244 / 255, 196 / 255, 77 / 255, 0.35],
-    1e-9,
+    GOLDEN_COLOR_F32,
+    1e-12,
     'parseFilterList colour',
   );
   // The resolver hands this record on as functions[].value (M851 shape);
@@ -148,7 +150,7 @@ test('m975: values.mjs parseFilterList shape feeds filter-exec geometry (golden 
   assert.equal(geo.shadows[0].dx, 0);
   assert.equal(geo.shadows[0].dy, 6);
   assert.equal(geo.shadows[0].blur, 0);
-  approxArray(geo.shadows[0].color, [244 / 255, 196 / 255, 77 / 255, 0.35], 1e-9, 'golden shadow color');
+  approxArray(geo.shadows[0].color, GOLDEN_COLOR_F32, 1e-12, 'golden shadow color');
 });
 
 test('m975: positive offsetY moves the shadow DOWN (GL viewport y decreases), positive offsetX moves right', () => {
