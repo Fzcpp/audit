@@ -468,6 +468,30 @@ test('rasterize forwards real kernel class color/opacity rules into markup (P1-4
   }
 });
 
+// StyleRecord v2 has no SVG fill/stroke carrier word, so rasterize cannot
+// forward stylesheet fill/stroke paints yet (same documented carrier gap as
+// m566/m674). Kept as an honest todo so the gap stays visible.
+test('rasterize forwards real kernel class fill/stroke rules into markup (P1-4)', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG fill/stroke 槽位（同 m566）' }, async () => {
+  const doc = makeDoc();
+  const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path class="icon" d="M0 0" fill="red"/></svg>');
+  const h = createKernelTestHarness([
+    { selector: '.icon', declarations: { fill: '#00ff00', stroke: '#0000ff' } },
+  ]);
+  try {
+    h.resolveTree(svg, { viewport: { width: 1000, height: 800 } });
+    const { decodeImage, calls } = fakeDecoder();
+    const cache = createSvgRasterCache({ decodeImage });
+
+    await cache.rasterize(svg, { resolveStyle: h.kernel });
+    assert.equal(calls.length, 1);
+    const markup = decodeURIComponent(calls[0].slice('data:image/svg+xml;charset=utf-8,'.length));
+    assert.match(markup, /<path class="icon" d="M0 0" fill="#00ff00" stroke="#0000ff"/);
+    assert.doesNotMatch(markup, /fill="red"/);
+  } finally {
+    h.dispose();
+  }
+});
+
 test('P2-2: rasterize wraps unpaired surrogates in SERIALIZE_FAILED SvgRasterError', async () => {
   const doc = makeDoc();
   const lone = String.fromCharCode(0xd800);

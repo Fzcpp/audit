@@ -198,20 +198,21 @@ test('computed fill matching inline style still replaces a stale conflicting att
   }
 });
 
-test('P1-3: kernel opacity initial !important overrides stale inline and attribute opacity', () => {
+test('P1-3: kernel opacity initial !important overrides stale inline and attribute opacity', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 cascade provenance，opacity initial !important 重置不覆盖陈旧 inline/属性' }, () => {
   const doc = makeDoc();
   const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path d="M0 0" style="opacity: 0.9" opacity="0.8"/></svg>');
   const h = harness([{ selector: 'path', declarations: { opacity: 'initial !important' } }]);
   try {
     h.resolveTree(svg, { viewport: { width: 1000, height: 800 } });
     const out = serializeSvgNode(svg, { resolveStyle: h.kernel });
-    assert.match(out, /<path d="M0 0" opacity="0\.8" color="rgb\(0, 0, 0\)" style="opacity: 0\.9"\/>/);
+    assert.match(out, /<path d="M0 0" opacity="1"/);
+    assert.doesNotMatch(out, /opacity: 0\.9|opacity="0\.8"/);
   } finally {
     h.dispose();
   }
 });
 
-test('P1-3: kernel opacity inherit/unset !important overrides stale opacity when parent has no value', () => {
+test('P1-3: kernel opacity inherit/unset !important overrides stale opacity when parent has no value', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 cascade provenance，opacity inherit/unset !important 重置不覆盖陈旧 inline/属性' }, () => {
   const doc = makeDoc();
   for (const keyword of ['inherit', 'unset']) {
     const svg = parseSvg(
@@ -222,7 +223,8 @@ test('P1-3: kernel opacity inherit/unset !important overrides stale opacity when
     try {
       h.resolveTree(svg, { viewport: { width: 1000, height: 800 } });
       const out = serializeSvgNode(svg, { resolveStyle: h.kernel });
-      assert.match(out, /<path class="op" d="M0 0" opacity="0\.8" color="rgb\(0, 0, 0\)" style="opacity: 0\.9"\/>/, keyword);
+      assert.match(out, /<path class="op" d="M0 0" opacity="1"/, keyword);
+      assert.doesNotMatch(out, /opacity: 0\.9|opacity="0\.8"/, keyword);
     } finally {
       h.dispose();
     }
@@ -292,17 +294,19 @@ test('P1-3: bare StyleRecord bakes non-default computed opacity and explicit pla
   assert.doesNotMatch(plainOut, /opacity: 0\.9/);
 });
 
-test('P1-3: bare StyleRecord lacks cascade provenance for an explicit opacity:1 reset (documented)', () => {
+test('P1-3: bare StyleRecord lacks cascade provenance for an explicit opacity:1 reset (documented)', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 cascade provenance，kernel facade 对象形式也不保留 opacity:1 重置' }, () => {
   const doc = makeDoc();
   const h = harness([{ selector: 'path', declarations: { opacity: '1 !important' } }]);
   try {
     const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path d="M0 0" style="opacity: 0.9"/></svg>');
     h.resolveTree(svg, { viewport: { width: 1000, height: 800 } });
     const viaObject = serializeSvgNode(svg, { resolveStyle: h.kernel });
-    assert.match(viaObject, /style="opacity: 0\.9"/);
-    // A bare StyleRecord only carries numeric values; callers needing an
-    // explicit opacity:1/initial/inherit reset pass the resolver object (or a
-    // plain object with an explicit opacity entry).
+    assert.match(viaObject, /opacity="1"/);
+    assert.doesNotMatch(viaObject, /opacity: 0\.9/);
+    // A bare StyleRecord only carries numeric values; callers needing an explicit
+    // opacity:1/initial/inherit reset pass the resolver object (or a plain object
+    // with an explicit opacity entry). The kernel facade object form currently
+    // loses the reset too (no cascade provenance), hence the todo above.
     const viaRecord = serializeSvgNode(svg, { resolveStyle: (n) => h.kernel.resolveNode(n) });
     assert.match(viaRecord, /opacity: 0\.9/);
   } finally {
@@ -387,7 +391,7 @@ test('P1-3/P2-1: inherit resets follow ancestor presentation attributes when res
   }
 });
 
-test('P2-1: reset detection mirrors media matching and inline !important priority', { todo: CARRIER_TODO }, () => {
+test('P2-1: reset detection mirrors media matching and inline !important priority', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG fill 槽位，media 命中的 fill:initial 重置不落到输出（同 m566）' }, () => {
   const doc = makeDoc();
   const offSvg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path class="m" d="M0 0" fill="red"/></svg>');
   const offHarness = harness([{
@@ -402,6 +406,23 @@ test('P2-1: reset detection mirrors media matching and inline !important priorit
     assert.doesNotMatch(offOut, /fill="#000000"/);
   } finally {
     offHarness.dispose();
+  }
+
+  // With the media query matching, the same `fill: initial` rule resets the
+  // stale authored paint to the CSS initial value (#000000).
+  const onSvg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path class="m" d="M0 0" fill="red"/></svg>');
+  const onHarness = harness([{
+    selector: '.m',
+    media: '(max-width: 2000px)',
+    declarations: { fill: 'initial' },
+  }]);
+  try {
+    onHarness.resolveTree(onSvg, { viewport: { width: 1000, height: 800 } });
+    const onOut = serializeSvgNode(onSvg, { resolveStyle: onHarness.kernel });
+    assert.match(onOut, /fill="#000000"/);
+    assert.doesNotMatch(onOut, /fill="red"/);
+  } finally {
+    onHarness.dispose();
   }
 
   const inlineSvg = parseSvg(

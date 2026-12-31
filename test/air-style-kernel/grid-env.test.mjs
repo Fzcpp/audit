@@ -31,7 +31,6 @@ import { SIDE_TABLE_KIND, SIDE_TABLE_REF_WORD } from '../../src/air-contracts/st
 import { encodeUst1, decodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import {
   STYLE_V2_PAINT_WORD,
-  getStyleRecordV2Interner,
 } from '../../src/air-style/style-record-v2-emit.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 import { encodeTree, elementNodeIndices, TREE_FLAG_SAFE_AREA_INSETS } from './tree-encode.mjs';
@@ -57,39 +56,6 @@ function rulesToApr1(rules) {
     };
   });
   return encodePrecompiledRules({ version: 1, rules: tableRules });
-}
-
-function tablesWithPools(tables) {
-  const interner = getStyleRecordV2Interner(tables);
-  return {
-    ...tables,
-    resources: [...interner.resources.keys()],
-    fontFamilies: [...interner.fontFamilies.keys()],
-    keyframes: [...interner.keyframes.keys()],
-    properties: [...interner.properties.keys()],
-    gridLineNames: [...interner.gridLineNames.keys()],
-  };
-}
-
-function f32RoundDeep(value) {
-  if (typeof value === 'number') {
-    const rounded = Math.fround(value);
-    return rounded === 0 ? 0 : rounded;
-  }
-  if (Array.isArray(value)) return value.map(f32RoundDeep);
-  if (value && typeof value === 'object') {
-    const out = {};
-    for (const key of Object.keys(value)) out[key] = f32RoundDeep(value[key]);
-    return out;
-  }
-  return value;
-}
-
-function rev0Projection(words) {
-  const projected = new Uint32Array(words);
-  projected[0] = 0;
-  for (let word = 120; word < 128; word += 1) projected[word] = 0;
-  return projected;
 }
 
 // Mirrors the Rust UST1 conversion with the M236 fifth `gridLineNames`
@@ -284,7 +250,7 @@ const GRID_RULES = [
   },
 ];
 
-test('M236 gridTracks parity: track lists, placements, auto tracks, flags and line names', async () => {
+test('M236 gridTracks resolved parity: track lists, placements, auto tracks, flags and line names', async () => {
   const { run, byClass } = await runParity(GRID_RULES);
   assertRecordResolved(run, byClass);
   assert.deepEqual(
@@ -507,7 +473,7 @@ const ENV_RULES = [
   { selector: '.e-unused', declarations: { '--x': 'env(unknown-var, 12px)', color: '#ff0000' } },
 ];
 
-test('M236 env() parity with AST1 safe-area insets: resolve-time vs emit-time semantics', async () => {
+test('M236 env() resolved parity with AST1 safe-area insets: resolve-time vs emit-time semantics', async () => {
   // e-bgsize fails closed (error 1: percentage calc with env has no rev-0
   // numeric slot); split it out so the remaining nodes compare.
   const rules = ENV_RULES.filter((r) => r.selector !== '.e-bgsize');

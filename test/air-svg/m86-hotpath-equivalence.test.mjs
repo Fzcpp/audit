@@ -352,6 +352,28 @@ test('M86 kernel cascade output is unchanged after the round-3 reads', () => {
   }
 });
 
+// StyleRecord v2 has no SVG fill word: a stylesheet `fill` declaration is not
+// representable on the kernel-only path (same documented carrier gap as
+// m566), so the authored attribute stays. Kept as an honest todo until a
+// kernel SVG paint carrier exists.
+test('M86 kernel cascade bakes a stylesheet fill declaration', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 SVG fill 槽位（同 m566）' }, () => {
+  const doc = makeDoc();
+  const host = doc.createElement('div');
+  host.innerHTML = '<svg viewBox="0 0 24 24"><path class="paint-me" d="M0 0 L4 4"/></svg>';
+  doc.body.appendChild(host);
+  const h = createKernelTestHarness([
+    { selector: '.paint-me', declarations: { fill: '#00ff00', opacity: '0.5', color: 'red' } },
+  ]);
+  try {
+    h.resolveTree(host.firstChild, { viewport: { width: 1000, height: 800 } });
+    const out = serializeSvgNode(host.firstChild, { width: 24, height: 24, resolveStyle: h.kernel });
+    assert.match(out, /fill="#00ff00"/);
+    assert.match(out, /opacity="0\.5"/);
+  } finally {
+    h.dispose();
+  }
+});
+
 test('M86 source invariants hold (fused scan, shared clean, entries guard)', () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const srcDir = join(here, '../../src/air-svg');
