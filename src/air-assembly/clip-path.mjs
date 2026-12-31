@@ -1512,15 +1512,16 @@ function referenceBoxForKernelEmpty(clipPath, normalizedBox, resolvedCtx, contex
 }
 
 function resolveClippedWithKernel(activeKernel, clipPath, normalizedBox, context, resolvedCtx, boxSource) {
+  const boxArg = boxSource && typeof boxSource === 'object' ? boxSource : normalizedBox;
   if (activeKernel.kernelFirst === true) {
-    const uncovered = kernelUncoveredReasonForRecord(clipPath, resolvedCtx, boxSource);
+    const uncovered = kernelUncoveredReasonForRecord(clipPath, resolvedCtx, boxArg);
     if (uncovered !== null) {
-      return resolveJsOracleShape(clipPath, normalizedBox, resolvedCtx, context, boxSource);
+      return resolveJsOracleShape(clipPath, normalizedBox, resolvedCtx, context, boxArg);
     }
   }
   let kernelShape;
   try {
-    kernelShape = activeKernel.resolveClipPath(clipPath, normalizedBox, context);
+    kernelShape = activeKernel.resolveClipPath(clipPath, boxArg, context);
   } catch (error) {
     const classified = classifyKernelThrown(error);
     if (classified.kind === 'fault') throw classified.error;
