@@ -22,12 +22,17 @@
 // the stub-assembly tests pin the forwarded options / injected viewport,
 // and the real-assembly tests pin sampled opacity / resolved padding.
 
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { lookupPseudoBox } from '../../src/air-layout/rust-layout.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import {
   createFakeEnv,
   createFakeHost,
@@ -43,6 +48,24 @@ const BASE = 'https://games.test/game/index.html';
 const DOM_HTML = '<html><body><div id="box">hi</div></body></html>';
 const WASM = readFontShaperWasm();
 const CORE_WASM = readCoreWasm();
+
+// Offline CSS baking (bakeCssTextsToPrecompiledTable) parses @keyframes
+// through the bound value core adapter (no JS fallback after VALCUT); bind
+// the real dist-v5 core like app boot does.
+const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
+const PRIOR_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+
+before(() => {
+  setValueCoreAdapterProvider(VALUE_CORE_ADAPTER);
+});
+
+after(() => {
+  setValueCoreAdapterProvider(PRIOR_VALUE_CORE_PROVIDER ?? null);
+});
 
 function extractStyleTexts(html) {
   const out = [];

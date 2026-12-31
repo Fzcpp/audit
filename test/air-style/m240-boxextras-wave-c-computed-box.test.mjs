@@ -16,10 +16,17 @@
 //   backgroundLayers clip, animations entries);
 // - a declared transform exposes the CSS default center origin;
 // - buildStyleRecordV2FromComputed ignores a legacy `boxExtras` snapshot.
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import {
   STYLE_V2_SIDE_REF,
   STYLE_V2_UNIT,
@@ -47,6 +54,29 @@ import {
 } from '../../src/air-style/style-record-v2-emit.mjs';
 
 const VP = { width: 400, height: 300 };
+
+// The v2 emitter serializes length values through the bound value core
+// adapter (parseLength, no JS fallback after VALCUT); bind the real dist-v5
+// core like app boot does.
+const CORE_V5_INSTANCE = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  )))),
+  {},
+);
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
+const PRIOR_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+
+before(() => {
+  setValueCoreAdapterProvider(VALUE_CORE_ADAPTER);
+});
+
+after(() => {
+  setValueCoreAdapterProvider(PRIOR_VALUE_CORE_PROVIDER ?? null);
+});
 
 const RICH_DECLS = {
   width: '120px',

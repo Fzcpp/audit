@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { test, after, before } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -39,6 +39,11 @@ import {
 import { bakeGameSiteRulesSync } from '../../tools/air-compiler/bake-rules.mjs';
 import { decodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { decodeFontAsset } from '../../tools/font-asset-bake/font-asset-format.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -47,6 +52,29 @@ const BUILDER = path.join(AUDIT_ROOT, 'tools', 'browser-adapter', 'build-game-ad
 // the single-core builder never copies or references them.
 const LEGACY_LAYOUT_DIST = 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm';
 const LEGACY_SHAPER_DIST = 'crates/audit-font-shaper/dist/audit_font_shaper.wasm';
+
+// The prebake path (bakeGameSiteRulesSync) parses @keyframes through the bound
+// value core adapter (no JS fallback after VALCUT); bind the real dist-v5 core
+// like the offline compiler entry does.
+const CORE_V5_INSTANCE = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(fs.readFileSync(
+    path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm'),
+  ))),
+  {},
+);
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
+const PRIOR_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+
+before(() => {
+  setValueCoreAdapterProvider(VALUE_CORE_ADAPTER);
+});
+
+after(() => {
+  setValueCoreAdapterProvider(PRIOR_VALUE_CORE_PROVIDER ?? null);
+});
 
 function writeText(fileAbs, text) {
   fs.mkdirSync(path.dirname(fileAbs), { recursive: true });
