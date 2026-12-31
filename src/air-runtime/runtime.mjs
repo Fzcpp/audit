@@ -290,6 +290,7 @@ import { readV2F32 } from './style-record-v2-normalize.mjs';
 import { DIRTY } from '../air-contracts/vnode-contract.mjs';
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 import { parseAnimationShorthand } from '../air-style/values.mjs';
+import { ValueCoreAdapterError, resolveValueCoreAdapter } from '../air-style/value-core-adapter.mjs';
 import { attachResolvedClipPath } from '../air-assembly/clip-path.mjs';
 import { createDiagnosticsCollector } from './diagnostics.mjs';
 import {
@@ -2183,10 +2184,14 @@ export function createAirRuntime(deps) {
     if (!base) {
       if (!style || typeof style.animation !== 'string' || !style.animation.trim()) return [];
       try {
-        const parsed = parseAnimationShorthand(style.animation);
+        const adapter = resolveValueCoreAdapter();
+        const parsed = adapter !== null
+          ? adapter.parseAnimationShorthand(style.animation)
+          : parseAnimationShorthand(style.animation);
         if (parsed === null) return [];
         base = Array.isArray(parsed) ? parsed : [parsed];
-      } catch (_parseError) {
+      } catch (parseError) {
+        if (parseError instanceof ValueCoreAdapterError) throw parseError;
         return [];
       }
     }
