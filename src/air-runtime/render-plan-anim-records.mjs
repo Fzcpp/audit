@@ -20,6 +20,7 @@ import {
   splitValueTokens,
 } from '../air-style/values.mjs';
 import { parseTransform as parseCssTransform } from '../air-style/resolver.mjs';
+import { ValueCoreAdapterError, resolveValueCoreAdapter } from '../air-style/value-core-adapter.mjs';
 import {
   clamp01,
   copyStyleV2Meta,
@@ -498,8 +499,19 @@ function parseAnimatedTransform(raw, ctx) {
   if (!text || text.toLowerCase() === 'none') return IDENTITY_MATRIX.slice();
   let parsed = null;
   try {
-    parsed = parseCssTransform(text, ctx);
-  } catch (_transformError) {
+    const adapter = resolveValueCoreAdapter();
+    if (adapter !== null) {
+      const transformCtx = ctx && typeof ctx === 'object' ? ctx : {};
+      parsed = adapter.parseTransform(text, {
+        parentFontSize: transformCtx.parentFontSize,
+        rootFontSize: transformCtx.rootFontSize,
+        viewport: transformCtx.viewport,
+      });
+    } else {
+      parsed = parseCssTransform(text, ctx);
+    }
+  } catch (transformError) {
+    if (transformError instanceof ValueCoreAdapterError) throw transformError;
     return null;
   }
   return normalizeMatrix(parsed);
