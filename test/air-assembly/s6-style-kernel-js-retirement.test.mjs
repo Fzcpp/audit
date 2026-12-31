@@ -9,8 +9,9 @@
 // 2. A real kernel-mode assembly on the committed dist-v5 unified core resolves
 //    a simple element from the Rust style kernel (128-word v2 row, expected
 //    background-color / font-size via `getStyleRecordV2`), exposes
-//    `handle.styleKernelMode === 'kernel'`, resolves `handle.ready` ok, keeps
-//    the lazy content-delegate `getPseudoContent` path, and renders.
+//    `handle.styleKernelMode === 'kernel'`, resolves `handle.ready` ok, serves
+//    `::before` content from the kernel SCT1 content rows (M540 retired the JS
+//    content delegate), and renders.
 // 3. `src/air-assembly/assembly.mjs` keeps its named-export set minus the
 //    retired `STYLE_KERNEL_MODE_JS` / `RENDER_PLAN_MODE_JS` constants (M562),
 //    has 0 `node:` imports, and stays LF-only.
@@ -227,10 +228,14 @@ test('M508 kernel-mode assembly resolves v2 rows from the Rust style kernel and 
     assert.equal(handle.styleResolver.getStyleRecordV2Error(box), null, 'no row error recorded');
 
     const pseudoContent = handle.styleResolver.getPseudoContent(box, '::before', { viewport: VIEWPORT });
-    assert.ok(pseudoContent && pseudoContent.text === 'x', 'lazy content delegate serves ::before content');
+    assert.ok(pseudoContent && pseudoContent.text === 'x', 'kernel SCT1 content rows serve ::before content');
 
     const frame = handle.renderFrame(16);
-    assert.equal(frame.rendered, true, 'kernel mode renders frames');
+    assert.equal(
+      frame.rendered,
+      true,
+      `kernel mode renders frames: phase=${frame.phase} code=${frame.code} error=${frame.error}`,
+    );
     const layoutBox = handle.runtime.getLayoutBox(box);
     assert.ok(layoutBox, 'layout box produced');
     assert.equal(layoutBox.w, 120, 'layout width from the kernel v2 row');
