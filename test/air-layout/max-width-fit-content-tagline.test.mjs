@@ -25,13 +25,13 @@ import {
   createResolverLayoutHooks,
 } from '../../src/air-assembly/layout-options.mjs';
 import { layoutText } from '../../src/air-font/text-layout.mjs';
+import { TEXT_ALIGN } from '../../src/air-contracts/style-contract.mjs';
 import {
-  STYLE_U32,
-  TEXT_ALIGN,
-  UNIT,
-  readStyleF32,
-  readStyleU32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+  STYLE_V2_WORD,
+  STYLE_V2_UNIT,
+  STYLE_V2_KIND,
+} from '../../src/air-contracts/style-record-v2.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 
 const WS_NAMES = ['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line'];
 const VP1000 = { width: 1000, height: 900, dpr: 1 };
@@ -114,6 +114,7 @@ function layoutWithResolver(html, css, viewport, findTarget) {
   const ctx = buildLayoutCallContext({
     viewport,
     getStyleRecord: (node) => resolver.resolveNode(node, { viewport }),
+    getMathLengthDecomps: (node) => resolver.getMathLengthDecomps(node, { viewport }),
     measureTextRun,
   }, hooks, {}, viewport);
   const res = engine.layoutTree(doc.documentElement, ctx);
@@ -182,13 +183,12 @@ for (const [label, vp] of [['1000x900', VP1000], ['800x997', VP800]]) {
     const { resolver, res, target } = layoutWithResolver(SHEEP_HTML, SHEEP_CSS, vp, (root) => findByClass(root, 'tagline'));
     assert.ok(target, '.tagline element exists');
 
-    // Resolver slot: max-width: 540px lands as UNIT.PX 540; media query at
-    // max-width: 700px does not apply at 1000/800 so font-size stays 15px.
     const rec = resolver.resolveNode(target, { viewport: vp });
-    assert.equal(readStyleU32(rec, STYLE_U32.MAX_W_U), UNIT.PX, 'max-width unit slot is PX');
-    assert.ok(Math.abs(readStyleF32(rec, STYLE_U32.MAX_W_U + 1) - 540) <= 1e-6, 'max-width slot value 540');
-    assert.ok(Math.abs(readStyleF32(rec, STYLE_U32.FONT_SIZE) - 15) <= 1e-6, 'font-size 15px (700px media query inactive)');
-    const lh = readStyleF32(rec, STYLE_U32.LINE_HEIGHT);
+    assert.equal(rec[STYLE_V2_WORD.MAX_WIDTH_UNIT], STYLE_V2_UNIT.px, 'max-width unit word is PX');
+    assert.ok(Math.abs(readV2F32(rec, STYLE_V2_WORD.MAX_WIDTH_VALUE) - 540) <= 1e-6, 'max-width word value 540');
+    assert.ok(Math.abs(readV2F32(rec, STYLE_V2_WORD.FONT_SIZE_VALUE) - 15) <= 1e-6, 'font-size 15px (700px media query inactive)');
+    assert.equal(rec[STYLE_V2_WORD.LINE_HEIGHT_KIND], STYLE_V2_KIND.lineHeight.px);
+    const lh = readV2F32(rec, STYLE_V2_WORD.LINE_HEIGHT_VALUE);
     assert.ok(Math.abs(lh - 24.75) <= 0.01, `line-height 1.65 * 15 = 24.75, got ${lh}`);
 
     const pBox = res.nodes.get(target);
@@ -447,24 +447,18 @@ test('M1441 max-width calc/min/clamp percentages fold against containing block, 
   );
   assert.ok(Math.abs(c2.res.nodes.get(c2.target).w - 540) <= 1e-6, `min(540px,100%) of 700 -> 540, got ${c2.res.nodes.get(c2.target).w}`);
 
-  // Typed side channel: resolver exposes the decomposition through
-  // getMathLengthDecomps and mirrors it on the declared frozen
-  // record.mathLengthDecomps field; the banned hidden __airMathLengths key is
-  // gone and the PX slot stays viewport-folded.
   const rec = c.resolver.resolveNode(c.target, { viewport: VP1000 });
   assert.equal('__airMathLengths' in rec, false, 'legacy hidden math channel is gone');
   assert.equal(Object.prototype.hasOwnProperty.call(rec, '__airMathLengths'), false, 'record owns no hidden math key');
-  assert.ok(rec.mathLengthDecomps && typeof rec.mathLengthDecomps === 'object', 'resolver mirrors the decomposition on the typed record field');
-  assert.equal(Object.isFrozen(rec.mathLengthDecomps), true, 'typed decomposition is frozen');
   const attached = c.resolver.getMathLengthDecomps(c.target, { viewport: VP1000 });
   assert.ok(attached && typeof attached === 'object', 'resolver exposes getMathLengthDecomps side data');
-  assert.equal(attached, rec.mathLengthDecomps, 'getter and typed record field share one decomposition object');
-  assert.equal(readStyleU32(rec, STYLE_U32.MAX_W_U), UNIT.PX, 'plain slot remains PX for other readers');
+  assert.equal(Object.isFrozen(attached), true, 'typed decomposition is frozen');
+  assert.equal(rec[STYLE_V2_WORD.MAX_WIDTH_UNIT], STYLE_V2_UNIT.px, 'plain word remains PX for other readers');
   assert.ok(JSON.stringify(attached.maxWidth.branches) === JSON.stringify([{ pct: 0, px: 540 }, { pct: 100, px: 0 }]),
     `min(540px,100%) branches: ${JSON.stringify(attached.maxWidth && attached.maxWidth.branches)}`);
-  const recCalc = a.resolver.resolveNode(a.target, { viewport: VP1000 });
-  assert.equal(recCalc.mathLengthDecomps.maxWidth.pct, 100);
-  assert.equal(recCalc.mathLengthDecomps.maxWidth.px, -40);
+  const decompCalc = a.resolver.getMathLengthDecomps(a.target, { viewport: VP1000 });
+  assert.equal(decompCalc.maxWidth.pct, 100);
+  assert.equal(decompCalc.maxWidth.px, -40);
 });
 
 test('M1441 math max-width works on grid/flex items and min-width/max-height fold against containing block', () => {
