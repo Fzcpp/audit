@@ -9,7 +9,7 @@ import {
   parseSelectorList,
   specificityOf,
 } from '../../src/air-style/selector.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import { normalizeStyle } from '../../src/air-runtime/render-plan-style.mjs';
 import { append, el } from './helpers.mjs';
 
@@ -259,19 +259,22 @@ test('M1009 game-shaped selectors keep working end to end', () => {
   assert.equal(matches(card, '.card:hover'), false);
 });
 
-test('M1009 cascade preserves resolver tuple format: 120 classes still lose to one id', () => {
-  // resolver.mjs consumes specificity as a [a,b,c] tuple compared component-wise
-  // (compareDeclPriority); selector must never flatten or cap the b component.
-  const r = new StyleResolver();
-  const classes = Array.from({ length: 120 }, (_, i) => `c${i}`).join(' ');
-  const node = el('div', { className: classes, attributes: { id: 'winner' } });
-  r.setRules([
-    { selector: `.${classes.split(' ').join('.')}`, declarations: { color: 'rgb(200, 0, 0)' } },
+test('M1009 cascade preserves kernel tuple specificity: 120 classes still lose to one id', () => {
+  // The kernel cascade compares specificity as an [a,b,c] tuple component-wise;
+  // the selector must never flatten or cap the b component.
+  const r = createKernelTestHarness([
+    { selector: `.${Array.from({ length: 120 }, (_, i) => `c${i}`).join('.')}`, declarations: { color: 'rgb(200, 0, 0)' } },
     { selector: '#winner', declarations: { color: 'rgb(0, 0, 200)' } },
   ]);
-  const res = r.resolveTree(node, { viewport: { width: 800, height: 600 } });
-  const blue = normalizeStyle(null, null, null, { words: res.stylesV2.get(node), tables: res.sideTablesV2 }).color[2];
-  assert.ok(Math.abs(blue - 200 / 255) < 1e-4, `expected id rule to win, got blue=${blue}`);
-  const m = matchSelector(parseSelectorList('#winner'), node);
-  assert.deepEqual(m.specificity, [1, 0, 0]);
+  try {
+    const classes = Array.from({ length: 120 }, (_, i) => `c${i}`).join(' ');
+    const node = el('div', { className: classes, attributes: { id: 'winner' } });
+    const res = r.resolveTree(node, { viewport: { width: 800, height: 600 } });
+    const blue = normalizeStyle(null, null, null, { words: res.stylesV2.get(node), tables: res.sideTablesV2 }).color[2];
+    assert.ok(Math.abs(blue - 200 / 255) < 1e-4, `expected id rule to win, got blue=${blue}`);
+    const m = matchSelector(parseSelectorList('#winner'), node);
+    assert.deepEqual(m.specificity, [1, 0, 0]);
+  } finally {
+    r.dispose();
+  }
 });

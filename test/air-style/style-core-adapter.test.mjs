@@ -40,7 +40,7 @@ import {
 import { CORE_ABI_VERSION, CORE_STYLE_EXPORTS, CORE_STYLE_EXPORTS_V5 } from '../../src/air-kernel-core/core-loader.mjs';
 import { STYLE_RECORD_V2_STRIDE_WORDS } from '../../src/air-contracts/style-record-v2.mjs';
 import { SIDE_TABLE_KIND } from '../../src/air-contracts/style-side-tables-core.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import { el } from './helpers.mjs';
 
 const DEFAULT_CAPS = STYLE_CORE_KNOWN_CAPABILITIES;
@@ -550,13 +550,17 @@ test('M130 unbound interface: no source returns null and reports kernel default 
     assert.ok(Object.isFrozen(report.sessions));
   }
 
-  // Standalone StyleResolver still works without a bound core adapter; the
-  // adapter itself never reports a JS resolver fallback.
-  const resolver = new StyleResolver();
-  const node = el('div');
-  const result = resolver.resolveTree(node, { viewport: { width: 100, height: 100 } });
-  assert.ok(result.stylesV2.has(node));
-  assert.equal(resolveStyleCoreAdapter(), null);
+  // The standalone kernel resolver still works without a bound core adapter;
+  // the adapter itself never reports a JS resolver fallback.
+  const resolver = createKernelTestHarness([]);
+  try {
+    const node = el('div');
+    const result = resolver.resolveTree(node, { viewport: { width: 100, height: 100 } });
+    assert.ok(result.stylesV2.has(node));
+    assert.equal(resolveStyleCoreAdapter(), null);
+  } finally {
+    resolver.dispose();
+  }
 });
 
 test('M130 unified-core injection: exports+memory, wrappers, aliases, instance and raw exports', () => {
