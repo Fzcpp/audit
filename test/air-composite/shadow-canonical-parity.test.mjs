@@ -2,13 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
+import { splitTopLevel, splitValueTokens } from '../../src/air-style/value-tokenize.mjs';
 import {
-  parseLength,
-  parseShadowList,
-  splitTopLevel,
-  splitValueTokens,
-} from '../../src/air-style/values.mjs';
-import {
+  createValueCoreAdapter,
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
@@ -28,6 +24,13 @@ const coreInstance = new WebAssembly.Instance(coreModule, {});
 const valueCoreBinding = { exports: coreInstance.exports, memory: coreInstance.exports.memory };
 const savedValueCoreProvider = getValueCoreAdapterProvider();
 setValueCoreAdapterProvider(valueCoreBinding);
+const valueCoreAdapter = createValueCoreAdapter(valueCoreBinding);
+
+// Kernel-backed replacements for the retired JS value parser helpers: the
+// reference layers come from the real Rust kernel (value-core-adapter over
+// crates/audit-core/dist-v5/audit_core.wasm), never from a JS oracle.
+const parseLength = (text) => valueCoreAdapter.parseLength(text);
+const parseShadowList = (text, opts) => valueCoreAdapter.parseShadowList(text, opts);
 
 test.after(() => {
   setValueCoreAdapterProvider(savedValueCoreProvider);
@@ -65,7 +68,7 @@ function assertColorClose(actual, expected, label) {
 }
 
 // CSS Backgrounds 3 / Text Decoration 3 forbid <percentage> lengths in shadow
-// slots. air-style parseShadowList resolves them when lengthCtx is supplied
+// slots. The kernel parseShadowList resolves them when lengthCtx is supplied
 // (reported spec gap), so the animated render-plan path keeps this guard and
 // the reference model applies the same CSS rule.
 function hasPercentageLength(text) {
@@ -597,7 +600,7 @@ test('M1461 parity corpus: at least 150 distinct shadow strings', () => {
   assert.ok(PARITY_STRINGS.length >= 150, `expected >=150 parity strings, got ${PARITY_STRINGS.length}`);
 });
 
-test('M1461 parity: group-layer and render-plan shadow parsing match canonical air-style parseShadowList', () => {
+test('M1461 parity: group-layer and render-plan shadow parsing forward bound kernel parseShadowList results', () => {
   for (const text of PARITY_STRINGS) {
     const label = JSON.stringify(text);
     const canonical = parseShadowList(text);
@@ -667,7 +670,7 @@ test('M1461 spec grammar: invalid shadow declarations are rejected across group-
   ];
   for (const text of invalid) {
     const label = JSON.stringify(text);
-    assert.equal(parseShadowList(text), null, `${label}: canonical rejects`);
+    assert.equal(parseShadowList(text), null, `${label}: kernel rejects`);
     assert.equal(parseShadowOutsetInput(text), null, `${label}: group geometry rejects`);
     assert.equal(parseShadowOutset(text), 0, `${label}: group outset rejects`);
     assert.equal(parseShadowOutset(text, { boxShadow: true }), 0, `${label}: group box outset rejects`);
@@ -676,10 +679,11 @@ test('M1461 spec grammar: invalid shadow declarations are rejected across group-
   }
 
   // Percentages are invalid shadow lengths per CSS Backgrounds 3 / Text
-  // Decoration 3. The animated parser rejects them even though canonical
+  // Decoration 3. The animated parser rejects them even though kernel
   // parseShadowList resolves them when lengthCtx is supplied (reported gap).
   assert.equal(sampleAnimatedShadowProperty('10% 2px red', 'box-shadow'), null);
   assert.equal(sampleAnimatedShadowProperty('10% 2px red', 'text-shadow'), null);
+  // rgb(100%, 0%, 0%) = pure red (1, 0, 0, 1) per CSS Color 4.
   assert.deepEqual(parseShadowList('rgb(100%, 0%, 0%) 1px 2px'), [
     { offsetX: 1, offsetY: 2, blur: 0, spread: 0, color: { r: 1, g: 0, b: 0, a: 1 }, inset: false },
   ]);
