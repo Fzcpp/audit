@@ -312,9 +312,9 @@ test('M495 emitStyleRecordV2ForNode emits valid 128-word rows from entry.compute
 
 test('M495 buildStyleRecordV2FromResolved fails closed with a typed error (never reads .record)', () => {
   const { nodes, resolver } = setup();
-  const res = resolver.resolveTree(nodes.rich.parentNode, { viewport: VIEWPORT });
-  const record = res.styles.get(nodes.rich);
+  resolver.resolveTree(nodes.rich.parentNode, { viewport: VIEWPORT });
   const entry = resolver._lookupSideEntry(nodes.rich);
+  const record = entry.styleRecordV2;
   const legacySnapshot = { record, viewport: VIEWPORT };
 
   assert.throws(
