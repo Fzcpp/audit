@@ -59,6 +59,11 @@ import {
   probeAnimV2Support,
 } from '../../src/air-runtime/anim-kernel-adapter.mjs';
 import { createTransitionRegistryOracle } from '../../src/air-runtime/render-plan-anim-records.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
 
@@ -71,6 +76,17 @@ function loadV5Core() {
   if (cachedV5 === null) cachedV5 = loadCoreWasm({ wasmBytes: readFileSync(CORE_V5_WASM_PATH), abi: CORE_ABI_VERSION_V5 });
   return cachedV5;
 }
+
+const INITIAL_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+
+test.before(() => {
+  const core = loadV5Core();
+  setValueCoreAdapterProvider(createValueCoreAdapter({ exports: core.exports, memory: core.memory }));
+});
+
+test.after(() => {
+  setValueCoreAdapterProvider(INITIAL_VALUE_CORE_PROVIDER);
+});
 
 function expectError(fn, code, label) {
   assert.throws(fn, (error) => {
