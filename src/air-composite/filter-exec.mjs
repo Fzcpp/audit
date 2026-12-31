@@ -111,8 +111,10 @@ import {
   buildDualKawasePasses,
   normalizeRadii,
   normalizeTintColor,
+  parseColorStringViaValueCore,
   shaderSources,
 } from './blur.mjs';
+import { ValueCoreAdapterError } from '../air-style/value-core-adapter.mjs';
 import { createFboPool } from './fbo-pool.mjs';
 import {
   getSnapshotSourceMeta,
@@ -945,61 +947,16 @@ function itemOpacityFilter(item, label) {
   return clamp01(n);
 }
 
-const NAMED_SHADOW_COLORS = Object.freeze({
-  transparent: [0, 0, 0, 0],
-  black: [0, 0, 0, 1],
-  white: [1, 1, 1, 1],
-  red: [1, 0, 0, 1],
-  green: [0, 0.502, 0, 1],
-  lime: [0, 1, 0, 1],
-  blue: [0, 0, 1, 1],
-  yellow: [1, 1, 0, 1],
-  cyan: [0, 1, 1, 1],
-  aqua: [0, 1, 1, 1],
-  magenta: [1, 0, 1, 1],
-  fuchsia: [1, 0, 1, 1],
-  gray: [0.502, 0.502, 0.502, 1],
-  grey: [0.502, 0.502, 0.502, 1],
-  silver: [0.753, 0.753, 0.753, 1],
-  maroon: [0.502, 0, 0, 1],
-  olive: [0.502, 0.502, 0, 1],
-  navy: [0, 0, 0.502, 1],
-  purple: [0.502, 0, 0.502, 1],
-  teal: [0, 0.502, 0.502, 1],
-  orange: [1, 0.647, 0, 1],
-});
-
+// M141: drop-shadow color strings are parsed kernel-only through the shared
+// value-core helper (`air_style_value_parse_color` via
+// `parseColorStringViaValueCore`). The old 20-entry JS named-color table and
+// the hand-written rgba()/hex parsers are deleted; an unbound provider or
+// kernel fault throws `ValueCoreAdapterError` and never falls back to JS.
 function parseColorToken(token) {
   if (typeof token !== 'string') return null;
   const t = token.trim();
-  const named = NAMED_SHADOW_COLORS[t.toLowerCase()];
-  if (named) return named.slice();
-  const fn = /^rgba?\((.*)\)$/i.exec(t);
-  if (fn) {
-    const parts = fn[1].split(/[\s,/]+/).filter((p) => p !== '' && p.toLowerCase() !== 'none');
-    if (parts.length < 3) return null;
-    const chan = (p, isAlpha) => {
-      if (p.endsWith('%')) {
-        const n = Number(p.slice(0, -1));
-        if (!Number.isFinite(n)) return null;
-        return clamp01(isAlpha ? n / 100 : n / 100);
-      }
-      const n = Number(p);
-      if (!Number.isFinite(n)) return null;
-      return clamp01(isAlpha ? n : n / 255);
-    };
-    const r = chan(parts[0], false);
-    const g = chan(parts[1], false);
-    const b = chan(parts[2], false);
-    const a = parts.length >= 4 ? chan(parts[3], true) : 1;
-    if (r === null || g === null || b === null || a === null) return null;
-    return [r, g, b, a];
-  }
-  try {
-    return normalizeTintColor(t);
-  } catch {
-    return null;
-  }
+  if (t === '') return null;
+  return parseColorStringViaValueCore(t);
 }
 
 function normalizeShadowColor(raw, label) {
@@ -1143,6 +1100,7 @@ function parseShadowValueForItem(value, label, item) {
   try {
     return parseShadowValue(value, label);
   } catch (err) {
+    if (err instanceof ValueCoreAdapterError) throw err;
     if (err && typeof err === 'object' && err.code === ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM) throw err;
     throw fail(
       ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
@@ -1459,6 +1417,7 @@ function resolveItemFilter(item, label) {
     normalizeError = err;
   }
   if (normalizeError) {
+    if (normalizeError instanceof ValueCoreAdapterError) throw normalizeError;
     // P2-A: when the group-layer normalizer refused an unsupported/truncated
     // chain, convert the refusal into the pass's structured per-item skip
     // instead of a hard INVALID_ITEM failure. The blocked classification
@@ -3210,6 +3169,7 @@ export function createElementFilterPass(options = {}) {
       stats.runs += 1;
       return result;
     } catch (err) {
+      if (err instanceof ValueCoreAdapterError) throw err;
       const wrapped = classifyStageError(err, 'element-filter-pass', {
         itemIndex: currentItemIndex,
         appliedCount: result.appliedCount,
