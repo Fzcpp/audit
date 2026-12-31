@@ -31,7 +31,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { parseClipPath } from '../../src/air-style/values.mjs';
 import {
   createRenderPlanCoreAdapter,
@@ -88,19 +88,21 @@ function buildClipFixture(clipDeclaration, extraDeclarations = {}) {
   const card = el('div', 'card');
   root.childNodes.push(card);
   card.parentNode = root;
-  const resolver = new StyleResolver();
-  resolver.setRules([{
-    selector: '.card',
-    declarations: {
-      'background-color': 'rgb(9, 9, 9)',
-      'clip-path': clipDeclaration,
-      width: '100px',
-      height: '60px',
-      padding: '10px',
-      border: '5px solid rgb(0, 0, 0)',
-      ...extraDeclarations,
-    },
-  }]);
+  const resolver = createKernelTestHarness({
+    rules: [{
+      selector: '.card',
+      declarations: {
+        'background-color': 'rgb(9, 9, 9)',
+        'clip-path': clipDeclaration,
+        width: '100px',
+        height: '60px',
+        padding: '10px',
+        border: '5px solid rgb(0, 0, 0)',
+        ...extraDeclarations,
+      },
+    }],
+    core: V5_CORE,
+  });
   const res = resolver.resolveTree(root, { viewport: VP });
   const boxes = new Map([
     [root, { x: 0, y: 0, width: 400, height: 300 }],
@@ -108,9 +110,9 @@ function buildClipFixture(clipDeclaration, extraDeclarations = {}) {
   ]);
   const input = {
     root,
-    styleOf: (node) => res.styles.get(node) || null,
+    styleOf: (node) => res.stylesV2.get(node) || null,
     layoutOf: (node) => boxes.get(node) || null,
-    boxExtrasOf: (node) => resolver.getBoxExtras(node),
+    boxExtrasOf: (node) => resolver.getComputedBox(node),
     viewport: VP,
     styleRecordV2Of: (node) => res.stylesV2.get(node) || null,
     styleRecordV2SideTables: res.sideTablesV2,
@@ -186,11 +188,13 @@ function buildSiblingFixture(clipA, clipB) {
     padding: '10px',
     border: '5px solid rgb(0, 0, 0)',
   };
-  const resolver = new StyleResolver();
-  resolver.setRules([
-    { selector: '.a', declarations: { ...base, 'clip-path': clipA } },
-    { selector: '.b', declarations: { ...base, 'clip-path': clipB } },
-  ]);
+  const resolver = createKernelTestHarness({
+    rules: [
+      { selector: '.a', declarations: { ...base, 'clip-path': clipA } },
+      { selector: '.b', declarations: { ...base, 'clip-path': clipB } },
+    ],
+    core: V5_CORE,
+  });
   const boxes = new Map([
     [root, { x: 0, y: 0, width: 400, height: 300 }],
     [a, { x: 0, y: 0, width: 130, height: 90 }],
@@ -199,9 +203,9 @@ function buildSiblingFixture(clipA, clipB) {
   const resolveFrame = () => resolver.resolveTree(root, { viewport: VP });
   const buildInput = (res) => ({
     root,
-    styleOf: (node) => res.styles.get(node) || null,
+    styleOf: (node) => res.stylesV2.get(node) || null,
     layoutOf: (node) => boxes.get(node) || null,
-    boxExtrasOf: (node) => resolver.getBoxExtras(node),
+    boxExtrasOf: (node) => resolver.getComputedBox(node),
     viewport: VP,
     styleRecordV2Of: (node) => res.stylesV2.get(node) || null,
     styleRecordV2SideTables: res.sideTablesV2,
@@ -299,48 +303,47 @@ test('M502 parseClipPath: geometry-box prefix/suffix/bare keyword with non-enume
 // 2. StyleRecord v2 emit/normalize: geometry-box keyword round-trip
 // ---------------------------------------------------------------------------
 
-test('M502 v2 emit/normalize: geometry-box refBox reaches the normalized clipPath; fallback row refBox uses ctx refBox', () => {
+test('M502 v2 emit/normalize: geometry-box keyword is consumed by the kernel refbox map; fallback row refBox uses the resolve viewport', () => {
   const fixture = buildClipFixture('padding-box inset(0)');
   const words = fixture.res.stylesV2.get(fixture.card);
-  assert.ok(words, 'resolver emitted a v2 row');
+  assert.ok(words, 'kernel emitted a v2 row');
   assert.notEqual(words[111] >>> 0, 0, 'word 111 clipShapes ref set');
 
-  // The resolver emits clip rows against its placeholder ctx refBox (1x1: the
-  // resolver's emit context is created without a viewport); the per-node
-  // laid-out reference box is staged to the kernel through
-  // air_render_set_clip_refbox, not baked into the shared side row.
+  // The kernel resolver emits the clip side row against the resolved viewport
+  // (400x300); the per-node laid-out reference box is staged to the kernel
+  // through air_render_set_clip_refbox, not baked into the shared side row.
   const row = fixture.res.sideTablesV2.clipShapes[0];
   assert.ok(row, 'clipShapes row interned');
-  closeTo(row.refBoxW, 1, 'emitted refBoxW keeps placeholder ctx refBox');
-  closeTo(row.refBoxH, 1, 'emitted refBoxH keeps placeholder ctx refBox');
+  closeTo(row.refBoxW, VP.width, 'emitted refBoxW uses the resolve viewport');
+  closeTo(row.refBoxH, VP.height, 'emitted refBoxH uses the resolve viewport');
 
-  // v2-only normalization decodes the row back and keeps the keyword on the
-  // symbolic clipPath as a non-enumerable property (strict BoxExtras stays
-  // green); the UST1 row field set itself is unchanged.
+  // v2-only normalization decodes the row back into the symbolic clipPath; the
+  // kernel path carries the geometry-box keyword through the style kernel's
+  // per-node refbox map (consumed by render-plan-core), not on the normalized
+  // clipPath object.
   const normalized = normalizeStyleRecordV2Only({ words, tables: fixture.res.sideTablesV2 });
   assert.ok(normalized.clipPath, 'normalized clipPath decoded');
   assert.equal(normalized.clipPath.type, 'inset');
-  assert.equal(normalized.clipPath.refBox, 'padding-box');
-  assert.equal(Object.prototype.propertyIsEnumerable.call(normalized.clipPath, 'refBox'), false, 'normalized refBox non-enumerable');
+  assert.equal('refBox' in normalized.clipPath, false, 'kernel-path normalized clip carries no refBox property');
   assert.deepEqual(
     validateBoxExtrasRecord({ clipPath: normalized.clipPath }, { strict: true }),
     { ok: true, errors: [] },
     'strict BoxExtras accepts normalized clipPath',
   );
 
-  // Plain clip-path without a geometry box: no keyword is attached.
+  // Plain clip-path without a geometry box: same symbolic shape, no keyword.
   const plain = buildClipFixture('inset(2px)');
   const plainWords = plain.res.stylesV2.get(plain.card);
   const plainNormalized = normalizeStyleRecordV2Only({ words: plainWords, tables: plain.res.sideTablesV2 });
   assert.equal(plainNormalized.clipPath.type, 'inset');
   assert.equal('refBox' in plainNormalized.clipPath, false, 'plain normalized clip has no refBox property');
 
-  // content-box keeps the same keyword round-trip.
+  // content-box resolves to the same symbolic inset shape.
   const content = buildClipFixture('content-box inset(0)');
   const contentWords = content.res.stylesV2.get(content.card);
   const contentNormalized = normalizeStyleRecordV2Only({ words: contentWords, tables: content.res.sideTablesV2 });
-  assert.equal(contentNormalized.clipPath.refBox, 'content-box');
-  assert.equal(Object.prototype.propertyIsEnumerable.call(contentNormalized.clipPath, 'refBox'), false, 'content normalized refBox non-enumerable');
+  assert.equal(contentNormalized.clipPath.type, 'inset');
+  assert.deepEqual(contentNormalized.clipPath.top, { type: 'length', value: 0, unit: 'px' });
 });
 
 // ---------------------------------------------------------------------------
@@ -439,12 +442,13 @@ test('M502 no-refbox-export fallback: a core without air_render_set_clip_refbox 
     }
     assert.ok(out.clipTable, 'clip table present without refbox exports');
     // Without refbox staging the kernel resolves against the UST1 clip row's
-    // stored fallback refBox (the emitter ctx placeholder 1x1 here).
+    // stored fallback refBox (the resolve viewport 400x300 emitted by the
+    // kernel resolver), not the laid-out border box.
     const rect = clipInsetRect(out.clipTable);
     closeTo(rect.x, 0, 'stored-refBox fallback x');
     closeTo(rect.y, 0, 'stored-refBox fallback y');
-    closeTo(rect.w, 1, 'stored-refBox fallback w');
-    closeTo(rect.h, 1, 'stored-refBox fallback h');
+    closeTo(rect.w, VP.width, 'stored-refBox fallback w');
+    closeTo(rect.h, VP.height, 'stored-refBox fallback h');
     assert.equal(out.stats.clipRefboxStaged, undefined, 'no refbox staging without the exports');
   } finally {
     adapter.dispose();
@@ -490,16 +494,16 @@ test('M502 review r1 P1-1: sibling nodes sharing one interned clipShapes row kee
       closeTo(rectB.w, expected.b.w, `${clipA} / ${clipB}: b.w`);
       closeTo(rectB.h, expected.b.h, `${clipA} / ${clipB}: b.h`);
 
-      // Normalized per-node clipPaths keep independent keywords (a keyword only
-      // where declared; b undefined for plain shapes).
+      // Kernel-path normalized clipPaths stay symbolic: the geometry-box
+      // keyword is consumed by the style kernel's per-node refbox map and the
+      // per-node rects above already prove the reference boxes do not
+      // cross-contaminate between siblings sharing one clipShapes row.
       const normA = normalizeStyleRecordV2Only({ words: wordsA, tables: res.sideTablesV2 });
       const normB = normalizeStyleRecordV2Only({ words: wordsB, tables: res.sideTablesV2 });
-      const expectRefA = clipA.includes('padding-box') ? 'padding-box' : (clipA.includes('content-box') ? 'content-box' : undefined);
-      const expectRefB = clipB.includes('padding-box') ? 'padding-box' : (clipB.includes('content-box') ? 'content-box' : undefined);
-      assert.equal(normA.clipPath.refBox, expectRefA, `${clipA} / ${clipB}: normalized a refBox`);
-      assert.equal(normB.clipPath.refBox, expectRefB, `${clipA} / ${clipB}: normalized b refBox`);
-      if (expectRefA === undefined) assert.equal('refBox' in normA.clipPath, false, `${clipA}: plain a has no refBox`);
-      if (expectRefB === undefined) assert.equal('refBox' in normB.clipPath, false, `${clipB}: plain b has no refBox`);
+      assert.equal(normA.clipPath.type, 'inset', `${clipA} / ${clipB}: normalized a clip type`);
+      assert.equal(normB.clipPath.type, 'inset', `${clipA} / ${clipB}: normalized b clip type`);
+      assert.equal('refBox' in normA.clipPath, false, `${clipA}: kernel-path normalized a carries no refBox`);
+      assert.equal('refBox' in normB.clipPath, false, `${clipB}: kernel-path normalized b carries no refBox`);
     }
   } finally {
     adapter.dispose();

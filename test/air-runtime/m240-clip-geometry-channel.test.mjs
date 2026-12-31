@@ -10,7 +10,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { attachResolvedClipPath } from '../../src/air-assembly/clip-path.mjs';
 import { parseClipPath } from '../../src/air-style/values.mjs';
 import {
@@ -58,8 +58,7 @@ function doc(child) {
 
 function resolveClipped() {
   const node = el('clippy');
-  const resolver = new StyleResolver();
-  resolver.setRules([{
+  const resolver = createKernelTestHarness([{
     selector: '.clippy',
     declarations: {
       width: '100px',
@@ -69,6 +68,7 @@ function resolveClipped() {
   }]);
   const root = doc(node);
   const res = resolver.resolveTree(root, { viewport: VP });
+  assert.equal(res.nodeErrors.length, 0, 'kernel resolve produced no node errors');
   return { resolver, node, res };
 }
 
@@ -88,21 +88,27 @@ test('M240 normalizeBoxExtras drops resolvedClipPath/clipBox and strict-validate
 
 test('M240 v2 record normalization reads the computed clip geometry pair from raw extras', () => {
   const { resolver, node } = resolveClipped();
-  const v2 = resolver.getStyleRecordV2(node) ? { words: resolver.getStyleRecordV2(node), tables: resolver.getStyleRecordV2SideTables() } : null;
-  assert.ok(v2 && v2.words instanceof Uint32Array, 'resolver emits a StyleRecord v2 row');
-  const extras = resolver.getBoxExtras(node);
-  const box = { x: 0, y: 0, w: 100, h: 40 };
-  const attached = attachResolvedClipPath(extras, box, { fontSize: 16, rootFontSize: 16, viewport: VP });
-  assert.ok(attached.resolvedClipPath, 'fixture geometry resolved');
-  const style = normalizeStyle(null, null, attached, v2);
-  assert.equal(style.clipPath && style.clipPath.type, 'polygon', 'symbolic clip stays on the normalized style');
-  assert.deepEqual(style.resolvedClipPath, attached.resolvedClipPath, 'computed geometry reaches the normalized style');
-  assert.deepEqual(style.clipBox, attached.clipBox, 'computed clip box reaches the normalized style');
-  // Without the geometry the symbolic clip survives alone.
-  const bare = normalizeStyle(null, null, extras, v2);
-  assert.equal(bare.clipPath && bare.clipPath.type, 'polygon');
-  assert.equal(bare.resolvedClipPath, null);
-  assert.equal(bare.clipBox, null);
+  try {
+    const words = resolver.getStyleRecordV2(node);
+    assert.ok(words instanceof Uint32Array, 'kernel emits a StyleRecord v2 row');
+    const v2 = { words, tables: resolver.getStyleRecordV2SideTables() };
+    const extras = resolver.getComputedBox(node);
+    assert.equal(extras.clipPath && extras.clipPath.type, 'polygon', 'kernel computed box carries the symbolic clip');
+    const box = { x: 0, y: 0, w: 100, h: 40 };
+    const attached = attachResolvedClipPath(extras, box, { fontSize: 16, rootFontSize: 16, viewport: VP });
+    assert.ok(attached.resolvedClipPath, 'fixture geometry resolved');
+    const style = normalizeStyle(null, null, attached, v2);
+    assert.equal(style.clipPath && style.clipPath.type, 'polygon', 'symbolic clip stays on the normalized style');
+    assert.deepEqual(style.resolvedClipPath, attached.resolvedClipPath, 'computed geometry reaches the normalized style');
+    assert.deepEqual(style.clipBox, attached.clipBox, 'computed clip box reaches the normalized style');
+    // Without the geometry the symbolic clip survives alone.
+    const bare = normalizeStyle(null, null, extras, v2);
+    assert.equal(bare.clipPath && bare.clipPath.type, 'polygon');
+    assert.equal(bare.resolvedClipPath, null);
+    assert.equal(bare.clipBox, null);
+  } finally {
+    resolver.dispose();
+  }
 });
 
 test('M240 plain-style explicit computed clip channel wins and orphan geometry is cleared', () => {
