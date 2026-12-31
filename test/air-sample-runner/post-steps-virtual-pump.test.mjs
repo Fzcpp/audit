@@ -33,6 +33,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import {
   createFakeEnv,
   createFakeHost,
@@ -92,13 +93,14 @@ import {
 } from './fixtures.mjs';
 
 const HARNESS_HTML = '<html><body><button id="play">play</button><script>window.__m1485Script = true;</script></body></html>';
+const EMPTY_APR1 = encodePrecompiledRules({ version: 1, rules: [] });
 
 // M215: the harness boots the single unified core (explicit bytes, no fetch);
 // the retired standalone shaper/layout wasm path is never used.
 let cachedCoreWasm = null;
 function readCoreWasmBytes() {
   if (cachedCoreWasm === null) {
-    const buf = fs.readFileSync(new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url));
+    const buf = fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
     cachedCoreWasm = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
   }
   return cachedCoreWasm;
@@ -136,7 +138,7 @@ async function bootFrozenHarness({ seed = 1000, minFrames = 1, minGameAgeMs, sea
     host: fakeHost.host,
     env: fakeEnv.env,
     options: {
-      precompiledRules: { version: 1, rules: [] },
+      precompiledRules: EMPTY_APR1,
       keyframes: [],
       ...(input && input.options ? input.options : {}),
     },

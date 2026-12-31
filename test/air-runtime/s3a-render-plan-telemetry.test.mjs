@@ -1,12 +1,16 @@
 // M320 S3a: render-plan fail-closed telemetry (runtime counters + renderPlan
 // aggregate + structured frame failure fields).
 //
-// Covers: js-mode zeroed aggregate + top-level kernel counter compatibility;
-// kernel unsupported-feature and pre-scan fail-closed counters, rates and
-// lastKernelFailClosed; structured failure fields on runtime frame failures;
-// local kernel feature label map for codes 25..29; M413 fail-closed semantics
-// (the removed renderPlanFallback cannot rescue a typed failure);
-// non-typed KERNEL_UNAVAILABLE exclusion.
+// Covers: zeroed aggregate before any frame + top-level kernel counter
+// compatibility; kernel unsupported-feature and pre-scan fail-closed counters,
+// rates and lastKernelFailClosed; structured failure fields on runtime frame
+// failures; local kernel feature label map for codes 25..29; M413 fail-closed
+// semantics (the removed renderPlanFallback cannot rescue a typed failure);
+// non-typed KERNEL_UNAVAILABLE exclusion; host-sampled animations against the
+// committed ABI 5 core (`crates/audit-core/dist-v5/audit_core.wasm`); the
+// STAGING_UNSUPPORTED_ANIMATION pre-scan path reached through a core without
+// the air_anim_* namespace; kernel build UNSUPPORTED_FEATURE via the real ABI 5
+// core or a synthetic status-3 mock.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,7 +20,7 @@ import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import { RENDER_PLAN_CORE_ERROR } from '../../src/air-runtime/render-plan-core.mjs';
 
-const V3_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url)));
+const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)));
 const VP = Object.freeze({ width: 400, height: 300, dpr: 1 });
 
 function instantiate(bytes) {
@@ -29,29 +33,37 @@ function instantiate(bytes) {
   return { exports: exportsObj, memory: instance.exports.memory };
 }
 
-const V3_CORE = instantiate(V3_WASM);
-const V3_CORE_BINDING = { exports: V3_CORE.exports, memory: V3_CORE.memory };
+const V5_CORE = instantiate(V5_WASM);
+const V5_BINDING = { exports: V5_CORE.exports, memory: V5_CORE.memory };
 // M363 S2h-4: kernel mode host-samples animations when the core exposes the
 // air_anim_* namespace. A core without it leaves the legacy pre-scan gate in
 // charge so the STAGING_UNSUPPORTED_ANIMATION telemetry path stays reachable.
 const NO_ANIM_CORE_EXPORTS = {};
-for (const key of Object.keys(V3_CORE.exports)) {
-  if (!key.startsWith('air_anim_')) NO_ANIM_CORE_EXPORTS[key] = V3_CORE.exports[key];
+for (const key of Object.keys(V5_CORE.exports)) {
+  if (!key.startsWith('air_anim_')) NO_ANIM_CORE_EXPORTS[key] = V5_CORE.exports[key];
 }
-const NO_ANIM_CORE_BINDING = { exports: NO_ANIM_CORE_EXPORTS, memory: V3_CORE.memory };
+const NO_ANIM_CORE_BINDING = { exports: NO_ANIM_CORE_EXPORTS, memory: V5_CORE.memory };
+
+// Synthetic status-3 kernel responses carrying a chosen feature code. The ABI 5
+// render kernel supports drop-shadow/brightness and the extras-only rev2 paint
+// features, so the telemetry failure shapes are driven through a wrapped
+// air_render_build that returns UNSUPPORTED_FEATURE (3) with the requested code.
+function featureBinding(feature, nodeId = 2) {
+  return {
+    exports: {
+      ...V5_CORE.exports,
+      air_render_build: () => 3,
+      air_render_unsupported_feature: () => feature,
+      air_render_unsupported_node: () => nodeId,
+    },
+    memory: V5_CORE.memory,
+  };
+}
 
 const BASE_RULES = [
   { selector: '.root', declarations: { 'background-color': 'rgb(10, 20, 30)' } },
   { selector: '.card', declarations: { 'background-color': 'rgb(200, 100, 50)' } },
 ];
-const DROP_SHADOW_RULES = [{
-  selector: '.card',
-  declarations: { 'background-color': 'rgb(9, 9, 9)', filter: 'drop-shadow(1px 2px 3px rgb(10, 20, 30))' },
-}];
-const BRIGHTNESS_RULES = [{
-  selector: '.card',
-  declarations: { 'background-color': 'rgb(9, 9, 9)', filter: 'brightness(0.5)' },
-}];
 const SUPPORTED_RULES = [{
   selector: '.card',
   declarations: { 'background-color': 'rgb(9, 9, 9)' },
@@ -126,17 +138,15 @@ function makeRig(options = {}) {
   return { runtime, root, card, drawn, resolver: baseResolver };
 }
 
-test('M320 runtime: js mode exposes a zeroed renderPlan aggregate and keeps top-level kernel counters', () => {
-  const rig = makeRig({ mode: 'js' });
-  const res = rig.runtime.renderFrame(1000);
-  assert.equal(res.rendered, true);
+test('M320 runtime: renderPlan aggregate starts zeroed and keeps top-level kernel counters; snapshots are fresh objects', () => {
+  const rig = makeRig({ mode: 'kernel', deps: { renderPlanCore: V5_BINDING } });
   const stats = rig.runtime.getStats();
   assert.equal(stats.kernelPlanBuilds, 0, 'top-level kernelPlanBuilds compatibility field');
   assert.equal(stats.kernelFallbacks, 0, 'top-level kernelFallbacks compatibility field');
   assert.deepEqual(stats.renderPlan, {
-    mode: 'js',
-    framesAttempted: 1,
-    planBuilds: 1,
+    mode: 'kernel',
+    framesAttempted: 0,
+    planBuilds: 0,
     kernelPlanBuilds: 0,
     kernelFailClosed: 0,
     kernelFallbacks: 0,
@@ -152,17 +162,34 @@ test('M320 runtime: js mode exposes a zeroed renderPlan aggregate and keeps top-
   const again = rig.runtime.getStats().renderPlan;
   assert.deepEqual(again.kernelFailClosedByCode, {});
   assert.deepEqual(again.kernelFailClosedByFeature, {});
+  // A successful ABI 5 kernel frame increments the build counters.
+  const res = rig.runtime.renderFrame(1000);
+  assert.equal(res.rendered, true);
+  const after = rig.runtime.getStats();
+  assert.equal(after.kernelPlanBuilds, 1);
+  assert.equal(after.kernelFallbacks, 0);
+  assert.equal(after.renderPlan.framesAttempted, 1);
+  assert.equal(after.renderPlan.planBuilds, 1);
+  assert.equal(after.renderPlan.kernelPlanBuilds, 1);
+  assert.equal(after.renderPlan.kernelFailClosed, 0);
+  assert.equal(after.renderPlan.lastKernelFailClosed, null);
   rig.runtime.stop();
 });
 
 test('M320 runtime: kernel fail-closed counters, rates and structured frame failure fields', () => {
-  const rig = makeRig({
-    mode: 'kernel',
-    rules: DROP_SHADOW_RULES,
-    deps: { renderPlanCore: V3_CORE_BINDING },
-  });
+  let forcedFeature = 17;
+  const wrapped = {
+    exports: {
+      ...V5_CORE.exports,
+      air_render_build: (handle) => (forcedFeature === null ? V5_CORE.exports.air_render_build(handle) : 3),
+      air_render_unsupported_feature: () => (forcedFeature === null ? 0 : forcedFeature),
+      air_render_unsupported_node: () => 2,
+    },
+    memory: V5_CORE.memory,
+  };
+  const rig = makeRig({ mode: 'kernel', deps: { renderPlanCore: wrapped } });
 
-  // Frame 1: kernel unsupported feature 17 (drop-shadow) fails closed.
+  // Frame 1: kernel unsupported feature 17 fails closed.
   const first = rig.runtime.renderFrame(1000);
   assert.equal(first.rendered, false);
   assert.equal(first.code, RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE);
@@ -203,8 +230,9 @@ test('M320 runtime: kernel fail-closed counters, rates and structured frame fail
     message: first.error,
   });
 
-  // Frame 2: a different kernel feature (18 brightness/composite) accumulates.
-  rig.resolver.setRules(BRIGHTNESS_RULES);
+  // Frame 2: a different kernel feature (18) accumulates.
+  forcedFeature = 18;
+  rig.resolver.setRules(SUPPORTED_RULES);
   rig.runtime.handleDirty({ node: rig.card });
   const second = rig.runtime.renderFrame(1016);
   assert.equal(second.rendered, false);
@@ -226,7 +254,8 @@ test('M320 runtime: kernel fail-closed counters, rates and structured frame fail
   assert.equal(stats.renderPlan.lastKernelFailClosed.featureName, 'filter-composite');
   assert.equal(stats.renderPlan.lastKernelFailClosed.frameIndex, 2);
 
-  // Frame 3: supported rules render and dilute the frame/build rates.
+  // Frame 3: the real ABI 5 kernel renders and dilutes the frame/build rates.
+  forcedFeature = null;
   rig.resolver.setRules(SUPPORTED_RULES);
   rig.runtime.handleDirty({ node: rig.card });
   const third = rig.runtime.renderFrame(1032);
@@ -273,7 +302,7 @@ test('M320 runtime: pre-scan failure fields (feature/reason/stage/nodeId) and co
     mode: 'kernel',
     rules: [...SUPPORTED_RULES, { selector: '.card', declarations: { 'background-clip': 'text', 'text-gradient': 'linear-gradient(90deg, ' + reasonStops + ')' } }],
     deps: {
-      renderPlanCore: V3_CORE_BINDING,
+      renderPlanCore: V5_BINDING,
     },
   });
   const reasonRes = reasonRig.runtime.renderFrame(1000);
@@ -295,8 +324,8 @@ test('M413 runtime: removed renderPlanFallback cannot rescue a typed failure (fa
   const rig = makeRig({
     mode: 'kernel',
     fallback: 'js',
-    rules: DROP_SHADOW_RULES,
-    deps: { renderPlanCore: V3_CORE_BINDING },
+    rules: SUPPORTED_RULES,
+    deps: { renderPlanCore: featureBinding(17) },
   });
   assert.equal('renderPlanFallback' in rig.runtime, false, 'runtime exposes no renderPlanFallback');
   const res = rig.runtime.renderFrame(1000);
@@ -328,15 +357,9 @@ test('M320 runtime: kernel feature codes 25..29 use the local label map', () => 
   };
   for (const [codeText, label] of Object.entries(labels)) {
     const code = Number(codeText);
-    const fakeExports = {
-      ...V3_CORE.exports,
-      air_render_build: () => 3,
-      air_render_unsupported_feature: () => code,
-      air_render_unsupported_node: () => 42,
-    };
     const rig = makeRig({
       mode: 'kernel',
-      deps: { renderPlanCore: { exports: fakeExports, memory: V3_CORE.memory } },
+      deps: { renderPlanCore: featureBinding(code, 42) },
     });
     const res = rig.runtime.renderFrame(1000);
     assert.equal(res.rendered, false, `feature ${code} fails closed`);

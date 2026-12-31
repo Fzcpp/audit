@@ -228,10 +228,10 @@ test('runner-page: legacy ?shaper= / ?legacy-wasm opt-ins fail closed', () => {
 test('browser-boot: resolveCoreWasmUrl derives the origin from absolute base URLs', () => {
   assert.equal(
     resolveCoreWasmUrl('http://127.0.0.1:8080/game/brick-breaker/'),
-    'http://127.0.0.1:8080/crates/audit-core/dist-v3/audit_core.wasm',
+    'http://127.0.0.1:8080/crates/audit-core/dist-v5/audit_core.wasm',
   );
-  assert.equal(resolveCoreWasmUrl('/game/brick-breaker/'), '/crates/audit-core/dist-v3/audit_core.wasm');
-  assert.equal(resolveCoreWasmUrl(null), '/crates/audit-core/dist-v3/audit_core.wasm');
+  assert.equal(resolveCoreWasmUrl('/game/brick-breaker/'), '/crates/audit-core/dist-v5/audit_core.wasm');
+  assert.equal(resolveCoreWasmUrl(null), '/crates/audit-core/dist-v5/audit_core.wasm');
 });
 
 test('browser-boot: base-resolving fetch anchors relative URLs at the game base', async () => {
@@ -243,10 +243,10 @@ test('browser-boot: base-resolving fetch anchors relative URLs at the game base'
   const wrapped = createBaseResolvingFetch(fetchFn, 'http://127.0.0.1:9/game/brick-breaker/');
   await wrapped('styles.css?v=30');
   await wrapped('http://127.0.0.1:9/src/air-web-boot/index.mjs');
-  await wrapped('/crates/audit-core/dist-v3/audit_core.wasm');
+  await wrapped('/crates/audit-core/dist-v5/audit_core.wasm');
   assert.equal(seen[0], 'http://127.0.0.1:9/game/brick-breaker/styles.css?v=30');
   assert.equal(seen[1], 'http://127.0.0.1:9/src/air-web-boot/index.mjs');
-  assert.equal(seen[2], 'http://127.0.0.1:9/crates/audit-core/dist-v3/audit_core.wasm');
+  assert.equal(seen[2], 'http://127.0.0.1:9/crates/audit-core/dist-v5/audit_core.wasm');
 });
 
 test('browser-boot: createBrowserEnvFromPage wires document/window/performance/rAF/FontFace/fetch/createImageBitmap', () => {
@@ -329,7 +329,7 @@ test('browser-boot: bootSampleInPage boots via injected factory and publishes wi
   const { sample, boot } = await promise;
   assert.equal(createBoot.calls.length, 1);
   assert.equal(createBoot.calls[0].baseUrl, 'http://127.0.0.1:9/game/brick-breaker/');
-  assert.equal(createBoot.calls[0].coreWasmUrl, 'http://127.0.0.1:9/crates/audit-core/dist-v3/audit_core.wasm');
+  assert.equal(createBoot.calls[0].coreWasmUrl, 'http://127.0.0.1:9/crates/audit-core/dist-v5/audit_core.wasm');
   assert.equal('shaperWasmBytes' in createBoot.calls[0], false, '独立 shaper wasm 不再注入');
   assert.equal('layoutWasmUrl' in createBoot.calls[0], false, '独立 layout wasm 不再注入');
   assert.equal(typeof createBoot.calls[0].options.evaluator, 'function');
@@ -390,7 +390,7 @@ test('browser-boot: default boot wires the unified core URL and never fetches st
     await new Promise((r) => setTimeout(r, 0));
   }
   await promise;
-  assert.equal(createBoot.calls[0].coreWasmUrl, 'http://127.0.0.1:77/crates/audit-core/dist-v3/audit_core.wasm');
+  assert.equal(createBoot.calls[0].coreWasmUrl, 'http://127.0.0.1:77/crates/audit-core/dist-v5/audit_core.wasm');
   assert.equal('shaperWasmBytes' in createBoot.calls[0], false);
   assert.equal(fetched.some((u) => u.includes('audit_font_shaper') || u.includes('audit_layout_kernel')), false, `不得抓取独立内核 dist：${fetched.join(' , ')}`);
   // 显式 core 源形式优先于默认 coreWasmUrl。
@@ -460,7 +460,7 @@ test('browser-boot: retired standalone-kernel options fail closed (no silent fal
   }
   await promise;
   assert.equal(createBoot.calls.length, 1);
-  assert.equal(createBoot.calls[0].coreWasmUrl, 'http://127.0.0.1:77/crates/audit-core/dist-v3/audit_core.wasm');
+  assert.equal(createBoot.calls[0].coreWasmUrl, 'http://127.0.0.1:77/crates/audit-core/dist-v5/audit_core.wasm');
 });
 
 test('browser-boot: evaluateGameScript falls back to ambient Web APIs but keeps DOM/timers virtual', async () => {
