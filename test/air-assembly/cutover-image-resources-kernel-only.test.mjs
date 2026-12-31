@@ -231,7 +231,11 @@ test('M565 source hygiene: exports unchanged, no values.mjs position/length impo
   const importBlock = source.slice(source.indexOf("from '../air-style/values.mjs'") - 120, source.indexOf("from '../air-style/values.mjs'"));
   assert.equal(importBlock.includes('parseBackgroundPosition'), false);
   assert.equal(importBlock.includes('parseLength'), false);
-  assert.ok(importBlock.includes('resolveLength') && importBlock.includes('splitValueTokens'));
+  assert.ok(importBlock.includes('resolveLength') && !importBlock.includes('splitValueTokens'));
+  const leafIdx = source.indexOf("from '../air-style/value-tokenize.mjs'");
+  assert.ok(leafIdx > 0, 'value-tokenize.mjs import present');
+  const leafBlock = source.slice(source.lastIndexOf('import', leafIdx), leafIdx);
+  assert.ok(leafBlock.includes('splitValueTokens'), 'splitValueTokens imported from value-tokenize.mjs leaf');
 });
 
 test('M565 kernel routing + adapter parity: keywords, 2/4-value offsets (%/px/calc), and invalid CSS', () => {

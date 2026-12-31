@@ -266,9 +266,18 @@ test('M564 source hygiene: exports keys unchanged, 4 JS parser imports removed, 
     assert.ok(new RegExp(`\\b${keyword}\\b`).test(styleContractImport), `${keyword} imported from style-contract.mjs`);
     assert.ok(source.split(new RegExp(`\\b${keyword}\\b`)).length > 2, `${keyword} has live call sites`);
   }
-  for (const kept of ['resolveLength', 'splitTopLevel', 'splitValueTokens']) {
-    assert.ok(new RegExp(`\\b${kept}\\b`).test(valuesImport), `${kept} still imported from values.mjs`);
-    assert.ok(source.split(new RegExp(`\\b${kept}\\b`)).length > 2, `${kept} has live call sites`);
+  for (const kept of ['splitTopLevel', 'splitValueTokens']) {
+    assert.equal(new RegExp(`\\b${kept}\\b`).test(valuesImport), false, `${kept} removed from values.mjs import`);
+  }
+  assert.ok(new RegExp(`\\bresolveLength\\b`).test(valuesImport), 'resolveLength still imported from values.mjs');
+  assert.ok(source.split(/\bresolveLength\b/).length > 2, 'resolveLength has live call sites');
+
+  const tokenLeafIdx = source.indexOf("from '../air-style/value-tokenize.mjs'");
+  assert.ok(tokenLeafIdx > 0, 'value-tokenize.mjs import statement present');
+  const tokenLeafImport = source.slice(source.lastIndexOf('import', tokenLeafIdx), tokenLeafIdx);
+  for (const leafSym of ['splitTopLevel', 'splitValueTokens']) {
+    assert.ok(new RegExp(`\\b${leafSym}\\b`).test(tokenLeafImport), `${leafSym} imported from value-tokenize.mjs`);
+    assert.ok(source.split(new RegExp(`\\b${leafSym}\\b`)).length > 2, `${leafSym} has live call sites`);
   }
 
   const valuesClause = valuesImport.replace(/^import\s*\{/, '').replace(/\}\s*$/, '');
@@ -277,7 +286,7 @@ test('M564 source hygiene: exports keys unchanged, 4 JS parser imports removed, 
     .map((part) => part.trim())
     .filter(Boolean)
     .sort();
-  assert.deepEqual(valuesNames, ['resolveLength', 'splitTopLevel', 'splitValueTokens']);
+  assert.deepEqual(valuesNames, ['resolveLength']);
 });
 
 test('M564 color parser routes to kernel: decoration, selection and normalizeStyle match direct adapter results (incl. color-mix)', () => {
