@@ -8,18 +8,53 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 import {
   createFakeEnv,
   createMockGL2,
   createRecordingEvaluator,
+  readCoreWasm,
   readFontShaperWasm,
   utf8Bytes,
 } from './helpers.mjs';
 import { createAirGameBoot } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
+const CORE_WASM = readCoreWasm();
+const CORE_V5_BYTES = new Uint8Array(readFileSync(fileURLToPath(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+)));
+const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
+const INLINE_CORE_ADAPTER = createInlineCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
+const ORIGINAL_INLINE_PROVIDER = getInlineCoreAdapterProvider();
+
+test.before(() => {
+  setInlineCoreAdapterProvider(() => INLINE_CORE_ADAPTER);
+});
+
+test.after(() => {
+  setInlineCoreAdapterProvider(ORIGINAL_INLINE_PROVIDER);
+});
+
+function extractStyleTexts(html) {
+  const out = [];
+  const re = /<style[^>]*>([\s\S]*?)<\/style>/gi;
+  let match;
+  while ((match = re.exec(String(html || ''))) !== null) out.push(match[1]);
+  return out;
+}
+
 const BASE = 'https://games.test/game/index.html';
 
 async function flushAsync(turns = 10) {
@@ -73,7 +108,16 @@ function makeBoot({ factory, envMutate, html = '<html><body></body></html>' } = 
       mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
-      ...(factory ? { deps: { createAssembly: factory } } : {}),
+      ...(factory
+        ? { deps: { createAssembly: factory } }
+        : (() => {
+          const baked = bakeCssTextsToPrecompiledTable(extractStyleTexts(html));
+          return {
+            precompiledRules: baked.bytes,
+            keyframes: baked.keyframes,
+            coreWasm: CORE_WASM,
+          };
+        })()),
     },
   });
   return { boot, envBundle, env, gl };

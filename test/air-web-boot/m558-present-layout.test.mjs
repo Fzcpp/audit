@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 import {
   GL_SOURCE_UPLOAD_METHODS,
   glSourceArgIndex,
@@ -22,11 +29,48 @@ import {
   createRecordingEvaluator,
   createStubAssemblyFactory as createBaseStubAssemblyFactory,
   createStubPresenterFactory,
+  readCoreWasm,
   readFontShaperWasm,
 } from './helpers.mjs';
 import { createAirGameBoot } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
+const CORE_WASM = readCoreWasm();
+const CORE_V5_BYTES = new Uint8Array(readFileSync(fileURLToPath(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+)));
+const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
+const INLINE_CORE_ADAPTER = createInlineCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
+const ORIGINAL_INLINE_PROVIDER = getInlineCoreAdapterProvider();
+
+test.before(() => {
+  setInlineCoreAdapterProvider(() => INLINE_CORE_ADAPTER);
+});
+
+test.after(() => {
+  setInlineCoreAdapterProvider(ORIGINAL_INLINE_PROVIDER);
+});
+
+function extractStyleTexts(html) {
+  const out = [];
+  const re = /<style[^>]*>([\s\S]*?)<\/style>/gi;
+  let match;
+  while ((match = re.exec(String(html || ''))) !== null) out.push(match[1]);
+  return out;
+}
+
+function realAssemblyBootOptions(html, extra = {}) {
+  const baked = bakeCssTextsToPrecompiledTable(extractStyleTexts(html));
+  return {
+    precompiledRules: baked.bytes,
+    keyframes: baked.keyframes,
+    coreWasm: CORE_WASM,
+    ...extra,
+  };
+}
 
 // Single-tree stub: the assembly owns the live document the boot created
 // (`assemblyOptions.doc`), and layout nodes are keyed by that document's nodes.
@@ -368,6 +412,7 @@ test('real assembly canvas2d: initial layout + resize notification resizes the g
     shaperWasmBytes: WASM,
     options: {
       html,
+      ...realAssemblyBootOptions(html),
       viewport: { width: 1000, height: 900, dpr: 1 },
       evaluator: evaluator.evaluate,
     },
@@ -417,6 +462,7 @@ test('real assembly canvas2d: root-only render plan draws root backgrounds befor
     shaperWasmBytes: WASM,
     options: {
       html,
+      ...realAssemblyBootOptions(html),
       viewport: { width: 1000, height: 900, dpr: 1 },
       evaluator: evaluator.evaluate,
       present() {
@@ -468,6 +514,7 @@ test('real assembly canvas2d: game texture presents after root body background a
     shaperWasmBytes: WASM,
     options: {
       html,
+      ...realAssemblyBootOptions(html),
       viewport: { width: 1000, height: 900, dpr: 1 },
       evaluator: evaluator.evaluate,
       present() {
@@ -516,6 +563,7 @@ test('real assembly canvas2d: page without root backgrounds presents before any 
     shaperWasmBytes: WASM,
     options: {
       html,
+      ...realAssemblyBootOptions(html),
       viewport: { width: 640, height: 480, dpr: 1 },
       evaluator: evaluator.evaluate,
       present() {
@@ -706,7 +754,7 @@ test('real assembly webgl2-3d: shared native context uploads unwrap virtual canv
     env: envBundle.env,
     baseUrl: undefined,
     shaperWasmBytes: WASM,
-    options: { html, evaluator: evaluator.evaluate },
+    options: { html, ...realAssemblyBootOptions(html), evaluator: evaluator.evaluate },
   });
   try {
     await boot.init();
@@ -764,6 +812,7 @@ test('real assembly canvas2d: initial resize uploads the resized backing', async
     shaperWasmBytes: WASM,
     options: {
       html,
+      ...realAssemblyBootOptions(html),
       viewport: { width: 800, height: 600, dpr: 1 },
       evaluator: evaluator.evaluate,
     },
