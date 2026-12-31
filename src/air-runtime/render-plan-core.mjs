@@ -1,41 +1,34 @@
 /**
  * M259: production render-plan staging adapter for the unified-core render
- * kernel (`air_render_*` ABI v3, Core ABI v2/v3).
+ * kernel (`air_render_*` ABI v3, Core ABI 5 only since S5-7b / M496).
  *
  * This module replaces the retired bridge-based path (`air-kernel-bridge`)
  * for the production render-plan consumer: it validates a unified-core
  * binding (`{ exports, memory }`), stages the per-build render inputs (node
  * tree/children CSR, StyleRecord v2 rows, text runs/glyphs, non-canonical
- * UST1 side tables, optional Core ABI v3 handoff segments), invokes
- * `air_render_build`, and decodes the count-gated outputs (items 72 f32,
- * item matrices 8 f32, instances 44 f32, batches 8 u32, gradient table, clip
- * table, draw map, text-shadow table) into a runtime-compatible plan-like
- * result plus packed buffers.
+ * UST1 side tables, optional handoff segments), invokes `air_render_build`,
+ * and decodes the count-gated outputs (items 72 f32, item matrices 8 f32,
+ * instances 44 f32, batches 8 u32, gradient table, clip table, draw map,
+ * text-shadow table) into a runtime-compatible plan-like result plus packed
+ * buffers.
  *
  * Core binding validation (fail-closed, typed `RenderPlanCoreError`):
- *   - Core ABI version 2, 3, 4 or 5 (`air_core_abi_version()`), capability mask
- *     validated through `capability-router.mjs` (`validateCapabilities`,
- *     `canUseCore`) with the render namespace bit (0x8) AND `CAP_RENDER_EXT`
- *     (0x800) set, shared memory (`exports.memory`) and the render kernel ABI
- *     version 3. Core ABI 4 (M377) accepts the v4 known mask `0x7ffe` (bits
- *     13/14 `CAP_RENDER_FILTERS_GROUPS` 0x2000 / `CAP_RENDER_RESOURCES`
- *     0x4000 validated locally because the router profile list predates v4);
- *     Core ABI 5 (M417) accepts the v5 known mask `0x3fffffe` (the v4 bits plus
- *     additive feature bits 15..23: `CAP_RENDER_S2F_CONTEXT` 0x8000,
- *     `CAP_RENDER_S2I_INSTANCE_RANGE` 0x10000, `CAP_RENDER_GEOM_CLIP` 0x20000,
- *     `CAP_LAYOUT_TEXT` 0x40000, `CAP_STYLE_SELECTOR_PARSE` 0x80000,
- *     `CAP_SVG_QUERY` 0x100000, `CAP_FONT_ATLAS_PLAN` 0x200000,
- *     `CAP_RENDER_FILTER_MATRIX` 0x400000 and `CAP_RENDER_BG_GEOMETRY`
- *     0x800000, the last two added by M439 / M444, plus bit 24
+ *   - Core ABI version 5 only (`air_core_abi_version() === 5`); ABI 1/2/3/4
+ *     cores are rejected with `CORE_ABI_VERSION_UNSUPPORTED`. The capability
+ *     mask is validated against the committed dist-v5 known mask `0x3fffffe`
+ *     (bits 1..25: the v4 bits 1..14 plus additive feature bits 15..23
+ *     `CAP_RENDER_S2F_CONTEXT` 0x8000, `CAP_RENDER_S2I_INSTANCE_RANGE`
+ *     0x10000, `CAP_RENDER_GEOM_CLIP` 0x20000, `CAP_LAYOUT_TEXT` 0x40000,
+ *     `CAP_STYLE_SELECTOR_PARSE` 0x80000, `CAP_SVG_QUERY` 0x100000,
+ *     `CAP_FONT_ATLAS_PLAN` 0x200000, `CAP_RENDER_FILTER_MATRIX` 0x400000
+ *     and `CAP_RENDER_BG_GEOMETRY` 0x800000, plus bit 24
  *     `CAP_LAYOUT_STICKY_V1` 0x1000000 and bit 25 `CAP_STYLE_SELECTOR_QUERY`
- *     0x2000000 added by M456; the router profile list predates v5 as well, so
- *     the mask is validated locally);
- *   - required render exports per profile: 43 v1 exports
- *     (`CORE_RENDER_EXPORTS`), 52 under Core ABI 2 (`CORE_RENDER_EXPORTS_V2`,
- *     includes `air_render_set_side_tables`, text-shadow, clip-table and draw
- *     map exports) and 55 under Core ABI 3 / 4 / 5 (`CORE_RENDER_EXPORTS_V3`,
- *     adds the three handoff segment consumers); Core ABI 2 requires 52, Core
- *     ABI 3 / 4 / 5 require the 55-export base (the 43-export surface lacks
+ *     0x2000000); the render namespace bit (0x8) AND `CAP_RENDER_EXT` (0x800)
+ *     must be set, shared memory (`exports.memory`) must be present and the
+ *     render kernel ABI version must be 3;
+ *   - required render exports on ABI 5: the 55-export abi-v3 base
+ *     (`CORE_RENDER_EXPORTS_V3`, the exact hard-required subset of the
+ *     committed dist-v5 242-export surface; the 43-export surface lacks
  *     RENDER_EXT and fails closed). The additive abi-v4 S2e exports (13),
  *     abi-v5 S2d exports (5), abi-v6 S2f exports (4), abi-v7 S2i exports (3),
  *     abi-v8 GEOM-1 exports (2), abi-v9 COMP-1 filter-matrix exports (3),
@@ -53,25 +46,18 @@
  *     adapter pre-scan rejection. Word 119 (images) follows the M255 emitter
  *     contract (only set for real image / non-default object-fit or position)
  *     and reaches the kernel unchanged.
- *   - rev1 StyleRecord v2 rows: on a Core ABI 3+ binding (3 / 4 / 5) the row is
- *     staged unchanged (kernel `abi-v3` accepts rev1 after validating reserved
- *     words 126/127); on a Core ABI 2 binding the row is explicitly downgraded
- *     to rev0 after `decodeStyleRecordV2Strict` validates the rev1 payload
- *     (word 0 = 0, words 120..127 = 0). The rev1 payload words carry host /
- *     layout fields only (displayOverride, textOverflow, verticalAlign,
+ *   - rev1 StyleRecord v2 rows: staged unchanged (kernel `abi-v3` accepts rev1
+ *     after validating reserved words 126/127). The rev1 payload words carry
+ *     host / layout fields only (displayOverride, textOverflow, verticalAlign,
  *     fontChainId, transformPctFlags) that the render kernel never consumes;
- *     paint words 1..119 are untouched.
- *   - rev2 StyleRecord v2 rows (M369 W3.5 S4b, M417 acceptance): on a Core ABI
- *     3+ binding the row is validated through `decodeStyleRecordV2Strict`
- *     (rev1 payload words 120..125 + extras words 126/127 fail-closed rules)
- *     and staged unchanged; rev2 is never downgraded (words 126/127 carry
- *     render-paint extras) and fails closed (`schema-rev-unsupported`) on a
- *     Core ABI 2 binding.
+ *     paint words 1..119 are untouched. The legacy Core ABI 2 rev1 -> rev0
+ *     downgrade path is retired (S5-7b, M496).
+ *   - rev2 StyleRecord v2 rows (M369 W3.5 S4b, M417 acceptance): validated
+ *     through `decodeStyleRecordV2Strict` (rev1 payload words 120..125 +
+ *     extras words 126/127 fail-closed rules) and staged unchanged.
  *   - rev3 StyleRecord v2 rows (M441 background-clip:text slot, M447
- *     consumption): same rule as rev2 — validated through
- *     `decodeStyleRecordV2Strict` (word 126 bit 20 + rev2 extras payload),
- *     staged unchanged on a Core ABI 3+ binding, never downgraded
- *     (`schema-rev-unsupported`) on a Core ABI 2 binding; invalid payloads
+ *     consumption): validated through `decodeStyleRecordV2Strict` (word 126
+ *     bit 20 + rev2 extras payload) and staged unchanged; invalid payloads
  *     fail closed as `rev3-payload-invalid`. Schema rev > 3 fails closed
  *     (`schema-rev-unsupported`).
  *   - W3.5 S5 v2-only staging: `input.styleOf` may be omitted or return null
@@ -235,9 +221,9 @@
  *     strides 16 u32 / 12 f32) the adapter marks `s2dAvailable` and lifts the
  *     `STAGING_UNSUPPORTED_RESOURCE` pre-scan for IMG nodes, inline SVG
  *     bindings (`svgResolver`) and background-image resources (word 119 /
- *     backgroundLayers url layers). Core ABI 2/3 bindings without those
- *     exports (dist-v2 / dist-v3 / dist-v4 today) keep failing closed with
- *     the exact pre-slice typed codes and never call the S2d exports.
+ *     backgroundLayers url layers). A binding without those exports keeps
+ *     failing closed with the exact pre-slice typed codes and never calls the
+ *     S2d exports.
  *   - Staging: one `air_render_set_resources` call per build (count 0 clears
  *     the session table when the plan has no resources). Resource rows
  *     (stride 16 u32, 1-based row id) are built from:
@@ -282,7 +268,7 @@
  *     filter-state / filter-step / filter-function `_count` / `_ptr` /
  *     `_stride_floats`) and the four stride probes report 12 / 8 / 4 / 12 the
  *     adapter marks `s2eAvailable` and activates the S2e staging + decode
- *     below. A partial surface (dist-v2 / dist-v3 cores, or an abi-v4 core
+ *     below. A partial surface (an abi-v4-or-lower export surface, or a core
  *     missing any of the 13 exports) keeps `s2eAvailable` false: the
  *     mix-blend-mode / isolation pre-scan keeps failing closed with
  *     `STAGING_UNSUPPORTED_LEGACY_EXTRAS` and the kernel's abi-v2/v3
@@ -331,7 +317,7 @@
  *   - Binding: when the bound core exports the 3 abi-v9 entry points
  *     (`air_render_filter_matrix_count` / `_ptr` / `_stride_floats`, probed
  *     to stride 20 f32) the adapter marks `filterMatrixAvailable`; a partial
- *     surface (dist-v2/v3/v4 cores or an abi-v8 kernel; dist-v5 carries the
+ *     surface (an abi-v8-or-lower kernel export surface; dist-v5 carries the
  *     abi-v9 exports) leaves it false
  *     and never calls the abi-v9 exports. A wrong stride fails closed with
  *     `STRIDE_MISMATCH`, a throwing probe with `STRIDE_PROBE_FAILED`.
@@ -353,7 +339,7 @@
  *   - Binding: when the bound core exports the 3 abi-v10 entry points
  *     (`air_render_bg_geometry_count` / `_ptr` / `_stride_floats`, probed to
  *     stride 24 f32) the adapter marks `bgGeometryAvailable`; a partial
- *     surface (dist-v2/v3/v4 cores or an abi-v9 kernel; dist-v5 carries the
+ *     surface (an abi-v9-or-lower kernel export surface; dist-v5 carries the
  *     abi-v10 exports) leaves it false and the adapter never calls the
  *     abi-v10 exports. A wrong stride fails closed with `STRIDE_MISMATCH`, a
  *     throwing probe with `STRIDE_PROBE_FAILED`.
@@ -389,7 +375,7 @@
  *     straight from the kernel rows; when the exports are absent they stay on
  *     the shared JS `filterMatrixFor` re-derive path unchanged.
  *
- * Core ABI v3 handoff segments: `buildFromSegments(input, segments)` (or
+ * Core ABI 5 handoff segments: `buildFromSegments(input, segments)` (or
  * `buildPlan({ ...input, segments })`) consumes `STYLE_ROWS` (kind 1),
  * `STYLE_UST1` (kind 2) and `LAYOUT_TREE_LINKS` (11) + `LAYOUT_CHILDREN` (12)
  * segments published by the style/layout producers through
@@ -403,14 +389,10 @@
  */
 
 import {
-  CORE_CAP_V2,
-  CORE_CAP_V3,
+  CORE_CAP_V5,
   canUseCore,
-  validateCapabilities,
 } from '../air-kernel-core/capability-router.mjs';
 import {
-  CORE_ABI_VERSION_V2,
-  CORE_ABI_VERSION_V3,
   CORE_RENDER_EXPORTS,
   CORE_RENDER_EXPORTS_V2,
   CORE_RENDER_EXPORTS_V3,
@@ -469,21 +451,21 @@ export const RENDER_PLAN_CORE_SCHEMA = 'render-plan-core/1';
 export const RENDER_PLAN_CORE_RENDER_ABI_VERSION = 3;
 export const RENDER_PLAN_CORE_CORE_ABI_VERSION_V4 = 4;
 export const RENDER_PLAN_CORE_CORE_ABI_VERSION_V5 = 5;
+// S5-7b (M496): the adapter binds unified core ABI 5 only (committed dist-v5:
+// 242 exports, capabilities 0x3fffffe). ABI 2/3/4 bindings fail closed with
+// CORE_ABI_VERSION_UNSUPPORTED.
 export const RENDER_PLAN_CORE_SUPPORTED_CORE_ABI = Object.freeze([
-  CORE_ABI_VERSION_V2,
-  CORE_ABI_VERSION_V3,
-  RENDER_PLAN_CORE_CORE_ABI_VERSION_V4,
   RENDER_PLAN_CORE_CORE_ABI_VERSION_V5,
 ]);
 export const RENDER_PLAN_CORE_CAPABILITY = Object.freeze({
-  RENDER: CORE_CAP_V2.RENDER,
-  RENDER_EXT: CORE_CAP_V2.RENDER_EXT,
+  RENDER: CORE_CAP_V5.RENDER,
+  RENDER_EXT: CORE_CAP_V5.RENDER_EXT,
   ARENA_HANDOFF: CORE_HANDOFF_CAPABILITY,
 });
 // Core ABI v4 capability bits (M367 / crates/audit-core ABI.md): bit 13
 // CAP_RENDER_FILTERS_GROUPS (S2e) and bit 14 CAP_RENDER_RESOURCES (S2d).
-// capability-router.mjs predates v4, so the adapter validates the v4 mask
-// locally against this known mask until the router profile accepts abi 4.
+// Historical values only: S5-7b (M496) validates ABI 5 masks against the
+// dist-v5 known mask 0x3fffffe.
 export const RENDER_PLAN_CORE_CAPABILITY_V4 = Object.freeze({
   RENDER_FILTERS_GROUPS: 0x2000,
   RENDER_RESOURCES: 0x4000,
@@ -495,9 +477,8 @@ export const RENDER_PLAN_CORE_CAPABILITY_V4 = Object.freeze({
 // aggregated into dist-v5), 23 CAP_RENDER_BG_GEOMETRY 0x800000 (abi-v10
 // GEOM-2 aggregated into dist-v5), 24 CAP_LAYOUT_STICKY_V1 0x1000000 (layout
 // sticky-v1 linked into dist-v5) and 25 CAP_STYLE_SELECTOR_QUERY 0x2000000
-// (style selector-query linked into dist-v5). capability-router.mjs predates
-// v5 as well, so the v5 mask is validated locally against this known mask
-// until the router profile accepts abi 5.
+// (style selector-query linked into dist-v5). KNOWN_MASK is the exact mask
+// reported by the committed dist-v5 core.
 export const RENDER_PLAN_CORE_CAPABILITY_V5 = Object.freeze({
   RENDER_S2F_CONTEXT: 0x8000,
   RENDER_S2I_INSTANCE_RANGE: 0x10000,
@@ -513,8 +494,13 @@ export const RENDER_PLAN_CORE_CAPABILITY_V5 = Object.freeze({
   KNOWN_MASK: 0x3fffffe,
 });
 export const RENDER_PLAN_CORE_REQUIRED_CAPABILITIES = Object.freeze(
-  CORE_CAP_V2.RENDER | CORE_CAP_V2.RENDER_EXT,
+  CORE_CAP_V5.RENDER | CORE_CAP_V5.RENDER_EXT,
 );
+// S5-7b (M496): the adapter binds core ABI 5 only. The required render export
+// set on ABI 5 is the 55-export abi-v3 base (the exact hard-required subset of
+// the committed dist-v5 242-export surface); the additive S2d/S2e/S2f/S2i/
+// abi-v9/abi-v10/abi-v11 slices stay export feature-detected. The historical
+// per-ABI constants stay exported as pinned historical values only.
 export const RENDER_PLAN_CORE_REQUIRED_EXPORTS_43 = CORE_RENDER_EXPORTS;
 export const RENDER_PLAN_CORE_REQUIRED_EXPORTS_52 = CORE_RENDER_EXPORTS_V2;
 export const RENDER_PLAN_CORE_REQUIRED_EXPORTS_55 = CORE_RENDER_EXPORTS_V3;
@@ -643,7 +629,7 @@ export const RENDER_PLAN_CORE_S2I_EXPORTS = Object.freeze([
 // one 20-f32 row per filter-state descriptor row through
 // `air_render_filter_matrix_count` / `_ptr` / `_stride_floats`
 // (`[itemIndex, matrix 9, offset 3, alpha, blurPx, flags, reserved x4]`).
-// Lower cores (abi-v8 and below, including the committed dist-v4 core) lack
+// Lower cores (abi-v8 and below) lack
 // these exports and keep the JS `filterMatrixFor` /
 // `composeFilterMatrices` re-derive path; dist-v5 carries them (M439).
 export const FILTER_MATRIX_STRIDE_FLOATS = 20;
@@ -669,7 +655,7 @@ export const RENDER_PLAN_CORE_ABI_V9_EXPORTS = Object.freeze([
 // repeatX, repeatY, clip, origin, flags, tileRect x/y/w/h, areaRect x/y/w/h,
 // imageRect x/y/w/h]`. One row per concrete tile, or one summary row per
 // layer (`tileCount = 0`) carrying the `BG_GEOMETRY_FLAG` outcome bits.
-// Lower cores (abi-v9 and below, including the committed dist-v4 core) lack
+// Lower cores (abi-v9 and below) lack
 // these exports and keep an empty mirror plus the JS
 // `applyBackgroundGeometryToPlan` re-derive path; dist-v5 carries them (M439).
 export const BG_GEOMETRY_STRIDE_FLOATS = 24;
@@ -1147,19 +1133,15 @@ export function validateRenderPlanCoreBinding(coreInput) {
       { probe: 'air_core_abi_version', cause: error },
     );
   }
-  if (coreAbiVersion !== CORE_ABI_VERSION_V2
-    && coreAbiVersion !== CORE_ABI_VERSION_V3
-    && coreAbiVersion !== RENDER_PLAN_CORE_CORE_ABI_VERSION_V4
-    && coreAbiVersion !== RENDER_PLAN_CORE_CORE_ABI_VERSION_V5) {
+  // S5-7b (M496): core ABI 5 only. ABI 1..4 cores are rejected fail-closed;
+  // the adapter never binds a legacy multi-ABI core surface.
+  if (coreAbiVersion !== RENDER_PLAN_CORE_CORE_ABI_VERSION_V5) {
     throw coreError(
       `render-plan core ABI version ${String(coreAbiVersion)} is unsupported (expected ${RENDER_PLAN_CORE_SUPPORTED_CORE_ABI.join(' or ')})`,
       RENDER_PLAN_CORE_ERROR.CORE_ABI_VERSION_UNSUPPORTED,
       { abiVersion: coreAbiVersion, supported: RENDER_PLAN_CORE_SUPPORTED_CORE_ABI },
     );
   }
-  const isCoreAbiV4 = coreAbiVersion === RENDER_PLAN_CORE_CORE_ABI_VERSION_V4;
-  const isCoreAbiV5 = coreAbiVersion === RENDER_PLAN_CORE_CORE_ABI_VERSION_V5;
-  const isCoreAbiV4OrNewer = isCoreAbiV4 || isCoreAbiV5;
   let rawMask;
   try {
     rawMask = capsFnRes.value.call(exportsObj);
@@ -1172,13 +1154,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
   }
   let capabilities;
   try {
-    if (isCoreAbiV5) {
-      capabilities = validateCapabilitiesKnownMask(rawMask, RENDER_PLAN_CORE_CAPABILITY_V5.KNOWN_MASK, 5);
-    } else if (isCoreAbiV4) {
-      capabilities = validateCapabilitiesKnownMask(rawMask, RENDER_PLAN_CORE_CAPABILITY_V4.KNOWN_MASK, 4);
-    } else {
-      capabilities = validateCapabilities(rawMask, { abi: coreAbiVersion });
-    }
+    capabilities = validateCapabilitiesKnownMask(rawMask, RENDER_PLAN_CORE_CAPABILITY_V5.KNOWN_MASK, RENDER_PLAN_CORE_CORE_ABI_VERSION_V5);
   } catch (error) {
     throw coreError(
       `render-plan core capability mask is invalid: ${errorText(error)}`,
@@ -1186,22 +1162,20 @@ export function validateRenderPlanCoreBinding(coreInput) {
       { capabilities: rawMask, cause: error },
     );
   }
-  const renderNamespaceOk = isCoreAbiV4OrNewer
-    ? (capabilities & CORE_CAP_V2.RENDER) !== 0
-    : canUseCore(capabilities, 'render', { abi: coreAbiVersion });
+  const renderNamespaceOk = canUseCore(capabilities, 'render', { abi: RENDER_PLAN_CORE_CORE_ABI_VERSION_V5 });
   if (!renderNamespaceOk) {
     throw coreError(
-      `render-plan core capabilities mask ${capabilities} does not include the render namespace bit (${CORE_CAP_V2.RENDER})`,
+      `render-plan core capabilities mask ${capabilities} does not include the render namespace bit (${CORE_CAP_V5.RENDER})`,
       RENDER_PLAN_CORE_ERROR.CAPABILITY_UNSUPPORTED,
       {
         capabilities,
         namespace: 'render',
-        requiredBit: CORE_CAP_V2.RENDER,
-        required: CORE_CAP_V2.RENDER,
+        requiredBit: CORE_CAP_V5.RENDER,
+        required: CORE_CAP_V5.RENDER,
       },
     );
   }
-  const renderExtBit = coreAbiVersion === CORE_ABI_VERSION_V2 ? CORE_CAP_V2.RENDER_EXT : CORE_CAP_V3.RENDER_EXT;
+  const renderExtBit = CORE_CAP_V5.RENDER_EXT;
   if ((capabilities & renderExtBit) === 0) {
     throw coreError(
       `render-plan core capabilities mask ${capabilities} lacks CAP_RENDER_EXT (${renderExtBit}); the staging adapter requires the abi-v2 render side-table/clip/draw-map surface`,
@@ -1238,9 +1212,7 @@ export function validateRenderPlanCoreBinding(coreInput) {
       { reason: 'invalid' },
     );
   }
-  const requiredExports = coreAbiVersion === CORE_ABI_VERSION_V2
-    ? RENDER_PLAN_CORE_REQUIRED_EXPORTS_52
-    : RENDER_PLAN_CORE_REQUIRED_EXPORTS_55;
+  const requiredExports = RENDER_PLAN_CORE_REQUIRED_EXPORTS_55;
   const fns = {};
   const missing = [];
   for (const name of requiredExports) {
@@ -1294,13 +1266,12 @@ export function validateRenderPlanCoreBinding(coreInput) {
     }
   }
   const handoffExportsPresent = RENDER_PLAN_CORE_HANDOFF_EXPORTS.every((name) => typeof readProp(exportsObj, name).value === 'function');
-  const handoffAvailable = (coreAbiVersion === CORE_ABI_VERSION_V3 || isCoreAbiV4OrNewer)
-    && (capabilities & CORE_HANDOFF_CAPABILITY) !== 0
+  const handoffAvailable = (capabilities & CORE_HANDOFF_CAPABILITY) !== 0
     && handoffExportsPresent;
   // M368 S2d: export feature-detection for the kernel abi-v5 slice. All 5
   // entry points must be functions and probe their exact strides; a partial
-  // surface (e.g. dist-v2/v3/v4 cores) leaves `s2dAvailable` false so the
-  // adapter keeps its fail-closed resource pre-scan and never calls them.
+  // surface leaves `s2dAvailable` false so the adapter keeps its fail-closed
+  // resource pre-scan and never calls them.
   const s2dFns = {};
   let s2dExportsPresent = true;
   for (const name of RENDER_PLAN_CORE_S2D_EXPORTS) {
@@ -1343,10 +1314,10 @@ export function validateRenderPlanCoreBinding(coreInput) {
   }
   // M377 S2e: export feature-detection for the kernel abi-v4 filters/groups
   // slice. All 13 entry points must be functions and the four table stride
-  // probes must report 12 / 8 / 4 / 12; a partial surface (dist-v2/v3 cores,
-  // or a core missing any S2e export) leaves `s2eAvailable` false so the
-  // adapter keeps the mix-blend-mode / isolation pre-scan fail-closed and
-  // never calls the S2e exports.
+  // probes must report 12 / 8 / 4 / 12; a partial surface (a core missing any
+  // S2e export) leaves `s2eAvailable` false so the adapter keeps the
+  // mix-blend-mode / isolation pre-scan fail-closed and never calls the S2e
+  // exports.
   const s2eFns = {};
   let s2eExportsPresent = true;
   for (const name of RENDER_PLAN_CORE_S2E_EXPORTS) {
@@ -1394,9 +1365,9 @@ export function validateRenderPlanCoreBinding(coreInput) {
   }
   // M388 S2f: export feature-detection for the kernel abi-v6 slice. All 4
   // entry points must be functions and the bg-layer-info stride probe must
-  // report 12; a partial surface (dist-v2/v3/v4 cores, or an abi-v5 kernel)
-  // leaves `s2fAvailable` false so the adapter never calls the S2f exports
-  // and the kernel's feature 19/22/23 fail-closed codes stay in force.
+  // report 12; a partial surface (a core missing any S2f export) leaves
+  // `s2fAvailable` false so the adapter never calls the S2f exports and the
+  // kernel's feature 19/22/23 fail-closed codes stay in force.
   const s2fFns = {};
   let s2fExportsPresent = true;
   for (const name of RENDER_PLAN_CORE_S2F_EXPORTS) {
@@ -1430,10 +1401,10 @@ export function validateRenderPlanCoreBinding(coreInput) {
   }
   // M394 S2i Stage B: export feature-detection for the kernel abi-v7
   // instance-expansion slice. All 3 entry points must be functions and the
-  // range-row stride probe must report 2; a partial surface (dist-v2/v3/v4
-  // cores, or an abi-v6 kernel) leaves `s2iAvailable` false so the adapter
-  // keeps the 1:1 item<->instance behavior and never attaches the
-  // kernel-expanded instance-stream marker.
+  // range-row stride probe must report 2; a partial surface (a core missing
+  // any S2i export) leaves `s2iAvailable` false so the adapter keeps the 1:1
+  // item<->instance behavior and never attaches the kernel-expanded
+  // instance-stream marker.
   const s2iFns = {};
   let s2iExportsPresent = true;
   for (const name of RENDER_PLAN_CORE_S2I_EXPORTS) {
@@ -1467,8 +1438,8 @@ export function validateRenderPlanCoreBinding(coreInput) {
   }
   // M431 COMP-1 phase 2: export feature-detection for the kernel abi-v9
   // composed filter-matrix table. All 3 entry points must be functions and
-  // the row-stride probe must report 20 f32 words; a partial surface
-  // (dist-v2/v3/v4 cores, or an abi-v8 kernel; dist-v5 carries the abi-v9
+  // the row-stride probe must report 20 f32 words; a partial surface (an
+  // abi-v8-or-lower kernel export surface; dist-v5 carries the abi-v9
   // exports) leaves
   // `filterMatrixAvailable` false so the adapter keeps the JS
   // `filterMatrixFor` / `composeFilterMatrices` re-derive path and never
@@ -1506,8 +1477,8 @@ export function validateRenderPlanCoreBinding(coreInput) {
   }
   // M452 GEOM-2: export feature-detection for the kernel abi-v10
   // background-layer geometry table. All 3 entry points must be functions and
-  // the row-stride probe must report 24 f32 words; a partial surface
-  // (dist-v2/v3/v4 cores, or an abi-v9 kernel; dist-v5 carries the abi-v10
+  // the row-stride probe must report 24 f32 words; a partial surface (an
+  // abi-v9-or-lower kernel export surface; dist-v5 carries the abi-v10
   // exports) leaves `bgGeometryAvailable` false so the adapter keeps an empty
   // mirror, never calls the abi-v10 exports and leaves the JS
   // `applyBackgroundGeometryToPlan` re-derive path untouched.
@@ -1785,7 +1756,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
   function requireHandoff(operation) {
     if (binding.handoffAvailable) return;
     throw coreError(
-      `render-plan handoff segments are unavailable for ${operation} (Core ABI ${binding.coreAbiVersion}, capabilities ${binding.capabilities}; need ABI 3 + CAP_ARENA_HANDOFF 0x1000 and the segment consumer exports)`,
+      `render-plan handoff segments are unavailable for ${operation} (Core ABI ${binding.coreAbiVersion}, capabilities ${binding.capabilities}; need ABI 5 + CAP_ARENA_HANDOFF 0x1000 and the segment consumer exports)`,
       RENDER_PLAN_CORE_ERROR.HANDOFF_UNAVAILABLE,
       {
         operation,
@@ -1969,9 +1940,9 @@ export function createRenderPlanCoreAdapter(coreInput) {
       }
       // M431 COMP-1 phase 2: abi-v9 composed filter-matrix table (stride 20
       // f32, one row per filter-state descriptor row in the same order).
-      // Only read when the bound core exposes the abi-v9 export surface; the
-      // committed dist-v4 core lacks it and stays on the JS re-derive path
-      // (dist-v5 carries it, M439).
+      // Only read when the bound core exposes the abi-v9 export surface; a
+      // partial surface stays on the JS re-derive path (dist-v5 carries it,
+      // M439).
       if (binding.filterMatrixAvailable) {
         filterMatrixCount = e.air_render_filter_matrix_count(handle) >>> 0;
         if (filterMatrixCount > 0) {
@@ -2684,12 +2655,11 @@ function coerceStyleWords(value) {
 /**
  * Normalize one StyleRecord v2 row for kernel staging: validate the schema
  * rev, strip host-owned words 115/116/118 (never paint-relevant words
- * 108..114/117/119), and on a Core ABI 2 binding downgrade rev1 to rev0 after
- * validating the rev1 payload. Core ABI 3+ (3 / 4 / 5) stages rev1, rev2 and
- * rev3 rows unchanged after `decodeStyleRecordV2Strict` validates the payload;
- * rev2/rev3 cannot be downgraded (extras words 126/127 carry render-paint
- * state, rev3 word 126 bit 20 carries background-clip:text) and fail closed on
- * a Core ABI 2 binding. Schema rev > 3 fails closed.
+ * 108..114/117/119), and stage rev1, rev2 and rev3 rows unchanged after
+ * `decodeStyleRecordV2Strict` validates the payload. S5-7b (M496): the kernel
+ * staging path targets Core ABI 5 only; a non-ABI-5 coreAbiVersion still
+ * stages the row unchanged (no rev0 downgrade path survives) and schema
+ * rev > 3 fails closed.
  */
 export function normalizeStyleRowForKernel(rawRow, coreAbiVersion, nodeId = -1) {
   const original = coerceStyleWords(rawRow);
@@ -2698,23 +2668,15 @@ export function normalizeStyleRowForKernel(rawRow, coreAbiVersion, nodeId = -1) 
   }
   const row = original.slice();
   const rev = row[0] >>> 0;
-  let revDowngraded = false;
+  const revDowngraded = false;
   if (rev > STYLE_RECORD_V2_SCHEMA_REV_V3) {
     failStyle(nodeId, 'schema-rev-unsupported', { schemaRev: rev });
   }
-  const stagesSchemaRev1 = coreAbiVersion === CORE_ABI_VERSION_V3
-    || coreAbiVersion === RENDER_PLAN_CORE_CORE_ABI_VERSION_V4
-    || coreAbiVersion === RENDER_PLAN_CORE_CORE_ABI_VERSION_V5;
   if (rev === STYLE_RECORD_V2_SCHEMA_REV_V1) {
     try {
       decodeStyleRecordV2Strict(row);
     } catch (error) {
       failStyle(nodeId, 'rev1-payload-invalid', { schemaRev: rev, cause: error });
-    }
-    if (!stagesSchemaRev1) {
-      row[0] = 0;
-      for (let w = 120; w < STYLE_STRIDE_U32; w += 1) row[w] = 0;
-      revDowngraded = true;
     }
   } else if (rev === STYLE_RECORD_V2_SCHEMA_REV_V2 || rev === STYLE_RECORD_V2_SCHEMA_REV_V3) {
     try {
@@ -2724,9 +2686,6 @@ export function normalizeStyleRowForKernel(rawRow, coreAbiVersion, nodeId = -1) 
         schemaRev: rev,
         cause: error,
       });
-    }
-    if (!stagesSchemaRev1) {
-      failStyle(nodeId, 'schema-rev-unsupported', { schemaRev: rev });
     }
   }
   let stripped = 0;
@@ -5228,11 +5187,9 @@ function normalizeSegmentsInput(segments, env) {
       RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
     );
   }
-  if ((env.coreAbiVersion !== CORE_ABI_VERSION_V3
-    && env.coreAbiVersion !== RENDER_PLAN_CORE_CORE_ABI_VERSION_V4
-    && env.coreAbiVersion !== RENDER_PLAN_CORE_CORE_ABI_VERSION_V5) || !env.handoffAvailable) {
+  if (env.coreAbiVersion !== RENDER_PLAN_CORE_CORE_ABI_VERSION_V5 || !env.handoffAvailable) {
     throw coreError(
-      `render-plan handoff segments are unavailable (Core ABI ${env.coreAbiVersion}, handoffAvailable ${String(env.handoffAvailable)}; need ABI 3+ / CAP_ARENA_HANDOFF 0x1000 and the segment consumer exports)`,
+      `render-plan handoff segments are unavailable (Core ABI ${env.coreAbiVersion}, handoffAvailable ${String(env.handoffAvailable)}; need ABI 5 / CAP_ARENA_HANDOFF 0x1000 and the segment consumer exports)`,
       RENDER_PLAN_CORE_ERROR.HANDOFF_UNAVAILABLE,
       {
         coreAbiVersion: env.coreAbiVersion,
@@ -7292,8 +7249,8 @@ function decodeFilterStepMatrixRows(filterStepMatrixWords) {
 
 // Rebuild the JS `item.filterState` descriptor from the kernel descriptor
 // tables. On abi-v9 cores the composed colour matrix / offset / alpha /
-// blurPx come straight from the kernel filter-matrix row (`matrixRow`); on
-// lower cores (or when the matrix row is absent) the f64 matrices / alpha
+// blurPx come straight from the kernel filter-matrix row (`matrixRow`); when
+// the matrix row is absent the f64 matrices / alpha
 // are re-derived through the shared JS `filterMatrixFor` /
 // `composeFilterMatrices` (mirrors the M297 parity contract and
 // `buildElementFilterState` + `buildFilterState`). Per-step `steps`
