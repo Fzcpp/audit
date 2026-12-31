@@ -6,7 +6,7 @@
 // `readStyleF32(` / `readStyleU32(` / `readStyleI32(` call sites remain, no v1
 // record slots are read, and an element without a valid v2 row fails closed to
 // the v2/default initial-value table.
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -20,9 +20,43 @@ import {
   getSnapshotFastPathAdoptions,
 } from '../../src/air-webhost/computed-style.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { STYLE_RECORD_V2_STRIDE_WORDS } from '../../src/air-contracts/style-record-v2.mjs';
+
+const CORE_WASM_PATH = fileURLToPath(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+);
+const coreExports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_PATH))),
+  {},
+).exports;
+const inlineCoreAdapter = createInlineCoreAdapter({ exports: coreExports, memory: coreExports.memory });
+const valueCoreAdapter = createValueCoreAdapter({ exports: coreExports, memory: coreExports.memory });
+let priorInlineProvider = null;
+let priorValueProvider = null;
+
+before(() => {
+  priorInlineProvider = getInlineCoreAdapterProvider();
+  priorValueProvider = getValueCoreAdapterProvider();
+  setInlineCoreAdapterProvider(inlineCoreAdapter);
+  setValueCoreAdapterProvider(valueCoreAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+  setValueCoreAdapterProvider(priorValueProvider);
+});
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const MODULE_PATH = resolve(HERE, '../../src/air-webhost/computed-style.mjs');

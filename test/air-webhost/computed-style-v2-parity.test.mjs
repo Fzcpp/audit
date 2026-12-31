@@ -4,13 +4,23 @@
 // side-table refs 108..119). `getComputedStyle` must produce the same snapshot
 // as the JS StyleResolver oracle for the v2-owned fields; the JS resolver's
 // effective-map path stays the oracle for explicit 'js' mode.
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { createComputedStyleService } from '../../src/air-webhost/computed-style.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import {
   createStyleKernelResolver,
@@ -19,6 +29,30 @@ import {
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
+
+const CORE_WASM_PATH = fileURLToPath(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+);
+const coreExports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_PATH))),
+  {},
+).exports;
+const inlineCoreAdapter = createInlineCoreAdapter({ exports: coreExports, memory: coreExports.memory });
+const valueCoreAdapter = createValueCoreAdapter({ exports: coreExports, memory: coreExports.memory });
+let priorInlineProvider = null;
+let priorValueProvider = null;
+
+before(() => {
+  priorInlineProvider = getInlineCoreAdapterProvider();
+  priorValueProvider = getValueCoreAdapterProvider();
+  setInlineCoreAdapterProvider(inlineCoreAdapter);
+  setValueCoreAdapterProvider(valueCoreAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+  setValueCoreAdapterProvider(priorValueProvider);
+});
 
 const WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url));
 let cachedWasmBytes = null;
