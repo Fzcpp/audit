@@ -278,7 +278,7 @@
  * returns `{ rendered: false, error, phase }` instead of throwing.
  */
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../air-contracts/instance-layout.mjs';
-import { DISPLAY, FLEX_DIRECTION, OVERFLOW, STYLE_STRIDE_U32, STYLE_U32, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
+import { DISPLAY, FLEX_DIRECTION, OVERFLOW } from '../air-contracts/style-contract.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS,
   STYLE_V2_ENUM,
@@ -512,6 +512,16 @@ const HOST_DOC_OPTION_KEY = 'doc' + 'ument';
 
 function isStyleRecordV2Row(raw) {
   return raw instanceof Uint32Array && raw.length >= STYLE_RECORD_V2_STRIDE_WORDS;
+}
+
+// S6-5d: a v1 80-word StyleRecord carrier (raw buffer/view or `{ f32, u32 }` record).
+// Its slots are never read any more: callers fail closed or keep their null-skip
+// default instead of falling back to v1 slot readers.
+function isV1StyleRecordShaped(raw) {
+  if (!raw || typeof raw !== 'object') return false;
+  if (isStyleRecordV2Row(raw)) return false;
+  if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) return true;
+  return Boolean(raw.f32 && raw.u32 && typeof raw.f32.length === 'number');
 }
 
 /**
@@ -1003,29 +1013,11 @@ function mergeDirtyMask(prev, mask) {
   return prev | mask;
 }
 
-// M1493: paint-only 80-word StyleRecord fields. A change confined to these words
-// never moves layout boxes, sticky metadata or percent-transform layout shifts, so
-// a style/attribute dirty frame whose recomputed records only differ here can
-// rebuild the render plan without re-running layoutTree. Every other word (display,
-// box metrics, margins/padding/borders, flex/grid, font/text metrics, overflow,
-// visibility, flags, transform refs...) is treated as layout-relevant; unknown or
-// unattached data always falls back to a full layout pass.
-const PAINT_ONLY_STYLE_WORDS = (() => {
-  const names = [
-    'BG_COLOR_R', 'BG_COLOR_G', 'BG_COLOR_B', 'BG_COLOR_A',
-    'COLOR_R', 'COLOR_G', 'COLOR_B', 'COLOR_A',
-    'RADIUS_TL', 'RADIUS_TR', 'RADIUS_BR', 'RADIUS_BL',
-    'POINTER_EVENTS', 'GRAD_REF', 'BG_IMAGE_RES_ID',
-    'BORDER_COLOR_R', 'BORDER_COLOR_G', 'BORDER_COLOR_B', 'BORDER_COLOR_A',
-    'AUX_SHADOW_REF', 'BACKDROP_BLUR',
-  ];
-  const flags = new Array(STYLE_STRIDE_U32).fill(false);
-  for (const name of names) {
-    const index = STYLE_U32[name];
-    if (Number.isInteger(index) && index >= 0 && index < flags.length) flags[index] = true;
-  }
-  return flags;
-})();
+// M1493: per-element layout fingerprint. A v2 row is fingerprinted as a whole
+// (every word, paint words included), so any row change keeps the conservative
+// layout pass. A v1-shaped 80-word carrier has no readable v2 row and its v1
+// slots are never consulted (S6-5d), so it fails closed (null -> full layout).
+// Unknown or unattached data always falls back to a full layout pass.
 
 const RECORD_LAYOUT_FIELD_KEYS = Object.freeze([
   'textOverflow', 'text-overflow', 'verticalAlign', 'vertical-align', 'aspectRatio', 'aspect-ratio',
@@ -1082,19 +1074,10 @@ function styleRecordLayoutSignature(record) {
   if (!record || typeof record !== 'object') return null;
   try {
     let out = '';
-    const isV1Record = !isStyleRecordV2Row(record)
-      && (record instanceof ArrayBuffer || ArrayBuffer.isView(record)
-        || Boolean(record.f32 && record.u32 && typeof record.f32.length === 'number'));
-    if (isV1Record) {
-      for (let index = 0; index < STYLE_STRIDE_U32; index += 1) {
-        if (PAINT_ONLY_STYLE_WORDS[index]) continue;
-        out += (readStyleU32(record, index) >>> 0).toString(36) + '.';
-      }
-    } else {
-      const plainSig = canonicalSideValue(record);
-      if (plainSig === null) return null;
-      out = plainSig;
-    }
+    if (isV1StyleRecordShaped(record)) return null;
+    const plainSig = canonicalSideValue(record);
+    if (plainSig === null) return null;
+    out = plainSig;
     // M1441 min/max-width/height math decompositions travel on the declared
     // typed side channel (resolver side entry + record.mathLengthDecomps) and
     // drive layout clamping; M790 text-overflow and M926 side bypass fields may
@@ -2577,6 +2560,23 @@ export function createAirRuntime(deps) {
     return null;
   }
 
+  // S6-5d: style metric readers only trust 128-word StyleRecord v2 rows. `styleOf`
+  // may hand back a v1 80-word carrier (mixed resolvers) or a plain host style
+  // object; a v1 carrier's slots are never read — the node's v2 row is resolved
+  // instead (`styleOfV2Inherited`). Plain host style objects keep their own
+  // plain-field path (returns null here). Null when no v2 row exists.
+  function v2StyleMetricsFor(node, rawStyle) {
+    const direct = readStyleRecordV2Metrics(rawStyle);
+    if (direct !== null) return direct;
+    if (rawStyle !== null && rawStyle !== undefined && typeof rawStyle === 'object'
+      && !isV1StyleRecordShaped(rawStyle)) {
+      return null;
+    }
+    const row = styleOfV2Inherited(node);
+    if (row === null || row === undefined) return null;
+    return readStyleRecordV2Metrics(row);
+  }
+
   function styleOf(node) {
     if (!node || typeof node !== 'object') return directStyleOf ? directStyleOf(node) : null;
     if (resolvedStyles && typeof resolvedStyles.get === 'function') {
@@ -2717,16 +2717,14 @@ export function createAirRuntime(deps) {
     try {
       const rawStyle = styleOfValueForClip(box.node);
       let fontSize = 16;
-      const v2Metrics = readStyleRecordV2Metrics(rawStyle);
+      const v2Metrics = v2StyleMetricsFor(box.node, rawStyle);
       if (v2Metrics !== null) {
         if (v2Metrics.fontSize !== null) fontSize = v2Metrics.fontSize;
-      } else if (rawStyle && typeof rawStyle === 'object') {
+      } else if (rawStyle && typeof rawStyle === 'object' && !isV1StyleRecordShaped(rawStyle)) {
+        // Plain style objects may still carry a direct fontSize; a v1-shaped
+        // 80-word record is never read through v1 slots (S6-5d).
         const direct = Number(rawStyle.fontSize);
-        const isV1Record = !isStyleRecordV2Row(rawStyle)
-          && (rawStyle instanceof ArrayBuffer || ArrayBuffer.isView(rawStyle) || Boolean(rawStyle.f32 && rawStyle.u32));
-        const slotted = isV1Record ? Number(readStyleF32(rawStyle, STYLE_U32.FONT_SIZE)) : NaN;
         if (Number.isFinite(direct) && direct > 0) fontSize = direct;
-        else if (Number.isFinite(slotted) && slotted > 0) fontSize = slotted;
       }
       let rootFontSize = 16;
       const resolver = deps.styleResolver;
@@ -2994,15 +2992,11 @@ export function createAirRuntime(deps) {
     try {
       const rawStyle = styleOfValueForClip(node);
       if (!rawStyle || typeof rawStyle !== 'object') return false;
-      const v2Metrics = readStyleRecordV2Metrics(rawStyle);
+      const v2Metrics = v2StyleMetricsFor(node, rawStyle);
       if (v2Metrics !== null) {
         return v2Metrics.overflowX !== OVERFLOW.VISIBLE || v2Metrics.overflowY !== OVERFLOW.VISIBLE;
       }
-      if (isStyleRecordLike(rawStyle)) {
-        const ox = stickyOverflowKeyword(Number(readStyleU32(rawStyle, STYLE_U32.OVERFLOW_X)));
-        const oy = stickyOverflowKeyword(Number(readStyleU32(rawStyle, STYLE_U32.OVERFLOW_Y)));
-        return ox !== OVERFLOW.VISIBLE || oy !== OVERFLOW.VISIBLE;
-      }
+      if (isV1StyleRecordShaped(rawStyle)) return false;
       const ox = stickyOverflowKeyword(rawStyle.overflowX !== undefined ? rawStyle.overflowX : rawStyle.overflow);
       const oy = stickyOverflowKeyword(rawStyle.overflowY !== undefined ? rawStyle.overflowY : rawStyle.overflow);
       return ox !== OVERFLOW.VISIBLE || oy !== OVERFLOW.VISIBLE;
@@ -3030,18 +3024,13 @@ export function createAirRuntime(deps) {
     let borL = 0;
     try {
       const rawStyle = styleOfValueForClip(node);
-      const v2Metrics = readStyleRecordV2Metrics(rawStyle);
+      const v2Metrics = v2StyleMetricsFor(node, rawStyle);
       if (v2Metrics !== null) {
         borT = v2Metrics.borderWidths[0];
         borR = v2Metrics.borderWidths[1];
         borB = v2Metrics.borderWidths[2];
         borL = v2Metrics.borderWidths[3];
-      } else if (isStyleRecordLike(rawStyle)) {
-        borL = Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BL), 0));
-        borR = Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BR), 0));
-        borT = Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BT), 0));
-        borB = Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BB), 0));
-      } else if (rawStyle && typeof rawStyle === 'object') {
+      } else if (rawStyle && typeof rawStyle === 'object' && !isV1StyleRecordShaped(rawStyle)) {
         const bw = normalizeStyle(rawStyle).borderWidths || [0, 0, 0, 0];
         borT = Math.max(0, finiteOr(Number(bw[0]), 0));
         borR = Math.max(0, finiteOr(Number(bw[1]), 0));
@@ -3563,28 +3552,18 @@ export function createAirRuntime(deps) {
     return { left, right };
   }
 
-  function isStyleRecordLike(raw) {
-    if (!raw || typeof raw !== 'object') return false;
-    if (isStyleRecordV2Row(raw)) return false;
-    if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) return true;
-    return Boolean(raw.f32 && raw.u32 && typeof raw.f32.length === 'number');
-  }
-
-  function horizontalInsetsOf(rawStyle) {
+  function horizontalInsetsOf(rawStyle, node) {
     if (!rawStyle || typeof rawStyle !== 'object') return { left: 0, right: 0 };
-    const v2Metrics = readStyleRecordV2Metrics(rawStyle);
+    const v2Metrics = v2StyleMetricsFor(node, rawStyle);
     if (v2Metrics !== null) {
       return {
         left: v2Metrics.paddingWidths[3] + v2Metrics.borderWidths[3],
         right: v2Metrics.paddingWidths[1] + v2Metrics.borderWidths[1],
       };
     }
-    if (isStyleRecordLike(rawStyle)) {
-      return {
-        left: Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.PL), 0)) + Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BL), 0)),
-        right: Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.PR), 0)) + Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BR), 0)),
-      };
-    }
+    // S6-5d: a v1-shaped 80-word record has no readable v2 row and its v1 slots
+    // are never consulted; keep the null-skip zero-inset default.
+    if (isV1StyleRecordShaped(rawStyle)) return { left: 0, right: 0 };
     const normalized = normalizeStyle(rawStyle);
     const padding = plainPaddingSides(rawStyle);
     return {
@@ -3605,7 +3584,7 @@ export function createAirRuntime(deps) {
     if (!(box.w > 0)) return 0;
     let insets = { left: 0, right: 0 };
     try {
-      insets = horizontalInsetsOf(styleOf(parent));
+      insets = horizontalInsetsOf(styleOf(parent), parent);
     } catch (_styleError) {
       insets = { left: 0, right: 0 };
     }
@@ -3615,10 +3594,10 @@ export function createAirRuntime(deps) {
 
   // M994: true when `node`'s nearest element ancestor is a flex container (the
   // text is a direct flex item — an anonymous flex item when the node itself is
-  // the text). Accepts StyleRecord enums (DISPLAY.FLEX/INLINE_FLEX, flexDir
-  // ROW/ROW_REVERSE) and plain keyword/numeric style shapes; anything
-  // unrecognized is not a flex parent (fail soft to the legacy path).
-  function isFlexContainerStyle(rawStyle) {
+  // the text). Accepts StyleRecord v2 rows (display/flex-direction words) and
+  // plain keyword/numeric style shapes; anything unrecognized is not a flex
+  // parent (fail soft to the legacy path).
+  function isFlexContainerStyle(rawStyle, node) {
     if (!rawStyle || typeof rawStyle !== 'object') return false;
     try {
       const display = rawStyle.display;
@@ -3652,19 +3631,16 @@ export function createAirRuntime(deps) {
         }
         return true;
       }
-      const v2Metrics = readStyleRecordV2Metrics(rawStyle);
+      const v2Metrics = v2StyleMetricsFor(node, rawStyle);
       if (v2Metrics !== null) {
         if (v2Metrics.display !== STYLE_V2_ENUM.display.flex
           && v2Metrics.display !== STYLE_V2_ENUM.display['inline-flex']) return false;
         return v2Metrics.flexDirection === STYLE_V2_ENUM.flexDirection.row
           || v2Metrics.flexDirection === STYLE_V2_ENUM.flexDirection['row-reverse'];
       }
-      if (isStyleRecordLike(rawStyle)) {
-        const d = Number(readStyleU32(rawStyle, STYLE_U32.DISPLAY));
-        if (d !== DISPLAY.FLEX && d !== DISPLAY.INLINE_FLEX) return false;
-        const fd = Number(readStyleU32(rawStyle, STYLE_U32.FLEX_DIR));
-        return fd === FLEX_DIRECTION.ROW || fd === FLEX_DIRECTION.ROW_REVERSE;
-      }
+      // S6-5d: a v1-shaped 80-word record is never read through v1 slots and is
+      // not a flex parent (fail soft to the non-flex path).
+      if (isV1StyleRecordShaped(rawStyle)) return false;
     } catch (_flexStyleError) {
       return false;
     }
@@ -3681,7 +3657,7 @@ export function createAirRuntime(deps) {
     } catch (_styleError) {
       rawStyle = null;
     }
-    return isFlexContainerStyle(rawStyle);
+    return isFlexContainerStyle(rawStyle, parent);
   }
 
   // M1243: settled per-line frames of a text node's own layout box, read back
