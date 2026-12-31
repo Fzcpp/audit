@@ -26,10 +26,10 @@ import {
 import { runRust, STATUS_OK, SVG1_ERROR } from './svg-kernel-wasm.mjs';
 
 const encoder = new TextEncoder();
-const coreBytes = readFileSync(new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url));
+const coreBytes = readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
 const unifiedCore = loadCoreWasm({
   wasmBytes: new Uint8Array(coreBytes.buffer, coreBytes.byteOffset, coreBytes.byteLength).slice(),
-  abi: 2,
+  abi: 5,
 });
 const svgCoreAdapter = createSvgCoreAdapter({ core: unifiedCore });
 
@@ -47,18 +47,17 @@ function assertParity(name, rootOrFactory, options = {}) {
     Array.from(expectedBytes),
     `${name}: byte parity\nRUST: ${rust.text}\nJS:   ${expected}`,
   );
-  // Production adapter (unified core ABI v2 air_svg_* + production packer)
+  // Production adapter (unified core ABI 5 air_svg_* + production packer)
   // must produce the identical bytes as the JS oracle for the same tree.
   const viaAdapter = svgCoreAdapter.serializeSvgNode(root, options);
   assert.equal(viaAdapter, expected, `${name}: adapter byte parity`);
   return rust.text;
 }
 
-// Standalone-kernel parity for fixes landed after the unified-core dist-v2/v3
-// snapshots were built (attribute canonical casing, ECMAScript
-// Number#toString edge formatting): asserts the committed
-// `dist/audit_svg_kernel.wasm` against the JS oracle; the adapter assertion
-// catches up when audit-core rebuilds its embedded snapshot.
+// Standalone-kernel parity for fixes landed after the unified-core snapshot
+// was built (attribute canonical casing, ECMAScript Number#toString edge
+// formatting): asserts the committed `crates/audit-svg-kernel/dist/
+// audit_svg_kernel.wasm` against the JS oracle.
 function assertRustParity(name, rootOrFactory, options = {}) {
   const root = typeof rootOrFactory === 'function' ? rootOrFactory() : rootOrFactory;
   chain(root);

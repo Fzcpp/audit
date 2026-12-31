@@ -1,20 +1,14 @@
 /**
- * M239 unified-core layout UST1 side-table consumer acceptance test (pure
+ * M239/M606 unified-core layout UST1 side-table consumer acceptance test (pure
  * Node, read-only on committed artifacts).
  *
- * The M234/M238 committed core artifacts (`dist/audit_core.wasm` v1 and
- * `dist-v2/audit_core.wasm` v2) still embedded the pre-M229 layout kernel,
- * which rejected UST1 side-table streams with status 36 (InvalidRecord) even
- * though `src/air-layout/rust-layout.mjs` already emits UST1 by default.
- * M239 rebuilt both profiles deterministically against the merged kernels
- * (M229 layout UST1 consumer, M224 ust1, M231 render-plan, M213 font); this
- * test pins the end-to-end layout side-table path through the committed core
- * wasm (M244 rebuilt both profiles again against the M236 style kernel;
- * the UST1 layout path pinned here is unchanged):
+ * The committed unified core (`crates/audit-core/dist-v5/audit_core.wasm`,
+ * ABI 5) is the only core profile and embeds the layout kernel that consumes
+ * UST1 side-table streams (M229 layout UST1 consumer, M224 ust1, M231
+ * render-plan, M213 font, M236 style kernel):
  *   - a UST1 stream produced by `src/air-contracts/ust1-codec.mjs` is
- *     accepted by `air_layout_set_side_tables` (status 0) in both the v1 and
- *     v2 core profiles, relayout succeeds, and the grid boxes are
- *     byte-identical to the legacy AIRS stream arm;
+ *     accepted by `air_layout_set_side_tables` (status 0), relayout succeeds,
+ *     and the grid boxes are byte-identical to the legacy AIRS stream arm;
  *   - the UST1 gridTracks actually drive geometry (children are laid out in
  *     the grid columns, not stretched to the 300px container);
  *   - invalid UST1 streams still fail closed: newer header version,
@@ -25,7 +19,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 
@@ -70,10 +63,7 @@ const UST1_TABLE_KINDS = [
   'backgroundLayers', 'gridTracks', 'animations', 'textExtras', 'tableStyles', 'images',
 ];
 
-const CORES = [
-  ['v1 dist', '../../crates/audit-core/dist/audit_core.wasm'],
-  ['v2 dist-v2', '../../crates/audit-core/dist-v2/audit_core.wasm'],
-];
+const CORE_V5_WASM = '../../crates/audit-core/dist-v5/audit_core.wasm';
 
 function emptyTables() {
   const tables = {};
@@ -124,6 +114,7 @@ function f32Bits(value) {
 async function instantiateCore(relative) {
   const url = new URL(relative, import.meta.url);
   const { instance } = await WebAssembly.instantiate(readFileSync(url), {});
+  assert.equal(instance.exports.air_core_abi_version(), 5);
   return instance.exports;
 }
 
@@ -357,74 +348,72 @@ function runWire(api, corpus, words) {
   return { arena, session, setRc, relayoutRc, rows, boxes };
 }
 
-for (const [label, relative] of CORES) {
-  test(`M239 ${label} core accepts UST1 layout side tables with AIRS parity`, async () => {
-    const api = await instantiateCore(relative);
-    const corpus = gridCorpus();
-    const airs = runWire(api, corpus, corpus.airs);
-    const ust1 = runWire(api, corpus, corpus.ust1);
+test('M239/M606 committed dist-v5 core (ABI 5) accepts UST1 layout side tables with AIRS parity', async () => {
+  const api = await instantiateCore(CORE_V5_WASM);
+  const corpus = gridCorpus();
+  const airs = runWire(api, corpus, corpus.airs);
+  const ust1 = runWire(api, corpus, corpus.ust1);
 
-    assert.equal(airs.setRc, ERR_OK, 'legacy AIRS stream baseline accepted');
-    assert.equal(airs.relayoutRc, ERR_OK, 'legacy AIRS relayout succeeds');
-    assert.equal(ust1.setRc, ERR_OK, 'UST1 side-table stream accepted (pre-M229 cores returned 36)');
-    assert.equal(ust1.relayoutRc, ERR_OK, 'UST1 relayout succeeds');
-    assert.deepEqual(ust1.rows, airs.rows, 'UST1 output rows byte-identical to legacy AIRS arm');
+  assert.equal(airs.setRc, ERR_OK, 'legacy AIRS stream baseline accepted');
+  assert.equal(airs.relayoutRc, ERR_OK, 'legacy AIRS relayout succeeds');
+  assert.equal(ust1.setRc, ERR_OK, 'UST1 side-table stream accepted');
+  assert.equal(ust1.relayoutRc, ERR_OK, 'UST1 relayout succeeds');
+  assert.deepEqual(ust1.rows, airs.rows, 'UST1 output rows byte-identical to legacy AIRS arm');
 
-    const container = ust1.boxes.get(10);
-    const first = ust1.boxes.get(11);
-    const second = ust1.boxes.get(12);
-    assert.deepEqual(container, [0, 0, 300, 20]);
-    assert.ok(first[2] < container[2], 'gridTracks split the 300px container into columns');
-    assert.equal(second[0], first[0] + first[2] + 10, 'column gap 10px separates the two grid items');
-    assert.equal(first[3], second[3], 'both grid items share the 20px row');
-    assert.deepEqual(Array.from(ust1.boxes.entries()), Array.from(airs.boxes.entries()));
+  const container = ust1.boxes.get(10);
+  const first = ust1.boxes.get(11);
+  const second = ust1.boxes.get(12);
+  assert.deepEqual(container, [0, 0, 300, 20]);
+  assert.ok(first[2] < container[2], 'gridTracks split the 300px container into columns');
+  assert.equal(second[0], first[0] + first[2] + 10, 'column gap 10px separates the two grid items');
+  assert.equal(first[3], second[3], 'both grid items share the 20px row');
+  assert.deepEqual(Array.from(ust1.boxes.entries()), Array.from(airs.boxes.entries()));
 
-    api.air_layout_session_free(airs.session.handle);
-    api.air_layout_session_free(ust1.session.handle);
-  });
+  api.air_layout_session_free(airs.session.handle);
+  api.air_layout_session_free(ust1.session.handle);
+});
 
-  test(`M239 ${label} core rejects corrupt UST1 side-table streams fail-closed`, async () => {
-    const api = await instantiateCore(relative);
-    const corpus = gridCorpus();
-    const arena = makeArena(api);
-    arena.reserve(16384);
-    const session = writeSession(api, arena, { styles: corpus.styles, nodes: corpus.nodes });
+test('M239/M606 committed dist-v5 core (ABI 5) rejects corrupt UST1 side-table streams fail-closed', async () => {
+  const api = await instantiateCore(CORE_V5_WASM);
+  const corpus = gridCorpus();
+  const arena = makeArena(api);
+  arena.reserve(16384);
+  const session = writeSession(api, arena, { styles: corpus.styles, nodes: corpus.nodes });
 
-    const goodPtr = writeSideWords(arena, corpus.ust1);
-    assert.equal(api.air_layout_set_side_tables(session.handle, goodPtr, corpus.ust1.length), ERR_OK);
-    assert.equal(relayout(api, session), ERR_OK);
-    const boxesBefore = readBoxes(api, session.handle, corpus.nodes.length);
+  const goodPtr = writeSideWords(arena, corpus.ust1);
+  assert.equal(api.air_layout_set_side_tables(session.handle, goodPtr, corpus.ust1.length), ERR_OK);
+  assert.equal(relayout(api, session), ERR_OK);
+  const boxesBefore = readBoxes(api, session.handle, corpus.nodes.length);
 
-    const newer = corpus.ust1.slice();
-    newer[1] = 2;
-    const newerPtr = writeSideWords(arena, newer);
-    assert.equal(api.air_layout_set_side_tables(session.handle, newerPtr, newer.length), ERR_INVALID_RECORD);
+  const newer = corpus.ust1.slice();
+  newer[1] = 2;
+  const newerPtr = writeSideWords(arena, newer);
+  assert.equal(api.air_layout_set_side_tables(session.handle, newerPtr, newer.length), ERR_INVALID_RECORD);
 
-    const truncated = corpus.ust1.slice(0, corpus.ust1.length - 5);
-    const truncPtr = writeSideWords(arena, truncated);
-    assert.equal(api.air_layout_set_side_tables(session.handle, truncPtr, truncated.length), ERR_INVALID_RECORD);
+  const truncated = corpus.ust1.slice(0, corpus.ust1.length - 5);
+  const truncPtr = writeSideWords(arena, truncated);
+  assert.equal(api.air_layout_set_side_tables(session.handle, truncPtr, truncated.length), ERR_INVALID_RECORD);
 
-    const badChecksum = corpus.ust1.slice();
-    badChecksum[14] = (badChecksum[14] ^ 1) >>> 0;
-    const badPtr = writeSideWords(arena, badChecksum);
-    assert.equal(api.air_layout_set_side_tables(session.handle, badPtr, badChecksum.length), ERR_INVALID_RECORD);
+  const badChecksum = corpus.ust1.slice();
+  badChecksum[14] = (badChecksum[14] ^ 1) >>> 0;
+  const badPtr = writeSideWords(arena, badChecksum);
+  assert.equal(api.air_layout_set_side_tables(session.handle, badPtr, badChecksum.length), ERR_INVALID_RECORD);
 
-    // Failed stream updates are atomic: the previous UST1 side table stays
-    // active and relayout still produces the prior boxes.
-    assert.equal(relayout(api, session), ERR_OK);
-    assert.deepEqual(readBoxes(api, session.handle, corpus.nodes.length), boxesBefore);
+  // Failed stream updates are atomic: the previous UST1 side table stays
+  // active and relayout still produces the prior boxes.
+  assert.equal(relayout(api, session), ERR_OK);
+  assert.deepEqual(readBoxes(api, session.handle, corpus.nodes.length), boxesBefore);
 
-    // Out-of-range StyleRecord ref word (style 1 word 115 -> 99 while the
-    // stream has two gridTracks rows) rejects atomically at set_tree/relayout.
-    const dv = new DataView(api.memory.buffer);
-    dv.setUint32(session.styleTable + 512 + W_GRID_TRACKS_REF * 4, 99, true);
-    assert.equal(api.air_layout_set_tree(...session.setTreeArgs), ERR_OK);
-    assert.equal(api.air_layout_output_count(session.handle), 0, 'set_tree clears the previous output');
-    assert.equal(api.air_layout_set_side_tables(session.handle, goodPtr, corpus.ust1.length), ERR_INVALID_RECORD,
-      'set_side_tables validates the patched StyleRecord ref words against the UST1 row counts');
-    assert.equal(relayout(api, session), ERR_INVALID_RECORD,
-      'relayout rejects out-of-range UST1 refs fail-closed');
-    assert.equal(api.air_layout_output_count(session.handle), 0, 'failed relayout produced no partial output');
-    api.air_layout_session_free(session.handle);
-  });
-}
+  // Out-of-range StyleRecord ref word (style 1 word 115 -> 99 while the
+  // stream has two gridTracks rows) rejects atomically at set_tree/relayout.
+  const dv = new DataView(api.memory.buffer);
+  dv.setUint32(session.styleTable + 512 + W_GRID_TRACKS_REF * 4, 99, true);
+  assert.equal(api.air_layout_set_tree(...session.setTreeArgs), ERR_OK);
+  assert.equal(api.air_layout_output_count(session.handle), 0, 'set_tree clears the previous output');
+  assert.equal(api.air_layout_set_side_tables(session.handle, goodPtr, corpus.ust1.length), ERR_INVALID_RECORD,
+    'set_side_tables validates the patched StyleRecord ref words against the UST1 row counts');
+  assert.equal(relayout(api, session), ERR_INVALID_RECORD,
+    'relayout rejects out-of-range UST1 refs fail-closed');
+  assert.equal(api.air_layout_output_count(session.handle), 0, 'failed relayout produced no partial output');
+  api.air_layout_session_free(session.handle);
+});

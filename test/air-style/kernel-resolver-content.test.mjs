@@ -11,8 +11,8 @@
  * `StyleResolver` (strings, keywords, unsupported forms, counters, cascade,
  * viewport/state-dependent content), kernel-only preference + fail-closed
  * row-error behavior, default-kernel limitation (`hasKernelContent === false`,
- * `getContentInfo() === undefined`) vs dist-v4 unified core content-info
- * (`hasKernelContent === true`, `contentSource === 'kernel'`), adapter path,
+ * `getContentInfo() === undefined`) vs the ABI 5 dist-v5 unified core
+ * content-info (`hasKernelContent === true`, `contentSource === 'kernel'`), adapter path,
  * fake-bridge keyed lookups and malformed/present-but-missing content row
  * negatives.
  */
@@ -41,7 +41,7 @@ import { doc, el, textNode } from './helpers.mjs';
 const DEFAULT_WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url));
 const CONTENT_WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist-content/audit_style_kernel.wasm', import.meta.url));
 const CONTENT_V3_WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist-content-v3/audit_style_kernel.wasm', import.meta.url));
-const CORE_WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v4/audit_core.wasm', import.meta.url));
+const CORE_WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
 
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 const SMALL_VIEWPORT = Object.freeze({ width: 500, height: 400 });
@@ -512,10 +512,10 @@ test('M264/M534 kernel content is the only source: contentDelegate is inert on r
 });
 
 // ---------------------------------------------------------------------------
-// 6. Default kernel limitation / dist-v4 unified core content-info + view + adapter path
+// 6. Default kernel limitation / ABI 5 unified core content-info + view + adapter path
 // ---------------------------------------------------------------------------
 
-test('M264 default kernel lacks content-info (delegate fallback preserved); dist-v4 unified core exposes it', async () => {
+test('M264/M606 default kernel lacks content-info (delegate fallback preserved); dist-v5 unified core exposes it', async () => {
   const rules = [{ selector: '.a::before', declarations: { content: '"X"', color: '#112233' } }];
   const rulesBytes = apr1FromRules(rules);
   const node = el('div', { className: 'a' });
@@ -560,7 +560,7 @@ test('M264 default kernel lacks content-info (delegate fallback preserved); dist
   assert.equal(calls[0][1], '::before');
   assert.deepEqual(calls[0][2], { viewport });
 
-  // Unified core dist-v4 (ABI 4) carries the air_style_content_* exports
+  // Unified core dist-v5 (ABI 5) carries the air_style_content_* exports
   // (M289/M386), so the facade prefers kernel content rows.
   const coreBytes = bytesOf(CORE_WASM_PATH);
   const { instance: coreInstance } = await WebAssembly.instantiate(coreBytes, {});
