@@ -48,7 +48,8 @@ after(() => {
 
 const directLayout = createRustLayout();
 const layoutTree = (root, options) => directLayout.layoutTree(root, options);
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
+import { createStyleKernelResolverView } from '../../src/air-style/kernel-resolver.mjs';
 import { parseCssTextToRules } from '../../src/air-assembly/css-text.mjs';
 import {
   buildLayoutCallContext,
@@ -84,20 +85,52 @@ function parseRules(cssTexts) {
   return rules;
 }
 
+// Kernel resolver view for the layout-options hook chain, plus a typed
+// math-length adapter: `getComputedExtraStyle` exposes the SCX1 `math.*`
+// expression strings, which `createResolverLayoutHooks` decomposes into the
+// containing-block-relative branch table air-layout folds.
+function layoutStyleSource(harness) {
+  const view = createStyleKernelResolverView(harness.kernel, { omit: ['resolveNode'] });
+  const mathEffectiveOf = (node) => {
+    const extra = harness.getComputedExtraStyle(node);
+    const effective = new Map();
+    if (extra && extra.math) {
+      for (const [key, value] of Object.entries(extra.math)) {
+        if (typeof value === 'string') {
+          effective.set(key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`), value);
+        }
+      }
+    }
+    return effective;
+  };
+  return {
+    ...view,
+    _lookupSideEntry(node) {
+      if (!node || typeof node !== 'object') return null;
+      return { effective: mathEffectiveOf(node), fontSize: 16, rootFontSizeForChildren: 16 };
+    },
+  };
+}
+
 function layoutDocument(html, cssTexts, viewport = VP) {
   const doc = buildDocumentFromHtml(html);
-  const resolver = new StyleResolver({});
-  resolver.setRules(parseRules(cssTexts));
-  resolver.resolveTree(doc.documentElement, { viewport });
-  const hooks = createResolverLayoutHooks(resolver, { viewport });
-  const ctx = buildLayoutCallContext({
-    viewport,
-    getStyleRecord: (node) => resolver.resolveNode(node, { viewport }),
-    measureTextRun,
-    getSideTables: () => ({ transforms: resolver._tables.transforms }),
-  }, hooks, {}, viewport);
-  const res = layoutTree(doc.documentElement, ctx);
-  return { doc, resolver, res };
+  const harness = createKernelTestHarness(parseRules(cssTexts));
+  try {
+    harness.resolveTree(doc.documentElement, { viewport });
+    const hooks = createResolverLayoutHooks(layoutStyleSource(harness), { viewport });
+    const ctx = buildLayoutCallContext({
+      viewport,
+      getStyleRecordV2: (node) => harness.getStyleRecordV2(node),
+      getStyleRecordV2SideTables: () => harness.getStyleRecordV2SideTables(),
+      measureTextRun,
+    }, hooks, {}, viewport);
+    const res = layoutTree(doc.documentElement, ctx);
+    return { doc, harness, res };
+  } finally {
+    // The returned result is fully materialized; the harness session can be
+    // released once layout has consumed the v2 rows and side tables.
+    harness.dispose();
+  }
 }
 
 function byId(doc, id) {
