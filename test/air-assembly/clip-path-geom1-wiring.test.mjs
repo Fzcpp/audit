@@ -1,11 +1,10 @@
-// M450 GEOM-1: production wiring of the render kernel abi-v8 clip-path slice.
-//
-// dist-v5 (`crates/audit-core/dist-v5/audit_core.wasm`, core ABI 5, caps
-// 0xfffffe / bit 17 CAP_RENDER_GEOM_CLIP 0x20000) exports the abi-v8 clip
-// surface (`air_render_set_clip_refbox` / `air_render_clip_refbox_stride_u32`
-// + `air_render_abi_version() === 3`). `src/air-assembly/assembly.mjs` now
-// calls `configureClipPathKernel` with the validated unified-core binding when
-// that surface is present, and leaves the JS oracle path active when absent.
+// M450 GEOM-1: production wiring of the render kernel abi-v8 clip-path slice
+// on the ABI 5 unified core (`crates/audit-core/dist-v5/audit_core.wasm`,
+// caps bit 17 CAP_RENDER_GEOM_CLIP 0x20000). The core exports the abi-v8 clip
+// surface (`air_render_set_clip_refbox` /
+// `air_render_clip_refbox_stride_u32` + `air_render_abi_version() === 3`) and
+// `src/air-assembly/assembly.mjs` installs the clip kernel adapter via
+// `configureClipPathKernel` for the validated binding.
 //
 // Layers:
 //   1. dist-v5 feature detection + adapter parity vs the JS oracle
@@ -14,13 +13,17 @@
 //      referenceBox, calc, var(), and kernel-declined records.
 //   2. Fail-closed malformed kernel outputs: NaN / non-integer / short /
 //      out-of-range clip tables, wrong row shape, protocol errors, throwing
-//      exports, and malformed shapes from a prebuilt adapter all fall back to
-//      the JS oracle (never throw, never return bad geometry).
-//   3. Assembly wiring: a dist-v5 unified core installs the kernel adapter
-//      (`handle.clipPathKernel`, `getClipPathKernel()`) and frame clip
-//      resolution calls the kernel exports; a core without the abi-v8 exports
-//      (dist-v4, or dist-v5 with the two exports stripped) keeps the JS
-//      fallback; dispose clears the installed kernel.
+//      exports, and malformed shapes from a prebuilt adapter all throw a typed
+//      `ClipPathKernelError` (`code: 'CLIP_PATH_KERNEL_ERROR'`, message prefix
+//      `CLIP_PATH_KERNEL_FAULT:`) — never JS oracle geometry.
+//   3. Kernel-only ABI5 assembly wiring: a dist-v5 unified core installs the
+//      kernel adapter (`handle.clipPathKernel`, `getClipPathKernel()`) and
+//      frame clip resolution routes clip geometry through the kernel exports
+//      (`air_render_set_clip_refbox` / `air_render_build`, clip table shapes
+//      decoded per item); non-ABI5 cores fail closed at construction and a
+//      core with the abi-v8 exports missing installs no kernel adapter (no JS
+//      fallback is wired at all); dispose restores the previous module adapter
+//      (LIFO) and only clears the kernel it installed.
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -40,6 +43,9 @@ import {
   resolveClipPathForBox,
   resolveClipPathString,
 } from '../../src/air-assembly/clip-path.mjs';
+import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/index.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
+import { bakeCssTextsToPrecompiled } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   createAir1RuntimeAssembly,
   createFakePlatform,
@@ -49,8 +55,8 @@ import {
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, '..', '..');
 const DIST_V5_PATH = path.join(REPO_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
-const DIST_V4_PATH = path.join(REPO_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm');
 const CAP_RENDER_GEOM_CLIP = 0x20000;
+const CLIP_PATH_FLAG = 128;
 
 const BOX = { x: 10, y: 20, w: 100, h: 50 };
 const CTX = { fontSize: 10, rootFontSize: 16, viewport: { width: 300, height: 200 } };
@@ -71,6 +77,19 @@ function loadCore(file) {
     coreCache.set(file, new WebAssembly.Instance(module, {}).exports);
   }
   return coreCache.get(file);
+}
+
+function assertKernelFault(fn, label, expectedReason) {
+  assert.throws(fn, (error) => {
+    assert.ok(error instanceof Error, `${label}: expected an Error instance`);
+    assert.equal(error.name, 'ClipPathKernelError', `${label}: error name`);
+    assert.equal(error.code, 'CLIP_PATH_KERNEL_ERROR', `${label}: error code`);
+    assert.match(error.message, /^CLIP_PATH_KERNEL_FAULT:/, `${label}: fault message prefix`);
+    if (expectedReason !== undefined) {
+      assert.equal(error.reason, expectedReason, `${label}: fault reason`);
+    }
+    return true;
+  });
 }
 
 function closeTo(actual, expected, label, eps = 1e-3) {
@@ -133,7 +152,7 @@ function assertShapeClose(actual, expected, label, eps = 1e-3) {
 // 1. dist-v5 feature detection + adapter parity vs JS oracle
 // ---------------------------------------------------------------------------
 
-test('M450 dist-v5 exposes the abi-v8 clip surface; dist-v4 keeps JS fallback', () => {
+test('M450/M550 dist-v5 exposes the abi-v8 clip surface; a core missing the clip exports installs no kernel', () => {
   const v5 = loadCore(DIST_V5_PATH);
   assert.equal(v5.air_render_abi_version(), CLIP_PATH_KERNEL_ABI_VERSION);
   assert.equal(v5.air_render_clip_refbox_stride_u32(), CLIP_PATH_KERNEL_REFBOX_STRIDE_U32);
@@ -146,16 +165,26 @@ test('M450 dist-v5 exposes the abi-v8 clip surface; dist-v4 keeps JS fallback', 
   assert.equal(report.clipRefboxStrideU32, CLIP_PATH_KERNEL_REFBOX_STRIDE_U32);
   assert.deepEqual(report.missing, []);
 
-  const v4 = loadCore(DIST_V4_PATH);
-  const v4Report = detectClipPathKernelAbiV8(v4);
-  assert.equal(v4Report.available, false);
-  assert.equal(v4Report.abiV8, false);
-  assert.equal(v4Report.reason, 'missing-exports');
+  // A binding whose clip surface is absent (the two abi-v8 exports stripped)
+  // is not available: configure installs no kernel adapter and the typed
+  // adapter constructor fails closed.
+  const stripped = { ...v5 };
+  for (const name of CLIP_PATH_KERNEL_V8_EXPORTS) delete stripped[name];
+  const strippedReport = detectClipPathKernelAbiV8(stripped);
+  assert.equal(strippedReport.available, false);
+  assert.equal(strippedReport.abiV8, false);
+  assert.equal(strippedReport.reason, 'missing-exports');
   for (const name of CLIP_PATH_KERNEL_V8_EXPORTS) {
-    assert.ok(v4Report.missing.includes(name), `dist-v4 must miss ${name}`);
+    assert.ok(strippedReport.missing.includes(name), `stripped core must miss ${name}`);
   }
-  assert.equal(configureClipPathKernel(v4), null);
+  assert.equal(configureClipPathKernel(stripped), null);
   assert.equal(getClipPathKernel(), null);
+  assert.throws(
+    () => createClipPathKernelAdapter(stripped),
+    (error) => error instanceof TypeError
+      && error.code === 'CLIP_PATH_KERNEL_UNAVAILABLE'
+      && error.report && error.report.abiV8 === false,
+  );
 });
 
 test('M450 dist-v5 adapter parity vs JS oracle (rect/xywh, units, refBox/insets)', () => {
@@ -236,7 +265,7 @@ test('M450 dist-v5 adapter parity vs JS oracle (rect/xywh, units, refBox/insets)
 });
 
 // ---------------------------------------------------------------------------
-// 2. Malformed kernel outputs fail closed
+// 2. Malformed kernel outputs fail closed (typed ClipPathKernelError)
 // ---------------------------------------------------------------------------
 
 function createMockKernel(options = {}) {
@@ -286,10 +315,11 @@ function clipRow(values) {
   return { width: 4, height: 1, data };
 }
 
-test('M450 malformed kernel clip tables fail closed to the JS oracle', () => {
+test('M450/M550 malformed kernel clip tables throw ClipPathKernelError (never JS oracle geometry)', () => {
   const record = parseBasicClipPath('inset(10px 20px 30px 40px)');
   clearClipPathKernel();
   const jsShape = resolveClipPathForBox(record, BOX, { ...CTX });
+  assert.ok(jsShape && jsShape.type === 'inset', 'JS oracle would resolve this shape if it were consulted');
 
   const shortPolygon = new Float32Array(16);
   shortPolygon[0] = 1;
@@ -297,71 +327,65 @@ test('M450 malformed kernel clip tables fail closed to the JS oracle', () => {
   shortPolygon[2] = 100; // count claims 100 points, table only holds 16 floats
 
   const cases = [
-    ['nan kind', clipRow([NaN, 0, 0, 0, 1, 2, 3, 4])],
-    ['fractional kind', clipRow([1.5, 0, 3, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])],
-    ['unknown kind', clipRow([9, 0, 0, 0, 1, 2, 3, 4])],
-    ['polygon bad fillRule', clipRow([1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])],
-    ['polygon nan count', clipRow([1, 0, NaN, 0, 1, 2, 3, 4])],
-    ['polygon fractional count', clipRow([1, 0, 3.5, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])],
-    ['polygon count too small', clipRow([1, 0, 2, 0, 1, 2, 3, 4, 5, 6, 7, 8])],
-    ['polygon short table', { width: 4, height: 1, data: shortPolygon }],
-    ['polygon nan coordinate', clipRow([1, 0, 3, 0, NaN, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])],
-    ['inset nan rect', clipRow([2, 0, 0, 0, NaN, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0])],
-    ['inset negative round', clipRow([2, 0, 0, 0, 1, 2, 3, 4, -1, 0, 0, 0, 0, 0, 0, 0])],
-    ['inset nan round', clipRow([2, 0, 0, 0, 1, 2, 3, 4, NaN, 0, 0, 0, 0, 0, 0, 0])],
-    ['circle negative radius', clipRow([3, 0, 0, 0, 40, 40, -5, 0])],
-    ['circle nan center', clipRow([3, 0, 0, 0, NaN, 40, 5, 0])],
-    ['ellipse negative radiusY', clipRow([4, 0, 0, 0, 40, 40, 20, -10])],
-    ['ellipse nan radiusX', clipRow([4, 0, 0, 0, 40, 40, NaN, 10])],
-    ['empty clip sentinel', clipRow([3, 0, 0, 0, -1e9, -1e9, 0, 0])],
-    ['two table rows', { width: 4, height: 2, data: new Float32Array(32) }],
-    ['zero width', { width: 0, height: 1, data: new Float32Array(16) }],
-    ['zero length', { width: 4, height: 1, len: 0, data: new Float32Array(16) }],
-    ['len below width', { width: 8, height: 1, len: 16, data: new Float32Array(16) }],
-    ['unaligned ptr', { width: 4, height: 1, ptr: 513, data: new Float32Array(16) }],
-    ['out-of-bounds ptr', { width: 4, height: 1, ptr: (1 << 20) - 8, data: new Float32Array(16) }],
+    ['nan kind', clipRow([NaN, 0, 0, 0, 1, 2, 3, 4]), 'malformed-clip-table:non-integer-kind'],
+    ['fractional kind', clipRow([1.5, 0, 3, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]), 'malformed-clip-table:non-integer-kind'],
+    ['unknown kind', clipRow([9, 0, 0, 0, 1, 2, 3, 4]), 'malformed-clip-table:unknown-row-kind'],
+    ['polygon bad fillRule', clipRow([1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]), 'malformed-clip-table:bad-fill-rule'],
+    ['polygon nan count', clipRow([1, 0, NaN, 0, 1, 2, 3, 4]), 'malformed-clip-table:bad-point-count'],
+    ['polygon fractional count', clipRow([1, 0, 3.5, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]), 'malformed-clip-table:bad-point-count'],
+    ['polygon count too small', clipRow([1, 0, 2, 0, 1, 2, 3, 4, 5, 6, 7, 8]), 'malformed-clip-table:bad-point-count'],
+    ['polygon short table', { width: 4, height: 1, data: shortPolygon }, 'malformed-clip-table:short-polygon-table'],
+    ['polygon nan coordinate', clipRow([1, 0, 3, 0, NaN, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]), 'malformed-clip-table:non-finite-point'],
+    ['inset nan rect', clipRow([2, 0, 0, 0, NaN, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0]), 'malformed-clip-table:non-finite-rect'],
+    ['inset negative round', clipRow([2, 0, 0, 0, 1, 2, 3, 4, -1, 0, 0, 0, 0, 0, 0, 0]), 'malformed-clip-table:bad-round-radius'],
+    ['inset nan round', clipRow([2, 0, 0, 0, 1, 2, 3, 4, NaN, 0, 0, 0, 0, 0, 0, 0]), 'malformed-clip-table:bad-round-radius'],
+    ['circle negative radius', clipRow([3, 0, 0, 0, 40, 40, -5, 0]), 'malformed-clip-table:bad-circle-radius'],
+    ['circle nan center', clipRow([3, 0, 0, 0, NaN, 40, 5, 0]), 'malformed-clip-table:bad-circle-radius'],
+    ['ellipse negative radiusY', clipRow([4, 0, 0, 0, 40, 40, 20, -10]), 'malformed-clip-table:bad-ellipse-radius'],
+    ['ellipse nan radiusX', clipRow([4, 0, 0, 0, 40, 40, NaN, 10]), 'malformed-clip-table:bad-ellipse-radius'],
+    ['two table rows', { width: 4, height: 2, data: new Float32Array(32) }, 'malformed-clip-table:bad-clip-table-dims:4x2:32'],
+    ['zero width', { width: 0, height: 1, data: new Float32Array(16) }, 'malformed-clip-table:bad-clip-table-dims:0x1:16'],
+    ['zero length', { width: 4, height: 1, len: 0, data: new Float32Array(16) }, 'malformed-clip-table:empty-clip-table'],
+    ['len below width', { width: 8, height: 1, len: 16, data: new Float32Array(16) }, 'malformed-clip-table:bad-clip-table-dims:8x1:16'],
+    ['unaligned ptr', { width: 4, height: 1, ptr: 513, data: new Float32Array(16) }, 'malformed-clip-table:bad-clip-table-dims:4x1:16'],
+    ['out-of-bounds ptr', { width: 4, height: 1, ptr: (1 << 20) - 8, data: new Float32Array(16) }, 'malformed-clip-table:clip-table-out-of-bounds'],
   ];
 
-  for (const [label, table] of cases) {
+  for (const [label, table, expectedReason] of cases) {
     clearClipPathKernel();
     const { exports, state } = createMockKernel({ clipTable: table });
     const adapter = createClipPathKernelAdapter(exports);
-    assert.equal(adapter.resolveClipPath(record, BOX, { ...CTX }), null, `${label}: adapter declines`);
-    assert.equal(state.buildCalls, 1, `${label}: kernel attempted before declining`);
+    assertKernelFault(() => adapter.resolveClipPath(record, BOX, { ...CTX }), `${label}: direct adapter`, expectedReason);
+    assert.equal(state.buildCalls, 1, `${label}: kernel attempted before faulting`);
     configureClipPathKernel(exports);
-    assert.deepEqual(
-      resolveClipPathForBox(record, BOX, { ...CTX }),
-      jsShape,
-      `${label}: JS oracle fallback`,
-    );
-    assert.equal(state.buildCalls, 2, `${label}: routed call also declines`);
+    assertKernelFault(() => resolveClipPathForBox(record, BOX, { ...CTX }), `${label}: resolveClipPathForBox`, expectedReason);
+    assertKernelFault(() => resolveClipPathString('inset(10px 20px 30px 40px)', BOX, { ...CTX }), `${label}: resolveClipPathString`, expectedReason);
+    assert.equal(state.buildCalls, 3, `${label}: each routed call ran the kernel and failed closed`);
+    assert.equal(state.sessionFreeCalls, state.sessionNewCalls, `${label}: sessions released on fault`);
   }
 
-  // Protocol errors and throwing exports also decline without escaping.
-  for (const [label, options] of [
-    ['protocol error', { buildStatus: 2, clipTable: clipRow([2, 0, 0, 0, 1, 2, 3, 4]) }],
-    ['unsupported feature', { buildStatus: 3, clipTable: clipRow([2, 0, 0, 0, 1, 2, 3, 4]) }],
-    ['throwing build', { failOn: 'build', clipTable: clipRow([2, 0, 0, 0, 1, 2, 3, 4]) }],
+  // Protocol errors and throwing exports also fail closed with typed faults.
+  for (const [label, options, expectedReason] of [
+    ['protocol error', { buildStatus: 2, clipTable: clipRow([2, 0, 0, 0, 1, 2, 3, 4]) }, 'build-status-2'],
+    ['unsupported feature', { buildStatus: 3, clipTable: clipRow([2, 0, 0, 0, 1, 2, 3, 4]) }, 'build-status-3'],
+    ['throwing build', { failOn: 'build', clipTable: clipRow([2, 0, 0, 0, 1, 2, 3, 4]) }, 'kernel-export-threw'],
   ]) {
     clearClipPathKernel();
     const { exports } = createMockKernel(options);
     configureClipPathKernel(exports);
-    assert.deepEqual(
-      resolveClipPathForBox(record, BOX, { ...CTX }),
-      jsShape,
-      `${label}: JS oracle fallback`,
-    );
+    assertKernelFault(() => resolveClipPathForBox(record, BOX, { ...CTX }), `${label}: resolveClipPathForBox`, expectedReason);
+    clearClipPathKernel();
   }
 });
 
-test('M450 malformed shapes from a prebuilt adapter fail closed to the JS oracle', () => {
+test('M450/M550 malformed shapes from a prebuilt adapter throw ClipPathKernelError (never JS oracle geometry)', () => {
   const record = parseBasicClipPath('inset(10px 20px 30px 40px)');
   clearClipPathKernel();
   const jsShape = resolveClipPathForBox(record, BOX, { ...CTX });
+  assert.ok(jsShape && jsShape.type === 'inset', 'JS oracle would resolve this shape if it were consulted');
 
+  // Malformed non-null shapes from a prebuilt adapter are rejected fail-closed.
   const badShapes = [
-    null,
-    undefined,
     42,
     'inset',
     {},
@@ -379,16 +403,21 @@ test('M450 malformed shapes from a prebuilt adapter fail closed to the JS oracle
   for (const bad of badShapes) {
     clearClipPathKernel();
     configureClipPathKernel({ resolveClipPath: () => bad });
-    assert.deepEqual(
-      resolveClipPathForBox(record, BOX, { ...CTX }),
-      jsShape,
-      `prebuilt adapter shape ${JSON.stringify(bad)} must fall back to JS`,
+    assertKernelFault(
+      () => resolveClipPathForBox(record, BOX, { ...CTX }),
+      `prebuilt adapter shape ${JSON.stringify(bad)}`,
+      'malformed-kernel-shape',
     );
   }
+
+  // A clean null return from a prebuilt adapter stays fail-closed null (no JS).
+  clearClipPathKernel();
+  configureClipPathKernel({ resolveClipPath: () => null });
+  assert.equal(resolveClipPathForBox(record, BOX, { ...CTX }), null, 'prebuilt null return stays null');
 });
 
 // ---------------------------------------------------------------------------
-// 3. Assembly wiring
+// 3. Kernel-only ABI5 assembly wiring
 // ---------------------------------------------------------------------------
 
 const WIRING_HTML = [
@@ -396,6 +425,27 @@ const WIRING_HTML = [
   '<div id="inset" style="width:100px;height:60px;padding:10px;border:5px solid #000000;background:#00ff00;clip-path:padding-box inset(0)"></div>',
   '<div id="units" style="width:200px;height:100px;font-size:10px;background:#0000ff;clip-path:circle(2em at 10vw 50%)"></div>',
 ].join('');
+
+// Baked APR1 v1 bytes for the static stylesheet (assembly requires APR1 bytes
+// in kernel-only style mode; decoded rule tables have no runtime encoder).
+const WIRING_RULES_BYTES = await bakeCssTextsToPrecompiled([
+  '#poly { width: 100px; height: 40px; background: #ff0000; clip-path: polygon(0 0, 100% 0, 50% 100%); }',
+  '#inset { width: 100px; height: 60px; padding: 10px; border: 5px solid #000000; background: #00ff00; clip-path: padding-box inset(0); }',
+  '#units { width: 200px; height: 100px; font-size: 10px; background: #0000ff; clip-path: circle(2em at 10vw 50%); }',
+]);
+
+const WIRING_FONT_ASSET = encodeFontAsset({
+  version: 2,
+  unitsPerEm: 1000,
+  fontSizePx: 1000,
+  ascenderUnits: 800,
+  descenderUnits: 200,
+  lineGapUnits: 0,
+  faceIndex: 0,
+  fontHash: 0x05ec1735,
+  codePoints: Array.from({ length: 0x7f - 0x20 }, (_, i) => 0x20 + i),
+  advancesUnits: Array.from({ length: 0x7f - 0x20 }, () => 500),
+});
 
 function capturePlans(handle) {
   const plans = [];
@@ -420,25 +470,124 @@ function buildWiringAssembly(coreExports, memory) {
     gl: createMockGL2({}),
     viewport: { width: 300, height: 200, dpr: 1 },
   });
-  const handle = createAir1RuntimeAssembly({
+  return createAir1RuntimeAssembly({
     platform,
     html: WIRING_HTML,
+    precompiledRules: WIRING_RULES_BYTES,
+    renderPlanMode: 'kernel',
     unifiedCore: { exports: coreExports, memory },
+    fontAsset: WIRING_FONT_ASSET,
   });
-  return handle;
 }
 
-function clipItemsByRole(plan) {
+// Decode the kernel clip table rows (`clipTable.shapeCount` rows of
+// width * 4 f32 each) into assembly-shaped resolved clip shapes.
+function decodeClipTableRows(clipTable) {
+  assert.ok(clipTable, 'plan must carry the kernel clip table');
+  const { data, width, height } = clipTable;
+  const rows = [];
+  for (let r = 0; r < height; r += 1) {
+    const row = Array.from(data.slice(r * width * 4, (r + 1) * width * 4));
+    const kind = row[0];
+    if (kind === 1) {
+      const count = row[2];
+      rows.push({
+        type: 'polygon',
+        fillRule: row[1] === 1 ? 'evenodd' : 'nonzero',
+        points: Array.from({ length: count }, (_, i) => ({
+          x: row[(1 + i * 2) * 4],
+          y: row[(1 + i * 2) * 4 + 1],
+        })),
+      });
+    } else if (kind === 2) {
+      rows.push({
+        type: 'inset',
+        rect: { x: row[4], y: row[5], w: row[6], h: row[7] },
+        round: row.slice(8, 16),
+      });
+    } else if (kind === 3) {
+      rows.push({ type: 'circle', center: { x: row[4], y: row[5] }, radius: row[6] });
+    } else if (kind === 4) {
+      rows.push({
+        type: 'ellipse',
+        center: { x: row[4], y: row[5] },
+        radiusX: row[6],
+        radiusY: row[7],
+      });
+    } else {
+      rows.push({ type: `kind-${row[0]}`, raw: row.slice(0, 8) });
+    }
+  }
+  return rows;
+}
+
+function clipItemsBySlot(plan) {
   const out = [];
   for (const item of plan.items) {
-    if (item.resolvedClipPath) out.push(item);
+    if ((item.flags & CLIP_PATH_FLAG) !== 0) out.push(item);
   }
-  return out;
+  return out.sort((a, b) => a.auxHandle - b.auxHandle);
 }
 
-test('M450 assembly installs the clip kernel from a dist-v5 unified core and routes frame clip resolution through it', async () => {
+// Analytic expected shapes for the WIRING_HTML document:
+//   #poly box (0,0,100,40): polygon(0 0,100% 0,50% 100%)
+//   #inset box (0,40,130,90) (content 100x60 + 10px padding + 5px border):
+//     padding-box inset(0) -> (5,45,120,80)
+//   #units box (0,130,200,100), fontSize 10: circle(2em at 10vw 50%) ->
+//     radius 20, center (30, 180)
+const WIRING_EXPECTED_SHAPES = [
+  {
+    type: 'polygon',
+    fillRule: 'nonzero',
+    points: [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 50, y: 40 }],
+  },
+  {
+    type: 'inset',
+    rect: { x: 5, y: 45, w: 120, h: 80 },
+    round: [0, 0, 0, 0, 0, 0, 0, 0],
+  },
+  {
+    type: 'circle',
+    center: { x: 30, y: 180 },
+    radius: 20,
+  },
+];
+
+function assertAnalyticShapeClose(actual, expected, label, eps = 1e-3) {
+  assert.ok(actual, `${label}: actual shape must exist`);
+  assert.equal(actual.type, expected.type, `${label}: shape type`);
+  if (expected.type === 'polygon') {
+    assert.equal(actual.fillRule, expected.fillRule, `${label}: fillRule`);
+    assert.equal(actual.points.length, expected.points.length, `${label}: point count`);
+    for (let i = 0; i < expected.points.length; i += 1) {
+      closeTo(actual.points[i].x, expected.points[i].x, `${label}.points[${i}].x`, eps);
+      closeTo(actual.points[i].y, expected.points[i].y, `${label}.points[${i}].y`, eps);
+    }
+    return;
+  }
+  if (expected.type === 'inset') {
+    closeTo(actual.rect.x, expected.rect.x, `${label}.rect.x`, eps);
+    closeTo(actual.rect.y, expected.rect.y, `${label}.rect.y`, eps);
+    closeTo(actual.rect.w, expected.rect.w, `${label}.rect.w`, eps);
+    closeTo(actual.rect.h, expected.rect.h, `${label}.rect.h`, eps);
+    if (Array.isArray(expected.round)) {
+      assert.equal(actual.round.length, expected.round.length, `${label}: round length`);
+      for (let i = 0; i < expected.round.length; i += 1) {
+        closeTo(actual.round[i], expected.round[i], `${label}.round[${i}]`, eps);
+      }
+    } else {
+      assert.deepEqual(actual.round, expected.round, `${label}: round`);
+    }
+    return;
+  }
+  closeTo(actual.center.x, expected.center.x, `${label}.center.x`, eps);
+  closeTo(actual.center.y, expected.center.y, `${label}.center.y`, eps);
+  closeTo(actual.radius, expected.radius, `${label}.radius`, eps);
+}
+
+test('M450/M550 assembly installs the clip kernel from a dist-v5 unified core and routes frame clip resolution through it', async () => {
   const v5 = loadCore(DIST_V5_PATH);
-  const calls = { refbox: 0, build: 0 };
+  const calls = { refbox: 0, build: 0, sessionNew: 0 };
   const counted = { ...v5 };
   counted.air_render_set_clip_refbox = (...args) => {
     calls.refbox += 1;
@@ -447,6 +596,10 @@ test('M450 assembly installs the clip kernel from a dist-v5 unified core and rou
   counted.air_render_build = (...args) => {
     calls.build += 1;
     return v5.air_render_build(...args);
+  };
+  counted.air_render_session_new = (...args) => {
+    calls.sessionNew += 1;
+    return v5.air_render_session_new(...args);
   };
   const handle = buildWiringAssembly(counted, v5.memory);
   try {
@@ -458,64 +611,98 @@ test('M450 assembly installs the clip kernel from a dist-v5 unified core and rou
     assert.equal(adapter.abiV8, true);
     assert.equal(adapter.clipRefboxStrideU32, CLIP_PATH_KERNEL_REFBOX_STRIDE_U32);
     assert.equal(adapter.report().available, true);
+    assert.equal(handle.renderPlanMode, 'kernel');
 
     const plans = capturePlans(handle);
     assert.equal(handle.renderFrame(10).rendered, true);
-    assert.ok(calls.refbox >= 3, `kernel clip refbox staging must run (calls=${calls.refbox})`);
-    assert.ok(calls.build >= 3, `kernel build must run (calls=${calls.build})`);
+    assert.ok(calls.refbox >= 1, `kernel clip refbox staging must run (calls=${calls.refbox})`);
+    assert.ok(calls.build >= 1, `kernel build must run (calls=${calls.build})`);
 
-    const clipped = clipItemsByRole(plans[0]);
-    assert.equal(clipped.length, 3, 'three clipped elements resolved');
-    const polygon = clipped.find((item) => item.resolvedClipPath.type === 'polygon');
-    assert.ok(polygon, 'polygon item carries kernel-resolved geometry');
-    assert.deepEqual(polygon.resolvedClipPath, {
-      type: 'polygon',
-      fillRule: 'nonzero',
-      points: [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 50, y: 40 }],
-    });
-    const inset = clipped.find((item) => item.resolvedClipPath.type === 'inset');
-    assert.ok(inset, 'padding-box inset item carries kernel-resolved geometry');
-    assert.deepEqual(inset.resolvedClipPath.rect, { x: 5, y: 45, w: 120, h: 80 });
-    const circle = clipped.find((item) => item.resolvedClipPath.type === 'circle');
-    assert.ok(circle, 'em/vw circle item carries kernel-resolved geometry');
-    // circle(2em at 10vw 50%) in a 200x100 box at (0, 130): fontSize 10 ->
-    // radius 20; center x = 0 + 30, y = 130 + 50.
-    assert.deepEqual(circle.resolvedClipPath, {
-      type: 'circle',
-      center: { x: 30, y: 180 },
-      radius: 20,
-    });
+    const plan = plans[0];
+    const rows = decodeClipTableRows(plan.clipTable);
+    assert.equal(plan.clipTable.height, 3, 'kernel clip table carries three shapes');
+    const clipped = clipItemsBySlot(plan);
+    assert.equal(clipped.length, 3, 'three clipped elements carry kernel clip slots');
+    assert.deepEqual(clipped.map((item) => item.auxHandle), [0, 1, 2], 'clip slots map to table rows in order');
+    assertAnalyticShapeClose(rows[0], WIRING_EXPECTED_SHAPES[0], 'polygon row');
+    assertAnalyticShapeClose(rows[1], WIRING_EXPECTED_SHAPES[1], 'padding-box inset row');
+    assertAnalyticShapeClose(rows[2], WIRING_EXPECTED_SHAPES[2], 'em/vw circle row');
+
+    // The installed adapter routes the same declarations to the same geometry.
+    const boxOf = (id) => {
+      const b = handle.runtime.getLayoutBox(handle.doc.getElementById(id));
+      return { x: b.x, y: b.y, w: b.w, h: b.h };
+    };
+    const context = {
+      fontSize: 10,
+      rootFontSize: 16,
+      viewport: { width: 300, height: 200 },
+      referenceInsets: {
+        border: { top: 5, right: 5, bottom: 5, left: 5 },
+        padding: { top: 10, right: 10, bottom: 10, left: 10 },
+      },
+    };
+    const resolvedByAdapter = [
+      adapter.resolveClipPath(parseBasicClipPath('polygon(0 0, 100% 0, 50% 100%)', context), boxOf('poly'), { ...context }),
+      adapter.resolveClipPath(parseBasicClipPath('padding-box inset(0)', context), boxOf('inset'), { ...context }),
+      adapter.resolveClipPath(parseBasicClipPath('circle(2em at 10vw 50%)', context), boxOf('units'), { ...context }),
+    ];
+    for (let i = 0; i < WIRING_EXPECTED_SHAPES.length; i += 1) {
+      const raw = resolvedByAdapter[i];
+      const normalized = raw.type === 'inset'
+        ? {
+          type: 'inset',
+          rect: raw.rect,
+          round: raw.round === null
+            ? [0, 0, 0, 0, 0, 0, 0, 0]
+            : [...raw.round.horizontal, ...(raw.round.vertical ?? raw.round.horizontal)],
+        }
+        : raw;
+      assertAnalyticShapeClose(normalized, WIRING_EXPECTED_SHAPES[i], `adapter shape ${i}`);
+      assertAnalyticShapeClose(normalized, rows[i], `adapter shape ${i} vs kernel table row ${i}`);
+    }
   } finally {
     closeHandle(handle);
   }
   assert.equal(getClipPathKernel(), null, 'dispose clears the kernel this assembly installed');
 });
 
-test('M450 assembly keeps the JS oracle fallback when the unified core lacks abi-v8 clip exports', async () => {
-  const v4 = loadCore(DIST_V4_PATH);
-  const handle = buildWiringAssembly(v4, v4.memory);
-  try {
-    assert.equal((await handle.ready).ok, true);
-    assert.equal(handle.clipPathKernel, null);
-    assert.equal(getClipPathKernel(), null);
-    const plans = capturePlans(handle);
-    assert.equal(handle.renderFrame(10).rendered, true);
-    const clipped = clipItemsByRole(plans[0]);
-    assert.equal(clipped.length, 3, 'JS fallback still resolves every clipped element');
-    const polygon = clipped.find((item) => item.resolvedClipPath.type === 'polygon');
-    assert.deepEqual(polygon.resolvedClipPath.points, [
-      { x: 0, y: 0 }, { x: 100, y: 0 }, { x: 50, y: 40 },
-    ]);
-    const inset = clipped.find((item) => item.resolvedClipPath.type === 'inset');
-    assert.deepEqual(inset.resolvedClipPath.rect, { x: 5, y: 45, w: 120, h: 80 });
-  } finally {
-    closeHandle(handle);
-  }
-  assert.equal(getClipPathKernel(), null);
-});
-
-test('M450 assembly falls back when dist-v5 abi-v8 exports are stripped or probes throw', async () => {
+test('M450/M550 non-ABI5 cores and missing abi-v8 clip exports fail closed at assembly configure/bind', async () => {
   const v5 = loadCore(DIST_V5_PATH);
+
+  // Non-ABI5 unified cores are rejected at construction fail-closed; no clip
+  // kernel is installed and no JS fallback path is created.
+  for (const abi of [1, 4]) {
+    clearClipPathKernel();
+    const nonAbi5 = { ...v5, air_core_abi_version: () => abi };
+    assert.throws(
+      () => buildWiringAssembly(nonAbi5, v5.memory),
+      (error) => error.name === 'AirAssemblyError'
+        && error.code === AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID,
+      `ABI ${abi} core must be rejected fail-closed`,
+    );
+    assert.equal(getClipPathKernel(), null, `ABI ${abi} rejection installs no clip kernel`);
+  }
+
+  // A throwing render ABI probe is also rejected at construction (the render
+  // plan core adapter cannot bind), leaving no clip kernel installed.
+  clearClipPathKernel();
+  const throwingAbi = {
+    ...v5,
+    air_render_abi_version: () => { throw new Error('abi probe boom'); },
+  };
+  assert.equal(detectClipPathKernelAbiV8(throwingAbi).available, false);
+  assert.throws(
+    () => buildWiringAssembly(throwingAbi, v5.memory),
+    (error) => error.name === 'AirAssemblyError'
+      && error.code === AIR_ASSEMBLY_ERROR.RUNTIME_FAILED,
+  );
+  assert.equal(getClipPathKernel(), null, 'throwing ABI probe installs no clip kernel');
+
+  // A core whose abi-v8 clip exports are stripped constructs without installing
+  // a clip kernel adapter: clip geometry is resolved by the render kernel's
+  // own clip table (with the placeholder UST1 refBox), never by the JS oracle.
+  clearClipPathKernel();
   const stripped = { ...v5 };
   for (const name of CLIP_PATH_KERNEL_V8_EXPORTS) delete stripped[name];
   assert.equal(detectClipPathKernelAbiV8(stripped).available, false);
@@ -526,70 +713,80 @@ test('M450 assembly falls back when dist-v5 abi-v8 exports are stripped or probe
     assert.equal(getClipPathKernel(), null);
     const plans = capturePlans(handle);
     assert.equal(handle.renderFrame(10).rendered, true);
-    const clipped = clipItemsByRole(plans[0]);
-    assert.equal(clipped.length, 3);
+    const plan = plans[0];
+    assert.equal(clipItemsBySlot(plan).length, 3, 'kernel still emits clip slots for classified shapes');
+    const rows = decodeClipTableRows(plan.clipTable);
+    assert.equal(rows.length, 3);
+    // Without refbox staging the kernel resolves against the 300x200 viewport
+    // placeholder (never the analytic JS box geometry).
+    assert.notDeepEqual(rows[0].points, WIRING_EXPECTED_SHAPES[0].points, 'no JS-oracle box geometry without zero-copy refbox staging');
+    assert.equal(rows[2].type, 'circle');
   } finally {
     closeHandle(handle);
   }
-
-  const throwing = {
-    ...v5,
-    air_render_abi_version: () => { throw new Error('abi probe boom'); },
-  };
-  const handle2 = buildWiringAssembly(throwing, v5.memory);
-  try {
-    assert.equal((await handle2.ready).ok, true);
-    assert.equal(handle2.clipPathKernel, null);
-    assert.equal(getClipPathKernel(), null);
-    const plans = capturePlans(handle2);
-    assert.equal(handle2.renderFrame(10).rendered, true);
-    assert.equal(clipItemsByRole(plans[0]).length, 3, 'JS fallback resolves clips');
-  } finally {
-    closeHandle(handle2);
-  }
+  assert.equal(getClipPathKernel(), null);
 });
 
-test('M450 assembly dispose only clears the clip kernel it installed', async () => {
+test('M450/M550 assembly dispose restores only its own clip kernel (LIFO) and never clobbers a foreign kernel', async () => {
   const v5 = loadCore(DIST_V5_PATH);
   const first = buildWiringAssembly(v5, v5.memory);
   const second = buildWiringAssembly(v5, v5.memory);
   try {
     assert.equal((await first.ready).ok, true);
     assert.equal((await second.ready).ok, true);
-    const secondAdapter = getClipPathKernel();
-    assert.ok(secondAdapter, 'second assembly installed the kernel');
-    assert.notEqual(first.clipPathKernel, secondAdapter, 'each assembly owns its adapter');
-    closeHandle(first);
-    assert.equal(getClipPathKernel(), secondAdapter, 'disposing the first keeps the second kernel');
+    const firstAdapter = first.clipPathKernel;
+    const secondAdapter = second.clipPathKernel;
+    assert.ok(firstAdapter, 'first assembly installed its adapter');
+    assert.ok(secondAdapter, 'second assembly installed its adapter');
+    assert.equal(getClipPathKernel(), secondAdapter, 'the later assembly owns the active kernel');
+    assert.notEqual(firstAdapter, secondAdapter, 'each assembly owns its adapter');
+    // LIFO: disposing the owner restores the nested assembly's adapter.
     closeHandle(second);
-    assert.equal(getClipPathKernel(), null, 'disposing the owner clears the kernel');
+    assert.equal(getClipPathKernel(), firstAdapter, 'disposing the owner restores the nested kernel');
+    closeHandle(first);
+    assert.equal(getClipPathKernel(), null, 'disposing the outermost assembly clears the kernel');
   } finally {
     closeHandle(first);
     closeHandle(second);
   }
+
+  // A foreign adapter installed over an assembly-owned kernel is never
+  // clobbered when that assembly disposes.
+  const foreign = { resolveClipPath: () => null };
+  const owned = buildWiringAssembly(v5, v5.memory);
+  try {
+    assert.equal((await owned.ready).ok, true);
+    assert.ok(owned.clipPathKernel, 'assembly installed its adapter');
+    configureClipPathKernel(foreign);
+    closeHandle(owned);
+    assert.equal(getClipPathKernel(), foreign, 'disposing the assembly leaves the foreign kernel untouched');
+  } finally {
+    closeHandle(owned);
+    clearClipPathKernel();
+  }
 });
 
-test('M450 assembly clip kernel geometry matches the JS oracle for the same document', async () => {
+test('M450/M550 assembly clip kernel geometry matches the document expected clip shapes within 1e-3', async () => {
   const v5 = loadCore(DIST_V5_PATH);
-  const v4 = loadCore(DIST_V4_PATH);
-  const kernelHandle = buildWiringAssembly(v5, v5.memory);
-  const jsHandle = buildWiringAssembly(v4, v4.memory);
+  const handle = buildWiringAssembly(v5, v5.memory);
   try {
-    assert.equal((await kernelHandle.ready).ok, true);
-    assert.equal((await jsHandle.ready).ok, true);
-    const kernelPlans = capturePlans(kernelHandle);
-    const jsPlans = capturePlans(jsHandle);
-    assert.equal(kernelHandle.renderFrame(10).rendered, true);
-    assert.equal(jsHandle.renderFrame(10).rendered, true);
-    const kernelClipped = clipItemsByRole(kernelPlans[0]);
-    const jsClipped = clipItemsByRole(jsPlans[0]);
-    assert.equal(kernelClipped.length, jsClipped.length);
-    for (let i = 0; i < jsClipped.length; i += 1) {
-      assertShapeClose(kernelClipped[i].resolvedClipPath, jsClipped[i].resolvedClipPath, `item ${i}`);
-      assert.deepEqual(kernelClipped[i].clipBox, jsClipped[i].clipBox, `item ${i} clipBox`);
+    assert.equal((await handle.ready).ok, true);
+    const plans = capturePlans(handle);
+    assert.equal(handle.renderFrame(10).rendered, true);
+    const plan = plans[0];
+    const rows = decodeClipTableRows(plan.clipTable);
+    assert.equal(rows.length, WIRING_EXPECTED_SHAPES.length);
+    for (let i = 0; i < WIRING_EXPECTED_SHAPES.length; i += 1) {
+      assertAnalyticShapeClose(rows[i], WIRING_EXPECTED_SHAPES[i], `clip table row ${i}`);
+    }
+    const clipped = clipItemsBySlot(plan);
+    assert.equal(clipped.length, 3, 'all three clipped elements carry kernel clip slots');
+    for (const item of clipped) {
+      const row = rows[item.auxHandle];
+      assert.ok(row, `item auxHandle ${item.auxHandle} maps to a kernel clip row`);
+      assertAnalyticShapeClose(row, WIRING_EXPECTED_SHAPES[item.auxHandle], `item ${item.nodeId} (slot ${item.auxHandle})`);
     }
   } finally {
-    closeHandle(kernelHandle);
-    closeHandle(jsHandle);
+    closeHandle(handle);
   }
 });

@@ -3,8 +3,12 @@
 // `src/air-assembly/clip-path.mjs` feature-detects the render kernel abi-v8
 // clip surface (`air_render_set_clip_refbox` /
 // `air_render_clip_refbox_stride_u32` + the `air_render_*` build session) and
-// routes clip-path resolution through the kernel when installed; every
-// unavailable / un-encodable / fail-closed path falls back to the JS oracle.
+// routes clip-path resolution through the kernel when installed. Under
+// kernel-first routing, kernel faults (protocol errors, empty/malformed clip
+// tables, throwing exports or malformed kernel shapes) fail CLOSED by throwing
+// a typed `ClipPathKernelError` (`code: 'CLIP_PATH_KERNEL_ERROR'`) and NEVER
+// fall back to JS oracle geometry; JS resolution runs only when no kernel is
+// configured or for kernel-uncovered records.
 //
 // Two layers:
 //   1. Always-run coverage with a JS mock of the abi-v8 export contract:
@@ -12,9 +16,10 @@
 //      wrapper shapes / throwing probes), adapter construction fail-closed,
 //      routing + staged input assertions (refbox row kind/insets, viewport,
 //      context, style fontSize/clipShapeRef, decodable UST1 side table),
-//      fallback on protocol error / empty sentinel / malformed table /
-//      throwing exports, un-encodable records declined before any kernel
-//      call, and hostile-input no-throw.
+//      fail-closed ClipPathKernelError on protocol error / empty table /
+//      malformed table / throwing exports, kernel empty-sentinel
+//      reconstruction without JS oracle geometry, uncovered records declined
+//      before any kernel call, and hostile-input no-throw.
 //   2. Real abi-v8 kernel parity (skips unless the feature-on artifact is
 //      built at `out/abi-v8/audit_render_plan_kernel.wasm` or
 //      `AUDIT_RENDER_ABI_V8_WASM`): resolved shapes match
@@ -81,6 +86,19 @@ function closeTo(actual, expected, label, eps = 1e-3) {
     Math.abs(actual - expected) <= eps,
     `${label}: ${actual} != ${expected} (eps ${eps})`,
   );
+}
+
+function assertKernelFault(fn, label, expectedReason) {
+  assert.throws(fn, (error) => {
+    assert.ok(error instanceof Error, `${label}: expected an Error instance`);
+    assert.equal(error.name, 'ClipPathKernelError', `${label}: error name`);
+    assert.equal(error.code, 'CLIP_PATH_KERNEL_ERROR', `${label}: error code`);
+    assert.match(error.message, /^CLIP_PATH_KERNEL_FAULT:/, `${label}: fault message prefix`);
+    if (expectedReason !== undefined) {
+      assert.equal(error.reason, expectedReason, `${label}: fault reason`);
+    }
+    return true;
+  });
 }
 
 // Structural comparison with numeric tolerance for the f32 kernel output.
@@ -217,6 +235,7 @@ function createMockKernel(options = {}) {
     },
     air_render_set_clip_refbox(handle, ptr, rows) {
       state.staged.refboxRows = u32View.slice(ptr >> 2, (ptr >> 2) + rows * 16);
+      if (options.failOn === 'set_clip_refbox') throw new Error('mock refbox failure');
       return 0;
     },
     air_render_build() {
@@ -544,57 +563,122 @@ test('M400 routing: attachResolvedClipPath reports the kernel ref box as clipBox
 });
 
 // ---------------------------------------------------------------------------
-// 4. Fallback to the JS oracle
+// 4. Kernel fail-closed faults and uncovered-record routing
 // ---------------------------------------------------------------------------
 
-test('M400 fallback: protocol error / empty table / malformed table fall back to JS', () => {
+test('M400/M550 fail-closed: protocol error / empty table / malformed table throw ClipPathKernelError', () => {
   const decl = 'inset(10px 20px 30px 40px)';
   const record = parseBasicClipPath(decl);
   clearClipPathKernel();
   const jsShape = resolveClipPathForBox(record, BOX, { ...CTX });
+  assert.ok(jsShape && jsShape.type === 'inset', 'JS oracle would resolve this shape if it were consulted');
 
-  for (const [label, options] of [
-    ['protocol-error', { buildStatus: 2 }],
-    ['unsupported-feature', { buildStatus: 3 }],
-    ['empty-table', { clipTable: null }],
-    ['two-rows', { clipTable: { width: 4, height: 2, data: new Float32Array(32) } }],
+  const unknownKindTable = { width: 4, height: 1, data: new Float32Array(16) };
+  unknownKindTable.data[0] = 9;
+
+  for (const [label, options, expectedReason] of [
+    ['protocol-error', { buildStatus: 2 }, 'build-status-2'],
+    ['unsupported-feature', { buildStatus: 3 }, 'build-status-3'],
+    ['empty-table', { clipTable: null }, 'malformed-clip-table:empty-clip-table'],
+    ['two-rows', { clipTable: { width: 4, height: 2, data: new Float32Array(32) } }, 'malformed-clip-table:bad-clip-table-dims:4x2:32'],
+    ['non-finite-rect', { clipTable: insetTable({ x: NaN, y: 2, w: 3, h: 4 }) }, 'malformed-clip-table:non-finite-rect'],
+    ['unknown-row-kind', { clipTable: unknownKindTable }, 'malformed-clip-table:unknown-row-kind'],
   ]) {
+    clearClipPathKernel();
     const { exports, state } = createMockKernel(options);
+    const adapter = createClipPathKernelAdapter(exports);
+
+    const buildsBefore = state.buildCalls;
+    assertKernelFault(() => adapter.resolveClipPath(record, BOX, { ...CTX }), `${label} direct adapter`, expectedReason);
+    assert.equal(state.buildCalls, buildsBefore + 1, `${label}: direct adapter attempted kernel build`);
+
     configureClipPathKernel(exports);
-    const shape = resolveClipPathForBox(record, BOX, { ...CTX });
-    assert.deepEqual(shape, jsShape, `${label}: JS fallback result`);
-    assert.equal(state.buildCalls, 1, `${label}: kernel attempted`);
+    assertKernelFault(() => resolveClipPathForBox(record, BOX, { ...CTX }), `${label} resolveClipPathForBox`, expectedReason);
+    assertKernelFault(() => resolveClipPathString(decl, BOX, { ...CTX }), `${label} resolveClipPathString`, expectedReason);
+    const extras = { clipPath: record };
+    assertKernelFault(() => attachResolvedClipPath(extras, BOX, { ...CTX }), `${label} attachResolvedClipPath`, expectedReason);
+    assert.equal(extras.resolvedClipPath, undefined, `${label}: kernel fault never stamps JS geometry onto extras`);
+
+    assert.equal(state.buildCalls, buildsBefore + 4, `${label}: all four entry points ran the kernel and failed closed`);
+    assert.equal(state.sessionFreeCalls, state.sessionNewCalls, `${label}: kernel sessions released on fault`);
     clearClipPathKernel();
   }
+
+  // Documented fail-closed `null`: the kernel's explicit `clip-shape-invalid`
+  // input-domain rejection returns `null` (never JS geometry and never throws).
+  clearClipPathKernel();
+  const rejected = createMockKernel({ buildStatus: 2 });
+  const messageBytes = new TextEncoder().encode('clip-shape-invalid');
+  const messagePtr = 65536;
+  new Uint8Array(rejected.exports.memory.buffer, messagePtr, messageBytes.length).set(messageBytes);
+  rejected.exports.air_render_protocol_error_ptr = () => messagePtr;
+  rejected.exports.air_render_protocol_error_len = () => messageBytes.length;
+  configureClipPathKernel(rejected.exports);
+  assert.equal(resolveClipPathForBox(record, BOX, { ...CTX }), null, 'input-rejected maps to fail-closed null');
+  assert.equal(rejected.state.buildCalls, 1, 'input-rejected consulted the kernel once');
 });
 
-test('M400 fallback: empty clip sentinel falls back to the JS oracle result', () => {
-  const decl = 'circle(0px at 30px 20px)';
+test('M400/M550 routing: empty clip sentinel reconstructs degenerate geometry without JS oracle', () => {
+  const decl = 'circle(20px at 30px 20px)';
   const record = parseBasicClipPath(decl);
   clearClipPathKernel();
   const jsShape = resolveClipPathForBox(record, BOX, { ...CTX });
-  assert.equal(jsShape.radius, 0);
+  assert.equal(jsShape.radius, 20, 'JS oracle would return radius 20 for this declaration');
 
   const { exports, state } = createMockKernel({
     clipTable: circleTable({ x: -1e9, y: -1e9 }, 0),
   });
   configureClipPathKernel(exports);
   const shape = resolveClipPathForBox(record, BOX, { ...CTX });
-  assert.equal(state.buildCalls, 1);
-  assert.deepEqual(shape, jsShape, 'sentinel must fall back to JS geometry');
-  assert.deepEqual(shape.center, { x: 40, y: 40 });
+  assert.equal(state.buildCalls, 1, 'kernel was consulted for the sentinel');
+  assert.deepEqual(shape, { type: 'circle', center: { x: 40, y: 40 }, radius: 0 });
+  assert.notDeepEqual(shape, jsShape, 'sentinel geometry is kernel-derived, not the JS oracle result');
 });
 
-test('M400 fallback: throwing exports fall back to JS without escaping', () => {
-  const record = parseBasicClipPath('inset(10px)');
+test('M400/M550 fail-closed: throwing kernel exports throw ClipPathKernelError without JS fallback', () => {
+  const decl = 'inset(10px)';
+  const record = parseBasicClipPath(decl);
   clearClipPathKernel();
   const jsShape = resolveClipPathForBox(record, BOX, { ...CTX });
-  const { exports } = createMockKernel({ failOn: 'build' });
-  configureClipPathKernel(exports);
-  assert.deepEqual(resolveClipPathForBox(record, BOX, { ...CTX }), jsShape);
+  assert.ok(jsShape && jsShape.type === 'inset', 'JS oracle would resolve this shape if it were consulted');
+
+  for (const [label, options, buildReached] of [
+    ['throwing build export', { failOn: 'build' }, true],
+    ['throwing refbox export', { failOn: 'set_clip_refbox' }, false],
+  ]) {
+    clearClipPathKernel();
+    const { exports, state } = createMockKernel(options);
+    const adapter = createClipPathKernelAdapter(exports);
+    assertKernelFault(() => adapter.resolveClipPath(record, BOX, { ...CTX }), `${label} direct adapter`, 'kernel-export-threw');
+
+    configureClipPathKernel(exports);
+    assertKernelFault(() => resolveClipPathForBox(record, BOX, { ...CTX }), `${label} resolveClipPathForBox`, 'kernel-export-threw');
+    assertKernelFault(() => resolveClipPathString(decl, BOX, { ...CTX }), `${label} resolveClipPathString`, 'kernel-export-threw');
+    const extras = { clipPath: record, marker: 1 };
+    assertKernelFault(() => attachResolvedClipPath(extras, BOX, { ...CTX }), `${label} attachResolvedClipPath`, 'kernel-export-threw');
+    assert.deepEqual(extras, { clipPath: record, marker: 1 }, `${label}: extras returned unchanged only on success, never after throw`);
+
+    assert.equal(state.buildCalls, buildReached ? 4 : 0, `${label}: kernel build attempt count`);
+    assert.equal(state.sessionFreeCalls, state.sessionNewCalls, `${label}: sessions released after throwing exports`);
+    clearClipPathKernel();
+  }
+
+  // A plain Error from a prebuilt adapter is normalized to a typed
+  // ClipPathKernelError and still never delegates to JS oracle geometry.
+  let prebuiltCalls = 0;
+  configureClipPathKernel({
+    kernelFirst: true,
+    resolveClipPath() {
+      prebuiltCalls += 1;
+      throw new Error('prebuilt adapter boom');
+    },
+  });
+  assertKernelFault(() => resolveClipPathForBox(record, BOX, { ...CTX }), 'prebuilt throwing adapter', 'kernel-threw');
+  assertKernelFault(() => attachResolvedClipPath({ clipPath: record }, BOX, { ...CTX }), 'prebuilt throwing adapter attach', 'kernel-threw');
+  assert.equal(prebuiltCalls, 2);
 });
 
-test('M400 fallback: un-encodable records are declined before any kernel call', () => {
+test('M400/M550 routing: kernel-uncovered records resolve without calling the kernel', () => {
   const { exports, state } = createMockKernel({
     clipTable: insetTable({ x: 0, y: 0, w: 5, h: 5 }),
   });
@@ -730,8 +814,8 @@ realKernelTest('M400 abi-v8 kernel: resolved shapes match the JS oracle', () => 
     ['content-box', 'content-box inset(0)', { ...CTX, referenceInsets: INSETS }, true],
     ['explicit referenceBox', 'inset(0)', { ...CTX, referenceBox: { x: 20, y: 30, w: 40, h: 20 } }, true],
     ['var() substitution', 'polygon(0 0, calc(100% - var(--cut)) 0, 100% 100%, 0 100%)', { ...CTX, vars: { '--cut': '12px' } }, true],
-    // Kernel-inexpressible / oracle-divergent records must decline (null) and
-    // rely on the JS fallback, which is asserted equal below.
+    // Kernel-uncovered / input-domain-unsupported records must not reach the
+    // kernel adapter and resolve via the JS oracle path, asserted equal below.
     ['fill-box declined', 'fill-box inset(0)', { ...CTX, referenceInsets: INSETS }, false],
     ['ellipse corner keyword declined', 'ellipse(closest-corner farthest-corner at 50% 50%)', CTX, false],
     ['padding-box without insets declined', 'padding-box inset(0)', CTX, false],
