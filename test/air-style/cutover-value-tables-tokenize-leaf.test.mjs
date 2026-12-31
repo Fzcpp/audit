@@ -25,8 +25,6 @@ const read = (rel) => readFileSync(join(ROOT, rel), 'utf8').replace(/\r\n?/g, '\
 // below still assert it is absent from the shipped source.
 const LEGACY_VALUES_FILE = ['values', 'mjs'].join('.');
 
-// Captured from the pre-cutover JS value module dynamic import.
-const BASE_VALUES_EXPORTS = ["ANIMATION_LONGHAND_PROPS","COLOR_FUNCTION_NAMES","CSS_TRANSFORM_DETERMINANT_EPSILON","CSS_TRANSFORM_IDENTITY","CSS_TRANSFORM_ZERO_EPSILON","ISOLATION_INITIAL","ISOLATION_KEYWORDS","ISOLATION_PROPS","LOGICAL_BACKGROUND_LONGHANDS","LOGICAL_LONGHAND_PROPS","LOGICAL_SHORTHAND_PROPS","LOGICAL_WROTE_SIDES","MIX_BLEND_MODE_INITIAL","MIX_BLEND_MODE_KEYWORDS","MIX_BLEND_MODE_PROPS","NAMED_COLORS","OVERFLOW_WRAP_KEYWORDS","SHORTHAND_PROPS","SYSTEM_COLORS","TEXT_DECORATION_INITIAL","TEXT_DECORATION_LINE_KEYWORDS","TEXT_DECORATION_PROPS","TEXT_OVERFLOW_CLIP","TEXT_OVERFLOW_ELLIPSIS","TEXT_OVERFLOW_INITIAL","TEXT_OVERFLOW_KEYWORDS","TEXT_OVERFLOW_PROPS","TRANSITION_LONGHAND_PROPS","VAR_MAX_DEPTH","WHITE_SPACE_KEYWORDS","WORD_BREAK_KEYWORDS","applyCssTransformMatrix","applyCssTransformPercent","composeCssTransformMatrix","computeCssTransformMatrix","decomposeAffinePercentCalc","evaluateCalc","evaluateTimingFunction","expandLogicalShorthand","expandShorthand","invertCssTransformMatrix","isIdentityCssTransformMatrix","isLogicalProperty","isShorthand","isValidIsolation","isValidMixBlendMode","isValidSideTableIsolationValue","isValidSideTableMixBlendModeValue","isValidSideTableTextDecorationValue","isValidSideTableTextOverflowValue","isValidTextDecoration","isValidTextOverflow","isValidTextOverflowValue","lengthUnitToEnum","logicalShorthandLonghands","logicalToPhysical","multiplyCssTransformMatrices","normalizeCssTransformMatrix","normalizeGridLine","parseAlignmentKeyword","parseAnimationLonghands","parseAnimationShorthand","parseBackgroundImageLayers","parseBackgroundPosition","parseBackgroundSize","parseClipPath","parseColor","parseCssContent","parseCssTime","parseCssTransformList","parseCssTransformOrigin","parseFilterList","parseFlexBasis","parseFontStyle","parseFontVariantNumeric","parseGradient","parseGridAutoFlow","parseGridTrackList","parseIsolation","parseKeyframes","parseLength","parseMixBlendMode","parseObjectPosition","parseShadowList","parseTextDecoration","parseTextOverflow","parseTextOverflowValue","parseTransitionLonghands","parseTransitionShorthand","readCssStyleTransform","readCssTransformOriginField","readCssTransformPercentCoeffs","resolveCalcLength","resolveClipPath","resolveCssTransformPercentMatrix","resolveCssTransformRef","resolveLength","resolveVars","sampleAnimationProgress","serializeAnimationShorthand","serializeIsolation","serializeMixBlendMode","serializeTextDecoration","serializeTextOverflow","serializeTransitionShorthand","shorthandLonghands","splitTopLevel","splitValueTokens","textOverflowFromEnum","textOverflowToEnum","transformCssRectAabb"];
 const BASE_GRAMMAR_EXPORTS = ["LONGHAND_GRAMMAR_PROPERTIES","hasLonghandGrammar","isDynamicDeclarationValue","isValidLonghandValue"];
 const BASE_NAMED_COLORS = {"transparent":[0,0,0,0],"black":[0,0,0,1],"white":[255,255,255,1],"red":[255,0,0,1],"green":[0,128,0,1],"lime":[0,255,0,1],"blue":[0,0,255,1],"yellow":[255,255,0,1],"cyan":[0,255,255,1],"aqua":[0,255,255,1],"magenta":[255,0,255,1],"fuchsia":[255,0,255,1],"gray":[128,128,128,1],"grey":[128,128,128,1],"silver":[192,192,192,1],"maroon":[128,0,0,1],"olive":[128,128,0,1],"teal":[0,128,128,1],"navy":[0,0,128,1],"purple":[128,0,128,1],"orange":[255,165,0,1],"gold":[255,215,0,1],"pink":[255,192,203,1],"brown":[165,42,42,1],"indigo":[75,0,130,1],"violet":[238,130,238,1],"coral":[255,127,80,1],"tomato":[255,99,71,1],"crimson":[220,20,60,1],"darkgray":[169,169,169,1],"darkgrey":[169,169,169,1],"lightgray":[211,211,211,1],"lightgrey":[211,211,211,1],"dimgray":[105,105,105,1],"whitesmoke":[245,245,245,1],"beige":[245,245,220,1],"ivory":[255,255,240,1],"khaki":[240,230,140,1],"skyblue":[135,206,235,1],"steelblue":[70,130,180,1],"slategray":[112,128,144,1],"midnightblue":[25,25,112,1],"darkblue":[0,0,139,1],"darkgreen":[0,100,0,1],"darkred":[139,0,0,1],"darkorange":[255,140,0,1],"rebeccapurple":[102,51,153,1],"aliceblue":[240,248,255,1],"antiquewhite":[250,235,215,1],"aquamarine":[127,255,212,1],"azure":[240,255,255,1],"bisque":[255,228,196,1],"blanchedalmond":[255,235,205,1],"blueviolet":[138,43,226,1],"burlywood":[222,184,135,1],"cadetblue":[95,158,160,1],"chartreuse":[127,255,0,1],"chocolate":[210,105,30,1],"cornflowerblue":[100,149,237,1],"cornsilk":[255,248,220,1],"darkcyan":[0,139,139,1],"darkgoldenrod":[184,134,11,1],"darkkhaki":[189,183,107,1],"darkmagenta":[139,0,139,1],"darkolivegreen":[85,107,47,1],"darkorchid":[153,50,204,1],"darksalmon":[233,150,122,1],"darkseagreen":[143,188,143,1],"darkslateblue":[72,61,139,1],"darkslategray":[47,79,79,1],"darkslategrey":[47,79,79,1],"darkturquoise":[0,206,209,1],"darkviolet":[148,0,211,1],"deeppink":[255,20,147,1],"deepskyblue":[0,191,255,1],"dimgrey":[105,105,105,1],"dodgerblue":[30,144,255,1],"firebrick":[178,34,34,1],"floralwhite":[255,250,240,1],"forestgreen":[34,139,34,1],"gainsboro":[220,220,220,1],"ghostwhite":[248,248,255,1],"goldenrod":[218,165,32,1],"greenyellow":[173,255,47,1],"honeydew":[240,255,240,1],"hotpink":[255,105,180,1],"indianred":[205,92,92,1],"lavender":[230,230,250,1],"lavenderblush":[255,240,245,1],"lawngreen":[124,252,0,1],"lemonchiffon":[255,250,205,1],"lightblue":[173,216,230,1],"lightcoral":[240,128,128,1],"lightcyan":[224,255,255,1],"lightgoldenrodyellow":[250,250,210,1],"lightgreen":[144,238,144,1],"lightpink":[255,182,193,1],"lightsalmon":[255,160,122,1],"lightseagreen":[32,178,170,1],"lightskyblue":[135,206,250,1],"lightslategray":[119,136,153,1],"lightslategrey":[119,136,153,1],"lightsteelblue":[176,196,222,1],"lightyellow":[255,255,224,1],"limegreen":[50,205,50,1],"linen":[250,240,230,1],"mediumaquamarine":[102,205,170,1],"mediumblue":[0,0,205,1],"mediumorchid":[186,85,211,1],"mediumpurple":[147,112,219,1],"mediumseagreen":[60,179,113,1],"mediumslateblue":[123,104,238,1],"mediumspringgreen":[0,250,154,1],"mediumturquoise":[72,209,204,1],"mediumvioletred":[199,21,133,1],"mintcream":[245,255,250,1],"mistyrose":[255,228,225,1],"moccasin":[255,228,181,1],"navajowhite":[255,222,173,1],"oldlace":[253,245,230,1],"olivedrab":[107,142,35,1],"orangered":[255,69,0,1],"orchid":[218,112,214,1],"palegoldenrod":[238,232,170,1],"palegreen":[152,251,152,1],"paleturquoise":[175,238,238,1],"palevioletred":[219,112,147,1],"papayawhip":[255,239,213,1],"peachpuff":[255,218,185,1],"peru":[205,133,63,1],"plum":[221,160,221,1],"powderblue":[176,224,230,1],"rosybrown":[188,143,143,1],"royalblue":[65,105,225,1],"saddlebrown":[139,69,19,1],"salmon":[250,128,114,1],"sandybrown":[244,164,96,1],"seagreen":[46,139,87,1],"seashell":[255,245,238,1],"sienna":[160,82,45,1],"slateblue":[106,90,205,1],"slategrey":[112,128,144,1],"snow":[255,250,250,1],"springgreen":[0,255,127,1],"tan":[210,180,140,1],"thistle":[216,191,216,1],"turquoise":[64,224,208,1],"wheat":[245,222,179,1],"yellowgreen":[154,205,50,1]};
 const BASE_SYSTEM_COLORS = ["accentcolor","accentcolortext","activetext","buttonborder","buttonface","buttontext","canvas","canvastext","field","fieldtext","graytext","highlight","highlighttext","linktext","mark","marktext","selecteditem","selecteditemtext","visitedtext","activeborder","activecaption","appworkspace","background","buttonhighlight","buttonshadow","captiontext","inactiveborder","inactivecaption","inactivecaptiontext","infobackground","infotext","menu","menutext","scrollbar","threeddarkshadow","threedface","threedhighlight","threedlightshadow","threedshadow","window","windowframe","windowtext"];
@@ -121,54 +119,9 @@ test('VALTAB (b): color tables match the exact base snapshot and are frozen', ()
   }
 });
 
-function exportedNamesOf(source) {
-  const names = new Set();
-  for (const m of source.matchAll(/export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z0-9_$]+)/g)) {
-    names.add(m[1]);
-  }
-  for (const m of source.matchAll(/export\s*\{([^}]*)\}(?:\s*from\s*['"][^'"]+['"])?/gs)) {
-    for (const part of m[1].split(',')) {
-      const piece = part.trim();
-      if (!piece) continue;
-      const alias = piece.split(/\s+as\s+/);
-      names.add((alias[1] ?? alias[0]).trim());
-    }
-  }
-  return [...names].sort();
-}
-
-test('VALTAB (c): re-export identity, unchanged export keys, single canonical copy', () => {
-  // The leaf tables are the single canonical source: the legacy value module
-  // re-exports them by reference (source-level pin — no runtime import).
-  const valuesSource = read('src/air-style/' + LEGACY_VALUES_FILE);
-  assert.ok(
-    valuesSource.includes('export { NAMED_COLORS, SYSTEM_COLORS, COLOR_FUNCTION_NAMES, splitValueTokens, splitTopLevel };'),
-    'legacy value module re-exports the leaf symbols by reference',
-  );
-  assert.ok(
-    valuesSource.includes(`from './${['value-tables', 'mjs'].join('.')}'`),
-    'legacy value module imports the value-tables leaf',
-  );
-  assert.ok(
-    valuesSource.includes(`from './${['value-tokenize', 'mjs'].join('.')}'`),
-    'legacy value module imports the value-tokenize leaf',
-  );
-
-  assert.deepEqual(exportedNamesOf(valuesSource), BASE_VALUES_EXPORTS);
+test('VALTAB (c): unchanged grammar export keys, single canonical leaf copy', () => {
   assert.deepEqual(Object.keys(grammar).sort(), BASE_GRAMMAR_EXPORTS);
   assert.deepEqual(Object.keys(grammar).sort(), ['LONGHAND_GRAMMAR_PROPERTIES', 'hasLonghandGrammar', 'isDynamicDeclarationValue', 'isValidLonghandValue']);
-
-  for (const pattern of [
-    /export const NAMED_COLORS =/,
-    /export const SYSTEM_COLORS =/,
-    /export const COLOR_FUNCTION_NAMES =/,
-    /export function splitValueTokens\(/,
-    /export function splitTopLevel\(/,
-    /(?:^|[^A-Za-z0-9_$])function splitValueTokens\(/m,
-    /(?:^|[^A-Za-z0-9_$])function splitTopLevel\(/m,
-  ]) {
-    assert.equal(pattern.test(valuesSource), false, 'legacy value module must have no leftover local definition matching ' + pattern);
-  }
 
   const grammarSource = read('src/air-vnode/style-grammar.mjs');
   assert.equal(grammarSource.includes(LEGACY_VALUES_FILE), false, 'style-grammar.mjs must have 0 legacy value module occurrences');
@@ -184,9 +137,6 @@ test('VALTAB (c): re-export identity, unchanged export keys, single canonical co
   assert.equal([...tablesSource.matchAll(/export const COLOR_FUNCTION_NAMES =/g)].length, 1);
   assert.equal(tokenizeSource.includes('export function splitValueTokens('), true);
   assert.equal(tokenizeSource.includes('export function splitTopLevel('), true);
-  // Single canonical copy: the moved literals appear only in their leaves.
-  assert.equal(valuesSource.includes('aliceblue antiquewhite aqua'), false, 'legacy value module must not retain the NAMED_COLORS literal');
-  assert.equal(valuesSource.includes('accentcolor accentcolortext activetext'), false, 'legacy value module must not retain the SYSTEM_COLORS literal');
 });
 
 test('VALTAB (d1): hand-computed tokenizer cases', () => {
