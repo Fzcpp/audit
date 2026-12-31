@@ -909,6 +909,12 @@ export async function createWxAirBoot(options = {}) {
       shaper,
     };
     assemblyOptions.layoutExports = coreExports;
+    // M533: hand the assembly the exact closure installed on the document so
+    // its M529 auto-install/restore path binds the same provider identity
+    // instead of overwriting it with its own handle — dispose then clears the
+    // document provider via the ownership guard and the LIFO restore leaves it
+    // null rather than resurrecting this boot's closure.
+    if (queryCoreProvider !== null) assemblyOptions.queryCore = queryCoreProvider;
     for (const key of ASSEMBLY_OPTION_KEYS) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
     }
