@@ -10,7 +10,80 @@
 // stubs (see audit/out/m658-air-layout/report.md).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { layout, el, text, charMeasurer } from './helpers.mjs';
+import './wasm-default.mjs';
+import { createRustLayout } from '../../src/air-layout/rust-layout.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+
+const defaultEngine = createRustLayout();
+
+const STYLE_DEFAULTS = Object.freeze({
+  display: 'block', position: 'static', boxSizing: 'content-box',
+  overflowX: 'visible', overflowY: 'visible',
+  flexDirection: 'row', flexWrap: 'nowrap', alignItems: 'stretch', justifyContent: 'flex-start',
+  whiteSpace: 'normal', fontSize: 16, lineHeight: '19.2px', flexGrow: 0, flexShrink: 1,
+});
+const LEN_KEYS = ['width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight', 'left', 'top', 'right', 'bottom'];
+const NUMBER_KEYS = ['fontSize', 'opacity', 'flexGrow', 'flexShrink', 'marginTop', 'marginLeft', 'marginRight', 'marginBottom', 'paddingTop', 'paddingLeft', 'paddingRight', 'paddingBottom', 'borderTopWidth', 'borderLeftWidth', 'borderRightWidth', 'borderBottomWidth'];
+const ENUM_KEYS = ['display', 'position', 'boxSizing', 'overflowX', 'overflowY', 'flexDirection', 'flexWrap', 'alignItems', 'justifyContent', 'whiteSpace', 'verticalAlign'];
+
+function lengthValue(value) {
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string') {
+    if (value === 'auto') return 'auto';
+    if (value.endsWith('%')) return { value: Number(value.slice(0, -1)), unit: '%' };
+    if (value.endsWith('px')) return { value: Number(value.slice(0, -2)), unit: 'px' };
+    return Number(value);
+  }
+  return value;
+}
+
+function makeStyle(spec = {}) {
+  const fields = { ...STYLE_DEFAULTS };
+  for (const key of LEN_KEYS) {
+    if (spec[key] !== undefined) fields[key] = lengthValue(spec[key]);
+  }
+  for (const key of NUMBER_KEYS) {
+    if (spec[key] !== undefined) fields[key] = spec[key];
+  }
+  for (const key of ENUM_KEYS) {
+    if (spec[key] !== undefined && (key !== 'display' || typeof spec[key] === 'string')) fields[key] = spec[key];
+  }
+  if (spec.overflow !== undefined) {
+    fields.overflowX = spec.overflow;
+    fields.overflowY = spec.overflow;
+  }
+  if (spec.lineHeight !== undefined) fields.lineHeight = typeof spec.lineHeight === 'number' ? `${spec.lineHeight}px` : spec.lineHeight;
+  if (spec.gapX !== undefined) fields.columnGap = spec.gapX;
+  if (spec.gapY !== undefined) fields.rowGap = spec.gapY;
+  if (spec.padding !== undefined) for (const key of ['paddingTop', 'paddingLeft', 'paddingRight', 'paddingBottom']) fields[key] = spec.padding;
+  if (spec.border !== undefined) for (const key of ['borderTopWidth', 'borderLeftWidth', 'borderRightWidth', 'borderBottomWidth']) fields[key] = spec.border;
+  return encodeStyleRecordV2(fields);
+}
+
+function el(styleSpec, children = [], extra = {}) {
+  return Object.assign({ tag: 'DIV', nodeType: 1, children, childNodes: children, record: makeStyle(styleSpec || {}) }, extra);
+}
+
+function text(value, styleSpec = {}) {
+  const record = makeStyle(styleSpec);
+  return {
+    type: 'text', nodeType: 3, text: value, textContent: value,
+    record, styleRecordV2: record, children: [], childNodes: [],
+  };
+}
+
+function layout(root, options = {}) {
+  const { viewport = { width: 800, height: 600 }, ...rest } = options;
+  return defaultEngine.layoutTree(root, {
+    getStyleRecord: (node) => (node && node.record ? node.record : null),
+    viewport,
+    ...rest,
+  });
+}
+
+function charMeasurer(charWidth = 10, lineHeight = 20) {
+  return (input) => ({ width: input.text.length * charWidth, height: lineHeight });
+}
 
 function lineWithIb(va) {
   const m = charMeasurer(10, 20);
@@ -32,7 +105,7 @@ test('M658: undeclared vertical-align keeps top-aligned geometry (baseline defau
 
 test('M658: explicit baseline aligns the item bottom with the line baseline', () => {
   const { ib, res } = lineWithIb('baseline');
-  // line baseline = tallest text bottom = 20; box height 10 -> y = 20 - 10 = 10
+  // line baseline = tallest text bottom = 20; box height 10 → y = 20 - 10 = 10
   assert.equal(res.nodes.get(ib).y, 10);
 });
 
@@ -61,7 +134,7 @@ test('M658: explicit baseline without any text falls back to first-item bottom',
   const res = layout(root, {
     getVerticalAlign: (n) => (n === short ? 'baseline' : undefined),
   });
-  // no text item: baseline = first-item bottom (50) -> short y = 50 - 10 = 40
+  // no text item: baseline = first-item bottom (50) → short y = 50 - 10 = 40
   assert.equal(res.nodes.get(short).y, 40);
   assert.equal(res.nodes.get(tall).y, 0);
 });
@@ -89,8 +162,8 @@ test('M658: explicit baseline settles per wrapped line', () => {
     measureTextRun: m,
     getVerticalAlign: (n) => (n === ib1 || n === ib2 ? 'baseline' : undefined),
   });
-  // line 1: text 20 tall + box at baseline -> y = 20 - 10 = 10; line 2 starts
-  // at y = 20 with the same relative offset -> y = 20 + (20 - 10) = 30
+  // line 1: text 20 tall + box at baseline → y = 20 - 10 = 10; line 2 starts
+  // at y = 20 with the same relative offset → y = 20 + (20 - 10) = 30
   assert.equal(res.nodes.get(ib1).y, 10);
   assert.equal(res.nodes.get(ib2).y, 30);
 });
@@ -104,7 +177,7 @@ test('M658: explicit baseline on a text item raises it to the tallest text botto
     measureTextRun: m,
     getVerticalAlign: (n) => (n === t ? 'baseline' : undefined),
   });
-  // only text item on the line: baseline = its own bottom -> zero offset
+  // only text item on the line: baseline = its own bottom → zero offset
   assert.equal(res.nodes.get(t).y, 0);
   assert.equal(res.nodes.get(tall).y, 0);
   assert.equal(res.nodes.get(root).h, 50);
