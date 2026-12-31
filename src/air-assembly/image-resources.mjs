@@ -85,6 +85,10 @@ import {
   resolveLength,
   splitValueTokens,
 } from '../air-style/values.mjs';
+import {
+  resolveValueCoreAdapter,
+  ValueCoreAdapterError,
+} from '../air-style/value-core-adapter.mjs';
 
 /** Reserved page-id base for decoded image textures (glyph atlas pages start at 0). */
 export const IMAGE_PAGE_BASE = 0x10000;
@@ -454,14 +458,40 @@ export function normalizeImageRendering(value) {
 // --- M1500: object-position grammar converges on air-style/values.mjs ---
 // The position/length grammar (keywords, edge offsets, calc()/min()/max()/
 // clamp(), px/%/em/rem/vw/vh/ch lengths) lives only in `air-style/values.mjs`
-// (`parseBackgroundPosition` + `parseLength` + `resolveLength`); this module
-// keeps just a tiny adapter from the canonical text back into the local
-// `{ percent, px }` spec shape `specToOffset` consumes. Percentages resolve
-// against `(content - concrete)` so 50% centers, exactly like the canonical
+// (`parseBackgroundPosition` + `parseLength` + `resolveLength`); when a value
+// core adapter is bound via `value-core-adapter.mjs`, `parseBackgroundPosition`
+// and `parseLength` route through that adapter instead (values.mjs remains the
+// unbound oracle, with no JS fallback while bound). This module keeps just a
+// tiny adapter from the canonical text back into the local `{ percent, px }`
+// spec shape `specToOffset` consumes. Percentages resolve against
+// `(content - concrete)` so 50% centers, exactly like the canonical
 // background-position formula — the adapter therefore resolves every length
 // against the per-axis free space. Invalid text degrades to null specs and
 // the caller falls back to centered (the CSS initial 50% 50%); the exported
-// offsets stay finite and non-throwing on hostile input.
+// offsets stay finite and non-throwing on hostile input, except that typed
+// `ValueCoreAdapterError` kernel faults propagate to the caller.
+
+function rethrowValueCoreAdapterError(error) {
+  if (error instanceof ValueCoreAdapterError) throw error;
+}
+
+function parseBackgroundPositionViaValueCore(text) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter !== null) return adapter.parseBackgroundPosition(text);
+  return parseBackgroundPosition(text);
+}
+
+function parseLengthViaValueCore(text) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter !== null) {
+    const parsed = adapter.parseLength(text);
+    if (parsed === null || parsed === undefined) return null;
+    const out = { value: parsed.value, unit: parsed.unit };
+    if (parsed.expression !== undefined) out.expression = parsed.expression;
+    return out;
+  }
+  return parseLength(text);
+}
 
 function canonicalLengthToSpec(len, freeSpace, percentBase) {
   if (!len || len.unit === 'auto' || len.unit === 'none') return null;
@@ -496,7 +526,7 @@ function axisSpecFromCanonicalToken(token, axis, freeSpace) {
     const pct = keywordPercentForAxis(lower, axis);
     return pct === null ? null : { percent: pct };
   }
-  const len = parseLength(text);
+  const len = parseLengthViaValueCore(text);
   return len ? canonicalLengthToSpec(len, freeSpace, freeSpace) : null;
 }
 
@@ -541,7 +571,7 @@ function specsFromCanonicalText(canonical, contentW, contentH, concreteW, concre
     let spec = axisSpecFromCanonicalToken(keyword, axis, freeSpace);
     let consumed = 1;
     if (spec && i + 1 < tokens.length) {
-      const offsetLen = parseLength(tokens[i + 1]);
+      const offsetLen = parseLengthViaValueCore(tokens[i + 1]);
       if (offsetLen && offsetLen.unit !== 'auto' && offsetLen.unit !== 'none') {
         spec = edgeOffsetSpec(keyword, axis, offsetLen, freeSpace);
         consumed = 2;
@@ -564,7 +594,7 @@ function specsFromCanonicalString(text, contentW, contentH, concreteW, concreteH
   if (typeof text !== 'string') return null;
   const trimmed = text.trim();
   if (!trimmed) return null;
-  const canonical = parseBackgroundPosition(trimmed);
+  const canonical = parseBackgroundPositionViaValueCore(trimmed);
   return canonical === null ? null : specsFromCanonicalText(canonical, contentW, contentH, concreteW, concreteH);
 }
 
@@ -578,7 +608,8 @@ function specForSingleComponent(raw, axis, freeSpace) {
   let text;
   try {
     text = String(raw).trim();
-  } catch (_toStringError) {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return 'invalid';
   }
   if (text === '') return null;
@@ -592,14 +623,14 @@ function specForSingleComponent(raw, axis, freeSpace) {
     const edge = parts[0] ? parts[0].trim().toLowerCase() : '';
     const basePct = keywordPercentForAxis(edge, axis);
     if (parts.length === 2 && basePct !== null) {
-      const offsetLen = parseLength(parts[1]);
+      const offsetLen = parseLengthViaValueCore(parts[1]);
       if (!offsetLen || offsetLen.unit === 'auto' || offsetLen.unit === 'none') return 'invalid';
       const spec = edgeOffsetSpec(edge, axis, offsetLen, freeSpace);
       return spec || 'invalid';
     }
     return 'invalid';
   }
-  const len = parseLength(parts[0]);
+  const len = parseLengthViaValueCore(parts[0]);
   if (!len || len.unit === 'auto' || len.unit === 'none') return 'invalid';
   return canonicalLengthToSpec(len, freeSpace, freeSpace) || 'invalid';
 }
@@ -631,6 +662,8 @@ function offsetsFromSpecs(xSpec, ySpec, contentW, contentH, concreteW, concreteH
  * Percentages resolve against `(content - concrete)` so 50% centers; any
  * invalid token or shape falls back to centered (the CSS initial 50% 50%).
  * Hostile content/concrete sizes degrade to 0 offsets — never NaN.
+ * When a value core adapter is bound, typed `ValueCoreAdapterError` kernel
+ * faults propagate instead of falling back to centered.
  */
 export function resolveObjectPositionOffsets(position, contentWidth, contentHeight, concreteWidth, concreteHeight) {
   const contentW = finiteNumberOf(contentWidth) || 0;
@@ -644,7 +677,7 @@ export function resolveObjectPositionOffsets(position, contentWidth, contentHeig
       const tokens = [];
       for (let i = 0; i < position.length; i += 1) {
         let entry;
-        try { entry = position[i]; } catch (_entryError) { entry = undefined; }
+        try { entry = position[i]; } catch (error) { rethrowValueCoreAdapterError(error); entry = undefined; }
         tokens.push(entry === undefined || entry === null ? '' : String(entry));
       }
       const specs = specsFromTokenList(tokens.filter((token) => token.trim() !== ''), contentW, contentH, concreteW, concreteH);
@@ -661,7 +694,8 @@ export function resolveObjectPositionOffsets(position, contentWidth, contentHeig
     if (typeof position !== 'string') return fallback;
     const specs = specsFromCanonicalString(position, contentW, contentH, concreteW, concreteH);
     return specs ? offsetsFromSpecs(specs.xSpec, specs.ySpec, contentW, contentH, concreteW, concreteH) : fallback;
-  } catch (_positionError) {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return fallback;
   }
 }

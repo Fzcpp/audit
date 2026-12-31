@@ -68,11 +68,15 @@
  * non-negative bound for `<bg-size>` lengths is enforced in the bridge
  * because canonical `parseBackgroundSize` currently accepts negative lengths.
  *
- * All helpers are fail-safe and never throw: unresolvable declarations
- * degrade to the documented defaults (auto size, 0% 0% position, repeat)
- * or to legacy full-box tiling, mirroring the hostile-input discipline of
- * `background-layers-adapter.mjs`. Pure JS, browser-safe: no Node builtins,
- * no host globals.
+ * All helpers are fail-safe and never throw on CSS input: unresolvable
+ * declarations degrade to the documented defaults (auto size, 0% 0% position,
+ * repeat) or to legacy full-box tiling, mirroring the hostile-input discipline
+ * of `background-layers-adapter.mjs`. Exception: when a value core adapter is
+ * bound via `value-core-adapter.mjs`, `background-size` / `background-position`
+ * / length parsing routes through the adapter (falling back to `values.mjs`
+ * only when unbound) and typed `ValueCoreAdapterError` kernel faults propagate
+ * out of the non-conic geometry helpers instead of degrading to defaults.
+ * Pure JS, browser-safe: no Node builtins, no host globals.
  */
 
 import {
@@ -85,6 +89,10 @@ import {
   splitTopLevel,
   splitValueTokens,
 } from '../air-style/values.mjs';
+import {
+  resolveValueCoreAdapter,
+  ValueCoreAdapterError,
+} from '../air-style/value-core-adapter.mjs';
 import {
   SIDE_V2_BG_CLIP,
   SIDE_V2_BG_LAYER_KIND,
@@ -100,10 +108,37 @@ const BG_BOX_KEYWORDS = new Set(['border-box', 'padding-box', 'content-box']);
 // M43: hoisted out of `resolveBackgroundGeometry` (was rebuilt per call).
 const BG_CLIP_KEYWORDS = new Set(['border-box', 'padding-box', 'content-box', 'text']);
 
+function rethrowValueCoreAdapterError(error) {
+  if (error instanceof ValueCoreAdapterError) throw error;
+}
+
+function parseBackgroundSizeViaValueCore(text, adapter = resolveValueCoreAdapter()) {
+  if (adapter !== null) return adapter.parseBackgroundSize(text);
+  return parseBackgroundSize(text);
+}
+
+function parseBackgroundPositionViaValueCore(text, adapter = resolveValueCoreAdapter()) {
+  if (adapter !== null) return adapter.parseBackgroundPosition(text);
+  return parseBackgroundPosition(text);
+}
+
+function parseLengthViaValueCore(text) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter !== null) {
+    const parsed = adapter.parseLength(text);
+    if (parsed === null || parsed === undefined) return null;
+    const out = { value: parsed.value, unit: parsed.unit };
+    if (parsed.expression !== undefined) out.expression = parsed.expression;
+    return out;
+  }
+  return parseLength(text);
+}
+
 function safeGet(obj, key) {
   try {
     return { ok: true, value: obj[key] };
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return { ok: false, value: undefined };
   }
 }
@@ -111,7 +146,8 @@ function safeGet(obj, key) {
 function safeCall(fn, thisArg, args) {
   try {
     return { ok: true, value: fn.apply(thisArg, args) };
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return { ok: false, value: undefined };
   }
 }
@@ -133,7 +169,7 @@ function normalizeKeyword(raw) {
 }
 
 function lengthFromToken(token) {
-  const len = parseLength(token);
+  const len = parseLengthViaValueCore(token);
   if (!len) return null;
   return len;
 }
@@ -191,17 +227,21 @@ const BG_ENTRY_CANONICAL_CACHE_LIMIT = 512;
 const bgSizeCanonicalCache = new Map();
 const bgPositionCanonicalCache = new Map();
 function cachedCanonicalSize(text) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter !== null) return parseBackgroundSizeViaValueCore(text, adapter);
   const hit = bgSizeCanonicalCache.get(text);
   if (hit !== undefined) return hit;
-  const value = parseBackgroundSize(text);
+  const value = parseBackgroundSizeViaValueCore(text, null);
   if (bgSizeCanonicalCache.size >= BG_ENTRY_CANONICAL_CACHE_LIMIT) bgSizeCanonicalCache.clear();
   bgSizeCanonicalCache.set(text, value);
   return value;
 }
 function cachedCanonicalPosition(text) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter !== null) return parseBackgroundPositionViaValueCore(text, adapter);
   const hit = bgPositionCanonicalCache.get(text);
   if (hit !== undefined) return hit;
-  const value = parseBackgroundPosition(text);
+  const value = parseBackgroundPositionViaValueCore(text, null);
   if (bgPositionCanonicalCache.size >= BG_ENTRY_CANONICAL_CACHE_LIMIT) bgPositionCanonicalCache.clear();
   bgPositionCanonicalCache.set(text, value);
   return value;
@@ -230,7 +270,7 @@ function isSingleEntryText(text) {
 // One canonical position token -> axisToken shape. Canonical text only
 // carries keywords or valid `<length-percentage>` tokens.
 function axisTokenFromCanonical(token) {
-  const len = parseLength(token);
+  const len = parseLengthViaValueCore(token);
   if (len && len.unit !== 'auto' && len.unit !== 'none') return { type: 'length', length: len };
   return { type: 'keyword', keyword: token.trim().toLowerCase(), offset: null };
 }
@@ -252,7 +292,7 @@ function entryFromCanonicalPosition(canonical) {
   while (i < tokens.length && items.length < 2) {
     const token = axisTokenFromCanonical(tokens[i]);
     if (token.type === 'keyword' && token.keyword !== 'center' && i + 1 < tokens.length) {
-      const next = parseLength(tokens[i + 1]);
+      const next = parseLengthViaValueCore(tokens[i + 1]);
       if (next && next.unit !== 'auto' && next.unit !== 'none') {
         items.push({ type: 'keyword', keyword: token.keyword, offset: next });
         i += 2;
@@ -283,7 +323,7 @@ export function parseBackgroundSizeEntry(text) {
     const low = token.toLowerCase();
     if (low === 'auto') return null;
     if (allowKeyword && (low === 'cover' || low === 'contain')) return low;
-    const len = parseLength(token);
+    const len = parseLengthViaValueCore(token);
     if (!len || len.unit === 'auto' || len.unit === 'none' || len.value < 0) return undefined;
     return len;
   };
@@ -315,7 +355,7 @@ export function parsePositionToken(token) {
   if (canonical === null) return null;
   const tokens = splitValueTokens(canonical);
   if (tokens.length !== 2) return null;
-  const len = parseLength(trimmed);
+  const len = parseLengthViaValueCore(trimmed);
   if (len && len.unit !== 'auto' && len.unit !== 'none') {
     return { type: 'length', length: len };
   }
@@ -444,6 +484,7 @@ function resolveInsets(effective, prefix, ctx) {
  * @param {*} effective
  * @param {{layerCount:number, fontSize?:number, rootFontSize?:number, viewport?:{width:number,height:number}}} ctx
  * @returns {object|null}
+ * Throws `ValueCoreAdapterError` when a bound value core kernel faults.
  */
 export function resolveBackgroundGeometry(effective, ctx = {}) {
   try {
@@ -499,7 +540,8 @@ export function resolveBackgroundGeometry(effective, ctx = {}) {
       borderInsets: resolveInsets(effective, 'border-width', insetCtx),
       paddingInsets: resolveInsets(effective, 'padding', insetCtx),
     };
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return null;
   }
 }
@@ -570,7 +612,8 @@ export function backgroundGeometryForNode(resolver, node, pseudoElement, ctx = {
       rootFontSize: rootFontSize ?? 16,
       viewport: ctx.viewport,
     });
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return null;
   }
 }
@@ -823,6 +866,7 @@ function coerceRepeatEntry(repeat) {
  * @param {{width:number,height:number}|null} natural
  * @param {{fontSize?:number,rootFontSize?:number,viewport?:object}} [ctx]
  * @returns {{w:number,h:number}}
+ * Throws `ValueCoreAdapterError` when a bound value core kernel faults.
  */
 export function resolveBackgroundSizePx(size, area, natural, ctx = {}) {
   try {
@@ -854,7 +898,8 @@ export function resolveBackgroundSizePx(size, area, natural, ctx = {}) {
       w: Number.isFinite(w) && w >= 0 ? w : 0,
       h: Number.isFinite(h) && h >= 0 ? h : 0,
     };
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return { w: 0, h: 0 };
   }
 }
@@ -892,7 +937,8 @@ export function resolveBackgroundPositionPx(position, area, image, ctx = {}) {
       x: Number.isFinite(x) ? x : 0,
       y: Number.isFinite(y) ? y : 0,
     };
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return { x: 0, y: 0 };
   }
 }
@@ -930,7 +976,8 @@ export function resolveLayerImageGeometry(box, geom, geometry, natural, ctx = {}
       repeat: coerceRepeatEntry(geom.repeat),
       imageRect: { x: area.x + offset.x, y: area.y + offset.y, w: imageSize.w, h: imageSize.h },
     };
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return null;
   }
 }
@@ -1003,7 +1050,8 @@ export function resolveLayerTileRects(box, geom, geometry, natural, ctx = {}) {
       return null;
     }
     return tiles;
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return null;
   }
 }
@@ -1596,7 +1644,8 @@ function cloneTileUv(uvRect, geom, box, tile, natural, geometry, ctx) {
       u0 + clamp01(fx1) * (u1 - u0),
       v0 + clamp01(fy1) * (v1 - v0),
     ];
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return null;
   }
 }
@@ -1920,7 +1969,8 @@ export function applyBackgroundGeometryToPlan(plan, infoByKey, opts = {}) {
         texturePages: [...pageSet].sort((a, b) => a - b),
       },
     };
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return { changed: false, plan };
   }
 }
