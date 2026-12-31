@@ -17,18 +17,112 @@
 //     -> js-layout folds the decomposition against the containing
 //        block (920px content box) -> wrapper 920px, grid columns
 //        564px + 332px rail fully inside the viewport.
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { el, layout, getStyleRecord } from './helpers.mjs';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import './wasm-default.mjs';
+import { createRustLayout } from '../../src/air-layout/rust-layout.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
   buildLayoutCallContext,
   createResolverLayoutHooks,
 } from '../../src/air-assembly/layout-options.mjs';
 
 const VP = { width: 1000, height: 900, dpr: 1 };
+
+const priorInlineProvider = getInlineCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))))),
+  {},
+);
+const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineAdapter);
+});
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+});
+
+const defaultEngine = createRustLayout();
+
+const STYLE_DEFAULTS = Object.freeze({
+  display: 'block', position: 'static', boxSizing: 'content-box',
+  overflowX: 'visible', overflowY: 'visible',
+  flexDirection: 'row', flexWrap: 'nowrap', alignItems: 'stretch', justifyContent: 'flex-start',
+  whiteSpace: 'normal', fontSize: 16, lineHeight: '19.2px', flexGrow: 0, flexShrink: 1,
+});
+const LEN_KEYS = ['width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight', 'left', 'top', 'right', 'bottom'];
+const NUMBER_KEYS = ['fontSize', 'opacity', 'flexGrow', 'flexShrink', 'marginTop', 'marginLeft', 'marginRight', 'marginBottom', 'paddingTop', 'paddingLeft', 'paddingRight', 'paddingBottom', 'borderTopWidth', 'borderLeftWidth', 'borderRightWidth', 'borderBottomWidth'];
+const ENUM_KEYS = ['display', 'position', 'boxSizing', 'overflowX', 'overflowY', 'flexDirection', 'flexWrap', 'alignItems', 'justifyContent', 'whiteSpace', 'verticalAlign'];
+
+function lengthValue(value) {
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string') {
+    if (value === 'auto') return 'auto';
+    if (value.endsWith('%')) return { value: Number(value.slice(0, -1)), unit: '%' };
+    if (value.endsWith('px')) return { value: Number(value.slice(0, -2)), unit: 'px' };
+    return Number(value);
+  }
+  return value;
+}
+
+function makeStyle(spec = {}) {
+  const fields = { ...STYLE_DEFAULTS };
+  for (const key of LEN_KEYS) {
+    if (spec[key] !== undefined) fields[key] = lengthValue(spec[key]);
+  }
+  for (const key of NUMBER_KEYS) {
+    if (spec[key] !== undefined) fields[key] = spec[key];
+  }
+  for (const key of ENUM_KEYS) {
+    if (spec[key] !== undefined) fields[key] = spec[key];
+  }
+  if (spec.overflow !== undefined) {
+    fields.overflowX = spec.overflow;
+    fields.overflowY = spec.overflow;
+  }
+  if (spec.lineHeight !== undefined) fields.lineHeight = typeof spec.lineHeight === 'number' ? `${spec.lineHeight}px` : spec.lineHeight;
+  if (spec.gapX !== undefined) fields.columnGap = spec.gapX;
+  if (spec.gapY !== undefined) fields.rowGap = spec.gapY;
+  if (spec.padding !== undefined) for (const key of ['paddingTop', 'paddingLeft', 'paddingRight', 'paddingBottom']) fields[key] = spec.padding;
+  if (spec.border !== undefined) for (const key of ['borderTopWidth', 'borderLeftWidth', 'borderRightWidth', 'borderBottomWidth']) fields[key] = spec.border;
+  return encodeStyleRecordV2(fields);
+}
+
+function el(styleSpec, children = []) {
+  return { tag: 'DIV', nodeType: 1, children, childNodes: children, record: makeStyle(styleSpec || {}) };
+}
+
+function text(value, styleSpec = {}) {
+  const record = makeStyle(styleSpec);
+  return {
+    type: 'text', nodeType: 3, text: value, textContent: value,
+    record, styleRecordV2: record, children: [], childNodes: [],
+  };
+}
+
+function getStyleRecord(node) {
+  return node && node.record ? node.record : null;
+}
+
+function layout(root, options = {}) {
+  const { viewport = { width: 800, height: 600 }, ...rest } = options;
+  return defaultEngine.layoutTree(root, {
+    getStyleRecord,
+    viewport,
+    ...rest,
+  });
+}
 
 function boxOf(res, node) {
   const b = res.nodes.get(node);
@@ -155,6 +249,8 @@ test('M1166 deck layout: min(1180px, 100%) wrapper keeps the 332px rail and pill
   const ctx = buildLayoutCallContext({
     viewport: VP,
     getStyleRecord: (node) => resolver.resolveNode(node, { viewport: VP }),
+    getStyleRecordV2: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+    getStyleRecordV2SideTables: () => resolver.getStyleRecordV2SideTables(),
   }, hooks, {}, VP);
   const res = engine.layoutTree(doc.documentElement, ctx);
 
