@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -6,7 +6,19 @@ import { fileURLToPath } from 'node:url';
 import { createSvgRasterCache, createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { StyleResolver } from '../../src/air-style/index.mjs';
-import { parseSvg, makeDoc, fakeDecoder } from './helpers.mjs';
+import { createInlineCoreAdapter, getInlineCoreAdapterProvider, setInlineCoreAdapterProvider } from '../../src/air-vnode/inline-core-adapter.mjs';
+import { parseSvg, makeDoc, fakeDecoder, svgCore } from './helpers.mjs';
+
+const previousInlineProvider = getInlineCoreAdapterProvider();
+const inlineCoreAdapter = createInlineCoreAdapter({ exports: svgCore.exports, memory: svgCore.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineCoreAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousInlineProvider);
+});
 
 // M54 (svg-hotpath-opt-round2): behavior-preservation pins for the
 // round-2 hot-path work, each paired with a reduced-work signal where one

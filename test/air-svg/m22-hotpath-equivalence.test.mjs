@@ -1,9 +1,21 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { rootEffectiveColor, rootEffectiveFill, rootEffectiveColorAndFill, createSvgRasterCache, createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { StyleResolver } from '../../src/air-style/index.mjs';
-import { parseSvg, makeDoc, fakeDecoder } from './helpers.mjs';
+import { createInlineCoreAdapter, getInlineCoreAdapterProvider, setInlineCoreAdapterProvider } from '../../src/air-vnode/inline-core-adapter.mjs';
+import { parseSvg, makeDoc, fakeDecoder, svgCore } from './helpers.mjs';
+
+const previousInlineProvider = getInlineCoreAdapterProvider();
+const inlineCoreAdapter = createInlineCoreAdapter({ exports: svgCore.exports, memory: svgCore.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineCoreAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousInlineProvider);
+});
 
 // M22 (svg-hotpath-opt): behavior-preservation pins for the hot-path
 // optimizations. Each test pairs the observable contract the optimization

@@ -1,8 +1,20 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSvgRasterCache, createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
-import { parseSvg, makeDoc, deferred, fakeDecoder } from './helpers.mjs';
+import { createInlineCoreAdapter, getInlineCoreAdapterProvider, setInlineCoreAdapterProvider } from '../../src/air-vnode/inline-core-adapter.mjs';
+import { parseSvg, makeDoc, deferred, fakeDecoder, svgCore } from './helpers.mjs';
+
+const previousInlineProvider = getInlineCoreAdapterProvider();
+const inlineCoreAdapter = createInlineCoreAdapter({ exports: svgCore.exports, memory: svgCore.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineCoreAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousInlineProvider);
+});
 
 test('M584: data:image CSS url() survives in inline style, paint attr and style element', () => {
   const doc = makeDoc();
