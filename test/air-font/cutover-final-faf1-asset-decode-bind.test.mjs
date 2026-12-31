@@ -263,7 +263,7 @@ test('KT24 dist-v5 exports the FAF1 kernel binding surface: ABI 5, caps 0x7fffff
   const exports = freshCoreExports();
   const names = Object.keys(exports);
 
-  assert.equal(names.length, 300, 'dist-v5 carries exactly 300 exports');
+  assert.equal(names.length, 298, 'dist-v5 carries exactly 298 exports');
   assert.equal(WebAssembly.Module.imports(CORE_MODULE).length, 0, 'dist-v5 is import-free');
   assert.equal(typeof exports.memory, 'object');
   assert.ok(exports.memory.buffer.byteLength > 0);

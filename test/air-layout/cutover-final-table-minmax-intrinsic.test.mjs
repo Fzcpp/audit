@@ -150,7 +150,7 @@ function assertRect(result, node, expected, label = '') {
 // ---------------------------------------------------------------------------
 test('KT10 core surface: committed dist-v5 has 300 exports (297 functions), ABI 5, layout ABI 2, text ABI 1', () => {
   const keys = Object.keys(REAL_EXPORTS);
-  assert.equal(keys.length, 300, 'dist-v5 export count');
+  assert.equal(keys.length, 298, 'dist-v5 export count');
   assert.ok(keys.some((k) => k.startsWith('air_style_extras_')), 'M591 air_style_extras_* exports present');
   const fnCount = keys.filter((k) => typeof REAL_EXPORTS[k] === 'function').length;
   assert.equal(fnCount, 297, '297 callable exports');

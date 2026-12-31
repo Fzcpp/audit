@@ -202,7 +202,7 @@ test('M531/M545 dist-v5 surface: 300 exports / style 77 with the 2 refbox map ex
   const entries = WebAssembly.Module.exports(module);
   const names = entries.map((e) => e.name);
   const fns = entries.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(names.length, 300, '300 exports = 297 functions + memory + __data_end + __heap_base');
+  assert.equal(names.length, 298, '298 exports = 297 functions + memory + __data_end + __heap_base');
   assert.equal(fns.length, 297, '297 function exports');
   const styleNames = fns.filter((n) => n.startsWith('air_style_'));
   assert.equal(styleNames.length, 77, 'style namespace 77 functions (67 + 2 clip-geometry-box map exports + 8 computed-extras exports)');
@@ -223,25 +223,25 @@ test('M531/M545 dist-v5 surface: 300 exports / style 77 with the 2 refbox map ex
   assert.equal(coreLoader.CORE_STYLE_EXPORTS_V5.length, 77);
   assert.deepEqual([...coreLoader.CORE_FUNCTION_EXPORTS_V5].sort(), [...fns].sort(), 'core-loader function set equals dist-v5');
   assert.deepEqual(
-    [...coreLoader.CORE_REQUIRED_EXPORTS_V5, '__data_end', '__heap_base'].sort(),
+    [...coreLoader.CORE_REQUIRED_EXPORTS_V5].sort(),
     sortedNames,
-    'core-loader required + linker globals equals dist-v5',
+    'core-loader required set equals dist-v5',
   );
   // core-gate
-  assert.equal(coreGate.EXPECTED_EXPORTS_V5.length, 300);
-  assert.equal(coreGate.EXPECTED_EXPORT_COUNT_V5, 300);
+  assert.equal(coreGate.EXPECTED_EXPORTS_V5.length, 298);
+  assert.equal(coreGate.EXPECTED_EXPORT_COUNT_V5, 298);
   assert.deepEqual(
     coreGate.EXPECTED_EXPORTS_V5.filter((e) => e.kind === 'function').map((e) => e.name).sort(),
     [...fns].sort(),
     'core-gate function table equals dist-v5',
   );
   // wx loader
-  assert.equal(wxLoader.AUDIT_CORE_V5_EXPORTS.length, 300);
+  assert.equal(wxLoader.AUDIT_CORE_V5_EXPORTS.length, 298);
   assert.equal(wxLoader.AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 298);
   assert.equal(wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS.length, 95);
   assert.deepEqual([...wxLoader.AUDIT_CORE_V5_EXPORTS].sort(), sortedNames, 'wx loader allowed set equals dist-v5');
   // package gate
-  assert.equal(packageGate.AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 300);
+  assert.equal(packageGate.AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 298);
   assert.equal(packageGate.AUDIT_WASM_FINAL_FORM.core.requiredNames.length, 298);
   assert.deepEqual([...packageGate.AUDIT_WASM_FINAL_FORM.core.allowedExports].sort(), sortedNames, 'package-gate allowed set equals dist-v5');
 });

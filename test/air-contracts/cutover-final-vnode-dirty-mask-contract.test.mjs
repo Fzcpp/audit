@@ -308,14 +308,14 @@ test('KT30 committed dist-v5 exports 300 entries with ABI 5 capabilities and nam
   assert.equal(distV5Bytes[2], 0x73);
   assert.equal(distV5Bytes[3], 0x6d);
   assert.equal(WebAssembly.Module.imports(distV5Module).length, 0);
-  assert.equal(WebAssembly.Module.exports(distV5Module).length, 300);
+  assert.equal(WebAssembly.Module.exports(distV5Module).length, 298);
   const exportNames = Object.keys(realExports);
-  assert.equal(exportNames.length, 300);
+  assert.equal(exportNames.length, 298);
   const functionNames = exportNames.filter((name) => typeof realExports[name] === 'function');
   assert.equal(functionNames.length, 297);
   assert.deepEqual(
     exportNames.filter((name) => typeof realExports[name] !== 'function').sort(),
-    ['__data_end', '__heap_base', 'memory'],
+    ['memory'],
   );
   assert.ok(exportNames.some((name) => name.startsWith('air_style_extras_')), 'M591 extras exports present');
 

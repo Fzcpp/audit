@@ -146,7 +146,7 @@ test('M483 core-loader: committed dist-v5 passes resolution (300 exports / caps 
   assert.equal(loaded.exports.air_core_abi_version(), 5);
   assert.equal(loaded.exports.air_core_capabilities(), 0x7ffffffe);
   assert.equal(loaded.capabilities, 0x7ffffffe);
-  assert.ok(Object.keys(loaded.exports).length >= 300);
+  assert.ok(Object.keys(loaded.exports).length >= 298);
 
   const explicit = loadCoreWasm({ wasmBytes: V5_BYTES, abi: 5 });
   assert.equal(explicit.capabilities, 0x7ffffffe);

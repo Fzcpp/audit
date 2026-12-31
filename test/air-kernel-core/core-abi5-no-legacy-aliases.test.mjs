@@ -261,7 +261,7 @@ test('M561: dist-v5 loads and exposes ABI 5, caps 0x7ffffffe, 300 exports, and b
   assert.equal(loaded.exports.air_core_abi_version(), 5);
   assert.equal(loaded.exports.air_core_capabilities(), 0x7ffffffe);
   assert.equal(loaded.capabilities, 0x7ffffffe);
-  assert.equal(Object.keys(loaded.exports).length, 300);
+  assert.equal(Object.keys(loaded.exports).length, 298);
   assert.equal(loaded.memory, loaded.exports.memory);
   assert.ok(loaded.memory.buffer.byteLength > 0);
 

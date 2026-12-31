@@ -1856,7 +1856,7 @@ test('M57 hygiene: dist-v5 pin, determinism, LF and no values/resolver imports',
   assert.deepEqual(Array.from(DIST_V5_BYTES.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00], 'wasm magic + version 1');
   assert.deepEqual(WebAssembly.Module.imports(DIST_V5_MODULE), [], 'dist-v5 has 0 imports');
   const exportInfo = WebAssembly.Module.exports(DIST_V5_MODULE);
-  assert.equal(exportInfo.length, 300, '300 total exports');
+  assert.equal(exportInfo.length, 298, '298 total exports');
   assert.equal(exportInfo.filter((entry) => entry.kind === 'function').length, 297, '297 functions');
   assert.equal(exportInfo.filter((entry) => entry.kind === 'memory').length, 1, '1 memory export');
   const exportNames = exportInfo.map((entry) => entry.name);

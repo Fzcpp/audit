@@ -188,7 +188,7 @@ test('real committed dist-v5 audit-core (abi 5, caps 0x7ffffffe, 300 exports) va
   assert.equal(real.air_core_abi_version(), 5);
   assert.equal(real.air_core_capabilities(), ABI5_CAPS);
   assert.equal(real.air_core_capabilities(), CORE_KNOWN_MASK);
-  assert.equal(Object.keys(real).length, 300);
+  assert.equal(Object.keys(real).length, 298);
   assert.equal(Object.keys(real).filter((k) => typeof real[k] === 'function').length, CORE_FUNCTION_EXPORT_COUNT);
   assert.equal(CORE_FUNCTION_EXPORT_COUNT, 297);
   assert.equal(real.air_layout_abi_version(), 2);

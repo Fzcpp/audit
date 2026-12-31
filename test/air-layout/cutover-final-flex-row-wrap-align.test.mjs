@@ -1183,7 +1183,7 @@ test('disposed engine rejects further layout passes with AIR_LAYOUT_DISPOSED', (
 test('hygiene: committed dist-v5 surface, LF source, and no JS style oracle imports', () => {
   assert.equal(WebAssembly.Module.imports(wasmModule).length, 0, 'wasm has no host imports');
   const exportNames = WebAssembly.Module.exports(wasmModule).map((entry) => entry.name);
-  assert.equal(exportNames.length, 300, 'dist-v5 export count');
+  assert.equal(exportNames.length, 298, 'dist-v5 export count');
   assert.ok(
     exportNames.some((name) => name.startsWith('air_style_extras_')),
     'M591 extras exports are present on the committed dist-v5 surface',

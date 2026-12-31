@@ -507,16 +507,13 @@ export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
 export const AUDIT_CORE_LAYOUT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('air_layout_')));
 export const AUDIT_CORE_FONT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('fs_')));
 export const AUDIT_CORE_HIT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('air_hit_')));
-// M256/M349/M485/M545: there are no optional exports in the audit-core profile —
-// 295 namespace exports + 2 core ABI + memory = 298 required;
-// __data_end/__heap_base allowed but optional (300 allowed names).
+// M256/M349/M485/M545: there are no optional or linker-global exports in the audit-core profile —
+// 295 namespace exports + 2 core ABI + memory = 298 required and allowed (0 globals).
 export const AUDIT_CORE_EXPORTS = Object.freeze([
   ...AUDIT_CORE_NAMESPACE_EXPORTS,
   'air_core_abi_version',
   'air_core_capabilities',
   'memory',
-  '__data_end',
-  '__heap_base',
 ]);
 
 export const AUDIT_CORE_REQUIRED_EXPORTS = Object.freeze([

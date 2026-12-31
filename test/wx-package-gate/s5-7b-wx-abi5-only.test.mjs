@@ -143,13 +143,13 @@ test('M485 wx loader pins and profile tables are ABI 5-only (no ABI 4 pin or ali
 
   assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.length, 295);
   assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 298);
-  assert.equal(AUDIT_CORE_EXPORTS.length, 300);
-  assert.equal(new Set(AUDIT_CORE_EXPORTS).size, 300);
+  assert.equal(AUDIT_CORE_EXPORTS.length, 298);
+  assert.equal(new Set(AUDIT_CORE_EXPORTS).size, 298);
 
   assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core']);
   const profile = WASM_EXPORT_PROFILES[WX_WASM_CORE_PROFILE];
   assert.equal(profile.abiVersion, 5);
-  assert.equal(profile.expectedExportCount, 300);
+  assert.equal(profile.expectedExportCount, 298);
   assert.equal(profile.requiredExportCount, 298);
   assert.equal(profile.exportNames, AUDIT_CORE_EXPORTS);
   assert.equal(profile.requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);
@@ -179,7 +179,7 @@ test('M485 wx loader admits only ABI 5 cores and rejects ABI 4 (dist-v4) with ty
   const res5 = await loadWxCoreWasm({ host: host5.host, brFallback: false });
   assert.equal(res5.coreAbiVersion, 5);
   assert.equal(res5.capabilities, 0x7ffffffe);
-  assert.equal(res5.exportCount, 300);
+  assert.equal(res5.exportCount, 298);
   assert.equal(res5.profile, 'audit-core');
   assert.equal(res5.expectedExports.length, 298);
 
@@ -234,8 +234,8 @@ test('M485 build-wx staged-core validation is ABI 5-only (dist-v5 passes, dist-v
   assert.equal(ok.profile, 'audit-core');
   assert.equal(ok.abiVersion, 5);
   assert.equal(ok.capabilities, 0x7ffffffe);
-  assert.equal(ok.exportCount, 300);
-  assert.equal(ok.expectedExportCount, 300);
+  assert.equal(ok.exportCount, 298);
+  assert.equal(ok.expectedExportCount, 298);
   assert.equal(ok.importCount, 0);
 
   const { bytes: v4, br: v4Br } = syntheticRetiredCore(4, 0x7ffe);
@@ -267,15 +267,15 @@ test('M485 package-gate final-form contract is ABI 5-only (dist-v5 passes, dist-
   assert.equal(p5.capabilities, 0x7ffffffe);
   assert.equal(p5.requiredCapabilitiesMask, 0x7ffffffe);
   assert.equal(p5.requiredNames.length, 298);
-  assert.equal(p5.allowedExports.length, 300);
+  assert.equal(p5.allowedExports.length, 298);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.abiVersion, 5);
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 300);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 298);
   assert.equal(AUDIT_WASM_FINAL_FORM.core.abiProfiles, AUDIT_WASM_FINAL_FORM_CORE_PROFILES);
 
   const expectation = resolveWasmFinalFormExpectation('core');
   const v5 = validateWasmModuleFinalForm(fs.readFileSync(DIST_V5), expectation);
   assert.equal(v5.pass, true, v5.message);
-  assert.equal(v5.exportCount, 300);
+  assert.equal(v5.exportCount, 298);
   const v5Br = validateWasmBrFinalForm(fs.readFileSync(DIST_V5_BR), resolveWasmFinalFormExpectation('core-br'));
   assert.equal(v5Br.pass, true, v5Br.message);
 
@@ -317,7 +317,7 @@ test('M485 package gate admits a dist-v5 package and rejects a dist-v4 package e
   const coreCheck = pass5.auditWasmPlacement.checks.find((c) => c.logicalName === 'core');
   assert.equal(coreCheck.pass, true);
   assert.equal(coreCheck.finalForm.performed, true);
-  assert.equal(coreCheck.finalForm.exportCount, 300);
+  assert.equal(coreCheck.finalForm.exportCount, 298);
 
   const { bytes: v4, br: v4Br } = syntheticRetiredCore(4, 0x7ffe);
   const fail4 = evaluateWxPackageSizes(

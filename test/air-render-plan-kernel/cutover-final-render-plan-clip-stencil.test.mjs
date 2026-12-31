@@ -450,14 +450,14 @@ function readDirectOutputs(wasm, handle) {
 test('dist-v5 export surface: 0 imports, 300 exports / 297 functions, render abi 3, clip refbox stride 16, manifest sha256 matches', () => {
   assert.deepEqual(WebAssembly.Module.imports(WASM_MODULE), [], 'dist-v5 has zero imports');
   const entries = WebAssembly.Module.exports(WASM_MODULE);
-  assert.equal(entries.length, 300, '300 exports (297 functions + memory + __data_end + __heap_base)');
+  assert.equal(entries.length, 298, '298 exports (297 functions + memory + __data_end + __heap_base)');
   const fnNames = entries.filter((e) => e.kind === 'function').map((e) => e.name);
   assert.equal(fnNames.length, 297, '297 function exports');
   assert.equal(entries.filter((e) => e.kind === 'memory').length, 1, 'one memory export');
   assert.deepEqual(
     entries.filter((e) => e.kind === 'global').map((e) => e.name).sort(),
-    ['__data_end', '__heap_base'],
-    'linker globals',
+    [],
+    'no linker globals',
   );
 
   const core = instantiateCore();

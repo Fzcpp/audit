@@ -187,7 +187,7 @@ test('M418/M442/M456/M518 core-loader loads the committed dist-v5 (abi 5 / 0x7ff
   assert.equal(v5.capabilities, 0x7ffffffe);
   assert.equal(v5.exports.air_core_abi_version(), 5);
   assert.equal(v5.exports.air_core_capabilities(), 0x7ffffffe);
-  assert.ok(Object.keys(v5.exports).length >= 300);
+  assert.ok(Object.keys(v5.exports).length >= 298);
 
   const viaCandidates = loadCoreWasm({ wasmBytes: V5_BYTES, abi: [5] });
   assert.equal(viaCandidates.capabilities, 0x7ffffffe);

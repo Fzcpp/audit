@@ -313,7 +313,7 @@ test('dist-v5 committed core: 300 exports, 12 air_anim_* functions, anim abi 1, 
   const exports = WebAssembly.Module.exports(WASM_MODULE);
   const imports = WebAssembly.Module.imports(WASM_MODULE);
   assert.equal(imports.length, 0, 'core has 0 imports');
-  assert.equal(exports.length, 300, 'dist-v5 export count');
+  assert.equal(exports.length, 298, 'dist-v5 export count');
   const fnNames = exports.filter((e) => e.kind === 'function').map((e) => e.name);
   assert.equal(fnNames.length, 297, 'dist-v5 function export count');
   const animNames = fnNames.filter((n) => n.startsWith('air_anim_')).sort();

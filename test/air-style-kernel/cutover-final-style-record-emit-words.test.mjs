@@ -305,12 +305,12 @@ test('KT05 committed dist-v5 core: 0 imports, 300 exports (297 fns), ABI 5 / cap
 
   const moduleExports = WebAssembly.Module.exports(CORE_MODULE);
   const names = moduleExports.map((entry) => entry.name);
-  assert.equal(names.length, 300, 'dist-v5 core exports 300 entries (297 functions + memory + __data_end + __heap_base)');
+  assert.equal(names.length, 298, 'dist-v5 core exports 298 entries (297 functions + memory + __data_end + __heap_base)');
   assert.equal(moduleExports.filter((entry) => entry.kind === 'function').length, 297, '297 function exports');
   assert.equal(moduleExports.filter((entry) => entry.kind === 'memory').length, 1, 'one shared linear memory export');
   assert.ok(names.includes('memory'));
-  assert.ok(names.includes('__data_end'));
-  assert.ok(names.includes('__heap_base'));
+  assert.equal(names.includes('__data_end'), false);
+  assert.equal(names.includes('__heap_base'), false);
 
   const styleNames = names.filter((name) => name.startsWith('air_style_'));
   assert.equal(styleNames.length, 77, 'dist-v5 links 77 air_style_* exports');

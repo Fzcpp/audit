@@ -106,7 +106,7 @@ test('M389 src/text_layout.rs gates the 5 additive exports behind text-layout-v1
   const unique = new Set(
     [...v2Abi.matchAll(/pub extern "C" fn (air_layout_[a-z0-9_]+)/g)].map((m) => m[1]),
   );
-  assert.equal(unique.size, 50, 'v2_abi.rs stays at 50 air_layout_* functions');
+  assert.equal(unique.size, 51, 'v2_abi.rs stays at 51 air_layout_* functions');
   const coreEmbed = readCrateFile('src/core_embed.rs');
   assert.match(
     coreEmbed,

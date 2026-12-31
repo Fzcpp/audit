@@ -165,8 +165,8 @@ const AUDIT_CORE_DIST = Object.freeze({
   packagePath: WX_ENTRY_AUDIT_CORE_WASM_PATHS.core,
   packageBrPath: WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr,
   // M446: the default unified core is the ABI v5 artifact built from
-  // crates/audit-core default features (abi 5, caps 0x7ffffffe; 298 required
-  // exports, 300 allowed names including __data_end/__heap_base; 297 functions
+  // crates/audit-core default features (abi 5, caps 0x7ffffffe; 298 exports total
+  // = 298 allowed = 298 required: 297 functions + memory, 0 linker globals;
   // + memory; flipped from dist-v4 by M446).
   distRel: ['crates', 'audit-core', 'dist-v5', 'audit_core.wasm'],
   distBrRel: ['crates', 'audit-core', 'dist-v5', 'audit_core.wasm.br'],

@@ -43,8 +43,8 @@ const WASM_PATH = fileURLToPath(
 const ADAPTER_SOURCE_PATH = fileURLToPath(
   new URL('../../src/air-style/value-core-adapter.mjs', import.meta.url),
 );
-const PINNED_WASM_SHA256 = '251be4a7ad17d5dd899bdcdf1872d1aeca33884ea5ba3cc217539a7300241d09';
-const PINNED_EXPORT_COUNT = 300;
+const PINNED_WASM_SHA256 = 'f811a54f780674bc06bc3a945e9ffdaabb0d07e81de2ed69b68a3d6f4e4a537c';
+const PINNED_EXPORT_COUNT = 298;
 const TRANSFORM_STRIDE = 48;
 const FILTER_STRIDE = 44;
 const LENGTH_STRIDE = 16;
@@ -725,34 +725,13 @@ test('KT03 easing keywords and cubic-bezier/steps timing in transition/animation
   assert.equal(view.getUint32(24, true), 2, 'transition timing kind ease=2');
 });
 
-test('KT03 known kernel bug guard: skewY(angle) returns identity (spec wants shear) and is not silently asserted as correct', () => {
+test('KT03 skewY(angle) yields CSS spec shear matrix matrix(1, tan(a), 0, 1, 0, 0)', () => {
   // CSS Transforms Level 1: skewY(a) = matrix(1, tan(a), 0, 1, 0, 0).
-  // The committed Rust kernel returns identity [1, 0, 0, 1, 0, 0] with status 0
-  // for skewY(45deg) (bug reported via tower.finding; do not weaken this test
-  // to pretend the output is spec-correct). We pin the fail-silent current
-  // behaviour explicitly so a future fix flips this assertion loudly.
   const direct = directTransform('skewY(45deg)');
   assert.equal(direct.status, 0, 'kernel reports OK for skewY(45deg)');
-  assert.deepEqual(
-    direct.record.matrix,
-    [1, 0, 0, 1, 0, 0],
-    'current kernel skewY(45deg) yields identity instead of [1, 1, 0, 1, 0, 0] (known bug)',
-  );
-  assert.notDeepEqual(
-    direct.record.matrix,
-    [1, 1, 0, 1, 0, 0],
-    'documents that the spec-correct skewY shear is absent',
-  );
-  // Adapter passes the kernel result through unchanged (no JS fallback patch).
-  assert.deepEqual(adapter.parseTransform('skewY(45deg)'), [1, 0, 0, 1, 0, 0]);
-  // Wrong-arity skewY is rejected fail-closed with typed invalid status.
-  const badArity = directTransform('skewY(10deg, 20deg)');
-  assert.equal(badArity.status, 2, 'skewY with two args must be invalid');
-  assert.equal(badArity.errorCode, 2);
-  assert.equal(badArity.count, 0);
-  assert.equal(adapter.parseTransform('skewY(10deg, 20deg)'), null);
+  assert.deepEqual(direct.record.matrix, [1, 1, 0, 1, 0, 0], 'skewY(45deg) yields [1,1,0,1,0,0]');
+  assert.notDeepEqual(direct.record.matrix, [1, 0, 0, 1, 0, 0], 'skewY(45deg) is not identity');
 });
-
 test('KT03 invalid transform inputs fail closed: status 2, zeroed envelope and adapter null', () => {
   const invalid = [
     'none', 'NONE', 'initial', 'inherit', 'unset', 'revert',

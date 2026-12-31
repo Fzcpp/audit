@@ -395,7 +395,7 @@ test('M129 committed dist-v5 audit_core.wasm loads through the real core-loader 
     assert.equal(boot.core.exports.air_core_capabilities(), CAPS_V5);
     assert.ok(CORE_FUNCTION_EXPORTS_V5.length === 297);
     for (const name of CORE_FUNCTION_EXPORTS_V5) assert.equal(typeof boot.core.exports[name], 'function', name);
-    assert.ok(Object.keys(boot.core.exports).length >= 300, 'ABI v5 export surface (297 functions + memory + linker globals)');
+    assert.ok(Object.keys(boot.core.exports).length >= 298, 'ABI v5 export surface (297 functions + memory + linker globals)');
     assert.equal(typeof boot.core.exports.air_render_set_blend, 'function');
     assert.equal(typeof boot.core.exports.air_render_set_resources, 'function');
     assert.ok(boot.core.memory && typeof boot.core.memory.buffer.byteLength === 'number');

@@ -86,12 +86,12 @@ test('dist-v5 export surface matches pins: 300 total / 297 fns / 77 style, probe
   const fnNames = moduleExports.filter((entry) => entry.kind === 'function').map((entry) => entry.name);
   const styleNames = fnNames.filter((name) => name.startsWith('air_style_'));
 
-  assert.equal(allNames.length, 300);
+  assert.equal(allNames.length, 298);
   assert.equal(fnNames.length, 297);
   assert.equal(styleNames.length, 77);
   assert.ok(ex.memory instanceof WebAssembly.Memory);
-  assert.equal(typeof ex.__data_end.value, 'number');
-  assert.equal(typeof ex.__heap_base.value, 'number');
+  assert.equal(ex.__data_end, undefined, '__data_end global export stripped');
+  assert.equal(ex.__heap_base, undefined, '__heap_base global export stripped');
 
   assert.equal(ex.air_core_abi_version(), 5);
   assert.equal(ex.air_core_capabilities() >>> 0, 0x7ffffffe);
@@ -103,7 +103,7 @@ test('dist-v5 export surface matches pins: 300 total / 297 fns / 77 style, probe
 
   const gateV5Names = coreGate.EXPECTED_EXPORTS_V5.map((entry) => (typeof entry === 'string' ? entry : entry.name));
   assertSameSet(gateV5Names, allNames, 'core-gate EXPECTED_EXPORTS_V5');
-  assert.equal(coreGate.EXPECTED_EXPORT_COUNT_V5, 300);
+  assert.equal(coreGate.EXPECTED_EXPORT_COUNT_V5, 298);
   assert.equal(coreGate.ABI_PROFILES[5].functionCount, 297);
 
   assertSameSet(wxLoader.AUDIT_CORE_V5_EXPORTS, allNames, 'wx AUDIT_CORE_V5_EXPORTS');

@@ -122,8 +122,8 @@ test('M418/M442/M485/M518/M531/M545 wx loader ABI 5 profile tables (300 exports 
 
   assert.equal(AUDIT_CORE_V5_NAMESPACE_EXPORTS.length, 295);
   assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 298);
-  assert.equal(AUDIT_CORE_V5_EXPORTS.length, 300);
-  assert.equal(new Set(AUDIT_CORE_V5_EXPORTS).size, 300);
+  assert.equal(AUDIT_CORE_V5_EXPORTS.length, 298);
+  assert.equal(new Set(AUDIT_CORE_V5_EXPORTS).size, 298);
   assert.equal(AUDIT_CORE_V5_EXPORTS, AUDIT_CORE_EXPORTS);
   assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS, AUDIT_CORE_REQUIRED_EXPORTS);
   for (const name of [
@@ -150,7 +150,7 @@ test('M418/M442/M485/M518/M531/M545 wx loader ABI 5 profile tables (300 exports 
   assert.equal(v5Profile.abiVersion, 5);
   assert.equal(v5Profile.exportNames, AUDIT_CORE_V5_EXPORTS);
   assert.equal(v5Profile.requiredExports, AUDIT_CORE_V5_REQUIRED_EXPORTS);
-  assert.equal(v5Profile.expectedExportCount, 300);
+  assert.equal(v5Profile.expectedExportCount, 298);
   assert.equal(v5Profile.requiredExportCount, 298);
   assert.equal(v5Profile.rejectUnexpectedExports, true);
   assert.deepEqual(Object.keys(WASM_CORE_ABI_PROFILES), ['5']);
@@ -164,7 +164,7 @@ test('M418/M442/M485/M518 wx loader accepts the committed dist-v5 (abi 5 / caps 
   const res5 = await loadWxCoreWasm({ host: host5.host, brFallback: false });
   assert.equal(res5.coreAbiVersion, 5);
   assert.equal(res5.capabilities, 0x7ffffffe);
-  assert.equal(res5.exportCount, 300);
+  assert.equal(res5.exportCount, 298);
   assert.equal(res5.profile, 'audit-core');
   assert.equal(res5.expectedExports.length, 298);
 

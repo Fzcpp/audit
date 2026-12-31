@@ -233,7 +233,7 @@ test('dist-v5 unified core pins: 300 exports, 7 arena registry exports, 16 hando
   const ex = freshExports();
   const moduleExports = WebAssembly.Module.exports(WASM_MODULE);
   assert.equal(WebAssembly.Module.imports(WASM_MODULE).length, 0, 'dist-v5 must have zero imports');
-  assert.equal(moduleExports.length, 300, '297 functions + memory + __data_end + __heap_base');
+  assert.equal(moduleExports.length, 298, '297 functions + memory + __data_end + __heap_base');
   assert.equal(moduleExports.filter((entry) => entry.kind === 'function').length, 297);
   const names = moduleExports.map((entry) => entry.name);
   assert.equal(names.filter((name) => name.startsWith('air_arena_')).length, 7);
@@ -251,10 +251,8 @@ test('dist-v5 unified core pins: 300 exports, 7 arena registry exports, 16 hando
   assert.equal(CORE_HANDOFF_DESC_WORDS, 8);
   assert.equal(CORE_HANDOFF_DESC_BYTES, 32);
 
-  // Fresh CoreArena: all four slots start at capacity 0 on one shared base,
-  // 64 bytes above __heap_base (no JS allocation over core.memory).
-  const heapBase = ex.__heap_base.value;
-  assert.equal(typeof heapBase, 'number');
+  // Fresh CoreArena: all four slots start at capacity 0 on one shared 64-byte
+  // aligned linear-memory base (linker globals no longer exported).
   const basePtrs = {
     font: u32(ex.fs_input_ptr()),
     style: u32(ex.air_style_input_ptr()),
@@ -264,7 +262,7 @@ test('dist-v5 unified core pins: 300 exports, 7 arena registry exports, 16 hando
   assert.equal(basePtrs.font, basePtrs.style);
   assert.equal(basePtrs.style, basePtrs.layout);
   assert.equal(basePtrs.layout, basePtrs.render);
-  assert.ok(basePtrs.font > heapBase, 'arena base sits above __heap_base');
+  assert.ok(basePtrs.font > 0 && basePtrs.font % 64 === 0, 'arena base is positive and 64-byte aligned in linear memory');
   assert.equal(u32(ex.fs_input_capacity()), 0);
   assert.equal(u32(ex.air_layout_input_capacity()), 0);
   assert.equal(u32(ex.air_render_input_capacity_u32()), 0);

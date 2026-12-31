@@ -451,10 +451,10 @@ function pinnedExports(allNames, requiredNames, abiPin = null) {
 }
 
 // M418/M442/M456/M485/M518/M531/M545: ABI 5 final-form profile — the only
-// profile (295 namespace exports + 2 core ABI + memory = 298 required / 300
-// allowed; caps known+required 0x7ffffffe).
+// profile (295 namespace exports + 2 core ABI + memory = 298 required / 298
+// allowed, 0 linker globals; caps known+required 0x7ffffffe).
 const AUDIT_CORE_FINAL_FORM_CORE_V5 = pinnedExports(
-  [...AUDIT_CORE_V5_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory', '__data_end', '__heap_base'],
+  [...AUDIT_CORE_V5_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory'],
   [...AUDIT_CORE_V5_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory'],
   {
     abiVersion: AUDIT_CORE_FINAL_FORM_ABI_VERSION_V5,

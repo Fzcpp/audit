@@ -56,18 +56,18 @@ test('M418/M442/M485/M518/M531/M545 package-gate final-form profile is ABI 5 onl
   assert.equal(AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES_V5, 0x7ffffffe);
   assert.deepEqual(Object.keys(AUDIT_WASM_FINAL_FORM_CORE_PROFILES), ['5']);
   assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].requiredNames.length, 298);
-  assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].allowedExports.length, 300);
+  assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].allowedExports.length, 298);
   assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].abiVersion, 5);
   assert.equal(AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5].capabilities, 0x7ffffffe);
   // Top-level pin is the ABI v5 surface.
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 300);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 298);
 });
 
 test('M418/M442/M485/M518 package-gate accepts the committed dist-v5 core, rejects ABI 4 and ABI 3 cores (synthetic)', () => {
   const expectation = resolveWasmFinalFormExpectation('core');
   const v5 = validateWasmModuleFinalForm(fs.readFileSync(DIST_V5), expectation);
   assert.equal(v5.pass, true, v5.message);
-  assert.equal(v5.exportCount, 300);
+  assert.equal(v5.exportCount, 298);
   const v4 = validateWasmModuleFinalForm(syntheticCoreBytes(4, 0x7ffe), expectation);
   assert.equal(v4.pass, false);
   assert.equal(v4.code, 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH');

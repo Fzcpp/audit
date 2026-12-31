@@ -1099,7 +1099,7 @@ test('KT08-14 invalid rules/tree/viewport inputs and direct wasm calls return ty
 test('KT08-15 dist-v5 export surface, non-writable wasm exports, determinism and module hygiene', () => {
   const real = freshExports();
   const names = Object.keys(real);
-  assert.equal(names.length, 300, 'committed dist-v5 export count');
+  assert.equal(names.length, 298, 'committed dist-v5 export count');
   assert.equal(real.air_core_abi_version(), 5, 'core ABI version');
   assert.equal(real.air_core_capabilities(), 0x7ffffffe, 'core capabilities mask');
   assert.equal(real.air_layout_abi_version(), 2, 'layout ABI version');

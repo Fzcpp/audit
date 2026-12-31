@@ -83,9 +83,9 @@ test('export profiles: only the audit-core ABI v5 profile exists (300/298) and i
 
   assert.ok(Array.isArray(AUDIT_CORE_EXPORTS));
   assert.ok(Array.isArray(AUDIT_CORE_REQUIRED_EXPORTS));
-  assert.equal(AUDIT_CORE_EXPORTS.length, 300);
+  assert.equal(AUDIT_CORE_EXPORTS.length, 298);
   assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 298);
-  assert.equal(new Set(AUDIT_CORE_EXPORTS).size, 300);
+  assert.equal(new Set(AUDIT_CORE_EXPORTS).size, 298);
   assert.equal(new Set(AUDIT_CORE_REQUIRED_EXPORTS).size, 298);
   assert.equal(AUDIT_CORE_V5_EXPORTS, AUDIT_CORE_EXPORTS);
   assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS, AUDIT_CORE_REQUIRED_EXPORTS);
@@ -104,7 +104,7 @@ test('export profiles: only the audit-core ABI v5 profile exists (300/298) and i
   assert.ok(Object.isFrozen(WASM_EXPORT_PROFILES));
   assert.equal(coreProfile.exportNames, AUDIT_CORE_EXPORTS);
   assert.equal(coreProfile.requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);
-  assert.equal(coreProfile.expectedExportCount, 300);
+  assert.equal(coreProfile.expectedExportCount, 298);
   assert.equal(coreProfile.requiredExportCount, 298);
   assert.equal(Object.prototype.hasOwnProperty.call(coreProfile, 'optionalExports'), false);
   assert.equal(coreProfile.rejectUnexpectedExports, true);
@@ -117,7 +117,7 @@ test('export profiles: only the audit-core ABI v5 profile exists (300/298) and i
   const mod = new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH));
   const actual = WebAssembly.Module.exports(mod).map((e) => e.name).sort();
   assert.equal(new Set(actual).size, actual.length, 'committed dist-v5 exports are unique');
-  assert.equal(CORE_WASM_EXPORT_COUNT, 300, `committed dist-v5 export count ${CORE_WASM_EXPORT_COUNT}`);
+  assert.equal(CORE_WASM_EXPORT_COUNT, 298, `committed dist-v5 export count ${CORE_WASM_EXPORT_COUNT}`);
   assert.equal(CORE_WASM_EXPORT_COUNT, AUDIT_CORE_EXPORTS.length);
   for (const name of AUDIT_CORE_REQUIRED_EXPORTS) assert.ok(actual.includes(name), 'committed dist-v5 carries required export ' + name);
   for (const name of actual) assert.ok(AUDIT_CORE_EXPORTS.includes(name), 'committed dist-v5 export ' + name + ' is inside the pinned v5 allowed surface');
@@ -242,9 +242,9 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
     host: fullHost.host,
     profile: 'audit-core',
   });
-  assert.equal(res5.exportCount, 300);
-  assert.ok(res5.exportNames.includes('__data_end'));
-  assert.ok(res5.exportNames.includes('__heap_base'));
+  assert.equal(res5.exportCount, 298);
+  assert.equal(res5.exportNames.includes('__data_end'), false);
+  assert.equal(res5.exportNames.includes('__heap_base'), false);
   assert.equal(res5.expectedExports.length, 298);
 });
 

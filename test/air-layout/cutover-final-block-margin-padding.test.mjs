@@ -262,7 +262,7 @@ function directLayout(styles, parents, viewport = VIEWPORT, mutate = null) {
 
 test('dist-v5 core surface: 300 exports, ABI 5, caps 0x7ffffffe, M591 extras present', () => {
   const names = Object.keys(CORE.exports);
-  assert.equal(names.length, 300, 'dist-v5 export table has 300 entries');
+  assert.equal(names.length, 298, 'dist-v5 export table has 298 entries');
   assert.equal(CORE.exports.air_core_abi_version(), 5, 'core ABI is 5');
   assert.equal(CORE.capabilities, 0x7ffffffe, 'core capability mask is 0x7ffffffe');
   assert.ok(names.some((name) => name.startsWith('air_style_extras_')),

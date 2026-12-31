@@ -338,12 +338,12 @@ test('ABI 5 contract matches the committed crates/audit-core/dist-v5/audit_core.
   const module = new WebAssembly.Module(V5_BYTES);
   assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist-v5 must have 0 imports');
   const entries = WebAssembly.Module.exports(module);
-  assert.equal(entries.length, 300);
+  assert.equal(entries.length, 298);
   const nonFunctions = entries
     .filter((entry) => entry.kind !== 'function')
     .map((entry) => `${entry.name}:${entry.kind}`)
     .sort();
-  assert.deepEqual(nonFunctions, ['__data_end:global', '__heap_base:global', 'memory:memory']);
+  assert.deepEqual(nonFunctions, ['memory:memory']);
   const fnNames = entries.filter((entry) => entry.kind === 'function').map((entry) => entry.name);
   assert.equal(fnNames.length, 297);
   assert.equal(new Set(fnNames).size, 297);
@@ -796,8 +796,8 @@ test('loadCoreWasm loads synthetic ABI 5 bytes and accepts ABI 5 capability subs
   assert.equal(typeof withFnExtras.exports.__extra_a, 'function');
   assert.equal(typeof withFnExtras.exports.__extra_b, 'function');
   const fromReal = loadCoreWasm({ wasmBytes: V5_BYTES });
-  assert.equal(typeof fromReal.exports.__data_end, 'object');
-  assert.equal(typeof fromReal.exports.__heap_base, 'object');
+  assert.equal('__data_end' in fromReal.exports, false, 'linker globals not exported by unified core');
+  assert.equal('__heap_base' in fromReal.exports, false, 'linker globals not exported by unified core');
 });
 
 test('loadCoreWasm validates WebAssembly.Module input before instantiation', () => {

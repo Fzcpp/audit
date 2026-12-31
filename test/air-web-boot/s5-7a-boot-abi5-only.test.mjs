@@ -174,7 +174,7 @@ test('M503/M518 default boot init (default kernel mode) loads real dist-v5 core 
       typeof boot.core.exports.air_style_selector_query === 'function',
       'ABI v5-only selector-query export is present on the loaded core',
     );
-    assert.ok(Object.keys(boot.core.exports).length >= 300, 'ABI v5 export surface (297 functions + memory + linker globals)');
+    assert.ok(Object.keys(boot.core.exports).length >= 298, 'ABI v5 export surface (297 functions + memory + linker globals)');
 
     assert.deepEqual(calls, [CORE_V5_URL], 'only the dist-v5 core candidate is fetched');
     assert.equal(calls.some((url) => url.includes('dist-v3') || url.includes('dist-v4')), false, 'no retired core URL fetched');
