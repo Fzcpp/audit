@@ -1672,3 +1672,64 @@ pub extern "C" fn air_style_inline_error_code() -> u32 {
 pub(crate) fn inline_touch_state() {
     crate::inline::abi_state::touch_state();
 }
+
+// M514: CSS `clip-path` <geometry-box> reference-box side channel behind the
+// default-off `clip-geometry-box` feature (appended at end-of-file so the
+// default-profile source line layout stays byte-stable).
+
+/// Parse probe for CSS `clip-path` `<geometry-box>` grammar
+/// (`clip-geometry-box` feature, M514): stages a UTF-8 declaration in the
+/// shared `audit-arena` Style slot (`air_style_input_ensure`) and returns
+/// `1..=5` when an explicit geometry-box keyword was present and the shape
+/// parsed (`1` border-box/margin-box/view-box, `2` padding-box,
+/// `3` content-box, `4` fill-box, `5` stroke-box), `0` for a valid plain shape
+/// without a geometry-box keyword, `-1` for an invalid declaration, or the
+/// typed input status (`3` invalid UTF-8, `11` out-of-bounds, `12` misaligned)
+/// on a bad staged span.
+#[cfg(feature = "clip-geometry-box")]
+pub fn clip_parse_box_kind_arena(ptr: *const u8, len: usize) -> i32 {
+    let bytes: &[u8] = match borrow_style_input(ptr, len) {
+        Ok(bytes) => bytes,
+        Err(err) => return err.status() as i32,
+    };
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => return 3,
+    };
+    crate::clip_geometry_box::parse_box_kind(text)
+}
+
+/// Parse probe for CSS `clip-path` `<geometry-box>` grammar
+/// (`clip-geometry-box` feature, M514): stages a UTF-8 declaration in the
+/// shared `audit-arena` Style slot (`air_style_input_ensure`) and returns
+/// `1..=5` when an explicit geometry-box keyword was present and the shape
+/// parsed (`1` border-box/margin-box/view-box, `2` padding-box,
+/// `3` content-box, `4` fill-box, `5` stroke-box), `0` for a valid plain shape
+/// without a geometry-box keyword, `-1` for an invalid declaration, or the
+/// typed input status (`3` invalid UTF-8, `11` out-of-bounds, `12` misaligned)
+/// on a bad staged span.
+#[cfg(feature = "clip-geometry-box")]
+#[no_mangle]
+pub extern "C" fn air_style_clip_parse_box_kind(ptr: u32, len: u32) -> i32 {
+    clip_parse_box_kind_arena(ptr as usize as *const u8, len as usize)
+}
+
+/// Pointer to the thread-local packed `[rowId, code, ...]` clip reference-box
+/// map rebuilt by the last `resolve_all` build (`clip-geometry-box` feature,
+/// M514): `rowId` is the 1-based UST1 `clipShapes` row id (StyleRecord v2 word
+/// 111 ref), `code` is the CSS reference-box code (`1` border-box / `2`
+/// padding-box / `3` content-box / `4` fill-box / `5` stroke-box). `0` when
+/// empty; valid until the next resolve.
+#[cfg(feature = "clip-geometry-box")]
+#[no_mangle]
+pub extern "C" fn air_style_clip_refbox_map_ptr() -> u32 {
+    crate::clip_geometry_box::refbox_map_ptr()
+}
+
+/// Number of `u32` words in the packed clip reference-box map (`0` when
+/// empty; always even when non-zero) (`clip-geometry-box` feature, M514).
+#[cfg(feature = "clip-geometry-box")]
+#[no_mangle]
+pub extern "C" fn air_style_clip_refbox_map_len() -> u32 {
+    crate::clip_geometry_box::refbox_map_len()
+}

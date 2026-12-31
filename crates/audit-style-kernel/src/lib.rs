@@ -209,3 +209,9 @@ pub mod values_parse;
 pub mod inline;
 #[cfg(feature = "inline-parse")]
 pub mod inline_grammar;
+
+// M514: CSS `clip-path` <geometry-box> reference-box side channel behind the
+// default-off `clip-geometry-box` feature (appended at end-of-file so the
+// default-profile source line layout stays byte-stable).
+#[cfg(feature = "clip-geometry-box")]
+pub mod clip_geometry_box;
