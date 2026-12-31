@@ -261,10 +261,15 @@ fn export_surface_and_stride_probes() {
         assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 91);
         assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 94);
     }
-    #[cfg(feature = "abi-v12")]
+    #[cfg(all(feature = "abi-v12", not(feature = "abi-v13")))]
     {
         assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 94);
         assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 97);
+    }
+    #[cfg(feature = "abi-v13")]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 101);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 104);
     }
     assert_eq!(kernel::core_embed::V1_EXPORT_FUNCTION_NAMES.len(), 43);
     for added in [

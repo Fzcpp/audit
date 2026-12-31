@@ -332,8 +332,16 @@ fn export_surface_and_stride_probes() {
     assert_eq!(wasm_abi::air_render_item_stride_floats() as usize, 72);
     assert_eq!(wasm_abi::air_render_instance_stride_floats() as usize, 44);
     assert_eq!(wasm_abi::air_render_batch_stride_u32() as usize, 8);
-    assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 94);
-    assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 97);
+    #[cfg(not(feature = "abi-v13"))]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 94);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 97);
+    }
+    #[cfg(feature = "abi-v13")]
+    {
+        assert_eq!(kernel::core_embed::EXPORT_FUNCTION_COUNT, 101);
+        assert_eq!(kernel::core_embed::WASM_EXPORT_COUNT, 104);
+    }
     assert_eq!(kernel::core_embed::V1_EXPORT_FUNCTION_NAMES.len(), 43);
     for added in [
         "air_render_bg_conic_count",

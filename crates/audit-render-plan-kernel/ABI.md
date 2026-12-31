@@ -4137,3 +4137,166 @@ with `--offline --locked --release --target wasm32-unknown-unknown --features
 abi-v12` from this tree (r1 fix: `fixup_conic_stops` evaluates resolvability
 against the mutated `offsets` slice, matching JS `fixupConicStops`). Size /
 sha are provenance only — no exact pin is asserted by tests (M429 policy).
+
+## ABI v13 — COMP-1d stateless group paint bounds / outsets (Cargo feature `abi-v13`, M506)
+
+Compiled only under Cargo feature `abi-v13 = ["abi-v12"]` (default off). The
+v1 (43/46), abi-v2 (52/55), abi-v3 (55/58), abi-v4 (68/71), abi-v5 (73/76),
+abi-v6 (77/80), abi-v7 (80/83), abi-v8 (82/85), abi-v9 (85/88), abi-v10
+(88/91), abi-v11 (91/94) and abi-v12 (94/97) artifacts stay unchanged in
+behavior; `abi-v13` adds 7 exports (101 functions / 104 exports). Every
+existing table stride / offset is untouched and `air_render_abi_version` stays
+3. The 7 exports are stateless: no session handle, no thread-local output
+table, no caller pointer wrapped in a `Vec` or freed. They port the JS
+`src/air-composite/group-layer.mjs` outset / bounds math (`shadowOutsetFor`,
+`filterBlurOutset`, `parseShadowOutset`, `filterOutsetsFor`,
+`computeDesiredGroupPaintBounds`) into Rust so the group-layer outset / bounds
+computation can be retired from the JS hot path (ADR-030 / ADR-032).
+
+### New exports (7)
+
+| Export | Signature | Contract |
+| --- | --- | --- |
+| `air_render_group_bounds_abi_version` | `() -> u32` | Always `1` (`GROUP_BOUNDS_ABI_VERSION`). |
+| `air_render_group_shadow_outset` | `(dx: f32, dy: f32, blur: f32, spread: f32, inset_flag: u32) -> f32` | One shadow layer's paint outset (JS `shadowOutsetFor`). `inset_flag != 0` returns the skip sentinel `-1.0` (`GROUP_BOUNDS_INSET_SENTINEL`: an inset shadow contributes zero outset, JS `parseShadowOutset(..., { boxShadow: true }) === 0`). Non-finite `dx/dy/blur/spread`, or a reach that rounds to a non-finite f32, returns `16384.0` (`GROUP_BOUNDS_MAX_DIMENSION` = JS `GROUP_LAYER_MAX_DIMENSION`). Otherwise `3 * max(0, blur) / 2 + |spread| + hypot(dx, dy)` in f64 with one final f32 rounding (`out_f32`, `-0` canonicalized to `+0`); finite reaches are returned UNCLAMPED. |
+| `air_render_group_blur_outset` | `(blur: f32) -> f32` | `blur()` filter reach `3 * max(0, blur) / 2` (JS `filterBlurOutset`) in f64 with one f32 rounding; non-finite input returns `16384.0`. |
+| `air_render_group_bounds_in_stride_floats` | `() -> u32` | Input row stride = `8` f32 words (32 B). |
+| `air_render_group_bounds_out_stride_floats` | `() -> u32` | Output row stride = `5` f32 words (20 B). |
+| `air_render_group_bounds_compute` | `(in_ptr: u32, item_count: u32, out_ptr: u32) -> u32` | Union of the content rect plus child rects / outsets; writes one 5-f32 output row at `out_ptr` and returns a typed status (below). |
+| `air_render_group_bounds_max_dimension` | `() -> u32` | `16384` (JS `GROUP_LAYER_MAX_DIMENSION`; the non-finite outset sentinel and the standalone `computeGroupPaintBounds` per-axis cap). |
+
+### Input / output row layout
+
+`in_ptr` points at `item_count` contiguous 8-f32 rows
+(`GROUP_BOUNDS_IN_STRIDE_FLOATS`):
+
+| Word | Field | Meaning |
+| --- | --- | --- |
+| 0 | `x` | Rect x (f32) |
+| 1 | `y` | Rect y (f32) |
+| 2 | `width` | Rect width (f32; `>= 0` required, else row is unreadable) |
+| 3 | `height` | Rect height (f32; `>= 0` required, else row is unreadable) |
+| 4 | `boxShadowOutset` | Box-shadow outset (f32; from `air_render_group_shadow_outset`, `-1.0` for inset, or the list max) |
+| 5 | `textShadowOutset` | Text-shadow outset (f32) |
+| 6 | `filterOutset` | Filter outset (f32; `blur()` / `drop-shadow()` max) |
+| 7 | `validFlag` | `1.0` = row participates, `0.0` = row skipped; any other value fails closed with status `2` |
+
+Row 0 is the content rect (`contentRect`); rows `1..item_count` are children
+(`computeDesiredGroupPaintBounds(contentRect, children)`). `out_ptr` receives
+one 5-f32 row (`GROUP_BOUNDS_OUT_STRIDE_FLOATS`):
+
+| Word | Field | Meaning |
+| --- | --- | --- |
+| 0 | `x` | `floor(minX)` |
+| 1 | `y` | `floor(minY)` |
+| 2 | `width` | `ceil(maxX) - floor(minX)` |
+| 3 | `height` | `ceil(maxY) - floor(minY)` |
+| 4 | `flags` | `1.0` (`GROUP_BOUNDS_OUT_FLAG_UNION`, bit 0) when a union rect was produced; `0.0` on every failure path |
+
+### Status codes
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| `0` | `GROUP_BOUNDS_STATUS_OK` | Union rect written (`flags = 1`). |
+| `1` | `GROUP_BOUNDS_STATUS_EMPTY` | `item_count == 0`, unreadable / degenerate base or union (JS `null`); output row cleared to `0`. |
+| `2` | `GROUP_BOUNDS_STATUS_INVALID_ARG` | `item_count > 65536` (`GROUP_BOUNDS_MAX_ITEMS`) or a `validFlag` outside `{0, 1}`; output row cleared to `0`. |
+| `11` | `GROUP_BOUNDS_STATUS_OOB` | Null / out-of-bounds input or output span (checked `ptr + len` against wasm linear memory); output cleared when writable. |
+| `12` | `GROUP_BOUNDS_STATUS_MISALIGNED` | In-bounds pointer not 4-byte aligned; output cleared when writable (a misaligned output pointer is never written). |
+
+Bounds are checked before alignment (crate convention): a null or
+out-of-window pointer always reports `11`, and an in-bounds unaligned pointer
+reports `12`.
+
+### Math and fail-closed behavior
+
+- **Outsets** mirror JS `shadowOutsetFor` / `filterBlurOutset` (`blur` clamps
+  to `>= 0`, `spread` takes `|spread|`, `hypot(dx, dy)`; all f64, single f32
+  rounding). JS `finiteOrZero` reads non-finite geometry as zero reach; the
+  kernel ABI widens the JS overflow guard to the f32 input domain: non-finite
+  inputs return the `16384` sentinel instead of `0` so a hostile declaration
+  cannot poison the union with NaN/Infinity. Finite reaches (including values
+  above 16384) are returned UNCLAMPED, matching JS.
+- **Union** mirrors JS `computeDesiredGroupPaintBounds` (unclamped): each
+  readable child applies every outset column with the JS `grow` guard
+  (`!Number.isFinite(g) || g <= 0` -> ignored, so the `-1` inset sentinel and
+  `0` are skipped), then the child rect itself unions in. A row whose
+  `x/y/width/height` is non-finite or has `width < 0` / `height < 0` is
+  unreadable: row 0 yields `EMPTY` (JS `null`), a child row is skipped. The
+  union is floored / ceiled to integers and returned UNCLAMPED (there is no
+  16384 clamp on the bounds rect — JS `beginGroup` compares the desired rect
+  against the effective limit and fails closed with `FBO_EXTENT_EXCEEDS_LIMIT`;
+  only the standalone `computeGroupPaintBounds` helper caps per axis). A
+  degenerate result (`!(x1 > x0 && y1 > y0)`) or a non-finite / non-f32-finite
+  rect yields `EMPTY` with a cleared output row.
+- All arithmetic is f64; every stored output word is rounded once to f32
+  (`out_f32`, `-0` canonicalized to `+0`).
+- No `Vec::from_raw_parts` on caller pointers: input rows are read
+  element-wise after span validation and the output row is written
+  element-wise; the ABI is stateless (no thread-local tables, no session).
+
+### Export surface / embedding under `abi-v13`
+
+`core_embed::EXPORT_FUNCTION_COUNT` = 101, `WASM_EXPORT_COUNT` = 104,
+`EXPORT_FUNCTION_NAMES` / `export_symbols()` include the 7 new names sorted;
+cfg splits are 43/46 (default), 52/55 (`abi-v2` only), 55/58 (`abi-v3`
+without `abi-v4`), 68/71 (`abi-v4` without `abi-v5`), 73/76 (`abi-v5`
+without `abi-v6`), 77/80 (`abi-v6` without `abi-v7`), 80/83 (`abi-v7`
+without `abi-v8`), 82/85 (`abi-v8` without `abi-v9`), 85/88 (`abi-v9`
+without `abi-v10`), 88/91 (`abi-v10` without `abi-v11`), 91/94 (`abi-v11`
+without `abi-v12`), 94/97 (`abi-v12` without `abi-v13`), 101/104 (`abi-v13`).
+`crates/audit-core` is NOT touched by M506: enabling
+`audit-render-plan-kernel/abi-v13` in a core profile and updating the pinned
+core export tables / dist rebuild is a follow-up.
+
+### Build / test (M506)
+
+```bash
+cargo test --offline --locked --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v13 --manifest-path crates/audit-render-plan-kernel/Cargo.toml --test abi_v13
+cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v13 \
+  --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+mkdir -p out/abi-v13 && cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_render_plan_kernel.wasm out/abi-v13/
+node --test test/air-render-plan-kernel/abi-v13-group-bounds.test.mjs
+```
+
+M506 coverage: Rust `tests/abi_v13.rs` (6 tests): export surface / stride /
+offset probes (101/104, strides 8/5, abi version 1, max dim 16384, existing
+strides untouched); shadow / blur outset parity (JS examples 55 / 7 / 45,
+negative blur/spread, fractional f64 rounding, inset `-1.0` sentinel,
+non-finite `16384` guard, finite huge unclamped); compute union parity
+(floor/ceil, mixed box/text/filter outsets, inset skip, unreadable child
+skip, validFlag 0 skip, unclamped 16384 sentinel, non-finite outset guard);
+empty / degenerate / fail-closed statuses (`EMPTY` on zero count, NaN base,
+negative size, zero-area; `INVALID_ARG` on bad validFlag / count > 65536);
+pointer validation (null in/out -> `OOB`, misaligned in/out -> `MISALIGNED`,
+misaligned output untouched, off-wasm raw u32 entry -> `OOB`); module
+constant consistency. JS
+`test/air-render-plan-kernel/abi-v13-group-bounds.test.mjs` (8 tests,
+self-contained; committed feature-off dist structure never skips, feature
+wasm checks skip unless `out/abi-v13/audit_render_plan_kernel.wasm` or
+`AUDIT_ABI_V13_WASM` is present): 46 exports / 43 functions / 0 imports and no
+abi-v13 exports in committed dist; abi-v13 surface (101/104, 0 imports,
+strides 8/5, abi version 1, max dim 16384); >= 150 outset differential cases
+against JS `shadowOutsetFor` / `filterBlurOutset` (rel `<= 1e-5`), inset
+sentinel, non-finite `16384`, huge finite unclamped; 120 differential bounds
+cases against JS `computeGroupPaintBounds` (mixed children / box-shadow /
+text-shadow / blur / drop-shadow / descriptor forms / inset lists, exact
+floor/ceil union parity); fractional rects and out-of-parent children;
+inset skip, zero children, `item_count == 0` -> `EMPTY` + cleared, unreadable
+base; huge / non-finite reach behavior (unclamped desired rect vs JS 16384
+standalone cap, grow guard ignores non-finite); hostile inputs (bad
+validFlag, count > 65536, null / OOB / misaligned in/out pointers, typed
+statuses 1/2/11/12, cleared output, misaligned output untouched, valid call
+after failures). Pre-existing base failures (unchanged by M506, present under
+any higher feature): `tests/abi_v2.rs
+js_encoded_ust1_fixture_decodes_and_resolves` (`ust1-non-canonical-field-mask`)
+and the lower-profile export-count arms in `tests/abi_v5.rs` / `abi_v6.rs` /
+`abi_v7.rs` / `abi_v8.rs`.
+
+### Provenance (M506, 2026-12-31)
+
+Committed feature-off `dist/audit_render_plan_kernel.wasm` is NOT rebuilt by
+M506 (all new code is `cfg(feature = "abi-v13")`): stays **165,908 B**, 0
+imports, 46 exports (43 functions). The `abi-v13` feature-on artifact built
+for the JS suite is not committed (no new wasm dist added). Size / sha are
+provenance only — no exact pin is asserted by tests (M429 policy).
