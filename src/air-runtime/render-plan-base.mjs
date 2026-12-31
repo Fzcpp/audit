@@ -11,7 +11,7 @@ import {
   OVERFLOW,
   VISIBILITY,
 } from '../air-contracts/style-contract.mjs';
-import { resolveTransformPercentMatrix } from '../air-style/resolver.mjs';
+import { resolveTransformPercentMatrix } from '../air-style/transform-percent.mjs';
 import { finiteOr, styleV2MetaOf } from './style-record-v2-normalize.mjs';
 
 export { clamp01, finiteOr, normalizeColor4 } from './style-record-v2-normalize.mjs';
