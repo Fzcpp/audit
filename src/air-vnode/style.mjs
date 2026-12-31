@@ -901,17 +901,6 @@ export class VStyleDeclaration {
     if (this._onChange) this._onChange();
   }
   _setProp(camelName, value, priority) {
-    // M507：绑定 inline core provider 时 setProperty / 属性写入委托 Rust
-    // inline kernel 的 set_property（校验、shorthand 展开、落位、同值 no-change
-    // 均由内核判定）；adapter 失败直接抛 typed 错误，不回退 JS 路径。
-    const adapter = resolveInlineCoreAdapter();
-    if (adapter) {
-      const result = adapter.setProperty(this._entriesArray(), camelName, value, priority);
-      if (!result.changed) return;
-      this._entries = result.entries;
-      if (this._onChange) this._onChange();
-      return;
-    }
     const prio = normalizePriority(priority);
     // 空值判定（M1004）：纯空白视为清除声明（与空串同路）；其余值原样保留
     // 存储（历史契约：' block ' 等带空白值按原文往返、grammar 自行 trim 校验）。
@@ -924,6 +913,58 @@ export class VStyleDeclaration {
       const norm = normalizeRadiusLonghandValue(value);
       if (norm === null) return;
       value = norm;
+    }
+    // M507：绑定 inline core provider 时，仅「新声明」的校验与 shorthand 展开
+    // 委托 Rust inline kernel（adapter.expandNewProperty 在空内核状态上跑单条
+    // 声明）；既有 _entries 永不回灌内核，存储值保持无损。落位 / 同值比较 /
+    // onChange 语义与下方 JS 路径逐行一致；adapter 失败抛 typed 错误，不回退。
+    const adapter = resolveInlineCoreAdapter();
+    if (adapter) {
+      const longhands = shorthandLonghands(camelName);
+      if (value === '') {
+        if (longhands) {
+          const before = this._entries.length;
+          this._entries = this._entries.filter((e) => !longhands.includes(e[0]));
+          if (this._entries.length === before) return;
+          if (this._onChange) this._onChange();
+          return;
+        }
+        const idx = this._entries.findIndex((e) => e[0] === camelName);
+        if (idx < 0) return;
+        this._entries.splice(idx, 1);
+        if (this._onChange) this._onChange();
+        return;
+      }
+      const res = adapter.expandNewProperty(camelName, value, prio);
+      if (res.invalid) return;
+      const expanded = res.entries;
+      if (longhands) {
+        let at = -1;
+        const rest = [];
+        for (let i = 0; i < this._entries.length; i++) {
+          const e = this._entries[i];
+          if (longhands.includes(e[0])) { if (at < 0) at = rest.length; continue; }
+          rest.push(e);
+        }
+        if (at < 0) at = rest.length;
+        const next = [...rest.slice(0, at), ...expanded, ...rest.slice(at)];
+        if (serializeEntries(next) === serializeEntries(this._entries)) return;
+        this._entries = next;
+        if (this._onChange) this._onChange();
+        return;
+      }
+      const e = expanded[0];
+      if (!e) return;
+      const idx = this._entries.findIndex((x) => x[0] === camelName);
+      if (idx >= 0) {
+        const cur = this._entries[idx];
+        if (cur[1] === e[1] && (cur[2] || '') === (e[2] || '')) return;
+        this._entries[idx] = [camelName, e[1], e[2] || ''];
+      } else {
+        this._entries.push([camelName, e[1], e[2] || '']);
+      }
+      if (this._onChange) this._onChange();
+      return;
     }
     if (shorthandLonghands(camelName)) {
       const longhands = shorthandLonghands(camelName);

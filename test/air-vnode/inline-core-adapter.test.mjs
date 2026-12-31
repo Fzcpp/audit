@@ -97,7 +97,7 @@ test('M507 adapter: committed inline-parse wasm binds, ABI version 1, required e
   assert.equal(adapter.exports, ex);
   assert.equal(adapter.memory, ex.memory);
   assert.equal(typeof adapter.parseCssText, 'function');
-  assert.equal(typeof adapter.setProperty, 'function');
+  assert.equal(typeof adapter.expandNewProperty, 'function');
   assert.equal(typeof adapter.validateLonghand, 'function');
   assert.equal(typeof adapter.isDynamic, 'function');
 
@@ -119,20 +119,39 @@ test('M507 adapter: committed inline-parse wasm binds, ABI version 1, required e
   assert.equal(adapter.isDynamic('var(--x)'), true);
   assert.equal(adapter.isDynamic('red'), false);
 
-  const set = adapter.setProperty([['color', 'red', '']], 'margin-top', '2px', '');
-  assert.equal(set.changed, true);
-  assert.deepEqual(set.entries, [['color', 'red', ''], ['marginTop', '2px', '']]);
-  const same = adapter.setProperty(set.entries, 'margin-top', '2px', '');
-  assert.equal(same.changed, false);
-  assert.equal(same.status, 5);
-  assert.deepEqual(same.entries, set.entries);
-  const invalid = adapter.setProperty(set.entries, 'margin-top', 'banana', '');
-  assert.equal(invalid.changed, false);
-  assert.equal(invalid.status, 2);
-  assert.deepEqual(invalid.entries, set.entries);
-  const cleared = adapter.setProperty(set.entries, 'margin-top', '', '');
-  assert.equal(cleared.changed, true);
-  assert.deepEqual(cleared.entries, [['color', 'red', '']]);
+  // expandNewProperty computes ONLY the new declaration on an empty kernel
+  // state (no existing entries involved): shorthand expansion, invalid
+  // rejection, radius normalization of the NEW value only, and dynamic
+  // pass-through all come from the kernel.
+  const expanded = adapter.expandNewProperty('margin', '1px 2px', '');
+  assert.equal(expanded.invalid, false);
+  assert.deepEqual(expanded.entries, [
+    ['marginTop', '1px', ''],
+    ['marginRight', '2px', ''],
+    ['marginBottom', '1px', ''],
+    ['marginLeft', '2px', ''],
+  ]);
+  const invalid = adapter.expandNewProperty('margin-top', 'banana', '');
+  assert.equal(invalid.invalid, true);
+  assert.deepEqual(invalid.entries, []);
+  const radius = adapter.expandNewProperty('borderTopLeftRadius', '1px 1px', '');
+  assert.equal(radius.invalid, false);
+  assert.deepEqual(radius.entries, [['borderTopLeftRadius', '1px', '']]);
+  const badRadius = adapter.expandNewProperty('borderTopLeftRadius', '1px 2px 3px', '');
+  assert.equal(badRadius.invalid, true);
+  const dynamic = adapter.expandNewProperty('margin', 'var(--x)', 'important');
+  assert.equal(dynamic.invalid, false);
+  assert.deepEqual(dynamic.entries, [
+    ['marginTop', 'var(--x)', 'important'],
+    ['marginRight', 'var(--x)', 'important'],
+    ['marginBottom', 'var(--x)', 'important'],
+    ['marginLeft', 'var(--x)', 'important'],
+  ]);
+  // Empty / whitespace value on an empty kernel state -> invalid (clear is
+  // handled in style.mjs without a kernel call).
+  assert.equal(adapter.expandNewProperty('color', '', '').invalid, true);
+  // Custom property case preserved verbatim.
+  assert.deepEqual(adapter.expandNewProperty('--Custom', '1', '').entries, [['--Custom', '1', '']]);
 });
 
 test('M507 adapter: fail-closed typed errors on invalid/partial/mismatched bindings', () => {
@@ -567,7 +586,7 @@ function makeCountingAdapter(real, counts) {
     exports: real.exports,
     memory: real.memory,
     parseCssText(v) { counts.parseCssText += 1; return real.parseCssText(v); },
-    setProperty(e, n, v, p) { counts.setProperty += 1; return real.setProperty(e, n, v, p); },
+    expandNewProperty(n, v, p) { counts.expandNewProperty += 1; return real.expandNewProperty(n, v, p); },
     validateLonghand(n, v) { counts.validateLonghand += 1; return real.validateLonghand(n, v); },
     isDynamic(v) { counts.isDynamic += 1; return real.isDynamic(v); },
   };
@@ -575,19 +594,19 @@ function makeCountingAdapter(real, counts) {
 
 test('M507 bound path delegates every CSSOM write to the adapter (counting wrapper)', () => {
   const real = createInlineCoreAdapter(binding);
-  const counts = { parseCssText: 0, setProperty: 0, validateLonghand: 0, isDynamic: 0 };
+  const counts = { parseCssText: 0, expandNewProperty: 0, validateLonghand: 0, isDynamic: 0 };
   const counting = makeCountingAdapter(real, counts);
 
   withProvider(counting, () => {
     const decl = createStyleDeclaration();
     decl.cssText = 'margin: 1px 2px; color: red !important; background: url(a.png) center/cover no-repeat';
     assert.equal(counts.parseCssText, 1);
-    assert.equal(counts.setProperty, 0);
+    assert.equal(counts.expandNewProperty, 0);
 
     decl.setProperty('margin-top', '3px');
     decl.marginLeft = '4px';
     decl.setProperty('--Custom', 'v');
-    assert.equal(counts.setProperty, 3);
+    assert.equal(counts.expandNewProperty, 3);
     assert.equal(counts.parseCssText, 1);
     assert.equal(decl.getPropertyValue('--Custom'), 'v');
     assert.equal(decl.getPropertyValue('margin-top'), '3px');
@@ -595,14 +614,14 @@ test('M507 bound path delegates every CSSOM write to the adapter (counting wrapp
   });
 
   // Provider function form resolves on each write too.
-  const counts2 = { parseCssText: 0, setProperty: 0, validateLonghand: 0, isDynamic: 0 };
+  const counts2 = { parseCssText: 0, expandNewProperty: 0, validateLonghand: 0, isDynamic: 0 };
   const counting2 = makeCountingAdapter(real, counts2);
   withProvider(() => counting2, () => {
     const decl = createStyleDeclaration();
     decl.cssText = 'padding: 1px';
     decl.setProperty('padding', '2px');
     assert.equal(counts2.parseCssText, 1);
-    assert.equal(counts2.setProperty, 1);
+    assert.equal(counts2.expandNewProperty, 1);
   });
 });
 
@@ -611,7 +630,7 @@ test('M507 bound path consumes adapter entries verbatim (trap adapter proves no 
     name: INLINE_CORE_ADAPTER_NAME,
     abiVersion: 1,
     parseCssText() { return [['trapProp', 'trapValue', 'important']]; },
-    setProperty() { return { entries: [['trapProp', 'setValue', '']], changed: true, status: 0 }; },
+    expandNewProperty(n) { return { invalid: false, entries: [[n, 'setValue', '']] }; },
     validateLonghand() { return true; },
   };
   withProvider(trap, () => {
@@ -622,8 +641,11 @@ test('M507 bound path consumes adapter entries verbatim (trap adapter proves no 
     assert.equal(decl.getPropertyValue('trapProp'), 'trapValue');
 
     decl.setProperty('color', 'red');
-    assert.deepEqual(decl._entriesArray(), [['trapProp', 'setValue', '']]);
-    assert.equal(decl.cssText, 'trap-prop: setValue');
+    assert.deepEqual(decl._entriesArray(), [
+      ['trapProp', 'trapValue', 'important'],
+      ['color', 'setValue', ''],
+    ]);
+    assert.equal(decl.cssText, 'trap-prop: trapValue !important; color: setValue');
   });
 
   // Invalid declarations are dropped by the kernel as a normal CSSOM outcome
@@ -662,11 +684,11 @@ test('M507 bound-path source order: bound branch returns before the JS parser bo
   const setEnd = source.indexOf('_entriesArray() {');
   const setBody = source.slice(setStart, setEnd);
   const setResolveIdx = setBody.indexOf('resolveInlineCoreAdapter()');
-  const adapterSetIdx = setBody.indexOf('adapter.setProperty(');
-  const jsPrioIdx = setBody.indexOf('const prio = normalizePriority(priority);');
-  assert.ok(setResolveIdx >= 0 && adapterSetIdx > setResolveIdx, '_setProp must resolve adapter then call adapter.setProperty');
-  assert.ok(jsPrioIdx > adapterSetIdx, '_setProp JS body must come after the bound branch');
-  assert.ok(setBody.slice(adapterSetIdx, jsPrioIdx).includes('return;'), '_setProp bound branch must return before the JS body');
+  const adapterSetIdx = setBody.indexOf('adapter.expandNewProperty(');
+  const jsExpandIdx = setBody.indexOf('this._expandForWrite(camelName, value, prio)');
+  assert.ok(setResolveIdx >= 0 && adapterSetIdx > setResolveIdx, '_setProp must resolve adapter then call adapter.expandNewProperty');
+  assert.ok(jsExpandIdx > adapterSetIdx, '_setProp JS expander must come after the bound branch');
+  assert.ok(setBody.slice(adapterSetIdx, jsExpandIdx).includes('return;'), '_setProp bound branch must return before the JS body');
 
   // The pure JS oracle helpers stay present for unbound usage and parity tests.
   for (const helper of ['function parseCssText(', 'function expandShorthandValue(', 'function expandBackgroundValue(']) {
@@ -694,10 +716,11 @@ test('M507 fail-closed: kernel status failures throw typed errors, no JS parser 
     const setWrapped = {
       ...ex,
       air_style_inline_parse_css_text: () => 1,
+      air_style_inline_entry_count: () => 0,
       air_style_inline_set_property: () => status,
     };
     const setAdapter = createInlineCoreAdapter({ exports: setWrapped, memory: setWrapped.memory });
-    expectAdapterError(() => setAdapter.setProperty([], 'color', 'red', ''), code, `setProperty status ${status}`);
+    expectAdapterError(() => setAdapter.expandNewProperty('color', 'red', ''), code, `expandNewProperty status ${status}`);
 
     // Through style.mjs: typed error bubbles, declaration entries stay untouched.
     setInlineCoreAdapterProvider({ exports: wrapped, memory: wrapped.memory });
@@ -732,9 +755,9 @@ test('M507 fail-closed: staging failure, invalid UTF-8 input, malformed output b
   expectAdapterError(() => adapter.parseCssText('\ud800'), INLINE_CORE_ADAPTER_ERROR.INVALID_UTF8, 'lone high surrogate');
   expectAdapterError(() => adapter.parseCssText('red\udc00'), INLINE_CORE_ADAPTER_ERROR.INVALID_UTF8, 'lone low surrogate');
   expectAdapterError(
-    () => adapter.setProperty([], 'color', 'red\ud800', ''),
+    () => adapter.expandNewProperty('color', 'red\ud800', ''),
     INLINE_CORE_ADAPTER_ERROR.INVALID_UTF8,
-    'setProperty lone surrogate',
+    'expandNewProperty lone surrogate',
   );
   expectAdapterError(
     () => adapter.validateLonghand('color', '\ud800'),
@@ -742,9 +765,9 @@ test('M507 fail-closed: staging failure, invalid UTF-8 input, malformed output b
     'validate lone surrogate',
   );
   expectAdapterError(
-    () => adapter.setProperty('not-an-array', 'color', 'red', ''),
+    () => adapter.expandNewProperty(null, 'red', ''),
     INLINE_CORE_ADAPTER_ERROR.INVALID_INPUT,
-    'setProperty non-array entries',
+    'expandNewProperty non-string name',
   );
 
   // Through style.mjs: surrogate input throws typed INVALID_UTF8, no JS fallback.
@@ -876,4 +899,229 @@ test('M507 hit-test compatibility: readStyleInfo / hitTestDocument unchanged unb
   } finally {
     setInlineCoreAdapterProvider(null);
   }
+});
+
+// ---------------------------------------------------------------------------
+// 6. Review round 1 P1 regressions: lossless stored state
+// ---------------------------------------------------------------------------
+
+test('M507 r1: radius longhands stay verbatim (no re-normalization of stored entries on later writes)', () => {
+  const radiusProps = [
+    'border-top-left-radius',
+    'border-top-right-radius',
+    'border-bottom-right-radius',
+    'border-bottom-left-radius',
+  ];
+  const radiusValues = ['1px 1px', '50% 50%', '0px 0px', '1px  2px', '10px 20px'];
+  const prioVariants = ['', ' !important'];
+  for (const prop of radiusProps) {
+    for (const val of radiusValues) {
+      for (const prio of prioVariants) {
+        const css = `${prop}: ${val}${prio}; color: red`;
+
+        // Direct declaration path: cssText then unrelated writes.
+        setInlineCoreAdapterProvider(null);
+        const oracle = createStyleDeclaration();
+        oracle.cssText = css;
+        oracle.setProperty('color', 'blue');
+        oracle.setProperty('padding', '2px');
+        const want = snapshotDeclaration(oracle);
+
+        setInlineCoreAdapterProvider(binding);
+        const bound = createStyleDeclaration();
+        bound.cssText = css;
+        bound.setProperty('color', 'blue');
+        bound.setProperty('padding', '2px');
+        const got = snapshotDeclaration(bound);
+        setInlineCoreAdapterProvider(null);
+        assert.deepEqual(got, want, `radius verbatim mismatch for ${JSON.stringify(css)}`);
+
+        // VirtualDocument path: cssText then Proxy-set and setProperty.
+        const docO = createVirtualDocument();
+        const elO = docO.createElement('div');
+        docO.body.appendChild(elO);
+        elO.style.cssText = css;
+        elO.style.color = 'blue';
+        elO.style.setProperty('padding', '2px');
+        const wantDoc = { cssText: elO.style.cssText, attr: elO.getAttribute('style'), entries: elO.style._entriesArray() };
+
+        setInlineCoreAdapterProvider(binding);
+        const docB = createVirtualDocument();
+        const elB = docB.createElement('div');
+        docB.body.appendChild(elB);
+        elB.style.cssText = css;
+        elB.style.color = 'blue';
+        elB.style.setProperty('padding', '2px');
+        const gotDoc = { cssText: elB.style.cssText, attr: elB.getAttribute('style'), entries: elB.style._entriesArray() };
+        setInlineCoreAdapterProvider(null);
+        assert.deepEqual(gotDoc, wantDoc, `radius VirtualDocument mismatch for ${JSON.stringify(css)}`);
+      }
+    }
+  }
+
+  // Direct setProperty on a radius longhand: stored '1px 1px' normalizes to
+  // '1px' on the NEW value (kernel semantics), and a later unrelated write
+  // must not alter it again.
+  setInlineCoreAdapterProvider(null);
+  const oracle2 = createStyleDeclaration();
+  oracle2.setProperty('border-top-left-radius', '1px 1px');
+  oracle2.setProperty('color', 'blue');
+  setInlineCoreAdapterProvider(binding);
+  const bound2 = createStyleDeclaration();
+  bound2.setProperty('border-top-left-radius', '1px 1px');
+  bound2.setProperty('color', 'blue');
+  setInlineCoreAdapterProvider(null);
+  assert.deepEqual(bound2._entriesArray(), oracle2._entriesArray());
+  assert.equal(bound2.cssText, oracle2.cssText);
+
+  // cssText-stored multi-token radius value stays verbatim ('1px 1px' not
+  // collapsed to '1px'): the kernel parse output preserves it and later
+  // writes never re-run the value through set_property.
+  setInlineCoreAdapterProvider(binding);
+  const kept = createStyleDeclaration();
+  kept.cssText = 'border-top-left-radius: 1px 1px; color: red';
+  assert.deepEqual(kept._entriesArray(), [
+    ['borderTopLeftRadius', '1px 1px', ''],
+    ['color', 'red', ''],
+  ]);
+  kept.setProperty('color', 'blue');
+  kept.setProperty('padding', '2px');
+  assert.deepEqual(kept._entriesArray(), [
+    ['borderTopLeftRadius', '1px 1px', ''],
+    ['color', 'blue', ''],
+    ['paddingTop', '2px', ''],
+    ['paddingRight', '2px', ''],
+    ['paddingBottom', '2px', ''],
+    ['paddingLeft', '2px', ''],
+  ]);
+  setInlineCoreAdapterProvider(null);
+});
+
+test('M507 r1: dynamic pass-through entries survive >= 5 unrelated writes with 0 throws and full parity', () => {
+  const dynamicCases = [
+    'margin: var(--x) red',
+    'border-style: calc(1px + 2px) 1px 2px',
+    'border-color: calc(1px + 2px) 1px 2px',
+    'border-top-left-radius: var(--a) var(--b) var(--c)',
+    'padding: env(safe-area-inset-top) 1px',
+    'gap: var(--a) var(--b)',
+    'border-width: clamp(1px, 2px, 3px) 4px 5px 6px',
+    'margin-top: var(--a) var(--b) var(--c)',
+    'border-radius: var(--a) var(--b) / var(--c) var(--d)',
+    'background-color: var(--bg, red)',
+  ];
+  const laterWrites = [
+    ['set', 'color', 'blue'],
+    ['set', 'background-color', '#fff'],
+    ['set', 'padding', '3px 4px'],
+    ['set', 'opacity', '0.5'],
+    ['set', 'margin-top', '7px'],
+    ['prop', 'display', 'block'],
+    ['set', 'gap', '1px 2px'],
+    ['set', 'border-top-left-radius', '1px 1px'],
+  ];
+  for (const css of dynamicCases) {
+    setInlineCoreAdapterProvider(null);
+    let oracleChanges = 0;
+    const oracle = createStyleDeclaration(() => { oracleChanges += 1; });
+    oracle.cssText = css;
+    setInlineCoreAdapterProvider(binding);
+    let boundChanges = 0;
+    const bound = createStyleDeclaration(() => { boundChanges += 1; });
+    let threw = null;
+    try {
+      bound.cssText = css;
+    } catch (err) {
+      threw = err;
+    }
+    assert.equal(threw, null, `bound cssText threw for ${JSON.stringify(css)}: ${threw && threw.message}`);
+    assert.deepEqual(snapshotDeclaration(bound), snapshotDeclaration(oracle), `initial parity for ${JSON.stringify(css)}`);
+
+    for (const [kind, name, value] of laterWrites) {
+      setInlineCoreAdapterProvider(null);
+      if (kind === 'set') oracle.setProperty(name, value);
+      else oracle[name] = value;
+      const want = snapshotDeclaration(oracle);
+
+      setInlineCoreAdapterProvider(binding);
+      let stepErr = null;
+      try {
+        if (kind === 'set') bound.setProperty(name, value);
+        else bound[name] = value;
+      } catch (err) {
+        stepErr = err;
+      }
+      const got = snapshotDeclaration(bound);
+      setInlineCoreAdapterProvider(null);
+      assert.equal(stepErr, null, `bound write ${name}=${value} threw after ${JSON.stringify(css)}: ${stepErr && stepErr.message}`);
+      assert.deepEqual(got, want, `step parity for ${JSON.stringify(css)} after ${name}=${value}`);
+    }
+    assert.equal(boundChanges, oracleChanges, `onChange count parity for ${JSON.stringify(css)}`);
+  }
+
+  // Also via VirtualDocument: cssText with dynamic pass-through, then writes.
+  setInlineCoreAdapterProvider(null);
+  const docO = createVirtualDocument();
+  const elO = docO.createElement('div');
+  docO.body.appendChild(elO);
+  elO.style.cssText = 'margin: var(--x) red; border-top-left-radius: var(--a) var(--b) var(--c)';
+  elO.style.color = 'blue';
+  elO.style.setProperty('padding', '2px');
+  const wantDoc = { cssText: elO.style.cssText, entries: elO.style._entriesArray() };
+
+  setInlineCoreAdapterProvider(binding);
+  const docB = createVirtualDocument();
+  const elB = docB.createElement('div');
+  docB.body.appendChild(elB);
+  elB.style.cssText = 'margin: var(--x) red; border-top-left-radius: var(--a) var(--b) var(--c)';
+  elB.style.color = 'blue';
+  elB.style.setProperty('padding', '2px');
+  const gotDoc = { cssText: elB.style.cssText, entries: elB.style._entriesArray() };
+  setInlineCoreAdapterProvider(null);
+  assert.deepEqual(gotDoc, wantDoc);
+});
+
+test('M507 r1: bound setProperty issues at most 1 kernel set_property call regardless of entry count', () => {
+  let kernelSetCalls = 0;
+  let kernelParseCalls = 0;
+  const wrappedExports = {};
+  for (const key of Object.keys(ex)) {
+    const value = ex[key];
+    if (typeof value === 'function') {
+      wrappedExports[key] = (...args) => {
+        if (key === 'air_style_inline_set_property') kernelSetCalls += 1;
+        else if (key === 'air_style_inline_parse_css_text') kernelParseCalls += 1;
+        return value.apply(ex, args);
+      };
+    } else {
+      wrappedExports[key] = value;
+    }
+  }
+  const wrappedBinding = { exports: wrappedExports, memory: ex.memory };
+  withProvider(wrappedBinding, () => {
+    const decl = createStyleDeclaration();
+    const parts = [];
+    for (let i = 0; i < 50; i += 1) parts.push(`--p${i}: ${i}`);
+    decl.cssText = parts.join('; ');
+    assert.equal(decl.length, 50);
+    assert.equal(kernelParseCalls, 1);
+    kernelSetCalls = 0;
+    decl.setProperty('color', 'red');
+    assert.equal(kernelSetCalls, 1, 'one kernel set_property call per bound setProperty, not one per stored entry');
+    assert.equal(decl.length, 51);
+    kernelSetCalls = 0;
+    decl.setProperty('margin', '1px 2px');
+    assert.equal(kernelSetCalls, 1, 'shorthand setProperty still one kernel call');
+    assert.equal(decl.length, 55);
+    // Same-value write still exactly one kernel call (kernel reports no-change).
+    kernelSetCalls = 0;
+    decl.setProperty('color', 'red');
+    assert.equal(kernelSetCalls, 1);
+    assert.equal(decl.length, 55);
+    // Clear path needs zero kernel set_property calls.
+    kernelSetCalls = 0;
+    decl.setProperty('margin', '');
+    assert.equal(kernelSetCalls, 0, 'clearing a shorthand uses pure JS filter, zero kernel set_property calls');
+    assert.equal(decl.length, 51);
+  });
 });

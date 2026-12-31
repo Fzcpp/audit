@@ -24,10 +24,15 @@
  *     Decoded strings are copied out into fresh JS arrays/triples
  *     `[camelName, value, priority]` before returning — no wasm views leak;
  *   - `parseCssText(cssText)` mirrors `_applyCssText` (kernel status 0 -> ok,
- *     status 1 empty input -> `[]`); `setProperty(entries, name, value,
- *     priority)` re-stages the declaration entries into kernel state and
- *     mirrors `_setProp` (status 0 -> `{ entries, changed: true }`, status
- *     2 invalid / 5 no-change -> `{ entries, changed: false }`);
+ *     status 1 empty input -> `[]`);
+ *   - `expandNewProperty(name, value, priority)` computes ONLY the new
+ *     declaration on an EMPTY kernel state (clear via
+ *     `air_style_inline_parse_css_text(0, 0)`, then a single
+ *     `air_style_inline_set_property`) and returns `{ invalid, entries }`
+ *     where `entries` are the kernel's expanded/validated longhand triples
+ *     for that declaration alone. Existing stored entries are never passed
+ *     through the kernel, so their stored values stay lossless; placement
+ *     and same-value comparison stay in style.mjs;
  *   - kernel failures map to typed errors: 3 -> INVALID_UTF8, 4 ->
  *     LIMIT_EXCEEDED, 11 -> OUT_OF_BOUNDS, 12 -> MISALIGNED; unexpected
  *     statuses or malformed output buffers -> KERNEL_ERROR / MALFORMED_OUTPUT.
@@ -435,70 +440,53 @@ function createAdapterInstance(exports, memory) {
     },
 
     /**
-     * Mirror `style.setProperty` / `_setProp`: re-stage `entries` into kernel
-     * state (clear + one `set_property` per existing entry) then apply the
-     * declaration. Returns `{ entries, changed, status }`; status 2 (invalid)
-     * and 5 (no change) report `changed: false` with entries intact.
+     * Compute ONLY the new declaration `(name, value, priority)` through the
+     * kernel on an EMPTY state: clear the thread-local entry list via
+     * `air_style_inline_parse_css_text(0, 0)` (expects status 1 empty and a
+     * zero entry count), stage the three UTF-8 strings, then a single
+     * `air_style_inline_set_property`. Existing stored entries are never
+     * re-seeded, so stored values stay lossless (no radius re-normalization,
+     * no re-validation of previously stored dynamic pass-through values).
+     *
+     * Returns `{ invalid: true, entries: [] }` when the kernel rejects the
+     * declaration (status 2 invalid, or status 5 no-change on an empty seed
+     * / empty expansion); `{ invalid: false, entries }` with the decoded
+     * kernel triples otherwise. Typed `InlineCoreAdapterError` for
+     * ABI/staging/UTF-8/limit/OOB/misaligned/malformed-output failures.
      */
-    setProperty(entries, name, value, priority) {
+    expandNewProperty(name, value, priority) {
       assertLive();
-      if (!Array.isArray(entries)) {
+      if (typeof name !== 'string') {
         throw new InlineCoreAdapterError(
           INLINE_CORE_ADAPTER_ERROR.INVALID_INPUT,
-          'setProperty entries must be an array',
+          'expandNewProperty name must be a string',
         );
       }
-      const encoded = [];
-      for (let i = 0; i < entries.length; i++) {
-        const e = entries[i];
-        if (!Array.isArray(e) || e.length < 2) {
-          throw new InlineCoreAdapterError(
-            INLINE_CORE_ADAPTER_ERROR.INVALID_INPUT,
-            `setProperty entry ${i} must be an [name, value, priority] tuple`,
-          );
-        }
-        encoded.push(encodeUtf8Strict(String(e[0] == null ? '' : e[0]), 'set_property'));
-        encoded.push(encodeUtf8Strict(String(e[1] == null ? '' : e[1]), 'set_property'));
-        encoded.push(encodeUtf8Strict(String(e[2] == null ? '' : e[2]), 'set_property'));
-      }
-      const finalBase = encoded.length;
-      encoded.push(encodeUtf8Strict(String(name == null ? '' : name), 'set_property'));
-      encoded.push(encodeUtf8Strict(String(value == null ? '' : value), 'set_property'));
-      encoded.push(encodeUtf8Strict(String(priority == null ? '' : priority), 'set_property'));
+      const encoded = [
+        encodeUtf8Strict(name, 'set_property'),
+        encodeUtf8Strict(String(value == null ? '' : value), 'set_property'),
+        encodeUtf8Strict(String(priority == null ? '' : priority), 'set_property'),
+      ];
       const spans = stageEncoded(encoded, 'set_property');
-
-      let status = exports.air_style_inline_parse_css_text(0, 0) >>> 0;
-      if (status !== INLINE_STATUS_EMPTY) throwForKernelStatus(status, 'set_property');
-      for (let i = 0; i < entries.length; i++) {
-        const s = spans[i * 3];
-        const seedStatus = exports.air_style_inline_set_property(
-          s.ptr, s.len,
-          spans[i * 3 + 1].ptr, spans[i * 3 + 1].len,
-          spans[i * 3 + 2].ptr, spans[i * 3 + 2].len,
-        ) >>> 0;
-        if (seedStatus !== INLINE_STATUS_OK && seedStatus !== INLINE_STATUS_NO_CHANGE) {
-          if (seedStatus === INLINE_STATUS_INVALID) {
-            throw new InlineCoreAdapterError(
-              INLINE_CORE_ADAPTER_ERROR.KERNEL_ERROR,
-              `inline kernel rejected existing entry ${i} while syncing state`,
-              { operation: 'set_property', entryIndex: i, kernelStatus: seedStatus },
-            );
-          }
-          throwForKernelStatus(seedStatus, 'set_property');
-        }
+      const clearStatus = exports.air_style_inline_parse_css_text(0, 0) >>> 0;
+      if (clearStatus !== INLINE_STATUS_EMPTY) throwForKernelStatus(clearStatus, 'set_property');
+      if ((exports.air_style_inline_entry_count() >>> 0) !== 0) {
+        throw malformedOutput('inline kernel state was not cleared before set_property', {
+          operation: 'set_property',
+        });
       }
-      status = exports.air_style_inline_set_property(
-        spans[finalBase].ptr, spans[finalBase].len,
-        spans[finalBase + 1].ptr, spans[finalBase + 1].len,
-        spans[finalBase + 2].ptr, spans[finalBase + 2].len,
+      const status = exports.air_style_inline_set_property(
+        spans[0].ptr, spans[0].len,
+        spans[1].ptr, spans[1].len,
+        spans[2].ptr, spans[2].len,
       ) >>> 0;
-      if (status === INLINE_STATUS_OK) {
-        return { entries: readEntries('set_property'), changed: true, status };
+      if (status === INLINE_STATUS_INVALID || status === INLINE_STATUS_NO_CHANGE) {
+        return { invalid: true, entries: [] };
       }
-      if (status === INLINE_STATUS_NO_CHANGE || status === INLINE_STATUS_INVALID) {
-        return { entries: readEntries('set_property'), changed: false, status };
-      }
-      throwForKernelStatus(status, 'set_property');
+      if (status !== INLINE_STATUS_OK) throwForKernelStatus(status, 'set_property');
+      const entries = readEntries('set_property');
+      if (entries.length === 0) return { invalid: true, entries: [] };
+      return { invalid: false, entries };
     },
 
     /** Mirror `isValidLonghandValue` via `air_style_inline_validate_longhand`. */
@@ -621,7 +609,7 @@ function isAdapterInstance(value) {
   return !!value && typeof value === 'object'
     && value.name === INLINE_CORE_ADAPTER_NAME
     && typeof value.parseCssText === 'function'
-    && typeof value.setProperty === 'function'
+    && typeof value.expandNewProperty === 'function'
     && typeof value.validateLonghand === 'function';
 }
 
