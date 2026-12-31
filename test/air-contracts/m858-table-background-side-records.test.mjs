@@ -13,8 +13,10 @@
 // name, dropping a per-field check or a canonical check turns the self-check /
 // rejection tests red; dropping the CSSStyleDeclaration parity pins turns the
 // producer test red.
-import test from 'node:test';
+import test, { after, afterEach, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import {
   BACKGROUND_POSITION_KEYWORDS,
@@ -34,14 +36,36 @@ import {
 } from '../../src/air-contracts/side-records.mjs';
 import { validateSideRecordContracts } from '../../src/air-contracts/validate.mjs';
 import { createStyleDeclaration } from '../../src/air-vnode/style.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 import { isValidLonghandValue } from '../../src/air-vnode/style-grammar.mjs';
 import { parseLength } from '../../src/air-style/values.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { normalizeBoxExtras } from '../air-runtime/oracle/render-plan-oracle.mjs';
+import { normalizeBoxExtras } from '../../src/air-runtime/render-plan-style.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
 const RETIRED_SEVEN = ['tableLayout', 'borderCollapse', 'borderSpacing', 'captionSide', 'emptyCells', 'backgroundSize', 'backgroundPosition'];
+
+const priorInlineProvider = getInlineCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))))),
+  {},
+);
+const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineAdapter);
+});
+afterEach(() => {
+  setInlineCoreAdapterProvider(inlineAdapter);
+});
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+});
 
 test('M858 keyword tables and defaults mirror the producer vocabularies', () => {
   assert.deepEqual([...TABLE_LAYOUT_KEYWORDS], ['auto', 'fixed']);

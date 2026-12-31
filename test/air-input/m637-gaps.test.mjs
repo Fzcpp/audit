@@ -3,9 +3,7 @@ import assert from 'node:assert/strict';
 
 import { collectTabOrder, createAirInputBridge as createAirInputBridgeCore, isActivatableElement, isFocusableElement, nextTabTarget, normalizeWheelDeltas } from '../../src/air-input/index.mjs';
 import { hitTestDocument, readStyleInfo } from '../../src/air-input/hit-test.mjs';
-import {
-  DISPLAY, STYLE_U32, createStyleRecord, writeStyleU32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { ev, makeHarness, rect } from './helpers.mjs';
 import { getHitCore } from './helpers.mjs';
@@ -370,13 +368,12 @@ test('M637 stacking: StyleRecord transform-ref isolates the subtree (documented 
   s.set(sib, 0, 0, 100, 100);
   s.style(c, { position: 'absolute', zIndex: 999 });
   s.style(sib, { position: 'absolute', zIndex: 2 });
-  const rec = createStyleRecord();
-  writeStyleU32(rec, STYLE_U32.TRANSFORM_REF, 7);
+  const rec = encodeStyleRecordV2({ display: 'block' });
+  rec[110] = 1;
   s.style(p, rec);
-  assert.equal(s.hit(10, 10).target, sib, 'any non-zero TRANSFORM_REF forms a context: sibling z=2 wins over child z=999');
-  assert.equal(readStyleInfo(rec).stackingContext, true, 'record transform-ref is a context regardless of matrix identity');
-  const recFlex = createStyleRecord();
-  writeStyleU32(recFlex, STYLE_U32.DISPLAY, DISPLAY.FLEX);
+  assert.equal(s.hit(10, 10).target, sib, 'any non-zero transform table ref forms a context: sibling z=2 wins over child z=999');
+  assert.equal(readStyleInfo(rec).stackingContext, true, 'record transform ref is a context regardless of matrix identity');
+  const recFlex = encodeStyleRecordV2({ display: 'flex' });
   s.style(p, recFlex);
   s.style(c, { position: 'static', zIndex: 5 });
   s.style(sib, { position: 'absolute', zIndex: 1 });

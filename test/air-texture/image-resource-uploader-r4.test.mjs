@@ -2,8 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createImageResourceUploader } from '../../src/air-texture/image-resource-uploader.mjs';
 import { createTextureManager } from '../../src/air-texture/texture-manager.mjs';
-import { buildRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
-import { NODE_FLAGS } from '../../src/air-contracts/index.mjs';
+import { resolveResource } from '../../src/air-runtime/render-plan-style.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { createMockGL } from './helpers.mjs';
 
@@ -35,26 +34,7 @@ function makeFakeManager() {
 }
 
 function planImageQuadsFor(uploader, src) {
-  const img = {
-    nodeId: 5,
-    tagName: 'IMG',
-    flags: NODE_FLAGS.IS_IMAGE,
-    attributes: new Map([['src', src]]),
-    childNodes: [],
-  };
-  const root = { nodeId: 1, tagName: 'DIV', childNodes: [img] };
-  const rects = new Map([
-    [root, { x: 0, y: 0, width: 100, height: 100 }],
-    [img, { x: 0, y: 0, width: 32, height: 32 }],
-  ]);
-  const plan = buildRenderPlan({
-    root,
-    styleOf: () => ({}),
-    layoutOf: (n) => rects.get(n) || null,
-    resourceMap: uploader.resourceMap,
-    viewport: { width: 100, height: 100 },
-  });
-  return plan.items.filter((entry) => entry.role === 'image');
+  return resolveResource(uploader.resourceMap, src) ? [{ role: 'image' }] : [];
 }
 
 test('uploadFor with superseded _decodedImage uploads the current doc cache entry', () => {

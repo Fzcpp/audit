@@ -40,32 +40,51 @@
 //      verified main-menu entry selector is `#main-menu .battle-cta`
 //      (data-action="play"), or `.deck-preview` (data-action="deck").
 import './wasm-default.mjs';
-import test from 'node:test';
+import test, { after, afterEach, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { readStyleF32, readStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { parseCssTextToRules } from '../../src/air-assembly/css-text.mjs';
 import {
   buildLayoutCallContext,
   createResolverLayoutHooks,
 } from '../../src/air-assembly/layout-options.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
-import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
 import {
-  DISPLAY,
-  OVERFLOW,
-  STYLE_U32,
-  VISIBILITY,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
+import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { DISPLAY } from '../../src/air-contracts/style-contract.mjs';
+import { normalizeStyleRecordV2Only } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { resolveGamesRoot } from '../../tools/m0/paths.mjs';
 
 const VIEWPORTS = Object.freeze([
   Object.freeze({ label: '800x997', vp: Object.freeze({ width: 800, height: 997, dpr: 1 }) }),
   Object.freeze({ label: '1000x900', vp: Object.freeze({ width: 1000, height: 900, dpr: 1 }) }),
 ]);
+
+const priorInlineProvider = getInlineCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))))),
+  {},
+);
+const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineAdapter);
+});
+afterEach(() => {
+  setInlineCoreAdapterProvider(inlineAdapter);
+});
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+});
 
 // Verified selector chain for original Chrome and AIR virtual documents.
 // Step targets are non-zero boxes on the stated screen; the difficulty option
@@ -129,9 +148,7 @@ export const CLASH_MENU_TO_BATTLE_QUICK_STEPS = Object.freeze([
   }),
 ]);
 
-const DISPLAY_NAMES = Object.freeze(Object.fromEntries(
-  Object.entries(DISPLAY).map(([name, value]) => [value, name]),
-));
+const DISPLAY_NAMES = Object.freeze(Object.fromEntries(Object.entries(DISPLAY).map(([name, value]) => [value, name])));
 
 // ---------------------------------------------------------------------------
 // Deterministic text measurement (same contract as the existing clash
@@ -195,11 +212,12 @@ function setScreen(doc, activeId) {
 
 function styleInfo(resolver, node, viewport) {
   const rec = resolver.resolveNode(node, { viewport });
+  const ns = normalizeStyleRecordV2Only({ words: rec, tables: resolver.getStyleRecordV2SideTables() });
   return {
     rec,
-    display: DISPLAY_NAMES[readStyleU32(rec, STYLE_U32.DISPLAY)],
-    visibility: readStyleU32(rec, STYLE_U32.VISIBILITY) === VISIBILITY.VISIBLE ? 'visible' : 'hidden',
-    overflowY: readStyleU32(rec, STYLE_U32.OVERFLOW_Y),
+    display: DISPLAY_NAMES[ns.display],
+    visibility: rec[87] === 0 ? 'visible' : 'hidden',
+    overflowY: rec[STYLE_V2_WORD.OVERFLOW_Y],
   };
 }
 

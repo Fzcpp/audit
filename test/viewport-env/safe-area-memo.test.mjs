@@ -11,8 +11,10 @@ import {
 } from '../../src/viewport-env/safe-area.mjs';
 import { createEnvState } from '../../src/viewport-env/env-state.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
-import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
+
+const readPaddingTop = (row) => readV2F32(row, STYLE_V2_WORD.PADDING_TOP_VALUE);
 import { el } from '../air-style/helpers.mjs';
 
 const EDGES = ['top', 'right', 'bottom', 'left'];
@@ -163,23 +165,23 @@ test('resolver safe-area integration: mutations between outer calls never stale;
 
   const env = createEnvState({ width: 1000, height: 800, safeAreaInsets: { top: 10, left: 5 } });
   const first = r.resolveNode(nodes[0], { viewport: env });
-  assert.equal(readStyleF32(first, STYLE_U32.PT), 10, 'initial paddingTop resolved to safe-area inset');
+  assert.equal(readPaddingTop(first), 10, 'initial paddingTop resolved to safe-area inset');
   assert.equal(r.getMarginAuto(nodes[0], { viewport: env }).top, true);
 
   env.setSafeAreaInset('top', 60);
   const afterEnv = r.resolveNode(nodes[0], { viewport: env });
   assert.notEqual(afterEnv, first, 'env safe-area change produces fresh StyleRecord');
-  assert.equal(readStyleF32(afterEnv, STYLE_U32.PT), 60);
+  assert.equal(readPaddingTop(afterEnv), 60);
   const freshCheck = new StyleResolver().setRules(rules).resolveNode(nodes[0], { viewport: env });
-  assert.deepEqual(Array.from(afterEnv.u32), Array.from(freshCheck.u32));
+  assert.deepEqual(Array.from(afterEnv), Array.from(freshCheck));
 
   const plainVp = { width: 1000, height: 800, safeAreaInsetTop: 12 };
   const p1 = r.resolveNode(nodes[1], { viewport: plainVp });
   plainVp.safeAreaInsetTop = 77;
   const p2 = r.resolveNode(nodes[1], { viewport: plainVp });
   const p2Fresh = new StyleResolver().setRules(rules).resolveNode(nodes[1], { viewport: plainVp });
-  assert.deepEqual(Array.from(p2.u32), Array.from(p2Fresh.u32));
-  assert.notDeepEqual(Array.from(p1.u32), Array.from(p2.u32));
+  assert.deepEqual(Array.from(p2), Array.from(p2Fresh));
+  assert.notDeepEqual(Array.from(p1), Array.from(p2));
 
   let reads = 0;
   const spyVp = { width: 1000, height: 800 };
@@ -221,5 +223,5 @@ test('resolver safe-area integration: mutations between outer calls never stale;
   spyVp.width = 500;
   const afterResize = r.resolveNode(nodes[0], { viewport: spyVp });
   const resizeFresh = new StyleResolver().setRules(rules).resolveNode(nodes[0], { viewport: spyVp });
-  assert.deepEqual(Array.from(afterResize.u32), Array.from(resizeFresh.u32));
+  assert.deepEqual(Array.from(afterResize), Array.from(resizeFresh));
 });

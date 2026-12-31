@@ -12,7 +12,8 @@
  *   - resolveStyleCoreSelectorParser exposes the kernel parser for bindings
  *     that advertise the 8 selector-parse exports (dist-selector wasm,
  *     dist-v5 unified core) and returns null (JS fallback) for absent /
- *     partial surfaces (dist-v4 core, partial exports, non-object input);
+ *     partial surfaces (exports without selector-parse, partial exports,
+ *     non-object input);
  *   - a complete selector surface with a wrong selector ABI fails closed.
  */
 
@@ -33,14 +34,10 @@ import {
   StyleCoreAdapterError,
   resolveStyleCoreSelectorParser,
 } from '../../src/air-style/style-core-adapter.mjs';
-import { STYLE_U32, readStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { append, el, resetIds } from './helpers.mjs';
 
 const SELECTOR_WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-style-kernel/dist-selector/audit_style_kernel.wasm', import.meta.url),
-);
-const CORE_V4_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v4/audit_core.wasm', import.meta.url),
 );
 const CORE_V5_WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
@@ -53,7 +50,6 @@ function instantiate(path) {
 }
 
 const selectorWasm = instantiate(SELECTOR_WASM_PATH);
-const coreV4 = instantiate(CORE_V4_WASM_PATH);
 const coreV5 = instantiate(CORE_V5_WASM_PATH);
 
 const SELECTOR_MATRIX = [
@@ -193,19 +189,12 @@ test('M477 StyleResolver kernel parser rule resolution matches the JS oracle', (
     ['child', kernelTree.child, jsTree.child],
     ['attr', kernelTree.attr, jsTree.attr],
   ]) {
-    const kernelRecord = kernelStyles.styles.get(kernelNode);
-    const jsRecord = jsStyles.styles.get(jsNode);
-    assert.ok(kernelRecord && jsRecord, `${name}: resolved record present`);
-    assert.deepEqual(
-      Array.from(kernelRecord.u32),
-      Array.from(jsRecord.u32),
-      `${name}: resolved v1 record matches the JS oracle`,
-    );
+    const kernelRecord = kernelStyles.stylesV2.get(kernelNode);
+    const jsRecord = jsStyles.stylesV2.get(jsNode);
+    assert.ok(kernelRecord && jsRecord, name + ': resolved v2 record present');
+    assert.deepEqual(Array.from(kernelRecord), Array.from(jsRecord), name + ': kernel-selector v2 record matches default selector parser');
   }
-  assert.equal(
-    readStyleU32(kernelStyles.styles.get(kernelTree.child), STYLE_U32.DISPLAY),
-    readStyleU32(jsStyles.styles.get(jsTree.child), STYLE_U32.DISPLAY),
-  );
+  assert.equal(kernelStyles.stylesV2.get(kernelTree.child)[1], jsStyles.stylesV2.get(jsTree.child)[1]);
 });
 
 test('M477 setSelectorParser re-parses installed rules and null restores the JS fallback', () => {
@@ -293,9 +282,17 @@ test('M477 resolveStyleCoreSelectorParser: kernel parser for selector-parse surf
   assert.equal(resolveStyleCoreSelectorParser(42), null);
   assert.equal(resolveStyleCoreSelectorParser({}), null);
 
-  // dist-v4 unified core: no selector-parse exports -> JS fallback.
-  assert.equal(hasSelectorKernelExports(coreV4.exports), false);
-  assert.equal(resolveStyleCoreSelectorParser({ exports: coreV4.exports, memory: coreV4.memory }), null);
+  // Surface without selector-parse exports -> JS fallback.
+  const noSelectorParse = new Proxy(coreV5.exports, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && prop.startsWith('air_style_selector_') && !prop.startsWith('air_style_selector_query_')) {
+        return undefined;
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  assert.equal(hasSelectorKernelExports(noSelectorParse), false);
+  assert.equal(resolveStyleCoreSelectorParser({ exports: noSelectorParse, memory: coreV5.memory }), null);
 
   // Partial selector surface is treated as absent -> JS fallback.
   const partial = { ...selectorWasm.exports };

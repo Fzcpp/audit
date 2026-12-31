@@ -17,7 +17,25 @@ import { matchesMedia } from '../../src/air-style/resolver.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { parseColor } from '../../src/air-style/values.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { STYLE_U32, readStyleF32, readStyleI32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
+
+const STYLE_U32 = {
+  COLOR_R: STYLE_V2_PAINT_WORD.COLOR_R,
+  BG_COLOR_R: STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R,
+  BORDER_COLOR_R: STYLE_V2_PAINT_WORD.BORDER_COLOR_R,
+  OPACITY: STYLE_V2_WORD.OPACITY_VALUE,
+  LETTER_SPACING: STYLE_V2_PAINT_WORD.LETTER_SPACING,
+  WIDTH_V: STYLE_V2_WORD.WIDTH_VALUE,
+  HEIGHT_V: STYLE_V2_WORD.HEIGHT_VALUE,
+  FONT_WEIGHT: STYLE_V2_PAINT_WORD.FONT_WEIGHT,
+  Z_INDEX: 'zIndex',
+};
+const readV2 = (rec, slot) => {
+  if (slot === 'zIndex') return rec[STYLE_V2_WORD.Z_INDEX_VALUE] | 0;
+  return readV2F32(rec, slot);
+};
 import { extractRulesFromPage } from '../../tools/air-compiler/css-extract.mjs';
 import {
   adaptExtractorResult,
@@ -294,8 +312,8 @@ function assertRecordsMatch(rulesA, rulesB, viewport, label) {
   const elementsB = collectElements(scenarioB.root);
   assert.equal(elementsA.length, elementsB.length, `${label}: element count`);
   for (let i = 0; i < elementsA.length; i += 1) {
-    const recA = resA.result.styles.get(elementsA[i]);
-    const recB = resB.result.styles.get(elementsB[i]);
+    const recA = resA.result.stylesV2.get(elementsA[i]);
+    const recB = resB.result.stylesV2.get(elementsB[i]);
     assert.ok(recA, `${label}: missing runtime record for element ${i}`);
     assert.ok(recB, `${label}: missing precompiled record for element ${i}`);
     assert.deepEqual(
@@ -308,7 +326,7 @@ function assertRecordsMatch(rulesA, rulesB, viewport, label) {
 }
 
 function readColor(rec, base) {
-  return [0, 1, 2, 3].map((offset) => readStyleF32(rec, base + offset));
+  return [0, 1, 2, 3].map((offset) => readV2(rec, base + offset));
 }
 
 function assertColorMatchesParse(actual, sourceText, label) {
@@ -432,7 +450,7 @@ test('m1452 modern colors keep full parseColor precision (no 8-bit quantization)
   }));
   const scenario = buildScenario();
   const { result } = resolveAll(decoded.rules, scenario, { width: 800, height: 600 });
-  const rec = (node) => result.styles.get(node);
+  const rec = (node) => result.stylesV2.get(node);
 
   const cardColor = readColor(rec(scenario.nodes.card), STYLE_U32.COLOR_R);
   for (let i = 0; i < 3; i += 1) {
@@ -486,42 +504,42 @@ test('m1452 standard corpus: explicit cascade, specificity, selector and media e
   // Viewport 800x600: media queries in range, hover button pseudo state.
   const scenario = buildScenario();
   const { result } = resolveAll(decoded.rules, scenario, { width: 800, height: 600 });
-  const rec = (node) => result.styles.get(node);
+  const rec = (node) => result.stylesV2.get(node);
   const note = rec(scenario.nodes.note);
-  assert.equal(readStyleI32(note, STYLE_U32.Z_INDEX), 2, ':is() max specificity must beat .zhost and :where()');
-  assert.ok(Math.abs(readStyleF32(note, STYLE_U32.OPACITY) - 0.4) < 1e-6);
-  assert.ok(Math.abs(readStyleF32(note, STYLE_U32.LETTER_SPACING) - 1.5) < 1e-6);
-  assert.ok(Math.abs(readStyleF32(note, STYLE_U32.WIDTH_V) - 12) < 1e-6);
-  assert.ok(Math.abs(readStyleF32(note, STYLE_U32.HEIGHT_V) - 34) < 1e-6);
-  assert.ok(Math.abs(readStyleF32(note, STYLE_U32.FONT_WEIGHT) - 700) < 1e-6);
+  assert.equal(readV2(note, STYLE_U32.Z_INDEX), 2, ':is() max specificity must beat .zhost and :where()');
+  assert.ok(Math.abs(readV2(note, STYLE_U32.OPACITY) - 0.4) < 1e-6);
+  assert.ok(Math.abs(readV2(note, STYLE_U32.LETTER_SPACING) - 1.5) < 1e-6);
+  assert.ok(Math.abs(readV2(note, STYLE_U32.WIDTH_V) - 12) < 1e-6);
+  assert.ok(Math.abs(readV2(note, STYLE_U32.HEIGHT_V) - 34) < 1e-6);
+  assert.ok(Math.abs(readV2(note, STYLE_U32.FONT_WEIGHT) - 700) < 1e-6);
 
   const card = rec(scenario.nodes.card);
-  assert.ok(Math.abs(readStyleF32(card, STYLE_U32.OPACITY) - 0.85) < 1e-6, ':has(> .note)');
-  assert.equal(readStyleI32(rec(scenario.nodes.badge), STYLE_U32.Z_INDEX), 4, ':last-child');
+  assert.ok(Math.abs(readV2(card, STYLE_U32.OPACITY) - 0.85) < 1e-6, ':has(> .note)');
+  assert.equal(readV2(rec(scenario.nodes.badge), STYLE_U32.Z_INDEX), 4, ':last-child');
 
-  assert.equal(readStyleI32(rec(scenario.nodes.disabledItem), STYLE_U32.Z_INDEX), 0);
-  assert.ok(Math.abs(readStyleF32(rec(scenario.nodes.disabledItem), STYLE_U32.OPACITY) - 0.25) < 1e-6);
-  assert.ok(Math.abs(readStyleF32(rec(scenario.nodes.list), STYLE_U32.OPACITY) - 0.3) < 1e-6, '+ sibling combinator');
-  assert.equal(readStyleI32(rec(scenario.nodes.listItems[0]), STYLE_U32.Z_INDEX), 10);
-  assert.equal(readStyleI32(rec(scenario.nodes.listItems[1]), STYLE_U32.Z_INDEX), 20, 'nth-child(2n of .item)');
-  assert.equal(readStyleI32(rec(scenario.nodes.listItems[2]), STYLE_U32.Z_INDEX), 10);
+  assert.equal(readV2(rec(scenario.nodes.disabledItem), STYLE_U32.Z_INDEX), 0);
+  assert.ok(Math.abs(readV2(rec(scenario.nodes.disabledItem), STYLE_U32.OPACITY) - 0.25) < 1e-6);
+  assert.ok(Math.abs(readV2(rec(scenario.nodes.list), STYLE_U32.OPACITY) - 0.3) < 1e-6, '+ sibling combinator');
+  assert.equal(readV2(rec(scenario.nodes.listItems[0]), STYLE_U32.Z_INDEX), 10);
+  assert.equal(readV2(rec(scenario.nodes.listItems[1]), STYLE_U32.Z_INDEX), 20, 'nth-child(2n of .item)');
+  assert.equal(readV2(rec(scenario.nodes.listItems[2]), STYLE_U32.Z_INDEX), 10);
   for (const li of scenario.nodes.listItems) {
-    assert.ok(Math.abs(readStyleF32(rec(li), STYLE_U32.OPACITY) - 0.9) < 1e-6);
+    assert.ok(Math.abs(readV2(rec(li), STYLE_U32.OPACITY) - 0.9) < 1e-6);
   }
-  assert.ok(Math.abs(readStyleF32(rec(scenario.nodes.listItems[0]), STYLE_U32.LETTER_SPACING) - 2) < 1e-6, ':first-child');
+  assert.ok(Math.abs(readV2(rec(scenario.nodes.listItems[0]), STYLE_U32.LETTER_SPACING) - 2) < 1e-6, ':first-child');
 
-  assert.equal(readStyleI32(rec(scenario.nodes.hoverBtn), STYLE_U32.Z_INDEX), 7, ':hover with pseudoStates');
-  assert.equal(readStyleI32(rec(scenario.nodes.disabledBtn), STYLE_U32.Z_INDEX), 8, ':disabled attribute');
-  assert.ok(Math.abs(readStyleF32(rec(scenario.nodes.hoverBtn), STYLE_U32.OPACITY) - 0.8) < 1e-6, '~ sibling combinator');
-  assert.ok(Math.abs(readStyleF32(rec(scenario.nodes.disabledBtn), STYLE_U32.OPACITY) - 0.8) < 1e-6);
+  assert.equal(readV2(rec(scenario.nodes.hoverBtn), STYLE_U32.Z_INDEX), 7, ':hover with pseudoStates');
+  assert.equal(readV2(rec(scenario.nodes.disabledBtn), STYLE_U32.Z_INDEX), 8, ':disabled attribute');
+  assert.ok(Math.abs(readV2(rec(scenario.nodes.hoverBtn), STYLE_U32.OPACITY) - 0.8) < 1e-6, '~ sibling combinator');
+  assert.ok(Math.abs(readV2(rec(scenario.nodes.disabledBtn), STYLE_U32.OPACITY) - 0.8) < 1e-6);
 
-  assert.ok(Math.abs(readStyleF32(rec(scenario.nodes.cross), STYLE_U32.OPACITY) - 0.7) < 1e-6, '[data-lang|="en"]');
+  assert.ok(Math.abs(readV2(rec(scenario.nodes.cross), STYLE_U32.OPACITY) - 0.7) < 1e-6, '[data-lang|="en"]');
 
   const colorAt800 = readColor(rec(scenario.nodes.mediaBox), STYLE_U32.COLOR_R);
   for (let i = 0; i < 3; i += 1) {
     assert.ok(Math.abs(colorAt800[i] - [0xab, 0xcd, 0xef][i] / 255) < 1e-6, `media color@800 ch${i}`);
   }
-  assert.ok(Math.abs(readStyleF32(rec(scenario.nodes.mediaBox), STYLE_U32.OPACITY) - 0.6) < 1e-6, 'nested @media');
+  assert.ok(Math.abs(readV2(rec(scenario.nodes.mediaBox), STYLE_U32.OPACITY) - 0.6) < 1e-6, 'nested @media');
 
   const cross800 = readColor(rec(scenario.nodes.cross), STYLE_U32.COLOR_R);
   assert.ok(Math.abs(cross800[0] - 0x33 / 255) < 1e-6, 'sheet2 @media wins at 800');
@@ -529,23 +547,23 @@ test('m1452 standard corpus: explicit cascade, specificity, selector and media e
   // Viewport 500x600: media (min-width: 600px) rules do not apply.
   const scenarioSmall = buildScenario();
   const small = resolveAll(decoded.rules, scenarioSmall, { width: 500, height: 600 }).result;
-  const mediaSmall = readColor(small.styles.get(scenarioSmall.nodes.mediaBox), STYLE_U32.COLOR_R);
+  const mediaSmall = readColor(small.stylesV2.get(scenarioSmall.nodes.mediaBox), STYLE_U32.COLOR_R);
   for (let i = 0; i < 3; i += 1) {
     assert.ok(Math.abs(mediaSmall[i] - [0x12, 0x34, 0x56][i] / 255) < 1e-6, `media color@500 ch${i}`);
   }
-  assert.ok(Math.abs(readStyleF32(small.styles.get(scenarioSmall.nodes.mediaBox), STYLE_U32.OPACITY) - 1) < 1e-6);
-  const crossSmall = readColor(small.styles.get(scenarioSmall.nodes.cross), STYLE_U32.COLOR_R);
+  assert.ok(Math.abs(readV2(small.stylesV2.get(scenarioSmall.nodes.mediaBox), STYLE_U32.OPACITY) - 1) < 1e-6);
+  const crossSmall = readColor(small.stylesV2.get(scenarioSmall.nodes.cross), STYLE_U32.COLOR_R);
   assert.ok(Math.abs(crossSmall[0] - 0x22 / 255) < 1e-6, 'sheet2 base wins at 500');
 
   // Viewport 1000x600: min-width matches, max-width 900 does not.
   const scenarioWide = buildScenario();
   const wide = resolveAll(decoded.rules, scenarioWide, { width: 1000, height: 600 }).result;
-  const mediaWide = readColor(wide.styles.get(scenarioWide.nodes.mediaBox), STYLE_U32.COLOR_R);
+  const mediaWide = readColor(wide.stylesV2.get(scenarioWide.nodes.mediaBox), STYLE_U32.COLOR_R);
   for (let i = 0; i < 3; i += 1) {
     assert.ok(Math.abs(mediaWide[i] - [0x12, 0x34, 0x56][i] / 255) < 1e-6, `media color@1000 ch${i}`);
   }
-  assert.ok(Math.abs(readStyleF32(wide.styles.get(scenarioWide.nodes.mediaBox), STYLE_U32.OPACITY) - 1) < 1e-6);
-  const crossWide = readColor(wide.styles.get(scenarioWide.nodes.cross), STYLE_U32.COLOR_R);
+  assert.ok(Math.abs(readV2(wide.stylesV2.get(scenarioWide.nodes.mediaBox), STYLE_U32.OPACITY) - 1) < 1e-6);
+  const crossWide = readColor(wide.stylesV2.get(scenarioWide.nodes.cross), STYLE_U32.COLOR_R);
   assert.ok(Math.abs(crossWide[0] - 0x33 / 255) < 1e-6, 'sheet2 screen and (min-width: 600px) wins at 1000');
 });
 
@@ -601,18 +619,18 @@ test('m1452 unsupported selectors are never silently dropped: diagnostics match 
   const elsB = collectElements(scenarioB.root);
   assert.equal(elsA.length, elsB.length);
   for (let i = 0; i < elsA.length; i += 1) {
-    const recA = resA.result.styles.get(elsA[i]);
-    const recB = resB.result.styles.get(elsB[i]);
+    const recA = resA.result.stylesV2.get(elsA[i]);
+    const recB = resB.result.stylesV2.get(elsB[i]);
     assert.deepEqual(
       new Uint8Array(recA.buffer),
       new Uint8Array(recB.buffer),
       `unsupported corpus StyleRecord mismatch at element ${i}`,
     );
   }
-  const okRec = resB.result.styles.get(scenarioB.nodes.ok);
+  const okRec = resB.result.stylesV2.get(scenarioB.nodes.ok);
   const okColor = readColor(okRec, STYLE_U32.COLOR_R);
   assert.ok(Math.abs(okColor[0] - 1 / 255) < 1e-6);
   assert.ok(Math.abs(okColor[1] - 2 / 255) < 1e-6);
   assert.ok(Math.abs(okColor[2] - 3 / 255) < 1e-6);
-  assert.ok(Math.abs(readStyleF32(okRec, STYLE_U32.OPACITY) - 0.5) < 1e-6);
+  assert.ok(Math.abs(readV2(okRec, STYLE_U32.OPACITY) - 0.5) < 1e-6);
 });

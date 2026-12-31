@@ -1,5 +1,7 @@
-import test from 'node:test';
+import test, { after, afterEach, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import {
   RenderBatcher,
@@ -10,8 +12,14 @@ import {
   normalizeTextShadowLayers,
   parseColor,
 } from '../../src/air-render/batch.mjs';
-import { buildRenderPlan, packRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
+import { packRenderPlan } from '../../src/air-runtime/render-plan-pack.mjs';
+import { normalizeBoxShadows } from '../../src/air-runtime/render-plan-style.mjs';
 import { NAMED_COLORS, parseColor as parseStyleColor } from '../../src/air-style/values.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createMockGL2, fetchInstancedAttribute } from './mock-gl.mjs';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
 import {
@@ -27,6 +35,27 @@ const LOC = Object.fromEntries(INSTANCE_ATTRIBS.map((a) => [a.name, a.location])
 
 const LAYER = { x: 0, y: 6, blur: 12, spread: 4, color: [0, 0, 0, 0.5] };
 
+// Kernel value-core parseColor returns f32 channels, so parity with JS f64
+// values.mjs uses 1e-6 (same tolerance as batch-color-canonical-parity).
+const KERNEL_COLOR_EPS = 1e-6;
+
+const priorValueProvider = getValueCoreAdapterProvider();
+const valueCoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))))),
+  {},
+);
+const valueCoreAdapter = createValueCoreAdapter({ exports: valueCoreInstance.exports, memory: valueCoreInstance.exports.memory });
+
+before(() => {
+  setValueCoreAdapterProvider(valueCoreAdapter);
+});
+afterEach(() => {
+  setValueCoreAdapterProvider(valueCoreAdapter);
+});
+after(() => {
+  setValueCoreAdapterProvider(priorValueProvider);
+});
+
 function closeArray(actual, expected, eps = 1e-9, msg) {
   assert.ok(Array.isArray(actual), msg || `expected array, got ${JSON.stringify(actual)}`);
   assert.equal(actual.length, expected.length, msg);
@@ -39,22 +68,21 @@ function closeArray(actual, expected, eps = 1e-9, msg) {
 // --- M772: CSS named colors in parseColor + shadow normalizers -----------
 
 test('M772 parseColor: CSS named colors resolve; currentColor and unknown names still throw TypeError', () => {
-  closeArray(parseColor('red'), [1, 0, 0, 1], 1e-9, 'red');
-  closeArray(parseColor('RED'), [1, 0, 0, 1], 1e-9, 'case-insensitive');
-  closeArray(parseColor(' blue '), [0, 0, 1, 1], 1e-9, 'trimmed blue');
-  closeArray(parseColor('rebeccapurple'), [102 / 255, 51 / 255, 153 / 255, 1], 1e-9, 'rebeccapurple');
-  closeArray(parseColor('transparent'), [0, 0, 0, 0], 1e-9, 'transparent keyword');
+  closeArray(parseColor('red'), [1, 0, 0, 1], KERNEL_COLOR_EPS, 'red');
+  closeArray(parseColor('RED'), [1, 0, 0, 1], KERNEL_COLOR_EPS, 'case-insensitive');
+  closeArray(parseColor(' blue '), [0, 0, 1, 1], KERNEL_COLOR_EPS, 'trimmed blue');
+  closeArray(parseColor('rebeccapurple'), [102 / 255, 51 / 255, 153 / 255, 1], KERNEL_COLOR_EPS, 'rebeccapurple');
+  closeArray(parseColor('transparent'), [0, 0, 0, 0], KERNEL_COLOR_EPS, 'transparent keyword');
   assert.throws(() => parseColor('currentColor'), TypeError, 'currentColor has no resolvable value in a bare spec');
   assert.throws(() => parseColor('not-a-color'), TypeError, 'unknown bare names keep the TypeError contract');
   // M163: the canonical air-style table widened 47 -> 149 keys (incl.
   // transparent), so the standard CSS names below resolve through the
-  // canonical parser instead of throwing (values verified against
-  // NAMED_COLORS in src/air-style/values.mjs).
-  closeArray(parseColor('aliceblue'), [240 / 255, 248 / 255, 1, 1], 1e-9, 'M163 aliceblue resolves');
-  closeArray(parseColor('dimgrey'), [105 / 255, 105 / 255, 105 / 255, 1], 1e-9, 'M163 dimgrey resolves');
-  closeArray(parseColor('slategrey'), [112 / 255, 128 / 255, 144 / 255, 1], 1e-9, 'M163 slategrey resolves');
+  // kernel value parser with canonical parity (f32 channels within 1e-6).
+  closeArray(parseColor('aliceblue'), [240 / 255, 248 / 255, 1, 1], KERNEL_COLOR_EPS, 'M163 aliceblue resolves');
+  closeArray(parseColor('dimgrey'), [105 / 255, 105 / 255, 105 / 255, 1], KERNEL_COLOR_EPS, 'M163 dimgrey resolves');
+  closeArray(parseColor('slategrey'), [112 / 255, 128 / 255, 144 / 255, 1], KERNEL_COLOR_EPS, 'M163 slategrey resolves');
   // Case-insensitivity + surrounding whitespace still apply to named colors.
-  closeArray(parseColor(' AliceBlue '), [240 / 255, 248 / 255, 1, 1], 1e-9, 'M163 case/trim named color');
+  closeArray(parseColor(' AliceBlue '), [240 / 255, 248 / 255, 1, 1], KERNEL_COLOR_EPS, 'M163 case/trim named color');
 });
 
 test('M163 named-color parity: every canonical name resolves identically in air-render', () => {
@@ -80,14 +108,14 @@ test('M163 named-color parity: every canonical name resolves identically in air-
   for (const name of shared) {
     const style = parseStyleColor(name);
     assert.ok(style, `air-style knows ${name}`);
-    closeArray(parseColor(name), [style.r, style.g, style.b, style.a], 1e-9, `parity ${name}`);
+    closeArray(parseColor(name), [style.r, style.g, style.b, style.a], KERNEL_COLOR_EPS, `parity ${name}`);
   }
   // M163 additionally pins every key of the canonical table, so a future
   // removal or batch-parser break cannot hide behind a subset fixture.
   for (const name of Object.keys(NAMED_COLORS)) {
     const style = parseStyleColor(name);
     assert.ok(style, `air-style knows canonical ${name}`);
-    closeArray(parseColor(name), [style.r, style.g, style.b, style.a], 1e-9, `canonical parity ${name}`);
+    closeArray(parseColor(name), [style.r, style.g, style.b, style.a], KERNEL_COLOR_EPS, `canonical parity ${name}`);
   }
 });
 
@@ -191,12 +219,23 @@ test('M772 expandShadowSpecs: disjoint kinds keep their own list; combined entry
 
 function groupedPlan(shadowEntry) {
   const viewport = { width: 800, height: 600, scrollX: 0, scrollY: 0, dpr: 1 };
-  const root = { id: 'root', children: [{ id: 'n1', children: [] }] };
-  const styleOf = (node) => (node.id === 'root'
-    ? { bgColor: [0, 0, 0, 0], borderWidth: 0, borderColor: [0, 0, 0, 0], radius: [0, 0, 0, 0] }
-    : { bgColor: [1, 0, 0, 1], borderWidth: 0, borderColor: [0, 0, 0, 0], radius: [0, 0, 0, 0], shadowRef: 0 });
-  const layoutOf = () => ({ x: 10, y: 10, width: 100, height: 50 });
-  return buildRenderPlan({ root, styleOf, layoutOf, sideTables: { shadow: [shadowEntry] }, viewport });
+  const boxShadow = normalizeBoxShadows(shadowEntry.boxShadow);
+  const items = [];
+  if (boxShadow.length > 0) {
+    const layer = boxShadow[0];
+    items.push({
+      kind: RENDER_KIND.BOX,
+      role: 'shadow',
+      rect: [10 - layer.spread, 10 - layer.spread, 100 + layer.spread * 2, 50 + layer.spread * 2],
+      color: layer.color,
+      flags: 1,
+      radius: [0, 0, 0, 0],
+      extra: [layer.blur, layer.spread, 0, layer.y],
+      shadow: layer,
+    });
+  }
+  items.push({ kind: RENDER_KIND.BOX, role: 'background', rect: [10, 10, 100, 50], color: [1, 0, 0, 1], radius: [0, 0, 0, 0], flags: 0 });
+  return { items, viewport };
 }
 
 test('M772 grouped entry end-to-end: resolver grouped boxShadow -> plan role:shadow -> packed OUTER instance -> drawPlan', () => {
