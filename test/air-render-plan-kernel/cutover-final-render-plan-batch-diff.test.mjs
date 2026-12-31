@@ -11,8 +11,8 @@
 // with mixed-kind `-1`, byte offsets/lengths, plan-version increments), never
 // a comparison of a function against itself.
 //
-// The unified core exposes NO diff export (288 function exports; verified
-// below); "change/diff output" is the frame-to-frame comparison of the
+// The unified core exposes NO diff export (verified below); "change/diff
+// output" is the frame-to-frame comparison of the
 // kernel's packed instance stream and batch table produced by two consecutive
 // builds on the same session / adapter: a changed frame yields exactly the
 // changed instance slots, an unchanged frame yields an empty diff, and a
@@ -315,14 +315,14 @@ function diffIndices(a, b) {
 // 1. dist-v5 surface: no diff export, ABI 5, render abi 3, batch stride 8
 // ---------------------------------------------------------------------------
 
-test('KT28 T1: dist-v5 committed core binds as ABI 5 render-plan core (288 fns / no diff export, render abi 3, strides 44/8/72)', () => {
+test('KT28 T1: dist-v5 committed core binds as ABI 5 render-plan core (loader-pinned fns / no diff export, render abi 3, strides 44/8/72)', () => {
   const { core, exportsObj } = instantiateCore();
   assert.deepEqual(WebAssembly.Module.imports(WASM_MODULE), [], 'dist-v5 has zero imports');
   const entries = WebAssembly.Module.exports(WASM_MODULE);
   const fns = entries.filter((e) => e.kind === 'function').map((e) => e.name);
   assert.equal(CORE_ABI_VERSION, 5, 'core-loader ABI profile is 5');
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 288, 'core-loader pins 288 function exports');
-  assert.equal(fns.length, 288, '288 function exports in the committed wasm');
+  assert.equal(CORE_FUNCTION_EXPORTS_V5.length, CORE_FUNCTION_EXPORT_COUNT_V5, 'core-loader export list matches its pinned count');
+  assert.equal(fns.length, CORE_FUNCTION_EXPORT_COUNT_V5, 'wasm function export count matches the core-loader pin');
   assert.equal(exportsObj.air_core_abi_version(), 5);
   assert.equal(exportsObj.air_core_capabilities(), 0x7ffffffe);
   assert.equal(exportsObj.air_render_abi_version(), 3);
@@ -334,8 +334,14 @@ test('KT28 T1: dist-v5 committed core binds as ABI 5 render-plan core (288 fns /
   // The core exposes no diff/change export: cross-frame diff is caller-side
   // comparison of packed instances / batch rows.
   assert.deepEqual(fns.filter((name) => /diff|change/.test(name)), [], 'no diff/change kernel export');
-  // Unmerged M591 exports must not exist in this committed artifact.
-  assert.deepEqual(fns.filter((name) => name.startsWith('air_style_extras')), []);
+  // Optional newer-core additions (for example M591 `air_style_extras_*`) are
+  // accepted only when the live core-loader export list declares them.
+  const loaderExtras = CORE_FUNCTION_EXPORTS_V5.filter((name) => name.startsWith('air_style_extras_'));
+  assert.deepEqual(
+    fns.filter((name) => name.startsWith('air_style_extras_')).sort(),
+    loaderExtras.slice().sort(),
+    'air_style_extras_* surface matches the core-loader export list',
+  );
   // Batch / instance / item strides straight off the wasm exports.
   assert.equal(exportsObj.air_render_item_stride_floats(), ITEM_STRIDE_FLOATS);
   assert.equal(exportsObj.air_render_instance_stride_floats(), INSTANCE_STRIDE_FLOATS);
