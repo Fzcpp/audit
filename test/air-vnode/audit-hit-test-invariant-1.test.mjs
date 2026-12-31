@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 
 import { collectHitElementsAtPoint, readViewportSize } from '../../src/air-input/hit-test.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import { attachHitCore } from './hit-core-fixture.mjs';
+import { abi5HitCore, attachHitCore } from './hit-core-fixture.mjs';
 
 const BOX = { x: 0, y: 0, width: 100, height: 100 };
 
@@ -47,6 +47,9 @@ test('guard: -0 point coordinates behave like 0', () => {
 });
 
 test('guard: real document elementFromPoint still works', () => {
+  const core = abi5HitCore();
+  assert.equal(core.exports.air_core_abi_version(), 5, 'fixture core must be unified core ABI 5');
+  assert.equal(core.exports.air_hit_abi_version(), 1, 'fixture core must expose the hit kernel ABI');
   const map = new Map();
   const d = createVirtualDocument();
   attachHitCore(d);
