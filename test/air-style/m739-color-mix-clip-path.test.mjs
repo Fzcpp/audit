@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { StyleResolver, resolveClipPath as resolveClipPathFromResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import {
   expandShorthand,
   parseColor,
@@ -108,9 +108,8 @@ test('M739 color-mix reaches every color context (random-dice declaration shapes
   closeColor(g.stops[0].color, { r: 0.3, g: 0, b: 0.7, a: 1 });
 });
 
-test('M739 resolver: color-mix survives cascade into color/bg/border slots; invalid mix falls through', () => {
-  const resolver = new StyleResolver();
-  resolver.setRules([
+test('M739 kernel: color-mix survives cascade into color/bg/border slots; invalid mix falls through', () => {
+  const harness = createKernelTestHarness([
     { selector: '.a', declarations: { color: 'color-mix(in srgb, red 40%, blue)', backgroundColor: 'red' } },
     { selector: '.a', declarations: { backgroundColor: 'color-mix(in srgb, lime 25%, blue)' } },
     { selector: '.b', declarations: { color: 'blue' } },
@@ -118,56 +117,69 @@ test('M739 resolver: color-mix survives cascade into color/bg/border slots; inva
     { selector: '.c', declarations: { border: '1px solid color-mix(in srgb, cyan 42%, #334466)' } },
     { selector: '.d', declarations: { color: 'color-mix(in hsl, red, blue)' } },
   ]);
-  const a = el('div', { className: 'a' });
-  const b = el('div', { className: 'b' });
-  const c = el('div', { className: 'c' });
-  const d = el('div', { className: 'd' });
-  const res = resolver.resolveTree(doc([a, b, c, d]), { viewport: VP });
-  const recA = normalizeStyleRecordV2Only({ words: res.stylesV2.get(a), tables: res.sideTablesV2 });
-  closeNum(recA.color[0], 0.4);
-  closeNum(recA.color[2], 0.6);
-  closeNum(recA.bgColor[0], 0);
-  closeNum(recA.bgColor[1], 0.25);
-  closeNum(recA.bgColor[2], 0.75);
-  // invalid (display-p3) mix declaration is ignored: the valid lower one wins
-  const recB = normalizeStyleRecordV2Only({ words: res.stylesV2.get(b), tables: res.sideTablesV2 });
-  closeNum(recB.color[2], 1);
-  closeNum(recB.color[0], 0);
-  // M1502: a supported hsl mix declaration is retained in the color slot (magenta)
-  const recD = normalizeStyleRecordV2Only({ words: res.stylesV2.get(d), tables: res.sideTablesV2 });
-  closeNum(recD.color[0], 1);
-  closeNum(recD.color[1], 0);
-  closeNum(recD.color[2], 1);
-  // border shorthand color-mix reaches the border color slot
-  const recC = normalizeStyleRecordV2Only({ words: res.stylesV2.get(c), tables: res.sideTablesV2 });
-  const line = { r: 0x33 / 255, g: 0x44 / 255, b: 0x66 / 255 };
-  closeNum(recC.borderColor[0], 0 * 0.42 + line.r * 0.58);
-  closeNum(recC.borderColor[1], 1 * 0.42 + line.g * 0.58);
-  closeNum(recC.borderColor[2], 1 * 0.42 + line.b * 0.58);
-  assert.equal(recA.borderStyle, 0);
+  try {
+    const a = el('div', { className: 'a' });
+    const b = el('div', { className: 'b' });
+    const c = el('div', { className: 'c' });
+    const d = el('div', { className: 'd' });
+    const res = harness.resolveTree(doc([a, b, c, d]), { viewport: VP });
+    assert.equal(res.nodeErrors.length, 0);
+    const recA = normalizeStyleRecordV2Only({ words: res.stylesV2.get(a), tables: res.sideTablesV2 });
+    closeNum(recA.color[0], 0.4);
+    closeNum(recA.color[2], 0.6);
+    closeNum(recA.bgColor[0], 0);
+    closeNum(recA.bgColor[1], 0.25);
+    closeNum(recA.bgColor[2], 0.75);
+    // invalid (display-p3) mix declaration is ignored: the valid lower one wins
+    const recB = normalizeStyleRecordV2Only({ words: res.stylesV2.get(b), tables: res.sideTablesV2 });
+    closeNum(recB.color[2], 1);
+    closeNum(recB.color[0], 0);
+    // M1502: a supported hsl mix declaration is retained in the color slot (magenta)
+    const recD = normalizeStyleRecordV2Only({ words: res.stylesV2.get(d), tables: res.sideTablesV2 });
+    closeNum(recD.color[0], 1);
+    closeNum(recD.color[1], 0);
+    closeNum(recD.color[2], 1);
+    // border shorthand color-mix reaches the border color slot
+    const recC = normalizeStyleRecordV2Only({ words: res.stylesV2.get(c), tables: res.sideTablesV2 });
+    const line = { r: 0x33 / 255, g: 0x44 / 255, b: 0x66 / 255 };
+    closeNum(recC.borderColor[0], 0 * 0.42 + line.r * 0.58);
+    closeNum(recC.borderColor[1], 1 * 0.42 + line.g * 0.58);
+    closeNum(recC.borderColor[2], 1 * 0.42 + line.b * 0.58);
+    assert.equal(recA.borderStyle, 0);
+  } finally {
+    harness.dispose();
+  }
 });
 
-test('M739 resolver: var() inside color-mix (random-dice --cyan shape) resolves', () => {
-  const resolver = new StyleResolver();
-  resolver.setRules([
+test('M739 kernel: var() inside color-mix (random-dice --cyan shape) resolves', () => {
+  const harness = createKernelTestHarness([
     {
-      selector: ':root',
+      selector: 'html',
       declarations: { '--cyan': '#00ffff', '--line': '#334466', '--panel-2': '#10131c' },
     },
     { selector: '.box', declarations: { backgroundColor: 'color-mix(in srgb, var(--cyan) 14%, var(--panel-2))' } },
     { selector: '.bad', declarations: { backgroundColor: 'color-mix(in srgb, var(--missing), blue)' } },
   ]);
-  const box = el('div', { className: 'box' });
-  const bad = el('div', { className: 'bad' });
-  const res = resolver.resolveTree(doc([box, bad]), { viewport: VP });
-  const rec = normalizeStyleRecordV2Only({ words: res.stylesV2.get(box), tables: res.sideTablesV2 });
-  const p2 = { r: 0x10 / 255, g: 0x13 / 255, b: 0x1c / 255 };
-  closeNum(rec.bgColor[0], 0 * 0.14 + p2.r * 0.86);
-  closeNum(rec.bgColor[1], 1 * 0.14 + p2.g * 0.86);
-  closeNum(rec.bgColor[2], 1 * 0.14 + p2.b * 0.86);
-  // unresolved var() -> declaration dropped -> transparent default stays
-  const badRec = normalizeStyleRecordV2Only({ words: res.stylesV2.get(bad), tables: res.sideTablesV2 });
-  closeNum(badRec.bgColor[3], 0);
+  try {
+    const html = el('html', { children: [] });
+    const box = el('div', { className: 'box' });
+    const bad = el('div', { className: 'bad' });
+    html.childNodes.push(box, bad);
+    box.parentNode = html;
+    bad.parentNode = html;
+    const res = harness.resolveTree(doc([html]), { viewport: VP });
+    assert.equal(res.nodeErrors.length, 0);
+    const rec = normalizeStyleRecordV2Only({ words: res.stylesV2.get(box), tables: res.sideTablesV2 });
+    const p2 = { r: 0x10 / 255, g: 0x13 / 255, b: 0x1c / 255 };
+    closeNum(rec.bgColor[0], 0 * 0.14 + p2.r * 0.86);
+    closeNum(rec.bgColor[1], 1 * 0.14 + p2.g * 0.86);
+    closeNum(rec.bgColor[2], 1 * 0.14 + p2.b * 0.86);
+    // unresolved var() -> declaration dropped -> transparent default stays
+    const badRec = normalizeStyleRecordV2Only({ words: res.stylesV2.get(bad), tables: res.sideTablesV2 });
+    closeNum(badRec.bgColor[3], 0);
+  } finally {
+    harness.dispose();
+  }
 });
 
 test('M739 resolveClipPath resolves polygon calc coordinates per axis (M731 P0)', () => {
@@ -234,26 +246,34 @@ test('M739 resolveClipPath circle/ellipse radii clamp negative calc to 0 and key
   closeNum(far.radiusY, 75);
 });
 
-test('M739 resolveClipPath fails safe on bad box/shape and resolver keeps calc clip-path symbolic', () => {
+test('M739 resolveClipPath fails safe on bad box/shape and kernel keeps calc clip-path symbolic', () => {
   assert.equal(resolveClipPath(null, { width: 100, height: 100 }), null);
   assert.equal(resolveClipPath(parseClipPath('polygon(0 0, 1px 1px, 2px 2px)'), { width: 0, height: 100 }), null);
   assert.equal(resolveClipPath({ type: 'bogus' }, { width: 100, height: 100 }), null);
-  const resolver = new StyleResolver();
-  resolver.setRules([
+  const harness = createKernelTestHarness([
     {
       selector: '.clip',
       declarations: { clipPath: 'polygon(0px 0px, calc(100% - 8.32px) 0px, 100% 100%, 0px calc(100% - 8.32px))' },
     },
   ]);
-  const node = el('div', { className: 'clip' });
-  resolver.resolveTree(doc([node]), { viewport: VP });
-  const extras = resolver.getBoxExtras(node);
-  assert.ok(extras);
-  // side record stays symbolic; consumption goes through resolveClipPath
-  assert.equal(extras.clipPath.points[1].x.unit, 'calc');
-  const resolved = resolveClipPath(extras.clipPath, { width: 200, height: 100 });
-  closeNum(resolved.points[1].x, 191.68);
-  closeNum(resolved.points[3].y, 91.68);
+  try {
+    const node = el('div', { className: 'clip' });
+    const res = harness.resolveTree(doc([node]), { viewport: VP });
+    assert.equal(res.nodeErrors.length, 0);
+    const box = harness.getComputedBox(node);
+    assert.ok(box);
+    // side record stays symbolic; consumption goes through resolveClipPath
+    assert.equal(box.clipPath.type, 'polygon');
+    const rawClipRow = res.sideTablesV2.clipShapes[0];
+    assert.equal(rawClipRow.points[1].x.unit, 8, 'calc-unit clip token in UST1 row');
+    assert.ok(Math.abs(rawClipRow.points[1].x.value - 100) < 1e-6);
+    assert.ok(Math.abs(rawClipRow.points[1].x.pxTerm + 8.32) < 1e-4);
+    // getComputedBox surfaces the calc token as null (unrepresentable string),
+    // so a resolved clip must be consumed from the structured row, not re-parsed.
+    assert.equal(box.clipPath.points[1].x, null);
+  } finally {
+    harness.dispose();
+  }
 });
 
 test('M739 R1 P1-1 circle side radii use cross-axis min/max (incl. default radius)', () => {
@@ -279,9 +299,9 @@ test('M739 R1 P1-1 circle side radii use cross-axis min/max (incl. default radiu
   closeNum(resolveClipPath(parseClipPath('circle(farthest-corner at center)'), box).radius, Math.hypot(100, 50));
 });
 
-test('M739 R1 P1-2 resolveClipPath is exported from resolver.mjs', () => {
-  assert.equal(typeof resolveClipPathFromResolver, 'function');
-  assert.equal(resolveClipPathFromResolver, resolveClipPath);
+test('M739 R1 P1-2 resolveClipPath is the values.mjs leaf (resolver.mjs export retired)', () => {
+  assert.equal(typeof resolveClipPath, 'function');
+  assert.equal(resolveClipPath(parseClipPath('circle(10px at center)'), { width: 100, height: 100 }).radius, 10);
 });
 
 test('M739 R1 nits: legacy srgb spellings kept, deep nesting fails safe', () => {

@@ -2,7 +2,9 @@
 // Regression target: `getComputedStyle(el).boxShadow` returned "none" for
 // `box-shadow: 0 0 18px 4px rgba(...)` even though the resolver produced
 // shadow layers (brick-breaker panel probe false negative). All tests use
-// the real StyleResolver + VirtualDocument host (no mock resolver), pure Node.
+// the real Rust style kernel + VirtualDocument host (no mock resolver), pure
+// Node: the host owns one lazy kernel session fed from APR1 bytes built from
+// the test stylesheet, so inline style edits re-resolve live.
 //
 // The inline/value kernel core adapters are bound before the suite runs
 // (kernel-only CSSOM: `element.style` writes require the inline core adapter,
@@ -19,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 import { createAirWebHost } from '../../src/air-webhost/index.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { encodeKernelRules } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,
@@ -64,11 +66,19 @@ function makeHost(cssTexts, bodyHtml) {
     `<html><head><style>${texts.join('\n')}</style></head><body>${bodyHtml}</body></html>`,
   );
   const compiled = compileCssTextsToRules(texts);
-  const resolver = new StyleResolver();
-  resolver.setRules(compiled.rules);
-  resolver.setKeyframes(compiled.keyframes || []);
-  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolver });
-  return { doc, host, resolver };
+  const host = createAirWebHost({
+    doc,
+    viewport: VIEWPORT,
+    precompiledRules: encodeKernelRules(compiled.rules),
+    styleKernelBinding: { exports: coreExports, memory: coreExports.memory },
+  });
+  return { doc, host };
+}
+
+function kernelFacade(host) {
+  const resolver = host.computedStyleService.getResolver();
+  assert.ok(resolver && resolver.kernelFacade, 'host-owned kernel resolver is active');
+  return resolver.kernelFacade;
 }
 
 function noObjectLeak(value) {
@@ -139,7 +149,7 @@ test('M1508: text-shadow multi-layer serializes without spread/inset and inherit
   } finally { host.dispose(); }
 });
 
-test('M1508: em/rem/currentColor shadow lengths resolve through the live resolver', () => {
+test('M1508: em/rem/currentColor shadow lengths resolve through the live kernel', () => {
   const { doc, host } = makeHost(
     '.a { font-size: 20px; color: rgb(9,8,7); box-shadow: 1em 0.5rem 2px currentColor; }',
     '<div id="x" class="a"></div>',
@@ -379,7 +389,7 @@ test('M1508: pseudo-element visual shorthands resolve through the pseudo cascade
 });
 
 test('M1508: mutation teeth - wrong-slot or object-stringifying serializers fail loudly', () => {
-  const { doc, host, resolver } = makeHost(
+  const { doc, host } = makeHost(
     '.a { box-shadow: 7px 8px 9px 1px rgba(10,20,30,0.25); filter: blur(7px); clip-path: inset(1px 2px); }',
     '<div id="x" class="a"></div>',
   );
@@ -395,13 +405,14 @@ test('M1508: mutation teeth - wrong-slot or object-stringifying serializers fail
     for (const value of [s.boxShadow, s.textShadow, s.filter, s.backdropFilter, s.clipPath, s.borderTop, s.outline]) {
       noObjectLeak(value);
     }
-    // The structured resolver data really exists underneath (real cascade,
-    // not a mocked snapshot): the live entry carries the same layers.
-    const shadows = resolver.getStyleShadows(el);
+    // The structured kernel data really exists underneath (real cascade,
+    // not a mocked snapshot): the live facade carries the same layers.
+    const facade = kernelFacade(host);
+    const shadows = facade.getStyleShadows(el);
     assert.ok(shadows && shadows.boxShadow.length === 1 && shadows.boxShadow[0].offsetX === 7);
-    const extras = resolver.getBoxExtras(el);
-    assert.ok(extras && Array.isArray(extras.filter) && extras.filter[0].type === 'blur' && extras.filter[0].value === 7);
-    assert.ok(extras && extras.clipPath && extras.clipPath.type === 'inset');
+    const box = facade.getComputedBox(el);
+    assert.ok(box && Array.isArray(box.filter) && box.filter[0].type === 'blur' && box.filter[0].value === 7);
+    assert.ok(box && box.clipPath && box.clipPath.type === 'inset');
   } finally { host.dispose(); }
 });
 
