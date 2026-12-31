@@ -1,26 +1,28 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createRawLayout, layoutTree } from './helpers.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { doc, el as styleEl } from '../air-style/helpers.mjs';
 
 // M922: percentage translates resolve against the element's OWN border box
-// at layout time. The style resolver interns %-bearing transform lists as
-// { matrix, pctW, pctH } records behind TRANSFORM_REF; js-layout resolves
+// at layout time. The style kernel emits the transform side row with the
+// percent translate coefficients (`translatePercentX/Y`), air-layout resolves
 // them against the final border box and shifts pure-translation subtrees,
-// publishing the resolved matrix as LayoutBox.resolvedTransform. Hosts
-// that never pass side tables keep the pre-M922 behavior (no shift), and
+// publishing the resolved matrix as LayoutBox.resolvedTransform. Hosts that
+// never pass side tables keep the pre-M922 behavior (no shift), and
 // non-translation matrices (rotate/scale/...) never move layout boxes.
 
 const VP = { width: 1000, height: 900 };
+const harness = createKernelTestHarness([]);
+after(() => harness.dispose());
 
 function near(actual, expected, eps = 1e-6) {
   assert.ok(Math.abs(actual - expected) < eps, `expected ${expected}, got ${actual}`);
 }
 
 function resolveTreeOf(root, viewport = VP) {
-  return new StyleResolver().resolveTree(root, { viewport });
+  return harness.resolveTree(root, { viewport });
 }
 
 function layoutWith(root, res, viewport = VP, extra = {}) {
@@ -172,9 +174,9 @@ test('m922 non-translation matrices publish resolvedTransform but never shift bo
   near(box.x, 500);
   near(box.y, 0);
   assert.ok(Array.isArray(box.resolvedTransform));
-  // rotate(10deg) maps +100px of x onto (cos10, sin10) * 100.
-  near(box.resolvedTransform[4], 98.4807753012208, 1e-6);
-  near(box.resolvedTransform[5], 17.364817766693033, 1e-6);
+  // rotate(10deg) maps +100px of x onto (cos10, sin10) * 100, stored f32.
+  near(box.resolvedTransform[4], Math.fround(Math.cos((10 * Math.PI) / 180) * 100), 1e-6);
+  near(box.resolvedTransform[5], Math.fround(Math.sin((10 * Math.PI) / 180) * 100), 1e-6);
   // scale(2) translateX(50%): translation doubles through the prefix.
   const scaled = centeredTree('scale(2) translateX(50%)');
   const scaledRes = resolveTreeOf(scaled.root);
