@@ -2301,6 +2301,84 @@ function cleanZeroNumber(value) {
   return Object.is(value, -0) ? 0 : value;
 }
 
+// Pure-JS UTF-8 decoder: decodes 1-4 byte sequences and replaces malformed
+// input with U+FFFD using the WHATWG maximal-subpart rules (the offending
+// byte is re-examined as a new lead byte).
+function decodeUtf8Pure(bytes) {
+  let out = '';
+  let i = 0;
+  const len = bytes.length;
+  while (i < len) {
+    const b0 = bytes[i];
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+      i += 1;
+      continue;
+    }
+    let cp = 0;
+    let need = 0;
+    let min = 0;
+    if (b0 >= 0xc2 && b0 <= 0xdf) {
+      cp = b0 & 0x1f;
+      need = 1;
+      min = 0x80;
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      cp = b0 & 0x0f;
+      need = 2;
+      min = 0x800;
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      cp = b0 & 0x07;
+      need = 3;
+      min = 0x10000;
+    } else {
+      out += '\uFFFD';
+      i += 1;
+      continue;
+    }
+    let seen = 0;
+    let j = i + 1;
+    let ok = true;
+    while (seen < need) {
+      if (j >= len) {
+        ok = false;
+        break;
+      }
+      const b = bytes[j];
+      if ((b & 0xc0) !== 0x80) {
+        ok = false;
+        break;
+      }
+      if (seen === 0) {
+        if (b0 === 0xe0 && b < 0xa0) { ok = false; break; }
+        if (b0 === 0xed && b >= 0xa0) { ok = false; break; }
+        if (b0 === 0xf0 && b < 0x90) { ok = false; break; }
+        if (b0 === 0xf4 && b >= 0x90) { ok = false; break; }
+      }
+      cp = (cp << 6) | (b & 0x3f);
+      j += 1;
+      seen += 1;
+    }
+    if (!ok) {
+      out += '\uFFFD';
+      i += 1 + seen;
+      continue;
+    }
+    if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+      out += '\uFFFD';
+      i += 1 + seen;
+      continue;
+    }
+    if (cp <= 0xffff) {
+      out += String.fromCharCode(cp);
+    } else {
+      const v = cp - 0x10000;
+      out += String.fromCharCode(0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff));
+    }
+    i = j;
+  }
+  return out;
+}
+
 function isClipKernelMemoryLike(value) {
   if (!value || typeof value !== 'object') return false;
   const buffer = safeGet(value, 'buffer');
@@ -3219,10 +3297,7 @@ export function createClipPathKernelAdapter(source) {
       const buffer = safeGet(memory, 'buffer');
       if (!buffer.ok || !buffer.value || ptr + len > buffer.value.byteLength) return '';
       const bytes = new Uint8Array(buffer.value, ptr, len);
-      if (typeof TextDecoder === 'function') return new TextDecoder().decode(bytes);
-      let out = '';
-      for (let i = 0; i < bytes.length; i += 1) out += String.fromCharCode(bytes[i]);
-      return out;
+      return decodeUtf8Pure(bytes);
     } catch {
       return '';
     }
