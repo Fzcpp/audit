@@ -57,6 +57,12 @@
  *   side widths agree. `outline-style` / `outline-width` presence come from
  *   the rev2 extras flags; the exact outline width/color/offset are not in
  *   the v2 contract.
+ * - Grid/flex placement and text-overflow serialize from their v2 words:
+ *   `align-self` / `justify-self` / `align-content` / `justify-items` from
+ *   the alignment enum words, `order` from the order kind/i32 words,
+ *   `aspect-ratio` from the aspect-ratio kind/f32 words (ratio number or
+ *   `auto`), and `text-overflow` from the rev1 word 121 enum
+ *   (`clip` / `ellipsis`, unset = `clip`).
  * - Lengths serialize in px (`em`/`rem`/`vw`/`vh` resolve against the row's
  *   computed font-size and the live viewport); percentages stay percentages
  *   for box lengths.
@@ -94,6 +100,7 @@ import {
   STYLE_V2_ENUM,
   STYLE_V2_KIND,
   STYLE_V2_REV1_DISPLAY_OVERRIDE,
+  STYLE_V2_REV1_TEXT_OVERFLOW,
   STYLE_V2_REV1_VERTICAL_ALIGN_UNIT,
   STYLE_V2_REV1_WORD,
   STYLE_V2_REV2_FLAG,
@@ -174,6 +181,7 @@ const TEXT_ALIGN_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.textAlign);
 const WHITE_SPACE_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.whiteSpace);
 const VERTICAL_ALIGN_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.verticalAlign);
 const DISPLAY_OVERRIDE_BY_CODE = reverseKeywordTable(STYLE_V2_REV1_DISPLAY_OVERRIDE);
+const TEXT_OVERFLOW_BY_CODE = reverseKeywordTable(STYLE_V2_REV1_TEXT_OVERFLOW);
 
 const VERTICAL_ALIGN_UNIT_SUFFIX = Object.freeze({
   [STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.px]: 'px',
@@ -398,7 +406,13 @@ export const COMPUTED_STYLE_PROPERTIES = Object.freeze([
   'flex-shrink',
   'flex-basis',
   'align-items',
+  'align-self',
   'justify-content',
+  'justify-self',
+  'align-content',
+  'justify-items',
+  'order',
+  'aspect-ratio',
   'row-gap',
   'column-gap',
   'gap',
@@ -412,6 +426,7 @@ export const COMPUTED_STYLE_PROPERTIES = Object.freeze([
   'text-align',
   'text-transform',
   'white-space',
+  'text-overflow',
   'word-break',
   'overflow-wrap',
   'vertical-align',
@@ -529,7 +544,13 @@ const INITIAL_VALUES = Object.freeze({
   'flex-shrink': '1',
   'flex-basis': 'auto',
   'align-items': 'stretch',
+  'align-self': 'auto',
   'justify-content': 'flex-start',
+  'justify-self': 'auto',
+  'align-content': 'normal',
+  'justify-items': 'normal',
+  'order': '0',
+  'aspect-ratio': 'auto',
   'row-gap': 'normal',
   'column-gap': 'normal',
   'gap': 'normal',
@@ -539,6 +560,7 @@ const INITIAL_VALUES = Object.freeze({
   'text-align': 'left',
   'text-transform': 'none',
   'white-space': 'normal',
+  'text-overflow': 'clip',
   'word-break': 'normal',
   'overflow-wrap': 'normal',
   'vertical-align': 'baseline',
@@ -1839,7 +1861,11 @@ function buildValuesFromV2(words, tables, viewport, box) {
   values['flex-direction'] = FLEX_DIRECTION_BY_CODE[words[STYLE_V2_WORD.FLEX_DIRECTION] >>> 0] || 'row';
   values['flex-wrap'] = FLEX_WRAP_BY_CODE[words[STYLE_V2_WORD.FLEX_WRAP] >>> 0] || 'nowrap';
   values['align-items'] = ALIGNMENT_BY_CODE[words[STYLE_V2_WORD.ALIGN_ITEMS] >>> 0] || 'stretch';
+  values['align-self'] = ALIGNMENT_BY_CODE[words[STYLE_V2_WORD.ALIGN_SELF] >>> 0] || 'auto';
   values['justify-content'] = ALIGNMENT_BY_CODE[words[STYLE_V2_WORD.JUSTIFY_CONTENT] >>> 0] || 'flex-start';
+  values['justify-self'] = ALIGNMENT_BY_CODE[words[STYLE_V2_WORD.JUSTIFY_SELF] >>> 0] || 'auto';
+  values['align-content'] = ALIGNMENT_BY_CODE[words[STYLE_V2_WORD.ALIGN_CONTENT] >>> 0] || 'normal';
+  values['justify-items'] = ALIGNMENT_BY_CODE[words[STYLE_V2_WORD.JUSTIFY_ITEMS] >>> 0] || 'normal';
   values['text-align'] = TEXT_ALIGN_BY_CODE[words[STYLE_V2_WORD.TEXT_ALIGN] >>> 0] || 'left';
   values['text-transform'] = LEGACY_TEXT_TRANSFORM_NAMES[words[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM] >>> 0] || 'none';
   values.visibility = LEGACY_VISIBILITY_NAMES[words[STYLE_V2_PAINT_WORD.VISIBILITY] >>> 0] || 'visible';
@@ -1957,6 +1983,12 @@ function buildValuesFromV2(words, tables, viewport, box) {
   values['z-index'] = zIndexKind === STYLE_V2_KIND.zIndex.integer
     ? String(words[STYLE_V2_WORD.Z_INDEX_VALUE] | 0)
     : 'auto';
+  values.order = (words[STYLE_V2_WORD.ORDER_KIND] >>> 0) === STYLE_V2_KIND.order.integer
+    ? String(words[STYLE_V2_WORD.ORDER_VALUE] | 0)
+    : '0';
+  values['aspect-ratio'] = (words[STYLE_V2_WORD.ASPECT_RATIO_KIND] >>> 0) === STYLE_V2_KIND.aspectRatio.ratio
+    ? fmtNum(readV2F32Word(words, STYLE_V2_WORD.ASPECT_RATIO_VALUE))
+    : 'auto';
   values['flex-grow'] = fmtNum(
     (words[STYLE_V2_WORD.FLEX_GROW_KIND] >>> 0) === STYLE_V2_KIND.scalar.value
       ? readV2F32Word(words, STYLE_V2_WORD.FLEX_GROW_VALUE)
@@ -1997,6 +2029,7 @@ function buildValuesFromV2(words, tables, viewport, box) {
     }
   }
   values['vertical-align'] = verticalAlign === undefined ? 'baseline' : verticalAlign;
+  values['text-overflow'] = TEXT_OVERFLOW_BY_CODE[words[STYLE_V2_REV1_WORD.TEXT_OVERFLOW] >>> 0] || 'clip';
 
   // Background layers side row.
   const bg = backgroundLayersFromRow(sideRowFor(words, tables, 'backgroundLayers'), tables);
