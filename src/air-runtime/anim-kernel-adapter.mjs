@@ -1,36 +1,32 @@
 /**
  * Production adapter for the unified persistent core animation/transition
- * namespace (`air_anim_*`, core ABI v2/v3/v4/v5, `CAP_ANIM = 0x400`,
- * namespace ABI 1).
+ * namespace (`air_anim_*`, core ABI v5 only, `CAP_ANIM = 0x400`,
+ * namespace ABI 1). Older ABI cores fail closed.
  *
  * The adapter owns every host-side rule for the namespace and performs no
  * wasm loading of its own: a host injects an already-loaded unified core
  * handle (`{ exports, memory, capabilities }` from
  * `src/air-kernel-core/core-loader.mjs` / `core-bootstrap.mjs`), an explicit
  * exports table plus memory, a bootstrap binding, or raw wasm bytes/module
- * resolved through the existing `loadCoreWasm` helper (the loader probes the
- * core ABI v5 profile first, then v4, v3, v2, so all artifacts load).
+ * resolved through the existing `loadCoreWasm` helper (the loader selects the
+ * core ABI v5 profile, the only accepted artifact).
  *
  * Fail-closed validation (`createAnimKernelAdapter` / `resolveAnimKernelAdapter`):
- *   - the unified-core probes `air_core_abi_version()` (supported core ABI
- *     versions 2, 3, 4 and 5; current 3, `CORE_ABI_VERSION_V3`) and
- *     `air_core_capabilities()` must be present and callable;
+ *   - the unified-core probes `air_core_abi_version()` (must be the unified
+ *     core ABI version 5, `CORE_ABI_VERSION_V5`; v1..v4 cores are rejected as
+ *     `CORE_ABI_VERSION_MISMATCH`) and `air_core_capabilities()` must be
+ *     present and callable;
  *   - the capability mask is validated with the same rules as
- *     `capability-router.mjs` (`validateCapabilities(..., { abi: coreAbiVersion })`:
- *     reserved bit 0 clear, no bits outside the per-ABI known mask: v2 `0xffe`
- *     / v3 `0x1ffe` incl. `CAP_ARENA_HANDOFF 0x1000` / v4 `0x7ffe` incl.
- *     `CAP_RENDER_FILTERS_GROUPS 0x2000` and `CAP_RENDER_RESOURCES 0x4000` /
- *     v5 `0x3fffffe` incl. bits 22/23 `CAP_RENDER_FILTER_MATRIX 0x400000` and
+ *     `capability-router.mjs` (`validateCapabilities(..., { abi: 5 })`:
+ *     reserved bit 0 clear, no bits outside the dist-v5 known mask `0x3fffffe`
+ *     incl. bits 22/23 `CAP_RENDER_FILTER_MATRIX 0x400000` and
  *     `CAP_RENDER_BG_GEOMETRY 0x800000` plus bits 24/25
  *     `CAP_LAYOUT_STICKY_V1 0x1000000` and `CAP_STYLE_SELECTOR_QUERY 0x2000000`);
  *     a wrapper-supplied mask must agree with the probe;
- *   - `canUseCore(mask, 'anim', { abi: coreAbiVersion })` must be true: a
- *     core without `CAP_ANIM` (0x400) throws `CAPABILITY_MISSING`
- *     (fail-closed); a core ABI v1 core (no `air_anim_*` namespace) is
- *     rejected as `CORE_ABI_VERSION_MISMATCH`;
- *   - all 12 `air_anim_*` exports (the `core-loader` anim export table, shared
- *     by ABI v2 and v3) must be callable and `air_anim_abi_version()` must
- *     be 1;
+ *   - `canUseCore(mask, 'anim', { abi: 5 })` must be true: a core without
+ *     `CAP_ANIM` (0x400) throws `CAPABILITY_MISSING` (fail-closed);
+ *   - all 12 `air_anim_*` exports (the `core-loader` v5 anim export table) must
+ *     be callable and `air_anim_abi_version()` must be 1;
  *   - one shared memory-like object (`buffer` with positive byteLength) must
  *     resolve without conflict (`exports.memory` or the injected memory).
  *
@@ -110,18 +106,14 @@
  */
 
 import {
-  CORE_CAP_V2,
-  CORE_CAP_V3,
-  CORE_KNOWN_MASK_V2,
-  CORE_KNOWN_MASK_V3,
+  CORE_CAP_V5,
   canUseCore,
   validateCapabilities,
   CapabilityRouterError,
 } from '../air-kernel-core/capability-router.mjs';
 import {
-  CORE_ABI_VERSION_V2,
-  CORE_ABI_VERSION_V3,
-  CORE_NAMESPACE_EXPORTS_V3,
+  CORE_ABI_VERSION_V5,
+  CORE_NAMESPACE_EXPORTS_V5,
   CORE_MEMORY_EXPORT,
   loadCoreWasm,
 } from '../air-kernel-core/core-loader.mjs';
@@ -164,31 +156,23 @@ const WORD_ANIMATIONS_REF = 116;
 export const ANIM_KERNEL_ADAPTER_SCHEMA = 'anim-kernel-adapter/1';
 export const ANIM_KERNEL_NAMESPACE = 'anim';
 export const ANIM_KERNEL_ABI_VERSION = 1;
-// M270: core ABI v3 is the current unified core (caps 0x1ffe, CAP_ARENA_HANDOFF
-// 0x1000); ABI v2 handles (caps 0xffe) stay accepted with their per-ABI known
-// mask. ABI v1 cores never carried the `air_anim_*` namespace and stay
-// rejected as CORE_ABI_VERSION_MISMATCH. M376: core ABI v4 (aggregated render
-// profile, caps 0x7ffe) is accepted as v3-or-better.
-export const ANIM_KERNEL_CORE_ABI_VERSION = CORE_ABI_VERSION_V3;
+// S5-7b (M484): the anim adapter binds unified core ABI v5 only (dist-v5,
+// known capability mask 0x3fffffe). Older ABI cores (v1..v4) fail closed as
+// CORE_ABI_VERSION_MISMATCH.
+export const ANIM_KERNEL_CORE_ABI_VERSION = CORE_ABI_VERSION_V5;
 export const ANIM_KERNEL_CORE_ABI_VERSION_V4 = 4;
 export const ANIM_KERNEL_CORE_ABI_VERSION_V5 = 5;
 export const ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS = Object.freeze([
-  CORE_ABI_VERSION_V2,
-  CORE_ABI_VERSION_V3,
-  ANIM_KERNEL_CORE_ABI_VERSION_V4,
   ANIM_KERNEL_CORE_ABI_VERSION_V5,
 ]);
-export const ANIM_KERNEL_CAPABILITY = CORE_CAP_V3.ANIM;
-export const ANIM_KERNEL_KNOWN_CAPABILITIES = CORE_KNOWN_MASK_V3;
+export const ANIM_KERNEL_CAPABILITY = CORE_CAP_V5.ANIM;
+export const ANIM_KERNEL_KNOWN_CAPABILITIES = 0x3fffffe;
 export const ANIM_KERNEL_KNOWN_CAPABILITIES_V4 = 0x7ffe;
 export const ANIM_KERNEL_KNOWN_CAPABILITIES_V5 = 0x3fffffe;
 export const ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI = Object.freeze({
-  [CORE_ABI_VERSION_V2]: CORE_KNOWN_MASK_V2,
-  [CORE_ABI_VERSION_V3]: CORE_KNOWN_MASK_V3,
-  [ANIM_KERNEL_CORE_ABI_VERSION_V4]: ANIM_KERNEL_KNOWN_CAPABILITIES_V4,
   [ANIM_KERNEL_CORE_ABI_VERSION_V5]: ANIM_KERNEL_KNOWN_CAPABILITIES_V5,
 });
-export const ANIM_KERNEL_REQUIRED_EXPORTS = CORE_NAMESPACE_EXPORTS_V3.anim;
+export const ANIM_KERNEL_REQUIRED_EXPORTS = CORE_NAMESPACE_EXPORTS_V5.anim;
 export const ANIM_KERNEL_STYLE_STRIDE_WORDS = STYLE_RECORD_V2_STRIDE_WORDS;
 export const ANIM_KERNEL_NODE_STRIDE_WORDS = 8;
 
@@ -601,38 +585,15 @@ function wordsToBytes(words) {
 // ---------------------------------------------------------------------------
 
 function readValidatedCapabilities(raw, source, abiVersion) {
-  if (abiVersion === ANIM_KERNEL_CORE_ABI_VERSION_V4 || abiVersion === ANIM_KERNEL_CORE_ABI_VERSION_V5) {
-    // M376/M444/M456: core ABI v4 known mask 0x7ffe, v5 known mask 0x3fffffe
-    // (M456 added bits 24/25); same fail-closed rules as the capability router
-    // profile (u32, reserved bit 0 clear, no unknown bits).
-    let mask;
-    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 0xffffffff) {
-      throw adapterError(
-        `anim-kernel: invalid capabilities from ${source}: capability mask must be a uint32 integer`,
-        ANIM_KERNEL_ERROR.CAPABILITIES_INVALID,
-        { namespace: ANIM_KERNEL_NAMESPACE, source, capabilities: raw, reason: 'not-u32' },
-      );
-    }
-    mask = raw >>> 0;
-    if ((mask & 1) !== 0) {
-      throw adapterError(
-        `anim-kernel: invalid capabilities from ${source}: reserved bit 0 set (mask ${mask})`,
-        ANIM_KERNEL_ERROR.CAPABILITIES_INVALID,
-        { namespace: ANIM_KERNEL_NAMESPACE, source, capabilities: mask, reason: 'reserved-bit' },
-      );
-    }
-    const knownMask = abiVersion === ANIM_KERNEL_CORE_ABI_VERSION_V5
-      ? ANIM_KERNEL_KNOWN_CAPABILITIES_V5
-      : ANIM_KERNEL_KNOWN_CAPABILITIES_V4;
-    const unknownBits = (mask & ~knownMask) >>> 0;
-    if (unknownBits !== 0) {
-      throw adapterError(
-        `anim-kernel: invalid capabilities from ${source}: unknown bits ${unknownBits.toString(16)} (mask ${mask})`,
-        ANIM_KERNEL_ERROR.CAPABILITIES_INVALID,
-        { namespace: ANIM_KERNEL_NAMESPACE, source, capabilities: mask, reason: 'unknown-bits', unknownBits },
-      );
-    }
-    return mask;
+  // S5-7b (M484): only the ABI 5 profile is accepted (known mask 0x3fffffe);
+  // the router's validateCapabilities enforces the same fail-closed rules (u32,
+  // reserved bit 0 clear, no unknown bits).
+  if (abiVersion !== ANIM_KERNEL_CORE_ABI_VERSION_V5) {
+    throw adapterError(
+      `anim-kernel: invalid capabilities from ${source}: unsupported core ABI version ${String(abiVersion)} (expected 5)`,
+      ANIM_KERNEL_ERROR.CORE_ABI_VERSION_MISMATCH,
+      { namespace: ANIM_KERNEL_NAMESPACE, source, abiVersion },
+    );
   }
   try {
     return validateCapabilities(raw, { abi: abiVersion });
@@ -703,8 +664,8 @@ export function validateAnimKernelCore(core) {
     );
   }
 
-  // Unified-core probes: supported ABI version (v2/v3) + capabilities
-  // carrying CAP_ANIM (0x400) under that profile's known mask.
+  // Unified-core probes: ABI version 5 + capabilities carrying CAP_ANIM
+  // (0x400) under the dist-v5 known mask.
   const abiProbeRes = readProp(exportsObj, 'air_core_abi_version');
   const capsProbeRes = readProp(exportsObj, 'air_core_capabilities');
   if (!abiProbeRes.ok || !capsProbeRes.ok) {
@@ -767,21 +728,14 @@ export function validateAnimKernelCore(core) {
     mask = wrapperMask;
   }
   let animAllowed = false;
-  if (coreAbi === ANIM_KERNEL_CORE_ABI_VERSION_V4 || coreAbi === ANIM_KERNEL_CORE_ABI_VERSION_V5) {
-    // M376/M444/M456: core ABI v4/v5 are v3-or-better; the anim namespace bit is
-    // CAP_ANIM (0x400) and the mask was already validated against the
-    // 0x7ffe / 0x3fffffe known mask.
-    animAllowed = (mask & ANIM_KERNEL_CAPABILITY) !== 0;
-  } else {
-    try {
-      animAllowed = canUseCore(mask, ANIM_KERNEL_NAMESPACE, { abi: coreAbi });
-    } catch (error) {
-      throw adapterError(
-        `anim-kernel: capability routing failed: ${errorText(error)}`,
-        ANIM_KERNEL_ERROR.CAPABILITIES_INVALID,
-        { namespace: ANIM_KERNEL_NAMESPACE, capabilities: mask, cause: error },
-      );
-    }
+  try {
+    animAllowed = canUseCore(mask, ANIM_KERNEL_NAMESPACE, { abi: coreAbi });
+  } catch (error) {
+    throw adapterError(
+      `anim-kernel: capability routing failed: ${errorText(error)}`,
+      ANIM_KERNEL_ERROR.CAPABILITIES_INVALID,
+      { namespace: ANIM_KERNEL_NAMESPACE, capabilities: mask, cause: error },
+    );
   }
   if (!animAllowed) {
     throw adapterError(
@@ -892,18 +846,13 @@ function extractCoreFromValue(value, label) {
 }
 
 function loadAnimCoreWasm(loaderOptions, sourceKey, messagePrefix) {
-  // Try the current ABI v5 profile first, then v4, v3, v2: the loader
-  // validates each artifact against one strict profile, and all four handles
-  // stay accepted. ValidateAnimKernelCore re-validates the resulting handle.
-  let lastError = null;
-  for (const abi of [ANIM_KERNEL_CORE_ABI_VERSION_V5, ANIM_KERNEL_CORE_ABI_VERSION_V4, CORE_ABI_VERSION_V3, CORE_ABI_VERSION_V2]) {
-    try {
-      return loadCoreWasm({ ...loaderOptions, abi });
-    } catch (error) {
-      lastError = error;
-    }
+  // S5-7b (M484): only the ABI v5 profile is accepted (dist-v5); older core
+  // artifacts fail closed. ValidateAnimKernelCore re-validates the handle.
+  try {
+    return loadCoreWasm({ ...loaderOptions, abi: ANIM_KERNEL_CORE_ABI_VERSION_V5 });
+  } catch (error) {
+    throw invalidSourceError(`${messagePrefix}: ${errorText(error)}`, { source: sourceKey, cause: error });
   }
-  throw invalidSourceError(`${messagePrefix}: ${errorText(lastError)}`, { source: sourceKey, cause: lastError });
 }
 
 function extractCore(options) {

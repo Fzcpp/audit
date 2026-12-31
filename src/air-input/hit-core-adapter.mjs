@@ -1,20 +1,18 @@
 /**
  * Production adapter for the unified core `air_hit_*` hit-test namespace
- * (core ABI v3, `CAP_HIT_TEST = 0x100`, `crates/audit-hit-kernel` linked into
- * `crates/audit-core/dist-v3/audit_core.wasm`).
+ * (core ABI v5 only, `CAP_HIT_TEST = 0x100`, `crates/audit-hit-kernel` linked
+ * into `crates/audit-core/dist-v5/audit_core.wasm`).
  *
  * The adapter consumes an injected unified core handle `{ exports, memory,
  * capabilities }` (or the core exports object) validated through the existing
  * `src/air-kernel-core` loader/capability contract:
  *
- *   - `air_core_abi_version()` is a supported core ABI version (2, 3, 4 or 5;
- *     current `HIT_CORE_ABI_VERSION = 3`, CORE_ABI_VERSION_V3);
- *   - `air_core_capabilities()` is a valid mask for that ABI profile
- *     (reserved bit 0 clear, no unknown bits — v1 0x7e / v2 0xffe / v3 0x1ffe
- *     / v4 0x7ffe / v5 0x3fffffe; v2/v3 delegate to the capability router
- *     `validateCapabilities({ abi })`, v4/v5 use the same rules against their
- *     known masks) and agrees with the supplied `capabilities` when both
- *     are present;
+ *   - `air_core_abi_version()` must be the unified core ABI version 5
+ *     (`HIT_CORE_ABI_VERSION`, dist-v5); older ABI cores (v1..v4) fail closed
+ *     as `HIT_CORE_ADAPTER_CORE_ABI_VERSION_MISMATCH`;
+ *   - `air_core_capabilities()` is a valid ABI 5 mask (reserved bit 0 clear,
+ *     no bits outside the dist-v5 known mask 0x3fffffe) and agrees with the
+ *     supplied `capabilities` when both are present;
  *   - the HIT_TEST capability bit (`0x100`) must be set — a core without it
  *     fails closed with `HIT_CORE_ADAPTER_CAPABILITY_MISSING`;
  *   - all 11 `air_hit_*` exports (CORE_HIT_EXPORTS) must be callable and
@@ -46,35 +44,27 @@
  */
 
 import {
-  CORE_ABI_VERSION_V2,
-  CORE_ABI_VERSION_V3,
-  CORE_CAPABILITY_BITS_V3,
+  CORE_ABI_VERSION_V5,
+  CORE_CAPABILITY_BITS_V5,
   CORE_HIT_EXPORTS,
 } from '../air-kernel-core/core-loader.mjs';
-import { validateCapabilities } from '../air-kernel-core/capability-router.mjs';
 import { packHit1 } from './hit1-pack.mjs';
 
 export const HIT_CORE_ADAPTER_NAME = 'hit-core-adapter';
 export const HIT_CORE_NAMESPACE = 'hit';
-// M256: core ABI v3 is the current unified core; ABI v2 handles stay accepted
-// exactly as before (per-ABI known capability masks: v2 0xffe / v3 0x1ffe;
-// v1 cores never carried the hit namespace and stay rejected as
-// CORE_ABI_VERSION_MISMATCH). M376: core ABI v4 (aggregated render profile,
-// caps 0x7ffe) is accepted as v3-or-better. M444: core ABI v5 (caps
-// 0x3fffffe) is accepted as v3-or-better too.
-export const HIT_CORE_ABI_VERSION = CORE_ABI_VERSION_V3;
+// S5-7b (M484): the hit-test adapter binds unified core ABI v5 only (dist-v5,
+// known capability mask 0x3fffffe). Older ABI cores (v1..v4) fail closed as
+// CORE_ABI_VERSION_MISMATCH.
+export const HIT_CORE_ABI_VERSION = CORE_ABI_VERSION_V5;
 export const HIT_CORE_ABI_VERSION_V4 = 4;
 export const HIT_CORE_ABI_VERSION_V5 = 5;
 export const HIT_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
 export const HIT_CORE_KNOWN_CAPABILITIES_V5 = 0x3fffffe;
 export const HIT_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([
-  CORE_ABI_VERSION_V2,
-  CORE_ABI_VERSION_V3,
-  HIT_CORE_ABI_VERSION_V4,
   HIT_CORE_ABI_VERSION_V5,
 ]);
 export const HIT_KERNEL_ABI_VERSION = 1;
-export const HIT_CORE_CAPABILITY_HIT_TEST = CORE_CAPABILITY_BITS_V3.HIT_TEST;
+export const HIT_CORE_CAPABILITY_HIT_TEST = CORE_CAPABILITY_BITS_V5.HIT_TEST;
 export const HIT_CORE_FUNCTION_EXPORTS = CORE_HIT_EXPORTS;
 export const HIT_CORE_REQUIRED_EXPORTS = Object.freeze([
   'memory',
@@ -201,23 +191,9 @@ function errorMessage(error) {
   }
 }
 
-// M376: core ABI v4 (aggregated render profile) known mask 0x7ffe (v3 bits
-// plus CAP_RENDER_FILTERS_GROUPS 0x2000 and CAP_RENDER_RESOURCES 0x4000).
-// M444: core ABI v5 known mask 0xfffffe (v4 bits plus bits 15..21 and bit 22
-// CAP_RENDER_FILTER_MATRIX 0x400000 / bit 23 CAP_RENDER_BG_GEOMETRY
-// 0x800000). M456: dist-v5 also links layout sticky-v1 and style
-// selector-query, adding bit 24 CAP_LAYOUT_STICKY_V1 0x1000000 and bit 25
-// CAP_STYLE_SELECTOR_QUERY 0x2000000 -> known mask 0x3fffffe. v2/v3 keep
-// delegating to the capability router; v4/v5 are
-// checked here with the same fail-closed rules (u32, reserved bit 0 clear, no
-// unknown bits).
-function validateHitCapabilitiesForAbi(raw, abiVersion) {
-  if (abiVersion !== HIT_CORE_ABI_VERSION_V4 && abiVersion !== HIT_CORE_ABI_VERSION_V5) {
-    return validateCapabilities(raw, { abi: abiVersion });
-  }
-  const knownMask = abiVersion === HIT_CORE_ABI_VERSION_V5
-    ? HIT_CORE_KNOWN_CAPABILITIES_V5
-    : HIT_CORE_KNOWN_CAPABILITIES_V4;
+// S5-7b (M484): ABI 5-only capability validation against the dist-v5 known
+// mask 0x3fffffe (u32, reserved bit 0 clear, no unknown bits).
+function validateHitCapabilities(raw) {
   if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 0xffffffff) {
     throw new Error(`air_core_capabilities must be a uint32 integer, got ${String(raw)}`);
   }
@@ -225,7 +201,7 @@ function validateHitCapabilitiesForAbi(raw, abiVersion) {
   if ((mask & 1) !== 0) {
     throw new Error(`air_core_capabilities sets the reserved bit 0 (mask ${mask}); reserved bits must be 0`);
   }
-  const unknown = (mask & ~knownMask) >>> 0;
+  const unknown = (mask & ~HIT_CORE_KNOWN_CAPABILITIES_V5) >>> 0;
   if (unknown !== 0) {
     throw new Error(`air_core_capabilities carries unknown bits ${unknown.toString(16)} (mask ${mask}); refusing to route on an unrecognised mask`);
   }
@@ -384,18 +360,18 @@ function normalizeCoreBinding(options) {
   }
   let probeMask;
   try {
-    probeMask = validateHitCapabilitiesForAbi(rawCaps, abiVersion);
+    probeMask = validateHitCapabilities(rawCaps);
   } catch (error) {
     fail(
       HIT_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,
-      `hit-core-adapter: air_core_capabilities() returned an invalid ABI v${abiVersion} mask: ${errorMessage(error)}`,
+      `hit-core-adapter: air_core_capabilities() returned an invalid ABI v5 mask: ${errorMessage(error)}`,
       { capabilities: rawCaps, cause: error },
     );
   }
   if (providedCapabilities !== undefined && providedCapabilities !== null) {
     let suppliedMask;
     try {
-      suppliedMask = validateHitCapabilitiesForAbi(providedCapabilities, abiVersion);
+      suppliedMask = validateHitCapabilities(providedCapabilities);
     } catch (error) {
       fail(
         HIT_CORE_ADAPTER_ERROR.CAPABILITIES_INVALID,

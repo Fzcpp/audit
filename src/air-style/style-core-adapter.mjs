@@ -44,12 +44,11 @@
  *     memory buffer is re-read after every call that may grow it;
  *   - a unified-core surface (explicit core wrapper, `air_core_*` probes,
  *     wrapper capabilities, or other namespace exports) must expose both
- *     `air_core_abi_version` (supported: 1, 2, 3, 4 or 5; current 3) and
+ *     `air_core_abi_version` (must be the unified core ABI version 5;
+ *     older ABI cores fail closed as `CORE_ABI_VERSION_MISMATCH`) and
  *     `air_core_capabilities` with reserved bit 0 clear, no unknown bits
- *     (per-ABI known mask: v1 0x7e / v2 0xffe / v3 0x1ffe incl.
- *     CAP_ARENA_HANDOFF 0x1000 / v4 0x7ffe incl. CAP_RENDER_FILTERS_GROUPS
- *     0x2000 and CAP_RENDER_RESOURCES 0x4000 / v5 0x3fffffe incl. bits 15..25),
- *     and the STYLE bit (bit 2) set;
+ *     against the dist-v5 known mask 0x3fffffe (bits 1..25), and the STYLE
+ *     bit (bit 2) set;
  *   - ABI statuses map to typed errors: APR1 1..9, AST1 100+, 10 bad handle,
  *     11 out-of-bounds, 20 rules not set, 21 tree not set.
  *
@@ -82,14 +81,14 @@ import {
 export const STYLE_CORE_ADAPTER_NAME = 'style-core-adapter';
 export const STYLE_CORE_NAMESPACE = 'style';
 export const STYLE_CORE_DEFAULT_RESOLVER = 'js';
-/** `air_core_abi_version()` current value (v1/v2/v3/v4/v5 stay accepted, see SUPPORTED). */
-export const STYLE_CORE_ABI_VERSION = 3;
-/** Core ABI version v4 (M376): aggregated render profile, caps 0x7ffe. */
+/** `air_core_abi_version()` accepted value (S5-7b: unified core ABI v5 only). */
+export const STYLE_CORE_ABI_VERSION = 5;
+/** Core ABI version v4 (M376; legacy, rejected by this adapter since S5-7b). */
 export const STYLE_CORE_ABI_VERSION_V4 = 4;
 /** Core ABI version v5 (M444): adds bits 22/23; M456 adds bits 24/25, caps 0x3fffffe. */
 export const STYLE_CORE_ABI_VERSION_V5 = 5;
-/** Core ABI versions this adapter accepts: v1, v2, v3, v4 and v5 (M256/M376/M444). */
-export const STYLE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3, 4, 5]);
+/** Core ABI versions this adapter accepts: v5 only (S5-7b, M484). */
+export const STYLE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([5]);
 /** `air_style_abi_version()` expected value. */
 export const STYLE_KERNEL_ABI_VERSION = 1;
 /** StyleRecord v2 words per node row (128). */
@@ -121,32 +120,13 @@ export const STYLE_CORE_CAPABILITY = Object.freeze({
   STYLE_SELECTOR_QUERY: 0x2000000,
 });
 
-// M256: core ABI v3 known mask (bits 1..12 incl. CAP_ARENA_HANDOFF 0x1000);
-// ABI 1 (0x7e) / ABI 2 (0xffe) handles stay accepted with their per-ABI known
-// masks (see STYLE_CORE_KNOWN_CAPABILITIES_BY_ABI). M376: core ABI v4 adds
-// bit 13 CAP_RENDER_FILTERS_GROUPS 0x2000 and bit 14 CAP_RENDER_RESOURCES
-// 0x4000 -> known mask 0x7ffe. M444: core ABI v5 adds bits 15..21 plus bit 22
-// CAP_RENDER_FILTER_MATRIX 0x400000 and bit 23 CAP_RENDER_BG_GEOMETRY
-// 0x800000. M456: dist-v5 links layout sticky-v1 and style selector-query,
-// adding bit 24 CAP_LAYOUT_STICKY_V1 0x1000000 and bit 25
-// CAP_STYLE_SELECTOR_QUERY 0x2000000 -> known mask 0x3fffffe.
-export const STYLE_CORE_KNOWN_CAPABILITIES = 0x1ffe;
+// S5-7b (M484): ABI 5 known capability mask (bits 1..25 = 0x3fffffe), the
+// exact mask reported by the committed dist-v5 core. The v3/v4 constants are
+// kept as exported historical values only; validation always uses the ABI 5
+// mask.
+export const STYLE_CORE_KNOWN_CAPABILITIES = 0x3fffffe;
 export const STYLE_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
 export const STYLE_CORE_KNOWN_CAPABILITIES_V5 = 0x3fffffe;
-const STYLE_CORE_KNOWN_CAPABILITIES_BY_ABI = Object.freeze({
-  1: 0x7e,
-  2: 0xffe,
-  3: 0x1ffe,
-  4: 0x7ffe,
-  5: 0x3fffffe,
-});
-
-function knownCapabilitiesForAbi(abiVersion) {
-  if (typeof abiVersion === 'number' && STYLE_CORE_KNOWN_CAPABILITIES_BY_ABI[abiVersion] !== undefined) {
-    return STYLE_CORE_KNOWN_CAPABILITIES_BY_ABI[abiVersion];
-  }
-  return STYLE_CORE_KNOWN_CAPABILITIES;
-}
 
 const APR1_ERROR = Object.freeze({
   TRUNCATED: 1,
@@ -717,7 +697,7 @@ function checkStyleAbiVersion(exportsObj, fns) {
   }
 }
 
-function validateCapabilitiesMask(raw, source, abiVersion = null) {
+function validateCapabilitiesMask(raw, source) {
   if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 0xffffffff) {
     throw new StyleCoreAdapterError(
       `style core adapter: ${source} returned an invalid capability mask ${String(raw)}`,
@@ -733,7 +713,7 @@ function validateCapabilitiesMask(raw, source, abiVersion = null) {
       { source, capabilities: mask, reason: 'reserved-bit-set' },
     );
   }
-  const unknownBits = (mask & ~knownCapabilitiesForAbi(abiVersion)) >>> 0;
+  const unknownBits = (mask & ~STYLE_CORE_KNOWN_CAPABILITIES_V5) >>> 0;
   if (unknownBits !== 0) {
     throw new StyleCoreAdapterError(
       `style core adapter: ${source} set unknown capability bits ${unknownBits} (mask ${mask})`,
@@ -840,7 +820,7 @@ function validateUnifiedCoreContract(exportsObj, candidates, explicitCore, optio
       { probe: 'air_core_capabilities', cause: error },
     );
   }
-  const exportMask = validateCapabilitiesMask(rawMask, 'air_core_capabilities', coreAbi);
+  const exportMask = validateCapabilitiesMask(rawMask, 'air_core_capabilities');
   let wrapperMask = null;
   for (const entry of wrapperCapabilities) {
     let raw = entry.value;
@@ -855,7 +835,7 @@ function validateUnifiedCoreContract(exportsObj, candidates, explicitCore, optio
       }
       raw = maskRes.value;
     }
-    const mask = validateCapabilitiesMask(raw, entry.label, coreAbi);
+    const mask = validateCapabilitiesMask(raw, entry.label);
     if (wrapperMask === null) {
       wrapperMask = mask;
     } else if (wrapperMask !== mask) {

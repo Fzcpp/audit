@@ -42,10 +42,10 @@
  *     memory, or a memory option) must resolve without conflict;
  *   - injected unified-core surfaces (`air_core_abi_version` /
  *     `air_core_capabilities`, any `air_core_*` or foreign namespace key, or a
- *     wrapper-declared capability mask) must report a supported core ABI
- *     version (5, 4, or legacy 1/2/3), a valid capability mask (reserved bit 0
- *     clear, no bits outside the per-ABI known mask: v1 0x7e / v2 0xffe /
- *     v3 0x1ffe / v4 0x7ffe / v5 0x3fffffe) carrying the font namespace bit (0x10),
+ *     wrapper-declared capability mask) must report the unified core ABI
+ *     version 5 (older ABI cores fail closed as `CORE_ABI_VERSION_MISMATCH`),
+ *     a valid ABI 5 capability mask (reserved bit 0 clear, no bits outside the
+ *     dist-v5 known mask 0x3fffffe) carrying the font namespace bit (0x10),
  *     and wrapper masks must agree with export masks;
  *   - every export call is wrapped: traps become EXPORT_CALL_FAILED, malformed
  *     result types/ranges become INVALID_RESULT, and native failure statuses map
@@ -68,10 +68,11 @@
  */
 
 export const FONT_CORE_NAMESPACE = 'font';
-export const FONT_CORE_ABI_VERSION = 3;
+// S5-7b (M484): the font adapter binds unified core ABI v5 only (dist-v5).
+export const FONT_CORE_ABI_VERSION = 5;
 export const FONT_CORE_ABI_VERSION_V4 = 4;
 export const FONT_CORE_ABI_VERSION_V5 = 5;
-export const FONT_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2, 3, 4, 5]);
+export const FONT_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([5]);
 
 export const FONT_CORE_CAPABILITY = Object.freeze({
   RESERVED: 1 << 0,
@@ -93,32 +94,13 @@ export const FONT_CORE_CAPABILITY = Object.freeze({
   RENDER_BG_GEOMETRY: 0x800000,
 });
 
-// M256: core ABI v3 known mask (bits 1..12 incl. CAP_ARENA_HANDOFF 0x1000);
-// ABI 1 (0x7e) and ABI 2 (0xffe) handles stay accepted with their per-ABI
-// known masks (see FONT_CORE_KNOWN_CAPABILITIES_BY_ABI). M376: core ABI v4
-// adds bit 13 CAP_RENDER_FILTERS_GROUPS 0x2000 and bit 14 CAP_RENDER_RESOURCES
-// 0x4000 -> known mask 0x7ffe. M444: core ABI v5 adds bits 15..21 plus bit 22
-// CAP_RENDER_FILTER_MATRIX 0x400000 and bit 23 CAP_RENDER_BG_GEOMETRY
-// 0x800000. M456: dist-v5 links layout sticky-v1 and style selector-query,
-// adding bit 24 CAP_LAYOUT_STICKY_V1 0x1000000 and bit 25
-// CAP_STYLE_SELECTOR_QUERY 0x2000000 -> known mask 0x3fffffe.
-export const FONT_CORE_KNOWN_CAPABILITIES = 0x1ffe;
+// S5-7b (M484): ABI 5 known capability mask (bits 1..25 = 0x3fffffe), the
+// exact mask reported by the committed dist-v5 core. The v3/v4 constants are
+// kept as exported historical values only; validation always uses the ABI 5
+// mask.
+export const FONT_CORE_KNOWN_CAPABILITIES = 0x3fffffe;
 export const FONT_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
 export const FONT_CORE_KNOWN_CAPABILITIES_V5 = 0x3fffffe;
-const FONT_CORE_KNOWN_CAPABILITIES_BY_ABI = Object.freeze({
-  1: 0x7e,
-  2: 0xffe,
-  3: 0x1ffe,
-  4: 0x7ffe,
-  5: 0x3fffffe,
-});
-
-function knownCapabilitiesForAbi(abiVersion) {
-  if (typeof abiVersion === 'number' && FONT_CORE_KNOWN_CAPABILITIES_BY_ABI[abiVersion] !== undefined) {
-    return FONT_CORE_KNOWN_CAPABILITIES_BY_ABI[abiVersion];
-  }
-  return FONT_CORE_KNOWN_CAPABILITIES;
-}
 
 export const FONT_CORE_REQUIRED_FUNCTIONS = Object.freeze([
   'fs_input_ptr',
@@ -585,7 +567,7 @@ function validateMemoryShape(memory, source, fail) {
   return memory;
 }
 
-function validateCapabilityMask(raw, source, fail, abiVersion = null) {
+function validateCapabilityMask(raw, source, fail) {
   if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > MAX_U32) {
     fail('CAPABILITIES_INVALID', `${source} provided an invalid capability mask (${describeValue(raw)})`, {
       source,
@@ -602,7 +584,7 @@ function validateCapabilityMask(raw, source, fail, abiVersion = null) {
       capabilities: mask,
     });
   }
-  const unknownBits = (mask & ~knownCapabilitiesForAbi(abiVersion)) >>> 0;
+  const unknownBits = (mask & ~FONT_CORE_KNOWN_CAPABILITIES_V5) >>> 0;
   if (unknownBits !== 0) {
     fail('CAPABILITIES_INVALID', `${source} set unknown capability bits (mask ${mask}, unknown ${unknownBits})`, {
       source,
@@ -650,12 +632,12 @@ function flattenCapabilityValues(value, source, out) {
   out.push({ value, source });
 }
 
-function validateWrapperCapabilityMasks(entries, exportMask, fail, abiVersion = null) {
+function validateWrapperCapabilityMasks(entries, exportMask, fail) {
   let wrapperMask = null;
   let wrapperSource = null;
   for (const entry of entries) {
     const raw = extractCapabilityMaskValue(entry.value, entry.source, fail);
-    const mask = validateCapabilityMask(raw, entry.source, fail, abiVersion);
+    const mask = validateCapabilityMask(raw, entry.source, fail);
     if (wrapperMask === null) {
       wrapperMask = mask;
       wrapperSource = entry.source;
@@ -1090,7 +1072,7 @@ function resolveCoreBinding(options, required) {
     coreAbiVersion = callCoreProbe(probes.abi, 'air_core_abi_version', exportsObj, coreFail, source);
     validateCoreAbiVersion(coreAbiVersion, source, coreFail);
     const rawMask = callCoreProbe(probes.caps, 'air_core_capabilities', exportsObj, coreFail, source);
-    exportMask = validateCapabilityMask(rawMask, 'air_core_capabilities', coreFail, coreAbiVersion);
+    exportMask = validateCapabilityMask(rawMask, 'air_core_capabilities', coreFail);
   }
 
   const capabilityEntries = [];
@@ -1104,7 +1086,7 @@ function resolveCoreBinding(options, required) {
       flattenCapabilityValues(entries[key], `options.${key}`, capabilityEntries);
     }
   }
-  const wrapperMask = validateWrapperCapabilityMasks(capabilityEntries, exportMask, coreFail, coreAbiVersion);
+  const wrapperMask = validateWrapperCapabilityMasks(capabilityEntries, exportMask, coreFail);
   const capabilities = exportMask !== null ? exportMask : wrapperMask;
   return {
     fns,
@@ -2055,8 +2037,8 @@ function validateAuthorityCoreSurface(exportsObj, explicitCore, wrapperList, fai
   const coreAbi = callCoreProbe(probes.abi, 'air_core_abi_version', exportsObj, fail, undefined);
   validateCoreAbiVersion(coreAbi, undefined, fail);
   const rawMask = callCoreProbe(probes.caps, 'air_core_capabilities', exportsObj, fail, undefined);
-  const exportMask = validateCapabilityMask(rawMask, 'air_core_capabilities', fail, coreAbi);
-  const wrapperMask = validateWrapperCapabilityMasks(wrapperList, exportMask, fail, coreAbi);
+  const exportMask = validateCapabilityMask(rawMask, 'air_core_capabilities', fail);
+  const wrapperMask = validateWrapperCapabilityMasks(wrapperList, exportMask, fail);
   void wrapperMask;
   return { unifiedCore: true, coreAbiVersion: coreAbi, capabilities: exportMask };
 }
