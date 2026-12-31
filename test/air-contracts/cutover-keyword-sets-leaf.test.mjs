@@ -52,6 +52,7 @@ const BASE_SIDE_RECORDS_KEYS = Object.freeze([
   'ANIMATION_DIRECTION_KEYWORDS',
   'ANIMATION_FIELDS',
   'ANIMATION_FILL_MODE_KEYWORDS',
+  'ANIMATION_LONGHAND_PROPS',
   'ANIMATION_PLAY_STATE_KEYWORDS',
   'ANIMATION_STYLE_FIELDS',
   'BACKGROUND_CLIP_KEYWORDS',
@@ -85,8 +86,12 @@ const BASE_SIDE_RECORDS_KEYS = Object.freeze([
   'TRANSFORM_ORIGIN_FIELDS',
   'TRANSITION_DEFAULT',
   'TRANSITION_FIELDS',
+  'TRANSITION_LONGHAND_PROPS',
   'WHITE_SPACE_KEYWORDS',
   'WORD_BREAK_KEYWORDS',
+  'isShorthand',
+  'parseTextOverflow',
+  'shorthandLonghands',
   'validateAnimationRecord',
   'validateAnimationRecords',
   'validateAnimationStyleRecord',
@@ -324,7 +329,7 @@ test('(b) values.mjs and side-records.mjs re-export the exact same array referen
   assert.ok(styleContractImports[0][0].includes('UNIT'), 'values.mjs still imports UNIT in the merged statement');
 });
 
-test('(c) all four modules load dynamically and export key sets match base (+3 on style-contract only)', async () => {
+test('(c) all four modules load dynamically and export key sets match base (+3 keyword exports on style-contract only)', async () => {
   const { styleContract, sideRecords, values, renderPlanStyle } = await loadModules();
   assert.deepEqual(Object.keys(sideRecords).sort(), [...BASE_SIDE_RECORDS_KEYS].sort());
   assert.deepEqual(Object.keys(renderPlanStyle).sort(), [...BASE_RENDER_PLAN_STYLE_KEYS].sort());
@@ -353,27 +358,48 @@ test('(d) side-records.mjs has zero values.mjs references and render-plan-style.
 
   const renderSource = readFileSync(PATHS.renderPlanStyle, 'utf8');
   assert.equal(
-    [...renderSource.matchAll(/import\s*\{[^}]*\}\s*from\s*['"]\.\.\/air-style\/values\.mjs['"]/gs)].length,
-    1,
-    'render-plan-style.mjs has a single values.mjs import',
+    [...renderSource.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*)['"][^'"]*values\.mjs['"]/g)].length,
+    0,
+    'render-plan-style.mjs imports nothing from values.mjs',
   );
-  const valuesImport = renderSource.match(/import\s*\{([^}]*)\}\s*from\s*['"]\.\.\/air-style\/values\.mjs['"]/s);
-  const valuesImportNames = valuesImport[1]
+
+  const keywordImports = [...renderSource.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]/gs)]
+    .filter((match) => match[2].endsWith('style-contract.mjs'));
+  assert.equal(keywordImports.length, 1, 'render-plan-style.mjs has a single style-contract.mjs import');
+  assert.equal(
+    keywordImports[0][2],
+    '../air-contracts/style-contract.mjs',
+    'render-plan-style.mjs keyword specifier is ../air-contracts/style-contract.mjs',
+  );
+  const keywordImportNames = keywordImports[0][1]
     .split(',')
     .map((part) => part.trim())
     .filter(Boolean)
     .sort();
-  assert.deepEqual(valuesImportNames, ['resolveLength', 'splitTopLevel', 'splitValueTokens']);
-
-  const styleContractImports = [...renderSource.matchAll(/import\s*\{[^}]*\}\s*from\s*['"]\.\.\/air-contracts\/style-contract\.mjs['"]/gs)];
-  assert.equal(styleContractImports.length, 1, 'render-plan-style.mjs has a single style-contract.mjs import');
+  assert.ok(keywordImportNames.length > 0, 'render-plan-style.mjs keyword import names are non-empty');
   for (const name of KEYWORD_NAMES) {
-    assert.ok(styleContractImports[0][0].includes(name), `${name} imported from style-contract.mjs`);
+    assert.ok(keywordImportNames.includes(name), `${name} imported from ../air-contracts/style-contract.mjs`);
     assert.ok(sourceOccurrences(renderSource, name) >= 2, `${name} has live call sites`);
   }
-  for (const helper of ['resolveLength', 'splitTopLevel', 'splitValueTokens']) {
+
+  const tokenizeImports = [...renderSource.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]/gs)]
+    .filter((match) => match[2].endsWith('value-tokenize.mjs'));
+  assert.equal(tokenizeImports.length, 1, 'render-plan-style.mjs has a single value-tokenize.mjs import');
+  assert.equal(
+    tokenizeImports[0][2],
+    '../air-style/value-tokenize.mjs',
+    'render-plan-style.mjs tokenize specifier is ../air-style/value-tokenize.mjs',
+  );
+  const tokenizeImportNames = tokenizeImports[0][1]
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .sort();
+  assert.deepEqual(tokenizeImportNames, ['splitTopLevel', 'splitValueTokens']);
+  for (const helper of ['splitTopLevel', 'splitValueTokens']) {
     assert.ok(sourceOccurrences(renderSource, helper) >= 2, `${helper} has live call sites`);
   }
+  assert.ok(sourceOccurrences(renderSource, 'resolveLengthViaValueCore') >= 2, 'resolveLengthViaValueCore has live call sites');
 
   assert.equal(typeof renderPlanStyle.normalizeStyle, 'function');
   assert.equal(typeof sideRecords.validateBoxExtrasRecord, 'function');
