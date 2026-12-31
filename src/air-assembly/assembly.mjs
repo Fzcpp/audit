@@ -347,6 +347,7 @@ import {
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../air-vnode/inline-core-adapter.mjs';
+import { QUERY_CORE_REQUIRED_EXPORTS } from '../air-vnode/query-core-adapter.mjs';
 import { createLayoutEngine } from '../air-layout/engine.mjs';
 import { hasDefaultLayoutWasmSource } from '../air-layout/rust-layout.mjs';
 import { createWebGL2Renderer } from '../air-render/renderer.mjs';
@@ -498,6 +499,47 @@ function resolveCoreAdapterProviderOption(optionValue, coreBinding, requiredExpo
     install: true,
     provider: { exports: coreBinding.exports, memory: coreBinding.memory },
   };
+}
+
+// M529: resolve the selector-query core provider a single assembly scope binds
+// on its document (`doc.setQueryCoreProvider`). `undefined` auto-detects the
+// resolved unified-core binding against QUERY_CORE_REQUIRED_EXPORTS so cores
+// without the full selector-query surface leave the document provider
+// untouched; `null` leaves the document provider untouched (explicit opt-out);
+// an explicit provider function installs verbatim, and any other explicit
+// binding must carry the full query surface or fail closed.
+function resolveQueryCoreProviderOption(optionValue, coreBinding, requiredExports) {
+  if (optionValue === null) return { install: false, provider: null };
+  if (optionValue === undefined) {
+    if (coreBinding === null || coreBinding === undefined) return { install: false, provider: null };
+    if (!coreExportsCarryRequiredSurface(coreBinding.exports, requiredExports)) {
+      return { install: false, provider: null };
+    }
+    return {
+      install: true,
+      provider: { exports: coreBinding.exports, memory: coreBinding.memory },
+    };
+  }
+  if (typeof optionValue === 'function') return { install: true, provider: optionValue };
+  if (typeof optionValue !== 'object') {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'createAir1RuntimeAssembly: options.queryCore must be a selector-query core binding ({ exports, memory } or exports table), a provider function, or null',
+    );
+  }
+  const exportsObj = optionValue.exports && typeof optionValue.exports === 'object'
+    ? optionValue.exports
+    : optionValue;
+  if (!coreExportsCarryRequiredSurface(exportsObj, requiredExports)) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'createAir1RuntimeAssembly: options.queryCore binding does not carry the full selector-query core export surface',
+    );
+  }
+  const memory = optionValue.memory !== undefined && optionValue.memory !== null
+    ? optionValue.memory
+    : exportsObj.memory;
+  return { install: true, provider: { exports: exportsObj, memory } };
 }
 
 // Kernel binding resolution, fail-closed:
@@ -2332,6 +2374,16 @@ function withSeededKernelSideTablePools(resolver) {
  *   (`{ exports, memory }`, adapter instance or `null` to disable for this assembly scope);
  *   when omitted the resolved unified core is feature-detected against
  *   `VALUE_CORE_REQUIRED_EXPORTS` and bound only when the full surface is present
+ * @param {object|Function|null} [options.queryCore] M529 explicit selector-query core
+ *   provider for the assembly document (`doc.setQueryCoreProvider`): `{ exports, memory }`
+ *   or raw exports table carrying `QUERY_CORE_REQUIRED_EXPORTS`, a provider function
+ *   installed verbatim, or `null` to leave the document provider untouched; when
+ *   omitted the resolved unified core is feature-detected against
+ *   `QUERY_CORE_REQUIRED_EXPORTS` and bound only when the full surface is present. An
+ *   explicit binding without the full surface fails closed with
+ *   `AirAssemblyError(INVALID_OPTIONS)`. The installed provider is restored on
+ *   `dispose()` and on construction failure only while it is still the provider this
+ *   assembly installed (document-level LIFO guard).
  */
 export function createAir1RuntimeAssembly(options = {}) {
   if (!isPlainObject(options)) {
@@ -2509,12 +2561,17 @@ export function createAir1RuntimeAssembly(options = {}) {
   let valueProviderInstalled = false;
   let valueProviderInstalledValue = null;
   let valueProviderPrevious = null;
+  let queryProviderInstalled = false;
+  let queryProviderInstalledValue = null;
+  let queryProviderPrevious = null;
 
   // M520: inline/value core adapter provider lifecycle. Installation happens
   // once near the end of construction; dispose() and the construction-failure
   // rollback restore the previous module providers only when the current
   // provider is still the exact value this assembly installed, so nested or
   // concurrent assemblies and test providers are never clobbered.
+  // M529: the same lifecycle covers the document selector-query provider
+  // (`doc.setQueryCoreProvider`) with a document-level LIFO guard.
   function restoreCoreAdapterProviders() {
     if (inlineProviderInstalled) {
       inlineProviderInstalled = false;
@@ -2544,6 +2601,23 @@ export function createAir1RuntimeAssembly(options = {}) {
         // Best-effort teardown.
       }
     }
+    if (queryProviderInstalled) {
+      queryProviderInstalled = false;
+      const installed = queryProviderInstalledValue;
+      const previous = queryProviderPrevious;
+      queryProviderInstalledValue = null;
+      queryProviderPrevious = null;
+      try {
+        if (doc && typeof doc.setQueryCoreProvider === 'function') {
+          const current = typeof doc.getQueryCoreProvider === 'function'
+            ? doc.getQueryCoreProvider()
+            : (doc._queryCoreProvider ?? null);
+          if (current === installed) doc.setQueryCoreProvider(previous ?? null);
+        }
+      } catch (_queryProviderRestoreError) {
+        // Best-effort teardown.
+      }
+    }
   }
 
   function bindCoreAdapterProviders(coreBinding) {
@@ -2570,6 +2644,38 @@ export function createAir1RuntimeAssembly(options = {}) {
       valueProviderPrevious = previous;
       valueProviderInstalledValue = installed === undefined ? null : installed;
       valueProviderInstalled = true;
+    }
+    // M529: bind the document selector-query core provider. The installed
+    // provider is one closure over a single stable `{ exports, memory }` handle
+    // so the document adapter cache (`source` identity) and the LIFO restore
+    // guard (`doc.getQueryCoreProvider() === installed`) both hold across calls.
+    const queryChoice = resolveQueryCoreProviderOption(
+      options.queryCore,
+      coreBinding,
+      QUERY_CORE_REQUIRED_EXPORTS,
+    );
+    if (queryChoice.install && doc && typeof doc.setQueryCoreProvider === 'function') {
+      const chosen = queryChoice.provider;
+      const readProvider = () => (typeof doc.getQueryCoreProvider === 'function'
+        ? doc.getQueryCoreProvider()
+        : (doc._queryCoreProvider ?? null));
+      const previous = readProvider();
+      let installed;
+      if (typeof chosen === 'function') {
+        doc.setQueryCoreProvider(chosen);
+        installed = chosen;
+      } else {
+        // One stable `{ exports, memory }` handle per assembly: the document
+        // adapter cache keys on source identity and the LIFO guard compares
+        // the provider function identity.
+        const stableCoreHandle = { exports: chosen.exports, memory: chosen.memory };
+        const provider = () => stableCoreHandle;
+        doc.setQueryCoreProvider(provider);
+        installed = provider;
+      }
+      queryProviderPrevious = previous;
+      queryProviderInstalledValue = installed;
+      queryProviderInstalled = true;
     }
   }
 
@@ -4210,15 +4316,15 @@ export function createAir1RuntimeAssembly(options = {}) {
       return { disposed: true, alreadyDisposed: false };
     }
 
-    // M520: install the inline/value core adapter providers last, once every
-    // fallible construction step has succeeded. The outer catch rolls them
-    // back if anything below throws.
+    // M520/M529: install the inline/value/query core adapter providers last,
+    // once every fallible construction step has succeeded. The outer catch
+    // rolls them back if anything below throws.
     try {
       bindCoreAdapterProviders(layoutCoreBinding);
     } catch (err) {
       throw airAssemblyError(
         AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-        `createAir1RuntimeAssembly: invalid inlineCore/valueCore adapter binding: ${errorMessage(err)}`,
+        `createAir1RuntimeAssembly: invalid inlineCore/valueCore/queryCore adapter binding: ${errorMessage(err)}`,
         { cause: err },
       );
     }

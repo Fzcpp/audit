@@ -61,7 +61,9 @@
  * （`query-core-adapter.mjs`）；无 query 导出时回退 `query.mjs` 的 JS 匹配器
  * oracle，ABI 不匹配则 fail-closed 抛 QueryCoreAdapterError。M497：同一
  * provider 句柄同时缓存内核选择器解析器（`_querySelectorParserFor`），绑定
- * 路径的选择器解析由 Rust 选择器解析器（dialect 1）产出。
+ * 路径的选择器解析由 Rust 选择器解析器（dialect 1）产出。M529：
+ * `getQueryCoreProvider()` 返回当前 provider；provider 函数抛出的异常按
+ * fail-closed 原样抛出（不回退 JS 匹配器），provider 返回 null/非对象才回退。
  */
 import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
 import { VNode, VElement, VText, VComment, VFragment, VCDataSection, adoptInto, formElementsOf } from './nodes.mjs';
@@ -151,7 +153,6 @@ export class VirtualDocument extends VNode {
     this._queryCoreProvider = null;
     this._queryCoreAdapter = null;
     this._queryCoreAdapterSource = null;
-    this._queryCoreAdapterError = null;
     this._querySelectorParser = null;
     this._querySelectorParserSource = null;
     this._querySelectorParserError = null;
@@ -436,6 +437,8 @@ export class VirtualDocument extends VNode {
    * creation), or null to clear. Without the query exports the selector
    * entry points keep the JS matcher oracle (feature detect); a present but
    * mismatched kernel surface fails closed with QueryCoreAdapterError.
+   * M529: a provider function that throws fails closed as well — the error
+   * propagates instead of falling back to the JS matcher.
    */
   setQueryCoreProvider(provider) {
     this._disposeQueryCoreAdapter();
@@ -445,11 +448,14 @@ export class VirtualDocument extends VNode {
       : null;
     return this;
   }
+  /** M529: current selector-query core provider (function, binding object or null). */
+  getQueryCoreProvider() {
+    return this._queryCoreProvider;
+  }
   _disposeQueryCoreAdapter() {
     const adapter = this._queryCoreAdapter;
     this._queryCoreAdapter = null;
     this._queryCoreAdapterSource = null;
-    this._queryCoreAdapterError = null;
     if (adapter && typeof adapter.dispose === 'function') {
       try { adapter.dispose(); } catch { /* best-effort release */ }
     }
@@ -457,17 +463,20 @@ export class VirtualDocument extends VNode {
   _queryCoreAdapterFor() {
     const provider = this._queryCoreProvider;
     if (!provider) {
-      if (this._queryCoreAdapter !== null || this._queryCoreAdapterSource !== null
-        || this._queryCoreAdapterError !== null) this._disposeQueryCoreAdapter();
+      if (this._queryCoreAdapter !== null || this._queryCoreAdapterSource !== null) {
+        this._disposeQueryCoreAdapter();
+      }
       return null;
     }
     let source = provider;
     if (typeof provider === 'function') {
       try {
         source = provider();
-      } catch {
+      } catch (err) {
+        // M529: a throwing provider fails closed (error propagates) instead of
+        // silently falling back to the JS matcher.
         this._disposeQueryCoreAdapter();
-        return null;
+        throw err;
       }
     }
     if (!source || typeof source !== 'object') {
@@ -480,12 +489,12 @@ export class VirtualDocument extends VNode {
       try {
         this._queryCoreAdapter = createQueryCoreAdapter({ core: source });
       } catch (err) {
-        this._queryCoreAdapter = null;
-        this._queryCoreAdapterError = err;
+        // M529: a present-but-invalid query core surface fails closed on the
+        // first query; dropping the cached source makes every later query
+        // re-validate and throw instead of silently using the JS matcher.
+        this._disposeQueryCoreAdapter();
         throw err;
       }
-    } else if (this._queryCoreAdapterError) {
-      throw this._queryCoreAdapterError;
     }
     return this._queryCoreAdapter;
   }
