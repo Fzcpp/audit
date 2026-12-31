@@ -248,7 +248,7 @@ test('AnimNodeRow, style row and argument negative matrix', async () => {
 
     // --- style row negatives (6) ---
     const styleCases = [
-      ['schema rev 2', (r) => { r[0] = 2; }],
+      ['schema rev 4', (r) => { r[0] = 4; }],
       ['rev0 reserved 120', (r) => { r[120] = 1; }],
       ['rev0 reserved 127', (r) => { r[127] = 1; }],
       ['opacity kind 2', (r) => { r[83] = 2; }],
@@ -518,10 +518,10 @@ test('failed multi-node sample leaves the transition registry and outputs untouc
     assert.equal(res.status, STATUS_OK);
     assert.ok(Math.abs(decodeSampleRow(res.rows[0], inputTables).opacity - 1) < 1e-6);
     // t=100: node1 changes to opacity 0 (would start a track); node2's style
-    // row has schema rev 2 -> status 6. The failed call must not advance the
-    // persistent registry nor replace outputs.
+    // row has unsupported schema rev 4 -> status 6. The failed call must not
+    // advance the persistent registry nor replace outputs.
     const badRow2 = makeStyleRow({ opacity: 1, animationsRef: 1 });
-    badRow2[0] = 2;
+    badRow2[0] = 4;
     res = kernel.sample(handle, 100, concatRows([rowLo, badRow2]), nodes, 2);
     assert.equal(res.status, STATUS_INVALID_STYLE_ROWS);
     assert.equal(res.lastStatus, STATUS_INVALID_STYLE_ROWS);
