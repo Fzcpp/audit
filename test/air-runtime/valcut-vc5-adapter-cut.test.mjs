@@ -39,7 +39,43 @@ import {
   v2ClipPathsAgree,
 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { doc, el } from '../air-style/helpers.mjs';
+
+// Minimal inline DOM (the air-runtime source-scan forbids importing
+// test/air-style/helpers.mjs from this directory).
+let nextNodeId = 1;
+
+function makeElement(tagName, className) {
+  return {
+    nodeId: nextNodeId++,
+    tagName: String(tagName).toUpperCase(),
+    parentNode: null,
+    childNodes: [],
+    textContent: '',
+    className: className === undefined ? '' : className,
+    attributes: {},
+    style: {},
+    flags: 0,
+  };
+}
+
+function makeDocument(children) {
+  const root = {
+    nodeId: nextNodeId++,
+    tagName: '#DOCUMENT',
+    parentNode: null,
+    childNodes: [],
+    textContent: '',
+    className: '',
+    attributes: {},
+    style: {},
+    flags: 0,
+  };
+  for (const child of children || []) {
+    child.parentNode = root;
+    root.childNodes.push(child);
+  }
+  return root;
+}
 
 const WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
@@ -289,9 +325,9 @@ test('VC5 style-record-v2-normalize: animation/transition shorthand serializatio
     { selector: '.a', declarations: { animation: 'spin 1s linear infinite', transition: 'opacity 300ms ease' } },
     { selector: '.b', declarations: { animation: 'fade 2s ease-in-out 500ms 3 alternate both paused', transition: 'transform 1s linear 200ms' } },
   ]);
-  const a = el('div', { className: 'a' });
-  const b = el('div', { className: 'b' });
-  const root = doc([a, b]);
+  const a = makeElement('div', 'a');
+  const b = makeElement('div', 'b');
+  const root = makeDocument([a, b]);
   const res = resolver.resolveTree(root, { viewport: { width: 1000, height: 800 } });
   const tables = resolver.getStyleRecordV2SideTables();
 
@@ -335,8 +371,8 @@ test('VC5 fail-closed: unbound provider throws typed MISSING_EXPORTS with adapte
   resolver.setRules([
     { selector: '.a', declarations: { animation: 'spin 1s linear infinite' } },
   ]);
-  const a = el('div', { className: 'a' });
-  const root = doc([a]);
+  const a = makeElement('div', 'a');
+  const root = makeDocument([a]);
   const res = resolver.resolveTree(root, { viewport: { width: 1000, height: 800 } });
   const tables = resolver.getStyleRecordV2SideTables();
   const row = res.stylesV2.get(a);
@@ -397,8 +433,8 @@ test('VC5 fail-closed: missing kernel export and status 11 kernel faults propaga
   // Status 11 (OOB) on the target export must propagate, never be swallowed into null.
   const resolver = new StyleResolver();
   resolver.setRules([{ selector: '.a', declarations: { animation: 'spin 1s linear infinite' } }]);
-  const a = el('div', { className: 'a' });
-  const res = resolver.resolveTree(doc([a]), { viewport: { width: 1000, height: 800 } });
+  const a = makeElement('div', 'a');
+  const res = resolver.resolveTree(makeDocument([a]), { viewport: { width: 1000, height: 800 } });
   const tables = resolver.getStyleRecordV2SideTables();
   const row = res.stylesV2.get(a);
 
