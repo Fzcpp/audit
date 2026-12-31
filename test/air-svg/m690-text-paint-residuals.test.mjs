@@ -1,9 +1,21 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { StyleResolver } from '../../src/air-style/index.mjs';
 import { resolvedStyleSignature, createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
-import { parseSvg, makeDoc, fakeDecoder } from './helpers.mjs';
+import { createInlineCoreAdapter, getInlineCoreAdapterProvider, setInlineCoreAdapterProvider } from '../../src/air-vnode/inline-core-adapter.mjs';
+import { parseSvg, makeDoc, fakeDecoder, svgCore } from './helpers.mjs';
+
+const previousInlineProvider = getInlineCoreAdapterProvider();
+const inlineCoreAdapter = createInlineCoreAdapter({ exports: svgCore.exports, memory: svgCore.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineCoreAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousInlineProvider);
+});
 
 test('M690: resolved font/text properties bake onto <text> from a Map (kebab keys)', () => {
   const doc = makeDoc();

@@ -17,11 +17,12 @@
  *     kernel it installed) and restores cleanly.
  */
 
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createInlineCoreAdapter, getInlineCoreAdapterProvider, setInlineCoreAdapterProvider } from '../../src/air-vnode/inline-core-adapter.mjs';
 import * as query from '../../src/air-svg/svg-query.mjs';
 import {
   createSvgCoreAdapter,
@@ -40,6 +41,17 @@ const wasmModule = new WebAssembly.Module(coreBytes);
 const wasmInstance = new WebAssembly.Instance(wasmModule, {});
 const realExports = wasmInstance.exports;
 const memory = realExports.memory;
+
+const previousInlineProvider = getInlineCoreAdapterProvider();
+const inlineCoreAdapter = createInlineCoreAdapter({ exports: realExports, memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineCoreAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousInlineProvider);
+});
 
 const QUERY_METHODS = [
   'resolveVarTokens',

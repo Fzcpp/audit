@@ -1,7 +1,19 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeDoc, parseSvg } from './helpers.mjs';
+import { makeDoc, parseSvg, svgCore } from './helpers.mjs';
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
+import { createInlineCoreAdapter, getInlineCoreAdapterProvider, setInlineCoreAdapterProvider } from '../../src/air-vnode/inline-core-adapter.mjs';
+
+const previousInlineProvider = getInlineCoreAdapterProvider();
+const inlineCoreAdapter = createInlineCoreAdapter({ exports: svgCore.exports, memory: svgCore.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineCoreAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousInlineProvider);
+});
 
 test('M615 F1: root inline width/height dropped when explicit options bake the size', () => {
   const doc = makeDoc();
