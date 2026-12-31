@@ -13,7 +13,7 @@ import {
   validateTransitionRecords,
 } from '../../src/air-contracts/side-records.mjs';
 import { validateSideRecordContracts } from '../../src/air-contracts/validate.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { parseAnimationShorthand, parseTransitionShorthand } from '../../src/air-style/values.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 
@@ -62,27 +62,33 @@ test('M752 animationStyle envelope validator mirrors resolver getAnimationStyle 
   assert.equal(validateAnimationStyleRecord({ animations: { name: 'fade', duration: 1 }, transitions: null }, { strict: true }).ok, true);
 
   const node = el('div', { className: 'x' });
-  const resolver = new StyleResolver();
-  resolver.setRules([{
+  const resolver = createKernelTestHarness([{
     selector: '.x',
     declarations: { animation: 'fade 1s, spin 2s linear infinite', transition: 'opacity .2s, transform .3s' },
   }]);
-  resolver.resolveTree(doc([node]), { viewport: VP });
-  const style = resolver.getAnimationStyle(node);
-  assert.ok(style && Array.isArray(style.animations) && style.animations.length === 2);
-  assert.ok(Array.isArray(style.transitions) && style.transitions.length === 2);
-  assert.deepEqual(validateAnimationStyleRecord(style, { strict: true }), { ok: true, errors: [] });
-  assert.equal(validateAnimationStyleRecord({ ...style, bogus: 1 }, { strict: true }).ok, false);
-  assert.equal(validateAnimationStyleRecord(style).ok, true, 'non-strict tolerates unknown envelope fields');
-  const badSide = validateAnimationStyleRecord({ animations: [{ name: 'fade', duration: -1 }], transitions: null });
-  assert.equal(badSide.ok, false);
-  assert.match(badSide.errors.join(' '), /animationStyle\.animation\[0\]\.duration/);
-  // real single-animation node: unwrapped single record on the animations side
-  const single = el('div', { className: 'y' });
-  const r2 = new StyleResolver();
-  r2.setRules([{ selector: '.y', declarations: { animation: 'pop 5s' } }]);
-  r2.resolveTree(doc([single]), { viewport: VP });
-  assert.equal(validateAnimationStyleRecord(r2.getAnimationStyle(single), { strict: true }).ok, true);
+  try {
+    resolver.resolveTree(doc([node]), { viewport: VP });
+    const style = resolver.getAnimationStyle(node);
+    assert.ok(style && Array.isArray(style.animations) && style.animations.length === 2);
+    assert.ok(Array.isArray(style.transitions) && style.transitions.length === 2);
+    assert.deepEqual(validateAnimationStyleRecord(style, { strict: true }), { ok: true, errors: [] });
+    assert.equal(validateAnimationStyleRecord({ ...style, bogus: 1 }, { strict: true }).ok, false);
+    assert.equal(validateAnimationStyleRecord(style).ok, true, 'non-strict tolerates unknown envelope fields');
+    const badSide = validateAnimationStyleRecord({ animations: [{ name: 'fade', duration: -1 }], transitions: null });
+    assert.equal(badSide.ok, false);
+    assert.match(badSide.errors.join(' '), /animationStyle\.animation\[0\]\.duration/);
+    // real single-animation node: unwrapped single record on the animations side
+    const single = el('div', { className: 'y' });
+    const r2 = createKernelTestHarness([{ selector: '.y', declarations: { animation: 'pop 5s' } }]);
+    try {
+      r2.resolveTree(doc([single]), { viewport: VP });
+      assert.equal(validateAnimationStyleRecord(r2.getAnimationStyle(single), { strict: true }).ok, true);
+    } finally {
+      r2.dispose();
+    }
+  } finally {
+    resolver.dispose();
+  }
 });
 
 test('M752 validateSideRecordContracts requires backgroundClip/textFillColor declarations', () => {

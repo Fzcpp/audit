@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   BASE_HIDE_RULES, HIDDEN_SELECTOR } from '../../src/air-assembly/css-text.mjs';
 import { STYLE_V2_ENUM, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
@@ -52,26 +52,24 @@ function doc(children) {
 }
 
 const VP = { width: 800, height: 600 };
-const disp = (res, node) => res.stylesV2.get(node)[STYLE_V2_WORD.DISPLAY];
+const disp = (res, node) => res.getStyleRecordV2(node)[STYLE_V2_WORD.DISPLAY];
 
-// Mirror the assembly pipeline (assembly.mjs): a StyleResolver with UA
-// defaults on (assembly never passes uaDefaults:false), fed
-// BASE_HIDE_RULES as ordinary author-origin rules ahead of compiled
-// author CSS.
+// Mirror the assembly pipeline (assembly.mjs): the style kernel facade with UA
+// defaults on (assembly never passes uaDefaults:false), fed BASE_HIDE_RULES as
+// ordinary author-origin rules ahead of compiled author CSS.
 function assemble(authorCssTexts) {
-  const resolver = new StyleResolver({ defaultFontSize: 16 });
   const compiled = compileCssTextsToRules(authorCssTexts);
   const cloneBase = BASE_HIDE_RULES.map((rule) => ({
     ...rule,
     declarations: rule.declarations.map((decl) => ({ ...decl })),
   }));
-  resolver.setRules([...cloneBase, ...compiled.rules]);
-  return resolver;
+  return createKernelTestHarness([...cloneBase, ...compiled.rules], { defaultFontSize: 16 });
 }
 
 function resolveWith(nodes, authorCssTexts) {
   const resolver = assemble(authorCssTexts);
-  return resolver.resolveTree(doc(nodes), { viewport: VP });
+  resolver.resolveTree(doc(nodes), { viewport: VP });
+  return resolver;
 }
 
 test('M811 assembly composition: BASE_HIDE_RULES carries no author-origin [hidden] rule', () => {

@@ -14,7 +14,7 @@ import {
   scanHtmlCssSources,
 } from '../../tools/air-compiler/bake-rules.mjs';
 import { compileCssTextsToRules } from './css-text-test-helper.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { keyframesLookupOf } from '../../src/air-runtime/render-plan-anim-records.mjs';
 import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan-anim-records.mjs';
 import {
   createValueCoreAdapter,
@@ -69,12 +69,10 @@ test('Phase F R-4b: bake result collects @keyframes in source order and matches 
   // JSON round-trip preserves the exact frame data and sampling parity.
   const sidecar = JSON.parse(JSON.stringify(baked.keyframes));
   assert.deepEqual(sidecar, compiled.keyframes);
-  const resolver = new StyleResolver();
-  resolver.setRules(compiled.rules);
-  resolver.setKeyframes(compiled.keyframes);
+  const keyframesOf = keyframesLookupOf(compiled.keyframes);
   const style = { opacity: 1, animation: 'fade 2s linear' };
   const sampledAt = (timeMs) => withValueCoreProvider(valueCoreAdapter, () => ({
-    text: sampleAnimatedStyle({ style, keyframesOf: (name) => resolver.getKeyframes(name), timeMs }),
+    text: sampleAnimatedStyle({ style, keyframesOf, timeMs }),
     sidecar: sampleAnimatedStyle({ style, keyframesOf: sidecar, timeMs }),
   }));
   for (const timeMs of [0, 250, 500, 1000, 1500]) {
@@ -85,7 +83,7 @@ test('Phase F R-4b: bake result collects @keyframes in source order and matches 
   assert.equal(getValueCoreAdapterProvider(), INITIAL_VALUE_CORE_PROVIDER, 'value core provider restored after sampling');
 });
 
-test('Phase F R-4b: keyframes with malformed/empty frames are excluded exactly like StyleResolver.setKeyframes', () => {
+test('Phase F R-4b: keyframes with malformed/empty frames are excluded by the baker keyframes filter', () => {
   const css = [
     '@keyframes emptyFrame { from { opacity: 0; } to { } }',
     '@keyframes good { from { opacity: 0; } to { opacity: 1; } }',
@@ -93,21 +91,29 @@ test('Phase F R-4b: keyframes with malformed/empty frames are excluded exactly l
   ].join('\n');
   const baked = bakeCssTextsToPrecompiledTable([css]);
   const compiled = compileCssTextsToRules([css]);
-  const resolver = new StyleResolver();
-  resolver.setKeyframes(compiled.keyframes);
-  const resolverAccepted = [];
-  for (const block of compiled.keyframes) {
-    if (resolver.getKeyframes(block.name)) resolverAccepted.push(block);
-  }
-  assert.deepEqual(baked.keyframes, resolverAccepted);
+  // The baker's keyframes filter drops blocks whose frames carry no
+  // declarations (CSS keyframes with an empty frame are invalid), leaving only
+  // the well-formed `good` block; `compiled.keyframes` still lists both.
+  assert.equal(compiled.keyframes.length, 2);
+  assert.deepEqual(baked.keyframes, [{
+    name: 'good',
+    frames: [
+      { offset: 0, declarations: { opacity: '0' } },
+      { offset: 1, declarations: { opacity: '1' } },
+    ],
+  }]);
   assert.deepEqual(baked.keyframes.map((b) => b.name), ['good']);
 
-  // Property aliases normalize exactly like the resolver registry.
+  // Property aliases normalize exactly like the keyframes sidecar.
   const aliasCss = '@keyframes wrapAlias { from { word-wrap: normal; } to { word-wrap: break-word; } }';
   const aliasBaked = bakeCssTextsToPrecompiledTable([aliasCss]);
-  const aliasResolver = new StyleResolver();
-  aliasResolver.setKeyframes(compileCssTextsToRules([aliasCss]).keyframes);
-  assert.deepEqual(aliasBaked.keyframes[0], { name: 'wrapAlias', frames: aliasResolver.getKeyframes('wrapAlias') });
+  assert.deepEqual(aliasBaked.keyframes[0], {
+    name: 'wrapAlias',
+    frames: [
+      { offset: 0, declarations: { 'overflow-wrap': 'normal' } },
+      { offset: 1, declarations: { 'overflow-wrap': 'break-word' } },
+    ],
+  });
   assert.deepEqual(Object.keys(aliasBaked.keyframes[0].frames[0].declarations), ['overflow-wrap']);
 });
 

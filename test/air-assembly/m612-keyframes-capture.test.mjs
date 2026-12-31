@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { parseCssTextToRules } from '../../src/air-assembly/css-text.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { keyframesLookupOf } from '../../src/air-runtime/render-plan-anim-records.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 test('m612 @keyframes are captured without producing rules', () => {
@@ -45,16 +45,15 @@ test('m612 malformed @keyframes are skipped and counted, valid CSS still parses'
   assert.equal(compiled.stats.keyframesCount, 1);
 });
 
-test('m612 captured keyframes feed the resolver registry (later block wins)', () => {
+test('m612 captured keyframes feed the host keyframes provider (later block wins)', () => {
   const css = '@keyframes pulse { from { opacity: 0 } to { opacity: 1 } } @keyframes PULSE { from { opacity: 1 } to { opacity: 0 } }';
   const compiled = compileCssTextsToRules([css]);
   assert.equal(compiled.keyframes.length, 2);
-  const resolver = new StyleResolver();
-  resolver.setKeyframes(compiled.keyframes);
-  const frames = resolver.getKeyframes('pulse');
+  const lookup = keyframesLookupOf(compiled.keyframes);
+  const frames = lookup('pulse');
   assert.equal(frames.length, 2);
   assert.equal(frames[0].declarations.opacity, '1', 'later same-name block replaced earlier');
-  assert.equal(resolver.getKeyframes('missing'), null);
+  assert.equal(lookup('missing'), null);
 });
 
 test('m612 css without @keyframes keeps an empty keyframes channel', () => {

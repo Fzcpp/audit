@@ -19,7 +19,7 @@ import {
 import { mapCompilerSelectorAstToResolverAst } from '../../tools/air-compiler/rule-adapter.mjs';
 import { compileSelector } from '../../tools/air-compiler/selector-compile.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
 
 function mappedAst(selectorText) {
@@ -292,7 +292,7 @@ test('m1452 module source is pure JS (no node: imports, no TextEncoder/TextDecod
   assert.equal(/\bprocess\b/.test(code), false, 'no Node process');
 });
 
-test('m1452 decoded rules resolve with zero selector string tokenization', () => {
+test('m1452 decoded rules resolve through the style kernel with zero selector string tokenization', () => {
   const selector = mappedAst('.target[data-on="1"]:not(.off)');
   const table = {
     version: 1,
@@ -309,39 +309,63 @@ test('m1452 decoded rules resolve with zero selector string tokenization', () =>
   const rule = decoded.rules[0];
   assert.equal(typeof rule.selector, 'object');
   assert.equal(typeof rule.selectorKey, 'string');
-  // AST-only: delete metadata string fields, poison AST `text` with a selector
-  // the runtime parser rejects, and install throwing getters for any string
-  // selector property setRules must never read.
+  // AST-only: drop every metadata string field, poison the AST `text` with
+  // a selector the runtime parser rejects, and install throwing getters for
+  // any string selector property the resolve path must never read. The APR1
+  // encoder probes the optional `selectorKey` metadata once per encode (two
+  // encodes below); any read beyond those encoder probes throws, and the
+  // final read-count assertion pins that the resolution path read zero.
+  let selectorKeyReads = 0;
   const astOnly = {
     selector: { ...rule.selector, text: ':lang(en)' },
     declarations: rule.declarations,
     media: rule.media,
+    specificity: rule.specificity,
     order: rule.order,
   };
-  Object.defineProperty(astOnly, 'selectorKey', { get() { throw new Error('selector string field read'); }, enumerable: false });
-  Object.defineProperty(astOnly, 'selectorText', { get() { throw new Error('selector string field read'); }, enumerable: false });
-  const resolver = new StyleResolver();
-  resolver.setRules([astOnly]);
-  const match = {
-    tagName: 'DIV',
-    className: 'target',
-    attributes: { 'data-on': '1' },
-    childNodes: [],
-    parentNode: null,
-  };
-  const res = resolver.resolveTree(match, { viewport: { width: 800, height: 600 } });
-  const rec = decodeStyleRecordV2Fields(res.stylesV2.get(match), res.sideTablesV2);
-  assert.ok(Math.abs(rec.paint.color[1] - 0.5) < 1e-6);
-  const miss = {
-    tagName: 'DIV',
-    className: 'target off',
-    attributes: { 'data-on': '1' },
-    childNodes: [],
-    parentNode: null,
-  };
-  const resolver2 = new StyleResolver();
-  resolver2.setRules([astOnly]);
-  const missRes = resolver2.resolveTree(miss, { viewport: { width: 800, height: 600 } });
-  const missRec = decodeStyleRecordV2Fields(missRes.stylesV2.get(miss), missRes.sideTablesV2);
-  assert.ok(Math.abs(missRec.paint.color[1]) < 1e-6, 'non-matching element keeps initial color green channel');
+  Object.defineProperty(astOnly, 'selectorKey', {
+    get() {
+      selectorKeyReads += 1;
+      if (selectorKeyReads > 2) throw new Error('selector string field read');
+      return undefined;
+    },
+    enumerable: false,
+  });
+  Object.defineProperty(astOnly, 'selectorText', {
+    get() { throw new Error('selector string field read'); },
+    enumerable: false,
+  });
+  const resolver = createKernelTestHarness(encodePrecompiledRules({ version: 1, rules: [astOnly] }));
+  try {
+    const match = {
+      nodeType: 1,
+      tagName: 'DIV',
+      className: 'target',
+      attributes: { 'data-on': '1' },
+      childNodes: [],
+      parentNode: null,
+    };
+    resolver.resolveTree(match, { viewport: { width: 800, height: 600 } });
+    const rec = decodeStyleRecordV2Fields(resolver.getStyleRecordV2(match), resolver.getStyleRecordV2SideTables());
+    assert.ok(Math.abs(rec.paint.color[1] - 0.5) < 1e-6);
+    const miss = {
+      nodeType: 1,
+      tagName: 'DIV',
+      className: 'target off',
+      attributes: { 'data-on': '1' },
+      childNodes: [],
+      parentNode: null,
+    };
+    const resolver2 = createKernelTestHarness(encodePrecompiledRules({ version: 1, rules: [astOnly] }));
+    try {
+      resolver2.resolveTree(miss, { viewport: { width: 800, height: 600 } });
+      const missRec = decodeStyleRecordV2Fields(resolver2.getStyleRecordV2(miss), resolver2.getStyleRecordV2SideTables());
+      assert.ok(Math.abs(missRec.paint.color[1]) < 1e-6, 'non-matching element keeps initial color green channel');
+    } finally {
+      resolver2.dispose();
+    }
+  } finally {
+    resolver.dispose();
+  }
+  assert.equal(selectorKeyReads, 2, 'only the two APR1 encoder probes may read selectorKey');
 });

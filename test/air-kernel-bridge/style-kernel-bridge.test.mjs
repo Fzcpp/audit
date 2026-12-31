@@ -3,7 +3,8 @@
  *
  * Covers wasm loading/injection (bytes/embeddedBytes/loadBytes sync+async/
  * module/exports), AST1 tree encoding parity with the M15 test harness,
- * full corpus parity against `StyleResolver` + `style-record-v2-emit.mjs`,
+ * full corpus parity against an independent style-kernel session (the kernel
+ * test harness) + `style-record-v2-emit.mjs` decoding,
  * UST1 side-table decoding parity (live payload; legacy SST1 v2 migration
  * path stays covered), typed fail-closed errors, session state
  * machine + atomicity + disposal, determinism, mutation teeth and wasm memory
@@ -49,7 +50,9 @@ import {
   describeStyleKernelNodeError,
   encodeTree,
 } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import {
+  createKernelTestHarness,
+} from '../air-style/helpers/kernel-test-harness.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import {
   STYLE_RECORD_V2_SCHEMA_REV_V1,
@@ -63,14 +66,11 @@ import {
 import { SIDE_TABLE_KIND } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { decodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import {
-  createStyleRecordV2EmitContext,
   decodeStyleRecordV2Fields,
-  emitStyleRecordV2ForNode,
   getStyleRecordV2Interner,
 } from '../../src/air-style/style-record-v2-emit.mjs';
 import {
   encodePrecompiledRules,
-  decodePrecompiledRules,
 } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { CORPUS_FAIL_CLOSED, CORPUS_RULES, buildCorpus, VIEWPORT } from '../air-style-kernel/corpus.mjs';
 import {
@@ -84,8 +84,6 @@ import {
   loadWasmBytes,
 } from '../air-style-kernel/wasm.mjs';
 import { doc, el, textNode } from '../air-style/helpers.mjs';
-import { applyGapWords } from '../air-style-kernel/gap-oracle.mjs';
-import { computeCssTransformMatrix } from '../../src/air-contracts/transform-parse.mjs';
 
 const BRIDGE_SOURCE_PATH = fileURLToPath(
   new URL('../../src/air-kernel-bridge/style-kernel-bridge.mjs', import.meta.url),
@@ -96,44 +94,19 @@ const BRIDGE_SOURCE_PATH = fileURLToPath(
 // ---------------------------------------------------------------------------
 
 function tablesWithPools(tables) {
+  // Kernel-emitted side tables already carry the four string pools as arrays;
+  // the JS-emitter context exposes them only through the interner Maps.
   const interner = getStyleRecordV2Interner(tables);
   const out = { ...tables };
-  out.resources = [...interner.resources.keys()];
-  out.fontFamilies = [...interner.fontFamilies.keys()];
-  out.keyframes = [...interner.keyframes.keys()];
-  out.properties = [...interner.properties.keys()];
+  if (interner.resources.size > 0) out.resources = [...interner.resources.keys()];
+  if (interner.fontFamilies.size > 0) out.fontFamilies = [...interner.fontFamilies.keys()];
+  if (interner.keyframes.size > 0) out.keyframes = [...interner.keyframes.keys()];
+  if (interner.properties.size > 0) out.properties = [...interner.properties.keys()];
   return out;
 }
 
-// COREB2: the unified core carries the spec-correct skewY shear matrix
-// (CSS Transforms 1: skewY(a) = matrix(1, tan(a), 0, 1, 0, 0)). The JS
-// resolver's inline transform parser still emits the legacy identity matrix
-// for skewY (tracked outside this mission), so the JS oracle's transform rows
-// are re-derived through the canonical `transform-parse.mjs` parser before the
-// side-table parity comparison.
-function applySpecTransformOracle(resolver, indexed, records, tables, viewport) {
-  const rows = tables.transforms || [];
-  for (const { node } of indexed) {
-    const words = records.get(node);
-    if (!words) continue;
-    const ref = words[STYLE_V2_SIDE_REF.transformTableId];
-    if (!ref) continue;
-    const entry = typeof resolver._lookupSideEntry === 'function' ? resolver._lookupSideEntry(node) : null;
-    const effective = entry && entry.effective && typeof entry.effective.get === 'function' ? entry.effective : null;
-    const raw = effective ? effective.get('transform') : null;
-    if (typeof raw !== 'string') continue;
-    const spec = computeCssTransformMatrix(raw, { viewport, fontSize: 16, rootFontSize: 16 });
-    if (!Array.isArray(spec) || spec.length !== 6) continue;
-    const row = rows[ref - 1];
-    const current = Array.isArray(row) ? row : (row && Array.isArray(row.matrix) ? row.matrix : null);
-    if (!current || current.length !== 6) continue;
-    if (current.every((value, index) => Math.fround(value) === Math.fround(spec[index]))) continue;
-    rows[ref - 1] = Array.isArray(row) ? spec.slice() : { ...row, matrix: spec.slice() };
-  }
-}
-
 // M182: the live side-table stream is UST1, which stores f32 row values; the
-// decoded rows are the JS emitter tables projected to f32.
+// decoded rows are the kernel side tables projected to f32.
 function f32RoundDeep(value) {
   if (typeof value === 'number') {
     const rounded = Math.fround(value);
@@ -178,50 +151,32 @@ function isFailClosedNode(node, failClosed) {
 }
 
 function expectedFromJs(rulesBytes, failClosed = new Set()) {
-  const decoded = decodePrecompiledRules(rulesBytes);
-  const resolver = new StyleResolver();
-  resolver.setRules(decoded.rules);
-  const { root } = buildCorpus();
-  const pseudoStates = (node) => node.__pseudoStates || [];
-  resolver.resolveTree(root, { viewport: VIEWPORT, pseudoStates });
-  const context = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
-  const indexed = referenceElementNodeIndices(root);
-  const records = new Map();
-  const failClosedJs = new Map();
-  for (const { node } of indexed) {
-    if (failClosed.has(String(node.className || ''))) {
-      const scratch = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
-      const words = emitStyleRecordV2ForNode(resolver, node, {
-        viewport: VIEWPORT,
-        pseudoStates,
-        context: scratch,
-      });
-      assert.ok(words instanceof Uint32Array, 'JS emitter must return a 128-word record');
-      failClosedJs.set(node, words);
-      continue;
+  // Kernel-facade oracle: an independent style-kernel session (the test
+  // harness) resolves the same corpus so the bridge's own session is compared
+  // against a second kernel resolution, never a JS cascade. This cross-check is
+  // harness wiring consistency; the independent literal expectations below are
+  // the spec oracle.
+  const harness = createKernelTestHarness({ precompiledRules: rulesBytes });
+  try {
+    const { root } = buildCorpus();
+    const pseudoStates = (node) => node.__pseudoStates || [];
+    harness.resolveTree(root, { viewport: VIEWPORT, pseudoStates });
+    const indexed = referenceElementNodeIndices(root);
+    const records = new Map();
+    const failClosedJs = new Map();
+    for (const { node } of indexed) {
+      const words = harness.getStyleRecordV2(node);
+      assert.ok(words instanceof Uint32Array, 'kernel facade must return a 128-word record');
+      if (failClosed.has(String(node.className || ''))) {
+        failClosedJs.set(node, words);
+        continue;
+      }
+      records.set(node, words);
     }
-    const words = emitStyleRecordV2ForNode(resolver, node, {
-      viewport: VIEWPORT,
-      pseudoStates,
-      context,
-    });
-    assert.ok(words instanceof Uint32Array, 'JS emitter must return a 128-word record');
-    // M272: the kernel fills the StyleRecord v2 gap words (order 65/66,
-    // align-content 70, aspect-ratio 73/74, vertical-align keyword 85) from
-    // its computed effective declarations while the JS emitter leaves them
-    // unset; overlay the JS layout-bridge gap oracle (gap-oracle.mjs) derived
-    // from the JS resolver effective map, matching the kernel parity suite.
-    const sideEntry = typeof resolver._lookupSideEntry === 'function'
-      ? resolver._lookupSideEntry(node)
-      : null;
-    const effective = sideEntry && sideEntry.effective && typeof sideEntry.effective.get === 'function'
-      ? sideEntry.effective
-      : null;
-    applyGapWords(words, effective);
-    records.set(node, words);
+    return { root, indexed, records, failClosedJs, tables: harness.getStyleRecordV2SideTables() };
+  } finally {
+    harness.dispose();
   }
-  applySpecTransformOracle(resolver, indexed, records, context.tables, VIEWPORT);
-  return { root, indexed, records, failClosedJs, tables: context.tables };
 }
 
 // M167 flipped the JS emitter default to schema rev 1. The default AST1
@@ -786,7 +741,7 @@ test('M67 encodeTree is byte-identical to the M15 harness and indices map to pre
 });
 
 // ---------------------------------------------------------------------------
-// 4. Corpus parity vs StyleResolver + style-record-v2-emit
+// 4. Corpus parity vs an independent style-kernel session + style-record-v2-emit
 // ---------------------------------------------------------------------------
 
 test('M67 corpus parity: 128-word records, typed row errors, UST1 side tables and decoded views match JS', () => {

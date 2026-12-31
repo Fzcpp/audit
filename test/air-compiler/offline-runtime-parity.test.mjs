@@ -13,10 +13,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 
-import { matchesMedia } from '../../src/air-style/resolver.mjs';
+import { matchesMedia } from '../../src/air-style/media-query.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { parseColor } from '../../src/air-style/values.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
@@ -294,8 +294,7 @@ function collectElements(root) {
 }
 
 function resolveAll(rules, scenario, viewport) {
-  const resolver = new StyleResolver();
-  resolver.setRules(rules);
+  const resolver = createKernelTestHarness(rules);
   const result = resolver.resolveTree(scenario.root, {
     viewport,
     pseudoStates: scenario.pseudoStates,
@@ -308,19 +307,24 @@ function assertRecordsMatch(rulesA, rulesB, viewport, label) {
   const scenarioB = buildScenario();
   const resA = resolveAll(rulesA, scenarioA, viewport);
   const resB = resolveAll(rulesB, scenarioB, viewport);
-  const elementsA = collectElements(scenarioA.root);
-  const elementsB = collectElements(scenarioB.root);
-  assert.equal(elementsA.length, elementsB.length, `${label}: element count`);
-  for (let i = 0; i < elementsA.length; i += 1) {
-    const recA = resA.result.stylesV2.get(elementsA[i]);
-    const recB = resB.result.stylesV2.get(elementsB[i]);
-    assert.ok(recA, `${label}: missing runtime record for element ${i}`);
-    assert.ok(recB, `${label}: missing precompiled record for element ${i}`);
-    assert.deepEqual(
-      new Uint8Array(recA.buffer),
-      new Uint8Array(recB.buffer),
-      `${label}: StyleRecord mismatch at element ${i} (${elementsA[i].tagName}.${elementsA[i].className})`,
-    );
+  try {
+    const elementsA = collectElements(scenarioA.root);
+    const elementsB = collectElements(scenarioB.root);
+    assert.equal(elementsA.length, elementsB.length, `${label}: element count`);
+    for (let i = 0; i < elementsA.length; i += 1) {
+      const recA = resA.resolver.getStyleRecordV2(elementsA[i]);
+      const recB = resB.resolver.getStyleRecordV2(elementsB[i]);
+      assert.ok(recA, `${label}: missing runtime record for element ${i}`);
+      assert.ok(recB, `${label}: missing precompiled record for element ${i}`);
+      assert.deepEqual(
+        Array.from(recA),
+        Array.from(recB),
+        `${label}: StyleRecord mismatch at element ${i} (${elementsA[i].tagName}.${elementsA[i].className})`,
+      );
+    }
+  } finally {
+    resA.resolver.dispose();
+    resB.resolver.dispose();
   }
   return resB;
 }
@@ -449,8 +453,8 @@ test('m1452 modern colors keep full parseColor precision (no 8-bit quantization)
     diagnostics: adapted.diagnostics,
   }));
   const scenario = buildScenario();
-  const { result } = resolveAll(decoded.rules, scenario, { width: 800, height: 600 });
-  const rec = (node) => result.stylesV2.get(node);
+  const { resolver } = resolveAll(decoded.rules, scenario, { width: 800, height: 600 });
+  const rec = (node) => resolver.getStyleRecordV2(node);
 
   const cardColor = readColor(rec(scenario.nodes.card), STYLE_U32.COLOR_R);
   for (let i = 0; i < 3; i += 1) {
@@ -503,8 +507,8 @@ test('m1452 standard corpus: explicit cascade, specificity, selector and media e
 
   // Viewport 800x600: media queries in range, hover button pseudo state.
   const scenario = buildScenario();
-  const { result } = resolveAll(decoded.rules, scenario, { width: 800, height: 600 });
-  const rec = (node) => result.stylesV2.get(node);
+  const { resolver } = resolveAll(decoded.rules, scenario, { width: 800, height: 600 });
+  const rec = (node) => resolver.getStyleRecordV2(node);
   const note = rec(scenario.nodes.note);
   assert.equal(readV2(note, STYLE_U32.Z_INDEX), 2, ':is() max specificity must beat .zhost and :where()');
   assert.ok(Math.abs(readV2(note, STYLE_U32.OPACITY) - 0.4) < 1e-6);
@@ -546,24 +550,24 @@ test('m1452 standard corpus: explicit cascade, specificity, selector and media e
 
   // Viewport 500x600: media (min-width: 600px) rules do not apply.
   const scenarioSmall = buildScenario();
-  const small = resolveAll(decoded.rules, scenarioSmall, { width: 500, height: 600 }).result;
-  const mediaSmall = readColor(small.stylesV2.get(scenarioSmall.nodes.mediaBox), STYLE_U32.COLOR_R);
+  const smallRes = resolveAll(decoded.rules, scenarioSmall, { width: 500, height: 600 }).resolver;
+  const mediaSmall = readColor(smallRes.getStyleRecordV2(scenarioSmall.nodes.mediaBox), STYLE_U32.COLOR_R);
   for (let i = 0; i < 3; i += 1) {
     assert.ok(Math.abs(mediaSmall[i] - [0x12, 0x34, 0x56][i] / 255) < 1e-6, `media color@500 ch${i}`);
   }
-  assert.ok(Math.abs(readV2(small.stylesV2.get(scenarioSmall.nodes.mediaBox), STYLE_U32.OPACITY) - 1) < 1e-6);
-  const crossSmall = readColor(small.stylesV2.get(scenarioSmall.nodes.cross), STYLE_U32.COLOR_R);
+  assert.ok(Math.abs(readV2(smallRes.getStyleRecordV2(scenarioSmall.nodes.mediaBox), STYLE_U32.OPACITY) - 1) < 1e-6);
+  const crossSmall = readColor(smallRes.getStyleRecordV2(scenarioSmall.nodes.cross), STYLE_U32.COLOR_R);
   assert.ok(Math.abs(crossSmall[0] - 0x22 / 255) < 1e-6, 'sheet2 base wins at 500');
 
   // Viewport 1000x600: min-width matches, max-width 900 does not.
   const scenarioWide = buildScenario();
-  const wide = resolveAll(decoded.rules, scenarioWide, { width: 1000, height: 600 }).result;
-  const mediaWide = readColor(wide.stylesV2.get(scenarioWide.nodes.mediaBox), STYLE_U32.COLOR_R);
+  const wideRes = resolveAll(decoded.rules, scenarioWide, { width: 1000, height: 600 }).resolver;
+  const mediaWide = readColor(wideRes.getStyleRecordV2(scenarioWide.nodes.mediaBox), STYLE_U32.COLOR_R);
   for (let i = 0; i < 3; i += 1) {
     assert.ok(Math.abs(mediaWide[i] - [0x12, 0x34, 0x56][i] / 255) < 1e-6, `media color@1000 ch${i}`);
   }
-  assert.ok(Math.abs(readV2(wide.stylesV2.get(scenarioWide.nodes.mediaBox), STYLE_U32.OPACITY) - 1) < 1e-6);
-  const crossWide = readColor(wide.stylesV2.get(scenarioWide.nodes.cross), STYLE_U32.COLOR_R);
+  assert.ok(Math.abs(readV2(wideRes.getStyleRecordV2(scenarioWide.nodes.mediaBox), STYLE_U32.OPACITY) - 1) < 1e-6);
+  const crossWide = readColor(wideRes.getStyleRecordV2(scenarioWide.nodes.cross), STYLE_U32.COLOR_R);
   assert.ok(Math.abs(crossWide[0] - 0x33 / 255) < 1e-6, 'sheet2 screen and (min-width: 600px) wins at 1000');
 });
 
@@ -608,7 +612,7 @@ test('m1452 unsupported selectors are never silently dropped: diagnostics match 
   }));
   assert.deepEqual(decoded.diagnostics, adapted.diagnostics);
 
-  // Both resolvers agree on the surviving rules (including the recovered .ok
+  // Both pipelines agree on the surviving rules (including the recovered .ok
   // branch) and on the unmatched .a element.
   const viewport = { width: 800, height: 600 };
   const scenarioA = unsupportedScenario();
@@ -619,15 +623,15 @@ test('m1452 unsupported selectors are never silently dropped: diagnostics match 
   const elsB = collectElements(scenarioB.root);
   assert.equal(elsA.length, elsB.length);
   for (let i = 0; i < elsA.length; i += 1) {
-    const recA = resA.result.stylesV2.get(elsA[i]);
-    const recB = resB.result.stylesV2.get(elsB[i]);
+    const recA = resA.resolver.getStyleRecordV2(elsA[i]);
+    const recB = resB.resolver.getStyleRecordV2(elsB[i]);
     assert.deepEqual(
-      new Uint8Array(recA.buffer),
-      new Uint8Array(recB.buffer),
+      Array.from(recA),
+      Array.from(recB),
       `unsupported corpus StyleRecord mismatch at element ${i}`,
     );
   }
-  const okRec = resB.result.stylesV2.get(scenarioB.nodes.ok);
+  const okRec = resB.resolver.getStyleRecordV2(scenarioB.nodes.ok);
   const okColor = readColor(okRec, STYLE_U32.COLOR_R);
   assert.ok(Math.abs(okColor[0] - 1 / 255) < 1e-6);
   assert.ok(Math.abs(okColor[1] - 2 / 255) < 1e-6);

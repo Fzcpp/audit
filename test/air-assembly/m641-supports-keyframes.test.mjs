@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { parseCssTextToRules } from '../../src/air-assembly/css-text.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { parseKeyframes } from '../../src/air-style/values.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
@@ -106,15 +106,18 @@ test('m641 compileCssTextsToRules counts @supports-nested keyframes', () => {
 
 test('m641 resolver normalizes -o- animation/transition properties', () => {
   const a = el('div', { className: 'a' });
-  const r = new StyleResolver();
-  r.setRules([{
+  const r = createKernelTestHarness([{
     selector: '.a',
     declarations: { '-o-animation': 'pop 1s', '-o-animation-duration': '5s', '-o-transition': 'opacity 2s' },
   }]);
-  r.resolveTree(doc([a]), { viewport: VP });
-  const style = r.getAnimationStyle(a);
-  assert.equal(style.animations.name, 'pop');
-  assert.equal(style.animations.duration, 5);
-  assert.equal(style.transitions.property, 'opacity');
-  assert.equal(style.transitions.duration, 2);
+  try {
+    r.resolveTree(doc([a]), { viewport: VP });
+    const style = r.getAnimationStyle(a);
+    assert.equal(style.animations.name, 'pop');
+    assert.equal(style.animations.duration, 5);
+    assert.equal(style.transitions.property, 'opacity');
+    assert.equal(style.transitions.duration, 2);
+  } finally {
+    r.dispose();
+  }
 });

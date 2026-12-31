@@ -32,10 +32,8 @@ import {
   inspectStyleKernelContentExports,
   readStyleKernelContentTable,
 } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import {
-  decodePrecompiledRules,
   encodePrecompiledRules,
 } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { doc, el, textNode } from '../air-style/helpers.mjs';
@@ -559,25 +557,19 @@ test('M264 real content-info wasm: bridge.resolve exposes decoded contentRows ma
   const result = bridge.resolve(rulesBytes, treeBytes);
   assert.equal(result.nodeCount, 8, 'doc + 6 elements + 1 text node');
 
-  // JS oracle: per-node contentInfo from the element cache, null elsewhere.
-  const decoded = decodePrecompiledRules(rulesBytes);
-  const jsResolver = new StyleResolver();
-  jsResolver.setRules(decoded.rules);
-  jsResolver.resolveTree(root, { viewport: VIEWPORT });
-  const expectedRows = new Array(result.nodeCount).fill(null);
-  const walk = (node, index) => {
-    let next = index + 1;
-    const isElement = node.nodeType === 1
-      || (typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#');
-    if (isElement) {
-      const entry = jsResolver._cache.get(node);
-      const info = entry ? entry.contentInfo : null;
-      expectedRows[index] = info ? { ...info, unsupported: [...info.unsupported] } : null;
-    }
-    for (const child of node.childNodes || []) next = walk(child, next);
-    return next;
-  };
-  assert.equal(walk(root, 0), result.nodeCount);
+  // CSS Content spec literal expectations: one SCT1 row per element (null for
+  // the document and text nodes), content keywords preserved verbatim,
+  // attr()/counter() marked unsupported, escapes decoded.
+  const expectedRows = [
+    null,
+    { kind: 'string', raw: '"ELEM"', text: 'ELEM', unsupported: [] },
+    { kind: 'none', raw: 'none', text: '', unsupported: [] },
+    { kind: 'normal', raw: 'normal', text: '', unsupported: [] },
+    { kind: 'unsupported', raw: 'attr(data-x)', text: '', unsupported: ['attr'] },
+    { kind: 'unsupported', raw: 'counter(item)', text: '', unsupported: ['counter'] },
+    null,
+    { kind: 'string', raw: '"\\2022 •"', text: '\u2022\u2022', unsupported: [] },
+  ];
 
   assert.deepEqual(result.contentRows, expectedRows);
   assert.equal(result.contentRows[0], null, 'document row absent');

@@ -18,7 +18,7 @@ import {
 } from '../../tools/air-compiler/rule-adapter.mjs';
 import { compileSelector } from '../../tools/air-compiler/selector-compile.mjs';
 import { extractRulesFromPage } from '../../tools/air-compiler/css-extract.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { parseColor } from '../../src/air-style/values.mjs';
 import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
 
@@ -33,11 +33,15 @@ function makeNode(className) {
 }
 
 function resolveColor(rules, className) {
-  const resolver = new StyleResolver();
-  resolver.setRules(rules);
-  const node = makeNode(className);
-  const rec = resolver.resolveTree(node, { viewport: { width: 800, height: 600 } }).stylesV2.get(node);
-  return decodeStyleRecordV2Fields(rec).paint.color;
+  const resolver = createKernelTestHarness(rules);
+  try {
+    const node = makeNode(className);
+    resolver.resolveTree(node, { viewport: { width: 800, height: 600 } });
+    const rec = resolver.getStyleRecordV2(node);
+    return decodeStyleRecordV2Fields(rec, resolver.getStyleRecordV2SideTables()).paint.color;
+  } finally {
+    resolver.dispose();
+  }
 }
 
 function compilerRule(overrides = {}) {
@@ -198,9 +202,9 @@ test('m621/m1452 skips runtime-inexpressible selectors with structured diagnosti
   assert.equal(stats.diagnosticCount, 4);
   assert.equal(stats.mappedSelectorAstCount, 6);
   assert.equal(stats.fallbackSelectorParseCount, 0);
-  // The surviving rule feeds setRules without throwing.
-  const resolver = new StyleResolver();
-  resolver.setRules(rules);
+  // The surviving rule encodes into the kernel rule table without throwing.
+  const resolver = createKernelTestHarness(rules);
+  resolver.dispose();
 });
 
 test('m1452 drops only unsupported selector-list branches, keeping valid siblings', () => {
@@ -224,11 +228,15 @@ test('m1452 drops only unsupported selector-list branches, keeping valid sibling
   assert.equal(stats.outputRuleCount, 1);
   assert.equal(stats.skippedRuleCount, 0);
   assert.equal(stats.droppedBranchCount, 1);
-  const resolver = new StyleResolver();
-  resolver.setRules(rules);
-  const node = { tagName: 'H2', className: '', childNodes: [], parentNode: null, attributes: {} };
-  const rec = resolver.resolveTree(node, { viewport: { width: 800, height: 600 } }).stylesV2.get(node);
-  assert.ok(rec);
+  const resolver = createKernelTestHarness(rules);
+  try {
+    const node = { nodeType: 1, tagName: 'H2', className: '', childNodes: [], parentNode: null, attributes: {} };
+    resolver.resolveTree(node, { viewport: { width: 800, height: 600 } });
+    const rec = resolver.getStyleRecordV2(node);
+    assert.ok(rec);
+  } finally {
+    resolver.dispose();
+  }
 });
 
 test('m1452 maps compiler selectorAst directly without re-parsing selectorKey text', () => {
@@ -242,17 +250,24 @@ test('m1452 maps compiler selectorAst directly without re-parsing selectorKey te
   assert.equal(stats.mappedSelectorAstCount, 1);
   assert.equal(stats.fallbackSelectorParseCount, 0);
   assert.equal(rules[0].selector.selectors[0].parts[0].simples[0].name, 'ok');
-  const resolver = new StyleResolver();
-  resolver.setRules(rules);
-  const ok = { tagName: 'DIV', className: 'ok', childNodes: [], parentNode: null, attributes: {} };
-  const ast = resolver.resolveTree(ok, { viewport: { width: 800, height: 600 } }).stylesV2.get(ok);
-  assert.ok(ast);
-  const miss = { tagName: 'DIV', className: 'nope', childNodes: [], parentNode: null, attributes: {} };
-  const resolver2 = new StyleResolver();
-  resolver2.setRules(rules);
-  const missRec = resolver2.resolveTree(miss, { viewport: { width: 800, height: 600 } }).stylesV2.get(miss);
-  // UA default color (black) rather than .ok's #112233.
-  assert.ok(Math.abs(decodeStyleRecordV2Fields(missRec).paint.color[0]) < 1e-6);
+  const resolver = createKernelTestHarness(rules);
+  try {
+    const ok = { nodeType: 1, tagName: 'DIV', className: 'ok', childNodes: [], parentNode: null, attributes: {} };
+    resolver.resolveTree(ok, { viewport: { width: 800, height: 600 } });
+    assert.ok(resolver.getStyleRecordV2(ok));
+    const miss = { nodeType: 1, tagName: 'DIV', className: 'nope', childNodes: [], parentNode: null, attributes: {} };
+    const resolver2 = createKernelTestHarness(rules);
+    try {
+      resolver2.resolveTree(miss, { viewport: { width: 800, height: 600 } });
+      const missRec = resolver2.getStyleRecordV2(miss);
+      // UA default color (black) rather than .ok's #112233.
+      assert.ok(Math.abs(decodeStyleRecordV2Fields(missRec).paint.color[0]) < 1e-6);
+    } finally {
+      resolver2.dispose();
+    }
+  } finally {
+    resolver.dispose();
+  }
 });
 
 test('m1452 mapCompilerSelectorAstToResolverAst mirrors runtime AST shapes', () => {
