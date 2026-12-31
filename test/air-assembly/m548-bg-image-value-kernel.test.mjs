@@ -28,15 +28,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import {
-  parseBackgroundPosition,
-  parseBackgroundSize,
-  parseGradient,
-  parseLength,
-  parseObjectPosition,
-  resolveLength,
-  splitValueTokens,
-} from '../../src/air-style/values.mjs';
+import { splitValueTokens } from '../../src/air-style/value-tokenize.mjs';
 import {
   createValueCoreAdapter,
   getValueCoreAdapterProvider,
@@ -68,6 +60,9 @@ const WASM_URL = new URL(
 );
 const wasmBytes = readFileSync(WASM_URL);
 const realExports = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {}).exports;
+// Independent kernel adapter used only as the expected-value source inside
+// tests (never as a src fallback): real dist-v5 exports, not the bound provider.
+const oracleAdapter = createValueCoreAdapter({ exports: realExports, memory: realExports.memory });
 
 const EPS = 1e-5;
 
@@ -310,7 +305,7 @@ function runCase(entry) {
   }
 }
 
-// Test-side values.mjs oracle for image-resources object-position geometry
+// Test-side kernel oracle for image-resources object-position geometry
 // (production image-resources.mjs is kernel-only since M565; this oracle is
 // used ONLY as an expected-value source inside tests, never as a src fallback).
 const POSITION_KEYWORDS = new Set(['left', 'right', 'top', 'bottom', 'center', 'start', 'end']);
@@ -331,7 +326,7 @@ function oracleKeywordPercent(keyword, axis) {
 function oracleLengthSpec(len, freeSpace) {
   if (!len || len.unit === 'auto' || len.unit === 'none') return null;
   if (len.unit === '%') return { percent: len.value / 100 };
-  const resolved = resolveLength(len, { percentBase: freeSpace, viewport: { width: 0, height: 0 } });
+  const resolved = oracleAdapter.resolveLength(len, { percentBase: freeSpace, viewport: { width: 0, height: 0 } });
   return resolved === null || !Number.isFinite(resolved) ? null : { px: resolved };
 }
 
@@ -342,7 +337,7 @@ function oracleAxisSpec(token, axis, freeSpace) {
     const pct = oracleKeywordPercent(lower, axis);
     return pct === null ? null : { percent: pct };
   }
-  return oracleLengthSpec(parseLength(text), freeSpace);
+  return oracleLengthSpec(oracleAdapter.parseLength(text), freeSpace);
 }
 
 function oracleEdgeSpec(keyword, axis, offsetLen, freeSpace) {
@@ -379,7 +374,7 @@ function oracleSpecsFromCanonical(canonical, freeX, freeY) {
     let spec = oracleAxisSpec(keyword, axis, free);
     let consumed = 1;
     if (spec && i + 1 < tokens.length) {
-      const offsetLen = parseLength(tokens[i + 1]);
+      const offsetLen = oracleAdapter.parseLength(tokens[i + 1]);
       if (offsetLen && offsetLen.unit !== 'auto' && offsetLen.unit !== 'none') {
         spec = oracleEdgeSpec(keyword, axis, offsetLen, free);
         consumed = 2;
@@ -411,13 +406,13 @@ function oracleSpecForComponent(raw, axis, freeSpace) {
   if (parts.length !== 1) {
     const edge = parts[0] ? parts[0].trim().toLowerCase() : '';
     if (parts.length === 2 && oracleKeywordPercent(edge, axis) !== null) {
-      const offsetLen = parseLength(parts[1]);
+      const offsetLen = oracleAdapter.parseLength(parts[1]);
       if (!offsetLen || offsetLen.unit === 'auto' || offsetLen.unit === 'none') return 'invalid';
       return oracleEdgeSpec(edge, axis, offsetLen, freeSpace) || 'invalid';
     }
     return 'invalid';
   }
-  const len = parseLength(parts[0]);
+  const len = oracleAdapter.parseLength(parts[0]);
   if (!len || len.unit === 'auto' || len.unit === 'none') return 'invalid';
   return oracleLengthSpec(len, freeSpace) || 'invalid';
 }
@@ -440,7 +435,7 @@ function oracleObjectPositionOffsets(position, cw, ch, iw, ih) {
       .map((t) => (t === undefined || t === null ? '' : String(t)))
       .filter((t) => t.trim() !== '');
     if (tokens.length === 0) return fallback;
-    const canonical = parseBackgroundPosition(tokens.join(' '));
+    const canonical = oracleAdapter.parseBackgroundPosition(tokens.join(' '));
     specs = canonical === null ? null : oracleSpecsFromCanonical(canonical, freeX, freeY);
   } else if (typeof position === 'object') {
     const xRaw = position.x !== undefined ? position.x : position[0];
@@ -455,7 +450,7 @@ function oracleObjectPositionOffsets(position, cw, ch, iw, ih) {
   } else if (typeof position === 'string') {
     const trimmed = position.trim();
     if (!trimmed) return fallback;
-    const canonical = parseBackgroundPosition(trimmed);
+    const canonical = oracleAdapter.parseBackgroundPosition(trimmed);
     specs = canonical === null ? null : oracleSpecsFromCanonical(canonical, freeX, freeY);
   } else {
     return fallback;
@@ -739,18 +734,42 @@ test('M548 routing: inner parseLength calls and canonical memo bypass route thro
   assertParity(geomBound, geomUnbound, 'resolveLayerImageGeometry');
 });
 
-test('M548 adapter drop-in surface: parseObjectPosition and parseGradient shapes match values.mjs', () => {
-  // Neither target file calls values.mjs parseObjectPosition or parseGradient directly
-  // (object-position offsets need 4-value <position> via parseBackgroundPosition, and
-  // gradient layers stay in parseBackgroundImageLayers); verify the adapter methods
-  // themselves on the same wasm module for the documented drop-in contract.
+test('M548 adapter surface: parseObjectPosition canonical text and parseGradient records (CSS literals)', () => {
+  // Neither target file calls adapter parseObjectPosition or parseGradient
+  // directly (object-position offsets need 4-value <position> via
+  // parseBackgroundPosition, and gradient layers stay in
+  // parseBackgroundImageLayers); verify the adapter methods themselves on the
+  // same wasm module against hand-written CSS spec literals.
   const adapter = createValueCoreAdapter({ exports: realExports, memory: realExports.memory });
-  for (const text of ['left top', 'center', '20% 30%', '10px 20px', 'left 10px', 'bogus value']) {
-    assert.deepEqual(adapter.parseObjectPosition(text), parseObjectPosition(text), `parseObjectPosition(${text})`);
+  const canonicalObjectPositions = [
+    ['left top', 'left top'],
+    ['center', 'center center'],
+    ['20% 30%', '20% 30%'],
+    ['10px 20px', '10px 20px'],
+    ['left 10px', 'left 10px'],
+    ['bogus value', null],
+  ];
+  for (const [text, expected] of canonicalObjectPositions) {
+    assert.deepEqual(adapter.parseObjectPosition(text), expected, `parseObjectPosition(${text})`);
   }
-  for (const text of ['linear-gradient(red, blue)', 'linear-gradient(45deg, red 10%, blue 90%)', 'radial-gradient(circle, red, blue)', 'not-a-gradient']) {
-    assertParity(adapter.parseGradient(text), parseGradient(text), `parseGradient(${text})`);
-  }
+  const red = { r: 1, g: 0, b: 0, a: 1 };
+  const blue = { r: 0, g: 0, b: 1, a: 1 };
+  assertParity(
+    adapter.parseGradient('linear-gradient(red, blue)'),
+    { type: 'linear', angle: null, stops: [{ color: red, position: null }, { color: blue, position: null }] },
+    'parseGradient(linear-gradient(red, blue))',
+  );
+  assertParity(
+    adapter.parseGradient('linear-gradient(45deg, red 10%, blue 90%)'),
+    { type: 'linear', angle: 45, stops: [{ color: red, position: 0.1 }, { color: blue, position: 0.9 }] },
+    'parseGradient(linear-gradient(45deg, red 10%, blue 90%))',
+  );
+  assertParity(
+    adapter.parseGradient('radial-gradient(circle, red, blue)'),
+    { type: 'radial', descriptor: 'circle', stops: [{ color: red, position: null }, { color: blue, position: null }] },
+    'parseGradient(radial-gradient(circle, red, blue))',
+  );
+  assert.equal(adapter.parseGradient('not-a-gradient'), null, 'parseGradient rejects non-gradient text');
 });
 
 test('M548 fail-closed: status 11 on parseBackgroundPosition raises ValueCoreAdapterError (no fallback, no cache hit)', () => {
@@ -854,7 +873,7 @@ test('M548 fail-closed: status 11 or throw on parseLength raises ValueCoreAdapte
 
 test('M548 cleanup: provider restored to bound adapter between tests and pre-test value after all tests', () => {
   assert.equal(getValueCoreAdapterProvider(), boundCoreAdapter);
-  assert.equal(typeof parseBackgroundPosition, 'function');
-  assert.equal(typeof parseBackgroundSize, 'function');
-  assert.equal(typeof parseLength, 'function');
+  assert.equal(typeof boundCoreAdapter.parseBackgroundPosition, 'function');
+  assert.equal(typeof boundCoreAdapter.parseBackgroundSize, 'function');
+  assert.equal(typeof boundCoreAdapter.parseLength, 'function');
 });
