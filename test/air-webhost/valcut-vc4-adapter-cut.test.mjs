@@ -1,8 +1,8 @@
 // M163 VALCUT VC4: rust-layout evaluateCalc and the computed-style value
 // helpers (resolveVars / resolveLength / animation + transition shorthand
 // serialization) run exclusively through the bound value-core kernel adapter
-// (ADR-030/033). No values.mjs fallback exists: an unbound adapter throws a
-// typed ValueCoreAdapterError, and typed kernel faults propagate instead of
+// (ADR-030/033). No JS value-oracle fallback exists: an unbound adapter throws
+// a typed ValueCoreAdapterError, and typed kernel faults propagate instead of
 // degrading into null / defaults.
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
