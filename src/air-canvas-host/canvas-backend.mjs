@@ -189,8 +189,8 @@
 //   clip the blurred halo. With enhanceContext, shadowColor is tracked
 //   alongside shadowBlur/shadowOffsetX/Y (seeded from the host; any
 //   non-empty string write forwards verbatim — the host parser owns CSS
-//   color validity, so hsl()/lab()/color() glow forms the local alpha
-//   helper doesn't classify are never dropped here — while non-string
+//   color validity, so CSS color strings are never gated on the alpha
+//   helper's parse verdict here — while non-string
 //   and '' writes are ignored per CSSOM, leaving the previous color
 //   untouched), saved/restored with the stack, and written back to the
 //   host on restore so tracked and host state stay in sync even with
@@ -222,8 +222,8 @@
 //   throws, never paints.
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
-import { parseColor as parseCanonicalColor } from '../air-style/values.mjs';
 import {
+  VALUE_CORE_ADAPTER_ERROR,
   ValueCoreAdapterError,
   resolveValueCoreAdapter,
 } from '../air-style/value-core-adapter.mjs';
@@ -257,57 +257,40 @@ export function shadowHaloExtent(shadowBlur) {
   return 3 * shadowBlurSigma(shadowBlur);
 }
 
-// Parse a CSS color's alpha channel for the enhanced shadowColor tracker.
-// Returns the alpha in [0, 1] for every color the canonical parser
-// (air-style/values.mjs parseColor, M1464 single owner) resolves —
-// hex, rgb()/rgba() comma and space/slash, hsl()/hsla(), hwb(),
-// lab()/lch()/oklab()/oklch(), color(srgb ...), color-mix in
-// srgb/srgb-linear, transparent and the canonical named subset —
-// plus the backend's transparent sentinels ('' / 'transparent' /
-// rgba(0,0,0,0) / #00000000, mirroring contextHasShadowOrFilter).
-// Opaque named colors outside the canonical subset and every other
-// plain identifier (currentColor / system keyword) return 1: the host
-// parser owns that verdict. Anything else unparseable (hostile
-// toString, non-string, malformed) returns NaN so callers apply the
-// spec ignore rule instead of guessing. Alpha is reported exactly as
-// written — never forced to 1 — because the shadow composites
-// source-over with this alpha (a forced 1 would double-brighten
-// light glow colors). #rgb/#rgba 4-digit hex alpha keeps the
-// historical nibble/15 reading (canonical hex duplicates nibbles to
-// /255, i.e. 8/15 for #0ff8; both forms agree to <1e-12 there but the
-// tracker historically reported a/15, so that branch stays local).
-// M535: when a value-core adapter provider is bound, the canonical parse
-// below goes through the Rust values-parse kernel (`air_style_value_parse_color`)
-// and only the kernel's `a` channel is consumed (the adapter `{ r, g, b, a }`
-// record matches the canonical oracle shape field-for-field, so no array
-// conversion is needed here). Kernel failures (typed ValueCoreAdapterError:
-// status 11/12, bad UTF-8, throwing export, invalid provider binding) are
-// rethrown instead of degrading to NaN — the tracker must never substitute a
-// guessed alpha when the kernel path is active. With no provider bound the
-// canonical oracle runs unchanged. The local `''`/`transparent` sentinels and
-// the 4-digit-hex nibble/15 reading stay local: they are not grammar
-// duplicates, and the f32 kernel record would lose the exact nibble/15
-// precision the M980 pin asserts.
+// Parse a CSS color's alpha channel for the shadowColor alpha tracker.
+// Kernel-only (M560): every string color goes through the bound value-core
+// adapter's `parseColor(text, { strict: false })` (`air_style_value_parse_color`
+// in the Rust values-parse kernel, via lazy `resolveValueCoreAdapter()`).
+// There is no JS oracle fallback and no local hex-nibble shortcut, so #rgb,
+// #rgba, #rrggbb, #rrggbbaa, rgb()/rgba() comma and space/slash, hsl()/hsla(),
+// hwb(), lab()/lch()/oklab()/oklch(), color(), color-mix(), named colors and
+// transparent all consume the kernel `{ r, g, b, a }` record's `a` channel
+// (f32-rounded). Alpha is reported exactly as the kernel returns it — never
+// forced to 1 — because the shadow composites source-over with this alpha.
+// When `strict: false` parsing yields `null` (kernel status 1 empty or status 2
+// invalid CSS, never thrown), the existing canvas verdict applies: the `''`
+// transparent sentinel reports 0 (mirroring contextHasShadowOrFilter), a plain
+// identifier token (currentColor / system keyword the host owns) reports 1,
+// and anything else malformed (e.g. rgba(0,0), !!!not-a-color) reports NaN.
+// Non-string inputs report NaN while bound. With no bound adapter the helper
+// fails closed by throwing ValueCoreAdapterError. Every ValueCoreAdapterError
+// (unbound, invalid provider binding, status 11/12, bad UTF-8, throwing export)
+// is rethrown from the catch below instead of degrading to NaN.
 export function parseShadowColorAlpha(color) {
   try {
-    if (typeof color !== 'string') return NaN;
-    const s = color.trim().toLowerCase();
-    if (s === '' || s === 'transparent') return 0;
-    if (s.startsWith('#')) {
-      const hex = s.slice(1);
-      if (hex.length === 4 && /^[0-9a-f]{4}$/.test(hex)) {
-        return parseInt(hex[3], 16) / 15;
-      }
-    }
     const adapter = resolveValueCoreAdapter();
-    const parsed = adapter !== null
-      ? adapter.parseColor(color)
-      : parseCanonicalColor(color, null);
+    if (adapter === null) {
+      throw new ValueCoreAdapterError(
+        'value core adapter: parseShadowColorAlpha requires a bound value core adapter (no JS color parser fallback)',
+        VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+        { operation: 'parseColor', reason: 'value-core-adapter-unbound' },
+      );
+    }
+    if (typeof color !== 'string') return NaN;
+    const parsed = adapter.parseColor(color, { strict: false });
     if (parsed) return parsed.a;
-    // Any other non-empty identifier (named color outside the canonical
-    // subset / currentColor / system keyword): the host parser owns the
-    // verdict. Report opaque (1) only for a plain identifier token;
-    // anything else is unparseable here.
+    const s = color.trim().toLowerCase();
+    if (s === '') return 0;
     return /^[a-z][a-z0-9-]*$/.test(s) ? 1 : NaN;
   } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
@@ -1121,8 +1104,8 @@ function registerWrappedOwner(context, owner) {
       // M980: tracked shadowColor answers verbatim (alpha untouched); the
       // host value wins whenever it reads back as a string, so a host
       // that normalized the write still reports its own form — including
-      // CSS color forms (hsl()/lab()/color()) the local alpha helper
-      // cannot classify. Non-string host reads fall back to tracked.
+      // CSS color forms (hsl()/lab()/color()) forwarded verbatim to the
+      // host. Non-string host reads fall back to tracked.
       if (state.enhance && prop === 'shadowColor') {
         const cur = readStateProp(target, prop);
         return typeof cur === 'string' ? cur : state.shadowColor;
@@ -1232,9 +1215,9 @@ function registerWrappedOwner(context, owner) {
       // forwards VERBATIM so the rgba alpha reaches the host exactly as
       // written (never forced to 1, never premultiplied twice — the host
       // composites source-over with it), and the host parser owns CSS
-      // color validity: hsl()/lab()/color() forms this backend's
-      // parseShadowColorAlpha helper cannot classify must not be dropped
-      // here, or their glow silently vanishes. Only non-string writes
+      // color validity: CSS color strings must never be gated on
+      // parseShadowColorAlpha's parse verdict or dropped here, or their
+      // glow silently vanishes. Only non-string writes
       // and '' are ignored per CSSOM, leaving the previous color
       // untouched; accepted writes are tracked verbatim for readback and
       // restore write-back (never thrown, hostile objects included).
