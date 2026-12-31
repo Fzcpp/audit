@@ -1,4 +1,4 @@
-// M1310: table display normalization (resolver DISPLAY slot, M709 contract) and
+// M1310: table display normalization (resolver displayOverride word, M709 contract) and
 // table-style longhand normalization (border-collapse / border-spacing /
 // caption-side) with ASCII-only keyword folding. Pure Node, no browser.
 import test from 'node:test';
@@ -14,10 +14,9 @@ import {
 } from '../../src/air-style/table-style.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import {
-  DISPLAY,
-  STYLE_U32,
-  readStyleU32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+  STYLE_V2_REV1_DISPLAY_OVERRIDE,
+  STYLE_V2_REV1_WORD,
+} from '../../src/air-contracts/style-record-v2.mjs';
 import { doc, el } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
@@ -29,16 +28,16 @@ const NBSP = String.fromCharCode(0xA0);
 const VT = String.fromCharCode(0x0B);
 
 const TABLE_DISPLAY_CSS = Object.freeze({
-  table: DISPLAY.TABLE,
-  'inline-table': DISPLAY.INLINE_TABLE,
-  'table-row-group': DISPLAY.TABLE_ROW_GROUP,
-  'table-header-group': DISPLAY.TABLE_HEADER_GROUP,
-  'table-footer-group': DISPLAY.TABLE_FOOTER_GROUP,
-  'table-row': DISPLAY.TABLE_ROW,
-  'table-cell': DISPLAY.TABLE_CELL,
-  'table-column-group': DISPLAY.TABLE_COLUMN_GROUP,
-  'table-column': DISPLAY.TABLE_COLUMN,
-  'table-caption': DISPLAY.TABLE_CAPTION,
+  table: STYLE_V2_REV1_DISPLAY_OVERRIDE.table,
+  'inline-table': STYLE_V2_REV1_DISPLAY_OVERRIDE['inline-table'],
+  'table-row-group': STYLE_V2_REV1_DISPLAY_OVERRIDE['table-row-group'],
+  'table-header-group': STYLE_V2_REV1_DISPLAY_OVERRIDE['table-header-group'],
+  'table-footer-group': STYLE_V2_REV1_DISPLAY_OVERRIDE['table-footer-group'],
+  'table-row': STYLE_V2_REV1_DISPLAY_OVERRIDE['table-row'],
+  'table-cell': STYLE_V2_REV1_DISPLAY_OVERRIDE['table-cell'],
+  'table-column-group': STYLE_V2_REV1_DISPLAY_OVERRIDE['table-column-group'],
+  'table-column': STYLE_V2_REV1_DISPLAY_OVERRIDE['table-column'],
+  'table-caption': STYLE_V2_REV1_DISPLAY_OVERRIDE['table-caption'],
 });
 
 function resolveNodes(nodes, rules = []) {
@@ -49,13 +48,13 @@ function resolveNodes(nodes, rules = []) {
 }
 
 function displayOf(res, node) {
-  return readStyleU32(res.styles.get(node), STYLE_U32.DISPLAY);
+  return res.stylesV2.get(node)[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE];
 }
 
-test('M1310 all ten table display keywords normalize (case/whitespace) to DISPLAY enum', () => {
+test('M1310 all ten table display keywords normalize (case/whitespace) to rev1 displayOverride codes', () => {
   const keywords = Object.keys(TABLE_DISPLAY_CSS);
   assert.equal(keywords.length, 10);
-  assert.deepEqual(Object.values(TABLE_DISPLAY_CSS), [9, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
+  assert.deepEqual(Object.values(TABLE_DISPLAY_CSS), [9, 10, 15, 16, 17, 14, 21, 20, 19, 18]);
   const nodes = keywords.map((kw) => el('div', { style: { display: kw } }));
   const { res } = resolveNodes(nodes);
   keywords.forEach((kw, i) => {
@@ -71,12 +70,12 @@ test('M1310 all ten table display keywords normalize (case/whitespace) to DISPLA
     ' table-footer-group ',
   ];
   const expected = [
-    DISPLAY.TABLE_CELL,
-    DISPLAY.INLINE_TABLE,
-    DISPLAY.TABLE_ROW,
-    DISPLAY.TABLE_CAPTION,
-    DISPLAY.TABLE_HEADER_GROUP,
-    DISPLAY.TABLE_FOOTER_GROUP,
+    STYLE_V2_REV1_DISPLAY_OVERRIDE['table-cell'],
+    STYLE_V2_REV1_DISPLAY_OVERRIDE['inline-table'],
+    STYLE_V2_REV1_DISPLAY_OVERRIDE['table-row'],
+    STYLE_V2_REV1_DISPLAY_OVERRIDE['table-caption'],
+    STYLE_V2_REV1_DISPLAY_OVERRIDE['table-header-group'],
+    STYLE_V2_REV1_DISPLAY_OVERRIDE['table-footer-group'],
   ];
   const vnodes = variants.map((v) => el('div', { style: { display: v } }));
   const { res: res2 } = resolveNodes(vnodes);
@@ -101,13 +100,13 @@ test('M1310 leaderboard: table display family + collapse/spacing/caption-side to
     },
     { selector: 'caption', declarations: { captionSide: ' Bottom ' } },
   ]);
-  assert.equal(displayOf(res, table), DISPLAY.TABLE);
-  assert.equal(displayOf(res, caption), DISPLAY.TABLE_CAPTION);
-  assert.equal(displayOf(res, head), DISPLAY.TABLE_HEADER_GROUP);
-  assert.equal(displayOf(res, body), DISPLAY.TABLE_ROW_GROUP);
-  assert.equal(displayOf(res, headRow), DISPLAY.TABLE_ROW);
-  assert.equal(displayOf(res, cell), DISPLAY.TABLE_CELL);
-  assert.equal(displayOf(res, headCell), DISPLAY.TABLE_CELL);
+  assert.equal(displayOf(res, table), STYLE_V2_REV1_DISPLAY_OVERRIDE.table);
+  assert.equal(displayOf(res, caption), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-caption']);
+  assert.equal(displayOf(res, head), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-header-group']);
+  assert.equal(displayOf(res, body), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-row-group']);
+  assert.equal(displayOf(res, headRow), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-row']);
+  assert.equal(displayOf(res, cell), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-cell']);
+  assert.equal(displayOf(res, headCell), STYLE_V2_REV1_DISPLAY_OVERRIDE['table-cell']);
   assert.deepEqual(resolver.getTableStyle(table), {
     tableLayout: 'fixed',
     borderCollapse: 'collapse',

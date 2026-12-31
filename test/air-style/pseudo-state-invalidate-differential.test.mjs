@@ -2,8 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
-import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
+
+const CHANNEL = Object.freeze({
+  BG_COLOR_R: 'bgColorR',
+  BG_COLOR_G: 'bgColorG',
+  BG_COLOR_B: 'bgColorB',
+  BG_COLOR_A: 'bgColorA',
+  OPACITY: 'opacity',
+  ML: 'marginLeft',
+});
 import { el } from './helpers.mjs';
 
 // M1046: differential pseudo-state invalidation. A cached (memoized)
@@ -49,7 +57,16 @@ function buildTree() {
 
 function channel(rec, slot) {
   assert.ok(rec, 'style record must exist');
-  return readStyleF32(rec, slot);
+  const d = decodeStyleRecordV2Fields(rec);
+  switch (slot) {
+    case CHANNEL.BG_COLOR_R: return d.paint.background[0];
+    case CHANNEL.BG_COLOR_G: return d.paint.background[1];
+    case CHANNEL.BG_COLOR_B: return d.paint.background[2];
+    case CHANNEL.BG_COLOR_A: return d.paint.background[3];
+    case CHANNEL.OPACITY: return d.scalars.opacity.value;
+    case CHANNEL.ML: return d.lengths.marginLeft.value;
+    default: throw new Error('unknown slot');
+  }
 }
 
 function near(actual, expected, msg) {
@@ -59,21 +76,10 @@ function near(actual, expected, msg) {
 function assertSameStyles(cachedRes, freshRes, nodes, label) {
   for (const [name, node] of Object.entries(nodes)) {
     if (name === 'root') continue;
-    const a = cachedRes.styles.get(node);
-    const b = freshRes.styles.get(node);
+    const a = cachedRes.stylesV2.get(node);
+    const b = freshRes.stylesV2.get(node);
     assert.ok(a && b, `${label}: record for ${name}`);
-    for (let i = 0; i < 80; i += 1) {
-      const av = a.f32[i];
-      const bv = b.f32[i];
-      if (av !== bv) {
-        // Unset UNIT slots read back as NaN on both sides; finite values must
-        // agree to float32 rounding noise (computed identically).
-        const bothNaN = Number.isNaN(av) && Number.isNaN(bv);
-        assert.ok(bothNaN || (Number.isFinite(av) && Number.isFinite(bv) && Math.abs(av - bv) <= 1e-5),
-          `${label}: ${name} word ${i} cached ${av} != fresh ${bv}`);
-      }
-    }
-    assert.deepEqual(Array.from(a.u32), Array.from(b.u32), `${label}: ${name} u32 words`);
+    assert.deepEqual(Array.from(a), Array.from(b), `${label}: ${name} v2 u32 words`);
   }
 }
 
@@ -94,19 +100,19 @@ function runSourceScenario(label, makeSource) {
   assert.equal(off2.recomputedCount, 0, `${label}: steady-state second pass is all cache hits`);
   assert.equal(off2.cacheHitCount, 7, `${label}: steady-state hits`);
   assertSameStyles(off2, freshResolve(nodes, opts), nodes, `${label} initial-off`);
-  near(channel(off2.styles.get(nodes.btn), STYLE_U32.BG_COLOR_R), ch(10), `${label}: base bgR`);
-  near(channel(off2.styles.get(nodes.t), STYLE_U32.OPACITY), 1, `${label}: base child opacity`);
-  near(channel(off2.styles.get(nodes.tip), STYLE_U32.OPACITY), 1, `${label}: base tip opacity`);
+  near(channel(off2.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_R), ch(10), `${label}: base bgR`);
+  near(channel(off2.stylesV2.get(nodes.t), CHANNEL.OPACITY), 1, `${label}: base child opacity`);
+  near(channel(off2.stylesV2.get(nodes.tip), CHANNEL.OPACITY), 1, `${label}: base tip opacity`);
 
   set(true);
   const on1 = r.resolveTree(nodes.root, opts);
   assertSameStyles(on1, freshResolve(nodes, opts), nodes, `${label} hover-on`);
-  near(channel(on1.styles.get(nodes.btn), STYLE_U32.BG_COLOR_R), ch(200), `${label}: hover bgR applies (not stale base)`);
-  near(channel(on1.styles.get(nodes.btn), STYLE_U32.OPACITY), 0.9, `${label}: hover opacity`);
-  near(channel(on1.styles.get(nodes.t), STYLE_U32.OPACITY), 0.5, `${label}: .btn:hover .t descendant`);
-  near(channel(on1.styles.get(nodes.tip), STYLE_U32.OPACITY), 0.25, `${label}: .row:hover + .tip sibling`);
-  near(channel(on1.styles.get(nodes.card), STYLE_U32.BG_COLOR_R), ch(9), `${label}: .card:is(:hover)`);
-  near(channel(on1.styles.get(nodes.btn), STYLE_U32.ML), 0, `${label}: .btn:not(:hover) margin drops`);
+  near(channel(on1.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_R), ch(200), `${label}: hover bgR applies (not stale base)`);
+  near(channel(on1.stylesV2.get(nodes.btn), CHANNEL.OPACITY), 0.9, `${label}: hover opacity`);
+  near(channel(on1.stylesV2.get(nodes.t), CHANNEL.OPACITY), 0.5, `${label}: .btn:hover .t descendant`);
+  near(channel(on1.stylesV2.get(nodes.tip), CHANNEL.OPACITY), 0.25, `${label}: .row:hover + .tip sibling`);
+  near(channel(on1.stylesV2.get(nodes.card), CHANNEL.BG_COLOR_R), ch(9), `${label}: .card:is(:hover)`);
+  near(channel(on1.stylesV2.get(nodes.btn), CHANNEL.ML), 0, `${label}: .btn:not(:hover) margin drops`);
   const on2 = r.resolveTree(nodes.root, opts);
   assert.equal(on2.recomputedCount, 0, `${label}: hover-on steady state is cache hits (no per-pass over-invalidation)`);
   set(false); // restore for callers that reuse the source object across scenarios
@@ -114,15 +120,15 @@ function runSourceScenario(label, makeSource) {
   set(false);
   const off3 = r.resolveTree(nodes.root, opts);
   assertSameStyles(off3, freshResolve(nodes, opts), nodes, `${label} hover-off-again`);
-  near(channel(off3.styles.get(nodes.btn), STYLE_U32.BG_COLOR_R), ch(10), `${label}: bgR returns to base after leave`);
-  near(channel(off3.styles.get(nodes.t), STYLE_U32.OPACITY), 1, `${label}: child opacity returns after leave`);
-  near(channel(off3.styles.get(nodes.tip), STYLE_U32.OPACITY), 1, `${label}: tip opacity returns after leave`);
-  near(channel(off3.styles.get(nodes.btn), STYLE_U32.ML), 3, `${label}: .btn:not(:hover) margin returns`);
+  near(channel(off3.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_R), ch(10), `${label}: bgR returns to base after leave`);
+  near(channel(off3.stylesV2.get(nodes.t), CHANNEL.OPACITY), 1, `${label}: child opacity returns after leave`);
+  near(channel(off3.stylesV2.get(nodes.tip), CHANNEL.OPACITY), 1, `${label}: tip opacity returns after leave`);
+  near(channel(off3.stylesV2.get(nodes.btn), CHANNEL.ML), 3, `${label}: .btn:not(:hover) margin returns`);
 
   set(true);
   const on3 = r.resolveTree(nodes.root, opts);
   assertSameStyles(on3, freshResolve(nodes, opts), nodes, `${label} hover-reenter`);
-  near(channel(on3.styles.get(nodes.t), STYLE_U32.OPACITY), 0.5, `${label}: re-enter reapplies descendant rule`);
+  near(channel(on3.stylesV2.get(nodes.t), CHANNEL.OPACITY), 0.5, `${label}: re-enter reapplies descendant rule`);
 }
 
 test('M1046 differential: fn pseudoStates over per-node _pseudo (single-tree default source shape)', () => {
@@ -236,25 +242,25 @@ test('M1046 differential: :active and :focus-visible transitions use the same pa
   nodes.btn._pseudo.add('active');
   const active = r.resolveTree(nodes.root, opts);
   assertSameStyles(active, freshResolve(nodes, opts), nodes, 'active-on');
-  near(channel(active.styles.get(nodes.btn), STYLE_U32.BG_COLOR_B), ch(200), ':active bgB applies');
+  near(channel(active.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_B), ch(200), ':active bgB applies');
 
   nodes.btn._pseudo.delete('active');
   nodes.btn._pseudo.add('focus-visible');
   const focusVis = r.resolveTree(nodes.root, opts);
   assertSameStyles(focusVis, freshResolve(nodes, opts), nodes, 'focus-visible-on');
-  near(channel(focusVis.styles.get(nodes.btn), STYLE_U32.BG_COLOR_G), ch(200), ':focus-visible bgG applies');
-  near(channel(focusVis.styles.get(nodes.btn), STYLE_U32.BG_COLOR_B), 0, ':active bgB gone (focus-visible green has B=0)');
+  near(channel(focusVis.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_G), ch(200), ':focus-visible bgG applies');
+  near(channel(focusVis.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_B), 0, ':active bgB gone (focus-visible green has B=0)');
 
   nodes.btn._pseudo.delete('focus-visible');
   const neither = r.resolveTree(nodes.root, opts);
   assertSameStyles(neither, freshResolve(nodes, opts), nodes, 'focus-visible-off');
-  near(channel(neither.styles.get(nodes.btn), STYLE_U32.BG_COLOR_G), ch(20), 'base bgG after leave');
-  near(channel(neither.styles.get(nodes.btn), STYLE_U32.BG_COLOR_B), ch(30), 'base bgB after leave');
+  near(channel(neither.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_G), ch(20), 'base bgG after leave');
+  near(channel(neither.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_B), ch(30), 'base bgB after leave');
   // A second full cycle proves repeated transitions stay correct.
   nodes.btn._pseudo.add('active');
   const activeAgain = r.resolveTree(nodes.root, opts);
   assertSameStyles(activeAgain, freshResolve(nodes, opts), nodes, 'active-reenter');
-  near(channel(activeAgain.styles.get(nodes.btn), STYLE_U32.BG_COLOR_B), ch(200), ':active reapplies on re-enter');
+  near(channel(activeAgain.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_B), ch(200), ':active reapplies on re-enter');
 });
 
 test('M1046 differential: :focus-within follows descendant focus gain/loss', () => {
@@ -291,17 +297,17 @@ test('M1046 differential: :has(:hover) tracks a descendant hover transition', ()
   nodes.inner._pseudo = new Set();
   r.resolveTree(nodes.root, opts);
   const off = r.resolveTree(nodes.root, opts);
-  near(channel(off.styles.get(nodes.row), STYLE_U32.BG_COLOR_A), 0, ':has off: row transparent');
+  near(channel(off.stylesV2.get(nodes.row), CHANNEL.BG_COLOR_A), 0, ':has off: row transparent');
 
   nodes.inner._pseudo.add('hover');
   const on = r.resolveTree(nodes.root, opts);
   assertSameStyles(on, freshResolve(nodes, opts), nodes, 'has-hover-on');
-  near(channel(on.styles.get(nodes.row), STYLE_U32.BG_COLOR_R), ch(1), ':has(:hover) row bgR applies');
+  near(channel(on.stylesV2.get(nodes.row), CHANNEL.BG_COLOR_R), ch(1), ':has(:hover) row bgR applies');
 
   nodes.inner._pseudo.delete('hover');
   const off2 = r.resolveTree(nodes.root, opts);
   assertSameStyles(off2, freshResolve(nodes, opts), nodes, 'has-hover-off');
-  near(channel(off2.styles.get(nodes.row), STYLE_U32.BG_COLOR_A), 0, ':has off again: row transparent');
+  near(channel(off2.stylesV2.get(nodes.row), CHANNEL.BG_COLOR_A), 0, ':has off again: row transparent');
 });
 
 test('M1046 differential: pseudo-element .btn:hover::before enter/leave via resolvePseudo', () => {
@@ -316,19 +322,19 @@ test('M1046 differential: pseudo-element .btn:hover::before enter/leave via reso
   r.resolveTree(nodes.root, opts);
   const baseBefore = r.resolvePseudo(nodes.btn, '::before', opts);
   assert.ok(baseBefore, 'base ::before resolves');
-  near(channel(baseBefore, STYLE_U32.BG_COLOR_R), ch(5), 'base ::before bgR');
+  near(channel(baseBefore, CHANNEL.BG_COLOR_R), ch(5), 'base ::before bgR');
 
   nodes.btn._pseudo.add('hover');
   const hoverBefore = r.resolvePseudo(nodes.btn, '::before', opts);
   assert.ok(hoverBefore, 'hover ::before resolves');
-  near(channel(hoverBefore, STYLE_U32.BG_COLOR_R), ch(9), ':hover::before bgR applies (not stale base)');
+  near(channel(hoverBefore, CHANNEL.BG_COLOR_R), ch(9), ':hover::before bgR applies (not stale base)');
   const freshHover = new StyleResolver().setRules(RULES).resolvePseudo(nodes.btn, '::before', opts);
-  assert.deepEqual(Array.from(hoverBefore.u32), Array.from(freshHover.u32), 'hover ::before equals fresh u32');
+  assert.deepEqual(Array.from(hoverBefore), Array.from(freshHover), 'hover ::before equals fresh u32');
 
   nodes.btn._pseudo.delete('hover');
   const leaveBefore = r.resolvePseudo(nodes.btn, '::before', opts);
   assert.ok(leaveBefore, 'leave ::before resolves');
-  near(channel(leaveBefore, STYLE_U32.BG_COLOR_R), ch(5), '::before bgR returns to base after leave');
+  near(channel(leaveBefore, CHANNEL.BG_COLOR_R), ch(5), '::before bgR returns to base after leave');
 });
 
 test('M1046 differential: resolveNode on a child tracks ancestor hover transitions', () => {
@@ -341,13 +347,13 @@ test('M1046 differential: resolveNode on a child tracks ancestor hover transitio
   nodes.btn._pseudo = new Set();
   r.resolveTree(nodes.root, opts);
   r.resolveTree(nodes.root, opts);
-  near(channel(r.resolveNode(nodes.t, opts), STYLE_U32.OPACITY), 1, 'child base opacity via resolveNode');
+  near(channel(r.resolveNode(nodes.t, opts), CHANNEL.OPACITY), 1, 'child base opacity via resolveNode');
 
   nodes.btn._pseudo.add('hover');
-  near(channel(r.resolveNode(nodes.t, opts), STYLE_U32.OPACITY), 0.5, 'child opacity after ancestor hover (resolveNode)');
+  near(channel(r.resolveNode(nodes.t, opts), CHANNEL.OPACITY), 0.5, 'child opacity after ancestor hover (resolveNode)');
 
   nodes.btn._pseudo.delete('hover');
-  near(channel(r.resolveNode(nodes.t, opts), STYLE_U32.OPACITY), 1, 'child opacity after ancestor leave (resolveNode)');
+  near(channel(r.resolveNode(nodes.t, opts), CHANNEL.OPACITY), 1, 'child opacity after ancestor leave (resolveNode)');
 });
 
 test('M1046: explicit invalidatePseudoState forces re-resolution for fn sources', () => {
@@ -366,7 +372,7 @@ test('M1046: explicit invalidatePseudoState forces re-resolution for fn sources'
   assert.ok(epoch >= 1, 'epoch advanced');
   const on = r.resolveTree(nodes.root, opts);
   assertSameStyles(on, freshResolve(nodes, opts), nodes, 'after invalidatePseudoState');
-  near(channel(on.styles.get(nodes.btn), STYLE_U32.BG_COLOR_R), ch(200), 'hover applies after explicit invalidation');
+  near(channel(on.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_R), ch(200), 'hover applies after explicit invalidation');
 
   // Enumerable sources are already fingerprinted: explicit call is a no-op.
   const setSource = new Set();
@@ -388,5 +394,5 @@ test('M1046: non-stateful stylesheet keeps exact cache behavior under fn mutatio
   // recomputes the mutated node itself (its match cannot change anyway).
   assert.equal(second.recomputedCount, 1, 'non-stateful rules: no epoch-wide invalidation');
   assert.equal(r._pseudoEpoch, 0, 'non-stateful rules: epoch never moves');
-  near(channel(second.styles.get(nodes.btn), STYLE_U32.BG_COLOR_R), ch(10), 'non-stateful value unchanged');
+  near(channel(second.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_R), ch(10), 'non-stateful value unchanged');
 });

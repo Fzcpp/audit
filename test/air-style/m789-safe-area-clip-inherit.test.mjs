@@ -8,14 +8,14 @@ import assert from 'node:assert/strict';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { evaluateCalc, parseLength, resolveLength } from '../../src/air-style/values.mjs';
 import { createEnvState, getSafeAreaInsets } from '../../src/viewport-env/env-state.mjs';
-import { readStyleF32, readStyleU32, STYLE_U32, UNIT } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_V2_UNIT } from '../../src/air-contracts/style-record-v2.mjs';
+import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { doc, el } from './helpers.mjs';
 
 const INSETS = { top: 47, right: 5, bottom: 34, left: 2 };
 const VP = { width: 400, height: 800, safeAreaInsets: INSETS };
-const f = (rec, index) => readStyleF32(rec, index);
-const u = (rec, index) => readStyleU32(rec, index);
+const dec = (rec) => decodeStyleRecordV2Fields(rec);
 
 function setup(rules) {
   const resolver = new StyleResolver();
@@ -61,11 +61,12 @@ test('M789 resolver: bare env() and calc(env()) resolve on padding/margin/width 
   }]);
   const node = el('div', { className: 'x' });
   const rec = resolver.resolveNode(node, { viewport: VP });
-  assert.equal(f(rec, STYLE_U32.PT), 47);
-  assert.equal(f(rec, STYLE_U32.MT), 57);
-  assert.equal(f(rec, STYLE_U32.PL), 2);
-  assert.equal(u(rec, STYLE_U32.WIDTH_U), UNIT.PX);
-  assert.equal(f(rec, STYLE_U32.WIDTH_U + 1), 105);
+  const d = dec(rec);
+  assert.equal(d.lengths.paddingTop.value, 47);
+  assert.equal(d.lengths.marginTop.value, 57);
+  assert.equal(d.lengths.paddingLeft.value, 2);
+  assert.equal(d.lengths.width.unit, STYLE_V2_UNIT.px);
+  assert.equal(d.lengths.width.value, 105);
 });
 
 test('M789 resolver: env() with kebab keys and EnvState snapshot; inset-only change re-resolves (contextKey)', () => {
@@ -77,11 +78,11 @@ test('M789 resolver: env() with kebab keys and EnvState snapshot; inset-only cha
   const resolver = setup([{ selector: '.x', declarations: { 'padding-bottom': 'env(safe-area-inset-bottom)' } }]);
   const node = el('div', { className: 'x' });
   let rec = resolver.resolveNode(node, { viewport: kebabVp });
-  assert.equal(f(rec, STYLE_U32.PB), 34);
+  assert.equal(dec(rec).lengths.paddingBottom.value, 34);
   // Same width/height, different top inset only: must re-resolve, not cache-hit.
   rec = resolver.resolveNode(node, { viewport: { ...kebabVp, 'safe-area-inset-top': 99 } });
-  assert.equal(f(rec, STYLE_U32.PT), 0); // padding-bottom still 34, resolved fresh
-  assert.equal(f(rec, STYLE_U32.PB), 34);
+  assert.equal(dec(rec).lengths.paddingTop.value, 0); // padding-bottom still 34, resolved fresh
+  assert.equal(dec(rec).lengths.paddingBottom.value, 34);
   assert.ok(resolver.stats.recomputedCount >= 2, 'inset-only change must recompute');
 
   // EnvState instance as viewport source (snapshot shape via getSafeAreaInsets).
@@ -90,7 +91,7 @@ test('M789 resolver: env() with kebab keys and EnvState snapshot; inset-only cha
   const r2 = setup([{ selector: '.x', declarations: { 'padding-top': 'env(safe-area-inset-top)' } }]);
   const n2 = el('div', { className: 'x' });
   const rec2 = r2.resolveNode(n2, { viewport: { ...env.snapshot() } });
-  assert.equal(f(rec2, STYLE_U32.PT), 20);
+  assert.equal(dec(rec2).lengths.paddingTop.value, 20);
 });
 
 test('M789 resolver: unknown env() without fallback drops the declaration (initial applies)', () => {
@@ -104,11 +105,11 @@ test('M789 resolver: unknown env() without fallback drops the declaration (initi
   // declaration is dropped and the initial value applies, matching the
   // resolver's other invalid-length paths. A CSS-wide var() equivalent
   // would likewise stay dropped rather than resurrecting the 5px loser.
-  assert.equal(f(rec, STYLE_U32.PT), 0);
+  assert.equal(dec(rec).lengths.paddingTop.value, 0);
   // With a fallback, the fallback is consumed.
   const r2 = setup([{ selector: '.x', declarations: { 'padding-top': 'env(no-such-var, 12px)' } }]);
   const n2 = el('div', { className: 'x' });
-  assert.equal(f(r2.resolveNode(n2, { viewport: VP }), STYLE_U32.PT), 12);
+  assert.equal(dec(r2.resolveNode(n2, { viewport: VP })).lengths.paddingTop.value, 12);
 });
 
 // ---------- clip-path: inherit (M782) ----------
