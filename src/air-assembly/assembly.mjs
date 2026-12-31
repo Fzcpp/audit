@@ -2591,11 +2591,14 @@ export function createAir1RuntimeAssembly(options = {}) {
   let queryProviderInstalledValue = null;
   let queryProviderPrevious = null;
 
-  // M520: inline/value core adapter provider lifecycle. Installation happens
-  // once near the end of construction; dispose() and the construction-failure
-  // rollback restore the previous module providers only when the current
-  // provider is still the exact value this assembly installed, so nested or
-  // concurrent assemblies and test providers are never clobbered.
+  // M520: inline/value core adapter provider lifecycle. M541: the module-level
+  // inline/value providers are installed before the document HTML is parsed so
+  // inline `style="..."` attribute parsing routes through the bound core
+  // kernel; the document selector-query provider is installed once the document
+  // exists. dispose() and the construction-failure rollback restore the
+  // previous module providers only when the current provider is still the exact
+  // value this assembly installed, so nested or concurrent assemblies and test
+  // providers are never clobbered.
   // M529: the same lifecycle covers the document selector-query provider
   // (`doc.setQueryCoreProvider`) with a document-level LIFO guard.
   function restoreCoreAdapterProviders() {
@@ -2669,35 +2672,48 @@ export function createAir1RuntimeAssembly(options = {}) {
     }
   }
 
-  function bindCoreAdapterProviders(coreBinding) {
-    const inlineChoice = resolveCoreAdapterProviderOption(
-      options.inlineCore,
-      coreBinding,
-      INLINE_CORE_REQUIRED_EXPORTS,
-    );
-    if (inlineChoice.install) {
-      const previous = getInlineCoreAdapterProvider();
-      const installed = setInlineCoreAdapterProvider(inlineChoice.provider);
-      inlineProviderPrevious = previous;
-      inlineProviderInstalledValue = installed === undefined ? null : installed;
-      inlineProviderInstalled = true;
+  // M541: install the module-level inline/value core adapter providers before
+  // the document HTML is parsed. The installed flags keep a repeat call from
+  // saving our own provider as `previous`, so rollback always reaches the
+  // provider that was active before this assembly.
+  function bindCoreAdapterModuleProviders(coreBinding) {
+    if (!inlineProviderInstalled) {
+      const inlineChoice = resolveCoreAdapterProviderOption(
+        options.inlineCore,
+        coreBinding,
+        INLINE_CORE_REQUIRED_EXPORTS,
+      );
+      if (inlineChoice.install) {
+        const previous = getInlineCoreAdapterProvider();
+        const installed = setInlineCoreAdapterProvider(inlineChoice.provider);
+        inlineProviderPrevious = previous;
+        inlineProviderInstalledValue = installed === undefined ? null : installed;
+        inlineProviderInstalled = true;
+      }
     }
-    const valueChoice = resolveCoreAdapterProviderOption(
-      options.valueCore,
-      coreBinding,
-      VALUE_CORE_REQUIRED_EXPORTS,
-    );
-    if (valueChoice.install) {
-      const previous = getValueCoreAdapterProvider();
-      const installed = setValueCoreAdapterProvider(valueChoice.provider);
-      valueProviderPrevious = previous;
-      valueProviderInstalledValue = installed === undefined ? null : installed;
-      valueProviderInstalled = true;
+    if (!valueProviderInstalled) {
+      const valueChoice = resolveCoreAdapterProviderOption(
+        options.valueCore,
+        coreBinding,
+        VALUE_CORE_REQUIRED_EXPORTS,
+      );
+      if (valueChoice.install) {
+        const previous = getValueCoreAdapterProvider();
+        const installed = setValueCoreAdapterProvider(valueChoice.provider);
+        valueProviderPrevious = previous;
+        valueProviderInstalledValue = installed === undefined ? null : installed;
+        valueProviderInstalled = true;
+      }
     }
-    // M529: bind the document selector-query core provider. The installed
-    // provider is one closure over a single stable `{ exports, memory }` handle
-    // so the document adapter cache (`source` identity) and the LIFO restore
-    // guard (`doc.getQueryCoreProvider() === installed`) both hold across calls.
+  }
+
+  // M529/M541: bind the document selector-query core provider once the
+  // document exists. The installed provider is one closure over a single stable
+  // `{ exports, memory }` handle so the document adapter cache (`source`
+  // identity) and the LIFO restore guard (`doc.getQueryCoreProvider() ===
+  // installed`) both hold across calls.
+  function bindCoreAdapterQueryProvider(coreBinding) {
+    if (queryProviderInstalled) return;
     const queryChoice = resolveQueryCoreProviderOption(
       options.queryCore,
       coreBinding,
@@ -2725,6 +2741,18 @@ export function createAir1RuntimeAssembly(options = {}) {
       queryProviderPrevious = previous;
       queryProviderInstalledValue = installed;
       queryProviderInstalled = true;
+    }
+  }
+
+  function runCoreAdapterProviderBinding(bind) {
+    try {
+      bind();
+    } catch (err) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+        `createAir1RuntimeAssembly: invalid inlineCore/valueCore/queryCore adapter binding: ${errorMessage(err)}`,
+        { cause: err },
+      );
     }
   }
 
@@ -2893,6 +2921,22 @@ export function createAir1RuntimeAssembly(options = {}) {
   }
 
   try {
+    // M541: resolve the unified-core binding and install the module-level
+    // inline/value core adapter providers before the document HTML is parsed,
+    // so inline `style="..."` attribute parsing during buildDocumentFromHtml
+    // routes through the bound core kernel. Both option reads are pure and
+    // have no dependency on `doc`; the outer catch rolls the install back if
+    // any later construction step throws.
+    const userLayoutOptions = isPlainObject(options.layoutOptions) ? options.layoutOptions : {};
+    // M132: forward an injected unified-core layout binding (M113 aliases:
+    // unifiedCore/layoutCore/core, layoutExports/layoutInstance, layoutMemory/...)
+    // from top-level options or layoutOptions with fail-closed conflict checks.
+    // M260: the same validated unified-core binding feeds the kernel style
+    // resolver when it advertises the STYLE namespace.
+    const layoutCoreResolution = resolveAssemblyLayoutCoreOptions(options, userLayoutOptions);
+    const layoutCoreBinding = layoutCoreResolution.binding;
+    runCoreAdapterProviderBinding(() => bindCoreAdapterModuleProviders(layoutCoreBinding));
+
     doc = providedDoc || buildDocumentFromHtml(html);
     const root = doc.documentElement || doc.body || doc;
 
@@ -2961,13 +3005,6 @@ export function createAir1RuntimeAssembly(options = {}) {
         : 0,
     };
 
-    const userLayoutOptions = isPlainObject(options.layoutOptions) ? options.layoutOptions : {};
-    // M132: forward an injected unified-core layout binding (M113 aliases:
-    // unifiedCore/layoutCore/core, layoutExports/layoutInstance, layoutMemory/...)
-    // from top-level options or layoutOptions with fail-closed conflict checks.
-    // M260: the same validated unified-core binding feeds the kernel style
-    // resolver when it advertises the STYLE namespace.
-    const layoutCoreResolution = resolveAssemblyLayoutCoreOptions(options, userLayoutOptions);
     const resolverDefaultFontSize = isPlainObject(options.resolverOptions) && Number(options.resolverOptions.defaultFontSize) > 0
       ? Number(options.resolverOptions.defaultFontSize)
       : 16;
@@ -3133,7 +3170,6 @@ export function createAir1RuntimeAssembly(options = {}) {
     // binding advertising the FONT namespace feeds createFontShaper({ exports })
     // in the font engine (same shared-core exports + memory). Explicit shaper
     // inputs always win (handled inside createAssemblyFontEngine).
-    const layoutCoreBinding = layoutCoreResolution.binding;
     const layoutCoreCapabilities = layoutCoreBinding && typeof layoutCoreBinding.capabilities === 'number'
       ? layoutCoreBinding.capabilities
       : null;
@@ -4344,18 +4380,12 @@ export function createAir1RuntimeAssembly(options = {}) {
       return { disposed: true, alreadyDisposed: false };
     }
 
-    // M520/M529: install the inline/value/query core adapter providers last,
-    // once every fallible construction step has succeeded. The outer catch
-    // rolls them back if anything below throws.
-    try {
-      bindCoreAdapterProviders(layoutCoreBinding);
-    } catch (err) {
-      throw airAssemblyError(
-        AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-        `createAir1RuntimeAssembly: invalid inlineCore/valueCore/queryCore adapter binding: ${errorMessage(err)}`,
-        { cause: err },
-      );
-    }
+    // M529/M541: install the document selector-query core adapter provider
+    // last, once the document exists and every fallible construction step has
+    // succeeded (the module-level inline/value providers were installed before
+    // the document HTML was parsed). The outer catch rolls it back if anything
+    // below throws.
+    runCoreAdapterProviderBinding(() => bindCoreAdapterQueryProvider(layoutCoreBinding));
 
     const handle = {
       version: AIR1_ASSEMBLY_VERSION,
