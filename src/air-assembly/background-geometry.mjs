@@ -86,9 +86,11 @@ import {
   parseLength,
   resolveLength,
   resolveVars,
+} from '../air-style/values.mjs';
+import {
   splitTopLevel,
   splitValueTokens,
-} from '../air-style/values.mjs';
+} from '../air-style/value-tokenize.mjs';
 import {
   resolveValueCoreAdapter,
   ValueCoreAdapterError,

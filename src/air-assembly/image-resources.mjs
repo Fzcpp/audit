@@ -81,8 +81,8 @@ import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs
 import { parseUrl, resolveUrl } from '../air-webhost/url.mjs';
 import {
   resolveLength,
-  splitValueTokens,
 } from '../air-style/values.mjs';
+import { splitValueTokens } from '../air-style/value-tokenize.mjs';
 import {
   resolveValueCoreAdapter,
   ValueCoreAdapterError,
