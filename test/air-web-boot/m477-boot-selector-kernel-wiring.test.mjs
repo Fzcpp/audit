@@ -181,10 +181,10 @@ test('M477 boot wires setQueryCoreProvider and document queries use the kernel q
     assert.equal(boot.doc.getElementById('a').matches('li.item'), true);
     assert.ok(counts.queries > beforeMatches, 'element.matches called the selector-query kernel');
 
-    // #id fast path stays on the JS side (no kernel call).
+    // Kernel-first (#id also routes through the selector-query kernel while bound, M533).
     const beforeFast = counts.queries;
     assert.strictEqual(boot.doc.querySelector('#a'), boot.doc.getElementById('a'));
-    assert.equal(counts.queries, beforeFast, '#id fast path must not call the kernel');
+    assert.ok(counts.queries > beforeFast, '#id queries route to the selector-query kernel while bound');
   } finally {
     boot.dispose();
   }
