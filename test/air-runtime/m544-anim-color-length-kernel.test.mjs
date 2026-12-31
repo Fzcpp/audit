@@ -2,17 +2,19 @@
  * M544: animated color and length parsing in render-plan-anim-records routes
  * through the value core adapter (`resolveValueCoreAdapter().parseColor` /
  * `.parseLength`) and fails closed with `ValueCoreAdapterError` when no
- * provider is bound (no values.mjs oracle fallback in production).
+ * provider is bound (no JS parser fallback in production).
  *
  * Self-contained (no cargo, never skipped): instantiates the committed
  * `crates/audit-core/dist-v5/audit_core.wasm` and drives the public
  * `sampleAnimatedStyle` surface:
- *   1. bound kernel vs values.mjs oracle (imported in this test only) parity
- *      across 50+ color cases (all 149 named colors, hex/rgb/hsl/hwb/lab/oklch/
- *      color/color-mix, invalid CSS) plus unbound fail-closed checks;
- *   2. bound kernel vs values.mjs oracle parity across 40+ length cases
- *      (border-width + radius, all unit families, calc/min/max/clamp, keywords,
- *      invalid CSS) plus unbound fail-closed checks;
+ *   1. bound kernel color results match the CSS Color 4 literal expectations
+ *      across 50+ cases (all 149 named colors from the canonical color table,
+ *      hex/rgb/hsl/hwb/lab/oklch/color/color-mix, invalid CSS) plus unbound
+ *      fail-closed checks;
+ *   2. bound kernel length results match the CSS length literal expectations
+ *      across 40+ cases (border-width + radius, all unit families,
+ *      calc/min/max/clamp, keywords, invalid CSS) plus unbound fail-closed
+ *      checks;
  *   3. currentColor option forwarding (`{ currentColor }` object) and two-pass
  *      animated currentColor resolution with adapter bound + unbound fail-closed;
  *   4. lazy endpoint resolution and kernel spy call counts (color/length kernels
@@ -39,13 +41,7 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import {
-  NAMED_COLORS,
-  parseColor as oracleParseColor,
-  parseLength as oracleParseLength,
-  resolveLength as oracleResolveLength,
-  splitValueTokens,
-} from '../../src/air-style/values.mjs';
+import { NAMED_COLORS } from '../../src/air-style/value-tables.mjs';
 import * as animRecords from '../../src/air-runtime/render-plan-anim-records.mjs';
 import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan-anim-records.mjs';
 
@@ -185,18 +181,6 @@ function colorOf(result) {
   return result && Array.isArray(result.color) ? result.color : null;
 }
 
-function assertColorResultParity(bound, unbound, label) {
-  assert.equal(bound === null, unbound === null, `${label}: null-result parity (bound=${JSON.stringify(bound)}, unbound=${JSON.stringify(unbound)})`);
-  const b = colorOf(bound);
-  const u = colorOf(unbound);
-  if (u === null) {
-    assert.equal(b, null, `${label}: bound must also omit color`);
-    return;
-  }
-  assert.ok(Array.isArray(b) && b.length === 4, `${label}: bound color must be a 4-array, got ${JSON.stringify(bound)}`);
-  for (let i = 0; i < 4; i += 1) assertClose(b[i], u[i], `${label}[${i}]`);
-}
-
 function assertColorArrayClose(actual, expected, label, eps = 1e-5) {
   assert.ok(Array.isArray(actual) && Array.isArray(expected) && actual.length === 4 && expected.length === 4, `${label}: expected 4-arrays`);
   for (let i = 0; i < 4; i += 1) assertClose(actual[i], expected[i], `${label}[${i}]`, eps);
@@ -206,35 +190,8 @@ function borderWidthOf(result) {
   return result && typeof result.borderWidth === 'number' ? result.borderWidth : null;
 }
 
-function assertBorderWidthParity(bound, unbound, label) {
-  assert.equal(bound === null, unbound === null, `${label}: null-result parity (bound=${JSON.stringify(bound)}, unbound=${JSON.stringify(unbound)})`);
-  const b = borderWidthOf(bound);
-  const u = borderWidthOf(unbound);
-  if (u === null) {
-    assert.equal(b, null, `${label}: bound must also omit borderWidth`);
-    return;
-  }
-  assertClose(b, u, `${label}: borderWidth`, 1e-5);
-  for (const arr of [bound.borderWidths, unbound.borderWidths]) {
-    assert.ok(Array.isArray(arr) && arr.length === 4, `${label}: borderWidths must be a 4-tuple`);
-  }
-  for (let i = 0; i < 4; i += 1) assertClose(bound.borderWidths[i], unbound.borderWidths[i], `${label}: borderWidths[${i}]`);
-}
-
 function radiusOf(result) {
   return result && Array.isArray(result.radius) ? result.radius : null;
-}
-
-function assertRadiusParity(bound, unbound, label) {
-  assert.equal(bound === null, unbound === null, `${label}: null-result parity (bound=${JSON.stringify(bound)}, unbound=${JSON.stringify(unbound)})`);
-  const b = radiusOf(bound);
-  const u = radiusOf(unbound);
-  if (u === null) {
-    assert.equal(b, null, `${label}: bound must also omit radius`);
-    return;
-  }
-  assert.ok(Array.isArray(b) && b.length === 4, `${label}: bound radius must be a 4-tuple`);
-  for (let i = 0; i < 4; i += 1) assertClose(b[i], u[i], `${label}: radius[${i}]`);
 }
 
 function assertTypedError(fn, code) {
@@ -250,55 +207,35 @@ function assertTypedError(fn, code) {
   return caught;
 }
 
-const LENGTH_CTX = Object.freeze({
-  parentFontSize: 20,
-  rootFontSize: 10,
-  viewport: Object.freeze({ width: 800, height: 600 }),
-  percentBase: 800,
-});
-
-function clamp01(v) {
-  return v < 0 ? 0 : (v > 1 ? 1 : v);
+function assertColorResult(actual, expected, label) {
+  const got = colorOf(actual);
+  if (expected === null) {
+    assert.equal(got, null, `${label}: expected null color, got ${JSON.stringify(actual)}`);
+    return;
+  }
+  assert.ok(Array.isArray(got) && got.length === 4, `${label}: expected 4-array color, got ${JSON.stringify(actual)}`);
+  for (let i = 0; i < 4; i += 1) assertClose(got[i], expected[i], `${label}[${i}]`);
 }
 
-function oracleColorResult(raw, currentColor = null) {
-  const parsed = oracleParseColor(raw, currentColor);
-  if (!parsed) return null;
-  return { color: [clamp01(parsed.r), clamp01(parsed.g), clamp01(parsed.b), clamp01(parsed.a)] };
+function assertBorderWidthResult(actual, expectedPx, label) {
+  if (expectedPx === null) {
+    assert.equal(borderWidthOf(actual), null, `${label}: expected no borderWidth, got ${JSON.stringify(actual)}`);
+    return;
+  }
+  assert.ok(actual !== null, `${label}: expected borderWidth ${expectedPx}, got null`);
+  assertClose(actual.borderWidth, expectedPx, `${label}: borderWidth`, 1e-5);
+  assert.ok(Array.isArray(actual.borderWidths) && actual.borderWidths.length === 4, `${label}: borderWidths must be a 4-tuple`);
+  for (let i = 0; i < 4; i += 1) assertClose(actual.borderWidths[i], expectedPx, `${label}: borderWidths[${i}]`);
 }
 
-function firstTrblToken(raw) {
-  if (typeof raw !== 'string') return undefined;
-  const flat = splitValueTokens(raw.trim());
-  if (flat.length < 1 || flat.length > 4 || flat.includes('/')) return undefined;
-  return flat[0];
-}
-
-function oracleLengthPx(token) {
-  const t = String(token).trim().toLowerCase();
-  if (t === 'thin') return 1;
-  if (t === 'medium') return 3;
-  if (t === 'thick') return 5;
-  const len = oracleParseLength(t);
-  const px = len ? oracleResolveLength(len, LENGTH_CTX) : null;
-  return px !== null && Number.isFinite(px) ? Math.max(0, px) : null;
-}
-
-function oracleBorderWidthResult(raw) {
-  const token = firstTrblToken(raw);
-  if (token === undefined) return null;
-  const px = oracleLengthPx(token);
-  if (px === null) return null;
-  return { borderWidth: px, borderWidths: [px, px, px, px] };
-}
-
-function oracleRadiusResult(raw) {
-  if (typeof raw === 'string' && raw.includes('%')) return null;
-  const token = firstTrblToken(raw);
-  if (token === undefined) return null;
-  const px = oracleLengthPx(token);
-  if (px === null) return null;
-  return { radius: [px, px, px, px] };
+function assertRadiusResult(actual, expectedPx, label) {
+  if (expectedPx === null) {
+    assert.equal(radiusOf(actual), null, `${label}: expected no radius, got ${JSON.stringify(actual)}`);
+    return;
+  }
+  assert.ok(actual !== null, `${label}: expected radius ${expectedPx}, got null`);
+  assert.ok(Array.isArray(actual.radius) && actual.radius.length === 4, `${label}: radius must be a 4-tuple`);
+  for (let i = 0; i < 4; i += 1) assertClose(actual.radius[i], expectedPx, `${label}: radius[${i}]`);
 }
 
 // Under the M140 shorthand-kernel contract, sampleAnimatedStyle resolves the
@@ -319,25 +256,68 @@ function assertUnboundFailsClosed(fn, label) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Bound kernel vs values.mjs oracle color parity (50+ cases) + unbound fail-closed
+// 1. Bound kernel color literals (50+ cases) + unbound fail-closed
 // ---------------------------------------------------------------------------
 
-test('M544 bound kernel vs oracle: animated color parity across named/hex/functional/invalid CSS (149 named colors), unbound fail-closed', () => {
+test('M544 bound kernel: animated color matches CSS Color 4 literals across named/hex/functional/invalid CSS (149 named colors), unbound fail-closed', () => {
   const namedNames = Object.keys(NAMED_COLORS);
-  assert.ok(namedNames.length >= 149, `expected 149 named colors in values.mjs NAMED_COLORS, saw ${namedNames.length}`);
+  assert.ok(namedNames.length >= 149, `expected 149 named colors in canonical NAMED_COLORS table, saw ${namedNames.length}`);
 
-  const extraCases = [
-    '#f00', '#ff0000', '#FF0000', '#0f0', '#00ff00', '#00f', '#abc', '#aabbcc', '#FFEEDD', '#123456',
-    '#ff000080', '#11223344', '#0000', '#ffff', '#80808080',
-    'rgb(255, 0, 0)', 'rgb(100%, 0%, 0%)', 'rgba(10, 20, 30, 0.5)', 'rgb(255 0 0)', 'rgb(255 0 0 / 0.5)',
-    'rgb( 255 , 0 , 0 )', 'rgb(300, -10, 0)',
-    'hsl(120, 50%, 50%)', 'hsla(240, 100%, 50%, 0.5)', 'hsl(0 100% 50%)', 'hsl(0 100% 50% / 25%)',
-    'hwb(120 20% 30%)', 'oklch(0.6 0.1 120)', 'lab(50% 20 30)', 'color(srgb 1 0 0)',
-    'color-mix(in srgb, red 50%, blue 50%)',
-    ' RED ', 'Red', ' RED', ' ',
-    'not-a-color', 'garbage', '#zzz', 'rgb(1, 2', '', '   ', 'rgb()', '  ???  ',
-  ];
-  const colorCases = [...namedNames, ...extraCases];
+  // CSS Color 4 literal expectations (channels 0..1, alpha 0..1). Named
+  // colors come from the canonical NAMED_COLORS data table (RGB bytes / 255).
+  // lab()/oklch() pin the kernel's documented D65-matrix Lab pipeline and
+  // CSS Color 4 OKLab coefficients (f32 channels compared within 1e-5).
+  const namedExpected = new Map(namedNames.map((name) => {
+    const rgba = NAMED_COLORS[name];
+    return [name, [rgba[0] / 255, rgba[1] / 255, rgba[2] / 255, rgba[3]]];
+  }));
+  const extraExpected = new Map([
+    ['#f00', [1, 0, 0, 1]],
+    ['#ff0000', [1, 0, 0, 1]],
+    ['#FF0000', [1, 0, 0, 1]],
+    ['#0f0', [0, 1, 0, 1]],
+    ['#00ff00', [0, 1, 0, 1]],
+    ['#00f', [0, 0, 1, 1]],
+    ['#abc', [170 / 255, 187 / 255, 204 / 255, 1]],
+    ['#aabbcc', [170 / 255, 187 / 255, 204 / 255, 1]],
+    ['#FFEEDD', [1, 238 / 255, 221 / 255, 1]],
+    ['#123456', [18 / 255, 52 / 255, 86 / 255, 1]],
+    ['#ff000080', [1, 0, 0, 128 / 255]],
+    ['#11223344', [17 / 255, 34 / 255, 51 / 255, 68 / 255]],
+    ['#0000', [0, 0, 0, 0]],
+    ['#ffff', [1, 1, 1, 1]],
+    ['#80808080', [128 / 255, 128 / 255, 128 / 255, 128 / 255]],
+    ['rgb(255, 0, 0)', [1, 0, 0, 1]],
+    ['rgb(100%, 0%, 0%)', [1, 0, 0, 1]],
+    ['rgba(10, 20, 30, 0.5)', [10 / 255, 20 / 255, 30 / 255, 0.5]],
+    ['rgb(255 0 0)', [1, 0, 0, 1]],
+    ['rgb(255 0 0 / 0.5)', [1, 0, 0, 0.5]],
+    ['rgb( 255 , 0 , 0 )', [1, 0, 0, 1]],
+    // rgb() clamps out-of-range channels to 0..1.
+    ['rgb(300, -10, 0)', [1, 0, 0, 1]],
+    ['hsl(120, 50%, 50%)', [0.25, 0.75, 0.25, 1]],
+    ['hsla(240, 100%, 50%, 0.5)', [0, 0, 1, 0.5]],
+    ['hsl(0 100% 50%)', [1, 0, 0, 1]],
+    ['hsl(0 100% 50% / 25%)', [1, 0, 0, 0.25]],
+    ['hwb(120 20% 30%)', [0.2, 0.7, 0.2, 1]],
+    ['oklch(0.6 0.1 120)', [0.47273464, 0.53685379, 0.25155514, 1]],
+    ['lab(50% 20 30)', [0.64412582, 0.41115028, 0.26946926, 1]],
+    ['color(srgb 1 0 0)', [1, 0, 0, 1]],
+    ['color-mix(in srgb, red 50%, blue 50%)', [0.5, 0, 0.5, 1]],
+    [' RED ', [1, 0, 0, 1]],
+    ['Red', [1, 0, 0, 1]],
+    [' RED', [1, 0, 0, 1]],
+    [' ', null],
+    ['not-a-color', null],
+    ['garbage', null],
+    ['#zzz', null],
+    ['rgb(1, 2', null],
+    ['', null],
+    ['   ', null],
+    ['rgb()', null],
+    ['  ???  ', null],
+  ]);
+  const colorCases = [...namedNames, ...extraExpected.keys()];
   assert.ok(colorCases.length >= 50, `expected >= 50 color cases, saw ${colorCases.length}`);
 
   for (const raw of colorCases) {
@@ -345,8 +325,8 @@ test('M544 bound kernel vs oracle: animated color parity across named/hex/functi
     const bound = withProvider(countingAdapter, () => sampleColor(raw));
     const boundCalls = counters.color;
 
-    const oracle = oracleColorResult(raw);
-    assertColorResultParity(bound, oracle, `color ${JSON.stringify(raw)}`);
+    const expected = namedExpected.has(raw) ? namedExpected.get(raw) : extraExpected.get(raw);
+    assertColorResult(bound, expected, `color ${JSON.stringify(raw)}`);
 
     if (raw.trim() !== '') {
       assert.ok(boundCalls > 0, `bound color ${JSON.stringify(raw)} must reach the color kernel (calls=${boundCalls})`);
@@ -354,48 +334,107 @@ test('M544 bound kernel vs oracle: animated color parity across named/hex/functi
     assertUnboundFailsClosed(() => sampleColor(raw), `unbound color ${JSON.stringify(raw)}`);
   }
 
-  // Invalid CSS (kernel status 1/2 -> adapter null) matches the values.mjs oracle null result.
+  // Invalid CSS (kernel status 1/2 -> adapter null) still reaches the kernel
+  // and omits the color.
   for (const bad of ['not-a-color', 'garbage', '#zzz', 'rgb(1, 2', '', '   ', 'rgb()']) {
     counters.color = 0;
     const bound = withProvider(countingAdapter, () => sampleColor(bad));
     assert.ok(counters.color > 0, `invalid color ${JSON.stringify(bad)} must still be evaluated by the kernel`);
     assert.equal(bound, null, `invalid color ${JSON.stringify(bad)} -> null`);
-    assert.equal(oracleColorResult(bad), null, `oracle invalid color ${JSON.stringify(bad)} -> null`);
   }
 
   // Sanity anchors on the public output shape.
   assert.deepEqual(withProvider(realAdapter(), () => sampleColor('red')).color, [1, 0, 0, 1]);
-  assert.deepEqual(oracleColorResult('red').color, [1, 0, 0, 1]);
   assertColorArrayClose(
     withProvider(realAdapter(), () => sampleColor('rebeccapurple')).color,
-    [0.4, 0.2, 0.6, 1],
+    [102 / 255, 51 / 255, 153 / 255, 1],
     'rebeccapurple anchor',
   );
 });
 
 // ---------------------------------------------------------------------------
-// 2. Bound kernel vs values.mjs oracle length parity (40+ cases) + unbound fail-closed
+// 2. Bound kernel length literals (40+ cases) + unbound fail-closed
 // ---------------------------------------------------------------------------
 
-test('M544 bound kernel vs oracle: animated border-width and border-radius length parity (40+ cases), unbound fail-closed', () => {
-  const lengthCases = [
-    '12px', '1.5em', '2rem', '50%', '2vw', '3vh', 'calc(100% - 10px)', '0px', '-0px', '0',
-    '0.5px', '1px', '2.5px', '10em', '0.75rem', '100%', '25%', '100vw', '50vh', '1ch', '3.25ch',
-    '-5px', '10', '1E2PX', ' 12px ', 'auto', 'none',
-    'calc(2em + 4px)', 'calc(50% - 2vw)', 'calc(1rem * 2)', 'calc(10px + 20px)', 'calc(2 * 3em)',
-    'min(10px, 2em)', 'max(5px, 1%)', 'clamp(1px, 2vw, 20px)', 'min(1px, 2px, 3px)', 'clamp(10px, 5vw, 100px)',
-    'max(10px)', 'min(10px)', 'calc(100%/3)', 'calc((10px + 2px) * 2)', '1.0e2px', '1e3px', '.5em',
-    '+5px', '5e-1em', '0.0001px', '1000000px', '0.0px', '0em', '0%', '0vw', '0vh', '0ch', '-0', '+0px',
-    'garbage', '12', '12 px', '10PX', '10deg', '10pt', 'var(--x)', 'calc(100% - 10px',
-  ];
-  assert.ok(lengthCases.length >= 40, `expected >= 40 length cases, saw ${lengthCases.length}`);
+test('M544 bound kernel: animated border-width and border-radius match CSS length literals (40+ cases), unbound fail-closed', () => {
+  // Expected px under sampleAnimated's length context: parentFontSize 20 (em),
+  // rootFontSize 10 (rem), viewport 800x600 (vw/vh, % base = 800), ch fallback
+  // 0.5em = 10px; negative results clamp to 0; unsupported units
+  // (pt/deg/var/non-zero unitless/whitespace-separated) reject to null.
+  const lengthExpected = new Map([
+    ['12px', 12],
+    ['1.5em', 30],
+    ['2rem', 20],
+    ['50%', 400],
+    ['2vw', 16],
+    ['3vh', 18],
+    ['calc(100% - 10px)', 790],
+    ['0px', 0],
+    ['-0px', 0],
+    ['0', 0],
+    ['0.5px', 0.5],
+    ['1px', 1],
+    ['2.5px', 2.5],
+    ['10em', 200],
+    ['0.75rem', 7.5],
+    ['100%', 800],
+    ['25%', 200],
+    ['100vw', 800],
+    ['50vh', 300],
+    ['1ch', 10],
+    ['3.25ch', 32.5],
+    ['-5px', 0],
+    ['10', null],
+    ['1E2PX', 100],
+    [' 12px ', 12],
+    ['auto', null],
+    ['none', null],
+    ['calc(2em + 4px)', 44],
+    ['calc(50% - 2vw)', 384],
+    ['calc(1rem * 2)', 20],
+    ['calc(10px + 20px)', 30],
+    ['calc(2 * 3em)', 120],
+    ['min(10px, 2em)', 10],
+    ['max(5px, 1%)', 8],
+    ['clamp(1px, 2vw, 20px)', 16],
+    ['min(1px, 2px, 3px)', 1],
+    ['clamp(10px, 5vw, 100px)', 40],
+    ['max(10px)', 10],
+    ['min(10px)', 10],
+    ['calc(100%/3)', 800 / 3],
+    ['calc((10px + 2px) * 2)', 24],
+    ['1.0e2px', 100],
+    ['1e3px', 1000],
+    ['.5em', 10],
+    ['+5px', 5],
+    ['5e-1em', 10],
+    ['0.0001px', 0.0001],
+    ['1000000px', 1000000],
+    ['0.0px', 0],
+    ['0em', 0],
+    ['0%', 0],
+    ['0vw', 0],
+    ['0vh', 0],
+    ['0ch', 0],
+    ['-0', 0],
+    ['+0px', 0],
+    ['garbage', null],
+    ['12', null],
+    ['12 px', null],
+    ['10PX', 10],
+    ['10deg', null],
+    ['10pt', null],
+    ['var(--x)', null],
+    ['calc(100% - 10px', null],
+  ]);
+  assert.ok(lengthExpected.size >= 40, `expected >= 40 length cases, saw ${lengthExpected.size}`);
 
-  for (const raw of lengthCases) {
+  for (const [raw, expectedPx] of lengthExpected) {
     counters.length = 0;
     const bound = withProvider(countingAdapter, () => sampleBorderWidth(raw));
     assert.ok(counters.length > 0, `bound border-width ${JSON.stringify(raw)} must reach the length kernel (calls=${counters.length})`);
 
-    assertBorderWidthParity(bound, oracleBorderWidthResult(raw), `border-width ${JSON.stringify(raw)}`);
+    assertBorderWidthResult(bound, expectedPx, `border-width ${JSON.stringify(raw)}`);
     assertUnboundFailsClosed(() => sampleBorderWidth(raw), `unbound border-width ${JSON.stringify(raw)}`);
   }
 
@@ -405,7 +444,7 @@ test('M544 bound kernel vs oracle: animated border-width and border-radius lengt
     const bound = withProvider(countingAdapter, () => sampleBorderWidth(keyword));
     assert.equal(counters.length, 0, `border-width ${keyword} keyword short-circuits before the adapter`);
     assert.equal(bound.borderWidth, px, `border-width ${keyword} -> ${px}px`);
-    assertBorderWidthParity(bound, oracleBorderWidthResult(keyword), `border-width ${keyword}`);
+    assertBorderWidthResult(bound, px, `border-width ${keyword}`);
   }
 
   // Empty/whitespace border-width is dropped by the TRBL expander before any parse (pre-existing).
@@ -414,16 +453,28 @@ test('M544 bound kernel vs oracle: animated border-width and border-radius lengt
     const bound = withProvider(countingAdapter, () => sampleBorderWidth(empty));
     assert.equal(counters.length, 0, `empty border-width ${JSON.stringify(empty)} never reaches parseLength`);
     assert.equal(bound, null, `empty border-width ${JSON.stringify(empty)} -> null`);
-    assert.equal(bound, oracleBorderWidthResult(empty));
   }
 
   // Border-radius routes through the same parseLength call site (TRBL top token representative).
-  const radiusCases = ['8px', '1.5em', '2rem', 'calc(10px + 2px)', '0', '0px', '1ch', '2vw', '3vh', 'garbage', '-5px', '0.5rem'];
-  for (const raw of radiusCases) {
+  const radiusExpected = new Map([
+    ['8px', 8],
+    ['1.5em', 30],
+    ['2rem', 20],
+    ['calc(10px + 2px)', 12],
+    ['0', 0],
+    ['0px', 0],
+    ['1ch', 10],
+    ['2vw', 16],
+    ['3vh', 18],
+    ['garbage', null],
+    ['-5px', 0],
+    ['0.5rem', 5],
+  ]);
+  for (const [raw, expectedPx] of radiusExpected) {
     counters.length = 0;
     const bound = withProvider(countingAdapter, () => sampleRadius(raw));
     assert.ok(counters.length > 0, `bound border-radius ${JSON.stringify(raw)} must reach the length kernel`);
-    assertRadiusParity(bound, oracleRadiusResult(raw), `border-radius ${JSON.stringify(raw)}`);
+    assertRadiusResult(bound, expectedPx, `border-radius ${JSON.stringify(raw)}`);
     assertUnboundFailsClosed(() => sampleRadius(raw), `unbound border-radius ${JSON.stringify(raw)}`);
   }
   // Percentage radii fail closed in the caller before the adapter (no box base).
@@ -431,8 +482,7 @@ test('M544 bound kernel vs oracle: animated border-width and border-radius lengt
     counters.length = 0;
     const bound = withProvider(countingAdapter, () => sampleRadius(pct));
     assert.equal(counters.length, 0, `percentage border-radius ${pct} is rejected before parseLength`);
-    assert.equal(bound, null);
-    assert.equal(bound, oracleRadiusResult(pct));
+    assert.equal(bound, null, `percentage border-radius ${pct} -> null`);
   }
 
   // Sanity anchors.
@@ -447,7 +497,7 @@ test('M544 bound kernel vs oracle: animated border-width and border-radius lengt
 // 3. currentColor option contract + two-pass animated currentColor
 // ---------------------------------------------------------------------------
 
-test('M544 currentColor: { currentColor } option object reaches the kernel and bound currentColor matches oracle; unbound fails closed', () => {
+test('M544 currentColor: { currentColor } option object reaches the kernel and bound currentColor matches the CSS literal; unbound fails closed', () => {
   const seenArgs = [];
   const capturing = wrapExports({
     air_style_value_parse_color: (...args) => {
@@ -457,26 +507,23 @@ test('M544 currentColor: { currentColor } option object reaches the kernel and b
   });
   const capturingAdapter = createValueCoreAdapter({ exports: capturing, memory: realMemory });
   const staticColor = [0.25, 0.5, 0.75, 0.5];
-  const staticCcObject = { r: staticColor[0], g: staticColor[1], b: staticColor[2], a: staticColor[3] };
 
   // Concrete object currentColor context -> kernel hasCurrent=1 + channels.
   seenArgs.length = 0;
   const bound = withProvider(capturingAdapter, () => sampleColor('currentColor', { color: staticColor }));
   assert.ok(seenArgs.length >= 1, 'currentColor sampling must reach the color kernel');
   assert.deepEqual(seenArgs[0], [1, 0.25, 0.5, 0.75, 0.5], 'parseColor kernel args must be [hasCurrent, r, g, b, a]');
-  const oracleCc = oracleColorResult('currentColor', staticCcObject);
-  assertColorResultParity(bound, oracleCc, 'currentColor with static color (bound vs values.mjs oracle)');
+  assertColorResult(bound, staticColor, 'currentColor with static color');
   assertColorArrayClose(colorOf(bound), staticColor, 'bound currentColor resolves to static color');
   assertUnboundFailsClosed(
     () => sampleColor('currentColor', { color: staticColor }),
     'unbound currentColor with static color',
   );
 
-  // No usable currentColor context -> hasCurrent=0, null result matching oracle.
+  // No usable currentColor context -> hasCurrent=0, null result.
   seenArgs.length = 0;
   const boundNone = withProvider(capturingAdapter, () => sampleColor('currentColor'));
   assert.equal(boundNone, null, 'unbound-context currentColor -> null');
-  assert.equal(oracleColorResult('currentColor', null), null, 'oracle without currentColor context -> null');
   assert.ok(seenArgs.length >= 1, 'currentColor without context still reaches the kernel');
   assert.deepEqual(seenArgs[0], [0, 0, 0, 0, 0], 'absent currentColor -> hasCurrent=0, zero channels');
   assertUnboundFailsClosed(() => sampleColor('currentColor'), 'unbound currentColor without context');
@@ -498,12 +545,9 @@ test('M544 currentColor: { currentColor } option object reaches the kernel and b
   assertClose(ccCall[2], 20 / 255, 'currentColor.g');
   assertClose(ccCall[3], 30 / 255, 'currentColor.b');
   assertClose(ccCall[4], 1, 'currentColor.a');
-  const oracleRgb = oracleParseColor('rgb(10, 20, 30)');
-  assert.ok(oracleRgb, 'oracle parses rgb(10, 20, 30)');
-  assertColorArrayClose(boundTwo.color, [oracleRgb.r, oracleRgb.g, oracleRgb.b, oracleRgb.a], 'two-pass color vs oracle');
-  const oracleCcBg = oracleParseColor('currentColor', oracleRgb);
-  assert.ok(oracleCcBg, 'oracle resolves currentColor against animated color');
-  assertColorArrayClose(boundTwo.bgColor, [oracleCcBg.r, oracleCcBg.g, oracleCcBg.b, oracleCcBg.a], 'two-pass bgColor vs oracle');
+  const rgbLiteral = [10 / 255, 20 / 255, 30 / 255, 1];
+  assertColorArrayClose(boundTwo.color, rgbLiteral, 'two-pass color vs rgb(10, 20, 30) literal');
+  assertColorArrayClose(boundTwo.bgColor, rgbLiteral, 'two-pass bgColor resolves currentColor to the animated color');
   assertColorArrayClose(boundTwo.bgColor, boundTwo.color, 'bound bgColor equals the animated currentColor');
   assertUnboundFailsClosed(() => sampleAnimated({}, twoPassFrames), 'unbound two-pass currentColor');
 
@@ -515,8 +559,6 @@ test('M544 currentColor: { currentColor } option object reaches the kernel and b
   const boundBorder = withProvider(realAdapter(), () => sampleAnimated({ color: staticColor }, borderColorFrames));
   assertColorArrayClose(boundBorder.borderColor, staticColor, 'border-color currentColor bound');
   assert.deepEqual(boundBorder.borderColor, staticColor);
-  const oracleBorderCc = oracleColorResult('currentColor', staticCcObject);
-  assertColorArrayClose(boundBorder.borderColor, oracleBorderCc.color, 'border-color currentColor vs oracle');
   assertUnboundFailsClosed(
     () => sampleAnimated({ color: staticColor }, borderColorFrames),
     'unbound border-color currentColor',
