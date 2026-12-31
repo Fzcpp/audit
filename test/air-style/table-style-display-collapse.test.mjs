@@ -1,8 +1,16 @@
 // M1310: table display normalization (resolver displayOverride word, M709 contract) and
 // table-style longhand normalization (border-collapse / border-spacing /
 // caption-side) with ASCII-only keyword folding. Pure Node, no browser.
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 import {
   buildTableStyle,
@@ -20,6 +28,25 @@ import {
 import { doc, el } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
+
+// M160 VALCUT VC1: value parsing evaluates through the bound value core
+// adapter (no JS fallback). Bind the real unified core wasm for these tests
+// and restore the previous provider afterwards.
+const wasmModule = new WebAssembly.Module(
+  new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+);
+const wasmInstance = new WebAssembly.Instance(wasmModule, {});
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: wasmInstance.exports,
+  memory: wasmInstance.exports.memory,
+});
+const initialValueCoreProvider = getValueCoreAdapterProvider();
+before(() => {
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
+after(() => {
+  setValueCoreAdapterProvider(initialValueCoreProvider);
+});
 // KELVIN SIGN folds to 'k' under JS toLowerCase but never under CSS ASCII
 // folding; NBSP/VT are JS whitespace but not CSS whitespace.
 const KELVIN = String.fromCharCode(0x212A);

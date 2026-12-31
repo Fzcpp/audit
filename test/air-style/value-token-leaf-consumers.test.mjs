@@ -236,22 +236,28 @@ test('TOKLEAF (b): real CSS splitting respects calc()/var() nesting, quoted comm
   }
 });
 
-test('TOKLEAF (c): all 6 consumers import the splitters from value-tokenize.mjs only, keeping only non-cutover values.mjs imports', () => {
+test('TOKLEAF (c): all 6 consumers import the splitters from value-tokenize.mjs only and zero values.mjs imports', () => {
   const expected = Object.freeze({
     'src/air-assembly/background-geometry.mjs': Object.freeze({
       tokenizeSpec: '../air-style/value-tokenize.mjs',
       tokenizeNames: ['splitTopLevel', 'splitValueTokens'],
-      valuesNames: ['parseBackgroundImageLayers', 'parseBackgroundPosition', 'parseBackgroundSize', 'parseLength', 'resolveLength', 'resolveVars'],
+      valuesNames: null,
+      adapterSpec: '../air-style/value-core-adapter.mjs',
+      adapterNames: ['VALUE_CORE_ADAPTER_ERROR', 'ValueCoreAdapterError', 'resolveValueCoreAdapter'],
     }),
     'src/air-assembly/clip-path.mjs': Object.freeze({
       tokenizeSpec: '../air-style/value-tokenize.mjs',
       tokenizeNames: ['splitValueTokens'],
-      valuesNames: ['decomposeAffinePercentCalc', 'evaluateCalc', 'parseClipPath', 'resolveClipPath', 'resolveVars'],
+      valuesNames: null,
+      adapterSpec: '../air-style/value-core-adapter.mjs',
+      adapterNames: ['VALUE_CORE_ADAPTER_ERROR', 'ValueCoreAdapterError', 'resolveValueCoreAdapter'],
     }),
     'src/air-assembly/image-resources.mjs': Object.freeze({
       tokenizeSpec: '../air-style/value-tokenize.mjs',
       tokenizeNames: ['splitValueTokens'],
-      valuesNames: ['resolveLength'],
+      valuesNames: null,
+      adapterSpec: '../air-style/value-core-adapter.mjs',
+      adapterNames: ['VALUE_CORE_ADAPTER_ERROR', 'ValueCoreAdapterError', 'resolveValueCoreAdapter'],
     }),
     'src/air-runtime/render-plan-style.mjs': Object.freeze({
       tokenizeSpec: '../air-style/value-tokenize.mjs',

@@ -219,10 +219,12 @@ test('transform-percent.mjs is a resolver-free leaf, consumers import it, and ex
   assert.equal(leafSource.includes('resolver.mjs'), false, 'transform-percent.mjs must not reference resolver.mjs');
   assert.doesNotMatch(leafSource, /\bfrom\s+['"][^'"]*resolver[^'"]*['"]/);
   assert.equal(leafSource.includes('values.mjs'), false, 'transform-percent.mjs must not import or reference values.mjs');
-  assert.match(
-    leafSource,
-    /import\s*\{[\s\S]*?\bVALUE_CORE_ADAPTER_ERROR\b[\s\S]*?\bValueCoreAdapterError\b[\s\S]*?\bresolveValueCoreAdapter\b[\s\S]*?\}\s*from\s*'\.\/value-core-adapter\.mjs'/,
-    'transform-percent.mjs must import its length parsing from the value core adapter',
+  const adapterImport = leafSource.match(/import\s*\{([^}]*)\}\s*from\s*'\.\/value-core-adapter\.mjs'/);
+  assert.notEqual(adapterImport, null, 'transform-percent.mjs must import from ./value-core-adapter.mjs');
+  assert.deepEqual(
+    adapterImport[1].split(',').map((name) => name.trim()).filter(Boolean).sort(),
+    ['VALUE_CORE_ADAPTER_ERROR', 'ValueCoreAdapterError', 'resolveValueCoreAdapter'],
+    'transform-percent.mjs value-core-adapter import names',
   );
 
   assert.equal(typeof leafMod.resolveTransformPercentMatrix, 'function');
