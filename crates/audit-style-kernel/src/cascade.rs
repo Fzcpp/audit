@@ -1794,7 +1794,7 @@ pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
             Ok(words) => {
                 out.records[node_index] = words;
                 out.errors[node_index] = NODE_ERR_NONE;
-                out.resolved_nodes += 1; #[cfg(feature = "clip-geometry-box")] crate::clip_geometry_box::record(words[W_CLIP_SHAPE_REF], entry.clip_refbox_code);
+                out.resolved_nodes += 1; #[cfg(feature = "clip-geometry-box")] crate::clip_geometry_box::record(node_index as u32, entry.clip_refbox_code);
             }
             Err(err) => {
                 out.side_tables.restore(side_snapshot);

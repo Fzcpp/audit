@@ -1714,12 +1714,14 @@ pub extern "C" fn air_style_clip_parse_box_kind(ptr: u32, len: u32) -> i32 {
     clip_parse_box_kind_arena(ptr as usize as *const u8, len as usize)
 }
 
-/// Pointer to the thread-local packed `[rowId, code, ...]` clip reference-box
-/// map rebuilt by the last `resolve_all` build (`clip-geometry-box` feature,
-/// M514): `rowId` is the 1-based UST1 `clipShapes` row id (StyleRecord v2 word
-/// 111 ref), `code` is the CSS reference-box code (`1` border-box / `2`
-/// padding-box / `3` content-box / `4` fill-box / `5` stroke-box). `0` when
-/// empty; valid until the next resolve.
+/// Pointer to the thread-local packed `[nodeIndex, code, ...]` clip
+/// reference-box map rebuilt by the last `resolve_all` build
+/// (`clip-geometry-box` feature, M514/M519): `nodeIndex` is the 0-based node
+/// row index matching the StyleRecord rows / error rows (`air_style_node_count`
+/// rows; node 0 is the document root), `code` is the CSS reference-box code
+/// (`1` border-box / `2` padding-box / `3` content-box / `4` fill-box / `5`
+/// stroke-box; JS wiring translates `4`->`3`, `5`->`1` before
+/// `air_render_set_clip_refbox`). `0` when empty; valid until the next resolve.
 #[cfg(feature = "clip-geometry-box")]
 #[no_mangle]
 pub extern "C" fn air_style_clip_refbox_map_ptr() -> u32 {

@@ -1,8 +1,8 @@
-//! M514 `clip-geometry-box` feature integration tests: CSS `clip-path`
+//! M514/M519 `clip-geometry-box` feature integration tests: CSS `clip-path`
 //! `<geometry-box>` keyword parsing (`parse_clip_path_with_box`), cascade
 //! acceptance of geometry-box declarations, UST1 clipShapes row emission, the
-//! thread-local `[rowId, code, ...]` refbox map, and the raw `air_style_clip_*`
-//! ABI probe exports.
+//! thread-local `[nodeIndex, code, ...]` refbox map, the `core_embed` export
+//! surface registration, and the raw `air_style_clip_*` ABI probe exports.
 
 #![cfg(feature = "clip-geometry-box")]
 
@@ -12,6 +12,7 @@ use audit_style_kernel::clip_geometry_box::{
     CLIP_REFBOX_CODE_FILL_BOX, CLIP_REFBOX_CODE_NONE, CLIP_REFBOX_CODE_PADDING_BOX,
     CLIP_REFBOX_CODE_STROKE_BOX,
 };
+use audit_style_kernel::core_embed::ABI_FUNCTION_EXPORTS;
 use audit_style_kernel::ust1::decode_side_tables_ust1;
 use audit_style_kernel::values::{
     clip_geometry_box_code, parse_clip_path, parse_clip_path_with_box, ClipShape, LenUnit,
@@ -315,16 +316,197 @@ fn cascade_emits_clip_shapes_rows_and_refbox_map_for_geometry_boxes() {
     let circle = &clip_rows[(records[4][W_CLIP_SHAPE_REF] - 1) as usize];
     assert_eq!(circle.kind, 3, "circle kind");
 
-    // Refbox map: pb_row and bb_row share the same row with conflicting codes
-    // (padding-box 2 vs border-box 1) so that row is ambiguous and omitted;
-    // the circle row carries content-box 3. Plain rows carry no entry.
+    // Refbox map: per-node [nodeIndex, code] pairs. Node 1 (padding-box),
+    // node 2 (suffix padding-box) and node 3 (bare padding-box) carry code 2;
+    // node 4 (content-box circle) carries code 3; node 5 (border-box inset(0))
+    // shares the SAME interned clipShapes row as the padding-box nodes but
+    // keeps its own distinct code 1. Plain node 6 and dropped node 7 are
+    // omitted, as is the document root node 0.
     let map = refbox_map_snapshot();
-    let circle_ref = records[4][W_CLIP_SHAPE_REF];
-    assert_eq!(map, vec![circle_ref, CLIP_REFBOX_CODE_CONTENT_BOX], "refbox map pairs");
+    assert_eq!(
+        map,
+        vec![
+            1,
+            CLIP_REFBOX_CODE_PADDING_BOX,
+            2,
+            CLIP_REFBOX_CODE_PADDING_BOX,
+            3,
+            CLIP_REFBOX_CODE_PADDING_BOX,
+            4,
+            CLIP_REFBOX_CODE_CONTENT_BOX,
+            5,
+            CLIP_REFBOX_CODE_BORDER_BOX,
+        ],
+        "per-node refbox map pairs"
+    );
+    assert_eq!(
+        records[5][W_CLIP_SHAPE_REF], pb_row,
+        "border-box inset(0) still interns to the same canonical clipShapes row"
+    );
 }
 
 #[test]
-fn refbox_map_keeps_unambiguous_rows_and_omits_conflicting_or_plain_rows() {
+fn per_node_refbox_map_keeps_distinct_codes_for_identical_shapes() {
+    // Four siblings with the IDENTICAL basic shape `inset(0)` but different
+    // (or absent) geometry boxes: all four share one canonical UST1
+    // clipShapes row (shape fields unchanged) while each node records its own
+    // code.
+    let rules = [
+        class_rule("n0", &[("clip-path", "padding-box inset(0)")], 0.0),
+        class_rule("n1", &[("clip-path", "border-box inset(0)")], 1.0),
+        class_rule("n2", &[("clip-path", "content-box inset(0)")], 2.0),
+        class_rule("n3", &[("clip-path", "inset(0)")], 3.0),
+    ];
+    let session = resolve(&rules, &["n0", "n1", "n2", "n3"]);
+    let records = session.records();
+    assert_eq!(session.errors(), &[0u32; 5]);
+    let row = records[1][W_CLIP_SHAPE_REF];
+    assert_ne!(row, 0);
+    for node in 2..=4 {
+        assert_eq!(
+            records[node][W_CLIP_SHAPE_REF], row,
+            "node {node} shares the canonical clipShapes row"
+        );
+    }
+    let clip_rows = decode_clip_shapes(&session.side_bytes_le());
+    assert_eq!(clip_rows.len(), 1, "one canonical interned clipShapes row");
+    assert_eq!(
+        refbox_map_snapshot(),
+        vec![
+            1,
+            CLIP_REFBOX_CODE_PADDING_BOX,
+            2,
+            CLIP_REFBOX_CODE_BORDER_BOX,
+            3,
+            CLIP_REFBOX_CODE_CONTENT_BOX,
+        ],
+        "node0 -> 2, node1 -> 1, node2 -> 3, plain node3 absent"
+    );
+}
+
+#[test]
+fn per_node_refbox_map_updates_across_sequential_resolves_and_node_removal() {
+    // Same session, two sequential resolves: node 0 switches from
+    // padding-box to a plain inset(0) -> its entry must disappear (no stale
+    // code), while the other nodes keep their codes.
+    let mut session = KernelSession::default();
+    let rules = [
+        class_rule("n0", &[("clip-path", "padding-box inset(0)")], 0.0),
+        class_rule("n1", &[("clip-path", "border-box inset(0)")], 1.0),
+        class_rule("n2", &[("clip-path", "content-box inset(0)")], 2.0),
+    ];
+    let classes = ["n0", "n1", "n2"];
+    assert_eq!(session.register_rules(&table(&rules)), Ok(()));
+    assert_eq!(session.set_tree(&encode_tree(&classes)), Ok(()));
+    assert_eq!(session.resolve(), STATUS_OK);
+    assert_eq!(
+        refbox_map_snapshot(),
+        vec![
+            1,
+            CLIP_REFBOX_CODE_PADDING_BOX,
+            2,
+            CLIP_REFBOX_CODE_BORDER_BOX,
+            3,
+            CLIP_REFBOX_CODE_CONTENT_BOX,
+        ]
+    );
+
+    let rules2 = [
+        class_rule("n0", &[("clip-path", "inset(0)")], 0.0),
+        class_rule("n1", &[("clip-path", "border-box inset(0)")], 1.0),
+        class_rule("n2", &[("clip-path", "content-box inset(0)")], 2.0),
+    ];
+    assert_eq!(session.register_rules(&table(&rules2)), Ok(()));
+    assert_eq!(session.set_tree(&encode_tree(&classes)), Ok(()));
+    assert_eq!(session.resolve(), STATUS_OK);
+    assert_eq!(
+        refbox_map_snapshot(),
+        vec![
+            2,
+            CLIP_REFBOX_CODE_BORDER_BOX,
+            3,
+            CLIP_REFBOX_CODE_CONTENT_BOX,
+        ],
+        "node 0 dropped out of the map after becoming a plain shape"
+    );
+
+    // Node removal: shrink the tree to a single element -> only the new node
+    // rows appear (no stale entries for removed node indices).
+    let rules3 = [
+        class_rule("n0", &[("clip-path", "fill-box inset(0)")], 0.0),
+        class_rule("n1", &[("clip-path", "border-box inset(0)")], 1.0),
+    ];
+    assert_eq!(session.register_rules(&table(&rules3)), Ok(()));
+    assert_eq!(session.set_tree(&encode_tree(&["n0"])), Ok(()));
+    assert_eq!(session.resolve(), STATUS_OK);
+    assert_eq!(
+        refbox_map_snapshot(),
+        vec![1, CLIP_REFBOX_CODE_FILL_BOX],
+        "shrunk tree leaves only the remaining node's entry"
+    );
+}
+
+#[test]
+fn per_node_refbox_map_ptr_len_word_count_and_empty_semantics() {
+    // Empty map: resolve a plain shape only -> ptr 0, len 0.
+    let plain_rules = [class_rule("p", &[("clip-path", "inset(0)")], 0.0)];
+    let _session = resolve(&plain_rules, &["p"]);
+    assert_eq!(abi::air_style_clip_refbox_map_len(), 0, "empty map len");
+    assert_eq!(abi::air_style_clip_refbox_map_ptr(), 0, "empty map ptr is 0");
+
+    // Non-empty map: len is the u32 word count (2 per node entry), pointer
+    // non-zero and stable across consecutive calls until the next resolve.
+    let rules = [
+        class_rule("a", &[("clip-path", "padding-box inset(0)")], 0.0),
+        class_rule("b", &[("clip-path", "fill-box circle(10px)")], 1.0),
+    ];
+    let _session = resolve(&rules, &["a", "b"]);
+    assert_eq!(abi::air_style_clip_refbox_map_len(), 4, "two pairs = four u32 words");
+    let ptr1 = abi::air_style_clip_refbox_map_ptr();
+    let ptr2 = abi::air_style_clip_refbox_map_ptr();
+    assert_ne!(ptr1, 0, "non-empty map ptr");
+    assert_eq!(ptr1, ptr2, "ptr stable until next resolve");
+    assert_eq!(abi::air_style_clip_refbox_map_len(), 4);
+    assert_eq!(
+        refbox_map_snapshot(),
+        vec![1, CLIP_REFBOX_CODE_PADDING_BOX, 2, CLIP_REFBOX_CODE_FILL_BOX]
+    );
+
+    // A later plain resolve clears the map again (ptr 0, len 0).
+    let _session = resolve(&plain_rules, &["p"]);
+    assert_eq!(abi::air_style_clip_refbox_map_len(), 0);
+    assert_eq!(abi::air_style_clip_refbox_map_ptr(), 0);
+}
+
+#[test]
+fn core_embed_registers_only_the_two_map_exports() {
+    assert!(
+        ABI_FUNCTION_EXPORTS.contains(&"air_style_clip_refbox_map_ptr"),
+        "core_embed must list air_style_clip_refbox_map_ptr"
+    );
+    assert!(
+        ABI_FUNCTION_EXPORTS.contains(&"air_style_clip_refbox_map_len"),
+        "core_embed must list air_style_clip_refbox_map_len"
+    );
+    assert!(
+        !ABI_FUNCTION_EXPORTS.contains(&"air_style_clip_parse_box_kind"),
+        "test-helper probe must stay out of the core_embed export surface"
+    );
+    assert_eq!(
+        ABI_FUNCTION_EXPORTS.len(),
+        15
+            + if cfg!(feature = "abi-v3") { 2 } else { 0 }
+            + if cfg!(feature = "content-info") { 3 } else { 0 }
+            + if cfg!(feature = "selector-parse") { 8 } else { 0 }
+            + if cfg!(feature = "selector-query") { 5 } else { 0 }
+            + if cfg!(feature = "values-parse") { 11 } else { 0 }
+            + if cfg!(feature = "inline-parse") { 11 } else { 0 }
+            + 2
+    );
+}
+
+#[test]
+fn refbox_map_keeps_same_code_nodes_and_distinct_shapes() {
     let rules = [
         class_rule("pb1", &[("clip-path", "padding-box inset(0)")], 0.0),
         class_rule("pb2", &[("clip-path", "inset(0) padding-box")], 1.0),
@@ -340,8 +522,15 @@ fn refbox_map_keeps_unambiguous_rows_and_omits_conflicting_or_plain_rows() {
     assert_eq!(records[4][W_CLIP_SHAPE_REF], row);
     assert_eq!(
         refbox_map_snapshot(),
-        vec![row, CLIP_REFBOX_CODE_PADDING_BOX],
-        "same-code interned row stays mapped, plain node does not erase it"
+        vec![
+            1,
+            CLIP_REFBOX_CODE_PADDING_BOX,
+            2,
+            CLIP_REFBOX_CODE_PADDING_BOX,
+            3,
+            CLIP_REFBOX_CODE_PADDING_BOX,
+        ],
+        "each geometry-box node records its own code; plain node 4 is absent"
     );
 
     // Two distinct shapes with different boxes stay separately mapped.
@@ -353,10 +542,11 @@ fn refbox_map_keeps_unambiguous_rows_and_omits_conflicting_or_plain_rows() {
     let records = session.records();
     let map = refbox_map_snapshot();
     assert_eq!(map.len(), 4, "two pairs");
-    assert_eq!(map[0], records[1][W_CLIP_SHAPE_REF]);
+    assert_eq!(map[0], 1);
     assert_eq!(map[1], CLIP_REFBOX_CODE_CONTENT_BOX);
-    assert_eq!(map[2], records[2][W_CLIP_SHAPE_REF]);
+    assert_eq!(map[2], 2);
     assert_eq!(map[3], CLIP_REFBOX_CODE_FILL_BOX);
+    assert_ne!(records[1][W_CLIP_SHAPE_REF], records[2][W_CLIP_SHAPE_REF]);
 }
 
 #[test]
