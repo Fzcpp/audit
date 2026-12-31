@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   CORE_VS_LEGACY_SCHEMA,
@@ -36,6 +37,14 @@ import {
   ABBA_DEFAULT_SEED,
   ABBA_MIN_PAIRS,
 } from '../../tools/air-perf/abba-runner.mjs';
+import {
+  CORE_ABI_VERSION,
+  CORE_CAPABILITY_BITS_V5,
+  CORE_FUNCTION_EXPORTS,
+  CORE_FUNCTION_EXPORT_COUNT,
+  CORE_MEMORY_EXPORT,
+  CORE_WASM_RELATIVE_PATH,
+} from '../../src/air-kernel-core/core-loader.mjs';
 
 // No browser is launched anywhere in this file: executeRun / runSampleFn are
 // injected mocks, and plan-only mode never imports the sample runner.
@@ -43,6 +52,28 @@ import {
 const HARDWARE_RENDERER = 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)';
 const SOFTWARE_RENDERER = 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)';
 const VALID_SHA256 = 'a'.repeat(64);
+
+const LIVE_CORE_WASM_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', CORE_WASM_RELATIVE_PATH);
+
+function probeLiveAbi5Core() {
+  const bytes = fs.readFileSync(LIVE_CORE_WASM_PATH);
+  const moduleObj = new WebAssembly.Module(bytes);
+  const exportsList = WebAssembly.Module.exports(moduleObj);
+  const importsList = WebAssembly.Module.imports(moduleObj);
+  const functionNames = exportsList.filter((e) => e.kind === 'function').map((e) => e.name);
+  const memoryNames = exportsList.filter((e) => e.kind === 'memory').map((e) => e.name);
+  const instance = new WebAssembly.Instance(moduleObj, {});
+  return {
+    totalExports: exportsList.length,
+    functionNames,
+    memoryNames,
+    importCount: importsList.length,
+    abiVersion: instance.exports.air_core_abi_version(),
+    capabilities: instance.exports.air_core_capabilities() >>> 0,
+  };
+}
+
+const LIVE_CORE = probeLiveAbi5Core();
 
 function validCoreArtifact(overrides = {}) {
   return {
@@ -143,12 +174,34 @@ function passingSampleResult(options) {
   };
 }
 
-test('M124 pinned unified-core expectations and fixed core-vs-legacy arms', () => {
-  assert.equal(EXPECTED_CORE_EXPORT_COUNT, 112);
-  assert.equal(EXPECTED_CORE_IMPORT_COUNT, 0);
-  assert.equal(EXPECTED_CORE_MEMORY_COUNT, 1);
-  assert.equal(EXPECTED_CORE_CAPABILITIES, 0x7e);
-  assert.equal(CORE_CAPABILITY_BITS.knownMask, 0x7e);
+const LIVE_CAP_HEX = `0x${LIVE_CORE.capabilities.toString(16)}`;
+
+test('M124 pinned unified-core expectations match the live ABI 5 core contract', () => {
+  assert.equal(LIVE_CORE.abiVersion, CORE_ABI_VERSION);
+  assert.equal(LIVE_CORE.abiVersion, 5);
+  assert.equal(LIVE_CORE.importCount, 0);
+  assert.deepEqual(LIVE_CORE.memoryNames, [CORE_MEMORY_EXPORT]);
+  assert.equal(CORE_FUNCTION_EXPORTS.length, CORE_FUNCTION_EXPORT_COUNT);
+  assert.equal(LIVE_CORE.functionNames.length, CORE_FUNCTION_EXPORT_COUNT);
+  for (const name of CORE_FUNCTION_EXPORTS) {
+    assert.ok(LIVE_CORE.functionNames.includes(name), `live core wasm must export ${name}`);
+  }
+  assert.equal(LIVE_CORE.capabilities, CORE_CAPABILITY_BITS_V5.KNOWN_MASK);
+  assert.equal(LIVE_CAP_HEX, '0x7ffffffe');
+
+  assert.equal(EXPECTED_CORE_EXPORT_COUNT, LIVE_CORE.totalExports);
+  assert.equal(EXPECTED_CORE_EXPORT_COUNT >= CORE_FUNCTION_EXPORT_COUNT + 1, true);
+  assert.equal(EXPECTED_CORE_IMPORT_COUNT, LIVE_CORE.importCount);
+  assert.equal(EXPECTED_CORE_MEMORY_COUNT, LIVE_CORE.memoryNames.length);
+  assert.equal(EXPECTED_CORE_CAPABILITIES, LIVE_CORE.capabilities);
+  assert.equal(CORE_CAPABILITY_BITS.knownMask, CORE_CAPABILITY_BITS_V5.KNOWN_MASK);
+  assert.equal(CORE_CAPABILITY_BITS.knownMask, 0x7ffffffe);
+  assert.equal(CORE_CAPABILITY_BITS.layout, CORE_CAPABILITY_BITS_V5.LAYOUT);
+  assert.equal(CORE_CAPABILITY_BITS.style, CORE_CAPABILITY_BITS_V5.STYLE);
+  assert.equal(CORE_CAPABILITY_BITS.render, CORE_CAPABILITY_BITS_V5.RENDER);
+  assert.equal(CORE_CAPABILITY_BITS.font, CORE_CAPABILITY_BITS_V5.FONT);
+  assert.equal(CORE_CAPABILITY_BITS.sharedMemory, CORE_CAPABILITY_BITS_V5.SHARED_MEMORY);
+  assert.equal(CORE_CAPABILITY_BITS.zeroCopyArena, CORE_CAPABILITY_BITS_V5.ZERO_COPY_ARENA);
   assert.equal(
     CORE_CAPABILITY_BITS.layout | CORE_CAPABILITY_BITS.style | CORE_CAPABILITY_BITS.render
     | CORE_CAPABILITY_BITS.font | CORE_CAPABILITY_BITS.sharedMemory | CORE_CAPABILITY_BITS.zeroCopyArena,
@@ -166,12 +219,17 @@ test('M124 pinned unified-core expectations and fixed core-vs-legacy arms', () =
   assert.equal(CORE_VS_LEGACY_PLAN_INPUT_KEYS.includes('windowMeta'), false);
 });
 
-test('M124 validateCoreArtifactMetadata accepts the pinned integrated-core metadata', () => {
+test('M124 validateCoreArtifactMetadata accepts the live ABI 5 integrated-core metadata', () => {
   const meta = validCoreArtifact();
   const result = validateCoreArtifactMetadata(meta);
   assert.equal(result.valid, true);
   assert.deepEqual(result.reasons, []);
-  assert.deepEqual(result.expected, { exportCount: 112, importCount: 0, memoryCount: 1, capabilities: 0x7e });
+  assert.deepEqual(result.expected, {
+    exportCount: LIVE_CORE.totalExports,
+    importCount: 0,
+    memoryCount: 1,
+    capabilities: LIVE_CORE.capabilities,
+  });
   assert.deepEqual(result.actual, meta);
   assert.deepEqual(result.artifact, meta);
   assert.equal(result.verification, 'metadata-only');
@@ -180,20 +238,25 @@ test('M124 validateCoreArtifactMetadata accepts the pinned integrated-core metad
 
   // Mutating the caller's object after validation cannot change the snapshot.
   meta.exportCount = 999;
-  assert.equal(result.artifact.exportCount, 112);
+  assert.equal(result.artifact.exportCount, LIVE_CORE.totalExports);
 });
 
 test('M124 validateCoreArtifactMetadata rejects forged counts, capabilities and sizes', () => {
+  const total = LIVE_CORE.totalExports;
+  const caps = LIVE_CORE.capabilities;
+  const capsPattern = new RegExp(`capabilities must be exactly ${LIVE_CAP_HEX}`);
   const cases = [
-    ['exportCount 111', { exportCount: 111 }, /exportCount must be 112/],
-    ['exportCount 113', { exportCount: 113 }, /exportCount must be 112/],
+    ['exportCount one below live', { exportCount: total - 1 }, new RegExp(`exportCount must be ${total}`)],
+    ['exportCount one above live', { exportCount: total + 1 }, new RegExp(`exportCount must be ${total}`)],
+    ['exportCount legacy ABI1 pin', { exportCount: 112 }, new RegExp(`exportCount must be ${total}`)],
     ['importCount 1', { importCount: 1 }, /importCount must be 0/],
     ['memoryCount 0', { memoryCount: 0 }, /memoryCount must be 1/],
     ['memoryCount 2', { memoryCount: 2 }, /memoryCount must be 1/],
-    ['capabilities 0', { capabilities: 0 }, /capabilities must be exactly 0x7e/],
-    ['capabilities reserved bit', { capabilities: 0x7f }, /capabilities must be exactly 0x7e/],
-    ['capabilities unknown bit', { capabilities: 0xfe }, /capabilities must be exactly 0x7e/],
-    ['capabilities missing font bit', { capabilities: 0x6e }, /missing capability bit\(s\): font/],
+    ['capabilities 0', { capabilities: 0 }, capsPattern],
+    ['capabilities reserved bit', { capabilities: caps | 0x1 }, capsPattern],
+    ['capabilities unknown bit', { capabilities: (caps | 0x80000000) >>> 0 }, capsPattern],
+    ['capabilities legacy ABI1 mask', { capabilities: 0x7e }, capsPattern],
+    ['capabilities missing font bit', { capabilities: caps & ~0x10 }, /missing capability bit\(s\): font/],
     ['rawBytes zero', { rawBytes: 0 }, /rawBytes must be a positive integer/],
     ['brBytes zero', { brBytes: 0 }, /brBytes must be a positive integer/],
     ['brBytes exceeds rawBytes', { rawBytes: 100, brBytes: 101 }, /must not exceed rawBytes/],
@@ -201,9 +264,9 @@ test('M124 validateCoreArtifactMetadata rejects forged counts, capabilities and 
     ['sha256 short', { sha256: 'abc' }, /sha256 must be a 64-character lowercase hex/],
     ['label path', { label: 'dist/audit_core.wasm' }, /label must be a non-empty string/],
     ['label empty', { label: '' }, /label must be a non-empty string/],
-    ['exportCount fractional', { exportCount: 112.5 }, /exportCount must be a non-negative integer/],
-    ['exportCount string', { exportCount: '112' }, /exportCount must be a non-negative integer/],
-    ['capabilities string', { capabilities: '0x7e' }, /capabilities must be a uint32/],
+    ['exportCount fractional', { exportCount: total + 0.5 }, /exportCount must be a non-negative integer/],
+    ['exportCount string', { exportCount: String(total) }, /exportCount must be a non-negative integer/],
+    ['capabilities string', { capabilities: LIVE_CAP_HEX }, /capabilities must be a uint32/],
   ];
   for (const [label, overrides, pattern] of cases) {
     const result = validateCoreArtifactMetadata(validCoreArtifact(overrides));
@@ -312,7 +375,7 @@ test('M124 buildCoreVsLegacyPlan records schedule only and never claims a window
   assert.equal(forged.perfClaim, false);
   assert.equal(forged.coreArtifact.valid, false);
   assert.equal(forged.coreArtifact.artifact, null);
-  assert.ok(forged.reasons.some((r) => /coreArtifact: .*capabilities must be exactly 0x7e/.test(r)));
+  assert.ok(forged.reasons.some((r) => new RegExp(`coreArtifact: .*capabilities must be exactly ${LIVE_CAP_HEX}`).test(r)));
 
   const missing = buildCoreVsLegacyPlan({});
   assert.equal(missing.valid, false);
@@ -338,7 +401,7 @@ test('M124 runCoreVsLegacyMeasurement executes legacy-vs-core under a valid clea
   assert.equal(report.perfClaim, false);
   assert.deepEqual(report.arms, ['legacy', 'core']);
   assert.equal(report.coreArtifact.valid, true);
-  assert.equal(report.coreArtifact.artifact.capabilities, 0x7e);
+  assert.equal(report.coreArtifact.artifact.capabilities, LIVE_CORE.capabilities);
   assert.equal(report.hardware.schema, 'air-hardware-measure/1');
   assert.equal(report.hardware.valid, true);
   assert.equal(report.hardware.windowValid, true);
@@ -375,7 +438,7 @@ test('M124 forged artifact metadata refuses before any execution (executor never
   assert.equal(report.coreArtifact.valid, false);
   assert.equal(report.coreArtifact.actual.exportCount, 5);
   assert.equal(report.coreArtifact.actual.capabilities, 0);
-  assert.ok(report.reasons.some((r) => /coreArtifact: .*exportCount must be 112/.test(r)));
+  assert.ok(report.reasons.some((r) => new RegExp(`coreArtifact: .*exportCount must be ${LIVE_CORE.totalExports}`).test(r)));
   assert.ok(report.reasons.some((r) => /coreArtifact: .*missing capability bit/.test(r)));
 });
 
@@ -494,7 +557,7 @@ test('M124 CLI parse: pinned arms, required artifact, execute gating, reports re
     /core-vs-legacy-result\.json$/,
   );
   assert.match(formatCoreVsLegacyUsage(), /--core-artifact/);
-  assert.match(formatCoreVsLegacyUsage(), /0x7e/);
+  assert.match(formatCoreVsLegacyUsage(), /0x7ffffffe/);
 });
 
 test('M124 CLI plan-only writes a valid plan report and launches nothing', async (t) => {
@@ -525,7 +588,7 @@ test('M124 CLI plan-only writes a valid plan report and launches nothing', async
 
 test('M124 CLI refuses forged artifact metadata in both modes without executing', async (t) => {
   const dir = tmpDir(t);
-  const forgedFile = writeJsonFile(dir, 'forged.json', validCoreArtifact({ capabilities: 0x7f, importCount: 1 }));
+  const forgedFile = writeJsonFile(dir, 'forged.json', validCoreArtifact({ capabilities: LIVE_CORE.capabilities | 0x1, importCount: 1 }));
   const io = makeIo();
   let sampleCalls = 0;
   const runSampleFn = async () => { sampleCalls += 1; return passingSampleResult({ gameId: 'legacy' }); };
@@ -546,7 +609,7 @@ test('M124 CLI refuses forged artifact metadata in both modes without executing'
   assert.equal(execCode, CORE_VS_LEGACY_CLI_EXIT.INVALID_ARGUMENTS);
   assert.equal(sampleCalls, 0);
   assert.ok(io.err.some((line) => /invalid --core-artifact metadata/.test(line)));
-  assert.ok(io.err.some((line) => /capabilities must be exactly 0x7e/.test(line)));
+  assert.ok(io.err.some((line) => new RegExp(`capabilities must be exactly ${LIVE_CAP_HEX}`).test(line)));
 });
 
 test('M124 CLI execute runs legacy-vs-core with mock sample runner (reference-only without window meta)', async (t) => {

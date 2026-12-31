@@ -2,8 +2,8 @@
 /**
  * M124: CLI driver for the core-vs-legacy ABBA measurement.
  *
- * Compares the unified persistent core (`crates/audit-core/dist/
- * audit_core.wasm`, ADR-030; arm `core`) against the legacy per-kernel
+ * Compares the unified persistent core (`crates/audit-core/dist-v5/
+ * audit_core.wasm`, ABI 5, ADR-030; arm `core`) against the legacy per-kernel
  * artifacts (arm `legacy`) in a strict A B B A paired schedule. Arm A is
  * always `legacy` and arm B is always `core`: swapped or custom labels
  * are refused (exit 2).
@@ -21,10 +21,11 @@
  * with its numbers retained).
  *
  * Artifact validation is fail-closed and happens before any execution:
- * malformed/forged metadata (exportCount != 112, importCount != 0,
- * memoryCount != 1, capabilities != 0x7e, non-positive raw/br sizes,
- * brBytes > rawBytes, a malformed sha256 or label, unknown keys) refuses
- * with exit 2 and `executeRun` is never called. Validation is
+ * malformed/forged metadata (exportCount not equal to the live ABI 5 total
+ * export count, importCount != 0, memoryCount != 1, capabilities not equal
+ * to the live `air_core_capabilities()` mask 0x7ffffffe, non-positive raw/br
+ * sizes, brBytes > rawBytes, a malformed sha256 or label, unknown keys)
+ * refuses with exit 2 and `executeRun` is never called. Validation is
  * metadata-only (`verification: 'metadata-only'` in the report);
  * byte-level proof stays with `tools/air-core-gate/core-gate.mjs`.
  *
@@ -77,6 +78,8 @@ import {
 import {
   CORE_VS_LEGACY_ARMS,
   CORE_VS_LEGACY_SCHEMA,
+  EXPECTED_CORE_CAPABILITIES,
+  EXPECTED_CORE_FUNCTION_EXPORT_COUNT,
   buildCoreVsLegacyPlan,
   runCoreVsLegacyMeasurement,
   validateCoreArtifactMetadata,
@@ -221,7 +224,7 @@ export function formatCoreVsLegacyUsage() {
     `  node tools/air-perf/run-core-vs-legacy.mjs --core-artifact <core.json> [--pairs <${ABBA_MIN_PAIRS}..${ABBA_PAIRS_CAP}>] [--seed ${ABBA_DEFAULT_SEED}] [--abba-a legacy] [--abba-b core] (plan-only: prints the ABBA schedule, executes nothing)`,
     '  node tools/air-perf/run-core-vs-legacy.mjs --execute --core-artifact <core.json> --arm-a-options <a.json> --arm-b-options <b.json> [--window-meta <window.json>] [--out <file.json>] [--pairs <n>] [--seed <n>] [--require-valid-window]',
     '',
-    '  --core-artifact <f>    Unified-core artifact metadata JSON (required; exportCount=112, importCount=0, memoryCount=1, capabilities=0x7e, rawBytes/brBytes, sha256, label; malformed/forged metadata refuses fail-closed)',
+    `  --core-artifact <f>    Unified-core artifact metadata JSON (required; exportCount/importCount/memoryCount/capabilities must match the live ABI 5 core wasm contract: ${EXPECTED_CORE_FUNCTION_EXPORT_COUNT} functions + memory, 0 imports, capabilities=0x${EXPECTED_CORE_CAPABILITIES.toString(16)}; plus rawBytes/brBytes, sha256, label; malformed/forged metadata refuses fail-closed)`,
     '  --execute              Run legacy (A) vs core (B) through the sample runner (default: plan-only, no browser launched)',
     '  --arm-a-options <f>    Sample-options JSON for the legacy arm (--execute only)',
     '  --arm-b-options <f>    Sample-options JSON for the core arm (--execute only)',
