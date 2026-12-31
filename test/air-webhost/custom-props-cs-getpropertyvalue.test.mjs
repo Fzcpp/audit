@@ -18,7 +18,7 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 const CORE_WASM_PATH = fileURLToPath(
@@ -51,23 +51,82 @@ function docWith(html) {
   return buildDocumentFromHtml(html);
 }
 
+function kernelResolver(cssTexts) {
+  const compiled = compileCssTextsToRules(Array.isArray(cssTexts) ? cssTexts : [cssTexts]);
+  const harness = createKernelTestHarness(compiled.rules);
+  const fallbackViewport = { width: 800, height: 600 };
+  const resolveOptionsOf = (options) => ({
+    viewport: options && options.viewport && typeof options.viewport === 'object'
+      ? options.viewport
+      : fallbackViewport,
+    allowNodeErrors: true,
+  });
+  const rootOf = (node) => {
+    let cur = node;
+    let top = node;
+    const seen = new Set();
+    while (cur && typeof cur === 'object' && !seen.has(cur)) {
+      seen.add(cur);
+      top = cur;
+      if (!cur.parentNode) break;
+      cur = cur.parentNode;
+    }
+    return top;
+  };
+  const view = {
+    get styleKernelMode() { return 'kernel'; },
+    get kernelFacade() { return harness.kernel; },
+    resolveTree: (root, opts) => harness.resolveTree(root, resolveOptionsOf(opts)),
+    resolveNode: (node, opts) => {
+      harness.resolveTree(rootOf(node), resolveOptionsOf(opts));
+      return harness.getStyleRecordV2(node);
+    },
+    resolvePseudo: (node, pseudo, opts) => {
+      harness.resolveTree(rootOf(node), resolveOptionsOf(opts));
+      return harness.getStyleRecordV2(node, pseudo);
+    },
+    getStyleRecordV2: (node, pseudo) => harness.getStyleRecordV2(node, pseudo),
+    getStyleRecordV2SideTables: () => harness.getStyleRecordV2SideTables(),
+    getComputedBox: (node, pseudo) => harness.getComputedBox(node, pseudo),
+    getPseudoContent: (node, pseudo, opts) => harness.getPseudoContent(node, pseudo, resolveOptionsOf(opts)),
+    getPseudoRules: (...args) => harness.getPseudoRules(...args),
+    getRawCustom: (node, pseudo, opts) => harness.getRawCustom(node, pseudo, opts),
+    invalidate: () => 0,
+    invalidateAll: () => harness.invalidateAll(),
+    dispose: () => harness.dispose(),
+  };
+  class KernelCustomCache extends Map {
+    get(node) {
+      const rawCustom = harness.getRawCustom(node);
+      return rawCustom instanceof Map ? { rawCustom } : undefined;
+    }
+  }
+  class KernelPseudoCustomCache extends Map {
+    get(node) {
+      const byPseudo = new Map();
+      for (const pseudo of harness.pseudoElementNames) {
+        const rawCustom = harness.getRawCustom(node, pseudo);
+        if (rawCustom instanceof Map) byPseudo.set(pseudo, { rawCustom });
+      }
+      return byPseudo;
+    }
+  }
+  Object.defineProperty(view, '_cache', { value: new KernelCustomCache(), enumerable: false });
+  Object.defineProperty(view, '_pseudoCache', { value: new KernelPseudoCustomCache(), enumerable: false });
+  return view;
+}
+
 function hostWith(css, body, extra = {}) {
   const doc = docWith(`<html><head><style>${css}</style></head><body>${body}</body></html>`);
-  const compiled = compileCssTextsToRules([css]);
-  const resolver = new StyleResolver();
-  resolver.setRules(compiled.rules);
-  resolver.setKeyframes(compiled.keyframes || []);
+  const resolver = kernelResolver([css]);
   const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolver, ...extra });
   return { doc, host, win: host.window, resolver };
 }
 
-// Borrowed-resolver helper mirroring the M903 assembly pattern: a real
-// StyleResolver fed from compiled CSS, late-bound to the service.
+// Borrowed-resolver helper mirroring the M903 assembly pattern: a real kernel
+// resolver fed from compiled CSS, late-bound to the service.
 function borrowedService(doc, cssTexts) {
-  const compiled = compileCssTextsToRules(cssTexts);
-  const resolver = new StyleResolver();
-  resolver.setRules(compiled.rules);
-  resolver.setKeyframes(compiled.keyframes || []);
+  const resolver = kernelResolver(cssTexts);
   const service = createComputedStyleService({
     doc,
     getViewport: () => ({ width: VIEWPORT.width, height: VIEWPORT.height }),
@@ -211,7 +270,7 @@ test('M976: borrowed real StyleResolver carries custom values with no parallel c
   const { resolver, service } = borrowedService(doc, [
     ':root { --accent: #a6e15c; --Foo: 10px; --foo: 20px; } .a { --accent: #111 !important; }',
   ]);
-  const rulesBefore = resolver._rules;
+  const rulesBefore = resolver.kernelFacade.rules.ruleCount;
 
   const x = service.getComputedStyle(doc.getElementById('x'));
   assert.equal(x.getPropertyValue('--accent'), '#111', 'resolver important winner surfaces verbatim');
@@ -221,11 +280,11 @@ test('M976: borrowed real StyleResolver carries custom values with no parallel c
   const y = service.getComputedStyle(doc.getElementById('y'));
   assert.equal(y.getPropertyValue('--accent'), '#a6e15c');
   assert.equal(y.getPropertyValue('--missing'), '');
-  assert.equal(resolver._rules, rulesBefore, 'borrowed resolver rules are never replaced');
+  assert.equal(resolver.kernelFacade.rules.ruleCount, rulesBefore, 'borrowed resolver rule set is never replaced');
   service.dispose();
 });
 
-test('M976: detached and hostile inputs never throw and never return non-strings', () => {
+test('M976: detached and hostile inputs return strings or fail closed with a typed kernel error', () => {
   const { doc, host, win } = hostWith(
     ':root { --accent: #a6e15c; }',
     '<div id="x"></div>',
@@ -251,16 +310,18 @@ test('M976: detached and hostile inputs never throw and never return non-strings
   assert.equal(s.getPropertyValue({ toString() { throw new Error('boom'); } }), '');
   assert.equal(s.getPropertyValue('  --accent  '), '#a6e15c');
 
-  // A style object whose readers throw must degrade to initial values.
+  // A style object whose readers throw fails closed on the kernel path: the
+  // AST1 tree encode raises a typed StyleKernelResolverError (CSF contract)
+  // instead of degrading into an initial-value snapshot.
   const hostile = doc.createElement('span');
   Object.defineProperty(hostile, 'style', {
     configurable: true,
     get() { throw new Error('hostile style getter'); },
   });
-  let hs = null;
-  assert.doesNotThrow(() => { hs = win.getComputedStyle(hostile); });
-  assert.equal(hs.getPropertyValue('--accent'), '');
-  assert.equal(hs.getPropertyValue('--undef'), '');
-  assert.equal(typeof hs.transform, 'string');
+  assert.throws(
+    () => win.getComputedStyle(hostile),
+    (err) => err && err.name === 'StyleKernelResolverError' && /hostile style getter/.test(err.message),
+    'hostile style getter fails closed with a typed kernel error',
+  );
   host.dispose();
 });
