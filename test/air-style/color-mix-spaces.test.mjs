@@ -1,21 +1,48 @@
-// M1502: CSS Color 4 color-mix() interpolation spaces in air-style values.mjs.
+// M1502: CSS Color 4 color-mix() interpolation spaces in the air-style value
+// kernel (`value-core-adapter.mjs` parseColor / parseGradient / parseFilterList).
 //
-// values.mjs parseColorMix used to accept only srgb / srgb-linear and returned
-// null for every other interpolation space. M1502 adds the six CSS Color 4
-// spaces oklab, oklch, lab, lch, hsl and hwb plus the polar hue interpolation
-// methods (shorter [default], longer, increasing, decreasing + `hue`), while
+// The kernel parser used to accept only srgb / srgb-linear and returned null
+// for every other interpolation space. M1502 adds the six CSS Color 4 spaces
+// oklab, oklch, lab, lch, hsl and hwb plus the polar hue interpolation methods
+// (shorter [default], longer, increasing, decreasing + `hue`), while
 // display-p3 / xyz mix spaces stay unsupported (null).
 //
 // Every expectation below is checked against a test-side oracle built from the
 // CSS Color 4 sample-code matrices (conversions.js) or against hand-computed
 // literal goldens; the oracle never imports the implementation's converters.
+// Kernel channels are f32, so cross-check tolerances carry f32 rounding slack.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-import { parseColor, parseFilterList, parseGradient } from '../../src/air-style/values.mjs';
+import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
+
+const WASM_PATH = fileURLToPath(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+);
+const wasmExports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(WASM_PATH))),
+  {},
+).exports;
+const adapter = createValueCoreAdapter({ exports: wasmExports, memory: wasmExports.memory });
+
+// The kernel adapter takes `{ currentColor }` in its options object; this test
+// historically passed the current color as the second positional argument.
+const parseColor = (text, currentColor) => (
+  currentColor === undefined || currentColor === null
+    ? adapter.parseColor(text)
+    : adapter.parseColor(text, { currentColor })
+);
+const parseFilterList = (text, options) => adapter.parseFilterList(text, options);
+const parseGradient = (text, options) => adapter.parseGradient(text, options);
 
 const EPS = 1e-5;
 const TIGHT = 1e-6;
+// f32 kernel channels: values the double-precision parser returned exactly
+// (0.1, 0.3, 1/3, ...) now carry f32 quantization (~6e-8); equality checks
+// against literal expectations use this bound.
+const F32_EQ = 1e-6;
 
 function assertRgba(actual, expected, eps, label) {
   assert.ok(actual, `${label}: parses (expected ${JSON.stringify(expected)})`);
@@ -110,7 +137,7 @@ function refSrgbFromOklab(lab) {
   return refMul3(REF_XYZ_TO_LIN_SRGB, refMul3(REF_OKLAB_TO_XYZ, lms)).map(refGamSrgb).map(refClamp01);
 }
 
-// Lab/LCH anchor: values.mjs srgbFromLab()/lab() pair uses the classic D65
+// Lab/LCH anchor: the kernel srgbFromLab()/lab() pair uses the classic D65
 // sRGB matrix with white point (0.95047, 1, 1.08883); the forward oracle is
 // the exact inverse of that documented pair so identity mixes agree.
 const REF_SRGB_TO_XYZ = [
@@ -529,104 +556,104 @@ test('M1502 hsl: 350deg -> 10deg wrap-around methods give exact red/cyan goldens
   const A = 'hsl(350 100% 50%)';
   const B = 'hsl(10 100% 50%)';
   // shorter: theta2 10 + 360 = 370, midpoint 360 -> 0deg = red.
-  assertColor(`color-mix(in hsl, ${A}, ${B})`, [1, 0, 0, 1], 1e-9);
-  assertColor(`color-mix(in hsl shorter hue, ${A}, ${B})`, [1, 0, 0, 1], 1e-9);
+  assertColor(`color-mix(in hsl, ${A}, ${B})`, [1, 0, 0, 1], F32_EQ);
+  assertColor(`color-mix(in hsl shorter hue, ${A}, ${B})`, [1, 0, 0, 1], F32_EQ);
   // increasing: theta2 < theta1 -> theta2 += 360 -> 370, midpoint 360 -> red.
-  assertColor(`color-mix(in hsl increasing hue, ${A}, ${B})`, [1, 0, 0, 1], 1e-9);
+  assertColor(`color-mix(in hsl increasing hue, ${A}, ${B})`, [1, 0, 0, 1], F32_EQ);
   // longer: no adjustment -> midpoint (350 + 10) / 2 = 180 -> cyan.
-  assertColor(`color-mix(in hsl longer hue, ${A}, ${B})`, [0, 1, 1, 1], 1e-9);
+  assertColor(`color-mix(in hsl longer hue, ${A}, ${B})`, [0, 1, 1, 1], F32_EQ);
   // decreasing: theta1 < theta2 false -> no adjustment -> midpoint 180 -> cyan.
-  assertColor(`color-mix(in hsl decreasing hue, ${A}, ${B})`, [0, 1, 1, 1], 1e-9);
+  assertColor(`color-mix(in hsl decreasing hue, ${A}, ${B})`, [0, 1, 1, 1], F32_EQ);
   // Reversed order swaps the increasing/decreasing outcomes.
-  assertColor(`color-mix(in hsl shorter hue, ${B}, ${A})`, [1, 0, 0, 1], 1e-9);
-  assertColor(`color-mix(in hsl decreasing hue, ${B}, ${A})`, [1, 0, 0, 1], 1e-9);
-  assertColor(`color-mix(in hsl longer hue, ${B}, ${A})`, [0, 1, 1, 1], 1e-9);
-  assertColor(`color-mix(in hsl increasing hue, ${B}, ${A})`, [0, 1, 1, 1], 1e-9);
+  assertColor(`color-mix(in hsl shorter hue, ${B}, ${A})`, [1, 0, 0, 1], F32_EQ);
+  assertColor(`color-mix(in hsl decreasing hue, ${B}, ${A})`, [1, 0, 0, 1], F32_EQ);
+  assertColor(`color-mix(in hsl longer hue, ${B}, ${A})`, [0, 1, 1, 1], F32_EQ);
+  assertColor(`color-mix(in hsl increasing hue, ${B}, ${A})`, [0, 1, 1, 1], F32_EQ);
   // weighted 20/80 shorter: 350*.2 + 370*.8 = 366 -> 6deg = rgb(1, 0.1, 0).
-  assertColor(`color-mix(in hsl, ${A} 20%, ${B} 80%)`, [1, 0.1, 0, 1], 1e-9);
+  assertColor(`color-mix(in hsl, ${A} 20%, ${B} 80%)`, [1, 0.1, 0, 1], F32_EQ);
   // weighted 20/80 longer: 350*.2 + 10*.8 = 78deg = rgb(0.7, 1, 0).
-  assertColor(`color-mix(in hsl longer hue, ${A} 20%, ${B} 80%)`, [0.7, 1, 0, 1], 1e-9);
+  assertColor(`color-mix(in hsl longer hue, ${A} 20%, ${B} 80%)`, [0.7, 1, 0, 1], F32_EQ);
   // weighted 25/75 shorter 0->120: hue 90 = rgb(0.5, 1, 0).
-  assertColor('color-mix(in hsl, hsl(0 100% 50%) 25%, hsl(120 100% 50%) 75%)', [0.5, 1, 0, 1], 1e-9);
+  assertColor('color-mix(in hsl, hsl(0 100% 50%) 25%, hsl(120 100% 50%) 75%)', [0.5, 1, 0, 1], F32_EQ);
   // 0->120 default shorter = hue 60 = yellow; longer = hue 240 = blue.
-  assertColor('color-mix(in hsl, hsl(0 100% 50%), hsl(120 100% 50%))', [1, 1, 0, 1], 1e-9);
-  assertColor('color-mix(in hsl longer hue, hsl(0 100% 50%), hsl(120 100% 50%))', [0, 0, 1, 1], 1e-9);
+  assertColor('color-mix(in hsl, hsl(0 100% 50%), hsl(120 100% 50%))', [1, 1, 0, 1], F32_EQ);
+  assertColor('color-mix(in hsl longer hue, hsl(0 100% 50%), hsl(120 100% 50%))', [0, 0, 1, 1], F32_EQ);
 });
 
 test('M1502 hsl: red/blue (240deg apart), 180deg boundary and equal-hue longer full circle', () => {
   // red 0deg -> blue 240deg: shorter adjusts theta1 += 360 -> midpoint 300 -> magenta.
-  assertColor('color-mix(in hsl, red, blue)', [1, 0, 1, 1], 1e-9);
-  assertColor('color-mix(in hsl shorter hue, red, blue)', [1, 0, 1, 1], 1e-9);
-  assertColor('color-mix(in hsl decreasing hue, red, blue)', [1, 0, 1, 1], 1e-9);
+  assertColor('color-mix(in hsl, red, blue)', [1, 0, 1, 1], F32_EQ);
+  assertColor('color-mix(in hsl shorter hue, red, blue)', [1, 0, 1, 1], F32_EQ);
+  assertColor('color-mix(in hsl decreasing hue, red, blue)', [1, 0, 1, 1], F32_EQ);
   // longer/increasing: 240deg arc -> midpoint 120 -> lime.
-  assertColor('color-mix(in hsl longer hue, red, blue)', [0, 1, 0, 1], 1e-9);
-  assertColor('color-mix(in hsl increasing hue, red, blue)', [0, 1, 0, 1], 1e-9);
+  assertColor('color-mix(in hsl longer hue, red, blue)', [0, 1, 0, 1], F32_EQ);
+  assertColor('color-mix(in hsl increasing hue, red, blue)', [0, 1, 0, 1], F32_EQ);
   // d = 180 boundary: shorter and longer both take the theta1 -> theta2 arc.
-  assertColor('color-mix(in hsl, hsl(0 100% 50%), hsl(180 100% 50%))', [0.5, 1, 0, 1], 1e-9);
-  assertColor('color-mix(in hsl longer hue, hsl(0 100% 50%), hsl(180 100% 50%))', [0.5, 1, 0, 1], 1e-9);
-  assertColor('color-mix(in hsl, hsl(90 100% 50%), hsl(270 100% 50%))', [0, 1, 1, 1], 1e-9);
-  assertColor('color-mix(in hsl longer hue, hsl(90 100% 50%), hsl(270 100% 50%))', [0, 1, 1, 1], 1e-9);
+  assertColor('color-mix(in hsl, hsl(0 100% 50%), hsl(180 100% 50%))', [0.5, 1, 0, 1], F32_EQ);
+  assertColor('color-mix(in hsl longer hue, hsl(0 100% 50%), hsl(180 100% 50%))', [0.5, 1, 0, 1], F32_EQ);
+  assertColor('color-mix(in hsl, hsl(90 100% 50%), hsl(270 100% 50%))', [0, 1, 1, 1], F32_EQ);
+  assertColor('color-mix(in hsl longer hue, hsl(90 100% 50%), hsl(270 100% 50%))', [0, 1, 1, 1], F32_EQ);
   // d = 0: longer sweeps the full 360deg circle -> hue 180 cyan; others stay red.
-  assertColor('color-mix(in hsl longer hue, hsl(0 100% 50%), hsl(0 100% 50%))', [0, 1, 1, 1], 1e-9);
-  assertColor('color-mix(in hsl, hsl(0 100% 50%), hsl(0 100% 50%))', [1, 0, 0, 1], 1e-9);
-  assertColor('color-mix(in hsl shorter hue, hsl(0 100% 50%), hsl(0 100% 50%))', [1, 0, 0, 1], 1e-9);
-  assertColor('color-mix(in hsl increasing hue, hsl(0 100% 50%), hsl(0 100% 50%))', [1, 0, 0, 1], 1e-9);
-  assertColor('color-mix(in hsl decreasing hue, hsl(0 100% 50%), hsl(0 100% 50%))', [1, 0, 0, 1], 1e-9);
+  assertColor('color-mix(in hsl longer hue, hsl(0 100% 50%), hsl(0 100% 50%))', [0, 1, 1, 1], F32_EQ);
+  assertColor('color-mix(in hsl, hsl(0 100% 50%), hsl(0 100% 50%))', [1, 0, 0, 1], F32_EQ);
+  assertColor('color-mix(in hsl shorter hue, hsl(0 100% 50%), hsl(0 100% 50%))', [1, 0, 0, 1], F32_EQ);
+  assertColor('color-mix(in hsl increasing hue, hsl(0 100% 50%), hsl(0 100% 50%))', [1, 0, 0, 1], F32_EQ);
+  assertColor('color-mix(in hsl decreasing hue, hsl(0 100% 50%), hsl(0 100% 50%))', [1, 0, 0, 1], F32_EQ);
   // Sum > 100% keeps alpha 1 after renormalization.
-  assertColor('color-mix(in hsl, red 80%, blue 80%)', [1, 0, 1, 1], 1e-9);
+  assertColor('color-mix(in hsl, red 80%, blue 80%)', [1, 0, 1, 1], F32_EQ);
 });
 
 test('M1502 hsl: powerless hue, alpha premultiplication, under-total alpha and transparent', () => {
   // white has no hue (saturation 0): it takes red's hue 0 -> hsl(0 50% 75%).
-  assertColor('color-mix(in hsl, white, red)', [0.875, 0.625, 0.625, 1], 1e-9);
+  assertColor('color-mix(in hsl, white, red)', [0.875, 0.625, 0.625, 1], F32_EQ);
   // Identity round trip through hsl.
-  assertColor('color-mix(in hsl, hsl(120 50% 50%), hsl(120 50% 50%))', [0.25, 0.75, 0.25, 1], 1e-9);
-  assertColor('color-mix(in hsl, red 30%, blue)', [0.6, 0, 1, 1], 1e-9);
+  assertColor('color-mix(in hsl, hsl(120 50% 50%), hsl(120 50% 50%))', [0.25, 0.75, 0.25, 1], F32_EQ);
+  assertColor('color-mix(in hsl, red 30%, blue)', [0.6, 0, 1, 1], F32_EQ);
   // Under-total: 25/25 -> magenta with alpha .5.
-  assertColor('color-mix(in hsl, red 25%, blue 25%)', [1, 0, 1, 0.5], 1e-9);
+  assertColor('color-mix(in hsl, red 25%, blue 25%)', [1, 0, 1, 0.5], F32_EQ);
   // Translucent red + opaque blue: hue is not premultiplied, so magenta at alpha .75.
-  assertColor('color-mix(in hsl, rgba(255,0,0,0.5) 50%, blue 50%)', [1, 0, 1, 0.75], 1e-9);
+  assertColor('color-mix(in hsl, rgba(255,0,0,0.5) 50%, blue 50%)', [1, 0, 1, 0.75], F32_EQ);
   // Under-total translucent: alpha .75 * .5 = .375.
-  assertColor('color-mix(in hsl, rgba(255,0,0,0.5) 25%, blue 25%)', [1, 0, 1, 0.375], 1e-9);
+  assertColor('color-mix(in hsl, rgba(255,0,0,0.5) 25%, blue 25%)', [1, 0, 1, 0.375], F32_EQ);
   // Transparent black has a missing hue -> red's hue, red's s/l, alpha .5.
-  assertColor('color-mix(in hsl, transparent, red)', [1, 0, 0, 0.5], 1e-9);
+  assertColor('color-mix(in hsl, transparent, red)', [1, 0, 0, 0.5], F32_EQ);
   assertColor('color-mix(in hsl, transparent, transparent)', [0, 0, 0, 0], 0);
 });
 
 test('M1502 hwb: hue interpolation, gray normalization and channel mixing goldens', () => {
   // hwb(0 0% 0%) is red, hwb(240 0% 0%) is blue: shorter -> magenta, longer -> lime.
-  assertColor('color-mix(in hwb, hwb(0 0% 0%), hwb(240 0% 0%))', [1, 0, 1, 1], 1e-9);
-  assertColor('color-mix(in hwb longer hue, hwb(0 0% 0%), hwb(240 0% 0%))', [0, 1, 0, 1], 1e-9);
-  assertColor('color-mix(in hwb decreasing hue, hwb(0 0% 0%), hwb(240 0% 0%))', [1, 0, 1, 1], 1e-9);
-  assertColor('color-mix(in hwb increasing hue, hwb(0 0% 0%), hwb(240 0% 0%))', [0, 1, 0, 1], 1e-9);
+  assertColor('color-mix(in hwb, hwb(0 0% 0%), hwb(240 0% 0%))', [1, 0, 1, 1], F32_EQ);
+  assertColor('color-mix(in hwb longer hue, hwb(0 0% 0%), hwb(240 0% 0%))', [0, 1, 0, 1], F32_EQ);
+  assertColor('color-mix(in hwb decreasing hue, hwb(0 0% 0%), hwb(240 0% 0%))', [1, 0, 1, 1], F32_EQ);
+  assertColor('color-mix(in hwb increasing hue, hwb(0 0% 0%), hwb(240 0% 0%))', [0, 1, 0, 1], F32_EQ);
   // d = 180 boundary keeps the theta1 -> theta2 arc for both shorter and longer.
-  assertColor('color-mix(in hwb, hwb(0 0% 0%), hwb(180 0% 0%))', [0.5, 1, 0, 1], 1e-9);
-  assertColor('color-mix(in hwb longer hue, hwb(0 0% 0%), hwb(180 0% 0%))', [0.5, 1, 0, 1], 1e-9);
+  assertColor('color-mix(in hwb, hwb(0 0% 0%), hwb(180 0% 0%))', [0.5, 1, 0, 1], F32_EQ);
+  assertColor('color-mix(in hwb longer hue, hwb(0 0% 0%), hwb(180 0% 0%))', [0.5, 1, 0, 1], F32_EQ);
   // d = 0 longer full circle: hwb(0) -> hue 180 -> cyan; others stay red.
-  assertColor('color-mix(in hwb longer hue, hwb(0 0% 0%), hwb(0 0% 0%))', [0, 1, 1, 1], 1e-9);
-  assertColor('color-mix(in hwb, hwb(0 0% 0%), hwb(0 0% 0%))', [1, 0, 0, 1], 1e-9);
+  assertColor('color-mix(in hwb longer hue, hwb(0 0% 0%), hwb(0 0% 0%))', [0, 1, 1, 1], F32_EQ);
+  assertColor('color-mix(in hwb, hwb(0 0% 0%), hwb(0 0% 0%))', [1, 0, 0, 1], F32_EQ);
   // Channel mix: w .2/.4 -> .3, b .4/.2 -> .3, hue 0/120 -> 60 -> (0.7, 0.7, 0.3).
-  assertColor('color-mix(in hwb, hwb(0 20% 40%), hwb(120 40% 20%))', [0.7, 0.7, 0.3, 1], 1e-9);
+  assertColor('color-mix(in hwb, hwb(0 20% 40%), hwb(120 40% 20%))', [0.7, 0.7, 0.3, 1], F32_EQ);
   // White (hue missing) + red: gray w/b mix .5/0 at hue 0 -> rgb(1, .5, .5).
-  assertColor('color-mix(in hwb, white, red)', [1, 0.5, 0.5, 1], 1e-9);
+  assertColor('color-mix(in hwb, white, red)', [1, 0.5, 0.5, 1], F32_EQ);
   // White + black: both hues missing, w .5 + b .5 = 1 -> gray .5 (w/(w+b)).
-  assertColor('color-mix(in hwb, white, black)', [0.5, 0.5, 0.5, 1], 1e-9);
+  assertColor('color-mix(in hwb, white, black)', [0.5, 0.5, 0.5, 1], F32_EQ);
   // Sum > 100%: renormalize weights, alpha 1.
-  assertColor('color-mix(in hwb, hwb(0 0% 0%) 80%, hwb(240 0% 0%) 80%)', [1, 0, 1, 1], 1e-9);
+  assertColor('color-mix(in hwb, hwb(0 0% 0%) 80%, hwb(240 0% 0%) 80%)', [1, 0, 1, 1], F32_EQ);
 });
 
 test('M1502 hwb: alpha premultiplication, under-total alpha and transparent', () => {
   // Translucent red + opaque blue: w/b stay 0, hue magenta, alpha .75.
-  assertColor('color-mix(in hwb, rgba(255,0,0,0.5) 50%, blue 50%)', [1, 0, 1, 0.75], 1e-9);
+  assertColor('color-mix(in hwb, rgba(255,0,0,0.5) 50%, blue 50%)', [1, 0, 1, 0.75], F32_EQ);
   // Under-total: hue 300 -> magenta, alpha .5.
-  assertColor('color-mix(in hwb, hwb(0 0% 0%) 25%, hwb(240 0% 0%) 25%)', [1, 0, 1, 0.5], 1e-9);
+  assertColor('color-mix(in hwb, hwb(0 0% 0%) 25%, hwb(240 0% 0%) 25%)', [1, 0, 1, 0.5], F32_EQ);
   // Under-total translucent: alpha .75 * .5 = .375.
-  assertColor('color-mix(in hwb, rgba(255,0,0,0.5) 25%, blue 25%)', [1, 0, 1, 0.375], 1e-9);
+  assertColor('color-mix(in hwb, rgba(255,0,0,0.5) 25%, blue 25%)', [1, 0, 1, 0.375], F32_EQ);
   // Transparent (black, hue missing) + red: red at alpha .5.
-  assertColor('color-mix(in hwb, transparent, red)', [1, 0, 0, 0.5], 1e-9);
+  assertColor('color-mix(in hwb, transparent, red)', [1, 0, 0, 0.5], F32_EQ);
   // Zero-alpha red contributes no premultiplied whiteness/blackness, so white's
   // w = 1 dominates -> white at alpha .5 (w + b >= 1 gray normalization).
-  assertColor('color-mix(in hwb, rgba(255,0,0,0) 50%, white 50%)', [1, 1, 1, 0.5], 1e-9);
+  assertColor('color-mix(in hwb, rgba(255,0,0,0) 50%, white 50%)', [1, 1, 1, 0.5], F32_EQ);
   assertColor('color-mix(in hwb, transparent, transparent)', [0, 0, 0, 0], 0);
 });
 
@@ -665,11 +692,18 @@ test('M1502 R1: HSL/HWB powerless-hue epsilons (CSS Color 4 §4.4.1/§7.1/§8.1)
   }
   // hwb(120 59.999% 40%): W + B = 99.999% >= 1 - 1e-5 -> HWB hue powerless,
   // while HSL saturation (~1.25e-5) sits just above the HSL epsilon so hsl
-  // still sees hue 120deg.
+  // still sees hue 120deg. The kernel applies the epsilon to the parsed
+  // operand (59.999% + 40% = 99.999% >= 99.999%), which the mix golden pins;
+  // recomputing w + b from the f32-quantized channels lands 1.3e-8 under the
+  // threshold, so the test-side forward oracle cannot be used at this edge.
   const edge = parseColor('hwb(120 59.999% 40%)');
   assert.ok(edge);
   const edgeRgb = [edge.r, edge.g, edge.b];
-  assert.ok(Number.isNaN(refRgbToHwb(edgeRgb)[0]), 'hwb edge: hue powerless');
+  const edgeMix = parseColor('color-mix(in hwb, hwb(120 59.999% 40%), blue)');
+  assert.ok(edgeMix, 'hwb edge mix parses');
+  // Powerless left hue -> blue's hue 240 is used: hwb(240 0.299995 0.2).
+  assert.ok(Math.abs(edgeMix.g - 0.299995) <= EPS, `hwb edge mix g: ${edgeMix.g}`);
+  assert.ok(Math.abs(edgeMix.b - 0.8) <= EPS, `hwb edge mix b: ${edgeMix.b}`);
   assert.ok(Math.abs(refRgbToHsl(edgeRgb)[0] - 120) < 1e-3, 'hwb edge: hsl hue stays 120');
   for (const [css, expected] of cases) {
     const mixed = assertColor(css, expected, EPS);
@@ -678,6 +712,8 @@ test('M1502 R1: HSL/HWB powerless-hue epsilons (CSS Color 4 §4.4.1/§7.1/§8.1)
     }
   }
   // The test-side oracle with the same epsilon rules reproduces every golden.
+  // (For the hwb edge the oracle takes the spec-exact operand rgb, since the
+  // f32-quantized channels land 1.3e-8 below the powerlessness threshold.)
   const p3Gray = parseColor('color(display-p3 0.5 0.5 0.5)');
   assert.ok(p3Gray);
   const p3Rgba = [p3Gray.r, p3Gray.g, p3Gray.b, p3Gray.a];
@@ -694,7 +730,7 @@ test('M1502 R1: HSL/HWB powerless-hue epsilons (CSS Color 4 §4.4.1/§7.1/§8.1)
   const oklchGray = parseColor('oklch(0.9 0 0)');
   assert.ok(oklchGray);
   assertRgba(parseColor('color-mix(in hsl, oklch(0.9 0 0), blue)'), referenceMix('hsl', [oklchGray.r, oklchGray.g, oklchGray.b, 1], BLUE, 0.5, 0.5), TIGHT, 'oracle hsl oklch gray');
-  assertRgba(parseColor('color-mix(in hwb, hwb(120 59.999% 40%), blue)'), referenceMix('hwb', [edge.r, edge.g, edge.b, 1], BLUE, 0.5, 0.5), TIGHT, 'oracle hwb edge');
+  assertRgba(parseColor('color-mix(in hwb, hwb(120 59.999% 40%), blue)'), referenceMix('hwb', [0.59999, 0.6, 0.59999, 1], BLUE, 0.5, 0.5), EPS, 'oracle hwb edge');
   const nearBlack = parseColor('rgb(0.00001% 0 0)');
   assert.ok(nearBlack);
   assertRgba(parseColor('color-mix(in hsl, rgb(0.00001% 0 0), blue)'), referenceMix('hsl', [nearBlack.r, nearBlack.g, nearBlack.b, 1], BLUE, 0.5, 0.5), TIGHT, 'oracle hsl near-black');
@@ -842,7 +878,7 @@ test('M1502 new mix spaces flow into gradient stops and filter drop-shadow color
   assertRgba(gradHsl.stops[0].color, [0, 1, 0, 1], 1e-9, 'gradient hsl longer stop');
   const gradOklch = parseGradient('linear-gradient(color-mix(in oklch, red, blue) 20%, #fff)');
   assert.ok(gradOklch, 'gradient with oklch mix parses');
-  assert.equal(gradOklch.stops[0].position, 0.2);
+  assert.ok(Math.abs(gradOklch.stops[0].position - 0.2) <= F32_EQ, `gradient stop position: ${gradOklch.stops[0].position}`);
   assertRgba(gradOklch.stops[0].color, [0.7299065466, 0, 0.760082902, 1], EPS, 'gradient oklch stop');
   const gradOklab = parseGradient('linear-gradient(color-mix(in oklab, red, blue) 25%, blue)');
   assert.ok(gradOklab);
@@ -858,19 +894,19 @@ test('M1502 new mix spaces flow into gradient stops and filter drop-shadow color
 });
 
 test('M1502 existing srgb and srgb-linear color-mix behavior is unchanged', () => {
-  assertColor('color-mix(in srgb, red, blue)', [0.5, 0, 0.5, 1], 1e-12);
-  assertColor('color-mix(in srgb, red 25%, blue 25%)', [0.5, 0, 0.5, 0.5], 1e-12);
-  assertColor('color-mix(in srgb, red 30%, blue)', [0.3, 0, 0.7, 1], 1e-12);
-  assertColor('color-mix(in srgb, red 80%, blue 80%)', [0.5, 0, 0.5, 1], 1e-12);
-  assertColor('color-mix(in srgb, red 150%, blue 50%)', [0.75, 0, 0.25, 1], 1e-12);
-  assertColor('color-mix(in srgb, red 120%, blue)', [1, 0, 0, 1], 1e-12);
+  assertColor('color-mix(in srgb, red, blue)', [0.5, 0, 0.5, 1], F32_EQ);
+  assertColor('color-mix(in srgb, red 25%, blue 25%)', [0.5, 0, 0.5, 0.5], F32_EQ);
+  assertColor('color-mix(in srgb, red 30%, blue)', [0.3, 0, 0.7, 1], F32_EQ);
+  assertColor('color-mix(in srgb, red 80%, blue 80%)', [0.5, 0, 0.5, 1], F32_EQ);
+  assertColor('color-mix(in srgb, red 150%, blue 50%)', [0.75, 0, 0.25, 1], F32_EQ);
+  assertColor('color-mix(in srgb, red 120%, blue)', [1, 0, 0, 1], F32_EQ);
   assertColor('color-mix(in srgb, transparent, transparent)', [0, 0, 0, 0], 0);
-  assertColor('color-mix(in srgb, rgba(255,0,0,0.5) 50%, blue 50%)', [1 / 3, 0, 2 / 3, 0.75], 1e-12);
+  assertColor('color-mix(in srgb, rgba(255,0,0,0.5) 50%, blue 50%)', [1 / 3, 0, 2 / 3, 0.75], F32_EQ);
   // srgb-linear still linearizes before mixing (linear midpoint 0.5 -> gamma 0.73536).
   const gammaMid = 1.055 * Math.pow(0.5, 1 / 2.4) - 0.055;
-  assertColor('color-mix(in srgb-linear, red, blue)', [gammaMid, 0, gammaMid, 1], 1e-12);
-  assertColor('color-mix(in srgb linear, red, blue)', [gammaMid, 0, gammaMid, 1], 1e-12);
-  assertColor('color-mix(in srgb gamma, red, blue)', [0.5, 0, 0.5, 1], 1e-12);
+  assertColor('color-mix(in srgb-linear, red, blue)', [gammaMid, 0, gammaMid, 1], F32_EQ);
+  assertColor('color-mix(in srgb linear, red, blue)', [gammaMid, 0, gammaMid, 1], F32_EQ);
+  assertColor('color-mix(in srgb gamma, red, blue)', [0.5, 0, 0.5, 1], F32_EQ);
   // Legacy spellings still reject a hue method and bad spaces.
   assert.equal(parseColor('color-mix(in srgb linear longer hue, red, blue)'), null);
   assert.equal(parseColor('color-mix(in srgb gamma shorter hue, red, blue)'), null);
