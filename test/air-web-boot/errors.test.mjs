@@ -10,6 +10,7 @@ import {
   createFetchTable,
   createStubAssemblyFactory,
   createStubPresenterFactory,
+  readLayoutWasm,
   utf8Bytes,
 } from './helpers.mjs';
 
@@ -224,7 +225,7 @@ test('real AIR1 assembly without FontAsset metrics or unified core fails closed 
       html: SIMPLE_HTML,
       precompiledRules: EMPTY_RULES,
       keyframes: [],
-      layoutWasmUrl: 'https://games.test/err/layout.wasm',
+      layoutWasmBytes: readLayoutWasm(),
     },
   });
   await assert.rejects(boot.init(), (err) => {

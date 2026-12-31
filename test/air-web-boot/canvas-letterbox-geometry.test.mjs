@@ -37,6 +37,7 @@ import {
   createFakeEnv,
   createRecordingEvaluator,
   createStubAssemblyFactory as createBaseStubAssemblyFactory,
+  readCoreWasm,
 } from './helpers.mjs';
 import { createAirGameBoot } from './helpers.mjs';
 
@@ -197,6 +198,7 @@ function letterboxBoot(extra = {}) {
       html: extra.html || letterboxHtml(),
       mode: 'webgl2',
       evaluator: evaluator.evaluate,
+      coreWasm: readCoreWasm(),
       deps: { createAssembly: stub },
     },
   });
@@ -393,6 +395,7 @@ test('m990: canvas2d mode is untouched (no letterbox mapping, no proxy)', async 
     options: {
       html: '<html><body><canvas id="game" width="320" height="180"></canvas><script>setup2d</script></body></html>',
       evaluator: evaluator.evaluate,
+      coreWasm: readCoreWasm(),
       deps: { createAssembly: createStubAssemblyFactory({}) },
     },
   });
