@@ -35,14 +35,15 @@ use crate::abi;
 /// Number of `air_style_*` functions exported by the standalone wasm module
 /// for the active Cargo feature set (default 15; `content-info` +3;
 /// `abi-v3` +2; `selector-parse` +8; `selector-query` +5; `values-parse`
-/// +11). The other 3 module exports (`memory`, `__data_end`, `__heap_base`)
-/// are emitted by the wasm linker.
+/// +11; `inline-parse` +11). The other 3 module exports (`memory`,
+/// `__data_end`, `__heap_base`) are emitted by the wasm linker.
 pub const ABI_FUNCTION_EXPORT_COUNT: usize = 15
     + if cfg!(feature = "content-info") { 3 } else { 0 }
     + if cfg!(feature = "abi-v3") { 2 } else { 0 }
     + if cfg!(feature = "selector-parse") { 8 } else { 0 }
     + if cfg!(feature = "selector-query") { 5 } else { 0 }
-    + if cfg!(feature = "values-parse") { 11 } else { 0 };
+    + if cfg!(feature = "values-parse") { 11 } else { 0 }
+    + if cfg!(feature = "inline-parse") { 11 } else { 0 };
 
 const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
     const BASE: [&'static str; 15] = [
@@ -98,6 +99,19 @@ const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
         "air_style_value_text_len",
         "air_style_value_error_code",
     ];
+    const INLINE_PARSE: [&'static str; 11] = [
+        "air_style_inline_abi_version",
+        "air_style_inline_parse_css_text",
+        "air_style_inline_set_property",
+        "air_style_inline_validate_longhand",
+        "air_style_inline_is_dynamic",
+        "air_style_inline_entry_count",
+        "air_style_inline_entry_stride_u32",
+        "air_style_inline_entry_ptr",
+        "air_style_inline_text_pool_ptr",
+        "air_style_inline_text_pool_len",
+        "air_style_inline_error_code",
+    ];
     let mut out = [""; N];
     let mut n = 0usize;
     let mut i = 0usize;
@@ -146,6 +160,14 @@ const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
             i += 1;
         }
     }
+    if cfg!(feature = "inline-parse") {
+        let mut i = 0usize;
+        while i < INLINE_PARSE.len() {
+            out[n] = INLINE_PARSE[i];
+            n += 1;
+            i += 1;
+        }
+    }
     out
 }
 
@@ -174,7 +196,14 @@ const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
 /// `air_style_value_parse_filter`, `air_style_value_parse_transform`,
 /// `air_style_value_result_ptr`, `air_style_value_result_count`,
 /// `air_style_value_result_stride`, `air_style_value_text_ptr`,
-/// `air_style_value_text_len`, `air_style_value_error_code`).
+/// `air_style_value_text_len`, `air_style_value_error_code`). With the
+/// default-off `inline-parse` feature (M501): +11
+/// (`air_style_inline_abi_version`, `air_style_inline_parse_css_text`,
+/// `air_style_inline_set_property`, `air_style_inline_validate_longhand`,
+/// `air_style_inline_is_dynamic`, `air_style_inline_entry_count`,
+/// `air_style_inline_entry_stride_u32`, `air_style_inline_entry_ptr`,
+/// `air_style_inline_text_pool_ptr`, `air_style_inline_text_pool_len`,
+/// `air_style_inline_error_code`).
 pub const ABI_FUNCTION_EXPORTS: [&'static str; ABI_FUNCTION_EXPORT_COUNT] =
     build_abi_function_exports::<ABI_FUNCTION_EXPORT_COUNT>();
 
@@ -187,6 +216,8 @@ pub fn init() {
     abi::touch_state();
     #[cfg(feature = "values-parse")]
     abi::values_touch_state();
+    #[cfg(feature = "inline-parse")]
+    abi::inline_touch_state();
     force_link();
 }
 
@@ -268,6 +299,23 @@ pub fn force_link() {
             abi::air_style_value_text_ptr as *const () as usize,
             abi::air_style_value_text_len as *const () as usize,
             abi::air_style_value_error_code as *const () as usize,
+        ];
+        let _ = core::hint::black_box(extra);
+    }
+    #[cfg(feature = "inline-parse")]
+    {
+        let extra: [usize; 11] = [
+            abi::air_style_inline_abi_version as *const () as usize,
+            abi::air_style_inline_parse_css_text as *const () as usize,
+            abi::air_style_inline_set_property as *const () as usize,
+            abi::air_style_inline_validate_longhand as *const () as usize,
+            abi::air_style_inline_is_dynamic as *const () as usize,
+            abi::air_style_inline_entry_count as *const () as usize,
+            abi::air_style_inline_entry_stride_u32 as *const () as usize,
+            abi::air_style_inline_entry_ptr as *const () as usize,
+            abi::air_style_inline_text_pool_ptr as *const () as usize,
+            abi::air_style_inline_text_pool_len as *const () as usize,
+            abi::air_style_inline_error_code as *const () as usize,
         ];
         let _ = core::hint::black_box(extra);
     }

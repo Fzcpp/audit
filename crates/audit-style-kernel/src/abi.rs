@@ -1430,3 +1430,245 @@ mod abi_v3_tests {
 pub(crate) fn values_touch_state() {
     crate::values_parse::abi_state::touch_state();
 }
+
+#[cfg(feature = "inline-parse")]
+fn inline_input_text<'a>(ptr: *const u8, len: usize) -> Result<&'a str, u32> {
+    let bytes: &[u8] = match borrow_style_input(ptr, len) {
+        Ok(bytes) => bytes,
+        Err(err) => return Err(err.status()),
+    };
+    std::str::from_utf8(bytes).map_err(|_| crate::inline::INLINE_ERR_BAD_INPUT)
+}
+
+/// `air_style_inline_abi_version()` (`inline-parse` feature, M501).
+#[cfg(feature = "inline-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_inline_abi_version() -> u32 {
+    crate::inline::INLINE_ABI_VERSION
+}
+
+/// Pointer/usize analogue of [`air_style_inline_parse_css_text`]
+/// (`inline-parse`, M501).
+#[cfg(feature = "inline-parse")]
+pub fn inline_parse_css_text_arena(ptr: *const u8, len: usize) -> u32 {
+    match inline_input_text(ptr, len) {
+        Ok(text) => crate::inline::parse_css_text_state(text),
+        Err(status) => {
+            crate::inline::abi_state::fail_closed(status);
+            status
+        }
+    }
+}
+
+/// Parse inline CSS text staged in the shared `audit-arena` Style slot
+/// (`air_style_input_ensure`) and replace the thread-local entry list with the
+/// applied declarations (`inline-parse`, M501: port of JS `parseCssText` +
+/// `_applyCssText` merge).
+///
+/// Status: `0` ok; `1` empty input (whitespace-only or `len == 0`); `3`
+/// invalid UTF-8; `4` bounded limit exceeded (input bytes / nesting depth /
+/// declaration / entry / pool caps); `11` out-of-bounds span; `12` misaligned
+/// pointer. On any failure the entries, entry records and string pool are
+/// cleared fail-closed and the error slot stores the status.
+#[cfg(feature = "inline-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_inline_parse_css_text(ptr: u32, len: u32) -> u32 {
+    inline_parse_css_text_arena(ptr as usize as *const u8, len as usize)
+}
+
+/// Pointer/usize analogue of [`air_style_inline_set_property`]
+/// (`inline-parse`, M501).
+#[cfg(feature = "inline-parse")]
+pub fn inline_set_property_arena(
+    name_ptr: *const u8,
+    name_len: usize,
+    value_ptr: *const u8,
+    value_len: usize,
+    prio_ptr: *const u8,
+    prio_len: usize,
+) -> u32 {
+    let name = match inline_input_text(name_ptr, name_len) {
+        Ok(t) => t,
+        Err(status) => {
+            crate::inline::abi_state::fail_closed(status);
+            return status;
+        }
+    };
+    let value = match inline_input_text(value_ptr, value_len) {
+        Ok(t) => t,
+        Err(status) => {
+            crate::inline::abi_state::fail_closed(status);
+            return status;
+        }
+    };
+    let prio = match inline_input_text(prio_ptr, prio_len) {
+        Ok(t) => t,
+        Err(status) => {
+            crate::inline::abi_state::fail_closed(status);
+            return status;
+        }
+    };
+    crate::inline::set_property_state(name, value, prio)
+}
+
+/// Mirror JS `style.setProperty(name, value, priority)` on the thread-local
+/// inline entry list (`inline-parse`, M501; port of `_setProp` /
+/// `_expandForWrite`). Each of `name` / `value` / `priority` is a UTF-8 span
+/// borrowed from the shared Style slot window (`len == 0` accepted at any
+/// pointer).
+///
+/// Status: `0` ok (entries replaced); `2` declaration rejected (invalid
+/// name/value/shorthand; entries unchanged); `3` invalid UTF-8; `4` bounded
+/// limit exceeded (entries fail-closed cleared); `5` no change (same value or
+/// clear of an absent property; entries unchanged); `11` out-of-bounds span;
+/// `12` misaligned pointer.
+#[cfg(feature = "inline-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_inline_set_property(
+    name_ptr: u32,
+    name_len: u32,
+    value_ptr: u32,
+    value_len: u32,
+    prio_ptr: u32,
+    prio_len: u32,
+) -> u32 {
+    inline_set_property_arena(
+        name_ptr as usize as *const u8,
+        name_len as usize,
+        value_ptr as usize as *const u8,
+        value_len as usize,
+        prio_ptr as usize as *const u8,
+        prio_len as usize,
+    )
+}
+
+/// Pointer/usize analogue of [`air_style_inline_validate_longhand`]
+/// (`inline-parse`, M501).
+#[cfg(feature = "inline-parse")]
+pub fn inline_validate_longhand_arena(
+    name_ptr: *const u8,
+    name_len: usize,
+    value_ptr: *const u8,
+    value_len: usize,
+) -> u32 {
+    let name = match inline_input_text(name_ptr, name_len) {
+        Ok(t) => t,
+        Err(status) => {
+            crate::inline::abi_state::set_error(status);
+            return status;
+        }
+    };
+    let value = match inline_input_text(value_ptr, value_len) {
+        Ok(t) => t,
+        Err(status) => {
+            crate::inline::abi_state::set_error(status);
+            return status;
+        }
+    };
+    crate::inline::validate_longhand_state(name, value)
+}
+
+/// Validate a camelCase longhand declaration against the ported
+/// `style-grammar.mjs` registry (`inline-parse`, M501).
+///
+/// Returns `1` when valid (empty value, CSS-wide keyword, dynamic function
+/// pass-through, unregistered property, or grammar-valid value), `0` when the
+/// registered grammar rejects the value; input failures return typed status
+/// codes instead (`3` invalid UTF-8, `4` input limit, `11` out-of-bounds span,
+/// `12` misaligned pointer).
+#[cfg(feature = "inline-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_inline_validate_longhand(
+    name_ptr: u32,
+    name_len: u32,
+    value_ptr: u32,
+    value_len: u32,
+) -> u32 {
+    inline_validate_longhand_arena(
+        name_ptr as usize as *const u8,
+        name_len as usize,
+        value_ptr as usize as *const u8,
+        value_len as usize,
+    )
+}
+
+/// Pointer/usize analogue of [`air_style_inline_is_dynamic`] (`inline-parse`,
+/// M501).
+#[cfg(feature = "inline-parse")]
+pub fn inline_is_dynamic_arena(ptr: *const u8, len: usize) -> u32 {
+    match inline_input_text(ptr, len) {
+        Ok(text) => crate::inline::is_dynamic_state(text),
+        Err(status) => {
+            crate::inline::abi_state::set_error(status);
+            status
+        }
+    }
+}
+
+/// Whole-declaration dynamic / CSS-wide pass-through predicate
+/// (`inline-parse`, M501; port of JS `isDynamicDeclarationValue`). Returns
+/// `1` for a CSS-wide keyword or a trimmed value whose leading function call
+/// is `var(` / `env(` / `calc(` / `clamp(` / `min(` / `max(` / `attr(` /
+/// `fit-content(` (optional leading `-`), `0` otherwise; input failures return
+/// typed status codes (`3` / `4` / `11` / `12`).
+#[cfg(feature = "inline-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_inline_is_dynamic(ptr: u32, len: u32) -> u32 {
+    inline_is_dynamic_arena(ptr as usize as *const u8, len as usize)
+}
+
+/// Number of stored inline entries (`0` before any call or after a
+/// fail-closed clear) (`inline-parse`, M501).
+#[cfg(feature = "inline-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_inline_entry_count() -> u32 {
+    crate::inline::abi_state::entry_count()
+}
+
+/// Entry record stride in `u32` words (`8` after a successful call; `0`
+/// before any call or after a fail-closed clear) (`inline-parse`, M501).
+#[cfg(feature = "inline-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_inline_entry_stride_u32() -> u32 {
+    crate::inline::abi_state::entry_stride()
+}
+
+/// Pointer to the thread-local entry record buffer (`0` when empty; valid
+/// until the next inline call) (`inline-parse`, M501).
+#[cfg(feature = "inline-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_inline_entry_ptr() -> u32 {
+    crate::inline::abi_state::entry_ptr()
+}
+
+/// Pointer to the thread-local UTF-8 string pool (`0` when empty; valid
+/// until the next inline call) (`inline-parse`, M501).
+#[cfg(feature = "inline-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_inline_text_pool_ptr() -> u32 {
+    crate::inline::abi_state::text_pool_ptr()
+}
+
+/// Byte length of the UTF-8 string pool (`0` when empty) (`inline-parse`,
+/// M501).
+#[cfg(feature = "inline-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_inline_text_pool_len() -> u32 {
+    crate::inline::abi_state::text_pool_len()
+}
+
+/// Status code of the last inline call (`0` after success) (`inline-parse`,
+/// M501).
+#[cfg(feature = "inline-parse")]
+#[no_mangle]
+pub extern "C" fn air_style_inline_error_code() -> u32 {
+    crate::inline::abi_state::error_code()
+}
+
+/// Materialize the `inline-parse` thread-local state (embedder `init` hook;
+/// `inline-parse` feature, M501). Appended at end-of-file so the
+/// default-profile source line layout stays byte-stable.
+#[cfg(feature = "inline-parse")]
+pub(crate) fn inline_touch_state() {
+    crate::inline::abi_state::touch_state();
+}
