@@ -14,9 +14,9 @@
 //  - pure hit-test/bounds helpers against analytic geometry on sampled points;
 //  - documented divergences where the kernel resolver has a CSS Shapes spec
 //    bug (ellipse corner keywords use per-axis sqrt(2)*|dx| here), the
-//    kernel polygon parser cap (64 vertices) vs the assembly 4096-point
-//    contract, and the legacy bridge contracts (rect()/xywh() grammar,
-//    closest-side outside box).
+//    kernel polygon parser cap (64 vertices) against the assembly 4096-point
+//    side-record contract (pinned as an honest todo), and the legacy bridge
+//    contracts (rect()/xywh() grammar, closest-side outside box).
 
 import test from 'node:test';
 import assert from 'node:assert/strict';

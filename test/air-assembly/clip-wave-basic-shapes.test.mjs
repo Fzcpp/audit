@@ -9,8 +9,10 @@
 //    resolve against the reference box; `fill-box`/`stroke-box` fail closed
 //    with symbolic metadata preserved);
 //  - `url(#svgclip)` / `path()` / `none` never produce resolved geometry;
-//  - polygon vertex cap (4096, the side-record contract limit), magnitude
-//    ceilings and overflow-safe corner distances on hostile inputs;
+//  - polygon vertex cap (kernel clip grammar 64; the assembly side-record
+//    limit `MAX_RESOLVED_CLIP_POINTS` is 4096 and stays enforced by the pure
+//    helpers), magnitude ceilings and overflow-safe corner distances on
+//    hostile inputs;
 //  - pure hit-test helpers (`clipShapeBounds` / `clipShapeContainsPoint`).
 //
 // The assembly integration tests below run the kernel-only assembly
