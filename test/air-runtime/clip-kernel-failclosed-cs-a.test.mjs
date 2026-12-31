@@ -31,12 +31,7 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-
-// The air-runtime source-scan gate restricts static test imports to node: and
-// ../../src/<module>/ specifiers, so the test-only SRH kernel harness
-// (test/air-style/helpers/kernel-test-harness.mjs) is loaded through dynamic
-// import().
-const { createKernelTestHarness } = await import('../air-style/helpers/kernel-test-harness.mjs');
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 
 const V5_WASM = new Uint8Array(
   readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
