@@ -34,7 +34,8 @@ import { validateSideRecordContracts } from '../../src/air-contracts/validate.mj
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseAnimationShorthand, parseGridTrackList, parseTransitionLonghands, parseTransitionShorthand, serializeAnimationShorthand, serializeTransitionShorthand } from '../../src/air-style/values.mjs';
 import { resolveTransformOrigin } from '../../src/air-input/transform.mjs';
-import { normalizeBoxExtras } from '../air-runtime/oracle/render-plan-oracle.mjs';
+import { normalizeBoxExtras } from '../../src/air-runtime/render-plan-style.mjs';
+import { encodeStyleRecordV2, STYLE_RECORD_V2_STRIDE_WORDS } from '../../src/air-contracts/style-record-v2.mjs';
 
 const ALL_VALIDATORS = [
   validateTextStrokeRecord,
@@ -832,7 +833,7 @@ test('validateSideRecordContracts covers negative branches and validateAllContra
   assert.equal(air.validateAllContracts().ok, true);
 });
 
-test('side-record validators are reachable from the barrel and frozen StyleRecord is untouched', () => {
+test('side-record validators are reachable from the barrel and StyleRecord v2 contract is untouched', () => {
   assert.equal(typeof air.validateTextStrokeRecord, 'function');
   assert.equal(typeof air.validateGridStyleRecord, 'function');
   assert.equal(typeof air.validateTransformOriginRecord, 'function');
@@ -840,10 +841,11 @@ test('side-record validators are reachable from the barrel and frozen StyleRecor
   assert.equal(typeof air.validateTransitionRecord, 'function');
   assert.equal(typeof air.validateBoxExtrasRecord, 'function');
   assert.equal(typeof air.validateSideRecordContracts, 'function');
-  assert.equal(air.STYLE_STRIDE_U32, 80, 'stride stays frozen; side records are additive');
-  const rec = air.createStyleRecord();
-  assert.equal(rec.buffer.byteLength, 320);
-  assert.equal(air.readStyleU32(rec, air.STYLE_U32.TRANSFORM_REF), air.AUX_NONE);
+  assert.equal('STYLE_STRIDE_U32' in air, false, 'v1 80-word stride retired (M513); side records are additive');
+  assert.equal('createStyleRecord' in air, false);
+  const row = encodeStyleRecordV2({ width: 40 });
+  assert.equal(row.length, STYLE_RECORD_V2_STRIDE_WORDS);
+  assert.equal(row.byteLength, 512);
   assert.equal(air.validateAllContracts().ok, true);
 });
 

@@ -7,7 +7,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirGameBoot, AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
-import { STYLE_U32, readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
+
+function f32Of(word) {
+  const b = new ArrayBuffer(4);
+  new Uint32Array(b)[0] = word >>> 0;
+  return new Float32Array(b)[0];
+}
 import { bakeCssTextsToPrecompiled } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   createFakeEnv,
@@ -520,11 +527,12 @@ test('W3.2 real AIR1 assembly consumes default prebake rules on boot (precompile
     await boot.init();
     const node = boot.doc.querySelector('.x');
     const rec = boot.runtimeHandle.styleResolver.resolveNode(node, { viewport: { width: 640, height: 480 } });
-    const color = [0, 1, 2, 3].map((offset) => readStyleF32(rec, STYLE_U32.COLOR_R + offset));
+    assert.ok(rec instanceof Uint32Array && rec.length === 128, 'resolver returns a 128-word StyleRecord v2 row');
+    const color = [0, 1, 2, 3].map((offset) => f32Of(rec[STYLE_V2_PAINT_WORD.COLOR_R + offset]));
     for (let i = 0; i < 4; i += 1) {
       assert.ok(Math.abs(color[i] - [0, 1, 0, 1][i]) <= 1e-4, `precompiled color channel ${i}: ${color[i]}`);
     }
-    assert.ok(Math.abs(readStyleF32(rec, STYLE_U32.WIDTH_V) - 42) <= 1e-4, 'precompiled width applies');
+    assert.ok(Math.abs(f32Of(rec[STYLE_V2_WORD.WIDTH_VALUE]) - 42) <= 1e-4, 'precompiled width applies');
     const cssStats = boot.runtimeHandle.getStats().css;
     assert.equal(cssStats.precompiled, true);
     assert.equal(cssStats.sourceCount, 0, 'inline <style> text was not compiled');

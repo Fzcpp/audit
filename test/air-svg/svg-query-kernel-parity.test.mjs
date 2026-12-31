@@ -9,13 +9,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import {
-  createStyleRecord,
-  writeStyleF32,
-  writeStyleU32,
-  STYLE_U32,
-  UNIT,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { UNIT } from '../../src/air-contracts/style-contract.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import * as query from '../../src/air-svg/svg-query.mjs';
 
 const WASM_URL = new URL(
@@ -68,11 +63,17 @@ function duckSvg(attrs = {}, extra = {}) {
   };
 }
 
+const V2_WIDTH_UNIT = {
+  [UNIT.PX]: 'px',
+  [UNIT.PCT]: '%',
+  [UNIT.EM]: 'em',
+  [UNIT.REM]: 'rem',
+  [UNIT.AUTO]: 'auto',
+  [UNIT.NONE]: 'none',
+};
+
 function widthRecord(unit, value) {
-  const rec = createStyleRecord();
-  writeStyleU32(rec, STYLE_U32.WIDTH_U, unit);
-  writeStyleF32(rec, STYLE_U32.WIDTH_U + 1, value);
-  return rec;
+  return encodeStyleRecordV2({ width: { value, unit: V2_WIDTH_UNIT[unit] || 'px' } });
 }
 
 // Stage an SVGQ word stream into wasm memory and run it; returns status + output bytes.
@@ -397,7 +398,7 @@ test('M393 resolvedStyleSignature parity: object/Map/resolver-entry sources + re
 
   // Resolver object with resolveNode + _cache effective map + inline reset/direct declarations.
   const inlineNode = duckSvg({}, { style: 'fill: initial; stroke: #123; stroke-width: initial' });
-  const record = createStyleRecord();
+  const record = encodeStyleRecordV2({});
   const resolver = {
     _cache: new Map(),
     _rules: [],
