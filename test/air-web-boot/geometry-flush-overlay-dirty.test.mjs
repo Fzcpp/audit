@@ -5,21 +5,71 @@
 // real AIR1 runtime assembly and a mock WebGL2 context, plus layout.mjs unit
 // rigs for the invalidateBoxes generation stamp.
 
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
-
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import {
   createFakeEnv,
   createMockGL2,
   createRecordingEvaluator,
+  readCoreWasm,
   readFontShaperWasm,
 } from './helpers.mjs';
 import { createAirGameBoot } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
+const CORE_WASM = readCoreWasm();
+
+const priorInlineProvider = getInlineCoreAdapterProvider();
+const priorValueProvider = getValueCoreAdapterProvider();
+const coreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(CORE_WASM),
+  {},
+);
+const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const valueAdapter = createValueCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+
+before(() => {
+  setInlineCoreAdapterProvider(inlineAdapter);
+  setValueCoreAdapterProvider(valueAdapter);
+});
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+  setValueCoreAdapterProvider(priorValueProvider);
+});
+
+function bakedRulesFor(html) {
+  const texts = [];
+  const re = /<style[^>]*>([\s\S]*?)<\/style>/gi;
+  let match;
+  while ((match = re.exec(html)) !== null) texts.push(match[1]);
+  return bakeCssTextsToPrecompiledTable(texts);
+}
+
+function kernelBootOptions(html, extra = {}) {
+  const baked = bakedRulesFor(html);
+  return {
+    precompiledRules: baked.bytes,
+    keyframes: baked.keyframes,
+    coreWasm: CORE_WASM,
+    ...extra,
+  };
+}
 
 function createWebglBoot(html, evaluatorRun) {
   const evaluator = createRecordingEvaluator({
@@ -35,7 +85,7 @@ function createWebglBoot(html, evaluatorRun) {
     env: envBundle.env,
     baseUrl: undefined,
     shaperWasmBytes: WASM,
-    options: { html, evaluator: evaluator.evaluate },
+    options: kernelBootOptions(html, { html, evaluator: evaluator.evaluate }),
   });
   return { boot, gl, envBundle };
 }
@@ -51,7 +101,7 @@ function createDomBoot(html, evaluatorRun) {
     env: envBundle.env,
     baseUrl: undefined,
     shaperWasmBytes: WASM,
-    options: { html, evaluator: evaluator.evaluate },
+    options: kernelBootOptions(html, { html, evaluator: evaluator.evaluate }),
   });
   return { boot, envBundle };
 }
