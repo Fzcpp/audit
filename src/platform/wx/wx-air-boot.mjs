@@ -65,6 +65,15 @@
  *     transitions static (silent no-op). A core lacking CAP_ANIM fails closed
  *     with `WX_AIR_BOOT_ANIM_ADAPTER_FAILED`; dispose (and failed-boot
  *     cleanup) clears the binding when this boot still owns it.
+ *   - Kernel providers (M533): after the unified core loads, `wx-air-boot`
+ *     mirrors `air-web-boot/boot.mjs`: `doc.setQueryCoreProvider` and
+ *     `doc.setHitCoreProvider` receive stable zero-arg closures returning the
+ *     same validated `{ exports, memory, capabilities }` core handle reference
+ *     (document adapter caches hit on every query), and `configureSvgCore` is
+ *     called with that handle so SVG serialization/query helpers route through
+ *     the unified core. `dispose` (and failed-boot cleanup) detaches the query
+ *     and hit providers only while this boot still owns them and clears the
+ *     module-level SVG core binding when it still points at this boot's adapter.
  *   - Kernel modes (M269/M510): `options.styleKernelMode` accepts only
  *     `'kernel'` (default since M453); `options.renderPlanMode` accepts only
  *     `'kernel'` (default since M387). `'js'` is retired (M482 runtime / M508
@@ -96,6 +105,7 @@ import { createAnimKernelAdapter } from '../../air-runtime/anim-kernel-adapter.m
 import { getAnimKernelAdapter, setAnimKernelAdapter } from '../../air-runtime/render-plan-anim-records.mjs';
 import { createAirInputBridge } from '../../air-input/bridge.mjs';
 import { createLayoutFeedback } from '../../air-web-boot/layout.mjs';
+import { configureSvgCore, getConfiguredSvgCore, clearConfiguredSvgCore } from '../../air-svg/svg-core-adapter.mjs';
 
 export const WX_AIR_BOOT_SCHEMA_VERSION = 'audit-wx-air-boot/1';
 export const WX_AIR_BOOT_EVIDENCE_LAYER = 'L1-static-host-shim';
@@ -121,6 +131,7 @@ export const WX_AIR_BOOT_ERROR_CODES = Object.freeze({
   FONT_SHAPER_FAILED: 'WX_AIR_BOOT_FONT_SHAPER_FAILED',
   CORE_WASM_FAILED: 'WX_AIR_BOOT_CORE_WASM_FAILED',
   ANIM_ADAPTER_FAILED: 'WX_AIR_BOOT_ANIM_ADAPTER_FAILED',
+  KERNEL_PROVIDER_FAILED: 'WX_AIR_BOOT_KERNEL_PROVIDER_FAILED',
   PRECOMPILED_RULES_REQUIRED: 'WX_AIR_BOOT_PRECOMPILED_RULES_REQUIRED',
   PRECOMPILED_RULES_INVALID: 'WX_AIR_BOOT_PRECOMPILED_RULES_INVALID',
   KEYFRAMES_INVALID: 'WX_AIR_BOOT_KEYFRAMES_INVALID',
@@ -575,6 +586,10 @@ export async function createWxAirBoot(options = {}) {
   let inputBridge = null;
   let animKernelAdapter = null;
   let animAdapterMeta = null;
+  let bootSvgCoreAdapter = null;
+  let queryCoreProvider = null;
+  let hitCoreProvider = null;
+  let boundDoc = null;
 
   // M306: drop the module-level animation kernel adapter binding only when this
   // boot still owns it (another boot may have rebound the process-global slot).
@@ -588,6 +603,41 @@ export async function createWxAirBoot(options = {}) {
       }
     } catch {
       // Best-effort teardown.
+    }
+  }
+
+  // M533: detach the document query/hit core providers and the module-level SVG
+  // core binding, each only while this boot still owns the slot (mirrors the
+  // M306 animation binding teardown and air-web-boot boot.mjs cleanupResources).
+  function clearKernelProviders() {
+    const doc = boundDoc;
+    boundDoc = null;
+    if (doc && typeof doc.setQueryCoreProvider === 'function' && queryCoreProvider !== null) {
+      try {
+        if (doc._queryCoreProvider === queryCoreProvider) doc.setQueryCoreProvider(null);
+      } catch {
+        // Best-effort teardown.
+      }
+    }
+    queryCoreProvider = null;
+    if (doc && typeof doc.setHitCoreProvider === 'function' && hitCoreProvider !== null) {
+      try {
+        if (doc._hitCoreProvider === hitCoreProvider) doc.setHitCoreProvider(null);
+      } catch {
+        // Best-effort teardown.
+      }
+    }
+    hitCoreProvider = null;
+    if (bootSvgCoreAdapter !== null) {
+      const adapter = bootSvgCoreAdapter;
+      bootSvgCoreAdapter = null;
+      try {
+        if (typeof getConfiguredSvgCore === 'function' && getConfiguredSvgCore() === adapter) {
+          clearConfiguredSvgCore();
+        }
+      } catch {
+        // Best-effort teardown.
+      }
     }
   }
 
@@ -758,6 +808,58 @@ export async function createWxAirBoot(options = {}) {
       throw new WxAirBootError(
         `createWxAirBoot: animation kernel adapter binding failed: ${errorMessage(err)}`,
         WX_AIR_BOOT_ERROR_CODES.ANIM_ADAPTER_FAILED,
+        err,
+      );
+    }
+
+    // 4a-2. M533: bind the validated unified core to the document query/hit
+    //       core providers and the module-level SVG core adapter (mirrors
+    //       air-web-boot boot.mjs:6729/6738/7672). The query/hit providers are
+    //       stable zero-arg closures returning the same core handle reference
+    //       on every call, so the document adapter cache hits; the core was
+    //       already validated above (CAP_ANIM etc.), and the adapters fail
+    //       closed on their own capability/surface checks when queried.
+    if (doc && (typeof doc.setQueryCoreProvider === 'function' || typeof doc.setHitCoreProvider === 'function')) {
+      const coreHandle = {
+        exports: coreExports,
+        memory: coreExports.memory,
+        capabilities: coreCapabilities,
+      };
+      if (typeof doc.setQueryCoreProvider === 'function') {
+        queryCoreProvider = () => coreHandle;
+        try {
+          doc.setQueryCoreProvider(queryCoreProvider);
+        } catch (err) {
+          queryCoreProvider = null;
+          throw new WxAirBootError(
+            `createWxAirBoot: document query core provider wiring failed: ${errorMessage(err)}`,
+            WX_AIR_BOOT_ERROR_CODES.KERNEL_PROVIDER_FAILED,
+            err,
+          );
+        }
+      }
+      if (typeof doc.setHitCoreProvider === 'function') {
+        hitCoreProvider = () => coreHandle;
+        try {
+          doc.setHitCoreProvider(hitCoreProvider);
+        } catch (err) {
+          hitCoreProvider = null;
+          throw new WxAirBootError(
+            `createWxAirBoot: document hit core provider wiring failed: ${errorMessage(err)}`,
+            WX_AIR_BOOT_ERROR_CODES.KERNEL_PROVIDER_FAILED,
+            err,
+          );
+        }
+      }
+      boundDoc = doc;
+    }
+    try {
+      bootSvgCoreAdapter = configureSvgCore({ exports: coreExports, memory: coreExports.memory, capabilities: coreCapabilities });
+    } catch (err) {
+      bootSvgCoreAdapter = null;
+      throw new WxAirBootError(
+        `createWxAirBoot: SVG core adapter binding failed: ${errorMessage(err)}`,
+        WX_AIR_BOOT_ERROR_CODES.KERNEL_PROVIDER_FAILED,
         err,
       );
     }
@@ -1009,6 +1111,7 @@ export async function createWxAirBoot(options = {}) {
       try { stop(); } catch { /* best-effort teardown */ }
       try { inputBridge.dispose(); } catch { /* best-effort teardown */ }
       try { layoutFeedback.detach(); } catch { /* best-effort teardown */ }
+      clearKernelProviders();
       clearAnimKernelAdapter();
       try { assembly.dispose(); } catch { /* best-effort teardown */ }
       try { host.dispose(); } catch { /* best-effort teardown */ }
@@ -1096,6 +1199,7 @@ export async function createWxAirBoot(options = {}) {
     });
     return controller;
   } catch (err) {
+    clearKernelProviders();
     clearAnimKernelAdapter();
     if (inputBridge && typeof inputBridge.dispose === 'function') {
       try { inputBridge.dispose(); } catch { /* best-effort cleanup */ }
