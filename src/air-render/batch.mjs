@@ -158,12 +158,17 @@
  *   也可用扁平 `outlineStyle`），或在填充 item 上携带 `outline` 对象（`{ width|
  *   outlineWidth, color|outlineColor, offset|outlineOffset, style }`，扁平 outlineWidths
  *   同理），renderer 的 repack（`planItemHasOutline`）与本模块的组合展开保证它落屏。
- * - 颜色函数（M1446 收敛）：`parseColor` 的字符串解析委托 air-style/values.mjs
- *   正典 `parseColor`（唯一事实源，含 color-mix 与命名色子集），仅保留
- *   数组/`{r,g,b,a}` 入参透传与本层抛错契约（畸形颜色形态抛 RangeError、
- *   非颜色输入抛 TypeError）；`currentColor` 在裸 spec 无计算色时仍抛
- *   TypeError（显式传入第二参 currentColor 时按正典解析），阴影归一化层按
- *   不透明黑降级（见 resolveShadowLayerColor）。
+ * - 颜色函数（M1446 收敛；M559 kernel-only 切换）：`parseColor` 的字符串解析
+ *   只委托已绑定的 value-core adapter `parseColor`（Rust values-parse 内核
+ *   `air_style_value_parse_color`，含 color-mix 与命名色），不导入也不回退
+ *   values.mjs JS 解析器，也不使用字符串结果缓存；未绑定 adapter 时抛类型化
+ *   `ValueCoreAdapterError` 拒绝服务（fail closed）。仅保留数组/`{r,g,b,a}`
+ *   入参透传与本层无效 CSS 抛错契约（内核返回 null 时，畸形颜色函数/hex 形态抛
+ *   RangeError、其余无效 CSS/非颜色输入抛 TypeError）；`currentColor` 在裸 spec
+ *   无计算色时仍抛 TypeError（显式传入第二参 currentColor 时经内核解析）。
+ *   所有 catch 原样重抛 `ValueCoreAdapterError`，内核故障（如 status 11 OOB）
+ *   与未绑定错误绝不降级为默认色；仅无效 CSS（内核 null）在阴影/描边/轮廓等
+ *   归一化层保持既有的降级行为（如阴影层不透明黑，见 resolveShadowLayerColor）。
  * - 原生表单控件（M873，M836 G16/G23）：裸 spec 携带 `formControl` 声明
  *   `{ kind: 'range'|'checkbox'|'radio', fraction|checked|indeterminate|
  *   dotScale, accentColor|color, trackColor|baseColor, borderColor,
@@ -225,8 +230,11 @@ import {
   clipTableWidthTexelsForMaxPoints,
   OUTLINE_STYLE,
 } from './shaders.mjs';
-import { parseColor as parseCanonicalColor } from '../air-style/values.mjs';
-import { resolveValueCoreAdapter } from '../air-style/value-core-adapter.mjs';
+import {
+  resolveValueCoreAdapter,
+  ValueCoreAdapterError,
+  VALUE_CORE_ADAPTER_ERROR,
+} from '../air-style/value-core-adapter.mjs';
 
 function attribOffset(name) {
   const found = INSTANCE_ATTRIBS.find((a) => a.name === name);
@@ -352,6 +360,7 @@ function readNestedFields(spec) {
   try {
     return spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return null;
   }
 }
@@ -381,49 +390,49 @@ function clamp01(v) {
   return v < 0 ? 0 : (v > 1 ? 1 : v);
 }
 
-// M1446: string color parsing converges on the canonical owner
-// air-style/values.mjs parseColor (no ESM cycle: values.mjs never imports
-// this module). The wrapper below forwards strings verbatim and converts
-// {r,g,b,a} to the [r,g,b,a] array shape batch callers expect.
-
-// M772: shared shadow-layer color resolution for both normalizers. A CSS
-// `currentColor` token cannot be resolved without the element color, so it
-// degrades to opaque black (the pre-M772 behaviour for every named color);
-// any other unparseable color value also degrades to opaque black. A fully
-// transparent parse (alpha 0) drops the layer at the call site.
+// M772: shared shadow-layer color resolution for both normalizers. Every
+// color string goes through kernel-backed parseColor. A bare `currentColor`
+// with no computed element color is rejected by the kernel (adapter null ->
+// TypeError) and degrades to opaque black (the pre-M772 behaviour), as does
+// any other invalid CSS color. ValueCoreAdapterError (kernel fault or
+// unbound adapter) always rethrows — never degraded to black.
 function resolveShadowLayerColor(colorRaw) {
   if (colorRaw === undefined || colorRaw === null) return [0, 0, 0, 1];
-  if (typeof colorRaw === 'string' && colorRaw.trim().toLowerCase() === 'currentcolor') {
-    return [0, 0, 0, 1];
-  }
   try {
     return parseColor(colorRaw);
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return [0, 0, 0, 1];
   }
 }
 
-// M1446: batch color contract over the canonical parser. Array / typed-array
-// and {r,g,b,a} inputs keep their historical passthrough (finite-checked,
-// clamped, alpha defaulting to 1). String inputs delegate to
-// air-style/values.mjs parseColor (which also handles `transparent`, the
-// 47-name NAMED_COLORS subset, and color-mix); a null canonical result keeps
-// the historical error split — strings shaped like a color function/hex
-// throw RangeError, everything else throws TypeError. `currentColor` is
-// forwarded as the canonical second argument when the caller supplies it.
-// M535: when a value-core adapter provider is bound, string parsing goes
-// through the Rust values-parse kernel (`air_style_value_parse_color`) only —
-// typed ValueCoreAdapterError kernel failures propagate (fail closed, never
-// replaced by the JS oracle) and the kernel `{ r, g, b, a }` record is
-// converted to the [r, g, b, a] array shape every batch consumer reads. The
-// string memo is bypassed while the adapter is bound so a cached oracle
-// result can never stand in for the kernel.
+// Batch color contract (M559 kernel-only): Array / typed-array and {r,g,b,a}
+// inputs keep their historical passthrough (finite-checked, clamped, alpha
+// defaulting to 1) without touching the value-core provider. Every string
+// parses through the bound value-core adapter `parseColor` (Rust values-parse
+// kernel `air_style_value_parse_color`) only — no values.mjs import and no JS
+// oracle fallback. When no adapter is bound, requireValueCoreAdapter throws a
+// typed ValueCoreAdapterError (MISSING_EXPORTS) before any kernel call.
+// Adapter null (kernel status 1/2 under default non-strict options) is an
+// invalid CSS color and keeps the historical error split: strings shaped like
+// a color function/hex throw RangeError, everything else throws TypeError.
+// Typed ValueCoreAdapterError faults (status 3/4/11/12, traps, structural
+// failures) propagate untouched. There is no string result memo: every string
+// parse calls the kernel, so results can never bypass the kernel or leak
+// across different currentColor contexts.
 const COLOR_FUNCTION_SHAPE_RE = /^(?:#|rgba?\s*\(|hsla?\s*\(|hwb\s*\(|lab\s*\(|lch\s*\(|oklab\s*\(|oklch\s*\(|color\s*\(|color-mix\s*\()/i;
-// M51: bounded memo for repeated string colors (palettes repeat across
-// instances every frame). Fresh arrays are returned on every call so callers
-// that mutate the result can never corrupt the cache.
-const PARSE_COLOR_STRING_CACHE = new Map();
-const PARSE_COLOR_STRING_CACHE_MAX = 512;
+
+function requireValueCoreAdapter(operation) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      `value core adapter: ${operation} requires a bound value core adapter (no JS parser fallback)`,
+      VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      { operation, reason: 'value-core-adapter-unbound' },
+    );
+  }
+  return adapter;
+}
 
 function adapterCurrentColorOption(currentColor) {
   if (currentColor === null || currentColor === undefined) return null;
@@ -440,18 +449,15 @@ function adapterCurrentColorOption(currentColor) {
   return null;
 }
 
-function parseColorStringViaKernelOrOracle(text, currentColor, adapter) {
-  if (adapter !== null) {
-    const option = adapterCurrentColorOption(currentColor);
-    const parsed = option === null
-      ? adapter.parseColor(text)
-      : adapter.parseColor(text, { currentColor: option });
-    return parsed === null || parsed === undefined
-      ? null
-      : [parsed.r, parsed.g, parsed.b, parsed.a];
-  }
-  const parsed = parseCanonicalColor(text, currentColor);
-  return parsed ? [parsed.r, parsed.g, parsed.b, parsed.a] : null;
+function parseColorStringViaKernel(text, currentColor) {
+  const adapter = requireValueCoreAdapter('parseColor');
+  const option = adapterCurrentColorOption(currentColor);
+  const parsed = option === null
+    ? adapter.parseColor(text)
+    : adapter.parseColor(text, { currentColor: option });
+  return parsed === null || parsed === undefined
+    ? null
+    : [parsed.r, parsed.g, parsed.b, parsed.a];
 }
 
 export function parseColor(input, currentColor = null) {
@@ -473,20 +479,11 @@ export function parseColor(input, currentColor = null) {
     ];
   }
   if (typeof input === 'string') {
-    const adapter = resolveValueCoreAdapter();
-    if (adapter === null && currentColor === null) {
-      const cached = PARSE_COLOR_STRING_CACHE.get(input);
-      if (cached !== undefined) return cached.slice();
-    }
-    const out = parseColorStringViaKernelOrOracle(input, currentColor, adapter);
-    if (out) {
-      if (adapter === null && currentColor === null && PARSE_COLOR_STRING_CACHE.size < PARSE_COLOR_STRING_CACHE_MAX) {
-        PARSE_COLOR_STRING_CACHE.set(input, out.slice());
-      }
-      return out;
-    }
-    // Both parsers rejected the string; the regex only classifies the error
-    // type (color-function/hex shape -> RangeError, otherwise TypeError).
+    const out = parseColorStringViaKernel(input, currentColor);
+    if (out) return out;
+    // The kernel rejected the string as invalid CSS; the regex only
+    // classifies the error type (color-function/hex shape -> RangeError,
+    // otherwise TypeError), preserving historical batch semantics.
     if (COLOR_FUNCTION_SHAPE_RE.test(input.trim())) {
       throw new RangeError(`parseColor: invalid functional color ${input}`);
     }
@@ -727,6 +724,7 @@ export class GradientTableBuilder {
         return 0;
       }
     } catch (_e) {
+      if (_e instanceof ValueCoreAdapterError) throw _e;
       return 0;
     }
     if (!data || typeof data.length !== 'number' || stopCount <= 0) return 0;
@@ -998,8 +996,9 @@ function extractStops(spec, inner, gradientSpec, inlineStops) {
 // {stops}, a stops array, {gradient:{stops}}, and render-plan normalized
 // gradients ({kind:'linear'|'radial', angle, stops:[{offset,color}]},
 // repeating, radius/rx/ry, centerX/centerY). Stop colors go through
-// parseColor; unparseable entries are dropped. Never throws (hostile
-// input -> null), mirroring the stroke degrade contract.
+// parseColor; unparseable entries are dropped. Hostile input degrades to
+// null, mirroring the stroke degrade contract; ValueCoreAdapterError
+// (kernel fault or unbound adapter) propagates fail-closed.
 export function normalizeGlyphGradientSpec(raw) {
   try {
     if (raw === null || raw === undefined) return null;
@@ -1020,7 +1019,7 @@ export function normalizeGlyphGradientSpec(raw) {
       try {
         const parsed = parseStopEntry(stopsRaw[i], i);
         stops.push({ pos: parsed.pos === undefined ? null : parsed.pos, color: parsed.color });
-      } catch (_e) { /* drop unparseable stop */ }
+      } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* drop unparseable stop */ }
     }
     if (!stops.length) return null;
     return {
@@ -1034,7 +1033,7 @@ export function normalizeGlyphGradientSpec(raw) {
       centerY: isObj ? finiteOr(spec.centerY !== undefined ? spec.centerY : spec.cy, NaN) : NaN,
       stops,
     };
-  } catch (_e) { return null; }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; return null; }
 }
 
 // M820: gradient frame geometry (CPU mirror of glyphGradientPremul in
@@ -1095,6 +1094,7 @@ function conicCenterAxisPx(token, axisSize, fallback) {
     }
     return fallback;
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return fallback;
   }
 }
@@ -1128,6 +1128,7 @@ export function conicGradientGeometry(gradientSpec, boxW, boxH) {
       : (spec.angleDeg !== undefined ? spec.angleDeg
         : (spec.angle !== undefined ? spec.angle : spec.from));
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     fromRaw = undefined;
   }
   const fromAngleDeg = finiteOr(fromRaw, 0);
@@ -1137,6 +1138,7 @@ export function conicGradientGeometry(gradientSpec, boxW, boxH) {
     centerRaw = spec.center;
     descriptorRaw = spec.descriptor;
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     centerRaw = undefined;
     descriptorRaw = undefined;
   }
@@ -1200,6 +1202,7 @@ export function conicGradientGeometry(gradientSpec, boxW, boxH) {
       }
     }
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     cxToken = undefined;
     cyToken = undefined;
   }
@@ -1232,6 +1235,7 @@ function isConicGradientSpec(gradientSpec, pick) {
     }
     return false;
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return false;
   }
 }
@@ -1346,6 +1350,7 @@ function originTokensOf(value) {
       }
     }
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return null;
   }
   if (xTok === undefined && yTok === undefined) return null;
@@ -1856,7 +1861,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       if (!tsBox) return undefined;
       try {
         return tsBox.width !== undefined ? tsBox.width : tsBox.widthPx;
-      } catch (_e) { return undefined; }
+      } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; return undefined; }
     };
     const flatWidth = pick('strokeWidth');
     // M923: stroke widths are CSS px. Accept px-suffixed strings ("1.6px")
@@ -1873,14 +1878,14 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     if (strokeW > 0 && Number.isFinite(strokeW)) {
       let strokeColorRaw = pick('strokeColor');
       if (strokeColorRaw === undefined && tsBox) {
-        try { strokeColorRaw = tsBox.color; } catch (_e) { strokeColorRaw = undefined; }
+        try { strokeColorRaw = tsBox.color; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; strokeColorRaw = undefined; }
       }
       if (strokeColorRaw === undefined && tsBox) {
-        try { strokeColorRaw = tsBox.strokeColor; } catch (_e) { strokeColorRaw = undefined; }
+        try { strokeColorRaw = tsBox.strokeColor; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; strokeColorRaw = undefined; }
       }
       let strokeColor = null;
       if (strokeColorRaw !== undefined && strokeColorRaw !== null) {
-        try { strokeColor = parseColor(strokeColorRaw); } catch (_e) { strokeColor = null; }
+        try { strokeColor = parseColor(strokeColorRaw); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; strokeColor = null; }
       }
       // M643 R2: a shadow bit already set means aExtra/aBorderColor carry the
       // shadow encoding, and the shader checks shadow before stroke. Setting
@@ -1892,10 +1897,10 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       if (strokeColor && strokeColor[3] > 0 && !hasShadowFlag) {
         let radiusRaw = pick('sdfRadiusPx');
         if (radiusRaw === undefined && tsBox) {
-          try { radiusRaw = tsBox.sdfRadiusPx; } catch (_e) { radiusRaw = undefined; }
+          try { radiusRaw = tsBox.sdfRadiusPx; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; radiusRaw = undefined; }
         }
         if (radiusRaw === undefined && tsBox) {
-          try { radiusRaw = tsBox.sdfRadius; } catch (_e) { radiusRaw = undefined; }
+          try { radiusRaw = tsBox.sdfRadius; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; radiusRaw = undefined; }
         }
         // M820 (M754 LOW residual): narrow the soft edge toward the raster
         // AA scale. No explicit radius (missing/zero/non-finite/negative)
@@ -1940,12 +1945,14 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     const clipShapeValue = pick('resolvedClipPath');
     clipShapeRaw = clipShapeValue !== undefined && clipShapeValue !== null ? clipShapeValue : null;
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     clipShapeRaw = null;
   }
   try {
     clipSlotRaw = pick('clipSlot');
     if (clipSlotRaw === undefined) clipSlotRaw = pick('clipHandle');
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     clipSlotRaw = undefined;
   }
   let hasValidClipShape = false;
@@ -1989,6 +1996,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
         ];
       }
     } catch (_e) {
+      if (_e instanceof ValueCoreAdapterError) throw _e;
       gradNorm = null;
       gradFrame = null;
     }
@@ -2054,6 +2062,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     try {
       outlinePack = normalizeOutlinePackSpec(spec, inner);
     } catch (_e) {
+      if (_e instanceof ValueCoreAdapterError) throw _e;
       outlinePack = null;
     }
     if (outlinePack && outlinePack.valid) {
@@ -2105,7 +2114,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   // slots and base alpha are valid, mirroring the M660/M852 reconcile.
   {
     let fcRole = undefined;
-    try { fcRole = pick('role'); } catch (_e) { fcRole = undefined; }
+    try { fcRole = pick('role'); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; fcRole = undefined; }
     if (fcRole === 'form-control' && kind === RENDER_KIND.BOX) {
       flags |= INSTANCE_FLAGS.FORM_CONTROL;
       if (!explicitAExtra) {
@@ -2223,7 +2232,7 @@ function readOutlineWidthRaw(box) {
     if (box.width !== undefined) return box.width;
     if (box.outlineWidth !== undefined) return box.outlineWidth;
     if (box.w !== undefined) return box.w;
-  } catch (_e) { return undefined; }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; return undefined; }
   return undefined;
 }
 
@@ -2232,7 +2241,7 @@ function readOutlineOffsetRaw(box) {
   try {
     if (box.offset !== undefined) return box.offset;
     if (box.outlineOffset !== undefined) return box.outlineOffset;
-  } catch (_e) { return undefined; }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; return undefined; }
   return undefined;
 }
 
@@ -2241,7 +2250,7 @@ function readOutlineColorRaw(box) {
   try {
     if (box.color !== undefined) return box.color;
     if (box.outlineColor !== undefined) return box.outlineColor;
-  } catch (_e) { return undefined; }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; return undefined; }
   return undefined;
 }
 
@@ -2250,7 +2259,7 @@ function readOutlineStyleRaw(box) {
   try {
     if (box.style !== undefined) return box.style;
     if (box.outlineStyle !== undefined) return box.outlineStyle;
-  } catch (_e) { return undefined; }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; return undefined; }
   return undefined;
 }
 
@@ -2342,6 +2351,7 @@ export function normalizeOutlineSpec(raw, fallbackColor) {
       style: style || 'solid',
     };
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return { valid: false, present: false };
   }
 }
@@ -2355,14 +2365,14 @@ export function normalizeOutlineSpec(raw, fallbackColor) {
 function normalizeOutlinePackSpec(spec, inner) {
   try {
     const roleRaw = (() => {
-      try { return pickOwn(spec, inner, 'role'); } catch (_e) { return undefined; }
+      try { return pickOwn(spec, inner, 'role'); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; return undefined; }
     })();
     const isOutlineRole = roleRaw === 'outline';
     // M51: a non-outline-role spec with no outline declaration/alias carrier
     // cannot paint an outline; skip the field reads below.
     if (!isOutlineRole) {
       let hasOutlineCarrier = true;
-      try { hasOutlineCarrier = hasAnyCarrierKey(spec, inner, OUTLINE_KEYS); } catch (_e) { hasOutlineCarrier = true; }
+      try { hasOutlineCarrier = hasAnyCarrierKey(spec, inner, OUTLINE_KEYS); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; hasOutlineCarrier = true; }
       if (!hasOutlineCarrier) return { valid: false, present: false };
     }
     let outlineBox = null;
@@ -2372,7 +2382,7 @@ function normalizeOutlinePackSpec(spec, inner) {
       const nested = inner && typeof inner === 'object' && hasOwn(inner, 'outline') ? inner.outline : undefined;
       outlineBox = outer !== undefined ? outer : nested;
       declared = outlineBox !== undefined && outlineBox !== null;
-    } catch (_e) { /* fall through to flat aliases */ }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* fall through to flat aliases */ }
     let flatWidth;
     let flatColor;
     let flatOffset;
@@ -2382,7 +2392,7 @@ function normalizeOutlinePackSpec(spec, inner) {
       flatColor = pickOwn(spec, inner, 'outlineColor');
       flatOffset = pickOwn(spec, inner, 'outlineOffset');
       flatStyle = pickOwn(spec, inner, 'outlineStyle');
-    } catch (_e) { /* hostile pick degrades below */ }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile pick degrades below */ }
     const hasFlat = flatWidth !== undefined || flatColor !== undefined
       || flatOffset !== undefined || flatStyle !== undefined;
     if (!declared && !hasFlat && !isOutlineRole) return { valid: false, present: false };
@@ -2402,7 +2412,7 @@ function normalizeOutlinePackSpec(spec, inner) {
       try {
         const c = pickOwn(spec, inner, 'aColor') !== undefined ? pickOwn(spec, inner, 'aColor') : pickOwn(spec, inner, 'color');
         return c;
-      } catch (_e) { return undefined; }
+      } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; return undefined; }
     })();
     let norm;
     if (merged) {
@@ -2446,7 +2456,7 @@ function normalizeOutlinePackSpec(spec, inner) {
           oRaw = aExtra0.length > 1 ? Number(aExtra0[1]) : oRaw;
           styleRaw = aExtra0.length > 2 ? aExtra0[2] : styleRaw;
         }
-      } catch (_e) { /* keep undefined */ }
+      } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* keep undefined */ }
       let roleStyle = null;
       if (flatStyle !== undefined && flatStyle !== null) {
         roleStyle = outlineStyleKeyword(flatStyle);
@@ -2467,7 +2477,7 @@ function normalizeOutlinePackSpec(spec, inner) {
           ? Math.max(-MAX_OUTLINE_OFFSET_PX, Math.min(MAX_OUTLINE_OFFSET_PX, oRaw))
           : 0;
         let col = null;
-        try { col = resolveShadowLayerColor(fallbackColor); } catch (_e) { col = null; }
+        try { col = resolveShadowLayerColor(fallbackColor); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; col = null; }
         if (col && col[3] > 0) {
           norm = {
             valid: true,
@@ -2484,6 +2494,7 @@ function normalizeOutlinePackSpec(spec, inner) {
     }
     return norm;
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return { valid: false, present: false };
   }
 }
@@ -2510,15 +2521,15 @@ export function expandOutlineSpecs(spec) {
   let inner = null;
   try {
     inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
-  } catch (_e) { inner = null; }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; inner = null; }
   // M51: no outline declaration/alias carrier -> identity element.
   try {
     if (!hasAnyCarrierKey(spec, inner, OUTLINE_KEYS)) return [spec];
-  } catch (_e) { /* hostile `in` trap: full path */ }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile `in` trap: full path */ }
   const pickOuter = (key) => {
     try {
       if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
-    } catch (_e) { /* fall through to nested */ }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* fall through to nested */ }
     return undefined;
   };
   const pick = (key) => {
@@ -2526,7 +2537,7 @@ export function expandOutlineSpecs(spec) {
     if (outer !== undefined) return outer;
     try {
       if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
-    } catch (_e) { /* ignore */ }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* ignore */ }
     return undefined;
   };
   let kindRaw = pick('kind');
@@ -2549,11 +2560,12 @@ export function expandOutlineSpecs(spec) {
     }
     if (typeof flagsRaw === 'number' && Number.isFinite(flagsRaw)
       && (Math.round(flagsRaw) & INSTANCE_FLAGS.OUTLINE) !== 0) return [spec];
-  } catch (_e) { return [spec]; }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; return [spec]; }
   let norm = null;
   try {
     norm = normalizeOutlinePackSpec(spec, inner, pick);
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     norm = null;
   }
   if (!norm || !norm.valid) return [spec];
@@ -2562,6 +2574,7 @@ export function expandOutlineSpecs(spec) {
   try {
     copy = { ...spec };
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
   }
   if (copy === null || typeof copy !== 'object') return [spec];
@@ -2588,6 +2601,7 @@ export function expandOutlineSpecs(spec) {
     try {
       fieldsCopy = { ...copy.fields };
     } catch (_e) {
+      if (_e instanceof ValueCoreAdapterError) throw _e;
       return [spec];
     }
     if (fieldsCopy === null || typeof fieldsCopy !== 'object') return [spec];
@@ -2659,6 +2673,7 @@ export function expandOutlineSpecs(spec) {
   try {
     fill = stripOutlineDeclaration(spec);
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     fill = spec;
   }
   return [copy, fill];
@@ -2679,7 +2694,7 @@ function shadowLengthPx(raw) {
     if (!m) return NaN;
     const v = Number(m[1]);
     return Number.isFinite(v) ? v : NaN;
-  } catch (_e) { return NaN; }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; return NaN; }
 }
 
 // M923: split one text-shadow layer string on top-level commas only (commas
@@ -2729,7 +2744,8 @@ function splitShadowTokens(text) {
 // `[x, y, blur, spread, color]` tuple array. Colors go through parseColor so
 // hsl/lab/oklch forms work. Layers with a non-finite offset, a negative blur
 // clamp failure, or a fully transparent/unparseable color are dropped;
-// hostile input degrades to "no layers" instead of throwing.
+// hostile input degrades to "no layers". ValueCoreAdapterError (kernel
+// fault or unbound adapter) propagates fail-closed.
 export function normalizeTextShadowLayers(raw) {
   if (raw === null || raw === undefined) return [];
   // M923: CSS string form ("0 0 18px rgba(255, 176, 58, .3)",
@@ -2764,6 +2780,7 @@ export function normalizeTextShadowLayers(raw) {
       return [];
     }
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return [];
   }
   const out = [];
@@ -2804,10 +2821,12 @@ export function normalizeTextShadowLayers(raw) {
         if (!(color[3] > 0)) continue;
         out.push({ x, y, blur, color });
       } catch (_e) {
+        if (_e instanceof ValueCoreAdapterError) throw _e;
         continue;
       }
     }
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return out;
   }
   return out;
@@ -2820,8 +2839,9 @@ export function normalizeTextShadowLayers(raw) {
 // last). Malformed layers (too few/many tokens, non-finite lengths, a
 // second color, `inset`, negative blur) are dropped without affecting
 // sibling layers. Missing color defaults to opaque black, matching the
-// object-form normalizer's resolveShadowLayerColor fallback. Never throws
-// on any input class (hostile strings, huge token counts, NaN text).
+// object-form normalizer's resolveShadowLayerColor fallback. Hostile strings
+// do not throw; ValueCoreAdapterError (kernel fault or unbound adapter)
+// always propagates.
 export function parseTextShadowString(raw) {
   const out = [];
   try {
@@ -2855,10 +2875,12 @@ export function parseTextShadowString(raw) {
         if (!(color[3] > 0)) continue;
         out.push({ x, y, blur, color });
       } catch (_e) {
+        if (_e instanceof ValueCoreAdapterError) throw _e;
         continue;
       }
     }
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return out;
   }
   return out;
@@ -2919,7 +2941,7 @@ export function textShadowGaussianTaps(blur, layerAlpha) {
 // `currentColor`, so a missing/unparseable color here falls back to opaque
 // black, mirroring the text-shadow normalizer. Layers with a non-finite
 // offset or a fully transparent/unparseable color are dropped; hostile
-// input degrades to "no layers" instead of throwing.
+// input degrades to "no layers". ValueCoreAdapterError propagates fail-closed.
 export function normalizeBoxShadowLayers(raw) {
   if (raw === null || raw === undefined) return [];
   let list = null;
@@ -2942,6 +2964,7 @@ export function normalizeBoxShadowLayers(raw) {
       return [];
     }
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return [];
   }
   const out = [];
@@ -2960,7 +2983,7 @@ export function normalizeBoxShadowLayers(raw) {
         blur = Math.max(0, finiteOr(Number(layer[2]), 0));
         spread = finiteOr(Number(layer[3]), 0);
         colorRaw = layer[4];
-        try { inset = layer.inset === true; } catch (_e) { inset = false; }
+        try { inset = layer.inset === true; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; inset = false; }
       } else {
         x = Number(layer.x !== undefined ? layer.x : layer.offsetX);
         y = Number(layer.y !== undefined ? layer.y : layer.offsetY);
@@ -2976,6 +2999,7 @@ export function normalizeBoxShadowLayers(raw) {
       if (!(color[3] > 0)) continue;
       out.push({ x, y, blur, spread, color, inset });
     } catch (_e) {
+      if (_e instanceof ValueCoreAdapterError) throw _e;
       continue;
     }
   }
@@ -3000,15 +3024,15 @@ export function expandBoxShadowSpecs(spec) {
   let inner = null;
   try {
     inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
-  } catch (_e) { inner = null; }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; inner = null; }
   // M51: no boxShadow/boxShadows carrier -> identity element.
   try {
     if (!hasAnyCarrierKey(spec, inner, BOX_SHADOW_KEYS)) return [spec];
-  } catch (_e) { /* hostile `in` trap: full path */ }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile `in` trap: full path */ }
   const pickOuter = (key) => {
     try {
       if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
-    } catch (_e) { /* fall through to nested */ }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* fall through to nested */ }
     return undefined;
   };
   const pick = (key) => {
@@ -3016,7 +3040,7 @@ export function expandBoxShadowSpecs(spec) {
     if (outer !== undefined) return outer;
     try {
       if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
-    } catch (_e) { /* ignore */ }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* ignore */ }
     return undefined;
   };
   let kindRaw = pick('kind');
@@ -3046,6 +3070,7 @@ export function expandBoxShadowSpecs(spec) {
     }
     layers = normalizeBoxShadowLayers(raw);
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     layers = [];
   }
   if (layers.length === 0) return [spec];
@@ -3063,6 +3088,7 @@ export function expandBoxShadowSpecs(spec) {
     // An outer/insetShadow boolean already encodes a single shadow layer.
     if (pick('outerShadow') === true || pick('insetShadow') === true) return [spec];
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
   }
   // Element opacity premultiply mirrors createInstanceFields / the text-shadow
@@ -3076,12 +3102,13 @@ export function expandBoxShadowSpecs(spec) {
       opacityFactor = clamp01(finiteOr(opacityRaw, 1));
     }
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     opacityFactor = 1;
   }
   // role==='shadow' items are themselves shadow instances (M520); never expand.
   try {
     if (pick('role') === 'shadow') return [spec];
-  } catch (_e) { /* ignore */ }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* ignore */ }
   const shadowMask = INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW;
   const copies = [];
   for (let i = layers.length - 1; i >= 0; i -= 1) {
@@ -3090,6 +3117,7 @@ export function expandBoxShadowSpecs(spec) {
     try {
       copy = { ...spec };
     } catch (_e) {
+      if (_e instanceof ValueCoreAdapterError) throw _e;
       return [spec];
     }
     if (copy === null || typeof copy !== 'object') return [spec];
@@ -3110,6 +3138,7 @@ export function expandBoxShadowSpecs(spec) {
       try {
         fieldsCopy = { ...copy.fields };
       } catch (_e) {
+        if (_e instanceof ValueCoreAdapterError) throw _e;
         return [spec];
       }
       if (fieldsCopy === null || typeof fieldsCopy !== 'object') return [spec];
@@ -3176,8 +3205,8 @@ export function expandBoxShadowSpecs(spec) {
 // stroke; the color comes from flat `strokeColor`, then the box
 // `color`/`strokeColor`, and must parse with alpha > 0. Width is returned
 // in CSS px verbatim (clamped to MAX_TEXT_STROKE_WIDTH_PX, never scaled —
-// the shader applies uDpr once). Non-GLYPH kinds never stroke. Never
-// throws (hostile getters degrade to null).
+// the shader applies uDpr once). Non-GLYPH kinds never stroke. Hostile
+// getters degrade to null; ValueCoreAdapterError propagates fail-closed.
 export function normalizeTextStrokeSpec(spec) {
   try {
     if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return null;
@@ -3207,23 +3236,24 @@ export function normalizeTextStrokeSpec(spec) {
       try {
         const raw = tsBox.width !== undefined ? tsBox.width : tsBox.widthPx;
         boxW = shadowLengthPx(raw);
-      } catch (_e) { boxW = NaN; }
+      } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; boxW = NaN; }
     }
     const width = Number.isFinite(flatW) && flatW > 0 ? flatW : boxW;
     if (!Number.isFinite(width) || !(width > 0)) return null;
     let colorRaw = pick('strokeColor');
     if (colorRaw === undefined && tsBox) {
-      try { colorRaw = tsBox.color; } catch (_e) { colorRaw = undefined; }
+      try { colorRaw = tsBox.color; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; colorRaw = undefined; }
     }
     if (colorRaw === undefined && tsBox) {
-      try { colorRaw = tsBox.strokeColor; } catch (_e) { colorRaw = undefined; }
+      try { colorRaw = tsBox.strokeColor; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; colorRaw = undefined; }
     }
     if (colorRaw === undefined || colorRaw === null) return null;
     let color = null;
-    try { color = parseColor(colorRaw); } catch (_e) { color = null; }
+    try { color = parseColor(colorRaw); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; color = null; }
     if (!color || !(color[3] > 0)) return null;
     return { width: Math.min(width, MAX_TEXT_STROKE_WIDTH_PX), color: color.slice() };
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return null;
   }
 }
@@ -3249,14 +3279,14 @@ export function expandShadowSpecs(spec) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
   const probeInner = readNestedFields(spec);
   let hasCarrier = true;
-  try { hasCarrier = hasAnyCarrierKey(spec, probeInner, SHADOW_EXPANSION_KEYS); } catch (_e) { hasCarrier = true; }
+  try { hasCarrier = hasAnyCarrierKey(spec, probeInner, SHADOW_EXPANSION_KEYS); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; hasCarrier = true; }
   if (!hasCarrier) return [spec];
   // M873: form-control composition at the head so pure primitives never
   // fall through to the box/glyph/outline paths below (they would paint
   // the declaration spec as a plain BOX fill). Hostile specs degrade to
   // the identity element inside expandFormControlSpecs.
   let fc = null;
-  try { fc = expandFormControlSpecs(spec); } catch (_e) { fc = null; }
+  try { fc = expandFormControlSpecs(spec); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; fc = null; }
   const fcIsControl = fc && fc.length >= 1 && fc[0] !== spec
     && fc[0] && typeof fc[0] === 'object' && fc[0].role === 'form-control';
   if (fcIsControl) {
@@ -3269,7 +3299,7 @@ export function expandShadowSpecs(spec) {
       const band = outlined[0];
       const fillSpec = outlined[1];
       const fcFromFill = (() => {
-        try { return expandFormControlSpecs(fillSpec); } catch (_e) { return null; }
+        try { return expandFormControlSpecs(fillSpec); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; return null; }
       })();
       const controls = fcFromFill && fcFromFill.length >= 1 && fcFromFill[0] !== fillSpec
         && fcFromFill[0] && typeof fcFromFill[0] === 'object'
@@ -3387,6 +3417,7 @@ export function normalizePerSideBorderWidths(spec) {
     if (!(t > 0) && !(r > 0) && !(b > 0) && !(l > 0)) return null;
     return widths;
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return null;
   }
 }
@@ -3436,6 +3467,7 @@ function stripPerSideBorders(spec) {
     try {
       borderSlot = perSideBorderSlotIndex(perSideSpecCtx(spec).kind);
     } catch (_e) {
+      if (_e instanceof ValueCoreAdapterError) throw _e;
       borderSlot = 0;
     }
     const clearBorderSlot = (raw) => {
@@ -3469,6 +3501,7 @@ function stripPerSideBorders(spec) {
     if (copy.aExtra !== undefined) copy.aExtra = clearBorderSlot(copy.aExtra);
     return copy;
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return spec;
   }
 }
@@ -3521,7 +3554,7 @@ export function expandPerSideBorderSpecs(spec) {
   // M51: no per-side border width carrier -> identity element.
   try {
     if (!hasAnyCarrierKey(spec, readNestedFields(spec), PER_SIDE_BORDER_KEYS)) return [spec];
-  } catch (_e) { /* hostile `in` trap: full path */ }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile `in` trap: full path */ }
   let widths = null;
   let ctx = null;
   try {
@@ -3529,6 +3562,7 @@ export function expandPerSideBorderSpecs(spec) {
     if (!widths) return [spec];
     ctx = perSideSpecCtx(spec);
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
   }
   if (!ctx) return [spec];
@@ -3555,6 +3589,7 @@ export function expandPerSideBorderSpecs(spec) {
     if (pick('outline') !== undefined || pick('outlines') !== undefined) return [spec];
     if (pick('formControl') !== undefined) return [spec];
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
   }
   let rect = null;
@@ -3590,6 +3625,7 @@ export function expandPerSideBorderSpecs(spec) {
     radii = radiiPair.x;
     radiiY = radiiPair.y;
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
   }
   if (!rect || !(rect[2] > 0) || !(rect[3] > 0)) return [spec];
@@ -3614,6 +3650,7 @@ export function expandPerSideBorderSpecs(spec) {
   try {
     fill = stripPerSideBorders(spec);
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
   }
   if (!fill || typeof fill !== 'object') return [spec];
@@ -3629,6 +3666,7 @@ export function expandPerSideBorderSpecs(spec) {
   try {
     borderColor = borderColorRaw !== undefined ? parseColor(borderColorRaw) : null;
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     borderColor = null;
   }
   // Resolve the box's local transform frame once from the full box rect.
@@ -3643,6 +3681,7 @@ export function expandPerSideBorderSpecs(spec) {
   try {
     boxFields = createInstanceFields(fill, null);
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     boxFields = null;
   }
   if (!boxFields) return [spec];
@@ -3656,6 +3695,7 @@ export function expandPerSideBorderSpecs(spec) {
     try {
       copy = { ...fill };
     } catch (_e) {
+      if (_e instanceof ValueCoreAdapterError) throw _e;
       return [spec];
     }
     if (copy === null || typeof copy !== 'object') return [spec];
@@ -3767,6 +3807,7 @@ function stripOutlineDeclaration(spec) {
     }
     return copy;
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return spec;
   }
 }
@@ -3804,15 +3845,15 @@ export function expandGlyphTextShadowSpecs(spec) {
   let inner = null;
   try {
     inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
-  } catch (_e) { inner = null; }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; inner = null; }
   // M51: neither text-shadow layers nor a stroke payload -> identity element.
   try {
     if (!hasAnyCarrierKey(spec, inner, GLYPH_TEXT_SHADOW_KEYS)) return [spec];
-  } catch (_e) { /* hostile `in` trap: full path */ }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile `in` trap: full path */ }
   const pickOuter = (key) => {
     try {
       if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
-    } catch (_e) { /* fall through to nested */ }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* fall through to nested */ }
     return undefined;
   };
   const pick = (key) => {
@@ -3820,7 +3861,7 @@ export function expandGlyphTextShadowSpecs(spec) {
     if (outer !== undefined) return outer;
     try {
       if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
-    } catch (_e) { /* ignore */ }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* ignore */ }
     return undefined;
   };
   let kindRaw = pick('kind');
@@ -3840,6 +3881,7 @@ export function expandGlyphTextShadowSpecs(spec) {
     }
     layers = normalizeTextShadowLayers(raw);
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     layers = [];
   }
   // M923 R2 (rev-m923-rc07 P2-2): a stroke-only spec (no paintable
@@ -3861,6 +3903,7 @@ export function expandGlyphTextShadowSpecs(spec) {
     if (shadowObj && typeof shadowObj === 'object') return [spec];
     if ((flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0) return [spec];
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
   }
   // Rect resolution mirrors createInstanceFields: aPosSize wins over rect,
@@ -3890,6 +3933,7 @@ export function expandGlyphTextShadowSpecs(spec) {
       }
     }
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
   }
   let fillAlpha = 1;
@@ -3905,6 +3949,7 @@ export function expandGlyphTextShadowSpecs(spec) {
       fillAlpha = clamp01(fillAlpha * clamp01(finiteOr(opacityRaw, 1)));
     }
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     fillAlpha = 1;
   }
   // M923: a transparent fill (hollow -webkit-text-stroke title text,
@@ -3933,9 +3978,9 @@ export function expandGlyphTextShadowSpecs(spec) {
       const w = shadowLengthPx(wRaw);
       if (Number.isFinite(w) && w > 0) {
         let scRaw;
-        try { scRaw = tsBox.color; } catch (_e) { scRaw = undefined; }
+        try { scRaw = tsBox.color; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; scRaw = undefined; }
         if (scRaw !== undefined && scRaw !== null) {
-          try { hasPaintableStroke = parseColor(scRaw)[3] > 0; } catch (_e) { hasPaintableStroke = false; }
+          try { hasPaintableStroke = parseColor(scRaw)[3] > 0; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; hasPaintableStroke = false; }
         } else {
           hasPaintableStroke = true;
         }
@@ -3946,11 +3991,12 @@ export function expandGlyphTextShadowSpecs(spec) {
       if (Number.isFinite(sw) && sw > 0) {
         let scRaw = pick('strokeColor');
         if (scRaw !== undefined && scRaw !== null) {
-          try { hasPaintableStroke = parseColor(scRaw)[3] > 0; } catch (_e) { hasPaintableStroke = false; }
+          try { hasPaintableStroke = parseColor(scRaw)[3] > 0; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; hasPaintableStroke = false; }
         }
       }
     }
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     hasPaintableStroke = false;
   }
   if (!rect) return [spec];
@@ -3970,6 +4016,7 @@ export function expandGlyphTextShadowSpecs(spec) {
       opacityFactor = clamp01(finiteOr(opacityRaw, 1));
     }
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     opacityFactor = 1;
   }
   const bx = rect[0];
@@ -4009,6 +4056,7 @@ export function expandGlyphTextShadowSpecs(spec) {
     try {
       copy = { ...spec };
     } catch (_e) {
+      if (_e instanceof ValueCoreAdapterError) throw _e;
       return [spec];
     }
     if (copy === null || typeof copy !== 'object') return [spec];
@@ -4027,6 +4075,7 @@ export function expandGlyphTextShadowSpecs(spec) {
       try {
         fieldsCopy = { ...copy.fields };
       } catch (_e) {
+        if (_e instanceof ValueCoreAdapterError) throw _e;
         return [spec];
       }
       if (fieldsCopy === null || typeof fieldsCopy !== 'object') return [spec];
@@ -4115,7 +4164,7 @@ function buildHollowStrokeCopy(spec) {
     delete sc.radiusY;
     if (sc.fields && typeof sc.fields === 'object') {
       let fieldsCopy = null;
-      try { fieldsCopy = { ...sc.fields }; } catch (_e) { fieldsCopy = null; }
+      try { fieldsCopy = { ...sc.fields }; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; fieldsCopy = null; }
       if (fieldsCopy && typeof fieldsCopy === 'object') {
         delete fieldsCopy.textShadow;
         delete fieldsCopy.textShadows;
@@ -4149,6 +4198,7 @@ function buildHollowStrokeCopy(spec) {
     sc.textStroke = { width: strokeNorm.width, color: strokeNorm.color.slice() };
     return sc;
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return null;
   }
 }
@@ -4178,14 +4228,14 @@ export function expandGlyphStrokeSpecs(spec) {
     let inner = null;
     try {
       inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
-    } catch (_e) { inner = null; }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; inner = null; }
     const pick = (key) => {
       try {
         if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
-      } catch (_e) { /* fall through to nested */ }
+      } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* fall through to nested */ }
       try {
         if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
-      } catch (_e) { /* ignore */ }
+      } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* ignore */ }
       return undefined;
     };
     let flagsRaw = pick('flags');
@@ -4210,6 +4260,7 @@ export function expandGlyphStrokeSpecs(spec) {
         fillAlpha = clamp01(fillAlpha * clamp01(finiteOr(opacityRaw, 1)));
       }
     } catch (_e) {
+      if (_e instanceof ValueCoreAdapterError) throw _e;
       return [spec];
     }
     if (!(fillAlpha > 0)) return [spec];
@@ -4217,6 +4268,7 @@ export function expandGlyphStrokeSpecs(spec) {
     if (!copy) return [spec];
     return [copy, spec];
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
   }
 }
@@ -4278,6 +4330,7 @@ export function writeRenderInstance(target, instanceIndex, spec, gradientTableBu
         if (slotRaw === undefined) slotRaw = pickOwn(spec, inner, 'clipHandle');
         slot = typeof slotRaw === 'number' && Number.isFinite(slotRaw) ? Math.round(slotRaw) : null;
       } catch (_e) {
+        if (_e instanceof ValueCoreAdapterError) throw _e;
         shape = null;
         slot = null;
       }
@@ -4890,6 +4943,7 @@ export function normalizeResolvedClipShape(shape) {
     }
     return null;
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     if (_e && _e.code === CLIP_POLYGON_POINTS_EXCEEDED) throw _e;
     return null;
   }
@@ -5249,6 +5303,7 @@ function tableEnumOf(gl, name, fallback) {
     const v = gl ? gl[name] : undefined;
     return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return fallback;
   }
 }
@@ -5266,11 +5321,11 @@ function pinTableUnpackState(gl) {
         if (typeof prev === 'boolean' || (typeof prev === 'number' && Number.isFinite(prev))) {
           saved.push([pname, prev]);
         }
-      } catch (_e) { /* unreadable flag: skip restore, still pin */ }
+      } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* unreadable flag: skip restore, still pin */ }
     }
     try {
       gl.pixelStorei(pname, pinned);
-    } catch (_e) { /* unsupported enum on a minimal mock: best-effort */ }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* unsupported enum on a minimal mock: best-effort */ }
   }
   return saved;
 }
@@ -5280,7 +5335,7 @@ function restoreTableUnpackState(gl, saved) {
   for (let i = 0; i < saved.length; i += 1) {
     try {
       gl.pixelStorei(saved[i][0], saved[i][1]);
-    } catch (_e) { /* best-effort restore */ }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* best-effort restore */ }
   }
 }
 
@@ -5462,6 +5517,7 @@ function queryTableActiveTexture(gl) {
   try {
     return gl.getParameter(gl.ACTIVE_TEXTURE !== undefined ? gl.ACTIVE_TEXTURE : 0x84e0);
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return undefined;
   }
 }
@@ -5471,6 +5527,7 @@ function queryTableTextureBinding(gl) {
   try {
     return gl.getParameter(gl.TEXTURE_BINDING_2D !== undefined ? gl.TEXTURE_BINDING_2D : 0x8069);
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return undefined;
   }
 }
@@ -5483,6 +5540,7 @@ function queryMaxTextureSize(gl) {
     const value = gl.getParameter(gl.MAX_TEXTURE_SIZE !== undefined ? gl.MAX_TEXTURE_SIZE : 0x0d33);
     return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return null;
   }
 }
@@ -5499,7 +5557,7 @@ function borrowTableUnit(gl, unit) {
     try {
       gl.activeTexture(targetUnit);
       activeSwitched = true;
-    } catch (_e) { /* best-effort: remain on the current unit */ }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* best-effort: remain on the current unit */ }
   }
   const prevBinding = queryTableTextureBinding(gl);
   return { texture0Enum, prevActive, activeSwitched, prevBinding };
@@ -5520,12 +5578,12 @@ function releaseTableUnit(gl, borrowed, unit, stateTexture, deletedTexture) {
     && prevBinding !== stateTexture) {
     try {
       gl.bindTexture(gl.TEXTURE_2D, prevBinding);
-    } catch (_e) { /* best-effort restore */ }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* best-effort restore */ }
   }
   if (activeSwitched && typeof gl.activeTexture === 'function') {
     try {
       gl.activeTexture(prevActive !== undefined && prevActive !== null ? prevActive : texture0Enum);
-    } catch (_e) { /* best-effort restore */ }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* best-effort restore */ }
   }
   markTableDrawUnitDirty(gl, unit, true);
 }
@@ -6122,14 +6180,14 @@ export function normalizeFormControlSpec(raw, specFallback) {
     }
     const read = (keys) => {
       for (const k of keys) {
-        try { if (box[k] !== undefined) return box[k]; } catch (_e) { /* next key */ }
+        try { if (box[k] !== undefined) return box[k]; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* next key */ }
       }
       return undefined;
     };
     const fb = (keys) => {
       if (!specFallback || typeof specFallback !== 'object') return undefined;
       for (const k of keys) {
-        try { if (specFallback[k] !== undefined) return specFallback[k]; } catch (_e) { /* next key */ }
+        try { if (specFallback[k] !== undefined) return specFallback[k]; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* next key */ }
       }
       return undefined;
     };
@@ -6191,7 +6249,7 @@ export function normalizeFormControlSpec(raw, specFallback) {
       try {
         const c = parseColor(v);
         return c[3] > 0 ? c : null;
-      } catch (_e) { return null; }
+      } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; return null; }
     };
     const accentRaw = read(['accentColor', 'accent', 'color']);
     const accent = resolveColor(accentRaw, fb(['accentColor']));
@@ -6238,6 +6296,7 @@ export function normalizeFormControlSpec(raw, specFallback) {
     };
     return norm;
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return { valid: false, present: false };
   }
 }
@@ -6279,6 +6338,7 @@ function stripFormControlDeclaration(spec) {
     }
     return copy;
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     return spec;
   }
 }
@@ -6288,15 +6348,15 @@ export function expandFormControlSpecs(spec) {
   let inner = null;
   try {
     inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
-  } catch (_e) { inner = null; }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; inner = null; }
   // M51: no formControl declaration/alias carrier -> identity element.
   try {
     if (!hasAnyCarrierKey(spec, inner, FORM_CONTROL_KEYS)) return [spec];
-  } catch (_e) { /* hostile `in` trap: full path */ }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile `in` trap: full path */ }
   const pickOuter = (key) => {
     try {
       if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
-    } catch (_e) { /* fall through */ }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* fall through */ }
     return undefined;
   };
   const pick = (key) => {
@@ -6304,7 +6364,7 @@ export function expandFormControlSpecs(spec) {
     if (outer !== undefined) return outer;
     try {
       if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
-    } catch (_e) { /* ignore */ }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* ignore */ }
     return undefined;
   };
   let kindRaw = pick('kind');
@@ -6324,13 +6384,13 @@ export function expandFormControlSpecs(spec) {
     }
     if (typeof flagsRaw === 'number' && Number.isFinite(flagsRaw)
       && (Math.round(flagsRaw) & INSTANCE_FLAGS.FORM_CONTROL) !== 0) return [spec];
-  } catch (_e) { return [spec]; }
+  } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; return [spec]; }
   let norm = null;
   try {
     const declOuter = pickOuter('formControl');
     let declInner = undefined;
     if (inner && typeof inner === 'object') {
-      try { declInner = inner.formControl; } catch (_e) { declInner = undefined; }
+      try { declInner = inner.formControl; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; declInner = undefined; }
     }
     const decl = declOuter !== undefined ? declOuter : declInner;
     // M37: without a `formControl` declaration only the flat fallback
@@ -6373,6 +6433,7 @@ export function expandFormControlSpecs(spec) {
       norm = normalizeFormControlSpec({}, fallbackBase);
     }
   } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
     norm = null;
   }
   if (!norm || !norm.valid) return [spec];
@@ -6397,16 +6458,16 @@ export function expandFormControlSpecs(spec) {
   if (!rect.every(Number.isFinite) || !(rect[2] > 0) || !(rect[3] > 0)) return [spec];
   const specColorRaw = pick('color') !== undefined ? pick('color') : pick('aColor');
   let specColor = null;
-  try { specColor = specColorRaw !== undefined ? parseColor(specColorRaw) : null; } catch (_e) { specColor = null; }
+  try { specColor = specColorRaw !== undefined ? parseColor(specColorRaw) : null; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; specColor = null; }
   const baseColor = norm.baseColor || specColor || [1, 1, 1, 1];
   const opacityRaw = pick('opacity');
   const opacityFactor = opacityRaw !== undefined ? clamp01(finiteOr(opacityRaw, 1)) : 1;
   const withOpacity = (c) => (c ? [c[0], c[1], c[2], c[3] * opacityFactor] : null);
   const makeCopy = (slots, fillColor, strokeColor, copyRect, copyRadius, copyRadiusY) => {
     let copy = null;
-    try { copy = stripFormControlDeclaration(spec); } catch (_e) { return null; }
+    try { copy = stripFormControlDeclaration(spec); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; return null; }
     if (!copy || typeof copy !== 'object') return null;
-    try { copy = { ...copy }; } catch (_e) { return null; }
+    try { copy = { ...copy }; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; return null; }
     delete copy.shadow;
     delete copy.boxShadow;
     delete copy.boxShadows;
@@ -6427,7 +6488,7 @@ export function expandFormControlSpecs(spec) {
     delete copy.repeating;
     if (copy.fields && typeof copy.fields === 'object' && !Array.isArray(copy.fields) && !ArrayBuffer.isView(copy.fields)) {
       let fieldsCopy = null;
-      try { fieldsCopy = { ...copy.fields }; } catch (_e) { fieldsCopy = null; }
+      try { fieldsCopy = { ...copy.fields }; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; fieldsCopy = null; }
       if (fieldsCopy && typeof fieldsCopy === 'object') {
         delete fieldsCopy.shadow;
         delete fieldsCopy.boxShadow;
@@ -6536,7 +6597,7 @@ export function expandFormControlSpecs(spec) {
           Math.max(0, finiteOr(rRaw.br, 0)), Math.max(0, finiteOr(rRaw.bl, 0)),
         ];
       }
-    } catch (_e) { /* degrade below */ }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* degrade below */ }
     return [0, 0, 0, 0];
   };
   const elementRadiusY = () => {
@@ -6572,7 +6633,7 @@ export function expandFormControlSpecs(spec) {
           Math.max(0, finiteOr(rRaw.br, 0)), Math.max(0, finiteOr(rRaw.bl, 0)),
         ];
       }
-    } catch (_e) { /* degrade below */ }
+    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* degrade below */ }
     return null;
   };
   const radius = elementRadius();
