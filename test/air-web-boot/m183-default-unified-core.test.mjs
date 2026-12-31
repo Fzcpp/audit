@@ -1,11 +1,9 @@
-// M183: unified `audit_core.wasm` (+ `.wasm.br`) is the default web
-// boot/assembly source. The real AIR1 assembly resolves the default core
-// candidates when no explicit core form / legacy wasm input is supplied, fails
-// closed on fetch/load failures, forwards the core to layout/font/render
-// capabilities, and stops fetching the standalone layout/shaper wasm by
-// default. Explicit legacy inputs (layout/shaper bytes) and the explicit
-// `legacyWasm: true` option keep the legacy standalone path. Pure Node with
-// mocked fetch/GL; no browser, no network.
+// Unified `crates/audit-core/dist-v5/audit_core.wasm` (+ `.wasm.br`, ABI 5,
+// capabilities 0x7ffffffe) is the default web boot/assembly core source.
+// The real AIR1 assembly resolves the default core candidates on the kernel-only
+// path, fails closed on fetch/load failures, forwards the core to layout/style/
+// font/render consumers, and never fetches standalone layout/shaper wasm.
+// Pure Node with mocked fetch/GL; no browser, no network.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -19,15 +17,16 @@ import {
 import { AIR_WEB_BOOT_ERROR as CODES, isAirWebBootError } from '../../src/air-web-boot/errors.mjs';
 import { AirFontShaper } from '../../src/air-font/font-shaper.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
-import { resolveRenderPlanKernel } from '../../src/air-runtime/index.mjs';
+import { isRenderPlanCoreAdapter } from '../../src/air-runtime/index.mjs';
 import {
   clearDefaultLayoutWasmExports,
   setDefaultLayoutWasmSource,
 } from '../../src/air-layout/rust-layout.mjs';
+import { bakeCssTextsToPrecompiled } from '../../tools/air-compiler/bake-rules.mjs';
 import {
-  buildTestTtf,
   createFakeEnv,
   createMockGL2,
+  createStubAssemblyFactory,
   readFontShaperWasm,
   readLayoutWasm,
 } from './helpers.mjs';
@@ -35,9 +34,12 @@ import {
 const BASE = 'https://games.test/m183/index.html';
 const CORE_URL = resolveCoreWasmUrl(BASE);
 const CORE_BR_URL = `${CORE_URL}.br`;
-const LAYOUT_DEFAULT_URL = 'https://games.test/crates/audit-layout-kernel/dist/audit_layout_kernel.wasm';
 const SIMPLE_HTML = '<html><body><p>m183</p></body></html>';
-const EMPTY_RULES = { version: 1, rules: [] };
+const BOX_HTML = '<html><body><div id="box" style="width:120px;height:40px;font-family:TestSans;font-size:20px;background:#ff0000">A</div></body></html>';
+const RULES_BYTES = await bakeCssTextsToPrecompiled([
+  '#box { width: 120px; height: 40px; font-family: TestSans; font-size: 20px; background: #ff0000; }',
+]);
+
 function m183FontAssetBytes() {
   return encodeFontAsset({
     unitsPerEm: 1000, fontSizePx: 1000, ascenderUnits: 800, descenderUnits: 200, lineGapUnits: 40,
@@ -46,26 +48,24 @@ function m183FontAssetBytes() {
     coverageIntervals: [{ start: 0x20, end: 0x7e }],
   });
 }
-const BOX_HTML = '<html><body><div id="box" style="width:120px;height:40px;font-family:TestSans;font-size:20px;background:#ff0000">A</div></body></html>';
 
 function readDist(rel) {
   const buf = readFileSync(new URL(`../../${rel}`, import.meta.url));
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
 }
 
-const CORE_BYTES = readDist('crates/audit-core/dist-v4/audit_core.wasm');
-const CORE_BR_BYTES = readDist('crates/audit-core/dist-v4/audit_core.wasm.br');
+const CORE_BYTES = readDist('crates/audit-core/dist-v5/audit_core.wasm');
+const CORE_BR_BYTES = readDist('crates/audit-core/dist-v5/audit_core.wasm.br');
 
 function restoreDefaultLayoutWasm() {
   setDefaultLayoutWasmSource(readLayoutWasm());
 }
 
-test('M183 default real-assembly boot fetches audit_core.wasm and forwards layout/font/render capabilities', async () => {
+test('M183 default real-assembly boot fetches ABI v5 dist-v5 core and wires layout/font/render consumers', async () => {
   clearDefaultLayoutWasmExports();
   const calls = [];
   const gl = createMockGL2({});
   const envBundle = createFakeEnv({ gl });
-  const resolverSources = [];
   let boot;
   try {
     boot = createAirGameBoot({
@@ -78,38 +78,37 @@ test('M183 default real-assembly boot fetches audit_core.wasm and forwards layou
       },
       options: {
         html: BOX_HTML,
-        precompiledRules: EMPTY_RULES,
+        precompiledRules: RULES_BYTES,
         keyframes: [],
         fontAsset: m183FontAssetBytes(),
-        renderPlanKernelResolver: (source) => {
-          resolverSources.push(source);
-          return resolveRenderPlanKernel(source);
-        },
+        fontAssetFamily: 'TestSans',
       },
     });
     await boot.init();
     assert.ok(boot.core, 'default boot loads the unified core');
     assert.equal(boot.unifiedCore, boot.core, 'unifiedCore aliases core');
-    assert.equal(boot.core.capabilities, 0x7ffe);
+    assert.equal(boot.core.capabilities, 0x7ffffffe);
+    assert.equal(boot.core.exports.air_core_abi_version(), 5);
     assert.deepEqual(calls, [CORE_URL], 'only the default core candidate is fetched (no standalone layout/shaper wasm)');
     assert.equal(calls.some((url) => url.includes('audit_layout_kernel') || url.includes('audit_font_shaper')), false);
     const diag = boot.getDiagnostics().core;
     assert.equal(diag.enabled, true);
-    assert.equal(diag.abiVersion, 4);
+    assert.equal(diag.abiVersion, 5);
     assert.equal(diag.source, 'plain');
     assert.equal(diag.url, CORE_URL);
-    assert.equal(diag.capabilities, 0x7ffe);
+    assert.equal(diag.capabilities, 0x7ffffffe);
     const handle = boot.runtimeHandle;
     assert.ok(handle, 'real assembly handle exposed');
     assert.equal(handle.shaper instanceof AirFontShaper, true, 'font engine wraps the core FONT namespace');
-    assert.equal(handle.shaper.exports, boot.core.exports, 'font shaper shares the boot core exports');
-    const kernel = handle.runtime.renderPlanKernel;
-    assert.ok(kernel, 'RENDER-capable default core resolves the runtime render-plan kernel');
-    assert.equal(kernel.mode, 'unified-core');
-    assert.equal(resolverSources.length, 1);
-    assert.equal(resolverSources[0].unifiedCore, boot.core);
+    assert.equal(handle.shaper.exports.fs_parse_face, boot.core.exports.fs_parse_face);
+    assert.equal(handle.shaper.memory, boot.core.memory, 'font shaper shares the boot core memory');
+    const adapter = handle.runtime.renderPlanCore;
+    assert.ok(isRenderPlanCoreAdapter(adapter), 'RENDER-capable default core resolves a render-plan core adapter');
+    assert.equal(adapter.coreAbiVersion, 5);
+    assert.equal(adapter.capabilities, 0x7ffffffe);
+    assert.equal(handle.runtime.renderPlanKernel, adapter);
     const frame = boot.render(16);
-    assert.equal(frame.rendered, true, 'default core boot renders a frame');
+    assert.equal(frame.rendered, true, `default core boot renders a frame: ${JSON.stringify(frame.assembly || {})}`);
     assert.ok(gl.state.draws.length >= 1);
     const box = handle.runtime.getLayoutBox(boot.doc.getElementById('box'));
     assert.ok(box && box.w === 120 && box.h === 40, `box laid out via core layout, got ${box && box.w}x${box && box.h}`);
@@ -136,19 +135,21 @@ test('M183 default boot falls back to audit_core.wasm.br after a plain 404 (fail
       },
       options: {
         html: BOX_HTML,
-        precompiledRules: EMPTY_RULES,
+        precompiledRules: RULES_BYTES,
         keyframes: [],
         fontAsset: m183FontAssetBytes(),
+        fontAssetFamily: 'TestSans',
         decompressBrotli: (bytes) => new Uint8Array(brotliDecompressSync(Buffer.from(bytes))),
       },
     });
     await boot.init();
-    assert.equal(boot.core.capabilities, 0x7ffe);
+    assert.equal(boot.core.capabilities, 0x7ffffffe);
     assert.deepEqual(calls.slice(0, 2), [CORE_URL, CORE_BR_URL], 'plain candidate probed first, then the .wasm.br twin');
     const diag = boot.getDiagnostics().core;
     assert.equal(diag.enabled, true);
     assert.equal(diag.source, 'br');
     assert.equal(diag.url, CORE_BR_URL);
+    assert.equal(diag.abiVersion, 5);
     assert.equal(diag.compressedBytes, CORE_BR_BYTES.byteLength);
     assert.equal(diag.decompressedBytes, CORE_BYTES.byteLength);
     const frame = boot.render(16);
@@ -172,7 +173,7 @@ test('M183 default boot fails closed CORE_WASM_FETCH_FAILED when no core candida
         calls.push(String(url));
         return Promise.reject(new Error(`404 ${url}`));
       },
-      options: { html: SIMPLE_HTML, precompiledRules: EMPTY_RULES, keyframes: [] },
+      options: { html: SIMPLE_HTML, precompiledRules: RULES_BYTES, keyframes: [] },
     });
     await assert.rejects(boot.init(), (err) => {
       assert.equal(isAirWebBootError(err), true);
@@ -190,47 +191,51 @@ test('M183 default boot fails closed CORE_WASM_FETCH_FAILED when no core candida
   }
 });
 
-test('M183 explicit legacy layout bytes skip the default core when FontAsset metrics supply the shaper gate', async () => {
-  clearDefaultLayoutWasmExports();
+test('M183 explicit layout bytes + prebuilt unifiedCore forward both to assembly without fetching core', async () => {
   const calls = [];
-  const gl = createMockGL2({});
-  const envBundle = createFakeEnv({ gl });
   const layoutBytes = readLayoutWasm();
-  let boot;
+  const stubAssembly = createStubAssemblyFactory();
+  const boot = createAirGameBoot({
+    env: createFakeEnv({ gl: createMockGL2({}) }).env,
+    baseUrl: BASE,
+    layoutWasmBytes: layoutBytes,
+    fetchBytes: (url) => {
+      calls.push(String(url));
+      return Promise.reject(new Error(`unexpected fetch ${url}`));
+    },
+    options: {
+      html: SIMPLE_HTML,
+      precompiledRules: RULES_BYTES,
+      keyframes: [],
+      unifiedCore: { exports: CORE_INSTANCE_EXPORTS(), memory: undefined },
+      deps: { createAssembly: stubAssembly },
+    },
+  });
   try {
-    boot = createAirGameBoot({
-      env: envBundle.env,
-      baseUrl: BASE,
-      fetchBytes: (url) => {
-        calls.push(String(url));
-        return Promise.reject(new Error(`unexpected fetch ${url}`));
-      },
-      layoutWasmBytes: layoutBytes,
-      options: {
-        html: BOX_HTML,
-        precompiledRules: EMPTY_RULES,
-        keyframes: [],
-        fontAsset: m183FontAssetBytes(),
-      },
-    });
     await boot.init();
-    assert.equal(boot.core, null, 'explicit legacy layout input skips the default core');
+    assert.ok(boot.core, 'explicit unifiedCore handle loads through core-loader');
+    assert.equal(boot.core.capabilities, 0x7ffffffe);
     assert.deepEqual(calls, [], 'no core or standalone layout wasm is fetched');
-    assert.deepEqual(boot.getDiagnostics().core, { enabled: false, source: null, url: null, capabilities: null, abiVersion: null });
-    const frame = boot.render(16);
-    assert.equal(frame.rendered, true, 'legacy layout bytes boot renders');
+    const record = stubAssembly.instances[0].record;
+    assert.equal(record.options.unifiedCore, boot.core);
+    assert.equal(record.options.layoutWasmBytes, layoutBytes, 'explicit layout bytes forward verbatim');
+    assert.equal(record.options.renderPlanMode, undefined, 'unset renderPlanMode is not forced by boot');
   } finally {
-    if (boot) boot.dispose();
-    restoreDefaultLayoutWasm();
+    boot.dispose();
   }
 });
 
-test('M183 legacyWasm and legacy shaper options are rejected fail-closed at the factory', () => {
+function CORE_INSTANCE_EXPORTS() {
+  return new WebAssembly.Instance(new WebAssembly.Module(CORE_BYTES)).exports;
+}
+
+test('M183 legacyWasm, layoutWasmUrl and shaper options are rejected fail-closed at the factory', () => {
   const env = createFakeEnv().env;
   for (const [label, input] of [
     ['legacyWasm true', { env, baseUrl: BASE, options: { html: SIMPLE_HTML, legacyWasm: true } }],
     ['legacyWasm non-boolean', { env, baseUrl: BASE, options: { html: SIMPLE_HTML, legacyWasm: 'yes' } }],
     ['legacyWasm + core form', { env, baseUrl: BASE, options: { html: SIMPLE_HTML, legacyWasm: true, coreWasmUrl: CORE_URL } }],
+    ['layoutWasmUrl', { env, baseUrl: BASE, options: { html: SIMPLE_HTML, layoutWasmUrl: 'https://games.test/layout.wasm' } }],
     ['shaperWasmBytes', { env, baseUrl: BASE, shaperWasmBytes: readFontShaperWasm(), options: { html: SIMPLE_HTML } }],
     ['shaper option', { env, baseUrl: BASE, options: { html: SIMPLE_HTML, shaper: {} } }],
   ]) {
@@ -256,7 +261,7 @@ test('M183 explicit layout bytes without FontAsset metrics fail closed with SHAP
         return Promise.reject(new Error(`404 ${url}`));
       },
       layoutWasmBytes: readLayoutWasm(),
-      options: { html: SIMPLE_HTML, precompiledRules: EMPTY_RULES, keyframes: [] },
+      options: { html: SIMPLE_HTML, precompiledRules: RULES_BYTES, keyframes: [] },
     });
     await assert.rejects(boot.init(), (err) => {
       assert.equal(isAirWebBootError(err), true);
