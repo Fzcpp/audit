@@ -10,9 +10,6 @@ import {
   evaluateTimingFunction,
   expandShorthand,
   parseAnimationShorthand,
-  parseColor,
-  parseLength,
-  parseShadowList,
   parseTransitionShorthand,
   resolveLength,
   sampleAnimationProgress,
@@ -20,7 +17,11 @@ import {
   splitValueTokens,
 } from '../air-style/values.mjs';
 import { parseTransform as parseCssTransform } from '../air-style/resolver.mjs';
-import { ValueCoreAdapterError, resolveValueCoreAdapter } from '../air-style/value-core-adapter.mjs';
+import {
+  VALUE_CORE_ADAPTER_ERROR,
+  ValueCoreAdapterError,
+  resolveValueCoreAdapter,
+} from '../air-style/value-core-adapter.mjs';
 import {
   clamp01,
   copyStyleV2Meta,
@@ -49,6 +50,22 @@ import {
   normalizeTextShadowLayers,
   shadowHasPercentageLength,
 } from './render-plan-style.mjs';
+
+function requireValueCoreAdapter(operation) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter === null) {
+    throw new ValueCoreAdapterError(
+      `value core adapter: ${operation} requires a bound value core adapter (fail-closed, no JS oracle fallback)`,
+      VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      { operation, reason: 'value-core-adapter-unbound' },
+    );
+  }
+  return adapter;
+}
+
+function rethrowValueCoreAdapterError(error) {
+  if (error instanceof ValueCoreAdapterError) throw error;
+}
 
 
 // Resolves a keyframes provider input into a frames lookup. Accepted shapes: a function
@@ -222,8 +239,14 @@ function parseAnimatedLengthPx(raw, lengthCtx) {
   if (typeof raw !== 'string') return null;
   const t = raw.trim().toLowerCase();
   if (Object.prototype.hasOwnProperty.call(BORDER_WIDTH_KEYWORDS_PX, t)) return BORDER_WIDTH_KEYWORDS_PX[t];
-  const adapter = resolveValueCoreAdapter();
-  const len = adapter !== null ? adapter.parseLength(t) : parseLength(t);
+  const adapter = requireValueCoreAdapter('parseLength');
+  let len = null;
+  try {
+    len = adapter.parseLength(t);
+  } catch (lengthError) {
+    rethrowValueCoreAdapterError(lengthError);
+    return null;
+  }
   if (!len) return null;
   const px = resolveLength(len, lengthCtx || {});
   return px !== null && Number.isFinite(px) ? Math.max(0, px) : null;
@@ -386,19 +409,37 @@ function parseAnimatedShadowLayers(raw, currentColor, lengthCtx) {
   if (typeof raw !== 'string') return null;
   const text = raw.trim();
   if (!text) return null;
+  const adapter = requireValueCoreAdapter('parseShadowList');
+  const options = {};
+  if (currentColor !== undefined) options.currentColor = adapterCurrentColorOption(currentColor);
+  if (lengthCtx !== undefined && lengthCtx !== null && typeof lengthCtx === 'object') {
+    const rawViewport = lengthCtx.viewport && typeof lengthCtx.viewport === 'object' ? lengthCtx.viewport : null;
+    const vw = rawViewport ? Number(rawViewport.width) : NaN;
+    const vh = rawViewport ? Number(rawViewport.height) : NaN;
+    const parent = Number(lengthCtx.parentFontSize);
+    const root = Number(lengthCtx.rootFontSize);
+    options.lengthCtx = {
+      parentFontSize: Number.isFinite(parent) && parent >= 0 ? parent : 16,
+      rootFontSize: Number.isFinite(root) && root >= 0 ? root : 16,
+      viewport: {
+        width: Number.isFinite(vw) && vw >= 0 ? vw : 0,
+        height: Number.isFinite(vh) && vh >= 0 ? vh : 0,
+      },
+    };
+  }
   let parsed = null;
   try {
-    parsed = parseShadowList(text, { currentColor, lengthCtx });
-  } catch (_shadowError) {
+    parsed = adapter.parseShadowList(text, options);
+  } catch (shadowError) {
+    rethrowValueCoreAdapterError(shadowError);
     return null;
   }
   if (!Array.isArray(parsed)) return null;
-  // M684: CSS forbids <percentage> lengths in box-shadow; air-style resolves them against
-  // context bases, which would silently mis-size the layer — reject the value instead so
+  // M684: CSS forbids <percentage> lengths in box-shadow; resolving them against
+  // context bases would silently mis-size the layer — reject the value instead so
   // interpolation falls back discretely/static like any malformed endpoint. M684 r1:
   // percentages inside color functions (rgb(100%,0%,0%), hsl, alpha) are legal and must
-  // still interpolate, so only reject %-length tokens and %-bearing calc() expressions:
-  // tokens that parse as lengths (`10%`, `calc(10% + 2px)`), never color functions.
+  // still interpolate, so only reject %-length tokens and %-bearing calc() expressions.
   if (shadowHasPercentageLength(text)) return null;
   return parsed.map((layer) => canonicalShadowLayerToRuntimeLayer(layer));
 }
@@ -498,14 +539,13 @@ function parseAnimatedColor(raw, currentColor) {
   }
   let parsed = null;
   try {
-    const adapter = resolveValueCoreAdapter();
-    if (adapter !== null) {
-      parsed = adapter.parseColor(raw, { currentColor: adapterCurrentColorOption(currentColor) });
-    } else {
-      parsed = parseColor(raw, currentColor || null);
-    }
+    const adapter = requireValueCoreAdapter('parseColor');
+    const option = adapterCurrentColorOption(currentColor);
+    parsed = option === null
+      ? adapter.parseColor(raw)
+      : adapter.parseColor(raw, { currentColor: option });
   } catch (colorError) {
-    if (colorError instanceof ValueCoreAdapterError) throw colorError;
+    rethrowValueCoreAdapterError(colorError);
     return null;
   }
   if (!parsed || typeof parsed !== 'object') return null;
@@ -533,7 +573,7 @@ function parseAnimatedTransform(raw, ctx) {
       parsed = parseCssTransform(text, ctx);
     }
   } catch (transformError) {
-    if (transformError instanceof ValueCoreAdapterError) throw transformError;
+    rethrowValueCoreAdapterError(transformError);
     return null;
   }
   return normalizeMatrix(parsed);
@@ -811,7 +851,7 @@ function sampleRecordAtElapsed(spec, elapsedMs) {
  *     `border-<side>` color, `border-width`/`border` width (lengths + thin=1/medium=3/thick=5
  *     keywords; returns `borderWidth` scalar + `borderWidths` 4-tuple), and discrete
  *     `border-style` (`none|hidden|solid|dashed|dotted`);
- *   - `box-shadow` lists via air-style `parseShadowList` (premultiplied color, numeric lengths,
+ *   - `box-shadow` lists via the value core adapter's `parseShadowList` (premultiplied color, numeric lengths,
  *     transparent zero-length padding with matching `inset`, discrete flip on `inset` mismatch
  *     or malformed endpoint) returned as a `shadowRef` layer array (empty array = no shadow);
  *   - M684: `border-radius` lengths (uniform 4-tuple from the top-token representative;
@@ -834,9 +874,12 @@ function sampleRecordAtElapsed(spec, elapsedMs) {
  * endpoint synthesizes from the underlying chain (lower in-effect records, else static style)
  * at the current instant. Missing clock or keyframes returns null so plans stay byte-identical.
  *
- * Test-only JS oracle: production animation sampling inside `buildRenderPlan`
+ * Pure JS animation sampler: production animation sampling inside `buildRenderPlan`
  * routes through the unified core (`anim-kernel-adapter.mjs`, `air_anim_*`);
- * only parity/oracle tests import this function.
+ * only parity/oracle tests import this function. String shadow, color, and
+ * length endpoints parse kernel-only through the bound value core adapter
+ * (`resolveValueCoreAdapter()`); an unbound adapter or kernel fault throws
+ * `ValueCoreAdapterError` (never a values.mjs fallback).
  *
  * @param {{ style: object, keyframesOf?: *, getKeyframes?: *, timeMs: number, startMs?: number, viewport?: object, rootFontSize?: number, sideTables?: object, staticTransform?: *, recordElapsedMs?: Array<number|null> }} input
  * @returns {object|null}
@@ -951,7 +994,8 @@ export function sampleAnimatedStyle(input = {}) {
       }
       try {
         return normalizeTextShadowLayers(raw);
-      } catch (_e) {
+      } catch (e) {
+        rethrowValueCoreAdapterError(e);
         return [];
       }
     })(),
