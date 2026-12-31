@@ -1,11 +1,36 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
-import { parseCssContent } from '../../src/air-style/values.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+  ValueCoreAdapterError,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { STYLE_RECORD_V2_STRIDE_WORDS } from '../../src/air-contracts/style-record-v2.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { append, doc, el, removeChild, textNode } from './helpers.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const initialProvider = getValueCoreAdapterProvider();
+before(() => {
+  setValueCoreAdapterProvider(() => VALUE_CORE_ADAPTER);
+});
+after(() => {
+  setValueCoreAdapterProvider(initialProvider);
+});
+const parseCssContent = (text) => VALUE_CORE_ADAPTER.parseCssContent(text);
 
 const VP = { width: 1000, height: 800 };
 
@@ -72,10 +97,19 @@ test('parseCssContent distinguishes attr/counter/counters/url and quote keywords
 test('parseCssContent rejects malformed content values', () => {
   const bads = [
     '', '   ', 'banana', '12px', '"unterminated', "'unterminated", '"a\nb"', 'attr(data-x', 'foo(data)',
-    '"a" / "b"', 'none extra', '"""', 'attr("unterminated)', null, undefined, 42, {},
+    '"a" / "b"', 'none extra', '"""', 'attr("unterminated)',
   ];
   for (const bad of bads) {
     assert.equal(parseCssContent(bad), null, `expected null for ${JSON.stringify(bad)}`);
+  }
+  // Non-string input fails closed with a typed kernel adapter error.
+  for (const hostile of [null, undefined, 42, {}]) {
+    assert.throws(
+      () => parseCssContent(hostile),
+      (error) => error instanceof ValueCoreAdapterError
+        && error.code === 'VALUE_CORE_ADAPTER_INPUT_INVALID',
+      `typed INPUT_INVALID for non-string ${String(hostile)}`,
+    );
   }
   assert.equal(parseCssContent('counters(item, ")")').kind, 'unsupported');
 });

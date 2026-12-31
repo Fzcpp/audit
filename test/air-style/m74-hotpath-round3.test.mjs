@@ -1,5 +1,6 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
@@ -12,8 +13,36 @@ import {
   matches,
   parseSelectorList,
 } from '../../src/air-style/selector.mjs';
-import { isShorthand, parseColor } from '../../src/air-style/values.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+import { isShorthand } from '../../src/air-contracts/side-records.mjs';
 import { append, doc, el, textNode } from './helpers.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const initialProvider = getValueCoreAdapterProvider();
+before(() => {
+  setValueCoreAdapterProvider(() => VALUE_CORE_ADAPTER);
+});
+after(() => {
+  setValueCoreAdapterProvider(initialProvider);
+});
+const parseColor = (text, currentColor) => (
+  currentColor === undefined || currentColor === null
+    ? VALUE_CORE_ADAPTER.parseColor(text)
+    : VALUE_CORE_ADAPTER.parseColor(text, { currentColor })
+);
 
 const V2_PAINT = {
   COLOR: 93,
@@ -428,7 +457,7 @@ test('M74 custom-property var() inheritance stays isolated per inherited map', (
   });
 });
 
-test('M74 values leaf caches and duplicate side rows keep public semantics', () => {
+test('M74 color parser returns fresh objects and duplicate side rows keep public semantics', () => {
   assert.equal(isShorthand('margin'), true);
   assert.equal(isShorthand('MARGIN'), true);
   assert.equal(isShorthand('border-top'), true);

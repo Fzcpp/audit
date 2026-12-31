@@ -1,11 +1,15 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
-import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
-import { expandShorthand, parseFontStyle } from '../../src/air-style/values.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+  ValueCoreAdapterError,
+} from '../../src/air-style/value-core-adapter.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS,
   STYLE_V2_WORD,
@@ -24,6 +28,15 @@ const coreExports = new WebAssembly.Instance(
   {},
 ).exports;
 const valueAdapter = createValueCoreAdapter({ exports: coreExports, memory: coreExports.memory });
+const parseFontStyle = (text) => valueAdapter.parseFontStyle(text);
+const expandShorthand = (prop, value) => valueAdapter.expandShorthand(prop, value);
+const initialProvider = getValueCoreAdapterProvider();
+before(() => {
+  setValueCoreAdapterProvider(() => valueAdapter);
+});
+after(() => {
+  setValueCoreAdapterProvider(initialProvider);
+});
 
 function resolve(nodes, rules = [], options = {}) {
   const harness = createKernelTestHarness(rules, options);
@@ -51,8 +64,17 @@ test('m578 parseFontStyle accepts normal italic oblique and oblique angle', () =
   assert.equal(parseFontStyle('banana'), null);
   assert.equal(parseFontStyle('oblique 10deg 40deg'), null);
   assert.equal(parseFontStyle(''), null);
-  assert.equal(parseFontStyle(null), null);
-  assert.equal(parseFontStyle(42), null);
+  // Non-string input fails closed with a typed kernel adapter error.
+  assert.throws(
+    () => parseFontStyle(null),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INPUT_INVALID',
+  );
+  assert.throws(
+    () => parseFontStyle(42),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INPUT_INVALID',
+  );
 });
 
 test('m578 font shorthand keeps oblique angle without breaking expansion', () => {
@@ -130,7 +152,7 @@ test('m578 italic font-style reaches the textExtras side row and the record stay
 
 test(
   'm578 font shorthand italic reaches box extras (kernel gap: no `font` shorthand expansion)',
-  { todo: 'style kernel has no `font` shorthand expansion (expand_shorthand lacks "font"); expandShorthand in values.mjs covers the JS side' },
+  { todo: 'style kernel has no `font` shorthand expansion (expand_shorthand lacks "font"); expandShorthand through the value core adapter covers the value side' },
   () => {
     const node = el('div', { className: 'ft' });
     const { harness } = resolve([node], [
@@ -211,7 +233,7 @@ test('m578 UA small sub sup scale font-size and sub sup reset line-height', () =
   }
 });
 
-test('m578 font shorthand without italic resets inherited and UA italic to normal (values expansion)', () => {
+test('m578 font shorthand without italic resets inherited and UA italic to normal (kernel expansion)', () => {
   assert.equal(expandShorthand('font', 'bold 16px Arial')['font-style'], 'normal');
   assert.equal(expandShorthand('font', '16px Arial')['font-style'], 'normal');
   assert.equal(expandShorthand('font', 'normal 16px Arial')['font-style'], 'normal');
