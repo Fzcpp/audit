@@ -16,7 +16,28 @@
 // applyFilterMatrix (m718 contract below).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { approxEqual, approxArray, srcModuleUrl } from './helpers.mjs';
+import {
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const coreExports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_URL))),
+  {},
+).exports;
+const CORE_VALUE_BINDING = { exports: coreExports, memory: coreExports.memory };
+
+let priorValueProvider = null;
+test.before(() => {
+  priorValueProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(CORE_VALUE_BINDING);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueProvider);
+});
 
 const {
   filterMatrixFor,
