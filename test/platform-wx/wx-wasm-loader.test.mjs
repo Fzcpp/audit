@@ -115,9 +115,13 @@ test('export profiles: only the audit-core ABI v5 profile exists (322/322) and i
   assert.equal(WASM_CORE_ABI_PROFILES[5], coreProfile);
 
   const mod = new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH));
-  const actual = WebAssembly.Module.exports(mod).map((e) => e.name).sort();
+  const entries = WebAssembly.Module.exports(mod);
+  const actual = entries.map((e) => e.name).sort();
   assert.equal(new Set(actual).size, actual.length, 'committed dist-v5 exports are unique');
   assert.equal(CORE_WASM_EXPORT_COUNT, 322, `committed dist-v5 export count ${CORE_WASM_EXPORT_COUNT}`);
+  assert.equal(entries.filter((e) => e.kind === 'function').length, 321, 'committed dist-v5 exports 321 functions');
+  assert.equal(entries.filter((e) => e.kind === 'memory').length, 1, 'committed dist-v5 exports exactly one memory');
+  assert.equal(entries.filter((e) => e.kind === 'global').length, 0, 'committed dist-v5 exports 0 linker globals');
   assert.equal(CORE_WASM_EXPORT_COUNT, AUDIT_CORE_EXPORTS.length);
   for (const name of AUDIT_CORE_REQUIRED_EXPORTS) assert.ok(actual.includes(name), 'committed dist-v5 carries required export ' + name);
   for (const name of actual) assert.ok(AUDIT_CORE_EXPORTS.includes(name), 'committed dist-v5 export ' + name + ' is inside the pinned v5 allowed surface');

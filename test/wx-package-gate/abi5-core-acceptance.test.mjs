@@ -65,6 +65,11 @@ test('M418/M442/M485/M518/M531/M545 package-gate final-form profile is ABI 5 onl
 
 test('M418/M442/M485/M518 package-gate accepts the committed dist-v5 core, rejects ABI 4 and ABI 3 cores (synthetic)', () => {
   const expectation = resolveWasmFinalFormExpectation('core');
+  const distEntries = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(DIST_V5)));
+  assert.equal(distEntries.length, 322, 'committed dist-v5 exports 322 names');
+  assert.equal(distEntries.filter((e) => e.kind === 'function').length, 321, 'committed dist-v5 exports 321 functions');
+  assert.equal(distEntries.filter((e) => e.kind === 'memory').length, 1, 'committed dist-v5 exports exactly one memory');
+  assert.equal(distEntries.filter((e) => e.kind === 'global').length, 0, 'committed dist-v5 exports 0 linker globals');
   const v5 = validateWasmModuleFinalForm(fs.readFileSync(DIST_V5), expectation);
   assert.equal(v5.pass, true, v5.message);
   assert.equal(v5.exportCount, 322);

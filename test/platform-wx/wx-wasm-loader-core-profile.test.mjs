@@ -179,14 +179,20 @@ test('audit-core profile: ABI v5 only (319 namespace / 322 allowed / 322 require
 
 test('audit-core namespace list matches committed dist-v5 core exports', () => {
   const mod = new WebAssembly.Module(fs.readFileSync(CORE_V5_PATH));
-  const v5Exports = WebAssembly.Module.exports(mod).map((e) => e.name);
+  const entries = WebAssembly.Module.exports(mod);
+  const v5Exports = entries.map((e) => e.name);
   assert.equal(v5Exports.length, 322);
   assert.equal(new Set(v5Exports).size, 322, 'no duplicate export names in dist-v5');
+  assert.equal(entries.filter((e) => e.kind === 'function').length, 321, 'dist-v5 exports 321 functions');
+  assert.equal(entries.filter((e) => e.kind === 'memory').length, 1, 'dist-v5 exports exactly one memory');
+  assert.equal(entries.filter((e) => e.kind === 'global').length, 0, 'dist-v5 exports 0 linker globals (__data_end/__heap_base stripped)');
+  assert.equal(WebAssembly.Module.imports(mod).length, 0, 'dist-v5 stays import-free');
   for (const name of AUDIT_CORE_REQUIRED_EXPORTS) assert.ok(v5Exports.includes(name), `dist-v5 must carry required export ${name}`);
   for (const name of v5Exports) assert.ok(AUDIT_CORE_EXPORTS.includes(name), `dist-v5 export ${name} must be inside the pinned v5 allowed surface`);
   const namespaceV5 = v5Exports.filter((n) => AUDIT_CORE_NAMESPACE_EXPORTS.includes(n));
   assert.deepEqual([...namespaceV5].sort(), [...AUDIT_CORE_NAMESPACE_EXPORTS].sort());
   assert.equal(namespaceV5.length, 319);
+  assert.equal(v5Exports.filter((n) => n.startsWith('air_style_')).length, 101, 'dist-v5 style namespace is 101 exports');
   assert.equal(namespaceV5.includes('air_core_abi_version'), false);
   assert.equal(namespaceV5.includes('air_core_capabilities'), false);
 });

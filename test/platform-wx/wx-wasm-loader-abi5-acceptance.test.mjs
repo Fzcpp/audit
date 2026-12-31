@@ -160,6 +160,11 @@ test('M418/M442/M485/M518/M531/M545 wx loader ABI 5 profile tables (322 exports 
 
 test('M418/M442/M485/M518 wx loader accepts the committed dist-v5 (abi 5 / caps 0x7ffffffe) and rejects dist-v4', async () => {
   const v5Bytes = new Uint8Array(fs.readFileSync(DIST_V5));
+  const v5Entries = WebAssembly.Module.exports(new WebAssembly.Module(v5Bytes));
+  assert.equal(v5Entries.length, 322, 'committed dist-v5 exports 322 names');
+  assert.equal(v5Entries.filter((e) => e.kind === 'function').length, 321, 'committed dist-v5 exports 321 functions');
+  assert.equal(v5Entries.filter((e) => e.kind === 'memory').length, 1, 'committed dist-v5 exports exactly one memory');
+  assert.equal(v5Entries.filter((e) => e.kind === 'global').length, 0, 'committed dist-v5 exports 0 linker globals');
   const host5 = makeBytePathHost({ 'audit-wasm/audit_core.wasm': v5Bytes });
   const res5 = await loadWxCoreWasm({ host: host5.host, brFallback: false });
   assert.equal(res5.coreAbiVersion, 5);

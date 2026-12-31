@@ -56,6 +56,7 @@ const MANIFEST = {
 const CORE_PATH = AUDIT_CORE_WASM_PACKAGE_PATHS.core;
 const CORE_BR_PATH = AUDIT_CORE_WASM_BR_PACKAGE_PATHS['core-br'];
 const COMMITTED_CORE_EXPORT_COUNT = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_DIST))).length;
+const COMMITTED_CORE_EXPORT_ENTRIES = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_DIST)));
 
 function loadPrimaryWasm() {
   return {
@@ -217,6 +218,10 @@ test('M92 validateWasmModuleFinalForm: real core dist passes; stubs/corrupt/impo
   assert.equal(coreVerdict.pass, true, coreVerdict.message);
   assert.equal(coreVerdict.importCount, 0);
   assert.equal(coreVerdict.exportCount, COMMITTED_CORE_EXPORT_COUNT);
+  assert.equal(COMMITTED_CORE_EXPORT_COUNT, 322, 'committed dist-v5 exports 322 names');
+  assert.equal(COMMITTED_CORE_EXPORT_ENTRIES.filter((e) => e.kind === 'function').length, 321, 'committed dist-v5 exports 321 functions');
+  assert.equal(COMMITTED_CORE_EXPORT_ENTRIES.filter((e) => e.kind === 'memory').length, 1, 'committed dist-v5 exports exactly one memory');
+  assert.equal(COMMITTED_CORE_EXPORT_ENTRIES.filter((e) => e.kind === 'global').length, 0, 'committed dist-v5 exports 0 linker globals');
 
   // Zero-filled stub (the classic "renamed placeholder" trap).
   const stub = validateWasmModuleFinalForm(Buffer.alloc(60000, 0), AUDIT_WASM_FINAL_FORM.core);

@@ -176,6 +176,11 @@ test('M485 wx loader pins and profile tables are ABI 5-only (no ABI 4 pin or ali
 
 test('M485 wx loader admits only ABI 5 cores and rejects ABI 4 (dist-v4) with typed errors', async () => {
   const v5Bytes = new Uint8Array(fs.readFileSync(DIST_V5));
+  const v5Entries = WebAssembly.Module.exports(new WebAssembly.Module(v5Bytes));
+  assert.equal(v5Entries.length, 322, 'committed dist-v5 exports 322 names');
+  assert.equal(v5Entries.filter((e) => e.kind === 'function').length, 321, 'committed dist-v5 exports 321 functions');
+  assert.equal(v5Entries.filter((e) => e.kind === 'memory').length, 1, 'committed dist-v5 exports exactly one memory');
+  assert.equal(v5Entries.filter((e) => e.kind === 'global').length, 0, 'committed dist-v5 exports 0 linker globals');
   const host5 = makeBytePathHost({ [CORE_PATH]: v5Bytes });
   const res5 = await loadWxCoreWasm({ host: host5.host, brFallback: false });
   assert.equal(res5.coreAbiVersion, 5);
