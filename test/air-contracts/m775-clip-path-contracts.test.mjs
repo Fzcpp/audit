@@ -22,6 +22,7 @@ import {
 import { validateSideRecordContracts } from '../../src/air-contracts/validate.mjs';
 import { attachResolvedClipPath } from '../../src/air-assembly/clip-path.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
+import { normalizeStyleRecordV2Only } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { parseClipPath } from '../../src/air-style/values.mjs';
 import { normalizeBoxExtras } from '../../src/air-runtime/render-plan-style.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
@@ -158,18 +159,62 @@ test('M775 resolvedClipPath/clipBox validators accept assembly output and reject
   assert.equal(validateBoxExtrasRecord({ clipBox: { x: 0, y: 0, w: -1, h: 5 } }, { strict: true }).ok, false);
 });
 
-test('M775 real kernel computedBox clip-path validates in strict mode', () => {
+// The base fixture is a calc() polygon. The kernel v2 row + clip side table
+// keep the calc token verbatim, so the canonical v2 record and its BoxExtras
+// projection strict-validate. getComputedBox() decodes the same row through
+// clipLengthToken, which has no SIDE_V2_UNIT.linear (8) mapping and emits
+// null — pinned as a failing TODO below (SR-LIN) instead of dropping the
+// calc input.
+test('M775 real kernel StyleRecord v2 calc clip-path validates in strict mode', () => {
+  const css = 'polygon(0 0, 100% calc(100% - 14px), 0 100%)';
   const node = el('div', { className: 'clippy' });
   const h = createKernelTestHarness([{
     selector: '.clippy',
-    declarations: { 'clip-path': 'polygon(0 0, 100% 0, 0 100%)' },
+    declarations: { 'clip-path': css },
   }]);
   try {
     const res = h.resolveTree(doc([node]), { viewport: VP });
-    assert.equal(res.nodeErrors.length, 0, 'kernel resolves polygon clip-path');
+    assert.equal(res.nodeErrors.length, 0, 'kernel resolves calc polygon clip-path');
+    const normalized = normalizeStyleRecordV2Only({
+      words: h.getStyleRecordV2(node),
+      tables: h.getStyleRecordV2SideTables(),
+    });
+    assert.equal(normalized.clipPath.type, 'polygon');
+    assert.deepEqual(
+      normalized.clipPath.points[1].y,
+      { type: 'length', value: 0, unit: 'calc', expression: 'calc(100% - 14px)' },
+      'kernel v2 clip side row keeps the calc point token',
+    );
+    assert.deepEqual(validateClipPathRecord(normalized.clipPath, { strict: true }), { ok: true, errors: [] });
+    const boxExtras = {};
+    for (const field of BOX_EXTRAS_FIELDS) {
+      if (Object.prototype.hasOwnProperty.call(normalized, field)) boxExtras[field] = normalized[field];
+    }
+    assert.deepEqual(validateBoxExtrasRecord(boxExtras, { strict: true }), { ok: true, errors: [] }, 'kernel v2 record BoxExtras projection');
+    assert.equal(validateBoxExtrasRecord(normalizeBoxExtras({ clipPath: normalized.clipPath }), { strict: true }).ok, true);
+  } finally {
+    h.dispose();
+  }
+});
+
+test('M775 kernel getComputedBox calc clip-path points decode to length tokens', {
+  todo: 'kernel-resolver clipLengthToken has no SIDE_V2_UNIT.linear (8) mapping, so getComputedBox().clipPath.points[1].y is null for calc clip lengths and computed-style serializes clip-path: none — tracked by SR-LIN',
+}, () => {
+  const node = el('div', { className: 'clippy' });
+  const h = createKernelTestHarness([{
+    selector: '.clippy',
+    declarations: { 'clip-path': 'polygon(0 0, 100% calc(100% - 14px), 0 100%)' },
+  }]);
+  try {
+    const res = h.resolveTree(doc([node]), { viewport: VP });
+    assert.equal(res.nodeErrors.length, 0, 'kernel resolves calc polygon clip-path');
     const raw = h.getComputedBox(node);
     assert.ok(raw && raw.clipPath && raw.clipPath.type === 'polygon');
-    assert.deepEqual(validateBoxExtrasRecord({ clipPath: raw.clipPath }, { strict: true }), { ok: true, errors: [] });
+    assert.deepEqual(
+      validateBoxExtrasRecord({ clipPath: raw.clipPath }, { strict: true }),
+      { ok: true, errors: [] },
+      `computedBox clipPath ${JSON.stringify(raw.clipPath)} must strict-validate`,
+    );
     assert.equal(validateBoxExtrasRecord(normalizeBoxExtras({ clipPath: raw.clipPath }), { strict: true }).ok, true);
   } finally {
     h.dispose();

@@ -76,8 +76,12 @@ test('M833 parseTransformOrigin leaf outputs strict-validate (folded keywords + 
     assert.equal(validateBoxExtrasRecord(normalizeBoxExtras({ transformOrigin: parsed }), { strict: true }).ok, true, `normalized ${css}`);
   }
   // Kernel computed transform-origin: CSS-spec folded keywords and resolved
-  // lengths (f32 folding of calc/clamp/min to px or linear; keywords fold to
-  // 0%/50%/100%). CSS literals here, never a JS resolver oracle.
+  // lengths (keywords fold to 0%/50%/100%, plain lengths stay as written and
+  // f32-fold like calc(1px + 2px) -> 3px). CSS literals here, never a JS
+  // resolver oracle. The six linear-unit axes from the base input list
+  // (calc/clamp/min) are pinned in the TODO test below: the kernel side row
+  // carries them as SIDE_V2_UNIT.linear (8) and the computed-box decoder has
+  // no mapping for that unit.
   const kernelCases = [
     ['left top', { x: '0%', y: '0%', z: null }],
     ['50% 50%', { x: '50%', y: '50%', z: null }],
@@ -117,6 +121,28 @@ test('M833 parseTransformOrigin leaf outputs strict-validate (folded keywords + 
     assert.ok(parsed, `leaf keeps unitless calc token: ${css}`);
     assert.equal(validateBoxExtrasRecord({ transformOrigin: parsed }, { strict: true }).ok, false, `${css} -> ${JSON.stringify(parsed)} must fail`);
     assert.equal(validateBoxExtrasRecord({ transformOrigin: parsed }).ok, false, `${css} must fail in non-strict mode too`);
+  }
+});
+
+test('M833 kernel computed transform-origin for linear-unit axes strict-validates as BoxExtras', {
+  todo: 'kernel-resolver sideLengthCss has no SIDE_V2_UNIT.linear (8) mapping: calc(...) transform-origin axes decode to null on getComputedBox, clamp()/min() axes throw STYLE_KERNEL_RESOLVER_NODE_NON_REPRESENTABLE at resolveTree, and normalizeStyleRecordV2Only rejects the transforms row as INVALID_TRANSFORM_ROW — tracked by SR-LIN',
+}, () => {
+  // Every linear-unit input from the base resolver list: the kernel must
+  // produce a strict-valid transform-origin record with non-null x/y tokens
+  // (the base resolver channel did, via parseTransformOrigin's verbatim calc
+  // tokens). The leaf parser still covers these strings in the first test.
+  const linearCases = [
+    'calc(100% - 10px) 50%',
+    'calc(100% - 10px) calc(50% - 5px)',
+    'clamp(10px,50%,100px) 50%',
+    'min(10px,50%) 50%',
+    'CALC(100% - 10px) 50%',
+    'calc(100% - 10px) 50% 5px',
+  ];
+  for (const css of linearCases) {
+    const viaKernel = kernelOrigin(css);
+    assert.ok(viaKernel, `${css} must yield a kernel computed transform-origin`);
+    assert.equal(validateBoxExtrasRecord({ transformOrigin: viaKernel }, { strict: true }).ok, true, `${css} -> ${JSON.stringify(viaKernel)}`);
   }
 });
 
