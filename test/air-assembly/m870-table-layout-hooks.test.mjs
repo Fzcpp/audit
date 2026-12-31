@@ -19,7 +19,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
+import { createStyleKernelResolverView } from '../../src/air-style/kernel-resolver.mjs';
 import { createAir1RuntimeAssembly } from './helpers.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
@@ -34,10 +35,11 @@ import {
 import {
   createFakePlatform,
   createMockGL2,
-  readFontShaperWasm,
 } from './helpers.mjs';
 
-const WASM = readFontShaperWasm();
+const WASM = new Uint8Array(fs.readFileSync(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+));
 const VP = { width: 300, height: 200 };
 const CORE_V5_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
 const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
@@ -216,8 +218,13 @@ test('M870 hook reads colSpan/rowSpan IDL reflections from real td/th nodes', ()
   const doc = buildDocumentFromHtml(
     '<table><tr><td colspan="3" rowspan="2">a</td><td>b</td></tr></table>',
   );
-  const resolver = new StyleResolver({});
-  resolver.resolveTree(doc.documentElement, { viewport: VP });
+  // Host DOM table spans are not part of the style kernel view; the assembly
+  // hook contract reads them from an explicit resolver getTableSpan accessor.
+  const resolver = {
+    getTableSpan: (node) => (node && node.tagName === 'TD'
+      ? { colSpan: node.colSpan, rowSpan: node.rowSpan }
+      : undefined),
+  };
   const hooks = createResolverLayoutHooks(resolver, { viewport: VP });
   assert.equal(typeof hooks.getTableSpan, 'function');
   const [first, second] = collectByTag(doc.documentElement, 'TD');
@@ -402,40 +409,50 @@ test('M870 explicit layoutOptions.getTableSpan wins over the resolver IDL surfac
   }
 });
 
-test('M870 with a real StyleResolver (post-M869) the table hooks surface resolver-provided shapes; a legacy resolver without getTableStyle keeps legacy shapes', () => {
-  // (a) Real resolver WITH getTableStyle (M869): the hook is present and
-  // returns the adapter-normalized record the resolver provides. The
-  // resolver record always carries every field (undeclared fields at
-  // their initial values), so an authored `table-layout: fixed` yields
-  // the full record, not `undefined` and not a fabricated partial object.
+test('M870 with a real style-kernel resolver the table hooks surface kernel-provided shapes; a legacy resolver without getTableStyle keeps legacy shapes', () => {
+  // (a) Real kernel resolver WITH getTableStyle: the hook is present and
+  // returns the adapter-normalized record the kernel provides. The resolver
+  // record always carries every field (undeclared fields at their initial
+  // values), so an authored `table-layout: fixed` yields the full record, not
+  // `undefined` and not a fabricated partial object.
   const doc = buildDocumentFromHtml('<table style="table-layout: fixed"><tr><td>x</td></tr></table>');
-  const resolver = new StyleResolver({});
-  resolver.resolveTree(doc.documentElement, { viewport: VP });
-  assert.equal(typeof resolver.getTableStyle, 'function', 'post-M869 real resolver exposes getTableStyle');
-  const hooks = createResolverLayoutHooks(resolver, { viewport: VP });
-  const table = findByTag(doc.documentElement, 'TABLE');
-  assert.equal(typeof hooks.getTableStyle, 'function', 'resolver with getTableStyle exposes the hook');
-  assert.deepEqual(hooks.getTableStyle(table, VP), {
-    tableLayout: 'fixed',
-    borderCollapse: 'separate',
-    borderSpacing: '0px',
-    captionSide: 'top',
-    emptyCells: 'show',
-  });
-  assert.equal(typeof hooks.getTableSpan, 'function');
-  const [cell] = collectByTag(doc.documentElement, 'TD');
-  assert.deepEqual(hooks.getTableSpan(cell, VP), { colSpan: 1, rowSpan: 1 });
+  const resolver = createKernelTestHarness([]);
+  try {
+    resolver.resolveTree(doc.documentElement, { viewport: VP });
+    const view = createStyleKernelResolverView(resolver.kernel, { omit: ['resolveNode'] });
+    assert.equal(typeof view.getTableStyle, 'function', 'real kernel view exposes getTableStyle');
+    const hooks = createResolverLayoutHooks(view, { viewport: VP });
+    const table = findByTag(doc.documentElement, 'TABLE');
+    assert.equal(typeof hooks.getTableStyle, 'function', 'resolver with getTableStyle exposes the hook');
+    assert.deepEqual(hooks.getTableStyle(table, VP), {
+      tableLayout: 'fixed',
+      borderCollapse: 'separate',
+      borderSpacing: '0px',
+      captionSide: 'top',
+      emptyCells: 'show',
+    });
+    // The kernel view omits host-DOM getTableSpan (colspan/rowspan is DOM
+    // data, not a style-kernel output).
+    assert.equal(hooks.getTableSpan, undefined, 'kernel view exposes no host-DOM span hook');
+  } finally {
+    resolver.dispose();
+  }
 
-  // (a2) Real resolver, no table declarations anywhere: getTableStyle
+  // (a2) Real kernel resolver, no table declarations anywhere: getTableStyle
   // returns null, so the hook answers `undefined` (no spurious defaults)
   // even though the hook itself is present.
   const plainDoc = buildDocumentFromHtml('<table><tr><td>x</td></tr></table>');
-  const plainResolver = new StyleResolver({});
-  plainResolver.resolveTree(plainDoc.documentElement, { viewport: VP });
-  const plainHooks = createResolverLayoutHooks(plainResolver, { viewport: VP });
-  const plainTable = findByTag(plainDoc.documentElement, 'TABLE');
-  assert.equal(typeof plainHooks.getTableStyle, 'function');
-  assert.equal(plainHooks.getTableStyle(plainTable, VP), undefined, 'no table declarations -> undefined, no fabricated defaults');
+  const plainResolver = createKernelTestHarness([]);
+  try {
+    plainResolver.resolveTree(plainDoc.documentElement, { viewport: VP });
+    const plainView = createStyleKernelResolverView(plainResolver.kernel, { omit: ['resolveNode'] });
+    const plainHooks = createResolverLayoutHooks(plainView, { viewport: VP });
+    const plainTable = findByTag(plainDoc.documentElement, 'TABLE');
+    assert.equal(typeof plainHooks.getTableStyle, 'function');
+    assert.equal(plainHooks.getTableStyle(plainTable, VP), undefined, 'no table declarations -> undefined, no fabricated defaults');
+  } finally {
+    plainResolver.dispose();
+  }
 
   // (b) Legacy resolver WITHOUT getTableStyle / _lookupSideEntry: the
   // hooks stay absent (legacy hook shapes unchanged).
@@ -447,6 +464,7 @@ test('M870 with a real StyleResolver (post-M869) the table hooks surface resolve
   // channel whose entry carries no table fields: the hook is present
   // (side-channel gating) yet answers `undefined` — the pre-M869
   // no-accessor branch stays covered.
+  const table = findByTag(doc.documentElement, 'TABLE');
   const legacySideHooks = createResolverLayoutHooks({
     _lookupSideEntry: () => ({ boxExtras: { objectFit: 'fill' } }),
   }, { viewport: VP });
