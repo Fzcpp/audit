@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DIRTY } from '../../src/air-contracts/index.mjs';
-import { createStyleRecord } from '../../src/air-contracts/style-contract.mjs';
+import { createStyleRecord } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 

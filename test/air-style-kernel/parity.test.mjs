@@ -28,7 +28,7 @@ import {
 import {
   STYLE_U32,
   readStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import {
   createStyleRecordV2EmitContext,
   decodeStyleRecordV2Fields,

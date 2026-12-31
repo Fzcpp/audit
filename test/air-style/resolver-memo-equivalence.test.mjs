@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { StyleResolver, matchesMedia, readStyleF32 } from '../../src/air-style/resolver.mjs';
-import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { createEnvState } from '../../src/viewport-env/env-state.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { resolveGamesRoot } from '../../tools/m0/paths.mjs';

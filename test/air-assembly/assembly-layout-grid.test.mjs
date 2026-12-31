@@ -18,7 +18,7 @@ import {
   createStyleRecord,
   writeStyleF32,
   writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import {
   createFakePlatform,
   createMockGL2,

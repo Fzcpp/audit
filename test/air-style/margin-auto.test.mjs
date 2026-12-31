@@ -7,7 +7,7 @@ import {
   STYLE_STRIDE_U32,
   STYLE_U32,
   readStyleF32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { append, approx, doc, el, removeChild, textNode } from './helpers.mjs';
 

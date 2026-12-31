@@ -2,7 +2,7 @@ import '../air-layout/wasm-default.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { STYLE_U32, writeStyleU32, writeStyleF32, createStyleRecord } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32, writeStyleU32, writeStyleF32, createStyleRecord } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import { buildRenderPlan, renderPlanItemToInstanceFields } from './oracle/render-plan-oracle.mjs';
 import { StyleResolver, resolveTransformPercentMatrix } from '../../src/air-style/resolver.mjs';

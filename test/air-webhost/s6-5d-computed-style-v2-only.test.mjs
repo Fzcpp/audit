@@ -27,7 +27,7 @@ import {
   writeStyleF32,
   writeStyleU32,
   STYLE_U32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { STYLE_RECORD_V2_STRIDE_WORDS } from '../../src/air-contracts/style-record-v2.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));

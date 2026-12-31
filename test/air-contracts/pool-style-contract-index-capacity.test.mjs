@@ -15,7 +15,7 @@ import {
   writeStyleF32,
   writeStyleI32,
   writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from './oracle/v1-style-contract-oracle.mjs';
 
 test('M1096: valid boundary indices 0 and 79 round-trip on a full record', () => {
   const rec = createStyleRecord();

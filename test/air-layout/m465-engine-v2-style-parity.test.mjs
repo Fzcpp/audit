@@ -9,7 +9,7 @@ import { el } from './helpers.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import {
   DISPLAY, STYLE_U32, UNIT, createStyleRecord, writeStyleF32, writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 
 function makeV1Record(width, height) {

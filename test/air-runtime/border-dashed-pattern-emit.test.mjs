@@ -23,7 +23,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { BORDER_STYLE, STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { BORDER_STYLE, STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { INSTANCE_ATTRIBS, INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import {
   buildRenderPlan,

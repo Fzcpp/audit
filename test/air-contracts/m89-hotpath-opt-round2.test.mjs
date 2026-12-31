@@ -24,7 +24,7 @@ import {
   createStyleRecord,
   readStyleF32,
   writeStyleF32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from './oracle/v1-style-contract-oracle.mjs';
 
 // ---- fingerprint-witness interning (style-side-tables-core) --------------
 

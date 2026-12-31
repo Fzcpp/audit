@@ -5,7 +5,7 @@ import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { attachHitCore, v2HitCore } from './hit-core-fixture.mjs';
 import {
   OVERFLOW, STYLE_U32, createStyleRecord, writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 
 function makeDoc(provider) {
   const d = createVirtualDocument();

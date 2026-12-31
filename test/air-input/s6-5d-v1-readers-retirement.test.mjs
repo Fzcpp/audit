@@ -23,7 +23,7 @@ import { readCssStyleTransform } from '../../src/air-contracts/transform-parse.m
 import {
   createStyleRecord, writeStyleU32, writeStyleF32, writeStyleI32,
   STYLE_U32, DISPLAY, VISIBILITY, POINTER_EVENTS, OVERFLOW,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS, STYLE_V2_SIDE_REF,
 } from '../../src/air-contracts/style-record-v2.mjs';

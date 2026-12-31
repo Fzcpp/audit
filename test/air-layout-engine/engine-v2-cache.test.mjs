@@ -18,7 +18,7 @@ import {
   createStyleRecord,
   writeStyleF32,
   writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 
 setDefaultLayoutWasmSource(new Uint8Array(fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url))));
 

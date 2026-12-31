@@ -50,7 +50,7 @@ import {
   rev2RadiusPercentMask,
   rev2TextDecorationBits,
 } from '../../src/air-style/style-record-v2-emit.mjs';
-import { createStyleRecord } from '../../src/air-contracts/style-contract.mjs';
+import { createStyleRecord } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { decodeSideTablesV2, encodeSideTablesV2 } from '../../src/air-contracts/style-side-tables.mjs';
 import { doc, el } from './helpers.mjs';
 

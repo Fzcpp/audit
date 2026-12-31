@@ -14,7 +14,7 @@ import {
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {
   DISPLAY, POINTER_EVENTS, STYLE_U32, VISIBILITY, createStyleRecord, writeStyleI32, writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { readStyleInfo } from '../../src/air-input/hit-test.mjs';
 
 test('finiteNumber accepts only finite numbers', () => {

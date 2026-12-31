@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { el, text, charMeasurer, makeStyle } from './helpers.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
-import { STYLE_U32, writeStyleF32, writeStyleU32, UNIT } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32, writeStyleF32, writeStyleU32, UNIT } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 
 // M1044 (layengrect): engine.mjs result cache + per-result box lookup.
 // The survey reported layoutBoxes() carrying non-zero rects while

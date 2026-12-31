@@ -5,7 +5,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { RENDER_KIND, createStyleRecord } from '../../src/air-contracts/index.mjs';
+import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
+import { createStyleRecord } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { buildRenderPlan, normalizeStyle, normalizeBoxExtras } from './oracle/render-plan-oracle.mjs';
 import { validateBoxExtrasRecord } from '../../src/air-contracts/side-records.mjs';
 

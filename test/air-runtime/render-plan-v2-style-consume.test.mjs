@@ -18,7 +18,7 @@ import {
   STYLE_U32,
   createStyleRecord,
   writeStyleF32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import {
   STYLE_V2_WORD,
 } from '../../src/air-contracts/style-record-v2.mjs';

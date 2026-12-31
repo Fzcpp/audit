@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseCssContent } from '../../src/air-style/values.mjs';
-import { STYLE_RECORD_BYTES, STYLE_STRIDE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_RECORD_BYTES, STYLE_STRIDE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { append, doc, el, removeChild, textNode } from './helpers.mjs';
 

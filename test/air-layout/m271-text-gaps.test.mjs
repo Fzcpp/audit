@@ -15,7 +15,7 @@ import {
 } from '../../src/air-font/font-asset.mjs';
 import { layoutText } from '../../src/air-font/text-layout.mjs';
 import { el, text, charMeasurer } from './helpers.mjs';
-import { STYLE_U32, TEXT_ALIGN, writeStyleU32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32, TEXT_ALIGN, writeStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 
 const WASM_BYTES = new Uint8Array(
   fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url)),

@@ -13,7 +13,7 @@ import {
   DISPLAY,
   STYLE_U32,
   readStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { el, layout, charMeasurer, text } from './helpers.mjs';
 
 const VP = { width: 800, height: 600 };

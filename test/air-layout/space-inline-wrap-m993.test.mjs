@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { el, text, layout } from './helpers.mjs';
 import { layoutText } from '../../src/air-font/text-layout.mjs';
-import { STYLE_U32, TEXT_ALIGN, writeStyleU32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32, TEXT_ALIGN, writeStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 
 // ---------------------------------------------------------------------------
 // M993 (evidence M937/M962/M967): collapsed space advance loss and premature

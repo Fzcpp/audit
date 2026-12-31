@@ -32,7 +32,7 @@ import assert from 'node:assert/strict';
 
 
 import { createAirInputBridge } from '../../src/air-input/bridge.mjs';
-import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import {
   createFakeEnv,
   createMockGL2,

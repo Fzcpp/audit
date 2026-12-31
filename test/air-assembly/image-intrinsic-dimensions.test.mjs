@@ -21,7 +21,7 @@ import {
   createStyleRecord,
   writeStyleF32,
   writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 
 // M1076: intrinsic dimensions exposed by image-resources handles and resource-map
 // entries, pre-decode / post-decode / on-error, and how they feed layout's

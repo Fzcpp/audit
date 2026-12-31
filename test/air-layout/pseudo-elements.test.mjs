@@ -20,7 +20,7 @@ import {
   createLayoutEngine,
   createWasmLayoutAdapter,
 } from '../../src/air-layout/engine.mjs';
-import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import * as indexExports from '../../src/air-layout/index.mjs';
 
 const VIEWPORT = { width: 300, height: 200 };

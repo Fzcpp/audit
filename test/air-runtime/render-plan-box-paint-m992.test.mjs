@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { createStyleRecord, writeStyleF32, writeStyleU32, STYLE_U32, BORDER_STYLE } from '../../src/air-contracts/index.mjs';
+import { createStyleRecord, writeStyleF32, writeStyleU32, STYLE_U32, BORDER_STYLE } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { INSTANCE_ATTRIBS } from '../../src/air-contracts/instance-layout.mjs';
 import {
   buildRenderPlan,

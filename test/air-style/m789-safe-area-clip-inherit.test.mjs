@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { evaluateCalc, parseLength, resolveLength } from '../../src/air-style/values.mjs';
 import { createEnvState, getSafeAreaInsets } from '../../src/viewport-env/env-state.mjs';
-import { readStyleF32, readStyleU32, STYLE_U32, UNIT } from '../../src/air-contracts/style-contract.mjs';
+import { readStyleF32, readStyleU32, STYLE_U32, UNIT } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { doc, el } from './helpers.mjs';
 

@@ -5,7 +5,7 @@ import { hitTestDocument, readStyleInfo } from '../../src/air-input/hit-test.mjs
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {
   POINTER_EVENTS, STYLE_U32, createStyleRecord, writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 
 // Self-contained harness: real VirtualDocument + per-node layout/style maps.
 // Plain-object style records mirror what `styleOf` callers / computed-style

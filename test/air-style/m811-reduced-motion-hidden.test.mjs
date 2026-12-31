@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { StyleResolver, UA_DEFAULT_RULES, UA_HIDDEN_RULE, matchesMedia } from '../../src/air-style/resolver.mjs';
 import { BASE_HIDE_RULES, HIDDEN_SELECTOR } from '../../src/air-assembly/css-text.mjs';
-import { DISPLAY, STYLE_U32, readStyleU32 } from '../../src/air-contracts/style-contract.mjs';
+import { DISPLAY, STYLE_U32, readStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { createEnvState } from '../../src/viewport-env/env-state.mjs';
 import { append, doc, el } from './helpers.mjs';
 

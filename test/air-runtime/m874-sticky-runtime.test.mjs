@@ -2,7 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirRuntime, normalizeStickyMeta, computeStickyDisplacement } from '../../src/air-runtime/runtime.mjs';
-import { createStyleRecord, writeStyleF32, writeStyleU32, STYLE_U32, POSITION, OVERFLOW, RENDER_KIND } from '../../src/air-contracts/index.mjs';
+import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
+import {
+  createStyleRecord,
+  writeStyleF32,
+  writeStyleU32,
+  STYLE_U32,
+  POSITION,
+  OVERFLOW,
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 
 // M874: sticky side-band scroll integration in runtime (M845 layout meta x
 // M846 two-sided scroll math). Displacements are paint-only: base LayoutBox

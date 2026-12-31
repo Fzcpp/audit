@@ -5,10 +5,12 @@ import {
   RENDER_KIND,
   INSTANCE_STRIDE_FLOATS,
   INSTANCE_ATTRIBS,
+} from '../../src/air-contracts/index.mjs';
+import {
   createStyleRecord,
   writeStyleF32,
   STYLE_U32,
-} from '../../src/air-contracts/index.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import {
   OBJECT_FIT,
   buildRenderPlan,

@@ -31,7 +31,7 @@ import {
   UNIT,
   readStyleF32,
   readStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 
 const WS_NAMES = ['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line'];
 const VP1000 = { width: 1000, height: 900, dpr: 1 };

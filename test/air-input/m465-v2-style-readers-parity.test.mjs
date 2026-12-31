@@ -13,7 +13,7 @@ import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {
   DISPLAY, OVERFLOW, POINTER_EVENTS, POSITION, STYLE_U32, VISIBILITY,
   createStyleRecord, writeStyleF32, writeStyleI32, writeStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS, STYLE_V2_KIND, STYLE_V2_REV1_WORD, STYLE_V2_WORD,
   encodeStyleRecordV2,

@@ -21,7 +21,7 @@ import {
   AUX_NONE,
   createStyleRecord,
   readStyleU32,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import {
   STYLE_V2_ENUM,
   STYLE_V2_UNIT,

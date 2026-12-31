@@ -15,7 +15,7 @@ import {
   writeStyleU32,
   STYLE_U32,
   UNIT,
-} from '../../src/air-contracts/style-contract.mjs';
+} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import * as query from '../../src/air-svg/svg-query.mjs';
 
 const WASM_URL = new URL(
