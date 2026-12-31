@@ -426,7 +426,7 @@ test('跨模块映射（M282）：render-plan-core 覆盖 air-runtime render-pla
 
 test('跨模块映射（M282）：统一核心命名空间适配器（hit/svg/style-core）追加各自 *-kernel 测试目录的适配器/输入 staging 测试【代码实证】', () => {
   const cases = [
-    ['src/air-input/hit-core-adapter.mjs', 'air-input', join('test', 'air-hit-kernel', 'production-adapter-parity.test.mjs')],
+    ['src/air-input/hit-core-adapter.mjs', 'air-input', join('test', 'air-kernel-core', 's5-7b-adapters-abi5.test.mjs')],
     ['src/air-svg/svg-core-adapter.mjs', 'air-svg', join('test', 'air-svg-kernel', 'parity.test.mjs')],
     ['src/air-style/style-core-adapter.mjs', 'air-style', join('test', 'air-style-kernel', 'input-staging.test.mjs')],
   ];

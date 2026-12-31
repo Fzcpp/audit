@@ -75,7 +75,7 @@ M282 审计 `CRATE_TEST_MAP`（11 个 crate 与 `crates/` 目录逐项一致、C
 | `src/air-kernel-core/handoff-segments.mjs` | `air-kernel-bridge/handoff-segments.test.mjs`、`air-layout/handoff-segments.test.mjs` | 默认跑 `test/air-kernel-core/**`；追加直接 import 该注册表客户端的 bridge/layout handoff 测试 |
 | `src/air-runtime/render-plan-core.mjs` | `air-assembly/m266-render-plan-mode.test.mjs` | 默认跑 `test/air-runtime/**`（含 `render-plan-core.test.mjs` / `render-plan-core-runtime.test.mjs`）；追加 assembly `renderPlanMode` 消费方 |
 | `src/air-runtime/anim-kernel-adapter.mjs` | `air-anim-kernel/adapter.test.mjs` | 默认跑 `test/air-runtime/**`；追加 anim kernel 生产适配器测试 |
-| `src/air-input/hit-core-adapter.mjs` | `air-hit-kernel/production-adapter-parity.test.mjs` | 统一核心 hit 命名空间生产适配器测试 |
+| `src/air-input/hit-core-adapter.mjs` | `air-kernel-core/s5-7b-adapters-abi5.test.mjs` | 统一核心 ABI5 适配器（含 hit）测试 |
 | `src/air-svg/svg-core-adapter.mjs` | `air-svg-kernel/parity.test.mjs` | 统一核心 svg 命名空间生产适配器测试 |
 | `src/air-style/style-core-adapter.mjs` | `air-style-kernel/input-staging.test.mjs` | 样式内核 input staging 消费测试 |
 | `src/air-style/kernel-common.mjs`、`src/air-style/kernel-resolver.mjs` | `air-assembly/m260-style-kernel-mode.test.mjs` | 默认跑 `test/air-style/**`（含 `kernel-*.test.mjs`）；追加 assembly styleKernelMode 消费方 |
