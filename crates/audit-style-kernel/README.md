@@ -602,6 +602,9 @@ bit):
 | `values-parse` | 26 | 29 | `dist-values-parse/audit_style_kernel.wasm` |
 | `inline-parse` | 26 | 29 | `dist-inline-parse/audit_style_kernel.wasm` |
 | `clip-geometry-box` | 18 | 21 | `dist-clip-geometry-box/audit_style_kernel.wasm` |
+| `values-parse-ext` | 35 | 38 | (not committed; build on demand) |
+| `inline-parse-ext` | 29 | 32 | (not committed; build on demand) |
+| `values-parse-ext,inline-parse-ext` | 49 | 52 | `dist-values-ext/audit_style_kernel.wasm` |
 
 Exports (stateless, thread-local last-program / last-error slot; the input
 selector text is borrowed from the shared `audit-arena` Style slot window
@@ -921,6 +924,65 @@ Rust callers/tests use the pointer/usize analogues
 over the committed `dist-inline-parse` wasm, no cargo needed; the JS oracle
 `style.mjs` / `style-grammar.mjs` is imported in the test only and drives a
 >= 80-case generated + hand-written differential corpus).
+
+### Extended values parse + inline serialization (`values-parse-ext` / `inline-parse-ext`, default off, M537)
+
+Cargo features `values-parse-ext = ["values-parse"]` and
+`inline-parse-ext = ["inline-parse"]` (default features stay empty; existing
+feature definitions are byte-identical) add 12 new wasm exports for high-value
+CSS parsers whose logic already existed in `src/values.rs` / `src/inline.rs`
+but had no wasm export surface, so JS callers can drop the JS
+`values.mjs` / `serializeEntries` re-implementations (ADR-030 heavy Rust,
+light JS). Implementation: `src/values_ext.rs` + `src/inline_ext.rs` +
+cfg-gated `src/abi.rs` arms appended end-of-file; the JS oracle files and the
+JS adapter (`src/air-style/value-core-adapter.mjs`) are untouched (follow-up
+mission wires them).
+
+**Full contract: `crates/audit-style-kernel/ABI.md`** (exact word offsets,
+unit/keyword/timing codes, strides, status codes and string buffer lifetime
+for every export). Summary:
+
+`values-parse-ext` (+9 `air_style_value_parse_*` exports; shares the
+`values-parse` input staging, result buffer `air_style_value_result_ptr/
+count/stride`, text buffer `air_style_value_text_ptr/len` and
+`air_style_value_error_code`; status codes `0` ok / `1` empty / `2` invalid
+CSS / `3` bad UTF-8 / `4` limit / `11` OOB / `12` misaligned):
+
+| export | stride (bytes = words) | record |
+| --- | --- | --- |
+| `air_style_value_parse_shadow_list` | 40 = 10 | offsetX/Y, blur, spread, rgba f32 x4, inset flag, 0 |
+| `air_style_value_parse_font_style` | 16 = 4 | kind (1 normal / 2 italic / 3 oblique), hasAngle, angleDegrees f32, 0 |
+| `air_style_value_parse_gradient` | 1184 = 296 | 8 header words + 32 stop slots x 9 (color rgba f32 x4, pos kind, fraction/len f32, unit, calc off/len); max 32 stops |
+| `air_style_value_parse_object_position` | 48 = 12 | x kind/kw/val/unit/text off/len + y kind/kw/val/unit/text off/len |
+| `air_style_value_parse_background_position` | 48 = 12 per layer | same position record per comma layer; canonical text at offset 0 |
+| `air_style_value_parse_background_size` | 48 = 12 per layer | layer kind (cover/contain/explicit), width kind/val/unit, height kind/val/unit, layer text off/len, 0,0,0 |
+| `air_style_value_parse_clip_path` | 2496 = 624 | 16-word header + 12 ClipLength (4 words) + 6 ClipValue (8 words) + 64 points x 8 words; geometry-box codes 1..5 match M514/M519; max 64 vertices |
+| `air_style_value_parse_animation_shorthand` | 64 = 16 per record | name off/len, duration/delay f32, timing off/len, iter kind/count, direction off/len, fill off/len, play-state off/len, timing kind, 0 |
+| `air_style_value_parse_transition_shorthand` | 48 = 12 per record | property off/len, duration/delay f32, timing off/len, timing kind, reserved x5 |
+
+`inline-parse-ext` (+3 exports): `air_style_inline_serialize_entries() ->
+status` serializes the current thread-local inline entry list with
+`inline::serialize_entries` (including the 9-longhand `background` shorthand
+synthesis) into the thread-local UTF-8 result buffer; result accessors
+`air_style_inline_serialize_result_ptr()` / `air_style_inline_serialize_result_len()`
+(`0` / `0` = empty string `''`; valid until the next inline call). No
+`air_style_inline_set_entries` export: `_replaceEntries` is implemented in JS
+as `air_style_inline_parse_css_text(0, 0)` + one
+`air_style_inline_set_property` per entry (shorthand expansion and longhand
+validation stay in the kernel) followed by `serialize_entries` for the
+same-value check.
+
+Export counts (all 0 imports, ABI version 1): `values-parse-ext` alone 35 /
+38, `inline-parse-ext` alone 29 / 32, both together **49 / 52**
+(`dist-values-ext/audit_style_kernel.wasm`). `core_embed::
+ABI_FUNCTION_EXPORT_COUNT` adds `+9` / `+3`; `tests/core_embed.rs` and
+`tests/clip_geometry_box.rs` count formulas were extended additively (M537
+scope extensions approved by the tower). Default and every pre-existing
+committed dist stay byte-unchanged.
+
+Tests: `crates/audit-style-kernel/tests/values_ext.rs` (41 integration
+tests: every new export on valid inputs, statuses 1/2/4/11/12, limit caps,
+string arena decode, fail-closed buffer reset, thread-local isolation).
 
 ### Clip geometry-box parsing (`clip-geometry-box` feature, default off, M514/M519)
 
@@ -1343,6 +1405,8 @@ CARGO_TARGET_DIR=target cargo build --release --offline --locked --features inli
 cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-inline-parse/audit_style_kernel.wasm
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --features clip-geometry-box --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-clip-geometry-box/audit_style_kernel.wasm
+CARGO_TARGET_DIR=target cargo build --release --offline --locked --features values-parse-ext,inline-parse-ext --target wasm32-unknown-unknown
+cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-values-ext/audit_style_kernel.wasm
 cd ../..
 node --test test/air-style-kernel/*.test.mjs
 node --test test/air-style/selector-parse-rust-parity.test.mjs test/air-vnode/query-selector-parse-rust-parity.test.mjs
@@ -2062,6 +2126,28 @@ node --test test/air-style/selector-parse-rust-parity.test.mjs test/air-vnode/qu
   with error `1` or dropping the px term. Differential probes across ~140
   grad-angle / background-shorthand / pxTerm inputs against the JS oracle
   report zero record/side-table mismatches.
+
+- M537 wasm artifact (extended values parse + inline serialization ABI
+  slice): adding the default-off `values-parse-ext = ["values-parse"]` /
+  `inline-parse-ext = ["inline-parse"]` features plus `src/values_ext.rs`,
+  `src/inline_ext.rs` and cfg-gated `src/abi.rs` / `src/core_embed.rs`
+  additions does not shift any existing committed dist (all pre-existing
+  `dist*` directories show zero git diff; the new source is append-only and
+  feature-gated). New artifact:
+  - `dist-values-ext/audit_style_kernel.wasm` (new, M537):
+    `--features values-parse-ext,inline-parse-ext`, 837,486 B, sha256
+    `be3e598d5eb299ea0be2185cb52f1a555e7ce58b2cc220131775bea9dff594f9`,
+    0 imports, 52 exports (`memory`, 49 `air_style_*` = 15 default + 11
+    `air_style_value_*` + 11 `air_style_inline_*` + 9
+    `air_style_value_parse_*` + 3 `air_style_inline_serialize_*`,
+    `__data_end`, `__heap_base`), ABI version 1. Built in the M537 `wt-537`
+    worktree from the rebased source (embedded source paths carry `wt-537`);
+    a rebuild from another worktree path differs only in those embedded path
+    strings and Cargo metadata.
+  - Core rebuild not needed for this slice (out of scope, reported):
+    `crates/audit-core` does not enable either feature; wiring the JS
+    value-core-adapter / inline-core-adapter to the new exports is the
+    follow-up JS adapter mission.
 
 Honest limits: this is a Node/wasm parity slice only — no browser Chrome
 profiling, no WX L3/L4 run, no incremental dirty/expansion semantics, no

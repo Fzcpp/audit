@@ -35,9 +35,9 @@ use crate::abi;
 /// Number of `air_style_*` functions exported by the standalone wasm module
 /// for the active Cargo feature set (default 15; `content-info` +3;
 /// `abi-v3` +2; `selector-parse` +8; `selector-query` +5; `values-parse`
-/// +11; `inline-parse` +11; `clip-geometry-box` +2). The other 3 module
-/// exports (`memory`, `__data_end`, `__heap_base`) are emitted by the wasm
-/// linker.
+/// +11; `inline-parse` +11; `clip-geometry-box` +2; `values-parse-ext` +9;
+/// `inline-parse-ext` +3). The other 3 module exports (`memory`,
+/// `__data_end`, `__heap_base`) are emitted by the wasm linker.
 pub const ABI_FUNCTION_EXPORT_COUNT: usize = 15
     + if cfg!(feature = "content-info") { 3 } else { 0 }
     + if cfg!(feature = "abi-v3") { 2 } else { 0 }
@@ -45,7 +45,9 @@ pub const ABI_FUNCTION_EXPORT_COUNT: usize = 15
     + if cfg!(feature = "selector-query") { 5 } else { 0 }
     + if cfg!(feature = "values-parse") { 11 } else { 0 }
     + if cfg!(feature = "inline-parse") { 11 } else { 0 }
-    + if cfg!(feature = "clip-geometry-box") { 2 } else { 0 };
+    + if cfg!(feature = "clip-geometry-box") { 2 } else { 0 }
+    + if cfg!(feature = "values-parse-ext") { 9 } else { 0 }
+    + if cfg!(feature = "inline-parse-ext") { 3 } else { 0 };
 
 const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
     const BASE: [&'static str; 15] = [
@@ -118,6 +120,22 @@ const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
         "air_style_clip_refbox_map_len",
         "air_style_clip_refbox_map_ptr",
     ];
+    const VALUES_PARSE_EXT: [&'static str; 9] = [
+        "air_style_value_parse_shadow_list",
+        "air_style_value_parse_font_style",
+        "air_style_value_parse_gradient",
+        "air_style_value_parse_object_position",
+        "air_style_value_parse_background_position",
+        "air_style_value_parse_background_size",
+        "air_style_value_parse_clip_path",
+        "air_style_value_parse_animation_shorthand",
+        "air_style_value_parse_transition_shorthand",
+    ];
+    const INLINE_PARSE_EXT: [&'static str; 3] = [
+        "air_style_inline_serialize_entries",
+        "air_style_inline_serialize_result_ptr",
+        "air_style_inline_serialize_result_len",
+    ];
     let mut out = [""; N];
     let mut n = 0usize;
     let mut i = 0usize;
@@ -182,6 +200,22 @@ const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
             i += 1;
         }
     }
+    if cfg!(feature = "values-parse-ext") {
+        let mut i = 0usize;
+        while i < VALUES_PARSE_EXT.len() {
+            out[n] = VALUES_PARSE_EXT[i];
+            n += 1;
+            i += 1;
+        }
+    }
+    if cfg!(feature = "inline-parse-ext") {
+        let mut i = 0usize;
+        while i < INLINE_PARSE_EXT.len() {
+            out[n] = INLINE_PARSE_EXT[i];
+            n += 1;
+            i += 1;
+        }
+    }
     out
 }
 
@@ -235,6 +269,8 @@ pub fn init() {
     abi::values_touch_state();
     #[cfg(feature = "inline-parse")]
     abi::inline_touch_state();
+    #[cfg(feature = "inline-parse-ext")]
+    abi::inline_ext_touch_state();
     force_link();
 }
 
@@ -341,6 +377,30 @@ pub fn force_link() {
         let extra: [usize; 2] = [
             abi::air_style_clip_refbox_map_len as *const () as usize,
             abi::air_style_clip_refbox_map_ptr as *const () as usize,
+        ];
+        let _ = core::hint::black_box(extra);
+    }
+    #[cfg(feature = "values-parse-ext")]
+    {
+        let extra: [usize; 9] = [
+            abi::air_style_value_parse_shadow_list as *const () as usize,
+            abi::air_style_value_parse_font_style as *const () as usize,
+            abi::air_style_value_parse_gradient as *const () as usize,
+            abi::air_style_value_parse_object_position as *const () as usize,
+            abi::air_style_value_parse_background_position as *const () as usize,
+            abi::air_style_value_parse_background_size as *const () as usize,
+            abi::air_style_value_parse_clip_path as *const () as usize,
+            abi::air_style_value_parse_animation_shorthand as *const () as usize,
+            abi::air_style_value_parse_transition_shorthand as *const () as usize,
+        ];
+        let _ = core::hint::black_box(extra);
+    }
+    #[cfg(feature = "inline-parse-ext")]
+    {
+        let extra: [usize; 3] = [
+            abi::air_style_inline_serialize_entries as *const () as usize,
+            abi::air_style_inline_serialize_result_ptr as *const () as usize,
+            abi::air_style_inline_serialize_result_len as *const () as usize,
         ];
         let _ = core::hint::black_box(extra);
     }

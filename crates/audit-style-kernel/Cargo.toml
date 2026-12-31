@@ -67,6 +67,22 @@ inline-parse = []
 # functions with the feature on and stays 15 with it off). Off by default
 # so the existing committed dists stay byte-identical.
 clip-geometry-box = []
+# M537: extended values parse slice — adds the 9 `air_style_value_parse_*`
+# exports (shadow_list, font_style, gradient, object_position,
+# background_position, background_size, clip_path, animation_shorthand,
+# transition_shorthand) backed by `src/values_ext.rs`, sharing the
+# `values-parse` result/text buffers and accessors. Implies `values-parse`;
+# off by default so every existing committed dist stays byte-identical
+# (values-parse-ext alone is 20 functions / 23 wasm exports; combined with
+# inline-parse-ext 31 / 34).
+values-parse-ext = ["values-parse"]
+# M537: inline serialization slice — adds the 3
+# `air_style_inline_serialize_*` exports (serialize_entries,
+# serialize_result_ptr, serialize_result_len) backed by `src/inline_ext.rs`
+# (`inline::serialize_entries` over the thread-local inline entries). Implies
+# `inline-parse`; off by default so every existing committed dist stays
+# byte-identical (inline-parse-ext alone is 14 functions / 17 wasm exports).
+inline-parse-ext = ["inline-parse"]
 
 [lib]
 name = "audit_style_kernel"
