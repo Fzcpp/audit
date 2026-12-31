@@ -740,6 +740,36 @@ function hasExplicitLayoutBinding(rest) {
   return false;
 }
 
+// Opt-out sentinel for fail-closed tests: pass `...NO_DEFAULT_UNIFIED_CORE`
+// when the test asserts construction fails without a unified core. The harness
+// strips the flag before forwarding options so the real assembly receives no
+// layout/core binding at all and throws its documented typed error.
+export const NO_DEFAULT_UNIFIED_CORE = Object.freeze({ noDefaultUnifiedCore: true });
+const NO_DEFAULT_UNIFIED_CORE_KEY = 'noDefaultUnifiedCore';
+
+function wantsDefaultUnifiedCore(options) {
+  try {
+    return options[NO_DEFAULT_UNIFIED_CORE_KEY] !== true;
+  } catch (_flagReadError) {
+    return true;
+  }
+}
+
+function stripHarnessFlags(options) {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) return options;
+  if (!Object.prototype.hasOwnProperty.call(options, NO_DEFAULT_UNIFIED_CORE_KEY)) return options;
+  const copy = {};
+  for (const key of Object.keys(options)) {
+    if (key === NO_DEFAULT_UNIFIED_CORE_KEY) continue;
+    try {
+      copy[key] = options[key];
+    } catch (_optionReadError) {
+      return options;
+    }
+  }
+  return copy;
+}
+
 // M273: the legacy 0.5em/1.2em deterministic metric fallback is gone; assembly tests
 // that only pass shaper bytes get a baked FontAsset covering the code points in their
 // markup. Metrics mirror the old legacy fallback geometry (0.5em advance, 0.8em/0.2em
@@ -825,37 +855,39 @@ function shouldInjectDefaultTestFontAsset(options) {
 
 export function createAir1RuntimeAssembly(options = {}) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) return createRealAir1RuntimeAssembly(options);
+  const normalizedOptions = stripHarnessFlags(options);
+  const injectDefaultUnifiedCore = wantsDefaultUnifiedCore(options);
   let precompiledRules;
   let cssTexts;
   let html;
   let doc;
   try {
-    precompiledRules = options.precompiledRules;
-    cssTexts = options.cssTexts;
-    html = options.html;
-    doc = options.doc;
+    precompiledRules = normalizedOptions.precompiledRules;
+    cssTexts = normalizedOptions.cssTexts;
+    html = normalizedOptions.html;
+    doc = normalizedOptions.doc;
   } catch {
-    return createRealAir1RuntimeAssembly(options);
+    return createRealAir1RuntimeAssembly(normalizedOptions);
   }
   if (cssTexts !== undefined && cssTexts !== null) {
     if (!Array.isArray(cssTexts) || !cssTexts.every((entry) => typeof entry === 'string')) {
-      return createRealAir1RuntimeAssembly(options);
+      return createRealAir1RuntimeAssembly(normalizedOptions);
     }
   }
   if (precompiledRules !== undefined) {
     const restPre = {};
-    for (const key of Object.keys(options)) {
+    for (const key of Object.keys(normalizedOptions)) {
       try {
-        restPre[key] = options[key];
+        restPre[key] = normalizedOptions[key];
       } catch {
-        return createRealAir1RuntimeAssembly(options);
+        return createRealAir1RuntimeAssembly(normalizedOptions);
       }
     }
-    if (shouldInjectDefaultTestFontAsset(options)) {
+    if (shouldInjectDefaultTestFontAsset(normalizedOptions)) {
       const defaultAsset = defaultTestFontAssetFor([html, cssTexts, doc]);
       if (defaultAsset) restPre.fontAsset = defaultAsset;
     }
-    if (!hasExplicitLayoutBinding(restPre)) {
+    if (injectDefaultUnifiedCore && !hasExplicitLayoutBinding(restPre)) {
       restPre.unifiedCore = defaultUnifiedCoreBinding();
     }
     if (restPre.precompiledRules !== null && !(restPre.precompiledRules instanceof Uint8Array)) {
@@ -872,19 +904,19 @@ export function createAir1RuntimeAssembly(options = {}) {
     ? bakeCssTextsToPrecompiledTable(texts)
     : { bytes: encodePrecompiledRules({ version: 1, rules: [] }), keyframes: [] };
   const rest = {};
-  for (const key of Object.keys(options)) {
+  for (const key of Object.keys(normalizedOptions)) {
     if (key === 'cssTexts' || key === 'precompiledRules') continue;
     try {
-      rest[key] = options[key];
+      rest[key] = normalizedOptions[key];
     } catch {
-      return createRealAir1RuntimeAssembly(options);
+      return createRealAir1RuntimeAssembly(normalizedOptions);
     }
   }
-  if (shouldInjectDefaultTestFontAsset(options)) {
+  if (shouldInjectDefaultTestFontAsset(normalizedOptions)) {
     const defaultAsset = defaultTestFontAssetFor([html, texts, doc]);
     if (defaultAsset) rest.fontAsset = defaultAsset;
   }
-  if (!hasExplicitLayoutBinding(rest)) {
+  if (injectDefaultUnifiedCore && !hasExplicitLayoutBinding(rest)) {
     rest.unifiedCore = defaultUnifiedCoreBinding();
   }
   if (baked.keyframes.length > 0 && rest.keyframesOf === undefined && rest.getKeyframes === undefined) {

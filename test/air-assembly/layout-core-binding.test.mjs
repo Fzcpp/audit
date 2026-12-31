@@ -22,6 +22,7 @@ import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-ru
 import {
   createFakePlatform,
   createMockGL2,
+  NO_DEFAULT_UNIFIED_CORE,
   readFontShaperWasm,
   readLayoutWasm,
 } from './helpers.mjs';
@@ -440,6 +441,7 @@ test('M132 kernel-only default path: dist-v5 unified core renders without fetche
   try {
     assert.throws(
       () => createAir1RuntimeAssembly({
+        ...NO_DEFAULT_UNIFIED_CORE,
         platform,
         shaperWasmBytes: FONT_WASM,
         html: BOX_HTML,

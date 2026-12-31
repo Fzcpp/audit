@@ -7,6 +7,9 @@ import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
 import { createAssemblyFontEngine } from '../../src/air-assembly/font-engine.mjs';
 import {
   FONT_CORE_ABI_VERSION,
+  FONT_CORE_CAPABILITY,
+  FONT_CORE_KNOWN_CAPABILITIES,
+  FONT_CORE_REQUIRED_FUNCTIONS,
   FontCoreAdapterError,
   FONT_CORE_ERROR,
   isFontCoreAdapter,
@@ -31,13 +34,28 @@ test('M171 createAssemblyFontEngine wires shaperExports through the canonical fo
   try {
     assert.ok(engine.shaper instanceof AirFontShaper);
     assert.equal(isFontCoreAdapter(engine.shaper.adapter), true, 'shaper is backed by the canonical adapter');
-    assert.equal(engine.shaper.adapter.mode, 'standalone');
+    // The retired standalone audit_font_shaper.wasm is gone; the shaper fixture
+    // is the committed dist-v5 unified core, which advertises ABI 5 and the full
+    // capability mask, so the canonical adapter binds it in unified-core mode.
+    assert.equal(engine.shaper.adapter.mode, 'unified-core');
+    assert.equal(engine.shaper.adapter.coreAbiVersion, FONT_CORE_ABI_VERSION);
+    assert.equal(engine.shaper.adapter.capabilities, FONT_CORE_KNOWN_CAPABILITIES);
+    assert.equal(engine.shaper.adapter.hasCapability(FONT_CORE_CAPABILITY.FONT), true);
     assert.equal(engine.shaper.adapter.exports, exportsObj, 'adapter wraps the injected exports table');
     assert.equal(engine.shaper.adapter.memory, exportsObj.memory);
     assert.equal(engine.shaper.exports, exportsObj);
     assert.equal(engine.shaper.memory, exportsObj.memory);
+    for (const name of FONT_CORE_REQUIRED_FUNCTIONS) {
+      assert.equal(typeof exportsObj[name], 'function', `unified core exports ${name}`);
+    }
     const advance = engine.shaper.getAdvance({ family: 'TestSans', sizePx: 20 }, 65);
     assert.ok(Math.abs(advance - 12) < 1e-3, `expected A advance 12px, got ${advance}`);
+    const metrics = engine.shaper.getMetrics({ family: 'TestSans', sizePx: 20 });
+    assert.equal(metrics.unitsPerEm, 1000);
+    assert.equal(metrics.ascent, 16);
+    assert.equal(metrics.descent, 4);
+    const kern = engine.shaper.getKern({ family: 'TestSans', sizePx: 20 }, 65, 86);
+    assert.ok(Math.abs(kern - (-1)) < 1e-3, `expected AV kern -1px, got ${kern}`);
   } finally {
     engine.dispose();
   }
