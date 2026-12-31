@@ -735,6 +735,63 @@ export function clearGroupBoundsKernel() {
   return setGroupBoundsKernel(null);
 }
 
+// Ambient default binding: production boots (air-web-boot / air-assembly)
+// install the unified core into the value-core adapter provider; the abi-v13
+// group-bounds exports live on that same exports table. Resolve a binding
+// from the ambient provider only when the core carries the complete
+// group-bounds surface (all required exports plus the staging helper and wasm
+// memory), cached per exports table. Returns `null` when no usable unified
+// core is available so callers keep the documented `groupBoundsKernel: null`
+// pure-JS contract; once bound, kernel faults stay fail-closed.
+const AMBIENT_GROUP_BOUNDS_KERNELS = new WeakMap();
+const GROUP_BOUNDS_KERNEL_SURFACE_EXPORTS = Object.freeze([
+  ...GROUP_BOUNDS_KERNEL_REQUIRED_EXPORTS,
+  GROUP_BOUNDS_KERNEL_STAGING_EXPORT,
+]);
+
+function exportsCarryGroupBoundsSurface(exportsObj, memory) {
+  if (!exportsObj || typeof exportsObj !== 'object') return false;
+  if (!memory || typeof memory !== 'object' || !memory.buffer) return false;
+  for (const name of GROUP_BOUNDS_KERNEL_SURFACE_EXPORTS) {
+    if (typeof exportsObj[name] !== 'function') return false;
+  }
+  return true;
+}
+
+/**
+ * Resolve the default group bounds kernel binding from the ambient unified
+ * core (the value-core adapter provider installed by the assembly/boot path).
+ * Returns a `{ exports, memory }` binding when the ambient core exposes the
+ * complete abi-v13 group-bounds surface, or `null` when no ambient core is
+ * available or it lacks that surface (callers keep the documented
+ * `groupBoundsKernel: null` pure-JS contract).
+ */
+export function resolveDefaultGroupBoundsKernel() {
+  let adapter = null;
+  try {
+    adapter = resolveValueCoreAdapter();
+  } catch {
+    return null;
+  }
+  if (adapter === null || adapter === undefined) return null;
+  let exportsObj;
+  let memory;
+  try {
+    exportsObj = adapter.exports;
+    memory = adapter.memory;
+  } catch {
+    return null;
+  }
+  if (!exportsObj || typeof exportsObj !== 'object') return null;
+  const cached = AMBIENT_GROUP_BOUNDS_KERNELS.get(exportsObj);
+  if (cached !== undefined) return cached;
+  const binding = exportsCarryGroupBoundsSurface(exportsObj, memory)
+    ? { exports: exportsObj, memory }
+    : null;
+  AMBIENT_GROUP_BOUNDS_KERNELS.set(exportsObj, binding);
+  return binding;
+}
+
 // Resolve the active kernel binding: an explicit `{ groupBoundsKernel }` option
 // wins over the module provider. `{ groupBoundsKernel: null }` (or
 // `undefined`) explicitly disables the module provider for that call and
