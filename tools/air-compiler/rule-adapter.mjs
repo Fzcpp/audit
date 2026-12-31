@@ -39,7 +39,8 @@
  *     the resolver reads `{ prop, value, important }`. `raw` -> `value` for
  *     every kind (the faithful carrier), re-appending ` !important` when the
  *     boolean is set and the raw text does not already carry it. Color values
- *     are passed through verbatim: runtime `values.mjs parseColor` natively
+ *     are passed through verbatim: the Rust value kernel parser reached via
+ *     `value-core-adapter.mjs parseColor` natively
  *     parses hex, named colors, `rgb()`/`rgba()`, `hsl()`/`hsla()`, `hwb()`,
  *     `lab()`, `lch()`, `oklab()`, `oklch()`, `color(srgb ...)` and
  *     `color-mix(in srgb|srgb-linear, ...)`, so the compiler's 8-bit
@@ -199,8 +200,9 @@ export function parseResolverSelectorList(selectorText, options) {
   }
 }
 
-// Legacy predicate identifying CSS Color 4 color function syntax. Runtime
-// `values.mjs parseColor` now parses all of these natively (hsl/hsla/hwb/lab/
+// Legacy predicate identifying CSS Color 4 color function syntax. The Rust
+// value kernel parser reached via `value-core-adapter.mjs parseColor` now
+// parses all of these natively (hsl/hsla/hwb/lab/
 // lch/oklab/oklch/color/color-mix), so the adapter no longer rewrites them to
 // rgb() text; the export is retained for existing callers.
 const COLOR_FUNCTION_RE = /^(?:color-mix|hsl|hsla|lab|lch|oklch|oklab|color|hwb)\s*\(/i;
