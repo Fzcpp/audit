@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { createResolverLayoutHooks } from '../../src/air-assembly/layout-options.mjs';
 import {
   createInlineCoreAdapter,
@@ -46,11 +46,10 @@ function decls(selector, pairs, order = 0) {
 
 function setup(html, rules) {
   const doc = buildDocumentFromHtml(html);
-  const resolver = new StyleResolver({});
-  resolver.setRules(rules);
+  const resolver = createKernelTestHarness(rules);
   resolver.resolveTree(doc.documentElement, { viewport: VP });
   const hooks = createResolverLayoutHooks(resolver, { viewport: VP });
-  return { doc, hooks };
+  return { doc, hooks, resolver };
 }
 
 function findByClass(node, cls) {

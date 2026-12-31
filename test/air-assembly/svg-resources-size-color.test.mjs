@@ -12,7 +12,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import { StyleResolver } from '../../src/air-style/index.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
 import {
   SVG_PAGE_BASE,
@@ -20,11 +20,35 @@ import {
   normalizeSvgOptions,
 } from '../../src/air-assembly/svg-resources.mjs';
 import { installSvgCoreForTest } from './real-core-test-helper.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import fs from 'node:fs';
 
 // M214/M318: createAssemblySvgResources -> registry -> serializer route
 // through the unified core `air_svg_*` namespace; bind the committed dist-v3
 // core like boot.mjs (no JS serializer fallback exists).
 installSvgCoreForTest();
+
+// Kernel-only CSSOM: inline-style signatures route through the inline core
+// adapter provider; bind it to the same committed dist-v5 core.
+const SVG_INLINE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(fs.readFileSync(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  ))),
+  {},
+).exports;
+const SVG_INLINE_CORE_ADAPTER = createInlineCoreAdapter({
+  exports: SVG_INLINE_CORE_EXPORTS,
+  memory: SVG_INLINE_CORE_EXPORTS.memory,
+});
+const priorInlineProvider = getInlineCoreAdapterProvider();
+setInlineCoreAdapterProvider(SVG_INLINE_CORE_ADAPTER);
+test.after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+});
 
 function markupOf(dataUrl) {
   return decodeURIComponent(dataUrl.slice('data:image/svg+xml;charset=utf-8,'.length));
@@ -145,28 +169,29 @@ test('M1374 size: definite CSS width upscales a viewBox-only svg (never downscal
 });
 
 test('M1374 size: stylesheet CSS width via resolver upscales; CSS height-only keeps viewBox size', async () => {
-  const resolver = new StyleResolver();
-  resolver.setRules([{ selector: '.logo', declarations: { width: '128px' } }]);
+  const resolver = createKernelTestHarness([{ selector: '.logo', declarations: { width: '128px' } }]);
   const wide = buildLoader(
     '<svg class="logo" viewBox="0 0 64 32"><path d="M1 1h5" fill="#f00"/></svg>',
     { styleResolver: resolver },
   );
   try {
+    wide.doc.documentElement && resolver.resolveTree(wide.doc.documentElement, { viewport: { width: 300, height: 200 } });
     await wide.loader.load();
     const [entry] = entriesOf(wide.loader);
     assert.equal(entry.width, 128);
     assert.equal(entry.height, 64);
   } finally {
     wide.loader.dispose();
+    resolver.dispose();
   }
 
-  const resolver2 = new StyleResolver();
-  resolver2.setRules([{ selector: '.tall', declarations: { height: '128px' } }]);
+  const resolver2 = createKernelTestHarness([{ selector: '.tall', declarations: { height: '128px' } }]);
   const tall = buildLoader(
     '<svg class="tall" viewBox="0 0 64 32"><path d="M1 1h5" fill="#f00"/></svg>',
     { styleResolver: resolver2 },
   );
   try {
+    tall.doc.documentElement && resolver2.resolveTree(tall.doc.documentElement, { viewport: { width: 300, height: 200 } });
     await tall.loader.load();
     const [entry] = entriesOf(tall.loader);
     // svgCssWidthPxOf only reads `width`: a height-only declaration
@@ -175,6 +200,7 @@ test('M1374 size: stylesheet CSS width via resolver upscales; CSS height-only ke
     assert.equal(entry.height, 32);
   } finally {
     tall.loader.dispose();
+    resolver2.dispose();
   }
 });
 

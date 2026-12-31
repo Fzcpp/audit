@@ -2,7 +2,6 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import { StyleResolver } from '../../src/air-style/index.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,
@@ -129,16 +128,20 @@ test('M982 assembly: inline style fill:none over fill="blue" reaches the decoder
   loader.dispose();
 });
 
-test('M982 assembly: StyleResolver fill:none + vector-effect reach the decoder markup', async () => {
+test('M982 assembly: resolved fill:none + vector-effect reach the decoder markup', async () => {
   const doc = createVirtualDocument();
   const host = doc.createElement('div');
   host.innerHTML = '<svg viewBox="0 0 10 10"><path class="i" d="M0 0L10 0" fill="blue" stroke="red" stroke-width="1"/></svg>';
   doc.body.appendChild(host);
-  const resolver = new StyleResolver();
-  resolver.setRules([{
-    selector: '.i',
-    declarations: { fill: 'none', 'vector-effect': 'non-scaling-stroke', 'stroke-width': '1' },
-  }]);
+  // The style kernel StyleRecord v2 carries no SVG presentation paint slots
+  // (fill / stroke / vector-effect); the registry consumes resolved SVG paint
+  // through the documented plain-object `resolveNode(node)` channel.
+  const resolvedPaints = new Map();
+  const resolver = {
+    resolveNode: (node) => resolvedPaints.get(node) || null,
+  };
+  const path = doc.querySelector ? doc.querySelector('.i') : host.firstChild.firstChild;
+  resolvedPaints.set(path, { fill: 'none', 'vector-effect': 'non-scaling-stroke', 'stroke-width': '1' });
   const decoder = capturingDecoder();
   const loader = createAssemblySvgResources({
     doc,
