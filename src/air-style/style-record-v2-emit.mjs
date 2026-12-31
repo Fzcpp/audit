@@ -1372,9 +1372,9 @@ function transformRowFromResolved(resolved, computedBox, ctx) {
 function clipRefBoxForShape(shape, bag, ctx) {
   const base = ctx.refBox;
   const keyword = shape && typeof shape.refBox === 'string' ? shape.refBox.trim().toLowerCase() : '';
-  const useBorder = keyword === 'padding-box' || keyword === 'content-box' || keyword === 'fill-box';
-  const usePadding = keyword === 'content-box' || keyword === 'fill-box';
-  if (!useBorder && !usePadding) return base;
+  const useBorder = keyword === 'padding-box' || keyword === 'content-box';
+  const usePadding = keyword === 'content-box';
+  if (!useBorder) return base;
   const side = (value) => {
     const n = Number(value);
     return Number.isFinite(n) && n > 0 ? n : 0;

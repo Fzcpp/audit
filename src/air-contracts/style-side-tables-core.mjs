@@ -647,6 +647,15 @@ export function setClipShapeRefBoxMeta(tables, rowId, keyword) {
     byRow = new Map();
     CLIP_SHAPE_REFBOX_META.set(tables, byRow);
   }
+  const existing = byRow.get(rowId);
+  if (existing !== undefined && existing !== low) {
+    // Two nodes with different geometry boxes interned to the same row id
+    // (identical UST1 row fields); the keyword is ambiguous, so decode falls
+    // back to the default border-box instead of guessing.
+    byRow.set(rowId, null);
+    return false;
+  }
+  if (existing === null) return false;
   byRow.set(rowId, low);
   return true;
 }
