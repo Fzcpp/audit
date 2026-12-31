@@ -3,13 +3,13 @@
  *
  * `StyleResolver#getBoxExtras` returns the parsed `clip-path` as a structured
  * record whose lengths stay symbolic: `{ type: 'length', value, unit }` with
- * `unit: 'calc'` carrying an `expression` instead (see air-style `values.mjs`
- * `parseClipPath`). The render plan copies that record onto the clipped
+ * `unit: 'calc'` carrying an `expression` instead (see the value core
+ * adapter's `parseClipPath`). The render plan copies that record onto the clipped
  * element's items as `clipPath` metadata, but nothing downstream evaluates it:
  * `air-render` only knows the rectangular `clipRect` scissor, so a
  * `clip-path: polygon(...)` cut corner paints as the full border box.
  *
- * M1453 convergence: `air-style/values.mjs` is the single owner of the
+ * M1453 convergence: the bound value core kernel is the single owner of the
  * clip-path grammar (`parseClipPath`) and box resolution (`resolveClipPath`).
  * This module contains no tokenizer and no length/calc evaluator of its own:
  * it sanitizes legacy symbolic records into canonical records, delegates to
@@ -29,8 +29,8 @@
  *     positioned center. Ellipse corner keywords are derived per axis here
  *     (rx = sqrt(2)*|dx|, ry = sqrt(2)*|dy|, so the ellipse passes through
  *     the chosen corner) instead of taking the canonical resolver's
- *     single hypot distance for both axes (CSS Shapes spec bug in values.mjs,
- *     filed as a finding; never silently regress to it).
+ *     single hypot distance for both axes (CSS Shapes spec bug in the canonical
+ *     resolver, filed as a finding; never silently regress to it).
  *
  * Radii follow the air-style `resolveClipPath` clamp contract (M775):
  * circle/ellipse radii and inset `round` radii that evaluate negative via
@@ -201,14 +201,12 @@
  * Pure JS, browser-safe: no Node builtins, no host globals.
  */
 
-import {
-  decomposeAffinePercentCalc,
-  evaluateCalc,
-  parseClipPath as parseStyleClipPath,
-  resolveClipPath as resolveStyleClipPath,
-  resolveVars,
-} from '../air-style/values.mjs';
 import { splitValueTokens } from '../air-style/value-tokenize.mjs';
+import {
+  resolveValueCoreAdapter,
+  ValueCoreAdapterError,
+  VALUE_CORE_ADAPTER_ERROR,
+} from '../air-style/value-core-adapter.mjs';
 import { encodeUst1 } from '../air-contracts/ust1-codec.mjs';
 import {
   SIDE_V2_AXIS_KIND,
@@ -226,6 +224,42 @@ export const CLIP_GEOMETRY_BOXES = Object.freeze([
 ]);
 
 const GEOMETRY_BOX_SET = new Set(CLIP_GEOMETRY_BOXES);
+
+function rethrowValueCoreAdapterError(error) {
+  if (error instanceof ValueCoreAdapterError) throw error;
+}
+
+// Every clip-path grammar/resolution step (parse, box resolution, calc
+// decomposition, var() substitution) runs through the bound value core adapter
+// only. There is no JS parser fallback: when no adapter is bound the helper
+// throws a typed `ValueCoreAdapterError` so callers fail closed.
+function requireValueCoreAdapter(operation) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      `value core adapter: ${operation} requires a bound value core adapter (no JS fallback)`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: 'adapter-unbound' },
+    );
+  }
+  return adapter;
+}
+
+function parseStyleClipPath(text) {
+  return requireValueCoreAdapter('parseClipPath').parseClipPath(text);
+}
+
+function resolveStyleClipPath(shape, box) {
+  return requireValueCoreAdapter('resolveClipPath').resolveClipPath(shape, box);
+}
+
+function decomposeAffinePercentCalc(text, ctx) {
+  return requireValueCoreAdapter('decomposeAffinePercentCalc').decomposeAffinePercentCalc(text, ctx);
+}
+
+function evaluateCalc(text, ctx) {
+  return requireValueCoreAdapter('evaluateCalc').evaluateCalc(text, ctx);
+}
 
 function safeGet(obj, key) {
   try {
@@ -614,6 +648,46 @@ function varsLookup(vars) {
   };
 }
 
+// Materialize the custom-property definitions `text` references into the
+// `[name, value]` entries the value core adapter's `resolveVars` consumes
+// (it takes a Map / plain object / entries, never a callback). Names are
+// probed from the declaration text, and definitions that themselves reference
+// further custom properties are expanded breadth-first (bounded) so nested
+// `var()` chains resolve exactly like a live lookup would.
+const VARS_PROBE_RE = /--[A-Za-z0-9_-]+/g;
+const VARS_MAX_PROBE_ROUNDS = 10;
+
+function collectVarsEntries(text, lookup) {
+  const entries = [];
+  const seen = new Set();
+  let pending = text;
+  for (let round = 0; round < VARS_MAX_PROBE_ROUNDS; round += 1) {
+    const next = [];
+    VARS_PROBE_RE.lastIndex = 0;
+    let match = VARS_PROBE_RE.exec(pending);
+    while (match !== null) {
+      const name = match[0];
+      if (!seen.has(name)) {
+        seen.add(name);
+        let value;
+        try {
+          value = lookup(name);
+        } catch {
+          value = undefined;
+        }
+        if (typeof value === 'string') {
+          entries.push([name, value]);
+          if (value.indexOf('--') !== -1) next.push(value);
+        }
+      }
+      match = VARS_PROBE_RE.exec(pending);
+    }
+    if (next.length === 0) break;
+    pending = next.join(' ');
+  }
+  return entries;
+}
+
 // Substitute var() references in `text` per `ctx.vars`. Returns the
 // substituted text, or null when a var() cannot resolve. Text without var()
 // passes through untouched even when no vars map is supplied.
@@ -623,9 +697,11 @@ function substituteClipVars(text, ctx) {
   const lookup = varsLookup(readVarsMap(ctx));
   // No vars map: fallbacks still resolve (an absent property uses its
   // fallback), a var() without one fails closed via resolveVars -> null.
+  const entries = lookup === null ? [] : collectVarsEntries(text, lookup);
   try {
-    return resolveVars(text, lookup || (() => undefined));
-  } catch {
+    return requireValueCoreAdapter('resolveVars').resolveVars(text, entries);
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return null;
   }
 }
@@ -791,8 +867,8 @@ function resolveInheritedClipPath(ctx, box, depth, seen) {
 // Canonical bridge: symbolic record conversion + resolved geometry mapping
 // ---------------------------------------------------------------------------
 //
-// `air-style/values.mjs` owns the clip-path grammar (`parseClipPath`) and the
-// box resolution (`resolveClipPath`): ONE tokenizer and ONE resolver. This
+// The bound value core kernel owns the clip-path grammar (`parseClipPath`) and
+// the box resolution (`resolveClipPath`): ONE tokenizer and ONE resolver. This
 // module only converts between the canonical records/results and the legacy
 // assembly shapes:
 //   - symbolic legacy records are sanitized into canonical records (length
@@ -1608,6 +1684,7 @@ export function resolveClipPathForBox(clipPath, box, ctx = {}) {
     return resolveJsOracleShape(clipPath, normalizedBox, resolvedCtx, context, box);
   } catch (error) {
     if (isKernelFaultError(error)) throw error;
+    rethrowValueCoreAdapterError(error);
     return null;
   }
 }
@@ -1682,6 +1759,7 @@ export function attachResolvedClipPath(extras, box, ctx = {}) {
     return { ...extras, resolvedClipPath: resolved, clipBox };
   } catch (error) {
     if (isKernelFaultError(error)) throw error;
+    rethrowValueCoreAdapterError(error);
     return extras;
   }
 }
@@ -1723,7 +1801,7 @@ function normalizeCalcTerm(token) {
 
 // rect()/xywh() are canonicalized through the canonical inset grammar: every
 // length token, round list, calc expression and non-negative constraint is
-// validated by values.mjs `parseClipPath('inset(...)')`. The returned record
+// validated by the value core adapter's `parseClipPath('inset(...)')`. The returned record
 // keeps the legacy `type: 'rect' | 'xywh'` discriminator and fields.
 function parseRectOrXywh(name, inner) {
   const tokens = splitValueTokens(inner);
@@ -1797,7 +1875,7 @@ function parseRectOrXywh(name, inner) {
 /**
  * Parse a `clip-path` declaration into a symbolic record, covering the full
  * basic-shape surface: classic `polygon()/inset()/circle()/ellipse()` via the
- * canonical `values.mjs` `parseClipPath`, `rect()`/`xywh()` bridged through
+ * canonical value core `parseClipPath`, `rect()`/`xywh()` bridged through
  * the canonical inset grammar (canonicalized to inset offsets), and an
  * optional geometry-box prefix (`border-box`/`padding-box`/`content-box`/
  * `fill-box`/`stroke-box`, stamped non-enumerably as `refBox`). Returns
@@ -1839,7 +1917,8 @@ export function parseBasicClipPath(text, ctx = {}) {
       return record ? stampRefBox(record, refBox) : null;
     }
     return null;
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return null;
   }
 }
@@ -1867,6 +1946,7 @@ export function resolveClipPathString(text, box, ctx = {}) {
     record = parseBasicClipPath(text, ctx);
   } catch (error) {
     if (isKernelFaultError(error)) throw error;
+    rethrowValueCoreAdapterError(error);
     return null;
   }
   if (record === null) return null;
@@ -2966,7 +3046,8 @@ function planKernelClipRecord(clipPath, box, ctx, boxSource = null) {
       return { outcome: 'unsupported', reason: 'clip-row-unencodable' };
     }
     return { outcome: 'ready', clipRow, refPlan, fontSize, rootFontSize, viewport, prepared };
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return { outcome: 'null', reason: 'invalid-input' };
   }
 }
@@ -2977,7 +3058,8 @@ function kernelUncoveredReasonForRecord(clipPath, context, boxSource, normalized
     const plan = planKernelClipRecord(clipPath, normBox, context || {}, boxSource);
     if (plan.outcome === 'unsupported') return plan.reason || 'kernel-domain-unsupported';
     return null;
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return null;
   }
 }
@@ -3603,6 +3685,7 @@ export function createClipPathKernelAdapter(source) {
         record = parseBasicClipPath(text, ctx);
       } catch (error) {
         if (isKernelFaultError(error)) throw error;
+        rethrowValueCoreAdapterError(error);
         return null;
       }
       if (record === null) return null;

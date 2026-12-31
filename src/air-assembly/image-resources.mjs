@@ -79,9 +79,6 @@
 
 import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
 import { parseUrl, resolveUrl } from '../air-webhost/url.mjs';
-import {
-  resolveLength,
-} from '../air-style/values.mjs';
 import { splitValueTokens } from '../air-style/value-tokenize.mjs';
 import {
   resolveValueCoreAdapter,
@@ -457,13 +454,13 @@ export function normalizeImageRendering(value) {
 // --- M1500 / M565: object-position grammar via the value core kernel only ---
 // Position and length parsing route exclusively through the value core adapter
 // (`adapter.parseBackgroundPosition` + `adapter.parseLength`); resolved values
-// use `resolveLength` from `air-style/values.mjs` for arithmetic only. There is
-// no values.mjs parser fallback: when no adapter is bound (`adapter === null`),
-// both helpers throw a typed `ValueCoreAdapterError` (`MISSING_EXPORTS`) so
-// callers fail closed instead of silently running JS parsers. This module keeps
-// just a tiny adapter from the canonical text back into the local
-// `{ percent, px }` spec shape `specToOffset` consumes. Percentages resolve
-// against `(content - concrete)` so 50% centers, exactly like the canonical
+// use `adapter.resolveLength` for arithmetic only. There is no JS parser
+// fallback: when no adapter is bound (`adapter === null`), every helper throws
+// a typed `ValueCoreAdapterError` (`MISSING_EXPORTS`) so callers fail closed
+// instead of silently running JS parsers. This module keeps just a tiny
+// adapter from the canonical text back into the local `{ percent, px }` spec
+// shape `specToOffset` consumes. Percentages resolve against
+// `(content - concrete)` so 50% centers, exactly like the canonical
 // background-position formula — the adapter therefore resolves every length
 // against the per-axis free space. Invalid CSS (adapter returns null) degrades
 // to null specs and the caller falls back to centered (the CSS initial 50% 50%);
@@ -498,16 +495,26 @@ function parseLengthViaValueCore(text) {
   return out;
 }
 
+function resolveLengthViaValueCore(length, percentBase) {
+  // The kernel length context carries an f32 percent base; a non-representable
+  // free space cannot be resolved (the caller degrades to its centered
+  // fallback). Only calc expressions consume the percent base at all.
+  if (length.unit === 'calc'
+    && (!Number.isFinite(percentBase) || !Number.isFinite(Math.fround(percentBase)))) {
+    return null;
+  }
+  return requireValueCoreAdapter('resolveLength').resolveLength(length, {
+    percentBase: length.unit === 'calc' ? percentBase : 0,
+    viewport: { width: 0, height: 0 },
+  });
+}
+
 function canonicalLengthToSpec(len, freeSpace, percentBase) {
   if (!len || len.unit === 'auto' || len.unit === 'none') return null;
   if (len.unit === '%') {
     return { percent: len.value / 100 };
   }
-  if (len.unit === 'calc') {
-    const resolved = resolveLength(len, { percentBase, viewport: { width: 0, height: 0 } });
-    return resolved === null || !Number.isFinite(resolved) ? null : { px: resolved };
-  }
-  const resolved = resolveLength(len, { percentBase, viewport: { width: 0, height: 0 } });
+  const resolved = resolveLengthViaValueCore(len, percentBase);
   return resolved === null || !Number.isFinite(resolved) ? null : { px: resolved };
 }
 

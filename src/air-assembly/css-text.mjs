@@ -14,7 +14,7 @@
  * engine has no supports evaluator), so nested rules and `@keyframes` are captured as if the
  * condition held. `@keyframes` blocks (top-level, inside `@media` or `@supports`) are
  * captured into the additive `keyframes` result field (`{name, frames}` records from
- * `air-style/values.mjs` `parseKeyframes` semantics) instead of producing rules; malformed
+ * the bound value core adapter's `parseKeyframes`) instead of producing rules; malformed
  * `@keyframes` blocks are skipped and counted in stats like other at-rules. Top-level
  * `@import` rules are collected (in source order) into the additive `imports` result field
  * (`{ href, media, order }` records; `media` is the trailing media-query text or null) instead
@@ -28,7 +28,26 @@
  * compiles CSS text.
  */
 
-import { parseKeyframes } from '../air-style/values.mjs';
+import {
+  resolveValueCoreAdapter,
+  ValueCoreAdapterError,
+  VALUE_CORE_ADAPTER_ERROR,
+} from '../air-style/value-core-adapter.mjs';
+
+// `@keyframes` parsing runs through the bound value core adapter only. There
+// is no JS parser fallback: when no adapter is bound, the parse throws a typed
+// `ValueCoreAdapterError` so callers fail closed.
+function requireValueCoreAdapter(operation) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      `value core adapter: ${operation} requires a bound value core adapter (no JS fallback)`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: 'adapter-unbound' },
+    );
+  }
+  return adapter;
+}
 
 /** Selector matching elements that must not produce layout/render boxes. */
 export const NON_RENDERED_SELECTOR = 'head, style, script, meta, link, title, base, noscript, template';
@@ -846,7 +865,7 @@ function parseBlock(text, parentMedia, state, isTopLevel) {
           state.parseErrors.push('@keyframes block missing closing brace');
           continue;
         }
-        const parsed = parseKeyframes(`${prelude} { ${block} }`);
+        const parsed = requireValueCoreAdapter('parseKeyframes').parseKeyframes(`${prelude} { ${block} }`);
         if (parsed === null || parsed.length === 0) {
           state.skippedRules += 1;
           state.parseErrors.push(`malformed @keyframes skipped: ${prelude.slice(0, 60)}`);
