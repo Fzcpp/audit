@@ -2,15 +2,16 @@
 
 Status: **ABI 5 `dist-v5` is the SOLE unified core profile and committed
 artifact in this repository.** Production `src/` and `tools/` load only
-`dist-v5` (300 exports = 297 functions + 3 linker exports `memory` /
-`__data_end` / `__heap_base`, `air_core_abi_version() == 5`,
-`air_core_capabilities() == 0x7ffffffe`, 0 imports). `build-wasm.mjs` and
+`dist-v5` (322 exports = 321 functions + the single `memory` export; 0 global
+exports — `__data_end` / `__heap_base` are stripped by COREB2 — and
+`air_core_abi_version() == 5`, `air_core_capabilities() == 0x7ffffffe`,
+0 imports). `build-wasm.mjs` and
 `verify-wasm.mjs` are ABI 5 `dist-v5`-only (`--abi` omitted or `--abi 5`);
 `--abi 1|2|3|4` fails closed with a non-zero exit before any write.
 
 | Unified core profile | Core Cargo feature | Exports (fns + linker) | `air_core_abi_version` | `air_core_capabilities` | Committed artifact in tree |
 | --- | --- | --- | --- | --- | --- |
-| **ABI 5 (sole unified core profile)** | none — unified default build (`default = []`; kernel slice features pinned directly in `[dependencies]`) | **300** (297 + 3) | `5` | `0x7ffffffe` | **`crates/audit-core/dist-v5/audit_core.wasm`** (+ `.wasm.br` + manifest) |
+| **ABI 5 (sole unified core profile)** | none — unified default build (`default = []`; kernel slice features pinned directly in `[dependencies]`) | **322** (321 + `memory`) | `5` | `0x7ffffffe` | **`crates/audit-core/dist-v5/audit_core.wasm`** (+ `.wasm.br` + manifest) |
 
 **Retired ABI 1–4 (artifacts removed from tree; retained as historical note only).**
 The former committed unified core artifacts `dist/` (ABI 1), `dist-v2/`
@@ -22,8 +23,8 @@ kernel feature closure that used to be reached through the `abi-v5` chain is
 now pinned directly in the `[dependencies]` feature lists of
 `crates/audit-core/Cargo.toml`, so the plain `cargo build` / `cargo test`
 default build compiles the unified core ABI 5 surface (`air_core_abi_version()`
-returns `5`, `air_core_capabilities() == 0x7ffffffe`, 297 functions + 3 linker
-= 300 combined exports). **No ABI 1–4 unified core wasm artifact is
+returns `5`, `air_core_capabilities() == 0x7ffffffe`, 321 functions + `memory`
+= 322 combined exports). **No ABI 1–4 unified core wasm artifact is
 committed, built, verified, or gated by this repository's scripts**, and no
 ABI 1–4 Rust profile exists anymore. Sections §1–§7 are retained for the Rust
 namespace contracts and §10–§12 as the **Retired ABI 1–4 (artifacts removed
@@ -67,7 +68,8 @@ math-expression override setter, M591) (= 54 layout functions), style
 `selector-parse` (8 additive selector-parse exports), `selector-query` (5
 additive VNODE-1b query exports, implies `selector-parse`), `values-parse`
 (11 additive PARSE-1d value-parser exports), `values-parse-ext` (9 additive
-M537 value-parser extensions, folded under `CAP_STYLE_VALUES_PARSE`),
+M537 value-parser extensions plus the 24 M142 VALABI value-kernel C ABI
+exports, folded under `CAP_STYLE_VALUES_PARSE`),
 `inline-parse` (11 additive PARSE-1c inline CSSOM exports), `inline-parse-ext`
 (3 additive M537 inline serialization exports, folded under
 `CAP_STYLE_INLINE_PARSE`) and `clip-geometry-box` (2 additive per-node clip
@@ -75,10 +77,10 @@ reference-box map exports; M545 moved the `#[no_mangle]` test probe
 `air_style_clip_parse_box_kind` behind its own `clip-parse-box-probe` feature
 which the core does not enable, so the probe is NOT compiled into the linked
 core) plus `computed-extras` (8 additive SCX1/SCR1 carrier exports, M591;
-folded under `CAP_STYLE`) (= 77 style functions), SVG `svg-query` (6 additive SVG query exports
+folded under `CAP_STYLE`) (= 101 style functions), SVG `svg-query` (6 additive SVG query exports
 = 15 SVG functions) and font-shaper `atlas-plan` (3 additive atlas-plan
-exports = 18 font functions) — producing **297 function exports + 3 linker
-exports = 300 exports**,
+exports = 18 font functions) — producing **321 function exports + `memory`
+= 322 exports** (0 linker globals: `__data_end` / `__heap_base` are stripped),
 `air_core_abi_version() == 5` and `air_core_capabilities() == 0x7ffffffe`
 (bits 1..30: the v4 bits plus bit 15 `CAP_RENDER_S2F_CONTEXT` `0x8000`, bit
 16 `CAP_RENDER_S2I_INSTANCE_RANGE` `0x10000`, bit 17 `CAP_RENDER_GEOM_CLIP`
@@ -108,7 +110,7 @@ retired and removed from the tree.
 - Target: `wasm32-unknown-unknown`; **sole committed unified core artifact**
   `crates/audit-core/dist-v5/audit_core.wasm` (built by the unified default
   build — kernel features pinned in `[dependencies]`, no `--features` flag —
-  300 exports = 297 functions + 3 linker exports, ABI `5`, caps
+  322 exports = 321 functions + `memory`, 0 global exports, ABI `5`, caps
   `0x7ffffffe`). The ABI 1–4 directories formerly committed here are retired
   and deleted (Retired ABI 1–4: artifacts removed from tree; retained as
   historical note only).
@@ -116,14 +118,15 @@ retired and removed from the tree.
   globals. The module instantiates with an empty import object (`{}`).
 - **Exactly one exported linear memory** named `memory`, shared by every
   namespace.
-- Linker-generated exports: `memory` (memory), `__data_end` (global),
-  `__heap_base` (global). No `start` function.
-- Committed `dist-v5` export set is **exactly 300 entries**: the 297 function
-  exports plus the three linker exports (§13.2). In the default-feature Rust
-  build (`default = []`, no wasm artifact committed), the base union is
-  **112 combined exports** (109 functions: 2 core + 34 layout + 15 style +
-  43 render-plan + 15 font-shaper, plus the three linker exports; §2). No
-  extra global, table or memory exports.
+- Linker-generated exports: only `memory` (memory). The `__data_end` /
+  `__heap_base` linker globals are stripped by COREB2 (M115), so the module
+  has **0 global exports**. No `start` function.
+- Committed `dist-v5` export set is **exactly 322 entries**: the 321 function
+  exports plus the single `memory` export (§13.2). The historical v1 base
+  union (§2, retained as retired reference) was **112 combined exports**
+  (109 functions: 2 core + 34 layout + 15 style + 43 render-plan + 15
+  font-shaper, plus three linker exports then). No extra global, table or
+  memory exports.
 - Export names are preserved verbatim from the four standalone crates: no
   renaming, no prefix rewriting, no duplicate names. Namespace prefixes are
   disjoint (`air_layout_`, `air_style_`, `air_render_`, `fs_`), plus the
@@ -234,8 +237,10 @@ The namespace ABI versions are independent of the core ABI version:
 | Font-shaper | `fs_` | 15 | `0x10` | `crates/audit-font-shaper/src/lib.rs` |
 | **Total** | | **109** | | 2 + 34 + 15 + 43 + 15 |
 
-112 combined exports in the integrated module = 109 functions + `memory` +
-`__data_end` + `__heap_base` (the three linker exports of §1.1).
+112 combined exports in the retired v1 integrated module = 109 functions +
+`memory` + `__data_end` + `__heap_base` (that v1 artifact still carried the
+two linker globals; the current `dist-v5` module strips them — see §1.1 and
+§13.2).
 
 `crates/audit-core/tests/abi_contract.rs` pins these counts, the unique-name
 union, the prefixes and the capability bits, and checks that this document
@@ -431,9 +436,10 @@ cargo build --release --offline --locked --target wasm32-unknown-unknown \
 `scripts/build-wasm.mjs` builds offline/locked without any `--features` flag,
 copies the artifact to `crates/audit-core/dist-v5/audit_core.wasm` (or
 `--out-dir <dir>`), and runs the verifier (`0` imports, exactly one `memory`
-export, `__data_end` / `__heap_base` globals, exactly 300 exports with the
-297 ABI 5 function names and no extras, `air_core_abi_version() == 5`,
-`air_core_capabilities() == 0x7ffffffe`). `--deterministic` builds twice into
+export, 0 global exports — `__data_end` / `__heap_base` are stripped —
+exactly 322 exports with the 321 ABI 5 function names and no extras,
+`air_core_abi_version() == 5`, `air_core_capabilities() == 0x7ffffffe`).
+`--deterministic` builds twice into
 two fresh target directories and requires byte-identical output.
 `--verify-only` verifies the committed `dist-v5` artifact without building.
 Passing `--abi 1`, `--abi 2`, `--abi 3` or `--abi 4` to either script fails
@@ -1624,24 +1630,25 @@ additive v5 slices carry their own slice version exports
 `air_style_inline_abi_version()` and `air_svg_query_abi_version()` all
 return `1`; `sticky-v1` has no version export).
 
-### 13.2 Union export count under the unified core (297 functions)
+### 13.2 Union export count under the unified core (321 functions)
 
 | Namespace | Prefix | Functions | Capability | Source |
 | --- | --- | --- | --- | --- |
 | Core | `air_core_` | 2 | — | `src/lib.rs` |
 | Arena handoff registry | `air_arena_` | 7 | `0x1000` (`CAP_ARENA_HANDOFF`) | `src/arena_handoff.rs` |
 | Layout | `air_layout_` | 54 | `0x02` + `0x80` (`CAP_TEXT`) + `0x40000` (`CAP_LAYOUT_TEXT`) + `0x1000000` (`CAP_LAYOUT_STICKY_V1`); the `math-expr-v1` `air_layout_set_math_expressions` export folds under `0x02` | `crates/audit-layout-kernel/src/v2_abi.rs` + `src/text_layout.rs` + `src/sticky_v1.rs` (`abi-v3` + `text-layout-v1` + `sticky-v1` + `math-expr-v1`) |
-| Style | `air_style_` | 77 | `0x04` + `0x80000` (`CAP_STYLE_SELECTOR_PARSE`) + `0x2000000` (`CAP_STYLE_SELECTOR_QUERY`) + `0x20000000` (`CAP_STYLE_VALUES_PARSE`) + `0x40000000` (`CAP_STYLE_INLINE_PARSE`); the 2 clip-geometry-box map exports and the 8 M591 computed-extras (SCX1/SCR1) exports fold under `0x04` | `crates/audit-style-kernel/src/abi.rs` (`abi-v3` + `content-info` + `selector-parse` + `selector-query` + `values-parse` + `values-parse-ext` + `inline-parse` + `inline-parse-ext` + `clip-geometry-box` + `computed-extras`) |
+| Style | `air_style_` | 101 | `0x04` + `0x80000` (`CAP_STYLE_SELECTOR_PARSE`) + `0x2000000` (`CAP_STYLE_SELECTOR_QUERY`) + `0x20000000` (`CAP_STYLE_VALUES_PARSE`) + `0x40000000` (`CAP_STYLE_INLINE_PARSE`); the 2 clip-geometry-box map exports, the 8 M591 computed-extras (SCX1/SCR1) exports and the 24 M142 VALABI value-kernel exports fold under `0x04` / `0x20000000` | `crates/audit-style-kernel/src/abi.rs` (`abi-v3` + `content-info` + `selector-parse` + `selector-query` + `values-parse` + `values-parse-ext` + `inline-parse` + `inline-parse-ext` + `clip-geometry-box` + `computed-extras`) |
 | Render-plan | `air_render_` | 101 | `0x08` + `0x800` (`CAP_RENDER_EXT`) + `0x2000` (`CAP_RENDER_FILTERS_GROUPS`) + `0x4000` (`CAP_RENDER_RESOURCES`) + `0x8000` (`CAP_RENDER_S2F_CONTEXT`) + `0x10000` (`CAP_RENDER_S2I_INSTANCE_RANGE`) + `0x20000` (`CAP_RENDER_GEOM_CLIP`) + `0x400000` (`CAP_RENDER_FILTER_MATRIX`) + `0x800000` (`CAP_RENDER_BG_GEOMETRY`) + `0x4000000` (`CAP_RENDER_FILTER_STEP_MATRIX`) + `0x8000000` (`CAP_RENDER_BG_CONIC`) + `0x10000000` (`CAP_RENDER_GROUP_BOUNDS`) | `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`abi-v13`) |
 | Font-shaper | `fs_` | 18 | `0x10` + `0x200000` (`CAP_FONT_ATLAS_PLAN`) | `crates/audit-font-shaper/src/lib.rs` + `src/atlas_plan.rs` (`atlas-plan`) |
 | Hit-test | `air_hit_` | 11 | `0x100` (`CAP_HIT_TEST`) | `crates/audit-hit-kernel/src/wasm_abi.rs` |
 | SVG | `air_svg_` | 15 | `0x200` (`CAP_SVG`) + `0x100000` (`CAP_SVG_QUERY`) | `crates/audit-svg-kernel/src/wasm_abi.rs` (`svg-query`) |
 | Animation | `air_anim_` | 12 | `0x400` (`CAP_ANIM`) | `crates/audit-anim-kernel/src/wasm_abi.rs` |
-| **Total** | | **297** | | 2 + 7 + 54 + 77 + 101 + 18 + 11 + 15 + 12 |
+| **Total** | | **321** | | 2 + 7 + 54 + 101 + 101 + 18 + 11 + 15 + 12 |
 
-300 combined exports in the integrated v5 module = 297 functions +
-`memory` + `__data_end` + `__heap_base`. This is an exact single surface (no
-optional export group). The 104 additive v5 exports are:
+322 combined exports in the integrated v5 module = 321 functions +
+`memory` (0 global exports: `__data_end` / `__heap_base` are stripped by
+COREB2). This is an exact single surface (no optional export group). The 128
+additive v5 exports are:
 
 - Layout `text-layout-v1` (5, M389): `air_layout_text_abi_version`,
   `air_layout_text_cluster_boundaries`, `air_layout_text_break_opportunities`,
@@ -1679,6 +1686,29 @@ optional export group). The 104 additive v5 exports are:
   `air_style_value_parse_background_size`, `air_style_value_parse_clip_path`,
   `air_style_value_parse_animation_shorthand`,
   `air_style_value_parse_transition_shorthand`;
+- Style `values-parse-ext` VALABI (24, M142, folded under
+  `CAP_STYLE_VALUES_PARSE` bit 29, no new capability bit):
+  `air_style_value_evaluate_calc`, `air_style_value_resolve_length`,
+  `air_style_value_resolve_vars`, `air_style_value_expand_shorthand`,
+  `air_style_value_decompose_affine_percent_calc`,
+  `air_style_value_parse_background_image_layers`,
+  `air_style_value_parse_keyframes`, `air_style_value_resolve_clip_path`,
+  `air_style_value_serialize_animation_shorthand`,
+  `air_style_value_serialize_transition_shorthand`,
+  `air_style_value_evaluate_timing_function`,
+  `air_style_value_sample_animation_progress`,
+  `air_style_value_is_valid_mix_blend_mode`,
+  `air_style_value_is_valid_isolation`,
+  `air_style_value_is_valid_text_decoration`,
+  `air_style_value_normalize_grid_line`,
+  `air_style_value_parse_alignment_keyword`,
+  `air_style_value_parse_animation_longhands`,
+  `air_style_value_parse_transition_longhands`,
+  `air_style_value_parse_flex_basis`,
+  `air_style_value_parse_font_variant_numeric`,
+  `air_style_value_parse_css_content`,
+  `air_style_value_parse_grid_auto_flow`,
+  `air_style_value_parse_grid_track_list`;
 - Style `inline-parse` (11, M501): `air_style_inline_abi_version`,
   `air_style_inline_parse_css_text`, `air_style_inline_set_property`,
   `air_style_inline_validate_longhand`, `air_style_inline_is_dynamic`,
@@ -1752,7 +1782,7 @@ optional export group). The 104 additive v5 exports are:
 | 26 | `0x4000000` | `CAP_RENDER_FILTER_STEP_MATRIX` | 3 COMP-1a render `abi-v11` per-step filter-matrix exports are linked |
 | 27 | `0x8000000` | `CAP_RENDER_BG_CONIC` | 3 COMP-1b render `abi-v12` conic procedural-params exports are linked |
 | 28 | `0x10000000` | `CAP_RENDER_GROUP_BOUNDS` | 7 COMP-1d render `abi-v13` group paint bounds / outsets exports are linked |
-| 29 | `0x20000000` | `CAP_STYLE_VALUES_PARSE` | 11 style `values-parse` PARSE-1d exports plus 9 style `values-parse-ext` M537 exports are linked |
+| 29 | `0x20000000` | `CAP_STYLE_VALUES_PARSE` | 11 style `values-parse` PARSE-1d exports plus 9 style `values-parse-ext` M537 exports and the 24 M142 VALABI value-kernel exports are linked |
 | 30 | `0x40000000` | `CAP_STYLE_INLINE_PARSE` | 11 style `inline-parse` PARSE-1c exports plus 3 style `inline-parse-ext` M537 serialization exports are linked |
 | 31 | — | reserved | Must be `0` under core ABI version 5 |
 
@@ -1769,7 +1799,8 @@ optional export group). The 104 additive v5 exports are:
   bit is allocated for them (bits 1..30 are used and bit 31 stays reserved). M545: the
   `values-parse-ext` / `inline-parse-ext` exports fold under bits 29 / 30 and
   the `clip-parse-box-probe` test probe `air_style_clip_parse_box_kind` is
-  not compiled into the core.
+  not compiled into the core. The 24 M142 VALABI value-kernel exports fold
+  under bit 29 (`CAP_STYLE_VALUES_PARSE`) as well.
 
 ### 13.4 Namespace and slice ABI versions under `abi-v5`
 
@@ -1993,6 +2024,45 @@ documented in `crates/audit-style-kernel/ABI.md` ("values-parse-ext exports").
 - `air_style_value_parse_animation_shorthand(ptr: u32, len: u32) -> u32` — parse the `animation` shorthand (comma records) into 64-byte (16-word) records (limit 256 records).
 - `air_style_value_parse_transition_shorthand(ptr: u32, len: u32) -> u32` — parse the `transition` shorthand (comma records) into 48-byte (12-word) records (limit 256 records).
 
+### 13.6b-valabi Additive style `values-parse-ext` VALABI exports (24, M142)
+
+Source: `crates/audit-style-kernel/src/abi.rs` + `src/values_ext.rs` (M142,
+gated on the same `values-parse-ext` feature as §13.6b-ext and linked into
+core `abi-v5`). Same shared `audit-arena` Style slot input window, the same
+thread-local result buffer (`air_style_value_result_ptr` / `_result_count` /
+`_result_stride`), text pool (`air_style_value_text_ptr` / `_text_len`) and
+`air_style_value_error_code()` as §13.6b; every failure clears the buffers
+fail-closed. Numeric fields are returned as **f64** stored in two
+little-endian u32 words (`lo`, `hi`); scalar context arguments are f32. The
+exports fold under `CAP_STYLE_VALUES_PARSE` (bit 29). Full per-record layouts
+are documented in `crates/audit-style-kernel/ABI.md` ("M142 VALABI
+value-kernel exports").
+
+- `air_style_value_evaluate_calc(ptr: u32, len: u32, parent_font_size: f32, root_font_size: f32, viewport_w: f32, viewport_h: f32, has_percent_base: u32, percent_base: f32, safe_top: f32, safe_right: f32, safe_bottom: f32, safe_left: f32) -> u32` — evaluate a CSS math expression into one 16-byte `R16_F64` record (`flags` bit 0 = `is_length`).
+- `air_style_value_resolve_length(ptr: u32, len: u32, unit: u32, value: f32, parent_font_size: f32, root_font_size: f32, viewport_w: f32, viewport_h: f32, has_percent_base: u32, percent_base: f32, safe_top: f32, safe_right: f32, safe_bottom: f32, safe_left: f32) -> u32` — resolve a length (`unit` = `values_parse::LEN_UNIT_*` 0..9; `unit == 9` calc reads expression text) into one 16-byte `R16_F64` record.
+- `air_style_value_resolve_vars(ptr: u32, len: u32, max_depth: u32) -> u32` — resolve `var()` references in a packed blob into one 16-byte `R16_STR` record pointing at the resolved text.
+- `air_style_value_expand_shorthand(ptr: u32, len: u32) -> u32` — expand a shorthand property/value blob into `N` 16-byte `R16_STR` `[keyOff, keyLen, valOff, valLen]` records.
+- `air_style_value_decompose_affine_percent_calc(ptr: u32, len: u32, parent_font_size: f32, root_font_size: f32, viewport_w: f32, viewport_h: f32) -> u32` — split a percent/calc affine expression into one 24-byte `R24_DECOMP` `{ pct, px }` record.
+- `air_style_value_parse_background_image_layers(ptr: u32, len: u32, has_current: u32, cur_r: f32, cur_g: f32, cur_b: f32, cur_a: f32) -> u32` — parse comma-separated background image layers into `0..=256` 1200-byte layer records (kind 1 url / 2 inline gradient record).
+- `air_style_value_parse_keyframes(ptr: u32, len: u32) -> u32` — parse an `@keyframes` block into a tagged stream (stride 24 B: block, frame, declaration records) with strings in the text pool.
+- `air_style_value_resolve_clip_path(ptr: u32, len: u32, width: f32, height: f32, viewport_w: f32, viewport_h: f32, parent_font_size: f32, root_font_size: f32) -> u32` — resolve a 2496-byte CLIP record into a tagged stream (stride 24 B: header, scalar, point records).
+- `air_style_value_serialize_animation_shorthand(ptr: u32, len: u32) -> u32` — serialize a packed `SER_ANIM` blob into one 16-byte `R16_STR` canonical shorthand record.
+- `air_style_value_serialize_transition_shorthand(ptr: u32, len: u32) -> u32` — serialize a packed `SER_TRANS` blob into one 16-byte `R16_STR` canonical shorthand record.
+- `air_style_value_evaluate_timing_function(ptr: u32, len: u32, progress: f64) -> u32` — evaluate a timing-function spec at `progress` into one 16-byte `R16_F64` record (empty/whitespace spec = `ease`; non-finite progress or unknown spec = status 2).
+- `air_style_value_sample_animation_progress(ptr: u32, len: u32, elapsed_ms: f64) -> u32` — sample an animation at `elapsed_ms` from a 12-word header + name blob into one 32-byte `R32_SAMPLE` record.
+- `air_style_value_is_valid_mix_blend_mode(ptr: u32, len: u32) -> u32` — validate `mix-blend-mode` text into one 16-byte `R16_BOOL` record.
+- `air_style_value_is_valid_isolation(ptr: u32, len: u32) -> u32` — validate `isolation` text into one 16-byte `R16_BOOL` record.
+- `air_style_value_is_valid_text_decoration(ptr: u32, len: u32) -> u32` — validate `text-decoration` text into one 16-byte `R16_BOOL` record.
+- `air_style_value_normalize_grid_line(ptr: u32, len: u32) -> u32` — normalize a CSS grid line into one 16-byte `R16_STR` record.
+- `air_style_value_parse_alignment_keyword(ptr: u32, len: u32) -> u32` — parse an alignment keyword from a property/text blob into one 16-byte `R16_STR` record.
+- `air_style_value_parse_animation_longhands(ptr: u32, len: u32) -> u32` — parse `animation-*` longhand entries into `1..=256` 64-byte ANIMATION records.
+- `air_style_value_parse_transition_longhands(ptr: u32, len: u32) -> u32` — parse `transition-*` longhand entries into 48-byte TRANSITION records.
+- `air_style_value_parse_flex_basis(ptr: u32, len: u32) -> u32` — parse `flex-basis` into one 16-byte record (kind 1 auto / 2 content / 3 length / 4 calc, unit, f64 value or text offset/length).
+- `air_style_value_parse_font_variant_numeric(ptr: u32, len: u32) -> u32` — parse `font-variant-numeric` into `N` 16-byte `R16_STR` token records.
+- `air_style_value_parse_css_content(ptr: u32, len: u32) -> u32` — parse `content` into `1 + unsupCount` 32-byte `R32_CONTENT` records.
+- `air_style_value_parse_grid_auto_flow(ptr: u32, len: u32) -> u32` — parse `grid-auto-flow` into one 16-byte `R16_STR` record.
+- `air_style_value_parse_grid_track_list(ptr: u32, len: u32, kind_auto: u32) -> u32` — parse a grid track list into a preorder tagged stream (stride 32 B, limit 1024 records).
+
 ### 13.6c Additive style `inline-parse` exports (11)
 
 Source: `crates/audit-style-kernel/src/abi.rs` + `src/inline.rs` +
@@ -2163,28 +2233,29 @@ render `abi-v10`; refreshed by M456 to add layout `sticky-v1` and style
 vw/vh kernels; refreshed by M545 to link style `values-parse-ext` +
 `inline-parse-ext` and drop the `clip-parse-box-probe` test probe; refreshed by
 M591 to link style `computed-extras` SCX1/SCR1 carriers and layout
-`math-expr-v1`):
-**2853733 B**, sha256
-`251be4a7ad17d5dd899bdcdf1872d1aeca33884ea5ba3cc217539a7300241d09`, 0
-imports, 1 memory, 300 exports (297 functions + 3 linker exports),
-`air_core_abi_version() == 5`, `air_core_capabilities() == 0x7ffffffe`;
-deterministic two-build rebuild via `build-wasm.mjs --abi 5
---deterministic` (both fresh-target offline `--locked` builds byte-identical,
-both sha256
-`251be4a7ad17d5dd899bdcdf1872d1aeca33884ea5ba3cc217539a7300241d09`) against
-the current merged kernels (render 101 = 55 v3 + 13 S2e + 5 S2d + 4 S2f +
-3 S2i Stage B + 2 GEOM-1 clip + 3 COMP-1 filter-matrix + 3 GEOM-2
+`math-expr-v1`; refreshed by M142 to link the 24 VALABI value-kernel C ABI
+exports into style `values-parse-ext`):
+**2957154 B**, sha256
+`bbcd1aeb35d7ccc7c6928a365bbf64b8d149342b215345803b17af79f6017a19`, 0
+imports, 1 memory, 0 global exports, 322 exports (321 functions + `memory`),
+`air_core_abi_version() == 5`, `air_core_capabilities() == 0x7ffffffe`
+(built against the current merged kernels: render 101 = 55 v3 + 13 S2e + 5 S2d +
+4 S2f + 3 S2i Stage B + 2 GEOM-1 clip + 3 COMP-1 filter-matrix + 3 GEOM-2
 bg-geometry + 3 COMP-1a filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d
 group-bounds; layout 54 = 44 v3 + 5 text-layout + 4 sticky-v1 + 1
-math-expr-v1; style 77 = 20 + 8 selector-parse + 5 selector-query + 11
-values-parse + 9 values-parse-ext + 11 inline-parse + 3 inline-parse-ext + 2
-clip-geometry-box refbox map + 8 computed-extras; M545: the `clip-parse-box-probe` test probe is
+math-expr-v1; style 101 = 20 + 8 selector-parse + 5 selector-query + 11
+values-parse + 33 values-parse-ext (9 M537 + 24 M142 VALABI) + 11
+inline-parse + 3 inline-parse-ext + 2 clip-geometry-box refbox map + 8
+computed-extras; M545: the `clip-parse-box-probe` test probe is
 not compiled into the core; svg 15 = 9 + 6 query; font 18 = 15 + 3 atlas-plan; arena 7;
 hit 11; anim 12; core 2).
-`dist-v5/audit_core.wasm.br`: **713040 B**, sha256
-`81dda91df094c594fc02892fcfaf609729390daedaa8302b5dc5a2fae9796be4`
-(brotli quality 11 / lgwin 22 / generic, ratio 0.2499), with manifest
+`dist-v5/audit_core.wasm.br`: **734728 B**, sha256
+`8ae3a381f893685e02e8ed41ade15a24dc88c036273226196a6cb5d30582378e`
+(brotli quality 11 / lgwin 22 / generic, ratio 0.2485), with manifest
 `dist-v5/wasm-core-pack.manifest.json` (schema `audit-wasm-core-pack/1`).
+Previous M591 build: 2853733 B, sha256
+`251be4a7ad17d5dd899bdcdf1872d1aeca33884ea5ba3cc217539a7300241d09` (twin
+713040 B / `81dda91df094c594fc02892fcfaf609729390daedaa8302b5dc5a2fae9796be4`).
 Previous M591 pre-cascade-fix build: 2853216 B, sha256
 `456689052e7e6b96760e9cb08101defd8f68dac101159404f07082e7f683621b` (twin
 712423 B / `2e1756bffb36589602f2eee31a21e2e0c04357e4928880c4a5d394b96ba54e24`);

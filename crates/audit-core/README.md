@@ -4,8 +4,9 @@
 in this repository**: `crates/audit-core/dist-v5/audit_core.wasm` (+ Brotli
 twin `.wasm.br` and `wasm-core-pack.manifest.json`), built by the unified
 default build (kernel slice features pinned directly in `[dependencies]`, no
-`--features` flag), **300 exports = 297 function exports + 3 linker exports**
-(`memory`, `__data_end`, `__heap_base`), `air_core_abi_version() == 5`,
+`--features` flag), **322 exports = 321 function exports + `memory`** (0
+global exports: `__data_end` / `__heap_base` are stripped by COREB2),
+`air_core_abi_version() == 5`,
 `air_core_capabilities() == 0x7ffffffe`, 0 imports. Production `src/` and
 `tools/` load only `dist-v5`. `scripts/build-wasm.mjs` and
 `scripts/verify-wasm.mjs` build/verify **ABI 5 `dist-v5` only** (default or
@@ -21,8 +22,8 @@ default build (kernel slice features pinned directly in `[dependencies]`, no
 > directly in the `[dependencies]` feature lists of
 > `crates/audit-core/Cargo.toml`, so the plain `cargo build` / `cargo test`
 > default build (`default = []`) compiles the unified core ABI 5 surface
-> (`air_core_abi_version() == 5`, caps `0x7ffffffe`, 297 functions + 3 linker
-> = 300 combined exports). None of ABI 1–4 is a committed or supported
+> (`air_core_abi_version() == 5`, caps `0x7ffffffe`, 321 functions + `memory`
+> = 322 combined exports). None of ABI 1–4 is a committed or supported
 > unified core wasm artifact anymore, and no ABI 1–4 Rust profile exists.
 
 Single Rust `cdylib` + `rlib` wasm core combining `audit-layout-kernel`,
@@ -31,7 +32,7 @@ one module with one shared linear memory and 0 imports. The unified build
 also links `audit-hit-kernel`, `audit-svg-kernel` and
 `audit-anim-kernel` plus every default-off kernel feature slice. Each
 namespace module re-exports the kernel's `core_embed` surface and invokes its
-`init` / `force_link` hook so all 297 C ABI exports survive LTO and wasm
+`init` / `force_link` hook so all 321 C ABI exports survive LTO and wasm
 section GC.
 
 ## Committed artifact profile: Core ABI 5 `dist-v5` (unified default build; M396, M439, M456, M518, M531, M545, M591, M111)
@@ -39,9 +40,9 @@ section GC.
 - `air_core_abi_version() -> u32` — returns `5`.
 - `air_core_capabilities() -> u32` — returns `0x7ffffffe` (bits 1..30; bit 0
   and bit 31 reserved = 0).
-- 0 imports; one shared `memory`; exactly **300 exports = 297 function
-  exports** (2 core + 7 arena + 54 layout + 77 style + 101 render-plan + 18
-  font + 11 hit + 15 svg + 12 anim) **+ `memory`, `__data_end`, `__heap_base`**.
+- 0 imports; one shared `memory`; 0 global exports; exactly **322 exports =
+  321 function exports** (2 core + 7 arena + 54 layout + 101 style + 101
+  render-plan + 18 font + 11 hit + 15 svg + 12 anim) **+ `memory`**.
 - Committed artifact: `dist-v5/audit_core.wasm` (+ deterministic Brotli twin
   `dist-v5/audit_core.wasm.br` and `dist-v5/wasm-core-pack.manifest.json`).
   The full ABI 5 contract is [`ABI.md`](ABI.md) §13.
@@ -50,7 +51,7 @@ section GC.
 
 The former default-feature (`default = []`) core ABI v1 Rust profile has been
 retired by M111: the default build now compiles the unified core ABI 5 surface
-(297 functions / 300 exports / `0x7ffffffe`). The historical v1 base union was
+(321 functions / 322 exports / `0x7ffffffe`). The historical v1 base union was
 112 combined exports (109 functions: 2 core + 34 layout + 15 style + 43
 render-plan + 15 font + 3 linker exports), `air_core_abi_version() == 1`, caps
 `0x7e`; it is retained only as historical contract reference in
@@ -189,23 +190,26 @@ slice into one exact profile — the only committed unified core artifact:
     (3 COMP-1b render abi-v12 conic exports), bit 28
     `CAP_RENDER_GROUP_BOUNDS 0x10000000` (7 COMP-1d render abi-v13
     group-bounds exports), bit 29 `CAP_STYLE_VALUES_PARSE 0x20000000`
-    (11 style values-parse exports) and bit 30 `CAP_STYLE_INLINE_PARSE
-    0x40000000` (11 style inline-parse exports)
+    (11 style values-parse + 9 values-parse-ext + 24 M142 VALABI exports)
+    and bit 30 `CAP_STYLE_INLINE_PARSE 0x40000000` (11 style inline-parse
+    exports)
   - bit 0 and bit 31 reserved (must be 0); known mask `0x7ffffffe`
     (`KNOWN_CAPABILITIES`), namespace mask stays `0x71e`
-- 0 imports, one shared `memory`; 300 exports = 297 function exports
-  (2 core + 7 arena + 54 layout + 77 style + 101 render-plan + 18 font +
-  11 hit + 15 svg + 12 anim) + `memory`, `__data_end`, `__heap_base`. Exact
-  single surface (no optional group).
+- 0 imports, one shared `memory`, 0 global exports (`__data_end` /
+  `__heap_base` are stripped by COREB2); 322 exports = 321 function exports
+  (2 core + 7 arena + 54 layout + 101 style + 101 render-plan + 18 font +
+  11 hit + 15 svg + 12 anim) + `memory`. Exact single surface (no optional
+  group).
 - Namespace ABI versions: layout 2, style 1, render-plan 3, hit 1, svg 1,
   anim 1, arena handoff registry 1; font has no version export. The additive
   v5 slices carry their own slice version exports (`air_layout_text_abi_version`,
   `air_style_selector_abi_version`, `air_style_selector_query_abi_version`,
   `air_style_value_abi_version`, `air_style_inline_abi_version`,
   `air_svg_query_abi_version` = 1; `sticky-v1` has no version export).
-- The 95 aggregated v5 exports: 5 layout text-layout + 4 layout sticky-v1,
-  8 style selector-parse + 5 style selector-query + 11 style values-parse +
-  9 style values-parse-ext + 11 style inline-parse + 3 style
+- The 128 aggregated v5 exports: 5 layout text-layout + 4 layout sticky-v1
+  + 1 layout math-expr-v1, 8 style selector-parse + 5 style selector-query +
+  11 style values-parse + 9 style values-parse-ext + 24 M142 VALABI value
+  exports + 11 style inline-parse + 3 style
   inline-parse-ext + 2 style clip-geometry-box refbox map exports (folded
   under `CAP_STYLE`, no new capability bit; M545 moved the
   `#[no_mangle]` test probe `air_style_clip_parse_box_kind` behind its own
@@ -238,8 +242,8 @@ slice into one exact profile — the only committed unified core artifact:
   hit/svg/anim crates are linked with `default-features = false`; the style
   kernel's `clip-parse-box-probe` is NOT enabled, so the test probe
   `air_style_clip_parse_box_kind` is not compiled into the core; render 101 /
-  layout 54 / style 77 / svg 15 / font 18 / 297 functions / 300 exports / caps
-  `0x7ffffffe`).
+  layout 54 / style 101 / svg 15 / font 18 / 321 functions / 322 exports /
+  caps `0x7ffffffe`).
 - `src/lib.rs` — core ABI version/capability constants for the unified core
   (always `ABI_VERSION = 5` / `0x7ffffffe` with `CAP_RENDER_S2F_CONTEXT 0x8000`,
   `CAP_RENDER_S2I_INSTANCE_RANGE 0x10000`, `CAP_RENDER_GEOM_CLIP 0x20000`,
@@ -259,7 +263,7 @@ slice into one exact profile — the only committed unified core artifact:
   the export-name table `EXPORT_NAMES`.
 - `src/layout.rs`, `src/style.rs`, `src/render_plan.rs`, `src/font.rs` —
   namespace modules re-exporting the linked kernel's `core_embed`, pinning
-  the export-name lists (layout 54 / style 77 / render-plan 101 / font 18 in
+  the export-name lists (layout 54 / style 101 / render-plan 101 / font 18 in
   the unified core) and capability bits, and calling the kernel's `init` /
   `force_link`.
 - `src/hit.rs`, `src/svg.rs`, `src/anim.rs` — namespace
@@ -285,14 +289,14 @@ slice into one exact profile — the only committed unified core artifact:
   bounds/alignment validation, the 64 MiB cap, frame commit/rollback and
   generation/checkpoint handling.
 - `tests/abi_contract.rs` — unit tests for core ABI version/capabilities,
-  capability bits, export counts (297 unique names, prefixes), namespace
+  capability bits, export counts (321 unique names, prefixes), namespace
   linkage to the embedded `core_embed` tables, init/force-link idempotence,
   a linked-namespace ABI smoke, the live `air_arena_*` registry exports
   (including a `handoff::publish` round-trip), the unified Cargo shape
   (`default = []`, direct `[dependencies]` feature closure, retired meta-
   features absent) and `ABI.md` coverage; all unconditional (no
-  `#[cfg(feature = ...)]` gates): the 54 / 77 / 101 / 18 / 11 / 15 / 12 / 7
-  namespace tables, the 297-function union and the `0x7ffffffe` capability
+  `#[cfg(feature = ...)]` gates): the 54 / 101 / 101 / 18 / 11 / 15 / 12 / 7
+  namespace tables, the 321-function union and the `0x7ffffffe` capability
   mask.
 - `scripts/build-wasm.mjs` — ABI 5-only offline/locked wasm release build
   (plain `cargo build`, no `--features`), `dist-v5` install, verification, and
@@ -300,15 +304,16 @@ slice into one exact profile — the only committed unified core artifact:
   `--deterministic`, `--verify-only`; `--abi 1|2|3|4` exits 1 before any
   write with `ABI v1..v4 unified core artifacts are retired; build/verify
   ABI 5 dist-v5 only`).
-- `scripts/verify-wasm.mjs` — ABI 5-only 0-import / exact-300-export (297
-  functions + 3 linker) / ABI 5 / `0x7ffffffe` verifier for committed
+- `scripts/verify-wasm.mjs` — ABI 5-only 0-import / exact-322-export (321
+  functions + `memory`, 0 global exports) / ABI 5 / `0x7ffffffe` verifier for
+  committed
   `dist-v5/audit_core.wasm` (default input when omitted, or an explicit
   `.wasm` path with `--abi 5` or omitted `--abi`). `ABI_PROFILES` and
   `resolveAbiProfile` only resolve profile `5` (omitted/null defaults to 5).
 - `dist-v5/audit_core.wasm` + `dist-v5/audit_core.wasm.br` +
   `dist-v5/wasm-core-pack.manifest.json` — **SOLE committed** deterministic
-  unified core artifact (ABI 5: 300 exports / 297 functions / render 101 /
-  layout 54 / style 77 / svg 15 / font 18 / caps `0x7ffffffe`), its Brotli
+  unified core artifact (ABI 5: 322 exports / 321 functions / render 101 /
+  layout 54 / style 101 / svg 15 / font 18 / caps `0x7ffffffe`), its Brotli
   twin and its core-pack manifest.
 - Retired ABI 1–4 (artifacts removed from tree; retained as historical note
   only): former `dist/` (v1, 112 exports), `dist-v2/` (v2, 159 exports),
@@ -338,8 +343,8 @@ node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v5/audi
 `cargo build --release --offline --locked --target wasm32-unknown-unknown` (no
 `--features` flag: the kernel feature closure is pinned in `[dependencies]`),
 copies `audit_core.wasm` to `crates/audit-core/dist-v5/audit_core.wasm` (or
-`--out-dir <dir>`), and verifies it against the ABI 5 profile (300 exports /
-297 functions / ABI `5` / caps `0x7ffffffe`). `--deterministic` performs two
+`--out-dir <dir>`), and verifies it against the ABI 5 profile (322 exports /
+321 functions / ABI `5` / caps `0x7ffffffe`). `--deterministic` performs two
 fresh-target-directory rebuilds and requires byte-identical output;
 `--verify-only` checks the committed `dist-v5` artifact without building.
 `--abi 1`, `--abi 2`, `--abi 3` and `--abi 4` are rejected with exit code 1
@@ -352,7 +357,7 @@ before cargo or any filesystem write.
 > historical build provenance of retired artifacts that have been deleted
 > from the repository; they are not build instructions and those files are
 > no longer committed. The sole committed unified core artifact is
-> `dist-v5/audit_core.wasm` (ABI 5, 300 exports / 297 functions / caps
+> `dist-v5/audit_core.wasm` (ABI 5, 322 exports / 321 functions / caps
 > `0x7ffffffe`).
 
 - `dist/audit_core.wasm` (M295 rebuild): 1760881 B, sha256
@@ -748,27 +753,29 @@ before cargo or any filesystem write.
   `clip-geometry-box`, refreshed by M545 to link style `values-parse-ext` +
   `inline-parse-ext` and drop the `clip-parse-box-probe` test probe, refreshed
   by M591 to link style `computed-extras` SCX1/SCR1 carriers and layout
-  `math-expr-v1`):
-  **2853733 B**, sha256
-  `251be4a7ad17d5dd899bdcdf1872d1aeca33884ea5ba3cc217539a7300241d09`, 0
-  imports, 1 memory, 300 exports (`memory`, `__data_end`, `__heap_base` +
-  297 function exports), `air_core_abi_version` (-> 5),
-  `air_core_capabilities` (-> 0x7ffffffe). Rebuilt deterministically by M591
-  via `node crates/audit-core/scripts/build-wasm.mjs --abi 5 --deterministic`
-  (two fresh-target offline `--locked` builds byte-identical, both sha256
-  `251be4a7ad17d5dd899bdcdf1872d1aeca33884ea5ba3cc217539a7300241d09`)
-  against the current merged kernels (render 101 = 55 v3 + 13 S2e + 5 S2d +
-  4 S2f + 3 S2i Stage B + 2 GEOM-1 clip + 3 COMP-1 filter-matrix + 3 GEOM-2
-  bg-geometry + 3 COMP-1a filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d
-  group-bounds; layout 54 = 44 v3 + 5 text-layout + 4 sticky-v1 + 1 math-expr-v1; style 77 =
-  20 + 8 selector-parse + 5 selector-query + 11 values-parse + 9
-  values-parse-ext + 11 inline-parse + 3 inline-parse-ext + 2 clip-geometry-box
-  refbox map + 8 computed-extras; svg 15 = 9 + 6 query; font 18 = 15 + 3 atlas-plan; arena 7;
+  `math-expr-v1`, refreshed by M142 to link the 24 VALABI value-kernel C ABI
+  exports into style `values-parse-ext`):
+  **2957154 B**, sha256
+  `bbcd1aeb35d7ccc7c6928a365bbf64b8d149342b215345803b17af79f6017a19`, 0
+  imports, 1 memory, 0 global exports, 322 exports (`memory` + 321 function
+  exports), `air_core_abi_version` (-> 5),
+  `air_core_capabilities` (-> 0x7ffffffe) against the current merged kernels
+  (render 101 = 55 v3 + 13 S2e + 5 S2d + 4 S2f + 3 S2i Stage B + 2 GEOM-1
+  clip + 3 COMP-1 filter-matrix + 3 GEOM-2 bg-geometry + 3 COMP-1a
+  filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d group-bounds; layout 54
+  = 44 v3 + 5 text-layout + 4 sticky-v1 + 1 math-expr-v1; style 101 =
+  20 + 8 selector-parse + 5 selector-query + 11 values-parse + 33
+  values-parse-ext (9 M537 + 24 M142 VALABI) + 11 inline-parse + 3
+  inline-parse-ext + 2 clip-geometry-box refbox map + 8 computed-extras;
+  svg 15 = 9 + 6 query; font 18 = 15 + 3 atlas-plan; arena 7;
   hit 11; anim 12; core 2). At the time of M396–M545 the then-committed v1
   (`dist/`), v2 (`dist-v2/`), v3 (`dist-v3/`) and v4 (`dist-v4/`) artifacts
   were unchanged by M396, M439, M456, M518, M531 and M545; they are now
   Retired ABI 1–4 (artifacts removed from tree; retained as historical note
-  only). Previous M591 pre-cascade-fix build: 2853216 B, sha256
+  only). Previous M591 build: 2853733 B, sha256
+  `251be4a7ad17d5dd899bdcdf1872d1aeca33884ea5ba3cc217539a7300241d09` (twin
+  713040 B / `81dda91df094c594fc02892fcfaf609729390daedaa8302b5dc5a2fae9796be4`);
+  previous M591 pre-cascade-fix build: 2853216 B, sha256
   `456689052e7e6b96760e9cb08101defd8f68dac101159404f07082e7f683621b` (twin
   712423 B / `2e1756bffb36589602f2eee31a21e2e0c04357e4928880c4a5d394b96ba54e24`);
   previous M545 build: 2810471 B, sha256
@@ -782,12 +789,12 @@ before cargo or any filesystem write.
   `1bcdceb8edc7b205c578dac404949327feac99437b8d117f5d2ccf3f1e445581`;
   M396/M435 build 2597230 B / `19093ce6e69fc20adb23562949e674d71735141d56a2507a51aaf5869c30bf14`).
 - `dist-v5/audit_core.wasm.br` (M396, refreshed by M439, M456, M518, M531,
-  M545 and M591):
-  **713040 B**, sha256
-  `81dda91df094c594fc02892fcfaf609729390daedaa8302b5dc5a2fae9796be4`,
+  M545, M591 and M142):
+  **734728 B**, sha256
+  `8ae3a381f893685e02e8ed41ade15a24dc88c036273226196a6cb5d30582378e`,
   deterministic Brotli twin of the committed `dist-v5/audit_core.wasm`
   (schema `audit-wasm-core-pack/1`, brotli quality 11 / lgwin 22 / generic;
-  ratio 0.2499 vs the 2853733 B raw wasm), manifest
+  ratio 0.2485 vs the 2957154 B raw wasm), manifest
   `dist-v5/wasm-core-pack.manifest.json` committed alongside.
 - M382 rebuilt `dist-v2/audit_core.wasm` + twin (2357956 B / sha256
   `c03c56d8fa73a823606e80fc5a8cbda38008c9fb55296876ec5ed1255f2afe7e`; twin

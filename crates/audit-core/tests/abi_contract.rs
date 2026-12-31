@@ -23,7 +23,8 @@ const CARGO_TOML: &str = include_str!("../Cargo.toml");
 // abi-v13 and style values-parse + inline-parse; M531 adds style
 // clip-geometry-box; M545 links style values-parse-ext + inline-parse-ext and
 // drops the clip-parse-box-probe test probe; M591 adds style computed-extras
-// SCX1/SCR1 and layout math-expr-v1). The unified core is the sole build
+// SCX1/SCR1 and layout math-expr-v1; M142 adds the 24 VALABI value-kernel
+// C ABI exports to style values-parse-ext. The unified core is the sole build
 // profile: the retired numeric meta-features abi-v2..abi-v5 no longer exist.
 //   render 101 = 73 v4 + 4 S2f render abi-v6 + 3 S2i Stage B render abi-v7 +
 //     2 GEOM-1 clip render abi-v8 + 3 COMP-1 filter-matrix render abi-v9 +
@@ -33,9 +34,10 @@ const CARGO_TOML: &str = include_str!("../Cargo.toml");
 //   layout 54 = 44 v3 + 5 text-layout-v1 (air_layout_text_*) + 4 sticky-v1
 //     (air_layout_sticky_set_scroll / _disp_count / _disp_ptr /
 //     _disp_stride_u32) + 1 math-expr-v1 (air_layout_set_math_expressions);
-//   style 77 = 20 v4 + 8 selector-parse (air_style_selector_*) + 5
+//   style 101 = 20 v4 + 8 selector-parse (air_style_selector_*) + 5
 //     selector-query (air_style_selector_query_*) + 11 values-parse
-//     (air_style_value_*) + 9 values-parse-ext (air_style_value_parse_*)
+//     (air_style_value_*) + 33 values-parse-ext (9 M537
+//     air_style_value_parse_* + 24 M142 VALABI value-kernel exports)
 //     + 11 inline-parse (air_style_inline_*) + 3 inline-parse-ext
 //     (air_style_inline_serialize_*) + 2 clip-geometry-box map exports
 //     (air_style_clip_refbox_map_*) + 8 computed-extras exports M591
@@ -44,9 +46,10 @@ const CARGO_TOML: &str = include_str!("../Cargo.toml");
 //     air_style_clip_parse_box_kind is NOT compiled into the core;
 //   svg 15 = 9 + 6 svg-query (air_svg_query_*);
 //   font 18 = 15 + 3 atlas-plan (fs_atlas_plan*).
-// Exact single surface (no optional group): 297 function exports = core 2 +
-// arena 7 + layout 54 + style 77 + render 101 + font 18 + hit 11 + svg 15 +
-// anim 12; + memory / __data_end / __heap_base = 300 exports.
+// Exact single surface (no optional group): 321 function exports = core 2 +
+// arena 7 + layout 54 + style 101 + render 101 + font 18 + hit 11 + svg 15 +
+// anim 12; + memory = 322 exports (0 linker globals: __data_end / __heap_base
+// are stripped by COREB2).
 // caps 0x7ffffffe (bits 1..30): bit 15 CAP_RENDER_S2F_CONTEXT 0x8000, bit 16
 // CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17 CAP_RENDER_GEOM_CLIP 0x20000,
 // bit 18 CAP_LAYOUT_TEXT 0x40000, bit 19 CAP_STYLE_SELECTOR_PARSE 0x80000,
@@ -132,6 +135,35 @@ const ABI_V5_ADDED_STYLE_VALUES_EXT_EXPORTS: [&str; 9] = [
     "air_style_value_parse_object_position",
     "air_style_value_parse_shadow_list",
     "air_style_value_parse_transition_shorthand",
+];
+
+// M142 VALABI value-kernel exports, gated on style `values-parse-ext` and
+// folded under CAP_STYLE_VALUES_PARSE bit 29.
+const ABI_V5_ADDED_STYLE_VALABI_EXPORTS: [&str; 24] = [
+    "air_style_value_decompose_affine_percent_calc",
+    "air_style_value_evaluate_calc",
+    "air_style_value_evaluate_timing_function",
+    "air_style_value_expand_shorthand",
+    "air_style_value_is_valid_isolation",
+    "air_style_value_is_valid_mix_blend_mode",
+    "air_style_value_is_valid_text_decoration",
+    "air_style_value_normalize_grid_line",
+    "air_style_value_parse_alignment_keyword",
+    "air_style_value_parse_animation_longhands",
+    "air_style_value_parse_background_image_layers",
+    "air_style_value_parse_css_content",
+    "air_style_value_parse_flex_basis",
+    "air_style_value_parse_font_variant_numeric",
+    "air_style_value_parse_grid_auto_flow",
+    "air_style_value_parse_grid_track_list",
+    "air_style_value_parse_keyframes",
+    "air_style_value_parse_transition_longhands",
+    "air_style_value_resolve_clip_path",
+    "air_style_value_resolve_length",
+    "air_style_value_resolve_vars",
+    "air_style_value_sample_animation_progress",
+    "air_style_value_serialize_animation_shorthand",
+    "air_style_value_serialize_transition_shorthand",
 ];
 
 const ABI_V5_ADDED_STYLE_INLINE_EXT_EXPORTS: [&str; 3] = [
@@ -232,8 +264,8 @@ const ABI_V5_CAP_RENDER_GROUP_BOUNDS: u32 = 0x10000000;
 const ABI_V5_CAP_STYLE_VALUES_PARSE: u32 = 0x20000000;
 const ABI_V5_CAP_STYLE_INLINE_PARSE: u32 = 0x40000000;
 const ABI_V5_KNOWN_CAPABILITIES: u32 = 0x7ffffffe;
-const ABI_V5_EXPECTED_FUNCTION_EXPORTS: usize = 297;
-const ABI_V5_EXPECTED_EXPORTS: usize = 300;
+const ABI_V5_EXPECTED_FUNCTION_EXPORTS: usize = 321;
+const ABI_V5_EXPECTED_EXPORTS: usize = 322;
 
 fn abi_v5_function_exports() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = Vec::with_capacity(ABI_V5_EXPECTED_FUNCTION_EXPORTS);
@@ -255,8 +287,8 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
     assert_eq!(v5.len(), ABI_V5_EXPECTED_FUNCTION_EXPORTS);
     assert_eq!(
         ABI_V5_EXPECTED_EXPORTS,
-        ABI_V5_EXPECTED_FUNCTION_EXPORTS + 3,
-        "297 functions + memory/__data_end/__heap_base = 300 exports"
+        ABI_V5_EXPECTED_FUNCTION_EXPORTS + 1,
+        "321 functions + memory = 322 exports (no __data_end/__heap_base linker globals)"
     );
     assert_eq!(
         ABI_V5_ADDED_LAYOUT_EXPORTS.len()
@@ -266,6 +298,7 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
             + ABI_V5_ADDED_STYLE_QUERY_EXPORTS.len()
             + ABI_V5_ADDED_STYLE_VALUES_EXPORTS.len()
             + ABI_V5_ADDED_STYLE_VALUES_EXT_EXPORTS.len()
+            + ABI_V5_ADDED_STYLE_VALABI_EXPORTS.len()
             + ABI_V5_ADDED_STYLE_INLINE_EXPORTS.len()
             + ABI_V5_ADDED_STYLE_INLINE_EXT_EXPORTS.len()
             + ABI_V5_ADDED_STYLE_CLIP_EXPORTS.len()
@@ -276,8 +309,8 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
             + ABI_V5_ADDED_RENDER_GROUP_BOUNDS_EXPORTS.len()
             + ABI_V5_ADDED_SVG_EXPORTS.len()
             + ABI_V5_ADDED_FONT_EXPORTS.len(),
-        104,
-        "the 104 additive kernel-slice exports over the retired v4 base surface"
+        128,
+        "the 128 additive kernel-slice exports over the retired v4 base surface"
     );
     assert!(
         !v5.contains(&"air_style_clip_parse_box_kind"),
@@ -291,7 +324,7 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
     assert_eq!(count("air_core_"), 2);
     assert_eq!(count("air_arena_"), 7);
     assert_eq!(count("air_layout_"), 54);
-    assert_eq!(count("air_style_"), 77);
+    assert_eq!(count("air_style_"), 101);
     assert_eq!(count("air_render_"), 101);
     assert_eq!(count("fs_"), 18);
     assert_eq!(count("air_hit_"), 11);
@@ -316,6 +349,7 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
     assert_eq!(ABI_V5_ADDED_STYLE_QUERY_EXPORTS.len(), 5);
     assert_eq!(ABI_V5_ADDED_STYLE_VALUES_EXPORTS.len(), 11);
     assert_eq!(ABI_V5_ADDED_STYLE_VALUES_EXT_EXPORTS.len(), 9);
+    assert_eq!(ABI_V5_ADDED_STYLE_VALABI_EXPORTS.len(), 24);
     assert_eq!(ABI_V5_ADDED_STYLE_INLINE_EXPORTS.len(), 11);
     assert_eq!(ABI_V5_ADDED_STYLE_INLINE_EXT_EXPORTS.len(), 3);
     assert_eq!(ABI_V5_ADDED_STYLE_CLIP_EXPORTS.len(), 2);
@@ -340,6 +374,9 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
         assert!(name.starts_with("air_style_selector_query"), "style export `{name}` prefix");
     }
     for name in ABI_V5_ADDED_STYLE_VALUES_EXPORTS {
+        assert!(name.starts_with("air_style_value_"), "style export `{name}` prefix");
+    }
+    for name in ABI_V5_ADDED_STYLE_VALABI_EXPORTS {
         assert!(name.starts_with("air_style_value_"), "style export `{name}` prefix");
     }
     for name in ABI_V5_ADDED_STYLE_INLINE_EXPORTS {
@@ -496,8 +533,8 @@ fn abi_md_and_readme_document_v5_profile() {
         );
     }
     for needle in [
-        "297",
-        "300",
+        "321",
+        "322",
         "0x7ffffffe",
         "0x8000",
         "0x10000",
@@ -571,7 +608,7 @@ fn abi_md_and_readme_document_v5_profile() {
     ] {
         assert!(ABI_MD.contains(needle), "ABI.md must document unified token {needle}");
     }
-    for needle in ["dist-v5", "297", "300", "0x7ffffffe"] {
+    for needle in ["dist-v5", "321", "322", "0x7ffffffe"] {
         assert!(README_MD.contains(needle), "README.md must mention unified token {needle}");
     }
     // The retired core meta-features must be documented as removed, and the
@@ -611,7 +648,7 @@ fn abi_md_mentions_only_known_export_identifiers() {
             if token.starts_with(prefix) && token.len() > prefix.len() {
                 assert!(
                     known.contains(token) || documented_non_core.contains(token),
-                    "ABI.md mentions export-like identifier `{token}` outside the 297-function unified core contract"
+                    "ABI.md mentions export-like identifier `{token}` outside the 321-function unified core contract"
                 );
                 break;
             }
@@ -737,7 +774,7 @@ fn unified_core_exports_report_version_five_and_capabilities_0x7ffffffe() {
 }
 
 #[test]
-fn unified_namespace_tables_match_linked_kernels_and_union_is_297() {
+fn unified_namespace_tables_match_linked_kernels_and_union_is_321() {
     let set = |names: &[&'static str]| names.iter().copied().collect::<BTreeSet<_>>();
     assert_eq!(set(layout::EXPORT_NAMES), set(&layout::core_embed::EXPORTS));
     // M545: the clip-geometry-box test probe air_style_clip_parse_box_kind
@@ -772,7 +809,7 @@ fn unified_namespace_tables_match_linked_kernels_and_union_is_297() {
     ]));
 
     assert_eq!(layout::EXPORT_NAMES.len(), 54);
-    assert_eq!(style::EXPORT_NAMES.len(), 77);
+    assert_eq!(style::EXPORT_NAMES.len(), 101);
     assert_eq!(render_plan::EXPORT_NAMES.len(), 101);
     assert_eq!(font::EXPORT_NAMES.len(), 18);
     assert_eq!(hit::EXPORT_NAMES.len(), 11);
@@ -780,7 +817,7 @@ fn unified_namespace_tables_match_linked_kernels_and_union_is_297() {
     assert_eq!(anim::EXPORT_NAMES.len(), 12);
     assert_eq!(arena_handoff::EXPORT_NAMES.len(), 7);
     assert_eq!(layout::core_embed::EXPORTS.len(), 54);
-    assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 77);
+    assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 101);
     assert_eq!(render_plan::core_embed::EXPORT_FUNCTION_NAMES.len(), 101);
     assert_eq!(font::core_embed::EXPORTS.len(), 18);
     assert_eq!(hit::core_embed::EXPORT_FUNCTION_NAMES.len(), 11);
@@ -810,6 +847,9 @@ fn unified_namespace_tables_match_linked_kernels_and_union_is_297() {
         assert!(style_names.contains(name), "style table must include export {name}");
     }
     for name in ABI_V5_ADDED_STYLE_VALUES_EXT_EXPORTS {
+        assert!(style_names.contains(name), "style table must include export {name}");
+    }
+    for name in ABI_V5_ADDED_STYLE_VALABI_EXPORTS {
         assert!(style_names.contains(name), "style table must include export {name}");
     }
     for name in ABI_V5_ADDED_STYLE_INLINE_EXPORTS {
@@ -889,7 +929,7 @@ fn unified_namespace_init_force_link_and_live_exports() {
     assert_eq!(layout::force_link(), 54);
     style::force_link();
     style::force_link();
-    assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 77);
+    assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 101);
     assert_eq!(render_plan::init(), 0);
     assert_eq!(render_plan::init(), 0);
     let render_symbols = render_plan::core_embed::export_symbols();
@@ -985,6 +1025,24 @@ fn unified_namespace_init_force_link_and_live_exports() {
         audit_style_kernel::abi::air_style_value_result_count(),
         0
     );
+    // The 24 M142 VALABI value-kernel exports are live (values-parse-ext,
+    // folded under CAP_STYLE_VALUES_PARSE bit 29) and reuse the shared
+    // values result buffer / text pool / error code. Zero-length inputs
+    // exercise the entry points without needing a wasm32 arena pointer.
+    assert_eq!(
+        audit_style_kernel::abi::air_style_value_is_valid_isolation(0, 0),
+        0
+    );
+    assert_eq!(audit_style_kernel::abi::air_style_value_result_count(), 1);
+    assert_eq!(audit_style_kernel::abi::air_style_value_result_stride(), 16);
+    assert_eq!(audit_style_kernel::abi::air_style_value_error_code(), 0);
+    assert_eq!(
+        audit_style_kernel::abi::air_style_value_evaluate_timing_function(0, 0, 0.5),
+        0
+    );
+    assert_eq!(audit_style_kernel::abi::air_style_value_result_count(), 1);
+    assert_eq!(audit_style_kernel::abi::air_style_value_result_stride(), 16);
+    assert_eq!(audit_style_kernel::abi::air_style_value_error_code(), 0);
     // The 11 style inline-parse slice exports are live (slice ABI 1).
     assert_eq!(
         audit_style_kernel::abi::air_style_inline_abi_version(),
