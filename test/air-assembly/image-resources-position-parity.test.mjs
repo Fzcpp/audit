@@ -14,17 +14,38 @@
 //   (centered); object-fit cover/contain letterbox invariants are unchanged.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   resolveObjectFitConcrete,
   resolveObjectPositionOffsets,
 } from '../../src/air-assembly/image-resources.mjs';
 import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+import {
   parseBackgroundPosition,
   parseLength,
   resolveLength,
   splitValueTokens,
 } from '../../src/air-style/values.mjs';
+
+const PRIOR_PROVIDER = getValueCoreAdapterProvider();
+let boundAdapter = null;
+
+test.before(() => {
+  const wasmBytes = readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {});
+  boundAdapter = createValueCoreAdapter({ exports: instance.exports, memory: instance.exports.memory });
+  setValueCoreAdapterProvider(boundAdapter);
+});
+
+test.after(() => {
+  setValueCoreAdapterProvider(PRIOR_PROVIDER);
+  assert.equal(getValueCoreAdapterProvider(), PRIOR_PROVIDER);
+});
 
 const EPS = 1e-4;
 const CW = 300;
