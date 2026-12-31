@@ -19,6 +19,11 @@ import { readFileSync } from 'node:fs';
 import {
   ANIM_KERNEL_REQUIRED_EXPORTS,
 } from '../../src/air-runtime/anim-kernel-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createHostAnimationSampler } from '../../src/air-runtime/host-animation-sampler.mjs';
 import { SIDE_TABLE_KIND } from '../../src/air-contracts/style-side-tables-core.mjs';
 import {
@@ -33,6 +38,20 @@ import {
 const CORE_WASM = new Uint8Array(
   readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
 );
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {}).exports;
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => VALUE_CORE_ADAPTER);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 function unifiedAnimCore() {
   const instance = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});

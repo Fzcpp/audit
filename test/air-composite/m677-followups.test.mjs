@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createMockGL, GL_CONSTANTS as GL } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import {
   createLayerCompositor,
   normalizeBlendHook,
@@ -15,6 +21,25 @@ import {
   normalizeTintColor,
   backdropFilterPassPlan,
 } from '../../src/air-composite/blur.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueCoreProvider = null;
+test.before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => VALUE_CORE_ADAPTER);
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 function approx(actual, expected, eps = 1e-6) {
   assert.ok(Number.isFinite(actual) && Math.abs(actual - expected) <= eps, `expected ${actual} ~= ${expected}`);
