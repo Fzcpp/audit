@@ -4,13 +4,14 @@ import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { configureSvgCore } from '../../src/air-svg/index.mjs';
 
 // Production `serializeSvgNode` / raster cache / registry route through the
-// unified core `air_svg_*` namespace. Tests load the committed ABI v3 core
-// through the existing `src/air-kernel-core` loader and install it once.
-const CORE_V3_WASM_URL = new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url);
-const coreBytes = readFileSync(CORE_V3_WASM_URL);
+// unified core `air_svg_*` namespace. Tests load the committed ABI v5 core
+// (`crates/audit-core/dist-v5/audit_core.wasm`) through the existing
+// `src/air-kernel-core` loader and install it once.
+const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const coreBytes = readFileSync(CORE_V5_WASM_URL);
 export const svgCore = loadCoreWasm({
   wasmBytes: new Uint8Array(coreBytes.buffer, coreBytes.byteOffset, coreBytes.byteLength).slice(),
-  abi: 3,
+  abi: 5,
 });
 configureSvgCore(svgCore);
 
