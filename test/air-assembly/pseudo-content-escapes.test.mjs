@@ -8,7 +8,7 @@ import {
   adaptPseudoContentForLayout,
   adaptPseudoContentForPaint,
 } from '../../src/air-assembly/pseudo-elements.mjs';
-import { parseCssContent } from '../../src/air-style/values.mjs';
+import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
 import { lookupPseudoBox } from '../../src/air-layout/rust-layout.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import {
@@ -17,6 +17,18 @@ import {
   createMockGL2,
   readFontShaperWasm,
 } from './helpers.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const parseCssContent = (text) => VALUE_CORE_ADAPTER.parseCssContent(text);
 
 const WASM = readFontShaperWasm();
 const FONT_CPS = [32, 65, 86, 97, 98, 110, 111, 101, 50, 0x2713, 0x2605, 0x25b6, 0x1f512, 0x1f600, 0x2022];

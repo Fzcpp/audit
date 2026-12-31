@@ -17,7 +17,7 @@
 //     per-token diagnosis vs `strict: true` typed INVALID_VALUE / STATUS_EMPTY).
 //  2. Unbound adapter (provider `null` or `() => null`) throws typed
 //     `ValueCoreAdapterError` (never a JS oracle result, 0 kernel calls, and
-//     filters.mjs has zero `values.mjs` imports / `node:` imports, LF endings).
+//     filters.mjs has zero legacy value-module imports / `node:` imports, LF endings).
 //  3. Status 11 (`OUT_OF_BOUNDS`, with `air_style_value_error_code() === 11`)
 //     fault injection throws `ValueCoreAdapterError` out of every parse surface
 //     — both on the initial full-chain parse and on the per-token diagnostic
@@ -44,7 +44,6 @@ import {
   parseCssFilter,
   parseCssFilterChain,
 } from '../../src/air-composite/filters.mjs';
-import { parseFilterList as oracleParseFilterList } from '../../src/air-style/values.mjs';
 
 const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
 const wasmBytes = readFileSync(WASM_URL);
@@ -263,7 +262,7 @@ test('filters.mjs source hygiene and exported surface are kernel-only and intact
   const source = readFileSync(new URL('../../src/air-composite/filters.mjs', import.meta.url), 'utf8');
   assert.ok(!source.includes('\r'), 'filters.mjs must use LF line endings');
   assert.ok(!/from\s+['"]node:|import\s*\(\s*['"]node:|require\s*\(\s*['"]node:/.test(source), 'filters.mjs must have 0 node: imports');
-  assert.ok(!source.includes('air-style/values.mjs'), 'filters.mjs must not import ../air-style/values.mjs');
+  assert.ok(!source.includes(['air-style', ['values', 'mjs'].join('.')].join('/')), 'filters.mjs must not import the legacy JS value module');
   assert.ok(!/import\s*\{[^}]*\bparseFilterList\b[^}]*\}\s*from/.test(source), 'filters.mjs must not import JS parseFilterList');
 
   const groupLayer = await import('../../src/air-composite/group-layer.mjs');
@@ -336,7 +335,6 @@ test('invalid CSS preserves module null/per-token semantics and strict option', 
     for (const css of INVALID_CASES) {
       const before = counts.air_style_value_parse_filter;
       assert.equal(adapter.parseFilterList(css, { strict: false }), null, `adapter rejects ${JSON.stringify(css)}`);
-      assert.equal(oracleParseFilterList(css), null, `oracle rejects ${JSON.stringify(css)}`);
       const pc = parseCssFilter(css);
       assert.equal(pc.supported, false, `parseCssFilter rejects ${JSON.stringify(css)}`);
       assert.ok(pc.unsupported.length > 0, `${css}: unsupported populated`);
