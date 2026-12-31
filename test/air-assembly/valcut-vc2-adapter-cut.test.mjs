@@ -22,6 +22,7 @@ import {
   attachResolvedClipPath,
   clipShapeBounds,
   clipShapeContainsPoint,
+  createClipPathKernelAdapter,
   parseBasicClipPath,
   resolveClipPathForBox,
   resolveClipPathString,
@@ -464,4 +465,22 @@ test('VC2 css-text: kernel fault from parseKeyframes propagates as ValueCoreAdap
       },
     );
   });
+});
+
+test('VC2 clip-path: kernel adapter resolveClipPathString rethrows ValueCoreAdapterError when provider unbound', () => {
+  const kernelAdapter = createClipPathKernelAdapter({ exports: REAL_EXPORTS, memory: REAL_EXPORTS.memory });
+  withProvider(null, () => {
+    assert.throws(
+      () => kernelAdapter.resolveClipPathString('polygon(0 0, 100% 0, 0 100%)', BOX, CTX),
+      (error) => {
+        assert.ok(error instanceof ValueCoreAdapterError, 'typed ValueCoreAdapterError');
+        assert.equal(error.code, VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS, 'code');
+        assert.equal(error.details.reason, 'adapter-unbound', 'reason');
+        return true;
+      },
+    );
+    assert.equal(kernelAdapter.resolveClipPathString('none', BOX, CTX), null, 'none still resolves to null');
+    assert.equal(kernelAdapter.resolveClipPathString('inherit', BOX, CTX), null, 'inherit still resolves to null');
+  });
+  assert.equal(kernelAdapter.resolveClipPathString('polygon(0 0)', BOX, CTX), null, 'non-adapter parse null still returns null');
 });

@@ -3685,6 +3685,7 @@ export function createClipPathKernelAdapter(source) {
         record = parseBasicClipPath(text, ctx);
       } catch (error) {
         if (isKernelFaultError(error)) throw error;
+        rethrowValueCoreAdapterError(error);
         return null;
       }
       if (record === null) return null;
