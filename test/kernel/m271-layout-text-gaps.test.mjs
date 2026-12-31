@@ -41,12 +41,12 @@ test('M271 source encodes the three text gaps via existing outputs/inputs (no ne
   const compiledStyle = readCrateFile('src/layout/compiled_style.rs');
   const fontBridge = readCrateFile('src/layout/font_run_bridge.rs');
 
-  // No new air_layout_* exports were declared: the abi-v3 surface stays
-  // 44 functions (34 + 6 + 4) once the independent sticky-v1 / hooks-v1
-  // feature slices are excluded.
+  // No new abi-v3 air_layout_* exports were declared: the abi-v3 surface stays
+  // 44 functions (34 + 6 + 4) once the independent sticky-v1 / hooks-v1 /
+  // math-expr-v1 feature slices are excluded.
   const exportDecls = [...v2Abi.matchAll(/((?:#\[[^\]]*\]\n)+)pub extern "C" fn (air_layout_[a-z0-9_]+)/g)];
   const baseExports = exportDecls
-    .filter((m) => !/feature = "(?:sticky-v1|hooks-v1)"/.test(m[1]))
+    .filter((m) => !/feature = "(?:sticky-v1|hooks-v1|math-expr-v1)"/.test(m[1]))
     .map((m) => m[2]);
   const unique = new Set(baseExports);
   assert.equal(unique.size, 44, 'abi-v3 surface stays 44 air_layout_* functions (34 + 6 + 4)');
