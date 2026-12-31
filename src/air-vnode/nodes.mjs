@@ -129,7 +129,7 @@ import {
   validateClassToken, parseClassList, classTokensMatch, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName, canonicalSvgTagName,
   ASCII_WHITESPACE_RE, isAncestorFieldsetDisabled, compareTreeOrder, tagUpperMatches,
 } from './helpers.mjs';
-import { createStyleDeclaration, parseStyleTextToEntries } from './style.mjs';
+import { createStyleDeclaration } from './style.mjs';
 import { SVG_NS as _SVG_NS, HTML_NS as _HTML_NS } from './helpers.mjs';
 import {
   addListener, removeListener, dispatchTo, VEvent, installEventHandlerProperties,
@@ -3917,7 +3917,7 @@ export class VElement extends VNode {
     if (key === 'style') {
       this._styleAttrSyncing = true;
       try {
-        this._styleDecl._replaceEntries(parseStyleTextToEntries(val));
+        this._styleDecl._replaceFromAttributeValue(val);
         const normalized = this._styleDecl.cssText;
         if (normalized !== val) this._attrs.set('style', normalized);
       } finally {

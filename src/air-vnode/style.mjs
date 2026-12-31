@@ -1013,6 +1013,27 @@ export class VStyleDeclaration {
     return this._entries.map((e) => [e[0], e[1], e[2]]);
   }
   _replaceEntries(entries) {
+    // M539：绑定 inline core provider 时，属性路径 / cloneNode 的整块替换同样
+    // 委托 Rust inline kernel：把 [name,value,prio] 三元组序列化为声明文本交
+    // adapter.parseCssText（shorthand 展开与长手校验全部由内核完成；typed
+    // InlineCoreAdapterError 直接冒泡，不回退 JS）。与 legacy 路径一致：不触发
+    // _onChange。未绑定 provider 时走下方原 JS 循环（逐字不变）。
+    const adapter = resolveInlineCoreAdapter();
+    if (adapter) {
+      let text = '';
+      for (const e of entries || []) {
+        if (!e) continue;
+        const name = e[0];
+        if (name == null) continue;
+        const value = e[1] == null ? '' : String(e[1]);
+        const rawPrio = String(e[2] == null ? '' : e[2]).trim().toLowerCase();
+        const prio = rawPrio.startsWith('!') ? rawPrio.slice(1).trim() : rawPrio;
+        const important = prio === 'important';
+        text += `${text ? '; ' : ''}${styleNameToKebab(name)}: ${value}${important ? ' !important' : ''}`;
+      }
+      this._entries = adapter.parseCssText(text);
+      return;
+    }
     // 属性路径（setAttribute('style')）与克隆走这里：shorthand 条目在此展开，
     // 非法条目丢弃、其余按序后写覆盖先写（与 _applyCssText 同口径）。
     const next = [];
@@ -1033,6 +1054,19 @@ export class VStyleDeclaration {
       }
     }
     this._entries = next;
+  }
+  _replaceFromAttributeValue(rawValue) {
+    // M539：setAttribute('style') 属性路径（nodes.mjs）。绑定 inline core
+    // provider 时直接把原始属性串交内核解析（不再先跑 JS
+    // parseStyleTextToEntries），与 _applyCssText 绑定分支同口径；与 legacy
+    // 属性路径的 _replaceEntries 一致不触发 _onChange。未绑定回退 legacy
+    // JS 解析 + _replaceEntries。
+    const adapter = resolveInlineCoreAdapter();
+    if (adapter) {
+      this._entries = adapter.parseCssText(rawValue == null ? '' : String(rawValue));
+      return;
+    }
+    this._replaceEntries(parseStyleTextToEntries(rawValue));
   }
   get cssText() { return serializeEntries(this._entries); }
   set cssText(v) { this._applyCssText(v); }
