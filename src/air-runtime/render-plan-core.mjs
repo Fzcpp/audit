@@ -5597,7 +5597,8 @@ export function preparePlanInput(input, env = {}) {
   }
   function safeNormalize(rawStyle, extras, v2Ctx, nodeId = -1, pseudo = null) {
     try {
-      return normalizeStyle(v2Ctx && v2Ctx.words ? null : rawStyle, legacySideTables, extras, v2Ctx);
+      const style = normalizeStyle(v2Ctx && v2Ctx.words ? null : rawStyle, legacySideTables, extras, v2Ctx);
+      return v2Ctx && v2Ctx.words ? mergeV2HostExtrasFields(style, extras, v2Ctx.words) : style;
     } catch (error) {
       if (usesV2OnlyNormalization(rawStyle) && v2Ctx && v2Ctx.words) {
         failStyle(nodeId, 'v2-normalize-failed', {
@@ -5650,11 +5651,7 @@ export function preparePlanInput(input, env = {}) {
           { nodeId, feature: 'animations' },
         );
       }
-      const normalized = mergeV2HostExtrasFields(
-        safeNormalize(rawStyle, extras, { words: styleInfo.originalRow, tables: tablesV2 }, nodeId),
-        extras,
-        styleInfo.originalRow,
-      );
+      const normalized = safeNormalize(rawStyle, extras, { words: styleInfo.originalRow, tables: tablesV2 }, nodeId);
       if (usesV2OnlyNormalization(rawStyle)) stats.v2OnlyRows += 1;
       // A display:none or visibility-hidden node paints nothing; the JS walk
       // and the kernel both skip paint-only pre-scan/staging for it.
@@ -5807,11 +5804,7 @@ export function preparePlanInput(input, env = {}) {
     const hidden = rowIsHidden(styleInfo.row);
     if (!hidden && !s2dEnabled) checkNodeResources(node, nodeId, svgResolver);
     const v2Ctx = styleInfo.originalRow ? { words: styleInfo.originalRow, tables: tablesV2 } : undefined;
-    const ownNormalized = mergeV2HostExtrasFields(
-      safeNormalize(rawStyle, extras, v2Ctx, nodeId),
-      extras,
-      styleInfo.originalRow,
-    );
+    const ownNormalized = safeNormalize(rawStyle, extras, v2Ctx, nodeId);
     if (usesV2OnlyNormalization(rawStyle) && v2Ctx) stats.v2OnlyRows += 1;
     const parentRawStyle = parentRec ? parentRec.rawStyle : null;
     const parentStyle = parentRec ? parentRec.normalized : null;
@@ -6230,11 +6223,7 @@ export function preparePlanInput(input, env = {}) {
     const extras = entry.boxExtras !== undefined && entry.boxExtras !== null
       ? entry.boxExtras
       : readPseudoBoxExtras(originNode, pseudo);
-    const normalizedBase = mergeV2HostExtrasFields(
-      safeNormalize(entry.rawStyle, extras, v2Ctx, originNodeId, pseudo),
-      extras,
-      styleInfo.originalRow,
-    );
+    const normalizedBase = safeNormalize(entry.rawStyle, extras, v2Ctx, originNodeId, pseudo);
     const normalizedStyle = Array.isArray(entry.backgroundLayers)
       ? { ...normalizedBase, backgroundLayers: entry.backgroundLayers }
       : normalizedBase;

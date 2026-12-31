@@ -2394,6 +2394,27 @@ export function buildRenderPlan(input = {}) {
     return raw === undefined ? null : raw;
   }
 
+  function isMalformedTypedStyleRow(value) {
+    if (!value || typeof value !== 'object') return false;
+    if (isStyleRecordV2Row(value)) return false;
+    if (ArrayBuffer.isView(value)) return typeof value.length === 'number' && value.length !== 80;
+    if (value instanceof ArrayBuffer) return value.byteLength !== 80 * 4;
+    if (value.u32 && typeof value.u32.length === 'number') return value.u32.length !== 80;
+    return false;
+  }
+
+  function normalizePlanStyle(raw, extras, v2) {
+    if (!((raw && typeof raw === 'object') || v2 !== null)) return null;
+    const rawArg = isStyleRecordV2Row(raw) || isMalformedTypedStyleRow(raw)
+      ? raw
+      : (v2 !== null || isStyleRecord(raw) ? null : raw);
+    const normalized = normalizeStyle(rawArg, sideTables, extras, v2);
+    if (v2 !== null || isStyleRecordV2Row(raw)) {
+      return mergeV2HostExtrasFields(normalized, extras, (v2 && v2.words) || (isStyleRecordV2Row(raw) ? raw : null));
+    }
+    return normalized;
+  }
+
   function getStyleOptional(node) {
     if (node && typeof node === 'object') {
       if (styleCache.has(node)) return styleCache.get(node);
@@ -2403,13 +2424,7 @@ export function buildRenderPlan(input = {}) {
       if (v2 === null && planV2Tables && isStyleRecordV2Row(raw)) {
         v2 = { words: raw, tables: planV2Tables };
       }
-      const normalized = (raw && typeof raw === 'object') || v2 !== null
-        ? mergeV2HostExtrasFields(
-          normalizeStyle(isStyleRecordV2Row(raw) ? raw : (v2 !== null || isStyleRecord(raw) ? null : raw), sideTables, extras, v2),
-          extras,
-          (v2 && v2.words) || (isStyleRecordV2Row(raw) ? raw : null),
-        )
-        : null;
+      const normalized = normalizePlanStyle(raw, extras, v2);
       styleCache.set(node, normalized);
       return normalized;
     }
@@ -2419,13 +2434,7 @@ export function buildRenderPlan(input = {}) {
     if (v2 === null && planV2Tables && isStyleRecordV2Row(raw)) {
       v2 = { words: raw, tables: planV2Tables };
     }
-    return (raw && typeof raw === 'object') || v2 !== null
-      ? mergeV2HostExtrasFields(
-        normalizeStyle(isStyleRecordV2Row(raw) ? raw : (v2 !== null || isStyleRecord(raw) ? null : raw), sideTables, extras, v2),
-        extras,
-        (v2 && v2.words) || (isStyleRecordV2Row(raw) ? raw : null),
-      )
-      : null;
+    return normalizePlanStyle(raw, extras, v2);
   }
 
   function getStyle(node) {
@@ -3485,11 +3494,7 @@ export function buildRenderPlan(input = {}) {
     if (v2Pseudo === null && planV2Tables && isStyleRecordV2Row(entry.rawStyle)) {
       v2Pseudo = { words: entry.rawStyle, tables: planV2Tables };
     }
-    entry.normalizedStyle = mergeV2HostExtrasFields(
-      normalizeStyle(isStyleRecordV2Row(entry.rawStyle) ? entry.rawStyle : (v2Pseudo !== null || isStyleRecord(entry.rawStyle) ? null : entry.rawStyle), sideTables, extras, v2Pseudo),
-      extras,
-      (v2Pseudo && v2Pseudo.words) || (isStyleRecordV2Row(entry.rawStyle) ? entry.rawStyle : null),
-    );
+    entry.normalizedStyle = normalizePlanStyle(entry.rawStyle, extras, v2Pseudo);
     if (Array.isArray(entry.backgroundLayers)) {
       const nextStyle = copyStyleV2Meta(entry.normalizedStyle, { ...entry.normalizedStyle, backgroundLayers: entry.backgroundLayers });
       const meta = styleV2MetaOf(nextStyle);

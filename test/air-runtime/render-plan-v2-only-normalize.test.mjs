@@ -1386,3 +1386,26 @@ test('S6-4a element path merges row-absent host extras (filter/decoration) while
   });
   assert.ok(plan.items.some((i) => i.nodeId === node.nodeId && (i.role === 'filter' || (Array.isArray(i.filter) && i.filter.length > 0)) || (Array.isArray(plan.filters) && plan.filters.length > 0)), 'row-absent extras filter reaches the JS plan');
 });
+
+test('M481 r4 P2: malformed-length typed styleOf rows throw typed INVALID_WORDS and plain filter:[] still beats extras', () => {
+  const node = el('div', { className: 'plainrow' });
+  const root = doc([node]);
+  const layoutOf = () => ({ x: 0, y: 0, width: 40, height: 30 });
+  for (const len of [129, 130]) {
+    const badLen = new Uint32Array(len);
+    assert.throws(
+      () => buildRenderPlan({ root: node, styleOf: () => badLen, layoutOf, viewport: VP }),
+      (err) => Boolean(err && err.code === 'INVALID_WORDS'),
+      `${len}-word typed row fails closed with INVALID_WORDS`,
+    );
+  }
+  const plan = buildRenderPlan({
+    root: node,
+    styleOf: () => ({ bgColor: [0, 0, 0, 0], filter: [] }),
+    boxExtrasOf: () => ({ filter: [{ type: 'blur', value: 4 }] }),
+    layoutOf,
+    viewport: VP,
+  });
+  assert.ok(!plan.items.some((i) => i.nodeId === node.nodeId && i.role === 'filter'), 'plain explicit filter:[] still beats extras filter');
+  assert.equal(plan.filters.length, 0, 'no filter table rows from ignored extras filter');
+});
