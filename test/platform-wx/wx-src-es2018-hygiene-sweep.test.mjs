@@ -40,7 +40,6 @@ const SWEPT_FILES = [
   'src/air-runtime/runtime.mjs',
   'src/air-style/style-record-v2-emit.mjs',
   'src/air-style/table-style.mjs',
-  'src/air-style/values.mjs',
   'src/air-texture/image-registry.mjs',
   'src/air-texture/image-resource-uploader.mjs',
   'src/air-vnode/document.mjs',
