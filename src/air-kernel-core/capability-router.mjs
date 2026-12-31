@@ -42,7 +42,29 @@
  * WeChat mini-game bundles. No runtime wiring: callers opt in explicitly.
  */
 
-export const CORE_CAP = Object.freeze({
+// ---------------------------------------------------------------------------
+// Core ABI v5 capability profile (M396, M418, M439, M456; the only profile
+// since M483 S5-7a). The ABI 1-4 capability profiles/masks are retired: every
+// router entry point accepts only ABI 5 and fails closed with
+// `CAPABILITY_ROUTER_INVALID_OPTIONS` for any retired `options.abi` value.
+//
+// Bit layout (bits 1..25 = 0x3fffffe; bit 0 reserved):
+//   bits 1..6   namespace/arena bits: LAYOUT, STYLE, RENDER, FONT,
+//               SHARED_MEMORY, ZERO_COPY_ARENA;
+//   bits 7..12  TEXT 0x80, HIT_TEST 0x100, SVG 0x200, ANIM 0x400,
+//               RENDER_EXT 0x800, ARENA_HANDOFF 0x1000;
+//   bits 13..14 RENDER_FILTERS_GROUPS 0x2000, RENDER_RESOURCES 0x4000;
+//   bits 15..25 RENDER_S2F_CONTEXT 0x8000, RENDER_S2I_INSTANCE_RANGE 0x10000,
+//               RENDER_GEOM_CLIP 0x20000, LAYOUT_TEXT 0x40000,
+//               STYLE_SELECTOR_PARSE 0x80000, SVG_QUERY 0x100000,
+//               FONT_ATLAS_PLAN 0x200000, RENDER_FILTER_MATRIX 0x400000,
+//               RENDER_BG_GEOMETRY 0x800000, LAYOUT_STICKY_V1 0x1000000,
+//               STYLE_SELECTOR_QUERY 0x2000000.
+// Bits 7..25 are feature bits, not namespace bits: the ABI 5 namespace set is
+// the eight namespaces layout / style / render / font / hit / svg / anim /
+// arena (ABI.md §13.3).
+// ---------------------------------------------------------------------------
+export const CORE_CAP_V5 = Object.freeze({
   /** Reserved. Must be 0 in every valid mask; a set reserved bit is invalid. */
   RESERVED: 1 << 0,
   /** Unified core provides the `air_layout_*` namespace. */
@@ -53,213 +75,80 @@ export const CORE_CAP = Object.freeze({
   RENDER: 1 << 3,
   /** Unified core provides the `fs_*` (font-shaper) namespace. */
   FONT: 1 << 4,
-  /** All four namespaces share one linear memory. */
+  /** All namespaces share one linear memory. */
   SHARED_MEMORY: 1 << 5,
   /** Zero-copy shared input arena is available on the core. */
   ZERO_COPY_ARENA: 1 << 6,
-});
-
-/** Every bit this router revision understands. Bits outside this mask are invalid. */
-export const CORE_KNOWN_MASK = Object.freeze(
-  CORE_CAP.LAYOUT
-  | CORE_CAP.STYLE
-  | CORE_CAP.RENDER
-  | CORE_CAP.FONT
-  | CORE_CAP.SHARED_MEMORY
-  | CORE_CAP.ZERO_COPY_ARENA,
-);
-
-/** Namespace -> capability bit that gates it. */
-export const CORE_NAMESPACE_CAP = Object.freeze({
-  layout: CORE_CAP.LAYOUT,
-  style: CORE_CAP.STYLE,
-  render: CORE_CAP.RENDER,
-  font: CORE_CAP.FONT,
-});
-
-export const CORE_NAMESPACES = Object.freeze(Object.keys(CORE_NAMESPACE_CAP));
-
-/** Namespace -> wasm export prefix (as found in the per-kernel dist artifacts). */
-export const CORE_NAMESPACE_PREFIX = Object.freeze({
-  layout: 'air_layout_',
-  style: 'air_style_',
-  render: 'air_render_',
-  font: 'fs_',
-});
-
-// ---------------------------------------------------------------------------
-// Core ABI v2 capability profile (M199 §1.1 / §7-§8, dual-artifact window).
-// v1 constants above stay the default until cutover; callers opt into v2
-// with `{ abi: 2 }` on any mask/router entry point.
-//   bit7 CAP_TEXT 0x80, bit8 CAP_HIT_TEST 0x100, bit9 CAP_SVG 0x200,
-//   bit10 CAP_ANIM 0x400, bit11 CAP_RENDER_EXT 0x800; KNOWN_MASK 0xffe.
-// ---------------------------------------------------------------------------
-export const CORE_CAP_V2 = Object.freeze({
-  ...CORE_CAP,
+  /** Text namespace feature bit (ABI v2+). */
   TEXT: 0x80,
+  /** Hit-test namespace feature bit (ABI v2+). */
   HIT_TEST: 0x100,
+  /** SVG namespace feature bit (ABI v2+). */
   SVG: 0x200,
+  /** Animation namespace feature bit (ABI v2+). */
   ANIM: 0x400,
+  /** Render side-table/clip/draw-map extension (ABI v2+). */
   RENDER_EXT: 0x800,
-});
-
-/** Every bit the v2 router profile understands (bits 1..11 = 0xffe). */
-export const CORE_KNOWN_MASK_V2 = 0xffe;
-
-/** Namespace -> capability bit that gates it under core ABI v2. */
-export const CORE_NAMESPACE_CAP_V2 = Object.freeze({
-  ...CORE_NAMESPACE_CAP,
-  hit: CORE_CAP_V2.HIT_TEST,
-  svg: CORE_CAP_V2.SVG,
-  anim: CORE_CAP_V2.ANIM,
-});
-
-export const CORE_NAMESPACES_V2 = Object.freeze(Object.keys(CORE_NAMESPACE_CAP_V2));
-
-/** Namespace -> wasm export prefix under core ABI v2. */
-export const CORE_NAMESPACE_PREFIX_V2 = Object.freeze({
-  ...CORE_NAMESPACE_PREFIX,
-  hit: 'air_hit_',
-  svg: 'air_svg_',
-  anim: 'air_anim_',
-});
-
-// ---------------------------------------------------------------------------
-// Core ABI v3 capability profile (M251). Additive over v2: bit 12
-// CAP_ARENA_HANDOFF 0x1000 (`0x1ffe` known mask) gates the 7 `air_arena_*`
-// handoff registry exports as the `arena` namespace (prefix `air_arena_`).
-// ---------------------------------------------------------------------------
-export const CORE_CAP_V3 = Object.freeze({
-  ...CORE_CAP_V2,
+  /** Arena handoff registry feature bit (ABI v3+). */
   ARENA_HANDOFF: 0x1000,
-});
-
-/** Every bit the v3 router profile understands (bits 1..12 = 0x1ffe). */
-export const CORE_KNOWN_MASK_V3 = 0x1ffe;
-
-/** Namespace -> capability bit that gates it under core ABI v3. */
-export const CORE_NAMESPACE_CAP_V3 = Object.freeze({
-  ...CORE_NAMESPACE_CAP_V2,
-  arena: CORE_CAP_V3.ARENA_HANDOFF,
-});
-
-export const CORE_NAMESPACES_V3 = Object.freeze(Object.keys(CORE_NAMESPACE_CAP_V3));
-
-/** Namespace -> wasm export prefix under core ABI v3. */
-export const CORE_NAMESPACE_PREFIX_V3 = Object.freeze({
-  ...CORE_NAMESPACE_PREFIX_V2,
-  arena: 'air_arena_',
-});
-
-// ---------------------------------------------------------------------------
-// Core ABI v4 capability profile (M367, M375, M348 survey). Additive over
-// v3: bit 13 CAP_RENDER_FILTERS_GROUPS 0x2000 (13 S2e render filters/groups
-// exports, M297) and bit 14 CAP_RENDER_RESOURCES 0x4000 (5 S2d resources /
-// image-item exports, M335). Known mask 0x7ffe. Both are feature bits, not
-// namespace bits: CORE_NAMESPACE_CAP_V4 keeps the v3 eight namespaces.
-// ---------------------------------------------------------------------------
-export const CORE_CAP_V4 = Object.freeze({
-  ...CORE_CAP_V3,
+  /** 13 S2e render filters/groups exports (ABI v4+). */
   RENDER_FILTERS_GROUPS: 0x2000,
+  /** 5 S2d resources/image-item exports (ABI v4+). */
   RENDER_RESOURCES: 0x4000,
-});
-
-/** Every bit the v4 router profile understands (bits 1..14 = 0x7ffe). */
-export const CORE_KNOWN_MASK_V4 = 0x7ffe;
-
-/** Namespace -> capability bit that gates it under core ABI v4. */
-export const CORE_NAMESPACE_CAP_V4 = Object.freeze({
-  ...CORE_NAMESPACE_CAP_V3,
-});
-
-export const CORE_NAMESPACES_V4 = Object.freeze(Object.keys(CORE_NAMESPACE_CAP_V4));
-
-/** Namespace -> wasm export prefix under core ABI v4. */
-export const CORE_NAMESPACE_PREFIX_V4 = Object.freeze({
-  ...CORE_NAMESPACE_PREFIX_V3,
-});
-
-// ---------------------------------------------------------------------------
-// Core ABI v5 capability profile (M396, M418, M439, M456). Additive over v4:
-// bit 15 CAP_RENDER_S2F_CONTEXT 0x8000 (4 S2f render abi-v6 exports, M378),
-// bit 16 CAP_RENDER_S2I_INSTANCE_RANGE 0x10000 (3 S2i Stage B render abi-v7
-// exports, M381), bit 17 CAP_RENDER_GEOM_CLIP 0x20000 (2 GEOM-1 render
-// abi-v8 exports, M390), bit 18 CAP_LAYOUT_TEXT 0x40000 (5 layout
-// text-layout-v1 exports, M389), bit 19 CAP_STYLE_SELECTOR_PARSE 0x80000
-// (8 style selector-parse exports, M392), bit 20 CAP_SVG_QUERY 0x100000
-// (6 SVG svg-query exports, M393), bit 21 CAP_FONT_ATLAS_PLAN 0x200000
-// (3 font-shaper atlas-plan exports, M395), bit 22 CAP_RENDER_FILTER_MATRIX
-// 0x400000 (3 COMP-1 render abi-v9 exports, M415), bit 23
-// CAP_RENDER_BG_GEOMETRY 0x800000 (3 GEOM-2 render abi-v10 exports, M424),
-// bit 24 CAP_LAYOUT_STICKY_V1 0x1000000 (4 layout sticky-v1 exports, M423)
-// and bit 25 CAP_STYLE_SELECTOR_QUERY 0x2000000 (5 style selector-query
-// exports, M432). Known mask 0x3fffffe. All eleven are feature bits, not
-// namespace bits: CORE_NAMESPACE_CAP_V5 keeps the v4 eight namespaces
-// (ABI.md §13.3).
-// ---------------------------------------------------------------------------
-export const CORE_CAP_V5 = Object.freeze({
-  ...CORE_CAP_V4,
+  /** 4 S2f render abi-v6 exports. */
   RENDER_S2F_CONTEXT: 0x8000,
+  /** 3 S2i Stage B render abi-v7 exports. */
   RENDER_S2I_INSTANCE_RANGE: 0x10000,
+  /** 2 GEOM-1 render abi-v8 exports. */
   RENDER_GEOM_CLIP: 0x20000,
+  /** 5 layout text-layout-v1 exports. */
   LAYOUT_TEXT: 0x40000,
+  /** 8 style selector-parse exports. */
   STYLE_SELECTOR_PARSE: 0x80000,
+  /** 6 SVG svg-query exports. */
   SVG_QUERY: 0x100000,
+  /** 3 font-shaper atlas-plan exports. */
   FONT_ATLAS_PLAN: 0x200000,
+  /** 3 COMP-1 render abi-v9 filter-matrix exports. */
   RENDER_FILTER_MATRIX: 0x400000,
+  /** 3 GEOM-2 render abi-v10 bg-geometry exports. */
   RENDER_BG_GEOMETRY: 0x800000,
+  /** 4 layout sticky-v1 exports. */
   LAYOUT_STICKY_V1: 0x1000000,
+  /** 5 style selector-query exports. */
   STYLE_SELECTOR_QUERY: 0x2000000,
 });
 
-/** Every bit the v5 router profile understands (bits 1..25 = 0x3fffffe). */
+/** Every bit this router revision understands (bits 1..25 = 0x3fffffe). */
 export const CORE_KNOWN_MASK_V5 = 0x3fffffe;
 
 /** Namespace -> capability bit that gates it under core ABI v5. */
 export const CORE_NAMESPACE_CAP_V5 = Object.freeze({
-  ...CORE_NAMESPACE_CAP_V4,
+  layout: CORE_CAP_V5.LAYOUT,
+  style: CORE_CAP_V5.STYLE,
+  render: CORE_CAP_V5.RENDER,
+  font: CORE_CAP_V5.FONT,
+  hit: CORE_CAP_V5.HIT_TEST,
+  svg: CORE_CAP_V5.SVG,
+  anim: CORE_CAP_V5.ANIM,
+  arena: CORE_CAP_V5.ARENA_HANDOFF,
 });
 
 export const CORE_NAMESPACES_V5 = Object.freeze(Object.keys(CORE_NAMESPACE_CAP_V5));
 
 /** Namespace -> wasm export prefix under core ABI v5. */
 export const CORE_NAMESPACE_PREFIX_V5 = Object.freeze({
-  ...CORE_NAMESPACE_PREFIX_V4,
+  layout: 'air_layout_',
+  style: 'air_style_',
+  render: 'air_render_',
+  font: 'fs_',
+  hit: 'air_hit_',
+  svg: 'air_svg_',
+  anim: 'air_anim_',
+  arena: 'air_arena_',
 });
 
 export const CORE_CAPABILITY_PROFILES = Object.freeze({
-  1: Object.freeze({
-    abi: 1,
-    cap: CORE_CAP,
-    knownMask: CORE_KNOWN_MASK,
-    namespaceCap: CORE_NAMESPACE_CAP,
-    namespaces: CORE_NAMESPACES,
-    namespacePrefix: CORE_NAMESPACE_PREFIX,
-  }),
-  2: Object.freeze({
-    abi: 2,
-    cap: CORE_CAP_V2,
-    knownMask: CORE_KNOWN_MASK_V2,
-    namespaceCap: CORE_NAMESPACE_CAP_V2,
-    namespaces: CORE_NAMESPACES_V2,
-    namespacePrefix: CORE_NAMESPACE_PREFIX_V2,
-  }),
-  3: Object.freeze({
-    abi: 3,
-    cap: CORE_CAP_V3,
-    knownMask: CORE_KNOWN_MASK_V3,
-    namespaceCap: CORE_NAMESPACE_CAP_V3,
-    namespaces: CORE_NAMESPACES_V3,
-    namespacePrefix: CORE_NAMESPACE_PREFIX_V3,
-  }),
-  4: Object.freeze({
-    abi: 4,
-    cap: CORE_CAP_V4,
-    knownMask: CORE_KNOWN_MASK_V4,
-    namespaceCap: CORE_NAMESPACE_CAP_V4,
-    namespaces: CORE_NAMESPACES_V4,
-    namespacePrefix: CORE_NAMESPACE_PREFIX_V4,
-  }),
   5: Object.freeze({
     abi: 5,
     cap: CORE_CAP_V5,
@@ -270,17 +159,58 @@ export const CORE_CAPABILITY_PROFILES = Object.freeze({
   }),
 });
 
+/**
+ * Resolve a capability profile. `undefined`/`null` defaults to ABI 5; any
+ * value other than `5` — including the retired ABI 1-4 numbers — fails closed
+ * with `CAPABILITY_ROUTER_INVALID_OPTIONS`.
+ */
 export function resolveCapabilityProfile(abi) {
-  const key = abi === undefined || abi === null ? 1 : abi;
-  if (key !== 1 && key !== 2 && key !== 3 && key !== 4 && key !== 5) {
+  const key = abi === undefined || abi === null ? 5 : abi;
+  if (key !== 5) {
     throw new CapabilityRouterError(
-      `unsupported capability profile abi ${describeValue(abi)} (expected 1, 2, 3, 4 or 5)`,
+      `unsupported capability profile abi ${describeValue(abi)} (expected 5; core ABI 1-4 capability profiles are retired)`,
       CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
       { abi },
     );
   }
-  return CORE_CAPABILITY_PROFILES[key];
+  return CORE_CAPABILITY_PROFILES[5];
 }
+
+// ---------------------------------------------------------------------------
+// Default (unversioned) capability names: the ABI 5 profile is the default
+// and only profile, so every unversioned name resolves to the ABI 5 tables.
+// ---------------------------------------------------------------------------
+/** Core ABI 5 capability bit dictionary (the only profile). */
+export const CORE_CAP = CORE_CAP_V5;
+/** Every bit this router understands under ABI 5 (bits 1..25 = 0x3fffffe). */
+export const CORE_KNOWN_MASK = CORE_KNOWN_MASK_V5;
+/** Namespace -> capability bit under ABI 5 (8 namespaces). */
+export const CORE_NAMESPACE_CAP = CORE_NAMESPACE_CAP_V5;
+export const CORE_NAMESPACES = CORE_NAMESPACES_V5;
+export const CORE_NAMESPACE_PREFIX = CORE_NAMESPACE_PREFIX_V5;
+
+// ---------------------------------------------------------------------------
+// Retired ABI 1-4 capability profile names still imported by out-of-scope src
+// modules (render-plan-core, anim-kernel-adapter, core-bootstrap). The ABI 1-4
+// masks are gone; these names alias the ABI 5 tables so an importer never
+// widens back to a retired mask (a 0x7e / 0xffe / 0x1ffe / 0x7ffe mask is
+// still a valid subset of 0x3fffffe, but `options.abi` 1..4 fails closed).
+// ---------------------------------------------------------------------------
+export const CORE_CAP_V2 = CORE_CAP_V5;
+export const CORE_CAP_V3 = CORE_CAP_V5;
+export const CORE_CAP_V4 = CORE_CAP_V5;
+export const CORE_KNOWN_MASK_V2 = CORE_KNOWN_MASK_V5;
+export const CORE_KNOWN_MASK_V3 = CORE_KNOWN_MASK_V5;
+export const CORE_KNOWN_MASK_V4 = CORE_KNOWN_MASK_V5;
+export const CORE_NAMESPACE_CAP_V2 = CORE_NAMESPACE_CAP_V5;
+export const CORE_NAMESPACE_CAP_V3 = CORE_NAMESPACE_CAP_V5;
+export const CORE_NAMESPACE_CAP_V4 = CORE_NAMESPACE_CAP_V5;
+export const CORE_NAMESPACES_V2 = CORE_NAMESPACES_V5;
+export const CORE_NAMESPACES_V3 = CORE_NAMESPACES_V5;
+export const CORE_NAMESPACES_V4 = CORE_NAMESPACES_V5;
+export const CORE_NAMESPACE_PREFIX_V2 = CORE_NAMESPACE_PREFIX_V5;
+export const CORE_NAMESPACE_PREFIX_V3 = CORE_NAMESPACE_PREFIX_V5;
+export const CORE_NAMESPACE_PREFIX_V4 = CORE_NAMESPACE_PREFIX_V5;
 
 export const CORE_ROUTER_MODE = Object.freeze({
   AUTO: 'auto',
@@ -405,7 +335,7 @@ function readOwnProperty(obj, key, label, code) {
 }
 
 function profileFromOptions(options, label = 'options') {
-  if (options === undefined || options === null) return resolveCapabilityProfile(1);
+  if (options === undefined || options === null) return resolveCapabilityProfile(5);
   if (typeof options !== 'object' || safeIsArray(options)) {
     throw new CapabilityRouterError(
       `${label} must be an object`,
@@ -421,7 +351,8 @@ function profileFromOptions(options, label = 'options') {
  * Validate a raw `air_core_capabilities` value.
  *
  * @param {unknown} value candidate u32 bitmask
- * @param {{abi?: 1|2|3|4|5}} [options] ABI profile (default 1: known mask 0x7e)
+ * @param {{abi?: 5}} [options] ABI profile (only 5 is accepted; default ABI 5,
+ *   known mask 0x3fffffe)
  * @returns {number} the mask as an unsigned 32-bit integer
  * @throws {CapabilityRouterError} `CAPABILITY_ROUTER_INVALID_CAPABILITIES`
  *   when the value is not a u32 integer, sets the reserved bit, or carries
@@ -628,9 +559,9 @@ export function describeCapabilities(capabilities, options = {}) {
  * invalid mask still throws fail-closed.
  *
  * @param {number|object} capabilities mask, exports object, or wrapper
- * @param {string} namespace e.g. `layout|style|render|font` (v2 adds
- *   `hit|svg|anim`)
- * @param {{abi?: 1|2|3|4|5}} [options] ABI profile (default 1)
+ * @param {string} namespace one of the ABI 5 namespaces
+ *   `layout|style|render|font|hit|svg|anim|arena`
+ * @param {{abi?: 5}} [options] ABI profile (only 5 is accepted; default ABI 5)
  */
 export function canUseCore(capabilities, namespace, options = {}) {
   const profile = profileFromOptions(options);
@@ -655,7 +586,7 @@ function normalizeMode(value, label) {
   );
 }
 
-function normalizeTables(value, label, profile = CORE_CAPABILITY_PROFILES[1]) {
+function normalizeTables(value, label, profile = CORE_CAPABILITY_PROFILES[5]) {
   if (value === undefined || value === null) return Object.freeze({});
   if (typeof value !== 'object' || safeIsArray(value)) {
     throw new CapabilityRouterError(
@@ -708,13 +639,10 @@ function normalizeTables(value, label, profile = CORE_CAPABILITY_PROFILES[1]) {
  *   tests: `{ layout: 'core'|'legacy'|true|false, ... }`. `true`/`'core'`
  *   still requires the namespace bit (fail-closed); `false`/`'legacy'`
  *   always routes legacy. Unknown namespaces are rejected at construction.
- * @param {1|2|3|4|5} [options.abi] core ABI capability profile (default 1: known
- *   mask 0x7e, 4 namespaces; 2: known mask 0xffe, adds hit/svg/anim; 3:
- *   known mask 0x1ffe, adds arena via CAP_ARENA_HANDOFF 0x1000; 4: known
- *   mask 0x7ffe, adds CAP_RENDER_FILTERS_GROUPS 0x2000 and
- *   CAP_RENDER_RESOURCES 0x4000 feature bits, same eight namespaces; 5:
- *   known mask 0x3fffffe, adds the 11 v5 slice feature bits
- *   0x8000..0x2000000, same eight namespaces).
+ * @param {5} [options.abi] core ABI capability profile; only `5` is accepted
+ *   (default 5: known mask 0x3fffffe, bits 1..25, eight namespaces layout /
+ *   style / render / font / hit / svg / anim / arena). Retired ABI 1-4
+ *   values fail closed with `CAPABILITY_ROUTER_INVALID_OPTIONS`.
  */
 export function createCapabilityRouter(optionsInput) {
   const options = assertPlainOptions(optionsInput, 'createCapabilityRouter options');

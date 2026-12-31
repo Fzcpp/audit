@@ -3,17 +3,17 @@
  * (`audit_core.wasm`, ADR-030).
  *
  * Consumes the M99 loader shape `{ exports, memory, capabilities }`, validates
- * the core-level contract fail-closed (`air_core_abi_version() === 1`, a valid
+ * the core-level contract fail-closed (`air_core_abi_version() === 5`, a valid
  * `air_core_capabilities()` mask that agrees with the supplied `capabilities`,
- * one shared memory matching `exports.memory`), gates the four namespaces
- * (`layout` / `style` / `render` / `font`) on their capability bits (M102
- * router contract) and builds explicit binding payloads for the existing
- * injection interfaces:
+ * one shared memory matching `exports.memory`), gates the eight ABI 5
+ * namespaces (`layout` / `style` / `render` / `font` / `hit` / `svg` / `anim` /
+ * `arena`) on their capability bits (M102 router contract) and builds explicit
+ * binding payloads for the existing injection interfaces:
  *
  *   - `bindings.layout`      M113 layout options `{ layoutCore: coreBinding }`
  *                            for `createRustLayout` / `createLayoutEngine`.
  *   - `bindings.renderPlan`  `{ core: coreBinding }` render-plan core binding
- *                            (Core ABI 2/3/4/5) for `createRenderPlanCoreAdapter`.
+ *                            (Core ABI 5) for `createRenderPlanCoreAdapter`.
  *   - `bindings.runtime`     runtime deps `{ unifiedCore: coreBinding }` for
  *                            `createAirRuntime({ ...boot.bindings.runtime, ... })`
  *                            (kernel mode resolves the core adapter directly).
@@ -51,35 +51,15 @@
  */
 
 import {
-  CORE_NAMESPACES,
-  CORE_NAMESPACES_V2,
-  CORE_NAMESPACES_V3,
-  CORE_NAMESPACES_V4,
   CORE_NAMESPACES_V5,
-  CORE_NAMESPACE_CAP,
-  CORE_NAMESPACE_CAP_V2,
-  CORE_NAMESPACE_CAP_V3,
-  CORE_NAMESPACE_CAP_V4,
   CORE_NAMESPACE_CAP_V5,
-  CORE_NAMESPACE_PREFIX,
-  CORE_NAMESPACE_PREFIX_V2,
-  CORE_NAMESPACE_PREFIX_V3,
-  CORE_NAMESPACE_PREFIX_V4,
   CORE_NAMESPACE_PREFIX_V5,
   describeCapabilities,
   isKnownNamespace,
   validateCapabilities,
 } from './capability-router.mjs';
 import {
-  CORE_ABI_VERSION,
-  CORE_ABI_VERSION_V2,
-  CORE_ABI_VERSION_V3,
-  CORE_ABI_VERSION_V4,
   CORE_ABI_VERSION_V5,
-  CORE_NAMESPACE_EXPORTS,
-  CORE_NAMESPACE_EXPORTS_V2,
-  CORE_NAMESPACE_EXPORTS_V3,
-  CORE_NAMESPACE_EXPORTS_V4,
   CORE_NAMESPACE_EXPORTS_V5,
 } from './core-loader.mjs';
 import { createSessionLifecycle } from './session-lifecycle.mjs';
@@ -96,25 +76,7 @@ import {
 } from './core-arena-layout.mjs';
 
 export const CORE_BOOTSTRAP_SCHEMA = 'air-kernel-core-bootstrap/1';
-export const CORE_BOOTSTRAP_NAMESPACES = CORE_NAMESPACES;
-
-/** Namespace ABI versions (ABI.md §1.4); font has no version export. */
-export const CORE_NAMESPACE_ABI_VERSION = Object.freeze({
-  layout: 2,
-  style: 1,
-  render: 3,
-  font: null,
-});
-
-export const CORE_NAMESPACE_ABI_EXPORT = Object.freeze({
-  layout: 'air_layout_abi_version',
-  style: 'air_style_abi_version',
-  render: 'air_render_abi_version',
-  font: null,
-});
-
-/** Session lifecycle export names per namespace; font has no session handle. */
-export const CORE_NAMESPACE_SESSION = Object.freeze({
+const CORE_NAMESPACE_SESSION_BASE = Object.freeze({
   layout: Object.freeze({
     namespace: 'air_layout',
     newExport: 'air_layout_session_new',
@@ -134,143 +96,17 @@ export const CORE_NAMESPACE_SESSION = Object.freeze({
 });
 
 // ---------------------------------------------------------------------------
-// Core ABI v2 bootstrap profile (M199 §7-§8, dual-artifact window). v1
-// constants above stay the default until cutover; callers opt into v2 with
-// `options.abi = 2`. v2 keeps the v1 namespace ABI versions unchanged
-// (layout 2 / style 1 / render 3) and adds the three new namespaces hit /
-// svg / anim at namespace ABI version 1.
-// ---------------------------------------------------------------------------
-export const CORE_BOOTSTRAP_NAMESPACES_V2 = CORE_NAMESPACES_V2;
-
-export const CORE_NAMESPACE_ABI_VERSION_V2 = Object.freeze({
-  layout: 2,
-  style: 1,
-  render: 3,
-  font: null,
-  hit: 1,
-  svg: 1,
-  anim: 1,
-});
-
-export const CORE_NAMESPACE_ABI_EXPORT_V2 = Object.freeze({
-  layout: 'air_layout_abi_version',
-  style: 'air_style_abi_version',
-  render: 'air_render_abi_version',
-  font: null,
-  hit: 'air_hit_abi_version',
-  svg: 'air_svg_abi_version',
-  anim: 'air_anim_abi_version',
-});
-
-export const CORE_NAMESPACE_SESSION_V2 = Object.freeze({
-  layout: CORE_NAMESPACE_SESSION.layout,
-  style: CORE_NAMESPACE_SESSION.style,
-  render: CORE_NAMESPACE_SESSION.render,
-  font: null,
-  hit: Object.freeze({
-    namespace: 'air_hit',
-    newExport: 'air_hit_session_new',
-    freeExport: 'air_hit_session_free',
-  }),
-  svg: Object.freeze({
-    namespace: 'air_svg',
-    newExport: 'air_svg_session_new',
-    freeExport: 'air_svg_session_free',
-  }),
-  anim: Object.freeze({
-    namespace: 'air_anim',
-    newExport: 'air_anim_session_new',
-    freeExport: 'air_anim_session_free',
-  }),
-});
-
-// ---------------------------------------------------------------------------
-// Core ABI v3 bootstrap profile (M251). Additive over v2: keeps every v2
-// namespace ABI version and adds the `arena` handoff registry namespace
-// (namespace ABI 1 via `air_arena_handoff_abi_version`, no session handle).
-// ---------------------------------------------------------------------------
-export const CORE_BOOTSTRAP_NAMESPACES_V3 = CORE_NAMESPACES_V3;
-
-export const CORE_NAMESPACE_ABI_VERSION_V3 = Object.freeze({
-  layout: 2,
-  style: 1,
-  render: 3,
-  font: null,
-  hit: 1,
-  svg: 1,
-  anim: 1,
-  arena: 1,
-});
-
-export const CORE_NAMESPACE_ABI_EXPORT_V3 = Object.freeze({
-  layout: 'air_layout_abi_version',
-  style: 'air_style_abi_version',
-  render: 'air_render_abi_version',
-  font: null,
-  hit: 'air_hit_abi_version',
-  svg: 'air_svg_abi_version',
-  anim: 'air_anim_abi_version',
-  arena: 'air_arena_handoff_abi_version',
-});
-
-export const CORE_NAMESPACE_SESSION_V3 = Object.freeze({
-  layout: CORE_NAMESPACE_SESSION_V2.layout,
-  style: CORE_NAMESPACE_SESSION_V2.style,
-  render: CORE_NAMESPACE_SESSION_V2.render,
-  font: null,
-  hit: CORE_NAMESPACE_SESSION_V2.hit,
-  svg: CORE_NAMESPACE_SESSION_V2.svg,
-  anim: CORE_NAMESPACE_SESSION_V2.anim,
-  arena: null,
-});
-
-// ---------------------------------------------------------------------------
-// Core ABI v4 bootstrap profile (M367, M375, M348 survey). Additive over v3:
-// keeps every v3 namespace ABI version and the eight namespaces (including
-// arena); the 18 aggregated render exports (73 render functions total) and
-// the CAP_RENDER_FILTERS_GROUPS 0x2000 / CAP_RENDER_RESOURCES 0x4000 feature
-// bits ride on the same namespaces. No new namespace is added.
-// ---------------------------------------------------------------------------
-export const CORE_BOOTSTRAP_NAMESPACES_V4 = CORE_NAMESPACES_V4;
-
-export const CORE_NAMESPACE_ABI_VERSION_V4 = Object.freeze({
-  layout: 2,
-  style: 1,
-  render: 3,
-  font: null,
-  hit: 1,
-  svg: 1,
-  anim: 1,
-  arena: 1,
-});
-
-export const CORE_NAMESPACE_ABI_EXPORT_V4 = Object.freeze({
-  layout: 'air_layout_abi_version',
-  style: 'air_style_abi_version',
-  render: 'air_render_abi_version',
-  font: null,
-  hit: 'air_hit_abi_version',
-  svg: 'air_svg_abi_version',
-  anim: 'air_anim_abi_version',
-  arena: 'air_arena_handoff_abi_version',
-});
-
-export const CORE_NAMESPACE_SESSION_V4 = Object.freeze({
-  layout: CORE_NAMESPACE_SESSION_V3.layout,
-  style: CORE_NAMESPACE_SESSION_V3.style,
-  render: CORE_NAMESPACE_SESSION_V3.render,
-  font: null,
-  hit: CORE_NAMESPACE_SESSION_V3.hit,
-  svg: CORE_NAMESPACE_SESSION_V3.svg,
-  anim: CORE_NAMESPACE_SESSION_V3.anim,
-  arena: null,
-});
-
-// ---------------------------------------------------------------------------
-// Core ABI v5 bootstrap profile (M396, M418, M439). Additive over v4: keeps
-// every v4 namespace ABI version and the eight namespaces (including arena);
-// the additive v5 slice exports (layout text-layout-v1 + sticky-v1, style
-// selector-parse + selector-query, render S2f/S2i/GEOM-1/COMP-1/GEOM-2,
+// Core ABI v5 bootstrap profile (M396, M418, M439, M456; the only profile
+// since M483 S5-7a). The ABI 1-4 bootstrap profiles are retired: every
+// namespace ABI version, capability map and session table below is the ABI 5
+// one, and `options.abi` values 1..4 fail closed with
+// `CORE_BOOTSTRAP_INVALID_OPTIONS`.
+//
+// The eight ABI 5 namespaces are layout / style / render / font / hit / svg /
+// anim / arena. Namespace ABI versions are unchanged from v2+ (layout 2 /
+// style 1 / render 3 / hit 1 / svg 1 / anim 1 / arena 1; font has no version
+// export). The additive v5 slice exports (layout text-layout-v1 + sticky-v1,
+// style selector-parse + selector-query, render S2f/S2i/GEOM-1/COMP-1/GEOM-2,
 // SVG svg-query, font-shaper atlas-plan) ride on the same namespaces behind
 // the v5 feature bits 0x8000..0x2000000 (known mask 0x3fffffe). No new
 // namespace is added.
@@ -300,61 +136,29 @@ export const CORE_NAMESPACE_ABI_EXPORT_V5 = Object.freeze({
 });
 
 export const CORE_NAMESPACE_SESSION_V5 = Object.freeze({
-  layout: CORE_NAMESPACE_SESSION_V4.layout,
-  style: CORE_NAMESPACE_SESSION_V4.style,
-  render: CORE_NAMESPACE_SESSION_V4.render,
+  layout: CORE_NAMESPACE_SESSION_BASE.layout,
+  style: CORE_NAMESPACE_SESSION_BASE.style,
+  render: CORE_NAMESPACE_SESSION_BASE.render,
   font: null,
-  hit: CORE_NAMESPACE_SESSION_V4.hit,
-  svg: CORE_NAMESPACE_SESSION_V4.svg,
-  anim: CORE_NAMESPACE_SESSION_V4.anim,
+  hit: Object.freeze({
+    namespace: 'air_hit',
+    newExport: 'air_hit_session_new',
+    freeExport: 'air_hit_session_free',
+  }),
+  svg: Object.freeze({
+    namespace: 'air_svg',
+    newExport: 'air_svg_session_new',
+    freeExport: 'air_svg_session_free',
+  }),
+  anim: Object.freeze({
+    namespace: 'air_anim',
+    newExport: 'air_anim_session_new',
+    freeExport: 'air_anim_session_free',
+  }),
   arena: null,
 });
 
 export const CORE_BOOTSTRAP_ABI_PROFILES = Object.freeze({
-  1: Object.freeze({
-    abi: 1,
-    abiVersion: CORE_ABI_VERSION,
-    namespaces: CORE_NAMESPACES,
-    namespaceCap: CORE_NAMESPACE_CAP,
-    namespacePrefix: CORE_NAMESPACE_PREFIX,
-    namespaceExports: CORE_NAMESPACE_EXPORTS,
-    namespaceAbiVersion: CORE_NAMESPACE_ABI_VERSION,
-    namespaceAbiExport: CORE_NAMESPACE_ABI_EXPORT,
-    namespaceSession: CORE_NAMESPACE_SESSION,
-  }),
-  2: Object.freeze({
-    abi: 2,
-    abiVersion: CORE_ABI_VERSION_V2,
-    namespaces: CORE_NAMESPACES_V2,
-    namespaceCap: CORE_NAMESPACE_CAP_V2,
-    namespacePrefix: CORE_NAMESPACE_PREFIX_V2,
-    namespaceExports: CORE_NAMESPACE_EXPORTS_V2,
-    namespaceAbiVersion: CORE_NAMESPACE_ABI_VERSION_V2,
-    namespaceAbiExport: CORE_NAMESPACE_ABI_EXPORT_V2,
-    namespaceSession: CORE_NAMESPACE_SESSION_V2,
-  }),
-  3: Object.freeze({
-    abi: 3,
-    abiVersion: CORE_ABI_VERSION_V3,
-    namespaces: CORE_NAMESPACES_V3,
-    namespaceCap: CORE_NAMESPACE_CAP_V3,
-    namespacePrefix: CORE_NAMESPACE_PREFIX_V3,
-    namespaceExports: CORE_NAMESPACE_EXPORTS_V3,
-    namespaceAbiVersion: CORE_NAMESPACE_ABI_VERSION_V3,
-    namespaceAbiExport: CORE_NAMESPACE_ABI_EXPORT_V3,
-    namespaceSession: CORE_NAMESPACE_SESSION_V3,
-  }),
-  4: Object.freeze({
-    abi: 4,
-    abiVersion: CORE_ABI_VERSION_V4,
-    namespaces: CORE_NAMESPACES_V4,
-    namespaceCap: CORE_NAMESPACE_CAP_V4,
-    namespacePrefix: CORE_NAMESPACE_PREFIX_V4,
-    namespaceExports: CORE_NAMESPACE_EXPORTS_V4,
-    namespaceAbiVersion: CORE_NAMESPACE_ABI_VERSION_V4,
-    namespaceAbiExport: CORE_NAMESPACE_ABI_EXPORT_V4,
-    namespaceSession: CORE_NAMESPACE_SESSION_V4,
-  }),
   5: Object.freeze({
     abi: 5,
     abiVersion: CORE_ABI_VERSION_V5,
@@ -368,17 +172,49 @@ export const CORE_BOOTSTRAP_ABI_PROFILES = Object.freeze({
   }),
 });
 
+/**
+ * Resolve the bootstrap ABI profile. `undefined`/`null` defaults to ABI 5;
+ * any value other than `5` — including the retired ABI 1-4 numbers — fails
+ * closed with `CORE_BOOTSTRAP_INVALID_OPTIONS`.
+ */
 export function resolveBootstrapAbiProfile(abi) {
-  const key = abi === undefined || abi === null ? 1 : abi;
-  if (key !== 1 && key !== 2 && key !== 3 && key !== 4 && key !== 5) {
+  const key = abi === undefined || abi === null ? 5 : abi;
+  if (key !== 5) {
     fail(
       CORE_BOOTSTRAP_ERROR.INVALID_OPTIONS,
-      `core-bootstrap: unsupported core ABI profile ${describeValue(abi)} (expected 1, 2, 3, 4 or 5)`,
+      `core-bootstrap: unsupported core ABI profile ${describeValue(abi)} (expected 5; core ABI 1-4 profiles are retired)`,
       { key: 'abi' },
     );
   }
-  return CORE_BOOTSTRAP_ABI_PROFILES[key];
+  return CORE_BOOTSTRAP_ABI_PROFILES[5];
 }
+
+// ---------------------------------------------------------------------------
+// Default (unversioned) bootstrap names: the ABI 5 profile is the default and
+// only profile, so the unversioned namespace tables describe the ABI 5
+// surface (8 namespaces; namespace ABI versions layout 2 / style 1 /
+// render 3 / hit 1 / svg 1 / anim 1 / arena 1).
+// ---------------------------------------------------------------------------
+export const CORE_BOOTSTRAP_NAMESPACES = CORE_BOOTSTRAP_NAMESPACES_V5;
+export const CORE_NAMESPACE_ABI_VERSION = CORE_NAMESPACE_ABI_VERSION_V5;
+export const CORE_NAMESPACE_ABI_EXPORT = CORE_NAMESPACE_ABI_EXPORT_V5;
+export const CORE_NAMESPACE_SESSION = CORE_NAMESPACE_SESSION_V5;
+
+// Retired ABI 1-4 bootstrap profile names still imported by out-of-scope src
+// modules: they alias the ABI 5 tables so an importer never widens back to a
+// retired profile.
+export const CORE_BOOTSTRAP_NAMESPACES_V2 = CORE_BOOTSTRAP_NAMESPACES_V5;
+export const CORE_BOOTSTRAP_NAMESPACES_V3 = CORE_BOOTSTRAP_NAMESPACES_V5;
+export const CORE_BOOTSTRAP_NAMESPACES_V4 = CORE_BOOTSTRAP_NAMESPACES_V5;
+export const CORE_NAMESPACE_ABI_VERSION_V2 = CORE_NAMESPACE_ABI_VERSION_V5;
+export const CORE_NAMESPACE_ABI_VERSION_V3 = CORE_NAMESPACE_ABI_VERSION_V5;
+export const CORE_NAMESPACE_ABI_VERSION_V4 = CORE_NAMESPACE_ABI_VERSION_V5;
+export const CORE_NAMESPACE_ABI_EXPORT_V2 = CORE_NAMESPACE_ABI_EXPORT_V5;
+export const CORE_NAMESPACE_ABI_EXPORT_V3 = CORE_NAMESPACE_ABI_EXPORT_V5;
+export const CORE_NAMESPACE_ABI_EXPORT_V4 = CORE_NAMESPACE_ABI_EXPORT_V5;
+export const CORE_NAMESPACE_SESSION_V2 = CORE_NAMESPACE_SESSION_V5;
+export const CORE_NAMESPACE_SESSION_V3 = CORE_NAMESPACE_SESSION_V5;
+export const CORE_NAMESPACE_SESSION_V4 = CORE_NAMESPACE_SESSION_V5;
 
 export const CORE_BOOTSTRAP_ERROR = Object.freeze({
   INVALID_OPTIONS: 'CORE_BOOTSTRAP_INVALID_OPTIONS',
@@ -747,7 +583,7 @@ function normalizeRequireList(value, profile) {
 
 function normalizeOptions(optionsInput) {
   if (optionsInput === undefined || optionsInput === null) {
-    return Object.freeze({ require: Object.freeze([]), abi: 1 });
+    return Object.freeze({ require: Object.freeze([]), abi: 5 });
   }
   if (typeof optionsInput !== 'object' || Array.isArray(optionsInput)) {
     fail(
@@ -902,10 +738,9 @@ function unavailableDescriptor(namespace, profile) {
  * the core-level contract (ABI version probe, capability mask self-consistency
  * with `air_core_capabilities()`, shared memory identity). Returns a frozen
  * `{ exports, memory, capabilities }`; throws `CoreBootstrapError`.
- * Options: `{ abi: 1|2|3|4|5 }` (default 1: abi 1 / caps 0x7e; 2: abi 2 /
- * 0xffe; 3: abi 3 / 0x1ffe; 4: abi 4 / 0x7ffe; 5: abi 5 / 0x3fffffe; the
- * M349-required content-info trio is part of the v3/v4/v5 style namespace
- * exports and gated like every other required export).
+ * Options: `{ abi: 5 }` (ABI 5 is the only accepted profile since M483 S5-7a:
+ * abi 5 / caps 0x3fffffe / 8 namespaces; retired ABI 1-4 values fail closed
+ * with `CORE_BOOTSTRAP_INVALID_OPTIONS`).
  */
 export function validateBootstrapCore(core, options) {
   const opts = normalizeOptions(options);
@@ -922,7 +757,7 @@ export function validateBootstrapCore(core, options) {
  * Bootstrap binding payloads for a loaded unified core.
  *
  * @param {{ exports: object, memory: object, capabilities: number }} core
- * @param {{ require?: string | string[], abi?: 1|2|3|4|5 }} [options]
+ * @param {{ require?: string | string[], abi?: 5 }} [options]
  * @returns {Readonly<object>} bootstrap object with per-namespace descriptors
  *   and M113/M114 injection bindings.
  */

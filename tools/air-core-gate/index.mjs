@@ -1,6 +1,9 @@
 // Programmatic entry point for the unified-core wasm export gate.
 // Prefer importing this module (or ./core-gate.mjs) from other tools/tests
 // over shelling out to check-core.mjs.
+//
+// M483 S5-7a: ABI 5 (dist-v5) is the only gate profile; the ABI 1-4 export
+// tables and per-ABI gate profiles are retired.
 
 export {
   ABI_PROFILES,
@@ -28,24 +31,11 @@ export {
   EXIT_PASS,
   EXIT_STRUCTURAL_ERROR,
   EXPECTED_EXPORTS,
-  EXPECTED_EXPORTS_V2,
-  EXPECTED_EXPORTS_V3,
-  EXPECTED_EXPORTS_V3_WITH_OPTIONAL,
-  EXPECTED_EXPORTS_V4,
   EXPECTED_EXPORTS_V5,
   EXPECTED_EXPORT_COUNT,
-  EXPECTED_EXPORT_COUNT_V2,
-  EXPECTED_EXPORT_COUNT_V3,
-  EXPECTED_EXPORT_COUNT_V3_WITH_OPTIONAL,
-  EXPECTED_EXPORT_COUNT_V4,
   EXPECTED_EXPORT_COUNT_V5,
   GATE_SCHEMA,
-  KNOWN_CAPABILITIES_V2,
-  KNOWN_CAPABILITIES_V3,
-  KNOWN_CAPABILITIES_V4,
   KNOWN_CAPABILITIES_V5,
-  V3_OPTIONAL_EXPORT_GROUP,
-  V3_OPTIONAL_EXPORT_GROUP_NAMES,
   WASM_MAGIC,
   WASM_VERSION,
   evaluateCoreGate,

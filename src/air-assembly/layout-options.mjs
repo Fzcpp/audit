@@ -248,11 +248,12 @@ import { isElementNode, matchSelector } from '../air-style/selector.mjs';
 import { matchesMedia, StyleResolver } from '../air-style/resolver.mjs';
 import { parseCssDeclarations } from './css-text.mjs';
 import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
-import { readStyleF32, readStyleU32, STYLE_U32, TEXT_ALIGN, WHITE_SPACE } from '../air-contracts/style-contract.mjs';
 import {
+  STYLE_V2_ENUM,
   STYLE_V2_KIND,
   STYLE_V2_WORD,
 } from '../air-contracts/style-record-v2.mjs';
+import { STYLE_V2_PAINT_WORD } from '../air-style/style-record-v2-emit.mjs';
 import {
   SIDE_TABLE_REF_WORD,
   SIDE_V2_FONT_STYLE,
@@ -290,22 +291,23 @@ const VERTICAL_ALIGN_KEYWORDS = new Set(['baseline', 'top', 'middle', 'bottom', 
 // ignore anyway, keeping the "undefined = no declaration" contract).
 const ALIGN_SELF_KEYWORDS = new Set(['stretch', 'normal', 'center', 'end', 'flex-end', 'self-end', 'right', 'start', 'flex-start', 'self-start', 'left', 'baseline']);
 const ALIGN_CONTENT_KEYWORDS = new Set(['stretch', 'normal', 'center', 'end', 'flex-end', 'start', 'flex-start', 'space-between', 'space-around', 'space-evenly']);
-// M1494: enum -> keyword tables derive once from the frozen air-contracts
-// enums (identical slot order to resolver.mjs's TEXT_ALIGN_MAP /
-// WHITE_SPACE_MAP) and the keyword sets reuse the canonical side-record
-// keyword arrays that resolver.mjs mirrors, so no local keyword copies drift.
-function enumKeywordTable(enumTable) {
-  return new Map(
-    Object.entries(enumTable).map(([name, value]) => [value, name.toLowerCase().replace(/_/g, '-')]),
-  );
-}
-const TEXT_ALIGN_BY_ENUM = enumKeywordTable(TEXT_ALIGN);
-const WHITE_SPACE_BY_ENUM = enumKeywordTable(WHITE_SPACE);
-const TEXT_ALIGN_KEYWORDS = new Set(TEXT_ALIGN_BY_ENUM.values());
+// M483 S5-7a: the v1 80-word StyleRecord slot tables are retired. Text
+// keywords now come from the 128-word StyleRecord v2 row
+// (`STYLE_V2_WORD.TEXT_ALIGN` / `WHITE_SPACE` enum codes and the
+// `STYLE_V2_PAINT_WORD.LETTER_SPACING` / `FONT_WEIGHT` f32 words); the
+// keyword sets reuse the canonical side-record keyword arrays that
+// resolver.mjs mirrors, so no local keyword copies drift.
+const V2_ROW_TEXT_ALIGN_BY_CODE = new Map(
+  Object.entries(STYLE_V2_ENUM.textAlign).map(([keyword, code]) => [code, keyword]),
+);
+const V2_ROW_WHITE_SPACE_BY_CODE = new Map(
+  Object.entries(STYLE_V2_ENUM.whiteSpace).map(([keyword, code]) => [code, keyword]),
+);
+const TEXT_ALIGN_KEYWORDS = new Set(['left', 'center', 'right', 'justify', 'start', 'end']);
 
 // M184: StyleRecord v2 textExtras row (word 117) decoding tables. The row
 // carries the lossless typography keywords (including `break-spaces`, which
-// the frozen 80-word WHITE_SPACE slot folds to NORMAL).
+// the v2 row's WHITE_SPACE enum also encodes directly).
 const STYLE_RECORD_V2_STRIDE_WORDS = 128;
 const V2_FONT_STYLE_BY_CODE = new Map([
   [SIDE_V2_FONT_STYLE.normal, 'normal'],
@@ -1936,14 +1938,10 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // explicit 0 and negative spacing are preserved; missing/invalid
   // fields are omitted per field (never NaN).
   //
-  function finiteOrUndefined(value) {
-    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
-  }
-
-  // M347: a 128-word StyleRecord v2 row (kernel-mode `resolveNode` /
-  // `getStyleRecordV2` output) is never a v1 80-word record; v1 slot reads
-  // would land on unrelated words. Every v1-slot reader below is guarded so a
-  // v2 row yields `undefined` (fail-soft) instead of garbage.
+  // M483 S5-7a: only 128-word StyleRecord v2 rows are read. The v1 80-word
+  // record and its slot table are retired: a v1-shaped record (or any
+  // non-v2 row) fails closed as `undefined` instead of reading unrelated
+  // words, so callers fall back to the side entry / v2 accessors.
   function isStyleRecordV2Row(record) {
     if (!record || typeof record !== 'object') return false;
     if (record instanceof Uint32Array) return record.length >= STYLE_RECORD_V2_STRIDE_WORDS;
@@ -1951,29 +1949,53 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return false;
   }
 
+  function v2RowWords(record) {
+    if (!isStyleRecordV2Row(record)) return null;
+    try {
+      return record instanceof Uint32Array ? record : record.u32;
+    } catch (_v2WordsError) {
+      return null;
+    }
+  }
+
+  const V2_F32_SCRATCH = new Float32Array(1);
+  const V2_U32_SCRATCH = new Uint32Array(V2_F32_SCRATCH.buffer);
+  function readV2F32Word(words, index) {
+    V2_U32_SCRATCH[0] = words[index] >>> 0;
+    return V2_F32_SCRATCH[0];
+  }
+
   function v2FontSizeOfRow(record) {
     try {
-      const words = record instanceof Uint32Array ? record : record.u32;
+      const words = v2RowWords(record);
       if (!words || (words[STYLE_V2_WORD.FONT_SIZE_KIND] >>> 0) !== STYLE_V2_KIND.scalar.value) return undefined;
-      const scratch = new Float32Array(1);
-      const bits = new Uint32Array(scratch.buffer);
-      bits[0] = words[STYLE_V2_WORD.FONT_SIZE_VALUE] >>> 0;
-      const value = scratch[0];
+      const value = readV2F32Word(words, STYLE_V2_WORD.FONT_SIZE_VALUE);
       return Number.isFinite(value) && value >= 0 ? value : undefined;
     } catch (_v2FontSizeError) {
       return undefined;
     }
   }
 
-  function fontSizeOfRecord(record) {
-    if (!record || typeof record !== 'object') return undefined;
-    if (isStyleRecordV2Row(record)) return v2FontSizeOfRow(record);
+  function v2LineHeightPxOfRow(record, fontSize) {
     try {
-      const value = readStyleF32(record, STYLE_U32.FONT_SIZE);
-      return Number.isFinite(value) && value >= 0 ? value : undefined;
-    } catch (_fontSizeReadError) {
+      const words = v2RowWords(record);
+      if (!words) return undefined;
+      const kind = words[STYLE_V2_WORD.LINE_HEIGHT_KIND] >>> 0;
+      if (kind === STYLE_V2_KIND.lineHeight.unset || kind === STYLE_V2_KIND.lineHeight.normal) return undefined;
+      const raw = readV2F32Word(words, STYLE_V2_WORD.LINE_HEIGHT_VALUE);
+      if (!Number.isFinite(raw) || raw < 0) return undefined;
+      if (kind === STYLE_V2_KIND.lineHeight.unitless) {
+        return fontSize !== undefined && Number.isFinite(fontSize) ? raw * fontSize : undefined;
+      }
+      return kind === STYLE_V2_KIND.lineHeight.px ? raw : undefined;
+    } catch (_v2LineHeightError) {
       return undefined;
     }
+  }
+
+  function fontSizeOfRecord(record) {
+    if (!record || typeof record !== 'object') return undefined;
+    return v2FontSizeOfRow(record);
   }
 
   function rootFontSizeOf(node, viewport) {
@@ -2154,36 +2176,30 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return undefined;
   }
 
-  function recordSlot(record, slot, reader) {
-    if (!record || typeof record !== 'object') return undefined;
-    try {
-      return reader(record, slot);
-    } catch (_slotReadError) {
-      return undefined;
-    }
-  }
-
+  // M483 S5-7a: the StyleRecord v2 row is the only style-record channel.
+  // Field order matches the retired v1 slot reader: fontSize (scalar),
+  // lineHeightPx (px / unitless folded against the row's own font-size),
+  // letterSpacing / fontWeight (paint f32 words), textAlign / whiteSpace
+  // (v2 enum words). A v1 80-word record yields nothing (fail-closed).
   function textStyleFieldsFromRecord(record, out = {}, onlyUndefined = false) {
     const put = (key, value) => {
       if (value === undefined) return;
       if (onlyUndefined && out[key] !== undefined) return;
       out[key] = value;
     };
-    // M347: v1 80-word slot reads are skipped for a v2 row (kernel-mode
-    // `resolveNode` result); the v2 textExtras row / getTextStyle accessor
-    // feed the same fields on that path.
-    if (isStyleRecordV2Row(record)) return out;
-    put('fontSize', fontSizeOfRecord(record));
-    const lineHeightSlot = finiteOrUndefined(recordSlot(record, STYLE_U32.LINE_HEIGHT, readStyleF32));
-    if (lineHeightSlot !== undefined && lineHeightSlot >= 0) put('lineHeightPx', lineHeightSlot);
-    const letterSpacingSlot = finiteOrUndefined(recordSlot(record, STYLE_U32.LETTER_SPACING, readStyleF32));
-    if (letterSpacingSlot !== undefined) put('letterSpacing', letterSpacingSlot);
-    const fontWeightSlot = finiteOrUndefined(recordSlot(record, STYLE_U32.FONT_WEIGHT, readStyleF32));
-    if (fontWeightSlot !== undefined && fontWeightSlot > 0) put('fontWeight', Math.min(fontWeightSlot, 1000));
-    const textAlignSlot = recordSlot(record, STYLE_U32.TEXT_ALIGN, readStyleU32);
-    put('textAlign', textAlignSlot !== undefined ? TEXT_ALIGN_BY_ENUM.get(textAlignSlot) : undefined);
-    const whiteSpaceSlot = recordSlot(record, STYLE_U32.WHITE_SPACE, readStyleU32);
-    put('whiteSpace', whiteSpaceSlot !== undefined ? WHITE_SPACE_BY_ENUM.get(whiteSpaceSlot) : undefined);
+    const words = v2RowWords(record);
+    if (!words) return out;
+    const fontSize = v2FontSizeOfRow(record);
+    put('fontSize', fontSize);
+    put('lineHeightPx', v2LineHeightPxOfRow(record, fontSize));
+    const letterSpacing = readV2F32Word(words, STYLE_V2_PAINT_WORD.LETTER_SPACING);
+    if (Number.isFinite(letterSpacing)) put('letterSpacing', letterSpacing);
+    const fontWeight = readV2F32Word(words, STYLE_V2_PAINT_WORD.FONT_WEIGHT);
+    if (Number.isFinite(fontWeight) && fontWeight > 0) put('fontWeight', Math.min(fontWeight, 1000));
+    const textAlignCode = words[STYLE_V2_WORD.TEXT_ALIGN] >>> 0;
+    put('textAlign', V2_ROW_TEXT_ALIGN_BY_CODE.get(textAlignCode));
+    const whiteSpaceCode = words[STYLE_V2_WORD.WHITE_SPACE] >>> 0;
+    put('whiteSpace', V2_ROW_WHITE_SPACE_BY_CODE.get(whiteSpaceCode));
     return out;
   }
 
@@ -2672,8 +2688,10 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       // past it did (grandparent 5px/7px replaced the declaring
       // ancestor's 2px/undefined for deeper descendants).
       const slotOrUndefined = (ancestorEntry) => {
-        const slot = finiteOrUndefined(recordSlot(ancestorEntry.record, STYLE_U32.LETTER_SPACING, readStyleF32));
-        return slot !== undefined ? slot : undefined;
+        const words = v2RowWords(ancestorEntry.record);
+        if (!words) return undefined;
+        const value = readV2F32Word(words, STYLE_V2_PAINT_WORD.LETTER_SPACING);
+        return Number.isFinite(value) ? value : undefined;
       };
       // Report shape of a declaring ancestor's spacing value. The walk
       // reports `undefined` both for "no declaration here, keep walking"
@@ -2741,8 +2759,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       // slot is a valid computed-px fallback whenever the adapter parser
       // cannot resolve the raw declaration.
       const lineHeightSlotOf = (ancestorEntry) => {
-        const slot = finiteOrUndefined(recordSlot(ancestorEntry.record, STYLE_U32.LINE_HEIGHT, readStyleF32));
-        return slot !== undefined && slot >= 0 ? slot : undefined;
+        const px = v2LineHeightPxOfRow(ancestorEntry.record, v2FontSizeOfRow(ancestorEntry.record));
+        return px !== undefined && px >= 0 ? px : undefined;
       };
       const inheritedLineHeightPx = (childFs) => {
         if (!parentEntry) return undefined;
@@ -2792,7 +2810,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         return lineHeightSlotOf(parentEntry);
       };
 
-      const applyOwnLength = (prop, targetKey, convert, slotIdx) => {
+      const applyOwnLength = (prop, targetKey, convert) => {
         if (out[targetKey] !== undefined) return;
         const decl = own.get(prop);
         if (!decl) return;
@@ -2805,9 +2823,17 @@ export function createResolverLayoutHooks(resolver, options = {}) {
               ? inheritedWordSpacingPx()
               : inheritedLineHeightPx(fontSize);
           if (inherited !== undefined) out[targetKey] = inherited;
-          else if (parentEntry && slotIdx !== undefined) {
-            const slot = finiteOrUndefined(recordSlot(parentEntry.record, slotIdx, readStyleF32));
-            if (slot !== undefined) out[targetKey] = slot;
+          else if (parentEntry) {
+            const words = v2RowWords(parentEntry.record);
+            if (words) {
+              if (prop === 'line-height') {
+                const px = v2LineHeightPxOfRow(parentEntry.record, v2FontSizeOfRow(parentEntry.record));
+                if (px !== undefined) out[targetKey] = px;
+              } else {
+                const value = readV2F32Word(words, STYLE_V2_PAINT_WORD.LETTER_SPACING);
+                if (Number.isFinite(value)) out[targetKey] = value;
+              }
+            }
           }
           return;
         }
@@ -2842,11 +2868,11 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         return spacingLengthToPx(v, fs, rfs);
       };
 
-      applyOwnLength('letter-spacing', 'letterSpacing', percentAwareSpacing, STYLE_U32.LETTER_SPACING);
-      applyOwnLength('word-spacing', 'wordSpacing', percentAwareSpacing, STYLE_U32.LETTER_SPACING);
-      applyOwnLength('line-height', 'lineHeightPx', (v, fs, rfs) => lineHeightToPx(v, fs !== undefined ? fs : lhPctBase, rfs), STYLE_U32.LINE_HEIGHT);
+      applyOwnLength('letter-spacing', 'letterSpacing', percentAwareSpacing);
+      applyOwnLength('word-spacing', 'wordSpacing', percentAwareSpacing);
+      applyOwnLength('line-height', 'lineHeightPx', (v, fs, rfs) => lineHeightToPx(v, fs !== undefined ? fs : lhPctBase, rfs));
 
-      const applyOwnKeyword = (prop, targetKey, normalizer, slotIdx, enumMap) => {
+      const applyOwnKeyword = (prop, targetKey, normalizer, rowKeywordOf) => {
         if (out[targetKey] !== undefined) return;
         const decl = own.get(prop);
         if (!decl) return;
@@ -2872,17 +2898,23 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         }
         const value = normalizer(decl.value);
         if (value !== undefined) out[targetKey] = value;
-        else if (slotIdx !== undefined && enumMap) {
-          const slot = recordSlot(record, slotIdx, readStyleU32);
-          const kw = slot !== undefined ? enumMap.get(slot) : undefined;
+        else if (rowKeywordOf !== undefined) {
+          const kw = rowKeywordOf(v2RowWords(record));
           if (kw !== undefined) out[targetKey] = kw;
         }
       };
-      applyOwnKeyword('text-align', 'textAlign', normalizeTextAlignKeyword, STYLE_U32.TEXT_ALIGN, TEXT_ALIGN_BY_ENUM);
-      applyOwnKeyword('white-space', 'whiteSpace', normalizeWhiteSpaceKeyword, STYLE_U32.WHITE_SPACE, WHITE_SPACE_BY_ENUM);
+      const v2RowTextAlignKeyword = (words) => (words ? V2_ROW_TEXT_ALIGN_BY_CODE.get(words[STYLE_V2_WORD.TEXT_ALIGN] >>> 0) : undefined);
+      const v2RowWhiteSpaceKeyword = (words) => (words ? V2_ROW_WHITE_SPACE_BY_CODE.get(words[STYLE_V2_WORD.WHITE_SPACE] >>> 0) : undefined);
+      const v2RowFontWeightValue = (words) => {
+        if (!words) return undefined;
+        const weight = readV2F32Word(words, STYLE_V2_PAINT_WORD.FONT_WEIGHT);
+        return Number.isFinite(weight) && weight > 0 ? Math.min(weight, 1000) : undefined;
+      };
+      applyOwnKeyword('text-align', 'textAlign', normalizeTextAlignKeyword, v2RowTextAlignKeyword);
+      applyOwnKeyword('white-space', 'whiteSpace', normalizeWhiteSpaceKeyword, v2RowWhiteSpaceKeyword);
       applyOwnKeyword('word-break', 'wordBreak', normalizeWordBreakKeyword);
       applyOwnKeyword('overflow-wrap', 'overflowWrap', normalizeOverflowWrapKeyword);
-      applyOwnKeyword('font-weight', 'fontWeight', normalizeFontWeightValue, STYLE_U32.FONT_WEIGHT);
+      applyOwnKeyword('font-weight', 'fontWeight', normalizeFontWeightValue, v2RowFontWeightValue);
       applyOwnKeyword('font-style', 'fontStyle', normalizeFontStyleKeyword);
 
       // Effective side record: word-spacing is inherited in CSS Text 3,
@@ -3419,7 +3451,7 @@ export const LAYOUT_FORWARD_KEYS = Object.freeze([
   ...LAYOUT_WASM_HOST_KEYS,
 ]);
 
-// Unified-core capability bits (crates/audit-core ABI AST1 / ABI v4 §12;
+// Unified-core capability bits (crates/audit-core ABI AST1 / ABI v5 §12;
 // mirrors src/air-kernel-core/capability-router.mjs, reserved bit 0 = 0).
 export const LAYOUT_CORE_CAP_LAYOUT = 1 << 1;
 export const LAYOUT_CORE_CAP_RENDER = 1 << 3;
@@ -3427,27 +3459,23 @@ export const LAYOUT_CORE_CAP_FONT = 1 << 4;
 export const LAYOUT_CORE_CAP_ARENA_HANDOFF = 0x1000;
 export const LAYOUT_CORE_CAP_RENDER_FILTERS_GROUPS = 0x2000;
 export const LAYOUT_CORE_CAP_RENDER_RESOURCES = 0x4000;
-export const LAYOUT_CORE_ABI_VERSION_V4 = 4;
-// Core ABI v5 (M396, M418, M439, M456) adds the default-off kernel slice
-// feature bits 0x8000..0x800000 (render S2f/S2i/GEOM-1/COMP-1/GEOM-2, layout
-// text-layout-v1 + sticky-v1, style selector-parse + selector-query, SVG
-// svg-query, font-shaper atlas-plan); known mask 0x3fffffe (bits 1..25).
+// Core ABI v5 (M396, M418, M439, M456) is the only accepted core ABI since
+// M483 S5-7a: the v1-v4 profiles are retired. It adds the default-off kernel
+// slice feature bits 0x8000..0x2000000 (render S2f/S2i/GEOM-1/COMP-1/GEOM-2,
+// layout text-layout-v1 + sticky-v1, style selector-parse + selector-query,
+// SVG svg-query, font-shaper atlas-plan); known mask 0x3fffffe (bits 1..25).
 export const LAYOUT_CORE_ABI_VERSION_V5 = 5;
-// Every capability bit this revision understands under core ABI v4 (bit 0
-// reserved): bits 1..14 = 0x7ffe (v1 0x7e, v2 0xffe and v3 0x1ffe handles are
-// valid subsets). Mirrors
-// src/air-kernel-core/core-loader.mjs CORE_CAPABILITY_BITS_V4.KNOWN_MASK.
-export const LAYOUT_CORE_KNOWN_CAP_MASK = 0x7ffe;
+export const LAYOUT_CORE_CAP_RENDER_FILTER_MATRIX = 0x400000;
+export const LAYOUT_CORE_CAP_RENDER_BG_GEOMETRY = 0x800000;
 // Core ABI v5 known mask (bits 1..25 = 0x3fffffe). Mirrors
 // src/air-kernel-core/core-loader.mjs CORE_CAPABILITY_BITS_V5.KNOWN_MASK.
 export const LAYOUT_CORE_KNOWN_CAP_MASK_V5 = 0x3fffffe;
-export const LAYOUT_CORE_CAP_RENDER_FILTER_MATRIX = 0x400000;
-export const LAYOUT_CORE_CAP_RENDER_BG_GEOMETRY = 0x800000;
-// v1-v3 cores keep the pre-v4 union mask (bits 1..12 = 0x1ffe incl.
-// CAP_ARENA_HANDOFF 0x1000). The v4-only bits 13/14 are accepted only when the
-// injected core probes `air_core_abi_version() === 4`, and the v5-only bits
-// 15..23 only when it probes `air_core_abi_version() === 5`.
-export const LAYOUT_CORE_KNOWN_CAP_MASK_V3 = 0x1ffe;
+// Default (unversioned) known mask: the ABI 5 mask is the only accepted one.
+export const LAYOUT_CORE_KNOWN_CAP_MASK = LAYOUT_CORE_KNOWN_CAP_MASK_V5;
+// Retired ABI 3/v4 names kept as ABI 5 aliases for out-of-scope importers; no
+// code path below accepts a v1-v4 core or a narrower mask.
+export const LAYOUT_CORE_ABI_VERSION_V4 = LAYOUT_CORE_ABI_VERSION_V5;
+export const LAYOUT_CORE_KNOWN_CAP_MASK_V3 = LAYOUT_CORE_KNOWN_CAP_MASK_V5;
 
 const INJECTION_GROUPS = Object.freeze([
   Object.freeze({ group: 'core', keys: LAYOUT_CORE_BINDING_KEYS }),
@@ -3527,19 +3555,20 @@ function extractInjectedBinding(value) {
   return { exports: value, wrapperMemory: undefined, capabilities: undefined, wrapper: false };
 }
 
+// M483 S5-7a: only an ABI 5 core (air_core_abi_version() === 5) is accepted;
+// the ABI 1-4 profiles and their narrower known masks (0x7e / 0xffe / 0x1ffe /
+// 0x7ffe) are retired. A missing, throwing or non-5 probe fails closed with
+// known mask 0 so every capability mask (including 0) is rejected.
 function coreAbiKnownCapMask(exportsObj) {
   const abiProbe = safeGet(exportsObj, 'air_core_abi_version');
-  if (typeof abiProbe !== 'function') return LAYOUT_CORE_KNOWN_CAP_MASK_V3;
+  if (typeof abiProbe !== 'function') return 0;
   let abi;
   try {
     abi = abiProbe.call(exportsObj);
   } catch (_abiError) {
-    return LAYOUT_CORE_KNOWN_CAP_MASK_V3;
+    return 0;
   }
-  if (abi === LAYOUT_CORE_ABI_VERSION_V5) return LAYOUT_CORE_KNOWN_CAP_MASK_V5;
-  return abi === LAYOUT_CORE_ABI_VERSION_V4
-    ? LAYOUT_CORE_KNOWN_CAP_MASK
-    : LAYOUT_CORE_KNOWN_CAP_MASK_V3;
+  return abi === LAYOUT_CORE_ABI_VERSION_V5 ? LAYOUT_CORE_KNOWN_CAP_MASK_V5 : 0;
 }
 
 function readCapabilityMask(raw, knownMask) {
