@@ -30,7 +30,8 @@ test('ported Rust files carry typora c8b2f04 PolyForm attribution header and cra
 
   const cargoToml = readFileSync(path.join(CRATE_DIR, 'Cargo.toml'), 'utf8');
   assert.match(cargoToml, /\[workspace\]/);
-  assert.match(cargoToml, /crate-type = \["cdylib", "rlib"\]/);
+  // M175 LEAFRLIB: leaf crates are rlib-only and link into the unified core.
+  assert.match(cargoToml, /crate-type = \["rlib"\]/);
   assert.match(cargoToml, /opt-level = 3/);
   assert.match(cargoToml, /lto = true/);
 

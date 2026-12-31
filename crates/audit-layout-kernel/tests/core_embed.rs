@@ -235,8 +235,8 @@ fn crate_source_owns_no_memory_or_global_symbols() {
         .unwrap()
         .replace("\r\n", "\n");
     assert!(
-        cargo_toml.contains("crate-type = [\"cdylib\", \"rlib\"]"),
-        "Cargo.toml must keep both cdylib and rlib crate types"
+        cargo_toml.contains("crate-type = [\"rlib\"]"),
+        "Cargo.toml must stay rlib-only (leaf crates link into the unified core)"
     );
 
     let mut files = Vec::new();
