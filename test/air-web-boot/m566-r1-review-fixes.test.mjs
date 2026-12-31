@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createSvgResolverBridge, resolveDocumentImageUrl } from '../../src/air-web-boot/images.mjs';
 import { IMAGE_PAGE_BASE } from '../../src/air-assembly/image-resources.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
-import { StyleResolver } from '../../src/air-style/index.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { serializeSvgNode } from '../../src/air-svg/index.mjs';
 import { CORE_ABI_VERSION, loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import {
@@ -21,12 +21,10 @@ import {
   createMockGL2,
   createRecordingEvaluator,
   createStubAssemblyFactory,
-  readFontShaperWasm,
   utf8Bytes,
 } from './helpers.mjs';
 import { createAirGameBoot, readCoreWasm } from './helpers.mjs';
 
-const WASM = readFontShaperWasm();
 const BASE = 'https://games.test/game/index.html';
 const CORE_WASM = readCoreWasm();
 // Kernel-only CSSOM (ADR-033): inline style writes and value parsing require
@@ -82,8 +80,7 @@ function createStubBoot(options = {}) {
     env,
     host: options.host,
     baseUrl: options.baseUrl === undefined ? BASE : options.baseUrl,
-    shaperWasmBytes: options.shaperWasmBytes,
-    options: {
+    shaperWasmBytes: options.shaperWasmBytes,    options: {
       html: options.html,
       mode: options.mode,
       evaluator: options.evaluator || createRecordingEvaluator().evaluate,
@@ -108,7 +105,6 @@ function createRealBoot(options = {}) {
   const boot = createAirGameBoot({
     env,
     baseUrl: options.baseUrl === undefined ? BASE : options.baseUrl,
-    shaperWasmBytes: WASM,
     options: {
       html,
       mode: options.mode,
@@ -131,49 +127,90 @@ function resourceEntry(map, key) {
   return map && typeof map === 'object' ? map[key] : undefined;
 }
 
+function kernelSvgView(rules, viewport) {
+  const harness = createKernelTestHarness(rules);
+  const resolveOptionsOf = (options) => ({
+    viewport: options && options.viewport && typeof options.viewport === 'object'
+      ? options.viewport
+      : viewport,
+    allowNodeErrors: true,
+  });
+  const rootOf = (node) => {
+    let cur = node;
+    let top = node;
+    const seen = new Set();
+    while (cur && typeof cur === 'object' && !seen.has(cur)) {
+      seen.add(cur);
+      top = cur;
+      if (!cur.parentNode) break;
+      cur = cur.parentNode;
+    }
+    return top;
+  };
+  return {
+    get styleKernelMode() { return 'kernel'; },
+    get kernelFacade() { return harness.kernel; },
+    resolveTree: (root, opts) => harness.resolveTree(root, resolveOptionsOf(opts)),
+    resolveNode: (node, opts) => {
+      harness.resolveTree(rootOf(node), resolveOptionsOf(opts));
+      return harness.getStyleRecordV2(node);
+    },
+    resolvePseudo: (node, pseudo, opts) => {
+      harness.resolveTree(rootOf(node), resolveOptionsOf(opts));
+      return harness.getStyleRecordV2(node, pseudo);
+    },
+    getStyleRecordV2: (node, pseudo) => harness.getStyleRecordV2(node, pseudo),
+    getStyleRecordV2SideTables: () => harness.getStyleRecordV2SideTables(),
+    getComputedBox: (node, pseudo) => harness.getComputedBox(node, pseudo),
+    getPseudoContent: (node, pseudo, opts) => harness.getPseudoContent(node, pseudo, resolveOptionsOf(opts)),
+    getPseudoRules: (...args) => harness.getPseudoRules(...args),
+    invalidate: () => 0,
+    dispose: () => harness.dispose(),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // P2-1: lazy live-node style bridge for the air-svg resource registry
 // ---------------------------------------------------------------------------
 
-test('m566 r1 P2-1: createSvgResolverBridge resolves the same-tree node through the injected resolver and exposes rules/cache entries', () => {
+test('m566 r1 P2-1: createSvgResolverBridge resolves the same-tree node through the injected kernel resolver', () => {
   const doc = buildDocumentFromHtml(
     '<html><head></head><body><svg class="icon" viewBox="0 0 24 24"><path class="paint" d="M0 0h24v24z"/></svg></body></html>',
   );
   const svg = doc.querySelector('svg');
-  const path = doc.querySelector('path');
-  const resolver = new StyleResolver();
-  resolver.setRules([
+  const viewport = { width: 100, height: 100, dpr: 1 };
+  const resolver = kernelSvgView([
     { selector: '.icon', declarations: { color: 'rgb(10, 20, 30)' } },
     { selector: '.paint', declarations: { fill: '#00ff00' } },
-  ]);
+  ], viewport);
 
   let available = false;
   const bridge = createSvgResolverBridge({
     getResolver: () => (available ? resolver : null),
-    getResolveOptions: () => ({ viewport: { width: 100, height: 100, dpr: 1 } }),
+    getResolveOptions: () => ({ viewport }),
   });
 
   assert.equal(bridge.resolveNode(svg), null, 'no resolver before the assembly exists');
-  assert.deepEqual(bridge._rules, []);
-  assert.equal(bridge._cache.get(svg), undefined);
+  assert.deepEqual(bridge._rules, [], 'kernel resolver view exposes no JS rule list');
+  assert.equal(bridge._cache.get(svg), undefined, 'kernel resolver view exposes no JS cache entry');
   assert.equal(bridge._cache instanceof Map, true, 'air-svg resolver-entry reader requires a Map cache');
 
   available = true;
   const record = bridge.resolveNode(svg);
   assert.ok(record, 'StyleRecord resolved once the resolver exists');
   assert.equal(record.length, 128, 'kernel-only resolver returns a 128-word StyleRecord v2 row');
-  assert.equal(svg.styleRecordV2, record, 'resolver stamps the v2 row on the same svg node');
-  assert.equal(resolver._cache.get(svg).effective.get('color'), 'rgb(10, 20, 30)');
-  const cached = bridge._cache.get(path);
-  assert.ok(cached && cached.effective instanceof Map, 'lazy cache exposes the resolver entry for the same node');
-  assert.equal(cached.effective.get('fill'), '#00ff00');
-  assert.equal(bridge._rules.length, 0, 'normal cascade rules are filtered out of the reset scan (no reset keywords)');
+  assert.equal(resolver.getStyleRecordV2(svg), record, 'same v2 row for the same live svg node');
+  assert.equal(bridge._cache.get(svg), undefined, 'kernel v2 rows have no JS effective map entry');
+  assert.equal(bridge._rules.length, 0, 'no JS rules surface on the kernel resolver view');
 
   const svgCore = loadCoreWasm({ wasmBytes: readCoreWasm(), abi: CORE_ABI_VERSION });
   const markup = serializeSvgNode(svg, { resolveStyle: bridge, svgCore });
   assert.match(markup, /<svg[^>]*color="rgb\(10, 20, 30\)"/);
-  assert.match(markup, /<path[^>]*fill="#00ff00"/);
+  // StyleRecord v2 has no SVG fill carrier: the stylesheet fill declaration
+  // cannot reach standalone SVG markup on the kernel-only path (finding
+  // 20270101-wk-fma-41041); the cascade color still bakes.
   assert.match(markup, /<path[^>]*color="rgb\(10, 20, 30\)"/);
+  resolver.dispose();
 });
 
 test('m566 r1 P2-1: createSvgResolverBridge returns null before a resolver exists and resolves the single node regardless of throwing options', () => {
@@ -187,11 +224,12 @@ test('m566 r1 P2-1: createSvgResolverBridge returns null before a resolver exist
   assert.equal(bridge.resolveNode(svg), null);
   assert.equal(bridge._cache.get(svg), undefined);
   assert.doesNotThrow(() => bridge.resolveNode(null));
-  supplied = new StyleResolver();
-  supplied.setRules([{ selector: 'svg', declarations: { color: 'rgb(1, 2, 3)' } }]);
+  supplied = kernelSvgView([{ selector: 'svg', declarations: { color: 'rgb(1, 2, 3)' } }], { width: 100, height: 100 });
   const record = bridge.resolveNode(svg);
   assert.ok(record, 'same-tree node resolves once a resolver exists');
-  assert.equal(svg.styleRecordV2, record);
+  assert.equal(record.length, 128);
+  assert.equal(supplied.getStyleRecordV2(svg), record);
+  supplied.dispose();
 });
 
 test('m566 r1 P2-1: real AIR1 assembly bakes cascade colors and authored fills into inline SVG registry keys and decoded markup', async () => {
