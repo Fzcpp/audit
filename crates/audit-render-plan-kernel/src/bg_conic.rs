@@ -15,7 +15,7 @@
 //!
 //! | Word | Field | Meaning |
 //! | --- | --- | --- |
-//! | 0 | `nodeId` | Node id of the painted node (pseudo shares the origin id) |
+//! | 0 | `nodeId` | Node id of the painted node row (a pseudo node row carries its own `node_id`) |
 //! | 1 | `layerIndex` | 0-based CSS layer index within the `backgroundLayers` row |
 //! | 2 | `layerCount` | Number of layers in the `backgroundLayers` row |
 //! | 3 | `gradientKind` | UST1 gradients kind: 3 conic, 6 repeating-conic |
@@ -312,35 +312,39 @@ pub fn resolve_conic_records(
 }
 
 /// CSS Images stop fixup mirroring JS `fixupConicStops`: a stop is
-/// resolvable when `offset === null && !length` (a length stop keeps
-/// `offset: null` and is skipped); first / last resolvable stops default to
-/// 0 / 1, omitted resolvable runs spread evenly between specified neighbors,
-/// numeric offsets clamp non-decreasing.
+/// resolvable when its *current* offset is `null` and it carries no length
+/// (JS `resolvable(out[i])` reads the mutated `out` array, so the 0 / 1
+/// defaults written by the first pass are no longer resolvable and act as
+/// specified neighbors for the spreading pass). First / last resolvable
+/// stops default to 0 / 1, omitted resolvable runs spread evenly between
+/// specified neighbors, numeric offsets clamp non-decreasing.
 fn fixup_conic_stops(raw: &[(Option<f64>, bool, [f64; 4])]) -> Vec<BgConicStop> {
     let n = raw.len();
     if n == 0 {
         return Vec::new();
     }
-    let resolvable = |i: usize| raw[i].0.is_none() && !raw[i].1;
     let mut offsets: Vec<Option<f64>> = raw.iter().map(|e| e.0).collect();
+    // JS `resolvable(stop) = stop.offset === null && !stop.length` evaluated
+    // against the live `out` array at every step (not the immutable input).
+    let resolvable = |offsets: &[Option<f64>], i: usize| offsets[i].is_none() && !raw[i].1;
     if n >= 2 {
-        if resolvable(0) {
+        if resolvable(&offsets, 0) {
             offsets[0] = Some(0.0);
         }
-        if resolvable(n - 1) {
+        if resolvable(&offsets, n - 1) {
             offsets[n - 1] = Some(1.0);
         }
-    } else if resolvable(0) {
+    } else if resolvable(&offsets, 0) {
         offsets[0] = Some(0.0);
     }
     let mut i = 0usize;
     while i < n {
-        if !resolvable(i) {
+        if !resolvable(&offsets, i) {
             i += 1;
             continue;
         }
         let mut end = i;
-        while end < n && resolvable(end) {
+        while end < n && resolvable(&offsets, end) {
             end += 1;
         }
         let before = if i > 0 { offsets[i - 1] } else { None };

@@ -516,6 +516,99 @@ fn conic_stop_fixup_matches_js_fixup_conic_stops() {
 }
 
 #[test]
+fn conic_stop_fixup_omitted_endpoints_match_js_fixup_conic_stops() {
+    // Regression for review r1 P1: JS `fixupConicStops` evaluates
+    // `resolvable` against the mutated `out` array, so the 0 / 1 defaults
+    // written by the first/last pass act as specified neighbors and the
+    // spreading loop never overwrites them. Exact JS oracle patterns:
+    //   omitted, omitted           -> [0, 1]
+    //   omitted, 40%               -> [0, 0.4]
+    //   40%, omitted, omitted      -> [0.4, 0.7, 1]
+    //   omitted, 40%, omitted      -> [0, 0.4, 1]
+    //   length, omitted            -> [null, 1]
+    let cases: Vec<(&str, Vec<GradientStop>, Vec<Option<f64>>)> = vec![
+        (
+            "omitted, omitted",
+            vec![
+                stop_unit(0, 0.0, [1.0, 0.0, 0.0, 1.0]),
+                stop_unit(0, 0.0, [0.0, 0.0, 1.0, 1.0]),
+            ],
+            vec![Some(0.0), Some(1.0)],
+        ),
+        (
+            "omitted, 40%",
+            vec![
+                stop_unit(0, 0.0, [1.0, 0.0, 0.0, 1.0]),
+                stop_pct(40.0, [0.0, 0.0, 1.0, 1.0]),
+            ],
+            vec![Some(0.0), Some(0.4)],
+        ),
+        (
+            "40%, omitted, omitted",
+            vec![
+                stop_pct(40.0, [1.0, 0.0, 0.0, 1.0]),
+                stop_unit(0, 0.0, [0.0, 1.0, 0.0, 1.0]),
+                stop_unit(0, 0.0, [0.0, 0.0, 1.0, 1.0]),
+            ],
+            vec![Some(0.4), Some(0.7), Some(1.0)],
+        ),
+        (
+            "omitted, 40%, omitted",
+            vec![
+                stop_unit(0, 0.0, [1.0, 0.0, 0.0, 1.0]),
+                stop_pct(40.0, [0.0, 1.0, 0.0, 1.0]),
+                stop_unit(0, 0.0, [0.0, 0.0, 1.0, 1.0]),
+            ],
+            vec![Some(0.0), Some(0.4), Some(1.0)],
+        ),
+        (
+            "length, omitted",
+            vec![
+                stop_unit(1, 10.0, [1.0, 0.0, 0.0, 1.0]),
+                stop_unit(0, 0.0, [0.0, 0.0, 1.0, 1.0]),
+            ],
+            vec![None, Some(1.0)],
+        ),
+    ];
+    for (label, stops, expected) in cases {
+        let grad = gradient_row(3, len(1, 0.0), (unset_len(), unset_len()), stops);
+        let (handle, status) = run_conic(grad);
+        assert_eq!(status, STATUS_OK, "{label}: {}", protocol_error(handle));
+        let (header, stop_rows) = &conic_headers(handle)[0];
+        assert_eq!(
+            header[BG_CONIC_OFF_STOP_COUNT] as usize,
+            expected.len(),
+            "{label}: stop count"
+        );
+        for (i, want) in expected.iter().enumerate() {
+            match want {
+                Some(value) => {
+                    assert_eq!(
+                        stop_rows[i][BG_CONIC_STOP_OFF_FLAGS] as u32, 0,
+                        "{label}: stop {i} must be resolved"
+                    );
+                    f32_close(
+                        stop_rows[i][BG_CONIC_STOP_OFF_OFFSET],
+                        *value,
+                        1e-6,
+                        &format!("{label}: stop {i} offset"),
+                    );
+                }
+                None => {
+                    assert_eq!(
+                        stop_rows[i][BG_CONIC_STOP_OFF_FLAGS] as u32,
+                        BG_CONIC_STOP_FLAG_OFFSET_UNRESOLVED,
+                        "{label}: stop {i} must be unresolved"
+                    );
+                    assert_eq!(stop_rows[i][BG_CONIC_STOP_OFF_OFFSET], 0.0);
+                }
+            }
+        }
+        wasm_abi::air_render_session_free(handle);
+    }
+}
+
+#[test]
 fn conic_non_conic_layers_emit_no_rows_and_multiple_layers_keep_indexes() {
     // Two gradient layers: layer 0 linear, layer 1 conic. Only the conic
     // layer emits a header, with layerIndex 1 / layerCount 2.

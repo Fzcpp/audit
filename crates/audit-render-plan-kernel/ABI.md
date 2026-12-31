@@ -4009,7 +4009,7 @@ byte-length export).
 
 | Word | Field | Meaning |
 | --- | --- | --- |
-| 0 | `nodeId` | Node id of the painted node (a pseudo shares the origin element id) |
+| 0 | `nodeId` | Node id of the painted node row (a pseudo node row carries its own `node_id`, matching the `bg-geometry` table word 0) |
 | 1 | `layerIndex` | 0-based CSS layer index within the `backgroundLayers` row |
 | 2 | `layerCount` | Number of layers in the `backgroundLayers` row |
 | 3 | `gradientKind` | UST1 gradients kind: 3 conic, 6 repeating-conic |
@@ -4053,12 +4053,15 @@ byte-length export).
 - Stops mirror JS `conicStopOffset` + `fixupConicStops`: percent offsets
   (unit 2) fold to `value / 100`; length-unit stops (1, 3..=6, 8, 9) stay
   unresolved (`offset = 0`, `OFFSET_UNRESOLVED` flag set) and are excluded
-  from the fixup (`resolvable = offset === null && !length`); the auto
-  keyword unit (7) fails closed with `Unsupported` (feature 7); unknown
-  units fail closed as protocol `gradient-row-invalid`. First / last
-  resolvable stops default to 0 / 1, omitted resolvable runs spread evenly
-  between specified neighbors, and numeric offsets clamp non-decreasing
-  (length stops are skipped by the clamp pass).
+  from the fixup (`resolvable = offset === null && !length`, evaluated
+  against the mutated output array exactly like JS `resolvable(out[i])` — so
+  the 0 / 1 defaults written by the first / last pass act as specified
+  neighbors and are not overwritten by the spreading pass); the auto keyword
+  unit (7) fails closed with `Unsupported` (feature 7); unknown units fail
+  closed as protocol `gradient-row-invalid`. First / last resolvable stops
+  default to 0 / 1, omitted resolvable runs spread evenly between specified
+  neighbors, and numeric offsets clamp non-decreasing (length stops are
+  skipped by the clamp pass).
 - Colors clamp to `[0, 1]` (the UST1 validator already enforces finite
   `[0, 1]` channels).
 - A layer whose `gradientRef` is out of range fails closed with protocol
@@ -4127,9 +4130,10 @@ imports, 46 exports. A feature-off release rebuild from this tree for sanity
 check measured 165,908 B / 46 exports / 0 imports (sha256
 `e46c73e9c87b024bf35986bf134f2ccd732a5bc190f4a3014e2242fb1b749983`, differing
 only by the embedded worktree path). The `abi-v12` feature-on artifact built
-for the JS suite (not committed, no new wasm dist added): **431,169 B**, 0
+for the JS suite (not committed, no new wasm dist added): **431,131 B**, 0
 imports, 97 exports (94 functions), sha256
-`dba4bbb0f151ee41f08c7053ddd530b4acc229828325b3d38171f75caf57689e`, built
+`eb7308434f4db59fff282e386a82a76e93a28fd450559779a25045d34e908277`, built
 with `--offline --locked --release --target wasm32-unknown-unknown --features
-abi-v12` from this tree. Size / sha are provenance only — no exact pin is
-asserted by tests (M429 policy).
+abi-v12` from this tree (r1 fix: `fixup_conic_stops` evaluates resolvability
+against the mutated `offsets` slice, matching JS `fixupConicStops`). Size /
+sha are provenance only — no exact pin is asserted by tests (M429 policy).

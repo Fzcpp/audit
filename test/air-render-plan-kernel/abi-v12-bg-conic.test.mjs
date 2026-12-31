@@ -17,6 +17,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
+import { conicProceduralParams } from '../../src/air-assembly/background-geometry.mjs';
 import { REPO_ROOT, SceneBuilder, runKernelTables } from './helpers.mjs';
 
 const ABI_V12_WASM_PATH = process.env.AUDIT_RENDER_ABI_V12_WASM
@@ -448,6 +449,76 @@ abiV12Test('abi-v12 fail-closed: unsupported angle unit / auto stop unit reject 
     const result = runConic(kernel, grad);
     assert.equal(result.status, 3, 'STATUS_UNSUPPORTED_FEATURE');
     assert.equal(kernel.wasm.air_render_unsupported_feature(result.handle), 7, 'feature 7 background layers');
+    kernel.wasm.air_render_session_free(result.handle);
+  }
+});
+
+abiV12Test('abi-v12 parity: omitted-endpoint stop fixup matches JS conicProceduralParams (review r1 P1)', () => {
+  const kernel = abiV12Kernel();
+  const color = { r: 1, g: 0, b: 0, a: 1 };
+  const pct = (p) => ({ color, position: p });
+  const omit = () => ({ color, position: null });
+  const lengthStop = () => ({ color, position: null, length: { value: 10, unit: 'px' } });
+  // Each case: JS oracle stop list (resolver shape), matching UST1 stops,
+  // and the expected fixed-up offsets (`null` = unresolved length stop).
+  const cases = [
+    {
+      label: 'omitted, omitted',
+      jsStops: [omit(), omit()],
+      ust1Stops: [stopUnit(0, 0, [1, 0, 0, 1]), stopUnit(0, 0, [1, 0, 0, 1])],
+      expected: [0, 1],
+    },
+    {
+      label: 'omitted, 40%',
+      jsStops: [omit(), pct(0.4)],
+      ust1Stops: [stopUnit(0, 0, [1, 0, 0, 1]), stopPct(40, [1, 0, 0, 1])],
+      expected: [0, 0.4],
+    },
+    {
+      label: '40%, omitted, omitted',
+      jsStops: [pct(0.4), omit(), omit()],
+      ust1Stops: [stopPct(40, [1, 0, 0, 1]), stopUnit(0, 0, [1, 0, 0, 1]), stopUnit(0, 0, [1, 0, 0, 1])],
+      expected: [0.4, 0.7, 1],
+    },
+    {
+      label: 'omitted, 40%, omitted',
+      jsStops: [omit(), pct(0.4), omit()],
+      ust1Stops: [stopUnit(0, 0, [1, 0, 0, 1]), stopPct(40, [1, 0, 0, 1]), stopUnit(0, 0, [1, 0, 0, 1])],
+      expected: [0, 0.4, 1],
+    },
+    {
+      label: 'length, omitted',
+      jsStops: [lengthStop(), omit()],
+      ust1Stops: [stopUnit(1, 10, [1, 0, 0, 1]), stopUnit(0, 0, [1, 0, 0, 1])],
+      expected: [null, 1],
+    },
+  ];
+  for (const c of cases) {
+    // JS oracle: real conicProceduralParams -> fixupConicStops.
+    const oracle = conicProceduralParams({ type: 'conic', angle: 0, descriptor: null, stops: c.jsStops });
+    assert.ok(oracle, `${c.label}: JS oracle params`);
+    assert.deepEqual(
+      oracle.stops.map((s) => s.offset),
+      c.expected,
+      `${c.label}: JS oracle offsets`,
+    );
+    // Kernel table parity.
+    const grad = conicRow(0, {}, c.ust1Stops);
+    const result = runConic(kernel, grad);
+    assert.equal(result.status, STATUS_OK, `${c.label}: ${readProtocolError(kernel, result.handle)}`);
+    const { stops } = readConicTable(kernel, result.handle)[0];
+    assert.equal(stops.length, c.expected.length, `${c.label}: kernel stop count`);
+    for (let i = 0; i < c.expected.length; i += 1) {
+      const want = c.expected[i];
+      const flags = stops[i][BG_CONIC_STOP_OFF.FLAGS];
+      if (want === null) {
+        assert.equal(flags, BG_CONIC_STOP_FLAG.OFFSET_UNRESOLVED, `${c.label}: stop ${i} unresolved flag`);
+        assert.equal(stops[i][BG_CONIC_STOP_OFF.OFFSET], 0, `${c.label}: stop ${i} unresolved offset word`);
+      } else {
+        assert.equal(flags, 0, `${c.label}: stop ${i} resolved flag`);
+        f32Close(stops[i][BG_CONIC_STOP_OFF.OFFSET], want, 1e-6, `${c.label}: stop ${i} offset`);
+      }
+    }
     kernel.wasm.air_render_session_free(result.handle);
   }
 });
