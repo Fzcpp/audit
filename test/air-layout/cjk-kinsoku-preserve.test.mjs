@@ -1,6 +1,49 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { charMeasurer, el, layout, text } from './helpers.mjs';
+import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import './wasm-default.mjs';
+
+function lengthSpec(spec) {
+  if (typeof spec === 'number') return { value: spec, unit: 'px' };
+  const raw = String(spec).trim().toLowerCase();
+  if (raw.endsWith('%')) return { value: Number(raw.slice(0, -1)), unit: 'percent' };
+  if (raw.endsWith('px')) return { value: Number(raw.slice(0, -2)), unit: 'px' };
+  return { value: Number(raw), unit: 'px' };
+}
+
+function styleRecord(spec = {}) {
+  const fields = {};
+  if (spec.width !== undefined) fields.width = lengthSpec(spec.width);
+  if (spec.whiteSpace !== undefined) fields.whiteSpace = spec.whiteSpace;
+  return encodeStyleRecordV2(fields);
+}
+
+function el(spec, children = []) {
+  const node = { tag: 'DIV', nodeType: 1, children, childNodes: children, styleRecordV2: styleRecord(spec) };
+  for (const child of children) child.parentNode = node;
+  return node;
+}
+
+function text(value, spec = {}) {
+  return { type: 'text', text: value, styleRecordV2: styleRecord(spec) };
+}
+
+function charMeasurer(charWidth = 10, lineHeight = 20) {
+  const fn = (input) => ({ width: input.text.length * charWidth, height: lineHeight });
+  return fn;
+}
+
+function layout(root, options = {}) {
+  const engine = createLayoutEngine();
+  const getStyleRecord = (node) => (node && node.styleRecordV2 ? node.styleRecordV2 : null);
+  return engine.layoutTree(root, {
+    getStyleRecord,
+    getStyleRecordV2: getStyleRecord,
+    viewport: { width: 800, height: 600 },
+    ...options,
+  });
+}
 
 function lineWidths(value, width, styleSpec) {
   const t = text(value, styleSpec || {});
