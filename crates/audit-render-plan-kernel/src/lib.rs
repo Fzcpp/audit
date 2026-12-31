@@ -258,6 +258,8 @@ pub mod s2i;
 pub mod bg_geometry;
 #[cfg(feature = "abi-v12")]
 pub mod bg_conic;
+#[cfg(feature = "abi-v13")]
+pub mod group_bounds;
 #[cfg(feature = "abi-v2")]
 pub use side_tables::{
     FILTER_KIND_BLUR, FILTER_KIND_BRIGHTNESS, FILTER_KIND_CONTRAST, FILTER_KIND_DROP_SHADOW,
@@ -380,6 +382,72 @@ pub const BG_CONIC_FLAG_CENTER_Y_FALLBACK: u32 = crate::bg_conic::BG_CONIC_FLAG_
 #[cfg(feature = "abi-v12")]
 pub const BG_CONIC_STOP_FLAG_OFFSET_UNRESOLVED: u32 =
     crate::bg_conic::BG_CONIC_STOP_FLAG_OFFSET_UNRESOLVED;
+
+/// Group paint bounds / outset ABI version (`air_render_group_bounds_abi_version`,
+/// feature `abi-v13`).
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_ABI_VERSION: u32 = crate::group_bounds::GROUP_BOUNDS_ABI_VERSION;
+/// Group bounds input row stride in f32 words (8, feature `abi-v13`):
+/// `[x, y, width, height, boxShadowOutset, textShadowOutset, filterOutset,
+/// validFlag]`.
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_IN_STRIDE_FLOATS: usize =
+    crate::group_bounds::GROUP_BOUNDS_IN_STRIDE_FLOATS;
+/// Group bounds output row stride in f32 words (5, feature `abi-v13`):
+/// `[x, y, width, height, flags]`.
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_OUT_STRIDE_FLOATS: usize =
+    crate::group_bounds::GROUP_BOUNDS_OUT_STRIDE_FLOATS;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_IN_OFF_X: usize = crate::group_bounds::GROUP_BOUNDS_IN_OFF_X;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_IN_OFF_Y: usize = crate::group_bounds::GROUP_BOUNDS_IN_OFF_Y;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_IN_OFF_WIDTH: usize = crate::group_bounds::GROUP_BOUNDS_IN_OFF_WIDTH;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_IN_OFF_HEIGHT: usize = crate::group_bounds::GROUP_BOUNDS_IN_OFF_HEIGHT;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_IN_OFF_BOX_SHADOW_OUTSET: usize =
+    crate::group_bounds::GROUP_BOUNDS_IN_OFF_BOX_SHADOW_OUTSET;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_IN_OFF_TEXT_SHADOW_OUTSET: usize =
+    crate::group_bounds::GROUP_BOUNDS_IN_OFF_TEXT_SHADOW_OUTSET;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_IN_OFF_FILTER_OUTSET: usize =
+    crate::group_bounds::GROUP_BOUNDS_IN_OFF_FILTER_OUTSET;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_IN_OFF_VALID_FLAG: usize =
+    crate::group_bounds::GROUP_BOUNDS_IN_OFF_VALID_FLAG;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_OUT_OFF_X: usize = crate::group_bounds::GROUP_BOUNDS_OUT_OFF_X;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_OUT_OFF_Y: usize = crate::group_bounds::GROUP_BOUNDS_OUT_OFF_Y;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_OUT_OFF_WIDTH: usize = crate::group_bounds::GROUP_BOUNDS_OUT_OFF_WIDTH;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_OUT_OFF_HEIGHT: usize = crate::group_bounds::GROUP_BOUNDS_OUT_OFF_HEIGHT;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_OUT_OFF_FLAGS: usize = crate::group_bounds::GROUP_BOUNDS_OUT_OFF_FLAGS;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_OUT_FLAG_UNION: u32 = crate::group_bounds::GROUP_BOUNDS_OUT_FLAG_UNION;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_INSET_SENTINEL: f32 = crate::group_bounds::GROUP_BOUNDS_INSET_SENTINEL;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_MAX_DIMENSION: u32 = crate::group_bounds::GROUP_BOUNDS_MAX_DIMENSION;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_MAX_ITEMS: u32 = crate::group_bounds::GROUP_BOUNDS_MAX_ITEMS;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_STATUS_OK: u32 = crate::group_bounds::GROUP_BOUNDS_STATUS_OK;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_STATUS_EMPTY: u32 = crate::group_bounds::GROUP_BOUNDS_STATUS_EMPTY;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_STATUS_INVALID_ARG: u32 =
+    crate::group_bounds::GROUP_BOUNDS_STATUS_INVALID_ARG;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_STATUS_OOB: u32 = crate::group_bounds::GROUP_BOUNDS_STATUS_OOB;
+#[cfg(feature = "abi-v13")]
+pub const GROUP_BOUNDS_STATUS_MISALIGNED: u32 =
+    crate::group_bounds::GROUP_BOUNDS_STATUS_MISALIGNED;
 
 /// Input node row stride in u32 words (48 B).
 pub const NODE_STRIDE_U32: usize = 12;

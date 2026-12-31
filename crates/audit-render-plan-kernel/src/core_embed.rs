@@ -69,8 +69,10 @@ pub const EXPORT_FUNCTION_COUNT: usize = 85;
 pub const EXPORT_FUNCTION_COUNT: usize = 88;
 #[cfg(all(feature = "abi-v11", not(feature = "abi-v12")))]
 pub const EXPORT_FUNCTION_COUNT: usize = 91;
-#[cfg(feature = "abi-v12")]
+#[cfg(all(feature = "abi-v12", not(feature = "abi-v13")))]
 pub const EXPORT_FUNCTION_COUNT: usize = 94;
+#[cfg(feature = "abi-v13")]
+pub const EXPORT_FUNCTION_COUNT: usize = 101;
 /// Total exports of the standalone/embedded render-plan module: 43 functions
 /// plus `memory`, `__data_end` and `__heap_base` (55 with `abi-v2`, 58 with
 /// `abi-v3`, 71 with `abi-v4`, 76 with `abi-v5`).
@@ -96,8 +98,10 @@ pub const WASM_EXPORT_COUNT: usize = 88;
 pub const WASM_EXPORT_COUNT: usize = 91;
 #[cfg(all(feature = "abi-v11", not(feature = "abi-v12")))]
 pub const WASM_EXPORT_COUNT: usize = 94;
-#[cfg(feature = "abi-v12")]
+#[cfg(all(feature = "abi-v12", not(feature = "abi-v13")))]
 pub const WASM_EXPORT_COUNT: usize = 97;
+#[cfg(feature = "abi-v13")]
+pub const WASM_EXPORT_COUNT: usize = 104;
 /// Imports required by the module (none).
 pub const WASM_IMPORT_COUNT: usize = 0;
 /// Non-function exports supplied by the wasm linker for every cdylib.
@@ -980,7 +984,7 @@ pub const EXPORT_FUNCTION_NAMES: [&str; EXPORT_FUNCTION_COUNT] = [
 /// Sorted 94-name `abi-v12` surface (M488 COMP-1b): the 91 `abi-v11` names
 /// plus the 3 conic procedural-params table exports
 /// (`air_render_bg_conic_count` / `_ptr` / `_stride_floats`).
-#[cfg(feature = "abi-v12")]
+#[cfg(all(feature = "abi-v12", not(feature = "abi-v13")))]
 pub const EXPORT_FUNCTION_NAMES: [&str; EXPORT_FUNCTION_COUNT] = [
     "air_render_abi_version",
     "air_render_batch_count",
@@ -1030,6 +1034,117 @@ pub const EXPORT_FUNCTION_NAMES: [&str; EXPORT_FUNCTION_COUNT] = [
     "air_render_gradient_stride_u32",
     "air_render_group_count",
     "air_render_group_ptr",
+    "air_render_group_stride_floats",
+    "air_render_image_item_count",
+    "air_render_image_item_ptr",
+    "air_render_image_item_stride_floats",
+    "air_render_input_capacity_u32",
+    "air_render_input_ensure_capacity",
+    "air_render_instance_count",
+    "air_render_instance_stride_floats",
+    "air_render_instances_ptr",
+    "air_render_item_count",
+    "air_render_item_instance_range_count",
+    "air_render_item_instance_range_ptr",
+    "air_render_item_instance_range_stride_u32",
+    "air_render_item_matrices_ptr",
+    "air_render_item_matrix_stride_floats",
+    "air_render_item_stride_floats",
+    "air_render_items_ptr",
+    "air_render_last_status",
+    "air_render_node_stride_u32",
+    "air_render_plan_version",
+    "air_render_protocol_error_len",
+    "air_render_protocol_error_ptr",
+    "air_render_resource_stride_u32",
+    "air_render_run_stride_u32",
+    "air_render_session_free",
+    "air_render_session_new",
+    "air_render_set_blend",
+    "air_render_set_clip_refbox",
+    "air_render_set_context",
+    "air_render_set_gradients",
+    "air_render_set_resources",
+    "air_render_set_side_tables",
+    "air_render_set_side_tables_from_segment",
+    "air_render_set_styles",
+    "air_render_set_styles_from_segment",
+    "air_render_set_text",
+    "air_render_set_transforms",
+    "air_render_set_tree",
+    "air_render_set_tree_from_segments",
+    "air_render_set_viewport",
+    "air_render_style_stride_u32",
+    "air_render_text_shadow_count",
+    "air_render_text_shadow_ptr",
+    "air_render_transform_stride_u32",
+    "air_render_unsupported_feature",
+    "air_render_unsupported_node",
+];
+
+/// Sorted 101-name `abi-v13` surface (M506 COMP-1d): the 94 `abi-v12` names
+/// plus the 7 stateless group paint bounds / outset exports
+/// (`air_render_group_bounds_abi_version`, `air_render_group_shadow_outset`,
+/// `air_render_group_blur_outset`, `air_render_group_bounds_in_stride_floats`,
+/// `air_render_group_bounds_out_stride_floats`,
+/// `air_render_group_bounds_compute`, `air_render_group_bounds_max_dimension`).
+#[cfg(feature = "abi-v13")]
+pub const EXPORT_FUNCTION_NAMES: [&str; EXPORT_FUNCTION_COUNT] = [
+    "air_render_abi_version",
+    "air_render_batch_count",
+    "air_render_batch_stride_u32",
+    "air_render_batches_ptr",
+    "air_render_bg_conic_count",
+    "air_render_bg_conic_ptr",
+    "air_render_bg_conic_stride_floats",
+    "air_render_bg_geometry_count",
+    "air_render_bg_geometry_ptr",
+    "air_render_bg_geometry_stride_floats",
+    "air_render_bg_layer_info_count",
+    "air_render_bg_layer_info_ptr",
+    "air_render_bg_layer_info_stride_floats",
+    "air_render_build",
+    "air_render_clip_refbox_stride_u32",
+    "air_render_clip_table_height",
+    "air_render_clip_table_len",
+    "air_render_clip_table_ptr",
+    "air_render_clip_table_width",
+    "air_render_draw_item_count",
+    "air_render_draw_items_ptr",
+    "air_render_filter_function_count",
+    "air_render_filter_function_ptr",
+    "air_render_filter_function_stride_floats",
+    "air_render_filter_matrix_count",
+    "air_render_filter_matrix_ptr",
+    "air_render_filter_matrix_stride_floats",
+    "air_render_filter_state_count",
+    "air_render_filter_state_ptr",
+    "air_render_filter_state_stride_floats",
+    "air_render_filter_step_count",
+    "air_render_filter_step_matrix_count",
+    "air_render_filter_step_matrix_ptr",
+    "air_render_filter_step_matrix_stride_floats",
+    "air_render_filter_step_ptr",
+    "air_render_filter_step_stride_floats",
+    "air_render_glyph_stride_u32",
+    "air_render_grad_table_len",
+    "air_render_grad_table_present",
+    "air_render_grad_table_ptr",
+    "air_render_grad_table_stop_count",
+    "air_render_grad_table_used_texels",
+    "air_render_grad_table_version",
+    "air_render_grad_table_width",
+    "air_render_gradient_stop_stride_u32",
+    "air_render_gradient_stride_u32",
+    "air_render_group_blur_outset",
+    "air_render_group_bounds_abi_version",
+    "air_render_group_bounds_compute",
+    "air_render_group_bounds_in_stride_floats",
+    "air_render_group_bounds_max_dimension",
+    "air_render_group_bounds_out_stride_floats",
+    "air_render_group_count",
+    "air_render_group_ptr",
+    "air_render_group_shadow_outset",
     "air_render_group_stride_floats",
     "air_render_image_item_count",
     "air_render_image_item_ptr",
@@ -1990,7 +2105,7 @@ pub fn export_symbols() -> [ExportSymbol; EXPORT_FUNCTION_COUNT] {
 /// Addresses of all active `air_render_*` exports in [`EXPORT_FUNCTION_NAMES`]
 /// order (feature `abi-v12`: the 91 `abi-v11` exports plus the 3 conic
 /// procedural-params table exports).
-#[cfg(feature = "abi-v12")]
+#[cfg(all(feature = "abi-v12", not(feature = "abi-v13")))]
 pub fn export_symbols() -> [ExportSymbol; EXPORT_FUNCTION_COUNT] {
     [
         render_symbol!(air_render_abi_version),
@@ -2041,6 +2156,116 @@ pub fn export_symbols() -> [ExportSymbol; EXPORT_FUNCTION_COUNT] {
         render_symbol!(air_render_gradient_stride_u32),
         render_symbol!(air_render_group_count),
         render_symbol!(air_render_group_ptr),
+        render_symbol!(air_render_group_stride_floats),
+        render_symbol!(air_render_image_item_count),
+        render_symbol!(air_render_image_item_ptr),
+        render_symbol!(air_render_image_item_stride_floats),
+        render_symbol!(air_render_input_capacity_u32),
+        render_symbol!(air_render_input_ensure_capacity),
+        render_symbol!(air_render_instance_count),
+        render_symbol!(air_render_instance_stride_floats),
+        render_symbol!(air_render_instances_ptr),
+        render_symbol!(air_render_item_count),
+        render_symbol!(air_render_item_instance_range_count),
+        render_symbol!(air_render_item_instance_range_ptr),
+        render_symbol!(air_render_item_instance_range_stride_u32),
+        render_symbol!(air_render_item_matrices_ptr),
+        render_symbol!(air_render_item_matrix_stride_floats),
+        render_symbol!(air_render_item_stride_floats),
+        render_symbol!(air_render_items_ptr),
+        render_symbol!(air_render_last_status),
+        render_symbol!(air_render_node_stride_u32),
+        render_symbol!(air_render_plan_version),
+        render_symbol!(air_render_protocol_error_len),
+        render_symbol!(air_render_protocol_error_ptr),
+        render_symbol!(air_render_resource_stride_u32),
+        render_symbol!(air_render_run_stride_u32),
+        render_symbol!(air_render_session_free),
+        render_symbol!(air_render_session_new),
+        render_symbol!(air_render_set_blend),
+        render_symbol!(air_render_set_clip_refbox),
+        render_symbol!(air_render_set_context),
+        render_symbol!(air_render_set_gradients),
+        render_symbol!(air_render_set_resources),
+        render_symbol!(air_render_set_side_tables),
+        render_symbol!(air_render_set_side_tables_from_segment),
+        render_symbol!(air_render_set_styles),
+        render_symbol!(air_render_set_styles_from_segment),
+        render_symbol!(air_render_set_text),
+        render_symbol!(air_render_set_transforms),
+        render_symbol!(air_render_set_tree),
+        render_symbol!(air_render_set_tree_from_segments),
+        render_symbol!(air_render_set_viewport),
+        render_symbol!(air_render_style_stride_u32),
+        render_symbol!(air_render_text_shadow_count),
+        render_symbol!(air_render_text_shadow_ptr),
+        render_symbol!(air_render_transform_stride_u32),
+        render_symbol!(air_render_unsupported_feature),
+        render_symbol!(air_render_unsupported_node),
+    ]
+}
+
+/// Addresses of all active `air_render_*` exports in [`EXPORT_FUNCTION_NAMES`]
+/// order (feature `abi-v13`: the 94 `abi-v12` exports plus the 7 stateless
+/// group paint bounds / outset exports).
+#[cfg(feature = "abi-v13")]
+pub fn export_symbols() -> [ExportSymbol; EXPORT_FUNCTION_COUNT] {
+    [
+        render_symbol!(air_render_abi_version),
+        render_symbol!(air_render_batch_count),
+        render_symbol!(air_render_batch_stride_u32),
+        render_symbol!(air_render_batches_ptr),
+        render_symbol!(air_render_bg_conic_count),
+        render_symbol!(air_render_bg_conic_ptr),
+        render_symbol!(air_render_bg_conic_stride_floats),
+        render_symbol!(air_render_bg_geometry_count),
+        render_symbol!(air_render_bg_geometry_ptr),
+        render_symbol!(air_render_bg_geometry_stride_floats),
+        render_symbol!(air_render_bg_layer_info_count),
+        render_symbol!(air_render_bg_layer_info_ptr),
+        render_symbol!(air_render_bg_layer_info_stride_floats),
+        render_symbol!(air_render_build),
+        render_symbol!(air_render_clip_refbox_stride_u32),
+        render_symbol!(air_render_clip_table_height),
+        render_symbol!(air_render_clip_table_len),
+        render_symbol!(air_render_clip_table_ptr),
+        render_symbol!(air_render_clip_table_width),
+        render_symbol!(air_render_draw_item_count),
+        render_symbol!(air_render_draw_items_ptr),
+        render_symbol!(air_render_filter_function_count),
+        render_symbol!(air_render_filter_function_ptr),
+        render_symbol!(air_render_filter_function_stride_floats),
+        render_symbol!(air_render_filter_matrix_count),
+        render_symbol!(air_render_filter_matrix_ptr),
+        render_symbol!(air_render_filter_matrix_stride_floats),
+        render_symbol!(air_render_filter_state_count),
+        render_symbol!(air_render_filter_state_ptr),
+        render_symbol!(air_render_filter_state_stride_floats),
+        render_symbol!(air_render_filter_step_count),
+        render_symbol!(air_render_filter_step_matrix_count),
+        render_symbol!(air_render_filter_step_matrix_ptr),
+        render_symbol!(air_render_filter_step_matrix_stride_floats),
+        render_symbol!(air_render_filter_step_ptr),
+        render_symbol!(air_render_filter_step_stride_floats),
+        render_symbol!(air_render_glyph_stride_u32),
+        render_symbol!(air_render_grad_table_len),
+        render_symbol!(air_render_grad_table_present),
+        render_symbol!(air_render_grad_table_ptr),
+        render_symbol!(air_render_grad_table_stop_count),
+        render_symbol!(air_render_grad_table_used_texels),
+        render_symbol!(air_render_grad_table_version),
+        render_symbol!(air_render_grad_table_width),
+        render_symbol!(air_render_gradient_stop_stride_u32),
+        render_symbol!(air_render_gradient_stride_u32),
+        render_symbol!(air_render_group_blur_outset),
+        render_symbol!(air_render_group_bounds_abi_version),
+        render_symbol!(air_render_group_bounds_compute),
+        render_symbol!(air_render_group_bounds_in_stride_floats),
+        render_symbol!(air_render_group_bounds_max_dimension),
+        render_symbol!(air_render_group_bounds_out_stride_floats),
+        render_symbol!(air_render_group_count),
+        render_symbol!(air_render_group_ptr),
+        render_symbol!(air_render_group_shadow_outset),
         render_symbol!(air_render_group_stride_floats),
         render_symbol!(air_render_image_item_count),
         render_symbol!(air_render_image_item_ptr),

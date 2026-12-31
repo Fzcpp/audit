@@ -63,6 +63,18 @@ abi-v11 = ["abi-v10"]
 # raw colors, exposed through `air_render_bg_conic_count` / `_ptr` /
 # `_stride_floats`.
 abi-v12 = ["abi-v11"]
+# M506 COMP-1d: bounded, stateless group paint bounds / outsets on top of the
+# abi-v12 surface (101 functions / 104 exports with abi-v13 on; lower-profile
+# surfaces stay unchanged): mirrors JS `shadowOutsetFor`, `filterBlurOutset`,
+# `parseShadowOutset` (inset skip), `filterOutsetsFor` and
+# `computeDesiredGroupPaintBounds` from `src/air-composite/group-layer.mjs`,
+# exposed through `air_render_group_bounds_abi_version`,
+# `air_render_group_shadow_outset`, `air_render_group_blur_outset`,
+# `air_render_group_bounds_in_stride_floats` (8),
+# `air_render_group_bounds_out_stride_floats` (5),
+# `air_render_group_bounds_compute` and
+# `air_render_group_bounds_max_dimension` (16384).
+abi-v13 = ["abi-v12"]
 
 [dependencies]
 audit-arena = { path = "../audit-arena" }

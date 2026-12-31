@@ -1521,3 +1521,89 @@ pub extern "C" fn air_render_bg_conic_ptr(handle: u32) -> *const f32 {
 pub extern "C" fn air_render_bg_conic_stride_floats() -> u32 {
     crate::BG_CONIC_STRIDE_FLOATS as u32
 }
+
+// ---- Render ABI v13 COMP-1d group paint bounds / outsets (M506) ----
+//
+// Compiled only under Cargo feature `abi-v13 = ["abi-v12"]` (default off):
+// the v1 (43/46), abi-v2 (52/55), abi-v3 (55/58), abi-v4 (68/71), abi-v5
+// (73/76), abi-v6 (77/80), abi-v7 (80/83), abi-v8 (82/85), abi-v9 (85/88),
+// abi-v10 (88/91), abi-v11 (91/94) and abi-v12 (94/97) artifacts stay
+// unchanged; abi-v13 adds 7 stateless exports (101 functions / 104 exports).
+// No session handle, no thread-local output table: every call is a pure
+// function of its arguments (or caller-owned wasm linear-memory rows).
+
+/// Group bounds / outset ABI version (1, feature `abi-v13`).
+#[cfg(feature = "abi-v13")]
+#[no_mangle]
+pub extern "C" fn air_render_group_bounds_abi_version() -> u32 {
+    crate::GROUP_BOUNDS_ABI_VERSION
+}
+
+/// One shadow layer's paint outset (mirrors JS `shadowOutsetFor` in
+/// `src/air-composite/group-layer.mjs:508`, feature `abi-v13`).
+/// `inset_flag != 0` returns the skip sentinel `-1.0` (inset shadows add zero
+/// outset); non-finite geometry returns `16384.0` (`GROUP_LAYER_MAX_DIMENSION`);
+/// otherwise `3 * max(0, blur) / 2 + |spread| + hypot(dx, dy)` in f64 with one
+/// f32 rounding.
+#[cfg(feature = "abi-v13")]
+#[no_mangle]
+pub extern "C" fn air_render_group_shadow_outset(
+    dx: f32,
+    dy: f32,
+    blur: f32,
+    spread: f32,
+    inset_flag: u32,
+) -> f32 {
+    crate::group_bounds::shadow_outset(dx, dy, blur, spread, inset_flag)
+}
+
+/// `blur()` filter reach `3 * max(0, blur) / 2` (mirrors JS
+/// `filterBlurOutset`, feature `abi-v13`); non-finite input returns `16384.0`.
+#[cfg(feature = "abi-v13")]
+#[no_mangle]
+pub extern "C" fn air_render_group_blur_outset(blur: f32) -> f32 {
+    crate::group_bounds::blur_outset(blur)
+}
+
+/// Group bounds input row stride in f32 words (8, feature `abi-v13`):
+/// `[x, y, width, height, boxShadowOutset, textShadowOutset, filterOutset,
+/// validFlag]`.
+#[cfg(feature = "abi-v13")]
+#[no_mangle]
+pub extern "C" fn air_render_group_bounds_in_stride_floats() -> u32 {
+    crate::GROUP_BOUNDS_IN_STRIDE_FLOATS as u32
+}
+
+/// Group bounds output row stride in f32 words (5, feature `abi-v13`):
+/// `[x, y, width, height, flags]` (`flags` bit 0 = union produced).
+#[cfg(feature = "abi-v13")]
+#[no_mangle]
+pub extern "C" fn air_render_group_bounds_out_stride_floats() -> u32 {
+    crate::GROUP_BOUNDS_OUT_STRIDE_FLOATS as u32
+}
+
+/// Compute the unclamped group paint bounds union from `item_count` 8-f32
+/// input rows at `in_ptr` and write one 5-f32 output row at `out_ptr`
+/// (feature `abi-v13`). Row 0 is the content rect, rows `1..item_count` are
+/// children; `validFlag == 0` skips a row. Status: `0` ok, `1` empty (JS
+/// `null`, output cleared), `2` invalid argument (count > 65536 or bad
+/// `validFlag`, output cleared), `11` out-of-bounds / null span, `12`
+/// misaligned pointer. Bounds are checked before alignment; no caller pointer
+/// is ever wrapped in a `Vec` or freed.
+#[cfg(feature = "abi-v13")]
+#[no_mangle]
+pub extern "C" fn air_render_group_bounds_compute(
+    in_ptr: u32,
+    item_count: u32,
+    out_ptr: u32,
+) -> u32 {
+    crate::group_bounds::group_bounds_compute_wasm(in_ptr, item_count, out_ptr)
+}
+
+/// JS `GROUP_LAYER_MAX_DIMENSION` (16384): the non-finite outset sentinel and
+/// the standalone group-layer dimension cap (feature `abi-v13`).
+#[cfg(feature = "abi-v13")]
+#[no_mangle]
+pub extern "C" fn air_render_group_bounds_max_dimension() -> u32 {
+    crate::GROUP_BOUNDS_MAX_DIMENSION
+}
