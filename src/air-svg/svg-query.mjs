@@ -8,6 +8,12 @@
  * (`registry.mjs`, `raster-cache.mjs`, `index.mjs`) import only helpers
  * from this module: intrinsic sizing, root color/fill queries, variant
  * style signatures, var() scope resolution and the SVG data-url encoder.
+ * Production binds the ABI 5 unified core via `configureSvgCore` (or
+ * `configureSvgQueryKernel`), which requires the `air_svg_query_*` kernel
+ * surface; once bound, every query helper routes through the kernel and
+ * kernel faults propagate as errors. The JS oracle branches below run only
+ * for explicit unbound unit-test calls when neither `configureSvgCore` nor
+ * `configureSvgQueryKernel` has installed a kernel.
  */
 /**
  * Standalone SVG serialization for air-vnode <svg> subtrees.
@@ -148,13 +154,13 @@ export const XLINK_NS = 'http' + '://www.w3.org/1999/xlink';
 export const MAX_DEPTH = 512;
 export const DEFAULT_COLOR = '#000000';
 
-// M393 SVG-1 opt-in Rust query kernel (default off): `null` keeps every
-// helper on the JS oracle below; `configureSvgQueryKernel(adapter)` routes
-// the pure-compute helpers through `air_svg_query_*` exports
-// (`crates/audit-svg-kernel`, feature `svg-query`, `dist-query/` artifact).
-// M403: `configureSvgQueryKernelFromBinding(source)` feature-detects the
-// 6-export surface on a core binding / exports table / wasm instance and
-// installs the kernel only when present (absent -> JS oracle).
+// M393 SVG-1 Rust query kernel (`air_svg_query_*`, Cargo feature `svg-query`).
+// Production configures it via `configureSvgCore` (ABI 5 requires it) or
+// `configureSvgQueryKernel(adapter)`; once installed, the pure-compute helpers
+// route through the kernel and kernel exceptions propagate (never swallowed
+// into the JS oracle). Only an explicitly unbound unit-test state
+// (`activeSvgQueryKernel === null`, e.g. `clearSvgQueryKernel()`) runs the JS
+// oracle bodies below.
 let activeSvgQueryKernel = null;
 
 export const DROP_TAGS = new Set([
@@ -3989,15 +3995,18 @@ export function svgToDataUrl(markup) {
 }
 
 // ---------------------------------------------------------------------------
-// M393 SVG-1 opt-in Rust query kernel adapter (`air_svg_query_*`, Cargo
-// feature `svg-query`, `crates/audit-svg-kernel/dist-query/`). Default off:
-// `activeSvgQueryKernel` stays null and every helper above runs its JS oracle
-// body. `configureSvgQueryKernel(adapter)` routes the pure-compute helpers
-// through the Rust exports; `clearSvgQueryKernel()` restores the oracle.
-// M403: `detectSvgQueryKernel` / `createSvgQueryKernelAdapterFromBinding` /
-// `configureSvgQueryKernelFromBinding` feature-detect the optional
-// `air_svg_query_*` surface on a unified-core binding, exports table or wasm
-// instance; absent -> null (JS fallback), partial or wrong ABI -> throw.
+// M393 SVG-1 Rust query kernel adapter (`air_svg_query_*`, Cargo feature
+// `svg-query`). Production binds it through `configureSvgCore` (required on
+// ABI 5) or `configureSvgQueryKernel(adapter)`, routing the pure-compute
+// helpers through the Rust exports; kernel exceptions propagate to the
+// caller and are never caught into the JS oracle fallback. The JS oracle
+// bodies run only when `activeSvgQueryKernel` is explicitly null (unbound
+// unit-test calls before configuration or after `clearSvgQueryKernel()` /
+// `clearConfiguredSvgCore()`).
+// `detectSvgQueryKernel` / `createSvgQueryKernelAdapterFromBinding` /
+// `configureSvgQueryKernelFromBinding` feature-detect the `air_svg_query_*`
+// surface on a binding for explicit tooling/tests; absent -> null, partial
+// or wrong ABI -> throw.
 // ---------------------------------------------------------------------------
 
 export const SVG_QUERY_KERNEL_ABI_VERSION = 1;
@@ -4519,10 +4528,11 @@ function resolveSvgQueryKernelBinding(source) {
 }
 
 /**
- * Feature-detect the optional `air_svg_query_*` export surface on a core
+ * Feature-detect the `air_svg_query_*` export surface on a core
  * binding / exports table / wasm instance / svg-core-adapter:
  *   - all 6 exports absent -> `{ available: false, adapter: null, ... }`
- *     (the JS oracle stays in charge);
+ *     (this helper installs nothing; `configureSvgCore` itself fails closed
+ *     on a core without a query kernel);
  *   - all 6 present -> `{ available: true, adapter, ... }` (ABI version and
  *     memory are validated by `createSvgQueryKernelAdapter`);
  *   - a partial surface (1..5 exports) throws a TypeError (malformed core),
@@ -4588,8 +4598,8 @@ export function createSvgQueryKernelAdapterFromBinding(source) {
  * Feature-detect and install the query kernel for a binding in one step:
  * when the 6 `air_svg_query_*` exports are present the module-level helpers
  * route through the kernel; when absent (or `source` is null) the active
- * kernel is cleared and the JS oracle stays in charge. Returns the installed
- * adapter, or null.
+ * kernel is explicitly cleared (`activeSvgQueryKernel = null`, unbound
+ * JS-oracle unit-test mode). Returns the installed adapter, or null.
  */
 export function configureSvgQueryKernelFromBinding(source) {
   const adapter = createSvgQueryKernelAdapterFromBinding(source);
@@ -4598,8 +4608,10 @@ export function configureSvgQueryKernelFromBinding(source) {
 }
 
 /**
- * Install an opt-in query kernel adapter (see `createSvgQueryKernelAdapter`).
- * Passing null/undefined clears it. Returns the installed adapter.
+ * Install a query kernel adapter (see `createSvgQueryKernelAdapter`) for the
+ * module-level helpers; kernel faults propagate and never fall back to JS.
+ * Passing null/undefined explicitly clears the binding into unbound unit-test
+ * mode. Returns the installed adapter.
  */
 export function configureSvgQueryKernel(kernel) {
   if (kernel === null || kernel === undefined) {
@@ -4627,12 +4639,12 @@ export function configureSvgQueryKernel(kernel) {
   return kernel;
 }
 
-/** Restore the JS oracle paths for every svg-query helper. */
+/** Explicitly unbind the query kernel (unbound unit-test JS oracle mode). */
 export function clearSvgQueryKernel() {
   activeSvgQueryKernel = null;
 }
 
-/** The currently installed query kernel adapter, or null (default). */
+/** The currently installed query kernel adapter, or null when unbound. */
 export function getSvgQueryKernel() {
   return activeSvgQueryKernel;
 }
