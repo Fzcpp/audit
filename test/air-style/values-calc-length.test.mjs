@@ -208,6 +208,8 @@ test('values-calc: resolveLength and evaluateCalc never leak NaN or Infinity on 
   expectAdapterRejection(() => resolveLength({ value: 200, unit: '%' }, { percentBase: huge }));
   // A viewport dimension beyond f32 range is not a usable viewport: the kernel
   // treats it as 0, so vw/vh lengths resolve to a finite 0 (never NaN/Inf).
+  // Base JS resolveLength returned null here; tracked as an out-of-f32
+  // viewport contract follow-up (see M182 finding for viewport gating).
   assert.equal(resolveLength({ value: 200, unit: 'vw' }, { viewport: { width: huge, height: 600 } }), 0);
   assert.equal(resolveLength({ value: 200, unit: 'vh' }, { viewport: { width: 800, height: huge } }), 0);
 
