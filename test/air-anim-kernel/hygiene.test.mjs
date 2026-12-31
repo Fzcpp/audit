@@ -1,7 +1,9 @@
 /**
  * Hygiene / structural invariants for crates/audit-anim-kernel:
- * committed wasm artifact shape + provenance, docs present, source stays
- * pure Rust with no node imports, no font binaries, LF line endings.
+ * the `air_anim_*` namespace is served by the unified core
+ * (`crates/audit-core/dist-v5/audit_core.wasm`; the standalone crate dist is
+ * retired), crate manifest + docs present, source stays pure Rust with no
+ * node imports, no font binaries, LF line endings.
  */
 
 import test from 'node:test';
@@ -11,10 +13,13 @@ import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, extname } from 'node:path';
 
+import { CORE_WASM_RELATIVE_PATH } from '../../src/air-kernel-core/core-loader.mjs';
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..', '..');
 const CRATE = join(ROOT, 'crates', 'audit-anim-kernel');
-const WASM_PATH = join(CRATE, 'dist', 'audit_anim_kernel.wasm');
+const WASM_PATH = join(ROOT, CORE_WASM_RELATIVE_PATH);
+const STANDALONE_DIST = join(CRATE, 'dist');
 
 const EXPECTED_FUNCTIONS = [
   'air_anim_abi_version',
@@ -45,23 +50,23 @@ function walk(dir, out = []) {
   return out;
 }
 
-test('committed wasm dist: exact 12-function surface, 0 imports, size budget', () => {
-  assert.ok(existsSync(WASM_PATH), 'dist/audit_anim_kernel.wasm exists');
+test('unified core serves the exact 12-function air_anim_* surface, 0 imports, size budget', () => {
+  assert.equal(existsSync(STANDALONE_DIST), false, 'standalone crates/audit-anim-kernel/dist is retired');
+  assert.ok(existsSync(WASM_PATH), 'crates/audit-core/dist-v5/audit_core.wasm exists');
   const bytes = readFileSync(WASM_PATH);
-  // Budget ceiling (actual ~439 KB at M224 rebuild); wasm growth inside the
-  // budget is normal — this is a structural ceiling, not a size pin.
-  assert.ok(bytes.length <= 1024 * 1024, `wasm size ${bytes.length} within 1 MiB budget`);
+  assert.ok(bytes.length <= 8 * 1024 * 1024, `wasm size ${bytes.length} within 8 MiB budget`);
   assert.ok(bytes.length > 1024);
   const module = new WebAssembly.Module(bytes);
   const exports = WebAssembly.Module.exports(module);
   const imports = WebAssembly.Module.imports(module);
   assert.equal(imports.length, 0);
-  const fnNames = exports.filter((e) => e.kind === 'function').map((e) => e.name).sort();
-  assert.deepEqual(fnNames, [...EXPECTED_FUNCTIONS].sort());
-  const allNames = exports.map((e) => e.name).sort();
-  assert.deepEqual(allNames, [...EXPECTED_FUNCTIONS, 'memory', '__data_end', '__heap_base'].sort());
+  const fnNames = exports.filter((e) => e.kind === 'function').map((e) => e.name);
+  for (const name of EXPECTED_FUNCTIONS) {
+    assert.ok(fnNames.includes(name), `unified core exports ${name}`);
+  }
+  assert.equal(exports.filter((e) => e.kind === 'memory').length, 1);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  console.log(`audit_anim_kernel.wasm provenance: ${bytes.length} B sha256 ${sha}`);
+  console.log(`audit_core.wasm provenance: ${bytes.length} B sha256 ${sha}`);
 });
 
 test('crate manifest: feature-gated wasm ABI default-on, offline deps only, no font binaries', () => {
@@ -101,12 +106,13 @@ test('source stays pure Rust with LF endings and docs cover the ABI', () => {
   assert.match(abi, /0x400/);
 });
 
-test('test suite helper stays out of runtime src and targets only this crate', () => {
+test('test suite helper stays out of runtime src and targets the unified core', () => {
   const hereFiles = readdirSync(HERE);
   assert.ok(hereFiles.includes('wasm.mjs'));
   assert.ok(hereFiles.includes('parity.test.mjs'));
   assert.ok(hereFiles.includes('negative.test.mjs'));
   const wasmHelper = readFileSync(join(HERE, 'wasm.mjs'), 'utf8');
-  assert.ok(wasmHelper.includes('crates/audit-anim-kernel/dist/audit_anim_kernel.wasm') || wasmHelper.includes("'..', '..', 'crates', 'audit-anim-kernel', 'dist'"));
+  assert.ok(wasmHelper.includes('CORE_WASM_RELATIVE_PATH'), 'helper resolves the unified core path constant');
+  assert.ok(!wasmHelper.includes('audit-anim-kernel/dist/audit_anim_kernel.wasm'), 'helper never targets the retired standalone dist');
   assert.ok(wasmHelper.includes('air_anim_sample'));
 });
