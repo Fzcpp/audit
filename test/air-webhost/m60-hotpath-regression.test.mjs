@@ -30,8 +30,10 @@
  *   stay exact (fail-closed SecurityError, stack untouched).
  * - media.mjs: update() fetches the viewport once per pass.
  */
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import {
   createAirWebHost,
@@ -42,8 +44,42 @@ import {
 import { formatConsoleArgs } from '../../src/air-webhost/console.mjs';
 import { parseUrl, resolveUrl, VURL } from '../../src/air-webhost/url.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
+
+const CORE_WASM_PATH = fileURLToPath(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+);
+const coreExports = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(CORE_WASM_PATH))),
+  {},
+).exports;
+const inlineCoreAdapter = createInlineCoreAdapter({ exports: coreExports, memory: coreExports.memory });
+const valueCoreAdapter = createValueCoreAdapter({ exports: coreExports, memory: coreExports.memory });
+let priorInlineProvider = null;
+let priorValueProvider = null;
+
+before(() => {
+  priorInlineProvider = getInlineCoreAdapterProvider();
+  priorValueProvider = getValueCoreAdapterProvider();
+  setInlineCoreAdapterProvider(inlineCoreAdapter);
+  setValueCoreAdapterProvider(valueCoreAdapter);
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+  setValueCoreAdapterProvider(priorValueProvider);
+});
 
 test('M60 events: self-removal mid-dispatch does not skip the next listener, at volume', () => {
   const doc = createVirtualDocument();
