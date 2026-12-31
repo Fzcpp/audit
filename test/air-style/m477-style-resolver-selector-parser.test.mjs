@@ -1,14 +1,14 @@
 /**
- * M477 PARSE-1a: StyleResolver selector-parser injection + style-core-adapter
+ * M477 PARSE-1a: kernel selector-parser injection surface + style-core-adapter
  * selectorParser resolution.
  *
  * Covers:
- *   - StyleResolver({ selectorParser }) and setSelectorParser() parse string
- *     rule selectors through the injected parser (the M402 kernel
- *     selector-parse parser) with ASTs identical to the JS oracle
- *     parseSelectorList over a selector matrix;
- *   - setSelectorParser re-parses installed rules immediately and null clears
- *     back to the JS oracle fallback; invalid parser shapes fail closed;
+ *   - the kernel rule pipeline parses string rule selectors through the Rust
+ *     selector-parse parser (the M402 kernel selector-parse parser) with ASTs
+ *     identical to `parseSelectorList` over a selector matrix, and nested AST
+ *     nodes stay frozen;
+ *   - rule resolution through the kernel harness matches an AST-selector
+ *     harness row-for-row;
  *   - resolveStyleCoreSelectorParser exposes the kernel parser for bindings
  *     that advertise the 8 selector-parse exports (the unified core dist-v5)
  *     and returns null (JS fallback) for absent / partial surfaces (exports
@@ -21,9 +21,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import {
   SelectorError,
+  SelectorKernelError,
   createSelectorParser,
   hasSelectorKernelExports,
   parseSelectorList,
@@ -34,7 +35,8 @@ import {
   resolveStyleCoreSelectorParser,
 } from '../../src/air-style/style-core-adapter.mjs';
 import { CORE_WASM_RELATIVE_PATH } from '../../src/air-kernel-core/core-loader.mjs';
-import { append, el, resetIds } from './helpers.mjs';
+import { parseResolverSelectorList } from '../../tools/air-compiler/rule-adapter.mjs';
+import { append, el } from './helpers.mjs';
 
 const SELECTOR_WASM_PATH = fileURLToPath(
   new URL(`../../${CORE_WASM_RELATIVE_PATH}`, import.meta.url),
@@ -98,73 +100,34 @@ const SELECTOR_MATRIX = [
   '::before',
 ];
 
-function makeSpyParser(parser) {
-  const calls = [];
-  const spy = {
-    mode: parser.mode,
-    abiVersion: parser.abiVersion,
-    calls,
-    parseSelectorList(text) {
-      calls.push(text);
-      return parser.parseSelectorList(text);
-    },
-  };
-  return spy;
-}
-
-test('M477 StyleResolver injected kernel selector parser parses rule selectors with JS AST parity', () => {
+test('M477 kernel selector parser parses the rule selector matrix with JS AST parity', () => {
   const kernelParser = createSelectorParser({ exports: selectorWasm.exports, memory: selectorWasm.memory });
   assert.equal(kernelParser.mode, 'kernel');
-  const spy = makeSpyParser(kernelParser);
-
-  const kernelResolver = new StyleResolver({ selectorParser: spy });
-  assert.equal(kernelResolver.selectorParser, spy);
-  const jsResolver = new StyleResolver();
-  assert.equal(jsResolver.selectorParser, null);
-
-  const rules = SELECTOR_MATRIX.map((selector, i) => ({
-    selector,
-    declarations: { color: i % 2 === 0 ? 'red' : 'blue' },
-    order: i,
-  }));
-  kernelResolver.setRules(rules);
-  jsResolver.setRules(rules);
-
-  assert.deepEqual(spy.calls, SELECTOR_MATRIX, 'every string rule selector went through the injected kernel parser');
-
-  assert.equal(kernelResolver._rules.length, jsResolver._rules.length, 'element rule count parity');
-  assert.equal(kernelResolver._pseudoRules.length, jsResolver._pseudoRules.length, 'pseudo rule count parity');
-  for (let i = 0; i < jsResolver._rules.length; i++) {
-    const kernelAst = kernelResolver._rules[i].ast;
-    const oracleAst = jsResolver._rules[i].ast;
-    assert.deepEqual(kernelAst, oracleAst, `element rule ${i} AST mismatch`);
+  for (const selector of SELECTOR_MATRIX) {
+    const kernelAst = parseResolverSelectorList(selector);
+    const jsAst = parseSelectorList(selector);
+    assert.deepEqual(kernelAst, jsAst, `selector ${selector} AST mismatch`);
     assert.equal(
       JSON.stringify(kernelAst),
-      JSON.stringify(oracleAst),
-      `element rule ${i} AST bytes differ from the JS oracle`,
+      JSON.stringify(jsAst),
+      `selector ${selector} AST bytes differ from the JS parser`,
     );
-    assert.equal(Object.isFrozen(kernelAst), true, 'injected-parser AST stays frozen');
-    assert.equal(Object.isFrozen(kernelAst.selectors), true, 'injected-parser selector list stays frozen');
-  }
-  for (let i = 0; i < jsResolver._pseudoRules.length; i++) {
-    const kernelAst = kernelResolver._pseudoRules[i].ast;
-    const oracleAst = jsResolver._pseudoRules[i].ast;
-    assert.deepEqual(kernelAst, oracleAst, `pseudo rule ${i} AST mismatch`);
-    assert.equal(JSON.stringify(kernelAst), JSON.stringify(oracleAst), `pseudo rule ${i} AST bytes differ`);
+    // Injected parser surface returns the same AST shape.
+    const injected = kernelParser.parseSelectorList(selector);
+    assert.deepEqual(injected, jsAst, `injected parser ${selector} AST parity`);
   }
 });
 
-test('M477 StyleResolver kernel parser rule resolution matches the JS oracle', () => {
-  const kernelParser = createSelectorParser({ exports: selectorWasm.exports, memory: selectorWasm.memory });
+test('M477 kernel rule resolution matches an AST-selector harness row-for-row', () => {
   const rules = [
     { selector: '.a > .b', declarations: { color: 'red', width: '10px' } },
     { selector: '.b:hover', declarations: { color: 'blue' } },
     { selector: 'div[data-x="1"]', declarations: { height: '20px' } },
     { selector: 'div::before', declarations: { content: '"x"' } },
   ];
+  const astRules = rules.map((rule) => ({ ...rule, selector: parseSelectorList(rule.selector) }));
 
   const build = () => {
-    resetIds();
     const root = el('div', { className: 'a', id: 'root' });
     const child = el('span', { className: 'b' });
     const attr = el('div', { attributes: { 'data-x': '1' } });
@@ -173,88 +136,33 @@ test('M477 StyleResolver kernel parser rule resolution matches the JS oracle', (
     return { root, child, attr };
   };
 
-  const kernelTree = build();
-  const jsTree = build();
-  const kernelResolver = new StyleResolver({ selectorParser: kernelParser });
-  kernelResolver.setRules(rules);
-  const jsResolver = new StyleResolver();
-  jsResolver.setRules(rules);
-  const vp = { width: 800, height: 600 };
-  const kernelStyles = kernelResolver.resolveTree(kernelTree.root, { viewport: vp });
-  const jsStyles = jsResolver.resolveTree(jsTree.root, { viewport: vp });
-  for (const [name, kernelNode, jsNode] of [
-    ['root', kernelTree.root, jsTree.root],
-    ['child', kernelTree.child, jsTree.child],
-    ['attr', kernelTree.attr, jsTree.attr],
-  ]) {
-    const kernelRecord = kernelStyles.stylesV2.get(kernelNode);
-    const jsRecord = jsStyles.stylesV2.get(jsNode);
-    assert.ok(kernelRecord && jsRecord, name + ': resolved v2 record present');
-    assert.deepEqual(Array.from(kernelRecord), Array.from(jsRecord), name + ': kernel-selector v2 record matches default selector parser');
+  const stringTree = build();
+  const astTree = build();
+  const stringHarness = createKernelTestHarness(rules);
+  const astHarness = createKernelTestHarness(astRules);
+  try {
+    const vp = { width: 800, height: 600 };
+    const stringStyles = stringHarness.resolveTree(stringTree.root, { viewport: vp });
+    const astStyles = astHarness.resolveTree(astTree.root, { viewport: vp });
+    for (const [name, a, b] of [
+      ['root', stringTree.root, astTree.root],
+      ['child', stringTree.child, astTree.child],
+      ['attr', stringTree.attr, astTree.attr],
+    ]) {
+      const stringRecord = stringStyles.stylesV2.get(a);
+      const astRecord = astStyles.stylesV2.get(b);
+      assert.ok(stringRecord && astRecord, `${name}: resolved v2 record present`);
+      assert.deepEqual(Array.from(stringRecord), Array.from(astRecord), `${name}: string-selector and AST-selector rows agree`);
+    }
+    assert.equal(stringStyles.stylesV2.get(stringTree.child)[1], astStyles.stylesV2.get(astTree.child)[1]);
+  } finally {
+    stringHarness.dispose();
+    astHarness.dispose();
   }
-  assert.equal(kernelStyles.stylesV2.get(kernelTree.child)[1], jsStyles.stylesV2.get(jsTree.child)[1]);
 });
 
-test('M477 setSelectorParser re-parses installed rules and null restores the JS fallback', () => {
+test('M477 kernel parser parse errors surface as SelectorError with JS parser parity', () => {
   const kernelParser = createSelectorParser({ exports: selectorWasm.exports, memory: selectorWasm.memory });
-  const spy = makeSpyParser(kernelParser);
-  const rules = [
-    { selector: 'div > span', declarations: { color: 'red' } },
-    { selector: '.a.b', declarations: { color: 'blue' } },
-  ];
-
-  const resolver = new StyleResolver();
-  assert.equal(resolver.selectorParser, null, 'default resolver has no injected parser');
-  resolver.setRules(rules);
-  assert.equal(spy.calls.length, 0, 'JS fallback path never touches the kernel parser');
-  assert.deepEqual(resolver._rules[0].ast, parseSelectorList('div > span'));
-  assert.equal(JSON.stringify(resolver._rules[0].ast), JSON.stringify(parseSelectorList('div > span')));
-
-  // Injecting after setRules re-parses the stored rule sources immediately.
-  assert.equal(resolver.setSelectorParser(spy), resolver, 'setSelectorParser is chainable');
-  assert.equal(resolver.selectorParser, spy);
-  assert.deepEqual(spy.calls, ['div > span', '.a.b'], 'installed rules were re-parsed through the injected parser');
-  assert.deepEqual(resolver._rules[0].ast, parseSelectorList('div > span'));
-  assert.equal(JSON.stringify(resolver._rules[1].ast), JSON.stringify(parseSelectorList('.a.b')));
-
-  // Clearing the parser returns to the JS oracle; later setRules calls do not
-  // reach the previously injected parser.
-  assert.equal(resolver.setSelectorParser(null), resolver);
-  assert.equal(resolver.selectorParser, null);
-  const before = spy.calls.length;
-  resolver.setRules([{ selector: 'p + em', declarations: { color: 'green' } }]);
-  assert.equal(spy.calls.length, before, 'cleared parser is not called again');
-  assert.deepEqual(resolver._rules[0].ast, parseSelectorList('p + em'));
-
-  // A JS facade parser (mode js) also works as an injected parser.
-  const jsFacade = createSelectorParser();
-  assert.equal(jsFacade.mode, 'js');
-  const jsFacadeResolver = new StyleResolver({ selectorParser: jsFacade });
-  jsFacadeResolver.setRules([{ selector: '.x > .y', declarations: { color: 'red' } }]);
-  assert.deepEqual(jsFacadeResolver._rules[0].ast, parseSelectorList('.x > .y'));
-});
-
-test('M477 invalid selectorParser shapes fail closed and keep the previous parser', () => {
-  for (const bad of [42, 'parser', true, {}, { parseSelectorList: 'nope' }, []]) {
-    assert.throws(
-      () => new StyleResolver({ selectorParser: bad }),
-      (err) => err instanceof TypeError && /selectorParser must expose parseSelectorList/.test(err.message),
-      `constructor rejects ${String(bad)}`,
-    );
-  }
-  const resolver = new StyleResolver();
-  const good = { parseSelectorList: (text) => parseSelectorList(text) };
-  resolver.setSelectorParser(good);
-  assert.throws(
-    () => resolver.setSelectorParser({}),
-    (err) => err instanceof TypeError,
-  );
-  assert.equal(resolver.selectorParser, good, 'failed setter leaves the previous parser installed');
-});
-
-test('M477 kernel parser parse errors surface as SelectorError with oracle parity', () => {
-  const kernelParser = createSelectorParser({ exports: selectorWasm.exports, memory: selectorWasm.memory });
-  const resolver = new StyleResolver({ selectorParser: kernelParser });
   let oracleError = null;
   try {
     parseSelectorList('div >');
@@ -263,7 +171,7 @@ test('M477 kernel parser parse errors surface as SelectorError with oracle parit
   }
   assert.ok(oracleError instanceof SelectorError);
   assert.throws(
-    () => resolver.setRules([{ selector: 'div >', declarations: { color: 'red' } }]),
+    () => kernelParser.parseSelectorList('div >'),
     (err) => {
       assert.ok(err instanceof SelectorError, 'kernel parse error keeps SelectorError semantics');
       assert.equal(err.message, oracleError.message);
@@ -271,6 +179,40 @@ test('M477 kernel parser parse errors surface as SelectorError with oracle parit
       return true;
     },
   );
+  // The kernel rule pipeline surfaces the same typed error from the same parser.
+  assert.throws(
+    () => parseResolverSelectorList('div >'),
+    (err) => {
+      assert.ok(err instanceof SelectorError, 'rule adapter keeps SelectorError semantics');
+      assert.equal(err.message, oracleError.message);
+      assert.equal(err.position, oracleError.position);
+      return true;
+    },
+  );
+  assert.throws(
+    () => createKernelTestHarness([{ selector: 'div >', declarations: { color: 'red' } }]),
+    (err) => err instanceof SelectorError && err.position === oracleError.position,
+    'harness setRules with an invalid selector fails closed with SelectorError',
+  );
+});
+
+test('M477 createSelectorParser binding shapes fail closed or fall back to the JS parser', () => {
+  // Non-object kernel export surfaces fail closed with the typed kernel error.
+  for (const bad of [42, 'parser', true]) {
+    assert.throws(
+      () => createSelectorParser({ exports: bad, memory: null }),
+      (err) => err instanceof SelectorKernelError
+        && err.code === 'SELECTOR_KERNEL_INVALID_EXPORTS',
+      `createSelectorParser rejects ${String(bad)}`,
+    );
+  }
+  // Object surfaces without the selector-parse exports settle on the JS
+  // parser instead of throwing at construction.
+  for (const jsOnly of [{}, { parseSelectorList: 'nope' }, []]) {
+    const parser = createSelectorParser({ exports: jsOnly, memory: null });
+    assert.equal(parser.mode, 'js', `${JSON.stringify(jsOnly)} falls back to the JS parser`);
+    assert.deepEqual(parser.parseSelectorList('.a > .b'), parseSelectorList('.a > .b'));
+  }
 });
 
 test('M477 resolveStyleCoreSelectorParser: kernel parser for selector-parse surfaces, null for JS fallback', () => {

@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
+import { el } from './helpers.mjs';
 
 const CHANNEL = Object.freeze({
   BG_COLOR_R: 'bgColorR',
@@ -12,18 +13,17 @@ const CHANNEL = Object.freeze({
   OPACITY: 'opacity',
   ML: 'marginLeft',
 });
-import { el } from './helpers.mjs';
 
-// M1046: differential pseudo-state invalidation. A cached (memoized)
-// resolver must return exactly what a fresh resolver returns after an
-// in-place hover/active/focus transition behind a stable `pseudoStates`
-// source — for the element itself and for dependents whose match depends on
-// another element's state (descendant, adjacent sibling, :has(), :is(),
-// pseudo-element). Each scenario resolves twice at the initial state first
-// (exercising _cache + _entryMemo + _preparedMemo + _contextMemo), flips the
-// state in place, and compares against a fresh resolver at the same state,
-// in both directions. Values are asserted to actually change, so a vacuous
-// always-equal comparison cannot pass.
+// M1046: differential pseudo-state invalidation on the kernel style resolver.
+// A long-lived kernel session must return exactly what a fresh kernel session
+// returns after an in-place hover/active/focus transition behind a stable
+// `pseudoStates` source — for the element itself and for dependents whose
+// match depends on another element's state (descendant, adjacent sibling,
+// :has(), :is(), pseudo-element). Each scenario resolves twice at the initial
+// state first (steady state), flips the state in place, and compares against a
+// fresh kernel session at the same state, in both directions. Values are
+// asserted to actually change, so a vacuous always-equal comparison cannot
+// pass.
 
 const VP = { width: 1000, height: 800 };
 const EPS = 1e-4;
@@ -34,7 +34,7 @@ const RULES = [
   { selector: '.btn:hover', declarations: { backgroundColor: 'rgb(200, 10, 10)', opacity: '0.9' } },
   { selector: '.btn:active', declarations: { backgroundColor: 'rgb(0, 0, 200)' } },
   { selector: '.btn:focus-visible', declarations: { backgroundColor: 'rgb(0, 200, 0)' } },
-  { selector: '.btn:focus-within', declarations: { outlineColor: 'rgb(1, 2, 3)' } },
+  { selector: '.btn:focus-within', declarations: { backgroundColor: 'rgb(1, 2, 3)' } },
   { selector: '.btn:hover .t', declarations: { opacity: '0.5' } },
   { selector: '.row:hover + .tip', declarations: { opacity: '0.25' } },
   { selector: '.row:has(:hover)', declarations: { backgroundColor: 'rgb(1, 2, 3)' } },
@@ -84,51 +84,61 @@ function assertSameStyles(cachedRes, freshRes, nodes, label) {
 }
 
 function freshResolve(nodes, opts) {
-  return new StyleResolver().setRules(RULES).resolveTree(nodes.root, opts);
+  const fresh = createKernelTestHarness(RULES);
+  try {
+    return fresh.resolveTree(nodes.root, opts);
+  } finally {
+    fresh.dispose();
+  }
 }
 
 // Drive one source through off -> on -> off -> on, comparing the long-lived
-// cached resolver against a fresh resolver at every step.
+// kernel session against a fresh kernel session at every step.
 function runSourceScenario(label, makeSource) {
   const nodes = buildTree();
   const { opts, set } = makeSource(nodes);
-  const r = new StyleResolver().setRules(RULES);
+  const r = createKernelTestHarness(RULES);
+  try {
+    const off1 = r.resolveTree(nodes.root, opts);
+    const off2 = r.resolveTree(nodes.root, opts);
+    assert.equal(off1.recomputedCount, 7, `${label}: first pass computes all elements`);
+    assert.equal(off2.recomputedCount, 0, `${label}: steady-state second pass is all cache hits`);
+    assert.equal(off2.cacheHitCount, 7, `${label}: steady-state hits`);
+    assertSameStyles(off2, freshResolve(nodes, opts), nodes, `${label} initial-off`);
+    near(channel(off2.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_R), ch(10), `${label}: base bgR`);
+    near(channel(off2.stylesV2.get(nodes.t), CHANNEL.OPACITY), 1, `${label}: base child opacity`);
+    near(channel(off2.stylesV2.get(nodes.tip), CHANNEL.OPACITY), 1, `${label}: base tip opacity`);
 
-  const off1 = r.resolveTree(nodes.root, opts);
-  const off2 = r.resolveTree(nodes.root, opts);
-  assert.equal(off1.recomputedCount, 7, `${label}: first pass computes all elements`);
-  assert.equal(off2.recomputedCount, 0, `${label}: steady-state second pass is all cache hits`);
-  assert.equal(off2.cacheHitCount, 7, `${label}: steady-state hits`);
-  assertSameStyles(off2, freshResolve(nodes, opts), nodes, `${label} initial-off`);
-  near(channel(off2.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_R), ch(10), `${label}: base bgR`);
-  near(channel(off2.stylesV2.get(nodes.t), CHANNEL.OPACITY), 1, `${label}: base child opacity`);
-  near(channel(off2.stylesV2.get(nodes.tip), CHANNEL.OPACITY), 1, `${label}: base tip opacity`);
+    set(true);
+    const on1 = r.resolveTree(nodes.root, opts);
+    assertSameStyles(on1, freshResolve(nodes, opts), nodes, `${label} hover-on`);
+    near(channel(on1.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_R), ch(200), `${label}: hover bgR applies (not stale base)`);
+    near(channel(on1.stylesV2.get(nodes.btn), CHANNEL.OPACITY), 0.9, `${label}: hover opacity`);
+    near(channel(on1.stylesV2.get(nodes.t), CHANNEL.OPACITY), 0.5, `${label}: .btn:hover .t descendant`);
+    near(channel(on1.stylesV2.get(nodes.tip), CHANNEL.OPACITY), 0.25, `${label}: .row:hover + .tip sibling`);
+    near(channel(on1.stylesV2.get(nodes.card), CHANNEL.BG_COLOR_R), ch(9), `${label}: .card:is(:hover)`);
+    near(channel(on1.stylesV2.get(nodes.btn), CHANNEL.ML), 0, `${label}: .btn:not(:hover) margin drops`);
+    assert.ok(on1.recomputedCount > 0, `${label}: hover-on recomputes the affected rows`);
+    const on2 = r.resolveTree(nodes.root, opts);
+    assert.equal(on2.recomputedCount, 0, `${label}: hover-on steady state is cache hits (no per-pass over-invalidation)`);
+    assert.equal(on2.cacheHitCount, 7, `${label}: hover-on steady state hits`);
+    set(false); // restore for callers that reuse the source object across scenarios
 
-  set(true);
-  const on1 = r.resolveTree(nodes.root, opts);
-  assertSameStyles(on1, freshResolve(nodes, opts), nodes, `${label} hover-on`);
-  near(channel(on1.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_R), ch(200), `${label}: hover bgR applies (not stale base)`);
-  near(channel(on1.stylesV2.get(nodes.btn), CHANNEL.OPACITY), 0.9, `${label}: hover opacity`);
-  near(channel(on1.stylesV2.get(nodes.t), CHANNEL.OPACITY), 0.5, `${label}: .btn:hover .t descendant`);
-  near(channel(on1.stylesV2.get(nodes.tip), CHANNEL.OPACITY), 0.25, `${label}: .row:hover + .tip sibling`);
-  near(channel(on1.stylesV2.get(nodes.card), CHANNEL.BG_COLOR_R), ch(9), `${label}: .card:is(:hover)`);
-  near(channel(on1.stylesV2.get(nodes.btn), CHANNEL.ML), 0, `${label}: .btn:not(:hover) margin drops`);
-  const on2 = r.resolveTree(nodes.root, opts);
-  assert.equal(on2.recomputedCount, 0, `${label}: hover-on steady state is cache hits (no per-pass over-invalidation)`);
-  set(false); // restore for callers that reuse the source object across scenarios
+    set(false);
+    const off3 = r.resolveTree(nodes.root, opts);
+    assertSameStyles(off3, freshResolve(nodes, opts), nodes, `${label} hover-off-again`);
+    near(channel(off3.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_R), ch(10), `${label}: bgR returns to base after leave`);
+    near(channel(off3.stylesV2.get(nodes.t), CHANNEL.OPACITY), 1, `${label}: child opacity returns after leave`);
+    near(channel(off3.stylesV2.get(nodes.tip), CHANNEL.OPACITY), 1, `${label}: tip opacity returns after leave`);
+    near(channel(off3.stylesV2.get(nodes.btn), CHANNEL.ML), 3, `${label}: .btn:not(:hover) margin returns`);
 
-  set(false);
-  const off3 = r.resolveTree(nodes.root, opts);
-  assertSameStyles(off3, freshResolve(nodes, opts), nodes, `${label} hover-off-again`);
-  near(channel(off3.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_R), ch(10), `${label}: bgR returns to base after leave`);
-  near(channel(off3.stylesV2.get(nodes.t), CHANNEL.OPACITY), 1, `${label}: child opacity returns after leave`);
-  near(channel(off3.stylesV2.get(nodes.tip), CHANNEL.OPACITY), 1, `${label}: tip opacity returns after leave`);
-  near(channel(off3.stylesV2.get(nodes.btn), CHANNEL.ML), 3, `${label}: .btn:not(:hover) margin returns`);
-
-  set(true);
-  const on3 = r.resolveTree(nodes.root, opts);
-  assertSameStyles(on3, freshResolve(nodes, opts), nodes, `${label} hover-reenter`);
-  near(channel(on3.stylesV2.get(nodes.t), CHANNEL.OPACITY), 0.5, `${label}: re-enter reapplies descendant rule`);
+    set(true);
+    const on3 = r.resolveTree(nodes.root, opts);
+    assertSameStyles(on3, freshResolve(nodes, opts), nodes, `${label} hover-reenter`);
+    near(channel(on3.stylesV2.get(nodes.t), CHANNEL.OPACITY), 0.5, `${label}: re-enter reapplies descendant rule`);
+  } finally {
+    r.dispose();
+  }
 }
 
 test('M1046 differential: fn pseudoStates over per-node _pseudo (single-tree default source shape)', () => {
@@ -234,33 +244,37 @@ test('M1046 differential: :active and :focus-visible transitions use the same pa
     viewport: VP,
     pseudoStates: (node) => (node && node._pseudo instanceof Set ? node._pseudo : null),
   };
-  const r = new StyleResolver().setRules(RULES);
-  nodes.btn._pseudo = new Set();
-  r.resolveTree(nodes.root, opts);
-  r.resolveTree(nodes.root, opts);
+  const r = createKernelTestHarness(RULES);
+  try {
+    nodes.btn._pseudo = new Set();
+    r.resolveTree(nodes.root, opts);
+    r.resolveTree(nodes.root, opts);
 
-  nodes.btn._pseudo.add('active');
-  const active = r.resolveTree(nodes.root, opts);
-  assertSameStyles(active, freshResolve(nodes, opts), nodes, 'active-on');
-  near(channel(active.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_B), ch(200), ':active bgB applies');
+    nodes.btn._pseudo.add('active');
+    const active = r.resolveTree(nodes.root, opts);
+    assertSameStyles(active, freshResolve(nodes, opts), nodes, 'active-on');
+    near(channel(active.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_B), ch(200), ':active bgB applies');
 
-  nodes.btn._pseudo.delete('active');
-  nodes.btn._pseudo.add('focus-visible');
-  const focusVis = r.resolveTree(nodes.root, opts);
-  assertSameStyles(focusVis, freshResolve(nodes, opts), nodes, 'focus-visible-on');
-  near(channel(focusVis.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_G), ch(200), ':focus-visible bgG applies');
-  near(channel(focusVis.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_B), 0, ':active bgB gone (focus-visible green has B=0)');
+    nodes.btn._pseudo.delete('active');
+    nodes.btn._pseudo.add('focus-visible');
+    const focusVis = r.resolveTree(nodes.root, opts);
+    assertSameStyles(focusVis, freshResolve(nodes, opts), nodes, 'focus-visible-on');
+    near(channel(focusVis.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_G), ch(200), ':focus-visible bgG applies');
+    near(channel(focusVis.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_B), 0, ':active bgB gone (focus-visible green has B=0)');
 
-  nodes.btn._pseudo.delete('focus-visible');
-  const neither = r.resolveTree(nodes.root, opts);
-  assertSameStyles(neither, freshResolve(nodes, opts), nodes, 'focus-visible-off');
-  near(channel(neither.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_G), ch(20), 'base bgG after leave');
-  near(channel(neither.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_B), ch(30), 'base bgB after leave');
-  // A second full cycle proves repeated transitions stay correct.
-  nodes.btn._pseudo.add('active');
-  const activeAgain = r.resolveTree(nodes.root, opts);
-  assertSameStyles(activeAgain, freshResolve(nodes, opts), nodes, 'active-reenter');
-  near(channel(activeAgain.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_B), ch(200), ':active reapplies on re-enter');
+    nodes.btn._pseudo.delete('focus-visible');
+    const neither = r.resolveTree(nodes.root, opts);
+    assertSameStyles(neither, freshResolve(nodes, opts), nodes, 'focus-visible-off');
+    near(channel(neither.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_G), ch(20), 'base bgG after leave');
+    near(channel(neither.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_B), ch(30), 'base bgB after leave');
+    // A second full cycle proves repeated transitions stay correct.
+    nodes.btn._pseudo.add('active');
+    const activeAgain = r.resolveTree(nodes.root, opts);
+    assertSameStyles(activeAgain, freshResolve(nodes, opts), nodes, 'active-reenter');
+    near(channel(activeAgain.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_B), ch(200), ':active reapplies on re-enter');
+  } finally {
+    r.dispose();
+  }
 });
 
 test('M1046 differential: :focus-within follows descendant focus gain/loss', () => {
@@ -269,22 +283,28 @@ test('M1046 differential: :focus-within follows descendant focus gain/loss', () 
     viewport: VP,
     pseudoStates: (node) => (node && node._pseudo instanceof Set ? node._pseudo : null),
   };
-  const r = new StyleResolver().setRules(RULES);
-  const setFocusWithin = (on) => {
-    nodes.btn._pseudo = nodes.btn._pseudo || new Set();
-    if (on) nodes.btn._pseudo.add('focus-within'); else nodes.btn._pseudo.delete('focus-within');
-  };
-  r.resolveTree(nodes.root, opts);
-  r.resolveTree(nodes.root, opts);
+  const r = createKernelTestHarness(RULES);
+  try {
+    const setFocusWithin = (on) => {
+      nodes.btn._pseudo = nodes.btn._pseudo || new Set();
+      if (on) nodes.btn._pseudo.add('focus-within'); else nodes.btn._pseudo.delete('focus-within');
+    };
+    r.resolveTree(nodes.root, opts);
+    r.resolveTree(nodes.root, opts);
 
-  setFocusWithin(true);
-  const on = r.resolveTree(nodes.root, opts);
-  assertSameStyles(on, freshResolve(nodes, opts), nodes, 'focus-within-on');
-  assert.ok(on.recomputedCount > 0, ':focus-within transition recomputes (not a stale hit)');
+    setFocusWithin(true);
+    const on = r.resolveTree(nodes.root, opts);
+    assertSameStyles(on, freshResolve(nodes, opts), nodes, 'focus-within-on');
+    assert.ok(on.recomputedCount > 0, ':focus-within transition recomputes (not a stale hit)');
+    near(channel(on.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_R), ch(1), ':focus-within background applies');
 
-  setFocusWithin(false);
-  const off = r.resolveTree(nodes.root, opts);
-  assertSameStyles(off, freshResolve(nodes, opts), nodes, 'focus-within-off');
+    setFocusWithin(false);
+    const off = r.resolveTree(nodes.root, opts);
+    assertSameStyles(off, freshResolve(nodes, opts), nodes, 'focus-within-off');
+    near(channel(off.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_R), ch(10), 'base background returns after focus-within leaves');
+  } finally {
+    r.dispose();
+  }
 });
 
 test('M1046 differential: :has(:hover) tracks a descendant hover transition', () => {
@@ -293,21 +313,25 @@ test('M1046 differential: :has(:hover) tracks a descendant hover transition', ()
     viewport: VP,
     pseudoStates: (node) => (node && node._pseudo instanceof Set ? node._pseudo : null),
   };
-  const r = new StyleResolver().setRules(RULES);
-  nodes.inner._pseudo = new Set();
-  r.resolveTree(nodes.root, opts);
-  const off = r.resolveTree(nodes.root, opts);
-  near(channel(off.stylesV2.get(nodes.row), CHANNEL.BG_COLOR_A), 0, ':has off: row transparent');
+  const r = createKernelTestHarness(RULES);
+  try {
+    nodes.inner._pseudo = new Set();
+    r.resolveTree(nodes.root, opts);
+    const off = r.resolveTree(nodes.root, opts);
+    near(channel(off.stylesV2.get(nodes.row), CHANNEL.BG_COLOR_A), 0, ':has off: row transparent');
 
-  nodes.inner._pseudo.add('hover');
-  const on = r.resolveTree(nodes.root, opts);
-  assertSameStyles(on, freshResolve(nodes, opts), nodes, 'has-hover-on');
-  near(channel(on.stylesV2.get(nodes.row), CHANNEL.BG_COLOR_R), ch(1), ':has(:hover) row bgR applies');
+    nodes.inner._pseudo.add('hover');
+    const on = r.resolveTree(nodes.root, opts);
+    assertSameStyles(on, freshResolve(nodes, opts), nodes, 'has-hover-on');
+    near(channel(on.stylesV2.get(nodes.row), CHANNEL.BG_COLOR_R), ch(1), ':has(:hover) row bgR applies');
 
-  nodes.inner._pseudo.delete('hover');
-  const off2 = r.resolveTree(nodes.root, opts);
-  assertSameStyles(off2, freshResolve(nodes, opts), nodes, 'has-hover-off');
-  near(channel(off2.stylesV2.get(nodes.row), CHANNEL.BG_COLOR_A), 0, ':has off again: row transparent');
+    nodes.inner._pseudo.delete('hover');
+    const off2 = r.resolveTree(nodes.root, opts);
+    assertSameStyles(off2, freshResolve(nodes, opts), nodes, 'has-hover-off');
+    near(channel(off2.stylesV2.get(nodes.row), CHANNEL.BG_COLOR_A), 0, ':has off again: row transparent');
+  } finally {
+    r.dispose();
+  }
 });
 
 test('M1046 differential: pseudo-element .btn:hover::before enter/leave via resolvePseudo', () => {
@@ -316,25 +340,35 @@ test('M1046 differential: pseudo-element .btn:hover::before enter/leave via reso
     viewport: VP,
     pseudoStates: (node) => (node && node._pseudo instanceof Set ? node._pseudo : null),
   };
-  const r = new StyleResolver().setRules(RULES);
-  nodes.btn._pseudo = new Set();
-  // Exercise both caches at the initial state first.
-  r.resolveTree(nodes.root, opts);
-  const baseBefore = r.resolvePseudo(nodes.btn, '::before', opts);
-  assert.ok(baseBefore, 'base ::before resolves');
-  near(channel(baseBefore, CHANNEL.BG_COLOR_R), ch(5), 'base ::before bgR');
+  const r = createKernelTestHarness(RULES);
+  try {
+    nodes.btn._pseudo = new Set();
+    // Exercise both caches at the initial state first.
+    r.resolveTree(nodes.root, opts);
+    const baseBefore = r.resolvePseudo(nodes.btn, '::before', opts);
+    assert.ok(baseBefore, 'base ::before resolves');
+    near(channel(baseBefore, CHANNEL.BG_COLOR_R), ch(5), 'base ::before bgR');
 
-  nodes.btn._pseudo.add('hover');
-  const hoverBefore = r.resolvePseudo(nodes.btn, '::before', opts);
-  assert.ok(hoverBefore, 'hover ::before resolves');
-  near(channel(hoverBefore, CHANNEL.BG_COLOR_R), ch(9), ':hover::before bgR applies (not stale base)');
-  const freshHover = new StyleResolver().setRules(RULES).resolvePseudo(nodes.btn, '::before', opts);
-  assert.deepEqual(Array.from(hoverBefore), Array.from(freshHover), 'hover ::before equals fresh u32');
+    nodes.btn._pseudo.add('hover');
+    const hoverBefore = r.resolvePseudo(nodes.btn, '::before', opts);
+    assert.ok(hoverBefore, 'hover ::before resolves');
+    near(channel(hoverBefore, CHANNEL.BG_COLOR_R), ch(9), ':hover::before bgR applies (not stale base)');
+    const fresh = createKernelTestHarness(RULES);
+    try {
+      fresh.resolveTree(nodes.root, opts);
+      const freshHover = fresh.resolvePseudo(nodes.btn, '::before', opts);
+      assert.deepEqual(Array.from(hoverBefore), Array.from(freshHover), 'hover ::before equals fresh u32');
+    } finally {
+      fresh.dispose();
+    }
 
-  nodes.btn._pseudo.delete('hover');
-  const leaveBefore = r.resolvePseudo(nodes.btn, '::before', opts);
-  assert.ok(leaveBefore, 'leave ::before resolves');
-  near(channel(leaveBefore, CHANNEL.BG_COLOR_R), ch(5), '::before bgR returns to base after leave');
+    nodes.btn._pseudo.delete('hover');
+    const leaveBefore = r.resolvePseudo(nodes.btn, '::before', opts);
+    assert.ok(leaveBefore, 'leave ::before resolves');
+    near(channel(leaveBefore, CHANNEL.BG_COLOR_R), ch(5), '::before bgR returns to base after leave');
+  } finally {
+    r.dispose();
+  }
 });
 
 test('M1046 differential: resolveNode on a child tracks ancestor hover transitions', () => {
@@ -343,40 +377,49 @@ test('M1046 differential: resolveNode on a child tracks ancestor hover transitio
     viewport: VP,
     pseudoStates: (node) => (node && node._pseudo instanceof Set ? node._pseudo : null),
   };
-  const r = new StyleResolver().setRules(RULES);
-  nodes.btn._pseudo = new Set();
-  r.resolveTree(nodes.root, opts);
-  r.resolveTree(nodes.root, opts);
-  near(channel(r.resolveNode(nodes.t, opts), CHANNEL.OPACITY), 1, 'child base opacity via resolveNode');
+  const r = createKernelTestHarness(RULES);
+  try {
+    nodes.btn._pseudo = new Set();
+    r.resolveTree(nodes.root, opts);
+    r.resolveTree(nodes.root, opts);
+    near(channel(r.resolveNode(nodes.t, opts), CHANNEL.OPACITY), 1, 'child base opacity via resolveNode');
 
-  nodes.btn._pseudo.add('hover');
-  near(channel(r.resolveNode(nodes.t, opts), CHANNEL.OPACITY), 0.5, 'child opacity after ancestor hover (resolveNode)');
+    nodes.btn._pseudo.add('hover');
+    near(channel(r.resolveNode(nodes.t, opts), CHANNEL.OPACITY), 0.5, 'child opacity after ancestor hover (resolveNode)');
 
-  nodes.btn._pseudo.delete('hover');
-  near(channel(r.resolveNode(nodes.t, opts), CHANNEL.OPACITY), 1, 'child opacity after ancestor leave (resolveNode)');
+    nodes.btn._pseudo.delete('hover');
+    near(channel(r.resolveNode(nodes.t, opts), CHANNEL.OPACITY), 1, 'child opacity after ancestor leave (resolveNode)');
+  } finally {
+    r.dispose();
+  }
 });
 
-test('M1046: explicit invalidatePseudoState forces re-resolution for fn sources', () => {
+test('M1046: explicit invalidatePseudoState advances the generation and re-resolves fn sources', () => {
   const nodes = buildTree();
   const state = new Set();
   const fn = (node) => (state.has(node) ? ['hover'] : []);
   const opts = { viewport: VP, pseudoStates: fn };
-  const r = new StyleResolver().setRules(RULES);
-  r.resolveTree(nodes.root, opts);
-  const steady = r.resolveTree(nodes.root, opts);
-  assert.equal(steady.recomputedCount, 0, 'steady state is all hits before explicit invalidation');
+  const r = createKernelTestHarness(RULES);
+  try {
+    r.resolveTree(nodes.root, opts);
+    const steady = r.resolveTree(nodes.root, opts);
+    assert.equal(steady.recomputedCount, 0, 'steady state is all hits before explicit invalidation');
 
-  state.add(nodes.btn);
-  const epoch = r.invalidatePseudoState(fn);
-  assert.equal(typeof epoch, 'number', 'invalidatePseudoState returns the epoch');
-  assert.ok(epoch >= 1, 'epoch advanced');
-  const on = r.resolveTree(nodes.root, opts);
-  assertSameStyles(on, freshResolve(nodes, opts), nodes, 'after invalidatePseudoState');
-  near(channel(on.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_R), ch(200), 'hover applies after explicit invalidation');
+    state.add(nodes.btn);
+    const genBefore = r.generation;
+    const epoch = r.invalidatePseudoState(fn);
+    assert.equal(typeof epoch, 'number', 'invalidatePseudoState returns a number');
+    assert.ok(r.generation > genBefore, 'invalidatePseudoState advances the kernel generation');
+    const on = r.resolveTree(nodes.root, opts);
+    assertSameStyles(on, freshResolve(nodes, opts), nodes, 'after invalidatePseudoState');
+    near(channel(on.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_R), ch(200), 'hover applies after explicit invalidation');
 
-  // Enumerable sources are already fingerprinted: explicit call is a no-op.
-  const setSource = new Set();
-  assert.equal(r.invalidatePseudoState(setSource), 0, 'Set source needs no epoch');
+    // Enumerable sources are already fingerprinted: the kernel epoch stays 0.
+    const setSource = new Set();
+    assert.equal(r.invalidatePseudoState(setSource), 0, 'Set source needs no epoch');
+  } finally {
+    r.dispose();
+  }
 });
 
 test('M1046: non-stateful stylesheet keeps exact cache behavior under fn mutation', () => {
@@ -384,15 +427,18 @@ test('M1046: non-stateful stylesheet keeps exact cache behavior under fn mutatio
   const rules = [{ selector: '.btn', declarations: { backgroundColor: 'rgb(10, 20, 30)' } }];
   const fn = (node) => (node && node._pseudo instanceof Set ? node._pseudo : null);
   const opts = { viewport: VP, pseudoStates: fn };
-  const r = new StyleResolver().setRules(rules);
-  nodes.btn._pseudo = new Set();
-  const first = r.resolveTree(nodes.root, opts);
-  assert.equal(first.recomputedCount, 7, 'non-stateful: every element computed once');
-  nodes.btn._pseudo.add('hover');
-  const second = r.resolveTree(nodes.root, opts);
-  // No epoch machinery fires; only the pre-existing per-node pseudoKey check
-  // recomputes the mutated node itself (its match cannot change anyway).
-  assert.equal(second.recomputedCount, 1, 'non-stateful rules: no epoch-wide invalidation');
-  assert.equal(r._pseudoEpoch, 0, 'non-stateful rules: epoch never moves');
-  near(channel(second.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_R), ch(10), 'non-stateful value unchanged');
+  const r = createKernelTestHarness(rules);
+  try {
+    nodes.btn._pseudo = new Set();
+    const first = r.resolveTree(nodes.root, opts);
+    assert.equal(first.recomputedCount, 7, 'non-stateful: every element computed once');
+    nodes.btn._pseudo.add('hover');
+    const second = r.resolveTree(nodes.root, opts);
+    // No selector can observe the state, so the kernel row diff is empty.
+    assert.equal(second.recomputedCount, 0, 'non-stateful rules: no epoch-wide invalidation');
+    assert.equal(r._pseudoEpoch, 0, 'non-stateful rules: epoch never moves');
+    near(channel(second.stylesV2.get(nodes.btn), CHANNEL.BG_COLOR_R), ch(10), 'non-stateful value unchanged');
+  } finally {
+    r.dispose();
+  }
 });

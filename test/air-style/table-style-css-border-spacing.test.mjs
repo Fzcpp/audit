@@ -12,13 +12,12 @@ import {
   parseCaptionSide,
   parseEmptyCells,
 } from '../../src/air-style/table-style.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import { validateTableStyleRecord } from '../../src/air-contracts/side-records.mjs';
 import { layoutTree } from '../air-layout/helpers.mjs';
 import { doc, el } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
-const LAYOUT_ENV = { viewport: VP, rootFontSize: 16 };
 
 function assertStrictTableRecord(borderSpacing, extra = {}) {
   const rec = { ...TABLE_STYLE_INITIAL, borderSpacing, ...extra };
@@ -26,34 +25,38 @@ function assertStrictTableRecord(borderSpacing, extra = {}) {
 }
 
 function layoutTableGrid({ borderCollapse = 'separate', borderSpacing = '0px', rules = [] } = {}) {
-  const r = new StyleResolver();
-  r.setRules([
+  const r = createKernelTestHarness([
     { selector: '.t', declarations: { borderCollapse, borderSpacing, tableLayout: 'fixed' } },
     { selector: 'td', declarations: { width: '40px', height: '10px' } },
     ...rules,
   ]);
-  const td1 = el('td');
-  const td2 = el('td');
-  const row1 = el('tr', { children: [td1, td2] });
-  const td3 = el('td');
-  const td4 = el('td');
-  const row2 = el('tr', { children: [td3, td4] });
-  const table = el('table', { className: 't', style: { width: '200px' }, children: [row1, row2] });
-  const root = el('div', { children: [table] });
-  const { styles } = r.resolveTree(root, { viewport: VP });
-  const res = layoutTree(root, {
-    getStyleRecord: (node) => styles.get(node),
-    getTableStyle: (node) => r.getTableStyle(node) || undefined,
-    viewport: VP,
-  });
-  const rectOf = (node) => {
-    const box = res.nodes.get(node);
-    return box ? [box.x, box.y, box.w, box.h] : null;
-  };
-  return {
-    style: r.getTableStyle(table),
-    rects: { td1: rectOf(td1), td2: rectOf(td2), td3: rectOf(td3), table: rectOf(table) },
-  };
+  try {
+    const td1 = el('td');
+    const td2 = el('td');
+    const row1 = el('tr', { children: [td1, td2] });
+    const td3 = el('td');
+    const td4 = el('td');
+    const row2 = el('tr', { children: [td3, td4] });
+    const table = el('table', { className: 't', style: { width: '200px' }, children: [row1, row2] });
+    const root = el('div', { children: [table] });
+    r.resolveTree(root, { viewport: VP });
+    const res = layoutTree(root, {
+      viewport: VP,
+      getStyleRecordV2: (node) => r.getStyleRecordV2(node),
+      getStyleRecordV2SideTables: () => r.getStyleRecordV2SideTables(),
+      getTableStyle: (node) => r.getTableStyle(node) || undefined,
+    });
+    const rectOf = (node) => {
+      const box = res.nodes.get(node);
+      return box ? [box.x, box.y, box.w, box.h] : null;
+    };
+    return {
+      style: r.getTableStyle(table),
+      rects: { td1: rectOf(td1), td2: rectOf(td2), td3: rectOf(td3), table: rectOf(table) },
+    };
+  } finally {
+    r.dispose();
+  }
 }
 
 test('table style defaults and keyword helpers match CSS Tables initial values', () => {
@@ -103,12 +106,12 @@ test('table style defaults and keyword helpers match CSS Tables initial values',
 });
 
 test('border-spacing single value maps to equal horizontal and vertical axes', () => {
-  for (const [input, canonical, px] of [
-    ['0', '0', 0],
-    ['0px', '0px', 0],
-    ['7px', '7px', 7],
-    ['  23px  ', '23px', 23],
-    ['2.5em', '2.5em', null],
+  for (const [input, canonical] of [
+    ['0', '0'],
+    ['0px', '0px'],
+    ['7px', '7px'],
+    ['  23px  ', '23px'],
+    ['2.5em', '2.5em'],
   ]) {
     const parsed = parseBorderSpacing(input);
     assert.deepEqual(parsed, [canonical], `parseBorderSpacing(${input})`);
@@ -118,18 +121,18 @@ test('border-spacing single value maps to equal horizontal and vertical axes', (
     assert.equal(rec.borderSpacing, canonical, `buildTableStyle single ${input} stays single token verbatim`);
     assert.equal(rec.borderCollapse, 'separate');
     assertStrictTableRecord(rec.borderSpacing);
-
-    if (px !== null) {
-    }
   }
 
-  // Resolver default (no border-spacing declared) resolves to initial '0px'.
-  const r = new StyleResolver();
-  r.setRules([{ selector: '.t', declarations: { borderCollapse: 'separate' } }]);
-  const table = el('table', { className: 't' });
-  r.resolveTree(table, { viewport: VP });
-  assert.equal(r.getTableStyle(table).borderSpacing, '0px');
-  assert.equal(r.getTableStyle(table).borderCollapse, 'separate');
+  // Kernel resolver default (no border-spacing declared) resolves to initial '0px'.
+  const r = createKernelTestHarness([{ selector: '.t', declarations: { borderCollapse: 'separate' } }]);
+  try {
+    const table = el('table', { className: 't' });
+    r.resolveTree(table, { viewport: VP });
+    assert.equal(r.getTableStyle(table).borderSpacing, '0px');
+    assert.equal(r.getTableStyle(table).borderCollapse, 'separate');
+  } finally {
+    r.dispose();
+  }
 
   // End-to-end geometry: single '23px' gives equal X and Y gaps (23px each).
   const single = layoutTableGrid({ borderSpacing: '23px' });
@@ -147,12 +150,12 @@ test('border-spacing single value maps to equal horizontal and vertical axes', (
 });
 
 test('border-spacing two values keep horizontal X first and vertical Y second (no swap)', () => {
-  for (const [input, expected, x, y] of [
-    ['11px 29px', ['11px', '29px'], 11, 29],
-    ['29px 11px', ['29px', '11px'], 29, 11],
-    ['  5px   17px  ', ['5px', '17px'], 5, 17],
-    ['1em 2rem', ['1em', '2rem'], null, null],
-    ['0 3px', ['0', '3px'], 0, 3],
+  for (const [input, expected] of [
+    ['11px 29px', ['11px', '29px']],
+    ['29px 11px', ['29px', '11px']],
+    ['  5px   17px  ', ['5px', '17px']],
+    ['1em 2rem', ['1em', '2rem']],
+    ['0 3px', ['0', '3px']],
   ]) {
     const parsed = parseBorderSpacing(input);
     assert.deepEqual(parsed, expected, `parseBorderSpacing(${input}) order`);
@@ -162,8 +165,6 @@ test('border-spacing two values keep horizontal X first and vertical Y second (n
     const rec = buildTableStyle(new Map([['border-spacing', input]]), new Set(['border-spacing']));
     assert.equal(rec.borderSpacing, `${expected[0]} ${expected[1]}`);
     assertStrictTableRecord(rec.borderSpacing);
-    if (x !== null) {
-    }
   }
 
   // End-to-end geometry with distinct X=11 and Y=29: swapping axes breaks these rects.
@@ -253,20 +254,23 @@ test('negative border-spacing values are rejected (never partially clamped) and 
 
   // Cascade: higher-specificity invalid negative declaration is ignored and the
   // lower valid declaration wins; a node with only an invalid negative gets null.
-  const r = new StyleResolver();
-  r.setRules([
+  const r = createKernelTestHarness([
     { selector: '.t', declarations: { borderSpacing: '12px 18px' } },
     { selector: 'table.t.bad', declarations: { borderSpacing: '7px -2px' } },
     { selector: '.only-neg', declarations: { borderSpacing: '-9px' } },
     { selector: '.two-neg', declarations: { borderSpacing: '-1px -2px' } },
   ]);
-  const okT = el('table', { className: 't bad' });
-  const onlyNeg = el('table', { className: 'only-neg' });
-  const twoNeg = el('table', { className: 'two-neg' });
-  r.resolveTree(doc([okT, onlyNeg, twoNeg]), { viewport: VP });
-  assert.equal(r.getTableStyle(okT).borderSpacing, '12px 18px');
-  assert.equal(r.getTableStyle(onlyNeg), null);
-  assert.equal(r.getTableStyle(twoNeg), null);
+  try {
+    const okT = el('table', { className: 't bad' });
+    const onlyNeg = el('table', { className: 'only-neg' });
+    const twoNeg = el('table', { className: 'two-neg' });
+    r.resolveTree(doc([okT, onlyNeg, twoNeg]), { viewport: VP });
+    assert.equal(r.getTableStyle(okT).borderSpacing, '12px 18px');
+    assert.equal(r.getTableStyle(onlyNeg), null);
+    assert.equal(r.getTableStyle(twoNeg), null);
+  } finally {
+    r.dispose();
+  }
 });
 
 test('border-spacing rejects non-length units and tokens outside the M858 side-record grammar', () => {

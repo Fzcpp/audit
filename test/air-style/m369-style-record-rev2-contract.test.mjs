@@ -4,15 +4,14 @@
  * Pins:
  *   - the rev2 contract (STYLE_RECORD_V2_SCHEMA_REV_V2, STYLE_V2_REV2_WORD /
  *     STYLE_V2_REV2_FLAG / enum tables) and the strict decoder rules;
- *   - rev0 / rev1 records stay byte-identical: rev0 still rejects words
- *     120..127, rev1 still requires 126/127 zero, and a record without extras
- *     slots emits exactly the same rev1 bytes as before;
- *   - the JS emitter packs the extras payload from `resolved.extrasRev2`
+ *   - rev0 / rev1 records keep their exact decode rules (rev0 rejects words
+ *     120..127, rev1 requires 126/127 zero, a record without extras slots
+ *     emits the same rev1 bytes);
+ *   - the emitter packs the extras payload from `computedBag.extrasRev2`
  *     (pure `packStyleRecordV2Rev2Extras`) and interns an explicit
  *     `text-gradient` into the gradients side table (word 127 ref);
- *   - `emitStyleRecordV2ForNode` derives the pack from the resolver effective
- *     map (mix-blend-mode / isolation / text-decoration / outline / radius %
- *     / text-gradient / ::selection);
+ *   - kernel-resolved rows decode the rev2 extras payload (mix-blend-mode /
+ *     isolation / text-decoration / outline / radius % / text-gradient);
  *   - strict validation negatives: reserved bits, enum ranges, textGradient
  *     presence/ref mismatch, gradient ref range, unsupported schema rev.
  */
@@ -39,9 +38,11 @@ import {
   decodeStyleRecordV2Strict,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import { STYLE_V2_REV2_RECORD_FIELDS } from '../../src/air-contracts/style-side-tables-core.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import {
+  buildStyleRecordV2FromComputed,
   buildStyleRecordV2FromResolved,
+  createComputedFieldBag,
   createStyleRecordV2EmitContext,
   emitStyleRecordV2ForNode,
   packStyleRecordV2Rev2Extras,
@@ -50,16 +51,15 @@ import {
   rev2RadiusPercentMask,
   rev2TextDecorationBits,
 } from '../../src/air-style/style-record-v2-emit.mjs';
+import { STYLE_V2_EMIT_ERROR, StyleRecordV2EmitError } from '../../src/air-style/style-record-v2-emit.mjs';
 import { decodeSideTablesV2, encodeSideTablesV2 } from '../../src/air-contracts/style-side-tables.mjs';
+import { SIDE_TABLE_KIND } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { doc, el } from './helpers.mjs';
 
 const VP = Object.freeze({ width: 1000, height: 800 });
 
 function baseComputedBag() {
-  const resolver = new StyleResolver();
-  const node = el('div');
-  resolver.resolveTree(doc([node]), { viewport: VP });
-  return resolver._cache.get(node).computedBag;
+  return createComputedFieldBag();
 }
 
 function baseSnapshot(overrides) {
@@ -83,6 +83,12 @@ function rev2Words(flags, ref) {
 
 function packField(flags, shift, mask) {
   return (flags >>> shift) & mask;
+}
+
+function asv2Of(tables) {
+  const out = {};
+  for (const kind of SIDE_TABLE_KIND) out[kind] = tables[kind] || [];
+  return out;
 }
 
 test('M369 rev2 contract constants and tables (frozen, schema revs 0/1/2/3)', () => {
@@ -328,7 +334,7 @@ test('M369 packStyleRecordV2Rev2Extras mirrors the rev2 word 126 layout', () => 
   assert.equal(packField(pack.flags, STYLE_V2_REV2_FLAG.RADIUS_PERCENT_SHIFT, STYLE_V2_REV2_FLAG.RADIUS_PERCENT_MASK), 0b0101);
   assert.equal(packField(pack.flags, STYLE_V2_REV2_FLAG.OUTLINE_STYLE_SHIFT, STYLE_V2_REV2_FLAG.OUTLINE_STYLE_MASK), STYLE_V2_REV2_OUTLINE_STYLE.solid);
   assert.equal((pack.flags & STYLE_V2_REV2_FLAG.OUTLINE_WIDTH_PRESENT_BIT) !== 0, true);
-  // Invalid values drop to the default slot values (JS resolver parity).
+  // Invalid values drop to the default slot values (kernel/JS emit parity).
   assert.equal(rev2MixBlendModeCode('bogus'), 0);
   assert.equal(rev2MixBlendModeCode('plus-lighter'), 0, 'plus-lighter is not a style cascade keyword');
   assert.equal(rev2IsolationCode('bogus'), 0);
@@ -406,7 +412,7 @@ test('M369 buildStyleRecordV2FromResolved emits rev2 only for non-zero extras an
   assert.equal(decodedGradient.textGradientRef, gradientWords[STYLE_V2_REV2_WORD.EXTRAS_REF]);
   assert.equal(context.tables.gradients.length, 1, 'explicit text gradient interned one gradients row');
 
-  // Invalid text-gradient drops like JS (no rev2 slot, record stays rev1).
+  // Invalid text-gradient drops (no rev2 slot, record stays rev1).
   const invalidGradient = buildStyleRecordV2FromResolved(baseSnapshot({
     extrasRev2: { textGradient: 'not-a-gradient' },
   }), context);
@@ -414,7 +420,7 @@ test('M369 buildStyleRecordV2FromResolved emits rev2 only for non-zero extras an
   assert.equal(invalidGradient[STYLE_V2_REV2_WORD.EXTRAS_REF], 0);
 });
 
-test('M369 emitStyleRecordV2ForNode derives rev2 slots from the resolver effective map', () => {
+test('M369 kernel-resolved rows carry the rev2/rev3 extras payload (words 126/127)', () => {
   const rules = [
     {
       selector: '.extras',
@@ -431,44 +437,68 @@ test('M369 emitStyleRecordV2ForNode derives rev2 slots from the resolver effecti
   ];
   const extras = el('div', { className: 'extras' });
   const plain = el('div', { className: 'plain' });
-  const root = doc([extras, plain]);
-  const resolver = new StyleResolver();
-  resolver.setRules(rules);
-  resolver.resolveTree(root, { viewport: VP });
+  const harness = createKernelTestHarness(rules);
+  try {
+    const root = doc([extras, plain]);
+    harness.resolveTree(root, { viewport: VP });
+    const tables = harness.getStyleRecordV2SideTables();
+    const gradCount = Array.isArray(tables.gradients) ? tables.gradients.length : 0;
+
+    const extrasWords = harness.getStyleRecordV2(extras);
+    assert.equal(extrasWords[0], STYLE_RECORD_V2_SCHEMA_REV_V3, 'extras row carries the rev3 tree rev');
+    assert.equal((extrasWords[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] & STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT), 0);
+    const decoded = decodeStyleRecordV2Strict(extrasWords, { gradientRegistrySize: gradCount });
+    assert.equal(decoded.mixBlendModeKeyword, 'screen');
+    assert.equal(decoded.isolationKeyword, 'isolate');
+    assert.equal(decoded.textDecoration.keyword, 'line-through');
+    assert.equal(decoded.outlineStyle, STYLE_V2_REV2_OUTLINE_STYLE.dashed);
+    assert.equal(decoded.outlineWidthPresent, true);
+    assert.equal(decoded.radiusPercent, STYLE_V2_REV2_RADIUS_CORNER.topLeft);
+    assert.notEqual(decoded.textGradientRef, 0);
+
+    const plainWords = harness.getStyleRecordV2(plain);
+    assert.equal(plainWords[0], STYLE_RECORD_V2_SCHEMA_REV_V1, 'plain node stays rev1');
+    assert.equal(plainWords[STYLE_V2_REV2_WORD.EXTRAS_FLAGS], 0);
+    assert.equal(plainWords[STYLE_V2_REV2_WORD.EXTRAS_REF], 0);
+
+    // Side tables round-trip through the ASV2 codec.
+    const roundTripped = decodeSideTablesV2(encodeSideTablesV2(asv2Of(tables)));
+    assert.equal(roundTripped.gradients.length, gradCount);
+  } finally {
+    harness.dispose();
+  }
+});
+
+test('M369 emitStyleRecordV2ForNode fails closed without a computed-field bag source', () => {
+  const harness = createKernelTestHarness([{ selector: '.plain', declarations: { width: '10px' } }]);
+  try {
+    const node = el('div', { className: 'plain' });
+    harness.resolveTree(doc([node]), { viewport: VP });
+    // The kernel facade emits rows directly; the legacy emitter bridge has no
+    // computed-field bag to read from it and fails closed.
+    assert.throws(
+      () => emitStyleRecordV2ForNode(harness, node, { viewport: VP }),
+      (err) => err instanceof StyleRecordV2EmitError
+        && err.code === STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING
+        && err.field === 'resolver',
+      'kernel facade without _lookupSideEntry throws typed COMPUTED_BAG_MISSING',
+    );
+  } finally {
+    harness.dispose();
+  }
+  assert.throws(
+    () => emitStyleRecordV2ForNode({ resolveTree() {}, resolvePseudo() {} }, el('div'), { viewport: VP }),
+    (err) => err instanceof StyleRecordV2EmitError && err.code === STYLE_V2_EMIT_ERROR.COMPUTED_BAG_MISSING,
+    'resolver without _lookupSideEntry throws typed COMPUTED_BAG_MISSING',
+  );
+});
+
+test('M369 buildStyleRecordV2FromComputed accepts a direct computed-field bag', () => {
   const context = createStyleRecordV2EmitContext({ viewport: VP });
-
-  const extrasWords = emitStyleRecordV2ForNode(resolver, extras, { viewport: VP, context });
-  assert.equal(extrasWords[0], STYLE_RECORD_V2_SCHEMA_REV_V2);
-  const decoded = decodeStyleRecordV2Strict(extrasWords, {
-    gradientRegistrySize: context.tables.gradients.length,
-  });
-  assert.equal(decoded.mixBlendModeKeyword, 'screen');
-  assert.equal(decoded.isolationKeyword, 'isolate');
-  assert.equal(decoded.textDecoration.keyword, 'line-through');
-  assert.equal(decoded.outlineStyle, STYLE_V2_REV2_OUTLINE_STYLE.dashed);
-  assert.equal(decoded.outlineWidthPresent, true);
-  assert.equal(decoded.radiusPercent, STYLE_V2_REV2_RADIUS_CORNER.topLeft);
-  assert.notEqual(decoded.textGradientRef, 0);
-
-  const plainWords = emitStyleRecordV2ForNode(resolver, plain, { viewport: VP, context });
-  assert.equal(plainWords[0], STYLE_RECORD_V2_SCHEMA_REV_V1, 'plain node stays rev1');
-  assert.equal(plainWords[STYLE_V2_REV2_WORD.EXTRAS_FLAGS], 0);
-
-  // M429: the runtime resolver path now emits rev2 extras rows too.
-  const runtimeExtras = resolver.getStyleRecordV2(extras);
-  assert.equal(runtimeExtras[0], STYLE_RECORD_V2_SCHEMA_REV_V2);
-  assert.equal(runtimeExtras[STYLE_V2_REV2_WORD.EXTRAS_FLAGS], extrasWords[STYLE_V2_REV2_WORD.EXTRAS_FLAGS]);
-  assert.equal(runtimeExtras[STYLE_V2_REV2_WORD.EXTRAS_REF], extrasWords[STYLE_V2_REV2_WORD.EXTRAS_REF]);
-  const runtimeDecoded = decodeStyleRecordV2Strict(runtimeExtras, {
-    gradientRegistrySize: resolver.getStyleRecordV2SideTables().gradients.length,
-  });
-  assert.equal(runtimeDecoded.mixBlendModeKeyword, 'screen');
-  assert.equal(runtimeDecoded.isolationKeyword, 'isolate');
-  assert.equal(runtimeDecoded.textDecoration.keyword, 'line-through');
-  assert.equal(runtimeDecoded.outlineStyle, STYLE_V2_REV2_OUTLINE_STYLE.dashed);
-  assert.equal(runtimeDecoded.outlineWidthPresent, true);
-  assert.equal(runtimeDecoded.radiusPercent, STYLE_V2_REV2_RADIUS_CORNER.topLeft);
-  assert.notEqual(runtimeDecoded.textGradientRef, 0);
+  const words = buildStyleRecordV2FromComputed(createComputedFieldBag(), context);
+  assert.equal(words[0], STYLE_RECORD_V2_SCHEMA_REV_V1);
+  assert.equal(words.length, 128);
+  assert.equal(words[STYLE_V2_REV2_WORD.EXTRAS_FLAGS], 0);
 });
 
 test('M369 ::selection pseudo rows carry the selectionStyle slot', () => {
@@ -478,16 +508,20 @@ test('M369 ::selection pseudo rows carry the selectionStyle slot', () => {
   ];
   const sel = el('div', { className: 'sel' });
   sel.__pseudoElements = ['::selection'];
-  const root = doc([sel]);
-  const resolver = new StyleResolver();
-  resolver.setRules(rules);
-  resolver.resolveTree(root, { viewport: VP });
-  const context = createStyleRecordV2EmitContext({ viewport: VP });
-  const words = emitStyleRecordV2ForNode(resolver, sel, { viewport: VP, context, pseudoElement: '::selection' });
-  assert.equal(words[0], STYLE_RECORD_V2_SCHEMA_REV_V2);
-  const decoded = decodeStyleRecordV2Strict(words);
-  assert.equal(decoded.selectionStyle, true);
-  // The selection colors ride the normal paint words 89..96.
-  const tables = decodeSideTablesV2(encodeSideTablesV2(context.tables));
-  assert.ok(tables);
+  const harness = createKernelTestHarness(rules);
+  try {
+    harness.resolveTree(doc([sel]), { viewport: VP });
+    const words = harness.getStyleRecordV2(sel, '::selection');
+    assert.ok(words instanceof Uint32Array, '::selection row resolves');
+    assert.equal(words[0], STYLE_RECORD_V2_SCHEMA_REV_V3);
+    const decoded = decodeStyleRecordV2Strict(words);
+    assert.equal(decoded.selectionStyle, true);
+    // The selection colors ride the normal paint words 89..96.
+    const fields = harness.getStyleRecordV2SideTables();
+    assert.ok(fields);
+    const tables = decodeSideTablesV2(encodeSideTablesV2(asv2Of(fields)));
+    assert.ok(tables);
+  } finally {
+    harness.dispose();
+  }
 });

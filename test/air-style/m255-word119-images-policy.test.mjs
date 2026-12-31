@@ -1,34 +1,35 @@
 // M255: StyleRecord v2 word 119 (images) emission policy.
 //
-// The resolver computedBox side channel is `relevant` for every box-extras
+// The kernel computed-box side channel is `relevant` for every box-extras
 // declaration (shadows, transform/transform-origin, clip-path,
 // filter/backdrop-filter, background-clip, text extras, animation/transition),
-// so the emitter used to intern an images row and set word 119 whenever
-// boxPresent — making real resolver rows trip the render-plan kernel's
+// so the emitter must not intern an images row and set word 119 whenever
+// boxPresent — that would make real rows trip the render-plan kernel's
 // FEATURE_IMAGES (12) fail-closed check even for boxes that are not images
 // at all.
 //
 // Policy under test: word 119 + images row only when an actual single image
 // resource url exists, object-fit is non-default (not `fill`) or
 // object-position is non-default (not `50% 50%` / center). Every other
-// computedBox.relevant box keeps word 119 == 0 and interns no images row.
+// box-extras box keeps word 119 == 0 and interns no images row.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import {
+  SIDE_TABLE_KIND,
   SIDE_TABLE_REF_WORD,
   SIDE_V2_OBJECT_FIT,
   SIDE_V2_POSITION_KEYWORD,
+  SIDE_V2_AXIS_KIND,
+  SIDE_V2_UNIT,
+  SIDE_TABLE_HOST_OWNED_WORDS,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import {
   decodeSideTablesV2,
   encodeSideTablesV2,
 } from '../../src/air-contracts/style-side-tables.mjs';
-import { SIDE_V2_AXIS_KIND, SIDE_V2_UNIT } from '../../src/air-contracts/style-side-tables-core.mjs';
-import { SIDE_TABLE_HOST_OWNED_WORDS } from '../../src/air-contracts/style-side-tables-core.mjs';
-import {
-  decodeStyleRecordV2Fields,
-  emitStyleRecordV2ForNode,
-} from '../../src/air-style/style-record-v2-emit.mjs';
+import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
 import { doc, el } from './helpers.mjs';
 
 const VP = { width: 400, height: 300 };
@@ -81,18 +82,26 @@ function resolveRules(rules) {
     node.nodeId = i + 1;
     return node;
   });
-  const resolver = new StyleResolver().setRules(
+  const harness = createKernelTestHarness(
     names.map((name) => ({ selector: `.${name}`, declarations: rules[name] })),
   );
   const root = doc(nodes);
-  resolver.resolveTree(root, { viewport: VP });
-  return { resolver, nodes, byName: new Map(nodes.map((node) => [node.className, node])) };
+  harness.resolveTree(root, { viewport: VP });
+  return { harness, nodes, byName: new Map(nodes.map((node) => [node.className, node])) };
 }
 
-function decodedWords(resolver, node, decodedTables) {
-  const words = resolver.getStyleRecordV2(node);
-  const tables = decodedTables || decodeSideTablesV2(encodeSideTablesV2(resolver.getStyleRecordV2SideTables()));
+function decodedWords(harness, node, decodedTables) {
+  const words = harness.getStyleRecordV2(node);
+  const tables = decodedTables || decodeSideTablesV2(encodeSideTablesV2(asv2Of(harness.getStyleRecordV2SideTables())));
   return { words, view: decodeStyleRecordV2Fields(words, tables), decodedTables: tables };
+}
+
+// The kernel side-tables container also carries the string-pool arrays; the
+// ASV2 codec accepts only the 12 declared SIDE_TABLE_KIND tables.
+function asv2Of(tables) {
+  const out = {};
+  for (const kind of SIDE_TABLE_KIND) out[kind] = tables[kind] || [];
+  return out;
 }
 
 // Mirrors crates/audit-render-plan-kernel/src/style.rs:283-300:
@@ -118,132 +127,146 @@ function stripHostOwnedWords(words) {
   return staged;
 }
 
-test('M255 real resolver: non-image box extras keep word 119 == 0 and intern no images row', () => {
-  const { resolver, byName } = resolveRules(NON_IMAGE_RULES);
-  const tables = resolver.getStyleRecordV2SideTables();
-  const decodedTables = decodeSideTablesV2(encodeSideTablesV2(tables));
-  for (const name of Object.keys(NON_IMAGE_RULES)) {
-    const node = byName.get(name);
-    const { words, view } = decodedWords(resolver, node, decodedTables);
-    assert.equal(resolver.getStyleRecordV2Error(node), null, `${name}: emits cleanly`);
-    assert.equal(words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, `${name}: word 119 == 0`);
-    assert.equal(view.sideRefs.images, 0, `${name}: decoded images ref 0`);
-    assert.equal(view.side.images, null, `${name}: no images row`);
-    const bridgeWords = emitStyleRecordV2ForNode(resolver, node, { viewport: VP });
-    assert.equal(bridgeWords[SIDE_TABLE_REF_WORD.images] >>> 0, 0, `${name}: bridge emitter word 119 == 0`);
-    const staged = stripHostOwnedWords(words);
-    assert.equal(kernelSideRefFeature(staged, true), 0, `${name}: abi-v2 kernel side-ref scan is clear`);
-    assert.notEqual(kernelSideRefFeature(staged, false), 12, `${name}: default-profile scan never yields FEATURE_IMAGES`);
-  }
-  assert.equal(tables.images.length, 0, 'no images row interned for any non-image box');
+test('M255 kernel rows: non-image box extras keep word 119 == 0 and intern no images row', () => {
+  const { harness, byName } = resolveRules(NON_IMAGE_RULES);
+  try {
+    const tables = asv2Of(harness.getStyleRecordV2SideTables());
+    const decodedTables = decodeSideTablesV2(encodeSideTablesV2(tables));
+    for (const name of Object.keys(NON_IMAGE_RULES)) {
+      const node = byName.get(name);
+      const { words, view } = decodedWords(harness, node, decodedTables);
+      assert.equal(harness.getStyleRecordV2Error(node), null, `${name}: emits cleanly`);
+      assert.equal(words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, `${name}: word 119 == 0`);
+      assert.equal(view.sideRefs.images, 0, `${name}: decoded images ref 0`);
+      assert.equal(view.side.images, null, `${name}: no images row`);
+      const staged = stripHostOwnedWords(words);
+      assert.equal(kernelSideRefFeature(staged, true), 0, `${name}: abi-v2 kernel side-ref scan is clear`);
+      assert.notEqual(kernelSideRefFeature(staged, false), 12, `${name}: default-profile scan never yields FEATURE_IMAGES`);
+    }
+    assert.equal(tables.images.length, 0, 'no images row interned for any non-image box');
 
-  // The other box-extras rows still exist; only the spurious images row is gone.
-  const word = (name, kind) => resolver.getStyleRecordV2(byName.get(name))[SIDE_TABLE_REF_WORD[kind]] >>> 0;
-  assert.ok(word('plain', 'shadows') === 0 && word('plain', 'textExtras') === 0, 'plain box has no side refs');
-  assert.notEqual(word('shadow', 'shadows'), 0, 'shadow row kept');
-  assert.notEqual(word('transform', 'transforms'), 0, 'transform row kept');
-  assert.notEqual(word('origin', 'transforms'), 0, 'transform-origin row kept');
-  assert.notEqual(word('clip', 'clipShapes'), 0, 'clip row kept');
-  assert.notEqual(word('filter', 'filters'), 0, 'filter row kept');
-  assert.notEqual(word('filter', 'backdropFilters'), 0, 'backdrop row kept');
-  assert.notEqual(word('text', 'textExtras'), 0, 'textExtras row kept');
-  assert.notEqual(word('anim', 'animations'), 0, 'animations row kept');
-  assert.notEqual(word('bgclip', 'backgroundLayers'), 0, 'backgroundLayers row kept');
-  for (const name of ['deffit', 'defpos', 'defpos50']) {
-    assert.notEqual(word(name, 'textExtras'), 0, `${name}: computedBox stays relevant and keeps textExtras`);
+    // The other box-extras rows still exist; only the spurious images row is gone.
+    const word = (name, kind) => harness.getStyleRecordV2(byName.get(name))[SIDE_TABLE_REF_WORD[kind]] >>> 0;
+    assert.ok(word('plain', 'shadows') === 0 && word('plain', 'textExtras') === 0, 'plain box has no side refs');
+    assert.notEqual(word('shadow', 'shadows'), 0, 'shadow row kept');
+    assert.notEqual(word('transform', 'transforms'), 0, 'transform row kept');
+    assert.notEqual(word('origin', 'transforms'), 0, 'transform-origin row kept');
+    assert.notEqual(word('clip', 'clipShapes'), 0, 'clip row kept');
+    assert.notEqual(word('filter', 'filters'), 0, 'filter row kept');
+    assert.notEqual(word('filter', 'backdropFilters'), 0, 'backdrop row kept');
+    assert.notEqual(word('text', 'textExtras'), 0, 'textExtras row kept');
+    assert.notEqual(word('anim', 'animations'), 0, 'animations row kept');
+    assert.notEqual(word('bgclip', 'backgroundLayers'), 0, 'backgroundLayers row kept');
+    for (const name of ['deffit', 'defpos', 'defpos50']) {
+      assert.notEqual(word(name, 'textExtras'), 0, `${name}: computed box stays relevant and keeps textExtras`);
+    }
+  } finally {
+    harness.dispose();
   }
 });
 
-test('M255 real resolver: non-default object-fit/object-position and image urls keep word 119 + images row', () => {
-  const { resolver, byName } = resolveRules(IMAGE_RULES);
-  const tables = resolver.getStyleRecordV2SideTables();
-  const decodedTables = decodeSideTablesV2(encodeSideTablesV2(tables));
-  const view = (name) => decodedWords(resolver, byName.get(name), decodedTables);
+test('M255 kernel rows: non-default object-fit/object-position and image urls keep word 119 + images row', () => {
+  const { harness, byName } = resolveRules(IMAGE_RULES);
+  try {
+    const tables = asv2Of(harness.getStyleRecordV2SideTables());
+    const decodedTables = decodeSideTablesV2(encodeSideTablesV2(tables));
+    const view = (name) => decodedWords(harness, byName.get(name), decodedTables);
 
-  const fit = view('fit');
-  assert.notEqual(fit.words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, 'object-fit contain -> word 119');
-  assert.equal(fit.view.side.images.objectFit, SIDE_V2_OBJECT_FIT.contain);
-  assert.equal(fit.view.side.images.resourceId, 0);
-  assert.equal(kernelSideRefFeature(fit.words, true), 12, 'abi-v2 profile reports FEATURE_IMAGES');
+    const fit = view('fit');
+    assert.notEqual(fit.words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, 'object-fit contain -> word 119');
+    assert.equal(fit.view.side.images.objectFit, SIDE_V2_OBJECT_FIT.contain);
+    assert.equal(fit.view.side.images.resourceId, 0);
+    assert.equal(kernelSideRefFeature(fit.words, true), 12, 'abi-v2 profile reports FEATURE_IMAGES');
 
-  const pos = view('pos');
-  assert.notEqual(pos.words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, 'object-position 25% 75% -> word 119');
-  assert.equal(pos.view.side.images.objectFit, SIDE_V2_OBJECT_FIT.fill);
-  assert.deepEqual(pos.view.side.images.objectPositionX, {
-    kind: SIDE_V2_AXIS_KIND.length, keyword: 0, unit: SIDE_V2_UNIT.percent, value: 25,
-  });
-  assert.deepEqual(pos.view.side.images.objectPositionY, {
-    kind: SIDE_V2_AXIS_KIND.length, keyword: 0, unit: SIDE_V2_UNIT.percent, value: 75,
-  });
+    const pos = view('pos');
+    assert.notEqual(pos.words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, 'object-position 25% 75% -> word 119');
+    assert.equal(pos.view.side.images.objectFit, SIDE_V2_OBJECT_FIT.fill);
+    assert.deepEqual(pos.view.side.images.objectPositionX, {
+      kind: SIDE_V2_AXIS_KIND.length, keyword: 0, unit: SIDE_V2_UNIT.percent, value: 25,
+    });
+    assert.deepEqual(pos.view.side.images.objectPositionY, {
+      kind: SIDE_V2_AXIS_KIND.length, keyword: 0, unit: SIDE_V2_UNIT.percent, value: 75,
+    });
 
-  const poskw = view('poskw');
-  assert.notEqual(poskw.words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, 'object-position left top -> word 119');
-  assert.deepEqual(poskw.view.side.images.objectPositionX, {
-    kind: SIDE_V2_AXIS_KIND.keyword, keyword: SIDE_V2_POSITION_KEYWORD.left, unit: 0, value: 0,
-  });
-  assert.deepEqual(poskw.view.side.images.objectPositionY, {
-    kind: SIDE_V2_AXIS_KIND.keyword, keyword: SIDE_V2_POSITION_KEYWORD.top, unit: 0, value: 0,
-  });
+    const poskw = view('poskw');
+    assert.notEqual(poskw.words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, 'object-position left top -> word 119');
+    assert.deepEqual(poskw.view.side.images.objectPositionX, {
+      kind: SIDE_V2_AXIS_KIND.keyword, keyword: SIDE_V2_POSITION_KEYWORD.left, unit: 0, value: 0,
+    });
+    assert.deepEqual(poskw.view.side.images.objectPositionY, {
+      kind: SIDE_V2_AXIS_KIND.keyword, keyword: SIDE_V2_POSITION_KEYWORD.top, unit: 0, value: 0,
+    });
 
-  const fitpos = view('fitpos');
-  assert.notEqual(fitpos.words[SIDE_TABLE_REF_WORD.images] >>> 0, 0);
-  assert.equal(fitpos.view.side.images.objectFit, SIDE_V2_OBJECT_FIT.cover);
-  assert.equal(fitpos.view.side.images.objectPositionX.value, 25);
-  assert.equal(fitpos.view.side.images.objectPositionY.value, 75);
+    const fitpos = view('fitpos');
+    assert.notEqual(fitpos.words[SIDE_TABLE_REF_WORD.images] >>> 0, 0);
+    assert.equal(fitpos.view.side.images.objectFit, SIDE_V2_OBJECT_FIT.cover);
+    assert.equal(fitpos.view.side.images.objectPositionX.value, 25);
+    assert.equal(fitpos.view.side.images.objectPositionY.value, 75);
 
-  const url = view('url');
-  const urlWordId = url.words[SIDE_TABLE_REF_WORD.images] >>> 0;
-  assert.notEqual(urlWordId, 0, 'background-image url -> word 119');
-  assert.ok(url.view.side.images.resourceId > 0, 'image url resource interned');
-  assert.equal(url.view.side.images.objectFit, SIDE_V2_OBJECT_FIT.unset);
-  assert.equal(url.view.side.images.objectPositionX.kind, SIDE_V2_AXIS_KIND.unset);
-  assert.equal(url.view.side.backgroundLayers.layers[0].imageRef, urlWordId, 'single url layer shares the word 119 images row');
+    const url = view('url');
+    const urlWordId = url.words[SIDE_TABLE_REF_WORD.images] >>> 0;
+    assert.notEqual(urlWordId, 0, 'background-image url -> word 119');
+    assert.ok(url.view.side.images.resourceId > 0, 'image url resource interned');
+    assert.equal(url.view.side.images.objectFit, SIDE_V2_OBJECT_FIT.unset);
+    assert.equal(url.view.side.images.objectPositionX.kind, SIDE_V2_AXIS_KIND.unset);
+    assert.equal(url.view.side.backgroundLayers.layers[0].imageRef, urlWordId, 'single url layer shares the word 119 images row');
 
-  const urlfit = view('urlfit');
-  assert.notEqual(urlfit.words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, 'url + object-fit cover -> word 119');
-  assert.equal(urlfit.view.side.images.objectFit, SIDE_V2_OBJECT_FIT.cover);
-  assert.equal(urlfit.view.side.images.resourceId, url.view.side.images.resourceId, 'same url interns one resource id');
+    const urlfit = view('urlfit');
+    assert.notEqual(urlfit.words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, 'url + object-fit cover -> word 119');
+    assert.equal(urlfit.view.side.images.objectFit, SIDE_V2_OBJECT_FIT.cover);
+    assert.equal(urlfit.view.side.images.resourceId, url.view.side.images.resourceId, 'same url interns one resource id');
 
-  const urldef = view('urldef');
-  assert.notEqual(urldef.words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, 'url keeps the image row even with default fit/position');
-  assert.equal(urldef.view.side.images.objectFit, SIDE_V2_OBJECT_FIT.fill);
-  assert.equal(urldef.view.side.images.resourceId, url.view.side.images.resourceId);
+    const urldef = view('urldef');
+    assert.notEqual(urldef.words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, 'url keeps the image row even with default fit/position');
+    assert.equal(urldef.view.side.images.objectFit, SIDE_V2_OBJECT_FIT.fill);
+    assert.equal(urldef.view.side.images.resourceId, url.view.side.images.resourceId);
 
-  const shadowfit = view('shadowfit');
-  assert.notEqual(shadowfit.words[SIDE_TABLE_REF_WORD.shadows] >>> 0, 0, 'shadow row kept');
-  assert.notEqual(shadowfit.words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, 'shadow + object-fit keeps images row');
-  assert.equal(shadowfit.view.side.images.objectFit, SIDE_V2_OBJECT_FIT.scaleDown);
+    const shadowfit = view('shadowfit');
+    assert.notEqual(shadowfit.words[SIDE_TABLE_REF_WORD.shadows] >>> 0, 0, 'shadow row kept');
+    assert.notEqual(shadowfit.words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, 'shadow + object-fit keeps images row');
+    assert.equal(shadowfit.view.side.images.objectFit, SIDE_V2_OBJECT_FIT.scaleDown);
 
-  const urlmulti = view('urlmulti');
-  assert.equal(urlmulti.words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, 'multi-url background leaves word 119 at 0');
-  assert.equal(urlmulti.view.side.images, null);
-  const layers = urlmulti.view.side.backgroundLayers.layers;
-  assert.equal(layers.length, 2);
-  assert.ok(layers[0].imageRef > 0 && layers[1].imageRef > 0, 'multi-url layers carry their own images rows');
-  assert.notEqual(layers[0].imageRef, layers[1].imageRef);
-  assert.ok(tables.images.length >= 2, 'per-layer images rows are interned in the table');
+    const urlmulti = view('urlmulti');
+    assert.equal(urlmulti.words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, 'multi-url background leaves word 119 at 0');
+    assert.equal(urlmulti.view.side.images, null);
+    const layers = urlmulti.view.side.backgroundLayers.layers;
+    assert.equal(layers.length, 2);
+    assert.ok(layers[0].imageRef > 0 && layers[1].imageRef > 0, 'multi-url layers carry their own images rows');
+    assert.notEqual(layers[0].imageRef, layers[1].imageRef);
+    assert.ok(tables.images.length >= 2, 'per-layer images rows are interned in the table');
 
-  for (const name of ['fit', 'pos', 'poskw', 'fitpos', 'url', 'urlfit', 'urldef', 'shadowfit']) {
-    const words = stripHostOwnedWords(view(name).words);
-    assert.equal(kernelSideRefFeature(words, true), 12, `${name}: abi-v2 profile reports FEATURE_IMAGES`);
+    for (const name of ['fit', 'pos', 'poskw', 'fitpos', 'url', 'urlfit', 'urldef', 'shadowfit']) {
+      const words = stripHostOwnedWords(view(name).words);
+      assert.equal(kernelSideRefFeature(words, true), 12, `${name}: abi-v2 profile reports FEATURE_IMAGES`);
+    }
+    assert.equal(
+      kernelSideRefFeature(stripHostOwnedWords(urlmulti.words), true),
+      0,
+      'multi-url layer rows stay out of word 119 / the side-ref scan',
+    );
+  } finally {
+    harness.dispose();
   }
-  assert.equal(
-    kernelSideRefFeature(stripHostOwnedWords(urlmulti.words), true),
-    0,
-    'multi-url layer rows stay out of word 119 / the side-ref scan',
-  );
 });
 
 test('M255 policy: true image rows keep word 119 and map to FEATURE_IMAGES 12; non-image rows never do', () => {
   const nonImage = resolveRules(NON_IMAGE_RULES);
-  for (const name of Object.keys(NON_IMAGE_RULES)) {
-    const words = nonImage.resolver.getStyleRecordV2(nonImage.byName.get(name));
-    assert.equal(kernelSideRefFeature(stripHostOwnedWords(words), true), 0, `${name}: abi-v2 side-ref scan stays clear`);
+  try {
+    for (const name of Object.keys(NON_IMAGE_RULES)) {
+      const words = nonImage.harness.getStyleRecordV2(nonImage.byName.get(name));
+      assert.equal(kernelSideRefFeature(stripHostOwnedWords(words), true), 0, `${name}: abi-v2 side-ref scan stays clear`);
+    }
+  } finally {
+    nonImage.harness.dispose();
   }
   const images = resolveRules(IMAGE_RULES);
-  for (const name of ['fit', 'pos', 'poskw', 'fitpos', 'url', 'urlfit', 'urldef', 'shadowfit']) {
-    const words = images.resolver.getStyleRecordV2(images.byName.get(name));
-    assert.notEqual(words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, `${name}: word 119 present`);
-    assert.equal(kernelSideRefFeature(stripHostOwnedWords(words), true), 12, `${name}: abi-v2 profile reports FEATURE_IMAGES`);
+  try {
+    for (const name of ['fit', 'pos', 'poskw', 'fitpos', 'url', 'urlfit', 'urldef', 'shadowfit']) {
+      const words = images.harness.getStyleRecordV2(images.byName.get(name));
+      assert.notEqual(words[SIDE_TABLE_REF_WORD.images] >>> 0, 0, `${name}: word 119 present`);
+      assert.equal(kernelSideRefFeature(stripHostOwnedWords(words), true), 12, `${name}: abi-v2 profile reports FEATURE_IMAGES`);
+    }
+  } finally {
+    images.harness.dispose();
   }
 });

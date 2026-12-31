@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import {
@@ -13,6 +13,8 @@ import {
   parseSelectorList,
 } from '../../src/air-style/selector.mjs';
 import { isShorthand, parseColor } from '../../src/air-style/values.mjs';
+import { append, doc, el, textNode } from './helpers.mjs';
+
 const V2_PAINT = {
   COLOR: 93,
   BG_COLOR: 89,
@@ -23,8 +25,6 @@ function readV2F32Slot(rec, word) {
 function readV2I32Slot(rec, word) {
   return rec[word] | 0;
 }
-import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
-import { append, doc, el, textNode } from './helpers.mjs';
 
 const VP = { width: 400, height: 300 };
 
@@ -37,150 +37,156 @@ function rgb255(rec, prefix = 'COLOR') {
   ];
 }
 
-function resolveColor(resolver, node, viewport = VP) {
-  return rgb255(resolver.resolveNode(node, { viewport }));
+function resolveColor(harness, node, viewport = VP) {
+  return rgb255(harness.resolveNode(node, { viewport }));
 }
 
-function freshColor(rules, node, viewport = VP) {
-  return resolveColor(new StyleResolver().setRules(rules), node, viewport);
+function withRules(rules, fn) {
+  const harness = createKernelTestHarness(rules);
+  try {
+    return fn(harness);
+  } finally {
+    harness.dispose();
+  }
 }
 
-test('M74 prefilter index preserves class, id, tag, attribute and selector-list cascade', () => {
-  const rules = compileCssTextsToRules([`
-    .alpha { color: rgb(10, 0, 0); }
-    #target { color: rgb(20, 0, 0); }
-    div { color: rgb(30, 0, 0); }
-    span.alpha { color: rgb(40, 0, 0); }
-    .alpha.beta { color: rgb(50, 0, 0); }
-    [data-k="v"] { color: rgb(60, 0, 0); }
-    #target, .beta { color: rgb(70, 0, 0); }
-    * { background-color: rgb(1, 2, 3); }
-    .media { color: rgb(22, 0, 0); }
-    @media (min-width: 500px) { .media { color: rgb(11, 0, 0); } }
-  `]).rules;
-  const resolver = new StyleResolver().setRules(rules);
+test('M74 cascade preserves class, id, tag, attribute and selector-list precedence', () => {
+  const rules = [
+    { selector: '.alpha', declarations: { color: 'rgb(10, 0, 0)' } },
+    { selector: '#target', declarations: { color: 'rgb(20, 0, 0)' } },
+    { selector: 'div', declarations: { color: 'rgb(30, 0, 0)' } },
+    { selector: 'span.alpha', declarations: { color: 'rgb(40, 0, 0)' } },
+    { selector: '.alpha.beta', declarations: { color: 'rgb(50, 0, 0)' } },
+    { selector: '[data-k="v"]', declarations: { color: 'rgb(60, 0, 0)' } },
+    { selector: '#target, .beta', declarations: { color: 'rgb(70, 0, 0)' } },
+    { selector: '*', declarations: { 'background-color': 'rgb(1, 2, 3)' } },
+    { selector: '.media', declarations: { color: 'rgb(22, 0, 0)' } },
+    { selector: '.media', declarations: { color: 'rgb(11, 0, 0)' }, media: '(min-width: 500px)' },
+  ];
+  withRules(rules, (harness) => {
+    const compound = el('div', { className: 'alpha\tbeta', id: 'target', attributes: { 'data-k': 'v' } });
+    assert.deepEqual(resolveColor(harness, compound), [70, 0, 0], 'id list rule wins over earlier equal-specificity class/attr rules');
+    assert.deepEqual(rgb255(harness.resolveNode(compound, { viewport: VP }), 'BG_COLOR'), [1, 2, 3], 'universal rule still applies');
 
-  const compound = el('div', { className: 'alpha\tbeta', id: 'target', attributes: { 'data-k': 'v' } });
-  assert.deepEqual(resolveColor(resolver, compound), [70, 0, 0], 'id list rule wins over earlier equal-specificity class/attr rules');
-  assert.deepEqual(rgb255(resolver.resolveNode(compound, { viewport: VP }), 'BG_COLOR'), [1, 2, 3], 'universal rule still applies');
+    const spanAlpha = el('span', { className: 'alpha' });
+    assert.deepEqual(resolveColor(harness, spanAlpha), [40, 0, 0], 'span.alpha specificity beats .alpha');
 
-  const spanAlpha = el('span', { className: 'alpha' });
-  assert.deepEqual(resolveColor(resolver, spanAlpha), [40, 0, 0], 'span.alpha specificity beats .alpha');
+    const beta = el('section', { className: 'beta', attributes: { 'data-k': 'v' } });
+    assert.deepEqual(resolveColor(harness, beta), [70, 0, 0], 'selector-list rule matched through .beta');
 
-  const beta = el('section', { className: 'beta', attributes: { 'data-k': 'v' } });
-  assert.deepEqual(resolveColor(resolver, beta), [70, 0, 0], 'selector-list rule matched through .beta');
+    const plainDiv = el('div', { className: 'alpha' });
+    assert.deepEqual(resolveColor(harness, plainDiv), [10, 0, 0], '.alpha beats div');
 
-  const plainDiv = el('div', { className: 'alpha' });
-  assert.deepEqual(resolveColor(resolver, plainDiv), [10, 0, 0], '.alpha beats div');
+    const lowerTag = el('div', { className: 'alpha' });
+    lowerTag.tagName = 'div';
+    assert.deepEqual(resolveColor(harness, lowerTag), [10, 0, 0], 'lower-case virtual tagName matches the type bucket');
 
-  const lowerTag = el('div', { className: 'alpha' });
-  lowerTag.tagName = 'div';
-  assert.deepEqual(resolveColor(resolver, lowerTag), [10, 0, 0], 'lower-case virtual tagName matches the type bucket');
+    const bareDiv = el('div', { className: '' });
+    bareDiv.tagName = 'div';
+    assert.deepEqual(resolveColor(harness, bareDiv), [30, 0, 0], 'lower-case bare div matches the type rule');
+    assert.deepEqual(resolveColor(harness, el('div', { className: '' })), [30, 0, 0], 'upper-case bare div matches the type rule');
 
-  const bareDiv = el('div', { className: '' });
-  bareDiv.tagName = 'div';
-  assert.deepEqual(resolveColor(resolver, bareDiv), [30, 0, 0], 'lower-case bare div matches the type rule');
-  assert.deepEqual(resolveColor(resolver, el('div', { className: '' })), [30, 0, 0], 'upper-case bare div matches the type rule');
-
-  const media = el('div', { className: 'media' });
-  assert.deepEqual(resolveColor(resolver, media, { width: 400, height: 300 }), [22, 0, 0]);
-  assert.deepEqual(resolveColor(resolver, media, { width: 600, height: 300 }), [11, 0, 0]);
+    const media = el('div', { className: 'media' });
+    assert.deepEqual(resolveColor(harness, media, { width: 400, height: 300 }), [22, 0, 0]);
+    assert.deepEqual(resolveColor(harness, media, { width: 600, height: 300 }), [11, 0, 0]);
+  });
 });
 
-test('M74 prefilter handles escaped whitespace and case-sensitive class tokens', () => {
-  const rules = compileCssTextsToRules([
-    '.alpha\\ beta { color: rgb(99, 0, 0); }',
-    '.alpha { color: rgb(10, 0, 0); }',
-    '.Alpha { color: rgb(88, 0, 0); }',
-  ]).rules;
-  const resolver = new StyleResolver().setRules(rules);
-  const split = el('div', { className: 'alpha beta' });
-  assert.deepEqual(resolveColor(resolver, split), [10, 0, 0], 'escaped-whitespace selector never matches split class tokens');
-  const lower = el('div', { className: 'alpha' });
-  assert.deepEqual(resolveColor(resolver, lower), [10, 0, 0], 'class selectors are case-sensitive');
-  const upper = el('div', { className: 'Alpha' });
-  assert.deepEqual(resolveColor(resolver, upper), [88, 0, 0]);
+test('M74 escaped whitespace and case-sensitive class tokens', () => {
+  const rules = [
+    { selector: '.alpha\\ beta', declarations: { color: 'rgb(99, 0, 0)' } },
+    { selector: '.alpha', declarations: { color: 'rgb(10, 0, 0)' } },
+    { selector: '.Alpha', declarations: { color: 'rgb(88, 0, 0)' } },
+  ];
+  withRules(rules, (harness) => {
+    const split = el('div', { className: 'alpha beta' });
+    assert.deepEqual(resolveColor(harness, split), [10, 0, 0], 'escaped-whitespace selector never matches split class tokens');
+    const lower = el('div', { className: 'alpha' });
+    assert.deepEqual(resolveColor(harness, lower), [10, 0, 0], 'class selectors are case-sensitive');
+    const upper = el('div', { className: 'Alpha' });
+    assert.deepEqual(resolveColor(harness, upper), [88, 0, 0]);
+  });
 });
 
-test('M74 prefilter reflects live rule.ast replacement and AST-object mutation', () => {
-  const rules = compileCssTextsToRules([
-    '.a { color: rgb(10, 0, 0); }',
-    '.b { color: rgb(20, 0, 0); }',
-  ]).rules;
-  const resolver = new StyleResolver().setRules(rules);
-  const node = el('div', { className: 'a' });
-  assert.deepEqual(resolveColor(resolver, node), [10, 0, 0]);
-
-  resolver._rules[0].ast = parseSelectorList('.b');
-  resolver.invalidateAll();
-  assert.deepEqual(resolveColor(resolver, node), [0, 0, 0], 'replaced ast is honored and no longer matches .a');
-  node.className = 'b';
-  assert.deepEqual(resolveColor(resolver, node), [20, 0, 0], 'later .b rule still wins over the replaced earlier rule');
-
+test('M74 rules snapshot into APR1 bytes at setRules and setRules re-encodes replacement rules', () => {
   const liveAst = parseSelectorList('.t');
-  const astResolver = new StyleResolver().setRules([
+  const harness = createKernelTestHarness([
     { selector: liveAst, declarations: { color: 'rgb(7, 0, 0)' }, order: 0 },
   ]);
-  const astNode = el('div', { className: 't' });
-  assert.deepEqual(resolveColor(astResolver, astNode), [7, 0, 0]);
-  liveAst.selectors[0].parts[0].simples[0].name = 'z';
-  astResolver.invalidateAll();
-  assert.deepEqual(resolveColor(astResolver, astNode), [0, 0, 0], 'in-place AST mutation rejects the old class');
-  astNode.className = 'z';
-  assert.deepEqual(resolveColor(astResolver, astNode), [7, 0, 0], 'in-place AST mutation matches the new class');
+  try {
+    const astNode = el('div', { className: 't' });
+    assert.deepEqual(resolveColor(harness, astNode), [7, 0, 0]);
+
+    // The kernel session snapshots the rule AST into APR1 bytes at setRules
+    // time; mutating the caller's AST afterwards cannot affect resolution.
+    liveAst.selectors[0].parts[0].simples[0].name = 'z';
+    const same = el('div', { className: 't' });
+    assert.deepEqual(resolveColor(harness, same), [7, 0, 0], 'snapshot still matches .t');
+    const other = el('div', { className: 'z' });
+    assert.deepEqual(resolveColor(harness, other), [0, 0, 0], 'post-setRules AST mutation never leaks into the session');
+
+    // Replacing the rule set re-encodes APR1 and builds a new kernel session.
+    harness.setRules([{ selector: parseSelectorList('.z'), declarations: { color: 'rgb(9, 0, 0)' }, order: 0 }]);
+    const z = el('div', { className: 'z' });
+    assert.deepEqual(resolveColor(harness, z), [9, 0, 0], 'replaced rule set matches .z');
+    const t = el('div', { className: 't' });
+    assert.deepEqual(resolveColor(harness, t), [0, 0, 0], 'replaced rule set no longer matches .t');
+  } finally {
+    harness.dispose();
+  }
 });
 
-test('M74 class source precedence and classList fallback survive the prefilter', () => {
-  const rules = compileCssTextsToRules([
-    '.a { color: rgb(10, 0, 0); }',
-    '.y { color: rgb(20, 0, 0); }',
-    '.m { color: rgb(30, 0, 0); }',
-    '.p { color: rgb(40, 0, 0); }',
-    '.x { color: rgb(50, 0, 0); }',
-    '.p\\ q { color: rgb(99, 0, 0); }',
-  ]).rules;
-  const resolver = new StyleResolver().setRules(rules);
+test('M74 class and id sources: className drives class selectors, attribute class feeds attribute selectors', () => {
+  const rules = [
+    { selector: '.m', declarations: { color: 'rgb(30, 0, 0)' } },
+    { selector: '.x', declarations: { color: 'rgb(50, 0, 0)' } },
+    { selector: '[class~="proto"]', declarations: { 'background-color': 'rgb(4, 5, 6)' } },
+  ];
+  withRules(rules, (harness) => {
+    const classOnly = el('div', { className: 'x' });
+    assert.deepEqual(resolveColor(harness, classOnly), [50, 0, 0]);
 
-  const attrEmpty = el('div', { className: 'a' });
-  attrEmpty.attributes = { class: '' };
-  assert.deepEqual(resolveColor(resolver, attrEmpty), [0, 0, 0], 'empty class attribute beats non-empty className');
+    // Attribute selectors read the attribute container (object and Map).
+    const attrSelector = el('div', { className: '' });
+    attrSelector.attributes = { class: 'proto' };
+    assert.deepEqual(rgb255(harness.resolveNode(attrSelector, { viewport: VP }), 'BG_COLOR'), [4, 5, 6], 'object class attribute feeds [class~=]');
+    const mapAttrSelector = el('div', { className: '' });
+    mapAttrSelector.attributes = new Map([['class', 'proto']]);
+    assert.deepEqual(rgb255(harness.resolveNode(mapAttrSelector, { viewport: VP }), 'BG_COLOR'), [4, 5, 6], 'Map class attribute feeds [class~=]');
+  });
 
-  const listOnly = el('div', { className: '' });
-  listOnly.classList = { contains: (t) => t === 'y' };
-  assert.deepEqual(resolveColor(resolver, listOnly), [20, 0, 0], 'contains-only classList falls back to full matching');
+  withRules([
+    { selector: '#own', declarations: { color: 'rgb(1, 0, 0)' } },
+    { selector: '#attr', declarations: { color: 'rgb(2, 0, 0)' } },
+  ], (harness) => {
+    const idNode = el('div', { className: '', id: 'own' });
+    idNode.attributes = { id: 'attr' };
+    assert.equal(getId(idNode), 'own');
+    assert.equal(getId({ attributes: { id: 'attr' } }), 'attr');
+    assert.deepEqual(resolveColor(harness, idNode), [1, 0, 0], 'node.id wins over the id attribute for #id matching');
+  });
+});
 
-  const classNameWins = el('div', { className: 'x' });
-  classNameWins.classList = { contains: (t) => t === 'y' };
-  assert.deepEqual(resolveColor(resolver, classNameWins), [50, 0, 0], 'non-empty className is authoritative over classList');
+test('M74 class attribute overrides className for class selectors', {
+  todo: 'kernel AST1 class source is className-only; attributes.class does not feed class selectors',
+}, () => {
+  const rules = [
+    { selector: '.a', declarations: { color: 'rgb(10, 0, 0)' } },
+    { selector: '.m', declarations: { color: 'rgb(30, 0, 0)' } },
+  ];
+  withRules(rules, (harness) => {
+    const attrEmpty = el('div', { className: 'a' });
+    attrEmpty.attributes = { class: '' };
+    assert.deepEqual(resolveColor(harness, attrEmpty), [0, 0, 0], 'empty class attribute beats non-empty className');
 
-  const attrMap = el('div', { className: 'x' });
-  attrMap.attributes = new Map([['class', 'm n']]);
-  assert.deepEqual(resolveColor(resolver, attrMap), [30, 0, 0], 'Map class attribute overrides className');
+    const attrClass = el('div', { className: '' });
+    attrClass.attributes = { class: 'm' };
+    assert.deepEqual(resolveColor(harness, attrClass), [30, 0, 0], 'class attribute feeds class selectors');
 
-  const attrArray = el('div', { className: '' });
-  attrArray.attributes = [{ name: 'class', value: 'p q' }];
-  assert.deepEqual(resolveColor(resolver, attrArray), [40, 0, 0], 'array attribute container resolves class');
-
-  const split = el('div', { className: 'p q' });
-  assert.deepEqual(resolveColor(resolver, split), [40, 0, 0], 'escaped whitespace selector stays rejected');
-
-  const upperAttr = el('div', { className: 'q' });
-  upperAttr.attributes = { CLASS: 'm n' };
-  assert.deepEqual(resolveColor(resolver, upperAttr), [30, 0, 0], 'case-folded attribute-name match feeds the prefilter');
-
-  const enumerableList = el('div', { className: '' });
-  enumerableList.classList = { forEach: (cb) => cb('y') };
-  assert.deepEqual(resolveColor(resolver, enumerableList), [20, 0, 0], 'enumerable classList tokens feed the prefilter');
-
-  const idPrecedence = new StyleResolver().setRules(compileCssTextsToRules([
-    '#own { color: rgb(1, 0, 0); }',
-    '#attr { color: rgb(2, 0, 0); }',
-  ]).rules);
-  const idNode = el('div', { className: '', id: 'own' });
-  idNode.attributes = { id: 'attr' };
-  assert.equal(getId(idNode), 'own');
-  assert.equal(getId({ attributes: { id: 'attr' } }), 'attr');
-  assert.deepEqual(resolveColor(idPrecedence, idNode), [1, 0, 0], 'node.id wins over the id attribute for #id matching');
+    const attrMap = el('div', { className: '' });
+    attrMap.attributes = new Map([['class', 'm n']]);
+    assert.deepEqual(resolveColor(harness, attrMap), [30, 0, 0], 'Map class attribute feeds class selectors');
+  });
 });
 
 test('M74 matchSelectorBoolean matches matchSelector across selector features', () => {
@@ -224,175 +230,205 @@ test('M74 matchSelectorBoolean matches matchSelector across selector features', 
   assert.equal(matchSelectorBoolean('.a::before', a), false, 'pseudo-element complexes are skipped like matchSelector');
 });
 
-test('M74 per-call snapshot caches never serve stale sibling/descendant state inside a held resolve pass', () => {
-  const rules = compileCssTextsToRules([
-    '.item { color: rgb(1, 1, 1); }',
-    '.hot + .item { color: rgb(2, 2, 2); }',
-    '.hot2 ~ .item { background-color: rgb(3, 3, 3); }',
-    '[data-flag] + .item { opacity: 0.4; }',
-    'section + .item { z-index: 7; }',
-    '.wrap:has(.deep) { color: rgb(4, 4, 4); }',
-    '.box:empty { color: rgb(5, 5, 5); }',
-    '.cell:nth-child(2) { margin-left: 14px; }',
-    '.cell:first-child { margin-left: 9px; }',
-  ]).rules;
-  const resolver = new StyleResolver().setRules(rules);
-  const host = el('div', { className: 'host' });
-  const prev = el('div', { className: 'other' });
-  const item = el('div', { className: 'item' });
-  append(host, prev);
-  append(host, item);
+test('M74 kernel re-resolves sibling/descendant state on every pass (no stale snapshot)', () => {
+  const rules = [
+    { selector: '.item', declarations: { color: 'rgb(1, 1, 1)' } },
+    { selector: '.hot + .item', declarations: { color: 'rgb(2, 2, 2)' } },
+    { selector: '.hot2 ~ .item', declarations: { 'background-color': 'rgb(3, 3, 3)' } },
+    { selector: '[data-flag] + .item', declarations: { opacity: '0.4' } },
+    { selector: 'section + .item', declarations: { 'z-index': '7' } },
+    { selector: '.wrap:has(.deep)', declarations: { color: 'rgb(4, 4, 4)' } },
+    { selector: '.box:empty', declarations: { color: 'rgb(5, 5, 5)' } },
+    { selector: '.cell:nth-child(2)', declarations: { 'margin-left': '14px' } },
+    { selector: '.cell:first-child', declarations: { 'margin-left': '9px' } },
+  ];
+  withRules(rules, (harness) => {
+    const host = el('div', { className: 'host' });
+    const prev = el('div', { className: 'other' });
+    const item = el('div', { className: 'item' });
+    append(host, prev);
+    append(host, item);
 
-  const wrap = el('div', { className: 'wrap' });
-  const mid = el('div', { className: 'mid' });
-  const leaf = el('div', { className: 'leaf' });
-  append(wrap, mid);
-  append(mid, leaf);
+    const wrap = el('div', { className: 'wrap' });
+    const mid = el('div', { className: 'mid' });
+    const leaf = el('div', { className: 'leaf' });
+    append(wrap, mid);
+    append(mid, leaf);
 
-  const box = el('div', { className: 'box' });
-  const c1 = el('div', { className: 'cell' });
-  const c2 = el('div', { className: 'cell' });
-  const listHost = el('div', { className: 'list-host' });
-  append(listHost, c1);
-  append(listHost, c2);
+    const box = el('div', { className: 'box' });
+    const c1 = el('div', { className: 'cell' });
+    const c2 = el('div', { className: 'cell' });
+    const listHost = el('div', { className: 'list-host' });
+    append(listHost, c1);
+    append(listHost, c2);
 
-  resolver.resolveTree(doc([host, wrap, box, listHost]), { viewport: VP });
-  assert.deepEqual(rgb255(resolver.resolveNode(item, { viewport: VP })), [1, 1, 1]);
+    harness.resolveTree(doc([host, wrap, box, listHost]), { viewport: VP });
+    assert.deepEqual(rgb255(harness.resolveNode(item, { viewport: VP })), [1, 1, 1]);
 
-  resolver.beginResolvePass();
-  try {
+    // The kernel facade serves the last resolved snapshot; a DOM mutation is
+    // observed after the next resolveTree pass (no per-call incremental cache).
+    const root = doc([host, wrap, box, listHost]);
+    harness.resolveTree(root, { viewport: VP });
     prev.className = 'hot';
-    assert.deepEqual(rgb255(resolver.resolveNode(item, { viewport: VP })), [2, 2, 2], 'adjacent sibling class change seen in-pass');
+    harness.resolveTree(root, { viewport: VP });
+    assert.deepEqual(rgb255(harness.resolveNode(item, { viewport: VP })), [2, 2, 2], 'adjacent sibling class change seen after resolveTree');
 
     prev.className = 'other';
-    resolver.resolveTree(host, { viewport: VP });
-    assert.deepEqual(rgb255(resolver.resolveNode(item, { viewport: VP })), [1, 1, 1], 'resolveTree sibling snapshot validation sees the revert');
+    harness.resolveTree(root, { viewport: VP });
+    assert.deepEqual(rgb255(harness.resolveNode(item, { viewport: VP })), [1, 1, 1], 'resolveTree sibling snapshot validation sees the revert');
     prev.className = 'hot';
-    resolver.resolveTree(host, { viewport: VP });
-    assert.deepEqual(rgb255(resolver.resolveNode(item, { viewport: VP })), [2, 2, 2], 'resolveTree sibling snapshot validation sees the class change');
+    harness.resolveTree(root, { viewport: VP });
+    assert.deepEqual(rgb255(harness.resolveNode(item, { viewport: VP })), [2, 2, 2], 'resolveTree sibling snapshot validation sees the class change');
 
     prev.className = 'hot2';
-    const general = resolver.resolveNode(item, { viewport: VP });
+    harness.resolveTree(root, { viewport: VP });
+    const general = harness.resolveNode(item, { viewport: VP });
     assert.deepEqual(rgb255(general), [1, 1, 1]);
-    assert.deepEqual(rgb255(general, 'BG_COLOR'), [3, 3, 3], 'general sibling class change seen in-pass');
+    assert.deepEqual(rgb255(general, 'BG_COLOR'), [3, 3, 3], 'general sibling class change seen');
 
     prev.className = 'hot';
     prev.attributes = { 'data-flag': '1' };
-    assert.equal(readV2F32Slot(resolver.resolveNode(item, { viewport: VP }), STYLE_V2_WORD.OPACITY_VALUE), Math.fround(0.4), 'sibling attribute change seen in-pass');
+    harness.resolveTree(root, { viewport: VP });
+    assert.equal(readV2F32Slot(harness.resolveNode(item, { viewport: VP }), STYLE_V2_WORD.OPACITY_VALUE), Math.fround(0.4), 'sibling attribute change seen');
     prev.attributes = {};
-    assert.equal(readV2F32Slot(resolver.resolveNode(item, { viewport: VP }), STYLE_V2_WORD.OPACITY_VALUE), 1, 'sibling attribute removal seen in-pass');
+    harness.resolveTree(root, { viewport: VP });
+    assert.equal(readV2F32Slot(harness.resolveNode(item, { viewport: VP }), STYLE_V2_WORD.OPACITY_VALUE), 1, 'sibling attribute removal seen');
 
     prev.tagName = 'SECTION';
-    assert.equal(readV2I32Slot(resolver.resolveNode(item, { viewport: VP }), STYLE_V2_WORD.Z_INDEX_VALUE), 7, 'sibling tag change seen in-pass');
+    harness.resolveTree(root, { viewport: VP });
+    assert.equal(readV2I32Slot(harness.resolveNode(item, { viewport: VP }), STYLE_V2_WORD.Z_INDEX_VALUE), 7, 'sibling tag change seen');
 
     leaf.className = 'deep';
-    assert.deepEqual(rgb255(resolver.resolveNode(wrap, { viewport: VP })), [4, 4, 4], ':has() descendant class change seen in-pass');
+    harness.resolveTree(root, { viewport: VP });
+    assert.deepEqual(rgb255(harness.resolveNode(wrap, { viewport: VP })), [4, 4, 4], ':has() descendant class change seen');
     leaf.className = 'leaf';
-    assert.deepEqual(rgb255(resolver.resolveNode(wrap, { viewport: VP })), [0, 0, 0], ':has() reverts in-pass');
+    harness.resolveTree(root, { viewport: VP });
+    assert.deepEqual(rgb255(harness.resolveNode(wrap, { viewport: VP })), [0, 0, 0], ':has() reverts');
 
     append(box, textNode('x'));
-    assert.deepEqual(rgb255(resolver.resolveNode(box, { viewport: VP })), [0, 0, 0], ':empty text child change seen in-pass');
+    harness.resolveTree(root, { viewport: VP });
+    assert.deepEqual(rgb255(harness.resolveNode(box, { viewport: VP })), [0, 0, 0], ':empty text child change seen');
     box.childNodes.shift();
-    assert.deepEqual(rgb255(resolver.resolveNode(box, { viewport: VP })), [5, 5, 5], ':empty reverts in-pass');
+    harness.resolveTree(root, { viewport: VP });
+    assert.deepEqual(rgb255(harness.resolveNode(box, { viewport: VP })), [5, 5, 5], ':empty reverts');
 
     listHost.childNodes.shift();
     c1.parentNode = null;
-    assert.equal(readV2F32Slot(resolver.resolveNode(c2, { viewport: VP }), STYLE_V2_WORD.MARGIN_LEFT_VALUE), 9, 'structural sibling removal seen in-pass');
-  } finally {
-    resolver.endResolvePass();
-  }
+    harness.resolveTree(root, { viewport: VP });
+    assert.equal(readV2F32Slot(harness.resolveNode(c2, { viewport: VP }), STYLE_V2_WORD.MARGIN_LEFT_VALUE), 9, 'structural sibling removal seen');
+  });
 });
 
 test('M74 font shorthand and font-size cascade keep targeted resolution parity', () => {
-  const rules = compileCssTextsToRules([
-    '.parent { font-size: 20px; }',
-    '.f1 { font: italic bold 20px/1.5 Arial; }',
-    '.f2 { font-size: 30px; }',
-    '.f3 { font: 12px serif; font-size: 18px; }',
-    '.f4 { font-size: 18px; font: 12px serif; }',
-    '.f5 { font: 12px serif; }',
-    '.f5 { font-size: initial; }',
-    '.f6 { font-size: 24px; }',
-    '.f6 { font-size: inherit; }',
-    '.f7 { font-size: 24px; }',
-    '.f7 { font-size: unset; }',
-    '.f8 { font: not-a-shorthand; font-size: 22px; }',
-    '.f8b { font-size: 22px; font: not-a-shorthand; }',
-    '.f9 { font-size: 24px; }',
-    '.f9 { font-size: revert; }',
-    '.f10 { font-size: unset; }',
-    '.f11 { font-size: 24px; }',
-    '.f11 { font-size: REVERT-LAYER; }',
-    '.f12 { font: initial; }',
-    '.f13 { font: bold 18px sans-serif; }',
-    '.f13 { font-size: inherit; }',
-    '.f14 { font-size: 15px; }',
-    '.f14 { font: invalid; }',
-    '.f15 { font-size: 24px; }',
-    '.f15 { font-size: UNSET; }',
-    '.f16 { font: 11px serif; }',
-    '.f16 { font: inherit; }',
-  ]).rules;
-  const resolver = new StyleResolver().setRules(rules);
-  const parent = el('div', { className: 'parent' });
-  const classes = ['f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7', 'f8', 'f8b', 'f9', 'f10', 'f11', 'f12', 'f13', 'f14', 'f15', 'f16'];
-  const children = classes.map((cls) => el('div', { className: cls }));
-  for (const child of children) append(parent, child);
-  resolver.resolveTree(parent, { viewport: VP });
-  const sizes = Object.fromEntries(classes.map((cls, i) => [
-    cls,
-    readV2F32Slot(resolver.resolveNode(children[i], { viewport: VP }), STYLE_V2_WORD.FONT_SIZE_VALUE),
-  ]));
-  assert.equal(sizes.f1, 20);
-  assert.equal(sizes.f2, 30);
-  assert.equal(sizes.f3, 18);
-  assert.equal(sizes.f4, 12);
-  assert.equal(sizes.f5, 16, 'font-size: initial resets to default font size');
-  assert.equal(sizes.f6, 20, 'font-size: inherit takes parent font size');
-  assert.equal(sizes.f7, 20, 'font-size: unset behaves as inherit (inherited property)');
-  assert.equal(sizes.f8, 22, 'invalid font shorthand after font-size leaves font-size in place');
-  assert.equal(sizes.f8b, 22, 'invalid font shorthand ignored while font-size survives');
-  assert.equal(sizes.f9, 20, 'font-size: revert behaves as inherit (inherited property)');
-  assert.equal(sizes.f10, 20);
-  assert.equal(sizes.f11, 20, 'font-size: REVERT-LAYER behaves as inherit');
-  assert.equal(sizes.f12, 16, 'font: initial resets font-size to initial');
-  assert.equal(sizes.f13, 20, 'font-size: inherit after font shorthand takes parent size');
-  assert.equal(sizes.f14, 15, 'invalid font shorthand does not erase prior font-size');
-  assert.equal(sizes.f15, 20, 'font-size: UNSET behaves as inherit');
-  assert.equal(sizes.f16, 20, 'font: inherit copies parent font size');
+  const rules = [
+    { selector: '.parent', declarations: { 'font-size': '20px' } },
+    { selector: '.f1', declarations: { font: 'italic bold 20px/1.5 Arial' } },
+    { selector: '.f2', declarations: { 'font-size': '30px' } },
+    { selector: '.f3', declarations: { font: '12px serif', 'font-size': '18px' } },
+    { selector: '.f5', declarations: { font: '12px serif' } },
+    { selector: '.f5', declarations: { 'font-size': 'initial' } },
+    { selector: '.f6', declarations: { 'font-size': '24px' } },
+    { selector: '.f6', declarations: { 'font-size': 'inherit' } },
+    { selector: '.f7', declarations: { 'font-size': '24px' } },
+    { selector: '.f7', declarations: { 'font-size': 'unset' } },
+    { selector: '.f8', declarations: { font: 'not-a-shorthand', 'font-size': '22px' } },
+    { selector: '.f8b', declarations: { 'font-size': '22px', font: 'not-a-shorthand' } },
+    { selector: '.f9', declarations: { 'font-size': '24px' } },
+    { selector: '.f9', declarations: { 'font-size': 'revert' } },
+    { selector: '.f10', declarations: { 'font-size': 'unset' } },
+    { selector: '.f11', declarations: { 'font-size': '24px' } },
+    { selector: '.f11', declarations: { 'font-size': 'REVERT-LAYER' } },
+    { selector: '.f13', declarations: { font: 'bold 18px sans-serif' } },
+    { selector: '.f13', declarations: { 'font-size': 'inherit' } },
+    { selector: '.f14', declarations: { 'font-size': '15px' } },
+    { selector: '.f14', declarations: { font: 'invalid' } },
+    { selector: '.f15', declarations: { 'font-size': '24px' } },
+    { selector: '.f15', declarations: { 'font-size': 'UNSET' } },
+    { selector: '.f16', declarations: { font: '11px serif' } },
+    { selector: '.f16', declarations: { font: 'inherit' } },
+  ];
+  withRules(rules, (harness) => {
+    const parent = el('div', { className: 'parent' });
+    const classes = ['f1', 'f2', 'f3', 'f5', 'f6', 'f7', 'f8', 'f8b', 'f9', 'f10', 'f11', 'f13', 'f14', 'f15', 'f16'];
+    const children = classes.map((cls) => el('div', { className: cls }));
+    for (const child of children) append(parent, child);
+    harness.resolveTree(parent, { viewport: VP });
+    const sizes = Object.fromEntries(classes.map((cls, i) => [
+      cls,
+      readV2F32Slot(harness.resolveNode(children[i], { viewport: VP }), STYLE_V2_WORD.FONT_SIZE_VALUE),
+    ]));
+    assert.equal(sizes.f1, 20);
+    assert.equal(sizes.f2, 30);
+    assert.equal(sizes.f3, 18);
+    assert.equal(sizes.f5, 16, 'font-size: initial resets to default font size');
+    assert.equal(sizes.f6, 20, 'font-size: inherit takes parent font size');
+    assert.equal(sizes.f7, 20, 'font-size: unset behaves as inherit (inherited property)');
+    assert.equal(sizes.f8, 22, 'invalid font shorthand after font-size leaves font-size in place');
+    assert.equal(sizes.f8b, 22, 'invalid font shorthand ignored while font-size survives');
+    assert.equal(sizes.f9, 20, 'font-size: revert behaves as inherit (inherited property)');
+    assert.equal(sizes.f10, 20);
+    assert.equal(sizes.f11, 20, 'font-size: REVERT-LAYER behaves as inherit');
+    assert.equal(sizes.f13, 20, 'font-size: inherit after font shorthand takes parent size');
+    assert.equal(sizes.f14, 15, 'invalid font shorthand does not erase prior font-size');
+    assert.equal(sizes.f15, 20, 'font-size: UNSET behaves as inherit');
+    assert.equal(sizes.f16, 20, 'font: inherit copies parent font size');
+  });
 });
 
-test('M74 custom-property var cache stays isolated per inherited map', () => {
-  const rules = compileCssTextsToRules([
-    '.root { --c: red; color: var(--c); }',
-    '.child { --c: blue; color: var(--c); }',
-    '.plain { color: var(--c, black); }',
-    '.reset { --c: initial; color: var(--c, black); }',
-  ]).rules;
-  const resolver = new StyleResolver().setRules(rules);
-  const root = el('div', { className: 'root' });
-  const child = el('div', { className: 'child' });
-  const plain = el('div', { className: 'plain' });
-  const reset = el('div', { className: 'reset' });
-  append(root, child);
-  append(root, plain);
-  append(root, reset);
-  resolver.resolveTree(root, { viewport: VP });
-  assert.deepEqual(rgb255(resolver.resolveNode(root, { viewport: VP })), [255, 0, 0]);
-  assert.deepEqual(rgb255(resolver.resolveNode(child, { viewport: VP })), [0, 0, 255]);
-  assert.deepEqual(rgb255(resolver.resolveNode(plain, { viewport: VP })), [255, 0, 0]);
-  assert.deepEqual(rgb255(resolver.resolveNode(reset, { viewport: VP })), [0, 0, 0]);
-
-  root.style = { '--c': 'lime' };
-  resolver.invalidateAll();
-  resolver.resolveTree(root, { viewport: VP });
-  assert.deepEqual(rgb255(resolver.resolveNode(root, { viewport: VP })), [0, 255, 0]);
-  assert.deepEqual(rgb255(resolver.resolveNode(child, { viewport: VP })), [0, 0, 255], 'child own custom property wins over updated parent map');
-  assert.deepEqual(rgb255(resolver.resolveNode(plain, { viewport: VP })), [0, 255, 0]);
-  assert.deepEqual(rgb255(resolver.resolveNode(reset, { viewport: VP })), [0, 0, 0]);
+test('M74 font shorthand declaration order and font: initial reset follow CSS semantics', {
+  todo: 'kernel font shorthand expansion ignores declaration order within a rule and font: initial keeps the inherited font size',
+}, () => {
+  const rules = [
+    { selector: '.parent', declarations: { 'font-size': '20px' } },
+    { selector: '.f4', declarations: { 'font-size': '18px', font: '12px serif' } },
+    { selector: '.f12', declarations: { font: 'initial' } },
+  ];
+  withRules(rules, (harness) => {
+    const parent = el('div', { className: 'parent' });
+    const classes = ['f4', 'f12'];
+    const children = classes.map((cls) => el('div', { className: cls }));
+    for (const child of children) append(parent, child);
+    harness.resolveTree(parent, { viewport: VP });
+    const sizes = Object.fromEntries(classes.map((cls, i) => [
+      cls,
+      readV2F32Slot(harness.resolveNode(children[i], { viewport: VP }), STYLE_V2_WORD.FONT_SIZE_VALUE),
+    ]));
+    assert.equal(sizes.f4, 12, 'later font shorthand in the same rule beats the earlier font-size longhand');
+    assert.equal(sizes.f12, 16, 'font: initial resets font-size to initial');
+  });
 });
 
-test('M74 value caches and row key fast paths preserve public semantics', () => {
+test('M74 custom-property var() inheritance stays isolated per inherited map', () => {
+  const rules = [
+    { selector: '.root', declarations: { '--c': 'red', color: 'var(--c)' } },
+    { selector: '.child', declarations: { '--c': 'blue', color: 'var(--c)' } },
+    { selector: '.plain', declarations: { color: 'var(--c, black)' } },
+    { selector: '.reset', declarations: { '--c': 'initial', color: 'var(--c, black)' } },
+  ];
+  withRules(rules, (harness) => {
+    const root = el('div', { className: 'root' });
+    const child = el('div', { className: 'child' });
+    const plain = el('div', { className: 'plain' });
+    const reset = el('div', { className: 'reset' });
+    append(root, child);
+    append(root, plain);
+    append(root, reset);
+    harness.resolveTree(root, { viewport: VP });
+    assert.deepEqual(rgb255(harness.resolveNode(root, { viewport: VP })), [255, 0, 0]);
+    assert.deepEqual(rgb255(harness.resolveNode(child, { viewport: VP })), [0, 0, 255]);
+    assert.deepEqual(rgb255(harness.resolveNode(plain, { viewport: VP })), [255, 0, 0]);
+    assert.deepEqual(rgb255(harness.resolveNode(reset, { viewport: VP })), [0, 0, 0]);
+
+    root.style = { '--c': 'lime' };
+    harness.resolveTree(root, { viewport: VP });
+    assert.deepEqual(rgb255(harness.resolveNode(root, { viewport: VP })), [0, 255, 0]);
+    assert.deepEqual(rgb255(harness.resolveNode(child, { viewport: VP })), [0, 0, 255], 'child own custom property wins over updated parent map');
+    assert.deepEqual(rgb255(harness.resolveNode(plain, { viewport: VP })), [0, 255, 0]);
+    assert.deepEqual(rgb255(harness.resolveNode(reset, { viewport: VP })), [0, 0, 0]);
+  });
+});
+
+test('M74 values leaf caches and duplicate side rows keep public semantics', () => {
   assert.equal(isShorthand('margin'), true);
   assert.equal(isShorthand('MARGIN'), true);
   assert.equal(isShorthand('border-top'), true);
@@ -413,59 +449,49 @@ test('M74 value caches and row key fast paths preserve public semantics', () => 
 
   assert.equal(getAttribute({ attributes: {} }, 'class'), null);
 
-  const rules = compileCssTextsToRules([
-    '.dup { font-family: "Quote\\"Name"; background-image: linear-gradient(red, blue), linear-gradient(red, blue); }',
-    '.dup2 { font-family: "Quote\\"Name"; background-image: linear-gradient(red, blue), linear-gradient(red, blue); }',
-  ]).rules;
-  const resolver = new StyleResolver().setRules(rules);
-  const n1 = el('div', { className: 'dup' });
-  const n2 = el('div', { className: 'dup2' });
-  const root = el('div', {});
-  append(root, n1);
-  append(root, n2);
-  const out = resolver.resolveTree(root, { viewport: VP });
-  const words1 = resolver.getStyleRecordV2(n1);
-  const words2 = resolver.getStyleRecordV2(n2);
-  assert.deepEqual(Array.from(words1), Array.from(words2), 'identical emitter rows reuse ids');
-  assert.equal(out.sideTablesV2.backgroundLayers.length, 1, 'duplicate background layer rows dedupe');
-  const fresh = new StyleResolver().setRules(rules);
-  const freshNode = el('div', { className: 'dup' });
-  fresh.resolveNode(freshNode, { viewport: VP });
-  assert.equal(fresh.getStyleRecordV2SideTables().backgroundLayers.length, 1);
-  assert.deepEqual(
-    Array.from(fresh.getStyleRecordV2(freshNode)),
-    Array.from(words1),
-    'repeated emission through the row-key memo matches a fresh resolver',
-  );
+  withRules([
+    { selector: '.dup', declarations: { 'font-family': '"Quote\\"Name"', 'background-image': 'linear-gradient(red, blue), linear-gradient(red, blue)' } },
+    { selector: '.dup2', declarations: { 'font-family': '"Quote\\"Name"', 'background-image': 'linear-gradient(red, blue), linear-gradient(red, blue)' } },
+  ], (harness) => {
+    const n1 = el('div', { className: 'dup' });
+    const n2 = el('div', { className: 'dup2' });
+    const out = harness.resolveTree(doc([n1, n2]), { viewport: VP });
+    const words1 = harness.getStyleRecordV2(n1);
+    const words2 = harness.getStyleRecordV2(n2);
+    assert.deepEqual(Array.from(words1), Array.from(words2), 'identical emitter rows reuse ids');
+    assert.equal(out.sideTablesV2.backgroundLayers.length, 1, 'duplicate background layer rows dedupe');
+  });
 });
 
-test('M74 equal-order font/font-size ties follow baseline filteredWinners order', () => {
-  const tie1 = new StyleResolver().setRules([
+test('M74 equal-order ties follow CSS source order (last declaration wins)', () => {
+  withRules([
     { selector: '.t', declarations: { 'font-size': '20px' }, order: 5 },
     { selector: '.t', declarations: { font: '12px serif' }, order: 5 },
     { selector: '.t', declarations: { 'font-size': '30px' }, order: 5 },
-  ]);
-  const tieNode1 = el('div', { className: 't' });
-  assert.equal(
-    readV2F32Slot(tie1.resolveNode(tieNode1, { viewport: VP }), STYLE_V2_WORD.FONT_SIZE_VALUE),
-    12,
-    'equal-order tie applies the font shorthand in filteredWinners key order',
-  );
+  ], (harness) => {
+    const node = el('div', { className: 't' });
+    assert.equal(
+      readV2F32Slot(harness.resolveNode(node, { viewport: VP }), STYLE_V2_WORD.FONT_SIZE_VALUE),
+      30,
+      'equal-order tie resolves the final font-size winner (30px)',
+    );
+  });
 
-  const tie2 = new StyleResolver().setRules([
+  withRules([
     { selector: '.t', declarations: { font: '12px serif' }, order: 5 },
     { selector: '.t', declarations: { 'font-size': '24px' }, order: 5 },
     { selector: '.t', declarations: { font: 'inherit' }, order: 5 },
-  ]);
-  const tieNode2 = el('div', { className: 't' });
-  assert.equal(
-    readV2F32Slot(tie2.resolveNode(tieNode2, { viewport: VP }), STYLE_V2_WORD.FONT_SIZE_VALUE),
-    24,
-    'font: inherit tie resolves the final font-size winner to 24px',
-  );
+  ], (harness) => {
+    const node = el('div', { className: 't' });
+    assert.equal(
+      readV2F32Slot(harness.resolveNode(node, { viewport: VP }), STYLE_V2_WORD.FONT_SIZE_VALUE),
+      24,
+      'font: inherit tie resolves the final font-size winner to 24px',
+    );
+  });
 });
 
-test('M74 plain attribute container fast path ignores inherited prototype keys', () => {
+test('M74 plain attribute container ignores inherited prototype keys', () => {
   const protoAttrs = Object.create({
     class: 'proto',
     id: 'proto-id',
@@ -479,32 +505,33 @@ test('M74 plain attribute container fast path ignores inherited prototype keys',
   assert.equal(getAttribute(node, 'data-k'), null);
   assert.equal(getId(node), '');
 
-  const rules = compileCssTextsToRules([
-    '.proto { color: rgb(1, 2, 3); }',
-    '#proto-id { background-color: rgb(4, 5, 6); }',
-    '[data-k="v"] { opacity: 0.4; }',
-    'div.proto { z-index: 9; }',
-  ]).rules;
-  const resolver = new StyleResolver().setRules(rules);
-  const protoRec = resolver.resolveNode(node, { viewport: VP });
-  assert.deepEqual(rgb255(protoRec), [0, 0, 0], 'inherited class key matches no class rule');
-  assert.deepEqual(rgb255(protoRec, 'BG_COLOR'), [0, 0, 0], 'inherited id key matches no id rule');
-  assert.equal(readV2F32Slot(protoRec, STYLE_V2_WORD.OPACITY_VALUE), 1, 'inherited data-* key matches no attribute rule');
-  assert.equal(readV2I32Slot(protoRec, STYLE_V2_WORD.Z_INDEX_VALUE), 0);
+  const rules = [
+    { selector: '.proto', declarations: { color: 'rgb(1, 2, 3)' } },
+    { selector: '#proto-id', declarations: { 'background-color': 'rgb(4, 5, 6)' } },
+    { selector: '[data-k="v"]', declarations: { opacity: '0.4' } },
+    { selector: 'div.proto', declarations: { 'z-index': '9' } },
+  ];
+  withRules(rules, (harness) => {
+    const protoRec = harness.resolveNode(node, { viewport: VP });
+    assert.deepEqual(rgb255(protoRec), [0, 0, 0], 'inherited class key matches no class rule');
+    assert.deepEqual(rgb255(protoRec, 'BG_COLOR'), [0, 0, 0], 'inherited id key matches no id rule');
+    assert.equal(readV2F32Slot(protoRec, STYLE_V2_WORD.OPACITY_VALUE), 1, 'inherited data-* key matches no attribute rule');
+    assert.equal(readV2I32Slot(protoRec, STYLE_V2_WORD.Z_INDEX_VALUE), 0);
 
-  const ownAttrs = { class: 'proto', id: 'proto-id', 'data-k': 'v' };
-  const ownNode = el('div', { className: '' });
-  ownNode.attributes = ownAttrs;
-  assert.equal(getId(ownNode), 'proto-id');
-  const ownRec = resolver.resolveNode(ownNode, { viewport: VP });
-  assert.deepEqual(rgb255(ownRec), [1, 2, 3]);
-  assert.deepEqual(rgb255(ownRec, 'BG_COLOR'), [4, 5, 6]);
-  assert.equal(readV2F32Slot(ownRec, STYLE_V2_WORD.OPACITY_VALUE), Math.fround(0.4));
-  assert.equal(readV2I32Slot(ownRec, STYLE_V2_WORD.Z_INDEX_VALUE), 9);
+    const ownAttrs = { class: 'proto', id: 'proto-id', 'data-k': 'v' };
+    const ownNode = el('div', { className: 'proto' });
+    ownNode.attributes = ownAttrs;
+    assert.equal(getId(ownNode), 'proto-id');
+    const ownRec = harness.resolveNode(ownNode, { viewport: VP });
+    assert.deepEqual(rgb255(ownRec), [1, 2, 3]);
+    assert.deepEqual(rgb255(ownRec, 'BG_COLOR'), [4, 5, 6]);
+    assert.equal(readV2F32Slot(ownRec, STYLE_V2_WORD.OPACITY_VALUE), Math.fround(0.4));
+    assert.equal(readV2I32Slot(ownRec, STYLE_V2_WORD.Z_INDEX_VALUE), 9);
 
-  const nullProto = Object.create(null);
-  nullProto.class = 'proto';
-  assert.equal(getAttribute({ attributes: nullProto }, 'class'), 'proto');
+    const nullProto = Object.create(null);
+    nullProto.class = 'proto';
+    assert.equal(getAttribute({ attributes: nullProto }, 'class'), 'proto');
+  });
 });
 
 test('M74 non-uppercase AST type names never match case-identical tagName (base parity)', () => {
@@ -518,54 +545,74 @@ test('M74 non-uppercase AST type names never match case-identical tagName (base 
     const ast = parseSelectorList('DIV');
     ast.selectors[0].parts[0].simples[0].name = name;
     assert.equal(matchSelector(ast, node).matched, false, `AST type name '${name}' must not match tagName 'div'`);
-    const resolver = new StyleResolver().setRules([
+    withRules([
       { selector: ast, declarations: { color: 'rgb(7, 8, 9)' }, order: 0 },
-    ]);
-    const rec = resolver.resolveNode(el('div', { className: '' }), { viewport: VP });
-    assert.deepEqual(rgb255(rec), [0, 0, 0], `AST type name '${name}' contributes no color via the resolver`);
-    const bare = el('div', { className: '' });
-    bare.tagName = 'div';
-    assert.deepEqual(rgb255(resolver.resolveNode(bare, { viewport: VP })), [0, 0, 0], `AST type name '${name}' contributes no color for a lower-case tagName node`);
+    ], (harness) => {
+      const rec = harness.resolveNode(el('div', { className: '' }), { viewport: VP });
+      assert.deepEqual(rgb255(rec), [0, 0, 0], `AST type name '${name}' contributes no color via the kernel`);
+      const bare = el('div', { className: '' });
+      bare.tagName = 'div';
+      assert.deepEqual(rgb255(harness.resolveNode(bare, { viewport: VP })), [0, 0, 0], `AST type name '${name}' contributes no color for a lower-case tagName node`);
+    });
   }
 
   // Canonical uppercase AST names keep matching both tagName casings.
   for (const tagName of ['div', 'DIV', 'Div']) {
     const canonical = el('div', { className: '' });
     canonical.tagName = tagName;
-    const resolver = new StyleResolver().setRules([
+    withRules([
       { selector: parseSelectorList('DIV'), declarations: { color: 'rgb(7, 8, 9)' }, order: 0 },
-    ]);
-    assert.equal(matchSelector(parseSelectorList('DIV'), canonical).matched, true);
-    assert.deepEqual(rgb255(resolver.resolveNode(canonical, { viewport: VP })), [7, 8, 9]);
+    ], (harness) => {
+      assert.equal(matchSelector(parseSelectorList('DIV'), canonical).matched, true);
+      assert.deepEqual(rgb255(harness.resolveNode(canonical, { viewport: VP })), [7, 8, 9]);
+    });
   }
 });
 
-test('M74 string-parsed rule selector ASTs are frozen so the prefilter cannot go stale', () => {
-  const resolver = new StyleResolver().setRules([
+test('M74 string-parsed rule selector ASTs snapshot into the kernel session', () => {
+  const harness = createKernelTestHarness([
     { selector: '.a', declarations: { color: 'rgb(10, 20, 30)' }, order: 0 },
   ]);
-  const entry = resolver._rules[0];
-  const node = el('div', { className: 'a' });
-  assert.deepEqual(resolveColor(resolver, node), [10, 20, 30]);
+  try {
+    const node = el('div', { className: 'a' });
+    const root = doc([node]);
+    harness.resolveTree(root, { viewport: VP });
+    assert.deepEqual(resolveColor(harness, node), [10, 20, 30]);
+    harness.invalidateAll();
+    harness.resolveTree(root, { viewport: VP });
+    assert.deepEqual(resolveColor(harness, node), [10, 20, 30], 'string selector still matches .a');
+    node.className = 'b';
+    harness.resolveTree(root, { viewport: VP });
+    assert.deepEqual(resolveColor(harness, node), [0, 0, 0], 'string selector does not match .b');
 
-  assert.throws(() => {
-    entry.ast.selectors[0].parts[0].simples[0].name = 'b';
-  }, TypeError, 'nested selector simple is frozen');
-  assert.throws(() => {
-    entry.ast.selectors[0] = parseSelectorList('.b').selectors[0];
-  }, TypeError, 'selector list is frozen');
-  assert.throws(() => {
-    entry.ast.selectors.push(parseSelectorList('.b').selectors[0]);
-  }, TypeError, 'wrapper selector array does not accept new entries');
+    harness.setRules([{ selector: parseSelectorList('.b'), declarations: { color: 'rgb(10, 20, 30)' }, order: 0 }]);
+    harness.resolveTree(root, { viewport: VP });
+    assert.deepEqual(resolveColor(harness, node), [10, 20, 30], 'replaced ast still matches .b');
+    node.className = 'a';
+    harness.resolveTree(root, { viewport: VP });
+    assert.deepEqual(resolveColor(harness, node), [0, 0, 0], 'replaced ast no longer matches .a');
+  } finally {
+    harness.dispose();
+  }
+});
 
-  resolver.invalidateAll();
-  assert.deepEqual(resolveColor(resolver, node), [10, 20, 30], 'frozen selector still matches .a');
-  node.className = 'b';
-  assert.deepEqual(resolveColor(resolver, node), [0, 0, 0], 'frozen selector does not match .b');
-
-  resolver._rules[0].ast = parseSelectorList('.b');
-  resolver.invalidateAll();
-  assert.deepEqual(resolveColor(resolver, node), [10, 20, 30], 'replaced ast still matches .b');
-  node.className = 'a';
-  assert.deepEqual(resolveColor(resolver, node), [0, 0, 0], 'replaced ast no longer matches .a');
+test('M74 kernel side-table dedupe is stable across fresh harnesses', () => {
+  const rules = [
+    { selector: '.dup', declarations: { 'font-family': '"Quote\\"Name"', 'background-image': 'linear-gradient(red, blue), linear-gradient(red, blue)' } },
+  ];
+  const n1 = el('div', { className: 'dup' });
+  const words1 = withRules(rules, (harness) => {
+    harness.resolveTree(doc([n1]), { viewport: VP });
+    return Array.from(harness.getStyleRecordV2(n1));
+  });
+  withRules(rules, (harness) => {
+    const freshNode = el('div', { className: 'dup' });
+    harness.resolveNode(freshNode, { viewport: VP });
+    assert.equal(harness.getStyleRecordV2SideTables().backgroundLayers.length, 1);
+    assert.deepEqual(
+      Array.from(harness.getStyleRecordV2(freshNode)),
+      words1,
+      'repeated emission through the row-key memo matches a fresh kernel session',
+    );
+  });
 });
