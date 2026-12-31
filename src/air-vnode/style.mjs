@@ -1013,25 +1013,31 @@ export class VStyleDeclaration {
     return this._entries.map((e) => [e[0], e[1], e[2]]);
   }
   _replaceEntries(entries) {
-    // M539：绑定 inline core provider 时，属性路径 / cloneNode 的整块替换同样
-    // 委托 Rust inline kernel：把 [name,value,prio] 三元组序列化为声明文本交
-    // adapter.parseCssText（shorthand 展开与长手校验全部由内核完成；typed
-    // InlineCoreAdapterError 直接冒泡，不回退 JS）。与 legacy 路径一致：不触发
-    // _onChange。未绑定 provider 时走下方原 JS 循环（逐字不变）。
+    // M539：绑定 inline core provider 时，属性路径 / cloneNode 的整块替换逐条
+    // 交 Rust inline kernel 的 expandNewProperty（shorthand 展开与长手校验由内核
+    // 完成；typed InlineCoreAdapterError 直接冒泡，不回退 JS）。绝不把已存
+    // [name,value,prio] 三元组拼回 CSS 文本再解析：存储值可合法含 `!important`
+    // 文本、`;`、注释、未闭合引号或尾反斜杠（自定义/未知属性原样存储），文本
+    // 往返会截断值、伪造优先级或吞掉后续声明（cloneNode 数据完整性）。返回的
+    // 三元组按下方 legacy 位置合并规则落入 next（同名原位覆盖，否则追加），
+    // 与 legacy 一致不触发 _onChange。未绑定 provider 时走下方原 JS 循环。
     const adapter = resolveInlineCoreAdapter();
     if (adapter) {
-      let text = '';
+      const next = [];
       for (const e of entries || []) {
         if (!e) continue;
         const name = e[0];
-        if (name == null) continue;
-        const value = e[1] == null ? '' : String(e[1]);
-        const rawPrio = String(e[2] == null ? '' : e[2]).trim().toLowerCase();
-        const prio = rawPrio.startsWith('!') ? rawPrio.slice(1).trim() : rawPrio;
-        const important = prio === 'important';
-        text += `${text ? '; ' : ''}${styleNameToKebab(name)}: ${value}${important ? ' !important' : ''}`;
+        if (typeof name !== 'string' || name === '') continue;
+        const v = String(e[1] == null ? '' : e[1]).trim();
+        if (v === '') continue;
+        const res = adapter.expandNewProperty(name, v, normalizePriority(e[2]));
+        if (res.invalid) continue;
+        for (const x of res.entries) {
+          const at = next.findIndex((y) => y[0] === x[0]);
+          if (at >= 0) next[at] = x; else next.push(x);
+        }
       }
-      this._entries = adapter.parseCssText(text);
+      this._entries = next;
       return;
     }
     // 属性路径（setAttribute('style')）与克隆走这里：shorthand 条目在此展开，
