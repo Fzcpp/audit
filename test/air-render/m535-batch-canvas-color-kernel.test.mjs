@@ -44,7 +44,6 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { parseColor as parseCanonicalColor } from '../../src/air-style/values.mjs';
 
 const WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
@@ -98,35 +97,39 @@ function bindProvider(provider) {
   return () => setValueCoreAdapterProvider(previous);
 }
 
-const COLOR_TOKENS = [
-  '#ff8800',
-  '#f80',
-  '#aabbccdd',
-  '#0f8',
-  'rgb(10, 20, 30)',
-  'rgba(255, 0, 0, 0.25)',
-  'rgb(10 20 30 / 50%)',
-  'hsl(120 50% 50%)',
-  'hsl(120, 50%, 50%)',
-  'hsla(200, 60%, 40%, 0.5)',
-  'hwb(120 20% 30%)',
-  'red',
-  'rebeccapurple',
-  'goldenrod',
-  'aliceblue',
-  'transparent',
-  'rgb(300,-5,20)',
-  'slategray',
+// Hand-verified CSS Color 4 spec literals (f32 tolerance 1e-5). Each entry is
+// [css, r, g, b, a]; named colors use their standard CSS Color 4 sRGB values
+// (goldenrod #DAA520, aliceblue #F0F8FF, slategray #708090,
+// rebeccapurple #663399) and rgb() channels divide by 255.
+const COLOR_TOKEN_SPEC = [
+  ['#ff8800', 1, 136 / 255, 0, 1],
+  ['#f80', 1, 136 / 255, 0, 1],
+  ['#aabbccdd', 170 / 255, 187 / 255, 204 / 255, 221 / 255],
+  ['#0f8', 0, 1, 136 / 255, 1],
+  ['rgb(10, 20, 30)', 10 / 255, 20 / 255, 30 / 255, 1],
+  ['rgba(255, 0, 0, 0.25)', 1, 0, 0, 0.25],
+  ['rgb(10 20 30 / 50%)', 10 / 255, 20 / 255, 30 / 255, 0.5],
+  ['hsl(120 50% 50%)', 0.25, 0.75, 0.25, 1],
+  ['hsl(120, 50%, 50%)', 0.25, 0.75, 0.25, 1],
+  ['hsla(200, 60%, 40%, 0.5)', 0.16, 0.48, 0.64, 0.5],
+  ['hwb(120 20% 30%)', 0.2, 0.7, 0.2, 1],
+  ['red', 1, 0, 0, 1],
+  ['rebeccapurple', 0.4, 0.2, 0.6, 1],
+  ['goldenrod', 218 / 255, 165 / 255, 32 / 255, 1],
+  ['aliceblue', 240 / 255, 248 / 255, 1, 1],
+  ['transparent', 0, 0, 0, 0],
+  ['rgb(300,-5,20)', 1, 0, 20 / 255, 1],
+  ['slategray', 112 / 255, 128 / 255, 144 / 255, 1],
 ];
 
-test('M535 batch parseColor: bound kernel matches canonical oracle (f32 tolerance <= 1e-5)', () => {
+const COLOR_TOKENS = COLOR_TOKEN_SPEC.map(([token]) => token);
+
+test('M535 batch parseColor: bound kernel matches CSS Color 4 spec literals (f32 tolerance <= 1e-5)', () => {
   const restoreBound = bindProvider(realBinding);
   try {
-    for (const token of COLOR_TOKENS) {
-      const oracle = parseCanonicalColor(token);
-      assert.ok(oracle, `canonical oracle resolves ${token}`);
+    for (const [token, r, g, b, a] of COLOR_TOKEN_SPEC) {
       const bound = parseColor(token);
-      assertArrayApprox(bound, [oracle.r, oracle.g, oracle.b, oracle.a], `batch parseColor(${token})`);
+      assertArrayApprox(bound, [r, g, b, a], `batch parseColor(${token})`);
     }
   } finally {
     restoreBound();
@@ -234,16 +237,14 @@ test('M535 batch parseColor: invalid strings keep the historical error split (Ra
   }
 });
 
-test('M535 canvas parseShadowColorAlpha: bound kernel matches canonical oracle across token set', () => {
+test('M535 canvas parseShadowColorAlpha: bound kernel matches CSS Color 4 spec alpha literals', () => {
   const restoreBound = bindProvider(realBinding);
   try {
-    for (const token of COLOR_TOKENS) {
-      const oracle = parseCanonicalColor(token);
-      assert.ok(oracle, `canonical oracle resolves ${token}`);
+    for (const [token, , , , alpha] of COLOR_TOKEN_SPEC) {
       const bound = parseShadowColorAlpha(token);
       assert.ok(
-        approxEqual(bound, oracle.a),
-        `parseShadowColorAlpha(${token}): expected ~${oracle.a}, got ${bound}`,
+        approxEqual(bound, alpha),
+        `parseShadowColorAlpha(${token}): expected ~${alpha}, got ${bound}`,
       );
     }
     // Local sentinels stay exact and local.
@@ -413,7 +414,6 @@ test('M535 provider restoration: setValueCoreAdapterProvider(null) fails closed 
       'unbound canvas parseShadowColorAlpha fails closed',
     );
     assert.equal(counts.parseColor, before, 'no kernel calls when unbound');
-    assert.deepEqual(parseCanonicalColor('#ff8800'), { r: 1, g: 0.5333333333333333, b: 0, a: 1 }, 'oracle unchanged');
   } finally {
     restoreNull();
   }
@@ -422,11 +422,15 @@ test('M535 provider restoration: setValueCoreAdapterProvider(null) fails closed 
 test('M535 named colors goldenrod/aliceblue/transparent resolve via kernel only (no JS fallback)', () => {
   const restore = bindProvider(realBinding);
   try {
-    for (const name of ['goldenrod', 'aliceblue', 'transparent', 'GOLDENROD']) {
+    const namedSpec = [
+      ['goldenrod', 218 / 255, 165 / 255, 32 / 255, 1],
+      ['aliceblue', 240 / 255, 248 / 255, 1, 1],
+      ['transparent', 0, 0, 0, 0],
+      ['GOLDENROD', 218 / 255, 165 / 255, 32 / 255, 1],
+    ];
+    for (const [name, r, g, b, a] of namedSpec) {
       const bound = parseColor(name);
-      const oracle = parseCanonicalColor(name);
-      assert.ok(oracle, `oracle resolves ${name}`);
-      assertArrayApprox(bound, [oracle.r, oracle.g, oracle.b, oracle.a], `named ${name}`);
+      assertArrayApprox(bound, [r, g, b, a], `named ${name}`);
     }
     assert.deepEqual(parseColor('transparent'), [0, 0, 0, 0], 'transparent alpha 0');
     assert.equal(parseShadowColorAlpha('transparent'), 0, 'canvas transparent sentinel 0');
