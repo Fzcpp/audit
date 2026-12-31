@@ -201,9 +201,9 @@ test('M595 matchesMedia is imported from media-query.mjs and drives media rules 
     layoutOptionsSource,
     /import\s*\{\s*matchesMedia\s*\}\s*from\s*'\.\.\/air-style\/media-query\.mjs';/,
   );
-  assert.match(
+  assert.doesNotMatch(
     layoutOptionsSource,
-    /import\s*\{\s*StyleResolver\s*\}\s*from\s*'\.\.\/air-style\/resolver\.mjs';/,
+    /import\s*\{[^}]*\bStyleResolver\b[^}]*\}\s*from\s*'[^']*resolver\.mjs';/,
   );
   assert.doesNotMatch(
     layoutOptionsSource,

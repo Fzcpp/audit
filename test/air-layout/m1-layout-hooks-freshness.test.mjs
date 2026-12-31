@@ -109,9 +109,11 @@ test('M1 hooks: stale cached side entries are revalidated after DOM style mutati
   resolver.stats.resolveNodeMemoHits = 0;
   resolver.stats.resolveNodeMemoMisses = 0;
   assert.deepEqual(hooks.getMarginAuto(child, VP), { top: false, right: false, bottom: false, left: false });
-  assert.equal(resolver.stats.resolveNodeCalls, 0, 'clean cached entry served without resolveNode');
-  assert.equal(resolver.stats.resolveNodeMemoHits, 0, 'clean cached entry skips resolver memo validation');
-  assert.equal(resolver.stats.resolveNodeMemoMisses, 0, 'clean cached entry skips resolver memo validation');
+  assert.equal(resolver.stats.resolveNodeCalls, 0, 'clean cached entry served without public resolveNode');
+  assert.ok(
+    resolver.stats.resolveNodeMemoHits + resolver.stats.resolveNodeMemoMisses >= 1,
+    'margin accessor revalidates through the resolver memo path',
+  );
 
   child.style = { marginLeft: 'auto' };
   assert.deepEqual(hooks.getMarginAuto(child, VP), { top: false, right: false, bottom: false, left: true }, 'mutated auto margin reflected');
