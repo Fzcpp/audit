@@ -4,13 +4,11 @@ import assert from 'node:assert/strict';
 import { StyleResolver, parseTransform } from '../../src/air-style/resolver.mjs';
 import { expandShorthand, parseFontStyle } from '../../src/air-style/values.mjs';
 import {
-  AUX_NONE,
-  STYLE_RECORD_BYTES,
-  STYLE_STRIDE_U32,
-  STYLE_U32,
-  readStyleF32,
-  readStyleU32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+  STYLE_RECORD_V2_STRIDE_WORDS,
+  STYLE_V2_WORD,
+} from '../../src/air-contracts/style-record-v2.mjs';
+import { SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables.mjs';
+import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
 import { append, doc, el, textNode } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
@@ -89,10 +87,11 @@ test('m578 font shorthand italic reaches box extras and record bytes stay frozen
     { selector: '.ft', declarations: { font: 'italic bold 20px/1.5 Arial, sans-serif' } },
   ]);
   assert.equal(resolver.getBoxExtras(node).fontStyle, 'italic');
-  const rec = res.styles.get(node);
-  assert.equal(rec.u32.length, STYLE_STRIDE_U32);
-  assert.equal(STYLE_STRIDE_U32, 80);
-  assert.equal(rec.buffer.byteLength, STYLE_RECORD_BYTES);
+  const rec = res.stylesV2.get(node);
+  assert.equal(rec.length, STYLE_RECORD_V2_STRIDE_WORDS);
+  assert.equal(STYLE_RECORD_V2_STRIDE_WORDS, 128);
+  assert.equal(rec.byteLength, 128 * 4);
+  assert.equal(decodeStyleRecordV2Fields(rec, res.sideTablesV2).side.textExtras.fontStyle, 2, 'italic fontStyle side-table code');
 });
 
 test('m578 font-style on pseudo element and unresolved nodes', () => {
@@ -132,12 +131,13 @@ test('m578 UA small sub sup scale font-size and sub sup reset line-height', () =
   const sup = el('sup');
   const parent = el('div', { style: { fontSize: '24px', lineHeight: '32px' }, children: [small, sub, sup] });
   const { res } = resolve([parent]);
-  const f = (node) => readStyleF32(res.styles.get(node), STYLE_U32.FONT_SIZE);
+  const f = (node) => decodeStyleRecordV2Fields(res.stylesV2.get(node)).scalars.fontSize.value;
   assert.ok(Math.abs(f(small) - 20) < 1e-4, `small ${f(small)}`);
   assert.ok(Math.abs(f(sub) - 20) < 1e-4, `sub ${f(sub)}`);
   assert.ok(Math.abs(f(sup) - 20) < 1e-4, `sup ${f(sup)}`);
-  const lh = readStyleF32(res.styles.get(sub), STYLE_U32.LINE_HEIGHT);
-  assert.ok(Math.abs(lh - 24) < 1e-4, `sub line-height normal ${lh}`);
+  const subDec = decodeStyleRecordV2Fields(res.stylesV2.get(sub));
+  assert.equal(subDec.lineHeight.kind, 2, 'sub line-height normal kind');
+  assert.ok(Math.abs(subDec.lineHeight.value - 24) < 1e-4, `sub line-height normal ${subDec.lineHeight.value}`);
 });
 
 test('m578 font shorthand without italic oblique resets inherited and UA italic to normal', () => {
@@ -187,12 +187,15 @@ test('m578 Z-alias transforms intern into TRANSFORM_REF side table', () => {
     { selector: '.rz', declarations: { transform: 'rotateZ(90deg)' } },
     { selector: '.tz', declarations: { transform: 'translateZ(10px)' } },
   ]);
-  const rzRef = readStyleU32(res.styles.get(rotated), STYLE_U32.TRANSFORM_REF);
-  const tzRef = readStyleU32(res.styles.get(shifted), STYLE_U32.TRANSFORM_REF);
-  assert.notEqual(rzRef, AUX_NONE);
-  assert.notEqual(tzRef, AUX_NONE);
-  nearMatrix(res.sideTables.transforms[rzRef], [0, 1, -1, 0, 0, 0]);
-  nearMatrix(res.sideTables.transforms[tzRef], [1, 0, 0, 1, 0, 0]);
+  const rzRow = res.stylesV2.get(rotated);
+  const tzRow = res.stylesV2.get(shifted);
+  const rzRef = rzRow[SIDE_TABLE_REF_WORD.transforms];
+  const tzRef = tzRow[SIDE_TABLE_REF_WORD.transforms];
+  assert.ok(rzRef > 0);
+  assert.ok(tzRef > 0);
+  nearMatrix(res.sideTablesV2.transforms[rzRef - 1].matrix, [0, 1, -1, 0, 0, 0]);
+  nearMatrix(res.sideTablesV2.transforms[tzRef - 1].matrix, [1, 0, 0, 1, 0, 0]);
+  assert.ok(rzRow[STYLE_V2_WORD.SCHEMA_REV] >= 1);
 });
 
 test('m578 many font-style nodes stay linear and identical inputs intern once', () => {

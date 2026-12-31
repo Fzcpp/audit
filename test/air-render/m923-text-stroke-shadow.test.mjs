@@ -20,7 +20,7 @@ import {
   writeInstanceWithTextShadow,
   writeInstanceWithTextStroke,
 } from '../../src/air-render/batch.mjs';
-import { normalizeStyle } from '../air-runtime/oracle/render-plan-oracle.mjs';
+import { normalizeStyle } from '../../src/air-runtime/render-plan-style.mjs';
 import {
   INSTANCE_STRIDE_FLOATS,
   INSTANCE_ATTRIBS,

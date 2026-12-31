@@ -20,7 +20,7 @@ import { compileSelector } from '../../tools/air-compiler/selector-compile.mjs';
 import { extractRulesFromPage } from '../../tools/air-compiler/css-extract.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseColor } from '../../src/air-style/values.mjs';
-import { STYLE_U32, readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
 
 function makeNode(className) {
   return {
@@ -36,8 +36,8 @@ function resolveColor(rules, className) {
   const resolver = new StyleResolver();
   resolver.setRules(rules);
   const node = makeNode(className);
-  const rec = resolver.resolveTree(node, { viewport: { width: 800, height: 600 } }).styles.get(node);
-  return [0, 1, 2, 3].map((i) => readStyleF32(rec, STYLE_U32.COLOR_R + i));
+  const rec = resolver.resolveTree(node, { viewport: { width: 800, height: 600 } }).stylesV2.get(node);
+  return decodeStyleRecordV2Fields(rec).paint.color;
 }
 
 function compilerRule(overrides = {}) {
@@ -227,8 +227,8 @@ test('m1452 drops only unsupported selector-list branches, keeping valid sibling
   const resolver = new StyleResolver();
   resolver.setRules(rules);
   const node = { tagName: 'H2', className: '', childNodes: [], parentNode: null, attributes: {} };
-  const rec = resolver.resolveTree(node, { viewport: { width: 800, height: 600 } }).styles.get(node);
-  assert.equal(rec !== undefined, true);
+  const rec = resolver.resolveTree(node, { viewport: { width: 800, height: 600 } }).stylesV2.get(node);
+  assert.ok(rec);
 });
 
 test('m1452 maps compiler selectorAst directly without re-parsing selectorKey text', () => {
@@ -245,14 +245,14 @@ test('m1452 maps compiler selectorAst directly without re-parsing selectorKey te
   const resolver = new StyleResolver();
   resolver.setRules(rules);
   const ok = { tagName: 'DIV', className: 'ok', childNodes: [], parentNode: null, attributes: {} };
-  const ast = resolver.resolveTree(ok, { viewport: { width: 800, height: 600 } }).styles.get(ok);
-  assert.notEqual(ast, undefined);
+  const ast = resolver.resolveTree(ok, { viewport: { width: 800, height: 600 } }).stylesV2.get(ok);
+  assert.ok(ast);
   const miss = { tagName: 'DIV', className: 'nope', childNodes: [], parentNode: null, attributes: {} };
   const resolver2 = new StyleResolver();
   resolver2.setRules(rules);
-  const missRec = resolver2.resolveTree(miss, { viewport: { width: 800, height: 600 } }).styles.get(miss);
+  const missRec = resolver2.resolveTree(miss, { viewport: { width: 800, height: 600 } }).stylesV2.get(miss);
   // UA default color (black) rather than .ok's #112233.
-  assert.ok(Math.abs(readStyleF32(missRec, STYLE_U32.COLOR_R)) < 1e-6);
+  assert.ok(Math.abs(decodeStyleRecordV2Fields(missRec).paint.color[0]) < 1e-6);
 });
 
 test('m1452 mapCompilerSelectorAstToResolverAst mirrors runtime AST shapes', () => {

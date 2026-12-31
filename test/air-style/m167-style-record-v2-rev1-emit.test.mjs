@@ -14,6 +14,7 @@
  *     emitted record;
  *   - words 1..119 and the typed side rows stay unchanged relative to the
  *     rev0 view (rev1 only extends word 0 and words 120..125);
+ *   - v1 record snapshots are rejected fail-closed by buildStyleRecordV2FromResolved;
  *   - fail-closed fallback semantics: unrepresentable styles still yield
  *     `styleRecordV2 === null` + `getStyleRecordV2Error(node)`, and strict
  *     rev0/rev1 decoders reject malformed records.
@@ -23,11 +24,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import {
-  STYLE_U32,
-  createStyleRecord,
-  readStyleU32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { DISPLAY } from '../../src/air-contracts/style-contract.mjs';
 import {
   STYLE_RECORD_V2_SCHEMA_REV,
   STYLE_RECORD_V2_SCHEMA_REV_V1,
@@ -67,9 +64,16 @@ function f32bits(value) {
   return new Uint32Array(new Float32Array([value]).buffer)[0] >>> 0;
 }
 
+function baseBag(overrides = {}) {
+  const probe = el("div");
+  const r = new StyleResolver();
+  r.resolveTree(doc([probe]), { viewport: VP });
+  return { ...r._lookupSideEntry(probe).computedBag, ...overrides };
+}
+
 function baseSnapshot(overrides) {
   return {
-    record: createStyleRecord(),
+    computedBag: baseBag(overrides),
     computedBox: null,
     gridStyle: null,
     tableStyle: null,
@@ -120,7 +124,7 @@ test('M167 rev1 default: all 19 display overrides emitted with rev0 layout words
   const root = doc(nodes);
   const resolver = new StyleResolver();
   resolver.setRules(rules);
-  const res = resolver.resolveTree(root, { viewport: VP });
+  resolver.resolveTree(root, { viewport: VP });
 
   for (let i = 0; i < DISPLAY_CASES.length; i += 1) {
     const [keyword, overrideCode, layoutCode] = DISPLAY_CASES[i];
@@ -137,7 +141,7 @@ test('M167 rev1 default: all 19 display overrides emitted with rev0 layout words
     );
     assert.equal(
       words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE],
-      displayOverrideCodeFromLegacyCode(readStyleU32(res.styles.get(node), STYLE_U32.DISPLAY)),
+      displayOverrideCodeFromLegacyCode(DISPLAY[{'table-row-group':'TABLE_ROW_GROUP','table-header-group':'TABLE_HEADER_GROUP','table-footer-group':'TABLE_FOOTER_GROUP','table-row':'TABLE_ROW','table-cell':'TABLE_CELL','table-column-group':'TABLE_COLUMN_GROUP','table-column':'TABLE_COLUMN','table-caption':'TABLE_CAPTION','inline-table':'INLINE_TABLE','inline-flex':'INLINE_FLEX','inline-grid':'INLINE_GRID','inline-block':'INLINE_BLOCK'}[keyword] || keyword.toUpperCase()]),
       `${keyword}: matches the M141 legacy-code mirror`,
     );
     assert.equal(words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE], STYLE_V2_REV1_DISPLAY_OVERRIDE[keyword]);
@@ -402,11 +406,13 @@ test('M167 direct builder: resolved textOverflow / verticalAlign produce rev1 wo
   decodeStyleRecordV2Strict(unset, { expectedTransformPctFlags: 0 });
 
   // Out-of-range legacy display code still throws RangeError (fail-closed).
-  const badRecord = createStyleRecord();
-  badRecord.u32[STYLE_U32.DISPLAY] = 99;
   assert.throws(
-    () => buildStyleRecordV2FromResolved(baseSnapshot({ record: badRecord }), createStyleRecordV2EmitContext({ viewport: VP })),
+    () => buildStyleRecordV2FromResolved(baseSnapshot({ display: 99 }), createStyleRecordV2EmitContext({ viewport: VP })),
     /out of range|displayOverride/,
+  );
+  assert.throws(
+    () => buildStyleRecordV2FromResolved({ record: new Uint32Array(80) }, ctx),
+    /legacy v1 record snapshots are unsupported/,
   );
 });
 
@@ -429,7 +435,7 @@ test('M167 fail-closed fallback: unrepresentable styles keep getStyleRecordV2Err
   assert.equal(resolver.getStyleRecordV2(bad), null, 'unrepresentable node yields null words');
   assert.equal(res.stylesV2.get(bad), null, 'stylesV2 entry null');
   assert.equal(bad.styleRecordV2, null, 'node stamp null');
-  assert.ok(res.styles.get(bad), 'legacy v1 record stays available');
+  assert.equal(res.styles, null, 'v1 records are never emitted');
   const error = resolver.getStyleRecordV2Error(bad);
   assert.ok(error instanceof RangeError, 'emitter error recorded on the entry');
   assert.match(error.message, /percentage calc\(\)/);

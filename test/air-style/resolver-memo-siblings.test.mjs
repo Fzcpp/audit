@@ -2,21 +2,34 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
-import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
+
+const ML = Symbol('ml');
+const COLOR_G = Symbol('colorG');
+const BG_COLOR_R = Symbol('bgColorR');
+const BG_COLOR_G = Symbol('bgColorG');
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { append, el, textNode } from './helpers.mjs';
 
 function styleWords(rec) {
-  return rec ? Array.from(rec.u32) : null;
+  return rec ? Array.from(rec) : null;
 }
 
 function freshRec(rules, node, options) {
   return new StyleResolver().setRules(rules).resolveNode(node, options);
 }
 
+function readChannel(rec, slot) {
+  const d = decodeStyleRecordV2Fields(rec);
+  if (slot === ML) return d.lengths.marginLeft.value;
+  if (slot === COLOR_G) return d.paint.color[1];
+  if (slot === BG_COLOR_R) return d.paint.background[0];
+  if (slot === BG_COLOR_G) return d.paint.background[1];
+  throw new Error('unknown channel');
+}
+
 function assertColor255(rec, slot, expected255, msg) {
-  const got = readStyleF32(rec, slot) * 255;
+  const got = readChannel(rec, slot) * 255;
   assert.ok(Math.abs(got - expected255) < 0.01, `${msg || 'color'}: got ${got} expected ~${expected255}`);
 }
 
@@ -35,13 +48,13 @@ test('M948 r1 P1-1: previous-sibling class mutation without invalidate() never s
 
   const memo = new StyleResolver().setRules(rules);
   const before = memo.resolveNode(item, { viewport: vp });
-  assert.equal(readStyleF32(before, STYLE_U32.ML), 1, 'baseline margin before sibling mutation');
+  assert.equal(readChannel(before, ML), 1, 'baseline margin before sibling mutation');
   assert.deepEqual(styleWords(before), styleWords(freshRec(rules, item, { viewport: vp })));
 
   prev.className = 'hot';
   const afterHot = memo.resolveNode(item, { viewport: vp });
   const freshHot = freshRec(rules, item, { viewport: vp });
-  assert.equal(readStyleF32(afterHot, STYLE_U32.ML), 25, 'adjacent-sibling rule applies after prev className mutation without invalidate()');
+  assert.equal(readChannel(afterHot, ML), 25, 'adjacent-sibling rule applies after prev className mutation without invalidate()');
   assert.equal(memo.getFlexBasis(item, { viewport: vp }).value, 30, 'flex-basis via adjacent sibling rule after class mutation');
   assert.deepEqual(styleWords(afterHot), styleWords(freshHot), 'memo equals fresh resolver after prev sibling class mutation');
   assert.notDeepEqual(styleWords(before), styleWords(freshHot), 'non-vacuous: matching actually changed the record');
@@ -52,14 +65,14 @@ test('M948 r1 P1-1: previous-sibling class mutation without invalidate() never s
   prev.className = 'hot2';
   const afterGeneral = memo.resolveNode(item, { viewport: vp });
   const freshGeneral = freshRec(rules, item, { viewport: vp });
-  assert.equal(readStyleF32(afterGeneral, STYLE_U32.ML), 1, 'adjacent rule drops when prev no longer .hot (general-sibling rule only sets color)');
-  assertColor255(afterGeneral, STYLE_U32.COLOR_G, 200, 'general sibling rule applies after prev className mutation without invalidate()');
+  assert.equal(readChannel(afterGeneral, ML), 1, 'adjacent rule drops when prev no longer .hot (general-sibling rule only sets color)');
+  assertColor255(afterGeneral, COLOR_G, 200, 'general sibling rule applies after prev className mutation without invalidate()');
   assert.deepEqual(styleWords(afterGeneral), styleWords(freshGeneral));
 
   prev.className = 'other';
   const reverted = memo.resolveNode(item, { viewport: vp });
-  assert.equal(readStyleF32(reverted, STYLE_U32.ML), 1);
-  assertColor255(reverted, STYLE_U32.COLOR_G, 0, 'reverted color');
+  assert.equal(readChannel(reverted, ML), 1);
+  assertColor255(reverted, COLOR_G, 0, 'reverted color');
   assert.notDeepEqual(styleWords(afterGeneral), styleWords(freshRec(rules, item, { viewport: vp })), 'non-vacuous revert');
 });
 
@@ -78,9 +91,9 @@ test('M948 r1 P1-1: :nth-child(of S) over sibling class change without invalidat
   append(host, c3);
 
   const memo = new StyleResolver().setRules(rules);
-  assert.equal(readStyleF32(memo.resolveNode(c2, { viewport: vp }), STYLE_U32.ML), 2, 'baseline: no .hot siblings yet');
+  assert.equal(readChannel(memo.resolveNode(c2, { viewport: vp }), ML), 2, 'baseline: no .hot siblings yet');
   // A fresh resolver must agree on the baseline before we mutate.
-  assert.equal(readStyleF32(freshRec(rules, c2, { viewport: vp }), STYLE_U32.ML), 2);
+  assert.equal(readChannel(freshRec(rules, c2, { viewport: vp }), ML), 2);
   c1.className = 'cell hot';
   // c2 is .hot #2? No: of-filter is [.hot] = [c1] only, so c2 is not in the filtered list -> rule cannot apply.
   // The observable must be that memo tracks the fresh resolver across the sibling mutation either way.
@@ -89,7 +102,7 @@ test('M948 r1 P1-1: :nth-child(of S) over sibling class change without invalidat
   // Now make c2 itself first .hot match handling observable via general sibling rule instead:
   c1.className = 'cell';
   const reverted = memo.resolveNode(c2, { viewport: vp });
-  assert.equal(readStyleF32(reverted, STYLE_U32.ML), 2);
+  assert.equal(readChannel(reverted, ML), 2);
   assert.deepEqual(styleWords(reverted), styleWords(freshRec(rules, c2, { viewport: vp })));
 });
 
@@ -108,11 +121,11 @@ test('M948 r1 P1-1b: sibling-driven :first-child / :nth-child structural change 
 
   const memo = new StyleResolver().setRules(rules);
   const before2 = memo.resolveNode(c2, { viewport: vp });
-  assert.equal(readStyleF32(before2, STYLE_U32.ML), 14, 'baseline nth-child(2)');
+  assert.equal(readChannel(before2, ML), 14, 'baseline nth-child(2)');
   host.childNodes.shift();
   c1.parentNode = null;
   const after = memo.resolveNode(c2, { viewport: vp });
-  assert.equal(readStyleF32(after, STYLE_U32.ML), 9, 'becomes :first-child after preceding sibling removed from childNodes without invalidate()');
+  assert.equal(readChannel(after, ML), 9, 'becomes :first-child after preceding sibling removed from childNodes without invalidate()');
   assert.deepEqual(styleWords(after), styleWords(freshRec(rules, c2, { viewport: vp })));
   assert.notDeepEqual(styleWords(before2), styleWords(after), 'non-vacuous');
 });
@@ -131,33 +144,33 @@ test('M948 r1 P1-2: deep descendant insertion for :has() without invalidate() ne
 
   const memo = new StyleResolver().setRules(rules);
   const before = memo.resolveNode(wrap, { viewport: vp });
-  assertColor255(before, STYLE_U32.BG_COLOR_R, 10, 'baseline :has() unchecked');
+  assertColor255(before, BG_COLOR_R, 10, 'baseline :has() unchecked');
   assert.deepEqual(styleWords(before), styleWords(freshRec(rules, wrap, { viewport: vp })));
 
   const deep = el('span', { className: 'deep' });
   append(leaf, deep);
   const after = memo.resolveNode(wrap, { viewport: vp });
   const fresh = freshRec(rules, wrap, { viewport: vp });
-  assertColor255(after, STYLE_U32.BG_COLOR_R, 200, ':has(.deep) applies after deep descendant insertion without invalidate()');
-  assertColor255(after, STYLE_U32.BG_COLOR_G, 30);
+  assertColor255(after, BG_COLOR_R, 200, ':has(.deep) applies after deep descendant insertion without invalidate()');
+  assertColor255(after, BG_COLOR_G, 30);
   assert.deepEqual(styleWords(after), styleWords(fresh));
   assert.notDeepEqual(styleWords(before), styleWords(fresh), 'non-vacuous');
 
   deep.className = 'shallow';
   const reverted = memo.resolveNode(wrap, { viewport: vp });
-  assertColor255(reverted, STYLE_U32.BG_COLOR_R, 10, 'removing deep class from descendant reverts without invalidate()');
+  assertColor255(reverted, BG_COLOR_R, 10, 'removing deep class from descendant reverts without invalidate()');
   assert.deepEqual(styleWords(reverted), styleWords(freshRec(rules, wrap, { viewport: vp })));
 
   deep.className = 'deep';
   const again = memo.resolveNode(wrap, { viewport: vp });
-  assertColor255(again, STYLE_U32.BG_COLOR_R, 200);
+  assertColor255(again, BG_COLOR_R, 200);
   const inner = el('b', { className: 'inner' });
   append(deep, inner);
   const withInner = memo.resolveNode(wrap, { viewport: vp });
-  assertColor255(withInner, STYLE_U32.BG_COLOR_R, 200);
+  assertColor255(withInner, BG_COLOR_R, 200);
   deep.className = 'shallow';
   const noDeep = memo.resolveNode(wrap, { viewport: vp });
-  assertColor255(noDeep, STYLE_U32.BG_COLOR_R, 10, 'descendant class mutation (nested two levels) seen without invalidate()');
+  assertColor255(noDeep, BG_COLOR_R, 10, 'descendant class mutation (nested two levels) seen without invalidate()');
   assert.notDeepEqual(styleWords(again), styleWords(noDeep), 'non-vacuous');
 });
 
@@ -185,31 +198,31 @@ test('M948 r1 P1-3: children-only host shape (:has(> .k), structural, sibling) w
 
   const memo = new StyleResolver().setRules(rules);
   const before = memo.resolveNode(p, { viewport: vp });
-  assertColor255(before, STYLE_U32.COLOR_G, 180, 'baseline :has(> .k) matches children-only shape');
+  assertColor255(before, COLOR_G, 180, 'baseline :has(> .k) matches children-only shape');
   assert.deepEqual(styleWords(before), styleWords(freshRec(rules, p, { viewport: vp })));
 
   const kid2 = el('div', { className: 'k' });
   kid2.parentNode = p;
   kids.push(kid2);
   const after2 = memo.resolveNode(p, { viewport: vp });
-  assertColor255(after2, STYLE_U32.COLOR_G, 180, ':has(> .k) still matches after second child added via .children');
+  assertColor255(after2, COLOR_G, 180, ':has(> .k) still matches after second child added via .children');
   const kid2Rec = memo.resolveNode(kid2, { viewport: vp });
-  assert.equal(readStyleF32(kid2Rec, STYLE_U32.ML), 13, 'immediately-preceding .k sibling (children-only shape) applies without invalidate()');
+  assert.equal(readChannel(kid2Rec, ML), 13, 'immediately-preceding .k sibling (children-only shape) applies without invalidate()');
   assert.deepEqual(styleWords(kid2Rec), styleWords(freshRec(rules, kid2, { viewport: vp })));
   const kid1Rec = memo.resolveNode(kids[0], { viewport: vp });
-  assert.equal(readStyleF32(kid1Rec, STYLE_U32.ML), 11, ':first-child valid on children-only shape');
+  assert.equal(readChannel(kid1Rec, ML), 11, ':first-child valid on children-only shape');
   assert.deepEqual(styleWords(kid1Rec), styleWords(freshRec(rules, kids[0], { viewport: vp })));
 
   kids.shift();
   kid2.parentNode = p;
   const only = memo.resolveNode(kid2, { viewport: vp });
-  assert.equal(readStyleF32(only, STYLE_U32.ML), 11, 'after removing first child via .children, remaining kid becomes :first-child without invalidate()');
+  assert.equal(readChannel(only, ML), 11, 'after removing first child via .children, remaining kid becomes :first-child without invalidate()');
   assert.deepEqual(styleWords(only), styleWords(freshRec(rules, kid2, { viewport: vp })));
   assert.notDeepEqual(styleWords(kid2Rec), styleWords(only), 'non-vacuous sibling-structure change');
 
   kids.length = 0;
   const emptied = memo.resolveNode(p, { viewport: vp });
-  assertColor255(emptied, STYLE_U32.COLOR_G, 5, ':has(> .k) drops after emptying .children without invalidate()');
+  assertColor255(emptied, COLOR_G, 5, ':has(> .k) drops after emptying .children without invalidate()');
   assert.deepEqual(styleWords(emptied), styleWords(freshRec(rules, p, { viewport: vp })));
   assert.notDeepEqual(styleWords(before), styleWords(emptied), 'non-vacuous');
 
@@ -218,16 +231,16 @@ test('M948 r1 P1-3: children-only host shape (:has(> .k), structural, sibling) w
   append(ctrlHost, ctrlKid);
   const ctrlMemo = new StyleResolver().setRules(rules);
   const ctrlBefore = ctrlMemo.resolveNode(ctrlHost, { viewport: vp });
-  assertColor255(ctrlBefore, STYLE_U32.COLOR_G, 180, 'control: childNodes shape baseline');
+  assertColor255(ctrlBefore, COLOR_G, 180, 'control: childNodes shape baseline');
   const ctrlKid2 = el('div', { className: 'k' });
   append(ctrlHost, ctrlKid2);
   const ctrlKid2Rec = ctrlMemo.resolveNode(ctrlKid2, { viewport: vp });
-  assert.equal(readStyleF32(ctrlKid2Rec, STYLE_U32.ML), 13, 'control: childNodes shape adjacent sibling rule');
+  assert.equal(readChannel(ctrlKid2Rec, ML), 13, 'control: childNodes shape adjacent sibling rule');
   assert.deepEqual(styleWords(ctrlKid2Rec), styleWords(freshRec(rules, ctrlKid2, { viewport: vp })));
   const ws = textNode(' ');
   append(ctrlHost, ws);
   const ctrlAfterWs = ctrlMemo.resolveNode(ctrlKid2, { viewport: vp });
-  assert.equal(readStyleF32(ctrlAfterWs, STYLE_U32.ML), 13, 'control: trailing text node does not affect element sibling rule');
+  assert.equal(readChannel(ctrlAfterWs, ML), 13, 'control: trailing text node does not affect element sibling rule');
 });
 
 test('M948 r1 P1: general sibling + :has(+ .deep) following-sibling insertion without invalidate() never stale', () => {
@@ -246,16 +259,16 @@ test('M948 r1 P1: general sibling + :has(+ .deep) following-sibling insertion wi
 
   const memo = new StyleResolver().setRules(rules);
   const aBefore = memo.resolveNode(anchor, { viewport: vp });
-  assert.equal(readStyleF32(aBefore, STYLE_U32.ML), 4);
-  assertColor255(memo.resolveNode(before, { viewport: vp }), STYLE_U32.COLOR_G, 7);
+  assert.equal(readChannel(aBefore, ML), 4);
+  assertColor255(memo.resolveNode(before, { viewport: vp }), COLOR_G, 7);
 
   const deep = el('div', { className: 'deep' });
   append(host, deep);
   const aAfter = memo.resolveNode(anchor, { viewport: vp });
-  assert.equal(readStyleF32(aAfter, STYLE_U32.ML), 19, ':has(+ .deep) applies after following-sibling insertion without invalidate()');
+  assert.equal(readChannel(aAfter, ML), 19, ':has(+ .deep) applies after following-sibling insertion without invalidate()');
   assert.deepEqual(styleWords(aAfter), styleWords(freshRec(rules, anchor, { viewport: vp })));
   const bAfter = memo.resolveNode(before, { viewport: vp });
-  assertColor255(bAfter, STYLE_U32.COLOR_G, 190, ':has(~ .deep) applies without invalidate()');
+  assertColor255(bAfter, COLOR_G, 190, ':has(~ .deep) applies without invalidate()');
   assert.deepEqual(styleWords(bAfter), styleWords(freshRec(rules, before, { viewport: vp })));
   assert.notDeepEqual(styleWords(aBefore), styleWords(aAfter), 'non-vacuous');
 });

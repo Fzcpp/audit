@@ -11,13 +11,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRustLayout, setDefaultLayoutWasmSource } from '../../src/air-layout/rust-layout.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
-import {
-  STYLE_U32,
-  createStyleRecord,
-  writeStyleF32,
-  writeStyleU32,
-  UNIT,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_V2_WORD, STYLE_V2_UNIT } from '../../src/air-contracts/style-record-v2.mjs';
 
 const WASM_BYTES = new Uint8Array(
   fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url)),
@@ -600,55 +594,51 @@ test('M42 delta dirty: pseudo-active passes keep bit-identical output (all-rows 
 });
 
 // ---------------------------------------------------------------------------
-// v1 records: same guarantee through the v1 -> v2 conversion path.
+// StyleRecord v2 rows: the same delta guarantee holds when only 128-word
+// StyleRecord v2 rows are supplied (no legacy record in the tree).
 // ---------------------------------------------------------------------------
 
-function v1Record(width, height, extra = {}) {
-  const record = createStyleRecord();
-  writeStyleU32(record, STYLE_U32.WIDTH_U, UNIT.PX);
-  writeStyleF32(record, STYLE_U32.WIDTH_V, width);
-  writeStyleU32(record, STYLE_U32.HEIGHT_U, UNIT.PX);
-  writeStyleF32(record, STYLE_U32.HEIGHT_V, height);
-  if (extra.padding !== undefined) {
-    for (const slot of ['PT', 'PR', 'PB', 'PL']) writeStyleF32(record, STYLE_U32[slot], extra.padding);
-  }
-  if (extra.marginLeft !== undefined) writeStyleF32(record, STYLE_U32.ML, extra.marginLeft);
-  return record;
+function v2Record(width, height, extra = {}) {
+  const fields = { display: "block", width, height };
+  if (extra.padding !== undefined) fields.paddingTop = fields.paddingRight = fields.paddingBottom = fields.paddingLeft = extra.padding;
+  if (extra.marginLeft !== undefined) fields.marginLeft = extra.marginLeft;
+  return { styleRecordV2: encodeStyleRecordV2(fields), __fields: fields };
 }
 
-test('M42 delta dirty: v1 record mutations stay bit-identical to fresh full set_tree', () => {
-  const row = () => ({ nodeType: 1, tagName: 'DIV', childNodes: [] });
+test("M42 delta dirty: StyleRecord v2 row mutations stay bit-identical to fresh full set_tree", () => {
+  const row = () => ({ nodeType: 1, tagName: "DIV", childNodes: [] });
   const root = row();
-  root.record = v1Record(300, 100);
+  Object.assign(root, v2Record(300, 100));
   const a = row();
   const b = row();
-  const text = { type: 'text', text: 'hello' };
+  const text = { nodeType: 3, data: "hello" };
   b.childNodes.push(text);
   root.childNodes.push(a, b);
-  writeStyleU32(root.record, STYLE_U32.DISPLAY, 1); // block
-  writeStyleU32(a.record = v1Record(100, 19.2, { padding: 1 }), STYLE_U32.DISPLAY, 1);
-  writeStyleU32(b.record = v1Record(80, 19.2, { marginLeft: 'auto' }), STYLE_U32.DISPLAY, 1);
-  writeStyleF32(a.record, STYLE_U32.ML, NaN);
-  writeStyleF32(b.record, STYLE_U32.ML, NaN);
+  Object.assign(a, v2Record(100, 19.2, { padding: 1 }));
+  Object.assign(b, v2Record(80, 19.2, { marginLeft: "auto" }));
 
   const counters = { setTree: 0, applyDelta: 0, relayout: 0, lastDirty: 0, dirtyCounts: [] };
   const engine = createRustLayout({ layoutExports: spiedExports(counters) });
-  const opts = { viewport: { width: 400, height: 300 }, measureTextRun, getStyleRecord: (node) => node.record || null };
-  compareBoxes('v1 initial', engine.layoutTree(root, opts), freshBoxes(root, opts));
+  const opts = { viewport: { width: 400, height: 300 }, measureTextRun };
+  compareBoxes("v2 initial", engine.layoutTree(root, opts), freshBoxes(root, opts));
+  const patch = (node, fields) => {
+    node.__fields = { ...node.__fields, ...fields };
+    node.styleRecordV2 = encodeStyleRecordV2(node.__fields);
+  };
   const mutations = [
-    () => writeStyleF32(a.record, STYLE_U32.WIDTH_V, 137.3),
-    () => { text.text = 'hello there'; },
-    () => writeStyleF32(a.record, STYLE_U32.PT, 7.1),
-    () => writeStyleF32(b.record, STYLE_U32.HEIGHT_V, 24.7),
-    () => writeStyleU32(a.record, STYLE_U32.DISPLAY, 0), // none
-    () => writeStyleU32(a.record, STYLE_U32.DISPLAY, 1), // block
-    () => writeStyleF32(b.record, STYLE_U32.ML, 5.5),
-    () => writeStyleF32(a.record, STYLE_U32.WIDTH_V, 50.5),
+    () => patch(a, { width: 137.3 }),
+    () => { text.data = "hello there"; },
+    () => patch(a, { paddingTop: 7.1 }),
+    () => patch(b, { height: 24.7 }),
+    () => patch(a, { display: "none" }),
+    () => patch(a, { display: "block" }),
+    () => patch(b, { marginLeft: 5.5 }),
+    () => patch(a, { width: 50.5 }),
   ];
   for (let i = 0; i < mutations.length; i += 1) {
     mutations[i]();
-    compareBoxes(`v1 pass ${i}`, engine.layoutTree(root, opts), freshBoxes(root, opts));
-    assert.equal(counters.setTree, 1, `v1 pass ${i}: stays on the delta path`);
+    compareBoxes("v2 pass " + i, engine.layoutTree(root, opts), freshBoxes(root, opts));
+    assert.equal(counters.setTree, 1, "v2 pass " + i + ": stays on the delta path");
   }
   engine.dispose();
 });

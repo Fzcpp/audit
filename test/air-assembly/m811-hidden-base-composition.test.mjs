@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import {
   BASE_HIDE_RULES, HIDDEN_SELECTOR } from '../../src/air-assembly/css-text.mjs';
-import { DISPLAY, STYLE_U32, readStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_V2_ENUM, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 // Local node fixtures (same shape as test/air-style/helpers.mjs, inlined
@@ -52,7 +52,7 @@ function doc(children) {
 }
 
 const VP = { width: 800, height: 600 };
-const disp = (res, node) => readStyleU32(res.styles.get(node), STYLE_U32.DISPLAY);
+const disp = (res, node) => res.stylesV2.get(node)[STYLE_V2_WORD.DISPLAY];
 
 // Mirror the assembly pipeline (assembly.mjs): a StyleResolver with UA
 // defaults on (assembly never passes uaDefaults:false), fed
@@ -87,9 +87,9 @@ test('M811 assembly composition: hidden elements stay hidden with no author disp
   const hiddenSpan = el('span', { attributes: { hidden: '' } });
   const script = el('script');
   const res = resolveWith([hiddenDiv, hiddenSpan, script], []);
-  assert.equal(disp(res, hiddenDiv), DISPLAY.NONE, 'UA [hidden] rule hides the div');
-  assert.equal(disp(res, hiddenSpan), DISPLAY.NONE, 'UA [hidden] rule hides the span');
-  assert.equal(disp(res, script), DISPLAY.NONE, 'non-rendered base rule hides script');
+  assert.equal(disp(res, hiddenDiv), STYLE_V2_ENUM.display.none, 'UA [hidden] rule hides the div');
+  assert.equal(disp(res, hiddenSpan), STYLE_V2_ENUM.display.none, 'UA [hidden] rule hides the span');
+  assert.equal(disp(res, script), STYLE_V2_ENUM.display.none, 'non-rendered base rule hides script');
 });
 
 test('M811 assembly composition: low-specificity author display overrides UA [hidden]', () => {
@@ -98,16 +98,16 @@ test('M811 assembly composition: low-specificity author display overrides UA [hi
   const bySection = el('section', { attributes: { hidden: '' } });
   const byStarSpan = el('span', { attributes: { hidden: '' } });
   const res1 = resolveWith([byElement], ['div { display: flex; }']);
-  assert.equal(disp(res1, byElement), DISPLAY.FLEX,
+  assert.equal(disp(res1, byElement), STYLE_V2_ENUM.display.flex,
     'author div{display:flex} beats the UA [hidden] rule');
   const res2 = resolveWith([byStar], ['* { display: flex; }']);
-  assert.equal(disp(res2, byStar), DISPLAY.FLEX,
+  assert.equal(disp(res2, byStar), STYLE_V2_ENUM.display.flex,
     'author *{display:flex} beats the UA [hidden] rule');
   const res3 = resolveWith([bySection], ['section { display: block; }']);
-  assert.equal(disp(res3, bySection), DISPLAY.BLOCK,
+  assert.equal(disp(res3, bySection), STYLE_V2_ENUM.display.block,
     'author section{display:block} beats the UA [hidden] rule');
   const res4 = resolveWith([byStarSpan], ['* { display: inline-block; }']);
-  assert.equal(disp(res4, byStarSpan), DISPLAY.INLINE_BLOCK,
+  assert.equal(disp(res4, byStarSpan), STYLE_V2_ENUM.display['inline-block'],
     'author *{display:inline-block} beats the UA [hidden] rule');
 });
 
@@ -115,6 +115,6 @@ test('M811 assembly composition: non-hidden elements keep UA defaults and author
   const plain = el('div');
   const shown = el('div', { className: 'panel' });
   const res = resolveWith([plain, shown], ['.panel { display: flex; }']);
-  assert.equal(disp(res, plain), DISPLAY.BLOCK);
-  assert.equal(disp(res, shown), DISPLAY.FLEX);
+  assert.equal(disp(res, plain), STYLE_V2_ENUM.display.block);
+  assert.equal(disp(res, shown), STYLE_V2_ENUM.display.flex);
 });
