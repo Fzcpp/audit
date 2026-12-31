@@ -9,9 +9,11 @@
 //   plan, including conic-only nodes that never entered the plan mirror.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { createAir1RuntimeAssembly } from './helpers.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   MAX_BACKGROUND_TILES,
   applyBackgroundGeometryToPlan,
@@ -28,6 +30,22 @@ import {
 
 const WASM = readFontShaperWasm();
 const VIEWPORT = { width: 800, height: 600 };
+const CORE_V5_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
+const UNIFIED_CORE_V5 = {
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+  capabilities: CORE_V5_INSTANCE.exports.air_core_capabilities() >>> 0,
+};
+
+function inlineStyleTextsFromHtml(html) {
+  const out = [];
+  const re = /<style[^>]*>([\s\S]*?)<\/style>/gi;
+  const source = String(html);
+  let match;
+  while ((match = re.exec(source)) !== null) out.push(match[1]);
+  return out;
+}
 
 function build(options = {}) {
   const gl = options.gl || createMockGL2({});
@@ -35,11 +53,15 @@ function build(options = {}) {
     gl,
     viewport: options.platformViewport || { width: 800, height: 600, dpr: 1 },
   });
+  const html = options.html === undefined ? '' : options.html;
+  const cssTexts = [...inlineStyleTextsFromHtml(html), ...(Array.isArray(options.cssTexts) ? options.cssTexts : [])];
   const handle = createAir1RuntimeAssembly({
     platform,
     shaperWasmBytes: WASM,
-    html: options.html === undefined ? '' : options.html,
-    cssTexts: options.cssTexts,
+    html,
+    precompiledRules: bakeCssTextsToPrecompiledTable(cssTexts).bytes,
+    unifiedCore: UNIFIED_CORE_V5,
+    renderPlanMode: 'kernel',
     viewport: options.viewport,
   });
   return { gl, platform, handle };
@@ -513,7 +535,9 @@ test('M854 assembly retiles a sized linear gradient into the background rectangl
     const mirror = handle.getBackgroundMirror();
     assert.equal(mirror.length, 1);
     assert.equal(mirror[0].layers[0].paint, 'tiles');
-    assert.equal(mirror[0].layers[0].backgroundGeometry.size.width.value, 20);
+    assert.equal(mirror[0].layers[0].backgroundGeometry.source, 'kernel-bg-geometry');
+    assert.deepEqual(mirror[0].layers[0].backgroundGeometry.imageRect, [5, 6, 20, 10]);
+    assert.deepEqual(mirror[0].layers[0].backgroundGeometry.areaRect, [0, 0, 100, 50]);
   } finally {
     closeHandle(handle);
   }
