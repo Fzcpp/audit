@@ -99,7 +99,8 @@ export const TRANSFORM_ORIGIN = Object.freeze({
 
 /**
  * grid-auto-flow 的旁路语义枚举（shape 契约见 ./side-records.mjs）。
- * 字符串值域与 air-style values.mjs 的 parseGridAutoFlow 输出逐字对齐。
+ * 字符串值域与已退役 legacy JS 值解析器（retired legacy JS value parser）的
+ * parseGridAutoFlow 输出逐字对齐。
  */
 export const GRID_AUTO_FLOW = Object.freeze({
   ROW: 0,
@@ -109,7 +110,7 @@ export const GRID_AUTO_FLOW = Object.freeze({
 });
 
 /**
- * Grid 轨道类型的旁路枚举：键 ↔ air-style values.mjs parseSingleTrack /
+ * Grid 轨道类型的旁路枚举：键 ↔ 已退役 legacy JS 值解析器的 parseSingleTrack /
  * parseGridTrackList 的 type 字符串逐一对应（length/fr/auto/min-content/
  * max-content/minmax/fit-content/repeat/line-names）。JS 侧表记录仍用 type
  * 字符串，本枚举只为二进制侧表预留整数编号；side-records 导出

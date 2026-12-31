@@ -9,7 +9,6 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const PATHS = Object.freeze({
   styleContract: join(ROOT, 'src', 'air-contracts', 'style-contract.mjs'),
   sideRecords: join(ROOT, 'src', 'air-contracts', 'side-records.mjs'),
-  values: join(ROOT, 'src', 'air-style', 'values.mjs'),
   renderPlanStyle: join(ROOT, 'src', 'air-runtime', 'render-plan-style.mjs'),
 });
 
@@ -117,120 +116,6 @@ const BASE_SIDE_RECORDS_KEYS = Object.freeze([
   'validateTransitionRecords',
 ]);
 
-const BASE_VALUES_KEYS = Object.freeze([
-  'ANIMATION_LONGHAND_PROPS',
-  'COLOR_FUNCTION_NAMES',
-  'CSS_TRANSFORM_DETERMINANT_EPSILON',
-  'CSS_TRANSFORM_IDENTITY',
-  'CSS_TRANSFORM_ZERO_EPSILON',
-  'ISOLATION_INITIAL',
-  'ISOLATION_KEYWORDS',
-  'ISOLATION_PROPS',
-  'LOGICAL_BACKGROUND_LONGHANDS',
-  'LOGICAL_LONGHAND_PROPS',
-  'LOGICAL_SHORTHAND_PROPS',
-  'LOGICAL_WROTE_SIDES',
-  'MIX_BLEND_MODE_INITIAL',
-  'MIX_BLEND_MODE_KEYWORDS',
-  'MIX_BLEND_MODE_PROPS',
-  'NAMED_COLORS',
-  'OVERFLOW_WRAP_KEYWORDS',
-  'SHORTHAND_PROPS',
-  'SYSTEM_COLORS',
-  'TEXT_DECORATION_INITIAL',
-  'TEXT_DECORATION_LINE_KEYWORDS',
-  'TEXT_DECORATION_PROPS',
-  'TEXT_OVERFLOW_CLIP',
-  'TEXT_OVERFLOW_ELLIPSIS',
-  'TEXT_OVERFLOW_INITIAL',
-  'TEXT_OVERFLOW_KEYWORDS',
-  'TEXT_OVERFLOW_PROPS',
-  'TRANSITION_LONGHAND_PROPS',
-  'VAR_MAX_DEPTH',
-  'WHITE_SPACE_KEYWORDS',
-  'WORD_BREAK_KEYWORDS',
-  'applyCssTransformMatrix',
-  'applyCssTransformPercent',
-  'composeCssTransformMatrix',
-  'computeCssTransformMatrix',
-  'decomposeAffinePercentCalc',
-  'evaluateCalc',
-  'evaluateTimingFunction',
-  'expandLogicalShorthand',
-  'expandShorthand',
-  'invertCssTransformMatrix',
-  'isIdentityCssTransformMatrix',
-  'isLogicalProperty',
-  'isShorthand',
-  'isValidIsolation',
-  'isValidMixBlendMode',
-  'isValidSideTableIsolationValue',
-  'isValidSideTableMixBlendModeValue',
-  'isValidSideTableTextDecorationValue',
-  'isValidSideTableTextOverflowValue',
-  'isValidTextDecoration',
-  'isValidTextOverflow',
-  'isValidTextOverflowValue',
-  'lengthUnitToEnum',
-  'logicalShorthandLonghands',
-  'logicalToPhysical',
-  'multiplyCssTransformMatrices',
-  'normalizeCssTransformMatrix',
-  'normalizeGridLine',
-  'parseAlignmentKeyword',
-  'parseAnimationLonghands',
-  'parseAnimationShorthand',
-  'parseBackgroundImageLayers',
-  'parseBackgroundPosition',
-  'parseBackgroundSize',
-  'parseClipPath',
-  'parseColor',
-  'parseCssContent',
-  'parseCssTime',
-  'parseCssTransformList',
-  'parseCssTransformOrigin',
-  'parseFilterList',
-  'parseFlexBasis',
-  'parseFontStyle',
-  'parseFontVariantNumeric',
-  'parseGradient',
-  'parseGridAutoFlow',
-  'parseGridTrackList',
-  'parseIsolation',
-  'parseKeyframes',
-  'parseLength',
-  'parseMixBlendMode',
-  'parseObjectPosition',
-  'parseShadowList',
-  'parseTextDecoration',
-  'parseTextOverflow',
-  'parseTextOverflowValue',
-  'parseTransitionLonghands',
-  'parseTransitionShorthand',
-  'readCssStyleTransform',
-  'readCssTransformOriginField',
-  'readCssTransformPercentCoeffs',
-  'resolveCalcLength',
-  'resolveClipPath',
-  'resolveCssTransformPercentMatrix',
-  'resolveCssTransformRef',
-  'resolveLength',
-  'resolveVars',
-  'sampleAnimationProgress',
-  'serializeAnimationShorthand',
-  'serializeIsolation',
-  'serializeMixBlendMode',
-  'serializeTextDecoration',
-  'serializeTextOverflow',
-  'serializeTransitionShorthand',
-  'shorthandLonghands',
-  'splitTopLevel',
-  'splitValueTokens',
-  'textOverflowFromEnum',
-  'textOverflowToEnum',
-  'transformCssRectAabb',
-]);
-
 const BASE_RENDER_PLAN_STYLE_KEYS = Object.freeze([
   'DEFAULT_SELECTION_STYLE',
   'ELLIPSIS_CODE_POINT',
@@ -286,13 +171,12 @@ const BASE_RENDER_PLAN_STYLE_KEYS = Object.freeze([
 ]);
 
 async function loadModules() {
-  const [styleContract, sideRecords, values, renderPlanStyle] = await Promise.all([
+  const [styleContract, sideRecords, renderPlanStyle] = await Promise.all([
     import(pathToFileURL(PATHS.styleContract).href),
     import(pathToFileURL(PATHS.sideRecords).href),
-    import(pathToFileURL(PATHS.values).href),
     import(pathToFileURL(PATHS.renderPlanStyle).href),
   ]);
-  return { styleContract, sideRecords, values, renderPlanStyle };
+  return { styleContract, sideRecords, renderPlanStyle };
 }
 
 test('(a) style-contract.mjs exports the exact frozen text keyword arrays additively', async () => {
@@ -306,34 +190,10 @@ test('(a) style-contract.mjs exports the exact frozen text keyword arrays additi
   }
 });
 
-test('(b) values.mjs and side-records.mjs re-export the exact same array references (0 copies)', async () => {
-  const { styleContract, sideRecords, values } = await loadModules();
-  for (const name of KEYWORD_NAMES) {
-    assert.equal(values[name], styleContract[name], `values.${name} === styleContract.${name}`);
-    assert.equal(sideRecords[name], styleContract[name], `sideRecords.${name} === styleContract.${name}`);
-  }
-
-  const valuesSource = readFileSync(PATHS.values, 'utf8');
-  for (const name of KEYWORD_NAMES) {
-    assert.equal(
-      new RegExp(`\\bconst\\s+${name}\\b`).test(valuesSource),
-      false,
-      `values.mjs has no local const ${name}`,
-    );
-  }
-  const styleContractImports = [...valuesSource.matchAll(/import\s*\{[^}]*\}\s*from\s*['"]\.\.\/air-contracts\/style-contract\.mjs['"]/gs)];
-  assert.equal(styleContractImports.length, 1, 'values.mjs has a single style-contract.mjs import statement');
-  for (const name of KEYWORD_NAMES) {
-    assert.ok(styleContractImports[0][0].includes(name), `values.mjs imports ${name} from style-contract.mjs`);
-  }
-  assert.ok(styleContractImports[0][0].includes('UNIT'), 'values.mjs still imports UNIT in the merged statement');
-});
-
-test('(c) all four modules load dynamically and export key sets match base (+3 keyword exports on style-contract only)', async () => {
-  const { styleContract, sideRecords, values, renderPlanStyle } = await loadModules();
+test('(c) all three modules load dynamically and export key sets match base (+3 keyword exports on style-contract only)', async () => {
+  const { styleContract, sideRecords, renderPlanStyle } = await loadModules();
   assert.deepEqual(Object.keys(sideRecords).sort(), [...BASE_SIDE_RECORDS_KEYS].sort());
   assert.deepEqual(Object.keys(renderPlanStyle).sort(), [...BASE_RENDER_PLAN_STYLE_KEYS].sort());
-  assert.deepEqual(Object.keys(values).sort(), [...BASE_VALUES_KEYS].sort());
   assert.deepEqual(
     Object.keys(styleContract).sort(),
     [...BASE_STYLE_CONTRACT_KEYS, ...KEYWORD_NAMES].sort(),

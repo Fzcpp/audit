@@ -161,7 +161,7 @@
  * - 颜色函数（M1446 收敛；M559 kernel-only 切换）：`parseColor` 的字符串解析
  *   只委托已绑定的 value-core adapter `parseColor`（Rust values-parse 内核
  *   `air_style_value_parse_color`，含 color-mix 与命名色），不导入也不回退
- *   values.mjs JS 解析器，也不使用字符串结果缓存；未绑定 adapter 时抛类型化
+ *   已退役 legacy JS 值解析器，也不使用字符串结果缓存；未绑定 adapter 时抛类型化
  *   `ValueCoreAdapterError` 拒绝服务（fail closed）。仅保留数组/`{r,g,b,a}`
  *   入参透传与本层无效 CSS 抛错契约（内核返回 null 时，畸形颜色函数/hex 形态抛
  *   RangeError、其余无效 CSS/非颜色输入抛 TypeError）；`currentColor` 在裸 spec
@@ -410,9 +410,10 @@ function resolveShadowLayerColor(colorRaw) {
 // inputs keep their historical passthrough (finite-checked, clamped, alpha
 // defaulting to 1) without touching the value-core provider. Every string
 // parses through the bound value-core adapter `parseColor` (Rust values-parse
-// kernel `air_style_value_parse_color`) only — no values.mjs import and no JS
-// oracle fallback. When no adapter is bound, requireValueCoreAdapter throws a
-// typed ValueCoreAdapterError (MISSING_EXPORTS) before any kernel call.
+// kernel `air_style_value_parse_color`) only — no retired legacy JS value
+// parser import and no JS oracle fallback. When no adapter is bound,
+// requireValueCoreAdapter throws a typed ValueCoreAdapterError (MISSING_EXPORTS)
+// before any kernel call.
 // Adapter null (kernel status 1/2 under default non-strict options) is an
 // invalid CSS color and keeps the historical error split: strings shaped like
 // a color function/hex throw RangeError, everything else throws TypeError.
