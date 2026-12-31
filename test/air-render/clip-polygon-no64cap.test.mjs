@@ -58,7 +58,7 @@ import {
   INSTANCE_STRIDE_FLOATS,
   RENDER_KIND,
 } from '../../src/air-contracts/instance-layout.mjs';
-import { packRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
+import { packRenderPlan } from '../../src/air-runtime/render-plan-pack.mjs';
 import { createMockGL2 } from './mock-gl.mjs';
 
 const TAU = Math.PI * 2;

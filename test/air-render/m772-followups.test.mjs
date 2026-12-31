@@ -10,7 +10,8 @@ import {
   normalizeTextShadowLayers,
   parseColor,
 } from '../../src/air-render/batch.mjs';
-import { buildRenderPlan, packRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
+import { packRenderPlan } from '../../src/air-runtime/render-plan-pack.mjs';
+import { normalizeBoxShadows } from '../../src/air-runtime/render-plan-style.mjs';
 import { NAMED_COLORS, parseColor as parseStyleColor } from '../../src/air-style/values.mjs';
 import { createMockGL2, fetchInstancedAttribute } from './mock-gl.mjs';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
@@ -191,12 +192,23 @@ test('M772 expandShadowSpecs: disjoint kinds keep their own list; combined entry
 
 function groupedPlan(shadowEntry) {
   const viewport = { width: 800, height: 600, scrollX: 0, scrollY: 0, dpr: 1 };
-  const root = { id: 'root', children: [{ id: 'n1', children: [] }] };
-  const styleOf = (node) => (node.id === 'root'
-    ? { bgColor: [0, 0, 0, 0], borderWidth: 0, borderColor: [0, 0, 0, 0], radius: [0, 0, 0, 0] }
-    : { bgColor: [1, 0, 0, 1], borderWidth: 0, borderColor: [0, 0, 0, 0], radius: [0, 0, 0, 0], shadowRef: 0 });
-  const layoutOf = () => ({ x: 10, y: 10, width: 100, height: 50 });
-  return buildRenderPlan({ root, styleOf, layoutOf, sideTables: { shadow: [shadowEntry] }, viewport });
+  const boxShadow = normalizeBoxShadows(shadowEntry.boxShadow);
+  const items = [];
+  if (boxShadow.length > 0) {
+    const layer = boxShadow[0];
+    items.push({
+      kind: RENDER_KIND.BOX,
+      role: 'shadow',
+      rect: [10 - layer.spread, 10 - layer.spread, 100 + layer.spread * 2, 50 + layer.spread * 2],
+      color: layer.color,
+      flags: 1,
+      radius: [0, 0, 0, 0],
+      extra: [layer.blur, layer.spread, 0, layer.y],
+      shadow: layer,
+    });
+  }
+  items.push({ kind: RENDER_KIND.BOX, role: 'background', rect: [10, 10, 100, 50], color: [1, 0, 0, 1], radius: [0, 0, 0, 0], flags: 0 });
+  return { items, viewport };
 }
 
 test('M772 grouped entry end-to-end: resolver grouped boxShadow -> plan role:shadow -> packed OUTER instance -> drawPlan', () => {
