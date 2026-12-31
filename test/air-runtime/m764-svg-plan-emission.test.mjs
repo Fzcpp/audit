@@ -15,11 +15,34 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
-import {
-  buildRenderPlan,
-  packRenderPlan,
-  renderPlanItemToInstanceFields,
-} from './oracle/render-plan-oracle.mjs';
+import { readFileSync } from 'node:fs';
+
+import { createRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';
+import { packRenderPlan, renderPlanItemToInstanceFields } from '../../src/air-runtime/render-plan-pack.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+
+const CORE_WASM_BYTES = new Uint8Array(
+  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+);
+const coreInstance = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM_BYTES), {});
+const coreBinding = { exports: coreInstance.exports, memory: coreInstance.exports.memory };
+const styleResolver = new StyleResolver().setRules([]);
+
+function buildRenderPlan(input) {
+  const adapter = createRenderPlanCoreAdapter(coreBinding);
+  try {
+    const res = styleResolver.resolveTree(input.root, { viewport: { width: 400, height: 400, dpr: 1 } });
+    return adapter.buildPlan({
+      ...input,
+      viewport: { dpr: 1, ...input.viewport },
+      styleOf: (n) => res.stylesV2.get(n) || null,
+      styleRecordV2Of: (n) => res.stylesV2.get(n) || null,
+      styleRecordV2SideTables: res.sideTablesV2,
+    }).plan;
+  } finally {
+    adapter.dispose();
+  }
+}
 // NOTE: air-svg is outside this directory's source-scan import allowlist, so
 // the registry-shaped bridge is exercised with a duck-typed fake entry
 // ({ get(node) } -> { key }); the real registry chain is covered end-to-end
@@ -40,10 +63,13 @@ const SVG_RESOURCE = {
 const VIEWPORT = { width: 400, height: 400 };
 
 function makeSvgTree() {
-  const path = { nodeId: 9, tagName: 'path', childNodes: [] };
+  const path = { nodeId: 9, nodeType: 1, tagName: 'path', childNodes: [] };
   const text = { nodeId: 10, nodeType: 3, tagName: '#TEXT', textContent: 'x' };
-  const svg = { nodeId: 5, tagName: 'svg', childNodes: [path, text] };
-  const root = { nodeId: 1, tagName: 'DIV', childNodes: [svg] };
+  const svg = { nodeId: 5, nodeType: 1, tagName: 'svg', childNodes: [path, text] };
+  const root = { nodeId: 1, nodeType: 1, tagName: 'DIV', childNodes: [svg] };
+  path.parentNode = svg;
+  text.parentNode = svg;
+  svg.parentNode = root;
   const rects = new Map([
     [root, { x: 0, y: 0, width: 100, height: 100 }],
     [svg, { x: 10, y: 20, width: 24, height: 24 }],
@@ -144,7 +170,7 @@ test('m764 svg: registry-shaped bridge ({ get(node) } entry) works end-to-end', 
     },
   };
   const plan = buildRenderPlan({
-    root: { nodeId: 1, tagName: 'DIV', childNodes: [svg] },
+    root: { nodeId: 1, nodeType: 1, tagName: 'DIV', childNodes: [svg] },
     styleOf: () => ({}),
     layoutOf: (n) => (n === svg ? { x: 0, y: 0, width: 24, height: 24 } : { x: 0, y: 0, width: 100, height: 100 }),
     resourceMap: new Map([[SVG_KEY, SVG_RESOURCE]]),

@@ -8,56 +8,47 @@
 // engine-level viewport defaults participate in the same reuse key.
 //
 // Pure Node, self-contained helpers (style records built directly via the
-// air-contracts writers; no shared fixture edits).
+// StyleRecord v2 encoder; no shared fixture edits).
 import './wasm-default.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
-import {
-  DISPLAY,
-  FLEX_WRAP,
-  STYLE_U32,
-  UNIT,
-  createStyleRecord,
-  writeStyleF32,
-  writeStyleU32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 
 function len(spec) {
-  if (typeof spec === 'number') return { u: UNIT.PX, v: spec };
+  if (typeof spec === 'number') return { value: spec, unit: 'px' };
   const s = String(spec).trim().toLowerCase();
-  if (s === 'auto') return { u: UNIT.AUTO, v: 0 };
-  if (s.endsWith('%')) return { u: UNIT.PCT, v: Number(s.slice(0, -1)) };
-  if (s.endsWith('vw')) return { u: UNIT.VW, v: Number(s.slice(0, -2)) };
-  if (s.endsWith('vh')) return { u: UNIT.VH, v: Number(s.slice(0, -2)) };
-  if (s.endsWith('px')) return { u: UNIT.PX, v: Number(s.slice(0, -2)) };
-  return { u: UNIT.PX, v: Number(s) };
+  if (s === 'auto') return 'auto';
+  if (s.endsWith('%')) return { value: Number(s.slice(0, -1)), unit: 'percent' };
+  if (s.endsWith('vw')) return { value: Number(s.slice(0, -2)), unit: 'vw' };
+  if (s.endsWith('vh')) return { value: Number(s.slice(0, -2)), unit: 'vh' };
+  if (s.endsWith('px')) return { value: Number(s.slice(0, -2)), unit: 'px' };
+  return { value: Number(s), unit: 'px' };
 }
 
 function makeStyle(spec = {}) {
-  const rec = createStyleRecord();
-  for (const [prop, key] of [['width', 'WIDTH'], ['height', 'HEIGHT']]) {
-    if (spec[prop] === undefined) continue;
-    const { u, v } = len(spec[prop]);
-    writeStyleU32(rec, STYLE_U32[`${key}_U`], u);
-    writeStyleF32(rec, STYLE_U32[`${key}_V`], v);
+  const fields = {};
+  for (const prop of ['width', 'height']) {
+    if (spec[prop] !== undefined) fields[prop] = len(spec[prop]);
   }
-  if (spec.display === 'flex') writeStyleU32(rec, STYLE_U32.DISPLAY, DISPLAY.FLEX);
-  if (spec.flexWrap === 'wrap') writeStyleU32(rec, STYLE_U32.FLEX_WRAP, FLEX_WRAP.WRAP);
-  return rec;
+  if (spec.display) fields.display = spec.display;
+  if (spec.flexWrap) fields.flexWrap = spec.flexWrap;
+  return encodeStyleRecordV2(fields);
 }
 
 function el(styleSpec, children = []) {
-  return { tag: 'DIV', nodeType: 1, children, childNodes: children, record: makeStyle(styleSpec) };
+  const out = { tag: 'DIV', nodeType: 1, children, childNodes: children, styleRecordV2: makeStyle(styleSpec) };
+  for (const child of children) if (child && typeof child === 'object') child.parentNode = out;
+  return out;
 }
 
 function textNode(value) {
-  return { type: 'text', text: value, record: makeStyle({}) };
+  return { type: 'text', text: value, styleRecordV2: makeStyle({}) };
 }
 
-const getStyleRecord = (node) => (node && node.record ? node.record : null);
-const optsAt = (width, height, extra = {}) => ({ getStyleRecord, viewport: { width, height }, ...extra });
+const getStyleRecord = (node) => (node && node.styleRecordV2 ? node.styleRecordV2 : null);
+const optsAt = (width, height, extra = {}) => ({ getStyleRecord, getStyleRecordV2: getStyleRecord, viewport: { width, height }, ...extra });
 
 test('M1308 width resize: 50% child of an auto-width root follows the new viewport width', () => {
   const child = el({ width: '50%', height: 10 });

@@ -14,14 +14,7 @@ import { createRustLayout, setDefaultLayoutWasmSource } from '../../src/air-layo
 setDefaultLayoutWasmSource(new Uint8Array(fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url))));
 const rustLayout = createRustLayout();
 const layoutTree = (root, options) => rustLayout.layoutTree(root, options);
-import {
-  DISPLAY,
-  STYLE_U32,
-  UNIT,
-  createStyleRecord,
-  writeStyleF32,
-  writeStyleU32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 
 // M1076: intrinsic dimensions exposed by image-resources handles and resource-map
 // entries, pre-decode / post-decode / on-error, and how they feed layout's
@@ -44,19 +37,8 @@ function ratioOrZero(w, h) {
   return h > 0 && Number.isFinite(w) && Number.isFinite(h) ? w / h : 0;
 }
 
-function makeStyleRecord({ display = DISPLAY.BLOCK, width, height, aspectRatio } = {}) {
-  const rec = createStyleRecord();
-  writeStyleU32(rec, STYLE_U32.DISPLAY, display);
-  if (width !== undefined) {
-    writeStyleU32(rec, STYLE_U32.WIDTH_U, UNIT.PX);
-    writeStyleF32(rec, STYLE_U32.WIDTH_U + 1, width);
-  }
-  if (height !== undefined) {
-    writeStyleU32(rec, STYLE_U32.HEIGHT_U, UNIT.PX);
-    writeStyleF32(rec, STYLE_U32.HEIGHT_U + 1, height);
-  }
-  if (aspectRatio !== undefined) rec.aspectRatio = aspectRatio;
-  return rec;
+function makeStyleRecord({ display = 'block', width, height, aspectRatio } = {}) {
+  return encodeStyleRecordV2({ display, width, height, aspectRatio });
 }
 
 function layoutImageBox({ naturalWidth = 0, naturalHeight = 0, width, height, aspectRatio = 'auto', getIntrinsicSize } = {}) {
@@ -66,16 +48,17 @@ function layoutImageBox({ naturalWidth = 0, naturalHeight = 0, width, height, as
     naturalWidth,
     naturalHeight,
     childNodes: [],
-    record: makeStyleRecord({ display: DISPLAY.BLOCK, width, height, aspectRatio }),
+    styleRecordV2: makeStyleRecord({ display: 'block', width, height, aspectRatio }),
   };
   const root = {
     tag: 'DIV',
     nodeType: 1,
     childNodes: [img],
-    record: makeStyleRecord({ display: DISPLAY.BLOCK, width: 300 }),
+    styleRecordV2: makeStyleRecord({ display: 'block', width: 300 }),
   };
   const result = layoutTree(root, {
-    getStyleRecord: (node) => node.record,
+    getStyleRecord: (node) => node.styleRecordV2,
+    getStyleRecordV2: (node) => node.styleRecordV2,
     viewport: { width: 300, height: 600 },
     ...(getIntrinsicSize ? { getIntrinsicSize } : {}),
   });
