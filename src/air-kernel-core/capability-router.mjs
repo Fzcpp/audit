@@ -202,29 +202,6 @@ export const CORE_NAMESPACE_CAP = CORE_NAMESPACE_CAP_V5;
 export const CORE_NAMESPACES = CORE_NAMESPACES_V5;
 export const CORE_NAMESPACE_PREFIX = CORE_NAMESPACE_PREFIX_V5;
 
-// ---------------------------------------------------------------------------
-// Retired ABI 1-4 capability profile names still imported by out-of-scope src
-// modules (render-plan-core, anim-kernel-adapter, core-bootstrap). The ABI 1-4
-// masks are gone; these names alias the ABI 5 tables so an importer never
-// widens back to a retired mask (a 0x7e / 0xffe / 0x1ffe / 0x7ffe mask is
-// still a valid subset of 0x7ffffffe, but `options.abi` 1..4 fails closed).
-// ---------------------------------------------------------------------------
-export const CORE_CAP_V2 = CORE_CAP_V5;
-export const CORE_CAP_V3 = CORE_CAP_V5;
-export const CORE_CAP_V4 = CORE_CAP_V5;
-export const CORE_KNOWN_MASK_V2 = CORE_KNOWN_MASK_V5;
-export const CORE_KNOWN_MASK_V3 = CORE_KNOWN_MASK_V5;
-export const CORE_KNOWN_MASK_V4 = CORE_KNOWN_MASK_V5;
-export const CORE_NAMESPACE_CAP_V2 = CORE_NAMESPACE_CAP_V5;
-export const CORE_NAMESPACE_CAP_V3 = CORE_NAMESPACE_CAP_V5;
-export const CORE_NAMESPACE_CAP_V4 = CORE_NAMESPACE_CAP_V5;
-export const CORE_NAMESPACES_V2 = CORE_NAMESPACES_V5;
-export const CORE_NAMESPACES_V3 = CORE_NAMESPACES_V5;
-export const CORE_NAMESPACES_V4 = CORE_NAMESPACES_V5;
-export const CORE_NAMESPACE_PREFIX_V2 = CORE_NAMESPACE_PREFIX_V5;
-export const CORE_NAMESPACE_PREFIX_V3 = CORE_NAMESPACE_PREFIX_V5;
-export const CORE_NAMESPACE_PREFIX_V4 = CORE_NAMESPACE_PREFIX_V5;
-
 export const CORE_ROUTER_MODE = Object.freeze({
   AUTO: 'auto',
   CORE: 'core',
@@ -812,7 +789,7 @@ export function createCapabilityRouter(optionsInput) {
   const router = {
     /** Validated capability mask this router was built from. */
     capabilities: mask,
-    /** Capability profile this router was built from (1 default; 2 adds hit/svg/anim). */
+    /** Capability profile this router was built from (always 5). */
     abi: profile.abi,
     describe() {
       return describeCapabilities(mask, profileOptions);

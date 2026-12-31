@@ -489,26 +489,6 @@ export const CORE_REQUIRED_EXPORTS = CORE_REQUIRED_EXPORTS_V5;
 export const CORE_CAPABILITY_BITS = CORE_CAPABILITY_BITS_V5;
 export const CORE_NAMESPACE_CAPABILITY = CORE_NAMESPACE_CAPABILITY_V5;
 
-// ---------------------------------------------------------------------------
-// Retired ABI 1-4 profile names still imported by out-of-scope src modules
-// (namespace adapters, render-plan-core, web boot). The ABI 1-4 profiles
-// themselves are gone; these names are ABI 5 aliases only, so an importer
-// reading them validates against the ABI 5 surface and never widens back to
-// a retired profile.
-// ---------------------------------------------------------------------------
-export const CORE_ABI_VERSION_V2 = CORE_ABI_VERSION_V5;
-export const CORE_ABI_VERSION_V3 = CORE_ABI_VERSION_V5;
-export const CORE_ABI_VERSION_V4 = CORE_ABI_VERSION_V5;
-export const CORE_CAPABILITY_BITS_V3 = CORE_CAPABILITY_BITS_V5;
-export const CORE_CAPABILITY_BITS_V4 = CORE_CAPABILITY_BITS_V5;
-export const CORE_LAYOUT_EXPORTS_V3 = CORE_LAYOUT_EXPORTS_V5;
-export const CORE_STYLE_EXPORTS_V3 = CORE_STYLE_EXPORTS_V5;
-export const CORE_NAMESPACE_EXPORTS_V2 = CORE_NAMESPACE_EXPORTS_V5;
-export const CORE_NAMESPACE_EXPORTS_V3 = CORE_NAMESPACE_EXPORTS_V5;
-export const CORE_NAMESPACE_EXPORTS_V4 = CORE_NAMESPACE_EXPORTS_V5;
-export const CORE_RENDER_EXPORTS_V2 = CORE_RENDER_EXPORTS_V5;
-export const CORE_RENDER_EXPORTS_V3 = CORE_RENDER_EXPORTS_V5;
-
 export const CORE_ABI_PROFILES = Object.freeze({
   5: Object.freeze({
     abi: 5,
