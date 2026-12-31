@@ -1427,11 +1427,30 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     }
   }
 
+  // Synthetic pseudo layout nodes (`{ pseudoOf, pseudo }`, created by
+  // air-layout's `createPseudoNode`) are not elements the resolver can
+  // resolve: forwarding them verbatim reaches the kernel resolver's
+  // `rowForNodeOrPseudo`, which rejects the synthetic node as a root element
+  // (BAD_PARENT status 105). Route the accessor call to the originating
+  // element plus the normalized pseudo name instead, resolving the pseudo
+  // side record first when the resolver exposes `resolvePseudo`.
   function callResolverAccessor(name, node, viewport) {
     const fn = resolver[name];
     if (typeof fn !== 'function') return { present: false, value: undefined };
     const vp = resolveViewport(viewport);
     try {
+      if (isPseudoLayoutNode(node)) {
+        const origin = node.pseudoOf;
+        const pseudoName = normalizePseudoName(node.pseudo) || node.pseudo;
+        if (typeof resolver.resolvePseudo === 'function' && vp) {
+          try {
+            resolver.resolvePseudo(origin, pseudoName, { viewport: vp });
+          } catch (_pseudoResolveError) {
+            rethrowKernelFailure(_pseudoResolveError);
+          }
+        }
+        return { present: true, value: fn.call(resolver, origin, pseudoName) };
+      }
       return { present: true, value: vp ? fn.call(resolver, node, { viewport: vp }) : fn.call(resolver, node) };
     } catch (_accessorError) {
       rethrowKernelFailure(_accessorError);
