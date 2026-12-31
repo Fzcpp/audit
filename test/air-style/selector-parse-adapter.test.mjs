@@ -2,9 +2,10 @@
  * M402 VNODE-1b: selector parser adapter wiring.
  *
  * M392 added the default-off `selector-parse` Cargo feature to
- * `crates/audit-style-kernel` (8 `air_style_selector_*` exports,
- * `dist-selector/audit_style_kernel.wasm`). This suite covers the JS adapter
- * wiring:
+ * `crates/audit-style-kernel` (8 `air_style_selector_*` exports). The
+ * standalone `dist-selector` artifact is retired (ADR-033): the unified core
+ * `crates/audit-core/dist-v5/audit_core.wasm` carries the 8 exports natively.
+ * This suite covers the JS adapter wiring:
  *   - feature detection: `hasSelectorKernelExports` / `createSelectorParser`
  *     pick the kernel parser only when all 8 exports are present; the JS
  *     oracle `parseSelectorList` is the `createSelectorParser` fallback when
@@ -50,12 +51,10 @@ import {
   createStyleCoreAdapter,
 } from '../../src/air-style/style-core-adapter.mjs';
 import { SelectorSyntaxError, parseSelectorGroup } from '../../src/air-vnode/query.mjs';
+import { CORE_WASM_RELATIVE_PATH } from '../../src/air-kernel-core/core-loader.mjs';
 
-const SELECTOR_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-selector/audit_style_kernel.wasm', import.meta.url),
-);
 const CORE_V5_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL(`../../${CORE_WASM_RELATIVE_PATH}`, import.meta.url),
 );
 const FROZEN_STYLE_DISTS = [
   ['dist', 15, 18],
@@ -68,8 +67,15 @@ function instantiate(bytes) {
   return { exports: instance.exports, memory: instance.exports.memory };
 }
 
-const selectorWasm = instantiate(new Uint8Array(readFileSync(SELECTOR_WASM_PATH)));
 const coreV5 = instantiate(new Uint8Array(readFileSync(CORE_V5_WASM_PATH)));
+// Standalone-style-shaped surface: only the `air_style_*` exports + the shared
+// memory of the unified core (no `air_core_*` probes, no other namespace), so
+// the adapter's standalone path stays covered without a separate wasm artifact.
+const standaloneStyleExports = { memory: coreV5.memory };
+for (const key of Object.keys(coreV5.exports)) {
+  if (key.startsWith('air_style_')) standaloneStyleExports[key] = coreV5.exports[key];
+}
+const selectorWasm = { exports: standaloneStyleExports, memory: coreV5.memory };
 const coreNoSelector = {};
 for (const key of Object.keys(coreV5.exports)) {
   if (!key.startsWith('air_style_selector_')) coreNoSelector[key] = coreV5.exports[key];
@@ -233,17 +239,15 @@ test('M402 contract: selector kernel constants align with the 8-export ABI surfa
   assert.deepEqual([...STYLE_CORE_SELECTOR_FUNCTION_EXPORTS], [...SELECTOR_KERNEL_FUNCTION_EXPORTS]);
 });
 
-test('M402/M606 dist surface: dist-selector and dist-v5 expose the 8 selector exports; non-selector dists and stripped mocks do not', () => {
-  const mod = new WebAssembly.Module(new Uint8Array(readFileSync(SELECTOR_WASM_PATH)));
-  assert.deepEqual(WebAssembly.Module.imports(mod), [], 'dist-selector must have 0 imports');
+test('M402/M606 dist surface: the unified core dist-v5 exposes the 8 selector exports; non-selector dists and stripped mocks do not', () => {
+  const mod = new WebAssembly.Module(new Uint8Array(readFileSync(CORE_V5_WASM_PATH)));
+  assert.deepEqual(WebAssembly.Module.imports(mod), [], 'dist-v5 must have 0 imports');
   const names = WebAssembly.Module.exports(mod).map((entry) => entry.name);
-  assert.equal(names.length, 26);
-  assert.equal(names.filter((name) => name.startsWith('air_style_')).length, 23);
   for (const name of SELECTOR_KERNEL_FUNCTION_EXPORTS) {
-    assert.ok(names.includes(name), `dist-selector must export ${name}`);
+    assert.ok(names.includes(name), `dist-v5 must export ${name}`);
   }
-  assert.equal(selectorWasm.exports.air_style_selector_abi_version(), SELECTOR_KERNEL_ABI_VERSION);
-  assert.equal(hasSelectorKernelExports(selectorWasm.exports), true);
+  assert.equal(coreV5.exports.air_style_selector_abi_version(), SELECTOR_KERNEL_ABI_VERSION);
+  assert.equal(hasSelectorKernelExports(coreV5.exports), true);
 
   for (const [dir, fnCount, exportCount] of FROZEN_STYLE_DISTS) {
     const path = fileURLToPath(
