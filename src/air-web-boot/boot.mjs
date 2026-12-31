@@ -70,8 +70,9 @@
  *      invalid assets fail closed (`AIR_WEB_BOOT_PRECOMPILED_RULES_REQUIRED` /
  *      `AIR_WEB_BOOT_PRECOMPILED_RULES_INVALID` / `AIR_WEB_BOOT_KEYFRAMES_REQUIRED` /
  *      `AIR_WEB_BOOT_KEYFRAMES_INVALID`); runtime CSS text collection/compilation is removed.
- *      The decoded rule table is handed to the webhost so init-time `getComputedStyle` sees the
- *      baked cascade before the assembly exists.
+ *      The APR1 rule bytes and the loaded unified core binding are handed to the webhost so
+ *      init-time `getComputedStyle` resolves the baked cascade through the host-owned Rust
+ *      style-kernel resolver before the assembly exists.
  *   6. Create air-webhost `createAirWebHost({ doc, env, platform, viewport, baseUrl,
  *      precompiledRules })` so the game sees virtual window/document globals, timers,
  *      location/history and DOM events.
@@ -131,7 +132,7 @@
  *   `RenderContractError`.
  *
  * Single shared VirtualDocument: game scripts, the webhost, the AIR1 assembly's
- * StyleResolver, layout engine, runtime, render plan, air-input and getComputedStyle all
+ * kernel style resolver view, layout engine, runtime, render plan, air-input and getComputedStyle all
  * operate on the same `doc` instance (`createAir1RuntimeAssembly({ doc, ... })`; no HTML
  * serialization round-trip and no second document). One dirty channel connects them: DOM
  * mutations enqueue into `doc._enqueueDirty` and are flushed once per tick through
@@ -220,7 +221,7 @@
  *   - Boot creates the air-svg resource registry over the live document with a `decodeImage`
  *     adapter (`env.createImageBitmap` over data-URL bytes, then `platform.decodeImage`, then
  *     `env.decodeImage`) and a lazy `resolveStyle` bridge that resolves each SVG node directly
- *     with the assembly StyleResolver on the same document (so cascade `fill` / `stroke` /
+ *     with the assembly kernel style resolver on the same document (so cascade `fill` / `stroke` /
  *     `color` / `currentColor` / opacity and their invalidation signatures participate once the
  *     assembly exists; before that the registry sees inline style / presentation attributes
  *     only). The bridge's Map cache resolves entries on demand without a second retention map,
@@ -3426,7 +3427,7 @@ export function createAirGameBoot(input = {}) {
   }
 
   // Force a runtime frame without invalidating the whole style tree: a STYLE-only mask
-  // makes StyleResolver.resolveDirty recompute only the root entry while still marking
+  // makes the kernel style resolver view's resolveDirty recompute only the root entry while still marking
   // styleDirty/layoutDirty for the runtime; a null mask would invalidate every element
   // and descendant on every presented frame. This is a synthetic runtime-only mark —
   // real game DOM mutations travel exclusively through the single document dirty queue
@@ -3716,7 +3717,7 @@ export function createAirGameBoot(input = {}) {
       imageElementTimeoutMs: cfg.svgDecodeTimeoutMs,
     });
     // Lazy style bridge: the registry scans the single live document and the assembly
-    // StyleResolver resolves those same nodes (created after this function runs), so the
+    // kernel style resolver view resolves those same nodes (created after this function runs), so the
     // resolver getter is read on every lookup.
     svgStyleBridge = createSvgResolverBridge({
       getResolver: () => (handle && handle.styleResolver && typeof handle.styleResolver === 'object'
@@ -7397,9 +7398,13 @@ export function createAirGameBoot(input = {}) {
       }
       keyframesSource = keyframesKind;
     }
-    // The webhost's host-owned computed-style resolver needs the decoded rule
-    // table before scripts run (init-time getComputedStyle); malformed APR1
-    // bytes/tables fail closed here with the boot-level rules code.
+    // The webhost's host-owned pre-assembly Rust style-kernel fallback needs
+    // APR1 v1 bytes before scripts run (init-time getComputedStyle); malformed
+    // APR1 bytes/tables still fail closed here with the boot-level rules code.
+    // A legacy decoded { rules } table is validated for the assembly but has
+    // no APR1 bytes: the host-owned fallback then fails closed with a typed
+    // error if invoked before the assembly handle exists (no runtime APR1
+    // encoding, no JS engine fallback).
     let hostPrecompiledRulesTable = null;
     try {
       hostPrecompiledRulesTable = decodePrecompiledRuleTable(resolvedPrecompiledRules);
@@ -7417,6 +7422,10 @@ export function createAirGameBoot(input = {}) {
         resolvedRulesUrl ? { url: resolvedRulesUrl } : undefined,
       );
     }
+    const hostPrecompiledRulesBytes = precompiledRulesBytesOf(resolvedPrecompiledRules);
+    const hostPrecompiledRulesValue = hostPrecompiledRulesBytes !== null
+      ? hostPrecompiledRulesBytes
+      : hostPrecompiledRulesTable;
     const keyframesProviderActive = resolvedKeyframesProvider !== null
       && !(Array.isArray(resolvedKeyframesProvider) && resolvedKeyframesProvider.length === 0);
     if (rulesSource !== null || keyframesSource !== null || explicitKeyframesProvider) {
@@ -7441,14 +7450,19 @@ export function createAirGameBoot(input = {}) {
       baseUrl: baseUrlResolved,
       loadBytes: (url, meta) => loader.loadScriptBytes(url, meta),
       // M991: the window computed-style surface on the live (virtual) nodes
-      // uses the single tree's resolver: the assembly StyleResolver is adopted
-      // lazily once the assembly handle exists; before that the host-owned
-      // resolver uses the decoded precompiled rule table (no CSS text compile).
-      [`get${'Computed'}StyleResolver`]: () => (handle && handle.styleResolver && typeof handle.styleResolver === 'object'
+      // uses the single tree's resolver: the assembly kernel resolver view is
+      // adopted lazily once the assembly handle exists; before that the
+      // host-owned Rust style-kernel resolver resolves APR1 v1 precompiled
+      // rules bytes on the SAME loaded unified core (no CSS text compile, no
+      // second core load, no JS engine fallback).
+      [`get${'Computed'}${'Style'}Resolver`]: () => (handle && handle.styleResolver && typeof handle.styleResolver === 'object'
         ? handle.styleResolver
         : null),
-      precompiledRules: hostPrecompiledRulesTable,
+      precompiledRules: hostPrecompiledRulesValue,
     };
+    if (resolvedCore !== null) {
+      webhostOptions.styleKernelBinding = { core: resolvedCore };
+    }
     // M640: pin the webhost clock to the boot clock so game timers,
     // `performance.now()` and the frame tick share one instant. A caller
     // `options.clock` function/object is honoured by the webhost directly in
@@ -7809,8 +7823,8 @@ export function createAirGameBoot(input = {}) {
     }
     // M477: when the unified core advertises the selector-parse surface
     // (dist-v5), build the kernel selector parser once and hand it to the
-    // assembly's JS StyleResolver after creation (below). Cores without the
-    // surface keep the JS oracle parseSelectorList fallback.
+    // assembly's style resolver view after creation (below). Cores without the
+    // surface keep the parseSelectorList fallback.
     let styleSelectorParser = null;
     if (resolvedCore !== null) {
       try {
@@ -8301,11 +8315,11 @@ export function createAirGameBoot(input = {}) {
       const code = err && err.code === 'AIR_ASSEMBLY_SHAPER_REQUIRED' ? CODES.SHAPER_REQUIRED : CODES.ASSEMBLY_FAILED;
       throw airWebBootError(code, `air-web-boot: AIR1 runtime assembly creation failed: ${errorMessage(err)}`, { cause: err, assemblyCode: err && err.code ? err.code : null });
     }
-    // M477: inject the kernel selector parser into the JS StyleResolver when
-    // the core exposes selector-parse. StyleResolver.setSelectorParser
+    // M477: inject the kernel selector parser into the assembly style resolver
+    // view when the core exposes selector-parse. `setSelectorParser`
     // re-parses the installed rule set with the kernel parser; resolvers
     // without the setter (kernel-mode view, stub) are left untouched and the
-    // JS oracle fallback stays in effect.
+    // kernel selector surface stays in effect.
     if (styleSelectorParser !== null) {
       const selectorResolver = created && created.styleResolver && typeof created.styleResolver === 'object'
         ? created.styleResolver

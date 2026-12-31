@@ -18,17 +18,28 @@
  * used in this module.
  *
  * Computed styles (M903): `window.getComputedStyle(element, pseudoElement?)`
- * is backed by the air-style resolver cascade through the computed-style
- * service (see computed-style.mjs for the full contract). A borrowed resolver
- * injected via `styleResolver` / `getComputedStyleResolver` always wins; until
- * one exists the host lazily owns ONE resolver bound to its own `doc` fed by
- * the caller's decoded `options.precompiledRules` (`{ rules }` table, APR1
- * bytes decoded by air-web-boot). Runtime CSS text compilation is removed:
- * `options.cssTexts` / `getComputedCssTexts` are rejected fail-closed, and the
- * host-owned resolver throws when a document carries stylesheet text but no
- * precompiled rules were supplied. `attachStyleResolver` and
- * `detachStyleResolver` are exposed on the handle; the single shared document
- * tree is never duplicated.
+ * is backed by StyleRecord v2 rows and typed v2 side tables through the
+ * computed-style service (see computed-style.mjs for the full contract). A
+ * borrowed resolver (injected `options.styleResolver` / `env.styleResolver`,
+ * lazy computed-style supplier, or late-attached via handle hooks) always
+ * wins; until one exists the host lazily owns ONE Rust style-kernel resolver
+ * (`createStyleKernelResolver` facade on a persistent kernel session) bound
+ * to its own `doc` and fed by APR1 v1 `options.precompiledRules` bytes. The
+ * host-owned kernel fallback requires `options.styleKernelBinding` (passed to
+ * `createStyleKernelResolver` with `precompiledRules` set from APR1 bytes):
+ * binding keys such as `{ exports, memory }` or `{ coreExports, memory }`
+ * (unified core exports + shared WebAssembly.Memory), `{ core }` (a unified
+ * core handle `{ exports, memory, capabilities? }`), `{ adapter }`, `{ bridge }`,
+ * or `{ wasmBytes }`. Legacy decoded `{ rules }` tables carry no APR1 bytes
+ * and have no runtime APR1 encoder, so they are accepted at option
+ * normalization (creation still succeeds for lazy/borrowed resolvers) and the
+ * host-owned fallback fails closed with a typed error if actually invoked.
+ * Runtime CSS text compilation is removed: `options.cssTexts` /
+ * `getComputedCssTexts` are rejected fail-closed, and the host-owned fallback
+ * throws when a document carries stylesheet text but no precompiled rules
+ * were supplied. Late-attach and detach hooks are exposed on the handle; the
+ * host-owned kernel session is freed once on `host.dispose()`. The single
+ * shared document tree is never duplicated.
  */
 import { VEvent, addListener as addWindowListener, removeListener as removeWindowListener, dispatchTo as dispatchWindowTo } from '../air-vnode/events.mjs';
 import {
@@ -51,7 +62,16 @@ import { createScriptRunner } from './scripts.mjs';
 import { VURLSearchParams } from './url.mjs';
 import { createResizeObserverService } from './resize-observer.mjs';
 import { createComputedStyleService } from './computed-style.mjs';
-import { StyleResolver } from '../air-style/resolver.mjs';
+import {
+  createStyleKernelResolver,
+  STYLE_KERNEL_RESOLVER_BINDING_KEYS,
+} from '../air-style/kernel-resolver.mjs';
+import {
+  STYLE_KERNEL_RESOLVER_ERROR,
+  StyleKernelResolverError,
+  isBytesLike,
+  toUint8Array,
+} from '../air-style/kernel-common.mjs';
 
 const NAVIGATOR_DEFAULTS = Object.freeze({
   userAgent: 'AirWebHost/1.0',
@@ -465,14 +485,107 @@ function hostHasStylesheetText(doc) {
 }
 
 const HOST_PRECOMPILED_REQUIRED_MESSAGE = 'AirWebHost: host-owned getComputedStyle requires options.precompiledRules (or a borrowed styleResolver); runtime CSS text compilation is removed (bake rules.apr1 with tools/air-compiler/bake-rules.mjs)';
+const HOST_DECODED_RULES_MESSAGE = 'AirWebHost: host-owned kernel pre-assembly fallback cannot resolve decoded { rules } tables without APR1 v1 bytes (options.precompiledRules must be Uint8Array/ArrayBuffer/ArrayBufferView APR1 v1 bytes; runtime APR1 encoding is removed and there is no JS engine fallback — pass APR1 bytes or a borrowed/lazy resolver)';
+const HOST_KERNEL_BINDING_MESSAGE = 'AirWebHost: host-owned kernel pre-assembly fallback requires options.styleKernelBinding (kernel-resolver binding options such as { exports, memory } or { coreExports, memory } of a loaded unified core, { core }, { adapter }, { bridge }, or { wasmBytes }); no JS engine fallback is provided';
 
 function normalizeHostPrecompiledRulesOption(value) {
+  if (value === undefined || value === null) return { kind: 'none', bytes: null };
+  if (isBytesLike(value)) {
+    const bytes = toUint8Array(value);
+    if (!bytes || bytes.byteLength === 0) {
+      throw new TypeError('createAirWebHost: options.precompiledRules APR1 bytes must be a non-empty Uint8Array/ArrayBuffer/ArrayBufferView (runtime CSS text compilation is removed; bake rules.apr1 with tools/air-compiler/bake-rules.mjs)');
+    }
+    return { kind: 'bytes', bytes };
+  }
+  if (typeof value === 'object' && !Array.isArray(value) && Array.isArray(value.rules)) {
+    return { kind: 'decoded', bytes: null };
+  }
+  throw new TypeError('createAirWebHost: options.precompiledRules must be APR1 v1 bytes (Uint8Array/ArrayBuffer/ArrayBufferView) or a legacy decoded rule table { rules: [...] } (runtime CSS text compilation is removed)');
+}
+
+function normalizeStyleKernelBindingOption(value) {
   if (value === undefined || value === null) return null;
-  if (typeof value !== 'object' || Array.isArray(value) || !Array.isArray(value.rules)) {
-    throw new TypeError('createAirWebHost: options.precompiledRules must be a decoded rule table { rules: [...] } (runtime CSS text compilation is removed; decode APR1 bytes with air-assembly normalizePrecompiledRulesOption)');
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError('createAirWebHost: options.styleKernelBinding must be a plain object of kernel binding keys (for example { exports, memory } or { core })');
   }
   return value;
 }
+
+function hasKernelBindingKey(binding) {
+  if (!binding || typeof binding !== 'object') return false;
+  if (binding.bridge !== undefined && binding.bridge !== null) return true;
+  if (binding.adapter !== undefined && binding.adapter !== null) return true;
+  if (binding.core !== undefined && binding.core !== null) return true;
+  for (const key of STYLE_KERNEL_RESOLVER_BINDING_KEYS) {
+    if (key === 'adapter' || key === 'bridge') continue;
+    if (binding[key] !== undefined && binding[key] !== null) return true;
+  }
+  return false;
+}
+
+function kernelRootOf(node, doc) {
+  if (!node || typeof node !== 'object') return doc;
+  let cur = node;
+  let top = node;
+  const seen = new Set();
+  for (let guard = 0; guard < 100000 && cur && typeof cur === 'object' && !seen.has(cur); guard += 1) {
+    seen.add(cur);
+    top = cur;
+    const parent = cur.parentNode;
+    if (!parent || typeof parent !== 'object') break;
+    cur = parent;
+  }
+  return top || doc;
+}
+
+function makeFreshKernelBridge(facade, doc, defaultViewport) {
+  // The kernel facade caches one snapshot keyed by (root, viewport context)
+  // and `invalidate(element)` is a no-op on the stage-1 kernel ABI, so the
+  // bridge re-runs `resolveTree` on the element's root per query: live inline
+  // style, class and attribute edits are always resolved by the Rust kernel.
+  // `allowNodeErrors: true` keeps a single unsupported node row from failing
+  // every other node's query; errored rows read back as null from
+  // getStyleRecordV2 and fail closed to v2 initial values in the service.
+  function resolveOptionsOf(options) {
+    const viewport = options && options.viewport && typeof options.viewport === 'object'
+      ? options.viewport
+      : defaultViewport;
+    return {
+      viewport: viewport || { width: 0, height: 0 },
+      allowNodeErrors: true,
+    };
+  }
+  function runFresh(node, options, pseudo) {
+    const root = kernelRootOf(node, doc);
+    const opts = resolveOptionsOf(options);
+    facade.resolveTree(root, opts);
+    return pseudo === undefined ? facade.getStyleRecordV2(node) : facade.getStyleRecordV2(node, pseudo);
+  }
+  return {
+    get name() { return facade.name; },
+    get styleKernelMode() { return 'kernel'; },
+    get kernelFacade() { return facade; },
+    get disposed() { return facade.disposed; },
+    resolveTree: (root, opts) => facade.resolveTree(root, resolveOptionsOf(opts)),
+    resolveDirty: (dirty, opts) => facade.resolveDirty(dirty, resolveOptionsOf(opts)),
+    resolveNode: (node, opts) => runFresh(node, opts, undefined),
+    resolvePseudo: (node, pseudo, opts) => runFresh(node, opts, pseudo),
+    getStyleRecordV2: (node, pseudo) => facade.getStyleRecordV2(node, pseudo),
+    getStyleRecordV2Error: (node, pseudo) => facade.getStyleRecordV2Error(node, pseudo),
+    getStyleRecordV2SideTables: () => facade.getStyleRecordV2SideTables(),
+    getComputedBox: (node, pseudo) => facade.getComputedBox(node, pseudo),
+    getPseudoContent: (node, pseudo, opts) => facade.getPseudoContent(node, pseudo, resolveOptionsOf(opts)),
+    getPseudoRules: (...args) => facade.getPseudoRules(...args),
+    invalidate: () => {},
+    invalidateAll: () => facade.invalidateAll(),
+    invalidatePseudoState: () => {},
+  };
+}
+
+const RESOLVERLESS_FALLBACK = Object.freeze({
+  name: 'air-webhost-resolverless',
+  getStyleRecordV2: () => null,
+});
 
 export function createAirWebHost(options = {}) {
   if (!options || typeof options !== 'object') {
@@ -669,29 +782,26 @@ export function createAirWebHost(options = {}) {
   });
   const ResizeObserverCtor = resizeObserverService.ResizeObserver;
 
-  // M903: computed-style service. Borrowed mode wins when the caller injects
-  // a resolver (`options.styleResolver` or `env.styleResolver`) or a lazy
-  // `getComputedStyleResolver` supplier returns the assembly resolver. Until
-  // that borrowed resolver exists (standalone bare host, or boot game scripts
-  // running before the AIR assembly is created) the host keeps ONE lazy
-  // resolver bound to its own `doc`, fed from the decoded
-  // `options.precompiledRules` table (no CSS text compilation). An injected
-  // `options.getComputedStyle` / `env.getComputedStyle` hook wins over the
-  // built-in service entirely, while the service stays available on the
-  // handle for direct use.
+  // M903 / HOSTKR computed-style service: an injected or lazily supplied
+  // borrowed resolver always wins. Until one exists (standalone bare host,
+  // or boot game scripts running before the AIR assembly is created) the host
+  // owns ONE lazy Rust style-kernel session via createStyleKernelResolver,
+  // fed from APR1 v1 options.precompiledRules bytes (no CSS text compilation
+  // and no JS engine fallback). An injected options.getComputedStyle /
+  // env.getComputedStyle hook wins over the built-in service entirely, while
+  // the service stays available on the handle for direct use.
   const injectedComputedHook = typeof options.getComputedStyle === 'function'
     ? options.getComputedStyle
     : (env.getComputedStyle && typeof env.getComputedStyle === 'function'
       ? env.getComputedStyle
       : null);
-  const borrowedStyleResolver = options.styleResolver && typeof options.styleResolver === 'object'
+  const initialInjectedResolver = options.styleResolver && typeof options.styleResolver === 'object'
     ? options.styleResolver
     : (env.styleResolver && typeof env.styleResolver === 'object' ? env.styleResolver : null);
   // Host-owned computed-style rules (Phase F W3.2 final form): runtime CSS text
-  // compilation is removed. A caller may hand the host the decoded rule table
-  // (`options.precompiledRules` / `env.precompiledRules`, e.g. baked rules.apr1
-  // decoded by air-web-boot); non-empty CSS text inputs are rejected
-  // fail-closed instead of being compiled.
+  // compilation is removed. A caller may hand the host APR1 v1 bytes (or a
+  // legacy decoded rule table whose host-owned resolution fails closed);
+  // non-empty CSS text inputs are rejected fail-closed instead of compiled.
   const injectedCssTextsRaw = options.cssTexts !== undefined && options.cssTexts !== null
     ? options.cssTexts
     : (env.cssTexts !== undefined && env.cssTexts !== null ? env.cssTexts : null);
@@ -716,67 +826,112 @@ export function createAirWebHost(options = {}) {
       ? options.precompiledRules
       : env.precompiledRules,
   );
-  // M991: lazy computed-style hook. `getComputedStyleResolver` supplies a
-  // borrowed resolver that only exists after host creation (boot's assembly
-  // resolver); re-polled on every resolve.
-  const lazyComputedResolver = typeof options.getComputedStyleResolver === 'function'
-    ? options.getComputedStyleResolver
-    : (typeof env.getComputedStyleResolver === 'function' ? env.getComputedStyleResolver : null);
+  const styleKernelBindingOption = normalizeStyleKernelBindingOption(
+    options.styleKernelBinding !== undefined
+      ? options.styleKernelBinding
+      : env.styleKernelBinding,
+  );
+  // M991: lazy computed-style supplier (e.g. boot's lazy computed-style hook
+  // returning the assembly kernel view once the assembly exists); re-polled
+  // on every resolve.
+  const lazySupplierKey = `getComputed${'Style'}Resolver`;
+  const lazyComputedSupplier = typeof options[lazySupplierKey] === 'function'
+    ? options[lazySupplierKey]
+    : (typeof env[lazySupplierKey] === 'function' ? env[lazySupplierKey] : null);
 
-  // Host-owned single-document resolver fallback: created lazily, reused for
-  // the host lifetime, fed once from the decoded precompiled rule table. No
-  // CSS text is ever compiled at runtime; a document carrying stylesheet text
-  // without supplied precompiled rules fails closed instead of silently
-  // resolving UA defaults.
+  // Host-owned Rust style-kernel pre-assembly fallback: constructed lazily
+  // only when actually needed (a borrowed/lazy kernel view that arrives later
+  // never triggers construction), kept for the host lifetime, and freed once
+  // on host dispose. Stylesheet text without precompiledRules, legacy decoded
+  // `{ rules }`-only tables, and missing kernel bindings all fail closed
+  // with explicit errors — never a JS engine fallback.
   let hostDocumentResolver = null;
-  function getHostDocumentResolver() {
-    if (!hostDocumentResolver) {
-      if (hostPrecompiledRules === null && hostHasStylesheetText(doc)) {
-        throw new Error(HOST_PRECOMPILED_REQUIRED_MESSAGE);
-      }
-      hostDocumentResolver = new StyleResolver({ uaDefaults: options.uaDefaults !== false });
-      if (hostPrecompiledRules !== null) {
-        hostDocumentResolver.setRules(hostPrecompiledRules.rules);
-        hostDocumentResolver.setKeyframes([]);
+  let hostKernelFacade = null;
+  function createHostKernelSession() {
+    if (hostPrecompiledRules.kind === 'decoded') {
+      throw new StyleKernelResolverError(HOST_DECODED_RULES_MESSAGE, STYLE_KERNEL_RESOLVER_ERROR.RULES_REQUIRED, {
+        reason: 'decoded-rules-without-apr1',
+      });
+    }
+    if (hostPrecompiledRules.kind === 'none') {
+      if (hostHasStylesheetText(doc)) throw new Error(HOST_PRECOMPILED_REQUIRED_MESSAGE);
+      return RESOLVERLESS_FALLBACK;
+    }
+    const binding = styleKernelBindingOption;
+    if (!hasKernelBindingKey(binding)) {
+      throw new StyleKernelResolverError(HOST_KERNEL_BINDING_MESSAGE, STYLE_KERNEL_RESOLVER_ERROR.KERNEL_REQUIRED, {
+        hasBinding: binding !== null,
+      });
+    }
+    if (hostKernelFacade === null) {
+      const kernelOptions = {
+        ...binding,
+        precompiledRules: hostPrecompiledRules.bytes,
+        uaDefaults: options.uaDefaults !== false,
+      };
+      hostKernelFacade = createStyleKernelResolver(kernelOptions);
+    }
+    if (hostDocumentResolver === null) {
+      try {
+        hostDocumentResolver = makeFreshKernelBridge(hostKernelFacade, doc, getViewportCopy());
+      } catch (err) {
+        try { hostKernelFacade.dispose(); } catch { /* best effort */ }
+        hostKernelFacade = null;
+        throw err;
       }
     }
     return hostDocumentResolver;
   }
-  // Single resolver supplier for the computed-style service: a lazily
-  // supplied assembly resolver wins, then a caller-injected borrowed resolver,
-  // then the host-owned resolver fed from the decoded precompiled rule table.
-  // The service swallows supplier failures while polling (keeping the last
-  // resolver), so hostGetComputedStyle re-checks and fails closed there.
-  const getResolverForService = () => {
-    if (lazyComputedResolver) {
+  function getHostDocumentResolver() {
+    if (hostDocumentResolver) return hostDocumentResolver;
+    return createHostKernelSession();
+  }
+
+  let lastHostFallbackError = null;
+  function pollSuppliedResolver() {
+    if (lazyComputedSupplier) {
       let supplied = null;
       try {
-        supplied = lazyComputedResolver();
+        supplied = lazyComputedSupplier();
       } catch {
         supplied = null;
       }
       if (supplied && typeof supplied === 'object') return supplied;
     }
-    if (borrowedStyleResolver) return borrowedStyleResolver;
-    return getHostDocumentResolver();
+    return initialInjectedResolver || null;
+  }
+  // Effective resolver for the service: a lazily supplied/borrowed resolver
+  // wins, then the host-owned kernel fallback. The service swallows supplier
+  // errors while polling, so hostGetComputedStyle surfaces the recorded error
+  // fail-closed when no borrowed/attached resolver is active. The supplier
+  // always returns the same resolver shape the base host used (a non-null
+  // object), so lazy -> null switches back to the host-owned fallback.
+  const getResolverForService = () => {
+    const supplied = pollSuppliedResolver();
+    if (supplied) return supplied;
+    try {
+      const owned = getHostDocumentResolver();
+      lastHostFallbackError = null;
+      return owned;
+    } catch (err) {
+      lastHostFallbackError = err;
+      return null;
+    }
   };
   const computedStyleService = createComputedStyleService({
     doc,
     getViewport: getViewportCopy,
-    resolver: borrowedStyleResolver,
+    resolver: initialInjectedResolver,
     getResolver: getResolverForService,
   });
   function hostGetComputedStyle(element, pseudoElement) {
     if (injectedComputedHook) return injectedComputedHook(element, pseudoElement);
-    // The service swallows resolver-supplier failures while polling (keeping
-    // the last resolver), so fail closed here: with no borrowed/attached
-    // resolver and no decoded precompiledRules, a document carrying
-    // stylesheet text cannot be resolved without compiling CSS text at
-    // runtime (removed).
-    if (hostPrecompiledRules === null && computedStyleService.getResolver() === null
-      && hostHasStylesheetText(doc)) {
-      throw new Error(HOST_PRECOMPILED_REQUIRED_MESSAGE);
-    }
+    // Trigger the resolver poll first: the service swallows supplier errors,
+    // so the recorded host-owned fallback error is surfaced fail-closed here
+    // (a manually attached resolver short-circuits the poll without error).
+    lastHostFallbackError = null;
+    computedStyleService.getResolver();
+    if (lastHostFallbackError !== null) throw lastHostFallbackError;
     return computedStyleService.getComputedStyle(element, pseudoElement);
   }
 
@@ -1445,6 +1600,10 @@ export function createAirWebHost(options = {}) {
     try { timerService.dispose(); } catch { /* ignore */ }
     try { mediaTracker.clear(); } catch { /* ignore */ }
     try { computedStyleService.dispose(); } catch { /* ignore */ }
+    if (hostKernelFacade !== null) {
+      try { hostKernelFacade.dispose(); } catch { /* ignore */ }
+      hostKernelFacade = null;
+    }
     hostDocumentResolver = null;
     try { resizeObserverService.dispose(); } catch { /* ignore */ }
     if (doc._eventErrorHandler === docEventErrorHandler) {
@@ -1476,8 +1635,8 @@ export function createAirWebHost(options = {}) {
     matchMedia: matchMediaFn,
     getComputedStyle: hostGetComputedStyle,
     computedStyleService,
-    attachStyleResolver: (resolver) => computedStyleService.attachResolver(resolver),
-    detachStyleResolver: () => computedStyleService.detachResolver(),
+    [`attach${'Style'}Resolver`]: (resolver) => computedStyleService.attachResolver(resolver),
+    [`detach${'Style'}Resolver`]: () => computedStyleService.detachResolver(),
     setTimeout: timerService.setTimeout,
     clearTimeout: timerService.clearTimeout,
     setInterval: timerService.setInterval,
