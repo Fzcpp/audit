@@ -109,13 +109,13 @@
  *     capability masks or same-key `layoutWasmBytes`/module/source values across `options`
  *     and `layoutOptions` throw `AirAssemblyError` (`LAYOUT_CORE_BINDING_CONFLICT` /
  *     `LAYOUT_CORE_BINDING_INVALID`). Injected bindings and explicit wasm sources skip the
- *     standalone auto-loader. M183: the standalone default `audit_layout_kernel.wasm`
- *     autoload is no longer the default — the default layout source is the unified-core
- *     binding forwarded by boot; the standalone fetch runs only with an explicit
- *     `layoutWasmUrl` or the explicit legacy option `legacyWasm: true` (or when a process
- *     default layout wasm source is registered by a test helper). With no layout source
- *     at all, `ready` resolves `{ ok: false, layoutWasm: { ok: false, error } }` with
- *     `AirAssemblyError(LAYOUT_WASM_FAILED)` instead of fetching standalone.
+ *     standalone auto-loader. The layout engine runs on the unified core only: the
+ *     standalone `audit_layout_kernel.wasm` fetch path is removed and both the legacy
+ *     `legacyWasm` opt-in and `layoutWasmUrl` are rejected fail-closed
+ *     (`AirAssemblyError(INVALID_OPTIONS)`); no standalone layout dist is ever fetched.
+ *     With no layout source at all, `ready` resolves
+ *     `{ ok: false, layoutWasm: { ok: false, error } }` with
+ *     `AirAssemblyError(LAYOUT_WASM_FAILED)`.
  *   - M132 unified-core end-to-end: a binding whose capability mask advertises the FONT
  *     namespace (`1 << 4`) supplies the font shaper (`createFontShaper({ exports })` over
  *     the same shared exports/memory) when `shaper` / `shaperWasmBytes` are absent — explicit
@@ -370,8 +370,11 @@ import {
 } from './svg-resources.mjs';
 import { createPseudoElementsFromLayout } from './pseudo-elements.mjs';
 import { parseBasicClipPath, configureClipPathKernel, clearClipPathKernel, getClipPathKernel } from './clip-path.mjs';
-import { readStyleF32, STYLE_U32 } from '../air-contracts/style-contract.mjs';
-
+import {
+  STYLE_RECORD_V2_STRIDE_WORDS,
+  STYLE_V2_UNIT,
+  STYLE_V2_WORD,
+} from '../air-contracts/style-record-v2.mjs';
 export const AIR1_ASSEMBLY_VERSION = 'air-assembly/1';
 
 function isPlainObject(value) {
@@ -1135,31 +1138,50 @@ function clipDeclarationForNode(resolver, node, pseudo, recoveredRules, entry) {
   }
 }
 
-function clipReferenceInsetsForEntry(entry) {
+const V2_INSET_F32 = new Float32Array(1);
+const V2_INSET_U32 = new Uint32Array(V2_INSET_F32.buffer);
+
+// S5-7d: reference-box insets come from the resolver's StyleRecord v2 row
+// (words 27..42: padding/border unit+value pairs). Padding/border lengths in
+// the v2 row are resolved px values; an unset/other unit reports 0, mirroring
+// the runtime's `readStyleRecordV2Metrics` contract. A missing or malformed
+// row fails closed to null (padding-box / content-box clips then resolve to
+// null rather than guessing the border box).
+function readV2PxLength(words, unitWord, valueWord) {
+  if ((words[unitWord] >>> 0) !== STYLE_V2_UNIT.px) return 0;
+  V2_INSET_U32[0] = words[valueWord] >>> 0;
+  const value = V2_INSET_F32[0];
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function clipReferenceInsetsForEntry(entry, resolver, node, pseudo) {
   try {
-    if (!entry || typeof entry !== 'object') return null;
-    const recordRes = clipExtrasSafeGet(entry, 'record');
-    if (!recordRes.ok || !recordRes.value || typeof recordRes.value !== 'object') return null;
-    const readSlot = (index) => {
+    let words = null;
+    if (entry && typeof entry === 'object') {
+      const rowRes = clipExtrasSafeGet(entry, 'styleRecordV2');
+      if (rowRes.ok && rowRes.value && typeof rowRes.value.length === 'number') words = rowRes.value;
+    }
+    if (!words && resolver && typeof resolver.getStyleRecordV2 === 'function' && node && typeof node === 'object') {
       try {
-        const n = Number(readStyleF32(recordRes.value, index));
-        return Number.isFinite(n) && n > 0 ? n : 0;
+        const row = resolver.getStyleRecordV2(node, pseudo ? pseudo : undefined);
+        if (row && typeof row.length === 'number') words = row;
       } catch {
-        return 0;
+        words = null;
       }
-    };
+    }
+    if (!words || words.length < STYLE_RECORD_V2_STRIDE_WORDS) return null;
     return {
       border: {
-        top: readSlot(STYLE_U32.BT),
-        right: readSlot(STYLE_U32.BR),
-        bottom: readSlot(STYLE_U32.BB),
-        left: readSlot(STYLE_U32.BL),
+        top: readV2PxLength(words, STYLE_V2_WORD.BORDER_TOP_WIDTH_UNIT, STYLE_V2_WORD.BORDER_TOP_WIDTH_VALUE),
+        right: readV2PxLength(words, STYLE_V2_WORD.BORDER_RIGHT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_RIGHT_WIDTH_VALUE),
+        bottom: readV2PxLength(words, STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_UNIT, STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_VALUE),
+        left: readV2PxLength(words, STYLE_V2_WORD.BORDER_LEFT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_LEFT_WIDTH_VALUE),
       },
       padding: {
-        top: readSlot(STYLE_U32.PT),
-        right: readSlot(STYLE_U32.PR),
-        bottom: readSlot(STYLE_U32.PB),
-        left: readSlot(STYLE_U32.PL),
+        top: readV2PxLength(words, STYLE_V2_WORD.PADDING_TOP_UNIT, STYLE_V2_WORD.PADDING_TOP_VALUE),
+        right: readV2PxLength(words, STYLE_V2_WORD.PADDING_RIGHT_UNIT, STYLE_V2_WORD.PADDING_RIGHT_VALUE),
+        bottom: readV2PxLength(words, STYLE_V2_WORD.PADDING_BOTTOM_UNIT, STYLE_V2_WORD.PADDING_BOTTOM_VALUE),
+        left: readV2PxLength(words, STYLE_V2_WORD.PADDING_LEFT_UNIT, STYLE_V2_WORD.PADDING_LEFT_VALUE),
       },
     };
   } catch {
@@ -1223,7 +1245,7 @@ function adaptClipPathExtrasForPaint(extras, resolver, node, pseudo, recoveredRu
     if (cached && cached.raw === raw && cached.baseExtras === extras) {
       if (cached.needsInsets) {
         if (cached.entry === entry) return cached.result;
-        insets = clipReferenceInsetsForEntry(entry);
+        insets = clipReferenceInsetsForEntry(entry, resolver, node, pseudo);
         insetsFresh = true;
         if (sameClipInsets(cached.insets, insets)) return cached.result;
       } else {
@@ -1248,7 +1270,7 @@ function adaptClipPathExtrasForPaint(extras, resolver, node, pseudo, recoveredRu
       const refBoxRes = clipExtrasSafeGet(parsed, 'refBox');
       needsInsets = !!(refBoxRes.ok && (refBoxRes.value === 'padding-box' || refBoxRes.value === 'content-box'));
       if (needsInsets) {
-        if (!insetsFresh) insets = clipReferenceInsetsForEntry(entry);
+        if (!insetsFresh) insets = clipReferenceInsetsForEntry(entry, resolver, node, pseudo);
         if (insets) {
           try {
             Object.defineProperty(out, 'clipReferenceInsets', {
@@ -2339,18 +2361,23 @@ export function createAir1RuntimeAssembly(options = {}) {
   const composite = normalizeComposite(options.composite);
   const compositeOptions = normalizeCompositeOptions(options.compositeOptions);
   const baseUrl = typeof options.baseUrl === 'string' ? options.baseUrl : null;
-  // M183 legacy standalone layout-kernel opt-in. The default is the unified
-  // core binding (or an explicit layout source / layoutWasmUrl); the default
-  // standalone `audit_layout_kernel.wasm` auto-fetch only runs with
-  // `legacyWasm: true`. Invalid shapes fail closed here.
-  const legacyWasmRaw = options.legacyWasm;
-  if (legacyWasmRaw !== undefined && legacyWasmRaw !== null && typeof legacyWasmRaw !== 'boolean') {
+  // S5-7d final form: the layout engine runs on the unified persistent core
+  // only. The legacy `legacyWasm` opt-in and the standalone layout wasm URL
+  // (`layoutWasmUrl`, top-level or inside layoutOptions) are rejected
+  // fail-closed; the standalone `audit_layout_kernel.wasm` fetch path is gone.
+  const layoutOptionsInput = isPlainObject(options.layoutOptions) ? options.layoutOptions : null;
+  for (const [label, raw] of [
+    ['options.legacyWasm', options.legacyWasm],
+    ['options.layoutOptions.legacyWasm', layoutOptionsInput ? layoutOptionsInput.legacyWasm : undefined],
+    ['options.layoutWasmUrl', options.layoutWasmUrl],
+    ['options.layoutOptions.layoutWasmUrl', layoutOptionsInput ? layoutOptionsInput.layoutWasmUrl : undefined],
+  ]) {
+    if (raw === undefined || raw === null) continue;
     throw airAssemblyError(
       AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-      'createAir1RuntimeAssembly: options.legacyWasm must be a boolean',
+      `createAir1RuntimeAssembly: ${label} is retired; the unified persistent core audit_core.wasm is the only layout wasm source (pass a unified-core binding via unifiedCore/layoutCore/layoutExports)`,
     );
   }
-  const legacyWasmOptIn = legacyWasmRaw === true;
   const imageSpecs = normalizeImageDescriptors(options.images);
   // M821: inline-svg wiring. Default-on for assembly-only hosts; `options.svg: false`
   // or an explicit caller bridge (unless `options.svgResources: true`) keeps the
@@ -2431,7 +2458,6 @@ export function createAir1RuntimeAssembly(options = {}) {
   let svgError = null;
   let layoutState = 'none';
   let layoutError = null;
-  let loadedEngineForDispose = null;
   function assertLayoutReadyForFrame() {
     if (layoutState === 'failed') {
       throw layoutError || airAssemblyError(AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED, 'layout kernel wasm load failed');
@@ -2785,7 +2811,6 @@ export function createAir1RuntimeAssembly(options = {}) {
     // flex/root-font-size/margin-auto/pseudo hooks + pseudo-element paint descriptors). The
     // original method is restored on dispose().
     originalLayoutTree = layoutEngine.layoutTree;
-    let activeRawLayoutTree = originalLayoutTree;
     originalLayoutPseudos = typeof layoutEngine.layoutPseudos === 'function' ? layoutEngine.layoutPseudos : null;
     wrappedLayoutTree = function wrappedLayoutTreeCall(rootNode, ctx) {
       assertLayoutReadyForFrame();
@@ -2837,7 +2862,7 @@ export function createAir1RuntimeAssembly(options = {}) {
       } catch (_sideTableWiringError) {
         // Leave hostile caller hooks untouched; layout handles them fail-soft.
       }
-      const layoutResult = activeRawLayoutTree.call(layoutEngine, rootNode, callContext);
+      const layoutResult = originalLayoutTree.call(layoutEngine, rootNode, callContext);
       // Mirror the effective layout pseudo hooks (per-call > user layoutOptions > engine defaults)
       // so painted pseudo descriptors use the same style/content source as layout.
       const pseudoHooks = {};
@@ -3194,35 +3219,23 @@ export function createAir1RuntimeAssembly(options = {}) {
     const baseCancelFrame = typeof options.cancelFrame === 'function'
       ? options.cancelFrame
       : (handle) => effectivePlatform.cancelFrame(handle);
-    const explicitLayoutWasmUrl = (typeof options.layoutWasmUrl === 'string' && options.layoutWasmUrl.length > 0)
-      || (typeof userLayoutOptions.layoutWasmUrl === 'string' && userLayoutOptions.layoutWasmUrl.length > 0);
-    const layoutLegacyOptIn = legacyWasmOptIn || userLayoutOptions.legacyWasm === true;
-    // M183: the default layout source is the unified-core binding forwarded by
-    // boot, or an explicit layout source / layoutWasmUrl. The standalone
-    // `audit_layout_kernel.wasm` auto-fetch only runs for the explicit legacy
-    // opt-in (`legacyWasm: true`) or an explicit layoutWasmUrl; with no source
-    // at all the assembly fails closed on `ready` instead of fetching the
-    // standalone kernel by default.
+    // S5-7d: the layout engine runs on the unified core only. With no unified
+    // core binding and no explicit layout source, the assembly fails closed on
+    // `ready` with LAYOUT_WASM_FAILED; no standalone layout dist is fetched.
     const hasDefaultLayoutSource = hasDefaultLayoutWasmSource();
-    const needsAutoLayoutWasm = !hasDefaultLayoutSource
-      && !layoutCoreResolution.hasExplicitLayoutSource
-      && (explicitLayoutWasmUrl || layoutLegacyOptIn);
     const layoutSourceMissing = !hasDefaultLayoutSource
-      && !layoutCoreResolution.hasExplicitLayoutSource
-      && !needsAutoLayoutWasm;
+      && !layoutCoreResolution.hasExplicitLayoutSource;
     let fontGatePending = fontState === 'pending';
     let imageGatePending = imagesState === 'pending';
     let svgGatePending = svgState === 'pending';
-    let layoutGatePending = needsAutoLayoutWasm;
-    if (layoutGatePending) layoutState = 'pending';
     if (layoutSourceMissing) {
       layoutState = 'failed';
       layoutError = airAssemblyError(
         AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED,
-        'createAir1RuntimeAssembly: no layout wasm source: pass a unified-core binding (unifiedCore/layoutCore/layoutExports), explicit layoutWasmBytes/layoutWasmModule/layoutWasmInstance/layoutExports, an explicit layoutWasmUrl, or legacyWasm: true for the legacy standalone audit_layout_kernel.wasm fetch',
+        'createAir1RuntimeAssembly: no layout wasm source: pass a unified-core binding (unifiedCore/layoutCore/layoutExports) or explicit layoutWasmBytes/layoutWasmModule/layoutWasmInstance/layoutExports; the standalone layout kernel fetch path is retired',
       );
     }
-    const gatingEnabled = fontGatePending || imageGatePending || svgGatePending || layoutGatePending;
+    const gatingEnabled = fontGatePending || imageGatePending || svgGatePending;
     let frameGateHeld = gatingEnabled;
     let gateSeq = 1;
     const heldFrames = new Map();
@@ -3274,7 +3287,7 @@ export function createAir1RuntimeAssembly(options = {}) {
     }
 
     function maybeReleaseFrameGate() {
-      if (fontGatePending || imageGatePending || svgGatePending || layoutGatePending) return;
+      if (fontGatePending || imageGatePending || svgGatePending) return;
       releaseFrameGate();
     }
 
@@ -3813,133 +3826,10 @@ export function createAir1RuntimeAssembly(options = {}) {
       })
       : null;
 
-    const fetchLayoutWasmCandidate = async (url) => {
-      let payload = await effectivePlatform.fetchBytes(url);
-      if (payload && typeof payload.arrayBuffer === 'function') {
-        if (payload.ok === false || (typeof payload.status === 'number' && payload.status >= 400)) {
-          throw new Error(`request failed (${payload.status}) for ${url}`);
-        }
-        payload = await payload.arrayBuffer();
-      }
-      if (payload instanceof ArrayBuffer) payload = new Uint8Array(payload);
-      else if (ArrayBuffer.isView(payload) && !(payload instanceof Uint8Array)) {
-        payload = new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength);
-      }
-      if (!(payload instanceof Uint8Array) || payload.byteLength === 0) {
-        throw new Error(`layout kernel wasm response from ${url} is not non-empty bytes`);
-      }
-      const WA = (typeof WebAssembly !== 'undefined') ? WebAssembly : null;
-      if (!WA || typeof WA.Module !== 'function' || typeof WA.Instance !== 'function') {
-        throw new Error('WebAssembly is unavailable for layout kernel instantiation');
-      }
-      const mod = new WA.Module(payload);
-      const inst = new WA.Instance(mod, {});
-      const exportsObj = inst && inst.exports ? inst.exports : null;
-      if (!exportsObj || typeof exportsObj.air_layout_session_new !== 'function'
-        || typeof exportsObj.air_layout_abi_version !== 'function'
-        || (exportsObj.air_layout_abi_version() >>> 0) !== 2) {
-        throw new Error(`layout kernel wasm from ${url} lacks ABI v2 exports`);
-      }
-      const candidateEngine = createLayoutEngine({ ...layoutEngineOptions, layoutExports: exportsObj });
-      return candidateEngine;
-    };
-
-    const layoutWasmPromise = needsAutoLayoutWasm
-      ? (async () => {
-        layoutState = 'pending';
-        const customUrl = typeof options.layoutWasmUrl === 'string' && options.layoutWasmUrl.length > 0
-          ? options.layoutWasmUrl
-          : (typeof userLayoutOptions.layoutWasmUrl === 'string' && userLayoutOptions.layoutWasmUrl.length > 0
-            ? userLayoutOptions.layoutWasmUrl
-            : null);
-        const rel = 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm';
-        const candidates = [];
-        const addCandidate = (value) => {
-          if (typeof value === 'string' && value.length > 0 && !candidates.includes(value)) candidates.push(value);
-        };
-        const resolveAgainst = (base, target) => {
-          try {
-            if (typeof URL === 'function' && base) return new URL(target, base).href;
-          } catch { /* fall through */ }
-          return target;
-        };
-        if (customUrl) {
-          addCandidate(resolveAgainst(baseUrl, customUrl));
-          addCandidate(customUrl);
-        } else {
-          if (baseUrl) {
-            addCandidate(resolveAgainst(baseUrl, `/${rel}`));
-            addCandidate(resolveAgainst(baseUrl, rel));
-          }
-          addCandidate(`/${rel}`);
-          let envHref = null;
-          try {
-            const loc = options.env && options.env.location;
-            if (loc && typeof loc.href === 'string') envHref = loc.href;
-          } catch { /* ignore */ }
-          if (envHref) {
-            addCandidate(resolveAgainst(envHref, `/${rel}`));
-            addCandidate(resolveAgainst(envHref, rel));
-          }
-          addCandidate(rel);
-        }
-
-        const fetchErrors = [];
-        let loadedEngine = null;
-        let loadedUrl = null;
-        for (const candidate of candidates) {
-          try {
-            loadedEngine = await fetchLayoutWasmCandidate(candidate);
-            loadedUrl = candidate;
-            break;
-          } catch (err) {
-            fetchErrors.push(`${candidate}: ${errorMessage(err)}`);
-          }
-        }
-        if (disposed) {
-          if (loadedEngine && typeof loadedEngine.dispose === 'function') {
-            try { loadedEngine.dispose(); } catch { /* best effort */ }
-          }
-          return { ok: false, disposed: true, error: null };
-        }
-        if (!loadedEngine) {
-          layoutState = 'failed';
-          layoutGatePending = false;
-          layoutError = airAssemblyError(
-            AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED,
-            `createAir1RuntimeAssembly: failed to load layout kernel wasm (${fetchErrors.join(' | ')})`,
-          );
-          maybeReleaseFrameGate();
-          try { runtime.handleDirty([{ node: root, mask: null }]); } catch { /* best effort */ }
-          return { ok: false, loaded: false, url: null, error: layoutError };
-        }
-
-        const disposeInitialEngine = typeof layoutEngine.dispose === 'function'
-          ? layoutEngine.dispose.bind(layoutEngine)
-          : null;
-        activeRawLayoutTree = loadedEngine.layoutTree;
-        originalLayoutTree = activeRawLayoutTree;
-        loadedEngineForDispose = loadedEngine;
-        originalLayoutPseudos = typeof loadedEngine.layoutPseudos === 'function' ? loadedEngine.layoutPseudos : null;
-        if (originalLayoutPseudos) layoutEngine.layoutPseudos = wrappedLayoutPseudos;
-        for (const method of ['getLayoutBox', 'layoutBoxes', 'layoutOf', 'getStats', 'resetStats', 'invalidateCache', 'getCapabilities']) {
-          if (typeof loadedEngine[method] === 'function') {
-            try { layoutEngine[method] = loadedEngine[method].bind(loadedEngine); } catch { /* best effort */ }
-          }
-        }
-        layoutState = 'ready';
-        layoutGatePending = false;
-        maybeReleaseFrameGate();
-        try {
-          if (disposeInitialEngine) disposeInitialEngine();
-        } catch { /* best effort */ }
-        try { runtime.handleDirty([{ node: root, mask: null }]); } catch { /* already dirty */ }
-        return { ok: true, loaded: true, url: loadedUrl, error: null };
-      })()
-      : (layoutSourceMissing
-        ? Promise.resolve({ ok: false, loaded: false, url: null, error: layoutError })
-        : Promise.resolve({ ok: true, loaded: false, url: null, error: null }));
-    const awaitsLayoutResult = needsAutoLayoutWasm || layoutSourceMissing;
+    const layoutWasmPromise = layoutSourceMissing
+      ? Promise.resolve({ ok: false, loaded: false, url: null, error: layoutError })
+      : Promise.resolve({ ok: true, loaded: false, url: null, error: null });
+    const awaitsLayoutResult = layoutSourceMissing;
 
     const readyParts = [fontPromise];
     if (imagePromise) readyParts.push(imagePromise);
@@ -3991,9 +3881,6 @@ export function createAir1RuntimeAssembly(options = {}) {
         backgroundInfoByKey = new Map();
       } catch {
         // ignore
-      }
-      if (layoutState === 'pending') {
-        return { rendered: false, reason: 'layout-wasm-pending', pending: true };
       }
       if (fontState === 'pending') {
         return { rendered: false, reason: 'font-pending', pending: true };
@@ -4114,11 +4001,6 @@ export function createAir1RuntimeAssembly(options = {}) {
     function dispose() {
       if (disposed) return { disposed: true, alreadyDisposed: true };
       disposed = true;
-      if (loadedEngineForDispose) {
-        const toDispose = loadedEngineForDispose;
-        loadedEngineForDispose = null;
-        try { if (typeof toDispose.dispose === 'function') toDispose.dispose(); } catch { /* best effort */ }
-      }
       if (attachedDocTransformSideTables && doc) {
         try { delete doc._transformSideTables; } catch (_docCleanupError) { /* best effort */ }
         attachedDocTransformSideTables = false;
