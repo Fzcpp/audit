@@ -43,19 +43,15 @@ import {
   AUDIT_CORE_EXPORTS,
   AUDIT_CORE_NAMESPACE_EXPORTS,
   AUDIT_CORE_REQUIRED_EXPORTS,
-  AUDIT_CORE_V4_EXPORTS,
-  AUDIT_CORE_V4_NAMESPACE_EXPORTS,
-  AUDIT_CORE_V4_REQUIRED_EXPORTS,
   AUDIT_CORE_V5_EXPORTS,
+  AUDIT_CORE_V5_NAMESPACE_EXPORTS,
+  AUDIT_CORE_V5_REQUIRED_EXPORTS,
 } from '../../src/platform/wx/wx-wasm-loader.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(HERE, '..', '..');
 const CORE_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v5/audit_core.wasm');
 const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v5/audit_core.wasm.br');
-const CORE_DIST_V3 = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v3/audit_core.wasm');
-const CORE_BR_DIST_V3 = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v3/audit_core.wasm.br');
-const COMMITTED_CORE_EXPORT_COUNT_V3 = WebAssembly.Module.exports(new WebAssembly.Module(fs.readFileSync(CORE_DIST_V3))).length;
 const LAYOUT_DIST = path.join(AUDIT_ROOT, 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm');
 const FONT_DIST = path.join(AUDIT_ROOT, 'crates/audit-font-shaper/dist/audit_font_shaper.wasm');
 
@@ -132,19 +128,17 @@ function slebSigned(n) {
   return out;
 }
 function buildMinimalCoreSurfaceWasm(padToBytes, {
-  abi = 4,
-  caps = 0x7ffe,
+  abi = 5,
+  caps = 0x7ffffffe,
   namespaceExports = null,
   extraExports = [],
   extraGlobals = [],
   omitExports = [],
   includeLinkerGlobals = false,
 } = {}) {
-  // M386: the namespace surface is the ABI v4 list (191, +18 additive render
-  // exports) for every ABI probe value; non-4 probes fail closed.
   const baseNames = namespaceExports !== null
     ? namespaceExports
-    : AUDIT_CORE_NAMESPACE_EXPORTS;
+    : AUDIT_CORE_V5_NAMESPACE_EXPORTS;
   const fnNames = [...baseNames, 'air_core_abi_version', 'air_core_capabilities', ...extraExports]
     .filter((name) => !omitExports.includes(name));
   const fnIndex = (name) => fnNames.indexOf(name);
@@ -187,13 +181,11 @@ function buildMinimalCoreSurfaceWasm(padToBytes, {
   return Buffer.from(parts);
 }
 
-test('M196/M223/M232/M256/M289/M349/M375/M386 core constants, ABI v4 final-form pin (194/196) and helper surfaces (single unified core)', () => {
+test('core constants, ABI v5 final-form pin (289/291) and helper surfaces (single unified core)', () => {
   assert.deepEqual({ ...AUDIT_CORE_WASM_PACKAGE_PATHS }, { core: 'audit-wasm/audit_core.wasm' });
   assert.deepEqual({ ...AUDIT_CORE_WASM_BR_PACKAGE_PATHS }, { 'core-br': 'audit-wasm/audit_core.wasm.br' });
   assert.equal(AUDIT_WASM_PLACEMENT_MODE, 'core');
   assert.deepEqual([...CANONICAL_AUDIT_WASM_PACKAGE_PATHS], [CORE_PATH, CORE_BR_PATH]);
-  // M325: the retired per-legacy-name surfaces and mode switch exist nowhere
-  // as gate exports (canonical rule replaces them).
   for (const name of [
     'AUDIT_WASM_PACKAGE_PATHS',
     'AUDIT_WASM_BR_PACKAGE_PATHS',
@@ -211,55 +203,45 @@ test('M196/M223/M232/M256/M289/M349/M375/M386 core constants, ABI v4 final-form 
   const isInvalidArgs = (e) => e instanceof PackageGateError && e.code === 'INVALID_ARGUMENTS';
   assert.throws(() => resolveWasmFinalFormExpectation('layout', undefined), isInvalidArgs);
   assert.throws(() => resolveWasmFinalFormExpectation('font', undefined), isInvalidArgs);
-  // The pinned core surface mirrors wx-wasm-loader's audit-core ABI v4 profile
-  // (M386: 191 namespace / 194 required / 196 allowed; the ABI v3 profile is retired).
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 194);
-  assert.equal(AUDIT_CORE_EXPORTS.length, 196, 'v4: 194 required + 2 internal globals');
-  assert.equal(AUDIT_CORE_V4_REQUIRED_EXPORTS.length, 194);
-  assert.equal(AUDIT_CORE_V4_EXPORTS.length, 196, 'v4: 194 required + 2 internal globals');
+  assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.length, 286);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 289);
+  assert.equal(AUDIT_CORE_EXPORTS.length, 291);
+  assert.equal(AUDIT_CORE_V5_NAMESPACE_EXPORTS.length, 286);
+  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 289);
+  assert.equal(AUDIT_CORE_V5_EXPORTS.length, 291);
   assert.equal(Object.prototype.hasOwnProperty.call(AUDIT_WASM_FINAL_FORM.core, 'optionalExports'), false);
   for (const contentName of ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr']) {
-    assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.includes(contentName), true, `M349: ${contentName} is a namespace export`);
-    assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.includes(contentName), true, `M349: ${contentName} is required`);
-    assert.equal(AUDIT_CORE_V4_NAMESPACE_EXPORTS.includes(contentName), true, `M349: ${contentName} is a v4 namespace export`);
-    assert.equal(AUDIT_CORE_V4_REQUIRED_EXPORTS.includes(contentName), true, `M349: ${contentName} is required (v4)`);
-    assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredNames.includes(contentName), true, `M349: ${contentName} is required in the pinned v4 final form`);
-    assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.includes(contentName), true, `allowed surface includes ${contentName}`);
+    assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.includes(contentName), true);
+    assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.includes(contentName), true);
+    assert.equal(AUDIT_CORE_V5_NAMESPACE_EXPORTS.includes(contentName), true);
+    assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.includes(contentName), true);
+    assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredNames.includes(contentName), true);
+    assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.includes(contentName), true);
   }
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 196);
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.allNames.length, 196);
-  assert.ok(AUDIT_WASM_FINAL_FORM.core.allNames.includes('air_render_text_shadow_count'));
-  assert.ok(AUDIT_WASM_FINAL_FORM.core.allNames.includes('air_render_text_shadow_ptr'));
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredNames.includes('air_render_text_shadow_count'), true, 'M256: promoted to required in ABI v3');
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredNames.includes('air_arena_handoff_abi_version'), true, 'M256: arena handoff registry required');
-  assert.equal(COMMITTED_CORE_EXPORT_COUNT, 242, "committed dist-v5 core carries 242 exports (239 functions + memory + 2 linker globals), got " + COMMITTED_CORE_EXPORT_COUNT);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 291);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.allNames.length, 291);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredNames.includes('air_arena_handoff_abi_version'), true);
+  assert.equal(COMMITTED_CORE_EXPORT_COUNT, 291, "committed dist-v5 core carries 291 exports, got " + COMMITTED_CORE_EXPORT_COUNT);
   assert.equal(COMMITTED_CORE_EXPORT_COUNT, AUDIT_CORE_V5_EXPORTS.length);
-  assert.equal(COMMITTED_CORE_EXPORT_COUNT_V3, 178, "committed dist-v3 core carries 178 exports (175 functions + memory + 2 linker globals)");
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.abiVersion, 4);
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.capabilities, 0x7ffe);
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredCapabilitiesMask, 0x711e);
-  assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.allNames], [...AUDIT_CORE_V4_EXPORTS]);
-  assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.requiredNames], [...AUDIT_CORE_V4_REQUIRED_EXPORTS]);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.abiVersion, 5);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.capabilities, 0x7ffffffe);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredCapabilitiesMask, 0x7ffffffe);
+  assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.allNames].sort(), [...AUDIT_CORE_V5_EXPORTS].sort());
+  assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.requiredNames].sort(), [...AUDIT_CORE_V5_REQUIRED_EXPORTS].sort());
   assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredExports.find((r) => r.name === 'memory').kind, 'memory');
   assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredExports.find((r) => r.name === 'air_core_abi_version').kind, 'function');
 
-  // M386/M418: probe-selected per-ABI final-form profiles ABI 4 + ABI 5
-  // (ABI v3/v2/v1 retired).
   const profiles = AUDIT_WASM_FINAL_FORM_CORE_PROFILES;
-  assert.deepEqual(Object.keys(profiles), ['4', '5']);
+  assert.deepEqual(Object.keys(profiles), ['5']);
+  assert.equal(profiles[4], undefined);
   assert.equal(profiles[3], undefined);
-  assert.equal(profiles[4].abiVersion, 4);
-  assert.equal(profiles[4].capabilities, 0x7ffe);
-  assert.equal(profiles[4].requiredCapabilitiesMask, 0x711e);
-  assert.equal(profiles[4].allowedExports.length, 196);
-  assert.equal(profiles[4].requiredNames.length, 194);
   assert.equal(profiles[5].abiVersion, 5);
-  assert.equal(profiles[5].capabilities, 0x3fffffe);
-  assert.equal(profiles[5].requiredCapabilitiesMask, 0x3fffffe);
-  assert.equal(profiles[5].allowedExports.length, 242);
-  assert.equal(profiles[5].requiredNames.length, 240);
-  assert.deepEqual([...profiles[4].allNames], [...AUDIT_CORE_V4_EXPORTS]);
-  assert.deepEqual([...profiles[4].requiredNames], [...AUDIT_CORE_V4_REQUIRED_EXPORTS]);
+  assert.equal(profiles[5].capabilities, 0x7ffffffe);
+  assert.equal(profiles[5].requiredCapabilitiesMask, 0x7ffffffe);
+  assert.equal(profiles[5].allowedExports.length, 291);
+  assert.equal(profiles[5].requiredNames.length, 289);
+  assert.deepEqual([...profiles[5].allNames].sort(), [...AUDIT_CORE_V5_EXPORTS].sort());
+  assert.deepEqual([...profiles[5].requiredNames].sort(), [...AUDIT_CORE_V5_REQUIRED_EXPORTS].sort());
   assert.equal(AUDIT_WASM_FINAL_FORM.core.abiProfiles, profiles);
 
   assert.equal(AUDIT_WASM_MIN_BYTES, 50000);
@@ -334,16 +316,15 @@ test('M196 core profile: real dist audit_core.wasm(.br) passes; legacy modules c
   assert.equal(brVerdict.decompressedBytes, core.length);
   assert.equal(AUDIT_WASM_BR_MAX_DECOMPRESSED_BYTES, 16 * 1024 * 1024);
 
-  // M386: the retired ABI v3 dist-v3 core (plain + .br) fails the ABI v4
-  // final-form pin closed on the air_core_abi_version() probe.
-  const coreV3 = fs.readFileSync(CORE_DIST_V3);
-  const coreBrV3 = fs.readFileSync(CORE_BR_DIST_V3);
-  const verdictV3 = validateWasmModuleFinalForm(coreV3, AUDIT_WASM_FINAL_FORM.core);
-  assert.equal(verdictV3.pass, false);
-  assert.equal(verdictV3.code, 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH');
-  const brVerdictV3 = validateWasmBrFinalForm(coreBrV3, AUDIT_WASM_FINAL_FORM.core);
-  assert.equal(brVerdictV3.pass, false);
-  assert.equal(brVerdictV3.code, 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH');
+  // Retired ABI 4 cores fail the ABI v5 final-form pin closed on the
+  // air_core_abi_version() probe (synthetic ABI 4 surface on the v5 namespace list).
+  const retiredAbiCore = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, { abi: 4, caps: 0x7ffe });
+  const verdictRetired = validateWasmModuleFinalForm(retiredAbiCore, AUDIT_WASM_FINAL_FORM.core);
+  assert.equal(verdictRetired.pass, false);
+  assert.equal(verdictRetired.code, 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH');
+  const brVerdictRetired = validateWasmBrFinalForm(brotliCompressSync(retiredAbiCore), AUDIT_WASM_FINAL_FORM.core);
+  assert.equal(brVerdictRetired.pass, false);
+  assert.equal(brVerdictRetired.code, 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH');
 
   assert.equal(
     validateWasmModuleFinalForm(Buffer.alloc(60000, 0), AUDIT_WASM_FINAL_FORM.core).code,
@@ -780,81 +761,35 @@ test('M196/M223/M325 dir-level end-to-end + CLI: real core dist passes; retired 
   }
 });
 
-test('M232/M256/M386 core final-form ABI v4 probe accepts v4 and rejects wrong ABI version (incl. retired v3) and missing/unknown capability bits fail closed', () => {
-  // ABI v4 base (default buildMinimalCoreSurfaceWasm) passes.
-  const baseV4 = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000);
-  const okV4 = validateWasmModuleFinalForm(baseV4, AUDIT_WASM_FINAL_FORM.core);
-  assert.equal(okV4.pass, true, okV4.message);
-  // M386: an ABI v3 base (abi 3 + caps 0x1ffe) now fails closed on the probe.
-  const baseV3 = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, { abi: 3, caps: 0x1ffe });
-  const v3Verdict = validateWasmModuleFinalForm(baseV3, AUDIT_WASM_FINAL_FORM.core);
-  assert.equal(v3Verdict.pass, false);
-  assert.equal(v3Verdict.code, 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH');
+test('core final-form ABI v5 probe accepts v5 and rejects retired ABI 1-4 versions and missing/unknown capability bits fail closed', () => {
+  const baseV5 = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000);
+  const okV5 = validateWasmModuleFinalForm(baseV5, AUDIT_WASM_FINAL_FORM.core);
+  assert.equal(okV5.pass, true, okV5.message);
 
-  for (const wrongVersion of [1, 2, 3, 6]) {
+  for (const wrongVersion of [1, 2, 3, 4, 6]) {
     const wrongAbi = validateWasmModuleFinalForm(buildMinimalCoreSurfaceWasm(60000, { abi: wrongVersion }), AUDIT_WASM_FINAL_FORM.core);
     assert.equal(wrongAbi.pass, false);
     assert.equal(wrongAbi.code, 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH');
   }
-  // M418: a v4-surface module claiming abi 5 selects the ABI 5 profile and
-  // fails closed on the missing v5 slice exports.
-  const v5OnV4Surface = validateWasmModuleFinalForm(buildMinimalCoreSurfaceWasm(60000, { abi: 5 }), AUDIT_WASM_FINAL_FORM.core);
-  assert.equal(v5OnV4Surface.pass, false);
-  assert.equal(v5OnV4Surface.code, 'AUDIT_WASM_FINAL_FORM_MISSING_EXPORTS');
 
-  // ABI v4 caps negatives.
-  const legacyCaps = validateWasmModuleFinalForm(buildMinimalCoreSurfaceWasm(60000, { caps: 0x7e }), AUDIT_WASM_FINAL_FORM.core);
-  assert.equal(legacyCaps.pass, false);
-  assert.equal(legacyCaps.code, 'AUDIT_WASM_FINAL_FORM_CAPABILITY_MISSING');
-
-  const legacyV2Caps = validateWasmModuleFinalForm(buildMinimalCoreSurfaceWasm(60000, { caps: 0xffe }), AUDIT_WASM_FINAL_FORM.core);
-  assert.equal(legacyV2Caps.pass, false);
-  assert.equal(legacyV2Caps.code, 'AUDIT_WASM_FINAL_FORM_CAPABILITY_MISSING');
-
-  const missingHit = validateWasmModuleFinalForm(buildMinimalCoreSurfaceWasm(60000, { caps: 0x7ffe & ~0x100 }), AUDIT_WASM_FINAL_FORM.core);
-  assert.equal(missingHit.pass, false);
-  assert.equal(missingHit.code, 'AUDIT_WASM_FINAL_FORM_CAPABILITY_MISSING');
-
-  const missingArena = validateWasmModuleFinalForm(buildMinimalCoreSurfaceWasm(60000, { caps: 0x7ffe & ~0x1000 }), AUDIT_WASM_FINAL_FORM.core);
-
-  const missingFiltersGroups = validateWasmModuleFinalForm(buildMinimalCoreSurfaceWasm(60000, { caps: 0x7ffe & ~0x2000 }), AUDIT_WASM_FINAL_FORM.core);
-  assert.equal(missingFiltersGroups.pass, false);
-  assert.equal(missingFiltersGroups.code, 'AUDIT_WASM_FINAL_FORM_CAPABILITY_MISSING');
-
-  const missingResources = validateWasmModuleFinalForm(buildMinimalCoreSurfaceWasm(60000, { caps: 0x7ffe & ~0x4000 }), AUDIT_WASM_FINAL_FORM.core);
-  assert.equal(missingResources.pass, false);
-  assert.equal(missingResources.code, 'AUDIT_WASM_FINAL_FORM_CAPABILITY_MISSING');
-
-  const legacyV3Caps = validateWasmModuleFinalForm(buildMinimalCoreSurfaceWasm(60000, { caps: 0x1ffe }), AUDIT_WASM_FINAL_FORM.core);
-  assert.equal(legacyV3Caps.pass, false);
-  assert.equal(legacyV3Caps.code, 'AUDIT_WASM_FINAL_FORM_CAPABILITY_MISSING');
-  assert.equal(missingArena.pass, false);
-  assert.equal(missingArena.code, 'AUDIT_WASM_FINAL_FORM_CAPABILITY_MISSING');
-
-  const reserved = validateWasmModuleFinalForm(buildMinimalCoreSurfaceWasm(60000, { caps: 0x7fff }), AUDIT_WASM_FINAL_FORM.core);
-  assert.equal(reserved.pass, false);
-  assert.equal(reserved.code, 'AUDIT_WASM_FINAL_FORM_CAPABILITY_INVALID');
-
-  const unknownBits = validateWasmModuleFinalForm(buildMinimalCoreSurfaceWasm(60000, { caps: 0xfffe }), AUDIT_WASM_FINAL_FORM.core);
-  assert.equal(unknownBits.pass, false);
-  assert.equal(unknownBits.code, 'AUDIT_WASM_FINAL_FORM_CAPABILITY_INVALID');
-
-  // M386: any abi 3 core fails on the version probe before the capability
-  // contract is consulted (the ABI v3 profile is retired).
-  for (const v3Caps of [0x1ffe, 0xffe, 0x1ffe & ~0x1000, 0x3ffe]) {
-    const v3Verdict = validateWasmModuleFinalForm(buildMinimalCoreSurfaceWasm(60000, { abi: 3, caps: v3Caps }), AUDIT_WASM_FINAL_FORM.core);
-    assert.equal(v3Verdict.pass, false);
-    assert.equal(v3Verdict.code, 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH');
+  for (const caps of [0x7e, 0xffe, 0x1ffe, 0x7ffe, 0x7ffffffe & ~0x100, 0x7ffffffe & ~0x1000, 0x7ffffffe & ~0x8000]) {
+    const verdict = validateWasmModuleFinalForm(buildMinimalCoreSurfaceWasm(60000, { caps }), AUDIT_WASM_FINAL_FORM.core);
+    assert.equal(verdict.pass, false, `caps 0x${caps.toString(16)} must fail`);
+    assert.equal(verdict.code, 'AUDIT_WASM_FINAL_FORM_CAPABILITY_MISSING');
   }
 
-  // Unknown exports outside the pinned ABI v4 surface fail closed.
+  for (const caps of [0x7fffffff, 0xfffffffe]) {
+    const verdict = validateWasmModuleFinalForm(buildMinimalCoreSurfaceWasm(60000, { caps }), AUDIT_WASM_FINAL_FORM.core);
+    assert.equal(verdict.pass, false);
+    assert.equal(verdict.code, 'AUDIT_WASM_FINAL_FORM_CAPABILITY_INVALID');
+  }
+
   const unknownExportCore = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, { extraExports: ['rogue_export'] });
   const unknownExportVerdict = validateWasmModuleFinalForm(unknownExportCore, AUDIT_WASM_FINAL_FORM.core);
   assert.equal(unknownExportVerdict.pass, false);
   assert.equal(unknownExportVerdict.code, 'AUDIT_WASM_FINAL_FORM_UNEXPECTED_EXPORTS');
 
-  // Gate-level: packages carrying an old-ABI, old-caps or unknown-export core fail closed.
-  for (const wrongVersion of [1, 2, 3, 6]) {
+  for (const wrongVersion of [1, 2, 3, 4, 6]) {
     const wrongAbiCore = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 10000, { abi: wrongVersion });
     const gate = evaluateWxPackageSizes(inspectWxPackageFiles([
       { path: 'game.js', bytes: 100 },
@@ -865,29 +800,16 @@ test('M232/M256/M386 core final-form ABI v4 probe accepts v4 and rejects wrong A
     assert.equal(gate.pass, false);
     assert.ok(gate.failures.some((f) => f.code === 'AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH' && f.name === 'core'));
   }
-  // M418: a v4-surface core claiming abi 5 selects the ABI 5 profile and
-  // fails closed on the missing v5 slice exports at gate level.
-  {
-    const v5OnV4Core = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 10000, { abi: 5 });
-    const gate = evaluateWxPackageSizes(inspectWxPackageFiles([
-      { path: 'game.js', bytes: 100 },
-      { path: 'game.json', bytes: 50 },
-      { path: CORE_PATH, bytes: v5OnV4Core.length, bytesContent: v5OnV4Core },
-      { path: 'audit-wasm/game.js', bytes: 133 },
-    ], { manifest: MANIFEST }), { requireAuditWasm: true });
-    assert.equal(gate.pass, false);
-    assert.ok(gate.failures.some((f) => f.code === 'AUDIT_WASM_FINAL_FORM_MISSING_EXPORTS' && f.name === 'core'));
-  }
 
-  const v2CapsCore = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 10000, { caps: 0xffe });
-  const v2CapsGate = evaluateWxPackageSizes(inspectWxPackageFiles([
+  const oldCapsCore = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 10000, { caps: 0x7ffe });
+  const oldCapsGate = evaluateWxPackageSizes(inspectWxPackageFiles([
     { path: 'game.js', bytes: 100 },
     { path: 'game.json', bytes: 50 },
-    { path: CORE_PATH, bytes: v2CapsCore.length, bytesContent: v2CapsCore },
+    { path: CORE_PATH, bytes: oldCapsCore.length, bytesContent: oldCapsCore },
     { path: 'audit-wasm/game.js', bytes: 133 },
   ], { manifest: MANIFEST }), { requireAuditWasm: true });
-  assert.equal(v2CapsGate.pass, false);
-  assert.ok(v2CapsGate.failures.some((f) => f.code === 'AUDIT_WASM_FINAL_FORM_CAPABILITY_MISSING' && f.name === 'core'));
+  assert.equal(oldCapsGate.pass, false);
+  assert.ok(oldCapsGate.failures.some((f) => f.code === 'AUDIT_WASM_FINAL_FORM_CAPABILITY_MISSING' && f.name === 'core'));
 
   const unknownExportGate = evaluateWxPackageSizes(inspectWxPackageFiles([
     { path: 'game.js', bytes: 100 },
@@ -899,36 +821,30 @@ test('M232/M256/M386 core final-form ABI v4 probe accepts v4 and rejects wrong A
   assert.ok(unknownExportGate.failures.some((f) => f.code === 'AUDIT_WASM_FINAL_FORM_UNEXPECTED_EXPORTS' && f.name === 'core'));
 });
 
-test('M349/M386 content-info trio is required: absent/partial trio fails closed; full v4 196 passes; wrong kind and arbitrary extras fail closed', () => {
+test('content-info trio is required: absent/partial trio fails closed; full v5 291 passes; wrong kind and arbitrary extras fail closed', () => {
   const contentNames = ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr'];
-  // Trio-less v4 base surface: 191 namespace + 2 core ABI + memory +
-  // __data_end/__heap_base = 196 exports minus trio = 193 -> fails closed (all 3 missing).
-  const base175 = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, {
+  const baseTrioLess = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, {
     includeLinkerGlobals: true,
     omitExports: contentNames,
   });
-  assert.equal(WebAssembly.Module.exports(new WebAssembly.Module(base175)).length, 193);
-  const baseVerdict = validateWasmModuleFinalForm(base175, AUDIT_WASM_FINAL_FORM.core);
+  assert.equal(WebAssembly.Module.exports(new WebAssembly.Module(baseTrioLess)).length, 288);
+  const baseVerdict = validateWasmModuleFinalForm(baseTrioLess, AUDIT_WASM_FINAL_FORM.core);
   assert.equal(baseVerdict.pass, false);
   assert.equal(baseVerdict.code, 'AUDIT_WASM_FINAL_FORM_MISSING_EXPORTS');
   assert.equal(baseVerdict.missingExports.length, 3);
   for (const name of contentNames) assert.ok(baseVerdict.missingExports.includes(name));
 
-  // Full surface: 191 namespace (incl. trio) + 2 core ABI + memory + 2 globals = 196 exports.
-  const full178 = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, {
+  const fullSurface = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, {
     includeLinkerGlobals: true,
   });
-  assert.equal(WebAssembly.Module.exports(new WebAssembly.Module(full178)).length, 196);
-  const fullVerdict = validateWasmModuleFinalForm(full178, AUDIT_WASM_FINAL_FORM.core);
+  assert.equal(WebAssembly.Module.exports(new WebAssembly.Module(fullSurface)).length, 291);
+  const fullVerdict = validateWasmModuleFinalForm(fullSurface, AUDIT_WASM_FINAL_FORM.core);
   assert.equal(fullVerdict.pass, true, fullVerdict.message);
-  assert.equal(fullVerdict.exportCount, 196);
+  assert.equal(fullVerdict.exportCount, 291);
 
-  // Brotli twin carries the same verdict.
-  const fullBr = validateWasmBrFinalForm(brotliCompressSync(full178), AUDIT_WASM_FINAL_FORM.core);
+  const fullBr = validateWasmBrFinalForm(brotliCompressSync(fullSurface), AUDIT_WASM_FINAL_FORM.core);
   assert.equal(fullBr.pass, true, fullBr.message);
 
-  // Partial trio (1 or 2 of 3) fails closed with MISSING_EXPORTS at
-  // validator, brotli-twin and package-gate levels.
   for (const keep of [1, 2]) {
     const partial = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, {
       includeLinkerGlobals: true,
@@ -954,7 +870,6 @@ test('M349/M386 content-info trio is required: absent/partial trio fails closed;
     assert.ok(partialGate.failures.some((f) => f.code === 'AUDIT_WASM_FINAL_FORM_MISSING_EXPORTS' && f.name === 'core'));
   }
 
-  // Wrong-kind content-info export fails closed.
   const wrongKind = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, {
     includeLinkerGlobals: true,
     omitExports: contentNames,
@@ -964,7 +879,6 @@ test('M349/M386 content-info trio is required: absent/partial trio fails closed;
   assert.equal(wrongKindVerdict.pass, false);
   assert.equal(wrongKindVerdict.code, 'AUDIT_WASM_FINAL_FORM_EXPORT_KIND_MISMATCH');
 
-  // Allowed surface is not widened: full 196 + a rogue export fails closed.
   const rogue = buildMinimalCoreSurfaceWasm(AUDIT_WASM_MIN_BYTES + 1000, {
     includeLinkerGlobals: true,
     extraExports: ['rogue_export'],
@@ -973,10 +887,9 @@ test('M349/M386 content-info trio is required: absent/partial trio fails closed;
   assert.equal(rogueVerdict.pass, false);
   assert.equal(rogueVerdict.code, 'AUDIT_WASM_FINAL_FORM_UNEXPECTED_EXPORTS');
 
-  // Gate-level: trio-less base 193 fails closed; full 196 passes.
-  const baseGate = evaluateWxPackageSizes(inspectWxPackageFiles(goodCoreFiles(base175, null), { manifest: MANIFEST }), { requireAuditWasm: true });
+  const baseGate = evaluateWxPackageSizes(inspectWxPackageFiles(goodCoreFiles(baseTrioLess, null), { manifest: MANIFEST }), { requireAuditWasm: true });
   assert.equal(baseGate.pass, false);
   assert.ok(baseGate.failures.some((f) => f.code === 'AUDIT_WASM_FINAL_FORM_MISSING_EXPORTS' && f.name === 'core'));
-  const fullGate = evaluateWxPackageSizes(inspectWxPackageFiles(goodCoreFiles(full178, null), { manifest: MANIFEST }), { requireAuditWasm: true });
+  const fullGate = evaluateWxPackageSizes(inspectWxPackageFiles(goodCoreFiles(fullSurface, null), { manifest: MANIFEST }), { requireAuditWasm: true });
   assert.equal(fullGate.pass, true, JSON.stringify(fullGate.failures));
 });
