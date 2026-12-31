@@ -20,7 +20,7 @@
  *   ?script-errors=<mode> `throw` (default, fail-closed) or `record` (still fails closed on
  *                         failed-script/boot-error diagnostics)
  *   ?core=<url>           unified `audit_core.wasm` URL override (default root-served
- *                         `/crates/audit-core/dist-v3/audit_core.wasm` + `.wasm.br` fallback);
+ *                         `/crates/audit-core/dist-v5/audit_core.wasm` + `.wasm.br` fallback);
  *                         the only wasm source (`?shaper=` / `?legacy-wasm` are retired and
  *                         fail closed)
  *   ?fonts=0              disable the server-provided system font manifest for this page
