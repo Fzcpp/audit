@@ -922,7 +922,7 @@ over the committed `dist-inline-parse` wasm, no cargo needed; the JS oracle
 `style.mjs` / `style-grammar.mjs` is imported in the test only and drives a
 >= 80-case generated + hand-written differential corpus).
 
-### Clip geometry-box parsing (`clip-geometry-box` feature, default off, M514)
+### Clip geometry-box parsing (`clip-geometry-box` feature, default off, M514/M519)
 
 Cargo feature `clip-geometry-box = []` (default features stay empty; not part
 of `abi-v3` / `content-info` / `selector-parse` / `values-parse` /
@@ -959,15 +959,22 @@ byte-identical to the pre-M514 default dist). With the feature on:
   (word 111 stays `0`, no row error), matching the JS resolver drop path.
 - Reference-box kind side channel: the UST1 `clipShapes` row field set has no
   reference-box kind field, so the explicit keyword rides a separate
-  thread-local packed map of `[rowId, code, ...]` u32 pairs rebuilt at the
-  start of every `resolve_all` build (`src/clip_geometry_box.rs`).
-  `rowId` is the 1-based UST1 `clipShapes` row id (identical to word 111);
-  `code` is `1..5` as above. Pairs with a zero row id or zero code are
-  dropped; a row interned by nodes carrying the same code appears once; a row
-  interned by nodes with conflicting codes (e.g. `padding-box inset(0)` and
-  `border-box inset(0)`, identical canonical rows) is omitted (the consumer
-  falls back to the CSS default border-box); plain shapes carry no entry; a
-  later resolve clears stale entries.
+  thread-local packed map of `[nodeIndex, code, ...]` u32 pairs rebuilt at the
+  start of every `resolve_all` build (`src/clip_geometry_box.rs`, M519).
+  `nodeIndex` is the 0-based node row index: the exact index used for the
+  StyleRecord rows (`air_style_styles_ptr` / `air_style_node_count`), the error
+  rows and `entries[node_index]` in `cascade::resolve_all` (node 0 is the
+  document root, element rows start at 1); `code` is `1..5` as above. Every
+  node with an explicit geometry-box keyword records its own code, so sibling
+  nodes with different boxes that intern to the same canonical UST1
+  `clipShapes` row (e.g. `padding-box inset(0)` and `border-box inset(0)`,
+  identical shape fields) keep distinct per-node codes. Nodes with zero code
+  (plain shapes without a geometry-box keyword, dropped unknown boxes,
+  unresolved rows) carry no entry; a later resolve clears stale entries, and
+  the map shrinks cleanly when nodes are removed or switch to plain shapes.
+  The JS wiring step translates `4` (fill-box) -> `3` and `5` (stroke-box) ->
+  `1` before staging rows through `air_render_set_clip_refbox` (the render
+  kernel computes border/padding/content boxes only).
 - Raw wasm ABI (3 cfg-gated `air_style_clip_*` exports in `abi.rs`, appended
   end-of-file; `core_embed.rs` default arms untouched, so the default /
   abi-v3 / content-info / selector / values-parse / inline-parse profiles stay
@@ -976,7 +983,7 @@ byte-identical to the pre-M514 default dist). With the feature on:
 | export | signature | behavior |
 | --- | --- | --- |
 | `air_style_clip_parse_box_kind` | `(ptr: u32, len: u32) -> i32` | Parser probe over staged UTF-8 declaration bytes: `1..5` when an explicit geometry-box keyword was present and the shape parsed, `0` for a valid plain shape without a geometry-box keyword, `-1` for an invalid declaration, or the typed input status (`3` invalid UTF-8, `11` out-of-bounds, `12` misaligned). |
-| `air_style_clip_refbox_map_ptr` | `() -> u32` | Pointer to the packed `[rowId, code, ...]` refbox map rebuilt by the last resolve (`0` when empty; valid until the next resolve). |
+| `air_style_clip_refbox_map_ptr` | `() -> u32` | Pointer to the packed `[nodeIndex, code, ...]` refbox map rebuilt by the last resolve (`0` when empty; valid until the next resolve). |
 | `air_style_clip_refbox_map_len` | `() -> u32` | Number of `u32` words in the packed refbox map (`0` when empty; always even when non-zero). |
 
 Export counts (all 0 imports, ABI version 1; existing `air_style_*` namespace,
@@ -984,17 +991,24 @@ no new capability bit): `clip-geometry-box` alone is **18 `air_style_*`
 functions / 21 module exports** (`dist-clip-geometry-box/audit_style_kernel.wasm`
 = 15 default + `air_style_clip_parse_box_kind`, `air_style_clip_refbox_map_ptr`,
 `air_style_clip_refbox_map_len`); default stays 15 / 18 and all other
-committed dists stay frozen. `cargo check` in `crates/audit-core` with default
-features and with `--features abi-v5` both pass with this feature off.
+committed dists stay frozen. `core_embed.rs` registers only the 2 production
+map-table exports (`air_style_clip_refbox_map_len`, `air_style_clip_refbox_map_ptr`)
+under `#[cfg(feature = "clip-geometry-box")]` (count arithmetic `+2`, sorted
+name list, `force_link` arm), so the embed surface is 17 functions with the
+feature on and stays 15 with it off; the test-helper probe
+`air_style_clip_parse_box_kind` stays out of `ABI_FUNCTION_EXPORTS`. `cargo
+check` in `crates/audit-core` with default features and with `--features abi-v5`
+both pass with this feature off.
 
-Tests: `crates/audit-style-kernel/tests/clip_geometry_box.rs` (9 integration
+Tests: `crates/audit-style-kernel/tests/clip_geometry_box.rs` (13 integration
 tests: all 7 geometry boxes in prefix/suffix/bare positions, shape forms and
 case-insensitivity, plain-shape parity with feature-off `parse_clip_path`,
 invalid/unknown/hostile inputs fail closed without panicking, cascade
-clipShapes rows + word 111, refbox map pairing/conflict/clear semantics, raw
-ABI probe) and `test/air-style-kernel/clip-geometry-box-rust.test.mjs`
-(self-contained Node suite over the committed `dist-clip-geometry-box` wasm,
-no cargo needed).
+clipShapes rows + word 111, per-node refbox map codes for identical shapes,
+sequential resolves / node removal, ptr/len word count and empty semantics,
+`core_embed` export registration, raw ABI probe) and
+`test/air-style-kernel/clip-geometry-box-rust.test.mjs` (self-contained Node
+suite over the committed `dist-clip-geometry-box` wasm, no cargo needed).
 
 ### Handoff producer exports (`abi-v3` feature, default off, M245)
 
@@ -1145,7 +1159,10 @@ is the safe embedding surface:
   18 with `content-info` (adding `air_style_content_count`,
   `air_style_content_ptr`, `air_style_content_len`) and 20 with both;
   `ABI_FUNCTION_EXPORTS` lists their names as the matching `[&str; 15]` /
-  `[&str; 17]` / `[&str; 18]` / `[&str; 20]` via `cfg` feature combinations.
+  `[&str; 17]` / `[&str; 18]` / `[&str; 20]` via `cfg` feature combinations;
+  with `clip-geometry-box` (M519) +2 (`air_style_clip_refbox_map_len`,
+  `air_style_clip_refbox_map_ptr`) and with `values-parse` / `inline-parse` +11
+  each, all under `cfg` so the default embed surface stays 15 functions.
 - `abi_version()`, `session_new()`, `session_free(handle)`,
   `register_rules(handle, bytes)`, `set_tree(handle, bytes)`, `resolve(handle)`,
   `node_count`, `recomputed_count`, `side_bytes_len`, `side_row_count`, plus
@@ -1965,6 +1982,36 @@ node --test test/air-style/selector-parse-rust-parity.test.mjs test/air-vnode/qu
     with default features and with `--features abi-v5` both pass unchanged.
     Wiring the reference-box map into the JS render-plan-core staging
     (`air_render_set_clip_refbox`) is the follow-up JS wiring step.
+
+- M519 wasm artifact (per-node clip reference-box map + `core_embed`
+  registration): the refbox side map is now keyed by `[nodeIndex, code]`
+  (0-based StyleRecord row index, node 0 = document root) instead of
+  `[rowId, code]`, so every node with an explicit geometry-box records its own
+  code even when siblings with different boxes share one canonical UST1
+  `clipShapes` row. `core_embed.rs` registers only the 2 production map
+  exports (`air_style_clip_refbox_map_len`, `air_style_clip_refbox_map_ptr`)
+  under `#[cfg(feature = "clip-geometry-box")]` (+2 count arithmetic, sorted
+  name list, `force_link` arm); `abi.rs` is unchanged (standalone profile
+  stays 18 `air_style_*` / 21 exports). No other committed dist shifts (all
+  default / abi-v3 / content-info / content-v3 / selector / selector-query /
+  values-parse / inline-parse dists are unchanged; the feature-off release
+  rebuild is byte-identical to the committed default artifact: 706,401 B,
+  sha256 `86b6717b371d8276e6483b51cd1d587854b35807fe000e6696a9c23c26258db3`,
+  0 differing bytes). Updated artifact:
+  - `dist-clip-geometry-box/audit_style_kernel.wasm` (M519 rebuild):
+    `--features clip-geometry-box`, 711,069 B, sha256
+    `da63b6d448e37f5b44e56d06de77d394734cac6b03ad5f2b7af2b8702452932c`,
+    0 imports, 21 exports (`memory`, 18 `air_style_*` = 15 default + 3
+    `air_style_clip_*`, `__data_end`, `__heap_base`), ABI version 1.
+    Built in the M519 `wt-519` worktree (embedded source paths carry
+    `wt-519`); a rebuild from another worktree path differs only in those
+    embedded path strings and Cargo metadata.
+  - Core rebuild not needed for this slice (out of scope, reported):
+    `crates/audit-core` does not enable `clip-geometry-box`; `cargo check`
+    with default features and with `--features abi-v5` both pass unchanged.
+    Wiring the per-node map into the JS render-plan-core staging
+    (`air_render_set_clip_refbox`, translating code 4->3 / 5->1) is the
+    follow-up JS wiring step.
 
 ## Review round-2 rework notes (M40 r3)
 

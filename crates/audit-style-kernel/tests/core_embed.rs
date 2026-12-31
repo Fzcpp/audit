@@ -191,6 +191,12 @@ fn init_is_idempotent_and_preserves_abi_contract() {
             "air_style_inline_error_code",
         ]);
     }
+    if cfg!(feature = "clip-geometry-box") {
+        expected.extend([
+            "air_style_clip_refbox_map_len",
+            "air_style_clip_refbox_map_ptr",
+        ]);
+    }
     assert_eq!(ABI_FUNCTION_EXPORTS.as_slice(), expected.as_slice());
     assert_eq!(ABI_FUNCTION_EXPORTS.len(), 15
         + if cfg!(feature = "abi-v3") { 2 } else { 0 }
@@ -198,7 +204,8 @@ fn init_is_idempotent_and_preserves_abi_contract() {
         + if cfg!(feature = "selector-parse") { 8 } else { 0 }
         + if cfg!(feature = "selector-query") { 5 } else { 0 }
         + if cfg!(feature = "values-parse") { 11 } else { 0 }
-        + if cfg!(feature = "inline-parse") { 11 } else { 0 });
+        + if cfg!(feature = "inline-parse") { 11 } else { 0 }
+        + if cfg!(feature = "clip-geometry-box") { 2 } else { 0 });
 
     for _ in 0..3 {
         core_embed::init();

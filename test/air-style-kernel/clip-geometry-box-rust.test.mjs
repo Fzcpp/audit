@@ -14,10 +14,12 @@
  *   3. cascade resolution: geometry-box clip-path declarations are accepted,
  *      emit canonical UST1 clipShapes rows and set StyleRecord v2 word 111;
  *      unknown geometry boxes are dropped (word 111 = 0);
- *   4. the thread-local `[rowId, code, ...]` clip reference-box map exported
- *      through `air_style_clip_refbox_map_ptr/len`: row ids match word 111
- *      refs, codes are 1..5, ambiguous interned rows are omitted and plain
- *      shapes carry no entry.
+ *   4. the thread-local `[nodeIndex, code, ...]` clip reference-box map
+ *      exported through `air_style_clip_refbox_map_ptr/len`: nodeIndex is the
+ *      0-based node row index matching the StyleRecord rows (node 0 = document
+ *      root), codes are 1..5, every node with an explicit geometry-box records
+ *      its own code even when sibling nodes share one canonical clipShapes
+ *      row, plain shapes carry no entry and stale entries clear per resolve.
  *
  * Pure Node, self-contained: no cargo needed and nothing is skipped on a
  * clean clone.
@@ -290,7 +292,7 @@ test('M514 cascade: geometry-box clip-path emits canonical clipShapes rows, unkn
       ],
       `${decl}: canonical UST1 clipShapes row fields`,
     );
-    assert.deepEqual(run.map, [ref, code], `${decl}: refbox map carries (rowId, code)`);
+    assert.deepEqual(run.map, [1, code], `${decl}: refbox map carries (nodeIndex 1, code)`);
     assert.equal(run.mapLen, 2, `${decl}: two map words`);
   }
 
@@ -316,41 +318,130 @@ test('M514 cascade: geometry-box clip-path emits canonical clipShapes rows, unkn
   assert.deepEqual(none.map, []);
 });
 
-test('M514 refbox map: same-code interned rows collapse, conflicting codes omitted, stale entries cleared per resolve', () => {
-  // padding-box inset(0), suffix and bare all intern to one clip row with the
-  // same code 2 -> a single (rowId, 2) pair.
+test('M519 per-node refbox map: identical shapes keep distinct node codes, plain nodes omitted, stale entries cleared', () => {
+  // Four sibling nodes with the IDENTICAL basic shape inset(0) but different
+  // geometry boxes: node0 padding-box (2), node1 border-box (1), node2
+  // content-box (3), node3 plain inset(0) (no entry). All four still intern to
+  // one canonical UST1 clipShapes row, so the shape row cannot carry the box.
+  const mixed = resolveSession([
+    'padding-box inset(0)',
+    'border-box inset(0)',
+    'content-box inset(0)',
+    'inset(0)',
+  ]);
+  assert.deepEqual(mixed.errors, [0, 0, 0, 0, 0]);
+  const mixedRefs = mixed.records.slice(1).map((row) => row[WORD_CLIP_SHAPE_REF] >>> 0);
+  assert.ok(mixedRefs.every((r) => r > 0 && r === mixedRefs[0]), 'all four share one clipShapes row');
+  assert.equal(mixed.decoded.tables.clipShapes.length, 1, 'one canonical interned clipShapes row');
+  const mixedRow = mixed.decoded.tables.clipShapes[mixedRefs[0] - 1];
+  assert.equal(mixedRow.kind, 2, 'inset kind');
+  assert.equal(mixedRow.insetTop.value, 0, 'inset(0) shape unchanged');
+  assert.equal(mixedRow.refBoxW, 400, 'stored refBox fallback unchanged');
+  assert.deepEqual(
+    mixed.map,
+    [1, REFBOX_CODE.PADDING_BOX, 2, REFBOX_CODE.BORDER_BOX, 3, REFBOX_CODE.CONTENT_BOX],
+    'node0 -> 2, node1 -> 1, node2 -> 3, plain node3 absent',
+  );
+  assert.equal(mixed.mapLen, 6, 'three pairs = six u32 words');
+  const mixedPairs = mapToPairs(mixed.map);
+  assert.equal(mixedPairs.size, 3);
+  assert.equal(mixedPairs.get(0), undefined, 'document root node 0 is never mapped');
+  assert.equal(mixedPairs.get(4), undefined, 'plain node 4 is absent');
+  assert.equal(mixed.map.length % 2, 0);
+
+  // Same-code interned nodes each record their own entry (one pair per node
+  // index, not per row): padding-box inset(0), suffix and bare all intern to
+  // one row with code 2.
   const same = resolveSession(['padding-box inset(0)', 'inset(0) padding-box', 'padding-box']);
   assert.deepEqual(same.errors, [0, 0, 0, 0]);
   const refs = same.records.slice(1).map((row) => row[WORD_CLIP_SHAPE_REF] >>> 0);
   assert.ok(refs.every((r) => r > 0 && r === refs[0]), 'all three intern to one row');
-  assert.deepEqual(same.map, [refs[0], REFBOX_CODE.PADDING_BOX], 'one pair for the shared row');
-  const pairs = mapToPairs(same.map);
-  assert.equal(pairs.size, 1);
-  assert.equal(pairs.get(refs[0]), REFBOX_CODE.PADDING_BOX);
+  assert.deepEqual(
+    same.map,
+    [1, REFBOX_CODE.PADDING_BOX, 2, REFBOX_CODE.PADDING_BOX, 3, REFBOX_CODE.PADDING_BOX],
+    'one pair per geometry-box node index',
+  );
+  assert.equal(same.mapLen, 6);
 
-  // padding-box inset(0) and border-box inset(0) share the same canonical
-  // UST1 row (identical shape fields) but carry different codes (2 vs 1):
-  // the row is ambiguous, so the map omits it.
-  const conflict = resolveSession(['padding-box inset(0)', 'border-box inset(0)']);
-  assert.deepEqual(conflict.errors, [0, 0, 0]);
-  const conflictRefs = conflict.records.slice(1).map((row) => row[WORD_CLIP_SHAPE_REF] >>> 0);
-  assert.equal(conflictRefs[0], conflictRefs[1], 'both intern to the same clipShapes row');
-  assert.deepEqual(conflict.map, [], 'ambiguous row omitted from the refbox map');
-
-  // Distinct shapes with distinct boxes produce distinct rows and pairs.
+  // Distinct shapes with distinct boxes produce distinct rows and node pairs.
   const distinct = resolveSession(['content-box inset(0)', 'fill-box circle(10px)', 'stroke-box polygon(0 0, 100% 0, 0 100%)']);
   assert.deepEqual(distinct.errors, [0, 0, 0, 0]);
   const pairsDistinct = mapToPairs(distinct.map);
-  assert.equal(pairsDistinct.size, 3, 'three distinct rows mapped');
+  assert.equal(pairsDistinct.size, 3, 'three node entries mapped');
+  assert.equal(pairsDistinct.get(1), REFBOX_CODE.CONTENT_BOX);
+  assert.equal(pairsDistinct.get(2), REFBOX_CODE.FILL_BOX);
+  assert.equal(pairsDistinct.get(3), REFBOX_CODE.STROKE_BOX);
   const rowContent = distinct.records[1][WORD_CLIP_SHAPE_REF] >>> 0;
   const rowFill = distinct.records[2][WORD_CLIP_SHAPE_REF] >>> 0;
   const rowStroke = distinct.records[3][WORD_CLIP_SHAPE_REF] >>> 0;
-  assert.equal(pairsDistinct.get(rowContent), REFBOX_CODE.CONTENT_BOX);
-  assert.equal(pairsDistinct.get(rowFill), REFBOX_CODE.FILL_BOX);
-  assert.equal(pairsDistinct.get(rowStroke), REFBOX_CODE.STROKE_BOX);
+  assert.notEqual(rowContent, rowFill);
+  assert.notEqual(rowFill, rowStroke);
 
   // A later resolve without any geometry-box declaration clears stale entries.
   const afterPlain = resolveSession(['inset(2px)']);
   assert.deepEqual(afterPlain.map, [], 'stale refbox entries cleared by the next resolve');
   assert.equal(afterPlain.mapLen, 0);
+
+  // Same-session sequential resolves: node 0 switches from padding-box to a
+  // plain inset(0) -> its map entry disappears with no stale code left over.
+  const rules = rulesToApr1([
+    { selector: '.c0', declarations: { width: '100px', height: '60px', 'clip-path': 'padding-box inset(0)' } },
+    { selector: '.c1', declarations: { width: '100px', height: '60px', 'clip-path': 'border-box inset(0)' } },
+    { selector: '.c2', declarations: { width: '100px', height: '60px', 'clip-path': 'content-box inset(0)' } },
+  ]);
+  const tree = encodeTree(
+    doc([el('div', { className: 'c0' }), el('div', { className: 'c1' }), el('div', { className: 'c2' })]),
+    { viewport: { width: 400, height: 300 } },
+  );
+  const seqSession = ex.air_style_session_new();
+  assert.notEqual(seqSession, 0, 'session handle');
+  try {
+    const readMap = () => {
+      const p = ex.air_style_clip_refbox_map_ptr() >>> 0;
+      const l = ex.air_style_clip_refbox_map_len() >>> 0;
+      assert.equal(l % 2, 0, 'map length is even');
+      if (l === 0) {
+        assert.equal(p, 0, 'empty map pointer is 0');
+        return [];
+      }
+      assert.notEqual(p, 0, 'non-empty map pointer is non-zero');
+      return Array.from(new Uint32Array(ex.memory.buffer, p, l));
+    };
+    const resolveWith = (rulesBytes, treeBytes, label) => {
+      const r = stageBytes(rulesBytes);
+      assert.equal(ex.air_style_register_rules(seqSession, r.ptr, r.len), 0, `${label} register_rules`);
+      const t = stageBytes(treeBytes);
+      assert.equal(ex.air_style_set_tree(seqSession, t.ptr, t.len), 0, `${label} set_tree`);
+      assert.equal(ex.air_style_resolve(seqSession), 0, `${label} resolve`);
+    };
+
+    resolveWith(rules, tree, 'first');
+    assert.deepEqual(
+      readMap(),
+      [1, REFBOX_CODE.PADDING_BOX, 2, REFBOX_CODE.BORDER_BOX, 3, REFBOX_CODE.CONTENT_BOX],
+      'first resolve map',
+    );
+
+    const rules2 = rulesToApr1([
+      { selector: '.c0', declarations: { width: '100px', height: '60px', 'clip-path': 'inset(0)' } },
+      { selector: '.c1', declarations: { width: '100px', height: '60px', 'clip-path': 'border-box inset(0)' } },
+      { selector: '.c2', declarations: { width: '100px', height: '60px', 'clip-path': 'content-box inset(0)' } },
+    ]);
+    resolveWith(rules2, tree, 'second');
+    assert.deepEqual(
+      readMap(),
+      [2, REFBOX_CODE.BORDER_BOX, 3, REFBOX_CODE.CONTENT_BOX],
+      'node 0 entry dropped after switching to a plain shape (no stale code)',
+    );
+
+    // Shrink the tree to one element: removed node indices leave no stale rows.
+    const treeSmall = encodeTree(doc([el('div', { className: 'c0' })]), { viewport: { width: 400, height: 300 } });
+    const rules3 = rulesToApr1([
+      { selector: '.c0', declarations: { width: '100px', height: '60px', 'clip-path': 'fill-box inset(0)' } },
+    ]);
+    resolveWith(rules3, treeSmall, 'third');
+    assert.deepEqual(readMap(), [1, REFBOX_CODE.FILL_BOX], 'only the remaining node is mapped');
+  } finally {
+    ex.air_style_session_free(seqSession);
+  }
 });

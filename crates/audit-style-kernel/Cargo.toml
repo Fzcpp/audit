@@ -52,16 +52,19 @@ values-parse = []
 # the existing committed dists stay byte-identical (26 `air_style_*`
 # functions / 29 wasm exports with `inline-parse` alone).
 inline-parse = []
-# M514: CSS `clip-path` <geometry-box> keyword parsing — no new basic-shape
+# M514/M519: CSS `clip-path` <geometry-box> keyword parsing — no new basic-shape
 # surface: with this feature the Rust cascade accepts the 7 CSS geometry-box
 # keywords (border-box, padding-box, content-box, margin-box, fill-box,
 # stroke-box, view-box) as a prefix (`padding-box inset(0)`), suffix
 # (`inset(0) padding-box`) or bare keyword (`padding-box` -> `inset(0)` on that
 # box) and emits the normal clipShapes row for the shape, recording the
-# reference-box code in a separate thread-local row map (`[rowId, code, ...]`)
-# exported via `air_style_clip_refbox_map_ptr/len` plus a parser probe
+# reference-box code in a separate thread-local per-node map
+# (`[nodeIndex, code, ...]`, nodeIndex = 0-based StyleRecord row index) exported
+# via `air_style_clip_refbox_map_ptr/len` plus a parser probe
 # `air_style_clip_parse_box_kind` (3 extra `air_style_*` exports -> 18
-# functions / 21 wasm exports with `clip-geometry-box` alone). Off by default
+# functions / 21 wasm exports with `clip-geometry-box` alone; core_embed.rs
+# registers only the 2 map exports under cfg, so the embed surface is 17
+# functions with the feature on and stays 15 with it off). Off by default
 # so the existing committed dists stay byte-identical.
 clip-geometry-box = []
 
