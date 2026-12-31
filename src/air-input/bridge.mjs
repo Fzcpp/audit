@@ -680,9 +680,18 @@ export function createAirInputBridge(options = {}) {
     : ((opts.canvas && typeof opts.canvas === 'object') ? opts.canvas : null);
   const getSideTablesOption = typeof opts.getSideTables === 'function' ? opts.getSideTables : null;
   const sideTablesOption = opts.sideTables !== undefined ? opts.sideTables : null;
+  const getStyleRecordV2SideTablesOption = typeof opts.getStyleRecordV2SideTables === 'function'
+    ? opts.getStyleRecordV2SideTables
+    : null;
+  const styleRecordV2SideTablesOption = opts.styleRecordV2SideTables !== undefined
+    ? opts.styleRecordV2SideTables
+    : null;
   const boxExtrasOption = typeof opts.boxExtrasOf === 'function'
     ? opts.boxExtrasOf
     : (typeof opts.getBoxExtras === 'function' ? opts.getBoxExtras : null);
+  const getStyleRecordV2Option = typeof opts.getStyleRecordV2 === 'function'
+    ? opts.getStyleRecordV2
+    : null;
   // Production hit-testing authority: the unified core `air_hit_*` namespace
   // (core ABI v2, CAP_HIT_TEST). An explicit core handle is validated eagerly
   // (fail-closed: invalid / missing CAP_HIT_TEST throws a typed
@@ -836,7 +845,40 @@ export function createAirInputBridge(options = {}) {
     return normalizeViewport(null);
   }
 
+  // StyleRecord v2 side tables (ref words 108..119) win over the legacy
+  // transform side tables: a 128-word row's ref word only addresses v2 rows.
+  function resolveV2SideTables() {
+    try {
+      if (getStyleRecordV2SideTablesOption) {
+        const tables = getStyleRecordV2SideTablesOption();
+        return tables && typeof tables === 'object' ? tables : null;
+      }
+      if (typeof styleRecordV2SideTablesOption === 'function') {
+        const tables = styleRecordV2SideTablesOption();
+        return tables && typeof tables === 'object' ? tables : null;
+      }
+      if (styleRecordV2SideTablesOption && typeof styleRecordV2SideTablesOption === 'object') {
+        return styleRecordV2SideTablesOption;
+      }
+    } catch {
+      stats.errors += 1;
+    }
+    try {
+      const attached = doc._styleRecordV2SideTables;
+      if (typeof attached === 'function') {
+        const tables = attached();
+        return tables && typeof tables === 'object' ? tables : null;
+      }
+      if (attached && typeof attached === 'object') return attached;
+    } catch {
+      stats.errors += 1;
+    }
+    return null;
+  }
+
   function resolveSideTables() {
+    const v2 = resolveV2SideTables();
+    if (v2) return v2;
     try {
       if (getSideTablesOption) {
         const tables = getSideTablesOption();
@@ -883,13 +925,25 @@ export function createAirInputBridge(options = {}) {
     return hitAdapter;
   }
 
+  // A node without a stamped StyleRecord v2 row falls back to the resolver's
+  // `getStyleRecordV2(node)` hook before the inline style object. Retired v1
+  // `styleRecord` records are never a style source (S6-5d).
   function styleOf(node) {
     if (customStyleOf) {
       try {
-        return customStyleOf(node);
+        const style = customStyleOf(node);
+        if (style !== null && style !== undefined) return style;
       } catch {
         stats.errors += 1;
         return null;
+      }
+    }
+    if (getStyleRecordV2Option) {
+      try {
+        const row = getStyleRecordV2Option(node);
+        if (row !== null && row !== undefined) return row;
+      } catch {
+        stats.errors += 1;
       }
     }
     return defaultHitStyleOfNode(node);

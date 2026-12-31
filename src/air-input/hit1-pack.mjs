@@ -1072,7 +1072,43 @@ function fingerprintWords(words) {
 // Packer
 // ---------------------------------------------------------------------------
 
+// StyleRecord v2 side tables first (they address v2 ref words 108..119), then
+// the legacy transform side tables that plain style objects still resolve
+// through. A resolver's v1 `getSideTables()` never feeds v1 record slot math
+// here: retired v1 records are not read at all (S6-5d).
+function resolveV2SideTables(opts, doc) {
+  try {
+    if (typeof opts.getStyleRecordV2SideTables === 'function') {
+      const tables = opts.getStyleRecordV2SideTables();
+      if (tables && typeof tables === 'object') return tables;
+    }
+    if (typeof opts.styleRecordV2SideTables === 'function') {
+      const tables = opts.styleRecordV2SideTables();
+      if (tables && typeof tables === 'object') return tables;
+    }
+    if (opts.styleRecordV2SideTables && typeof opts.styleRecordV2SideTables === 'object') {
+      return opts.styleRecordV2SideTables;
+    }
+  } catch {
+    // fall through to the doc-level v2 stamp
+  }
+  try {
+    const attached = safeGetProp(doc, '_styleRecordV2SideTables');
+    if (typeof attached === 'function') {
+      const tables = attached();
+      if (tables && typeof tables === 'object') return tables;
+    } else if (attached && typeof attached === 'object') {
+      return attached;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 function resolveSideTables(opts, doc) {
+  const v2 = resolveV2SideTables(opts, doc);
+  if (v2) return v2;
   try {
     if (typeof opts.getSideTables === 'function') {
       const tables = opts.getSideTables();
@@ -1107,7 +1143,13 @@ function resolveStyleSource(node, opts) {
     usedProvider = true;
     provided = safeCall(() => opts.styleOf(node), null);
   }
-  const nodeV2 = safeGetProp(node, 'styleRecordV2');
+  let nodeV2 = safeGetProp(node, 'styleRecordV2');
+  if (!isV2StyleSource(nodeV2) && typeof opts.getStyleRecordV2 === 'function') {
+    // Resolver v2 hook: the authoritative row for a node whose `styleRecordV2`
+    // stamp has not landed yet. `null` / an error leaves the node unstyled.
+    const hooked = safeCall(() => opts.getStyleRecordV2(node), null);
+    if (isV2StyleSource(hooked)) nodeV2 = hooked;
+  }
   if (isV2StyleSource(nodeV2)) {
     // A provider that returns the node's own v2 row (or nothing) is not an
     // override; the node's stamped v2 row stays authoritative. A retired v1

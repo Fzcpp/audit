@@ -1542,6 +1542,39 @@ function isElementNode(node) {
   return !!node && typeof node === 'object' && safeGetProp(node, 'nodeType') === 1;
 }
 
+// StyleRecord v2 side tables (ref words 108..119) are resolved first: they are
+// what a 128-word row addresses. Legacy transform side tables stay as the
+// fallback for plain style objects' numeric handles.
+function resolveV2SideTablesFrom(input, doc) {
+  let tables = null;
+  try {
+    if (input && typeof input.getStyleRecordV2SideTables === 'function') {
+      tables = input.getStyleRecordV2SideTables();
+    } else if (input && typeof input.styleRecordV2SideTables === 'function') {
+      tables = input.styleRecordV2SideTables();
+    } else if (input && input.styleRecordV2SideTables !== undefined) {
+      tables = input.styleRecordV2SideTables;
+    }
+  } catch {
+    tables = null;
+  }
+  if (!tables || typeof tables !== 'object') tables = null;
+  if (!tables) {
+    try {
+      const attached = safeGetProp(doc, '_styleRecordV2SideTables');
+      if (typeof attached === 'function') {
+        const got = attached();
+        if (got && typeof got === 'object') tables = got;
+      } else if (attached && typeof attached === 'object') {
+        tables = attached;
+      }
+    } catch {
+      tables = null;
+    }
+  }
+  return tables;
+}
+
 function resolveSideTablesFrom(input, doc) {
   let sideTables = null;
   try {
@@ -1593,6 +1626,9 @@ function runHitTest(doc, x, y, options) {
     : (typeof options.getBoxExtras === 'function' ? options.getBoxExtras : null);
   const sideTables = options.sideTables && typeof options.sideTables === 'object'
     ? options.sideTables
+    : null;
+  const v2SideTables = options.v2SideTables && typeof options.v2SideTables === 'object'
+    ? options.v2SideTables
     : null;
   const collectAll = options.collectAll === true;
 
@@ -1747,7 +1783,10 @@ function runHitTest(doc, x, y, options) {
       if (settledMap && !settledMap.has('transform') && !settledMap.has('transformRef')) {
         return null;
       }
-      info = readStyleTransform(rawStyle, sideTables, { boxWidth: box.width, boxHeight: box.height });
+      const transformTables = isStyleRecordLike(rawStyle) && v2SideTables
+        ? v2SideTables
+        : sideTables;
+      info = readStyleTransform(rawStyle, transformTables, { boxWidth: box.width, boxHeight: box.height });
     } catch {
       return null;
     }
@@ -2164,6 +2203,7 @@ export function hitTestDocument(input) {
       boxExtrasOf: input.boxExtrasOf,
       getBoxExtras: input.getBoxExtras,
       sideTables: resolveSideTablesFrom(input, doc),
+      v2SideTables: resolveV2SideTablesFrom(input, doc),
       collectAll: false,
     });
   } catch {
@@ -2199,6 +2239,7 @@ export function collectHitElementsAtPoint(doc, x, y) {
     if (typeof y !== 'number' || !Number.isFinite(y)) return [];
     const state = runHitTest(doc, x, y, {
       sideTables: resolveSideTablesFrom(null, doc),
+      v2SideTables: resolveV2SideTablesFrom(null, doc),
       collectAll: true,
     });
     if (!state.candidates || state.candidates.length === 0) return [];
