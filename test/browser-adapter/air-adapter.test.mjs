@@ -26,9 +26,10 @@ import {
   resolveAdapterWasmUrls,
   wrapAdapterHost,
 } from '../../tools/browser-adapter/runtime/air-adapter.mjs';
-import { resolveRenderPlanKernel } from '../../src/air-runtime/index.mjs';
+import { isRenderPlanCoreAdapter, resolveRuntimeRenderPlanCore } from '../../src/air-runtime/index.mjs';
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
 import { bakeFontAssetSync } from '../../tools/font-asset-bake/bake-font-asset.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { buildTestTtf, createFakeEnv, createMockGL2 } from '../air-web-boot/helpers.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -441,7 +442,7 @@ test('bootAirAdapter 默认抓取统一核心路径，不再抓取独立 shaper/
   assert.equal(adapter.ready, false);
   assert.equal(adapter.error && adapter.error.name, 'AirAdapterError');
   assert.equal(adapter.error.code, 'ADAPTER_CORE_WASM_FETCH_FAILED');
-  const coreUrl = 'https://example.github.io/lowpoly-game/audit/__engine/crates/audit-core/dist-v3/audit_core.wasm';
+  const coreUrl = 'https://example.github.io/lowpoly-game/audit/__engine/crates/audit-core/dist-v5/audit_core.wasm';
   assert.equal(fetchCalls.includes(coreUrl), true, `默认应抓取统一核心：${fetchCalls.join(' , ')}`);
   assert.equal(fetchCalls.some((u) => u.includes('audit_font_shaper')), false, '默认不再抓取独立 font shaper wasm');
   assert.equal(fetchCalls.some((u) => u.includes('audit_layout_kernel')), false, '默认不再抓取独立 layout kernel wasm');
@@ -506,15 +507,15 @@ test('air-adapter 源码静态检查：浏览器安全、无绝对 /src、无旧
   for (const rel of [
     "'../../../src/air-web-boot/index.mjs'",
     "'../../../src/air-kernel-core/core-loader.mjs'",
-    "'../../../src/air-runtime/index.mjs'",
     "'../../../src/air-platform/browser-host.mjs'",
     "'../../air-sample-runner/browser-boot.mjs'",
   ]) {
     assert.equal(src.includes(rel), true, `缺少相对导入 ${rel}`);
   }
+  assert.equal(src.includes("'../../../src/air-runtime/index.mjs'"), false, 'adapter 通过 boot 内部解析 render-plan core adapter，不直接导入 runtime 桶文件');
   // M197/M215: unified audit_core.wasm(+.wasm.br) is the only wasm source; the
   // standalone per-kernel dist paths are gone and legacy requests fail closed.
-  assert.equal(src.includes("CORE_WASM_REL_PATH = 'crates/audit-core/dist-v3/audit_core.wasm'"), true);
+  assert.equal(src.includes("CORE_WASM_REL_PATH = 'crates/audit-core/dist-v5/audit_core.wasm'"), true);
   assert.equal(src.includes('fetchAdapterCoreWasmBytes'), true);
   assert.equal(src.includes('loadCoreWasmAsync'), true);
   assert.equal(src.includes('unifiedCore'), true);
@@ -562,7 +563,7 @@ test('resolveAdapterWasmUrls：仅统一核心 URL 相对 __engine 基址解析'
   assert.equal(urls.coreBrUrl, `${base}${CORE_WASM_REL_PATH}.br`);
   assert.equal('shaperUrl' in urls, false);
   assert.equal('layoutWasmUrl' in urls, false);
-  assert.equal(urls.coreUrl.includes('/crates/audit-core/dist-v3/audit_core.wasm'), true);
+  assert.equal(urls.coreUrl.includes('/crates/audit-core/dist-v5/audit_core.wasm'), true);
 });
 
 function makeFetchEnv(handler) {
@@ -665,20 +666,76 @@ test('fetchAdapterCoreWasmBytes：无解压器/双失败/解压失败均 fail-cl
   }
 });
 
-test('loadAdapterCoreWasm：真实统一核心经 core-loader 校验并带 layout/font/render 能力', async () => {
-  const buf = readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm'));
-  const coreBytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-  const handle = await loadAdapterCoreWasm(coreBytes);
-  assert.equal(handle.capabilities, 0x1ffe);
+function readCoreV5Bytes() {
+  const buf = readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm'));
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
+function uleb(n) {
+  const out = [];
+  let v = n >>> 0;
+  do {
+    let b = v & 0x7f;
+    v >>>= 7;
+    if (v !== 0) b |= 0x80;
+    out.push(b);
+  } while (v !== 0);
+  return out;
+}
+function sleb(n) {
+  const out = [];
+  let v = n | 0;
+  for (;;) {
+    let b = v & 0x7f;
+    v >>= 7;
+    const neg = (b & 0x40) !== 0;
+    if ((v === 0 && !neg) || (v === -1 && neg)) { out.push(b); break; }
+    out.push(b | 0x80);
+  }
+  return out;
+}
+function section(id, payload) {
+  return [id, ...uleb(payload.length), ...payload];
+}
+// Synthetic in-memory wasm exporting memory + abi/caps probes (and nothing else),
+// used to exercise ABI-version rejection without reading retired dist artifacts.
+function syntheticProbeWasm(abi, caps) {
+  const names = ['air_core_abi_version', 'air_core_capabilities'];
+  const typeSection = section(1, [1, 0x60, 0x00, 0x01, 0x7f]);
+  const funcSection = section(3, [2, 0, 0]);
+  const memSection = section(5, [1, 0x00, 1]);
+  const exportPayload = [3];
+  for (const [name, kind, idx] of [...names.map((n, i) => [n, 0, i]), ['memory', 2, 0]]) {
+    const nb = Array.from(Buffer.from(name, 'utf8'));
+    exportPayload.push(...uleb(nb.length), ...nb, kind, ...uleb(idx));
+  }
+  const bodies = [abi, caps].map((val) => {
+    const body = [0x00, 0x41, ...sleb(val), 0x0b];
+    return [...uleb(body.length), ...body];
+  });
+  const codeSection = section(10, [...uleb(bodies.length), ...bodies.flat()]);
+  return new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...typeSection, ...funcSection, ...memSection, ...section(7, exportPayload), ...codeSection,
+  ]);
+}
+
+test('loadAdapterCoreWasm：真实 ABI v5 统一核心 (dist-v5) 经 core-loader 校验并带 layout/font/render 能力', async () => {
+  const handle = await loadAdapterCoreWasm(readCoreV5Bytes());
+  assert.equal(handle.capabilities, 0x7ffffffe);
+  assert.equal(handle.exports.air_core_abi_version(), 5);
+  assert.equal(handle.exports.air_core_capabilities(), 0x7ffffffe);
   assert.equal(typeof handle.exports.air_layout_abi_version, 'function');
   assert.equal(typeof handle.exports.fs_advance_of, 'function');
   assert.equal(typeof handle.exports.air_render_abi_version, 'function');
   assert.equal(handle.memory, handle.exports.memory);
-  // Handle shape is consumable by the RENDER-capability resolver (unified-core kernel mode).
-  const kernel = resolveRenderPlanKernel({ unifiedCore: handle });
-  assert.ok(kernel);
-  assert.equal(kernel.mode, 'unified-core');
-  kernel.dispose();
+  // Handle shape resolves through the current render-plan core adapter factory.
+  const adapter = resolveRuntimeRenderPlanCore({ unifiedCore: handle });
+  assert.ok(isRenderPlanCoreAdapter(adapter));
+  assert.equal(adapter.mode, 'core');
+  assert.equal(adapter.coreAbiVersion, 5);
+  assert.equal(adapter.capabilities, 0x7ffffffe);
+  adapter.dispose();
   // 非 wasm 字节 fail-closed 为 typed adapter 错误。
   await assert.rejects(
     () => loadAdapterCoreWasm(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])),
@@ -690,24 +747,31 @@ test('loadAdapterCoreWasm：真实统一核心经 core-loader 校验并带 layou
   );
 });
 
-test('loadAdapterCoreWasm：旧 ABI v2 dist-v2 核心 fail-closed 拒绝（M256 v3 cutover）', async () => {
-  const buf = readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm'));
-  const v2Bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-  await assert.rejects(
-    () => loadAdapterCoreWasm(v2Bytes),
-    (err) => err && err.name === 'AirAdapterError' && err.code === 'ADAPTER_CORE_WASM_LOAD_FAILED',
-  );
+test('loadAdapterCoreWasm：退役 ABI 4 探针与缺失 ABI v5 导出面均 fail-closed 拒绝', async () => {
+  for (const bytes of [
+    syntheticProbeWasm(4, 0x7ffe),
+    syntheticProbeWasm(3, 0x1ffe),
+    syntheticProbeWasm(1, 0x7e),
+    new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+  ]) {
+    await assert.rejects(
+      () => loadAdapterCoreWasm(bytes),
+      (err) => err && err.name === 'AirAdapterError' && err.code === 'ADAPTER_CORE_WASM_LOAD_FAILED',
+    );
+  }
 });
 
-test('unified 核心 boot 契约：adapter 的 unifiedCore handle + FontAsset + render resolver 直接渲染一帧', async () => {
-  const buf = readFileSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm'));
-  const coreHandle = await loadAdapterCoreWasm(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+test('unified 核心 boot 契约：adapter 的 dist-v5 unifiedCore handle + FontAsset + APR1 直接渲染一帧', async () => {
+  const coreHandle = await loadAdapterCoreWasm(readCoreV5Bytes());
   const ttf = buildTestTtf();
   const baked = bakeFontAssetSync({
     fontBytes: ttf,
     codePoints: [65, 86, 0x4e00],
     kernScope: 'none',
   });
+  const apr1 = bakeCssTextsToPrecompiledTable([
+    '#box { width: 120px; height: 40px; font-family: TestSans; font-size: 20px; background: #ff0000; }',
+  ]).bytes;
   const gl = createMockGL2({});
   const { env } = createFakeEnv({ gl });
   const fetchCalls = [];
@@ -720,25 +784,26 @@ test('unified 核心 boot 契约：adapter 的 unifiedCore handle + FontAsset + 
     },
     options: {
       html: '<html><body><div id="box" style="width:120px;height:40px;font-family:TestSans;font-size:20px;background:#ff0000">A</div></body></html>',
-      precompiledRules: { version: 1, rules: [] },
+      precompiledRules: apr1,
       keyframes: [],
       fontAsset: baked.bytes,
       fontAssetFamily: 'TestSans',
       unifiedCore: coreHandle,
-      renderPlanKernelResolver: resolveRenderPlanKernel,
     },
   });
   try {
     await boot.init();
     assert.ok(boot.core, 'prebuilt unifiedCore handle accepted by boot');
-    assert.equal(boot.core.capabilities, 0x1ffe);
-    assert.deepEqual(fetchCalls, [], '统一核心 boot 不再抓取独立 layout/shaper wasm');
+    assert.equal(boot.core.capabilities, 0x7ffffffe);
+    assert.deepEqual(fetchCalls, [], '统一核心 boot 不再抓取独立 layout/shaper/core wasm');
     const handle = boot.runtimeHandle;
     assert.ok(handle, 'real assembly handle exposed');
-    assert.ok(handle.runtime.renderPlanKernel, 'RENDER capability resolved via renderPlanKernelResolver');
-    assert.equal(handle.runtime.renderPlanKernel.mode, 'unified-core');
+    const adapter = handle.runtime.renderPlanCore;
+    assert.ok(isRenderPlanCoreAdapter(adapter), 'RENDER capability resolves the render-plan core adapter');
+    assert.equal(adapter.mode, 'core');
+    assert.equal(adapter.coreAbiVersion, 5);
     const frame = boot.render(16);
-    assert.equal(frame.rendered, true, 'core-backed boot renders a frame');
+    assert.equal(frame.rendered, true, `core-backed boot renders a frame: ${JSON.stringify(frame.assembly || {})}`);
     assert.ok(gl.state.draws.length >= 1);
     const box = handle.runtime.getLayoutBox(boot.doc.getElementById('box'));
     assert.ok(box && box.w === 120 && box.h === 40, `box laid out via core layout, got ${box && box.w}x${box && box.h}`);
