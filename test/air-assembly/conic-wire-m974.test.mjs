@@ -14,9 +14,12 @@
 // - Hostile/M899 never-throws coverage stays green on the new path.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
-import { createAir1RuntimeAssembly } from './helpers.mjs';
+import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import {
   CONIC_PAINT_UNSUPPORTED_TYPE,
   adaptBackgroundLayersForPaint,
@@ -36,6 +39,16 @@ import {
 
 const WASM = readFontShaperWasm();
 const GREEN = [166 / 255, 225 / 255, 92 / 255];
+const CORE_WASM_BYTES = new Uint8Array(
+  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+);
+let unifiedCoreCache = null;
+function unifiedCore() {
+  if (unifiedCoreCache === null) {
+    unifiedCoreCache = loadCoreWasm({ wasmBytes: CORE_WASM_BYTES, abi: 5 });
+  }
+  return unifiedCoreCache;
+}
 
 function build(options = {}) {
   const gl = options.gl || createMockGL2({});
@@ -47,8 +60,10 @@ function build(options = {}) {
     platform,
     shaperWasmBytes: WASM,
     html: options.html === undefined ? '' : options.html,
-    cssTexts: options.cssTexts,
+    precompiledRules: bakeCssTextsToPrecompiledTable(options.cssTexts || []).bytes,
     viewport: options.viewport,
+    renderPlanMode: 'kernel',
+    unifiedCore: unifiedCore(),
   });
   return { gl, platform, handle };
 }
@@ -440,7 +455,8 @@ test('M974 assembly paints a sized conic into its background-size tile rectangle
 
 test('M974 assembly pseudo-element conic paints as conic, never as linear', () => {
   const { gl, handle } = build({
-    html: '<style>.p::before { content: ""; position: absolute; left: 0; top: 0; width: 30px; height: 20px; background-image: conic-gradient(from -90deg, rgb(166,225,92) 40%, rgba(0,0,0,0.14) 0); }</style><div class="p" style="position: relative; width: 60px; height: 40px;"></div>',
+    html: '<div class="p" style="position: relative; width: 60px; height: 40px;"></div>',
+    cssTexts: ['.p::before { content: ""; position: absolute; left: 0; top: 0; width: 30px; height: 20px; background-image: conic-gradient(from -90deg, rgb(166,225,92) 40%, rgba(0,0,0,0.14) 0); }'],
   });
   try {
     assert.equal(handle.renderFrame(10).rendered, true);

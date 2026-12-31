@@ -1,12 +1,41 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { browserBootstrapAir1 } from '../../src/air-assembly/browser-bootstrap.mjs';
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { createFakePlatform, createFakeBrowserEnv, readFontShaperWasm } from './helpers.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+
+const DIST_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const distV5Bytes = new Uint8Array(readFileSync(fileURLToPath(DIST_V5_URL)));
+const distV5Exports = new WebAssembly.Instance(
+  new WebAssembly.Module(distV5Bytes),
+  {},
+).exports;
+const unifiedCore = loadCoreWasm({ wasmBytes: distV5Bytes, abi: 5 });
+let priorInlineProvider = null;
+
+before(() => {
+  priorInlineProvider = getInlineCoreAdapterProvider();
+  setInlineCoreAdapterProvider(
+    createInlineCoreAdapter({ exports: distV5Exports, memory: distV5Exports.memory }),
+  );
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+});
 
 const WASM = readFontShaperWasm();
-const EMPTY_RULES = { version: 1, rules: [] };
+const EMPTY_RULES = bakeCssTextsToPrecompiledTable([]).bytes;
 const HTML = '<div style="width:10px;height:10px;background:#f00"></div>';
 
 function expectAssemblyError(fn, code, messagePattern = null) {
@@ -73,7 +102,7 @@ test('throwing options.viewport and options.fetchBytes getters fail closed as IN
 test('options.env is read exactly once and a null-prototype options object is accepted', () => {
   const fake = createFakeBrowserEnv({ width: 320, height: 240, dpr: 1 });
   let envReads = 0;
-  const options = { html: HTML, shaperWasmBytes: WASM, precompiledRules: EMPTY_RULES, renderPlanMode: 'js' };
+  const options = { html: HTML, shaperWasmBytes: WASM, precompiledRules: EMPTY_RULES, unifiedCore };
   Object.defineProperty(options, 'env', {
     configurable: true,
     enumerable: true,
@@ -95,7 +124,7 @@ test('options.env is read exactly once and a null-prototype options object is ac
   bare.html = HTML;
   bare.shaperWasmBytes = WASM;
   bare.precompiledRules = EMPTY_RULES;
-  bare.renderPlanMode = 'js';
+  bare.unifiedCore = unifiedCore;
   const bareHandle = browserBootstrapAir1(bare);
   try {
     assert.equal(bareHandle.renderFrame(1).rendered, true);
@@ -175,7 +204,7 @@ test('throwing host method getter stays PLATFORM_INVALID and a callable host is 
   const callableHost = function callableHost() {};
   for (const key of Object.keys(backing)) callableHost[key] = backing[key];
   callableHost.__state = backing.__state;
-  const handle = browserBootstrapAir1({ host: callableHost, html: HTML, shaperWasmBytes: WASM, precompiledRules: EMPTY_RULES, renderPlanMode: 'js' });
+  const handle = browserBootstrapAir1({ host: callableHost, html: HTML, shaperWasmBytes: WASM, precompiledRules: EMPTY_RULES, unifiedCore });
   try {
     assert.equal(handle.host, callableHost);
     assert.equal(handle.renderFrame(1).rendered, true);

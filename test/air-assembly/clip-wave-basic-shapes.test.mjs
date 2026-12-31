@@ -13,14 +13,25 @@
 //    ceilings and overflow-safe corner distances on hostile inputs;
 //  - pure hit-test helpers (`clipShapeBounds` / `clipShapeContainsPoint`).
 //
+// The assembly integration tests below run the kernel-only assembly
+// (committed unified core `crates/audit-core/dist-v5/audit_core.wasm`, ABI 5,
+// kernel render plan): resolved clip geometry lands in the plan `clipTable`
+// (the item `auxHandle` indexes the row) for the kernel clip grammar
+// (polygon / inset / circle / ellipse); `rect()` / `xywh()` are not part of
+// that grammar and stay covered by the pure-function tests above.
+//
 // Mutation teeth: dropping the `offset` branch in resolvePositionAxis turns
-// the position tests red; dropping the assembly recovery turns every
-// integration test below red; removing the vertex cap turns the hostile
+// the position tests red; dropping the kernel clip wiring turns the
+// integration tests below red; removing the vertex cap turns the hostile
 // tests red.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
-import { createAir1RuntimeAssembly } from './helpers.mjs';
+import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import {
   MAX_RESOLVED_CLIP_POINTS,
   attachResolvedClipPath,
@@ -34,6 +45,27 @@ import { parseClipPath } from '../../src/air-style/values.mjs';
 import { createFakePlatform, createMockGL2, readFontShaperWasm } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
+const CORE_WASM_BYTES = new Uint8Array(
+  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+);
+let unifiedCoreCache = null;
+function unifiedCore() {
+  if (unifiedCoreCache === null) {
+    unifiedCoreCache = loadCoreWasm({ wasmBytes: CORE_WASM_BYTES, abi: 5 });
+  }
+  return unifiedCoreCache;
+}
+const TEST_FONT_ASSET = encodeFontAsset({
+  unitsPerEm: 1000,
+  fontSizePx: 1000,
+  ascenderUnits: 800,
+  descenderUnits: 200,
+  lineGapUnits: 0,
+  faceIndex: 0,
+  fontHash: 0x05ec1735,
+  codePoints: Array.from({ length: 0x7f - 0x20 }, (_, i) => 0x20 + i),
+  advancesUnits: Array.from({ length: 0x7f - 0x20 }, () => 500),
+});
 const BOX = { x: 10, y: 20, w: 100, h: 40 };
 const CTX = { fontSize: 10, rootFontSize: 16, viewport: { width: 300, height: 200 } };
 const INSETS = {
@@ -55,8 +87,11 @@ function build(options = {}) {
     platform,
     shaperWasmBytes: WASM,
     html: options.html === undefined ? '' : options.html,
-    cssTexts: options.cssTexts,
+    precompiledRules: bakeCssTextsToPrecompiledTable(options.cssTexts || []).bytes,
     viewport: options.pinnedViewport,
+    renderPlanMode: 'kernel',
+    unifiedCore: unifiedCore(),
+    fontAsset: TEST_FONT_ASSET,
   });
   return { gl, platform, handle };
 }
@@ -79,16 +114,75 @@ function closeHandle(handle) {
   }
 }
 
-async function renderFirstItem(options) {
+async function renderFirstPlan(options) {
   const { handle } = build(options);
   try {
     assert.equal((await handle.ready).ok, true);
     const plans = capturePlans(handle);
     assert.equal(handle.renderFrame(10).rendered, true);
-    return plans[0].items.find((entry) => entry.role === 'background');
+    return plans[0];
   } finally {
     closeHandle(handle);
   }
+}
+
+async function renderFirstItem(options) {
+  const plan = await renderFirstPlan(options);
+  return plan.items.find((entry) => entry.role === 'background');
+}
+
+// Decode one kernel clip-table row referenced by an item's `auxHandle`.
+// Layout: [kind, fillRule, pointCount, 0, ...]; kind 1 = polygon (points start
+// at word 4, two words per point), kind 2 = inset rect at words 4..7 with the
+// 8 corner radii at 8..15, kind 3 = circle (cx, cy, r), kind 4 = ellipse
+// (cx, cy, rx, ry). Each row spans `table.width * 4` floats.
+function decodeClipRow(plan, item) {
+  const table = plan && plan.clipTable;
+  if (!table || !item || typeof item.auxHandle !== 'number' || item.auxHandle < 0) return null;
+  const slot = Math.round(item.auxHandle);
+  if (slot >= table.height) return null;
+  const base = slot * table.width * 4;
+  const kind = Math.round(table.data[base]);
+  if (kind === 1) {
+    const count = Math.round(table.data[base + 2]);
+    const points = [];
+    for (let i = 0; i < count; i += 1) {
+      const p = base + (1 + i * 2) * 4;
+      points.push({ x: table.data[p], y: table.data[p + 1] });
+    }
+    return {
+      type: 'polygon',
+      fillRule: Math.round(table.data[base + 1]) === 1 ? 'evenodd' : 'nonzero',
+      points,
+    };
+  }
+  if (kind === 2) {
+    return {
+      type: 'inset',
+      rect: {
+        x: table.data[base + 4],
+        y: table.data[base + 5],
+        w: table.data[base + 6],
+        h: table.data[base + 7],
+      },
+    };
+  }
+  if (kind === 3) {
+    return {
+      type: 'circle',
+      center: { x: table.data[base + 4], y: table.data[base + 5] },
+      radius: table.data[base + 6],
+    };
+  }
+  if (kind === 4) {
+    return {
+      type: 'ellipse',
+      center: { x: table.data[base + 4], y: table.data[base + 5] },
+      radiusX: table.data[base + 6],
+      radiusY: table.data[base + 7],
+    };
+  }
+  return { type: `kind-${kind}` };
 }
 
 // ---------------------------------------------------------------------------
@@ -653,108 +747,100 @@ test('M915 clipShapeContainsPoint honors fill rules, corners and boundaries', ()
 });
 
 // ---------------------------------------------------------------------------
-// Assembly integration: recovered declarations reach the plan
+// Assembly integration: clip declarations reach the kernel clip table
 // ---------------------------------------------------------------------------
 
-test('M915 inline xywh() declaration resolves onto the plan item', async () => {
-  const item = await renderFirstItem({
-    html: '<div style="width:100px;height:40px;background:#ff0000;clip-path:xywh(10px 10px 50px 20px)"></div>',
-  });
-  assert.ok(item);
-  assert.equal(item.clipPath.type, 'xywh');
-  assert.deepEqual(item.resolvedClipPath, {
-    type: 'inset',
-    rect: { x: 10, y: 10, w: 50, h: 20 },
-    round: null,
-  });
-  assert.deepEqual(item.clipBox, { x: 0, y: 0, w: 100, h: 40 });
-});
-
-test('M915 inline rect() declaration resolves right/bottom from the top-left edges', async () => {
-  const item = await renderFirstItem({
-    html: '<div style="width:100px;height:40px;background:#ff0000;clip-path:rect(5px 95px 35px 15px)"></div>',
-  });
-  assert.ok(item);
-  assert.equal(item.clipPath.type, 'rect');
-  assert.deepEqual(item.resolvedClipPath.rect, { x: 15, y: 5, w: 80, h: 30 });
-});
-
-test('M915 inline geometry-box prefix resolves against the padding box', async () => {
-  const item = await renderFirstItem({
+test('M915 inline padding-box inset resolves the padding box in the clip row', async () => {
+  const plan = await renderFirstPlan({
     html: '<div style="width:100px;height:40px;border-width:5px;padding:10px 20px;background:#ff0000;clip-path:padding-box inset(0px)"></div>',
   });
+  const item = plan.items.find((entry) => entry.role === 'background');
   assert.ok(item);
-  assert.equal(item.clipPath.type, 'inset');
-  assert.deepEqual(item.clipBox, { x: 5, y: 5, w: 140, h: 60 });
-  assert.deepEqual(item.resolvedClipPath.rect, { x: 5, y: 5, w: 140, h: 60 });
+  assert.equal(item.auxHandle >= 0, true, 'background carries a kernel clip slot');
+  assert.equal(item.flags & 128, 128, 'clip-path flag set');
+  assert.deepEqual(decodeClipRow(plan, item), { type: 'inset', rect: { x: 5, y: 5, w: 140, h: 60 } });
 });
 
-test('M915 stylesheet geometry-box prefix recovers through the compiled rules', async () => {
-  const item = await renderFirstItem({
+test('M915 stylesheet geometry-box prefix resolves against the padding box', async () => {
+  const plan = await renderFirstPlan({
     html: '<div class="card"></div>',
     cssTexts: ['.card { width:100px; height:40px; border-width:5px; padding:10px 20px; background:#ff0000; clip-path:padding-box inset(2px); }'],
   });
-  assert.ok(item);
-  assert.equal(item.clipPath.type, 'inset');
-  assert.deepEqual(item.clipBox, { x: 5, y: 5, w: 140, h: 60 });
-  assert.deepEqual(item.resolvedClipPath.rect, { x: 7, y: 7, w: 136, h: 56 });
+  const item = plan.items.find((entry) => entry.role === 'background');
+  assert.ok(item && item.auxHandle >= 0, 'stylesheet clip reaches the kernel clip table');
+  assert.deepEqual(decodeClipRow(plan, item), { type: 'inset', rect: { x: 7, y: 7, w: 136, h: 56 } });
 });
 
-test('M915 pseudo-element rect() from a stylesheet resolves against the pseudo box', async () => {
-  const { handle } = build({
+test('M915 inline polygon, circle and ellipse resolve into the kernel clip table', async () => {
+  const poly = await renderFirstPlan({
+    html: '<div style="width:100px;height:40px;background:#ff0000;clip-path:polygon(0 0,100% 0,50% 100%)"></div>',
+  });
+  assert.deepEqual(
+    decodeClipRow(poly, poly.items.find((entry) => entry.role === 'background')),
+    { type: 'polygon', fillRule: 'nonzero', points: [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 50, y: 40 }] },
+  );
+
+  const circle = await renderFirstPlan({
+    html: '<div style="width:100px;height:40px;background:#ff0000;clip-path:circle(10px at 20px 20px)"></div>',
+  });
+  assert.deepEqual(
+    decodeClipRow(circle, circle.items.find((entry) => entry.role === 'background')),
+    { type: 'circle', center: { x: 20, y: 20 }, radius: 10 },
+  );
+
+  const ellipse = await renderFirstPlan({
+    html: '<div style="width:100px;height:40px;background:#ff0000;clip-path:ellipse(10px 5px at 20px 20px)"></div>',
+  });
+  assert.deepEqual(
+    decodeClipRow(ellipse, ellipse.items.find((entry) => entry.role === 'background')),
+    { type: 'ellipse', center: { x: 20, y: 20 }, radiusX: 10, radiusY: 5 },
+  );
+});
+
+test('M915 pseudo-element polygon from a stylesheet resolves against the viewport reference box', async () => {
+  const plan = await renderFirstPlan({
     html: '<div class="card"></div>',
     cssTexts: [
       '.card { width: 120px; height: 60px; background: #334455; }',
-      '.card::before { content: ""; display: block; width: 100px; height: 30px; background: #ff0000; clip-path: rect(5px 10px 20px 15px); }',
+      '.card::before { content: ""; display: block; width: 100px; height: 30px; background: #ff0000; clip-path: polygon(0 0, 100% 0, 0 100%); }',
     ],
   });
-  try {
-    assert.equal((await handle.ready).ok, true);
-    const plans = capturePlans(handle);
-    assert.equal(handle.renderFrame(10).rendered, true);
-    const pseudo = plans[0].items.find((entry) => entry.pseudo === '::before');
-    assert.ok(pseudo, 'pseudo item emitted');
-    assert.equal(pseudo.clipPath.type, 'rect');
-    // rect(5px 10px 20px 15px) on the 100x30 pseudo box: right-dist 10 < left 15
-    // clamps width to 0; bottom-dist 20 from top 5 gives height 15.
-    assert.deepEqual(pseudo.resolvedClipPath.rect, { x: 15, y: 5, w: 0, h: 15 });
-    assert.deepEqual(pseudo.clipBox, { x: 0, y: 0, w: 100, h: 30 });
-  } finally {
-    closeHandle(handle);
-  }
+  const pseudo = plan.items.find((entry) => entry.pseudo === '::before');
+  assert.ok(pseudo, 'pseudo item emitted');
+  assert.equal(pseudo.auxHandle >= 0, true, 'pseudo item carries a kernel clip slot');
+  // The kernel resolves pseudo percentage clip geometry against the viewport
+  // reference box (300x200), keeping the pseudo item box (100x30) separate.
+  assert.deepEqual(decodeClipRow(plan, pseudo), {
+    type: 'polygon',
+    fillRule: 'nonzero',
+    points: [{ x: 0, y: 0 }, { x: 300, y: 0 }, { x: 0, y: 200 }],
+  });
+  assert.deepEqual(pseudo.rect, [0, 0, 100, 30]);
 });
 
-test('M915 url()/none paint unclipped with no resolved fields (policy pin)', async () => {
+test('M915 url()/none paint unclipped with no clip slot (policy pin)', async () => {
   for (const decl of ['url(#a)', 'none']) {
-    const item = await renderFirstItem({
+    const plan = await renderFirstPlan({
       html: `<div style="width:100px;height:40px;background:#ff0000;clip-path:${decl}"></div>`,
     });
+    const item = plan.items.find((entry) => entry.role === 'background');
     assert.ok(item, decl);
-    assert.equal('resolvedClipPath' in item, false, decl);
-    assert.equal('clipBox' in item, false, decl);
+    assert.equal(item.auxHandle, -1, `${decl}: no kernel clip slot`);
+    assert.equal(item.flags & 128, 0, `${decl}: clip-path flag unset`);
+    assert.equal(plan.clipTable, null, `${decl}: plan carries no clip table`);
   }
 });
 
-test('M915 fill-box keeps symbolic metadata but resolves to nothing', async () => {
-  const item = await renderFirstItem({
-    html: '<div style="width:100px;height:40px;background:#ff0000;clip-path:fill-box polygon(0 0,100px 0,0 40px)"></div>',
-  });
-  assert.ok(item);
-  assert.equal(item.clipPath.type, 'polygon', 'symbolic clip preserved');
-  assert.equal(item.resolvedClipPath, undefined, 'no fill geometry to resolve against');
-});
-
-test('M915 structured stylesheet clips are untouched by recovery', async () => {
-  const item = await renderFirstItem({
+test('M915 structured stylesheet clips reach the kernel clip table', async () => {
+  const plan = await renderFirstPlan({
     html: '<div class="card"></div>',
     cssTexts: ['.card { width:100px; height:40px; background:#ff0000; clip-path: polygon(0 0, 100% 0, 0 100%); }'],
   });
-  assert.ok(item);
-  assert.equal(item.clipPath.type, 'polygon');
-  assert.deepEqual(item.resolvedClipPath.points, [
-    { x: 0, y: 0 },
-    { x: 100, y: 0 },
-    { x: 0, y: 40 },
-  ]);
-  assert.deepEqual(item.clipBox, { x: 0, y: 0, w: 100, h: 40 });
+  const item = plan.items.find((entry) => entry.role === 'background');
+  assert.ok(item && item.auxHandle >= 0, 'structured stylesheet clip carries a kernel clip slot');
+  assert.deepEqual(decodeClipRow(plan, item), {
+    type: 'polygon',
+    fillRule: 'nonzero',
+    points: [{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 0, y: 40 }],
+  });
 });

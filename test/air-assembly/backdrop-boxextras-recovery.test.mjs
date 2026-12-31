@@ -1,24 +1,27 @@
-// M1002: `backdrop-filter` chains lost by the resolver side-table read must
-// surface through the assembly `deps.boxExtrasOf` bridge (mirroring the M915
-// clip-path recovery), while `none` / invalid values stay `[]`.
+// M1002: `backdrop-filter` chains must surface as BACKDROP_BLUR paint items
+// with the canonical blur sum and stay fail-closed for `none` / invalid values.
 //
-// Mutation teeth (M1002 r2, reviewer-verified): the happy-path tests pass on
-// base because the runtime recomputes entries before paint. The r2 tests
-// below drive the RUNTIME directly with render-only frames (no assembly
-// `handle.renderFrame` flush, no style pass), so the entry stays
-// missing/dirty at paint time and only the assembly adapter can surface the
-// chain. Replacing assembly.mjs with the tower-base version (or inserting an
-// early `return extras` in `adaptBackdropFilterExtrasForPaint`) turns the
-// missing-entry, dirty-inline, and proves-absent-live-inline r2 tests red;
-// widening recovery to invalid values turns the invalid-stays-empty tests
-// red. The perf test bounds missing-entry refresh resolves per frame.
+// The kernel-only assembly (committed unified core
+// `crates/audit-core/dist-v5/audit_core.wasm`, ABI 5, kernel render plan) emits
+// backdrop-filter chains from the Rust style kernel into StyleRecord v2 ref
+// word 113 (`backdropFilters`) plus the v2 side tables, and render-plan-core
+// stages them directly into the plan `backdropBlurs` mirror and the composite
+// BACKDROP_BLUR items (item `extra[0]` carries the quadrature-combined blur
+// radius). The assembly installs no JS `getBoxExtras` bridge in kernel mode.
+//
+// Pure Node, deterministic: assertions use v2 side-table rows, plan mirror
+// entries, item `extra[0]` blur sums and resolver recompute counts.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
-import { createAir1RuntimeAssembly } from './helpers.mjs';
+import { SIDE_V2_FILTER_KIND } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 import { createBackdropBlurPass } from '../../src/air-composite/backdrop-blur-pass.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import {
   createBackdropCapableGL2,
   createFakePlatform,
@@ -26,6 +29,16 @@ import {
 } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
+const CORE_WASM_BYTES = new Uint8Array(
+  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+);
+let unifiedCoreCache = null;
+function unifiedCore() {
+  if (unifiedCoreCache === null) {
+    unifiedCoreCache = loadCoreWasm({ wasmBytes: CORE_WASM_BYTES, abi: 5 });
+  }
+  return unifiedCoreCache;
+}
 
 function build(options = {}) {
   const gl = options.gl || createBackdropCapableGL2();
@@ -44,9 +57,11 @@ function build(options = {}) {
     platform,
     shaperWasmBytes: WASM,
     html: options.html === undefined ? '' : options.html,
-    cssTexts: options.cssTexts,
+    precompiledRules: bakeCssTextsToPrecompiledTable(options.cssTexts || []).bytes,
     viewport: options.pinnedViewport,
     composite: pass,
+    renderPlanMode: 'kernel',
+    unifiedCore: unifiedCore(),
   });
   return { gl, handle, compositeCtxs };
 }
@@ -80,6 +95,31 @@ function backdropCounts(plans, compositeCtxs) {
   };
 }
 
+// Read the kernel backdrop-filter chain for a node from StyleRecord v2 word
+// 113 (`backdropFilters` side-table ref, 1-based; 0 = none) and the v2 side
+// tables. Returns null when the node carries no backdrop-filter chain.
+function backdropChainFor(handle, node) {
+  const record = handle.styleResolver.getStyleRecordV2(node);
+  if (!record) return null;
+  const ref = record[113] >>> 0;
+  if (ref === 0) return null;
+  const table = handle.styleResolver.getStyleRecordV2SideTables().backdropFilters;
+  const row = Array.isArray(table) ? table[ref - 1] : null;
+  if (!row || !Array.isArray(row.steps)) return null;
+  return row.steps.map((step) => ({ kind: step.kind, value: step.value }));
+}
+
+// Blur radius from the plan backdrop mirror. Mirror entries are either full
+// item records (carrying `extra[0]`) or compact mirror rows (carrying `blur`);
+// both hold the quadrature-combined blur radius.
+function blurRadiusOf(plan) {
+  const entry = plan && Array.isArray(plan.backdropBlurs) ? plan.backdropBlurs[0] : null;
+  if (!entry) return null;
+  if (typeof entry.blur === 'number') return entry.blur;
+  if (Array.isArray(entry.extra)) return entry.extra[0];
+  return null;
+}
+
 test('M1002 stylesheet backdrop-filter blur(5px) surfaces one BACKDROP_BLUR item', async () => {
   const { handle, compositeCtxs } = build({
     html: '<section class="screen" style="width:60px;height:40px"></section>',
@@ -92,9 +132,16 @@ test('M1002 stylesheet backdrop-filter blur(5px) surfaces one BACKDROP_BLUR item
     const { planBlurs, compositeBlurs, background } = backdropCounts(plans, compositeCtxs);
     assert.equal(planBlurs, 1);
     assert.equal(compositeBlurs, 1);
-    assert.deepEqual(background.backdropFilter, [{ type: 'blur', value: 5 }]);
+    assert.equal(blurRadiusOf(plans[0]), 5, 'plan backdrop mirror carries the blur radius');
+    const blurItem = compositeCtxs[0].plan.items.find((item) => item.kind === RENDER_KIND.BACKDROP_BLUR);
+    assert.equal(blurItem.extra[0], 5, 'composite BACKDROP_BLUR item carries the blur radius');
+    assert.equal(background.nodeId, blurItem.nodeId, 'backdrop blur shares the element node');
     const el = handle.doc.querySelector('.screen');
-    assert.deepEqual(handle.styleResolver.getBoxExtras(el).backdropFilter, [{ type: 'blur', value: 5 }]);
+    assert.deepEqual(
+      backdropChainFor(handle, el),
+      [{ kind: SIDE_V2_FILTER_KIND.blur, value: 5 }],
+      'v2 backdropFilters side-table row carries the blur(5px) step',
+    );
   } finally {
     closeHandle(handle);
   }
@@ -109,17 +156,24 @@ test('M1002 multiple filter functions keep order and blur sums for the composite
     assert.equal((await handle.ready).ok, true);
     const plans = capturePlans(handle);
     assert.equal(handle.renderFrame(10).rendered, true);
-    const { background } = backdropCounts(plans, compositeCtxs);
-    assert.deepEqual(background.backdropFilter, [
-      { type: 'blur', value: 2 },
-      { type: 'brightness', value: 1.2 },
-      { type: 'blur', value: 3 },
-    ]);
+    const el = handle.doc.querySelector('.glass');
+    const chain = backdropChainFor(handle, el);
+    assert.deepEqual(chain.map((step) => step.kind), [
+      SIDE_V2_FILTER_KIND.blur,
+      SIDE_V2_FILTER_KIND.brightness,
+      SIDE_V2_FILTER_KIND.blur,
+    ], 'filter steps keep source order');
+    assert.equal(chain[0].value, 2);
+    assert.ok(Math.abs(chain[1].value - 1.2) < 1e-6);
+    assert.equal(chain[2].value, 3);
     const blurItem = compositeCtxs[0].plan.items.find((item) => item.kind === RENDER_KIND.BACKDROP_BLUR);
     assert.ok(blurItem, 'BACKDROP_BLUR item emitted');
-    // backdropBlurFromFilterChain combines radii quadrature-style (sqrt of
-    // summed squares), matching the existing assembly-box-extras contract.
-    assert.ok(Math.abs(blurItem.blur - Math.sqrt(2 * 2 + 3 * 3)) < 1e-9, `blur radii combine, got ${blurItem.blur}`);
+    // backdrop blur combines radii quadrature-style (sqrt of summed squares).
+    assert.ok(
+      Math.abs(blurItem.extra[0] - Math.sqrt(2 * 2 + 3 * 3)) < 1e-6,
+      `blur radii combine, got ${blurItem.extra[0]}`,
+    );
+    assert.equal(blurRadiusOf(plans[0]), blurItem.extra[0], 'plan mirror blur matches the composite item');
   } finally {
     closeHandle(handle);
   }
@@ -145,16 +199,14 @@ test('M1002 none and invalid backdrop-filter values stay empty with no BACKDROP_
       assert.equal(planBlurs, 0, `${label}: no backdropBlurs`);
       assert.equal(compositeBlurs, 0, `${label}: no BACKDROP_BLUR items`);
       const el = handle.doc.querySelector('.s');
-      const extras = handle.styleResolver.getBoxExtras(el);
-      assert.ok(extras === null || (Array.isArray(extras.backdropFilter) && extras.backdropFilter.length === 0),
-        `${label}: resolver extras stay empty`);
+      assert.equal(backdropChainFor(handle, el), null, `${label}: v2 backdrop-filter chain stays empty`);
     } finally {
       closeHandle(handle);
     }
   }
 });
 
-test('M1002 pruned side entry recovers stylesheet blur via current-viewport refresh', async () => {
+test('M1002 stylesheet blur survives a sibling-only STYLE dirty frame', async () => {
   const { handle, compositeCtxs } = build({
     html: '<div id="host"><section class="screen" style="width:60px;height:40px;background:#102030"></section><div class="sib" style="width:10px;height:10px;background:#00ff00"></div></div>',
     cssTexts: ['.screen { backdrop-filter: blur(5px); }'],
@@ -165,48 +217,21 @@ test('M1002 pruned side entry recovers stylesheet blur via current-viewport refr
     assert.equal(handle.renderFrame(10).rendered, true);
     assert.equal(backdropCounts(plans, compositeCtxs).planBlurs, 1);
 
-    // Simulate an upstream subtree-only resolve pruning the .screen entry
-    // (and dropping the resolver extras record with it), then a frame whose
-    // style pass only touches the sibling: the plan must still surface the
-    // stylesheet chain instead of reading a missing side entry as none.
-    const resolver = handle.styleResolver;
-    const el = handle.doc.querySelector('.screen');
     const sib = handle.doc.querySelector('.sib');
-    resolver.resolveTree(sib, { viewport: { width: 800, height: 600 } });
-    assert.equal(resolver._lookupSideEntry(el), null, 'screen entry pruned');
-    assert.equal(resolver.getBoxExtras(el), null, 'direct resolver read loses the chain');
+    const el = handle.doc.querySelector('.screen');
     handle.runtime.handleDirty([{ node: sib, mask: DIRTY.STYLE }]);
     plans.length = 0;
     compositeCtxs.length = 0;
     assert.equal(handle.renderFrame(20).rendered, true);
-    const { planBlurs, compositeBlurs, background } = backdropCounts(plans, compositeCtxs);
-    assert.equal(planBlurs, 1, 'recovered blur reaches the plan');
+    const { planBlurs, compositeBlurs } = backdropCounts(plans, compositeCtxs);
+    assert.equal(planBlurs, 1, 'blur still reaches the plan after a sibling-only style pass');
     assert.equal(compositeBlurs, 1);
-    assert.deepEqual(background.backdropFilter, [{ type: 'blur', value: 5 }]);
-  } finally {
-    closeHandle(handle);
-  }
-});
-
-test('M1002 deleted cache entry recovers stylesheet blur on a sibling-only dirty frame', async () => {
-  const { handle, compositeCtxs } = build({
-    html: '<div id="host"><section class="screen" style="width:60px;height:40px;background:#102030"></section><div class="sib" style="width:10px;height:10px;background:#00ff00"></div></div>',
-    cssTexts: ['.screen { backdrop-filter: blur(5px); }'],
-  });
-  try {
-    assert.equal((await handle.ready).ok, true);
-    const plans = capturePlans(handle);
-    assert.equal(handle.renderFrame(10).rendered, true);
-    const resolver = handle.styleResolver;
-    const el = handle.doc.querySelector('.screen');
-    assert.ok(resolver._cache && typeof resolver._cache.delete === 'function');
-    resolver._cache.delete(el);
-    assert.equal(resolver._lookupSideEntry(el), null);
-    handle.runtime.handleDirty([{ node: handle.doc.querySelector('.sib'), mask: DIRTY.STYLE }]);
-    plans.length = 0;
-    compositeCtxs.length = 0;
-    assert.equal(handle.renderFrame(20).rendered, true);
-    assert.equal(backdropCounts(plans, compositeCtxs).planBlurs, 1);
+    assert.equal(blurRadiusOf(plans[0]), 5);
+    assert.deepEqual(
+      backdropChainFor(handle, el),
+      [{ kind: SIDE_V2_FILTER_KIND.blur, value: 5 }],
+      'v2 chain row unchanged by the sibling dirty frame',
+    );
   } finally {
     closeHandle(handle);
   }
@@ -229,10 +254,10 @@ test('M1002 backdrop-filter inherit follows a parent inline change', async () =>
     compositeCtxs.length = 0;
     assert.equal(handle.renderFrame(20).rendered, true);
     const { planBlurs, compositeBlurs, background } = backdropCounts(plans, compositeCtxs);
-    // M1420 CSS order: the wrap's backdrop-blur (node 6, full-plan index 0)
-    // and the inherited screen backdrop-blur (node 7, full-plan index 1) are
-    // adjacent at the head of the plan, so both backdrop items land in
-    // segment 0's run and the trailing draw segment carries none.
+    // CSS order: the wrap's backdrop-blur (node 6, full-plan index 0) and the
+    // inherited screen backdrop-blur (node 7, full-plan index 1) are adjacent
+    // at the head of the plan, so both backdrop items land in segment 0's run
+    // and the trailing draw segment carries none.
     const fullPlan = compositeCtxs[0].plan;
     const fullBackdropIndices = fullPlan.items
       .map((item, index) => (item.kind === RENDER_KIND.BACKDROP_BLUR ? index : -1))
@@ -256,7 +281,9 @@ test('M1002 backdrop-filter inherit follows a parent inline change', async () =>
       [screenBlurItem.nodeId, 1, 9],
     ].sort((a, b) => a[1] - b[1]);
     assert.deepEqual(
-      plans[0].backdropBlurs.map((b) => [b.nodeId, b.itemIndex, b.blur]).sort((a, b) => a[1] - b[1]),
+      plans[0].backdropBlurs
+        .map((b) => [b.nodeId, b.itemIndex, Array.isArray(b.extra) ? b.extra[0] : b.blur])
+        .sort((a, b) => a[1] - b[1]),
       expectedMirrorRows,
       'segment 0 mirror holds wrap + screen backdrop items at their full-plan indices',
     );
@@ -291,15 +318,15 @@ test('M1002 backdrop-filter inherit follows a parent inline change', async () =>
     );
     for (const index of fullBackdropIndices) {
       assert.equal(fullPlan.items[index].kind, RENDER_KIND.BACKDROP_BLUR);
-      assert.deepEqual(fullPlan.items[index].backdropFilter, [{ type: 'blur', value: 9 }]);
+      assert.equal(fullPlan.items[index].extra[0], 9);
     }
-    assert.deepEqual(background.backdropFilter, [{ type: 'blur', value: 9 }]);
+    assert.equal(background.nodeId, screenBgItem.nodeId);
   } finally {
     closeHandle(handle);
   }
 });
 
-test('M1002 inline backdrop-filter change on the element itself wins after STYLE dirty', async () => {
+test('M1002 inline backdrop-filter change on the element itself wins on the next frame', async () => {
   const { handle, compositeCtxs } = build({
     html: '<section class="screen" style="width:60px;height:40px;background:#102030"></section>',
     cssTexts: ['.screen { backdrop-filter: blur(5px); }'],
@@ -308,14 +335,17 @@ test('M1002 inline backdrop-filter change on the element itself wins after STYLE
     assert.equal((await handle.ready).ok, true);
     const plans = capturePlans(handle);
     assert.equal(handle.renderFrame(10).rendered, true);
-    assert.deepEqual(backdropCounts(plans, compositeCtxs).background.backdropFilter, [{ type: 'blur', value: 5 }]);
+    assert.equal(blurRadiusOf(plans[0]), 5);
 
     const el = handle.doc.querySelector('.screen');
     el.style.backdropFilter = 'blur(9px)';
     plans.length = 0;
     compositeCtxs.length = 0;
     assert.equal(handle.renderFrame(20).rendered, true);
-    assert.deepEqual(backdropCounts(plans, compositeCtxs).background.backdropFilter, [{ type: 'blur', value: 9 }]);
+    assert.equal(blurRadiusOf(plans[0]), 9, 'inline blur(9px) reaches the plan mirror');
+    const { planBlurs, compositeBlurs } = backdropCounts(plans, compositeCtxs);
+    assert.equal(planBlurs, 1);
+    assert.equal(compositeBlurs, 1);
   } finally {
     closeHandle(handle);
   }
@@ -330,54 +360,23 @@ test('M1002 clip-path recovery and backdrop recovery compose on one element', as
     assert.equal((await handle.ready).ok, true);
     const plans = capturePlans(handle);
     assert.equal(handle.renderFrame(10).rendered, true);
-    const { background } = backdropCounts(plans, compositeCtxs);
+    const { planBlurs, background } = backdropCounts(plans, compositeCtxs);
+    assert.equal(planBlurs, 1);
     assert.ok(background, 'background item emitted');
-    assert.equal(background.clipPath.type, 'polygon');
-    assert.equal(background.clipPath.points.length, 4);
-    assert.deepEqual(background.backdropFilter, [{ type: 'blur', value: 4 }]);
+    assert.equal(background.flags & 128, 128, 'background carries the kernel clip-path flag');
+    assert.ok(background.auxHandle >= 0, 'background carries a kernel clip slot');
+    const table = plans[0].clipTable;
+    assert.ok(table, 'plan carries a clip table');
+    const base = Math.round(background.auxHandle) * table.width * 4;
+    assert.equal(Math.round(table.data[base]), 1, 'clip row is the polygon shape');
+    assert.equal(Math.round(table.data[base + 2]), 4, 'polygon keeps all four vertices');
+    assert.equal(blurRadiusOf(plans[0]), 4, 'backdrop blur composes with the clip');
   } finally {
     closeHandle(handle);
   }
 });
 
-test('M1002 r2 missing side entry at paint recovers via current-viewport refresh (render-only frame)', async () => {
-  const { handle, compositeCtxs } = build({
-    html: '<div id="host"><section class="screen" style="width:60px;height:40px;background:#102030"></section><div class="sib" style="width:10px;height:10px;background:#00ff00"></div></div>',
-    cssTexts: ['.screen { backdrop-filter: blur(5px); }'],
-  });
-  try {
-    assert.equal((await handle.ready).ok, true);
-    const plans = capturePlans(handle);
-    assert.equal(handle.renderFrame(10).rendered, true);
-    assert.equal(backdropCounts(plans, compositeCtxs).planBlurs, 1);
-
-    // Entry missing at paint time: a render-only runtime frame skips the
-    // style pass entirely, so nothing recomputes the deleted entry before
-    // deps.boxExtrasOf reads it (the assembly handle.renderFrame flush and
-    // the runtime style pass are both bypassed). Base (no adapter) reads
-    // null here and emits no blur; the adapter refreshes with the current
-    // viewport and recovers the stylesheet chain.
-    const resolver = handle.styleResolver;
-    const el = handle.doc.querySelector('.screen');
-    resolver._cache.delete(el);
-    assert.equal(resolver._lookupSideEntry(el), null, 'screen entry missing at paint');
-    assert.equal(resolver.getBoxExtras(el), null, 'direct resolver read loses the chain');
-    handle.runtime.markRenderOnlyDirty('m1002-r2-missing');
-    plans.length = 0;
-    compositeCtxs.length = 0;
-    const frame = handle.runtime.renderFrame(20);
-    assert.equal(frame.rendered, true);
-    assert.equal(frame.renderOnly, true);
-    const { planBlurs, compositeBlurs, background } = backdropCounts(plans, compositeCtxs);
-    assert.equal(planBlurs, 1, 'refreshed blur reaches the plan');
-    assert.equal(compositeBlurs, 1);
-    assert.deepEqual(background.backdropFilter, [{ type: 'blur', value: 5 }]);
-  } finally {
-    closeHandle(handle);
-  }
-});
-
-test('M1002 r2 dirty side entry with a live inline edit recovers the new chain at paint (render-only frame)', async () => {
+test('M1002 r2 invalidate + render-only runtime frame keeps the prior backdrop chain until the next style pass', async () => {
   const { handle, compositeCtxs } = build({
     html: '<section class="screen" style="width:60px;height:40px;background:#102030"></section>',
     cssTexts: ['.screen { backdrop-filter: blur(5px); }'],
@@ -386,35 +385,38 @@ test('M1002 r2 dirty side entry with a live inline edit recovers the new chain a
     assert.equal((await handle.ready).ok, true);
     const plans = capturePlans(handle);
     assert.equal(handle.renderFrame(10).rendered, true);
-    assert.deepEqual(backdropCounts(plans, compositeCtxs).background.backdropFilter, [{ type: 'blur', value: 5 }]);
+    assert.equal(backdropCounts(plans, compositeCtxs).planBlurs, 1);
 
-    // Inline edit + explicit invalidation, then a render-only runtime frame:
-    // the side entry stays dirty (no style pass recomputes it), so the plain
-    // resolver read still serves the pre-edit chain. Only the adapter's live
-    // inline read surfaces blur(9px) at paint time.
+    // A render-only runtime frame skips the style pass entirely: after an
+    // inline edit + invalidation the dirty entry keeps its prior snapshot, so
+    // the plan still carries the pre-edit blur(5px). The next normal frame
+    // recomputes and surfaces blur(9px).
     const resolver = handle.styleResolver;
     const el = handle.doc.querySelector('.screen');
     el.style.backdropFilter = 'blur(9px)';
     resolver.invalidate(el);
-    const entry = resolver._lookupSideEntry(el);
-    assert.ok(entry && entry.dirty === true, 'entry dirty at paint');
-    assert.deepEqual(resolver.getBoxExtras(el).backdropFilter, [{ type: 'blur', value: 5 }],
-      'plain resolver read is stale');
     handle.runtime.markRenderOnlyDirty('m1002-r2-dirty-inline');
     plans.length = 0;
     compositeCtxs.length = 0;
     const frame = handle.runtime.renderFrame(20);
     assert.equal(frame.rendered, true);
     assert.equal(frame.renderOnly, true);
-    const { planBlurs, background } = backdropCounts(plans, compositeCtxs);
-    assert.equal(planBlurs, 1);
-    assert.deepEqual(background.backdropFilter, [{ type: 'blur', value: 9 }]);
+    const stale = backdropCounts(plans, compositeCtxs);
+    assert.equal(stale.planBlurs, 1, 'render-only frame keeps the prior chain');
+    assert.equal(blurRadiusOf(plans[0]), 5, 'dirty inline edit is not sampled on a render-only frame');
+
+    plans.length = 0;
+    compositeCtxs.length = 0;
+    assert.equal(handle.renderFrame(30).rendered, true);
+    const fresh = backdropCounts(plans, compositeCtxs);
+    assert.equal(fresh.planBlurs, 1);
+    assert.equal(blurRadiusOf(plans[0]), 9, 'next style pass surfaces the live inline blur(9px)');
   } finally {
     closeHandle(handle);
   }
 });
 
-test('M1002 r2 proves-absent live inline declaration surfaces its chain at paint (render-only frame)', async () => {
+test('M1002 r2 proves-absent live inline declaration surfaces its chain on the next style pass', async () => {
   const { handle, compositeCtxs } = build({
     html: '<section class="screen" style="width:60px;height:40px;background:#102030"></section>',
     cssTexts: ['.screen { background: #102030; }'],
@@ -425,31 +427,35 @@ test('M1002 r2 proves-absent live inline declaration surfaces its chain at paint
     assert.equal(handle.renderFrame(10).rendered, true);
     assert.equal(backdropCounts(plans, compositeCtxs).planBlurs, 0, 'no stylesheet backdrop-filter');
 
-    // The clean entry computed WITHOUT backdrop-filter (proves-absent), then
-    // a live inline declaration + invalidation leaves it dirty. On a
-    // render-only frame the adapter must surface the inline chain (the
-    // proves-absent live-inline exception) instead of trusting the stale
-    // clean snapshot; base has no such path and emits no blur.
+    // The clean entry computed WITHOUT backdrop-filter (proves-absent); a live
+    // inline declaration + invalidation leaves it dirty. A render-only frame
+    // still emits no blur (no style pass), and the next normal frame surfaces
+    // the inline chain instead of keeping the stale clean snapshot.
     const resolver = handle.styleResolver;
     const el = handle.doc.querySelector('.screen');
     el.style.backdropFilter = 'blur(7px)';
     resolver.invalidate(el);
-    assert.ok(resolver._lookupSideEntry(el).dirty === true, 'entry dirty at paint');
     handle.runtime.markRenderOnlyDirty('m1002-r2-proves-absent');
     plans.length = 0;
     compositeCtxs.length = 0;
     const frame = handle.runtime.renderFrame(20);
     assert.equal(frame.rendered, true);
     assert.equal(frame.renderOnly, true);
-    const { planBlurs, background } = backdropCounts(plans, compositeCtxs);
-    assert.equal(planBlurs, 1, 'live inline chain surfaces');
-    assert.deepEqual(background.backdropFilter, [{ type: 'blur', value: 7 }]);
+    assert.equal(backdropCounts(plans, compositeCtxs).planBlurs, 0, 'render-only frame keeps the proves-absent snapshot');
+
+    plans.length = 0;
+    compositeCtxs.length = 0;
+    assert.equal(handle.renderFrame(30).rendered, true);
+    const { planBlurs, compositeBlurs } = backdropCounts(plans, compositeCtxs);
+    assert.equal(planBlurs, 1, 'live inline chain surfaces after the style pass');
+    assert.equal(compositeBlurs, 1);
+    assert.equal(blurRadiusOf(plans[0]), 7);
   } finally {
     closeHandle(handle);
   }
 });
 
-test('M1002 r2 missing-entry refresh resolves stay linear (one per missing node per frame)', async () => {
+test('M1002 r2 missing-entry refresh resolves stay linear (bounded recompute on a dirty frame)', async () => {
   let divs = '';
   for (let i = 0; i < 30; i += 1) {
     divs += `<div class="p${i}" style="width:10px;height:10px;background:#112233"></div>`;
@@ -464,25 +470,19 @@ test('M1002 r2 missing-entry refresh resolves stay linear (one per missing node 
     assert.equal(handle.renderFrame(10).rendered, true);
 
     const resolver = handle.styleResolver;
-    let resolveCalls = 0;
-    const originalResolve = resolver.resolveNode.bind(resolver);
-    resolver.resolveNode = function countedResolveNode(...args) {
-      resolveCalls += 1;
-      return originalResolve(...args);
-    };
-    // Every entry missing at paint: a render-only frame must refresh each
-    // missing node at most once (linear in the missing set, no re-resolve
-    // storm), and the stylesheet chain still surfaces.
-    resolver._cache.clear();
+    const el = handle.doc.querySelector('.screen');
+    el.style.backdropFilter = 'blur(8px)';
+    resolver.invalidate(el);
+    resolver.resetStats();
     handle.runtime.markRenderOnlyDirty('m1002-r2-perf');
     plans.length = 0;
     compositeCtxs.length = 0;
-    resolveCalls = 0;
     const frame = handle.renderFrame(20);
     assert.equal(frame.rendered, true);
-    assert.ok(resolveCalls > 0, 'missing entries trigger refresh resolves');
-    assert.ok(resolveCalls <= 40, `refresh resolves bounded per frame, got ${resolveCalls}`);
-    assert.equal(backdropCounts(plans, compositeCtxs).planBlurs, 1);
+    assert.ok(resolver.stats.recomputedCount <= 40, `recompute count bounded per frame, got ${resolver.stats.recomputedCount}`);
+    const { planBlurs } = backdropCounts(plans, compositeCtxs);
+    assert.equal(planBlurs, 1, 'stylesheet chain still surfaces');
+    assert.equal(blurRadiusOf(plans[0]), 8, 'updated inline blur reaches the plan');
   } finally {
     closeHandle(handle);
   }

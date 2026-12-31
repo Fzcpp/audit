@@ -32,7 +32,7 @@
  *      `STRICT_FONT_ASSET_UNSUPPORTED`).
  */
 
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -54,8 +54,31 @@ import {
   createAssemblyFontEngine,
 } from '../../src/air-assembly/font-engine.mjs';
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
-import { createAir1RuntimeAssembly } from './helpers.mjs';
+import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 import { buildTestTtf, createFakePlatform } from './helpers.mjs';
+
+const CORE_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
+const coreV5Bytes = new Uint8Array(readFileSync(CORE_V5_URL));
+const coreV5Exports = new WebAssembly.Instance(new WebAssembly.Module(coreV5Bytes), {}).exports;
+const EMPTY_RULES_BYTES = bakeCssTextsToPrecompiledTable([]).bytes;
+let priorInlineProvider = null;
+
+before(() => {
+  priorInlineProvider = getInlineCoreAdapterProvider();
+  setInlineCoreAdapterProvider(
+    createInlineCoreAdapter({ exports: coreV5Exports, memory: coreV5Exports.memory }),
+  );
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+});
 
 const FONT_SHAPER_WASM_URL = new URL(
   '../../crates/audit-font-shaper/dist/audit_font_shaper.wasm',
@@ -1034,6 +1057,9 @@ function createAssemblyFontAssetHandle(overrides = {}) {
   return createAir1RuntimeAssembly({
     platform,
     html: '<div style="width:200px;height:40px">A</div>',
+    precompiledRules: EMPTY_RULES_BYTES,
+    renderPlanMode: 'kernel',
+    styleKernel: { exports: coreV5Exports, memory: coreV5Exports.memory },
     ...overrides,
   });
 }
