@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
-import { StyleResolver, matchesMedia, readStyleF32 } from '../../src/air-style/resolver.mjs';
+import { StyleResolver, matchesMedia } from '../../src/air-style/resolver.mjs';
+import { readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { createEnvState } from '../../src/viewport-env/env-state.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { StyleResolver, readStyleF32 } from '../../src/air-style/resolver.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { el, append } from './helpers.mjs';

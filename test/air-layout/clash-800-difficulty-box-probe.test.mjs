@@ -45,7 +45,8 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
-import { StyleResolver, readStyleF32, readStyleU32 } from '../../src/air-style/resolver.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { readStyleF32, readStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { parseCssTextToRules } from '../../src/air-assembly/css-text.mjs';
 import {
   buildLayoutCallContext,
