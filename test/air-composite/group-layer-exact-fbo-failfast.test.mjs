@@ -1,8 +1,15 @@
-import test from 'node:test';
+import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createMockGL, GL_CONSTANTS as GL, approxArray, approxEqual, srcModuleUrl } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import { RenderContractError } from '../../src/air-contracts/scene-validate.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 const {
   createLayerCompositor,
@@ -11,6 +18,26 @@ const {
   shadowOutsetFor,
   filterBlurOutset,
 } = await import(srcModuleUrl('group-layer.mjs'));
+
+const valueCoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  )))),
+  {},
+);
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: valueCoreInstance.exports,
+  memory: valueCoreInstance.exports.memory,
+});
+
+let priorValueCoreProvider = null;
+before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(valueCoreAdapter);
+});
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 // M1477: group-layer exact FBO content size (blueprint §4.3) and overflow
 // fail-fast (blueprint §4.5). Pure Node mock GL; no browser.

@@ -24,7 +24,7 @@
 //   5. pure-JS behavior with no binding installed is unchanged.
 //
 // Pure Node, self-contained: no cargo needed, nothing skipped.
-import test from 'node:test';
+import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -32,6 +32,12 @@ import { fileURLToPath } from 'node:url';
 import { createMockGL, srcModuleUrl } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import { RenderContractError } from '../../src/air-contracts/scene-validate.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+  ValueCoreAdapterError,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 const groupLayer = await import(srcModuleUrl('group-layer.mjs'));
 const {
@@ -79,6 +85,26 @@ const bytes = new Uint8Array(readFileSync(WASM_PATH));
 const wasmModule = new WebAssembly.Module(bytes);
 const wasmInstance = new WebAssembly.Instance(wasmModule, {});
 const wasmExports = wasmInstance.exports;
+
+const valueCoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  )))),
+  {},
+);
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: valueCoreInstance.exports,
+  memory: valueCoreInstance.exports.memory,
+});
+
+let priorValueCoreProvider = null;
+before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(valueCoreAdapter);
+});
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 function realBinding() {
   return { exports: wasmExports, memory: wasmExports.memory };
@@ -858,8 +884,28 @@ test('m524: kernel error inside beginGroup propagates (never silently falls back
 });
 
 // ---------------------------------------------------------------------------
-// 6. Pure-JS behavior with no binding installed is unchanged
+// 6. Pure-JS group-bounds behavior with no group-bounds binding installed is unchanged
+//    (CSS shadow strings still parse through the bound value core adapter)
 // ---------------------------------------------------------------------------
+
+test('m524: unbound value core fails closed even when group-bounds kernel is installed', () => {
+  const prev = getValueCoreAdapterProvider();
+  try {
+    setValueCoreAdapterProvider(null);
+    withKernel(() => {
+      assert.throws(() => parseShadowOutset('0 10px 30px red'), ValueCoreAdapterError);
+      assert.throws(
+        () => computeGroupPaintBounds(
+          { x: 100, y: 50, width: 80, height: 40 },
+          [{ bounds: [100, 50, 80, 40], boxShadow: '0 10px 30px red' }],
+        ),
+        ValueCoreAdapterError,
+      );
+    });
+  } finally {
+    setValueCoreAdapterProvider(prev);
+  }
+});
 
 test('m524: no kernel binding installed keeps the pure JS math (and clearing restores it)', () => {
   clearGroupBoundsKernel();
