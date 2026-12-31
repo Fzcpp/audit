@@ -1,5 +1,6 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   CLIP_SHAPE_INVALID,
@@ -16,6 +17,32 @@ import {
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
 import { packRenderPlan } from '../../src/air-runtime/render-plan-pack.mjs';
 import { parseBasicClipPath, resolveClipPathForBox } from '../../src/air-assembly/clip-path.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const VALUE_CORE_INSTANCE = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  ))),
+  {},
+);
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_INSTANCE.exports,
+  memory: VALUE_CORE_INSTANCE.exports.memory,
+});
+let priorValueCoreProvider = null;
+
+before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(VALUE_CORE_ADAPTER);
+});
+
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
+});
 import {
   INSTANCE_FLAGS,
   INSTANCE_FLAGS_KNOWN_MASK,

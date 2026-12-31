@@ -10,7 +10,7 @@
 // stages attacker-controlled bytes into wasm linear memory exposed through
 // `air_render_protocol_error_ptr` / `air_render_protocol_error_len`.
 
-import test, { afterEach } from 'node:test';
+import test, { after, afterEach, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
@@ -21,6 +21,11 @@ import {
   parseBasicClipPath,
   resolveClipPathForBox,
 } from '../../src/air-assembly/clip-path.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 const CLIP_PATH_URL = new URL('../../src/air-assembly/clip-path.mjs', import.meta.url);
 const CORE_V5_PATH = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
@@ -41,6 +46,25 @@ function loadCoreV5() {
   }
   return cachedCore;
 }
+
+const VALUE_CORE_INSTANCE = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(CORE_V5_PATH))),
+  {},
+);
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_INSTANCE.exports,
+  memory: VALUE_CORE_INSTANCE.exports.memory,
+});
+let priorValueCoreProvider = null;
+
+before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(VALUE_CORE_ADAPTER);
+});
+
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
+});
 
 afterEach(() => {
   clearClipPathKernel();

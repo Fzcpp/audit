@@ -24,11 +24,17 @@
 //      core with the abi-v8 exports missing installs no kernel adapter (no JS
 //      fallback is wired at all); dispose restores the previous module adapter
 //      (LIFO) and only clears the kernel it installed.
-import test, { afterEach } from 'node:test';
+import test, { after, afterEach, before } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 import {
   CLIP_PATH_KERNEL_ABI_VERSION,
@@ -57,6 +63,25 @@ const REPO_ROOT = path.resolve(TEST_DIR, '..', '..');
 const DIST_V5_PATH = path.join(REPO_ROOT, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 const CAP_RENDER_GEOM_CLIP = 0x20000;
 const CLIP_PATH_FLAG = 128;
+
+const VALUE_CORE_INSTANCE = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(fs.readFileSync(DIST_V5_PATH))),
+  {},
+);
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_INSTANCE.exports,
+  memory: VALUE_CORE_INSTANCE.exports.memory,
+});
+let priorValueCoreProvider = null;
+
+before(() => {
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(VALUE_CORE_ADAPTER);
+});
+
+after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
+});
 
 const BOX = { x: 10, y: 20, w: 100, h: 50 };
 const CTX = { fontSize: 10, rootFontSize: 16, viewport: { width: 300, height: 200 } };
