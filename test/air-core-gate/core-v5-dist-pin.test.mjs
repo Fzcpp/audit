@@ -15,7 +15,7 @@
 //   0x8000000, bit 28 CAP_RENDER_GROUP_BOUNDS 0x10000000, bit 29
 //   CAP_STYLE_VALUES_PARSE 0x20000000, bit 30 CAP_STYLE_INLINE_PARSE
 //   0x40000000).
-//   297 functions = core 2 + arena 7 + layout 53 + style 69 + render 101 +
+//   297 functions = core 2 + arena 7 + layout 54 + style 77 + render 101 +
 //   font 18 + hit 11 + svg 15 + anim 12; + 3 linker = 300 exports.
 //   The 95 additive v5 exports over v4 are 5 layout text-layout + 4 layout
 //   sticky-v1 + 8 style selector-parse + 5 style selector-query + 11 style
@@ -103,9 +103,9 @@ const PINNED_EXPORT_COUNTS_V5 = {
   font: 18,
   hit: 11,
   host: 3,
-  layout: 53,
+  layout: 54,
   render: 101,
-  style: 69,
+  style: 77,
   svg: 15,
 };
 
@@ -309,8 +309,8 @@ test('M456/M518/M531/M545 core ABI v5 tables: 300 exports / 297 functions / caps
   assert.equal(VERIFY_CAP_STYLE_VALUES_PARSE, CAP_STYLE_VALUES_PARSE);
   assert.equal(VERIFY_CAP_STYLE_INLINE_PARSE, CAP_STYLE_INLINE_PARSE);
   assert.equal(EXPECTED_FUNCTION_EXPORTS_V5.length, 297);
-  assert.equal(LAYOUT_FUNCTION_EXPORTS_V5.length, 53);
-  assert.equal(STYLE_FUNCTION_EXPORTS_V5.length, 69);
+  assert.equal(LAYOUT_FUNCTION_EXPORTS_V5.length, 54);
+  assert.equal(STYLE_FUNCTION_EXPORTS_V5.length, 77);
   assert.equal(RENDER_FUNCTION_EXPORTS_V5.length, 101);
   assert.deepEqual(
     EXPECTED_EXPORTS_V5.filter((e) => e.kind === 'function').map((e) => e.name).sort(),

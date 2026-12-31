@@ -95,8 +95,8 @@ test('ABI 5 expected list pins 300 entries (297 functions + 3 host) and agrees w
   assert.deepEqual(counts, {
     core: 2,
     arena: 7,
-    layout: 53,
-    style: 69,
+    layout: 54,
+    style: 77,
     render: 101,
     font: 18,
     hit: 11,
@@ -350,11 +350,11 @@ test('synthetic partial-namespace and ABI 1-4 artifacts fail the unified gate on
   const report = await evaluateCoreGate(layoutOnly, { inputLabel: 'layout-only.wasm' });
   assert.equal(report.pass, false);
   assert.deepEqual(report.exports.extra, []);
-  assert.equal(report.exports.missing.length, 300 - 53 - 3);
+  assert.equal(report.exports.missing.length, 300 - 54 - 3);
   assert.ok(report.exports.missing.includes('air_core_abi_version'));
   assert.ok(report.exports.missing.includes('air_style_resolve'));
-  assert.equal(report.exports.namespaces.layout.present, 53);
-  assert.equal(report.exports.namespaces.layout.expected, 53);
+  assert.equal(report.exports.namespaces.layout.present, 54);
+  assert.equal(report.exports.namespaces.layout.expected, 54);
   assert.equal(report.exports.namespaces.core.present, 0);
   for (const c of report.checks.filter((x) => x.name !== 'exports')) {
     assert.equal(c.ok, true, `${c.name} should pass on a clean partial module: ${c.detail}`);

@@ -245,8 +245,8 @@ test('export contract: 297 ABI 5 function exports across 8 namespaces + core pro
 
   assert.deepEqual(CORE_CORE_EXPORTS, ['air_core_abi_version', 'air_core_capabilities']);
   assert.equal(CORE_ARENA_EXPORTS.length, 7);
-  assert.equal(CORE_LAYOUT_EXPORTS_V5.length, 53);
-  assert.equal(CORE_STYLE_EXPORTS_V5.length, 69);
+  assert.equal(CORE_LAYOUT_EXPORTS_V5.length, 54);
+  assert.equal(CORE_STYLE_EXPORTS_V5.length, 77);
   assert.equal(CORE_RENDER_EXPORTS_V5.length, 101);
   assert.equal(CORE_FONT_EXPORTS_V5.length, 18);
   assert.equal(CORE_HIT_EXPORTS.length, 11);

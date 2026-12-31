@@ -78,7 +78,7 @@ function readResultText(ex) {
   return new TextDecoder().decode(new Uint8Array(ex.memory.buffer, ptr, len));
 }
 
-test('dist-v5 export surface matches pins: 300 total / 297 fns / 69 style, probe absent, 12 ext present', () => {
+test('dist-v5 export surface matches pins: 300 total / 297 fns / 77 style, probe absent, 12 ext present', () => {
   const ex = instantiate();
   const moduleExports = WebAssembly.Module.exports(new WebAssembly.Module(WASM_BYTES));
   const allNames = moduleExports.map((entry) => entry.name);
@@ -87,7 +87,7 @@ test('dist-v5 export surface matches pins: 300 total / 297 fns / 69 style, probe
 
   assert.equal(allNames.length, 300);
   assert.equal(fnNames.length, 297);
-  assert.equal(styleNames.length, 69);
+  assert.equal(styleNames.length, 77);
   assert.ok(ex.memory instanceof WebAssembly.Memory);
   assert.equal(typeof ex.__data_end.value, 'number');
   assert.equal(typeof ex.__heap_base.value, 'number');

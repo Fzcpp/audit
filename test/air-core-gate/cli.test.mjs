@@ -109,8 +109,8 @@ test('CLI gate failure exits 1 with a full report (missing exports on a syntheti
     assert.match(r.stdout, /FAIL exports-missing/);
     const report = JSON.parse(fs.readFileSync(jsonOut, 'utf8'));
     assert.equal(report.pass, false);
-    assert.equal(report.exports.namespaces.layout.present, 53);
-    assert.equal(report.exports.namespaces.layout.expected, 53);
+    assert.equal(report.exports.namespaces.layout.present, 54);
+    assert.equal(report.exports.namespaces.layout.expected, 54);
     assert.equal(report.exports.namespaces.core.present, 0);
     assert.equal(report.input.label, 'layout-subset.wasm');
   });

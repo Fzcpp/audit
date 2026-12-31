@@ -10,7 +10,7 @@
 //      linked style `values-parse-ext` + `inline-parse-ext` and moved the
 //      `#[no_mangle]` test probe `air_style_clip_parse_box_kind` behind its
 //      own `clip-parse-box-probe` feature, so the probe is NOT in dist-v5),
-//      style namespace 69 functions, caps unchanged 0x7ffffffe. The export set
+//      style namespace 77 functions, caps unchanged 0x7ffffffe. The export set
 //      is EXACT-equal to the production pin lists (core-loader, core-gate,
 //      wx-wasm-loader, package-gate).
 //   2. render-plan-core consumes the kernel map for kernel-resolved style rows
@@ -196,7 +196,7 @@ function assertRect(rect, expected, label) {
 // 1. dist-v5 export surface + production pin Set equality
 // ---------------------------------------------------------------------------
 
-test('M531/M545 dist-v5 surface: 300 exports / style 69 with the 2 refbox map exports and probe absent, exact-equal to every pin list', () => {
+test('M531/M545 dist-v5 surface: 300 exports / style 77 with the 2 refbox map exports and probe absent, exact-equal to every pin list', () => {
   const module = new WebAssembly.Module(V5_WASM);
   assert.deepEqual(WebAssembly.Module.imports(module), [], 'dist-v5 must have 0 imports');
   const entries = WebAssembly.Module.exports(module);
@@ -205,7 +205,7 @@ test('M531/M545 dist-v5 surface: 300 exports / style 69 with the 2 refbox map ex
   assert.equal(names.length, 300, '300 exports = 297 functions + memory + __data_end + __heap_base');
   assert.equal(fns.length, 297, '297 function exports');
   const styleNames = fns.filter((n) => n.startsWith('air_style_'));
-  assert.equal(styleNames.length, 69, 'style namespace 69 functions (67 + 2 clip-geometry-box map exports)');
+  assert.equal(styleNames.length, 77, 'style namespace 77 functions (67 + 2 clip-geometry-box map exports + 8 computed-extras exports)');
   for (const name of ['air_style_clip_refbox_map_ptr', 'air_style_clip_refbox_map_len']) {
     assert.ok(styleNames.includes(name), `dist-v5 must export ${name}`);
   }
@@ -220,7 +220,7 @@ test('M531/M545 dist-v5 surface: 300 exports / style 69 with the 2 refbox map ex
   assert.equal(coreLoader.CORE_FUNCTION_EXPORTS_V5.length, 297);
   assert.equal(coreLoader.CORE_FUNCTION_EXPORT_COUNT_V5, 297);
   assert.equal(coreLoader.CORE_REQUIRED_EXPORTS_V5.length, 298);
-  assert.equal(coreLoader.CORE_STYLE_EXPORTS_V5.length, 69);
+  assert.equal(coreLoader.CORE_STYLE_EXPORTS_V5.length, 77);
   assert.deepEqual([...coreLoader.CORE_FUNCTION_EXPORTS_V5].sort(), [...fns].sort(), 'core-loader function set equals dist-v5');
   assert.deepEqual(
     [...coreLoader.CORE_REQUIRED_EXPORTS_V5, '__data_end', '__heap_base'].sort(),

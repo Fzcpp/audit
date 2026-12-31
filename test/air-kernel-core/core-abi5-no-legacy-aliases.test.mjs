@@ -269,7 +269,7 @@ test('M561: dist-v5 loads and exposes ABI 5, caps 0x7ffffffe, 300 exports, and b
     if (name === 'memory') assert.ok(loaded.exports.memory);
     else assert.equal(typeof loaded.exports[name], 'function', `missing callable export ${name}`);
   }
-  assert.deepEqual(CORE_NAMESPACE_EXPORTS_V5.layout.length, 53);
+  assert.deepEqual(CORE_NAMESPACE_EXPORTS_V5.layout.length, 54);
 
   const validated = validateBootstrapCore(loaded, { abi: 5 });
   assert.equal(validated.capabilities, 0x7ffffffe);

@@ -15,8 +15,8 @@
 //   宿主字节兜底：WXWebAssembly.instantiate 只接受代码包内相对路径
 //   字符串，字节实例化只存在于测试侧注入宿主 helper（test/platform-wx/**）。
 // - 导出名列表校验（统一 audit-core ABI 5 唯一表面，M375/M386/M418/M442/M456/M485）：
-//   audit-core family profile 只保留 ABI 5 一个 profile——289 必需导出 = 286 命名空间
-//   （ABI v4 面 191 + 104 个 v5 切片导出：5 layout text-layout-v1 + 4 layout
+//   audit-core family profile 只保留 ABI 5 一个 profile——298 必需导出 = 295 命名空间
+//   （ABI v4 面 191 + 104 个 v5 增量导出：5 layout text-layout-v1 + 4 layout
 //   sticky-v1 / 8 style selector-parse + 5 style selector-query + 11 style
 //   values-parse + 9 style values-parse-ext + 11 style inline-parse + 3 style
 //   inline-parse-ext + 2 style clip-geometry-box + 8 style computed-extras
@@ -358,14 +358,15 @@ const AUDIT_CORE_RENDER_ADDITIVE_EXPORTS = Object.freeze([
   'air_render_set_resources',
 ]);
 
-// M396/M418/M442/M456/M518/M531/M545/M591: the 104 additive core ABI v5 slice exports
+// M396/M418/M442/M456/M518/M531/M545: the 95 additive core ABI v5 slice exports
 // (5 layout text-layout-v1 + 4 layout sticky-v1, 8 style selector-parse + 5
 // style selector-query + 11 style values-parse + 9 style values-parse-ext +
 // 11 style inline-parse + 3 style inline-parse-ext + 2 style clip-geometry-box
 // refbox map, 28 render S2f/S2i/GEOM-1/COMP-1/GEOM-2/COMP-1a/COMP-1b/COMP-1d,
 // 6 SVG svg-query, 3 font-shaper atlas-plan) over the ABI v4 base surface.
 // M545: the clip-parse-box-probe test probe air_style_clip_parse_box_kind is
-// not compiled into the core.
+// not compiled into the core. M591's 9 carrier exports (8 computed-extras +
+// 1 math-expr-v1) fold directly into AUDIT_CORE_NAMESPACE_EXPORTS below.
 export const AUDIT_CORE_V5_ADDITIVE_EXPORTS = Object.freeze([
   // 5 layout text-layout-v1 exports (M389).
   'air_layout_text_abi_version',
@@ -378,8 +379,6 @@ export const AUDIT_CORE_V5_ADDITIVE_EXPORTS = Object.freeze([
   'air_layout_sticky_disp_ptr',
   'air_layout_sticky_disp_stride_u32',
   'air_layout_sticky_set_scroll',
-  // 1 layout math-expr-v1 export (M591, folded under CAP_LAYOUT).
-  'air_layout_set_math_expressions',
   // 8 style selector-parse exports (M392).
   'air_style_selector_abi_version',
   'air_style_selector_error_code',
@@ -441,15 +440,6 @@ export const AUDIT_CORE_V5_ADDITIVE_EXPORTS = Object.freeze([
   // compiled into the core.
   'air_style_clip_refbox_map_len',
   'air_style_clip_refbox_map_ptr',
-  // 8 style computed-extras SCX1/SCR1 exports (M591, folded under CAP_STYLE).
-  'air_style_extras_count',
-  'air_style_extras_ptr',
-  'air_style_extras_len',
-  'air_style_extras_stride_u32',
-  'air_style_custom_props_count',
-  'air_style_custom_props_ptr',
-  'air_style_custom_props_len',
-  'air_style_custom_props_stride_u32',
   // 28 render exports: 4 S2f abi-v6 (M378) + 3 S2i Stage B abi-v7 (M381) +
   // 2 GEOM-1 abi-v8 (M390) + 3 COMP-1 filter-matrix abi-v9 (M415) + 3 GEOM-2
   // bg-geometry abi-v10 (M424), aggregated into core abi-v5 by M439, plus
@@ -497,12 +487,21 @@ export const AUDIT_CORE_V5_ADDITIVE_EXPORTS = Object.freeze([
 ]);
 
 // M485/M591: the audit-core namespace surface is the ABI 5 list — 295 sorted names
-// (191 base namespace exports incl. the 18 additive render exports + 104
-// additive v5 slice exports).
+// (191 base namespace exports + 95 additive v5 slice exports over v4 + 9 M591
+// carrier exports: 8 computed-extras + 1 math-expr-v1).
 export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
   ...AUDIT_CORE_NAMESPACE_BASE_EXPORTS,
   ...AUDIT_CORE_RENDER_ADDITIVE_EXPORTS,
   ...AUDIT_CORE_V5_ADDITIVE_EXPORTS,
+  'air_layout_set_math_expressions',
+  'air_style_extras_count',
+  'air_style_extras_ptr',
+  'air_style_extras_len',
+  'air_style_extras_stride_u32',
+  'air_style_custom_props_count',
+  'air_style_custom_props_ptr',
+  'air_style_custom_props_len',
+  'air_style_custom_props_stride_u32',
 ].sort());
 
 export const AUDIT_CORE_LAYOUT_EXPORTS = Object.freeze(AUDIT_CORE_NAMESPACE_EXPORTS.filter((name) => name.startsWith('air_layout_')));

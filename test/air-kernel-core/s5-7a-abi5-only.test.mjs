@@ -83,8 +83,8 @@ test('M483 core-loader: ABI 5 is the default and only profile (CORE_ABI_PROFILES
   assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 297);
   assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 298);
   assert.equal(CORE_CAPABILITY_BITS_V5.KNOWN_MASK, 0x7ffffffe);
-  assert.equal(CORE_NAMESPACE_EXPORTS_V5.layout.length, 53);
-  assert.equal(CORE_NAMESPACE_EXPORTS_V5.style.length, 69);
+  assert.equal(CORE_NAMESPACE_EXPORTS_V5.layout.length, 54);
+  assert.equal(CORE_NAMESPACE_EXPORTS_V5.style.length, 77);
   assert.equal(CORE_NAMESPACE_EXPORTS_V5.render.length, 101);
   assert.equal(CORE_NAMESPACE_EXPORTS_V5.font.length, 18);
   assert.equal(CORE_NAMESPACE_EXPORTS_V5.svg.length, 15);
