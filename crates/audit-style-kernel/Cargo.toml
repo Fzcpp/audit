@@ -91,6 +91,11 @@ values-parse-ext = ["values-parse"]
 # `inline-parse`; off by default so every existing committed dist stays
 # byte-identical (inline-parse-ext alone is 14 functions / 17 wasm exports).
 inline-parse-ext = ["inline-parse"]
+# M591 CARR-A: session-owned SCX1 (48-word computed extras rows) and SCR1
+# (raw custom property entries) side tables behind 8 additive
+# `air_style_extras_*` / `air_style_custom_props_*` exports. Off by default so
+# standalone default audit-style-kernel wasm stays byte-identical (15 / 18).
+computed-extras = []
 
 [lib]
 name = "audit_style_kernel"

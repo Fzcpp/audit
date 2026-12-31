@@ -36,8 +36,8 @@ use crate::abi;
 /// for the active Cargo feature set (default 15; `content-info` +3;
 /// `abi-v3` +2; `selector-parse` +8; `selector-query` +5; `values-parse`
 /// +11; `inline-parse` +11; `clip-geometry-box` +2; `values-parse-ext` +9;
-/// `inline-parse-ext` +3). The other 3 module exports (`memory`,
-/// `__data_end`, `__heap_base`) are emitted by the wasm linker.
+/// `inline-parse-ext` +3; `computed-extras` +8). The other 3 module exports
+/// (`memory`, `__data_end`, `__heap_base`) are emitted by the wasm linker.
 pub const ABI_FUNCTION_EXPORT_COUNT: usize = 15
     + if cfg!(feature = "content-info") { 3 } else { 0 }
     + if cfg!(feature = "abi-v3") { 2 } else { 0 }
@@ -47,7 +47,8 @@ pub const ABI_FUNCTION_EXPORT_COUNT: usize = 15
     + if cfg!(feature = "inline-parse") { 11 } else { 0 }
     + if cfg!(feature = "clip-geometry-box") { 2 } else { 0 }
     + if cfg!(feature = "values-parse-ext") { 9 } else { 0 }
-    + if cfg!(feature = "inline-parse-ext") { 3 } else { 0 };
+    + if cfg!(feature = "inline-parse-ext") { 3 } else { 0 }
+    + if cfg!(feature = "computed-extras") { 8 } else { 0 };
 
 const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
     const BASE: [&'static str; 15] = [
@@ -136,6 +137,16 @@ const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
         "air_style_inline_serialize_result_ptr",
         "air_style_inline_serialize_result_len",
     ];
+    const COMPUTED_EXTRAS: [&'static str; 8] = [
+        "air_style_extras_count",
+        "air_style_extras_ptr",
+        "air_style_extras_len",
+        "air_style_extras_stride_u32",
+        "air_style_custom_props_count",
+        "air_style_custom_props_ptr",
+        "air_style_custom_props_len",
+        "air_style_custom_props_stride_u32",
+    ];
     let mut out = [""; N];
     let mut n = 0usize;
     let mut i = 0usize;
@@ -212,6 +223,14 @@ const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
         let mut i = 0usize;
         while i < INLINE_PARSE_EXT.len() {
             out[n] = INLINE_PARSE_EXT[i];
+            n += 1;
+            i += 1;
+        }
+    }
+    if cfg!(feature = "computed-extras") {
+        let mut i = 0usize;
+        while i < COMPUTED_EXTRAS.len() {
+            out[n] = COMPUTED_EXTRAS[i];
             n += 1;
             i += 1;
         }
@@ -404,6 +423,20 @@ pub fn force_link() {
         ];
         let _ = core::hint::black_box(extra);
     }
+    #[cfg(feature = "computed-extras")]
+    {
+        let extra: [usize; 8] = [
+            abi::air_style_extras_count as *const () as usize,
+            abi::air_style_extras_ptr as *const () as usize,
+            abi::air_style_extras_len as *const () as usize,
+            abi::air_style_extras_stride_u32 as *const () as usize,
+            abi::air_style_custom_props_count as *const () as usize,
+            abi::air_style_custom_props_ptr as *const () as usize,
+            abi::air_style_custom_props_len as *const () as usize,
+            abi::air_style_custom_props_stride_u32 as *const () as usize,
+        ];
+        let _ = core::hint::black_box(extra);
+    }
 }
 
 /// ABI version (`air_style_abi_version()`).
@@ -505,6 +538,61 @@ pub fn content_len(handle: u32) -> u32 {
 #[cfg(feature = "content-info")]
 pub fn content_bytes(handle: u32) -> Option<Vec<u8>> {
     abi::with_session_ref(handle, |session| session.content_bytes().to_vec())
+}
+
+/// Number of SCX1 rows (`computed-extras`; equals `node_count` after `resolve`).
+#[cfg(feature = "computed-extras")]
+pub fn extras_count(handle: u32) -> u32 {
+    abi::air_style_extras_count(handle)
+}
+
+#[cfg(feature = "computed-extras")]
+pub fn extras_ptr(handle: u32) -> u32 {
+    abi::air_style_extras_ptr(handle)
+}
+
+#[cfg(feature = "computed-extras")]
+pub fn extras_len(handle: u32) -> u32 {
+    abi::air_style_extras_len(handle)
+}
+
+#[cfg(feature = "computed-extras")]
+pub fn extras_stride_u32() -> u32 {
+    abi::air_style_extras_stride_u32()
+}
+
+#[cfg(feature = "computed-extras")]
+pub fn custom_props_count(handle: u32) -> u32 {
+    abi::air_style_custom_props_count(handle)
+}
+
+#[cfg(feature = "computed-extras")]
+pub fn custom_props_ptr(handle: u32) -> u32 {
+    abi::air_style_custom_props_ptr(handle)
+}
+
+#[cfg(feature = "computed-extras")]
+pub fn custom_props_len(handle: u32) -> u32 {
+    abi::air_style_custom_props_len(handle)
+}
+
+#[cfg(feature = "computed-extras")]
+pub fn custom_props_stride_u32() -> u32 {
+    abi::air_style_custom_props_stride_u32()
+}
+
+/// Copy of the session's `SCX1` v1 table (`computed-extras`), or `None` for a
+/// bad handle (empty before `resolve`).
+#[cfg(feature = "computed-extras")]
+pub fn extras_bytes(handle: u32) -> Option<Vec<u8>> {
+    abi::with_session_ref(handle, |session| session.extras_bytes().to_vec())
+}
+
+/// Copy of the session's `SCR1` v1 table (`computed-extras`), or `None` for a
+/// bad handle (empty before `resolve`).
+#[cfg(feature = "computed-extras")]
+pub fn custom_props_bytes(handle: u32) -> Option<Vec<u8>> {
+    abi::with_session_ref(handle, |session| session.custom_props_bytes().to_vec())
 }
 
 /// Publish the session outputs as `STYLE_ROWS` / `STYLE_UST1` handoff

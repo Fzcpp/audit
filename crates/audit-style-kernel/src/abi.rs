@@ -643,6 +643,115 @@ pub extern "C" fn air_style_content_len(handle: u32) -> u32 {
     with_session_ref(handle, |session| session.content_bytes.len() as u32).unwrap_or(0)
 }
 
+// Memory safety for SCX1 / SCR1 exports (`computed-extras` feature, M591):
+// - NEVER call `Vec::from_raw_parts` on caller pointers (these exports take
+//   only a `u32` session handle, never an input pointer).
+// - Returned pointers point directly into the target session's owned
+//   `extras_bytes` / `custom_props_bytes` `Vec<u8>` allocations (aligned to
+//   `align_of::<u8>()`, read by JS via `DataView` or copied `Uint8Array`), and
+//   stay valid until the next `register_rules` / `set_tree` / `resolve` /
+//   `session_free` on that session. Buffers are never shared across sessions.
+// - Before `resolve` or for a bad/freed handle: `count = 0`, `ptr = 0`, `len = 0`.
+// - After a successful `resolve`: SCX1 `count == air_style_node_count(handle)`
+//   and `len == 24 + align4(poolBytes) + count * 192`; SCR1 `len` is the exact
+//   `20 + E * 20 + poolByteLen` byte length (`20` with `count == 0` when no
+//   custom properties exist, `ptr != 0`).
+
+/// SCX1 row count (`computed-extras` feature): equals `air_style_node_count(handle)`
+/// after a successful `resolve`, `0` before `resolve` or for a bad handle.
+#[cfg(feature = "computed-extras")]
+#[no_mangle]
+pub extern "C" fn air_style_extras_count(handle: u32) -> u32 {
+    with_session_ref(handle, |session| {
+        session
+            .output
+            .as_ref()
+            .map(|o| o.records.len() as u32)
+            .unwrap_or(0)
+    })
+    .unwrap_or(0)
+}
+
+#[cfg(feature = "computed-extras")]
+#[no_mangle]
+pub extern "C" fn air_style_extras_ptr(handle: u32) -> u32 {
+    with_session_ref(handle, |session| {
+        if session.output.is_none() || session.extras_bytes.is_empty() {
+            0
+        } else {
+            session.extras_bytes.as_ptr() as u32
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[cfg(feature = "computed-extras")]
+#[no_mangle]
+pub extern "C" fn air_style_extras_len(handle: u32) -> u32 {
+    with_session_ref(handle, |session| {
+        if session.output.is_none() {
+            0
+        } else {
+            session.extras_bytes.len() as u32
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[cfg(feature = "computed-extras")]
+#[no_mangle]
+pub extern "C" fn air_style_extras_stride_u32() -> u32 {
+    crate::computed_extras::SCX1_STRIDE_U32 as u32
+}
+
+/// SCR1 entry count `E` across all nodes (`computed-extras` feature). After a
+/// successful `resolve` this equals the header `entryCount` at `ptr` (which is
+/// `0` with a valid 20-byte header `len = 20` when no custom props exist).
+#[cfg(feature = "computed-extras")]
+#[no_mangle]
+pub extern "C" fn air_style_custom_props_count(handle: u32) -> u32 {
+    with_session_ref(handle, |session| {
+        if session.output.is_some() {
+            session.custom_props_count
+        } else {
+            0
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[cfg(feature = "computed-extras")]
+#[no_mangle]
+pub extern "C" fn air_style_custom_props_ptr(handle: u32) -> u32 {
+    with_session_ref(handle, |session| {
+        if session.output.is_none() || session.custom_props_bytes.is_empty() {
+            0
+        } else {
+            session.custom_props_bytes.as_ptr() as u32
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[cfg(feature = "computed-extras")]
+#[no_mangle]
+pub extern "C" fn air_style_custom_props_len(handle: u32) -> u32 {
+    with_session_ref(handle, |session| {
+        if session.output.is_none() {
+            0
+        } else {
+            session.custom_props_bytes.len() as u32
+        }
+    })
+    .unwrap_or(0)
+}
+
+#[cfg(feature = "computed-extras")]
+#[no_mangle]
+pub extern "C" fn air_style_custom_props_stride_u32() -> u32 {
+    crate::computed_extras::SCR1_STRIDE_U32 as u32
+}
+
 /// Publish the session's style outputs as `STYLE_ROWS` (kind 1) and
 /// `STYLE_UST1` (kind 2) handoff segments owned by `(Style, handle,
 /// output_generation)` (`abi-v3`, M245).
@@ -1374,6 +1483,10 @@ mod abi_v3_tests {
                 resolved_nodes: 0,
                 #[cfg(feature = "content-info")]
                 content_rows: Vec::new(),
+                #[cfg(feature = "computed-extras")]
+                computed_extra_rows: Vec::new(),
+                #[cfg(feature = "computed-extras")]
+                custom_prop_rows: Vec::new(),
             });
             session.output_generation = 5;
             session.side_bytes = Vec::new();
