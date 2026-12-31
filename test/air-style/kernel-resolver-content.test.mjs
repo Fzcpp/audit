@@ -1,14 +1,16 @@
 /**
- * M264 style-kernel resolver facade content path: the `content-info` wasm
- * feature exposes the per-node `SCT1` content table, the facade prefers those
- * kernel rows for `getPseudoContent` / `getContentInfo` and falls back to the
- * JS `contentDelegate` only when the kernel has no content-info surface or a
- * pseudo row failed with a typed node error.
+ * M264/M534 style-kernel resolver facade content path: the `content-info` wasm
+ * feature exposes the per-node `SCT1` content table, and the facade uses those
+ * kernel rows as the only content source for `getPseudoContent` /
+ * `getContentInfo`. When kernel content-info is active the JS `contentDelegate`
+ * is inert (never consulted on a row miss or a typed row error — the lookup
+ * fails closed). Only a kernel binding that genuinely lacks the content-info
+ * surface keeps the JS `contentDelegate` path.
  *
  * Covers real `dist-content` / `dist-content-v3` wasm parity against the JS
  * `StyleResolver` (strings, keywords, unsupported forms, counters, cascade,
- * viewport/state-dependent content), kernel-over-delegate preference + error
- * fallback, default-kernel limitation (`hasKernelContent === false`,
+ * viewport/state-dependent content), kernel-only preference + fail-closed
+ * row-error behavior, default-kernel limitation (`hasKernelContent === false`,
  * `getContentInfo() === undefined`) vs dist-v4 unified core content-info
  * (`hasKernelContent === true`, `contentSource === 'kernel'`), adapter path,
  * fake-bridge keyed lookups and malformed/present-but-missing content row
@@ -440,7 +442,7 @@ test('M264 dist-content-v3 artifact also resolves content rows through the bridg
 // 5. Kernel preference over contentDelegate + error fallback
 // ---------------------------------------------------------------------------
 
-test('M264 kernel content is preferred over contentDelegate; delegate only on row-error fallback', () => {
+test('M264/M534 kernel content is the only source: contentDelegate is inert on row miss and row error', () => {
   const rules = [
     { selector: '.a::before', declarations: { content: '"KERNEL"' } },
     { selector: '.b::before', declarations: { content: 'none' } },
@@ -469,16 +471,17 @@ test('M264 kernel content is preferred over contentDelegate; delegate only on ro
   assert.equal(facade.getPseudoContent(z, '::before', { viewport }), null, 'unmatched pseudo -> null without delegate');
   assert.equal(calls.length, 0, 'delegate is not consulted when kernel rows exist');
 
-  // A pseudo row that fails with a typed node error has no SCT1 row; the
-  // delegate restores the JS content result (and allowNodeErrors is needed
-  // to keep the snapshot).
+  // M534: a pseudo row that fails with a typed node error has no SCT1 row;
+  // kernel content-info is active, so the JS contentDelegate is inert and the
+  // lookup fails closed (null under allowNodeErrors; the strict resolve throws
+  // the typed error before any lookup). The delegate spy is never invoked.
   const erringRules = [
     { selector: '.err::before', declarations: { content: '"ERR"', 'padding-left': 'env(no-such-var)' } },
   ];
-  const erringBytes = apr1FromRules(erringRules);
   const errNode = el('div', { className: 'err' });
   const errRoot = doc([errNode]);
   const errFacade = contentFacade(erringRules, { resolverOptions: { contentDelegate: delegate } });
+  assert.equal(errFacade.hasKernelContent, true);
   assert.throws(
     () => errFacade.resolveTree(errRoot, { viewport }),
     (err) => err instanceof StyleKernelResolverError
@@ -488,12 +491,14 @@ test('M264 kernel content is preferred over contentDelegate; delegate only on ro
   assert.equal(soft.nodeErrors.length, 1);
   assert.equal(soft.contentRows.length, soft.nodeCount);
   const beforeCalls = calls.length;
-  const delegated = errFacade.getPseudoContent(errNode, '::before', { viewport, allowNodeErrors: true });
-  assert.deepEqual(delegated, { kind: 'string', raw: '"DELEGATE"', text: 'DELEGATE', unsupported: [] });
-  assert.equal(calls.length, beforeCalls + 1, 'delegate used for the errored pseudo row');
-  assert.equal(calls[calls.length - 1][0], errNode);
-  assert.equal(calls[calls.length - 1][1], '::before');
+  const failedClosed = errFacade.getPseudoContent(errNode, '::before', { viewport, allowNodeErrors: true });
+  assert.equal(failedClosed, null, 'errored pseudo row fails closed instead of reaching the delegate');
+  assert.equal(calls.length, beforeCalls, 'delegate spy is never invoked on a kernel row error');
   assert.equal(errFacade.getContentInfo(errNode, '::before', { viewport, allowNodeErrors: true }), null);
+  // A lookup reusing the soft snapshot still fails closed (null) and never
+  // reaches the delegate; the typed error is surfaced by the strict resolve.
+  assert.equal(errFacade.getPseudoContent(errNode, '::before', { viewport }), null);
+  assert.equal(calls.length, beforeCalls, 'typed kernel error is not swallowed into the delegate');
 
   // Without a delegate an errored pseudo row returns null (kernel row absent).
   const noDelegate = contentFacade(erringRules);

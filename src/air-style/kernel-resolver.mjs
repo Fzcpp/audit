@@ -63,39 +63,54 @@
  *   v1 80-word records (`resolveTree().styles` is null), v1 side tables
  *   (`getSideTables`), `getBoxExtras`, `getTableSpan`, `getCalcLengths`,
  *   `getMathLengthDecomps`, `setRules` (construct a new resolver instead).
+ *   These are the ADR-030 terminal boundary, not a gap to shim in JS:
+ *   `getSideTables` returns the retired v1 shape (typed v2 rows are served by
+ *   `getStyleRecordV2SideTables()`); `getTableSpan` is host DOM data
+ *   (colspan/rowspan), not a style-kernel output; `setRules` takes decoded JS
+ *   rule objects while the kernel consumes APR1 bytes (no runtime APR1
+ *   encoder exists); `getBoxExtras` / `getCalcLengths` /
+ *   `getMathLengthDecomps` have no v2 word or UST1 side-table carrier (the
+ *   kernel folds calc()/min()/max()/clamp() to v2 lengths and never stores a
+ *   decomposition or the legacy BoxExtras record — `getComputedBox` serves
+ *   the representable box-extras subset).
  *   `setKeyframes` / `getKeyframes` are intentionally absent: the kernel has
  *   no keyframe frame data, so the host sidecar (`options.keyframesOf` /
  *   `getKeyframes`) stays authoritative.
  *
- * Content / counters (M264 status): the content rows come from the kernel's
+ * Content / counters (M264, M534): the content rows come from the kernel's
  * per-node `SCT1` v1 content table (`air_style_content_count` /
  * `air_style_content_ptr` / `air_style_content_len`, decoded by the bridge)
- * when the kernel binding was built with the default-off `content-info`
- * cargo feature (M252). Standalone `crates/audit-style-kernel/dist-content*`
- * artifacts expose it; the committed default / `abi-v3` standalone dist and
- * the unified-core profiles (audit-core v1/v2/v3) do NOT enable
- * `content-info` yet, so on those bindings `hasKernelContent` is false and
- * `getContentInfo` returns `undefined`. `getPseudoContent(node, pseudo,
- * options)` reads the resolved pseudo (`KIND_PSEUDO`) SCT1 row, which already
- * carries counter-resolved text; when the kernel has no content-info surface
- * (or a pseudo row failed with a typed node error) it falls back to
- * `options.contentDelegate` (function or resolver-like with
- * `getPseudoContent`) when provided, and otherwise fails closed with
- * `CONTENT_UNSUPPORTED`. `getContentInfo(node)` / `getContentInfo(node,
- * pseudo)` expose the raw per-node SCT1 row (`{kind, raw, text,
- * unsupported}` or `null` for absent) keyed by node / pseudo.
+ * when the kernel binding exposes the content-info surface (the unified core
+ * dist-v5 links `air_style_content_*`; standalone `dist-content*` profiles
+ * expose it, the default standalone dist does not). On bindings without the
+ * surface `hasKernelContent` is false and `getContentInfo` returns
+ * `undefined`. `getPseudoContent(node, pseudo, options)` reads the resolved
+ * pseudo (`KIND_PSEUDO`) SCT1 row, which already carries counter-resolved
+ * text. When kernel content is active the JS `options.contentDelegate` is
+ * INERT (accepted so existing callers keep passing it, never invoked): a
+ * pseudo row miss returns `null` (CSS no-content) and a typed kernel row
+ * error fails closed (`null` under `allowNodeErrors`, otherwise the typed
+ * resolve error propagates) — the kernel SCT1 rows are the only content
+ * source. Only bindings that genuinely lack the content-info surface still
+ * consult `options.contentDelegate` (function or resolver-like with
+ * `getPseudoContent`) and otherwise fail closed with `CONTENT_UNSUPPORTED`.
+ * `getContentInfo(node)` / `getContentInfo(node, pseudo)` expose the raw
+ * per-node SCT1 row (`{kind, raw, text, unsupported}` or `null` for absent)
+ * keyed by node / pseudo.
  *
  * `createStyleKernelResolverView(facade, { omit })` builds the frozen,
  * resolver-shaped view consumers hand to `typeof resolver.x === 'function'`
  * gating (assembly providers, layout hooks, runtime extras): the
  * `STYLE_KERNEL_RESOLVER_UNSUPPORTED_METHODS` members are omitted entirely so
  * unsupported features read as unavailable, and `omit` can hide additional
- * supported members. M347 (W3.5 S3): the assembly layout hooks are v2-native
- * through the M309 facade getters, so the assembly view only omits
- * `resolveNode` (the remaining v1-slot readers — `svg-resources` style
- * resolution and the layout-options `resolveNode` fallbacks — then stay on
- * their fail-soft unavailable paths instead of reading a 128-word v2 row as a
- * v1 record). `resolveNode` / `resolvePseudo` return the 128-word v2 row.
+ * supported members. The default view forwards `resolveNode` (it returns the
+ * node's 128-word v2 row); only callers that pass `omit: ['resolveNode']`
+ * hide it. M347 (W3.5 S3): the assembly layout hooks are v2-native through
+ * the M309 facade getters, so the assembly hook view omits `resolveNode` (the
+ * remaining v1-slot readers — `svg-resources` style resolution and the
+ * layout-options `resolveNode` fallbacks — then stay on their fail-soft
+ * unavailable paths instead of reading a 128-word v2 row as a v1 record).
+ * `resolveNode` / `resolvePseudo` return the 128-word v2 row.
  *
  * Snapshot reuse (M340/M347): getters, `resolveNode` and `resolvePseudo`
  * reuse the last resolved snapshot when the caller's normalized context key
@@ -289,13 +304,18 @@ const TEXT_OVERFLOW_KEYWORD = Object.freeze({
   [STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis]: 'ellipsis',
 });
 
+// ADR-030 terminal boundary (M534): these members stay fail-closed rather than
+// being shimmed in JS. Each is either a retired v1 channel, host DOM data, or
+// has no v2/UST1 kernel carrier — see the module header for the per-member
+// rationale. `getStyleRecordV2SideTables()` is the genuine v2 side-table
+// accessor; `getComputedBox()` serves the representable box-extras subset.
 const UNSUPPORTED_METHOD_REASONS = Object.freeze({
-  getBoxExtras: 'kernel emits no BoxExtras record; read getStyleRecordV2SideTables() rows instead',
+  getBoxExtras: 'kernel emits no legacy BoxExtras record; read getComputedBox() or getStyleRecordV2SideTables() rows instead',
   getTableSpan: 'table span is host DOM data (colspan/rowspan), not a kernel style output',
-  getCalcLengths: 'kernel emits no calc-length decomposition channel',
-  getMathLengthDecomps: 'kernel emits no math-length decomposition channel',
+  getCalcLengths: 'kernel emits no calc-length decomposition channel (calc() is folded into v2 length words)',
+  getMathLengthDecomps: 'kernel emits no math-length decomposition channel (min/max/clamp are folded into v2 length words)',
   getSideTables: 'kernel emits v2 side tables only; use getStyleRecordV2SideTables()',
-  setRules: 'rules are fixed at construction; create a new resolver with the new APR1 bytes',
+  setRules: 'rules are APR1 bytes fixed at construction (no runtime APR1 encoder); create a new resolver with the new APR1 bytes',
 });
 
 // Mirrors STYLE_V2_PAINT_WORD in style-record-v2-emit.mjs (words 86..107).
@@ -1165,6 +1185,9 @@ function describeRowError(code) {
 }
 
 function normalizeContentDelegate(options) {
+  // Accepted for caller compatibility (assembly passes it), but inert whenever
+  // the kernel content-info surface (`air_style_content_*`) is active — see
+  // getPseudoContent / kernelPseudoContentResult.
   const candidate = options.contentDelegate !== undefined && options.contentDelegate !== null
     ? options.contentDelegate
     : options.getPseudoContent;
@@ -1294,12 +1317,15 @@ function buildFacade(options, binding) {
   }
   const defaultAllowNodeErrors = opts.allowNodeErrors === true;
   const contentDelegate = normalizeContentDelegate(opts);
-  // M264: a kernel binding built with the `content-info` feature exposes the
-  // air_style_content_* exports and a per-node SCT1 content table. Probe the
-  // surface once (partial/non-callable surfaces fail closed). Default/abi-v3
-  // standalone dists and the unified core profiles expose none, so content
-  // lookups keep the JS delegate fallback. A fake bridge without the getter
-  // stays `null` (unknown until outputs are read).
+  // M264/M534: a kernel binding built with the `content-info` feature exposes
+  // the air_style_content_* exports and a per-node SCT1 content table. Probe
+  // the surface once (partial/non-callable surfaces fail closed). The unified
+  // core dist-v5 and the standalone `dist-content*` profiles expose it, so on
+  // those bindings the JS `contentDelegate` is INERT: it is accepted but never
+  // invoked (kernel row misses return null, typed row errors fail closed).
+  // Only bindings that genuinely lack the content-info surface (e.g. the
+  // default standalone dist) keep the JS delegate path. A fake bridge without
+  // the getter stays `null` (unknown until outputs are read).
   let kernelContentAvailable;
   if (binding.kind === 'adapter') {
     let contentContract;
@@ -1888,13 +1914,13 @@ function buildFacade(options, binding) {
     return state.snapshot ? state.snapshot.sideTables : state.sideTables;
   }
 
-  function kernelPseudoContentResult(snap, node, wanted, pseudoElement, options) {
+  function kernelPseudoContentResult(snap, node, wanted) {
     const info = lookupPseudoInfo(node, wanted);
     if (!info) return null;
-    if (info.error !== 0) {
-      if (contentDelegate !== null) return contentDelegate(node, pseudoElement, options);
-      return null;
-    }
+    // M534: kernel content rows are the only content source when the kernel
+    // content-info surface is active. A typed pseudo row error leaves no SCT1
+    // row, so fail closed (null) instead of consulting the JS contentDelegate.
+    if (info.error !== 0) return null;
     if (!info.resolved) return null;
     const row = snap.contentRows[info.index];
     return row === undefined || row === null ? null : row;
@@ -2279,6 +2305,10 @@ function buildFacade(options, binding) {
       const wanted = elementLike ? normalizePseudoElement(pseudoElement) : null;
       const pseudoSupported = wanted !== null && rulePseudoElements.includes(wanted);
       if (kernelContentAvailable === true) {
+        // Kernel content-info is active: the JS contentDelegate is inert. A
+        // pseudo row miss (no content) returns null; a typed row error fails
+        // closed (the resolve throws unless allowNodeErrors, in which case the
+        // absent SCT1 row yields null) — never the delegate.
         if (!elementLike || !pseudoSupported) return null;
         const snap = ensureSnapshotForNode(node, options === undefined || options === null ? undefined : options);
         if (!snap) return null;
@@ -2289,7 +2319,7 @@ function buildFacade(options, binding) {
             { operation: 'getPseudoContent', pseudo: wanted },
           );
         }
-        return kernelPseudoContentResult(snap, node, wanted, pseudoElement, options);
+        return kernelPseudoContentResult(snap, node, wanted);
       }
       // Unknown kernel content surface (fake bridge without the
       // contentInfoAvailable getter): discover SCT1 rows from a resolved
@@ -2299,11 +2329,14 @@ function buildFacade(options, binding) {
         try {
           snap = ensureSnapshotForNode(node, options === undefined || options === null ? undefined : options);
         } catch (err) {
+          // Kernel content rows are active once a snapshot carried them: a
+          // typed resolve error fails closed instead of reaching the delegate.
+          if (kernelContentAvailableNow()) throw err;
           if (contentDelegate !== null) return contentDelegate(node, pseudoElement, options);
           throw err;
         }
         if (snap && snap.contentRows !== undefined) {
-          return kernelPseudoContentResult(snap, node, wanted, pseudoElement, options);
+          return kernelPseudoContentResult(snap, node, wanted);
         }
       }
       return delegateContent(node, pseudoElement, options);
