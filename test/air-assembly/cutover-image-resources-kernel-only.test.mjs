@@ -92,26 +92,50 @@ function makeSpyExports(counts) {
   return target;
 }
 
+// Plain wrapper object (a raw Proxy over the wasm exports table is rejected by
+// JS Proxy invariants: wasm export properties are non-configurable data props).
+// `air_style_value_error_code` mirrors the status returned by every
+// status-returning value export, so faulting one endpoint never poisons a
+// different value parse that runs on the same bound adapter.
+const VALUE_ERROR_SLOT_ACCESSORS = new Set([
+  'air_style_value_abi_version',
+  'air_style_value_error_code',
+  'air_style_value_result_count',
+  'air_style_value_result_ptr',
+  'air_style_value_result_stride',
+  'air_style_value_text_len',
+  'air_style_value_text_ptr',
+]);
+function mirrorsErrorSlot(key) {
+  return key.startsWith('air_style_value_') && !VALUE_ERROR_SLOT_ACCESSORS.has(key);
+}
+function wrapExports(overrides = {}) {
+  let lastErrorCode = 0;
+  const out = { memory: realExports.memory };
+  for (const key of Object.keys(realExports)) {
+    if (key === 'memory' || key === 'air_style_value_error_code') continue;
+    out[key] = (...args) => {
+      const status = realExports[key](...args);
+      if (mirrorsErrorSlot(key)) lastErrorCode = status >>> 0;
+      return status;
+    };
+  }
+  for (const [key, value] of Object.entries(overrides)) {
+    if (key === 'air_style_value_error_code') continue;
+    out[key] = (...args) => {
+      const status = value(...args);
+      if (mirrorsErrorSlot(key)) lastErrorCode = status >>> 0;
+      return status;
+    };
+  }
+  out.air_style_value_error_code = () => lastErrorCode;
+  return out;
+}
+
 // Fault binding that mirrors the kernel error slot: returning status 11 from a
 // parse export also makes `air_style_value_error_code()` report 11.
 function makeFaultExports(faultName, faultStatus) {
-  let lastStatus = 0;
-  const target = Object.create(null);
-  for (const key of Object.keys(realExports)) {
-    const value = realExports[key];
-    if (key === 'air_style_value_error_code') {
-      target[key] = () => lastStatus;
-    } else if (typeof value === 'function' && key.startsWith('air_style_value_parse_')) {
-      target[key] = (...args) => {
-        const status = key === faultName ? faultStatus : value.apply(realExports, args);
-        lastStatus = typeof status === 'number' ? status >>> 0 : 0;
-        return status;
-      };
-    } else {
-      target[key] = value;
-    }
-  }
-  return target;
+  return wrapExports({ [faultName]: () => faultStatus });
 }
 
 function withProvider(provider, fn) {
@@ -228,10 +252,10 @@ test('M565 source hygiene: exports unchanged, no JS position/length parser impor
   const source = readFileSync(new URL('../../src/air-assembly/image-resources.mjs', import.meta.url), 'utf8');
   assert.equal(source.includes('\r'), false, 'LF only');
   assert.equal(source.includes('node:'), false, 'no node: references in src file');
-  // Named-import scan: both position and length parsing route through the
-  // value core adapter, so neither parser may be imported from any module;
-  // `resolveLength` stays for arithmetic only and `splitValueTokens` comes
-  // from the pure tokenize leaf.
+  // Named-import scan: both position and length parsing route through the bound
+  // value core adapter (`requireValueCoreAdapter(...)`), so neither parser may
+  // be imported from any module, `resolveLength` is an adapter method call, and
+  // `values.mjs` is gone; `splitValueTokens` comes from the pure tokenize leaf.
   const namedImports = [];
   for (const match of source.matchAll(/import\s*\{([^}]*)\}\s*from\s*'([^']+)'/g)) {
     for (const raw of match[1].split(',')) {
@@ -239,18 +263,27 @@ test('M565 source hygiene: exports unchanged, no JS position/length parser impor
       if (name) namedImports.push({ name, from: match[2] });
     }
   }
-  assert.equal(
-    namedImports.some((entry) => entry.name === 'parseBackgroundPosition'),
-    false,
-    'parseBackgroundPosition is never imported',
+  assert.equal(source.includes('values.mjs'), false, 'image-resources.mjs must not reference values.mjs');
+  for (const parser of ['parseBackgroundPosition', 'parseLength', 'resolveLength']) {
+    assert.equal(
+      namedImports.some((entry) => entry.name === parser),
+      false,
+      `${parser} is never imported as a named binding`,
+    );
+  }
+  const adapterImports = namedImports.filter((entry) => entry.from.endsWith('value-core-adapter.mjs'));
+  assert.ok(adapterImports.length > 0, 'value-core-adapter import present');
+  assert.ok(
+    adapterImports.some((entry) => entry.name === 'resolveValueCoreAdapter'),
+    'resolveValueCoreAdapter imported from the value core adapter',
   );
-  assert.equal(
-    namedImports.some((entry) => entry.name === 'parseLength'),
-    false,
-    'parseLength is never imported',
-  );
-  const resolveLengthImport = namedImports.find((entry) => entry.name === 'resolveLength');
-  assert.ok(resolveLengthImport, 'resolveLength imported for arithmetic only');
+  for (const operation of ['parseBackgroundPosition', 'parseLength', 'resolveLength']) {
+    assert.ok(
+      source.includes(`requireValueCoreAdapter('${operation}')`),
+      `${operation} routes through the bound value core adapter`,
+    );
+  }
+  assert.ok(source.split(/\bresolveLength\b/).length > 2, 'resolveLength has live call sites');
   const tokenizeImports = namedImports.filter((entry) => entry.name === 'splitValueTokens');
   assert.ok(tokenizeImports.length > 0, 'splitValueTokens import present');
   assert.ok(
