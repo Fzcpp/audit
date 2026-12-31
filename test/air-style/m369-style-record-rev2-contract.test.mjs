@@ -50,31 +50,26 @@ import {
   rev2RadiusPercentMask,
   rev2TextDecorationBits,
 } from '../../src/air-style/style-record-v2-emit.mjs';
-import { createStyleRecord } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { decodeSideTablesV2, encodeSideTablesV2 } from '../../src/air-contracts/style-side-tables.mjs';
 import { doc, el } from './helpers.mjs';
 
 const VP = Object.freeze({ width: 1000, height: 800 });
 
+function baseComputedBag() {
+  const resolver = new StyleResolver();
+  const node = el('div');
+  resolver.resolveTree(doc([node]), { viewport: VP });
+  return resolver._cache.get(node).computedBag;
+}
+
 function baseSnapshot(overrides) {
+  const { extrasRev2 = null, ...rest } = overrides || {};
   return {
-    record: createStyleRecord(),
-    computedBox: null,
-    gridStyle: null,
-    tableStyle: null,
-    flexBasis: null,
-    marginAuto: null,
-    animationStyle: null,
-    backgroundLayers: null,
-    styleShadows: null,
-    transformRecord: null,
-    gradient: null,
-    image: null,
-    fontFamily: null,
-    fontSize: 16,
-    rootFontSize: 16,
-    background: null,
-    ...overrides,
+    computedBag: {
+      ...baseComputedBag(),
+      extrasRev2,
+    },
+    ...rest,
   };
 }
 

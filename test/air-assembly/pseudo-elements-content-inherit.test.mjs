@@ -6,12 +6,8 @@ import {
   adaptPseudoContentForPaint,
   createPseudoElementsFromLayout,
 } from '../../src/air-assembly/pseudo-elements.mjs';
-import {
-  DISPLAY,
-  STYLE_U32,
-  readStyleF32,
-  readStyleU32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { DISPLAY } from '../../src/air-contracts/style-contract.mjs';
+import { normalizeStyle } from '../../src/air-runtime/render-plan-style.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 
 const VIEWPORT = { width: 320, height: 240 };
@@ -160,7 +156,10 @@ test('resolver pseudo styles inherit color/font from the origin and default to d
   ]);
   const badge = element('DIV', 'badge');
   resolver.resolveTree(badge, OPTIONS);
-  const origin = resolver.resolveNode(badge, OPTIONS);
+  resolver.resolveNode(badge, OPTIONS);
+  const tables = resolver.getStyleRecordV2SideTables();
+  const readRow = (row) => normalizeStyle(null, null, null, { words: row, tables });
+  const originNs = readRow(resolver.getStyleRecordV2(badge));
 
   const descriptors = createPseudoElementsFromLayout({
     root: badge,
@@ -169,25 +168,27 @@ test('resolver pseudo styles inherit color/font from the origin and default to d
     viewport: VIEWPORT,
   });
   const before = descriptorFor(descriptors, '::before');
-  assert.equal(readStyleU32(before.style, STYLE_U32.DISPLAY), DISPLAY.INLINE);
-  assert.equal(readStyleF32(before.style, STYLE_U32.FONT_SIZE), 20);
-  assert.equal(readStyleF32(before.style, STYLE_U32.FONT_WEIGHT), 700);
-  approx(readStyleF32(before.style, STYLE_U32.COLOR_R), 200 / 255, 1e-3, 'inherited color R');
-  approx(readStyleF32(before.style, STYLE_U32.COLOR_G), 100 / 255, 1e-3, 'inherited color G');
-  approx(readStyleF32(before.style, STYLE_U32.COLOR_B), 50 / 255, 1e-3, 'inherited color B');
+  const beforeNs = readRow(before.styleRecordV2);
+  assert.equal(beforeNs.display, DISPLAY.INLINE);
+  assert.equal(beforeNs.fontSize, 20);
+  assert.equal(beforeNs.fontWeight, 700);
+  approx(beforeNs.color[0], 200 / 255, 1e-3, 'inherited color R');
+  approx(beforeNs.color[1], 100 / 255, 1e-3, 'inherited color G');
+  approx(beforeNs.color[2], 50 / 255, 1e-3, 'inherited color B');
   assert.equal(
-    readStyleU32(before.style, STYLE_U32.FONT_FAMILY_STR_ID),
-    readStyleU32(origin, STYLE_U32.FONT_FAMILY_STR_ID),
-    'font-family id inherited from origin',
+    beforeNs.fontFamily,
+    originNs.fontFamily,
+    'font-family inherited from origin',
   );
 
   const after = descriptorFor(descriptors, '::after');
-  assert.equal(readStyleU32(after.style, STYLE_U32.DISPLAY), DISPLAY.INLINE_BLOCK);
-  approx(readStyleF32(after.style, STYLE_U32.COLOR_R), 9 / 255, 1e-3, 'explicit pseudo color R overrides');
-  approx(readStyleF32(after.style, STYLE_U32.COLOR_G), 8 / 255, 1e-3, 'explicit pseudo color G overrides');
-  approx(readStyleF32(after.style, STYLE_U32.COLOR_B), 7 / 255, 1e-3, 'explicit pseudo color B overrides');
-  assert.equal(readStyleF32(after.style, STYLE_U32.FONT_SIZE), 20, 'unspecified font-size still inherited');
-  assert.equal(readStyleF32(after.style, STYLE_U32.FONT_WEIGHT), 700, 'unspecified font-weight still inherited');
+  const afterNs = readRow(after.styleRecordV2);
+  assert.equal(afterNs.display, DISPLAY.INLINE_BLOCK);
+  approx(afterNs.color[0], 9 / 255, 1e-3, 'explicit pseudo color R overrides');
+  approx(afterNs.color[1], 8 / 255, 1e-3, 'explicit pseudo color G overrides');
+  approx(afterNs.color[2], 7 / 255, 1e-3, 'explicit pseudo color B overrides');
+  assert.equal(afterNs.fontSize, 20, 'unspecified font-size still inherited');
+  assert.equal(afterNs.fontWeight, 700, 'unspecified font-weight still inherited');
 
   // Explicit block display from an author rule is respected.
   const blocky = element('DIV', 'badge card');
@@ -198,10 +199,8 @@ test('resolver pseudo styles inherit color/font from the origin and default to d
     styleResolver: resolver,
     viewport: VIEWPORT,
   });
-  assert.equal(
-    readStyleU32(descriptorFor(blockDescriptors, '::before').style, STYLE_U32.DISPLAY),
-    DISPLAY.BLOCK,
-  );
+  const blockBefore = descriptorFor(blockDescriptors, '::before');
+  assert.equal(readRow(blockBefore.styleRecordV2).display, DISPLAY.BLOCK);
 });
 
 test('plain hook pseudo styles inherit origin typography and default to inline display', () => {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createMockGL, GL_CONSTANTS as GL, srcModuleUrl } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import { createCompositePipeline } from '../../src/air-composite/composite-pipeline.mjs';
-import { packRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
+import { packRenderPlan } from '../../src/air-runtime/render-plan-pack.mjs';
 import { RENDER_KIND, INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
 import { RenderContractError } from '../../src/air-contracts/scene-validate.mjs';
 

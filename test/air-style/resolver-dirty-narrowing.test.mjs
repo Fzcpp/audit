@@ -2,31 +2,39 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
-import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_V2_PAINT_WORD, decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { append, doc, el, removeChild, textNode } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
 
 function bytesOf(rec) {
-  return rec ? Array.from(rec.u32) : null;
+  return rec ? Array.from(rec) : null;
 }
 
-function rgbR(rec) {
-  return Math.round(readStyleF32(rec, STYLE_U32.BG_COLOR_R) * 255);
+function rowF32(row, word) {
+  return new Float32Array(row.buffer, row.byteOffset, row.length)[word];
 }
 
-function colorR(rec) {
-  return Math.round(readStyleF32(rec, STYLE_U32.COLOR_R) * 255);
+function rgbR(row) {
+  return Math.round(rowF32(row, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R) * 255);
+}
+
+function colorR(row) {
+  return Math.round(rowF32(row, STYLE_V2_PAINT_WORD.COLOR_R) * 255);
+}
+
+function lengthPx(row, field) {
+  const l = decodeStyleRecordV2Fields(row).lengths[field];
+  return l ? l.value : undefined;
 }
 
 function assertMatchesFresh(resolver, rules, root, nodes, options, label) {
   const fresh = new StyleResolver().setRules(rules);
   const freshRes = fresh.resolveTree(root, options);
   for (const n of nodes) {
-    const got = resolver._cache.get(n) ? resolver._cache.get(n).record : (resolver._styles ? resolver._styles.get(n) : null);
-    const want = freshRes.styles.get(n);
+    const got = resolver._cache.get(n) ? resolver._cache.get(n).styleRecordV2 : null;
+    const want = freshRes.stylesV2.get(n);
     assert.ok(want, `${label}: fresh record for node`);
     assert.ok(got, `${label}: cached record for node`);
     assert.deepEqual(bytesOf(got), bytesOf(want), `${label}: StyleRecord bytes match fresh resolver`);
@@ -58,8 +66,8 @@ test('M1413 narrowed invalidation: body class toggle recomputes only matching de
   const resolver = new StyleResolver().setRules(rules);
   const first = resolver.resolveTree(root, { viewport: VP });
   assert.equal(first.recomputedCount, 506);
-  const cardBefore = unrelated.map((n) => first.styles.get(n));
-  const panelBefore = panels.map((n) => first.styles.get(n));
+  const cardBefore = unrelated.map((n) => first.stylesV2.get(n));
+  const panelBefore = panels.map((n) => first.stylesV2.get(n));
   assert.equal(rgbR(panelBefore[0]), 10);
 
   resolver.resetStats();
@@ -72,11 +80,11 @@ test('M1413 narrowed invalidation: body class toggle recomputes only matching de
   assert.equal(dirty.recomputedNodes.length, dirty.recomputedCount);
   for (const p of panels) {
     assert.ok(dirty.recomputedNodes.includes(p), 'matching .panel recomputed');
-    assert.equal(rgbR(dirty.styles.get(p)), 200, '.in-battle .panel applies');
-    assert.notEqual(dirty.styles.get(p), panelBefore[panels.indexOf(p)], 'panel StyleRecord identity changed');
+    assert.equal(rgbR(resolver.getStyleRecordV2(p)), 200, '.in-battle .panel applies');
+    assert.notEqual(resolver.getStyleRecordV2(p), panelBefore[panels.indexOf(p)], 'panel StyleRecord identity changed');
   }
   for (let i = 0; i < unrelated.length; i++) {
-    assert.equal(dirty.styles.get(unrelated[i]), cardBefore[i], 'unrelated card StyleRecord identity preserved');
+    assert.equal(resolver.getStyleRecordV2(unrelated[i]), cardBefore[i], 'unrelated card StyleRecord identity preserved');
     assert.ok(!dirty.recomputedNodes.includes(unrelated[i]), 'unrelated card not recomputed');
   }
   assert.equal(resolver.stats.invalidationNarrowedCount, 1);
@@ -90,13 +98,13 @@ test('M1413 narrowed invalidation: body class toggle recomputes only matching de
   assert.equal(resolver.stats.invalidationNarrowedCount, 2);
   assert.equal(resolver.stats.invalidationAffectedTargetsCount, 5);
   for (let i = 0; i < unrelated.length; i++) {
-    assert.equal(dirty2.styles.get(unrelated[i]), cardBefore[i]);
+    assert.equal(resolver.getStyleRecordV2(unrelated[i]), cardBefore[i]);
   }
 
   body.className = 'app menu-open';
   const dirty3 = resolver.resolveDirty([{ node: body, mask: DIRTY.CLASS }], { viewport: VP });
   assert.equal(dirty3.recomputedCount, 6, 'removing in-battle recomputes body + panels only');
-  assert.equal(rgbR(dirty3.styles.get(panels[0])), 10, '.in-battle .panel drops');
+  assert.equal(rgbR(resolver.getStyleRecordV2(panels[0])), 10, '.in-battle .panel drops');
   assertMatchesFresh(resolver, rules, root, [body, ...panels, ...unrelated.slice(0, 20)], { viewport: VP }, 'in-battle off');
 });
 
@@ -127,13 +135,13 @@ test('M1413 correctness matrix: descendant, child, attribute, id and nested :not
   const nodes = [a, b, c, d, mode, y, hero, z, wrap, panel, wrap2, tag];
   const resolver = new StyleResolver().setRules(rules);
   resolver.resolveTree(root, { viewport: VP });
-  assert.equal(colorR(resolver._cache.get(b).record), 10);
+  assert.equal(colorR(resolver._cache.get(b).styleRecordV2), 10);
 
   // Descendant `.a .b`
   a.className = 'a';
   let dirty = resolver.resolveDirty([{ node: a, mask: DIRTY.CLASS }], { viewport: VP });
   assert.ok(dirty.recomputedNodes.includes(b));
-  assert.equal(colorR(dirty.styles.get(b)), 200);
+  assert.equal(colorR(resolver.getStyleRecordV2(b)), 200);
   assert.ok(resolver.stats.invalidationNarrowedCount >= 1);
   assertMatchesFresh(resolver, rules, root, nodes, { viewport: VP }, 'descendant');
 
@@ -141,12 +149,12 @@ test('M1413 correctness matrix: descendant, child, attribute, id and nested :not
   c.className = 'c';
   dirty = resolver.resolveDirty([{ node: c, mask: DIRTY.CLASS }], { viewport: VP });
   assert.ok(dirty.recomputedNodes.includes(d));
-  assert.equal(colorR(dirty.styles.get(d)), 30, '.c > .d applies after ancestor gains .c');
+  assert.equal(colorR(resolver.getStyleRecordV2(d)), 30, '.c > .d applies after ancestor gains .c');
   assertMatchesFresh(resolver, rules, root, nodes, { viewport: VP }, 'child');
-  const dBeforeIrrelevant = dirty.styles.get(d);
+  const dBeforeIrrelevant = resolver.getStyleRecordV2(d);
   c.className = 'c x';
   dirty = resolver.resolveDirty([{ node: c, mask: DIRTY.CLASS }], { viewport: VP });
-  assert.equal(dirty.styles.get(d), dBeforeIrrelevant, 'irrelevant ancestor token keeps descendant cache hit');
+  assert.equal(resolver.getStyleRecordV2(d), dBeforeIrrelevant, 'irrelevant ancestor token keeps descendant cache hit');
   assert.ok(!dirty.recomputedNodes.includes(d));
   assertMatchesFresh(resolver, rules, root, nodes, { viewport: VP }, 'child irrelevant token');
 
@@ -154,7 +162,7 @@ test('M1413 correctness matrix: descendant, child, attribute, id and nested :not
   mode.attributes['data-mode'] = 'x';
   dirty = resolver.resolveDirty([{ node: mode, mask: DIRTY.ATTR }], { viewport: VP });
   assert.ok(dirty.recomputedNodes.includes(y));
-  assert.equal(colorR(dirty.styles.get(y)), 40);
+  assert.equal(colorR(resolver.getStyleRecordV2(y)), 40);
   assert.ok(!dirty.recomputedNodes.includes(b), 'unrelated descendant skipped on attribute toggle');
   assertMatchesFresh(resolver, rules, root, nodes, { viewport: VP }, 'attribute');
 
@@ -162,15 +170,15 @@ test('M1413 correctness matrix: descendant, child, attribute, id and nested :not
   hero.id = 'hero';
   dirty = resolver.resolveDirty([{ node: hero, mask: DIRTY.ATTR }], { viewport: VP });
   assert.ok(dirty.recomputedNodes.includes(z));
-  assert.equal(colorR(dirty.styles.get(z)), 180);
+  assert.equal(colorR(resolver.getStyleRecordV2(z)), 180);
   assertMatchesFresh(resolver, rules, root, nodes, { viewport: VP }, 'id');
 
   // Ancestor :not(.off) token inside nested pseudo
-  assert.equal(colorR(resolver._cache.get(panel).record), 60);
+  assert.equal(colorR(resolver._cache.get(panel).styleRecordV2), 60);
   wrap.className = 'wrap off';
   dirty = resolver.resolveDirty([{ node: wrap, mask: DIRTY.CLASS }], { viewport: VP });
   assert.ok(dirty.recomputedNodes.includes(panel));
-  assert.equal(colorR(dirty.styles.get(panel)), 10, '`.wrap:not(.off) .panel` drops when ancestor gains .off');
+  assert.equal(colorR(resolver.getStyleRecordV2(panel)), 10, '`.wrap:not(.off) .panel` drops when ancestor gains .off');
   assertMatchesFresh(resolver, rules, root, nodes, { viewport: VP }, 'nested :not');
 
   // :is(.alt) ancestor token
@@ -180,7 +188,7 @@ test('M1413 correctness matrix: descendant, child, attribute, id and nested :not
   wrap2.className = 'wrap alt';
   dirty = resolver.resolveDirty([{ node: wrap2, mask: DIRTY.CLASS }], { viewport: VP });
   assert.ok(dirty.recomputedNodes.includes(tag));
-  assert.equal(colorR(dirty.styles.get(tag)), 220, '`.wrap:is(.alt) > .tag` applies after ancestor class toggle');
+  assert.equal(colorR(resolver.getStyleRecordV2(tag)), 220, '`.wrap:is(.alt) > .tag` applies after ancestor class toggle');
 });
 
 test('M1413 correctness matrix: + and ~ sibling combinators update neighbors via parent dirty forwarding', () => {
@@ -196,7 +204,7 @@ test('M1413 correctness matrix: + and ~ sibling combinators update neighbors via
   const root = doc([parent]);
   const resolver = new StyleResolver().setRules(rules);
   resolver.resolveTree(root, { viewport: VP });
-  assert.equal(colorR(resolver._cache.get(r2).record), 10);
+  assert.equal(colorR(resolver._cache.get(r2).styleRecordV2), 10);
 
   // doc-sync forwards a parent CLASS dirty record alongside the changed child so
   // sibling combinator contexts recompute. The parent itself is unchanged, so
@@ -207,8 +215,8 @@ test('M1413 correctness matrix: + and ~ sibling combinators update neighbors via
     { node: parent, mask: DIRTY.CLASS },
   ], { viewport: VP });
   assert.ok(dirty.recomputedNodes.includes(r2), 'adjacent sibling recomputed');
-  assert.equal(colorR(dirty.styles.get(r2)), 200, '.row.a + .row applies');
-  assert.equal(colorR(dirty.styles.get(r3)), 10, 'non-adjacent sibling unchanged');
+  assert.equal(colorR(resolver.getStyleRecordV2(r2)), 200, '.row.a + .row applies');
+  assert.equal(colorR(resolver.getStyleRecordV2(r3)), 10, 'non-adjacent sibling unchanged');
   assert.ok(resolver.stats.invalidationFallbackCount >= 1, 'unchanged parent forwarded dirty falls back safely');
   assertMatchesFresh(resolver, rules, root, [r1, r2, r3], { viewport: VP }, 'adjacent +');
 
@@ -218,9 +226,9 @@ test('M1413 correctness matrix: + and ~ sibling combinators update neighbors via
     { node: parent, mask: DIRTY.CLASS },
   ], { viewport: VP });
   assert.ok(dirty.recomputedNodes.includes(r2) && dirty.recomputedNodes.includes(r3));
-  assert.equal(colorR(dirty.styles.get(r2)), 10, 'adjacent .a rule dropped');
-  assert.equal(rgbR(dirty.styles.get(r2)), 10, 'general sibling rule applies to r2');
-  assert.equal(rgbR(dirty.styles.get(r3)), 10, 'general sibling rule applies to r3');
+  assert.equal(colorR(resolver.getStyleRecordV2(r2)), 10, 'adjacent .a rule dropped');
+  assert.equal(rgbR(resolver.getStyleRecordV2(r2)), 10, 'general sibling rule applies to r2');
+  assert.equal(rgbR(resolver.getStyleRecordV2(r3)), 10, 'general sibling rule applies to r3');
   assertMatchesFresh(resolver, rules, root, [r1, r2, r3], { viewport: VP }, 'general ~');
 
   r1.className = 'row';
@@ -228,7 +236,7 @@ test('M1413 correctness matrix: + and ~ sibling combinators update neighbors via
     { node: r1, mask: DIRTY.CLASS | DIRTY.ATTR },
     { node: parent, mask: DIRTY.CLASS },
   ], { viewport: VP });
-  assert.equal(rgbR(dirty.styles.get(r3)), 0, 'general sibling rule drops for later siblings');
+  assert.equal(rgbR(resolver.getStyleRecordV2(r3)), 0, 'general sibling rule drops for later siblings');
   assertMatchesFresh(resolver, rules, root, [r1, r2, r3], { viewport: VP }, 'sibling revert');
 });
 
@@ -248,29 +256,29 @@ test('M1413 correctness matrix: childList insert/remove keeps :first-child/:nth-
   const root = doc([list]);
   const resolver = new StyleResolver().setRules(rules);
   resolver.resolveTree(root, { viewport: VP });
-  assert.equal(colorR(resolver._cache.get(i1).record), 200);
-  assert.equal(colorR(resolver._cache.get(i2).record), 20);
-  assert.equal(readStyleF32(resolver._cache.get(i2).record, STYLE_U32.ML), 14);
+  assert.equal(colorR(resolver._cache.get(i1).styleRecordV2), 200);
+  assert.equal(colorR(resolver._cache.get(i2).styleRecordV2), 20);
+  assert.equal(lengthPx(resolver._cache.get(i2).styleRecordV2, 'marginLeft'), 14);
 
   const inserted = el('span', { className: 'item' });
   list.childNodes.unshift(inserted);
   inserted.parentNode = list;
   let dirty = resolver.resolveDirty([{ node: list, mask: DIRTY.CHILD_LIST }], { viewport: VP });
-  assert.equal(colorR(dirty.styles.get(inserted)), 200, 'new first child gets :first-child');
-  assert.equal(colorR(dirty.styles.get(i1)), 20, 'previous first child shifts into :nth-child(2)');
-  assert.equal(readStyleF32(dirty.styles.get(i1), STYLE_U32.ML), 14);
-  assert.equal(colorR(dirty.styles.get(i2)), 10, 'previous second child shifts out of :nth-child(2)');
-  assert.equal(readStyleF32(dirty.styles.get(i2), STYLE_U32.ML), 2);
-  assert.equal(colorR(dirty.styles.get(i3)), 10);
+  assert.equal(colorR(resolver.getStyleRecordV2(inserted)), 200, 'new first child gets :first-child');
+  assert.equal(colorR(resolver.getStyleRecordV2(i1)), 20, 'previous first child shifts into :nth-child(2)');
+  assert.equal(lengthPx(resolver.getStyleRecordV2(i1), 'marginLeft'), 14);
+  assert.equal(colorR(resolver.getStyleRecordV2(i2)), 10, 'previous second child shifts out of :nth-child(2)');
+  assert.equal(lengthPx(resolver.getStyleRecordV2(i2), 'marginLeft'), 2);
+  assert.equal(colorR(resolver.getStyleRecordV2(i3)), 10);
   assert.ok(resolver.stats.invalidationFallbackCount >= 1, 'structural childList dirty uses safe fallback');
   assertMatchesFresh(resolver, rules, root, [inserted, i1, i2, i3], { viewport: VP }, 'insert');
 
   removeChild(list, inserted);
   dirty = resolver.resolveDirty([{ node: list, mask: DIRTY.CHILD_LIST | DIRTY.REMOVE }], { viewport: VP });
-  assert.equal(colorR(dirty.styles.get(i1)), 200, 'i1 returns to :first-child');
-  assert.equal(colorR(dirty.styles.get(i2)), 20, 'i2 returns to :nth-child(2)');
-  assert.equal(readStyleF32(dirty.styles.get(i2), STYLE_U32.ML), 14);
-  assert.equal(colorR(dirty.styles.get(i3)), 10);
+  assert.equal(colorR(resolver.getStyleRecordV2(i1)), 200, 'i1 returns to :first-child');
+  assert.equal(colorR(resolver.getStyleRecordV2(i2)), 20, 'i2 returns to :nth-child(2)');
+  assert.equal(lengthPx(resolver.getStyleRecordV2(i2), 'marginLeft'), 14);
+  assert.equal(colorR(resolver.getStyleRecordV2(i3)), 10);
   assertMatchesFresh(resolver, rules, root, [i1, i2, i3], { viewport: VP }, 'remove');
 });
 
@@ -288,18 +296,18 @@ test('M1413 correctness matrix: inherited custom properties and inline style pro
   const root = doc([parent, other]);
   const resolver = new StyleResolver().setRules(rules);
   const base = resolver.resolveTree(root, { viewport: VP });
-  assert.equal(readStyleF32(base.styles.get(leaf), STYLE_U32.WIDTH_V), 10);
-  const otherRec = base.styles.get(other);
+  assert.equal(lengthPx(base.stylesV2.get(leaf), 'width'), 10);
+  const otherRec = base.stylesV2.get(other);
 
   // Subject-only `.theme` sets a custom property inherited by descendants: the
   // descendant invalidation set is empty, but narrowed traversal must still
   // propagate the changed parent inherited fingerprint.
   parent.className = 'theme';
   let dirty = resolver.resolveDirty([{ node: parent, mask: DIRTY.CLASS }], { viewport: VP });
-  assert.equal(readStyleF32(dirty.styles.get(leaf), STYLE_U32.WIDTH_V), 40, 'descendant var() sees inherited --x');
-  assert.equal(readStyleF32(dirty.styles.get(nested), STYLE_U32.WIDTH_V), 40, 'grandchild inherits --x');
-  assert.equal(colorR(dirty.styles.get(nested)), 200, 'inherited color propagates through narrowed path');
-  assert.equal(dirty.styles.get(other), otherRec, 'unrelated sibling subtree stays cache hit');
+  assert.equal(lengthPx(resolver.getStyleRecordV2(leaf), 'width'), 40, 'descendant var() sees inherited --x');
+  assert.equal(lengthPx(resolver.getStyleRecordV2(nested), 'width'), 40, 'grandchild inherits --x');
+  assert.equal(colorR(resolver.getStyleRecordV2(nested)), 200, 'inherited color propagates through narrowed path');
+  assert.equal(resolver.getStyleRecordV2(other), otherRec, 'unrelated sibling subtree stays cache hit');
   assert.equal(resolver.stats.invalidationNarrowedCount, 1);
   assertMatchesFresh(resolver, rules, root, [parent, leaf, nested, other], { viewport: VP }, 'custom property class');
 
@@ -308,13 +316,13 @@ test('M1413 correctness matrix: inherited custom properties and inline style pro
   parent.style.color = 'rgb(10, 200, 10)';
   dirty = resolver.resolveDirty([{ node: parent, mask: DIRTY.STYLE }], { viewport: VP });
   assert.ok(dirty.recomputedNodes.includes(leaf) && dirty.recomputedNodes.includes(nested));
-  assert.equal(colorR(dirty.styles.get(nested)), 10);
-  assert.equal(dirty.styles.get(other), otherRec);
-  const leafRec = dirty.styles.get(leaf);
+  assert.equal(colorR(resolver.getStyleRecordV2(nested)), 10);
+  assert.equal(resolver.getStyleRecordV2(other), otherRec);
+  const leafRec = resolver.getStyleRecordV2(leaf);
   parent.style.width = '77px';
   dirty = resolver.resolveDirty([{ node: parent, mask: DIRTY.STYLE }], { viewport: VP });
   assert.deepEqual(dirty.recomputedNodes, [parent], 'non-inherited inline change recomputes only the node');
-  assert.equal(dirty.styles.get(leaf), leafRec, 'unchanged descendant record identity preserved');
+  assert.equal(resolver.getStyleRecordV2(leaf), leafRec, 'unchanged descendant record identity preserved');
   assertMatchesFresh(resolver, rules, root, [parent, leaf, nested, other], { viewport: VP }, 'inline style change');
 });
 
@@ -334,25 +342,25 @@ test('M1413 correctness matrix: :hover and :focus-within pseudo state updates re
   const resolver = new StyleResolver().setRules(rules);
   const opts = { viewport: VP, pseudoStates: states };
   resolver.resolveTree(root, opts);
-  assert.equal(colorR(resolver._cache.get(btn).record), 10);
-  assert.equal(colorR(resolver._cache.get(child).record), 10);
+  assert.equal(colorR(resolver._cache.get(btn).styleRecordV2), 10);
+  assert.equal(colorR(resolver._cache.get(child).styleRecordV2), 10);
 
   btn._pseudo.add('hover');
   let dirty = resolver.resolveDirty([{ node: btn, mask: DIRTY.PSEUDO_CLASS }], opts);
-  assert.equal(colorR(dirty.styles.get(btn)), 200, ':hover applies to self');
-  assert.equal(colorR(dirty.styles.get(child)), 10, '.btn:hover .child applies');
+  assert.equal(colorR(resolver.getStyleRecordV2(btn)), 200, ':hover applies to self');
+  assert.equal(colorR(resolver.getStyleRecordV2(child)), 10, '.btn:hover .child applies');
   assertMatchesFresh(resolver, rules, root, [btn, child], opts, 'hover on');
 
   btn._pseudo.delete('hover');
   btn._pseudo.add('focus-within');
   dirty = resolver.resolveDirty([{ node: btn, mask: DIRTY.PSEUDO_CLASS }], opts);
-  assert.equal(colorR(dirty.styles.get(btn)), 10, ':hover dropped');
-  assert.equal(rgbR(dirty.styles.get(child)), 10, ':focus-within descendant rule applies');
+  assert.equal(colorR(resolver.getStyleRecordV2(btn)), 10, ':hover dropped');
+  assert.equal(rgbR(resolver.getStyleRecordV2(child)), 10, ':focus-within descendant rule applies');
   assertMatchesFresh(resolver, rules, root, [btn, child], opts, 'focus-within');
 
   btn._pseudo.delete('focus-within');
   dirty = resolver.resolveDirty([{ node: btn, mask: DIRTY.PSEUDO_CLASS }], opts);
-  assert.equal(rgbR(dirty.styles.get(child)), 0, 'state rules drop back to base');
+  assert.equal(rgbR(resolver.getStyleRecordV2(child)), 0, 'state rules drop back to base');
   assertMatchesFresh(resolver, rules, root, [btn, child], opts, 'state cleared');
 });
 
@@ -368,18 +376,20 @@ test('M1413 correctness matrix: pseudo-element rules follow ancestor class toggl
   const root = doc([body]);
   const resolver = new StyleResolver().setRules(rules);
   resolver.resolveTree(root, { viewport: VP });
-  let before = resolver.resolvePseudo(panel, '::before', { viewport: VP });
+  resolver.resolvePseudo(panel, '::before', { viewport: VP });
+  let before = resolver.getStyleRecordV2(panel, '::before');
   assert.ok(before);
-  assert.equal(Math.round(readStyleF32(before, STYLE_U32.BG_COLOR_R) * 255), 10);
+  assert.equal(Math.round(rowF32(before, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R) * 255), 10);
   assert.equal(resolver.getPseudoContent(panel, '::before', { viewport: VP }).text, 'base');
 
   body.className = 'in-battle';
   const dirty = resolver.resolveDirty([{ node: body, mask: DIRTY.CLASS }], { viewport: VP });
   assert.ok(dirty.recomputedNodes.includes(panel));
-  assert.equal(rgbR(dirty.styles.get(panel)), 200);
-  const after = resolver.resolvePseudo(panel, '::before', { viewport: VP });
+  assert.equal(rgbR(resolver.getStyleRecordV2(panel)), 200);
+  resolver.resolvePseudo(panel, '::before', { viewport: VP });
+  const after = resolver.getStyleRecordV2(panel, '::before');
   assert.ok(after);
-  assert.equal(Math.round(readStyleF32(after, STYLE_U32.BG_COLOR_R) * 255), 1, 'pseudo-element style updated after ancestor class toggle');
+  assert.equal(Math.round(rowF32(after, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R) * 255), 1, 'pseudo-element style updated after ancestor class toggle');
   assert.equal(resolver.getPseudoContent(panel, '::before', { viewport: VP }).text, 'battle');
   const fresh = new StyleResolver().setRules(rules);
   fresh.resolveTree(root, { viewport: VP });
@@ -506,7 +516,7 @@ test('M1413 resolveNode memo: repeated layout-style lookups after resolveDirty h
   const fresh = new StyleResolver().setRules(rules);
   const freshRes = fresh.resolveTree(root, opts);
   for (const n of elementNodes) {
-    assert.deepEqual(bytesOf(resolver.resolveNode(n, opts)), bytesOf(freshRes.styles.get(n)), 'memoized record equals fresh tree');
+    assert.deepEqual(bytesOf(resolver.resolveNode(n, opts)), bytesOf(freshRes.stylesV2.get(n)), 'memoized record equals fresh tree');
   }
   for (const p of panels) {
     const rec = resolver.resolvePseudo(p, '::before', opts);
@@ -524,13 +534,13 @@ test('M1413 resolveNode memo: repeated layout-style lookups after resolveDirty h
   assert.notEqual(colorR(afterLeaf), 230, 'silent ancestor class mutation refreshes descendant');
   assert.equal(colorR(afterLeaf), 7, '.focus .label applies after silent ancestor mutation');
   const freshAfterMutation = new StyleResolver().setRules(rules).resolveTree(root, opts);
-  assert.deepEqual(bytesOf(afterLeaf), bytesOf(freshAfterMutation.styles.get(leaf)), 'silent mutation record equals fresh resolver');
+  assert.deepEqual(bytesOf(afterLeaf), bytesOf(freshAfterMutation.stylesV2.get(leaf)), 'silent mutation record equals fresh resolver');
 
   // Per-call pseudoStates overrides keep separate memo contexts (no cross-context staleness).
   cards[1]._pseudo = new Set(['hover']);
   const hoverOpts = { viewport: VP, pseudoStates: states };
   const hoverRec = resolver.resolveNode(cards[1], hoverOpts);
-  assert.deepEqual(bytesOf(hoverRec), bytesOf(new StyleResolver().setRules(rules).resolveTree(root, hoverOpts).styles.get(cards[1])));
+  assert.deepEqual(bytesOf(hoverRec), bytesOf(new StyleResolver().setRules(rules).resolveTree(root, hoverOpts).stylesV2.get(cards[1])));
   assert.equal(colorR(hoverRec), 255, '.card:hover color applies');
   assert.equal(resolver.resolveNode(cards[1], hoverOpts), hoverRec, 'same-context memo hit preserves identity');
   cards[1]._pseudo.clear();
