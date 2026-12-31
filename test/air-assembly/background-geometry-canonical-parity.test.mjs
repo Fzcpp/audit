@@ -572,7 +572,7 @@ test('M1456 golden: repeat spacing (repeat / space / round / offset origin)', ()
   assert.deepEqual(parseBackgroundRepeatEntry('no-repeat'), { x: 'no-repeat', y: 'no-repeat' });
 });
 
-test('M1456 golden: conic at <position> centers and stops agree with canonical parsing', () => {
+test('M1456 golden: conic at <position> centers and stops agree with the kernel parsers', () => {
   const stops = [
     { color: { r: 1, g: 0, b: 0, a: 1 }, position: 0 },
     { color: { r: 0, g: 0, b: 1, a: 1 }, position: 1 },
@@ -955,7 +955,7 @@ test('M1456 parity: conic params from background-image agree with kernel parseBa
   }
 });
 
-test('M1456 parity: conic at <position> center tokens and px extras agree with canonical position grammar', () => {
+test('M1456 parity: conic at <position> center tokens and px extras agree with the kernel position grammar', () => {
   const stops = [
     { color: { r: 1, g: 0, b: 0, a: 1 }, position: 0 },
     { color: { r: 0, g: 0, b: 1, a: 1 }, position: 1 },
