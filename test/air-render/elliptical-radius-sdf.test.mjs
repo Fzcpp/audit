@@ -26,10 +26,13 @@ import {
   writeInstance,
 } from '../../src/air-contracts/instance-layout.mjs';
 import {
-  buildRenderPlan,
   packRenderPlan,
   renderPlanItemToInstanceFields,
-} from '../air-runtime/oracle/render-plan-oracle.mjs';
+} from '../../src/air-runtime/render-plan-pack.mjs';
+import {
+  normalizeStyle,
+  resolveBoxRadii,
+} from '../../src/air-runtime/render-plan-style.mjs';
 import {
   createInstanceFields,
   RenderBatcher,
@@ -82,12 +85,34 @@ function el(id = 1) {
 }
 
 function planFor(style, width, height, id = 1) {
-  return buildRenderPlan({
-    root: el(id),
-    styleOf: () => style,
-    layoutOf: () => ({ x: 0, y: 0, width, height }),
-    viewport: { width: 800, height: 600 },
-  });
+  const norm = normalizeStyle({ ...style, borderRadius: style.borderRadius, bgColor: style.backgroundColor });
+  const { radius, radiusY } = resolveBoxRadii(norm, { w: width, h: height });
+  const elliptical = radiusY.some((v, i) => v !== radius[i]);
+  const item = {
+    kind: RENDER_KIND.BOX,
+    role: 'background',
+    nodeId: id,
+    rect: [0, 0, width, height],
+    bounds: [0, 0, width, height],
+    color: norm.bgColor,
+    opacity: 1,
+    radius,
+  };
+  if (elliptical) item.radiusY = radiusY;
+  const box = {
+    nodeId: id,
+    itemIndex: 0,
+    role: 'background',
+    rect: [0, 0, width, height],
+    radius,
+    color: norm.bgColor,
+  };
+  if (elliptical) box.radiusY = radiusY;
+  return {
+    viewport: { width: 800, height: 600, dpr: 1 },
+    items: [item],
+    boxes: [box],
+  };
 }
 
 function closeArray(actual, expected, tolerance, label) {
