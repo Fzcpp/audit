@@ -110,13 +110,13 @@ function readV5Dist() {
   return fs.readFileSync(V5_CORE_DIST);
 }
 
-test('ABI 5 expected tables: core-gate 297+1=298, verify-wasm 298, caps 0x7ffffffe, cross-tool agreement', () => {
+test('ABI 5 expected tables: core-gate 321+1=322, verify-wasm 322, caps 0x7ffffffe, cross-tool agreement', () => {
   assert.deepEqual(Object.keys(ABI_PROFILES), ['5']);
-  assert.equal(EXPECTED_EXPORT_COUNT, 298);
-  assert.equal(EXPECTED_EXPORT_COUNT_V5, 298);
+  assert.equal(EXPECTED_EXPORT_COUNT, 322);
+  assert.equal(EXPECTED_EXPORT_COUNT_V5, 322);
   assert.equal(EXPECTED_EXPORTS_V5, EXPECTED_EXPORTS);
-  assert.equal(EXPECTED_EXPORTS.length, 298);
-  assert.equal(new Set(EXPECTED_EXPORTS.map((e) => e.name)).size, 298);
+  assert.equal(EXPECTED_EXPORTS.length, 322);
+  assert.equal(new Set(EXPECTED_EXPORTS.map((e) => e.name)).size, 322);
 
   const counts = {};
   for (const entry of EXPECTED_EXPORTS) counts[entry.namespace] = (counts[entry.namespace] ?? 0) + 1;
@@ -124,7 +124,7 @@ test('ABI 5 expected tables: core-gate 297+1=298, verify-wasm 298, caps 0x7fffff
     core: 2,
     arena: 7,
     layout: 54,
-    style: 77,
+    style: 101,
     render: 101,
     font: 18,
     hit: 11,
@@ -132,7 +132,7 @@ test('ABI 5 expected tables: core-gate 297+1=298, verify-wasm 298, caps 0x7fffff
     anim: 12,
     host: 1,
   });
-  assert.equal(EXPECTED_EXPORTS.filter((e) => e.kind === 'function').length, 297);
+  assert.equal(EXPECTED_EXPORTS.filter((e) => e.kind === 'function').length, 321);
   assert.equal(EXPECTED_EXPORTS.filter((e) => e.kind === 'global').length, 0);
   assert.deepEqual(
     EXPECTED_EXPORTS.filter((e) => e.kind !== 'function').map((e) => `${e.name}:${e.namespace}`),
@@ -144,8 +144,8 @@ test('ABI 5 expected tables: core-gate 297+1=298, verify-wasm 298, caps 0x7fffff
   assert.equal(ABI_PROFILES[5].capabilities, 0x7ffffffe);
   assert.equal(ABI_PROFILES[5].knownCapabilities, 0x7ffffffe);
   assert.equal(KNOWN_CAPABILITIES_V5, 0x7ffffffe);
-  assert.equal(ABI_PROFILES[5].functionCount, 297);
-  assert.equal(ABI_PROFILES[5].exportCount, 298);
+  assert.equal(ABI_PROFILES[5].functionCount, 321);
+  assert.equal(ABI_PROFILES[5].exportCount, 322);
   assert.equal(ABI_PROFILES[5].optionalExports.length, 0);
   assert.equal(resolveAbiProfile(5), ABI_PROFILES[5]);
   assert.equal(resolveAbiProfile(undefined), ABI_PROFILES[5]);
@@ -155,9 +155,9 @@ test('ABI 5 expected tables: core-gate 297+1=298, verify-wasm 298, caps 0x7fffff
 
   assert.equal(EXPECTED_ABI_VERSION_V5, 5);
   assert.equal(VERIFY_KNOWN_CAPABILITIES_V5, 0x7ffffffe);
-  assert.equal(EXPECTED_FUNCTION_EXPORTS_V5.length, 297);
-  assert.equal(VERIFY_ABI_PROFILES[5].functionCount, 297);
-  assert.equal(VERIFY_ABI_PROFILES[5].exportCount, 298);
+  assert.equal(EXPECTED_FUNCTION_EXPORTS_V5.length, 321);
+  assert.equal(VERIFY_ABI_PROFILES[5].functionCount, 321);
+  assert.equal(VERIFY_ABI_PROFILES[5].exportCount, 322);
   assert.equal(VERIFY_ABI_PROFILES[5].capabilities, 0x7ffffffe);
   assert.equal(resolveVerifyProfile(5), VERIFY_ABI_PROFILES[5]);
   assert.throws(() => resolveVerifyProfile(6), /ABI profile/);
@@ -172,9 +172,9 @@ test('ABI 5 expected tables: core-gate 297+1=298, verify-wasm 298, caps 0x7fffff
   for (const name of CORE_FUNCTION_EXPORTS_V5) {
     assert.notEqual(namespaceOf(name), 'host', `${name} must not be classified as host`);
   }
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 297);
-  assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 298);
-  assert.equal(CORE_REQUIRED_EXPORTS_V5[297], 'memory');
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 321);
+  assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 322);
+  assert.equal(CORE_REQUIRED_EXPORTS_V5[321], 'memory');
   assert.equal(resolveCoreAbiProfile(5), LOADER_ABI_PROFILES[5]);
   assert.equal(CORE_CAPABILITY_BITS_V5.KNOWN_MASK, 0x7ffffffe);
   assert.equal(CORE_KNOWN_MASK_V5, 0x7ffffffe);
@@ -187,8 +187,8 @@ test('ABI 5 verifyCoreWasm and verify-wasm CLI --abi 5 accept dist-v5 and reject
   const bytes = readV5Dist();
   const verified = verifyCoreWasm(bytes, { abi: 5 });
   assert.equal(verified.abi, 5);
-  assert.equal(verified.exportCount, 298);
-  assert.equal(verified.functionCount, 297);
+  assert.equal(verified.exportCount, 322);
+  assert.equal(verified.functionCount, 321);
   assert.equal(verified.abiVersion, 5);
   assert.equal(verified.capabilities, 0x7ffffffe);
   assert.equal(verified.optionalFunctionExports.presentCount, 0);
@@ -207,14 +207,14 @@ test('ABI 5 verifyCoreWasm and verify-wasm CLI --abi 5 accept dist-v5 and reject
     ...V5_HOST_EXPORTS,
   ];
   const v2LikeBytes = syntheticWasm({ abiVersion: 2, capabilities: 0xffe }, { exports: legacySurface });
-  assert.throws(() => verifyCoreWasm(v2LikeBytes, { abi: 5 }), /function export mismatch: expected 297, got 156/);
+  assert.throws(() => verifyCoreWasm(v2LikeBytes, { abi: 5 }), /function export mismatch: expected 321, got 156/);
 
   withTempDir('abi5-verify-cli-', (dir) => {
     const ok = runNode(VERIFY_CLI, ['--abi', '5', V5_CORE_DIST]);
     assert.equal(ok.status, 0, ok.stderr);
     const json = JSON.parse(ok.stdout);
     assert.equal(json.abi, 5);
-    assert.equal(json.exportCount, 298);
+    assert.equal(json.exportCount, 322);
     assert.equal(json.abiVersion, 5);
     assert.equal(json.capabilities, 0x7ffffffe);
 
@@ -261,7 +261,7 @@ test('ABI 5 build-wasm args and --verify-only CLI select dist-v5 without any --f
     const parsed = JSON.parse(ok.stdout);
     assert.equal(parsed.mode, 'verify-only');
     assert.equal(parsed.abi, 5);
-    assert.equal(parsed.exportCount, 298);
+    assert.equal(parsed.exportCount, 322);
     assert.equal(parsed.abiVersion, 5);
     assert.equal(parsed.capabilities, 0x7ffffffe);
 
@@ -270,13 +270,13 @@ test('ABI 5 build-wasm args and --verify-only CLI select dist-v5 without any --f
   });
 });
 
-test('ABI 5 core-gate passes synthetic 298-export abi 5 / 0x7ffffffe module and dist-v5', async () => {
+test('ABI 5 core-gate passes synthetic 322-export abi 5 / 0x7ffffffe module and dist-v5', async () => {
   const report = await evaluateCoreGate(syntheticWasm(), { abi: 5, probeAbi: true, brMode: 'off' });
   assert.equal(report.pass, true, JSON.stringify(report.failures));
   assert.deepEqual(report.failures, []);
   assert.deepEqual(report.abiProfile, { abi: 5, abiVersion: 5, capabilities: 0x7ffffffe });
-  assert.equal(report.exports.expectedCount, 298);
-  assert.equal(report.exports.actualCount, 298);
+  assert.equal(report.exports.expectedCount, 322);
+  assert.equal(report.exports.actualCount, 322);
   assert.equal(report.exports.optionalCount, 0);
   assert.deepEqual(report.exports.missing, []);
   assert.deepEqual(report.exports.extra, []);
@@ -289,7 +289,7 @@ test('ABI 5 core-gate passes synthetic 298-export abi 5 / 0x7ffffffe module and 
     host: { expected: 1, present: 1 },
     layout: { expected: 54, present: 54 },
     render: { expected: 101, present: 101 },
-    style: { expected: 77, present: 77 },
+    style: { expected: 101, present: 101 },
     svg: { expected: 15, present: 15 },
   });
   assert.deepEqual(report.abiProbe, {
@@ -301,7 +301,7 @@ test('ABI 5 core-gate passes synthetic 298-export abi 5 / 0x7ffffffe module and 
 
   const text = formatReport(report);
   assert.match(text, /abiProfile abi=5 abiVersion=5 capabilities=2147483646/);
-  assert.match(text, /exports expected=298 actual=298/);
+  assert.match(text, /exports expected=322 actual=322/);
 
   const distReport = await evaluateCoreGate(readV5Dist(), { abi: 5, probeAbi: true, brMode: 'off' });
   assert.equal(distReport.pass, true, JSON.stringify(distReport.failures));
@@ -354,7 +354,7 @@ test('ABI 5 check-core CLI and parseArgs: --abi 5 passes, retired ABI 1-4 and un
     const ok = runNode(CHECK_CORE_CLI, [v5Path, '--abi', '5', '--probe-abi', '--br-off', '--json-out', jsonOut]);
     assert.equal(ok.status, 0, `${ok.stdout}\n${ok.stderr}`);
     assert.match(ok.stdout, /abiProfile abi=5 abiVersion=5 capabilities=2147483646/);
-    assert.match(ok.stdout, /exports expected=298 actual=298/);
+    assert.match(ok.stdout, /exports expected=322 actual=322/);
     assert.match(ok.stdout, /abiProbe status=ok abiVersion=5 capabilities=2147483646/);
     const report = JSON.parse(fs.readFileSync(jsonOut, 'utf8'));
     assert.equal(report.pass, true);
