@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { createAir1RuntimeAssembly } from './helpers.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   createAssemblyFontEngine,
   firstFontFamilyName,
@@ -23,6 +25,14 @@ import {
 
 const WASM = readFontShaperWasm();
 const LATIN = buildTestTtf({ codePoints: [65, 86], advances: [600, 620] });
+const CORE_V5_BYTES = fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+const CORE_V5_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
+const UNIFIED_CORE_V5 = {
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+  capabilities: CORE_V5_INSTANCE.exports.air_core_capabilities() >>> 0,
+};
+const EMPTY_RULES_BYTES = bakeCssTextsToPrecompiledTable([]).bytes;
 
 function closeHandle(handle) {
   try {
@@ -47,6 +57,9 @@ function buildWithBackdropPass(html, setup) {
     shaperWasmBytes: WASM,
     html,
     composite: pass,
+    precompiledRules: EMPTY_RULES_BYTES,
+    unifiedCore: UNIFIED_CORE_V5,
+    renderPlanMode: 'kernel',
   });
   if (typeof setup === 'function') setup({ gl, platform, pass, handle });
   return { gl, platform, pass, handle, compositeCtxs };
@@ -77,9 +90,9 @@ test('real assembly backdrop-filter blur + createBackdropBlurPass({ gl }) render
     const plan = compositeCtxs[0].plan;
     const backdropItems = plan.items.filter((item) => item.kind === RENDER_KIND.BACKDROP_BLUR);
     assert.equal(backdropItems.length, 1);
-    assert.equal(backdropItems[0].blur, 4);
-    assert.equal(backdropItems[0].backdropBlur, 4);
+    assert.equal(backdropItems[0].extra[0], 4, 'kernel backdrop item carries blur(4px) in extra[0]');
     assert.equal(plan.backdropBlurs.length, 1);
+    assert.equal(plan.backdropBlurs[0].blur, 4);
     assert.equal(compositeCtxs[0].packed.instanceCount, plan.items.length);
 
     const stats = pass.getStats();
@@ -105,7 +118,7 @@ test('real assembly backdrop-only page renders with zero renderer draws and full
     assert.equal(decodeDrawInstances(gl).length, 0);
     assert.equal(compositeCtxs[0].plan.items.length, 1);
     assert.equal(compositeCtxs[0].plan.items[0].kind, RENDER_KIND.BACKDROP_BLUR);
-    assert.equal(compositeCtxs[0].plan.items[0].blur, 5);
+    assert.equal(compositeCtxs[0].plan.items[0].extra[0], 5, 'kernel backdrop item carries blur(5px) in extra[0]');
     assert.equal(compositeCtxs[0].packed.instanceCount, 1);
     assert.equal(pass.getStats().itemsSeen, 1);
     assert.equal(pass.getStats().applied, 1);
@@ -122,6 +135,9 @@ test('fallback raster path without fontBytes rasterizes under the first family o
     platform,
     shaperWasmBytes: WASM,
     html: '<div style="font-family: \'Arial\', \'Helvetica\', sans-serif; font-size: 20px; color: #fff; width: 200px; height: 40px">A</div>',
+    precompiledRules: EMPTY_RULES_BYTES,
+    unifiedCore: UNIFIED_CORE_V5,
+    renderPlanMode: 'kernel',
   });
   try {
     assert.equal((await handle.ready).ok, true);
@@ -149,6 +165,9 @@ test('rasterizeGlyph option receives the first family when the engine has no ope
       seen.push({ codePoint, family: font.family });
       return makeFakeGlyph(codePoint, font);
     },
+    precompiledRules: EMPTY_RULES_BYTES,
+    unifiedCore: UNIFIED_CORE_V5,
+    renderPlanMode: 'kernel',
   });
   try {
     assert.equal((await handle.ready).ok, true);
