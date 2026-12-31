@@ -485,6 +485,644 @@ export function normalizeBlendHook(gl, blend) {
 export const GROUP_LAYER_MAX_DIMENSION = 16384;
 export const GROUP_LAYER_EXTENT_ERROR_CODE = 'FBO_EXTENT_EXCEEDS_LIMIT';
 
+// ---- M524: abi-v13 group paint bounds kernel binding ----
+// `src/air-composite/group-layer.mjs` stays pure browser-safe JS (0 `node:`
+// imports); the host injects a wasm kernel binding (`{ exports, memory }` or
+// a zero-arg provider returning one, `null` clears). When a binding is
+// installed, group paint bounds / shadow outset / filter blur outset go
+// through the stateless `air_render_group_*` exports of the render kernel
+// abi-v13 profile (`crates/audit-render-plan-kernel/dist-group-bounds`) and
+// any kernel error or non-finite output fails closed with a
+// `GroupBoundsKernelError` — there is no silent JS fallback. With no binding
+// installed the pure JS math below stays unchanged (legacy behavior).
+export const GROUP_BOUNDS_KERNEL_ABI_VERSION = 1;
+export const GROUP_BOUNDS_KERNEL_IN_STRIDE_FLOATS = 8;
+export const GROUP_BOUNDS_KERNEL_OUT_STRIDE_FLOATS = 5;
+export const GROUP_BOUNDS_KERNEL_OUT_FLAG_UNION = 1;
+export const GROUP_BOUNDS_KERNEL_INSET_SENTINEL = -1;
+export const GROUP_BOUNDS_KERNEL_REQUIRED_EXPORTS = Object.freeze([
+  'air_render_group_bounds_abi_version',
+  'air_render_group_shadow_outset',
+  'air_render_group_blur_outset',
+  'air_render_group_bounds_in_stride_floats',
+  'air_render_group_bounds_out_stride_floats',
+  'air_render_group_bounds_compute',
+  'air_render_group_bounds_max_dimension',
+]);
+// The bounds compute path stages its input/output rows in wasm linear memory
+// through the base render ABI staging helper (present in the committed
+// dist-group-bounds profile). Checked fail-closed when bounds compute runs.
+export const GROUP_BOUNDS_KERNEL_STAGING_EXPORT = 'air_render_input_ensure_capacity';
+export const GROUP_BOUNDS_KERNEL_ERROR_CODE = Object.freeze({
+  INVALID_BINDING: 'GROUP_BOUNDS_KERNEL_INVALID_BINDING',
+  MISSING_EXPORT: 'GROUP_BOUNDS_KERNEL_MISSING_EXPORT',
+  ABI_MISMATCH: 'GROUP_BOUNDS_KERNEL_ABI_MISMATCH',
+  KERNEL_ERROR: 'GROUP_BOUNDS_KERNEL_ERROR',
+  NON_FINITE: 'GROUP_BOUNDS_KERNEL_NON_FINITE',
+  INVALID_STATUS: 'GROUP_BOUNDS_KERNEL_INVALID_STATUS',
+  STAGING_FAILED: 'GROUP_BOUNDS_KERNEL_STAGING_FAILED',
+  OVERFLOW_SENTINEL: 'GROUP_BOUNDS_KERNEL_OVERFLOW_SENTINEL',
+});
+
+export class GroupBoundsKernelError extends Error {
+  constructor(code, message, details = {}) {
+    super(message);
+    this.name = 'GroupBoundsKernelError';
+    this.code = code;
+    Object.assign(this, details);
+  }
+}
+
+const F32_MAX = 3.4028234663852886e38;
+const F32_EXACT_INT_LIMIT = 16777216;
+
+function nextUpF32(value) {
+  if (Number.isNaN(value) || value === Infinity) return value;
+  if (value === -Infinity) return -F32_MAX;
+  if (value === 0) return 1.401298464324817e-45;
+  const f = Math.fround(value);
+  const buf = new Float32Array(1);
+  const bits = new Uint32Array(buf.buffer);
+  buf[0] = f;
+  bits[0] = f > 0 ? bits[0] + 1 : bits[0] - 1;
+  return buf[0];
+}
+
+function nextDownF32(value) {
+  if (Number.isNaN(value) || value === -Infinity) return value;
+  if (value === Infinity) return F32_MAX;
+  if (value === 0) return -1.401298464324817e-45;
+  const f = Math.fround(value);
+  const buf = new Float32Array(1);
+  const bits = new Uint32Array(buf.buffer);
+  buf[0] = f;
+  bits[0] = f > 0 ? bits[0] - 1 : bits[0] + 1;
+  return buf[0];
+}
+
+function roundUpF32(value) {
+  const f = Math.fround(value);
+  return f < value ? nextUpF32(f) : f;
+}
+
+function roundDownF32(value) {
+  const f = Math.fround(value);
+  return f > value ? nextDownF32(f) : f;
+}
+
+// Widen a finite magnitude outward (away from zero) so a kernel f32 input
+// never under-covers the JS f64 value it was rounded from. A magnitude that
+// cannot be staged in f32 (widening would overflow to Infinity) fails closed:
+// clamping it would silently shrink a huge finite declaration.
+function widenMagnitudeF32(value, label) {
+  if (!Number.isFinite(value)) return value;
+  const widened = value >= 0 ? roundUpF32(value) : roundDownF32(value);
+  if (!Number.isFinite(widened)) {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.NON_FINITE,
+      `group bounds kernel ${label} input ${String(value)} exceeds the f32 range`,
+      { label, value },
+    );
+  }
+  return widened;
+}
+
+// Widen a positive f32 kernel reach outward by one ulp, clamped to F32_MAX
+// (nextUpF32(F32_MAX) would overflow to Infinity; F32_MAX is the largest
+// representable finite reach and already covers the JS f64 value).
+function widenOutsetResult(reach, label) {
+  if (!(reach > 0)) return reach;
+  const widened = nextUpF32(reach);
+  const out = Number.isFinite(widened) ? widened : F32_MAX;
+  if (!Number.isFinite(out)) {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.NON_FINITE,
+      `group bounds kernel ${label} widened reach is non-finite`,
+      { label, reach },
+    );
+  }
+  return out;
+}
+
+// `air_render_group_shadow_outset` / `air_render_group_blur_outset` return the
+// `GROUP_LAYER_MAX_DIMENSION` (16384) sentinel when an input is non-finite, the
+// f64 reach is non-finite, or `out_f32(reach)` is non-finite (f32 overflow) —
+// see `crates/audit-render-plan-kernel/src/group_bounds.rs` (`shadow_outset` /
+// `blur_outset`: `if out.is_finite() { out } else { GROUP_BOUNDS_MAX_DIMENSION }`).
+// A genuine finite reach whose f32 rounding is exactly 16384 is returned
+// unclamped. The expected kernel reach MUST be computed from the widened f32
+// inputs actually passed to the export (mirroring the Rust formula exactly):
+// inputs are widened outward to f32, so the kernel reach can legitimately round
+// to 16384 when the JS reach sits in the last f32 ULP below 16384.
+function assertKernelOutsetNotOverflowSentinel(raw, expectedKernelReach, label) {
+  if (raw !== GROUP_LAYER_MAX_DIMENSION) return;
+  if (Number.isFinite(expectedKernelReach)
+    && Math.fround(expectedKernelReach) === GROUP_LAYER_MAX_DIMENSION) {
+    return;
+  }
+  throw groupBoundsKernelError(
+    GROUP_BOUNDS_KERNEL_ERROR_CODE.OVERFLOW_SENTINEL,
+    `${label} returned the ${GROUP_LAYER_MAX_DIMENSION} overflow sentinel for widened-input f64 reach ${String(expectedKernelReach)}`,
+    { label, expectedKernelReach, sentinel: GROUP_LAYER_MAX_DIMENSION },
+  );
+}
+
+function groupBoundsKernelError(code, message, details) {
+  return new GroupBoundsKernelError(code, message, details);
+}
+
+const VALIDATED_GROUP_BOUNDS_KERNELS = new WeakMap();
+
+function isGroupBoundsKernelBinding(value) {
+  return Boolean(value) && typeof value === 'object'
+    && Boolean(value.exports) && typeof value.exports === 'object';
+}
+
+// Validate a binding against the abi-v13 group bounds surface. Fail-closed
+// typed errors: a partial or mismatched kernel is rejected, never degraded
+// to the JS path.
+function validateGroupBoundsKernelBinding(binding) {
+  const cached = VALIDATED_GROUP_BOUNDS_KERNELS.get(binding);
+  if (cached !== undefined) return cached;
+  if (!isGroupBoundsKernelBinding(binding)) {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.INVALID_BINDING,
+      'group bounds kernel binding must be { exports, memory }',
+    );
+  }
+  const exportsObj = binding.exports;
+  for (const name of GROUP_BOUNDS_KERNEL_REQUIRED_EXPORTS) {
+    if (typeof exportsObj[name] !== 'function') {
+      throw groupBoundsKernelError(
+        GROUP_BOUNDS_KERNEL_ERROR_CODE.MISSING_EXPORT,
+        `group bounds kernel binding is missing export ${name}`,
+        { exportName: name },
+      );
+    }
+  }
+  const memory = binding.memory !== undefined && binding.memory !== null
+    ? binding.memory
+    : exportsObj.memory;
+  if (!memory || typeof memory !== 'object' || typeof memory.buffer !== 'object') {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.INVALID_BINDING,
+      'group bounds kernel binding is missing wasm memory',
+    );
+  }
+  let abiVersion;
+  let inStride;
+  let outStride;
+  try {
+    abiVersion = exportsObj.air_render_group_bounds_abi_version() >>> 0;
+    inStride = exportsObj.air_render_group_bounds_in_stride_floats() >>> 0;
+    outStride = exportsObj.air_render_group_bounds_out_stride_floats() >>> 0;
+  } catch (err) {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.KERNEL_ERROR,
+      `group bounds kernel probe threw: ${err && err.message ? err.message : String(err)}`,
+      { cause: err },
+    );
+  }
+  if (abiVersion !== GROUP_BOUNDS_KERNEL_ABI_VERSION
+    || inStride !== GROUP_BOUNDS_KERNEL_IN_STRIDE_FLOATS
+    || outStride !== GROUP_BOUNDS_KERNEL_OUT_STRIDE_FLOATS) {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.ABI_MISMATCH,
+      `group bounds kernel ABI mismatch: version ${abiVersion}, strides ${inStride}/${outStride}`,
+      { abiVersion, inStride, outStride },
+    );
+  }
+  const resolved = { exports: exportsObj, memory };
+  VALIDATED_GROUP_BOUNDS_KERNELS.set(binding, resolved);
+  VALIDATED_GROUP_BOUNDS_KERNELS.set(resolved, resolved);
+  return resolved;
+}
+
+let moduleGroupBoundsKernel = null;
+let moduleGroupBoundsKernelResolved = null;
+let moduleGroupBoundsKernelBinding = null;
+let moduleGroupBoundsKernelError = null;
+
+/**
+ * Install (or clear with `null`) the process-wide group bounds kernel
+ * binding used by `shadowOutsetFor` / `filterBlurOutset` /
+ * `parseShadowOutset` / `computeGroupPaintBounds` and the `beginGroup` hot
+ * path. Accepts a `{ exports, memory }` binding or a zero-arg provider
+ * returning one; validation is lazy (thrown on first kernel-backed call) so
+ * a host can install the provider before its wasm instance exists. Passing
+ * `null` restores the pure JS path.
+ */
+export function setGroupBoundsKernel(provider) {
+  moduleGroupBoundsKernel = (typeof provider === 'function'
+    || (provider !== null && typeof provider === 'object'))
+    ? provider
+    : null;
+  moduleGroupBoundsKernelResolved = null;
+  moduleGroupBoundsKernelBinding = null;
+  moduleGroupBoundsKernelError = null;
+  return moduleGroupBoundsKernel;
+}
+
+export function getGroupBoundsKernel() {
+  return moduleGroupBoundsKernel;
+}
+
+export function clearGroupBoundsKernel() {
+  return setGroupBoundsKernel(null);
+}
+
+// Resolve the active kernel binding: an explicit `{ groupBoundsKernel }` option
+// wins over the module provider. `{ groupBoundsKernel: null }` (or
+// `undefined`) explicitly disables the module provider for that call and
+// forces the pure JS path; an absent key falls through to the module
+// provider. Returns `null` when no kernel is active; throws a typed
+// GroupBoundsKernelError when an installed provider/binding is unusable
+// (fail-closed — never silently degrades to the JS math).
+function resolveGroupBoundsKernel(explicit) {
+  if (explicit !== undefined) {
+    if (explicit === null) return null;
+    if (explicit === moduleGroupBoundsKernelResolved && moduleGroupBoundsKernelBinding) {
+      return moduleGroupBoundsKernelBinding;
+    }
+    return validateGroupBoundsKernelBinding(explicit);
+  }
+  const provider = moduleGroupBoundsKernel;
+  if (provider === null || provider === undefined) return null;
+  if (provider === moduleGroupBoundsKernelResolved) {
+    if (moduleGroupBoundsKernelError) throw moduleGroupBoundsKernelError;
+    return moduleGroupBoundsKernelBinding;
+  }
+  moduleGroupBoundsKernelResolved = null;
+  moduleGroupBoundsKernelBinding = null;
+  moduleGroupBoundsKernelError = null;
+  let source = provider;
+  if (typeof provider === 'function') {
+    try {
+      source = provider();
+    } catch (err) {
+      moduleGroupBoundsKernelError = groupBoundsKernelError(
+        GROUP_BOUNDS_KERNEL_ERROR_CODE.KERNEL_ERROR,
+        `group bounds kernel provider threw: ${err && err.message ? err.message : String(err)}`,
+        { cause: err },
+      );
+      throw moduleGroupBoundsKernelError;
+    }
+    if (source === null || source === undefined) return null;
+  }
+  let binding;
+  try {
+    binding = validateGroupBoundsKernelBinding(source);
+  } catch (err) {
+    moduleGroupBoundsKernelError = err;
+    throw err;
+  }
+  moduleGroupBoundsKernelResolved = provider;
+  moduleGroupBoundsKernelBinding = binding;
+  return binding;
+}
+
+function assertFiniteKernelResult(value, label) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.NON_FINITE,
+      `group bounds kernel ${label} returned non-finite ${String(value)}`,
+      { label, value },
+    );
+  }
+  return n;
+}
+
+function callKernelExport(binding, name, args, label) {
+  let raw;
+  try {
+    raw = binding.exports[name](...args);
+  } catch (err) {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.KERNEL_ERROR,
+      `${label} threw: ${err && err.message ? err.message : String(err)}`,
+      { cause: err, exportName: name },
+    );
+  }
+  return raw;
+}
+
+// One shadow layer's outward-safe outset through
+// `air_render_group_shadow_outset`. Inputs are widened outward to f32 so the
+// kernel f64 math sees at least the JS f64 magnitudes, and the f32 return is
+// widened by one ulp (`nextUpF32`, clamped to F32_MAX) so a kernel-rounded
+// reach never shrinks below the JS f64 `shadowOutsetFor` reach. The kernel's
+// 16384 overflow sentinel is distinguished from a genuine f32-16384 reach and
+// fails closed. `insetFlag != 0` maps the kernel `-1` skip sentinel to 0 (JS
+// inset outset).
+function kernelShadowOutset(binding, { offsetX, offsetY, blur, spread }, insetFlag) {
+  const kDx = widenMagnitudeF32(offsetX, 'shadowOutsetFor.offsetX');
+  const kDy = widenMagnitudeF32(offsetY, 'shadowOutsetFor.offsetY');
+  const kBlur = widenMagnitudeF32(blur, 'shadowOutsetFor.blur');
+  const kSpread = widenMagnitudeF32(spread, 'shadowOutsetFor.spread');
+  const raw = callKernelExport(
+    binding,
+    'air_render_group_shadow_outset',
+    [kDx, kDy, kBlur, kSpread, insetFlag >>> 0],
+    'air_render_group_shadow_outset',
+  );
+  const reach = assertFiniteKernelResult(raw, 'air_render_group_shadow_outset');
+  if (insetFlag !== 0) {
+    if (reach !== GROUP_BOUNDS_KERNEL_INSET_SENTINEL) {
+      throw groupBoundsKernelError(
+        GROUP_BOUNDS_KERNEL_ERROR_CODE.INVALID_STATUS,
+        `air_render_group_shadow_outset inset sentinel mismatch: got ${String(raw)}`,
+        { value: raw },
+      );
+    }
+    return 0;
+  }
+  // Mirror `group_bounds::shadow_outset` on the widened f32 inputs actually
+  // passed to the kernel: `(3 * max(0, blur)) / 2 + |spread| + hypot(dx, dy)`
+  // in f64 (the kernel widens each f32 input back to f64).
+  const expectedKernelReach = (3 * Math.max(0, kBlur)) / 2
+    + Math.abs(kSpread) + Math.hypot(kDx, kDy);
+  assertKernelOutsetNotOverflowSentinel(reach, expectedKernelReach, 'air_render_group_shadow_outset');
+  return widenOutsetResult(reach, 'air_render_group_shadow_outset');
+}
+
+// `blur()` filter reach through `air_render_group_blur_outset`, widened
+// outward by one f32 ulp (clamped to F32_MAX) like `kernelShadowOutset`, with
+// the same 16384 overflow-sentinel distinction.
+function kernelBlurOutset(binding, blur) {
+  const kBlur = widenMagnitudeF32(blur, 'filterBlurOutset.blur');
+  const raw = callKernelExport(
+    binding,
+    'air_render_group_blur_outset',
+    [kBlur],
+    'air_render_group_blur_outset',
+  );
+  const reach = assertFiniteKernelResult(raw, 'air_render_group_blur_outset');
+  // Mirror `group_bounds::blur_outset` on the widened f32 input actually
+  // passed to the kernel: `(3 * max(0, blur)) / 2` in f64.
+  const expectedKernelReach = (3 * Math.max(0, kBlur)) / 2;
+  assertKernelOutsetNotOverflowSentinel(reach, expectedKernelReach, 'air_render_group_blur_outset');
+  return widenOutsetResult(reach, 'air_render_group_blur_outset');
+}
+
+// Outward-safe f32 staging of one JS rect: floor-direction for the min corner
+// and ceil-direction for the max corner, so the kernel union can only expand.
+// A rect that cannot be represented in f32 (staging would overflow to
+// Infinity and the kernel would skip the row as unreadable) fails closed.
+function stageBoundsRectOutward(rect) {
+  const xLo = roundDownF32(rect.x);
+  const yLo = roundDownF32(rect.y);
+  const xHi = roundUpF32(rect.x + rect.width);
+  const yHi = roundUpF32(rect.y + rect.height);
+  const staged = [xLo, yLo, roundUpF32(xHi - xLo), roundUpF32(yHi - yLo)];
+  if (!staged.every(Number.isFinite)) {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.NON_FINITE,
+      `group bounds kernel rect [${rect.x}, ${rect.y}, ${rect.width}, ${rect.height}] exceeds the f32 range`,
+      { rect },
+    );
+  }
+  return staged;
+}
+
+// Inclusive f64 interval of all values a rounded f32 kernel field could have
+// come from (the field is an integer rounded to nearest f32 by the kernel).
+// Values below 2^24 are exact integers. Above it the interval is bounded by
+// the midpoints to the neighbouring f32 values; a saturated field yields the
+// full f32 range. Non-finite fields return null (caller fails closed).
+function boundsFieldInterval(value) {
+  if (!Number.isFinite(value)) return null;
+  if (Math.abs(value) < F32_EXACT_INT_LIMIT) return [value, value];
+  const down = nextDownF32(value);
+  const up = nextUpF32(value);
+  const lo = Number.isFinite(down) ? (value + down) / 2 : -F32_MAX;
+  const hi = Number.isFinite(up) ? (value + up) / 2 : F32_MAX;
+  return [lo, hi];
+}
+
+// Decode the kernel's 4-f32 row `[x, y, width, height]` into outward-safe JS
+// integer edges. The kernel stores each field rounded to nearest f32, so the
+// true integer edges `ix0`/`ix1`/`iy0`/`iy1` sit somewhere in the field
+// intervals. `ix0` is an integer in `[x.lo, x.hi]` -> the smallest possible
+// left edge is `ceil(x.lo)`; `ix1 = ix0 + iw` is an integer in
+// `[x.lo + w.lo, x.hi + w.hi]` -> the largest possible right edge is
+// `floor(x.hi + w.hi)`. The returned rect therefore NEVER under-covers the
+// kernel's exact f64 union (and thus the JS f64 bounds), including for
+// |coord| >= 2^24 where rounding the four fields independently lets the right
+// edge shrink by up to one f32 ULP (64 px at 1e9). Width/height are derived
+// from the decoded edges (`x1 - x0` / `y1 - y0`); all four are exact integers
+// below 2^53.
+function decodeBoundsRowEdges(out) {
+  const xi = boundsFieldInterval(out[0]);
+  const yi = boundsFieldInterval(out[1]);
+  const wi = boundsFieldInterval(out[2]);
+  const hi = boundsFieldInterval(out[3]);
+  if (!xi || !yi || !wi || !hi) {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.NON_FINITE,
+      'air_render_group_bounds_compute returned a non-finite bounds field',
+      { out: Array.from(out) },
+    );
+  }
+  const x0 = Math.ceil(xi[0]);
+  const y0 = Math.ceil(yi[0]);
+  const x1 = Math.floor(xi[1] + wi[1]);
+  const y1 = Math.floor(yi[1] + hi[1]);
+  if (![x0, y0, x1, y1].every(Number.isFinite)) {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.NON_FINITE,
+      'air_render_group_bounds_compute decoded edges are non-finite',
+      { out: Array.from(out) },
+    );
+  }
+  if (!(x1 > x0 && y1 > y0)) return null;
+  return { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+}
+
+// Mirrors the kernel's exact f64 union over the staged 8-f32 rows (same
+// `normalize_rect` + `grow` + union semantics as `group_bounds.rs`), returning
+// the raw f64 union corners. Used to disambiguate the kernel's EMPTY status
+// (genuinely empty vs f32 output overflow) and as an under-coverage safety net
+// on the decoded output.
+function mirrorUnionFromStaged(inFloats, rowCount, inStride) {
+  const row = (r, c) => inFloats[r * inStride + c];
+  const norm = (x, y, w, h) => {
+    if (![x, y, w, h].every(Number.isFinite) || w < 0 || h < 0) return null;
+    return [x, y, w, h];
+  };
+  const base = norm(row(0, 0), row(0, 1), row(0, 2), row(0, 3));
+  if (!base || row(0, 7) !== 1) {
+    return { x0: NaN, y0: NaN, x1: NaN, y1: NaN, empty: true };
+  }
+  let [x0, y0, x1, y1] = [base[0], base[1], base[0] + base[2], base[1] + base[3]];
+  for (let r = 1; r < rowCount; r += 1) {
+    if (row(r, 7) === 0) continue;
+    const rect = norm(row(r, 0), row(r, 1), row(r, 2), row(r, 3));
+    if (!rect) continue;
+    const [rx, ry, rw, rh] = rect;
+    for (let c = 4; c <= 6; c += 1) {
+      const g = row(r, c);
+      if (!Number.isFinite(g) || g <= 0) continue;
+      x0 = Math.min(x0, rx - g);
+      y0 = Math.min(y0, ry - g);
+      x1 = Math.max(x1, rx + rw + g);
+      y1 = Math.max(y1, ry + rh + g);
+    }
+    x0 = Math.min(x0, rx);
+    y0 = Math.min(y0, ry);
+    x1 = Math.max(x1, rx + rw);
+    y1 = Math.max(y1, ry + rh);
+  }
+  return { x0, y0, x1, y1, empty: false };
+}
+
+// Bounds union through `air_render_group_bounds_compute` (abi-v13). Rows are
+// staged as f32 in wasm linear memory via the base render ABI staging helper;
+// every view is re-created AFTER the ensure_capacity call (never cached across
+// memory.grow). Returns the JS-shaped rect, or `null` when the kernel reports
+// the empty status. Any kernel error / unexpected status / non-finite output
+// throws GroupBoundsKernelError (fail-closed).
+function kernelBoundsCompute(binding, base, childRows) {
+  const stagingName = GROUP_BOUNDS_KERNEL_STAGING_EXPORT;
+  if (typeof binding.exports[stagingName] !== 'function') {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.MISSING_EXPORT,
+      `group bounds kernel binding is missing export ${stagingName}`,
+      { exportName: stagingName },
+    );
+  }
+  const inStride = GROUP_BOUNDS_KERNEL_IN_STRIDE_FLOATS;
+  const outStride = GROUP_BOUNDS_KERNEL_OUT_STRIDE_FLOATS;
+  const rowCount = 1 + childRows.length;
+  const inFloats = new Float32Array(rowCount * inStride);
+  const baseStage = stageBoundsRectOutward(base);
+  inFloats[0] = baseStage[0];
+  inFloats[1] = baseStage[1];
+  inFloats[2] = baseStage[2];
+  inFloats[3] = baseStage[3];
+  inFloats[4] = 0;
+  inFloats[5] = 0;
+  inFloats[6] = 0;
+  inFloats[7] = 1;
+  for (let i = 0; i < childRows.length; i += 1) {
+    const row = childRows[i];
+    const off = (i + 1) * inStride;
+    inFloats[off] = row[0];
+    inFloats[off + 1] = row[1];
+    inFloats[off + 2] = row[2];
+    inFloats[off + 3] = row[3];
+    inFloats[off + 4] = row[4];
+    inFloats[off + 5] = row[5];
+    inFloats[off + 6] = row[6];
+    inFloats[off + 7] = 1;
+  }
+  const inBytes = inFloats.length * 4;
+  const outOffset = (inBytes + 7) & ~7;
+  const totalBytes = outOffset + outStride * 4;
+  let basePtr = 0;
+  try {
+    basePtr = binding.exports[stagingName](totalBytes) >>> 0;
+  } catch (err) {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.KERNEL_ERROR,
+      `${stagingName} threw: ${err && err.message ? err.message : String(err)}`,
+      { cause: err, exportName: stagingName },
+    );
+  }
+  if (basePtr === 0) {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.STAGING_FAILED,
+      `${stagingName} returned a null staging pointer for ${totalBytes} bytes`,
+      { bytes: totalBytes },
+    );
+  }
+  // Fresh views AFTER ensure_capacity: never cache a view across memory.grow.
+  const buffer = binding.memory.buffer;
+  if (!buffer || typeof buffer.byteLength !== 'number' || basePtr + totalBytes > buffer.byteLength) {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.STAGING_FAILED,
+      `${stagingName} staging span [${basePtr}, ${basePtr + totalBytes}) exceeds wasm memory ${buffer ? buffer.byteLength : 0}`,
+      { basePtr, totalBytes },
+    );
+  }
+  new Float32Array(buffer, basePtr, inFloats.length).set(inFloats);
+  const outPtr = basePtr + outOffset;
+  new Float32Array(buffer, outPtr, outStride).fill(7);
+  const status = callKernelExport(
+    binding,
+    'air_render_group_bounds_compute',
+    [basePtr, rowCount, outPtr],
+    'air_render_group_bounds_compute',
+  ) >>> 0;
+  const out = new Float32Array(binding.memory.buffer, outPtr, outStride);
+  if (status === 1) {
+    // The kernel returns EMPTY both for a genuinely empty/degenerate union and
+    // when its f32 output overflows (`out_f32` -> Infinity -> cleared row).
+    // Mirror the kernel's exact f64 union over the staged f32 rows to tell
+    // them apart: a non-empty finite union that the kernel could not encode
+    // means the huge finite geometry overflowed f32 and must fail closed
+    // instead of silently collapsing to a small base rect.
+    const mirror = mirrorUnionFromStaged(inFloats, rowCount, inStride);
+    if (![mirror.x0, mirror.y0, mirror.x1, mirror.y1].every(Number.isFinite)) {
+      throw groupBoundsKernelError(
+        GROUP_BOUNDS_KERNEL_ERROR_CODE.NON_FINITE,
+        'air_render_group_bounds_compute union is non-finite in f64',
+        { union: mirror },
+      );
+    }
+    if (mirror.x1 > mirror.x0 && mirror.y1 > mirror.y0) {
+      throw groupBoundsKernelError(
+        GROUP_BOUNDS_KERNEL_ERROR_CODE.OVERFLOW_SENTINEL,
+        `air_render_group_bounds_compute reported EMPTY for a non-empty union [${mirror.x0}, ${mirror.y0}, ${mirror.x1}, ${mirror.y1}] (f32 output overflow)`,
+        { union: mirror },
+      );
+    }
+    return null;
+  }
+  if (status !== 0) {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.INVALID_STATUS,
+      `air_render_group_bounds_compute returned status ${status}`,
+      { status, out: Array.from(out) },
+    );
+  }
+  if (out[4] !== GROUP_BOUNDS_KERNEL_OUT_FLAG_UNION) {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.INVALID_STATUS,
+      `air_render_group_bounds_compute union flag mismatch: got ${String(out[4])}`,
+      { flags: out[4] },
+    );
+  }
+  const x = assertFiniteKernelResult(out[0], 'air_render_group_bounds_compute.x');
+  const y = assertFiniteKernelResult(out[1], 'air_render_group_bounds_compute.y');
+  const width = assertFiniteKernelResult(out[2], 'air_render_group_bounds_compute.width');
+  const height = assertFiniteKernelResult(out[3], 'air_render_group_bounds_compute.height');
+  if (!(width > 0 && height > 0)) return null;
+  const decoded = decodeBoundsRowEdges(out);
+  if (decoded === null) return null;
+  // Safety net: the decoded rect must cover the exact f64 union of the staged
+  // rows (the same computation the kernel performs). A kernel output that
+  // under-covers it is a contract violation and fails closed.
+  const mirror = mirrorUnionFromStaged(inFloats, rowCount, inStride);
+  if (![mirror.x0, mirror.y0, mirror.x1, mirror.y1].every(Number.isFinite)) {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.NON_FINITE,
+      'air_render_group_bounds_compute union is non-finite in f64',
+      { union: mirror },
+    );
+  }
+  if (decoded.x > Math.floor(mirror.x0) || decoded.y > Math.floor(mirror.y0)
+    || decoded.x + decoded.width < Math.ceil(mirror.x1)
+    || decoded.y + decoded.height < Math.ceil(mirror.y1)) {
+    throw groupBoundsKernelError(
+      GROUP_BOUNDS_KERNEL_ERROR_CODE.INVALID_STATUS,
+      `air_render_group_bounds_compute output [${decoded.x}, ${decoded.y}, ${decoded.width}, ${decoded.height}] under-covers the staged union [${mirror.x0}, ${mirror.y0}, ${mirror.x1}, ${mirror.y1}]`,
+      { decoded, union: mirror },
+    );
+  }
+  return decoded;
+}
+
 function finiteOrZero(value) {
   const n = Number(value);
   return Number.isFinite(n) ? n : 0;
@@ -505,16 +1143,32 @@ function parseCssPxLength(token) {
 // `3 * sigma` with sigma = blur/2, matching filter-exec's blur reach.
 // Non-finite geometry reads as zero so a hostile declaration cannot poison
 // the union bounds with NaN/Infinity.
-export function shadowOutsetFor({ offsetX = 0, offsetY = 0, blur = 0, spread = 0 } = {}) {
+// M524: when a group bounds kernel binding is installed (setGroupBoundsKernel
+// or the optional second `{ groupBoundsKernel }` option), the reach comes
+// from `air_render_group_shadow_outset` (f64 math inside the kernel, f32
+// return widened by one ulp so a kernel-rounded outset never under-covers the
+// JS f64 reach). `{ groupBoundsKernel: null }` explicitly forces the pure JS
+// path for that call. Kernel errors / non-finite outputs / overflow sentinels
+// throw GroupBoundsKernelError (fail-closed, no silent JS fallback).
+export function shadowOutsetFor({ offsetX = 0, offsetY = 0, blur = 0, spread = 0 } = {}, options = {}) {
+  const binding = resolveGroupBoundsKernel(options && options.groupBoundsKernel);
   const dx = finiteOrZero(offsetX);
   const dy = finiteOrZero(offsetY);
   const b = Math.max(0, finiteOrZero(blur));
-  const reach = (3 * b) / 2 + Math.abs(finiteOrZero(spread)) + Math.hypot(dx, dy);
+  const s = finiteOrZero(spread);
+  if (binding !== null) {
+    return kernelShadowOutset(binding, { offsetX: dx, offsetY: dy, blur: b, spread: s }, 0);
+  }
+  const reach = (3 * b) / 2 + Math.abs(s) + Math.hypot(dx, dy);
   return Number.isFinite(reach) ? reach : GROUP_LAYER_MAX_DIMENSION;
 }
 
-export function filterBlurOutset(blur) {
+export function filterBlurOutset(blur, options = {}) {
+  const binding = resolveGroupBoundsKernel(options && options.groupBoundsKernel);
   const b = Math.max(0, finiteOrZero(blur));
+  if (binding !== null) {
+    return kernelBlurOutset(binding, b);
+  }
   const reach = (3 * b) / 2;
   return Number.isFinite(reach) ? reach : GROUP_LAYER_MAX_DIMENSION;
 }
@@ -604,18 +1258,48 @@ export function parseShadowOutsetInput(value) {
 // M1461: CSS strings (including comma-separated lists) parse through the
 // canonical air-style `parseShadowList`; each non-inset layer contributes its
 // outset and the list reduces by max reach.
-export function parseShadowOutset(value, { boxShadow = false } = {}) {
-  if (boxShadow && value !== null && typeof value === 'object' && safeField(value, 'inset')) return 0;
+export function parseShadowOutset(value, { boxShadow = false, groupBoundsKernel } = {}) {
+  const binding = resolveGroupBoundsKernel(groupBoundsKernel);
+  return parseShadowOutsetWithBinding(binding, value, boxShadow);
+}
+
+// Binding-explicit core of `parseShadowOutset`: `binding` is either a
+// validated kernel binding or `null` (pure JS, module provider never
+// consulted). Callers that resolved `{ groupBoundsKernel: null }` pass `null`
+// so the pure-JS branch cannot fall back to the ambient module provider.
+function parseShadowOutsetWithBinding(binding, value, boxShadow) {
+  if (boxShadow && value !== null && typeof value === 'object' && safeField(value, 'inset')) {
+    if (binding !== null) {
+      let parsed = null;
+      try {
+        parsed = parseShadowOutsetInput(value);
+      } catch {
+        parsed = null;
+      }
+      if (parsed) {
+        // Exercise the kernel inset path (`inset_flag = 1` -> `-1` skip
+        // sentinel -> 0 outset) so an installed kernel is actually used.
+        kernelShadowOutset(binding, parsed, 1);
+      }
+    }
+    return 0;
+  }
   if (typeof value !== 'string') {
     const parsed = parseShadowOutsetInput(value);
-    return parsed ? shadowOutsetFor(parsed) : 0;
+    if (!parsed) return 0;
+    return binding !== null
+      ? kernelShadowOutset(binding, parsed, 0)
+      : shadowOutsetFor(parsed, { groupBoundsKernel: null });
   }
   const layers = parseShadowStringLayers(value);
   if (!layers) return 0;
   let best = 0;
   for (const layer of layers) {
-    if (boxShadow && layer.inset === true) continue;
-    const reach = shadowOutsetFor(shadowGeometryFromCanonicalLayer(layer));
+    const geom = shadowGeometryFromCanonicalLayer(layer);
+    const inset = boxShadow && layer.inset === true;
+    const reach = binding !== null
+      ? kernelShadowOutset(binding, geom, inset ? 1 : 0)
+      : (inset ? 0 : shadowOutsetFor(geom, { groupBoundsKernel: null }));
     if (reach > best) best = reach;
   }
   return best;
@@ -676,9 +1360,21 @@ function tokenizeFilterFunctions(source) {
 // this exact desired rect against the effective device/pool limit and fails
 // closed with RenderContractError instead of truncating the painted window
 // (blueprint §4.3). Empty/all-unreadable input yields null.
-function computeDesiredGroupPaintBounds(contentRect, children = []) {
+function computeDesiredGroupPaintBounds(contentRect, children = [], options = {}) {
+  const binding = resolveGroupBoundsKernel(options && options.groupBoundsKernel);
+  return computeDesiredGroupPaintBoundsWithBinding(binding, contentRect, children);
+}
+
+// Binding-explicit core of `computeDesiredGroupPaintBounds`: `binding` is a
+// validated kernel binding or `null` (pure JS). The pure-JS branch never
+// re-consults the module provider, so `{ groupBoundsKernel: null }` really
+// disables an ambient binding for that call.
+function computeDesiredGroupPaintBoundsWithBinding(binding, contentRect, children = []) {
   const base = normalizePaintRect(contentRect);
   if (!base) return null;
+  if (binding !== null) {
+    return computeDesiredGroupPaintBoundsViaKernel(binding, base, children);
+  }
   let x0 = base.x;
   let y0 = base.y;
   let x1 = base.x + base.width;
@@ -695,9 +1391,9 @@ function computeDesiredGroupPaintBounds(contentRect, children = []) {
       y1 = Math.max(y1, rect.y + rect.height + g);
     };
     try {
-      grow(shadowListOutset(safeField(child, 'boxShadow'), { boxShadow: true }));
-      grow(shadowListOutset(safeField(child, 'textShadow')));
-      for (const outset of filterOutsetsFor(child)) grow(outset);
+      grow(shadowListOutsetWithBinding(null, safeField(child, 'boxShadow'), { boxShadow: true }));
+      grow(shadowListOutsetWithBinding(null, safeField(child, 'textShadow'), {}));
+      for (const outset of filterOutsetsForWithBinding(null, child)) grow(outset);
     } catch {
       // Hostile child descriptors contribute only the base rects.
     }
@@ -715,16 +1411,59 @@ function computeDesiredGroupPaintBounds(contentRect, children = []) {
   return { x: ix0, y: iy0, width: ix1 - ix0, height: iy1 - iy0 };
 }
 
+// M524: kernel-backed desired bounds. Each readable child contributes one
+// 8-f32 kernel row: its outward-staged rect plus the max box-shadow /
+// text-shadow / filter outset columns evaluated through the kernel outset
+// exports. An inset box-shadow uses the kernel inset sentinel (`-1`), which
+// the kernel `grow` guard skips exactly like JS 0. Hostile child descriptors
+// contribute only their base rect, matching the JS catch. Kernel errors and
+// non-finite kernel outputs throw GroupBoundsKernelError (fail-closed).
+function computeDesiredGroupPaintBoundsViaKernel(binding, base, children) {
+  const list = Array.isArray(children) ? children : (children === null || children === undefined ? [] : [children]);
+  const childRows = [];
+  for (const child of list) {
+    const rect = normalizePaintRect(child);
+    if (!rect) continue;
+    const staged = stageBoundsRectOutward(rect);
+    let boxOutset = 0;
+    let textOutset = 0;
+    let filterOutset = 0;
+    try {
+      const boxRaw = safeField(child, 'boxShadow');
+      if (boxRaw !== undefined && boxRaw !== null) {
+        boxOutset = shadowListOutsetWithBinding(binding, boxRaw, { boxShadow: true });
+      }
+      const textRaw = safeField(child, 'textShadow');
+      if (textRaw !== undefined && textRaw !== null) {
+        textOutset = shadowListOutsetWithBinding(binding, textRaw, { boxShadow: false });
+      }
+      for (const outset of filterOutsetsForWithBinding(binding, child)) {
+        if (Number.isFinite(outset) && outset > filterOutset) filterOutset = outset;
+      }
+    } catch (err) {
+      if (err instanceof GroupBoundsKernelError) throw err;
+      boxOutset = 0;
+      textOutset = 0;
+      filterOutset = 0;
+    }
+    childRows.push([
+      staged[0], staged[1], staged[2], staged[3],
+      boxOutset, textOutset, filterOutset, 1,
+    ]);
+  }
+  return kernelBoundsCompute(binding, base, childRows);
+}
+
 // M1045 pure-geometry helper retained for standalone callers/tests: same
 // union as `computeDesiredGroupPaintBounds`, capped to
 // GROUP_LAYER_MAX_DIMENSION per axis with a midpoint-anchored window so a
 // huge symmetric reach splits the leftover budget between both sides. The
 // rendering path (`beginGroup`) does NOT use this cap: it throws
 // RenderContractError(FBO_EXTENT_EXCEEDS_LIMIT) on overflow instead.
-export function computeGroupPaintBounds(contentRect, children = []) {
+export function computeGroupPaintBounds(contentRect, children = [], options = {}) {
   const base = normalizePaintRect(contentRect);
   if (!base) return null;
-  const desired = computeDesiredGroupPaintBounds(contentRect, children);
+  const desired = computeDesiredGroupPaintBounds(contentRect, children, options);
   if (!desired) return null;
   const max = GROUP_LAYER_MAX_DIMENSION;
   const fitAxis = (lo, hi, bLo, bSize) => {
@@ -866,9 +1605,17 @@ function normalizePaintRect(value) {
 }
 
 function filterOutsetsFor(child) {
+  return filterOutsetsForWithBinding(resolveGroupBoundsKernel(undefined), child);
+}
+
+function filterOutsetsForWithBinding(binding, child) {
   const outsets = [];
   const filter = safeField(child, 'filter');
   if (filter === null || filter === undefined) return outsets;
+  const blurReach = (b) => (binding !== null
+    ? kernelBlurOutset(binding, b)
+    : filterBlurOutset(b, { groupBoundsKernel: null }));
+  const shadowReach = (value, boxShadow) => parseShadowOutsetWithBinding(binding, value, boxShadow);
   const walk = (fn) => {
     if (!fn || typeof fn !== 'object') return;
     let name;
@@ -881,9 +1628,9 @@ function filterOutsetsFor(child) {
     const key = name.trim().toLowerCase();
     if (key === 'blur') {
       const b = parseCssPxLength(safeField(fn, 'value'));
-      if (b !== null) outsets.push(filterBlurOutset(b));
+      if (b !== null) outsets.push(blurReach(b));
     } else if (key === 'drop-shadow' || key === 'drop_shadow' || key === 'dropshadow') {
-      const reach = parseShadowOutset(safeField(fn, 'value'));
+      const reach = shadowReach(safeField(fn, 'value'), false);
       if (reach > 0) outsets.push(reach);
     }
   };
@@ -901,7 +1648,7 @@ function filterOutsetsFor(child) {
     const shadows = safeField(filter, 'shadows');
     if (Array.isArray(shadows)) {
       for (const shadow of shadows) {
-        const reach = parseShadowOutset(shadow);
+        const reach = shadowReach(shadow, false);
         if (reach > 0) outsets.push(reach);
       }
     }
@@ -909,7 +1656,7 @@ function filterOutsetsFor(child) {
     if (blurPx !== undefined && blurPx !== null) {
       const b = parseCssPxLength(blurPx);
       if (b !== null && b > 0 && !(Array.isArray(fns) && fns.some((fn) => fn && typeof fn === 'object' && String(safeField(fn, 'name') || '').trim().toLowerCase() === 'blur'))) {
-        outsets.push(filterBlurOutset(b));
+        outsets.push(blurReach(b));
       }
     }
   }
@@ -924,6 +1671,11 @@ function filterOutsetsFor(child) {
 // `parseShadowOutset`. `boxShadow: true` treats `inset` as zero outset
 // (object flag or tuple's 6th slot, matching `normalizeShadowLayer`).
 function shadowListOutset(value, { boxShadow = false } = {}) {
+  return shadowListOutsetWithBinding(resolveGroupBoundsKernel(undefined), value, { boxShadow });
+}
+
+function shadowListOutsetWithBinding(binding, value, { boxShadow = false } = {}) {
+  const shadowReach = (layer) => parseShadowOutsetWithBinding(binding, layer, boxShadow);
   if (Array.isArray(value) || ArrayBuffer.isView(value)) {
     // A flat numeric tuple (render-plan `[x, y, blur, spread, ...]` whose
     // first two slots are CSS lengths) is ONE layer, not a list: the list
@@ -935,18 +1687,18 @@ function shadowListOutset(value, { boxShadow = false } = {}) {
     const isCssLengthSlot = (v) => typeof v === 'number' || typeof v === 'string';
     if (isCssLengthSlot(first) && isCssLengthSlot(second)) {
       if (boxShadow && value.length > 5 && value[5] === true) return 0;
-      return parseShadowOutset(value, { boxShadow });
+      return shadowReach(value);
     }
     let best = 0;
     for (const layer of value) {
       if (boxShadow && layer && typeof layer === 'object' && !Array.isArray(layer) && !ArrayBuffer.isView(layer) && safeField(layer, 'inset')) continue;
       if (boxShadow && (Array.isArray(layer) || ArrayBuffer.isView(layer)) && layer.length > 5 && layer[5] === true) continue;
-      const reach = parseShadowOutset(layer, { boxShadow });
+      const reach = shadowReach(layer);
       if (reach > best) best = reach;
     }
     return best;
   }
-  return parseShadowOutset(value, { boxShadow });
+  return shadowReach(value);
 }
 
 // POLYGON CLIP CONTRACT (M1262 r1, P2-1): `normalizeClipPath` preserves the
@@ -1046,8 +1798,14 @@ function normalizeClipPath(clipPath, width, height) {
 // without effects. Identity filters (`filter: 'brightness(1)'`, `none`,
 // absent) do not force a layer; a group filter beyond the colour window
 // (blur / drop-shadow) does so via its outset or normalized blur.
-export function shouldAllocateGroupLayer(groupOptions) {
+export function shouldAllocateGroupLayer(groupOptions, options = {}) {
   const opts = groupOptions && typeof groupOptions === 'object' ? groupOptions : {};
+  const binding = resolveGroupBoundsKernel(options && options.groupBoundsKernel);
+  const filterOutsets = (child) => filterOutsetsForWithBinding(binding, child);
+  const shadowOutset = (value, shadowOptions) => shadowListOutsetWithBinding(binding, value, shadowOptions);
+  const rethrowKernel = (err) => {
+    if (err instanceof GroupBoundsKernelError) throw err;
+  };
   let opacityRaw;
   try {
     opacityRaw = opts.opacity !== undefined && opts.opacity !== null ? opts.opacity : opts.alpha;
@@ -1094,9 +1852,10 @@ export function shouldAllocateGroupLayer(groupOptions) {
   if (opts.needDepth === true) return true;
   if (opts.backdropFilter !== undefined && opts.backdropFilter !== null && opts.backdropFilter !== '') return true;
   try {
-    if (filterOutsetsFor({ filter: opts.filter }).length > 0) return true;
+    if (filterOutsets({ filter: opts.filter }).length > 0) return true;
     if (normalizeGroupFilter(opts.filter) !== null) return true;
-  } catch {
+  } catch (err) {
+    rethrowKernel(err);
     return true;
   }
   const topLevelChildren = [
@@ -1104,10 +1863,11 @@ export function shouldAllocateGroupLayer(groupOptions) {
   ];
   for (const probe of topLevelChildren) {
     try {
-      if (shadowListOutset(probe.boxShadow, { boxShadow: true }) > 0) return true;
-      if (shadowListOutset(probe.textShadow) > 0) return true;
-      if (filterOutsetsFor(probe).length > 0) return true;
-    } catch {
+      if (shadowOutset(probe.boxShadow, { boxShadow: true }) > 0) return true;
+      if (shadowOutset(probe.textShadow) > 0) return true;
+      if (filterOutsets(probe).length > 0) return true;
+    } catch (err) {
+      rethrowKernel(err);
       return true;
     }
   }
@@ -1121,13 +1881,14 @@ export function shouldAllocateGroupLayer(groupOptions) {
     const list = Array.isArray(childrenRaw) ? childrenRaw : [childrenRaw];
     for (const child of list) {
       try {
-        if (shadowListOutset(safeField(child, 'boxShadow'), { boxShadow: true }) > 0) return true;
-        if (shadowListOutset(safeField(child, 'textShadow')) > 0) return true;
-        if (filterOutsetsFor(child).length > 0) return true;
+        if (shadowOutset(safeField(child, 'boxShadow'), { boxShadow: true }) > 0) return true;
+        if (shadowOutset(safeField(child, 'textShadow')) > 0) return true;
+        if (filterOutsets(child).length > 0) return true;
         if (child && typeof child === 'object' && child.filter !== undefined && child.filter !== null && child.filter !== '') {
           if (normalizeGroupFilter(child.filter) !== null) return true;
         }
-      } catch {
+      } catch (err) {
+        rethrowKernel(err);
         return true;
       }
     }
@@ -1545,6 +2306,7 @@ export function createLayerCompositor(options = {}) {
     ? options.viewport.slice(0, 4)
     : null;
   const clampToViewport = options.clampToViewport !== false;
+  const groupBoundsKernelOption = options.groupBoundsKernel;
   const defaultDpr = options.dpr === undefined || options.dpr === null ? 1 : Number(options.dpr);
   if (!Number.isFinite(defaultDpr) || defaultDpr <= 0) {
     throw new RangeError(`createLayerCompositor: dpr must be a positive finite number, got ${String(options.dpr)}`);
@@ -2399,13 +3161,15 @@ export function createLayerCompositor(options = {}) {
         childList = undefined;
       }
       const optFilter = rawGroupFilter;
+      const binding = resolveGroupBoundsKernel(groupBoundsKernelOption);
+      const filterOutsets = (child) => filterOutsetsForWithBinding(binding, child);
       let sawSources = false;
       if (childList !== undefined && childList !== null) sawSources = true;
       // The group's own filter counts even when normalizeGroupFilter
       // collapses a drop-shadow-only chain to `null` (no colour step):
       // the shadow geometry still paints past the border-box.
       if (optFilter !== undefined && optFilter !== null) {
-        if (filterOutsetsFor({ filter: optFilter }).length > 0) sawSources = true;
+        if (filterOutsets({ filter: optFilter }).length > 0) sawSources = true;
       }
       if (groupFilter !== null && groupFilter.blurPx > 0) sawSources = true;
       if (Array.isArray(groupFilter && groupFilter.functions)
@@ -2416,9 +3180,9 @@ export function createLayerCompositor(options = {}) {
       const topBoxShadow = safeField(opts, 'boxShadow');
       const topTextShadow = safeField(opts, 'textShadow');
       const topBackdropFilter = safeField(opts, 'backdropFilter');
-      if (shadowListOutset(topBoxShadow, { boxShadow: true }) > 0) sawSources = true;
-      if (shadowListOutset(topTextShadow) > 0) sawSources = true;
-      if (filterOutsetsFor({ backdropFilter: topBackdropFilter, filter: topBackdropFilter }).length > 0) sawSources = true;
+      if (shadowListOutsetWithBinding(binding, topBoxShadow, { boxShadow: true }) > 0) sawSources = true;
+      if (shadowListOutsetWithBinding(binding, topTextShadow, {}) > 0) sawSources = true;
+      if (filterOutsets({ backdropFilter: topBackdropFilter, filter: topBackdropFilter }).length > 0) sawSources = true;
 
       let rawClip;
       try {
@@ -2486,7 +3250,8 @@ export function createLayerCompositor(options = {}) {
         // M1477: exact desired paint rect (unclamped) — overflow is rejected
         // before acquire by assertLayerExtentWithinLimit below, never capped
         // to a clipped window here.
-        const desired = computeDesiredGroupPaintBounds(
+        const desired = computeDesiredGroupPaintBoundsWithBinding(
+          binding,
           { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
           children,
         ) || { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
