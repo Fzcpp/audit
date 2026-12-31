@@ -22,24 +22,94 @@
 // G5 (runtime): `stop()` left `mounted` true, so a second `init()` threw
 //   "already initialized". `stop()` must fully unmount (clear mounted/root)
 //   so the runtime can be re-mounted cleanly.
+//
+// Kernel-only runtime: fixtures bind the committed unified core
+// `crates/audit-core/dist-v5/audit_core.wasm` (ABI 5) as `renderPlanCore` and
+// serve 128-word StyleRecord v2 rows through the resolver.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { createFrameScheduler } from '../../src/air-runtime/scheduler.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  createSideTables,
+  SIDE_TABLE_REF_WORD,
+  SIDE_V2_FILTER_KIND,
+  STYLE_V2_PAINT_WORD,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+
+const CORE_WASM = new Uint8Array(readFileSync(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+));
+const CORE_INSTANCE = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
+const CORE_BINDING = { exports: CORE_INSTANCE.exports, memory: CORE_INSTANCE.exports.memory };
+
+function f32Word(value) {
+  const buffer = new ArrayBuffer(4);
+  new Float32Array(buffer)[0] = value;
+  return new Uint32Array(buffer)[0] >>> 0;
+}
+
+function paintRow(fields, { bgColor, color, backdropRef } = {}) {
+  const row = encodeStyleRecordV2(fields);
+  if (bgColor) {
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R] = f32Word(bgColor[0]);
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_G] = f32Word(bgColor[1]);
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_B] = f32Word(bgColor[2]);
+    row[STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_A] = f32Word(bgColor[3]);
+  }
+  if (color) {
+    row[STYLE_V2_PAINT_WORD.COLOR_R] = f32Word(color[0]);
+    row[STYLE_V2_PAINT_WORD.COLOR_G] = f32Word(color[1]);
+    row[STYLE_V2_PAINT_WORD.COLOR_B] = f32Word(color[2]);
+    row[STYLE_V2_PAINT_WORD.COLOR_A] = f32Word(color[3]);
+  }
+  if (backdropRef !== undefined) row[SIDE_TABLE_REF_WORD.backdropFilters] = backdropRef;
+  return row;
+}
+
+function makeV2Resolver(rows, tables = createSideTables()) {
+  return {
+    styleOf: (node) => rows.get(node) || null,
+    resolveTree() {
+      return { styles: null, stylesV2: rows, sideTables: tables, sideTablesV2: tables };
+    },
+    resolveDirty(nodes) {
+      return {
+        styles: null,
+        stylesV2: rows,
+        sideTables: tables,
+        sideTablesV2: tables,
+        recomputedNodes: Array.isArray(nodes) ? nodes : [...rows.keys()],
+        recomputedCount: rows.size,
+      };
+    },
+    getStyleRecordV2(node, pseudo) {
+      if (pseudo !== undefined && pseudo !== null) return null;
+      return rows.get(node) || null;
+    },
+    getStyleRecordV2SideTables() {
+      return tables;
+    },
+  };
+}
 
 // ---- G1: legacy (non-segmented) composite failure result fails the frame --
 
-function makePlainRuntime({ composite }) {
-  const root = { nodeId: 1, tagName: 'DIV', childNodes: [] };
-  const styles = new Map([[root, { bgColor: [0.1, 0.1, 0.1, 1] }]]);
+function makePlainRuntime({ composite, root: rootNode }) {
+  const root = rootNode || { nodeId: 1, tagName: 'DIV', childNodes: [] };
+  const rows = new Map([
+    [root, paintRow({ display: 'block', width: 100, height: 80 }, { bgColor: [0.1, 0.1, 0.1, 1] })],
+  ]);
   const boxes = new Map([[root, { x: 0, y: 0, width: 100, height: 80 }]]);
   const runtime = createAirRuntime({
-    renderPlanMode: 'js',
-    styleResolver: { styleOf: (n) => styles.get(n) || null, resolveTree() { return true; }, resolveDirty() { return true; } },
-    layoutEngine: { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null }) },
+    renderPlanCore: CORE_BINDING,
+    styleResolver: makeV2Resolver(rows),
+    layoutEngine: { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null, nodes: boxes }) },
     composite,
     viewport: { width: 400, height: 300 },
     now: () => 1000,
@@ -141,14 +211,27 @@ function makeBackdropRuntime(events, presentImpl) {
   const overlayText = { nodeId: 5, nodeType: 3, textContent: 'OVERLAY', childNodes: [] };
   const overlay = { nodeId: 3, tagName: 'DIV', childNodes: [overlayText] };
   const root = { nodeId: 1, tagName: 'DIV', childNodes: [bgChild, overlay] };
-  const styles = new Map([
-    [root, { bgColor: [0.1, 0.1, 0.1, 1] }],
-    [bgChild, { bgColor: [0.2, 0.2, 0.8, 1] }],
-    [textNodeOf(overlayText), { color: [1, 1, 1, 1] }],
-    [overlay, { bgColor: [0, 0, 0, 0.4], backdropBlur: 8 }],
-    [overlayText, { color: [1, 1, 1, 1] }],
+  bgChild.parentNode = root;
+  overlay.parentNode = root;
+  overlayText.parentNode = overlay;
+  const tables = createSideTables();
+  tables.backdropFilters.push({
+    steps: [{
+      kind: SIDE_V2_FILTER_KIND.blur,
+      value: 8,
+      resourceId: 0,
+      shadowRef: 0,
+      offsetX: 0,
+      offsetY: 0,
+      blur: 0,
+      color: [0, 0, 0, 0],
+    }],
+  });
+  const rows = new Map([
+    [root, paintRow({ display: 'block', width: 200, height: 120 }, { bgColor: [0.1, 0.1, 0.1, 1] })],
+    [bgChild, paintRow({ display: 'block', width: 80, height: 24 }, { bgColor: [0.2, 0.2, 0.8, 1] })],
+    [overlay, paintRow({ display: 'block', width: 200, height: 120 }, { bgColor: [0, 0, 0, 0.4], backdropRef: 1 })],
   ]);
-  function textNodeOf(n) { return n; }
   const boxes = new Map([
     [root, { x: 0, y: 0, width: 200, height: 120 }],
     [bgChild, { x: 10, y: 10, width: 80, height: 24 }],
@@ -156,9 +239,9 @@ function makeBackdropRuntime(events, presentImpl) {
     [overlayText, { x: 20, y: 20, width: 60, height: 16 }],
   ]);
   const runtime = createAirRuntime({
-    renderPlanMode: 'js',
-    styleResolver: { styleOf: (n) => styles.get(n) || null, resolveTree() { return true; }, resolveDirty() { return true; } },
-    layoutEngine: { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null }) },
+    renderPlanCore: CORE_BINDING,
+    styleResolver: makeV2Resolver(rows, tables),
+    layoutEngine: { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null, nodes: boxes }) },
     fontEngine: {
       layoutTree() {},
       layoutText(node) {
@@ -211,7 +294,7 @@ test('M866 G4: segmented present failure ({ok:false}) fails the frame and skips 
 
 test('M866 G5: stop() unmounts; a second init() mounts again', () => {
   const root = { nodeId: 1, tagName: 'DIV', childNodes: [] };
-  const runtime = makePlainRuntime({ composite: undefined });
+  const runtime = makePlainRuntime({ composite: undefined, root });
   const first = runtime.renderFrame(0);
   assert.equal(first.rendered, true, JSON.stringify(first));
   runtime.stop();
