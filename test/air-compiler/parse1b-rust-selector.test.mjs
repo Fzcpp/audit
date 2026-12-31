@@ -42,12 +42,10 @@ import {
 } from '../../tools/air-compiler/rule-adapter.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { compileSelector } from '../../tools/air-compiler/selector-compile.mjs';
+import { CORE_WASM_RELATIVE_PATH } from '../../src/air-kernel-core/core-loader.mjs';
 
-const SELECTOR_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-selector/audit_style_kernel.wasm', import.meta.url),
-);
 const CORE_V5_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  new URL(`../../${CORE_WASM_RELATIVE_PATH}`, import.meta.url),
 );
 
 function instantiateKernel(path) {
@@ -182,10 +180,15 @@ test('PARSE-1b: default resolver selector parsing is the Rust selector-parse ker
   assertKernelParserMode(parser, 'dist-v5 unified core');
   // The cached parser is the same frozen kernel instance on repeat loads.
   assert.equal(loadSelectorKernelParser(), parser);
-  // The dist-selector style kernel also carries the selector-parse surface.
-  const distSelector = createSelectorParser(instantiateKernel(SELECTOR_WASM_PATH));
-  assertKernelParserMode(distSelector, 'dist-selector style kernel');
-  assert.equal(createSelectorParser(instantiateKernel(CORE_V5_WASM_PATH)).mode, 'kernel');
+  // The unified core dist-v5 carries the selector-parse surface (raw exports
+  // and { exports, memory } bindings); the standalone dist-selector artifact
+  // is retired (ADR-033).
+  const rawCore = instantiateKernel(CORE_V5_WASM_PATH);
+  assertKernelParserMode(createSelectorParser(rawCore.exports), 'dist-v5 raw exports');
+  assertKernelParserMode(
+    createSelectorParser({ exports: rawCore.exports, memory: rawCore.memory }),
+    'dist-v5 { exports, memory }',
+  );
 });
 
 test('PARSE-1b: kernel path produces AST deep-equal to the prior JS parseSelectorList over the corpus', () => {

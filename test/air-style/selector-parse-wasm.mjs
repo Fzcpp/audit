@@ -1,7 +1,8 @@
 /**
- * Node harness for the M392 VNODE-1a selector parser wasm artifact
- * (`crates/audit-style-kernel/dist-selector/audit_style_kernel.wasm`, built
- * with `--features selector-parse`).
+ * Node harness for the VNODE-1a selector parser wasm surface carried by the
+ * unified core (`crates/audit-core/dist-v5/audit_core.wasm`; the retired
+ * standalone `dist-selector` / `dist-selector-query` style-kernel artifacts
+ * are gone, ADR-033).
  *
  * Staging follows the style kernel ABI: UTF-8 selector text is written into
  * the shared `audit-arena` Style slot via `air_style_input_ensure`, then
@@ -14,8 +15,10 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
+import { CORE_WASM_RELATIVE_PATH } from '../../src/air-kernel-core/core-loader.mjs';
+
 export const SELECTOR_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-selector/audit_style_kernel.wasm', import.meta.url),
+  new URL(`../../${CORE_WASM_RELATIVE_PATH}`, import.meta.url),
 );
 
 export const DIALECT_STYLE = 0;

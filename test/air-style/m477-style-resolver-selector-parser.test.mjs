@@ -10,10 +10,9 @@
  *   - setSelectorParser re-parses installed rules immediately and null clears
  *     back to the JS oracle fallback; invalid parser shapes fail closed;
  *   - resolveStyleCoreSelectorParser exposes the kernel parser for bindings
- *     that advertise the 8 selector-parse exports (dist-selector wasm,
- *     dist-v5 unified core) and returns null (JS fallback) for absent /
- *     partial surfaces (exports without selector-parse, partial exports,
- *     non-object input);
+ *     that advertise the 8 selector-parse exports (the unified core dist-v5)
+ *     and returns null (JS fallback) for absent / partial surfaces (exports
+ *     without selector-parse, partial exports, non-object input);
  *   - a complete selector surface with a wrong selector ABI fails closed.
  */
 
@@ -34,14 +33,13 @@ import {
   StyleCoreAdapterError,
   resolveStyleCoreSelectorParser,
 } from '../../src/air-style/style-core-adapter.mjs';
+import { CORE_WASM_RELATIVE_PATH } from '../../src/air-kernel-core/core-loader.mjs';
 import { append, el, resetIds } from './helpers.mjs';
 
 const SELECTOR_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-selector/audit_style_kernel.wasm', import.meta.url),
+  new URL(`../../${CORE_WASM_RELATIVE_PATH}`, import.meta.url),
 );
-const CORE_V5_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
-);
+const CORE_V5_WASM_PATH = SELECTOR_WASM_PATH;
 
 function instantiate(path) {
   const bytes = new Uint8Array(readFileSync(path));

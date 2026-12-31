@@ -1,8 +1,9 @@
 /**
  * M432 VNODE-1b test helper: VQ1 snapshot encoder (mirrors the M427 survey
  * §2.3–2.5 rules and the `src/air-vnode/query.mjs` state derivations) plus a
- * Node harness for `crates/audit-style-kernel/dist-selector-query/
- * audit_style_kernel.wasm`.
+ * Node harness for the selector-query surface carried by the unified core
+ * (`crates/audit-core/dist-v5/audit_core.wasm`; the retired standalone
+ * `dist-selector-query` style-kernel artifact is gone, ADR-033).
  *
  * Test-only helper (reads the wasm artifact via node:fs) and M432 reference
  * oracle. M451 production wiring lives in `src/air-vnode/vq1-encode.mjs` +
@@ -13,9 +14,10 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseClassList, isAncestorFieldsetDisabled } from '../../src/air-vnode/helpers.mjs';
+import { CORE_WASM_RELATIVE_PATH } from '../../src/air-kernel-core/core-loader.mjs';
 
 export const QUERY_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-selector-query/audit_style_kernel.wasm', import.meta.url),
+  new URL(`../../${CORE_WASM_RELATIVE_PATH}`, import.meta.url),
 );
 
 export const VQ1_MAGIC = 'VQ1\0';
