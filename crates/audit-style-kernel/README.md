@@ -600,6 +600,7 @@ bit):
 | `selector-parse` | 23 | 26 | `dist-selector/audit_style_kernel.wasm` |
 | `abi-v3,content-info,selector-parse` | 28 | 31 | (not committed; build on demand) |
 | `values-parse` | 26 | 29 | `dist-values-parse/audit_style_kernel.wasm` |
+| `inline-parse` | 26 | 29 | `dist-inline-parse/audit_style_kernel.wasm` |
 
 Exports (stateless, thread-local last-program / last-error slot; the input
 selector text is borrowed from the shared `audit-arena` Style slot window
@@ -779,6 +780,146 @@ Rust callers/tests use the pointer/usize analogues
 values-parse`) and `test/air-style-kernel/values-parse-abi.test.mjs`
 (self-contained Node suite over the committed `dist-values-parse` wasm, no
 cargo needed).
+
+### Inline parse exports (`inline-parse` feature, default off, M501)
+
+Cargo feature `inline-parse = []` (default features stay empty; not part of
+`abi-v3` / `content-info` / `selector-parse` / `values-parse`) adds a bounded
+C ABI port of the inline CSSOM declaration parser and shorthand expansion
+semantics from `src/air-vnode/style.mjs` (`parseCssText` + `_applyCssText`
+merge, `_setProp` / `_expandForWrite`, `SHORTHAND_LONGHANDS`,
+`expandShorthandValue`, `expandBackgroundValue`, `serializeEntries` same-value
+comparison) plus the per-property longhand grammar registry from
+`src/air-vnode/style-grammar.mjs` (`LONGHAND_GRAMMAR_PROPERTIES`,
+`isValidLonghandValue`, `isDynamicDeclarationValue`). Implementation:
+`src/inline.rs` + `src/inline_grammar.rs`; the `air_style_inline_*` wasm
+exports are `#[cfg(feature = "inline-parse")]` in `abi.rs` (appended
+end-of-file so every existing profile's source layout stays byte-stable) and
+the `core_embed.rs` export-surface table / `init` / `force_link` entries are
+cfg-gated the same way. The JS oracle files stay untouched (no runtime wiring
+in this slice; the follow-up mission wires the JS adapter). The existing six
+committed dists are unchanged.
+
+Export counts (all 0 imports, ABI version 1; new exports use the existing
+`air_style_*` namespace, no new capability bit): `inline-parse` alone is
+**26 `air_style_*` functions / 29 module exports**
+(`dist-inline-parse/audit_style_kernel.wasm`); default stays 15 / 18 and the
+other committed dists stay frozen (abi-v3 17 / 20, content-info 18 / 21,
+abi-v3+content-info 20 / 23, selector-parse 23 / 26, selector-query 28 / 31,
+values-parse 26 / 29). `cargo check` in `crates/audit-core` with default
+features and with `--features abi-v5` both pass with this feature off (the
+dependent core crate links the default style-kernel surface unchanged).
+
+Input/status contract (stateless, thread-local entry list + last-result
+buffers; every input string is UTF-8 borrowed from the shared `audit-arena`
+Style slot window exactly like `air_style_selector_parse`; `len == 0` is
+accepted at any pointer and reports `1` empty input for `parse_css_text`;
+status `11` out-of-bounds / `12` misaligned on bad spans; input bytes that are
+not valid UTF-8 report `3`):
+
+| status | meaning |
+| --- | --- |
+| `0` | ok |
+| `1` | `parse_css_text`: empty input (whitespace-only or `len == 0`) |
+| `2` | `set_property`: declaration rejected by grammar / shorthand expansion (entries unchanged) |
+| `3` | input is not valid UTF-8 (`INLINE_ERR_BAD_INPUT`) |
+| `4` | bounded limit exceeded (`INLINE_ERR_LIMIT`) |
+| `5` | `set_property`: valid declaration with no change (same value/priority, clear of an absent property, ...) |
+| `11` | out-of-bounds span |
+| `12` | misaligned pointer |
+
+Limits (`src/inline.rs`): `MAX_INPUT_BYTES = 1 MiB` per call,
+`MAX_ENTRIES = 4096`, `MAX_POOL_BYTES = 4 MiB`, `MAX_PAREN_DEPTH = 256`,
+`MAX_DECLARATIONS = 8192`, `MAX_SHORTHAND_TOKENS = 1024`. Exceeding any of
+them fails closed with status `4` and clears the output buffers.
+
+Fail-closed behavior: `parse_css_text` on `1` / `3` / `4` / `11` / `12`
+clears the entry list, entry records and string pool (entry count `0`, entry
+pointer `0`, stride `0`, pool pointer/length `0`) and stores the status in the
+error slot. `set_property` on `2` / `5` leaves the entries untouched (the
+declaration is ignored / a no-op); on `3` / `4` / `11` / `12` it clears the
+output fail-closed. `validate_longhand` and `is_dynamic` never touch the entry
+buffers; they return `1` / `0` or a typed input status (`3` / `4` / `11` /
+`12`) and store it in the error slot.
+
+Output buffers (persistent wasm-owned thread-local `Vec`s; no caller pointer
+is ever wrapped in a `Vec` or freed; pointers stay valid until the next inline
+call — rebuild typed views after any call that may grow memory):
+
+- Entry records: `air_style_inline_entry_ptr()` returns a 4-byte-aligned
+  pointer to little-endian `u32` words; `air_style_inline_entry_stride_u32()`
+  is `8` words (32 bytes) per entry after any successful call (or a
+  no-change `set_property`), `0` before any call or after a fail-closed clear;
+  `air_style_inline_entry_count()` is the entry count. Word layout per entry:
+  `[nameOff, nameLen, valueOff, valueLen, prioOff, prioLen, flags, reserved=0]`.
+  `flags` bit 0 (`1`) = priority is `important`; bit 1 (`2`) = custom property
+  (`--` name, case-sensitive).
+- String pool: `air_style_inline_text_pool_ptr()` / `_len()` return the
+  deterministic **UTF-8** byte pool (`0` / `0` when empty). `nameOff`/`nameLen`,
+  `valueOff`/`valueLen` and `prioOff`/`prioLen` are UTF-8 **byte** offsets and
+  lengths into this pool, appended in entry order (name, then value, then
+  non-empty priority per entry). Empty strings report offset `0` / length `0`
+  (empty priority in particular is always `0` / `0`). Names are the
+  canonical camelCase storage keys (`canonicalStyleName` rules: `--custom`
+  case-sensitive, standard names ASCII case-insensitive, vendor camel
+  canonicalization to `Webkit*`, `cssFloat`/`css-float` -> `float`).
+
+Exports:
+
+- `air_style_inline_abi_version() -> 1`
+- `air_style_inline_parse_css_text(ptr, len) -> status`: port of JS
+  `parseCssText` + `_applyCssText` merge. Strips `/* ... */` comments outside
+  quotes/escapes (unclosed comment eats the tail), splits top-level `;`
+  respecting quotes / escapes / `()`, takes the first top-level `:`, drops
+  empty names / names containing whitespace / empty values, splits a trailing
+  top-level `!important` (ASCII case-insensitive, JS-whitespace padded; only
+  the last top-level `!` counts), canonicalizes the name, then either expands
+  a shorthand (`margin`/`padding`/`inset`/`borderWidth`/`borderStyle`/
+  `borderColor` box 1-4 tokens; `overflow`/`gap` 1-2 tokens; `borderRadius`
+  optional single top-level `/` with 1-2 token corner normalization;
+  `border` + `borderTop/Right/Bottom/Left` width/style/color triple with
+  `medium`/`none`/`currentcolor` defaults; `background` comma layers with 9
+  longhands, 1-4 token position, glued `pos/size` and spaced `pos / size`
+  slash, last-layer color) or validates a longhand via the grammar registry.
+  Dynamic / CSS-wide shorthand values pass through without per-longhand
+  validation. Later declarations override earlier ones at the first-seen
+  index; invalid declarations are dropped.
+- `air_style_inline_set_property(name_ptr, name_len, value_ptr, value_len,
+  prio_ptr, prio_len) -> status`: port of `_setProp` / `_expandForWrite`.
+  Whitespace-only value clears the property; corner radius longhands
+  normalize 1-2 tokens (3+ tokens invalid); an empty shorthand value clears
+  all of its longhands; dynamic / CSS-wide shorthand values pass through;
+  shorthands are placed at the first replaced longhand index (or appended);
+  invalid values are ignored with unchanged entries (`2`); same value /
+  priority (or clearing an absent property, or a shorthand whose serialized
+  output is unchanged) reports `5`; otherwise `0` with the entries replaced.
+- `air_style_inline_validate_longhand(name_ptr, name_len, value_ptr,
+  value_len) -> 1 | 0 | status`: mirror of `isValidLonghandValue` over the
+  ported `style-grammar.mjs` registry (all 130 `LONGHAND_GRAMMAR_PROPERTIES`,
+  including modern length units `svw`/`lvh`/`dvh`/`cqw`/...; empty value,
+  CSS-wide keywords, dynamic function pass-through and unregistered
+  properties are valid).
+- `air_style_inline_is_dynamic(ptr, len) -> 1 | 0 | status`: mirror of
+  `isDynamicDeclarationValue` (CSS-wide keyword or leading `var(`/`env(`/
+  `calc(`/`clamp(`/`min(`/`max(`/`attr(`/`fit-content(` call, optional leading
+  `-`, ASCII case-insensitive).
+- `air_style_inline_entry_count() -> u32`
+- `air_style_inline_entry_stride_u32() -> u32` (`8` words after a successful
+  call; `0` before any call / after fail-closed clear)
+- `air_style_inline_entry_ptr() -> u32` (`0` when empty)
+- `air_style_inline_text_pool_ptr() -> u32` / `air_style_inline_text_pool_len()
+  -> u32` (UTF-8 string pool; `0` / `0` when empty)
+- `air_style_inline_error_code() -> u32` (`0` after a successful call)
+
+Rust callers/tests use the pointer/usize analogues
+`inline_parse_css_text_arena`, `inline_set_property_arena`,
+`inline_validate_longhand_arena`, `inline_is_dynamic_arena` and the
+`inline::abi_state` accessors. Tests: `crates/audit-style-kernel/src/inline.rs`
+/ `inline_grammar.rs` unit tests plus
+`test/air-style-kernel/inline-parse-abi.test.mjs` (self-contained Node suite
+over the committed `dist-inline-parse` wasm, no cargo needed; the JS oracle
+`style.mjs` / `style-grammar.mjs` is imported in the test only and drives a
+>= 80-case generated + hand-written differential corpus).
 
 ### Handoff producer exports (`abi-v3` feature, default off, M245)
 
@@ -1091,6 +1232,7 @@ CARGO_TARGET_DIR=target cargo test --offline --locked --features content-info   
 CARGO_TARGET_DIR=target cargo test --offline --locked --features abi-v3,content-info   # both
 CARGO_TARGET_DIR=target cargo test --offline --locked --features selector-parse   # + selector parser (M392)
 CARGO_TARGET_DIR=target cargo test --offline --locked --features values-parse   # + values parse ABI (M489)
+CARGO_TARGET_DIR=target cargo test --offline --locked --features inline-parse   # + inline parse ABI (M501)
 CARGO_TARGET_DIR=target cargo test --offline --locked --features abi-v3,content-info,selector-parse   # all
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist/audit_style_kernel.wasm
@@ -1104,6 +1246,8 @@ CARGO_TARGET_DIR=target cargo build --release --offline --locked --features sele
 cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-selector/audit_style_kernel.wasm
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --features values-parse --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-values-parse/audit_style_kernel.wasm
+CARGO_TARGET_DIR=target cargo build --release --offline --locked --features inline-parse --target wasm32-unknown-unknown
+cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist-inline-parse/audit_style_kernel.wasm
 cd ../..
 node --test test/air-style-kernel/*.test.mjs
 node --test test/air-style/selector-parse-rust-parity.test.mjs test/air-vnode/query-selector-parse-rust-parity.test.mjs
@@ -1701,6 +1845,26 @@ node --test test/air-style/selector-parse-rust-parity.test.mjs test/air-vnode/qu
   - Core rebuild needed (out of scope, reported): `crates/audit-core` dists
     do not link `values-parse`; wiring the values ABI into the unified core
     is a future default-off profile/capability bit.
+
+- M501 wasm artifacts (PARSE-1c inline CSSOM parse + shorthand ABI slice):
+  adding the default-off `inline-parse` feature plus `src/inline.rs` /
+  `src/inline_grammar.rs` does not shift the existing default/abi-v3/
+  content-info/selector/values-parse dists (append-only feature-gated source
+  changes; the six committed dists are unchanged in this commit). New
+  artifact:
+  - `dist-inline-parse/audit_style_kernel.wasm` (new, M501):
+    `--features inline-parse`, 800,630 B, sha256
+    `9e53116aeae4e6a8739843443040352b9db66c6f7fca91df8ecc424bea2e8ff8`,
+    0 imports, 29 exports (`memory`, 26 `air_style_*` = 15 default + 11
+    `air_style_inline_*`, `__data_end`, `__heap_base`), ABI version 1.
+    Built in the M501 `wt-501` worktree (embedded source paths carry
+    `wt-501`); a rebuild from another worktree path differs only in those
+    embedded path strings and Cargo metadata.
+  - Core rebuild not needed for this slice (out of scope, reported):
+    `crates/audit-core` does not enable `inline-parse`; `cargo check` with
+    default features and with `--features abi-v5` both pass unchanged.
+    Wiring the inline parse ABI into the unified core is a future default-off
+    profile/capability bit.
 
 ## Review round-2 rework notes (M40 r3)
 
