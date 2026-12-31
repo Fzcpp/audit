@@ -44,7 +44,7 @@ function fakeExports(names) {
   return out;
 }
 
-test('M26/M223/M232/M256/M386/M446: the audit-core profiles match the committed dist-v5 core (ABI v5 default, ABI v4 accepted)', () => {
+test('M26/M223/M232/M256/M386/M446: the audit-core profiles match the committed dist-v5 core (ABI v5 unified profile)', () => {
   const coreBytes = fs.readFileSync(CORE_DIST);
   assert.ok(coreBytes.length > 0, 'core dist must exist and be non-empty');
   assert.deepEqual(
@@ -62,12 +62,12 @@ test('M26/M223/M232/M256/M386/M446: the audit-core profiles match the committed 
   for (const name of distNames) assert.ok(AUDIT_CORE_V5_EXPORTS.includes(name), 'committed dist-v5 export ' + name + ' is inside the pinned allowed surface');
   assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core']);
   assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, AUDIT_CORE_EXPORTS.length);
-  assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, 291);
+  assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, 300);
   assert.equal(WASM_EXPORT_PROFILES['audit-core'].requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 289);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 298);
   assert.equal(AUDIT_CORE_V5_EXPORTS, AUDIT_CORE_EXPORTS);
   assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS, AUDIT_CORE_REQUIRED_EXPORTS);
-  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 289);
+  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 298);
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_layout_set_tree_flat_styles'));
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_layout_register_font_asset'));
   assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_core_abi_version'));
