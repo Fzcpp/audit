@@ -9,8 +9,6 @@ import { createAnimTransitionRegistry, isAnimKernelAdapter, resolveAnimKernelAda
 import {
   evaluateTimingFunction,
   expandShorthand,
-  parseAnimationShorthand,
-  parseTransitionShorthand,
   resolveLength,
   sampleAnimationProgress,
 } from '../air-style/values.mjs';
@@ -707,18 +705,19 @@ function normalizePlayStateToken(value) {
 }
 
 
-// Shorthand resolvers route through the value core adapter when a provider is bound
-// (options `{ strict?: boolean }`, default false = return null on invalid CSS, matching
-// the values.mjs oracle) and use the oracle only when no adapter is bound.
-function parseAnimShorthandViaCoreOrOracle(text, opts) {
-  const adapter = resolveValueCoreAdapter();
-  return adapter !== null ? adapter.parseAnimationShorthand(text, opts) : parseAnimationShorthand(text);
+// Shorthand resolvers route kernel-only through the bound value core adapter
+// (`{ strict?: boolean }`, default false = null on invalid CSS per the kernel's
+// non-strict settle). An unbound provider throws a typed ValueCoreAdapterError;
+// provider/kernel faults propagate untouched (no JS oracle fallback).
+function parseAnimShorthandViaKernel(text, opts) {
+  const adapter = requireValueCoreAdapter('parseAnimationShorthand');
+  return adapter.parseAnimationShorthand(text, opts);
 }
 
 
-function parseTransShorthandViaCoreOrOracle(text, opts) {
-  const adapter = resolveValueCoreAdapter();
-  return adapter !== null ? adapter.parseTransitionShorthand(text, opts) : parseTransitionShorthand(text);
+function parseTransShorthandViaKernel(text, opts) {
+  const adapter = requireValueCoreAdapter('parseTransitionShorthand');
+  return adapter.parseTransitionShorthand(text, opts);
 }
 
 
@@ -756,7 +755,7 @@ function resolveAnimationRecordsWith(style, parseShorthand) {
 // 2. Explicit `style.animationPlayState` / `style['animation-play-state']` (string or comma list,
 //    cycling modulo record count per CSS list rules) overrides per-record playState.
 export function resolveAnimationRecordsForStyle(style) {
-  return resolveAnimationRecordsWith(style, parseAnimShorthandViaCoreOrOracle);
+  return resolveAnimationRecordsWith(style, parseAnimShorthandViaKernel);
 }
 
 
@@ -884,10 +883,10 @@ function sampleRecordAtElapsed(spec, elapsedMs) {
  *
  * Pure JS animation sampler: production animation sampling inside `buildRenderPlan`
  * routes through the unified core (`anim-kernel-adapter.mjs`, `air_anim_*`);
- * only parity/oracle tests import this function. String shadow, color, and
- * length endpoints parse kernel-only through the bound value core adapter
- * (`resolveValueCoreAdapter()`); an unbound adapter or kernel fault throws
- * `ValueCoreAdapterError` (never a values.mjs fallback).
+ * only parity/oracle tests import this function. String shadow, color, length,
+ * animation-shorthand and transition-shorthand values parse kernel-only through
+ * the bound value core adapter (`resolveValueCoreAdapter()`); an unbound adapter
+ * or kernel fault throws `ValueCoreAdapterError` (never a values.mjs fallback).
  *
  * @param {{ style: object, keyframesOf?: *, getKeyframes?: *, timeMs: number, startMs?: number, viewport?: object, rootFontSize?: number, sideTables?: object, staticTransform?: *, recordElapsedMs?: Array<number|null> }} input
  * @returns {object|null}
@@ -908,7 +907,7 @@ export function sampleAnimatedStyle(input = {}) {
     }
     : keyframesLookupOf(input.keyframesOf !== undefined ? input.keyframesOf : input.getKeyframes);
   if (!lookup) return null;
-  const records = resolveAnimationRecordsWith(style, parseAnimationShorthand);
+  const records = resolveAnimationRecordsWith(style, parseAnimShorthandViaKernel);
   if (!records) return null;
   const startMs = Number.isFinite(Number(input.startMs)) ? Number(input.startMs) : 0;
   const elapsedMs = timeMs - startMs;
@@ -1452,7 +1451,7 @@ export function resolveTransitionRecordsForStyle(style, structured) {
   if (!style || typeof style.transition !== 'string' || !style.transition.trim()) return null;
   let parsed = null;
   try {
-    parsed = parseTransShorthandViaCoreOrOracle(style.transition);
+    parsed = parseTransShorthandViaKernel(style.transition);
   } catch (transitionParseError) {
     if (transitionParseError instanceof ValueCoreAdapterError) throw transitionParseError;
     parsed = null;
