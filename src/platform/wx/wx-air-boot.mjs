@@ -7,7 +7,10 @@
  *
  *   - VirtualDocument (air-vnode): `options.doc` is adopted as the single live
  *     tree (Phase A) or built once from `options.html` through the pure JS
- *     `buildDocumentFromHtml` parser. Phase F final form: `options.precompiledRules`
+ *     `buildDocumentFromHtml` parser. Unified core loading and the inline/value
+ *     kernel adapter provider binding run before HTML parsing and
+ *     `options.runGameScripts` (kernel-only CSSOM); boot's providers are restored
+ *     after assembly disposal on `dispose` or failed boot. Phase F final form: `options.precompiledRules`
  *     (APR1 bytes or decoded table; normalized here, non-APR1 bytes fail closed)
  *     is REQUIRED — CSS text collection/compilation is removed; the assembly
  *     receives no CSS texts. `options.keyframes` injects an explicit keyframes
@@ -100,6 +103,16 @@ import {
 } from './wx-wasm-loader.mjs';
 import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from './wx-entry.mjs';
 import { buildDocumentFromHtml } from '../../air-vnode/html-builder.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../air-vnode/inline-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../air-style/value-core-adapter.mjs';
 import { createAir1RuntimeAssembly } from '../../air-assembly/assembly.mjs';
 import { createAnimKernelAdapter } from '../../air-runtime/anim-kernel-adapter.mjs';
 import { getAnimKernelAdapter, setAnimKernelAdapter } from '../../air-runtime/render-plan-anim-records.mjs';
@@ -590,6 +603,87 @@ export async function createWxAirBoot(options = {}) {
   let queryCoreProvider = null;
   let hitCoreProvider = null;
   let boundDoc = null;
+  let inlineCoreAdapterBoot = null;
+  let inlineCorePreviousProvider = null;
+  let inlineCoreInstalledProvider = null;
+  let valueCoreAdapterBoot = null;
+  let valueCorePreviousProvider = null;
+  let valueCoreInstalledProvider = null;
+
+  function restoreBootInlineCoreProvider() {
+    if (inlineCoreInstalledProvider === null) return;
+    const installed = inlineCoreInstalledProvider;
+    const previous = inlineCorePreviousProvider;
+    inlineCoreInstalledProvider = null;
+    inlineCorePreviousProvider = null;
+    try {
+      if (getInlineCoreAdapterProvider() === installed) {
+        setInlineCoreAdapterProvider(previous === null || previous === undefined ? null : previous);
+      }
+    } catch {
+      // Best-effort teardown.
+    }
+  }
+
+  function restoreBootValueCoreProvider() {
+    if (valueCoreInstalledProvider === null) return;
+    const installed = valueCoreInstalledProvider;
+    const previous = valueCorePreviousProvider;
+    valueCoreInstalledProvider = null;
+    valueCorePreviousProvider = null;
+    try {
+      if (getValueCoreAdapterProvider() === installed) {
+        setValueCoreAdapterProvider(previous === null || previous === undefined ? null : previous);
+      }
+    } catch {
+      // Best-effort teardown.
+    }
+  }
+
+  function clearBootCoreAdapters() {
+    restoreBootInlineCoreProvider();
+    restoreBootValueCoreProvider();
+    if (inlineCoreAdapterBoot !== null) {
+      const adapter = inlineCoreAdapterBoot;
+      inlineCoreAdapterBoot = null;
+      try {
+        if (typeof adapter.dispose === 'function') adapter.dispose();
+      } catch {
+        // Best-effort teardown.
+      }
+    }
+    valueCoreAdapterBoot = null;
+  }
+
+  function bindEarlyCoreAdapterProviders(exportsObj, memory) {
+    const binding = { exports: exportsObj, memory };
+    let inlineAdapter = null;
+    try {
+      inlineAdapter = createInlineCoreAdapter(binding);
+      const valueAdapter = createValueCoreAdapter(binding);
+      inlineCoreAdapterBoot = inlineAdapter;
+      valueCoreAdapterBoot = valueAdapter;
+      if (inlineCoreInstalledProvider === null) {
+        const previousInline = getInlineCoreAdapterProvider();
+        const installedInline = setInlineCoreAdapterProvider(inlineAdapter);
+        inlineCorePreviousProvider = previousInline;
+        inlineCoreInstalledProvider = installedInline === undefined ? inlineAdapter : installedInline;
+      }
+      if (valueCoreInstalledProvider === null) {
+        const previousValue = getValueCoreAdapterProvider();
+        const installedValue = setValueCoreAdapterProvider(valueAdapter);
+        valueCorePreviousProvider = previousValue;
+        valueCoreInstalledProvider = installedValue === undefined ? valueAdapter : installedValue;
+      }
+    } catch (err) {
+      clearBootCoreAdapters();
+      throw new WxAirBootError(
+        `createWxAirBoot: inline/value kernel adapter binding failed: ${errorMessage(err)}`,
+        WX_AIR_BOOT_ERROR_CODES.KERNEL_PROVIDER_FAILED,
+        err,
+      );
+    }
+  }
 
   // M306: drop the module-level animation kernel adapter binding only when this
   // boot still owns it (another boot may have rebound the process-global slot).
@@ -642,32 +736,7 @@ export async function createWxAirBoot(options = {}) {
   }
 
   try {
-    // 1. Single VirtualDocument (Phase A): adopt caller doc or parse options.html once.
-    const doc = providedDoc !== null ? providedDoc : buildDocumentFromHtml(options.html);
-
-    // 2. Scripts: host-registered synchronous native callback only (never compile script text).
-    if (typeof options.runGameScripts === 'function') {
-      try {
-        options.runGameScripts({
-          window: options.window !== undefined ? options.window : null,
-          document: doc,
-          platform: host,
-        });
-      } catch (err) {
-        throw new WxAirBootError(
-          `createWxAirBoot: options.runGameScripts threw: ${errorMessage(err)}`,
-          WX_AIR_BOOT_ERROR_CODES.RUN_SCRIPT_FAILED,
-          err,
-        );
-      }
-    }
-
-    // 3. CSS: precompiled APR1 rules are required (fail-closed above); the
-    //    assembly decodes the rule table directly and never text-compiles CSS.
-    //    No <style>/cssTexts collection happens on the wx path.
-    const cssTexts = [];
-
-    // 4. Wasm source (M186/M223/M232/M256): the single unified persistent core.
+    // 1. Wasm source (M186/M223/M232/M256): the single unified persistent core.
     //    One audit_core.wasm (.wasm.br twin fallback) instantiation via the
     //    strict ABI 4/5 `audit-core` family profile (ABI 5: 231 required / 233
     //    allowed; ABI 4: 194 required / 196 allowed) feeds the font
@@ -764,6 +833,37 @@ export async function createWxAirBoot(options = {}) {
         };
       }
     }
+
+    // 1b. Early inline/value kernel adapter providers before DOM parse and
+    //     scripts: kernel-only VStyleDeclaration requires a bound inline
+    //     provider from the first `style="..."` attribute, and scripts/layout
+    //     helpers require the value adapter before assembly creation.
+    bindEarlyCoreAdapterProviders(coreExports, coreExports && coreExports.memory);
+
+    // 2. Single VirtualDocument (Phase A): adopt caller doc or parse options.html once.
+    const doc = providedDoc !== null ? providedDoc : buildDocumentFromHtml(options.html);
+
+    // 3. Scripts: host-registered synchronous native callback only (never compile script text).
+    if (typeof options.runGameScripts === 'function') {
+      try {
+        options.runGameScripts({
+          window: options.window !== undefined ? options.window : null,
+          document: doc,
+          platform: host,
+        });
+      } catch (err) {
+        throw new WxAirBootError(
+          `createWxAirBoot: options.runGameScripts threw: ${errorMessage(err)}`,
+          WX_AIR_BOOT_ERROR_CODES.RUN_SCRIPT_FAILED,
+          err,
+        );
+      }
+    }
+
+    // 3c. CSS: precompiled APR1 rules are required (fail-closed above); the
+    //     assembly decodes the rule table directly and never text-compiles CSS.
+    //     No <style>/cssTexts collection happens on the wx path.
+    const cssTexts = [];
 
     // 4a. Animation kernel adapter binding (M306): the validated unified core
     //     is bound as the module-level animation kernel adapter (mirrors
@@ -1120,6 +1220,7 @@ export async function createWxAirBoot(options = {}) {
       clearKernelProviders();
       clearAnimKernelAdapter();
       try { assembly.dispose(); } catch { /* best-effort teardown */ }
+      clearBootCoreAdapters();
       try { host.dispose(); } catch { /* best-effort teardown */ }
       try {
         if (shaper && typeof shaper.dispose === 'function') shaper.dispose();
@@ -1216,6 +1317,7 @@ export async function createWxAirBoot(options = {}) {
     if (assembly && typeof assembly.dispose === 'function') {
       try { assembly.dispose(); } catch { /* best-effort cleanup */ }
     }
+    clearBootCoreAdapters();
     if (fontResult && fontResult.shaper && typeof fontResult.shaper.dispose === 'function') {
       try { fontResult.shaper.dispose(); } catch { /* best-effort cleanup */ }
     }
