@@ -7,7 +7,8 @@
 //
 // Layers:
 //  1. Spy/counting exports prove `air_style_value_parse_filter` is called when
-//     a provider is bound and never called when the provider is unbound.
+//     a provider is bound, and an unbound provider fails closed with typed
+//     `ValueCoreAdapterError` without invoking the kernel or a JS fallback.
 //  2. Oracle vs kernel-bound parity for valid filter chains (f32 tolerance
 //     <= 1e-5): blur, brightness, contrast, drop-shadow (incl. colour and
 //     currentColor), grayscale, hue-rotate, invert, opacity, saturate, sepia,
@@ -28,7 +29,8 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
-import { parseCssFilter } from '../../src/air-composite/filters.mjs';
+import { FILTER_MAX_OPS, clamp01, parseCssFilter } from '../../src/air-composite/filters.mjs';
+import { parseFilterList as parseFilterListOracle } from '../../src/air-style/values.mjs';
 import {
   VALUE_CORE_ADAPTER_ERROR,
   ValueCoreAdapterError,
@@ -44,7 +46,12 @@ const wasmModule = new WebAssembly.Module(new Uint8Array(wasmBytes));
 const realExports = new WebAssembly.Instance(wasmModule, {}).exports;
 const realBinding = { exports: realExports, memory: realExports.memory };
 
+const INITIAL_PROVIDER = getValueCoreAdapterProvider();
 const EPS = 1e-5;
+
+test.afterEach(() => {
+  setValueCoreAdapterProvider(INITIAL_PROVIDER);
+});
 
 function approxEqual(actual, expected, eps = EPS) {
   return typeof actual === 'number' && typeof expected === 'number'
@@ -104,13 +111,207 @@ function assertShapeParity(actual, expected, label, path = '') {
   }
 }
 
-function oracleParse(css, options) {
-  const restore = bindProvider(null);
-  try {
-    return parseCssFilter(css, options);
-  } finally {
-    restore();
+const ORACLE_COLOR_FUNCTIONS = new Set([
+  'brightness', 'contrast', 'grayscale', 'sepia', 'saturate', 'hue-rotate', 'invert', 'opacity',
+]);
+const ORACLE_COLOR_MATRIX_FUNCTIONS = new Set([
+  'brightness', 'contrast', 'grayscale', 'sepia', 'saturate', 'hue-rotate', 'invert',
+]);
+
+function splitOracleTokens(source) {
+  const tokens = [];
+  let i = 0;
+  const n = source.length;
+  while (i < n) {
+    while (i < n && /\s/.test(source[i])) i += 1;
+    if (i >= n) break;
+    const nameStart = i;
+    while (i < n && /[a-zA-Z0-9_-]/.test(source[i])) i += 1;
+    if (i === nameStart) {
+      tokens.push({ type: 'error', detail: source.slice(i, i + 10), name: source[i] });
+      i += 1;
+      continue;
+    }
+    const name = source.slice(nameStart, i).toLowerCase();
+    while (i < n && /\s/.test(source[i])) i += 1;
+    if (i >= n || source[i] !== '(') {
+      tokens.push({ type: 'error', detail: `${name}: missing '('`, name });
+      while (i < n && source[i] !== ')' && !/\s/.test(source[i])) i += 1;
+      continue;
+    }
+    i += 1;
+    const argsStart = i;
+    let depth = 1;
+    let quote = null;
+    while (i < n && depth > 0) {
+      const ch = source[i];
+      if (quote) {
+        if (ch === '\\') i += 1;
+        else if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '(') {
+        depth += 1;
+      } else if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+      i += 1;
+    }
+    if (depth !== 0) {
+      tokens.push({ type: 'error', detail: `${name}: unclosed '('`, name });
+      break;
+    }
+    const args = source.slice(argsStart, i);
+    i += 1;
+    tokens.push({ type: 'fn', name, args, raw: source.slice(nameStart, i) });
   }
+  return tokens;
+}
+
+function pushOracleUnsupported(result, name) {
+  const entry = String(name);
+  if (!result.unsupported.includes(entry)) result.unsupported.push(entry);
+  result.supported = false;
+}
+
+function mapOracleStep(result, step, raw, options) {
+  const type = step.type;
+  if (type === 'url') {
+    result.functions.push({ name: 'url', value: step.url, raw });
+    pushOracleUnsupported(result, 'url');
+    return;
+  }
+  if (type === 'drop-shadow') {
+    result.functions.push({
+      name: 'drop-shadow',
+      value: {
+        type: 'drop-shadow',
+        offsetX: step.offsetX,
+        offsetY: step.offsetY,
+        blur: step.blur,
+        color: { r: step.color.r, g: step.color.g, b: step.color.b, a: step.color.a },
+      },
+      raw,
+    });
+    return;
+  }
+  if (type === 'blur') {
+    result.functions.push({ name: 'blur', value: step.value, raw });
+    result.blurPx += step.value;
+    if (!options.supportBlur && options.strictUnsupported) pushOracleUnsupported(result, 'blur');
+    return;
+  }
+  if (type === 'hue-rotate') {
+    result.functions.push({ name: 'hue-rotate', value: step.value, raw });
+    result.hueRotateDeg += step.value;
+    return;
+  }
+  if (!ORACLE_COLOR_FUNCTIONS.has(type)) return;
+  result.functions.push({ name: type, value: step.value, raw });
+  switch (type) {
+    case 'brightness':
+      result.brightness *= step.value;
+      break;
+    case 'grayscale':
+      result.grayscale = clamp01(1 - (1 - result.grayscale) * (1 - step.value));
+      break;
+    case 'contrast':
+      result.contrast *= step.value;
+      break;
+    case 'saturate':
+      result.saturate *= step.value;
+      break;
+    case 'sepia':
+      result.sepia = clamp01(1 - (1 - result.sepia) * (1 - step.value));
+      break;
+    case 'invert':
+      result.invert = clamp01(result.invert + step.value - 2 * result.invert * step.value);
+      break;
+    case 'opacity':
+      result.opacity *= step.value;
+      break;
+    default:
+      break;
+  }
+}
+
+// Pure test-side JS oracle built from `values.mjs` `parseFilterList`; never
+// touches or depends on the module-level value core adapter provider.
+function oracleParse(css, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const source = css === undefined || css === null ? 'none' : String(css).trim();
+  const canonicalOpts = {};
+  if (opts.currentColor !== undefined) canonicalOpts.currentColor = opts.currentColor;
+  if (opts.lengthCtx !== undefined) canonicalOpts.lengthCtx = opts.lengthCtx;
+
+  const result = {
+    brightness: 1,
+    grayscale: 0,
+    contrast: 1,
+    saturate: 1,
+    sepia: 0,
+    invert: 0,
+    hueRotateDeg: 0,
+    blurPx: 0,
+    opacity: 1,
+    supported: true,
+    unsupported: [],
+    functions: [],
+    warnings: [],
+  };
+
+  if (source === '' || source.toLowerCase() === 'none') {
+    parseFilterListOracle(source, canonicalOpts);
+    return result;
+  }
+
+  const tokens = splitOracleTokens(source);
+  const canonicalChain = parseFilterListOracle(source, canonicalOpts);
+  if (Array.isArray(canonicalChain)) {
+    const fnTokens = tokens.filter((token) => token.type === 'fn');
+    if (fnTokens.length === canonicalChain.length) {
+      for (let i = 0; i < canonicalChain.length; i += 1) {
+        mapOracleStep(result, canonicalChain[i], fnTokens[i].raw, opts);
+      }
+    } else {
+      for (const step of canonicalChain) mapOracleStep(result, step, '', opts);
+    }
+  } else {
+    for (const token of tokens) {
+      if (token.type === 'error') {
+        pushOracleUnsupported(result, token.detail);
+        continue;
+      }
+      const parsedToken = parseFilterListOracle(token.raw, canonicalOpts);
+      if (Array.isArray(parsedToken)) {
+        for (const step of parsedToken) mapOracleStep(result, step, token.raw, opts);
+      } else {
+        const rawArgs = token.args.trim();
+        if (token.name === 'drop-shadow') {
+          pushOracleUnsupported(result, 'drop-shadow');
+          if (rawArgs.length === 0) {
+            result.warnings.push('drop-shadow requires shadow arguments');
+          } else {
+            result.functions.push({ name: 'drop-shadow', value: rawArgs, raw: token.raw });
+            result.warnings.push(`drop-shadow: invalid shadow arguments '${rawArgs}'`);
+          }
+        } else {
+          pushOracleUnsupported(result, token.name || 'malformed');
+          result.warnings.push(`${token.name || 'filter'}: invalid filter function '${token.raw}'`);
+        }
+      }
+    }
+  }
+
+  result.hueRotate = result.hueRotateDeg;
+  const matrixOpCount = result.functions.filter((fn) => ORACLE_COLOR_MATRIX_FUNCTIONS.has(fn.name)).length;
+  if (matrixOpCount > FILTER_MAX_OPS) {
+    const label = `chain>${FILTER_MAX_OPS}`;
+    result.warnings.push(label);
+    if (opts.enforceMaxOps !== false) pushOracleUnsupported(result, label);
+  }
+  return result;
 }
 
 const VALID_CASES = [
@@ -161,18 +362,29 @@ const INVALID_CASES = [
   'blur (2px)',
 ];
 
-test('M527 spy: bound adapter calls air_style_value_parse_filter; unbound oracle never touches it', () => {
+test('M527 spy: bound adapter calls air_style_value_parse_filter; unbound fails closed without kernel calls', () => {
   const counts = { parseFilter: 0 };
   const spiedBinding = { exports: wrapExports(null, counts), memory: realExports.memory };
 
-  const restoreUnbound = bindProvider(null);
-  try {
-    const before = counts.parseFilter;
-    const unbound = parseCssFilter('brightness(0.8) blur(2px)');
-    assert.equal(unbound.supported, true);
-    assert.equal(counts.parseFilter, before, 'unbound path must not invoke the kernel');
-  } finally {
-    restoreUnbound();
+  for (const unboundProvider of [null, () => null]) {
+    const restoreUnbound = bindProvider(unboundProvider);
+    try {
+      const before = counts.parseFilter;
+      for (const css of ['brightness(0.8) blur(2px)', 'none', '']) {
+        assert.throws(
+          () => parseCssFilter(css),
+          (err) => err instanceof ValueCoreAdapterError
+            && err.code === VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+          `unbound parseCssFilter(${JSON.stringify(css)}) must throw ValueCoreAdapterError`,
+        );
+      }
+      assert.equal(counts.parseFilter, before, 'unbound path must not invoke the kernel');
+      const pureOracle = oracleParse('brightness(0.8) blur(2px)');
+      assert.equal(pureOracle.supported, true);
+      assert.equal(getValueCoreAdapterProvider(), unboundProvider, 'oracle must not touch provider');
+    } finally {
+      restoreUnbound();
+    }
   }
 
   const restoreBound = bindProvider(spiedBinding);
@@ -208,6 +420,7 @@ test('M527 parity: oracle vs kernel-bound parseCssFilter on valid filter matrix 
       for (const css of VALID_CASES) {
         const bound = parseCssFilter(css, options);
         const oracle = oracleParse(css, options);
+        assert.equal(getValueCoreAdapterProvider(), realBinding, 'oracle must keep kernel provider bound');
         assertShapeParity(bound, oracle, `${JSON.stringify(css)} options=${JSON.stringify(options)}`);
       }
     } finally {
