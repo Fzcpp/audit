@@ -31,6 +31,11 @@ import {
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 const priorInlineProvider = getInlineCoreAdapterProvider();
 const coreInstance = new WebAssembly.Instance(
@@ -38,12 +43,16 @@ const coreInstance = new WebAssembly.Instance(
   {},
 );
 const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const valueCoreAdapter = createValueCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const priorValueCoreProvider = getValueCoreAdapterProvider();
 
 before(() => {
   setInlineCoreAdapterProvider(inlineAdapter);
+  setValueCoreAdapterProvider(valueCoreAdapter);
 });
 after(() => {
   setInlineCoreAdapterProvider(priorInlineProvider);
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
 });
 
 const directLayout = createRustLayout();
