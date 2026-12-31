@@ -87,7 +87,7 @@
  * Pure JS: no host globals, no dynamic code generation and no host builtin
  * imports are used in this module.
  */
-import { resolveTransformPercentMatrix } from '../air-style/resolver.mjs';
+import { resolveTransformPercentMatrix } from '../air-style/transform-percent.mjs';
 import {
   resolveLength,
   resolveVars,
