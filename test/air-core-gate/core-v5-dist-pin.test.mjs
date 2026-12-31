@@ -30,6 +30,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { brotliDecompressSync } from 'node:zlib';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -66,8 +67,8 @@ import {
   CAP_STYLE_INLINE_PARSE as VERIFY_CAP_STYLE_INLINE_PARSE,
   CAP_STYLE_SELECTOR_QUERY as VERIFY_CAP_STYLE_SELECTOR_QUERY,
   CAP_STYLE_VALUES_PARSE as VERIFY_CAP_STYLE_VALUES_PARSE,
+  DEFAULT_DIST,
   EXPECTED_ABI_VERSION_V5,
-  EXPECTED_FUNCTION_EXPORTS_V4,
   EXPECTED_FUNCTION_EXPORTS_V5,
   KNOWN_CAPABILITIES_V5 as VERIFY_KNOWN_CAPABILITIES_V5,
   LAYOUT_FUNCTION_EXPORTS_V5,
@@ -80,6 +81,7 @@ import {
   buildCargoArgs,
   parseBuildArgs,
 } from '../../crates/audit-core/scripts/build-wasm.mjs';
+import { AUDIT_CORE_V5_ADDITIVE_EXPORTS } from '../../src/platform/wx/wx-wasm-loader.mjs';
 import { buildWasm, signedConstReturnBody } from './fixtures.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -87,8 +89,10 @@ const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
 const CORE_V5_DIST = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm');
 const CORE_V5_BR_DIST = `${CORE_V5_DIST}.br`;
 const CORE_V5_MANIFEST = path.join(path.dirname(CORE_V5_DIST), 'wasm-core-pack.manifest.json');
-const CORE_V4_DIST = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm');
 const CHECK_CORE_CLI = path.join(AUDIT_DIR, 'tools', 'air-core-gate', 'check-core.mjs');
+const BUILD_WASM_CLI = path.join(AUDIT_DIR, 'crates', 'audit-core', 'scripts', 'build-wasm.mjs');
+const VERIFY_WASM_CLI = path.join(AUDIT_DIR, 'crates', 'audit-core', 'scripts', 'verify-wasm.mjs');
+const PINNED_DIST_V5_WASM_SHA256 = 'f584076556eccbb12d5498cf69c4c8cb9d43c207049c0219374ecadb1cc01c4b';
 
 const PINNED_ABI_VERSION_V5 = 5;
 const PINNED_CAPABILITIES_V5 = 0x7ffffffe;
@@ -209,16 +213,10 @@ const V5_RENDER_EXPORTS_OVER_V4 = Object.freeze([
   'air_render_group_bounds_compute',
   'air_render_group_bounds_max_dimension',
 ]);
-// The v4 export surface for the additive-over-v4 comparison: the verify-wasm
-// v4 function table (193 names, retained by verify-wasm) plus the 3 linker
-// exports. core-gate itself is ABI 5-only since M483 and no longer exports a
-// v4 table.
-const V4_EXPORT_NAMES = Object.freeze([
-  ...EXPECTED_FUNCTION_EXPORTS_V4,
-  'memory',
-  '__data_end',
-  '__heap_base',
-]);
+// The 95 additive v5 function names over the retired v4 base surface come
+// from wx AUDIT_CORE_V5_ADDITIVE_EXPORTS inside dist-v5 (the v4 unified core
+// artifact is retired and deleted, so no dist-v4 file or historical
+// verify-wasm v4 profile is consulted).
 
 function readBytes(target, label) {
   assert.equal(fs.existsSync(target), true, `${label} must exist: ${target}`);
@@ -320,19 +318,23 @@ test('M456/M518/M531/M545 core ABI v5 tables: 291 exports / 288 functions / caps
     'core-gate v5 function table must equal the verify-wasm v5 surface',
   );
 
-  // v5 is strictly additive over v4: 95 added names, 28 of them render
-  // exports (4 S2f + 3 S2i Stage B + 2 GEOM-1 clip + 3 COMP-1 filter-matrix
-  // + 3 GEOM-2 bg-geometry + 3 COMP-1a filter-step-matrix + 3 COMP-1b
-  // bg-conic + 7 COMP-1d group-bounds), 9 layout (5 text-layout + 4
-  // sticky-v1), 49 style (8 selector-parse + 5 selector-query + 11
-  // values-parse + 9 values-parse-ext + 11 inline-parse + 3 inline-parse-ext
-  // + 2 clip-geometry-box refbox map; M545: the clip-parse-box-probe test
-  // probe air_style_clip_parse_box_kind is not compiled into the core) and 9
-  // svg/font.
-  const v4Names = new Set(V4_EXPORT_NAMES);
-  const added = EXPECTED_EXPORTS_V5.filter((e) => !v4Names.has(e.name)).map((e) => e.name).sort();
+  // v5 carries 95 additive names (28 render: 4 S2f + 3 S2i Stage B + 2 GEOM-1
+  // clip + 3 COMP-1 filter-matrix + 3 GEOM-2 bg-geometry + 3 COMP-1a
+  // filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d group-bounds), 9
+  // layout (5 text-layout + 4 sticky-v1), 49 style (8 selector-parse + 5
+  // selector-query + 11 values-parse + 9 values-parse-ext + 11 inline-parse +
+  // 3 inline-parse-ext + 2 clip-geometry-box refbox map; M545: the
+  // clip-parse-box-probe test probe air_style_clip_parse_box_kind is not
+  // compiled into the core) and 9 svg/font. Verified purely from dist-v5
+  // pins and wx AUDIT_CORE_V5_ADDITIVE_EXPORTS (no deleted dist-v4 reads).
+  assert.equal(AUDIT_CORE_V5_ADDITIVE_EXPORTS.length, 95);
+  assert.equal(new Set(AUDIT_CORE_V5_ADDITIVE_EXPORTS).size, 95);
+  const v5FnSet = new Set(EXPECTED_FUNCTION_EXPORTS_V5);
+  for (const name of AUDIT_CORE_V5_ADDITIVE_EXPORTS) {
+    assert.ok(v5FnSet.has(name), `additive export ${name} must be in dist-v5`);
+  }
+  const added = [...AUDIT_CORE_V5_ADDITIVE_EXPORTS].sort();
   assert.equal(added.length, 95);
-  assert.equal(EXPECTED_FUNCTION_EXPORTS_V5.length - EXPECTED_FUNCTION_EXPORTS_V4.length, 95);
   assert.equal(added.includes('air_style_clip_parse_box_kind'), false, 'M545: probe must be absent from dist-v5');
   assert.deepEqual(
     added.filter((name) => name.startsWith('air_render_')),
@@ -354,12 +356,20 @@ test('M456/M518/M531/M545 core ABI v5 tables: 291 exports / 288 functions / caps
     assert.ok(added.includes(name), `v5 must add style inline-parse export ${name}`);
   }
 
-  // build-wasm --abi 5 maps to dist-v5 and --features abi-v5.
+  // build-wasm defaults to ABI 5 -> dist-v5 and --features abi-v5; --abi 1..4 retired.
+  assert.deepEqual(Object.keys(DEFAULT_OUT_DIRS), ['5']);
   assert.ok(DEFAULT_OUT_DIRS[5].endsWith(path.join('crates', 'audit-core', 'dist-v5')));
+  assert.equal(DEFAULT_DIST, CORE_V5_DIST);
+  assert.equal(parseBuildArgs([]).abi, 5);
+  assert.ok(parseBuildArgs([]).outDir.endsWith(path.join('crates', 'audit-core', 'dist-v5')));
   assert.equal(parseBuildArgs(['--abi', '5']).abi, 5);
   assert.ok(parseBuildArgs(['--abi', '5']).outDir.endsWith(path.join('crates', 'audit-core', 'dist-v5')));
   const args = buildCargoArgs({ abi: 5 });
   assert.equal(args[args.indexOf('--features') + 1], 'abi-v5');
+  for (const retired of ['1', '2', '3', '4']) {
+    assert.throws(() => parseBuildArgs(['--abi', retired]), /ABI v1\.\.v4 unified core artifacts are retired/);
+    assert.throws(() => buildCargoArgs({ abi: Number(retired) }), /unsupported core ABI profile/);
+  }
   assert.throws(() => parseBuildArgs(['--abi', '6']), /--abi/);
   assert.throws(() => buildCargoArgs({ abi: 6 }), /unsupported core ABI profile/);
 });
@@ -431,17 +441,38 @@ test('M456/M518/M531/M545 core ABI v5 dist pin: committed dist-v5 passes the gat
   assert.equal(check.roundTripVerified, true);
 });
 
-test('M456/M518 core ABI v5 dist pin: retired v4 profile fails closed and verify-wasm rejects the v4 artifact on v5', async () => {
+test('M555 core ABI v5 dist pin: retired ABI 1-4 profiles and artifact dirs fail closed; dist-v5 byte-pinned', async () => {
   const v5Bytes = readBytes(CORE_V5_DIST, 'committed dist-v5 wasm');
-  const v4Bytes = readBytes(CORE_V4_DIST, 'committed dist-v4 wasm');
+  for (const retiredDir of ['dist', 'dist-v2', 'dist-v3', 'dist-v4']) {
+    assert.equal(
+      fs.existsSync(path.join(AUDIT_DIR, 'crates', 'audit-core', retiredDir)),
+      false,
+      `${retiredDir} must be deleted from the tree`,
+    );
+  }
+  assert.equal(createHash('sha256').update(v5Bytes).digest('hex'), PINNED_DIST_V5_WASM_SHA256);
 
-  // M483 S5-7a: core-gate is ABI 5-only, so abi 4 is rejected as a retired
-  // profile option before any wasm inspection.
-  assert.throws(() => resolveAbiProfile(4), /abi/);
-  const v4AsV5 = await evaluateCoreGate(v4Bytes, { abi: 5 });
-  assert.equal(v4AsV5.pass, false);
-  assert.ok(v4AsV5.failures.some((f) => f.code === 'exports-missing'));
-  assert.equal(v4AsV5.exports.missing.length, 95);
+  // M483 S5-7a / M555: core-gate, verify-wasm, build-wasm and check-core are
+  // all ABI 5-only; abi 1..4 are rejected as retired profile options.
+  for (const retiredAbi of [1, 2, 3, 4]) {
+    assert.throws(() => resolveAbiProfile(retiredAbi), /abi/);
+    assert.throws(() => verifyCoreWasm(v5Bytes, { abi: retiredAbi }), /ABI v1\.\.v4 unified core artifacts are retired/);
+  }
+
+  // Mutated dist-v5 bytes (truncated module missing the 95 additive slice
+  // exports is synthetic below; here a synthetic module omitting the 95
+  // additive v5 functions) fails closed on exports-missing under ABI 5.
+  const reducedWasm = v5PassingWasm({
+    exports: EXPECTED_EXPORTS_V5.filter((e) => !AUDIT_CORE_V5_ADDITIVE_EXPORTS.includes(e.name)),
+  });
+  const reducedAsV5 = await evaluateCoreGate(reducedWasm, { abi: 5 });
+  assert.equal(reducedAsV5.pass, false);
+  assert.ok(reducedAsV5.failures.some((f) => f.code === 'exports-missing'));
+  assert.equal(reducedAsV5.exports.missing.length, 95);
+  assert.throws(
+    () => verifyCoreWasm(reducedWasm, { abi: 5 }),
+    /function export mismatch: expected 288, got 193/,
+  );
 
   const verified = verifyCoreWasm(v5Bytes, { abi: 5 });
   assert.equal(verified.abi, 5);
@@ -449,9 +480,6 @@ test('M456/M518 core ABI v5 dist pin: retired v4 profile fails closed and verify
   assert.equal(verified.functionCount, 288);
   assert.equal(verified.abiVersion, 5);
   assert.equal(verified.capabilities, 0x7ffffffe);
-  // verify-wasm still carries the historical v4 table (193 functions).
-  assert.throws(() => verifyCoreWasm(v5Bytes, { abi: 4 }), /function export mismatch: expected 193, got 288/);
-  assert.throws(() => verifyCoreWasm(v4Bytes, { abi: 5 }), /function export mismatch: expected 288, got 193/);
 });
 
 test('M456 core ABI v5 synthetic module: wrong abi/caps and missing new render exports fail closed', async () => {
@@ -488,20 +516,45 @@ test('M456 core ABI v5 synthetic module: wrong abi/caps and missing new render e
   assert.equal(verified.capabilities, 0x7ffffffe);
 });
 
-test('M456/M518 check-core CLI --abi 5: committed dist-v5 passes with --probe-abi; retired --abi 4 and invalid --abi 6 exit 2', () => {
+test('M456/M518/M555 CLI ABI 5-only: build/verify/check-core pass on dist-v5; --abi 1..4 fail closed', () => {
   const ok = runNode(CHECK_CORE_CLI, [CORE_V5_DIST, '--abi', '5', '--probe-abi', '--br-off']);
   assert.equal(ok.status, 0, `${ok.stdout}\n${ok.stderr}`);
   assert.match(ok.stdout, /abiProfile abi=5 abiVersion=5 capabilities=2147483646/);
   assert.match(ok.stdout, /exports expected=291 actual=291/);
   assert.match(ok.stdout, /abiProbe status=ok abiVersion=5 capabilities=2147483646/);
 
-  const v5AsV4 = runNode(CHECK_CORE_CLI, [CORE_V5_DIST, '--abi', '4', '--br-off']);
-  assert.equal(v5AsV4.status, 2, `${v5AsV4.stdout}\n${v5AsV4.stderr}`);
+  for (const args of [
+    ['--verify-only'],
+    ['--verify-only', '--abi', '5'],
+  ]) {
+    const verifiedOnly = runNode(BUILD_WASM_CLI, args);
+    assert.equal(verifiedOnly.status, 0, `${verifiedOnly.stdout}\n${verifiedOnly.stderr}`);
+  }
+  for (const args of [[], ['--abi', '5'], [CORE_V5_DIST]]) {
+    const verified = runNode(VERIFY_WASM_CLI, args);
+    assert.equal(verified.status, 0, `${verified.stdout}\n${verified.stderr}`);
+  }
 
-  const v4AsV5 = runNode(CHECK_CORE_CLI, [CORE_V4_DIST, '--abi', '5', '--br-off']);
-  assert.equal(v4AsV5.status, 1, `${v4AsV5.stdout}\n${v4AsV5.stderr}`);
-  assert.match(v4AsV5.stdout, /FAIL exports-missing/);
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'm555-abi5-pin-'));
+  try {
+    for (const retired of ['1', '2', '3', '4']) {
+      const v5AsV4 = runNode(CHECK_CORE_CLI, [CORE_V5_DIST, '--abi', retired, '--br-off']);
+      assert.equal(v5AsV4.status, 2, `${v5AsV4.stdout}\n${v5AsV4.stderr}`);
 
-  const bad = runNode(CHECK_CORE_CLI, [CORE_V5_DIST, '--abi', '6', '--br-off']);
-  assert.equal(bad.status, 2, bad.stderr);
+      const outDir = path.join(tmpRoot, `build-abi-${retired}`);
+      const buildRetired = runNode(BUILD_WASM_CLI, ['--abi', retired, '--out-dir', outDir]);
+      assert.notEqual(buildRetired.status, 0);
+      assert.match(buildRetired.stderr, /ABI v1\.\.v4 unified core artifacts are retired/);
+      assert.equal(fs.existsSync(outDir), false, `build --abi ${retired} must not write outDir`);
+
+      const verifyRetired = runNode(VERIFY_WASM_CLI, ['--abi', retired, CORE_V5_DIST]);
+      assert.notEqual(verifyRetired.status, 0);
+      assert.match(verifyRetired.stderr, /ABI v1\.\.v4 unified core artifacts are retired/);
+    }
+
+    const bad = runNode(CHECK_CORE_CLI, [CORE_V5_DIST, '--abi', '6', '--br-off']);
+    assert.equal(bad.status, 2, bad.stderr);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
