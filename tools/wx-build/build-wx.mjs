@@ -9,7 +9,7 @@
 //   `__AUDIT_WX_AIR_ENGINE__`）、`audit-wasm` 子包（M186 单一统一核心
 //   audit_core.wasm + audit_core.wasm.br 孪生 + 极小 game.js 占位），执行 AIR1
 //   引擎级零模板 boot 预热（bootWxAuditEngine：经 wx-wasm-loader 的 audit-core
-//   profile 单次实例化 ABI v3 统一核心（173 必需导出），plain 失败回退 .wasm.br，双缺失/
+//   profile 单次实例化 ABI v5 统一核心（240 必需导出），plain 失败回退 .wasm.br，双缺失/
 //   ABI 不符 fail-closed；不触碰模板/IR/旧 kernel 会话），随后才加载各游戏分包。
 // - 每个游戏分包 games/<id>/：package.bin（AIR1 容器原样入包，不压缩/不 JSON 化）
 //   + game.js（AIR1 薄工厂：从全局槽惰性取引擎，不跨分包 require，顶层零副作用）
@@ -26,8 +26,8 @@
 //   crates/audit-core/dist-v5 或显式核心覆盖（auditWasmOverrides / coreWasmPath /
 //   coreBrWasmPath）；--wasm 仅可指向 audit_core.wasm[.br] 且 --wasm-out 必须匹配
 //   规范路径，任何其他 wasm source/dest/wasmUrl 一律 fail-closed 拒绝
-//   （WX_BUILD_INVALID_WASM_URL）。plan 阶段校验探针 ABI exports（ABI 5 默认 240 必需
-//   / 242 允许；ABI 4 194 必需 / 196 允许）/ 0 imports / core ABI / br 孪生逐字节一致。
+//   （WX_BUILD_INVALID_WASM_URL）。plan 阶段校验探针 ABI exports（ABI 5 唯一 240 必需
+//   / 242 允许）/ 0 imports / core ABI / br 孪生逐字节一致。
 // - 默认（唯一真实构建，M341）：始终打包引擎 bundle（默认入口
 //   tools/wx-build/engine-entry.mjs；也可 --engine-entry/--engine-bundle 指定）
 //   并强制 stage 规范统一核心对；不允许无 wasm 的真实构建。探针-only 构建
@@ -87,15 +87,10 @@ import {
 import {
   AUDIT_CORE_EXPORTS,
   AUDIT_CORE_REQUIRED_EXPORTS,
-  AUDIT_CORE_V5_EXPORTS,
-  AUDIT_CORE_V5_REQUIRED_EXPORTS,
   WX_WASM_CORE_ABI_VERSION,
-  WX_WASM_CORE_ABI_VERSION_V5,
   WX_WASM_CORE_CAPABILITY_MASK,
-  WX_WASM_CORE_CAPABILITY_MASK_V5,
   WX_WASM_CORE_PROFILE,
   WX_WASM_CORE_REQUIRED_CAPABILITY_MASK,
-  WX_WASM_CORE_REQUIRED_CAPABILITY_MASK_V5,
   WX_WASM_CORE_SUPPORTED_ABI_VERSIONS,
 } from '../../src/platform/wx/wx-wasm-loader.mjs';
 import {
@@ -238,30 +233,17 @@ const CANONICAL_AUDIT_WASM_SOURCE_MAP = new Map([
 ]);
 const AUDIT_CORE_ALLOWED_EXPORTS = new Set(AUDIT_CORE_EXPORTS);
 
-// M418/M442/M446: per-ABI audit-core build contracts. ABI 5 (dist-v5, default
-// since the M446 flip) = 240 required / 242 allowed / caps known+required
-// 0x3fffffe; ABI 4 (dist-v4, still accepted) = 194 required / 196 allowed /
-// caps 0x7ffe (required 0x711e). The contract
-// is selected from the core's own air_core_abi_version() probe; a core that
-// does not probe a supported version falls back to the v4 contract so the
-// export-surface check reports the missing exports fail-closed.
-const AUDIT_CORE_ABI_CONTRACTS = Object.freeze({
-  [WX_WASM_CORE_ABI_VERSION]: Object.freeze({
-    profile: WX_WASM_CORE_PROFILE,
-    requiredExports: AUDIT_CORE_REQUIRED_EXPORTS,
-    allowedExports: AUDIT_CORE_ALLOWED_EXPORTS,
-    allowedCount: AUDIT_CORE_EXPORTS.length,
-    knownMask: WX_WASM_CORE_CAPABILITY_MASK,
-    requiredMask: WX_WASM_CORE_REQUIRED_CAPABILITY_MASK,
-  }),
-  [WX_WASM_CORE_ABI_VERSION_V5]: Object.freeze({
-    profile: 'audit-core-v5',
-    requiredExports: AUDIT_CORE_V5_REQUIRED_EXPORTS,
-    allowedExports: new Set(AUDIT_CORE_V5_EXPORTS),
-    allowedCount: AUDIT_CORE_V5_EXPORTS.length,
-    knownMask: WX_WASM_CORE_CAPABILITY_MASK_V5,
-    requiredMask: WX_WASM_CORE_REQUIRED_CAPABILITY_MASK_V5,
-  }),
+// M485 (S5-7b): the audit-core build contract is ABI 5 only (dist-v5, the
+// M446 default staged artifact): 240 required / 242 allowed exports, caps
+// known+required 0x3fffffe. ABI 4 (dist-v4) and older cores fail closed on the
+// export surface and the air_core_abi_version() probe.
+const AUDIT_CORE_ABI_CONTRACT = Object.freeze({
+  profile: WX_WASM_CORE_PROFILE,
+  requiredExports: AUDIT_CORE_REQUIRED_EXPORTS,
+  allowedExports: AUDIT_CORE_ALLOWED_EXPORTS,
+  allowedCount: AUDIT_CORE_EXPORTS.length,
+  knownMask: WX_WASM_CORE_CAPABILITY_MASK,
+  requiredMask: WX_WASM_CORE_REQUIRED_CAPABILITY_MASK,
 });
 
 export const EXIT_OK = 0;
@@ -2066,16 +2048,14 @@ function resolveCoreWasmOverride(options, key) {
   return null;
 }
 
-// M186/M232/M256/M386/M418 fail-closed build-time validation of the unified
-// core pair (candidate ABI [4, 5], selected by the air_core_abi_version()
-// probe; the default staged artifact is dist-v5):
-//   - plain wasm compiles, 0 imports, audit-core profile surface for the
-//     probed ABI: ABI 4 = 194 required / 196 allowed (191 namespace exports,
-//     caps 0x7ffe / required 0x711e); ABI 5 = 240 required / 242 allowed
-//     (237 namespace exports incl. the 46 additive v5 slice exports, caps
-//     known+required 0x3fffffe);
-//   - ABI probe: air_core_abi_version() is 4 or 5 and air_core_capabilities()
-//     satisfies that ABI's known/required capability contract;
+// M186/M232/M256/M386/M418/M485 fail-closed build-time validation of the
+// unified core pair (ABI 5 only, the default staged artifact is dist-v5):
+//   - plain wasm compiles, 0 imports, audit-core ABI 5 profile surface:
+//     240 required / 242 allowed (237 namespace exports incl. the 46 additive
+//     v5 slice exports, caps known+required 0x3fffffe);
+//   - ABI probe: air_core_abi_version() is 5 and air_core_capabilities()
+//     satisfies the ABI 5 known/required capability contract (ABI 4 dist-v4
+//     and older cores fail closed);
 //   - the committed .wasm.br twin brotli-decompresses to the exact plain bytes.
 export function validateAuditCoreArtifact(plainBytes, brBytes, label = 'audit_core.wasm') {
   const fail = (code, message) => { throw new WxBuildError(message, code); };
@@ -2110,9 +2090,14 @@ export function validateAuditCoreArtifact(plainBytes, brBytes, label = 'audit_co
   } catch (e) {
     fail('WX_BUILD_AUDIT_CORE_ABI', `${label}: audit-core ABI probe failed: ${e && e.message ? e.message : String(e)}`);
   }
-  const contract = abiVersion === WX_WASM_CORE_ABI_VERSION_V5
-    ? AUDIT_CORE_ABI_CONTRACTS[WX_WASM_CORE_ABI_VERSION_V5]
-    : AUDIT_CORE_ABI_CONTRACTS[WX_WASM_CORE_ABI_VERSION];
+  // M485: an explicit ABI probe result other than 5 (e.g. ABI 4 dist-v4) fails
+  // closed with the typed ABI code; a probe-less module falls through to the
+  // strict ABI 5 export-surface check (missing exports) and the trailing ABI
+  // probe check.
+  if (abiVersion !== null && abiVersion !== WX_WASM_CORE_ABI_VERSION) {
+    fail('WX_BUILD_AUDIT_CORE_ABI', `${label}: air_core_abi_version() returned ${String(abiVersion)} (expected ${WX_WASM_CORE_SUPPORTED_ABI_VERSIONS.join(' or ')})`);
+  }
+  const contract = AUDIT_CORE_ABI_CONTRACT;
   const missing = contract.requiredExports.filter((name) => !exportNameSet.has(name));
   if (missing.length > 0) {
     fail('WX_BUILD_AUDIT_CORE_EXPORTS', `${label}: missing ${missing.length} required audit-core export(s): ${missing.slice(0, 8).join(', ')}${missing.length > 8 ? ', ...' : ''}`);
@@ -2121,7 +2106,7 @@ export function validateAuditCoreArtifact(plainBytes, brBytes, label = 'audit_co
   if (unexpected.length > 0) {
     fail('WX_BUILD_AUDIT_CORE_EXPORTS', `${label}: unexpected export(s) outside the pinned audit-core ${contract.profile} profile: ${unexpected.join(', ')}`);
   }
-  if (abiVersion !== WX_WASM_CORE_ABI_VERSION && abiVersion !== WX_WASM_CORE_ABI_VERSION_V5) {
+  if (abiVersion !== WX_WASM_CORE_ABI_VERSION) {
     fail('WX_BUILD_AUDIT_CORE_ABI', `${label}: air_core_abi_version() returned ${String(abiVersion)} (expected ${WX_WASM_CORE_SUPPORTED_ABI_VERSIONS.join(' or ')})`);
   }
   if (typeof capabilities !== 'number' || !Number.isInteger(capabilities) || capabilities < 0 || capabilities > 0xffffffff) {
@@ -3187,7 +3172,7 @@ export function usageText() {
     'sourced from crates/audit-core/dist-v5 or an explicit core override',
     '(options.auditWasmOverrides {core, coreBr} / coreWasmPath / coreBrWasmPath).',
     'Every default real build (engine bundle) always stages ONLY that pair and',
-    'validates the ABI v4 export surface (194 required) / 0 imports / core ABI /',
+    'validates the ABI v5 export surface (240 required) / 0 imports / core ABI /',
     'byte-identical .wasm.br twin fail-closed in plan; stageAuditWasm:false is',
     'rejected in real builds. --probe-only evidence/test builds stage no wasm',
     'unless the canonical core is explicitly requested (stageAuditWasm:true, a',
@@ -3278,7 +3263,7 @@ export function usageText() {
     'other wasm source/destination is rejected fail-closed), runs the shared',
     'AIR1 engine-level zero-template boot prewarm (bootWxAuditEngine:',
     'wx-wasm-loader audit-core profile single instantiation of the',
-    'ABI v3 unified core (173 required exports); plain .wasm first, .wasm.br twin fallback,',
+    'ABI v5 unified core (240 required exports); plain .wasm first, .wasm.br twin fallback,',
     'fail-closed on missing both / ABI mismatch; no kernel session, no',
     'templates) and logs "[audit-wx-engine] boot prewarm ok bootPrewarmMs=...',
     'wasmCoreMs=... moduleLoadMs=... clock=..."; only then does it load',
