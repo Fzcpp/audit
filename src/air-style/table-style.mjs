@@ -43,8 +43,24 @@
  * host global access.
  */
 
-import { evaluateCalc, parseLength } from './values.mjs';
+import {
+  VALUE_CORE_ADAPTER_ERROR,
+  ValueCoreAdapterError,
+  resolveValueCoreAdapter,
+} from './value-core-adapter.mjs';
 import { splitValueTokens } from './value-tokenize.mjs';
+
+function requireValueCoreAdapter(operation) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      `${operation} requires a bound value core adapter (no JS fallback)`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: 'adapter-unbound' },
+    );
+  }
+  return adapter;
+}
 
 /** Cascade property names, kebab-case as normalized by the resolver. */
 export const TABLE_STYLE_PROPS = Object.freeze([
@@ -182,7 +198,7 @@ const MAX_SPACING_CALC_LENGTH = 4096;
 const MAX_SPACING_CALC_DEPTH = 64;
 
 function isBorderSpacingToken(token, lengthCtx) {
-  const len = parseLength(token);
+  const len = requireValueCoreAdapter('parseLength').parseLength(token);
   if (!len) return false;
   if (len.unit !== 'calc') {
     if (!SPACING_LITERAL_LENGTH_RE.test(token)) return false;
@@ -225,11 +241,12 @@ function isBorderSpacingMathToken(token, expression, lengthCtx) {
 // negative in every non-negative font/viewport basis (or syntactically invalid
 // as a length expression). With a length context it is evaluated directly.
 function isNonNegativeCalc(expression, lengthCtx) {
+  const adapter = requireValueCoreAdapter('evaluateCalc');
   if (lengthCtx) {
-    const res = evaluateCalc(expression, lengthCtx);
+    const res = adapter.evaluateCalc(expression, lengthCtx);
     return !!(res && res.unit === 'px' && Number.isFinite(res.value) && res.value >= 0);
   }
-  const zeroRes = evaluateCalc(expression, {
+  const zeroRes = adapter.evaluateCalc(expression, {
     parentFontSize: 0,
     rootFontSize: 0,
     viewport: { width: 0, height: 0 },

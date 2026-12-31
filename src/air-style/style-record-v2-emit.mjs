@@ -25,9 +25,10 @@
  * Pure ESM leaf (browser / WeChat mini-game safe): zero Node built-ins, zero
  * host globals, no DOM access, no host encoding globals.
  * It imports the read-only contracts (`style-record-v2.mjs`,
- * `style-side-tables.mjs`, `style-contract.mjs`) and the single parser module
- * (`values.mjs`) — never `resolver.mjs` (no circular import: the resolver
- * calls into this module, passing the resolved snapshot).
+ * `style-side-tables.mjs`, `style-contract.mjs`), the pure token splitter
+ * (`value-tokenize.mjs`) and the value core adapter (`value-core-adapter.mjs`)
+ * — never `resolver.mjs` (no circular import: the resolver calls into this
+ * module, passing the resolved snapshot).
  *
  * What is emitted (all numeric — zero strings anywhere in words/side tables):
  *   - Words 0..85 (`STYLE_V2_WORD`): layout fields mapped from the computed
@@ -240,16 +241,61 @@ import {
   WHITE_SPACE,
 } from '../air-contracts/style-contract.mjs';
 import {
-  decomposeAffinePercentCalc,
-  evaluateCalc,
-  parseBackgroundPosition,
-  parseBackgroundSize,
-  parseGradient,
-  parseLength,
-  parseObjectPosition,
-  splitTopLevel,
-  splitValueTokens,
-} from './values.mjs';
+  VALUE_CORE_ADAPTER_ERROR,
+  ValueCoreAdapterError,
+  resolveValueCoreAdapter,
+} from './value-core-adapter.mjs';
+import { splitTopLevel, splitValueTokens } from './value-tokenize.mjs';
+
+function requireValueCoreAdapter(operation) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      `${operation} requires a bound value core adapter (no JS fallback)`,
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation, reason: 'adapter-unbound' },
+    );
+  }
+  return adapter;
+}
+
+function parseLengthViaAdapter(text) {
+  if (typeof text !== 'string') return null;
+  return requireValueCoreAdapter('parseLength').parseLength(text);
+}
+
+function evaluateCalcViaAdapter(expression, ctx) {
+  return requireValueCoreAdapter('evaluateCalc').evaluateCalc(expression, ctx);
+}
+
+function decomposeAffinePercentCalcViaAdapter(expression, ctx) {
+  return requireValueCoreAdapter('decomposeAffinePercentCalc').decomposeAffinePercentCalc(expression, ctx);
+}
+
+function parseObjectPositionViaAdapter(text) {
+  return requireValueCoreAdapter('parseObjectPosition').parseObjectPosition(text);
+}
+
+function parseBackgroundPositionViaAdapter(text) {
+  return requireValueCoreAdapter('parseBackgroundPosition').parseBackgroundPosition(text);
+}
+
+function parseBackgroundSizeViaAdapter(text) {
+  return requireValueCoreAdapter('parseBackgroundSize').parseBackgroundSize(text);
+}
+
+function parseGradientViaAdapter(text, currentColor) {
+  const opts = {};
+  if (Array.isArray(currentColor) && currentColor.length === 4) {
+    opts.currentColor = {
+      r: currentColor[0],
+      g: currentColor[1],
+      b: currentColor[2],
+      a: currentColor[3],
+    };
+  }
+  return requireValueCoreAdapter('parseGradient').parseGradient(text, opts);
+}
 
 export { STYLE_V2_PAINT_WORD, getStyleRecordV2Interner };
 
@@ -688,7 +734,7 @@ export function rev2RadiusPercentMask(corners) {
 
 function rev2OutlineTokenWidth(token) {
   if (REV2_OUTLINE_WIDTH_KEYWORDS.has(token)) return true;
-  const len = parseLength(token);
+  const len = parseLengthViaAdapter(token);
   if (len === null || len === undefined) return undefined;
   if (len.unit === 'px' && Number.isFinite(len.value)) return len.value > 0;
   return undefined;
@@ -894,7 +940,7 @@ function resolveUnresolvedCalc(expression, resolved, ctx, label) {
   if (/%/.test(expression)) {
     throw new RangeError(`style-record-v2-emit: ${label} percentage calc() has no rev-0 numeric slot (${expression})`);
   }
-  const result = evaluateCalc(expression, calcContext(resolved, ctx));
+  const result = evaluateCalcViaAdapter(expression, calcContext(resolved, ctx));
   if (!result || result.unit !== 'px' || !Number.isFinite(result.value)) {
     throw new RangeError(`style-record-v2-emit: ${label} calc() could not be resolved to px (${expression})`);
   }
@@ -912,7 +958,7 @@ function resolveUnresolvedCalc(expression, resolved, ctx, label) {
 function decomposeLinearCalcLength(expression, resolved, ctx) {
   if (typeof expression !== 'string') return null;
   if (/(?:^|[^A-Za-z0-9_-])env\s*\(/i.test(expression)) return null;
-  const decomp = decomposeAffinePercentCalc(expression, calcContext(resolved, ctx));
+  const decomp = decomposeAffinePercentCalcViaAdapter(expression, calcContext(resolved, ctx));
   if (decomp === null) return null;
   if (!Number.isFinite(decomp.pct) || !Number.isFinite(decomp.px)) return null;
   return { pct: decomp.pct, px: decomp.px };
@@ -941,7 +987,7 @@ function calcLengthOrLinear(expression, resolved, ctx, label) {
 
 /** Parse one CSS length token (px/%/em/rem/vw/vh/ch/calc) into a typed length row. */
 function lengthFromCssToken(token, resolved, ctx, label) {
-  const parsed = parseLength(token);
+  const parsed = parseLengthViaAdapter(token);
   if (!parsed) throw new RangeError(`style-record-v2-emit: ${label} token "${String(token)}" is not a length`);
   if (parsed.unit === 'calc') {
     return calcLengthOrLinear(parsed.expression, resolved, ctx, label);
@@ -1043,7 +1089,7 @@ function gradientCenterAxisLength(token, resolved, ctx, label) {
   if (lower === 'left' || lower === 'top') return percentLength(0, label);
   if (lower === 'right' || lower === 'bottom') return percentLength(100, label);
   if (lower === 'center') return percentLength(50, label);
-  const parsed = parseLength(token);
+  const parsed = parseLengthViaAdapter(token);
   if (!parsed) {
     throw new RangeError(`style-record-v2-emit: ${label} gradient position token "${String(token)}" is invalid`);
   }
@@ -1060,11 +1106,11 @@ function gradientCenterFromTokens(tokens, resolved, ctx, label) {
   if (tokens.length > 2) {
     throw new RangeError(`style-record-v2-emit: ${label} gradient position has ${tokens.length} tokens (expected 1-2)`);
   }
-  // The single canonical CSS <position> parser (values.mjs) resolves the
+  // The single canonical CSS <position> parser (value core kernel) resolves the
   // horizontal/vertical axis order for 1-2 keyword/length tokens, including
   // vertical-first forms such as "top right" -> "right top", "top center" ->
   // "center top" and lone vertical keywords ("top" -> "center top").
-  const canonical = parseObjectPosition(tokens.join(' '));
+  const canonical = parseObjectPositionViaAdapter(tokens.join(' '));
   if (canonical === null) {
     throw new RangeError(`style-record-v2-emit: ${label} gradient position "${tokens.join(' ')}" is invalid`);
   }
@@ -1124,7 +1170,7 @@ function parseGradientDescriptor(descriptor, kindType, resolved, ctx) {
     if (low === 'farthest-side') { sizeKind = SIDE_V2_GRADIENT_SIZE.farthestSide; continue; }
     if (low === 'closest-corner') { sizeKind = SIDE_V2_GRADIENT_SIZE.closestCorner; continue; }
     if (low === 'farthest-corner') { sizeKind = SIDE_V2_GRADIENT_SIZE.farthestCorner; continue; }
-    const parsed = parseLength(token);
+    const parsed = parseLengthViaAdapter(token);
     if (!parsed) throw new RangeError(`style-record-v2-emit: ${label} unknown token "${token}"`);
     if (parsed.unit === 'calc') {
       explicit.push(calcLengthOrLinear(parsed.expression, resolved, ctx, label));
@@ -1533,7 +1579,7 @@ const VERTICAL_EDGES = Object.freeze({ top: SIDE_V2_POSITION_KEYWORD.top, bottom
 function positionLayerFromTokens(tokens, resolved, ctx, label) {
   let toks = tokens.map((t) => String(t).trim());
   if (toks.length === 1) {
-    const canonical = parseObjectPosition(toks[0]);
+    const canonical = parseObjectPositionViaAdapter(toks[0]);
     if (canonical !== null) toks = splitValueTokens(canonical);
   }
   const low = toks.map((t) => t.toLowerCase());
@@ -1669,7 +1715,7 @@ function normalizeBackgroundSizeLayers(resolved) {
   let result = null;
   const lower = raw.trim().toLowerCase();
   if (lower !== 'initial' && lower !== 'unset') {
-    const canonical = parseBackgroundSize(raw);
+    const canonical = parseBackgroundSizeViaAdapter(raw);
     if (canonical !== null) result = splitCssList(canonical);
   }
   if (BG_SIZE_LIST_CACHE.size >= BG_LIST_CACHE_LIMIT) BG_SIZE_LIST_CACHE.clear();
@@ -1685,7 +1731,7 @@ function normalizeBackgroundPositionLayers(resolved) {
   let result = null;
   const lower = raw.trim().toLowerCase();
   if (lower !== 'initial' && lower !== 'unset') {
-    const canonical = parseBackgroundPosition(raw);
+    const canonical = parseBackgroundPositionViaAdapter(raw);
     if (canonical !== null) result = splitCssList(canonical);
   }
   if (BG_POSITION_LIST_CACHE.size >= BG_LIST_CACHE_LIMIT) BG_POSITION_LIST_CACHE.clear();
@@ -2476,7 +2522,7 @@ function computeObjectPositionAxes(text, resolved, ctx) {
   const tokens = splitValueTokens(text.trim().toLowerCase());
   if (tokens.length === 0) return { x: unsetAxis(), y: unsetAxis() };
   if (tokens.length <= 2) {
-    const canonical = parseObjectPosition(tokens.join(' '));
+    const canonical = parseObjectPositionViaAdapter(tokens.join(' '));
     if (canonical === null) {
       throw new RangeError(`style-record-v2-emit: object-position "${text}" must normalize to 2 tokens`);
     }
@@ -2968,7 +3014,7 @@ export function buildStyleRecordV2FromComputed(bag, context) {
           Math.fround(bag.color.b),
           Math.fround(bag.color.a),
         ];
-      const parsed = parseGradient(String(extrasRev2.textGradient), { currentColor });
+      const parsed = parseGradientViaAdapter(String(extrasRev2.textGradient), currentColor);
       if (parsed !== null && Array.isArray(parsed.stops) && parsed.stops.length > 0) {
         const row = gradientRowFromParsed(parsed, bag, ctx);
         rev2TextGradientRef = internSideRow(tables, 'gradients', row);
