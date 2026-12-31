@@ -97,9 +97,10 @@ import {
   SIDE_V2_STEPS_POSITION,
   SIDE_V2_UNIT,
   SIDE_V2_WORD_BREAK,
+  STYLE_V2_PAINT_WORD,
   getClipShapeRefBoxMeta,
+  getStyleRecordV2Interner,
 } from '../air-contracts/style-side-tables-core.mjs';
-import { STYLE_V2_PAINT_WORD, getStyleRecordV2Interner } from '../air-style/style-record-v2-emit.mjs';
 import {
   resolveClipPath,
   serializeAnimationShorthand,

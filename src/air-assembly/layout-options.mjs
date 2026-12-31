@@ -257,13 +257,13 @@ import {
   STYLE_V2_KIND,
   STYLE_V2_WORD,
 } from '../air-contracts/style-record-v2.mjs';
-import { STYLE_V2_PAINT_WORD } from '../air-style/style-record-v2-emit.mjs';
 import {
   SIDE_TABLE_REF_WORD,
   SIDE_V2_FONT_STYLE,
   SIDE_V2_OVERFLOW_WRAP,
   SIDE_V2_WHITE_SPACE,
   SIDE_V2_WORD_BREAK,
+  STYLE_V2_PAINT_WORD,
 } from '../air-contracts/style-side-tables-core.mjs';
 import {
   adaptPseudoContentForLayout,

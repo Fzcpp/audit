@@ -143,7 +143,6 @@ import {
 } from '../air-contracts/style-record-v2.mjs';
 import { resolveTransformPercentMatrix } from '../air-style/resolver.mjs';
 import { evaluateCalc } from '../air-style/values.mjs';
-import { getStyleRecordV2Interner } from '../air-style/style-record-v2-emit.mjs';
 import {
   collectLayoutExtrasRow,
   encodeLayoutExtrasStream,
@@ -159,6 +158,7 @@ import {
   SIDE_V2_GRID_TRACK_KIND,
   SIDE_V2_TABLE_LAYOUT,
   SIDE_V2_UNIT as V2_SIDE_UNIT,
+  getStyleRecordV2Interner,
 } from '../air-contracts/style-side-tables-core.mjs';
 import {
   UNIT,
