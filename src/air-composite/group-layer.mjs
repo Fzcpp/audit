@@ -605,18 +605,25 @@ function widenOutsetResult(reach, label) {
 }
 
 // `air_render_group_shadow_outset` / `air_render_group_blur_outset` return the
-// `GROUP_LAYER_MAX_DIMENSION` (16384) sentinel when the f64 reach overflows
-// f32 (or an input is non-finite). A genuine finite reach that rounds to f32
-// 16384 is accepted (`Math.fround(jsReach) === 16384`); anything else means
-// the kernel could not represent the reach and the wrapper fails closed
-// instead of silently returning the small sentinel.
-function assertKernelOutsetNotOverflowSentinel(raw, jsReach, label) {
+// `GROUP_LAYER_MAX_DIMENSION` (16384) sentinel when an input is non-finite, the
+// f64 reach is non-finite, or `out_f32(reach)` is non-finite (f32 overflow) —
+// see `crates/audit-render-plan-kernel/src/group_bounds.rs` (`shadow_outset` /
+// `blur_outset`: `if out.is_finite() { out } else { GROUP_BOUNDS_MAX_DIMENSION }`).
+// A genuine finite reach whose f32 rounding is exactly 16384 is returned
+// unclamped. The expected kernel reach MUST be computed from the widened f32
+// inputs actually passed to the export (mirroring the Rust formula exactly):
+// inputs are widened outward to f32, so the kernel reach can legitimately round
+// to 16384 when the JS reach sits in the last f32 ULP below 16384.
+function assertKernelOutsetNotOverflowSentinel(raw, expectedKernelReach, label) {
   if (raw !== GROUP_LAYER_MAX_DIMENSION) return;
-  if (Number.isFinite(jsReach) && Math.fround(jsReach) === GROUP_LAYER_MAX_DIMENSION) return;
+  if (Number.isFinite(expectedKernelReach)
+    && Math.fround(expectedKernelReach) === GROUP_LAYER_MAX_DIMENSION) {
+    return;
+  }
   throw groupBoundsKernelError(
     GROUP_BOUNDS_KERNEL_ERROR_CODE.OVERFLOW_SENTINEL,
-    `${label} returned the ${GROUP_LAYER_MAX_DIMENSION} overflow sentinel for JS f64 reach ${String(jsReach)}`,
-    { label, jsReach, sentinel: GROUP_LAYER_MAX_DIMENSION },
+    `${label} returned the ${GROUP_LAYER_MAX_DIMENSION} overflow sentinel for widened-input f64 reach ${String(expectedKernelReach)}`,
+    { label, expectedKernelReach, sentinel: GROUP_LAYER_MAX_DIMENSION },
   );
 }
 
@@ -809,16 +816,14 @@ function callKernelExport(binding, name, args, label) {
 // fails closed. `insetFlag != 0` maps the kernel `-1` skip sentinel to 0 (JS
 // inset outset).
 function kernelShadowOutset(binding, { offsetX, offsetY, blur, spread }, insetFlag) {
+  const kDx = widenMagnitudeF32(offsetX, 'shadowOutsetFor.offsetX');
+  const kDy = widenMagnitudeF32(offsetY, 'shadowOutsetFor.offsetY');
+  const kBlur = widenMagnitudeF32(blur, 'shadowOutsetFor.blur');
+  const kSpread = widenMagnitudeF32(spread, 'shadowOutsetFor.spread');
   const raw = callKernelExport(
     binding,
     'air_render_group_shadow_outset',
-    [
-      widenMagnitudeF32(offsetX, 'shadowOutsetFor.offsetX'),
-      widenMagnitudeF32(offsetY, 'shadowOutsetFor.offsetY'),
-      widenMagnitudeF32(blur, 'shadowOutsetFor.blur'),
-      widenMagnitudeF32(spread, 'shadowOutsetFor.spread'),
-      insetFlag >>> 0,
-    ],
+    [kDx, kDy, kBlur, kSpread, insetFlag >>> 0],
     'air_render_group_shadow_outset',
   );
   const reach = assertFiniteKernelResult(raw, 'air_render_group_shadow_outset');
@@ -832,8 +837,12 @@ function kernelShadowOutset(binding, { offsetX, offsetY, blur, spread }, insetFl
     }
     return 0;
   }
-  const jsReach = (3 * blur) / 2 + Math.abs(spread) + Math.hypot(offsetX, offsetY);
-  assertKernelOutsetNotOverflowSentinel(reach, jsReach, 'air_render_group_shadow_outset');
+  // Mirror `group_bounds::shadow_outset` on the widened f32 inputs actually
+  // passed to the kernel: `(3 * max(0, blur)) / 2 + |spread| + hypot(dx, dy)`
+  // in f64 (the kernel widens each f32 input back to f64).
+  const expectedKernelReach = (3 * Math.max(0, kBlur)) / 2
+    + Math.abs(kSpread) + Math.hypot(kDx, kDy);
+  assertKernelOutsetNotOverflowSentinel(reach, expectedKernelReach, 'air_render_group_shadow_outset');
   return widenOutsetResult(reach, 'air_render_group_shadow_outset');
 }
 
@@ -841,15 +850,18 @@ function kernelShadowOutset(binding, { offsetX, offsetY, blur, spread }, insetFl
 // outward by one f32 ulp (clamped to F32_MAX) like `kernelShadowOutset`, with
 // the same 16384 overflow-sentinel distinction.
 function kernelBlurOutset(binding, blur) {
+  const kBlur = widenMagnitudeF32(blur, 'filterBlurOutset.blur');
   const raw = callKernelExport(
     binding,
     'air_render_group_blur_outset',
-    [widenMagnitudeF32(blur, 'filterBlurOutset.blur')],
+    [kBlur],
     'air_render_group_blur_outset',
   );
   const reach = assertFiniteKernelResult(raw, 'air_render_group_blur_outset');
-  const jsReach = (3 * blur) / 2;
-  assertKernelOutsetNotOverflowSentinel(reach, jsReach, 'air_render_group_blur_outset');
+  // Mirror `group_bounds::blur_outset` on the widened f32 input actually
+  // passed to the kernel: `(3 * max(0, blur)) / 2` in f64.
+  const expectedKernelReach = (3 * Math.max(0, kBlur)) / 2;
+  assertKernelOutsetNotOverflowSentinel(reach, expectedKernelReach, 'air_render_group_blur_outset');
   return widenOutsetResult(reach, 'air_render_group_blur_outset');
 }
 

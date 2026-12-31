@@ -31,6 +31,7 @@ import { fileURLToPath } from 'node:url';
 
 import { createMockGL, srcModuleUrl } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
+import { RenderContractError } from '../../src/air-contracts/scene-validate.mjs';
 
 const groupLayer = await import(srcModuleUrl('group-layer.mjs'));
 const {
@@ -42,6 +43,7 @@ const {
   clearGroupBoundsKernel,
   getGroupBoundsKernel,
   shadowOutsetFor,
+  shouldAllocateGroupLayer,
   GroupBoundsKernelError,
   GROUP_BOUNDS_KERNEL_ERROR_CODE,
   GROUP_LAYER_MAX_DIMENSION,
@@ -983,6 +985,123 @@ test('m524 P2-1: huge finite blur/spread fails closed typed instead of returning
   );
   assert.equal(pool.getStats().inUse, 0);
   assert.equal(comp.getStackDepth(), 0);
+});
+
+// ---------------------------------------------------------------------------
+// 7b. P2-1 r2: sentinel guard computed on the widened f32 kernel inputs (no
+//     spurious OVERFLOW_SENTINEL in the last f32 ULP band below 16384)
+// ---------------------------------------------------------------------------
+
+test('m524 P2-1 r2: blur(10922.6662) and spread(16383.9993) below 16384 do not throw OVERFLOW_SENTINEL', () => {
+  // JS reach 16383.9993 -> widened f32 kernel reach rounds to f32 16384,
+  // which is a legitimate finite result (not the overflow sentinel).
+  const pureBlur = filterBlurOutset(10922.6662);
+  assert.ok(pureBlur < 16384 && pureBlur > 16383.99, `pure JS blur reach ${pureBlur}`);
+  const kernelBlur = withKernel(() => filterBlurOutset(10922.6662));
+  assert.ok(Number.isFinite(kernelBlur) && kernelBlur >= pureBlur,
+    `kernel blur reach ${kernelBlur} >= pure ${pureBlur}`);
+
+  const pureSpread = shadowOutsetFor({ offsetX: 0, offsetY: 0, blur: 0, spread: 16383.9993 });
+  assert.ok(pureSpread < 16384 && pureSpread > 16383.99, `pure JS spread reach ${pureSpread}`);
+  const kernelSpread = withKernel(() => shadowOutsetFor({ offsetX: 0, offsetY: 0, blur: 0, spread: 16383.9993 }));
+  assert.ok(Number.isFinite(kernelSpread) && kernelSpread >= pureSpread,
+    `kernel spread reach ${kernelSpread} >= pure ${pureSpread}`);
+
+  // Reachable from CSS: computeGroupPaintBounds / parseShadowOutset /
+  // shouldAllocateGroupLayer must not throw OVERFLOW_SENTINEL either.
+  const bounds = withKernel(() => computeGroupPaintBounds(
+    { x: 0, y: 0, width: 100, height: 100 },
+    [{ bounds: [0, 0, 100, 100], filter: 'blur(10922.6662px)' }],
+  ));
+  assert.ok(bounds !== null, 'computeGroupPaintBounds returns bounds');
+  assert.ok(bounds.width >= 100 && bounds.height >= 100, 'bounds cover content');
+
+  const parsed = withKernel(() => parseShadowOutset('0 0 10922.6662px red'));
+  assert.ok(Number.isFinite(parsed) && parsed >= 16383.99, `parseShadowOutset ${parsed}`);
+
+  const shouldAlloc = withKernel(() => shouldAllocateGroupLayer({
+    opacity: 1,
+    children: [{ bounds: [0, 0, 100, 100], filter: 'blur(10922.6662px)' }],
+  }));
+  assert.equal(shouldAlloc, true, 'shouldAllocateGroupLayer does not throw');
+
+  // beginGroup with that filter: fails with the FBO extent limit (reach is
+  // ~16384, exceeding the 2048 pool), NOT with OVERFLOW_SENTINEL.
+  const env = createMockGL({ defaultViewportWidth: 800, defaultViewportHeight: 600 });
+  const pool = createFboPool({ gl: env.gl, maxWidth: 2048, maxHeight: 2048, bucketSize: 32 });
+  const comp = createLayerCompositor({
+    gl: env.gl, fboPool: pool, viewport: [0, 0, 800, 600], groupBoundsKernel: realBinding(),
+  });
+  assert.throws(
+    () => comp.beginGroup({
+      opacity: 0.5,
+      bounds: [0, 0, 100, 100],
+      children: [{ bounds: [0, 0, 100, 100], filter: 'blur(10922.6662px)' }],
+    }),
+    (err) => err instanceof RenderContractError && err.code === 'FBO_EXTENT_EXCEEDS_LIMIT',
+    'beginGroup boundary blur fails with the FBO limit, never OVERFLOW_SENTINEL',
+  );
+  assert.equal(pool.getStats().inUse, 0);
+  assert.equal(comp.getStackDepth(), 0);
+
+  // Genuine values at/above 16384 remain accepted.
+  const at = withKernel(() => filterBlurOutset(16384 / 1.5));
+  assert.ok(at >= 16384 && at < 16400, `blur(16384/1.5) accepted: ${at}`);
+  const above = withKernel(() => filterBlurOutset(16385 / 1.5));
+  assert.ok(above >= 16385 && above < 16401, `blur(16385/1.5) accepted: ${above}`);
+});
+
+test('m524 P2-1 r2: 2000-value sweep across the 16384 boundary band has zero spurious OVERFLOW_SENTINEL throws', () => {
+  setGroupBoundsKernel(realBinding());
+  try {
+    let blurCases = 0;
+    let blurThrows = 0;
+    for (let i = 0; i < 2000; i += 1) {
+      const reach = 16383.99 + (0.02 * i) / 1999;
+      const blur = reach / 1.5;
+      blurCases += 1;
+      try {
+        const out = filterBlurOutset(blur);
+        assert.ok(Number.isFinite(out), `blur sweep ${i}: finite result`);
+      } catch (err) {
+        blurThrows += 1;
+        assert.fail(`blur sweep ${i} (reach ${reach}): unexpected ${err && err.code ? err.code : String(err)}`);
+      }
+    }
+    assert.equal(blurThrows, 0);
+    assert.equal(blurCases, 2000);
+
+    let spreadCases = 0;
+    let spreadThrows = 0;
+    for (let i = 0; i < 2000; i += 1) {
+      const spread = 16383.99 + (0.02 * i) / 1999;
+      spreadCases += 1;
+      try {
+        const out = shadowOutsetFor({ offsetX: 0, offsetY: 0, blur: 0, spread });
+        assert.ok(Number.isFinite(out), `spread sweep ${i}: finite result`);
+      } catch (err) {
+        spreadThrows += 1;
+        assert.fail(`spread sweep ${i} (spread ${spread}): unexpected ${err && err.code ? err.code : String(err)}`);
+      }
+    }
+    assert.equal(spreadThrows, 0);
+    assert.equal(spreadCases, 2000);
+  } finally {
+    clearGroupBoundsKernel();
+  }
+  // The huge-outset fail-closed behavior is unchanged.
+  assert.throws(
+    () => withKernel(() => filterBlurOutset(2.3e38)),
+    (err) => err instanceof GroupBoundsKernelError
+      && err.code === GROUP_BOUNDS_KERNEL_ERROR_CODE.OVERFLOW_SENTINEL,
+    'blur(2.3e38) still throws OVERFLOW_SENTINEL',
+  );
+  assert.throws(
+    () => withKernel(() => filterBlurOutset(1e39)),
+    (err) => err instanceof GroupBoundsKernelError
+      && err.code === GROUP_BOUNDS_KERNEL_ERROR_CODE.NON_FINITE,
+    'blur(1e39) still throws NON_FINITE',
+  );
 });
 
 // ---------------------------------------------------------------------------
