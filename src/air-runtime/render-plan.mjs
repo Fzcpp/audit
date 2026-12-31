@@ -628,6 +628,7 @@ import {
   allowsSoftWrapKeyword,
   buildElementFilterState,
   cloneFilterState,
+  mergeV2PseudoExtrasTextPaint,
   cloneSelectionStyle,
   cloneTextDecoration,
   decorationMetaOf,
@@ -3473,7 +3474,10 @@ export function buildRenderPlan(input = {}) {
     if (v2Pseudo === null && planV2Tables && isStyleRecordV2Row(entry.rawStyle)) {
       v2Pseudo = { words: entry.rawStyle, tables: planV2Tables };
     }
-    entry.normalizedStyle = normalizeStyle(isStyleRecordV2Row(entry.rawStyle) ? entry.rawStyle : (v2Pseudo !== null || isStyleRecord(entry.rawStyle) ? null : entry.rawStyle), sideTables, extras, v2Pseudo);
+    entry.normalizedStyle = mergeV2PseudoExtrasTextPaint(
+      normalizeStyle(isStyleRecordV2Row(entry.rawStyle) ? entry.rawStyle : (v2Pseudo !== null || isStyleRecord(entry.rawStyle) ? null : entry.rawStyle), sideTables, extras, v2Pseudo),
+      extras,
+    );
     if (Array.isArray(entry.backgroundLayers)) {
       const nextStyle = copyStyleV2Meta(entry.normalizedStyle, { ...entry.normalizedStyle, backgroundLayers: entry.backgroundLayers });
       const meta = styleV2MetaOf(nextStyle);

@@ -2466,6 +2466,30 @@ function mergeV2ClipGeometry(style, extras) {
   return style;
 }
 
+export function mergeV2PseudoExtrasTextPaint(style, extras) {
+  if (!style || typeof style !== 'object') return style;
+  if (!extras || typeof extras !== 'object' || Array.isArray(extras)) return style;
+  if (style.textDecoration == null) {
+    try {
+      const fontSizeHint = Math.max(1, finiteOr(style.fontSize, 16));
+      const hintColor = Array.isArray(style.color) ? style.color : null;
+      const decoded = textDecorationFromFields(extras, fontSizeHint, DEFAULT_ROOT_FONT_SIZE, hintColor);
+      if (decoded !== null && decoded !== undefined) style.textDecoration = decoded;
+    } catch (_decorationError) {
+      // Keep the v2-decoded default when extras textDecoration cannot be normalized.
+    }
+  }
+  if (style.selectionStyle == null) {
+    try {
+      const decoded = selectionStyleFromFields(extras, null);
+      if (decoded !== null && decoded !== undefined) style.selectionStyle = decoded;
+    } catch (_selectionError) {
+      // Keep the v2-decoded default when extras selectionStyle cannot be normalized.
+    }
+  }
+  return style;
+}
+
 // M308 (W3.5 S1): a 128-word StyleRecord v2 row passed as `raw` (kernel-mode
 // styleOf returns the v2 row directly) normalizes through the v2-only path
 // with record=null. An explicit v2 context may only contribute its tables; if

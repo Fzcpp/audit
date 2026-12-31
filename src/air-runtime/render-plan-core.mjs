@@ -458,6 +458,7 @@ import {
 } from './render-plan-view.mjs';
 import { normalizeRect } from './render-plan-base.mjs';
 import {
+  mergeV2PseudoExtrasTextPaint,
   normalizeStyle,
   normalizeTextDecoration,
   normalizeTextRuns,
@@ -6221,7 +6222,10 @@ export function preparePlanInput(input, env = {}) {
     const extras = entry.boxExtras !== undefined && entry.boxExtras !== null
       ? entry.boxExtras
       : readPseudoBoxExtras(originNode, pseudo);
-    const normalizedBase = safeNormalize(entry.rawStyle, extras, v2Ctx, originNodeId, pseudo);
+    const normalizedBase = mergeV2PseudoExtrasTextPaint(
+      safeNormalize(entry.rawStyle, extras, v2Ctx, originNodeId, pseudo),
+      extras,
+    );
     const normalizedStyle = Array.isArray(entry.backgroundLayers)
       ? { ...normalizedBase, backgroundLayers: entry.backgroundLayers }
       : normalizedBase;
