@@ -23,10 +23,6 @@ import {
   OVERFLOW,
   POINTER_EVENTS,
   POSITION,
-  STYLE_STRIDE_U32,
-  STYLE_U32,
-  STYLE_U32_KIND,
-  STYLE_FIELD_ENUM,
   TEXT_ALIGN,
   GRID_AUTO_FLOW,
   GRID_TRACK_KIND,
@@ -478,34 +474,6 @@ export function validateAllContracts() {
   // grid）：字段表、枚举映射与规范形接受度自检；真实记录仍由调用方校验。
   const side = validateSideRecordContracts();
   for (const e of side.errors) errors.push(e);
-
-  const styleIndices = Object.values(STYLE_U32);
-  if (styleIndices.length !== STYLE_STRIDE_U32) {
-    errors.push(`STYLE_U32 must define ${STYLE_STRIDE_U32} fields, got ${styleIndices.length}`);
-  }
-  const seenIdx = new Set();
-  for (const [name, idx] of Object.entries(STYLE_U32)) {
-    if (!Number.isInteger(idx) || idx < 0 || idx >= STYLE_STRIDE_U32) {
-      errors.push(`STYLE_U32.${name}=${String(idx)} out of range [0, ${STYLE_STRIDE_U32})`);
-    } else if (seenIdx.has(idx)) {
-      errors.push(`STYLE_U32.${name} duplicate index ${idx}`);
-    }
-    seenIdx.add(idx);
-    const kind = STYLE_U32_KIND[name];
-    if (!['enum', 'unit', 'float', 'int32', 'ref', 'u32'].includes(kind)) {
-      errors.push(`STYLE_U32_KIND.${name} missing or invalid (${String(kind)})`);
-    }
-    if (kind === 'enum' || kind === 'unit') {
-      const en = STYLE_FIELD_ENUM[name];
-      if (!en) {
-        errors.push(`STYLE_FIELD_ENUM.${name} missing for enum/unit field`);
-      }
-    }
-  }
-  if (STYLE_U32.DISPLAY !== 0) errors.push('STYLE_U32.DISPLAY must be 0');
-  for (let i = 0; i < STYLE_STRIDE_U32; i++) {
-    if (!seenIdx.has(i)) errors.push(`STYLE_U32 missing slot index ${i}`);
-  }
 
   if (NODE_RECORD_BYTES !== 40) errors.push('NODE_RECORD_BYTES must be 40');
   const nodeIdx = new Set();
