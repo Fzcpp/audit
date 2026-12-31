@@ -50,7 +50,7 @@ import {
 import { doc, el } from './helpers.mjs';
 import { applyGapWords } from '../air-style-kernel/gap-oracle.mjs';
 
-const WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url));
+const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 
 let cachedWasmBytes = null;

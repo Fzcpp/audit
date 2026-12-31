@@ -27,6 +27,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import {
+  SELECTOR_KERNEL_FUNCTION_EXPORTS,
   SelectorError,
   SelectorKernelError,
   createSelectorParser,
@@ -370,12 +371,14 @@ test('PARSE-1b: kernel unavailable or non-kernel parser fails closed with the ty
   );
   // A partial export surface (missing the 8 air_style_selector_* functions)
   // is rejected fail-closed by createSelectorKernelParser, so it can never be
-  // installed as the kernel parser.
-  const defaultStyleKernel = instantiateKernel(
-    fileURLToPath(new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url)),
-  );
+  // installed as the kernel parser. The unified core links the selector-parse
+  // feature, so the partial surface is modelled by stripping those exports.
+  const coreBinding = instantiateKernel(CORE_V5_WASM_PATH);
+  const partialExports = { ...coreBinding.exports };
+  for (const name of SELECTOR_KERNEL_FUNCTION_EXPORTS) delete partialExports[name];
+  const partialStyleKernel = { exports: partialExports, memory: coreBinding.memory };
   assert.throws(
-    () => setSelectorKernelParser(createSelectorParser(defaultStyleKernel)),
+    () => setSelectorKernelParser(createSelectorParser(partialStyleKernel)),
     (err) => err instanceof SelectorKernelUnavailableError,
   );
   // Kernel-internal failures (non-SelectorError, non-SelectorKernelError) are

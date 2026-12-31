@@ -1,8 +1,9 @@
 /**
- * Node harness for the audit-style-kernel PoC wasm artifact.
+ * Node harness for the linked style kernel namespace in the unified core.
  *
- * Loads `crates/audit-style-kernel/dist/audit_style_kernel.wasm`, stages the
- * APR1 rules blob + AST1 tree blob through the `air_style_*` exports and
+ * Loads `crates/audit-core/dist-v5/audit_core.wasm` (core ABI 5; the standalone
+ * `crates/audit-style-kernel/dist/audit_style_kernel.wasm` is retired), stages
+ * the APR1 rules blob + AST1 tree blob through the `air_style_*` exports and
  * returns the per-node 128-word records, row error codes and the side-table
  * dump decoded through the magic-dispatching reference decoder (non-canonical
  * UST1 v1 live payload; legacy SST1 v2 decoder kept for migration tests).
@@ -12,9 +13,10 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { UST1_FLAG_CANONICAL_SORTED_ROWS, decodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
+import { CORE_WASM_RELATIVE_PATH } from '../../src/air-kernel-core/core-loader.mjs';
 
 export const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url),
+  new URL(`../../${CORE_WASM_RELATIVE_PATH}`, import.meta.url),
 );
 
 export function loadWasmBytes() {

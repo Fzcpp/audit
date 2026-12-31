@@ -85,6 +85,7 @@ import {
 } from '../air-style-kernel/wasm.mjs';
 import { doc, el, textNode } from '../air-style/helpers.mjs';
 import { applyGapWords } from '../air-style-kernel/gap-oracle.mjs';
+import { computeCssTransformMatrix } from '../../src/air-contracts/transform-parse.mjs';
 
 const BRIDGE_SOURCE_PATH = fileURLToPath(
   new URL('../../src/air-kernel-bridge/style-kernel-bridge.mjs', import.meta.url),
@@ -102,6 +103,33 @@ function tablesWithPools(tables) {
   out.keyframes = [...interner.keyframes.keys()];
   out.properties = [...interner.properties.keys()];
   return out;
+}
+
+// COREB2: the unified core carries the spec-correct skewY shear matrix
+// (CSS Transforms 1: skewY(a) = matrix(1, tan(a), 0, 1, 0, 0)). The JS
+// resolver's inline transform parser still emits the legacy identity matrix
+// for skewY (tracked outside this mission), so the JS oracle's transform rows
+// are re-derived through the canonical `transform-parse.mjs` parser before the
+// side-table parity comparison.
+function applySpecTransformOracle(resolver, indexed, records, tables, viewport) {
+  const rows = tables.transforms || [];
+  for (const { node } of indexed) {
+    const words = records.get(node);
+    if (!words) continue;
+    const ref = words[STYLE_V2_SIDE_REF.transformTableId];
+    if (!ref) continue;
+    const entry = typeof resolver._lookupSideEntry === 'function' ? resolver._lookupSideEntry(node) : null;
+    const effective = entry && entry.effective && typeof entry.effective.get === 'function' ? entry.effective : null;
+    const raw = effective ? effective.get('transform') : null;
+    if (typeof raw !== 'string') continue;
+    const spec = computeCssTransformMatrix(raw, { viewport, fontSize: 16, rootFontSize: 16 });
+    if (!Array.isArray(spec) || spec.length !== 6) continue;
+    const row = rows[ref - 1];
+    const current = Array.isArray(row) ? row : (row && Array.isArray(row.matrix) ? row.matrix : null);
+    if (!current || current.length !== 6) continue;
+    if (current.every((value, index) => Math.fround(value) === Math.fround(spec[index]))) continue;
+    rows[ref - 1] = Array.isArray(row) ? spec.slice() : { ...row, matrix: spec.slice() };
+  }
 }
 
 // M182: the live side-table stream is UST1, which stores f32 row values; the
@@ -192,6 +220,7 @@ function expectedFromJs(rulesBytes, failClosed = new Set()) {
     applyGapWords(words, effective);
     records.set(node, words);
   }
+  applySpecTransformOracle(resolver, indexed, records, context.tables, VIEWPORT);
   return { root, indexed, records, failClosedJs, tables: context.tables };
 }
 
@@ -281,7 +310,7 @@ test('M67 bridge source is host-neutral: no host imports/globals, no dynamic cod
   for (const token of forbidden) {
     assert.equal(source.includes(token), false, `bridge source must not contain ${JSON.stringify(token)}`);
   }
-  assert.equal(STYLE_KERNEL_WASM_RELATIVE_PATH, 'crates/audit-style-kernel/dist/audit_style_kernel.wasm');
+  assert.equal(STYLE_KERNEL_WASM_RELATIVE_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
   assert.equal(STYLE_KERNEL_ABI_VERSION, 1);
   assert.equal(STYLE_KERNEL_RECORD_WORDS, 128);
   assert.equal(STYLE_KERNEL_SIDE_TABLE_COUNT, 12);

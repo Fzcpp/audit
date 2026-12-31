@@ -7,8 +7,8 @@
  *     bottom 4, text-top 5, text-bottom 6, sub 7, super 8) for every CSS
  *     keyword, matching the Rust style kernel (`V2_VERTICAL_ALIGN` in
  *     `crates/audit-style-kernel/src/contract.rs`, `clean_css_keyword` +
- *     lookup in `emit.rs`) — cross-checked against the committed
- *     `crates/audit-style-kernel/dist/audit_style_kernel.wasm` kernel rows;
+ *     lookup in `emit.rs`) — cross-checked against the committed unified core
+ *     `crates/audit-core/dist-v5/audit_core.wasm` kernel rows;
  *   - numeric values (px/%/em/rem/vw/vh, plain zero) keep word 85 == 0 and
  *     ride the rev1 numeric words 122/123 exactly as before;
  *   - `decodeStyleRecordV2Strict`, `decodeStyleRecordV2Fields().enums` and
@@ -46,7 +46,7 @@ import { normalizeStyleRecordV2Only } from '../../src/air-runtime/style-record-v
 import { doc, el } from './helpers.mjs';
 
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
-const WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url));
+const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
 
 // Kernel `V2_VERTICAL_ALIGN` table pinned from
 // crates/audit-style-kernel/src/contract.rs (identical order to the layout

@@ -1,6 +1,6 @@
 /**
  * M112 style-kernel resolver SCX1/SCR1 integration: `getComputedExtraStyle`
- * and `getRawCustom` against the committed 300-export
+ * and `getRawCustom` against the committed
  * `crates/audit-core/dist-v5/audit_core.wasm` unified core (adapter path) and
  * the wasm-bytes bridge path, plus graceful degradation on mock/legacy bindings
  * without the computed-extras exports.
@@ -26,7 +26,6 @@ import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rul
 import { doc, el } from './helpers.mjs';
 
 const CORE_V5_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
-const DEFAULT_STYLE_WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url));
 const VIEWPORT = Object.freeze({ width: 800, height: 600 });
 
 let cachedCoreBytes = null;
@@ -388,18 +387,25 @@ test('M112 wasmBytes bridge path: SCX1/SCR1 read through bridge exports match th
 // 5. Graceful degradation on mock / legacy bindings without the exports
 // ---------------------------------------------------------------------------
 
-function makeLegacyExports({ includeExtras = false, includeCustom = false } = {}) {
-  // Minimal style exports table accepted by the adapter is heavy to fake; the
-  // real default standalone style kernel dist (18 exports) has none of the
-  // computed-extras exports and is the genuine legacy binding.
-  void includeExtras;
-  void includeCustom;
-  return new Uint8Array(readFileSync(DEFAULT_STYLE_WASM_PATH));
+function makeLegacyBridge() {
+  // The standalone default style dist is retired (SDBA). Model the legacy
+  // binding on the committed unified core's style surface with the
+  // computed-extras / custom-props export groups stripped: the bridge then
+  // exposes no SCX1/SCR1 tables and the facade getters stay graceful nulls.
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(coreBytes()), {});
+  const surface = {};
+  for (const key of Object.keys(instance.exports)) {
+    if (key === 'air_core_abi_version' || key === 'air_core_capabilities') continue;
+    if (key.startsWith('air_style_extras_')) continue;
+    if (key.startsWith('air_style_custom_props_')) continue;
+    surface[key] = instance.exports[key];
+  }
+  return createStyleKernelBridge({ exports: surface, memory: instance.exports.memory });
 }
 
-test('M112 default standalone style dist (no computed-extras exports): graceful null, hasKernelExtras false', () => {
+test('M112 kernel surface without computed-extras exports: graceful null, hasKernelExtras false', () => {
   const facade = createStyleKernelResolver({
-    wasmBytes: makeLegacyExports(),
+    bridge: makeLegacyBridge(),
     precompiledRules: apr1FromCss([MAIN_CSS]),
   });
   assert.equal(facade.kernelKind, 'bridge');

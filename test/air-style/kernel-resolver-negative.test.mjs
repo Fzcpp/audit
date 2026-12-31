@@ -19,6 +19,7 @@ import {
   StyleKernelResolverError,
 } from '../../src/air-style/kernel-common.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
+import { createStyleKernelBridge } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
 import {
   STYLE_V2_REV2_BLEND,
   STYLE_V2_REV2_FLAG,
@@ -32,7 +33,7 @@ import {
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { doc, el } from './helpers.mjs';
 
-const WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url));
+const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
 let cachedWasmBytes = null;
 function wasmBytes() {
   if (cachedWasmBytes === null) cachedWasmBytes = new Uint8Array(readFileSync(WASM_PATH));
@@ -343,26 +344,18 @@ test('M250 unsupported resolver methods fail closed with UNSUPPORTED_METHOD', ()
   assert.equal(isStyleKernelResolver({}), false);
 });
 
-test('M250 content/counter gap: JS contentDelegate delegation vs fail-closed', () => {
+test('M250 content/counter gap: kernel SCT1 content rows vs JS contentDelegate fallback', () => {
   const rules = [{ selector: 'div::before', declarations: { content: 'counter(x)', color: '#ff0000' } }];
   const node = el('div');
   const root = doc([node]);
   const bytes = apr1FromRules(rules);
   const viewport = { width: 1000, height: 800 };
 
-  const noDelegate = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: bytes });
-  assert.equal(noDelegate.hasContentDelegate, false);
-  assert.equal(typeof noDelegate.getPseudoContent, 'function');
-  noDelegate.resolveTree(root, { viewport });
-  assert.throws(
-    () => noDelegate.getPseudoContent(node, '::before'),
-    (err) => err instanceof StyleKernelResolverError
-      && err.code === STYLE_KERNEL_RESOLVER_ERROR.CONTENT_UNSUPPORTED,
-    'content without a delegate fails closed',
-  );
-
+  // The committed unified core links the SCT1 content-info surface, so the
+  // kernel rows are the only content source: the JS contentDelegate is inert
+  // (accepted, never invoked) and the counter row resolves as unsupported.
   const calls = [];
-  const fnDelegate = createStyleKernelResolver({
+  const coreWithDelegate = createStyleKernelResolver({
     wasmBytes: wasmBytes(),
     precompiledRules: bytes,
     contentDelegate: (n, pseudo, options) => {
@@ -370,20 +363,64 @@ test('M250 content/counter gap: JS contentDelegate delegation vs fail-closed', (
       return { kind: 'string', raw: 'counter(x)', text: '1', unsupported: [] };
     },
   });
+  assert.equal(coreWithDelegate.hasKernelContent, true, 'unified core exposes SCT1 content rows');
+  coreWithDelegate.resolveTree(root, { viewport });
+  const kernelContent = coreWithDelegate.getPseudoContent(node, '::before', { viewport });
+  assert.equal(kernelContent.kind, 'unsupported', 'counter(x) resolves from the kernel SCT1 row');
+  assert.deepEqual(kernelContent.unsupported, ['counter']);
+  assert.equal(calls.length, 0, 'the JS contentDelegate is inert when kernel content is active');
+
+  // A kernel binding that genuinely lacks the content-info exports keeps the
+  // delegate path: no delegate fails closed, a function / resolver-like
+  // delegate is consulted.
+  const coreInstance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes()), {});
+  const contentLessSurface = {};
+  for (const key of Object.keys(coreInstance.exports)) {
+    if (key === 'air_core_abi_version' || key === 'air_core_capabilities') continue;
+    if (key.startsWith('air_style_content_')) continue;
+    contentLessSurface[key] = coreInstance.exports[key];
+  }
+  const contentLessOptions = () => ({
+    bridge: createStyleKernelBridge({
+      exports: { ...contentLessSurface },
+      memory: coreInstance.exports.memory,
+    }),
+    precompiledRules: bytes,
+  });
+
+  const noDelegate = createStyleKernelResolver(contentLessOptions());
+  assert.equal(noDelegate.hasKernelContent, false, 'surface without content-info reports no kernel content');
+  assert.equal(noDelegate.hasContentDelegate, false);
+  assert.equal(typeof noDelegate.getPseudoContent, 'function');
+  noDelegate.resolveTree(root, { viewport });
+  assert.throws(
+    () => noDelegate.getPseudoContent(node, '::before'),
+    (err) => err instanceof StyleKernelResolverError
+      && err.code === STYLE_KERNEL_RESOLVER_ERROR.CONTENT_UNSUPPORTED,
+    'content without kernel rows or a delegate fails closed',
+  );
+
+  const delegateCalls = [];
+  const fnDelegate = createStyleKernelResolver({
+    ...contentLessOptions(),
+    contentDelegate: (n, pseudo, options) => {
+      delegateCalls.push([n, pseudo, options]);
+      return { kind: 'string', raw: 'counter(x)', text: '1', unsupported: [] };
+    },
+  });
   assert.equal(fnDelegate.hasContentDelegate, true);
   const delegated = fnDelegate.getPseudoContent(node, '::before', { viewport });
   assert.deepEqual(delegated, { kind: 'string', raw: 'counter(x)', text: '1', unsupported: [] });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0][0], node);
-  assert.equal(calls[0][1], '::before');
-  assert.deepEqual(calls[0][2], { viewport });
+  assert.equal(delegateCalls.length, 1);
+  assert.equal(delegateCalls[0][0], node);
+  assert.equal(delegateCalls[0][1], '::before');
+  assert.deepEqual(delegateCalls[0][2], { viewport });
 
   const resolverLike = {
     getPseudoContent: (n, pseudo) => ({ kind: 'none', raw: 'none', text: '', unsupported: [], from: pseudo }),
   };
   const objDelegate = createStyleKernelResolver({
-    wasmBytes: wasmBytes(),
-    precompiledRules: bytes,
+    ...contentLessOptions(),
     getPseudoContent: resolverLike,
   });
   assert.deepEqual(objDelegate.getPseudoContent(node, '::before'), {

@@ -54,7 +54,7 @@ after(() => {
   setValueCoreAdapterProvider(priorValueProvider);
 });
 
-const WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url));
+const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
 let cachedWasmBytes = null;
 function kernelWasmBytes() {
   if (cachedWasmBytes === null) cachedWasmBytes = new Uint8Array(readFileSync(WASM_PATH));

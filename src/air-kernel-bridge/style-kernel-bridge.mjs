@@ -1,6 +1,8 @@
 /**
- * Standalone JS adapter for the audit-style-kernel wasm artifact
- * (`crates/audit-style-kernel/dist/audit_style_kernel.wasm`, 0 imports).
+ * Standalone JS adapter for the style kernel namespace linked into the unified
+ * core (`crates/audit-core/dist-v5/audit_core.wasm`, core ABI 5, 0 imports).
+ * The former standalone artifact (`crates/audit-style-kernel/dist/audit_style_kernel.wasm`)
+ * is retired; `STYLE_KERNEL_WASM_RELATIVE_PATH` now points at the unified core.
  *
  * Pure ESM leaf for browser and WeChat mini-game bundles: zero host built-ins,
  * zero DOM access, zero host encoding globals, no dynamic code generation, LF
@@ -77,6 +79,7 @@
 import { SIDE_TABLE_KIND } from '../air-contracts/style-side-tables-core.mjs';
 import { STYLE_RECORD_V2_STRIDE_WORDS } from '../air-contracts/style-record-v2.mjs';
 import { UST1_FLAG_CANONICAL_SORTED_ROWS, decodeUst1 } from '../air-contracts/ust1-codec.mjs';
+import { CORE_WASM_RELATIVE_PATH } from '../air-kernel-core/core-loader.mjs';
 import {
   CORE_HANDOFF_CAPABILITY,
   CORE_HANDOFF_KNOWN_CAPABILITIES,
@@ -84,7 +87,7 @@ import {
   styleStatusToSegmentError,
 } from '../air-kernel-core/handoff-segments.mjs';
 
-export const STYLE_KERNEL_WASM_RELATIVE_PATH = 'crates/audit-style-kernel/dist/audit_style_kernel.wasm';
+export const STYLE_KERNEL_WASM_RELATIVE_PATH = CORE_WASM_RELATIVE_PATH;
 export const STYLE_KERNEL_ABI_VERSION = 1;
 export const STYLE_KERNEL_HANDOFF_EXPORTS = Object.freeze([
   'air_style_publish_segments',
@@ -107,6 +110,9 @@ export const STYLE_KERNEL_CORE_KNOWN_MASK_V3 = CORE_HANDOFF_KNOWN_CAPABILITIES;
 // M376: core ABI v4 adds CAP_RENDER_FILTERS_GROUPS 0x2000 and
 // CAP_RENDER_RESOURCES 0x4000 -> known mask 0x7ffe.
 export const STYLE_KERNEL_CORE_KNOWN_MASK_V4 = 0x7ffe;
+// ABI 5 (the only committed core profile since M483) keeps bits 1..30 known
+// (0x7ffffffe); the retired v2/v3/v4 masks above stay as historical constants.
+export const STYLE_KERNEL_CORE_KNOWN_MASK_V5 = CORE_HANDOFF_KNOWN_CAPABILITIES;
 export const STYLE_KERNEL_RECORD_WORDS = STYLE_RECORD_V2_STRIDE_WORDS;
 export const STYLE_KERNEL_SIDE_TABLE_COUNT = SIDE_TABLE_KIND.length;
 export const STYLE_KERNEL_SST1_VERSION = 2;
@@ -1000,9 +1006,9 @@ function inspectStyleKernelCoreContract(exportsObj) {
       { operation: 'validate', cause: err },
     );
   }
-  if (!Number.isInteger(abiVersion) || abiVersion < 1 || abiVersion > 4) {
+  if (!Number.isInteger(abiVersion) || abiVersion !== 5) {
     throw new StyleKernelError(
-      `style kernel unified core ABI version ${String(abiVersion)} is unsupported (expected 1, 2, 3 or 4)`,
+      `style kernel unified core ABI version ${String(abiVersion)} is unsupported (expected 5; core ABI 1-4 profiles are retired)`,
       STYLE_KERNEL_ERROR.ABI_VERSION_MISMATCH,
       { operation: 'validate', abiVersion },
     );
@@ -1032,9 +1038,9 @@ function inspectStyleKernelCoreContract(exportsObj) {
       { operation: 'validate', capabilities: mask, reason: 'reserved-bit-set' },
     );
   }
-  const knownMask = abiVersion === 4
-    ? STYLE_KERNEL_CORE_KNOWN_MASK_V4
-    : abiVersion === 3 ? STYLE_KERNEL_CORE_KNOWN_MASK_V3 : STYLE_KERNEL_CORE_KNOWN_MASK_V2;
+  const knownMask = abiVersion === 5
+    ? STYLE_KERNEL_CORE_KNOWN_MASK_V5
+    : abiVersion === 4 ? STYLE_KERNEL_CORE_KNOWN_MASK_V4 : STYLE_KERNEL_CORE_KNOWN_MASK_V3;
   const unknownBits = (mask & ~knownMask) >>> 0;
   if (unknownBits !== 0) {
     throw new StyleKernelError(
@@ -3941,7 +3947,7 @@ export class StyleKernelSession {
       || typeof this._exports.air_style_publish_segments !== 'function'
       || typeof this._exports.air_style_segment_id !== 'function') {
       throw new StyleKernelError(
-        `style kernel handoff segments are unavailable (core ABI ${String(contract.abiVersion)}, capabilities ${String(contract.capabilities)}; need ABI 3 or 4 + CAP_ARENA_HANDOFF and publish/segment_id exports)`,
+        `style kernel handoff segments are unavailable (core ABI ${String(contract.abiVersion)}, capabilities ${String(contract.capabilities)}; need core ABI 5 + CAP_ARENA_HANDOFF and publish/segment_id exports)`,
         STYLE_KERNEL_ERROR.HANDOFF_UNAVAILABLE,
         {
           operation,

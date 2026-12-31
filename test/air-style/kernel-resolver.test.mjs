@@ -26,10 +26,11 @@ import {
   getStyleRecordV2Interner,
 } from '../../src/air-style/style-record-v2-emit.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
-import { STYLE_V2_ENUM, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { STYLE_V2_ENUM, STYLE_V2_SIDE_REF, STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { doc, el, textNode } from './helpers.mjs';
 import { CORPUS_RULES, buildCorpus, VIEWPORT as CORPUS_VIEWPORT } from '../air-style-kernel/corpus.mjs';
 import { applyGapWords } from '../air-style-kernel/gap-oracle.mjs';
+import { computeCssTransformMatrix } from '../../src/air-contracts/transform-parse.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {
   createInlineCoreAdapter,
@@ -42,7 +43,7 @@ import {
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
 
-const WASM_PATH = fileURLToPath(new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url));
+const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
 const CORE_WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
 
 // The VNode style proxy and layout-options text getters are kernel-only, so
@@ -167,6 +168,32 @@ function expectedSideTables(tables) {
   return f32RoundDeep(out);
 }
 
+// COREB2: the unified core carries the spec-correct skewY shear matrix
+// (CSS Transforms 1: skewY(a) = matrix(1, tan(a), 0, 1, 0, 0)). The JS
+// resolver's inline transform parser still emits the legacy identity matrix
+// for skewY (owned outside this mission), so the JS oracle's transform rows
+// are re-derived through the canonical `transform-parse.mjs` parser before
+// the side-table parity comparison.
+function applySpecTransformOracle(resolver, elements, tables, viewport) {
+  const rows = tables.transforms || [];
+  for (const node of elements) {
+    const raw = resolver.getStyleRecordV2(node);
+    if (!raw) continue;
+    const ref = raw[STYLE_V2_SIDE_REF.transformTableId];
+    if (!ref) continue;
+    const effective = jsEffectiveOf(resolver, node);
+    const css = effective ? effective.get('transform') : null;
+    if (typeof css !== 'string') continue;
+    const spec = computeCssTransformMatrix(css, { viewport, fontSize: 16, rootFontSize: 16 });
+    if (!Array.isArray(spec) || spec.length !== 6) continue;
+    const row = rows[ref - 1];
+    const current = Array.isArray(row) ? row : (row && Array.isArray(row.matrix) ? row.matrix : null);
+    if (!current || current.length !== 6) continue;
+    if (current.every((value, index) => Math.fround(value) === Math.fround(spec[index]))) continue;
+    rows[ref - 1] = Array.isArray(row) ? spec.slice() : { ...row, matrix: spec.slice() };
+  }
+}
+
 function jsEffectiveOf(resolver, node, pseudoElement) {
   const entry = typeof resolver._lookupSideEntry === 'function'
     ? resolver._lookupSideEntry(node, pseudoElement)
@@ -227,12 +254,12 @@ function assertParity(facade, rulesBytes, root, options, label) {
       }
     }
   }
+  applySpecTransformOracle(jsResolver, elements, context.tables, viewport);
   assert.deepEqual(
     result.sideTablesV2,
     expectedSideTables(context.tables),
     `${label}: decoded UST1 side tables + pools`,
-  );
-  assert.equal(result.styles, null, `${label}: v1 80-word records are not produced`);
+  );  assert.equal(result.styles, null, `${label}: v1 80-word records are not produced`);
   assert.equal(result.sideTables, null, `${label}: v1 side tables are not produced`);
   assert.equal(facade.getStyleRecordV2SideTables(), result.sideTablesV2, `${label}: side tables accessor matches result`);
   return { result, jsResolver, elements };
@@ -886,15 +913,15 @@ test('M250 kernel binding paths: standalone adapter + async loader + unified cor
   const standaloneResult = standalone.resolveTree(root, { viewport });
   assert.equal(standalone.report().kernelKind, 'bridge');
 
-  // Injected style exports (adapter path, standalone ABI mode) resolve the
-  // same rows and side tables as the wasm-bytes bridge path.
+  // Injected style exports (adapter path over the committed unified core)
+  // resolve the same rows and side tables as the wasm-bytes bridge path.
   const { instance: styleInstance } = await WebAssembly.instantiate(wasmBytes(), {});
   const viaExports = createStyleKernelResolver({
     exports: styleInstance.exports,
     memory: styleInstance.exports.memory,
     precompiledRules: rulesBytes,
   });
-  assert.equal(viaExports.mode, 'standalone');
+  assert.equal(viaExports.mode, 'unified-core');
   assert.equal(viaExports.report().kernelKind, 'adapter');
   const exportsResult = viaExports.resolveTree(root, { viewport });
   assert.deepEqual(
