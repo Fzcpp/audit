@@ -9,7 +9,6 @@ import {
   BORDER_STYLE,
   DISPLAY,
   OVERFLOW,
-  STYLE_STRIDE_U32,
   VISIBILITY,
 } from '../air-contracts/style-contract.mjs';
 import { resolveTransformPercentMatrix } from '../air-style/resolver.mjs';
@@ -281,10 +280,14 @@ export function resolveStyleGradientRaw(style, sideTables) {
 }
 
 
+// Min typed-row byte floor for shape detection: v1 80-word rows are 320B and
+// v2 128-word rows are 512B, so both match.
+const STYLE_RECORD_MIN_BYTES = 320;
+
 export function isStyleRecord(raw) {
   if (!raw || typeof raw !== 'object') return false;
-  if (raw instanceof ArrayBuffer) return raw.byteLength >= STYLE_STRIDE_U32 * 4;
-  if (ArrayBuffer.isView(raw)) return raw.byteLength >= STYLE_STRIDE_U32 * 4;
+  if (raw instanceof ArrayBuffer) return raw.byteLength >= STYLE_RECORD_MIN_BYTES;
+  if (ArrayBuffer.isView(raw)) return raw.byteLength >= STYLE_RECORD_MIN_BYTES;
   return Boolean(raw.f32 && raw.u32 && typeof raw.f32.length === 'number');
 }
 
