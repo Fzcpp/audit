@@ -12,7 +12,7 @@ import {
   resolveClipPath,
   splitValueTokens,
 } from '../../src/air-style/values.mjs';
-import { readStyleF32, readStyleU32, STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { normalizeStyleRecordV2Only } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { doc, el } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
@@ -123,28 +123,28 @@ test('M739 resolver: color-mix survives cascade into color/bg/border slots; inva
   const c = el('div', { className: 'c' });
   const d = el('div', { className: 'd' });
   const res = resolver.resolveTree(doc([a, b, c, d]), { viewport: VP });
-  const recA = res.styles.get(a);
-  closeNum(readStyleF32(recA, STYLE_U32.COLOR_R), 0.4);
-  closeNum(readStyleF32(recA, STYLE_U32.COLOR_B), 0.6);
-  closeNum(readStyleF32(recA, STYLE_U32.BG_COLOR_R), 0);
-  closeNum(readStyleF32(recA, STYLE_U32.BG_COLOR_G), 0.25);
-  closeNum(readStyleF32(recA, STYLE_U32.BG_COLOR_B), 0.75);
+  const recA = normalizeStyleRecordV2Only({ words: res.stylesV2.get(a), tables: res.sideTablesV2 });
+  closeNum(recA.color[0], 0.4);
+  closeNum(recA.color[2], 0.6);
+  closeNum(recA.bgColor[0], 0);
+  closeNum(recA.bgColor[1], 0.25);
+  closeNum(recA.bgColor[2], 0.75);
   // invalid (display-p3) mix declaration is ignored: the valid lower one wins
-  const recB = res.styles.get(b);
-  closeNum(readStyleF32(recB, STYLE_U32.COLOR_B), 1);
-  closeNum(readStyleF32(recB, STYLE_U32.COLOR_R), 0);
+  const recB = normalizeStyleRecordV2Only({ words: res.stylesV2.get(b), tables: res.sideTablesV2 });
+  closeNum(recB.color[2], 1);
+  closeNum(recB.color[0], 0);
   // M1502: a supported hsl mix declaration is retained in the color slot (magenta)
-  const recD = res.styles.get(d);
-  closeNum(readStyleF32(recD, STYLE_U32.COLOR_R), 1);
-  closeNum(readStyleF32(recD, STYLE_U32.COLOR_G), 0);
-  closeNum(readStyleF32(recD, STYLE_U32.COLOR_B), 1);
+  const recD = normalizeStyleRecordV2Only({ words: res.stylesV2.get(d), tables: res.sideTablesV2 });
+  closeNum(recD.color[0], 1);
+  closeNum(recD.color[1], 0);
+  closeNum(recD.color[2], 1);
   // border shorthand color-mix reaches the border color slot
-  const recC = res.styles.get(c);
+  const recC = normalizeStyleRecordV2Only({ words: res.stylesV2.get(c), tables: res.sideTablesV2 });
   const line = { r: 0x33 / 255, g: 0x44 / 255, b: 0x66 / 255 };
-  closeNum(readStyleF32(recC, STYLE_U32.BORDER_COLOR_R), 0 * 0.42 + line.r * 0.58);
-  closeNum(readStyleF32(recC, STYLE_U32.BORDER_COLOR_G), 1 * 0.42 + line.g * 0.58);
-  closeNum(readStyleF32(recC, STYLE_U32.BORDER_COLOR_B), 1 * 0.42 + line.b * 0.58);
-  assert.equal(readStyleU32(recA, STYLE_U32.FONT_SIZE * 0 + STYLE_U32.BORDER_STYLE), 0);
+  closeNum(recC.borderColor[0], 0 * 0.42 + line.r * 0.58);
+  closeNum(recC.borderColor[1], 1 * 0.42 + line.g * 0.58);
+  closeNum(recC.borderColor[2], 1 * 0.42 + line.b * 0.58);
+  assert.equal(recA.borderStyle, 0);
 });
 
 test('M739 resolver: var() inside color-mix (random-dice --cyan shape) resolves', () => {
@@ -160,14 +160,14 @@ test('M739 resolver: var() inside color-mix (random-dice --cyan shape) resolves'
   const box = el('div', { className: 'box' });
   const bad = el('div', { className: 'bad' });
   const res = resolver.resolveTree(doc([box, bad]), { viewport: VP });
-  const rec = res.styles.get(box);
+  const rec = normalizeStyleRecordV2Only({ words: res.stylesV2.get(box), tables: res.sideTablesV2 });
   const p2 = { r: 0x10 / 255, g: 0x13 / 255, b: 0x1c / 255 };
-  closeNum(readStyleF32(rec, STYLE_U32.BG_COLOR_R), 0 * 0.14 + p2.r * 0.86);
-  closeNum(readStyleF32(rec, STYLE_U32.BG_COLOR_G), 1 * 0.14 + p2.g * 0.86);
-  closeNum(readStyleF32(rec, STYLE_U32.BG_COLOR_B), 1 * 0.14 + p2.b * 0.86);
+  closeNum(rec.bgColor[0], 0 * 0.14 + p2.r * 0.86);
+  closeNum(rec.bgColor[1], 1 * 0.14 + p2.g * 0.86);
+  closeNum(rec.bgColor[2], 1 * 0.14 + p2.b * 0.86);
   // unresolved var() -> declaration dropped -> transparent default stays
-  const badRec = res.styles.get(bad);
-  closeNum(readStyleF32(badRec, STYLE_U32.BG_COLOR_A), 0);
+  const badRec = normalizeStyleRecordV2Only({ words: res.stylesV2.get(bad), tables: res.sideTablesV2 });
+  closeNum(badRec.bgColor[3], 0);
 });
 
 test('M739 resolveClipPath resolves polygon calc coordinates per axis (M731 P0)', () => {

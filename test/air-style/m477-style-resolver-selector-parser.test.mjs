@@ -33,7 +33,6 @@ import {
   StyleCoreAdapterError,
   resolveStyleCoreSelectorParser,
 } from '../../src/air-style/style-core-adapter.mjs';
-import { STYLE_U32, readStyleU32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
 import { append, el, resetIds } from './helpers.mjs';
 
 const SELECTOR_WASM_PATH = fileURLToPath(
@@ -193,19 +192,12 @@ test('M477 StyleResolver kernel parser rule resolution matches the JS oracle', (
     ['child', kernelTree.child, jsTree.child],
     ['attr', kernelTree.attr, jsTree.attr],
   ]) {
-    const kernelRecord = kernelStyles.styles.get(kernelNode);
-    const jsRecord = jsStyles.styles.get(jsNode);
-    assert.ok(kernelRecord && jsRecord, `${name}: resolved record present`);
-    assert.deepEqual(
-      Array.from(kernelRecord.u32),
-      Array.from(jsRecord.u32),
-      `${name}: resolved v1 record matches the JS oracle`,
-    );
+    const kernelRecord = kernelStyles.stylesV2.get(kernelNode);
+    const jsRecord = jsStyles.stylesV2.get(jsNode);
+    assert.ok(kernelRecord && jsRecord, name + ': resolved v2 record present');
+    assert.deepEqual(Array.from(kernelRecord), Array.from(jsRecord), name + ': kernel-selector v2 record matches default selector parser');
   }
-  assert.equal(
-    readStyleU32(kernelStyles.styles.get(kernelTree.child), STYLE_U32.DISPLAY),
-    readStyleU32(jsStyles.styles.get(jsTree.child), STYLE_U32.DISPLAY),
-  );
+  assert.equal(kernelStyles.stylesV2.get(kernelTree.child)[1], jsStyles.stylesV2.get(jsTree.child)[1]);
 });
 
 test('M477 setSelectorParser re-parses installed rules and null restores the JS fallback', () => {
