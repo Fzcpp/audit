@@ -1,11 +1,12 @@
-// M254: JS core ABI v3 handoff registry helpers (src/air-kernel-core/handoff-segments.mjs).
+// M254/M606: JS core ABI v5 handoff registry helpers (src/air-kernel-core/handoff-segments.mjs).
 //
 // Contract (crates/audit-core/ABI.md §11): `createCoreHandoffBinding` /
-// `loadCoreHandoff` validate a core ABI v3 binding fail-closed (abi 3, valid
-// 0x1ffe capability mask with CAP_ARENA_HANDOFF 0x1000, all seven air_arena_*
-// exports, handoff ABI 1, shared memory) and expose the segment desc/ptr/
-// validate/release/epoch helpers plus the 32-byte SegmentDesc codec and the
-// style/layout/render status -> SegmentError mappers.
+// `loadCoreHandoff` validate a core ABI 5 binding fail-closed (abi 5, valid
+// 0x7ffffffe capability mask with CAP_ARENA_HANDOFF 0x1000, all seven
+// air_arena_* exports, handoff ABI 1, shared memory) and expose the segment
+// desc/ptr/validate/release/epoch helpers plus the 32-byte SegmentDesc codec
+// and the style/layout/render status -> SegmentError mappers. ABI 1-4 are
+// retired and rejected fail-closed.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -44,11 +45,9 @@ import {
   renderProtocolErrorToSegmentError,
   styleStatusToSegmentError,
 } from '../../src/air-kernel-core/handoff-segments.mjs';
-import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { CORE_LOADER_ERROR, loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 
-const V3_WASM = new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url);
-const V2_WASM = new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url);
-const V1_WASM = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
+const V5_WASM = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
 
 function readBytes(url) {
   const buf = readFileSync(url);
@@ -93,9 +92,9 @@ test('M254 handoff-segments constants mirror ABI §11.5/§11.6 kinds, slots, err
   assert.equal(CORE_HANDOFF_NAMESPACE_EXPORTS.style.length, 2);
   assert.equal(CORE_HANDOFF_NAMESPACE_EXPORTS.layout.length, 4);
   assert.equal(CORE_HANDOFF_NAMESPACE_EXPORTS.render.length, 3);
-  assert.equal(CORE_HANDOFF_V3_SURFACE.layout.length, 44);
-  assert.equal(CORE_HANDOFF_V3_SURFACE.style.length, 20);
-  assert.equal(CORE_HANDOFF_V3_SURFACE.render.length, 55);
+  assert.equal(CORE_HANDOFF_V3_SURFACE.layout.length, 53);
+  assert.equal(CORE_HANDOFF_V3_SURFACE.style.length, 69);
+  assert.equal(CORE_HANDOFF_V3_SURFACE.render.length, 101);
   assert.equal(CORE_HANDOFF_V3_SURFACE.arena.length, 7);
 
   assert.deepEqual({ ...SEGMENT_KIND }, {
@@ -207,12 +206,11 @@ test('M254 status mappers cover the style 31..41 and layout 44..54 bands and ren
   assert.equal(renderProtocolErrorToSegmentError(''), null);
 });
 
-test('M254 loadCoreHandoff binds committed dist-v3 and exposes the live air_arena_* registry helpers', () => {
-  const bytes = readBytes(V3_WASM);
+test('M254/M606 loadCoreHandoff binds committed dist-v5 (ABI 5) and exposes the live air_arena_* registry helpers', () => {
+  const bytes = readBytes(V5_WASM);
   const binding = loadCoreHandoff({ wasmBytes: bytes });
-  assert.equal(binding.abiVersion, 3);
-  assert.equal(binding.abiVersion, CORE_HANDOFF_ABI_VERSION + 2);
-  assert.equal(binding.capabilities, 0x1ffe);
+  assert.equal(binding.abiVersion, 5);
+  assert.equal(binding.capabilities, 0x7ffffffe);
   assert.equal(binding.handoffAbiVersion, 1);
   assert.equal(typeof binding.exports.air_arena_segment_desc, 'function');
   assert.equal(binding.memory, binding.exports.memory);
@@ -272,30 +270,25 @@ test('M254 loadCoreHandoff binds committed dist-v3 and exposes the live air_aren
   expectHandoffError(() => viaFixed.bytes(1), CORE_HANDOFF_ERROR.SEGMENT_ERROR, (e) => e.segmentError === 1);
 });
 
-test('M254 loadCoreHandoff fails closed on dist-v1/v2, non-v3 ABIs, bad masks and missing/invalid arena surface', () => {
-  // Wrong artifacts: dist-v2 is 19 required exports short, dist-v1 66 short.
-  for (const [url, missingCount] of [[V2_WASM, 19], [V1_WASM, 66]]) {
+test('M254/M606 loadCoreHandoff fails closed on retired ABI profiles, bad abi options, bad masks and missing/invalid arena surface', () => {
+  const v5Bytes = readBytes(V5_WASM);
+  // Only the ABI 5 profile is loadable; legacy abi options fail closed at the loader.
+  for (const abi of [1, 2, 3, 4]) {
     assert.throws(
-      () => loadCoreHandoff({ wasmBytes: readBytes(url) }),
-      (err) => err && err.code === 'CORE_LOADER_MISSING_EXPORT'
-        && Array.isArray(err.missing) && err.missing.length === missingCount,
+      () => loadCoreWasm({ wasmBytes: v5Bytes, abi }),
+      (err) => err && err.code === CORE_LOADER_ERROR.INVALID_OPTIONS,
+      `legacy core ABI profile ${abi} rejected by core-loader`,
     );
-  }
-  // Binding an existing v1/v2 core fails at the ABI version probe.
-  for (const [url, abi, missingCount] of [[V2_WASM, 2, 19], [V1_WASM, 1, 66]]) {
-    const core = loadCoreWasm({ wasmBytes: readBytes(url), abi });
     expectHandoffError(
-      () => createCoreHandoffBinding(core),
+      () => loadCoreHandoff({ wasmBytes: v5Bytes, abi }),
       CORE_HANDOFF_ERROR.ABI_VERSION_UNSUPPORTED,
       (err) => err.details.actual === abi,
     );
-    assert.equal(core.exports.air_core_abi_version(), abi);
-    assert.ok(missingCount > 0);
   }
-  const v3Bytes = readBytes(V3_WASM);
-  const core = loadCoreWasm({ wasmBytes: v3Bytes, abi: 3 });
+  const core = loadCoreWasm({ wasmBytes: v5Bytes, abi: 5 });
+  assert.equal(core.exports.air_core_abi_version(), 5);
   expectHandoffError(
-    () => loadCoreHandoff({ wasmBytes: v3Bytes, abi: 2 }),
+    () => loadCoreHandoff({ wasmBytes: v5Bytes, abi: 2 }),
     CORE_HANDOFF_ERROR.ABI_VERSION_UNSUPPORTED,
   );
   expectHandoffError(
@@ -307,6 +300,7 @@ test('M254 loadCoreHandoff fails closed on dist-v1/v2, non-v3 ABIs, bad masks an
     CORE_HANDOFF_ERROR.INVALID_OPTIONS,
   );
 
+  // Stripped exports / synthetic ABI probes on a copy of the live ABI 5 core.
   const withExports = (overrides) => {
     const exportsObj = { ...core.exports, ...overrides };
     for (const [key, value] of Object.entries(overrides)) {
@@ -315,19 +309,31 @@ test('M254 loadCoreHandoff fails closed on dist-v1/v2, non-v3 ABIs, bad masks an
     return { exports: exportsObj, memory: core.memory };
   };
 
-  // Capability bit 12 mandatory; reserved/unknown bits rejected.
+  // Retired ABI 1-4 and unknown ABI 6 fail closed at the version probe.
+  for (const abi of [1, 2, 3, 4, 6]) {
+    expectHandoffError(
+      () => createCoreHandoffBinding(withExports({ air_core_abi_version: () => abi })),
+      CORE_HANDOFF_ERROR.ABI_VERSION_UNSUPPORTED,
+      (err) => err.details.actual === abi,
+    );
+  }
+  const abi5 = createCoreHandoffBinding(withExports({ air_core_abi_version: () => 5, air_core_capabilities: () => 0x7ffffffe }));
+  assert.equal(abi5.abiVersion, 5);
+  assert.equal(abi5.capabilities, 0x7ffffffe);
+
+  // Capability bit 12 mandatory; reserved/unknown bits rejected against 0x7ffffffe.
   expectHandoffError(
-    () => createCoreHandoffBinding(withExports({ air_core_capabilities: () => 0xffe })),
+    () => createCoreHandoffBinding(withExports({ air_core_capabilities: () => 0x7fffeffe })),
     CORE_HANDOFF_ERROR.CAPABILITY_MISSING,
     (err) => err.details.requiredBit === 0x1000,
   );
   expectHandoffError(
-    () => createCoreHandoffBinding(withExports({ air_core_capabilities: () => 0x1fff })),
+    () => createCoreHandoffBinding(withExports({ air_core_capabilities: () => 0x7fffffff })),
     CORE_HANDOFF_ERROR.CAPABILITIES_INVALID,
     (err) => err.details.reason === 'reserved-bit-set',
   );
   expectHandoffError(
-    () => createCoreHandoffBinding(withExports({ air_core_capabilities: () => 0x7ffffffe | (1 << 31) })),
+    () => createCoreHandoffBinding(withExports({ air_core_capabilities: () => 0xfffffffe })),
     CORE_HANDOFF_ERROR.CAPABILITIES_INVALID,
     (err) => err.details.reason === 'unknown-bits',
   );
@@ -336,18 +342,6 @@ test('M254 loadCoreHandoff fails closed on dist-v1/v2, non-v3 ABIs, bad masks an
     CORE_HANDOFF_ERROR.CAPABILITIES_INVALID,
     (err) => err.details.reason === 'not-u32',
   );
-  // M418: core ABI 5 is accepted (same arena registry surface); an unknown
-  // abi 6 still fails closed as ABI_VERSION_UNSUPPORTED.
-  expectHandoffError(
-    () => createCoreHandoffBinding(withExports({ air_core_abi_version: () => 6 })),
-    CORE_HANDOFF_ERROR.ABI_VERSION_UNSUPPORTED,
-  );
-  // ABI v4 and v5 are accepted by the handoff binding (same arena registry surface).
-  const abi4 = createCoreHandoffBinding(withExports({ air_core_abi_version: () => 4 }));
-  assert.equal(abi4.abiVersion, 4);
-  const abi5 = createCoreHandoffBinding(withExports({ air_core_abi_version: () => 5, air_core_capabilities: () => 0x7ffffffe }));
-  assert.equal(abi5.abiVersion, 5);
-  assert.equal(abi5.capabilities, 0x7ffffffe);
   expectHandoffError(
     () => createCoreHandoffBinding(withExports({ air_core_abi_version: () => { throw new Error('boom'); } })),
     CORE_HANDOFF_ERROR.ABI_PROBE_FAILED,
@@ -383,22 +377,25 @@ test('M254 loadCoreHandoff fails closed on dist-v1/v2, non-v3 ABIs, bad masks an
   expectHandoffError(() => loadCoreHandoff({}), CORE_HANDOFF_ERROR.INVALID_OPTIONS);
 });
 
-test('M254 loadCoreHandoffAsync loads dist-v3 and rejects dist-v2; source stays a pure ESM leaf', async () => {
-  const binding = await loadCoreHandoffAsync({ wasmBytes: readBytes(V3_WASM) });
-  assert.equal(binding.abiVersion, 3);
+test('M254/M606 loadCoreHandoffAsync loads dist-v5 and rejects retired non-ABI5 profiles; source stays a pure ESM leaf', async () => {
+  const v5Bytes = readBytes(V5_WASM);
+  const binding = await loadCoreHandoffAsync({ wasmBytes: v5Bytes });
+  assert.equal(binding.abiVersion, 5);
   assert.equal(binding.handoffAbiVersion, 1);
+  assert.equal(binding.capabilities, 0x7ffffffe);
   await assert.rejects(
-    () => loadCoreHandoffAsync({ wasmBytes: readBytes(V2_WASM) }),
-    (err) => err && err.code === 'CORE_LOADER_MISSING_EXPORT' && err.missing.length === 19,
+    () => loadCoreHandoffAsync({ wasmBytes: v5Bytes, abi: 2 }),
+    (err) => err && err.code === CORE_HANDOFF_ERROR.ABI_VERSION_UNSUPPORTED,
   );
   const asyncBinding = await loadCoreHandoffAsync({
-    loadBytes: async () => readBytes(V3_WASM),
+    loadBytes: async () => v5Bytes,
   });
-  assert.equal(asyncBinding.capabilities, 0x1ffe);
+  assert.equal(asyncBinding.capabilities, 0x7ffffffe);
+  assert.equal(asyncBinding.abiVersion, 5);
 
   const src = readFileSync(new URL('../../src/air-kernel-core/handoff-segments.mjs', import.meta.url), 'utf8');
   assert.ok(!/\r/.test(src), 'LF endings only');
-  assert.ok(!/from ['"]node:/.test(src), 'no node: imports');
+  assert.ok(!/from ['\"]node:/.test(src), 'no node: imports');
   assert.ok(!/\brequire\s*\(/.test(src), 'no require');
   assert.ok(!/\beval\s*\(|new Function\b/.test(src), 'no dynamic code generation');
 });

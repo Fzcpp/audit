@@ -1,19 +1,14 @@
 /**
- * M244 unified-core M236 style gridTracks + env() safe-area acceptance test
+ * M244/M606 unified-core M236 style gridTracks + env() safe-area acceptance test
  * (pure Node, read-only on committed artifacts).
  *
- * M236 merged gridTracks side-table emission and env(safe-area-inset-*)
- * resolution into audit-style-kernel (standalone dist 674783 B, sha256
- * 3e7a69e13b07dd4a8e346c2e25d90458b58723e54d1459020debf335cb8fc2ec, 15
- * air_style_* functions). M244 rebuilt both committed unified core profiles
- * deterministically against that kernel: v1 dist/audit_core.wasm 1707811 B
- * sha256 a75d7d164dbb392e7322199283f515a79270f7d0b715c6bf45f8720cab8bc46f
- * (112 exports / abi 1 / 0x7e), v2 dist-v2/audit_core.wasm 2278696 B sha256
- * 1ad647b431f93dadf61cd3eea990d0cafa0b9679eb33dabe92982a4f3afe0efc
- * (159 exports = 156 functions / abi 2 / 0xffe); the style namespace still
- * exposes 15 air_style_* functions in both profiles.
+ * The committed unified core (`crates/audit-core/dist-v5/audit_core.wasm`,
+ * ABI 5) links the M236 style kernel (gridTracks side-table emission and
+ * env(safe-area-inset-*) resolution). The standalone M236 style kernel
+ * (`crates/audit-style-kernel/dist/audit_style_kernel.wasm`) is the parity
+ * baseline.
  *
- * Pins through both committed cores (`dist/` and `dist-v2/`):
+ * Pins through the committed dist-v5 core:
  *   - the linked style namespace emits non-empty gridTracks side-table rows
  *     (UST1 gridTracks field mask 0x1f with autoColumns + autoRows) and the
  *     whole 128-word record array, per-node errors and side-table bytes are
@@ -37,8 +32,7 @@ import { doc, el } from '../air-style/helpers.mjs';
 import { encodeTree, elementNodeIndices } from '../air-style-kernel/tree-encode.mjs';
 import { decodeSideTables } from '../air-style-kernel/wasm.mjs';
 
-const V1_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
-const V2_WASM_URL = new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url);
+const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
 const STYLE_WASM_URL = new URL(
   '../../crates/audit-style-kernel/dist/audit_style_kernel.wasm',
   import.meta.url,
@@ -139,70 +133,70 @@ function f32Bits(value) {
   return new Uint32Array(new Float32Array([value]).buffer)[0];
 }
 
-for (const [label, url] of [['v1', V1_WASM_URL], ['v2', V2_WASM_URL]]) {
-  test(`M244 ${label} core style namespace emits M236 gridTracks + env() parity with the standalone style kernel`, async () => {
-    const coreBytes = readBytes(url);
-    const { instance: coreInstance } = await WebAssembly.instantiate(coreBytes, {});
-    const coreExports = coreInstance.exports;
-    const { instance: styleInstance } = await WebAssembly.instantiate(readBytes(STYLE_WASM_URL), {});
-    const styleExports = styleInstance.exports;
+test('M244/M606 dist-v5 core (ABI 5) style namespace emits M236 gridTracks + env() parity with the standalone style kernel', async () => {
+  const coreBytes = readBytes(CORE_V5_WASM_URL);
+  const { instance: coreInstance } = await WebAssembly.instantiate(coreBytes, {});
+  const coreExports = coreInstance.exports;
+  assert.equal(coreExports.air_core_abi_version(), 5);
+  assert.equal(coreExports.air_core_capabilities(), 0x7ffffffe);
+  const { instance: styleInstance } = await WebAssembly.instantiate(readBytes(STYLE_WASM_URL), {});
+  const styleExports = styleInstance.exports;
 
-    for (const name of [
-      'air_style_abi_version',
-      'air_style_session_new',
-      'air_style_session_free',
-      'air_style_input_ensure',
-      'air_style_register_rules',
-      'air_style_set_tree',
-      'air_style_resolve',
-      'air_style_side_bytes_ptr',
-      'air_style_side_bytes_len',
-    ]) {
-      assert.equal(typeof coreExports[name], 'function', `${label} core must export ${name}`);
-    }
-    assert.equal(coreExports.air_style_abi_version(), 1, `${label} style namespace ABI version`);
+  for (const name of [
+    'air_style_abi_version',
+    'air_style_session_new',
+    'air_style_session_free',
+    'air_style_input_ensure',
+    'air_style_register_rules',
+    'air_style_set_tree',
+    'air_style_resolve',
+    'air_style_side_bytes_ptr',
+    'air_style_side_bytes_len',
+  ]) {
+    assert.equal(typeof coreExports[name], 'function', `dist-v5 core must export ${name}`);
+  }
+  assert.equal(coreExports.air_style_abi_version(), 1, 'style namespace ABI version');
 
-    const coreRun = runStyleOnExports(coreExports, RULES_BYTES, TREE_BYTES);
-    const styleRun = runStyleOnExports(styleExports, RULES_BYTES, TREE_BYTES);
+  const coreRun = runStyleOnExports(coreExports, RULES_BYTES, TREE_BYTES);
+  const styleRun = runStyleOnExports(styleExports, RULES_BYTES, TREE_BYTES);
 
-    assert.equal(coreRun.status, 0, `${label} resolve status`);
-    assert.equal(coreRun.rulesStatus, 0, `${label} register_rules status`);
-    assert.equal(coreRun.treeStatus, 0, `${label} set_tree status (safe-area header accepted)`);
-    assert.equal(coreRun.nodeCount, styleRun.nodeCount, `${label} node count`);
+  assert.equal(coreRun.status, 0, 'resolve status');
+  assert.equal(coreRun.rulesStatus, 0, 'register_rules status');
+  assert.equal(coreRun.treeStatus, 0, 'set_tree status (safe-area header accepted)');
+  assert.equal(coreRun.nodeCount, styleRun.nodeCount, 'node count');
 
-    // Whole-output parity with the standalone M236 style kernel: records,
-    // per-node errors and the UST1 side-table bytes must be identical.
-    assert.deepEqual(coreRun.errors, styleRun.errors, `${label} error codes match standalone`);
-    assert.deepEqual(coreRun.records, styleRun.records, `${label} 128-word records match standalone`);
-    assert.deepEqual(coreRun.sideBytes, styleRun.sideBytes, `${label} UST1 side-table bytes match standalone`);
+  // Whole-output parity with the standalone M236 style kernel: records,
+  // per-node errors and the UST1 side-table bytes must be identical.
+  assert.deepEqual(coreRun.errors, styleRun.errors, 'error codes match standalone');
+  assert.deepEqual(coreRun.records, styleRun.records, '128-word records match standalone');
+  assert.deepEqual(coreRun.sideBytes, styleRun.sideBytes, 'UST1 side-table bytes match standalone');
 
-    // gridTracks emission (M236): non-empty rows, extension mask 0x1f.
-    const decoded = decodeUst1(coreRun.sideBytes);
-    assert.equal(decoded.directory[7].fieldMaskLo, 0x1f, `${label} gridTracks field mask (base + autoColumns + autoRows)`);
-    const gridRows = decodeSideTables(coreRun.sideBytes).gridTracks;
-    assert.ok(Array.isArray(gridRows) && gridRows.length >= 2, `${label} gridTracks rows emitted`);
-    const at = (cls) => coreRun.records[BY_CLASS.get(cls)];
-    assert.equal(gridRows[0].axis, 1, `${label} columns-only row axis`);
-    assert.equal(gridRows[0].tracks.length, 2, `${label} 1fr 1fr column tracks`);
-    assert.equal(gridRows[1].autoColumns[0].value, 40, `${label} autoColumns track value`);
-    assert.equal(gridRows[1].autoRows[0].value, 20, `${label} autoRows track value`);
+  // gridTracks emission (M236): non-empty rows, extension mask 0x1f.
+  const decoded = decodeUst1(coreRun.sideBytes);
+  assert.equal(decoded.directory[7].fieldMaskLo, 0x1f, 'gridTracks field mask (base + autoColumns + autoRows)');
+  const gridRows = decodeSideTables(coreRun.sideBytes).gridTracks;
+  assert.ok(Array.isArray(gridRows) && gridRows.length >= 2, 'gridTracks rows emitted');
+  const at = (cls) => coreRun.records[BY_CLASS.get(cls)];
+  assert.equal(gridRows[0].axis, 1, 'columns-only row axis');
+  assert.equal(gridRows[0].tracks.length, 2, '1fr 1fr column tracks');
+  assert.equal(gridRows[1].autoColumns[0].value, 40, 'autoColumns track value');
+  assert.equal(gridRows[1].autoRows[0].value, 20, 'autoRows track value');
 
-    // env() safe-area resolution from the AST1 header (left = 2, top = 47).
-    assert.equal(at('e-pad')[STYLE_V2_WORD.PADDING_LEFT_VALUE], f32Bits(12), `${label} calc(10px + env(left)=2)`);
-    assert.equal(at('e-fb')[STYLE_V2_WORD.PADDING_LEFT_VALUE], f32Bits(12), `${label} env fallback 12px`);
-    assert.equal(coreRun.errors[BY_CLASS.get('e-nofb')], 2, `${label} unknown env() fails closed with error 2`);
-    assert.ok(at('e-nofb').every((word) => word === 0), `${label} error-2 node row is zeroed`);
+  // env() safe-area resolution from the AST1 header (left = 2, top = 47).
+  assert.equal(at('e-pad')[STYLE_V2_WORD.PADDING_LEFT_VALUE], f32Bits(12), 'calc(10px + env(left)=2)');
+  assert.equal(at('e-fb')[STYLE_V2_WORD.PADDING_LEFT_VALUE], f32Bits(12), 'env fallback 12px');
+  assert.equal(coreRun.errors[BY_CLASS.get('e-nofb')], 2, 'unknown env() fails closed with error 2');
+  assert.ok(at('e-nofb').every((word) => word === 0), 'error-2 node row is zeroed');
 
-    // Without the safe-area header the same env() expression resolves to 10px
-    // (0 insets), proving the header block is consumed.
-    const legacyRun = runStyleOnExports(coreExports, RULES_BYTES, LEGACY_TREE_BYTES);
-    assert.equal(legacyRun.status, 0, `${label} legacy tree resolve status`);
-    assert.equal(legacyRun.treeStatus, 0, `${label} legacy tree status`);
-    const legacyRecords = legacyRun.records;
-    assert.equal(
-      legacyRecords[BY_CLASS.get('e-pad')][STYLE_V2_WORD.PADDING_LEFT_VALUE],
-      f32Bits(10),
-      `${label} no-insets arm resolves to 10px`,
-    );
-  });
-}
+  // Without the safe-area header the same env() expression resolves to 10px
+  // (0 insets), proving the header block is consumed.
+  const legacyRun = runStyleOnExports(coreExports, RULES_BYTES, LEGACY_TREE_BYTES);
+  assert.equal(legacyRun.status, 0, 'legacy tree resolve status');
+  assert.equal(legacyRun.treeStatus, 0, 'legacy tree status');
+  const legacyRecords = legacyRun.records;
+  assert.equal(
+    legacyRecords[BY_CLASS.get('e-pad')][STYLE_V2_WORD.PADDING_LEFT_VALUE],
+    f32Bits(10),
+    'no-insets arm resolves to 10px',
+  );
+});

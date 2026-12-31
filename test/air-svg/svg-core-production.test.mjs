@@ -2,7 +2,8 @@
  * M214 production wiring: index.mjs serializeSvgNode, createSvgRasterCache
  * and createSvgResourceRegistry route SVG serialization through the unified
  * core (`air_svg_serialize`) via svg-core-adapter, and fail closed when no
- * CAP_SVG core is bound.
+ * CAP_SVG core is bound. The ABI 5 unified core (`dist-v5`) also supplies the
+ * kernel-only CSSOM inline core provider (M499/M520).
  */
 
 import test from 'node:test';
@@ -24,6 +25,7 @@ import {
 } from '../../src/air-svg/index.mjs';
 import { serializeSvgNode as oracleSerialize } from '../../src/air-svg/serialize.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { setInlineCoreAdapterProvider } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { makeDoc, fakeDecoder, svgCore } from './helpers.mjs';
 
 const PREFIX = 'data:image/svg+xml;charset=utf-8,';
@@ -49,7 +51,25 @@ function countingCore(core) {
   return { counts, binding, adapter: createSvgCoreAdapter(binding) };
 }
 
-test('serializeSvgNode, raster cache and registry route through the unified core air_svg_* exports', async () => {
+function withInlineCoreProvider(fn) {
+  const previous = setInlineCoreAdapterProvider({ exports: svgCore.exports, memory: svgCore.memory });
+  try {
+    return fn();
+  } finally {
+    setInlineCoreAdapterProvider(previous);
+  }
+}
+
+async function withInlineCoreProviderAsync(fn) {
+  const previous = setInlineCoreAdapterProvider({ exports: svgCore.exports, memory: svgCore.memory });
+  try {
+    return await fn();
+  } finally {
+    setInlineCoreAdapterProvider(previous);
+  }
+}
+
+test('serializeSvgNode, raster cache and registry route through the unified core air_svg_* exports', () => withInlineCoreProviderAsync(async () => {
   const counted = countingCore(svgCore);
   configureSvgCore(counted.adapter);
   try {
@@ -84,9 +104,9 @@ test('serializeSvgNode, raster cache and registry route through the unified core
   } finally {
     configureSvgCore(svgCore);
   }
-});
+}));
 
-test('production entry points fail closed without a core and honor explicit per-call / per-factory bindings', async () => {
+test('production entry points fail closed without a core and honor explicit per-call / per-factory bindings', () => withInlineCoreProviderAsync(async () => {
   const doc = makeDoc();
   const host = doc.createElement('div');
   host.innerHTML = '<svg viewBox="0 0 24 24"><path d="M0 0" fill="red"/></svg>';
@@ -130,18 +150,18 @@ test('production entry points fail closed without a core and honor explicit per-
   } finally {
     configureSvgCore(svgCore);
   }
-});
+}));
 
 test('configureSvgCore rejects a non-CAP_SVG core and keeps the previous binding', () => {
   const counted = countingCore(svgCore);
   configureSvgCore(counted.adapter);
   try {
-    const v1Bytes = readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
-    const v1Core = loadCoreWasm({
-      wasmBytes: new Uint8Array(v1Bytes.buffer, v1Bytes.byteOffset, v1Bytes.byteLength).slice(),
-    });
+    const noSvgCore = {
+      exports: { ...svgCore.exports, air_core_capabilities: () => 0x7ffffffe & ~SVG_CORE_CAP_SVG },
+      memory: svgCore.memory,
+    };
     assert.throws(
-      () => configureSvgCore(v1Core),
+      () => configureSvgCore(noSvgCore),
       (err) => err instanceof SvgCoreAdapterError
         && err.code === SVG_CORE_ERROR.CAPABILITY_MISSING
         && err.requiredBit === 0x200,
@@ -154,65 +174,57 @@ test('configureSvgCore rejects a non-CAP_SVG core and keeps the previous binding
   }
 });
 
-test('M376 svg-core-adapter accepts core ABI v4 (caps 0x7ffe) and keeps v3 at 0x1ffe', () => {
-  const v3 = svgCore;
+test('M376/M606 svg-core-adapter accepts only core ABI 5 (caps 0x7ffffffe) and rejects retired ABI 1-4 fail-closed', () => {
+  const v5 = svgCore;
   const mk = (abi, caps) => {
-    const exportsObj = Object.create(v3.exports);
+    const exportsObj = Object.create(v5.exports);
     Object.defineProperty(exportsObj, 'air_core_abi_version', { value: () => abi });
     Object.defineProperty(exportsObj, 'air_core_capabilities', { value: () => caps });
-    return { exports: exportsObj, memory: v3.memory, capabilities: caps };
+    return { exports: exportsObj, memory: v5.memory, capabilities: caps };
   };
-  const v4 = createSvgCoreAdapter(mk(4, 0x7ffe));
-  assert.equal(v4.coreAbiVersion, 4);
-  assert.equal(v4.capabilities, 0x7ffe);
-  assert.equal((v4.capabilities & SVG_CORE_CAP_SVG) === SVG_CORE_CAP_SVG, true);
+  const full = createSvgCoreAdapter(mk(5, 0x7ffffffe));
+  assert.equal(full.coreAbiVersion, 5);
+  assert.equal(full.capabilities, 0x7ffffffe);
+  assert.equal((full.capabilities & SVG_CORE_CAP_SVG) === SVG_CORE_CAP_SVG, true);
   assert.throws(
-    () => createSvgCoreAdapter(mk(3, 0x7ffe)),
+    () => createSvgCoreAdapter(mk(5, 0x7fffffff)),
     (err) => err instanceof SvgCoreAdapterError
       && err.code === SVG_CORE_ERROR.CAPABILITIES_INVALID,
   );
   assert.throws(
-    () => createSvgCoreAdapter(mk(4, 0xfffe)),
+    () => createSvgCoreAdapter(mk(5, 0xfffffffe)),
     (err) => err instanceof SvgCoreAdapterError
       && err.code === SVG_CORE_ERROR.CAPABILITIES_INVALID,
   );
   assert.throws(
-    () => createSvgCoreAdapter(mk(4, 0x7ffe & ~SVG_CORE_CAP_SVG)),
+    () => createSvgCoreAdapter(mk(5, 0x7ffffffe & ~SVG_CORE_CAP_SVG)),
     (err) => err instanceof SvgCoreAdapterError
-      && err.code === SVG_CORE_ERROR.CAPABILITY_MISSING,
+      && err.code === SVG_CORE_ERROR.CAPABILITY_MISSING
+      && err.requiredBit === SVG_CORE_CAP_SVG,
   );
-  // M444/M456: core ABI v5 (known mask 0x3fffffe) is accepted; v4 rejects bits
-  // above 0x7ffe and v5 rejects bits above 0x3fffffe.
-  const v5 = createSvgCoreAdapter(mk(5, 0x3fffffe));
-  assert.equal(v5.coreAbiVersion, 5);
-  assert.equal(v5.capabilities, 0x3fffffe);
-  const v5Subset = createSvgCoreAdapter(mk(5, 0xfffffe));
-  assert.equal(v5Subset.coreAbiVersion, 5);
-  assert.equal(v5Subset.capabilities, 0xfffffe);
-  assert.throws(
-    () => createSvgCoreAdapter(mk(4, 0xfffffe)),
-    (err) => err instanceof SvgCoreAdapterError
-      && err.code === SVG_CORE_ERROR.CAPABILITIES_INVALID,
-  );
-  assert.throws(
-    () => createSvgCoreAdapter(mk(5, 0x7fffffe)),
-    (err) => err instanceof SvgCoreAdapterError
-      && err.code === SVG_CORE_ERROR.CAPABILITIES_INVALID,
-  );
-  assert.throws(
-    () => createSvgCoreAdapter(mk(6, 0x7ffe)),
-    (err) => err instanceof SvgCoreAdapterError
-      && err.code === SVG_CORE_ERROR.CORE_ABI_VERSION_MISMATCH,
-  );
+  const subset = createSvgCoreAdapter(mk(5, 0x3fffffe));
+  assert.equal(subset.coreAbiVersion, 5);
+  assert.equal(subset.capabilities, 0x3fffffe);
+  // Retired core ABI 1-4 profiles and unknown ABI 6 fail closed.
+  for (const legacyAbi of [1, 2, 3, 4, 6]) {
+    assert.throws(
+      () => createSvgCoreAdapter(mk(legacyAbi, 0x7ffffffe)),
+      (err) => err instanceof SvgCoreAdapterError
+        && err.code === SVG_CORE_ERROR.CORE_ABI_VERSION_MISMATCH
+        && err.details.actual === legacyAbi,
+    );
+  }
 });
 
-test('M471 svg-core-adapter accepts the committed dist-v5 (abi 5 / caps 0x3fffffe)', () => {
+test('M471/M606 svg-core-adapter accepts the committed dist-v5 (abi 5 / caps 0x7ffffffe)', () => {
   const bytes = readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
-  const instance = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes)));
-  const adapter = createSvgCoreAdapter({ exports: instance.exports, memory: instance.exports.memory });
+  const core = loadCoreWasm({ wasmBytes: new Uint8Array(bytes) });
+  assert.equal(core.exports.air_core_abi_version(), 5);
+  assert.equal(core.capabilities, 0x7ffffffe);
+  const adapter = createSvgCoreAdapter(core);
   try {
     assert.equal(adapter.coreAbiVersion, 5);
-    assert.equal(adapter.capabilities, 0x3fffffe);
+    assert.equal(adapter.capabilities, 0x7ffffffe);
     assert.equal((adapter.capabilities & SVG_CORE_CAP_SVG) === SVG_CORE_CAP_SVG, true);
   } finally {
     adapter.dispose();

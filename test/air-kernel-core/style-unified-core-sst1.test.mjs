@@ -1,26 +1,12 @@
 /**
- * M116/M195 end-to-end: the committed unified core wasm
- * (`crates/audit-core/dist/audit_core.wasm`, linking the four kernels) hosts
- * the style kernel; `createStyleKernelBridge` accepts the unified core
- * `{ exports, memory }` binding/loader shapes and resolves the live
- * non-canonical UST1 v1 side-table payload (M182) plus all four reconstructed
- * string pools, byte-identical to the standalone style kernel wasm on the
- * same rules/tree corpus.
- *
- * M195 rebuilt the committed unified core after M180 (font arena input
- * staging) and M182 (style UST1 payload + audit-ust1 feature gate); M227
- * refreshed it again (with the v2 artifact) after M209 layout zero-copy
- * inputs and M210 render-plan abi-v2 shadows/backgroundLayers; M224
- * rebuilt both profiles against the renumbered audit-ust1 gridTracks mask
- * (style kernel dist + unified core emit the new mask), keeping the same
- * ABI surface; M239 rebuilt both profiles again against the M229 layout
- * UST1 side-table consumer kernel (style payload pins here unchanged);
- * M244 rebuilt both profiles once more against the M236 style kernel
- * (gridTracks emission + env() safe-area support, standalone style dist
- * 674783 B sha256 3e7a69e1…; style payload pins here unchanged, see
- * `test/air-kernel-core/style-grid-env-core-consumer.test.mjs` for the
- * M236 core-level acceptance pins);
- * before the M195 rebuild the core still emitted legacy SST1 v2.
+ * M116/M195/M606 end-to-end: the committed unified core wasm
+ * (`crates/audit-core/dist-v5/audit_core.wasm`, ABI 5) hosts the linked style
+ * kernel; `createStyleCoreAdapter` accepts the unified core binding/loader
+ * shapes (ABI 5, caps 0x7ffffffe) and resolves the live non-canonical UST1 v1
+ * side-table payload (M182) plus all four reconstructed string pools,
+ * byte-identical to the standalone style kernel wasm on the same rules/tree
+ * corpus. `createStyleKernelResolver` with a `core` option resolves the same
+ * corpus through the unified core (kernelKind `adapter`, mode `unified-core`).
  */
 
 import test from 'node:test';
@@ -37,14 +23,20 @@ import {
   STYLE_KERNEL_UST1_MAGIC,
   STYLE_KERNEL_UST1_VERSION,
   createStyleKernelBridge,
-  createStyleKernelBridgeAsync,
   decodeSideTables,
   decodeUst1SideTables,
   encodeTree,
 } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
 import {
+  STYLE_CORE_ADAPTER_ERROR,
+  StyleCoreAdapterError,
+  createStyleCoreAdapter,
+} from '../../src/air-style/style-core-adapter.mjs';
+import { createStyleKernelResolver } from '../../src/air-style/kernel-resolver.mjs';
+import {
   CORE_ABI_VERSION,
   CORE_CAPABILITY_BITS,
+  CORE_FUNCTION_EXPORT_COUNT,
   CORE_NAMESPACE_CAPABILITY,
   CORE_WASM_RELATIVE_PATH,
   loadCoreWasm,
@@ -54,7 +46,7 @@ import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { CORPUS_RULES, VIEWPORT, buildCorpus } from '../air-style-kernel/corpus.mjs';
 
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
+const CORE_V5_WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
 const STYLE_WASM_URL = new URL(
   '../../crates/audit-style-kernel/dist/audit_style_kernel.wasm',
   import.meta.url,
@@ -108,34 +100,57 @@ function assertUst1V1Pools(out, baseline, label) {
   assert.equal(header.getUint32(28, true), STYLE_KERNEL_SIDE_TABLE_COUNT, `${label}: UST1 table count`);
   assert.equal(header.getUint32(44, true), 16, `${label}: table directory offset words`);
   assert.equal(header.getUint32(48, true), 72, `${label}: table directory words`);
-  assert.deepEqual(decodeUst1SideTables(out.sideBytes), out.sideTables, `${label}: UST1 decoder agrees`);
-  assert.deepEqual(decodeSideTables(out.sideBytes), out.sideTables, `${label}: magic dispatch agrees`);
-  assert.deepEqual(out.sideTables, baseline.sideTables, `${label}: pools match standalone wasm`);
+  const decoded = decodeUst1SideTables(out.sideBytes);
+  assert.deepEqual(decoded, decodeSideTables(out.sideBytes), `${label}: magic dispatch agrees`);
+  assert.deepEqual(decoded, decodeUst1SideTables(baseline.sideBytes), `${label}: pools match standalone wasm`);
   for (const pool of STYLE_KERNEL_SST1_STRING_POOLS) {
-    assert.ok(Array.isArray(out.sideTables[pool]), `${label}: pool ${pool} decoded`);
-    assert.ok(out.sideTables[pool].length > 0, `${label}: pool ${pool} non-empty`);
+    assert.ok(Array.isArray(decoded[pool]), `${label}: pool ${pool} decoded`);
+    assert.ok(decoded[pool].length > 0, `${label}: pool ${pool} non-empty`);
   }
-  assert.deepEqual(out.sideTables.resources, ['bg.png', 'a.png', 'b.png'], label);
-  assert.ok(out.sideTables.fontFamilies.includes('"Test Font", monospace'), label);
-  assert.ok(out.sideTables.keyframes.includes('spin'), label);
-  assert.ok(out.sideTables.properties.includes('opacity'), label);
+  assert.deepEqual(decoded.resources, ['bg.png', 'a.png', 'b.png'], label);
+  assert.ok(decoded.fontFamilies.includes('"Test Font", monospace'), label);
+  assert.ok(decoded.keyframes.includes('spin'), label);
+  assert.ok(decoded.properties.includes('opacity'), label);
 }
 
-test('M116/M195 committed audit_core.wasm exposes the linked style namespace and resolves UST1 v1 through the bridge', () => {
-  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist/audit_core.wasm');
-  const coreBytes = readBytes(CORE_WASM_URL);
+function assertCoreParity(out, baseline, label) {
+  assert.equal(out.status, 0, `${label}: resolve status`);
+  assert.equal(out.abiVersion, STYLE_KERNEL_ABI_VERSION, label);
+  assert.equal(out.nodeCount, baseline.nodeCount, label);
+  assert.deepEqual(Array.from(out.errors), Array.from(baseline.errors), label);
+  assert.deepEqual(out.sideRowCounts, baseline.sideRowCounts, label);
+  assert.deepEqual(Array.from(out.sideBytes), Array.from(baseline.sideBytes), label);
+  for (let i = 0; i < out.records.length; i += 1) {
+    assert.deepEqual(Array.from(out.records[i]), Array.from(baseline.records[i]), `${label}: record ${i}`);
+  }
+  assertUst1V1Pools(out, baseline, label);
+}
+
+test('M116/M195/M606 committed dist-v5 (ABI 5) exposes the linked style namespace and resolves UST1 v1 through the adapter', () => {
+  assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
+  assert.equal(CORE_ABI_VERSION, 5);
+  const coreBytes = readBytes(CORE_V5_WASM_URL);
   const core = loadCoreWasm({ wasmBytes: coreBytes });
   assert.equal(core.exports.air_core_abi_version(), CORE_ABI_VERSION);
-  assert.equal(core.exports.air_core_abi_version(), 1);
   assert.equal(core.capabilities, CORE_CAPABILITY_BITS.KNOWN_MASK);
+  assert.equal(core.capabilities, 0x7ffffffe);
   assert.ok((core.capabilities & CORE_NAMESPACE_CAPABILITY.style) !== 0, 'style capability bit set');
   assert.equal(core.memory, core.exports.memory);
-  assert.equal(Object.keys(core.exports).length, 112);
+  assert.equal(typeof core.exports.air_layout_abi_version, 'function');
+  assert.equal(typeof core.exports.air_render_abi_version, 'function');
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT, 288);
   for (const name of STYLE_KERNEL_REQUIRED_EXPORTS) {
     if (name === 'memory') continue;
     assert.equal(typeof core.exports[name], 'function', `unified core must export ${name}`);
   }
   assert.equal(core.exports.air_style_abi_version(), STYLE_KERNEL_ABI_VERSION);
+
+  // The ABI 5 unified core is accepted only through the ABI 5 style adapter;
+  // the legacy ABI 1-4 bridge contract rejects it fail-closed.
+  assert.throws(
+    () => createStyleKernelBridge({ core }),
+    (err) => err && err.name === 'StyleKernelError' && err.code === 'STYLE_KERNEL_ABI_VERSION_MISMATCH',
+  );
 
   const baseline = createStyleKernelBridge({ wasmBytes: readBytes(STYLE_WASM_URL) }).resolve({
     rules: RULES_BYTES,
@@ -151,56 +166,88 @@ test('M116/M195 committed audit_core.wasm exposes the linked style namespace and
   assert.ok(baseline.sideTables.resources.length > 0);
 
   const shapes = [
-    ['loadCoreWasm { exports, memory, capabilities }', { core }],
-    ['core wrapper { exports, memory }', { core: { exports: core.exports, memory: core.memory } }],
-    ['styleKernelCore alias', { styleKernelCore: core }],
+    ['core binding', { core }],
+    ['styleCore alias', { styleCore: core }],
     ['unifiedCore alias', { unifiedCore: { exports: core.exports, memory: core.memory } }],
     ['core WebAssembly.Instance', { core: new WebAssembly.Instance(new WebAssembly.Module(coreBytes), {}) }],
     ['coreExports + sharedMemory', { coreExports: core.exports, sharedMemory: core.memory }],
     ['exports + memory aliases', { exports: core.exports, memory: core.memory }],
-    ['loadBytes returning unified binding', { loadBytes: () => ({ exports: core.exports, memory: core.memory }) }],
-    ['loadWasmBytes returning loadCoreWasm result', { loadWasmBytes: () => core }],
+    ['wasmExports + memory', { wasmExports: core.exports, memory: core.memory }],
+    ['raw exports table', core.exports],
   ];
   for (const [label, options] of shapes) {
-    const bridge = createStyleKernelBridge(options);
-    assert.ok(bridge instanceof StyleKernelBridge, label);
-    const out = bridge.resolve({ rules: RULES_BYTES, tree: TREE_BYTES, allowNodeErrors: true });
-    assert.equal(out.status, 0, label);
-    assert.equal(out.abiVersion, STYLE_KERNEL_ABI_VERSION, label);
-    assert.equal(out.nodeCount, baseline.nodeCount, label);
-    assert.deepEqual(Array.from(out.errors), Array.from(baseline.errors), label);
-    assert.deepEqual(out.sideRowCounts, baseline.sideRowCounts, label);
-    assert.deepEqual(Array.from(out.sideBytes), Array.from(baseline.sideBytes), label);
-    for (let i = 0; i < out.records.length; i += 1) {
-      assert.deepEqual(Array.from(out.records[i]), Array.from(baseline.records[i]), `${label}: record ${i}`);
-    }
-    assertUst1V1Pools(out, baseline, label);
+    const adapter = createStyleCoreAdapter(options);
+    assert.equal(adapter.mode, 'unified-core', label);
+    assert.equal(adapter.coreAbiVersion, 5, label);
+    assert.equal(adapter.capabilities, 0x7ffffffe, label);
+    const out = adapter.resolve({ rules: RULES_BYTES, tree: TREE_BYTES, allowNodeErrors: true });
+    assertCoreParity(out, baseline, label);
   }
+
+  // The resolver facade `core` option routes the same corpus through the
+  // unified core (adapter binding, kernel content rows).
+  const facade = createStyleKernelResolver({ core, precompiledRules: RULES_BYTES });
+  assert.equal(facade.mode, 'unified-core');
+  assert.equal(facade.report().kernelKind, 'adapter');
+  assert.equal(facade.hasKernelContent, true);
+  const facadeOut = facade.resolveTree(buildCorpus().root, { viewport: VIEWPORT, allowNodeErrors: true });
+  assert.equal(facadeOut.contentRows.length, facadeOut.nodeCount);
+  facade.dispose();
+
+  // ABI 5 contract failures fail closed before any session is created.
+  for (const legacyAbi of [1, 2, 3, 4]) {
+    assert.throws(
+      () => createStyleCoreAdapter({
+        core: { exports: { ...core.exports, air_core_abi_version: () => legacyAbi }, memory: core.memory },
+      }),
+      (err) => err instanceof StyleCoreAdapterError
+        && err.code === STYLE_CORE_ADAPTER_ERROR.CORE_ABI_VERSION_MISMATCH
+        && err.details.abiVersion === legacyAbi,
+    );
+  }
+  assert.throws(
+    () => createStyleCoreAdapter({
+      core: { exports: { ...core.exports, air_core_capabilities: () => 0x7ffffffe & ~CORE_NAMESPACE_CAPABILITY.style }, memory: core.memory },
+    }),
+    (err) => err instanceof StyleCoreAdapterError
+      && err.code === STYLE_CORE_ADAPTER_ERROR.CAPABILITY_UNSUPPORTED,
+  );
 });
 
-test('M116/M195 committed audit_core.wasm resolves UST1 v1 through async unified-core loader shapes', async () => {
-  const coreBytes = readBytes(CORE_WASM_URL);
+test('M116/M195/M606 committed dist-v5 resolves UST1 v1 through async unified-core loader shapes', async () => {
+  const coreBytes = readBytes(CORE_V5_WASM_URL);
   const core = await loadCoreWasmAsync({ wasmBytes: coreBytes });
-  const baseline = createStyleKernelBridge({ core }).resolve({
+  assert.equal(core.exports.air_core_abi_version(), 5);
+  const baseline = createStyleKernelBridge({ wasmBytes: readBytes(STYLE_WASM_URL) }).resolve({
     rules: RULES_BYTES,
     tree: TREE_BYTES,
     allowNodeErrors: true,
   });
 
-  const asyncShapes = [
+  // Promise-wrapped core bindings normalize to the same ABI 5 core exports
+  // table and memory before adapter validation.
+  const shapes = [
     ['promise core binding', { core: Promise.resolve(core) }],
-    ['promise styleKernelCore binding', { styleKernelCore: Promise.resolve(core) }],
-    ['async loadBytes returning wrapper', { loadBytes: async () => ({ exports: core.exports, memory: core.memory }) }],
-    ['promise loadBytes returning binding', { loadBytes: Promise.resolve(core) }],
-    ['async loadWasmBytes returning loadCoreWasm result', { loadWasmBytes: async () => core }],
+    ['promise styleCore binding', { styleCore: Promise.resolve(core) }],
+    ['async load returning wrapper', { core: Promise.resolve({ exports: core.exports, memory: core.memory }) }],
+    ['promise load returning binding', { unifiedCore: Promise.resolve(core) }],
+    ['promise coreExports + sharedMemory', { coreExports: Promise.resolve(core.exports), memory: core.memory }],
+    ['promise instance', { instance: Promise.resolve(new WebAssembly.Instance(new WebAssembly.Module(coreBytes), {})) }],
   ];
-  for (const [label, options] of asyncShapes) {
-    const bridge = await createStyleKernelBridgeAsync(options);
-    assert.ok(bridge instanceof StyleKernelBridge, label);
-    const out = bridge.resolve({ rules: RULES_BYTES, tree: TREE_BYTES, allowNodeErrors: true });
-    assert.equal(out.nodeCount, baseline.nodeCount, label);
-    assert.deepEqual(Array.from(out.errors), Array.from(baseline.errors), label);
-    assert.deepEqual(Array.from(out.sideBytes), Array.from(baseline.sideBytes), label);
-    assertUst1V1Pools(out, baseline, label);
+  for (const [label, options] of shapes) {
+    const adapter = await createStyleCoreAdapterAsync(options);
+    assert.equal(adapter.mode, 'unified-core', label);
+    assert.equal(adapter.coreAbiVersion, 5, label);
+    assert.equal(adapter.capabilities, 0x7ffffffe, label);
+    const out = adapter.resolve({ rules: RULES_BYTES, tree: TREE_BYTES, allowNodeErrors: true });
+    assertCoreParity(out, baseline, label);
   }
 });
+
+async function createStyleCoreAdapterAsync(options) {
+  const resolved = {};
+  for (const [key, value] of Object.entries(options)) {
+    resolved[key] = await value;
+  }
+  return createStyleCoreAdapter(resolved);
+}

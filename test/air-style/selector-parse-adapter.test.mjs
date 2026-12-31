@@ -7,15 +7,18 @@
  * wiring:
  *   - feature detection: `hasSelectorKernelExports` / `createSelectorParser`
  *     pick the kernel parser only when all 8 exports are present; the JS
- *     oracle `parseSelectorList` stays the fallback (default / abi-v3 /
- *     content-info dists and the unified core without the feature);
+ *     oracle `parseSelectorList` is the `createSelectorParser` fallback when
+ *     the selector surface is absent, while the committed ABI 5 core
+ *     (`dist-v5`) natively carries the 8 exports and selects the kernel parser;
  *   - parity: kernel AST (style + query dialects), error message + UTF-16
  *     position parity vs the JS oracles, deterministic CSP1 program bytes,
  *     limits, malformed program rejection and fail-closed ABI checks;
  *   - style-core-adapter: optional selector surface exposure
  *     (`selectorParseAvailable` / `selectorParser` / `parseSelector` /
- *     `parseSelectorList`), JS fallback when absent, non-enumerable report
- *     flag, fail-closed ABI mismatch / probe failure / hostile getter.
+ *     `parseSelectorList`), kernel-only behavior with no JS fallback
+ *     (`STYLE_CORE_ADAPTER_SELECTOR_KERNEL_UNAVAILABLE` when absent, M499),
+ *     non-enumerable report flag, fail-closed ABI mismatch / probe failure /
+ *     hostile getter.
  */
 
 import test from 'node:test';
@@ -51,12 +54,11 @@ import { SelectorSyntaxError, parseSelectorGroup } from '../../src/air-vnode/que
 const SELECTOR_WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-style-kernel/dist-selector/audit_style_kernel.wasm', import.meta.url),
 );
-const CORE_V4_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-core/dist-v4/audit_core.wasm', import.meta.url),
+const CORE_V5_WASM_PATH = fileURLToPath(
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
 const FROZEN_STYLE_DISTS = [
   ['dist', 15, 18],
-  ['dist-v3', 17, 20],
   ['dist-content', 18, 21],
   ['dist-content-v3', 20, 23],
 ];
@@ -67,7 +69,12 @@ function instantiate(bytes) {
 }
 
 const selectorWasm = instantiate(new Uint8Array(readFileSync(SELECTOR_WASM_PATH)));
-const coreV4 = instantiate(new Uint8Array(readFileSync(CORE_V4_WASM_PATH)));
+const coreV5 = instantiate(new Uint8Array(readFileSync(CORE_V5_WASM_PATH)));
+const coreNoSelector = {};
+for (const key of Object.keys(coreV5.exports)) {
+  if (!key.startsWith('air_style_selector_')) coreNoSelector[key] = coreV5.exports[key];
+}
+const coreNoSelectorMemory = coreV5.memory;
 const kernelParser = createSelectorParser({ exports: selectorWasm.exports, memory: selectorWasm.memory });
 const DIV_PROGRAM = kernelParser.parse('div').program;
 
@@ -226,7 +233,7 @@ test('M402 contract: selector kernel constants align with the 8-export ABI surfa
   assert.deepEqual([...STYLE_CORE_SELECTOR_FUNCTION_EXPORTS], [...SELECTOR_KERNEL_FUNCTION_EXPORTS]);
 });
 
-test('M402 dist surface: dist-selector exposes the 8 selector exports; frozen dists and core v4 do not', () => {
+test('M402/M606 dist surface: dist-selector and dist-v5 expose the 8 selector exports; non-selector dists and stripped mocks do not', () => {
   const mod = new WebAssembly.Module(new Uint8Array(readFileSync(SELECTOR_WASM_PATH)));
   assert.deepEqual(WebAssembly.Module.imports(mod), [], 'dist-selector must have 0 imports');
   const names = WebAssembly.Module.exports(mod).map((entry) => entry.name);
@@ -252,12 +259,16 @@ test('M402 dist surface: dist-selector exposes the 8 selector exports; frozen di
       `${dir} must not export selector functions while selector-parse is off`,
     );
   }
-  assert.equal(
-    Object.keys(coreV4.exports).some((name) => name.startsWith('air_style_selector_')),
-    false,
-    'unified core dist-v4 carries no selector-parse exports',
-  );
-  assert.equal(hasSelectorKernelExports(coreV4.exports), false);
+
+  // Committed ABI 5 unified core (dist-v5) carries the selector surface natively.
+  assert.equal(coreV5.exports.air_core_abi_version(), 5);
+  assert.equal(coreV5.exports.air_core_capabilities(), 0x7ffffffe);
+  for (const name of SELECTOR_KERNEL_FUNCTION_EXPORTS) {
+    assert.equal(typeof coreV5.exports[name], 'function', `dist-v5 must export ${name}`);
+  }
+  assert.equal(hasSelectorKernelExports(coreV5.exports), true);
+  assert.equal(Object.keys(coreNoSelector).some((name) => name.startsWith('air_style_selector_')), false);
+  assert.equal(hasSelectorKernelExports(coreNoSelector), false);
 });
 
 // ---------------------------------------------------------------------------
@@ -290,15 +301,15 @@ test('M402 feature detect: absent selector surface falls back to the JS oracle p
   expectKernelError(() => noSource.parse('div', 7), SELECTOR_KERNEL_ERROR.INVALID_OPTIONS);
   assert.equal(createSelectorParser(noSource), noSource);
 
-  // A unified core (v4) has no selector-parse exports: feature absent, JS fallback.
-  const fallback = createSelectorParser({ exports: coreV4.exports, memory: coreV4.memory });
+  // A synthetic binding without selector-parse exports: feature absent, JS fallback.
+  const fallback = createSelectorParser({ exports: coreNoSelector, memory: coreNoSelectorMemory });
   assert.equal(fallback.mode, 'js');
   assert.equal(fallback.available, false);
   assert.equal(fallback.reason, 'missing-exports');
   assert.equal(fallback.source, 'exports');
   assert.deepEqual([...fallback.missing], [...SELECTOR_KERNEL_FUNCTION_EXPORTS]);
   assert.deepEqual(fallback.parseSelectorList('div, .a.b, #x'), parseSelectorList('div, .a.b, #x'));
-  const rawFallback = createSelectorParser(coreV4.exports);
+  const rawFallback = createSelectorParser(coreNoSelector);
   assert.equal(rawFallback.mode, 'js');
   assert.equal(rawFallback.source, 'rawExports');
   assert.deepEqual([...rawFallback.missing], [...SELECTOR_KERNEL_FUNCTION_EXPORTS]);
@@ -355,7 +366,7 @@ test('M402 feature detect: full selector surface selects the kernel parser', () 
   expectKernelError(() => createSelectorKernelParser(null), SELECTOR_KERNEL_ERROR.INVALID_SOURCE);
   expectKernelError(() => createSelectorKernelParser(42), SELECTOR_KERNEL_ERROR.INVALID_OPTIONS);
   expectKernelError(
-    () => createSelectorKernelParser({ exports: coreV4.exports, memory: coreV4.memory }),
+    () => createSelectorKernelParser({ exports: coreNoSelector, memory: coreNoSelectorMemory }),
     SELECTOR_KERNEL_ERROR.MISSING_EXPORTS,
     (err) => err.missing.length === 8,
   );
@@ -922,29 +933,28 @@ test('M402 style-core-adapter: feature-detects selector-parse exports and parses
   expectAdapterError(() => adapter.parseSelector('div'), STYLE_CORE_ADAPTER_ERROR.DISPOSED);
 });
 
-test('M402 style-core-adapter: unified core without selector exports keeps the JS fallback intact', () => {
-  const adapter = createStyleCoreAdapter({ exports: coreV4.exports, memory: coreV4.memory });
+test('M402/M499/M606 style-core-adapter: unified core without selector exports fails closed with no JS fallback (kernel-only)', () => {
+  const adapter = createStyleCoreAdapter({ exports: coreNoSelector, memory: coreNoSelectorMemory });
   assert.equal(adapter.mode, 'unified-core');
   assert.equal(adapter.selectorParseAvailable, false);
   assert.equal(adapter.selectorParser, null);
   assert.equal(adapter.report().selectorParseAvailable, false);
   assert.equal(Object.keys(adapter.report()).includes('selectorParseAvailable'), false);
 
-  const selector = 'div#app.card > span, *[hidden] + p';
-  assert.deepEqual(adapter.parseSelectorList(selector), parseSelectorList(selector));
-  const result = adapter.parseSelector(selector);
-  assert.equal(result.ok, true);
-  assert.equal(result.status, 0);
-  assert.equal(result.dialect, 'style');
-  assert.equal(result.program, null);
-  assert.deepEqual(result.ast, parseSelectorList(selector));
-  const oracle = oracleStyleError('div >');
-  expectSelectorErrorParity(() => adapter.parseSelectorList('div >'), oracle);
-  assert.throws(() => adapter.parseSelectorList(42), (err) => {
-    assert.ok(err instanceof SelectorError);
-    assert.equal(err.message, 'Selector text must be a string');
-    return true;
-  });
+  expectAdapterError(
+    () => adapter.parseSelectorList('div#app.card > span, *[hidden] + p'),
+    STYLE_CORE_ADAPTER_ERROR.SELECTOR_KERNEL_UNAVAILABLE,
+    (err) => err.operation === 'parseSelector' && err.missing.length === 8,
+  );
+  expectAdapterError(
+    () => adapter.parseSelector('div#app.card > span, *[hidden] + p'),
+    STYLE_CORE_ADAPTER_ERROR.SELECTOR_KERNEL_UNAVAILABLE,
+    (err) => err.operation === 'parseSelector' && err.dialect === 0,
+  );
+  expectAdapterError(
+    () => adapter.parseSelectorList(42),
+    STYLE_CORE_ADAPTER_ERROR.SELECTOR_KERNEL_UNAVAILABLE,
+  );
   expectAdapterError(
     () => adapter.parseSelector('div', SELECTOR_KERNEL_DIALECT.QUERY),
     STYLE_CORE_ADAPTER_ERROR.SELECTOR_DIALECT_UNSUPPORTED,
@@ -956,25 +966,37 @@ test('M402 style-core-adapter: unified core without selector exports keeps the J
     (err) => err.dialect === 7,
   );
   assert.equal(adapter.dispose(), true);
+
+  // Committed ABI 5 dist-v5 natively carries the selector surface: kernel parser.
+  const coreAdapter = createStyleCoreAdapter({ exports: coreV5.exports, memory: coreV5.memory });
+  assert.equal(coreAdapter.mode, 'unified-core');
+  assert.equal(coreAdapter.coreAbiVersion, 5);
+  assert.equal(coreAdapter.selectorParseAvailable, true);
+  assert.equal(coreAdapter.selectorParser.mode, 'kernel');
+  assert.deepEqual(coreAdapter.parseSelectorList('div#app.card > span'), parseSelectorList('div#app.card > span'));
+  assert.equal(coreAdapter.dispose(), true);
 });
 
-test('M402 style-core-adapter: partial selector surface falls back; unified-core + selector exports stays kernel', () => {
+test('M402/M499/M606 style-core-adapter: partial selector surface fails closed on selector calls; unified-core + selector exports stays kernel', () => {
   const partial = { ...selectorWasm.exports };
   delete partial.air_style_selector_error_message_len;
   const partialAdapter = createStyleCoreAdapter({ exports: partial, memory: selectorWasm.memory });
   assert.equal(partialAdapter.mode, 'standalone');
   assert.equal(partialAdapter.selectorParseAvailable, false);
   assert.equal(partialAdapter.selectorParser, null);
-  assert.deepEqual(partialAdapter.parseSelectorList('div > span'), parseSelectorList('div > span'));
-  assert.equal(partialAdapter.parseSelector('div > span').program, null);
+  expectAdapterError(
+    () => partialAdapter.parseSelectorList('div > span'),
+    STYLE_CORE_ADAPTER_ERROR.SELECTOR_KERNEL_UNAVAILABLE,
+    (err) => err.missing.length === 1 && err.missing[0] === 'air_style_selector_error_message_len',
+  );
   assert.equal(partialAdapter.dispose(), true);
 
   // Full selector surface on a unified-core-shaped exports table (core probes
-  // present, ABI 1, caps 0x7e incl. STYLE) is detected and used.
+  // present, ABI 5, caps 0x7ffffffe incl. STYLE) is detected and used.
   const unifiedExports = {
     ...selectorWasm.exports,
-    air_core_abi_version: () => 1,
-    air_core_capabilities: () => 0x7e,
+    air_core_abi_version: () => 5,
+    air_core_capabilities: () => 0x7ffffffe,
   };
   const unifiedAdapter = createStyleCoreAdapter({ exports: unifiedExports, memory: selectorWasm.memory });
   assert.equal(unifiedAdapter.mode, 'unified-core');
