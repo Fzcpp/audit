@@ -3,18 +3,17 @@ import assert from 'node:assert/strict';
 import { charMeasurer } from './helpers.mjs';
 import './helpers.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 
 // M1044 (layengrect): engine.mjs result cache + per-result box lookup.
 // The survey reported layoutBoxes() carrying non-zero rects while
 // getLayoutBox(liveDocEl) returned null, and layoutCount staying 1 after
-// dynamic mutations. The JS layout core (js-layout.mjs) has no whole-tree
-// cache — engine.mjs caches the last successful pass per engine instance,
-// keyed on node identity/topology + all 128 StyleRecord v2 words + text content +
-// style side fields + transform side-table values + viewport + recorded hook
-// calls, and resolves getLayoutBox()/layoutOf() against the same lastResult.nodes
-// Map that layoutBoxes() snapshots (object identity first, unique nodeId only
-// for pure id tokens).
+// dynamic mutations. engine.mjs caches the last successful pass per engine
+// instance, keyed on node identity/topology + all 128 StyleRecord v2 words +
+// text content + style side fields + transform side-table values + viewport +
+// recorded hook calls, and resolves getLayoutBox()/layoutOf() against the same
+// lastResult.nodes Map that layoutBoxes() snapshots (object identity first,
+// unique nodeId only for pure id tokens).
 
 const rowCache = new Map();
 
@@ -27,12 +26,17 @@ function makeV2Row(styleSpec = {}, fresh = false) {
   }
   const cacheKey = JSON.stringify(declarations);
   if (!fresh && rowCache.has(cacheKey)) return rowCache.get(cacheKey);
-  const resolver = new StyleResolver();
-  resolver.setRules([{ selector: 'div', declarations }]);
-  const dummy = { nodeType: 1, tagName: 'DIV', className: '', childNodes: [], attributes: {}, style: {} };
-  resolver.resolveTree(dummy, { viewport: { width: 800, height: 600 } });
-  const row = resolver.getStyleRecordV2(dummy);
-  if (!fresh) rowCache.set(cacheKey, row);
+  const harness = createKernelTestHarness([{ selector: 'div', declarations }]);
+  let row;
+  try {
+    const dummy = { nodeType: 1, tagName: 'DIV', className: '', childNodes: [], attributes: {}, style: {} };
+    harness.resolveTree(dummy, { viewport: { width: 800, height: 600 } });
+    row = harness.getStyleRecordV2(dummy);
+  } finally {
+    harness.dispose();
+  }
+  if (fresh) return new Uint32Array(row);
+  rowCache.set(cacheKey, row);
   return row;
 }
 
