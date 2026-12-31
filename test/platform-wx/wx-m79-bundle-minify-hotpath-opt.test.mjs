@@ -315,7 +315,9 @@ test('M79: real engine bundle shrinks further with identical tokens/AST/exports;
   assert.equal(miniExports.cleanPackageWasmPath('audit-wasm/audit_font_shaper.wasm'), 'audit-wasm/audit_font_shaper.wasm');
   assert.throws(() => miniExports.cleanPackageWasmPath('../escape.wasm'), (e) => e && e.code === 'WX_WASM_INVALID_PATH');
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, miniExports.AUDIT_CORE_EXPORTS.length);
-  assert.equal(miniExports.AUDIT_CORE_REQUIRED_EXPORTS.length, 194);
+  // M214: ABI v5 audit-core profile is 322 required / 322 allowed (321
+  // functions + memory, 0 linker globals); M386/M409 pinned the ABI v4 194.
+  assert.equal(miniExports.AUDIT_CORE_REQUIRED_EXPORTS.length, 322);
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-layout-kernel'], undefined);
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-font-shaper'], undefined);
 });
