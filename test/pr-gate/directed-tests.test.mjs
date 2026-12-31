@@ -197,7 +197,7 @@ test('crate 逐项映射无死路径：改动任一 crates/<crate>/** 都解析�
 test('新增 crate 映射（M217）：svg/hit/anim/ust1/arena/render-plan/style/font-metrics 落到各自真实测试目录并覆盖 parity 测试【代码实证】', () => {
   const cases = [
     ['audit-svg-kernel', ['air-svg-kernel'], join('test', 'air-svg-kernel', 'parity.test.mjs')],
-    ['audit-hit-kernel', ['air-hit-kernel'], join('test', 'air-hit-kernel', 'parity.test.mjs')],
+    ['audit-hit-kernel', ['air-hit-kernel'], join('test', 'air-hit-kernel', 'hit-kernel-abi.test.mjs')],
     ['audit-anim-kernel', ['air-anim-kernel'], join('test', 'air-anim-kernel', 'parity.test.mjs')],
     ['audit-ust1', ['air-ust1'], join('test', 'air-ust1', 'ust1-rust-js-parity.test.mjs')],
     ['audit-render-plan-kernel', ['air-render-plan-kernel'], join('test', 'air-render-plan-kernel', 'parity.test.mjs')],
