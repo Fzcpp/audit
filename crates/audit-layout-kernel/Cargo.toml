@@ -11,19 +11,19 @@ description = "Audit own Rust layout kernel with persistent shared-memory zero-c
 default = []
 # M205: additive core ABI v2 layout text outputs (CAP_TEXT, +6 exports,
 # LayoutGlyphRow, FCH1 font chain container). Off by default so the v1
-# artifact and its 34 `air_layout_*` exports stay unchanged.
+# surface and its 34 `air_layout_*` exports stay unchanged.
 abi-v2 = []
 # M242/M247: core ABI v3 handoff exports: 2 consumers (S5-2a:
 # air_layout_set_tree_from_segments + air_layout_set_side_tables_ust1_from_segment,
 # error base 44) and 2 producers (S5-2b: air_layout_publish_segments +
 # air_layout_segment_id) -> 44 `air_layout_*` functions under abi-v3. Implies
-# abi-v2. Default off; the v1 (34) / v2 (40) standalone artifacts stay unchanged.
+# abi-v2. Default off; the v1 (34) / v2 (40) surfaces stay unchanged.
 abi-v3 = ["abi-v2"]
 # M389 TEXT-1: first Rust text-layout slice (grapheme clusters, kinsoku prohibit
 # intervals, sequence-level break opportunities, letter-spacing / word-spacing /
 # tabular-nums run measurement) as 5 additive `air_layout_text_*` exports in
 # `src/text_layout.rs`. Implies abi-v2 (pipeline advance semantics); default off
-# so the committed default 34/37 artifact and the abi-v2/abi-v3 surfaces stay
+# so the default 34/37 surface and the abi-v2/abi-v3 surfaces stay
 # unchanged. Wired into `core_embed` by M396 (core ABI v5: 45 / 49 layout
 # functions when combined with abi-v2 / abi-v3).
 text-layout-v1 = ["abi-v2"]
@@ -32,7 +32,7 @@ text-layout-v1 = ["abi-v2"]
 # stride 4 u32 words [node_row u32, dx f32, dy f32, flags u32]) reusing the
 # existing `positioning::solve_sticky_tree` solver with per-row scroll/viewport
 # inputs and ancestor-or-self displacement composition. Independent of abi-v2
-# (does not imply it); default off so the committed default 34/37 artifact and
+# (does not imply it); default off so the default 34/37 surface and
 # the abi-v2/abi-v3/text-layout-v1 surfaces stay unchanged.
 sticky-v1 = []
 # M462 HOOKS-1 phase A: typed per-style-row layout extras table (`air_layout_set_layout_extras`
@@ -40,18 +40,19 @@ sticky-v1 = []
 # outputs the JS adapter previously folded itself: margin-auto bits, table span col/row,
 # text style codes (fontStyle / wordBreak / overflowWrap) + lineHeightPx, math-length
 # decomposition rows (flat table + per-row range) and pseudo content string refs.
-# Independent of abi-v2; default off so the committed default 34/37 artifact and every
+# Independent of abi-v2; default off so the default 34/37 surface and every
 # existing surface stay unchanged.
 hooks-v1 = []
 # M591 CARR-A: native CSS math-expression overrides staged via
 # `air_layout_set_math_expressions(ptr: u32, len: u32) -> u32` (MXM1 stream).
 # Independent of abi-v2 / text-layout-v1 / hooks-v1; off by default so default,
-# abi-v2, abi-v3 and text-layout-v1 standalone surfaces stay byte-identical.
+# abi-v2, abi-v3 and text-layout-v1 surfaces stay byte-identical.
 math-expr-v1 = []
 
 [lib]
 name = "audit_layout_kernel"
-crate-type = ["cdylib", "rlib"]
+# rlib-only: linked into the unified audit-core wasm (crates/audit-core/dist-v5).
+crate-type = ["rlib"]
 
 [dependencies]
 audit-arena = { path = "../audit-arena" }

@@ -8,16 +8,16 @@ license = "PolyForm-Noncommercial-1.0.0"
 
 [lib]
 name = "audit_font_shaper"
-crate-type = ["cdylib", "rlib"]
+# rlib-only: linked into the unified audit-core wasm (crates/audit-core/dist-v5).
+crate-type = ["rlib"]
 
 [features]
 default = []
 # M395 RES-1: default-off additive glyph-atlas shelf-packing planner exports
 # (`fs_atlas_plan`, `fs_atlas_plan_output_ptr`, `fs_atlas_plan_output_len`).
-# Off by default so the committed `dist/audit_font_shaper.wasm` keeps its
-# 15 `fs_*` functions / 18 exports unchanged; the profile artifact lives in
-# `dist-atlas-plan/audit_font_shaper.wasm` (see ATLAS_PLAN_ABI.md). Wired into
-# `core_embed` by M396 (core ABI v5: 18 font functions).
+# Off by default so the default 15 `fs_*` functions / 18 exports surface stays
+# unchanged; wired into `core_embed` by M396 (core ABI v5: 18 font functions in
+# the unified `crates/audit-core/dist-v5` artifact; see ATLAS_PLAN_ABI.md).
 atlas-plan = []
 
 [dependencies]

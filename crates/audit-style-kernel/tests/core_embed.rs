@@ -539,7 +539,7 @@ fn crate_sources_have_no_mutable_static_globals() {
     assert!(sources[0].1.contains("RefCell"));
 
     let manifest = include_str!("../Cargo.toml");
-    assert!(manifest.contains("crate-type = [\"cdylib\", \"rlib\"]"));
+    assert!(manifest.contains("crate-type = [\"rlib\"]"));
 }
 
 #[test]

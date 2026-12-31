@@ -9,7 +9,8 @@ description = "Canonical audit font metrics authority and FAF1 v2 codec (no depe
 
 [lib]
 name = "audit_font_metrics"
-crate-type = ["cdylib", "rlib"]
+# rlib-only: linked into the unified audit-core wasm (crates/audit-core/dist-v5).
+crate-type = ["rlib"]
 
 [dependencies]
 

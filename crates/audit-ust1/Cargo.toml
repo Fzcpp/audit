@@ -9,9 +9,8 @@ description = "Audit UST1 unified side-table binary codec (M112 Stage 0): canoni
 
 [lib]
 name = "audit_ust1"
-# cdylib: standalone dist/audit_ust1.wasm for cross-language parity (M168);
-# rlib: linked into audit-core when the core adopts UST1.
-crate-type = ["cdylib", "rlib"]
+# rlib-only: linked into the unified audit-core wasm (crates/audit-core/dist-v5).
+crate-type = ["rlib"]
 
 [features]
 default = ["wasm-abi"]
