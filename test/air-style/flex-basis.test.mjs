@@ -1,12 +1,15 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import { createStyleKernelResolverView } from '../../src/air-style/kernel-resolver.mjs';
 import {
-  expandShorthand,
-  parseFlexBasis,
-} from '../../src/air-style/values.mjs';
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+  ValueCoreAdapterError,
+} from '../../src/air-style/value-core-adapter.mjs';
 import {
   buildLayoutCallContext,
   createResolverLayoutHooks,
@@ -17,6 +20,29 @@ import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { append, doc, el, removeChild, textNode } from './helpers.mjs';
+
+// ADR-030/033: value parsing runs on the real Rust value kernel through
+// value-core-adapter (the legacy JS value parser is retired, no fallback).
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  ))),
+  {},
+).exports;
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueProvider = null;
+before(() => {
+  priorValueProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
+after(() => {
+  setValueCoreAdapterProvider(priorValueProvider ?? null);
+});
+const expandShorthand = (prop, value) => valueCoreAdapter.expandShorthand(prop, value);
+const parseFlexBasis = (text) => valueCoreAdapter.parseFlexBasis(text);
 
 const VP = { width: 1000, height: 800 };
 
@@ -43,8 +69,14 @@ test('parseFlexBasis keeps math expressions symbolic and rejects negative or mal
   for (const bad of ['', 'none', '-5px', '-10%', '12', '2pt', 'banana', '10px 20px', 'calc(1px +)', 'calc(1px + 2)', 'calc(-5px)']) {
     assert.equal(parseFlexBasis(bad), null, `expected null for ${JSON.stringify(bad)}`);
   }
-  assert.equal(parseFlexBasis(null), null);
-  assert.equal(parseFlexBasis(42), null);
+  for (const hostile of [null, 42]) {
+    assert.throws(
+      () => parseFlexBasis(hostile),
+      (error) => error instanceof ValueCoreAdapterError
+        && error.code === 'VALUE_CORE_ADAPTER_INPUT_INVALID',
+      `non-string input ${String(hostile)} fails closed with typed INPUT_INVALID`,
+    );
+  }
 });
 
 test('expandShorthand flex covers none auto initial and single value forms', () => {

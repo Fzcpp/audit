@@ -1,12 +1,14 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import {
-  expandShorthand,
-  parseBackgroundImageLayers,
-  parseGradient,
-} from '../../src/air-style/values.mjs';
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+  ValueCoreAdapterError,
+} from '../../src/air-style/value-core-adapter.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS,
 } from '../../src/air-contracts/style-record-v2.mjs';
@@ -17,6 +19,30 @@ import {
 import { STYLE_V2_PAINT_WORD } from '../../src/air-style/style-record-v2-emit.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { approx, doc, el } from './helpers.mjs';
+
+// ADR-030/033: value parsing runs on the real Rust value kernel through
+// value-core-adapter (the legacy JS value parser is retired, no fallback).
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  ))),
+  {},
+).exports;
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueProvider = null;
+before(() => {
+  priorValueProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => valueCoreAdapter);
+});
+after(() => {
+  setValueCoreAdapterProvider(priorValueProvider ?? null);
+});
+const expandShorthand = (prop, value) => valueCoreAdapter.expandShorthand(prop, value);
+const parseBackgroundImageLayers = (text) => valueCoreAdapter.parseBackgroundImageLayers(text);
+const parseGradient = (text) => valueCoreAdapter.parseGradient(text);
 
 const VP = { width: 1000, height: 800 };
 
@@ -74,7 +100,7 @@ test('parseGradient accepts -webkit-repeating-linear-gradient and repeating-radi
   assert.equal(webkit.type, 'linear');
   assert.equal(webkit.repeating, true);
   assert.equal(webkit.angle, 0);
-  assert.equal(webkit.stops[1].position, 0.1);
+  approx(webkit.stops[1].position, 0.1);
   const webkitPlain = parseGradient('-webkit-linear-gradient(red, blue)');
   assert.equal(webkitPlain.type, 'linear');
   assert.equal('repeating' in webkitPlain, false);
@@ -98,7 +124,7 @@ test('parseGradient captures pixel stop lengths for repeating scanline gradients
   approx(g.stops[0].color.a, 0.12);
   assert.equal(g.stops[1].position, null);
   assert.deepEqual(g.stops[1].length, { value: 1, unit: 'px' });
-  assert.equal(g.stops[1].color.a, 0.12);
+  approx(g.stops[1].color.a, 0.12);
   assert.equal(g.stops[2].position, null);
   assert.deepEqual(g.stops[2].length, { value: 1, unit: 'px' });
   assert.equal(g.stops[2].color.a, 0);
@@ -140,7 +166,14 @@ test('parseGradient preserves existing single-gradient shapes and rejects malfor
   ]) {
     assert.equal(parseGradient(bad), null, `expected null for ${JSON.stringify(bad)}`);
   }
-  assert.equal(parseGradient(null), null);
+  for (const hostile of [null, undefined, 42]) {
+    assert.throws(
+      () => parseGradient(hostile),
+      (error) => error instanceof ValueCoreAdapterError
+        && error.code === 'VALUE_CORE_ADAPTER_INPUT_INVALID',
+      `non-string input ${String(hostile)} fails closed with typed INPUT_INVALID`,
+    );
+  }
 });
 
 test('parseBackgroundImageLayers returns ordered gradient layers', () => {
@@ -172,8 +205,14 @@ test('parseBackgroundImageLayers handles none urls and mixed layer kinds', () =>
   assert.equal(mixed[1].type, 'gradient');
   assert.equal(mixed[1].gradient.type, 'linear');
   assert.deepEqual(mixed[2], { type: 'url', url: 'b,c.png' });
-  assert.equal(parseBackgroundImageLayers(undefined), null);
-  assert.equal(parseBackgroundImageLayers(42), null);
+  for (const hostile of [undefined, 42]) {
+    assert.throws(
+      () => parseBackgroundImageLayers(hostile),
+      (error) => error instanceof ValueCoreAdapterError
+        && error.code === 'VALUE_CORE_ADAPTER_INPUT_INVALID',
+      `non-string input ${String(hostile)} fails closed with typed INPUT_INVALID`,
+    );
+  }
 });
 
 test('parseBackgroundImageLayers rejects empty invalid and mixed-none lists', () => {

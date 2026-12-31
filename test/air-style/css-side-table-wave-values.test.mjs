@@ -1,35 +1,52 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
-import {
-  ISOLATION_INITIAL,
-  ISOLATION_KEYWORDS,
-  ISOLATION_PROPS,
-  MIX_BLEND_MODE_INITIAL,
-  MIX_BLEND_MODE_KEYWORDS,
-  MIX_BLEND_MODE_PROPS,
-  TEXT_DECORATION_INITIAL,
-  TEXT_DECORATION_LINE_KEYWORDS,
-  TEXT_DECORATION_PROPS,
-  isValidIsolation,
-  isValidMixBlendMode,
-  isValidSideTableIsolationValue,
-  isValidSideTableMixBlendModeValue,
-  isValidSideTableTextDecorationValue,
-  isValidSideTableTextOverflowValue,
-  isValidTextDecoration,
-  parseIsolation,
-  parseMixBlendMode,
-  parseTextDecoration,
-  serializeIsolation,
-  serializeMixBlendMode,
-  serializeTextDecoration,
-} from '../../src/air-style/values.mjs';
+import { parseTextOverflow } from '../../src/air-contracts/side-records.mjs';
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import { classifyLayerBlendMode, LINEAR_BLEND_ID_BY_MODE } from '../../src/air-composite/group-layer.mjs';
 import { normalizeTextDecoration } from '../../src/air-runtime/render-plan-style.mjs';
-import { decodeStyleRecordV2Strict } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  STYLE_V2_REV2_BLEND,
+  STYLE_V2_REV2_ISOLATION,
+  STYLE_V2_REV2_TEXT_DECORATION,
+  decodeStyleRecordV2Strict,
+} from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  rev2IsolationCode,
+  rev2MixBlendModeCode,
+  rev2TextDecorationBits,
+} from '../../src/air-style/style-record-v2-emit.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+  ValueCoreAdapterError,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { el, doc } from './helpers.mjs';
+
+// ADR-030/033: the legacy JS value parser is retired. Keyword validation runs
+// on the real Rust value kernel through value-core-adapter, the canonical
+// rev2 extras packing runs through the pure emitter helpers, and declaration
+// dispatch/normalization runs through the style kernel cascade.
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  ))),
+  {},
+).exports;
+const adapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+let priorValueProvider = null;
+before(() => {
+  priorValueProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => adapter);
+});
+after(() => {
+  setValueCoreAdapterProvider(priorValueProvider ?? null);
+});
 
 const VP = { width: 1000, height: 800 };
 
@@ -70,33 +87,79 @@ function hostileValues() {
   ];
 }
 
+// Resolve one declaration per node through the style kernel and decode the
+// StyleRecord v2 rev2 extras pack (words 126/127).
+function resolveKeywordDeclarations(entries) {
+  const rules = entries.map(([prop, value], index) => ({
+    selector: `.c${index}`,
+    declarations: { [prop]: value },
+  }));
+  const harness = createKernelTestHarness(rules);
+  const nodes = entries.map((_, index) => el('div', { className: `c${index}` }));
+  const res = harness.resolveTree(doc(nodes), { viewport: VP });
+  return { harness, nodes, res };
+}
+
+function optionalExtras(res, node) {
+  const row = res.stylesV2.get(node);
+  if (!row) return null;
+  return decodeStyleRecordV2Strict(row, { gradientRegistrySize: 0 });
+}
+
+function extrasOf(harness, res, node) {
+  const row = res.stylesV2.get(node);
+  assert.ok(row, 'resolved v2 row');
+  return decodeStyleRecordV2Strict(row, { gradientRegistrySize: 0 });
+}
+
+function isInputInvalid(error) {
+  return error instanceof ValueCoreAdapterError
+    && error.code === 'VALUE_CORE_ADAPTER_INPUT_INVALID';
+}
+
 // ---------------------------------------------------------------------------
 // Constants and exact consumer keyword sets.
 // ---------------------------------------------------------------------------
 
 test('m964 mix-blend-mode keyword constants match air-composite M853 blend table', () => {
-  assert.deepEqual([...MIX_BLEND_MODE_KEYWORDS], EXPECTED_BLEND_KEYWORDS);
-  assert.deepEqual([...MIX_BLEND_MODE_PROPS], ['mix-blend-mode']);
-  assert.equal(MIX_BLEND_MODE_INITIAL, 'normal');
-  assert.equal(Object.isFrozen(MIX_BLEND_MODE_KEYWORDS), true);
-  assert.equal(Object.isFrozen(MIX_BLEND_MODE_PROPS), true);
-  for (const kw of MIX_BLEND_MODE_KEYWORDS) {
+  // CSS Compositing and Blending Level 1 keyword set (plus the record-only
+  // `plus-lighter` group alias, which the cascade validator rejects).
+  assert.deepEqual(
+    Object.keys(STYLE_V2_REV2_BLEND).filter((kw) => kw !== 'plus-lighter'),
+    EXPECTED_BLEND_KEYWORDS,
+  );
+  assert.equal(STYLE_V2_REV2_BLEND.normal, 0);
+  assert.equal(Object.isFrozen(STYLE_V2_REV2_BLEND), true);
+  assert.equal(Object.isFrozen(LINEAR_BLEND_ID_BY_MODE), true);
+  for (const kw of EXPECTED_BLEND_KEYWORDS) {
     assert.equal(typeof LINEAR_BLEND_ID_BY_MODE[kw], 'number');
+    assert.equal(LINEAR_BLEND_ID_BY_MODE[kw], STYLE_V2_REV2_BLEND[kw], 'record code mirrors the blend table id');
     const classified = classifyLayerBlendMode(kw);
     assert.equal(classified.supported, true);
     assert.equal(classified.cssBlendMode, kw);
+    assert.equal(adapter.isValidMixBlendMode(kw), true, `adapter accepts ${kw}`);
   }
 });
 
 test('m964 isolation and text-decoration constants are frozen and aligned', () => {
-  assert.deepEqual([...ISOLATION_KEYWORDS], ['auto', 'isolate']);
-  assert.deepEqual([...ISOLATION_PROPS], ['isolation']);
-  assert.equal(ISOLATION_INITIAL, 'auto');
-  assert.deepEqual([...TEXT_DECORATION_LINE_KEYWORDS], ['underline', 'line-through']);
-  assert.deepEqual([...TEXT_DECORATION_PROPS], ['text-decoration']);
-  assert.equal(TEXT_DECORATION_INITIAL, 'none');
-  assert.equal(Object.isFrozen(ISOLATION_KEYWORDS), true);
-  assert.equal(Object.isFrozen(TEXT_DECORATION_LINE_KEYWORDS), true);
+  assert.deepEqual(Object.keys(STYLE_V2_REV2_ISOLATION), ['auto', 'isolate']);
+  assert.equal(Object.isFrozen(STYLE_V2_REV2_ISOLATION), true);
+  assert.equal(STYLE_V2_REV2_ISOLATION.auto, 0);
+  assert.equal(STYLE_V2_REV2_ISOLATION.isolate, 1);
+  assert.deepEqual(
+    Object.keys(STYLE_V2_REV2_TEXT_DECORATION).filter((kw) => kw !== 'mask'),
+    ['underline', 'lineThrough'],
+  );
+  assert.equal(STYLE_V2_REV2_TEXT_DECORATION.underline, 1);
+  assert.equal(STYLE_V2_REV2_TEXT_DECORATION.lineThrough, 2);
+  assert.equal(Object.isFrozen(STYLE_V2_REV2_TEXT_DECORATION), true);
+  // Initial values: isolation auto (code 0) and text-decoration none (no bits).
+  assert.equal(adapter.isValidIsolation('auto'), true);
+  assert.equal(adapter.isValidIsolation('isolate'), true);
+  assert.equal(rev2IsolationCode('auto'), STYLE_V2_REV2_ISOLATION.auto);
+  assert.equal(rev2IsolationCode('isolate'), STYLE_V2_REV2_ISOLATION.isolate);
+  assert.equal(adapter.isValidTextDecoration('none'), true);
+  assert.equal(rev2TextDecorationBits('none'), 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -105,14 +168,30 @@ test('m964 isolation and text-decoration constants are frozen and aligned', () =
 
 test('m964 parseMixBlendMode accepts all 16 keywords with case/whitespace/!important', () => {
   for (const kw of EXPECTED_BLEND_KEYWORDS) {
-    assert.equal(parseMixBlendMode(kw), kw);
-    assert.equal(parseMixBlendMode(kw.toUpperCase()), kw);
-    assert.equal(parseMixBlendMode(`  \t${kw}\n `), kw);
-    assert.equal(parseMixBlendMode(`${kw} !important`), kw);
-    assert.equal(parseMixBlendMode(`${kw.toUpperCase()}!IMPORTANT`), kw);
-    assert.equal(isValidMixBlendMode(kw), true);
-    assert.equal(serializeMixBlendMode(` ${kw.toUpperCase()} `), kw);
-    assert.equal(parseMixBlendMode(serializeMixBlendMode(kw)), kw);
+    const variants = [
+      kw,
+      kw.toUpperCase(),
+      `  \t${kw.toUpperCase()}\n `,
+      `${kw} !important`,
+      `${kw.toUpperCase()}!IMPORTANT`,
+    ];
+    for (const variant of variants) {
+      assert.equal(adapter.isValidMixBlendMode(variant), true, `adapter accepts ${JSON.stringify(variant)}`);
+      assert.equal(rev2MixBlendModeCode(variant), STYLE_V2_REV2_BLEND[kw], `serializes to ${kw}`);
+      assert.equal(adapter.isValidMixBlendMode(rev2MixBlendModeCode(variant) === 0 ? 'normal' : kw), true);
+    }
+  }
+  const { harness, nodes, res } = resolveKeywordDeclarations(
+    EXPECTED_BLEND_KEYWORDS.map((kw) => ['mix-blend-mode', kw]),
+  );
+  try {
+    for (let i = 0; i < EXPECTED_BLEND_KEYWORDS.length; i += 1) {
+      const kw = EXPECTED_BLEND_KEYWORDS[i];
+      // Code 0 is both unset and `normal`, so the decoded keyword is null for normal.
+      assert.equal(extrasOf(harness, res, nodes[i]).mixBlendModeKeyword, kw === 'normal' ? null : kw);
+    }
+  } finally {
+    harness.dispose();
   }
 });
 
@@ -124,34 +203,47 @@ test('m964 parseMixBlendMode rejects invalid keywords and fail-closed edge cases
     'screen !important extra', 's creen', 'screen\0', 'scre en',
   ];
   for (const text of invalid) {
-    assert.equal(parseMixBlendMode(text), null, `expected null for ${JSON.stringify(text)}`);
-    assert.equal(isValidMixBlendMode(text), false);
-    assert.equal(serializeMixBlendMode(text), null);
+    assert.equal(adapter.isValidMixBlendMode(text), false, `expected false for ${JSON.stringify(text)}`);
+    assert.equal(rev2MixBlendModeCode(text), 0, `expected code 0 for ${JSON.stringify(text)}`);
   }
-  assert.equal(isValidMixBlendMode('screen' + 'x'.repeat(8192)), false);
-  assert.equal(parseMixBlendMode('x'.repeat(8192)), null);
-  assert.equal(parseMixBlendMode('screen' + ' '.repeat(8192)), null);
+  assert.equal(adapter.isValidMixBlendMode('screen' + 'x'.repeat(8192)), false);
+  assert.equal(adapter.isValidMixBlendMode('x'.repeat(8192)), false);
+  assert.equal(adapter.isValidMixBlendMode('screen' + ' '.repeat(8192)), false);
 });
 
 test('m964 mix-blend-mode validators never throw on hostile non-string inputs', () => {
-  for (const bad of hostileValues()) {
-    assert.doesNotThrow(() => parseMixBlendMode(bad));
-    assert.doesNotThrow(() => isValidMixBlendMode(bad));
-    assert.doesNotThrow(() => isValidSideTableMixBlendModeValue(bad, 'screen'));
-    assert.doesNotThrow(() => isValidSideTableMixBlendModeValue('mix-blend-mode', bad));
-    assert.equal(parseMixBlendMode(bad), null);
-    assert.equal(isValidMixBlendMode(bad), false);
-    assert.equal(isValidSideTableMixBlendModeValue('mix-blend-mode', bad), false);
+  const hostile = hostileValues();
+  for (let i = 0; i < hostile.length; i += 1) {
+    const bad = hostile[i];
+    assert.throws(
+      () => adapter.isValidMixBlendMode(bad),
+      isInputInvalid,
+      `typed INPUT_INVALID for hostile value #${i}`,
+    );
+    assert.doesNotThrow(() => rev2MixBlendModeCode(bad), `emitter never throws on hostile value #${i}`);
+    assert.equal(rev2MixBlendModeCode(bad), 0, `emitter fails closed to code 0 for hostile value #${i}`);
   }
 });
 
 test('m964 isValidSideTableMixBlendModeValue dispatches by property name', () => {
-  assert.equal(isValidSideTableMixBlendModeValue('mix-blend-mode', 'screen'), true);
-  assert.equal(isValidSideTableMixBlendModeValue('mixBlendMode', 'multiply'), true);
-  assert.equal(isValidSideTableMixBlendModeValue(' MIX-BLEND-MODE ', 'overlay'), true);
-  assert.equal(isValidSideTableMixBlendModeValue('mix-blend-mode', 'banana'), false);
-  assert.equal(isValidSideTableMixBlendModeValue('isolation', 'screen'), false);
-  assert.equal(isValidSideTableMixBlendModeValue('', 'screen'), false);
+  const { harness, nodes, res } = resolveKeywordDeclarations([
+    ['mix-blend-mode', 'screen'],
+    ['mixBlendMode', 'multiply'],
+    [' MIX-BLEND-MODE ', 'overlay'],
+    ['mix-blend-mode', 'banana'],
+    ['isolation', 'screen'],
+    ['', 'screen'],
+  ]);
+  try {
+    assert.equal(extrasOf(harness, res, nodes[0]).mixBlendModeKeyword, 'screen');
+    assert.equal(extrasOf(harness, res, nodes[1]).mixBlendModeKeyword, 'multiply');
+    assert.equal(extrasOf(harness, res, nodes[2]).mixBlendModeKeyword, 'overlay');
+    assert.equal(extrasOf(harness, res, nodes[3]).mixBlendModeKeyword, null);
+    assert.equal(extrasOf(harness, res, nodes[4]).mixBlendModeKeyword, null);
+    assert.equal(optionalExtras(res, nodes[5])?.mixBlendModeKeyword ?? null, null);
+  } finally {
+    harness.dispose();
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -160,29 +252,48 @@ test('m964 isValidSideTableMixBlendModeValue dispatches by property name', () =>
 
 test('m964 parseIsolation accepts auto and isolate only', () => {
   for (const kw of ['auto', 'isolate']) {
-    assert.equal(parseIsolation(kw), kw);
-    assert.equal(parseIsolation(kw.toUpperCase()), kw);
-    assert.equal(parseIsolation(`  ${kw} !important `), kw);
-    assert.equal(isValidIsolation(kw), true);
-    assert.equal(serializeIsolation(kw), kw);
+    for (const variant of [kw, kw.toUpperCase(), `  ${kw} !important `]) {
+      assert.equal(adapter.isValidIsolation(variant), true, `adapter accepts ${JSON.stringify(variant)}`);
+    }
   }
+  assert.equal(rev2IsolationCode('auto'), 0);
+  assert.equal(rev2IsolationCode('AUTO'), 0);
+  assert.equal(rev2IsolationCode('  auto !important '), 0);
+  assert.equal(rev2IsolationCode('isolate'), STYLE_V2_REV2_ISOLATION.isolate);
+  assert.equal(rev2IsolationCode('ISOLATE'), STYLE_V2_REV2_ISOLATION.isolate);
+  assert.equal(rev2IsolationCode('  isolate !important '), STYLE_V2_REV2_ISOLATION.isolate);
   for (const bad of ['', 'none', 'banana', 'isolate auto', 'auto isolate', 'inherit', 'initial', 'unset', 'isolate,auto']) {
-    assert.equal(parseIsolation(bad), null);
-    assert.equal(isValidIsolation(bad), false);
-    assert.equal(serializeIsolation(bad), null);
+    assert.equal(adapter.isValidIsolation(bad), false, `expected false for ${JSON.stringify(bad)}`);
+    assert.equal(rev2IsolationCode(bad), 0, `expected code 0 for ${JSON.stringify(bad)}`);
   }
-  for (const bad of hostileValues()) {
-    assert.doesNotThrow(() => parseIsolation(bad));
-    assert.doesNotThrow(() => isValidIsolation(bad));
-    assert.doesNotThrow(() => isValidSideTableIsolationValue(bad, 'isolate'));
-    assert.doesNotThrow(() => isValidSideTableIsolationValue('isolation', bad));
-    assert.equal(parseIsolation(bad), null);
-    assert.equal(isValidIsolation(bad), false);
-    assert.equal(isValidSideTableIsolationValue('isolation', bad), false);
+  for (let i = 0; i < hostileValues().length; i += 1) {
+    const bad = hostileValues()[i];
+    assert.throws(
+      () => adapter.isValidIsolation(bad),
+      isInputInvalid,
+      `typed INPUT_INVALID for hostile value #${i}`,
+    );
+    assert.doesNotThrow(() => rev2IsolationCode(bad));
+    assert.equal(rev2IsolationCode(bad), 0);
   }
-  assert.equal(isValidIsolation('isolate' + 'x'.repeat(8192)), false);
-  assert.equal(isValidSideTableIsolationValue('isolation', 'isolate'), true);
-  assert.equal(isValidSideTableIsolationValue('mix-blend-mode', 'isolate'), false);
+  assert.equal(adapter.isValidIsolation('isolate' + 'x'.repeat(8192)), false);
+
+  const { harness, nodes, res } = resolveKeywordDeclarations([
+    ['isolation', 'isolate'],
+    ['isolation', 'ISOLATE'],
+    ['isolation', 'auto'],
+    ['isolation', 'none'],
+    ['mix-blend-mode', 'isolate'],
+  ]);
+  try {
+    assert.equal(extrasOf(harness, res, nodes[0]).isolationKeyword, 'isolate');
+    assert.equal(extrasOf(harness, res, nodes[1]).isolationKeyword, 'isolate');
+    assert.equal(extrasOf(harness, res, nodes[2]).isolationKeyword, null, 'auto is the initial value (code 0)');
+    assert.equal(extrasOf(harness, res, nodes[3]).isolationKeyword, null);
+    assert.equal(optionalExtras(res, nodes[4])?.isolationKeyword ?? null, null);
+  } finally {
+    harness.dispose();
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -198,27 +309,35 @@ test('m964 parseTextDecoration returns render-plan compatible decoration records
     ['line-through underline', ['underline', 'line-through']],
     ['  LINE-THROUGH   underline !important ', ['underline', 'line-through']],
   ];
-  for (const [text, expectedLines] of cases) {
-    const record = parseTextDecoration(text);
-    assert.deepEqual(record, {
-      lines: expectedLines,
-      style: 'solid',
-      color: null,
-      thickness: null,
-      offset: null,
-    });
-    assert.equal(isValidTextDecoration(text), true);
-    const expectedRuntime = expectedLines.length === 0 ? null : {
-      lines: expectedLines,
-      style: 'solid',
-      color: null,
-      thickness: null,
-      offset: null,
-    };
-    assert.deepEqual(normalizeTextDecoration(record), expectedRuntime);
-    assert.deepEqual(normalizeTextDecoration({ textDecoration: serializeTextDecoration(record) }), expectedRuntime);
-    assert.equal(isValidTextDecoration(serializeTextDecoration(record)), true);
-    assert.equal(serializeTextDecoration(parseTextDecoration(text)), serializeTextDecoration(text));
+  const { harness, nodes, res } = resolveKeywordDeclarations(
+    cases.map(([text]) => ['text-decoration', text]),
+  );
+  try {
+    for (let i = 0; i < cases.length; i += 1) {
+      const [text, expectedLines] = cases[i];
+      assert.equal(adapter.isValidTextDecoration(text), true, `adapter accepts ${JSON.stringify(text)}`);
+      const decoded = extrasOf(harness, res, nodes[i]).textDecoration;
+      const expectedBits = (expectedLines.includes('underline') ? 1 : 0)
+        | (expectedLines.includes('line-through') ? 2 : 0);
+      assert.equal(decoded.bits, expectedBits, `bits for ${JSON.stringify(text)}`);
+      assert.equal(rev2TextDecorationBits(text), expectedBits, `emitter bits for ${JSON.stringify(text)}`);
+      const expectedKeyword = expectedLines.length === 0 ? null : expectedLines.join(' ');
+      assert.equal(decoded.keyword, expectedKeyword, `canonical keyword for ${JSON.stringify(text)}`);
+      const expectedRuntime = expectedLines.length === 0 ? null : {
+        lines: expectedLines,
+        style: 'solid',
+        color: null,
+        thickness: null,
+        offset: null,
+      };
+      assert.deepEqual(normalizeTextDecoration(decoded.keyword), expectedRuntime);
+      if (expectedRuntime !== null) {
+        assert.deepEqual(normalizeTextDecoration({ textDecoration: decoded.keyword }), expectedRuntime);
+        assert.equal(adapter.isValidTextDecoration(decoded.keyword), true);
+      }
+    }
+  } finally {
+    harness.dispose();
   }
 });
 
@@ -231,38 +350,48 @@ test('m964 text-decoration rejects out-of-subset and malformed values', () => {
     '!important', 'underline !important line-through',
   ];
   for (const text of invalid) {
-    assert.equal(parseTextDecoration(text), null, `expected null for ${JSON.stringify(text)}`);
-    assert.equal(isValidTextDecoration(text), false);
-    assert.equal(serializeTextDecoration(text), null);
+    assert.equal(adapter.isValidTextDecoration(text), false, `expected false for ${JSON.stringify(text)}`);
+    assert.equal(rev2TextDecorationBits(text), 0, `expected no bits for ${JSON.stringify(text)}`);
   }
-  assert.equal(isValidTextDecoration('underline' + 'x'.repeat(8192)), false);
-  for (const bad of hostileValues()) {
-    assert.doesNotThrow(() => parseTextDecoration(bad));
-    assert.doesNotThrow(() => isValidTextDecoration(bad));
-    assert.doesNotThrow(() => serializeTextDecoration(bad));
-    assert.doesNotThrow(() => serializeTextDecoration({ lines: bad }));
-    assert.doesNotThrow(() => serializeTextDecoration(bad === null ? null : { get lines() { throw new Error('boom'); } }));
-    assert.doesNotThrow(() => isValidSideTableTextDecorationValue(bad, 'underline'));
-    assert.doesNotThrow(() => isValidSideTableTextDecorationValue('text-decoration', bad));
-    assert.equal(parseTextDecoration(bad), null);
-    assert.equal(isValidTextDecoration(bad), false);
-    assert.equal(isValidSideTableTextDecorationValue('text-decoration', bad), false);
+  assert.equal(adapter.isValidTextDecoration('underline' + 'x'.repeat(8192)), false);
+  const hostile = hostileValues();
+  for (let i = 0; i < hostile.length; i += 1) {
+    const bad = hostile[i];
+    assert.throws(
+      () => adapter.isValidTextDecoration(bad),
+      isInputInvalid,
+      `typed INPUT_INVALID for hostile value #${i}`,
+    );
+    assert.doesNotThrow(() => rev2TextDecorationBits(bad), `emitter never throws on hostile value #${i}`);
+    assert.equal(rev2TextDecorationBits(bad), 0, `emitter fails closed to 0 for hostile value #${i}`);
   }
-  assert.equal(isValidSideTableTextDecorationValue('textDecoration', 'underline line-through'), true);
-  assert.equal(isValidSideTableTextDecorationValue('text-decoration', 'banana'), false);
-  assert.equal(isValidSideTableTextDecorationValue('mix-blend-mode', 'underline'), false);
+  assert.doesNotThrow(
+    () => rev2TextDecorationBits({ get lines() { throw new Error('boom'); } }),
+    'emitter ignores hostile getters on record input',
+  );
+  assert.equal(rev2TextDecorationBits({ get lines() { throw new Error('boom'); } }), 0);
+
+  const { harness, nodes, res } = resolveKeywordDeclarations([
+    ['textDecoration', 'underline line-through'],
+    ['text-decoration', 'banana'],
+    ['text-decoration', 'underline underline'],
+    ['mix-blend-mode', 'underline'],
+  ]);
+  try {
+    assert.equal(extrasOf(harness, res, nodes[0]).textDecoration.bits, 3);
+    assert.equal(extrasOf(harness, res, nodes[1]).textDecoration.bits, 0);
+    assert.equal(extrasOf(harness, res, nodes[2]).textDecoration.bits, 0);
+    assert.equal(extrasOf(harness, res, nodes[3]).textDecoration.bits, 0);
+    assert.equal(extrasOf(harness, res, nodes[3]).mixBlendModeKeyword, null);
+  } finally {
+    harness.dispose();
+  }
 });
 
 // ---------------------------------------------------------------------------
 // Kernel integration: stylesheet rules and inline declarations land in the
 // StyleRecord v2 rev2 extras pack (words 126/127).
 // ---------------------------------------------------------------------------
-
-function extrasOf(harness, res, node) {
-  const row = res.stylesV2.get(node);
-  assert.ok(row, 'resolved v2 row');
-  return decodeStyleRecordV2Strict(row, { gradientRegistrySize: 0 });
-}
 
 test('m964 kernel resolves mix-blend-mode, isolation and text-decoration in the v2 extras pack', () => {
   const harness = createKernelTestHarness([
@@ -385,8 +514,10 @@ test('m964 kernel handles CSS-wide keywords, !important and no-pollution default
 });
 
 test('m964 M945 text-overflow pass-through behavior in kernel stays unchanged', () => {
-  assert.equal(isValidSideTableTextOverflowValue('text-overflow', 'banana'), false);
-  assert.equal(isValidSideTableTextOverflowValue('text-overflow', 'ellipsis'), true);
+  // The side-records leaf keeps the strict keyword grammar; the style kernel
+  // cascade stores the accepted keyword at StyleRecord rev1 word 121.
+  assert.equal(parseTextOverflow('banana'), null);
+  assert.equal(parseTextOverflow('ellipsis'), 'ellipsis');
 
   const harness = createKernelTestHarness([
     { selector: '.good', declarations: { 'text-overflow': 'ellipsis' } },

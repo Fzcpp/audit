@@ -41,7 +41,11 @@ import {
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { getStyleRecordV2Interner } from '../../src/air-style/style-record-v2-emit.mjs';
-import { evaluateCalc } from '../../src/air-style/values.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 
 const CORE_V5_BYTES = new Uint8Array(readFileSync(fileURLToPath(
   new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
@@ -51,14 +55,22 @@ const INLINE_CORE_ADAPTER = createInlineCoreAdapter({
   exports: CORE_V5_INSTANCE.exports,
   memory: CORE_V5_INSTANCE.exports.memory,
 });
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: CORE_V5_INSTANCE.exports,
+  memory: CORE_V5_INSTANCE.exports.memory,
+});
 const PRIOR_INLINE_PROVIDER = getInlineCoreAdapterProvider();
+const PRIOR_VALUE_PROVIDER = getValueCoreAdapterProvider();
+const evaluateCalc = (text, ctx) => VALUE_CORE_ADAPTER.evaluateCalc(text, ctx);
 
 before(() => {
   setInlineCoreAdapterProvider(INLINE_CORE_ADAPTER);
+  setValueCoreAdapterProvider(() => VALUE_CORE_ADAPTER);
 });
 
 after(() => {
   setInlineCoreAdapterProvider(PRIOR_INLINE_PROVIDER);
+  setValueCoreAdapterProvider(PRIOR_VALUE_PROVIDER);
 });
 
 const WS_NAMES = ['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line'];
@@ -132,7 +144,7 @@ function findByTag(node, tag) {
 // Kernel resolver view plus a typed math-length adapter: `getComputedExtraStyle`
 // exposes the SCX1 `math.*` expression strings; the test decomposes those into
 // the CSS-spec `{ pct, px }` / branch table air-layout folds against the
-// containing block (arithmetic only — `evaluateCalc` from values.mjs).
+// containing block (arithmetic only — the bound value-core adapter's `evaluateCalc`).
 function evaluateExpression(text, percentBase) {
   const res = evaluateCalc(text, { parentFontSize: 16, rootFontSize: 16, viewport: VP1000, percentBase });
   return res && res.unit === 'px' && Number.isFinite(res.value) ? res.value : null;
