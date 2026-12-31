@@ -334,14 +334,14 @@
 
 import { validatePlatform } from '../air-contracts/platform-contract.mjs';
 import { buildDocumentFromHtml } from '../air-vnode/html-builder.mjs';
-import { matchesMedia } from '../air-style/resolver.mjs';
+import { matchesMedia } from '../air-style/media-query.mjs';
 import {
   STYLE_KERNEL_RESOLVER_BINDING_KEYS,
   createStyleKernelResolver,
   createStyleKernelResolverView,
 } from '../air-style/kernel-resolver.mjs';
 import { STYLE_KERNEL_RESOLVER_ERROR } from '../air-style/kernel-common.mjs';
-import { getStyleRecordV2Interner } from '../air-style/style-record-v2-emit.mjs';
+import { getStyleRecordV2Interner } from '../air-contracts/style-side-tables-core.mjs';
 import {
   VALUE_CORE_ADAPTER_ERROR,
   VALUE_CORE_REQUIRED_EXPORTS,
