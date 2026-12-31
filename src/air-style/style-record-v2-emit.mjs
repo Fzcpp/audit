@@ -1368,8 +1368,28 @@ function transformRowFromResolved(resolved, computedBox, ctx) {
   };
 }
 
+function clipRefBoxForShape(shape, bag, ctx) {
+  const base = ctx.refBox;
+  const keyword = shape && typeof shape.refBox === 'string' ? shape.refBox.trim().toLowerCase() : '';
+  const useBorder = keyword === 'padding-box' || keyword === 'content-box' || keyword === 'fill-box';
+  const usePadding = keyword === 'content-box' || keyword === 'fill-box';
+  if (!useBorder && !usePadding) return base;
+  const side = (value) => {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const left = (useBorder ? side(bag && bag.borderLeftWidth) : 0) + (usePadding ? side(bag && bag.paddingLeft) : 0);
+  const top = (useBorder ? side(bag && bag.borderTopWidth) : 0) + (usePadding ? side(bag && bag.paddingTop) : 0);
+  const right = (useBorder ? side(bag && bag.borderRightWidth) : 0) + (usePadding ? side(bag && bag.paddingRight) : 0);
+  const bottom = (useBorder ? side(bag && bag.borderBottomWidth) : 0) + (usePadding ? side(bag && bag.paddingBottom) : 0);
+  const w = base.w - left - right;
+  const h = base.h - top - bottom;
+  if (!(w > 0) || !(h > 0)) return base;
+  return { x: base.x + left, y: base.y + top, w, h };
+}
+
 function clipShapeRowFromPath(shape, resolved, ctx) {
-  const refBox = ctx.refBox;
+  const refBox = clipRefBoxForShape(shape, resolved, ctx);
   const row = {
     kind: SIDE_V2_CLIP_KIND.polygon,
     fillRule: SIDE_V2_FILL_RULE.unset,
