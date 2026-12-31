@@ -20,7 +20,7 @@ import { mapCompilerSelectorAstToResolverAst } from '../../tools/air-compiler/ru
 import { compileSelector } from '../../tools/air-compiler/selector-compile.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { STYLE_U32, readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
 
 function mappedAst(selectorText) {
   if (selectorText === '::before') return parseSelectorList(selectorText);
@@ -329,8 +329,9 @@ test('m1452 decoded rules resolve with zero selector string tokenization', () =>
     childNodes: [],
     parentNode: null,
   };
-  const rec = resolver.resolveTree(match, { viewport: { width: 800, height: 600 } }).styles.get(match);
-  assert.ok(Math.abs(readStyleF32(rec, STYLE_U32.COLOR_G) - 0.5) < 1e-6);
+  const res = resolver.resolveTree(match, { viewport: { width: 800, height: 600 } });
+  const rec = decodeStyleRecordV2Fields(res.stylesV2.get(match), res.sideTablesV2);
+  assert.ok(Math.abs(rec.paint.color[1] - 0.5) < 1e-6);
   const miss = {
     tagName: 'DIV',
     className: 'target off',
@@ -340,6 +341,7 @@ test('m1452 decoded rules resolve with zero selector string tokenization', () =>
   };
   const resolver2 = new StyleResolver();
   resolver2.setRules([astOnly]);
-  const missRec = resolver2.resolveTree(miss, { viewport: { width: 800, height: 600 } }).styles.get(miss);
-  assert.ok(Math.abs(readStyleF32(missRec, STYLE_U32.COLOR_G)) < 1e-6, 'non-matching element keeps UA default color');
+  const missRes = resolver2.resolveTree(miss, { viewport: { width: 800, height: 600 } });
+  const missRec = decodeStyleRecordV2Fields(missRes.stylesV2.get(miss), missRes.sideTablesV2);
+  assert.ok(Math.abs(missRec.paint.color[1]) < 1e-6, 'non-matching element keeps initial color green channel');
 });

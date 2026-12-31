@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createImageResourceUploader, IMAGE_PAGE_BASE } from '../../src/air-texture/image-resource-uploader.mjs';
 import { createTextureManager } from '../../src/air-texture/texture-manager.mjs';
-import { buildRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
+import { readFileSync } from 'node:fs';
+import { createRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import { RENDER_KIND, NODE_FLAGS } from '../../src/air-contracts/index.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { createMockGL } from './helpers.mjs';
@@ -580,14 +582,23 @@ test('render-plan resolves img textureRef/page from the uploader resourceMap', (
     [root, { x: 0, y: 0, width: 100, height: 100 }],
     [img, { x: 0, y: 0, width: 32, height: 32 }],
   ]);
-  const plan = buildRenderPlan({
-    root,
-    styleOf: () => ({}),
-    layoutOf: (n) => rects.get(n) || null,
-    resourceMap: uploader.resourceMap,
-    viewport: { width: 100, height: 100 },
-  });
-
+  const wasmBytes = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)));
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {});
+  const adapter = createRenderPlanCoreAdapter({ exports: instance.exports, memory: instance.exports.memory });
+  let out;
+  try {
+    out = adapter.buildPlan({
+      root,
+      styleOf: () => ({}),
+      styleRecordV2Of: () => encodeStyleRecordV2({ display: 'block' }),
+      layoutOf: (n) => rects.get(n) || null,
+      resourceMap: uploader.resourceMap,
+      viewport: { width: 100, height: 100 },
+    });
+  } finally {
+    adapter.dispose();
+  }
+  const plan = out.plan;
   const item = plan.items.find((entry) => entry.role === 'image');
   assert.ok(item, 'render plan emits an image texture quad');
   assert.equal(item.kind, RENDER_KIND.TEXTURE_QUAD);

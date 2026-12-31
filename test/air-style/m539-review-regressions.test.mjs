@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { STYLE_U32, readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
+const readRowF32 = (row, word) => readV2F32(row, word);
 import {
   expandShorthand,
   parseClipPath,
@@ -518,9 +520,9 @@ test('R3 P2-1 gap shorthand calc resolves em against own font-size and vw agains
   assert.deepEqual([r.getGridStyle(emGap).rowGap, r.getGridStyle(emGap).columnGap], [20, 20]);
   assert.deepEqual([r.getGridStyle(emGridGap).rowGap, r.getGridStyle(emGridGap).columnGap], [20, 20]);
   assert.deepEqual([r.getGridStyle(vwGap).rowGap, r.getGridStyle(vwGap).columnGap], [124, 124]);
-  assert.equal(readStyleF32(res.styles.get(emGap), STYLE_U32.GAP_Y), 20);
-  assert.equal(readStyleF32(res.styles.get(emGap), STYLE_U32.GAP_X), 20);
-  assert.equal(readStyleF32(res.styles.get(vwGap), STYLE_U32.GAP_Y), 124);
+  assert.equal(readRowF32(res.stylesV2.get(emGap), STYLE_V2_WORD.ROW_GAP_VALUE), 20);
+  assert.equal(readRowF32(res.stylesV2.get(emGap), STYLE_V2_WORD.COLUMN_GAP_VALUE), 20);
+  assert.equal(readRowF32(res.stylesV2.get(vwGap), STYLE_V2_WORD.ROW_GAP_VALUE), 124);
 });
 
 test('R3 P2-1 negative gap and axis-mismatched row-gap calc do not override or write negative slots', () => {
@@ -542,9 +544,9 @@ test('R3 P2-1 negative gap and axis-mismatched row-gap calc do not override or w
   assert.equal(r.getGridStyle(posRow).rowGap, 40);
   assert.equal(r.getGridStyle(posRow).columnGap, 8);
   assert.deepEqual([r.getGridStyle(negCol).rowGap, r.getGridStyle(negCol).columnGap], [8, 9]);
-  assert.equal(readStyleF32(res.styles.get(negGap), STYLE_U32.GAP_Y), 8);
-  assert.equal(readStyleF32(res.styles.get(negGap), STYLE_U32.GAP_X), 8);
-  assert.equal(readStyleF32(res.styles.get(negRow), STYLE_U32.GAP_Y), 8);
-  assert.equal(readStyleF32(res.styles.get(posRow), STYLE_U32.GAP_Y), 40);
-  assert.equal(readStyleF32(res.styles.get(negCol), STYLE_U32.GAP_X), 9);
+  assert.equal(readRowF32(res.stylesV2.get(negGap), STYLE_V2_WORD.ROW_GAP_VALUE), 8);
+  assert.equal(readRowF32(res.stylesV2.get(negGap), STYLE_V2_WORD.COLUMN_GAP_VALUE), 8);
+  assert.equal(readRowF32(res.stylesV2.get(negRow), STYLE_V2_WORD.ROW_GAP_VALUE), 8);
+  assert.equal(readRowF32(res.stylesV2.get(posRow), STYLE_V2_WORD.ROW_GAP_VALUE), 40);
+  assert.equal(readRowF32(res.stylesV2.get(negCol), STYLE_V2_WORD.COLUMN_GAP_VALUE), 9);
 });

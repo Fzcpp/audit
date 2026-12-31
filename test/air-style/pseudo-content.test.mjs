@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseCssContent } from '../../src/air-style/values.mjs';
-import { STYLE_RECORD_BYTES, STYLE_STRIDE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_RECORD_V2_STRIDE_WORDS } from '../../src/air-contracts/style-record-v2.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { append, doc, el, removeChild, textNode } from './helpers.mjs';
 
@@ -314,7 +314,7 @@ test('getPseudoContent respects viewport-dependent pseudo rules and cache contex
   assert.equal(r.getPseudoContent(x, '::before', { viewport: small }).text, 'SMALL');
 });
 
-test('resolvePseudo StyleRecord stays 80 words and content declarations leave it byte-identical', () => {
+test('resolvePseudo StyleRecord v2 stays 128 words and content declarations leave it byte-identical', () => {
   const r = new StyleResolver();
   r.setRules([
     { selector: '.a::before', declarations: { color: 'red', width: '12px' } },
@@ -329,12 +329,12 @@ test('resolvePseudo StyleRecord stays 80 words and content declarations leave it
   const rb = r.resolvePseudo(b, '::before', { viewport: VP });
   const rc = r.resolvePseudo(c, '::before', { viewport: VP });
   for (const rec of [ra, rb, rc]) {
-    assert.equal(rec.buffer.byteLength, STYLE_RECORD_BYTES);
-    assert.equal(rec.u32.length, STYLE_STRIDE_U32);
-    assert.equal(STYLE_STRIDE_U32, 80);
+    assert.equal(rec.byteLength, STYLE_RECORD_V2_STRIDE_WORDS * 4);
+    assert.equal(rec.length, STYLE_RECORD_V2_STRIDE_WORDS);
+    assert.equal(STYLE_RECORD_V2_STRIDE_WORDS, 128);
   }
-  assert.equal(Buffer.compare(Buffer.from(ra.buffer), Buffer.from(rb.buffer)), 0);
-  assert.equal(Buffer.compare(Buffer.from(ra.buffer), Buffer.from(rc.buffer)), 0);
+  assert.equal(Buffer.compare(Buffer.from(ra.buffer, ra.byteOffset, ra.byteLength), Buffer.from(rb.buffer, rb.byteOffset, rb.byteLength)), 0);
+  assert.equal(Buffer.compare(Buffer.from(ra.buffer, ra.byteOffset, ra.byteLength), Buffer.from(rc.buffer, rc.byteOffset, rc.byteLength)), 0);
   assert.equal(r.getPseudoContent(a, '::before'), null);
   assert.equal(r.getPseudoContent(b, '::before').text, 'TEXT');
   assert.equal(r.getPseudoContent(c, '::before').kind, 'none');

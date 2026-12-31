@@ -14,7 +14,7 @@ import {
   writeRenderInstance,
 } from '../../src/air-render/batch.mjs';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
-import { buildRenderPlan, packRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
+import { packRenderPlan } from '../../src/air-runtime/render-plan-pack.mjs';
 import { parseBasicClipPath, resolveClipPathForBox } from '../../src/air-assembly/clip-path.mjs';
 import {
   INSTANCE_FLAGS,
@@ -571,13 +571,44 @@ function m1415ClipExtras(css, box) {
 }
 
 function m1415BuildDomPlan(root, extrasByNode) {
-  return buildRenderPlan({
-    root,
-    styleOf: (n) => n.style || null,
-    layoutOf: (n) => n.rect || null,
-    boxExtrasOf: (n) => (extrasByNode && extrasByNode.get(n)) || null,
+  const items = [];
+  const nodeParentIds = {};
+  const nodeClipShapes = {};
+  const visit = (node, parentId) => {
+    const id = node.nodeId;
+    nodeParentIds[id] = parentId === null ? -1 : parentId;
+    const extras = (extrasByNode && extrasByNode.get(node)) || null;
+    if (extras && extras.resolvedClipPath) nodeClipShapes[id] = extras.resolvedClipPath;
+    if (node.style && node.style.bgColor && node.style.bgColor[3] > 0) {
+      const item = {
+        kind: RENDER_KIND.BOX,
+        role: 'background',
+        nodeId: id,
+        rect: [node.rect.x, node.rect.y, node.rect.w, node.rect.h],
+        color: node.style.bgColor.slice(),
+        borderColor: [0, 0, 0, 0],
+        borderWidth: 0,
+        radius: [0, 0, 0, 0],
+        extra: [0, 0, 0, 0],
+        flags: 0,
+        opacity: 1,
+      };
+      if (extras && extras.resolvedClipPath) {
+        item.resolvedClipPath = extras.resolvedClipPath;
+        item.clipBox = { ...extras.clipBox };
+      }
+      items.push(item);
+    }
+    for (const child of node.childNodes || []) visit(child, id);
+  };
+  visit(root, null);
+  return {
+    items,
+    itemCount: items.length,
+    nodeParentIds,
+    nodeClipShapes,
     viewport: { width: 1000, height: 900, scrollX: 0, scrollY: 0, dpr: 1 },
-  });
+  };
 }
 
 function m1415DrawDomPlan(renderer, plan) {

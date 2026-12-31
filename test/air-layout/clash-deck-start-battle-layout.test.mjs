@@ -34,18 +34,7 @@ import {
   createResolverLayoutHooks,
 } from '../../src/air-assembly/layout-options.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
-import {
-  ALIGN,
-  BOX_SIZING,
-  DISPLAY,
-  FLEX_DIRECTION,
-  JUSTIFY,
-  STYLE_U32,
-  UNIT,
-  createStyleRecord,
-  writeStyleF32,
-  writeStyleU32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 
 const VP = { width: 1000, height: 900, dpr: 1 };
 const BASELINE_ASCENT_RATIO = 0.8;
@@ -676,59 +665,62 @@ test('M1258 battle 1000x900: hand cards apply aspect-ratio and stay inside the b
 // Focused unit tests driving js-layout layoutTree with raw StyleRecords
 // ---------------------------------------------------------------------------
 const LEN_KEYS = {
-  width: 'WIDTH', height: 'HEIGHT', minWidth: 'MIN_W', minHeight: 'MIN_H',
+  width: 'width', height: 'height', minWidth: 'minWidth', minHeight: 'minHeight',
 };
 const F32_KEYS = {
-  marginTop: 'MT', marginLeft: 'ML', marginRight: 'MR', marginBottom: 'MB',
-  paddingTop: 'PT', paddingLeft: 'PL', paddingRight: 'PR', paddingBottom: 'PB',
-  borderTop: 'BT', borderLeft: 'BL', borderRight: 'BR', borderBottom: 'BB',
-  flexGrow: 'FLEX_GROW', flexShrink: 'FLEX_SHRINK', gapX: 'GAP_X', gapY: 'GAP_Y',
-  fontSize: 'FONT_SIZE', lineHeight: 'LINE_HEIGHT',
+  marginTop: 'marginTop', marginLeft: 'marginLeft', marginRight: 'marginRight', marginBottom: 'marginBottom',
+  paddingTop: 'paddingTop', paddingLeft: 'paddingLeft', paddingRight: 'paddingRight', paddingBottom: 'paddingBottom',
+  borderTop: 'borderTopWidth', borderLeft: 'borderLeftWidth', borderRight: 'borderRightWidth', borderBottom: 'borderBottomWidth',
+  flexGrow: 'flexGrow', flexShrink: 'flexShrink', gapX: 'columnGap', gapY: 'rowGap',
+  fontSize: 'fontSize', lineHeight: 'lineHeight',
 };
-const DISPLAY_NAMES = { block: DISPLAY.BLOCK, flex: DISPLAY.FLEX, 'inline-flex': DISPLAY.INLINE_FLEX };
-const BOX_SIZING_NAMES = { 'content-box': BOX_SIZING.CONTENT_BOX, 'border-box': BOX_SIZING.BORDER_BOX };
-const FLEX_DIR_NAMES = { row: FLEX_DIRECTION.ROW, column: FLEX_DIRECTION.COLUMN };
-const ALIGN_NAMES = { stretch: ALIGN.STRETCH, center: ALIGN.CENTER, 'flex-start': ALIGN.FLEX_START, baseline: ALIGN.BASELINE };
-const JUSTIFY_NAMES = { center: JUSTIFY.CENTER, 'flex-start': JUSTIFY.FLEX_START };
+const DISPLAY_NAMES = { block: 'block', flex: 'flex', 'inline-flex': 'inline-flex' };
+const BOX_SIZING_NAMES = { 'content-box': 'content-box', 'border-box': 'border-box' };
+const FLEX_DIR_NAMES = { row: 'row', column: 'column' };
+const ALIGN_NAMES = { stretch: 'stretch', center: 'center', 'flex-start': 'flex-start', baseline: 'baseline' };
+const JUSTIFY_NAMES = { center: 'center', 'flex-start': 'flex-start' };
 
 function localLength(value) {
-  if (value === 'auto') return { u: UNIT.AUTO, v: 0 };
-  if (typeof value === 'string' && value.endsWith('%')) return { u: UNIT.PCT, v: Number(value.slice(0, -1)) };
-  if (typeof value === 'string' && value.endsWith('px')) return { u: UNIT.PX, v: Number(value.slice(0, -2)) };
-  return { u: UNIT.PX, v: Number(value) };
+  if (value === 'auto') return { unit: 'auto', value: 0 };
+  if (typeof value === 'string' && value.endsWith('%')) return { unit: '%', value: Number(value.slice(0, -1)) };
+  if (typeof value === 'string' && value.endsWith('px')) return { unit: 'px', value: Number(value.slice(0, -2)) };
+  return { unit: 'px', value: Number(value) };
 }
 
+let localNodeId = 1;
+
 function localStyle(spec = {}) {
-  const rec = createStyleRecord();
+  const fields = {};
   for (const [prop, key] of Object.entries(LEN_KEYS)) {
-    if (spec[prop] === undefined) continue;
-    const { u, v } = localLength(spec[prop]);
-    writeStyleU32(rec, STYLE_U32[`${key}_U`], u);
-    writeStyleF32(rec, STYLE_U32[`${key}_U`] + 1, v);
+    if (spec[prop] !== undefined) fields[key] = localLength(spec[prop]);
   }
   for (const [prop, key] of Object.entries(F32_KEYS)) {
-    if (spec[prop] !== undefined) writeStyleF32(rec, STYLE_U32[key], spec[prop]);
+    if (spec[prop] !== undefined) fields[key] = key === 'lineHeight' ? `${spec[prop]}px` : spec[prop];
   }
   if (spec.padding !== undefined) {
-    for (const key of ['PT', 'PL', 'PR', 'PB']) writeStyleF32(rec, STYLE_U32[key], spec.padding);
+    for (const key of ['paddingTop', 'paddingLeft', 'paddingRight', 'paddingBottom']) fields[key] = spec.padding;
   }
   if (spec.border !== undefined) {
-    for (const key of ['BT', 'BL', 'BR', 'BB']) writeStyleF32(rec, STYLE_U32[key], spec.border);
+    for (const key of ['borderTopWidth', 'borderLeftWidth', 'borderRightWidth', 'borderBottomWidth']) fields[key] = spec.border;
   }
-  if (spec.display !== undefined) writeStyleU32(rec, STYLE_U32.DISPLAY, DISPLAY_NAMES[spec.display]);
-  if (spec.boxSizing !== undefined) writeStyleU32(rec, STYLE_U32.BOX_SIZING, BOX_SIZING_NAMES[spec.boxSizing]);
-  if (spec.flexDirection !== undefined) writeStyleU32(rec, STYLE_U32.FLEX_DIR, FLEX_DIR_NAMES[spec.flexDirection]);
-  if (spec.alignItems !== undefined) writeStyleU32(rec, STYLE_U32.ALIGN_ITEMS, ALIGN_NAMES[spec.alignItems]);
-  if (spec.justifyContent !== undefined) writeStyleU32(rec, STYLE_U32.JUSTIFY, JUSTIFY_NAMES[spec.justifyContent]);
-  return rec;
+  if (spec.display !== undefined) fields.display = DISPLAY_NAMES[spec.display];
+  if (spec.boxSizing !== undefined) fields.boxSizing = BOX_SIZING_NAMES[spec.boxSizing];
+  if (spec.flexDirection !== undefined) fields.flexDirection = FLEX_DIR_NAMES[spec.flexDirection];
+  if (spec.alignItems !== undefined) fields.alignItems = ALIGN_NAMES[spec.alignItems];
+  if (spec.justifyContent !== undefined) fields.justifyContent = JUSTIFY_NAMES[spec.justifyContent];
+  return encodeStyleRecordV2(fields);
 }
 
 function localEl(spec, children = []) {
-  return { tag: 'DIV', children, record: localStyle(spec) };
+  const record = localStyle(spec);
+  const node = { tag: 'DIV', nodeType: 1, nodeId: localNodeId++, children, childNodes: children, record, styleRecordV2: record };
+  for (const child of children) child.parentNode = node;
+  return node;
 }
 
 function localText(value, spec = {}) {
-  return { type: 'text', text: value, record: localStyle(spec) };
+  const record = localStyle(spec);
+  return { type: 'text', nodeType: 3, text: value, textContent: value, record, styleRecordV2: record, childNodes: [], children: [] };
 }
 
 function localLayout(root, viewport = { width: 400, height: 300 }) {

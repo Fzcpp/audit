@@ -4,8 +4,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { readStyleF32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
-import { STYLE_U32 } from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { resolveGamesRoot } from '../../tools/m0/paths.mjs';
 import { el } from './helpers.mjs';
@@ -89,7 +89,7 @@ function sampleLayoutRecord(resolver, node, viewport) {
   const ma = resolver.getMarginAuto(node, { viewport });
   const fb = resolver.getFlexBasis(node, { viewport });
   const rec = resolver.resolveNode(node, { viewport });
-  return [rec ? readStyleF32(rec, STYLE_U32.FONT_SIZE) : -1, JSON.stringify(ma), JSON.stringify(fb)];
+  return [rec ? readV2F32(rec, STYLE_V2_WORD.FONT_SIZE_VALUE) : -1, JSON.stringify(ma), JSON.stringify(fb)];
 }
 
 test('M948 spy (c): selector matching + underlying compute <=1x per node and safe-area provider >=10x fewer calls', () => {
@@ -194,7 +194,7 @@ test('M948 spy (c): selector matching + underlying compute <=1x per node and saf
 
   const warmRec = memo.resolveNode(nodes[10], { viewport: vpMemo });
   const freshRec = new StyleResolver().setRules(rules).resolveNode(nodes[10], { viewport: vpMemo });
-  assert.deepEqual(Array.from(warmRec.u32), Array.from(freshRec.u32));
+  assert.deepEqual(Array.from(warmRec), Array.from(freshRec));
 });
 
 test('M948 benchmark (d): pure-Node 500-node game-like tree beforeMs / afterMs with exact output parity', () => {
