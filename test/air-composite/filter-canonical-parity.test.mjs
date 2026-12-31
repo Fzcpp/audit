@@ -15,6 +15,8 @@
 //     and filter-exec string-seat end-to-end execution on mock GL.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { approxEqual, approxArray, createMockGL, srcModuleUrl } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
@@ -25,6 +27,27 @@ import {
   buildFilterMatrix,
   filterMatrixFor,
 } from '../../src/air-composite/filters.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const valueCoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  )))),
+  {},
+);
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: valueCoreInstance.exports,
+  memory: valueCoreInstance.exports.memory,
+});
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(valueCoreAdapter);
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 const { parseFilterList } = await import('../../src/air-style/values.mjs');
 const {
@@ -36,6 +59,9 @@ const {
 
 const EPS = 1e-12;
 const HUE_EPS = 1e-6;
+// Kernel value records are f32; string-parsed expectations are pinned to the
+// exact f32 record the kernel returns.
+const f32 = (value) => Math.fround(value);
 const MATRIX_FUNCTIONS = new Set(['brightness', 'contrast', 'grayscale', 'sepia', 'saturate', 'hue-rotate', 'invert']);
 
 // ---------------------------------------------------------------------------
@@ -212,7 +238,7 @@ test('M1454 golden: blur and drop-shadow canonical numeric fixtures', () => {
   assert.equal(pc.functions[0].value.blur, 6);
   approxArray(
     [pc.functions[0].value.color.r, pc.functions[0].value.color.g, pc.functions[0].value.color.b, pc.functions[0].value.color.a],
-    expectedColor,
+    expectedColor.map(f32),
     1e-12,
     'parseCssFilter drop-shadow colour',
   );
@@ -222,7 +248,7 @@ test('M1454 golden: blur and drop-shadow canonical numeric fixtures', () => {
   assert.equal(state.functions.length, 1);
   approxArray(
     [state.functions[0].value.color.r, state.functions[0].value.color.g, state.functions[0].value.color.b, state.functions[0].value.color.a],
-    expectedColor,
+    expectedColor.map(f32),
     1e-12,
     'buildFilterState drop-shadow colour',
   );
@@ -322,33 +348,34 @@ function expectedSummaries(steps) {
     opacity: 1,
   };
   for (const step of steps) {
+    const value = f32(step.value);
     switch (step.type) {
       case 'blur':
-        out.blurPx += step.value;
+        out.blurPx += value;
         break;
       case 'hue-rotate':
-        out.hueRotateDeg += step.value;
+        out.hueRotateDeg += value;
         break;
       case 'brightness':
-        out.brightness *= step.value;
+        out.brightness *= value;
         break;
       case 'contrast':
-        out.contrast *= step.value;
+        out.contrast *= value;
         break;
       case 'saturate':
-        out.saturate *= step.value;
+        out.saturate *= value;
         break;
       case 'grayscale':
-        out.grayscale = Math.min(1, 1 - (1 - out.grayscale) * (1 - step.value));
+        out.grayscale = Math.min(1, 1 - (1 - out.grayscale) * (1 - value));
         break;
       case 'sepia':
-        out.sepia = Math.min(1, 1 - (1 - out.sepia) * (1 - step.value));
+        out.sepia = Math.min(1, 1 - (1 - out.sepia) * (1 - value));
         break;
       case 'invert':
-        out.invert = Math.min(1, out.invert + step.value - 2 * out.invert * step.value);
+        out.invert = Math.min(1, out.invert + value - 2 * out.invert * value);
         break;
       case 'opacity':
-        out.opacity *= step.value;
+        out.opacity *= value;
         break;
       default:
         break;
@@ -365,17 +392,17 @@ function assertFunctionsMatchCanonical(functions, steps, label) {
     assert.equal(fn.name, step.type, `${label}: function[${i}] name`);
     if (step.type === 'drop-shadow') {
       assert.equal(fn.value.type, 'drop-shadow', `${label}: structured shadow record`);
-      approxEqual(fn.value.offsetX, step.offsetX, EPS, `${label}: shadow offsetX`);
-      approxEqual(fn.value.offsetY, step.offsetY, EPS, `${label}: shadow offsetY`);
-      approxEqual(fn.value.blur, step.blur, EPS, `${label}: shadow blur`);
-      approxEqual(fn.value.color.r, step.color.r, EPS, `${label}: shadow color.r`);
-      approxEqual(fn.value.color.g, step.color.g, EPS, `${label}: shadow color.g`);
-      approxEqual(fn.value.color.b, step.color.b, EPS, `${label}: shadow color.b`);
-      approxEqual(fn.value.color.a, step.color.a, EPS, `${label}: shadow color.a`);
+      assert.equal(fn.value.offsetX, f32(step.offsetX), `${label}: shadow offsetX`);
+      assert.equal(fn.value.offsetY, f32(step.offsetY), `${label}: shadow offsetY`);
+      assert.equal(fn.value.blur, f32(step.blur), `${label}: shadow blur`);
+      assert.equal(fn.value.color.r, f32(step.color.r), `${label}: shadow color.r`);
+      assert.equal(fn.value.color.g, f32(step.color.g), `${label}: shadow color.g`);
+      assert.equal(fn.value.color.b, f32(step.color.b), `${label}: shadow color.b`);
+      assert.equal(fn.value.color.a, f32(step.color.a), `${label}: shadow color.a`);
     } else if (step.type === 'url') {
       assert.equal(fn.value, step.url, `${label}: url value`);
     } else {
-      approxEqual(fn.value, step.value, step.type === 'hue-rotate' ? HUE_EPS : EPS, `${label}: function[${i}] value`);
+      assert.equal(fn.value, f32(step.value), `${label}: function[${i}] value`);
     }
   }
 }
@@ -438,7 +465,7 @@ test('M1454 parity: parseCssFilter / buildFilterState agree with canonical parse
     assert.deepEqual(state.steps.map((step) => step.name), colorSteps.map((step) => step.type), `${css}: colour step order`);
     for (let i = 0; i < colorSteps.length; i += 1) {
       const step = colorSteps[i];
-      const computed = filterMatrixFor(step.type, step.value);
+      const computed = filterMatrixFor(step.type, f32(step.value));
       approxArray(state.steps[i].matrix, computed.matrix, EPS, `${css}: step[${i}] ${step.type} matrix`);
       approxArray(state.steps[i].offset, computed.offset, EPS, `${css}: step[${i}] ${step.type} offset`);
     }
@@ -534,9 +561,9 @@ test('M1454 equivalence: drop-shadow colour omission, currentColor, named/hex/rg
     const vb = parseCssFilter(b).functions[0].value;
     approxArray([va.offsetX, va.offsetY, va.blur], [sb[0].offsetX, sb[0].offsetY, sb[0].blur], EPS, `${a} geometry`);
     approxArray([va.color.r, va.color.g, va.color.b, va.color.a],
-      [sb[0].color.r, sb[0].color.g, sb[0].color.b, sb[0].color.a], EPS, `${a} colour`);
+      [sb[0].color.r, sb[0].color.g, sb[0].color.b, sb[0].color.a].map(f32), EPS, `${a} colour`);
     approxArray([vb.color.r, vb.color.g, vb.color.b, vb.color.a],
-      [sb[0].color.r, sb[0].color.g, sb[0].color.b, sb[0].color.a], EPS, `${b} colour`);
+      [sb[0].color.r, sb[0].color.g, sb[0].color.b, sb[0].color.a].map(f32), EPS, `${b} colour`);
   }
   const omitted = parseCssFilter('drop-shadow(2px 5px 6px)').functions[0].value;
   approxArray([omitted.color.r, omitted.color.g, omitted.color.b, omitted.color.a],
@@ -665,7 +692,7 @@ test('M1454 fail-closed exceptions: url() is canonical-valid but non-executable;
   assert.equal(parseFilterList('bloom(2) brightness(1.1)'), null);
   assert.equal(mixed.supported, false);
   assert.deepEqual(mixed.unsupported, ['bloom']);
-  assert.equal(mixed.brightness, 1.1);
+  assert.equal(mixed.brightness, f32(1.1));
   const overflowHue = parseCssFilter('hue-rotate(1e309deg) brightness(2)');
   assert.equal(overflowHue.supported, false);
   assert.deepEqual(overflowHue.unsupported, ['hue-rotate']);
@@ -785,7 +812,7 @@ test('M1454 filter-exec string seat: blur canonical lengths and drop-shadow reco
       dx: canonical[0].offsetX,
       dy: canonical[0].offsetY,
       blur: canonical[0].blur,
-      color: [canonical[0].color.r, canonical[0].color.g, canonical[0].color.b, canonical[0].color.a],
+      color: [canonical[0].color.r, canonical[0].color.g, canonical[0].color.b, canonical[0].color.a].map(f32),
     }]);
     const res = pass.composite({ viewport: { width: 320, height: 240, dpr: 1 }, plan: { items: [item] } });
     assert.equal(res.ok, true);
@@ -794,7 +821,7 @@ test('M1454 filter-exec string seat: blur canonical lengths and drop-shadow reco
     const shadows = env.state.drawHistory.filter((d) => d.uniforms.u_shadowColor !== undefined);
     assert.equal(shadows.length, 1);
     approxArray(shadows[0].uniforms.u_shadowColor, [244 / 255, 196 / 255, 77 / 255, 0.35], 1e-6);
-    assert.equal(shadows[0].uniforms.u_shadowAlpha, 0.35);
+    assert.equal(shadows[0].uniforms.u_shadowAlpha, f32(0.35));
     assert.equal(lastDraw(env).uniforms.u_filterStepCount, 1);
     assert.equal(pool.getStats().inUse, 0);
     assert.deepEqual(env.errors, []);
