@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { resolveTransformPercentMatrix as resolveFromLeaf } from '../../src/air-style/transform-percent.mjs';
-import { resolveTransformPercentMatrix as resolveFromResolver, parseTransform } from '../../src/air-style/resolver.mjs';
+import { parseCssTransformList } from '../../src/air-contracts/transform-parse.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 import { SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 
@@ -13,6 +13,15 @@ const here = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(here, '../..');
 const computedStylePath = join(rootDir, 'src/air-webhost/computed-style.mjs');
 const BASE_COMPUTED_STYLE_PATH = 'D:/Projects2027/lowpoly-game/src/air-webhost/computed-style.mjs';
+
+// Resolver-free transform parse adapter: `parseCssTransformList` returns the
+// canonical record; this test consumes the { matrix, pctW, pctH } side-row
+// shape, so normalize the leaf record into that shape (no JS resolver oracle).
+function parseTransform(text) {
+  const leaf = parseCssTransformList(text);
+  if (leaf === null) return null;
+  return { matrix: leaf.matrix.slice(), pctW: leaf.pctW.slice(), pctH: leaf.pctH.slice() };
+}
 
 const BASE_EXPORTS = [
   'COMPUTED_STYLE_INITIAL_VALUES',
@@ -110,15 +119,12 @@ test('CSLEAF exports: dynamic import succeeds and keys match base computed-style
   }
 });
 
-test('CSLEAF function identity: transform-percent leaf === resolver re-export', () => {
+test('CSLEAF function identity: transform-percent leaf exports the fold helper', () => {
   assert.equal(typeof resolveFromLeaf, 'function');
-  assert.equal(resolveFromLeaf, resolveFromResolver);
 
   const { record } = transformSideRow('translate(50%, 25%)');
   const fromLeaf = resolveFromLeaf(record, 200, 100);
-  const fromResolver = resolveFromResolver(record, 200, 100);
   assert.deepEqual(fromLeaf, [1, 0, 0, 1, 100, 25]);
-  assert.deepEqual(fromResolver, fromLeaf);
 });
 
 test('CSLEAF behavioral: createComputedStyleService getComputedStyle resolves percent translate via leaf', async () => {

@@ -172,7 +172,6 @@ test('M583 source checks: svg-query uses leaf imports only and V4 constant is go
 test('M583 runtime export surfaces and leaf module identity match', async () => {
   const mediaQueryMod = await import('../../src/air-style/media-query.mjs');
   const paintTablesMod = await import('../../src/air-contracts/style-side-tables-core.mjs');
-  const resolverMod = await import('../../src/air-style/resolver.mjs');
   const emitMod = await import('../../src/air-style/style-record-v2-emit.mjs');
 
   assert.equal('SVG_CORE_CORE_ABI_VERSION_V4' in sc, false);
@@ -185,7 +184,6 @@ test('M583 runtime export surfaces and leaf module identity match', async () => 
   assert.equal(mediaQueryMod.matchesMedia, (await import('../../src/air-style/media-query.mjs')).matchesMedia);
   assert.equal(paintTablesMod.STYLE_V2_PAINT_WORD, (await import('../../src/air-contracts/style-side-tables-core.mjs')).STYLE_V2_PAINT_WORD);
   assert.equal(STYLE_V2_PAINT_WORD, paintTablesMod.STYLE_V2_PAINT_WORD);
-  assert.equal(mediaQueryMod.matchesMedia, resolverMod.matchesMedia);
   assert.equal(paintTablesMod.STYLE_V2_PAINT_WORD, emitMod.STYLE_V2_PAINT_WORD);
 });
 

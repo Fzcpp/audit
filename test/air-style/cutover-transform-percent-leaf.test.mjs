@@ -1,13 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import * as leafMod from '../../src/air-style/transform-percent.mjs';
-import * as resolverMod from '../../src/air-style/resolver.mjs';
-import { parseTransform, resolveTransformPercentMatrix } from '../../src/air-style/resolver.mjs';
+import { parseCssTransformList } from '../../src/air-contracts/transform-parse.mjs';
 import * as rustLayoutMod from '../../src/air-layout/rust-layout.mjs';
 import * as renderPlanBaseMod from '../../src/air-runtime/render-plan-base.mjs';
 import { normalizeMatrix } from '../../src/air-runtime/render-plan-base.mjs';
@@ -15,19 +13,21 @@ import { normalizeMatrix } from '../../src/air-runtime/render-plan-base.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(here, '../..');
 
-const BASE_RESOLVER_EXPORTS = [
-  'StyleResolver',
-  'UA_DEFAULT_RULES',
-  'UA_HIDDEN_RULE',
-  'default',
-  'matchesMedia',
-  'multiplyMatrices',
-  'nodePseudoStatesOf',
-  'parseTransform',
-  'parseTransformOrigin',
-  'resolveClipPath',
-  'resolveTransformPercentMatrix',
-];
+// Leaf-parser adapter: the resolver-free `parseCssTransformList` returns the
+// canonical { functions, matrix, pctW, pctH, hasPercent } record. Percentage
+// translate tests consume the resolver `parseTransform` shape (a bare
+// 6-matrix, or { matrix, pctW, pctH } when a percentage translate is
+// present), so normalize the leaf record into that shape.
+function parseTransform(text, options = {}) {
+  const leaf = parseCssTransformList(text, {
+    viewport: options.viewport,
+    fontSize: options.parentFontSize,
+    rootFontSize: options.rootFontSize,
+  });
+  if (leaf === null) return null;
+  if (!leaf.hasPercent) return leaf.matrix.slice();
+  return { matrix: leaf.matrix.slice(), pctW: leaf.pctW.slice(), pctH: leaf.pctH.slice() };
+}
 
 const BASE_RUST_LAYOUT_EXPORTS = [
   'RUST_LAYOUT_ENGINE_NAME',
@@ -168,107 +168,48 @@ function assertNearMatrix(actual, expected, eps = 1e-9) {
   }
 }
 
-test('resolveTransformPercentMatrix matches pre-extraction base snapshot (>=200 cases, 0 mismatches)', () => {
-  const snapshotDir = join(tmpdir(), 'm597-tp-leaf');
-  const snapshotPath = join(snapshotDir, 'snapshot.json');
-  const vectorsPath = join(snapshotDir, 'vectors.json');
-  let checked = 0;
-
-  // Pre-extraction snapshot captured from base resolver.mjs into os.tmpdir.
-  if (existsSync(snapshotPath)) {
-    const snap = JSON.parse(readFileSync(snapshotPath, 'utf8'));
-    assert.ok(snap.inputs.length >= 200, `expected >=200 base snapshot cases, got ${snap.inputs.length}`);
-    let mismatches = 0;
-    for (let i = 0; i < snap.inputs.length; i += 1) {
-      const { record, boxWidth, boxHeight } = snap.inputs[i];
-      const bw = boxWidth === '__undef__' ? undefined : boxWidth;
-      const bh = boxHeight === '__undef__' ? undefined : boxHeight;
-      const got = leafMod.resolveTransformPercentMatrix(record, bw, bh);
-      try {
-        assert.deepEqual(got, snap.expected[i]);
-      } catch {
-        mismatches += 1;
-      }
-      assert.deepEqual(resolveTransformPercentMatrix(record, bw, bh), snap.expected[i]);
-    }
-    assert.equal(mismatches, 0, `base snapshot mismatches: ${mismatches}`);
-    checked += snap.inputs.length;
-  }
-
-  // Broader pre-extraction vector snapshot (typed arrays, non-enumerable coeffs, throwing getters).
-  if (existsSync(vectorsPath)) {
-    const decode = (v) => {
-      if (v === '__NaN__') return NaN;
-      if (v === '__Infinity__') return Infinity;
-      if (v === '__-Infinity__') return -Infinity;
-      if (v === '__undefined__') return undefined;
-      if (Array.isArray(v)) return v.map(decode);
-      if (v && typeof v === 'object') {
-        const out = {};
-        for (const k of Object.keys(v)) out[k] = decode(v[k]);
-        return out;
-      }
-      return v;
-    };
-    const buildInput = (d) => {
-      if (d.kind === 'css') {
-        return parseTransform(d.css, { viewport: d.vp, parentFontSize: d.parentFontSize, rootFontSize: d.rootFontSize });
-      }
-      if (d.kind === 'array') {
-        const arr = d.matrix.slice();
-        if (d.nonEnumPct) {
-          Object.defineProperties(arr, {
-            pctW: { value: d.pctW, enumerable: false },
-            pctH: { value: d.pctH, enumerable: false },
-          });
-        }
-        return arr;
-      }
-      if (d.kind === 'typed') {
-        const Ctor = d.ctype === 'Float64Array' ? Float64Array : Float32Array;
-        const arr = new Ctor(d.matrix);
-        Object.defineProperties(arr, { pctW: { value: d.pctW }, pctH: { value: d.pctH } });
-        return arr;
-      }
-      if (d.kind === 'object' || d.kind === 'raw') return decode(d.record);
-      if (d.kind === 'hostile') {
-        const h = {};
-        Object.defineProperty(h, 'pctW', { get() { throw new Error('boom'); } });
-        h.matrix = [1, 0, 0, 1, 5, 6];
-        return h;
-      }
-      const h = { pctW: [10, 0], pctH: [0, 20] };
-      Object.defineProperty(h, 'matrix', { get() { throw new Error('matrix boom'); } });
-      return h;
-    };
-    const vectors = JSON.parse(readFileSync(vectorsPath, 'utf8'));
-    assert.ok(vectors.length >= 200, `expected >=200 vector cases, got ${vectors.length}`);
-    for (const { d: rawD, expected } of vectors) {
-      const d = decode(rawD);
-      const input = buildInput(d);
-      assert.deepEqual(leafMod.resolveTransformPercentMatrix(input, d.bw, d.bh), expected);
-      assert.deepEqual(resolveTransformPercentMatrix(buildInput(d), d.bw, d.bh), expected);
-    }
-    checked += vectors.length;
-  }
-
-  // Always-on reproducible parity corpus checked against documented fold algebra:
+test('resolveTransformPercentMatrix folds percent coefficients per documented algebra (>=200 cases, 0 mismatches)', () => {
+  // Always-on reproducible corpus checked against the documented fold algebra:
   // tx = matrix[4] + (pctW[0]*W + pctH[0]*H)/100, ty = matrix[5] + (pctW[1]*W + pctH[1]*H)/100.
+  // Non-finite box sizes and coefficients count as 0; values under 1e-12 clean to 0.
+  const foldExpectation = (record, boxWidth, boxHeight) => {
+    const m = Array.isArray(record) || ArrayBuffer.isView(record) ? record : record.matrix;
+    const pair = (value) => {
+      if (!value || typeof value !== 'object') return null;
+      const a = Number(value[0]);
+      const b = Number(value[1]);
+      return Number.isFinite(a) && Number.isFinite(b) ? [a, b] : null;
+    };
+    const pw = pair(record.pctW);
+    const ph = pair(record.pctH);
+    let wx = pw ? pw[0] : 0;
+    let wy = pw ? pw[1] : 0;
+    let hx = ph ? ph[0] : 0;
+    let hy = ph ? ph[1] : 0;
+    if (!pw && typeof record.pctX === 'number' && Number.isFinite(record.pctX)) wx = record.pctX;
+    if (!ph && typeof record.pctY === 'number' && Number.isFinite(record.pctY)) hy = record.pctY;
+    const w = Number.isFinite(Number(boxWidth)) ? Number(boxWidth) : 0;
+    const h = Number.isFinite(Number(boxHeight)) ? Number(boxHeight) : 0;
+    const clean = (v) => (Math.abs(v) < 1e-12 ? 0 : v);
+    return [
+      clean(Number(m[0])), clean(Number(m[1])), clean(Number(m[2])), clean(Number(m[3])),
+      clean(Number(m[4]) + (wx * w + hx * h) / 100),
+      clean(Number(m[5]) + (wy * w + hy * h) / 100),
+    ];
+  };
   const corpus = buildCorpusInputs();
   assert.ok(corpus.length >= 200, `expected >=200 corpus cases, got ${corpus.length}`);
+  let compared = 0;
   for (const [record, boxWidth, boxHeight] of corpus) {
     const fromLeaf = leafMod.resolveTransformPercentMatrix(record, boxWidth, boxHeight);
-    const fromResolver = resolveTransformPercentMatrix(record, boxWidth, boxHeight);
-    assert.deepEqual(fromLeaf, fromResolver);
     if (fromLeaf !== null) {
       assert.ok(Array.isArray(fromLeaf) && fromLeaf.length === 6);
       for (const v of fromLeaf) assert.ok(Number.isFinite(v));
+      assert.deepEqual(fromLeaf, foldExpectation(record, boxWidth, boxHeight));
     }
+    compared += 1;
   }
-
-  if (existsSync(snapshotPath)) {
-    assert.ok(checked >= 200, `expected >=200 snapshot cases checked, got ${checked}`);
-  }
+  assert.ok(compared >= 200, `expected >=200 corpus cases compared, got ${compared}`);
 });
 
 test('transform-percent.mjs is a resolver-free leaf, consumers import it, and export surfaces are unchanged', () => {
@@ -280,9 +221,11 @@ test('transform-percent.mjs is a resolver-free leaf, consumers import it, and ex
   assert.match(leafSource, /import\s*\{\s*parseLength,\s*resolveLength\s*\}\s*from\s*'\.\/values\.mjs'/);
 
   assert.equal(typeof leafMod.resolveTransformPercentMatrix, 'function');
-  assert.equal(resolverMod.resolveTransformPercentMatrix, leafMod.resolveTransformPercentMatrix);
-  assert.equal(resolveTransformPercentMatrix, leafMod.resolveTransformPercentMatrix);
-  assert.deepEqual(Object.keys(resolverMod).sort(), BASE_RESOLVER_EXPORTS);
+  assert.deepEqual(
+    Object.keys(leafMod).sort(),
+    ['cleanMatrix', 'parseLengthMemo', 'parseTransformLength', 'parseTransformTranslateParts', 'resolveTransformPercentMatrix'],
+    'transform-percent.mjs exports only the leaf surface',
+  );
 
   for (const rel of ['src/air-layout/rust-layout.mjs', 'src/air-runtime/render-plan-base.mjs']) {
     const text = readFileSync(join(rootDir, rel), 'utf8');
@@ -296,19 +239,6 @@ test('transform-percent.mjs is a resolver-free leaf, consumers import it, and ex
   }
   assert.deepEqual(Object.keys(rustLayoutMod).sort(), BASE_RUST_LAYOUT_EXPORTS);
   assert.deepEqual(Object.keys(renderPlanBaseMod).sort(), BASE_RENDER_PLAN_BASE_EXPORTS);
-
-  const resolverSource = readFileSync(join(rootDir, 'src/air-style/resolver.mjs'), 'utf8');
-  assert.match(resolverSource, /from '\.\/transform-percent\.mjs';/);
-  for (const removedPattern of [
-    /function\s+parseTransformLength\s*\(/,
-    /function\s+parseTransformTranslateParts\s*\(/,
-    /function\s+mathHasPercentUnderBranchDecision\s*\(/,
-    /function\s+parseLengthMemo\s*\(/,
-    /function\s+cleanMatrix\s*\(/,
-    /const\s+parsedLengthCache\s*=/,
-  ]) {
-    assert.doesNotMatch(resolverSource, removedPattern, `no leftover definition matching ${removedPattern}`);
-  }
 });
 
 test('hand-derived percentage translate resolution on matrix indices (e=out[4], f=out[5])', () => {

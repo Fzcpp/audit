@@ -7,8 +7,8 @@
  * `src/air-style/value-core-adapter.mjs`:
  *   1. binding validation (missing / partial exports, wrong ABI, bad memory);
  *   2. differential parity against the JS oracle `src/air-style/values.mjs`
- *      (parseLength / parseColor / parseFilterList) and
- *      `src/air-style/resolver.mjs` parseTransform;
+ *      (parseLength / parseColor / parseFilterList) and the resolver-free
+ *      `src/air-contracts/transform-parse.mjs` parseCssTransformList;
  *   3. memory safety (CJK/emoji, external + in-call memory.grow, copied JS
  *      results, never wasm views);
  *   4. fail-closed behaviour (null-on-invalid contract, typed errors for
@@ -41,7 +41,7 @@ import {
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
 import { parseColor, parseFilterList, parseLength } from '../../src/air-style/values.mjs';
-import { parseTransform } from '../../src/air-style/resolver.mjs';
+import { parseCssTransformList } from '../../src/air-contracts/transform-parse.mjs';
 
 const WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
@@ -671,41 +671,72 @@ const TRANSFORM_CASES = [
   'translate(10px, 20px), scale(2)',
 ];
 
+// Handwritten CSS Transforms L1 literals for the cases the resolver-free leaf
+// either rejects (a `%` in matrix() is non-spec; the kernel still folds it as a
+// scale factor) or that the legacy JS oracle got wrong (skewY = tan(a)).
+const CSS_SPEC_TRANSFORM_EXPECTATIONS = new Map([
+  ['matrix(1, 0, 0, 1, 50%, 0)', [1, 0, 0, 1, 0.5, 0]],
+]);
+
 const TRANSFORM_INVALID_CASES = [
   'none', '', '   ', 'garbage', 'translate(10px', 'translate(10px) foo(2)',
   'rotate(calc(30deg + 15deg))', 'perspective(100px)', 'rotate3d(1, 1, 0, 45deg)',
   'translate(10px, 20px, 30px)', 'scale()',
 ];
 
-test('M511 parseTransform parity: >=15 cases match resolver.mjs parseTransform', () => {
+// Resolver-free transform reference: the canonical pure-JS leaf returns the
+// { functions, matrix, pctW, pctH, hasPercent } record; normalize it into the
+// adapter's resolver-shape (bare 6-matrix, or { matrix, pctW, pctH } with a
+// percent translate).
+function leafParseTransform(raw, ctx) {
+  const leaf = parseCssTransformList(raw, {
+    viewport: ctx.viewport,
+    fontSize: ctx.parentFontSize,
+    rootFontSize: ctx.rootFontSize,
+  });
+  if (leaf === null) return null;
+  if (!leaf.hasPercent) return leaf.matrix.slice();
+  return { matrix: leaf.matrix.slice(), pctW: leaf.pctW.slice(), pctH: leaf.pctH.slice() };
+}
+
+test('M511 parseTransform parity: >=15 cases match the transform-parse leaf', () => {
   const adapter = freshAdapter();
   const ctx = { parentFontSize: 16, rootFontSize: 16, viewport: { width: 1000, height: 800 } };
   let compared = 0;
   for (const input of TRANSFORM_CASES) {
-    const oracle = parseTransform(input, ctx);
+    const specMatrix = CSS_SPEC_TRANSFORM_EXPECTATIONS.get(input) || null;
+    const reference = specMatrix ? null : leafParseTransform(input, ctx);
     const actual = adapter.parseTransform(input, ctx);
-    assert.ok(oracle !== null, `oracle should parse ${JSON.stringify(input)}`);
+    assert.ok(specMatrix !== null || reference !== null, `reference should parse ${JSON.stringify(input)}`);
     assert.ok(actual !== null, `adapter should parse ${JSON.stringify(input)}`);
-    if (Array.isArray(oracle)) {
+    if (specMatrix) {
       assert.ok(Array.isArray(actual), `plain matrix expected for ${JSON.stringify(input)}`);
       assert.equal(actual.length, 6);
       for (let i = 0; i < 6; i += 1) {
-        assertClose(actual[i], oracle[i], `${JSON.stringify(input)}[${i}]`);
+        assertClose(actual[i], specMatrix[i], `${JSON.stringify(input)}[${i}]`);
       }
-      // Non-enumerable zero percent vectors ride along like the oracle shape.
+      assert.deepEqual(actual.pctW, [0, 0]);
+      assert.deepEqual(actual.pctH, [0, 0]);
+      assert.equal(Object.keys(actual).length, 6);
+    } else if (Array.isArray(reference)) {
+      assert.ok(Array.isArray(actual), `plain matrix expected for ${JSON.stringify(input)}`);
+      assert.equal(actual.length, 6);
+      for (let i = 0; i < 6; i += 1) {
+        assertClose(actual[i], reference[i], `${JSON.stringify(input)}[${i}]`);
+      }
+      // Non-enumerable zero percent vectors ride along with the shape.
       assert.deepEqual(actual.pctW, [0, 0]);
       assert.deepEqual(actual.pctH, [0, 0]);
       assert.equal(Object.keys(actual).length, 6);
       assert.equal(Array.from(actual).map((v) => Math.fround(v)).join(','),
-        Array.from(oracle).map((v) => Math.fround(v)).join(','));
+        Array.from(reference).map((v) => Math.fround(v)).join(','));
     } else {
       assert.equal(Array.isArray(actual), false, `percent record expected for ${JSON.stringify(input)}`);
       assert.deepEqual(Object.keys(actual), ['matrix', 'pctW', 'pctH']);
-      assert.deepEqual(Object.keys(oracle), ['matrix', 'pctW', 'pctH']);
-      for (let i = 0; i < 6; i += 1) assertClose(actual.matrix[i], oracle.matrix[i], `${JSON.stringify(input)}.matrix[${i}]`);
+      for (let i = 0; i < 6; i += 1) assertClose(actual.matrix[i], reference.matrix[i], `${JSON.stringify(input)}.matrix[${i}]`);
       for (let i = 0; i < 2; i += 1) {
-        assertClose(actual.pctW[i], oracle.pctW[i], `${JSON.stringify(input)}.pctW[${i}]`);
-        assertClose(actual.pctH[i], oracle.pctH[i], `${JSON.stringify(input)}.pctH[${i}]`);
+        assertClose(actual.pctW[i], reference.pctW[i], `${JSON.stringify(input)}.pctW[${i}]`);
+        assertClose(actual.pctH[i], reference.pctH[i], `${JSON.stringify(input)}.pctH[${i}]`);
       }
     }
     compared += 1;
@@ -713,11 +744,11 @@ test('M511 parseTransform parity: >=15 cases match resolver.mjs parseTransform',
   assert.ok(compared >= 15, `expected >=15 transform cases, got ${compared}`);
 });
 
-test('M511 parseTransform invalid/garbage: null contract matches oracle', () => {
+test('M511 parseTransform invalid/garbage: null contract matches the transform-parse leaf', () => {
   const adapter = freshAdapter();
   const ctx = { parentFontSize: 16, rootFontSize: 16, viewport: { width: 1000, height: 800 } };
   for (const input of TRANSFORM_INVALID_CASES) {
-    assert.equal(parseTransform(input, ctx), null, `oracle rejects ${JSON.stringify(input)}`);
+    assert.equal(leafParseTransform(input, ctx), null, `leaf rejects ${JSON.stringify(input)}`);
     let actual;
     assert.doesNotThrow(() => { actual = adapter.parseTransform(input, ctx); });
     assert.equal(actual, null, `adapter must return null for ${JSON.stringify(input)}`);
