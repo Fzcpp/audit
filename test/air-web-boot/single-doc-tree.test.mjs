@@ -10,12 +10,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 
-import {
-  DISPLAY,
-  STYLE_U32,
-  readStyleF32,
-  readStyleU32,
-} from '../air-contracts/oracle/v1-style-contract-oracle.mjs';
+import { readFileSync } from 'node:fs';
+
+import { STYLE_V2_ENUM, STYLE_V2_WORD, STYLE_RECORD_V2_STRIDE_WORDS } from '../../src/air-contracts/style-record-v2.mjs';
+import { STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+
+const DISPLAY = STYLE_V2_ENUM.display;
+const CORE_WASM_BYTES = new Uint8Array(
+  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+);
 import {
   createFakeEnv,
   createMockGL2,
@@ -75,6 +79,9 @@ async function createRealBoot(css, bodyHtml, options = {}) {
       html,
       mode: 'webgl2',
       evaluator: evaluator.evaluate,
+      precompiledRules: bakeCssTextsToPrecompiledTable([css]).bytes,
+      keyframes: bakeCssTextsToPrecompiledTable([css]).keyframes,
+      coreWasm: CORE_WASM_BYTES,
       ...(options.font ? { fontAsset: { family: 'TestSans', asset: TEST_SANS_FONT_ASSET } } : {}),
     },
   });
@@ -93,11 +100,12 @@ function textRunTexts(boot) {
 }
 
 function rgba255(record) {
+  const f = new Float32Array(record.buffer, record.byteOffset, STYLE_RECORD_V2_STRIDE_WORDS);
   return [
-    readStyleF32(record, STYLE_U32.COLOR_R),
-    readStyleF32(record, STYLE_U32.COLOR_G),
-    readStyleF32(record, STYLE_U32.COLOR_B),
-    readStyleF32(record, STYLE_U32.COLOR_A),
+    f[STYLE_V2_PAINT_WORD.COLOR_R],
+    f[STYLE_V2_PAINT_WORD.COLOR_G],
+    f[STYLE_V2_PAINT_WORD.COLOR_B],
+    f[STYLE_V2_PAINT_WORD.COLOR_A],
   ].map((v) => Math.round(v * 255));
 }
 
@@ -181,8 +189,8 @@ test('single-doc identity: runtime document, layout boxes, style records and pla
     const resolver = boot.runtimeHandle.styleResolver;
     const record = resolver.resolveNode(route, { viewport: VP });
     assert.ok(record);
-    assert.equal(route.styleRecord, record, 'resolver stamps styleRecord on the live node');
-    assert.equal(readStyleU32(record, STYLE_U32.DISPLAY), DISPLAY.BLOCK);
+    assert.equal(resolver.getStyleRecordV2(route), record, 'getStyleRecordV2 serves the resolved v2 row on the live node');
+    assert.equal(record[STYLE_V2_WORD.DISPLAY], DISPLAY.block);
   } finally {
     boot.dispose();
   }
@@ -206,9 +214,9 @@ test('single-doc visibility: hidden, class, aria/data attribute and inline style
     const screen = boot.doc.getElementById('screen');
     const label = boot.doc.getElementById('label');
     const resolver = boot.runtimeHandle.styleResolver;
-    const displayOf = (node) => readStyleU32(resolver.resolveNode(node, { viewport: VP }), STYLE_U32.DISPLAY);
+    const displayOf = (node) => resolver.resolveNode(node, { viewport: VP })[STYLE_V2_WORD.DISPLAY];
 
-    assert.equal(displayOf(screen), DISPLAY.BLOCK);
+    assert.equal(displayOf(screen), DISPLAY.block);
     assert.ok(boxOf(boot, screen), 'visible screen has a layout box');
     assert.ok(boxOf(boot, label), 'visible child has a layout box');
     assert.ok(textRunTexts(boot).includes('lobby'));
@@ -216,7 +224,7 @@ test('single-doc visibility: hidden, class, aria/data attribute and inline style
     // hidden attribute on -> both screen and descendant lose boxes/text.
     screen.setAttribute('hidden', '');
     assert.equal(boot.render(32).rendered, true);
-    assert.equal(displayOf(screen), DISPLAY.NONE);
+    assert.equal(displayOf(screen), DISPLAY.none);
     assert.equal(screen._hidden, true, 'live node reflects _hidden');
     assert.equal(screen.getAttribute('hidden'), '');
     assert.equal(boxOf(boot, screen), null, 'hidden screen has no layout box');
@@ -226,7 +234,7 @@ test('single-doc visibility: hidden, class, aria/data attribute and inline style
     // hidden attribute off -> restored.
     screen.removeAttribute('hidden');
     assert.equal(boot.render(48).rendered, true);
-    assert.equal(displayOf(screen), DISPLAY.BLOCK);
+    assert.equal(displayOf(screen), DISPLAY.block);
     assert.equal(screen._hidden, false);
     assert.equal(screen.getAttribute('hidden'), null);
     assert.ok(boxOf(boot, screen));
@@ -238,7 +246,7 @@ test('single-doc visibility: hidden, class, aria/data attribute and inline style
     assert.equal(boot.render(64).rendered, true);
     assert.equal(screen.className, 'screen hidden');
     assert.deepEqual(screen._cls, ['screen', 'hidden']);
-    assert.equal(displayOf(screen), DISPLAY.NONE);
+    assert.equal(displayOf(screen), DISPLAY.none);
     assert.equal(boxOf(boot, screen), null);
     assert.equal(textRunTexts(boot).includes('lobby'), false);
 
@@ -251,7 +259,7 @@ test('single-doc visibility: hidden, class, aria/data attribute and inline style
     // data attribute selector.
     screen.setAttribute('data-state', 'collapsed');
     assert.equal(boot.render(96).rendered, true);
-    assert.equal(displayOf(screen), DISPLAY.NONE);
+    assert.equal(displayOf(screen), DISPLAY.none);
     assert.equal(boxOf(boot, screen), null);
     screen.removeAttribute('data-state');
     assert.equal(boot.render(112).rendered, true);
@@ -261,11 +269,11 @@ test('single-doc visibility: hidden, class, aria/data attribute and inline style
     screen.setAttribute('style', 'display: none');
     assert.equal(boot.render(128).rendered, true);
     assert.equal(boxOf(boot, screen), null);
-    assert.equal(displayOf(screen), DISPLAY.NONE);
+    assert.equal(displayOf(screen), DISPLAY.none);
     screen.setAttribute('style', 'color: rgb(255, 0, 0)');
     assert.equal(boot.render(144).rendered, true);
     assert.ok(boxOf(boot, screen), 'replacing inline style drops the old display:none key');
-    assert.equal(displayOf(screen), DISPLAY.BLOCK);
+    assert.equal(displayOf(screen), DISPLAY.block);
     assert.deepEqual(rgba255(resolver.resolveNode(screen, { viewport: VP })), [255, 0, 0, 255]);
     screen.removeAttribute('style');
     assert.equal(boot.render(160).rendered, true);
@@ -471,7 +479,7 @@ test('single-doc sibling/structural fanout: toggling a class or inserting a sibl
     assert.equal(boot.render(32).rendered, true);
     assert.deepEqual(rgba255(resolver.resolveNode(b, { viewport: VP })), [200, 10, 10, 255], 'adjacent sibling rule applied to #b');
     assert.deepEqual(rgba255(resolver.resolveNode(c, { viewport: VP })), [10, 20, 30, 255], '#c unaffected');
-    assert.equal(b.styleRecord, resolver.resolveNode(b, { viewport: VP }), 'sibling record stamped on the same live node');
+    assert.equal(resolver.getStyleRecordV2(b), resolver.resolveNode(b, { viewport: VP }), 'sibling v2 row resolves on the same live node');
 
     // Removing the first child makes #b the new :first-child; structural
     // fan-out must update #b's width without dirtying it.
@@ -529,8 +537,8 @@ test('single-doc select: select.value updates option selected state on the same 
     // and stamps records on these exact nodes, and the next frame flushes the
     // select dirty record without any mirror staleness.
     assert.equal(boot.runtimeHandle.doc.getElementById('optB'), optB);
-    assert.equal(resolver.resolveNode(optB, { viewport: VP }), optB.styleRecord);
-    assert.equal(resolver.resolveNode(optA, { viewport: VP }), optA.styleRecord);
+    assert.equal(resolver.resolveNode(optB, { viewport: VP }), resolver.getStyleRecordV2(optB));
+    assert.equal(resolver.resolveNode(optA, { viewport: VP }), resolver.getStyleRecordV2(optA));
     assert.equal(boot.render(32).rendered, true);
     assert.equal(boot.doc.hasPendingDirty(), false);
     assert.equal(optB.selected, true, 'selected state survives the rendered frame on the same node');
@@ -650,7 +658,7 @@ test('single-doc pseudo state: node._pseudo hover drives resolver style and layo
     assert.equal(boot.render(32).rendered, true);
     assert.equal(Math.round(btn.clientWidth), 180, ':hover width rule applied from node._pseudo');
     const hovered = resolver.resolveNode(btn, { viewport: VP });
-    assert.equal(btn.styleRecord, hovered, 'hovered StyleRecord is stamped on the same node');
+    assert.equal(resolver.getStyleRecordV2(btn), hovered, 'hovered v2 row resolves on the same node');
     assert.deepEqual(rgba255(hovered), [200, 10, 10, 255], ':hover color applied');
 
     btn.setPseudoState('hover', false);
