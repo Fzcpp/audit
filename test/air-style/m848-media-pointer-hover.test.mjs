@@ -1,21 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { StyleResolver, matchesMedia } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
+import { matchesMedia } from '../../src/air-style/media-query.mjs';
 import { DISPLAY } from '../../src/air-contracts/style-contract.mjs';
+import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { normalizeStyle } from '../../src/air-runtime/render-plan-style.mjs';
 import { createEnvState } from '../../src/viewport-env/env-state.mjs';
 import { doc, el } from './helpers.mjs';
 
 const VP = { width: 800, height: 600 };
 const disp = (res, node) => normalizeStyle(null, null, null, { words: res.stylesV2.get(node), tables: res.sideTablesV2 }).display;
+const rawDisp = (res, node) => res.stylesV2.get(node)[STYLE_V2_WORD.DISPLAY];
 const coarseVp = (overrides = {}) => ({ ...VP, pointer: 'coarse', ...overrides });
 const noPointerVp = (overrides = {}) => ({ ...VP, pointer: 'none', ...overrides });
 const noHoverVp = (overrides = {}) => ({ ...VP, hover: 'none', ...overrides });
 
 function resolveWith(nodes, rules, options) {
-  const resolver = new StyleResolver();
-  if (rules.length > 0) resolver.setRules(rules);
+  const resolver = createKernelTestHarness(rules);
   return { resolver, res: resolver.resolveTree(doc(nodes), options) };
 }
 
@@ -227,108 +229,135 @@ test('M848 object form carries pointer/hover/any and aspect fields', () => {
   assert.equal(matchesMedia({ pointer: undefined, minWidth: 900 }, VP), false);
 });
 
-// --- StyleResolver integration ---
+// --- Kernel resolver integration ---
 
-test('M848 resolver gates element rules on pointer and hover media', () => {
+test('M848 kernel resolver gates element rules on pointer and hover media', () => {
   const pointerRules = [
     { selector: '.banner', declarations: { display: 'block' } },
     { selector: '.banner', declarations: { display: 'none' }, media: '(pointer: coarse)' },
   ];
   const fine = el('div', { className: 'banner' });
-  assert.equal(disp(resolveWith([fine], pointerRules, { viewport: VP }).res, fine), DISPLAY.BLOCK);
+  const fineRun = resolveWith([fine], pointerRules, { viewport: VP });
+  try {
+    assert.equal(disp(fineRun.res, fine), DISPLAY.BLOCK);
+  } finally {
+    fineRun.resolver.dispose();
+  }
   const coarse = el('div', { className: 'banner' });
-  assert.equal(disp(resolveWith([coarse], pointerRules, { viewport: coarseVp() }).res, coarse), DISPLAY.NONE);
+  const coarseRun = resolveWith([coarse], pointerRules, { viewport: coarseVp() });
+  try {
+    assert.equal(disp(coarseRun.res, coarse), DISPLAY.NONE);
+  } finally {
+    coarseRun.resolver.dispose();
+  }
 
   const hoverRules = [
     { selector: '.banner', declarations: { display: 'block' } },
     { selector: '.banner', declarations: { display: 'none' }, media: '(hover: none)' },
   ];
   const canHover = el('div', { className: 'banner' });
-  assert.equal(disp(resolveWith([canHover], hoverRules, { viewport: VP }).res, canHover), DISPLAY.BLOCK);
+  const canHoverRun = resolveWith([canHover], hoverRules, { viewport: VP });
+  try {
+    assert.equal(disp(canHoverRun.res, canHover), DISPLAY.BLOCK);
+  } finally {
+    canHoverRun.resolver.dispose();
+  }
   const touchOnly = el('div', { className: 'banner' });
-  assert.equal(disp(resolveWith([touchOnly], hoverRules, { viewport: noHoverVp() }).res, touchOnly), DISPLAY.NONE);
+  const touchRun = resolveWith([touchOnly], hoverRules, { viewport: noHoverVp() });
+  try {
+    assert.equal(disp(touchRun.res, touchOnly), DISPLAY.NONE);
+  } finally {
+    touchRun.resolver.dispose();
+  }
 });
 
-test('M848 resolver consumes options.env and options.media duck-types', () => {
+test('M848 kernel resolver consumes options.env and options.media duck-types', () => {
   const rules = [
     { selector: '.banner', declarations: { display: 'block' } },
     { selector: '.banner', declarations: { display: 'none' }, media: '(pointer: coarse)' },
   ];
-  const viaEnv = el('div', { className: 'banner' });
-  assert.equal(
-    disp(resolveWith([viaEnv], rules, { viewport: VP, env: { pointer: 'coarse' } }).res, viaEnv),
-    DISPLAY.NONE,
-  );
-  const viaMedia = el('div', { className: 'banner' });
-  assert.equal(
-    disp(resolveWith([viaMedia], rules, { viewport: VP, media: { pointer: 'coarse' } }).res, viaMedia),
-    DISPLAY.NONE,
-  );
-  const viaEnvState = el('div', { className: 'banner' });
-  const envState = createEnvState({ width: 800, height: 600, pointer: 'coarse' });
-  assert.equal(
-    disp(resolveWith([viaEnvState], rules, { viewport: VP, env: envState }).res, viaEnvState),
-    DISPLAY.NONE,
-  );
-  // An explicit viewport field still beats the env duck-type.
-  const precedence = el('div', { className: 'banner' });
-  assert.equal(
-    disp(resolveWith([precedence], rules, { viewport: { ...VP, pointer: 'fine' }, env: { pointer: 'coarse' } }).res, precedence),
-    DISPLAY.BLOCK,
-  );
+  const cases = [
+    ['env', { viewport: VP, env: { pointer: 'coarse' } }, DISPLAY.NONE],
+    ['media', { viewport: VP, media: { pointer: 'coarse' } }, DISPLAY.NONE],
+    ['envState', { viewport: VP, env: createEnvState({ width: 800, height: 600, pointer: 'coarse' }) }, DISPLAY.NONE],
+    ['precedence', { viewport: { ...VP, pointer: 'fine' }, env: { pointer: 'coarse' } }, DISPLAY.BLOCK],
+  ];
+  for (const [label, options, expected] of cases) {
+    const node = el('div', { className: 'banner' });
+    const run = resolveWith([node], rules, options);
+    try {
+      assert.equal(disp(run.res, node), expected, label);
+    } finally {
+      run.resolver.dispose();
+    }
+  }
 });
 
 test('M848 flipping pointer state re-resolves instead of serving the cache', () => {
   const node = el('div', { className: 'banner' });
-  const resolver = new StyleResolver();
-  resolver.setRules([
+  const resolver = createKernelTestHarness([
     { selector: '.banner', declarations: { display: 'block' } },
     { selector: '.banner', declarations: { display: 'none' }, media: '(pointer: coarse)' },
   ]);
-  const first = resolver.resolveTree(doc([node]), { viewport: VP });
-  assert.equal(disp(first, node), DISPLAY.BLOCK);
-  const cached = resolver.resolveTree(doc([node]), { viewport: { ...VP } });
-  assert.equal(cached.recomputedCount, 0, 'same pointer state still cache-hits');
-  const flipped = resolver.resolveTree(doc([node]), { viewport: coarseVp() });
-  assert.equal(flipped.recomputedCount, 1, 'pointer flip invalidates the cached entry');
-  assert.equal(disp(flipped, node), DISPLAY.NONE);
-  const again = resolver.resolveTree(doc([node]), { viewport: { ...VP, pointer: 'coarse' } });
-  assert.equal(again.recomputedCount, 0, 'settled coarse state cache-hits again');
+  try {
+    const first = resolver.resolveTree(doc([node]), { viewport: VP });
+    assert.equal(disp(first, node), DISPLAY.BLOCK);
+    const cached = resolver.resolveTree(doc([node]), { viewport: { ...VP } });
+    assert.equal(cached.recomputedCount, 0, 'same pointer state still cache-hits');
+    const flipped = resolver.resolveTree(doc([node]), { viewport: coarseVp() });
+    assert.equal(flipped.recomputedCount, 1, 'pointer flip invalidates the cached entry');
+    assert.equal(disp(flipped, node), DISPLAY.NONE);
+    const again = resolver.resolveTree(doc([node]), { viewport: { ...VP, pointer: 'coarse' } });
+    assert.equal(again.recomputedCount, 0, 'settled coarse state cache-hits again');
+  } finally {
+    resolver.dispose();
+  }
 });
 
 test('M848 flipping hover and env aspect state re-resolves media-gated rules', () => {
   const hoverNode = el('div', { className: 'banner' });
-  const hoverResolver = new StyleResolver();
-  hoverResolver.setRules([
+  const hoverResolver = createKernelTestHarness([
     { selector: '.banner', declarations: { display: 'block' } },
     { selector: '.banner', declarations: { display: 'none' }, media: '(hover: none)' },
   ]);
-  assert.equal(disp(hoverResolver.resolveTree(doc([hoverNode]), { viewport: VP }), hoverNode), DISPLAY.BLOCK);
-  const hoverFlipped = hoverResolver.resolveTree(doc([hoverNode]), { viewport: noHoverVp() });
-  assert.equal(hoverFlipped.recomputedCount, 1, 'hover flip invalidates the cached entry');
-  assert.equal(disp(hoverFlipped, hoverNode), DISPLAY.NONE);
+  try {
+    assert.equal(disp(hoverResolver.resolveTree(doc([hoverNode]), { viewport: VP }), hoverNode), DISPLAY.BLOCK);
+    const hoverFlipped = hoverResolver.resolveTree(doc([hoverNode]), { viewport: noHoverVp() });
+    assert.equal(hoverFlipped.recomputedCount, 1, 'hover flip invalidates the cached entry');
+    assert.equal(disp(hoverFlipped, hoverNode), DISPLAY.NONE);
+  } finally {
+    hoverResolver.dispose();
+  }
 
   // Width/height stay fixed here, so only the env aspect field can flip
-  // the outcome — this pins aspect to the cache context key.
+  // the outcome - this pins aspect to the cache context key.
   const aspectNode = el('div', { className: 'banner' });
-  const aspectResolver = new StyleResolver();
-  aspectResolver.setRules([
+  const aspectResolver = createKernelTestHarness([
     { selector: '.banner', declarations: { display: 'block' } },
     { selector: '.banner', declarations: { display: 'none' }, media: '(aspect-ratio: 2/1)' },
   ]);
-  assert.equal(disp(aspectResolver.resolveTree(doc([aspectNode]), { viewport: VP }), aspectNode), DISPLAY.BLOCK);
-  const aspectFlipped = aspectResolver.resolveTree(doc([aspectNode]), { viewport: VP, env: { aspectRatio: 2 } });
-  assert.equal(aspectFlipped.recomputedCount, 1, 'env aspect flip invalidates the cached entry');
-  assert.equal(disp(aspectFlipped, aspectNode), DISPLAY.NONE);
+  try {
+    assert.equal(disp(aspectResolver.resolveTree(doc([aspectNode]), { viewport: VP }), aspectNode), DISPLAY.BLOCK);
+    const aspectFlipped = aspectResolver.resolveTree(doc([aspectNode]), { viewport: VP, env: { aspectRatio: 2 } });
+    assert.equal(aspectFlipped.recomputedCount, 1, 'env aspect flip invalidates the cached entry');
+    assert.equal(disp(aspectFlipped, aspectNode), DISPLAY.NONE);
+  } finally {
+    aspectResolver.dispose();
+  }
 });
 
-test('M848 resolver gates pseudo-element rules on hover media', () => {
+test('M848 kernel resolver gates pseudo-element rules on hover media', () => {
   const node = el('div', { className: 'banner' });
   const { resolver } = resolveWith([node], [{
     selector: '.banner::before',
     declarations: { content: '"x"', display: 'block' },
     media: '(hover: none)',
   }], { viewport: noHoverVp() });
-  assert.notEqual(resolver.resolvePseudo(node, '::before', { viewport: noHoverVp() }), null);
-  assert.equal(resolver.resolvePseudo(node, '::before', { viewport: VP }), null);
+  try {
+    assert.notEqual(resolver.resolvePseudo(node, '::before', { viewport: noHoverVp() }), null);
+    assert.equal(resolver.resolvePseudo(node, '::before', { viewport: VP }), null);
+    assert.equal(rawDisp(resolver.resolveTree(doc([node]), { viewport: noHoverVp() }), node), 2, 'hover:none viewport resolves display: block');
+  } finally {
+    resolver.dispose();
+  }
 });
