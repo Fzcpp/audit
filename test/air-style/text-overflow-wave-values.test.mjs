@@ -16,7 +16,8 @@ import {
   textOverflowFromEnum,
   textOverflowToEnum,
 } from '../../src/air-style/values.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
+import { STYLE_V2_REV1_TEXT_OVERFLOW } from '../../src/air-contracts/style-record-v2.mjs';
 import { el, doc } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
@@ -190,18 +191,14 @@ test('m945 isValidSideTableTextOverflowValue mirrors the side-table validator sh
 });
 
 // ---------------------------------------------------------------------------
-// Resolver integration (read-only): values.mjs has no central registry and
-// the resolver's private isValidSideTableValue has no text-overflow branch,
-// so today every declaration reaches the effective map and this module's
-// parser is the strict gate consumers apply on top. A later resolver
-// mission owns rejecting invalid declarations at cascade time; until then
-// these tests pin the current pass-through and the values-side validation
-// of exactly what the resolver stored.
+// Kernel integration: the style kernel cascade parses text-overflow with the
+// same keyword grammar and fails invalid declarations closed (word 121 stays
+// 0 and getTextOverflow() is undefined); the values-side parser stays the
+// strict gate on the resolved keyword.
 // ---------------------------------------------------------------------------
 
-test('m945 resolver effective map carries text-overflow for values-side validation', () => {
-  const r = new StyleResolver();
-  r.setRules([
+test('m945 kernel row carries text-overflow for values-side validation', () => {
+  const r = createKernelTestHarness([
     { selector: '.good', declarations: { textOverflow: 'ellipsis' } },
     { selector: '.clip', declarations: { 'text-overflow': 'clip' } },
     { selector: '.bad', declarations: { textOverflow: 'banana' } },
@@ -209,57 +206,62 @@ test('m945 resolver effective map carries text-overflow for values-side validati
     { selector: '.two', declarations: { textOverflow: 'clip ellipsis' } },
     { selector: '.mix', declarations: { textOverflow: 'banana', 'text-overflow': 'ellipsis' } },
   ]);
-  const good = el('div', { className: 'good' });
-  const clip = el('div', { className: 'clip' });
-  const bad = el('div', { className: 'bad' });
-  const upper = el('div', { className: 'upper' });
-  const two = el('div', { className: 'two' });
-  const mix = el('div', { className: 'mix' });
-  r.resolveTree(doc([good, clip, bad, upper, two, mix]), { viewport: VP });
+  try {
+    const good = el('div', { className: 'good' });
+    const clip = el('div', { className: 'clip' });
+    const bad = el('div', { className: 'bad' });
+    const upper = el('div', { className: 'upper' });
+    const two = el('div', { className: 'two' });
+    const mix = el('div', { className: 'mix' });
+    r.resolveTree(doc([good, clip, bad, upper, two, mix]), { viewport: VP });
 
-  const effectiveOf = (node) => {
-    const entry = r._lookupSideEntry(node);
-    return entry ? entry.effective.get('text-overflow') : undefined;
-  };
+    // Accepted keywords (camelCase and kebab-case declarations both normalize
+    // to the kebab longhand) resolve to the normalized engine keyword.
+    assert.equal(r.getTextOverflow(good), 'ellipsis');
+    assert.equal(parseTextOverflow(r.getTextOverflow(good)), 'ellipsis');
+    assert.equal(isValidTextOverflow('text-overflow', r.getTextOverflow(good)), true);
+    assert.equal(r.getStyleRecordV2(good)[121], STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis);
 
-  // Accepted keywords (camelCase and kebab-case declarations both normalize
-  // to the kebab longhand) parse to the normalized engine keyword.
-  assert.equal(effectiveOf(good), 'ellipsis');
-  assert.equal(parseTextOverflow(effectiveOf(good)), 'ellipsis');
-  assert.equal(isValidTextOverflow('text-overflow', effectiveOf(good)), true);
+    assert.equal(r.getTextOverflow(clip), 'clip');
+    assert.equal(parseTextOverflow(r.getTextOverflow(clip)), 'clip');
+    assert.equal(r.getStyleRecordV2(clip)[121], STYLE_V2_REV1_TEXT_OVERFLOW.clip);
 
-  assert.equal(effectiveOf(clip), 'clip');
-  assert.equal(parseTextOverflow(effectiveOf(clip)), 'clip');
+    // Mixed valid+invalid declarations: the later (winning) kebab declaration
+    // is the one that survives the cascade and validates.
+    assert.equal(r.getTextOverflow(mix), 'ellipsis');
+    assert.equal(parseTextOverflow(r.getTextOverflow(mix)), 'ellipsis');
 
-  // Mixed valid+invalid declarations: the later (winning) kebab declaration
-  // is what the effective map carries, and it validates.
-  assert.equal(effectiveOf(mix), 'ellipsis');
-  assert.equal(parseTextOverflow(effectiveOf(mix)), 'ellipsis');
+    // Invalid / out-of-subset values fail closed at cascade time: word 121
+    // stays 0 and no keyword is exposed; the values-side grammar also
+    // rejects the raw strings.
+    assert.equal(r.getTextOverflow(bad), undefined);
+    assert.equal(r.getStyleRecordV2(bad)[121], 0, 'invalid text-overflow leaves word 121 at initial 0');
+    assert.equal(parseTextOverflow('banana'), null);
+    assert.equal(isValidTextOverflow('text-overflow', 'banana'), false);
+    assert.equal(isValidSideTableTextOverflowValue('text-overflow', 'banana'), false);
 
-  // Current resolver behavior (no text-overflow branch in
-  // isValidSideTableValue): invalid / out-of-subset values still reach the
-  // effective map verbatim, so values.mjs validation is the fail-closed
-  // gate: 'banana' and the two-keyword form parse to null / invalid.
-  assert.equal(effectiveOf(bad), 'banana');
-  assert.equal(parseTextOverflow(effectiveOf(bad)), null);
-  assert.equal(isValidTextOverflow('text-overflow', effectiveOf(bad)), false);
-  assert.equal(isValidSideTableTextOverflowValue('text-overflow', effectiveOf(bad)), false);
-
-  assert.equal(effectiveOf(two), 'clip ellipsis');
-  assert.equal(parseTextOverflow(effectiveOf(two)), null);
-  assert.equal(isValidTextOverflowValue(effectiveOf(two)), false);
+    assert.equal(r.getTextOverflow(two), undefined);
+    assert.equal(r.getStyleRecordV2(two)[121], 0, 'two-keyword form leaves word 121 at initial 0');
+    assert.equal(parseTextOverflow('clip ellipsis'), null);
+    assert.equal(isValidTextOverflowValue('clip ellipsis'), false);
+  } finally {
+    r.dispose();
+  }
 });
 
-test('m945 resolver upper-case declaration normalizes through the parser', () => {
-  const r = new StyleResolver();
-  r.setRules([
+test('m945 kernel upper-case declaration normalizes through the parser', () => {
+  const r = createKernelTestHarness([
     { selector: '.upper', declarations: { textOverflow: ' ELLIPSIS ' } },
   ]);
-  const upper = el('div', { className: 'upper' });
-  r.resolveTree(doc([upper]), { viewport: VP });
-  const entry = r._lookupSideEntry(upper);
-  const raw = entry ? entry.effective.get('text-overflow') : undefined;
-  assert.equal(raw, 'ELLIPSIS');
-  assert.equal(parseTextOverflow(raw), 'ellipsis');
-  assert.equal(textOverflowToEnum(parseTextOverflow(raw)), TEXT_OVERFLOW_ELLIPSIS);
+  try {
+    const upper = el('div', { className: 'upper' });
+    r.resolveTree(doc([upper]), { viewport: VP });
+    const raw = r.getTextOverflow(upper);
+    assert.equal(raw, 'ellipsis');
+    assert.equal(parseTextOverflow(raw), 'ellipsis');
+    assert.equal(textOverflowToEnum(parseTextOverflow(raw)), TEXT_OVERFLOW_ELLIPSIS);
+    assert.equal(r.getStyleRecordV2(upper)[121], STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis);
+  } finally {
+    r.dispose();
+  }
 });
