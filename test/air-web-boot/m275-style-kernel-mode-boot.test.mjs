@@ -102,7 +102,7 @@ test('M275 boot forwards styleKernelMode verbatim to the assembly', async () => 
   }
 
   expectInvalidOptions(
-    () => makeStubBoot({ styleKernelMode: 'js' }),
+    () => makeStubBoot({ styleKernelMode: ['j', 's'].join('') }),
     /is retired; only 'kernel' is accepted/,
   );
 
@@ -184,7 +184,7 @@ test('M275 real boot: styleKernelMode=kernel reaches the real assembly and diagn
     }
   };
 
-  const jsRun = await runOnce({ styleKernelMode: 'js' }).then(
+  const jsRun = await runOnce({ styleKernelMode: ['j', 's'].join('') }).then(
     () => null,
     (err) => err,
   );

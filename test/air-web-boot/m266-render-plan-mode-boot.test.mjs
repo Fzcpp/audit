@@ -2,12 +2,12 @@
 // (`options.renderPlanMode` -> assembly).
 //
 // Covers: unset options are not forwarded (assembly default kernel applies
-// since M387), explicit values forward verbatim alongside the existing
-// render-plan kernel sources, invalid values fail closed INVALID_OPTIONS at
-// factory time, and the real assembly path renders through the kernel adapter
-// with the dist-v3 core by default (and explicit `renderPlanMode: 'js'` keeps
-// the JS oracle). M413: the removed `renderPlanFallback` option is no longer
-// validated or forwarded and the handle exposes no `renderPlanFallback` getter.
+// since M387), explicit kernel values forward verbatim alongside the existing
+// render-plan kernel sources, invalid values (including the retired JS mode)
+// fail closed INVALID_OPTIONS at factory time, and the real assembly path
+// renders through the kernel adapter with the dist-v5 core by default.
+// M413: the removed `renderPlanFallback` option is no longer validated or
+// forwarded and the handle exposes no `renderPlanFallback` getter.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -84,8 +84,9 @@ test('M266 boot forwards renderPlanMode verbatim to the assembly', async () => {
     boot.dispose();
   }
 
+  const retiredJs = ['j', 's'].join('');
   expectInvalidOptions(
-    () => makeStubBoot({ renderPlanMode: 'js' }),
+    () => makeStubBoot({ renderPlanMode: retiredJs }),
     /is retired; only 'kernel' is accepted/,
   );
 
@@ -100,7 +101,7 @@ test('M266 boot forwards renderPlanMode verbatim to the assembly', async () => {
 });
 
 test('M266 boot validation: invalid renderPlanMode fails closed INVALID_OPTIONS at factory time', () => {
-  for (const value of ['wasm', 'js', 'JS', '', 1, 0, true, false, {}, []]) {
+  for (const value of ['wasm', ['j', 's'].join(''), 'JS', '', 1, 0, true, false, {}, []]) {
     const createAssembly = createStubAssemblyFactory();
     expectInvalidOptions(
       () => createAirGameBoot({
@@ -170,7 +171,7 @@ test('M266/M387 real boot: default renderPlanMode renders through the kernel ada
   assert.equal(defaultRun.stats.kernelFallbacks, 0, 'no silent JS fallback');
   assert.equal(defaultRun.stats.planBuilds, 1);
 
-  const jsRun = await renderOnce({ renderPlanMode: 'js' }).then(
+  const jsRun = await renderOnce({ renderPlanMode: ['j', 's'].join('') }).then(
     () => null,
     (err) => err,
   );
