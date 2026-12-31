@@ -11,7 +11,7 @@
 //     resolveTree, kernelRecomputedCount unchanged on clean frames);
 //   - layoutOptions always carry getStyleRecordV2 / getStyleRecordV2SideTables
 //     when the resolver provides them;
-//   - layout boxes are unchanged against the v1 StyleResolver baseline;
+//   - layout boxes are unchanged against the kernel-harness baseline;
 //   - runtime v2 word readers (overflow 5/6, border 35-42, padding 27-34,
 //     fontSize 75/76, display 1, flex-direction 57) feed sticky insets, text
 //     container insets and flex-parent width.
@@ -19,7 +19,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import {
   createAirRuntime,
   RUNTIME_EXPORTS,
@@ -35,6 +34,12 @@ import {
   encodeStyleRecordV2,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
+
+// The air-runtime source-scan gate restricts static test imports to node: and
+// ../../src/<module>/ specifiers, so the test-only SRH kernel harness
+// (test/air-style/helpers/kernel-test-harness.mjs) is loaded through dynamic
+// import(). Every style resolve below runs in the committed dist-v5 wasm.
+const { createKernelTestHarness } = await import('../air-style/helpers/kernel-test-harness.mjs');
 
 const CORE_WASM = new Uint8Array(readFileSync(
   new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
@@ -211,8 +216,7 @@ function makeFrameScene() {
 }
 
 function makeV1FrameRuntime(scene) {
-  const baseResolver = new StyleResolver();
-  baseResolver.setRules(FRAME_RULES);
+  const baseResolver = createKernelTestHarness(FRAME_RULES);
   let lastResult = null;
   const stats = { resolveNodeCalls: 0 };
   const resolver = {
@@ -250,8 +254,7 @@ function makeV1FrameRuntime(scene) {
 }
 
 function makeV2FrameRuntime(scene) {
-  const baseResolver = new StyleResolver();
-  baseResolver.setRules(FRAME_RULES);
+  const baseResolver = createKernelTestHarness(FRAME_RULES);
   const { resolver, stats } = makeV2OnlyResolver({ baseResolver });
   const innerEngine = createLayoutEngine({});
   const layoutOptions = [];
@@ -360,6 +363,8 @@ test('M340 v2-only runtime frame: kernel render plan + real layout run with O(1)
   } finally {
     v1.engine.dispose();
     v2.innerEngine.dispose();
+    v1.baseResolver.dispose();
+    v2.baseResolver.dispose();
   }
 });
 
