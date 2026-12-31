@@ -7,7 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createGradientTableBuilder, packRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
+import { packRenderPlan } from '../../src/air-runtime/render-plan-pack.mjs';
 import {
   GradientTableBuilder,
   createInstanceFields,
@@ -53,12 +53,12 @@ const LOGO_GRADIENT = {
 };
 
 function buildSheepPlan() {
-  const gt = createGradientTableBuilder();
-  gt.begin();
-  const vignette = gt.addStops(VIGNETTE_STOPS); // 0..1
-  const card = gt.addStops(CARD_STOPS); // 2..3
-  const level = gt.addStops(LEVEL_STOPS); // 4..5
-  const primary = gt.addStops(PRIMARY_STOPS); // 6..8
+  const gt = new GradientTableBuilder();
+  gt.reset();
+  const vignette = { stopBase: gt.addStops(VIGNETTE_STOPS), stopCount: VIGNETTE_STOPS.length };
+  const card = { stopBase: gt.addStops(CARD_STOPS), stopCount: CARD_STOPS.length };
+  const level = { stopBase: gt.addStops(LEVEL_STOPS), stopCount: LEVEL_STOPS.length };
+  const primary = { stopBase: gt.addStops(PRIMARY_STOPS), stopCount: PRIMARY_STOPS.length };
   const planTable = gt.build();
   assert.equal(planTable.stopCount, 9);
   assert.deepEqual([vignette.stopBase, card.stopBase, level.stopBase, primary.stopBase], [0, 2, 4, 6]);

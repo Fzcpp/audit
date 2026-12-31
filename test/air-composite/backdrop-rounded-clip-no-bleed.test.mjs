@@ -8,7 +8,7 @@ import {
   computeBackdropBlurRegion,
   BACKDROP_BLUR_ERROR_CODES,
 } from '../../src/air-composite/backdrop-blur-pass.mjs';
-import { buildRenderPlan } from '../air-runtime/oracle/render-plan-oracle.mjs';
+import { resolveBoxRadii } from '../../src/air-runtime/render-plan-style.mjs';
 
 // M1489: backdrop-filter rounded border clip no bleed.
 //
@@ -230,28 +230,12 @@ test('per-corner asymmetric circular radii [0, 20, 20, 0]: right-rounded corners
   assert.equal(coverageFromUniforms(u, 135, 110), 1, 'inside the TR arc');
 });
 
-test('bottom-rounded bar [0, 0, 30, 30] on 200x60: bottom corners cut, top corners square (real render-plan emission)', () => {
-  // Mirrors buildRenderPlan's emission for `border-radius: 0 0 30px 30px`.
-  const child = { nodeId: 2, tagName: 'DIV', childNodes: [] };
-  const root = { nodeId: 1, tagName: 'DIV', childNodes: [child] };
-  const styles = new Map([
-    [root, { bgColor: [0.2, 0.2, 0.2, 1] }],
-    [child, { backdropBlur: 10, borderRadius: '0 0 30px 30px' }],
-  ]);
-  const rects = new Map([
-    [root, { x: 0, y: 0, width: 400, height: 300 }],
-    [child, { x: 20, y: 60, width: 200, height: 60 }],
-  ]);
-  const viewport = { width: 400, height: 300, dpr: 1 };
-  const plan = buildRenderPlan({
-    root,
-    styleOf: (n) => styles.get(n) || null,
-    layoutOf: (n) => rects.get(n) || null,
-    viewport,
-  });
-  const item = plan.items.find((entry) => entry.role === 'backdrop-blur');
-  assert.ok(item, 'render plan emits the backdrop-blur item');
-  assert.deepEqual(item.radius, [0, 0, 30, 30]);
+test('bottom-rounded bar [0, 0, 30, 30] on 200x60: bottom corners cut, top corners square (resolved box radii)', () => {
+  const bounds = [20, 60, 200, 60];
+  const { radius } = resolveBoxRadii({ radiusRaw: '0 0 30px 30px' }, { w: bounds[2], h: bounds[3] });
+  assert.deepEqual(radius, [0, 0, 30, 30]);
+  const item = makeItem({ nodeId: 2, bounds, radius, blur: 10 });
+  const plan = { viewport: { width: 400, height: 300, dpr: 1 }, items: [item] };
 
   const env = makeEnv(400, 300);
   const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
