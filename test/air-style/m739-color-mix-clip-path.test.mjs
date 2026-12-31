@@ -1,23 +1,48 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import {
-  expandShorthand,
-  parseColor,
-  parseClipPath,
-  parseFilterList,
-  parseGradient,
-  parseShadowList,
-  resolveClipPath,
-  splitValueTokens,
-} from '../../src/air-style/values.mjs';
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+  ValueCoreAdapterError,
+} from '../../src/air-style/value-core-adapter.mjs';
+import { splitValueTokens } from '../../src/air-style/value-tokenize.mjs';
 import { normalizeStyleRecordV2Only } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { doc, el } from './helpers.mjs';
 
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const initialProvider = getValueCoreAdapterProvider();
+before(() => {
+  setValueCoreAdapterProvider(() => VALUE_CORE_ADAPTER);
+});
+after(() => {
+  setValueCoreAdapterProvider(initialProvider);
+});
+const expandShorthand = (prop, value) => VALUE_CORE_ADAPTER.expandShorthand(prop, value);
+const parseColor = (text) => VALUE_CORE_ADAPTER.parseColor(text);
+const parseClipPath = (text) => VALUE_CORE_ADAPTER.parseClipPath(text);
+const parseFilterList = (text, options) => VALUE_CORE_ADAPTER.parseFilterList(text, options);
+const parseGradient = (text, options) => VALUE_CORE_ADAPTER.parseGradient(text, options);
+const parseShadowList = (text, options) => VALUE_CORE_ADAPTER.parseShadowList(text, options);
+const resolveClipPath = (shape, box) => VALUE_CORE_ADAPTER.resolveClipPath(shape, box);
+
 const VP = { width: 1000, height: 800 };
 
-function closeColor(actual, expected, eps = 1e-9) {
+// Kernel colour channels are f32: literals like 0.3 come back as
+// 0.30000001192092896, so comparisons carry f32 quantization slack.
+function closeColor(actual, expected, eps = 1e-6) {
   assert.ok(actual, 'color present');
   for (const k of ['r', 'g', 'b', 'a']) {
     assert.ok(Math.abs(actual[k] - expected[k]) < eps, `${k}: ${actual[k]} != ${expected[k]}`);
@@ -55,7 +80,7 @@ test('M739 parseColor color-mix supports srgb-linear and nesting, rejects unsupp
   // linear-light midpoint of 1 and 0 is 0.5 -> gamma ~0.73536, twice the
   // naive gamma-space 0.5: proves the linear branch really linearises.
   const gammaMid = 1.055 * Math.pow(0.5, 1 / 2.4) - 0.055;
-  closeColor(linear, { r: gammaMid, g: 0, b: gammaMid, a: 1 }, 1e-9);
+  closeColor(linear, { r: gammaMid, g: 0, b: gammaMid, a: 1 }, 1e-6);
   assert.ok(linear.r > 0.6);
   // nesting resolves recursively
   closeColor(
@@ -74,6 +99,12 @@ test('M739 parseColor color-mix supports srgb-linear and nesting, rejects unsupp
   assert.equal(parseColor('color-mix(in srgb, red)'), null);
   assert.equal(parseColor('color-mix(in srgb, red, blue, green)'), null);
   assert.equal(parseColor('color-mix(red, blue)'), null);
+  // Non-string input fails closed with a typed kernel adapter error.
+  assert.throws(
+    () => parseColor(null),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INPUT_INVALID',
+  );
 });
 
 test('M739 color-mix reaches every color context (random-dice declaration shapes)', () => {
@@ -247,7 +278,12 @@ test('M739 resolveClipPath circle/ellipse radii clamp negative calc to 0 and key
 });
 
 test('M739 resolveClipPath fails safe on bad box/shape and kernel keeps calc clip-path symbolic', () => {
-  assert.equal(resolveClipPath(null, { width: 100, height: 100 }), null);
+  // Non-object shape fails closed with a typed kernel adapter error.
+  assert.throws(
+    () => resolveClipPath(null, { width: 100, height: 100 }),
+    (error) => error instanceof ValueCoreAdapterError
+      && error.code === 'VALUE_CORE_ADAPTER_INPUT_INVALID',
+  );
   assert.equal(resolveClipPath(parseClipPath('polygon(0 0, 1px 1px, 2px 2px)'), { width: 0, height: 100 }), null);
   assert.equal(resolveClipPath({ type: 'bogus' }, { width: 100, height: 100 }), null);
   const harness = createKernelTestHarness([
@@ -304,7 +340,7 @@ test('M739 R1 P1-1 circle side radii use cross-axis min/max (incl. default radiu
   closeNum(resolveClipPath(parseClipPath('circle(farthest-corner at center)'), box).radius, Math.hypot(100, 50));
 });
 
-test('M739 R1 P1-2 resolveClipPath is the values.mjs leaf (resolver.mjs export retired)', () => {
+test('M739 R1 P1-2 resolveClipPath is the value core adapter leaf (resolver.mjs export retired)', () => {
   assert.equal(typeof resolveClipPath, 'function');
   assert.equal(resolveClipPath(parseClipPath('circle(10px at center)'), { width: 100, height: 100 }).radius, 10);
 });

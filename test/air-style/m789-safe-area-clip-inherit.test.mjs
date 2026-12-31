@@ -6,16 +6,42 @@
 // fallback fails closed as a typed kernel row error (UNSUPPORTED) instead of
 // resurrecting the losing declaration.
 // Deleting any assertion below must turn the suite red (mutation teeth).
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
-import { evaluateCalc, parseLength, resolveLength } from '../../src/air-style/values.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createEnvState, getSafeAreaInsets } from '../../src/viewport-env/env-state.mjs';
 import { STYLE_V2_UNIT } from '../../src/air-contracts/style-record-v2.mjs';
 import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { doc, el } from './helpers.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const initialProvider = getValueCoreAdapterProvider();
+before(() => {
+  setValueCoreAdapterProvider(() => VALUE_CORE_ADAPTER);
+});
+after(() => {
+  setValueCoreAdapterProvider(initialProvider);
+});
+const evaluateCalc = (text, ctx) => VALUE_CORE_ADAPTER.evaluateCalc(text, ctx);
+const parseLength = (text) => VALUE_CORE_ADAPTER.parseLength(text);
+const resolveLength = (len, ctx) => VALUE_CORE_ADAPTER.resolveLength(len, ctx);
 
 const INSETS = { top: 47, right: 5, bottom: 34, left: 2 };
 const VP = { width: 400, height: 800, safeAreaInsets: INSETS };
