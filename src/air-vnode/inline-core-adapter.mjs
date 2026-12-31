@@ -1,0 +1,692 @@
+/**
+ * M507 inline CSSOM core adapter: fail-closed JS bridge between the
+ * air-vnode style declaration entry points and the Rust inline-parse kernel
+ * exports (`air_style_inline_*` + `air_style_input_ensure`, M501,
+ * `crates/audit-style-kernel/src/inline.rs`).
+ *
+ * The adapter consumes an injected core handle `{ exports, memory }` or a raw
+ * wasm exports object (the binding is resolved lazily from a module-level
+ * provider registered through `setInlineCoreAdapterProvider`).
+ *
+ * Contract:
+ *   - `createInlineCoreAdapter(binding)` validates the full 12-export surface
+ *     (11 inline functions + `air_style_input_ensure`), the memory handle and
+ *     the inline ABI version (must be 1). Missing/partial/non-callable
+ *     exports, invalid memory or a wrong ABI throw a typed
+ *     `InlineCoreAdapterError` (fail closed; no silent fallback);
+ *   - input strings are encoded to UTF-8 with a pure-JS encoder (no host
+ *     `TextEncoder`), staged in the shared Style slot window via
+ *     `air_style_input_ensure`; `memory.buffer` is re-read after every ensure
+ *     / kernel call (views are rebuilt, never cached across calls);
+ *   - output entry records use the stride-8 u32 layout
+ *     `[nameOff, nameLen, valueOff, valueLen, prioOff, prioLen, flags, 0]`
+ *     into the UTF-8 string pool; flags bit0 = important, bit1 = custom.
+ *     Decoded strings are copied out into fresh JS arrays/triples
+ *     `[camelName, value, priority]` before returning — no wasm views leak;
+ *   - `parseCssText(cssText)` mirrors `_applyCssText` (kernel status 0 -> ok,
+ *     status 1 empty input -> `[]`);
+ *   - `expandNewProperty(name, value, priority)` computes ONLY the new
+ *     declaration on an EMPTY kernel state (clear via
+ *     `air_style_inline_parse_css_text(0, 0)`, then a single
+ *     `air_style_inline_set_property`) and returns `{ invalid, entries }`
+ *     where `entries` are the kernel's expanded/validated longhand triples
+ *     for that declaration alone. Existing stored entries are never passed
+ *     through the kernel, so their stored values stay lossless; placement
+ *     and same-value comparison stay in style.mjs;
+ *   - kernel failures map to typed errors: 3 -> INVALID_UTF8, 4 ->
+ *     LIMIT_EXCEEDED, 11 -> OUT_OF_BOUNDS, 12 -> MISALIGNED; unexpected
+ *     statuses or malformed output buffers -> KERNEL_ERROR / MALFORMED_OUTPUT.
+ *
+ * Pure ESM + WebAssembly only: no `node:` imports, no host globals, LF.
+ */
+
+export const INLINE_CORE_ADAPTER_NAME = 'inline-core-adapter';
+export const INLINE_CORE_ADAPTER_ABI_VERSION = 1;
+
+export const INLINE_CORE_ADAPTER_ERROR = Object.freeze({
+  INVALID_OPTIONS: 'INLINE_CORE_ADAPTER_INVALID_OPTIONS',
+  MISSING_EXPORTS: 'INLINE_CORE_ADAPTER_MISSING_EXPORTS',
+  ABI_MISMATCH: 'INLINE_CORE_ADAPTER_ABI_MISMATCH',
+  MEMORY_INVALID: 'INLINE_CORE_ADAPTER_MEMORY_INVALID',
+  INVALID_INPUT: 'INLINE_CORE_ADAPTER_INVALID_INPUT',
+  INVALID_UTF8: 'INLINE_CORE_ADAPTER_INVALID_UTF8',
+  LIMIT_EXCEEDED: 'INLINE_CORE_ADAPTER_LIMIT_EXCEEDED',
+  OUT_OF_BOUNDS: 'INLINE_CORE_ADAPTER_OUT_OF_BOUNDS',
+  MISALIGNED: 'INLINE_CORE_ADAPTER_MISALIGNED',
+  STAGING_FAILED: 'INLINE_CORE_ADAPTER_STAGING_FAILED',
+  MALFORMED_OUTPUT: 'INLINE_CORE_ADAPTER_MALFORMED_OUTPUT',
+  KERNEL_ERROR: 'INLINE_CORE_ADAPTER_KERNEL_ERROR',
+  DISPOSED: 'INLINE_CORE_ADAPTER_DISPOSED',
+});
+
+export const INLINE_CORE_REQUIRED_EXPORTS = Object.freeze([
+  'air_style_input_ensure',
+  'air_style_inline_abi_version',
+  'air_style_inline_parse_css_text',
+  'air_style_inline_set_property',
+  'air_style_inline_validate_longhand',
+  'air_style_inline_is_dynamic',
+  'air_style_inline_entry_count',
+  'air_style_inline_entry_stride_u32',
+  'air_style_inline_entry_ptr',
+  'air_style_inline_text_pool_ptr',
+  'air_style_inline_text_pool_len',
+  'air_style_inline_error_code',
+]);
+
+const INLINE_STATUS_OK = 0;
+const INLINE_STATUS_EMPTY = 1;
+const INLINE_STATUS_INVALID = 2;
+const INLINE_STATUS_BAD_UTF8 = 3;
+const INLINE_STATUS_LIMIT = 4;
+const INLINE_STATUS_NO_CHANGE = 5;
+const STATUS_OUT_OF_BOUNDS = 11;
+const STATUS_MISALIGNED = 12;
+const ENTRY_STRIDE_U32 = 8;
+const ENTRY_FLAG_IMPORTANT = 1;
+const ENTRY_FLAG_CUSTOM = 2;
+
+export class InlineCoreAdapterError extends Error {
+  constructor(code, message, details) {
+    super(message || code);
+    this.name = 'InlineCoreAdapterError';
+    this.code = code;
+    if (details && typeof details === 'object') {
+      for (const key of Object.keys(details)) {
+        if (!(key in this)) this[key] = details[key];
+      }
+    }
+  }
+}
+
+function throwForKernelStatus(status, operation) {
+  const code = status >>> 0;
+  if (code === INLINE_STATUS_BAD_UTF8) {
+    throw new InlineCoreAdapterError(
+      INLINE_CORE_ADAPTER_ERROR.INVALID_UTF8,
+      'inline kernel rejected non-UTF-8 input bytes',
+      { operation, kernelStatus: code },
+    );
+  }
+  if (code === INLINE_STATUS_LIMIT) {
+    throw new InlineCoreAdapterError(
+      INLINE_CORE_ADAPTER_ERROR.LIMIT_EXCEEDED,
+      'inline kernel bounded limit exceeded',
+      { operation, kernelStatus: code },
+    );
+  }
+  if (code === STATUS_OUT_OF_BOUNDS) {
+    throw new InlineCoreAdapterError(
+      INLINE_CORE_ADAPTER_ERROR.OUT_OF_BOUNDS,
+      'inline kernel rejected an out-of-bounds input span',
+      { operation, kernelStatus: code },
+    );
+  }
+  if (code === STATUS_MISALIGNED) {
+    throw new InlineCoreAdapterError(
+      INLINE_CORE_ADAPTER_ERROR.MISALIGNED,
+      'inline kernel rejected a misaligned input pointer',
+      { operation, kernelStatus: code },
+    );
+  }
+  throw new InlineCoreAdapterError(
+    INLINE_CORE_ADAPTER_ERROR.KERNEL_ERROR,
+    `inline kernel returned unexpected status ${code}`,
+    { operation, kernelStatus: code },
+  );
+}
+
+function malformedOutput(message, details) {
+  return new InlineCoreAdapterError(
+    INLINE_CORE_ADAPTER_ERROR.MALFORMED_OUTPUT,
+    message,
+    details,
+  );
+}
+
+/** Pure-JS strict UTF-8 encoder (lone surrogates fail closed as INVALID_UTF8). */
+function encodeUtf8Strict(str, operation) {
+  const out = [];
+  for (let i = 0; i < str.length; i++) {
+    let cp = str.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff) {
+      if (i + 1 < str.length) {
+        const lo = str.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+          i++;
+        } else {
+          throw new InlineCoreAdapterError(
+            INLINE_CORE_ADAPTER_ERROR.INVALID_UTF8,
+            'input contains an unpaired UTF-16 high surrogate',
+            { operation },
+          );
+        }
+      } else {
+        throw new InlineCoreAdapterError(
+          INLINE_CORE_ADAPTER_ERROR.INVALID_UTF8,
+          'input ends with an unpaired UTF-16 high surrogate',
+          { operation },
+        );
+      }
+    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+      throw new InlineCoreAdapterError(
+        INLINE_CORE_ADAPTER_ERROR.INVALID_UTF8,
+        'input contains an unpaired UTF-16 low surrogate',
+        { operation },
+      );
+    }
+    if (cp < 0x80) {
+      out.push(cp);
+    } else if (cp < 0x800) {
+      out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp < 0x10000) {
+      out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    } else {
+      out.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f),
+      );
+    }
+  }
+  return new Uint8Array(out);
+}
+
+/** Pure-JS strict UTF-8 decoder over a byte range (invalid bytes fail closed). */
+function decodeUtf8Range(bytes, start, end, operation) {
+  let out = '';
+  let i = start;
+  while (i < end) {
+    const b0 = bytes[i++];
+    if (b0 < 0x80) {
+      out += String.fromCharCode(b0);
+      continue;
+    }
+    let cp;
+    let need;
+    let min;
+    if ((b0 & 0xe0) === 0xc0) {
+      cp = b0 & 0x1f;
+      need = 1;
+      min = 0x80;
+    } else if ((b0 & 0xf0) === 0xe0) {
+      cp = b0 & 0x0f;
+      need = 2;
+      min = 0x800;
+    } else if ((b0 & 0xf8) === 0xf0) {
+      cp = b0 & 0x07;
+      need = 3;
+      min = 0x10000;
+    } else {
+      throw malformedOutput('inline kernel string pool contains invalid UTF-8 lead byte', { operation });
+    }
+    if (i + need > end) {
+      throw malformedOutput('inline kernel string pool contains a truncated UTF-8 sequence', { operation });
+    }
+    for (let k = 0; k < need; k++) {
+      const b = bytes[i++];
+      if ((b & 0xc0) !== 0x80) {
+        throw malformedOutput('inline kernel string pool contains an invalid UTF-8 continuation byte', { operation });
+      }
+      cp = (cp << 6) | (b & 0x3f);
+    }
+    if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+      throw malformedOutput('inline kernel string pool contains an invalid UTF-8 code point', { operation });
+    }
+    if (cp <= 0xffff) {
+      out += String.fromCharCode(cp);
+    } else {
+      const v = cp - 0x10000;
+      out += String.fromCharCode(0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff));
+    }
+  }
+  return out;
+}
+
+function createAdapterInstance(exports, memory) {
+  let disposed = false;
+
+  const assertLive = () => {
+    if (disposed) {
+      throw new InlineCoreAdapterError(INLINE_CORE_ADAPTER_ERROR.DISPOSED, 'inline core adapter disposed');
+    }
+  };
+
+  const bufferOf = () => {
+    let buf;
+    try {
+      buf = memory.buffer;
+    } catch (err) {
+      throw new InlineCoreAdapterError(
+        INLINE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+        'inline core memory buffer access threw',
+        { cause: err },
+      );
+    }
+    if (!buf || typeof buf.byteLength !== 'number') {
+      throw new InlineCoreAdapterError(
+        INLINE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+        'inline core memory buffer is invalid',
+      );
+    }
+    return buf;
+  };
+
+  /**
+   * Stage pre-encoded UTF-8 blobs in one Style-slot window (each span 4-byte
+   * aligned). Returns `{ ptr, len }` spans; empty blobs report `{0, 0}`.
+   * Re-reads `memory.buffer` after `air_style_input_ensure` (memory.grow
+   * detaches older views).
+   */
+  const stageEncoded = (encodedList, operation) => {
+    let total = 0;
+    const offsets = new Array(encodedList.length);
+    for (let i = 0; i < encodedList.length; i++) {
+      offsets[i] = total;
+      total += encodedList[i].length;
+      total = (total + 3) & ~3;
+    }
+    const spans = new Array(encodedList.length);
+    if (total === 0) {
+      for (let i = 0; i < encodedList.length; i++) spans[i] = { ptr: 0, len: 0 };
+      return spans;
+    }
+    const base = exports.air_style_input_ensure(total) >>> 0;
+    if (base === 0) {
+      throw new InlineCoreAdapterError(
+        INLINE_CORE_ADAPTER_ERROR.STAGING_FAILED,
+        `air_style_input_ensure returned 0 (${total} bytes)`,
+        { operation, bytes: total },
+      );
+    }
+    const buf = bufferOf();
+    if (base + total > buf.byteLength) {
+      throw new InlineCoreAdapterError(
+        INLINE_CORE_ADAPTER_ERROR.STAGING_FAILED,
+        'staged input span exceeds wasm memory',
+        { operation, base, bytes: total },
+      );
+    }
+    const view = new Uint8Array(buf, base, total);
+    for (let i = 0; i < encodedList.length; i++) {
+      const blob = encodedList[i];
+      if (blob.length === 0) {
+        spans[i] = { ptr: 0, len: 0 };
+        continue;
+      }
+      view.set(blob, offsets[i]);
+      spans[i] = { ptr: base + offsets[i], len: blob.length };
+    }
+    return spans;
+  };
+
+  /** Decode the kernel entry records + string pool into fresh JS triples. */
+  const readEntries = (operation) => {
+    const count = exports.air_style_inline_entry_count() >>> 0;
+    const stride = exports.air_style_inline_entry_stride_u32() >>> 0;
+    if (count === 0) {
+      if (stride !== 0 && stride !== ENTRY_STRIDE_U32) {
+        throw malformedOutput(`unexpected entry stride ${stride} with zero entries`, { operation });
+      }
+      const ptr0 = exports.air_style_inline_entry_ptr() >>> 0;
+      const poolPtr0 = exports.air_style_inline_text_pool_ptr() >>> 0;
+      const poolLen0 = exports.air_style_inline_text_pool_len() >>> 0;
+      if (ptr0 !== 0 || poolPtr0 !== 0 || poolLen0 !== 0) {
+        throw malformedOutput('zero-entry inline output reported non-empty buffers', {
+          operation,
+          entryPtr: ptr0,
+          poolPtr: poolPtr0,
+          poolLen: poolLen0,
+        });
+      }
+      return [];
+    }
+    if (stride !== ENTRY_STRIDE_U32) {
+      throw malformedOutput(`unexpected inline entry stride ${stride}`, { operation });
+    }
+    const ptr = exports.air_style_inline_entry_ptr() >>> 0;
+    if (ptr === 0 || ptr % 4 !== 0) {
+      throw malformedOutput('inline entry pointer is null or misaligned', { operation, entryPtr: ptr });
+    }
+    const poolPtr = exports.air_style_inline_text_pool_ptr() >>> 0;
+    const poolLen = exports.air_style_inline_text_pool_len() >>> 0;
+    if (poolLen === 0 || poolPtr === 0) {
+      throw malformedOutput('inline output entries reported an empty string pool', {
+        operation,
+        poolPtr,
+        poolLen,
+      });
+    }
+    const buf = bufferOf();
+    const recordBytes = count * stride * 4;
+    if (ptr + recordBytes > buf.byteLength) {
+      throw malformedOutput('inline entry records exceed wasm memory', {
+        operation,
+        entryPtr: ptr,
+        recordBytes,
+      });
+    }
+    if (poolPtr + poolLen > buf.byteLength) {
+      throw malformedOutput('inline string pool exceeds wasm memory', {
+        operation,
+        poolPtr,
+        poolLen,
+      });
+    }
+    const view = new DataView(buf, ptr, recordBytes);
+    const pool = new Uint8Array(buf, poolPtr, poolLen).slice();
+    const out = new Array(count);
+    for (let i = 0; i < count; i++) {
+      const base = i * stride * 4;
+      const word = (k) => view.getUint32(base + k * 4, true);
+      const nameOff = word(0);
+      const nameLen = word(1);
+      const valueOff = word(2);
+      const valueLen = word(3);
+      const prioOff = word(4);
+      const prioLen = word(5);
+      const flags = word(6);
+      const reserved = word(7);
+      if (reserved !== 0) {
+        throw malformedOutput('inline entry reserved word is non-zero', { operation, entryIndex: i });
+      }
+      if ((flags & ~(ENTRY_FLAG_IMPORTANT | ENTRY_FLAG_CUSTOM)) !== 0) {
+        throw malformedOutput('inline entry flags contain unknown bits', { operation, entryIndex: i, flags });
+      }
+      if (nameLen === 0 || valueLen === 0) {
+        throw malformedOutput('inline entry has an empty name or value', { operation, entryIndex: i });
+      }
+      if (nameOff + nameLen > poolLen || valueOff + valueLen > poolLen || prioOff + prioLen > poolLen) {
+        throw malformedOutput('inline entry span exceeds the string pool', { operation, entryIndex: i });
+      }
+      const name = decodeUtf8Range(pool, nameOff, nameOff + nameLen, operation);
+      const value = decodeUtf8Range(pool, valueOff, valueOff + valueLen, operation);
+      const priority = prioLen ? decodeUtf8Range(pool, prioOff, prioOff + prioLen, operation) : '';
+      const expectedPriority = (flags & ENTRY_FLAG_IMPORTANT) ? 'important' : '';
+      if (priority !== expectedPriority) {
+        throw malformedOutput('inline entry priority disagrees with its flags', { operation, entryIndex: i });
+      }
+      const isCustom = (flags & ENTRY_FLAG_CUSTOM) !== 0;
+      if (isCustom !== name.startsWith('--')) {
+        throw malformedOutput('inline entry custom flag disagrees with its name', { operation, entryIndex: i });
+      }
+      out[i] = [name, value, priority];
+    }
+    return out;
+  };
+
+  const adapter = {
+    name: INLINE_CORE_ADAPTER_NAME,
+    abiVersion: INLINE_CORE_ADAPTER_ABI_VERSION,
+    exports,
+    memory,
+
+    /**
+     * Parse `cssText` through `air_style_inline_parse_css_text` and return the
+     * applied entries as `[camelName, value, priority]` triples. Status 1
+     * (empty input) yields `[]`; kernel failures throw typed errors.
+     */
+    parseCssText(cssText) {
+      assertLive();
+      const text = String(cssText == null ? '' : cssText);
+      const encoded = encodeUtf8Strict(text, 'parse_css_text');
+      const spans = stageEncoded([encoded], 'parse_css_text');
+      const status = exports.air_style_inline_parse_css_text(spans[0].ptr, spans[0].len) >>> 0;
+      if (status === INLINE_STATUS_OK) return readEntries('parse_css_text');
+      if (status === INLINE_STATUS_EMPTY) return [];
+      throwForKernelStatus(status, 'parse_css_text');
+    },
+
+    /**
+     * Compute ONLY the new declaration `(name, value, priority)` through the
+     * kernel on an EMPTY state: clear the thread-local entry list via
+     * `air_style_inline_parse_css_text(0, 0)` (expects status 1 empty and a
+     * zero entry count), stage the three UTF-8 strings, then a single
+     * `air_style_inline_set_property`. Existing stored entries are never
+     * re-seeded, so stored values stay lossless (no radius re-normalization,
+     * no re-validation of previously stored dynamic pass-through values).
+     *
+     * Returns `{ invalid: true, entries: [] }` when the kernel rejects the
+     * declaration (status 2 invalid, or status 5 no-change on an empty seed
+     * / empty expansion); `{ invalid: false, entries }` with the decoded
+     * kernel triples otherwise. Typed `InlineCoreAdapterError` for
+     * ABI/staging/UTF-8/limit/OOB/misaligned/malformed-output failures.
+     */
+    expandNewProperty(name, value, priority) {
+      assertLive();
+      if (typeof name !== 'string') {
+        throw new InlineCoreAdapterError(
+          INLINE_CORE_ADAPTER_ERROR.INVALID_INPUT,
+          'expandNewProperty name must be a string',
+        );
+      }
+      const encoded = [
+        encodeUtf8Strict(name, 'set_property'),
+        encodeUtf8Strict(String(value == null ? '' : value), 'set_property'),
+        encodeUtf8Strict(String(priority == null ? '' : priority), 'set_property'),
+      ];
+      const spans = stageEncoded(encoded, 'set_property');
+      const clearStatus = exports.air_style_inline_parse_css_text(0, 0) >>> 0;
+      if (clearStatus !== INLINE_STATUS_EMPTY) throwForKernelStatus(clearStatus, 'set_property');
+      if ((exports.air_style_inline_entry_count() >>> 0) !== 0) {
+        throw malformedOutput('inline kernel state was not cleared before set_property', {
+          operation: 'set_property',
+        });
+      }
+      const status = exports.air_style_inline_set_property(
+        spans[0].ptr, spans[0].len,
+        spans[1].ptr, spans[1].len,
+        spans[2].ptr, spans[2].len,
+      ) >>> 0;
+      if (status === INLINE_STATUS_INVALID || status === INLINE_STATUS_NO_CHANGE) {
+        return { invalid: true, entries: [] };
+      }
+      if (status !== INLINE_STATUS_OK) throwForKernelStatus(status, 'set_property');
+      const entries = readEntries('set_property');
+      if (entries.length === 0) return { invalid: true, entries: [] };
+      return { invalid: false, entries };
+    },
+
+    /** Mirror `isValidLonghandValue` via `air_style_inline_validate_longhand`. */
+    validateLonghand(name, value) {
+      assertLive();
+      const encoded = [
+        encodeUtf8Strict(String(name == null ? '' : name), 'validate_longhand'),
+        encodeUtf8Strict(String(value == null ? '' : value), 'validate_longhand'),
+      ];
+      const spans = stageEncoded(encoded, 'validate_longhand');
+      const result = exports.air_style_inline_validate_longhand(
+        spans[0].ptr, spans[0].len,
+        spans[1].ptr, spans[1].len,
+      ) >>> 0;
+      if (result === 1) return true;
+      if (result === 0) return false;
+      throwForKernelStatus(result, 'validate_longhand');
+    },
+
+    /** Mirror `isDynamicDeclarationValue` via `air_style_inline_is_dynamic`. */
+    isDynamic(value) {
+      assertLive();
+      const encoded = [encodeUtf8Strict(String(value == null ? '' : value), 'is_dynamic')];
+      const spans = stageEncoded(encoded, 'is_dynamic');
+      const result = exports.air_style_inline_is_dynamic(spans[0].ptr, spans[0].len) >>> 0;
+      if (result === 1) return true;
+      if (result === 0) return false;
+      throwForKernelStatus(result, 'is_dynamic');
+    },
+
+    dispose() {
+      disposed = true;
+    },
+
+    get isDisposed() {
+      return disposed;
+    },
+  };
+  return adapter;
+}
+
+/**
+ * Validate an injected `{ exports, memory }` core handle or raw wasm exports
+ * object and return an inline core adapter. Throws typed
+ * `InlineCoreAdapterError` on any invalid/partial/mismatched binding (fail
+ * closed).
+ */
+export function createInlineCoreAdapter(binding) {
+  if (!binding || typeof binding !== 'object') {
+    throw new InlineCoreAdapterError(
+      INLINE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      'inline core binding must be an object',
+    );
+  }
+  let exports;
+  if (binding.exports !== undefined) {
+    if (!binding.exports || typeof binding.exports !== 'object') {
+      throw new InlineCoreAdapterError(
+        INLINE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        'inline core binding.exports must be an object',
+      );
+    }
+    exports = binding.exports;
+  } else {
+    exports = binding;
+  }
+  const missing = [];
+  for (const name of INLINE_CORE_REQUIRED_EXPORTS) {
+    if (typeof exports[name] !== 'function') missing.push(name);
+  }
+  if (missing.length > 0) {
+    throw new InlineCoreAdapterError(
+      INLINE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      `inline core is missing required exports: ${missing.join(', ')}`,
+      { missing, exportName: missing[0] },
+    );
+  }
+
+  const coreMemory = binding.exports !== undefined ? binding.memory : undefined;
+  const exportMemory = exports.memory;
+  if (coreMemory && exportMemory && coreMemory !== exportMemory) {
+    throw new InlineCoreAdapterError(
+      INLINE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+      'inline core memory handle and exports.memory disagree',
+    );
+  }
+  const memory = coreMemory || exportMemory;
+  if (!memory || typeof memory !== 'object' || !memory.buffer || typeof memory.buffer.byteLength !== 'number') {
+    throw new InlineCoreAdapterError(
+      INLINE_CORE_ADAPTER_ERROR.MEMORY_INVALID,
+      'inline core memory is missing or invalid',
+    );
+  }
+
+  let abi;
+  try {
+    abi = exports.air_style_inline_abi_version() >>> 0;
+  } catch (err) {
+    throw new InlineCoreAdapterError(
+      INLINE_CORE_ADAPTER_ERROR.ABI_MISMATCH,
+      `air_style_inline_abi_version threw: ${err && err.message ? err.message : String(err)}`,
+      { exportName: 'air_style_inline_abi_version', cause: err },
+    );
+  }
+  if (abi !== INLINE_CORE_ADAPTER_ABI_VERSION) {
+    throw new InlineCoreAdapterError(
+      INLINE_CORE_ADAPTER_ERROR.ABI_MISMATCH,
+      `unsupported inline parse ABI version ${abi} (expected ${INLINE_CORE_ADAPTER_ABI_VERSION})`,
+      { expected: INLINE_CORE_ADAPTER_ABI_VERSION, actual: abi },
+    );
+  }
+  return createAdapterInstance(exports, memory);
+}
+
+// ---- module-level provider (cached per binding object) ----
+let moduleProvider = null;
+const adapterCache = new WeakMap();
+
+function isAdapterInstance(value) {
+  return !!value && typeof value === 'object'
+    && value.name === INLINE_CORE_ADAPTER_NAME
+    && typeof value.parseCssText === 'function'
+    && typeof value.expandNewProperty === 'function'
+    && typeof value.validateLonghand === 'function';
+}
+
+/**
+ * Register the module-level inline core provider: a `{ exports, memory }`
+ * binding, a raw exports object, an adapter instance, a zero-arg function
+ * returning one of those (or `null`), or `null` to clear. Adapters are cached
+ * per binding object (one adapter per core handle).
+ */
+export function setInlineCoreAdapterProvider(provider) {
+  if (provider === null || provider === undefined) {
+    moduleProvider = null;
+    return null;
+  }
+  if (typeof provider !== 'function' && (typeof provider !== 'object' || provider === null)) {
+    throw new InlineCoreAdapterError(
+      INLINE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      'inline core adapter provider must be a binding object, adapter instance, function or null',
+    );
+  }
+  moduleProvider = provider;
+  return provider;
+}
+
+export function getInlineCoreAdapterProvider() {
+  return moduleProvider;
+}
+
+/**
+ * Resolve the active inline core adapter from the module-level provider.
+ * Returns `null` when no provider is bound (unbound pure-JS usage); throws a
+ * typed `InlineCoreAdapterError` when the bound provider/binding is invalid
+ * (fail closed — never silently routes back to the JS parser).
+ */
+export function resolveInlineCoreAdapter() {
+  const provider = moduleProvider;
+  if (provider === null || provider === undefined) return null;
+  let source = provider;
+  if (typeof provider === 'function') {
+    try {
+      source = provider();
+    } catch (err) {
+      if (err instanceof InlineCoreAdapterError) throw err;
+      throw new InlineCoreAdapterError(
+        INLINE_CORE_ADAPTER_ERROR.KERNEL_ERROR,
+        `inline core adapter provider threw: ${err && err.message ? err.message : String(err)}`,
+        { cause: err },
+      );
+    }
+    if (source === null || source === undefined) return null;
+  }
+  if (!source || typeof source !== 'object') {
+    throw new InlineCoreAdapterError(
+      INLINE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      'inline core adapter provider returned an invalid binding',
+    );
+  }
+  if (isAdapterInstance(source)) return source;
+  const cached = adapterCache.get(source);
+  if (cached) {
+    if (cached.error) throw cached.error;
+    return cached.adapter;
+  }
+  let adapter = null;
+  let error = null;
+  try {
+    adapter = createInlineCoreAdapter(source);
+  } catch (err) {
+    error = err instanceof InlineCoreAdapterError
+      ? err
+      : new InlineCoreAdapterError(
+        INLINE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        `inline core adapter binding rejected: ${err && err.message ? err.message : String(err)}`,
+        { cause: err },
+      );
+  }
+  adapterCache.set(source, { adapter, error });
+  if (error) throw error;
+  return adapter;
+}
