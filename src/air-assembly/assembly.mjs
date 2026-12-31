@@ -3474,7 +3474,8 @@ export function createAir1RuntimeAssembly(options = {}) {
               }
             }
           }
-        } catch {
+        } catch (error) {
+          if (error instanceof ValueCoreAdapterError) throw error;
           drawPlan = planArg;
           drawPacked = packedArg;
         }
@@ -3602,8 +3603,11 @@ export function createAir1RuntimeAssembly(options = {}) {
         });
         if (!conic && !geometry) return;
         backgroundInfoByKey.set(key, { geometry, conic, viewport });
-      } catch {
-        // Background info is an additive paint refinement; never fail a frame.
+      } catch (error) {
+        // Background info is an additive paint refinement; never fail a frame
+        // on non-kernel input, but a typed value-core kernel fault must
+        // propagate fail-closed instead of silently dropping background/conic.
+        if (error instanceof ValueCoreAdapterError) throw error;
       }
     }
     // The runtime receives the resolver directly: full CSS family lists are preserved by
@@ -3664,7 +3668,8 @@ export function createAir1RuntimeAssembly(options = {}) {
           const layersRead = extras.backgroundLayers !== undefined && extras.backgroundLayers !== null
             ? extras.backgroundLayers : extras.background_layers;
           collectBackgroundInfo(node, pseudo || null, layersRead);
-        } catch {
+        } catch (error) {
+          if (error instanceof ValueCoreAdapterError) throw error;
           // Additive paint refinement only; never fail a frame.
         }
       };
@@ -3723,7 +3728,8 @@ export function createAir1RuntimeAssembly(options = {}) {
               ? extras.backgroundLayers : extras.background_layers;
             collectBackgroundInfo(node, pseudo || null, layersRead);
           }
-        } catch {
+        } catch (error) {
+          if (error instanceof ValueCoreAdapterError) throw error;
           // Additive paint refinement only; never fail a frame.
         }
         return adaptBoxExtrasForPaint(extras);

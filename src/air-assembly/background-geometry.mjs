@@ -75,7 +75,8 @@
  * bound via `value-core-adapter.mjs`, `background-size` / `background-position`
  * / length parsing routes through the adapter (falling back to `values.mjs`
  * only when unbound) and typed `ValueCoreAdapterError` kernel faults propagate
- * out of the non-conic geometry helpers instead of degrading to defaults.
+ * out of the geometry and conic helpers instead of degrading to defaults or
+ * empty conic maps.
  * Pure JS, browser-safe: no Node builtins, no host globals.
  */
 
@@ -1268,15 +1269,16 @@ function fixupConicStops(stops) {
  * whose offset is not a conic fraction; percent/angle length stops fold
  * into `offset` and drop `length` so consumers never see an unresolved
  * stop for the charge-orb pattern. Also accepts `fromAngleDeg`/`from`
- * (string angle token) as the angle carrier. Never throws.
+ * (string angle token) as the angle carrier. Never throws on CSS input; typed
+ * `ValueCoreAdapterError` kernel faults from the conic center parse propagate.
  *
  * @param {*} gradient
  * @param {Map<string,string>|object} [vars] custom-property values for var() stop tokens
  * @returns {object|null}
  */
 export function conicProceduralParams(gradient, vars) {
+  if (!gradient || typeof gradient !== 'object') return null;
   try {
-    if (!gradient || typeof gradient !== 'object') return null;
     const lookup = varsLookup(vars);
     let angleRaw = finiteNumber(safeGet(gradient, 'angle').value);
     if (angleRaw === null) angleRaw = finiteNumber(safeGet(gradient, 'fromAngleDeg').value);
@@ -1329,7 +1331,8 @@ export function conicProceduralParams(gradient, vars) {
       center: parseConicCenter(descriptor),
       stops: fixupConicStops(stops),
     };
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return null;
   }
 }
@@ -1339,7 +1342,8 @@ export function conicProceduralParams(gradient, vars) {
  * layer list (`[{ type:'gradient', gradient:{type:'conic',…} }]`), resolving
  * `var()` stop tokens (e.g. `--charge`) through `vars`. Returns a
  * `Map<layerIndex, procedural>` (empty when no conic layer is present).
- * Never throws; hostile layers are skipped.
+ * Never throws on CSS input; typed `ValueCoreAdapterError` kernel faults
+ * propagate; hostile layers are skipped.
  *
  * @param {*} layers
  * @param {Map<string,string>|object} [vars]
@@ -1347,8 +1351,8 @@ export function conicProceduralParams(gradient, vars) {
  */
 export function conicParamsForLayers(layers, vars) {
   const out = new Map();
+  if (!Array.isArray(layers)) return out;
   try {
-    if (!Array.isArray(layers)) return out;
     for (let i = 0; i < layers.length; i += 1) {
       const layer = safeGet(layers, i);
       if (!layer.ok || !layer.value || typeof layer.value !== 'object') continue;
@@ -1365,7 +1369,8 @@ export function conicParamsForLayers(layers, vars) {
       const params = conicProceduralParams(gradient, vars);
       if (params) out.set(i, params);
     }
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return out;
   }
   return out;
@@ -1379,7 +1384,8 @@ export function conicParamsForLayers(layers, vars) {
  * stale frame value) the text + current `vars` win. `vars` may be a
  * Map/plain object or a lookup function `(name) => string|undefined`.
  * Returns `Map<layerIndex, procedural>`; empty when the text carries no
- * conic layer or cannot be parsed. Never throws.
+ * conic layer or cannot be parsed. Never throws on CSS input; typed
+ * `ValueCoreAdapterError` kernel faults propagate.
  *
  * @param {*} backgroundImageText raw `background-image` declaration text
  * @param {Map<string,string>|object|function} [vars]
@@ -1388,8 +1394,8 @@ export function conicParamsForLayers(layers, vars) {
  */
 export function conicParamsFromBackgroundImage(backgroundImageText, vars, opts = {}) {
   const out = new Map();
+  if (typeof backgroundImageText !== 'string' || !backgroundImageText.trim()) return out;
   try {
-    if (typeof backgroundImageText !== 'string' || !backgroundImageText.trim()) return out;
     const lookup = varsLookup(vars);
     // parseGradient rejects raw var() tokens, so resolve var() first via
     // canonical `resolveVars` — including inside stop lists
@@ -1405,7 +1411,8 @@ export function conicParamsFromBackgroundImage(backgroundImageText, vars, opts =
     let layers = null;
     try {
       layers = parseBackgroundImageLayers(resolvedText, opts);
-    } catch {
+    } catch (error) {
+      rethrowValueCoreAdapterError(error);
       layers = null;
     }
     if (!layers) return out;
@@ -1416,7 +1423,8 @@ export function conicParamsFromBackgroundImage(backgroundImageText, vars, opts =
       const params = conicProceduralParams(layer.gradient, lookup);
       if (params) out.set(i, params);
     }
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return out;
   }
   return out;
@@ -1482,7 +1490,8 @@ function conicCenterAxisPx(token, axisSize) {
       return conicCenterLengthPx(lenRes.value, axisSize);
     }
     return null;
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return null;
   }
 }
@@ -1578,7 +1587,8 @@ function conicPlanItemFromLinear(item, procedural) {
       extra: [effectiveFrom, cx, cy, bw],
       uvRect: [0, stops.length, 0, 0],
     };
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return null;
   }
 }
@@ -2275,7 +2285,8 @@ function kernelBgTileUv(uvRect, group, tile) {
       u0 + clamp01(fx1) * (u1 - u0),
       v0 + clamp01(fy1) * (v1 - v0),
     ];
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return null;
   }
 }
@@ -2313,7 +2324,8 @@ function kernelBgConicItemForRect(item, procedural, rect) {
     const bw = extraRes.ok && Array.isArray(extraRes.value) && extraRes.value.length >= 4
       ? Math.max(0, finiteNumber(extraRes.value[3]) ?? 0) : 0;
     return { ...item, kind: 10, extra: [effectiveFrom, cx, cy, bw] };
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return null;
   }
 }
@@ -2614,7 +2626,8 @@ export function applyKernelBackgroundGeometryToPlan(plan, opts = {}) {
         texturePages: [...pageSet].sort((a, b) => a - b),
       },
     };
-  } catch {
+  } catch (error) {
+    rethrowValueCoreAdapterError(error);
     return { changed: false, plan, applied: false, invalid: true, reason: 'exception' };
   }
 }
