@@ -1,7 +1,7 @@
 /**
  * KT15/M68 kernel-only verification: UST1 side-table binary round-trip and
  * style-side-tables-core accessors on the committed ABI 5 unified core
- * (`crates/audit-core/dist-v5/audit_core.wasm`, 291 exports / 288 functions,
+ * (`crates/audit-core/dist-v5/audit_core.wasm`, 322 exports / 321 functions,
  * caps 0x7ffffffe).
  *
  * Every expectation below is computed from CSS / wire-spec semantics and
@@ -122,8 +122,8 @@ const CORE_BYTES = readFileSync(CORE_V5_WASM_URL);
 
 const CORE_ABI_VERSION = 5;
 const CORE_CAPABILITIES = 0x7ffffffe;
-const CORE_EXPORT_COUNT = 298;
-const CORE_FUNCTION_COUNT = 297;
+const CORE_EXPORT_COUNT = 322;
+const CORE_FUNCTION_COUNT = 321;
 const STYLE_KERNEL_ABI_VERSION = 1;
 const STYLE_NAMESPACE_BIT = 0x4;
 const RECORD_WORDS = 128;

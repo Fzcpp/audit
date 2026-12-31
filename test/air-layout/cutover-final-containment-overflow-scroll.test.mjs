@@ -293,9 +293,9 @@ function expectRustLayoutError(fn, code, check) {
 // ---------------------------------------------------------------------------
 // 1. Committed dist-v5 surface pin (exports checked before use).
 // ---------------------------------------------------------------------------
-test('KT12 dist-v5 core: ABI 5, caps 0x7ffffffe, 300 exports, layout namespace present', () => {
+test('KT12 dist-v5 core: ABI 5, caps 0x7ffffffe, 322 exports (321 fn + 1 memory), layout namespace present', () => {
   const names = WebAssembly.Module.exports(WASM_MODULE).map((entry) => entry.name);
-  assert.equal(names.length, 298, 'committed dist-v5 export count');
+  assert.equal(names.length, 322, 'committed dist-v5 export count');
   assert.equal(WebAssembly.Module.imports(WASM_MODULE).length, 0, 'dist-v5 core has zero imports');
   for (const required of [
     'air_core_abi_version',

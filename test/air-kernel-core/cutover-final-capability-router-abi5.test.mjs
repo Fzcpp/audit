@@ -1,8 +1,8 @@
 /**
  * KT13 cutover-final kernel-only verification for capability-router.mjs ABI 5.
  *
- * Exercises the committed `crates/audit-core/dist-v5/audit_core.wasm` (298
- * exports = 297 functions + memory, air_core ABI 5,
+ * Exercises the committed `crates/audit-core/dist-v5/audit_core.wasm` (322
+ * exports = 321 functions + memory, air_core ABI 5,
  * capabilities 0x7ffffffe) directly through:
  *   - the ABI 5 namespace router (`capability-router.mjs`) with the live
  *     wasm `air_core_capabilities()` export and wrong-capability masks;
@@ -326,10 +326,10 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 test('KT13 ABI5: dist-v5 probe exports abi 5 + capabilities 0x7ffffffe and routes all 8 namespaces', () => {
-  assert.equal(Object.keys(REAL_EXPORTS).length, 298);
+  assert.equal(Object.keys(REAL_EXPORTS).length, 322);
   const functions = Object.keys(REAL_EXPORTS).filter((key) => typeof REAL_EXPORTS[key] === 'function');
   assert.equal(functions.length, CORE_FUNCTION_EXPORT_COUNT_V5);
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 297);
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 321);
   assert.equal(REAL_EXPORTS.air_core_abi_version(), 5);
   assert.equal(REAL_EXPORTS.air_core_capabilities(), 0x7ffffffe);
 
@@ -338,7 +338,7 @@ test('KT13 ABI5: dist-v5 probe exports abi 5 + capabilities 0x7ffffffe and route
   assert.equal(mask, CORE_KNOWN_MASK_V5);
   assert.equal(validateCapabilities(mask), 0x7ffffffe);
 
-  const prefixCounts = {"layout":54,"style":77,"render":101,"font":18,"hit":11,"svg":15,"anim":12,"arena":7};
+  const prefixCounts = {"layout":54,"style":101,"render":101,"font":18,"hit":11,"svg":15,"anim":12,"arena":7};
   for (const ns of CORE_NAMESPACES_V5) {
     assert.equal(canUseCore(REAL_EXPORTS, ns), true, `${ns}: live probe advertises the namespace bit`);
     const prefix = { layout: 'air_layout_', style: 'air_style_', render: 'air_render_', font: 'fs_', hit: 'air_hit_', svg: 'air_svg_', anim: 'air_anim_', arena: 'air_arena_' }[ns];

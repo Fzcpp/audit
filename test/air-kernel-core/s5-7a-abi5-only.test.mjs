@@ -1,4 +1,4 @@
-// M483 S5-7a: core ABI 1-4 JS profile retirement. Core ABI 5 (dist-v5, 300
+// M483 S5-7a: core ABI 1-4 JS profile retirement. Core ABI 5 (dist-v5, 322
 // exports / caps 0x7ffffffe) is the only accepted profile across
 // core-loader, capability-router, core-bootstrap, handoff-segments and the
 // air-core-gate tool; the retired ABI 1-4 profile values fail closed with
@@ -76,15 +76,15 @@ test('M483 core-loader: ABI 5 is the default and only profile (CORE_ABI_PROFILES
   assert.equal(CORE_ABI_VERSION_V5, 5);
   assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
   assert.equal(CORE_WASM_RELATIVE_PATH_V5, CORE_WASM_RELATIVE_PATH);
-  assert.equal(CORE_ABI_PROFILES[5].functionExportCount, 297);
+  assert.equal(CORE_ABI_PROFILES[5].functionExportCount, 321);
   assert.equal(CORE_ABI_PROFILES[5].abiVersion, 5);
   assert.equal(CORE_ABI_PROFILES[5].capabilityBits.KNOWN_MASK, 0x7ffffffe);
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 297);
-  assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 297);
-  assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 298);
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 321);
+  assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 321);
+  assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 322);
   assert.equal(CORE_CAPABILITY_BITS_V5.KNOWN_MASK, 0x7ffffffe);
   assert.equal(CORE_NAMESPACE_EXPORTS_V5.layout.length, 54);
-  assert.equal(CORE_NAMESPACE_EXPORTS_V5.style.length, 77);
+  assert.equal(CORE_NAMESPACE_EXPORTS_V5.style.length, 101);
   assert.equal(CORE_NAMESPACE_EXPORTS_V5.render.length, 101);
   assert.equal(CORE_NAMESPACE_EXPORTS_V5.font.length, 18);
   assert.equal(CORE_NAMESPACE_EXPORTS_V5.svg.length, 15);
@@ -141,12 +141,12 @@ test('M483 core-loader: options.abi 1..4 fail closed with typed CORE_LOADER_INVA
   assertLoaderInvalidOptions(() => loadCoreWasm({ wasmBytes: V5_BYTES, abi: '5' }), 'abi "5"');
 });
 
-test('M483 core-loader: committed dist-v5 passes resolution (300 exports / caps 0x7ffffffe)', () => {
+test('M483 core-loader: committed dist-v5 passes resolution (322 exports / caps 0x7ffffffe)', () => {
   const loaded = loadCoreWasm({ wasmBytes: V5_BYTES });
   assert.equal(loaded.exports.air_core_abi_version(), 5);
   assert.equal(loaded.exports.air_core_capabilities(), 0x7ffffffe);
   assert.equal(loaded.capabilities, 0x7ffffffe);
-  assert.ok(Object.keys(loaded.exports).length >= 298);
+  assert.ok(Object.keys(loaded.exports).length >= 322);
 
   const explicit = loadCoreWasm({ wasmBytes: V5_BYTES, abi: 5 });
   assert.equal(explicit.capabilities, 0x7ffffffe);

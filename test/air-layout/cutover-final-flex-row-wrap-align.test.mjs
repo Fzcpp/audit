@@ -1,7 +1,7 @@
 // M60 / KT07: kernel-only verification of flex row wrap layout (justify-content,
 // align-items, align-self, align-content, gaps, margins, padding, grow, order,
 // reverse axes) on the committed unified core
-// `crates/audit-core/dist-v5/audit_core.wasm` (300 exports, core ABI 5,
+// `crates/audit-core/dist-v5/audit_core.wasm` (322 exports, core ABI 5,
 // layout ABI 2, capabilities 0x7ffffffe).
 //
 // Every geometry expectation below is a literal derived from CSS Flexbox /
@@ -1183,7 +1183,7 @@ test('disposed engine rejects further layout passes with AIR_LAYOUT_DISPOSED', (
 test('hygiene: committed dist-v5 surface, LF source, and no JS style oracle imports', () => {
   assert.equal(WebAssembly.Module.imports(wasmModule).length, 0, 'wasm has no host imports');
   const exportNames = WebAssembly.Module.exports(wasmModule).map((entry) => entry.name);
-  assert.equal(exportNames.length, 298, 'dist-v5 export count');
+  assert.equal(exportNames.length, 322, 'dist-v5 export count');
   assert.ok(
     exportNames.some((name) => name.startsWith('air_style_extras_')),
     'M591 extras exports are present on the committed dist-v5 surface',
