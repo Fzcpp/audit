@@ -1241,15 +1241,15 @@ test('KT01 T2b: fault-injected export wrappers produce typed errors and never si
 });
 
 test('KT01 T2c: hygiene — committed dist-v5 surface, manifest integrity, determinism, LF, no retired imports', () => {
-  // Committed unified core surface after M591: 297 functions + memory + __data_end + __heap_base = 300
-  // exports, zero imports; M591 air_style_extras_* exports are present.
+  // Committed unified core surface: 321 functions + memory = 322 exports,
+  // zero globals, zero imports; M591 air_style_extras_* exports are present.
   assert.equal(WebAssembly.Module.imports(WASM_MODULE).length, 0, 'dist-v5 has 0 imports');
   const names = WebAssembly.Module.exports(WASM_MODULE).map((entry) => entry.name);
-  assert.equal(names.length, 298, '298 total exports');
+  assert.equal(names.length, 322, '322 total exports');
   assert.equal(
-    names.filter((name) => !['memory', '__data_end', '__heap_base'].includes(name)).length,
-    297,
-    '297 functions',
+    names.filter((name) => name !== 'memory').length,
+    321,
+    '321 functions',
   );
   assert.equal(names.filter((name) => name.startsWith('air_style_extras_')).length, 4, 'M591 extras exports present');
   for (const required of [
