@@ -102,11 +102,41 @@ import {
   getStyleRecordV2Interner,
 } from '../air-contracts/style-side-tables-core.mjs';
 import {
-  resolveClipPath,
-  serializeAnimationShorthand,
-  serializeTransitionShorthand,
-} from '../air-style/values.mjs';
+  VALUE_CORE_ADAPTER_ERROR,
+  ValueCoreAdapterError,
+  resolveValueCoreAdapter,
+} from '../air-style/value-core-adapter.mjs';
 import { parseFontFamilyList as parseCssFontFamilyList } from '../air-font-stack/index.mjs';
+
+// M164: clip-path geometry and animation/transition shorthand serialization are
+// kernel-only through the bound value-core adapter (null for invalid input,
+// decoded value otherwise). An unbound adapter fails closed with a typed
+// ValueCoreAdapterError; kernel faults propagate unchanged.
+function requireValueCoreAdapter(operation) {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      `value core adapter: ${operation} requires a bound value core adapter (no JS fallback)`,
+      VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      { operation, reason: 'value-core-adapter-unbound' },
+    );
+  }
+  return adapter;
+}
+
+function resolveClipPathViaValueCore(shape, box) {
+  if (shape === null || shape === undefined || typeof shape !== 'object') return null;
+  if (box === null || box === undefined || typeof box !== 'object') return null;
+  return requireValueCoreAdapter('resolveClipPath').resolveClipPath(shape, box);
+}
+
+function serializeAnimationShorthandViaValueCore(record) {
+  return requireValueCoreAdapter('serializeAnimationShorthand').serializeAnimationShorthand(record);
+}
+
+function serializeTransitionShorthandViaValueCore(record) {
+  return requireValueCoreAdapter('serializeTransitionShorthand').serializeTransitionShorthand(record);
+}
 
 export const OBJECT_FIT = Object.freeze({
   FILL: 'fill',
@@ -701,11 +731,12 @@ export function v2ClipPathsAgree(v2Shape, legacyShape) {
       parentFontSize: 16,
       rootFontSize: 16,
     };
-    const a = resolveClipPath(v2Shape, box);
-    const b = resolveClipPath(legacyShape, box);
+    const a = resolveClipPathViaValueCore(v2Shape, box);
+    const b = resolveClipPathViaValueCore(legacyShape, box);
     if (!a || !b) return false;
     return v2ClipResolvedEqual(a, b);
-  } catch (_clipCompareError) {
+  } catch (clipCompareError) {
+    if (clipCompareError instanceof ValueCoreAdapterError) throw clipCompareError;
     return false;
   }
 }
@@ -1984,8 +2015,8 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     }
     if (decoded !== null) {
       animationStyleMeta = decoded;
-      animation = decoded.animations.length > 0 ? serializeAnimationShorthand(decoded.animations) : null;
-      transition = decoded.transitions.length > 0 ? serializeTransitionShorthand(decoded.transitions) : null;
+      animation = decoded.animations.length > 0 ? serializeAnimationShorthandViaValueCore(decoded.animations) : null;
+      transition = decoded.transitions.length > 0 ? serializeTransitionShorthandViaValueCore(decoded.transitions) : null;
     }
   }
 
