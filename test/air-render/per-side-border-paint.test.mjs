@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   RenderBatcher,
@@ -24,6 +25,24 @@ import {
   INSTANCE_ATTRIBS,
   RENDER_KIND,
 } from '../../src/air-contracts/instance-layout.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const valueCoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+);
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(createValueCoreAdapter({
+  exports: valueCoreInstance.exports,
+  memory: valueCoreInstance.exports.memory,
+}));
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 const OFF = (name) => INSTANCE_ATTRIBS.find((a) => a.name === name).offsetFloats;
 const OFF_POS = OFF('aPosSize');

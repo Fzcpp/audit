@@ -5,9 +5,9 @@
 // only, so any rev3 row failed `air_anim_sample` with status 6
 // (INVALID_STYLE_ROWS) and a kernel-mode frame with the default transition
 // registry active threw HOST_SAMPLER_KERNEL. Pins:
-//   - the rebuilt standalone anim kernel accepts rev3 rows through the
-//     unified-core adapter contract (fake core probes wrapping the real
-//     standalone wasm) and preserves word 0 / word 126 bit 20 in sampled rows;
+//   - the unified core anim kernel accepts rev3 rows through the adapter
+//     contract (core probe wrapping the real dist-v5 wasm) and preserves word
+//     0 / word 126 bit 20 in sampled rows;
 //   - default transition sampling runs frames on a rev3 row (baseline ->
 //     start -> mid -> settle) with the transition clock active;
 //   - rev4 rows and rev3 reserved bit 21 still fail closed (status 6).
@@ -28,18 +28,20 @@ import {
   STYLE_V2_WORD,
 } from '../../src/air-contracts/style-record-v2.mjs';
 
-const ANIM_WASM = new Uint8Array(
-  readFileSync(new URL('../../crates/audit-anim-kernel/dist/audit_anim_kernel.wasm', import.meta.url)),
+// The anim kernel namespace is part of the committed unified core
+// `crates/audit-core/dist-v5/audit_core.wasm` (Core ABI 5, caps 0x7ffffffe).
+const CORE_WASM = new Uint8Array(
+  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
 );
 
-function standaloneAnimCore() {
-  const instance = new WebAssembly.Instance(new WebAssembly.Module(ANIM_WASM), {});
+function unifiedAnimCore() {
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(CORE_WASM), {});
   const ex = instance.exports;
   const exportsObj = { memory: ex.memory };
   for (const name of ANIM_KERNEL_REQUIRED_EXPORTS) exportsObj[name] = ex[name];
-  exportsObj.air_core_abi_version = () => 3;
-  exportsObj.air_core_capabilities = () => 0x1ffe;
-  return { exports: exportsObj, memory: ex.memory, capabilities: 0x1ffe };
+  exportsObj.air_core_abi_version = ex.air_core_abi_version;
+  exportsObj.air_core_capabilities = ex.air_core_capabilities;
+  return { exports: exportsObj, memory: ex.memory, capabilities: ex.air_core_capabilities() };
 }
 
 const f32Scratch = new Float32Array(1);
@@ -75,7 +77,7 @@ function rev3Row(flags = STYLE_V2_REV3_FLAG.BACKGROUND_CLIP_TEXT_BIT, opacity = 
 }
 
 test('M455 anim kernel + host sampler accept rev3 rows and preserve word 0 / bit 20', () => {
-  const core = standaloneAnimCore();
+  const core = unifiedAnimCore();
   const sampler = createHostAnimationSampler({ core });
   try {
     const node = { nodeId: 7, nodeType: 1 };
@@ -102,7 +104,7 @@ test('M455 anim kernel + host sampler accept rev3 rows and preserve word 0 / bit
 });
 
 test('M455 default transition frames run on a rev3 row (baseline -> start -> mid -> settle)', () => {
-  const core = standaloneAnimCore();
+  const core = unifiedAnimCore();
   const sampler = createHostAnimationSampler({ core });
   try {
     const node = { nodeId: 11, nodeType: 1 };
@@ -141,7 +143,7 @@ test('M455 default transition frames run on a rev3 row (baseline -> start -> mid
 });
 
 test('M455 rev4 rows and rev3 reserved bit 21 still fail closed through the sampler', () => {
-  const core = standaloneAnimCore();
+  const core = unifiedAnimCore();
   const sampler = createHostAnimationSampler({ core });
   try {
     const node = { nodeId: 3, nodeType: 1 };

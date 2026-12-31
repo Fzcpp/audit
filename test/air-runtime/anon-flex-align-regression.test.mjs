@@ -6,12 +6,62 @@
 // from the grandparent content width (880) while the emit origin was the item's
 // own x (91), and host-aligned line offsets (glyph.x already includes the
 // text-align centering against the align width) were applied a second time.
-// Pure Node; no Chrome.
+// Kernel-only (renderPlanMode 'kernel', dist-v5 unified core + StyleRecord v2
+// rows). Pure Node; no Chrome.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  createSideTables,
+  STYLE_V2_PAINT_WORD,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+
+const V5_WASM = new Uint8Array(
+  readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+);
+const V5_CORE = (() => {
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(V5_WASM), {});
+  return { exports: instance.exports, memory: instance.exports.memory };
+})();
+
+function f32Bits(value) {
+  return new Uint32Array(new Float32Array([value]).buffer)[0] >>> 0;
+}
+
+function styleRow(fields, color = [1, 1, 1, 1]) {
+  const row = encodeStyleRecordV2(fields);
+  row[STYLE_V2_PAINT_WORD.COLOR_R] = f32Bits(color[0]);
+  row[STYLE_V2_PAINT_WORD.COLOR_G] = f32Bits(color[1]);
+  row[STYLE_V2_PAINT_WORD.COLOR_B] = f32Bits(color[2]);
+  row[STYLE_V2_PAINT_WORD.COLOR_A] = f32Bits(color[3]);
+  return row;
+}
+
+function v2Resolver(rows) {
+  const sideTables = createSideTables();
+  const recomputedNodes = [...rows.keys()];
+  const resolved = () => ({
+    styles: null,
+    stylesV2: rows,
+    sideTables: null,
+    sideTablesV2: sideTables,
+    recomputedNodes,
+    recomputedCount: recomputedNodes.length,
+    cacheHitCount: 0,
+    nodeErrors: [],
+  });
+  return {
+    styleOf: (node) => rows.get(node) || null,
+    resolveTree: () => resolved(),
+    resolveDirty: () => resolved(),
+    getStyleRecordV2: (node, pseudo) => (pseudo === undefined || pseudo === null ? rows.get(node) || null : null),
+    getStyleRecordV2SideTables: () => sideTables,
+  };
+}
 
 // --- minimal atlas + font engine mirroring the M514 contract used by
 // runtime.test.mjs (createMc514Like* shapes), self-contained for this file. ---
@@ -108,6 +158,7 @@ function layoutTextHonest(options) {
 function createFontEngine(atlas, log) {
   return {
     atlas,
+    font: { family: 'Arial', weight: 400, style: 'normal', sizePx: 20 },
     layoutText(options) {
       log.layoutCalls.push(options);
       return layoutTextHonest(options);
@@ -173,14 +224,14 @@ function makeScene({ parentContentW }) {
   eyebrow.parentNode = wrapper;
   wrapper.parentNode = root;
 
-  const centerStyle = {
-    color: [1, 1, 1, 1], fontFamily: 'Arial', fontSize: 20, lineHeight: 24,
-    textAlign: 'center', display: 'flex',
-  };
-  const styles = new Map([
-    [root, {}],
-    [wrapper, {}],
-    [eyebrow, centerStyle],
+  const rows = new Map([
+    [root, styleRow({ display: 'block' })],
+    [wrapper, styleRow({ display: 'block' })],
+    [bar, styleRow({ display: 'block' })],
+    [eyebrow, styleRow({
+      display: 'flex', flexDirection: 'row', textAlign: 'center',
+      fontSize: 20, lineHeight: 24,
+    })],
   ]);
   const boxes = new Map([
     [root, { x: 0, y: 0, w: 880, h: 400, contentX: 0, contentY: 0, contentW: 880, contentH: 400 }],
@@ -209,13 +260,10 @@ function makeScene({ parentContentW }) {
   const fontEngine = createFontEngine(atlas, log);
   const frames = [];
   const runtime = createAirRuntime({
-    renderPlanMode: 'js',
-    styleResolver: {
-      resolveTree: () => ({ styles, sideTables: { fontFamilies: ['Arial'] } }),
-      resolveNode: (node) => (node.nodeType === 3 ? styles.get(node.parentNode) || null : styles.get(node) || null),
-    },
+    unifiedCore: V5_CORE,
+    styleResolver: v2Resolver(rows),
     layoutEngine: {
-      layoutTree: () => ({ nodes: boxes }),
+      layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null }),
       layoutOf: (n) => boxes.get(n) || null,
     },
     fontEngine,
@@ -256,8 +304,10 @@ test('M994: anonymous flex item text aligns/wraps in its own box, not the 880px 
   const minX = Math.min(...rects.map((r) => r[0]));
   const maxX = Math.max(...rects.map((r) => r[0] + r[2]));
   // Centered inside [91, 318.2]: content 200px -> offset (227.2-200)/2 = 13.6.
-  assert.ok(Math.abs(minX - (91 + 13.6)) <= 1e-6, `first glyph at 104.6, got ${minX}`);
-  assert.ok(Math.abs(maxX - (91 + 13.6 + 200)) <= 1e-6, `last glyph right edge at 304.6, got ${maxX}`);
+  // The kernel plan packs rect coordinates as f32, so pin the exact f32
+  // representation of the expected geometry.
+  assert.equal(minX, Math.fround(91 + 13.6), `first glyph at f32(104.6), got ${minX}`);
+  assert.equal(maxX, Math.fround(91 + 13.6 + 200), `last glyph right edge at f32(304.6), got ${maxX}`);
   // The M967 symptom: glyphs centered around x≈530 (shifted +325px right).
   const center = (minX + maxX) / 2;
   assert.ok(center < 320, `glyph center ${center} must stay inside the item box, not shift toward 530`);
@@ -279,7 +329,7 @@ test('M994: text whose parent is a flex container uses its own layout box even w
   const rects = glyphRects(scene.frames);
   assert.equal(rects.length, 20);
   const minX = Math.min(...rects.map((r) => r[0]));
-  assert.ok(Math.abs(minX - 104.6) <= 1e-6, `first glyph at 104.6, got ${minX}`);
+  assert.equal(minX, Math.fround(104.6), `first glyph at f32(104.6), got ${minX}`);
 });
 
 test('M994: host-aligned lines (glyph.x already offset) are emitted exactly once — no second textAlign centering', () => {
@@ -297,14 +347,14 @@ test('M994: host-aligned lines (glyph.x already offset) are emitted exactly once
   assert.ok(Math.abs(firstLine.glyphs[0].x - 13.6) <= 1e-6,
     `host layout already centered the line: first glyph.x = 13.6, got ${firstLine.glyphs[0].x}`);
   const rects = glyphRects(scene.frames);
-  assert.ok(Math.abs(rects[0][0] - 104.6) <= 1e-6,
-    `painted first glyph = origin 91 + host offset 13.6 (once) = 104.6, got ${rects[0][0]}`);
+  assert.equal(rects[0][0], Math.fround(104.6),
+    `painted first glyph = origin 91 + host offset 13.6 (once) = f32(104.6), got ${rects[0][0]}`);
 });
 
 test('M994: plain block text (no flex parent, no wrap on the text itself) keeps container-width behavior', () => {
   // Guard: a normal paragraph inside an 880px block container, text node box
-  // spanning the full container width (the js-layout block text box). The fix
-  // must not narrow it: maxWidth/width stay 880 and glyphs center in 880.
+  // spanning the full container width. The fix must not narrow it:
+  // maxWidth/width stay 880 and glyphs center in 880.
   const text20 = 'ABCDEFGHIJ0123456789';
   const textNode = { nodeType: 3, nodeId: 302, textContent: text20 };
   const para = { nodeId: 301, tagName: 'P', childNodes: [textNode] };
@@ -313,18 +363,19 @@ test('M994: plain block text (no flex parent, no wrap on the text itself) keeps 
   textNode.parentNode = para;
   para.parentNode = wrapper;
   wrapper.parentNode = root;
-  const paraStyle = {
-    color: [1, 1, 1, 1], fontFamily: 'Arial', fontSize: 20, lineHeight: 24,
-    textAlign: 'center', display: 'block',
-  };
-  const styles = new Map([[root, {}], [wrapper, {}], [para, paraStyle]]);
+  const rows = new Map([
+    [root, styleRow({ display: 'block' })],
+    [wrapper, styleRow({ display: 'block' })],
+    [para, styleRow({
+      display: 'block', textAlign: 'center', fontSize: 20, lineHeight: 24,
+    })],
+  ]);
   const boxes = new Map([
     [root, { x: 0, y: 0, w: 880, h: 400, contentX: 0, contentY: 0, contentW: 880, contentH: 400 }],
     [wrapper, { x: 0, y: 0, w: 880, h: 400, contentX: 0, contentY: 0, contentW: 880, contentH: 400 }],
     [para, { x: 0, y: 100, w: 880, h: 24, contentX: 0, contentY: 100, contentW: 880, contentH: 24 }],
-    // Block text box spans the container (js-layout behavior for a lone
-    // centered line: box w = measured/aligned width *or* container width;
-    // here the full 880 so own-box and container readings coincide).
+    // Block text box spans the container (lone centered line: box w = full
+    // 880 so own-box and container readings coincide).
     [textNode, { x: 0, y: 100, w: 880, h: 24, contentX: 0, contentY: 100, contentW: 880, contentH: 24 }],
   ]);
   const atlasGlyphs = {};
@@ -339,12 +390,9 @@ test('M994: plain block text (no flex parent, no wrap on the text itself) keeps 
   const fontEngine = createFontEngine(atlas, log);
   const frames = [];
   const runtime = createAirRuntime({
-    renderPlanMode: 'js',
-    styleResolver: {
-      resolveTree: () => ({ styles, sideTables: { fontFamilies: ['Arial'] } }),
-      resolveNode: (node) => (node.nodeType === 3 ? styles.get(node.parentNode) || null : styles.get(node) || null),
-    },
-    layoutEngine: { layoutTree: () => ({ nodes: boxes }), layoutOf: (n) => boxes.get(n) || null },
+    unifiedCore: V5_CORE,
+    styleResolver: v2Resolver(rows),
+    layoutEngine: { layoutTree: () => ({ layoutOf: (n) => boxes.get(n) || null }), layoutOf: (n) => boxes.get(n) || null },
     fontEngine,
     measureText: (text) => ({ width: [...text].length * 10, height: 24 }),
     renderer: {

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   RenderBatcher,
@@ -27,6 +28,24 @@ import {
   RENDER_KIND,
 } from '../../src/air-contracts/instance-layout.mjs';
 import { INSTANCE_FLAGS } from '../../src/air-render/shaders.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const valueCoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)))),
+  {},
+);
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(createValueCoreAdapter({
+  exports: valueCoreInstance.exports,
+  memory: valueCoreInstance.exports.memory,
+}));
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 const OFF_POS = INSTANCE_ATTRIBS.find((a) => a.name === 'aPosSize').offsetFloats;
 const OFF_COLOR = INSTANCE_ATTRIBS.find((a) => a.name === 'aColor').offsetFloats;
@@ -388,22 +407,25 @@ test('M923 shadow strings: CSS forms parse; malformed strings never throw and dr
   assert.deepEqual(parseTextShadowString('none'), []);
   assert.deepEqual(parseTextShadowString(''), []);
   assert.deepEqual(parseTextShadowString('   '), []);
+  // The value-core kernel returns f32 color channels; pin the exact f32
+  // representation (Math.fround) so no rounding slack is introduced.
+  const f32 = Math.fround;
   assert.deepEqual(
     parseTextShadowString('0 0 18px rgba(255, 176, 58, .3)'),
-    [{ x: 0, y: 0, blur: 18, color: [1, 176 / 255, 58 / 255, 0.3] }],
+    [{ x: 0, y: 0, blur: 18, color: [1, f32(176 / 255), f32(58 / 255), f32(0.3)] }],
     'brick .lead glow (M918)',
   );
   assert.deepEqual(
     parseTextShadowString('0 0 28px rgba(255, 207, 92, .34), 0 4px 0 rgba(0, 0, 0, .24)'),
     [
-      { x: 0, y: 0, blur: 28, color: [1, 207 / 255, 92 / 255, 0.34] },
-      { x: 0, y: 4, blur: 0, color: [0, 0, 0, 0.24] },
+      { x: 0, y: 0, blur: 28, color: [1, f32(207 / 255), f32(92 / 255), f32(0.34)] },
+      { x: 0, y: 4, blur: 0, color: [0, 0, 0, f32(0.24)] },
     ],
     'multi-layer fruit title string splits on top-level commas only',
   );
   assert.deepEqual(
     parseTextShadowString('rgba(255, 0, 0, .5) 2px 3px 4px'),
-    [{ x: 2, y: 3, blur: 4, color: [1, 0, 0, 0.5] }],
+    [{ x: 2, y: 3, blur: 4, color: [1, 0, 0, f32(0.5)] }],
     'color-first form',
   );
   assert.deepEqual(
@@ -413,13 +435,13 @@ test('M923 shadow strings: CSS forms parse; malformed strings never throw and dr
   );
   assert.deepEqual(
     parseTextShadowString('0 12px 42px rgba(0, 0, 0, .52)'),
-    [{ x: 0, y: 12, blur: 42, color: [0, 0, 0, 0.52] }],
+    [{ x: 0, y: 12, blur: 42, color: [0, 0, 0, f32(0.52)] }],
     'fruit .title-solid offset shadow',
   );
   // Object/tuple forms with string lengths parse as px.
   assert.deepEqual(
     normalizeTextShadowLayers([{ x: '0px', y: '12px', blur: '42px', color: 'rgba(0,0,0,.52)' }]),
-    [{ x: 0, y: 12, blur: 42, color: [0, 0, 0, 0.52] }],
+    [{ x: 0, y: 12, blur: 42, color: [0, 0, 0, f32(0.52)] }],
     'string lengths in object form',
   );
   assert.deepEqual(
