@@ -6640,7 +6640,15 @@ fn resolve_filter_length(len: &Length, ctx: &LengthCtx, allow_negative: bool) ->
             }
             resolve_length(len, ctx)?
         }
-        LenUnit::Vw | LenUnit::Vh | LenUnit::Percent => return None,
+        LenUnit::Vw | LenUnit::Vh => {
+            // JS gates literal vw/vh filter lengths on a usable viewport
+            // (finite width/height >= 0; a 0x0 viewport resolves to 0px).
+            if !ctx.has_usable_viewport() {
+                return None;
+            }
+            resolve_length(len, ctx)?
+        }
+        LenUnit::Percent => return None,
         _ => return None,
     };
     if !px.is_finite() {
@@ -7514,6 +7522,61 @@ mod tests {
         let chain = parse_filter_list("blur(4px) brightness(120%)", Color::BLACK, &c).unwrap();
         assert_eq!(chain.len(), 2);
         assert_eq!(chain[0].type_name(), "blur");
+    }
+
+    #[test]
+    fn filter_viewport_lengths() {
+        let c = ctx();
+        let blur = |text: &str, ctx: &LengthCtx| match parse_filter_list(text, Color::BLACK, ctx) {
+            Some(steps) => match steps.as_slice() {
+                [FilterStep::Blur { value }] => Some(*value),
+                _ => panic!("expected one blur step for {text}"),
+            },
+            None => None,
+        };
+        // vw/vh resolve against ctx viewport (1000x800) like JS resolveLength.
+        assert_eq!(blur("blur(2vw)", &c), Some(20.0));
+        assert_eq!(blur("blur(2vh)", &c), Some(16.0));
+        assert_eq!(blur("blur(3.5vh)", &c), Some(28.0));
+        assert!(parse_filter_list("blur(2vw) brightness(120%)", Color::BLACK, &c).is_some());
+        // Negative blur is disallowed; negative drop-shadow offsets are allowed.
+        assert_eq!(blur("blur(-2vw)", &c), None);
+        match parse_filter_list("drop-shadow(2vw -1vh 4px rgb(0, 0, 0, 0.5))", Color::BLACK, &c) {
+            Some(steps) => match steps.as_slice() {
+                [FilterStep::DropShadow {
+                    offset_x,
+                    offset_y,
+                    blur: b,
+                    ..
+                }] => {
+                    assert_eq!(*offset_x, 20.0);
+                    assert_eq!(*offset_y, -8.0);
+                    assert_eq!(*b, 4.0);
+                }
+                _ => panic!("expected one drop-shadow step"),
+            },
+            None => panic!("drop-shadow vw/vh should resolve"),
+        }
+        assert!(parse_filter_list("drop-shadow(2vw -1vh -4px)", Color::BLACK, &c).is_none());
+        // Percent filter lengths stay rejected (oracle rejects len.unit === '%').
+        assert_eq!(blur("blur(10%)", &c), None);
+        assert!(parse_filter_list("drop-shadow(10% 0 2px)", Color::BLACK, &c).is_none());
+        assert!(parse_filter_list("drop-shadow(2px 10% 2px)", Color::BLACK, &c).is_none());
+        // Missing (NaN) or negative viewport dims fail closed.
+        let missing_vp = LengthCtx::new(16.0, 16.0, f64::NAN, f64::NAN);
+        assert_eq!(blur("blur(2vw)", &missing_vp), None);
+        assert_eq!(blur("blur(2vh)", &missing_vp), None);
+        let nan_h = LengthCtx::new(16.0, 16.0, 800.0, f64::NAN);
+        assert_eq!(blur("blur(2vw)", &nan_h), None);
+        assert_eq!(blur("blur(2vh)", &nan_h), None);
+        let negative_vp = LengthCtx::new(16.0, 16.0, -1.0, 600.0);
+        assert_eq!(blur("blur(2vw)", &negative_vp), None);
+        assert_eq!(blur("blur(2vh)", &negative_vp), None);
+        // A 0x0 viewport is usable and resolves to 0px (JS parity).
+        let zero_vp = LengthCtx::new(16.0, 16.0, 0.0, 0.0);
+        assert_eq!(blur("blur(2vw)", &zero_vp), Some(0.0));
+        assert_eq!(blur("blur(2vh)", &zero_vp), Some(0.0));
+        assert_eq!(blur("blur(-2vw)", &zero_vp), Some(0.0));
     }
 
     #[test]

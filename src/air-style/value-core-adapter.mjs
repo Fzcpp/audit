@@ -79,9 +79,10 @@
  *   contract; parseColor also accepts a CSS string (resolved through the
  *   kernel, no JS parser). Without a usable filter viewport (`width >= 0` and
  *   `height >= 0`) the kernel fails closed on viewport-dependent filter
- *   lengths, matching the oracle. Literal `vw` / `vh` filter lengths are not
- *   supported by the kernel (they yield null) while the oracle resolves them
- *   when a usable viewport is supplied; `calc()` with `vw` / `vh` works.
+ *   lengths, matching the oracle. Literal `vw` / `vh` filter lengths resolve
+ *   against the `lengthCtx` viewport when a usable viewport is supplied and
+ *   fail closed (null) without one; percent filter lengths are rejected like
+ *   the oracle.
  *
  * Pure ESM + WebAssembly only: no host built-in module imports, no host page
  * globals, no dynamic code generation, LF endings.

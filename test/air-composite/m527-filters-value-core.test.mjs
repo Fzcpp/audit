@@ -19,9 +19,10 @@
 //     status 11 raises a typed ValueCoreAdapterError out of parseCssFilter
 //     instead of being swallowed into invalid-token warnings.
 //
-// Known kernel boundary (tracked separately, no JS fallback here): literal
-// `vw` / `vh` filter lengths return null from the kernel while the oracle
-// resolves them when a usable viewport is supplied; `calc()` with vw/vh works.
+// Known kernel boundary (closed by M530): literal `vw` / `vh` filter lengths
+// resolve through the kernel when a usable viewport is supplied and fail
+// closed (null) without one; percent filter lengths stay rejected.
+// `calc()` with vw/vh also works.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -323,18 +324,63 @@ test('M527 fail-closed: kernel status 11 (out-of-bounds) propagates ValueCoreAda
   }
 });
 
-test('M527 known kernel boundary: literal vw/vh lengths return null in the kernel, calc(vw/vh) resolves', () => {
+test('M530 literal vw/vh filter lengths resolve with a usable viewport and fail closed without one', () => {
   const options = { lengthCtx: { viewport: { width: 800, height: 600 } } };
   const restore = bindProvider(realBinding);
   try {
     const literal = parseCssFilter('blur(2vw)', options);
-    assert.equal(literal.supported, false, 'kernel rejects literal vw filter length (known boundary)');
-    assert.deepEqual(literal.unsupported, ['blur']);
-    assert.deepEqual(literal.warnings, ["blur: invalid filter function 'blur(2vw)'"]);
+    assert.equal(literal.supported, true, 'kernel resolves literal vw filter length');
+    assert.ok(approxEqual(literal.blurPx, 16), `blur(2vw) = 16px, got ${literal.blurPx}`);
+    assert.deepEqual(literal.unsupported, []);
+    assert.deepEqual(literal.warnings, []);
+
+    const vh = parseCssFilter('blur(2vh)', options);
+    assert.equal(vh.supported, true, 'kernel resolves literal vh filter length');
+    assert.ok(approxEqual(vh.blurPx, 12), `blur(2vh) = 12px, got ${vh.blurPx}`);
+
+    const narrow = parseCssFilter('blur(2vw)', { lengthCtx: { viewport: { width: 375, height: 812 } } });
+    assert.equal(narrow.supported, true);
+    assert.ok(approxEqual(narrow.blurPx, 7.5), `blur(2vw)@375 = 7.5px, got ${narrow.blurPx}`);
 
     const calc = parseCssFilter('blur(calc(2vw))', options);
     assert.equal(calc.supported, true, 'calc(vw) resolves in the kernel');
     assert.ok(approxEqual(calc.blurPx, 16), `calc(2vw) = 16px, got ${calc.blurPx}`);
+
+    // drop-shadow vw/vh offsets resolve, negative offsets are allowed, a
+    // negative blur radius is rejected, and percent lengths stay rejected.
+    const shadow = parseCssFilter('drop-shadow(2vw -1vh 4px rgb(0,0,0,0.5))', options);
+    assert.equal(shadow.supported, true, 'drop-shadow vw/vh offsets resolve');
+    assert.deepEqual(shadow.unsupported, []);
+
+    const negative = parseCssFilter('drop-shadow(-2vw 1vh 4px rgb(0,0,0,0.5))', options);
+    assert.equal(negative.supported, true, 'negative drop-shadow offsets are allowed');
+
+    const negativeBlur = parseCssFilter('drop-shadow(2vw 1vh -4px rgb(0,0,0,0.5))', options);
+    assert.equal(negativeBlur.supported, false, 'negative drop-shadow blur is rejected');
+
+    const percent = parseCssFilter('blur(10%)', options);
+    assert.equal(percent.supported, false, 'percent filter length stays rejected');
+    assert.deepEqual(percent.unsupported, ['blur']);
+    assert.deepEqual(percent.warnings, ["blur: invalid filter function 'blur(10%)'"]);
+
+    const percentShadow = parseCssFilter('drop-shadow(10%, 0, 2px)', options);
+    assert.equal(percentShadow.supported, false, 'percent drop-shadow length stays rejected');
+
+    // Missing / unusable viewport fails closed.
+    const noCtx = parseCssFilter('blur(2vw)');
+    assert.equal(noCtx.supported, false, 'missing lengthCtx fails closed');
+    assert.deepEqual(noCtx.unsupported, ['blur']);
+
+    const noViewport = parseCssFilter('blur(2vw)', { lengthCtx: {} });
+    assert.equal(noViewport.supported, false, 'lengthCtx without viewport fails closed');
+
+    const negativeVp = parseCssFilter('blur(2vw)', { lengthCtx: { viewport: { width: -1, height: 600 } } });
+    assert.equal(negativeVp.supported, false, 'negative viewport fails closed');
+
+    // A 0x0 viewport is usable and resolves to 0px (JS parity).
+    const zeroVp = parseCssFilter('blur(2vw)', { lengthCtx: { viewport: { width: 0, height: 0 } } });
+    assert.equal(zeroVp.supported, true, '0x0 viewport is usable');
+    assert.equal(zeroVp.blurPx, 0, '0x0 viewport resolves 2vw to 0px');
   } finally {
     restore();
   }
