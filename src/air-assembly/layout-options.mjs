@@ -1150,7 +1150,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       try {
         const record = resolver.resolveNode(node, { viewport: resolveViewport(viewport) });
         if (record) {
-          const resolved = fontSizeOfRecord(record);
+          const resolved = fontSizeOfRecord(v2RecordOf(node, undefined, record));
           if (resolved !== undefined) fontSize = resolved;
         }
       } catch (_fontSizeError) {
@@ -2181,6 +2181,45 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // lineHeightPx (px / unitless folded against the row's own font-size),
   // letterSpacing / fontWeight (paint f32 words), textAlign / whiteSpace
   // (v2 enum words). A v1 80-word record yields nothing (fail-closed).
+  // M483 S5-7a: the 128-word StyleRecord v2 row is the only record channel.
+  // Prefer the resolver's dedicated v2 accessor (the production resolver keeps
+  // the v2 row on the side entry and exposes it via getStyleRecordV2), and
+  // accept a v2-shaped resolveNode/resolvePseudo result when the resolver
+  // returns v2 rows directly (kernel resolver). A v1 80-word record yields
+  // null (fail-closed: no v1 slot is ever read).
+  function v2RecordOf(node, pseudoElement, record) {
+    if (hasResolver && typeof resolver.getStyleRecordV2 === 'function') {
+      try {
+        const words = resolver.getStyleRecordV2(node, pseudoElement === undefined ? null : pseudoElement);
+        if (words && typeof words.length === 'number' && words.length >= STYLE_RECORD_V2_STRIDE_WORDS) return words;
+      } catch (_v2RecordError) {
+        // fall through to the record argument
+      }
+    }
+    return isStyleRecordV2Row(record) ? record : null;
+  }
+
+  // Resolver side entries carry the emitted 128-word row on `styleRecordV2`
+  // (production resolver) or as the v2 `record` (kernel resolver). Ancestor
+  // walks read that row; a v1 80-word record yields null (fail-closed).
+  function entryV2Row(entry) {
+    if (!entry || typeof entry !== 'object') return null;
+    let row;
+    try {
+      row = entry.styleRecordV2;
+    } catch (_entryRowError) {
+      row = null;
+    }
+    if (isStyleRecordV2Row(row)) return row;
+    let rec;
+    try {
+      rec = entry.record;
+    } catch (_entryRecError) {
+      rec = null;
+    }
+    return isStyleRecordV2Row(rec) ? rec : null;
+  }
+
   function textStyleFieldsFromRecord(record, out = {}, onlyUndefined = false) {
     const put = (key, value) => {
       if (value === undefined) return;
@@ -2613,11 +2652,12 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       // `0` survives (never `||`-defaulted to 16); invalid values are
       // omitted so consumers' 16px default applies only when font-size
       // is genuinely absent.
+      const v2Record = v2RecordOf(targetNode, pseudoElement, record);
       let fontSize;
       if (accessorRaw) {
         fontSize = fontSizeToPx(rawField(accessorRaw, 'fontSize', 'font-size'), parentFontSize, rootFontSize);
       }
-      if (fontSize === undefined) fontSize = fontSizeOfRecord(record);
+      if (fontSize === undefined) fontSize = fontSizeOfRecord(v2Record);
       if (fontSize === undefined && entry) {
         fontSize = fontSizeToPx(safeTextField(() => entry.fontSize), parentFontSize, rootFontSize);
       }
@@ -2688,7 +2728,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       // past it did (grandparent 5px/7px replaced the declaring
       // ancestor's 2px/undefined for deeper descendants).
       const slotOrUndefined = (ancestorEntry) => {
-        const words = v2RowWords(ancestorEntry.record);
+        const words = v2RowWords(entryV2Row(ancestorEntry));
         if (!words) return undefined;
         const value = readV2F32Word(words, STYLE_V2_PAINT_WORD.LETTER_SPACING);
         return Number.isFinite(value) ? value : undefined;
@@ -2759,7 +2799,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       // slot is a valid computed-px fallback whenever the adapter parser
       // cannot resolve the raw declaration.
       const lineHeightSlotOf = (ancestorEntry) => {
-        const px = v2LineHeightPxOfRow(ancestorEntry.record, v2FontSizeOfRow(ancestorEntry.record));
+        const row = entryV2Row(ancestorEntry);
+        const px = v2LineHeightPxOfRow(row, v2FontSizeOfRow(row));
         return px !== undefined && px >= 0 ? px : undefined;
       };
       const inheritedLineHeightPx = (childFs) => {
@@ -2824,10 +2865,11 @@ export function createResolverLayoutHooks(resolver, options = {}) {
               : inheritedLineHeightPx(fontSize);
           if (inherited !== undefined) out[targetKey] = inherited;
           else if (parentEntry) {
-            const words = v2RowWords(parentEntry.record);
+            const parentRow = entryV2Row(parentEntry);
+            const words = v2RowWords(parentRow);
             if (words) {
               if (prop === 'line-height') {
-                const px = v2LineHeightPxOfRow(parentEntry.record, v2FontSizeOfRow(parentEntry.record));
+                const px = v2LineHeightPxOfRow(parentRow, v2FontSizeOfRow(parentRow));
                 if (px !== undefined) out[targetKey] = px;
               } else {
                 const value = readV2F32Word(words, STYLE_V2_PAINT_WORD.LETTER_SPACING);
@@ -3044,8 +3086,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
           }
         }
       }
-      if (record && typeof record === 'object') {
-        textStyleFieldsFromRecord(record, out, true);
+      if (v2Record) {
+        textStyleFieldsFromRecord(v2Record, out, true);
       }
 
       // Side channels without StyleRecord slots: M240 reads the resolver
