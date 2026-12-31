@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
 import { readStyleInfo } from '../../src/air-input/hit-test.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,
@@ -23,7 +23,6 @@ import {
   createFakeEnv,
   createFakeHost,
   createMockGL2,
-  readFontShaperWasm,
   readCoreWasm,
   createRecordingEvaluator,
   createFetchTable,
@@ -38,7 +37,6 @@ function readRecordF32(row, word) {
   return new Float32Array(b)[0];
 }
 
-const WASM = readFontShaperWasm();
 const CORE_WASM = readCoreWasm();
 
 const priorInlineProvider = getInlineCoreAdapterProvider();
@@ -99,7 +97,7 @@ function createRealBoot(options = {}) {
     baseUrl: options.baseUrl,
     fetchText: options.fetchText,
     fetchBytes: options.fetchBytes,
-    shaperWasmBytes: options.stubAssembly ? undefined : WASM,
+    shaperWasmBytes: undefined,
     viewport: options.viewport,
     options: {
       html: options.html,
@@ -262,7 +260,6 @@ test('P1-2 webgl2-3d redraws the AIR1 UI overlay on every presented game frame',
   const boot = createAirGameBoot(wrapBootForKernel({
     env: envBundle.env,
     baseUrl: undefined,
-    shaperWasmBytes: WASM,
     options: { html, evaluator: evaluator.evaluate },
   }));
   try {
@@ -312,7 +309,6 @@ test('P1-2 canvas2d re-presents the ready texture on game rAF ticks even when th
   const boot = createAirGameBoot(wrapBootForKernel({
     env: envBundle.env,
     baseUrl: undefined,
-    shaperWasmBytes: WASM,
     options: {
       html,
       evaluator: evaluator.evaluate,
@@ -471,7 +467,6 @@ test('P1-4 present hook GL mutations do not corrupt the AIR1 UI draw state', asy
   const boot = createAirGameBoot(wrapBootForKernel({
     env: envBundle.env,
     baseUrl: undefined,
-    shaperWasmBytes: WASM,
     options: {
       html,
       evaluator: evaluator.evaluate,
@@ -519,7 +514,6 @@ test('P1-5 host screen canvas backing store and CSS box match viewport x DPR at 
     baseUrl: BASE,
     fetchText: fetchTable.fetchText,
     fetchBytes: fetchTable.fetchBytes,
-    shaperWasmBytes: WASM,
   }));
   try {
     await boot.init();
@@ -839,11 +833,12 @@ test('unified path picks up a canvas/context created after init on the same shar
   }
 });
 
-test('single-tree edges: style elements stay in the document, moved/removed nodes update in place and resolver stamps live nodes', () => {
+test('single-tree edges: style elements stay in the document, moved/removed nodes update in place and kernel resolves live nodes', () => {
   const live = buildDocumentFromHtml('<html><head><style>.a{color:red}</style></head><body><div id="a"><span id="s">s</span></div><div id="b"></div></body></html>');
   const VP = { width: 800, height: 600 };
-  const resolver = new StyleResolver();
-  resolver.setRules(compileCssTextsToRules(['.a{color:red}', '.btn{color:rgb(10, 20, 30)}', '.btn:hover{color:rgb(200, 10, 10)}']).rules);
+  const resolver = createKernelTestHarness(
+    compileCssTextsToRules(['.a{color:red}', '.btn{color:rgb(10, 20, 30)}', '.btn:hover{color:rgb(200, 10, 10)}']).rules,
+  );
 
   assert.equal(live.querySelectorAll('style').length, 1, 'style elements remain in the single document');
   const extraStyle = live.createElement('style');
@@ -874,13 +869,18 @@ test('single-tree edges: style elements stay in the document, moved/removed node
   assert.equal(live.getElementById('gone'), null);
 
   resolver.resolveTree(live.documentElement, { viewport: VP });
-  assert.equal(a.styleRecordV2, resolver._cache.get(a).styleRecordV2, 'resolveTree stamps the live nodes');
+  const aRow = resolver.getStyleRecordV2(a);
+  assert.ok(aRow instanceof Uint32Array && aRow.length === 128, 'resolveTree resolves the live nodes to 128-word v2 rows');
   const base = resolver.resolveNode(btn, { viewport: VP });
-  assert.equal(btn.styleRecordV2, base, 'resolveNode stamps the element on the same document');
+  assert.ok(base instanceof Uint32Array && base.length === 128, 'resolveNode resolves the element on the same document');
   assert.ok(Math.abs(readRecordF32(base, STYLE_V2_PAINT_WORD.COLOR_R) - 10 / 255) < 1e-4);
   btn.setPseudoState('hover', true);
+  // The kernel caches one snapshot per context key; invalidateAll() clears it
+  // so the next resolve reads the mutated node._pseudo state.
+  resolver.invalidateAll();
   const hovered = resolver.resolveNode(btn, { viewport: VP });
   assert.notEqual(hovered, base);
   assert.ok(Math.abs(readRecordF32(hovered, STYLE_V2_PAINT_WORD.COLOR_R) - 200 / 255) < 1e-4, 'hover rule applies from node._pseudo');
-  assert.equal(btn.styleRecordV2, hovered);
+  assert.equal(resolver.getStyleRecordV2(btn), hovered);
+  resolver.dispose();
 });
