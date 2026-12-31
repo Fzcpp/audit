@@ -4,22 +4,15 @@
 //   1. header magic `\0asm` + version 1
 //   2. zero imports (any kind, incl. imported memories/functions/globals/tables)
 //   3. exactly one memory in total (imported + defined), memory32, not shared
-//   4. expected export set: the selected core ABI profile's pinned names in
-//      EXPECTED_EXPORTS (v1: 112 entries / abi 1 / caps 0x7e),
-//      EXPECTED_EXPORTS_V2 (v2: 159 entries / abi 2 / caps 0xffe),
-//      EXPECTED_EXPORTS_V3 (v3: 175 base entries / abi 3 / caps 0x1ffe),
-//      EXPECTED_EXPORTS_V4 (v4: 196 entries = 193 functions + 3 linker / abi 4
-//      / caps 0x7ffe; exact single surface, no optional group) or
-//      EXPECTED_EXPORTS_V5 (v5: 242 entries = 239 functions + 3 linker / abi 5
-//      / caps 0x3fffffe; exact single surface, no optional group),
+//   4. expected export set: the ABI 5 pinned names in EXPECTED_EXPORTS
+//      (242 entries = 239 functions + memory + __data_end + __heap_base /
+//      abi 5 / caps 0x3fffffe; exact single surface, no optional group),
 //      compared by name AND kind; missing / extra / kind-mismatch /
-//      duplicates all fail. M289: under v3 the 3 content-info exports
-//      (`V3_OPTIONAL_EXPORT_GROUP`: air_style_content_count / _len / _ptr)
-//      form an optional additive group — either all 3 are present (178
-//      exports expected) or none are (175 base exports expected); a partial
-//      trio fails closed (`exports-optional-partial`). The presence is
-//      reported separately as `exports.optionalCount` /
-//      `exports.optionalGroupPresent`
+//      duplicates all fail. M483 S5-7a: the ABI 1-4 profiles are retired —
+//      ABI 5 is the only gate profile (or a caller-supplied --expect-file),
+//      and an ABI 1-4 artifact fails closed on missing exports. The report
+//      keeps `exports.optionalCount` / `exports.optionalGroupPresent`
+//      as constant 0 / false for report-shape compatibility.
 //   5. static structure -- a bounded subset of loader validation, see Scope
 //      below: canonical section order (custom sections anywhere; datacount
 //      in its spec slot between element and code); every export index
@@ -125,19 +118,38 @@ function fnEntries(names) {
   return names.map((name) => ({ name, kind: 'function' }));
 }
 
-// The pinned unified-core export surface (112 entries). Composition:
-//   core   2  air_core_abi_version, air_core_capabilities (new, M94)
-//   layout 34 air_layout_*  (crates/audit-layout-kernel/dist, current)
-//   style  15 air_style_*   (crates/audit-style-kernel/dist, current)
-//   render 43 air_render_*  (crates/audit-render-plan-kernel/dist, current, incl. air_render_item_matrix_stride_floats)
-//   font   15 fs_*          (crates/audit-font-shaper/dist, current)
+// The pinned unified-core export surface (ABI 5 / dist-v5: 242 entries =
+// 239 functions + memory + __data_end + __heap_base). Composition:
+//   core   2  air_core_abi_version, air_core_capabilities
+//   arena  7  air_arena_* (handoff registry)
+//   layout 53 air_layout_*  (44 v3 + 5 text-layout-v1 + 4 sticky-v1)
+//   style  33 air_style_*   (20 v4 + 8 selector-parse + 5 selector-query)
+//   render 88 air_render_*  (73 v4 + 4 S2f + 3 S2i + 2 GEOM-1 + 3 COMP-1 + 3 GEOM-2)
+//   font   18 fs_*          (15 + 3 atlas-plan)
+//   hit    11 air_hit_*
+//   svg    15 air_svg_*     (9 + 6 svg-query)
+//   anim   12 air_anim_*
 //   host   3  memory, __data_end, __heap_base
-// The test suite anchors this list to the four committed dist wasm export
-// tables (union + the two air_core_* functions) so any drift turns red.
+//
+// M483 S5-7a: ABI 5 is the only gate profile. The ABI 1-4 expected tables,
+// optional-group handling and per-ABI gate profiles are retired; every gate
+// run validates against this exact surface (or a caller-supplied
+// --expect-file) and an ABI 1-4 artifact fails closed on missing exports.
+// The test suite anchors this list to the committed dist-v5 export table so
+// any drift turns red.
 export const EXPECTED_EXPORTS = Object.freeze([
   ...fnEntries([
     'air_core_abi_version',
     'air_core_capabilities',
+  ]),
+  ...fnEntries([
+    'air_arena_handoff_abi_version',
+    'air_arena_segment_count',
+    'air_arena_segment_desc',
+    'air_arena_segment_ptr',
+    'air_arena_segment_validate',
+    'air_arena_segment_release',
+    'air_arena_segment_epoch',
   ]),
   ...fnEntries([
     'air_layout_abi_version',
@@ -174,6 +186,25 @@ export const EXPECTED_EXPORTS = Object.freeze([
     'air_layout_touched_ranges_ptr',
     'air_layout_touched_stride',
     'air_layout_set_tree_flat_styles',
+    'air_layout_glyphs_count',
+    'air_layout_glyphs_ptr',
+    'air_layout_glyphs_stride',
+    'air_layout_set_text_options',
+    'air_layout_text_out_len',
+    'air_layout_text_out_ptr',
+    'air_layout_publish_segments',
+    'air_layout_segment_id',
+    'air_layout_set_side_tables_ust1_from_segment',
+    'air_layout_set_tree_from_segments',
+    'air_layout_text_abi_version',
+    'air_layout_text_break_opportunities',
+    'air_layout_text_cluster_boundaries',
+    'air_layout_text_kinsoku_intervals',
+    'air_layout_text_measure',
+    'air_layout_sticky_disp_count',
+    'air_layout_sticky_disp_ptr',
+    'air_layout_sticky_disp_stride_u32',
+    'air_layout_sticky_set_scroll',
   ]),
   ...fnEntries([
     'air_style_abi_version',
@@ -191,6 +222,24 @@ export const EXPECTED_EXPORTS = Object.freeze([
     'air_style_side_bytes_ptr',
     'air_style_side_row_count',
     'air_style_styles_ptr',
+    'air_style_publish_segments',
+    'air_style_segment_id',
+    'air_style_content_count',
+    'air_style_content_len',
+    'air_style_content_ptr',
+    'air_style_selector_abi_version',
+    'air_style_selector_error_code',
+    'air_style_selector_error_message_len',
+    'air_style_selector_error_message_ptr',
+    'air_style_selector_error_position',
+    'air_style_selector_parse',
+    'air_style_selector_program_len',
+    'air_style_selector_program_ptr',
+    'air_style_selector_query',
+    'air_style_selector_query_abi_version',
+    'air_style_selector_query_program_ensure',
+    'air_style_selector_query_result_count',
+    'air_style_selector_query_result_ptr',
   ]),
   ...fnEntries([
     'air_render_abi_version',
@@ -236,6 +285,51 @@ export const EXPECTED_EXPORTS = Object.freeze([
     'air_render_transform_stride_u32',
     'air_render_unsupported_feature',
     'air_render_unsupported_node',
+    'air_render_clip_table_height',
+    'air_render_clip_table_len',
+    'air_render_clip_table_ptr',
+    'air_render_clip_table_width',
+    'air_render_draw_item_count',
+    'air_render_draw_items_ptr',
+    'air_render_set_side_tables',
+    'air_render_text_shadow_count',
+    'air_render_text_shadow_ptr',
+    'air_render_set_side_tables_from_segment',
+    'air_render_set_styles_from_segment',
+    'air_render_set_tree_from_segments',
+    'air_render_filter_function_count',
+    'air_render_filter_function_ptr',
+    'air_render_filter_function_stride_floats',
+    'air_render_filter_state_count',
+    'air_render_filter_state_ptr',
+    'air_render_filter_state_stride_floats',
+    'air_render_filter_step_count',
+    'air_render_filter_step_ptr',
+    'air_render_filter_step_stride_floats',
+    'air_render_group_count',
+    'air_render_group_ptr',
+    'air_render_group_stride_floats',
+    'air_render_set_blend',
+    'air_render_image_item_count',
+    'air_render_image_item_ptr',
+    'air_render_image_item_stride_floats',
+    'air_render_resource_stride_u32',
+    'air_render_set_resources',
+    'air_render_bg_geometry_count',
+    'air_render_bg_geometry_ptr',
+    'air_render_bg_geometry_stride_floats',
+    'air_render_bg_layer_info_count',
+    'air_render_bg_layer_info_ptr',
+    'air_render_bg_layer_info_stride_floats',
+    'air_render_clip_refbox_stride_u32',
+    'air_render_filter_matrix_count',
+    'air_render_filter_matrix_ptr',
+    'air_render_filter_matrix_stride_floats',
+    'air_render_item_instance_range_count',
+    'air_render_item_instance_range_ptr',
+    'air_render_item_instance_range_stride_u32',
+    'air_render_set_clip_refbox',
+    'air_render_set_context',
   ]),
   ...fnEntries([
     'fs_advance_of',
@@ -253,251 +347,78 @@ export const EXPECTED_EXPORTS = Object.freeze([
     'fs_output_ptr',
     'fs_parse_face',
     'fs_units_per_em',
+    'fs_atlas_plan',
+    'fs_atlas_plan_output_len',
+    'fs_atlas_plan_output_ptr',
+  ]),
+  ...fnEntries([
+    'air_hit_abi_version',
+    'air_hit_hit_count',
+    'air_hit_hits_ptr',
+    'air_hit_input_ensure',
+    'air_hit_last_status',
+    'air_hit_path_count',
+    'air_hit_path_ptr',
+    'air_hit_session_free',
+    'air_hit_session_new',
+    'air_hit_set_scene',
+    'air_hit_test',
+  ]),
+  ...fnEntries([
+    'air_svg_abi_version',
+    'air_svg_input_ensure',
+    'air_svg_last_status',
+    'air_svg_output_len',
+    'air_svg_output_ptr',
+    'air_svg_serialize',
+    'air_svg_session_free',
+    'air_svg_session_new',
+    'air_svg_set_input',
+    'air_svg_query_abi_version',
+    'air_svg_query_input_ensure',
+    'air_svg_query_last_status',
+    'air_svg_query_output_len',
+    'air_svg_query_output_ptr',
+    'air_svg_query_run',
+  ]),
+  ...fnEntries([
+    'air_anim_abi_version',
+    'air_anim_input_ensure',
+    'air_anim_last_status',
+    'air_anim_sample',
+    'air_anim_session_free',
+    'air_anim_session_new',
+    'air_anim_set_keyframes',
+    'air_anim_set_side_tables',
+    'air_anim_side_tables_ptr',
+    'air_anim_side_tables_word_count',
+    'air_anim_styles_count',
+    'air_anim_styles_ptr',
   ]),
   Object.freeze({ name: 'memory', kind: 'memory' }),
   Object.freeze({ name: '__data_end', kind: 'global' }),
   Object.freeze({ name: '__heap_base', kind: 'global' }),
 ].map((e) => Object.freeze({ name: e.name, kind: e.kind, namespace: namespaceOf(e.name) })));
 
-export const EXPECTED_EXPORT_COUNT = EXPECTED_EXPORTS.length; // 112
+export const EXPECTED_EXPORT_COUNT = EXPECTED_EXPORTS.length; // 242
+
+/** Default (unversioned) expected table: the ABI 5 surface. */
+export const EXPECTED_EXPORTS_V5 = EXPECTED_EXPORTS;
+export const EXPECTED_EXPORT_COUNT_V5 = EXPECTED_EXPORT_COUNT;
 
 // ---------------------------------------------------------------------------
-// Core ABI v2 profile (M199 §7-§8, dual-artifact compatibility window C1).
-// Additive over v1: every v1 export stays verbatim and 47 new function
-// exports are added (layout +6, render +9 = 7 Phase 4 + 2 M231 text-shadow
-// output exports, hit 11, svg 9, anim 12) -> 156 functions + memory /
-// __data_end / __heap_base = 159 exports.
-// Capability mask 0xffe (bits 1..11): bit7 CAP_TEXT 0x80,
-// bit8 CAP_HIT_TEST 0x100, bit9 CAP_SVG 0x200, bit10 CAP_ANIM 0x400,
-// bit11 CAP_RENDER_EXT 0x800 (9 additive render-plan exports).
+// Core ABI v5 capability bits (bits 1..25 = 0x3fffffe; bit 0 reserved).
+// Every CAP_* constant below is a bit of the ABI 5 mask; the retired ABI 1-4
+// profile masks (0x7e / 0xffe / 0x1ffe / 0x7ffe) are gone.
 // ---------------------------------------------------------------------------
 export const CAP_TEXT = 0x80;
 export const CAP_HIT_TEST = 0x100;
 export const CAP_SVG = 0x200;
 export const CAP_ANIM = 0x400;
 export const CAP_RENDER_EXT = 0x800;
-export const KNOWN_CAPABILITIES_V2 = 0xffe;
-
-const V2_ADDED_FUNCTION_EXPORTS = Object.freeze([
-  'air_layout_glyphs_count',
-  'air_layout_glyphs_ptr',
-  'air_layout_glyphs_stride',
-  'air_layout_set_text_options',
-  'air_layout_text_out_len',
-  'air_layout_text_out_ptr',
-  'air_render_clip_table_height',
-  'air_render_clip_table_len',
-  'air_render_clip_table_ptr',
-  'air_render_clip_table_width',
-  'air_render_draw_item_count',
-  'air_render_draw_items_ptr',
-  'air_render_set_side_tables',
-  'air_render_text_shadow_count',
-  'air_render_text_shadow_ptr',
-  'air_hit_abi_version',
-  'air_hit_hit_count',
-  'air_hit_hits_ptr',
-  'air_hit_input_ensure',
-  'air_hit_last_status',
-  'air_hit_path_count',
-  'air_hit_path_ptr',
-  'air_hit_session_free',
-  'air_hit_session_new',
-  'air_hit_set_scene',
-  'air_hit_test',
-  'air_svg_abi_version',
-  'air_svg_input_ensure',
-  'air_svg_last_status',
-  'air_svg_output_len',
-  'air_svg_output_ptr',
-  'air_svg_serialize',
-  'air_svg_session_free',
-  'air_svg_session_new',
-  'air_svg_set_input',
-  'air_anim_abi_version',
-  'air_anim_input_ensure',
-  'air_anim_last_status',
-  'air_anim_sample',
-  'air_anim_session_free',
-  'air_anim_session_new',
-  'air_anim_set_keyframes',
-  'air_anim_set_side_tables',
-  'air_anim_side_tables_ptr',
-  'air_anim_side_tables_word_count',
-  'air_anim_styles_count',
-  'air_anim_styles_ptr',
-]);
-
-export const EXPECTED_EXPORTS_V2 = Object.freeze([
-  ...EXPECTED_EXPORTS.filter((entry) => entry.kind === 'function').map((entry) => ({
-    name: entry.name,
-    kind: 'function',
-  })),
-  ...fnEntries(V2_ADDED_FUNCTION_EXPORTS),
-  Object.freeze({ name: 'memory', kind: 'memory' }),
-  Object.freeze({ name: '__data_end', kind: 'global' }),
-  Object.freeze({ name: '__heap_base', kind: 'global' }),
-].map((e) => Object.freeze({ name: e.name, kind: e.kind, namespace: namespaceOf(e.name) })));
-
-export const EXPECTED_EXPORT_COUNT_V2 = EXPECTED_EXPORTS_V2.length; // 159
-
-// ---------------------------------------------------------------------------
-// Core ABI v3 profile (M251). Additive over v2: every v2 export stays
-// verbatim and 16 handoff exports are added (7 `air_arena_*` registry
-// exports, 4 layout, 2 style, 3 render-plan) -> 172 functions + memory /
-// __data_end / __heap_base = 175 exports. Capability mask 0x1ffe (bits
-// 1..12): bit 12 CAP_ARENA_HANDOFF 0x1000. CAP_ARENA_HANDOFF is a feature
-// bit, not a namespace bit (NAMESPACE_CAPABILITIES stays 0x71e).
-// ---------------------------------------------------------------------------
 export const CAP_ARENA_HANDOFF = 0x1000;
-export const KNOWN_CAPABILITIES_V3 = 0x1ffe;
-
-const V3_ADDED_FUNCTION_EXPORTS = Object.freeze([
-  'air_arena_handoff_abi_version',
-  'air_arena_segment_count',
-  'air_arena_segment_desc',
-  'air_arena_segment_ptr',
-  'air_arena_segment_validate',
-  'air_arena_segment_release',
-  'air_arena_segment_epoch',
-  'air_layout_publish_segments',
-  'air_layout_segment_id',
-  'air_layout_set_side_tables_ust1_from_segment',
-  'air_layout_set_tree_from_segments',
-  'air_style_publish_segments',
-  'air_style_segment_id',
-  'air_render_set_side_tables_from_segment',
-  'air_render_set_styles_from_segment',
-  'air_render_set_tree_from_segments',
-]);
-
-export const EXPECTED_EXPORTS_V3 = Object.freeze([
-  ...EXPECTED_EXPORTS_V2.filter((entry) => entry.kind === 'function').map((entry) => ({
-    name: entry.name,
-    kind: 'function',
-  })),
-  ...fnEntries(V3_ADDED_FUNCTION_EXPORTS),
-  Object.freeze({ name: 'memory', kind: 'memory' }),
-  Object.freeze({ name: '__data_end', kind: 'global' }),
-  Object.freeze({ name: '__heap_base', kind: 'global' }),
-].map((e) => Object.freeze({ name: e.name, kind: e.kind, namespace: namespaceOf(e.name) })));
-
-export const EXPECTED_EXPORT_COUNT_V3 = EXPECTED_EXPORTS_V3.length; // 175
-
-// M289: the 3 style content-info exports (`audit-style-kernel/content-info`,
-// SCT1 table accessors) are enabled in the core `abi-v3` profile. They form a
-// tolerated optional additive group in this strict gate: a v3 artifact may
-// export either the base 172 functions / 175 exports or the full trio
-// (175 functions / 178 exports). A partial trio (1 or 2 of 3) fails closed.
-const V3_OPTIONAL_EXPORT_NAMES = Object.freeze([
-  'air_style_content_count',
-  'air_style_content_len',
-  'air_style_content_ptr',
-]);
-
-export const V3_OPTIONAL_EXPORT_GROUP = Object.freeze(
-  fnEntries(V3_OPTIONAL_EXPORT_NAMES).map((e) => Object.freeze({
-    name: e.name,
-    kind: e.kind,
-    namespace: namespaceOf(e.name),
-  })),
-);
-
-export const V3_OPTIONAL_EXPORT_GROUP_NAMES = Object.freeze(
-  V3_OPTIONAL_EXPORT_GROUP.map((e) => e.name),
-);
-
-export const EXPECTED_EXPORTS_V3_WITH_OPTIONAL = Object.freeze([
-  ...EXPECTED_EXPORTS_V3.filter((entry) => entry.kind === 'function').map((entry) => ({
-    name: entry.name,
-    kind: 'function',
-  })),
-  ...V3_OPTIONAL_EXPORT_GROUP.map((entry) => ({ name: entry.name, kind: entry.kind })),
-  Object.freeze({ name: 'memory', kind: 'memory' }),
-  Object.freeze({ name: '__data_end', kind: 'global' }),
-  Object.freeze({ name: '__heap_base', kind: 'global' }),
-].map((e) => Object.freeze({ name: e.name, kind: e.kind, namespace: namespaceOf(e.name) })));
-
-export const EXPECTED_EXPORT_COUNT_V3_WITH_OPTIONAL = EXPECTED_EXPORTS_V3_WITH_OPTIONAL.length; // 178
-
-// ---------------------------------------------------------------------------
-// Core ABI v4 profile (M367, M348 survey). One aggregated profile enabling
-// the render kernel's `abi-v4` (13 S2e filters/groups exports, M297) and
-// `abi-v5` (5 S2d resources/image-item exports, M335) on top of v3. Exact
-// single surface (no optional group; the 3 style content-info exports are
-// REQUIRED): 193 functions = core 2 + arena 7 + layout 44 + style 20 +
-// render 73 + font 15 + hit 11 + svg 9 + anim 12; + memory / __data_end /
-// __heap_base = 196 exports. Capability mask 0x7ffe (bits 1..14): bit 13
-// CAP_RENDER_FILTERS_GROUPS 0x2000, bit 14 CAP_RENDER_RESOURCES 0x4000. Both
-// are feature bits, not namespace bits (NAMESPACE_CAPABILITIES stays 0x71e).
-// ---------------------------------------------------------------------------
 export const CAP_RENDER_FILTERS_GROUPS = 0x2000;
 export const CAP_RENDER_RESOURCES = 0x4000;
-export const KNOWN_CAPABILITIES_V4 = 0x7ffe;
-
-const V4_ADDED_FUNCTION_EXPORTS = Object.freeze([
-  // 13 S2e filters/groups exports (render abi-v4, M297).
-  'air_render_filter_function_count',
-  'air_render_filter_function_ptr',
-  'air_render_filter_function_stride_floats',
-  'air_render_filter_state_count',
-  'air_render_filter_state_ptr',
-  'air_render_filter_state_stride_floats',
-  'air_render_filter_step_count',
-  'air_render_filter_step_ptr',
-  'air_render_filter_step_stride_floats',
-  'air_render_group_count',
-  'air_render_group_ptr',
-  'air_render_group_stride_floats',
-  'air_render_set_blend',
-  // 5 S2d resources/image-item exports (render abi-v5, M335).
-  'air_render_image_item_count',
-  'air_render_image_item_ptr',
-  'air_render_image_item_stride_floats',
-  'air_render_resource_stride_u32',
-  'air_render_set_resources',
-]);
-
-export const EXPECTED_EXPORTS_V4 = Object.freeze([
-  ...EXPECTED_EXPORTS_V3.filter((entry) => entry.kind === 'function').map((entry) => ({
-    name: entry.name,
-    kind: 'function',
-  })),
-  ...V3_OPTIONAL_EXPORT_GROUP.map((entry) => ({ name: entry.name, kind: entry.kind })),
-  ...fnEntries(V4_ADDED_FUNCTION_EXPORTS),
-  Object.freeze({ name: 'memory', kind: 'memory' }),
-  Object.freeze({ name: '__data_end', kind: 'global' }),
-  Object.freeze({ name: '__heap_base', kind: 'global' }),
-].map((e) => Object.freeze({ name: e.name, kind: e.kind, namespace: namespaceOf(e.name) })));
-
-export const EXPECTED_EXPORT_COUNT_V4 = EXPECTED_EXPORTS_V4.length; // 196
-
-// ---------------------------------------------------------------------------
-// Core ABI v5 profile (M396; M439 aggregates render abi-v10; M456 adds layout
-// sticky-v1 and style selector-query). One aggregated profile enabling every
-// default-off kernel feature slice on top of v4:
-//   render 88 = 73 v4 + 4 S2f render abi-v6 + 3 S2i Stage B render abi-v7 +
-//     2 GEOM-1 clip render abi-v8 + 3 COMP-1 filter-matrix render abi-v9 +
-//     3 GEOM-2 bg-geometry render abi-v10;
-//   layout 53 = 44 v3 + 5 text-layout-v1 (air_layout_text_*) + 4 sticky-v1
-//     (air_layout_sticky_*);
-//   style 33 = 20 v4 + 8 selector-parse (air_style_selector_*) + 5
-//     selector-query (air_style_selector_query_*);
-//   svg 15 = 9 + 6 svg-query (air_svg_query_*);
-//   font 18 = 15 + 3 atlas-plan (fs_atlas_plan*).
-// Exact single surface (no optional group): 239 functions = core 2 + arena 7
-// + layout 53 + style 33 + render 88 + font 18 + hit 11 + svg 15 + anim 12;
-// + memory / __data_end / __heap_base = 242 exports. Capability mask
-// 0x3fffffe (bits 1..25): bit 15 CAP_RENDER_S2F_CONTEXT 0x8000, bit 16
-// CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17 CAP_RENDER_GEOM_CLIP 0x20000,
-// bit 18 CAP_LAYOUT_TEXT 0x40000, bit 19 CAP_STYLE_SELECTOR_PARSE 0x80000,
-// bit 20 CAP_SVG_QUERY 0x100000, bit 21 CAP_FONT_ATLAS_PLAN 0x200000, bit 22
-// CAP_RENDER_FILTER_MATRIX 0x400000, bit 23 CAP_RENDER_BG_GEOMETRY 0x800000,
-// bit 24 CAP_LAYOUT_STICKY_V1 0x1000000, bit 25 CAP_STYLE_SELECTOR_QUERY
-// 0x2000000.
-// All eleven bits are feature bits, not namespace bits
-// (NAMESPACE_CAPABILITIES stays 0x71e).
-// ---------------------------------------------------------------------------
 export const CAP_RENDER_S2F_CONTEXT = 0x8000;
 export const CAP_RENDER_S2I_INSTANCE_RANGE = 0x10000;
 export const CAP_RENDER_GEOM_CLIP = 0x20000;
@@ -509,84 +430,16 @@ export const CAP_RENDER_FILTER_MATRIX = 0x400000;
 export const CAP_RENDER_BG_GEOMETRY = 0x800000;
 export const CAP_LAYOUT_STICKY_V1 = 0x1000000;
 export const CAP_STYLE_SELECTOR_QUERY = 0x2000000;
+
+/** Every bit the ABI 5 gate profile understands (bits 1..25 = 0x3fffffe). */
 export const KNOWN_CAPABILITIES_V5 = 0x3fffffe;
 
-const V5_ADDED_FUNCTION_EXPORTS = Object.freeze([
-  // 5 layout text-layout-v1 exports (M389).
-  'air_layout_text_abi_version',
-  'air_layout_text_break_opportunities',
-  'air_layout_text_cluster_boundaries',
-  'air_layout_text_kinsoku_intervals',
-  'air_layout_text_measure',
-  // 4 layout sticky-v1 exports (M423).
-  'air_layout_sticky_disp_count',
-  'air_layout_sticky_disp_ptr',
-  'air_layout_sticky_disp_stride_u32',
-  'air_layout_sticky_set_scroll',
-  // 8 style selector-parse exports (M392).
-  'air_style_selector_abi_version',
-  'air_style_selector_error_code',
-  'air_style_selector_error_message_len',
-  'air_style_selector_error_message_ptr',
-  'air_style_selector_error_position',
-  'air_style_selector_parse',
-  'air_style_selector_program_len',
-  'air_style_selector_program_ptr',
-  // 5 style selector-query exports (M432).
-  'air_style_selector_query',
-  'air_style_selector_query_abi_version',
-  'air_style_selector_query_program_ensure',
-  'air_style_selector_query_result_count',
-  'air_style_selector_query_result_ptr',
-  // 15 render exports: 4 S2f abi-v6 + 3 S2i Stage B abi-v7 + 2 GEOM-1 clip
-  // abi-v8 + 3 COMP-1 filter-matrix abi-v9 + 3 GEOM-2 bg-geometry abi-v10.
-  'air_render_bg_geometry_count',
-  'air_render_bg_geometry_ptr',
-  'air_render_bg_geometry_stride_floats',
-  'air_render_bg_layer_info_count',
-  'air_render_bg_layer_info_ptr',
-  'air_render_bg_layer_info_stride_floats',
-  'air_render_clip_refbox_stride_u32',
-  'air_render_filter_matrix_count',
-  'air_render_filter_matrix_ptr',
-  'air_render_filter_matrix_stride_floats',
-  'air_render_item_instance_range_count',
-  'air_render_item_instance_range_ptr',
-  'air_render_item_instance_range_stride_u32',
-  'air_render_set_clip_refbox',
-  'air_render_set_context',
-  // 6 SVG svg-query exports (M393).
-  'air_svg_query_abi_version',
-  'air_svg_query_input_ensure',
-  'air_svg_query_last_status',
-  'air_svg_query_output_len',
-  'air_svg_query_output_ptr',
-  'air_svg_query_run',
-  // 3 font-shaper atlas-plan exports (M395).
-  'fs_atlas_plan',
-  'fs_atlas_plan_output_len',
-  'fs_atlas_plan_output_ptr',
-]);
-
-export const EXPECTED_EXPORTS_V5 = Object.freeze([
-  ...EXPECTED_EXPORTS_V4.filter((entry) => entry.kind === 'function').map((entry) => ({
-    name: entry.name,
-    kind: 'function',
-  })),
-  ...fnEntries(V5_ADDED_FUNCTION_EXPORTS),
-  Object.freeze({ name: 'memory', kind: 'memory' }),
-  Object.freeze({ name: '__data_end', kind: 'global' }),
-  Object.freeze({ name: '__heap_base', kind: 'global' }),
-].map((e) => Object.freeze({ name: e.name, kind: e.kind, namespace: namespaceOf(e.name) })));
-
-export const EXPECTED_EXPORT_COUNT_V5 = EXPECTED_EXPORTS_V5.length; // 242
-
 export const ABI_PROFILES = Object.freeze({
-  1: Object.freeze({
-    abi: 1,
-    abiVersion: 1,
-    capabilities: 0x7e,
-    knownCapabilities: 0x7e,
+  5: Object.freeze({
+    abi: 5,
+    abiVersion: 5,
+    capabilities: KNOWN_CAPABILITIES_V5,
+    knownCapabilities: KNOWN_CAPABILITIES_V5,
     exports: EXPECTED_EXPORTS,
     exportCount: EXPECTED_EXPORT_COUNT,
     functionCount: EXPECTED_EXPORTS.filter((entry) => entry.kind === 'function').length,
@@ -596,73 +449,18 @@ export const ABI_PROFILES = Object.freeze({
     exportCountWithOptional: EXPECTED_EXPORT_COUNT,
     functionCountWithOptional: EXPECTED_EXPORTS.filter((entry) => entry.kind === 'function').length,
   }),
-  2: Object.freeze({
-    abi: 2,
-    abiVersion: 2,
-    capabilities: KNOWN_CAPABILITIES_V2,
-    knownCapabilities: KNOWN_CAPABILITIES_V2,
-    exports: EXPECTED_EXPORTS_V2,
-    exportCount: EXPECTED_EXPORT_COUNT_V2,
-    functionCount: EXPECTED_EXPORTS_V2.filter((entry) => entry.kind === 'function').length,
-    optionalExports: Object.freeze([]),
-    optionalExportCount: 0,
-    exportsWithOptional: EXPECTED_EXPORTS_V2,
-    exportCountWithOptional: EXPECTED_EXPORT_COUNT_V2,
-    functionCountWithOptional: EXPECTED_EXPORTS_V2.filter((entry) => entry.kind === 'function').length,
-  }),
-  3: Object.freeze({
-    abi: 3,
-    abiVersion: 3,
-    capabilities: KNOWN_CAPABILITIES_V3,
-    knownCapabilities: KNOWN_CAPABILITIES_V3,
-    exports: EXPECTED_EXPORTS_V3,
-    exportCount: EXPECTED_EXPORT_COUNT_V3,
-    functionCount: EXPECTED_EXPORTS_V3.filter((entry) => entry.kind === 'function').length,
-    optionalExports: V3_OPTIONAL_EXPORT_GROUP,
-    optionalExportCount: V3_OPTIONAL_EXPORT_GROUP.length,
-    exportsWithOptional: EXPECTED_EXPORTS_V3_WITH_OPTIONAL,
-    exportCountWithOptional: EXPECTED_EXPORT_COUNT_V3_WITH_OPTIONAL,
-    functionCountWithOptional: EXPECTED_EXPORTS_V3_WITH_OPTIONAL
-      .filter((entry) => entry.kind === 'function').length,
-  }),
-  4: Object.freeze({
-    abi: 4,
-    abiVersion: 4,
-    capabilities: KNOWN_CAPABILITIES_V4,
-    knownCapabilities: KNOWN_CAPABILITIES_V4,
-    exports: EXPECTED_EXPORTS_V4,
-    exportCount: EXPECTED_EXPORT_COUNT_V4,
-    functionCount: EXPECTED_EXPORTS_V4.filter((entry) => entry.kind === 'function').length,
-    optionalExports: Object.freeze([]),
-    optionalExportCount: 0,
-    exportsWithOptional: EXPECTED_EXPORTS_V4,
-    exportCountWithOptional: EXPECTED_EXPORT_COUNT_V4,
-    functionCountWithOptional: EXPECTED_EXPORTS_V4
-      .filter((entry) => entry.kind === 'function').length,
-  }),
-  5: Object.freeze({
-    abi: 5,
-    abiVersion: 5,
-    capabilities: KNOWN_CAPABILITIES_V5,
-    knownCapabilities: KNOWN_CAPABILITIES_V5,
-    exports: EXPECTED_EXPORTS_V5,
-    exportCount: EXPECTED_EXPORT_COUNT_V5,
-    functionCount: EXPECTED_EXPORTS_V5.filter((entry) => entry.kind === 'function').length,
-    optionalExports: Object.freeze([]),
-    optionalExportCount: 0,
-    exportsWithOptional: EXPECTED_EXPORTS_V5,
-    exportCountWithOptional: EXPECTED_EXPORT_COUNT_V5,
-    functionCountWithOptional: EXPECTED_EXPORTS_V5
-      .filter((entry) => entry.kind === 'function').length,
-  }),
 });
 
+/**
+ * Resolve the gate ABI profile. `undefined`/`null` defaults to ABI 5; any
+ * other value — including the retired ABI 1-4 numbers — throws a TypeError.
+ */
 export function resolveAbiProfile(abi) {
-  const key = abi === undefined || abi === null ? 1 : abi;
-  if (key !== 1 && key !== 2 && key !== 3 && key !== 4 && key !== 5) {
-    throw new TypeError(`abi 必须是 1、2、3、4 或 5，收到：${String(abi)}`);
+  const key = abi === undefined || abi === null ? 5 : abi;
+  if (key !== 5) {
+    throw new TypeError(`abi 必须是 5（core ABI 1-4 门禁 profile 已退役），收到：${String(abi)}`);
   }
-  return ABI_PROFILES[key];
+  return ABI_PROFILES[5];
 }
 
 export function sha256Hex(bytes) {
@@ -1654,13 +1452,9 @@ async function runAbiProbe(bytes, parsedExports, profile) {
 }
 
 // Evaluate the full gate. Options:
-//   abi        core ABI profile: 1 (default, 112 exports / abi 1 / caps 0x7e),
-//              2 (159 exports / abi 2 / caps 0xffe), 3 (base 175 exports /
-//              172 functions, optional content-info group +3 -> 178 exports
-//              allowed, abi 3 / caps 0x1ffe) or 4 (196 exports = 193
-//              functions + 3 linker, exact single surface, abi 4 / caps
-//              0x7ffe); selects the default expected export table and the ABI
-//              probe expectations
+//   abi        core ABI profile; only 5 (the default) is accepted (242
+//              exports = 239 functions + 3 linker / abi 5 / caps 0x3fffffe);
+//              retired ABI 1-4 values throw a TypeError
 //   expected   normalized expected list (default: profile's pinned table)
 //   inputLabel short label stored in the report (default 'input.wasm')
 //   brMode     'auto' | 'required' | 'off' (default 'auto')
