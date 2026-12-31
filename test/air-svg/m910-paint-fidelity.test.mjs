@@ -1,9 +1,23 @@
-import test from 'node:test';
+import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeDoc, parseSvg } from './helpers.mjs';
+import { makeDoc, parseSvg, svgCore } from './helpers.mjs';
+import {
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 import { svgViewportTransform, svgNestedViewportSize, svgIntrinsicSizeOf, svgAspectRatioOf, svgCssWidthPxOf } from '../../src/air-svg/index.mjs';
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { StyleResolver } from '../../src/air-style/index.mjs';
+
+const previousInlineProvider = getInlineCoreAdapterProvider();
+
+before(() => {
+  setInlineCoreAdapterProvider({ exports: svgCore.exports, memory: svgCore.memory });
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousInlineProvider);
+});
 
 function duckEl(tag, attrs, kids = [], extra = {}) {
   return {

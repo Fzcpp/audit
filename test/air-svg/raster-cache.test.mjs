@@ -1,9 +1,23 @@
-import test from 'node:test';
+import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSvgRasterCache, SvgRasterError } from '../../src/air-svg/index.mjs';
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { StyleResolver } from '../../src/air-style/index.mjs';
-import { parseSvg, makeDoc, deferred, fakeDecoder } from './helpers.mjs';
+import {
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import { parseSvg, makeDoc, deferred, fakeDecoder, svgCore } from './helpers.mjs';
+
+const previousInlineProvider = getInlineCoreAdapterProvider();
+
+before(() => {
+  setInlineCoreAdapterProvider({ exports: svgCore.exports, memory: svgCore.memory });
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousInlineProvider);
+});
 
 const SIMPLE = '<svg viewBox="0 0 24 24"><path d="M0 0" fill="red"/></svg>';
 

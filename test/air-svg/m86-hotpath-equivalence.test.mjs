@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -6,7 +6,23 @@ import { fileURLToPath } from 'node:url';
 import { createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
 import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { StyleResolver } from '../../src/air-style/index.mjs';
-import { parseSvg, makeDoc, fakeDecoder } from './helpers.mjs';
+import {
+  INLINE_CORE_ADAPTER_ERROR,
+  InlineCoreAdapterError,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
+import { parseSvg, makeDoc, fakeDecoder, svgCore } from './helpers.mjs';
+
+const previousInlineProvider = getInlineCoreAdapterProvider();
+
+before(() => {
+  setInlineCoreAdapterProvider({ exports: svgCore.exports, memory: svgCore.memory });
+});
+
+after(() => {
+  setInlineCoreAdapterProvider(previousInlineProvider);
+});
 
 // M86 (svg-hotpath-opt-round3): behavior-preservation pins for the
 // round-3 hot-path work, each paired with a reduced-work signal where one
@@ -237,10 +253,13 @@ test('M86 r1 paint declarations keep clean-then-validate verdicts', () => {
   // Comment-bearing entry: the cssText channel strips comments in
   // parseStyleDecls, so the declaration still emits `fill: red`.
   assert.match(serializeSvgNode(realStyle('fill', 'red /*c*/'), { width: 24, height: 24 }), /style="fill: red"/);
-  // Unpaired surrogate: xmlSafeText still throws TypeError.
+  // Unpaired surrogate: the bound inline kernel fails closed on invalid
+  // UTF-8 at the style API boundary (typed INVALID_UTF8); the serializer's
+  // own xmlSafeText still throws TypeError for plain-object carriers.
   assert.throws(
     () => serializeSvgNode(realStyle('fill', 'red\ud800X'), { width: 24, height: 24 }),
-    TypeError,
+    (err) => (err instanceof TypeError)
+      || (err instanceof InlineCoreAdapterError && err.code === INLINE_CORE_ADAPTER_ERROR.INVALID_UTF8),
   );
   // Plain-object paint values take the same clean-then-validate path.
   assert.match(serializeSvgNode(duckSvg({ fill: 'red\ufffeX' }), { width: 24, height: 24 }), /fill: redX/);
