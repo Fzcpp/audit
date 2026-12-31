@@ -8,7 +8,7 @@ import { encodeFontAsset, decodeFontAsset, fnv1a32Bytes } from './font-asset-for
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_WASM_PATH = path.resolve(
-  MODULE_DIR, '..', '..', 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm',
+  MODULE_DIR, '..', '..', 'crates', 'audit-core', 'dist-v5', 'audit_core.wasm',
 );
 
 const MAX_CODE_POINT = 0x10ffff;
@@ -301,7 +301,7 @@ function readWasmBytes(options) {
  *   fontBytes | fontPath   (required, exactly one source wins: fontBytes first)
  *   faceIndex     (default 0)
  *   fontSizePx    (default 16; metrics/advances are px at this size)
- *   wasmBytes | wasmPath   (default: crates/audit-font-shaper/dist/audit_font_shaper.wasm)
+ *   wasmBytes | wasmPath   (default: crates/audit-core/dist-v5/audit_core.wasm)
  *   codePoints | sampleRange  (explicit sample; default ASCII+CJK+kana sweep)
  *   includeAscii  (default false; union ASCII printable into the sample)
  *   probeCodePoints  (coverage probe set; default = the sample code points)
@@ -594,14 +594,15 @@ export function parseBakeCliArgs(argv = process.argv.slice(2)) {
 export const FAF1_CLI_HELP = `Usage: node audit/tools/font-asset-bake/bake-font-asset.mjs --font <font.ttf|.otf> --out <path.faf1> [options]
 
 Offline FontAsset (FAF1) baker: real face metrics, sparse codepoint advances
-and kern pairs from the canonical createFontShaper wrapper (pinned
-crates/audit-font-shaper wasm). Pure Node + WebAssembly (never launches a
-browser). --out must be an explicit .faf1 file path (never a reports/ default).
+and kern pairs from the canonical createFontShaper wrapper (unified
+crates/audit-core/dist-v5/audit_core.wasm fs_* exports). Pure Node + WebAssembly
+(never launches a browser). --out must be an explicit .faf1 file path (never a
+reports/ default).
 
 Options:
   --font <path>              Font file (.ttf/.otf; .ttc needs a supported faceIndex). Required.
   --out <path.faf1>          Output .faf1 file path. Required.
-  --wasm <path>              Path to audit_font_shaper.wasm (default: crates/audit-font-shaper/dist/audit_font_shaper.wasm)
+  --wasm <path>              Path to audit_core.wasm (default: crates/audit-core/dist-v5/audit_core.wasm)
   --face-index <n>           Font face index (default 0)
   --font-size <px>           Font size in px (default 16)
   --codepoints <spec>        Code points / ranges, e.g. "0x20..0x7E,U+4E2D" (default: ASCII + CJK + kana sweep)

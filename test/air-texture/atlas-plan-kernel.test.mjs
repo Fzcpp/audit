@@ -9,7 +9,9 @@
 //      adds exactly the three additive exports (21 exports / 0 imports);
 //   3. the adapter validates injected bindings, stages request pairs in the
 //      shared Font slot, decodes the output word layout and maps every
-//      fail-closed path to a typed `AtlasPlanKernelError`.
+//      fail-closed path to a typed `AtlasPlanKernelError`;
+//   4. `ATLAS_PLAN_ABI.ARTIFACT` points at the unified dist-v5 core artifact
+//      (which includes the atlas-plan slice exports).
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -304,11 +306,27 @@ test('adapter stages request pairs into the shared Font slot in order', () => {
   assert.deepEqual(binding.calls[1], ['fs_atlas_plan', 32, 32, 2, 3, 4, 2]);
 });
 
+test('ATLAS_PLAN_ABI.ARTIFACT points to the unified dist-v5 core exporting the atlas-plan surface', () => {
+  assert.equal(ATLAS_PLAN_ABI.ARTIFACT, 'crates/audit-core/dist-v5/audit_core.wasm');
+  const artifactUrl = new URL(`../../${ATLAS_PLAN_ABI.ARTIFACT}`, import.meta.url);
+  const bytes = new Uint8Array(readFileSync(artifactUrl));
+  const mod = new WebAssembly.Module(bytes);
+  assert.equal(WebAssembly.Module.imports(mod).length, 0);
+  const instance = new WebAssembly.Instance(mod, {});
+  assert.equal(instance.exports.air_core_abi_version(), 5);
+  assert.equal(hasAtlasPlanExports(instance.exports), true);
+  const kernel = createAtlasPlanKernel(instance);
+  const result = kernel.plan({ pageWidth: 16, pageHeight: 16, padding: 1, gap: 1, maxPages: 1, glyphs: [[4, 4]] });
+  assert.equal(result.ok, true);
+  assert.equal(result.placedCount, 1);
+});
+
 test('default dist is untouched by the adapter: JS oracle modules stay the default path', () => {
   const source = readFileSync(new URL('../../src/air-font/glyph-atlas.mjs', import.meta.url), 'utf8');
   assert.ok(source.includes('createGlyphPageSurface({'), 'glyph-atlas keeps its canonical JS shelf surface');
   assert.ok(source.includes('../air-texture/atlas-dirty.mjs'), 'glyph-atlas keeps the JS oracle module reference');
   assert.equal(ATLAS_PLAN_ABI.FEATURE, 'atlas-plan');
+  assert.equal(ATLAS_PLAN_ABI.ARTIFACT, 'crates/audit-core/dist-v5/audit_core.wasm');
   assert.equal(ATLAS_PLAN_ABI.MAX_GLYPHS, 1 << 18);
   assert.equal(ATLAS_PLAN_ABI.HEADER_WORDS + 4 * ATLAS_PLAN_ABI.GLYPH_WORDS, 3 + 16);
 });
