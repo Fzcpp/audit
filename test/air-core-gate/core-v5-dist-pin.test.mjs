@@ -1,21 +1,26 @@
-// M456: pin test for the core ABI v5 profile (core-gate + verify-wasm tables)
-// and the committed artifact crates/audit-core/dist-v5/audit_core.wasm (+
-// deterministic .wasm.br twin + manifest), built with
+// M456/M518: pin test for the core ABI v5 profile (core-gate + verify-wasm
+// tables) and the committed artifact crates/audit-core/dist-v5/audit_core.wasm
+// (+ deterministic .wasm.br twin + manifest), built with
 // `build-wasm.mjs --abi 5 --deterministic` from the `abi-v5` Cargo feature
-// (implies `abi-v4`, enables `audit-render-plan-kernel/abi-v10`, which
-// implies render abi-v9 -> abi-v8 -> abi-v7 -> abi-v6 -> abi-v5 -> abi-v4 ->
-// abi-v3 -> abi-v2, plus layout text-layout-v1 + sticky-v1, style
-// selector-parse + selector-query, SVG svg-query and font atlas-plan):
-//   242 exports = 239 functions + memory / __data_end / __heap_base,
-//   0 imports, ABI version 5, capabilities 0x3fffffe (bits 1..25; bit 24
-//   CAP_LAYOUT_STICKY_V1 0x1000000, bit 25 CAP_STYLE_SELECTOR_QUERY
-//   0x2000000).
-//   239 functions = core 2 + arena 7 + layout 53 + style 33 + render 88 +
-//   font 18 + hit 11 + svg 15 + anim 12; + 3 linker = 242 exports.
-//   The 46 additive v5 exports over v4 are 5 layout text-layout + 4 layout
-//   sticky-v1 + 8 style selector-parse + 5 style selector-query + 15 render
-//   (4 S2f + 3 S2i Stage B + 2 GEOM-1 clip + 3 COMP-1 filter-matrix +
-//   3 GEOM-2 bg-geometry) + 6 SVG query + 3 font atlas-plan.
+// (implies `abi-v4`, enables `audit-render-plan-kernel/abi-v13`, which
+// implies render abi-v12 -> abi-v11 -> abi-v10 -> abi-v9 -> abi-v8 -> abi-v7
+// -> abi-v6 -> abi-v5 -> abi-v4 -> abi-v3 -> abi-v2, plus layout
+// text-layout-v1 + sticky-v1, style selector-parse + selector-query +
+// values-parse + inline-parse, SVG svg-query and font atlas-plan):
+//   277 exports = 274 functions + memory / __data_end / __heap_base,
+//   0 imports, ABI version 5, capabilities 0x7ffffffe (bits 1..30; bit 26
+//   CAP_RENDER_FILTER_STEP_MATRIX 0x4000000, bit 27 CAP_RENDER_BG_CONIC
+//   0x8000000, bit 28 CAP_RENDER_GROUP_BOUNDS 0x10000000, bit 29
+//   CAP_STYLE_VALUES_PARSE 0x20000000, bit 30 CAP_STYLE_INLINE_PARSE
+//   0x40000000).
+//   274 functions = core 2 + arena 7 + layout 53 + style 55 + render 101 +
+//   font 18 + hit 11 + svg 15 + anim 12; + 3 linker = 277 exports.
+//   The 81 additive v5 exports over v4 are 5 layout text-layout + 4 layout
+//   sticky-v1 + 8 style selector-parse + 5 style selector-query + 11 style
+//   values-parse + 11 style inline-parse + 28 render (4 S2f + 3 S2i Stage B +
+//   2 GEOM-1 clip + 3 COMP-1 filter-matrix + 3 GEOM-2 bg-geometry + 3 COMP-1a
+//   filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d group-bounds) + 6 SVG
+//   query + 3 font atlas-plan.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -29,11 +34,15 @@ import { fileURLToPath } from 'node:url';
 import {
   ABI_PROFILES,
   CAP_LAYOUT_STICKY_V1,
+  CAP_RENDER_BG_CONIC,
   CAP_RENDER_BG_GEOMETRY,
   CAP_RENDER_FILTER_MATRIX,
+  CAP_RENDER_FILTER_STEP_MATRIX,
+  CAP_RENDER_GROUP_BOUNDS,
   CAP_RENDER_S2F_CONTEXT,
+  CAP_STYLE_INLINE_PARSE,
   CAP_STYLE_SELECTOR_QUERY,
-  EXPECTED_EXPORTS_V4,
+  CAP_STYLE_VALUES_PARSE,
   EXPECTED_EXPORTS_V5,
   EXPECTED_EXPORT_COUNT_V5,
   GATE_SCHEMA,
@@ -45,10 +54,15 @@ import {
 import { validateCoreManifest } from '../../tools/wasm-pack/core-pack.mjs';
 import {
   CAP_LAYOUT_STICKY_V1 as VERIFY_CAP_LAYOUT_STICKY_V1,
+  CAP_RENDER_BG_CONIC as VERIFY_CAP_RENDER_BG_CONIC,
   CAP_RENDER_BG_GEOMETRY as VERIFY_CAP_RENDER_BG_GEOMETRY,
   CAP_RENDER_FILTER_MATRIX as VERIFY_CAP_RENDER_FILTER_MATRIX,
+  CAP_RENDER_FILTER_STEP_MATRIX as VERIFY_CAP_RENDER_FILTER_STEP_MATRIX,
+  CAP_RENDER_GROUP_BOUNDS as VERIFY_CAP_RENDER_GROUP_BOUNDS,
   CAP_RENDER_S2F_CONTEXT as VERIFY_CAP_RENDER_S2F_CONTEXT,
+  CAP_STYLE_INLINE_PARSE as VERIFY_CAP_STYLE_INLINE_PARSE,
   CAP_STYLE_SELECTOR_QUERY as VERIFY_CAP_STYLE_SELECTOR_QUERY,
+  CAP_STYLE_VALUES_PARSE as VERIFY_CAP_STYLE_VALUES_PARSE,
   EXPECTED_ABI_VERSION_V5,
   EXPECTED_FUNCTION_EXPORTS_V4,
   EXPECTED_FUNCTION_EXPORTS_V5,
@@ -74,7 +88,7 @@ const CORE_V4_DIST = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v4', 'au
 const CHECK_CORE_CLI = path.join(AUDIT_DIR, 'tools', 'air-core-gate', 'check-core.mjs');
 
 const PINNED_ABI_VERSION_V5 = 5;
-const PINNED_CAPABILITIES_V5 = 0x3fffffe;
+const PINNED_CAPABILITIES_V5 = 0x7ffffffe;
 const PINNED_EXPORT_COUNTS_V5 = {
   anim: 12,
   arena: 7,
@@ -83,21 +97,57 @@ const PINNED_EXPORT_COUNTS_V5 = {
   hit: 11,
   host: 3,
   layout: 53,
-  render: 88,
-  style: 33,
+  render: 101,
+  style: 55,
   svg: 15,
 };
 
-// The 6 render exports added over the previous (M396/M435) v5 surface:
-// 3 COMP-1 filter-matrix (render abi-v9, M415) + 3 GEOM-2 bg-geometry
-// (render abi-v10, M424). v5 as a whole adds 15 render exports over v4.
+// M518: the 13 render exports added over the M456 v5 surface: 3 COMP-1a
+// filter-step-matrix (render abi-v11, M478) + 3 COMP-1b bg-conic (render
+// abi-v12, M488) + 7 COMP-1d group-bounds (render abi-v13, M506). v5 as a
+// whole adds 28 render exports over v4.
 const V5_ADDED_RENDER_NAMES = Object.freeze([
-  'air_render_bg_geometry_count',
-  'air_render_bg_geometry_ptr',
-  'air_render_bg_geometry_stride_floats',
-  'air_render_filter_matrix_count',
-  'air_render_filter_matrix_ptr',
-  'air_render_filter_matrix_stride_floats',
+  'air_render_filter_step_matrix_count',
+  'air_render_filter_step_matrix_ptr',
+  'air_render_filter_step_matrix_stride_floats',
+  'air_render_bg_conic_count',
+  'air_render_bg_conic_ptr',
+  'air_render_bg_conic_stride_floats',
+  'air_render_group_bounds_abi_version',
+  'air_render_group_shadow_outset',
+  'air_render_group_blur_outset',
+  'air_render_group_bounds_in_stride_floats',
+  'air_render_group_bounds_out_stride_floats',
+  'air_render_group_bounds_compute',
+  'air_render_group_bounds_max_dimension',
+]);
+// M518: the 22 style exports added over the M456 v5 surface: 11 values-parse
+// (M489) + 11 inline-parse (M501).
+const V5_ADDED_STYLE_VALUES_NAMES = Object.freeze([
+  'air_style_value_abi_version',
+  'air_style_value_parse_length',
+  'air_style_value_parse_color',
+  'air_style_value_parse_filter',
+  'air_style_value_parse_transform',
+  'air_style_value_result_ptr',
+  'air_style_value_result_count',
+  'air_style_value_result_stride',
+  'air_style_value_text_ptr',
+  'air_style_value_text_len',
+  'air_style_value_error_code',
+]);
+const V5_ADDED_STYLE_INLINE_NAMES = Object.freeze([
+  'air_style_inline_abi_version',
+  'air_style_inline_parse_css_text',
+  'air_style_inline_set_property',
+  'air_style_inline_validate_longhand',
+  'air_style_inline_is_dynamic',
+  'air_style_inline_entry_count',
+  'air_style_inline_entry_stride_u32',
+  'air_style_inline_entry_ptr',
+  'air_style_inline_text_pool_ptr',
+  'air_style_inline_text_pool_len',
+  'air_style_inline_error_code',
 ]);
 // M456: the 9 v5 feature exports added over the previous M439 surface: 4
 // layout sticky-v1 (M423) + 5 style selector-query (M432).
@@ -130,6 +180,29 @@ const V5_RENDER_EXPORTS_OVER_V4 = Object.freeze([
   'air_render_item_instance_range_stride_u32',
   'air_render_set_clip_refbox',
   'air_render_set_context',
+  'air_render_filter_step_matrix_count',
+  'air_render_filter_step_matrix_ptr',
+  'air_render_filter_step_matrix_stride_floats',
+  'air_render_bg_conic_count',
+  'air_render_bg_conic_ptr',
+  'air_render_bg_conic_stride_floats',
+  'air_render_group_bounds_abi_version',
+  'air_render_group_shadow_outset',
+  'air_render_group_blur_outset',
+  'air_render_group_bounds_in_stride_floats',
+  'air_render_group_bounds_out_stride_floats',
+  'air_render_group_bounds_compute',
+  'air_render_group_bounds_max_dimension',
+]);
+// The v4 export surface for the additive-over-v4 comparison: the verify-wasm
+// v4 function table (193 names, retained by verify-wasm) plus the 3 linker
+// exports. core-gate itself is ABI 5-only since M483 and no longer exports a
+// v4 table.
+const V4_EXPORT_NAMES = Object.freeze([
+  ...EXPECTED_FUNCTION_EXPORTS_V4,
+  'memory',
+  '__data_end',
+  '__heap_base',
 ]);
 
 function readBytes(target, label) {
@@ -152,7 +225,7 @@ function v5PassingWasm(overrides = {}) {
   const exports = (overrides.exports ?? EXPECTED_EXPORTS_V5).map((e) => ({ name: e.name, kind: e.kind }));
   const funcs = exports.filter((e) => e.kind === 'function');
   const abiVersion = overrides.abiVersion ?? 5;
-  const capabilities = overrides.capabilities ?? 0x3fffffe;
+  const capabilities = overrides.capabilities ?? 0x7ffffffe;
   return buildWasm({
     exports,
     globals: 2,
@@ -165,26 +238,27 @@ function v5PassingWasm(overrides = {}) {
   });
 }
 
-test('M456 core ABI v5 tables: 242 exports / 239 functions / caps 0x3fffffe; gate and verify-wasm agree', () => {
+test('M456/M518 core ABI v5 tables: 277 exports / 274 functions / caps 0x7ffffffe; gate and verify-wasm agree', () => {
   const profile = ABI_PROFILES[5];
   assert.ok(profile, 'core-gate ABI_PROFILES[5] must exist');
   assert.equal(resolveAbiProfile(5), profile);
   assert.throws(() => resolveAbiProfile(6), /abi/);
+  assert.throws(() => resolveAbiProfile(4), /abi/);
 
   assert.equal(profile.abi, 5);
   assert.equal(profile.abiVersion, 5);
-  assert.equal(profile.capabilities, 0x3fffffe);
-  assert.equal(profile.knownCapabilities, 0x3fffffe);
-  assert.equal(profile.functionCount, 239);
-  assert.equal(profile.exportCount, 242);
+  assert.equal(profile.capabilities, 0x7ffffffe);
+  assert.equal(profile.knownCapabilities, 0x7ffffffe);
+  assert.equal(profile.functionCount, 274);
+  assert.equal(profile.exportCount, 277);
   assert.equal(profile.optionalExports.length, 0);
   assert.equal(profile.optionalExportCount, 0);
-  assert.equal(profile.exportCountWithOptional, 242);
-  assert.equal(profile.functionCountWithOptional, 239);
-  assert.equal(EXPECTED_EXPORT_COUNT_V5, 242);
-  assert.equal(EXPECTED_EXPORTS_V5.length, 242);
-  assert.equal(EXPECTED_EXPORTS_V5.filter((e) => e.kind === 'function').length, 239);
-  assert.equal(new Set(EXPECTED_EXPORTS_V5.map((e) => e.name)).size, 242);
+  assert.equal(profile.exportCountWithOptional, 277);
+  assert.equal(profile.functionCountWithOptional, 274);
+  assert.equal(EXPECTED_EXPORT_COUNT_V5, 277);
+  assert.equal(EXPECTED_EXPORTS_V5.length, 277);
+  assert.equal(EXPECTED_EXPORTS_V5.filter((e) => e.kind === 'function').length, 274);
+  assert.equal(new Set(EXPECTED_EXPORTS_V5.map((e) => e.name)).size, 277);
 
   assert.equal(CAP_RENDER_FILTER_MATRIX, 0x400000);
   assert.equal(CAP_RENDER_BG_GEOMETRY, 0x800000);
@@ -194,9 +268,19 @@ test('M456 core ABI v5 tables: 242 exports / 239 functions / caps 0x3fffffe; gat
   assert.equal(CAP_STYLE_SELECTOR_QUERY, 0x2000000);
   assert.equal(CAP_LAYOUT_STICKY_V1, 1 << 24);
   assert.equal(CAP_STYLE_SELECTOR_QUERY, 1 << 25);
-  assert.equal(KNOWN_CAPABILITIES_V5, 0x3fffffe);
+  assert.equal(CAP_RENDER_FILTER_STEP_MATRIX, 0x4000000);
+  assert.equal(CAP_RENDER_BG_CONIC, 0x8000000);
+  assert.equal(CAP_RENDER_GROUP_BOUNDS, 0x10000000);
+  assert.equal(CAP_STYLE_VALUES_PARSE, 0x20000000);
+  assert.equal(CAP_STYLE_INLINE_PARSE, 0x40000000);
+  assert.equal(CAP_RENDER_FILTER_STEP_MATRIX, 1 << 26);
+  assert.equal(CAP_RENDER_BG_CONIC, 1 << 27);
+  assert.equal(CAP_RENDER_GROUP_BOUNDS, 1 << 28);
+  assert.equal(CAP_STYLE_VALUES_PARSE, 1 << 29);
+  assert.equal(CAP_STYLE_INLINE_PARSE, 1 << 30);
+  assert.equal(KNOWN_CAPABILITIES_V5, 0x7ffffffe);
   assert.equal((KNOWN_CAPABILITIES_V5 & 0x01), 0, 'bit 0 stays reserved');
-  assert.equal((KNOWN_CAPABILITIES_V5 & ~0x3fffffe), 0, 'bits 26..31 stay reserved');
+  assert.equal((KNOWN_CAPABILITIES_V5 & ~0x7ffffffe), 0, 'bit 31 stays reserved');
 
   // Cross-tool v5 table agreement (core-gate vs verify-wasm).
   assert.equal(VERIFY_KNOWN_CAPABILITIES_V5, KNOWN_CAPABILITIES_V5);
@@ -206,24 +290,31 @@ test('M456 core ABI v5 tables: 242 exports / 239 functions / caps 0x3fffffe; gat
   assert.equal(VERIFY_CAP_RENDER_S2F_CONTEXT, CAP_RENDER_S2F_CONTEXT);
   assert.equal(VERIFY_CAP_LAYOUT_STICKY_V1, CAP_LAYOUT_STICKY_V1);
   assert.equal(VERIFY_CAP_STYLE_SELECTOR_QUERY, CAP_STYLE_SELECTOR_QUERY);
-  assert.equal(EXPECTED_FUNCTION_EXPORTS_V5.length, 239);
+  assert.equal(VERIFY_CAP_RENDER_FILTER_STEP_MATRIX, CAP_RENDER_FILTER_STEP_MATRIX);
+  assert.equal(VERIFY_CAP_RENDER_BG_CONIC, CAP_RENDER_BG_CONIC);
+  assert.equal(VERIFY_CAP_RENDER_GROUP_BOUNDS, CAP_RENDER_GROUP_BOUNDS);
+  assert.equal(VERIFY_CAP_STYLE_VALUES_PARSE, CAP_STYLE_VALUES_PARSE);
+  assert.equal(VERIFY_CAP_STYLE_INLINE_PARSE, CAP_STYLE_INLINE_PARSE);
+  assert.equal(EXPECTED_FUNCTION_EXPORTS_V5.length, 274);
   assert.equal(LAYOUT_FUNCTION_EXPORTS_V5.length, 53);
-  assert.equal(STYLE_FUNCTION_EXPORTS_V5.length, 33);
-  assert.equal(RENDER_FUNCTION_EXPORTS_V5.length, 88);
+  assert.equal(STYLE_FUNCTION_EXPORTS_V5.length, 55);
+  assert.equal(RENDER_FUNCTION_EXPORTS_V5.length, 101);
   assert.deepEqual(
     EXPECTED_EXPORTS_V5.filter((e) => e.kind === 'function').map((e) => e.name).sort(),
     [...EXPECTED_FUNCTION_EXPORTS_V5].sort(),
     'core-gate v5 function table must equal the verify-wasm v5 surface',
   );
 
-  // v5 is strictly additive over v4: 46 added names, 15 of them render
+  // v5 is strictly additive over v4: 81 added names, 28 of them render
   // exports (4 S2f + 3 S2i Stage B + 2 GEOM-1 clip + 3 COMP-1 filter-matrix
-  // + 3 GEOM-2 bg-geometry), 9 layout (5 text-layout + 4 sticky-v1) and 13
-  // style (8 selector-parse + 5 selector-query).
-  const v4Names = new Set(EXPECTED_EXPORTS_V4.map((e) => e.name));
+  // + 3 GEOM-2 bg-geometry + 3 COMP-1a filter-step-matrix + 3 COMP-1b
+  // bg-conic + 7 COMP-1d group-bounds), 9 layout (5 text-layout + 4
+  // sticky-v1), 35 style (8 selector-parse + 5 selector-query + 11
+  // values-parse + 11 inline-parse) and 9 svg/font.
+  const v4Names = new Set(V4_EXPORT_NAMES);
   const added = EXPECTED_EXPORTS_V5.filter((e) => !v4Names.has(e.name)).map((e) => e.name).sort();
-  assert.equal(added.length, 46);
-  assert.equal(EXPECTED_FUNCTION_EXPORTS_V5.length - EXPECTED_FUNCTION_EXPORTS_V4.length, 46);
+  assert.equal(added.length, 81);
+  assert.equal(EXPECTED_FUNCTION_EXPORTS_V5.length - EXPECTED_FUNCTION_EXPORTS_V4.length, 81);
   assert.deepEqual(
     added.filter((name) => name.startsWith('air_render_')),
     [...V5_RENDER_EXPORTS_OVER_V4].sort(),
@@ -237,6 +328,12 @@ test('M456 core ABI v5 tables: 242 exports / 239 functions / caps 0x3fffffe; gat
   for (const name of V5_ADDED_STYLE_QUERY_NAMES) {
     assert.ok(added.includes(name), `v5 must add style selector-query export ${name}`);
   }
+  for (const name of V5_ADDED_STYLE_VALUES_NAMES) {
+    assert.ok(added.includes(name), `v5 must add style values-parse export ${name}`);
+  }
+  for (const name of V5_ADDED_STYLE_INLINE_NAMES) {
+    assert.ok(added.includes(name), `v5 must add style inline-parse export ${name}`);
+  }
 
   // build-wasm --abi 5 maps to dist-v5 and --features abi-v5.
   assert.ok(DEFAULT_OUT_DIRS[5].endsWith(path.join('crates', 'audit-core', 'dist-v5')));
@@ -248,7 +345,7 @@ test('M456 core ABI v5 tables: 242 exports / 239 functions / caps 0x3fffffe; gat
   assert.throws(() => buildCargoArgs({ abi: 6 }), /unsupported core ABI profile/);
 });
 
-test('M456 core ABI v5 dist pin: committed dist-v5 passes the gate (242 exports, abi 5, 0x3fffffe) with twin and manifest', async () => {
+test('M456/M518 core ABI v5 dist pin: committed dist-v5 passes the gate (277 exports, abi 5, 0x7ffffffe) with twin and manifest', async () => {
   const bytes = readBytes(CORE_V5_DIST, 'committed dist-v5 wasm');
   const brBytes = readBytes(CORE_V5_BR_DIST, 'committed dist-v5 brotli twin');
   const report = await evaluateCoreGate(bytes, {
@@ -265,8 +362,8 @@ test('M456 core ABI v5 dist pin: committed dist-v5 passes the gate (242 exports,
   assert.deepEqual(report.failures, []);
   assert.equal(report.imports.count, 0);
   assert.equal(report.memory.count, 1);
-  assert.equal(report.exports.expectedCount, 242);
-  assert.equal(report.exports.actualCount, 242);
+  assert.equal(report.exports.expectedCount, 277);
+  assert.equal(report.exports.actualCount, 277);
   assert.equal(report.exports.optionalCount, 0);
   assert.equal(report.exports.optionalGroupPresent, false);
   assert.deepEqual(report.exports.missing, []);
@@ -296,8 +393,8 @@ test('M456 core ABI v5 dist pin: committed dist-v5 passes the gate (242 exports,
 
   const text = formatReport(report);
   assert.match(text, /pass=true/);
-  assert.match(text, /exports expected=242 actual=242/);
-  assert.match(text, /abiProbe status=ok abiVersion=5 capabilities=67108862/);
+  assert.match(text, /exports expected=277 actual=277/);
+  assert.match(text, /abiProbe status=ok abiVersion=5 capabilities=2147483646/);
 
   assert.equal(fs.existsSync(CORE_V5_MANIFEST), true, `committed dist-v5 manifest must exist: ${CORE_V5_MANIFEST}`);
   const manifest = JSON.parse(fs.readFileSync(CORE_V5_MANIFEST, 'utf8').replace(/\r\n?/g, '\n'));
@@ -315,35 +412,34 @@ test('M456 core ABI v5 dist pin: committed dist-v5 passes the gate (242 exports,
   assert.equal(check.roundTripVerified, true);
 });
 
-test('M456 core ABI v5 dist pin: v4 and v5 profiles reject each other fail-closed', async () => {
+test('M456/M518 core ABI v5 dist pin: retired v4 profile fails closed and verify-wasm rejects the v4 artifact on v5', async () => {
   const v5Bytes = readBytes(CORE_V5_DIST, 'committed dist-v5 wasm');
   const v4Bytes = readBytes(CORE_V4_DIST, 'committed dist-v4 wasm');
 
-  const v5AsV4 = await evaluateCoreGate(v5Bytes, { abi: 4 });
-  assert.equal(v5AsV4.pass, false);
-  assert.ok(v5AsV4.failures.some((f) => f.code === 'exports-extra'));
-  assert.equal(v5AsV4.exports.extra.length, 46);
-
+  // M483 S5-7a: core-gate is ABI 5-only, so abi 4 is rejected as a retired
+  // profile option before any wasm inspection.
+  assert.throws(() => resolveAbiProfile(4), /abi/);
   const v4AsV5 = await evaluateCoreGate(v4Bytes, { abi: 5 });
   assert.equal(v4AsV5.pass, false);
   assert.ok(v4AsV5.failures.some((f) => f.code === 'exports-missing'));
-  assert.equal(v4AsV5.exports.missing.length, 46);
+  assert.equal(v4AsV5.exports.missing.length, 81);
 
   const verified = verifyCoreWasm(v5Bytes, { abi: 5 });
   assert.equal(verified.abi, 5);
-  assert.equal(verified.exportCount, 242);
-  assert.equal(verified.functionCount, 239);
+  assert.equal(verified.exportCount, 277);
+  assert.equal(verified.functionCount, 274);
   assert.equal(verified.abiVersion, 5);
-  assert.equal(verified.capabilities, 0x3fffffe);
-  assert.throws(() => verifyCoreWasm(v5Bytes, { abi: 4 }), /function export mismatch: expected 193, got 239/);
-  assert.throws(() => verifyCoreWasm(v4Bytes, { abi: 5 }), /function export mismatch: expected 239, got 193/);
+  assert.equal(verified.capabilities, 0x7ffffffe);
+  // verify-wasm still carries the historical v4 table (193 functions).
+  assert.throws(() => verifyCoreWasm(v5Bytes, { abi: 4 }), /function export mismatch: expected 193, got 274/);
+  assert.throws(() => verifyCoreWasm(v4Bytes, { abi: 5 }), /function export mismatch: expected 274, got 193/);
 });
 
 test('M456 core ABI v5 synthetic module: wrong abi/caps and missing new render exports fail closed', async () => {
   const wasm = v5PassingWasm();
   const report = await evaluateCoreGate(wasm, { abi: 5, probeAbi: true });
   assert.equal(report.pass, true, JSON.stringify(report.failures));
-  assert.deepEqual(report.abiProfile, { abi: 5, abiVersion: 5, capabilities: 0x3fffffe });
+  assert.deepEqual(report.abiProfile, { abi: 5, abiVersion: 5, capabilities: 0x7ffffffe });
 
   const wrongCaps = await evaluateCoreGate(v5PassingWasm({ capabilities: 0xfffffe }), { abi: 5, probeAbi: true });
   assert.equal(wrongCaps.pass, false);
@@ -368,21 +464,20 @@ test('M456 core ABI v5 synthetic module: wrong abi/caps and missing new render e
 
   // verify-wasm accepts the synthetic v5 module and rejects the v4 surface.
   const verified = verifyCoreWasm(wasm, { abi: 5 });
-  assert.equal(verified.exportCount, 242);
-  assert.equal(verified.functionCount, 239);
-  assert.equal(verified.capabilities, 0x3fffffe);
+  assert.equal(verified.exportCount, 277);
+  assert.equal(verified.functionCount, 274);
+  assert.equal(verified.capabilities, 0x7ffffffe);
 });
 
-test('M456 check-core CLI --abi 5: committed dist-v5 passes with --probe-abi; invalid --abi 6 exits 2', () => {
+test('M456/M518 check-core CLI --abi 5: committed dist-v5 passes with --probe-abi; retired --abi 4 and invalid --abi 6 exit 2', () => {
   const ok = runNode(CHECK_CORE_CLI, [CORE_V5_DIST, '--abi', '5', '--probe-abi', '--br-off']);
   assert.equal(ok.status, 0, `${ok.stdout}\n${ok.stderr}`);
-  assert.match(ok.stdout, /abiProfile abi=5 abiVersion=5 capabilities=67108862/);
-  assert.match(ok.stdout, /exports expected=242 actual=242/);
-  assert.match(ok.stdout, /abiProbe status=ok abiVersion=5 capabilities=67108862/);
+  assert.match(ok.stdout, /abiProfile abi=5 abiVersion=5 capabilities=2147483646/);
+  assert.match(ok.stdout, /exports expected=277 actual=277/);
+  assert.match(ok.stdout, /abiProbe status=ok abiVersion=5 capabilities=2147483646/);
 
   const v5AsV4 = runNode(CHECK_CORE_CLI, [CORE_V5_DIST, '--abi', '4', '--br-off']);
-  assert.equal(v5AsV4.status, 1, `${v5AsV4.stdout}\n${v5AsV4.stderr}`);
-  assert.match(v5AsV4.stdout, /FAIL exports-extra/);
+  assert.equal(v5AsV4.status, 2, `${v5AsV4.stdout}\n${v5AsV4.stderr}`);
 
   const v4AsV5 = runNode(CHECK_CORE_CLI, [CORE_V4_DIST, '--abi', '5', '--br-off']);
   assert.equal(v4AsV5.status, 1, `${v4AsV5.stdout}\n${v4AsV5.stderr}`);

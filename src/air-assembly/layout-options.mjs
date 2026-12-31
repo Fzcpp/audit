@@ -195,8 +195,8 @@
  *     bindings, validates injected capability masks with the M113 rules (reserved bit 0 clear,
  *     bits inside the per-ABI known mask — core ABI v4 `0x7ffe` incl.
  *     CAP_RENDER_FILTERS_GROUPS 0x2000 / CAP_RENDER_RESOURCES 0x4000 when the core probes
- *     `air_core_abi_version() === 4`, core ABI v5 `0x3fffffe` (the v4 bits plus the
- *     eleven v5 slice feature bits 0x8000..0x2000000) when it probes
+ *     `air_core_abi_version() === 4`, core ABI v5 `0x7ffffffe` (the v4 bits plus the
+ *     sixteen v5 slice feature bits 0x8000..0x40000000) when it probes
  *     `air_core_abi_version() === 5`; v1-v3 cores keep the `0x1ffe` union mask incl.
  *     CAP_ARENA_HANDOFF 0x1000, with v1 `0x7e` and v2 `0xffe` handles valid subsets; LAYOUT
  *     bit required) and cross-checks
@@ -3503,15 +3503,16 @@ export const LAYOUT_CORE_CAP_RENDER_FILTERS_GROUPS = 0x2000;
 export const LAYOUT_CORE_CAP_RENDER_RESOURCES = 0x4000;
 // Core ABI v5 (M396, M418, M439, M456) is the only accepted core ABI since
 // M483 S5-7a: the v1-v4 profiles are retired. It adds the default-off kernel
-// slice feature bits 0x8000..0x2000000 (render S2f/S2i/GEOM-1/COMP-1/GEOM-2,
+// slice feature bits 0x8000..0x40000000 (render S2f/S2i/GEOM-1/COMP-1/GEOM-2/COMP-1a/COMP-1b/COMP-1d,
 // layout text-layout-v1 + sticky-v1, style selector-parse + selector-query,
-// SVG svg-query, font-shaper atlas-plan); known mask 0x3fffffe (bits 1..25).
+// SVG svg-query, font-shaper atlas-plan; style values-parse/inline-parse); known
+// mask 0x7ffffffe (bits 1..30).
 export const LAYOUT_CORE_ABI_VERSION_V5 = 5;
 export const LAYOUT_CORE_CAP_RENDER_FILTER_MATRIX = 0x400000;
 export const LAYOUT_CORE_CAP_RENDER_BG_GEOMETRY = 0x800000;
-// Core ABI v5 known mask (bits 1..25 = 0x3fffffe). Mirrors
+// Core ABI v5 known mask (bits 1..30 = 0x7ffffffe). Mirrors
 // src/air-kernel-core/core-loader.mjs CORE_CAPABILITY_BITS_V5.KNOWN_MASK.
-export const LAYOUT_CORE_KNOWN_CAP_MASK_V5 = 0x3fffffe;
+export const LAYOUT_CORE_KNOWN_CAP_MASK_V5 = 0x7ffffffe;
 // Default (unversioned) known mask: the ABI 5 mask is the only accepted one.
 export const LAYOUT_CORE_KNOWN_CAP_MASK = LAYOUT_CORE_KNOWN_CAP_MASK_V5;
 // Retired ABI 3/v4 names kept as ABI 5 aliases for out-of-scope importers; no

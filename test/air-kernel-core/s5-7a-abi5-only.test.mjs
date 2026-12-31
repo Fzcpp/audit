@@ -1,5 +1,5 @@
-// M483 S5-7a: core ABI 1-4 JS profile retirement. Core ABI 5 (dist-v5, 242
-// exports / caps 0x3fffffe) is the only accepted profile across
+// M483 S5-7a: core ABI 1-4 JS profile retirement. Core ABI 5 (dist-v5, 277
+// exports / caps 0x7ffffffe) is the only accepted profile across
 // core-loader, capability-router, core-bootstrap, handoff-segments and the
 // air-core-gate tool; the retired ABI 1-4 profile values fail closed with
 // typed errors, and the ABI 1-4 artifacts fail closed as missing exports.
@@ -79,16 +79,16 @@ test('M483 core-loader: ABI 5 is the default and only profile (CORE_ABI_PROFILES
   assert.equal(CORE_ABI_VERSION_V5, 5);
   assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist-v5/audit_core.wasm');
   assert.equal(CORE_WASM_RELATIVE_PATH_V5, CORE_WASM_RELATIVE_PATH);
-  assert.equal(CORE_ABI_PROFILES[5].functionExportCount, 239);
+  assert.equal(CORE_ABI_PROFILES[5].functionExportCount, 274);
   assert.equal(CORE_ABI_PROFILES[5].abiVersion, 5);
-  assert.equal(CORE_ABI_PROFILES[5].capabilityBits.KNOWN_MASK, 0x3fffffe);
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 239);
-  assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 239);
-  assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 240);
-  assert.equal(CORE_CAPABILITY_BITS_V5.KNOWN_MASK, 0x3fffffe);
+  assert.equal(CORE_ABI_PROFILES[5].capabilityBits.KNOWN_MASK, 0x7ffffffe);
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 274);
+  assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 274);
+  assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 275);
+  assert.equal(CORE_CAPABILITY_BITS_V5.KNOWN_MASK, 0x7ffffffe);
   assert.equal(CORE_NAMESPACE_EXPORTS_V5.layout.length, 53);
-  assert.equal(CORE_NAMESPACE_EXPORTS_V5.style.length, 33);
-  assert.equal(CORE_NAMESPACE_EXPORTS_V5.render.length, 88);
+  assert.equal(CORE_NAMESPACE_EXPORTS_V5.style.length, 55);
+  assert.equal(CORE_NAMESPACE_EXPORTS_V5.render.length, 101);
   assert.equal(CORE_NAMESPACE_EXPORTS_V5.font.length, 18);
   assert.equal(CORE_NAMESPACE_EXPORTS_V5.svg.length, 15);
 
@@ -115,7 +115,7 @@ test('M483 core-loader: options.abi 1..4 fail closed with typed CORE_LOADER_INVA
       `loadCoreWasm(abi=${abi})`,
     );
     assertLoaderInvalidOptions(
-      () => validateCoreCapabilities(0x3fffffe, { abi }),
+      () => validateCoreCapabilities(0x7ffffffe, { abi }),
       `validateCoreCapabilities(abi=${abi})`,
     );
     assertLoaderInvalidOptions(
@@ -128,22 +128,22 @@ test('M483 core-loader: options.abi 1..4 fail closed with typed CORE_LOADER_INVA
   assertLoaderInvalidOptions(() => loadCoreWasm({ wasmBytes: V5_BYTES, abi: '5' }), 'abi "5"');
 });
 
-test('M483 core-loader: committed dist-v5 passes resolution (242 exports / caps 0x3fffffe)', () => {
+test('M483 core-loader: committed dist-v5 passes resolution (277 exports / caps 0x7ffffffe)', () => {
   const loaded = loadCoreWasm({ wasmBytes: V5_BYTES });
   assert.equal(loaded.exports.air_core_abi_version(), 5);
-  assert.equal(loaded.exports.air_core_capabilities(), 0x3fffffe);
-  assert.equal(loaded.capabilities, 0x3fffffe);
-  assert.ok(Object.keys(loaded.exports).length >= 242);
+  assert.equal(loaded.exports.air_core_capabilities(), 0x7ffffffe);
+  assert.equal(loaded.capabilities, 0x7ffffffe);
+  assert.ok(Object.keys(loaded.exports).length >= 277);
 
   const explicit = loadCoreWasm({ wasmBytes: V5_BYTES, abi: 5 });
-  assert.equal(explicit.capabilities, 0x3fffffe);
+  assert.equal(explicit.capabilities, 0x7ffffffe);
 
   const candidates = loadCoreWasm({ wasmBytes: V5_BYTES, abi: [5] });
-  assert.equal(candidates.capabilities, 0x3fffffe);
+  assert.equal(candidates.capabilities, 0x7ffffffe);
 
-  // Capability mask rules: reserved bit 0 and unknown bits outside 0x3fffffe
+  // Capability mask rules: reserved bit 0 and unknown bits outside 0x7ffffffe
   // fail closed; ABI 5 subsets are accepted.
-  assert.equal(validateCoreCapabilities(0x3fffffe), 0x3fffffe);
+  assert.equal(validateCoreCapabilities(0x7ffffffe), 0x7ffffffe);
   assert.throws(
     () => validateCoreCapabilities(0x4000001),
     (err) => err instanceof CoreLoaderError && err.code === CORE_LOADER_ERROR.INVALID_CAPABILITIES,
@@ -173,8 +173,8 @@ test('M483 core-loader: committed ABI 1-4 artifacts fail closed as missing expor
 test('M483 capability-router: CORE_CAPABILITY_PROFILES only ABI 5; abi != 5 fails closed typed', () => {
   assert.deepEqual(Object.keys(CORE_CAPABILITY_PROFILES), ['5']);
   assert.equal(CORE_CAPABILITY_PROFILES[5].abi, 5);
-  assert.equal(CORE_CAPABILITY_PROFILES[5].knownMask, 0x3fffffe);
-  assert.equal(CORE_KNOWN_MASK_V5, 0x3fffffe);
+  assert.equal(CORE_CAPABILITY_PROFILES[5].knownMask, 0x7ffffffe);
+  assert.equal(CORE_KNOWN_MASK_V5, 0x7ffffffe);
   assert.deepEqual([...CORE_NAMESPACES_V5].sort(), ['anim', 'arena', 'font', 'hit', 'layout', 'render', 'style', 'svg']);
   assert.equal(resolveCapabilityProfile(undefined), CORE_CAPABILITY_PROFILES[5]);
   assert.equal(resolveCapabilityProfile(5), CORE_CAPABILITY_PROFILES[5]);
@@ -186,14 +186,14 @@ test('M483 capability-router: CORE_CAPABILITY_PROFILES only ABI 5; abi != 5 fail
       `resolveCapabilityProfile(${String(abi)}) must fail closed`,
     );
     assert.throws(
-      () => validateCapabilities(0x3fffffe, { abi }),
+      () => validateCapabilities(0x7ffffffe, { abi }),
       (err) => err instanceof CapabilityRouterError && err.code === CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
       `validateCapabilities(abi=${String(abi)}) must fail closed`,
     );
   }
 
-  assert.equal(validateCapabilities(0x3fffffe), 0x3fffffe);
-  assert.equal(validateCapabilities(0x3fffffe, { abi: 5 }), 0x3fffffe);
+  assert.equal(validateCapabilities(0x7ffffffe), 0x7ffffffe);
+  assert.equal(validateCapabilities(0x7ffffffe, { abi: 5 }), 0x7ffffffe);
   assert.throws(
     () => validateCapabilities(0x7ffffff),
     (err) => err instanceof CapabilityRouterError && err.code === CAPABILITY_ROUTER_ERROR.INVALID_CAPABILITIES,
@@ -221,11 +221,11 @@ test('M483 core-bootstrap: profiles 1..4 retired, default/only 5; dist-v5 bootst
 
   const loaded = loadCoreWasm({ wasmBytes: V5_BYTES });
   const validated = validateBootstrapCore(loaded);
-  assert.equal(validated.capabilities, 0x3fffffe);
+  assert.equal(validated.capabilities, 0x7ffffffe);
   const boot = bootstrapCore(loaded);
   assert.equal(boot.abiVersion, 5);
   assert.deepEqual(Object.keys(boot.namespaces).sort(), ['anim', 'arena', 'font', 'hit', 'layout', 'render', 'style', 'svg']);
-  assert.equal(boot.capabilities, 0x3fffffe);
+  assert.equal(boot.capabilities, 0x7ffffffe);
 
   for (const abi of [1, 2, 3, 4]) {
     assert.throws(
@@ -241,14 +241,14 @@ test('M483 core-bootstrap: profiles 1..4 retired, default/only 5; dist-v5 bootst
   }
 });
 
-test('M483 handoff-segments: supported ABI versions = [5]; ABI 5 known mask 0x3fffffe; dist-v5 binds', () => {
+test('M483 handoff-segments: supported ABI versions = [5]; ABI 5 known mask 0x7ffffffe; dist-v5 binds', () => {
   assert.deepEqual([...CORE_HANDOFF_SUPPORTED_ABI_VERSIONS], [5]);
-  assert.equal(CORE_HANDOFF_KNOWN_CAPABILITIES, 0x3fffffe);
-  assert.equal(CORE_HANDOFF_KNOWN_CAPABILITIES_V5, 0x3fffffe);
+  assert.equal(CORE_HANDOFF_KNOWN_CAPABILITIES, 0x7ffffffe);
+  assert.equal(CORE_HANDOFF_KNOWN_CAPABILITIES_V5, 0x7ffffffe);
 
   const binding = loadCoreHandoff({ wasmBytes: V5_BYTES });
   assert.equal(binding.abiVersion, 5);
-  assert.equal(binding.capabilities, 0x3fffffe);
+  assert.equal(binding.capabilities, 0x7ffffffe);
   assert.equal(binding.handoffAbiVersion, 1);
 
   for (const abi of [1, 2, 3, 4]) {

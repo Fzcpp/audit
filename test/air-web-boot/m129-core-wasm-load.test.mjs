@@ -20,7 +20,7 @@ import {
 } from '../../src/air-web-boot/index.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { AIR_WEB_BOOT_ERROR as CODES, isAirWebBootError } from '../../src/air-web-boot/errors.mjs';
-import { CORE_FUNCTION_EXPORTS_V3 as CORE_FUNCTION_EXPORTS } from '../../src/air-kernel-core/core-loader.mjs';
+import { CORE_FUNCTION_EXPORTS_V5 as CORE_FUNCTION_EXPORTS } from '../../src/air-kernel-core/core-loader.mjs';
 import { AirFontShaper, createFontShaper } from '../../src/air-font/font-shaper.mjs';
 import { resolveRenderPlanKernel } from '../../src/air-runtime/index.mjs';
 import {
@@ -483,7 +483,7 @@ test('M129 committed audit_core.wasm (default dist-v4) loads through the real co
   assert.equal(boot.core, null);
 });
 
-test('M418/M442 committed audit_core.wasm dist-v5 (ABI v5 / caps 0x3fffffe) loads through the real core-loader contract', async () => {
+test('M418/M442/M518 committed audit_core.wasm dist-v5 (ABI v5 / caps 0x7ffffffe) loads through the real core-loader contract', async () => {
   const coreBytes = readDist('crates/audit-core/dist-v5/audit_core.wasm');
   const stubAssembly = createStubAssemblyFactory();
   const boot = createAirGameBoot({
@@ -497,17 +497,17 @@ test('M418/M442 committed audit_core.wasm dist-v5 (ABI v5 / caps 0x3fffffe) load
   });
   try {
     await boot.init();
-    assert.equal(boot.core.capabilities, 0x3fffffe);
+    assert.equal(boot.core.capabilities, 0x7ffffffe);
     assert.equal(boot.core.exports.air_core_abi_version(), 5);
-    assert.equal(boot.core.exports.air_core_capabilities(), 0x3fffffe);
-    assert.ok(Object.keys(boot.core.exports).length >= 242, 'ABI v5 export surface (239 functions + memory + linker globals)');
+    assert.equal(boot.core.exports.air_core_capabilities(), 0x7ffffffe);
+    assert.ok(Object.keys(boot.core.exports).length >= 277, 'ABI v5 export surface (274 functions + memory + linker globals)');
     assert.ok(boot.core.memory && typeof boot.core.memory.buffer.byteLength === 'number');
     assert.equal(stubAssembly.instances[0].record.options.unifiedCore, boot.core);
     const diag = boot.getDiagnostics().core;
     assert.equal(diag.enabled, true);
     assert.equal(diag.source, 'plain');
     assert.equal(diag.url, CORE_PLAIN);
-    assert.equal(diag.capabilities, 0x3fffffe);
+    assert.equal(diag.capabilities, 0x7ffffffe);
     assert.equal(diag.abiVersion, 5);
     assert.equal(diag.decompressedBytes, coreBytes.byteLength);
   } finally {

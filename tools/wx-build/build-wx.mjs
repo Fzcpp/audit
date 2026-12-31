@@ -165,7 +165,7 @@ const AUDIT_CORE_DIST = Object.freeze({
   packagePath: WX_ENTRY_AUDIT_CORE_WASM_PATHS.core,
   packageBrPath: WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr,
   // M446: the default unified core is the ABI v5 artifact built from
-  // crates/audit-core with feature `abi-v5` (abi 5, caps 0x3fffffe; 240 required
+  // crates/audit-core with feature `abi-v5` (abi 5, caps 0x7ffffffe; 275 required
   // exports, 242 allowed names including __data_end/__heap_base; 239 functions
   // + memory; flipped from dist-v4 by M446).
   distRel: ['crates', 'audit-core', 'dist-v5', 'audit_core.wasm'],
@@ -235,7 +235,7 @@ const AUDIT_CORE_ALLOWED_EXPORTS = new Set(AUDIT_CORE_EXPORTS);
 
 // M485 (S5-7b): the audit-core build contract is ABI 5 only (dist-v5, the
 // M446 default staged artifact): 240 required / 242 allowed exports, caps
-// known+required 0x3fffffe. ABI 4 (dist-v4) and older cores fail closed on the
+// known+required 0x7ffffffe. ABI 4 (dist-v4) and older cores fail closed on the
 // export surface and the air_core_abi_version() probe.
 const AUDIT_CORE_ABI_CONTRACT = Object.freeze({
   profile: WX_WASM_CORE_PROFILE,
@@ -2052,7 +2052,7 @@ function resolveCoreWasmOverride(options, key) {
 // unified core pair (ABI 5 only, the default staged artifact is dist-v5):
 //   - plain wasm compiles, 0 imports, audit-core ABI 5 profile surface:
 //     240 required / 242 allowed (237 namespace exports incl. the 46 additive
-//     v5 slice exports, caps known+required 0x3fffffe);
+//     v5 slice exports, caps known+required 0x7ffffffe);
 //   - ABI probe: air_core_abi_version() is 5 and air_core_capabilities()
 //     satisfies the ABI 5 known/required capability contract (ABI 4 dist-v4
 //     and older cores fail closed);

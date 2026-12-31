@@ -49,9 +49,9 @@ export const MAX_ADAPTER_DPR = 2;
 export const FALLBACK_VIEWPORT = Object.freeze({ width: 1280, height: 720, dpr: 1 });
 export const CORE_WASM_REL_PATH = 'crates/audit-core/dist-v5/audit_core.wasm';
 
-/** 统一核心 ABI v5：abi 5 + 完整 0x3fffffe capability 掩码（required+known）。 */
+/** 统一核心 ABI v5：abi 5 + 完整 0x7ffffffe capability 掩码（required+known）。 */
 export const CORE_ABI_VERSION = 5;
-export const CORE_REQUIRED_CAPABILITIES = 0x3fffffe;
+export const CORE_REQUIRED_CAPABILITIES = 0x7ffffffe;
 
 function adapterError(code, message, cause) {
   const err = new Error(message);

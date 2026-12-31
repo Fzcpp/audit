@@ -15,7 +15,7 @@
  * Core binding validation (fail-closed, typed `RenderPlanCoreError`):
  *   - Core ABI version 5 only (`air_core_abi_version() === 5`); ABI 1/2/3/4
  *     cores are rejected with `CORE_ABI_VERSION_UNSUPPORTED`. The capability
- *     mask is validated against the committed dist-v5 known mask `0x3fffffe`
+ *     mask is validated against the committed dist-v5 known mask `0x7ffffffe`
  *     (bits 1..25: the v4 bits 1..14 plus additive feature bits 15..23
  *     `CAP_RENDER_S2F_CONTEXT` 0x8000, `CAP_RENDER_S2I_INSTANCE_RANGE`
  *     0x10000, `CAP_RENDER_GEOM_CLIP` 0x20000, `CAP_LAYOUT_TEXT` 0x40000,
@@ -23,7 +23,10 @@
  *     `CAP_FONT_ATLAS_PLAN` 0x200000, `CAP_RENDER_FILTER_MATRIX` 0x400000
  *     and `CAP_RENDER_BG_GEOMETRY` 0x800000, plus bit 24
  *     `CAP_LAYOUT_STICKY_V1` 0x1000000 and bit 25 `CAP_STYLE_SELECTOR_QUERY`
- *     0x2000000); the render namespace bit (0x8) AND `CAP_RENDER_EXT` (0x800)
+ *     0x2000000, 26 CAP_RENDER_FILTER_STEP_MATRIX 0x4000000, 27
+ *     CAP_RENDER_BG_CONIC 0x8000000, 28 CAP_RENDER_GROUP_BOUNDS 0x10000000,
+ *     29 CAP_STYLE_VALUES_PARSE 0x20000000, 30 CAP_STYLE_INLINE_PARSE
+ *     0x40000000); the render namespace bit (0x8) AND `CAP_RENDER_EXT` (0x800)
  *     must be set, shared memory (`exports.memory`) must be present and the
  *     render kernel ABI version must be 3;
  *   - required render exports on ABI 5: the 55-export abi-v3 base
@@ -450,7 +453,7 @@ export const RENDER_PLAN_CORE_RENDER_ABI_VERSION = 3;
 export const RENDER_PLAN_CORE_CORE_ABI_VERSION_V4 = 4;
 export const RENDER_PLAN_CORE_CORE_ABI_VERSION_V5 = 5;
 // S5-7b (M496): the adapter binds unified core ABI 5 only (committed dist-v5:
-// 242 exports, capabilities 0x3fffffe). ABI 2/3/4 bindings fail closed with
+// 277 exports, capabilities 0x7ffffffe). ABI 2/3/4 bindings fail closed with
 // CORE_ABI_VERSION_UNSUPPORTED.
 export const RENDER_PLAN_CORE_SUPPORTED_CORE_ABI = Object.freeze([
   RENDER_PLAN_CORE_CORE_ABI_VERSION_V5,
@@ -463,20 +466,24 @@ export const RENDER_PLAN_CORE_CAPABILITY = Object.freeze({
 // Core ABI v4 capability bits (M367 / crates/audit-core ABI.md): bit 13
 // CAP_RENDER_FILTERS_GROUPS (S2e) and bit 14 CAP_RENDER_RESOURCES (S2d).
 // Historical values only: S5-7b (M496) validates ABI 5 masks against the
-// dist-v5 known mask 0x3fffffe.
+// dist-v5 known mask 0x7ffffffe.
 export const RENDER_PLAN_CORE_CAPABILITY_V4 = Object.freeze({
   RENDER_FILTERS_GROUPS: 0x2000,
   RENDER_RESOURCES: 0x4000,
   KNOWN_MASK: 0x7ffe,
 });
 // Core ABI v5 capability bits (M396 / crates/audit-core ABI.md §13.3, M439
-// 0xfffffe, M456 0x3fffffe): the v4 bits 1..14 plus additive feature bits
-// 15..21 and bits 22 CAP_RENDER_FILTER_MATRIX 0x400000 (abi-v9 COMP-1
-// aggregated into dist-v5), 23 CAP_RENDER_BG_GEOMETRY 0x800000 (abi-v10
+// 0xfffffe, M456 0x3fffffe, M518 0x7ffffffe): the v4 bits 1..14 plus additive
+// feature bits 15..21 and bits 22 CAP_RENDER_FILTER_MATRIX 0x400000 (abi-v9
+// COMP-1 aggregated into dist-v5), 23 CAP_RENDER_BG_GEOMETRY 0x800000 (abi-v10
 // GEOM-2 aggregated into dist-v5), 24 CAP_LAYOUT_STICKY_V1 0x1000000 (layout
-// sticky-v1 linked into dist-v5) and 25 CAP_STYLE_SELECTOR_QUERY 0x2000000
-// (style selector-query linked into dist-v5). KNOWN_MASK is the exact mask
-// reported by the committed dist-v5 core.
+// sticky-v1 linked into dist-v5), 25 CAP_STYLE_SELECTOR_QUERY 0x2000000
+// (style selector-query linked into dist-v5), 26 CAP_RENDER_FILTER_STEP_MATRIX
+// 0x4000000 (render abi-v11), 27 CAP_RENDER_BG_CONIC 0x8000000 (render
+// abi-v12), 28 CAP_RENDER_GROUP_BOUNDS 0x10000000 (render abi-v13), 29
+// CAP_STYLE_VALUES_PARSE 0x20000000 (style values-parse) and 30
+// CAP_STYLE_INLINE_PARSE 0x40000000 (style inline-parse). KNOWN_MASK is the
+// exact mask reported by the committed dist-v5 core.
 export const RENDER_PLAN_CORE_CAPABILITY_V5 = Object.freeze({
   RENDER_S2F_CONTEXT: 0x8000,
   RENDER_S2I_INSTANCE_RANGE: 0x10000,
@@ -489,14 +496,19 @@ export const RENDER_PLAN_CORE_CAPABILITY_V5 = Object.freeze({
   RENDER_BG_GEOMETRY: 0x800000,
   LAYOUT_STICKY_V1: 0x1000000,
   STYLE_SELECTOR_QUERY: 0x2000000,
-  KNOWN_MASK: 0x3fffffe,
+  RENDER_FILTER_STEP_MATRIX: 0x4000000,
+  RENDER_BG_CONIC: 0x8000000,
+  RENDER_GROUP_BOUNDS: 0x10000000,
+  STYLE_VALUES_PARSE: 0x20000000,
+  STYLE_INLINE_PARSE: 0x40000000,
+  KNOWN_MASK: 0x7ffffffe,
 });
 export const RENDER_PLAN_CORE_REQUIRED_CAPABILITIES = Object.freeze(
   CORE_CAP_V5.RENDER | CORE_CAP_V5.RENDER_EXT,
 );
 // S5-7b (M496): the adapter binds core ABI 5 only. The required render export
 // set on ABI 5 is the 55-export abi-v3 base (the exact hard-required subset of
-// the committed dist-v5 242-export surface); the additive S2d/S2e/S2f/S2i/
+// the committed dist-v5 277-export surface); the additive S2d/S2e/S2f/S2i/
 // abi-v9/abi-v10/abi-v11 slices stay export feature-detected. The historical
 // per-ABI constants stay exported as pinned historical values only.
 export const RENDER_PLAN_CORE_REQUIRED_EXPORTS_43 = Object.freeze([

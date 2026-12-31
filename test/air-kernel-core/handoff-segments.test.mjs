@@ -84,7 +84,7 @@ test('M254 handoff-segments constants mirror ABI §11.5/§11.6 kinds, slots, err
   assert.equal(CORE_HANDOFF_DESC_WORDS, 8);
   assert.equal(CORE_HANDOFF_DESC_BYTES, 32);
   assert.equal(CORE_HANDOFF_CAPABILITY, 0x1000);
-  assert.equal(CORE_HANDOFF_KNOWN_CAPABILITIES, 0x1ffe);
+  assert.equal(CORE_HANDOFF_KNOWN_CAPABILITIES, 0x7ffffffe);
   assert.equal(CORE_HANDOFF_REQUIRED_EXPORTS.length, 7);
   assert.ok(CORE_HANDOFF_REQUIRED_EXPORTS.includes('air_arena_segment_desc'));
   assert.ok(CORE_HANDOFF_REQUIRED_EXPORTS.includes('air_arena_segment_epoch'));
@@ -327,7 +327,7 @@ test('M254 loadCoreHandoff fails closed on dist-v1/v2, non-v3 ABIs, bad masks an
     (err) => err.details.reason === 'reserved-bit-set',
   );
   expectHandoffError(
-    () => createCoreHandoffBinding(withExports({ air_core_capabilities: () => 0x1ffe | (1 << 20) })),
+    () => createCoreHandoffBinding(withExports({ air_core_capabilities: () => 0x7ffffffe | (1 << 31) })),
     CORE_HANDOFF_ERROR.CAPABILITIES_INVALID,
     (err) => err.details.reason === 'unknown-bits',
   );
@@ -345,9 +345,9 @@ test('M254 loadCoreHandoff fails closed on dist-v1/v2, non-v3 ABIs, bad masks an
   // ABI v4 and v5 are accepted by the handoff binding (same arena registry surface).
   const abi4 = createCoreHandoffBinding(withExports({ air_core_abi_version: () => 4 }));
   assert.equal(abi4.abiVersion, 4);
-  const abi5 = createCoreHandoffBinding(withExports({ air_core_abi_version: () => 5, air_core_capabilities: () => 0x3fffffe }));
+  const abi5 = createCoreHandoffBinding(withExports({ air_core_abi_version: () => 5, air_core_capabilities: () => 0x7ffffffe }));
   assert.equal(abi5.abiVersion, 5);
-  assert.equal(abi5.capabilities, 0x3fffffe);
+  assert.equal(abi5.capabilities, 0x7ffffffe);
   expectHandoffError(
     () => createCoreHandoffBinding(withExports({ air_core_abi_version: () => { throw new Error('boom'); } })),
     CORE_HANDOFF_ERROR.ABI_PROBE_FAILED,

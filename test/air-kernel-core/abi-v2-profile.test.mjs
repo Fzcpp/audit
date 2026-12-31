@@ -172,7 +172,7 @@ test('M204 v1 defaults stay unchanged while v2 tables add 47 functions / caps 0x
   assert.equal(resolveCoreAbiProfile(2), CORE_ABI_PROFILES[2]);
   assert.equal(resolveCoreAbiProfile(3), CORE_ABI_PROFILES[3]);
   assert.equal(resolveCoreAbiProfile(4), CORE_ABI_PROFILES[4]);
-  // M418/M442/M456: core ABI 5 is a supported profile (0x3fffffe known mask); 6+ fails.
+  // M418/M442/M456/M518: core ABI 5 is a supported profile (0x7ffffffe known mask); 6+ fails.
   assert.equal(resolveCoreAbiProfile(5), CORE_ABI_PROFILES[5]);
   assert.equal(CORE_ABI_PROFILES[5].abiVersion, 5);
   assert.throws(
@@ -204,7 +204,7 @@ test('M204 v1 defaults stay unchanged while v2 tables add 47 functions / caps 0x
   assert.equal(resolveCapabilityProfile(2), CORE_CAPABILITY_PROFILES[2]);
   assert.equal(resolveCapabilityProfile(3), CORE_CAPABILITY_PROFILES[3]);
   assert.equal(resolveCapabilityProfile(4), CORE_CAPABILITY_PROFILES[4]);
-  // M418/M442/M456: capability profile 5 exists (known mask 0x3fffffe); 6+ fails closed.
+  // M418/M442/M456/M518: capability profile 5 exists (known mask 0x7ffffffe); 6+ fails closed.
   assert.equal(resolveCapabilityProfile(5), CORE_CAPABILITY_PROFILES[5]);
   assert.throws(
     () => resolveCapabilityProfile(6),
@@ -278,15 +278,15 @@ test('M204 core-loader: v1 capability validation stays strict; abi 2 accepts 0xf
     () => validateCoreCapabilities(0x8000, { abi: 4 }),
     (err) => err instanceof CoreLoaderError && err.unknownBits === 0x8000,
   );
-  // M418/M442/M456: abi 5 accepts the v5 known mask 0x3fffffe (0xffe is a
-  // valid subset) and rejects bits outside it; an unknown abi 6 still fails
+  // M418/M442/M456/M518: abi 5 accepts the v5 known mask 0x7ffffffe (0xffe is
+  // a valid subset) and rejects bits outside it; an unknown abi 6 still fails
   // closed.
   assert.equal(validateCoreCapabilities(0xffe, { abi: 5 }), 0xffe);
   assert.equal(validateCoreCapabilities(0xfffffe, { abi: 5 }), 0xfffffe);
-  assert.equal(validateCoreCapabilities(0x3fffffe, { abi: 5 }), 0x3fffffe);
+  assert.equal(validateCoreCapabilities(0x7ffffffe, { abi: 5 }), 0x7ffffffe);
   assert.throws(
-    () => validateCoreCapabilities(0x4000000, { abi: 5 }),
-    (err) => err instanceof CoreLoaderError && err.unknownBits === 0x4000000,
+    () => validateCoreCapabilities(0x80000000, { abi: 5 }),
+    (err) => err instanceof CoreLoaderError && err.unknownBits === 0x80000000,
   );
   assert.throws(
     () => validateCoreCapabilities(0xffe, { abi: 6 }),
@@ -412,14 +412,14 @@ test('M204 capability-router: abi 2 accepts 0xffe and routes hit/svg/anim; v1 de
     () => validateCapabilities(0x8000, { abi: 4 }),
     (err) => err instanceof CapabilityRouterError && err.details.unknownBits === 0x8000,
   );
-  // M418/M442/M456: abi 5 accepts the v5 known mask 0x3fffffe (0xffe is a
-  // valid subset); an unknown abi 6 still fails closed.
+  // M418/M442/M456/M518: abi 5 accepts the v5 known mask 0x7ffffffe (0xffe is
+  // a valid subset); an unknown abi 6 still fails closed.
   assert.equal(validateCapabilities(0xffe, { abi: 5 }), 0xffe);
   assert.equal(validateCapabilities(0xfffffe, { abi: 5 }), 0xfffffe);
-  assert.equal(validateCapabilities(0x3fffffe, { abi: 5 }), 0x3fffffe);
+  assert.equal(validateCapabilities(0x7ffffffe, { abi: 5 }), 0x7ffffffe);
   assert.throws(
-    () => validateCapabilities(0x4000000, { abi: 5 }),
-    (err) => err instanceof CapabilityRouterError && err.details.unknownBits === 0x4000000,
+    () => validateCapabilities(0x80000000, { abi: 5 }),
+    (err) => err instanceof CapabilityRouterError && err.details.unknownBits === 0x80000000,
   );
   assert.throws(
     () => validateCapabilities(0xffe, { abi: 6 }),

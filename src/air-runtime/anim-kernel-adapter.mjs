@@ -18,10 +18,14 @@
  *     present and callable;
  *   - the capability mask is validated with the same rules as
  *     `capability-router.mjs` (`validateCapabilities(..., { abi: 5 })`:
- *     reserved bit 0 clear, no bits outside the dist-v5 known mask `0x3fffffe`
+ *     reserved bit 0 clear, no bits outside the dist-v5 known mask `0x7ffffffe`
  *     incl. bits 22/23 `CAP_RENDER_FILTER_MATRIX 0x400000` and
  *     `CAP_RENDER_BG_GEOMETRY 0x800000` plus bits 24/25
- *     `CAP_LAYOUT_STICKY_V1 0x1000000` and `CAP_STYLE_SELECTOR_QUERY 0x2000000`);
+ *     `CAP_LAYOUT_STICKY_V1 0x1000000`, `CAP_STYLE_SELECTOR_QUERY 0x2000000`,
+ *     `CAP_RENDER_FILTER_STEP_MATRIX 0x4000000`, `CAP_RENDER_BG_CONIC
+ *     0x8000000`, `CAP_RENDER_GROUP_BOUNDS 0x10000000`,
+ *     `CAP_STYLE_VALUES_PARSE 0x20000000` and `CAP_STYLE_INLINE_PARSE
+ *     0x40000000`);
  *     a wrapper-supplied mask must agree with the probe;
  *   - `canUseCore(mask, 'anim', { abi: 5 })` must be true: a core without
  *     `CAP_ANIM` (0x400) throws `CAPABILITY_MISSING` (fail-closed);
@@ -157,7 +161,7 @@ export const ANIM_KERNEL_ADAPTER_SCHEMA = 'anim-kernel-adapter/1';
 export const ANIM_KERNEL_NAMESPACE = 'anim';
 export const ANIM_KERNEL_ABI_VERSION = 1;
 // S5-7b (M484): the anim adapter binds unified core ABI v5 only (dist-v5,
-// known capability mask 0x3fffffe). Older ABI cores (v1..v4) fail closed as
+// known capability mask 0x7ffffffe). Older ABI cores (v1..v4) fail closed as
 // CORE_ABI_VERSION_MISMATCH.
 export const ANIM_KERNEL_CORE_ABI_VERSION = CORE_ABI_VERSION_V5;
 export const ANIM_KERNEL_CORE_ABI_VERSION_V4 = 4;
@@ -166,9 +170,9 @@ export const ANIM_KERNEL_SUPPORTED_CORE_ABI_VERSIONS = Object.freeze([
   ANIM_KERNEL_CORE_ABI_VERSION_V5,
 ]);
 export const ANIM_KERNEL_CAPABILITY = CORE_CAP_V5.ANIM;
-export const ANIM_KERNEL_KNOWN_CAPABILITIES = 0x3fffffe;
+export const ANIM_KERNEL_KNOWN_CAPABILITIES = 0x7ffffffe;
 export const ANIM_KERNEL_KNOWN_CAPABILITIES_V4 = 0x7ffe;
-export const ANIM_KERNEL_KNOWN_CAPABILITIES_V5 = 0x3fffffe;
+export const ANIM_KERNEL_KNOWN_CAPABILITIES_V5 = 0x7ffffffe;
 export const ANIM_KERNEL_KNOWN_CAPABILITIES_BY_ABI = Object.freeze({
   [ANIM_KERNEL_CORE_ABI_VERSION_V5]: ANIM_KERNEL_KNOWN_CAPABILITIES_V5,
 });
@@ -585,7 +589,7 @@ function wordsToBytes(words) {
 // ---------------------------------------------------------------------------
 
 function readValidatedCapabilities(raw, source, abiVersion) {
-  // S5-7b (M484): only the ABI 5 profile is accepted (known mask 0x3fffffe);
+  // S5-7b (M484): only the ABI 5 profile is accepted (known mask 0x7ffffffe);
   // the router's validateCapabilities enforces the same fail-closed rules (u32,
   // reserved bit 0 clear, no unknown bits).
   if (abiVersion !== ANIM_KERNEL_CORE_ABI_VERSION_V5) {

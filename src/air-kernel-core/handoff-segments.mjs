@@ -12,7 +12,7 @@
  *
  *   - `createCoreHandoffBinding(core, options)` validates a core binding
  *     fail-closed: `air_core_abi_version()` is `5`, a valid capability mask
- *     for ABI 5 (0x3fffffe) with `CAP_ARENA_HANDOFF`
+ *     for ABI 5 (0x7ffffffe) with `CAP_ARENA_HANDOFF`
  *     (0x1000) set, all seven `air_arena_*` exports callable,
  *     `air_arena_handoff_abi_version() === 1`, and one shared memory. ABI
  *     v1-v4 cores and any missing export/capability are rejected with a typed
@@ -65,7 +65,7 @@ export const CORE_HANDOFF_ABI_VERSION = 1;
 export const CORE_HANDOFF_DESC_WORDS = 8;
 export const CORE_HANDOFF_DESC_BYTES = CORE_HANDOFF_DESC_WORDS * 4;
 export const CORE_HANDOFF_CAPABILITY = CORE_CAP_V5.ARENA_HANDOFF;
-// ABI 5 known mask (bits 1..25 = 0x3fffffe). The handoff registry itself
+// ABI 5 known mask (bits 1..30 = 0x7ffffffe). The handoff registry itself
 // (CAP_ARENA_HANDOFF 0x1000, handoff ABI 1, seven air_arena_* exports) is
 // unchanged across the retired v3/v4 profiles and ABI 5.
 export const CORE_HANDOFF_KNOWN_CAPABILITIES = CORE_KNOWN_MASK_V5;

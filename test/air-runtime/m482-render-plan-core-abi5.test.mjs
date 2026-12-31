@@ -2,11 +2,11 @@
 //
 // Covers:
 //   - the committed crates/audit-core/dist-v5/audit_core.wasm
-//     (air_core_abi_version() == 5, air_core_capabilities() == 0x3fffffe,
-//     242 exports) instantiates and builds a simple render plan (a
+//     (air_core_abi_version() == 5, air_core_capabilities() == 0x7ffffffe,
+//     277 exports) instantiates and builds a simple render plan (a
 //     background-color div) end-to-end;
 //   - ABI-5-only constants: RENDER_PLAN_CORE_SUPPORTED_CORE_ABI == [5],
-//     capability known mask 0x3fffffe, 55-export required base;
+//     capability known mask 0x7ffffffe, 55-export required base;
 //   - ABI 2 / 3 / 4 bindings (synthetic probes on the dist-v5 export surface
 //     and the real committed dist-v2 / dist-v3 / dist-v4 artifacts) fail
 //     closed with the typed RenderPlanCoreError CORE_ABI_VERSION_UNSUPPORTED
@@ -44,7 +44,7 @@ import { STYLE_RECORD_V2_SCHEMA_REV_V1 } from '../../src/air-contracts/style-rec
 
 const DIST_V5_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
 const V5_WASM = new Uint8Array(readFileSync(DIST_V5_URL));
-const DIST_V5_CAPABILITIES = 0x3fffffe;
+const DIST_V5_CAPABILITIES = 0x7ffffffe;
 
 function instantiate(bytes) {
   const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});
@@ -145,7 +145,7 @@ function syntheticInput(row) {
 test('M496 ABI 5 only: committed dist-v5 binds with ABI-5-only constants and builds a background-color div', () => {
   assert.equal(V5_CORE.exports.air_core_abi_version(), 5);
   assert.equal(V5_CORE.exports.air_core_capabilities(), DIST_V5_CAPABILITIES);
-  assert.equal(Object.keys(V5_CORE.exports).length, 242, 'committed dist-v5 exposes 242 exports');
+  assert.equal(Object.keys(V5_CORE.exports).length, 277, 'committed dist-v5 exposes 277 exports');
 
   assert.deepEqual([...RENDER_PLAN_CORE_SUPPORTED_CORE_ABI], [5]);
   assert.equal(RENDER_PLAN_CORE_CORE_ABI_VERSION_V5, 5);
@@ -272,8 +272,8 @@ test('M496 ABI 5 only: capability masks, missing capabilities and missing export
     exports: { ...V5_CORE.exports, air_core_capabilities: () => mask },
     memory: V5_CORE.memory,
   });
-  // Reserved bit 0 / unknown bits outside the dist-v5 known mask 0x3fffffe.
-  for (const mask of [0x3fffffd, 0x3fffffe | (1 << 26), 0xfffffff, 0xffffffff, 0.5]) {
+  // Reserved bit 0 / unknown bits outside the dist-v5 known mask 0x7ffffffe.
+  for (const mask of [0x7fffffd, 0x7ffffffe | (1 << 31), 0xfffffff, 0xffffffff, 0.5]) {
     expectCoreError(
       () => withCaps(mask),
       RENDER_PLAN_CORE_ERROR.CAPABILITIES_INVALID,
@@ -317,15 +317,15 @@ test('M496 ABI 5 only: capability masks, missing capabilities and missing export
 test('M496 ABI 5 only: kernel staging and feature-detect slices keep working on dist-v5', () => {
   const adapter = createRenderPlanCoreAdapter(V5_CORE);
   try {
-    // Feature detection: S2d / S2e / S2f / S2i / abi-v9 / abi-v10 exports present
-    // on dist-v5; abi-v11 per-step filter matrix is not in dist-v5 yet.
+    // Feature detection: S2d / S2e / S2f / S2i / abi-v9 / abi-v10 / abi-v11
+    // exports present on dist-v5 (M518 aggregates render abi-v13).
     assert.equal(adapter.s2dAvailable, true);
     assert.equal(adapter.s2eAvailable, true);
     assert.equal(adapter.s2fAvailable, true);
     assert.equal(adapter.s2iAvailable, true);
     assert.equal(adapter.filterMatrixAvailable, true);
     assert.equal(adapter.bgGeometryAvailable, true);
-    assert.equal(adapter.filterStepMatrixAvailable, false);
+    assert.equal(adapter.filterStepMatrixAvailable, true);
 
     // rev1 / rev2 / rev3 StyleRecord rows stage unchanged (no downgrade).
     for (const rev of [1, 2, 3]) {

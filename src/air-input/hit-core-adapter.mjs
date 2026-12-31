@@ -11,7 +11,7 @@
  *     (`HIT_CORE_ABI_VERSION`, dist-v5); older ABI cores (v1..v4) fail closed
  *     as `HIT_CORE_ADAPTER_CORE_ABI_VERSION_MISMATCH`;
  *   - `air_core_capabilities()` is a valid ABI 5 mask (reserved bit 0 clear,
- *     no bits outside the dist-v5 known mask 0x3fffffe) and agrees with the
+ *     no bits outside the dist-v5 known mask 0x7ffffffe) and agrees with the
  *     supplied `capabilities` when both are present;
  *   - the HIT_TEST capability bit (`0x100`) must be set — a core without it
  *     fails closed with `HIT_CORE_ADAPTER_CAPABILITY_MISSING`;
@@ -53,13 +53,13 @@ import { packHit1 } from './hit1-pack.mjs';
 export const HIT_CORE_ADAPTER_NAME = 'hit-core-adapter';
 export const HIT_CORE_NAMESPACE = 'hit';
 // S5-7b (M484): the hit-test adapter binds unified core ABI v5 only (dist-v5,
-// known capability mask 0x3fffffe). Older ABI cores (v1..v4) fail closed as
+// known capability mask 0x7ffffffe). Older ABI cores (v1..v4) fail closed as
 // CORE_ABI_VERSION_MISMATCH.
 export const HIT_CORE_ABI_VERSION = CORE_ABI_VERSION_V5;
 export const HIT_CORE_ABI_VERSION_V4 = 4;
 export const HIT_CORE_ABI_VERSION_V5 = 5;
 export const HIT_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
-export const HIT_CORE_KNOWN_CAPABILITIES_V5 = 0x3fffffe;
+export const HIT_CORE_KNOWN_CAPABILITIES_V5 = 0x7ffffffe;
 export const HIT_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([
   HIT_CORE_ABI_VERSION_V5,
 ]);
@@ -192,7 +192,7 @@ function errorMessage(error) {
 }
 
 // S5-7b (M484): ABI 5-only capability validation against the dist-v5 known
-// mask 0x3fffffe (u32, reserved bit 0 clear, no unknown bits).
+// mask 0x7ffffffe (u32, reserved bit 0 clear, no unknown bits).
 function validateHitCapabilities(raw) {
   if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 0xffffffff) {
     throw new Error(`air_core_capabilities must be a uint32 integer, got ${String(raw)}`);

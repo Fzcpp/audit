@@ -2,7 +2,7 @@
 // bind the unified core ABI v5 ONLY.
 //
 // Accepts: the committed crates/audit-core/dist-v5/audit_core.wasm
-// (air_core_abi_version() == 5, air_core_capabilities() == 0x3fffffe) is
+// (air_core_abi_version() == 5, air_core_capabilities() == 0x7ffffffe) is
 // accepted by every adapter, and each adapter's ABI/known-mask constants
 // pin the exact dist-v5 value.
 //
@@ -79,7 +79,7 @@ const DIST_V5 = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v5', 'audit_c
 
 const V5_BYTES = fs.readFileSync(DIST_V5);
 
-const DIST_V5_CAPABILITIES = 0x3fffffe;
+const DIST_V5_CAPABILITIES = 0x7ffffffe;
 
 // Real committed dist-v5 core, loaded through the canonical core loader.
 const CORE_V5 = loadCoreWasm({ wasmBytes: V5_BYTES, abi: 5 });
@@ -133,7 +133,7 @@ const ADAPTERS = Object.freeze([
   },
 ]);
 
-test('M484 S5-7b adapter constants pin ABI 5 only and the dist-v5 known mask 0x3fffffe', () => {
+test('M484 S5-7b adapter constants pin ABI 5 only and the dist-v5 known mask 0x7ffffffe', () => {
   assert.equal(CORE_V5.exports.air_core_abi_version(), 5);
   assert.equal(CORE_V5.exports.air_core_capabilities(), DIST_V5_CAPABILITIES);
 
@@ -242,9 +242,9 @@ test('M484 S5-7b an ABI 4 core carrying the dist-v4 mask 0x7ffe is rejected by e
 
 test('M484 S5-7b ABI 5 masks outside the dist-v5 known mask or with reserved bit 0 fail closed', () => {
   const coreAbi5 = (caps) => syntheticCore(5, caps);
-  // 0x7fffffe sets bit 26 (outside 0x3fffffe); 0x3fffffd sets reserved bit 0.
+  // 0x80000001 sets reserved bit 0 and bit 31 (outside 0x7ffffffe).
   for (const adapter of ADAPTERS) {
-    for (const caps of [0x7fffffe, 0x3fffffd]) {
+    for (const caps of [0x80000001, 0x7fffffd]) {
       assert.throws(
         () => adapter.create(coreAbi5(caps)),
         (err) => {

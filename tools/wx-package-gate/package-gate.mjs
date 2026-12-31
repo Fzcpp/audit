@@ -77,13 +77,14 @@ export function isNonCanonicalWasmPath(relPath) {
 // the canonical rule above is the only contract and reports this fixed marker.
 export const AUDIT_WASM_PLACEMENT_MODE = 'core';
 
-// M92/M196/M223/M232/M256/M289/M349/M367/M375/M386/M485: pinned final-form
-// export surface for the single unified core (ABI 5 only, dist-v5: 240 required
-// / 242 allowed — 237 namespace functions incl. the 46 additive v5 slice
+// M92/M196/M223/M232/M256/M289/M349/M367/M375/M386/M485/M518: pinned final-form
+// export surface for the single unified core (ABI 5 only, dist-v5: 275 required
+// / 277 allowed — 272 namespace functions incl. the 81 additive v5 slice
 // exports + 2 core ABI exports + memory required; __data_end/__heap_base
 // allowed but optional; the 3 style content-info exports air_style_content_count
-// / _len / _ptr are required namespace exports; render namespace 88 = 55 v3 +
-// 13 filters/groups + 5 resources/image-item + 15 v5 slice exports).
+// / _len / _ptr are required namespace exports; render namespace 101 = 55 v3 +
+// 13 filters/groups + 5 resources/image-item + 28 v5 slice exports; style
+// namespace 55 = 20 v4 + 13 selector + 11 values-parse + 11 inline-parse).
 // M485 (S5-7b): ABI 5 is the only accepted final form; ABI 4 (dist-v4) and
 // ABI v3/v2/v1 cores fail closed on the air_core_abi_version() probe with
 // AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH.
@@ -293,14 +294,14 @@ const AUDIT_CORE_NAMESPACE_EXPORT_NAMES = Object.freeze([
 // M485: unified core ABI 5 contract pinned at gate level (mirrors wx-wasm-loader
 // WX_WASM_CORE_ABI_VERSION / WX_WASM_CORE_CAPABILITY_MASK /
 // WX_WASM_CORE_REQUIRED_CAPABILITY_MASK; self-contained literal). ABI 5 is
-// strictly additive over v4: 237 namespace exports (the 191 v4 names + the 46
-// additive v5 slice exports) + 2 core ABI + memory = 240 required / 242
-// allowed; caps known/required 0x3fffffe (every linked v5 bit). ABI 4
+// strictly additive over v4: 272 namespace exports (the 191 v4 names + the 81
+// additive v5 slice exports) + 2 core ABI + memory = 275 required / 277
+// allowed; caps known/required 0x7ffffffe (every linked v5 bit). ABI 4
 // (dist-v4) and ABI v3/v2/v1 cores fail closed with
 // AUDIT_WASM_FINAL_FORM_ABI_VERSION_MISMATCH.
 export const AUDIT_CORE_FINAL_FORM_ABI_VERSION = 5;
-export const AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK = 0x3fffffe;
-export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES = 0x3fffffe;
+export const AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK = 0x7ffffffe;
+export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES = 0x7ffffffe;
 
 // M485: version-suffixed aliases for the same ABI 5 pins (kept so existing
 // named imports keep resolving; no ABI 4 pin remains).
@@ -308,9 +309,10 @@ export const AUDIT_CORE_FINAL_FORM_ABI_VERSION_V5 = AUDIT_CORE_FINAL_FORM_ABI_VE
 export const AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK_V5 = AUDIT_CORE_FINAL_FORM_CAPABILITY_MASK;
 export const AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES_V5 = AUDIT_CORE_FINAL_FORM_REQUIRED_CAPABILITIES;
 
-// M418/M442/M456: the 46 additive core ABI v5 slice exports (5 layout
+// M418/M442/M456/M518: the 81 additive core ABI v5 slice exports (5 layout
 // text-layout-v1 + 4 layout sticky-v1, 8 style selector-parse + 5 style
-// selector-query, 15 render S2f/S2i/GEOM-1/COMP-1/GEOM-2, 6 SVG svg-query,
+// selector-query + 11 style values-parse + 11 style inline-parse, 28 render
+// S2f/S2i/GEOM-1/COMP-1/GEOM-2/COMP-1a/COMP-1b/COMP-1d, 6 SVG svg-query,
 // 3 font-shaper atlas-plan).
 const AUDIT_CORE_V5_ADDITIVE_EXPORT_NAMES = Object.freeze([
   'air_layout_text_abi_version',
@@ -335,6 +337,28 @@ const AUDIT_CORE_V5_ADDITIVE_EXPORT_NAMES = Object.freeze([
   'air_style_selector_query_program_ensure',
   'air_style_selector_query_result_count',
   'air_style_selector_query_result_ptr',
+  'air_style_value_abi_version',
+  'air_style_value_error_code',
+  'air_style_value_parse_color',
+  'air_style_value_parse_filter',
+  'air_style_value_parse_length',
+  'air_style_value_parse_transform',
+  'air_style_value_result_count',
+  'air_style_value_result_ptr',
+  'air_style_value_result_stride',
+  'air_style_value_text_len',
+  'air_style_value_text_ptr',
+  'air_style_inline_abi_version',
+  'air_style_inline_entry_count',
+  'air_style_inline_entry_ptr',
+  'air_style_inline_entry_stride_u32',
+  'air_style_inline_error_code',
+  'air_style_inline_is_dynamic',
+  'air_style_inline_parse_css_text',
+  'air_style_inline_set_property',
+  'air_style_inline_text_pool_len',
+  'air_style_inline_text_pool_ptr',
+  'air_style_inline_validate_longhand',
   'air_render_bg_geometry_count',
   'air_render_bg_geometry_ptr',
   'air_render_bg_geometry_stride_floats',
@@ -350,6 +374,19 @@ const AUDIT_CORE_V5_ADDITIVE_EXPORT_NAMES = Object.freeze([
   'air_render_item_instance_range_stride_u32',
   'air_render_set_clip_refbox',
   'air_render_set_context',
+  'air_render_bg_conic_count',
+  'air_render_bg_conic_ptr',
+  'air_render_bg_conic_stride_floats',
+  'air_render_filter_step_matrix_count',
+  'air_render_filter_step_matrix_ptr',
+  'air_render_filter_step_matrix_stride_floats',
+  'air_render_group_blur_outset',
+  'air_render_group_bounds_abi_version',
+  'air_render_group_bounds_compute',
+  'air_render_group_bounds_in_stride_floats',
+  'air_render_group_bounds_max_dimension',
+  'air_render_group_bounds_out_stride_floats',
+  'air_render_group_shadow_outset',
   'air_svg_query_abi_version',
   'air_svg_query_input_ensure',
   'air_svg_query_last_status',
@@ -362,8 +399,8 @@ const AUDIT_CORE_V5_ADDITIVE_EXPORT_NAMES = Object.freeze([
 ]);
 
 // M485: the audit-core ABI 5 namespace surface = the 191 v4 base namespace
-// names (AUDIT_CORE_NAMESPACE_EXPORT_NAMES) + the 46 additive v5 slice exports
-// = 237 names.
+// names (AUDIT_CORE_NAMESPACE_EXPORT_NAMES) + the 81 additive v5 slice exports
+// = 272 names.
 const AUDIT_CORE_V5_NAMESPACE_EXPORT_NAMES = Object.freeze([
   ...AUDIT_CORE_NAMESPACE_EXPORT_NAMES,
   ...AUDIT_CORE_V5_ADDITIVE_EXPORT_NAMES,
@@ -384,9 +421,9 @@ function pinnedExports(allNames, requiredNames, abiPin = null) {
   });
 }
 
-// M418/M442/M456/M485: ABI 5 final-form profile — the only profile
-// (237 namespace exports + 2 core ABI + memory = 240 required / 242 allowed;
-// caps known+required 0x3fffffe).
+// M418/M442/M456/M485/M518: ABI 5 final-form profile — the only profile
+// (272 namespace exports + 2 core ABI + memory = 275 required / 277 allowed;
+// caps known+required 0x7ffffffe).
 const AUDIT_CORE_FINAL_FORM_CORE_V5 = pinnedExports(
   [...AUDIT_CORE_V5_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory', '__data_end', '__heap_base'],
   [...AUDIT_CORE_V5_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory'],
@@ -632,8 +669,8 @@ export function validateWasmModuleFinalForm(bytes, expected = {}) {
   // M485 ABI 5-only final form: when the expectation carries `abiProfiles`
   // (map of core ABI version -> pinned profile), the module is instantiated
   // once and its air_core_abi_version() probe selects the exact profile. The
-  // map holds only ABI 5 (240 required / 242 allowed / caps known+required
-  // 0x3fffffe, dist-v5); any other ABI version (v4/v3/v2/v1) fails closed.
+  // map holds only ABI 5 (275 required / 277 allowed / caps known+required
+  // 0x7ffffffe, dist-v5); any other ABI version (v4/v3/v2/v1) fails closed.
   const abiProfiles = rawExpectation.abiProfiles !== undefined && rawExpectation.abiProfiles !== null
     ? rawExpectation.abiProfiles
     : null;
