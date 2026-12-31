@@ -1,10 +1,10 @@
 /**
  * M547 cssText serialization through the inline kernel serializer when supported.
  *
- * Self-contained Node suite (no cargo): instantiates committed wasm cores:
- *   - `dist-values-ext/audit_style_kernel.wasm` (inline base + inline-parse-ext)
- *   - `dist-inline-parse/audit_style_kernel.wasm` (plain 12-export inline core,
- *     no `air_style_inline_serialize_*` exports)
+ * Self-contained Node suite (no cargo): instantiates the committed unified core
+ * `crates/audit-core/dist-v5/audit_core.wasm` (full inline-parse-ext surface),
+ * plus a binding derived from it without the `air_style_inline_serialize_*`
+ * exports for the missing-ext fail-closed path.
  */
 
 import test, { afterEach } from 'node:test';
@@ -35,12 +35,11 @@ function instantiateExports(relativePath) {
   return new WebAssembly.Instance(mod, {}).exports;
 }
 
-const extExports = instantiateExports(
-  '../../crates/audit-style-kernel/dist-values-ext/audit_style_kernel.wasm',
-);
-const plainExports = instantiateExports(
-  '../../crates/audit-style-kernel/dist-inline-parse/audit_style_kernel.wasm',
-);
+const extExports = instantiateExports('../../crates/audit-core/dist-v5/audit_core.wasm');
+const plainExports = { ...extExports };
+delete plainExports.air_style_inline_serialize_entries;
+delete plainExports.air_style_inline_serialize_result_ptr;
+delete plainExports.air_style_inline_serialize_result_len;
 
 const initialProvider = getInlineCoreAdapterProvider();
 const restoreProvider = () => setInlineCoreAdapterProvider(initialProvider);
@@ -80,7 +79,7 @@ function makeSpyBinding(baseExports, overrides = {}) {
   return { binding: { exports: wrappedExports, memory: baseExports.memory }, counts };
 }
 
-test('M547 style.mjs keeps exact 4 named exports and committed wasm profiles match expectations', () => {
+test('M547 style.mjs keeps exact 4 named exports and unified core profile matches expectations', () => {
   assert.deepEqual(Object.keys(styleModule).sort(), [
     'VStyleDeclaration',
     'createStyleDeclaration',
@@ -96,7 +95,7 @@ test('M547 style.mjs keeps exact 4 named exports and committed wasm profiles mat
   assert.equal(plainExports.air_style_inline_serialize_result_len, undefined);
 });
 
-test('M547 bound on dist-values-ext: cssText uses kernel serializer, round-trips entries, zero state/_onChange mutation', () => {
+test('M547 bound on unified core: cssText uses kernel serializer, round-trips entries, zero state/_onChange mutation', () => {
   try {
     const { binding, counts } = makeSpyBinding(extExports);
     const kernelAdapter = createInlineCoreAdapter(binding);
@@ -180,7 +179,7 @@ test('M547 bound on dist-values-ext: cssText uses kernel serializer, round-trips
   }
 });
 
-test('M547 bound on dist-values-ext: element style attribute sync and subsequent writes stay consistent after kernel serialize', () => {
+test('M547 bound on unified core: element style attribute sync and subsequent writes stay consistent after kernel serialize', () => {
   try {
     const { binding, counts } = makeSpyBinding(extExports);
     setInlineCoreAdapterProvider(binding);
@@ -246,7 +245,7 @@ test('M547 unbound (provider null): cssText and serializeStyleEntries fail close
   }
 });
 
-test('M547 bound to plain dist-inline-parse (no serialize ext): cssText fails closed with MISSING_EXPORTS while parse works', () => {
+test('M547 bound to a serialize-less binding (no serialize ext): cssText fails closed with MISSING_EXPORTS while parse works', () => {
   try {
     const plainBinding = { exports: plainExports, memory: plainExports.memory };
     const adapter = createInlineCoreAdapter(plainBinding);

@@ -106,7 +106,7 @@ function loadInlineExports() {
 }
 
 function loadValueExports() {
-  return instantiateWasm('crates/audit-style-kernel/dist-values-parse/audit_style_kernel.wasm');
+  return instantiateWasm('crates/audit-core/dist-v5/audit_core.wasm');
 }
 
 function wrapInlineExportsSpy(realExports, counts) {

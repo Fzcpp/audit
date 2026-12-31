@@ -23,9 +23,9 @@
  *   5. kernel failures fail closed: typed `InlineCoreAdapterError` propagates
  *      out of `setAttribute` / `cloneNode` / `_replaceEntries`, entries stay
  *      untouched and no JS parser fallback runs;
- *   6. unbound usage and plain 12-export `dist-inline-parse` bindings lacking
- *      `air_style_inline_serialize_entries` fail closed with typed
- *      `InlineCoreAdapterError` (`MISSING_EXPORTS`) instead of falling back to JS.
+ *   6. unbound usage and bindings lacking `air_style_inline_serialize_entries`
+ *      fail closed with typed `InlineCoreAdapterError` (`MISSING_EXPORTS`)
+ *      instead of falling back to JS.
  */
 
 import test, { after, afterEach, before } from 'node:test';
@@ -48,17 +48,17 @@ import {
 } from '../../src/air-vnode/index.mjs';
 
 const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
-const PLAIN_WASM_URL = new URL('../../crates/audit-style-kernel/dist-inline-parse/audit_style_kernel.wasm', import.meta.url);
 const wasmModule = new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(WASM_URL))));
 const ex = new WebAssembly.Instance(wasmModule, {}).exports;
 const binding = { exports: ex, memory: ex.memory };
 const kernelAdapter = createInlineCoreAdapter(binding);
 
-const plainInstance = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(PLAIN_WASM_URL)))),
-  {},
-);
-const plainEx = plainInstance.exports;
+// Binding without the inline serialize exports: parses/expands via the same
+// kernel, but `air_style_inline_serialize_entries` is absent.
+const plainEx = { ...ex };
+delete plainEx.air_style_inline_serialize_entries;
+delete plainEx.air_style_inline_serialize_result_ptr;
+delete plainEx.air_style_inline_serialize_result_len;
 const plainBinding = { exports: plainEx, memory: plainEx.memory };
 
 const previousProvider = getInlineCoreAdapterProvider();
@@ -449,7 +449,7 @@ test('M539 bound: _onChange observer counts stay zero and kernel results match a
   assert.deepEqual(viaBinding.cloneEntries, viaSecondBinding.cloneEntries);
 });
 
-test('M539 fail-closed: kernel faults, invalid provider and plain dist-inline-parse missing serialize ext never fall back to JS', () => {
+test('M539 fail-closed: kernel faults, invalid provider and serialize-less bindings missing serialize ext never fall back to JS', () => {
   const statusCases = [
     [11, INLINE_CORE_ADAPTER_ERROR.OUT_OF_BOUNDS],
     [12, INLINE_CORE_ADAPTER_ERROR.MISALIGNED],
@@ -493,8 +493,8 @@ test('M539 fail-closed: kernel faults, invalid provider and plain dist-inline-pa
   );
   assert.deepEqual(el2.style._entriesArray(), [['color', 'blue', '']], 'removeAttribute failure must not clear via JS');
 
-  // Plain 12-export dist-inline-parse binding constructs and parses/expands via
-  // kernel, but lacks air_style_inline_serialize_entries -> cssText fails closed.
+  // Serialize-less binding constructs and parses/expands via kernel, but lacks
+  // air_style_inline_serialize_entries -> cssText fails closed.
   setInlineCoreAdapterProvider(plainBinding);
   const plainEl = makeElement();
   expectAdapterError(

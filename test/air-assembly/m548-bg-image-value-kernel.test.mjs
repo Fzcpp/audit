@@ -2,7 +2,7 @@
 // `src/air-assembly/background-geometry.mjs` and `src/air-assembly/image-resources.mjs`
 // through the value core adapter when a provider is bound.
 //
-// The committed `crates/audit-style-kernel/dist-values-ext/audit_style_kernel.wasm`
+// The committed unified core `crates/audit-core/dist-v5/audit_core.wasm`
 // carries both the base value exports (`air_style_value_parse_length`) and the
 // ext value exports (`air_style_value_parse_background_position`,
 // `air_style_value_parse_background_size`, `air_style_value_parse_object_position`,
@@ -63,7 +63,7 @@ const {
 } = imageResources;
 
 const WASM_URL = new URL(
-  '../../crates/audit-style-kernel/dist-values-ext/audit_style_kernel.wasm',
+  '../../crates/audit-core/dist-v5/audit_core.wasm',
   import.meta.url,
 );
 const wasmBytes = readFileSync(WASM_URL);

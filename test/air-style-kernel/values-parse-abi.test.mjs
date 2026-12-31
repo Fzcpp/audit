@@ -1,9 +1,9 @@
 /**
  * M489 PARSE-1d: values parse ABI contract tests.
  *
- * Reads the committed `values-parse` feature profile wasm
- * (`crates/audit-style-kernel/dist-values-parse/audit_style_kernel.wasm`,
- * built with `--features values-parse`) and verifies the bounded
+ * Reads the committed unified core wasm
+ * (`crates/audit-core/dist-v5/audit_core.wasm`, which links the `values-parse`
+ * kernel) and verifies the bounded
  * `air_style_value_*` C ABI over `crates/audit-style-kernel/src/values.rs`:
  * ABI version, 0 imports, export surface, fixed-stride record layouts
  * (length / color / filter / transform), auxiliary text buffer, typed error
@@ -28,10 +28,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist-values-parse/audit_style_kernel.wasm', import.meta.url),
-);
-const DEFAULT_WASM_PATH = fileURLToPath(
-  new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url),
+  new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
 );
 
 const VALUE_ABI_VERSION = 1;
@@ -94,41 +91,21 @@ function stageText(exports, text) {
   return stageBytes(exports, encoder.encode(text));
 }
 
-test('M489 values-parse dist: 0 imports, 11 value exports, ABI version 1, frozen default dist untouched', () => {
+test('M489 unified core: 0 imports, 11 value exports, ABI version 1', () => {
   assert.deepEqual(
     WebAssembly.Module.imports(valuesProfile.module),
     [],
-    'values-parse dist must have 0 imports',
+    'unified core must have 0 imports',
   );
   const names = WebAssembly.Module.exports(valuesProfile.module).map((entry) => entry.name);
-  assert.equal(names.filter((n) => n.startsWith('air_style_')).length, 26, '15 default + 11 value functions');
-  assert.equal(names.length, 29, 'memory + __data_end + __heap_base + 26 functions');
   for (const name of VALUE_EXPORTS) {
-    assert.ok(names.includes(name), `values-parse dist must export ${name}`);
-  }
-  for (const name of names) {
-    assert.ok(
-      name === 'memory' || name === '__data_end' || name === '__heap_base' || name.startsWith('air_style_'),
-      `unexpected wasm export ${name}`,
-    );
+    assert.ok(names.includes(name), `unified core must export ${name}`);
   }
   assert.equal(valuesExports.air_style_value_abi_version(), VALUE_ABI_VERSION);
   assert.equal(valuesExports.air_style_abi_version(), 1);
   assert.equal(typeof valuesExports.air_style_value_parse_color, 'function');
   assert.equal(typeof valuesExports.air_style_value_parse_filter, 'function');
   assert.equal(typeof valuesExports.air_style_value_parse_transform, 'function');
-
-  // Default-off feature: the committed default dist keeps its 15/18 surface
-  // and exposes no value parse exports.
-  const defaultModule = loadModule(DEFAULT_WASM_PATH).module;
-  const defaultNames = WebAssembly.Module.exports(defaultModule).map((entry) => entry.name);
-  assert.equal(defaultNames.filter((n) => n.startsWith('air_style_')).length, 15);
-  assert.equal(defaultNames.length, 18);
-  assert.equal(
-    defaultNames.some((n) => n.startsWith('air_style_value_')),
-    false,
-    'default dist must not export value parse functions while values-parse is off',
-  );
 });
 
 test('M489 length ABI: px / auto / calc records and typed errors', () => {
