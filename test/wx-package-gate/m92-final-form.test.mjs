@@ -37,17 +37,15 @@ import {
   AUDIT_CORE_EXPORTS,
   AUDIT_CORE_NAMESPACE_EXPORTS,
   AUDIT_CORE_REQUIRED_EXPORTS,
-  AUDIT_CORE_V4_EXPORTS,
-  AUDIT_CORE_V4_NAMESPACE_EXPORTS,
-  AUDIT_CORE_V4_REQUIRED_EXPORTS,
+  AUDIT_CORE_V5_EXPORTS,
+  AUDIT_CORE_V5_NAMESPACE_EXPORTS,
+  AUDIT_CORE_V5_REQUIRED_EXPORTS,
 } from '../../src/platform/wx/wx-wasm-loader.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(HERE, '..', '..');
 const CORE_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v5/audit_core.wasm');
 const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v5/audit_core.wasm.br');
-const CORE_DIST_V3 = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v3/audit_core.wasm');
-const CORE_BR_DIST_V3 = path.join(AUDIT_ROOT, 'crates/audit-core/dist-v3/audit_core.wasm.br');
 
 const MANIFEST = {
   subpackages: [
@@ -135,23 +133,26 @@ function wasmWithMemoryNamed(name) {
   return Buffer.from(parts);
 }
 
-test('M92/M223/M386 pinned final-form surface mirrors the wx-wasm-loader audit-core ABI v4 profile exactly (194/196)', () => {
+test('pinned final-form surface mirrors the wx-wasm-loader audit-core ABI v5 profile exactly (289/291)', () => {
   assert.deepEqual(Object.keys(AUDIT_WASM_FINAL_FORM), ['core']);
-  // M386/M418: probe-selected profiles ABI 4 + ABI 5 (ABI v3 retired).
   const profiles = AUDIT_WASM_FINAL_FORM_CORE_PROFILES;
-  assert.deepEqual(Object.keys(profiles), ['4', '5']);
+  assert.deepEqual(Object.keys(profiles), ['5']);
   assert.equal(profiles[3], undefined);
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 194);
-  assert.equal(AUDIT_CORE_EXPORTS.length, 196);
-  assert.equal(AUDIT_CORE_V4_REQUIRED_EXPORTS.length, 194);
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 196);
-  assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.allNames], [...AUDIT_CORE_EXPORTS]);
-  assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.requiredNames], [...AUDIT_CORE_REQUIRED_EXPORTS]);
-  assert.deepEqual([...profiles[4].allNames], [...AUDIT_CORE_V4_EXPORTS]);
-  assert.deepEqual([...profiles[4].requiredNames], [...AUDIT_CORE_V4_REQUIRED_EXPORTS]);
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.abiVersion, 4);
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.capabilities, 0x7ffe);
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredCapabilitiesMask, 0x711e);
+  assert.equal(profiles[4], undefined);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 289);
+  assert.equal(AUDIT_CORE_EXPORTS.length, 291);
+  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 289);
+  assert.equal(AUDIT_CORE_V5_EXPORTS.length, 291);
+  assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.length, 286);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 291);
+  assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.allNames].sort(), [...AUDIT_CORE_EXPORTS].sort());
+  assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.requiredNames].sort(), [...AUDIT_CORE_REQUIRED_EXPORTS].sort());
+  assert.deepEqual([...profiles[5].allNames].sort(), [...AUDIT_CORE_V5_EXPORTS].sort());
+  assert.deepEqual([...profiles[5].requiredNames].sort(), [...AUDIT_CORE_V5_REQUIRED_EXPORTS].sort());
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.abiVersion, 5);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.capabilities, 0x7ffffffe);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredCapabilitiesMask, 0x7ffffffe);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.abiProfiles, profiles);
   assert.equal(Object.prototype.hasOwnProperty.call(AUDIT_WASM_FINAL_FORM.core, 'optionalExports'), false);
   for (const name of ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr']) {
     assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredNames.includes(name), true, `M349: ${name} is required (v4)`);
@@ -335,7 +336,7 @@ test('M92 validateWasmBrFinalForm: brotli twin passes; plain-bytes/corrupt/overs
   assert.equal(badBudget.code, 'AUDIT_WASM_BR_INVALID_BUDGET');
 });
 
-test('M349 content-info trio is required: absent/partial trio fails closed, full v4 trio passes, rogue extras rejected', () => {
+test('content-info trio is required: absent/partial trio fails closed, full v5 trio passes, rogue extras rejected', () => {
   const expectation = {
     requiredExports: AUDIT_WASM_FINAL_FORM.core.requiredExports,
     allowedExports: AUDIT_WASM_FINAL_FORM.core.allowedExports,
@@ -343,12 +344,11 @@ test('M349 content-info trio is required: absent/partial trio fails closed, full
   const CONTENT_INFO = ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr'];
   const fnExport = (name) => ({ name, kind: 0x00 });
   const memoryExport = { name: 'memory', kind: 0x02 };
-  // M375/M380 R2: top-level AUDIT_WASM_FINAL_FORM.core is the ABI v4 profile (191 namespace).
-  const baseNames = [...AUDIT_CORE_V4_NAMESPACE_EXPORTS, 'air_core_abi_version', 'air_core_capabilities'];
+  const baseNames = [...AUDIT_CORE_V5_NAMESPACE_EXPORTS, 'air_core_abi_version', 'air_core_capabilities'];
   const fullWasm = minimalWasm({ exportsList: [...baseNames.map(fnExport), memoryExport] });
   const fullVerdict = validateWasmModuleFinalForm(fullWasm, expectation);
   assert.equal(fullVerdict.pass, true, fullVerdict.message);
-  assert.equal(fullVerdict.exportCount, 194);
+  assert.equal(fullVerdict.exportCount, 289);
   assert.equal(Object.prototype.hasOwnProperty.call(fullVerdict, 'optionalExports'), false);
 
   // Trio-less surface (legacy 175-export base) fails closed with all 3 missing.

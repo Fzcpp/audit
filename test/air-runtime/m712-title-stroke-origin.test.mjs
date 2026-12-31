@@ -2,22 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-// NOTE: no air-render import here — the air-runtime source-scan pins test imports to
-// air-runtime / air-contracts / air-style / node builtins; batch parity is covered by the
-// air-render m712 suite (createInstanceFields resolves the same token to [12.5, 52]).
+// Batch parity is covered by the air-render m712 suite (createInstanceFields
+// resolves the same token to [12.5, 52]); here we pin the live air-runtime
+// origin helpers, pack path, and the relocated test oracle planner.
 import {
   RENDER_KIND,
   INSTANCE_STRIDE_FLOATS,
   INSTANCE_ATTRIBS,
 } from '../../src/air-contracts/index.mjs';
 import {
-  buildRenderPlan,
   packRenderPlan,
   renderPlanItemToInstanceFields,
   normalizeBoxExtras,
   normalizeStyle,
   normalizeTransformOriginRecord,
   resolveTransformOriginPx,
+} from '../../src/air-runtime/index.mjs';
+import {
+  buildRenderPlan,
 } from './oracle/render-plan-oracle.mjs';
 
 // M712 round-2 (review rev-m712-r2 P2): the resolver's CSS-default center
@@ -268,13 +270,16 @@ test('M712: pseudo-element paint carries the origin token too (extrasItemFields 
   }
 });
 
-test('M712: render-plan source stays LF-clean and free of node: imports (hygiene)', () => {
-  const source = readFileSync(new URL('../../src/air-runtime/render-plan.mjs', import.meta.url), 'utf8');
+test('M712: live origin/pack source stays LF-clean and free of node: imports, and src barrel exports origin helpers', () => {
+  const styleSource = readFileSync(new URL('../../src/air-runtime/render-plan-style.mjs', import.meta.url), 'utf8');
   const packSource = readFileSync(new URL('../../src/air-runtime/render-plan-pack.mjs', import.meta.url), 'utf8');
-  assert.equal(source.includes('\r\n'), false, 'render-plan.mjs must stay LF');
+  assert.equal(styleSource.includes('\r\n'), false, 'render-plan-style.mjs must stay LF');
   assert.equal(packSource.includes('\r\n'), false, 'render-plan-pack.mjs must stay LF');
-  assert.equal(/from\s+['"]node:/.test(source), false, 'render-plan.mjs must not import node: builtins');
+  assert.equal(/from\s+['"]node:/.test(styleSource), false, 'render-plan-style.mjs must not import node: builtins');
   assert.equal(/from\s+['"]node:/.test(packSource), false, 'render-plan-pack.mjs must not import node: builtins');
-  assert.ok(source.includes('normalizeTransformOriginRecord'), 'origin normalizer must live in render-plan.mjs');
-  assert.ok(packSource.includes('aMatLoc2: [matrix[4], matrix[5], originPx[0], originPx[1]]'), 'pack path must emit resolved origin slots');
+  assert.ok(styleSource.includes('export function normalizeTransformOriginRecord'), 'origin normalizer lives in render-plan-style.mjs');
+  assert.ok(packSource.includes('aMatLoc2: [matrix[4], matrix[5], originPx[0], originPx[1]]'), 'pack path emits resolved origin slots');
+  assert.equal(typeof normalizeTransformOriginRecord, 'function');
+  assert.equal(typeof resolveTransformOriginPx, 'function');
+  assert.equal(typeof packRenderPlan, 'function');
 });
