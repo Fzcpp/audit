@@ -573,12 +573,8 @@ function gradientStopFromRow(stop) {
     out.position = null;
   } else if (unit === SIDE_V2_UNIT.linear) {
     out.position = null;
-    const pct = formatNumber(offset.value);
     const pxTerm = offset.pxTerm === undefined ? 0 : offset.pxTerm;
-    const inner = pxTerm === 0
-      ? `${pct}%`
-      : (pxTerm > 0 ? `${pct}% + ${formatNumber(pxTerm)}px` : `${pct}% - ${formatNumber(-pxTerm)}px`);
-    out.length = { value: 0, unit: 'calc', expression: `calc(${inner})` };
+    out.length = { value: 0, unit: 'calc', expression: linearCalcExpression(offset.value, pxTerm) };
   } else {
     out.position = null;
     const name = SIDE_LENGTH_UNIT_NAME[unit];
@@ -795,12 +791,8 @@ function trackFromRow(node, gridLineNames) {
     case SIDE_V2_GRID_TRACK_KIND.length: {
       const unit = node.unit >>> 0;
       if (unit === SIDE_V2_UNIT.linear) {
-        const pct = formatNumber(node.value);
         const pxTerm = node.pxTerm === undefined ? 0 : node.pxTerm;
-        const inner = pxTerm === 0
-          ? `${pct}%`
-          : (pxTerm > 0 ? `${pct}% + ${formatNumber(pxTerm)}px` : `${pct}% - ${formatNumber(-pxTerm)}px`);
-        return { type: 'length', unit: 'calc', value: 0, expression: `calc(${inner})` };
+        return { type: 'length', unit: 'calc', value: 0, expression: linearCalcExpression(node.value, pxTerm) };
       }
       const unitName = SIDE_LENGTH_UNIT_NAME[unit];
       if (unitName === undefined) return { type: 'length', unit: 'px', value: node.value };
