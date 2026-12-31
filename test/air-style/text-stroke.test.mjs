@@ -1,14 +1,42 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import {
-  expandShorthand,
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+import {
   isShorthand,
   shorthandLonghands,
-} from '../../src/air-style/values.mjs';
+} from '../../src/air-contracts/side-records.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { append, doc, el } from './helpers.mjs';
+
+// ADR-030/033: shorthand expansion runs on the real Rust value kernel through
+// value-core-adapter (the retired JS value parser has no fallback).
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(
+    new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url),
+  ))),
+  {},
+).exports;
+const adapter = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const expandShorthand = (prop, value) => adapter.expandShorthand(prop, value);
+
+let priorProvider = null;
+before(() => {
+  priorProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(() => adapter);
+});
+after(() => {
+  setValueCoreAdapterProvider(priorProvider);
+});
 
 const VP = { width: 1000, height: 800 };
 
