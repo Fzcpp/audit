@@ -19,6 +19,7 @@ import {
 import {
   STYLE_RECORD_V2_STRIDE_WORDS,
 } from '../air-contracts/style-record-v2.mjs';
+import { SIDE_TABLE_REF_WORD } from '../air-contracts/style-side-tables-core.mjs';
 
 import {
   OVERFLOW_WRAP_KEYWORDS,
@@ -2466,9 +2467,14 @@ function mergeV2ClipGeometry(style, extras) {
   return style;
 }
 
-export function mergeV2PseudoExtrasTextPaint(style, extras) {
+export function mergeV2HostExtrasFields(style, extras, words) {
   if (!style || typeof style !== 'object') return style;
   if (!extras || typeof extras !== 'object' || Array.isArray(extras)) return style;
+  const refId = (kind) => {
+    if (!words || typeof words.length !== 'number' || words.length < 128) return 0;
+    const idx = SIDE_TABLE_REF_WORD[kind];
+    return idx === undefined ? 0 : (words[idx] >>> 0);
+  };
   if (style.textDecoration == null) {
     try {
       const fontSizeHint = Math.max(1, finiteOr(style.fontSize, 16));
@@ -2476,7 +2482,7 @@ export function mergeV2PseudoExtrasTextPaint(style, extras) {
       const decoded = textDecorationFromFields(extras, fontSizeHint, DEFAULT_ROOT_FONT_SIZE, hintColor);
       if (decoded !== null && decoded !== undefined) style.textDecoration = decoded;
     } catch (_decorationError) {
-      // Keep the v2-decoded default when extras textDecoration cannot be normalized.
+      // Keep the v2 default when extras textDecoration cannot be normalized.
     }
   }
   if (style.selectionStyle == null) {
@@ -2484,7 +2490,33 @@ export function mergeV2PseudoExtrasTextPaint(style, extras) {
       const decoded = selectionStyleFromFields(extras, null);
       if (decoded !== null && decoded !== undefined) style.selectionStyle = decoded;
     } catch (_selectionError) {
-      // Keep the v2-decoded default when extras selectionStyle cannot be normalized.
+      // Keep the v2 default when extras selectionStyle cannot be normalized.
+    }
+  }
+  const needFilter = refId('filters') === 0 && (!Array.isArray(style.filter) || style.filter.length === 0);
+  const needBackdrop = refId('backdropFilters') === 0 && (!Array.isArray(style.backdropFilter) || style.backdropFilter.length === 0);
+  const needStroke = refId('textExtras') === 0 && (style.textStroke === null || style.textStroke === undefined);
+  const needClip = refId('clipShapes') === 0 && (style.clipPath === null || style.clipPath === undefined);
+  if (needFilter || needBackdrop || needStroke || needClip) {
+    let box = null;
+    try {
+      box = normalizeBoxExtras(extras);
+    } catch (_boxError) {
+      box = null;
+    }
+    if (box) {
+      if (needFilter && Array.isArray(box.filter) && box.filter.length > 0) style.filter = box.filter;
+      if (needBackdrop && Array.isArray(box.backdropFilter) && box.backdropFilter.length > 0) {
+        style.backdropFilter = box.backdropFilter;
+        style.backdropBlur = backdropBlurFromFilterChain(box.backdropFilter);
+      }
+      if (needStroke && box.textStroke) {
+        style.textStroke = { width: box.textStroke.width, color: box.textStroke.color.slice() };
+      }
+      if (needClip && box.clipPath && typeof box.clipPath === 'object') {
+        style.clipPath = box.clipPath;
+        mergeV2ClipGeometry(style, extras);
+      }
     }
   }
   return style;

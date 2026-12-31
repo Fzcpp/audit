@@ -1361,3 +1361,28 @@ test('S6-4a buildRenderPlan consumes raw v2 rows from styleOf without styleRecor
   });
   assert.ok(Array.isArray(pseudoPlan.items), 'pseudo raw v2 style without v2 side tables normalizes without throwing');
 });
+
+test('S6-4a element path merges row-absent host extras (filter/decoration) while present v2 rows stay authoritative', () => {
+  const node = el('div', { className: 'solidbox' });
+  const root = doc([node]);
+  const resolver = new StyleResolver();
+  resolver.setRules([{ selector: '.solidbox', declarations: { width: '40px', height: '30px', 'background-color': 'rgb(10, 20, 30)' } }]);
+  resolver.resolveTree(root, { viewport: VP });
+  const words = resolver.getStyleRecordV2(node);
+  assert.ok(isStyleRecordV2Row(words));
+  const layoutOf = () => ({ x: 0, y: 0, width: 40, height: 30 });
+  const extras = {
+    filter: [{ type: 'blur', value: 4 }],
+    textDecoration: { lines: ['underline'], style: 'solid' },
+  };
+  const plan = buildRenderPlan({
+    root: node,
+    styleRecordV2Of: () => words,
+    styleRecordV2SideTables: resolver.getStyleRecordV2SideTables(),
+    styleOf: () => null,
+    boxExtrasOf: () => extras,
+    layoutOf,
+    viewport: VP,
+  });
+  assert.ok(plan.items.some((i) => i.nodeId === node.nodeId && (i.role === 'filter' || (Array.isArray(i.filter) && i.filter.length > 0)) || (Array.isArray(plan.filters) && plan.filters.length > 0)), 'row-absent extras filter reaches the JS plan');
+});

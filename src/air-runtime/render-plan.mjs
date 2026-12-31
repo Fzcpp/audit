@@ -310,7 +310,10 @@
  * a node without a v2 row normalizes from `null` (default style, or plain `extras` on the null-raw path).
  * `node.styleRecordV2` stamps are NOT consulted by `buildRenderPlan`: v2 rows come from `styleRecordV2Of(node, pseudo)`,
  * `styleOf` returning raw v2 words, or pseudo descriptor `styleRecordV2`, paired with `styleRecordV2SideTables` / `sideTablesV2`.
- * `boxExtrasOf` / `backgroundLayersOf` are not fallback sources for fields owned by the v2 row.
+ * For fields a present v2 row owns (`words` ref != 0 or non-null value), `boxExtrasOf` is not a fallback. For row-absent
+ * host extras channels (`textDecoration`, `selectionStyle`, `filter`, `backdropFilter`+`backdropBlur`, `textStroke` on
+ * word 0, `clipPath` on word 111 == 0), `buildRenderPlan` and `render-plan-core` apply `mergeV2HostExtrasFields` after
+ * normalization so JS extras painting and kernel fail-closed pre-scan gates (filter/backdrop-filter/text-extras/25/26) keep base semantics.
  * Family-list fields win on pre-normalized input: a non-empty `fontFamilyList` (or `fontFamilyCss` when
  * the list field is absent/empty) supplies the chain, `fontFamily` only supplies the list when both are
  * absent and its parsed first name otherwise derives from the preserved list, so normalizing an
@@ -628,7 +631,7 @@ import {
   allowsSoftWrapKeyword,
   buildElementFilterState,
   cloneFilterState,
-  mergeV2PseudoExtrasTextPaint,
+  mergeV2HostExtrasFields,
   cloneSelectionStyle,
   cloneTextDecoration,
   decorationMetaOf,
@@ -2401,7 +2404,11 @@ export function buildRenderPlan(input = {}) {
         v2 = { words: raw, tables: planV2Tables };
       }
       const normalized = (raw && typeof raw === 'object') || v2 !== null
-        ? normalizeStyle(isStyleRecordV2Row(raw) ? raw : (v2 !== null || isStyleRecord(raw) ? null : raw), sideTables, extras, v2)
+        ? mergeV2HostExtrasFields(
+          normalizeStyle(isStyleRecordV2Row(raw) ? raw : (v2 !== null || isStyleRecord(raw) ? null : raw), sideTables, extras, v2),
+          extras,
+          (v2 && v2.words) || (isStyleRecordV2Row(raw) ? raw : null),
+        )
         : null;
       styleCache.set(node, normalized);
       return normalized;
@@ -2413,7 +2420,11 @@ export function buildRenderPlan(input = {}) {
       v2 = { words: raw, tables: planV2Tables };
     }
     return (raw && typeof raw === 'object') || v2 !== null
-      ? normalizeStyle(isStyleRecordV2Row(raw) ? raw : (v2 !== null || isStyleRecord(raw) ? null : raw), sideTables, extras, v2)
+      ? mergeV2HostExtrasFields(
+        normalizeStyle(isStyleRecordV2Row(raw) ? raw : (v2 !== null || isStyleRecord(raw) ? null : raw), sideTables, extras, v2),
+        extras,
+        (v2 && v2.words) || (isStyleRecordV2Row(raw) ? raw : null),
+      )
       : null;
   }
 
@@ -3474,9 +3485,10 @@ export function buildRenderPlan(input = {}) {
     if (v2Pseudo === null && planV2Tables && isStyleRecordV2Row(entry.rawStyle)) {
       v2Pseudo = { words: entry.rawStyle, tables: planV2Tables };
     }
-    entry.normalizedStyle = mergeV2PseudoExtrasTextPaint(
+    entry.normalizedStyle = mergeV2HostExtrasFields(
       normalizeStyle(isStyleRecordV2Row(entry.rawStyle) ? entry.rawStyle : (v2Pseudo !== null || isStyleRecord(entry.rawStyle) ? null : entry.rawStyle), sideTables, extras, v2Pseudo),
       extras,
+      (v2Pseudo && v2Pseudo.words) || (isStyleRecordV2Row(entry.rawStyle) ? entry.rawStyle : null),
     );
     if (Array.isArray(entry.backgroundLayers)) {
       const nextStyle = copyStyleV2Meta(entry.normalizedStyle, { ...entry.normalizedStyle, backgroundLayers: entry.backgroundLayers });

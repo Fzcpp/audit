@@ -643,9 +643,11 @@ test('M399 AD-vis: visible negative controls keep paint-only pre-scan fail-close
       boxes,
       extrasOf: (node) => (node.className === 'card' ? { filter: [{ type: 'blur', value: 2 }] } : null),
     });
-    const filterOut = adapter.buildPlan(filterScene.input);
-    assert.equal(filterOut.ok, true, 'S6-4a: extras-only filter is ignored on v2-only staging (v2 row has no filter)');
-    assert.equal(filterOut.plan.filters.length, 0);
+    expectCoreError(
+      () => adapter.buildPlan(filterScene.input),
+      RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
+      (err) => err.reason === 'filter-not-in-row',
+    );
 
     const outlineScene = resolveScene(baseRules, buildCard, {
       boxes,
