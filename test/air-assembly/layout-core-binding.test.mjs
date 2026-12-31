@@ -2,10 +2,14 @@
 // surface: unifiedCore/layoutCore/core wrappers, layoutExports/Instance, shared
 // memory aliases) at the top level or inside layoutOptions, forwards them to
 // createLayoutEngine, skips the standalone auto-loader, and fails closed on
-// conflicting/invalid bindings. Legacy default loading and wx-air-boot
-// instance wiring stay untouched.
+// conflicting/invalid bindings. Kernel-only ABI 5: the injected binding is the
+// committed dist-v5 unified core (`crates/audit-core/dist-v5/audit_core.wasm`,
+// capabilities 0x7ffffffe), render-plan and style kernel modes are the only
+// supported modes, and the retired standalone layout auto-load path fails
+// closed. wx-air-boot instance wiring stays compatible.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { AIR_ASSEMBLY_ERROR, resolveAssemblyLayoutCoreOptions } from '../../src/air-assembly/index.mjs';
 import {
@@ -14,6 +18,7 @@ import {
 } from '../../src/air-layout/rust-layout.mjs';
 import { createWxAirBoot } from '../../src/platform/wx/wx-air-boot.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   createFakePlatform,
   createMockGL2,
@@ -21,12 +26,35 @@ import {
   readLayoutWasm,
 } from './helpers.mjs';
 import { createAir1RuntimeAssembly } from './helpers.mjs';
-import { loadTestUnifiedCoreV4, readTestCoreV4WasmBytes } from './real-core-test-helper.mjs';
+import {
+  createInlineCoreAdapter,
+  getInlineCoreAdapterProvider,
+  setInlineCoreAdapterProvider,
+} from '../../src/air-vnode/inline-core-adapter.mjs';
 
 const FONT_WASM = readFontShaperWasm();
-const EMPTY_RULES = { version: 1, rules: [] };
+const EMPTY_RULES = bakeCssTextsToPrecompiledTable([]).bytes;
 const LAYOUT_WASM = readLayoutWasm();
 const BOX_HTML = '<div id="box" style="width:120px;height:40px;background:#ff0000"></div>';
+const CORE_V5_BYTES = new Uint8Array(
+  fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)),
+);
+const CORE_V5_CAPS = 0x7ffffffe;
+
+const priorInlineProvider = getInlineCoreAdapterProvider();
+const coreV5Instance = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
+const coreV5InlineAdapter = createInlineCoreAdapter({
+  exports: coreV5Instance.exports,
+  memory: coreV5Instance.exports.memory,
+});
+
+test.before(() => {
+  setInlineCoreAdapterProvider(coreV5InlineAdapter);
+});
+
+test.after(() => {
+  setInlineCoreAdapterProvider(priorInlineProvider);
+});
 
 function withClearedDefaultLayout(fn) {
   clearDefaultLayoutWasmExports();
@@ -38,13 +66,18 @@ function withClearedDefaultLayout(fn) {
 }
 
 function freshLayout() {
-  const instance = new WebAssembly.Instance(new WebAssembly.Module(LAYOUT_WASM));
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(CORE_V5_BYTES), {});
   const real = instance.exports;
   const funcs = {};
   for (const key of Object.keys(real)) {
-    if (key !== 'memory') funcs[key] = real[key];
+    if (key !== '__data_end' && key !== '__heap_base') funcs[key] = real[key];
   }
   return { instance, real, funcs };
+}
+
+function freshLayoutBinding() {
+  const { real } = freshLayout();
+  return { exports: real, memory: real.memory };
 }
 
 function spyLayoutExports(exportsObj) {
@@ -70,6 +103,8 @@ function createAssembly(extraOptions = {}) {
     platform,
     shaperWasmBytes: FONT_WASM,
     html: BOX_HTML,
+    precompiledRules: EMPTY_RULES,
+    renderPlanMode: 'kernel',
     ...extraOptions,
   });
   return { handle, platform };
@@ -77,7 +112,7 @@ function createAssembly(extraOptions = {}) {
 
 function assertBoxRendered(handle) {
   const frame = handle.renderFrame(16);
-  assert.equal(frame.rendered, true, 'frame rendered');
+  assert.equal(frame.rendered, true, frame.error || 'frame rendered');
   const box = handle.runtime.getLayoutBox(handle.doc.getElementById('box'));
   assert.ok(box, 'layout box exists');
   assert.equal(box.w, 120);
@@ -112,14 +147,14 @@ function expectAssemblyError(fn, code, check) {
 
 test('M132 resolveAssemblyLayoutCoreOptions normalizes unified-core wrapper and alias bindings', () => {
   const { instance, real, funcs } = freshLayout();
-  const wrapper = { exports: funcs, memory: real.memory, capabilities: 0x22 };
+  const wrapper = { exports: funcs, memory: real.memory, capabilities: CORE_V5_CAPS };
   const fromWrapper = resolveAssemblyLayoutCoreOptions({ unifiedCore: wrapper }, {});
   assert.equal(fromWrapper.injected, true);
   assert.equal(fromWrapper.hasExplicitLayoutSource, true);
   assert.equal(fromWrapper.layoutEngineOptions.unifiedCore, wrapper);
   assert.equal(fromWrapper.binding.exports, funcs);
   assert.equal(fromWrapper.binding.memory, real.memory);
-  assert.equal(fromWrapper.binding.capabilities, 0x22);
+  assert.equal(fromWrapper.binding.capabilities, CORE_V5_CAPS);
   assert.equal(fromWrapper.binding.sourceValue, wrapper);
   assert.deepEqual(fromWrapper.binding.sources, ['options.unifiedCore']);
 
@@ -130,7 +165,7 @@ test('M132 resolveAssemblyLayoutCoreOptions normalizes unified-core wrapper and 
   }, {});
   assert.equal(fromAliases.binding.exports, real);
   assert.equal(fromAliases.binding.memory, real.memory);
-  assert.equal(fromAliases.binding.capabilities, null);
+  assert.equal(fromAliases.binding.capabilities, CORE_V5_CAPS);
   assert.deepEqual(fromAliases.binding.sources, ['options.layoutExports', 'options.layoutInstance']);
   assert.equal(fromAliases.layoutEngineOptions.layoutExports, real);
   assert.equal(fromAliases.layoutEngineOptions.layoutInstance, instance);
@@ -144,20 +179,18 @@ test('M132 resolveAssemblyLayoutCoreOptions normalizes unified-core wrapper and 
   assert.equal(inLayoutOptions.hasExplicitLayoutSource, true);
 
   // Capability masks can also come from exports.air_core_capabilities().
-  const coreFuncs = { ...funcs, air_core_abi_version: () => 1, air_core_capabilities: () => 0x7e };
+  const coreFuncs = { ...funcs, air_core_abi_version: () => 5, air_core_capabilities: () => 0x7ffffffe };
   const probed = resolveAssemblyLayoutCoreOptions({ layoutExports: coreFuncs, memory: real.memory }, {});
-  assert.equal(probed.binding.capabilities, 0x7e);
+  assert.equal(probed.binding.capabilities, 0x7ffffffe);
   assert.deepEqual(probed.binding.capabilitySources, ['options.layoutExports.exports.air_core_capabilities']);
 
-  // M256: v3 known mask 0x1ffe (incl. CAP_ARENA_HANDOFF 0x1000) is accepted;
-  // v1 0x7e / v2 0xffe remain valid subsets. The v3-only bit is rejected as
-  // unknown on a v2 probe only through the core-loader/router; the assembly
-  // resolver accepts the union 0x1ffe mask.
-  for (const capabilities of [0x7e, 0xffe, 0x1002, 0x1ffe]) {
+  // ABI 5 known mask is 0x7ffffffe (bits 1..30); layout bit 0x02 is required.
+  for (const capabilities of [0x02, 0x06, 0x7ffffffe, 0x1002]) {
+    const maskFuncs = { ...funcs, air_core_abi_version: () => 5, air_core_capabilities: () => capabilities };
     const resolved = resolveAssemblyLayoutCoreOptions({
-      unifiedCore: { exports: funcs, memory: real.memory, capabilities },
+      unifiedCore: { exports: maskFuncs, memory: real.memory, capabilities },
     }, {});
-    assert.equal(resolved.binding.capabilities, capabilities, `v3 known mask accepts ${capabilities.toString(16)}`);
+    assert.equal(resolved.binding.capabilities, capabilities, `ABI5 known mask accepts ${capabilities.toString(16)}`);
   }
 
   // No injection leaves legacy defaults untouched (mask validation still pin
@@ -353,9 +386,9 @@ test('M132 real createWxAirBoot forwards the injected unified core through the a
     codePoints,
     advancesUnits: codePoints.map(() => 500),
   });
-  const coreBytes = readTestCoreV4WasmBytes();
+  const coreBytes = CORE_V5_BYTES;
   const cases = [
-    ['coreExports', () => ({ coreExports: loadTestUnifiedCoreV4().exports })],
+    ['coreExports', () => ({ coreExports: new WebAssembly.Instance(new WebAssembly.Module(coreBytes), {}).exports })],
     ['coreInstance', () => ({
       coreInstance: new WebAssembly.Instance(new WebAssembly.Module(coreBytes), {}),
     })],
@@ -392,35 +425,36 @@ test('M132 real createWxAirBoot forwards the injected unified core through the a
   }
 });
 
-test('M132 legacy default path is unchanged: process default wasm renders and absent sources still auto-load', async () => {
+test('M132 kernel-only default path: dist-v5 unified core renders without fetches and absent sources fail closed typed', async () => {
   {
-    const { handle, platform } = createAssembly({});
+    const { handle, platform } = createAssembly({ unifiedCore: freshLayoutBinding() });
     try {
       assertBoxRendered(handle);
-      assert.equal(platform.__state.fetchCalls.length, 0, 'process default layout wasm used without fetch');
+      assert.equal(platform.__state.fetchCalls.length, 0, 'injected core used without fetch');
     } finally {
       closeHandle(handle);
     }
   }
   clearDefaultLayoutWasmExports();
   const platform = createFakePlatform({});
-  const handle = createAir1RuntimeAssembly({
-    platform,
-    shaperWasmBytes: FONT_WASM,
-    html: BOX_HTML,
-    legacyWasm: true,
-  });
   try {
-    const ready = await handle.ready;
-    assert.equal(ready.ok, false, 'auto-load fails closed on non-wasm fetch payload');
-    assert.equal(ready.layoutWasm && ready.layoutWasm.ok, false);
-    assert.equal(ready.layoutWasm && ready.layoutWasm.error && ready.layoutWasm.error.code, AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED);
-    assert.ok(
+    assert.throws(
+      () => createAir1RuntimeAssembly({
+        platform,
+        shaperWasmBytes: FONT_WASM,
+        html: BOX_HTML,
+        precompiledRules: EMPTY_RULES,
+        renderPlanMode: 'kernel',
+      }),
+      (err) => err && err.name === 'AirAssemblyError' && typeof err.code === 'string',
+      'kernel-only assembly without a unified core fails closed at construction',
+    );
+    assert.equal(
       platform.__state.fetchCalls.some((url) => String(url).includes('audit_layout_kernel.wasm')),
-      'legacy auto-loader fetches the standalone layout kernel with legacyWasm: true',
+      false,
+      'the retired standalone layout kernel is never fetched',
     );
   } finally {
-    closeHandle(handle);
     setDefaultLayoutWasmSource(LAYOUT_WASM);
   }
 });
@@ -432,7 +466,7 @@ test('M132 legacy default path is unchanged: process default wasm renders and ab
 test('M132 conflicting bindings across aliases or options/layoutOptions fail closed at assembly construction', () => {
   const a = freshLayout();
   const b = freshLayout();
-  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>', precompiledRules: EMPTY_RULES };
+  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>', precompiledRules: EMPTY_RULES, renderPlanMode: 'kernel' };
 
   const exportConflict = expectAssemblyError(
     () => createAir1RuntimeAssembly({
@@ -473,7 +507,7 @@ test('M132 conflicting bindings across aliases or options/layoutOptions fail clo
     AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_CONFLICT,
     (err) => {
       assert.equal(err.details.group, 'memory');
-      assert.deepEqual(err.details.conflict, ['options.unifiedCore.memory', 'options.memory']);
+      assert.deepEqual(err.details.conflict, ['options.unifiedCore.exports.memory', 'options.unifiedCore.memory']);
     },
   );
 
@@ -513,7 +547,7 @@ test('M132 conflicting bindings across aliases or options/layoutOptions fail clo
     AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_CONFLICT,
     (err) => {
       assert.equal(err.details.group, 'memory');
-      assert.deepEqual(err.details.conflict, ['layoutOptions.memory', 'options.memory']);
+      assert.deepEqual(err.details.conflict, ['options.layoutExports.exports.memory', 'layoutOptions.memory']);
     },
   );
 
@@ -547,14 +581,14 @@ test('M132 conflicting bindings across aliases or options/layoutOptions fail clo
   }
 });
 
-test('M132 resolver enforces M113 capability mask rules and cross-checks exports.air_core_capabilities() (P2-2)', () => {
+test('M132 resolver enforces ABI5 capability mask rules and cross-checks exports.air_core_capabilities() (P2-2)', () => {
   const { real, funcs } = freshLayout();
-  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>', precompiledRules: EMPTY_RULES };
+  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>', precompiledRules: EMPTY_RULES, renderPlanMode: 'kernel' };
 
-  // Invalid wrapper masks: reserved bit 0, unknown bits outside 0x1ffe, missing LAYOUT bit.
+  // Invalid wrapper masks: reserved bit 0, unknown bits outside 0x7ffffffe, missing LAYOUT bit.
   const invalidMasks = [
     [0x03, 'reserved-bit-set'],
-    [0x2002, 'unknown-bits'],
+    [0x80000002, 'unknown-bits'],
     [0x10, 'missing-layout-bit'],
     [{ mask: 0x04 }, 'missing-layout-bit'],
   ];
@@ -582,11 +616,11 @@ test('M132 resolver enforces M113 capability mask rules and cross-checks exports
   // Invalid masks returned by exports.air_core_capabilities() fail closed as well.
   const invalidExportCaps = [
     [() => 0x03, 'reserved-bit-set'],
-    [() => 0x2002, 'unknown-bits'],
+    [() => 0x80000002, 'unknown-bits'],
     [() => 0x10, 'missing-layout-bit'],
   ];
   for (const [airCoreCapabilities, reason] of invalidExportCaps) {
-    const exportsObj = { ...funcs, air_core_abi_version: () => 1, air_core_capabilities: airCoreCapabilities };
+    const exportsObj = { ...funcs, air_core_abi_version: () => 5, air_core_capabilities: airCoreCapabilities };
     assert.throws(
       () => resolveAssemblyLayoutCoreOptions({ layoutExports: exportsObj, memory: real.memory }, {}),
       (err) => err.code === AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID
@@ -605,7 +639,7 @@ test('M132 resolver enforces M113 capability mask rules and cross-checks exports
   }
   const throwingExports = {
     ...funcs,
-    air_core_abi_version: () => 1,
+    air_core_abi_version: () => 5,
     air_core_capabilities: () => {
       throw new Error('caps exploded');
     },
@@ -620,43 +654,46 @@ test('M132 resolver enforces M113 capability mask rules and cross-checks exports
 
   // Wrapper capabilities disagreeing with exports.air_core_capabilities() fail at
   // construction (typed conflict), not on the first layout frame.
-  const exportCaps = { ...funcs, air_core_abi_version: () => 1, air_core_capabilities: () => 0x02 };
+  // 0x0e = LAYOUT|STYLE|RENDER; 0x1e adds FONT.
+  const exportCaps = { ...funcs, air_core_abi_version: () => 5, air_core_capabilities: () => 0x0e };
   assert.throws(
     () => resolveAssemblyLayoutCoreOptions({
-      unifiedCore: { exports: exportCaps, memory: real.memory, capabilities: 0x12 },
+      unifiedCore: { exports: exportCaps, memory: real.memory, capabilities: 0x1e },
     }, {}),
     (err) => err.code === AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_CONFLICT
       && err.details.group === 'capabilities'
-      && err.details.expected === 0x02
-      && err.details.actual === 0x12
+      && err.details.expected === 0x0e
+      && err.details.actual === 0x1e
       && err.details.conflict.includes('options.unifiedCore')
       && err.details.conflict.includes('options.unifiedCore.exports.air_core_capabilities'),
   );
   expectAssemblyError(
     () => createAir1RuntimeAssembly({
       ...base,
-      unifiedCore: { exports: exportCaps, memory: real.memory, capabilities: 0x12 },
+      unifiedCore: { exports: exportCaps, memory: real.memory, capabilities: 0x1e },
     }),
     AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_CONFLICT,
     (err) => {
       assert.equal(err.details.group, 'capabilities');
-      assert.equal(err.details.expected, 0x02);
-      assert.equal(err.details.actual, 0x12);
-      assert.match(err.message, /disagrees with options\.unifiedCore\.exports\.air_core_capabilities\(\) mask 2/);
+      assert.equal(err.details.expected, 0x0e);
+      assert.equal(err.details.actual, 0x1e);
+      assert.match(err.message, /disagrees with options\.unifiedCore\.exports\.air_core_capabilities\(\) mask 14/);
     },
   );
 
   // Matching wrapper and export masks are accepted and both sources are recorded.
   const matched = resolveAssemblyLayoutCoreOptions({
-    unifiedCore: { exports: exportCaps, memory: real.memory, capabilities: 0x02 },
+    unifiedCore: { exports: exportCaps, memory: real.memory, capabilities: 0x0e },
   }, {});
-  assert.equal(matched.binding.capabilities, 0x02);
+  assert.equal(matched.binding.capabilities, 0x0e);
   assert.deepEqual(matched.binding.capabilitySources, [
     'options.unifiedCore',
     'options.unifiedCore.exports.air_core_capabilities',
   ]);
+  // A full ABI 5 render-capable core with a matching wrapper mask renders.
+  const fullCaps = { ...funcs, air_core_abi_version: () => 5, air_core_capabilities: () => CORE_V5_CAPS };
   const { handle } = createAssembly({
-    unifiedCore: { exports: exportCaps, memory: real.memory, capabilities: 0x02 },
+    unifiedCore: { exports: fullCaps, memory: real.memory, capabilities: CORE_V5_CAPS },
   });
   try {
     assertBoxRendered(handle);
@@ -667,7 +704,7 @@ test('M132 resolver enforces M113 capability mask rules and cross-checks exports
 
 test('M132 malformed layout bindings, memories and capability masks fail closed with typed errors', () => {
   const a = freshLayout();
-  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>', precompiledRules: EMPTY_RULES };
+  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>', precompiledRules: EMPTY_RULES, renderPlanMode: 'kernel' };
 
   expectAssemblyError(
     () => createAir1RuntimeAssembly({ ...base, unifiedCore: 42 }),
