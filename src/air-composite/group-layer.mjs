@@ -1,6 +1,10 @@
 import { createCompositePrograms, MAX_MASK_POINTS, normalizeRadii, shaderSources } from './blur.mjs';
 import { buildFilterMatrix, isIdentityColorMatrix } from './filters.mjs';
-import { parseShadowList } from '../air-style/values.mjs';
+import {
+  resolveValueCoreAdapter,
+  ValueCoreAdapterError,
+  VALUE_CORE_ADAPTER_ERROR,
+} from '../air-style/value-core-adapter.mjs';
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 import {
   snapshotLayerCompositorGLState as snapshotState,
@@ -1173,18 +1177,25 @@ export function filterBlurOutset(blur, options = {}) {
   return Number.isFinite(reach) ? reach : GROUP_LAYER_MAX_DIMENSION;
 }
 
-// M1461: parse a CSS shadow declaration string through air-style's canonical
-// `parseShadowList` owner (CSS Backgrounds 3 / Text Decoration 3 `<shadow>`
-// grammar: 2-4 lengths, optional color and `inset` in any order, comma-separated
-// layer lists preserved front-to-back). Returns the canonical layer list, or
-// null for invalid/empty/`none` declarations. Never throws.
+// Parse a CSS shadow declaration string through the value-core kernel
+// adapter's `parseShadowList(text, { strict: false })` (CSS Backgrounds 3 /
+// Text Decoration 3 `<shadow>` grammar: 2-4 lengths, optional color and
+// `inset` in any order, comma-separated layer lists preserved front-to-back).
+// Returns the canonical layer list, or null for invalid/empty/`none`
+// declarations (kernel status 1/2). Kernel-only fail-closed: an unbound value
+// core adapter or a kernel fault throws `ValueCoreAdapterError` and is never
+// swallowed into null or degraded to a JS `parseShadowList` fallback.
 function parseShadowStringLayers(text) {
-  try {
-    const parsed = parseShadowList(text);
-    return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
-  } catch {
-    return null;
+  const adapter = resolveValueCoreAdapter();
+  if (!adapter) {
+    throw new ValueCoreAdapterError(
+      'group shadow string parsing requires a bound value core adapter (fail-closed, no JS parseShadowList fallback)',
+      VALUE_CORE_ADAPTER_ERROR.MISSING_EXPORTS,
+      { operation: 'parseShadowList', reason: 'value-core-adapter-unbound' },
+    );
   }
+  const parsed = adapter.parseShadowList(text, { strict: false });
+  return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
 }
 
 // Adapt one canonical `parseShadowList` layer record
@@ -1202,11 +1213,12 @@ function shadowGeometryFromCanonicalLayer(layer) {
 
 // Parse one CSS shadow value (`offsetX offsetY [blur [spread]] [color]` in
 // any CSS-legal order) or a structured `{ offsetX|dx|x, offsetY|dy|y,
-// blur|blurRadius, spread }` object / render-plan tuple. Returns null when the
-// geometry is unreadable instead of throwing: outset derivation must fail
-// safe, never fail the group. CSS strings delegate to the canonical air-style
-// `parseShadowList` grammar; multi-layer CSS lists return null here (lists go
-// through `parseShadowOutset`).
+// blur|blurRadius, spread }` object / render-plan tuple. Returns null when
+// the geometry is unreadable or invalid CSS; multi-layer CSS lists return
+// null here (lists go through `parseShadowOutset`). CSS strings parse
+// kernel-only through `parseShadowStringLayers` and require a bound value
+// core adapter: an unbound adapter or a kernel fault throws
+// `ValueCoreAdapterError` (fail-closed, never swallowed into null).
 export function parseShadowOutsetInput(value) {
   if (value === null || value === undefined) return null;
   if (typeof value === 'object' && !Array.isArray(value) && !ArrayBuffer.isView(value)) {
@@ -1255,9 +1267,11 @@ export function parseShadowOutsetInput(value) {
 // M1045: outset for one CSS shadow declaration (or a single shadow object).
 // `boxShadow: true` treats `inset` as zero outset: inset shadows paint inside
 // the element border box by CSS. Text-shadow and drop-shadow() have no inset.
-// M1461: CSS strings (including comma-separated lists) parse through the
-// canonical air-style `parseShadowList`; each non-inset layer contributes its
-// outset and the list reduces by max reach.
+// CSS strings (including comma-separated lists) parse kernel-only through
+// the value core adapter's `parseShadowList(text, { strict: false })`; each
+// non-inset layer contributes its outset and the list reduces by max reach.
+// Only invalid CSS yields 0 outset: an unbound value core adapter or a kernel
+// fault throws `ValueCoreAdapterError` (fail-closed, never swallowed to 0).
 export function parseShadowOutset(value, { boxShadow = false, groupBoundsKernel } = {}) {
   const binding = resolveGroupBoundsKernel(groupBoundsKernel);
   return parseShadowOutsetWithBinding(binding, value, boxShadow);
@@ -1273,7 +1287,8 @@ function parseShadowOutsetWithBinding(binding, value, boxShadow) {
       let parsed = null;
       try {
         parsed = parseShadowOutsetInput(value);
-      } catch {
+      } catch (err) {
+        if (err instanceof ValueCoreAdapterError) throw err;
         parsed = null;
       }
       if (parsed) {
@@ -1394,7 +1409,8 @@ function computeDesiredGroupPaintBoundsWithBinding(binding, contentRect, childre
       grow(shadowListOutsetWithBinding(null, safeField(child, 'boxShadow'), { boxShadow: true }));
       grow(shadowListOutsetWithBinding(null, safeField(child, 'textShadow'), {}));
       for (const outset of filterOutsetsForWithBinding(null, child)) grow(outset);
-    } catch {
+    } catch (err) {
+      if (err instanceof ValueCoreAdapterError) throw err;
       // Hostile child descriptors contribute only the base rects.
     }
     x0 = Math.min(x0, rect.x);
@@ -1417,7 +1433,8 @@ function computeDesiredGroupPaintBoundsWithBinding(binding, contentRect, childre
 // exports. An inset box-shadow uses the kernel inset sentinel (`-1`), which
 // the kernel `grow` guard skips exactly like JS 0. Hostile child descriptors
 // contribute only their base rect, matching the JS catch. Kernel errors and
-// non-finite kernel outputs throw GroupBoundsKernelError (fail-closed).
+// non-finite kernel outputs throw GroupBoundsKernelError (fail-closed), and
+// value-core shadow parse faults / unbound adapter throw ValueCoreAdapterError.
 function computeDesiredGroupPaintBoundsViaKernel(binding, base, children) {
   const list = Array.isArray(children) ? children : (children === null || children === undefined ? [] : [children]);
   const childRows = [];
@@ -1441,7 +1458,7 @@ function computeDesiredGroupPaintBoundsViaKernel(binding, base, children) {
         if (Number.isFinite(outset) && outset > filterOutset) filterOutset = outset;
       }
     } catch (err) {
-      if (err instanceof GroupBoundsKernelError) throw err;
+      if (err instanceof GroupBoundsKernelError || err instanceof ValueCoreAdapterError) throw err;
       boxOutset = 0;
       textOutset = 0;
       filterOutset = 0;
@@ -1804,7 +1821,7 @@ export function shouldAllocateGroupLayer(groupOptions, options = {}) {
   const filterOutsets = (child) => filterOutsetsForWithBinding(binding, child);
   const shadowOutset = (value, shadowOptions) => shadowListOutsetWithBinding(binding, value, shadowOptions);
   const rethrowKernel = (err) => {
-    if (err instanceof GroupBoundsKernelError) throw err;
+    if (err instanceof GroupBoundsKernelError || err instanceof ValueCoreAdapterError) throw err;
   };
   let opacityRaw;
   try {
