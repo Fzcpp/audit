@@ -27,7 +27,13 @@ import {
   computeStickyDisplacement,
   normalizeStickyMeta,
 } from '../../src/air-runtime/runtime.mjs';
-import { el } from './helpers.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+
+const makeStyle = (spec = {}) => encodeStyleRecordV2(spec);
+function el(styleSpec = {}, children = []) {
+  const record = makeStyle(styleSpec);
+  return { tag: 'DIV', nodeType: 1, children, childNodes: children, record };
+}
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(HERE, '..', '..');
@@ -215,7 +221,7 @@ function makeClampScene() {
 
 function layoutWith(engine, root, viewport) {
   return engine.layoutTree(root, {
-    getStyleRecord: (node) => node.record,
+    getStyleRecordV2: (node) => node.record,
     viewport,
   });
 }

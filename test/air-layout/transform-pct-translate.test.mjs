@@ -26,8 +26,8 @@ function resolveTreeOf(root, viewport = VP) {
 function layoutWith(root, res, viewport = VP, extra = {}) {
   return layoutTree(root, {
     viewport,
-    getStyleRecord: (n) => res.styles.get(n) || null,
-    sideTables: res.sideTables,
+    getStyleRecordV2: (n) => res.stylesV2.get(n) || null,
+    getStyleRecordV2SideTables: () => res.sideTablesV2,
     ...extra,
   });
 }
@@ -157,7 +157,7 @@ test('m922 without side tables the layout keeps the pre-M922 position', () => {
   const res = resolveTreeOf(root);
   const out = layoutTree(root, {
     viewport: VP,
-    getStyleRecord: (n) => res.styles.get(n) || null,
+    getStyleRecordV2: (n) => res.stylesV2.get(n) || null,
   });
   const box = out.nodes.get(child);
   near(box.x, 500);
@@ -196,8 +196,8 @@ test('m922 engine-level sideTables channel resolves percent translate', () => {
   const { root, child } = centeredTree('translateX(-50%)');
   const res = resolveTreeOf(root);
   const engine = createRawLayout({
-    getStyleRecord: (n) => res.styles.get(n) || null,
-    sideTables: res.sideTables,
+    getStyleRecordV2: (n) => res.stylesV2.get(n) || null,
+    styleRecordV2SideTables: res.sideTablesV2,
   });
   const out = engine.layoutTree(root, { viewport: VP });
   const box = out.nodes.get(child);
@@ -211,8 +211,8 @@ test('m922 engine-level getSideTables channel resolves percent translate', () =>
   const { root, child } = centeredTree('translateX(-50%)');
   const res = resolveTreeOf(root);
   const engine = createRawLayout({
-    getStyleRecord: (n) => res.styles.get(n) || null,
-    getSideTables: () => res.sideTables,
+    getStyleRecordV2: (n) => res.stylesV2.get(n) || null,
+    getStyleRecordV2SideTables: () => res.sideTablesV2,
   });
   const out = engine.layoutTree(root, { viewport: VP });
   const box = out.nodes.get(child);
@@ -225,10 +225,10 @@ test('m922 engine-level getSideTables channel resolves percent translate', () =>
 test('m922 engine-level sideTables alone without throw centers box', () => {
   const { root, child } = centeredTree('translateX(-50%)');
   const res = resolveTreeOf(root);
-  const engine = createRawLayout({ sideTables: res.sideTables });
+  const engine = createRawLayout({ styleRecordV2SideTables: res.sideTablesV2 });
   const out = engine.layoutTree(root, {
     viewport: VP,
-    getStyleRecord: (n) => res.styles.get(n) || null,
+    getStyleRecordV2: (n) => res.stylesV2.get(n) || null,
   });
   const box = out.nodes.get(child);
   near(box.x, 400);

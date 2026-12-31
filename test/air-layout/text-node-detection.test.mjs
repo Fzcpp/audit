@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { el, text, layout, layoutTree, makeStyle, getStyleRecord } from './helpers.mjs';
 import { layoutText } from '../../src/air-font/text-layout.mjs';
 import { TEXT_ALIGN } from '../../src/air-contracts/style-contract.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import { layoutTree } from './helpers.mjs';
 
 // M1437: deterministic real layoutText measurer (space 0.28em, lowercase
 // 0.5em, uppercase 0.62em, digits 0.55em, CJK/full-width 1em).
@@ -63,6 +64,24 @@ const runLen = (s) => [...s].reduce((w, ch) => {
 }, 0);
 const approx = (a, b, eps = 1e-9) => Math.abs(a - b) <= eps;
 
+const makeStyle = (spec = {}) => encodeStyleRecordV2(spec);
+const getStyleRecord = (node) => (node && node.record ? node.record : null);
+const getStyleRecordV2 = (node) => (node && node.record ? node.record : null);
+
+function el(styleSpec, children = [], extra = {}) {
+  const record = makeStyle(styleSpec || {});
+  return Object.assign({ tag: 'DIV', nodeType: 1, children, childNodes: children, record }, extra);
+}
+
+function text(value, styleSpec = {}) {
+  return { type: 'text', nodeType: 3, text: value, record: makeStyle(styleSpec) };
+}
+
+function layout(root, options = {}) {
+  const { viewport = { width: 800, height: 600 }, ...rest } = options;
+  return layoutTree(root, { getStyleRecord, getStyleRecordV2, viewport, ...rest });
+}
+
 // M512 air-vnode VElement 形状：nodeType 1 + childNodes [] + get text() 返回 textContent 字符串。
 // 修复前 isTextNode() 把它误判为文本节点，元素被当文本 run（空串）跳过、没有布局盒。
 class FakeVElement {
@@ -121,6 +140,7 @@ test('text-node detection: M512-shaped empty element as root produces element bo
   const root = new FakeVElement({ styleSpec: { width: 200, height: 44 } });
   const res = layoutTree(root, {
     getStyleRecord,
+    getStyleRecordV2,
     viewport: { width: 800, height: 600 },
     measureTextRun,
   });
