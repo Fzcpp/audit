@@ -81,7 +81,7 @@
  * - grid：air-style resolver 的 buildGridStyle 产物，经 getGridStyle 暴露；
  *   air-layout 消费的是 air-assembly adaptGridStyleRecord 转序列化后的原始
  *   CSS 声明形，本契约只管结构化形，串形由适配器负责。轨道语法逐条镜像
- *   values.mjs 的 parseSingleTrack / parseGridTrackList / buildGridStyle：
+ *   CSS 值解析器的 parseSingleTrack / parseGridTrackList / buildGridStyle：
  *   templateColumns/templateRows 允许 repeat() 与 [line-names]，autoRows/
  *   autoColumns（kind:'auto'）拒绝二者；行名遵循 GRID_IDENT_RE 并排除
  *   auto/span 与保留字；auto-fill/auto-fit 重复体与相邻轨道服从固定尺寸规则；
@@ -89,7 +89,7 @@
  *   故内置等价解析器）；对齐字段按属性各自的允许关键字校验；四条 grid line
  *   校验 normalizeGridLine 的规范输出；autoFlow 只接受解析器规范输出短语。
  *   repeat count 只接受规范整数数值的正整数（或 'auto-fill'/'auto-fit'）：
- *   生产方对文本的 digits-only 约束（repeat(2.0, …) 被拒）发生在 values.mjs
+ *   生产方对文本的 digits-only 约束（repeat(2.0, …) 被拒）发生在 CSS 值解析器
  *   解析阶段，记录层数值 2.0 与 2 同值同形，按服务产出规范整数接受；字符串
  *   形 count（如 '2'）不接受。
  *
@@ -178,8 +178,14 @@
  * Proxy 异常并转为结构化错误；轨道递归带循环引用检测与深度上限，避免栈溢出。
  */
 
-import { GRID_AUTO_FLOW, GRID_TRACK_KIND, TRANSFORM_ORIGIN } from './style-contract.mjs';
-import { OVERFLOW_WRAP_KEYWORDS, WHITE_SPACE_KEYWORDS, WORD_BREAK_KEYWORDS } from '../air-style/values.mjs';
+import {
+  GRID_AUTO_FLOW,
+  GRID_TRACK_KIND,
+  OVERFLOW_WRAP_KEYWORDS,
+  TRANSFORM_ORIGIN,
+  WHITE_SPACE_KEYWORDS,
+  WORD_BREAK_KEYWORDS,
+} from './style-contract.mjs';
 
 export { OVERFLOW_WRAP_KEYWORDS, WHITE_SPACE_KEYWORDS, WORD_BREAK_KEYWORDS };
 
@@ -267,7 +273,7 @@ export const ANIMATION_PLAY_STATE_KEYWORDS = Object.freeze(['running', 'paused']
 
 const ANIMATION_ACCEPTED_FIELDS = Object.freeze([...ANIMATION_FIELDS, 'property']);
 const CSS_PROPERTY_NAME_RE = /^(?:--[A-Za-z0-9_-]+|-?[A-Za-z][A-Za-z0-9-]*)$/;
-// Mirrors values.mjs CSS_IDENT_RE (animation-name grammar): optional leading
+// Mirrors the CSS value parser's CSS_IDENT_RE (animation-name grammar): optional leading
 // '-', then [A-Za-z_][A-Za-z0-9_-]*. Custom-property '--x' names are NOT
 // valid animation names in the producer.
 const ANIMATION_NAME_RE = /^-?[A-Za-z_][A-Za-z0-9_-]*$/;
@@ -324,7 +330,7 @@ const CLIP_FILL_RULES = Object.freeze(['nonzero', 'evenodd']);
 const MAX_CLIP_POLYGON_POINTS = 4096;
 const OBJECT_POSITION_KEYWORDS = Object.freeze(['left', 'right', 'top', 'bottom', 'center']);
 const OBJECT_POSITION_LENGTH_UNITS = Object.freeze(['px', '%', 'em', 'rem', 'vw', 'vh']);
-// Mirrors values.mjs LENGTH_RE (parseLength token grammar; no exponent part).
+// Mirrors the CSS value parser's LENGTH_RE (parseLength token grammar; no exponent part).
 const OBJECT_POSITION_LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))([a-zA-Z%]*)$/;
 const FONT_VARIANT_NUMERIC_CONFLICTS = Object.freeze([
   Object.freeze(['lining-nums', 'oldstyle-nums']),
@@ -551,7 +557,7 @@ function isValidTimingFunction(value) {
     // Stop grammar: comma-separated stops, each `<number>%?` optionally
     // followed by one `<number>%?` hint (LINEAR_STOP_RE). Empty stops
     // (leading/trailing/doubled commas) and non-numeric stops are rejected,
-    // matching the producer parser (values.mjs parseCssTime-style tokens).
+    // matching the producer parser (parseCssTime-style tokens).
     const stops = inner.split(',');
     if (stops.length < 2) return false;
     for (const stop of stops) {
@@ -622,7 +628,7 @@ function validateAnimationLikeInner(record, strict, kind) {
 /**
  * 校验结构化 animation 记录 `{ name, duration, delay, timingFunction,
  * iterationCount, direction, fillMode, playState }`（默认形 ANIMATION_DEFAULT，
- * 与 air-style values.mjs 解析器默认形一致）。现行 BoxExtras 不携带结构化
+ * 与 air-style CSS 值解析器默认形一致）。现行 BoxExtras 不携带结构化
  * animation（仅序列化字符串）；本校验器校验 getAnimationStyle 暴露的结构化
  * 记录与解析器产物。name 须为 null 或 CSS 标识符（与生产方 CSS_IDENT_RE 同型；
  * `--x` 自定义名不是合法 animation-name）。
@@ -1063,7 +1069,7 @@ function isValidNormalizedGridLine(value) {
 }
 
 /**
- * 镜像 air-style values.mjs 的 checkMathExpression（零基准 evaluateCalc 合法性 +
+ * 镜像 air-style CSS 值解析器的 checkMathExpression（零基准 evaluateCalc 合法性 +
  * isProvablyNegativeMathExpression 区间符号），供 air-contracts 在不反向依赖
  * air-style 的前提下校验 calc 轨道表达式。返回 `{ valid, provablyNegative }`。
  */
@@ -1373,7 +1379,7 @@ function isFixedSizeTrack(track) {
  * repeat count 的规范整数形：JS 数值须为有限正整数。生产方 parseGridTrackList
  * 只接受纯数字文本（`^\+?\d+$`）并用 Number(...) 转成数值，因此记录层只认
  * 数值正整数——'2'、'2.0'、2.5 一律拒绝；数值 2.0 与 2 在 JS 中是同一个值，
- * 无法也无需在记录层区分（其文本拒绝发生在 values.mjs 解析文本时）。
+ * 无法也无需在记录层区分（其文本拒绝发生在 CSS 值解析器解析文本时）。
  */
 function isCanonicalRepeatCount(count) {
   return typeof count === 'number' && Number.isInteger(count) && count >= 1;

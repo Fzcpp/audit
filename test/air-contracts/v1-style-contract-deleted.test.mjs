@@ -56,6 +56,12 @@ const RETAINED_ENUMS = [
   'GRID_TRACK_KIND',
 ];
 
+const KEYWORD_ARRAY_EXPORTS = [
+  'WHITE_SPACE_KEYWORDS',
+  'WORD_BREAK_KEYWORDS',
+  'OVERFLOW_WRAP_KEYWORDS',
+];
+
 const RENDER_PLAN_BASE_EXPORTS = [
   'BORDER_STYLE_BY_NAME',
   'DEFAULT_COLOR',
@@ -119,7 +125,7 @@ test('M513 style-contract.mjs source has no v1 slot-map or accessor tokens', () 
   }
 });
 
-test('M513 style-contract.mjs exports only AUX_NONE and the pure CSS enums', async () => {
+test('M513 style-contract.mjs exports AUX_NONE, pure CSS enums, and shared text keyword arrays (no v1 slots)', async () => {
   const ns = await import(pathToFileURL(STYLE_CONTRACT_PATH).href);
   for (const name of DELETED_EXPORTS) {
     assert.equal(Object.prototype.hasOwnProperty.call(ns, name), false, `${name} must be gone`);
@@ -131,6 +137,10 @@ test('M513 style-contract.mjs exports only AUX_NONE and the pure CSS enums', asy
     assert.ok(en && typeof en === 'object', `${name} must stay exported`);
     assert.equal(Object.isFrozen(en), true, `${name} must stay frozen`);
     for (const value of Object.values(en)) assert.equal(Number.isInteger(value), true, `${name} values must be integers`);
+  }
+  for (const name of KEYWORD_ARRAY_EXPORTS) {
+    assert.ok(Array.isArray(ns[name]), `${name} must be exported as an array`);
+    assert.equal(Object.isFrozen(ns[name]), true, `${name} must stay frozen`);
   }
   // Spot-check values that downstream layout/render tables depend on.
   assert.equal(ns.DISPLAY.NONE, 0);
@@ -154,7 +164,7 @@ test('M513 style-contract.mjs exports only AUX_NONE and the pure CSS enums', asy
   assert.equal(ns.TRANSFORM_ORIGIN.LENGTH_PAIR, 10);
   assert.equal(ns.GRID_AUTO_FLOW.COLUMN_DENSE, 3);
   assert.equal(ns.GRID_TRACK_KIND.LINE_NAMES, 8);
-  assert.deepEqual(Object.keys(ns).sort(), ['AUX_NONE', ...RETAINED_ENUMS].sort());
+  assert.deepEqual(Object.keys(ns).sort(), ['AUX_NONE', ...RETAINED_ENUMS, ...KEYWORD_ARRAY_EXPORTS].sort());
 });
 
 test('M513 air-contracts barrel and validate.mjs load and validate cleanly', async () => {

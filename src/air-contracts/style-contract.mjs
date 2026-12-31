@@ -8,6 +8,8 @@
  *     ALIGN、JUSTIFY、TEXT_ALIGN、WHITE_SPACE、TEXT_TRANSFORM、VISIBILITY、
  *     POINTER_EVENTS、BOX_SIZING、BORDER_STYLE、TRANSFORM_ORIGIN、GRID_AUTO_FLOW、
  *     GRID_TRACK_KIND），供解析器、布局、渲染计划与契约校验共用；
+ *   - 文本换行关键字数组（WHITE_SPACE_KEYWORDS、WORD_BREAK_KEYWORDS、
+ *     OVERFLOW_WRAP_KEYWORDS），供解析器、渲染计划与契约校验共用；
  *   - AUX_NONE 哨兵：侧表/资源句柄为空时的无引用标记（0xFFFFFFFF）。
  */
 
@@ -54,6 +56,9 @@ export const TEXT_ALIGN = Object.freeze({
 export const WHITE_SPACE = Object.freeze({
   NORMAL: 0, NOWRAP: 1, PRE: 2, PRE_WRAP: 3, PRE_LINE: 4,
 });
+export const WHITE_SPACE_KEYWORDS = Object.freeze(['normal', 'nowrap', 'pre', 'pre-wrap', 'pre-line', 'break-spaces']);
+export const WORD_BREAK_KEYWORDS = Object.freeze(['normal', 'break-all', 'keep-all', 'break-word']);
+export const OVERFLOW_WRAP_KEYWORDS = Object.freeze(['normal', 'break-word', 'anywhere']);
 export const TEXT_TRANSFORM = Object.freeze({
   NONE: 0, UPPERCASE: 1, LOWERCASE: 2, CAPITALIZE: 3,
 });
