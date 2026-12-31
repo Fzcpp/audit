@@ -124,6 +124,43 @@ test('spec goldens: percentage formula and edge offsets on a 300x200 area', () =
   assertOffsets('left calc(10px + 5%) top calc(20%)', { x: 19, y: 24 }, 'calc edge offsets');
 });
 
+// Hand-derived CSS spec literals (free space 180 x 120, 16px em/rem defaults,
+// zero viewport so vw/vh resolve to 0) covering the parity corpus below:
+// keywords, percentages, lengths, math functions, em/rem/ch units, edge
+// offsets, out-of-range percentages and case/whitespace normalization.
+test('spec literals: corpus expectations derived from the CSS position formula', () => {
+  const literals = [
+    ['left', 0, 60], ['right', 180, 60], ['top', 90, 0], ['bottom', 90, 120], ['center', 90, 60],
+    ['10px', 10, 60], ['25%', 45, 60], ['0px', 0, 60], ['-10px', -10, 60], ['-20%', -36, 60],
+    ['100%', 180, 60], ['150%', 270, 60], ['1e2px', 100, 60], ['.5%', 0.9, 60], ['+10px', 10, 60],
+    ['0', 0, 60], ['0%', 0, 60], ['10.5px', 10.5, 60], ['-0px', 0, 60],
+    ['2em', 32, 60], ['1rem', 16, 60], ['2ch', 16, 60],
+    ['left top', 0, 0], ['right bottom', 180, 120], ['center center', 90, 60], ['top left', 0, 0],
+    ['left center', 0, 60], ['center top', 90, 0], ['right center', 180, 60], ['center right', 180, 60],
+    ['center bottom', 90, 120],
+    ['10px 20px', 10, 20], ['25% 75%', 45, 90], ['-10px -20%', -10, -24], ['150% -25%', 270, -30],
+    ['left 25%', 0, 30], ['right 10px', 180, 10], ['center 10px', 90, 10], ['10px center', 10, 60],
+    ['50% top', 90, 0], ['left 10%', 0, 12], ['0 0', 0, 0], ['0 10px', 0, 10],
+    ['calc(100% - 20px)', 160, 60], ['calc(50%)', 90, 60], ['calc(10px + 5%)', 19, 60],
+    ['calc(100% - 20px) 10px', 160, 10], ['10px calc(100% - 20px)', 10, 100],
+    ['calc(50% + 10px) calc(25% + 5px)', 100, 35], ['calc(-10px) 10px', -10, 10],
+    ['min(50%, 100px) 10px', 90, 10], ['max(10px, 20%) 10px', 36, 10],
+    ['clamp(0px, 50%, 100px) 20%', 90, 24], ['max(10px, 20%) calc(100% - 10px)', 36, 110],
+    ['left 10px top 20px', 10, 20], ['right 10px bottom 20%', 170, 96], ['bottom 20% right 10px', 170, 96],
+    ['right 10% bottom 10%', 162, 108], ['left 10% top 5%', 18, 6], ['right 0px bottom 0px', 180, 120],
+    ['left -10px top -5%', -10, -6], ['right -10px bottom -5%', 190, 126], ['top 10px left 10px', 10, 10],
+    ['left calc(10px + 5%) top calc(20%)', 19, 24], ['right calc(10%) bottom calc(5px + 10%)', 162, 103],
+    ['10em 20em', 160, 320], ['1rem 2rem', 16, 32], ['1.5rem 0.5em', 24, 8],
+    ['10vh 10vw', 0, 0], ['10ch 10px', 80, 10],
+    ['100px 100px', 100, 100], ['0% 100%', 0, 120], ['100% 0%', 180, 0],
+    ['-50% 200%', -90, 240], ['33.333% 66.667%', 59.9994, 80.0004],
+    ['LEFT TOP', 0, 0], ['Right 10PX Bottom 20%', 170, 96], ['  left   top  ', 0, 0],
+  ];
+  for (const [text, x, y] of literals) {
+    assertOffsets(text, { x, y }, `spec literal ${JSON.stringify(text)}`);
+  }
+});
+
 test('parity corpus (>=120 cases) vs canonical kernel adapter parsers', () => {
   const valid = [
     'left', 'center', 'right', 'top', 'bottom',

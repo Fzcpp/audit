@@ -251,10 +251,10 @@ test('M565 source hygiene: exports unchanged, no JS position/length parser impor
   );
   const resolveLengthImport = namedImports.find((entry) => entry.name === 'resolveLength');
   assert.ok(resolveLengthImport, 'resolveLength imported for arithmetic only');
-  const tokenizeImport = namedImports.find((entry) => entry.name === 'splitValueTokens');
-  assert.ok(tokenizeImport, 'splitValueTokens import present');
+  const tokenizeImports = namedImports.filter((entry) => entry.name === 'splitValueTokens');
+  assert.ok(tokenizeImports.length > 0, 'splitValueTokens import present');
   assert.ok(
-    tokenizeImport.from.endsWith('value-tokenize.mjs'),
+    tokenizeImports.every((entry) => entry.from.endsWith('value-tokenize.mjs')),
     'splitValueTokens imported from the value-tokenize leaf',
   );
 });
