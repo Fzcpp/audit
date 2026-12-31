@@ -1,17 +1,19 @@
-// M259/M387 runtime renderPlanMode tests (deps.renderPlanMode 'kernel' default
-// since M387, explicit 'js' legacy oracle; M413 removed the migration-only
-// renderPlanFallback escape hatch).
+// M259/M387 runtime renderPlanMode tests (deps.renderPlanMode 'kernel' only
+// since M482; the JS render-plan planner was retired from src and M413 removed
+// the migration-only renderPlanFallback escape hatch).
 //
-// Covers: default kernel mode without a core failing closed; explicit js mode unchanged; kernel mode via dist-v3/dist-v2 raw core
-// bindings with frame parity vs the JS oracle (draw input/packed/diagnostics);
-// render-only plan cache reuse; backdrop composite draw view; fail-closed
-// errors (no core, unsupported feature, disposed adapter)
-// with diagnostics.error + previous-frame guard; M363 S2h-4 host-sampled
-// animation/transition scenes in kernel mode (animated rows no longer hit the
-// legacy STAGING_UNSUPPORTED_ANIMATION gate; the host sampler owns sampling
-// and the caller transition registry is not stepped); M413 fail-closed
-// semantics (a stale renderPlanFallback dep is ignored and cannot rescue);
-// late setRenderPlanKernel wiring in kernel mode; option validation.
+// Covers: default kernel mode without a core failing closed; renderPlanMode
+// option validation (the retired 'js' planner value fails closed); kernel mode
+// via the committed ABI 5 core (`crates/audit-core/dist-v5/audit_core.wasm`)
+// raw binding with frame output, cache reuse and text; render-only plan cache
+// reuse; backdrop composite draw view; fail-closed errors (no core, synthetic
+// unsupported feature, disposed adapter) with diagnostics.error +
+// previous-frame guard; M363 S2h-4 host-sampled animation/transition scenes in
+// kernel mode (the host sampler owns sampling and the caller transition
+// registry is not stepped); M413 fail-closed semantics (a stale
+// renderPlanFallback dep is ignored and cannot rescue); retired ABI 1-4 mock
+// core versions fail closed with CORE_ABI_VERSION_UNSUPPORTED; late
+// setRenderPlanKernel wiring in kernel mode; option validation.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -28,8 +30,7 @@ import {
 import { RUNTIME_KERNEL_ERROR_CODES } from '../../src/air-runtime/runtime.mjs';
 import * as airRuntime from '../../src/air-runtime/index.mjs';
 
-const V3_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url)));
-const V2_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url)));
+const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)));
 
 const VP = Object.freeze({ width: 400, height: 300, dpr: 1 });
 
@@ -43,8 +44,8 @@ function instantiate(bytes) {
   return { exports: exportsObj, memory: instance.exports.memory };
 }
 
-const V3_CORE = instantiate(V3_WASM);
-const V2_CORE = instantiate(V2_WASM);
+const V5_CORE = instantiate(V5_WASM);
+const V5_BINDING = { exports: V5_CORE.exports, memory: V5_CORE.memory };
 
 const TEXT_PROVIDER = () => ({
   runs: [{
@@ -160,16 +161,14 @@ function drawRoles(input) {
   return input.items.map((item) => `${item.role}:${Math.round(item.kind)}`);
 }
 
-function assertFrameParity(jsRig, kernelRig, label) {
-  const jsDraw = jsRig.drawn[jsRig.drawn.length - 1];
-  const kDraw = kernelRig.drawn[kernelRig.drawn.length - 1];
-  assert.ok(jsDraw && kDraw, `${label}: both rigs drew`);
-  assert.equal(kDraw.packed.instanceCount, jsDraw.packed.instanceCount, `${label}: packed instance count`);
-  assert.equal(kDraw.input.instanceCount, jsDraw.input.instanceCount, `${label}: draw input instance count`);
-  assert.deepEqual(drawRoles(kDraw.input), drawRoles(jsDraw.input), `${label}: draw view roles/kinds`);
-  assert.equal(kDraw.packed.buffer.length, jsDraw.packed.buffer.length, `${label}: buffer length`);
-  for (let i = 0; i < kDraw.packed.buffer.length; i += 1) {
-    assert.ok(Math.abs(kDraw.packed.buffer[i] - jsDraw.packed.buffer[i]) <= 1e-6, `${label}: instance float ${i} ${kDraw.packed.buffer[i]} != ${jsDraw.packed.buffer[i]}`);
+function assertDrawRecordParity(a, b, label) {
+  assert.ok(a && b, `${label}: both draws recorded`);
+  assert.equal(b.packed.instanceCount, a.packed.instanceCount, `${label}: packed instance count`);
+  assert.equal(b.input.instanceCount, a.input.instanceCount, `${label}: draw input instance count`);
+  assert.deepEqual(drawRoles(b.input), drawRoles(a.input), `${label}: draw view roles/kinds`);
+  assert.equal(b.packed.buffer.length, a.packed.buffer.length, `${label}: buffer length`);
+  for (let i = 0; i < b.packed.buffer.length; i += 1) {
+    assert.ok(Math.abs(b.packed.buffer[i] - a.packed.buffer[i]) <= 1e-6, `${label}: instance float ${i} ${b.packed.buffer[i]} != ${a.packed.buffer[i]}`);
   }
 }
 
@@ -177,7 +176,19 @@ function renderRig(rig, ts = 1000) {
   return rig.runtime.renderFrame(ts);
 }
 
-test('M387 runtime: default renderPlanMode is kernel (no core fails closed), explicit js stays the oracle', () => {
+function forcedFeatureBinding(feature, nodeId = 2) {
+  return {
+    exports: {
+      ...V5_CORE.exports,
+      air_render_build: () => 3,
+      air_render_unsupported_feature: () => feature,
+      air_render_unsupported_node: () => nodeId,
+    },
+    memory: V5_CORE.memory,
+  };
+}
+
+test('M387 runtime: default renderPlanMode is kernel (no core fails closed) and the retired js planner value fails closed', () => {
   // Unset / null renderPlanMode default to kernel; no core adapter resolves.
   const defaultRig = makeRig({});
   assert.equal(defaultRig.runtime.renderPlanMode, 'kernel');
@@ -198,17 +209,16 @@ test('M387 runtime: default renderPlanMode is kernel (no core fails closed), exp
   assert.equal('renderPlanFallback' in nullRig.runtime, false);
   nullRig.runtime.stop();
 
-  // Explicit 'js' keeps the pure-JS oracle path byte-identical.
-  const jsRig = makeRig({ mode: 'js' });
-  assert.equal(jsRig.runtime.renderPlanMode, 'js');
-  assert.equal('renderPlanFallback' in jsRig.runtime, false);
-  assert.equal(jsRig.runtime.renderPlanCore, null);
-  const res = renderRig(jsRig);
-  assert.equal(res.rendered, true);
-  assert.equal(jsRig.runtime.getStats().kernelPlanBuilds, 0);
-  assert.equal(jsRig.runtime.getStats().planBuilds, 1);
-  assert.equal(jsRig.drawn.length, 1);
-  jsRig.runtime.stop();
+  // M482: the JS render-plan planner is retired from src; 'js' fails closed at
+  // option normalization like any other non-'kernel' value.
+  for (const retired of ['js', 'bogus', 1]) {
+    assert.throws(() => makeRig({ mode: retired }), (err) => {
+      assert.equal(err.name, 'RenderPlanKernelError');
+      assert.equal(err.code, RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS);
+      assert.equal(err.key, 'renderPlanMode');
+      return true;
+    }, `renderPlanMode=${String(retired)} fails closed`);
+  }
 });
 
 test('M259 runtime: renderPlanMode option validation', () => {
@@ -219,7 +229,7 @@ test('M259 runtime: renderPlanMode option validation', () => {
     now: () => 0,
     ...extra,
   });
-  for (const value of ['bogus', 1]) {
+  for (const value of ['bogus', 1, 'js']) {
     assert.throws(() => make({ renderPlanMode: value }), (err) => {
       assert.equal(err.name, 'RenderPlanKernelError');
       assert.equal(err.code, RUNTIME_KERNEL_ERROR_CODES.INVALID_OPTIONS);
@@ -234,24 +244,24 @@ test('M259 runtime: renderPlanMode option validation', () => {
   stale.stop();
 });
 
-test('M259 runtime: kernel mode (Core ABI 3 dist-v3 raw binding) frame parity vs JS oracle + cache reuse + text', () => {
-  const jsRig = makeRig({ mode: 'js', text: true });
-  const jsRes = renderRig(jsRig);
-  const kernelRig = makeRig({ mode: 'kernel', text: true, deps: { renderPlanCore: { exports: V3_CORE.exports, memory: V3_CORE.memory } } });
+test('M259 runtime: kernel mode (Core ABI 5 raw binding) renders frame + cache reuse + text', () => {
+  const kernelRig = makeRig({ mode: 'kernel', text: true, deps: { renderPlanCore: V5_BINDING } });
   assert.equal(kernelRig.runtime.renderPlanMode, 'kernel');
   assert.equal(isRenderPlanCoreAdapter(kernelRig.runtime.renderPlanCore), true);
   assert.equal(kernelRig.runtime.renderPlanCore, kernelRig.runtime.renderPlanKernel);
+  assert.equal(kernelRig.runtime.renderPlanCore.coreAbiVersion, 5);
   const kRes = renderRig(kernelRig);
   assert.equal(kRes.rendered, true);
   assert.equal(kernelRig.runtime.getStats().kernelPlanBuilds, 1);
   assert.equal(kernelRig.runtime.getStats().planBuilds, 1);
-  assert.equal(kRes.drawnBoxes, jsRes.drawnBoxes, 'drawnBoxes parity');
-  assert.equal(kRes.drawnTextRuns, jsRes.drawnTextRuns, 'drawnTextRuns parity');
-  assert.equal(kRes.drawnGlyphs, jsRes.drawnGlyphs, 'drawnGlyphs parity');
-  assertFrameParity(jsRig, kernelRig, 'kernel v3 vs js');
+  assert.equal(kRes.drawnBoxes, 2, 'box items counted');
   assert.equal(kRes.drawnGlyphs, 2, 'glyph items counted');
   assert.equal(kRes.drawnTextRuns, 1, 'text run mirror synthesized');
-  assert.equal(kRes.drawnBoxes, jsRes.drawnBoxes);
+  assert.deepEqual(
+    drawRoles(kernelRig.drawn[0].input),
+    ['background:1', 'shadow:1', 'background:1', 'glyph:5', 'glyph:5'],
+    'draw view roles/kinds from the ABI 5 kernel',
+  );
 
   // Clean render-only frame reuses the cached kernel plan (no rebuild).
   kernelRig.runtime.markRenderOnlyDirty('m259-test');
@@ -261,7 +271,10 @@ test('M259 runtime: kernel mode (Core ABI 3 dist-v3 raw binding) frame parity vs
   assert.equal(kernelRig.runtime.getStats().planReuses, 1);
   assert.equal(kernelRig.runtime.getStats().planBuilds, 1);
   assert.equal(kernelRig.runtime.getStats().kernelPlanBuilds, 1);
-  assertFrameParity(jsRig, kernelRig, 'kernel reuse frame');
+  assert.equal(reuse.drawnBoxes, kRes.drawnBoxes);
+  assert.equal(reuse.drawnTextRuns, kRes.drawnTextRuns);
+  assert.equal(reuse.drawnGlyphs, kRes.drawnGlyphs);
+  assertDrawRecordParity(kernelRig.drawn[0], kernelRig.drawn[kernelRig.drawn.length - 1], 'kernel reuse frame');
 
   // Disposing the runtime-held adapter fails the next rebuild closed (a clean
   // render-only frame may still reuse the already-built cached plan).
@@ -276,7 +289,7 @@ test('M259 runtime: kernel mode (Core ABI 3 dist-v3 raw binding) frame parity vs
 
   // Rewire a new adapter, render, then dispose the adapter externally: the
   // next rebuild fails with the adapter DISPOSED code.
-  const external = createRenderPlanCoreAdapter({ exports: V3_CORE.exports, memory: V3_CORE.memory });
+  const external = createRenderPlanCoreAdapter(V5_BINDING);
   kernelRig.runtime.setRenderPlanKernel(external);
   kernelRig.runtime.markRenderOnlyDirty('m259-rewired');
   const rewired = renderRig(kernelRig, 1048);
@@ -288,41 +301,51 @@ test('M259 runtime: kernel mode (Core ABI 3 dist-v3 raw binding) frame parity vs
   assert.equal(disposedRes.rendered, false);
   assert.equal(disposedRes.code, RENDER_PLAN_CORE_ERROR.DISPOSED);
   kernelRig.runtime.stop();
-  jsRig.runtime.stop();
 });
 
-test('M259 runtime: kernel mode Core ABI 2 dist-v2 binding (rev1 -> rev0 downgrade) frame parity', () => {
-  const jsRig = makeRig({ mode: 'js' });
-  renderRig(jsRig);
-  const kernelRig = makeRig({ mode: 'kernel', deps: { unifiedCore: { exports: V2_CORE.exports, memory: V2_CORE.memory } } });
-  const res = renderRig(kernelRig);
-  assert.equal(res.rendered, true);
-  assert.equal(kernelRig.runtime.renderPlanCore.coreAbiVersion, 2);
-  assertFrameParity(jsRig, kernelRig, 'kernel v2 vs js');
-  kernelRig.runtime.stop();
-  jsRig.runtime.stop();
+test('M259 runtime: retired ABI 1-4 mock core versions fail closed with CORE_ABI_VERSION_UNSUPPORTED', () => {
+  for (const abi of [1, 2, 3, 4, 6]) {
+    assert.throws(
+      () => createRenderPlanCoreAdapter({
+        exports: { ...V5_CORE.exports, air_core_abi_version: () => abi },
+        memory: V5_CORE.memory,
+      }),
+      (err) => {
+        assert.equal(err.name, 'RenderPlanCoreError');
+        assert.equal(err.code, RENDER_PLAN_CORE_ERROR.CORE_ABI_VERSION_UNSUPPORTED);
+        return true;
+      },
+      `synthetic non-ABI-5 version ${abi} rejected`,
+    );
+  }
+  assert.throws(
+    () => makeRig({
+      mode: 'kernel',
+      deps: { unifiedCore: { exports: { ...V5_CORE.exports, air_core_abi_version: () => 4 }, memory: V5_CORE.memory } },
+    }),
+    (err) => {
+      assert.equal(err.name, 'RenderPlanCoreError');
+      assert.equal(err.code, RENDER_PLAN_CORE_ERROR.CORE_ABI_VERSION_UNSUPPORTED);
+      return true;
+    },
+  );
 });
 
-test('M259 runtime: backdrop blur kernel plan draw view excludes composite markers (parity with JS draw view)', () => {
+test('M259 runtime: backdrop blur kernel plan draw view excludes composite markers', () => {
   const rules = [{
     selector: '.card',
     declarations: { 'background-color': 'rgb(9, 9, 9)', 'backdrop-filter': 'blur(3px)' },
   }];
-  const jsRig = makeRig({ mode: 'js', rules });
-  renderRig(jsRig);
-  const kernelRig = makeRig({ rules, mode: 'kernel', deps: { renderPlanCore: { exports: V3_CORE.exports, memory: V3_CORE.memory } } });
+  const kernelRig = makeRig({ rules, mode: 'kernel', deps: { renderPlanCore: V5_BINDING } });
   const res = renderRig(kernelRig);
   assert.equal(res.rendered, true);
-  assert.deepEqual(drawRoles(jsRig.drawn[0].input), ['background:1']);
   assert.deepEqual(drawRoles(kernelRig.drawn[0].input), ['background:1']);
-  assert.equal(kernelRig.drawn[0].packed.instanceCount, jsRig.drawn[0].packed.instanceCount);
+  assert.equal(kernelRig.drawn[0].packed.instanceCount, 1);
   assert.equal(kernelRig.drawn[0].input.clipTable, null);
-  assertFrameParity(jsRig, kernelRig, 'backdrop draw view');
   kernelRig.runtime.stop();
-  jsRig.runtime.stop();
 });
 
-test('M259 runtime: kernel mode fails closed without a core, on unsupported features, and on active animation sampling', () => {
+test('M259 runtime: kernel mode fails closed without a core and on synthetic unsupported features, and host-samples animations', () => {
   // No core adapter configured.
   const noCore = makeRig({ mode: 'kernel' });
   const noCoreRes = renderRig(noCore);
@@ -333,14 +356,9 @@ test('M259 runtime: kernel mode fails closed without a core, on unsupported feat
   assert.equal(noCore.runtime.getStats().errorCount, 1);
   noCore.runtime.stop();
 
-  // Unsupported feature (filter drop-shadow -> kernel feature 17) fails closed
-  // by default (no silent JS fallback) and prescribes the previous-frame guard.
-  const unsupportedRules = [{
-    selector: '.card',
-    declarations: { 'background-color': 'rgb(9, 9, 9)', filter: 'drop-shadow(1px 2px 3px rgb(10, 20, 30))' },
-  }];
-  const core = { exports: V3_CORE.exports, memory: V3_CORE.memory };
-  const failRig = makeRig({ rules: unsupportedRules, mode: 'kernel', deps: { renderPlanCore: core } });
+  // Kernel UNSUPPORTED_FEATURE (status 3 with feature 17) fails closed by
+  // default (no silent JS fallback) and prescribes the previous-frame guard.
+  const failRig = makeRig({ mode: 'kernel', deps: { renderPlanCore: forcedFeatureBinding(17) } });
   const failRes = renderRig(failRig);
   assert.equal(failRes.rendered, false);
   assert.equal(failRes.code, RENDER_PLAN_CORE_ERROR.KERNEL_UNSUPPORTED_FEATURE);
@@ -350,6 +368,8 @@ test('M259 runtime: kernel mode fails closed without a core, on unsupported feat
   assert.match(failRig.runtime.getStats().lastError, /unsupported feature 17/);
   assert.equal(failRig.runtime.getStats().kernelFallbacks, 0);
   failRig.runtime.stop();
+
+  const core = V5_BINDING;
 
   // M363 S2h-4: active animation sampling on an animated element is host-sampled
   // in kernel mode instead of failing the legacy pre-scan. The keyframes lookup
@@ -374,7 +394,7 @@ test('M259 runtime: kernel mode fails closed without a core, on unsupported feat
 
   // M363 S2h-4: a clocked transition registry enables the transition channel in
   // kernel mode and the host sampler owns the transition state — the caller's
-  // registry object is only stepped by the JS plan walker.
+  // registry object is only stepped by the retired JS plan walker.
   let kernelRegistryAdvanceCalls = 0;
   const animRegistryRig = makeRig({
     rules: animatedRules,
@@ -404,15 +424,10 @@ test('M259 runtime: kernel mode fails closed without a core, on unsupported feat
 });
 
 test('M413 runtime: removed deps.renderPlanFallback cannot rescue a typed kernel error (fail-closed)', () => {
-  const rules = [{
-    selector: '.card',
-    declarations: { 'background-color': 'rgb(9, 9, 9)', filter: 'drop-shadow(1px 2px 3px rgb(10, 20, 30))' },
-  }];
   const rig = makeRig({
-    rules,
     mode: 'kernel',
     fallback: 'js',
-    deps: { renderPlanCore: { exports: V3_CORE.exports, memory: V3_CORE.memory } },
+    deps: { renderPlanCore: forcedFeatureBinding(17) },
   });
   assert.equal('renderPlanFallback' in rig.runtime, false, 'runtime exposes no renderPlanFallback');
   const res = renderRig(rig);
@@ -429,11 +444,10 @@ test('M413 runtime: removed deps.renderPlanFallback cannot rescue a typed kernel
 });
 
 test('M259 runtime: kernel mode late wiring via setRenderPlanKernel (adapter / raw core binding / legacy handle rejected)', () => {
-  const core = { exports: V3_CORE.exports, memory: V3_CORE.memory };
+  const core = { exports: V5_CORE.exports, memory: V5_CORE.memory };
   const rig = makeRig({ mode: 'kernel' });
   assert.equal(rig.runtime.renderPlanCore, null);
   // Legacy bridge-based kernel handle is rejected in kernel mode.
-  const split = instantiate(V3_WASM);
   expectKernelError(
     () => rig.runtime.setRenderPlanKernel({ build: () => ({}), invoke: () => ({}) }),
     RUNTIME_KERNEL_ERROR_CODES.INVALID_SOURCE,
@@ -479,7 +493,7 @@ test('M259/M437 index re-exports the render-plan core adapter API; kernel-mode r
   assert.equal('createRenderPlanKernel' in airRuntime, false);
   assert.equal('resolveRuntimeRenderPlanKernel' in airRuntime, false);
 
-  const adapter = createRenderPlanCoreAdapter({ exports: V3_CORE.exports, memory: V3_CORE.memory });
+  const adapter = createRenderPlanCoreAdapter({ exports: V5_CORE.exports, memory: V5_CORE.memory });
   assert.equal(airRuntime.resolveRuntimeRenderPlanCore({ renderPlanCore: adapter }), adapter);
   assert.equal(airRuntime.resolveRuntimeRenderPlanCore({ renderPlanKernel: adapter }), adapter);
 
@@ -501,13 +515,6 @@ test('M259/M437 index re-exports the render-plan core adapter API; kernel-mode r
 });
 
 test('M259 runtime: kernel mode works directly with the real StyleResolver (unconditional pseudo/background providers are not pseudo usage)', () => {
-  const b = readFileSync(new URL('../../crates/audit-core/dist-v3/audit_core.wasm', import.meta.url));
-  const instance = new WebAssembly.Instance(new WebAssembly.Module(b), {});
-  const exportsObj = {};
-  for (const key of Object.keys(instance.exports)) {
-    if (key !== 'memory') exportsObj[key] = instance.exports[key];
-  }
-  exportsObj.memory = instance.exports.memory;
   let nextId = 1;
   const el = (tag, cls) => ({
     nodeType: 1, nodeId: nextId++, tagName: tag.toUpperCase(), parentNode: null, childNodes: [],
@@ -528,7 +535,7 @@ test('M259 runtime: kernel mode works directly with the real StyleResolver (unco
     viewport: VP,
     now: () => 1000,
     renderPlanMode: 'kernel',
-    renderPlanCore: { exports: exportsObj, memory: instance.exports.memory },
+    renderPlanCore: V5_BINDING,
   });
   runtime.init({ root });
   const res = runtime.renderFrame(1000);
@@ -573,8 +580,8 @@ test('M259 P2: throwing deps.renderPlanMode getter fails closed with INVALID_OPT
 
 test('M259 P2: typed corrupt-core INVALID_OUTPUT_POINTER fails closed (no renderPlanFallback rescue)', () => {
   const corruptCore = {
-    exports: { ...V3_CORE.exports, air_render_item_count: () => 0x100000 },
-    memory: V3_CORE.memory,
+    exports: { ...V5_CORE.exports, air_render_item_count: () => 0x100000 },
+    memory: V5_CORE.memory,
   };
   const strict = makeRig({ mode: 'kernel', deps: { renderPlanCore: corruptCore } });
   const strictRes = renderRig(strict);
@@ -593,7 +600,7 @@ test('M259 P2: typed corrupt-core INVALID_OUTPUT_POINTER fails closed (no render
   staleFallback.runtime.stop();
 });
 
-test('M315 runtime: kernel mode stages pseudo elements (before/after) with frame parity vs JS oracle', () => {
+test('M315 runtime: kernel mode stages pseudo elements (before/after) from the real StyleResolver', () => {
   const rules = [
     { selector: '.root', declarations: { 'background-color': 'rgb(10, 20, 30)' } },
     { selector: '.card', declarations: { 'background-color': 'rgb(40, 50, 60)', width: '100px', height: '40px' } },
@@ -617,6 +624,18 @@ test('M315 runtime: kernel mode stages pseudo elements (before/after) with frame
       },
     },
   ];
+  let nextId = 1;
+  const el = (tag, cls) => ({
+    nodeType: 1, nodeId: nextId++, tagName: tag.toUpperCase(), parentNode: null, childNodes: [],
+    textContent: '', className: cls || '', attributes: {}, style: {}, flags: 0,
+  });
+  const root = el('div', 'root');
+  const card = el('div', 'card');
+  root.childNodes.push(card);
+  card.parentNode = root;
+  const resolver = new StyleResolver();
+  resolver.setRules(rules);
+  const boxes = new Map([[root, { x: 0, y: 0, width: 400, height: 300 }], [card, { x: 10, y: 20, width: 100, height: 40 }]]);
   const state = { rig: null };
   const pseudoProvider = (node, ctx) => {
     if (!node || node.nodeType !== 3 || node.pseudo !== '::after') return null;
@@ -643,29 +662,42 @@ test('M315 runtime: kernel mode stages pseudo elements (before/after) with frame
       { originNode: node, pseudo: '::after', style: recAfter, layoutBox: { x: 40, y: 40, width: 60, height: 20 }, content: '"L"', order: 1 },
     ];
   };
-  const deps = { pseudoElements, textRunsProvider: pseudoProvider };
-  const jsRig = makeRig({ mode: 'js', rules, deps });
-  state.rig = jsRig;
-  const jsRes = renderRig(jsRig);
-  assert.equal(jsRes.rendered, true, `js pseudo frame: ${jsRes.error}`);
-  assert.equal(jsRes.drawnGlyphs, 2, 'js pseudo glyphs painted');
-  assert.equal(jsRes.drawnTextRuns, 1, 'js pseudo text run mirrored');
-  assert.ok(jsRes.drawnBoxes >= 3, `js pseudo boxes painted: ${jsRes.drawnBoxes}`);
-
-  const kernelRig = makeRig({
-    rules,
-    mode: 'kernel',
-    deps: { ...deps, renderPlanCore: { exports: V3_CORE.exports, memory: V3_CORE.memory } },
+  const drawn = [];
+  const runtime = createAirRuntime({
+    styleResolver: {
+      styleOf: (node) => resolver.getStyleRecordV2(node, null),
+      resolveTree: (rootNode, ctx) => resolver.resolveTree(rootNode, { viewport: ctx && ctx.viewport }),
+      resolveDirty: (nodes, ctx) => resolver.resolveDirty(nodes, { viewport: ctx && ctx.viewport }),
+      getStyleRecordV2: (node, pseudo) => resolver.getStyleRecordV2(node, pseudo),
+      getStyleRecordV2SideTables: () => resolver.getStyleRecordV2SideTables(),
+    },
+    layoutEngine: { layoutTree: () => ({ layoutOf: (node) => boxes.get(node) || null }) },
+    renderer: {
+      drawPlan(input, packed) {
+        drawn.push({ input, packed });
+        return { drawCalls: 1, instanceCount: packed.instanceCount };
+      },
+    },
+    viewport: VP,
+    now: () => 1000,
+    renderPlanMode: 'kernel',
+    renderPlanCore: V5_BINDING,
+    pseudoElements,
+    textRunsProvider: pseudoProvider,
   });
-  state.rig = kernelRig;
-  const kRes = renderRig(kernelRig);
+  state.rig = { card, resolver };
+  runtime.init({ root });
+  const kRes = runtime.renderFrame(1000);
   assert.equal(kRes.rendered, true, `kernel pseudo frame: ${kRes.error}`);
-  assert.equal(kernelRig.runtime.getStats().kernelPlanBuilds, 1);
-  assert.equal(kernelRig.runtime.getStats().kernelFallbacks, 0);
-  assert.equal(kRes.drawnBoxes, jsRes.drawnBoxes, 'drawnBoxes parity');
-  assert.equal(kRes.drawnTextRuns, jsRes.drawnTextRuns, 'drawnTextRuns parity');
-  assert.equal(kRes.drawnGlyphs, jsRes.drawnGlyphs, 'drawnGlyphs parity');
-  assertFrameParity(jsRig, kernelRig, 'kernel pseudo frame vs js');
-  kernelRig.runtime.stop();
-  jsRig.runtime.stop();
+  assert.equal(runtime.getStats().kernelPlanBuilds, 1);
+  assert.equal(runtime.getStats().kernelFallbacks, 0);
+  assert.equal(kRes.drawnBoxes, 5, 'pseudo boxes painted');
+  assert.equal(kRes.drawnTextRuns, 1, 'pseudo text run mirrored');
+  assert.equal(kRes.drawnGlyphs, 2, 'pseudo glyphs painted');
+  assert.deepEqual(
+    drawRoles(drawn[0].input),
+    ['background:1', 'background:1', 'background:1', 'pseudo-content:1', 'background:1', 'glyph:5', 'glyph:5'],
+    'pseudo frame draw view roles/kinds',
+  );
+  runtime.stop();
 });
