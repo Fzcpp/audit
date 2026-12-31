@@ -22,12 +22,12 @@ import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 
 const blurModule = await import(srcModuleUrl('blur.mjs'));
+const backdropBlurPassModule = await import(srcModuleUrl('backdrop-blur-pass.mjs'));
 const {
   createBackdropBlurPass,
   BACKDROP_LIVE_CANVAS_CONTRACT,
-} = await import(srcModuleUrl('backdrop-blur-pass.mjs'));
+} = backdropBlurPassModule;
 const { createCompositePipeline } = await import(srcModuleUrl('composite-pipeline.mjs'));
-const indexModule = await import(srcModuleUrl('index.mjs'));
 
 function makeScrimItem(overrides = {}) {
   return {
@@ -62,7 +62,7 @@ function flushOrder(env) {
   return { flushIdx, copyIdx, methods };
 }
 
-test('M746 contract export: BACKDROP_LIVE_CANVAS_CONTRACT is frozen and re-exported from index', () => {
+test('M746 contract export: BACKDROP_LIVE_CANVAS_CONTRACT is frozen and exported from its owning leaf', () => {
   assert.deepEqual({ ...BACKDROP_LIVE_CANVAS_CONTRACT }, {
     snapshotSourceDefault: 'live-canvas',
     snapshotSourceTexture: 'sourceTexture',
@@ -71,7 +71,7 @@ test('M746 contract export: BACKDROP_LIVE_CANVAS_CONTRACT is frozen and re-expor
     afterLiveCanvasDraw: true,
   });
   assert.ok(Object.isFrozen(BACKDROP_LIVE_CANVAS_CONTRACT));
-  assert.equal(indexModule.BACKDROP_LIVE_CANVAS_CONTRACT, BACKDROP_LIVE_CANVAS_CONTRACT);
+  assert.equal(backdropBlurPassModule.BACKDROP_LIVE_CANVAS_CONTRACT, BACKDROP_LIVE_CANVAS_CONTRACT);
 });
 
 test('M746 live canvas: scrim snapshots the current default framebuffer with flush-before-copy ordering', () => {

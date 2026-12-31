@@ -36,7 +36,7 @@ const {
   isBackdropBlurItem,
 } = await import(srcModuleUrl('backdrop-blur-pass.mjs'));
 
-const indexModule = await import(srcModuleUrl('index.mjs'));
+const { createLayerCompositor } = await import(srcModuleUrl('group-layer.mjs'));
 
 function makeItem(overrides = {}) {
   return {
@@ -96,12 +96,11 @@ function makeFakePool() {
   };
 }
 
-test('exports: createBackdropBlurPass is exported from module and index.mjs without breaking existing exports', () => {
+test('exports: createBackdropBlurPass is exported from its owning leaf module without breaking existing exports', () => {
   assert.equal(typeof createBackdropBlurPass, 'function');
-  assert.equal(indexModule.createBackdropBlurPass, createBackdropBlurPass);
-  assert.equal(typeof indexModule.runBackdropPass, 'function');
-  assert.equal(typeof indexModule.createFboPool, 'function');
-  assert.equal(typeof indexModule.createLayerCompositor, 'function');
+  assert.equal(typeof blurModule.runBackdropPass, 'function');
+  assert.equal(typeof createFboPool, 'function');
+  assert.equal(typeof createLayerCompositor, 'function');
   assert.ok(Object.isFrozen(BACKDROP_BLUR_ERROR_CODES));
 });
 
@@ -495,7 +494,7 @@ test('end-to-end render plan integration: kernel BACKDROP_BLUR items applied aft
 
   // Group composite level: the group descriptor executes via the real
   // group-layer compositor, applying the group opacity 0.5 exactly once.
-  const layerCompositor = indexModule.createLayerCompositor({ gl: env.gl, fboPool: pool });
+  const layerCompositor = createLayerCompositor({ gl: env.gl, fboPool: pool });
   env.calls.length = 0;
   const group = plan.groups[0];
   const groupHandle = layerCompositor.beginGroup({
@@ -874,7 +873,7 @@ test('integration with air-runtime createAirRuntime: pass used directly as deps.
   const compositeResults = [];
   const groupEvents = [];
   const passOpacityUploads = [];
-  const layerCompositor = indexModule.createLayerCompositor({ gl: env.gl, fboPool: pool });
+  const layerCompositor = createLayerCompositor({ gl: env.gl, fboPool: pool });
   const runtime = createAirRuntime({
     root,
     viewport: { width: 200, height: 150, dpr: 1 },

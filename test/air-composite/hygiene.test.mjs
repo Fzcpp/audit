@@ -4,25 +4,21 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { srcDirPath, srcModuleUrl } from './helpers.mjs';
 
-test('hygiene: index.mjs re-exports all public composite API and has zero side effects on import', async () => {
-  const mod = await import(srcModuleUrl('index.mjs'));
-  const expectedExports = [
-    'createFboPool',
-    'buildSeparableKernel',
-    'buildDualKawasePasses',
-    'backdropFilterPassPlan',
-    'shaderSources',
-    'runBackdropPass',
-    'createLayerCompositor',
-    'classifyLayerBlendMode',
-    'parseCssFilter',
-    'buildFilterMatrix',
-    'buildFilterState',
-  ];
-  for (const key of expectedExports) {
-    assert.equal(typeof mod[key], 'function' || typeof mod[key] === 'object' ? typeof mod[key] : 'undefined', `export ${key} present`);
-    assert.ok(mod[key] !== undefined, `export ${key} defined`);
+test('hygiene: public composite API is exported from the owning leaf modules (no index.mjs barrel)', async () => {
+  const expectedExportsByLeaf = {
+    'fbo-pool.mjs': ['createFboPool'],
+    'blur.mjs': ['buildSeparableKernel', 'buildDualKawasePasses', 'backdropFilterPassPlan', 'shaderSources', 'runBackdropPass'],
+    'group-layer.mjs': ['createLayerCompositor', 'classifyLayerBlendMode'],
+    'filters.mjs': ['parseCssFilter', 'buildFilterMatrix', 'buildFilterState'],
+  };
+  for (const [leaf, expectedExports] of Object.entries(expectedExportsByLeaf)) {
+    const mod = await import(srcModuleUrl(leaf));
+    for (const key of expectedExports) {
+      assert.equal(typeof mod[key], 'function' || typeof mod[key] === 'object' ? typeof mod[key] : 'undefined', `${leaf} export ${key} present`);
+      assert.ok(mod[key] !== undefined, `${leaf} export ${key} defined`);
+    }
   }
+  assert.equal(readdirSync(srcDirPath()).includes('index.mjs'), false, 'the unreferenced index.mjs barrel must stay deleted');
 });
 
 test('hygiene: runtime sources use zero node: imports, zero eval/new Function, zero DOM globals, LF endings', () => {

@@ -26,7 +26,6 @@ const {
   BACKDROP_BLUR_ERROR_CODES,
   computeBackdropBlurRegion,
 } = await import(srcModuleUrl('backdrop-blur-pass.mjs'));
-const indexModule = await import(srcModuleUrl('index.mjs'));
 
 function makeItem(overrides = {}) {
   return {
@@ -69,11 +68,11 @@ function uploadedMaskPointXY(env, count = 3) {
   return flat;
 }
 
-test('exports: mask helpers and supported mask types are exported from blur.mjs and index.mjs', () => {
-  assert.equal(typeof indexModule.normalizeBackdropMask, 'function');
-  assert.equal(typeof indexModule.computeBackdropMaskCoverage, 'function');
-  assert.equal(indexModule.MAX_MASK_POINTS, MAX_MASK_POINTS);
-  assert.deepEqual([...indexModule.BACKDROP_SUPPORTED_MASK_TYPES], [...BACKDROP_SUPPORTED_MASK_TYPES]);
+test('exports: mask helpers and supported mask types are exported from their owning leaf modules', () => {
+  assert.equal(typeof blurModule.normalizeBackdropMask, 'function');
+  assert.equal(typeof blurModule.computeBackdropMaskCoverage, 'function');
+  assert.equal(blurModule.MAX_MASK_POINTS, MAX_MASK_POINTS);
+  assert.deepEqual([...BACKDROP_SUPPORTED_MASK_TYPES], ['rounded-rect', 'polygon', 'inset', 'circle', 'ellipse']);
   assert.deepEqual([...BACKDROP_SUPPORTED_MASK_TYPES], ['rounded-rect', 'polygon', 'inset', 'circle', 'ellipse']);
   assert.ok(Object.isFrozen(BACKDROP_SUPPORTED_MASK_TYPES));
 });

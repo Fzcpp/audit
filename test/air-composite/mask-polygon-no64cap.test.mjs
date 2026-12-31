@@ -24,7 +24,6 @@ const {
   BACKDROP_BLUR_ERROR_CODES,
   computeBackdropBlurRegion,
 } = await import(srcModuleUrl('backdrop-blur-pass.mjs'));
-const indexModule = await import(srcModuleUrl('index.mjs'));
 
 const UNPACK = Object.freeze({
   FLIP_Y: 0x9240,
@@ -250,7 +249,7 @@ function nearAnyEdge(points, px, py, eps = 1e-6) {
 
 test('core: MAX_MASK_POINTS is the 4096 domain ceiling and the sampler unit is not unit 0', () => {
   assert.equal(MAX_MASK_POINTS, 4096);
-  assert.equal(indexModule.MAX_MASK_POINTS, MAX_MASK_POINTS);
+  assert.equal(blurModule.MAX_MASK_POINTS, MAX_MASK_POINTS);
   assert.equal(MASK_POINT_TEXTURE_UNIT, 1);
   assert.notEqual(MASK_POINT_TEXTURE_UNIT, 0, 'mask sampler unit must never alias u_texture on unit 0');
 });
