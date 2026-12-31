@@ -2,25 +2,31 @@
 //
 // Covers:
 //   - Core ABI 5 binding acceptance with the committed `dist-v5` unified core
-//     (abi 5 / caps 0x3fffffe, 242 exports): 55-export abi-v3 base required set,
-//     handoff + S2d/S2e/S2f/S2i/filterMatrix feature detection all on,
-//     describe() exact shape unchanged, buildPlan parity with dist-v4;
-//   - ABI 5 capability mask validation (known mask 0x3fffffe, reserved bit 0,
+//     (abi 5 / live known caps mask, live export surface): 55-export abi-v3
+//     base required set, handoff + S2d/S2e/S2f/S2i/filterMatrix feature
+//     detection all on, describe() exact shape unchanged, buildPlan parity
+//     with the JS render-plan oracle;
+//   - ABI 5 capability mask validation (live known mask, reserved bit 0,
 //     unknown bits, non-integer, missing RENDER / RENDER_EXT, missing base
-//     export, caps without CAP_ARENA_HANDOFF, ABI 6 rejected, ABI 5 subset
-//     masks accepted, synthetic ABI 5 probes on a dist-v4 export surface keep
-//     S2f/S2i feature detection off);
+//     export, caps without CAP_ARENA_HANDOFF, retired ABI 2 / 3 / 4 / 6
+//     rejected, ABI 5 subset masks accepted, synthetic ABI 5 probes on a
+//     dist-v4 export surface keep S2f/S2i feature detection off);
 //   - normalizeStyleRowForKernel rev2 acceptance on Core ABI 3 / 4 / 5: rev2
 //     zero-extras and rev2 extras rows validate through decodeStyleRecordV2Strict
 //     and stage unchanged (words 120..127 preserved); host-owned words
-//     115/116/118 still stripped, paint words 108..114/117/119 kept;
+//     115/116/118 still stripped, paint words 108..114/117/119 kept; rev2 rows
+//     are never downgraded on any core ABI version;
 //   - fail-closed: rev > 3 -> schema-rev-unsupported; invalid rev2 payload ->
 //     rev2-payload-invalid (reserved extras flag bits, mixBlendMode / isolation
-//     / outlineStyle enum overflow, textGradient presence/ref mismatch); rev2
-//     on Core ABI 2 -> schema-rev-unsupported (never downgraded); rev1 on Core
-//     ABI 2 still downgrades to rev0 (unchanged);
-//   - adapter build path: rev2 rows build on dist-v3 / dist-v4 / dist-v5, fail
-//     closed pre-scan on dist-v2, and stage through the v2-only path.
+//     / outlineStyle enum overflow, textGradient presence/ref mismatch);
+//   - adapter build path: rev2 rows build on the committed dist-v5, retired
+//     dist-v2 / dist-v3 / dist-v4 artifacts fail closed typed, and the
+//     v2-only path stages rev2 rows without a legacy styleOf record.
+//
+// The ABI 5 capability mask and the required/expected export counts come from
+// the live production constants (render-plan-core.mjs, core-loader.mjs,
+// capability-router.mjs); the committed dist-v5 export surface is checked
+// against the core-loader ABI 5 tables instead of a stale literal count.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -28,14 +34,25 @@ import { readFileSync } from 'node:fs';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import {
+  RENDER_PLAN_CORE_CAPABILITY,
+  RENDER_PLAN_CORE_CAPABILITY_V4,
   RENDER_PLAN_CORE_CAPABILITY_V5,
   RENDER_PLAN_CORE_CORE_ABI_VERSION_V5,
   RENDER_PLAN_CORE_ERROR,
+  RENDER_PLAN_CORE_REQUIRED_EXPORTS_55,
   RENDER_PLAN_CORE_SUPPORTED_CORE_ABI,
   RenderPlanCoreError,
   createRenderPlanCoreAdapter,
   normalizeStyleRowForKernel,
 } from '../../src/air-runtime/render-plan-core.mjs';
+import {
+  CORE_ABI_VERSION_V5,
+  CORE_CAPABILITY_BITS_V5,
+  CORE_FUNCTION_EXPORTS_V5,
+  CORE_FUNCTION_EXPORT_COUNT_V5,
+  CORE_REQUIRED_EXPORTS_V5,
+} from '../../src/air-kernel-core/core-loader.mjs';
+import { CORE_KNOWN_MASK_V5 } from '../../src/air-kernel-core/capability-router.mjs';
 import {
   STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_RECORD_V2_SCHEMA_REV_V2,
@@ -47,6 +64,10 @@ import {
   STYLE_V2_REV2_WORD,
   decodeStyleRecordV2Strict,
 } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  buildRenderPlan,
+  packRenderPlan,
+} from './oracle/render-plan-oracle.mjs';
 
 const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url)));
 const V4_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v4/audit_core.wasm', import.meta.url)));
@@ -55,6 +76,8 @@ const V2_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dis
 
 const VP = Object.freeze({ width: 400, height: 300, dpr: 1 });
 const F32 = Math.fround;
+const KNOWN_MASK_V5 = RENDER_PLAN_CORE_CAPABILITY_V5.KNOWN_MASK;
+const REQUIRED_EXPORT_COUNT_V5 = RENDER_PLAN_CORE_REQUIRED_EXPORTS_55.length;
 
 const scratchF32 = new Float32Array(1);
 const scratchU32 = new Uint32Array(scratchF32.buffer);
@@ -146,7 +169,7 @@ function buildFixture(rules) {
     card,
     input: {
       root,
-      styleOf: (node) => res.styles.get(node) || null,
+      styleOf: () => null,
       layoutOf: (node) => boxes.get(node) || null,
       viewport: VP,
       styleRecordV2Of: (node) => res.stylesV2.get(node) || null,
@@ -179,16 +202,39 @@ function rev2ExtrasRow(extraFlags, extrasRef = 0) {
   });
 }
 
-test('M417 Core ABI 5 binding: dist-v5 accepted (abi 5 / caps 0x3fffffe, 242 exports), feature detection all on', () => {
-  assert.equal(Object.keys(V5_CORE.exports).length, 242, 'committed dist-v5 core exposes 242 exports');
+test('M417 Core ABI 5 binding: dist-v5 accepted (abi 5 / live known caps, live export surface), feature detection all on', () => {
+  // Live core-loader / router pins: the committed dist-v5 surface is the
+  // ABI 5 function table plus memory and the linker globals, with the ABI 5
+  // known capability mask reported by the artifact.
+  assert.equal(CORE_ABI_VERSION_V5, RENDER_PLAN_CORE_CORE_ABI_VERSION_V5);
+  assert.equal(KNOWN_MASK_V5, CORE_CAPABILITY_BITS_V5.KNOWN_MASK);
+  assert.equal(KNOWN_MASK_V5, CORE_KNOWN_MASK_V5);
+  assert.equal(CORE_CAPABILITY_BITS_V5.KNOWN_MASK, CORE_KNOWN_MASK_V5);
+  const v5Keys = Object.keys(V5_CORE.exports);
+  assert.equal(V5_CORE.exports.air_core_abi_version(), CORE_ABI_VERSION_V5);
+  assert.equal(V5_CORE.exports.air_core_capabilities() >>> 0, KNOWN_MASK_V5);
+  for (const name of CORE_REQUIRED_EXPORTS_V5) {
+    assert.ok(name in V5_CORE.exports, `committed dist-v5 exposes required export ${name}`);
+  }
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, CORE_FUNCTION_EXPORTS_V5.length);
+  assert.equal(
+    v5Keys.filter((key) => typeof V5_CORE.exports[key] === 'function').length,
+    CORE_FUNCTION_EXPORT_COUNT_V5,
+    'committed dist-v5 exposes the live ABI 5 function surface',
+  );
+  assert.deepEqual(
+    v5Keys.filter((key) => !CORE_FUNCTION_EXPORTS_V5.includes(key)).sort(),
+    ['__data_end', '__heap_base', 'memory'],
+    'committed dist-v5 exports are the ABI 5 functions plus memory and the linker globals',
+  );
   const adapter = createRenderPlanCoreAdapter(V5_CORE);
   try {
     assert.equal(adapter.coreAbiVersion, 5);
     assert.equal(adapter.coreAbiVersion, RENDER_PLAN_CORE_CORE_ABI_VERSION_V5);
     assert.equal(adapter.abiVersion, 3, 'render namespace ABI stays 3 under core ABI 5');
-    assert.equal(adapter.capabilities, 0x3fffffe);
+    assert.equal(adapter.capabilities, KNOWN_MASK_V5);
     assert.equal(adapter.capabilities, RENDER_PLAN_CORE_CAPABILITY_V5.KNOWN_MASK);
-    assert.equal(adapter.requiredExports.length, 55, 'abi-v3 55-export base is the required set');
+    assert.equal(adapter.requiredExports.length, REQUIRED_EXPORT_COUNT_V5, 'abi-v3 55-export base is the required set');
     assert.equal(adapter.handoffAvailable, true);
     assert.equal(adapter.s2dAvailable, true);
     assert.equal(adapter.s2eAvailable, true);
@@ -204,11 +250,11 @@ test('M417 Core ABI 5 binding: dist-v5 accepted (abi 5 / caps 0x3fffffe, 242 exp
       namespace: 'render',
       abiVersion: 3,
       coreAbiVersion: 5,
-      capabilities: 0x3fffffe,
+      capabilities: KNOWN_MASK_V5,
       handoffAvailable: true,
       s2dAvailable: true,
       s2eAvailable: true,
-      requiredExportCount: 55,
+      requiredExportCount: REQUIRED_EXPORT_COUNT_V5,
       disposed: false,
     });
     for (const bit of [
@@ -223,10 +269,16 @@ test('M417 Core ABI 5 binding: dist-v5 accepted (abi 5 / caps 0x3fffffe, 242 exp
       RENDER_PLAN_CORE_CAPABILITY_V5.RENDER_BG_GEOMETRY,
       RENDER_PLAN_CORE_CAPABILITY_V5.LAYOUT_STICKY_V1,
       RENDER_PLAN_CORE_CAPABILITY_V5.STYLE_SELECTOR_QUERY,
+      RENDER_PLAN_CORE_CAPABILITY_V5.RENDER_FILTER_STEP_MATRIX,
+      RENDER_PLAN_CORE_CAPABILITY_V5.RENDER_BG_CONIC,
+      RENDER_PLAN_CORE_CAPABILITY_V5.RENDER_GROUP_BOUNDS,
+      RENDER_PLAN_CORE_CAPABILITY_V5.STYLE_VALUES_PARSE,
+      RENDER_PLAN_CORE_CAPABILITY_V5.STYLE_INLINE_PARSE,
     ]) {
       assert.equal(adapter.hasCapability(bit), true, `capability bit 0x${bit.toString(16)}`);
     }
-    assert.equal(adapter.hasCapability(1 << 26), false, 'bit 26 is outside the v5 known mask');
+    assert.equal(adapter.hasCapability(CORE_CAPABILITY_BITS_V5.RESERVED), false, 'reserved bit 0 is outside the v5 known mask');
+    assert.equal(adapter.hasCapability(1 << 31), false, 'bit 31 is outside the v5 known mask');
     // A simple build works end-to-end on the committed dist-v5 core.
     const out = adapter.buildPlan(syntheticInput(syntheticRow()));
     assert.equal(out.ok, true);
@@ -235,7 +287,7 @@ test('M417 Core ABI 5 binding: dist-v5 accepted (abi 5 / caps 0x3fffffe, 242 exp
   } finally {
     adapter.dispose();
   }
-  assert.deepEqual(RENDER_PLAN_CORE_SUPPORTED_CORE_ABI, [2, 3, 4, 5]);
+  assert.deepEqual([...RENDER_PLAN_CORE_SUPPORTED_CORE_ABI], [RENDER_PLAN_CORE_CORE_ABI_VERSION_V5]);
 });
 
 test('M417 Core ABI 5 capability mask validation, missing exports and unsupported ABI rejection', () => {
@@ -245,7 +297,7 @@ test('M417 Core ABI 5 capability mask validation, missing exports and unsupporte
   });
   // Valid subset masks are accepted (binding requires RENDER + RENDER_EXT;
   // additive feature availability is export feature-detected).
-  for (const mask of [0x1ffe, 0x7ffe, 0x3ffffe, 0xfffffe, 0x3fffffe]) {
+  for (const mask of [0x1ffe, 0x7ffe, 0x3ffffe, 0xfffffe, KNOWN_MASK_V5 & ~0x40000000, KNOWN_MASK_V5]) {
     const adapter = withCaps(mask);
     assert.equal(adapter.coreAbiVersion, 5);
     assert.equal(adapter.capabilities, mask);
@@ -253,8 +305,8 @@ test('M417 Core ABI 5 capability mask validation, missing exports and unsupporte
     assert.equal(adapter.s2iAvailable, true, 'S2i availability is export feature-detected, not cap-gated');
     adapter.dispose();
   }
-  // Reserved bit 0 / unknown bits outside the v5 known mask 0x3fffffe fail closed.
-  for (const mask of [0x3fffffe | (1 << 26), 0xfffffff, 0xffffffff]) {
+  // Reserved bit 0 / unknown bits outside the live v5 known mask fail closed.
+  for (const mask of [KNOWN_MASK_V5 | CORE_CAPABILITY_BITS_V5.RESERVED, KNOWN_MASK_V5 | (1 << 31), 0xfffffff, 0xffffffff]) {
     expectCoreError(
       () => withCaps(mask),
       RENDER_PLAN_CORE_ERROR.CAPABILITIES_INVALID,
@@ -262,18 +314,18 @@ test('M417 Core ABI 5 capability mask validation, missing exports and unsupporte
     );
   }
   expectCoreError(() => withCaps(0.5), RENDER_PLAN_CORE_ERROR.CAPABILITIES_INVALID);
-  expectCoreError(() => withCaps(0x3fffffe + 0.5), RENDER_PLAN_CORE_ERROR.CAPABILITIES_INVALID);
+  expectCoreError(() => withCaps(KNOWN_MASK_V5 + 0.5), RENDER_PLAN_CORE_ERROR.CAPABILITIES_INVALID);
   // Missing RENDER namespace bit (0x8).
   expectCoreError(
-    () => withCaps(0x3fffffe & ~0x8),
+    () => withCaps(KNOWN_MASK_V5 & ~RENDER_PLAN_CORE_CAPABILITY.RENDER),
     RENDER_PLAN_CORE_ERROR.CAPABILITY_UNSUPPORTED,
-    (err) => err.requiredBit === 0x8,
+    (err) => err.requiredBit === RENDER_PLAN_CORE_CAPABILITY.RENDER,
   );
   // Missing CAP_RENDER_EXT (0x800).
   expectCoreError(
-    () => withCaps(0x3fffffe & ~0x800),
+    () => withCaps(KNOWN_MASK_V5 & ~RENDER_PLAN_CORE_CAPABILITY.RENDER_EXT),
     RENDER_PLAN_CORE_ERROR.CAPABILITY_UNSUPPORTED,
-    (err) => err.requiredBit === 0x800 && err.reason === 'render-ext-missing',
+    (err) => err.requiredBit === RENDER_PLAN_CORE_CAPABILITY.RENDER_EXT && err.reason === 'render-ext-missing',
   );
   // Missing required base render export on ABI 5 fails closed.
   expectCoreError(
@@ -284,19 +336,32 @@ test('M417 Core ABI 5 capability mask validation, missing exports and unsupporte
     RENDER_PLAN_CORE_ERROR.MISSING_EXPORTS,
     (err) => err.missing.includes('air_render_set_side_tables')
       && err.coreAbiVersion === 5
-      && err.expectedExportCount === 55,
+      && err.expectedExportCount === REQUIRED_EXPORT_COUNT_V5,
   );
-  // Core ABI 6 is not supported.
-  expectCoreError(
-    () => createRenderPlanCoreAdapter({
-      exports: { ...V5_CORE.exports, air_core_abi_version: () => 6 },
-      memory: V5_CORE.memory,
-    }),
-    RENDER_PLAN_CORE_ERROR.CORE_ABI_VERSION_UNSUPPORTED,
-    (err) => err.abiVersion === 6 && err.supported.includes(5),
-  );
+  // Retired core ABI 2 / 3 / 4 / 6 are unsupported (ABI 5 only).
+  for (const abi of [2, 3, 4, 6]) {
+    expectCoreError(
+      () => createRenderPlanCoreAdapter({
+        exports: { ...V5_CORE.exports, air_core_abi_version: () => abi },
+        memory: V5_CORE.memory,
+      }),
+      RENDER_PLAN_CORE_ERROR.CORE_ABI_VERSION_UNSUPPORTED,
+      (err) => err.abiVersion === abi
+        && err.supported.includes(RENDER_PLAN_CORE_CORE_ABI_VERSION_V5)
+        && err.supported.length === RENDER_PLAN_CORE_SUPPORTED_CORE_ABI.length,
+    );
+  }
+  // The real committed dist-v2 / dist-v3 / dist-v4 artifacts fail closed typed.
+  for (const [label, core, expectedAbi] of [['v2', V2_CORE, 2], ['v3', V3_CORE, 3], ['v4', V4_CORE, 4]]) {
+    assert.equal(core.exports.air_core_abi_version(), expectedAbi, `${label}: artifact reports ABI ${expectedAbi}`);
+    expectCoreError(
+      () => createRenderPlanCoreAdapter(core),
+      RENDER_PLAN_CORE_ERROR.CORE_ABI_VERSION_UNSUPPORTED,
+      (err) => err.abiVersion === expectedAbi,
+    );
+  }
   // Caps without CAP_ARENA_HANDOFF bind but keep the handoff segment path closed.
-  const noHandoff = withCaps(0x3fffffe & ~0x1000);
+  const noHandoff = withCaps(KNOWN_MASK_V5 & ~RENDER_PLAN_CORE_CAPABILITY.ARENA_HANDOFF);
   try {
     assert.equal(noHandoff.handoffAvailable, false);
     expectCoreError(
@@ -321,14 +386,14 @@ test('M417 Core ABI 5 capability mask validation, missing exports and unsupporte
   const synthetic = createRenderPlanCoreAdapter({
     exports: {
       ...V4_CORE.exports,
-      air_core_abi_version: () => 5,
-      air_core_capabilities: () => 0x3fffffe,
+      air_core_abi_version: () => RENDER_PLAN_CORE_CORE_ABI_VERSION_V5,
+      air_core_capabilities: () => KNOWN_MASK_V5,
     },
     memory: V4_CORE.memory,
   });
   try {
     assert.equal(synthetic.coreAbiVersion, 5);
-    assert.equal(synthetic.capabilities, 0x3fffffe);
+    assert.equal(synthetic.capabilities, KNOWN_MASK_V5);
     assert.equal(synthetic.handoffAvailable, true);
     assert.equal(synthetic.s2dAvailable, true);
     assert.equal(synthetic.s2eAvailable, true);
@@ -340,7 +405,7 @@ test('M417 Core ABI 5 capability mask validation, missing exports and unsupporte
   }
 });
 
-test('M417 Core ABI 5 build parity: dist-v5 matches dist-v4 for a StyleResolver fixture', () => {
+test('M417 Core ABI 5 build parity: dist-v5 matches the JS render-plan oracle for a StyleResolver fixture', () => {
   const fixture = buildFixture([{
     selector: '.card',
     declarations: {
@@ -352,21 +417,24 @@ test('M417 Core ABI 5 build parity: dist-v5 matches dist-v4 for a StyleResolver 
       opacity: '0.75',
     },
   }]);
-  const v4 = createRenderPlanCoreAdapter(V4_CORE);
+  const jsPlan = buildRenderPlan(fixture.input);
+  const jsPacked = packRenderPlan(jsPlan);
   const v5 = createRenderPlanCoreAdapter(V5_CORE);
   try {
-    const out4 = v4.buildPlan(fixture.input);
     const out5 = v5.buildPlan(fixture.input);
     assert.equal(out5.ok, true);
-    assert.equal(out5.itemCount, out4.itemCount, 'itemCount parity v5 vs v4');
-    assert.equal(out5.batchCount, out4.batchCount, 'batchCount parity v5 vs v4');
-    assert.equal(out5.drawItemCount, out4.drawItemCount, 'drawItemCount parity v5 vs v4');
-    assert.deepEqual(out5.items.map(projectItem), out4.items.map(projectItem), 'item stream parity v5 vs v4');
+    assert.equal(out5.itemCount, jsPlan.items.length, 'itemCount parity vs JS oracle');
+    assert.deepEqual(out5.items.map(projectItem), jsPlan.items.map(projectItem), 'item stream parity vs JS oracle');
+    assert.equal(out5.instanceCount, jsPacked.instanceCount, 'instanceCount parity vs JS oracle');
+    assert.equal(out5.instances.length, jsPacked.buffer.length, 'instance buffer length parity vs JS oracle');
+    for (let i = 0; i < out5.instances.length; i += 1) {
+      assert.ok(Math.abs(out5.instances[i] - jsPacked.buffer[i]) <= 1e-6, `instance float ${i} parity`);
+    }
+    assert.equal(out5.stats.rev1DowngradedRows, 0, 'no rev0 downgrade path on ABI 5');
     // Session hygiene: the persistent dist-v5 session builds twice identically.
     const again = v5.buildPlan(fixture.input);
     assert.deepEqual(again.items.map(projectItem), out5.items.map(projectItem), 'repeat build parity');
   } finally {
-    v4.dispose();
     v5.dispose();
   }
 });
@@ -431,20 +499,19 @@ test('M417 normalizeStyleRowForKernel rev2 acceptance: Core ABI 3 / 4 / 5 stage 
     assert.equal(staged.row[0], STYLE_RECORD_V2_SCHEMA_REV_V2);
     assert.equal(staged.revDowngraded, false);
   }
-  // rev1 rows on Core ABI 5 are staged unchanged (no downgrade), while Core
-  // ABI 2 still downgrades rev1 -> rev0 (unchanged lower-ABI behavior).
+  // rev1 rows on Core ABI 5 are staged unchanged (no downgrade); the legacy
+  // Core ABI 2 rev1 -> rev0 downgrade path is retired (S5-7b / M496), so
+  // every core ABI version stages rev1 unchanged.
   const rev1 = syntheticRow({ 0: STYLE_RECORD_V2_SCHEMA_REV_V1, 121: STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis });
-  const stagedRev1V5 = normalizeStyleRowForKernel(rev1, 5, 2);
-  assert.equal(stagedRev1V5.revDowngraded, false);
-  assert.equal(stagedRev1V5.row[0], STYLE_RECORD_V2_SCHEMA_REV_V1);
-  assert.equal(stagedRev1V5.row[121], STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis);
-  const stagedRev1V2 = normalizeStyleRowForKernel(rev1, 2, 2);
-  assert.equal(stagedRev1V2.revDowngraded, true);
-  assert.equal(stagedRev1V2.row[0], 0);
-  assert.deepEqual([...stagedRev1V2.row.subarray(120, 128)], [0, 0, 0, 0, 0, 0, 0, 0]);
+  for (const abi of [2, 3, 4, 5]) {
+    const stagedRev1 = normalizeStyleRowForKernel(rev1, abi, 2);
+    assert.equal(stagedRev1.revDowngraded, false, `Core ABI ${abi} never downgrades rev1`);
+    assert.equal(stagedRev1.row[0], STYLE_RECORD_V2_SCHEMA_REV_V1);
+    assert.equal(stagedRev1.row[121], STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis);
+  }
 });
 
-test('M417 normalizeStyleRowForKernel rev2 fail-closed: rev > 3, invalid rev2 payload, rev2 on Core ABI 2', () => {
+test('M417 normalizeStyleRowForKernel rev2 fail-closed: rev > 3 and invalid rev2 payload', () => {
   // Schema rev > 3 is rejected (typed code + nodeId + schemaRev).
   for (const rev of [4, 7, 0xffffffff]) {
     expectCoreError(
@@ -479,59 +546,43 @@ test('M417 normalizeStyleRowForKernel rev2 fail-closed: rev > 3, invalid rev2 pa
           && err.schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2,
       );
     }
+    assert.ok(label);
   }
-  // rev2 rows are never downgraded: Core ABI 2 fails closed.
-  expectCoreError(
-    () => normalizeStyleRowForKernel(syntheticRow({ 0: STYLE_RECORD_V2_SCHEMA_REV_V2 }), 2, 3),
-    RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
-    (err) => err.reason === 'schema-rev-unsupported' && err.nodeId === 3 && err.schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2,
-  );
 });
 
-test('M417 adapter build path: rev2 rows build on dist-v3 / dist-v4 / dist-v5, fail closed on dist-v2, and stage v2-only', () => {
+test('M417 adapter build path: rev2 rows build on dist-v5, retired dist-v2/v3/v4 fail closed, and stage v2-only', () => {
   const rev2Zero = syntheticRow({ 0: STYLE_RECORD_V2_SCHEMA_REV_V2 });
-  for (const [label, core] of [['v3', V3_CORE], ['v4', V4_CORE], ['v5', V5_CORE]]) {
-    const adapter = createRenderPlanCoreAdapter(core);
-    try {
-      const out = adapter.buildPlan(syntheticInput(rev2Zero));
-      assert.equal(out.ok, true, `${label}: rev2 row builds`);
-      assert.equal(out.itemCount, 1, `${label}: rev2 row emits the box item`);
-      assert.equal(out.stats.rev1DowngradedRows, 0, `${label}: rev2 is never downgraded`);
-      // Invalid rev2 extras fail closed through the adapter pre-scan.
-      expectCoreError(
-        () => adapter.buildPlan(syntheticInput(syntheticRow({
-          0: STYLE_RECORD_V2_SCHEMA_REV_V2,
-          [STYLE_V2_REV2_WORD.EXTRAS_FLAGS]: 1 << 20,
-        }))),
-        RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
-        (err) => err.reason === 'rev2-payload-invalid'
-          && err.nodeId === 1
-          && err.schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2,
-      );
-      // v2-only path: styleOf omitted, rev2 row supplied by the v2 provider.
-      const v2Only = adapter.buildPlan(syntheticInput(rev2Zero, { styleOf: undefined }));
-      assert.equal(v2Only.ok, true, `${label}: v2-only rev2 row builds`);
-      assert.equal(v2Only.stats.v2OnlyRows, 1, `${label}: rev2 row counted on the v2-only path`);
-    } finally {
-      adapter.dispose();
-    }
-  }
-  // Core ABI 2 never accepts rev2 rows (adapter pre-scan fail-closed).
-  const v2 = createRenderPlanCoreAdapter(V2_CORE);
+  const adapter = createRenderPlanCoreAdapter(V5_CORE);
   try {
+    const out = adapter.buildPlan(syntheticInput(rev2Zero));
+    assert.equal(out.ok, true, 'v5: rev2 row builds');
+    assert.equal(out.itemCount, 1, 'v5: rev2 row emits the box item');
+    assert.equal(out.stats.rev1DowngradedRows, 0, 'v5: rev2 is never downgraded');
+    // Invalid rev2 extras fail closed through the adapter pre-scan.
     expectCoreError(
-      () => v2.buildPlan(syntheticInput(rev2Zero)),
+      () => adapter.buildPlan(syntheticInput(syntheticRow({
+        0: STYLE_RECORD_V2_SCHEMA_REV_V2,
+        [STYLE_V2_REV2_WORD.EXTRAS_FLAGS]: 1 << 20,
+      }))),
       RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE,
-      (err) => err.reason === 'schema-rev-unsupported'
+      (err) => err.reason === 'rev2-payload-invalid'
         && err.nodeId === 1
         && err.schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2,
     );
-    // Core ABI 2 still downgrades rev1 rows (unchanged lower-ABI behavior).
-    const rev1 = syntheticRow({ 0: STYLE_RECORD_V2_SCHEMA_REV_V1 });
-    const out = v2.buildPlan(syntheticInput(rev1));
-    assert.equal(out.ok, true);
-    assert.equal(out.stats.rev1DowngradedRows, 1);
+    // v2-only path: styleOf omitted, rev2 row supplied by the v2 provider.
+    const v2Only = adapter.buildPlan(syntheticInput(rev2Zero, { styleOf: undefined }));
+    assert.equal(v2Only.ok, true, 'v5: v2-only rev2 row builds');
+    assert.equal(v2Only.stats.v2OnlyRows, 1, 'v5: rev2 row counted on the v2-only path');
   } finally {
-    v2.dispose();
+    adapter.dispose();
+  }
+  // Retired core ABI 2 / 3 / 4 artifacts never bind the adapter (ABI 5 only),
+  // so rev2 rows fail closed with CORE_ABI_VERSION_UNSUPPORTED before staging.
+  for (const [label, core, expectedAbi] of [['v2', V2_CORE, 2], ['v3', V3_CORE, 3], ['v4', V4_CORE, 4]]) {
+    expectCoreError(
+      () => createRenderPlanCoreAdapter(core),
+      RENDER_PLAN_CORE_ERROR.CORE_ABI_VERSION_UNSUPPORTED,
+      (err) => err.abiVersion === expectedAbi,
+    );
   }
 });

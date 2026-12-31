@@ -5,18 +5,24 @@
  *   - boot.mjs wires `doc.setQueryCoreProvider(() => boot.core)` next to the
  *     hit-core provider: document querySelector/querySelectorAll/matches route
  *     through the selector-query kernel when the unified core advertises the
- *     query exports (dist-v5), fall back to the JS matcher oracle without them
- *     (dist-v4), and the provider is cleared on dispose;
+ *     query exports (dist-v5), the provider is cleared on dispose, and the
+ *     document keeps working on the JS matcher oracle without a bound core;
+ *   - a partial ABI 5 core surface without the selector-query / selector-parse
+ *     exports fails closed at boot core load (ABI 5 only, live function export
+ *     surface required), boot.core stays null and the document queries fall back
+ *     to the JS matcher oracle without any kernel call;
  *   - boot resolves the kernel selector parser from the core (selector-parse
  *     exports) and injects it into the JS StyleResolver after assembly
- *     creation; cores without the surface keep the JS oracle parser;
- *   - real-assembly `styleKernelMode: 'js'` boot parses the installed rules
- *     through the kernel parser and resolves/renders identically to the
- *     dist-v4 JS-oracle fallback.
+ *     creation; a core without the surface resolves no parser (null) and no
+ *     parser is injected;
+ *   - the retired `styleKernelMode: 'js'` option is rejected typed at factory
+ *     time; the real-assembly kernel-mode boot on the committed dist-v5 core
+ *     parses/queries through the kernel, renders the fixture, and resolves the
+ *     same StyleRecord v2 paint words as the JS StyleResolver oracle.
  *
- * The committed dist-v5 core advertises capabilities 0x3fffffe (M464 pin
- * sync); the fixtures wrap its exports with that ABI v5 mask while keeping
- * every real wasm function (and shared memory) intact.
+ * The committed dist-v5 core advertises the live ABI 5 capability mask
+ * (`CORE_CAPABILITY_BITS_V5.KNOWN_MASK`); fixtures wrap its exports with that
+ * mask while keeping every real wasm function (and shared memory) intact.
  */
 
 import test from 'node:test';
@@ -26,7 +32,18 @@ import { fileURLToPath } from 'node:url';
 
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
-import { parseSelectorList } from '../../src/air-style/selector.mjs';
+import { parseSelectorList, SELECTOR_KERNEL_FUNCTION_EXPORTS } from '../../src/air-style/selector.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { resolveStyleCoreSelectorParser } from '../../src/air-style/style-core-adapter.mjs';
+import { QUERY_CORE_REQUIRED_EXPORTS } from '../../src/air-vnode/query-core-adapter.mjs';
+import {
+  CORE_ABI_VERSION_V5,
+  CORE_CAPABILITY_BITS_V5,
+  CORE_FUNCTION_EXPORTS_V5,
+  CORE_FUNCTION_EXPORT_COUNT_V5,
+} from '../../src/air-kernel-core/core-loader.mjs';
+import { CORE_KNOWN_MASK_V5 } from '../../src/air-kernel-core/capability-router.mjs';
+import { AIR_WEB_BOOT_ERROR as CODES, isAirWebBootError } from '../../src/air-web-boot/errors.mjs';
 import {
   createAirGameBoot,
   createFakeEnv,
@@ -34,8 +51,9 @@ import {
   createStubAssemblyFactory,
 } from './helpers.mjs';
 
-const CORE_V4_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v4/audit_core.wasm', import.meta.url));
 const CORE_V5_PATH = fileURLToPath(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url));
+
+const KNOWN_MASK_V5 = CORE_CAPABILITY_BITS_V5.KNOWN_MASK;
 
 function instantiate(path) {
   const bytes = new Uint8Array(readFileSync(path));
@@ -43,12 +61,34 @@ function instantiate(path) {
   return instance.exports;
 }
 
-const coreV4 = instantiate(CORE_V4_PATH);
 const coreV5 = instantiate(CORE_V5_PATH);
 
-function wrapExports(realExports, counts, capabilities) {
+// Live ABI 5 pins: the committed dist-v5 artifact reports the live core ABI
+// version and capability mask, exposes the live function surface, and every
+// selector-query / selector-parse export is part of that function surface.
+assert.equal(coreV5.air_core_abi_version(), CORE_ABI_VERSION_V5);
+assert.equal(coreV5.air_core_capabilities() >>> 0, KNOWN_MASK_V5);
+assert.equal(KNOWN_MASK_V5, CORE_KNOWN_MASK_V5);
+assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, CORE_FUNCTION_EXPORTS_V5.length);
+assert.equal(
+  Object.keys(coreV5).filter((key) => typeof coreV5[key] === 'function').length,
+  CORE_FUNCTION_EXPORT_COUNT_V5,
+  'committed dist-v5 exposes the live ABI 5 function surface',
+);
+for (const name of [...QUERY_CORE_REQUIRED_EXPORTS, ...SELECTOR_KERNEL_FUNCTION_EXPORTS]) {
+  assert.ok(CORE_FUNCTION_EXPORTS_V5.includes(name), `${name} is part of the ABI 5 function surface`);
+  assert.equal(typeof coreV5[name], 'function', `committed dist-v5 exposes ${name}`);
+}
+
+/**
+ * Wrap the real dist-v5 exports: count selector parse/query kernel calls,
+ * optionally drop named exports to build a partial surface, and pin
+ * air_core_capabilities() to the live known mask.
+ */
+function wrapExports(realExports, counts, { drop = [] } = {}) {
   const wrapped = {};
   for (const key of Object.keys(realExports)) {
+    if (drop.includes(key)) continue;
     if (key === 'air_style_selector_parse') {
       wrapped[key] = (...args) => {
         counts.parses += 1;
@@ -63,20 +103,27 @@ function wrapExports(realExports, counts, capabilities) {
       wrapped[key] = realExports[key];
     }
   }
-  wrapped.air_core_capabilities = () => capabilities;
+  wrapped.air_core_capabilities = () => KNOWN_MASK_V5;
   return wrapped;
 }
 
-function coreV5Handle(counts) {
-  const capabilities = 0x3fffffe;
-  const exportsObj = wrapExports(coreV5, counts, capabilities);
+function coreV5Handle(counts, options = {}) {
+  const capabilities = KNOWN_MASK_V5;
+  const exportsObj = wrapExports(coreV5, counts, options);
   return { exports: exportsObj, memory: coreV5.memory, capabilities };
 }
 
-function coreV4Handle(counts) {
-  const capabilities = 0x7ffe;
-  const exportsObj = wrapExports(coreV4, counts, capabilities);
-  return { exports: exportsObj, memory: coreV4.memory, capabilities };
+function expectBootError(fn, code, label) {
+  let caught = null;
+  try {
+    fn();
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught, `${label}: expected a typed AirWebBootError`);
+  assert.equal(isAirWebBootError(caught), true, `${label}: typed AirWebBootError (got ${caught && caught.name}: ${caught && caught.message})`);
+  assert.equal(caught.code, code, `${label}: error code`);
+  return caught;
 }
 
 const QUERY_HTML = [
@@ -113,7 +160,9 @@ test('M477 boot wires setQueryCoreProvider and document queries use the kernel q
     await boot.init();
     assert.equal(boot.state, 'ready');
     assert.ok(boot.core, 'core handle resolved');
-    assert.equal(boot.core.capabilities, 0x3fffffe);
+    assert.equal(boot.core.capabilities >>> 0, KNOWN_MASK_V5);
+    assert.equal(boot.core.exports.air_core_abi_version(), CORE_ABI_VERSION_V5);
+    assert.equal(boot.core.exports.air_core_capabilities() >>> 0, KNOWN_MASK_V5);
     assert.equal(typeof boot.doc._queryCoreProvider, 'function', 'boot wired the document query core provider');
 
     const beforeAll = counts.queries;
@@ -146,9 +195,9 @@ test('M477 boot wires setQueryCoreProvider and document queries use the kernel q
   assert.equal(counts.queries, afterDispose, 'cleared provider no longer routes queries to the kernel');
 });
 
-test('M477 boot without selector-query exports keeps the JS query matcher', async () => {
+test('M477 partial core without selector-query exports fails closed at load and the document keeps the JS query matcher', async () => {
   const counts = { parses: 0, queries: 0 };
-  const handle = coreV4Handle(counts);
+  const handle = coreV5Handle(counts, { drop: QUERY_CORE_REQUIRED_EXPORTS });
   const boot = createAirGameBoot({
     env: createFakeEnv().env,
     options: {
@@ -158,10 +207,26 @@ test('M477 boot without selector-query exports keeps the JS query matcher', asyn
     },
   });
   try {
-    await boot.init();
-    assert.deepEqual(idsOf(boot.doc.querySelectorAll('li.item')), ['a', 'c']);
-    assert.equal(counts.queries, 0, 'dist-v4 core has no query exports: JS matcher fallback is used');
-    assert.equal(counts.parses, 0);
+    await assert.rejects(
+      () => boot.init(),
+      (err) => {
+        assert.equal(isAirWebBootError(err), true, 'typed AirWebBootError');
+        assert.equal(err.code, CODES.CORE_WASM_LOAD_FAILED, 'partial ABI 5 surface fails closed at core load');
+        assert.equal(err.details.coreCode, 'CORE_LOADER_MISSING_EXPORT', 'core-loader reports the missing selector-query exports');
+        for (const name of QUERY_CORE_REQUIRED_EXPORTS) {
+          assert.ok(err.details.cause.missing.includes(name), `missing export ${name} reported`);
+        }
+        return true;
+      },
+      'selector-query surface is required on the ABI 5 core',
+    );
+    assert.equal(boot.state, 'failed');
+    assert.equal(boot.core, null, 'no core handle is bound');
+    assert.equal(boot.unifiedCore, null);
+    assert.equal(boot.doc._queryCoreProvider, null, 'failed init leaves no query core provider bound');
+    assert.deepEqual(idsOf(boot.doc.querySelectorAll('li.item')), ['a', 'c'], 'JS matcher fallback answers document queries');
+    assert.equal(counts.queries, 0, 'no selector-query kernel call without a bound core');
+    assert.equal(counts.parses, 0, 'no selector-parse kernel call without a bound core');
   } finally {
     boot.dispose();
   }
@@ -205,9 +270,12 @@ test('M477 boot passes the kernel selector parser into the style resolver when t
   }
 });
 
-test('M477 boot without selector-parse exports leaves the JS resolver parser fallback', async () => {
+test('M477 partial core without selector-parse exports resolves no parser and injects none', async () => {
   const counts = { parses: 0, queries: 0 };
-  const handle = coreV4Handle(counts);
+  const handle = coreV5Handle(counts, { drop: SELECTOR_KERNEL_FUNCTION_EXPORTS });
+  // The style-core adapter resolves no selector parser for a surface without
+  // the 8 selector-parse exports (JS fallback contract).
+  assert.equal(resolveStyleCoreSelectorParser(handle), null, 'no selector-parse surface resolves the JS fallback');
   const captured = [];
   const baseFactory = createStubAssemblyFactory();
   const createAssembly = async (assemblyOptions) => {
@@ -229,72 +297,130 @@ test('M477 boot without selector-parse exports leaves the JS resolver parser fal
     },
   });
   try {
-    await boot.init();
-    assert.equal(captured.length, 0, 'no selector parser injected without selector-parse exports');
+    await assert.rejects(
+      () => boot.init(),
+      (err) => {
+        assert.equal(isAirWebBootError(err), true, 'typed AirWebBootError');
+        assert.equal(err.code, CODES.CORE_WASM_LOAD_FAILED, 'partial ABI 5 surface fails closed at core load');
+        assert.equal(err.details.coreCode, 'CORE_LOADER_MISSING_EXPORT');
+        for (const name of SELECTOR_KERNEL_FUNCTION_EXPORTS) {
+          assert.ok(err.details.cause.missing.includes(name), `missing export ${name} reported`);
+        }
+        return true;
+      },
+      'selector-parse surface is required on the ABI 5 core',
+    );
+    assert.equal(boot.core, null);
+    assert.equal(captured.length, 0, 'no selector parser injected without a bound core');
     assert.equal(counts.parses, 0);
   } finally {
     boot.dispose();
   }
 });
 
-test('M477 real-assembly styleKernelMode js: kernel selector parser parses rules and resolution matches the JS fallback', async () => {
+test('M477 real-assembly kernel-mode boot: kernel selector parse/query, rendering and StyleRecord v2 paint parity with the JS oracle', async () => {
   const baked = bakeCssTextsToPrecompiledTable([STYLED_CSS]);
 
-  const runOnce = async (coreHandle, counts) => {
-    const gl = createMockGL2({});
-    const envBundle = createFakeEnv({ gl });
-    const boot = createAirGameBoot({
-      env: envBundle.env,
+  // M510: styleKernelMode 'js' is retired and rejected typed at factory time.
+  const envForReject = createFakeEnv({ gl: createMockGL2({}) }).env;
+  const rejected = expectBootError(
+    () => createAirGameBoot({
+      env: envForReject,
       options: {
         html: STYLED_HTML,
         precompiledRules: baked.bytes,
         keyframes: baked.keyframes,
-        unifiedCore: coreHandle,
         styleKernelMode: 'js',
       },
-    });
-    try {
-      await boot.init();
-      const handle = boot.runtimeHandle;
-      assert.ok(handle, 'real assembly handle exposed');
-      const frame = handle.renderFrame(16);
-      return {
-        selectorParser: handle.styleResolver.selectorParser,
-        parses: counts.parses,
-        queries: counts.queries,
-        boxCount: boot.doc.querySelectorAll('.box').length,
-        rendered: frame && frame.rendered,
-        instanceCount: frame && frame.instanceCount,
-        error: frame && frame.error,
-        styleKernelMode: boot.getDiagnostics().styleKernelMode,
-      };
-    } finally {
-      boot.dispose();
-    }
-  };
-
-  const v5Counts = { parses: 0, queries: 0 };
-  const v5Run = await runOnce(coreV5Handle(v5Counts), v5Counts);
-  assert.equal(v5Run.styleKernelMode, 'js');
-  assert.ok(v5Run.selectorParser !== null, 'dist-v5 core injects the kernel selector parser into StyleResolver');
-  assert.equal(v5Run.selectorParser.mode, 'kernel');
-  assert.ok(v5Run.parses > 0, 'installed rules were parsed through the kernel selector-parse export');
-  assert.ok(v5Run.queries > 0, 'document querySelectorAll used the selector-query kernel');
-  assert.equal(v5Run.boxCount, 1);
-  assert.equal(v5Run.rendered, true, 'JS style mode renders the fixture');
-  assert.equal(v5Run.error, undefined);
-
-  const v4Counts = { parses: 0, queries: 0 };
-  const v4Run = await runOnce(coreV4Handle(v4Counts), v4Counts);
-  assert.equal(v4Run.selectorParser, null, 'dist-v4 core keeps the JS oracle selector parser');
-  assert.equal(v4Run.parses, 0);
-  assert.equal(v4Run.queries, 0);
-  assert.equal(v4Run.boxCount, 1);
-  assert.equal(v4Run.rendered, true);
-  assert.equal(v4Run.error, undefined);
-  assert.equal(
-    v5Run.instanceCount,
-    v4Run.instanceCount,
-    'kernel-parsed rules resolve to the same frame instance count as the JS oracle',
+    }),
+    CODES.INVALID_OPTIONS,
+    'styleKernelMode "js" is retired',
   );
+  assert.match(rejected.message, /is retired; only 'kernel' is accepted/);
+
+  const counts = { parses: 0, queries: 0 };
+  const handle = coreV5Handle(counts);
+  const gl = createMockGL2({});
+  const envBundle = createFakeEnv({ gl });
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    options: {
+      html: STYLED_HTML,
+      precompiledRules: baked.bytes,
+      keyframes: baked.keyframes,
+      unifiedCore: handle,
+    },
+  });
+  let kernelRow;
+  try {
+    await boot.init();
+    const runtimeHandle = boot.runtimeHandle;
+    assert.ok(runtimeHandle, 'real assembly handle exposed');
+    assert.equal(boot.getDiagnostics().styleKernelMode, 'kernel');
+    assert.equal(boot.getDiagnostics().renderPlanMode, 'kernel');
+    assert.equal(runtimeHandle.styleKernelMode, 'kernel');
+    assert.equal(runtimeHandle.renderPlanMode, 'kernel');
+
+    const frame = runtimeHandle.renderFrame(16);
+    assert.equal(frame && frame.rendered, true, 'kernel-mode assembly renders the fixture');
+    assert.equal(frame.instanceCount, 1);
+    assert.equal(frame.error, undefined);
+    assert.equal(boot.doc.querySelectorAll('.box').length, 1);
+    assert.ok(counts.parses > 0, 'installed rules were parsed through the kernel selector-parse export');
+    assert.ok(counts.queries > 0, 'document querySelectorAll used the selector-query kernel');
+
+    // Kernel-mode resolver view: no JS selector parser injection path exists
+    // on the kernel resolver (selector parsing is kernel-owned), and the
+    // resolved StyleRecord v2 paint words match the JS StyleResolver oracle.
+    const resolver = runtimeHandle.styleResolver;
+    assert.ok(resolver, 'style resolver exposed');
+    assert.equal(resolver.styleKernelMode, 'kernel');
+    assert.equal(resolver.mode, 'unified-core');
+    assert.equal(resolver.recordWords, 128);
+    assert.equal(typeof resolver.setSelectorParser, 'undefined', 'kernel resolver view has no JS parser injection');
+    assert.equal('selectorParser' in resolver, false);
+    const boxEl = boot.doc.querySelector('.box');
+    kernelRow = resolver.getStyleRecordV2(boxEl);
+    assert.ok(kernelRow, 'kernel resolver returns the 128-word StyleRecord v2 row');
+    assert.equal(kernelRow.length, 128);
+
+    // JS oracle: resolve the same CSS rule with the pure JS StyleResolver.
+    let nextId = 1;
+    const el = (tag, cls) => ({
+      nodeType: 1,
+      nodeId: nextId++,
+      tagName: tag.toUpperCase(),
+      parentNode: null,
+      childNodes: [],
+      textContent: '',
+      className: cls || '',
+      attributes: {},
+      style: {},
+      flags: 0,
+    });
+    const root = el('div', '');
+    const box = el('div', 'box');
+    root.childNodes.push(box);
+    box.parentNode = root;
+    const jsResolver = new StyleResolver();
+    jsResolver.setRules([{
+      selector: '.box',
+      declarations: {
+        'background-color': 'rgb(255, 0, 0)',
+        width: '120px',
+        height: '40px',
+      },
+    }]);
+    const resolved = jsResolver.resolveTree(root, { viewport: { width: 400, height: 300, dpr: 1 } });
+    const jsRow = resolved.stylesV2.get(box);
+    assert.ok(jsRow, 'JS oracle StyleRecord v2 row resolved');
+    // Paint words: display (1), opacity (84), border style/visibility (86/87),
+    // background color (89..92), radius (101..104).
+    for (const word of [1, 84, 86, 87, 89, 90, 91, 92, 101, 102, 103, 104]) {
+      assert.equal(kernelRow[word] >>> 0, jsRow[word] >>> 0, `StyleRecord v2 paint word ${word} parity`);
+    }
+  } finally {
+    boot.dispose();
+  }
+  assert.ok(kernelRow, 'kernel StyleRecord v2 row was captured');
 });
