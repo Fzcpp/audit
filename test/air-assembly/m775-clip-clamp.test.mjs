@@ -1,5 +1,5 @@
-// M775: assembly clip-path clamp contract vs the air-style resolveClipPath
-// oracle. A calc() radius evaluating negative must clamp to 0 (empty shape)
+// M775: assembly clip-path clamp contract vs the value-core kernel
+// resolveClipPath. A calc() radius evaluating negative must clamp to 0 (empty shape)
 // instead of failing the whole clip closed to null, and oversized inset()
 // round radii must scale down by the CSS Backgrounds corner-overlap rule.
 // Mutation teeth: restoring `px < 0 -> null` in resolveRadius /
@@ -7,54 +7,68 @@
 // corner-overlap scaling turns the inset(80px/60px) tests red.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { createAir1RuntimeAssembly } from './helpers.mjs';
 import {
   attachResolvedClipPath,
   resolveClipPathForBox,
 } from '../../src/air-assembly/clip-path.mjs';
-import { parseClipPath, resolveClipPath as styleResolveClipPath } from '../../src/air-style/values.mjs';
+import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
 import { createFakePlatform, createMockGL2, readFontShaperWasm } from './helpers.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const parseClipPath = (text) => VALUE_CORE_ADAPTER.parseClipPath(text);
+const styleResolveClipPath = (shape, box) => VALUE_CORE_ADAPTER.resolveClipPath(shape, box);
 
 const WASM = readFontShaperWasm();
 const BOX = { x: 10, y: 20, w: 100, h: 40 };
 const CTX = { fontSize: 10, rootFontSize: 16, viewport: { width: 300, height: 200 } };
 const STYLE_BOX = { width: 100, height: 40, parentFontSize: 10, rootFontSize: 16, viewport: { width: 300, height: 200 } };
 
-test('M775 negative calc circle/ellipse radii clamp to 0 (oracle agreement)', () => {
+test('M775 negative calc circle/ellipse radii clamp to 0 (kernel agreement)', () => {
   const circle = resolveClipPathForBox(parseClipPath('circle(calc(50% - 2000px))'), BOX, CTX);
   assert.ok(circle, 'negative calc radius must clamp, not fail closed');
   assert.equal(circle.radius, 0);
   assert.deepEqual(circle.center, { x: 60, y: 40 });
-  const oracleCircle = styleResolveClipPath(parseClipPath('circle(calc(50% - 2000px))'), STYLE_BOX);
-  assert.equal(oracleCircle.radius, 0);
-  assert.equal(oracleCircle.centerX + BOX.x, circle.center.x);
-  assert.equal(oracleCircle.centerY + BOX.y, circle.center.y);
+  const kernelCircle = styleResolveClipPath(parseClipPath('circle(calc(50% - 2000px))'), STYLE_BOX);
+  assert.equal(kernelCircle.radius, 0);
+  assert.equal(kernelCircle.centerX + BOX.x, circle.center.x);
+  assert.equal(kernelCircle.centerY + BOX.y, circle.center.y);
 
   const ellipse = resolveClipPathForBox(parseClipPath('ellipse(calc(50% - 2000px) 10px)'), BOX, CTX);
   assert.ok(ellipse);
   assert.equal(ellipse.radiusX, 0);
   assert.equal(ellipse.radiusY, 10);
-  const oracleEllipse = styleResolveClipPath(parseClipPath('ellipse(calc(50% - 2000px) 10px)'), STYLE_BOX);
-  assert.equal(oracleEllipse.radiusX, 0);
-  assert.equal(oracleEllipse.radiusY, 10);
+  const kernelEllipse = styleResolveClipPath(parseClipPath('ellipse(calc(50% - 2000px) 10px)'), STYLE_BOX);
+  assert.equal(kernelEllipse.radiusX, 0);
+  assert.equal(kernelEllipse.radiusY, 10);
 });
 
-test('M775 negative calc inset round radii clamp to 0 (oracle agreement)', () => {
+test('M775 negative calc inset round radii clamp to 0 (kernel agreement)', () => {
   const inset = resolveClipPathForBox(parseClipPath('inset(10px round calc(50% - 2000px))'), BOX, CTX);
   assert.ok(inset, 'negative calc round radius must clamp, not fail closed');
   assert.deepEqual(inset.rect, { x: 20, y: 30, w: 80, h: 20 });
   assert.deepEqual(inset.round, { horizontal: [0, 0, 0, 0], vertical: null });
 });
 
-test('M775 inset round radii scale down by the corner-overlap rule (oracle agreement)', () => {
+test('M775 inset round radii scale down by the corner-overlap rule (kernel agreement)', () => {
   // 80px radii on an 80x20 inset rect: horizontal sums 160 > 80 (x0.5),
   // vertical sums 160 > 20 (x0.125) -> uniform scale 0.125 -> 10px.
   const inset = resolveClipPathForBox(parseClipPath('inset(10px round 80px)'), BOX, CTX);
   assert.ok(inset);
   assert.deepEqual(inset.round.horizontal, [10, 10, 10, 10]);
-  const oracle = styleResolveClipPath(parseClipPath('inset(10px round 80px)'), STYLE_BOX);
-  assert.deepEqual(oracle.round.horizontal, [10, 10, 10, 10]);
+  const kernelInset = styleResolveClipPath(parseClipPath('inset(10px round 80px)'), STYLE_BOX);
+  assert.deepEqual(kernelInset.round.horizontal, [10, 10, 10, 10]);
 
   const both = resolveClipPathForBox(parseClipPath('inset(10px round 80px / 80px)'), BOX, CTX);
   assert.deepEqual(both.round, { horizontal: [10, 10, 10, 10], vertical: [10, 10, 10, 10] });
@@ -62,8 +76,8 @@ test('M775 inset round radii scale down by the corner-overlap rule (oracle agree
   // 60px radii on the full 100x40 box: vertical sums 120 > 40 -> scale 1/3 -> 20px.
   const full = resolveClipPathForBox(parseClipPath('inset(0px round 60px)'), BOX, CTX);
   assert.deepEqual(full.round.horizontal, [20, 20, 20, 20]);
-  const oracleFull = styleResolveClipPath(parseClipPath('inset(0px round 60px)'), STYLE_BOX);
-  assert.deepEqual(oracleFull.round.horizontal, [20, 20, 20, 20]);
+  const kernelFull = styleResolveClipPath(parseClipPath('inset(0px round 60px)'), STYLE_BOX);
+  assert.deepEqual(kernelFull.round.horizontal, [20, 20, 20, 20]);
 
   // Radii that already fit are untouched.
   const fits = resolveClipPathForBox(parseClipPath('inset(10px round 5px)'), BOX, CTX);

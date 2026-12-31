@@ -24,7 +24,6 @@ import {
   ValueCoreAdapterError,
   VALUE_CORE_ADAPTER_ERROR,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { parseShadowList as oracleParseShadowList } from '../../src/air-style/values.mjs';
 
 const WASM_URL = new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url);
 const GROUP_LAYER_URL = new URL('../../src/air-composite/group-layer.mjs', import.meta.url);
@@ -69,25 +68,71 @@ function jsLayerReach(geom) {
   return (3 * Math.max(0, geom.blur)) / 2 + Math.abs(geom.spread) + Math.hypot(geom.offsetX, geom.offsetY);
 }
 
-function expectedInputFromOracle(text) {
-  const layers = oracleParseShadowList(text);
-  if (!Array.isArray(layers) || layers.length !== 1) return null;
-  const l = layers[0];
-  return {
-    offsetX: l.offsetX,
-    offsetY: l.offsetY,
-    blur: Math.max(0, l.blur),
-    spread: l.spread,
-  };
+// Literal CSS Backgrounds 3 / Text Decoration 3 shadow layer geometry:
+// `[offsetX, offsetY, blur, spread, inset]` per comma-separated layer, hand
+// derived from the CSS spec (length order: offset-x offset-y [blur [spread]]),
+// `null` for invalid / empty / `none` declarations. Deliberately independent
+// of the kernel and of the retired JS value module.
+const SHADOW_SPECS = new Map([
+  ['2px 3px 4px 5px rgba(0, 0, 0, 0.5)', [[2, 3, 4, 5, false]]],
+  ['10px -20px 30px -5px inset', [[10, -20, 30, -5, true]]],
+  ['inset 1px 2px 3px 4px red', [[1, 2, 3, 4, true]]],
+  ['#00ff00 7px -8px 9px', [[7, -8, 9, 0, false]]],
+  ['1px 2px', [[1, 2, 0, 0, false]]],
+  ['0 4px 8px #123456', [[0, 4, 8, 0, false]]],
+  ['rgba(0, 128, 255, 0.25) -12px 24px 36px 48px', [[-12, 24, 36, 48, false]]],
+  ['inset 5px -6px 7px 8px', [[5, -6, 7, 8, true]]],
+  ['2px 3px 4px, -6px 7px 8px 9px', [[2, 3, 4, 0, false], [-6, 7, 8, 9, false]]],
+  [
+    'inset 2px 4px 6px 8px rgba(255, 0, 0, 0.4), 10px 12px 14px blue, -3px -5px 6px',
+    [[2, 4, 6, 8, true], [10, 12, 14, 0, false], [-3, -5, 6, 0, false]],
+  ],
+  [
+    'rgba(10, 20, 30, 0.5) 1px 2px 3px 4px, inset rgb(200, 100, 50) -4px 6px 8px',
+    [[1, 2, 3, 4, false], [-4, 6, 8, 0, true]],
+  ],
+  ['0 0 0, 20px 30px 10px 5px red', [[0, 0, 0, 0, false], [20, 30, 10, 5, false]]],
+  ['2px 3px 4px 5px, 10px 0px 6px 2px inset', [[2, 3, 4, 5, false], [10, 0, 6, 2, true]]],
+  ['inset 1px 2px 3px 4px red, 5px 6px 7px 8px blue', [[1, 2, 3, 4, true], [5, 6, 7, 8, false]]],
+  ['2px 3px 4px rgba(0,0,0,0.5), -6px -7px 8px', [[2, 3, 4, 0, false], [-6, -7, 8, 0, false]]],
+  ['3px -4px 5px 6px rgba(0,0,0,0.5)', [[3, -4, 5, 6, false]]],
+  ['2px 3px 4px rgba(0,0,0,0.5)', [[2, 3, 4, 0, false]]],
+  ['inset 2px 3px 4px red', [[2, 3, 4, 0, true]]],
+  ['1px 2px 3px', [[1, 2, 3, 0, false]]],
+  ['2px 3px 4px', [[2, 3, 4, 0, false]]],
+  ['1px 2px 3px, 4px 5px 6px', [[1, 2, 3, 0, false], [4, 5, 6, 0, false]]],
+  // Invalid / empty / `none` declarations (kernel status 1/2).
+  ['not-a-shadow', null],
+  ['1px', null],
+  ['1px 2px 3px 4px 5px', null],
+  ['1px 2px, bad-layer', null],
+  ['inset inset 1px 2px', null],
+  ['', null],
+  ['   ', null],
+  ['none', null],
+  ['1em 2px 3px', null],
+  ['invalid shadow here', null],
+]);
+
+function shadowSpecLayers(text) {
+  if (!SHADOW_SPECS.has(text)) throw new Error(`missing literal shadow spec for ${JSON.stringify(text)}`);
+  return SHADOW_SPECS.get(text);
 }
 
-function expectedOutsetFromOracle(text, { boxShadow = false } = {}) {
-  const layers = oracleParseShadowList(text);
+function expectedInputFromSpec(text) {
+  const layers = shadowSpecLayers(text);
+  if (!Array.isArray(layers) || layers.length !== 1) return null;
+  const [offsetX, offsetY, blur, spread] = layers[0];
+  return { offsetX, offsetY, blur: Math.max(0, blur), spread };
+}
+
+function expectedOutsetFromSpec(text, { boxShadow = false } = {}) {
+  const layers = shadowSpecLayers(text);
   if (!Array.isArray(layers) || layers.length === 0) return 0;
   let best = 0;
-  for (const layer of layers) {
-    if (boxShadow && layer.inset === true) continue;
-    const reach = jsLayerReach(layer);
+  for (const [offsetX, offsetY, blur, spread, inset] of layers) {
+    if (boxShadow && inset === true) continue;
+    const reach = jsLayerReach({ offsetX, offsetY, blur, spread });
     if (reach > best) best = reach;
   }
   return best;
@@ -101,8 +146,8 @@ function assertClose(actual, expected, label) {
   );
 }
 
-function assertInputMatchesOracle(actual, text) {
-  const expected = expectedInputFromOracle(text);
+function assertInputMatchesSpec(actual, text) {
+  const expected = expectedInputFromSpec(text);
   if (expected === null) {
     assert.equal(actual, null, `parseShadowOutsetInput(${JSON.stringify(text)}) should be null`);
     return;
@@ -133,10 +178,10 @@ function expectedDesiredBounds(contentRect, children) {
   for (const child of children) {
     const rect = child.bounds;
     const r = { x: rect[0], y: rect[1], width: rect[2], height: rect[3] };
-    grow(expectedOutsetFromOracle(child.boxShadow, { boxShadow: true }), r);
-    grow(expectedOutsetFromOracle(child.textShadow, { boxShadow: false }), r);
+    grow(expectedOutsetFromSpec(child.boxShadow, { boxShadow: true }), r);
+    grow(expectedOutsetFromSpec(child.textShadow, { boxShadow: false }), r);
     if (child.dropShadowInner) {
-      grow(expectedOutsetFromOracle(child.dropShadowInner, { boxShadow: false }), r);
+      grow(expectedOutsetFromSpec(child.dropShadowInner, { boxShadow: false }), r);
     }
     if (child.blurPx) {
       grow(1.5 * child.blurPx, r);
@@ -149,10 +194,10 @@ function expectedDesiredBounds(contentRect, children) {
   return { x: ix0, y: iy0, width: ix1 - ix0, height: iy1 - iy0 };
 }
 
-test('group-layer.mjs source has 0 values.mjs imports, 0 node: imports, LF endings', () => {
+test('group-layer.mjs source has 0 legacy JS value-module imports, 0 node: imports, LF endings', () => {
   const raw = readFileSync(fileURLToPath(GROUP_LAYER_URL), 'utf8');
   assert.equal(raw.includes('\r'), false, 'CR characters forbidden');
-  assert.equal(raw.includes('values.mjs'), false, 'values.mjs must not be referenced');
+  assert.equal(raw.includes(['values', 'mjs'].join('.')), false, 'legacy JS value module must not be referenced');
   assert.equal(/from\s+['"]node:|import\s*\(\s*['"]node:/.test(raw), false, 'node: imports forbidden');
 });
 
@@ -175,9 +220,9 @@ test('bound kernel: single & comma-separated CSS shadows route through air_style
       'inset 5px -6px 7px 8px',
     ];
     for (const css of singleCases) {
-      assertInputMatchesOracle(parseShadowOutsetInput(css), css);
+      assertInputMatchesSpec(parseShadowOutsetInput(css), css);
       for (const boxShadow of [false, true]) {
-        const expected = expectedOutsetFromOracle(css, { boxShadow });
+        const expected = expectedOutsetFromSpec(css, { boxShadow });
         assertClose(
           parseShadowOutset(css, { boxShadow }),
           expected,
@@ -195,7 +240,7 @@ test('bound kernel: single & comma-separated CSS shadows route through air_style
     for (const css of listCases) {
       assert.equal(parseShadowOutsetInput(css), null, 'multi-layer list returns null from single-input helper');
       for (const boxShadow of [false, true]) {
-        const expected = expectedOutsetFromOracle(css, { boxShadow });
+        const expected = expectedOutsetFromSpec(css, { boxShadow });
         assertClose(
           parseShadowOutset(css, { boxShadow }),
           expected,
@@ -212,7 +257,7 @@ test('bound kernel: single & comma-separated CSS shadows route through air_style
       boxShadow: true,
       groupBoundsKernel: groupKernelBinding,
     });
-    assertClose(kernelOutset, expectedOutsetFromOracle('2px 3px 4px 5px, 10px 0px 6px 2px inset', { boxShadow: true }), 'kernel-bound group outset');
+    assertClose(kernelOutset, expectedOutsetFromSpec('2px 3px 4px 5px, 10px 0px 6px 2px inset', { boxShadow: true }), 'kernel-bound group outset');
     assert.ok(spied.shadowCalls() > beforeGroupKernelCalls, 'group bounds kernel path still parses via value kernel');
   } finally {
     setGroupBoundsKernel(prevBoundsKernel);
@@ -270,12 +315,12 @@ test('exported group outset helpers (computeGroupPaintBounds, shouldAllocateGrou
     const expected = expectedDesiredBounds(contentRect, specs);
     const beforeJs = spied.shadowCalls();
     const jsBounds = computeGroupPaintBounds(contentRect, specs, { groupBoundsKernel: null });
-    assert.deepEqual(jsBounds, expected, 'JS-reach group bounds match oracle-derived shadow geometry');
+    assert.deepEqual(jsBounds, expected, 'JS-reach group bounds match spec-derived shadow geometry');
     assert.ok(spied.shadowCalls() > beforeJs, 'computeGroupPaintBounds (JS reach) calls kernel shadow parser');
 
     const beforeKernel = spied.shadowCalls();
     const kernelBounds = computeGroupPaintBounds(contentRect, specs, { groupBoundsKernel: spied.binding });
-    assert.deepEqual(kernelBounds, expected, 'kernel-reach group bounds match oracle-derived shadow geometry');
+    assert.deepEqual(kernelBounds, expected, 'kernel-reach group bounds match spec-derived shadow geometry');
     assert.ok(spied.shadowCalls() > beforeKernel, 'computeGroupPaintBounds (group kernel) calls kernel shadow parser');
 
     setGroupBoundsKernel(spied.binding);

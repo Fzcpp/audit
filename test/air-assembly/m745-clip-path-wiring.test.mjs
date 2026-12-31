@@ -11,6 +11,7 @@
 // passthrough test red.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { createAir1RuntimeAssembly } from './helpers.mjs';
@@ -18,7 +19,7 @@ import {
   attachResolvedClipPath,
   resolveClipPathForBox,
 } from '../../src/air-assembly/clip-path.mjs';
-import { parseClipPath } from '../../src/air-style/values.mjs';
+import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
 import {
   createBackdropCapableGL2,
   createFakePlatform,
@@ -26,6 +27,18 @@ import {
   emitResize,
   readFontShaperWasm,
 } from './helpers.mjs';
+
+const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(
+    new Uint8Array(fs.readFileSync(new URL('../../crates/audit-core/dist-v5/audit_core.wasm', import.meta.url))),
+  ),
+  {},
+).exports;
+const VALUE_CORE_ADAPTER = createValueCoreAdapter({
+  exports: VALUE_CORE_EXPORTS,
+  memory: VALUE_CORE_EXPORTS.memory,
+});
+const parseClipPath = (text) => VALUE_CORE_ADAPTER.parseClipPath(text);
 
 const WASM = readFontShaperWasm();
 const BOX = { x: 10, y: 20, w: 100, h: 40 };

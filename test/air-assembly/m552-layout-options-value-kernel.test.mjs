@@ -17,8 +17,6 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { parseFontStyle, parseLength } from '../../src/air-style/values.mjs';
-
 const LENGTH_EXPORT = 'air_style_value_parse_length';
 const FONT_STYLE_EXPORT = 'air_style_value_parse_font_style';
 
@@ -54,24 +52,27 @@ const LENGTH_TRACK_CASES = [
   { unit: 'var', expected: 'auto', kernelProbe: true },
 ];
 
+// CSS length spec expectations: bare units without a number, unsupported units
+// (pt/auto/none/calc) and surrounding whitespace reject to null; uppercase unit
+// letters normalize to lowercase; unitless zero is `0px`.
 const EXTRA_LENGTH_PROBES = [
-  'pt',
-  '1px',
-  '1PT',
-  '1ch',
-  '1em',
-  '1rem',
-  '1%',
-  '1vw',
-  '1vh',
-  '1auto',
-  '1none',
-  '1calc',
-  '0',
-  '10PX',
-  '10pt',
-  'px ',
-  ' px',
+  { text: 'pt', expected: null },
+  { text: '1px', expected: { value: 1, unit: 'px' } },
+  { text: '1PT', expected: null },
+  { text: '1ch', expected: { value: 1, unit: 'ch' } },
+  { text: '1em', expected: { value: 1, unit: 'em' } },
+  { text: '1rem', expected: { value: 1, unit: 'rem' } },
+  { text: '1%', expected: { value: 1, unit: '%' } },
+  { text: '1vw', expected: { value: 1, unit: 'vw' } },
+  { text: '1vh', expected: { value: 1, unit: 'vh' } },
+  { text: '1auto', expected: null },
+  { text: '1none', expected: null },
+  { text: '1calc', expected: null },
+  { text: '0', expected: { value: 0, unit: 'px' } },
+  { text: '10PX', expected: { value: 10, unit: 'px' } },
+  { text: '10pt', expected: null },
+  { text: 'px ', expected: null },
+  { text: ' px', expected: null },
 ];
 
 const FONT_STYLE_STRINGS = [
@@ -117,6 +118,54 @@ const FONT_STYLE_STRINGS = [
   'oblique!important 10deg',
   'inherit !important',
 ];
+
+// Expected reported `fontStyle` values (CSS Fonts 4 grammar): `normal`/`italic`,
+// `oblique` optionally followed by an angle (deg/grad/rad/turn, no exponent),
+// `!important` stripped; everything else (bare angles, CSS-wide keywords,
+// var()/calc(), extra tokens) is omitted as undefined.
+const FONT_STYLE_EXPECTED = new Map([
+  ['normal', 'normal'],
+  ['italic', 'italic'],
+  ['oblique', 'oblique'],
+  ['NORMAL', 'normal'],
+  ['Italic', 'italic'],
+  ['OBLIQUE', 'oblique'],
+  ['oblique 10deg', 'oblique 10deg'],
+  ['oblique -15deg', 'oblique -15deg'],
+  ['oblique 0.25turn', 'oblique 0.25turn'],
+  ['oblique 100grad', 'oblique 100grad'],
+  ['oblique 0.5rad', 'oblique 0.5rad'],
+  ['oblique   12.5deg', 'oblique 12.5deg'],
+  ['oblique\t20DEG', 'oblique 20deg'],
+  ['oblique 10', undefined],
+  ['oblique 1e5deg', undefined],
+  ['oblique foo', undefined],
+  ['oblique 10deg extra', undefined],
+  ['italic 10deg', undefined],
+  ['normal 10deg', undefined],
+  ['10deg', undefined],
+  ['45deg', undefined],
+  ['bold', undefined],
+  ['inherit', undefined],
+  ['initial', undefined],
+  ['unset', undefined],
+  ['revert', undefined],
+  ['var(--style)', undefined],
+  ['calc(1deg + 2deg)', undefined],
+  ['', undefined],
+  ['   ', undefined],
+  ['font-style: italic', undefined],
+  ['oblique -0.25turn', 'oblique -0.25turn'],
+  ['oblique 1e-2rad', undefined],
+  ['oblique 1.5grad', 'oblique 1.5grad'],
+  ['oblique +8deg', 'oblique +8deg'],
+  ['oblique .25turn', 'oblique .25turn'],
+  ['ObLiQuE 33deg', 'oblique 33deg'],
+  ['italic!important', 'italic'],
+  ['normal  !important', 'normal'],
+  ['oblique!important 10deg', undefined],
+  ['inherit !important', undefined],
+]);
 
 const initialProvider = getValueCoreAdapterProvider();
 
@@ -189,8 +238,8 @@ test('M552 layout-options binds to committed unified dist-v5 with parseLength an
   assert.ok(realExports.air_style_value_abi_version() >= 1);
 
   const adapter = createValueCoreAdapter({ exports: realExports, memory: realMemory });
-  assert.deepEqual(adapter.parseLength('12px'), parseLength('12px'));
-  assert.equal(adapter.parseFontStyle('italic'), parseFontStyle('italic'));
+  assert.deepEqual(adapter.parseLength('12px'), { value: 12, unit: 'px' });
+  assert.equal(adapter.parseFontStyle('italic'), 'italic');
   assert.equal(adapter.parseFontStyle('oblique 15deg'), 'oblique');
 });
 
@@ -248,13 +297,12 @@ test('M552 canonicalTrackUnit routes non-table parseLength probes through bound 
   }
 });
 
-test('M552 adapter parseLength probes agree with values.mjs oracle on valid and invalid length strings', () => {
+test('M552 adapter parseLength probes match the CSS length contract on valid and invalid length strings', () => {
   const { adapter } = makeSpyHarness();
-  for (const text of EXTRA_LENGTH_PROBES) {
-    const expected = parseLength(text);
+  for (const { text, expected } of EXTRA_LENGTH_PROBES) {
     const actual = adapter.parseLength(text);
     if (expected === null) {
-      assert.equal(actual, null, `oracle null for ${JSON.stringify(text)}`);
+      assert.equal(actual, null, `invalid length rejected for ${JSON.stringify(text)}`);
     } else {
       assert.ok(actual !== null, `kernel non-null for ${JSON.stringify(text)}`);
       assert.ok(Math.abs(actual.value - expected.value) <= EPS, `value for ${text}: ${actual.value} vs ${expected.value}`);
@@ -273,6 +321,10 @@ function reachesParseFontStyle(text) {
 test('M552 parseFontStyle validation through getTextStyle hooks uses kernel and fails closed when unbound', () => {
   assert.ok(FONT_STYLE_STRINGS.length >= 30);
   assert.ok(FONT_STYLE_STRINGS.filter(reachesParseFontStyle).length >= 25);
+  assert.equal(FONT_STYLE_EXPECTED.size, FONT_STYLE_STRINGS.length);
+  for (const text of FONT_STYLE_STRINGS) {
+    assert.ok(FONT_STYLE_EXPECTED.has(text), `expected table covers ${JSON.stringify(text)}`);
+  }
   const { calls, binding } = makeSpyHarness();
   const prior = getValueCoreAdapterProvider();
   const assertUnboundMissing = (fn) => assert.throws(fn, (error) => (
@@ -310,17 +362,7 @@ test('M552 parseFontStyle validation through getTextStyle hooks uses kernel and 
         assert.ok(effectiveKernelCalls > 0, `bound getTextStyle (effective) must invoke kernel for ${JSON.stringify(text)}`);
       }
       assert.equal(boundAccessor && boundAccessor.fontStyle, boundEffective && boundEffective.fontStyle, `accessor/effective agreement for ${JSON.stringify(text)}`);
-      const expectedValue = (() => {
-        if (typeof text !== 'string') return undefined;
-        const keyword = text.trim().toLowerCase().replace(/\s*!important\s*$/, '').trim();
-        const parsed = parseFontStyle(keyword);
-        if (parsed === 'normal' || parsed === 'italic') return parsed;
-        if (parsed === 'oblique') {
-          const m = /^oblique\s+(.+)$/.exec(keyword);
-          return m ? `oblique ${m[1].replace(/\s+/g, ' ')}` : 'oblique';
-        }
-        return undefined;
-      })();
+      const expectedValue = FONT_STYLE_EXPECTED.get(text);
       const reported = boundAccessor && boundAccessor.fontStyle;
       if (expectedValue === undefined) assert.equal(reported, undefined, `expected omitted for ${JSON.stringify(text)}`);
       else assert.equal(reported, expectedValue, `expected ${expectedValue} for ${JSON.stringify(text)}`);
