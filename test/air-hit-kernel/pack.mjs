@@ -1,7 +1,8 @@
 /**
  * M201 HIT1 packer + JS oracle scene builder for the audit-hit-kernel parity
  * harness. One declarative node spec produces BOTH:
- *   - the HIT1 u32-word blob consumed by `crates/audit-hit-kernel/dist/audit_hit_kernel.wasm`, and
+ *   - the HIT1 u32-word blob consumed by the unified core `air_hit_*`
+ *     namespace (`crates/audit-core/dist-v5/audit_core.wasm`), and
  *   - a plain JS object tree driven through the canonical M194 oracle
  *     (`src/air-input/hit-test.mjs`: `hitTestDocument` +
  *     `collectHitElementsAtPoint`).
