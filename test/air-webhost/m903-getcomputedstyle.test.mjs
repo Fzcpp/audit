@@ -18,7 +18,7 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 const CORE_WASM_PATH = fileURLToPath(
@@ -51,12 +51,77 @@ function docWith(html) {
   return buildDocumentFromHtml(html);
 }
 
-function makeResolver(cssTexts) {
+function kernelResolver(cssTexts) {
   const compiled = compileCssTextsToRules(Array.isArray(cssTexts) ? cssTexts : [cssTexts]);
-  const resolver = new StyleResolver();
-  resolver.setRules(compiled.rules);
-  resolver.setKeyframes(compiled.keyframes || []);
-  return resolver;
+  const harness = createKernelTestHarness(compiled.rules);
+  const fallbackViewport = { width: 800, height: 600 };
+  const resolveOptionsOf = (options) => ({
+    viewport: options && options.viewport && typeof options.viewport === 'object'
+      ? options.viewport
+      : fallbackViewport,
+    allowNodeErrors: true,
+  });
+  const rootOf = (node) => {
+    let cur = node;
+    let top = node;
+    const seen = new Set();
+    while (cur && typeof cur === 'object' && !seen.has(cur)) {
+      seen.add(cur);
+      top = cur;
+      if (!cur.parentNode) break;
+      cur = cur.parentNode;
+    }
+    return top;
+  };
+  const view = {
+    get styleKernelMode() { return 'kernel'; },
+    get kernelFacade() { return harness.kernel; },
+    resolveTree: (root, opts) => harness.resolveTree(root, resolveOptionsOf(opts)),
+    resolveNode: (node, opts) => {
+      harness.resolveTree(rootOf(node), resolveOptionsOf(opts));
+      return harness.getStyleRecordV2(node);
+    },
+    resolvePseudo: (node, pseudo, opts) => {
+      harness.resolveTree(rootOf(node), resolveOptionsOf(opts));
+      return harness.getStyleRecordV2(node, pseudo);
+    },
+    getStyleRecordV2: (node, pseudo) => harness.getStyleRecordV2(node, pseudo),
+    getStyleRecordV2SideTables: () => harness.getStyleRecordV2SideTables(),
+    getComputedBox: (node, pseudo) => harness.getComputedBox(node, pseudo),
+    getPseudoContent: (node, pseudo, opts) => harness.getPseudoContent(node, pseudo, resolveOptionsOf(opts)),
+    getPseudoRules: (...args) => harness.getPseudoRules(...args),
+    getRawCustom: (node, pseudo, opts) => harness.getRawCustom(node, pseudo, opts),
+    invalidate: () => 0,
+    invalidateAll: () => harness.invalidateAll(),
+    setRules: (rules) => {
+      harness.setRules(rules);
+      return view;
+    },
+    dispose: () => harness.dispose(),
+  };
+  class KernelCustomCache extends Map {
+    get(node) {
+      const rawCustom = harness.getRawCustom(node);
+      return rawCustom instanceof Map ? { rawCustom } : undefined;
+    }
+  }
+  class KernelPseudoCustomCache extends Map {
+    get(node) {
+      const byPseudo = new Map();
+      for (const pseudo of harness.pseudoElementNames) {
+        const rawCustom = harness.getRawCustom(node, pseudo);
+        if (rawCustom instanceof Map) byPseudo.set(pseudo, { rawCustom });
+      }
+      return byPseudo;
+    }
+  }
+  Object.defineProperty(view, '_cache', { value: new KernelCustomCache(), enumerable: false });
+  Object.defineProperty(view, '_pseudoCache', { value: new KernelPseudoCustomCache(), enumerable: false });
+  return view;
+}
+
+function makeResolver(cssTexts) {
+  return kernelResolver(cssTexts);
 }
 
 function resolverFromDoc(doc) {
@@ -267,17 +332,14 @@ test('M903: injected host style getter hook wins and borrowed resolver mode neve
   assert.deepEqual(calls, [['x', null]]);
   hooked.dispose();
 
-  const compiled = compileCssTextsToRules(['.card { animation: spin 3s; }']);
-  const borrowed = new StyleResolver();
-  borrowed.setRules(compiled.rules);
-  borrowed.setKeyframes(compiled.keyframes || []);
-  const rulesBefore = borrowed._rules;
+  const borrowed = makeResolver(['.card { animation: spin 3s; }']);
+  const rulesBefore = borrowed.kernelFacade.rules.ruleCount;
   const docB = docWith('<html><body><div class="card" id="y"></div></body></html>');
   const host = createAirWebHost({ doc: docB, viewport: VIEWPORT, styleResolver: borrowed });
   const s = host.window.getComputedStyle(docB.getElementById('y'));
   assert.equal(s.animationName, 'spin');
   assert.equal(s.animationDuration, '3s');
-  assert.equal(borrowed._rules, rulesBefore, 'borrowed resolver rule set is never replaced');
+  assert.equal(borrowed.kernelFacade.rules.ruleCount, rulesBefore, 'borrowed resolver rule set is never replaced');
   host.dispose();
 });
 
@@ -294,7 +356,8 @@ test('M903: attachStyleResolver late-binds the single borrowed resolver on the s
   const s = host.window.getComputedStyle(liveEl);
   assert.equal(s.transitionProperty, 'width');
   assert.equal(s.transitionDuration, '0.4s');
-  assert.equal(liveEl.styleRecord, resolver._cache.get(liveEl).record, 'record stamped on the live node');
+  const liveRow = resolver.getStyleRecordV2(liveEl);
+  assert.ok(liveRow instanceof Uint32Array && liveRow.length === 128, 'kernel v2 row resolves on the live node');
 
   // Single-tree service: no node-mapper surface exists and resolution stays
   // on the live node resolver.
@@ -311,7 +374,7 @@ test('M903: attachStyleResolver late-binds the single borrowed resolver on the s
 test('M903: service-direct API resolves through the borrowed resolver and snapshot enumeration surface', () => {
   const doc = docWith('<html><body><div id="x"></div></body></html>');
   const resolver = makeResolver(['#x { animation-name: one; }']);
-  const rulesBefore = resolver._rules;
+  const rulesBefore = resolver.kernelFacade.rules.ruleCount;
   const service = createComputedStyleService({
     doc,
     getViewport: () => ({ width: 400, height: 300 }),
@@ -337,7 +400,7 @@ test('M903: service-direct API resolves through the borrowed resolver and snapsh
   assert.equal('refresh' in service, false);
   assert.equal('owned' in service, false);
   assert.equal(service.getComputedStyle(el).animationName, 'one');
-  assert.equal(resolver._rules, rulesBefore, 'borrowed rule array identity unchanged');
+  assert.equal(resolver.kernelFacade.rules.ruleCount, rulesBefore, 'borrowed rule count unchanged');
   assert.equal(service.getResolver(), resolver);
 
   // The single owner resolver updates its own rules; the next poll reflects them.
