@@ -33,8 +33,8 @@
     {
       "id": "rich-all-tables",
       "file": "rich-all-tables.json",
-      "asv2Bytes": 1664,
-      "asv2Sha256": "8094f9e47318ea7dff2a3863da69775fe9e8275ddc87a10139307ce1d6bb9dc2",
+      "asv2Bytes": 1608,
+      "asv2Sha256": "0e0133a069c4354c13208ff1d21d3a472285a0659d1ff709ff6845f15b941a04",
       "tableCounts": {
         "gradients": 1,
         "shadows": 1,
@@ -47,12 +47,12 @@
         "animations": 1,
         "textExtras": 1,
         "tableStyles": 1,
-        "images": 3
+        "images": 2
       },
-      "ust1Bytes": 2052,
-      "ust1Sha256": "19e4506f8ab7a2edc42c2c3b7486d76923405a326e50b26961fb8fdbe45b1f62",
-      "ust1CanonicalBytes": 2052,
-      "ust1CanonicalSha256": "802d26734f4cf1995e143a19a94dc8153ab67e272f540b3d78cbdd3c5d802a56"
+      "ust1Bytes": 1996,
+      "ust1Sha256": "3795e7542b6f5fb4b64c2c35bdccd1c0125409d1a73f2460b2e7146ac34a82a6",
+      "ust1CanonicalBytes": 1996,
+      "ust1CanonicalSha256": "395c4c34be7860ff90b7a8ffbd646c47f7da91662a7cabb05c9b974c5ebcc404"
     },
     {
       "id": "grid-both-axes",
@@ -129,8 +129,8 @@
     {
       "id": "animations-easing-variants",
       "file": "animations-easing-variants.json",
-      "asv2Bytes": 588,
-      "asv2Sha256": "71c432a4f611770193e7640aaf3cf9433742ebd37eb840a729373d827e52610c",
+      "asv2Bytes": 532,
+      "asv2Sha256": "9376ab866d5a916258362f19552b0a9d70d615857cbf66817b401f77e950e945",
       "tableCounts": {
         "gradients": 0,
         "shadows": 0,
@@ -143,18 +143,18 @@
         "animations": 3,
         "textExtras": 1,
         "tableStyles": 0,
-        "images": 1
+        "images": 0
       },
-      "ust1Bytes": 936,
-      "ust1Sha256": "f4f146896195001dce096ff003d6449b2f0987fe482533a09af86c8708a9f859",
-      "ust1CanonicalBytes": 936,
-      "ust1CanonicalSha256": "c3956413f9f43fa14546c009ca251d4f76fb504aed0c73721aa5d7a0f81cbc26"
+      "ust1Bytes": 880,
+      "ust1Sha256": "606c9808753600bbd34d5f7ed1aea5fea9e75a852b80e1633e0b90b2757e0e49",
+      "ust1CanonicalBytes": 880,
+      "ust1CanonicalSha256": "38844ff68ee976551728940740fe8cac7e561663e17e74e0b8c07a763b0c514b"
     },
     {
       "id": "text-extras-stroke-flex",
       "file": "text-extras-stroke-flex.json",
-      "asv2Bytes": 276,
-      "asv2Sha256": "77d9b3b7c5a5bdca2280d96df8c9e2b234e50ee2cd0a5f6888f4420c8b5b2303",
+      "asv2Bytes": 220,
+      "asv2Sha256": "06d9eefd0ee72556b5dcc9424e865f38697b181a5cbe69fd54b1e09900459646",
       "tableCounts": {
         "gradients": 0,
         "shadows": 0,
@@ -167,18 +167,18 @@
         "animations": 0,
         "textExtras": 2,
         "tableStyles": 0,
-        "images": 1
+        "images": 0
       },
-      "ust1Bytes": 604,
-      "ust1Sha256": "bd8f9f602185c5dc71381dfdbb3a1bc16264749f85157111eac25a199f5d2220",
-      "ust1CanonicalBytes": 604,
-      "ust1CanonicalSha256": "9e3f15ffebdfaea98638ef6700377c77e8b854ebd88517d3823db5659ab66700"
+      "ust1Bytes": 548,
+      "ust1Sha256": "437de804963333356b66c360ab7a8a7d4c8703bb95da6ab31018727f60855bd5",
+      "ust1CanonicalBytes": 548,
+      "ust1CanonicalSha256": "3b3c85b2723b31cb3cd2c1866c92321a269e7323bbd9b9940a6118b5ba19460a"
     },
     {
       "id": "clip-shape-variants",
       "file": "clip-shape-variants.json",
-      "asv2Bytes": 868,
-      "asv2Sha256": "cb107e0971f2a31046da7b80574d30efe9facab04d5d5ce5499f797c68b106cb",
+      "asv2Bytes": 812,
+      "asv2Sha256": "b641f30818326e4c0641e05c69c53bcc7658eec37dd3ef2db216ca1621890b02",
       "tableCounts": {
         "gradients": 0,
         "shadows": 0,
@@ -191,18 +191,18 @@
         "animations": 0,
         "textExtras": 1,
         "tableStyles": 0,
-        "images": 1
+        "images": 0
       },
-      "ust1Bytes": 1164,
-      "ust1Sha256": "e006c69b1af5c9ea435a2f48fadddd00f71b45ffa17f25a4d4eb71f8ca59b1f6",
-      "ust1CanonicalBytes": 1164,
-      "ust1CanonicalSha256": "be4301bfa1278beae5e223bfdd9d4553dc7cea523455b40803b9c30a981f3b5a"
+      "ust1Bytes": 1108,
+      "ust1Sha256": "83c9da3819f0e5af9222820e90a1512643c31a7b2e337a66a25eed1d7525c41d",
+      "ust1CanonicalBytes": 1108,
+      "ust1CanonicalSha256": "5b0a423c07e27ea8caf0600a178d43e89ba2dcaae20600f70adaf874b94ce2b1"
     },
     {
       "id": "shadow-combined",
       "file": "shadow-combined.json",
-      "asv2Bytes": 284,
-      "asv2Sha256": "bd9467d163d67dce3b64f42fa713f174694da106c6c9a13d816b2db312431ea9",
+      "asv2Bytes": 228,
+      "asv2Sha256": "fb12b4a149318273d0b19d149d429d00254e6e9c55f5f6fb46c5e8fc54c7f351",
       "tableCounts": {
         "gradients": 0,
         "shadows": 1,
@@ -215,12 +215,12 @@
         "animations": 0,
         "textExtras": 1,
         "tableStyles": 0,
-        "images": 1
+        "images": 0
       },
-      "ust1Bytes": 580,
-      "ust1Sha256": "ec711451903c06b2f439d780fccece2c66e8cedeafaf93967d0fdbcac22c9b11",
-      "ust1CanonicalBytes": 580,
-      "ust1CanonicalSha256": "c89f342643e898e182eb301bf3131bbbd207b7fd6d1d04cbb1ec55ff2ab01e6c"
+      "ust1Bytes": 524,
+      "ust1Sha256": "a662df5ece521346d34eba58e9a92ad8bc1efca8ecf82c027c2e4a96eded7e11",
+      "ust1CanonicalBytes": 524,
+      "ust1CanonicalSha256": "e91020fe7fedcd1dbe1be2e9c3d2b1cd9e60e26acf22c9534d6f083ed50a04d7"
     },
     {
       "id": "gradient-variants",
