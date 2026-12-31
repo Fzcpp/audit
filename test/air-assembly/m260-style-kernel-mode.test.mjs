@@ -1132,9 +1132,13 @@ test('M260 kernel mode negatives: missing binding / capability / ABI / rules fai
     'explicit kernel core without STYLE capability',
   );
 
-  // Explicit kernel core missing the air_style_* exports entirely (standalone
-  // layout kernel exports).
-  const layoutExportsOnly = layoutInstance.exports;
+  // Explicit kernel core missing the air_style_* exports entirely: the unified
+  // core export table with every air_style_* key omitted.
+  const layoutExportsOnly = {};
+  for (const key of Reflect.ownKeys(layoutInstance.exports)) {
+    if (typeof key === 'string' && key.startsWith('air_style_')) continue;
+    layoutExportsOnly[key] = layoutInstance.exports[key];
+  }
   assertAirAssemblyError(
     () => createAir1RuntimeAssembly({
       platform: basePlatform(),
