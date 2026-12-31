@@ -1066,6 +1066,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         const res = evaluateCalcViaValueCore(expr, { ...ctx, percentBase: percentBase == null ? 0 : percentBase });
         return res && res.unit === 'px' && Number.isFinite(res.value) ? res.value : null;
       } catch (_mathEvalError) {
+        rethrowKernelFailure(_mathEvalError);
         return null;
       }
     };

@@ -18,6 +18,9 @@
 //      reach resolver accessors via the origin element + normalized pseudo
 //      name instead of the synthetic node itself, while kernel faults still
 //      propagate (CSB2 fail-closed).
+//   5. Math-length decomposition: `getMathLengthDecomps` propagates typed
+//      `ValueCoreAdapterError` (unbound provider and `air_style_value_evaluate_calc`
+//      kernel trap) instead of swallowing it into `undefined`.
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -511,6 +514,20 @@ test('M162 fail-closed: unbound provider throws (layout-options adapter paths)',
       'evaluateCalc',
       'grid calc track',
     );
+    // getMathLengthDecomps' evalExpr must not swallow the typed unbound
+    // error into a silent `undefined` (regression: M162 round-1 review P1).
+    const resolver = {
+      _lookupSideEntry: () => ({ effective: new Map([['width', 'calc(1px + 2px)']]) }),
+      getRootFontSize: () => 16,
+      resolveNode: () => null,
+    };
+    const hooks = createResolverLayoutHooks(resolver, { viewport: VIEWPORT });
+    const node = { nodeType: 1, tagName: 'DIV', parentNode: null, style: '' };
+    assertUnbound(
+      () => hooks.getMathLengthDecomps(node, VIEWPORT),
+      'evaluateCalc',
+      'math length decomp calc',
+    );
   });
 });
 
@@ -528,6 +545,37 @@ test('M162 fail-closed: kernel faults propagate (never swallowed into defaults)'
       (error) => error instanceof ValueCoreAdapterError && error.code === VALUE_CORE_ADAPTER_ERROR.KERNEL_FAILURE,
       'kernel trap propagates as typed KERNEL_FAILURE',
     );
+  });
+});
+
+test('M162 fail-closed: getMathLengthDecomps propagates kernel faults from evaluateCalc (never swallowed)', () => {
+  let trapCalls = 0;
+  const trapExports = { ...WASM_EXPORTS };
+  for (const name of Object.keys(WASM_EXPORTS)) {
+    if (name === 'air_style_value_evaluate_calc') {
+      trapExports[name] = () => {
+        trapCalls += 1;
+        throw new Error('injected evaluate_calc trap');
+      };
+    }
+  }
+  const trapAdapter = createValueCoreAdapter({ exports: trapExports, memory: WASM_EXPORTS.memory });
+  const resolver = {
+    _lookupSideEntry: () => ({ effective: new Map([['width', 'calc(1px + 2px)']]) }),
+    getRootFontSize: () => 16,
+    resolveNode: () => null,
+  };
+  const hooks = createResolverLayoutHooks(resolver, { viewport: VIEWPORT });
+  const node = { nodeType: 1, tagName: 'DIV', parentNode: null, style: '' };
+  withProvider(trapAdapter, () => {
+    assert.throws(
+      () => hooks.getMathLengthDecomps(node, VIEWPORT),
+      (error) => error instanceof ValueCoreAdapterError
+        && error.code === VALUE_CORE_ADAPTER_ERROR.KERNEL_FAILURE
+        && error.details.operation === 'evaluateCalc',
+      'math-length kernel trap propagates as typed KERNEL_FAILURE instead of undefined',
+    );
+    assert.equal(trapCalls, 1, 'the kernel trap was entered exactly once and its failure propagated');
   });
 });
 
