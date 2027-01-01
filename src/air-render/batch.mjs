@@ -1877,6 +1877,7 @@ function resolveGradientStopsFor(stops, gradientTableBuilder, gradStopBaseExplic
 
 export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   const spec = specInput && typeof specInput === 'object' ? specInput : {};
+  let pickTmp;
   const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
   // M51: local bound reader avoids re-passing (spec, inner) on the hot path.
   // M724: shared pickOwn reads (no per-instance closure on the pack hot path).
@@ -1931,8 +1932,8 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     posSize = [
       finiteOr(pickF_x(spec, inner), 0),
       finiteOr(pickF_y(spec, inner), 0),
-      finiteOr(wRaw !== undefined ? wRaw : pickOwn(spec, inner, 'width'), 0),
-      finiteOr(hRaw !== undefined ? hRaw : pickOwn(spec, inner, 'height'), 0),
+      finiteOr(wRaw !== undefined ? wRaw : (('width' in spec && ownProperty.call(spec, 'width') && (pickTmp = spec.width) !== undefined) ? pickTmp : (inner != null && 'width' in inner && ownProperty.call(inner, 'width') && (pickTmp = inner.width) !== undefined ? pickTmp : undefined)), 0),
+      finiteOr(hRaw !== undefined ? hRaw : (('height' in spec && ownProperty.call(spec, 'height') && (pickTmp = spec.height) !== undefined) ? pickTmp : (inner != null && 'height' in inner && ownProperty.call(inner, 'height') && (pickTmp = inner.height) !== undefined ? pickTmp : undefined)), 0),
     ];
   }
 
@@ -1965,7 +1966,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     : (matrix && matrix.length >= 4 ? [finiteOr(matrix[0], 1), finiteOr(matrix[1], 0), finiteOr(matrix[2], 0), finiteOr(matrix[3], 1)] : [1, 0, 0, 1]);
 
   const mat2Raw = pickF_aMatLoc2(spec, inner);
-  const origin = pickF_origin(spec, inner) || pickOwn(spec, inner, 'transformOrigin');
+  const origin = pickF_origin(spec, inner) || (('transformOrigin' in spec && ownProperty.call(spec, 'transformOrigin') && (pickTmp = spec.transformOrigin) !== undefined) ? pickTmp : (inner != null && 'transformOrigin' in inner && ownProperty.call(inner, 'transformOrigin') && (pickTmp = inner.transformOrigin) !== undefined ? pickTmp : undefined));
   // M712: a `{x, y}` object origin (air-input resolveTransformOrigin output, or a
   // resolver token object) previously fell through `origin.length` and silently
   // became (0, 0) — the box top-left instead of the CSS default center — shifting
@@ -2006,23 +2007,23 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     const originYTok = originPair.yTok;
     const oxTok = originTokenPxValue(originXTok, 'x', posSize);
     const oyTok = originTokenPxValue(originYTok, 'y', posSize);
-    ox = oxTok === null ? finiteOr(pickOwn(spec, inner, 'originX'), 0) : oxTok;
-    oy = oyTok === null ? finiteOr(pickOwn(spec, inner, 'originY'), 0) : oyTok;
+    ox = oxTok === null ? finiteOr((('originX' in spec && ownProperty.call(spec, 'originX') && (pickTmp = spec.originX) !== undefined) ? pickTmp : (inner != null && 'originX' in inner && ownProperty.call(inner, 'originX') && (pickTmp = inner.originX) !== undefined ? pickTmp : undefined)), 0) : oxTok;
+    oy = oyTok === null ? finiteOr((('originY' in spec && ownProperty.call(spec, 'originY') && (pickTmp = spec.originY) !== undefined) ? pickTmp : (inner != null && 'originY' in inner && ownProperty.call(inner, 'originY') && (pickTmp = inner.originY) !== undefined ? pickTmp : undefined)), 0) : oyTok;
   } else if (origin && typeof origin === 'object' && !Array.isArray(origin) && !ArrayBuffer.isView(origin)) {
     const hasX = origin.x !== undefined;
     const hasY = origin.y !== undefined;
     const oxObj = originTokenPxValue(origin.x, 'x', posSize);
     const oyObj = originTokenPxValue(origin.y, 'y', posSize);
     if (!hasX && !hasY) {
-      ox = finiteOr(pickOwn(spec, inner, 'originX'), 0);
-      oy = finiteOr(pickOwn(spec, inner, 'originY'), 0);
+      ox = finiteOr((('originX' in spec && ownProperty.call(spec, 'originX') && (pickTmp = spec.originX) !== undefined) ? pickTmp : (inner != null && 'originX' in inner && ownProperty.call(inner, 'originX') && (pickTmp = inner.originX) !== undefined ? pickTmp : undefined)), 0);
+      oy = finiteOr((('originY' in spec && ownProperty.call(spec, 'originY') && (pickTmp = spec.originY) !== undefined) ? pickTmp : (inner != null && 'originY' in inner && ownProperty.call(inner, 'originY') && (pickTmp = inner.originY) !== undefined ? pickTmp : undefined)), 0);
     } else {
-      ox = oxObj === null ? (hasX ? finiteOr(pickOwn(spec, inner, 'originX'), 0) : posSize[2] * 0.5) : oxObj;
-      oy = oyObj === null ? (hasY ? finiteOr(pickOwn(spec, inner, 'originY'), 0) : posSize[3] * 0.5) : oyObj;
+      ox = oxObj === null ? (hasX ? finiteOr((('originX' in spec && ownProperty.call(spec, 'originX') && (pickTmp = spec.originX) !== undefined) ? pickTmp : (inner != null && 'originX' in inner && ownProperty.call(inner, 'originX') && (pickTmp = inner.originX) !== undefined ? pickTmp : undefined)), 0) : posSize[2] * 0.5) : oxObj;
+      oy = oyObj === null ? (hasY ? finiteOr((('originY' in spec && ownProperty.call(spec, 'originY') && (pickTmp = spec.originY) !== undefined) ? pickTmp : (inner != null && 'originY' in inner && ownProperty.call(inner, 'originY') && (pickTmp = inner.originY) !== undefined ? pickTmp : undefined)), 0) : posSize[3] * 0.5) : oyObj;
     }
   } else {
-    ox = finiteOr(pickOwn(spec, inner, 'originX'), 0);
-    oy = finiteOr(pickOwn(spec, inner, 'originY'), 0);
+    ox = finiteOr((('originX' in spec && ownProperty.call(spec, 'originX') && (pickTmp = spec.originX) !== undefined) ? pickTmp : (inner != null && 'originX' in inner && ownProperty.call(inner, 'originX') && (pickTmp = inner.originX) !== undefined ? pickTmp : undefined)), 0);
+    oy = finiteOr((('originY' in spec && ownProperty.call(spec, 'originY') && (pickTmp = spec.originY) !== undefined) ? pickTmp : (inner != null && 'originY' in inner && ownProperty.call(inner, 'originY') && (pickTmp = inner.originY) !== undefined ? pickTmp : undefined)), 0);
   }
   const txRaw = mat2Raw ? undefined : pickOwn(spec, inner, 'tx');
   const tyRaw = mat2Raw ? undefined : pickOwn(spec, inner, 'ty');
@@ -2036,15 +2037,15 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   // callers that only pass radius/aRadius mirror horizontally into both slots.
   let radiusRaw = pickF_aRadius(spec, inner);
   if (radiusRaw === undefined) radiusRaw = pickF_radius(spec, inner);
-  if (radiusRaw === undefined) radiusRaw = pickOwn(spec, inner, 'radii');
+  if (radiusRaw === undefined) radiusRaw = (('radii' in spec && ownProperty.call(spec, 'radii') && (pickTmp = spec.radii) !== undefined) ? pickTmp : (inner != null && 'radii' in inner && ownProperty.call(inner, 'radii') && (pickTmp = inner.radii) !== undefined ? pickTmp : undefined));
   let radiusYRaw = pickF_aRadiusY(spec, inner);
   if (radiusYRaw === undefined) radiusYRaw = pickF_radiusY(spec, inner);
-  if (radiusYRaw === undefined) radiusYRaw = pickOwn(spec, inner, 'radiiY');
+  if (radiusYRaw === undefined) radiusYRaw = (('radiiY' in spec && ownProperty.call(spec, 'radiiY') && (pickTmp = spec.radiiY) !== undefined) ? pickTmp : (inner != null && 'radiiY' in inner && ownProperty.call(inner, 'radiiY') && (pickTmp = inner.radiiY) !== undefined ? pickTmp : undefined));
   fields.aRadius = [0, 0, 0, 0];
   fields.aRadiusY = [0, 0, 0, 0];
   normalizeRadiiPairInto(radiusRaw, radiusYRaw, fields.aRadius, fields.aRadiusY);
 
-  if (pickOwn(spec, inner, 'fromStyleFlags') === true) {
+  if ((('fromStyleFlags' in spec && ownProperty.call(spec, 'fromStyleFlags') && (pickTmp = spec.fromStyleFlags) !== undefined) ? pickTmp : (inner != null && 'fromStyleFlags' in inner && ownProperty.call(inner, 'fromStyleFlags') && (pickTmp = inner.fromStyleFlags) !== undefined ? pickTmp : undefined)) === true) {
     throw new TypeError('air-render: raw style-contract FLAGS must not be copied into aParams.w; use resolveShadowEncoding / instanceFlagsFromShadow');
   }
   const flagsRaw = pickF_flags(spec, inner);
@@ -2073,8 +2074,8 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     }
     flags |= shadowEncoding.flags;
   }
-  if (pickOwn(spec, inner, 'outerShadow') === true) flags |= INSTANCE_FLAGS.OUTER_SHADOW;
-  if (pickOwn(spec, inner, 'insetShadow') === true) flags |= INSTANCE_FLAGS.INSET_SHADOW;
+  if ((('outerShadow' in spec && ownProperty.call(spec, 'outerShadow') && (pickTmp = spec.outerShadow) !== undefined) ? pickTmp : (inner != null && 'outerShadow' in inner && ownProperty.call(inner, 'outerShadow') && (pickTmp = inner.outerShadow) !== undefined ? pickTmp : undefined)) === true) flags |= INSTANCE_FLAGS.OUTER_SHADOW;
+  if ((('insetShadow' in spec && ownProperty.call(spec, 'insetShadow') && (pickTmp = spec.insetShadow) !== undefined) ? pickTmp : (inner != null && 'insetShadow' in inner && ownProperty.call(inner, 'insetShadow') && (pickTmp = inner.insetShadow) !== undefined ? pickTmp : undefined)) === true) flags |= INSTANCE_FLAGS.INSET_SHADOW;
 
   let colorRaw = pickF_aColor(spec, inner);
   if (colorRaw === undefined) colorRaw = pickF_color(spec, inner);
@@ -2087,24 +2088,24 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   }
 
   const borderWidthRaw = pickF_borderWidth(spec, inner);
-  const borderRaw = pickOwn(spec, inner, 'border');
+  const borderRaw = (('border' in spec && ownProperty.call(spec, 'border') && (pickTmp = spec.border) !== undefined) ? pickTmp : (inner != null && 'border' in inner && ownProperty.call(inner, 'border') && (pickTmp = inner.border) !== undefined ? pickTmp : undefined));
   const borderWidth = borderWidthRaw !== undefined
     ? Math.max(0, finiteOr(borderWidthRaw, 0))
     : (Array.isArray(borderRaw) ? Math.max(0, finiteOr(borderRaw[0], 0)) : Math.max(0, finiteOr(borderRaw, 0)));
 
   const stops = extractStops(spec, inner, gradientSpec, inlineGradientStops);
-  const angleOuter = pickOwn(spec, inner, 'angle');
-  const angleDegOuter = pickOwn(spec, inner, 'angleDeg');
+  const angleOuter = (('angle' in spec && ownProperty.call(spec, 'angle') && (pickTmp = spec.angle) !== undefined) ? pickTmp : (inner != null && 'angle' in inner && ownProperty.call(inner, 'angle') && (pickTmp = inner.angle) !== undefined ? pickTmp : undefined));
+  const angleDegOuter = (('angleDeg' in spec && ownProperty.call(spec, 'angleDeg') && (pickTmp = spec.angleDeg) !== undefined) ? pickTmp : (inner != null && 'angleDeg' in inner && ownProperty.call(inner, 'angleDeg') && (pickTmp = inner.angleDeg) !== undefined ? pickTmp : undefined));
   const gradAngleRaw = angleOuter !== undefined
     ? angleOuter
     : (angleDegOuter !== undefined
       ? angleDegOuter
       : (gradientSpec ? (gradientSpec.angle !== undefined ? gradientSpec.angle : gradientSpec.angleDeg) : undefined));
-  const stopBaseOuter = pickOwn(spec, inner, 'stopBase');
+  const stopBaseOuter = (('stopBase' in spec && ownProperty.call(spec, 'stopBase') && (pickTmp = spec.stopBase) !== undefined) ? pickTmp : (inner != null && 'stopBase' in inner && ownProperty.call(inner, 'stopBase') && (pickTmp = inner.stopBase) !== undefined ? pickTmp : undefined));
   const gradStopBaseExplicit = stopBaseOuter !== undefined
     ? stopBaseOuter
     : (gradientSpec && gradientSpec.stopBase !== undefined ? gradientSpec.stopBase : undefined);
-  const stopCountOuter = pickOwn(spec, inner, 'stopCount');
+  const stopCountOuter = (('stopCount' in spec && ownProperty.call(spec, 'stopCount') && (pickTmp = spec.stopCount) !== undefined) ? pickTmp : (inner != null && 'stopCount' in inner && ownProperty.call(inner, 'stopCount') && (pickTmp = inner.stopCount) !== undefined ? pickTmp : undefined));
   const gradStopCountExplicit = stopCountOuter !== undefined
     ? stopCountOuter
     : (gradientSpec && gradientSpec.stopCount !== undefined ? gradientSpec.stopCount : undefined);
@@ -2155,19 +2156,19 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     } else {
       const blurRaw = pickOwn(spec, inner, 'blur');
       const spreadRaw = pickOwn(spec, inner, 'spread');
-      const offsetVal = pickOwn(spec, inner, 'offset') || pickOwn(spec, inner, 'shadowOffset');
+      const offsetVal = (('offset' in spec && ownProperty.call(spec, 'offset') && (pickTmp = spec.offset) !== undefined) ? pickTmp : (inner != null && 'offset' in inner && ownProperty.call(inner, 'offset') && (pickTmp = inner.offset) !== undefined ? pickTmp : undefined)) || (('shadowOffset' in spec && ownProperty.call(spec, 'shadowOffset') && (pickTmp = spec.shadowOffset) !== undefined) ? pickTmp : (inner != null && 'shadowOffset' in inner && ownProperty.call(inner, 'shadowOffset') && (pickTmp = inner.shadowOffset) !== undefined ? pickTmp : undefined));
       let oxRaw;
       let oyRaw;
       if (Array.isArray(offsetVal) && offsetVal.length >= 2) {
         oxRaw = offsetVal[0];
         oyRaw = offsetVal[1];
       } else {
-        oxRaw = pickOwn(spec, inner, 'offsetX');
-        oyRaw = pickOwn(spec, inner, 'offsetY');
+        oxRaw = (('offsetX' in spec && ownProperty.call(spec, 'offsetX') && (pickTmp = spec.offsetX) !== undefined) ? pickTmp : (inner != null && 'offsetX' in inner && ownProperty.call(inner, 'offsetX') && (pickTmp = inner.offsetX) !== undefined ? pickTmp : undefined));
+        oyRaw = (('offsetY' in spec && ownProperty.call(spec, 'offsetY') && (pickTmp = spec.offsetY) !== undefined) ? pickTmp : (inner != null && 'offsetY' in inner && ownProperty.call(inner, 'offsetY') && (pickTmp = inner.offsetY) !== undefined ? pickTmp : undefined));
       }
       const enc = resolveShadowEncodingValuesInto(
-        blurRaw !== undefined ? blurRaw : pickOwn(spec, inner, 'shadowBlur'),
-        spreadRaw !== undefined ? spreadRaw : pickOwn(spec, inner, 'shadowSpread'),
+        blurRaw !== undefined ? blurRaw : (('shadowBlur' in spec && ownProperty.call(spec, 'shadowBlur') && (pickTmp = spec.shadowBlur) !== undefined) ? pickTmp : (inner != null && 'shadowBlur' in inner && ownProperty.call(inner, 'shadowBlur') && (pickTmp = inner.shadowBlur) !== undefined ? pickTmp : undefined)),
+        spreadRaw !== undefined ? spreadRaw : (('shadowSpread' in spec && ownProperty.call(spec, 'shadowSpread') && (pickTmp = spec.shadowSpread) !== undefined) ? pickTmp : (inner != null && 'shadowSpread' in inner && ownProperty.call(inner, 'shadowSpread') && (pickTmp = inner.shadowSpread) !== undefined ? pickTmp : undefined)),
         oxRaw,
         oyRaw,
         (flags & INSTANCE_FLAGS.INSET_SHADOW) !== 0,
@@ -2219,9 +2220,9 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     if ((gradientSpec && gradientSpec.repeating === true) || pickF_repeating(spec, inner) === true) {
       flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
     }
-    let rxRaw = pickOwn(spec, inner, 'rx');
+    let rxRaw = (('rx' in spec && ownProperty.call(spec, 'rx') && (pickTmp = spec.rx) !== undefined) ? pickTmp : (inner != null && 'rx' in inner && ownProperty.call(inner, 'rx') && (pickTmp = inner.rx) !== undefined ? pickTmp : undefined));
     if (rxRaw === undefined && gradientSpec && gradientSpec.rx !== undefined) rxRaw = gradientSpec.rx;
-    let ryRaw = pickOwn(spec, inner, 'ry');
+    let ryRaw = (('ry' in spec && ownProperty.call(spec, 'ry') && (pickTmp = spec.ry) !== undefined) ? pickTmp : (inner != null && 'ry' in inner && ownProperty.call(inner, 'ry') && (pickTmp = inner.ry) !== undefined ? pickTmp : undefined));
     if (ryRaw === undefined && gradientSpec && gradientSpec.ry !== undefined) ryRaw = gradientSpec.ry;
     const specRadius = pickF_radius(spec, inner);
     let radius;
@@ -2246,19 +2247,19 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     // the other axis above, matching the historical scalar-radius path.
     const rx = Math.max(0.0001, finiteOr(rxRaw, finiteOr(slotRx, posSize[2] * 0.5)));
     const ry = Math.max(0.0001, finiteOr(ryRaw, finiteOr(slotRy, posSize[3] * 0.5)));
-    const centerRaw = pickOwn(spec, inner, 'center');
+    const centerRaw = (('center' in spec && ownProperty.call(spec, 'center') && (pickTmp = spec.center) !== undefined) ? pickTmp : (inner != null && 'center' in inner && ownProperty.call(inner, 'center') && (pickTmp = inner.center) !== undefined ? pickTmp : undefined));
     let cxRaw;
     let cyRaw;
     if (centerRaw && centerRaw.length >= 2) {
       cxRaw = centerRaw[0];
       cyRaw = centerRaw[1];
     } else {
-      cxRaw = pickOwn(spec, inner, 'centerX');
-      if (cxRaw === undefined) cxRaw = pickOwn(spec, inner, 'cx');
+      cxRaw = (('centerX' in spec && ownProperty.call(spec, 'centerX') && (pickTmp = spec.centerX) !== undefined) ? pickTmp : (inner != null && 'centerX' in inner && ownProperty.call(inner, 'centerX') && (pickTmp = inner.centerX) !== undefined ? pickTmp : undefined));
+      if (cxRaw === undefined) cxRaw = (('cx' in spec && ownProperty.call(spec, 'cx') && (pickTmp = spec.cx) !== undefined) ? pickTmp : (inner != null && 'cx' in inner && ownProperty.call(inner, 'cx') && (pickTmp = inner.cx) !== undefined ? pickTmp : undefined));
       if (cxRaw === undefined && gradientSpec) cxRaw = gradientSpec.centerX !== undefined ? gradientSpec.centerX : gradientSpec.cx;
       if (cxRaw === undefined) cxRaw = slotCx;
-      cyRaw = pickOwn(spec, inner, 'centerY');
-      if (cyRaw === undefined) cyRaw = pickOwn(spec, inner, 'cy');
+      cyRaw = (('centerY' in spec && ownProperty.call(spec, 'centerY') && (pickTmp = spec.centerY) !== undefined) ? pickTmp : (inner != null && 'centerY' in inner && ownProperty.call(inner, 'centerY') && (pickTmp = inner.centerY) !== undefined ? pickTmp : undefined));
+      if (cyRaw === undefined) cyRaw = (('cy' in spec && ownProperty.call(spec, 'cy') && (pickTmp = spec.cy) !== undefined) ? pickTmp : (inner != null && 'cy' in inner && ownProperty.call(inner, 'cy') && (pickTmp = inner.cy) !== undefined ? pickTmp : undefined));
       if (cyRaw === undefined && gradientSpec) cyRaw = gradientSpec.centerY !== undefined ? gradientSpec.centerY : gradientSpec.cy;
       if (cyRaw === undefined) cyRaw = slotCy;
     }
@@ -2302,9 +2303,9 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     }
     const geomSrc = gradientSpec && typeof gradientSpec === 'object' ? gradientSpec : null;
     const baseGeom = conicGeometryInto(geomSrc, posSize[2], posSize[3], CONIC_GEOM_SCRATCH);
-    let fromRaw = pickOwn(spec, inner, 'fromAngleDeg');
-    if (fromRaw === undefined) fromRaw = pickOwn(spec, inner, 'angleDeg');
-    if (fromRaw === undefined) fromRaw = pickOwn(spec, inner, 'angle');
+    let fromRaw = (('fromAngleDeg' in spec && ownProperty.call(spec, 'fromAngleDeg') && (pickTmp = spec.fromAngleDeg) !== undefined) ? pickTmp : (inner != null && 'fromAngleDeg' in inner && ownProperty.call(inner, 'fromAngleDeg') && (pickTmp = inner.fromAngleDeg) !== undefined ? pickTmp : undefined));
+    if (fromRaw === undefined) fromRaw = (('angleDeg' in spec && ownProperty.call(spec, 'angleDeg') && (pickTmp = spec.angleDeg) !== undefined) ? pickTmp : (inner != null && 'angleDeg' in inner && ownProperty.call(inner, 'angleDeg') && (pickTmp = inner.angleDeg) !== undefined ? pickTmp : undefined));
+    if (fromRaw === undefined) fromRaw = (('angle' in spec && ownProperty.call(spec, 'angle') && (pickTmp = spec.angle) !== undefined) ? pickTmp : (inner != null && 'angle' in inner && ownProperty.call(inner, 'angle') && (pickTmp = inner.angle) !== undefined ? pickTmp : undefined));
     if (fromRaw === undefined && geomSrc) {
       fromRaw = geomSrc.fromAngleDeg !== undefined ? geomSrc.fromAngleDeg
         : (geomSrc.angleDeg !== undefined ? geomSrc.angleDeg
@@ -2313,11 +2314,11 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     if (fromRaw === undefined && planShape && planExtra) fromRaw = planExtra[0];
     if (fromRaw === undefined && genericExtra) fromRaw = genericExtra[0];
     const fromAngleDeg = finiteOr(fromRaw, baseGeom.fromAngleDeg);
-    let cxRaw = pickOwn(spec, inner, 'centerX');
-    if (cxRaw === undefined) cxRaw = pickOwn(spec, inner, 'cx');
+    let cxRaw = (('centerX' in spec && ownProperty.call(spec, 'centerX') && (pickTmp = spec.centerX) !== undefined) ? pickTmp : (inner != null && 'centerX' in inner && ownProperty.call(inner, 'centerX') && (pickTmp = inner.centerX) !== undefined ? pickTmp : undefined));
+    if (cxRaw === undefined) cxRaw = (('cx' in spec && ownProperty.call(spec, 'cx') && (pickTmp = spec.cx) !== undefined) ? pickTmp : (inner != null && 'cx' in inner && ownProperty.call(inner, 'cx') && (pickTmp = inner.cx) !== undefined ? pickTmp : undefined));
     if (cxRaw === undefined) cxRaw = slotCx;
-    let cyRaw = pickOwn(spec, inner, 'centerY');
-    if (cyRaw === undefined) cyRaw = pickOwn(spec, inner, 'cy');
+    let cyRaw = (('centerY' in spec && ownProperty.call(spec, 'centerY') && (pickTmp = spec.centerY) !== undefined) ? pickTmp : (inner != null && 'centerY' in inner && ownProperty.call(inner, 'centerY') && (pickTmp = inner.centerY) !== undefined ? pickTmp : undefined));
+    if (cyRaw === undefined) cyRaw = (('cy' in spec && ownProperty.call(spec, 'cy') && (pickTmp = spec.cy) !== undefined) ? pickTmp : (inner != null && 'cy' in inner && ownProperty.call(inner, 'cy') && (pickTmp = inner.cy) !== undefined ? pickTmp : undefined));
     if (cyRaw === undefined) cyRaw = slotCy;
     const cx = cxRaw === undefined || cxRaw === null
       ? baseGeom.centerX
@@ -2351,8 +2352,8 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   const borderColorRaw = borderColorRawOuter !== undefined ? borderColorRawOuter : pickF_borderColor(spec, inner);
   let aBorderColor = borderColorRaw !== undefined ? parseColor(borderColorRaw) : [0, 0, 0, 0];
 
-  const clipRawOuter = pickOwn(spec, inner, 'aClipRect');
-  const clipRaw = clipRawOuter !== undefined ? clipRawOuter : pickOwn(spec, inner, 'clipRect');
+  const clipRawOuter = (('aClipRect' in spec && ownProperty.call(spec, 'aClipRect') && (pickTmp = spec.aClipRect) !== undefined) ? pickTmp : (inner != null && 'aClipRect' in inner && ownProperty.call(inner, 'aClipRect') && (pickTmp = inner.aClipRect) !== undefined ? pickTmp : undefined));
+  const clipRaw = clipRawOuter !== undefined ? clipRawOuter : (('clipRect' in spec && ownProperty.call(spec, 'clipRect') && (pickTmp = spec.clipRect) !== undefined) ? pickTmp : (inner != null && 'clipRect' in inner && ownProperty.call(inner, 'clipRect') && (pickTmp = inner.clipRect) !== undefined ? pickTmp : undefined));
   let aClipRect;
   if (clipRaw && typeof clipRaw.length !== 'number' && typeof clipRaw === 'object') {
     aClipRect = [
@@ -2398,7 +2399,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
         boxWidthRaw = tsBox.width !== undefined ? tsBox.width : tsBox.widthPx;
       } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; boxWidthRaw = undefined; }
     }
-    const flatWidth = pickOwn(spec, inner, 'strokeWidth');
+    const flatWidth = (('strokeWidth' in spec && ownProperty.call(spec, 'strokeWidth') && (pickTmp = spec.strokeWidth) !== undefined) ? pickTmp : (inner != null && 'strokeWidth' in inner && ownProperty.call(inner, 'strokeWidth') && (pickTmp = inner.strokeWidth) !== undefined ? pickTmp : undefined));
     // M923: stroke widths are CSS px. Accept px-suffixed strings ("1.6px")
     // via shadowLengthPx alongside plain numbers, exactly like
     // normalizeTextStrokeSpec, so the two readers can never disagree on
@@ -2410,7 +2411,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     const boxW = Number.isFinite(boxPx) && boxPx > 0 ? boxPx : 0;
     const strokeW = flatW > 0 ? flatW : boxW;
     if (strokeW > 0 && Number.isFinite(strokeW)) {
-      let strokeColorRaw = pickOwn(spec, inner, 'strokeColor');
+      let strokeColorRaw = (('strokeColor' in spec && ownProperty.call(spec, 'strokeColor') && (pickTmp = spec.strokeColor) !== undefined) ? pickTmp : (inner != null && 'strokeColor' in inner && ownProperty.call(inner, 'strokeColor') && (pickTmp = inner.strokeColor) !== undefined ? pickTmp : undefined));
       if (strokeColorRaw === undefined && tsBox) {
         try { strokeColorRaw = tsBox.color; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; strokeColorRaw = undefined; }
       }
@@ -2429,7 +2430,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       // shadow+stroke composition needs two instances (follow-up F1).
       const hasShadowFlag = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
       if (strokeColor && strokeColor[3] > 0 && !hasShadowFlag) {
-        let radiusRaw = pickOwn(spec, inner, 'sdfRadiusPx');
+        let radiusRaw = (('sdfRadiusPx' in spec && ownProperty.call(spec, 'sdfRadiusPx') && (pickTmp = spec.sdfRadiusPx) !== undefined) ? pickTmp : (inner != null && 'sdfRadiusPx' in inner && ownProperty.call(inner, 'sdfRadiusPx') && (pickTmp = inner.sdfRadiusPx) !== undefined ? pickTmp : undefined));
         if (radiusRaw === undefined && tsBox) {
           try { radiusRaw = tsBox.sdfRadiusPx; } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; radiusRaw = undefined; }
         }
@@ -2483,8 +2484,8 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     clipShapeRaw = null;
   }
   try {
-    clipSlotRaw = pickOwn(spec, inner, 'clipSlot');
-    if (clipSlotRaw === undefined) clipSlotRaw = pickOwn(spec, inner, 'clipHandle');
+    clipSlotRaw = (('clipSlot' in spec && ownProperty.call(spec, 'clipSlot') && (pickTmp = spec.clipSlot) !== undefined) ? pickTmp : (inner != null && 'clipSlot' in inner && ownProperty.call(inner, 'clipSlot') && (pickTmp = inner.clipSlot) !== undefined ? pickTmp : undefined));
+    if (clipSlotRaw === undefined) clipSlotRaw = (('clipHandle' in spec && ownProperty.call(spec, 'clipHandle') && (pickTmp = spec.clipHandle) !== undefined) ? pickTmp : (inner != null && 'clipHandle' in inner && ownProperty.call(inner, 'clipHandle') && (pickTmp = inner.clipHandle) !== undefined ? pickTmp : undefined));
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     clipSlotRaw = undefined;
@@ -2518,7 +2519,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       const tgOuter = hasOwn(spec, 'textGradient') && spec.textGradient !== undefined ? spec.textGradient : undefined;
       const tgInner = inner && typeof inner === 'object' && hasOwn(inner, 'textGradient') ? inner.textGradient : undefined;
       gradNorm = normalizeGlyphGradientSpec(tgOuter !== undefined ? tgOuter : tgInner);
-      const frameOuter = pickOwn(spec, inner, 'textGradientFrame');
+      const frameOuter = (('textGradientFrame' in spec && ownProperty.call(spec, 'textGradientFrame') && (pickTmp = spec.textGradientFrame) !== undefined) ? pickTmp : (inner != null && 'textGradientFrame' in inner && ownProperty.call(inner, 'textGradientFrame') && (pickTmp = inner.textGradientFrame) !== undefined ? pickTmp : undefined));
       const frameObj = frameOuter !== undefined && frameOuter !== null ? frameOuter : null;
       if (frameObj && typeof frameObj === 'object' && typeof frameObj.length === 'number' && frameObj.length >= 4) {
         gradFrame = [finiteOr(frameObj[0], NaN), finiteOr(frameObj[1], NaN), finiteOr(frameObj[2], NaN), finiteOr(frameObj[3], NaN)];
@@ -2540,10 +2541,10 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       if (geom) {
         let stopBase = 0;
         let stopCount = 0;
-        const explicitBase = pickOwn(spec, inner, 'glyphGradientStopBase');
+        const explicitBase = (('glyphGradientStopBase' in spec && ownProperty.call(spec, 'glyphGradientStopBase') && (pickTmp = spec.glyphGradientStopBase) !== undefined) ? pickTmp : (inner != null && 'glyphGradientStopBase' in inner && ownProperty.call(inner, 'glyphGradientStopBase') && (pickTmp = inner.glyphGradientStopBase) !== undefined ? pickTmp : undefined));
         if (explicitBase !== undefined && Number.isFinite(finiteOr(explicitBase, NaN))) {
           stopBase = Math.max(0, Math.round(finiteOr(explicitBase, 0)));
-          const explicitCount = pickOwn(spec, inner, 'glyphGradientStopCount');
+          const explicitCount = (('glyphGradientStopCount' in spec && ownProperty.call(spec, 'glyphGradientStopCount') && (pickTmp = spec.glyphGradientStopCount) !== undefined) ? pickTmp : (inner != null && 'glyphGradientStopCount' in inner && ownProperty.call(inner, 'glyphGradientStopCount') && (pickTmp = inner.glyphGradientStopCount) !== undefined ? pickTmp : undefined));
           stopCount = explicitCount !== undefined
             ? Math.min(Math.max(0, Math.round(finiteOr(explicitCount, 0))), GRADIENT_TABLE_LAYOUT.MAX_STOPS)
             : Math.min(gradNorm.stops.length, GRADIENT_TABLE_LAYOUT.MAX_STOPS);
@@ -2651,7 +2652,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   let texPageRaw = texPageOuter;
   if (texPageRaw === undefined) {
     texPageRaw = pickOwn(spec, inner, 'texturePage');
-    if (texPageRaw === undefined) texPageRaw = pickOwn(spec, inner, 'page');
+    if (texPageRaw === undefined) texPageRaw = (('page' in spec && ownProperty.call(spec, 'page') && (pickTmp = spec.page) !== undefined) ? pickTmp : (inner != null && 'page' in inner && ownProperty.call(inner, 'page') && (pickTmp = inner.page) !== undefined ? pickTmp : undefined));
   }
   const texPage = Math.max(0, Math.round(finiteOr(
     texPageRaw,
