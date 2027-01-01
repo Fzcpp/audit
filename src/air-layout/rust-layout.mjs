@@ -5578,6 +5578,10 @@ export function createRustLayout(options = {}) {
         const src = meta[row].words;
         const textWords = buildDefaultWords();
         textWords[V2W.DISPLAY] = enumCodeOf(STYLE_V2_ENUM.display, 'inline-block');
+        // `text-indent` is deliberately not inherited by the anonymous text row:
+        // the containing block already applies its first-line indent to this
+        // inline-block item, so copying it into the row's own style would
+        // subtract the indent a second time from the row's wrap budget.
         for (const w of [
           V2W.FONT_SIZE_KIND, V2W.FONT_SIZE_VALUE,
           V2W.LINE_HEIGHT_KIND, V2W.LINE_HEIGHT_VALUE,
