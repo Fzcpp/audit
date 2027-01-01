@@ -309,14 +309,16 @@ test('M475 default minify: real engine bundle is minified deterministically with
   // side-tables-core in graph; rust-layout reaches ust1-codec, which pulls the
   // side-table validate + codec modules into the graph; the facade + schema
   // stay out):
-  // M448 re-pin against the current base build output: 123 loaded modules /
-  // 1 pure-barrel-only pruned / 122 bundled. The air-contracts/index.mjs
-  // barrel and its pruned-only validate.mjs leaf left the graph when M426
-  // deleted the barrel and repointed importers to concrete modules (M409 was
-  // 117/3/114; SRLAST was 125/2/123).
-  assert.equal(mini.loadedModuleCount, 123);
+  // M560 re-pin against the current base build output: 124 loaded modules /
+  // 1 pure-barrel-only pruned / 123 bundled. src/air-svg/sgp1-reader.mjs
+  // joined the closure when M522 wired the SGP1 paint stream into
+  // kernel-resolver + svg1-packer (a legitimate new decoder module, not a
+  // retired legacy one). Prior M448 pin was 123 loaded / 1 pruned / 122
+  // bundled after M426 deleted the air-contracts/index.mjs barrel and its
+  // pruned-only validate.mjs leaf (M409 was 117/3/114; SRLAST was 125/2/123).
+  assert.equal(mini.loadedModuleCount, 124);
   assert.equal(mini.prunedModuleCount, 1);
-  assert.equal(mini.moduleCount, 122);
+  assert.equal(mini.moduleCount, 123);
   assert.deepEqual(mini.downgrades, raw.downgrades);
   assert.deepEqual(mini.modules, raw.modules);
 
