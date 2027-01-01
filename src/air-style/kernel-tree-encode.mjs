@@ -58,6 +58,22 @@ const HOVER_KEYWORDS = new Set(['hover', 'none']);
 
 const PROPERTY_ALIASES = Object.freeze({ 'word-wrap': 'overflow-wrap' });
 
+const SHARED_TREE_WRITER = new ByteWriter(1024);
+let sharedTreeWriterBusy = false;
+
+function acquireTreeWriter(minCapacity) {
+  if (sharedTreeWriterBusy) return new ByteWriter(minCapacity);
+  sharedTreeWriterBusy = true;
+  const writer = SHARED_TREE_WRITER;
+  writer.length = 0;
+  if (minCapacity > writer.buffer.length) writer.ensure(minCapacity);
+  return writer;
+}
+
+function releaseTreeWriter(writer) {
+  if (writer === SHARED_TREE_WRITER) sharedTreeWriterBusy = false;
+}
+
 function treeError(message, details = {}) {
   const error = new RangeError(`kernel-tree-encode: ${message}`);
   error.details = Object.freeze({ ...details });
@@ -785,82 +801,86 @@ export function encodeTreeV2(root, options = {}) {
     | (safeArea !== null ? TREE_FLAG_SAFE_AREA_INSETS : 0)
     | (mediaBlock !== null ? TREE_FLAG_MEDIA_CONTEXT : 0);
   const { entries, pseudoEntries } = collectTreeEntries(root, opts);
-  const writer = new ByteWriter(64 + (entries.length + pseudoEntries.length) * 64);
-  writer.ascii(TREE_MAGIC);
-  writer.u32(TREE_VERSION);
-  writer.u32(entries.length + pseudoEntries.length);
-  writer.f64(viewport.width || 0);
-  writer.f64(viewport.height || 0);
-  writer.f64(defaultFontSize);
-  writer.u32(flags);
-  if (safeArea !== null) {
-    for (const inset of safeArea) writer.f64(inset);
+  const writer = acquireTreeWriter(64 + (entries.length + pseudoEntries.length) * 64);
+  try {
+    writer.ascii(TREE_MAGIC);
+    writer.u32(TREE_VERSION);
+    writer.u32(entries.length + pseudoEntries.length);
+    writer.f64(viewport.width || 0);
+    writer.f64(viewport.height || 0);
+    writer.f64(defaultFontSize);
+    writer.u32(flags);
+    if (safeArea !== null) {
+      for (const inset of safeArea) writer.f64(inset);
+    }
+    if (mediaBlock !== null) {
+      writer.u32(mediaBlock.pointer);
+      writer.u32(mediaBlock.hover);
+      writer.u32(mediaBlock.anyPointer);
+      writer.u32(mediaBlock.anyHover);
+      writer.u32(mediaBlock.reducedMotion);
+      writer.u32(mediaBlock.pseudoBits);
+      writer.f64(mediaBlock.aspectRatio);
+    }
+    for (const entry of entries) {
+      const { node, parentIndex, kind, isElement } = entry;
+      writer.i32(parentIndex);
+      writer.u8(kind);
+      let nodeFlags = 0;
+      if (isElement) {
+        if (node.disabled === true) nodeFlags |= 1;
+        if (node.checked === true) nodeFlags |= 2;
+      }
+      const text = nodeTextOf(node);
+      const hasChildren = Array.isArray(node.childNodes) && node.childNodes.length > 0;
+      if (kind === KIND_TEXT) {
+        if (text.length > 0) nodeFlags |= 4;
+      } else if (!hasChildren && text.length > 0) {
+        nodeFlags |= 4;
+      }
+      writer.u32(nodeFlags);
+      let pseudoBits = 0;
+      if (nodePseudoSource !== null) {
+        pseudoBits = pseudoBitsFromNames(resolvePseudoStates(nodePseudoSource, node), false, 'nodePseudoStates');
+      } else if (isElement && !hasExplicitPseudoSource) {
+        // Default per-node source: test-harness `__pseudoStates` fixtures or the
+        // production VirtualDocument `_pseudo` Set. An explicit pseudoStates
+        // source replaces the node-level store, matching the JS resolver.
+        const names = defaultNodePseudoNames(node);
+        if (names !== null) pseudoBits = pseudoBitsFromNames(names, false, 'pseudoStates');
+      }
+      writer.u32(pseudoBits);
+      writer.string(typeof node.tagName === 'string' ? node.tagName : '');
+      writer.string(typeof node.id === 'string' ? node.id : '');
+      writer.string(typeof node.className === 'string' ? node.className : '');
+      const attrEntries = readAttributeEntries(node);
+      writer.u32(attrEntries.length);
+      for (const [key, value] of attrEntries) {
+        writer.string(key);
+        writer.string(value);
+      }
+      const inline = collectInlineDeclarations(node);
+      writer.u32(inline.length);
+      for (const [prop, value, important] of inline) {
+        writer.string(prop);
+        writer.string(value);
+        writer.u8(important ? 1 : 0);
+      }
+    }
+    for (const pseudo of pseudoEntries) {
+      writer.i32(pseudo.originIndex);
+      writer.u8(KIND_PSEUDO);
+      writer.u32(0);
+      writer.u32(0);
+      writer.string('');
+      writer.string('');
+      writer.string('');
+      writer.u32(0);
+      writer.u32(0);
+      writer.string(pseudo.pseudo);
+    }
+    return writer.toUint8Array();
+  } finally {
+    releaseTreeWriter(writer);
   }
-  if (mediaBlock !== null) {
-    writer.u32(mediaBlock.pointer);
-    writer.u32(mediaBlock.hover);
-    writer.u32(mediaBlock.anyPointer);
-    writer.u32(mediaBlock.anyHover);
-    writer.u32(mediaBlock.reducedMotion);
-    writer.u32(mediaBlock.pseudoBits);
-    writer.f64(mediaBlock.aspectRatio);
-  }
-  for (const entry of entries) {
-    const { node, parentIndex, kind, isElement } = entry;
-    writer.i32(parentIndex);
-    writer.u8(kind);
-    let nodeFlags = 0;
-    if (isElement) {
-      if (node.disabled === true) nodeFlags |= 1;
-      if (node.checked === true) nodeFlags |= 2;
-    }
-    const text = nodeTextOf(node);
-    const hasChildren = Array.isArray(node.childNodes) && node.childNodes.length > 0;
-    if (kind === KIND_TEXT) {
-      if (text.length > 0) nodeFlags |= 4;
-    } else if (!hasChildren && text.length > 0) {
-      nodeFlags |= 4;
-    }
-    writer.u32(nodeFlags);
-    let pseudoBits = 0;
-    if (nodePseudoSource !== null) {
-      pseudoBits = pseudoBitsFromNames(resolvePseudoStates(nodePseudoSource, node), false, 'nodePseudoStates');
-    } else if (isElement && !hasExplicitPseudoSource) {
-      // Default per-node source: test-harness `__pseudoStates` fixtures or the
-      // production VirtualDocument `_pseudo` Set. An explicit pseudoStates
-      // source replaces the node-level store, matching the JS resolver.
-      const names = defaultNodePseudoNames(node);
-      if (names !== null) pseudoBits = pseudoBitsFromNames(names, false, 'pseudoStates');
-    }
-    writer.u32(pseudoBits);
-    writer.string(typeof node.tagName === 'string' ? node.tagName : '');
-    writer.string(typeof node.id === 'string' ? node.id : '');
-    writer.string(typeof node.className === 'string' ? node.className : '');
-    const attrEntries = readAttributeEntries(node);
-    writer.u32(attrEntries.length);
-    for (const [key, value] of attrEntries) {
-      writer.string(key);
-      writer.string(value);
-    }
-    const inline = collectInlineDeclarations(node);
-    writer.u32(inline.length);
-    for (const [prop, value, important] of inline) {
-      writer.string(prop);
-      writer.string(value);
-      writer.u8(important ? 1 : 0);
-    }
-  }
-  for (const pseudo of pseudoEntries) {
-    writer.i32(pseudo.originIndex);
-    writer.u8(KIND_PSEUDO);
-    writer.u32(0);
-    writer.u32(0);
-    writer.string('');
-    writer.string('');
-    writer.string('');
-    writer.u32(0);
-    writer.u32(0);
-    writer.string(pseudo.pseudo);
-  }
-  return writer.toUint8Array();
 }
