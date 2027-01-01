@@ -3048,6 +3048,10 @@ export function createAir1RuntimeAssembly(options = {}) {
     // original method is restored on dispose().
     originalLayoutTree = layoutEngine.layoutTree;
     originalLayoutPseudos = typeof layoutEngine.layoutPseudos === 'function' ? layoutEngine.layoutPseudos : null;
+    // Stable per-assembly side-table providers: hoisted so each layout pass
+    // reuses one closure instead of allocating a fresh arrow per call.
+    const resolverSideTablesProvider = () => resolverSideTablesView(styleResolver);
+    const userSideTablesProvider = () => withResolverTransformTable(userLayoutOptions.getSideTables(), styleResolver);
     wrappedLayoutTree = function wrappedLayoutTreeCall(rootNode, ctx) {
       assertLayoutReadyForFrame();
       assertFontReadyForFrame();
@@ -3085,15 +3089,14 @@ export function createAir1RuntimeAssembly(options = {}) {
       try {
         if (callContext.sideTables === undefined && typeof callContext.getSideTables !== 'function') {
           if (typeof userLayoutOptions.getSideTables === 'function') {
-            const userGet = userLayoutOptions.getSideTables;
-            callContext.getSideTables = () => withResolverTransformTable(userGet(), styleResolver);
+            callContext.getSideTables = userSideTablesProvider;
           } else if (userLayoutOptions.sideTables !== undefined) {
             const userTables = typeof userLayoutOptions.sideTables === 'function'
               ? userLayoutOptions.sideTables()
               : userLayoutOptions.sideTables;
             callContext.sideTables = withResolverTransformTable(userTables, styleResolver);
           } else {
-            callContext.getSideTables = () => resolverSideTablesView(styleResolver);
+            callContext.getSideTables = resolverSideTablesProvider;
           }
         } else if (callContext.sideTables && typeof callContext.sideTables === 'object') {
           callContext.sideTables = withResolverTransformTable(callContext.sideTables, styleResolver);
@@ -3107,8 +3110,9 @@ export function createAir1RuntimeAssembly(options = {}) {
       }
       const layoutResult = originalLayoutTree.call(layoutEngine, rootNode, callContext);
       // Mirror the effective layout pseudo hooks (per-call > user layoutOptions > engine defaults)
-      // so painted pseudo descriptors use the same style/content source as layout.
-      const pseudoHooks = {};
+      // so painted pseudo descriptors use the same style/content source as layout. The hooks
+      // object is only materialized when at least one pseudo hook is a function (no allocation
+      // on the common element-only path).
       const effectivePseudoStyle = callContext.getPseudoStyle
         || userLayoutOptions.getPseudoStyle
         || layoutEngineOptions.getPseudoStyle;
@@ -3118,10 +3122,16 @@ export function createAir1RuntimeAssembly(options = {}) {
       const effectivePseudoContent = callContext.getPseudoContent
         || userLayoutOptions.getPseudoContent
         || layoutEngineOptions.getPseudoContent;
-      if (typeof effectivePseudoStyle === 'function') pseudoHooks.getPseudoStyle = effectivePseudoStyle;
-      if (typeof effectivePseudoBox === 'function') pseudoHooks.getPseudoBox = effectivePseudoBox;
-      if (typeof effectivePseudoContent === 'function') pseudoHooks.getPseudoContent = effectivePseudoContent;
-      const mergedPseudoHooks = Object.keys(pseudoHooks).length > 0 ? pseudoHooks : null;
+      const hasPseudoStyle = typeof effectivePseudoStyle === 'function';
+      const hasPseudoBox = typeof effectivePseudoBox === 'function';
+      const hasPseudoContent = typeof effectivePseudoContent === 'function';
+      let mergedPseudoHooks = null;
+      if (hasPseudoStyle || hasPseudoBox || hasPseudoContent) {
+        mergedPseudoHooks = {};
+        if (hasPseudoStyle) mergedPseudoHooks.getPseudoStyle = effectivePseudoStyle;
+        if (hasPseudoBox) mergedPseudoHooks.getPseudoBox = effectivePseudoBox;
+        if (hasPseudoContent) mergedPseudoHooks.getPseudoContent = effectivePseudoContent;
+      }
       syncPseudoElements(rootNode, callContext, layoutResult, mergedPseudoHooks);
       return layoutResult;
     };
