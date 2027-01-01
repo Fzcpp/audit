@@ -19,7 +19,7 @@ function stripComments(text) {
 
 test('air-runtime source has the expected module files and keeps LF line endings', () => {
   const files = readdirSync(SRC_DIR).filter((f) => f.endsWith('.mjs')).sort();
-  assert.deepEqual(files, ['anim-kernel-adapter.mjs', 'diagnostics.mjs', 'host-animation-sampler.mjs', 'index.mjs', 'render-anomaly-probe.mjs', 'render-plan-anim-records.mjs', 'render-plan-base.mjs', 'render-plan-core.mjs', 'render-plan-pack.mjs', 'render-plan-pseudo.mjs', 'render-plan-style.mjs', 'render-plan-view.mjs', 'runtime.mjs', 'scheduler.mjs', 'style-record-v2-normalize.mjs']);
+  assert.deepEqual(files, ['anim-kernel-adapter.mjs', 'diagnostics.mjs', 'host-animation-sampler.mjs', 'render-anomaly-probe.mjs', 'render-plan-anim-records.mjs', 'render-plan-base.mjs', 'render-plan-core.mjs', 'render-plan-pack.mjs', 'render-plan-pseudo.mjs', 'render-plan-style.mjs', 'render-plan-view.mjs', 'runtime.mjs', 'scheduler.mjs', 'style-record-v2-normalize.mjs']);
   for (const file of files) {
     const raw = readSource(file);
     assert.equal(raw.includes('\r'), false, `${file} must use LF line endings`);
@@ -58,7 +58,6 @@ test('air-runtime source reuses air-contracts constants/helpers instead of redef
   const runtime = readSource('runtime.mjs');
   const diagnostics = readSource('diagnostics.mjs');
   const scheduler = readSource('scheduler.mjs');
-  const index = readSource('index.mjs');
 
   assert.match(renderPlanCore, /from '\.\.\/air-contracts\/style-contract\.mjs'/);
   assert.match(renderPlanCore, /from '\.\.\/air-contracts\/abi\.mjs'/);
@@ -79,18 +78,9 @@ test('air-runtime source reuses air-contracts constants/helpers instead of redef
   assert.match(diagnostics, /\bTIMING_REQUIRED_FIELDS\b/);
   assert.doesNotMatch(stripComments(diagnostics), /air-native/, 'engine tag must come from the contract constant');
   assert.match(scheduler, /export function createFrameScheduler/);
-  assert.doesNotMatch(index, /export \* from '\.\/render-plan\.mjs'/, 'M482: render-plan.mjs is retired from src');
-  assert.match(index, /export \* from '\.\/render-plan-base\.mjs'/);
-  assert.match(index, /export \* from '\.\/render-plan-style\.mjs'/);
-  assert.match(index, /export \* from '\.\/render-plan-pack\.mjs'/);
-  assert.match(index, /export \* from '\.\/render-plan-pseudo\.mjs'/);
-  assert.match(index, /export \* from '\.\/render-plan-view\.mjs'/);
-  assert.match(index, /export \* from '\.\/render-plan-anim-records\.mjs'/);
-  assert.doesNotMatch(index, /render-plan-kernel\.mjs/);
-  assert.match(index, /export \* from '\.\/render-plan-core\.mjs'/);
-  assert.match(index, /export \* from '\.\/diagnostics\.mjs'/);
-  assert.match(index, /export \* from '\.\/scheduler\.mjs'/);
-  assert.match(index, /export \* from '\.\/runtime\.mjs'/);
+  assert.equal(readdirSync(SRC_DIR).includes('index.mjs'), false, 'M386: the test-only index.mjs barrel must stay deleted');
+  assert.doesNotMatch(runtime, /from '\.\/render-plan\.mjs'/, 'M482: render-plan.mjs is retired from src');
+  assert.doesNotMatch(runtime, /from '\.\/index\.mjs'/, 'M386: runtime.mjs must not import the deleted index barrel');
 });
 
 test('runtime.mjs render-plan kernel-mode graph: core adapter import contract (no legacy kernel module / bridge)', () => {
@@ -136,7 +126,6 @@ test('render-plan production sampling routes through the anim kernel adapter; JS
   // render-plan-core.mjs and the sampler module is render-plan-anim-records.mjs.
   const renderPlanCoreSrc = readSource('render-plan-core.mjs');
   const runtime = readSource('runtime.mjs');
-  const index = readSource('index.mjs');
   const animRecords = readSource('render-plan-anim-records.mjs');
   const adapter = readSource('anim-kernel-adapter.mjs');
   assert.match(renderPlanCoreSrc, /from '\.\/anim-kernel-adapter\.mjs'/);
@@ -153,7 +142,7 @@ test('render-plan production sampling routes through the anim kernel adapter; JS
   assert.doesNotMatch(runtime, /\bsampleAnimatedStyle\s*\(/);
   assert.match(animRecords, /export function createTransitionRegistryOracle\b/);
   assert.match(animRecords, /export function createTransitionRegistry\b/);
-  assert.match(index, /export \* from '\.\/render-plan-anim-records\.mjs'/);
+  assert.equal(readdirSync(SRC_DIR).includes('index.mjs'), false, 'M386: the test-only index.mjs barrel must stay deleted');
   assert.match(adapter, /from '\.\.\/air-kernel-core\/capability-router\.mjs'/);
   assert.match(adapter, /from '\.\.\/air-kernel-core\/core-loader\.mjs'/);
   assert.match(adapter, /ANIM_KERNEL_CAPABILITY/);
@@ -182,6 +171,7 @@ test('air-runtime test files are pure Node with no third-party imports', () => {
         || spec.startsWith('../../src/air-assembly/')
         || spec.startsWith('./oracle/')
         || spec.startsWith('../air-contracts/oracle/')
+        || spec.startsWith('../air-style/oracle/')
         || spec === '../air-style/helpers/kernel-test-harness.mjs'
         || spec.startsWith('../../tools/wx-ir-audit/');
       assert.ok(ok, `${file} imports disallowed module ${spec}`);

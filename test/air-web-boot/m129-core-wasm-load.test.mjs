@@ -22,7 +22,7 @@ import {
 } from '../../src/air-kernel-core/core-loader.mjs';
 import { createFontShaper } from '../../src/air-font/font-shaper.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
-import { isRenderPlanCoreAdapter } from '../../src/air-runtime/index.mjs';
+import { isRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';
 import {
   clearDefaultLayoutWasmExports,
   setDefaultLayoutWasmSource,
@@ -129,19 +129,6 @@ function stubBoot(extra = {}) {
     fetchText: extra.fetchText,
     fetchBytes: extra.fetchBytes,
     ...(extra.input || {}),
-  });
-  return { boot, stubAssembly };
-}
-
-function makeStubBootWithRenderPlanMode(value) {
-  const stubAssembly = createStubAssemblyFactory();
-  const boot = createAirGameBoot({
-    env: createFakeEnv().env,
-    options: {
-      html: SIMPLE_HTML,
-      deps: { createAssembly: stubAssembly },
-      renderPlanMode: value,
-    },
   });
   return { boot, stubAssembly };
 }
@@ -445,14 +432,13 @@ test('M129 real core-loader rejects a module missing the ABI v5 export surface a
   }
 });
 
-test('M129 boot forwards renderPlanCore / renderPlanKernel and ignores legacy render-plan mode key (kernel-only)', async () => {
+test('M129 boot forwards renderPlanCore / renderPlanKernel on kernel-only path', async () => {
   const adapter = { __m129CoreAdapter: true };
   const prebuiltCore = { __m129CoreBinding: true };
   const { boot, stubAssembly } = stubBoot({
     options: {
       renderPlanCore: prebuiltCore,
       renderPlanKernel: adapter,
-      renderPlanMode: 'kernel',
     },
   });
   try {
@@ -460,24 +446,29 @@ test('M129 boot forwards renderPlanCore / renderPlanKernel and ignores legacy re
     const record = stubAssembly.instances[0].record;
     assert.equal(record.options.renderPlanCore, prebuiltCore);
     assert.equal(record.options.renderPlanKernel, adapter);
-    assert.equal('renderPlanMode' in record.options, false, 'legacy render-plan mode key is ignored, never forwarded');
   } finally {
     boot.dispose();
   }
 
-  // Terminal contract: legacy 'js' is an ignored extra property — the factory
-  // constructs and the pure kernel path still runs.
-  const legacyJs = ['j', 's'].join('');
-  const legacyBoot = makeStubBootWithRenderPlanMode(legacyJs);
-  try {
-    await legacyBoot.boot.init();
-    const record = legacyBoot.stubAssembly.instances[0].record;
-    assert.equal('renderPlanMode' in record.options, false, 'legacy render-plan mode key js ignored');
-    assert.equal(legacyBoot.boot.getDiagnostics().state, 'ready', 'boot still initializes on the kernel path');
-    const frame = legacyBoot.boot.render(16);
-    assert.equal(frame.rendered, true, 'kernel frame renders despite the legacy option key');
-  } finally {
-    legacyBoot.boot.dispose();
+  // M346 terminal contract: the retired render-plan mode key fails closed
+  // instead of being ignored or forwarded.
+  for (const value of ['kernel', ['j', 's'].join('')]) {
+    assert.throws(
+      () => createAirGameBoot({
+        env: createFakeEnv().env,
+        options: {
+          html: SIMPLE_HTML,
+          deps: { createAssembly: createStubAssemblyFactory() },
+          renderPlanMode: value,
+        },
+      }),
+      (err) => {
+        assert.equal(err.code, CODES.INVALID_OPTIONS);
+        assert.match(err.message, /renderPlanMode/);
+        return true;
+      },
+      `legacy renderPlanMode ${JSON.stringify(value)} must fail closed`,
+    );
   }
 });
 

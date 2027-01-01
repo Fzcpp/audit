@@ -49,7 +49,7 @@ import {
   resolveClipPathForBox,
   resolveClipPathString,
 } from '../../src/air-assembly/clip-path.mjs';
-import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/index.mjs';
+import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { bakeCssTextsToPrecompiled } from '../../tools/air-compiler/bake-rules.mjs';
 import {

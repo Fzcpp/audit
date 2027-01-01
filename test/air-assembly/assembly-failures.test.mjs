@@ -7,12 +7,16 @@ import path from 'node:path';
 import { validateDiagnosticsSnapshot } from '../../src/air-contracts/diagnostics-contract.mjs';
 import { createBrowserHost } from '../../src/air-platform/browser-host.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
-import {
-  browserBootstrapAir1,
-  AIR_ASSEMBLY_ERROR,
-  parseCssTextToRules,
-} from '../../src/air-assembly/index.mjs';
-import * as airAssembly from '../../src/air-assembly/index.mjs';
+import { browserBootstrapAir1 } from '../../src/air-assembly/browser-bootstrap.mjs';
+import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
+import { parseCssTextToRules } from '../../src/air-assembly/css-text.mjs';
+import * as assemblyErrors from '../../src/air-assembly/errors.mjs';
+import * as assemblyModule from '../../src/air-assembly/assembly.mjs';
+import * as cssTextModule from '../../src/air-assembly/css-text.mjs';
+import * as browserBootstrapModule from '../../src/air-assembly/browser-bootstrap.mjs';
+import * as fontEngineModule from '../../src/air-assembly/font-engine.mjs';
+import * as texturePipelineModule from '../../src/air-assembly/texture-pipeline.mjs';
+import * as platformViewModule from '../../src/air-assembly/platform-view.mjs';
 import {
   createAir1RuntimeAssembly,
   createFakePlatform,
@@ -320,20 +324,20 @@ test('browserBootstrapAir1 accepts a prebuilt host without env and exposes host/
   }
 });
 
-test('index.mjs re-exports the assembly surface and CSS parser handles usable rules', () => {
-  assert.equal(typeof airAssembly.createAir1RuntimeAssembly, 'function');
-  assert.equal(typeof airAssembly.browserBootstrapAir1, 'function');
-  assert.equal(typeof airAssembly.createAssemblyFontEngine, 'function');
-  assert.equal(typeof airAssembly.createAssemblyTexturePipeline, 'function');
-  assert.equal(typeof airAssembly.createPlatformView, 'function');
-  assert.equal(typeof airAssembly.resolveViewportOption, 'function');
-  assert.equal(typeof airAssembly.parseCssTextToRules, 'function');
-  assert.equal('compileCssTextsToRules' in airAssembly, false, 'runtime CSS text compiler removed');
-  assert.equal(typeof airAssembly.decodePrecompiledRules, 'function');
-  assert.equal(typeof airAssembly.normalizePrecompiledRulesOption, 'function');
-  assert.equal(typeof airAssembly.collectStyleTexts, 'function');
-  assert.equal(typeof airAssembly.AIR_ASSEMBLY_ERROR, 'object');
-  assert.ok(Array.isArray(airAssembly.BASE_HIDE_RULES));
+test('concrete assembly modules export the assembly surface and CSS parser handles usable rules', () => {
+  assert.equal(typeof assemblyModule.createAir1RuntimeAssembly, 'function');
+  assert.equal(typeof browserBootstrapModule.browserBootstrapAir1, 'function');
+  assert.equal(typeof fontEngineModule.createAssemblyFontEngine, 'function');
+  assert.equal(typeof texturePipelineModule.createAssemblyTexturePipeline, 'function');
+  assert.equal(typeof platformViewModule.createPlatformView, 'function');
+  assert.equal(typeof platformViewModule.resolveViewportOption, 'function');
+  assert.equal(typeof cssTextModule.parseCssTextToRules, 'function');
+  assert.equal('compileCssTextsToRules' in cssTextModule, false, 'runtime CSS text compiler removed');
+  assert.equal(typeof assemblyModule.decodePrecompiledRules, 'function');
+  assert.equal(typeof assemblyModule.normalizePrecompiledRulesOption, 'function');
+  assert.equal(typeof cssTextModule.collectStyleTexts, 'function');
+  assert.equal(typeof assemblyErrors.AIR_ASSEMBLY_ERROR, 'object');
+  assert.ok(Array.isArray(cssTextModule.BASE_HIDE_RULES));
   const parsed = parseCssTextToRules('/* c */ .a, #b { color: red !important; width: 10px; } @font-face { font-family: X; src: url(x); }');
   assert.equal(parsed.rules.length, 1);
   assert.equal(parsed.rules[0].selector, '.a, #b');
@@ -395,7 +399,6 @@ test('air-assembly source hygiene: expected modules, LF, no node imports, no DOM
     'css-text.mjs',
     'errors.mjs',
     'font-engine.mjs',
-    'index.mjs',
     'platform-view.mjs',
     'texture-pipeline.mjs',
   ];
@@ -436,9 +439,19 @@ test('air-assembly source hygiene: expected modules, LF, no node imports, no DOM
       assert.ok(spec.startsWith('./') || spec.startsWith('../'), `${file} has non-relative import ${spec}`);
     }
   }
-  const index = readFileSync(path.join(srcDir, 'index.mjs'), 'utf8');
-  for (const mod of ['errors', 'platform-view', 'css-text', 'font-engine', 'texture-pipeline', 'assembly', 'browser-bootstrap']) {
-    assert.match(index, new RegExp(`export \\* from '\\./${mod}\\.mjs'`), `index must re-export ${mod}`);
+  assert.equal(files.includes('index.mjs'), false, 'the test-only index.mjs barrel must stay deleted');
+  const assemblySource = readFileSync(path.join(srcDir, 'assembly.mjs'), 'utf8');
+  assert.match(assemblySource, /export function createAir1RuntimeAssembly\b/, 'assembly.mjs defines the runtime factory');
+  const bootstrapSource = readFileSync(path.join(srcDir, 'browser-bootstrap.mjs'), 'utf8');
+  assert.match(bootstrapSource, /export function browserBootstrapAir1\b/, 'browser-bootstrap.mjs defines the browser entry');
+  const errorsSource = readFileSync(path.join(srcDir, 'errors.mjs'), 'utf8');
+  assert.match(errorsSource, /export const AIR_ASSEMBLY_ERROR\b/, 'errors.mjs defines the error table');
+  const cssTextSource = readFileSync(path.join(srcDir, 'css-text.mjs'), 'utf8');
+  assert.match(cssTextSource, /export function parseCssTextToRules\b/, 'css-text.mjs defines the CSS parser');
+  for (const file of files) {
+    const raw = readFileSync(path.join(srcDir, file), 'utf8');
+    assert.doesNotMatch(raw, /from '\.\/render-plan\.mjs'/, `${file} must not resurrect the retired render-plan module`);
+    assert.doesNotMatch(raw, /from '\.\/index\.mjs'/, `${file} must not import the deleted index barrel`);
   }
 });
 

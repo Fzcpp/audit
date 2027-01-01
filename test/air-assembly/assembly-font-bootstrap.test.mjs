@@ -4,9 +4,9 @@ import fs from 'node:fs';
 
 import { validateDiagnosticsSnapshot } from '../../src/air-contracts/diagnostics-contract.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
-import {
-  AIR_ASSEMBLY_ERROR, createAssemblyFontEngine,
-  browserBootstrapAir1 as realBrowserBootstrapAir1 } from '../../src/air-assembly/index.mjs';
+import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
+import { createAssemblyFontEngine } from '../../src/air-assembly/font-engine.mjs';
+import { browserBootstrapAir1 as realBrowserBootstrapAir1 } from '../../src/air-assembly/browser-bootstrap.mjs';
 import { createAir1RuntimeAssembly as realCreateAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';

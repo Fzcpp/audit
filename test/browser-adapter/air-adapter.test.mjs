@@ -27,7 +27,7 @@ import {
   resolveAdapterWasmUrls,
   wrapAdapterHost,
 } from '../../tools/browser-adapter/runtime/air-adapter.mjs';
-import { isRenderPlanCoreAdapter, resolveRuntimeRenderPlanCore } from '../../src/air-runtime/index.mjs';
+import { isRenderPlanCoreAdapter, resolveRuntimeRenderPlanCore } from '../../src/air-runtime/render-plan-core.mjs';
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
 import { bakeFontAssetSync } from '../../tools/font-asset-bake/bake-font-asset.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';

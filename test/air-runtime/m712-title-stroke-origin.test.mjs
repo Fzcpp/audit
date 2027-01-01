@@ -11,14 +11,16 @@ import {
   INSTANCE_ATTRIBS,
 } from '../../src/air-contracts/index.mjs';
 import {
-  packRenderPlan,
-  renderPlanItemToInstanceFields,
   normalizeBoxExtras,
   normalizeStyle,
   normalizeTransformOriginRecord,
+} from '../../src/air-runtime/render-plan-style.mjs';
+import {
+  packRenderPlan,
+  renderPlanItemToInstanceFields,
   resolveTransformOriginPx,
-  createRenderPlanCoreAdapter,
-} from '../../src/air-runtime/index.mjs';
+} from '../../src/air-runtime/render-plan-pack.mjs';
+import { createRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { encodeStyleRecordV2, STYLE_V2_ENUM } from '../../src/air-contracts/style-record-v2.mjs';
 import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';

@@ -11,14 +11,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
-import {
-  AIR_ASSEMBLY_ERROR,
-  createAir1RuntimeAssembly,
-  createAssemblyFontEngine,
-} from '../../src/air-assembly/index.mjs';
+import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
+import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { createAssemblyFontEngine } from '../../src/air-assembly/font-engine.mjs';
 import { AirFontShaper } from '../../src/air-font/font-shaper.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
-import { isRenderPlanCoreAdapter, createRenderPlanCoreAdapter } from '../../src/air-runtime/index.mjs';
+import { isRenderPlanCoreAdapter, createRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';
 import {
   clearDefaultLayoutWasmExports,
   setDefaultLayoutWasmSource,

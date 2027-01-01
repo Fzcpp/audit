@@ -4,7 +4,7 @@ import fs from 'node:fs';
 
 import { validateDiagnosticsSnapshot } from '../../src/air-contracts/diagnostics-contract.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
-import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/index.mjs';
+import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
 import {
   IMAGE_PAGE_BASE,
   createImageResourceLoader,

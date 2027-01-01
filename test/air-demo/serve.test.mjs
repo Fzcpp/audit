@@ -118,9 +118,10 @@ test('serve: resolveRequestPath maps root, demo, src and crates to correct roots
   assert.equal(boot.ok, true);
   assert.equal(boot.filePath, path.join(DEFAULT_DEMO_ROOT, 'boot.mjs'));
 
-  const asm = resolveRequestPath('/src/air-assembly/index.mjs');
+  const asm = resolveRequestPath('/src/air-assembly/assembly.mjs');
   assert.equal(asm.ok, true);
-  assert.equal(asm.filePath, path.join(AUDIT_ROOT, 'src', 'air-assembly', 'index.mjs'));
+  assert.equal(asm.filePath, path.join(AUDIT_ROOT, 'src', 'air-assembly', 'assembly.mjs'));
+  assert.ok(fs.existsSync(asm.filePath));
 
   const wasm = resolveRequestPath('/crates/audit-core/dist/audit_core.wasm');
   assert.equal(wasm.ok, true);

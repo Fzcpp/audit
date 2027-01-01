@@ -17,7 +17,7 @@ import {
 import { AIR_WEB_BOOT_ERROR as CODES, isAirWebBootError } from '../../src/air-web-boot/errors.mjs';
 import { AirFontShaper } from '../../src/air-font/font-shaper.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
-import { isRenderPlanCoreAdapter } from '../../src/air-runtime/index.mjs';
+import { isRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';
 import {
   clearDefaultLayoutWasmExports,
   setDefaultLayoutWasmSource,
