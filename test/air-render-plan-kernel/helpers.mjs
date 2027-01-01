@@ -5,11 +5,11 @@ import { fileURLToPath } from 'node:url';
 
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import { groupInstances } from '../../src/air-render/batch.mjs';
+import { normalizeTransformOriginRecord } from '../../src/air-runtime/render-plan-style.mjs';
 import {
-  normalizeTransformOriginRecord,
   packRenderPlan,
   renderPlanItemToInstanceFields,
-} from '../../src/air-runtime/index.mjs';
+} from '../../src/air-runtime/render-plan-pack.mjs';
 import {
   BORDER_STYLE,
   DISPLAY,

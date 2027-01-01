@@ -21,7 +21,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/index.mjs';
+import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   createAirGameBoot,

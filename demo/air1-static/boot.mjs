@@ -34,7 +34,8 @@
  *   - `window.__airDemoReady` set to true once >=2 frames have rendered cleanly.
  */
 
-import { browserBootstrapAir1, createAir1RuntimeAssembly } from '../../src/air-assembly/index.mjs';
+import { browserBootstrapAir1 } from '../../src/air-assembly/browser-bootstrap.mjs';
+import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 import { createBrowserHost, SCREEN_CANVAS_ID } from '../../src/air-platform/browser-host.mjs';
 import { validatePlatform } from '../../src/air-contracts/platform-contract.mjs';
 import { loadCoreWasmAsync } from '../../src/air-kernel-core/core-loader.mjs';

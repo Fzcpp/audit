@@ -11,7 +11,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
-import { AIR_ASSEMBLY_ERROR, resolveAssemblyLayoutCoreOptions } from '../../src/air-assembly/index.mjs';
+import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
+import { resolveAssemblyLayoutCoreOptions } from '../../src/air-assembly/layout-options.mjs';
 import {
   clearDefaultLayoutWasmExports,
   setDefaultLayoutWasmSource,

@@ -34,7 +34,8 @@ import {
   isRenderPlanCoreAdapter,
 } from '../../src/air-runtime/render-plan-core.mjs';
 import { RUNTIME_KERNEL_ERROR_CODES } from '../../src/air-runtime/runtime.mjs';
-import * as airRuntime from '../../src/air-runtime/index.mjs';
+import * as renderPlanCoreModule from '../../src/air-runtime/render-plan-core.mjs';
+import * as runtimeModule from '../../src/air-runtime/runtime.mjs';
 
 const V5_WASM = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)));
 
@@ -503,19 +504,21 @@ function expectKernelError(fn, code, check) {
   });
 }
 
-test('M259/M437 index re-exports the render-plan core adapter API; kernel-only runtime accepts deps.renderPlanKernel = adapter', () => {
-  assert.equal(typeof airRuntime.createRenderPlanCoreAdapter, 'function');
-  assert.equal(typeof airRuntime.resolveRuntimeRenderPlanCore, 'function');
-  assert.equal(typeof airRuntime.normalizeStyleRowForKernel, 'function');
-  assert.equal(airRuntime.RenderPlanCoreError, RenderPlanCoreError);
-  // Legacy standalone kernel module API is gone from the barrel.
-  assert.equal('resolveRenderPlanKernel' in airRuntime, false);
-  assert.equal('createRenderPlanKernel' in airRuntime, false);
-  assert.equal('resolveRuntimeRenderPlanKernel' in airRuntime, false);
+test('M259/M437 concrete render-plan core module exports the adapter API; kernel-only runtime accepts deps.renderPlanKernel = adapter', () => {
+  assert.equal(typeof renderPlanCoreModule.createRenderPlanCoreAdapter, 'function');
+  assert.equal(typeof renderPlanCoreModule.resolveRuntimeRenderPlanCore, 'function');
+  assert.equal(typeof renderPlanCoreModule.normalizeStyleRowForKernel, 'function');
+  assert.equal(renderPlanCoreModule.RenderPlanCoreError, RenderPlanCoreError);
+  // Legacy standalone kernel module API is gone from the concrete modules.
+  for (const mod of [renderPlanCoreModule, runtimeModule]) {
+    assert.equal('resolveRenderPlanKernel' in mod, false);
+    assert.equal('createRenderPlanKernel' in mod, false);
+    assert.equal('resolveRuntimeRenderPlanKernel' in mod, false);
+  }
 
   const adapter = createRenderPlanCoreAdapter({ exports: V5_CORE.exports, memory: V5_CORE.memory });
-  assert.equal(airRuntime.resolveRuntimeRenderPlanCore({ renderPlanCore: adapter }), adapter);
-  assert.equal(airRuntime.resolveRuntimeRenderPlanCore({ renderPlanKernel: adapter }), adapter);
+  assert.equal(renderPlanCoreModule.resolveRuntimeRenderPlanCore({ renderPlanCore: adapter }), adapter);
+  assert.equal(renderPlanCoreModule.resolveRuntimeRenderPlanCore({ renderPlanKernel: adapter }), adapter);
 
   // Kernel-only runtime accepts deps.renderPlanKernel = adapter handle.
   const rig = makeRig({ deps: { renderPlanKernel: adapter } });
@@ -525,7 +528,7 @@ test('M259/M437 index re-exports the render-plan core adapter API; kernel-only r
   rig.runtime.stop();
   adapter.dispose();
   assert.throws(
-    () => airRuntime.resolveRuntimeRenderPlanCore({ renderPlanCore: adapter }),
+    () => renderPlanCoreModule.resolveRuntimeRenderPlanCore({ renderPlanCore: adapter }),
     (err) => {
       assert.equal(err.name, 'RenderPlanCoreError');
       assert.equal(err.code, RENDER_PLAN_CORE_ERROR.DISPOSED);

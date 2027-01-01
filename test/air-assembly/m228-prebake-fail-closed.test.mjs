@@ -7,7 +7,9 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import * as airAssembly from '../../src/air-assembly/index.mjs';
+import * as assemblyModule from '../../src/air-assembly/assembly.mjs';
+import * as cssTextModule from '../../src/air-assembly/css-text.mjs';
+import * as errorsModule from '../../src/air-assembly/errors.mjs';
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
@@ -93,16 +95,17 @@ test('M228 non-empty cssTexts is rejected even when precompiledRules is supplied
   }
 });
 
-test('M228 assembly exports: compileCssTextsToRules removed, parse/bake/decode surfaces kept', () => {
-  assert.equal('compileCssTextsToRules' in airAssembly, false);
-  assert.equal(typeof airAssembly.parseCssTextToRules, 'function');
-  assert.equal(typeof airAssembly.parseCssDeclarations, 'function');
-  assert.equal(typeof airAssembly.splitTopLevelCss, 'function');
-  assert.equal(typeof airAssembly.collectStyleTexts, 'function');
-  assert.equal(typeof airAssembly.decodePrecompiledRules, 'function');
-  assert.equal(typeof airAssembly.normalizePrecompiledRulesOption, 'function');
-  assert.ok(Array.isArray(airAssembly.BASE_HIDE_RULES));
-  assert.equal(typeof airAssembly.AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, 'string');
+test('M228 concrete assembly exports: compileCssTextsToRules removed, parse/bake/decode surfaces kept', () => {
+  assert.equal('compileCssTextsToRules' in cssTextModule, false);
+  assert.equal('compileCssTextsToRules' in assemblyModule, false);
+  assert.equal(typeof cssTextModule.parseCssTextToRules, 'function');
+  assert.equal(typeof cssTextModule.parseCssDeclarations, 'function');
+  assert.equal(typeof cssTextModule.splitTopLevelCss, 'function');
+  assert.equal(typeof cssTextModule.collectStyleTexts, 'function');
+  assert.equal(typeof assemblyModule.decodePrecompiledRules, 'function');
+  assert.equal(typeof assemblyModule.normalizePrecompiledRulesOption, 'function');
+  assert.ok(Array.isArray(cssTextModule.BASE_HIDE_RULES));
+  assert.equal(typeof errorsModule.AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, 'string');
 });
 
 test('M228 source hygiene: no runtime CSS text compile path in air-assembly or air-webhost', () => {
@@ -146,7 +149,7 @@ test('M228 build-time baker remains the CSS text compile tool', async () => {
   assert.equal(typeof baker.bakeCssTextsToPrecompiled, 'function');
   const bytes = await baker.bakeCssTextsToPrecompiled(['.x { color: #00ff00; }']);
   assert.ok(bytes instanceof Uint8Array && bytes.byteLength > 16);
-  const decoded = airAssembly.decodePrecompiledRules(bytes);
+  const decoded = assemblyModule.decodePrecompiledRules(bytes);
   assert.equal(decoded.rules.length, 1);
   // The baked APR1 bytes feed the assembly directly (decoded tables have no
   // runtime encoder in kernel style mode).
