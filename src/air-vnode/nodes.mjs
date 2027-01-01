@@ -152,6 +152,11 @@ let nextNodeId = 1;
 export function _allocNodeId() { return nextNodeId++; }
 export function _resetNodeIdCounterForTests() { nextNodeId = 1; }
 
+let childListEpoch = 1;
+function bumpChildListEpoch() {
+  childListEpoch += 1;
+}
+
 /** 内部的树结构变更登记（父子双向）。所有公开 insert/remove 都走这里。 */
 function linkChild(parent, child, index) {
   child.parentNode = parent;
@@ -160,6 +165,7 @@ function linkChild(parent, child, index) {
   } else {
     parent.childNodes.splice(Math.max(0, index), 0, child);
   }
+  bumpChildListEpoch();
 }
 function unlinkChild(parent, child) {
   const kids = parent.childNodes;
@@ -167,6 +173,7 @@ function unlinkChild(parent, child) {
   if (i >= 0) {
     if (i === kids.length - 1) kids.pop();
     else kids.splice(i, 1);
+    bumpChildListEpoch();
   }
   child.parentNode = null;
 }
@@ -2706,6 +2713,7 @@ export class VNode {
     this.flags = 0;
     this._listenersOwner = this;
   }
+  static get _childListEpoch() { return childListEpoch; }
   get parentElement() {
     const p = this.parentNode;
     return p && p.nodeType === 1 ? p : null;
@@ -2909,6 +2917,7 @@ export class VNode {
   }
   // ---- 内部脏通知 ----
   _enqueueDirty(mask) {
+    if ((mask & DIRTY.CHILD_LIST) !== 0) bumpChildListEpoch();
     const doc = this.ownerDocument;
     if (doc && typeof doc._enqueueDirty === 'function') doc._enqueueDirty(this, mask);
   }
