@@ -67,6 +67,7 @@ const ASSEMBLY_IMPORT_ALLOWLIST = Object.freeze([
   '../air-contracts/platform-contract.mjs',
   '../air-contracts/style-record-v2.mjs',
   '../air-contracts/style-side-tables-core.mjs',
+  '../air-contracts/vnode-contract.mjs',
   '../air-layout/engine.mjs',
   '../air-render/renderer.mjs',
   '../air-runtime/render-plan-anim-records.mjs',
