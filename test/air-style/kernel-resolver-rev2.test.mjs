@@ -3,7 +3,7 @@
  * resolver facade prefers schema rev 3 (`STYLE_KERNEL_RESOLVER_SCHEMA_REV = 3`,
  * AST1 header `TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SCHEMA_REV2 |
  * TREE_FLAG_SCHEMA_REV3`) and negotiates down to rev 2 when the kernel binding
- * rejects AST1 bit5. With the rebuilt standalone kernel it emits rev3 rows
+ * rejects AST1 bit5. With the unified core binding it emits rev3 rows
  * (rev2 extras payload words 126/127 plus word 126 bit 20 background-clip:text)
  * so extras-only declarations and `background-clip: text` resolve instead of
  * failing closed.
@@ -41,10 +41,11 @@ import { doc, el } from './helpers.mjs';
 const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
 
-let cachedWasmBytes = null;
-function wasmBytes() {
-  if (cachedWasmBytes === null) cachedWasmBytes = new Uint8Array(readFileSync(WASM_PATH));
-  return cachedWasmBytes;
+let cachedCoreModule = null;
+function coreBinding() {
+  if (cachedCoreModule === null) cachedCoreModule = new WebAssembly.Module(new Uint8Array(readFileSync(WASM_PATH)));
+  const instance = new WebAssembly.Instance(cachedCoreModule, {});
+  return { exports: instance.exports, memory: instance.exports.memory };
 }
 
 function apr1FromRules(rules) {
@@ -61,7 +62,7 @@ function apr1FromRules(rules) {
 }
 
 function makeFacade(rules) {
-  return createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: apr1FromRules(rules) });
+  return createStyleKernelResolver({ core: coreBinding(), precompiledRules: apr1FromRules(rules) });
 }
 
 const EXTRAS_RULES = [
@@ -178,7 +179,7 @@ test('M441 background-clip:text resolves under negotiated rev3 with word 126 bit
   const facade = makeFacade([{ selector: '.clip', declarations: { 'background-clip': 'text' } }]);
   const clip = el('div', { className: 'clip' });
   const root = doc([clip]);
-  assert.equal(facade.report().schemaRev, 3, 'standalone kernel negotiates rev3');
+  assert.equal(facade.report().schemaRev, 3, 'unified core kernel negotiates rev3');
   const result = facade.resolveTree(root, { viewport: VIEWPORT });
   assert.equal(result.nodeErrors.length, 0, 'background-clip:text resolves under rev3');
   const row = facade.getStyleRecordV2(clip);
