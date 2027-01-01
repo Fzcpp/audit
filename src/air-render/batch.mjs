@@ -202,8 +202,10 @@
  *   ring 宽度会把内环 SDF 塌缩到条带中线）。匀边（四边相等，
  *   含全零与标量 `borderWidth`）保持旧单实例 fast path 逐字不变；
  *   160 字节实例步长与 shader 布局不变。四边皆零且标量亦零时不展开、
- *   不改 `extra`（旧行为）。逐边色（`borderColors`）不在本模型内：
- *   只有单色 `borderColor` 时展开，非单色模型保持单实例 fast path。
+ *   不改 `extra`（旧行为）。逐边色（`borderColors`，`[top, right, bottom,
+ *   left]` 四元组）在至少一边颜色可见地不同于另一边时同样展开：每条
+ *   条带取该边颜色，全透明边不生成条带，四色等价（含四色皆透明）保持
+ *   原单实例路径逐字不变；条带几何与非均匀宽度路径完全一致。
  */
 
 import {
@@ -331,12 +333,13 @@ const SHADOW_EXPANSION_KEYS = Object.freeze([
   'boxShadow', 'boxShadows',
   'outline', 'outlineWidth', 'outlineColor', 'outlineOffset', 'outlineStyle',
   'borderWidths', 'borderWidthTop', 'borderWidthRight', 'borderWidthBottom', 'borderWidthLeft',
+  'borderColors',
   'textShadow', 'textShadows', 'textStroke', 'strokeWidth', 'strokeColor',
 ]);
 const BOX_SHADOW_KEYS = Object.freeze(['boxShadow', 'boxShadows']);
 const OUTLINE_KEYS = Object.freeze(['outline', 'outlineWidth', 'outlineColor', 'outlineOffset', 'outlineStyle']);
 const FORM_CONTROL_KEYS = Object.freeze(['formControl', 'accentColor', 'formControlKind', 'formFraction', 'checked', 'indeterminate']);
-const PER_SIDE_BORDER_KEYS = Object.freeze(['borderWidths', 'borderWidthTop', 'borderWidthRight', 'borderWidthBottom', 'borderWidthLeft']);
+const PER_SIDE_BORDER_KEYS = Object.freeze(['borderWidths', 'borderWidthTop', 'borderWidthRight', 'borderWidthBottom', 'borderWidthLeft', 'borderColors']);
 const GLYPH_TEXT_SHADOW_KEYS = Object.freeze(['textShadow', 'textShadows', 'textStroke', 'strokeWidth', 'strokeColor']);
 const TEXT_STROKE_KEYS = Object.freeze(['textStroke', 'strokeWidth', 'strokeColor']);
 
@@ -3423,6 +3426,84 @@ export function normalizePerSideBorderWidths(spec) {
   }
 }
 
+// M584: per-side border colors for one box-family spec, normalized to
+// `[top, right, bottom, left]` RGBA (each entry parsed through the shared
+// color kernel), or null when the spec stays on the single-color path.
+// Source: the `borderColors` 4-tuple; a missing / unparsable side entry
+// falls back to the single `aBorderColor` / `borderColor` paint, and a
+// hostile or unparsable tuple degrades to null. Colors are returned as
+// declared: render-plan premultiplies item opacity into every side exactly
+// like the single `borderColor` this replaces, so strips that drop
+// `opacity` pack the alpha the uniform ring would have painted. Four
+// equivalent sides are uniform — fully transparent sides compare equal
+// regardless of their rgb because that difference is invisible — so only
+// a real visible difference opens the strip path. Never throws.
+function normalizePerSideBorderColors(spec) {
+  try {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return null;
+    const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+    const pick = (key) => {
+      if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+      if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+      return undefined;
+    };
+    const raw = pick('borderColors');
+    if (!Array.isArray(raw) && !ArrayBuffer.isView(raw)) return null;
+    if (raw.length < 4) return null;
+    let fallback = null;
+    try {
+      const singleRaw = pick('aBorderColor') !== undefined ? pick('aBorderColor') : pick('borderColor');
+      fallback = singleRaw !== undefined ? parseColor(singleRaw) : [0, 0, 0, 0];
+    } catch (_e) {
+      if (_e instanceof ValueCoreAdapterError) throw _e;
+      return null;
+    }
+    const colors = [];
+    for (let i = 0; i < 4; i += 1) {
+      const entry = raw[i];
+      if (entry === undefined || entry === null) {
+        colors.push(fallback.slice());
+        continue;
+      }
+      try {
+        colors.push(parseColor(entry));
+      } catch (_e) {
+        if (_e instanceof ValueCoreAdapterError) throw _e;
+        colors.push(fallback.slice());
+      }
+    }
+    const first = colors[0][3] > 0 ? colors[0] : [0, 0, 0, 0];
+    for (let i = 1; i < 4; i += 1) {
+      const c = colors[i][3] > 0 ? colors[i] : [0, 0, 0, 0];
+      if (c[0] !== first[0] || c[1] !== first[1] || c[2] !== first[2] || c[3] !== first[3]) return colors;
+    }
+    return null;
+  } catch (_e) {
+    if (_e instanceof ValueCoreAdapterError) throw _e;
+    return null;
+  }
+}
+
+// M584: uniform scalar border width for the color-only expansion path
+// (`borderWidths` absent or four equal), mirroring createInstanceFields'
+// precedence: `borderWidth`, then `border` (array or scalar), then the
+// packed `extra` / `aExtra` border slot of the kind. Clamped >= 0.
+function uniformBorderWidth(pick, borderSlot) {
+  const bwRaw = pick('borderWidth');
+  if (bwRaw !== undefined) return Math.max(0, finiteOr(bwRaw, 0));
+  const borderRaw = pick('border');
+  if (borderRaw !== undefined) {
+    return Array.isArray(borderRaw)
+      ? Math.max(0, finiteOr(borderRaw[0], 0))
+      : Math.max(0, finiteOr(borderRaw, 0));
+  }
+  const extraRaw = pick('extra') !== undefined ? pick('extra') : pick('aExtra');
+  if (borderSlot >= 0 && extraRaw && typeof extraRaw.length === 'number' && extraRaw.length > borderSlot) {
+    return Math.max(0, finiteOr(extraRaw[borderSlot], 0));
+  }
+  return 0;
+}
+
 function perSideSpecCtx(spec) {
   const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
   const pick = (key) => {
@@ -3478,6 +3559,7 @@ function stripPerSideBorders(spec) {
       return out;
     };
     const copy = { ...spec };
+    delete copy.borderColors;
     delete copy.borderWidths;
     delete copy.borderWidthTop;
     delete copy.borderWidthRight;
@@ -3485,6 +3567,7 @@ function stripPerSideBorders(spec) {
     delete copy.borderWidthLeft;
     if (copy.fields && typeof copy.fields === 'object' && !Array.isArray(copy.fields) && !ArrayBuffer.isView(copy.fields)) {
       const fieldsCopy = { ...copy.fields };
+      delete fieldsCopy.borderColors;
       delete fieldsCopy.borderWidths;
       delete fieldsCopy.borderWidthTop;
       delete fieldsCopy.borderWidthRight;
@@ -3546,10 +3629,14 @@ function stripPerSideBorders(spec) {
 // Uniform widths, non-box kinds, already-encoded shadow / outline /
 // form-control instances, prepacked arrays, and specs without a
 // resolvable rect pass through untouched (identity element).
-// Per-side colors (`borderColors`) are outside the single-color border
-// model shared with render-plan and the shader: their presence keeps
-// the uniform fast path instead of painting half the model. Never
-// throws.
+// M584: per-side colors (`borderColors`, `[top, right, bottom, left]`)
+// ride the same strips. A non-uniform tuple (at least one side visibly
+// different from another; fully transparent sides compare equal) paints
+// each strip with that side's color and drops strips whose side color is
+// fully transparent, while uniform / all-transparent tuples keep the
+// single-instance path byte-identically. A color-only spec (uniform
+// widths or scalar `borderWidth`) broadcasts the scalar width so every
+// visible side still gets its own strip. Never throws.
 export function expandPerSideBorderSpecs(spec) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
   // M51: no per-side border width carrier -> identity element.
@@ -3557,10 +3644,12 @@ export function expandPerSideBorderSpecs(spec) {
     if (!hasAnyCarrierKey(spec, readNestedFields(spec), PER_SIDE_BORDER_KEYS)) return [spec];
   } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile `in` trap: full path */ }
   let widths = null;
+  let colors = null;
   let ctx = null;
   try {
     widths = normalizePerSideBorderWidths(spec);
-    if (!widths) return [spec];
+    colors = normalizePerSideBorderColors(spec);
+    if (!widths && !colors) return [spec];
     ctx = perSideSpecCtx(spec);
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
@@ -3572,7 +3661,6 @@ export function expandPerSideBorderSpecs(spec) {
     && kind !== RENDER_KIND.LINEAR_GRAD && kind !== RENDER_KIND.RADIAL_GRAD
     && kind !== CONIC_GRAD_KIND) return [spec];
   try {
-    if (pick('borderColors') !== undefined) return [spec];
     if (pick('role') === 'form-control' || pick('role') === 'outline' || pick('role') === 'per-side-border') return [spec];
     let flagsRaw = pick('flags');
     if (flagsRaw === undefined) {
@@ -3592,6 +3680,20 @@ export function expandPerSideBorderSpecs(spec) {
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     return [spec];
+  }
+  if (!widths) {
+    // Color-only expansion: widths are uniform (or a scalar broadcast), so
+    // every side shares the scalar width and each visible side still gets
+    // its own single-color strip.
+    let scalar = 0;
+    try {
+      scalar = uniformBorderWidth(pick, perSideBorderSlotIndex(kind));
+    } catch (_e) {
+      if (_e instanceof ValueCoreAdapterError) throw _e;
+      scalar = 0;
+    }
+    if (!(scalar > 0)) return [spec];
+    widths = [scalar, scalar, scalar, scalar];
   }
   let rect = null;
   let radii = null;
@@ -3656,11 +3758,11 @@ export function expandPerSideBorderSpecs(spec) {
   }
   if (!fill || typeof fill !== 'object') return [spec];
   const strips = [
-    topW > 0 && topBand > 0 ? { rect: [bx, by, bw, topBand], radius: [radii[0], radii[1], 0, 0], radiusY: [radiiY[0], radiiY[1], 0, 0], width: topW } : null,
-    bottomW > 0 && bottomBand > 0 ? { rect: [bx, by + bh - bottomBand, bw, bottomBand], radius: [0, 0, radii[2], radii[3]], radiusY: [0, 0, radiiY[2], radiiY[3]], width: bottomW } : null,
-    leftW > 0 && leftBand > 0 && sideH > 0 ? { rect: [bx, by + topBand, leftBand, sideH], radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0], width: leftW } : null,
-    rightW > 0 && rightBand > 0 && sideH > 0 ? { rect: [bx + bw - rightBand, by + topBand, rightBand, sideH], radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0], width: rightW } : null,
-  ].filter((s) => s && s.rect[2] > 0 && s.rect[3] > 0);
+    topW > 0 && topBand > 0 ? { side: 0, rect: [bx, by, bw, topBand], radius: [radii[0], radii[1], 0, 0], radiusY: [radiiY[0], radiiY[1], 0, 0], width: topW } : null,
+    bottomW > 0 && bottomBand > 0 ? { side: 2, rect: [bx, by + bh - bottomBand, bw, bottomBand], radius: [0, 0, radii[2], radii[3]], radiusY: [0, 0, radiiY[2], radiiY[3]], width: bottomW } : null,
+    leftW > 0 && leftBand > 0 && sideH > 0 ? { side: 3, rect: [bx, by + topBand, leftBand, sideH], radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0], width: leftW } : null,
+    rightW > 0 && rightBand > 0 && sideH > 0 ? { side: 1, rect: [bx + bw - rightBand, by + topBand, rightBand, sideH], radius: [0, 0, 0, 0], radiusY: [0, 0, 0, 0], width: rightW } : null,
+  ].filter((s) => s && s.rect[2] > 0 && s.rect[3] > 0 && (!colors || colors[s.side][3] > 0));
   if (strips.length === 0) return [spec];
   const borderColorRaw = pick('aBorderColor') !== undefined ? pick('aBorderColor') : pick('borderColor');
   let borderColor = null;
@@ -3692,6 +3794,7 @@ export function expandPerSideBorderSpecs(spec) {
   const paintColor = borderColor ? borderColor.slice() : [0, 0, 0, 0];
   const out = [fill];
   for (const strip of strips) {
+    const sideColor = colors ? colors[strip.side] : paintColor;
     let copy = null;
     try {
       copy = { ...fill };
@@ -3717,8 +3820,8 @@ export function expandPerSideBorderSpecs(spec) {
     copy.aRadius = strip.radius.slice();
     copy.radiusY = strip.radiusY.slice();
     copy.aRadiusY = strip.radiusY.slice();
-    copy.color = paintColor.slice();
-    copy.aColor = paintColor.slice();
+    copy.color = sideColor.slice();
+    copy.aColor = sideColor.slice();
     copy.extra = [0, 0, 0, 0];
     copy.aExtra = [0, 0, 0, 0];
     copy.borderWidth = 0;
@@ -3732,6 +3835,7 @@ export function expandPerSideBorderSpecs(spec) {
     // is never scaled there — render-plan already pre-scales borderColor for
     // plan items, and planShape skips opacity in createInstanceFields). With
     // opacity removed, packed strip `aColor` alpha equals uniform `aBorderColor.a`.
+    delete copy.borderColors;
     delete copy.opacity;
     delete copy.origin;
     delete copy.transformOrigin;
@@ -3748,8 +3852,8 @@ export function expandPerSideBorderSpecs(spec) {
       fieldsCopy.aRadius = strip.radius.slice();
       fieldsCopy.radiusY = strip.radiusY.slice();
       fieldsCopy.aRadiusY = strip.radiusY.slice();
-      fieldsCopy.color = paintColor.slice();
-      fieldsCopy.aColor = paintColor.slice();
+      fieldsCopy.color = sideColor.slice();
+      fieldsCopy.aColor = sideColor.slice();
       fieldsCopy.extra = [0, 0, 0, 0];
       fieldsCopy.aExtra = [0, 0, 0, 0];
       fieldsCopy.borderWidth = 0;
@@ -3758,6 +3862,7 @@ export function expandPerSideBorderSpecs(spec) {
       fieldsCopy.matrix = boxMat1.slice();
       fieldsCopy.aMatLoc1 = boxMat1.slice();
       fieldsCopy.aMatLoc2 = stripMat2.slice();
+      delete fieldsCopy.borderColors;
       delete fieldsCopy.opacity;
       delete fieldsCopy.origin;
       delete fieldsCopy.transformOrigin;
