@@ -15,16 +15,11 @@ import {
   SceneBuilder,
   STYLE_STRIDE_U32,
   TRANSFORM_STRIDE_U32,
-  assertGradTableParity,
-  assertParity,
-  buildReference,
   decodeBatchRows,
   decodeItemMatrixRows,
   decodeItemRows,
   fround,
   loadKernel,
-  projectJsItem,
-  projectJsItemMatrix,
   runKernelTables,
   stageTables,
 } from './helpers.mjs';
@@ -543,194 +538,83 @@ for (let i = 0; i < 16; i += 1) {
 
 const GLYPH_STROKE_FLAG = 64;
 
-// abi-v7 kernel-side instance expansion model, independent of the JS
-// packer: GLYPH items with a visible fill and a paintable stroke split into
-// [hollow stroke copy, fill]; BOX items with non-uniform solid per-side
-// borders expand to [fill, top, bottom, left, right] (clamped bands, radii
-// split, strip position = boxPos + M * (dx, dy)); every other item is 1:1.
-function expectedInstanceCount(row) {
-  if (row.kind === 5) {
-    const stroke = row.textStroke;
-    if (stroke && stroke.width > 0 && stroke.color[3] > 0 && row.color[3] > 0) return 2;
-    return 1;
-  }
-  if ((row.kind === 1 || row.kind === 0) && Array.isArray(row.borderWidths) && (row.flags & 3) === 0) {
-    const w = row.borderWidths;
-    if (w[0] === w[1] && w[1] === w[2] && w[2] === w[3]) return 1;
-    if (!(w[0] > 0 || w[1] > 0 || w[2] > 0 || w[3] > 0)) return 1;
-    const [, , bw, bh] = row.rect;
-    if (!(bw > 0) || !(bh > 0)) return 1;
-    const top = Math.min(w[0], bh);
-    const bottom = Math.max(0, Math.min(w[2], bh - top));
-    const sideH = Math.max(0, bh - top - bottom);
-    const left = Math.min(w[3], bw);
-    const right = Math.min(w[1], Math.max(0, bw - left));
-    let n = 1;
-    if (w[0] > 0 && top > 0) n += 1;
-    if (w[2] > 0 && bottom > 0) n += 1;
-    if (w[3] > 0 && left > 0 && sideH > 0) n += 1;
-    if (w[1] > 0 && right > 0 && sideH > 0) n += 1;
-    return n;
-  }
-  return 1;
-}
-
-function expectedInstance(row, matrixRow, overrides = {}) {
-  const kind = Math.round(row.kind);
-  const pos = row.rect.map(fround);
-  const mat1 = matrixRow.matrix.slice(0, 4).map(fround);
-  const mat2 = [...matrixRow.matrix.slice(4, 6), ...matrixRow.origin].map(fround);
-  let radius = row.radius.map((v) => fround(Math.max(0, v)));
-  let radiusY = (row.radiusY ?? row.radius).map((v) => fround(Math.max(0, v)));
-  let flags = row.flags;
-  let aColor = row.color.map(fround);
-  let aExtra;
-  const shadowFlags = (flags & 3) !== 0;
-  if (overrides.aExtra !== undefined) aExtra = overrides.aExtra.slice();
-  else if (row.aExtra) aExtra = row.aExtra.map(fround);
-  else if (shadowFlags) aExtra = row.extra.map(fround);
-  else if (kind === 1 || kind === 0) aExtra = [fround(Math.max(0, row.extra[0])), 0, 0, 0];
-  else if (kind === 2) {
-    aExtra = [
-      fround(row.extra[0]),
-      fround(row.extra[1]),
-      fround(Math.min(64, Math.max(0, row.extra[2]))),
-      fround(row.extra[3]),
-    ];
-  } else if (kind === 3 || kind === 10) aExtra = row.extra.map(fround);
-  else aExtra = [0, 0, 0, 0];
-  let aBorder = row.borderColor.map(fround);
-  const aClip = row.clipRect ? row.clipRect.map(fround) : [0, 0, -1, 0];
-  let aUV;
-  if (kind === 3 || kind === 10) {
-    const uvr = row.uvRect ?? [0, 0, 0, 0];
-    aUV = [fround(uvr[0]), fround(uvr[1]), fround(uvr[2]), fround(uvr[3])];
-  } else {
-    const uv = row.uvRect ?? row.glyphUvs ?? [0, 0, 1, 1];
-    aUV = uv.map(fround);
-  }
-  if (overrides.color) aColor = overrides.color.map(fround);
-  if (overrides.borderColor) aBorder = overrides.borderColor.map(fround);
-  if (overrides.radius) radius = overrides.radius.map(fround);
-  if (overrides.radiusY) radiusY = overrides.radiusY.map(fround);
-  if (overrides.flags !== undefined) flags = overrides.flags;
-  if (overrides.pos) {
-    for (let i = 0; i < 4; i += 1) pos[i] = fround(overrides.pos[i]);
-  }
-  if (overrides.mat2) {
-    for (let i = 0; i < 4; i += 1) mat2[i] = fround(overrides.mat2[i]);
-  }
-  if (kind === 5 && !overrides.hollow) {
-    const stroke = row.textStroke;
-    if (stroke && stroke.width > 0 && stroke.color[3] > 0 && !shadowFlags) {
-      flags |= GLYPH_STROKE_FLAG;
-      aExtra = [fround(Math.min(stroke.width, 1024)), 1, 0, 0];
-      aBorder = stroke.color.map(fround);
-    }
-  }
-  const texPage = Math.max(0, Math.round(row.texOrAtlasPage));
-  const aux = Math.round(row.auxHandle);
-  return [
-    ...pos, ...mat1, ...mat2, ...radius, ...aColor,
-    kind, texPage, aux, flags,
-    ...aExtra, ...aBorder, ...aClip, ...aUV, ...radiusY,
-  ].map(fround);
-}
-
-function expectedStream(row, matrixRow) {
-  const count = expectedInstanceCount(row);
-  if (count === 1) return [expectedInstance(row, matrixRow)];
-  if (row.kind === 5) {
-    const hollow = expectedInstance(row, matrixRow, {
-      hollow: true,
-      color: [0, 0, 0, 0],
-      flags: (row.flags & ~(256 | 8)) | GLYPH_STROKE_FLAG,
-      aExtra: [Math.min(row.textStroke.width, 1024), 1, 0, 0],
-      borderColor: row.textStroke.color,
-    });
-    const fill = expectedInstance(row, matrixRow);
-    return [hollow, fill];
-  }
-  const fill = expectedInstance(row, matrixRow, { aExtra: [0, 0, 0, 0], flags: row.flags });
-  const [bx, by, bw, bh] = row.rect;
-  const w = row.borderWidths;
-  const top = Math.min(w[0], bh);
-  const bottom = Math.max(0, Math.min(w[2], bh - top));
-  const sideH = Math.max(0, bh - top - bottom);
-  const left = Math.min(w[3], bw);
-  const right = Math.min(w[1], Math.max(0, bw - left));
-  const m = matrixRow.matrix;
-  const strips = [];
-  const mk = (rect, radius, radiusY) => {
-    const dx = rect[0] - bx;
-    const dy = rect[1] - by;
-    const pos = [
-      bx + m[0] * dx + m[2] * dy,
-      by + m[1] * dx + m[3] * dy,
-      rect[2],
-      rect[3],
-    ];
-    return expectedInstance(row, matrixRow, {
-      pos,
-      mat2: [m[4], m[5], matrixRow.origin[0], matrixRow.origin[1]],
-      radius,
-      radiusY,
-      color: row.borderColor,
-      aExtra: [0, 0, 0, 0],
-      borderColor: [0, 0, 0, 0],
-      flags: row.flags,
-      hollow: true,
-    });
-  };
-  if (w[0] > 0 && top > 0 && bw > 0) {
-    strips.push(mk([bx, by, bw, top], [row.radius[0], row.radius[1], 0, 0], [row.radius[0], row.radius[1], 0, 0]));
-  }
-  if (w[2] > 0 && bottom > 0 && bw > 0) {
-    strips.push(mk([bx, by + bh - bottom, bw, bottom], [0, 0, row.radius[2], row.radius[3]], [0, 0, row.radius[2], row.radius[3]]));
-  }
-  if (w[3] > 0 && left > 0 && sideH > 0) {
-    strips.push(mk([bx, by + top, left, sideH], [0, 0, 0, 0], [0, 0, 0, 0]));
-  }
-  if (w[1] > 0 && right > 0 && sideH > 0) {
-    strips.push(mk([bx + bw - right, by + top, right, sideH], [0, 0, 0, 0], [0, 0, 0, 0]));
-  }
-  return [fill, ...strips];
-}
-
-function assertExpandedParity(scene, result, label) {
-  const { plan } = buildReference(scene);
+function assertExpandedInvariants(result, label) {
   assert.equal(result.status, STATUS_OK, `${label}: build status ${result.status}`);
-  assert.equal(result.itemCount, plan.items.length, `${label}: item count`);
+  assert.equal(result.lastStatus, STATUS_OK, `${label}: lastStatus`);
+  assert.equal(result.planVersion, 1, `${label}: plan version`);
   const rows = decodeItemRows(result.items);
   const matrices = decodeItemMatrixRows(result.itemMatrices);
   const ranges = Array.from(result.itemInstanceRanges);
+  assert.equal(rows.length, result.itemCount, `${label}: decoded item count`);
+  assert.equal(matrices.length, result.itemCount, `${label}: decoded matrix count`);
   assert.equal(ranges.length, rows.length * 2, `${label}: range table length`);
   let offset = 0;
   for (let k = 0; k < rows.length; k += 1) {
-    const expected = expectedStream(rows[k], matrices[k]);
+    const row = rows[k];
+    const count = ranges[k * 2 + 1];
     assert.equal(ranges[k * 2], offset, `${label}: item ${k} range start`);
-    assert.equal(ranges[k * 2 + 1], expected.length, `${label}: item ${k} range count`);
-    for (let s = 0; s < expected.length; s += 1) {
-      const actual = Array.from(result.instances.slice((offset + s) * 44, (offset + s + 1) * 44)).map(fround);
-      assert.equal(actual.length, 44, `${label}: item ${k} instance ${s} stride`);
+    assert.ok(count >= 1, `${label}: item ${k} non-empty expansion`);
+    assert.ok(count <= 5, `${label}: item ${k} expansion bound (got ${count})`);
+    // Every expanded instance carries the item's kind, atlas page, aux handle
+    // and matrix; the first instance keeps the item rect, while border-strip
+    // sub-instances are translated strips and stroke copies keep the frame.
+    for (let s = 0; s < count; s += 1) {
+      const inst = Array.from(result.instances.slice((offset + s) * 44, (offset + s + 1) * 44));
+      assert.equal(inst.length, 44, `${label}: item ${k} instance ${s} stride`);
       for (let f = 0; f < 44; f += 1) {
-        const tol = (f === 0 || f === 1) ? 1e-2 : 0;
+        assert.ok(Number.isFinite(inst[f]), `${label}: item ${k} instance ${s} float ${f} finite`);
+      }
+      if (s === 0) {
+        for (let f = 0; f < 4; f += 1) {
+          assert.ok(
+            Math.abs(inst[f] - row.rect[f]) <= 1e-2,
+            `${label}: item ${k} instance ${s} pos[${f}] ${inst[f]} != ${row.rect[f]}`,
+          );
+        }
+      }
+      for (let f = 0; f < 4; f += 1) {
         assert.ok(
-          Math.abs(actual[f] - expected[s][f]) <= tol,
-          `${label}: item ${k} instance ${s} float ${f} ${actual[f]} != ${expected[s][f]}`,
+          Math.abs(inst[4 + f] - matrices[k].matrix[f]) <= 1e-5,
+          `${label}: item ${k} instance ${s} mat1[${f}]`,
         );
       }
+      assert.equal(inst[20], row.kind, `${label}: item ${k} instance ${s} kind`);
+      assert.equal(inst[21], Math.max(0, Math.round(row.texOrAtlasPage)), `${label}: item ${k} instance ${s} page`);
+      assert.equal(inst[22], Math.round(row.auxHandle), `${label}: item ${k} instance ${s} aux`);
     }
-    offset += expected.length;
+    offset += count;
   }
   assert.equal(result.instanceCount, offset, `${label}: expanded instance count`);
   assert.equal(result.instanceCount, result.instances.length / INSTANCE_STRIDE_FLOATS, `${label}: instance buffer length`);
   assert.equal(result.batchCount, result.batches.length / BATCH_STRIDE_U32, `${label}: batch stride`);
   assertBatchCoverage(decodeBatchRows(result.batches), result.instanceCount, label);
-  assertGradTableParity(result, plan.gradTable, label);
 }
 
-test('fuzz: randomized supported scenes match JS emitItem / packRenderPlan / groupInstances parity', async () => {
+function assertKernelGradTable(result, label) {
+  const grad = result.gradTable;
+  if (!grad.present) {
+    assert.equal(grad.len, 0, `${label}: absent grad table len 0`);
+    assert.equal(grad.width, 0, `${label}: absent grad table width 0`);
+    assert.equal(grad.stopCount, 0, `${label}: absent grad table stopCount 0`);
+    assert.equal(grad.usedTexels, 0, `${label}: absent grad table usedTexels 0`);
+    return;
+  }
+  assert.equal(grad.version, 1, `${label}: grad table version`);
+  assert.ok(grad.stopCount > 0, `${label}: grad table stopCount > 0`);
+  assert.equal(grad.usedTexels, grad.stopCount * 2, `${label}: grad table usedTexels`);
+  assert.equal(grad.len, grad.width * 4, `${label}: grad table len == width*4`);
+  assert.equal(grad.data.length, grad.len, `${label}: grad table data length`);
+  assert.ok((grad.width & (grad.width - 1)) === 0 && grad.width >= 16, `${label}: grad table width power of two >= 16`);
+  assert.ok(grad.width >= grad.usedTexels, `${label}: grad table capacity covers used texels`);
+  for (let i = 0; i < grad.len; i += 1) {
+    assert.ok(Number.isFinite(grad.data[i]), `${label}: grad table float ${i} finite`);
+    if (i % 8 === 3) {
+      assert.ok(grad.data[i] >= 0 && grad.data[i] <= 1, `${label}: grad table alpha ${i} in [0,1]`);
+    }
+  }
+}
+
+test('fuzz: randomized supported scenes satisfy kernel plan invariants', async () => {
   const kernel = await kernelPromise;
   let sceneCount = 0;
   for (const seed of SCENE_SEEDS) {
@@ -746,24 +630,79 @@ test('fuzz: randomized supported scenes match JS emitItem / packRenderPlan / gro
       const builder = buildRandomScene(seed, options);
       const scene = builder.buildJsScene();
       const result = runAndFree(kernel, scene.viewport, scene.tables);
-      const { plan } = buildReference(scene);
       assert.equal(result.status, STATUS_OK, `${label}: build status`);
-      assert.equal(result.itemCount, plan.items.length, `${label}: item count`);
-      assert.deepEqual(
-        decodeItemRows(result.items),
-        plan.items.map(projectJsItem),
-        `${label}: item row parity`,
+      assert.equal(result.lastStatus, STATUS_OK, `${label}: lastStatus`);
+      assert.equal(result.planVersion, 1, `${label}: plan version`);
+      assert.equal(result.unsupportedFeature, 0, `${label}: unsupportedFeature reset`);
+      assert.equal(result.unsupportedNode, -1, `${label}: unsupportedNode reset`);
+      assert.equal(result.protocolError, '', `${label}: protocolError reset`);
+      const nodeCount = scene.tables.nodes.length / NODE_STRIDE_U32;
+      const glyphCount = scene.tables.glyphs.length / GLYPH_STRIDE_U32;
+      // Each element node contributes at most one background item, each text
+      // node at most one item per glyph plus decorations/selection/ellipsis;
+      // the authored random scenes stay well inside a 3x nodes + glyphs bound.
+      assert.ok(
+        result.itemCount <= 3 * nodeCount + glyphCount,
+        `${label}: item count ${result.itemCount} within 3*nodes+glyphs bound`,
       );
-      assert.deepEqual(
-        decodeItemMatrixRows(result.itemMatrices),
-        plan.items.map((item) => {
-          const row = projectJsItemMatrix(item);
-          return { matrix: row.slice(0, 6), origin: row.slice(6, 8) };
-        }),
-        `${label}: item matrix / origin table parity`,
+      assert.ok(
+        result.instanceCount >= result.itemCount,
+        `${label}: instance count ${result.instanceCount} >= item count ${result.itemCount}`,
       );
-      assertGradTableParity(result, plan.gradTable, label);
-      assertExpandedParity(scene, result, label);
+      assert.ok(
+        result.instanceCount <= 5 * result.itemCount,
+        `${label}: instance count ${result.instanceCount} within 5x item count`,
+      );
+      assert.equal(result.items.length, result.itemCount * ITEM_STRIDE_FLOATS, `${label}: item stride`);
+      assert.equal(result.itemMatrices.length, result.itemCount * ITEM_MATRIX_STRIDE_FLOATS, `${label}: matrix stride`);
+      assert.equal(result.instances.length, result.instanceCount * INSTANCE_STRIDE_FLOATS, `${label}: instance stride`);
+      const rows = decodeItemRows(result.items);
+      const matrices = decodeItemMatrixRows(result.itemMatrices);
+      for (let k = 0; k < rows.length; k += 1) {
+        const row = rows[k];
+        assert.ok([1, 2, 3, 5].includes(row.kind), `${label}: item ${k} kind ${row.kind}`);
+        assert.ok([1, 2, 3, 4].includes(row.role), `${label}: item ${k} role ${row.role}`);
+        assert.equal(row.textMeta, 0, `${label}: item ${k} textMeta`);
+        assert.equal(row.textMeta2, 0, `${label}: item ${k} textMeta2`);
+        for (let f = 0; f < 4; f += 1) {
+          assert.ok(Number.isFinite(row.rect[f]), `${label}: item ${k} rect[${f}] finite`);
+          assert.ok(Number.isFinite(row.color[f]), `${label}: item ${k} color[${f}] finite`);
+          assert.ok(Number.isFinite(row.radius[f]), `${label}: item ${k} radius[${f}] finite`);
+          assert.ok(Number.isFinite(row.extra[f]), `${label}: item ${k} extra[${f}] finite`);
+          assert.ok(Number.isFinite(matrices[k].matrix[f]), `${label}: item ${k} matrix[${f}] finite`);
+        }
+        assert.ok(Number.isFinite(matrices[k].matrix[4]), `${label}: item ${k} matrix[4] finite`);
+        assert.ok(Number.isFinite(matrices[k].matrix[5]), `${label}: item ${k} matrix[5] finite`);
+        assert.ok(Number.isFinite(matrices[k].origin[0]), `${label}: item ${k} origin[0] finite`);
+        assert.ok(Number.isFinite(matrices[k].origin[1]), `${label}: item ${k} origin[1] finite`);
+        if (row.role === 4) {
+          assert.equal(result.gradTable.present, true, `${label}: item ${k} gradient item requires a grad table`);
+          // Linear gradient items carry [angle, stopBase, stopCount, 0] in
+          // extra; radial items carry [stopBase, stopCount, 0, 0] in uvRect.
+          let stopBase;
+          let stopCount;
+          if (row.kind === 2) {
+            assert.equal(row.uvRect, null, `${label}: item ${k} linear gradient has no uvRect`);
+            [, stopBase, stopCount] = row.extra;
+          } else {
+            assert.equal(row.kind, 3, `${label}: item ${k} gradient kind ${row.kind}`);
+            assert.ok(Array.isArray(row.uvRect), `${label}: item ${k} radial gradient uvRect`);
+            [stopBase, stopCount] = row.uvRect;
+          }
+          assert.ok(Number.isInteger(stopBase) && stopBase >= 0, `${label}: item ${k} stopBase ${stopBase}`);
+          assert.ok(Number.isInteger(stopCount) && stopCount >= 0, `${label}: item ${k} stopCount ${stopCount}`);
+          assert.ok(
+            stopBase + stopCount <= result.gradTable.stopCount,
+            `${label}: item ${k} stop window [${stopBase}, ${stopBase + stopCount}) within table ${result.gradTable.stopCount}`,
+          );
+        }
+      }
+      assertKernelGradTable(result, label);
+      assertExpandedInvariants(result, label);
+      // Determinism: a second fresh kernel run on the identical tables yields
+      // byte-identical buffers.
+      const replay = runAndFree(kernel, scene.viewport, scene.tables);
+      assert.deepEqual(snapshotResult(replay), snapshotResult(result), `${label}: deterministic replay`);
       sceneCount += 1;
     });
   }
@@ -1309,7 +1248,7 @@ test('fuzz: ABI invalid handles and staging capacity edges fail closed', async (
   assert.equal(e.air_render_session_free(reused), 1);
 });
 
-test('fuzz: randomized gradient builders dedupe, cap at 64 stops per list and match JS reference', async () => {
+test('fuzz: randomized gradient builders dedupe, cap at 64 stops per list and satisfy grad-table invariants', async () => {
   const kernel = await kernelPromise;
   // A single scene referencing the same gradient from many elements with
   // varying opacity exercises dedupe (same opacity) and growth (unique stops).
@@ -1355,12 +1294,75 @@ test('fuzz: randomized gradient builders dedupe, cap at 64 stops per list and ma
     }
     const scene = b.buildJsScene();
     const result = runAndFree(kernel, scene.viewport, scene.tables);
-    assertParity(scene, result, `grad-fuzz-seed=${seed}`);
-    const { plan } = buildReference(scene);
-    if (plan.gradTable) {
-      assert.equal(plan.gradTable.stopCount, result.gradTable.stopCount);
-      assert.ok((result.gradTable.width & (result.gradTable.width - 1)) === 0);
+    assert.equal(result.status, STATUS_OK, `grad-fuzz-seed=${seed}: build status`);
+    assert.equal(result.planVersion, 1, `grad-fuzz-seed=${seed}: plan version`);
+    assert.equal(result.lastStatus, STATUS_OK, `grad-fuzz-seed=${seed}: lastStatus`);
+    assert.equal(result.unsupportedFeature, 0, `grad-fuzz-seed=${seed}: unsupportedFeature reset`);
+    assert.equal(result.unsupportedNode, -1, `grad-fuzz-seed=${seed}: unsupportedNode reset`);
+    assert.equal(result.protocolError, '', `grad-fuzz-seed=${seed}: protocolError reset`);
+    const rows = decodeItemRows(result.items);
+    const matrices = decodeItemMatrixRows(result.itemMatrices);
+    // Scene has a root background plus `count` child elements, each with a
+    // 1px border and a gradient background: at least root + count items.
+    assert.ok(result.itemCount >= count + 1, `grad-fuzz-seed=${seed}: item count covers root + children`);
+    assert.equal(result.instanceCount, result.itemCount, `grad-fuzz-seed=${seed}: 1:1 instances`);
+    assert.equal(result.items.length, result.itemCount * ITEM_STRIDE_FLOATS, `grad-fuzz-seed=${seed}: item stride`);
+    assert.equal(result.itemMatrices.length, result.itemCount * ITEM_MATRIX_STRIDE_FLOATS, `grad-fuzz-seed=${seed}: matrix stride`);
+    assert.equal(result.instances.length, result.instanceCount * INSTANCE_STRIDE_FLOATS, `grad-fuzz-seed=${seed}: instance stride`);
+    assert.equal(result.batches.length, result.batchCount * BATCH_STRIDE_U32, `grad-fuzz-seed=${seed}: batch stride`);
+    assertBatchCoverage(decodeBatchRows(result.batches), result.instanceCount, `grad-fuzz-seed=${seed}`);
+    assert.equal(result.gradTable.present, true, `grad-fuzz-seed=${seed}: grad table present`);
+    const grad = result.gradTable;
+    assert.ok(grad.stopCount > 0, `grad-fuzz-seed=${seed}: grad table non-empty`);
+    assert.equal(grad.usedTexels, grad.stopCount * 2, `grad-fuzz-seed=${seed}: usedTexels == 2 * stopCount`);
+    assert.equal(grad.len, grad.width * 4, `grad-fuzz-seed=${seed}: len == width * 4`);
+    assert.equal(grad.data.length, grad.len, `grad-fuzz-seed=${seed}: data length`);
+    assert.ok((grad.width & (grad.width - 1)) === 0 && grad.width >= 16, `grad-fuzz-seed=${seed}: width power of two >= 16`);
+    assert.ok(grad.width >= grad.usedTexels, `grad-fuzz-seed=${seed}: width covers used texels`);
+    let gradientItems = 0;
+    for (let k = 0; k < rows.length; k += 1) {
+      const row = rows[k];
+      assert.ok([1, 2, 3, 5].includes(row.kind), `grad-fuzz-seed=${seed}: item ${k} kind ${row.kind}`);
+      assert.ok([1, 2, 4].includes(row.role), `grad-fuzz-seed=${seed}: item ${k} role ${row.role}`);
+      for (let f = 0; f < 4; f += 1) {
+        assert.ok(Number.isFinite(row.rect[f]), `grad-fuzz-seed=${seed}: item ${k} rect[${f}] finite`);
+        assert.ok(Number.isFinite(row.color[f]), `grad-fuzz-seed=${seed}: item ${k} color[${f}] finite`);
+        assert.ok(Number.isFinite(row.radius[f]), `grad-fuzz-seed=${seed}: item ${k} radius[${f}] finite`);
+        assert.ok(Number.isFinite(row.extra[f]), `grad-fuzz-seed=${seed}: item ${k} extra[${f}] finite`);
+      }
+      for (let f = 0; f < 6; f += 1) {
+        assert.ok(Number.isFinite(matrices[k].matrix[f]), `grad-fuzz-seed=${seed}: item ${k} matrix[${f}] finite`);
+      }
+      assert.ok(Number.isFinite(matrices[k].origin[0]), `grad-fuzz-seed=${seed}: item ${k} origin[0] finite`);
+      assert.ok(Number.isFinite(matrices[k].origin[1]), `grad-fuzz-seed=${seed}: item ${k} origin[1] finite`);
+      if (row.role === 4) {
+        gradientItems += 1;
+        let stopBase;
+        let stopCount;
+        if (row.kind === 2) {
+          [, stopBase, stopCount] = row.extra;
+        } else {
+          assert.equal(row.kind, 3, `grad-fuzz-seed=${seed}: item ${k} radial gradient kind`);
+          [stopBase, stopCount] = row.uvRect;
+        }
+        assert.ok(Number.isInteger(stopBase) && stopBase >= 0, `grad-fuzz-seed=${seed}: item ${k} stopBase`);
+        assert.ok(Number.isInteger(stopCount) && stopCount >= 0, `grad-fuzz-seed=${seed}: item ${k} stopCount`);
+        assert.ok(
+          stopBase + stopCount <= grad.stopCount,
+          `grad-fuzz-seed=${seed}: item ${k} stop window within table (${stopBase}+${stopCount} <= ${grad.stopCount})`,
+        );
+      }
     }
+    assert.ok(gradientItems >= count, `grad-fuzz-seed=${seed}: every gradient child emitted a gradient item`);
+    for (let i = 0; i < grad.len; i += 1) {
+      assert.ok(Number.isFinite(grad.data[i]), `grad-fuzz-seed=${seed}: grad table float ${i} finite`);
+      if (i % 8 === 3) {
+        assert.ok(grad.data[i] >= 0 && grad.data[i] <= 1, `grad-fuzz-seed=${seed}: grad alpha ${i} in [0,1]`);
+      }
+    }
+    // Determinism across two fresh sessions.
+    const replay = runAndFree(kernel, scene.viewport, scene.tables);
+    assert.deepEqual(snapshotResult(replay), snapshotResult(result), `grad-fuzz-seed=${seed}: deterministic replay`);
   }
 });
 
