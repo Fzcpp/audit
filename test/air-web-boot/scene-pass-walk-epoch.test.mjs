@@ -147,11 +147,19 @@ test('real VNode preorder and insertionIndex stay exact after every DOM mutation
   textHost.textContent = 'plain text';
   checkMatchesReference(doc, root, canvas, itemsFor(), 'textContent element replace path');
 
-  // textContent: single-text fast path (identity kept, topology unchanged)
+  // textContent: single-text fast path (identity kept, topology unchanged) — the
+  // per-frame HUD write hot path must keep the topology epoch stable so the walk
+  // cache serves an O(1) hit instead of falling back to walkEntryMatches.
   const warmBefore = scenePassWalkStats().builds;
+  const hitsBefore = scenePassWalkStats().hits;
+  const textChildBefore = textHost.childNodes[0];
+  const epochBeforeText = VNode._childListEpoch;
   textHost.textContent = 'updated text only';
+  assert.equal(textHost.childNodes[0], textChildBefore, 'fast path keeps the VText node');
+  assert.equal(VNode._childListEpoch, epochBeforeText, 'text-only write keeps the topology epoch');
   checkMatchesReference(doc, root, canvas, itemsFor(), 'textContent single-text fast path');
-  assert.ok(scenePassWalkStats().builds >= warmBefore, 'conservative CHILD_LIST invalidation is allowed');
+  assert.equal(scenePassWalkStats().builds, warmBefore, 'topology-preserving text write must not rebuild the walk');
+  assert.ok(scenePassWalkStats().hits > hitsBefore, 'topology-preserving text write serves O(1) epoch hits');
 
   // textContent clearing to empty
   textHost.textContent = '';
@@ -270,10 +278,78 @@ test('mutation teeth: bypassing methods on a real VNode is caught by guard or fa
   root.replaceChild(extra, root.childNodes[0]);
   assert.deepEqual(scenePassWalkOrder(root), naivePreorder(root));
 
-  // Cross-document unrelated topology churn: extra invalidations are allowed, never stale.
+  // Cross-document unrelated topology churn invalidates via the epoch, never stale.
   const other = createDocument();
   const prevEpoch = VNode._childListEpoch;
   other.body.appendChild(other.createElement('section'));
   assert.ok(VNode._childListEpoch > prevEpoch);
   assert.deepEqual(scenePassWalkOrder(root), naivePreorder(root));
+});
+
+test('topology epoch: 100 single-text textContent writes keep epoch, structural writes bump exactly once', () => {
+  const doc = createDocument();
+  const root = doc.documentElement;
+  const host = doc.createElement('div');
+  root.appendChild(host);
+  const initial = doc.createElement('span');
+  initial.textContent = 'seed';
+  host.appendChild(initial);
+  scenePassWalkOrder(root);
+  resetScenePassWalkStats();
+
+  // 100 single-text textContent rewrites: node identity kept, topology epoch unchanged.
+  const textNode = initial.childNodes[0];
+  const epochBefore = VNode._childListEpoch;
+  for (let i = 0; i < 100; i += 1) {
+    initial.textContent = `score:${i}`;
+    assert.equal(initial.childNodes[0], textNode, `write ${i} keeps the VText node`);
+  }
+  assert.equal(VNode._childListEpoch, epochBefore, 'text-only writes do not bump the topology epoch');
+  assert.deepEqual(scenePassWalkOrder(root), naivePreorder(root));
+  assert.equal(scenePassWalkStats().builds, 0, '100 text-only writes rebuild the walk zero times');
+  assert.equal(scenePassWalkStats().hits, 1, 'cached walk entry served via epoch check');
+
+  // appendChild bumps the epoch exactly once (no duplicate bump from the dirty enqueue).
+  const appended = doc.createElement('b');
+  let e0 = VNode._childListEpoch;
+  host.appendChild(appended);
+  assert.equal(VNode._childListEpoch, e0 + 1, 'appendChild bumps epoch once');
+
+  // removeChild bumps the epoch exactly once.
+  e0 = VNode._childListEpoch;
+  host.removeChild(appended);
+  assert.equal(VNode._childListEpoch, e0 + 1, 'removeChild bumps epoch once');
+
+  // innerHTML replacement bumps the epoch (unlink + link per replaced child).
+  e0 = VNode._childListEpoch;
+  host.innerHTML = '<p>a</p><p>b</p>';
+  assert.ok(VNode._childListEpoch > e0, 'innerHTML replacement bumps epoch');
+
+  // Element-replacing textContent (multiple children -> single text) bumps the epoch.
+  e0 = VNode._childListEpoch;
+  host.textContent = 'replaced';
+  assert.ok(VNode._childListEpoch > e0, 'element-replacing textContent bumps epoch');
+
+  // Clearing to empty unlinks the text child and bumps the epoch.
+  e0 = VNode._childListEpoch;
+  host.textContent = '';
+  assert.equal(host.childNodes.length, 0);
+  assert.ok(VNode._childListEpoch > e0, 'textContent clear bumps epoch');
+
+  // Mixed textContent + structural sequence: preorder stays exact after every step.
+  host.textContent = 'counter 0';
+  assert.deepEqual(scenePassWalkOrder(root), naivePreorder(root));
+  for (let i = 1; i <= 10; i += 1) {
+    host.textContent = `counter ${i}`;
+    assert.deepEqual(scenePassWalkOrder(root), naivePreorder(root), `mixed step ${i} text`);
+    if (i % 2 === 0) {
+      const extra = doc.createElement('i');
+      host.appendChild(extra);
+      assert.deepEqual(scenePassWalkOrder(root), naivePreorder(root), `mixed step ${i} append`);
+    } else {
+      const last = host.lastChild;
+      if (last && last.nodeType === 1) host.removeChild(last);
+      assert.deepEqual(scenePassWalkOrder(root), naivePreorder(root), `mixed step ${i} remove`);
+    }
+  }
 });
