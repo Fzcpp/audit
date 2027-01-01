@@ -229,7 +229,7 @@ test('prefixes: CORE_NAMESPACE_PREFIX matches committed dist export names', () =
   const entries = WebAssembly.Module.exports(module);
   assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist artifact must have 0 imports');
   const names = entries.filter((entry) => entry.kind === 'function').map((entry) => entry.name);
-  const expectedCounts = { layout: 54, style: 101, render: 101, font: 18, hit: 11, svg: 15, anim: 12, arena: 7 };
+  const expectedCounts = { layout: 54, style: 104, render: 101, font: 18, hit: 11, svg: 15, anim: 12, arena: 7 };
 
   for (const ns of CORE_NAMESPACES) {
     const prefix = CORE_NAMESPACE_PREFIX[ns];
