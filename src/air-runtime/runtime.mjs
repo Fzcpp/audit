@@ -838,6 +838,70 @@ function sideTablesSignatureOf(tables) {
   return fingerprintPlanValue(tables, 0, new Set());
 }
 
+// M757: kernel-decoded side tables are deeply frozen once and re-decoded only when
+// their bytes change, so a deeply-frozen plain data graph can be compared by object
+// identity (O(1)) instead of the M1400 content fingerprint, whose 256-row / depth-6
+// limits return null on real-game tables and force a rebuild every clean frame.
+// Typed arrays, Map/Set, and accessor properties never qualify: Object.freeze does
+// not stop indexed writes on an ArrayBuffer view, Map/Set entry writes, or a getter
+// returning new values. The WeakSet memo makes the deep scan a one-time cost.
+const DEEPLY_FROZEN_SIDE_TABLES = new WeakSet();
+function isDeeplyFrozenSideTablesOnce(value, trail) {
+  if (value === null || typeof value !== 'object') return false;
+  if (DEEPLY_FROZEN_SIDE_TABLES.has(value)) return true;
+  if (ArrayBuffer.isView(value)) return false;
+  if (value instanceof Map || value instanceof Set) return false;
+  if (!Object.isFrozen(value)) return false;
+  const seen = trail === undefined ? new Set() : trail;
+  if (seen.has(value)) return true;
+  seen.add(value);
+  let ok = true;
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        const item = value[i];
+        if (item !== null && typeof item === 'object' && !isDeeplyFrozenSideTablesOnce(item, seen)) {
+          ok = false;
+          break;
+        }
+      }
+    } else {
+      const proto = Object.getPrototypeOf(value);
+      if (proto !== Object.prototype && proto !== null) {
+        ok = false;
+      } else {
+        const keys = Object.keys(value);
+        for (let i = 0; i < keys.length; i += 1) {
+          const desc = Object.getOwnPropertyDescriptor(value, keys[i]);
+          if (!desc || desc.get || desc.set) {
+            ok = false;
+            break;
+          }
+          const item = desc.value;
+          if (item !== null && typeof item === 'object' && !isDeeplyFrozenSideTablesOnce(item, seen)) {
+            ok = false;
+            break;
+          }
+        }
+      }
+    }
+  } catch (_deepFrozenScanError) {
+    ok = false;
+  } finally {
+    seen.delete(value);
+  }
+  if (ok) DEEPLY_FROZEN_SIDE_TABLES.add(value);
+  return ok;
+}
+
+function sideTablesReuseMatch(current, cachedRef, cachedSignature) {
+  if (isDeeplyFrozenSideTablesOnce(current) && isDeeplyFrozenSideTablesOnce(cachedRef)) {
+    if (current === cachedRef) return true;
+  }
+  const signature = sideTablesSignatureOf(current);
+  return signature !== null && signature === cachedSignature;
+}
+
 // M1400 review fix (P1-2): render-plan resolves inline SVG quads through a
 // `resourceMap.svgResourceOf(node)` / `getSvgResource` bridge whose backing registry can
 // change behind the same map object without changing the normalized resource fields.
@@ -4943,6 +5007,8 @@ export function createAirRuntime(deps) {
   let cachedStickyDisplacements = null;
   let cachedSideTablesSignature = null;
   let cachedSideTablesV2Signature = null;
+  let cachedSideTablesRef = null;
+  let cachedSideTablesV2Ref = null;
   let cachedResourceSignature = null;
   let cachedSvgResolverVersion = null;
   let cachedProviderSnapshot = null;
@@ -5411,6 +5477,8 @@ export function createAirRuntime(deps) {
     cachedStickyDisplacements = stickyDisplacements ? new Map(stickyDisplacements) : null;
     cachedSideTablesSignature = null;
     cachedSideTablesV2Signature = null;
+    cachedSideTablesRef = sideTables;
+    cachedSideTablesV2Ref = sideTablesV2;
     cachedResourceSignature = resourceSignatureOf(deps.resourceMap) ?? 'opaque';
     cachedSvgResolverVersion = svgResolverVersionOf(deps.resourceMap);
     cachedProviderSnapshot = providerInputSnapshot;
@@ -5434,6 +5502,8 @@ export function createAirRuntime(deps) {
     cachedStickyDisplacements = null;
     cachedSideTablesSignature = null;
     cachedSideTablesV2Signature = null;
+    cachedSideTablesRef = null;
+    cachedSideTablesV2Ref = null;
     cachedResourceSignature = null;
     cachedSvgResolverVersion = null;
     cachedProviderSnapshot = null;
@@ -5510,10 +5580,8 @@ export function createAirRuntime(deps) {
       // M1417: versioned plans rely on the provider version token (which covers
       // all side-table outputs); unversioned plans keep the M1400 side-table
       // fingerprint gate unchanged.
-      const sideSignature = sideTablesSignatureOf(sideTables);
-      if (sideSignature === null || sideSignature !== cachedSideTablesSignature) return false;
-      const v2Signature = sideTablesSignatureOf(sideTablesV2);
-      if (v2Signature === null || v2Signature !== cachedSideTablesV2Signature) return false;
+      if (!sideTablesReuseMatch(sideTables, cachedSideTablesRef, cachedSideTablesSignature)) return false;
+      if (!sideTablesReuseMatch(sideTablesV2, cachedSideTablesV2Ref, cachedSideTablesV2Signature)) return false;
     }
     const resourceSignature = resourceSignatureOf(deps.resourceMap);
     if (resourceSignature === null || resourceSignature !== cachedResourceSignature) return false;
