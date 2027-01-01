@@ -4969,6 +4969,8 @@ export function createAirRuntime(deps) {
     return function readCurrentFontState(atlas, metricsProvider) {
       const cheap = [
         providerVersionToken(fontEngine),
+        textRunMemoVersionField(fontEngine, 'epoch'),
+        textRunMemoVersionField(fontEngine, 'fontEpoch'),
         fontEngine && typeof fontEngine === 'object' ? fontEngine.faceOpened : undefined,
         atlas && typeof atlas.size === 'number' ? atlas.size : undefined,
         atlas && typeof atlas.pageCount === 'number' ? atlas.pageCount : undefined,
@@ -5019,6 +5021,7 @@ export function createAirRuntime(deps) {
       fontEngine && typeof fontEngine.resolveRasterFont === 'function' ? fontEngine.resolveRasterFont : null,
       fontEngine && typeof fontEngine.measureText === 'function' ? fontEngine.measureText : null,
       typeof deps.measureText === 'function' ? deps.measureText : null,
+      measureTextRaw,
     ];
     const rect = ctx && ctx.rect && typeof ctx.rect === 'object' ? ctx.rect : null;
     values.push(
@@ -5068,7 +5071,7 @@ export function createAirRuntime(deps) {
   }
 
   function textRunMemoArrayMatches(a, b) {
-    if (a === null || b === null) return a === b;
+    if (a == null || b == null) return a == null && b == null;
     if (a.length !== b.length) return false;
     for (let i = 0; i < a.length; i += 1) {
       if (!Object.is(a[i], b[i])) return false;
@@ -5126,8 +5129,9 @@ export function createAirRuntime(deps) {
       const value = descriptor.value;
       if (Array.isArray(value)) {
         descriptor.value = value.slice();
-      } else if (typeof key === 'symbol' && value && typeof value === 'object') {
-        descriptor.value = Array.isArray(value) ? value.slice() : { ...value };
+      } else if (value && typeof value === 'object' && !ArrayBuffer.isView(value)) {
+        const proto = Object.getPrototypeOf(value);
+        if (proto === Object.prototype || proto === null) descriptor.value = { ...value };
       }
     }
     return Object.create(Object.getPrototypeOf(glyph), descriptors);
@@ -5209,12 +5213,14 @@ export function createAirRuntime(deps) {
     };
     const finishOptionsAttempt = (node, ctx, memoState, wrapBefore, baseOptions, result) => {
       if (result === undefined || result === null) return null;
-      let adapted = null;
-      if (isLayoutResult(result)) adapted = adaptLayoutResult(node, ctx, result, baseOptions);
-      else if (isRunResult(result)) adapted = result;
-      if (adapted === null) return null;
-      storeTextRunMemo(node, memoState, wrapBefore, baseOptions, adapted);
-      return adapted;
+      if (isLayoutResult(result)) {
+        const adapted = adaptLayoutResult(node, ctx, result, baseOptions);
+        if (adapted === null) return null;
+        storeTextRunMemo(node, memoState, wrapBefore, baseOptions, adapted);
+        return adapted;
+      }
+      if (isRunResult(result)) return result;
+      return null;
     };
     const runLegacyAttempt = (node, ctx) => {
       const result = method.call(thisArg, node, ctx);
