@@ -458,6 +458,8 @@ function normalizeEnum(value, lookup) {
     return mapped !== undefined ? mapped : lookup.fallback;
   }
   if (typeof value === 'string') {
+    const direct = lookup.byString.get(value);
+    if (direct !== undefined) return direct;
     const s = value.trim().toLowerCase();
     if (s === 'pre-wrap' || s === 'prewrap' || s === 'pre_wrap') return 'pre-wrap';
     if (s === 'pre-line' || s === 'preline' || s === 'pre_line') return 'pre-line';
@@ -503,8 +505,7 @@ function parsePxNumber(value, fontSizePx, fallback, allowMultiplier = false, all
   return fallback;
 }
 
-export function applyTextTransform(text, textTransform) {
-  const mode = normalizeEnum(textTransform, TEXT_TRANSFORM_LOOKUP);
+function computeTextTransform(text, mode) {
   if (mode === 'uppercase') return text.toUpperCase();
   if (mode === 'lowercase') return text.toLowerCase();
   if (mode === 'capitalize') {
@@ -533,8 +534,44 @@ export function applyTextTransform(text, textTransform) {
   return text;
 }
 
-function normalizeWhiteSpaceText(rawText, mode) {
-  const unified = (rawText == null ? '' : String(rawText)).replace(/\r\n?/g, '\n');
+export function applyTextTransform(text, textTransform) {
+  const mode = normalizeEnum(textTransform, TEXT_TRANSFORM_LOOKUP);
+  if (mode === 'none') return text;
+  if (typeof text !== 'string' || text.length > SHORT_TEXT_CACHE_MAX_LENGTH) {
+    return computeTextTransform(text, mode);
+  }
+  const key = `${mode}\u0000${text}`;
+  const cached = textTransformShortCache.get(key);
+  if (cached !== undefined) {
+    textTransformShortCache.delete(key);
+    textTransformShortCache.set(key, cached);
+    return cached;
+  }
+  const computed = computeTextTransform(text, mode);
+  setShortTextCacheEntry(textTransformShortCache, 0, key, computed, text.length);
+  return computed;
+}
+
+function whiteSpaceRewriteNeeded(str, mode) {
+  if (mode === 'pre' || mode === 'pre-wrap') return str.indexOf('\r') >= 0;
+  let prevSpace = false;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code === 0x0d || code === 0x09 || code === 0x0b || code === 0x0c || code === 0x85) return true;
+    if (code === 0x0a && mode !== 'pre-line') return true;
+    if (code === 0x20) {
+      if (prevSpace) return true;
+      prevSpace = true;
+    } else {
+      prevSpace = false;
+    }
+  }
+  return false;
+}
+
+function computeNormalizedWhiteSpace(str, mode) {
+  if (!whiteSpaceRewriteNeeded(str, mode)) return str;
+  const unified = str.replace(/\r\n?/g, '\n');
   if (mode === 'pre' || mode === 'pre-wrap') return unified;
   // 可折叠 BK/NL（VT/FF/NEL）在折叠模式下先化简为空格字符，再统一处理：
   // pre-line 逐段正则只把 [ \t] 折叠成一个空格（不再吞 FF/VT/NEL 并合并为同一空格步进），
@@ -547,6 +584,23 @@ function normalizeWhiteSpaceText(rawText, mode) {
       .join('\n');
   }
   return folded.replace(/[\t\n ]+/g, ' ');
+}
+
+function normalizeWhiteSpaceText(rawText, mode) {
+  const str = rawText == null ? '' : String(rawText);
+  if (typeof rawText !== 'string' || rawText.length > SHORT_TEXT_CACHE_MAX_LENGTH) {
+    return computeNormalizedWhiteSpace(str, mode);
+  }
+  const key = `${mode}\u0000${rawText}`;
+  const cached = whiteSpaceShortCache.get(key);
+  if (cached !== undefined) {
+    whiteSpaceShortCache.delete(key);
+    whiteSpaceShortCache.set(key, cached);
+    return cached;
+  }
+  const computed = computeNormalizedWhiteSpace(str, mode);
+  setShortTextCacheEntry(whiteSpaceShortCache, 1, key, computed, rawText.length);
+  return computed;
 }
 
 // Persistent, bounded structural line-break plan cache (keyed by the
@@ -564,6 +618,36 @@ const ITEM_PLAN_MAX_TEXT_LENGTH = 65536;
 const ITEM_PLAN_CACHE_CHAR_BUDGET = 262144;
 const itemPlanCaches = [new Map(), new Map()]; // [0] trim-edge modes, [1] pre/pre-wrap
 const itemPlanCacheChars = [0, 0];
+
+// Bounded caches for pure short-text preprocessing (applyTextTransform and
+// normalizeWhiteSpaceText). Both are deterministic functions of (text, mode)
+// only — no font, size, provider metric or layout option enters the result —
+// so repeated UI labels skip the regex/case pipeline without any cross-font
+// pollution risk. Bounded by entry count, per-text length and retained chars.
+const SHORT_TEXT_CACHE_LIMIT = 8192;
+const SHORT_TEXT_CACHE_MAX_LENGTH = 512;
+const SHORT_TEXT_CACHE_CHAR_BUDGET = 262144;
+const textTransformShortCache = new Map();
+const whiteSpaceShortCache = new Map();
+const shortTextCacheChars = [0, 0];
+
+function setShortTextCacheEntry(cache, slot, key, value, textLength) {
+  if (textLength > SHORT_TEXT_CACHE_MAX_LENGTH) return;
+  let chars = shortTextCacheChars[slot];
+  const existing = cache.get(key);
+  if (existing !== undefined) {
+    chars -= key.length;
+    cache.delete(key);
+  }
+  while (cache.size > 0 && (cache.size >= SHORT_TEXT_CACHE_LIMIT || chars + key.length > SHORT_TEXT_CACHE_CHAR_BUDGET)) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+    chars -= oldestKey.length;
+  }
+  cache.set(key, value);
+  shortTextCacheChars[slot] = chars + key.length;
+}
 
 // Bounded cross-pass memo of text-layout kernel OUTPUTS (measure / break
 // opportunities). A miss calls the exact same wasm export; a hit returns a
@@ -665,9 +749,12 @@ function metricsProviderMemoId(provider) {
   return id;
 }
 
+const METRICS_PROVIDER_VERSION_KEYS = ['version', 'revision', 'generation', 'epoch'];
+
 function metricsProviderVersionToken(provider) {
   let out = '';
-  for (const key of ['version', 'revision', 'generation', 'epoch']) {
+  for (let ki = 0; ki < METRICS_PROVIDER_VERSION_KEYS.length; ki += 1) {
+    const key = METRICS_PROVIDER_VERSION_KEYS[ki];
     let raw;
     try {
       raw = provider[key];
@@ -684,7 +771,7 @@ function metricsProviderVersionToken(provider) {
 // exact number round-trips, sorted object keys. Returns null for values that
 // cannot be serialized exactly (functions, symbols, cycles, deep nesting) so
 // the caller skips memoization instead of risking a weak fingerprint.
-function memoSerializeValue(value, depth = 0, seen = new Set()) {
+function memoSerializeValue(value, depth = 0, seen = null) {
   if (value === null) return 'n';
   const type = typeof value;
   if (type === 'undefined') return 'u';
@@ -693,13 +780,15 @@ function memoSerializeValue(value, depth = 0, seen = new Set()) {
   if (type === 'string') return `s${value.length}:${value}`;
   if (type === 'bigint') return `i${value.toString()}`;
   if (type !== 'object') return null;
-  if (depth > 4 || seen.has(value)) return null;
-  seen.add(value);
+  if (depth > 4) return null;
+  const activeSeen = seen === null ? new Set() : seen;
+  if (activeSeen.has(value)) return null;
+  activeSeen.add(value);
   try {
     if (Array.isArray(value)) {
       const parts = new Array(value.length);
       for (let i = 0; i < value.length; i += 1) {
-        const part = memoSerializeValue(value[i], depth + 1, seen);
+        const part = memoSerializeValue(value[i], depth + 1, activeSeen);
         if (part === null) return null;
         parts[i] = part;
       }
@@ -709,8 +798,8 @@ function memoSerializeValue(value, depth = 0, seen = new Set()) {
     const parts = new Array(keys.length);
     for (let i = 0; i < keys.length; i += 1) {
       const key = keys[i];
-      const encodedKey = memoSerializeValue(key, depth + 1, seen);
-      const encodedValue = memoSerializeValue(value[key], depth + 1, seen);
+      const encodedKey = memoSerializeValue(key, depth + 1, activeSeen);
+      const encodedValue = memoSerializeValue(value[key], depth + 1, activeSeen);
       if (encodedKey === null || encodedValue === null) return null;
       parts[i] = `${encodedKey}=${encodedValue}`;
     }
@@ -718,45 +807,45 @@ function memoSerializeValue(value, depth = 0, seen = new Set()) {
   } catch (_serializeError) {
     return null;
   } finally {
-    seen.delete(value);
+    activeSeen.delete(value);
   }
 }
 
 function buildLayoutWrapMemoKey(params) {
   const providerId = metricsProviderMemoId(params.provider);
   if (providerId === 0) return null;
-  const faceKey = memoSerializeValue(params.reader.face, 0, new Set());
+  const faceKey = memoSerializeValue(params.reader.face);
   if (faceKey === null) return null;
   const metricsKey = [
-    memoSerializeValue(params.reader.ascentPx, 0, new Set()),
-    memoSerializeValue(params.reader.descentPx, 0, new Set()),
-    memoSerializeValue(params.reader.lineGapPx, 0, new Set()),
-    memoSerializeValue(params.reader.naturalLineHeightPx, 0, new Set()),
+    memoSerializeValue(params.reader.ascentPx),
+    memoSerializeValue(params.reader.descentPx),
+    memoSerializeValue(params.reader.lineGapPx),
+    memoSerializeValue(params.reader.naturalLineHeightPx),
   ].join('|');
   return [
     `pid:${providerId}`,
     `pver:${metricsProviderVersionToken(params.provider)}`,
     `met:${metricsKey}`,
     `face:${faceKey}`,
-    `txt:${memoSerializeValue(params.rawInputText, 0, new Set())}`,
-    `vis:${memoSerializeValue(params.visualFullText, 0, new Set())}`,
-    `norm:${memoSerializeValue(params.normalized, 0, new Set())}`,
-    `fs:${memoSerializeValue(params.fontSizePx, 0, new Set())}`,
-    `ls:${memoSerializeValue(params.letterSpacing, 0, new Set())}`,
-    `ws:${memoSerializeValue(params.wordSpacing, 0, new Set())}`,
-    `lh:${memoSerializeValue(params.lineHeightPx, 0, new Set())}`,
-    `mw:${memoSerializeValue(params.maxWidth, 0, new Set())}`,
+    `txt:${memoSerializeValue(params.rawInputText)}`,
+    `vis:${memoSerializeValue(params.visualFullText)}`,
+    `norm:${memoSerializeValue(params.normalized)}`,
+    `fs:${memoSerializeValue(params.fontSizePx)}`,
+    `ls:${memoSerializeValue(params.letterSpacing)}`,
+    `ws:${memoSerializeValue(params.wordSpacing)}`,
+    `lh:${memoSerializeValue(params.lineHeightPx)}`,
+    `mw:${memoSerializeValue(params.maxWidth)}`,
     `cw:${params.canWrap ? 1 : 0}`,
     `ps:${params.preserveSpaces ? 1 : 0}`,
-    `wsp:${memoSerializeValue(params.whiteSpace, 0, new Set())}`,
-    `ta:${memoSerializeValue(params.textAlign, 0, new Set())}`,
-    `tt:${memoSerializeValue(params.textTransform, 0, new Set())}`,
+    `wsp:${memoSerializeValue(params.whiteSpace)}`,
+    `ta:${memoSerializeValue(params.textAlign)}`,
+    `tt:${memoSerializeValue(params.textTransform)}`,
     `k:${params.includeKerning ? 1 : 0}`,
-    `tab:${params.tabStops ? 1 : 0}:${memoSerializeValue(params.tabSizePx, 0, new Set())}`,
+    `tab:${params.tabStops ? 1 : 0}:${memoSerializeValue(params.tabSizePx)}`,
     `tn:${params.tabularNumeric ? 1 : 0}`,
     `gf:${params.hasFontIdResolver ? 1 : 0}`,
-    `loc:${memoSerializeValue(params.localeKey, 0, new Set())}`,
-    `dir:${memoSerializeValue(params.directionKey, 0, new Set())}`,
+    `loc:${memoSerializeValue(params.localeKey)}`,
+    `dir:${memoSerializeValue(params.directionKey)}`,
   ].join('\u0001');
 }
 
@@ -840,6 +929,10 @@ export function clearTextLayoutMemoCaches() {
   }
   layoutWrapMemo.clear();
   layoutWrapMemoChars = 0;
+  textTransformShortCache.clear();
+  whiteSpaceShortCache.clear();
+  shortTextCacheChars[0] = 0;
+  shortTextCacheChars[1] = 0;
   for (const reset of kernelMemoResets) reset();
 }
 
@@ -1850,45 +1943,54 @@ function isFontShaperAuthorityLike(value) {
 
 function resolveLayoutMetricsProvider(opts) {
   const provider = opts.metricsProvider;
-  const authorities = [];
-  for (const key of AUTHORITY_OPTION_KEYS) {
-    const value = opts[key];
-    if (value !== undefined && value !== null) authorities.push({ key, value });
-  }
-  if (authorities.length === 2 && authorities[0].value !== authorities[1].value) {
+  const authorityA = opts[AUTHORITY_OPTION_KEYS[0]];
+  const authorityB = opts[AUTHORITY_OPTION_KEYS[1]];
+  const hasA = authorityA !== undefined && authorityA !== null;
+  const hasB = authorityB !== undefined && authorityB !== null;
+  if (hasA && hasB && authorityA !== authorityB) {
     throw layoutError(
       'layoutText received conflicting fontAuthority and fontShaperAuthority options',
       TEXT_LAYOUT_ERROR.METRICS_SOURCE_CONFLICT,
-      { sources: authorities.map((entry) => entry.key) },
+      { sources: [AUTHORITY_OPTION_KEYS[0], AUTHORITY_OPTION_KEYS[1]] },
     );
   }
-  const authorityOption = authorities.length > 0 ? authorities[0] : null;
+  let authorityKey = null;
+  let authorityValue = null;
+  if (hasA) {
+    authorityKey = AUTHORITY_OPTION_KEYS[0];
+    authorityValue = authorityA;
+  } else if (hasB) {
+    authorityKey = AUTHORITY_OPTION_KEYS[1];
+    authorityValue = authorityB;
+  }
   const hasProvider = provider !== undefined && provider !== null;
-  if (hasProvider && authorityOption && provider !== authorityOption.value) {
+  if (hasProvider && authorityKey !== null && provider !== authorityValue) {
     throw layoutError(
-      `layoutText received both metricsProvider and ${authorityOption.key}; pass exactly one metrics source`,
+      `layoutText received both metricsProvider and ${authorityKey}; pass exactly one metrics source`,
       TEXT_LAYOUT_ERROR.METRICS_SOURCE_CONFLICT,
-      { sources: ['metricsProvider', authorityOption.key] },
+      { sources: ['metricsProvider', authorityKey] },
     );
   }
   if (hasProvider) {
     return isFontShaperAuthorityLike(provider) ? provider.toMetricsProvider() : provider;
   }
-  if (authorityOption) {
-    if (!isFontShaperAuthorityLike(authorityOption.value)) {
+  if (authorityKey !== null) {
+    if (!isFontShaperAuthorityLike(authorityValue)) {
       throw layoutError(
-        `layoutText ${authorityOption.key} must be a FontShaperAuthority created by createFontShaperAuthority(...)`,
+        `layoutText ${authorityKey} must be a FontShaperAuthority created by createFontShaperAuthority(...)`,
         TEXT_LAYOUT_ERROR.INVALID_FONT_AUTHORITY,
-        { source: authorityOption.key, valueType: typeof authorityOption.value },
+        { source: authorityKey, valueType: typeof authorityValue },
       );
     }
-    return authorityOption.value.toMetricsProvider();
+    return authorityValue.toMetricsProvider();
   }
   throw layoutError(
     'layoutText requires metricsProvider.getAdvance(face, codePoint) and metricsProvider.getMetrics(face) (or a font-shaper authority)',
     TEXT_LAYOUT_ERROR.METRICS_PROVIDER_REQUIRED,
   );
 }
+
+const ZERO_KERN_FN = () => 0;
 
 function makeMetricReader(metricsProviderInput, fontSpec) {
   // A FontShaperAuthority is normalized through its own provider adapter so
@@ -1968,12 +2070,13 @@ function makeMetricReader(metricsProviderInput, fontSpec) {
   }
 
   const advanceTakesFace = probeTakesFace(metricsProvider.getAdvance, 2);
-  const advanceCache = new Map();
-  const fontIdCache = new Map();
+  let advanceCache = null;
+  let fontIdCache = null;
   const hasGetFontId = typeof metricsProvider.getFontId === 'function';
   const hasResolveForCodePoint = typeof metricsProvider.resolveForCodePoint === 'function';
   const hasGetAdvanceForCodePoint = typeof metricsProvider.getAdvanceForCodePoint === 'function';
   const getAdvance = (cp) => {
+    if (advanceCache === null) advanceCache = new Map();
     const cached = advanceCache.get(cp);
     if (cached !== undefined) return cached;
     let raw;
@@ -2011,11 +2114,13 @@ function makeMetricReader(metricsProviderInput, fontSpec) {
     }
     advanceCache.set(cp, n);
     if (haveResolvedFontId) {
+      if (fontIdCache === null) fontIdCache = new Map();
       fontIdCache.set(cp, resolvedFontId === null || resolvedFontId === undefined ? null : String(resolvedFontId));
     }
     return n;
   };
   const getFontId = (cp) => {
+    if (fontIdCache === null) fontIdCache = new Map();
     const cachedId = fontIdCache.get(cp);
     if (cachedId !== undefined) return cachedId;
     // Force the advance measurement first so a getAdvanceForCodePoint /
@@ -2034,9 +2139,10 @@ function makeMetricReader(metricsProviderInput, fontSpec) {
   let kernFn = null;
   if (typeof metricsProvider.getKern === 'function') {
     const takesFace = probeTakesFace(metricsProvider.getKern, 3);
-    const kernCache = new Map();
+    let kernCache = null;
     kernFn = (a, b) => {
       const cacheKey = a * 0x110000 + b;
+      if (kernCache === null) kernCache = new Map();
       const cached = kernCache.get(cacheKey);
       if (cached !== undefined) return cached;
       const raw = takesFace ? metricsProvider.getKern(face, a, b) : metricsProvider.getKern(a, b);
@@ -2052,9 +2158,10 @@ function makeMetricReader(metricsProviderInput, fontSpec) {
       return n;
     };
   } else if (typeof metricsProvider.kern === 'function') {
-    const kernCache = new Map();
+    let kernCache = null;
     kernFn = (a, b) => {
       const cacheKey = a * 0x110000 + b;
+      if (kernCache === null) kernCache = new Map();
       const cached = kernCache.get(cacheKey);
       if (cached !== undefined) return cached;
       const raw = metricsProvider.kern(a, b);
@@ -2129,7 +2236,7 @@ function makeMetricReader(metricsProviderInput, fontSpec) {
     face,
     getAdvance,
     getFontId: hasGetFontId || hasResolveForCodePoint || hasGetAdvanceForCodePoint ? getFontId : undefined,
-    getKern: kernFn || (() => 0),
+    getKern: kernFn || ZERO_KERN_FN,
     ascentPx,
     descentPx,
     lineGapPx,
@@ -2440,6 +2547,17 @@ function computeLayoutWrapCore({
   return { rawLines, fallbackRuns };
 }
 
+function copyObjectWith(source, key, value) {
+  const out = {};
+  const keys = Object.keys(source);
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i];
+    out[k] = source[k];
+  }
+  out[key] = value;
+  return out;
+}
+
 export function layoutText(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const rawInputText = opts.text == null ? '' : String(opts.text);
@@ -2456,7 +2574,7 @@ export function layoutText(options = {}) {
   const includeKerning = !fontKerningDisabled && opts.includeKerning !== false && opts.kerning !== false;
 
   const resolvedMetricsProvider = resolveLayoutMetricsProvider(opts);
-  const reader = makeMetricReader(resolvedMetricsProvider, { ...font, sizePx: fontSizePx });
+  const reader = makeMetricReader(resolvedMetricsProvider, copyObjectWith(font, 'sizePx', fontSizePx));
   const ascentPx = reader.ascentPx;
   const descentPx = reader.descentPx;
   // lineHeightPx 严格按像素（不把 (0,4) 小数当倍数）；无单位倍数只用于 opts.lineHeight。
@@ -2489,10 +2607,13 @@ export function layoutText(options = {}) {
   // 缺省停宽只在需要时（保留模式且未显式传值）才查询一次空格度量——普通文本不额外打扰 provider
   // （M586/M607 的「按唯一码点备忘」计数契约：无空格文本不应多一针 cp=0x20 查询）。
   const rawTabSize = opts.tabSize !== undefined ? opts.tabSize : font.tabSize;
-  const defaultTabPx = () => 8 * Math.max(0, Number(reader.getAdvance(0x20)) || 0);
-  const tabSizePx = preserveSpaces
-    ? (rawTabSize !== undefined ? parsePxNumber(rawTabSize, fontSizePx, defaultTabPx(), false) : defaultTabPx())
-    : 0;
+  let tabSizePx = 0;
+  if (preserveSpaces) {
+    const defaultTabPx = 8 * Math.max(0, Number(reader.getAdvance(0x20)) || 0);
+    tabSizePx = rawTabSize !== undefined
+      ? parsePxNumber(rawTabSize, fontSizePx, defaultTabPx, false)
+      : defaultTabPx;
+  }
   const tabStops = preserveSpaces && tabSizePx > 0;
   // M1001: 有效 tabular-nums 请求（font-feature-settings tnum > fontVariantNumeric >
   // font-variant 简写）时在 buildItems 内等宽化数字 baseAdvance；未请求/非法声明时
@@ -2555,7 +2676,10 @@ export function layoutText(options = {}) {
     if (memoKey !== null) setLayoutWrapMemo(memoKey, rawLines, fallbackRuns, normalized.length);
   }
 
-  const contentWidth = rawLines.reduce((m, l) => Math.max(m, l.width), 0);
+  let contentWidth = 0;
+  for (let li = 0; li < rawLines.length; li += 1) {
+    contentWidth = Math.max(contentWidth, rawLines[li].width);
+  }
   const fixedWidth = opts.width !== undefined && opts.width !== null
     ? parsePxNumber(opts.width, fontSizePx, NaN, false)
     : NaN;
@@ -2567,7 +2691,9 @@ export function layoutText(options = {}) {
     ? Math.max(contentWidth, alignWidth)
     : (Number.isFinite(fixedWidth) && fixedWidth >= 0 ? Math.max(contentWidth, fixedWidth) : contentWidth);
 
-  const lines = rawLines.map((rl, lineIndex) => {
+  const lines = new Array(rawLines.length);
+  for (let lineIndex = 0; lineIndex < rawLines.length; lineIndex += 1) {
+    const rl = rawLines[lineIndex];
     const lineTop = lineIndex * lineHeightPx;
     const baselineY = lineTop + (lineHeightPx - (ascentPx + descentPx)) / 2 + ascentPx;
     // M940/M1222: center/right alignment measures the folded (untrimmed) width —
@@ -2609,9 +2735,14 @@ export function layoutText(options = {}) {
       if (justifyCount > 0 && alignWidth > rl.width) justifyExtra = (alignWidth - rl.width) / justifyCount;
     }
 
+    const rawGlyphs = rl.glyphs;
+    const glyphs = new Array(rawGlyphs.length);
     let penX = xOffset;
-    const glyphs = rl.glyphs.map((g, gi) => {
-      const extra = justifyExtra > 0 && g.justifySpace && gi <= justifyLastEligible ? justifyExtra : 0;
+    const hasJustify = justifyExtra > 0;
+    for (let gi = 0; gi < rawGlyphs.length; gi += 1) {
+      const g = rawGlyphs[gi];
+      let extra = 0;
+      if (hasJustify && g.justifySpace && gi <= justifyLastEligible) extra = justifyExtra;
       const glyph = {
         codePoint: g.codePoint,
         char: g.char,
@@ -2625,8 +2756,8 @@ export function layoutText(options = {}) {
       if (g.hidden) {
         Object.defineProperty(glyph, 'hidden', { value: true, enumerable: false, writable: true, configurable: true });
       }
-      return glyph;
-    });
+      glyphs[gi] = glyph;
+    }
 
     const lineObj = {
       text: rl.text,
@@ -2641,33 +2772,34 @@ export function layoutText(options = {}) {
       glyphs,
     };
     if (justifyExtra > 0) lineObj.justifyExtra = justifyExtra;
-    return lineObj;
-  });
+    lines[lineIndex] = lineObj;
+  }
 
   let glyphCount = 0;
-  for (const l of lines) glyphCount += l.glyphs.length;
+  for (let li = 0; li < lines.length; li += 1) glyphCount += lines[li].glyphs.length;
 
   const rectHeight = lines.length * lineHeightPx;
-  return {
+  const result = {
     text: rawInputText,
     originalText: rawInputText,
     visualText: visualFullText,
-    ...(fallbackRuns ? { runs: fallbackRuns } : {}),
-    lines,
-    rect: { width: rectWidth, height: rectHeight },
-    width: rectWidth,
-    height: rectHeight,
-    lineHeightPx,
-    ascentPx,
-    descentPx,
-    glyphCount,
-    whiteSpace,
-    textAlign,
-    textTransform,
-    letterSpacing,
-    wordSpacing,
-    ...(tabStops ? { tabSize: tabSizePx } : {}),
   };
+  if (fallbackRuns) result.runs = fallbackRuns;
+  result.lines = lines;
+  result.rect = { width: rectWidth, height: rectHeight };
+  result.width = rectWidth;
+  result.height = rectHeight;
+  result.lineHeightPx = lineHeightPx;
+  result.ascentPx = ascentPx;
+  result.descentPx = descentPx;
+  result.glyphCount = glyphCount;
+  result.whiteSpace = whiteSpace;
+  result.textAlign = textAlign;
+  result.textTransform = textTransform;
+  result.letterSpacing = letterSpacing;
+  result.wordSpacing = wordSpacing;
+  if (tabStops) result.tabSize = tabSizePx;
+  return result;
 }
 
 function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, reader = null, softWrapEnd = false, endKind = 'paragraph-end', tabStops = false, tabSizePx = 0) {
@@ -2677,7 +2809,9 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, read
   if (tabStops && tabSizePx > 0) resolveTabAdvances(items, start, contentEnd, tabSizePx, letterSpacing, wordSpacing);
   let pen = 0;
   let textOut = '';
-  const glyphs = [];
+  const glyphCapacity = contentEnd > start ? contentEnd - start : 0;
+  const glyphs = new Array(glyphCapacity);
+  let glyphCount = 0;
   for (let i = start; i < contentEnd; i += 1) {
     const it = items[i];
     if (it.kind === 'hard-break') break;
@@ -2693,7 +2827,8 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, read
         const hyphFontId = reader.getFontId(0x2d);
         if (hyphFontId !== undefined) glyph.fontId = hyphFontId;
       }
-      glyphs.push(glyph);
+      glyphs[glyphCount] = glyph;
+      glyphCount += 1;
       textOut += '-';
       pen += advancePx;
       continue;
@@ -2710,10 +2845,12 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, read
       spacingAfter: !!it.spacingAfter,
     };
     if (it.fontId !== undefined) glyph.fontId = it.fontId;
-    glyphs.push(glyph);
+    glyphs[glyphCount] = glyph;
+    glyphCount += 1;
     textOut += it.char;
     pen += advancePx;
   }
+  if (glyphCount !== glyphCapacity) glyphs.length = glyphCount;
   return { text: textOut, width: pen, glyphs, endKind };
 }
 
@@ -4028,14 +4165,19 @@ export function measureTextRun(options = {}) {
     return { text: normalized, ...measured };
   }
 
-  const reader = makeMetricReader(resolveLayoutMetricsProvider(opts), { ...font, sizePx: fontSizePx });
+  const reader = makeMetricReader(resolveLayoutMetricsProvider(opts), copyObjectWith(font, 'sizePx', fontSizePx));
   let fallbackFont = font;
   if (tabularExplicit === true && !effectiveTabularNumericRequested(font)) {
-    fallbackFont = { ...font, fontVariantNumeric: 'tabular-nums' };
+    fallbackFont = copyObjectWith(font, 'fontVariantNumeric', 'tabular-nums');
   }
-  const layoutOptions = { ...opts, font: fallbackFont };
-  delete layoutOptions.textLayoutKernel;
-  delete layoutOptions.kernel;
+  const layoutOptions = {};
+  const optionKeys = Object.keys(opts);
+  for (let i = 0; i < optionKeys.length; i += 1) {
+    const key = optionKeys[i];
+    if (key === 'textLayoutKernel' || key === 'kernel') continue;
+    layoutOptions[key] = opts[key];
+  }
+  layoutOptions.font = fallbackFont;
   // Tab stops only apply to pre / pre-wrap (preserved tabs); keep the default
   // space-advance probe out of the other modes, like layoutText does.
   if (whiteSpace === 'pre' || whiteSpace === 'pre-wrap') {
@@ -4043,14 +4185,22 @@ export function measureTextRun(options = {}) {
     layoutOptions.tabSize = tabSize * spaceAdvance;
   }
   const result = layoutText(layoutOptions);
-  const glyphs = [];
+  const totalGlyphs = result.glyphCount;
+  const advances = new Array(totalGlyphs);
+  const chars = new Array(totalGlyphs);
+  let cursor = 0;
   for (let i = 0; i < result.lines.length; i += 1) {
     const lineGlyphs = result.lines[i].glyphs;
-    for (let g = 0; g < lineGlyphs.length; g += 1) glyphs.push(lineGlyphs[g]);
+    for (let g = 0; g < lineGlyphs.length; g += 1) {
+      const glyph = lineGlyphs[g];
+      chars[cursor] = glyph.char;
+      advances[cursor] = glyph.advancePx;
+      cursor += 1;
+    }
   }
   return {
-    text: glyphs.map((glyph) => glyph.char).join(''),
-    advances: glyphs.map((glyph) => glyph.advancePx),
+    text: chars.join(''),
+    advances,
     ascent: result.ascentPx,
     descent: result.descentPx,
     normalLineHeight: reader.naturalLineHeightPx,
