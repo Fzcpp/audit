@@ -492,7 +492,6 @@ test('真实引擎根构建：共享 __engine 复制统一核心 wasm(.br) 与�
   const engineOut = path.join(outRoot, ENGINE_DIR_NAME);
   const copied = [
     'src/air-web-boot/boot.mjs',
-    'src/air-web-boot/index.mjs',
     'src/air-platform/browser-host.mjs',
     'tools/air-sample-runner/browser-boot.mjs',
     'tools/air-sample-runner/step-clock.mjs',
