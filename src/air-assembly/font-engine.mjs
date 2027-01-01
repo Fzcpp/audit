@@ -336,25 +336,173 @@ export function normalizeFontFamily(value, fallback = 'font') {
   return first || fallback;
 }
 
-function quoteFamilyForCss(name) {
-  const value = String(name).trim();
-  if (/^[A-Za-z_\u00A0-\uFFFF][A-Za-z0-9_\u00A0-\uFFFF-]*(?: [A-Za-z0-9_\u00A0-\uFFFF-]+)*$/.test(value)) return value;
-  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+/* -------------------------------------------------------------------------- */
+/* Bounded memo for pure style / font-string parsing (M452)                    */
+/*                                                                            */
+/* Every memo below is keyed by a complete content fingerprint of the inputs   */
+/* that affect the result (never by object identity alone): a changed field    */
+/* recomputes immediately. String maps are FIFO-bounded (oldest half dropped   */
+/* at the limit); object-keyed entries use a WeakMap so no cross-component     */
+/* retention is possible. Returned records are fresh copies (or frozen         */
+/* read-only values for internal-only helpers), so a caller mutating a result  */
+/* can never poison a later call.                                             */
+/* -------------------------------------------------------------------------- */
+
+const PARSE_MEMO_LIMIT = 2048;
+const parseMemoStats = {
+  familyList: { hits: 0, misses: 0, size: 0 },
+  shorthand: { hits: 0, misses: 0, size: 0 },
+  descriptor: { hits: 0, misses: 0, size: 0 },
+  orderedCandidates: { hits: 0, misses: 0, size: 0 },
+  layout: { hits: 0, misses: 0, size: 0 },
+};
+
+/** Internal memo counters for perf/cache tests (M452). */
+export function getFontEngineMemoStats() {
+  return {
+    familyList: { ...parseMemoStats.familyList },
+    shorthand: { ...parseMemoStats.shorthand },
+    descriptor: { ...parseMemoStats.descriptor },
+    orderedCandidates: { ...parseMemoStats.orderedCandidates },
+    layout: { ...parseMemoStats.layout },
+  };
 }
+
+/** Reset the module memo counters (does not clear live caches). */
+export function resetFontEngineMemoStats() {
+  for (const bucket of Object.values(parseMemoStats)) {
+    bucket.hits = 0;
+    bucket.misses = 0;
+  }
+}
+
+function memoStoreBounded(map, key, value, limit) {
+  if (map.size >= limit) {
+    let drop = Math.ceil(limit / 2);
+    for (const existing of map.keys()) {
+      map.delete(existing);
+      drop -= 1;
+      if (drop <= 0) break;
+    }
+  }
+  map.set(key, value);
+}
+
+// Content tag for memo keys: primitives encode losslessly, arrays encode their items,
+// anything else (objects/functions/symbols) returns null so the caller skips the memo
+// rather than risking a stale hit. Never throws on hostile values.
+function memoTag(value, depth = 0) {
+  if (value === undefined) return 'u';
+  if (value === null) return 'l';
+  const type = typeof value;
+  if (type === 'string') return `s${value.length}:${value}`;
+  if (type === 'number') return `n:${value}`;
+  if (type === 'boolean') return value ? 'b1' : 'b0';
+  if (type === 'bigint') return `g:${value}`;
+  if (type !== 'object') return null;
+  if (depth >= 2 || !isArrayValue(value)) return null;
+  const items = safeArrayValues(value);
+  let out = `a${items.length}:`;
+  for (let i = 0; i < items.length; i += 1) {
+    const tag = memoTag(items[i], depth + 1);
+    if (tag === null) return null;
+    out += `${tag.length}#${tag}`;
+  }
+  return out;
+}
+
+function deepFreezeValue(value, seen) {
+  if (!value || typeof value !== 'object' || seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) deepFreezeValue(value[i], seen);
+  } else {
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i += 1) deepFreezeValue(value[keys[i]], seen);
+  }
+  try {
+    Object.freeze(value);
+  } catch (_freezeError) {
+    // Hostile/exotic object: leave unfrozen.
+  }
+  return value;
+}
+
+const quoteFamilyMemo = new Map();
+
+function quoteFamilyForCss(name) {
+  const key = typeof name === 'string' ? name : null;
+  if (key !== null && key.length <= 256) {
+    const cached = quoteFamilyMemo.get(key);
+    if (cached !== undefined) return cached;
+  }
+  const value = String(name).trim();
+  const quoted = /^[A-Za-z_\u00A0-\uFFFF][A-Za-z0-9_\u00A0-\uFFFF-]*(?: [A-Za-z0-9_\u00A0-\uFFFF-]+)*$/.test(value)
+    ? value
+    : `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  if (key !== null && key.length <= 256) memoStoreBounded(quoteFamilyMemo, key, quoted, PARSE_MEMO_LIMIT);
+  return quoted;
+}
+
+const FAMILY_LIST_MEMO_MAX_KEY = 1024;
+const familyListMemo = new Map();
+const FAMILY_LIST_NULL = Object.freeze({ miss: true });
 
 // Normalize a CSS font-family string / name array into `{ names, css }` (ordered names plus the
 // canonical complete CSS list string), or null when no family name is present.
 export function parseFamilyListInput(value) {
   if (isArrayValue(value)) {
+    const tag = memoTag(value);
+    const key = tag !== null ? `a${tag}` : null;
+    if (key !== null) {
+      const cached = familyListMemo.get(key);
+      if (cached !== undefined) {
+        parseMemoStats.familyList.hits += 1;
+        return cached === FAMILY_LIST_NULL ? null : { names: cached.names.slice(), css: cached.css };
+      }
+    }
     const names = [];
     for (const item of safeArrayValues(value)) {
       const name = literalFamilyName(item);
       if (name) names.push(name);
     }
-    if (names.length === 0) return null;
-    return { names, css: names.map(quoteFamilyForCss).join(', ') };
+    if (names.length === 0) {
+      if (key !== null) {
+        parseMemoStats.familyList.misses += 1;
+        memoStoreBounded(familyListMemo, key, FAMILY_LIST_NULL, PARSE_MEMO_LIMIT);
+      }
+      return null;
+    }
+    const css = names.map(quoteFamilyForCss).join(', ');
+    if (key !== null) {
+      parseMemoStats.familyList.misses += 1;
+      memoStoreBounded(familyListMemo, key, { names: Object.freeze(names.slice()), css }, PARSE_MEMO_LIMIT);
+      parseMemoStats.familyList.size = familyListMemo.size;
+    }
+    return { names, css };
   }
   if (typeof value !== 'string') return null;
+  const cacheable = value.length <= FAMILY_LIST_MEMO_MAX_KEY;
+  const stringKey = cacheable ? `s:${value}` : null;
+  if (stringKey !== null) {
+    const cached = familyListMemo.get(stringKey);
+    if (cached !== undefined) {
+      parseMemoStats.familyList.hits += 1;
+      return cached === FAMILY_LIST_NULL ? null : { names: cached.names.slice(), css: cached.css };
+    }
+    parseMemoStats.familyList.misses += 1;
+  }
+  const result = parseFamilyListString(value);
+  if (stringKey !== null) {
+    memoStoreBounded(familyListMemo, stringKey, result === null
+      ? FAMILY_LIST_NULL
+      : { names: Object.freeze(result.names.slice()), css: result.css }, PARSE_MEMO_LIMIT);
+    parseMemoStats.familyList.size = familyListMemo.size;
+  }
+  return result;
+}
+
+function parseFamilyListString(value) {
   const trimmed = value.trim();
   if (!trimmed) return null;
   try {
@@ -444,8 +592,39 @@ function splitShorthandTokens(text) {
 // size token followed by a family list (the caller then keeps its legacy behavior). Size units
 // other than px/%-of-nothing resolve against the descriptor's default size for em/rem and the
 // CSS absolute-size anchor for pt; the game strings that reach this parser are px.
+const SHORTHAND_MEMO_NULL = Object.freeze({ miss: true });
+const shorthandMemo = new Map();
+const shorthandLooksMemo = new Map();
+const SHORTHAND_MEMO_MAX_TEXT = 512;
+
 export function parseFontShorthand(text, defaultSizePx = 16) {
   if (typeof text !== 'string') return null;
+  const sizeTag = memoTag(defaultSizePx);
+  const key = text.length <= SHORTHAND_MEMO_MAX_TEXT && sizeTag !== null
+    ? `${text.length}:${text}|${sizeTag}`
+    : null;
+  if (key !== null) {
+    const cached = shorthandMemo.get(key);
+    if (cached !== undefined) {
+      parseMemoStats.shorthand.hits += 1;
+      return cached === SHORTHAND_MEMO_NULL ? null : { ...cached };
+    }
+  }
+  const parsed = parseFontShorthandUncached(text, defaultSizePx);
+  if (key !== null) {
+    parseMemoStats.shorthand.misses += 1;
+    memoStoreBounded(
+      shorthandMemo,
+      key,
+      parsed === null ? SHORTHAND_MEMO_NULL : Object.freeze({ ...parsed }),
+      PARSE_MEMO_LIMIT,
+    );
+    parseMemoStats.shorthand.size = shorthandMemo.size;
+  }
+  return parsed;
+}
+
+function parseFontShorthandUncached(text, defaultSizePx) {
   const trimmed = text.trim();
   if (!trimmed) return null;
   const tokens = splitShorthandTokens(trimmed);
@@ -550,6 +729,17 @@ export function parseFontShorthand(text, defaultSizePx = 16) {
 // CSS family idents anyway).
 function looksLikeFontShorthand(text) {
   if (typeof text !== 'string') return false;
+  const cacheable = text.length <= SHORTHAND_MEMO_MAX_TEXT;
+  if (cacheable) {
+    const cached = shorthandLooksMemo.get(text);
+    if (cached !== undefined) return cached;
+  }
+  const verdict = looksLikeFontShorthandUncached(text);
+  if (cacheable) memoStoreBounded(shorthandLooksMemo, text, verdict, PARSE_MEMO_LIMIT);
+  return verdict;
+}
+
+function looksLikeFontShorthandUncached(text) {
   const trimmed = text.trim();
   if (!trimmed) return false;
   const head = trimmed.split(/\s+/)[0].split('/')[0];
@@ -567,7 +757,56 @@ function looksLikeFontShorthand(text) {
   return false;
 }
 
+// Fields `shorthandFromStyleFields` reads. Any object carrying a different value for one
+// of them misses the fingerprint and recomputes (never a stale parse).
+const SHORTHAND_STYLE_KEYS = Object.freeze(['font', 'fontSize', 'family', 'fontFamily']);
+const shorthandStyleMemo = new Map();
+const SHORTHAND_MEMO_NULL_RESULT = Object.freeze({ miss: true });
+
+function readStyleFieldsForMemo(s, keys) {
+  let out = '';
+  for (let i = 0; i < keys.length; i += 1) {
+    let raw;
+    try {
+      raw = s[keys[i]];
+    } catch (_readError) {
+      return null;
+    }
+    const tag = memoTag(raw);
+    if (tag === null) return null;
+    out += `${keys[i]}=${tag.length}#${tag};`;
+  }
+  return out;
+}
+
+function styleShorthandFingerprint(s, sizeTag) {
+  if (!s || typeof s !== 'object' || sizeTag === null) return null;
+  const fields = readStyleFieldsForMemo(s, SHORTHAND_STYLE_KEYS);
+  return fields === null ? null : `${fields}|${sizeTag}`;
+}
+
 function shorthandFromStyleFields(s, defaultSizePx) {
+  const sizeTag = memoTag(defaultSizePx);
+  const key = styleShorthandFingerprint(s, sizeTag);
+  if (key === null || key.length > 1024) return shorthandFromStyleFieldsUncached(s, defaultSizePx);
+  const cached = shorthandStyleMemo.get(key);
+  if (cached !== undefined) {
+    parseMemoStats.shorthand.hits += 1;
+    return cached === SHORTHAND_MEMO_NULL_RESULT ? null : { ...cached };
+  }
+  parseMemoStats.shorthand.misses += 1;
+  const value = shorthandFromStyleFieldsUncached(s, defaultSizePx);
+  memoStoreBounded(
+    shorthandStyleMemo,
+    key,
+    value === null ? SHORTHAND_MEMO_NULL_RESULT : Object.freeze({ ...value }),
+    PARSE_MEMO_LIMIT,
+  );
+  parseMemoStats.shorthand.size = shorthandMemo.size + shorthandStyleMemo.size;
+  return value;
+}
+
+function shorthandFromStyleFieldsUncached(s, defaultSizePx) {
   const fontValue = safeGet(s, 'font', undefined);
   if (typeof fontValue === 'string' && fontValue.trim() !== '') {
     const parsed = parseFontShorthand(fontValue, defaultSizePx);
@@ -801,7 +1040,54 @@ function safePlainCopy(source, excludeKeys) {
  * the source declares one (full-list fields `fontFamilyList` / `familyList` / `fontFamilyCss` win over
  * `family` / `fontFamily`).
  */
+const DESCRIPTOR_STYLE_KEYS = Object.freeze([
+  'font', 'fontSize', 'family', 'fontFamily', 'fontFamilyList', 'familyList',
+  'fontFamilyCss', 'familyCss', 'fontFamilyName', 'sizePx', 'fontSizePx',
+  'weight', 'fontWeight', 'style', 'fontStyle', 'lineHeightPx', 'lineHeight',
+]);
+const descriptorMemo = new Map();
+
+function descriptorFingerprint(style, defaultFamily, defaultSizePx) {
+  if (!style || typeof style !== 'object') return null;
+  const familyTag = memoTag(defaultFamily);
+  const sizeTag = memoTag(defaultSizePx);
+  if (familyTag === null || sizeTag === null) return null;
+  const fields = readStyleFieldsForMemo(style, DESCRIPTOR_STYLE_KEYS);
+  if (fields === null) return null;
+  return `${familyTag.length}#${familyTag}|${sizeTag.length}#${sizeTag}|${fields}`;
+}
+
+function cloneDescriptor(descriptor) {
+  return {
+    ...descriptor,
+    familyList: descriptor.familyList ? descriptor.familyList.slice() : null,
+  };
+}
+
 export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSizePx = 16) {
+  const fingerprint = descriptorFingerprint(style, defaultFamily, defaultSizePx);
+  if (fingerprint !== null && fingerprint.length <= 2048) {
+    const cached = descriptorMemo.get(fingerprint);
+    if (cached !== undefined) {
+      parseMemoStats.descriptor.hits += 1;
+      return cloneDescriptor(cached);
+    }
+    parseMemoStats.descriptor.misses += 1;
+    const computed = computeFontDescriptorFromStyle(style, defaultFamily, defaultSizePx);
+    // Cache a fresh frozen snapshot so the returned `computed` stays unfrozen (same
+    // mutability on a miss as on a cache hit).
+    const stored = Object.freeze({
+      ...computed,
+      familyList: computed.familyList === null ? null : Object.freeze(computed.familyList.slice()),
+    });
+    memoStoreBounded(descriptorMemo, fingerprint, stored, PARSE_MEMO_LIMIT);
+    parseMemoStats.descriptor.size = descriptorMemo.size;
+    return computed;
+  }
+  return computeFontDescriptorFromStyle(style, defaultFamily, defaultSizePx);
+}
+
+function computeFontDescriptorFromStyle(style, defaultFamily, defaultSizePx) {
   const s = style && typeof style === 'object' ? style : {};
   const fallbackSize = positiveNumber(defaultSizePx, 16);
   const shorthand = shorthandFromStyleFields(s, fallbackSize);
@@ -1852,7 +2138,28 @@ export function createAssemblyFontEngine(options = {}) {
       return names;
     }
 
+    // Content-keyed bounded memo: metrics faces are rebuilt per layoutText call
+    // (text-layout makeMetricReader), so an identity WeakMap would never hit.
+    const candidateMemo = new Map();
+    const CANDIDATE_MEMO_LIMIT = 512;
+
+    function candidateMemoKey(face, spec) {
+      const familyTag = memoTag(familyListInputOf(face));
+      if (familyTag === null) return null;
+      const specTag = `${spec.family}|${spec.familyCss}|${spec.weight}|${spec.style}|${spec.sizePx}`;
+      return `${familyTag.length}#${familyTag}|${specTag}|${multiResolver ? 'm' : 's'}`;
+    }
+
     function orderedCandidates(face) {
+      const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
+      const memoKey = candidateMemoKey(face, spec);
+      if (memoKey !== null) {
+        const cached = candidateMemo.get(memoKey);
+        if (cached !== undefined) {
+          parseMemoStats.orderedCandidates.hits += 1;
+          return { names: cached.names.slice(), entries: cached.entries.slice() };
+        }
+      }
       const names = requestedFamilyNames(face);
       const ordered = [];
       const seenEntries = new Set();
@@ -1873,6 +2180,16 @@ export function createAssemblyFontEngine(options = {}) {
         if (seenEntries.has(entry)) continue;
         seenEntries.add(entry);
         ordered.push(entry);
+      }
+      if (memoKey !== null) {
+        parseMemoStats.orderedCandidates.misses += 1;
+        memoStoreBounded(
+          candidateMemo,
+          memoKey,
+          { names: Object.freeze(names.slice()), entries: Object.freeze(ordered.slice()) },
+          CANDIDATE_MEMO_LIMIT,
+        );
+        parseMemoStats.orderedCandidates.size = candidateMemo.size;
       }
       return { names, entries: ordered };
     }
@@ -2354,13 +2671,79 @@ export function createAssemblyFontEngine(options = {}) {
     return result;
   }
 
+  // Bounded layout result cache (M452): identical (text, font descriptor, width constraints,
+  // spacing, whiteSpace, alignment) inputs within the same engine reuse the previous layout.
+  // The key covers every option field text-layout reads (plus all font passthrough keys); an
+  // unknown/object-valued field skips the cache rather than risking a stale hit. Cached results
+  // are deeply frozen shared read-only values — every in-repo consumer (runtime textRunsProvider,
+  // render-plan normalizeTextRuns, emitGlyphQuads) only reads them.
+  const LAYOUT_CACHE_LIMIT = 512;
+  const layoutResultCache = new Map();
+  const LAYOUT_OPTS_KEYS = Object.freeze([
+    'text', 'letterSpacing', 'wordSpacing', 'lineHeightPx', 'lineHeight', 'whiteSpace',
+    'textAlign', 'textTransform', 'maxWidth', 'width', 'tabSize', 'includeKerning',
+    'kerning', 'fontKerning', 'tabularNumeric',
+  ]);
+  const LAYOUT_FONT_KEYS = Object.freeze([
+    'family', 'fontFamily', 'familyName', 'familyList', 'fontFamilyList', 'familyCss',
+    'fontFamilyCss', 'weight', 'style', 'fontStyle', 'sizePx', 'fontSize', 'lineHeightPx',
+    'fontVariant', 'fontVariantNumeric', 'fontVariantCaps', 'fontVariantLigatures',
+    'fontVariantPosition', 'fontVariantEastAsian', 'fontVariantAlternates',
+    'fontFeatureSettings', 'fontVariationSettings', 'fontSynthesis', 'fontKerning',
+    'fallbackFamilies', 'fallbacks', 'fallbackFamily', 'fontStretch', 'stretch',
+    'tabSize', 'tabularNumeric',
+  ]);
+  const LAYOUT_OPTS_KEY_SET = new Set([...LAYOUT_OPTS_KEYS, 'font', 'metricsProvider']);
+  const LAYOUT_FONT_KEY_SET = new Set(LAYOUT_FONT_KEYS);
+  const LAYOUT_MEMO_MAX_KEY = 4096;
+
+  function layoutMemoKey(opts, font, wordSpacing) {
+    const optsKeys = Object.keys(opts);
+    for (let i = 0; i < optsKeys.length; i += 1) {
+      if (!LAYOUT_OPTS_KEY_SET.has(optsKeys[i])) return null;
+    }
+    const fontKeys = Object.keys(font);
+    for (let i = 0; i < fontKeys.length; i += 1) {
+      if (!LAYOUT_FONT_KEY_SET.has(fontKeys[i])) return null;
+    }
+    if (typeof opts.text === 'string' && opts.text.length > 1024) return null;
+    let key = `ws=${memoTag(wordSpacing)}|`;
+    for (let i = 0; i < LAYOUT_OPTS_KEYS.length; i += 1) {
+      const field = LAYOUT_OPTS_KEYS[i];
+      const tag = memoTag(opts[field]);
+      if (tag === null) return null;
+      key += `${field}=${tag.length}#${tag};`;
+    }
+    for (let i = 0; i < LAYOUT_FONT_KEYS.length; i += 1) {
+      const field = LAYOUT_FONT_KEYS[i];
+      const tag = memoTag(font[field]);
+      if (tag === null) return null;
+      key += `f.${field}=${tag.length}#${tag};`;
+    }
+    return key.length <= LAYOUT_MEMO_MAX_KEY ? key : null;
+  }
+
   function runTextLayout(opts, font, provider, wordSpacing) {
     const facade = resolveTextLayoutKernelFacade();
     const layoutOpts = { ...opts, font, metricsProvider: provider, wordSpacing };
     if (facade) layoutOpts.textLayoutKernel = facade;
+    const memoKey = layoutMemoKey(opts, font, wordSpacing);
+    if (memoKey !== null) {
+      const cached = layoutResultCache.get(memoKey);
+      if (cached !== undefined) {
+        parseMemoStats.layout.hits += 1;
+        return cached;
+      }
+    }
     const result = layoutTextImpl(layoutOpts);
-    if (!facade) return result;
-    return applyTextLayoutKernel(result, facade, opts, font);
+    const finished = facade ? applyTextLayoutKernel(result, facade, opts, font) : result;
+    if (memoKey !== null) {
+      parseMemoStats.layout.misses += 1;
+      deepFreezeValue(finished, new Set());
+      memoStoreBounded(layoutResultCache, memoKey, finished, LAYOUT_CACHE_LIMIT);
+      parseMemoStats.layout.size = layoutResultCache.size;
+    }
+    return finished;
   }
 
   function assertAlive() {
