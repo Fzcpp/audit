@@ -1512,29 +1512,36 @@ export function packHit1(doc, options = {}) {
   words[14] = 0;
   words[15] = 0;
 
+  let nodeCursor = nodeOffset;
   for (let i = 0; i < n; i += 1) {
     const row = rows[i];
-    const base = nodeOffset + i * HIT1_NODE_STRIDE_U32;
-    words[base] = row.parent >= 0 ? row.parent >>> 0 : HIT1_AUX_NONE;
-    words[base + 1] = row.childStart >>> 0;
-    words[base + 2] = row.childCount >>> 0;
-    words[base + 3] = row.nodeId >>> 0;
-    words[base + 4] = row.styleRow >>> 0;
-    words[base + 5] = row.boxStart >>> 0;
-    words[base + 6] = row.boxCount >>> 0;
-    words[base + 7] = row.kind >>> 0;
-    words[base + 8] = row.flags >>> 0;
-    words[base + 9] = row.transformRow >>> 0;
+    words[nodeCursor] = row.parent >= 0 ? row.parent >>> 0 : HIT1_AUX_NONE;
+    words[nodeCursor + 1] = row.childStart >>> 0;
+    words[nodeCursor + 2] = row.childCount >>> 0;
+    words[nodeCursor + 3] = row.nodeId >>> 0;
+    words[nodeCursor + 4] = row.styleRow >>> 0;
+    words[nodeCursor + 5] = row.boxStart >>> 0;
+    words[nodeCursor + 6] = row.boxCount >>> 0;
+    words[nodeCursor + 7] = row.kind >>> 0;
+    words[nodeCursor + 8] = row.flags >>> 0;
+    words[nodeCursor + 9] = row.transformRow >>> 0;
+    nodeCursor += HIT1_NODE_STRIDE_U32;
   }
-  for (let i = 0; i < childCount; i += 1) words[childOffsetRaw + i] = childrenList[i] >>> 0;
+  if (childCount > 0) words.set(childrenList, childOffsetRaw);
+  let styleCursor = styleOffsetRaw;
   for (let i = 0; i < styleCount; i += 1) {
-    words.set(styleRows[i], styleOffsetRaw + i * HIT1_STYLE_STRIDE_U32);
+    words.set(styleRows[i], styleCursor);
+    styleCursor += HIT1_STYLE_STRIDE_U32;
   }
+  let boxCursor = boxOffsetRaw;
   for (let i = 0; i < boxCount; i += 1) {
-    words.set(boxRows[i], boxOffsetRaw + i * HIT1_BOX_STRIDE_U32);
+    words.set(boxRows[i], boxCursor);
+    boxCursor += HIT1_BOX_STRIDE_U32;
   }
+  let transformCursor = transformOffsetRaw;
   for (let i = 0; i < transformCount; i += 1) {
-    words.set(transformRows[i], transformOffsetRaw + i * HIT1_TRANSFORM_STRIDE_U32);
+    words.set(transformRows[i], transformCursor);
+    transformCursor += HIT1_TRANSFORM_STRIDE_U32;
   }
 
   return {
