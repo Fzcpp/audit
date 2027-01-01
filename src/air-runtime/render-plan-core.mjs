@@ -443,7 +443,6 @@ import {
 } from '../air-contracts/style-side-tables-core.mjs';
 import { NODE_FLAGS } from '../air-contracts/abi.mjs';
 import { SVG_NS } from '../air-vnode/helpers.mjs';
-import { decodeUst1 } from '../air-contracts/ust1-codec.mjs';
 import {
   gradientFromV2Row,
   legacyBackgroundLayersFromV2Row,
@@ -1295,6 +1294,16 @@ function readProp(target, key) {
   }
 }
 
+// Allocation-free property read for hot paths that only need the value and
+// treat a throwing accessor as absent (same fallback as readProp callers).
+function safeGet(target, key) {
+  try {
+    return target[key];
+  } catch (_safeGetError) {
+    return undefined;
+  }
+}
+
 function errorText(error) {
   return error && error.message ? error.message : String(error);
 }
@@ -1966,6 +1975,12 @@ export function validateRenderPlanCoreBinding(coreInput) {
 // ---------------------------------------------------------------------------
 
 const EMPTY_UST1_WORDS = packUst1SideTables(null);
+// M467: bounded content-keyed cache for packed UST1 side-table words. The
+// runtime hands a fresh merged side-table container per frame; when its
+// contents are unchanged the previously packed words are reused instead of
+// re-serializing the same JS rows into UST1 bytes every build. Keyed by the
+// exact wrapped container contents (JSON), so any input change recomputes.
+const SIDE_TABLES_UST1_CONTENT_CACHE_MAX = 8;
 const ADAPTER_INSTANCES = new WeakSet();
 
 export function isRenderPlanCoreAdapter(value) {
@@ -1982,6 +1997,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     buildCount: 0,
   };
   const sideTablesUst1Cache = new WeakMap();
+  const sideTablesUst1ContentCache = new Map();
 
   function assertOpen() {
     if (state.disposed) {
@@ -2165,9 +2181,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     return kernelStatusError(handle, code, stage);
   }
 
-  function stageRaw(words) {
-    if (words.length === 0) return 0;
-    const bytes = words.length * 4;
+  function ensureStagingPtr(bytes) {
     if (!Number.isSafeInteger(bytes) || bytes > RENDER_PLAN_CORE_STAGING_MAX_BYTES) {
       throw coreError(
         `render-plan staging needs ${bytes} bytes, above the ${RENDER_PLAN_CORE_STAGING_MAX_BYTES}-byte canonical cap`,
@@ -2198,29 +2212,38 @@ export function createRenderPlanCoreAdapter(coreInput) {
         { bytes, capacityBytes, capBytes: RENDER_PLAN_CORE_STAGING_MAX_BYTES },
       );
     }
-    // Fresh view after ensure_capacity (memory may have grown).
-    const view = new Uint32Array(memory.buffer, ptr, words.length);
-    view.set(words);
     return ptr;
   }
 
   function stageMany(arrays) {
-    const total = arrays.reduce((sum, words) => sum + words.length, 0);
-    if (total === 0) return arrays.map(() => 0);
-    const combined = new Uint32Array(total);
-    const offsets = [];
-    let offset = 0;
-    for (const words of arrays) {
-      if (words.length > 0) {
-        combined.set(words, offset);
-        offsets.push(offset);
-        offset += words.length;
+    const count = arrays.length;
+    const offsets = new Array(count);
+    let total = 0;
+    for (let i = 0; i < count; i += 1) {
+      const len = arrays[i].length;
+      if (len > 0) {
+        offsets[i] = total;
+        total += len;
       } else {
-        offsets.push(-1);
+        offsets[i] = -1;
       }
     }
-    const basePtr = stageRaw(combined);
-    return offsets.map((off) => (off < 0 ? 0 : basePtr + off * 4));
+    if (total === 0) {
+      for (let i = 0; i < count; i += 1) offsets[i] = 0;
+      return offsets;
+    }
+    const basePtr = ensureStagingPtr(total * 4);
+    // Fresh view after ensure_capacity (memory may have grown); write every
+    // input array straight into the staging slot (no combined temp array).
+    const view = new Uint32Array(memory.buffer, basePtr, total);
+    for (let i = 0; i < count; i += 1) {
+      const words = arrays[i];
+      if (words.length > 0) view.set(words, offsets[i]);
+    }
+    for (let i = 0; i < count; i += 1) {
+      offsets[i] = offsets[i] < 0 ? 0 : basePtr + offsets[i] * 4;
+    }
+    return offsets;
   }
 
   function requireHandoff(operation) {
@@ -2613,6 +2636,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
       handoffAvailable: binding.handoffAvailable,
       segments,
       ust1Cache: sideTablesUst1Cache,
+      ust1ContentCache: sideTablesUst1ContentCache,
       s2dAvailable: binding.s2dAvailable,
       s2eAvailable: binding.s2eAvailable,
       s2fAvailable: binding.s2fAvailable,
@@ -3119,7 +3143,7 @@ function normalizeResolvedTransformValue(value) {
 
 function readResolvedTransform(rawLayout) {
   if (!rawLayout || typeof rawLayout !== 'object' || Array.isArray(rawLayout)) return null;
-  return normalizeResolvedTransformValue(readProp(rawLayout, 'resolvedTransform').value);
+  return normalizeResolvedTransformValue(safeGet(rawLayout, 'resolvedTransform'));
 }
 
 function mapUst1OriginUnit(unit) {
@@ -3486,7 +3510,7 @@ function hasDecorationDeclaration(value) {
     if (value.line !== undefined && value.line !== null && value.line !== 'none') return true;
     if (value.underline === true || value.overline === true || value.lineThrough === true || value['line-through'] === true) return true;
     for (const key of ['textDecorationLine', 'textDecoration', 'text-decoration-line']) {
-      if (hasDecorationDeclaration(readProp(value, key).value)) return true;
+      if (hasDecorationDeclaration(safeGet(value, key))) return true;
     }
     return false;
   }
@@ -3505,38 +3529,38 @@ function hasShadowDeclaration(value) {
 
 function hasOutlineDeclaration(source) {
   if (!source || typeof source !== 'object') return false;
-  const outline = readProp(source, 'outline').value;
+  const outline = safeGet(source, 'outline');
   if (hasDecorationDeclaration(outline)) return true;
-  const width = readProp(source, 'outlineWidth').value;
+  const width = safeGet(source, 'outlineWidth');
   if (typeof width === 'number' ? width > 0 : hasDecorationDeclaration(width)) return true;
-  const style = readProp(source, 'outlineStyle').value;
+  const style = safeGet(source, 'outlineStyle');
   if (typeof style === 'string' && style.trim().toLowerCase() !== 'none' && style.trim().toLowerCase() !== 'solid') return true;
-  if (typeof style === 'string' && style.trim().toLowerCase() === 'solid' && hasOutlineDeclaration({ outline: readProp(source, 'outlineColor').value ?? 'solid' })) return true;
+  if (typeof style === 'string' && style.trim().toLowerCase() === 'solid' && hasOutlineDeclaration({ outline: safeGet(source, 'outlineColor') ?? 'solid' })) return true;
   return false;
 }
 
 function hasFormControlDeclaration(source) {
   if (!source || typeof source !== 'object') return false;
-  if (present(readProp(source, 'formControl').value)) return true;
-  if (present(readProp(source, 'formControls').value)) return true;
+  if (present(safeGet(source, 'formControl'))) return true;
+  if (present(safeGet(source, 'formControls'))) return true;
   for (const key of ['formControlKind', 'formControlMode', 'formFraction', 'accentColor', 'checked', 'indeterminate']) {
-    if (present(readProp(source, key).value)) return true;
+    if (present(safeGet(source, key))) return true;
   }
   return false;
 }
 
 function hasSelectionDeclaration(source) {
   if (!source || typeof source !== 'object') return false;
-  return present(readProp(source, 'selectionStyle').value)
-    || present(readProp(source, 'selection_style').value)
-    || present(readProp(source, '::selection').value);
+  return present(safeGet(source, 'selectionStyle'))
+    || present(safeGet(source, 'selection_style'))
+    || present(safeGet(source, '::selection'));
 }
 
 function readExtraField(extras, keys) {
   if (!extras || typeof extras !== 'object') return undefined;
   for (const key of keys) {
-    const res = readProp(extras, key);
-    if (res.ok && present(res.value)) return res.value;
+    const value = safeGet(extras, key);
+    if (present(value)) return value;
   }
   return undefined;
 }
@@ -3546,6 +3570,16 @@ function readExtraField(extras, keys) {
 // ---------------------------------------------------------------------------
 
 const UST1_S2D_INFO_CACHE = new WeakMap();
+// M467: identity cache for the baked-transform path's full UST1 decode
+// (decodeOutputSideTables), keyed by the immutable packed words array.
+const UST1_DECODED_TABLES_CACHE = new WeakMap();
+
+function decodeUst1TablesCached(words) {
+  if (UST1_DECODED_TABLES_CACHE.has(words)) return UST1_DECODED_TABLES_CACHE.get(words);
+  const decoded = decodeOutputSideTables(words);
+  UST1_DECODED_TABLES_CACHE.set(words, decoded);
+  return decoded;
+}
 
 function exactIntAdapter(value, fallback) {
   if (typeof value === 'number' && Number.isFinite(value)) return Math.trunc(value);
@@ -3755,19 +3789,10 @@ function readUst1S2dInfo(words) {
   if (UST1_S2D_INFO_CACHE.has(words)) return UST1_S2D_INFO_CACHE.get(words);
   let info = null;
   try {
-    const bytes = new Uint8Array(words.length * 4);
-    for (let i = 0; i < words.length; i += 1) {
-      const w = words[i] >>> 0;
-      const base = i * 4;
-      bytes[base] = w & 0xff;
-      bytes[base + 1] = (w >>> 8) & 0xff;
-      bytes[base + 2] = (w >>> 16) & 0xff;
-      bytes[base + 3] = (w >>> 24) & 0xff;
-    }
-    const decoded = decodeUst1(bytes);
-    const tables = decoded.tables || {};
+    const decoded = decodeUst1TablesCached(words);
+    const tables = decoded && decoded.tables ? decoded.tables : {};
     info = {
-      strings: Array.isArray(decoded.strings) ? decoded.strings : [],
+      strings: Array.isArray(decoded && decoded.strings) ? decoded.strings : [],
       images: Array.isArray(tables.images) ? tables.images : [],
       backgroundLayers: Array.isArray(tables.backgroundLayers) ? tables.backgroundLayers : [],
     };
@@ -4124,7 +4149,7 @@ function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayou
 }
 
 function checkNodeResources(node, nodeId, svgResolver) {
-  const tagRaw = readProp(node, 'tagName').value;
+  const tagRaw = safeGet(node, 'tagName');
   const tag = typeof tagRaw === 'string' ? tagRaw.toUpperCase() : '';
   if (tag === 'IMG') failResource(nodeId, 'img');
   if (tag === 'SVG') failResource(nodeId, 'svg');
@@ -4175,23 +4200,23 @@ function checkRawRunFields(raw, nodeId) {
   const runs = rawRunList(raw);
   for (const run of runs) {
     if (!run || typeof run !== 'object') continue;
-    if (hasShadowDeclaration(readProp(run, 'textShadow').value) || hasShadowDeclaration(readProp(run, 'textShadows').value)) {
+    if (hasShadowDeclaration(safeGet(run, 'textShadow')) || hasShadowDeclaration(safeGet(run, 'textShadows'))) {
       failText(nodeId, 'run-text-shadow');
     }
-    if (present(readProp(run, 'textFillColor').value)) failText(nodeId, 'run-text-fill');
-    if (present(readProp(run, 'textStroke').value)) failText(nodeId, 'run-text-stroke');
-    if (present(readProp(run, 'textGradient').value)) failText(nodeId, 'text-gradient');
+    if (present(safeGet(run, 'textFillColor'))) failText(nodeId, 'run-text-fill');
+    if (present(safeGet(run, 'textStroke'))) failText(nodeId, 'run-text-stroke');
+    if (present(safeGet(run, 'textGradient'))) failText(nodeId, 'text-gradient');
     for (const glyph of rawGlyphList(run)) {
       if (!glyph || typeof glyph !== 'object') continue;
-      if (hasShadowDeclaration(readProp(glyph, 'textShadow').value) || hasShadowDeclaration(readProp(glyph, 'textShadows').value)) {
+      if (hasShadowDeclaration(safeGet(glyph, 'textShadow')) || hasShadowDeclaration(safeGet(glyph, 'textShadows'))) {
         failText(nodeId, 'glyph-text-shadow');
       }
-      if (present(readProp(glyph, 'textFillColor').value)) failText(nodeId, 'glyph-text-fill');
-      if (hasDecorationDeclaration(readProp(glyph, 'textDecoration').value)
-        || hasDecorationDeclaration(readProp(glyph, 'text-decoration').value)) {
+      if (present(safeGet(glyph, 'textFillColor'))) failText(nodeId, 'glyph-text-fill');
+      if (hasDecorationDeclaration(safeGet(glyph, 'textDecoration'))
+        || hasDecorationDeclaration(safeGet(glyph, 'text-decoration'))) {
         failText(nodeId, 'glyph-text-decoration');
       }
-      if (present(readProp(glyph, 'textGradient').value)) failText(nodeId, 'glyph-text-gradient');
+      if (present(safeGet(glyph, 'textGradient'))) failText(nodeId, 'glyph-text-gradient');
     }
   }
 }
@@ -6135,6 +6160,55 @@ export function preparePlanInput(input, env = {}) {
       return undefined;
     }
   }
+  // M467: pack side tables into UST1 words, reusing a previously packed
+  // result when the exact container content is unchanged. Identity cache
+  // (WeakMap) keeps the historical fast path; the bounded content cache
+  // covers per-frame merged containers (new identity, same rows). Any row /
+  // pool change alters the serialized key and forces a fresh pack.
+  function readPackedUst1Words(source, message, field) {
+    const cache = env.ust1Cache;
+    const cacheable = isObjectLike(source);
+    if (cacheable && cache && typeof cache.get === 'function' && cache.has(source)) {
+      return cache.get(source);
+    }
+    const wrapped = sideTablesUst1Input(source);
+    const contentCache = env.ust1ContentCache;
+    let contentKey = null;
+    if (contentCache instanceof Map
+      && isObjectLike(wrapped)
+      && !(wrapped instanceof Uint32Array)
+      && !ArrayBuffer.isView(wrapped)) {
+      try {
+        contentKey = JSON.stringify(wrapped);
+      } catch (_ust1KeyError) {
+        contentKey = null;
+      }
+      if (contentKey !== null && contentCache.has(contentKey)) {
+        const hit = contentCache.get(contentKey);
+        if (cacheable && cache && typeof cache.set === 'function') cache.set(source, hit);
+        return hit;
+      }
+    }
+    let words;
+    try {
+      words = packUst1SideTables(wrapped);
+    } catch (error) {
+      throw coreError(
+        `${message}: ${errorText(error)}`,
+        RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+        { cause: error, field },
+      );
+    }
+    if (cacheable && cache && typeof cache.set === 'function') cache.set(source, words);
+    if (contentKey !== null && contentCache instanceof Map) {
+      if (contentCache.size >= SIDE_TABLES_UST1_CONTENT_CACHE_MAX) {
+        const oldest = contentCache.keys().next().value;
+        contentCache.delete(oldest);
+      }
+      contentCache.set(contentKey, words);
+    }
+    return words;
+  }
   function readLayout(node) {
     try {
       return layoutOf(node);
@@ -6151,7 +6225,7 @@ export function preparePlanInput(input, env = {}) {
         // fall through to node stamp
       }
     }
-    const stamped = readProp(node, 'styleRecordV2').value;
+    const stamped = safeGet(node, 'styleRecordV2');
     return present(stamped) ? stamped : null;
   }
   function readPseudoRow(originNode, pseudo, entry) {
@@ -6164,7 +6238,7 @@ export function preparePlanInput(input, env = {}) {
         // fall through to descriptor/node stamp
       }
     }
-    const descriptorRow = entry && entry.descriptor ? readProp(entry.descriptor, 'styleRecordV2').value : undefined;
+    const descriptorRow = entry && entry.descriptor ? safeGet(entry.descriptor, 'styleRecordV2') : undefined;
     return isStyleV2WordsAdapter(descriptorRow) ? descriptorRow : null;
   }
   // M368 S2d: collect the node-bound resource row for an element (IMG
@@ -6508,11 +6582,12 @@ export function preparePlanInput(input, env = {}) {
       }      if (normalized.display === DISPLAY_NONE) return rec;
       const kids = childrenOf(node);
       if (kids.length > 0) {
-        const nextAncestors = ancestors.concat(rec);
+        ancestors.push(rec);
         for (const child of kids) {
-          const childRec = walk(child, rec, nextAncestors, false);
+          const childRec = walk(child, rec, ancestors, false);
           if (childRec) rec.children.push(childRec.index);
         }
+        ancestors.pop();
       }
       return rec;
     }
@@ -6641,23 +6716,23 @@ export function preparePlanInput(input, env = {}) {
     // overflow clip uses the clip's right edge (mirrors the JS walker).
     let ellipsisContext = null;
     if (rawLayout && typeof rawLayout === 'object' && !Array.isArray(rawLayout)
-      && readProp(rawLayout, 'ellipsis').value === true && rect) {
+      && safeGet(rawLayout, 'ellipsis') === true && rect) {
       const whiteSpace = effectiveStyle.whiteSpace;
       const softWrap = whiteSpace === 'normal' || whiteSpace === 'pre-wrap' || whiteSpace === 'prewrap'
         || whiteSpace === 'pre-line' || whiteSpace === 'preline' || whiteSpace === 'break-spaces';
       if (!softWrap) {
-        const rawContentW = readProp(rawLayout, 'contentW').value;
-        const rawContentX = readProp(rawLayout, 'contentX').value;
+        const rawContentW = safeGet(rawLayout, 'contentW');
+        const rawContentX = safeGet(rawLayout, 'contentX');
         const contentW = typeof rawContentW === 'number' && Number.isFinite(rawContentW) && rawContentW >= 0 ? rawContentW : null;
         const contentX = typeof rawContentX === 'number' && Number.isFinite(rawContentX) ? rawContentX : null;
         let edge = contentW !== null ? (contentX !== null ? contentX : rect.x) + contentW : rect.x + rect.w;
         const ancestorClip = parentRec ? parentRec.clipRect : null;
         if (ancestorClip) edge = Math.min(edge, ancestorClip.x + ancestorClip.w);
         let ellipsisText = null;
-        const rawEllipsisText = readProp(rawLayout, 'ellipsisText').value;
+        const rawEllipsisText = safeGet(rawLayout, 'ellipsisText');
         if (typeof rawEllipsisText === 'string') ellipsisText = rawEllipsisText;
         else {
-          const linesRaw = readProp(rawLayout, 'lines').value;
+          const linesRaw = safeGet(rawLayout, 'lines');
           if (Array.isArray(linesRaw) && linesRaw[0] && typeof linesRaw[0].text === 'string') {
             ellipsisText = linesRaw[0].text;
           }
@@ -7377,40 +7452,19 @@ export function preparePlanInput(input, env = {}) {
   if (hostSampledAnimation !== null && hostSampledAnimation.sideTables !== null
     && !(ArrayBuffer.isView(hostSampledAnimation.sideTables) && hostSampledAnimation.sideTables.length === 0)) {
     const source = hostSampledAnimation.sideTables;
-    const cache = env.ust1Cache;
-    const cacheable = isObjectLike(source);
-    if (cacheable && cache && typeof cache.get === 'function' && cache.has(source)) {
-      ust1Words = cache.get(source);
-    } else {
-      try {
-        ust1Words = packUst1SideTables(sideTablesUst1Input(source));
-      } catch (error) {
-        throw coreError(
-          `render-plan core could not pack hostSampledAnimation.sideTables into UST1: ${errorText(error)}`,
-          RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
-          { cause: error, field: 'hostSampledAnimation.sideTables' },
-        );
-      }
-      if (cacheable && cache && typeof cache.set === 'function') cache.set(source, ust1Words);
-    }
+    ust1Words = readPackedUst1Words(
+      source,
+      'render-plan core could not pack hostSampledAnimation.sideTables into UST1',
+      'hostSampledAnimation.sideTables',
+    );
     sampledSideTables = true;
     stats.hostSampledSideTables = 1;
   } else if (tablesV2 !== null) {
-    const cache = env.ust1Cache;
-    if (cache && typeof cache.get === 'function' && cache.has(tablesV2)) {
-      ust1Words = cache.get(tablesV2);
-    } else {
-      try {
-        ust1Words = packUst1SideTables(sideTablesUst1Input(tablesV2));
-      } catch (error) {
-        throw coreError(
-          `render-plan core could not pack the StyleRecord v2 side tables into UST1: ${errorText(error)}`,
-          RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
-          { cause: error, field: 'styleRecordV2SideTables' },
-        );
-      }
-      if (cache && typeof cache.set === 'function') cache.set(tablesV2, ust1Words);
-    }
+    ust1Words = readPackedUst1Words(
+      tablesV2,
+      'render-plan core could not pack the StyleRecord v2 side tables into UST1',
+      'styleRecordV2SideTables',
+    );
   }
   // AD-baked percent-transform contract (M303 Gate B): elements whose layout
   // published a valid resolvedTransform get an appended resolved-matrix row in
@@ -7434,7 +7488,7 @@ export function preparePlanInput(input, env = {}) {
     let decoded = null;
     if (ust1Words !== null) {
       try {
-        decoded = decodeOutputSideTables(ust1Words);
+        decoded = decodeUst1TablesCached(ust1Words);
       } catch (error) {
         failStyle(bakedElements[0].nodeId, 'transform-table-invalid', { cause: error });
       }
@@ -8901,7 +8955,7 @@ function decodeKernelOutputs(out) {
     else filterFunctionsByItem.set(row.itemIndex, [row]);
   }
   const preparedUst1 = out.prepared ? out.prepared.ust1Words : null;
-  const filterUst1Info = preparedUst1 !== null && preparedUst1 !== undefined
+  const filterUst1Info = filterStates.length > 0 && preparedUst1 !== null && preparedUst1 !== undefined
     ? readUst1S2dInfo(preparedUst1)
     : null;
   const filterStrings = filterUst1Info ? filterUst1Info.strings : [];
