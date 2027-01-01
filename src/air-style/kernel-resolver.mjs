@@ -2241,6 +2241,30 @@ function buildFacade(options, binding) {
     };
   }
 
+  function cacheEntryMatchesNodes(entry, entries, pseudoEntries) {
+    const elementNodes = entry.elementNodes;
+    const elementIndexes = entry.elementIndexes;
+    let ei = 0;
+    for (let i = 0; i < entries.length; i += 1) {
+      const e = entries[i];
+      if (!e.isElement) continue;
+      if (ei >= elementNodes.length || elementNodes[ei] !== e.node || elementIndexes[ei] !== e.index) return false;
+      ei += 1;
+    }
+    if (ei !== elementNodes.length) return false;
+    const pseudoNodes = entry.pseudoNodes;
+    const pseudoNames = entry.pseudoNames;
+    if (pseudoNodes.length !== pseudoEntries.length) return false;
+    for (let i = 0; i < pseudoEntries.length; i += 1) {
+      const p = pseudoEntries[i];
+      const name = p.normalizedPseudo !== null && p.normalizedPseudo !== undefined
+        ? p.normalizedPseudo
+        : normalizePseudoElement(p.pseudo);
+      if (pseudoNodes[i] !== p.node || pseudoNames[i] !== name) return false;
+    }
+    return true;
+  }
+
   function resolveSnapshot(root, options, allowOverride, resolveKind = 'tree') {
     assertActive('resolve');
     if (!root || typeof root !== 'object') {
@@ -2328,69 +2352,87 @@ function buildFacade(options, binding) {
       );
     }
 
-    const stylesV2 = new Map();
-    const elementInfo = new Map();
-    const pseudoByNode = new Map();
-    const nodeErrors = [];
-    const pushError = (entry) => {
-      const info = describeRowError(entry.error);
-      const node = entry.node;
-      const record = Object.freeze({
-        nodeIndex: entry.index,
-        code: entry.error,
-        name: info.name,
-        errorCode: info.errorCode,
-        message: info.message,
-        kind: entry.kind,
-        node,
-        ...(entry.pseudo !== undefined ? { pseudo: entry.pseudo } : {}),
-      });
-      nodeErrors.push(record);
-    };
-    for (const entry of entries) {
-      if (!entry.isElement) continue;
-      const row = out.records[entry.index];
-      const error = (out.errors[entry.index] >>> 0);
-      elementInfo.set(entry.node, { index: entry.index, row, error });
-      if (error === 0) stylesV2.set(entry.node, row);
-      else {
-        stylesV2.set(entry.node, null);
+    let stylesV2;
+    let elementInfo;
+    let pseudoByNode;
+    let nodeErrors;
+    let sgp1ByNode = null;
+    let reusedSnapshotMaps = false;
+    if (cacheEntry !== null && cacheEntryMatchesNodes(cacheEntry, entries, pseudoEntries)) {
+      elementInfo = cacheEntry.elementInfo;
+      pseudoByNode = cacheEntry.pseudoByNode;
+      sgp1ByNode = cacheEntry.sgp1ByNode;
+      nodeErrors = cacheEntry.nodeErrors;
+      stylesV2 = new Map();
+      for (const [node, info] of elementInfo) {
+        stylesV2.set(node, info.error === 0 ? info.row : null);
+      }
+      reusedSnapshotMaps = true;
+    } else {
+      stylesV2 = new Map();
+      elementInfo = new Map();
+      pseudoByNode = new Map();
+      nodeErrors = [];
+      const pushError = (entry) => {
+        const info = describeRowError(entry.error);
         const node = entry.node;
-        pushError({ index: entry.index, error, kind: 'element', node });
-      }
-    }
-    for (const pseudoEntry of pseudoEntries) {
-      const row = out.records[pseudoEntry.index];
-      const error = (out.errors[pseudoEntry.index] >>> 0);
-      const normalizedPseudo = normalizePseudoElement(pseudoEntry.pseudo) || pseudoEntry.normalizedPseudo;
-      if (normalizedPseudo === null) {
-        throw resolverError(
-          `style kernel resolver: invalid pseudo-element name ${JSON.stringify(pseudoEntry.pseudo)} in AST1 tree`,
-          STYLE_KERNEL_RESOLVER_ERROR.TREE_INVALID,
-          { pseudo: pseudoEntry.pseudo },
-        );
-      }
-      let byPseudo = pseudoByNode.get(pseudoEntry.node);
-      if (!byPseudo) {
-        byPseudo = new Map();
-        pseudoByNode.set(pseudoEntry.node, byPseudo);
-      }
-      const resolved = error === 0 && row[0] !== 0;
-      byPseudo.set(normalizedPseudo, {
-        index: pseudoEntry.index,
-        row,
-        error,
-        resolved,
-      });
-      if (error !== 0) {
-        const node = pseudoEntry.node;
-        pushError({
-          index: pseudoEntry.index,
-          error,
-          kind: 'pseudo',
+        const record = Object.freeze({
+          nodeIndex: entry.index,
+          code: entry.error,
+          name: info.name,
+          errorCode: info.errorCode,
+          message: info.message,
+          kind: entry.kind,
           node,
-          pseudo: normalizedPseudo,
+          ...(entry.pseudo !== undefined ? { pseudo: entry.pseudo } : {}),
         });
+        nodeErrors.push(record);
+      };
+      for (const entry of entries) {
+        if (!entry.isElement) continue;
+        const row = out.records[entry.index];
+        const error = (out.errors[entry.index] >>> 0);
+        elementInfo.set(entry.node, { index: entry.index, row, error });
+        if (error === 0) stylesV2.set(entry.node, row);
+        else {
+          stylesV2.set(entry.node, null);
+          const node = entry.node;
+          pushError({ index: entry.index, error, kind: 'element', node });
+        }
+      }
+      for (const pseudoEntry of pseudoEntries) {
+        const row = out.records[pseudoEntry.index];
+        const error = (out.errors[pseudoEntry.index] >>> 0);
+        const normalizedPseudo = normalizePseudoElement(pseudoEntry.pseudo) || pseudoEntry.normalizedPseudo;
+        if (normalizedPseudo === null) {
+          throw resolverError(
+            `style kernel resolver: invalid pseudo-element name ${JSON.stringify(pseudoEntry.pseudo)} in AST1 tree`,
+            STYLE_KERNEL_RESOLVER_ERROR.TREE_INVALID,
+            { pseudo: pseudoEntry.pseudo },
+          );
+        }
+        let byPseudo = pseudoByNode.get(pseudoEntry.node);
+        if (!byPseudo) {
+          byPseudo = new Map();
+          pseudoByNode.set(pseudoEntry.node, byPseudo);
+        }
+        const resolved = error === 0 && row[0] !== 0;
+        byPseudo.set(normalizedPseudo, {
+          index: pseudoEntry.index,
+          row,
+          error,
+          resolved,
+        });
+        if (error !== 0) {
+          const node = pseudoEntry.node;
+          pushError({
+            index: pseudoEntry.index,
+            error,
+            kind: 'pseudo',
+            node,
+            pseudo: normalizedPseudo,
+          });
+        }
       }
     }
     if (nodeErrors.length > 0 && !allowNodeErrors) {
@@ -2415,23 +2457,40 @@ function buildFacade(options, binding) {
     }
 
     const prevElementRows = state.prevElementRows;
-    const recomputedNodes = [];
-    for (const [node, info] of elementInfo) {
-      const prev = prevElementRows ? prevElementRows.get(node) : undefined;
-      const changed = !prev
-        || prev.error !== info.error
-        || !u32ArraysEqual(prev.row, info.row);
-      if (changed) recomputedNodes.push(node);
+    let recomputedNodes;
+    let nextPrev;
+    let cacheHitCount;
+    if (reusedSnapshotMaps) {
+      if (prevElementRows === cacheEntry.prevElementRows) {
+        recomputedNodes = [];
+        cacheHitCount = elementInfo.size;
+      } else {
+        recomputedNodes = [];
+        for (const [node, info] of elementInfo) {
+          const prev = prevElementRows ? prevElementRows.get(node) : undefined;
+          if (!prev || prev.error !== info.error || prev.row !== info.row) recomputedNodes.push(node);
+        }
+        cacheHitCount = elementInfo.size - recomputedNodes.length;
+      }
+      nextPrev = cacheEntry.prevElementRows;
+    } else {
+      recomputedNodes = [];
+      for (const [node, info] of elementInfo) {
+        const prev = prevElementRows ? prevElementRows.get(node) : undefined;
+        const changed = !prev
+          || prev.error !== info.error
+          || !u32ArraysEqual(prev.row, info.row);
+        if (changed) recomputedNodes.push(node);
+      }
+      cacheHitCount = elementInfo.size - recomputedNodes.length;
+      nextPrev = new Map();
+      for (const [node, info] of elementInfo) nextPrev.set(node, { row: info.row, error: info.error });
     }
-    const cacheHitCount = elementInfo.size - recomputedNodes.length;
-    const nextPrev = new Map();
-    for (const [node, info] of elementInfo) nextPrev.set(node, { row: info.row, error: info.error });
-
-    let sgp1Rows = cacheEntry !== null ? cacheEntry.sgp1Rows : null;
     let extrasDecoded = cacheEntry !== null ? cacheEntry.extrasDecoded : undefined;
     let customPropsDecoded = cacheEntry !== null ? cacheEntry.customPropsDecoded : undefined;
     let extrasCaptureFailed = false;
     let customPropsCaptureFailed = false;
+    let sgp1Rows = null;
     if (cacheEntry === null) {
       try {
         const sgp1Exp = exportsObject();
@@ -2461,36 +2520,61 @@ function buildFacade(options, binding) {
           } catch { customPropsCaptureFailed = true; }
         }
       }
-      if (cacheEligible && cacheKey !== null && nodeErrors.length === 0
-        && !extrasCaptureFailed && !customPropsCaptureFailed) {
-        const entryToStore = {
-          rulesGeneration,
-          contextKey: contextKey.key,
-          treeHash,
-          treeBytes: treeBytes.slice(),
-          out,
-          sideTables,
-          contentRows,
-          sgp1Rows,
-          extrasDecoded,
-          customPropsDecoded,
-          hasErrors: nodeErrors.length > 0,
-        };
-        if (resolveLruCache.has(cacheKey)) resolveLruCache.delete(cacheKey);
-        resolveLruCache.set(cacheKey, entryToStore);
-        while (resolveLruCache.size > RESOLVE_CACHE_LIMIT) {
-          resolveLruCache.delete(resolveLruCache.keys().next().value);
-        }
-      }
     }
-    let sgp1ByNode = null;
-    if (sgp1Rows !== null && sgp1Rows !== undefined) {
+    if (!reusedSnapshotMaps && sgp1Rows !== null && sgp1Rows !== undefined) {
       sgp1ByNode = new Map();
       for (let ei = 0; ei < entries.length; ei += 1) {
         const entry = entries[ei];
         if (!entry || !entry.isElement) continue;
         const r = sgp1Rows[entry.index];
         if (Array.isArray(r) && r.length > 0) sgp1ByNode.set(entry.node, r);
+      }
+    }
+    if (cacheEntry === null && cacheEligible && cacheKey !== null && nodeErrors.length === 0
+      && !extrasCaptureFailed && !customPropsCaptureFailed) {
+      const elementNodes = [];
+      const elementIndexes = [];
+      for (const entry of entries) {
+        if (!entry.isElement) continue;
+        elementNodes.push(entry.node);
+        elementIndexes.push(entry.index);
+      }
+      const pseudoNodes = [];
+      const pseudoNames = [];
+      for (const pseudoEntry of pseudoEntries) {
+        pseudoNodes.push(pseudoEntry.node);
+        pseudoNames.push(pseudoEntry.normalizedPseudo !== null && pseudoEntry.normalizedPseudo !== undefined
+          ? pseudoEntry.normalizedPseudo
+          : normalizePseudoElement(pseudoEntry.pseudo));
+      }
+      const entryToStore = {
+        rulesGeneration,
+        contextKey: contextKey.key,
+        treeHash,
+        treeBytes: treeBytes.slice(),
+        out,
+        sideTables,
+        contentRows,
+        sgp1Rows,
+        sgp1ByNode,
+        extrasDecoded,
+        customPropsDecoded,
+        nodeErrors: Object.freeze(nodeErrors.slice()),
+        elementInfo,
+        pseudoByNode,
+        prevElementRows: nextPrev,
+        recomputedNodes: Object.freeze(recomputedNodes.slice()),
+        cacheHitCount,
+        elementNodes,
+        elementIndexes,
+        pseudoNodes,
+        pseudoNames,
+        hasErrors: nodeErrors.length > 0,
+      };
+      if (resolveLruCache.has(cacheKey)) resolveLruCache.delete(cacheKey);
+      resolveLruCache.set(cacheKey, entryToStore);
+      while (resolveLruCache.size > RESOLVE_CACHE_LIMIT) {
+        resolveLruCache.delete(resolveLruCache.keys().next().value);
       }
     }
     state.snapshot = {
@@ -2506,7 +2590,7 @@ function buildFacade(options, binding) {
       ...(customPropsDecoded !== undefined ? { customPropsDecoded } : {}),
       ...(out.extrasTable !== undefined ? { extrasTable: out.extrasTable } : {}),
       ...(out.customPropsByRow !== undefined ? { customPropsByRow: out.customPropsByRow } : {}),
-      nodeErrors: Object.freeze(nodeErrors.slice()),
+      nodeErrors: reusedSnapshotMaps ? cacheEntry.nodeErrors : Object.freeze(nodeErrors.slice()),
       viewportWidth: normalized.width,
       viewportHeight: normalized.height,
       contextKey: contextKey.key,
@@ -2528,7 +2612,7 @@ function buildFacade(options, binding) {
       recomputedNodes,
       recomputedCount: recomputedNodes.length,
       cacheHitCount,
-      nodeErrors: Object.freeze(nodeErrors.slice()),
+      nodeErrors: reusedSnapshotMaps ? cacheEntry.nodeErrors : Object.freeze(nodeErrors.slice()),
       nodeCount: out.nodeCount,
       kernelRecomputedCount: out.recomputedCount >>> 0,
     };
