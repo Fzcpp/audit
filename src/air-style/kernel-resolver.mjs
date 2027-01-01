@@ -1702,6 +1702,48 @@ function buildFacade(options, binding) {
     treeUploadCache.rulesGeneration = -1;
   }
 
+  // M840: bounded LRU of pure kernel resolutions keyed by (rules generation,
+  // cacheable context key, exact AST1 bytes). `resolve_all` in the Rust style
+  // kernel depends only on (rules, decoded AST1 tree), so non-empty HUD
+  // `textContent` edits (which encode to the same AST1 bytes because AST1 only
+  // carries `NODE_FLAG_HAS_TEXT`, never text characters) skip `air_style_resolve`,
+  // `readOutputs` and side-table / SCT1 / SGP1 decoding on byte-identical passes.
+  const RESOLVE_CACHE_LIMIT = 8;
+  const RESOLVE_CACHE_MAX_TREE_BYTES = 8 * 1024 * 1024;
+  const resolveLruCache = new Map();
+
+  function clearResolveCache() {
+    resolveLruCache.clear();
+  }
+
+  function isDirtyPassRequest(kind, options) {
+    if (kind === 'dirty') return true;
+    if (!options || typeof options !== 'object') return false;
+    const dirty = options.dirtyNodes;
+    if (dirty === undefined || dirty === null) return false;
+    if (typeof dirty.length === 'number') return dirty.length > 0;
+    if (typeof dirty.size === 'number') return dirty.size > 0;
+    return true;
+  }
+
+  function isResolveCacheEligible(options, contextKey, treeBytes) {
+    if (!contextKey.cacheable || treeBytes.length > RESOLVE_CACHE_MAX_TREE_BYTES) return false;
+    // Only known-benign options may reuse a memoized kernel resolution.
+    // Callers passing custom/extra option fields (e.g. animation sampling
+    // hooks or per-call overrides) always take the live WASM resolve path.
+    if (options && typeof options === 'object') {
+      for (const key of Object.keys(options)) {
+        if (key === 'viewport' || key === 'env' || key === 'media' || key === 'pseudoStates'
+          || key === 'allowNodeErrors' || key === 'dirtyNodes' || key === 'timestamp'
+          || key === 'root') {
+          continue;
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
   // M460: bounded LRU of decoded side-table graphs keyed by content
   // fingerprint. See `sideBytesFingerprint` / `freezeSideTablesDeep`.
   const sideTableCache = new Map();
@@ -1863,6 +1905,8 @@ function buildFacade(options, binding) {
       setTreeSkipCount: 0,
       sideTableDecodeCount: 0,
       sideTableCacheHitCount: 0,
+      resolveMemoHitCount: 0,
+      resolveMemoMissCount: 0,
     },
   };
 
@@ -2197,7 +2241,7 @@ function buildFacade(options, binding) {
     };
   }
 
-  function resolveSnapshot(root, options, allowOverride) {
+  function resolveSnapshot(root, options, allowOverride, resolveKind = 'tree') {
     assertActive('resolve');
     if (!root || typeof root !== 'object') {
       throw resolverError('style kernel resolver: resolve root must be an object node', STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS, { key: 'root' });
@@ -2225,17 +2269,55 @@ function buildFacade(options, binding) {
     } catch (err) {
       throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.TREE_INVALID, 'style kernel resolver: AST1 tree encoding failed');
     }
-    try {
-      if (uploadTreeOnSession(state.session, treeBytes)) {
-        state.stats.setTreeUploadCount += 1;
-      } else {
-        state.stats.setTreeSkipCount += 1;
+    const allowNodeErrors = allowOverride === true
+      || (allowOverride === undefined && defaultAllowNodeErrors)
+      || (allowOverride === undefined && opts.allowNodeErrors === true);
+
+    const cacheEligible = isResolveCacheEligible(opts, contextKey, treeBytes);
+    const useResolveMemo = isDirtyPassRequest(resolveKind, opts);
+    const treeHash = treeBytesHash(treeBytes);
+    let cacheKey = null;
+    let cacheEntry = null;
+    if (cacheEligible) {
+      cacheKey = `${rulesGeneration}:${contextKey.key}:${treeHash}:${treeBytes.length}`;
+      const candidate = useResolveMemo ? resolveLruCache.get(cacheKey) : undefined;
+      if (candidate
+        && candidate.rulesGeneration === rulesGeneration
+        && candidate.contextKey === contextKey.key
+        && candidate.treeHash === treeHash
+        && treeBytesEqual(candidate.treeBytes, treeBytes)
+        && (!candidate.hasErrors || allowNodeErrors)) {
+        resolveLruCache.delete(cacheKey);
+        resolveLruCache.set(cacheKey, candidate);
+        cacheEntry = candidate;
       }
-      state.session.resolve();
-    } catch (err) {
-      throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: kernel resolve failed');
     }
-    const { out, sideTables, contentRows } = readOutputsFromSession();
+
+    let out;
+    let sideTables;
+    let contentRows;
+    if (cacheEntry !== null) {
+      out = cacheEntry.out;
+      sideTables = cacheEntry.sideTables;
+      contentRows = cacheEntry.contentRows;
+      state.stats.setTreeSkipCount += 1;
+      state.stats.resolveMemoHitCount += 1;
+    } else {
+      try {
+        if (uploadTreeOnSession(state.session, treeBytes)) {
+          state.stats.setTreeUploadCount += 1;
+        } else {
+          state.stats.setTreeSkipCount += 1;
+        }
+        state.session.resolve();
+      } catch (err) {
+        clearTreeUploadCache();
+        clearResolveCache();
+        throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: kernel resolve failed');
+      }
+      ({ out, sideTables, contentRows } = readOutputsFromSession());
+      state.stats.resolveMemoMissCount += 1;
+    }
     const { entries, pseudoEntries } = collectTreeEntries(root, { pseudoElements: rulePseudoElements });
     const expectedNodeCount = entries.length + pseudoEntries.length;
     if (out.nodeCount !== expectedNodeCount) {
@@ -2245,9 +2327,6 @@ function buildFacade(options, binding) {
         { nodeCount: out.nodeCount, expectedNodeCount },
       );
     }
-    const allowNodeErrors = allowOverride === true
-      || (allowOverride === undefined && defaultAllowNodeErrors)
-      || (allowOverride === undefined && opts.allowNodeErrors === true);
 
     const stylesV2 = new Map();
     const elementInfo = new Map();
@@ -2348,24 +2427,72 @@ function buildFacade(options, binding) {
     const nextPrev = new Map();
     for (const [node, info] of elementInfo) nextPrev.set(node, { row: info.row, error: info.error });
 
-    let sgp1ByNode = null;
-    try {
-      const sgp1Exp = exportsObject();
-      const sgp1Mem = memoryObject();
-      const sgp1Handle = state.session && state.session.handle !== undefined ? state.session.handle : null;
-      if (sgp1Exp && sgp1Mem && sgp1Handle !== null && typeof sgp1Exp.air_style_svg_paint_ptr === 'function') {
-        const tbl = readSessionSgp1(sgp1Exp, sgp1Mem, sgp1Handle);
-        if (tbl && Array.isArray(tbl.rows) && tbl.nodeCount === out.nodeCount) {
-          sgp1ByNode = new Map();
-          for (let ei = 0; ei < entries.length; ei += 1) {
-            const entry = entries[ei];
-            if (!entry || !entry.isElement) continue;
-            const r = tbl.rows[entry.index];
-            if (Array.isArray(r) && r.length > 0) sgp1ByNode.set(entry.node, r);
-          }
+    let sgp1Rows = cacheEntry !== null ? cacheEntry.sgp1Rows : null;
+    let extrasDecoded = cacheEntry !== null ? cacheEntry.extrasDecoded : undefined;
+    let customPropsDecoded = cacheEntry !== null ? cacheEntry.customPropsDecoded : undefined;
+    let extrasCaptureFailed = false;
+    let customPropsCaptureFailed = false;
+    if (cacheEntry === null) {
+      try {
+        const sgp1Exp = exportsObject();
+        const sgp1Mem = memoryObject();
+        const sgp1Handle = state.session && state.session.handle !== undefined ? state.session.handle : null;
+        if (sgp1Exp && sgp1Mem && sgp1Handle !== null && typeof sgp1Exp.air_style_svg_paint_ptr === 'function') {
+          const tbl = readSessionSgp1(sgp1Exp, sgp1Mem, sgp1Handle);
+          if (tbl && Array.isArray(tbl.rows) && tbl.nodeCount === out.nodeCount) sgp1Rows = tbl.rows;
+        }
+      } catch (_sgp1ReadErr) { sgp1Rows = null; }
+
+      // Decode SCX1/SCR1 against this session's live output before any later
+      // cache hit could leave the WASM session on a different cached state.
+      const expForExtras = exportsObject();
+      const memForExtras = memoryObject();
+      if (expForExtras !== null && state.session && state.session.handle !== undefined && state.session.handle !== null) {
+        if (kernelExtrasAvailable !== false) {
+          try {
+            const tbl = readStyleKernelExtrasTable(expForExtras, state.session.handle, memForExtras);
+            extrasDecoded = tbl === undefined ? null : tbl;
+          } catch { extrasCaptureFailed = true; }
+        }
+        if (kernelCustomPropsAvailable !== false) {
+          try {
+            const byRow = readStyleKernelCustomPropsTable(expForExtras, state.session.handle, memForExtras, out.nodeCount);
+            customPropsDecoded = byRow === undefined ? null : byRow;
+          } catch { customPropsCaptureFailed = true; }
         }
       }
-    } catch (_sgp1ReadErr) { sgp1ByNode = null; }
+      if (cacheEligible && cacheKey !== null && nodeErrors.length === 0
+        && !extrasCaptureFailed && !customPropsCaptureFailed) {
+        const entryToStore = {
+          rulesGeneration,
+          contextKey: contextKey.key,
+          treeHash,
+          treeBytes: treeBytes.slice(),
+          out,
+          sideTables,
+          contentRows,
+          sgp1Rows,
+          extrasDecoded,
+          customPropsDecoded,
+          hasErrors: nodeErrors.length > 0,
+        };
+        if (resolveLruCache.has(cacheKey)) resolveLruCache.delete(cacheKey);
+        resolveLruCache.set(cacheKey, entryToStore);
+        while (resolveLruCache.size > RESOLVE_CACHE_LIMIT) {
+          resolveLruCache.delete(resolveLruCache.keys().next().value);
+        }
+      }
+    }
+    let sgp1ByNode = null;
+    if (sgp1Rows !== null && sgp1Rows !== undefined) {
+      sgp1ByNode = new Map();
+      for (let ei = 0; ei < entries.length; ei += 1) {
+        const entry = entries[ei];
+        if (!entry || !entry.isElement) continue;
+        const r = sgp1Rows[entry.index];
+        if (Array.isArray(r) && r.length > 0) sgp1ByNode.set(entry.node, r);
+      }
+    }
     state.snapshot = {
       root,
       sgp1ByNode,
@@ -2375,6 +2502,8 @@ function buildFacade(options, binding) {
       sideTables,
       contentRows,
       nodeCount: out.nodeCount,
+      ...(extrasDecoded !== undefined ? { extrasDecoded } : {}),
+      ...(customPropsDecoded !== undefined ? { customPropsDecoded } : {}),
       ...(out.extrasTable !== undefined ? { extrasTable: out.extrasTable } : {}),
       ...(out.customPropsByRow !== undefined ? { customPropsByRow: out.customPropsByRow } : {}),
       nodeErrors: Object.freeze(nodeErrors.slice()),
@@ -2579,8 +2708,9 @@ function buildFacade(options, binding) {
         );
       }
       // Stage-1: the kernel exposes no incremental/dirty ABI yet. Re-resolve
-      // the full tree and derive recomputedNodes from the row diff.
-      return resolveSnapshot(root, opts);
+      // the full tree and derive recomputedNodes from the row diff (reusing
+      // the last kernel result when the AST1 input bytes are unchanged).
+      return resolveSnapshot(root, opts, undefined, 'dirty');
     },
 
     expandDirty(records) {
@@ -3291,6 +3421,7 @@ function buildFacade(options, binding) {
     setRules() { throw unsupported('setRules'); },
 
     invalidate() {
+      clearResolveCache();
       return 0;
     },
 
@@ -3299,10 +3430,12 @@ function buildFacade(options, binding) {
       state.snapshot = null;
       clearTreeUploadCache();
       clearSideTableCache();
+      clearResolveCache();
       state.generation += 1;
       return undefined;
     },
     invalidatePseudoState() {
+      clearResolveCache();
       state.generation += 1;
       return 0;
     },
@@ -3351,6 +3484,7 @@ function buildFacade(options, binding) {
         state.session = null;
         clearTreeUploadCache();
         clearSideTableCache();
+        clearResolveCache();
       }
       return true;
     },
