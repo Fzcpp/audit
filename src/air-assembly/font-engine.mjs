@@ -354,7 +354,7 @@ const parseMemoStats = {
   shorthand: { hits: 0, misses: 0, size: 0 },
   descriptor: { hits: 0, misses: 0, size: 0 },
   orderedCandidates: { hits: 0, misses: 0, size: 0 },
-  layout: { hits: 0, misses: 0, size: 0 },
+  layout: { hits: 0, misses: 0, size: 0, keyLength: 0 },
 };
 
 /** Internal memo counters for perf/cache tests (M452). */
@@ -2671,12 +2671,14 @@ export function createAssemblyFontEngine(options = {}) {
     return result;
   }
 
-  // Bounded layout result cache (M452): identical (text, font descriptor, width constraints,
+  // Bounded layout result cache (M452/M482): identical (text, font descriptor, width constraints,
   // spacing, whiteSpace, alignment) inputs within the same engine reuse the previous layout.
   // The key covers every option field text-layout reads (plus all font passthrough keys); an
-  // unknown/object-valued field skips the cache rather than risking a stale hit. Cached results
-  // are deeply frozen shared read-only values — every in-repo consumer (runtime textRunsProvider,
-  // render-plan normalizeTextRuns, emitGlyphQuads) only reads them.
+  // unknown/object-valued field skips the cache rather than risking a stale hit. Only defined
+  // fields are encoded, positionally (field index + length-prefixed tag), so the key stays short
+  // and unambiguous without per-field names. Cached results are deeply frozen shared read-only
+  // values — every in-repo consumer (runtime textRunsProvider, render-plan normalizeTextRuns,
+  // emitGlyphQuads) only reads them, and a cache hit returns the frozen value directly.
   const LAYOUT_CACHE_LIMIT = 512;
   const layoutResultCache = new Map();
   const LAYOUT_OPTS_KEYS = Object.freeze([
@@ -2693,40 +2695,58 @@ export function createAssemblyFontEngine(options = {}) {
     'fallbackFamilies', 'fallbacks', 'fallbackFamily', 'fontStretch', 'stretch',
     'tabSize', 'tabularNumeric',
   ]);
-  const LAYOUT_OPTS_KEY_SET = new Set([...LAYOUT_OPTS_KEYS, 'font', 'metricsProvider']);
-  const LAYOUT_FONT_KEY_SET = new Set(LAYOUT_FONT_KEYS);
   const LAYOUT_MEMO_MAX_KEY = 4096;
+  const LAYOUT_OPTS_INDEX = new Map(LAYOUT_OPTS_KEYS.map((field, i) => [field, i]));
+  LAYOUT_OPTS_INDEX.set('font', -1);
+  LAYOUT_OPTS_INDEX.set('metricsProvider', -1);
+  const LAYOUT_FONT_INDEX = new Map(LAYOUT_FONT_KEYS.map((field, i) => [field, i]));
+
+  // Canonical positional encoding of one source object: only own, defined keys are read once and
+  // emitted in field-index order. Each entry is `<index>,<tagLength>:<tag>;` — the length prefix
+  // makes the concatenation injective regardless of tag content, and unknown keys still skip the
+  // cache (null) so an option text-layout might read cannot be silently ignored. Fields mapped to
+  // a negative index are accepted-but-omitted (`font` / `metricsProvider` are encoded elsewhere).
+  function layoutMemoFields(source, indexMap, knownKeys) {
+    const keys = Object.keys(source);
+    const order = [];
+    const tags = [];
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      const idx = indexMap.get(key);
+      if (idx === undefined) return null;
+      const value = source[key];
+      if (value === undefined || idx < 0) continue;
+      const tag = memoTag(value);
+      if (tag === null) return null;
+      let j = order.length;
+      while (j > 0 && order[j - 1] > idx) j -= 1;
+      order.splice(j, 0, idx);
+      tags.splice(j, 0, tag);
+    }
+    let out = `${order.length}|`;
+    for (let i = 0; i < order.length; i += 1) {
+      const tag = tags[i];
+      out += `${order[i]},${tag.length}:${tag};`;
+    }
+    return out;
+  }
 
   function layoutMemoKey(opts, font, wordSpacing) {
-    const optsKeys = Object.keys(opts);
-    for (let i = 0; i < optsKeys.length; i += 1) {
-      if (!LAYOUT_OPTS_KEY_SET.has(optsKeys[i])) return null;
-    }
-    const fontKeys = Object.keys(font);
-    for (let i = 0; i < fontKeys.length; i += 1) {
-      if (!LAYOUT_FONT_KEY_SET.has(fontKeys[i])) return null;
-    }
     if (typeof opts.text === 'string' && opts.text.length > 1024) return null;
-    let key = `ws=${memoTag(wordSpacing)}|`;
-    for (let i = 0; i < LAYOUT_OPTS_KEYS.length; i += 1) {
-      const field = LAYOUT_OPTS_KEYS[i];
-      const tag = memoTag(opts[field]);
-      if (tag === null) return null;
-      key += `${field}=${tag.length}#${tag};`;
-    }
-    for (let i = 0; i < LAYOUT_FONT_KEYS.length; i += 1) {
-      const field = LAYOUT_FONT_KEYS[i];
-      const tag = memoTag(font[field]);
-      if (tag === null) return null;
-      key += `f.${field}=${tag.length}#${tag};`;
-    }
-    return key.length <= LAYOUT_MEMO_MAX_KEY ? key : null;
+    const wsTag = memoTag(wordSpacing);
+    if (wsTag === null) return null;
+    const optsPart = layoutMemoFields(opts, LAYOUT_OPTS_INDEX, LAYOUT_OPTS_KEYS);
+    if (optsPart === null) return null;
+    const fontPart = layoutMemoFields(font, LAYOUT_FONT_INDEX, LAYOUT_FONT_KEYS);
+    if (fontPart === null) return null;
+    const key = `L1|${wsTag.length}:${wsTag}|${optsPart}|${fontPart}`;
+    if (key.length > LAYOUT_MEMO_MAX_KEY) return null;
+    parseMemoStats.layout.keyLength = key.length;
+    return key;
   }
 
   function runTextLayout(opts, font, provider, wordSpacing) {
     const facade = resolveTextLayoutKernelFacade();
-    const layoutOpts = { ...opts, font, metricsProvider: provider, wordSpacing };
-    if (facade) layoutOpts.textLayoutKernel = facade;
     const memoKey = layoutMemoKey(opts, font, wordSpacing);
     if (memoKey !== null) {
       const cached = layoutResultCache.get(memoKey);
@@ -2735,6 +2755,8 @@ export function createAssemblyFontEngine(options = {}) {
         return cached;
       }
     }
+    const layoutOpts = { ...opts, font, metricsProvider: provider, wordSpacing };
+    if (facade) layoutOpts.textLayoutKernel = facade;
     const result = layoutTextImpl(layoutOpts);
     const finished = facade ? applyTextLayoutKernel(result, facade, opts, font) : result;
     if (memoKey !== null) {
