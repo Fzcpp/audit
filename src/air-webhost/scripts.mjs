@@ -571,6 +571,9 @@ function buildPrescriptsLookup(doc) {
 function sidecarEntryMatchesOptions(entry, runtimeUrl, runtimePathname, runtimeSearch, allowDynamicImport) {
   if (!entry || typeof entry !== 'object') return false;
   if (entry.allowDynamicImport !== allowDynamicImport) return false;
+  if (!allowDynamicImport && entry.parsed && typeof entry.parsed === 'object') {
+    if (entry.parsed.usesDynamicImport || entry.parsed.usesSourceImport || entry.parsed.dynamicImportCount > 0) return false;
+  }
   if (typeof entry.url !== 'string') return false;
   if (entry.url === runtimeUrl) return true;
   if (runtimePathname.length === 0) return false;
