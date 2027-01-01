@@ -355,8 +355,10 @@ function readAttributeEntries(node) {
     return out;
   }
   const out = [];
-  for (const [key, value] of Object.entries(attrs)) {
-    const text = attributeValueText(value);
+  const keys = Object.keys(attrs);
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    const text = attributeValueText(attrs[key]);
     if (text === null) continue;
     out.push([String(key), text]);
   }
@@ -528,32 +530,70 @@ function pseudoBitsFromNames(names, strict, label) {
 
 function globalPseudoBitsOf(raw, label) {
   if (raw === undefined || raw === null) return 0;
-  let list;
   if (raw instanceof Set || Array.isArray(raw)) {
-    list = Array.from(raw);
-  } else if (typeof raw === 'string') {
-    list = [raw];
-  } else if (typeof raw === 'object') {
-    const keys = Object.keys(raw);
-    if (!keys.every((k) => typeof raw[k] === 'boolean')) {
-      throw treeError(`encodeTree: ${label} object must map state names to booleans`);
+    let bits = 0;
+    for (const token of raw) {
+      if (typeof token !== 'string') {
+        throw treeError(`encodeTree: ${label} entries must be strings, got ${String(token)}`);
+      }
+      const bit = STYLE_KERNEL_PSEUDO_BITS[token.trim().toLowerCase()];
+      if (!bit) throw treeError(`encodeTree: unknown pseudo state ${JSON.stringify(token)}`);
+      bits |= bit;
     }
-    list = keys.filter((k) => raw[k]);
-  } else {
-    throw treeError(`encodeTree: ${label} must be an array, Set, string, or boolean object`);
+    return bits;
   }
-  return pseudoBitsFromNames(list, true, label);
+  if (typeof raw === 'string') {
+    const bit = STYLE_KERNEL_PSEUDO_BITS[raw.trim().toLowerCase()];
+    if (!bit) throw treeError(`encodeTree: unknown pseudo state ${JSON.stringify(raw)}`);
+    return bit;
+  }
+  if (typeof raw === 'object') {
+    const keys = Object.keys(raw);
+    for (let i = 0; i < keys.length; i += 1) {
+      if (typeof raw[keys[i]] !== 'boolean') {
+        throw treeError(`encodeTree: ${label} object must map state names to booleans`);
+      }
+    }
+    let bits = 0;
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      if (!raw[k]) continue;
+      const bit = STYLE_KERNEL_PSEUDO_BITS[k.trim().toLowerCase()];
+      if (!bit) throw treeError(`encodeTree: unknown pseudo state ${JSON.stringify(k)}`);
+      bits |= bit;
+    }
+    return bits;
+  }
+  throw treeError(`encodeTree: ${label} must be an array, Set, string, or boolean object`);
 }
 
-function defaultNodePseudoNames(node) {
+function pseudoBitsOfToken(token, bits) {
+  if (typeof token !== 'string') return bits;
+  const bit = STYLE_KERNEL_PSEUDO_BITS[token.trim().toLowerCase()];
+  return bit ? (bits | bit) : bits;
+}
+
+// Non-strict bit computation equivalent to
+// `pseudoBitsFromNames(defaultNodePseudoNames(node), false, 'pseudoStates')`
+// without allocating the wrapper array for string states, and returning 0
+// directly when the node has no pseudo store (the common case).
+function defaultNodePseudoBits(node) {
   if (node.__pseudoStates) {
     const states = node.__pseudoStates;
-    if (states instanceof Set || Array.isArray(states)) return states;
-    if (typeof states === 'string') return [states];
-    return [];
+    if (states instanceof Set || Array.isArray(states)) {
+      let bits = 0;
+      for (const token of states) bits = pseudoBitsOfToken(token, bits);
+      return bits;
+    }
+    if (typeof states === 'string') return pseudoBitsOfToken(states, 0);
+    return 0;
   }
-  if (node._pseudo instanceof Set) return node._pseudo;
-  return null;
+  if (node._pseudo instanceof Set) {
+    let bits = 0;
+    for (const token of node._pseudo) bits = pseudoBitsOfToken(token, bits);
+    return bits;
+  }
+  return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -894,8 +934,7 @@ export function encodeTreeV2(root, options = {}) {
         // Default per-node source: test-harness `__pseudoStates` fixtures or the
         // production VirtualDocument `_pseudo` Set. An explicit pseudoStates
         // source replaces the node-level store, matching the JS resolver.
-        const names = defaultNodePseudoNames(node);
-        if (names !== null) pseudoBits = pseudoBitsFromNames(names, false, 'pseudoStates');
+        pseudoBits = defaultNodePseudoBits(node);
       }
       writer.u32(pseudoBits);
       writeString(writer, typeof node.tagName === 'string' ? node.tagName : '');
@@ -903,16 +942,18 @@ export function encodeTreeV2(root, options = {}) {
       writeString(writer, typeof node.className === 'string' ? node.className : '');
       const attrEntries = readAttributeEntries(node);
       writer.u32(attrEntries.length);
-      for (const [key, value] of attrEntries) {
-        writeString(writer, key);
-        writeString(writer, value);
+      for (let a = 0; a < attrEntries.length; a += 1) {
+        const attrEntry = attrEntries[a];
+        writeString(writer, attrEntry[0]);
+        writeString(writer, attrEntry[1]);
       }
       const inline = collectInlineDeclarations(node);
       writer.u32(inline.length);
-      for (const [prop, value, important] of inline) {
-        writeString(writer, prop);
-        writeString(writer, value);
-        writer.u8(important ? 1 : 0);
+      for (let d = 0; d < inline.length; d += 1) {
+        const decl = inline[d];
+        writeString(writer, decl[0]);
+        writeString(writer, decl[1]);
+        writer.u8(decl[2] ? 1 : 0);
       }
     }
     for (const pseudo of pseudoEntries) {
