@@ -2106,6 +2106,7 @@ export function createCompositePipeline(options = {}) {
       const records = [];
       let appliedCount = 0;
       let drawCallCount = 0;
+      let drawInstanceCount = 0;
       const savedState = snapshotGLState(gl);
       let compositor = null;
       try {
@@ -2315,6 +2316,7 @@ export function createCompositePipeline(options = {}) {
             if (plan.nodeParentIds !== undefined) drawInput.nodeParentIds = plan.nodeParentIds;
             if (plan.nodeClipShapes !== undefined) drawInput.nodeClipShapes = plan.nodeClipShapes;
             if (clipTable) drawInput.clipTable = clipTable;
+            drawInstanceCount += instanceCount;
             rendererForGroups.drawPlan(drawInput, subPacked, {
               target,
               timestamp,
@@ -2365,6 +2367,7 @@ export function createCompositePipeline(options = {}) {
         groupCount: execution.count,
         groups: records,
         drawCalls: drawCallCount,
+        instanceCount: drawInstanceCount,
         viewport: { width: viewport.width, height: viewport.height, dpr: viewport.dpr },
         timestamp,
         phaseOrder: COMPOSITE_PIPELINE_PHASES.slice(),

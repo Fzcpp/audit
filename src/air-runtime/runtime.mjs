@@ -6077,6 +6077,7 @@ export function createAirRuntime(deps) {
       let drawStats = null;
       let frameInstanceCount = drawPacked ? drawPacked.instanceCount : 0;
       let drawCallsTotal = 0;
+      let groupDrawCalls = 0;
       const drawSegmentPart = (segmentPlan, segmentPacked, segmentInstanceCount, segmentIndex) => {
         let segStats = null;
         if (renderer && typeof renderer.drawPlan === 'function') {
@@ -6344,11 +6345,15 @@ export function createAirRuntime(deps) {
             throw groupResult.error
               || new Error(`air-runtime: group composite failed${typeof groupResult.code === 'string' ? ` (${groupResult.code})` : ''}`);
           }
+          if (groupResult && typeof groupResult === 'object') {
+            if (Number.isInteger(groupResult.instanceCount) && groupResult.instanceCount >= 0) frameInstanceCount += groupResult.instanceCount;
+            if (Number.isInteger(groupResult.drawCalls) && groupResult.drawCalls >= 0) groupDrawCalls += groupResult.drawCalls;
+          }
         }
       }
 
       phase = 'diagnostics';
-      const drawCalls = drawStats && Number.isInteger(drawStats.drawCalls) && drawStats.drawCalls >= 0 ? drawStats.drawCalls : 0;
+      const drawCalls = (drawStats && Number.isInteger(drawStats.drawCalls) && drawStats.drawCalls >= 0 ? drawStats.drawCalls : 0) + groupDrawCalls;
       let textureUploads = 0;
       if (uploadStats && Number.isInteger(uploadStats.textureUploads) && uploadStats.textureUploads >= 0) {
         textureUploads = uploadStats.textureUploads;
