@@ -239,6 +239,11 @@ function createStrictSpyGL() {
   };
 
   // External mutators (simulating Three.js / WebGL state calls from a game pass).
+  // Every tracked mutator resolves `gl.<method>` on each call: the tracker seeds
+  // and wraps those methods on the first snapshot, so caching the method
+  // references here at construction time would call the pre-wrap originals and
+  // leave the tracked mirror stale. The untracked fields (FBO / depthFunc /
+  // cullFace / pixelStorei) are not part of the mirror and stay direct.
   const three = {
     bindFramebuffer(fbo) {
       state.fbo = fbo;
@@ -254,20 +259,46 @@ function createStrictSpyGL() {
       if (pname === P.UNPACK_PREMULTIPLY_ALPHA_WEBGL) state.pixelStore.UNPACK_PREMULTIPLY_ALPHA_WEBGL = Boolean(value);
       if (pname === P.UNPACK_ALIGNMENT) state.pixelStore.UNPACK_ALIGNMENT = value;
     },
-    blendFuncSeparate: gl.blendFuncSeparate,
-    blendEquationSeparate: gl.blendEquationSeparate,
-    viewport: gl.viewport,
-    scissor: gl.scissor,
-    colorMask: gl.colorMask,
-    activeTexture: gl.activeTexture,
-    bindTexture(unitIndex, tex) {
-      state.texturesByUnit.set(base.TEXTURE0 + unitIndex, tex);
+    blendFuncSeparate(...args) {
+      gl.blendFuncSeparate(...args);
     },
-    useProgram: gl.useProgram,
-    bindVertexArray: gl.bindVertexArray,
-    bindBuffer: gl.bindBuffer,
-    enable: gl.enable,
-    disable: gl.disable,
+    blendEquationSeparate(...args) {
+      gl.blendEquationSeparate(...args);
+    },
+    viewport(...args) {
+      gl.viewport(...args);
+    },
+    scissor(...args) {
+      gl.scissor(...args);
+    },
+    colorMask(...args) {
+      gl.colorMask(...args);
+    },
+    activeTexture(...args) {
+      gl.activeTexture(...args);
+    },
+    bindTexture(unitIndex, tex) {
+      const previous = state.activeTextureUnit;
+      const texture2d = gl.TEXTURE_2D !== undefined ? gl.TEXTURE_2D : 0x0de1;
+      gl.activeTexture(base.TEXTURE0 + unitIndex);
+      gl.bindTexture(texture2d, tex);
+      gl.activeTexture(previous);
+    },
+    useProgram(...args) {
+      gl.useProgram(...args);
+    },
+    bindVertexArray(...args) {
+      gl.bindVertexArray(...args);
+    },
+    bindBuffer(...args) {
+      gl.bindBuffer(...args);
+    },
+    enable(...args) {
+      gl.enable(...args);
+    },
+    disable(...args) {
+      gl.disable(...args);
+    },
   };
   gl.three = three;
 
@@ -343,15 +374,26 @@ test('field classification: _snapshotContextState issues only mutable pipeline q
 
   assert.equal(countsStaticCapsPerParam(gl, STATIC_CAP_ENUMS), 0, 'beginFrame snapshots never query MAX_* static caps');
   assert.equal(gl.spy.staticCapQueries, 0, 'zero static cap queries across 100 beginFrame snapshots');
-  assert.ok(gl.spy.byCap.get(gl.DEPTH_TEST) === 100, 'DEPTH_TEST isEnabled queried every frame (mutable, not a static capability)');
-  assert.ok(gl.spy.byCap.get(gl.BLEND) === 100, 'BLEND isEnabled queried every frame');
-  assert.ok(gl.spy.byCap.get(gl.CULL_FACE) === 100, 'CULL_FACE isEnabled queried every frame');
-  assert.ok(gl.spy.byCap.get(gl.SCISSOR_TEST) === 100, 'SCISSOR_TEST isEnabled queried every frame');
-  assert.ok(gl.spy.byCap.get(gl.STENCIL_TEST) === 100, 'STENCIL_TEST isEnabled queried every frame');
-  assert.equal(gl.spy.byParam.get(gl.VIEWPORT), 100, 'VIEWPORT queried fresh each frame');
-  assert.equal(gl.spy.byParam.get(gl.CURRENT_PROGRAM), 100, 'CURRENT_PROGRAM queried fresh each frame');
-  assert.equal(gl.spy.byParam.get(gl.BLEND_SRC_RGB), 100, 'BLEND_SRC_RGB queried fresh each frame');
-  assert.equal(gl.spy.byParam.get(gl.TEXTURE_BINDING_2D), 300, '3 distinct texture units queried fresh each frame');
+  // Tracked-mirror contract: the first snapshot seeds the gl-state-tracker cache
+  // once; every later frame reads viewport / caps / program / blend / textures
+  // from the mirror with zero isEnabled and zero per-frame getParameter for
+  // those fields.
+  for (const capName of ['DEPTH_TEST', 'BLEND', 'CULL_FACE', 'SCISSOR_TEST', 'STENCIL_TEST']) {
+    assert.equal(gl.spy.byCap.get(gl[capName]), 1, `${capName} isEnabled queried once at seed, never per frame`);
+  }
+  assert.equal(gl.spy.byParam.get(gl.VIEWPORT), 1, 'VIEWPORT seeded once, then read from the tracked mirror');
+  assert.equal(gl.spy.byParam.get(gl.CURRENT_PROGRAM), 1, 'CURRENT_PROGRAM seeded once, then read from the tracked mirror');
+  assert.equal(gl.spy.byParam.get(gl.BLEND_SRC_RGB), 1, 'BLEND_SRC_RGB seeded once, then read from the tracked mirror');
+  assert.equal(gl.spy.byParam.get(gl.TEXTURE_BINDING_2D), 3, '3 texture units seeded once, then read from the tracked mirror');
+  assert.equal(gl.spy.getParameter, 524, '100 frames: 5.24 getParameter per frame (seed amortised + untracked fields only)');
+  assert.equal(gl.spy.isEnabled, 5, '100 frames: isEnabled only at the one-time seed (5 caps)');
+
+  gl.resetCounts();
+  const warmSnap = r._snapshotContextState();
+  assert.ok(warmSnap && warmSnap.valid);
+  assert.ok(gl.spy.getParameter <= 8, `warm single snapshot issues ${gl.spy.getParameter} getParameter (tracked-mirror budget <= 8)`);
+  assert.equal(gl.spy.isEnabled, 0, 'warm single snapshot issues zero isEnabled queries');
+  assert.equal(gl.spy.activeTexture, 0, 'warm single snapshot issues zero activeTexture switches');
 });
 
 function countsStaticCapsPerParam(gl, enums) {
@@ -664,13 +706,27 @@ test('no activeTexture fallback deduplicates TEXTURE_BINDING_2D queries and pres
 
   const snap = r._snapshotContextState();
   assert.ok(snap && snap.valid);
-  assert.equal(gl.spy.byParam.get(gl.TEXTURE_BINDING_2D), 1, 'TEXTURE_BINDING_2D queried once when activeTexture is unavailable (deduped from 3)');
-  // M989: 3 post-M989 optional queries fire on this spy GL (it advertises
-  // FRAMEBUFFER_BINDING / DEPTH_FUNC / CULL_FACE_MODE): 22 = 19 + 3.
-  assert.equal(gl.spy.getParameter + gl.spy.isEnabled, 22, 'total queries drop from 24 to 22 without activeTexture (M989 adds 3 optional field queries)');
+  assert.equal(gl.spy.byParam.get(gl.TEXTURE_BINDING_2D), 2, 'TEXTURE_BINDING_2D seeded twice when activeTexture is unavailable: once by the tracker seed and once by the renderer alias path, all 3 units aliasing unit 0');
+  // Tracked-mirror seed: one getParameter per tracked field + the 5 isEnabled
+  // caps, plus the renderer's untracked raw queries (ARRAY_BUFFER_BINDING,
+  // COLOR_WRITEMASK, COLOR_CLEAR_VALUE, FRAMEBUFFER_BINDING, DEPTH_FUNC,
+  // CULL_FACE_MODE, ELEMENT_ARRAY_BUFFER_BINDING, READ/DRAW_FRAMEBUFFER).
+  assert.equal(gl.spy.getParameter, 28, 'first snapshot seeds the tracker mirror once (28 getParameter)');
+  assert.equal(gl.spy.isEnabled, 5, 'first snapshot seeds the 5 tracked caps once');
+  assert.equal(gl.spy.activeTexture, 0, 'no activeTexture switches without activeTexture support');
   assert.equal(snap.textures[0], gl.spyState.texturesByUnit.get(gl.TEXTURE0));
   assert.equal(snap.textures[1], gl.spyState.texturesByUnit.get(gl.TEXTURE0));
   assert.equal(snap.textures[2], gl.spyState.texturesByUnit.get(gl.TEXTURE0));
+
+  gl.resetCounts();
+  const warm = r._snapshotContextState();
+  assert.ok(warm && warm.valid);
+  assert.equal(gl.spy.byParam.get(gl.TEXTURE_BINDING_2D), 1, 'warm snapshot still re-reads the aliased unit-0 binding once');
+  assert.equal(gl.spy.isEnabled, 0, 'warm snapshot issues zero isEnabled queries');
+  assert.ok(gl.spy.getParameter <= 8, `warm snapshot issues ${gl.spy.getParameter} getParameter (tracked-mirror budget <= 8)`);
+  assert.equal(warm.textures[0], gl.spyState.texturesByUnit.get(gl.TEXTURE0));
+  assert.equal(warm.textures[1], gl.spyState.texturesByUnit.get(gl.TEXTURE0));
+  assert.equal(warm.textures[2], gl.spyState.texturesByUnit.get(gl.TEXTURE0));
 });
 
 function runBaselineSnapshotQueries(gl) {
@@ -714,6 +770,11 @@ test('mock GL spy call-count report: before vs after per snapshot', () => {
     const rAfter = createWebGL2Renderer({ gl: glAfter, width: 640, height: 480, dpr: 1 });
     if (!withActiveTexture) glAfter.activeTexture = undefined;
     glAfter.resetCounts();
+    // One warm-up frame seeds the gl-state-tracker mirror; the measured 100
+    // frames then read tracked fields from the mirror instead of polling GL.
+    rAfter.beginFrame({ clear: false });
+    rAfter.endFrame();
+    glAfter.resetCounts();
     for (let i = 0; i < 100; i += 1) {
       rAfter.beginFrame({ clear: false });
       rAfter.endFrame();
@@ -721,20 +782,26 @@ test('mock GL spy call-count report: before vs after per snapshot', () => {
     const after = {
       getParameter: glAfter.spy.getParameter / 100,
       isEnabled: glAfter.spy.isEnabled / 100,
+      activeTexture: glAfter.spy.activeTexture / 100,
       total: (glAfter.spy.getParameter + glAfter.spy.isEnabled) / 100,
       staticCaps: glAfter.spy.staticCapQueries / 100,
     };
 
-    assert.deepEqual(before, withActiveTexture
-      ? { getParameter: 16, isEnabled: 5, total: 21, staticCaps: 0 }
-      : { getParameter: 16, isEnabled: 5, total: 21, staticCaps: 0 });
-    // M989: the snapshot now also queries the 3 optional fields this spy GL
-    // advertises (FRAMEBUFFER_BINDING, DEPTH_FUNC, CULL_FACE_MODE) — 19/24
-    // instead of the pre-M989 16/21. The invariant under test (no regression
-    // vs the in-file baseline) is unchanged.
+    assert.deepEqual(before, { getParameter: 16, isEnabled: 5, total: 21, staticCaps: 0 });
+    // Tracked-mirror contract (M449): a warm frame issues zero isEnabled, zero
+    // activeTexture switches and only the untracked raw fields via getParameter.
+    // withActiveTexture: 5.0 getParameter / frame; without: 6.0 (unit-0 alias).
+    // activeTexture switches are the renderer's own per-frame unit binds in the
+    // draw pass, not snapshot queries; snapshot-only switching is 0 (below).
     assert.deepEqual(after, withActiveTexture
-      ? { getParameter: 19, isEnabled: 5, total: 24, staticCaps: 0 }
-      : { getParameter: 17, isEnabled: 5, total: 22, staticCaps: 0 });
-    assert.ok(after.total <= before.total + 3, 'query count only grows by the 3 M989 optional fields, never unboundedly');
+      ? { getParameter: 5, isEnabled: 0, activeTexture: 4, total: 5, staticCaps: 0 }
+      : { getParameter: 6, isEnabled: 0, activeTexture: 0, total: 6, staticCaps: 0 });
+    glAfter.resetCounts();
+    const warmSnap = rAfter._snapshotContextState();
+    assert.ok(warmSnap && warmSnap.valid);
+    assert.equal(glAfter.spy.activeTexture, 0, 'warm snapshot issues zero activeTexture switches');
+    assert.equal(glAfter.spy.isEnabled, 0, 'warm snapshot issues zero isEnabled queries');
+    assert.ok(after.total < before.total, 'warm tracked-mirror frame issues fewer queries than the in-file raw baseline');
+    assert.ok(after.getParameter <= 8, 'warm frame getParameter stays within the tracked-mirror budget');
   }
 });
