@@ -195,7 +195,9 @@ export function normalizeColor4(raw, fallback = null) {
     const g = Number(raw[1]);
     const b = Number(raw[2]);
     const a = raw.length >= 4 ? Number(raw[3]) : 1;
-    if (![r, g, b, a].every(Number.isFinite)) return fallback ? fallback.slice() : null;
+    if (!(Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a))) {
+      return fallback ? fallback.slice() : null;
+    }
     return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
   }
   if (typeof raw === 'object') {
@@ -203,12 +205,38 @@ export function normalizeColor4(raw, fallback = null) {
     const g = raw.g !== undefined ? raw.g : raw.G;
     const b = raw.b !== undefined ? raw.b : raw.B;
     const a = raw.a !== undefined ? raw.a : (raw.A !== undefined ? raw.A : (raw.alpha !== undefined ? raw.alpha : 1));
-    if (![r, g, b, a].every((n) => typeof n === 'number' && Number.isFinite(n))) {
+    if (!(typeof r === 'number' && Number.isFinite(r)
+      && typeof g === 'number' && Number.isFinite(g)
+      && typeof b === 'number' && Number.isFinite(b)
+      && typeof a === 'number' && Number.isFinite(a))) {
       return fallback ? fallback.slice() : null;
     }
     return [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
   }
   return fallback ? fallback.slice() : null;
+}
+
+function v2Color4Valid(raw) {
+  if (raw === null || raw === undefined) return false;
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    if (raw.length < 3) return false;
+    const r = Number(raw[0]);
+    const g = Number(raw[1]);
+    const b = Number(raw[2]);
+    const a = raw.length >= 4 ? Number(raw[3]) : 1;
+    return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a);
+  }
+  if (typeof raw === 'object') {
+    const r = raw.r !== undefined ? raw.r : raw.R;
+    const g = raw.g !== undefined ? raw.g : raw.G;
+    const b = raw.b !== undefined ? raw.b : raw.B;
+    const a = raw.a !== undefined ? raw.a : (raw.A !== undefined ? raw.A : (raw.alpha !== undefined ? raw.alpha : 1));
+    return typeof r === 'number' && Number.isFinite(r)
+      && typeof g === 'number' && Number.isFinite(g)
+      && typeof b === 'number' && Number.isFinite(b)
+      && typeof a === 'number' && Number.isFinite(a);
+  }
+  return false;
 }
 
 const STYLE_V2_META = Symbol('airRuntimeStyleV2');
@@ -411,11 +439,16 @@ export function v2ColorObjectFromRow(color) {
     const g = Number(color[1]);
     const b = Number(color[2]);
     const a = color.length >= 4 ? Number(color[3]) : 1;
-    if (![r, g, b, a].every(Number.isFinite)) return null;
+    if (!(Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a))) return null;
     return { r: clamp01(r), g: clamp01(g), b: clamp01(b), a: clamp01(a) };
   }
   if (color && typeof color === 'object') {
-    return v2ColorObjectFromRow([color.r, color.g, color.b, color.a === undefined ? 1 : color.a]);
+    const r = Number(color.r);
+    const g = Number(color.g);
+    const b = Number(color.b);
+    const a = color.a === undefined ? 1 : Number(color.a);
+    if (!(Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a))) return null;
+    return { r: clamp01(r), g: clamp01(g), b: clamp01(b), a: clamp01(a) };
   }
   return null;
 }
@@ -487,12 +520,20 @@ export function v2ImagesRowDecoded(row) {
   }
 }
 
-export function v2TextExtrasEnumName(code, table) {
-  if (code === undefined || code === null) return { ok: true, name: null };
-  if (!Number.isInteger(code) || code < 0) return { ok: false, name: null };
-  if (code === 0) return { ok: true, name: null };
+const V2_TEXT_EXTRAS_ENUM_INVALID = Symbol('v2TextExtrasEnumInvalid');
+
+function v2TextExtrasEnumResolve(code, table) {
+  if (code === undefined || code === null) return null;
+  if (!Number.isInteger(code) || code < 0) return V2_TEXT_EXTRAS_ENUM_INVALID;
+  if (code === 0) return null;
   const name = table.get(code);
-  return name === undefined ? { ok: false, name: null } : { ok: true, name };
+  return name === undefined ? V2_TEXT_EXTRAS_ENUM_INVALID : name;
+}
+
+export function v2TextExtrasEnumName(code, table) {
+  const name = v2TextExtrasEnumResolve(code, table);
+  if (name === V2_TEXT_EXTRAS_ENUM_INVALID) return { ok: false, name: null };
+  return { ok: true, name };
 }
 
 // M184: decode a `textExtras` row (word 117) into the typography fields it
@@ -501,14 +542,14 @@ export function v2TextExtrasEnumName(code, table) {
 export function v2TextExtrasRowDecoded(row) {
   if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
   try {
-    const fontStyle = v2TextExtrasEnumName(row.fontStyle, V2_FONT_STYLE_NAME);
-    if (!fontStyle.ok) return null;
-    const whiteSpace = v2TextExtrasEnumName(row.whiteSpace, V2_WHITE_SPACE_NAME);
-    if (!whiteSpace.ok) return null;
-    const wordBreak = v2TextExtrasEnumName(row.wordBreak, V2_WORD_BREAK_NAME);
-    if (!wordBreak.ok) return null;
-    const overflowWrap = v2TextExtrasEnumName(row.overflowWrap, V2_OVERFLOW_WRAP_NAME);
-    if (!overflowWrap.ok) return null;
+    const fontStyleName = v2TextExtrasEnumResolve(row.fontStyle, V2_FONT_STYLE_NAME);
+    if (fontStyleName === V2_TEXT_EXTRAS_ENUM_INVALID) return null;
+    const whiteSpaceName = v2TextExtrasEnumResolve(row.whiteSpace, V2_WHITE_SPACE_NAME);
+    if (whiteSpaceName === V2_TEXT_EXTRAS_ENUM_INVALID) return null;
+    const wordBreakName = v2TextExtrasEnumResolve(row.wordBreak, V2_WORD_BREAK_NAME);
+    if (wordBreakName === V2_TEXT_EXTRAS_ENUM_INVALID) return null;
+    const overflowWrapName = v2TextExtrasEnumResolve(row.overflowWrap, V2_OVERFLOW_WRAP_NAME);
+    if (overflowWrapName === V2_TEXT_EXTRAS_ENUM_INVALID) return null;
     const hasTextStroke = row.hasTextStroke === undefined ? false : row.hasTextStroke;
     if (typeof hasTextStroke !== 'boolean') return null;
     let textStroke = null;
@@ -529,13 +570,13 @@ export function v2TextExtrasRowDecoded(row) {
     const mask = row.fontVariantNumericMask === undefined ? 0 : row.fontVariantNumericMask;
     if (!Number.isInteger(mask) || mask < 0) return null;
     return {
-      fontStyle: fontStyle.name,
-      whiteSpace: whiteSpace.name,
-      wordBreak: wordBreak.name,
-      overflowWrap: overflowWrap.name,
+      fontStyle: fontStyleName,
+      whiteSpace: whiteSpaceName,
+      wordBreak: wordBreakName,
+      overflowWrap: overflowWrapName,
       textStroke,
       textFillColor,
-      fontVariantNumeric: meaningfulFontVariantNumeric(v2FontVariantKeywords(mask)),
+      fontVariantNumeric: v2FontVariantNumericValue(mask),
     };
   } catch (_textExtrasDecodeError) {
     return null;
@@ -553,8 +594,15 @@ export function v2TransformOriginFromRow(row) {
 }
 
 export function v2TransformRecordFromRow(row) {
-  const matrix = Array.isArray(row.matrix) ? row.matrix.map((v) => Number(v)) : null;
-  if (!matrix || matrix.length !== 6 || !matrix.every(Number.isFinite)) return undefined;
+  const rawMatrix = row.matrix;
+  if (!Array.isArray(rawMatrix) || rawMatrix.length !== 6) return undefined;
+  const matrix = new Array(6);
+  for (let i = 0; i < 6; i += 1) {
+    if (!(i in rawMatrix)) continue;
+    const value = Number(rawMatrix[i]);
+    if (!Number.isFinite(value)) return undefined;
+    matrix[i] = value;
+  }
   const tx = finiteOr(Number(row.translatePercentX), 0);
   const ty = finiteOr(Number(row.translatePercentY), 0);
   const cx = finiteOr(Number(row.translatePercentCrossX), 0);
@@ -612,27 +660,30 @@ export function v2ClipPositionToken(axis) {
   return undefined;
 }
 
+function v2AttachClipRefBox(shape, refBox) {
+  if (typeof refBox === 'string' && refBox.length > 0) {
+    try {
+      Object.defineProperty(shape, 'refBox', {
+        value: refBox,
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      });
+    } catch (_clipRefBoxError) { /* frozen record */ }
+  }
+  return shape;
+}
+
 export function clipPathFromV2Row(row, refBox) {
-  const withRefBox = (shape) => {
-    if (typeof refBox === 'string' && refBox.length > 0) {
-      try {
-        Object.defineProperty(shape, 'refBox', {
-          value: refBox,
-          enumerable: false,
-          configurable: true,
-          writable: true,
-        });
-      } catch (_clipRefBoxError) { /* frozen record */ }
-    }
-    return shape;
-  };
   try {
     if (!row || typeof row !== 'object') return undefined;
     const kind = V2_CLIP_KIND_NAME.get(row.kind >>> 0);
     if (kind === 'polygon') {
       if (!Array.isArray(row.points) || row.points.length < 3) return undefined;
+      const rawPoints = row.points;
       const points = [];
-      for (const point of row.points) {
+      for (let i = 0; i < rawPoints.length; i += 1) {
+        const point = rawPoints[i];
         if (!point || typeof point !== 'object') return undefined;
         const x = v2ClipLengthToken(point.x);
         const y = v2ClipLengthToken(point.y);
@@ -641,7 +692,7 @@ export function clipPathFromV2Row(row, refBox) {
       }
       const fillRuleCode = row.fillRule >>> 0;
       const fillRule = fillRuleCode === SIDE_V2_FILL_RULE.evenodd ? 'evenodd' : 'nonzero';
-      return withRefBox({ type: 'polygon', fillRule, points });
+      return v2AttachClipRefBox({ type: 'polygon', fillRule, points }, refBox);
     }
     if (kind === 'inset') {
       const top = v2ClipLengthToken(row.insetTop);
@@ -650,21 +701,33 @@ export function clipPathFromV2Row(row, refBox) {
       const left = v2ClipLengthToken(row.insetLeft);
       if (!top || !right || !bottom || !left) return undefined;
       let round = null;
-      const horizontalRaw = Array.isArray(row.roundHorizontal) ? row.roundHorizontal : [];
-      const verticalRaw = Array.isArray(row.roundVertical) ? row.roundVertical : [];
-      if (horizontalRaw.length !== 0 && horizontalRaw.length !== 4) return undefined;
-      if (verticalRaw.length !== 0 && verticalRaw.length !== 4) return undefined;
-      if (horizontalRaw.length === 4) {
-        const horizontal = horizontalRaw.map((item) => v2ClipLengthToken(item));
-        if (horizontal.some((item) => !item)) return undefined;
+      const horizontalRaw = Array.isArray(row.roundHorizontal) ? row.roundHorizontal : null;
+      const verticalRaw = Array.isArray(row.roundVertical) ? row.roundVertical : null;
+      const horizontalLen = horizontalRaw === null ? 0 : horizontalRaw.length;
+      const verticalLen = verticalRaw === null ? 0 : verticalRaw.length;
+      if (horizontalLen !== 0 && horizontalLen !== 4) return undefined;
+      if (verticalLen !== 0 && verticalLen !== 4) return undefined;
+      if (horizontalLen === 4) {
+        const horizontal = new Array(4);
+        for (let i = 0; i < 4; i += 1) {
+          if (!(i in horizontalRaw)) continue;
+          const token = v2ClipLengthToken(horizontalRaw[i]);
+          if (!token) return undefined;
+          horizontal[i] = token;
+        }
         let vertical = null;
-        if (verticalRaw.length === 4) {
-          vertical = verticalRaw.map((item) => v2ClipLengthToken(item));
-          if (vertical.some((item) => !item)) return undefined;
+        if (verticalLen === 4) {
+          vertical = new Array(4);
+          for (let i = 0; i < 4; i += 1) {
+            if (!(i in verticalRaw)) continue;
+            const token = v2ClipLengthToken(verticalRaw[i]);
+            if (!token) return undefined;
+            vertical[i] = token;
+          }
         }
         round = { horizontal, vertical };
       }
-      return withRefBox({ type: 'inset', top, right, bottom, left, round });
+      return v2AttachClipRefBox({ type: 'inset', top, right, bottom, left, round }, refBox);
     }
     if (kind === 'circle' || kind === 'ellipse') {
       const positionX = v2ClipPositionToken(row.positionX);
@@ -673,12 +736,12 @@ export function clipPathFromV2Row(row, refBox) {
       if (kind === 'circle') {
         const radius = v2ClipRadiusToken(row.radius);
         if (!radius) return undefined;
-        return withRefBox({ type: 'circle', radius, position: { x: positionX, y: positionY } });
+        return v2AttachClipRefBox({ type: 'circle', radius, position: { x: positionX, y: positionY } }, refBox);
       }
       const radiusX = v2ClipRadiusToken(row.radiusX);
       const radiusY = v2ClipRadiusToken(row.radiusY);
       if (!radiusX || !radiusY) return undefined;
-      return withRefBox({ type: 'ellipse', radiusX, radiusY, position: { x: positionX, y: positionY } });
+      return v2AttachClipRefBox({ type: 'ellipse', radiusX, radiusY, position: { x: positionX, y: positionY } }, refBox);
     }
     return undefined;
   } catch (_clipDecodeError) {
@@ -752,7 +815,9 @@ export function v2ShadowLayerSplit(row) {
 export function v2FilterChainFromRow(row, tables) {
   if (!row || !Array.isArray(row.steps)) return null;
   const chain = [];
-  for (const step of row.steps) {
+  const steps = row.steps;
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i];
     if (!step || typeof step !== 'object') return null;
     const type = V2_FILTER_TYPE_NAME.get(step.kind >>> 0);
     if (type === undefined) return null;
@@ -783,10 +848,28 @@ export function v2FontVariantKeywords(mask) {
   const bits = mask >>> 0;
   if (bits === 0) return [];
   const out = [];
-  for (const [bit, keyword] of V2_FONT_VARIANT_KEYWORDS) {
-    if ((bits & bit) !== 0) out.push(keyword);
+  for (let i = 0; i < V2_FONT_VARIANT_KEYWORDS.length; i += 1) {
+    const entry = V2_FONT_VARIANT_KEYWORDS[i];
+    if ((bits & entry[0]) !== 0) out.push(entry[1]);
   }
   return out;
+}
+
+function v2FontVariantNumericValue(mask) {
+  const bits = mask >>> 0;
+  if (bits === 0) return null;
+  const keywords = [];
+  for (let i = 0; i < V2_FONT_VARIANT_KEYWORDS.length; i += 1) {
+    const entry = V2_FONT_VARIANT_KEYWORDS[i];
+    if ((bits & entry[0]) === 0) continue;
+    const keyword = entry[1];
+    if (typeof keyword !== 'string') continue;
+    const trimmed = keyword.trim();
+    if (trimmed !== '') keywords.push(trimmed);
+  }
+  if (keywords.length === 0) return null;
+  if (keywords.length === 1 && keywords[0] === 'normal') return null;
+  return keywords;
 }
 
 export function v2GradientStopOffset(offset) {
@@ -857,7 +940,8 @@ export function v2RadialDescriptorFromRow(row) {
   } else {
     return undefined;
   }
-  const head = [shapeWord, sizeText].filter(Boolean).join(' ');
+  let head = shapeWord;
+  if (sizeText !== '') head = head === '' ? sizeText : `${head} ${sizeText}`;
   if (head === '' && cx === '50%' && cy === '50%') return null;
   return head ? `${head} at ${cx} ${cy}` : `at ${cx} ${cy}`;
 }
@@ -974,7 +1058,7 @@ export function v2EasingTimingString(entry) {
     const y1 = Number(entry.bezierY1);
     const x2 = Number(entry.bezierX2);
     const y2 = Number(entry.bezierY2);
-    if (![x1, y1, x2, y2].every(Number.isFinite)) return null;
+    if (!(Number.isFinite(x1) && Number.isFinite(y1) && Number.isFinite(x2) && Number.isFinite(y2))) return null;
     return `cubic-bezier(${x1}, ${y1}, ${x2}, ${y2})`;
   }
   if (kind === SIDE_V2_EASING_KIND.steps) {
@@ -1319,10 +1403,12 @@ const DISPLAY_CODE_BY_KEYWORD = Object.freeze({
 
 const TEXT_TRANSFORM_NAMES = Object.freeze(['none', 'uppercase', 'lowercase', 'capitalize']);
 
+const V2_SIDE_ROW_EMPTY = Object.freeze({ id: 0, row: null });
+
 function v2SideRowOf(words, tables, kind) {
   const word = SIDE_TABLE_REF_WORD[kind];
   const id = words[word] >>> 0;
-  if (id === 0) return { id: 0, row: null };
+  if (id === 0) return V2_SIDE_ROW_EMPTY;
   if (!tables || typeof tables !== 'object') {
     throw new StyleRecordV2NormalizeError(
       'MISSING_SIDE_TABLES',
@@ -1368,14 +1454,14 @@ function v2ValidateShadowLayer(layer, index, kind) {
   const offsetY = Number(layer.offsetY);
   const blur = Number(layer.blur);
   const spread = layer.spread === undefined ? 0 : Number(layer.spread);
-  if (![offsetX, offsetY, blur, spread].every(Number.isFinite)) {
+  if (!(Number.isFinite(offsetX) && Number.isFinite(offsetY) && Number.isFinite(blur) && Number.isFinite(spread))) {
     throw new StyleRecordV2NormalizeError(
       'INVALID_SHADOW_ROW',
       `${kind} layer ${index} has non-finite geometry`,
       { kind, field: 'shadows', value: index },
     );
   }
-  if (!normalizeColor4(layer.color, null)) {
+  if (!v2Color4Valid(layer.color)) {
     throw new StyleRecordV2NormalizeError(
       'INVALID_SHADOW_ROW',
       `${kind} layer ${index} has an invalid color`,
@@ -1403,7 +1489,7 @@ function v2TextShadowLayersStrict(layers) {
   const out = [];
   for (let i = 0; i < layers.length; i += 1) {
     const layer = v2ValidateShadowLayer(layers[i], i, 'textShadow');
-    const color = normalizeColor4(layer.color, [0, 0, 0, 1]) || [0, 0, 0, 1];
+    const color = normalizeColor4(layer.color, null) || [0, 0, 0, 1];
     if (!(color[3] > 0)) continue;
     out.push({
       x: Number(layer.offsetX),
@@ -1529,17 +1615,17 @@ const NORMALIZE_STYLE_V2_CONTENT_CACHE = new Map();
 // per call and deeper containers are shared read-only.
 function cloneNormalizedV2Style(template) {
   const copy = { ...template };
-  if (Array.isArray(copy.bgColor)) copy.bgColor = copy.bgColor.slice();
-  if (Array.isArray(copy.color)) copy.color = copy.color.slice();
-  if (Array.isArray(copy.borderColor)) copy.borderColor = copy.borderColor.slice();
-  if (Array.isArray(copy.borderWidths)) copy.borderWidths = copy.borderWidths.slice();
-  if (Array.isArray(copy.radius)) copy.radius = copy.radius.slice();
-  if (Array.isArray(copy.paddingWidths)) copy.paddingWidths = copy.paddingWidths.slice();
+  copy.bgColor = copy.bgColor.slice();
+  copy.color = copy.color.slice();
+  copy.borderColor = copy.borderColor.slice();
+  copy.borderWidths = copy.borderWidths.slice();
+  copy.radius = copy.radius.slice();
+  copy.paddingWidths = copy.paddingWidths.slice();
+  copy.textShadowRef = copy.textShadowRef.slice();
+  copy.filter = copy.filter.slice();
+  copy.backdropFilter = copy.backdropFilter.slice();
   if (Array.isArray(copy.fontFamilyList)) copy.fontFamilyList = copy.fontFamilyList.slice();
-  if (Array.isArray(copy.textShadowRef)) copy.textShadowRef = copy.textShadowRef.slice();
   if (Array.isArray(copy.fontVariantNumeric)) copy.fontVariantNumeric = copy.fontVariantNumeric.slice();
-  if (Array.isArray(copy.filter)) copy.filter = copy.filter.slice();
-  if (Array.isArray(copy.backdropFilter)) copy.backdropFilter = copy.backdropFilter.slice();
   const meta = styleV2MetaOf(template);
   if (meta) attachStyleV2Meta(copy, meta);
   return copy;
@@ -1552,9 +1638,16 @@ function v2WordsSnapshotEqual(words, snapshot) {
   return true;
 }
 
+const V2_SIDE_TABLE_REF_WORDS = Object.freeze(SIDE_TABLE_KIND.map((kind) => SIDE_TABLE_REF_WORD[kind]));
+const V2_EMPTY_SIDE_ROWS = (() => {
+  const out = {};
+  for (let i = 0; i < SIDE_TABLE_KIND.length; i += 1) out[SIDE_TABLE_KIND[i]] = V2_SIDE_ROW_EMPTY;
+  return Object.freeze(out);
+})();
+
 function v2HasSideTableRef(words) {
-  for (const kind of SIDE_TABLE_KIND) {
-    if ((words[SIDE_TABLE_REF_WORD[kind]] >>> 0) !== 0) return true;
+  for (let i = 0; i < V2_SIDE_TABLE_REF_WORDS.length; i += 1) {
+    if ((words[V2_SIDE_TABLE_REF_WORDS[i]] >>> 0) !== 0) return true;
   }
   return false;
 }
@@ -1567,14 +1660,13 @@ function v2WordsHash(words) {
   return hash >>> 0;
 }
 
-function v2ContentCacheLookup(words) {
-  const entry = NORMALIZE_STYLE_V2_CONTENT_CACHE.get(v2WordsHash(words));
+function v2ContentCacheLookup(hash, words) {
+  const entry = NORMALIZE_STYLE_V2_CONTENT_CACHE.get(hash);
   if (entry === undefined) return undefined;
   return v2WordsSnapshotEqual(words, entry.words) ? entry : undefined;
 }
 
-function v2ContentCacheStore(words, style) {
-  const hash = v2WordsHash(words);
+function v2ContentCacheStore(hash, words, style) {
   if (!NORMALIZE_STYLE_V2_CONTENT_CACHE.has(hash)
     && NORMALIZE_STYLE_V2_CONTENT_CACHE.size >= NORMALIZE_STYLE_V2_CONTENT_CACHE_MAX) {
     NORMALIZE_STYLE_V2_CONTENT_CACHE.delete(NORMALIZE_STYLE_V2_CONTENT_CACHE.keys().next().value);
@@ -1630,7 +1722,7 @@ function v2SideValueSnapshot(value, depth, seen) {
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) return V2_SIDE_SNAPSHOT_UNSUPPORTED;
   seen.add(value);
-  const keys = Object.keys(value).sort();
+  const keys = Object.keys(value);
   const values = new Array(keys.length);
   for (let i = 0; i < keys.length; i += 1) {
     const item = v2SideValueSnapshot(value[keys[i]], depth + 1, seen);
@@ -1669,8 +1761,11 @@ function v2SideValueSnapshotEqual(value, snapshot, depth) {
     if (value === null || typeof value !== 'object' || Array.isArray(value) || ArrayBuffer.isView(value)) return false;
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) return false;
-    const keys = Object.keys(value);
-    if (keys.length !== snapshot.keys.length) return false;
+    let count = 0;
+    for (const key in value) {
+      if (Object.prototype.hasOwnProperty.call(value, key)) count += 1;
+    }
+    if (count !== snapshot.keys.length) return false;
     for (let i = 0; i < snapshot.keys.length; i += 1) {
       const key = snapshot.keys[i];
       if (!Object.prototype.hasOwnProperty.call(value, key)) return false;
@@ -1681,72 +1776,16 @@ function v2SideValueSnapshotEqual(value, snapshot, depth) {
   return false;
 }
 
-function v2SideHashValue(hash, value, depth, seen) {
-  let h = hash;
-  const mix = (v) => { h = Math.imul(h ^ (v >>> 0), 0x01000193) >>> 0; };
-  const mixString = (text) => {
-    mix(text.length);
-    for (let i = 0; i < text.length; i += 1) mix(text.charCodeAt(i));
-  };
-  if (depth > 32) { mix(0x51ed270b); return h; }
-  if (value === null) { mix(0x01); return h; }
-  if (value === undefined) { mix(0x02); return h; }
-  const t = typeof value;
-  if (t === 'number') { mix(0x10); mixString(String(value)); return h; }
-  if (t === 'string') { mix(0x11); mixString(value); return h; }
-  if (t === 'boolean') { mix(value ? 0x12 : 0x13); return h; }
-  if (t !== 'object') { mix(0x14); return h; }
-  if (seen.has(value)) { mix(0x15); return h; }
-  if (Array.isArray(value)) {
-    seen.add(value);
-    mix(0x20); mix(value.length);
-    for (let i = 0; i < value.length; i += 1) h = v2SideHashValue(h, value[i], depth + 1, seen);
-    seen.delete(value);
-    return h;
-  }
-  if (ArrayBuffer.isView(value)) {
-    mix(0x21);
-    mixString(value.constructor && typeof value.constructor.name === 'string' ? value.constructor.name : '');
-    if (typeof value.length !== 'number') { mix(0xffffffff); return h; }
-    mix(value.length);
-    for (let i = 0; i < value.length; i += 1) h = v2SideHashValue(h, value[i], depth + 1, seen);
-    return h;
-  }
-  seen.add(value);
-  mix(0x22);
-  const keys = Object.keys(value).sort();
-  mix(keys.length);
-  for (let i = 0; i < keys.length; i += 1) {
-    mixString(keys[i]);
-    h = v2SideHashValue(h, value[keys[i]], depth + 1, seen);
-  }
-  seen.delete(value);
-  return h;
-}
-
 function v2SideFormCacheKey(words, rows, refBox, gradLen) {
   const wordsHash = v2WordsHash(words);
-  let hash = 0x811c9dc5;
-  const mix = (v) => { hash = Math.imul(hash ^ (v >>> 0), 0x01000193) >>> 0; };
-  mix(gradLen);
-  if (refBox === undefined) {
-    mix(0x1);
-  } else {
-    mix(0x2);
-    mix(refBox.length);
-    for (let i = 0; i < refBox.length; i += 1) mix(refBox.charCodeAt(i));
+  let key = wordsHash + ':' + gradLen + ':';
+  for (let i = 0; i < SIDE_TABLE_KIND.length; i += 1) {
+    key += rows[SIDE_TABLE_KIND[i]].id + ',';
   }
-  const seen = new Set();
-  for (const kind of SIDE_TABLE_KIND) {
-    const state = rows[kind];
-    mix(state.id);
-    if (state.row !== null) hash = v2SideHashValue(hash, state.row, 0, seen);
-  }
-  return `${wordsHash}:${hash >>> 0}`;
+  return refBox === undefined ? key + 'u' : key + 'r' + refBox;
 }
 
-function v2SideFormCacheLookup(words, rows, tables, refBox, gradLen) {
-  const key = v2SideFormCacheKey(words, rows, refBox, gradLen);
+function v2SideFormCacheLookup(key, words, rows, tables, refBox, gradLen) {
   const entry = NORMALIZE_STYLE_V2_SIDEFORM_CACHE.get(key);
   if (entry === undefined) return undefined;
   if (!v2WordsSnapshotEqual(words, entry.words)) return undefined;
@@ -1776,7 +1815,7 @@ function v2SideFormCacheLookup(words, rows, tables, refBox, gradLen) {
   return entry;
 }
 
-function v2SideFormCacheStore(words, rows, tables, refBox, gradLen, deps, style) {
+function v2SideFormCacheStore(key, words, rows, tables, refBox, gradLen, deps, style) {
   const ids = new Array(SIDE_TABLE_KIND.length);
   const rowSnapshots = new Array(SIDE_TABLE_KIND.length);
   for (let i = 0; i < SIDE_TABLE_KIND.length; i += 1) {
@@ -1808,7 +1847,6 @@ function v2SideFormCacheStore(words, rows, tables, refBox, gradLen, deps, style)
     if (snapshot === V2_SIDE_SNAPSHOT_UNSUPPORTED) return false;
     depEntries.push({ type: 'tableRow', bucket: dep.bucket, index: dep.index, snapshot });
   }
-  const key = v2SideFormCacheKey(words, rows, refBox, gradLen);
   if (!NORMALIZE_STYLE_V2_SIDEFORM_CACHE.has(key)
     && NORMALIZE_STYLE_V2_SIDEFORM_CACHE.size >= NORMALIZE_STYLE_V2_SIDEFORM_CACHE_MAX) {
     NORMALIZE_STYLE_V2_SIDEFORM_CACHE.delete(NORMALIZE_STYLE_V2_SIDEFORM_CACHE.keys().next().value);
@@ -1843,15 +1881,103 @@ function v2SideFormCacheStore(words, rows, tables, refBox, gradLen, deps, style)
  * Every call returns a fresh top-level shallow copy (small numeric arrays
  * copied; deeper containers shared read-only).
  */
-export function normalizeStyleRecordV2Only(v2ctxInput) {
-  const ctx = normalizeStyleV2Context(v2ctxInput);
-  if (!ctx) {
+function v2F32(words, word, field) {
+  V2_U32_SCRATCH[0] = words[word] >>> 0;
+  const value = V2_F32_SCRATCH[0];
+  if (!Number.isFinite(value)) {
     throw new StyleRecordV2NormalizeError(
-      'INVALID_WORDS',
-      'v2-only normalization requires 128-word StyleRecord v2 input',
+      'NON_FINITE_F32',
+      `${field} f32 word ${word} is not finite`,
+      { field, word, value: words[word] >>> 0 },
     );
   }
-  const words = ctx.words;
+  return value === 0 ? 0 : value;
+}
+
+function v2PxLength(words, unitWord, valueWord, field) {
+  const unit = words[unitWord] >>> 0;
+  if (unit === STYLE_V2_UNIT.autoNone) return 0;
+  if (unit === STYLE_V2_UNIT.px) return Math.max(0, v2F32(words, valueWord, field));
+  throw new StyleRecordV2NormalizeError(
+    'UNSUPPORTED_LENGTH_UNIT',
+    `${field} length unit ${unit} cannot be resolved by the v2-only normalizer (px/unset only)`,
+    { field, word: unitWord, value: unit },
+  );
+}
+
+function v2Color4FromWords(words, redWord, field) {
+  const r = clamp01(v2F32(words, redWord, field));
+  const g = clamp01(v2F32(words, redWord + 1, field));
+  const b = clamp01(v2F32(words, redWord + 2, field));
+  const a = clamp01(v2F32(words, redWord + 3, field));
+  return [r, g, b, a];
+}
+
+function v2Scalar(words, kindWord, valueWord, field, fallback) {
+  const kind = words[kindWord] >>> 0;
+  if (kind === 0) return fallback;
+  if (kind === STYLE_V2_KIND.scalar.value) return v2F32(words, valueWord, field);
+  throw new StyleRecordV2NormalizeError(
+    'INVALID_KIND',
+    `${field} kind ${kind} is not a valid scalar kind (0|1)`,
+    { field, word: kindWord, value: kind },
+  );
+}
+
+function v2EnumName(words, word, table, field) {
+  const code = words[word] >>> 0;
+  if (code === 0) return null;
+  const name = table.get(code);
+  if (name === undefined) {
+    throw new StyleRecordV2NormalizeError(
+      'INVALID_ENUM',
+      `${field} enum code ${code} is not in the contract table`,
+      { field, word, value: code },
+    );
+  }
+  return name;
+}
+
+function v2OverflowFromWord(words, word, field) {
+  const code = words[word] >>> 0;
+  if (code === 0) return OVERFLOW.VISIBLE;
+  const name = V2_OVERFLOW_NAME.get(code);
+  if (name === undefined || OVERFLOW_CODE_BY_NAME[name] === undefined) {
+    throw new StyleRecordV2NormalizeError(
+      'INVALID_ENUM',
+      `${field} enum code ${code} is not a valid STYLE_V2_ENUM.overflow code`,
+      { field, word, value: code },
+    );
+  }
+  return OVERFLOW_CODE_BY_NAME[name];
+}
+
+function v2RecordInterner(sideDeps, bucket, id) {
+  if (sideDeps === null || !Number.isInteger(id) || id <= 0) return;
+  sideDeps.push({ type: 'interner', bucket, id });
+}
+
+function v2RecordTableRow(sideDeps, bucket, index) {
+  if (sideDeps === null || !Number.isInteger(index) || index < 0) return;
+  sideDeps.push({ type: 'tableRow', bucket, index });
+}
+
+export function normalizeStyleRecordV2Only(v2ctxInput) {
+  let words;
+  let tables = null;
+  if (v2ctxInput instanceof Uint32Array && v2ctxInput.length >= 128) {
+    words = v2ctxInput;
+  } else {
+    const ctx = normalizeStyleV2Context(v2ctxInput);
+    if (!ctx) {
+      throw new StyleRecordV2NormalizeError(
+        'INVALID_WORDS',
+        'v2-only normalization requires 128-word StyleRecord v2 input',
+      );
+    }
+    words = ctx.words;
+    tables = ctx.tables && typeof ctx.tables === 'object' ? ctx.tables : null;
+  }
   if (!(words instanceof Uint32Array) || words.length !== STYLE_RECORD_V2_STRIDE_WORDS) {
     throw new StyleRecordV2NormalizeError(
       'INVALID_WORDS',
@@ -1859,33 +1985,36 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
       { value: words && words.length !== undefined ? words.length : null },
     );
   }
-  const tables = ctx.tables && typeof ctx.tables === 'object' ? ctx.tables : null;
   const refBox = getClipShapeRefBoxMeta(words);
   const schemaRev = words[STYLE_V2_WORD.SCHEMA_REV] >>> 0;
   const tableIndependent = (schemaRev === STYLE_RECORD_V2_SCHEMA_REV
     || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V1)
     && refBox === undefined
     && !v2HasSideTableRef(words);
+  let contentHash = -1;
   if (tableIndependent) {
-    const contentEntry = v2ContentCacheLookup(words);
+    contentHash = v2WordsHash(words);
+    const contentEntry = v2ContentCacheLookup(contentHash, words);
     if (contentEntry !== undefined) return cloneNormalizedV2Style(contentEntry.style);
   }
 
-  const rows = {};
-  for (const kind of SIDE_TABLE_KIND) rows[kind] = v2SideRowOf(words, tables, kind);
+  let rows;
+  if (tableIndependent) {
+    rows = V2_EMPTY_SIDE_ROWS;
+  } else {
+    rows = {};
+    for (let i = 0; i < SIDE_TABLE_KIND.length; i += 1) {
+      const kind = SIDE_TABLE_KIND[i];
+      rows[kind] = v2SideRowOf(words, tables, kind);
+    }
+  }
 
   const gradLen = tables && Array.isArray(tables.gradients) ? tables.gradients.length : -1;
-  const sideDeps = [];
-  const recordInterner = (bucket, id) => {
-    if (!Number.isInteger(id) || id <= 0) return;
-    sideDeps.push({ type: 'interner', bucket, id });
-  };
-  const recordTableRow = (bucket, index) => {
-    if (!Number.isInteger(index) || index < 0) return;
-    sideDeps.push({ type: 'tableRow', bucket, index });
-  };
+  const sideDeps = tableIndependent ? null : [];
+  let sideKey = null;
   if (!tableIndependent) {
-    const sideEntry = v2SideFormCacheLookup(words, rows, tables, refBox, gradLen);
+    sideKey = v2SideFormCacheKey(words, rows, refBox, gradLen);
+    const sideEntry = v2SideFormCacheLookup(sideKey, words, rows, tables, refBox, gradLen);
     if (sideEntry !== undefined) return cloneNormalizedV2Style(sideEntry.style);
   }
 
@@ -1901,23 +2030,19 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     }
     expectedTransformPctFlags = flags;
   }
-  const schemaRevDecoded = words[STYLE_V2_WORD.SCHEMA_REV] >>> 0;
   let rev1;
   try {
-    const decodeOptions = {};
-    if (schemaRevDecoded === STYLE_RECORD_V2_SCHEMA_REV_V1
-      || schemaRevDecoded === STYLE_RECORD_V2_SCHEMA_REV_V2
-      || schemaRevDecoded === STYLE_RECORD_V2_SCHEMA_REV_V3) {
-      decodeOptions.expectedTransformPctFlags = expectedTransformPctFlags;
+    let decodeOptions;
+    if (schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V1
+      || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2
+      || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V3) {
+      decodeOptions = { expectedTransformPctFlags };
+      if ((schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2 || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V3)
+        && tables && Array.isArray(tables.gradients)) {
+        decodeOptions.gradientRegistrySize = tables.gradients.length;
+      }
     }
-    if ((schemaRevDecoded === STYLE_RECORD_V2_SCHEMA_REV_V2 || schemaRevDecoded === STYLE_RECORD_V2_SCHEMA_REV_V3)
-      && tables && Array.isArray(tables.gradients)) {
-      decodeOptions.gradientRegistrySize = tables.gradients.length;
-    }
-    rev1 = decodeStyleRecordV2Strict(
-      words,
-      Object.keys(decodeOptions).length > 0 ? decodeOptions : undefined,
-    );
+    rev1 = decodeStyleRecordV2Strict(words, decodeOptions);
   } catch (err) {
     throw new StyleRecordV2NormalizeError(
       'INVALID_STYLE_RECORD_V2',
@@ -1932,80 +2057,27 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     );
   }
 
-  const f32 = (word, field) => {
-    V2_U32_SCRATCH[0] = words[word] >>> 0;
-    const value = V2_F32_SCRATCH[0];
-    if (!Number.isFinite(value)) {
-      throw new StyleRecordV2NormalizeError(
-        'NON_FINITE_F32',
-        `${field} f32 word ${word} is not finite`,
-        { field, word, value: words[word] >>> 0 },
-      );
-    }
-    return value === 0 ? 0 : value;
-  };
-  const pxLength = (unitWord, valueWord, field) => {
-    const unit = words[unitWord] >>> 0;
-    if (unit === STYLE_V2_UNIT.autoNone) return 0;
-    if (unit === STYLE_V2_UNIT.px) return Math.max(0, f32(valueWord, field));
-    throw new StyleRecordV2NormalizeError(
-      'UNSUPPORTED_LENGTH_UNIT',
-      `${field} length unit ${unit} cannot be resolved by the v2-only normalizer (px/unset only)`,
-      { field, word: unitWord, value: unit },
-    );
-  };
-  const color4 = (redWord, field) => {
-    const r = clamp01(f32(redWord, field));
-    const g = clamp01(f32(redWord + 1, field));
-    const b = clamp01(f32(redWord + 2, field));
-    const a = clamp01(f32(redWord + 3, field));
-    return [r, g, b, a];
-  };
-  const scalar = (kindWord, valueWord, field, fallback) => {
-    const kind = words[kindWord] >>> 0;
-    if (kind === 0) return fallback;
-    if (kind === STYLE_V2_KIND.scalar.value) return f32(valueWord, field);
-    throw new StyleRecordV2NormalizeError(
-      'INVALID_KIND',
-      `${field} kind ${kind} is not a valid scalar kind (0|1)`,
-      { field, word: kindWord, value: kind },
-    );
-  };
-  const enumName = (word, table, field) => {
-    const code = words[word] >>> 0;
-    if (code === 0) return null;
-    const name = table.get(code);
-    if (name === undefined) {
-      throw new StyleRecordV2NormalizeError(
-        'INVALID_ENUM',
-        `${field} enum code ${code} is not in the contract table`,
-        { field, word, value: code },
-      );
-    }
-    return name;
-  };
-
   const borderWidths = [
-    pxLength(STYLE_V2_WORD.BORDER_TOP_WIDTH_UNIT, STYLE_V2_WORD.BORDER_TOP_WIDTH_VALUE, 'borderTopWidth'),
-    pxLength(STYLE_V2_WORD.BORDER_RIGHT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_RIGHT_WIDTH_VALUE, 'borderRightWidth'),
-    pxLength(STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_UNIT, STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_VALUE, 'borderBottomWidth'),
-    pxLength(STYLE_V2_WORD.BORDER_LEFT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_LEFT_WIDTH_VALUE, 'borderLeftWidth'),
+    v2PxLength(words, STYLE_V2_WORD.BORDER_TOP_WIDTH_UNIT, STYLE_V2_WORD.BORDER_TOP_WIDTH_VALUE, 'borderTopWidth'),
+    v2PxLength(words, STYLE_V2_WORD.BORDER_RIGHT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_RIGHT_WIDTH_VALUE, 'borderRightWidth'),
+    v2PxLength(words, STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_UNIT, STYLE_V2_WORD.BORDER_BOTTOM_WIDTH_VALUE, 'borderBottomWidth'),
+    v2PxLength(words, STYLE_V2_WORD.BORDER_LEFT_WIDTH_UNIT, STYLE_V2_WORD.BORDER_LEFT_WIDTH_VALUE, 'borderLeftWidth'),
   ];
   const paddingWidths = [
-    pxLength(STYLE_V2_WORD.PADDING_TOP_UNIT, STYLE_V2_WORD.PADDING_TOP_VALUE, 'paddingTop'),
-    pxLength(STYLE_V2_WORD.PADDING_RIGHT_UNIT, STYLE_V2_WORD.PADDING_RIGHT_VALUE, 'paddingRight'),
-    pxLength(STYLE_V2_WORD.PADDING_BOTTOM_UNIT, STYLE_V2_WORD.PADDING_BOTTOM_VALUE, 'paddingBottom'),
-    pxLength(STYLE_V2_WORD.PADDING_LEFT_UNIT, STYLE_V2_WORD.PADDING_LEFT_VALUE, 'paddingLeft'),
+    v2PxLength(words, STYLE_V2_WORD.PADDING_TOP_UNIT, STYLE_V2_WORD.PADDING_TOP_VALUE, 'paddingTop'),
+    v2PxLength(words, STYLE_V2_WORD.PADDING_RIGHT_UNIT, STYLE_V2_WORD.PADDING_RIGHT_VALUE, 'paddingRight'),
+    v2PxLength(words, STYLE_V2_WORD.PADDING_BOTTOM_UNIT, STYLE_V2_WORD.PADDING_BOTTOM_VALUE, 'paddingBottom'),
+    v2PxLength(words, STYLE_V2_WORD.PADDING_LEFT_UNIT, STYLE_V2_WORD.PADDING_LEFT_VALUE, 'paddingLeft'),
   ];
   const radius = [
-    Math.max(0, f32(STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_LEFT, 'radiusTopLeft')),
-    Math.max(0, f32(STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_RIGHT, 'radiusTopRight')),
-    Math.max(0, f32(STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_RIGHT, 'radiusBottomRight')),
-    Math.max(0, f32(STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_LEFT, 'radiusBottomLeft')),
+    Math.max(0, v2F32(words, STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_LEFT, 'radiusTopLeft')),
+    Math.max(0, v2F32(words, STYLE_V2_PAINT_WORD.BORDER_RADIUS_TOP_RIGHT, 'radiusTopRight')),
+    Math.max(0, v2F32(words, STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_RIGHT, 'radiusBottomRight')),
+    Math.max(0, v2F32(words, STYLE_V2_PAINT_WORD.BORDER_RADIUS_BOTTOM_LEFT, 'radiusBottomLeft')),
   ];
-  const bgColor = color4(STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R, 'bgColor');
-  const color = color4(STYLE_V2_PAINT_WORD.COLOR_R, 'color');
-  const borderColor = color4(STYLE_V2_PAINT_WORD.BORDER_COLOR_R, 'borderColor');
+  const bgColor = v2Color4FromWords(words, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R, 'bgColor');
+  const color = v2Color4FromWords(words, STYLE_V2_PAINT_WORD.COLOR_R, 'color');
+  const borderColor = v2Color4FromWords(words, STYLE_V2_PAINT_WORD.BORDER_COLOR_R, 'borderColor');
 
   const borderStyle = words[STYLE_V2_PAINT_WORD.BORDER_STYLE] >>> 0;
   if (borderStyle > BORDER_STYLE.DOTTED) {
@@ -2092,21 +2164,21 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     }
     return OVERFLOW_CODE_BY_NAME[name];
   };
-  const overflowX = overflowFromWord(STYLE_V2_WORD.OVERFLOW_X, 'overflowX');
-  const overflowY = overflowFromWord(STYLE_V2_WORD.OVERFLOW_Y, 'overflowY');
+  const overflowX = v2OverflowFromWord(words, STYLE_V2_WORD.OVERFLOW_X, 'overflowX');
+  const overflowY = v2OverflowFromWord(words, STYLE_V2_WORD.OVERFLOW_Y, 'overflowY');
 
-  const textAlign = enumName(STYLE_V2_WORD.TEXT_ALIGN, V2_TEXT_ALIGN_NAME, 'textAlign') || 'left';
+  const textAlign = v2EnumName(words, STYLE_V2_WORD.TEXT_ALIGN, V2_TEXT_ALIGN_NAME, 'textAlign') || 'left';
 
-  const fontSizeRaw = scalar(STYLE_V2_WORD.FONT_SIZE_KIND, STYLE_V2_WORD.FONT_SIZE_VALUE, 'fontSize', 16);
+  const fontSizeRaw = v2Scalar(words, STYLE_V2_WORD.FONT_SIZE_KIND, STYLE_V2_WORD.FONT_SIZE_VALUE, 'fontSize', 16);
   const fontSize = Math.max(0, fontSizeRaw);
-  const opacity = clamp01(scalar(STYLE_V2_WORD.OPACITY_KIND, STYLE_V2_WORD.OPACITY_VALUE, 'opacity', 1));
+  const opacity = clamp01(v2Scalar(words, STYLE_V2_WORD.OPACITY_KIND, STYLE_V2_WORD.OPACITY_VALUE, 'opacity', 1));
 
   const lineHeightKind = words[STYLE_V2_WORD.LINE_HEIGHT_KIND] >>> 0;
   let lineHeight = 0;
   if (lineHeightKind === STYLE_V2_KIND.lineHeight.unitless) {
-    lineHeight = Math.max(0, f32(STYLE_V2_WORD.LINE_HEIGHT_VALUE, 'lineHeight') * fontSize);
+    lineHeight = Math.max(0, v2F32(words, STYLE_V2_WORD.LINE_HEIGHT_VALUE, 'lineHeight') * fontSize);
   } else if (lineHeightKind === STYLE_V2_KIND.lineHeight.px) {
-    lineHeight = Math.max(0, f32(STYLE_V2_WORD.LINE_HEIGHT_VALUE, 'lineHeight'));
+    lineHeight = Math.max(0, v2F32(words, STYLE_V2_WORD.LINE_HEIGHT_VALUE, 'lineHeight'));
   } else if (lineHeightKind === 0 || lineHeightKind === STYLE_V2_KIND.lineHeight.normal) {
     lineHeight = 0;
   } else {
@@ -2129,8 +2201,8 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     );
   }
 
-  const letterSpacing = f32(STYLE_V2_PAINT_WORD.LETTER_SPACING, 'letterSpacing');
-  const fontWeight = normalizeFontWeight(f32(STYLE_V2_PAINT_WORD.FONT_WEIGHT, 'fontWeight'));
+  const letterSpacing = v2F32(words, STYLE_V2_PAINT_WORD.LETTER_SPACING, 'letterSpacing');
+  const fontWeight = normalizeFontWeight(v2F32(words, STYLE_V2_PAINT_WORD.FONT_WEIGHT, 'fontWeight'));
 
   // textExtras (word 117) owns typography keywords, stroke/fill/variant and the
   // fontFamily interner id when the row is present; an absent row (word 0)
@@ -2150,7 +2222,7 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   let fontStyle = 'normal';
   let wordBreak = 'normal';
   let overflowWrap = 'normal';
-  let whiteSpace = enumName(STYLE_V2_WORD.WHITE_SPACE, V2_WHITE_SPACE_NAME, 'whiteSpace') || 'normal';
+  let whiteSpace = v2EnumName(words, STYLE_V2_WORD.WHITE_SPACE, V2_WHITE_SPACE_NAME, 'whiteSpace') || 'normal';
   let textStroke = null;
   let textFillColor = null;
   let fontVariantNumeric = null;
@@ -2176,7 +2248,7 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
       );
     }
     if (familyId !== 0) {
-      recordInterner('fontFamilies', familyId);
+      v2RecordInterner(sideDeps, 'fontFamilies', familyId);
       const familyCss = v2InternerValue(tables, 'fontFamilies', familyId);
       if (typeof familyCss !== 'string' || familyCss === '') {
         throw new StyleRecordV2NormalizeError(
@@ -2271,15 +2343,15 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
       const layerKind = layer.kind >>> 0;
       if (layerKind === SIDE_V2_BG_LAYER_KIND.gradient) {
         const gradientId = layer.gradientRef >>> 0;
-        if (gradientId !== 0) recordTableRow('gradients', gradientId - 1);
+        if (gradientId !== 0) v2RecordTableRow(sideDeps, 'gradients', gradientId - 1);
       } else if (layerKind === SIDE_V2_BG_LAYER_KIND.image) {
         const imageId = layer.imageRef >>> 0;
         if (imageId !== 0) {
-          recordTableRow('images', imageId - 1);
+          v2RecordTableRow(sideDeps, 'images', imageId - 1);
           const imageTable = tables && Array.isArray(tables.images) ? tables.images : null;
           const imageRow = imageTable ? imageTable[imageId - 1] : null;
           const resourceId = imageRow && imageRow.resourceId !== undefined ? (imageRow.resourceId >>> 0) : 0;
-          if (resourceId !== 0) recordInterner('resources', resourceId);
+          if (resourceId !== 0) v2RecordInterner(sideDeps, 'resources', resourceId);
         }
       }
     }
@@ -2326,7 +2398,7 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     for (let i = 0; i < filterSteps.length; i += 1) {
       const step = filterSteps[i];
       if (step && typeof step === 'object' && V2_FILTER_TYPE_NAME.get(step.kind >>> 0) === 'url') {
-        recordInterner('resources', step.resourceId >>> 0);
+        v2RecordInterner(sideDeps, 'resources', step.resourceId >>> 0);
       }
     }
     const chain = v2FilterChainFromRow(filtersState.row, tables);
@@ -2347,7 +2419,7 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     for (let i = 0; i < backdropSteps.length; i += 1) {
       const step = backdropSteps[i];
       if (step && typeof step === 'object' && V2_FILTER_TYPE_NAME.get(step.kind >>> 0) === 'url') {
-        recordInterner('resources', step.resourceId >>> 0);
+        v2RecordInterner(sideDeps, 'resources', step.resourceId >>> 0);
       }
     }
     const chain = v2FilterChainFromRow(backdropState.row, tables);
@@ -2390,7 +2462,7 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     if (resourceId === 0) {
       imageMeta = { available: true, url: null };
     } else {
-      recordInterner('resources', resourceId);
+      v2RecordInterner(sideDeps, 'resources', resourceId);
       const url = v2InternerValue(tables, 'resources', resourceId);
       if (typeof url !== 'string' || url === '') {
         throw new StyleRecordV2NormalizeError(
@@ -2418,9 +2490,9 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
         if (!entry || typeof entry !== 'object') continue;
         const entryKind = entry.entryKind >>> 0;
         if (entryKind === SIDE_V2_ANIMATION_ENTRY_KIND.animation) {
-          recordInterner('keyframes', entry.keyframesRef >>> 0);
+          v2RecordInterner(sideDeps, 'keyframes', entry.keyframesRef >>> 0);
         } else if (entryKind === SIDE_V2_ANIMATION_ENTRY_KIND.transition) {
-          recordInterner('properties', entry.propertyId >>> 0);
+          v2RecordInterner(sideDeps, 'properties', entry.propertyId >>> 0);
         }
       }
     }
@@ -2440,7 +2512,7 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   }
 
   if (rev1 && rev1.textGradientRef !== 0 && rev1.textGradientRef !== undefined) {
-    recordTableRow('gradients', (rev1.textGradientRef >>> 0) - 1);
+    v2RecordTableRow(sideDeps, 'gradients', (rev1.textGradientRef >>> 0) - 1);
   }
   const rev2Extras = v2Rev2ExtrasStyleFields(rev1, tables, { bgColor, color, radius });
 
@@ -2520,9 +2592,9 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     animationStyle: animationStyleMeta,
   });
   if (tableIndependent) {
-    v2ContentCacheStore(words, style);
+    v2ContentCacheStore(contentHash, words, style);
     return style;
   }
-  v2SideFormCacheStore(words, rows, tables, refBox, gradLen, sideDeps, style);
-  return cloneNormalizedV2Style(style);
+  v2SideFormCacheStore(sideKey, words, rows, tables, refBox, gradLen, sideDeps, style);
+  return style;
 }
