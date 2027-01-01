@@ -540,6 +540,18 @@ function sameViewport(a, b) {
     && a.dpr === b.dpr;
 }
 
+// M618: allocation-free guarded property read for the per-node clip/backdrop
+// recovery hot path. Returns the value, or SAFE_READ_FAILED when the read
+// throws (the Symbol never matches the typeof/equality guards at call sites).
+const SAFE_READ_FAILED = Symbol('airAssemblySafeReadFailed');
+function safeReadProp(target, key) {
+  try {
+    return target[key];
+  } catch {
+    return SAFE_READ_FAILED;
+  }
+}
+
 // M1002: recover `backdrop-filter` chains the resolver side record can lose.
 //
 // Pure-Node reproduction (real StyleResolver + full flippy-knife stylesheet)
@@ -663,11 +675,11 @@ function backdropLookupSideEntry(resolver, node, pseudo) {
 function backdropEffectiveRaw(entry) {
   try {
     if (!entry || typeof entry !== 'object') return null;
-    const effectiveRes = backdropExtrasSafeGet(entry, 'effective');
-    if (!effectiveRes.ok || !effectiveRes.value || typeof effectiveRes.value.get !== 'function') return null;
+    const effective = safeReadProp(entry, 'effective');
+    if (!effective || typeof effective.get !== 'function') return null;
     let raw;
     try {
-      raw = effectiveRes.value.get('backdrop-filter');
+      raw = effective.get('backdrop-filter');
     } catch {
       return null;
     }
@@ -795,20 +807,20 @@ function backdropFilterOptsForEntry(entry, viewport, resolver) {
     let fontSize = 16;
     let color = { r: 0, g: 0, b: 0, a: 1 };
     if (entry && typeof entry === 'object') {
-      const fsRead = backdropExtrasSafeGet(entry, 'fontSize');
-      if (fsRead.ok && typeof fsRead.value === 'number' && Number.isFinite(fsRead.value) && fsRead.value > 0) {
-        fontSize = fsRead.value;
+      const fontSizeValue = safeReadProp(entry, 'fontSize');
+      if (typeof fontSizeValue === 'number' && Number.isFinite(fontSizeValue) && fontSizeValue > 0) {
+        fontSize = fontSizeValue;
       }
-      const colorRead = backdropExtrasSafeGet(entry, 'color');
-      if (colorRead.ok && colorRead.value && typeof colorRead.value === 'object') {
-        color = colorRead.value;
+      const colorValue = safeReadProp(entry, 'color');
+      if (colorValue && typeof colorValue === 'object') {
+        color = colorValue;
       }
     }
     let rootFontSize = fontSize;
     if (entry && typeof entry === 'object') {
-      const rootRead = backdropExtrasSafeGet(entry, 'rootFontSizeForChildren');
-      if (rootRead.ok && typeof rootRead.value === 'number' && Number.isFinite(rootRead.value) && rootRead.value > 0) {
-        rootFontSize = rootRead.value;
+      const rootValue = safeReadProp(entry, 'rootFontSizeForChildren');
+      if (typeof rootValue === 'number' && Number.isFinite(rootValue) && rootValue > 0) {
+        rootFontSize = rootValue;
       }
     }
     const vp = viewport && typeof viewport === 'object' ? viewport : { width: 0, height: 0 };
@@ -879,23 +891,24 @@ function isCssWideKeywordValue(raw) {
 function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recoveredRules, pseudoRecoveredRules, caches, viewport) {
   try {
     if (extras && typeof extras !== 'object') return extras;
-    const existing = extras ? backdropExtrasSafeGet(extras, 'backdropFilter') : { ok: true, value: null };
+    const existingValue = extras ? safeReadProp(extras, 'backdropFilter') : undefined;
+    const existingOk = !extras || existingValue !== SAFE_READ_FAILED;
     if (!node || typeof node !== 'object') return extras;
     const isElement = typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
     if (!isElement) return extras;
     // M1002 r2: a dirty entry's cached extras predate its invalidation — a
     // non-empty chain on the record is stale, not proof of the current
     // computed value, so clean-entry pass-through must not short-circuit it.
+    // M618: one side-entry lookup serves both the dirty probe and recovery.
     let entryDirtyForPass = false;
+    let entry = null;
     try {
-      const passEntry = backdropLookupSideEntry(resolver, node, pseudo);
-      entryDirtyForPass = !!(passEntry && passEntry.dirty === true);
+      entry = backdropLookupSideEntry(resolver, node, pseudo);
+      entryDirtyForPass = !!(entry && entry.dirty === true);
     } catch {
       entryDirtyForPass = false;
     }
-    if (!entryDirtyForPass && existing.ok && Array.isArray(existing.value) && existing.value.length > 0) return extras;
-
-    let entry = backdropLookupSideEntry(resolver, node, pseudo);
+    if (!entryDirtyForPass && existingOk && Array.isArray(existingValue) && existingValue.length > 0) return extras;
     // Missing entry (unresolved/pruned, or invalidated before its recompute):
     // refresh this single node with the CURRENT frame viewport so the cache
     // is keyed correctly. Never resolve without a viewport (M953).
@@ -1067,9 +1080,8 @@ function clipExtrasSafeGet(target, key) {
 function clipDeclarationFromNodeStyle(node) {
   try {
     if (!node || typeof node !== 'object') return null;
-    const styleRes = clipExtrasSafeGet(node, 'style');
-    if (!styleRes.ok) return null;
-    const style = styleRes.value;
+    const style = safeReadProp(node, 'style');
+    if (style === SAFE_READ_FAILED) return null;
     if (!style) return null;
     if (typeof style === 'string') {
       const m = /(?:^|;)\s*clip-path\s*:\s*([^;]+)/i.exec(style);
@@ -1077,20 +1089,20 @@ function clipDeclarationFromNodeStyle(node) {
     }
     if (typeof style !== 'object') return null;
     let value = null;
-    const direct = clipExtrasSafeGet(style, 'clipPath');
-    if (direct.ok && typeof direct.value === 'string' && direct.value.trim()) value = direct.value;
-    else if (direct.ok && direct.value && typeof direct.value === 'object') {
-      const inner = clipExtrasSafeGet(direct.value, 'value');
-      if (inner.ok && typeof inner.value === 'string' && inner.value.trim()) value = inner.value;
+    const direct = safeReadProp(style, 'clipPath');
+    if (typeof direct === 'string' && direct.trim()) value = direct;
+    else if (direct && typeof direct === 'object') {
+      const inner = safeReadProp(direct, 'value');
+      if (typeof inner === 'string' && inner.trim()) value = inner;
     }
     if (value === null) {
-      const kebab = clipExtrasSafeGet(style, 'clip-path');
-      if (kebab.ok && typeof kebab.value === 'string' && kebab.value.trim()) value = kebab.value;
+      const kebab = safeReadProp(style, 'clip-path');
+      if (typeof kebab === 'string' && kebab.trim()) value = kebab;
     }
     if (value === null) {
-      const cssText = clipExtrasSafeGet(style, 'cssText');
-      if (cssText.ok && typeof cssText.value === 'string') {
-        const m = /(?:^|;)\s*clip-path\s*:\s*([^;]+)/i.exec(cssText.value);
+      const cssText = safeReadProp(style, 'cssText');
+      if (typeof cssText === 'string') {
+        const m = /(?:^|;)\s*clip-path\s*:\s*([^;]+)/i.exec(cssText);
         if (m) value = m[1].trim();
       }
     }
@@ -1196,11 +1208,11 @@ function clipDeclarationForNode(resolver, node, pseudo, recoveredRules, entry) {
     // missing/default viewport would overwrite viewport-keyed cache entries and
     // force full-tree StyleRecord recomputes on every frame.
     if (!entry || typeof entry !== 'object') return null;
-    const effectiveRes = clipExtrasSafeGet(entry, 'effective');
-    if (!effectiveRes.ok || !effectiveRes.value || typeof effectiveRes.value.get !== 'function') return null;
+    const effective = safeReadProp(entry, 'effective');
+    if (!effective || typeof effective.get !== 'function') return null;
     let raw;
     try {
-      raw = effectiveRes.value.get('clip-path');
+      raw = effective.get('clip-path');
     } catch {
       return null;
     }
@@ -1289,8 +1301,10 @@ function cachedParseBasicClipPath(raw, parseCache) {
 function adaptClipPathExtrasForPaint(extras, resolver, node, pseudo, recoveredRules, pseudoRecoveredRules, caches) {
   try {
     if (extras && typeof extras !== 'object') return extras;
-    const existing = extras ? clipExtrasSafeGet(extras, 'clipPath') : { ok: true, value: null };
-    if (existing.ok && existing.value && typeof existing.value === 'object') return extras;
+    if (extras) {
+      const existingClipPath = safeReadProp(extras, 'clipPath');
+      if (existingClipPath && typeof existingClipPath === 'object') return extras;
+    }
     if (!node || typeof node !== 'object') return extras;
     const isElement = typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
     if (!isElement) return extras;
@@ -1339,8 +1353,8 @@ function adaptClipPathExtrasForPaint(extras, resolver, node, pseudo, recoveredRu
         fontVariantNumeric: ['normal'],
       };
       out = { ...base, clipPath: parsed };
-      const refBoxRes = clipExtrasSafeGet(parsed, 'refBox');
-      needsInsets = !!(refBoxRes.ok && (refBoxRes.value === 'padding-box' || refBoxRes.value === 'content-box'));
+      const refBoxValue = safeReadProp(parsed, 'refBox');
+      needsInsets = refBoxValue === 'padding-box' || refBoxValue === 'content-box';
       if (needsInsets) {
         if (!insetsFresh) insets = clipReferenceInsetsForEntry(entry, resolver, node, pseudo);
         if (insets) {
@@ -2799,6 +2813,15 @@ export function createAir1RuntimeAssembly(options = {}) {
   // It is never constant: any of those sources moving changes the token, and an
   // unreadable resolver returns `null` so the runtime keeps the conservative
   // rebuild path.
+  let rpvCacheGeneration = NaN;
+  let rpvCachePseudoEpoch = NaN;
+  let rpvCacheRecomputed = NaN;
+  let rpvCacheCacheSize = NaN;
+  let rpvCachePseudoCacheSize = NaN;
+  let rpvCacheDescriptorEpoch = NaN;
+  let rpvCacheDocPending = NaN;
+  let rpvCacheValue = null;
+
   function renderPlanProviderVersion() {
     const resolver = styleResolver;
     let generation = 0;
@@ -2836,7 +2859,28 @@ export function createAir1RuntimeAssembly(options = {}) {
     } catch (_docPendingReadError) {
       return null;
     }
-    return `rpv1:${generation}:${pseudoEpoch}:${recomputed}:${cacheSize}:${pseudoCacheSize}:${pseudoDescriptorEpoch}:${docPending}`;
+    if (
+      rpvCacheValue !== null
+      && generation === rpvCacheGeneration
+      && pseudoEpoch === rpvCachePseudoEpoch
+      && recomputed === rpvCacheRecomputed
+      && cacheSize === rpvCacheCacheSize
+      && pseudoCacheSize === rpvCachePseudoCacheSize
+      && pseudoDescriptorEpoch === rpvCacheDescriptorEpoch
+      && docPending === rpvCacheDocPending
+    ) {
+      return rpvCacheValue;
+    }
+    const token = `rpv1:${generation}:${pseudoEpoch}:${recomputed}:${cacheSize}:${pseudoCacheSize}:${pseudoDescriptorEpoch}:${docPending}`;
+    rpvCacheGeneration = generation;
+    rpvCachePseudoEpoch = pseudoEpoch;
+    rpvCacheRecomputed = recomputed;
+    rpvCacheCacheSize = cacheSize;
+    rpvCachePseudoCacheSize = pseudoCacheSize;
+    rpvCacheDescriptorEpoch = pseudoDescriptorEpoch;
+    rpvCacheDocPending = docPending;
+    rpvCacheValue = token;
+    return token;
   }
 
   try {
