@@ -1137,6 +1137,12 @@ export function copyEngineAssets({ engineRoot, outRoot, legacyWasm = undefined }
   }
   validateEngineAssets(engineRootAbs);
   const engineOut = path.join(outRootAbs, ENGINE_DIR_NAME);
+  const prescriptsDir = path.join(engineOut, PRESCRIPTS_DIR_NAME);
+  let preservedPrescriptsTmp = null;
+  if (fs.existsSync(prescriptsDir)) {
+    preservedPrescriptsTmp = path.join(outRootAbs, `.prescripts-preserve-${process.pid}-${Date.now()}`);
+    fs.renameSync(prescriptsDir, preservedPrescriptsTmp);
+  }
   fs.rmSync(engineOut, { recursive: true, force: true });
   fs.mkdirSync(engineOut, { recursive: true });
   let copiedFiles = 0;
@@ -1153,6 +1159,16 @@ export function copyEngineAssets({ engineRoot, outRoot, legacyWasm = undefined }
     } else {
       copyFileExact(srcAbs, dstAbs);
       copiedFiles += 1;
+    }
+  }
+  if (preservedPrescriptsTmp && fs.existsSync(preservedPrescriptsTmp)) {
+    try {
+      fs.mkdirSync(prescriptsDir, { recursive: true });
+      for (const name of fs.readdirSync(preservedPrescriptsTmp)) {
+        fs.renameSync(path.join(preservedPrescriptsTmp, name), path.join(prescriptsDir, name));
+      }
+    } finally {
+      fs.rmSync(preservedPrescriptsTmp, { recursive: true, force: true });
     }
   }
   return { engineOut, copiedFiles };
@@ -1324,7 +1340,7 @@ function buildGameAdapterInternal({
   };
 }
 
-const PRESCRIPTS_FILENAME = 'prescripts.json';
+const PRESCRIPTS_DIR_NAME = 'prescripts';
 const PRESCRIPTS_VERSION = 1;
 const PRESCRIPTS_MAX_TOTAL_SOURCE_LENGTH = 16 * 1024 * 1024;
 const PRESCRIPTS_PLACEHOLDER_ORIGIN = 'http://audit.local';
@@ -1456,32 +1472,30 @@ function writeModulePrescriptsSidecar({ gameId, entry, gameOutDir, engineOutAbs 
     const sourceHash = prescriptsFnv1a32(source);
     const byteLength = Buffer.byteLength(source, 'utf8');
     const sourcePathname = decodeUrlPathname(urlPathnameOf(moduleUrl));
-    let rootParsed = null;
-    for (const allowDynamicImport of [true, false]) {
-      let parsed;
-      try {
-        parsed = transformModuleSource(source, {
-          url: moduleUrl,
-          resolveSpecifier: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
-          allowDynamicImport,
-        });
-      } catch {
-        continue;
-      }
-      if (allowDynamicImport) rootParsed = parsed;
-      entries.push({
+    const relToGame = decodeUrlPathname(urlPathnameOf(moduleUrl)).slice(decodeUrlPathname(predictedGameBasePath).length);
+    let parsed;
+    try {
+      parsed = transformModuleSource(source, {
         url: moduleUrl,
-        path: sourcePathname,
-        sourceHash,
-        sourceLength: source.length,
-        byteLength,
-        allowDynamicImport,
-        parsed,
+        resolveSpecifier: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
+        allowDynamicImport: true,
       });
+    } catch {
+      continue;
     }
+    entries.push({
+      url: moduleUrl,
+      path: sourcePathname,
+      rel: relToGame,
+      sourceHash,
+      sourceLength: source.length,
+      byteLength,
+      allowDynamicImport: true,
+      parsed,
+    });
 
-    if (rootParsed && Array.isArray(rootParsed.dependencies)) {
-      for (const dep of rootParsed.dependencies) {
+    if (Array.isArray(parsed.dependencies)) {
+      for (const dep of parsed.dependencies) {
         if (!dep || typeof dep.url !== 'string') continue;
         if (dep.phase === 'source' || dep.attributeType === 'json') continue;
         if (enqueuedUrls.has(dep.url) || visited.has(dep.url)) continue;
@@ -1491,9 +1505,10 @@ function writeModulePrescriptsSidecar({ gameId, entry, gameOutDir, engineOutAbs 
     }
   }
 
-  fs.mkdirSync(engineDir, { recursive: true });
-  const payload = `${JSON.stringify({ version: PRESCRIPTS_VERSION, entries })}\n`;
-  fs.writeFileSync(path.join(engineDir, PRESCRIPTS_FILENAME), payload, 'utf8');
+  const prescriptsDir = path.join(engineDir, PRESCRIPTS_DIR_NAME);
+  fs.mkdirSync(prescriptsDir, { recursive: true });
+  const payload = `${JSON.stringify({ version: PRESCRIPTS_VERSION, gameId, entries })}\n`;
+  fs.writeFileSync(path.join(prescriptsDir, `${gameId}.json`), payload, 'utf8');
   return { entries: entries.length, bytes: Buffer.byteLength(payload, 'utf8') };
 }
 

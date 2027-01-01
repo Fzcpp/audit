@@ -516,6 +516,101 @@ function prescriptsFnv1a32(text) {
   return hash >>> 0;
 }
 
+function prescriptsIsStr(value) {
+  return typeof value === 'string';
+}
+
+function prescriptsIsNonEmptyObject(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function prescriptsValidDependency(dep) {
+  return prescriptsIsNonEmptyObject(dep) && prescriptsIsStr(dep.specifier) && prescriptsIsStr(dep.url);
+}
+
+function prescriptsValidImport(imp) {
+  if (!prescriptsIsNonEmptyObject(imp) || !prescriptsIsStr(imp.specifier) || !prescriptsIsStr(imp.url)) return false;
+  if (!Array.isArray(imp.bindings)) return false;
+  for (const binding of imp.bindings) {
+    if (!prescriptsIsNonEmptyObject(binding) || !prescriptsIsStr(binding.imported) || !prescriptsIsStr(binding.local)) return false;
+  }
+  return true;
+}
+
+function prescriptsValidLocalExport(exp) {
+  return prescriptsIsNonEmptyObject(exp) && prescriptsIsStr(exp.exported) && prescriptsIsStr(exp.local);
+}
+
+function prescriptsValidReexport(entry) {
+  return prescriptsIsNonEmptyObject(entry) && prescriptsIsStr(entry.specifier) && prescriptsIsStr(entry.url)
+    && prescriptsIsStr(entry.imported) && prescriptsIsStr(entry.exported);
+}
+
+function prescriptsValidNamespaceReexport(entry) {
+  return prescriptsIsNonEmptyObject(entry) && prescriptsIsStr(entry.specifier) && prescriptsIsStr(entry.url)
+    && prescriptsIsStr(entry.exported);
+}
+
+function prescriptsValidStarReexport(entry) {
+  return prescriptsIsNonEmptyObject(entry) && prescriptsIsStr(entry.specifier) && prescriptsIsStr(entry.url);
+}
+
+function prescriptsValidExportSpec(spec) {
+  if (!prescriptsIsNonEmptyObject(spec) || !prescriptsIsStr(spec.kind) || !prescriptsIsStr(spec.exported)) return false;
+  if (spec.kind === 'local') return true;
+  if (spec.kind === 'named') return prescriptsIsStr(spec.imported) && prescriptsIsStr(spec.url);
+  if (spec.kind === 'namespace') return prescriptsIsStr(spec.url);
+  return false;
+}
+
+function isValidSidecarParsed(parsed) {
+  if (!prescriptsIsNonEmptyObject(parsed)) return false;
+  if (!prescriptsIsStr(parsed.code) || typeof parsed.passthrough !== 'boolean') return false;
+  if (parsed.json) return false;
+  if (!prescriptsIsStr(parsed.url)) return false;
+  if (!Array.isArray(parsed.dependencies) || !Array.isArray(parsed.imports)) return false;
+  if (!Array.isArray(parsed.staticExportNames) || !Array.isArray(parsed.localExports)) return false;
+  if (!Array.isArray(parsed.exportSpecs) || !Array.isArray(parsed.namedReexports)) return false;
+  if (!Array.isArray(parsed.namespaceReexports) || !Array.isArray(parsed.starReexports)) return false;
+  if (!Array.isArray(parsed.exportNames)) return false;
+  for (const dep of parsed.dependencies) {
+    if (!prescriptsValidDependency(dep)) return false;
+  }
+  for (const imp of parsed.imports) {
+    if (!prescriptsValidImport(imp)) return false;
+  }
+  for (const exp of parsed.localExports) {
+    if (!prescriptsValidLocalExport(exp)) return false;
+  }
+  for (const re of parsed.namedReexports) {
+    if (!prescriptsValidReexport(re)) return false;
+  }
+  for (const re of parsed.namespaceReexports) {
+    if (!prescriptsValidNamespaceReexport(re)) return false;
+  }
+  for (const re of parsed.starReexports) {
+    if (!prescriptsValidStarReexport(re)) return false;
+  }
+  for (const spec of parsed.exportSpecs) {
+    if (!prescriptsValidExportSpec(spec)) return false;
+  }
+  for (const name of parsed.staticExportNames) {
+    if (!prescriptsIsStr(name)) return false;
+  }
+  for (const exp of parsed.localExports) {
+    if (!parsed.exportSpecs.some((spec) => spec.kind === 'local' && spec.exported === exp.exported)) return false;
+  }
+  for (const spec of parsed.exportSpecs) {
+    if (!parsed.staticExportNames.includes(spec.exported)) return false;
+  }
+  const expectedNames = parsed.exportSpecs.map((spec) => spec.exported);
+  if (parsed.staticExportNames.length !== expectedNames.length) return false;
+  for (let i = 0; i < expectedNames.length; i += 1) {
+    if (parsed.staticExportNames[i] !== expectedNames[i]) return false;
+  }
+  return true;
+}
+
 function prescriptsDecodePath(pathname) {
   try {
     return decodeURIComponent(pathname);
@@ -524,70 +619,69 @@ function prescriptsDecodePath(pathname) {
   }
 }
 
-function prescriptsPathTail(pathname) {
-  const parts = String(pathname || '').split('/').filter((part) => part.length > 0);
-  return parts.length > 0 ? parts[parts.length - 1] : '';
-}
-
-function isValidSidecarParsed(parsed) {
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
-  if (typeof parsed.code !== 'string' || typeof parsed.passthrough !== 'boolean') return false;
-  if (parsed.json) return false;
-  if (!Array.isArray(parsed.dependencies) || !Array.isArray(parsed.imports)) return false;
-  if (!Array.isArray(parsed.staticExportNames) || !Array.isArray(parsed.localExports)) return false;
-  if (!Array.isArray(parsed.exportSpecs) || !Array.isArray(parsed.namedReexports)) return false;
-  if (!Array.isArray(parsed.namespaceReexports) || !Array.isArray(parsed.starReexports)) return false;
-  for (const dep of parsed.dependencies) {
-    if (!dep || typeof dep !== 'object' || typeof dep.url !== 'string') return false;
-  }
-  return true;
+function prescriptsEntryParts(entry) {
+  if (!prescriptsIsNonEmptyObject(entry) || !prescriptsIsStr(entry.url)) return null;
+  const parsed = parseUrl(entry.url);
+  if (!parsed || !prescriptsIsStr(parsed.pathname)) return null;
+  let pathname = prescriptsDecodePath(parsed.pathname);
+  const m = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#]*(\/[^?#]*)?/.exec(entry.url);
+  const originPathname = m ? prescriptsDecodePath(m[1] || '/') : pathname;
+  const search = prescriptsIsStr(parsed.search) ? parsed.search : '';
+  let rel = '';
+  if (prescriptsIsStr(entry.rel)) rel = entry.rel;
+  else if (prescriptsIsStr(entry.path)) rel = entry.path.replace(/^\/+/, '');
+  if (!pathname) return null;
+  if (pathname.charAt(0) !== '/') pathname = originPathname;
+  return { pathname, search, rel };
 }
 
 function buildPrescriptsLookup(doc) {
-  const byUrl = new Map();
-  const byTail = new Map();
-  const pushTo = (map, key, entry) => {
+  const byRelSearch = new Map();
+  const byPathSearch = new Map();
+  const push = (map, key, entry) => {
     let bucket = map.get(key);
     if (!bucket) {
       bucket = [];
       map.set(key, bucket);
     }
-    if (bucket.length < 8) bucket.push(entry);
+    bucket.push(entry);
   };
   for (const entry of doc.entries) {
-    if (!entry || typeof entry !== 'object' || typeof entry.url !== 'string') continue;
-    if (typeof entry.allowDynamicImport !== 'boolean') continue;
-    const flag = entry.allowDynamicImport ? '1' : '0';
-    pushTo(byUrl, `${flag}|${entry.url}`, entry);
-    const parsedEntryUrl = parseUrl(entry.url);
-    if (!parsedEntryUrl || typeof parsedEntryUrl.pathname !== 'string') continue;
-    const entryPathname = prescriptsDecodePath(parsedEntryUrl.pathname);
-    const entrySearch = typeof parsedEntryUrl.search === 'string' ? parsedEntryUrl.search : '';
-    pushTo(byTail, `${flag}|${entrySearch}|${prescriptsPathTail(entryPathname)}`, entry);
+    if (!prescriptsIsNonEmptyObject(entry)) continue;
+    if (entry.allowDynamicImport !== true) continue;
+    const parts = prescriptsEntryParts(entry);
+    if (!parts) continue;
+    if (parts.rel) push(byRelSearch, parts.rel + parts.search, entry);
+    push(byPathSearch, parts.pathname + parts.search, entry);
   }
-  return { byUrl, byTail };
+  return { byRelSearch, byPathSearch };
 }
 
-function sidecarEntryMatchesOptions(entry, runtimeUrl, runtimePathname, runtimeSearch, allowDynamicImport) {
-  if (!entry || typeof entry !== 'object') return false;
-  if (entry.allowDynamicImport !== allowDynamicImport) return false;
-  if (!allowDynamicImport && entry.parsed && typeof entry.parsed === 'object') {
-    if (entry.parsed.usesDynamicImport || entry.parsed.usesSourceImport || entry.parsed.dynamicImportCount > 0) return false;
-  }
-  if (typeof entry.url !== 'string') return false;
-  if (entry.url === runtimeUrl) return true;
-  if (runtimePathname.length === 0) return false;
-  const parsedEntryUrl = parseUrl(entry.url);
-  if (!parsedEntryUrl || typeof parsedEntryUrl.pathname !== 'string') return false;
-  const entrySearch = typeof parsedEntryUrl.search === 'string' ? parsedEntryUrl.search : '';
-  if (entrySearch !== runtimeSearch) return false;
-  const entryPathname = prescriptsDecodePath(parsedEntryUrl.pathname);
-  return entryPathname.length > 0
-    && (runtimePathname === entryPathname || runtimePathname.endsWith(entryPathname));
+function runtimeRelToGame(runtimePathname) {
+  const idx = runtimePathname.indexOf('/game/');
+  if (idx < 0) return null;
+  const rel = runtimePathname.slice(idx + '/game/'.length);
+  return rel.length > 0 ? rel : null;
 }
 
-function rebindSidecarParsed(parsed, entryUrl, runtimeUrl) {
+function sidecarEntryPositivelyMatches(entry, runtimePathname, runtimeSearch, runtimeRel) {
+  const parts = prescriptsEntryParts(entry);
+  if (!parts) return false;
+  if (parts.search !== runtimeSearch) return false;
+  if (parts.pathname === runtimePathname) return true;
+  return !!(runtimeRel && parts.rel && parts.rel === runtimeRel);
+}
+
+function rebindSidecarParsed(entry, runtimeUrl) {
+  const parsed = entry.parsed;
+  const entryUrl = entry.url;
   if (entryUrl === runtimeUrl && parsed.url === runtimeUrl) return parsed;
+  const cacheKey = String(runtimeUrl);
+  const cache = entry.__airRebind;
+  if (cache && typeof cache.get === 'function') {
+    const cached = cache.get(cacheKey);
+    if (cached) return cached;
+  }
   const urlMap = new Map();
   if (typeof parsed.url === 'string') urlMap.set(parsed.url, runtimeUrl);
   urlMap.set(entryUrl, runtimeUrl);
@@ -617,7 +711,7 @@ function rebindSidecarParsed(parsed, entryUrl, runtimeUrl) {
     }
     return item;
   });
-  return Object.assign({}, parsed, {
+  const rebound = Object.assign({}, parsed, {
     code,
     url: runtimeUrl,
     imports: rebindList(parsed.imports),
@@ -627,28 +721,46 @@ function rebindSidecarParsed(parsed, entryUrl, runtimeUrl) {
     starReexports: rebindList(parsed.starReexports),
     exportSpecs: rebindList(parsed.exportSpecs),
   });
+  if (!entry.__airRebind) {
+    try {
+      Object.defineProperty(entry, '__airRebind', { value: new Map(), enumerable: false, configurable: true });
+    } catch {
+      return rebound;
+    }
+  }
+  try { entry.__airRebind.set(cacheKey, rebound); } catch { /* ignore cache failure */ }
+  return rebound;
 }
 
 function matchPrescriptEntry(index, source, runtimeUrl, allowDynamicImport) {
-  const flag = allowDynamicImport ? '1' : '0';
+  if (allowDynamicImport !== true) return null;
   const parsedRuntimeUrl = parseUrl(runtimeUrl);
-  const runtimePathname = parsedRuntimeUrl && typeof parsedRuntimeUrl.pathname === 'string'
+  const runtimePathname = parsedRuntimeUrl && prescriptsIsStr(parsedRuntimeUrl.pathname)
     ? prescriptsDecodePath(parsedRuntimeUrl.pathname)
     : '';
-  const runtimeSearch = parsedRuntimeUrl && typeof parsedRuntimeUrl.search === 'string'
+  const runtimeSearch = parsedRuntimeUrl && prescriptsIsStr(parsedRuntimeUrl.search)
     ? parsedRuntimeUrl.search
     : '';
+  if (!runtimePathname) return null;
+  const runtimeRel = runtimeRelToGame(runtimePathname);
   const candidates = [];
-  const exactBucket = index.byUrl.get(`${flag}|${runtimeUrl}`);
-  if (Array.isArray(exactBucket)) candidates.push(...exactBucket);
-  const tailBucket = index.byTail.get(`${flag}|${runtimeSearch}|${prescriptsPathTail(runtimePathname)}`);
-  if (Array.isArray(tailBucket)) candidates.push(...tailBucket);
+  const seen = new Set();
+  const addBucket = (bucket) => {
+    if (!Array.isArray(bucket)) return;
+    for (const entry of bucket) {
+      if (seen.has(entry)) continue;
+      seen.add(entry);
+      candidates.push(entry);
+    }
+  };
+  addBucket(index.byPathSearch.get(runtimePathname + runtimeSearch));
+  if (runtimeRel) addBucket(index.byRelSearch.get(runtimeRel + runtimeSearch));
+  if (candidates.length === 0) return null;
 
   let hashChecked = null;
   const matches = [];
   for (const entry of candidates) {
-    if (matches.includes(entry)) continue;
-    if (!sidecarEntryMatchesOptions(entry, runtimeUrl, runtimePathname, runtimeSearch, allowDynamicImport)) continue;
+    if (!sidecarEntryPositivelyMatches(entry, runtimePathname, runtimeSearch, runtimeRel)) continue;
     if (entry.sourceLength !== source.length) continue;
     if (typeof entry.sourceHash !== 'number' || (entry.sourceHash >>> 0) !== entry.sourceHash) continue;
     if (!isValidSidecarParsed(entry.parsed)) continue;
@@ -656,8 +768,24 @@ function matchPrescriptEntry(index, source, runtimeUrl, allowDynamicImport) {
     if (hashChecked !== entry.sourceHash) continue;
     matches.push(entry);
   }
-  if (matches.length !== 1) return null;
-  return rebindSidecarParsed(matches[0].parsed, matches[0].url, runtimeUrl);
+  if (matches.length === 0) return null;
+  let pick = matches[0];
+  if (matches.length > 1) {
+    const samePath = matches.filter((entry) => {
+      const parts = prescriptsEntryParts(entry);
+      return parts && parts.pathname === runtimePathname && parts.search === runtimeSearch;
+    });
+    if (samePath.length !== 1) return null;
+    pick = samePath[0];
+  }
+  return { entry: pick };
+}
+
+function sidecarRuntimeHit(index, source, runtimeUrl, allowDynamicImport) {
+  const found = matchPrescriptEntry(index, source, runtimeUrl, allowDynamicImport);
+  if (!found) return null;
+  const rebound = rebindSidecarParsed(found.entry, runtimeUrl);
+  return rebound || null;
 }
 
 /**
@@ -723,11 +851,12 @@ export function createScriptRunner(context) {
     const stopOnError = options.stopOnError === true;
     const allowDynamicImport = options.allowDynamicImport !== false;
 
+    const hasModuleScripts = elements.some((el) => classifyScript(el, options).kind === 'module');
     const sidecarFetch = typeof options.prescriptsFetch === 'function'
       ? options.prescriptsFetch
       : (ctx && typeof ctx.fetch === 'function'
         ? ctx.fetch
-        : (win && typeof win.fetch === 'function' ? win.fetch : null));
+        : (hasModuleScripts && win && typeof win.fetch === 'function' ? win.fetch : null));
     const sidecarExplicitUrl = typeof options.prescriptsUrl === 'string' && options.prescriptsUrl.trim() !== ''
       ? options.prescriptsUrl
       : (ctx && typeof ctx.prescriptsUrl === 'string' && ctx.prescriptsUrl.trim() !== ''
@@ -746,17 +875,50 @@ export function createScriptRunner(context) {
     })();
     let sidecarPromise = null;
 
+    function resolveDocumentBaseHref() {
+      return resolveDocumentBase(doc, getHref());
+    }
+
+    function deriveGameIdForSidecar(baseHref) {
+      const parsed = parseUrl(baseHref);
+      const pathname = parsed && prescriptsIsStr(parsed.pathname) ? parsed.pathname : '';
+      const marker = pathname.indexOf('/game/');
+      if (marker <= 0) return null;
+      const before = pathname.slice(0, marker);
+      const parts = before.split('/').filter((part) => part.length > 0);
+      if (parts.length === 0) return null;
+      const raw = parts[parts.length - 1];
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return raw;
+      }
+    }
+
     function resolveSidecarFetchUrl() {
-      const pageHref = getHref();
-      const documentBase = resolveDocumentBase(doc, pageHref);
+      const documentBase = resolveDocumentBaseHref();
       if (sidecarExplicitUrl) return resolveUrl(sidecarExplicitUrl, documentBase);
-      if (sidecarEngineBase) return resolveUrl('prescripts.json', resolveUrl(sidecarEngineBase, documentBase));
+      const gameId = deriveGameIdForSidecar(documentBase);
+      if (sidecarEngineBase) {
+        const base = resolveUrl(sidecarEngineBase, documentBase);
+        if (gameId && base) return resolveUrl(`prescripts/${encodeURIComponent(gameId)}.json`, base);
+        return resolveUrl('prescripts.json', base);
+      }
+      if (gameId) {
+        return resolveUrl(`../../__engine/prescripts/${encodeURIComponent(gameId)}.json`, documentBase);
+      }
       const parsedDoc = parseUrl(documentBase);
       const docPath = parsedDoc && typeof parsedDoc.pathname === 'string' ? parsedDoc.pathname : '';
       if (docPath.indexOf('/game/') >= 0) {
         return resolveUrl('../../__engine/prescripts.json', documentBase);
       }
       return resolveUrl('./prescripts.json', documentBase);
+    }
+
+    const persistedMalformedKeys = new Set();
+
+    function wasMalformedSidecarKey(runtimeUrl) {
+      return persistedMalformedKeys.has(runtimeUrl);
     }
 
     function readSidecarResponseJson(response) {
@@ -830,7 +992,46 @@ export function createScriptRunner(context) {
       });
     }
 
+    function sidecarInternalError(record, message) {
+      const err = new Error(message || 'sidecar parsed internal inconsistency');
+      try {
+        Object.defineProperty(err, '__airSidecarInternal', { value: true, enumerable: false, configurable: true });
+      } catch {
+        err.__airSidecarInternal = true;
+      }
+      if (record && typeof record === 'object') err.moduleUrl = record.url;
+      return err;
+    }
 
+    function recordMalformedSidecarHit(record, runtimeUrl) {
+      const target = runtimeUrl || (record && record.url) || '';
+      if (target) persistedMalformedKeys.add(target);
+    }
+
+    function rollbackSidecarRecords() {
+      const rolled = [];
+      for (const rec of moduleCache.values()) {
+        if (rec && rec.sidecarParsed) {
+          const sourceText = rec.source === null || rec.source === undefined ? '' : rec.source;
+          const fallback = runTransformModuleSource(sourceText, rec.url);
+          rec.parsed = fallback;
+          rec.sidecarParsed = null;
+          rec.state = 'prepared';
+          rec.visitState = 'new';
+          rec.failure = null;
+          rec.failureKind = null;
+          rec.ownEvaluationError = null;
+          rec.ownLoadError = null;
+          rec.namespace = null;
+          rec.rawExports = null;
+          rec.refreshImports = null;
+          rec.slot = null;
+          rec.namespaceTagged = false;
+          rolled.push(rec);
+        }
+      }
+      return rolled;
+    }
 
     const runErrors = [];
     let executed = 0;
@@ -853,6 +1054,12 @@ export function createScriptRunner(context) {
       } catch {
         // Element listener failures are isolated from the script run.
       }
+    }
+
+    // Warm the sidecar lookup in parallel with the first script source load
+    // (one fetch per runScripts, fail-open on 404/timeout/malformed JSON).
+    if (!sidecarDisabled && typeof sidecarFetch === 'function') {
+      try { void getSidecarLookup(); } catch { /* fail-open */ }
     }
 
     const plans = elements.map((el, index) => {
@@ -955,6 +1162,7 @@ export function createScriptRunner(context) {
         source: null,
         sourceLoaded: false,
         parsed: null,
+        sidecarParsed: null,
         state: 'new',
         visitState: 'new',
         failure: null,
@@ -1280,8 +1488,11 @@ export function createScriptRunner(context) {
       return out;
     }
 
-    function computeStaticExports(record, cache) {
+    function computeStaticExports(record, cache, validating) {
       if (cache.has(record)) return cache.get(record);
+      if (record.sidecarParsed && !isValidSidecarParsed(record.parsed)) {
+        throw sidecarInternalError(record, 'sidecar parsed metadata failed validation during link');
+      }
       const result = { names: new Set(), ambiguous: new Set() };
       cache.set(record, result);
       const parsed = record.parsed;
@@ -1341,7 +1552,16 @@ export function createScriptRunner(context) {
         if (dep) validateModuleLinks(dep, seen);
       }
       const exportCache = new Map();
+      let linkFailure = null;
+      const sidecarLinkGuard = !!record.sidecarParsed && !isValidSidecarParsed(record.parsed);
+      if (sidecarLinkGuard) {
+        throw sidecarInternalError(record, 'sidecar parsed metadata failed validation during link');
+      }
       function recordLinkFailure(failure) {
+        if (record.sidecarParsed) {
+          linkFailure = failure;
+          throw sidecarInternalError(record, 'sidecar parsed export metadata is inconsistent with linked dependencies');
+        }
         record.state = 'failed';
         record.failure = failure;
         record.failureKind = 'module';
@@ -1762,7 +1982,19 @@ export function createScriptRunner(context) {
           record.parsed = parseJsonModuleSource(record.source, record.url);
         } else {
           const index = await getSidecarLookup();
-          const hit = index ? matchPrescriptEntry(index, record.source, record.url, allowDynamicImport) : null;
+          let hit = null;
+          if (index && !wasMalformedSidecarKey(record.url)) {
+            const found = matchPrescriptEntry(index, record.source, record.url, allowDynamicImport);
+            if (found) {
+              try {
+                const rebound = rebindSidecarParsed(found.entry, record.url);
+                if (rebound) hit = rebound;
+              } catch {
+                hit = null;
+              }
+            }
+          }
+          record.sidecarParsed = hit || null;
           record.parsed = hit || runTransformModuleSource(record.source, record.url);
         }
         record.state = 'prepared';
@@ -2042,7 +2274,17 @@ export function createScriptRunner(context) {
             evalContext.evaluatedOrder.push(record);
             return record.namespace;
           }
-          const evalMeta = buildModuleEvalMeta(record, evalContext);
+          let evalMeta = null;
+          try {
+            evalMeta = buildModuleEvalMeta(record, evalContext);
+          } catch (metaErr) {
+            if (record.sidecarParsed) {
+              const internal = new Error(metaErr && metaErr.message ? metaErr.message : String(metaErr));
+              internal.__airSidecarInternal = true;
+              throw internal;
+            }
+            throw metaErr;
+          }
           if (parsed && parsed.passthrough) {
             try {
               const result = evaluate.call(win, parsed.code, win, evalMeta);
@@ -2098,7 +2340,18 @@ export function createScriptRunner(context) {
         }
       }
 
-      await evaluateRecord(entryRecord);
+      try {
+        await evaluateRecord(entryRecord);
+      } catch (err) {
+        if (err && err.__airSidecarInternal) {
+          recordMalformedSidecarHit(null, null, entryRecord.url);
+          rollbackSidecarRecords();
+          evalContext.evaluatedOrder.length = 0;
+          await evaluateRecord(entryRecord);
+        } else {
+          throw err;
+        }
+      }
       for (const rec of evalContext.evaluatedOrder) {
         if (rec && typeof rec.refreshImports === 'function') {
           try {
@@ -2236,15 +2489,52 @@ export function createScriptRunner(context) {
 
       if (!sidecarDisabled && typeof sidecarFetch === "function") {
         getSidecarLookup().then((index) => {
+          let hit = null;
+          if (index && !wasMalformedSidecarKey(moduleBase)) {
+            try {
+              const found = matchPrescriptEntry(index, code, moduleBase, allowDynamicImport);
+              if (found) hit = rebindSidecarParsed(found.entry, moduleBase);
+            } catch {
+              hit = null;
+            }
+          }
           let parsed;
           try {
-            const hit = index ? matchPrescriptEntry(index, code, moduleBase, allowDynamicImport) : null;
             parsed = hit || runTransformModuleSource(code, moduleBase);
           } catch (err) {
             reportEntryTransformFailure(err);
             return;
           }
-          applyModuleEntryParsed(parsed);
+          try {
+            applyModuleEntryParsed(parsed, !!hit);
+          } catch (internalErr) {
+            if (hit) {
+              recordMalformedSidecarHit(null, hit, moduleBase);
+              let fallbackParsed;
+              try {
+                rollbackSidecarRecords();
+                fallbackParsed = runTransformModuleSource(code, moduleBase);
+              } catch (syntaxErr) {
+                reportEntryTransformFailure(syntaxErr);
+                return;
+              }
+              try {
+                applyModuleEntryParsed(fallbackParsed, false);
+              } catch {
+                reportEntryTransformFailure(internalErr);
+              }
+              return;
+            }
+            reportEntryTransformFailure(internalErr);
+          }
+        }).catch((chainErr) => {
+          try {
+            rollbackSidecarRecords();
+            const fallbackParsed = runTransformModuleSource(code, moduleBase);
+            applyModuleEntryParsed(fallbackParsed, false);
+          } catch (err) {
+            reportEntryTransformFailure(err);
+          }
         });
         return;
       }
@@ -2256,7 +2546,7 @@ export function createScriptRunner(context) {
         reportEntryTransformFailure(err);
         return;
       }
-      applyModuleEntryParsed(parsed);
+      applyModuleEntryParsed(parsed, false);
     }
 
     function dispatchDomContentLoaded() {
