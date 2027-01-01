@@ -27,14 +27,18 @@ const parseFlexBasis = (text) => VALUE_CORE_ADAPTER.parseFlexBasis(text);
 const parseLength = (text) => VALUE_CORE_ADAPTER.parseLength(text);
 const resolveLength = (len, ctx) => VALUE_CORE_ADAPTER.resolveLength(len, ctx);
 
-// Kernel carrier gaps surfaced by the VALT7 migration (see finding
+// Kernel carrier gaps surfaced by the VALT7 migration and re-audited against
+// the live dist core (see finding
 // 20270101-wk-valt-182-52103-improve-value-kernel-gaps-writing-mode-aware-logical-mapping-measure.md).
-// Writing-mode/direction-aware logical property mapping and measured-ch length
-// context keys have no kernel/adapter slot, so the CSS Writing Modes 4 §3.2
-// spec expectations below stay pinned as TODO assertions against the real
-// adapter and turn green once the kernel exports land.
-const TODO_LOGICAL = 'kernel writing-mode-aware logical property mapping not exposed — see finding 20270101-wk-valt-182-52103-improve-value-kernel-gaps-writing-mode-aware-logical-mapping-measure.md';
-const TODO_MEASURED_CH = 'kernel measured-ch slot not wired in adapter — see finding 20270101-wk-valt-182-52103-improve-value-kernel-gaps-writing-mode-aware-logical-mapping-measure.md';
+// `air_style_value_expand_shorthand(ptr, len)` takes only the prop/value blob
+// (no writingMode/direction argument) and maps only the default
+// horizontal-tb/ltr context; `air_style_value_resolve_length` /
+// `air_style_value_evaluate_calc` carry no measured-ch advance field. The CSS
+// Writing Modes 4 §3.2 and measured-ch spec expectations below stay pinned as
+// TODO assertions against the real adapter and turn green once the kernel
+// exports land.
+const TODO_LOGICAL = 'air_style_value_expand_shorthand ABI takes only prop/value (no writingMode/direction arg); kernel maps only the default horizontal-tb/ltr context — see finding 20270101-wk-valt-182-52103-improve-value-kernel-gaps-writing-mode-aware-logical-mapping-measure.md';
+const TODO_MEASURED_CH = 'air_style_value_resolve_length / evaluate_calc ABI carry no measured-ch advance field; adapter fails closed VALUE_CORE_ADAPTER_INVALID_OPTIONS (measured-ch-unsupported) — see finding 20270101-wk-valt-182-52103-improve-value-kernel-gaps-writing-mode-aware-logical-mapping-measure.md';
 
 // `lengthUnitToEnum` was a JS-parser projection onto the frozen UNIT enum.
 // `ch` has no UNIT slot (the 80-word record ABI is frozen) and resolves to
@@ -177,7 +181,8 @@ test('m847 logical shorthand default context expands on the kernel adapter', () 
   assert.equal(expandShorthand('margin-inline', '1px 2px 3px'), null);
   assert.equal(expandShorthand('margin-inline', ''), null);
   assert.equal(expandShorthand('margin-inline', 'var(--x)'), null);
-  // Logical longhands/sizes have no kernel expansion slot yet.
+  // Logical longhands/sizes have no kernel expansion slot: the kernel
+  // expand_shorthand match routes only the six logical shorthands.
   assert.equal(expandShorthand('margin-inline-start', '4px'), null);
   assert.equal(expandShorthand('inline-size', '10px'), null);
   assert.equal(expandShorthand('background-position-inline', '10px'), null);
@@ -190,8 +195,9 @@ test('m847 logical shorthand default context expands on the kernel adapter', () 
 });
 
 // CSS Writing Modes 4 §3.2 spec table for writing-mode / direction-aware
-// logical mapping. adapter.expandShorthand has no writingMode/direction option
-// slot yet, so these expectations run as TODOs against the real adapter.
+// logical mapping. adapter.expandShorthand forwards no writingMode/direction
+// to air_style_value_expand_shorthand, so these expectations run as TODOs
+// against the real adapter.
 const LOGICAL_SHORTHAND_SPEC = [
   ['margin-inline', '1px 2px', { direction: 'rtl' }, { 'margin-right': '1px', 'margin-left': '2px' }],
   ['padding-block', '5px', { writingMode: 'vertical-rl' }, { 'padding-right': '5px', 'padding-left': '5px' }],
