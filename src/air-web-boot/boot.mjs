@@ -6004,24 +6004,24 @@ export function createAirGameBoot(input = {}) {
     };
     const fontEngine = handle && handle.fontEngine && typeof handle.fontEngine === 'object' ? handle.fontEngine : null;
     const measureTextRun = (input) => {
+      if (!fontEngine || typeof fontEngine.measureText !== 'function') {
+        const err = new Error('initial-layout measureTextRun requires fontEngine.measureText');
+        err.code = 'INITIAL_LAYOUT_FONT_ENGINE_MISSING';
+        throw err;
+      }
       const inp = input && typeof input === 'object' ? input : {};
       const text = typeof inp.text === 'string' ? inp.text : '';
       const style = inp.style && typeof inp.style === 'object' ? inp.style : {};
-      if (fontEngine && typeof fontEngine.measureText === 'function') {
-        try {
-          const measured = fontEngine.measureText(text, style, inp);
-          if (measured && typeof measured === 'object') {
-            const width = Number.isFinite(measured.width) ? Math.max(0, measured.width) : 0;
-            const height = Number.isFinite(measured.height) ? Math.max(0, measured.height) : 0;
-            const lines = Array.isArray(measured.lines) ? measured.lines : null;
-            return lines ? { width, height, lines } : { width, height };
-          }
-        } catch {
-          // Fall through to the deterministic size-based estimate.
-        }
+      const measured = fontEngine.measureText.call(fontEngine, text, style, inp);
+      if (!measured || typeof measured !== 'object' || !Number.isFinite(measured.width) || !Number.isFinite(measured.height)) {
+        const err = new Error('initial-layout fontEngine.measureText returned non-finite metrics');
+        err.code = 'INITIAL_LAYOUT_MEASURE_INVALID';
+        throw err;
       }
-      const fontSize = Number.isFinite(style.fontSize) && style.fontSize > 0 ? style.fontSize : 16;
-      return { width: text.length * fontSize * 0.5, height: fontSize * 1.2 };
+      const width = Math.max(0, measured.width);
+      const height = Math.max(0, measured.height);
+      const lines = Array.isArray(measured.lines) ? measured.lines : null;
+      return lines ? { width, height, lines } : { width, height };
     };
     if (layoutFeedback && typeof layoutFeedback.invalidateBoxes === 'function') {
       try {
@@ -6042,7 +6042,11 @@ export function createAirGameBoot(input = {}) {
       });
       return !!(result && result.nodes);
     } catch (err) {
-      pushError({ phase: 'initial-layout', message: errorMessage(err) });
+      pushError({
+        phase: 'initial-layout',
+        message: errorMessage(err),
+        ...(err && err.code ? { code: err.code } : {}),
+      });
       return false;
     }
   }
