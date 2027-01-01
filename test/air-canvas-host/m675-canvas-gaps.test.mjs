@@ -25,7 +25,7 @@ before(() => {
 after(() => {
   setValueCoreAdapterProvider(priorValueCoreProvider);
 });
-import { createCanvasBackend } from '../../src/air-canvas-host/index.mjs';
+import { createCanvasBackend } from '../../src/air-canvas-host/canvas-backend.mjs';
 import { createFakeHostCanvasFactory, createVirtualCanvasElement } from './helpers.mjs';
 
 function setupSharedFake() {

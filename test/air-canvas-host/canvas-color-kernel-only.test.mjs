@@ -29,7 +29,7 @@
  *     `ValueCoreAdapterError` thrown from a `shadowColor` getter is rethrown
  *     by every enclosing dirty/preflight catch (never swallowed to FULL_DIRTY).
  *  6. Module named exports are 100% unchanged and `src` importers
- *     (`air-canvas-host/index.mjs`, `air-web-boot/boot.mjs`) import cleanly.
+ *     (`air-canvas-host/canvas-backend.mjs`, `air-web-boot/boot.mjs`) import cleanly.
  *
  * Pure Node, LF only, no browser/cargo dependencies. Every test restores the
  * previous value-core provider in `finally`, with an `afterEach` safety net.
@@ -181,10 +181,10 @@ function isOobError(err) {
 test('M560 canvas-backend module named exports are unchanged and src importers import cleanly', async () => {
   assert.deepEqual(Object.keys(canvasBackendNs).sort(), EXPECTED_EXPORTS.slice().sort());
 
-  const indexNs = await import('../../src/air-canvas-host/index.mjs');
-  assert.equal(typeof indexNs.createCanvasBackend, 'function');
-  assert.equal(indexNs.createCanvasBackend, createCanvasBackend);
-  assert.equal(indexNs.getUnwrappedContext2D, getUnwrappedContext2D);
+  const presenterNs = await import('../../src/air-canvas-host/texture-presenter.mjs');
+  const errorsNs = await import('../../src/air-canvas-host/errors.mjs');
+  assert.equal(typeof presenterNs.createCanvasTexturePresenter, 'function');
+  assert.equal(typeof errorsNs.CANVAS_HOST_ERROR_CODES, 'object');
 
   const bootNs = await import('../../src/air-web-boot/boot.mjs');
   assert.ok(bootNs && typeof bootNs === 'object');

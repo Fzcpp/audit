@@ -3,11 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  createCanvasBackend,
-  createCanvasTexturePresenter,
-  CANVAS_HOST_ERROR_CODES as CODES,
-} from '../../src/air-canvas-host/index.mjs';
+import { createCanvasBackend } from '../../src/air-canvas-host/canvas-backend.mjs';
+import { createCanvasTexturePresenter } from '../../src/air-canvas-host/texture-presenter.mjs';
+import { CANVAS_HOST_ERROR_CODES as CODES } from '../../src/air-canvas-host/errors.mjs';
 import { createTextureManager } from '../../src/air-texture/texture-manager.mjs';
 import { VirtualDocument } from '../../src/air-vnode/document.mjs';
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
@@ -400,7 +398,7 @@ test('P2-5 draw wraps drawFn, drawTextureQuad, compositeLayer and non-Error thro
 test('P2-5 every declared CANVAS_HOST_ERROR_CODES entry is used in src/air-canvas-host', () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const srcDir = join(here, '..', '..', 'src', 'air-canvas-host');
-  const allSrc = ['canvas-backend.mjs', 'texture-presenter.mjs', 'index.mjs']
+  const allSrc = ['canvas-backend.mjs', 'texture-presenter.mjs', 'errors.mjs']
     .map((f) => readFileSync(join(srcDir, f), 'utf8'))
     .join('\n');
   for (const key of Object.keys(CODES)) {

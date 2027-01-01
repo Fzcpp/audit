@@ -26,7 +26,7 @@ after(() => {
   setValueCoreAdapterProvider(priorValueCoreProvider);
 });
 import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
-import { createCanvasBackend } from '../../src/air-canvas-host/index.mjs';
+import { createCanvasBackend } from '../../src/air-canvas-host/canvas-backend.mjs';
 import { createCanvasTexturePresenter } from '../../src/air-canvas-host/texture-presenter.mjs';
 import {
   createMockGL,

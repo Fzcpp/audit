@@ -25,7 +25,7 @@ before(() => {
 after(() => {
   setValueCoreAdapterProvider(priorValueCoreProvider);
 });
-import { createCanvasBackend } from '../../src/air-canvas-host/index.mjs';
+import { createCanvasBackend } from '../../src/air-canvas-host/canvas-backend.mjs';
 import { createCanvasTexturePresenter } from '../../src/air-canvas-host/texture-presenter.mjs';
 import { createFakeHostCanvasFactory, createVirtualCanvasElement, createMockGL } from './helpers.mjs';
 
