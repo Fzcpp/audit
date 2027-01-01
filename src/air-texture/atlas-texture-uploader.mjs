@@ -747,11 +747,23 @@ export function createGlyphAtlasUploader(options = {}) {
     }
     const rectsToSend = coalesced.map((r) => ({ ...r }));
     fallbackRectsByPage.set(pageIndex, rectsToSend.map((r) => ({ ...r })));
+    // Reuse one staging buffer per page across flushes (grown on demand) so
+    // steady-state dirty frames allocate no large Uint8Array; each rect gets a
+    // distinct slice within the flush so same-frame payloads never alias.
+    let stagingBytesNeeded = 0;
+    for (const r of rectsToSend) stagingBytesNeeded += r.w * r.h * bpp;
+    if (!entry.staging || entry.staging.length < stagingBytesNeeded) {
+      entry.staging = new Uint8Array(stagingBytesNeeded);
+    }
+    const staging = entry.staging;
+    let stagingOffset = 0;
     let count = 0;
     let sentBytes = 0;
     for (let i = 0; i < rectsToSend.length; i += 1) {
       const r = rectsToSend[i];
-      const tight = new Uint8Array(r.w * r.h * bpp);
+      const tightBytes = r.w * r.h * bpp;
+      const tight = staging.subarray(stagingOffset, stagingOffset + tightBytes);
+      stagingOffset += tightBytes;
       const rowBytes = r.w * bpp;
       for (let row = 0; row < r.h; row += 1) {
         const srcStart = ((r.y + row) * entry.width + r.x) * bpp;
