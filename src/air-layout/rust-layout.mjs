@@ -3710,6 +3710,41 @@ export function createRustLayout(options = {}) {
   let lastOutputOriginRows = null;
   let lastLayoutHeader = null;
   let disposed = false;
+  // Reusable scratch buffers keyed by the requested length so repeated passes
+  // at the same node/style/run counts stop reallocating the per-frame SoA
+  // columns, snapshot tables and dirty-row scratch arrays. Every buffer here
+  // is engine-private scratch; callers never observe these references.
+  const scratchBuffers = new Map();
+  // Cached memory views for the current `api.memory.buffer` generation. A wasm
+  // memory growth detaches the old ArrayBuffer, so the identity check
+  // (`buffer === api.memory.buffer`) is mandatory before any reuse.
+  let cachedMemBuffer = null;
+  let cachedDv = null;
+  let cachedBytes = null;
+  let cachedU32 = null;
+  // Zero-filled scratch array of exactly `len` elements, reused across passes
+  // while the requested length matches `new Ctor(len)`'s fresh-allocation
+  // contents.
+  function reuseBuffer(key, len, Ctor) {
+    const prev = scratchBuffers.get(key);
+    if (prev !== undefined && prev.length === len && prev.ctor === Ctor) {
+      if (len > 0) prev.buf.fill(0);
+      return prev.buf;
+    }
+    const buf = new Ctor(len);
+    scratchBuffers.set(key, { ctor: Ctor, length: len, buf });
+    return buf;
+  }
+  function memViews(api) {
+    const buffer = api.memory.buffer;
+    if (buffer !== cachedMemBuffer) {
+      cachedMemBuffer = buffer;
+      cachedDv = new DataView(buffer);
+      cachedBytes = new Uint8Array(buffer);
+      cachedU32 = new Uint32Array(buffer);
+    }
+    return { dv: cachedDv, bytes: cachedBytes, u32: cachedU32 };
+  }
   let activeFontAssetAttempt = false;
   const stats = { nodeCount: 0, measuredTextNodes: 0, layoutPasses: 0 };
 
@@ -3787,6 +3822,7 @@ export function createRustLayout(options = {}) {
     sessionHandle = 0;
     lastSubmission = null;
     lastOutputSnapshot = null;
+    for (let i = 0; i < snapSlots.length; i += 1) snapSlots[i].clear();
     lastLayoutRows = null;
     lastOutputOriginRows = null;
     lastLayoutHeader = null;
@@ -4408,10 +4444,23 @@ export function createRustLayout(options = {}) {
   // (border/content rects, flags, line payloads, sticky payload); otherwise
   // the delta path expands the dirty set and retries, or falls back to full.
   const SNAP_ROW_WORDS = 10;
-  function captureOutputSnapshot(api, handle, n) {
-    const memory = api.memory.buffer;
-    const view = new DataView(memory);
-    const words = new Uint32Array(memory);
+  // `lastOutputSnapshot` stays live while the next pass's snapshot is compared
+  // against it, so snapshots alternate between two slots; each capture fills
+  // the slot the retained snapshot does not occupy.
+  const snapSlots = [new Map(), new Map()];
+  function snapSlotBuffer(slot, key, len, Ctor) {
+    const table = snapSlots[slot];
+    const prev = table.get(key);
+    if (prev !== undefined && prev.length === len && prev.ctor === Ctor) {
+      if (len > 0) prev.buf.fill(0);
+      return prev.buf;
+    }
+    const buf = new Ctor(len);
+    table.set(key, { ctor: Ctor, length: len, buf });
+    return buf;
+  }
+  function captureOutputSnapshot(api, handle, n, slot) {
+    const { dv: view, u32: words } = memViews(api);
     const outCount = api.air_layout_output_count(handle) >>> 0;
     const outPtr = api.air_layout_output_ptr(handle) >>> 0;
     const lineCount = api.air_layout_lines_count(handle) >>> 0;
@@ -4424,11 +4473,12 @@ export function createRustLayout(options = {}) {
     const lineStride = typeof api.air_layout_lines_stride === 'function' ? (api.air_layout_lines_stride() >>> 0) : LINE_STRIDE;
     const lineWords = lineStride >>> 2;
     const hasPseudoTable = pseudoCount === outCount && pseudoPtr !== 0 && pseudoCount > 0;
-    const rowPresent = new Uint8Array(n);
-    const rowFields = new Uint32Array(n * SNAP_ROW_WORDS);
-    const lineOff = new Uint32Array(n);
-    const lineLen = new Uint32Array(n);
-    const rowLineChunks = new Array(n);
+    const rowPresent = snapSlotBuffer(slot, 'present', n, Uint8Array);
+    const rowFields = snapSlotBuffer(slot, 'fields', n * SNAP_ROW_WORDS, Uint32Array);
+    const lineOff = snapSlotBuffer(slot, 'lineOff', n, Uint32Array);
+    const lineLen = snapSlotBuffer(slot, 'lineLen', n, Uint32Array);
+    const rowLineChunks = snapSlotBuffer(slot, 'rowLineChunks', n, Array);
+    for (let row = 0; row < n; row += 1) rowLineChunks[row] = null;
     let totalLineWords = 0;
     for (let i = 0; i < outCount; i += 1) {
       const rowOffset = outPtr + i * outStride;
@@ -4463,13 +4513,14 @@ export function createRustLayout(options = {}) {
       rowLineChunks[baseRow] = chunk;
       totalLineWords += count;
     }
-    const linesConcat = new Uint32Array(totalLineWords);
+    const linesConcat = snapSlotBuffer(slot, 'linesConcat', totalLineWords, Uint32Array);
     let cursor = 0;
     for (let row = 0; row < n; row += 1) {
       const chunk = rowLineChunks[row];
       if (chunk) { linesConcat.set(chunk, cursor); cursor += chunk.length; }
     }
-    const stickyRows = new Array(n).fill(null);
+    const stickyRows = snapSlotBuffer(slot, 'stickyRows', n, Array);
+    for (let row = 0; row < n; row += 1) stickyRows[row] = null;
     if (stickyCount > 0 && stickyPtr !== 0) {
       const stickyWords = STICKY_STRIDE >>> 2;
       for (let i = 0; i < stickyCount; i += 1) {
@@ -4482,7 +4533,7 @@ export function createRustLayout(options = {}) {
         }
       }
     }
-    return { rowPresent, rowFields, lineOff, lineLen, linesConcat, stickyRows };
+    return { slot, rowPresent, rowFields, lineOff, lineLen, linesConcat, stickyRows };
   }
 
   function cleanRowMatches(prev, cur, row) {
@@ -4510,7 +4561,7 @@ export function createRustLayout(options = {}) {
   }
 
   function dirtyAncestorMask(parents, n, dirtyRows) {
-    const mask = new Uint8Array(n);
+    const mask = reuseBuffer('delta.ancestorMask', n, Uint8Array);
     for (let i = 0; i < dirtyRows.length; i += 1) {
       const row = dirtyRows[i];
       if (row >= 0 && row < n) mask[row] = 1;
@@ -4524,7 +4575,7 @@ export function createRustLayout(options = {}) {
   }
 
   function subtreeEndsOf(parents, n) {
-    const ends = new Int32Array(n);
+    const ends = reuseBuffer('delta.subtreeEnds', n, Int32Array);
     for (let row = 0; row < n; row += 1) ends[row] = row + 1;
     for (let row = n - 1; row >= 0; row -= 1) {
       const p = parents[row];
@@ -4662,7 +4713,7 @@ export function createRustLayout(options = {}) {
     // Pseudo rows live in a fresh synthetic expanded session that has no
     // 1:1 row mapping back to the base columns, so pseudo-active passes keep
     // the historical all-rows dirty submission.
-    const dirtyFlags = new Uint8Array(n);
+    const dirtyFlags = reuseBuffer('delta.dirtyFlags', n, Uint8Array);
     let dirtyAll = false;
     for (let i = 0; i < patches.length; i += 1) dirtyFlags[patches[i].row] = 1;
     // A reparented row changes the child set of both its old and new parent,
@@ -4681,7 +4732,7 @@ export function createRustLayout(options = {}) {
       else dirtyAll = true;
     }
     if (runUpdates.length > 0) {
-      const runChanged = new Uint8Array(state.textRunCount);
+      const runChanged = reuseBuffer('delta.runChanged', state.textRunCount, Uint8Array);
       for (let i = 0; i < runUpdates.length; i += 1) runChanged[runUpdates[i]] = 1;
       for (let row = 0; row < n; row += 1) {
         const rid = state.textRunIds[row];
@@ -4730,9 +4781,9 @@ export function createRustLayout(options = {}) {
     let dv = null;
     let rawBytes = null;
     const refreshViews = () => {
-      const live = api.memory.buffer;
-      dv = new DataView(live);
-      rawBytes = new Uint8Array(live);
+      const views = memViews(api);
+      dv = views.dv;
+      rawBytes = views.bytes;
     };
     // Staging verified the slot capacity and may have grown memory (the
     // shared arena relocates its slots): rebuild views from the latest buffer
@@ -4865,7 +4916,7 @@ export function createRustLayout(options = {}) {
         currentDirty.length,
       ) >>> 0;
       expectOk(relayoutStatus, 'relayout', 'air_layout_relayout');
-      const snap = captureOutputSnapshot(api, handle, n);
+      const snap = captureOutputSnapshot(api, handle, n, lastOutputSnapshot ? 1 - lastOutputSnapshot.slot : 0);
       if (!lastOutputSnapshot) {
         acceptedSnapshot = snap;
         break;
@@ -4883,7 +4934,7 @@ export function createRustLayout(options = {}) {
       if (attempt >= 1) {
         throw new RustLayoutError('rust-layout: incremental delta output parity mismatch', 'AIR_LAYOUT_DELTA_PARITY', { stage: 'delta' });
       }
-      const nextMask = new Uint8Array(n);
+      const nextMask = reuseBuffer('delta.nextMask', n, Uint8Array);
       for (let i = 0; i < currentDirty.length; i += 1) nextMask[currentDirty[i]] = 1;
       const ends = subtreeEndsOf(state.parents, n);
       for (let i = 0; i < mismatches.length; i += 1) {
@@ -5691,7 +5742,7 @@ export function createRustLayout(options = {}) {
         n = nodes.length;
       }
     }
-    const hidden = new Uint8Array(n);
+    const hidden = reuseBuffer('full.hidden', n, Uint8Array);
     for (let row = 0; row < n; row += 1) {
       const p = parentRows[row];
       hidden[row] = meta[row].displayNone || (p >= 0 && hidden[p]) ? 1 : 0;
@@ -5962,7 +6013,7 @@ export function createRustLayout(options = {}) {
       // Only text-row ancestor elements need the hook-backed text-overflow
       // lookup for their own side record; unrelated elements skip the hook
       // fan-out (style-field declarations stay cheap and unconditional).
-      const textAncestorRow = new Uint8Array(n);
+      const textAncestorRow = reuseBuffer('full.textAncestorRow', n, Uint8Array);
       for (let row = 0; row < n; row += 1) {
         if (!isTextRows[row]) continue;
         let ancestor = parentRows[row];
@@ -6162,7 +6213,7 @@ export function createRustLayout(options = {}) {
 
     // 3. Text runs (real text nodes first, then pseudo content texts).
     const runs = [];
-    const rowRunId = new Int32Array(n).fill(-1);
+    const rowRunId = reuseBuffer('full.rowRunId', n, Int32Array).fill(-1);
     const charCache = new Map();
     let measuredTextNodes = 0;
     for (let row = 0; row < n; row += 1) {
@@ -6520,9 +6571,9 @@ export function createRustLayout(options = {}) {
     // Staging verified the slot capacity and may have grown memory (the
     // shared arena relocates its slots): rebuild views from the latest buffer
     // before writing.
-    const memory = api.memory.buffer;
-    const dv = new DataView(memory);
-    const rawBytes = new Uint8Array(memory);
+    const stagedViews = memViews(api);
+    const dv = stagedViews.dv;
+    const rawBytes = stagedViews.bytes;
     const abs = (off) => (basePtr + off) >>> 0;
 
     // 7. Write header.
@@ -6714,9 +6765,10 @@ export function createRustLayout(options = {}) {
     }
 
     // 13. Read output tables.
-    if (!deltaApplied) lastOutputSnapshot = captureOutputSnapshot(api, handle, n);
-    const outMem = api.memory.buffer;
-    const outView = new DataView(outMem);
+    if (!deltaApplied) {
+      lastOutputSnapshot = captureOutputSnapshot(api, handle, n, lastOutputSnapshot ? 1 - lastOutputSnapshot.slot : 0);
+    }
+    const outView = memViews(api).dv;
     const outCount = api.air_layout_output_count(handle) >>> 0;
     const outPtr = api.air_layout_output_ptr(handle) >>> 0;
     const lineCount = api.air_layout_lines_count(handle) >>> 0;
