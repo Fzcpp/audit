@@ -90,7 +90,6 @@ export const STYLE_CORE_DEFAULT_RESOLVER = 'kernel';
 /** `air_core_abi_version()` accepted value (S5-7b: unified core ABI v5 only). */
 export const STYLE_CORE_ABI_VERSION = 5;
 /** Historical core ABI v4 constant (M376); ABI 4 cores are rejected (`CORE_ABI_VERSION_MISMATCH`). */
-export const STYLE_CORE_ABI_VERSION_V4 = 4;
 /** Core ABI version v5 (M444): adds bits 22/23; M456 adds bits 24/25; M518 adds bits 26..30, caps 0x7ffffffe. */
 export const STYLE_CORE_ABI_VERSION_V5 = 5;
 /** Core ABI versions this adapter accepts: v5 only (S5-7b, M484). */
@@ -162,7 +161,6 @@ export const STYLE_CORE_CAPABILITY = Object.freeze({
 // kept as exported historical values only; validation always uses the ABI 5
 // mask.
 export const STYLE_CORE_KNOWN_CAPABILITIES = 0x7ffffffe;
-export const STYLE_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
 export const STYLE_CORE_KNOWN_CAPABILITIES_V5 = 0x7ffffffe;
 
 const APR1_ERROR = Object.freeze({
