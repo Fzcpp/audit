@@ -1709,10 +1709,51 @@ const NORMALIZE_STYLE_V2_SIDEFORM_CACHE_MAX = 1024;
 // row content, refBox and gradientRegistrySize; a hit is only accepted after
 // a full content compare against the stored snapshots (word snapshot, every
 // referenced side-row snapshot, resolved pool/interner values, refBox and
-// gradientRegistrySize). Entries hold copied snapshots only, never live row
-// or table references.
+// gradientRegistrySize). Entries hold copied snapshots; additionally, rows and
+// table rows that were already deeply frozen plain data graphs at store time
+// keep their object reference, so a lookup seeing the same frozen reference
+// may skip the snapshot deep compare for that row (frozen content cannot
+// change in place; anything else still goes through v2SideValueSnapshotEqual).
 const NORMALIZE_STYLE_V2_SIDEFORM_CACHE = new Map();
 const V2_SIDE_SNAPSHOT_UNSUPPORTED = Symbol('v2SideSnapshotUnsupported');
+
+// Positive-only memo for deeply frozen plain data graphs: a frozen plain-only
+// object/array tree has immutable content, so the same object reference later
+// proves content equality without a snapshot deep compare.
+const DEEP_FROZEN_DATA_GRAPH = new WeakSet();
+
+function isDeeplyFrozenDataGraphOnce(value, trail) {
+  if (value === null || typeof value !== 'object') return typeof value !== 'function';
+  if (DEEP_FROZEN_DATA_GRAPH.has(value)) return true;
+  if (!Object.isFrozen(value)) return false;
+  if (ArrayBuffer.isView(value)) return false;
+  if (!Array.isArray(value)) {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return false;
+  }
+  if (trail.has(value)) return true;
+  trail.add(value);
+  try {
+    const keys = Reflect.ownKeys(value);
+    for (let i = 0; i < keys.length; i += 1) {
+      const desc = Object.getOwnPropertyDescriptor(value, keys[i]);
+      if (desc === undefined || !('value' in desc)) return false;
+      if (desc.get !== undefined || desc.set !== undefined) return false;
+      if (!isDeeplyFrozenDataGraphOnce(desc.value, trail)) return false;
+    }
+    return true;
+  } finally {
+    trail.delete(value);
+  }
+}
+
+function isDeeplyFrozenDataGraph(value) {
+  if (value === null || typeof value !== 'object') return false;
+  if (DEEP_FROZEN_DATA_GRAPH.has(value)) return true;
+  if (!isDeeplyFrozenDataGraphOnce(value, new Set())) return false;
+  DEEP_FROZEN_DATA_GRAPH.add(value);
+  return true;
+}
 
 // `stack` holds the ancestor chain indexed by depth (depth is capped at 32),
 // so cycle detection needs no per-node Set add/delete churn.
@@ -1848,7 +1889,10 @@ function v2SideFormCacheLookup(key, words, tables, refBox, gradLen) {
       continue;
     }
     if (snapshot === null) return undefined;
-    if (!v2SideValueSnapshotEqual(tables[kind][id - 1], snapshot, 0)) return undefined;
+    const currentRow = tables[kind][id - 1];
+    const rowRef = entry.rowRefs[i];
+    if (!(rowRef !== null && rowRef === currentRow && isDeeplyFrozenDataGraph(currentRow))
+      && !v2SideValueSnapshotEqual(currentRow, snapshot, 0)) return undefined;
   }
   for (let i = 0; i < entry.deps.length; i += 1) {
     const dep = entry.deps[i];
@@ -1857,7 +1901,8 @@ function v2SideFormCacheLookup(key, words, tables, refBox, gradLen) {
     } else if (dep.type === 'tableRow') {
       const table = tables ? tables[dep.bucket] : null;
       const current = Array.isArray(table) ? table[dep.index] : undefined;
-      if (!v2SideValueSnapshotEqual(current, dep.snapshot, 0)) return undefined;
+      if (!(dep.ref !== undefined && dep.ref === current && isDeeplyFrozenDataGraph(current))
+        && !v2SideValueSnapshotEqual(current, dep.snapshot, 0)) return undefined;
     }
   }
   return entry;
@@ -1866,10 +1911,12 @@ function v2SideFormCacheLookup(key, words, tables, refBox, gradLen) {
 function v2SideFormCacheStore(key, words, rows, tables, refBox, gradLen, deps, style) {
   const ids = new Array(SIDE_TABLE_KIND.length);
   const rowSnapshots = new Array(SIDE_TABLE_KIND.length);
+  const rowRefs = new Array(SIDE_TABLE_KIND.length);
   const stack = [];
   for (let i = 0; i < SIDE_TABLE_KIND.length; i += 1) {
     const state = rows[SIDE_TABLE_KIND[i]];
     ids[i] = state.id;
+    rowRefs[i] = null;
     if (state.row === null) {
       rowSnapshots[i] = null;
       continue;
@@ -1877,6 +1924,7 @@ function v2SideFormCacheStore(key, words, rows, tables, refBox, gradLen, deps, s
     const snapshot = v2SideValueSnapshot(state.row, 0, stack);
     if (snapshot === V2_SIDE_SNAPSHOT_UNSUPPORTED) return false;
     rowSnapshots[i] = snapshot;
+    if (isDeeplyFrozenDataGraph(state.row)) rowRefs[i] = state.row;
   }
   const depEntries = [];
   for (let i = 0; i < deps.length; i += 1) {
@@ -1894,7 +1942,9 @@ function v2SideFormCacheStore(key, words, rows, tables, refBox, gradLen, deps, s
     const current = Array.isArray(table) ? table[dep.index] : undefined;
     const snapshot = v2SideValueSnapshot(current, 0, stack);
     if (snapshot === V2_SIDE_SNAPSHOT_UNSUPPORTED) return false;
-    depEntries.push({ type: 'tableRow', bucket: dep.bucket, index: dep.index, snapshot });
+    const depEntry = { type: 'tableRow', bucket: dep.bucket, index: dep.index, snapshot };
+    if (isDeeplyFrozenDataGraph(current)) depEntry.ref = current;
+    depEntries.push(depEntry);
   }
   if (!NORMALIZE_STYLE_V2_SIDEFORM_CACHE.has(key)
     && NORMALIZE_STYLE_V2_SIDEFORM_CACHE.size >= NORMALIZE_STYLE_V2_SIDEFORM_CACHE_MAX) {
@@ -1904,6 +1954,7 @@ function v2SideFormCacheStore(key, words, rows, tables, refBox, gradLen, deps, s
     words: words.slice(),
     ids,
     rowSnapshots,
+    rowRefs,
     refBox,
     gradLen,
     deps: depEntries,
