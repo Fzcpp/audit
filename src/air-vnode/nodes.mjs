@@ -162,8 +162,12 @@ function linkChild(parent, child, index) {
   }
 }
 function unlinkChild(parent, child) {
-  const i = parent.childNodes.indexOf(child);
-  if (i >= 0) parent.childNodes.splice(i, 1);
+  const kids = parent.childNodes;
+  const i = kids.indexOf(child);
+  if (i >= 0) {
+    if (i === kids.length - 1) kids.pop();
+    else kids.splice(i, 1);
+  }
   child.parentNode = null;
 }
 function isAncestor(maybeAncestor, node) {
@@ -2786,23 +2790,24 @@ export class VNode {
       return;
     }
     // 同值早退：单文本子节点且内容相同 / 空节点写空串时不重建子树、不产脏位。
-    if (this.childNodes.length === 1 && this.childNodes[0].nodeType === 3 && (this.childNodes[0].data ?? '') === v) return;
-    if (this.childNodes.length === 0 && v === '') return;
+    const kids = this.childNodes;
+    const n = kids.length;
+    if (n === 1 && kids[0].nodeType === 3 && (kids[0]._data ?? '') === v) return;
+    if (n === 0 && v === '') return;
     // M14 热路径（逐帧 textContent 写）：单文本子节点仅改 _data（保节点身份，避免
     // detach+新建+attach 三趟树操作）。直写 _data 而非走 data setter，是为与旧
     // 路径脏记录形状逐位一致：旧 detach/insert 只记父节点记录（TEXT|CHILD_LIST|
     // REMOVE 合并后），setter 会额外记一条子文本 TEXT 记录（跨文档剪枝计数可观测）。
     // select 选中性算法与旧 _detachChild/_afterChildInsert 同步复刻。
-    if (this.childNodes.length === 1 && this.childNodes[0].nodeType === 3 && v !== '') {
-      this.childNodes[0]._data = v;
+    if (n === 1 && kids[0].nodeType === 3 && v !== '') {
+      kids[0]._data = v;
       const sel = (this.nodeType === 1 && this._tagLower === 'select') ? this : ancestorSelectOf(this);
       if (sel) runSelectSelectednessSetting(sel);
       this._enqueueDirty(DIRTY.TEXT | DIRTY.CHILD_LIST | DIRTY.REMOVE);
       return;
     }
     // 元素/文档/片段：替换全部子节点为单个文本节点（空串则清空）。
-    const old = [...this.childNodes];
-    for (const c of old) this._detachChild(c);
+    for (let i = kids.length - 1; i >= 0; i--) this._detachChild(kids[i]);
     if (v !== '') {
       const text = makeTextFor(this, v);
       linkChild(this, text);
@@ -2885,10 +2890,14 @@ export class VNode {
     if (doc && typeof doc._enqueueDirty === 'function') doc._enqueueDirty(this, mask);
   }
   _notifyRemovedFromTree() {
+    // 无子节点的文本/注释/片段没有 id 索引可注销：appendChild/removeChild 热
+    // 路径直接跳过文档调用，省一层方法分发与 childNodes 遍历。
+    if (this.nodeType !== 1 && this.childNodes.length === 0) return;
     const doc = this.ownerDocument;
     if (doc && typeof doc._unregisterSubtree === 'function') doc._unregisterSubtree(this);
   }
   _notifyInsertedIntoTree() {
+    if (this.nodeType !== 1 && this.childNodes.length === 0) return;
     const doc = this.ownerDocument;
     if (doc && typeof doc._registerSubtree === 'function') doc._registerSubtree(this);
   }
@@ -2910,8 +2919,13 @@ export class VNode {
     const _tpl = templateViewOf(this);
     if (_tpl) return _tpl.appendChild(node);
     if (node.nodeType === 11) {
-      const kids = [...node.childNodes];
-      for (const k of kids) this.appendChild(k);
+      // 逐个子节点搬移：按原长度上界逐个搬首节点，省掉 [...fragment.childNodes]
+      // 拷贝；每次 appendChild 仍按原顺序摘除、adopt、登记与入脏。
+      const src = node.childNodes;
+      for (let i = 0, count = src.length; i < count; i++) {
+        if (!src.length) break;
+        this.appendChild(src[0]);
+      }
       return node;
     }
     if (isAncestor(node, this)) throw new TypeError('cannot insert an ancestor into its own descendant');
@@ -2929,20 +2943,20 @@ export class VNode {
     if (_tpl) return _tpl.insertBefore(node, ref);
     if (ref === null || ref === undefined) return this.appendChild(node);
     if (node === ref) return node;
-    if (!this.childNodes.includes(ref)) throw new TypeError('reference node is not a child of this node');
+    if (this.childNodes.indexOf(ref) < 0) throw new TypeError('reference node is not a child of this node');
     if (node.nodeType === 11) {
-      const kids = [...node.childNodes];
-      for (const k of kids) this.insertBefore(k, ref);
+      const src = node.childNodes;
+      for (let i = 0, count = src.length; i < count; i++) {
+        if (!src.length) break;
+        this.insertBefore(src[0], ref);
+      }
       return node;
     }
     if (isAncestor(node, this)) throw new TypeError('cannot insert an ancestor into its own descendant');
     const targetDoc = this.nodeType === 9 ? this : this.ownerDocument;
-    const wasChild = node.parentNode === this;
     if (node.parentNode) node.parentNode._detachChild(node);
     adoptForInsert(node, targetDoc);
-    let idx = this.childNodes.indexOf(ref);
-    if (wasChild) idx = this.childNodes.indexOf(ref);
-    linkChild(this, node, idx);
+    linkChild(this, node, this.childNodes.indexOf(ref));
     if (this.nodeType === 1 && this._svgFixed === true) adoptSubtreeNamespace(node, svgChildContext(this));
     this._afterChildInsert(node);
     return node;

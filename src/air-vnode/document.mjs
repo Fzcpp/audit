@@ -65,7 +65,7 @@
  * `getQueryCoreProvider()` 返回当前 provider；provider 函数抛出的异常按
  * fail-closed 原样抛出（不回退 JS 匹配器），provider 返回 null/非对象才回退。
  */
-import { DIRTY, mergeDirtyMask } from '../air-contracts/vnode-contract.mjs';
+import { DIRTY, DIRTY_MASK, mergeDirtyMask } from '../air-contracts/vnode-contract.mjs';
 import { VNode, VElement, VText, VComment, VFragment, VCDataSection, adoptInto, formElementsOf } from './nodes.mjs';
 import { VEvent, EVENT_PHASE, installEventHandlerProperties } from './events.mjs';
 import { queryAll, queryOne, collectElements, collectMatchingElements, makeNodeList, hasAttrFastOk } from './query.mjs';
@@ -562,7 +562,11 @@ export class VirtualDocument extends VNode {
       // getElementById 命中。template 元素自身的 id 仍登记。
       if (node._tagLower === 'template') return;
     }
-    for (const c of node.childNodes || []) this._registerSubtree(c);
+    // 叶节点（文本/注释/空元素）无子树可走：appendChild/removeChild 每次都经
+    // _notifyInsertedIntoTree/_notifyRemovedFromTree 打到这里，省掉空数组分配与迭代器。
+    const kids = node.childNodes;
+    if (!kids || !kids.length) return;
+    for (let i = 0; i < kids.length; i++) this._registerSubtree(kids[i]);
   }
   _unregisterSubtree(node) {
     if (!node) return;
@@ -571,7 +575,9 @@ export class VirtualDocument extends VNode {
       if (id) this._untrackIdNode(id, node);
       if (node._tagLower === 'template') return;
     }
-    for (const c of node.childNodes || []) this._unregisterSubtree(c);
+    const kids = node.childNodes;
+    if (!kids || !kids.length) return;
+    for (let i = 0; i < kids.length; i++) this._unregisterSubtree(kids[i]);
   }
   _updateIdIndex(node, oldId, newId) {
     if (oldId && oldId !== newId) this._untrackIdNode(oldId, node);
@@ -688,11 +694,14 @@ export class VirtualDocument extends VNode {
   }
   _recordDirty(node, mask) {
     if (!node) return;
-    const m = mergeDirtyMask(0, mask | 0);
+    // 逐帧热路径：DIRTY 常量入参已是合法非负整数，内联 mergeDirtyMask 的
+    // 「裁剪到 DIRTY_MASK」语义；仅负数走原函数以保留 RangeError 契约。
+    const raw = mask | 0;
+    const m = raw < 0 ? mergeDirtyMask(0, raw) : raw & DIRTY_MASK;
     if (!m) return;
     const existing = this._dirtyIndex.get(node);
     if (existing) {
-      existing.mask = mergeDirtyMask(existing.mask, m);
+      existing.mask |= m;
     } else {
       const rec = { node, mask: m };
       this._dirtyIndex.set(node, rec);
@@ -711,7 +720,9 @@ export class VirtualDocument extends VNode {
     let removed = false;
     const walk = (n) => {
       if (this._dirtyIndex.delete(n)) removed = true;
-      for (const c of n.childNodes || []) walk(c);
+      const kids = n.childNodes;
+      if (!kids || !kids.length) return;
+      for (let i = 0; i < kids.length; i++) walk(kids[i]);
     };
     walk(node);
     if (removed) this._dirtyRecords = this._dirtyRecords.filter((r) => this._dirtyIndex.has(r.node));
@@ -719,8 +730,9 @@ export class VirtualDocument extends VNode {
   get dirtyPendingCount() { return this._dirtyRecords.length; }
   hasPendingDirty() { return this._dirtyRecords.length > 0; }
   _resolveFrameScheduler() {
-    const candidates = [this._frameScheduler, this._platform, this.defaultView];
-    for (const c of candidates) {
+    // 每条脏记录都会经 _maybeScheduleDelivery 走到这里：不分配候选数组。
+    for (let i = 0; i < 3; i++) {
+      const c = i === 0 ? this._frameScheduler : (i === 1 ? this._platform : this.defaultView);
       if (!c) continue;
       if (typeof c === 'function') return c;
       if (typeof c === 'object') {
@@ -730,10 +742,19 @@ export class VirtualDocument extends VNode {
     }
     return null;
   }
+  _hasFrameScheduler() {
+    for (let i = 0; i < 3; i++) {
+      const c = i === 0 ? this._frameScheduler : (i === 1 ? this._platform : this.defaultView);
+      if (!c) continue;
+      if (typeof c === 'function') return true;
+      if (typeof c === 'object' && (typeof c.requestFrame === 'function' || typeof c.requestAnimationFrame === 'function')) return true;
+    }
+    return false;
+  }
   _maybeScheduleDelivery() {
     if (!this._dirtySubscribers.size || this._delivering || this._deliveryScheduled || this._inScheduleCall) return;
     if (!this._dirtyRecords.length) return;
-    if (!this._resolveFrameScheduler()) return;
+    if (!this._hasFrameScheduler()) return;
     this._scheduleDelivery();
   }
   _scheduleDelivery() {
@@ -930,21 +951,48 @@ export class VirtualDocument extends VNode {
   }
   // ---- 文本聚合 ----
   get textContent() {
+    const kids = this.childNodes;
+    const n = kids.length;
+    if (n === 1) {
+      const only = kids[0];
+      const ot = only.nodeType;
+      if (ot === 3) return only._data ?? '';
+      if (ot === 1 || ot === 11 || ot === 9) return only.textContent;
+      return '';
+    }
     let out = '';
-    for (const c of this.childNodes) {
-      if (c.nodeType === 3) out += c.data ?? '';
-      else if (c.nodeType === 1 || c.nodeType === 11 || c.nodeType === 9) out += c.textContent;
+    for (let i = 0; i < n; i++) {
+      const c = kids[i];
+      const t = c.nodeType;
+      if (t === 3) out += c._data ?? '';
+      else if (t === 1 || t === 11 || t === 9) out += c.textContent;
     }
     return out;
   }
   set textContent(v) {
+    // 同值早退契约与 VNode.textContent 一致：单文本子节点同内容 / 空文档写空串
+    // 都不重建子树、不产脏位。
     const s = v == null ? '' : String(v);
-    if (this.childNodes.length === 1 && this.childNodes[0].nodeType === 3 && (this.childNodes[0].data ?? '') === s) return;
-    if (this.childNodes.length === 0 && s === '') return;
-    const old = [...this.childNodes];
-    for (const c of old) this._detachChild(c);
-    if (s) this.appendChild(this.createTextNode(s));
-    this._enqueueDirty(DIRTY.TEXT | DIRTY.CHILD_LIST);
+    const kids = this.childNodes;
+    const n = kids.length;
+    if (n === 1 && kids[0].nodeType === 3 && (kids[0]._data ?? '') === s) return;
+    if (n === 0 && s === '') return;
+    // 就地摘除全部子节点（省掉 [...childNodes] 拷贝与逐个 _detachChild 的
+    // indexOf/splice/重复入队）；id 索引注销与脏位形状与旧 detach+append 路径
+    // 逐位一致：TEXT|CHILD_LIST（有旧孩子时再并 REMOVE）。
+    for (let i = n - 1; i >= 0; i--) {
+      const c = kids[i];
+      c.parentNode = null;
+      this._unregisterSubtree(c);
+    }
+    if (n) kids.length = 0;
+    if (s) {
+      const t = new VText(s);
+      t.ownerDocument = this;
+      t.parentNode = this;
+      kids.push(t);
+    }
+    this._recordDirty(this, DIRTY.TEXT | DIRTY.CHILD_LIST | (n ? DIRTY.REMOVE : 0));
   }
   toHTML() {
     return '<!DOCTYPE html>' + (this.documentElement ? serializeNode(this.documentElement) : '');
