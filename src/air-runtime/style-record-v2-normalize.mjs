@@ -1181,7 +1181,24 @@ function formatFontFamilyToken(name) {
 }
 
 // Canonical CSS font-family list string from a list of names (or a raw CSS string).
-export function formatFontFamilyList(names) {
+const FONT_FAMILY_FORMAT_CACHE_MAX = 2048;
+// Bounded FIFO memo keyed by content: arrays are encoded as length-prefixed
+// string elements (non-strings are filtered out by the formatter anyway), so
+// mutating an array changes its key. Values are immutable strings or null.
+const FONT_FAMILY_FORMAT_CACHE = new Map();
+
+function fontFamilyFormatKey(names) {
+  if (typeof names === 'string') return `S${names}`;
+  let key = 'A';
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    if (typeof name !== 'string') continue;
+    key += `${name.length}:${name}`;
+  }
+  return key;
+}
+
+function formatFontFamilyListUncached(names) {
   if (Array.isArray(names)) {
     const list = names
       .filter((name) => typeof name === 'string' && name.trim() !== '')
@@ -1191,6 +1208,19 @@ export function formatFontFamilyList(names) {
   const parsed = parseFontFamilyList(names);
   if (!parsed || parsed.length === 0) return null;
   return parsed.map(formatFontFamilyToken).join(', ');
+}
+
+export function formatFontFamilyList(names) {
+  if (!Array.isArray(names) && typeof names !== 'string') return formatFontFamilyListUncached(names);
+  const key = fontFamilyFormatKey(names);
+  const cached = FONT_FAMILY_FORMAT_CACHE.get(key);
+  if (cached !== undefined) return cached;
+  const formatted = formatFontFamilyListUncached(names);
+  if (FONT_FAMILY_FORMAT_CACHE.size >= FONT_FAMILY_FORMAT_CACHE_MAX) {
+    FONT_FAMILY_FORMAT_CACHE.delete(FONT_FAMILY_FORMAT_CACHE.keys().next().value);
+  }
+  FONT_FAMILY_FORMAT_CACHE.set(key, formatted);
+  return formatted;
 }
 
 export function backdropBlurFromFilterChain(chain) {
