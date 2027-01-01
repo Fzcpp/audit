@@ -22,7 +22,10 @@ import {
   SHADOW_GL12_X,
   SHADOW_GL12_W,
 } from '../../src/air-render/shaders.mjs';
-import * as indexExports from '../../src/air-render/index.mjs';
+import * as shadersNs from '../../src/air-render/shaders.mjs';
+import * as batchNs from '../../src/air-render/batch.mjs';
+import * as rendererNs from '../../src/air-render/renderer.mjs';
+import * as instanceLayoutNs from '../../src/air-contracts/instance-layout.mjs';
 import {
   QUAD_ATTRIB,
   INSTANCE_ATTRIBS,
@@ -52,7 +55,7 @@ test('shaders start with #version 300 es and expose alias constants', () => {
   assert.equal(FRAGMENT_SHADER, MAIN_FRAGMENT_SHADER);
   assert.equal(INSTANCE_VERTEX_SHADER, MAIN_VERTEX_SHADER);
   assert.equal(INSTANCE_FRAGMENT_SHADER, MAIN_FRAGMENT_SHADER);
-  assert.equal(indexExports.MAIN_VERTEX_SHADER, MAIN_VERTEX_SHADER);
+  assert.equal(shadersNs.MAIN_VERTEX_SHADER, MAIN_VERTEX_SHADER);
 });
 
 test('vertex shader layout(location) matches QUAD_ATTRIB and INSTANCE_ATTRIBS exactly', () => {
@@ -203,7 +206,7 @@ test('uniforms and constants for gradTable 1D layout and texture units are expor
 
 test('runtime source files have zero node: imports, DOM globals, eval, drive letters or bare package imports, and LF endings', () => {
   const files = readdirSync(SRC_DIR).filter((f) => f.endsWith('.mjs')).sort();
-  assert.deepEqual(files, ['batch.mjs', 'index.mjs', 'renderer.mjs', 'shaders.mjs', 'stencil-clip.mjs']);
+  assert.deepEqual(files, ['batch.mjs', 'renderer.mjs', 'shaders.mjs', 'stencil-clip.mjs']);
   const domGlobals = ['document', 'window', 'HTMLElement', 'getComputedStyle', 'elementFromPoint', 'MutationObserver', 'customElements'];
   for (const file of files) {
     const text = readFileSync(path.join(SRC_DIR, file), 'utf8');
@@ -225,18 +228,19 @@ test('runtime source files have zero node: imports, DOM globals, eval, drive let
 });
 
 test('importing air-render module has zero side effects (no GL needed) and exposes public API', () => {
-  for (const name of [
-    'createWebGL2Renderer',
-    'WebGL2InstancedRenderer',
-    'RenderBatcher',
-    'GradientTableBuilder',
-    'groupInstances',
-    'writeRenderInstance',
-    'createInstanceFields',
-    'compileShaderProgram',
-    'assertWebGL2',
-    'RENDER_KIND',
-  ]) {
-    assert.equal(typeof indexExports[name], name === 'RENDER_KIND' ? 'object' : 'function', `export ${name}`);
+  const expected = [
+    [rendererNs, 'createWebGL2Renderer', 'function'],
+    [rendererNs, 'WebGL2InstancedRenderer', 'function'],
+    [batchNs, 'RenderBatcher', 'function'],
+    [batchNs, 'GradientTableBuilder', 'function'],
+    [batchNs, 'groupInstances', 'function'],
+    [batchNs, 'writeRenderInstance', 'function'],
+    [batchNs, 'createInstanceFields', 'function'],
+    [rendererNs, 'compileShaderProgram', 'function'],
+    [rendererNs, 'assertWebGL2', 'function'],
+    [instanceLayoutNs, 'RENDER_KIND', 'object'],
+  ];
+  for (const [ns, name, type] of expected) {
+    assert.equal(typeof ns[name], type, `export ${name}`);
   }
 });

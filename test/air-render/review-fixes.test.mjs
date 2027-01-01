@@ -4,7 +4,6 @@ import { readFileSync } from 'node:fs';
 
 import { createMockGL2, fetchInstancedAttribute } from './mock-gl.mjs';
 import {
-  createWebGL2Renderer,
   RenderBatcher,
   GradientTableBuilder,
   groupInstances,
@@ -15,10 +14,15 @@ import {
   sanitizeInstanceFlags,
   unwrapTextureHandle,
   isTexturedRenderKind,
+} from '../../src/air-render/batch.mjs';
+import {
+  createWebGL2Renderer,
+  RENDER_ERROR_CODES,
+} from '../../src/air-render/renderer.mjs';
+import {
   INSTANCE_FLAGS,
   INSTANCE_FLAGS_KNOWN_MASK,
-  RENDER_ERROR_CODES,
-} from '../../src/air-render/index.mjs';
+} from '../../src/air-render/shaders.mjs';
 import {
   INSTANCE_STRIDE_FLOATS,
   INSTANCE_ATTRIBS,
