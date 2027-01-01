@@ -1487,20 +1487,29 @@ export function v2Rev2ExtrasStyleFields(decoded, tables, colors) {
   return fields;
 }
 
-const NORMALIZE_STYLE_V2_ROW_CACHE = new WeakMap();
 const NORMALIZE_STYLE_V2_CONTENT_CACHE_MAX = 1024;
+// Bounded FIFO memo for rows whose normalization reads NO side-table content:
+// keyed by an FNV-1a hash of the 128 words, one entry per hash, verified by a
+// full word-snapshot compare. Entries never hold row or table references.
 const NORMALIZE_STYLE_V2_CONTENT_CACHE = new Map();
-const NORMALIZE_STYLE_V2_POOL_BUCKETS = Object.freeze([
-  'gradients', 'images', 'resources', 'fontFamilies', 'backgroundLayers',
-]);
 
 // Callers replace top-level fields on the normalized style (clip geometry,
 // host extras, animation overrides), so a cached template is only ever handed
-// out as a fresh top-level shallow copy; nested containers are shared and must
-// be treated as read-only.
+// out as a fresh top-level shallow copy; the small numeric arrays are copied
+// per call and deeper containers are shared read-only.
 function cloneNormalizedV2Style(template) {
   const copy = { ...template };
+  if (Array.isArray(copy.bgColor)) copy.bgColor = copy.bgColor.slice();
+  if (Array.isArray(copy.color)) copy.color = copy.color.slice();
+  if (Array.isArray(copy.borderColor)) copy.borderColor = copy.borderColor.slice();
+  if (Array.isArray(copy.borderWidths)) copy.borderWidths = copy.borderWidths.slice();
+  if (Array.isArray(copy.radius)) copy.radius = copy.radius.slice();
+  if (Array.isArray(copy.paddingWidths)) copy.paddingWidths = copy.paddingWidths.slice();
   if (Array.isArray(copy.fontFamilyList)) copy.fontFamilyList = copy.fontFamilyList.slice();
+  if (Array.isArray(copy.textShadowRef)) copy.textShadowRef = copy.textShadowRef.slice();
+  if (Array.isArray(copy.fontVariantNumeric)) copy.fontVariantNumeric = copy.fontVariantNumeric.slice();
+  if (Array.isArray(copy.filter)) copy.filter = copy.filter.slice();
+  if (Array.isArray(copy.backdropFilter)) copy.backdropFilter = copy.backdropFilter.slice();
   const meta = styleV2MetaOf(template);
   if (meta) attachStyleV2Meta(copy, meta);
   return copy;
@@ -1510,56 +1519,6 @@ function v2WordsSnapshotEqual(words, snapshot) {
   for (let i = 0; i < STYLE_RECORD_V2_STRIDE_WORDS; i += 1) {
     if ((words[i] >>> 0) !== snapshot[i]) return false;
   }
-  return true;
-}
-
-function v2SideRowRefs(words, tables) {
-  if (!tables) return [];
-  const refs = [];
-  for (const kind of SIDE_TABLE_KIND) {
-    const id = words[SIDE_TABLE_REF_WORD[kind]] >>> 0;
-    if (id === 0) continue;
-    const table = tables[kind];
-    refs.push({ table: kind, index: id - 1, row: Array.isArray(table) ? table[id - 1] : undefined });
-  }
-  return refs;
-}
-
-function v2TablePoolRefs(tables) {
-  if (!tables) return [];
-  const pools = [];
-  for (const bucket of NORMALIZE_STYLE_V2_POOL_BUCKETS) {
-    const array = tables[bucket];
-    pools.push({
-      bucket,
-      array,
-      length: Array.isArray(array) ? array.length : -1,
-    });
-  }
-  return pools;
-}
-
-function v2NormalizeCacheHit(entry, words, tables, refBox) {
-  if (entry.refBox !== refBox) return false;
-  if (!v2WordsSnapshotEqual(words, entry.words)) return false;
-  if (entry.tableIndependent) return true;
-  if (entry.tables !== tables) return false;
-  if (!tables || typeof tables !== 'object') return false;
-  for (let i = 0; i < entry.sideRows.length; i += 1) {
-    const ref = entry.sideRows[i];
-    const table = tables[ref.table];
-    if (!Array.isArray(table) || table[ref.index] !== ref.row) return false;
-  }
-  for (let i = 0; i < entry.pools.length; i += 1) {
-    const pool = entry.pools[i];
-    const current = tables[pool.bucket];
-    if (current !== pool.array) return false;
-    if (pool.length >= 0 && (!Array.isArray(current) || current.length !== pool.length)) return false;
-  }
-  if (entry.familyCheck !== null
-    && v2InternerValue(tables, 'fontFamilies', entry.familyCheck.id) !== entry.familyCheck.value) return false;
-  if (entry.imageCheck !== null
-    && v2InternerValue(tables, 'resources', entry.imageCheck.id) !== entry.imageCheck.value) return false;
   return true;
 }
 
@@ -1579,31 +1538,21 @@ function v2WordsHash(words) {
 }
 
 function v2ContentCacheLookup(words) {
-  const bucket = NORMALIZE_STYLE_V2_CONTENT_CACHE.get(v2WordsHash(words));
-  if (!bucket) return undefined;
-  for (let i = 0; i < bucket.length; i += 1) {
-    if (v2WordsSnapshotEqual(words, bucket[i].words)) return bucket[i];
-  }
-  return undefined;
+  const entry = NORMALIZE_STYLE_V2_CONTENT_CACHE.get(v2WordsHash(words));
+  if (entry === undefined) return undefined;
+  return v2WordsSnapshotEqual(words, entry.words) ? entry : undefined;
 }
 
-function v2ContentCacheStore(entry) {
-  const hash = v2WordsHash(entry.words);
-  let bucket = NORMALIZE_STYLE_V2_CONTENT_CACHE.get(hash);
-  if (bucket === undefined) {
-    if (NORMALIZE_STYLE_V2_CONTENT_CACHE.size >= NORMALIZE_STYLE_V2_CONTENT_CACHE_MAX) {
-      NORMALIZE_STYLE_V2_CONTENT_CACHE.delete(NORMALIZE_STYLE_V2_CONTENT_CACHE.keys().next().value);
-    }
-    bucket = [];
-    NORMALIZE_STYLE_V2_CONTENT_CACHE.set(hash, bucket);
+function v2ContentCacheStore(words, style) {
+  const hash = v2WordsHash(words);
+  if (!NORMALIZE_STYLE_V2_CONTENT_CACHE.has(hash)
+    && NORMALIZE_STYLE_V2_CONTENT_CACHE.size >= NORMALIZE_STYLE_V2_CONTENT_CACHE_MAX) {
+    NORMALIZE_STYLE_V2_CONTENT_CACHE.delete(NORMALIZE_STYLE_V2_CONTENT_CACHE.keys().next().value);
   }
-  for (let i = 0; i < bucket.length; i += 1) {
-    if (v2WordsSnapshotEqual(entry.words, bucket[i].words)) {
-      bucket[i] = entry;
-      return;
-    }
-  }
-  bucket.push(entry);
+  NORMALIZE_STYLE_V2_CONTENT_CACHE.set(hash, {
+    words: words.slice(),
+    style: cloneNormalizedV2Style(style),
+  });
 }
 
 /**
@@ -1613,11 +1562,12 @@ function v2ContentCacheStore(entry) {
  * shapes accepted by `normalizeStyleV2Context`). Throws
  * `StyleRecordV2NormalizeError` (or the wrapped `StyleRecordV2DecodeError`
  * cause) on any invalid row, ref, table or unsupported value.
- * Results are memoized per row instance (WeakMap) after verifying the 128-word
- * snapshot, clip refBox tag, side-table container/row/pool identity and
- * resolved interner strings, plus a bounded (1024) word-content cache for rows
- * without side-table refs; callers receive a fresh top-level shallow copy
- * (nested values are shared read-only).
+ * Only rows that read no side-table content (rev0/rev1, all side ref words
+ * zero, no clip refBox tag) are memoized, in a bounded 1024-entry FIFO cache
+ * keyed by the 128-word content; every call returns a fresh top-level shallow
+ * copy (small numeric arrays copied; deeper containers shared read-only).
+ * Rows with side-table refs are always recomputed from the live tables so an
+ * in-place row/pool edit can never serve a stale style.
  */
 export function normalizeStyleRecordV2Only(v2ctxInput) {
   const ctx = normalizeStyleV2Context(v2ctxInput);
@@ -1637,27 +1587,15 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   }
   const tables = ctx.tables && typeof ctx.tables === 'object' ? ctx.tables : null;
   const refBox = getClipShapeRefBoxMeta(words);
-  const cacheable = (words[SIDE_TABLE_REF_WORD.animations] >>> 0) === 0;
-  if (cacheable) {
-    const cached = NORMALIZE_STYLE_V2_ROW_CACHE.get(words);
-    if (cached !== undefined && v2NormalizeCacheHit(cached, words, tables, refBox)) {
-      return cloneNormalizedV2Style(cached.style);
-    }
-  }
-  const schemaRevForCache = words[STYLE_V2_WORD.SCHEMA_REV] >>> 0;
-  const tableIndependent = cacheable
-    && (schemaRevForCache === STYLE_RECORD_V2_SCHEMA_REV
-      || schemaRevForCache === STYLE_RECORD_V2_SCHEMA_REV_V1)
+  const schemaRev = words[STYLE_V2_WORD.SCHEMA_REV] >>> 0;
+  const tableIndependent = (schemaRev === STYLE_RECORD_V2_SCHEMA_REV
+    || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V1)
+    && refBox === undefined
     && !v2HasSideTableRef(words);
-  if (tableIndependent && refBox === undefined) {
+  if (tableIndependent) {
     const contentEntry = v2ContentCacheLookup(words);
-    if (contentEntry !== undefined) {
-      NORMALIZE_STYLE_V2_ROW_CACHE.set(words, contentEntry);
-      return cloneNormalizedV2Style(contentEntry.style);
-    }
+    if (contentEntry !== undefined) return cloneNormalizedV2Style(contentEntry.style);
   }
-  let familyCheck = null;
-  let imageCheck = null;
 
   const rows = {};
   for (const kind of SIDE_TABLE_KIND) rows[kind] = v2SideRowOf(words, tables, kind);
@@ -1674,16 +1612,16 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     }
     expectedTransformPctFlags = flags;
   }
-  const schemaRev = words[STYLE_V2_WORD.SCHEMA_REV] >>> 0;
+  const schemaRevDecoded = words[STYLE_V2_WORD.SCHEMA_REV] >>> 0;
   let rev1;
   try {
     const decodeOptions = {};
-    if (schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V1
-      || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2
-      || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V3) {
+    if (schemaRevDecoded === STYLE_RECORD_V2_SCHEMA_REV_V1
+      || schemaRevDecoded === STYLE_RECORD_V2_SCHEMA_REV_V2
+      || schemaRevDecoded === STYLE_RECORD_V2_SCHEMA_REV_V3) {
       decodeOptions.expectedTransformPctFlags = expectedTransformPctFlags;
     }
-    if ((schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2 || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V3)
+    if ((schemaRevDecoded === STYLE_RECORD_V2_SCHEMA_REV_V2 || schemaRevDecoded === STYLE_RECORD_V2_SCHEMA_REV_V3)
       && tables && Array.isArray(tables.gradients)) {
       decodeOptions.gradientRegistrySize = tables.gradients.length;
     }
@@ -1958,7 +1896,6 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
         );
       }
       fontFamilyStrId = familyId - 1;
-      familyCheck = { id: familyId, value: familyCss };
       const familyEntry = fontFamilyListEntry(familyCss);
       if (familyEntry !== null) {
         fontFamily = familyEntry.names[0];
@@ -2139,7 +2076,6 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
         );
       }
       imageMeta = { available: true, url };
-      imageCheck = { id: resourceId, value: url };
       bgImageResId = imagesState.id - 1;
     }
   }
@@ -2244,20 +2180,6 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     image: imageMeta,
     animationStyle: animationStyleMeta,
   });
-  if (cacheable) {
-    const entry = {
-      tableIndependent,
-      words: words.slice(),
-      tables: tableIndependent ? null : tables,
-      refBox,
-      sideRows: tableIndependent ? [] : v2SideRowRefs(words, tables),
-      pools: tableIndependent ? [] : v2TablePoolRefs(tables),
-      familyCheck: tableIndependent ? null : familyCheck,
-      imageCheck: tableIndependent ? null : imageCheck,
-      style: cloneNormalizedV2Style(style),
-    };
-    NORMALIZE_STYLE_V2_ROW_CACHE.set(words, entry);
-    if (tableIndependent && refBox === undefined) v2ContentCacheStore(entry);
-  }
+  if (tableIndependent) v2ContentCacheStore(words, style);
   return style;
 }

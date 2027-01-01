@@ -11,10 +11,18 @@ import {
   STYLE_V2_WORD,
   encodeStyleRecordV2,
 } from '../../src/air-contracts/style-record-v2.mjs';
-import { SIDE_TABLE_REF_WORD, STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
+import {
+  SIDE_V2_BG_LAYER_KIND,
+  SIDE_V2_FILTER_KIND,
+  SIDE_V2_GRADIENT_KIND,
+  SIDE_V2_UNIT as SIDE_UNIT,
+  SIDE_TABLE_REF_WORD,
+  STYLE_V2_PAINT_WORD,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
 import {
   normalizeStyleRecordV2Only,
   parseFontFamilyList,
+  styleV2MetaOf,
 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 
 function f32Word(value) {
@@ -63,7 +71,7 @@ test('parseFontFamilyList cache stays correct beyond its 2048-entry bound', () =
   assert.deepEqual(parseFontFamilyList('Family 2099, serif'), ['Family 2099', 'serif']);
 });
 
-test('normalizeStyleRecordV2Only memoizes per row and returns a fresh top-level style', () => {
+test('normalizeStyleRecordV2Only memoizes side-ref-free rows and returns a fresh top-level style', () => {
   const row = baseRow();
   const first = normalizeStyleRecordV2Only({ words: row, tables: null });
   const second = normalizeStyleRecordV2Only({ words: row, tables: null });
@@ -187,6 +195,115 @@ test('normalizeStyleRecordV2Only invalidates on side-table row, pool and interne
   row[SIDE_TABLE_REF_WORD.textExtras] = 1;
   const restored = normalizeStyleRecordV2Only({ words: row, tables: nextTables });
   assert.equal(restored.fontFamily, 'Verdana');
+});
+
+test('normalizeStyleRecordV2Only invalidates when a referenced side-row field is mutated in place', () => {
+  const row = baseRow();
+  row[SIDE_TABLE_REF_WORD.textExtras] = 1;
+  const textExtras = { fontFamilyId: 1 };
+  const tables = {
+    textExtras: [textExtras],
+    fontFamilies: ['Arial, sans-serif', 'Verdana, sans-serif'],
+  };
+  const first = normalizeStyleRecordV2Only({ words: row, tables });
+  assert.equal(first.fontFamily, 'Arial');
+  assert.equal(first.fontFamilyCss, 'Arial, sans-serif');
+
+  textExtras.fontFamilyId = 2;
+  const second = normalizeStyleRecordV2Only({ words: row, tables });
+  assert.equal(second.fontFamily, 'Verdana', 'in-place textExtras.fontFamilyId change must invalidate');
+  assert.equal(second.fontFamilyCss, 'Verdana, sans-serif');
+  assert.deepEqual(second.fontFamilyList, ['Verdana', 'sans-serif']);
+
+  const cacheHit = normalizeStyleRecordV2Only({ words: row, tables });
+  assert.equal(cacheHit.fontFamily, 'Verdana', 'cache hit after the change still returns the new value');
+  assert.notEqual(cacheHit, second, 'cache hit still returns a fresh top-level object');
+});
+
+test('normalizeStyleRecordV2Only invalidates when a resources pool element is replaced at the same length', () => {
+  const row = baseRow();
+  row[SIDE_TABLE_REF_WORD.filters] = 1;
+  const tables = {
+    filters: [{ steps: [{ kind: SIDE_V2_FILTER_KIND.url, resourceId: 1 }] }],
+    resources: ['u1.png', 'u2.png'],
+  };
+  const first = normalizeStyleRecordV2Only({ words: row, tables });
+  assert.deepEqual(first.filter, [{ type: 'url', url: 'u1.png' }]);
+
+  tables.resources[0] = 'u1-changed.png';
+  const second = normalizeStyleRecordV2Only({ words: row, tables });
+  assert.deepEqual(second.filter, [{ type: 'url', url: 'u1-changed.png' }],
+    'same-length resources pool replacement must invalidate filter url');
+
+  const cacheHit = normalizeStyleRecordV2Only({ words: row, tables });
+  assert.deepEqual(cacheHit.filter, [{ type: 'url', url: 'u1-changed.png' }]);
+  assert.notEqual(cacheHit.filter, second.filter, 'filter array is copied per call');
+});
+
+test('normalizeStyleRecordV2Only invalidates when an images row object is replaced (backgroundLayers)', () => {
+  const row = baseRow();
+  row[SIDE_TABLE_REF_WORD.backgroundLayers] = 1;
+  const tables = {
+    backgroundLayers: [{ layers: [{ kind: SIDE_V2_BG_LAYER_KIND.image, imageRef: 1 }] }],
+    images: [{ resourceId: 1 }],
+    resources: ['a.png', 'b.png'],
+  };
+  const first = normalizeStyleRecordV2Only({ words: row, tables });
+  assert.deepEqual(styleV2MetaOf(first).backgroundLayers.layers, [{ type: 'url', url: 'a.png' }]);
+
+  tables.images[0] = { resourceId: 2 };
+  const second = normalizeStyleRecordV2Only({ words: row, tables });
+  assert.deepEqual(styleV2MetaOf(second).backgroundLayers.layers, [{ type: 'url', url: 'b.png' }],
+    'replaced images pool element must invalidate backgroundLayers url');
+
+  tables.images[0].resourceId = 1;
+  const third = normalizeStyleRecordV2Only({ words: row, tables });
+  assert.deepEqual(styleV2MetaOf(third).backgroundLayers.layers, [{ type: 'url', url: 'a.png' }],
+    'in-place images row field change must invalidate backgroundLayers url');
+});
+
+test('normalizeStyleRecordV2Only invalidates when a gradients pool element is replaced at the same length', () => {
+  const row = baseRow();
+  row[SIDE_TABLE_REF_WORD.backgroundLayers] = 1;
+  const gradientRow = (angle) => ({
+    kind: SIDE_V2_GRADIENT_KIND.linear,
+    angle: { unit: 1, value: angle },
+    stops: [{ color: [1, 0, 0, 1], offset: { unit: SIDE_UNIT.unset } }],
+  });
+  const tables = {
+    backgroundLayers: [{ layers: [{ kind: SIDE_V2_BG_LAYER_KIND.gradient, gradientRef: 1 }] }],
+    gradients: [gradientRow(90), gradientRow(180)],
+  };
+  const first = normalizeStyleRecordV2Only({ words: row, tables });
+  const firstLayers = styleV2MetaOf(first).backgroundLayers.layers;
+  assert.equal(firstLayers[0].type, 'gradient');
+  assert.equal(firstLayers[0].gradient.angle, 90);
+
+  tables.gradients[0] = gradientRow(45);
+  const second = normalizeStyleRecordV2Only({ words: row, tables });
+  assert.equal(styleV2MetaOf(second).backgroundLayers.layers[0].gradient.angle, 45,
+    'same-length gradients pool replacement must invalidate backgroundLayers gradient');
+
+  tables.gradients[0].angle.value = 30;
+  const third = normalizeStyleRecordV2Only({ words: row, tables });
+  assert.equal(styleV2MetaOf(third).backgroundLayers.layers[0].gradient.angle, 30,
+    'in-place gradient row field change must invalidate backgroundLayers gradient');
+});
+
+test('normalizeStyleRecordV2Only returns fresh small arrays so nested mutation cannot poison the cache', () => {
+  const row = baseRow();
+  const first = normalizeStyleRecordV2Only({ words: row, tables: null });
+  first.bgColor[0] = 0.99;
+  first.radius[0] = 77;
+  first.borderWidths[0] = 55;
+  first.paddingWidths[0] = 33;
+  const second = normalizeStyleRecordV2Only({ words: row, tables: null });
+  assert.equal(second.bgColor[0], Math.fround(0.1), 'bgColor array must be copied per call');
+  assert.equal(second.radius[0], 3, 'radius array must be copied per call');
+  assert.equal(second.borderWidths[0], 0, 'borderWidths array must be copied per call');
+  assert.equal(second.paddingWidths[0], 0, 'paddingWidths array must be copied per call');
+  assert.notEqual(second.bgColor, first.bgColor);
+  assert.notEqual(second.radius, first.radius);
 });
 
 test('normalizeStyleRecordV2Only does not cache failures and stays correct past its content-cache bound', () => {
