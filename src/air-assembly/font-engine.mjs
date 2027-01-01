@@ -177,6 +177,20 @@ function normalizeFontAssetFamilyKey(value) {
   return value.trim().replace(/^['"]|['"]$/g, '').trim().toLowerCase();
 }
 
+const GENERIC_MONOSPACE_FAMILY_KEYS = new Set(['monospace', 'ui-monospace']);
+const MONOSPACE_FAMILY_NAME_RE = /(?:^|[^a-z])(?:mono|consolas|cascadia|courier|menlo|monaco)(?:[^a-z]|$)|consol|cascadia|courier|sfmono/i;
+
+function isGenericMonospaceFamilyKey(key) {
+  return typeof key === 'string' && GENERIC_MONOSPACE_FAMILY_KEYS.has(key);
+}
+
+function isMonospaceFamilyName(value) {
+  if (typeof value !== 'string') return false;
+  const key = normalizeFontAssetFamilyKey(value);
+  if (!key) return false;
+  return isGenericMonospaceFamilyKey(key) || MONOSPACE_FAMILY_NAME_RE.test(key);
+}
+
 // Descriptor form `{ family?, asset | fontAsset | bytes }`. A FontAsset object itself always
 // carries `codePoints`/`advances`, so it is never mistaken for a descriptor.
 function unwrapFontAssetDescriptor(rawInput) {
@@ -189,9 +203,11 @@ function unwrapFontAssetDescriptor(rawInput) {
     const family = typeof rawInput.family === 'string'
       ? rawInput.family
       : (typeof rawInput.fontFamily === 'string' ? rawInput.fontFamily : undefined);
-    return { input, family };
+    const monospace = rawInput.monospace === true || rawInput.isMonospace === true
+      || rawInput.genericFamily === 'monospace';
+    return { input, family, monospace };
   }
-  return { input: rawInput, family: undefined };
+  return { input: rawInput, family: undefined, monospace: false };
 }
 
 function explicitFontAssetFamily(rawInput) {
@@ -1271,6 +1287,7 @@ export function createAssemblyFontEngine(options = {}) {
       const entry = {
         family: explicit,
         familyKey: explicit ? normalizeFontAssetFamilyKey(explicit) : null,
+        monospace: unwrapped.monospace === true || isMonospaceFamilyName(explicit),
         asset,
         bytes,
         label,
@@ -2171,6 +2188,15 @@ export function createAssemblyFontEngine(options = {}) {
           seenEntries.add(entry);
           ordered.push(entry);
         }
+        // Generic CSS family keywords match registered monospace fonts (family name or
+        // explicit monospace tag) after any literal family with that exact name.
+        if (isGenericMonospaceFamilyKey(key)) {
+          for (const entry of entries) {
+            if (entry.monospace !== true || seenEntries.has(entry)) continue;
+            seenEntries.add(entry);
+            ordered.push(entry);
+          }
+        }
       }
       if (primaryEntry && !seenEntries.has(primaryEntry)) {
         seenEntries.add(primaryEntry);
@@ -2246,9 +2272,18 @@ export function createAssemblyFontEngine(options = {}) {
       return null;
     }
 
+    function resolveEntryForCodePoint(face, codePoint) {
+      const cp = normalizeFaceCodePoint(codePoint);
+      if (cp === null) return null;
+      const { entries: candidates } = orderedCandidates(face);
+      const found = findCoveringEntry(candidates, cp);
+      return found ? found.entry : null;
+    }
+
     return {
       hasKerning: entries.some((entry) => Array.isArray(entry.asset.kernPairs) && entry.asset.kernPairs.length > 0),
       fontAssetBacked: true,
+      resolveEntryForCodePoint,
       getAdvance(face, codePoint) {
         const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
         const cp = normalizeFaceCodePoint(codePoint);
@@ -2602,23 +2637,56 @@ export function createAssemblyFontEngine(options = {}) {
         if (w > contentWidth) contentWidth = w;
         continue;
       }
-      const lineText = typeof line.text === 'string' ? line.text : '';
-      const measured = lineText === normalized && lines.length === 1
-        && glyphs.length === (Array.isArray(fullMeasure.advances) ? fullMeasure.advances.length : -1)
-        ? fullMeasure
-        : facade.measure(lineText, kernelOpts);
-      const advances = measured && Array.isArray(measured.advances) ? measured.advances : [];
-      if (advances.length !== glyphs.length) {
-        throw airAssemblyError(
-          AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-          `font-engine text layout: text-layout kernel advance count (${advances.length}) does not match glyph count (${glyphs.length})`,
-        );
+      // The kernel measures with the fixed FCF1 chain order (primary, then fallbacks). When CSS
+      // family matching resolves a glyph to a different FontAsset than the chain head, kernel
+      // advances belong to the wrong face: keep the family-aware JS provider advances.
+      let kernelAdvancesApply = true;
+      if (fontAssetProvider && fontAssetEntries.length > 1) {
+        for (let gi = 0; gi < glyphs.length; gi += 1) {
+          const glyph = glyphs[gi];
+          const cp = glyph ? glyph.codePoint : null;
+          if (!Number.isInteger(cp)) continue;
+          const jsEntry = fontAssetProvider.resolveEntryForCodePoint(font, cp);
+          let chainEntry = null;
+          for (let ei = 0; ei < fontAssetEntries.length; ei += 1) {
+            const candidate = fontAssetEntries[ei];
+            const advance = advanceForCodePoint(candidate.asset, cp);
+            if (typeof advance !== 'number' || !Number.isFinite(advance)) continue;
+            const coverage = candidate.asset.coverageIntervals;
+            if (Array.isArray(coverage) && coverage.length > 0 && !codePointInIntervals(coverage, cp)) continue;
+            chainEntry = candidate;
+            break;
+          }
+          if (jsEntry !== chainEntry) {
+            kernelAdvancesApply = false;
+            break;
+          }
+        }
       }
       let sum = 0;
-      for (let gi = 0; gi < advances.length; gi += 1) {
-        const advance = Number.isFinite(advances[gi]) ? advances[gi] : 0;
-        glyphs[gi].advancePx = advance;
-        sum += advance;
+      if (kernelAdvancesApply) {
+        const lineText = typeof line.text === 'string' ? line.text : '';
+        const measured = lineText === normalized && lines.length === 1
+          && glyphs.length === (Array.isArray(fullMeasure.advances) ? fullMeasure.advances.length : -1)
+          ? fullMeasure
+          : facade.measure(lineText, kernelOpts);
+        const advances = measured && Array.isArray(measured.advances) ? measured.advances : [];
+        if (advances.length !== glyphs.length) {
+          throw airAssemblyError(
+            AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+            `font-engine text layout: text-layout kernel advance count (${advances.length}) does not match glyph count (${glyphs.length})`,
+          );
+        }
+        for (let gi = 0; gi < advances.length; gi += 1) {
+          const advance = Number.isFinite(advances[gi]) ? advances[gi] : 0;
+          glyphs[gi].advancePx = advance;
+          sum += advance;
+        }
+      } else {
+        for (let gi = 0; gi < glyphs.length; gi += 1) {
+          const advance = glyphs[gi] && Number.isFinite(glyphs[gi].advancePx) ? glyphs[gi].advancePx : 0;
+          sum += advance;
+        }
       }
       line.width = sum;
       lineWidths[li] = sum;
