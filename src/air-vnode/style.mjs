@@ -209,6 +209,9 @@ const SHORTHAND_LONGHAND_MAP = Object.freeze({
   borderBottom: ['borderBottomWidth', 'borderBottomStyle', 'borderBottomColor'],
   borderLeft: ['borderLeftWidth', 'borderLeftStyle', 'borderLeftColor'],
 });
+const SHORTHAND_LONGHAND_SETS = new Map(
+  Object.keys(SHORTHAND_LONGHAND_MAP).map((k) => [k, new Set(SHORTHAND_LONGHAND_MAP[k])]),
+);
 function longhandsOfShorthand(camelName) {
   return Object.prototype.hasOwnProperty.call(SHORTHAND_LONGHAND_MAP, camelName)
     ? SHORTHAND_LONGHAND_MAP[camelName]
@@ -275,92 +278,181 @@ function entriesEqual(a, b) {
   return true;
 }
 
+/** 线性按名查找条目下标（无回调闭包）；未命中返回 -1。 */
+function findEntryIndex(entries, name) {
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i][0] === name) return i;
+  }
+  return -1;
+}
+/** 移除下标处单条（保持其余顺序，原地移位，不分配新数组）。 */
+function removeEntryAt(entries, idx) {
+  for (let i = idx; i < entries.length - 1; i++) entries[i] = entries[i + 1];
+  entries.length -= 1;
+}
+/**
+ * 原地压缩移除匹配条目（`name === camelName`（camelName 为 null 时跳过）或命中 shorthand
+ * 长手集合）；有变化返回 true。保持其余条目相对顺序，不分配新数组。
+ */
+function removeMatchingEntries(entries, camelName, longhandSet) {
+  const len = entries.length;
+  let m = 0;
+  for (let i = 0; i < len; i++) {
+    const e = entries[i];
+    const name = e[0];
+    if ((camelName !== null && name === camelName) || (longhandSet !== undefined && longhandSet.has(name))) continue;
+    if (m !== i) entries[m] = e;
+    m++;
+  }
+  if (m === len) return false;
+  entries.length = m;
+  return true;
+}
+function isAllDigits(s) {
+  const len = s.length;
+  if (len === 0) return false;
+  for (let i = 0; i < len; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return true;
+}
+function isCanonicalIndex(s) {
+  const len = s.length;
+  if (len === 0) return false;
+  const first = s.charCodeAt(0);
+  if (first < 48 || first > 57) return false;
+  if (first === 48) return len === 1;
+  for (let i = 1; i < len; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return true;
+}
+/** 实例方法读取的绑定结果按声明实例缓存（WeakMap 键为声明目标，随实例回收）；own 函数属性不缓存。 */
+const BOUND_METHOD_CACHE = new WeakMap();
+function boundMethodFor(target, prop, fn) {
+  if (Object.prototype.hasOwnProperty.call(target, prop)) return fn.bind(target);
+  let methods = BOUND_METHOD_CACHE.get(target);
+  if (methods === undefined) {
+    methods = new Map();
+    BOUND_METHOD_CACHE.set(target, methods);
+  }
+  let bound = methods.get(prop);
+  if (bound === undefined) {
+    bound = fn.bind(target);
+    methods.set(prop, bound);
+  }
+  return bound;
+}
+function uniqueEntryNames(entries) {
+  const len = entries.length;
+  const keys = new Array(len);
+  let count = 0;
+  for (let i = 0; i < len; i++) {
+    const name = entries[i][0];
+    let seen = false;
+    for (let j = 0; j < count; j++) {
+      if (keys[j] === name) { seen = true; break; }
+    }
+    if (!seen) keys[count++] = name;
+  }
+  if (count !== len) keys.length = count;
+  return keys;
+}
+/**
+ * 模块级 Proxy handler（所有声明共享同一 handler 对象，避免每次构造新建 trap 闭包）。
+ * target 恒为原始 VStyleDeclaration 实例。
+ */
+const STYLE_PROXY_HANDLER = {
+  get(target, prop) {
+    if (typeof prop !== 'string') return Reflect.get(target, prop, target);
+    if (prop === 'cssText') return serializeEntriesForCssText(target._entries);
+    if (prop === 'length') return target._entries.length;
+    if (isAllDigits(prop)) {
+      const e = target._entries[Number(prop)];
+      return e ? styleNameToKebab(e[0]) : '';
+    }
+    const camel = canonicalStyleName(prop);
+    const idx = findEntryIndex(target._entries, camel);
+    if (idx >= 0) return target._entries[idx][1];
+    const synth = target._synthesizeShorthand(camel);
+    if (synth !== null) return synth;
+    if (prop in target) {
+      const v = target[prop];
+      return typeof v === 'function' ? boundMethodFor(target, prop, v) : v;
+    }
+    return '';
+  },
+  set(target, prop, value) {
+    if (prop === 'cssText') {
+      target._applyCssText(value);
+      return true;
+    }
+    if (typeof prop === 'string' && !prop.startsWith('_')) {
+      const camel = canonicalStyleName(prop);
+      if (camel === 'length') return true;
+      if (camel !== '') target._setProp(camel, String(value == null ? '' : value), '');
+      return true;
+    }
+    return Reflect.set(target, prop, value, target);
+  },
+  deleteProperty(target, prop) {
+    if (typeof prop === 'string') {
+      const camel = canonicalStyleName(prop);
+      const longhands = longhandsOfShorthand(camel);
+      const set = longhands === undefined ? undefined : SHORTHAND_LONGHAND_SETS.get(camel);
+      const changed = removeMatchingEntries(target._entries, camel, set);
+      if (changed && target._onChange) target._onChange();
+      return true;
+    }
+    return Reflect.deleteProperty(target, prop);
+  },
+  has(target, prop) {
+    if (typeof prop !== 'string') return Reflect.has(target, prop);
+    if (prop === 'cssText') return true;
+    if (isCanonicalIndex(prop)) return Number(prop) < target._entries.length;
+    const camel = canonicalStyleName(prop);
+    if (findEntryIndex(target._entries, camel) >= 0) return true;
+    if (target._synthesizeShorthand(camel) !== null) return true;
+    return prop in target;
+  },
+  ownKeys(target) {
+    return uniqueEntryNames(target._entries);
+  },
+  getOwnPropertyDescriptor(target, prop) {
+    if (typeof prop === 'string') {
+      const camel = canonicalStyleName(prop);
+      const idx = findEntryIndex(target._entries, camel);
+      if (idx >= 0) {
+        return { value: target._entries[idx][1], writable: true, enumerable: true, configurable: true };
+      }
+      const synth = target._synthesizeShorthand(camel);
+      if (synth !== null) return { value: synth, writable: true, enumerable: true, configurable: true };
+      if (prop === 'cssText') return { value: serializeEntriesForCssText(target._entries), writable: true, enumerable: true, configurable: true };
+    }
+    return Reflect.getOwnPropertyDescriptor(target, prop);
+  },
+};
+
 export class VStyleDeclaration {
   constructor(onChange) {
     this._entries = []; // [camelName, value, priority]（长手条目，由内核解析/展开产生）
     this._onChange = typeof onChange === 'function' ? onChange : null;
-    return new Proxy(this, {
-      get(target, prop) {
-        if (typeof prop !== 'string') return Reflect.get(target, prop, target);
-        if (prop === 'cssText') return serializeEntriesForCssText(target._entries);
-        if (prop === 'length') return target._entries.length;
-        if (/^\d+$/.test(prop)) {
-          const e = target._entries[Number(prop)];
-          return e ? styleNameToKebab(e[0]) : '';
-        }
-        const camel = canonicalStyleName(prop);
-        const hit = target._entries.find((e) => e[0] === camel);
-        if (hit) return hit[1];
-        const synth = target._synthesizeShorthand(camel);
-        if (synth !== null) return synth;
-        if (prop in target) {
-          const v = Reflect.get(target, prop, target);
-          return typeof v === 'function' ? v.bind(target) : v;
-        }
-        return '';
-      },
-      set(target, prop, value) {
-        if (prop === 'cssText') {
-          target._applyCssText(value);
-          return true;
-        }
-        if (typeof prop === 'string' && !prop.startsWith('_')) {
-          const camel = canonicalStyleName(prop);
-          if (camel === 'length') return true;
-          if (camel !== '') target._setProp(camel, String(value == null ? '' : value), '');
-          return true;
-        }
-        return Reflect.set(target, prop, value, target);
-      },
-      deleteProperty(target, prop) {
-        if (typeof prop === 'string') {
-          const camel = canonicalStyleName(prop);
-          const longhands = longhandsOfShorthand(camel);
-          const before = target._entries.length;
-          target._entries = target._entries.filter(
-            (e) => e[0] !== camel && !(longhands && longhands.includes(e[0])),
-          );
-          if (target._entries.length !== before && target._onChange) target._onChange();
-          return true;
-        }
-        return Reflect.deleteProperty(target, prop);
-      },
-      has(target, prop) {
-        if (typeof prop !== 'string') return Reflect.has(target, prop);
-        if (prop === 'cssText') return true;
-        if (/^(0|[1-9]\d*)$/.test(prop)) return Number(prop) < target._entries.length;
-        const camel = canonicalStyleName(prop);
-        if (target._entries.some((e) => e[0] === camel)) return true;
-        if (target._synthesizeShorthand(camel) !== null) return true;
-        return prop in target;
-      },
-      ownKeys(target) {
-        const keys = target._entries.map((e) => e[0]);
-        return [...new Set(keys)];
-      },
-      getOwnPropertyDescriptor(target, prop) {
-        if (typeof prop === 'string') {
-          const camel = canonicalStyleName(prop);
-          const hit = target._entries.find((e) => e[0] === camel);
-          if (hit) return { value: hit[1], writable: true, enumerable: true, configurable: true };
-          const synth = target._synthesizeShorthand(camel);
-          if (synth !== null) return { value: synth, writable: true, enumerable: true, configurable: true };
-          if (prop === 'cssText') return { value: serializeEntriesForCssText(target._entries), writable: true, enumerable: true, configurable: true };
-        }
-        return Reflect.getOwnPropertyDescriptor(target, prop);
-      },
-    });
+    return new Proxy(this, STYLE_PROXY_HANDLER);
   }
   _synthesizeShorthand(camelName) {
     const longhands = longhandsOfShorthand(camelName);
     if (!Array.isArray(longhands)) return null;
     const values = [];
     let prio = null;
-    for (const name of longhands) {
-      const hit = this._entries.find((e) => e[0] === name);
-      if (!hit) return null;
-      if (prio === null) prio = hit[2] || '';
-      else if ((hit[2] || '') !== prio) return null;
+    for (let i = 0; i < longhands.length; i++) {
+      const at = findEntryIndex(this._entries, longhands[i]);
+      if (at < 0) return null;
+      const hit = this._entries[at];
+      const p = hit[2] || '';
+      if (prio === null) prio = p;
+      else if (p !== prio) return null;
       values.push(hit[1]);
     }
     if (camelName === 'gap') {
@@ -458,15 +550,13 @@ export class VStyleDeclaration {
     const longhands = longhandsOfShorthand(camelName);
     if (value === '') {
       if (longhands) {
-        const before = this._entries.length;
-        this._entries = this._entries.filter((e) => !longhands.includes(e[0]));
-        if (this._entries.length === before) return;
+        if (!removeMatchingEntries(this._entries, null, SHORTHAND_LONGHAND_SETS.get(camelName))) return;
         if (this._onChange) this._onChange();
         return;
       }
-      const idx = this._entries.findIndex((e) => e[0] === camelName);
+      const idx = findEntryIndex(this._entries, camelName);
       if (idx < 0) return;
-      this._entries.splice(idx, 1);
+      removeEntryAt(this._entries, idx);
       if (this._onChange) this._onChange();
       return;
     }
@@ -474,29 +564,39 @@ export class VStyleDeclaration {
     if (res.invalid) return;
     const expanded = res.entries;
     if (longhands) {
+      const longhandSet = SHORTHAND_LONGHAND_SETS.get(camelName);
+      const entries = this._entries;
+      const len = entries.length;
+      const next = new Array(len + expanded.length);
       let at = -1;
-      const rest = [];
-      for (let i = 0; i < this._entries.length; i++) {
-        const e = this._entries[i];
-        if (longhands.includes(e[0])) { if (at < 0) at = rest.length; continue; }
-        rest.push(e);
+      let m = 0;
+      for (let i = 0; i < len; i++) {
+        const e = entries[i];
+        if (longhandSet.has(e[0])) { if (at < 0) at = m; continue; }
+        next[m++] = e;
       }
-      if (at < 0) at = rest.length;
-      const next = [...rest.slice(0, at), ...expanded, ...rest.slice(at)];
-      if (entriesEqual(next, this._entries)) return;
+      if (at < 0) at = m;
+      const nextLen = m + expanded.length;
+      next.length = nextLen;
+      for (let i = nextLen - 1; i >= at + expanded.length; i--) next[i] = next[i - expanded.length];
+      for (let i = 0; i < expanded.length; i++) next[at + i] = expanded[i];
+      if (entriesEqual(next, entries)) return;
       this._entries = next;
       if (this._onChange) this._onChange();
       return;
     }
     const e = expanded[0];
     if (!e) return;
-    const idx = this._entries.findIndex((x) => x[0] === camelName);
+    const idx = findEntryIndex(this._entries, camelName);
+    const nextValue = e[1];
+    const nextPriority = e[2] || '';
     if (idx >= 0) {
       const cur = this._entries[idx];
-      if (cur[1] === e[1] && (cur[2] || '') === (e[2] || '')) return;
-      this._entries[idx] = [camelName, e[1], e[2] || ''];
+      if (cur[1] === nextValue && (cur[2] || '') === nextPriority) return;
+      cur[1] = nextValue;
+      cur[2] = nextPriority;
     } else {
-      this._entries.push([camelName, e[1], e[2] || '']);
+      this._entries.push([camelName, nextValue, nextPriority]);
     }
     if (this._onChange) this._onChange();
   }
@@ -519,7 +619,7 @@ export class VStyleDeclaration {
       const res = adapter.expandNewProperty(name, v, normalizePriority(e[2]));
       if (res.invalid) continue;
       for (const x of res.entries) {
-        const at = next.findIndex((y) => y[0] === x[0]);
+        const at = findEntryIndex(next, x[0]);
         if (at >= 0) next[at] = x; else next.push(x);
       }
     }
@@ -542,24 +642,25 @@ export class VStyleDeclaration {
   getPropertyValue(name) {
     const camel = canonicalStyleName(name);
     if (camel === '') return '';
-    const hit = this._entries.find((e) => e[0] === camel);
-    if (hit) return hit[1];
+    const idx = findEntryIndex(this._entries, camel);
+    if (idx >= 0) return this._entries[idx][1];
     const synth = this._synthesizeShorthand(camel);
     return synth === null ? '' : synth;
   }
   getPropertyPriority(name) {
     const camel = canonicalStyleName(name);
     if (camel === '') return '';
-    const hit = this._entries.find((e) => e[0] === camel);
-    if (hit) return hit[2];
+    const idx = findEntryIndex(this._entries, camel);
+    if (idx >= 0) return this._entries[idx][2];
     const longhands = longhandsOfShorthand(camel);
     if (longhands) {
       let prio = null;
-      for (const lh of longhands) {
-        const e = this._entries.find((x) => x[0] === lh);
-        if (!e) return '';
-        if (prio === null) prio = e[2] || '';
-        else if ((e[2] || '') !== prio) return '';
+      for (let i = 0; i < longhands.length; i++) {
+        const at = findEntryIndex(this._entries, longhands[i]);
+        if (at < 0) return '';
+        const p = this._entries[at][2] || '';
+        if (prio === null) prio = p;
+        else if (p !== prio) return '';
       }
       return prio || '';
     }
@@ -571,15 +672,13 @@ export class VStyleDeclaration {
     const longhands = longhandsOfShorthand(camel);
     if (longhands) {
       const old = this.getPropertyValue(camel);
-      const before = this._entries.length;
-      this._entries = this._entries.filter((e) => e[0] !== camel && !longhands.includes(e[0]));
-      if (this._entries.length !== before && this._onChange) this._onChange();
+      if (removeMatchingEntries(this._entries, camel, SHORTHAND_LONGHAND_SETS.get(camel)) && this._onChange) this._onChange();
       return old;
     }
-    const idx = this._entries.findIndex((e) => e[0] === camel);
+    const idx = findEntryIndex(this._entries, camel);
     if (idx < 0) return '';
     const old = this._entries[idx][1];
-    this._entries.splice(idx, 1);
+    removeEntryAt(this._entries, idx);
     if (this._onChange) this._onChange();
     return old;
   }
