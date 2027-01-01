@@ -1146,3 +1146,23 @@ test('字体栈：真实 Windows 系统字体组合（msyh + seguisym）覆盖�
     assert.equal(codePointInIntervals(fallbackDecoded.coverageIntervals, cp), true, `回退字体 U+${cp.toString(16)} 必须在自身覆盖区间内`);
   }
 });
+
+test('M816 adapter bundle memo tracks imported sub-module content changes in-process', (t) => {
+  const { gamesRoot, engineRoot, outRoot } = makeEnv(t);
+  const helperAbs = path.join(engineRoot, 'src', 'm816-memo-probe.mjs');
+  writeText(helperAbs, "export const M816_PROBE = 'M816_SUB_ALPHA';\n");
+  const entryAbs = path.join(engineRoot, ...ADAPTER_RUNTIME_REL.split('/'));
+  writeText(entryAbs, "import { M816_PROBE } from '../../../src/m816-memo-probe.mjs';\nexport async function bootAirAdapter() { return M816_PROBE; }\n");
+
+  const outA = path.join(outRoot, 'memo-run-a');
+  buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot, outRoot: outA, entryArg: 'index.html' });
+  const bundleA = readText(path.join(outA, '__engine', 'air-adapter.bundle.mjs'));
+  assert.equal(bundleA.includes('M816_SUB_ALPHA'), true, 'first bundle embeds initial sub-module value');
+
+  writeText(helperAbs, "export const M816_PROBE = 'M816_SUB_BETA';\n");
+  const outB = path.join(outRoot, 'memo-run-b');
+  buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot, outRoot: outB, entryArg: 'index.html' });
+  const bundleB = readText(path.join(outB, '__engine', 'air-adapter.bundle.mjs'));
+  assert.equal(bundleB.includes('M816_SUB_BETA'), true, 'edited sub-module value embedded on rebuild');
+  assert.equal(bundleA === bundleB, false, 'sub-module-only edit must not hit stale in-process memo');
+});

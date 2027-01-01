@@ -26,7 +26,6 @@
 
 import crypto from 'node:crypto';
 import { bundleEngine } from '../wx-build/engine-bundle.mjs';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -56,9 +55,9 @@ const ADAPTER_BUNDLE_REL = ADAPTER_BUNDLE_FILENAME;
 const ADAPTER_BUNDLE_MEMO = new Map();
 
 function adapterModuleGraphHash(entryAbs, engineDirAbs) {
-  const hash = createHash('sha256');
+  const hash = crypto.createHash('sha256');
   const rootPrefix = path.resolve(engineDirAbs) + path.sep;
-  const specRes = [/froms*['"]([^'"]{1,300})['"]/g, /imports*(s*['"]([^'"]{1,300})['"]s*)/g, /imports*['"]([^'"]{1,300})['"]/g];
+  const specRes = [/from\s*['"]([^'"]{1,300})['"]/g, /import\s*\(\s*['"]([^'"]{1,300})['"]\s*\)/g, /import\s*['"]([^'"]{1,300})['"]/g];
   const seen = new Set();
   const queue = [entryAbs];
   seen.add(entryAbs);
@@ -94,9 +93,7 @@ function adapterModuleGraphHash(entryAbs, engineDirAbs) {
 
 function buildBrowserAdapterBundleCode(engineDirAbs) {
   const entryAbs = path.resolve(engineDirAbs, ...ADAPTER_RUNTIME_REL.split('/'));
-  const __ht0 = Date.now();
   const memoKey = adapterModuleGraphHash(entryAbs, engineDirAbs);
-  if (process.env.AUDIT_DEBUG_BUNDLE_HASH === '1') console.log('GRAPH_HASH_MS', Date.now() - __ht0);
   const hit = ADAPTER_BUNDLE_MEMO.get(memoKey);
   if (hit !== undefined) return hit;
   const built = bundleEngine({
@@ -1005,7 +1002,7 @@ export function renderGameIndexHtml({ title, scene, backgroundColor = HOST_BODY_
     '<body>',
     '<script>',
     `window.__auditAdapter = { schema: "${ADAPTER_SCHEMA_LITERAL}", kind: "${ADAPTER_KIND_LITERAL}", ready: false, renderedText: [], error: null };`,
-    "(function(){var d=document.documentElement;d.setAttribute(\"data-air-boot\",\"1\");d.setAttribute(\"data-air-msg\",\"Audit 引擎启动中，请稍候…\");var s=document.createElement(\"style\");s.setAttribute(\"data-air-boot\",\"1\");s.textContent=\"html[data-air-boot] body::after{content:attr(data-air-msg);position:fixed;left:0;top:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;color:#e8eef8;font:600 18px/1.6 system-ui,sans-serif;letter-spacing:.06em;pointer-events:none;z-index:2147483647}\";document.head.appendChild(s);var tm=setInterval(function(){var a=window.__auditAdapter;if(a&&(a.ready===true||(a.error!==null&&a.error!==undefined))){clearInterval(tm);d.removeAttribute(\"data-air-boot\");d.removeAttribute(\"data-air-msg\");if(s.parentNode)s.parentNode.removeChild(s);}},120);})();",
+    "(function(){var d=document.documentElement;d.setAttribute(\"data-air-boot\",\"1\");d.setAttribute(\"data-air-msg\",\"Audit 引擎启动中，请稍候…\");var s=document.createElement(\"style\");s.setAttribute(\"data-air-boot\",\"1\");s.textContent=\"html[data-air-boot] body::after{content:attr(data-air-msg);position:fixed;left:0;top:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;color:#e8eef8;font:600 18px/1.6 system-ui,sans-serif;letter-spacing:.06em;pointer-events:none;z-index:2147483647}\";document.head.appendChild(s);var tk=0;var tm=setInterval(function(){tk++;var a=window.__auditAdapter;if(tk>=1200||a&&(a.ready===true||(a.error!==null&&a.error!==undefined))){clearInterval(tm);d.removeAttribute(\"data-air-boot\");d.removeAttribute(\"data-air-msg\");if(s.parentNode)s.parentNode.removeChild(s);}},120);})();",
     '</script>',
     '<script type="module">',
     `import { bootAirAdapter } from "../__engine/${runtimeRel}";`,
