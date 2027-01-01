@@ -775,6 +775,11 @@ export function createTextureManager(options = {}) {
   // Explicitly selects TEXTURE0 + targetUnit, runs fn while that unit is active,
   // and restores the actual previously active unit on success and on exception.
   function withActiveUnit(targetUnit, fn) {
+    // Query the active unit first: readActiveTextureEnum() seeds the shared GL
+    // state tracker, which wraps gl.activeTexture in place. Resolving the
+    // method afterwards keeps every switch tracked, so readBoundHandleOnActiveUnit
+    // sees the unit this call actually selected instead of the stale seed unit.
+    const queried = readActiveTextureEnum();
     const activeTextureFn = glMethod('activeTexture');
     if (typeof activeTextureFn !== 'function') {
       if (targetUnit !== 0) {
@@ -787,7 +792,6 @@ export function createTextureManager(options = {}) {
       }
       return fn();
     }
-    const queried = readActiveTextureEnum();
     const restoreEnum = queried !== null ? queried : lastKnownActiveEnum;
     const targetEnum = TEXTURE0 + targetUnit;
     // A throwing switch to the target unit propagates with no state
