@@ -1,8 +1,10 @@
 /**
  * M203 parity gate: Rust `audit-anim-kernel` (`air_anim_*` wasm artifact)
- * vs the production JS animation/transition oracle in
- * `src/air-runtime/render-plan.mjs` (`sampleAnimatedStyle`,
- * `createTransitionRegistry`) and `src/transition/easing.mjs`.
+ * vs the JS animation/transition oracle in `./oracle.mjs`, which runs the
+ * production `sampleAnimatedStyle` / `createTransitionRegistryOracle` code
+ * from `src/air-runtime/render-plan-anim-records.mjs`; CSS timing functions
+ * (keywords, `cubic-bezier()`, `steps()`) are evaluated through the
+ * value-core kernel adapter (`evaluateTimingFunction`).
  *
  * Every case builds a UST1 side-table doc, a KEY1 keyframes blob, StyleRecord
  * v2 rows and AnimNodeRow trees, runs `air_anim_sample`, and compares the

@@ -26,8 +26,8 @@ export const ENV_COLOR_SCHEME = 1 << 10;
 // Safe-area insets (CSS `env(safe-area-inset-*)`) change independently of the
 // viewport size: rotating a notched device can swap left/right insets without
 // a width/height change. Keep one bit per edge so invalidation stays precise.
-// The bits live in `safe-area.mjs` so `env-state` and `dependency-tracker`
-// share one definition; re-exported here for the existing import surface.
+// The bits live in `safe-area.mjs` as the single carrier definition that
+// `env-state` reads and re-exports here for the existing import surface.
 export {
   ENV_SAFE_AREA_INSET_TOP,
   ENV_SAFE_AREA_INSET_RIGHT,
