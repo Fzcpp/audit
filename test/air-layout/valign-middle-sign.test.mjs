@@ -2,7 +2,8 @@
 // offset relative to the shared baseline: `shared_ascent - x_height / 2 -
 // outer / 2` (M557 Chrome evidence: the previous `+ x_height / 2` pushed the
 // box down by a full x-height and inflated the line box). The M658 explicit
-// baseline contract (item bottom on the line baseline) stays unchanged.
+// baseline contract (hook baseline maps to ABI bottom, item bottom at the line
+// box bottom) stays unchanged by the middle sign fix.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import './wasm-default.mjs';
@@ -101,13 +102,16 @@ test('M535: vertical-align:middle centers the inline-block near the line midline
 
 test('M535: vertical-align:baseline contract is unaffected by the middle sign fix', () => {
   const { ib, root, res } = lineWithIb('baseline');
-  assert.equal(res.nodes.get(ib).y, 10, 'item bottom aligns with the line baseline at 20');
-  assert.equal(res.nodes.get(root).h, 20, 'baseline line box stays 20 tall');
+  // Explicit line-height 19.2px owns the line box (M739 f1a8cf47 / M852 a6eabe79);
+  // the explicit baseline maps to the ABI bottom keyword (applyVerticalAlign),
+  // so the 10px box sits at 19.2 - 10 = 9.2.
+  assert.ok(Math.abs(res.nodes.get(ib).y - 9.2) <= 1e-4, `item bottom at line box bottom 19.2 -> y 9.2, got ${res.nodes.get(ib).y}`);
+  assert.ok(Math.abs(res.nodes.get(root).h - 19.2) <= 1e-4, `baseline line box stays 19.2 tall, got ${res.nodes.get(root).h}`);
 });
 
 test('M535: undeclared vertical-align keeps top-aligned geometry', () => {
   const { ib, t, root, res } = lineWithIb(undefined);
   assert.equal(res.nodes.get(ib).y, 0);
   assert.equal(res.nodes.get(t).y, 0);
-  assert.equal(res.nodes.get(root).h, 20);
+  assert.ok(Math.abs(res.nodes.get(root).h - 19.2) <= 1e-4, `explicit line-height line box 19.2, got ${res.nodes.get(root).h}`);
 });

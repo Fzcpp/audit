@@ -1,9 +1,10 @@
 // M658: inline-block baseline / vertical-align alignment, table display
 // stub behavior, and float/clear basics.
-// Localized fix: opt-in vertical-align channel (80-word StyleRecord has no
-// slot) applied per line in block-flow inline runs; undeclared keeps the
-// pre-M658 top-aligned geometry byte-identical while an explicitly declared
-// baseline aligns the item bottom with the line baseline. DISPLAY values are
+// Localized fix: opt-in vertical-align channel applied per line in block-flow
+// inline runs; undeclared keeps legacy top-aligned geometry on the staged v2
+// path (rust-layout.mjs maps word85 0 to top; hook baseline maps to ABI bottom
+// via applyVerticalAlign), which on this fixture's explicit line-height: 19.2px
+// line box places the 10px box at y = 19.2 - 10 = 9.2. DISPLAY values are
 // v2 enum strings validated by encodeStyleRecordV2 (unknown values are rejected
 // at encode time); table-* display values degrade to BLOCK until the layoutTable
 // mission.
@@ -16,6 +17,14 @@ import { createRustLayout } from '../../src/air-layout/rust-layout.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 
 const defaultEngine = createRustLayout();
+
+const EPS = 1e-4;
+function close(actual, expected, msg) {
+  assert.ok(
+    Number.isFinite(actual) && Math.abs(actual - expected) <= EPS,
+    `${msg}: expected ${expected} (+/-${EPS}), got ${actual}`,
+  );
+}
 
 const STYLE_DEFAULTS = Object.freeze({
   display: 'block', position: 'static', boxSizing: 'content-box',
@@ -97,17 +106,25 @@ function lineWithIb(va) {
   return { t, ib, root, res };
 }
 
-test('M658: undeclared vertical-align keeps top-aligned geometry (baseline default)', () => {
+test('M658: undeclared vertical-align keeps legacy top-aligned geometry', () => {
+  // CSS initial vertical-align is baseline, but the staged v2 path normalizes
+  // word85 == 0 to top (rust-layout.mjs rows loop, historical default; same as
+  // inline-text-baseline.test.mjs). The line box is the explicit container
+  // line-height 19.2px (M739 f1a8cf47 / M852 a6eabe79), not the 20px stub measure.
   const { t, ib, root, res } = lineWithIb(undefined);
   assert.equal(res.nodes.get(ib).y, 0);
   assert.equal(res.nodes.get(t).y, 0);
-  assert.equal(res.nodes.get(root).h, 20);
+  close(res.nodes.get(root).h, 19.2, 'root line box');
 });
 
-test('M658: explicit baseline aligns the item bottom with the line baseline', () => {
+test('M658: explicit baseline aligns the item bottom with the line box bottom (hook baseline -> ABI bottom)', () => {
   const { ib, res } = lineWithIb('baseline');
-  // line baseline = tallest text bottom = 20; box height 10 → y = 20 - 10 = 10
-  assert.equal(res.nodes.get(ib).y, 10);
+  // Explicit line-height 19.2px owns the line box (M739 f1a8cf47 / M852 a6eabe79):
+  // strut half-leading (19.2 - 16) / 2 = 1.6 -> ascent 1.6 + 0.8 * 16 = 14.4,
+  // descent 4.8. The hook baseline maps to the ABI bottom keyword
+  // (applyVerticalAlign), so box y = 19.2 - 10 = 9.2 (was 10 when the 20px stub
+  // measure owned the line box).
+  close(res.nodes.get(ib).y, 9.2, 'baseline box bottom on 19.2 line bottom');
 });
 
 test('M658: explicit baseline with top-only text sibling keeps the text at y 0', () => {
@@ -115,7 +132,7 @@ test('M658: explicit baseline with top-only text sibling keeps the text at y 0',
   assert.equal(res.nodes.get(t).y, 0);
 });
 
-test('M658: explicit baseline before the text still aligns to the text bottom', () => {
+test('M658: explicit baseline before the text still aligns to the line box bottom', () => {
   const m = charMeasurer(10, 20);
   const ib = el({ display: 'inline-block', width: 30, height: 10 });
   const t = text('hi');
@@ -124,7 +141,8 @@ test('M658: explicit baseline before the text still aligns to the text bottom', 
     measureTextRun: m,
     getVerticalAlign: (n) => (n === ib ? 'baseline' : undefined),
   });
-  assert.equal(res.nodes.get(ib).y, 10);
+  // Same 19.2px line box: bottom placement 19.2 - 10 = 9.2.
+  close(res.nodes.get(ib).y, 9.2, 'baseline before text');
   assert.equal(res.nodes.get(t).y, 0);
 });
 
@@ -145,11 +163,11 @@ test('M658: explicit baseline via node and style string fields aligns like the h
   const t = text('hi');
   const viaNode = el({ display: 'inline-block', width: 30, height: 10 }, [], { verticalAlign: 'baseline' });
   const r1 = layout(el({ width: 800 }, [t, viaNode]), { measureTextRun: m });
-  assert.equal(r1.nodes.get(viaNode).y, 10);
+  close(r1.nodes.get(viaNode).y, 9.2, 'via node verticalAlign');
 
   const viaStyle = el({ display: 'inline-block', width: 30, height: 10 }, [], { style: { verticalAlign: 'baseline' } });
   const r2 = layout(el({ width: 800 }, [text('hi'), viaStyle]), { measureTextRun: charMeasurer(10, 20) });
-  assert.equal(r2.nodes.get(viaStyle).y, 10);
+  close(r2.nodes.get(viaStyle).y, 9.2, 'via style.verticalAlign');
 });
 
 test('M658: explicit baseline settles per wrapped line', () => {
@@ -163,10 +181,10 @@ test('M658: explicit baseline settles per wrapped line', () => {
     measureTextRun: m,
     getVerticalAlign: (n) => (n === ib1 || n === ib2 ? 'baseline' : undefined),
   });
-  // line 1: text 20 tall + box at baseline → y = 20 - 10 = 10; line 2 starts
-  // at y = 20 with the same relative offset → y = 20 + (20 - 10) = 30
-  assert.equal(res.nodes.get(ib1).y, 10);
-  assert.equal(res.nodes.get(ib2).y, 30);
+  // Each wrapped line is 19.2px tall; per-line bottom offset is 19.2 - 10 = 9.2,
+  // so line 2 starts at 19.2 and ib2 y = 19.2 + 9.2 = 28.4.
+  close(res.nodes.get(ib1).y, 9.2, 'line 1 wrapped baseline');
+  close(res.nodes.get(ib2).y, 28.4, 'line 2 wrapped baseline');
 });
 
 test('M658: explicit baseline on a text item raises it to the tallest text bottom', () => {
@@ -191,7 +209,8 @@ test('M658: vertical-align top aligns to the line top', () => {
 
 test('M658: vertical-align bottom aligns to the line bottom', () => {
   const { ib, res } = lineWithIb('bottom');
-  assert.equal(res.nodes.get(ib).y, 10);
+  // line box bottom 19.2 - box height 10 = 9.2
+  close(res.nodes.get(ib).y, 9.2, 'bottom aligned box');
 });
 
 test('M658: vertical-align text-top aligns to the tallest text top', () => {
@@ -201,17 +220,19 @@ test('M658: vertical-align text-top aligns to the tallest text top', () => {
 
 test('M658: vertical-align text-bottom aligns to the tallest text bottom', () => {
   const { ib, res } = lineWithIb('text-bottom');
-  assert.equal(res.nodes.get(ib).y, 10);
+  // text_bottom_offset = tallest text outer = 14.4 + 4.8 = 19.2 -> 19.2 - 10 = 9.2
+  close(res.nodes.get(ib).y, 9.2, 'text-bottom aligned box');
 });
 
 test('M658: unknown / keyword vertical-align values keep the legacy baseline fallback', () => {
   // Declared strings outside the keyword set and outside the numeric AIRS
-  // field 20 grammar align like 'baseline' (y = 10); non-string hook results
-  // (42, null) count as undeclared and keep y = 0. Numeric length/percentage
-  // declarations now ride the kernel vertical-align side slot (CSS raise).
+  // field 20 grammar align like legacy 'baseline', which maps to ABI bottom:
+  // y = 19.2 - 10 = 9.2 on the 19.2px explicit line box. Non-string hook results
+  // (42, null) count as undeclared and keep legacy top y = 0. Numeric
+  // length/percentage declarations ride the kernel vertical-align side slot (CSS raise).
   for (const va of ['super', 'sub', 'garbage']) {
     const { ib, res } = lineWithIb(va);
-    assert.equal(res.nodes.get(ib).y, 10, String(va));
+    close(res.nodes.get(ib).y, 9.2, String(va));
   }
   for (const va of [42, null]) {
     const { ib, res } = lineWithIb(va);
@@ -229,8 +250,10 @@ test('M658: nested inline container resolves inner alignment recursively', () =>
     measureTextRun: m,
     getVerticalAlign: (n) => (n === inner ? 'bottom' : undefined),
   });
-  assert.equal(res.nodes.get(inner).y, 10);
-  assert.equal(res.nodes.get(outer).h, 20);
+  // 19.2px explicit line box (M739 f1a8cf47 / M852 a6eabe79); hook bottom
+  // places the inner 10px box at 19.2 - 10 = 9.2 and the outer inline box is 19.2 tall.
+  close(res.nodes.get(inner).y, 9.2, 'nested inner bottom');
+  close(res.nodes.get(outer).h, 19.2, 'nested outer inline box');
 });
 
 test('M658: float/clear string fields are currently ignored (documented stub)', () => {
