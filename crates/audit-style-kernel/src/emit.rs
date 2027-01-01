@@ -214,11 +214,15 @@ fn write_layout_fields(words: &mut [u32; 128], entry: &ComputedEntry) -> Result<
     // align-items / justify-content
     let ai = legacy_enum_name(LEGACY_ALIGN, rec.read_u32(L_ALIGN_ITEMS), "align-items")?;
     words[W_ALIGN_ITEMS] = enum_keyword(V2_ALIGNMENT, ai)?;
+    if let Some(raw) = entry.effective.get("align-items") {
+        if let Some(kw) = values::parse_alignment_keyword("align-items", raw) {
+            words[W_ALIGN_ITEMS] = enum_keyword(V2_ALIGNMENT, &kw)?;
+        }
+    }
     let jc = legacy_enum_name(LEGACY_JUSTIFY, rec.read_u32(L_JUSTIFY), "justify-content")?;
     words[W_JUSTIFY_CONTENT] = enum_keyword(V2_ALIGNMENT, jc)?;
-    // gridStyle alignment words (fail-closed: keywords outside V2_ALIGNMENT
-    // such as `first baseline` / `last baseline` are non-representable and
-    // report row error 1, matching the JS emitter's RangeError).
+    // gridStyle alignment words (baseline keywords ride V2_ALIGNMENT codes
+    // 23/24; any keyword outside the table still fails closed with error 1).
     if let Some(gs) = &entry.grid_style {
         words[W_ALIGN_SELF] = enum_keyword(V2_ALIGNMENT, &gs.align_self.to_lowercase())?;
         words[W_JUSTIFY_ITEMS] = enum_keyword(V2_ALIGNMENT, &gs.justify_items.to_lowercase())?;

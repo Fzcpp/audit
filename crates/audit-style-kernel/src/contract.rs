@@ -483,6 +483,8 @@ pub const V2_ALIGNMENT: &[(&str, u32)] = &[
     ("self-end", 20),
     ("top", 21),
     ("bottom", 22),
+    ("first baseline", 23),
+    ("last baseline", 24),
 ];
 pub const V2_TEXT_ALIGN: &[(&str, u32)] = &[
     ("left", 1),

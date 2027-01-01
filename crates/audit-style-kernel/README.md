@@ -114,9 +114,11 @@ Standalone Rust prototype for the ADR-030 / M8-survey style kernel slice:
     `STYLE_V2_ENUM.verticalAlign`); numeric `vertical-align` keeps the rev1
     unit/value words 122/123 and leaves word 85 unset (keywords leave rev1
     122/123 zero, matching M117);
-  - gridStyle alignment keywords outside `V2_ALIGNMENT` (e.g.
-    `first baseline`, `last baseline`) keep the fail-closed row error 1,
-    matching the JS emitter's `RangeError` (restored in M272 r1).
+  - gridStyle alignment keywords map onto `V2_ALIGNMENT`; `first baseline` and
+    `last baseline` are emitted as the append-only codes 23 and 24, and
+    `align-items` word 68 carries the effective `align-items` keyword (so
+    baseline codes are representable there too); a keyword outside
+    `V2_ALIGNMENT` still keeps the fail-closed row error 1.
   Auto-margin flags were already representable: margin unit words
   19/21/23/25 carry `U2_AUTO` and now have an explicit JS `getMarginAuto`
   parity matrix (shorthand, inherit, initial, var(), !important, invalid and
@@ -346,9 +348,10 @@ corpus):
   range, `align-content` outside the layout-options keyword set, `aspect-ratio`
   `auto`/`a / 0`/negative/bogus, `vertical-align` `ch`/`calc()`/bogus (keyword
   `vertical-align` maps to word 85; numeric stays on rev1 words 122/123).
-  GridStyle alignment keywords outside `V2_ALIGNMENT` (`first baseline`,
-  `last baseline`) are non-representable and fail closed with row error `1`,
-  matching the JS emitter's `RangeError`;
+  GridStyle alignment keywords `first baseline` / `last baseline` map onto
+  the append-only `V2_ALIGNMENT` codes 23/24 (and `align-items` word 68
+  carries the effective `align-items` keyword); any other keyword outside
+  `V2_ALIGNMENT` still fails closed with row error `1`;
 - M309 extras-only invalid values are dropped like JS (error `0`):
   `mix-blend-mode` / `isolation` outside their keyword sets,
   `text-decoration` with unknown/duplicate tokens, and a comma-separated
@@ -414,9 +417,10 @@ follow-ups):
   `UNSUPPORTED_METHOD` stub and the view omits it. `getTableSpan` is host DOM
   data; `getSideTables` is the retired v1 table surface; `setRules` is
   construction-time (create a new resolver); keyframes remain a host sidecar.
-- gridStyle alignment keywords outside the `V2_ALIGNMENT` enum (`first
-  baseline`, `last baseline`) are non-representable and fail closed with row
-  error 1 (matching the JS emitter's `RangeError`). The JS layout-options
+- gridStyle alignment keywords `first baseline` and `last baseline` are
+  emitted as the append-only `V2_ALIGNMENT` codes 23 and 24 (`align-items`
+  word 68 also carries baseline codes from the effective declaration); a
+  keyword outside `V2_ALIGNMENT` still fails closed with row error 1. The JS layout-options
   vertical-align bypass also omits `sub` / `super` while kernel word 85
   carries all 8 layout keywords.
 - JS consumer follow-ups (historical): the legacy
@@ -1569,7 +1573,7 @@ node --test test/air-style/selector-parse-rust-parity.test.mjs test/air-vnode/qu
     flexOrder / aspectRatio / verticalAlign reconstruction); rev0/rev1
     identity and invalid/non-representable fail-closed matrix (f32-overflow
     aspect ratio error 1, out-of-i32 order unset, first/last baseline grid
-    alignment error 1); auto-margin parity vs JS `getMarginAuto`
+    alignment codes 23/24); auto-margin parity vs JS `getMarginAuto`
     across shorthand/inherit/initial/var()/!important/invalid + pseudo
     inheritance; structured getter reconstruction from existing side rows
     (shadows, animations, background layers, text style, grid style,

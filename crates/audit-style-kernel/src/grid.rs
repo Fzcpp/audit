@@ -852,6 +852,12 @@ pub fn expand_grid_template(value: &str) -> Option<Vec<(String, String)>> {
         .into_iter()
         .map(|p| trim_ws(&p).to_string())
         .collect();
+    if parts.len() == 1 && !parts[0].is_empty() && parse_grid_track_list(&parts[0], false).is_some() {
+        return Some(vec![
+            ("grid-template-rows".to_string(), parts[0].clone()),
+            ("grid-template-columns".to_string(), "none".to_string()),
+        ]);
+    }
     if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
         return None;
     }
@@ -923,6 +929,10 @@ mod tests {
         let tpl = expand_grid_template("1fr / 20px 1fr").unwrap();
         assert_eq!(tpl[0], ("grid-template-rows".to_string(), "1fr".to_string()));
         assert_eq!(tpl[1], ("grid-template-columns".to_string(), "20px 1fr".to_string()));
+        let rows_only = expand_grid_template("80px").unwrap();
+        assert_eq!(rows_only[0], ("grid-template-rows".to_string(), "80px".to_string()));
+        assert_eq!(rows_only[1], ("grid-template-columns".to_string(), "none".to_string()));
+        assert!(expand_grid_template("bogus").is_none());
         assert!(expand_grid_template("'a' 10px / 1fr").is_none());
     }
 }

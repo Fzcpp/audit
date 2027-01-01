@@ -1038,10 +1038,11 @@ pub const TYPED_STYLE_FLEX_DIRECTION_KEYWORDS: [&str; 5] = [
 pub const TYPED_STYLE_FLEX_WRAP_KEYWORDS: [&str; 4] = ["", "nowrap", "wrap", "wrap-reverse"];
 /// Box Alignment 共享枚举表（word 67..72：justify-content / align-items / align-self /
 /// align-content / justify-items / justify-self）：下标 = code，0 为未设置哨兵。
-pub const TYPED_STYLE_ALIGNMENT_KEYWORDS: [&str; 23] = [
+pub const TYPED_STYLE_ALIGNMENT_KEYWORDS: [&str; 25] = [
     "", "stretch", "flex-start", "flex-end", "center", "baseline", "start", "end", "normal", "auto",
     "space-between", "space-around", "space-evenly", "left", "right", "flow-start", "flow-end",
     "safe center", "unsafe center", "self-start", "self-end", "top", "bottom",
+    "first baseline", "last baseline",
 ];
 /// text-align 枚举表（word 79）：下标 = code，0 为未设置哨兵。
 pub const TYPED_STYLE_TEXT_ALIGN_KEYWORDS: [&str; 10] = [

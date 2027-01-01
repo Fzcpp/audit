@@ -213,6 +213,8 @@ test('M15 contract cross-check: STYLE_V2_WORD / units / enums / side refs / pain
   assert.equal(STYLE_V2_ENUM.display.block, 2);
   assert.equal(STYLE_V2_ENUM.alignment.auto, 9);
   assert.equal(STYLE_V2_ENUM.alignment.normal, 8);
+  assert.equal(STYLE_V2_ENUM.alignment['first baseline'], 23);
+  assert.equal(STYLE_V2_ENUM.alignment['last baseline'], 24);
   assert.equal(STYLE_RECORD_V2_STRIDE_WORDS, 128);
   assert.ok(CONTRACT_RS.includes('pub const W_OPACITY_VALUE: usize = 84;'));
 });
