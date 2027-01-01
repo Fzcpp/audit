@@ -1,7 +1,7 @@
 // M415 COMP-1 phase 2: abi-v9 composed filter-matrix table — for every
 // filter-state descriptor row the kernel composes the 3x3 colour matrix +
-// 3-element offset from the resolved filter step tables (same f64 math as JS
-// `filterMatrixFor` / `composeFilterMatrices`) and exposes it through
+// 3-element offset from the resolved filter step tables (CSS Filter Effects
+// color-matrix composition) and exposes it through
 // `air_render_filter_matrix_count` / `_ptr` / `_stride_floats` (stride 20 f32:
 // `[itemIndex, matrix 9, offset 3, alpha, blurPx, flags, reserved x4]`).
 // Runs against the committed unified core `crates/audit-core/dist/audit_core.wasm`
@@ -11,12 +11,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
-import { composeFilterMatrices, filterMatrixFor } from '../../src/air-composite/filters.mjs';
 import {
-  FILTER_KIND_NAME_BY_CODE,
   WASM_PATH,
   SceneBuilder,
-  buildReference,
+  decodeItemRows,
   runKernelTables,
 } from './helpers.mjs';
 
@@ -108,7 +106,7 @@ function filterStep(overrides = {}) {
 }
 
 /**
- * Convert a compact chain spec list into the JS oracle chain (`{type, value}` /
+ * Convert a compact chain spec list into the scene filter chain (`{type, value}` /
  * structured drop-shadow / url entries) and the matching UST1 filter row.
  */
 function filterPair(specs, urlId = 1) {
@@ -217,17 +215,138 @@ function readFilterMatrixRows(result) {
   return rows;
 }
 
-/** f32 vs f64 parity bound: the table stores f32 (round-to-nearest of the
- * f64 oracle); per-entry absolute tolerance 1e-6 covers the 2^-24 relative
+/** f32 vs f64 bound: the table stores f32 (round-to-nearest of the CSS-spec
+ * double math); per-entry absolute tolerance 1e-6 covers the 2^-24 relative
  * rounding plus libm vs V8 trig last-ulp differences. */
 function assertCloseArray(actual, expected, label, tolerance = 1e-6) {
   assert.equal(actual.length, expected.length, `${label}: length`);
   for (let i = 0; i < expected.length; i += 1) {
     assert.ok(
       Math.abs(actual[i] - expected[i]) <= tolerance,
-      `${label}[${i}]: kernel ${actual[i]} vs JS oracle ${expected[i]}`,
+      `${label}[${i}]: kernel ${actual[i]} vs expected ${expected[i]}`,
     );
   }
+}
+
+const LUMA_R = 0.2126;
+const LUMA_G = 0.7152;
+const LUMA_B = 0.0722;
+const COLOR_STEP_TYPES = new Set([
+  'brightness', 'contrast', 'grayscale', 'invert', 'saturate', 'sepia', 'hue-rotate',
+]);
+const FILTER_MAX_OPS = 8;
+
+/** CSS Filter Effects 6.1 per-function colour matrix (3x3 row-major) + offset. */
+function cssFilterStepMatrix(type, value) {
+  switch (type) {
+    case 'brightness': {
+      const v = Math.max(0, value);
+      return { matrix: [v, 0, 0, 0, v, 0, 0, 0, v], offset: [0, 0, 0] };
+    }
+    case 'contrast': {
+      const v = Math.max(0, value);
+      const o = 0.5 - 0.5 * v;
+      return { matrix: [v, 0, 0, 0, v, 0, 0, 0, v], offset: [o, o, o] };
+    }
+    case 'grayscale': {
+      const p = Math.min(1, Math.max(0, value));
+      const inv = 1 - p;
+      return {
+        matrix: [
+          inv + LUMA_R * p, LUMA_G * p, LUMA_B * p,
+          LUMA_R * p, inv + LUMA_G * p, LUMA_B * p,
+          LUMA_R * p, LUMA_G * p, inv + LUMA_B * p,
+        ],
+        offset: [0, 0, 0],
+      };
+    }
+    case 'invert': {
+      const p = Math.min(1, Math.max(0, value));
+      const a = 1 - 2 * p;
+      return { matrix: [a, 0, 0, 0, a, 0, 0, 0, a], offset: [p, p, p] };
+    }
+    case 'saturate': {
+      const v = Math.max(0, value);
+      const inv = 1 - v;
+      return {
+        matrix: [
+          inv * LUMA_R + v, inv * LUMA_G, inv * LUMA_B,
+          inv * LUMA_R, inv * LUMA_G + v, inv * LUMA_B,
+          inv * LUMA_R, inv * LUMA_G, inv * LUMA_B + v,
+        ],
+        offset: [0, 0, 0],
+      };
+    }
+    case 'sepia': {
+      const p = Math.min(1, Math.max(0, value));
+      const inv = 1 - p;
+      return {
+        matrix: [
+          inv + p * 0.393, p * 0.769, p * 0.189,
+          p * 0.349, inv + p * 0.686, p * 0.168,
+          p * 0.272, p * 0.534, inv + p * 0.131,
+        ],
+        offset: [0, 0, 0],
+      };
+    }
+    case 'hue-rotate': {
+      const rad = (value * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      return {
+        matrix: [
+          LUMA_R + cos * (1 - LUMA_R) - sin * LUMA_R,
+          LUMA_G - cos * LUMA_G - sin * LUMA_G,
+          LUMA_B - cos * LUMA_B + sin * (1 - LUMA_B),
+          LUMA_R - cos * LUMA_R + sin * 0.143,
+          LUMA_G + cos * (1 - LUMA_G) + sin * 0.140,
+          LUMA_B - cos * LUMA_B - sin * 0.283,
+          LUMA_R - cos * LUMA_R - sin * (1 - LUMA_R),
+          LUMA_G - cos * LUMA_G + sin * LUMA_G,
+          LUMA_B + cos * (1 - LUMA_B) + sin * LUMA_B,
+        ],
+        offset: [0, 0, 0],
+      };
+    }
+    default:
+      throw new Error(`unsupported colour filter type ${type}`);
+  }
+}
+
+/** Compose ordered steps: M' = M_step * M, o' = M_step * o + o_step. */
+function composeCssFilterSteps(steps) {
+  let matrix = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  let offset = [0, 0, 0];
+  for (const step of steps) {
+    const next = new Array(9);
+    for (let r = 0; r < 3; r += 1) {
+      for (let c = 0; c < 3; c += 1) {
+        next[r * 3 + c] =
+          step.matrix[r * 3] * matrix[c]
+          + step.matrix[r * 3 + 1] * matrix[3 + c]
+          + step.matrix[r * 3 + 2] * matrix[6 + c];
+      }
+    }
+    const nextOffset = [0, 1, 2].map(
+      (r) => step.matrix[r * 3] * offset[0]
+        + step.matrix[r * 3 + 1] * offset[1]
+        + step.matrix[r * 3 + 2] * offset[2]
+        + step.offset[r],
+    );
+    matrix = next;
+    offset = nextOffset;
+  }
+  return { matrix, offset };
+}
+
+/** Expected kernel colour-step list for a fixture chain: the colour-matrix
+ * functions in order, capped at FILTER_MAX_OPS (opacity/blur/url/drop-shadow
+ * never occupy a matrix step). */
+function expectedColorSteps(specs) {
+  return specs
+    .filter(([type]) => COLOR_STEP_TYPES.has(type))
+    .slice(0, FILTER_MAX_OPS)
+    .map(([type, value]) => ({ type, value, ...cssFilterStepMatrix(type, value) }));
 }
 
 // ---------------------------------------------------------------------------
@@ -294,10 +413,10 @@ test('abi-v9 surface: unified core export contract, 0 imports, stride 20, abi ve
 });
 
 // ---------------------------------------------------------------------------
-// Composed matrix parity against JS composeFilterMatrices / filterMatrixFor
+// Composed matrix rows match the CSS Filter Effects step composition
 // ---------------------------------------------------------------------------
 
-test('abi-v9 parity: composed filter matrix rows match JS composeFilterMatrices', () => {
+test('abi-v9: composed filter matrix rows match CSS filter step composition', () => {
   const kernel = abiV9Kernel();
   const b = new SceneBuilder({ width: 400, height: 240 });
   const cases = [
@@ -364,12 +483,47 @@ test('abi-v9 parity: composed filter matrix rows match JS composeFilterMatrices'
   const scene = b.buildJsScene();
   const result = runScene(scene, doc, kernel);
   assert.equal(result.status, STATUS_OK);
-  // The full `assertParity` instance-byte comparison is not usable on abi-v9
-  // wasm because abi-v7+ kernel-side instance expansion changes the packed
-  // instance stream for filter items relative to the JS packer; item rows are
-  // still identical, so build the JS plan reference directly.
-  const { plan } = buildReference(scene);
-  assert.equal(result.itemCount, plan.items.length, 'item count matches JS plan');
+  // Kernel item table: 7 element backgrounds + 5 filter items (cases 2
+  // identity-only and 3 url-only emit no filter item), each filter item
+  // painted immediately after its element background.
+  const items = decodeItemRows(result.items);
+  assert.equal(result.itemCount, 12, 'kernel item count');
+  assert.equal(items.length, 12);
+  const backgroundItems = items.filter((item) => item.role === 1);
+  const filterItems = items.filter((item) => item.role === 7);
+  assert.equal(backgroundItems.length, 7, '7 background items');
+  assert.equal(filterItems.length, 5, '5 filter items');
+  assert.deepEqual(
+    backgroundItems.map((item) => item.nodeId),
+    [200, 201, 202, 203, 204, 205, 206],
+    'background items in DOM paint order',
+  );
+  assert.deepEqual(
+    filterItems.map((item) => item.nodeId),
+    [200, 201, 204, 205, 206],
+    'filter items only for chains that emit filter state',
+  );
+  const filterItemIndices = items
+    .map((item, index) => (item.role === 7 ? index : -1))
+    .filter((index) => index >= 0);
+  assert.deepEqual(filterItemIndices, [1, 3, 7, 9, 11], 'filter item paint indices');
+  for (const index of filterItemIndices) {
+    assert.equal(items[index - 1].role, 1, `filter item ${index} follows its background`);
+    assert.equal(items[index - 1].nodeId, items[index].nodeId, `filter item ${index} same node`);
+    assert.deepEqual(
+      items[index].rect.map((v) => Number(v.toFixed(3))),
+      items[index - 1].rect.map((v) => Number(v.toFixed(3))),
+      `filter item ${index} rect matches background`,
+    );
+  }
+  for (const item of backgroundItems) {
+    const caseIndex = item.nodeId - 200;
+    assert.deepEqual(
+      item.rect.map((v) => Number(v.toFixed(3))),
+      [caseIndex * 55, 10, 45, 40],
+      `background item node ${item.nodeId} rect`,
+    );
+  }
 
   const states = readFilterStateRows(result);
   const stepsByItem = readFilterStepRows(result);
@@ -377,21 +531,21 @@ test('abi-v9 parity: composed filter matrix rows match JS composeFilterMatrices'
   assert.equal(matrixRows.length, states.length, 'one matrix row per filter-state row');
   assert.equal(result.filterMatrixCount, result.filterStateCount, 'matrix count == state count');
   assert.equal(result.filterMatrixStride, FILTER_MATRIX_STRIDE_FLOATS);
-
-  const jsFilterItems = [];
-  plan.items.forEach((item, index) => {
-    if (item.role === 'filter') jsFilterItems.push({ item, index });
-  });
-  assert.equal(matrixRows.length, jsFilterItems.length, 'matrix rows == JS filter items');
+  assert.equal(matrixRows.length, filterItems.length, 'matrix rows == kernel filter items');
   // 5 emitting chains (identity-only and url-only emit no filter state).
   assert.equal(matrixRows.length, 5);
+
+  // Which fixture case each filter item belongs to (nodeId - 200) and the
+  // CSS-spec expected composition for its chain.
+  const emittingCaseByItem = new Map(filterItems.map((item, i) => [filterItemIndices[i], item.nodeId - 200]));
+  assert.deepEqual([...emittingCaseByItem.values()], [0, 1, 4, 5, 6]);
 
   for (let i = 0; i < matrixRows.length; i += 1) {
     const row = matrixRows[i];
     const state = states[i];
-    const js = jsFilterItems[i];
+    const expectedItemIndex = filterItemIndices[i];
     assert.equal(row.itemIndex, state.itemIndex, `row ${i}: itemIndex mirrors state row`);
-    assert.equal(row.itemIndex, js.index, `row ${i}: itemIndex matches JS filter item`);
+    assert.equal(row.itemIndex, expectedItemIndex, `row ${i}: itemIndex matches kernel filter item`);
     assert.equal(row.flags, state.flags, `row ${i}: flags mirror state row`);
     assert.ok(Number.isInteger(row.flags), `row ${i}: flags is an integer bitfield`);
     assert.equal(row.alpha, state.alpha, `row ${i}: alpha mirrors state row`);
@@ -400,38 +554,55 @@ test('abi-v9 parity: composed filter matrix rows match JS composeFilterMatrices'
       assert.equal(v, 0, `row ${i}: reserved[${j}] must be 0`);
     }
 
-    // Oracle 1: JS composeFilterMatrices over the kernel's own step rows
-    // (same f64 math the kernel implements, from the f32 step values).
-    const stepRows = (stepsByItem.get(state.itemIndex) || [])
+    const caseIndex = emittingCaseByItem.get(row.itemIndex);
+    const expectedSteps = expectedColorSteps(cases[caseIndex].filter);
+    // Kernel step rows for this item must list exactly the expected colour
+    // steps (kind code, value) in chain order.
+    const kernelSteps = (stepsByItem.get(state.itemIndex) || [])
       .slice()
-      .sort((a, b) => a.stepIndex - b.stepIndex)
-      .map((stepRow) => {
-        const name = FILTER_KIND_NAME_BY_CODE[stepRow.kind];
-        assert.ok(name, `row ${i}: known step kind ${stepRow.kind}`);
-        const computed = filterMatrixFor(name, stepRow.value);
-        return { matrix: computed.matrix, offset: computed.offset, alpha: 1 };
-      });
-    const composedFromSteps = stepRows.length > 0
-      ? composeFilterMatrices(stepRows)
-      : { matrix: [1, 0, 0, 0, 1, 0, 0, 0, 1], offset: [0, 0, 0], alpha: 1 };
-    assertCloseArray(row.matrix, composedFromSteps.matrix, `row ${i}: matrix vs composeFilterMatrices`);
-    assertCloseArray(row.offset, composedFromSteps.offset, `row ${i}: offset vs composeFilterMatrices`);
+      .sort((a, b) => a.stepIndex - b.stepIndex);
+    assert.equal(kernelSteps.length, expectedSteps.length, `row ${i}: colour step count`);
+    expectedSteps.forEach((step, stepIndex) => {
+      assert.equal(
+        kernelSteps[stepIndex].kind,
+        FILTER_KIND[step.type],
+        `row ${i}: step ${stepIndex} kind for ${step.type}`,
+      );
+      assert.ok(
+        Math.abs(kernelSteps[stepIndex].value - step.value) <= 1e-6,
+        `row ${i}: step ${stepIndex} value ${kernelSteps[stepIndex].value} vs ${step.value}`,
+      );
+    });
 
-    // Oracle 2: the full JS render-plan filter descriptor (`filterState`
-    // colorMatrix/colorOffset from buildRenderPlan).
-    assert.ok(js.item.filterState, `row ${i}: JS filterState present`);
-    assertCloseArray(row.matrix, js.item.filterState.matrix, `row ${i}: matrix vs JS filterState`);
-    assertCloseArray(row.offset, js.item.filterState.offset, `row ${i}: offset vs JS filterState`);
-    assert.equal(row.alpha, js.item.filterState.alpha, `row ${i}: alpha vs JS filterState`);
-    assert.equal(row.blurPx, js.item.filterState.blurPx, `row ${i}: blurPx vs JS filterState`);
+    // Independent CSS Filter Effects composition of the fixture chain.
+    const composed = composeCssFilterSteps(expectedSteps);
+    assertCloseArray(row.matrix, composed.matrix, `row ${i}: matrix vs CSS spec composition`);
+    assertCloseArray(row.offset, composed.offset, `row ${i}: offset vs CSS spec composition`);
   }
+
+  // Case 0 chain (brightness .5 contrast 2 grayscale .5 invert .25 saturate 2
+  // sepia .5 hue-rotate 90, opacity .5*2 -> alpha .25, blur 2): state row.
+  assert.equal(states[0].itemIndex, 1);
+  assert.equal(states[0].stepCount, 7);
+  assert.equal(states[0].functionCount, 10);
+  assert.equal(states[0].blurPx, 2);
+  assert.equal(states[0].alpha, 0.25);
+  assert.ok((states[0].flags & FILTER_STATE_FLAG.HAS_COLOR_OPS) !== 0);
+  assert.ok((states[0].flags & FILTER_STATE_FLAG.HAS_BLUR_WORK) !== 0);
+  assert.ok((states[0].flags & FILTER_STATE_FLAG.HAS_ALPHA_WORK) !== 0);
+  assert.ok((states[0].flags & FILTER_STATE_FLAG.NEEDS_OFFSCREEN_PASS) !== 0);
+  assert.equal(states[0].flags & FILTER_STATE_FLAG.TRUNCATED, 0);
 
   // Truncated chain (row 1): 8 kept steps, alpha 0.5, flags include TRUNCATED.
   const truncated = matrixRows[1];
   assert.ok((truncated.flags & FILTER_STATE_FLAG.TRUNCATED) !== 0, 'row 1 truncated flag');
   assert.ok((truncated.flags & FILTER_STATE_FLAG.HAS_ALPHA_WORK) !== 0, 'row 1 alpha flag');
+  assert.ok((truncated.flags & FILTER_STATE_FLAG.HAS_DROP_SHADOW) !== 0, 'row 1 drop-shadow flag');
+  assert.ok((truncated.flags & FILTER_STATE_FLAG.HAS_URL) !== 0, 'row 1 url flag');
   assert.equal(truncated.alpha, 0.5);
   assert.equal(truncated.blurPx, 0);
+  assert.equal(states[1].stepCount, 8);
+  assert.equal(states[1].functionCount, 12);
 
   // Opacity-only chain (row 2: cases 2/3 emit no filter state): no colour
   // steps -> identity matrix + zero offset, alpha 0.5.
@@ -439,6 +610,10 @@ test('abi-v9 parity: composed filter matrix rows match JS composeFilterMatrices'
   assert.deepEqual(opacityOnly.matrix, [1, 0, 0, 0, 1, 0, 0, 0, 1]);
   assert.deepEqual(opacityOnly.offset, [0, 0, 0]);
   assert.equal(opacityOnly.alpha, 0.5);
+  assert.equal(states[2].stepCount, 0);
+  assert.equal(states[2].functionCount, 1);
+  assert.equal(states[2].blurPx, 0);
+  assert.equal(states[2].flags & FILTER_STATE_FLAG.HAS_COLOR_OPS, 0);
 
   kernel.wasm.air_render_session_free(result.handle);
 });
