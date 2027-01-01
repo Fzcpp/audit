@@ -4442,6 +4442,17 @@ export class VElement extends VNode {
   _hasPseudo(name) { return this._pseudo.has(String(name)); }
   setPseudoState(name, active) {
     const key = String(name);
+    if (active && (key === 'focus' || key === 'focus-visible' || key === 'focus-within')) {
+      const doc = this.ownerDocument;
+      // M732: when the owner document lacks system focus, Blink keeps
+      // activeElement but :focus/:focus-within/:focus-visible do not match.
+      // The document's _setFocused(true) transition re-applies them to the
+      // activeElement chain; clears (active=false) always go through.
+      // M732 keeps M842's contract: programmatic focus() still sets
+      // focus-visible unconditionally (test/air-vnode/m842-focus-pseudo.test.mjs
+      // pins the initial keyboard-modality ring); only document focus gates it.
+      if (doc && typeof doc.hasFocus === 'function' && doc.hasFocus() === false) return;
+    }
     if (active) this._pseudo.add(key);
     else this._pseudo.delete(key);
     this._enqueueDirty(DIRTY.PSEUDO_CLASS);
@@ -4597,6 +4608,7 @@ export class VElement extends VNode {
       }
     }
     if (doc) doc.activeElement = this;
+    if (doc && typeof doc._noteFocusRequest === 'function') doc._noteFocusRequest(this);
     this._syncFocusPseudo('focus', true);
     this._syncFocusPseudo('focus-visible', true);
     for (const node of chain) {
@@ -4609,6 +4621,7 @@ export class VElement extends VNode {
     const wasActive = !!(doc && doc.activeElement === this);
     const hadFocus = this._hasPseudo('focus');
     if (wasActive) doc.activeElement = doc.body || null;
+    if (doc && doc._focusPseudoTarget === this) doc._focusPseudoTarget = null;
     this._syncFocusPseudo('focus', false);
     this._syncFocusPseudo('focus-visible', false);
     if (wasActive || hadFocus) {

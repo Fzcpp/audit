@@ -165,6 +165,8 @@ export class VirtualDocument extends VNode {
     this._imageInflight = new Map();
     this._hidden = false;
     this._visibilityState = 'visible';
+    this._hasFocus = true;
+    this._focusPseudoTarget = null;
     this._currentScriptStack = [];
     this._currentScript = null;
     this.fonts = createFontFaceSet();
@@ -181,6 +183,7 @@ export class VirtualDocument extends VNode {
       if (options.platform) this._platform = options.platform;
       if (options.canvasBackend !== undefined) this.setCanvasBackend(options.canvasBackend);
       if (options.imageLoader !== undefined) this.setImageLoader(options.imageLoader);
+      if (typeof options.hasFocus === 'boolean') this._hasFocus = options.hasFocus;
     }
     // 骨架：html > head + body（建完后清空脏队列，初始骨架不计入脏批次）。
     const html = this.createElement('html');
@@ -890,7 +893,64 @@ export class VirtualDocument extends VNode {
     this._visibilityState = state || 'visible';
     this._hidden = this._visibilityState === 'hidden';
   }
-  hasFocus() { return true; }
+  hasFocus() { return this._hasFocus === true; }
+  /** M732: focus() records the element whose focus pseudos must be restored when the document regains focus. */
+  _noteFocusRequest(el) {
+    this._focusPseudoTarget = el && el.nodeType === 1 ? el : null;
+  }
+  /**
+   * M732: document focus transition (host window focus/blur or options.hasFocus).
+   * Blink keeps activeElement when the document loses system focus, but
+   * :focus/:focus-visible/:focus-within stop matching; on regain they are
+   * re-applied to the current activeElement chain. Pseudos are written through
+   * element._syncFocusPseudo (the same gated setPseudoState entry), so kernel
+   * tree encode (node._pseudo) and the JS matcher stay in agreement.
+   */
+  _setFocused(flag) {
+    const next = Boolean(flag);
+    if (this._hasFocus === next) return this._hasFocus;
+    this._hasFocus = next;
+    const active = this.activeElement;
+    const target = this._focusPseudoTarget;
+    const clearChain = (el) => {
+      if (!el || el.nodeType !== 1) return;
+      if (typeof el._syncFocusPseudo === 'function') {
+        el._syncFocusPseudo('focus', false);
+        el._syncFocusPseudo('focus-visible', false);
+      }
+      let cur = el;
+      let guard = 0;
+      while (cur && cur.nodeType === 1 && guard < 100000) {
+        if (typeof cur._syncFocusPseudo === 'function') cur._syncFocusPseudo('focus-within', false);
+        cur = cur.parentNode;
+        guard += 1;
+      }
+    };
+    const applyChain = (el) => {
+      if (!el || el.nodeType !== 1) return;
+      if (typeof el._syncFocusPseudo === 'function') {
+        el._syncFocusPseudo('focus', true);
+        el._syncFocusPseudo('focus-visible', true);
+      }
+      let cur = el;
+      let guard = 0;
+      while (cur && cur.nodeType === 1 && guard < 100000) {
+        if (typeof cur._syncFocusPseudo === 'function') cur._syncFocusPseudo('focus-within', true);
+        cur = cur.parentNode;
+        guard += 1;
+      }
+    };
+    if (!next) {
+      if (target && target !== active) clearChain(target);
+      clearChain(active);
+    } else {
+      const restore = (target && target.nodeType === 1 && target === active)
+        ? target
+        : (active && active.nodeType === 1 && active !== this.body ? active : null);
+      if (restore) applyChain(restore);
+    }
+    return this._hasFocus;
+  }
   exitFullscreen() {
     this.fullscreenElement = null;
     return Promise.resolve();

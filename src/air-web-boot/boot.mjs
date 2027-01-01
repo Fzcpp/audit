@@ -1548,6 +1548,46 @@ async function unwrapLayoutWasmBytes(value, url) {
   return bytes;
 }
 
+function attachHostFocusTracking(doc, env) {
+  // M732: mirror host window/document focus into the VirtualDocument so
+  // :focus/:focus-within/:focus-visible only match while the document has
+  // system focus (Blink keeps activeElement across blur). Every host access
+  // is guarded: Node fixtures without a real window keep hasFocus() === true.
+  const cleanups = [];
+  try {
+    const win = env && env.window ? env.window : null;
+    const hostDoc = (win && win.document) ? win.document : (env && env.realDocument ? env.realDocument : null);
+    if (typeof doc._setFocused === 'function' && hostDoc && typeof hostDoc.hasFocus === 'function') {
+      try { doc._setFocused(hostDoc.hasFocus() === true); } catch { /* host read failed */ }
+    }
+    const onWindowFocus = () => { try { doc._setFocused(true); } catch { /* noop */ } };
+    const onWindowBlur = () => { try { doc._setFocused(false); } catch { /* noop */ } };
+    const onVisibility = () => {
+      try {
+        if (hostDoc && hostDoc.visibilityState === 'hidden') { doc._setFocused(false); return; }
+        if (hostDoc && typeof hostDoc.hasFocus === 'function') { doc._setFocused(hostDoc.hasFocus() === true); return; }
+        doc._setFocused(true);
+      } catch { /* noop */ }
+    };
+    if (win && typeof win.addEventListener === 'function' && typeof win.removeEventListener === 'function') {
+      win.addEventListener('focus', onWindowFocus);
+      win.addEventListener('blur', onWindowBlur);
+      cleanups.push(() => win.removeEventListener('focus', onWindowFocus));
+      cleanups.push(() => win.removeEventListener('blur', onWindowBlur));
+    }
+    if (hostDoc && typeof hostDoc.addEventListener === 'function' && typeof hostDoc.removeEventListener === 'function') {
+      hostDoc.addEventListener('visibilitychange', onVisibility);
+      cleanups.push(() => hostDoc.removeEventListener('visibilitychange', onVisibility));
+    }
+  } catch { /* host globals unavailable: keep default hasFocus=true */ }
+  if (!cleanups.length) return null;
+  return () => {
+    for (const off of cleanups) {
+      try { off(); } catch { /* best effort */ }
+    }
+  };
+}
+
 export function createAirGameBoot(input = {}) {
   const cfg = validateFactoryInput(input);
   const { env, options, deps } = cfg;
@@ -1588,6 +1628,7 @@ export function createAirGameBoot(input = {}) {
   let gameFrameQueue = null;
   let loop = null;
   let resizeUnsubscribe = null;
+  let focusUnsubscribe = null;
   let mainCanvas = null;
   let rendererHookRecord = null;
   let audioShim = null;
@@ -6484,6 +6525,11 @@ export function createAirGameBoot(input = {}) {
       resizeUnsubscribe = null;
       attempt('resize', off);
     }
+    if (typeof focusUnsubscribe === 'function') {
+      const off = focusUnsubscribe;
+      focusUnsubscribe = null;
+      attempt('focusTracking', off);
+    }
     if (inputBridge) {
       const bridge = inputBridge;
       inputBridge = null;
@@ -7057,6 +7103,7 @@ export function createAirGameBoot(input = {}) {
     // 4. VirtualDocument + canvas backend
     doc = buildDocumentFromHtml(htmlText);
     boot.doc = doc;
+    focusUnsubscribe = attachHostFocusTracking(doc, env);
     // M233: document.elementFromPoint/elementsFromPoint route through the
     // unified core air_hit_* adapter (CAP_HIT_TEST). The core loads later in
     // init; the provider resolves boot.core lazily and returns null before
