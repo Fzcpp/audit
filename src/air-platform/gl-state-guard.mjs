@@ -332,18 +332,23 @@ export function createGlStateGuard(options = {}) {
     }
   }
 
-  function restoreBlendFactors(blendSaved) {
-    const values = BLEND_FACTOR_NAMES.map((name) => blendSaved.get(name));
-    const missingIndex = values.indexOf(undefined);
-    if (missingIndex >= 0) {
-      throw new Error(
-        `GL state guard cannot restore blend factor ${BLEND_FACTOR_NAMES[missingIndex]}: snapshot value missing`,
-      );
+  function restoreBlendFactors(srcRgb, dstRgb, srcAlpha, dstAlpha) {
+    if (srcRgb === undefined) {
+      throw new Error('GL state guard cannot restore blend factor BLEND_SRC_RGB: snapshot value missing');
+    }
+    if (dstRgb === undefined) {
+      throw new Error('GL state guard cannot restore blend factor BLEND_DST_RGB: snapshot value missing');
+    }
+    if (srcAlpha === undefined) {
+      throw new Error('GL state guard cannot restore blend factor BLEND_SRC_ALPHA: snapshot value missing');
+    }
+    if (dstAlpha === undefined) {
+      throw new Error('GL state guard cannot restore blend factor BLEND_DST_ALPHA: snapshot value missing');
     }
     if (typeof gl.blendFuncSeparate !== 'function') {
       throw new TypeError('GL state guard cannot restore blend factors: blendFuncSeparate unavailable');
     }
-    gl.blendFuncSeparate(values[0], values[1], values[2], values[3]);
+    gl.blendFuncSeparate(srcRgb, dstRgb, srcAlpha, dstAlpha);
   }
 
   function restoreSnapshot(saved) {
@@ -357,32 +362,44 @@ export function createGlStateGuard(options = {}) {
     }
     if (typeof length !== 'number' || !Number.isFinite(length) || length < 0) length = 0;
     length = Math.floor(length);
-    const records = [];
+    const entries = new Array(length);
+    const recordErrors = new Array(length);
     for (let i = 0; i < length; i += 1) {
       try {
-        records.push({ entry: saved[i], error: null });
+        entries[i] = saved[i];
+        recordErrors[i] = null;
       } catch (error) {
-        records.push({ entry: null, error });
+        entries[i] = null;
+        recordErrors[i] = error;
       }
     }
-    const blendSaved = new Map();
-    for (const record of records) {
-      if (record.error) continue;
+    let blendSrcRgb;
+    let blendDstRgb;
+    let blendSrcAlpha;
+    let blendDstAlpha;
+    for (let i = 0; i < length; i += 1) {
+      if (recordErrors[i]) continue;
       try {
-        const { entry } = record;
-        if (entry && BLEND_FACTOR_SET.has(entry.name)) blendSaved.set(entry.name, entry.value);
+        const entry = entries[i];
+        if (entry && BLEND_FACTOR_SET.has(entry.name)) {
+          const blendName = entry.name;
+          const blendValue = entry.value;
+          if (blendName === 'BLEND_SRC_RGB') blendSrcRgb = blendValue;
+          else if (blendName === 'BLEND_DST_RGB') blendDstRgb = blendValue;
+          else if (blendName === 'BLEND_SRC_ALPHA') blendSrcAlpha = blendValue;
+          else if (blendName === 'BLEND_DST_ALPHA') blendDstAlpha = blendValue;
+        }
       } catch (error) {
-        if (!record.error) record.error = error;
+        if (!recordErrors[i]) recordErrors[i] = error;
       }
     }
     let blendRestored = false;
-    for (let i = records.length - 1; i >= 0; i -= 1) {
-      const record = records[i];
-      if (record.error) {
-        errors.push({ name: 'SNAPSHOT_ENTRY', param: null, error: record.error });
+    for (let i = length - 1; i >= 0; i -= 1) {
+      if (recordErrors[i]) {
+        errors.push({ name: 'SNAPSHOT_ENTRY', param: null, error: recordErrors[i] });
         continue;
       }
-      const { entry } = record;
+      const entry = entries[i];
       let name;
       try {
         name = entry ? entry.name : undefined;
@@ -394,7 +411,7 @@ export function createGlStateGuard(options = {}) {
         if (blendRestored) continue;
         blendRestored = true;
         try {
-          restoreBlendFactors(blendSaved);
+          restoreBlendFactors(blendSrcRgb, blendDstRgb, blendSrcAlpha, blendDstAlpha);
         } catch (error) {
           errors.push({ name: 'BLEND_FACTORS', param: null, error });
         }
