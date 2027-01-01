@@ -29,7 +29,7 @@ function stripCommentsAndStrings(text) {
 
 test('air-canvas-host src modules have zero node: imports, bare DOM globals, eval/new Function, drive paths, and use LF', () => {
   const files = listMjs(srcDir);
-  assert.ok(files.length >= 4, 'expected canvas-backend, texture-presenter, errors, index modules');
+  assert.ok(files.length >= 3, 'expected canvas-backend, texture-presenter, errors modules');
 
   const forbiddenPatterns = [
     /(?:from|import)\s*['"]node:/,
@@ -119,17 +119,19 @@ test('air-canvas-host test files have LF endings, no third-party browser package
   }
 });
 
-test('index.mjs exports createCanvasBackend, createCanvasTexturePresenter and error codes with zero side effects', async () => {
-  const mod = await import(pathToFileURL(join(srcDir, 'index.mjs')).href);
-  assert.equal(typeof mod.createCanvasBackend, 'function');
-  assert.equal(typeof mod.createCanvasTexturePresenter, 'function');
-  assert.equal(typeof mod.CANVAS_HOST_ERROR_CODES, 'object');
-  assert.ok(Object.isFrozen(mod.CANVAS_HOST_ERROR_CODES));
-  assert.equal(typeof mod.PRESENTER_ORIENTATION, 'object');
-  assert.equal(mod.CANVAS_DEFAULT_WIDTH, 300);
-  assert.equal(mod.CANVAS_DEFAULT_HEIGHT, 150);
+test('canvas-backend, texture-presenter and errors modules export createCanvasBackend, createCanvasTexturePresenter and error codes with zero side effects', async () => {
+  const backendNs = await import(pathToFileURL(join(srcDir, 'canvas-backend.mjs')).href);
+  const presenterNs = await import(pathToFileURL(join(srcDir, 'texture-presenter.mjs')).href);
+  const errorsNs = await import(pathToFileURL(join(srcDir, 'errors.mjs')).href);
+  assert.equal(typeof backendNs.createCanvasBackend, 'function');
+  assert.equal(typeof presenterNs.createCanvasTexturePresenter, 'function');
+  assert.equal(typeof errorsNs.CANVAS_HOST_ERROR_CODES, 'object');
+  assert.ok(Object.isFrozen(errorsNs.CANVAS_HOST_ERROR_CODES));
+  assert.equal(typeof presenterNs.PRESENTER_ORIENTATION, 'object');
+  assert.equal(backendNs.CANVAS_DEFAULT_WIDTH, 300);
+  assert.equal(backendNs.CANVAS_DEFAULT_HEIGHT, 150);
 
-  const backend = mod.createCanvasBackend({ createHostCanvas: (w, h) => ({ width: w, height: h, getContext: () => ({}) }) });
+  const backend = backendNs.createCanvasBackend({ createHostCanvas: (w, h) => ({ width: w, height: h, getContext: () => ({}) }) });
   assert.equal(typeof backend.getContext, 'function');
   assert.equal(typeof backend.toDataURL, 'function');
 });
