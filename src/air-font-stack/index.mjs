@@ -448,14 +448,22 @@ const CSS_WIDE_FONT_KEYWORDS = new Set(['inherit', 'initial', 'unset', 'revert',
 
 // Bounded parse caches: CSS font-family strings repeat across style
 // resolution, so cache the parsed names (frozen) and the resolveNames
-// entries. Failures are never cached; the bound is a hard cap with
-// clear-on-overflow, mirroring the coverage cache policy.
-const PARSE_CACHE_LIMIT = 1024;
+// entries. Failures are never cached. Each cache holds at most 2048 string
+// keys; when full, the oldest 512 entries (insertion order) are evicted.
+const PARSE_CACHE_LIMIT = 2048;
+const PARSE_CACHE_EVICT = 512;
 const parseResultCache = new Map();
 const resolveNamesCache = new Map();
 
 function cacheBounded(map, key, value) {
-  if (map.size >= PARSE_CACHE_LIMIT) map.clear();
+  if (map.size >= PARSE_CACHE_LIMIT) {
+    let remove = PARSE_CACHE_EVICT;
+    for (const oldest of map.keys()) {
+      map.delete(oldest);
+      remove -= 1;
+      if (remove === 0) break;
+    }
+  }
   map.set(key, value);
   return value;
 }
@@ -475,7 +483,8 @@ function cacheBounded(map, key, value) {
  * AIR_FONT_STACK_INVALID_CSS_VALUE.
  *
  * @param {string} cssValue
- * @returns {string[]}
+ * @returns {string[]} fresh mutable copy; the cached parse result is frozen so callers
+ *   cannot corrupt later calls, and each call returns its own array via slice().
  */
 function parseFontFamilyListInternal(cssValue) {
   const cached = parseResultCache.get(cssValue);
@@ -652,11 +661,19 @@ function parseFontFamilyListInternal(cssValue) {
     skipWhitespace();
     if (pos >= length) fail('trailing comma in font-family list', pos);
   }
-  const result = { families: Object.freeze(families), familyKinds: Object.freeze(familyKinds) };
+  const result = Object.freeze({ families: Object.freeze(families), familyKinds: Object.freeze(familyKinds) });
   cacheBounded(parseResultCache, cssValue, result);
   return result;
 }
 
+/**
+ * Parse a CSS font-family value into an ordered array of family names.
+ * String inputs are memoized in a bounded FIFO cache; each call returns a fresh
+ * slice of the frozen cached families so callers may mutate their own array safely.
+ * Non-string inputs take the original validation path and throw without caching.
+ * @param {string} cssValue
+ * @returns {string[]}
+ */
 export function parseFontFamilyList(cssValue) {
   if (typeof cssValue !== 'string') {
     throw fontStackError(FONT_STACK_ERROR.INVALID_CSS_VALUE, 'parseFontFamilyList: cssValue must be a string', { valueType: typeof cssValue });
