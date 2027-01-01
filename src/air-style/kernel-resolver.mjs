@@ -26,6 +26,15 @@
  * runs every pass so computed values stay fresh. Any byte change, rules
  * re-registration, `invalidateAll` or `dispose` clears the cache.
  *
+ * M460: the decoded UST1 side tables are cached per facade against a content
+ * fingerprint (byte length + FNV-1a over `out.sideBytes` with the wasm
+ * `sideRowCounts` folded in, 8-entry LRU, exact byte compare on hit). The
+ * adapter slices a fresh `Uint8Array` per `readOutputs()`, so the key is the
+ * stream content, never object identity: an unchanged dump skips
+ * `decodeSideTables`, a single changed byte re-decodes. `verifySideRowCounts`
+ * still runs on every pass and cached graphs are deep-frozen so a caller
+ * mutation cannot poison the cache.
+ *
  * Stage-1 dirty handling: `resolveDirty` performs a full-tree kernel resolve
  * and diffs the new 128-word rev1/rev2 rows against the previous snapshot to derive
  * `recomputedNodes` / `recomputedCount` / `cacheHitCount` (the kernel has no
@@ -1282,6 +1291,60 @@ function verifySideRowCounts(sideTables, sideRowCounts) {
   }
 }
 
+// M460: decoded UST1 side tables are cached per facade against a content
+// fingerprint (byte length + FNV-1a over the stream bytes with the wasm
+// side-row counts folded in). The adapter hands out a fresh sliced Uint8Array
+// per `readOutputs()`, so the key is content, never object identity; hits also
+// byte-compare the stored copy so a hash collision can never return another
+// stream's tables. Decoded graphs are deep-frozen before caching: the resolver
+// exposes them through `sideTablesV2` / `getStyleRecordV2SideTables()` and
+// every consumer only reads them, so a caller mutation must not poison the
+// cache.
+const SIDE_TABLE_CACHE_LIMIT = 8;
+
+function sideBytesFingerprint(bytes, rowCounts) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i += 1) {
+    hash ^= bytes[i] & 0xff;
+    hash = Math.imul(hash, 0x01000193);
+  }
+  const count = Array.isArray(rowCounts) ? rowCounts.length : 0;
+  hash ^= count;
+  hash = Math.imul(hash, 0x01000193);
+  for (let i = 0; i < count; i += 1) {
+    hash ^= rowCounts[i] >>> 0;
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${bytes.length}:${hash >>> 0}`;
+}
+
+function sideBytesEqual(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if ((a[i] & 0xff) !== (b[i] & 0xff)) return false;
+  }
+  return true;
+}
+
+function sideRowCountsEqual(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if ((a[i] >>> 0) !== (b[i] >>> 0)) return false;
+  }
+  return true;
+}
+
+function freezeSideTablesDeep(value, seen) {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return value;
+  if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(value)) return value;
+  seen.add(value);
+  for (const key of Object.keys(value)) freezeSideTablesDeep(value[key], seen);
+  return Object.freeze(value);
+}
+
 function hasAnyOptionKey(options, keys) {
   for (const key of keys) {
     if (options[key] !== undefined && options[key] !== null) return true;
@@ -1589,6 +1652,41 @@ function buildFacade(options, binding) {
     treeUploadCache.rulesGeneration = -1;
   }
 
+  // M460: bounded LRU of decoded side-table graphs keyed by content
+  // fingerprint. See `sideBytesFingerprint` / `freezeSideTablesDeep`.
+  const sideTableCache = new Map();
+
+  function clearSideTableCache() {
+    sideTableCache.clear();
+  }
+
+  function decodeSideTablesCached(bytes, sideRowCounts) {
+    const key = sideBytesFingerprint(bytes, sideRowCounts);
+    const entry = sideTableCache.get(key);
+    if (entry
+      && sideBytesEqual(entry.bytes, bytes)
+      && sideRowCountsEqual(entry.rowCounts, sideRowCounts)) {
+      sideTableCache.delete(key);
+      sideTableCache.set(key, entry);
+      state.stats.sideTableCacheHitCount += 1;
+      return entry.tables;
+    }
+    const tables = freezeSideTablesDeep(decodeSideTables(bytes), new Set());
+    state.stats.sideTableDecodeCount += 1;
+    if (entry) sideTableCache.delete(key);
+    sideTableCache.set(key, {
+      bytes: bytes.slice(),
+      rowCounts: Array.isArray(sideRowCounts)
+        ? Array.from(sideRowCounts, (count) => count >>> 0)
+        : null,
+      tables,
+    });
+    while (sideTableCache.size > SIDE_TABLE_CACHE_LIMIT) {
+      sideTableCache.delete(sideTableCache.keys().next().value);
+    }
+    return tables;
+  }
+
   function uploadTreeOnSession(targetSession, bytes) {
     const length = bytes.length;
     const hash = treeBytesHash(bytes);
@@ -1713,6 +1811,8 @@ function buildFacade(options, binding) {
       resolveNodeMemoMisses: 0,
       setTreeUploadCount: 0,
       setTreeSkipCount: 0,
+      sideTableDecodeCount: 0,
+      sideTableCacheHitCount: 0,
     },
   };
 
@@ -1800,7 +1900,10 @@ function buildFacade(options, binding) {
       sideTables = out.sideTables || createEmptySideTables();
     } else if (out.sideBytes && out.sideBytes.length > 0) {
       try {
-        sideTables = decodeSideTables(out.sideBytes);
+        const sideByteView = toUint8Array(out.sideBytes);
+        sideTables = sideByteView === null
+          ? decodeSideTables(out.sideBytes)
+          : decodeSideTablesCached(sideByteView, out.sideRowCounts);
       } catch (err) {
         throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.SIDE_TABLES_INVALID, 'style kernel resolver: failed to decode the UST1 side-table stream');
       }
@@ -3011,6 +3114,7 @@ function buildFacade(options, binding) {
       state.prevElementRows = null;
       state.snapshot = null;
       clearTreeUploadCache();
+      clearSideTableCache();
       state.generation += 1;
       return undefined;
     },
@@ -3062,6 +3166,7 @@ function buildFacade(options, binding) {
       } finally {
         state.session = null;
         clearTreeUploadCache();
+        clearSideTableCache();
       }
       return true;
     },
