@@ -19,7 +19,14 @@ const PSEUDO_AFTER = '::after';
 
 const PSEUDO_PAINT_ORDER = Object.freeze([PSEUDO_BEFORE, PSEUDO_AFTER]);
 
-const PSEUDO_NAME_BY_KEY = Object.freeze({ before: PSEUDO_BEFORE, after: PSEUDO_AFTER });
+const PSEUDO_NAME_BY_KEY = Object.freeze(Object.assign(Object.create(null), {
+  before: PSEUDO_BEFORE,
+  after: PSEUDO_AFTER,
+}));
+
+const PSEUDO_RUN_KEYS = Object.freeze(['runs', 'textRuns', 'contentRuns', 'glyphs']);
+
+const PSEUDO_EMPTY_OPTIONS = Object.freeze({});
 
 export const PSEUDO_DESCRIPTOR_KEYS = new Set([
   'originNode', 'origin', 'pseudo', 'pseudoElement', 'style', 'rawStyle', 'layoutBox', 'box', 'rect',
@@ -31,30 +38,64 @@ const PSEUDO_CONTENT_KEYWORDS = new Set([
   'none', 'normal', 'open-quote', 'close-quote', 'no-open-quote', 'no-close-quote',
 ]);
 
+const PSEUDO_CONTENT_KEYWORD_MAX_LENGTH = 14;
+
 const PSEUDO_UNRESOLVABLE_FUNCTION = /\b(?:attr|counters?|url)\s*\(/i;
+
+
+function hasOwnProp(target, key) {
+  return Object.prototype.hasOwnProperty.call(target, key);
+}
+
+
+function isCssWhitespaceCode(code) {
+  return code === 32
+    || (code >= 9 && code <= 13)
+    || code === 0xa0
+    || code === 0x1680
+    || (code >= 0x2000 && code <= 0x200a)
+    || code === 0x2028
+    || code === 0x2029
+    || code === 0x202f
+    || code === 0x205f
+    || code === 0x3000
+    || code === 0xfeff;
+}
+
+
+function isHexDigitCode(code) {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102);
+}
 
 
 // Returns `s` with string-literal spans blanked out, so unresolvable CSS content functions are
 // detected outside quotes without mistaking literal text such as `"counter(x)"` for a function.
 function pseudoContentOutsideQuotes(s) {
+  const len = s.length;
   let out = '';
   let i = 0;
-  while (i < s.length) {
-    const ch = s[i];
-    if (ch === '"' || ch === "'") {
-      const quote = ch;
+  let segStart = 0;
+  while (i < len) {
+    const code = s.charCodeAt(i);
+    if (code === 34 || code === 39) {
+      if (i > segStart) out += s.slice(segStart, i);
       i += 1;
-      while (i < s.length && s[i] !== quote) {
-        if (s[i] === '\\') i += 1;
+      while (i < len) {
+        const inner = s.charCodeAt(i);
+        if (inner === 92) {
+          i += 2;
+          continue;
+        }
         i += 1;
+        if (inner === code) break;
       }
-      i += 1;
       out += ' ';
+      segStart = i;
       continue;
     }
-    out += ch;
     i += 1;
   }
+  if (segStart < len) out += s.slice(segStart);
   return out;
 }
 
@@ -70,7 +111,8 @@ export function normalizePseudoElementName(value) {
   let s = value.trim().toLowerCase();
   if (s.startsWith('::')) s = s.slice(2);
   else if (s.startsWith(':')) s = s.slice(1);
-  return Object.prototype.hasOwnProperty.call(PSEUDO_NAME_BY_KEY, s) ? PSEUDO_NAME_BY_KEY[s] : null;
+  const hit = PSEUDO_NAME_BY_KEY[s];
+  return hit === undefined ? null : hit;
 }
 
 
@@ -79,46 +121,50 @@ export function normalizePseudoElementName(value) {
 function decodeCssContentStrings(text) {
   const s = text.trim();
   if (!s) return null;
+  const len = s.length;
   let i = 0;
   let out = '';
   let sawString = false;
-  while (i < s.length) {
-    while (i < s.length && /\s/.test(s[i])) i += 1;
-    if (i >= s.length) break;
-    const quote = s[i];
-    if (quote !== '"' && quote !== "'") return null;
+  while (i < len) {
+    while (i < len && isCssWhitespaceCode(s.charCodeAt(i))) i += 1;
+    if (i >= len) break;
+    const quoteCode = s.charCodeAt(i);
+    if (quoteCode !== 34 && quoteCode !== 39) return null;
     sawString = true;
     i += 1;
     let closed = false;
-    while (i < s.length) {
-      const ch = s[i];
-      if (ch === '\\' && i + 1 < s.length) {
-        const next = s[i + 1];
-        if (/[0-9a-fA-F]/.test(next)) {
+    while (i < len) {
+      const code = s.charCodeAt(i);
+      if (code === 92 && i + 1 < len) {
+        const nextCode = s.charCodeAt(i + 1);
+        if (isHexDigitCode(nextCode)) {
           let j = i + 1;
-          let hex = '';
-          while (j < s.length && hex.length < 6 && /[0-9a-fA-F]/.test(s[j])) {
-            hex += s[j];
+          let hexCount = 0;
+          let codePoint = 0;
+          while (j < len && hexCount < 6 && isHexDigitCode(s.charCodeAt(j))) {
+            const c = s.charCodeAt(j);
+            const digit = c <= 57 ? c - 48 : (c <= 70 ? c - 55 : c - 87);
+            codePoint = codePoint * 16 + digit;
             j += 1;
+            hexCount += 1;
           }
-          if (j < s.length && /\s/.test(s[j])) j += 1;
-          const codePoint = parseInt(hex, 16);
+          if (j < len && isCssWhitespaceCode(s.charCodeAt(j))) j += 1;
           out += codePoint > 0 && codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : '\ufffd';
           i = j;
           continue;
         }
-        if (next === 'n') out += '\n';
-        else if (next === 't') out += '\t';
-        else if (next !== '\n') out += next;
+        if (nextCode === 110) out += '\n';
+        else if (nextCode === 116) out += '\t';
+        else if (nextCode !== 10) out += s[i + 1];
         i += 2;
         continue;
       }
-      if (ch === quote) {
+      if (code === quoteCode) {
         closed = true;
         i += 1;
         break;
       }
-      out += ch;
+      out += s[i];
       i += 1;
     }
     if (!closed) return null;
@@ -136,8 +182,10 @@ function normalizePseudoContent(content, text) {
   if (typeof content !== 'string') return '';
   const trimmed = content.trim();
   if (!trimmed) return '';
-  if (PSEUDO_CONTENT_KEYWORDS.has(trimmed.toLowerCase())) return '';
-  if (PSEUDO_UNRESOLVABLE_FUNCTION.test(pseudoContentOutsideQuotes(trimmed))) return '';
+  if (trimmed.length <= PSEUDO_CONTENT_KEYWORD_MAX_LENGTH
+    && PSEUDO_CONTENT_KEYWORDS.has(trimmed.toLowerCase())) return '';
+  if (PSEUDO_UNRESOLVABLE_FUNCTION.test(trimmed)
+    && PSEUDO_UNRESOLVABLE_FUNCTION.test(pseudoContentOutsideQuotes(trimmed))) return '';
   const decoded = decodeCssContentStrings(content);
   return decoded !== null ? decoded : content;
 }
@@ -171,9 +219,11 @@ export function normalizePseudoDescriptor(raw, fallbackOrigin, forcedPseudo, seq
   const clipRaw = raw.clipRect;
   const clipRect = clipRaw === undefined || clipRaw === null ? null : normalizeRect(clipRaw);
   let runsRaw = null;
-  for (const key of ['runs', 'textRuns', 'contentRuns', 'glyphs']) {
-    if (raw[key] !== undefined && raw[key] !== null) {
-      runsRaw = raw[key];
+  for (let i = 0; i < PSEUDO_RUN_KEYS.length; i += 1) {
+    const key = PSEUDO_RUN_KEYS[i];
+    const value = raw[key];
+    if (value !== undefined && value !== null) {
+      runsRaw = value;
       break;
     }
   }
@@ -203,9 +253,9 @@ export function normalizePseudoDescriptor(raw, fallbackOrigin, forcedPseudo, seq
  * contract (`getPseudoStyle`, `layoutPseudoBox`, `contentOf`/`getPseudoContent`, `boxExtrasOf`/
  * `getPseudoBoxExtras`), defaults (layoutBox null, content '', sequential order) and engine wiring notes.
  */
-export function preparePseudoElements(root, options = {}) {
+export function preparePseudoElements(root, options = PSEUDO_EMPTY_OPTIONS) {
   if (!root || typeof root !== 'object') throw new TypeError('preparePseudoElements: root is required');
-  const opts = options && typeof options === 'object' ? options : {};
+  const opts = options && typeof options === 'object' ? options : PSEUDO_EMPTY_OPTIONS;
   const getPseudoStyle = opts.getPseudoStyle;
   if (typeof getPseudoStyle !== 'function') {
     throw new TypeError('preparePseudoElements: options.getPseudoStyle(node, pseudo) is required');
@@ -223,24 +273,26 @@ export function preparePseudoElements(root, options = {}) {
   while (stack.length > 0) {
     const node = stack.pop();
     if (!node || typeof node !== 'object') continue;
-    const kids = childrenOf(node);
-    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    if (Array.isArray(node.childNodes) || Array.isArray(node.children)) {
+      const kids = childrenOf(node);
+      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    }
     if (!isElementLikeNode(node)) continue;
-    for (const pseudo of PSEUDO_PAINT_ORDER) {
+    for (let p = 0; p < PSEUDO_PAINT_ORDER.length; p += 1) {
+      const pseudo = PSEUDO_PAINT_ORDER[p];
       const raw = getPseudoStyle(node, pseudo);
       if (!raw || typeof raw !== 'object') continue;
       let wrapper = null;
       let style = raw;
-      if (!isStyleRecord(raw) && Object.prototype.hasOwnProperty.call(raw, 'style')) {
+      if (!isStyleRecord(raw) && hasOwnProp(raw, 'style')) {
         wrapper = raw;
         style = raw.style;
       }
       if (!style || typeof style !== 'object') continue;
       const holder = wrapper || raw;
-      const hasOwn = (key) => Object.prototype.hasOwnProperty.call(holder, key);
       let content;
-      if (hasOwn('text') && typeof holder.text === 'string') content = holder.text;
-      else if (hasOwn('content') && typeof holder.content === 'string') content = holder.content;
+      if (hasOwnProp(holder, 'text') && typeof holder.text === 'string') content = holder.text;
+      else if (hasOwnProp(holder, 'content') && typeof holder.content === 'string') content = holder.content;
       if (content === undefined && contentOf) {
         const provided = contentOf(node, pseudo, style);
         if (typeof provided === 'string') content = provided;
@@ -251,22 +303,26 @@ export function preparePseudoElements(root, options = {}) {
       }
       if (content === undefined) content = '';
       let layoutBox = null;
-      if (hasOwn('layoutBox')) {
+      if (hasOwnProp(holder, 'layoutBox')) {
         layoutBox = holder.layoutBox === null || holder.layoutBox === undefined ? null : normalizeRect(holder.layoutBox);
       } else if (layoutPseudoBox) {
         layoutBox = normalizeRect(layoutPseudoBox(node, pseudo, style));
       }
       let boxExtras = null;
-      if (hasOwn('boxExtras')) boxExtras = holder.boxExtras;
+      if (hasOwnProp(holder, 'boxExtras')) boxExtras = holder.boxExtras;
       else if (boxExtrasOf) boxExtras = boxExtrasOf(node, pseudo, style);
       let runs;
-      for (const key of ['runs', 'textRuns', 'contentRuns', 'glyphs']) {
-        if (hasOwn(key) && holder[key] !== undefined && holder[key] !== null) {
-          runs = holder[key];
-          break;
+      for (let r = 0; r < PSEUDO_RUN_KEYS.length; r += 1) {
+        const key = PSEUDO_RUN_KEYS[r];
+        if (hasOwnProp(holder, key)) {
+          const value = holder[key];
+          if (value !== undefined && value !== null) {
+            runs = value;
+            break;
+          }
         }
       }
-      const clipRect = hasOwn('clipRect') && holder.clipRect !== null && holder.clipRect !== undefined
+      const clipRect = hasOwnProp(holder, 'clipRect') && holder.clipRect !== null && holder.clipRect !== undefined
         ? normalizeRect(holder.clipRect)
         : null;
       const descriptor = {
