@@ -477,7 +477,7 @@ import {
 import { createAir1RuntimeAssembly, normalizePrecompiledRulesOption as decodePrecompiledRuleTable } from '../air-assembly/assembly.mjs';
 // M829: non-blocking main-shader link warmup (ANGLE program cache warmup).
 import { MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER } from '../air-render/shaders.mjs';
-import { startParallelProgramLinkWarmup } from '../air-render/parallel-link.mjs';
+import { startParallelProgramLinkWarmup, startParallelProgramCompileLink } from '../air-render/parallel-link.mjs';
 import { setAnimKernelAdapter, getAnimKernelAdapter } from '../air-runtime/render-plan-anim-records.mjs';
 import {
   applySafeAreaInsetsToViewport,
@@ -1650,6 +1650,10 @@ export function createAirGameBoot(input = {}) {
   // M829: handle returned by startParallelProgramLinkWarmup (null when skipped,
   // unsupported or already finished/cleaned). Cancelled in cleanupResources.
   let shaderWarmup = null;
+  // M841: prelinked main program handed to the real assembly, pending until
+  // createAssemblyFn resolves (then the assembly renderer owns it).
+  let prelinkedProgramForAssembly = null;
+  let prelinkedProgramGl = null;
   // M990 letterbox sync state (see applyScreenCanvasSizing): the virtual
   // canvas that owns the shared screen canvas, its last known layout rect,
   // and the viewport-proxy markers. Null until a shared-GL WebGL2 canvas binds.
@@ -6556,6 +6560,15 @@ export function createAirGameBoot(input = {}) {
       // no blocking GL queries are issued by cancel().
       attempt('shaderWarmup', () => warmup.cancel());
     }
+    if (prelinkedProgramForAssembly) {
+      const p = prelinkedProgramForAssembly;
+      const g = prelinkedProgramGl;
+      prelinkedProgramForAssembly = null;
+      prelinkedProgramGl = null;
+      attempt('prelinkedProgram', () => {
+        if (p && g && typeof g.deleteProgram === 'function') g.deleteProgram(p);
+      });
+    }
     if (loop) {
       const activeLoop = loop;
       loop = null;
@@ -8416,16 +8429,15 @@ export function createAirGameBoot(input = {}) {
     // caller entries win); decoded document images and inline SVG registry entries are merged
     // into the runtime-visible map after assembly creation / on every media refresh.
     assemblyOptions.resourceMap = prepareBootResourceMap();
-    // M829: ensure ANGLE's bounded program cache holds our main shader right
-    // before compileShaderProgram runs. Three and other scripts link many
+    // M829/M841: ensure ANGLE's bounded program cache holds our main shader
+    // right before compileShaderProgram runs. Three and other scripts link many
     // programs during boot; intervening links evict an earlier warm entry from
     // ANGLE's LRU (measured on D3D11). Cancel any still-pending early handle
     // (cancel synchronously settles its done promise to false), then submit a
     // fresh non-blocking parallel link and await its bounded, always-resolving
-    // `done`. A cache hit completes in ~30-100ms; a miss links off the main
-    // thread via KHR_parallel_shader_compile so no multi-second LINK_STATUS
-    // stall lands on the main thread here, and compileShaderProgram afterwards
-    // hits the freshly inserted cache entry.
+    // `done`. On success the exact linked program is handed to the renderer via
+    // rendererOptions (prelinkedBuiltinProgram) so no cache re-lookup can miss;
+    // on failure/timeout the sync compile path runs unchanged (fail-open).
     if ((typeof deps.createAssembly !== 'function' || deps.createAssembly === createAir1RuntimeAssembly)
       && options.disableShaderWarmup !== true) {
       if (shaderWarmup) {
@@ -8434,26 +8446,60 @@ export function createAirGameBoot(input = {}) {
         try { early.cancel(); } catch { /* idempotent */ }
       }
       checkDisposed('assembly');
+      let warmGl = null;
       try {
-        const warmGl = getSharedGL();
+        warmGl = getSharedGL();
         if (warmGl) {
-          shaderWarmup = startParallelProgramLinkWarmup(warmGl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER);
+          shaderWarmup = startParallelProgramCompileLink(warmGl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER);
         }
       } catch {
         shaderWarmup = null;
       }
       if (shaderWarmup) {
         const refresh = shaderWarmup;
-        try { await refresh.done; } catch { /* fail-open */ }
-        try { refresh.cancel(); } catch { /* idempotent no-op */ }
+        let linked = false;
+        try { linked = (await refresh.done) === true; } catch { /* fail-open */ }
         if (shaderWarmup === refresh) shaderWarmup = null;
+        if (linked) {
+          try {
+            const rr = assemblyOptions.rendererOptions;
+            const rrPlain = rr === undefined || rr === null
+              || (isObjectLike(rr) && typeof rr !== 'function' && !Array.isArray(rr));
+            const callerHasProgram = rrPlain && rr && rr.program ? true : false;
+            const candidate = typeof refresh.getProgram === 'function' ? refresh.getProgram() : null;
+            if (rrPlain && candidate && !callerHasProgram && typeof refresh.takeProgram === 'function') {
+              const linkedProgram = refresh.takeProgram();
+              if (linkedProgram) {
+                assemblyOptions.rendererOptions = {
+                  ...(rr && typeof rr === 'object' ? rr : {}),
+                  program: linkedProgram,
+                  prelinkedBuiltinProgram: true,
+                };
+                prelinkedProgramForAssembly = linkedProgram;
+                prelinkedProgramGl = warmGl;
+              }
+            }
+          } catch { /* fail-open: keep default synchronous compile */ }
+        }
+        // Idempotent post-settlement cancel: deletes the retained program only
+        // when takeProgram() did not transfer it to the renderer.
+        try { refresh.cancel(); } catch { /* idempotent no-op */ }
         checkDisposed('assembly');
       }
     }
     let created;
     try {
       created = await createAssemblyFn(assemblyOptions);
+      prelinkedProgramForAssembly = null;
+      prelinkedProgramGl = null;
     } catch (err) {
+      if (prelinkedProgramForAssembly) {
+        const p = prelinkedProgramForAssembly;
+        const g = prelinkedProgramGl;
+        prelinkedProgramForAssembly = null;
+        prelinkedProgramGl = null;
+        try { if (p && g && typeof g.deleteProgram === 'function') g.deleteProgram(p); } catch { /* best-effort */ }
+      }
       if (isAirWebBootError(err)) throw err;
       const code = err && err.code === 'AIR_ASSEMBLY_SHAPER_REQUIRED' ? CODES.SHAPER_REQUIRED : CODES.ASSEMBLY_FAILED;
       throw airWebBootError(code, `air-web-boot: AIR1 runtime assembly creation failed: ${errorMessage(err)}`, { cause: err, assemblyCode: err && err.code ? err.code : null });

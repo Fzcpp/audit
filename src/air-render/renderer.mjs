@@ -1570,8 +1570,16 @@ export class WebGL2InstancedRenderer {
       ? options.batcher
       : new RenderBatcher({ initialCapacity: this._gpuCapacityInstances });
 
-    this._ownsProgram = !options.program;
-    this._builtinShaderClipActive = !options.program && !options.vertexShader && !options.fragmentShader;
+    // prelinkedBuiltinProgram contract: caller guarantees options.program was
+    // compiled and linked from unmodified MAIN_VERTEX_SHADER / MAIN_FRAGMENT_SHADER.
+    const prelinkedBuiltinProgram = Boolean(
+      options.program
+      && options.prelinkedBuiltinProgram === true
+      && !options.vertexShader
+      && !options.fragmentShader,
+    );
+    this._ownsProgram = prelinkedBuiltinProgram || !options.program;
+    this._builtinShaderClipActive = prelinkedBuiltinProgram || (!options.program && !options.vertexShader && !options.fragmentShader);
     this.program = options.program || compileShaderProgram(
       gl,
       options.vertexShader || MAIN_VERTEX_SHADER,
