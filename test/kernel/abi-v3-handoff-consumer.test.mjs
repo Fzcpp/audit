@@ -18,15 +18,18 @@
 // that unified core artifact.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  CORE_LAYOUT_EXPORTS_V5,
+  CORE_REQUIRED_EXPORTS_V5,
+} from '../../src/air-kernel-core/core-loader.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
 const CRATE_DIR = path.join(AUDIT_DIR, 'crates', 'audit-layout-kernel');
 const DIST_WASM = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
-const VS_WASM = path.join(AUDIT_DIR, 'out', 'abi-v3-layout', 'audit_layout_kernel.wasm');
 
 const V3_EXPORTS = Object.freeze([
   'air_layout_set_side_tables_ust1_from_segment',
@@ -196,18 +199,15 @@ test('M242 Rust integration test is abi-v3 gated and covers the negative matrix'
   assert.ok(v2Abi.includes('m242_handoff_failures_leave_session_state_and_output_digest_bit_identical'));
 });
 
-test('M242/M247 abi-v3 wasm surface (unified core) exposes the 4 handoff exports', async (t) => {
-  const wasmPath = process.env.AUDIT_LAYOUT_ABI_V3_WASM || VS_WASM;
-  if (!existsSync(wasmPath)) {
-    t.skip('abi-v3 wasm artifact not built; run cargo build --release --target wasm32-unknown-unknown --features abi-v3');
-    return;
-  }
-  const { instance } = await WebAssembly.instantiate(readFileSync(wasmPath), {});
-  const api = instance.exports;
-  const names = Object.keys(api);
+test('M242/M247 abi-v3 wasm surface (unified core) exposes the 4 handoff exports', async () => {
+  const bytes = readFileSync(DIST_WASM);
+  const module = new WebAssembly.Module(bytes);
+  const names = WebAssembly.Module.exports(module).map((entry) => entry.name);
   const airLayout = names.filter((name) => name.startsWith('air_layout_'));
-  assert.equal(airLayout.length, V3_EXPORTS_COUNT, '44 air_layout_* function exports');
-  assert.equal(names.length, 47, '44 functions + memory + __data_end + __heap_base');
+  assert.equal(airLayout.length, CORE_LAYOUT_EXPORTS_V5.length, 'unified core exports the full air_layout_* namespace');
+  assert.equal(names.length, CORE_REQUIRED_EXPORTS_V5.length, 'unified core exports the live required surface (functions + memory)');
+  const instance = await WebAssembly.instantiate(module, {});
+  const api = instance.exports;
   for (const name of V3_EXPORTS) {
     assert.equal(typeof api[name], 'function', `${name} exported`);
   }
