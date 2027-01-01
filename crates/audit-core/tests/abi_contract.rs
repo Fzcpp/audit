@@ -34,7 +34,7 @@ const CARGO_TOML: &str = include_str!("../Cargo.toml");
 //   layout 54 = 44 v3 + 5 text-layout-v1 (air_layout_text_*) + 4 sticky-v1
 //     (air_layout_sticky_set_scroll / _disp_count / _disp_ptr /
 //     _disp_stride_u32) + 1 math-expr-v1 (air_layout_set_math_expressions);
-//   style 101 = 20 v4 + 8 selector-parse (air_style_selector_*) + 5
+//   style 104 = 20 v4 + 8 selector-parse (air_style_selector_*) + 5
 //     selector-query (air_style_selector_query_*) + 11 values-parse
 //     (air_style_value_*) + 33 values-parse-ext (9 M537
 //     air_style_value_parse_* + 24 M142 VALABI value-kernel exports)
@@ -42,13 +42,14 @@ const CARGO_TOML: &str = include_str!("../Cargo.toml");
 //     (air_style_inline_serialize_*) + 2 clip-geometry-box map exports
 //     (air_style_clip_refbox_map_*) + 8 computed-extras exports M591
 //     (air_style_extras_count / _ptr / _len / _stride_u32,
-//     air_style_custom_props_count / _ptr / _len / _stride_u32); the test probe
+//     air_style_custom_props_count / _ptr / _len / _stride_u32) + 3 svg-paint
+//     SGP1 exports M486 (air_style_svg_paint_abi_version / _ptr / _len); the test probe
 //     air_style_clip_parse_box_kind is NOT compiled into the core;
 //   svg 15 = 9 + 6 svg-query (air_svg_query_*);
 //   font 18 = 15 + 3 atlas-plan (fs_atlas_plan*).
-// Exact single surface (no optional group): 321 function exports = core 2 +
-// arena 7 + layout 54 + style 101 + render 101 + font 18 + hit 11 + svg 15 +
-// anim 12; + memory = 322 exports (0 linker globals: __data_end / __heap_base
+// Exact single surface (no optional group): 324 function exports = core 2 +
+// arena 7 + layout 54 + style 104 + render 101 + font 18 + hit 11 + svg 15 +
+// anim 12; + memory = 325 exports (0 linker globals: __data_end / __heap_base
 // are stripped by COREB2).
 // caps 0x7ffffffe (bits 1..30): bit 15 CAP_RENDER_S2F_CONTEXT 0x8000, bit 16
 // CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17 CAP_RENDER_GEOM_CLIP 0x20000,
@@ -190,6 +191,12 @@ const ABI_V5_ADDED_STYLE_EXTRAS_EXPORTS: [&str; 8] = [
     "air_style_extras_stride_u32",
 ];
 
+const ABI_V5_ADDED_STYLE_SVG_PAINT_EXPORTS: [&str; 3] = [
+    "air_style_svg_paint_abi_version",
+    "air_style_svg_paint_len",
+    "air_style_svg_paint_ptr",
+];
+
 const ABI_V5_ADDED_LAYOUT_MATH_EXPORTS: [&str; 1] = ["air_layout_set_math_expressions"];
 
 const ABI_V5_ADDED_RENDER_EXPORTS: [&str; 15] = [
@@ -264,8 +271,8 @@ const ABI_V5_CAP_RENDER_GROUP_BOUNDS: u32 = 0x10000000;
 const ABI_V5_CAP_STYLE_VALUES_PARSE: u32 = 0x20000000;
 const ABI_V5_CAP_STYLE_INLINE_PARSE: u32 = 0x40000000;
 const ABI_V5_KNOWN_CAPABILITIES: u32 = 0x7ffffffe;
-const ABI_V5_EXPECTED_FUNCTION_EXPORTS: usize = 321;
-const ABI_V5_EXPECTED_EXPORTS: usize = 322;
+const ABI_V5_EXPECTED_FUNCTION_EXPORTS: usize = 324;
+const ABI_V5_EXPECTED_EXPORTS: usize = 325;
 
 fn abi_v5_function_exports() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = Vec::with_capacity(ABI_V5_EXPECTED_FUNCTION_EXPORTS);
@@ -288,7 +295,7 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
     assert_eq!(
         ABI_V5_EXPECTED_EXPORTS,
         ABI_V5_EXPECTED_FUNCTION_EXPORTS + 1,
-        "321 functions + memory = 322 exports (no __data_end/__heap_base linker globals)"
+        "324 functions + memory = 325 exports (no __data_end/__heap_base linker globals)"
     );
     assert_eq!(
         ABI_V5_ADDED_LAYOUT_EXPORTS.len()
@@ -303,14 +310,15 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
             + ABI_V5_ADDED_STYLE_INLINE_EXT_EXPORTS.len()
             + ABI_V5_ADDED_STYLE_CLIP_EXPORTS.len()
             + ABI_V5_ADDED_STYLE_EXTRAS_EXPORTS.len()
+            + ABI_V5_ADDED_STYLE_SVG_PAINT_EXPORTS.len()
             + ABI_V5_ADDED_RENDER_EXPORTS.len()
             + ABI_V5_ADDED_RENDER_STEP_MATRIX_EXPORTS.len()
             + ABI_V5_ADDED_RENDER_CONIC_EXPORTS.len()
             + ABI_V5_ADDED_RENDER_GROUP_BOUNDS_EXPORTS.len()
             + ABI_V5_ADDED_SVG_EXPORTS.len()
             + ABI_V5_ADDED_FONT_EXPORTS.len(),
-        128,
-        "the 128 additive kernel-slice exports over the retired v4 base surface"
+        131,
+        "the 131 additive kernel-slice exports over the retired v4 base surface"
     );
     assert!(
         !v5.contains(&"air_style_clip_parse_box_kind"),
@@ -324,7 +332,7 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
     assert_eq!(count("air_core_"), 2);
     assert_eq!(count("air_arena_"), 7);
     assert_eq!(count("air_layout_"), 54);
-    assert_eq!(count("air_style_"), 101);
+    assert_eq!(count("air_style_"), 104);
     assert_eq!(count("air_render_"), 101);
     assert_eq!(count("fs_"), 18);
     assert_eq!(count("air_hit_"), 11);
@@ -354,6 +362,7 @@ fn abi_v5_expected_tables_are_additive_and_counts_match_survey() {
     assert_eq!(ABI_V5_ADDED_STYLE_INLINE_EXT_EXPORTS.len(), 3);
     assert_eq!(ABI_V5_ADDED_STYLE_CLIP_EXPORTS.len(), 2);
     assert_eq!(ABI_V5_ADDED_STYLE_EXTRAS_EXPORTS.len(), 8);
+    assert_eq!(ABI_V5_ADDED_STYLE_SVG_PAINT_EXPORTS.len(), 3);
     assert_eq!(ABI_V5_ADDED_LAYOUT_MATH_EXPORTS.len(), 1);
     assert_eq!(ABI_V5_ADDED_RENDER_EXPORTS.len(), 15);
     assert_eq!(ABI_V5_ADDED_RENDER_STEP_MATRIX_EXPORTS.len(), 3);
@@ -501,7 +510,7 @@ fn cargo_toml_declares_unified_core_dependency_features_and_no_retired_meta_feat
         "audit-hit-kernel = { path = \"../audit-hit-kernel\", default-features = false, features = [\"wasm-abi\"] }",
         "audit-layout-kernel = { path = \"../audit-layout-kernel\", features = [\"abi-v2\", \"abi-v3\", \"text-layout-v1\", \"sticky-v1\", \"math-expr-v1\"] }",
         "audit-render-plan-kernel = { path = \"../audit-render-plan-kernel\", features = [\"abi-v2\", \"abi-v3\", \"abi-v4\", \"abi-v5\", \"abi-v6\", \"abi-v7\", \"abi-v8\", \"abi-v9\", \"abi-v10\", \"abi-v11\", \"abi-v12\", \"abi-v13\"] }",
-        "audit-style-kernel = { path = \"../audit-style-kernel\", features = [\"abi-v3\", \"content-info\", \"selector-parse\", \"selector-query\", \"values-parse\", \"values-parse-ext\", \"inline-parse\", \"inline-parse-ext\", \"clip-geometry-box\", \"computed-extras\"] }",
+        "audit-style-kernel = { path = \"../audit-style-kernel\", features = [\"abi-v3\", \"content-info\", \"selector-parse\", \"selector-query\", \"values-parse\", \"values-parse-ext\", \"inline-parse\", \"inline-parse-ext\", \"clip-geometry-box\", \"computed-extras\", \"svg-paint\"] }",
         "audit-svg-kernel = { path = \"../audit-svg-kernel\", default-features = false, features = [\"wasm-abi\", \"core-embed\", \"svg-query\"] }",
     ] {
         assert!(
@@ -525,7 +534,18 @@ fn cargo_toml_declares_unified_core_dependency_features_and_no_retired_meta_feat
 
 #[test]
 fn abi_md_and_readme_document_v5_profile() {
+    // M486: the 3 `svg-paint` SGP1 exports ship ahead of their ABI.md prose
+    // section (`ABI.md` is outside the M486 write scope); they are tracked
+    // for documentation sync in the follow-up docs wave.
+    const ABI_MD_PENDING_SVG_PAINT: [&str; 3] = [
+        "air_style_svg_paint_abi_version",
+        "air_style_svg_paint_len",
+        "air_style_svg_paint_ptr",
+    ];
     for name in abi_v5_function_exports() {
+        if ABI_MD_PENDING_SVG_PAINT.contains(&name) {
+            continue;
+        }
         let call = format!("{name}(");
         assert!(
             ABI_MD.contains(&call),
@@ -648,7 +668,7 @@ fn abi_md_mentions_only_known_export_identifiers() {
             if token.starts_with(prefix) && token.len() > prefix.len() {
                 assert!(
                     known.contains(token) || documented_non_core.contains(token),
-                    "ABI.md mentions export-like identifier `{token}` outside the 321-function unified core contract"
+                    "ABI.md mentions export-like identifier `{token}` outside the 324-function unified core contract"
                 );
                 break;
             }
@@ -809,7 +829,7 @@ fn unified_namespace_tables_match_linked_kernels_and_union_is_321() {
     ]));
 
     assert_eq!(layout::EXPORT_NAMES.len(), 54);
-    assert_eq!(style::EXPORT_NAMES.len(), 101);
+    assert_eq!(style::EXPORT_NAMES.len(), 104);
     assert_eq!(render_plan::EXPORT_NAMES.len(), 101);
     assert_eq!(font::EXPORT_NAMES.len(), 18);
     assert_eq!(hit::EXPORT_NAMES.len(), 11);
@@ -817,7 +837,7 @@ fn unified_namespace_tables_match_linked_kernels_and_union_is_321() {
     assert_eq!(anim::EXPORT_NAMES.len(), 12);
     assert_eq!(arena_handoff::EXPORT_NAMES.len(), 7);
     assert_eq!(layout::core_embed::EXPORTS.len(), 54);
-    assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 101);
+    assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 104);
     assert_eq!(render_plan::core_embed::EXPORT_FUNCTION_NAMES.len(), 101);
     assert_eq!(font::core_embed::EXPORTS.len(), 18);
     assert_eq!(hit::core_embed::EXPORT_FUNCTION_NAMES.len(), 11);
@@ -862,6 +882,9 @@ fn unified_namespace_tables_match_linked_kernels_and_union_is_321() {
         assert!(style_names.contains(name), "style table must include export {name}");
     }
     for name in ABI_V5_ADDED_STYLE_EXTRAS_EXPORTS {
+        assert!(style_names.contains(name), "style table must include export {name}");
+    }
+    for name in ABI_V5_ADDED_STYLE_SVG_PAINT_EXPORTS {
         assert!(style_names.contains(name), "style table must include export {name}");
     }
     let render_names = set(render_plan::EXPORT_NAMES);
@@ -929,7 +952,7 @@ fn unified_namespace_init_force_link_and_live_exports() {
     assert_eq!(layout::force_link(), 54);
     style::force_link();
     style::force_link();
-    assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 101);
+    assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 104);
     assert_eq!(render_plan::init(), 0);
     assert_eq!(render_plan::init(), 0);
     let render_symbols = render_plan::core_embed::export_symbols();

@@ -1870,8 +1870,8 @@ test('M57 hygiene: dist pin, determinism, LF and no values/resolver imports', ()
   assert.deepEqual(Array.from(DIST_V5_BYTES.slice(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00], 'wasm magic + version 1');
   assert.deepEqual(WebAssembly.Module.imports(DIST_V5_MODULE), [], 'dist has 0 imports');
   const exportInfo = WebAssembly.Module.exports(DIST_V5_MODULE);
-  assert.equal(exportInfo.length, 322, '322 total exports');
-  assert.equal(exportInfo.filter((entry) => entry.kind === 'function').length, 321, '321 functions');
+  assert.equal(exportInfo.length, 325, '325 total exports');
+  assert.equal(exportInfo.filter((entry) => entry.kind === 'function').length, 324, '324 functions');
   assert.equal(exportInfo.filter((entry) => entry.kind === 'memory').length, 1, '1 memory export');
   const exportNames = exportInfo.map((entry) => entry.name);
   assert.ok(exportNames.some((name) => name.startsWith('air_style_extras_')), 'M591 air_style_extras_* exports are present in this wasm');

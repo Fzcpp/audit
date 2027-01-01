@@ -329,10 +329,10 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 test('KT13 ABI5: dist probe exports abi 5 + capabilities 0x7ffffffe and routes all 8 namespaces', () => {
-  assert.equal(Object.keys(REAL_EXPORTS).length, 322);
+  assert.equal(Object.keys(REAL_EXPORTS).length, 325);
   const functions = Object.keys(REAL_EXPORTS).filter((key) => typeof REAL_EXPORTS[key] === 'function');
   assert.equal(functions.length, CORE_FUNCTION_EXPORT_COUNT_V5);
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 321);
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 324);
   assert.equal(REAL_EXPORTS.air_core_abi_version(), 5);
   assert.equal(REAL_EXPORTS.air_core_capabilities(), 0x7ffffffe);
 
@@ -341,7 +341,7 @@ test('KT13 ABI5: dist probe exports abi 5 + capabilities 0x7ffffffe and routes a
   assert.equal(mask, CORE_KNOWN_MASK_V5);
   assert.equal(validateCapabilities(mask), 0x7ffffffe);
 
-  const prefixCounts = {"layout":54,"style":101,"render":101,"font":18,"hit":11,"svg":15,"anim":12,"arena":7};
+  const prefixCounts = {"layout":54,"style":104,"render":101,"font":18,"hit":11,"svg":15,"anim":12,"arena":7};
   for (const ns of CORE_NAMESPACES_V5) {
     assert.equal(canUseCore(REAL_EXPORTS, ns), true, `${ns}: live probe advertises the namespace bit`);
     const prefix = { layout: 'air_layout_', style: 'air_style_', render: 'air_render_', font: 'fs_', hit: 'air_hit_', svg: 'air_svg_', anim: 'air_anim_', arena: 'air_arena_' }[ns];

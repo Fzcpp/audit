@@ -331,7 +331,7 @@ test('KT29 kernel surface: committed dist wasm exports the style/layout/value/in
   const exportNames = WebAssembly.Module.exports(CORE_MODULE).map((entry) => entry.name);
   assert.equal(WebAssembly.Module.imports(CORE_MODULE).length, 0, 'kernel wasm must stay import-free');
   assert.equal(new Set(exportNames).size, exportNames.length, 'export names must be unique');
-  assert.equal(exportNames.length, 322, 'dist export count is 322 (321 fn + 1 memory)');
+  assert.equal(exportNames.length, 325, 'dist export count is 325 (324 fn + 1 memory)');
 
   // Required unified-core exports are asserted present below.
   for (const name of [

@@ -1246,11 +1246,11 @@ test('KT01 T2c: hygiene — committed dist surface, manifest integrity, determin
   // zero globals, zero imports; M591 air_style_extras_* exports are present.
   assert.equal(WebAssembly.Module.imports(WASM_MODULE).length, 0, 'dist has 0 imports');
   const names = WebAssembly.Module.exports(WASM_MODULE).map((entry) => entry.name);
-  assert.equal(names.length, 322, '322 total exports');
+  assert.equal(names.length, 325, '325 total exports');
   assert.equal(
     names.filter((name) => name !== 'memory').length,
-    321,
-    '321 functions',
+    324,
+    '324 functions',
   );
   assert.equal(names.filter((name) => name.startsWith('air_style_extras_')).length, 4, 'M591 extras exports present');
   for (const required of [

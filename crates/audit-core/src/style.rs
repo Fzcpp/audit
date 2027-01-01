@@ -1,4 +1,4 @@
-//! Style namespace (`air_style_*`, 101 exports): the 20 base/handoff exports
+//! Style namespace (`air_style_*`, 104 exports): the 20 base/handoff exports
 //! (15 default + 2 `abi-v3` handoff producers + 3 `content-info` exports)
 //! plus the style kernel's `selector-parse`, `selector-query`, `values-parse`,
 //! `values-parse-ext`, `inline-parse`, `inline-parse-ext`, `clip-geometry-box`
@@ -43,7 +43,7 @@ pub use audit_style_kernel::core_embed;
 /// Capability bit set in `air_core_capabilities()` while this namespace is linked.
 pub const CAPABILITY_BIT: u32 = crate::CAP_STYLE;
 
-/// The 101 `air_style_*` exports of the unified core: the 20 base/handoff
+/// The 104 `air_style_*` exports of the unified core: the 20 base/handoff
 /// exports plus the 8 M392 `selector-parse` VNODE-1a parser exports
 /// (`air_style_selector_abi_version`, `air_style_selector_parse`,
 /// `air_style_selector_program_ptr` / `_len`, `air_style_selector_error_code`
@@ -78,7 +78,9 @@ pub const CAPABILITY_BIT: u32 = crate::CAP_STYLE;
 /// kernel's probe-only feature `clip-parse-box-probe` (not enabled by the
 /// core), so it is not part of the linked core surface.
 /// M591 adds the 8 `computed-extras` SCX1/SCR1 exports (folded under
-/// `CAP_STYLE`).
+/// `CAP_STYLE`). M486 adds the 3 `svg-paint` SGP1 SVG paint word-stream
+/// exports (`air_style_svg_paint_abi_version`, `air_style_svg_paint_ptr`,
+/// `air_style_svg_paint_len`, also folded under `CAP_STYLE`).
 pub const EXPORT_NAMES: &[&str] = &[
     "air_style_abi_version",
     "air_style_clip_refbox_map_len",
@@ -137,6 +139,9 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_style_side_bytes_ptr",
     "air_style_side_row_count",
     "air_style_styles_ptr",
+    "air_style_svg_paint_abi_version",
+    "air_style_svg_paint_len",
+    "air_style_svg_paint_ptr",
     "air_style_value_abi_version",
     "air_style_value_decompose_affine_percent_calc",
     "air_style_value_error_code",
@@ -213,6 +218,12 @@ pub const CLIP_GEOMETRY_BOX_CAPABILITY_BIT: u32 = crate::CAP_STYLE;
 /// the existing `CAP_STYLE` namespace bit (bit 2, `0x04`) just like the clip
 /// refbox map and content-info exports — no new capability bit is allocated.
 pub const COMPUTED_EXTRAS_CAPABILITY_BIT: u32 = crate::CAP_STYLE;
+/// The 3 additive `svg-paint` SGP1 SVG paint word-stream exports (M486:
+/// `air_style_svg_paint_abi_version` / `_ptr` / `_len`) fold under the
+/// existing `CAP_STYLE` namespace bit (bit 2, `0x04`) just like the clip
+/// refbox map, content-info and computed-extras exports — no new capability
+/// bit is allocated.
+pub const SVG_PAINT_CAPABILITY_BIT: u32 = crate::CAP_STYLE;
 
 /// Retain every `air_style_*` C ABI export in the unified core artifact.
 ///

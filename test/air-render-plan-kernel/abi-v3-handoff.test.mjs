@@ -84,15 +84,15 @@ function itemSnapshot(e, handle) {
 
 
 test(
-  'abi-v3 handoff: unified core 321 functions / 322 exports (101 air_render_*), 0 imports, handoff negatives fail closed, rev1 style rows accepted',
+  'abi-v3 handoff: unified core 324 functions / 325 exports (101 air_render_*), 0 imports, handoff negatives fail closed, rev1 style rows accepted',
   () => {
     const module = new WebAssembly.Module(readFileSync(CORE_WASM_PATH));
     const imports = WebAssembly.Module.imports(module);
     const exportsList = WebAssembly.Module.exports(module);
     const funcs = exportsList.filter((e) => e.kind === 'function').map((e) => e.name).sort();
     assert.equal(imports.length, 0);
-    assert.equal(exportsList.length, 322);
-    assert.equal(funcs.length, 321);
+    assert.equal(exportsList.length, 325);
+    assert.equal(funcs.length, 324);
     assert.equal(funcs.filter((name) => name.startsWith('air_render_')).length, 101, '101 air_render_* functions');
     assert.equal(exportsList.filter((e) => e.kind === 'memory').length, 1, 'one memory export');
     assert.deepEqual(

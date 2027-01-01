@@ -2732,3 +2732,50 @@ pub extern "C" fn air_style_value_parse_grid_track_list(ptr: u32, len: u32, kind
         }
     })())
 }
+
+// M486 SGP1 SVG paint per-node word-stream exports (`svg-paint` feature).
+// Memory safety: these exports take only a `u32` session handle (never an
+// input pointer), never call `Vec::from_raw_parts`, and return a pointer
+// directly into the target session's owned `svg_paint_bytes` `Vec<u8>`
+// allocation. The pointer stays valid until the next `register_rules` /
+// `set_tree` / `resolve` / `session_free` on that session; buffers are never
+// shared across sessions. Before `resolve` or for a bad/freed handle:
+// `ptr = 0`, `len = 0`.
+
+/// `air_style_svg_paint_abi_version()` (`svg-paint` feature, M486) — SGP1
+/// carrier ABI version (`1`). `air_style_abi_version()` stays `1`.
+#[cfg(feature = "svg-paint")]
+#[no_mangle]
+pub extern "C" fn air_style_svg_paint_abi_version() -> u32 {
+    crate::svg_paint::SVG_PAINT_ABI_VERSION
+}
+
+/// Pointer to the session-owned `SGP1` v1 SVG paint word stream
+/// (`svg-paint` feature, M486); `0` before resolve or for a bad handle.
+#[cfg(feature = "svg-paint")]
+#[no_mangle]
+pub extern "C" fn air_style_svg_paint_ptr(handle: u32) -> u32 {
+    with_session_ref(handle, |session| {
+        if session.output.is_none() || session.svg_paint_bytes.is_empty() {
+            0
+        } else {
+            session.svg_paint_bytes.as_ptr() as u32
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// Byte length of the `SGP1` v1 SVG paint word stream (`svg-paint` feature,
+/// M486); `0` before resolve or for a bad handle.
+#[cfg(feature = "svg-paint")]
+#[no_mangle]
+pub extern "C" fn air_style_svg_paint_len(handle: u32) -> u32 {
+    with_session_ref(handle, |session| {
+        if session.output.is_none() {
+            0
+        } else {
+            session.svg_paint_bytes.len() as u32
+        }
+    })
+    .unwrap_or(0)
+}

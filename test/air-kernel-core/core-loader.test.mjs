@@ -236,7 +236,7 @@ function assertLoaderError(fn, code, check) {
 // 1. Contract constants (frozen exported names, ABI 5 surface)
 // ---------------------------------------------------------------------------
 
-test('export contract: 321 ABI 5 function exports across 8 namespaces + core probes, 322 dist exports', () => {
+test('export contract: 324 ABI 5 function exports across 8 namespaces + core probes, 325 dist exports', () => {
   assert.equal(CORE_ABI_VERSION, 5);
   assert.equal(CORE_ABI_VERSION_V5, 5);
   assert.equal(CORE_MEMORY_EXPORT, 'memory');
@@ -246,7 +246,7 @@ test('export contract: 321 ABI 5 function exports across 8 namespaces + core pro
   assert.deepEqual(CORE_CORE_EXPORTS, ['air_core_abi_version', 'air_core_capabilities']);
   assert.equal(CORE_ARENA_EXPORTS.length, 7);
   assert.equal(CORE_LAYOUT_EXPORTS_V5.length, 54);
-  assert.equal(CORE_STYLE_EXPORTS_V5.length, 101);
+  assert.equal(CORE_STYLE_EXPORTS_V5.length, 104);
   assert.equal(CORE_RENDER_EXPORTS_V5.length, 101);
   assert.equal(CORE_FONT_EXPORTS_V5.length, 18);
   assert.equal(CORE_HIT_EXPORTS.length, 11);
@@ -266,10 +266,10 @@ test('export contract: 321 ABI 5 function exports across 8 namespaces + core pro
   assert.equal(CORE_CAPABILITY_BITS, CORE_CAPABILITY_BITS_V5);
   assert.equal(CORE_NAMESPACE_CAPABILITY, CORE_NAMESPACE_CAPABILITY_V5);
 
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT, 321);
-  assert.equal(CORE_FUNCTION_EXPORTS.length, 321);
-  assert.equal(CORE_REQUIRED_EXPORTS.length, 322);
-  assert.equal(CORE_REQUIRED_EXPORTS[321], 'memory');
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT, 324);
+  assert.equal(CORE_FUNCTION_EXPORTS.length, 324);
+  assert.equal(CORE_REQUIRED_EXPORTS.length, 325);
+  assert.equal(CORE_REQUIRED_EXPORTS[324], 'memory');
   assert.deepEqual(Object.keys(CORE_NAMESPACE_EXPORTS).sort(), [
     'anim', 'arena', 'font', 'hit', 'layout', 'render', 'style', 'svg',
   ]);
@@ -290,7 +290,7 @@ test('export contract: 321 ABI 5 function exports across 8 namespaces + core pro
   ]);
 
   const all = new Set(CORE_FUNCTION_EXPORTS);
-  assert.equal(all.size, 321);
+  assert.equal(all.size, 324);
   for (const name of CORE_LAYOUT_EXPORTS) assert.ok(name.startsWith('air_layout_'), name);
   for (const name of CORE_STYLE_EXPORTS) assert.ok(name.startsWith('air_style_'), name);
   for (const name of CORE_RENDER_EXPORTS) assert.ok(name.startsWith('air_render_'), name);
@@ -324,7 +324,7 @@ test('export contract: 321 ABI 5 function exports across 8 namespaces + core pro
   assert.deepEqual(Object.keys(CORE_ABI_PROFILES), ['5']);
   assert.equal(CORE_ABI_PROFILES[5].abi, 5);
   assert.equal(CORE_ABI_PROFILES[5].abiVersion, 5);
-  assert.equal(CORE_ABI_PROFILES[5].functionExportCount, 321);
+  assert.equal(CORE_ABI_PROFILES[5].functionExportCount, 324);
   assert.equal(CORE_ABI_PROFILES[5].optionalFunctionExportCount, 0);
   assert.equal(CORE_ABI_PROFILES[5].wasmRelativePath, CORE_WASM_RELATIVE_PATH);
   assert.equal(resolveCoreAbiProfile(undefined), CORE_ABI_PROFILES[5]);
@@ -338,15 +338,15 @@ test('ABI 5 contract matches the committed crates/audit-core/dist/audit_core.was
   const module = new WebAssembly.Module(V5_BYTES);
   assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist must have 0 imports');
   const entries = WebAssembly.Module.exports(module);
-  assert.equal(entries.length, 322);
+  assert.equal(entries.length, 325);
   const nonFunctions = entries
     .filter((entry) => entry.kind !== 'function')
     .map((entry) => `${entry.name}:${entry.kind}`)
     .sort();
   assert.deepEqual(nonFunctions, ['memory:memory']);
   const fnNames = entries.filter((entry) => entry.kind === 'function').map((entry) => entry.name);
-  assert.equal(fnNames.length, 321);
-  assert.equal(new Set(fnNames).size, 321);
+  assert.equal(fnNames.length, 324);
+  assert.equal(new Set(fnNames).size, 324);
   assert.deepEqual([...fnNames].sort(), [...CORE_FUNCTION_EXPORTS_V5].sort());
   assert.deepEqual([...CORE_REQUIRED_EXPORTS_V5].sort(), entries.map((entry) => entry.name).sort());
 
@@ -511,7 +511,7 @@ test('validateCoreExports returns { exports, memory, capabilities } for a valid 
   assert.equal(result2.memory, realMemory);
 });
 
-test('validateCoreExports rejects every missing function export (all 321 names)', () => {
+test('validateCoreExports rejects every missing function export (all 324 names)', () => {
   for (const name of CORE_FUNCTION_EXPORTS_V5) {
     const broken = createMockExports();
     delete broken[name];
@@ -524,7 +524,7 @@ test('validateCoreExports rejects every missing function export (all 321 names)'
   }
 });
 
-test('validateCoreExports rejects every non-function function export (all 321 names)', () => {
+test('validateCoreExports rejects every non-function function export (all 324 names)', () => {
   for (const name of CORE_FUNCTION_EXPORTS_V5) {
     const broken = createMockExports({ [name]: 42 });
     assertLoaderError(
@@ -1303,7 +1303,7 @@ test('synthetic single-namespace and partial modules fail closed with exact miss
   const layoutError = captureThrow(() => loadCoreWasm({ wasmBytes: layoutOnlyBytes }));
   assert.ok(layoutError instanceof CoreLoaderError);
   assert.equal(layoutError.code, CORE_LOADER_ERROR.MISSING_EXPORT);
-  assert.equal(layoutError.missing.length, 321 - CORE_LAYOUT_EXPORTS_V5.length);
+  assert.equal(layoutError.missing.length, 324 - CORE_LAYOUT_EXPORTS_V5.length);
   assert.ok(layoutError.missing.includes('air_core_abi_version'));
   assert.ok(layoutError.missing.includes('air_core_capabilities'));
   assert.ok(layoutError.missing.includes('air_style_abi_version'));
@@ -1316,27 +1316,27 @@ test('synthetic single-namespace and partial modules fail closed with exact miss
     wasmBytes: buildCoreWasm({ omitExports: omitExcept(fontOnlyExports) }),
   }));
   assert.equal(fontError.code, CORE_LOADER_ERROR.MISSING_EXPORT);
-  assert.equal(fontError.missing.length, 321 - CORE_FONT_EXPORTS_V5.length);
+  assert.equal(fontError.missing.length, 324 - CORE_FONT_EXPORTS_V5.length);
   assert.ok(fontError.missing.includes('air_core_abi_version'));
   assert.ok(fontError.missing.includes('air_layout_abi_version'));
   assert.ok(!fontError.missing.some((name) => name.startsWith('fs_')));
 
   const moduleError = captureThrow(() => validateCoreModule(new WebAssembly.Module(layoutOnlyBytes)));
   assert.equal(moduleError.code, CORE_LOADER_ERROR.MISSING_EXPORT);
-  assert.equal(moduleError.missing.length, 321 - CORE_LAYOUT_EXPORTS_V5.length);
+  assert.equal(moduleError.missing.length, 324 - CORE_LAYOUT_EXPORTS_V5.length);
 
   await assert.rejects(
     loadCoreWasmAsync({ wasmBytes: layoutOnlyBytes }),
     (err) => err instanceof CoreLoaderError
       && err.code === CORE_LOADER_ERROR.MISSING_EXPORT
-      && err.missing.length === 321 - CORE_LAYOUT_EXPORTS_V5.length,
+      && err.missing.length === 324 - CORE_LAYOUT_EXPORTS_V5.length,
   );
   const styleOnlyExports = new Set(CORE_STYLE_EXPORTS_V5);
   await assert.rejects(
     loadCoreWasmAsync({ wasmBytes: buildCoreWasm({ omitExports: omitExcept(styleOnlyExports) }) }),
     (err) => err instanceof CoreLoaderError
       && err.code === CORE_LOADER_ERROR.MISSING_EXPORT
-      && err.missing.length === 321 - CORE_STYLE_EXPORTS_V5.length,
+      && err.missing.length === 324 - CORE_STYLE_EXPORTS_V5.length,
   );
 
   // Even with only one extra missing export on an otherwise complete ABI 5 surface, it fails closed.

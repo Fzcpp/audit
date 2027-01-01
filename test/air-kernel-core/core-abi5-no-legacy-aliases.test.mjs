@@ -122,12 +122,12 @@ test('M561: ABI 5 profile tables and *_V5 exports are unchanged', () => {
   assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist/audit_core.wasm');
   assert.equal(CORE_WASM_RELATIVE_PATH_V5, CORE_WASM_RELATIVE_PATH);
   assert.deepEqual(Object.keys(CORE_ABI_PROFILES), ['5']);
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 321);
-  assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 321);
-  assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 322);
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 324);
+  assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 324);
+  assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 325);
   assert.equal(CORE_CAPABILITY_BITS_V5.KNOWN_MASK, 0x7ffffffe);
   assert.equal(CORE_ABI_PROFILES[5].abiVersion, 5);
-  assert.equal(CORE_ABI_PROFILES[5].functionExportCount, 321);
+  assert.equal(CORE_ABI_PROFILES[5].functionExportCount, 324);
   assert.equal(CORE_ABI_PROFILES[5].capabilityBits.KNOWN_MASK, 0x7ffffffe);
 
   const dist = loadCoreWasm({ wasmBytes: V5_BYTES });
@@ -214,15 +214,15 @@ test('M561: profile resolvers and loadCoreWasm reject literal ABI 1,2,3,4 with t
   }
 });
 
-test('M561/M142: dist loads and exposes ABI 5, caps 0x7ffffffe, 322 exports, 0 imports, and validates cleanly', () => {
+test('M561/M142: dist loads and exposes ABI 5, caps 0x7ffffffe, 325 exports, 0 imports, and validates cleanly', () => {
   const module = new WebAssembly.Module(V5_BYTES);
   assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist must have 0 imports');
-  assert.equal(WebAssembly.Module.exports(module).length, 322, 'dist must expose 322 exports (321 fn + memory)');
+  assert.equal(WebAssembly.Module.exports(module).length, 325, 'dist must expose 325 exports (324 fn + memory)');
   const loaded = loadCoreWasm({ wasmBytes: V5_BYTES });
   assert.equal(loaded.exports.air_core_abi_version(), 5);
   assert.equal(loaded.exports.air_core_capabilities(), 0x7ffffffe);
   assert.equal(loaded.capabilities, 0x7ffffffe);
-  assert.equal(Object.keys(loaded.exports).length, 322);
+  assert.equal(Object.keys(loaded.exports).length, 325);
   assert.equal(loaded.memory, loaded.exports.memory);
   assert.ok(loaded.memory.buffer.byteLength > 0);
 

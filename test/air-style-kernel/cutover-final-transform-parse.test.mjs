@@ -43,8 +43,8 @@ const WASM_PATH = fileURLToPath(
 const ADAPTER_SOURCE_PATH = fileURLToPath(
   new URL('../../src/air-style/value-core-adapter.mjs', import.meta.url),
 );
-const PINNED_WASM_SHA256 = '96d12f33e62ef8fe2580d6979845d3b3590ca44624dfef8aa62b1ac96d647fd5';
-const PINNED_EXPORT_COUNT = 322;
+const PINNED_WASM_SHA256 = '05c69d90985a26061f5496da3c9f3e79ed9e8caad5409f9be8bbd437dd9a6afc';
+const PINNED_EXPORT_COUNT = 325;
 const TRANSFORM_STRIDE = 48;
 const FILTER_STRIDE = 44;
 const LENGTH_STRIDE = 16;
@@ -154,7 +154,7 @@ function assertTypedError(fn, code) {
   return caught;
 }
 
-test('KT03 dist surface: 322 exports, 0 imports, pinned sha256, value ABI 1 and transform export present', () => {
+test('KT03 dist surface: 325 exports, 0 imports, pinned sha256, value ABI 1 and transform export present', () => {
   assert.equal(wasmBytes.length > 0, true, 'committed dist wasm must be non-empty');
   assert.deepEqual(
     Array.from(wasmBytes.slice(0, 8)),

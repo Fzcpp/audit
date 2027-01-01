@@ -1100,13 +1100,13 @@ test('KT08-14 invalid rules/tree/viewport inputs and direct wasm calls return ty
 test('KT08-15 dist export surface, non-writable wasm exports, determinism and module hygiene', () => {
   const real = freshExports();
   const names = Object.keys(real);
-  assert.equal(names.length, 322, 'committed dist export count (321 functions + memory)');
+  assert.equal(names.length, 325, 'committed dist export count (324 functions + memory)');
   assert.equal(real.air_core_abi_version(), 5, 'core ABI version');
   assert.equal(real.air_core_capabilities(), 0x7ffffffe, 'core capabilities mask');
   assert.equal(real.air_layout_abi_version(), 2, 'layout ABI version');
   assert.equal(real.air_style_abi_version(), 1, 'style ABI version');
   assert.equal(names.filter((name) => name.startsWith('air_layout_')).length, 54, 'layout export count');
-  assert.equal(names.filter((name) => name.startsWith('air_style_')).length, 101, 'style export count');
+  assert.equal(names.filter((name) => name.startsWith('air_style_')).length, 104, 'style export count');
   assert.ok(
     names.some((name) => /^air_style_extras_/.test(name)),
     'M591 air_style_extras_* exports are present on the unified core',

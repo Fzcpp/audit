@@ -69,7 +69,7 @@ function makeHost(impl) {
 
 const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code === code && e.errCode === code;
 
-test('export profiles: only the audit-core ABI v5 profile exists (322/322) and it matches committed dist export names', () => {
+test('export profiles: only the audit-core ABI v5 profile exists (325/325) and it matches committed dist export names', () => {
   assert.equal(WX_WASM_LOADER_SCHEMA_VERSION, 'audit-wx-wasm-loader/1');
   assert.equal(WX_WASM_LOADER_EVIDENCE_LAYER, 'L1-static-host-shim');
 
@@ -82,10 +82,10 @@ test('export profiles: only the audit-core ABI v5 profile exists (322/322) and i
 
   assert.ok(Array.isArray(AUDIT_CORE_EXPORTS));
   assert.ok(Array.isArray(AUDIT_CORE_REQUIRED_EXPORTS));
-  assert.equal(AUDIT_CORE_EXPORTS.length, 322);
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 322);
-  assert.equal(new Set(AUDIT_CORE_EXPORTS).size, 322);
-  assert.equal(new Set(AUDIT_CORE_REQUIRED_EXPORTS).size, 322);
+  assert.equal(AUDIT_CORE_EXPORTS.length, 325);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 325);
+  assert.equal(new Set(AUDIT_CORE_EXPORTS).size, 325);
+  assert.equal(new Set(AUDIT_CORE_REQUIRED_EXPORTS).size, 325);
   assert.equal(AUDIT_CORE_V5_EXPORTS, AUDIT_CORE_EXPORTS);
   assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS, AUDIT_CORE_REQUIRED_EXPORTS);
   for (const name of ['air_style_content_count', 'air_style_content_len', 'air_style_content_ptr']) {
@@ -103,8 +103,8 @@ test('export profiles: only the audit-core ABI v5 profile exists (322/322) and i
   assert.ok(Object.isFrozen(WASM_EXPORT_PROFILES));
   assert.equal(coreProfile.exportNames, AUDIT_CORE_EXPORTS);
   assert.equal(coreProfile.requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);
-  assert.equal(coreProfile.expectedExportCount, 322);
-  assert.equal(coreProfile.requiredExportCount, 322);
+  assert.equal(coreProfile.expectedExportCount, 325);
+  assert.equal(coreProfile.requiredExportCount, 325);
   assert.equal(Object.prototype.hasOwnProperty.call(coreProfile, 'optionalExports'), false);
   assert.equal(coreProfile.rejectUnexpectedExports, true);
   assert.equal(WASM_EXPORT_PROFILES['audit-layout-kernel'], undefined);
@@ -117,8 +117,8 @@ test('export profiles: only the audit-core ABI v5 profile exists (322/322) and i
   const entries = WebAssembly.Module.exports(mod);
   const actual = entries.map((e) => e.name).sort();
   assert.equal(new Set(actual).size, actual.length, 'committed dist exports are unique');
-  assert.equal(CORE_WASM_EXPORT_COUNT, 322, `committed dist export count ${CORE_WASM_EXPORT_COUNT}`);
-  assert.equal(entries.filter((e) => e.kind === 'function').length, 321, 'committed dist exports 321 functions');
+  assert.equal(CORE_WASM_EXPORT_COUNT, 325, `committed dist export count ${CORE_WASM_EXPORT_COUNT}`);
+  assert.equal(entries.filter((e) => e.kind === 'function').length, 324, 'committed dist exports 324 functions');
   assert.equal(entries.filter((e) => e.kind === 'memory').length, 1, 'committed dist exports exactly one memory');
   assert.equal(entries.filter((e) => e.kind === 'global').length, 0, 'committed dist exports 0 linker globals');
   assert.equal(CORE_WASM_EXPORT_COUNT, AUDIT_CORE_EXPORTS.length);
@@ -214,8 +214,8 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
   assert.equal(res1.module, fakeModule);
   assert.equal(res1.validatedExports, true);
   assert.equal(res1.profile, 'audit-core');
-  assert.equal(res1.expectedExports.length, 322);
-  assert.equal(res1.exportCount, 322);
+  assert.equal(res1.expectedExports.length, 325);
+  assert.equal(res1.exportCount, 325);
   assert.deepEqual([...res1.exportNames].sort(), [...AUDIT_CORE_REQUIRED_EXPORTS].sort());
   assert.equal(res1.hostKind, 'injected');
   assert.equal(res1.hostSource, 'options.host');
@@ -245,10 +245,10 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
     host: fullHost.host,
     profile: 'audit-core',
   });
-  assert.equal(res5.exportCount, 322);
+  assert.equal(res5.exportCount, 325);
   assert.equal(res5.exportNames.includes('__data_end'), false);
   assert.equal(res5.exportNames.includes('__heap_base'), false);
-  assert.equal(res5.expectedExports.length, 322);
+  assert.equal(res5.expectedExports.length, 325);
 });
 
 test('default host adaptation binds WXWebAssembly only; no ambient WebAssembly host discovery or byte fallback', async () => {

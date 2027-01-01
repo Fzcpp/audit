@@ -196,16 +196,16 @@ function assertRect(rect, expected, label) {
 // 1. dist export surface + production pin Set equality
 // ---------------------------------------------------------------------------
 
-test('M531/M545 dist surface: 322 exports / style 101 with the 2 refbox map exports and probe absent, exact-equal to every pin list', () => {
+test('M531/M545 dist surface: 325 exports / style 104 with the 2 refbox map exports and probe absent, exact-equal to every pin list', () => {
   const module = new WebAssembly.Module(V5_WASM);
   assert.deepEqual(WebAssembly.Module.imports(module), [], 'dist must have 0 imports');
   const entries = WebAssembly.Module.exports(module);
   const names = entries.map((e) => e.name);
   const fns = entries.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(names.length, 322, '322 exports = 321 functions + memory');
-  assert.equal(fns.length, 321, '321 function exports');
+  assert.equal(names.length, 325, '325 exports = 324 functions + memory');
+  assert.equal(fns.length, 324, '324 function exports');
   const styleNames = fns.filter((n) => n.startsWith('air_style_'));
-  assert.equal(styleNames.length, 101, 'style namespace 101 functions (includes the 2 clip-geometry-box map exports and 4 air_style_extras_* exports)');
+  assert.equal(styleNames.length, 104, 'style namespace 104 functions (includes the 2 clip-geometry-box map exports, 4 air_style_extras_* exports and 3 air_style_svg_paint_* exports)');
   for (const name of ['air_style_clip_refbox_map_ptr', 'air_style_clip_refbox_map_len']) {
     assert.ok(styleNames.includes(name), `dist must export ${name}`);
   }
@@ -216,10 +216,10 @@ test('M531/M545 dist surface: 322 exports / style 101 with the 2 refbox map expo
 
   const sortedNames = [...names].sort();
   // core-loader: 321 function exports + memory = 322 required.
-  assert.equal(coreLoader.CORE_FUNCTION_EXPORTS_V5.length, 321);
-  assert.equal(coreLoader.CORE_FUNCTION_EXPORT_COUNT_V5, 321);
-  assert.equal(coreLoader.CORE_REQUIRED_EXPORTS_V5.length, 322);
-  assert.equal(coreLoader.CORE_STYLE_EXPORTS_V5.length, 101);
+  assert.equal(coreLoader.CORE_FUNCTION_EXPORTS_V5.length, 324);
+  assert.equal(coreLoader.CORE_FUNCTION_EXPORT_COUNT_V5, 324);
+  assert.equal(coreLoader.CORE_REQUIRED_EXPORTS_V5.length, 325);
+  assert.equal(coreLoader.CORE_STYLE_EXPORTS_V5.length, 104);
   assert.deepEqual([...coreLoader.CORE_FUNCTION_EXPORTS_V5].sort(), [...fns].sort(), 'core-loader function set equals dist');
   assert.deepEqual(
     [...coreLoader.CORE_REQUIRED_EXPORTS_V5].sort(),
@@ -227,21 +227,21 @@ test('M531/M545 dist surface: 322 exports / style 101 with the 2 refbox map expo
     'core-loader required set equals dist',
   );
   // core-gate
-  assert.equal(coreGate.EXPECTED_EXPORTS_V5.length, 322);
-  assert.equal(coreGate.EXPECTED_EXPORT_COUNT_V5, 322);
+  assert.equal(coreGate.EXPECTED_EXPORTS_V5.length, 325);
+  assert.equal(coreGate.EXPECTED_EXPORT_COUNT_V5, 325);
   assert.deepEqual(
     coreGate.EXPECTED_EXPORTS_V5.filter((e) => e.kind === 'function').map((e) => e.name).sort(),
     [...fns].sort(),
     'core-gate function table equals dist',
   );
   // wx loader
-  assert.equal(wxLoader.AUDIT_CORE_V5_EXPORTS.length, 322);
-  assert.equal(wxLoader.AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 322);
+  assert.equal(wxLoader.AUDIT_CORE_V5_EXPORTS.length, 325);
+  assert.equal(wxLoader.AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 325);
   assert.equal(wxLoader.AUDIT_CORE_V5_ADDITIVE_EXPORTS.length, 119);
   assert.deepEqual([...wxLoader.AUDIT_CORE_V5_EXPORTS].sort(), sortedNames, 'wx loader allowed set equals dist');
   // package gate
-  assert.equal(packageGate.AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 322);
-  assert.equal(packageGate.AUDIT_WASM_FINAL_FORM.core.requiredNames.length, 322);
+  assert.equal(packageGate.AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 325);
+  assert.equal(packageGate.AUDIT_WASM_FINAL_FORM.core.requiredNames.length, 325);
   assert.deepEqual([...packageGate.AUDIT_WASM_FINAL_FORM.core.allowedExports].sort(), sortedNames, 'package-gate allowed set equals dist');
 });
 

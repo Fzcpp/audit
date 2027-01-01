@@ -193,7 +193,8 @@ fn export_surface_counts_per_feature_combination() {
         + if cfg!(feature = "clip-geometry-box") { 2 } else { 0 }
         + if cfg!(feature = "values-parse-ext") { 33 } else { 0 }
         + if cfg!(feature = "inline-parse-ext") { 3 } else { 0 }
-        + if cfg!(feature = "computed-extras") { 8 } else { 0 };
+        + if cfg!(feature = "computed-extras") { 8 } else { 0 }
+        + if cfg!(feature = "svg-paint") { 3 } else { 0 };
     assert_eq!(ABI_FUNCTION_EXPORTS.len(), expected_len);
     let unique: BTreeSet<&str> = ABI_FUNCTION_EXPORTS.iter().copied().collect();
     assert_eq!(unique.len(), ABI_FUNCTION_EXPORTS.len());
@@ -211,6 +212,7 @@ fn export_surface_counts_per_feature_combination() {
         ("air_style_value_parse_shadow_list", cfg!(feature = "values-parse-ext")),
         ("air_style_inline_serialize_entries", cfg!(feature = "inline-parse-ext")),
         ("air_style_extras_count", cfg!(feature = "computed-extras")),
+        ("air_style_svg_paint_ptr", cfg!(feature = "svg-paint")),
     ] {
         assert_eq!(ABI_FUNCTION_EXPORTS.contains(&name), enabled, "{name}");
     }

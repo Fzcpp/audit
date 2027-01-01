@@ -48,7 +48,8 @@ pub const ABI_FUNCTION_EXPORT_COUNT: usize = 15
     + if cfg!(feature = "clip-geometry-box") { 2 } else { 0 }
     + if cfg!(feature = "values-parse-ext") { 33 } else { 0 }
     + if cfg!(feature = "inline-parse-ext") { 3 } else { 0 }
-    + if cfg!(feature = "computed-extras") { 8 } else { 0 };
+    + if cfg!(feature = "computed-extras") { 8 } else { 0 }
+    + if cfg!(feature = "svg-paint") { 3 } else { 0 };
 
 const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
     const BASE: [&'static str; 15] = [
@@ -171,6 +172,11 @@ const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
         "air_style_custom_props_len",
         "air_style_custom_props_stride_u32",
     ];
+    const SVG_PAINT: [&'static str; 3] = [
+        "air_style_svg_paint_abi_version",
+        "air_style_svg_paint_ptr",
+        "air_style_svg_paint_len",
+    ];
     let mut out = [""; N];
     let mut n = 0usize;
     let mut i = 0usize;
@@ -255,6 +261,14 @@ const fn build_abi_function_exports<const N: usize>() -> [&'static str; N] {
         let mut i = 0usize;
         while i < COMPUTED_EXTRAS.len() {
             out[n] = COMPUTED_EXTRAS[i];
+            n += 1;
+            i += 1;
+        }
+    }
+    if cfg!(feature = "svg-paint") {
+        let mut i = 0usize;
+        while i < SVG_PAINT.len() {
+            out[n] = SVG_PAINT[i];
             n += 1;
             i += 1;
         }
@@ -485,6 +499,15 @@ pub fn force_link() {
         ];
         let _ = core::hint::black_box(extra);
     }
+    #[cfg(feature = "svg-paint")]
+    {
+        let extra: [usize; 3] = [
+            abi::air_style_svg_paint_abi_version as *const () as usize,
+            abi::air_style_svg_paint_ptr as *const () as usize,
+            abi::air_style_svg_paint_len as *const () as usize,
+        ];
+        let _ = core::hint::black_box(extra);
+    }
 }
 
 /// ABI version (`air_style_abi_version()`).
@@ -656,4 +679,11 @@ pub fn publish_segments(handle: u32) -> u32 {
 #[cfg(feature = "abi-v3")]
 pub fn segment_id(handle: u32, kind: u32) -> u32 {
     abi::air_style_segment_id(handle, kind)
+}
+
+/// Copy of the session's `SGP1` v1 table (`svg-paint`, M486), or `None` for a
+/// bad handle (empty before `resolve`).
+#[cfg(feature = "svg-paint")]
+pub fn svg_paint_bytes(handle: u32) -> Option<Vec<u8>> {
+    abi::with_session_ref(handle, |session| session.svg_paint_bytes().to_vec())
 }

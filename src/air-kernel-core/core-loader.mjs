@@ -17,8 +17,8 @@
  *   - `air_core_capabilities() -> u32` bitmask validated with the same rules
  *     as `capability-router.mjs`: bit 0 is reserved and must be 0, bits 1..30
  *     are known (0x7ffffffe), unknown bits are rejected instead of masked off;
- *   - all 321 required function exports (core 2 + arena 7 + layout 54 +
- *     style 101 + render 101 + font 18 + hit 11 + svg 15 + anim 12) plus the
+ *   - all 324 required function exports (core 2 + arena 7 + layout 54 +
+ *     style 104 + render 101 + font 18 + hit 11 + svg 15 + anim 12) plus the
  *     single `memory` export;
  *   - exactly one exported memory, named `memory`, exposing a `buffer` with a
  *     numeric `byteLength`; no other non-function exports are permitted (the
@@ -52,8 +52,8 @@ export const CORE_CORE_EXPORTS = Object.freeze([
 // the single authoritative artifact directory, and every export table below is
 // the exact committed dist surface.
 //
-//   321 required function exports = core 2 + arena 7 + layout 54 (44 v3 +
-//   5 text-layout-v1 + 4 sticky-v1 + 1 math-expr-v1) + style 101 (20 v4 + 8 selector-parse +
+//   324 required function exports = core 2 + arena 7 + layout 54 (44 v3 +
+//   5 text-layout-v1 + 4 sticky-v1 + 1 math-expr-v1) + style 104 (20 v4 + 8 selector-parse +
 //   5 selector-query + 11 values-parse + 9 values-parse-ext + 11 inline-parse
 //   + 3 inline-parse-ext + 2 clip-geometry-box refbox map; the test probe
 //   air_style_clip_parse_box_kind is behind clip-parse-box-probe and is NOT
@@ -63,7 +63,7 @@ export const CORE_CORE_EXPORTS = Object.freeze([
 //   filter-matrix abi-v9 + 3 GEOM-2 bg-geometry abi-v10 + 3 COMP-1a
 //   filter-step-matrix abi-v11 + 3 COMP-1b bg-conic abi-v12 + 7 COMP-1d
 //   group-bounds abi-v13) + font 18 (15 + 3 atlas-plan) + hit 11 + svg 15
-//   (9 + 6 svg-query) + anim 12; plus the single `memory` export = 322
+//   (9 + 6 svg-query) + anim 12; plus the single `memory` export = 325
 //   exports (the __data_end / __heap_base linker globals are stripped at
 //   build time).
 //   Capability mask 0x7ffffffe (bits 1..30). No optional group remains.
@@ -194,6 +194,9 @@ export const CORE_STYLE_EXPORTS_V5 = Object.freeze([
   'air_style_side_bytes_ptr',
   'air_style_side_row_count',
   'air_style_styles_ptr',
+  'air_style_svg_paint_abi_version',
+  'air_style_svg_paint_len',
+  'air_style_svg_paint_ptr',
   'air_style_value_abi_version',
   'air_style_value_decompose_affine_percent_calc',
   'air_style_value_error_code',
@@ -430,7 +433,7 @@ export const CORE_NAMESPACE_EXPORTS_V5 = Object.freeze({
   arena: CORE_ARENA_EXPORTS,
 });
 
-/** All 321 required ABI 5 function exports. */
+/** All 324 required ABI 5 function exports. */
 export const CORE_FUNCTION_EXPORTS_V5 = Object.freeze([
   ...CORE_CORE_EXPORTS,
   ...CORE_ARENA_EXPORTS,
@@ -443,9 +446,9 @@ export const CORE_FUNCTION_EXPORTS_V5 = Object.freeze([
   ...CORE_ANIM_EXPORTS,
 ]);
 
-export const CORE_FUNCTION_EXPORT_COUNT_V5 = 321;
+export const CORE_FUNCTION_EXPORT_COUNT_V5 = 324;
 
-/** The 321 ABI 5 function exports plus the single required `memory` export (322). */
+/** The 324 ABI 5 function exports plus the single required `memory` export (325). */
 export const CORE_REQUIRED_EXPORTS_V5 = Object.freeze([
   ...CORE_FUNCTION_EXPORTS_V5,
   CORE_MEMORY_EXPORT,
@@ -1325,7 +1328,7 @@ function callCoreExport(exportsObj, name) {
 }
 
 /**
- * Validate an instantiated unified core exports object fail-closed: all 321
+ * Validate an instantiated unified core exports object fail-closed: all 324
  * ABI 5 function exports present and callable, exactly one memory export
  * named `memory` with a numeric-byteLength buffer,
  * `air_core_abi_version() === 5` and a valid `air_core_capabilities()`
@@ -1621,7 +1624,7 @@ async function instantiateCoreAsync(source, WA, opts, profile = CORE_ABI_PROFILE
  *     { instance }`; a Promise result throws `ASYNC_LOAD_REQUIRED`.
  *   - `imports`: wasm import object (default `{}`).
  *   - `abi`: core ABI profile; must be absent or `5` (the only profile since
- *     M483 S5-7a: 321 required functions / abi 5 / caps 0x7ffffffe). An array
+ *     M483 S5-7a: 324 required functions / abi 5 / caps 0x7ffffffe). An array
  *     of `5` is accepted for callers passing a candidate list. Retired ABI
  *     1-4 values fail closed with `CORE_LOADER_INVALID_OPTIONS`.
  *

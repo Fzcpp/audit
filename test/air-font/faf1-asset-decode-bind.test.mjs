@@ -254,11 +254,11 @@ function rustRegisterStatus(bytes) {
 // 1. Committed dist surface the codec/kernel binding relies on
 // ---------------------------------------------------------------------------
 
-test('KT24 dist exports the FAF1 kernel binding surface: ABI 5, caps 0x7ffffffe, 322 exports (321 fn + 1 memory), 0 imports', () => {
+test('KT24 dist exports the FAF1 kernel binding surface: ABI 5, caps 0x7ffffffe, 325 exports (324 fn + 1 memory), 0 imports', () => {
   const exports = freshCoreExports();
   const names = Object.keys(exports);
 
-  assert.equal(names.length, 322, 'dist carries exactly 322 exports (321 fn + 1 memory)');
+  assert.equal(names.length, 325, 'dist carries exactly 325 exports (324 fn + 1 memory)');
   assert.equal(WebAssembly.Module.imports(CORE_MODULE).length, 0, 'dist is import-free');
   assert.equal(typeof exports.memory, 'object');
   assert.ok(exports.memory.buffer.byteLength > 0);

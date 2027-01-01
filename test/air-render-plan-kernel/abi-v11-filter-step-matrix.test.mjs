@@ -305,12 +305,12 @@ function expectedColorSteps(specs) {
 // Export surface / stride probes
 // ---------------------------------------------------------------------------
 
-test('abi-v11 surface: unified core 321 functions / 322 exports (101 air_render_*), 0 imports, stride 16, abi version 3', () => {
+test('abi-v11 surface: unified core 324 functions / 325 exports (101 air_render_*), 0 imports, stride 16, abi version 3', () => {
   const kernel = abiV11Kernel();
   assert.equal(kernel.imports.length, 0);
   const funcExports = kernel.exports.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(funcExports.length, 321);
-  assert.equal(kernel.exports.length, 322);
+  assert.equal(funcExports.length, 324);
+  assert.equal(kernel.exports.length, 325);
   assert.equal(funcExports.filter((n) => n.startsWith('air_render_')).length, 101, 'air_render_ function exports');
   assert.equal(kernel.exports.filter((e) => e.kind === 'memory').length, 1, 'memory exports');
   assert.ok(kernel.exports.some((e) => e.kind === 'memory' && e.name === 'memory'), 'memory export named memory');

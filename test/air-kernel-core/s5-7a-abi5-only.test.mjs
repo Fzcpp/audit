@@ -65,15 +65,15 @@ test('M483 core-loader: ABI 5 is the default and only profile (CORE_ABI_PROFILES
   assert.equal(CORE_ABI_VERSION_V5, 5);
   assert.equal(CORE_WASM_RELATIVE_PATH, 'crates/audit-core/dist/audit_core.wasm');
   assert.equal(CORE_WASM_RELATIVE_PATH_V5, CORE_WASM_RELATIVE_PATH);
-  assert.equal(CORE_ABI_PROFILES[5].functionExportCount, 321);
+  assert.equal(CORE_ABI_PROFILES[5].functionExportCount, 324);
   assert.equal(CORE_ABI_PROFILES[5].abiVersion, 5);
   assert.equal(CORE_ABI_PROFILES[5].capabilityBits.KNOWN_MASK, 0x7ffffffe);
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 321);
-  assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 321);
-  assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 322);
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 324);
+  assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 324);
+  assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 325);
   assert.equal(CORE_CAPABILITY_BITS_V5.KNOWN_MASK, 0x7ffffffe);
   assert.equal(CORE_NAMESPACE_EXPORTS_V5.layout.length, 54);
-  assert.equal(CORE_NAMESPACE_EXPORTS_V5.style.length, 101);
+  assert.equal(CORE_NAMESPACE_EXPORTS_V5.style.length, 104);
   assert.equal(CORE_NAMESPACE_EXPORTS_V5.render.length, 101);
   assert.equal(CORE_NAMESPACE_EXPORTS_V5.font.length, 18);
   assert.equal(CORE_NAMESPACE_EXPORTS_V5.svg.length, 15);
@@ -130,12 +130,12 @@ test('M483 core-loader: options.abi 1..4 fail closed with typed CORE_LOADER_INVA
   assertLoaderInvalidOptions(() => loadCoreWasm({ wasmBytes: V5_BYTES, abi: '5' }), 'abi "5"');
 });
 
-test('M483 core-loader: committed dist passes resolution (322 exports / caps 0x7ffffffe)', () => {
+test('M483 core-loader: committed dist passes resolution (325 exports / caps 0x7ffffffe)', () => {
   const loaded = loadCoreWasm({ wasmBytes: V5_BYTES });
   assert.equal(loaded.exports.air_core_abi_version(), 5);
   assert.equal(loaded.exports.air_core_capabilities(), 0x7ffffffe);
   assert.equal(loaded.capabilities, 0x7ffffffe);
-  assert.ok(Object.keys(loaded.exports).length >= 322);
+  assert.ok(Object.keys(loaded.exports).length >= 325);
 
   const explicit = loadCoreWasm({ wasmBytes: V5_BYTES, abi: 5 });
   assert.equal(explicit.capabilities, 0x7ffffffe);

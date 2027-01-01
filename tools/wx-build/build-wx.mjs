@@ -9,7 +9,7 @@
 //   `__AUDIT_WX_AIR_ENGINE__`）、`audit-wasm` 子包（M186 单一统一核心
 //   audit_core.wasm + audit_core.wasm.br 孪生 + 极小 game.js 占位），执行 AIR1
 //   引擎级零模板 boot 预热（bootWxAuditEngine：经 wx-wasm-loader 的 audit-core
-//   profile 单次实例化 ABI v5 统一核心（322 必需导出），plain 失败回退 .wasm.br，双缺失/
+//   profile 单次实例化 ABI v5 统一核心（325 必需导出），plain 失败回退 .wasm.br，双缺失/
 //   ABI 不符 fail-closed；不触碰模板/IR/旧 kernel 会话），随后才加载各游戏分包。
 // - 每个游戏分包 games/<id>/：package.bin（AIR1 容器原样入包，不压缩/不 JSON 化）
 //   + game.js（AIR1 薄工厂：从全局槽惰性取引擎，不跨分包 require，顶层零副作用）
@@ -26,8 +26,8 @@
 //   crates/audit-core/dist 或显式核心覆盖（auditWasmOverrides / coreWasmPath /
 //   coreBrWasmPath）；--wasm 仅可指向 audit_core.wasm[.br] 且 --wasm-out 必须匹配
 //   规范路径，任何其他 wasm source/dest/wasmUrl 一律 fail-closed 拒绝
-//   （WX_BUILD_INVALID_WASM_URL）。plan 阶段校验探针 ABI exports（ABI 5 唯一 322 必需
-//   / 322 允许）/ 0 imports / core ABI / br 孪生逐字节一致。
+//   （WX_BUILD_INVALID_WASM_URL）。plan 阶段校验探针 ABI exports（ABI 5 唯一 325 必需
+//   / 325 允许）/ 0 imports / core ABI / br 孪生逐字节一致。
 // - 默认（唯一真实构建，M341）：始终打包引擎 bundle（默认入口
 //   tools/wx-build/engine-entry.mjs；也可 --engine-entry/--engine-bundle 指定）
 //   并强制 stage 规范统一核心对；不允许无 wasm 的真实构建。探针-only 构建
@@ -165,8 +165,8 @@ const AUDIT_CORE_DIST = Object.freeze({
   packagePath: WX_ENTRY_AUDIT_CORE_WASM_PATHS.core,
   packageBrPath: WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr,
   // M446/M485: the default unified core is the ABI 5 artifact built from
-  // crates/audit-core default features (abi 5, caps 0x7ffffffe; 322 exports total
-  // = 322 allowed = 322 required: 321 functions + memory, 0 linker globals).
+  // crates/audit-core default features (abi 5, caps 0x7ffffffe; 325 exports total
+  // = 325 allowed = 325 required: 324 functions + memory, 0 linker globals).
   distRel: ['crates', 'audit-core', 'dist', 'audit_core.wasm'],
   distBrRel: ['crates', 'audit-core', 'dist', 'audit_core.wasm.br'],
 });
@@ -233,7 +233,7 @@ const CANONICAL_AUDIT_WASM_SOURCE_MAP = new Map([
 const AUDIT_CORE_ALLOWED_EXPORTS = new Set(AUDIT_CORE_EXPORTS);
 
 // M485 (S5-7b): the audit-core build contract is ABI 5 only (dist, the
-// M446 default staged artifact): 322 required / 322 allowed exports, caps
+// M446 default staged artifact): 325 required / 325 allowed exports, caps
 // known+required 0x7ffffffe. ABI 4 and older cores fail closed on the
 // export surface and the air_core_abi_version() probe.
 const AUDIT_CORE_ABI_CONTRACT = Object.freeze({
@@ -2057,7 +2057,7 @@ function resolveCoreWasmOverride(options, key) {
 // M186/M232/M256/M386/M418/M485 fail-closed build-time validation of the
 // unified core pair (ABI 5 only, the default staged artifact is dist):
 //   - plain wasm compiles, 0 imports, audit-core ABI 5 profile surface:
-//     322 required / 322 allowed (319 namespace exports incl. the 128 additive
+//     325 required / 325 allowed (322 namespace exports incl. the 131 additive
 //     v5 slice exports + 2 core ABI + memory, 0 globals, caps known+required 0x7ffffffe);
 //   - ABI probe: air_core_abi_version() is 5 and air_core_capabilities()
 //     satisfies the ABI 5 known/required capability contract (ABI 4

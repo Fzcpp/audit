@@ -412,10 +412,10 @@ function runCase({
 // 1. Export surface / stride probes
 // ---------------------------------------------------------------------------
 
-test('abi-v10: unified core export surface 321 functions / 322 exports (101 air_render_*) and geometry stride 24', () => {
+test('abi-v10: unified core export surface 324 functions / 325 exports (101 air_render_*) and geometry stride 24', () => {
   const kernel = abiV10Kernel();
-  assert.equal(kernel.exports.length, 322, 'total exports');
-  assert.equal(kernel.exports.filter((e) => e.kind === 'function').length, 321, 'function exports');
+  assert.equal(kernel.exports.length, 325, 'total exports');
+  assert.equal(kernel.exports.filter((e) => e.kind === 'function').length, 324, 'function exports');
   assert.equal(kernel.imports.length, 0, 'imports');
   const names = kernel.exports.map((e) => e.name);
   const funcExports = kernel.exports.filter((e) => e.kind === 'function').map((e) => e.name);

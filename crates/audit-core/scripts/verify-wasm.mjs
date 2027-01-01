@@ -406,7 +406,7 @@ export const EXPECTED_FUNCTION_EXPORTS_V4 = Object.freeze([
 //   layout 54 = 44 v3 + 5 text-layout-v1 (air_layout_text_*) + 4 sticky-v1
 //     (air_layout_sticky_set_scroll / _disp_count / _disp_ptr /
 //     _disp_stride_u32) + 1 math-expr-v1 (air_layout_set_math_expressions);
-//   style 101 = 20 v4 + 8 selector-parse (air_style_selector_*) + 5
+//   style 104 = 20 v4 + 8 selector-parse (air_style_selector_*) + 5
 //     selector-query (air_style_selector_query_*) + 11 values-parse
 //     (air_style_value_*) + 9 values-parse-ext (air_style_value_parse_*)
 //     + 24 M142 VALABI value-kernel exports (air_style_value_evaluate_calc
@@ -418,9 +418,9 @@ export const EXPECTED_FUNCTION_EXPORTS_V4 = Object.freeze([
 //     compiled into the core;
 //   svg 15 = 9 + 6 svg-query (air_svg_query_*);
 //   font 18 = 15 + 3 atlas-plan (fs_atlas_plan*).
-// Exact single surface (no optional group): 321 function exports = core 2 +
-// arena 7 + layout 54 + style 101 + render 101 + font 18 + hit 11 + svg 15 +
-// anim 12; plus memory = 322 exports (the __data_end / __heap_base linker
+// Exact single surface (no optional group): 324 function exports = core 2 +
+// arena 7 + layout 54 + style 104 + render 101 + font 18 + hit 11 + svg 15 +
+// anim 12; plus memory = 325 exports (the __data_end / __heap_base linker
 // global exports are stripped by build-wasm.mjs).
 // Capability mask 0x7ffffffe (bits 1..30): bit 15 CAP_RENDER_S2F_CONTEXT
 // 0x8000, bit 16 CAP_RENDER_S2I_INSTANCE_RANGE 0x10000, bit 17
@@ -520,6 +520,9 @@ export const STYLE_FUNCTION_EXPORTS_V5 = Object.freeze([
   'air_style_selector_query_program_ensure',
   'air_style_selector_query_result_count',
   'air_style_selector_query_result_ptr',
+  'air_style_svg_paint_abi_version',
+  'air_style_svg_paint_len',
+  'air_style_svg_paint_ptr',
   'air_style_value_abi_version',
   'air_style_value_decompose_affine_percent_calc',
   'air_style_value_error_code',

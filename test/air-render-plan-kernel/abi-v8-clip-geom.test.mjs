@@ -341,11 +341,11 @@ function runScene(kernel, scene, options = {}) {
 test('abi-v8: unified core export contract, stride 16, 0 imports', () => {
   const kernel = abiV8Kernel();
   assert.equal(kernel.imports.length, 0);
-  assert.equal(kernel.exports.length, 322, 'unified core total exports');
+  assert.equal(kernel.exports.length, 325, 'unified core total exports');
   const functionNames = kernel.exports
     .filter((e) => e.kind === 'function')
     .map((e) => e.name);
-  assert.equal(functionNames.length, 321, 'unified core function exports');
+  assert.equal(functionNames.length, 324, 'unified core function exports');
   assert.equal(
     functionNames.filter((name) => name.startsWith('air_render_')).length,
     101,

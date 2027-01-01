@@ -785,12 +785,12 @@ function realAbiV8Kernel() {
   return realKernelPromise;
 }
 
-test('M400 abi-v8 kernel: unified core surface (322 exports / 321 functions / 101 air_render_*, 0 imports, render abi 3) + detection + adapter surface', () => {
+test('M400 abi-v8 kernel: unified core surface (325 exports / 324 functions / 101 air_render_*, 0 imports, render abi 3) + detection + adapter surface', () => {
   const kernel = realAbiV8Kernel();
   assert.equal(WebAssembly.Module.imports(kernel.module).length, 0, '0 imports');
-  assert.equal(kernel.exports.length, 322, '322 total exports');
+  assert.equal(kernel.exports.length, 325, '325 total exports');
   const funcNames = kernel.exports.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(funcNames.length, 321, '321 function exports');
+  assert.equal(funcNames.length, 324, '324 function exports');
   assert.equal(funcNames.filter((name) => name.startsWith('air_render_')).length, 101, '101 air_render_* functions');
   assert.equal(kernel.exports.filter((e) => e.kind === 'memory').length, 1, 'one memory export');
   assert.deepEqual(

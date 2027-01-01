@@ -229,6 +229,13 @@ fn init_is_idempotent_and_preserves_abi_contract() {
             "air_style_custom_props_stride_u32",
         ]);
     }
+    if cfg!(feature = "svg-paint") {
+        expected.extend([
+            "air_style_svg_paint_abi_version",
+            "air_style_svg_paint_ptr",
+            "air_style_svg_paint_len",
+        ]);
+    }
     assert_eq!(ABI_FUNCTION_EXPORTS.as_slice(), expected.as_slice());
     assert_eq!(ABI_FUNCTION_EXPORTS.len(), 15
         + if cfg!(feature = "abi-v3") { 2 } else { 0 }
@@ -240,7 +247,8 @@ fn init_is_idempotent_and_preserves_abi_contract() {
         + if cfg!(feature = "clip-geometry-box") { 2 } else { 0 }
         + if cfg!(feature = "values-parse-ext") { 9 } else { 0 }
         + if cfg!(feature = "inline-parse-ext") { 3 } else { 0 }
-        + if cfg!(feature = "computed-extras") { 8 } else { 0 });
+        + if cfg!(feature = "computed-extras") { 8 } else { 0 }
+        + if cfg!(feature = "svg-paint") { 3 } else { 0 });
 
     for _ in 0..3 {
         core_embed::init();

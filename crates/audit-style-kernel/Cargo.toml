@@ -96,6 +96,10 @@ inline-parse-ext = ["inline-parse"]
 # `air_style_extras_*` / `air_style_custom_props_*` exports. Off by default so
 # the default audit-style-kernel surface stays byte-identical (15 / 18).
 computed-extras = []
+# M486 SGP1: SVG paint per-node word-stream carrier behind 3 additive
+# `air_style_svg_paint_*` exports (abi_version / ptr / len). Off by default so
+# the default audit-style-kernel surface stays byte-identical (15 / 18).
+svg-paint = []
 
 [lib]
 name = "audit_style_kernel"
