@@ -104,7 +104,7 @@ const NAMED_ENTITIES = entityTable({
   theta: 0x03B8, thetasym: 0x03D1, thinsp: 0x2009, tilde: 0x02DC, uarr: 0x2191, upsih: 0x03D2,
   upsilon: 0x03C5, weierp: 0x2118, xi: 0x03BE, zeta: 0x03B6, zwj: 0x200D, zwnj: 0x200C,
   // Remaining Latin-1 / ASCII-alias semicolon forms (123), M649: every
-  // legacy name below also has a semicolon form in the HTML table.
+  // name below also has a no-semicolon form in the HTML table.
   AElig: 0x00C6, Aacute: 0x00C1, Acirc: 0x00C2, Agrave: 0x00C0, Aring: 0x00C5, Atilde: 0x00C3,
   Auml: 0x00C4, Ccedil: 0x00C7, Cedilla: 0x00B8, CenterDot: 0x00B7, DiacriticalAcute: 0x00B4, DiacriticalGrave: 0x0060,
   Dot: 0x00A8, DoubleDot: 0x00A8, ETH: 0x00D0, Eacute: 0x00C9, Ecirc: 0x00CA, Egrave: 0x00C8,
@@ -219,13 +219,13 @@ const C1_REMAP = Object.freeze({
   0x9e: 0x017e, 0x9f: 0x0178,
 });
 /*
- * Legacy named references decodable without a trailing semicolon
- * (HTML named-reference table entries lacking ';'). Text context decodes
- * them; inside attribute values they stay literal when followed by
- * alphanumeric or '=' (spec in-attribute rule) — see decodeEntities opts.
+ * HTML named references decodable without a trailing semicolon
+ * (named-reference table entries lacking ';'). Text context decodes them;
+ * inside attribute values they stay literal when followed by alphanumeric
+ * or '=' (spec in-attribute rule) — see decodeEntities opts.
  */
-// Full HTML legacy (no-semicolon) set (106 names, all Latin-1), M649.
-const LEGACY_NAMED_ENTITIES = entityTable({
+// Full HTML no-semicolon set (106 names, all Latin-1), M649.
+const NO_SEMICOLON_NAMED_ENTITIES = entityTable({
   AElig: 0x00C6, AMP: 0x0026, Aacute: 0x00C1, Acirc: 0x00C2, Agrave: 0x00C0, Aring: 0x00C5,
   Atilde: 0x00C3, Auml: 0x00C4, COPY: 0x00A9, Ccedil: 0x00C7, ETH: 0x00D0, Eacute: 0x00C9,
   Ecirc: 0x00CA, Egrave: 0x00C8, Euml: 0x00CB, GT: 0x003E, Iacute: 0x00CD, Icirc: 0x00CE,
@@ -246,16 +246,16 @@ const LEGACY_NAMED_ENTITIES = entityTable({
   uuml: 0x00FC, yacute: 0x00FD, yen: 0x00A5, yuml: 0x00FF,
 });
 // Longest-first so prefix collisions (..&notit;) resolve like the spec table.
-const LEGACY_NAMES_LONGEST_FIRST = Object.keys(LEGACY_NAMED_ENTITIES).sort((a, b) => b.length - a.length);
-// M82 round 3: legacy lookup by first char. Each bucket keeps longest-first
+const NO_SEMICOLON_NAMES_LONGEST_FIRST = Object.keys(NO_SEMICOLON_NAMED_ENTITIES).sort((a, b) => b.length - a.length);
+// M82 round 3: no-semicolon lookup by first char. Each bucket keeps longest-first
 // order (the sort above is stable per V8/ES2019, so bucket order = global
 // order restricted to that first char — byte-identical winner selection),
 // and position 1 of every candidate equals the source char by construction.
-const LEGACY_FIRST_CHAR = Object.create(null);
-for (const _ln of LEGACY_NAMES_LONGEST_FIRST) {
+const NO_SEMICOLON_FIRST_CHAR = Object.create(null);
+for (const _ln of NO_SEMICOLON_NAMES_LONGEST_FIRST) {
   const _fc = _ln[0];
-  if (!LEGACY_FIRST_CHAR[_fc]) LEGACY_FIRST_CHAR[_fc] = [];
-  LEGACY_FIRST_CHAR[_fc].push(_ln);
+  if (!NO_SEMICOLON_FIRST_CHAR[_fc]) NO_SEMICOLON_FIRST_CHAR[_fc] = [];
+  NO_SEMICOLON_FIRST_CHAR[_fc].push(_ln);
 }
 function mapNumericRef(cp) {
   // HTML tokenization: NUL, surrogates and out-of-range -> U+FFFD; C1 -> table.
@@ -272,8 +272,8 @@ export function decodeEntities(input, opts) {
   const inAttribute = !!(opts && opts.inAttribute);
   // M82 round 3: single linear pass WITHOUT per-& slice/regex allocation.
   // Order is the oracle's: semicolon numeric, semicolon named (table hit
-  // only), no-semicolon numeric, legacy (longest prefix, attribute-blocked
-  // when followed by [0-9A-Za-z=]). Scans run in place on `s`.
+  // only), no-semicolon numeric, no-semicolon named (longest prefix,
+  // attribute-blocked when followed by [0-9A-Za-z=]). Scans run in place on `s`.
   let out = '';
   let i = 0;
   const n = s.length;
@@ -320,9 +320,9 @@ export function decodeEntities(input, opts) {
           continue;
         }
       }
-      // Legacy (no-semicolon): longest table prefix within the bucket of
+      // No-semicolon form: longest table prefix within the bucket of
       // the first character (bucket built longest-first, M82).
-      const bucket = LEGACY_FIRST_CHAR[c1];
+      const bucket = NO_SEMICOLON_FIRST_CHAR[c1];
       let matched = null;
       if (bucket) {
         for (let b = 0; b < bucket.length; b++) {
@@ -334,7 +334,7 @@ export function decodeEntities(input, opts) {
         const after = s[p + matched.length];
         const blocked = inAttribute && after !== undefined && (isAlnumCh(after) || after === '=');
         if (!blocked) {
-          out += LEGACY_NAMED_ENTITIES[matched];
+          out += NO_SEMICOLON_NAMED_ENTITIES[matched];
           i = p + matched.length;
           continue;
         }

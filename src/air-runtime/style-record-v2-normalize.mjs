@@ -3,13 +3,13 @@
  *
  * Pure JS leaf for browser and WeChat mini-game bundles: it imports only the
  * air-contracts style constants, the air-style value parsers and the
- * air-font-stack family-list parser. It never imports render-plan.mjs.
+ * air-font-stack family-list parser. It never imports a render-plan module.
  *
  * Two layers live here:
  *   1. The shared StyleRecord v2 word/side-row decoders (`readV2F32`,
  *      `v2RowState`, `v2ImagesRowDecoded`, `clipPathFromV2Row`,
- *      `legacyGradientFromV2Row`, ...) used by render-plan.mjs for both the
- *      mixed v1+v2 legacy path and the v2-only path. `v2InternerValue` reads
+ *      `gradientFromV2Row`, ...) used by the render-plan partitions on the
+ *      v2-only path. `v2InternerValue` reads
  *      both the live JS-emitter interner (`getStyleRecordV2Interner`) and the
  *      decoded kernel string pools attached by the bridge side-table decoders
  *      (`tables.resources` / `fontFamilies` / `keyframes` / `properties` as
@@ -45,7 +45,7 @@
  * (M441/M447) supplies `backgroundClip: 'text'` (null when the bit is clear).
  * The keyword defaults mixBlendMode `normal` / isolation `auto` match
  * `defaultNormalizedStyle`. Extras records are never consulted on this path.
- * Legacy handles with no v2 equivalent are filled with the 0-based v2 side
+ * Side-row handles with no v2 equivalent are filled with the 0-based v2 side
  * row index (`rowId - 1`, null when the ref word is 0) so non-null handle
  * checks keep working without inventing a v1 side-table entry.
  */
@@ -332,13 +332,6 @@ export const V2_CLIP_RADIUS_KEYWORD_NAME = new Map([
   [SIDE_V2_CLIP_RADIUS_KEYWORD.closestCorner, 'closest-corner'],
   [SIDE_V2_CLIP_RADIUS_KEYWORD.farthestCorner, 'farthest-corner'],
 ]);
-export const LEGACY_TEXT_ALIGN_CODE_BY_NAME = Object.freeze({
-  left: 0, center: 1, right: 2, justify: 3, start: 4, end: 5,
-});
-export const LEGACY_WHITE_SPACE_CODE_BY_NAME = Object.freeze({
-  normal: 0, nowrap: 1, pre: 2, 'pre-wrap': 3, 'pre-line': 4,
-});
-
 export function styleV2MetaOf(style) {
   return style && typeof style === 'object' ? style[STYLE_V2_META] || null : null;
 }
@@ -469,7 +462,7 @@ export function v2ObjectPositionText(xAxis, yAxis) {
 
 // M184: decode an `images` row (word 119) into the object-fit/object-position
 // fields it owns. Returns null when the row is malformed (out-of-range enum or
-// undecodable axis) so callers fall back to the legacy extras path.
+// undecodable axis) so callers reject the row (fail closed).
 export function v2ImagesRowDecoded(row) {
   if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
   try {
@@ -502,8 +495,8 @@ export function v2TextExtrasEnumName(code, table) {
 }
 
 // M184: decode a `textExtras` row (word 117) into the typography fields it
-// owns. Returns null when the row is malformed so callers keep the legacy
-// BoxExtras fallback.
+// owns. Returns null when the row is malformed so callers reject the row
+// (fail closed).
 export function v2TextExtrasRowDecoded(row) {
   if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
   try {
@@ -715,11 +708,11 @@ export function v2ClipResolvedEqual(a, b) {
   return true;
 }
 
-export function v2ClipPathsAgree(v2Shape, legacyShape) {
-  if (v2Shape === null || v2Shape === undefined) return legacyShape === null || legacyShape === undefined;
-  if (legacyShape === null || legacyShape === undefined) return false;
+export function v2ClipPathsAgree(v2Shape, otherShape) {
+  if (v2Shape === null || v2Shape === undefined) return otherShape === null || otherShape === undefined;
+  if (otherShape === null || otherShape === undefined) return false;
   try {
-    if (JSON.stringify(v2Shape) === JSON.stringify(legacyShape)) return true;
+    if (JSON.stringify(v2Shape) === JSON.stringify(otherShape)) return true;
   } catch (_clipJsonError) {
     // Fall through to geometric comparison.
   }
@@ -732,7 +725,7 @@ export function v2ClipPathsAgree(v2Shape, legacyShape) {
       rootFontSize: 16,
     };
     const a = resolveClipPathViaValueCore(v2Shape, box);
-    const b = resolveClipPathViaValueCore(legacyShape, box);
+    const b = resolveClipPathViaValueCore(otherShape, box);
     if (!a || !b) return false;
     return v2ClipResolvedEqual(a, b);
   } catch (clipCompareError) {
@@ -887,7 +880,7 @@ export function v2RadialGradientIsDefault(row) {
   return true;
 }
 
-export function legacyGradientFromV2Row(row) {
+export function gradientFromV2Row(row) {
   if (!row || typeof row !== 'object') return undefined;
   const kind = row.kind >>> 0;
   const repeating = kind === SIDE_V2_GRADIENT_KIND.repeatingLinear
@@ -949,7 +942,7 @@ export function legacyBackgroundLayersFromV2Row(row, tables) {
     if (kind === SIDE_V2_BG_LAYER_KIND.gradient) {
       const gradientId = layer.gradientRef >>> 0;
       if (!gradientId || !tables || !Array.isArray(tables.gradients) || gradientId > tables.gradients.length) return undefined;
-      const gradient = legacyGradientFromV2Row(tables.gradients[gradientId - 1]);
+      const gradient = gradientFromV2Row(tables.gradients[gradientId - 1]);
       if (gradient === undefined) return undefined;
       out.push({ type: 'gradient', gradient });
       continue;
@@ -1036,24 +1029,6 @@ export function v2AnimationStyleFromRow(row, tables) {
   if (animations.length === 0 && transitions.length === 0) return null;
   return { animations, transitions };
 }
-
-export const LEGACY_DISPLAY_NAME_BY_CODE = (() => {
-  const out = new Map();
-  for (const key of Object.keys(DISPLAY)) {
-    const code = DISPLAY[key];
-    if (typeof code === 'number') out.set(code, key.toLowerCase().replace(/_/g, '-'));
-  }
-  return out;
-})();
-
-export const LEGACY_OVERFLOW_NAME_BY_CODE = (() => {
-  const out = new Map();
-  for (const key of Object.keys(OVERFLOW)) {
-    const code = OVERFLOW[key];
-    if (typeof code === 'number') out.set(code, key.toLowerCase().replace(/_/g, '-'));
-  }
-  return out;
-})();
 
 export const V2_DISPLAY_KEYWORD_SET = new Set(V2_DISPLAY_NAME.values());
 
@@ -1268,7 +1243,7 @@ const OVERFLOW_CODE_BY_NAME = Object.freeze({
   clip: OVERFLOW.CLIP,
 });
 
-const LEGACY_DISPLAY_CODE_BY_KEYWORD = Object.freeze({
+const DISPLAY_CODE_BY_KEYWORD = Object.freeze({
   none: DISPLAY.NONE,
   block: DISPLAY.BLOCK,
   inline: DISPLAY.INLINE,
@@ -1468,7 +1443,7 @@ export function v2Rev2ExtrasStyleFields(decoded, tables, colors) {
   }
   if (decoded.textGradientRef !== 0 && tables && Array.isArray(tables.gradients)) {
     const row = tables.gradients[decoded.textGradientRef - 1];
-    const raw = row ? legacyGradientFromV2Row(row) : undefined;
+    const raw = row ? gradientFromV2Row(row) : undefined;
     if (raw !== undefined && raw !== null) {
       fields.textGradient = {
         ...raw,
@@ -1679,17 +1654,17 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   }
   if (rev1.displayOverride !== 0) {
     const overrideKeyword = rev1.displayOverrideKeyword;
-    const overrideCode = LEGACY_DISPLAY_CODE_BY_KEYWORD[overrideKeyword];
+    const overrideCode = DISPLAY_CODE_BY_KEYWORD[overrideKeyword];
     if (overrideCode === undefined) {
       throw new StyleRecordV2NormalizeError(
         'UNSUPPORTED_DISPLAY',
-        `displayOverride "${String(overrideKeyword)}" has no legacy DISPLAY code`,
+        `displayOverride "${String(overrideKeyword)}" has no DISPLAY code`,
         { field: 'display', word: STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE, value: rev1.displayOverride },
       );
     }
-    const wordLegacyCode = LEGACY_DISPLAY_CODE_BY_KEYWORD[wordDisplayName];
+    const wordCode = DISPLAY_CODE_BY_KEYWORD[wordDisplayName];
     const tableDegraded = wordDisplayName === 'block' && overrideCode >= DISPLAY.TABLE;
-    if (wordLegacyCode !== overrideCode && !tableDegraded) {
+    if (wordCode !== overrideCode && !tableDegraded) {
       throw new StyleRecordV2NormalizeError(
         'DISPLAY_OVERRIDE_MISMATCH',
         `displayOverride "${String(overrideKeyword)}" disagrees with display word "${wordDisplayName}"`,
@@ -1698,15 +1673,15 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     }
     display = overrideCode;
   } else {
-    const wordLegacyCode = LEGACY_DISPLAY_CODE_BY_KEYWORD[wordDisplayName];
-    if (wordLegacyCode === undefined) {
+    const wordCode = DISPLAY_CODE_BY_KEYWORD[wordDisplayName];
+    if (wordCode === undefined) {
       throw new StyleRecordV2NormalizeError(
         'UNSUPPORTED_DISPLAY',
-        `display keyword "${wordDisplayName}" has no legacy DISPLAY code`,
+        `display keyword "${wordDisplayName}" has no DISPLAY code`,
         { field: 'display', word: STYLE_V2_WORD.DISPLAY, value: wordDisplayCode },
       );
     }
-    display = wordLegacyCode;
+    display = wordCode;
   }
 
   const overflowFromWord = (word, field) => {
@@ -1873,7 +1848,7 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   let gradientMeta;
   let gradRef = null;
   if (gradientsState.id !== 0) {
-    const raw = legacyGradientFromV2Row(gradientsState.row);
+    const raw = gradientFromV2Row(gradientsState.row);
     if (raw === undefined) {
       throw new StyleRecordV2NormalizeError(
         'INVALID_GRADIENT_ROW',
@@ -2083,9 +2058,9 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     textAlign,
     textTransform: TEXT_TRANSFORM_NAMES[textTransformCode],
   };
-  // Rev2/rev3-only extras fields with no legacy counterpart are attached only
+  // Rev2/rev3-only extras fields with no rev1 counterpart are attached only
   // when the payload carries a non-default value, so zero-extras rev2/rev3
-  // rows and all rev1 rows stay shape-identical to the legacy oracle.
+  // rows and all rev1 rows stay shape-identical to the rev1 baseline.
   if (rev2Extras.radiusPercent !== 0) style.radiusPercent = rev2Extras.radiusPercent;
   if (rev2Extras.outlineStyle !== null) style.outlineStyle = rev2Extras.outlineStyle;
   if (rev2Extras.outlineWidthPresent) style.outlineWidthPresent = true;

@@ -5,11 +5,11 @@
  * Contract (M493 S6-5d):
  * - Every standard property read is decoded from the 128-word StyleRecord v2
  *   row (`getStyleRecordV2`) plus the resolver's v2 side tables
- *   (`getStyleRecordV2SideTables` / `getComputedBox`). The legacy 80-word v1
- *   StyleRecord is never read: there is no v1 slot fallback, no v1 projection
- *   and no compatibility switch. An element (or pseudo) without a valid v2
- *   row returns CSS initial/default values; a row rejected by the strict v2
- *   decode contract fails closed the same way (never a word-derived value).
+ *   (`getStyleRecordV2SideTables` / `getComputedBox`). Only the v2 row is
+ *   read: there is no v1 80-word slot fallback and no v1 projection. An
+ *   element (or pseudo) without a valid v2 row returns CSS initial/default
+ *   values; a row rejected by the strict v2 decode contract fails closed the
+ *   same way (never a word-derived value).
  * - Each call returns a fresh read-only snapshot declaration captured at call
  *   time. Mutating the document afterwards does not change an already
  *   returned snapshot; call again to poll for new values (the usual game
@@ -66,7 +66,7 @@
  * - Lengths serialize in px (`em`/`rem`/`vw`/`vh` resolve against the row's
  *   computed font-size and the live viewport); percentages stay percentages
  *   for box lengths.
- * - Pseudo-element queries (`::before` and friends, legacy `before`/`after`)
+ * - Pseudo-element queries (`::before` and friends, single-colon `before`/`after`)
  *   read the pseudo's v2 row when the resolver produced one (including
  *   `content` from `getPseudoContent`); a pseudo without a v2 row returns
  *   initial values plus the inherited properties of its originating
@@ -218,10 +218,10 @@ const VERTICAL_ALIGN_UNIT_SUFFIX = Object.freeze({
   [STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.vh]: 'vh',
 });
 
-const LEGACY_BORDER_STYLE_NAMES = Object.freeze(['none', 'solid', 'dashed', 'dotted']);
-const LEGACY_VISIBILITY_NAMES = Object.freeze(['visible', 'hidden', 'collapse']);
-const LEGACY_POINTER_EVENTS_NAMES = Object.freeze(['auto', 'none']);
-const LEGACY_TEXT_TRANSFORM_NAMES = Object.freeze(['none', 'uppercase', 'lowercase', 'capitalize']);
+const BORDER_STYLE_NAMES = Object.freeze(['none', 'solid', 'dashed', 'dotted']);
+const VISIBILITY_NAMES = Object.freeze(['visible', 'hidden', 'collapse']);
+const POINTER_EVENTS_NAMES = Object.freeze(['auto', 'none']);
+const TEXT_TRANSFORM_NAMES = Object.freeze(['none', 'uppercase', 'lowercase', 'capitalize']);
 
 const OUTLINE_STYLE_BY_CODE = Object.freeze({
   [STYLE_V2_REV2_OUTLINE_STYLE.none]: 'none',
@@ -1908,9 +1908,9 @@ function buildValuesFromV2(words, tables, viewport, box) {
   values['align-content'] = ALIGNMENT_BY_CODE[words[STYLE_V2_WORD.ALIGN_CONTENT] >>> 0] || 'normal';
   values['justify-items'] = ALIGNMENT_BY_CODE[words[STYLE_V2_WORD.JUSTIFY_ITEMS] >>> 0] || 'normal';
   values['text-align'] = TEXT_ALIGN_BY_CODE[words[STYLE_V2_WORD.TEXT_ALIGN] >>> 0] || 'left';
-  values['text-transform'] = LEGACY_TEXT_TRANSFORM_NAMES[words[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM] >>> 0] || 'none';
-  values.visibility = LEGACY_VISIBILITY_NAMES[words[STYLE_V2_PAINT_WORD.VISIBILITY] >>> 0] || 'visible';
-  values['pointer-events'] = LEGACY_POINTER_EVENTS_NAMES[words[STYLE_V2_PAINT_WORD.POINTER_EVENTS] >>> 0] || 'auto';
+  values['text-transform'] = TEXT_TRANSFORM_NAMES[words[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM] >>> 0] || 'none';
+  values.visibility = VISIBILITY_NAMES[words[STYLE_V2_PAINT_WORD.VISIBILITY] >>> 0] || 'visible';
+  values['pointer-events'] = POINTER_EVENTS_NAMES[words[STYLE_V2_PAINT_WORD.POINTER_EVENTS] >>> 0] || 'auto';
 
   for (const [prop, unitWord, valueWord, fallback, autoAllowed] of BOX_LENGTH_SLOTS) {
     values[prop] = boxLengthCss(words, unitWord, valueWord, ctx, fallback, autoAllowed);
@@ -1949,7 +1949,7 @@ function buildValuesFromV2(words, tables, viewport, box) {
   // CSS 2.1 computes border-*-width to 0px while that style is none/hidden.
   // Equal-width sides follow the rule (a single declared width on one side
   // keeps its width, matching the host box-size consumers).
-  let borderStyle = LEGACY_BORDER_STYLE_NAMES[words[STYLE_V2_PAINT_WORD.BORDER_STYLE] >>> 0] || 'none';
+  let borderStyle = BORDER_STYLE_NAMES[words[STYLE_V2_PAINT_WORD.BORDER_STYLE] >>> 0] || 'none';
   const borderWidths = BORDER_SIDES.map((side) => values[`border-${side}-width`]);
   if (borderStyle === 'none' && borderWidths.every((w) => w === borderWidths[0])) {
     for (const side of BORDER_SIDES) values[`border-${side}-width`] = '0px';
