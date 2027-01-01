@@ -1,16 +1,18 @@
 /**
  * M202 sanitizer fuzz: deterministic PRNG corpus of hostile attribute /
- * inline-style / style-element / resolveStyle values. Every iteration must be
- * byte-identical between Rust `serialize_doc` and JS `serializeSvgNode`, and
- * the emitted tags must never carry event attributes, script schemes,
- * external URL targets, xml:base or dropped elements.
+ * inline-style / style-element / resolveStyle values. Every iteration runs the
+ * same tree through two independent SVG1 input encodings — the test-side
+ * packer (`./svg1-pack.mjs`) into the raw `air_svg_serialize` session, and the
+ * production packer through `svg-core-adapter.mjs` — and requires
+ * byte-identical output, and the emitted tags must never carry event
+ * attributes, script schemes, external URL targets, xml:base or dropped
+ * elements.
  */
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { createSvgCoreAdapter } from '../../src/air-svg/index.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { el, text, comment, chain, packSvg1 } from './svg1-pack.mjs';
@@ -317,7 +319,7 @@ function assertSecurity(markup, iter) {
   }
 }
 
-test('sanitizer fuzz: 400 deterministic hostile trees stay byte-identical to serializeSvgNode and safe', () => {
+test('sanitizer fuzz: 400 deterministic hostile trees stay byte-identical across input packers and safe', () => {
   const SEED = 0x5a6e2020;
   let totalBytes = 0;
   for (let iter = 0; iter < 400; iter += 1) {
@@ -326,10 +328,12 @@ test('sanitizer fuzz: 400 deterministic hostile trees stay byte-identical to ser
     chain(root);
     let expected;
     try {
-      expected = serializeSvgNode(root, options);
+      expected = svgCoreAdapter.serializeSvgNode(root, options);
     } catch (err) {
-      assert.fail(`iter ${iter}: JS oracle threw: ${err && err.stack ? err.stack : err}`);
+      assert.fail(`iter ${iter}: production adapter threw: ${err && err.stack ? err.stack : err}`);
     }
+    assert.match(expected, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/, `iter ${iter}: root xmlns`);
+    assert.match(expected, /(?:<\/svg>|\/>)$/, `iter ${iter}: svg root terminator`);
     let words;
     try {
       words = packSvg1(root, options);
@@ -342,23 +346,18 @@ test('sanitizer fuzz: 400 deterministic hostile trees stay byte-identical to ser
     const expectedBytes = encoder.encode(expected);
     if (rust.bytes.length !== expectedBytes.length) {
       assert.fail(
-        `iter ${iter}: length mismatch rust=${rust.bytes.length} js=${expectedBytes.length}\n`
-        + `RUST: ${decoder.decode(rust.bytes)}\nJS:   ${expected}`,
+        `iter ${iter}: length mismatch rust=${rust.bytes.length} adapter=${expectedBytes.length}\n`
+        + `RUST: ${decoder.decode(rust.bytes)}\nADAPTER: ${expected}`,
       );
     }
     for (let i = 0; i < expectedBytes.length; i += 1) {
       if (rust.bytes[i] !== expectedBytes[i]) {
         assert.fail(
-          `iter ${iter}: byte ${i} mismatch\nRUST: ${decoder.decode(rust.bytes)}\nJS:   ${expected}`,
+          `iter ${iter}: byte ${i} mismatch\nRUST: ${decoder.decode(rust.bytes)}\nADAPTER: ${expected}`,
         );
       }
     }
     assertSecurity(expected, iter);
-    assert.equal(
-      svgCoreAdapter.serializeSvgNode(root, options),
-      expected,
-      `iter ${iter}: adapter byte parity`,
-    );
     totalBytes += expectedBytes.length;
   }
   assert.ok(totalBytes > 40000, `fuzz corpus exercised ${totalBytes} output bytes`);
@@ -383,13 +382,15 @@ test('sanitizer fuzz: targeted paint/url adapter corpus stays in lockstep', () =
     const root = el('svg', { viewBox: '0 0 8 8' }, kids);
     chain(root);
     const color = pick(['#123456', 'rgba(1, 2, 3, 0.5)']);
-    const expected = serializeSvgNode(root, { color });
+    const expected = svgCoreAdapter.serializeSvgNode(root, { color });
+    assert.match(expected, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/, `paint iter ${iter}: root xmlns`);
+    assert.match(expected, /<\/svg>$/, `paint iter ${iter}: svg root terminator`);
+    assert.match(expected, /<path /, `paint iter ${iter}: path elements survive`);
     const words = packSvg1(root, { color });
     const rust = runRust(words);
     assert.equal(rust.setStatus, STATUS_OK, `paint iter ${iter}`);
     assert.equal(rust.serializeStatus, STATUS_OK, `paint iter ${iter}`);
-    assert.equal(rust.text, expected, `paint iter ${iter}: byte parity`);
-    assert.equal(svgCoreAdapter.serializeSvgNode(root, { color }), expected, `paint iter ${iter}: adapter parity`);
+    assert.equal(rust.text, expected, `paint iter ${iter}: raw kernel vs adapter byte parity`);
     assertSecurity(expected, `paint-${iter}`);
   }
 });
@@ -417,13 +418,14 @@ test('sanitizer fuzz: attribute-name × hostile-value sweep parity', () => {
     const root = el('svg', { viewBox: '0 0 8 8' }, kids);
     chain(root);
     const options = rnd() < 0.5 ? { color: 'rgba(1, 2, 3, 0.5)' } : {};
-    const expected = serializeSvgNode(root, options);
+    const expected = svgCoreAdapter.serializeSvgNode(root, options);
+    assert.match(expected, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/, `sweep iter ${iter}: root xmlns`);
+    assert.match(expected, /<\/svg>$/, `sweep iter ${iter}: svg root terminator`);
     const words = packSvg1(root, options);
     const rust = runRust(words);
     assert.equal(rust.setStatus, STATUS_OK, `sweep iter ${iter}`);
     assert.equal(rust.serializeStatus, STATUS_OK, `sweep iter ${iter}`);
-    assert.equal(rust.text, expected, `sweep iter ${iter}: byte parity`);
-    assert.equal(svgCoreAdapter.serializeSvgNode(root, options), expected, `sweep iter ${iter}: adapter parity`);
+    assert.equal(rust.text, expected, `sweep iter ${iter}: raw kernel vs adapter byte parity`);
     assertSecurity(expected, `sweep-${iter}`);
   }
 });
@@ -480,12 +482,13 @@ test('sanitizer fuzz: character-level CSS/attribute soup stays byte-identical', 
       ...(rnd() < 0.5 ? { style: `--x: ${mixed()}` } : {}),
     }, kids);
     chain(root);
-    const expected = serializeSvgNode(root, {});
+    const expected = svgCoreAdapter.serializeSvgNode(root, {});
+    assert.match(expected, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/, `char iter ${iter}: root xmlns`);
+    assert.match(expected, /(?:<\/svg>|\/>)$/, `char iter ${iter}: svg root terminator`);
     const words = packSvg1(root, {});
     const rust = runRust(words);
     assert.equal(rust.setStatus, STATUS_OK, `char iter ${iter}: set_input`);
     assert.equal(rust.serializeStatus, STATUS_OK, `char iter ${iter}: serialize`);
-    assert.equal(rust.text, expected, `char iter ${iter}: byte parity`);
-    assert.equal(svgCoreAdapter.serializeSvgNode(root, {}), expected, `char iter ${iter}: adapter parity`);
+    assert.equal(rust.text, expected, `char iter ${iter}: raw kernel vs adapter byte parity`);
   }
 });

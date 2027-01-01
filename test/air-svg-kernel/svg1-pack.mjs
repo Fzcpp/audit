@@ -1,8 +1,9 @@
 /**
- * M202 SVG1 packer + JS oracle helpers for the `audit-svg-kernel` parity
- * tests. Packs a VNode-like tree (the duck-typed nodes used by
- * `test/air-svg/serialize*.test.mjs`) into the M199 §5 SVG1 word blob and
- * mirrors `src/air-svg/serialize.mjs` `serializeSvgNode` as the oracle.
+ * M202 SVG1 packer + node helpers for the `audit-svg-kernel` parity tests.
+ * Packs a VNode-like tree (the duck-typed nodes used by the kernel tests)
+ * into the M199 §5 SVG1 word blob using an independent test-side packer
+ * (separate from production `src/air-svg/svg1-packer.mjs`), so raw-kernel
+ * parity runs exercise the Rust serializer over a second input encoding.
  *
  * Parity contract (see crates/audit-svg-kernel/README.md):
  *  - options.width/height arrive as normalized strings (`fmtDim` host-side);
@@ -15,7 +16,6 @@
  *  - strings must be valid UTF-8 (no unpaired UTF-16 surrogates).
  */
 
-import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { customScopeFor } from '../../src/air-svg/svg-query.mjs';
 
 export const SVG1_MAGIC = 0x31475653; // "SVG1" LE
@@ -66,7 +66,7 @@ const PRESENTATION_CAMEL_NAMES = PRESENTATION_PLUS_EXTRA_PROPS.map(kebabToCamel)
 
 const CUSTOM_PROP_NAME_RE = /^--[A-Za-z0-9_-]+$/;
 
-// ---- JS oracle node helpers ----
+// ---- duck-typed node helpers ----
 
 export function el(tag, attrs = {}, children = []) {
   const node = {
@@ -98,7 +98,7 @@ export function chain(node) {
   return node;
 }
 
-// ---- JS-side option normalization (mirrors serializeSvgNode) ----
+// ---- JS-side option normalization ----
 
 function fmtNumJs(n) {
   return String(Math.round(n * 10000) / 10000);
@@ -322,7 +322,7 @@ export function nodeRow({
 /**
  * Pack a VNode-like `<svg>` tree plus options into an SVG1 word stream.
  * `options`: {width, height, color, overrideColor, customProps, resolveStyle}.
- * Throws when a JS-oracle option is invalid (mirrors serializeSvgNode).
+ * Throws when an option value is invalid.
  */
 export function packSvg1(root, options = {}) {
   if (!root || typeof root !== 'object' || root.nodeType !== 1
@@ -378,8 +378,8 @@ export function packSvg1(root, options = {}) {
   }
 
   // root customProps folded into the root node's CustomRow list (after the
-  // ancestor inline custom scope, mirroring the production packer and
-  // serializeSvgNode's bootScope -> customProps merge order).
+  // ancestor inline custom scope, mirroring the production packer's
+  // bootScope -> customProps merge order).
   const ancestorCustoms = [];
   try {
     const parent = root && typeof root === 'object' ? root.parentNode : null;
@@ -511,11 +511,6 @@ export function packSvg1(root, options = {}) {
     colorStringId: colorId,
     overrideColorStringId: overrideId,
   });
-}
-
-/** JS oracle: serialize the same tree/options with serializeSvgNode. */
-export function oracleSerialize(root, options = {}) {
-  return serializeSvgNode(root, options);
 }
 
 /** Word <-> byte helpers. */
