@@ -123,7 +123,7 @@ import {
 } from '../air-kernel-core/core-loader.mjs';
 import {
   encodeUst1,
-  decodeUst1,
+  decodeUst1FrozenShared,
   asv2ToUst1,
 } from '../air-contracts/ust1-codec.mjs';
 import {
@@ -1235,7 +1235,7 @@ function stringPoolsFromInterner(tables) {
 
 function encodedUst1ToWords(bytes, label) {
   try {
-    const decoded = decodeUst1(bytes);
+    const decoded = decodeUst1FrozenShared(bytes);
     return { bytes, decoded };
   } catch (error) {
     throw adapterError(
@@ -1328,7 +1328,7 @@ function encodeAsv2ContainerToWords(tables, stringPoolsInput, styleCount) {
   return bytesToWordsLittleEndian(encoded, 'ASV2 side tables');
 }
 
-/** Decode a UST1 word/byte stream into `{ tables, strings, ... }` or null. */
+/** Decode a UST1 word/byte stream into `{ tables, strings, ... }` or null (deeply frozen, shared across equal streams). */
 export function decodeOutputSideTables(input) {
   if (input === undefined || input === null) return null;
   let bytes;
@@ -1344,7 +1344,7 @@ export function decodeOutputSideTables(input) {
     throw invalidInputError(`UST1 input must be words or bytes, got ${describeValue(input)}`);
   }
   try {
-    return decodeUst1(bytes);
+    return decodeUst1FrozenShared(bytes);
   } catch (error) {
     throw adapterError(
       `anim-kernel: malformed output UST1 side tables: ${errorText(error)}`,
@@ -3537,7 +3537,7 @@ function encodeResolvedUst1Words(tables, strings) {
   }
   let decoded;
   try {
-    decoded = decodeUst1(bytes);
+    decoded = decodeUst1FrozenShared(bytes);
   } catch (error) {
     throw adapterError(
       `anim-kernel: transition input UST1 decode failed: ${errorText(error)}`,
