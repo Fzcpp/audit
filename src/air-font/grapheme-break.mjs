@@ -378,9 +378,14 @@ export function splitGraphemeClusters(text) {
  * 代理对内部、VS16 / ZWJ 序列内部、区域指示符对内部与 CR–LF 之间都不在集合中。
  * 空串 / null / undefined 返回 []；其余非字符串抛 TypeError。
  */
+const BOUNDARY_MEMO_MAX = 256;
+const boundaryMemo = new Map();
+
 export function graphemeClusterBoundaries(text) {
   if (text === null || text === undefined || text === '') return [];
   if (typeof text !== 'string') throw new TypeError('graphemeClusterBoundaries: text must be a string');
+  const cached = boundaryMemo.get(text);
+  if (cached !== undefined) return cached.slice();
   const feed = createGraphemeTracker();
   const boundaries = [0];
   let index = 0;
@@ -390,6 +395,8 @@ export function graphemeClusterBoundaries(text) {
     index += ch.length;
   }
   if (index > 0) boundaries.push(index);
+  if (boundaryMemo.size >= BOUNDARY_MEMO_MAX) boundaryMemo.clear();
+  boundaryMemo.set(text, boundaries.slice());
   return boundaries;
 }
 
