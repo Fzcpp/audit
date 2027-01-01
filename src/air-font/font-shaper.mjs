@@ -813,10 +813,15 @@ export class AirFontShaper {
     this._dvView = null;
     this._f32View = null;
     this._cpScratch = [];
-    this._advScratch = null;
     // Face-list epoch + value-keyed resolution memo: invalidated on openFace/dispose.
     this._facesEpoch = 0;
     this._resolveCache = new Map();
+    this._resolveMemoKey = null;
+    this._resolveMemoFamily = null;
+    this._resolveMemoWeight = null;
+    this._resolveMemoStyle = null;
+    this._resolveMemoSize = null;
+    this._resolveMemoFb = null;
     this._shaperFs = adapter ? null : adapterCore.createShaperFsAccess(() => this.exports, this.memory, (message, details) => {
       throw new FontShaperError(message, FONT_SHAPER_ERROR.WASM_INSTANTIATE_FAILED, details);
     });
@@ -1202,7 +1207,26 @@ export class AirFontShaper {
             || typeof rawSizeVal === 'string' || typeof rawSizeVal === 'boolean';
           if (sizeKeyOk) {
             const rawSize = rawSizeVal === undefined ? '' : String(rawSizeVal);
-            resolveKey = `O|${key}|${wantWeight === undefined ? '' : wantWeight}|${wantStyle === undefined ? '' : wantStyle}|${rawSize}|${fbKeys.join(',')}`;
+            const wKey = wantWeight === undefined ? '' : String(wantWeight);
+            const sKey = wantStyle === undefined ? '' : wantStyle;
+            const fbKey = fbKeys.length === 0 ? '' : fbKeys.join(',');
+            const sameAsMemo = this._resolveMemoKey !== null
+              && this._resolveMemoFamily === key
+              && this._resolveMemoWeight === wKey
+              && this._resolveMemoStyle === sKey
+              && this._resolveMemoSize === rawSize
+              && this._resolveMemoFb === fbKey;
+            // Same descriptor values as the previous lookup: reuse the memoized
+            // string instead of re-allocating the composite resolve key.
+            resolveKey = sameAsMemo ? this._resolveMemoKey : `O|${key}|${wKey}|${sKey}|${rawSize}|${fbKey}`;
+            if (!sameAsMemo) {
+              this._resolveMemoFamily = key;
+              this._resolveMemoWeight = wKey;
+              this._resolveMemoStyle = sKey;
+              this._resolveMemoSize = rawSize;
+              this._resolveMemoFb = fbKey;
+              this._resolveMemoKey = resolveKey;
+            }
           }
         }
         if (resolveKey !== null) {
@@ -1443,27 +1467,27 @@ export class AirFontShaper {
     // wasm instance is re-ensured so a later uncached fill reads the right
     // outline instance. Partial hits still fill the whole batch in wasm
     // (fill semantics are all-or-nothing per call) and refresh the cache.
-    let allCached = count > 0;
-    let scratchVals = null;
+    const suppliedOut = out instanceof Float32Array ? out : null;
+    const result = suppliedOut !== null ? suppliedOut : new Float32Array(count);
+    let allCached = count > 0 && result.length >= count;
     if (allCached) {
-      if (this._advScratch === null || this._advScratch.length < count) {
-        this._advScratch = new Float32Array(Math.max(count, 16));
-      }
-      scratchVals = this._advScratch;
+      // All-cached batches write the exact cached f32 results straight into the
+      // returned array: no intermediate scratch buffer, no second copy, and the
+      // wasm input buffer stays untouched.
       for (let i = 0; i < count; i += 1) {
         const hit = cache.get(advanceKeyFor(faceRec, keyPrefix, keySuffix, cps[i]));
         if (hit === undefined) { allCached = false; break; }
-        scratchVals[i] = hit;
+        if (suppliedOut === null) result[i] = hit;
       }
-    }
-    if (allCached) {
-      if (vKey || (this._shared.variationKey || '')) this._ensureFaceSize(faceRec, sizePx, variations);
-      const cachedResult = out instanceof Float32Array ? out : new Float32Array(count);
-      if (cachedResult.length < count) {
-        throw new FontShaperError(`output Float32Array length ${cachedResult.length} < ${count}`, FONT_SHAPER_ERROR.INVALID_CODE_POINT);
+      if (allCached && suppliedOut !== null) {
+        for (let i = 0; i < count; i += 1) {
+          suppliedOut[i] = cache.get(advanceKeyFor(faceRec, keyPrefix, keySuffix, cps[i]));
+        }
       }
-      for (let i = 0; i < count; i += 1) cachedResult[i] = scratchVals[i];
-      return cachedResult;
+      if (allCached) {
+        if (vKey || (this._shared.variationKey || '')) this._ensureFaceSize(faceRec, sizePx, variations);
+        return result;
+      }
     }
     this._ensureFaceSize(faceRec, sizePx, variations);
     const byteCount = count * 4;
@@ -1481,9 +1505,13 @@ export class AirFontShaper {
     const writtenRaw = fns.fs_fill_advances(count >>> 0) >>> 0;
     const written = Math.min(writtenRaw, count);
     const outPtr = fns.fs_output_ptr() >>> 0;
-    const result = out instanceof Float32Array ? out : new Float32Array(count);
     if (result.length < written) {
       throw new FontShaperError(`output Float32Array length ${result.length} < ${written}`, FONT_SHAPER_ERROR.INVALID_CODE_POINT);
+    }
+    if (suppliedOut === null && written < count) {
+      // A partial miss may have left cached hits in the fresh result before the
+      // wasm fill; keep the unfilled tail zeroed like a fresh output array.
+      for (let i = written; i < count; i += 1) result[i] = 0;
     }
     this._readOutputFloats(result, outPtr, written);
     if (written > 0) {
