@@ -1225,53 +1225,43 @@ export function createCompositePipeline(options = {}) {
         ? rawCtx.packed
         : (planLike && typeof planLike === 'object' && planLike.packed !== undefined ? planLike.packed : null);
 
-      let matched = [];
+      let matchedCount = 0;
       const segEntriesPre = segmentEntries(rawCtx, callOpts);
       let segPrecomputed = null;
       if (segEntriesPre !== null) {
         const segItems = mapSegmentItems(segEntriesPre);
         segPrecomputed = { segEntries: segEntriesPre, segBlurs: segItems };
         for (let i = 0; i < segItems.length; i += 1) {
-          if (!segItems[i]) continue;
-          const entry = segEntriesPre[i];
-          matched.push({
-            item: segItems[i],
-            itemIndex: entry && Number.isInteger(entry.itemIndex) ? entry.itemIndex : i,
-          });
+          if (segItems[i]) matchedCount += 1;
         }
       } else if (planLike !== null && planLike !== undefined) {
         try {
-          matched = collectBackdropBlurItems(planLike);
+          matchedCount = collectBackdropBlurItems(planLike).length;
         } catch (err) {
           throw wrapCollectError(err);
         }
       }
 
-      let filterMatched = [];
+      let filterMatchedCount = 0;
       const filterSegPre = segmentFilterEntries(rawCtx, callOpts);
       let filterPrecomputed = null;
       if (filterSegPre !== null) {
         const segFilterItems = mapSegmentItems(filterSegPre);
         filterPrecomputed = { segEntries: filterSegPre, segBlurs: segFilterItems };
         for (let i = 0; i < segFilterItems.length; i += 1) {
-          if (!segFilterItems[i]) continue;
-          const entry = filterSegPre[i];
-          filterMatched.push({
-            item: segFilterItems[i],
-            itemIndex: entry && Number.isInteger(entry.itemIndex) ? entry.itemIndex : i,
-          });
+          if (segFilterItems[i]) filterMatchedCount += 1;
         }
       } else if (planLike !== null && planLike !== undefined
         && (Array.isArray(planLike) || Array.isArray(planLike.items) || Array.isArray(planLike.filters))) {
         try {
-          filterMatched = collectFilterItems(planLike);
+          filterMatchedCount = collectFilterItems(planLike).length;
         } catch (err) {
           throw wrapCollectError(err);
         }
       }
 
       const observeOnly = rawCtx && rawCtx.__m765ObserveOnly === true;
-      if (matched.length === 0 && filterMatched.length === 0 && layers.length === 0) {
+      if (matchedCount === 0 && filterMatchedCount === 0 && layers.length === 0) {
         if (!isSegmentObserve) stats.noopRuns += 1;
         return makeSuccessResult(true, exec);
       }
@@ -1281,17 +1271,17 @@ export function createCompositePipeline(options = {}) {
       const saved = snapshotGLState(gl);
       try {
         runPhase('before-blur', exec, rawCtx, planLike, packed);
-        if (matched.length > 0 && !observeOnly) {
+        if (matchedCount > 0 && !observeOnly) {
           const backdropResult = runBackdrop(exec, rawCtx, planLike, packed, callOpts, segPrecomputed);
           if (!backdropResult || !backdropResult.ok) throw wrapBackdropFailure(backdropResult);
-        } else if (matched.length > 0 && observeOnly) {
-          exec.backdropResult = { ok: true, appliedCount: 1, itemCount: matched.length, skippedCount: 0, liveCanvas: true, liveCanvasItems: 1, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
+        } else if (matchedCount > 0 && observeOnly) {
+          exec.backdropResult = { ok: true, appliedCount: 1, itemCount: matchedCount, skippedCount: 0, liveCanvas: true, liveCanvasItems: 1, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
         }
-        if (filterMatched.length > 0 && !observeOnly) {
+        if (filterMatchedCount > 0 && !observeOnly) {
           const filterResult = runFilter(exec, rawCtx, planLike, packed, callOpts, filterPrecomputed);
           if (!filterResult || !filterResult.ok) throw wrapFilterFailure(filterResult);
-        } else if (filterMatched.length > 0 && observeOnly) {
-          exec.filterResult = { ok: true, appliedCount: 1, itemCount: filterMatched.length, skippedCount: 0, liveCanvas: true, liveCanvasItems: 1, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
+        } else if (filterMatchedCount > 0 && observeOnly) {
+          exec.filterResult = { ok: true, appliedCount: 1, itemCount: filterMatchedCount, skippedCount: 0, liveCanvas: true, liveCanvasItems: 1, flushedSnapshots: 0, snapshotSources: ['live-canvas'] };
         }
         runPhase('after-blur', exec, rawCtx, planLike, packed);
         runPhase('present', exec, rawCtx, planLike, packed);
