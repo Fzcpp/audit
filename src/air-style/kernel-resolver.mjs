@@ -164,7 +164,7 @@
  * Pure ESM leaf: no host built-ins, no DOM, no host encoding globals, LF.
  */
 
-import { readSessionSgp1, sgp1EntryToCss, SGP1_ORIGIN, SGP1_VK } from '../air-svg/sgp1-reader.mjs';
+import { readSessionSgp1, sgp1EntryToCss, SGP1_ORIGIN, SGP1_VK } from '../air-contracts/sgp1-codec.mjs';
 import {
   STYLE_KERNEL_RESOLVER_ERROR,
   STYLE_KERNEL_RESOLVER_NAME,
@@ -247,6 +247,33 @@ import {
   STYLE_V2_WORD,
 } from '../air-contracts/style-record-v2.mjs';
 import { DIRTY_MASK, mergeDirtyMask } from '../air-contracts/vnode-contract.mjs';
+
+const INITIAL = {
+  fill: '#000000', stroke: 'none', opacity: '1', 'fill-opacity': '1', 'stroke-opacity': '1',
+  'stroke-width': '1px', 'stop-opacity': '1', 'flood-opacity': '1', 'font-size': 'medium',
+  'font-family': 'serif', 'font-weight': '400', 'font-style': 'normal', 'letter-spacing': 'normal',
+  'word-spacing': 'normal', 'text-anchor': 'start', 'stroke-dasharray': 'none',
+  'stroke-dashoffset': '0', 'stroke-linecap': 'butt', 'stroke-linejoin': 'miter',
+  'stroke-miterlimit': '4', 'fill-rule': 'nonzero', 'clip-rule': 'nonzero', visibility: 'visible',
+  'text-decoration': 'none', 'paint-order': 'normal', 'vector-effect': 'none',
+  'shape-rendering': 'auto', 'text-rendering': 'auto', 'image-rendering': 'auto',
+  'color-interpolation': 'sRGB', 'color-rendering': 'auto', 'pointer-events': 'visiblePainted',
+  'dominant-baseline': 'auto', 'alignment-baseline': 'baseline', 'baseline-shift': 'baseline',
+  'mix-blend-mode': 'normal', display: 'inline', overflow: 'visible', 'clip-path': 'none',
+  mask: 'none', filter: 'none', 'marker-start': 'none', 'marker-mid': 'none', 'marker-end': 'none',
+  cursor: 'auto', 'font-variant-numeric': 'normal', 'stop-color': '#000000',
+  'flood-color': '#000000', 'lighting-color': '#ffffff',
+};
+const NON_INHERITED = {
+  opacity: 1, overflow: 1, 'clip-path': 1, mask: 1, filter: 1,
+  'marker-start': 1, 'marker-mid': 1, 'marker-end': 1, 'mix-blend-mode': 1, display: 1,
+};
+const KW_CANON = {
+  crispedges: 'crispEdges', geometricprecision: 'geometricPrecision', optimizespeed: 'optimizeSpeed',
+  optimizelegibility: 'optimizeLegibility', optimizequality: 'optimizeQuality', srgb: 'sRGB',
+  linearrgb: 'linearRGB', visiblepainted: 'visiblePainted', visiblefill: 'visibleFill',
+  visiblestroke: 'visibleStroke',
+};
 
 export const STYLE_KERNEL_RESOLVER_FACADE = STYLE_KERNEL_RESOLVER_NAME;
 /** Preferred (highest) schema rev the facade emits; negotiated down to 2 at
@@ -2640,32 +2667,6 @@ function buildFacade(options, binding) {
       if (!snap || !snap.sgp1ByNode || !node || typeof node !== 'object') return null;
       const row = snap.sgp1ByNode.get(node);
       if (!row || row.length === 0) return null;
-      const INITIAL = {
-        fill: '#000000', stroke: 'none', opacity: '1', 'fill-opacity': '1', 'stroke-opacity': '1',
-        'stroke-width': '1px', 'stop-opacity': '1', 'flood-opacity': '1', 'font-size': 'medium',
-        'font-family': 'serif', 'font-weight': '400', 'font-style': 'normal', 'letter-spacing': 'normal',
-        'word-spacing': 'normal', 'text-anchor': 'start', 'stroke-dasharray': 'none',
-        'stroke-dashoffset': '0', 'stroke-linecap': 'butt', 'stroke-linejoin': 'miter',
-        'stroke-miterlimit': '4', 'fill-rule': 'nonzero', 'clip-rule': 'nonzero', visibility: 'visible',
-        'text-decoration': 'none', 'paint-order': 'normal', 'vector-effect': 'none',
-        'shape-rendering': 'auto', 'text-rendering': 'auto', 'image-rendering': 'auto',
-        'color-interpolation': 'sRGB', 'color-rendering': 'auto', 'pointer-events': 'visiblePainted',
-        'dominant-baseline': 'auto', 'alignment-baseline': 'baseline', 'baseline-shift': 'baseline',
-        'mix-blend-mode': 'normal', display: 'inline', overflow: 'visible', 'clip-path': 'none',
-        mask: 'none', filter: 'none', 'marker-start': 'none', 'marker-mid': 'none', 'marker-end': 'none',
-        cursor: 'auto', 'font-variant-numeric': 'normal', 'stop-color': '#000000',
-        'flood-color': '#000000', 'lighting-color': '#ffffff',
-      };
-      const NON_INHERITED = {
-        opacity: 1, overflow: 1, 'clip-path': 1, mask: 1, filter: 1,
-        'marker-start': 1, 'marker-mid': 1, 'marker-end': 1, 'mix-blend-mode': 1, display: 1,
-      };
-      const KW_CANON = {
-        crispedges: 'crispEdges', geometricprecision: 'geometricPrecision', optimizespeed: 'optimizeSpeed',
-        optimizelegibility: 'optimizeLegibility', optimizequality: 'optimizeQuality', srgb: 'sRGB',
-        linearrgb: 'linearRGB', visiblepainted: 'visiblePainted', visiblefill: 'visibleFill',
-        visiblestroke: 'visibleStroke',
-      };
       const ORIGIN = SGP1_ORIGIN;
       const sameColor = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length >= 3 && b.length >= 3
         && Math.abs(Number(a[0]) - Number(b[0])) < 1e-3
