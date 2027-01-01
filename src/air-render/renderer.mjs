@@ -385,6 +385,8 @@ function readContextStaticCaps(gl) {
 // touch these units (never a foreign unit such as a game's unit 5/7).
 const AIR_TEXTURE_UNITS = Object.freeze([TEXTURE_UNIT_MAIN, TEXTURE_UNIT_GRAD, TEXTURE_UNIT_CLIP]);
 const CONTEXT_CAP_NAMES = ['BLEND', 'DEPTH_TEST', 'CULL_FACE', 'SCISSOR_TEST', 'STENCIL_TEST'];
+// M738: shared frozen record for snapshots taken on a GL without isEnabled.
+const EMPTY_CONTEXT_CAPS = Object.freeze({});
 
 function resolveContextCapEnum(gl, name) {
   if (gl[name] !== undefined) return gl[name];
@@ -1800,27 +1802,26 @@ export class WebGL2InstancedRenderer {
     try {
       const activeTexture = readTrackedActiveTexture(gl);
       const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : GL.TEXTURE0;
-      const textures = { 0: null, 1: null, 2: null };
-      if (typeof gl.activeTexture === 'function') {
-        for (let i = 0; i < AIR_TEXTURE_UNITS.length; i += 1) {
-          const unit = AIR_TEXTURE_UNITS[i];
-          textures[unit] = readTrackedTextureBinding(gl, texture0Enum + unit) ?? null;
-        }
-      } else {
-        const onlyBinding = gl.getParameter(GL.TEXTURE_BINDING_2D);
-        textures[TEXTURE_UNIT_MAIN] = onlyBinding;
-        textures[TEXTURE_UNIT_GRAD] = onlyBinding;
-        textures[TEXTURE_UNIT_CLIP] = onlyBinding;
-      }
-      const caps = {};
-      if (typeof gl.isEnabled === 'function') {
-        caps.DEPTH_TEST = Boolean(readTrackedCapEnabled(gl, 'DEPTH_TEST'));
-        caps.CULL_FACE = Boolean(readTrackedCapEnabled(gl, 'CULL_FACE'));
-        caps.SCISSOR_TEST = Boolean(readTrackedCapEnabled(gl, 'SCISSOR_TEST'));
-        caps.STENCIL_TEST = Boolean(readTrackedCapEnabled(gl, 'STENCIL_TEST'));
-        caps.BLEND = Boolean(readTrackedCapEnabled(gl, 'BLEND'));
-      }
-      const viewport = copyQuadParam(readTrackedViewport(gl));
+      const hasActiveTexture = typeof gl.activeTexture === 'function';
+      // M738: without activeTexture the single raw TEXTURE_BINDING_2D query
+      // still happens once at the same point in the read order.
+      const onlyBinding = hasActiveTexture ? undefined : gl.getParameter(GL.TEXTURE_BINDING_2D);
+      const textures = {
+        [TEXTURE_UNIT_MAIN]: hasActiveTexture ? (readTrackedTextureBinding(gl, texture0Enum + TEXTURE_UNIT_MAIN) ?? null) : onlyBinding,
+        [TEXTURE_UNIT_GRAD]: hasActiveTexture ? (readTrackedTextureBinding(gl, texture0Enum + TEXTURE_UNIT_GRAD) ?? null) : onlyBinding,
+        [TEXTURE_UNIT_CLIP]: hasActiveTexture ? (readTrackedTextureBinding(gl, texture0Enum + TEXTURE_UNIT_CLIP) ?? null) : onlyBinding,
+      };
+      // M738: one caps literal when isEnabled exists; otherwise share the
+      // frozen empty record instead of allocating a throwaway {} per snapshot.
+      const caps = typeof gl.isEnabled === 'function' ? {
+        DEPTH_TEST: Boolean(readTrackedCapEnabled(gl, 'DEPTH_TEST')),
+        CULL_FACE: Boolean(readTrackedCapEnabled(gl, 'CULL_FACE')),
+        SCISSOR_TEST: Boolean(readTrackedCapEnabled(gl, 'SCISSOR_TEST')),
+        STENCIL_TEST: Boolean(readTrackedCapEnabled(gl, 'STENCIL_TEST')),
+        BLEND: Boolean(readTrackedCapEnabled(gl, 'BLEND')),
+      } : EMPTY_CONTEXT_CAPS;
+      // M738: the trackers already return fresh quad copies (slice()).
+      const viewport = readTrackedViewport(gl);
       const colorMask = copyQuadParam(gl.getParameter(GL.COLOR_WRITEMASK));
       // M1339: the external clear color is mutable shared state too.
       // beginFrame({clear}) overwrites it and a foreign Three renderer (and
@@ -1828,7 +1829,7 @@ export class WebGL2InstancedRenderer {
       // Kept on the raw query: hosts/tests can replace the clear color
       // outside the tracked mutator, and the tracker cannot observe that.
       const clearColor = copyQuadParam(optionalContextParam(gl, 'COLOR_CLEAR_VALUE'));
-      const scissorBox = copyQuadParam(readTrackedScissorBox(gl));
+      const scissorBox = readTrackedScissorBox(gl);
       const trackedBlend = readTrackedBlend(gl);
       return {
         valid: true,
