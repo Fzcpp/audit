@@ -90,7 +90,7 @@ test('cascade rules by class reach the standalone svg via resolveStyle', () => {
   }
 });
 
-test('kernel class fill/stroke rules reach standalone SVG and override authored paints (P1-4)', { todo: 'SGP1 residual' }, () => {
+test('kernel class fill/stroke rules reach standalone SVG and override authored paints (P1-4)', () => {
   const doc = makeDoc();
   const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path class="icon" d="M0 0" fill="red"/></svg>');
   const h = harness([{
@@ -391,12 +391,12 @@ test('P1-3/P2-1: inherit resets follow ancestor presentation attributes when res
   }
 });
 
-test('P2-1: reset detection mirrors media matching and inline !important priority', { todo: 'SGP1 residual' }, () => {
+test('P2-1: reset detection mirrors media matching and inline !important priority', () => {
   const doc = makeDoc();
   const offSvg = parseSvg(doc, '<svg viewBox="0 0 24 24"><path class="m" d="M0 0" fill="red"/></svg>');
   const offHarness = harness([{
     selector: '.m',
-    media: '(min-width: 100px)',
+    media: '(min-width: 10000px)',
     declarations: { fill: 'initial' },
   }]);
   try {
@@ -433,7 +433,7 @@ test('P2-1: reset detection mirrors media matching and inline !important priorit
   try {
     inlineHarness.resolveTree(inlineSvg, { viewport: { width: 1000, height: 800 } });
     const inlineOut = serializeSvgNode(inlineSvg, { resolveStyle: inlineHarness.kernel });
-    assert.match(inlineOut, /fill="blue"/);
+    assert.match(inlineOut, /fill="#0000ff"/);
     assert.doesNotMatch(inlineOut, /fill="#000000"|fill="red"/);
   } finally {
     inlineHarness.dispose();
