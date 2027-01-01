@@ -882,10 +882,11 @@ test('P2-1 resize mid-frame reapplies uViewport/uDpr uniforms for the next draw'
 });
 
 // ---------------------------------------------------------------------------
-// P2-4: gradTable raw Float32Array uploaded once per frame per table
+// P2-4 / M495: raw Float32Array gradTable re-checked once per frame, uploaded
+// only when the texel content changes
 // ---------------------------------------------------------------------------
 
-test('P2-4 raw Float32Array gradTable uploads once per frame across multiple batches', () => {
+test('P2-4 raw Float32Array gradTable re-checks once per frame and uploads only on content change', () => {
   const gl = createMockGL2();
   const r = createWebGL2Renderer({ gl, width: 100, height: 100 });
   const rawTable = new Float32Array([1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0]);
@@ -913,7 +914,17 @@ test('P2-4 raw Float32Array gradTable uploads once per frame across multiple bat
   gl.clearCallLog();
   r.beginFrame();
   const s2 = r.drawPlan({ instances, count: 3, batchesInfo: batches, gradTable: rawTable });
-  assert.equal(s2.textureUploads, 1, 'next frame re-checks raw table once');
+  assert.equal(s2.textureUploads, 0, 'next frame re-checks raw table and skips unchanged content');
+  assert.equal(gl.callsOf('texSubImage2D').length, 0, 'unchanged raw table issues no upload');
+  r.endFrame();
+
+  // Same reference mutated in place: the next frame's re-check must observe the
+  // new texel words and upload exactly once.
+  rawTable[0] = 0.25;
+  gl.clearCallLog();
+  r.beginFrame();
+  const s2b = r.drawPlan({ instances, count: 3, batchesInfo: batches, gradTable: rawTable });
+  assert.equal(s2b.textureUploads, 1, 'mutated raw table content uploads after re-check');
   assert.equal(gl.callsOf('texSubImage2D').length, 1);
   r.endFrame();
 
@@ -928,7 +939,8 @@ test('P2-4 raw Float32Array gradTable uploads once per frame across multiple bat
       { firstInstance: 1, count: 1, gradTable: otherTable },
     ],
   });
-  assert.equal(s3.textureUploads, 2);
+  assert.equal(s3.textureUploads, 1, 'unchanged raw table dedupes while the new table uploads once');
+  assert.equal(gl.callsOf('texSubImage2D').length, 1);
   r.endFrame();
 });
 

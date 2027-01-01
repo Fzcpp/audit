@@ -3,6 +3,9 @@
 // both non-empty clip shapes and empty clip regions through its stack, and a depth >7
 // overflow fails closed with a typed RenderContractError (blueprint §4.4/§4.5 until the
 // FBO mask overflow layer is wired into the pass graph).
+// M500: the builtin AIR shader resolves clip coverage per pixel and skips the stencil
+// pass. The renderer-level overflow/pushEmpty tests pin the stencil fallback that
+// custom program overrides still use.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -341,7 +344,7 @@ test('pushEmpty nested with stencil levels: empty dominates NEVER, levels keep c
 
 test('renderer: depth >7 overflow fails closed with typed RenderContractError and a balanced stack', () => {
   const gl = createMockGL2();
-  const renderer = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1 });
+  const renderer = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1, program: gl.createProgram() });
   try {
     const stack = renderer._ensureStencilClipStack();
     for (const shape of SEVEN_SHAPES) assert.equal(stack.push(shape).mode, 'stencil');
@@ -383,7 +386,7 @@ test('renderer: depth >7 overflow fails closed with typed RenderContractError an
 
 test('renderer: empty clip slots route through stencil-clip pushEmpty with NEVER content and zero mask draws', () => {
   const gl = createMockGL2();
-  const renderer = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1 });
+  const renderer = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1, program: gl.createProgram() });
   try {
     const stack = renderer._ensureStencilClipStack();
     let pushEmptyCalls = 0;

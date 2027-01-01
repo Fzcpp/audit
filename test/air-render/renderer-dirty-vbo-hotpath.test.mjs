@@ -358,7 +358,10 @@ test('M10 drawClipped captures ambient GL state once (vs push+prepare+pop) and r
 test('M10 renderer clipped draw restores ambient stencil/color state and reuses the mask geometry VBO across frames', () => {
   const gl = createMockGL2();
   const ambient = setAmbient(gl);
-  const r = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1 });
+  // M500: the builtin shader resolves clip coverage per pixel and skips the
+  // stencil pass, so pin the stencil fallback with a custom program to keep
+  // exercising the mask geometry VBO this test owns.
+  const r = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1, program: gl.createProgram() });
   try {
     const plan = buildClippedPlan();
 
@@ -367,6 +370,7 @@ test('M10 renderer clipped draw restores ambient stencil/color state and reuses 
     r.drawPlan(plan);
     r.endFrame();
     assert.deepEqual(snapshotAmbient(gl), ambient, 'clipped frame restores ambient stencil/color/scissor state');
+    assert.ok(r._stencilClipOwned, 'custom program initializes the stencil mask VBO ownership record');
     const maskBuffer = r._stencilClipOwned.buffer;
     assert.equal(r.instanceUploadStats.lastBytesUploaded, STRIDE_BYTES, 'first frame uploads the single clipped instance');
     const frame1BufferData = gl.callsOf('bufferData');
