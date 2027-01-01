@@ -1405,6 +1405,14 @@ export function radialGradientT(localRelX, localRelY, centerOffsetX, centerOffse
 // radiiPx = CSS px * uDpr). `borderDashPattern` returns the CSS-px-derived
 // dash/gap/period for one border width (dashed: 2w/2w -> period 4w; dotted:
 // w/w -> period 2w), floored at 0.0001 like the GLSL max().
+const BORDER_PATTERN_CODES = Object.freeze({
+  dashed: BORDER_PATTERN.DASHED,
+  dotted: BORDER_PATTERN.DOTTED,
+  solid: BORDER_PATTERN.SOLID,
+});
+const borderPatternStringCache = new Map();
+const ZERO_COLOR = Object.freeze([0, 0, 0, 0]);
+
 export function normalizeBorderPattern(value) {
   if (typeof value === 'number' && Number.isFinite(value)) {
     const code = Math.round(value);
@@ -1412,10 +1420,15 @@ export function normalizeBorderPattern(value) {
     return BORDER_PATTERN.NONE;
   }
   if (typeof value === 'string') {
-    const key = value.trim().toLowerCase();
-    if (key === 'dashed') return BORDER_PATTERN.DASHED;
-    if (key === 'dotted') return BORDER_PATTERN.DOTTED;
-    if (key === 'solid') return BORDER_PATTERN.SOLID;
+    let code = borderPatternStringCache.get(value);
+    if (code === undefined) {
+      const key = value.trim().toLowerCase();
+      code = Object.prototype.hasOwnProperty.call(BORDER_PATTERN_CODES, key)
+        ? BORDER_PATTERN_CODES[key]
+        : BORDER_PATTERN.NONE;
+      if (borderPatternStringCache.size < 256) borderPatternStringCache.set(value, code);
+    }
+    return code;
   }
   return BORDER_PATTERN.NONE;
 }
@@ -1702,37 +1715,42 @@ export function borderPerimeterS(localX, localY, halfW, halfH, radii, radiiY) {
 // span below 1e-6 is floored in the denominator on both sides so the
 // CPU mirror and the shader never diverge on duplicate/sub-epsilon stops.
 export function sampleGradient(startStops, t) {
-  const stops = Array.isArray(startStops) ? startStops.slice(0, GRADIENT_TABLE_LAYOUT.MAX_STOPS) : [];
-  if (!stops.length) return [0, 0, 0, 0];
+  const maxStops = GRADIENT_TABLE_LAYOUT.MAX_STOPS;
+  if (!Array.isArray(startStops) || !startStops.length) return [0, 0, 0, 0];
+  const count = Math.min(startStops.length, maxStops);
   const tt = finiteNumber(t, 0);
-  const read = (stop) => {
+  const readStop = (stop) => {
     const color = stop && stop.color && typeof stop.color.length === 'number'
       ? stop.color
-      : [0, 0, 0, 0];
+      : ZERO_COLOR;
+    const a = finiteNumber(color[3], 0);
     const posRaw = stop ? (stop.pos !== undefined ? stop.pos : stop.offset) : undefined;
     return {
-      premul: [
-        finiteNumber(color[0], 0) * finiteNumber(color[3], 0),
-        finiteNumber(color[1], 0) * finiteNumber(color[3], 0),
-        finiteNumber(color[2], 0) * finiteNumber(color[3], 0),
-        finiteNumber(color[3], 0),
-      ],
+      r: finiteNumber(color[0], 0) * a,
+      g: finiteNumber(color[1], 0) * a,
+      b: finiteNumber(color[2], 0) * a,
+      a,
       pos: finiteNumber(posRaw, 0),
     };
   };
-  const first = read(stops[0]);
-  if (stops.length <= 1 || tt <= first.pos) return first.premul;
+  const first = readStop(startStops[0]);
+  if (count <= 1 || tt <= first.pos) return [first.r, first.g, first.b, first.a];
   let prev = first;
-  for (let i = 1; i < stops.length; i += 1) {
-    const cur = read(stops[i]);
+  for (let i = 1; i < count; i += 1) {
+    const cur = readStop(startStops[i]);
     if (tt <= cur.pos) {
       const span = cur.pos - prev.pos;
       const f = span > 0 ? Math.min(1, Math.max(0, (tt - prev.pos) / Math.max(span, 1e-6))) : 0;
-      return prev.premul.map((v, k) => v + (cur.premul[k] - v) * f);
+      return [
+        prev.r + (cur.r - prev.r) * f,
+        prev.g + (cur.g - prev.g) * f,
+        prev.b + (cur.b - prev.b) * f,
+        prev.a + (cur.a - prev.a) * f,
+      ];
     }
     prev = cur;
   }
-  return prev.premul;
+  return [prev.r, prev.g, prev.b, prev.a];
 }
 
 // M1264: descriptive alias for the CPU mirror above (same function object,
