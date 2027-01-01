@@ -105,13 +105,13 @@ test('M254 handoff-segments constants mirror ABI §11.5/§11.6 kinds, slots, err
 
   // The re-exported ABI 5 surfaces are the exact core-loader dist tables and
   // every name is exported by the committed dist wasm (ABI §13.2: layout 54
-  // incl. math-expr-v1, style 101 incl. VALABI, render 101, arena 7).
+  // incl. math-expr-v1, style 104 incl. VALABI, render 101, arena 7).
   assert.equal(CORE_HANDOFF_V3_SURFACE.layout, CORE_LAYOUT_EXPORTS_V5);
   assert.equal(CORE_HANDOFF_V3_SURFACE.style, CORE_STYLE_EXPORTS_V5);
   assert.equal(CORE_HANDOFF_V3_SURFACE.render, CORE_RENDER_EXPORTS_V5);
   assert.equal(CORE_HANDOFF_V3_SURFACE.arena, CORE_ARENA_EXPORTS);
   const wasmExports = new Set(V5_EXPORT_NAMES);
-  for (const [namespace, count] of Object.entries({ layout: 54, style: 101, render: 101, arena: 7 })) {
+  for (const [namespace, count] of Object.entries({ layout: 54, style: 104, render: 101, arena: 7 })) {
     const names = CORE_HANDOFF_V3_SURFACE[namespace];
     assert.equal(names.length, count, `${namespace} surface length`);
     assert.equal(new Set(names).size, count, `${namespace} surface entries unique`);
