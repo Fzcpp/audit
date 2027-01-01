@@ -536,6 +536,12 @@ export function parseSelectorGroup(selector) {
   return jsParseSelectorGroup(selector);
 }
 /** 解析一个复杂选择器为 [{combinator, compound}]，首项 combinator 为 null。 */
+// HOTB11: selector-token micro-helper scans char codes so the tokenizer does
+// not allocate a one-char string per character. ASCII whitespace matches the
+// JS \s set directly; non-ASCII falls back to the regex to keep \s parity.
+function isSelectorWsCode(c) {
+  return c === 32 || (c >= 9 && c <= 13) || (c > 127 && /\s/.test(String.fromCharCode(c)));
+}
 function jsParseComplexSelector(text, selector) {
   JS_SELECTOR_PARSE_COUNT++;
   const s = String(text);
@@ -545,24 +551,25 @@ function jsParseComplexSelector(text, selector) {
   let i = 0;
   let combinator = null;
   while (i < s.length) {
-    const ch = s[i];
-    if (/\s/.test(ch)) { i++; continue; }
-    if (ch === '>' || ch === '+' || ch === '~') {
+    const cc = s.charCodeAt(i);
+    if (isSelectorWsCode(cc)) { i++; continue; }
+    if (cc === 62 || cc === 43 || cc === 126) {
+      const ch = s[i];
       if (parts.length === 0) throw new SelectorSyntaxError(`selector must not start with combinator "${ch}"`, selector);
       if (combinator !== null) throw new SelectorSyntaxError(`duplicate combinator in "${text}"`, selector);
       combinator = ch; i++; continue;
     }
     // 读取一个 compound（直到空白或组合符，括号/引号/转义内除外）
     const start = i;
-    let depth = 0; let quote = null;
+    let depth = 0; let quote = 0;
     while (i < s.length) {
-      const c = s[i];
-      if (c === '\\') { i = skipEscapeEnd(s, i); continue; }
-      if (quote) { if (c === quote) quote = null; i++; continue; }
-      if (c === '"' || c === "'") { quote = c; i++; continue; }
-      if (c === '(' || c === '[') { depth++; i++; continue; }
-      if (c === ')' || c === ']') { depth--; i++; continue; }
-      if (depth === 0 && (/\s/.test(c) || c === '>' || c === '+' || c === '~')) break;
+      const cc = s.charCodeAt(i);
+      if (cc === 92) { i = skipEscapeEnd(s, i); continue; }
+      if (quote !== 0) { if (cc === quote) quote = 0; i++; continue; }
+      if (cc === 34 || cc === 39) { quote = cc; i++; continue; }
+      if (cc === 40 || cc === 91) { depth++; i++; continue; }
+      if (cc === 41 || cc === 93) { depth--; i++; continue; }
+      if (depth === 0 && (cc === 62 || cc === 43 || cc === 126 || isSelectorWsCode(cc))) break;
       i++;
     }
     const compoundText = s.slice(start, i);
