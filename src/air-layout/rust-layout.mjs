@@ -1312,12 +1312,23 @@ function writeUtf8(bytes, offset, text) {
   return p;
 }
 
+const ENUM_CODE_MEMO = new WeakMap();
 function enumCodeOf(table, keyword) {
   if (typeof keyword !== 'string') return 0;
   const k = keyword.trim().toLowerCase();
   if (!k) return 0;
+  let memo = table && typeof table === 'object' ? ENUM_CODE_MEMO.get(table) : undefined;
+  if (memo !== undefined) {
+    const hit = memo.get(k);
+    if (hit !== undefined) return hit;
+  }
   const code = table[k];
-  return code === undefined ? 0 : code;
+  const resolved = code === undefined ? 0 : code;
+  if (table && typeof table === 'object') {
+    if (memo === undefined) { memo = new Map(); ENUM_CODE_MEMO.set(table, memo); }
+    if (memo.size < 512) memo.set(k, resolved);
+  }
+  return resolved;
 }
 
 function writeEnumWord(words, word, tableName, keyword) {
@@ -1354,10 +1365,22 @@ function writeScalar(words, kindWord, valueWord, value) {
   words[valueWord] = f32Bits(value);
 }
 
+const LENGTH_INPUT_MEMO = new Map();
 function parseLengthInput(input) {
   if (input === undefined || input === null) return null;
   if (typeof input === 'number') return Number.isFinite(input) ? { tag: V2U.px, value: input } : null;
   if (typeof input === 'string') {
+    if (LENGTH_INPUT_MEMO.has(input)) return LENGTH_INPUT_MEMO.get(input);
+    const resolved = parseLengthInputString(input);
+    if (LENGTH_INPUT_MEMO.size >= 512) LENGTH_INPUT_MEMO.clear();
+    LENGTH_INPUT_MEMO.set(input, resolved);
+    return resolved;
+  }
+  return parseLengthInputObject(input);
+}
+
+function parseLengthInputString(input) {
+  {
     const s = input.trim().toLowerCase();
     if (!s) return null;
     if (s === 'auto') return { tag: V2U.autoKeyword, value: 0 };
@@ -1376,7 +1399,11 @@ function parseLengthInput(input) {
             : m[2] === 'vw' ? V2U.vw : V2U.vh;
     return { tag, value };
   }
-  if (input && typeof input === 'object') {
+}
+
+function parseLengthInputObject(input) {
+  {
+    if (input && typeof input === 'object') {
     if (input.unit !== undefined || input.u !== undefined) {
       const unitRaw = input.unit !== undefined ? input.unit : input.u;
       const valueRaw = input.value !== undefined ? input.value : input.v;
@@ -1401,6 +1428,7 @@ function parseLengthInput(input) {
       }
     }
     if (typeof input.px === 'number' && Number.isFinite(input.px)) return { tag: V2U.px, value: input.px };
+    }
   }
   return null;
 }
@@ -1409,45 +1437,61 @@ function parseLengthInput(input) {
 // Side-channel hook parsers (margin auto / aspect ratio / vertical align / flex)
 // ---------------------------------------------------------------------------
 
+const MARGIN_SIDES = Object.freeze(['top', 'right', 'bottom', 'left']);
+const MARGIN_AUTO_NONE = Object.freeze({ top: false, right: false, bottom: false, left: false });
+const MARGIN_AUTO_ALL = Object.freeze({ top: true, right: true, bottom: true, left: true });
+const MARGIN_AUTO_SIDE_KEYS = Object.freeze({
+  top: Object.freeze(['top', 'mt', 'marginTop', 'margin-top']),
+  right: Object.freeze(['right', 'mr', 'marginRight', 'margin-right']),
+  bottom: Object.freeze(['bottom', 'mb', 'marginBottom', 'margin-bottom']),
+  left: Object.freeze(['left', 'ml', 'marginLeft', 'margin-left']),
+});
+const MARGIN_AUTO_STRING_MEMO = new Map();
+
 function marginAutoSidesFromValue(value, depth = 0) {
-  const out = { top: false, right: false, bottom: false, left: false };
-  if (value === undefined || value === null || value === false || depth > 3) return out;
-  if (value === true) {
-    out.top = true; out.right = true; out.bottom = true; out.left = true;
-    return out;
-  }
+  if (value === undefined || value === null || value === false || depth > 3) return MARGIN_AUTO_NONE;
+  if (value === true) return MARGIN_AUTO_ALL;
   if (typeof value === 'string') {
+    if (depth === 0) {
+      const hit = MARGIN_AUTO_STRING_MEMO.get(value);
+      if (hit !== undefined) return hit;
+    }
+    const out = { top: false, right: false, bottom: false, left: false };
     const tokens = value.trim().toLowerCase().split(/\s+/).filter((t) => t.length > 0);
-    if (tokens.length === 0) return out;
-    const expanded = expandCssShorthand(tokens);
-    for (let i = 0; i < 4; i += 1) {
-      const tok = expanded[i];
-      const side = ['top', 'right', 'bottom', 'left'][i];
-      if (tok === 'auto' || tok === side) out[side] = true;
+    if (tokens.length !== 0) {
+      const expanded = expandCssShorthand(tokens);
+      for (let i = 0; i < 4; i += 1) {
+        const tok = expanded[i];
+        const side = MARGIN_SIDES[i];
+        if (tok === 'auto' || tok === side) out[side] = true;
+      }
+    }
+    if (depth === 0) {
+      const frozen = Object.freeze(out);
+      if (MARGIN_AUTO_STRING_MEMO.size >= 512) MARGIN_AUTO_STRING_MEMO.clear();
+      MARGIN_AUTO_STRING_MEMO.set(value, frozen);
+      return frozen;
     }
     return out;
   }
+  const out = { top: false, right: false, bottom: false, left: false };
   if (Array.isArray(value)) {
     const tokens = value.map((v) => (typeof v === 'string' ? v.trim().toLowerCase() : v));
     const expanded = expandCssShorthand(tokens);
     for (let i = 0; i < 4; i += 1) {
       const tok = expanded[i];
-      const side = ['top', 'right', 'bottom', 'left'][i];
+      const side = MARGIN_SIDES[i];
       if (tok === true || tok === 'auto' || tok === side) out[side] = true;
     }
     return out;
   }
   if (typeof value === 'object') {
-    const sideKeys = {
-      top: ['top', 'mt', 'marginTop', 'margin-top'],
-      right: ['right', 'mr', 'marginRight', 'margin-right'],
-      bottom: ['bottom', 'mb', 'marginBottom', 'margin-bottom'],
-      left: ['left', 'ml', 'marginLeft', 'margin-left'],
-    };
     let any = false;
-    for (const side of ['top', 'right', 'bottom', 'left']) {
-      for (const key of sideKeys[side]) {
-        const v = safeGet(value, key);
+    for (let s = 0; s < 4; s += 1) {
+      const side = MARGIN_SIDES[s];
+      const keys = MARGIN_AUTO_SIDE_KEYS[side];
+      for (let k = 0; k < keys.length; k += 1) {
+        const v = safeGet(value, keys[k]);
         if (v === undefined) continue;
         any = true;
         if (v === true) out[side] = true;
@@ -1457,7 +1501,10 @@ function marginAutoSidesFromValue(value, depth = 0) {
     const shorthand = safeGet(value, 'margin') !== undefined ? safeGet(value, 'margin') : safeGet(value, 'margins');
     if (shorthand !== undefined && shorthand !== value) {
       const nested = marginAutoSidesFromValue(shorthand, depth + 1);
-      for (const side of ['top', 'right', 'bottom', 'left']) if (nested[side]) out[side] = true;
+      for (let s = 0; s < 4; s += 1) {
+        const side = MARGIN_SIDES[s];
+        if (nested[side]) out[side] = true;
+      }
       any = true;
     }
     if (!any) return out;
@@ -1614,16 +1661,33 @@ function mergeMarginAutoSides(out, sides) {
   if (sides.left) out.left = true;
 }
 
+const MARGIN_SLOT_ROWS = Object.freeze(['top', 'right', 'bottom', 'left']);
+const MARGIN_SLOT_UNIT_WORDS = Object.freeze([V2W.MARGIN_TOP_UNIT, V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_LEFT_UNIT]);
+const MARGIN_SLOT_VALUE_WORDS = Object.freeze([V2W.MARGIN_TOP_VALUE, V2W.MARGIN_RIGHT_VALUE, V2W.MARGIN_BOTTOM_VALUE, V2W.MARGIN_LEFT_VALUE]);
+
+const CLEAN_VERTICAL_ALIGN_MEMO = new Map();
 function cleanVerticalAlignString(raw) {
-  return typeof raw === 'string' ? raw.trim().replace(/\s*!important\s*$/i, '').trim() : '';
+  if (typeof raw !== 'string') return '';
+  const hit = CLEAN_VERTICAL_ALIGN_MEMO.get(raw);
+  if (hit !== undefined) return hit;
+  const cleaned = raw.trim().replace(/\s*!important\s*$/i, '').trim();
+  if (CLEAN_VERTICAL_ALIGN_MEMO.size >= 512) CLEAN_VERTICAL_ALIGN_MEMO.clear();
+  CLEAN_VERTICAL_ALIGN_MEMO.set(raw, cleaned);
+  return cleaned;
 }
 
 const VERTICAL_ALIGN_VALUES = new Set(['baseline', 'top', 'middle', 'bottom', 'text-top', 'text-bottom']);
+const VERTICAL_ALIGN_MEMO = new Map();
 
 function normalizeVerticalAlignValue(raw) {
+  if (typeof raw !== 'string') return null;
+  const hit = VERTICAL_ALIGN_MEMO.get(raw);
+  if (hit !== undefined) return hit;
   const s = cleanVerticalAlignString(raw).toLowerCase();
-  if (!s) return null;
-  return VERTICAL_ALIGN_VALUES.has(s) ? s : 'baseline';
+  const resolved = !s ? null : (VERTICAL_ALIGN_VALUES.has(s) ? s : 'baseline');
+  if (VERTICAL_ALIGN_MEMO.size >= 512) VERTICAL_ALIGN_MEMO.clear();
+  VERTICAL_ALIGN_MEMO.set(raw, resolved);
+  return resolved;
 }
 
 function verticalAlignFromDeclarations(text) {
@@ -1715,12 +1779,13 @@ function aspectRatioDeclFromStyleFields(source) {
 
 function applyMarginAuto(words, sides) {
   if (!sides) return;
-  if (sides.top) writeAutoKeyword(words, V2W.MARGIN_TOP_UNIT, V2W.MARGIN_TOP_VALUE);
-  if (sides.right) writeAutoKeyword(words, V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE);
-  if (sides.bottom) writeAutoKeyword(words, V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_BOTTOM_VALUE);
-  if (sides.left) writeAutoKeyword(words, V2W.MARGIN_LEFT_UNIT, V2W.MARGIN_LEFT_VALUE);
+  if (sides.top) writeAutoKeyword(words, MARGIN_SLOT_UNIT_WORDS[0], MARGIN_SLOT_VALUE_WORDS[0]);
+  if (sides.right) writeAutoKeyword(words, MARGIN_SLOT_UNIT_WORDS[1], MARGIN_SLOT_VALUE_WORDS[1]);
+  if (sides.bottom) writeAutoKeyword(words, MARGIN_SLOT_UNIT_WORDS[2], MARGIN_SLOT_VALUE_WORDS[2]);
+  if (sides.left) writeAutoKeyword(words, MARGIN_SLOT_UNIT_WORDS[3], MARGIN_SLOT_VALUE_WORDS[3]);
 }
 
+const ASPECT_RATIO_STRING_MEMO = new Map();
 function parseAspectRatio(value) {
   if (value === undefined || value === null) return null;
   if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : null;
@@ -1735,6 +1800,14 @@ function parseAspectRatio(value) {
     return null;
   }
   if (typeof value !== 'string') return null;
+  if (ASPECT_RATIO_STRING_MEMO.has(value)) return ASPECT_RATIO_STRING_MEMO.get(value);
+  const resolved = parseAspectRatioString(value);
+  if (ASPECT_RATIO_STRING_MEMO.size >= 512) ASPECT_RATIO_STRING_MEMO.clear();
+  ASPECT_RATIO_STRING_MEMO.set(value, resolved);
+  return resolved;
+}
+
+function parseAspectRatioString(value) {
   let s = value.trim().replace(/\s*!important\s*$/i, '').trim().toLowerCase();
   if (!s || s === 'auto') return null;
   const parts = s.split('&&').map((p) => p.trim());
@@ -2014,13 +2087,10 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
     }
   }
   if (marginAuthoritative) {
-    const marginSlots = [
-      ['top', V2W.MARGIN_TOP_UNIT, V2W.MARGIN_TOP_VALUE],
-      ['right', V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE],
-      ['bottom', V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_BOTTOM_VALUE],
-      ['left', V2W.MARGIN_LEFT_UNIT, V2W.MARGIN_LEFT_VALUE],
-    ];
-    for (const [side, unitWord, valueWord] of marginSlots) {
+    for (let m = 0; m < MARGIN_SLOT_ROWS.length; m += 1) {
+      const side = MARGIN_SLOT_ROWS[m];
+      const unitWord = MARGIN_SLOT_UNIT_WORDS[m];
+      const valueWord = MARGIN_SLOT_VALUE_WORDS[m];
       if (marginSides[side]) {
         writeAutoKeyword(words, unitWord, valueWord);
       } else if ((words[unitWord] >>> 0) === V2U.autoKeyword) {
@@ -3336,21 +3406,48 @@ function ust1UnsetLength() {
 
 // Stable structural key for deduplicating synthesized rows against emitted rows
 // (UST1 non-canonical encode rejects duplicate rows fail-closed).
+const UST1_STRING_KEY_MEMO = new Map();
 function ust1RowKey(value) {
   if (value === null || value === undefined) return "n";
   const t = typeof value;
   if (t === "number") return "#" + (Object.is(value, -0) || value === 0 ? 0 : value);
   if (t === "boolean") return value ? "t" : "f";
-  if (t === "string") return "s" + JSON.stringify(value);
-  if (Array.isArray(value)) return "[" + value.map(ust1RowKey).join(",") + "]";
+  if (t === "string") {
+    let quoted = UST1_STRING_KEY_MEMO.get(value);
+    if (quoted === undefined) {
+      quoted = "s" + JSON.stringify(value);
+      if (UST1_STRING_KEY_MEMO.size >= 512) UST1_STRING_KEY_MEMO.clear();
+      UST1_STRING_KEY_MEMO.set(value, quoted);
+    }
+    return quoted;
+  }
+  if (Array.isArray(value)) {
+    let out = "[";
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) out += ",";
+      if (i in value) out += ust1RowKey(value[i]);
+    }
+    return out + "]";
+  }
   if (t === "object") {
     const keys = Object.keys(value).sort();
-    const parts = [];
-    for (const k of keys) {
-      if (value[k] === undefined) continue;
-      parts.push(JSON.stringify(k) + ":" + ust1RowKey(value[k]));
+    let out = "{";
+    let first = true;
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      const v = value[k];
+      if (v === undefined) continue;
+      if (!first) out += ",";
+      first = false;
+      let keyQuoted = UST1_STRING_KEY_MEMO.get(k);
+      if (keyQuoted === undefined) {
+        keyQuoted = JSON.stringify(k);
+        if (UST1_STRING_KEY_MEMO.size >= 512) UST1_STRING_KEY_MEMO.clear();
+        UST1_STRING_KEY_MEMO.set(k, keyQuoted);
+      }
+      out += keyQuoted + ":" + ust1RowKey(v);
     }
-    return "{" + parts.join(",") + "}";
+    return out + "}";
   }
   return "u";
 }
@@ -3640,14 +3737,39 @@ function ust1WordsFromBytes(bytes) {
   return words;
 }
 
-function encodeUst1SideTableWords(ctx) {
+// Last encoded non-canonical UST1 side-table stream for this engine session,
+// keyed by the exact structural content that produced it. `encodeUst1` accepts
+// only non-canonical (unsorted) input here, so equal row order + equal strings
+// + equal `styleCount` always encode to identical bytes: a memo hit reuses the
+// cached TypedArray without re-validating or re-encoding, while any row
+// mutation/insert/removal/reorder, string pool change or styleCount change
+// misses and re-encodes. Only the last encoding is kept (bounded memory) and
+// the session release/dispose path clears it.
+function encodeUst1SideTableWords(ctx, cache) {
   let hasRows = false;
   for (const kind of UST1_SIDE_TABLES) {
     if (ctx.tables[kind].length > 0) { hasRows = true; break; }
   }
-  if (!hasRows) return new Uint32Array(0);
+  if (!hasRows) {
+    if (cache) { cache.sig = null; cache.words = null; }
+    return new Uint32Array(0);
+  }
+  let sig = '';
+  for (let k = 0; k < UST1_SIDE_TABLES.length; k += 1) {
+    const kind = UST1_SIDE_TABLES[k];
+    const rows = ctx.tables[kind];
+    sig += '[' + rows.length + '|';
+    for (let i = 0; i < rows.length; i += 1) sig += ust1RowKey(rows[i]) + ';';
+    sig += ']';
+  }
+  sig += '{' + ctx.strings.length + '|';
+  for (let i = 0; i < ctx.strings.length; i += 1) sig += ctx.strings[i].length + ':' + ctx.strings[i] + '|';
+  sig += '}0';
+  if (cache && cache.words !== null && cache.sig === sig) return cache.words;
   const bytes = encodeUst1({ tables: ctx.tables, strings: ctx.strings, styleCount: 0 }, { canonical: false });
-  return ust1WordsFromBytes(bytes);
+  const words = ust1WordsFromBytes(bytes);
+  if (cache) { cache.sig = sig; cache.words = words; }
+  return words;
 }
 
 // ---------------------------------------------------------------------------
@@ -3824,6 +3946,10 @@ export function createRustLayout(options = {}) {
   let sessionHandle = 0;
   let lastSubmission = null;
   let lastOutputSnapshot = null;
+  // Last encoder signature + UST1 side-table words produced in this session
+  // (cleared on releaseSession/dispose). Identity checked by content signature
+  // only; the actual `air_layout_set_side_tables` upload still runs every pass.
+  const sideTableEncodeCache = { sig: null, words: null };
   // M448: last successful layout pass row map for the `sticky-v1` solver:
   // input row -> node, output row -> input row, and the staged header
   // scroll/viewport used as the per-row default when a row is not overridden.
@@ -3943,6 +4069,8 @@ export function createRustLayout(options = {}) {
     sessionHandle = 0;
     lastSubmission = null;
     lastOutputSnapshot = null;
+    sideTableEncodeCache.sig = null;
+    sideTableEncodeCache.words = null;
     for (let i = 0; i < snapSlots.length; i += 1) snapSlots[i].clear();
     lastLayoutRows = null;
     lastOutputOriginRows = null;
@@ -6613,7 +6741,7 @@ export function createRustLayout(options = {}) {
       // M254: when the kernel reads STYLE_UST1 from an ABI v3 handoff segment
       // the JS UST1 wire encoder/word exchange is skipped entirely (row counts
       // above still drive the JS-side dangling-ref sanitization for parity).
-      sideTableWords = useStyleUst1Segment ? new Uint32Array(0) : encodeUst1SideTableWords(ust1);
+      sideTableWords = useStyleUst1Segment ? new Uint32Array(0) : encodeUst1SideTableWords(ust1, sideTableEncodeCache);
     }
 
     // 3. Text runs (real text nodes first, then pseudo content texts).
