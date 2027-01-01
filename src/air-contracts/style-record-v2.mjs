@@ -645,15 +645,43 @@ function i32Word(value, field) {
   return value >>> 0;
 }
 
-const LENGTH_UNIT_CODES = Object.freeze({
-  px: STYLE_V2_UNIT.px,
-  '%': STYLE_V2_UNIT.percent,
-  percent: STYLE_V2_UNIT.percent,
-  em: STYLE_V2_UNIT.em,
-  rem: STYLE_V2_UNIT.rem,
-  vw: STYLE_V2_UNIT.vw,
-  vh: STYLE_V2_UNIT.vh,
-});
+const SCHEMA_REV_WORD = STYLE_V2_WORD.SCHEMA_REV;
+const UNIT_PX = STYLE_V2_UNIT.px;
+const UNIT_AUTO_KEYWORD = STYLE_V2_UNIT.autoKeyword;
+const SCALAR_KIND_VALUE = STYLE_V2_KIND.scalar.value;
+const ORDER_KIND_INTEGER = STYLE_V2_KIND.order.integer;
+const ASPECT_RATIO_KIND_RATIO = STYLE_V2_KIND.aspectRatio.ratio;
+const LINE_HEIGHT_KIND_UNITLESS = STYLE_V2_KIND.lineHeight.unitless;
+const LINE_HEIGHT_KIND_PX = STYLE_V2_KIND.lineHeight.px;
+const LINE_HEIGHT_KIND_NORMAL = STYLE_V2_KIND.lineHeight.normal;
+const Z_INDEX_KIND_AUTO = STYLE_V2_KIND.zIndex.auto;
+const Z_INDEX_KIND_INTEGER = STYLE_V2_KIND.zIndex.integer;
+const ORDER_KIND_WORD = STYLE_V2_WORD.ORDER_KIND;
+const ORDER_VALUE_WORD = STYLE_V2_WORD.ORDER_VALUE;
+const ASPECT_RATIO_KIND_WORD = STYLE_V2_WORD.ASPECT_RATIO_KIND;
+const ASPECT_RATIO_VALUE_WORD = STYLE_V2_WORD.ASPECT_RATIO_VALUE;
+const LINE_HEIGHT_KIND_WORD = STYLE_V2_WORD.LINE_HEIGHT_KIND;
+const LINE_HEIGHT_VALUE_WORD = STYLE_V2_WORD.LINE_HEIGHT_VALUE;
+const Z_INDEX_KIND_WORD = STYLE_V2_WORD.Z_INDEX_KIND;
+const Z_INDEX_VALUE_WORD = STYLE_V2_WORD.Z_INDEX_VALUE;
+
+function keywordCodeMap(table) {
+  const map = new Map();
+  for (const key in table) {
+    if (OWN.call(table, key)) map.set(key, table[key]);
+  }
+  return map;
+}
+
+const LENGTH_UNIT_CODES = new Map([
+  ['px', STYLE_V2_UNIT.px],
+  ['%', STYLE_V2_UNIT.percent],
+  ['percent', STYLE_V2_UNIT.percent],
+  ['em', STYLE_V2_UNIT.em],
+  ['rem', STYLE_V2_UNIT.rem],
+  ['vw', STYLE_V2_UNIT.vw],
+  ['vh', STYLE_V2_UNIT.vh],
+]);
 
 const LENGTH_SLOTS = Object.freeze([
   Object.freeze({ field: 'width', unitWord: STYLE_V2_WORD.WIDTH_UNIT, valueWord: STYLE_V2_WORD.WIDTH_VALUE, allowAuto: true }),
@@ -685,23 +713,23 @@ const LENGTH_SLOTS = Object.freeze([
 ]);
 
 const ENUM_SLOTS = Object.freeze([
-  Object.freeze({ field: 'display', word: STYLE_V2_WORD.DISPLAY, table: STYLE_V2_ENUM.display }),
-  Object.freeze({ field: 'position', word: STYLE_V2_WORD.POSITION, table: STYLE_V2_ENUM.position }),
-  Object.freeze({ field: 'boxSizing', word: STYLE_V2_WORD.BOX_SIZING, table: STYLE_V2_ENUM.boxSizing }),
-  Object.freeze({ field: 'overflow', word: STYLE_V2_WORD.OVERFLOW, table: STYLE_V2_ENUM.overflow }),
-  Object.freeze({ field: 'overflowX', word: STYLE_V2_WORD.OVERFLOW_X, table: STYLE_V2_ENUM.overflow }),
-  Object.freeze({ field: 'overflowY', word: STYLE_V2_WORD.OVERFLOW_Y, table: STYLE_V2_ENUM.overflow }),
-  Object.freeze({ field: 'flexDirection', word: STYLE_V2_WORD.FLEX_DIRECTION, table: STYLE_V2_ENUM.flexDirection }),
-  Object.freeze({ field: 'flexWrap', word: STYLE_V2_WORD.FLEX_WRAP, table: STYLE_V2_ENUM.flexWrap }),
-  Object.freeze({ field: 'justifyContent', word: STYLE_V2_WORD.JUSTIFY_CONTENT, table: STYLE_V2_ENUM.alignment }),
-  Object.freeze({ field: 'alignItems', word: STYLE_V2_WORD.ALIGN_ITEMS, table: STYLE_V2_ENUM.alignment }),
-  Object.freeze({ field: 'alignSelf', word: STYLE_V2_WORD.ALIGN_SELF, table: STYLE_V2_ENUM.alignment }),
-  Object.freeze({ field: 'alignContent', word: STYLE_V2_WORD.ALIGN_CONTENT, table: STYLE_V2_ENUM.alignment }),
-  Object.freeze({ field: 'justifyItems', word: STYLE_V2_WORD.JUSTIFY_ITEMS, table: STYLE_V2_ENUM.alignment }),
-  Object.freeze({ field: 'justifySelf', word: STYLE_V2_WORD.JUSTIFY_SELF, table: STYLE_V2_ENUM.alignment }),
-  Object.freeze({ field: 'textAlign', word: STYLE_V2_WORD.TEXT_ALIGN, table: STYLE_V2_ENUM.textAlign }),
-  Object.freeze({ field: 'whiteSpace', word: STYLE_V2_WORD.WHITE_SPACE, table: STYLE_V2_ENUM.whiteSpace }),
-  Object.freeze({ field: 'verticalAlign', word: STYLE_V2_WORD.VERTICAL_ALIGN, table: STYLE_V2_ENUM.verticalAlign }),
+  Object.freeze({ field: 'display', word: STYLE_V2_WORD.DISPLAY, table: STYLE_V2_ENUM.display, codes: keywordCodeMap(STYLE_V2_ENUM.display) }),
+  Object.freeze({ field: 'position', word: STYLE_V2_WORD.POSITION, table: STYLE_V2_ENUM.position, codes: keywordCodeMap(STYLE_V2_ENUM.position) }),
+  Object.freeze({ field: 'boxSizing', word: STYLE_V2_WORD.BOX_SIZING, table: STYLE_V2_ENUM.boxSizing, codes: keywordCodeMap(STYLE_V2_ENUM.boxSizing) }),
+  Object.freeze({ field: 'overflow', word: STYLE_V2_WORD.OVERFLOW, table: STYLE_V2_ENUM.overflow, codes: keywordCodeMap(STYLE_V2_ENUM.overflow) }),
+  Object.freeze({ field: 'overflowX', word: STYLE_V2_WORD.OVERFLOW_X, table: STYLE_V2_ENUM.overflow, codes: keywordCodeMap(STYLE_V2_ENUM.overflow) }),
+  Object.freeze({ field: 'overflowY', word: STYLE_V2_WORD.OVERFLOW_Y, table: STYLE_V2_ENUM.overflow, codes: keywordCodeMap(STYLE_V2_ENUM.overflow) }),
+  Object.freeze({ field: 'flexDirection', word: STYLE_V2_WORD.FLEX_DIRECTION, table: STYLE_V2_ENUM.flexDirection, codes: keywordCodeMap(STYLE_V2_ENUM.flexDirection) }),
+  Object.freeze({ field: 'flexWrap', word: STYLE_V2_WORD.FLEX_WRAP, table: STYLE_V2_ENUM.flexWrap, codes: keywordCodeMap(STYLE_V2_ENUM.flexWrap) }),
+  Object.freeze({ field: 'justifyContent', word: STYLE_V2_WORD.JUSTIFY_CONTENT, table: STYLE_V2_ENUM.alignment, codes: keywordCodeMap(STYLE_V2_ENUM.alignment) }),
+  Object.freeze({ field: 'alignItems', word: STYLE_V2_WORD.ALIGN_ITEMS, table: STYLE_V2_ENUM.alignment, codes: keywordCodeMap(STYLE_V2_ENUM.alignment) }),
+  Object.freeze({ field: 'alignSelf', word: STYLE_V2_WORD.ALIGN_SELF, table: STYLE_V2_ENUM.alignment, codes: keywordCodeMap(STYLE_V2_ENUM.alignment) }),
+  Object.freeze({ field: 'alignContent', word: STYLE_V2_WORD.ALIGN_CONTENT, table: STYLE_V2_ENUM.alignment, codes: keywordCodeMap(STYLE_V2_ENUM.alignment) }),
+  Object.freeze({ field: 'justifyItems', word: STYLE_V2_WORD.JUSTIFY_ITEMS, table: STYLE_V2_ENUM.alignment, codes: keywordCodeMap(STYLE_V2_ENUM.alignment) }),
+  Object.freeze({ field: 'justifySelf', word: STYLE_V2_WORD.JUSTIFY_SELF, table: STYLE_V2_ENUM.alignment, codes: keywordCodeMap(STYLE_V2_ENUM.alignment) }),
+  Object.freeze({ field: 'textAlign', word: STYLE_V2_WORD.TEXT_ALIGN, table: STYLE_V2_ENUM.textAlign, codes: keywordCodeMap(STYLE_V2_ENUM.textAlign) }),
+  Object.freeze({ field: 'whiteSpace', word: STYLE_V2_WORD.WHITE_SPACE, table: STYLE_V2_ENUM.whiteSpace, codes: keywordCodeMap(STYLE_V2_ENUM.whiteSpace) }),
+  Object.freeze({ field: 'verticalAlign', word: STYLE_V2_WORD.VERTICAL_ALIGN, table: STYLE_V2_ENUM.verticalAlign, codes: keywordCodeMap(STYLE_V2_ENUM.verticalAlign) }),
 ]);
 
 const SCALAR_SLOTS = Object.freeze([
@@ -750,13 +778,13 @@ function writeLength(out, offset, slot, raw) {
       if (!slot.allowAuto) {
         throw new RangeError(`encodeStyleRecordV2: ${slot.field}: unit "auto" is not allowed on this slot`);
       }
-      out[unitIndex] = STYLE_V2_UNIT.autoKeyword;
+      out[unitIndex] = UNIT_AUTO_KEYWORD;
       return;
     }
     throw new TypeError(`encodeStyleRecordV2: ${slot.field}: string length must be "auto" or "none"; use { value, unit }`);
   }
   if (typeof raw === 'number') {
-    out[unitIndex] = STYLE_V2_UNIT.px;
+    out[unitIndex] = UNIT_PX;
     out[valueIndex] = f32Word(raw, slot.field);
     return;
   }
@@ -770,11 +798,11 @@ function writeLength(out, offset, slot, raw) {
       if (!slot.allowAuto) {
         throw new RangeError(`encodeStyleRecordV2: ${slot.field}: unit "auto" is not allowed on this slot`);
       }
-      out[unitIndex] = STYLE_V2_UNIT.autoKeyword;
+      out[unitIndex] = UNIT_AUTO_KEYWORD;
       return;
     }
     if (token === 'none') return;
-    const code = OWN.call(LENGTH_UNIT_CODES, token) ? LENGTH_UNIT_CODES[token] : undefined;
+    const code = LENGTH_UNIT_CODES.get(token);
     if (code === undefined) {
       throw new RangeError(`encodeStyleRecordV2: ${slot.field}: unknown length unit "${unit}"`);
     }
@@ -792,10 +820,11 @@ function writeEnum(out, offset, slot, raw) {
   }
   const token = trimToken(raw);
   if (token === '') return;
-  if (!OWN.call(slot.table, token)) {
+  const code = slot.codes.get(token);
+  if (code === undefined) {
     throw new RangeError(`encodeStyleRecordV2: ${slot.field}: unknown keyword "${raw}"`);
   }
-  out[offset + slot.word] = slot.table[token];
+  out[offset + slot.word] = code;
 }
 
 function writeScalar(out, offset, slot, raw) {
@@ -804,15 +833,15 @@ function writeScalar(out, offset, slot, raw) {
     throw new TypeError(`encodeStyleRecordV2: ${slot.field}: scalar must be a finite number`);
   }
   const bits = f32Word(raw, slot.field);
-  out[offset + slot.kindWord] = STYLE_V2_KIND.scalar.value;
+  out[offset + slot.kindWord] = SCALAR_KIND_VALUE;
   out[offset + slot.valueWord] = bits;
 }
 
 function writeOrder(out, offset, raw) {
   if (raw === undefined || raw === null) return;
   const bits = i32Word(raw, 'order');
-  out[offset + STYLE_V2_WORD.ORDER_KIND] = STYLE_V2_KIND.order.integer;
-  out[offset + STYLE_V2_WORD.ORDER_VALUE] = bits;
+  out[offset + ORDER_KIND_WORD] = ORDER_KIND_INTEGER;
+  out[offset + ORDER_VALUE_WORD] = bits;
 }
 
 function writeAspectRatio(out, offset, raw) {
@@ -822,16 +851,16 @@ function writeAspectRatio(out, offset, raw) {
     throw new TypeError('encodeStyleRecordV2: aspectRatio must be a finite number or "auto"');
   }
   const bits = f32Word(raw, 'aspectRatio');
-  out[offset + STYLE_V2_WORD.ASPECT_RATIO_KIND] = STYLE_V2_KIND.aspectRatio.ratio;
-  out[offset + STYLE_V2_WORD.ASPECT_RATIO_VALUE] = bits;
+  out[offset + ASPECT_RATIO_KIND_WORD] = ASPECT_RATIO_KIND_RATIO;
+  out[offset + ASPECT_RATIO_VALUE_WORD] = bits;
 }
 
 function writeLineHeight(out, offset, raw) {
   if (raw === undefined || raw === null) return;
-  const kindIndex = offset + STYLE_V2_WORD.LINE_HEIGHT_KIND;
-  const valueIndex = offset + STYLE_V2_WORD.LINE_HEIGHT_VALUE;
+  const kindIndex = offset + LINE_HEIGHT_KIND_WORD;
+  const valueIndex = offset + LINE_HEIGHT_VALUE_WORD;
   if (typeof raw === 'number') {
-    out[kindIndex] = STYLE_V2_KIND.lineHeight.unitless;
+    out[kindIndex] = LINE_HEIGHT_KIND_UNITLESS;
     out[valueIndex] = f32Word(raw, 'lineHeight');
     return;
   }
@@ -839,17 +868,17 @@ function writeLineHeight(out, offset, raw) {
     const token = trimToken(raw);
     if (token === '') return;
     if (token === 'normal') {
-      out[kindIndex] = STYLE_V2_KIND.lineHeight.normal;
+      out[kindIndex] = LINE_HEIGHT_KIND_NORMAL;
       return;
     }
     const pxMatch = LINE_PX_RE.exec(token);
     if (pxMatch) {
-      out[kindIndex] = STYLE_V2_KIND.lineHeight.px;
+      out[kindIndex] = LINE_HEIGHT_KIND_PX;
       out[valueIndex] = f32Word(Number(pxMatch[1]), 'lineHeight');
       return;
     }
     if (LINE_NUMBER_RE.test(token)) {
-      out[kindIndex] = STYLE_V2_KIND.lineHeight.unitless;
+      out[kindIndex] = LINE_HEIGHT_KIND_UNITLESS;
       out[valueIndex] = f32Word(Number(token), 'lineHeight');
       return;
     }
@@ -862,16 +891,16 @@ function writeLineHeight(out, offset, raw) {
     }
     const token = trimToken(unit);
     if (token === 'normal') {
-      out[kindIndex] = STYLE_V2_KIND.lineHeight.normal;
+      out[kindIndex] = LINE_HEIGHT_KIND_NORMAL;
       return;
     }
     if (token === 'unitless') {
-      out[kindIndex] = STYLE_V2_KIND.lineHeight.unitless;
+      out[kindIndex] = LINE_HEIGHT_KIND_UNITLESS;
       out[valueIndex] = f32Word(raw.value, 'lineHeight');
       return;
     }
     if (token === 'px') {
-      out[kindIndex] = STYLE_V2_KIND.lineHeight.px;
+      out[kindIndex] = LINE_HEIGHT_KIND_PX;
       out[valueIndex] = f32Word(raw.value, 'lineHeight');
       return;
     }
@@ -882,11 +911,11 @@ function writeLineHeight(out, offset, raw) {
 
 function writeZIndex(out, offset, raw) {
   if (raw === undefined || raw === null) return;
-  const kindIndex = offset + STYLE_V2_WORD.Z_INDEX_KIND;
-  const valueIndex = offset + STYLE_V2_WORD.Z_INDEX_VALUE;
+  const kindIndex = offset + Z_INDEX_KIND_WORD;
+  const valueIndex = offset + Z_INDEX_VALUE_WORD;
   if (typeof raw === 'string') {
     if (trimToken(raw) === 'auto') {
-      out[kindIndex] = STYLE_V2_KIND.zIndex.auto;
+      out[kindIndex] = Z_INDEX_KIND_AUTO;
       return;
     }
     throw new TypeError('encodeStyleRecordV2: zIndex must be a 32-bit integer or "auto"');
@@ -895,7 +924,7 @@ function writeZIndex(out, offset, raw) {
     throw new TypeError('encodeStyleRecordV2: zIndex must be a 32-bit integer or "auto"');
   }
   const bits = i32Word(raw, 'zIndex');
-  out[kindIndex] = STYLE_V2_KIND.zIndex.integer;
+  out[kindIndex] = Z_INDEX_KIND_INTEGER;
   out[valueIndex] = bits;
 }
 
@@ -903,19 +932,23 @@ function encodeInto(out, offset, fields, label) {
   if (fields === null || typeof fields !== 'object' || Array.isArray(fields)) {
     throw new TypeError(`encodeStyleRecordV2: ${label} must be a plain object of style fields`);
   }
-  for (const key of Object.keys(fields)) {
-    if (!KNOWN_FIELDS.has(key)) {
+  for (const key in fields) {
+    if (OWN.call(fields, key) && !KNOWN_FIELDS.has(key)) {
       throw new TypeError(`encodeStyleRecordV2: unknown style field "${key}" (${label})`);
     }
   }
-  out[offset + STYLE_V2_WORD.SCHEMA_REV] = STYLE_RECORD_V2_SCHEMA_REV;
-  for (const slot of LENGTH_SLOTS) {
+  out[offset + SCHEMA_REV_WORD] = STYLE_RECORD_V2_SCHEMA_REV;
+  let index;
+  for (index = 0; index < LENGTH_SLOTS.length; index += 1) {
+    const slot = LENGTH_SLOTS[index];
     if (OWN.call(fields, slot.field)) writeLength(out, offset, slot, fields[slot.field]);
   }
-  for (const slot of ENUM_SLOTS) {
+  for (index = 0; index < ENUM_SLOTS.length; index += 1) {
+    const slot = ENUM_SLOTS[index];
     if (OWN.call(fields, slot.field)) writeEnum(out, offset, slot, fields[slot.field]);
   }
-  for (const slot of SCALAR_SLOTS) {
+  for (index = 0; index < SCALAR_SLOTS.length; index += 1) {
+    const slot = SCALAR_SLOTS[index];
     if (OWN.call(fields, slot.field)) writeScalar(out, offset, slot, fields[slot.field]);
   }
   if (OWN.call(fields, 'order')) writeOrder(out, offset, fields.order);
@@ -1010,7 +1043,8 @@ function readRevDecodeOptions(options) {
   if (options === null || typeof options !== 'object' || Array.isArray(options)) {
     throw new TypeError('decodeStyleRecordV2Strict: options must be a plain object');
   }
-  for (const key of Object.keys(options)) {
+  for (const key in options) {
+    if (!OWN.call(options, key)) continue;
     if (
       key !== 'fontChainRegistrySize'
       && key !== 'expectedTransformPctFlags'
@@ -1142,8 +1176,27 @@ export function decodeStyleRecordV2Strict(words, options) {
     }
     return Object.freeze({
       schemaRev: STYLE_RECORD_V2_SCHEMA_REV,
-      ...ZERO_REV1_PAYLOAD,
-      ...ZERO_REV2_PAYLOAD,
+      displayOverride: ZERO_REV1_PAYLOAD.displayOverride,
+      displayOverrideKeyword: ZERO_REV1_PAYLOAD.displayOverrideKeyword,
+      textOverflow: ZERO_REV1_PAYLOAD.textOverflow,
+      textOverflowKeyword: ZERO_REV1_PAYLOAD.textOverflowKeyword,
+      verticalAlign: ZERO_REV1_PAYLOAD.verticalAlign,
+      fontChainId: ZERO_REV1_PAYLOAD.fontChainId,
+      transformPctFlags: ZERO_REV1_PAYLOAD.transformPctFlags,
+      extrasFlags: ZERO_REV2_PAYLOAD.extrasFlags,
+      mixBlendMode: ZERO_REV2_PAYLOAD.mixBlendMode,
+      mixBlendModeKeyword: ZERO_REV2_PAYLOAD.mixBlendModeKeyword,
+      isolation: ZERO_REV2_PAYLOAD.isolation,
+      isolationKeyword: ZERO_REV2_PAYLOAD.isolationKeyword,
+      textDecoration: ZERO_REV2_PAYLOAD.textDecoration,
+      selectionStyle: ZERO_REV2_PAYLOAD.selectionStyle,
+      textGradientRef: ZERO_REV2_PAYLOAD.textGradientRef,
+      radiusPercent: ZERO_REV2_PAYLOAD.radiusPercent,
+      outlineStyle: ZERO_REV2_PAYLOAD.outlineStyle,
+      outlineStyleKeyword: ZERO_REV2_PAYLOAD.outlineStyleKeyword,
+      outlineWidthPresent: ZERO_REV2_PAYLOAD.outlineWidthPresent,
+      backgroundClipText: ZERO_REV2_PAYLOAD.backgroundClipText,
+      backgroundClipKeyword: ZERO_REV2_PAYLOAD.backgroundClipKeyword,
     });
   }
 
@@ -1176,8 +1229,27 @@ export function decodeStyleRecordV2Strict(words, options) {
     }
     return Object.freeze({
       schemaRev: STYLE_RECORD_V2_SCHEMA_REV_V1,
-      ...rev1,
-      ...ZERO_REV2_PAYLOAD,
+      displayOverride: rev1.displayOverride,
+      displayOverrideKeyword: rev1.displayOverrideKeyword,
+      textOverflow: rev1.textOverflow,
+      textOverflowKeyword: rev1.textOverflowKeyword,
+      verticalAlign: rev1.verticalAlign,
+      fontChainId: rev1.fontChainId,
+      transformPctFlags: rev1.transformPctFlags,
+      extrasFlags: ZERO_REV2_PAYLOAD.extrasFlags,
+      mixBlendMode: ZERO_REV2_PAYLOAD.mixBlendMode,
+      mixBlendModeKeyword: ZERO_REV2_PAYLOAD.mixBlendModeKeyword,
+      isolation: ZERO_REV2_PAYLOAD.isolation,
+      isolationKeyword: ZERO_REV2_PAYLOAD.isolationKeyword,
+      textDecoration: ZERO_REV2_PAYLOAD.textDecoration,
+      selectionStyle: ZERO_REV2_PAYLOAD.selectionStyle,
+      textGradientRef: ZERO_REV2_PAYLOAD.textGradientRef,
+      radiusPercent: ZERO_REV2_PAYLOAD.radiusPercent,
+      outlineStyle: ZERO_REV2_PAYLOAD.outlineStyle,
+      outlineStyleKeyword: ZERO_REV2_PAYLOAD.outlineStyleKeyword,
+      outlineWidthPresent: ZERO_REV2_PAYLOAD.outlineWidthPresent,
+      backgroundClipText: ZERO_REV2_PAYLOAD.backgroundClipText,
+      backgroundClipKeyword: ZERO_REV2_PAYLOAD.backgroundClipKeyword,
     });
   }
 
@@ -1185,16 +1257,54 @@ export function decodeStyleRecordV2Strict(words, options) {
     const rev3 = decodeRev2Payload(words, opts, STYLE_V2_REV3_FLAG.KNOWN_MASK, 'rev3');
     return Object.freeze({
       schemaRev: STYLE_RECORD_V2_SCHEMA_REV_V3,
-      ...rev1,
-      ...rev3,
+      displayOverride: rev1.displayOverride,
+      displayOverrideKeyword: rev1.displayOverrideKeyword,
+      textOverflow: rev1.textOverflow,
+      textOverflowKeyword: rev1.textOverflowKeyword,
+      verticalAlign: rev1.verticalAlign,
+      fontChainId: rev1.fontChainId,
+      transformPctFlags: rev1.transformPctFlags,
+      extrasFlags: rev3.extrasFlags,
+      mixBlendMode: rev3.mixBlendMode,
+      mixBlendModeKeyword: rev3.mixBlendModeKeyword,
+      isolation: rev3.isolation,
+      isolationKeyword: rev3.isolationKeyword,
+      textDecoration: rev3.textDecoration,
+      selectionStyle: rev3.selectionStyle,
+      textGradientRef: rev3.textGradientRef,
+      radiusPercent: rev3.radiusPercent,
+      outlineStyle: rev3.outlineStyle,
+      outlineStyleKeyword: rev3.outlineStyleKeyword,
+      outlineWidthPresent: rev3.outlineWidthPresent,
+      backgroundClipText: rev3.backgroundClipText,
+      backgroundClipKeyword: rev3.backgroundClipKeyword,
     });
   }
 
   const rev2 = decodeRev2Payload(words, opts, STYLE_V2_REV2_FLAG.KNOWN_MASK, 'rev2');
   return Object.freeze({
     schemaRev: STYLE_RECORD_V2_SCHEMA_REV_V2,
-    ...rev1,
-    ...rev2,
+    displayOverride: rev1.displayOverride,
+    displayOverrideKeyword: rev1.displayOverrideKeyword,
+    textOverflow: rev1.textOverflow,
+    textOverflowKeyword: rev1.textOverflowKeyword,
+    verticalAlign: rev1.verticalAlign,
+    fontChainId: rev1.fontChainId,
+    transformPctFlags: rev1.transformPctFlags,
+    extrasFlags: rev2.extrasFlags,
+    mixBlendMode: rev2.mixBlendMode,
+    mixBlendModeKeyword: rev2.mixBlendModeKeyword,
+    isolation: rev2.isolation,
+    isolationKeyword: rev2.isolationKeyword,
+    textDecoration: rev2.textDecoration,
+    selectionStyle: rev2.selectionStyle,
+    textGradientRef: rev2.textGradientRef,
+    radiusPercent: rev2.radiusPercent,
+    outlineStyle: rev2.outlineStyle,
+    outlineStyleKeyword: rev2.outlineStyleKeyword,
+    outlineWidthPresent: rev2.outlineWidthPresent,
+    backgroundClipText: rev2.backgroundClipText,
+    backgroundClipKeyword: rev2.backgroundClipKeyword,
   });
 }
 
