@@ -383,7 +383,7 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 | 模型 | 后台 worker 与 reviewer 统一显式 **`Unsee/kimi-k3.2-flash`**（max 思考，`tower.spawn` 不得省略 `model`；ADR-036 取代 ADR-034/035 的 `UnseeFast/deepseek-v4.1-flash-1214` 模型条款，ADR-035 并发硬上限 32 不变） | 变更仅用户本人拍板可改（ADR-036） |
 | 硬门数值与诚实红线 | 不修改、不放宽（`00` §3/§4）；H5 诚实红线与 PolyForm Noncommercial 1.0.0、锁定基线 `c8b2f04` 只读纪律不变 | 同左，恢复执行与验收 |
 
-### 10.4 模型策略（ADR-034：后台 worker 与 reviewer 统一显式 `UnseeFast/deepseek-v4.1-flash-1214`，取代 ADR-033 模型条款）
+### 10.4 模型策略（ADR-036：后台 worker 与 reviewer 统一显式 `Unsee/kimi-k3.2-flash`，取代 ADR-034/035 模型条款）
 
 - **统一模型（所有后台 worker 与 reviewer）**：编码、清理、文档、视觉（截图/像素核对）及独立评审的**所有后台 worker 与 reviewer 统一使用 `Unsee/kimi-k3.2-flash`**（**max 思考强度**）。Chief 调用 `tower.spawn` 时 worker 与 reviewer（含 `kind: 'reviewer'`）都必须**显式传 `model: 'Unsee/kimi-k3.2-flash'`**，**不得省略 `model` 走 Tower 内置默认**（内置默认可能落到非指定渠道或 `kimi-code/k3.2-flash` 等非目标标识）。本条对应 **ADR-036**（2027-01-01 用户原话「后台Agent统一用 Unsee 的 kimi-k3.2-flash，继续优化」），**取代 ADR-034 第 1 项（a）与 ADR-035 第 2 项（b）的 `UnseeFast/deepseek-v4.1-flash-1214` 模型条款**；ADR-035 其余条款（并发硬上限 32、每波收尾 Chief 统一 commit+push）、ADR-033 100% 终态零包袱与硬门后置条款、诚实红线全部继续有效。
 - **历史沿革（仅作历史记录，不再作为现行执行依据）**：ADR-033（2026-12-31）曾为 `Unsee/kimi-k3.2-flash`（用户原话「用unsee的kimi没问题，加油」，当时未指定 Unsee 渠道前缀与现行精确标识）→ ADR-034/035（2027-01-01）曾为 `UnseeFast/deepseek-v4.1-flash-1214` → **ADR-036（2027-01-01）最终统一为 `Unsee/kimi-k3.2-flash`**。模型选型结论以用户拍板为准；通道表现为会话运行观测记录（非本仓代码单元测试可证事实，也不对外部服务商内部机制做因果断言）。
