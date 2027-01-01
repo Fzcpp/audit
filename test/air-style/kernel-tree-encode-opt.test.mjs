@@ -1281,3 +1281,198 @@ test('M875 pseudo states, pseudo-elements and per-node pseudo maps stay byte-ide
     }
   }
 });
+
+// Pinned byteLength + SHA-256 vectors generated from the unmodified baseline
+// module at commit e78c011f (`git show e78c011f:src/air-style/kernel-tree-encode.mjs`)
+// for inputs whose `PROPERTY_ALIASES[p]` lookup hits Object.prototype members
+// (`__proto__` -> `Object.prototype`, `constructor`/`CONSTRUCTOR` -> `Object`
+// function, both stringified by baseline `writeString`), while names like
+// `toString` become kebab-case `to-string` before reaching `PROPERTY_ALIASES`.
+// Tests assert BOTH byteLength + SHA-256 against the pinned baseline AND
+// byte-for-byte equality with the verbatim reference encoder in this file,
+// plus decoding of sibling AST1 nodes to prove the byte stream is not corrupted.
+import { createHash as createSha256Hash } from 'node:crypto';
+
+const P1_PINNED_VECTORS = Object.freeze({
+  'string:__proto__': { byteLength: 613, sha256: '071278ae1255db9d2d33196180b4a033ba40481cc57b030448b4cf3fa5b17ee7' },
+  'string:constructor': { byteLength: 653, sha256: '51655b71ff870c4bd4d7ba18bcc7249ec77aca56f0f77079754a9b2dc543e081' },
+  'string:CONSTRUCTOR': { byteLength: 653, sha256: '51655b71ff870c4bd4d7ba18bcc7249ec77aca56f0f77079754a9b2dc543e081' },
+  'string:__PROTO__': { byteLength: 613, sha256: '071278ae1255db9d2d33196180b4a033ba40481cc57b030448b4cf3fa5b17ee7' },
+  'string:toString': { byteLength: 601, sha256: '4a75757eb523b16817ab0902ba31551624ea6273bc7c3231165182089af73345' },
+  'string:valueOf': { byteLength: 599, sha256: '9b923ffed24a766d05bc83db92c8b4b3109148ea5e89e88a5003b71908526bef' },
+  'string:hasOwnProperty': { byteLength: 615, sha256: '498b5d8d6160e58138ae21d341a4122f1e21aa6ac0e66afe366c3c1df5a107ce' },
+  'string:__defineGetter__': { byteLength: 617, sha256: '0682d7a1f6df6b2ccec4faf5421bd324e0b3ac4b891b59dfed2b45f9f203b0d6' },
+  'string:__lookupSetter__': { byteLength: 617, sha256: '8dcfa89a792ae05891cdb3038ba82c78c108433e9ab2dd069e57ccd4fff5da11' },
+  'string:propertyIsEnumerable': { byteLength: 627, sha256: '98de85db118ae45f0e5eb4a63cd121dd8ba7842f3adb8fe66de0b7134b7e7ce8' },
+  'string:isPrototypeOf': { byteLength: 613, sha256: 'ecb899d7a2034e1a1dc6bc1165062cdba708493f4e443ab34918c1f603ead25d' },
+  'string:toLocaleString': { byteLength: 615, sha256: '183d1b22d51eb77e036040bdc1b5fca574d311b9676036d765969c8238af6d46' },
+  'plain:json-constructor': { byteLength: 468, sha256: 'fde0b9d844e65ceab47063a7fa1db2626045f82d45d299f7aeb123e09e7bc844' },
+  'plain:json-proto': { byteLength: 422, sha256: 'c5e52384377ebb3fc54af32c3a28a38ae57c491dbbe7a57ef880293448a994a3' },
+  'plain:json-mixed': { byteLength: 685, sha256: '2202e7ab8307d033836ca42e59b55187513df3e4fdccad105ea2a795f1242ed6' },
+  'plain:json-value-obj': { byteLength: 484, sha256: '407ce3973095d39a8cc0187b95948782c7270eb91000dbaf30742f614ddac26a' },
+  'vstyle:cssText:__proto__': { byteLength: 521, sha256: '535c5666dd443e59305086c6d2fc543b742d090307a6d70a2e25e49dfc9f7357' },
+  'vstyle:cssText:constructor': { byteLength: 605, sha256: '9441c14685d044264b8881ba02fde7354e035813495d2775b69dc3ae48e0bedd' },
+  'vstyle:cssText:toString': { byteLength: 497, sha256: '71640c6bc9155f1cbb6af02edade32aa5e5a7d86533023d2f4ae505d13c3cae5' },
+  'vstyle:cssText:valueOf': { byteLength: 491, sha256: '3e58e6c38305ce3e8e9d155145ad9865ae6c8a62e4721c33014b02fcfba2a5d3' },
+  'vstyle:cssText:hasOwnProperty': { byteLength: 539, sha256: 'a4075b88ca7df42952e5644d6a620930d024d42a869ed0de233e4669de28c3d7' },
+  'vstyle:cssText:__defineGetter__': { byteLength: 545, sha256: '172cf94f99693a13da0746602767d20c7db92f5207999a8dfad8aaace97c25af' },
+  'vstyle:setProperty:__proto__': { byteLength: 455, sha256: 'c993424609250d3c3533f09d4df572b6a5decc15dd0ffd9cd7acc1f17640cb69' },
+  'vstyle:setProperty:constructor': { byteLength: 539, sha256: 'a30db6d129187a471214fd705aa43c7844aaa3df60c2485a824f76852b261e54' },
+  'vstyle:cssText:upper-mixed': { byteLength: 735, sha256: 'c88d873b929b007decc279d4b4bc8e28b1d18e9d34b33d531c28fd8c0fb4f1c3' },
+});
+
+function assertMatchesPinnedBaselineVector(actualBytes, expectedRefBytes, key) {
+  const expected = P1_PINNED_VECTORS[key];
+  assert.ok(expected, `missing pinned baseline vector ${key}`);
+  assert.equal(actualBytes.byteLength, expected.byteLength, `${key}: baseline byteLength`);
+  const digest = createSha256Hash('sha256').update(actualBytes).digest('hex');
+  assert.equal(digest, expected.sha256, `${key}: baseline sha256`);
+  assertBytesEqual(actualBytes, expectedRefBytes, `${key}: reference byte equality`);
+}
+
+function decodeAllNodesInline(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const nodeCount = view.getUint32(8, true);
+  const flags = view.getUint32(36, true);
+  let o = 40;
+  if (flags & TREE_FLAG_SAFE_AREA_INSETS) o += 32;
+  if (flags & TREE_FLAG_MEDIA_CONTEXT) o += 32;
+  const readString = () => {
+    const n = view.getUint32(o, true); o += 4;
+    let s = '';
+    for (let i = 0; i < n; i += 1) { s += String.fromCharCode(view.getUint16(o, true)); o += 2; }
+    return s;
+  };
+  const all = [];
+  for (let i = 0; i < nodeCount; i += 1) {
+    o += 4;
+    const kind = view.getUint8(o); o += 1;
+    o += 8;
+    const tag = readString();
+    readString();
+    readString();
+    const attrCount = view.getUint32(o, true); o += 4;
+    for (let a = 0; a < attrCount; a += 1) { readString(); readString(); }
+    const inlineCount = view.getUint32(o, true); o += 4;
+    const inline = [];
+    for (let d = 0; d < inlineCount; d += 1) {
+      const p = readString();
+      const v = readString();
+      const imp = view.getUint8(o) === 1; o += 1;
+      inline.push([p, v, imp]);
+    }
+    all.push({ kind, tag, inline });
+  }
+  assert.equal(o, bytes.byteLength, `decoded AST1 cursor consumed all ${bytes.byteLength} bytes`);
+  return all;
+}
+
+test('M875 P1 regression: __proto__ / constructor / prototype-named inline props match e78c011f baseline byte-for-byte across string, JSON object and VStyleDeclaration styles', () => {
+  const options = { viewport: { width: 1280, height: 720 }, schemaRev: 1, defaultFontSize: 16, uaDefaults: true };
+  const siblingCss = 'color:blue;font-size:11px';
+
+  // a) String node.style inputs (case variants + following sibling styles).
+  for (const key of Object.keys(P1_PINNED_VECTORS).filter((k) => k.startsWith('string:'))) {
+    const propName = key.slice('string:'.length);
+    const tree = doc([
+      el('div', { style: `${propName}:abc;color:red` }),
+      el('span', { style: siblingCss }),
+      el('p', { style: 'constructor:xyz;opacity:0.5' }),
+      el('section', { style: 'CONSTRUCTOR:1;color:#123456' }),
+    ]);
+    for (let round = 0; round < 3; round += 1) {
+      const out = encodeTreeV2(tree, options);
+      assertMatchesPinnedBaselineVector(out, referenceEncodeTreeV2(tree, options), key);
+      const nodes = decodeAllNodesInline(out);
+      assert.equal(nodes.length, 5, `${key}: AST1 stream intact (doc + 4 elements)`);
+      const spanNode = nodes.find((n) => n.tag === 'SPAN');
+      assert.deepEqual(spanNode.inline, [['color', 'blue', false], ['font-size', '11px', false]], `${key}: sibling inline declarations intact`);
+      const divNode = nodes.find((n) => n.tag === 'DIV');
+      assert.equal(divNode.inline.length, 2, `${key}: prototype-named declaration is retained, not dropped`);
+      assert.equal(divNode.inline[1][0], 'color');
+      assert.equal(divNode.inline[1][1], 'red');
+    }
+  }
+  {
+    const protoTree = doc([
+      el('div', { style: '__proto__:abc;color:red' }),
+      el('span', { style: siblingCss }),
+      el('p', { style: 'constructor:xyz;opacity:0.5' }),
+      el('section', { style: 'CONSTRUCTOR:1;color:#123456' }),
+    ]);
+    const protoBytes = encodeTreeV2(protoTree, options);
+    assertMatchesPinnedBaselineVector(protoBytes, referenceEncodeTreeV2(protoTree, options), 'string:__proto__');
+    const divInline = decodeAllNodesInline(protoBytes).find((n) => n.tag === 'DIV').inline;
+    assert.deepEqual(divInline[0], ['[object Object]', 'abc', false], '__proto__ stringifies like baseline writeString');
+
+    const ctorTree = doc([
+      el('div', { style: 'constructor:abc;color:red' }),
+      el('span', { style: siblingCss }),
+      el('p', { style: 'constructor:xyz;opacity:0.5' }),
+      el('section', { style: 'CONSTRUCTOR:1;color:#123456' }),
+    ]);
+    const ctorBytes = encodeTreeV2(ctorTree, options);
+    assertMatchesPinnedBaselineVector(ctorBytes, referenceEncodeTreeV2(ctorTree, options), 'string:constructor');
+    const ctorInline = decodeAllNodesInline(ctorBytes).find((n) => n.tag === 'DIV').inline;
+    assert.deepEqual(ctorInline[0], ['function Object() { [native code] }', 'abc', false], 'constructor stringifies Object function like baseline writeString');
+  }
+
+  // b) Plain JSON.parse object styles.
+  const plainCases = {
+    'plain:json-constructor': JSON.parse('{"constructor":"blue","color":"red"}'),
+    'plain:json-proto': JSON.parse('{"__proto__":"1","color":"red"}'),
+    'plain:json-mixed': JSON.parse('{"__proto__":"abc","constructor":"12px","toString":"bold","valueOf":"1px","hasOwnProperty":"none","__defineGetter__":"block","color":"green"}'),
+    'plain:json-value-obj': JSON.parse('{"constructor":{"value":"blue","important":true},"__proto__":{"value":"x","important":false}}'),
+  };
+  for (const [key, styleObj] of Object.entries(plainCases)) {
+    const tree = doc([
+      el('div', { style: styleObj }),
+      el('span', { style: siblingCss }),
+      el('article', { style: '__proto__:tail;padding:2px' }),
+    ]);
+    for (let round = 0; round < 3; round += 1) {
+      const out = encodeTreeV2(tree, options);
+      assertMatchesPinnedBaselineVector(out, referenceEncodeTreeV2(tree, options), key);
+      const nodes = decodeAllNodesInline(out);
+      assert.equal(nodes.length, 4, `${key}: AST1 stream intact`);
+      assert.deepEqual(nodes.find((n) => n.tag === 'SPAN').inline, [['color', 'blue', false], ['font-size', '11px', false]], `${key}: sibling intact`);
+    }
+  }
+
+  // c) Production VStyleDeclaration styles bound to the real unified core inline adapter.
+  const vdoc = createVirtualDocument();
+  const vdCases = [];
+  for (const k of ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty', '__defineGetter__']) {
+    const e = vdoc.createElement('div');
+    e.style.cssText = `${k}: blue; color: red`;
+    vdCases.push([`vstyle:cssText:${k}`, e]);
+  }
+  for (const k of ['__proto__', 'constructor']) {
+    const e = vdoc.createElement('span');
+    e.style.setProperty(k, 'green');
+    vdCases.push([`vstyle:setProperty:${k}`, e]);
+  }
+  const eMixed = vdoc.createElement('div');
+  eMixed.style.cssText = 'CONSTRUCTOR: 5px; __PROTO__: z; color: purple';
+  vdCases.push(['vstyle:cssText:upper-mixed', eMixed]);
+
+  for (const [key, ve] of vdCases) {
+    const tree = doc([ve, el('div', { style: siblingCss }), el('span', { style: 'color:#abcdef' })]);
+    for (let round = 0; round < 3; round += 1) {
+      const out = encodeTreeV2(tree, options);
+      assertMatchesPinnedBaselineVector(out, referenceEncodeTreeV2(tree, options), key);
+      const nodes = decodeAllNodesInline(out);
+      assert.equal(nodes.length, 4, `${key}: AST1 stream intact`);
+      assert.equal(nodes[2].tag, 'DIV', `${key}: sibling node position preserved`);
+      assert.deepEqual(nodes[2].inline, [['color', 'blue', false], ['font-size', '11px', false]], `${key}: sibling intact`);
+    }
+  }
+
+  // Interleave prototype-alias inputs with normal encodes to prove the property name cache is not poisoned.
+  const cleanRoot = doc([el('div', { style: 'color:purple;font-size:12px' })]);
+  for (let i = 0; i < 10; i += 1) {
+    encodeTreeV2(doc([el('div', { style: '__proto__:1;constructor:2;color:red' })]), options);
+    const cleanBytes = assertOptMatchesUncachedBytes(cleanRoot, options, `clean after proto pollution attempt #${i}`);
+    assert.deepEqual(decodeInlineByTag(cleanBytes, 'DIV')[0], [['color', 'purple', false], ['font-size', '12px', false]]);
+  }
+});

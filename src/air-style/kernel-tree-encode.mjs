@@ -634,6 +634,7 @@ function normalizePropertyNameCached(prop) {
   const hit = propertyNameCache.get(prop);
   if (hit !== undefined) return hit;
   const out = normalizePropertyName(prop);
+  if (typeof out !== 'string') return out;
   if (propertyNameCache.size >= PROPERTY_NAME_CACHE_LIMIT) propertyNameCache.clear();
   propertyNameCache.set(prop, out);
   return out;
@@ -652,11 +653,19 @@ function writeUtf16BytesRaw(buffer, offset, text) {
 // Encodes `count(u32) + [(name: u32+UTF16LE, value: u32+UTF16LE, important: u8)]`
 // into an exact-size Uint8Array. Cached segments are immutable by convention:
 // they are only ever copied into the tree writer with `set`, never mutated.
+// Mirrors the baseline `writeString` coercion (`typeof v === 'string' ? v : String(v)`).
+// Kept verbatim with `normalizePropertyName`'s `PROPERTY_ALIASES[p] || p` lookup so
+// prototype-chain hits such as `__proto__` / `constructor` stringify to the exact
+// same bytes as the uncached baseline instead of being altered or dropped.
+function asWriteString(value) {
+  return typeof value === 'string' ? value : String(value);
+}
+
 function encodeInlineDeclarationSegment(decls) {
   const count = decls.length;
   let byteLength = 4;
   for (let d = 0; d < count; d += 1) {
-    byteLength += 9 + decls[d][0].length * 2 + decls[d][1].length * 2;
+    byteLength += 9 + asWriteString(decls[d][0]).length * 2 + asWriteString(decls[d][1]).length * 2;
   }
   const bytes = new Uint8Array(byteLength);
   bytes[0] = count & 0xff;
@@ -665,8 +674,8 @@ function encodeInlineDeclarationSegment(decls) {
   bytes[3] = (count >>> 24) & 0xff;
   let o = 4;
   for (let d = 0; d < count; d += 1) {
-    const name = decls[d][0];
-    const value = decls[d][1];
+    const name = asWriteString(decls[d][0]);
+    const value = asWriteString(decls[d][1]);
     const nameUnits = name.length;
     bytes[o] = nameUnits & 0xff;
     bytes[o + 1] = (nameUnits >>> 8) & 0xff;
@@ -686,11 +695,11 @@ function encodeInlineDeclarationSegment(decls) {
 }
 
 function pushNormalizedDecl(out, prop, value, important) {
-  const name = normalizePropertyNameCached(prop);
-  if (!name) return;
+  const rawName = normalizePropertyNameCached(prop);
+  if (!rawName) return;
   const parsed = splitImportant(value, important);
   if (!parsed.value) return;
-  out.push([name, parsed.value, parsed.important]);
+  out.push([asWriteString(rawName), asWriteString(parsed.value), parsed.important]);
 }
 
 function parseStyleTextInto(text, out) {
