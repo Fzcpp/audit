@@ -10,7 +10,7 @@ import {
   fontVariantNumericFeatureSettings,
   FONT_VARIANT_NUMERIC_KEYWORDS,
 } from '../../src/air-font/text-layout.mjs';
-import * as airFont from '../../src/air-font/index.mjs';
+import * as textLayoutModule from '../../src/air-font/text-layout.mjs';
 
 // M855 air-font follow-ups (M836 G19 `ch` dropped in style parsing, G12
 // tabular-nums note): clean exported helpers for the zero-glyph advance and
@@ -357,23 +357,23 @@ test('M855: chUnitAdvancePx honours the fontSize alias like layoutText does', ()
   assert.ok(sizes.slice(3).every((s) => s === 22), 'tabular sweep measured at fontSize 22');
 });
 
-test('M855: helpers are exported from the air-font barrel with the documented shapes', () => {
+test('M855: helpers are exported from text-layout.mjs with the documented shapes', () => {
   for (const name of [
     'chUnitAdvancePx', 'chLengthToPx', 'tabularNumericAdvancePx',
     'isTabularNumeric', 'parseFontVariantNumericKeywords',
     'fontNumericFeatureTag', 'fontVariantNumericFeatureSettings',
     'FONT_VARIANT_NUMERIC_KEYWORDS',
   ]) {
-    assert.ok(name in airFont, `${name} exported from index.mjs`);
+    assert.ok(name in textLayoutModule, `${name} exported from text-layout.mjs`);
   }
-  assert.equal(airFont.chUnitAdvancePx, chUnitAdvancePx);
-  assert.equal(airFont.tabularNumericAdvancePx, tabularNumericAdvancePx);
-  assert.equal(airFont.chLengthToPx, chLengthToPx);
-  assert.equal(airFont.isTabularNumeric, isTabularNumeric);
-  assert.equal(airFont.parseFontVariantNumericKeywords, parseFontVariantNumericKeywords);
-  assert.equal(airFont.fontNumericFeatureTag, fontNumericFeatureTag);
-  assert.equal(airFont.fontVariantNumericFeatureSettings, fontVariantNumericFeatureSettings);
-  assert.deepEqual(airFont.FONT_VARIANT_NUMERIC_KEYWORDS, FONT_VARIANT_NUMERIC_KEYWORDS);
+  assert.equal(textLayoutModule.chUnitAdvancePx, chUnitAdvancePx);
+  assert.equal(textLayoutModule.tabularNumericAdvancePx, tabularNumericAdvancePx);
+  assert.equal(textLayoutModule.chLengthToPx, chLengthToPx);
+  assert.equal(textLayoutModule.isTabularNumeric, isTabularNumeric);
+  assert.equal(textLayoutModule.parseFontVariantNumericKeywords, parseFontVariantNumericKeywords);
+  assert.equal(textLayoutModule.fontNumericFeatureTag, fontNumericFeatureTag);
+  assert.equal(textLayoutModule.fontVariantNumericFeatureSettings, fontVariantNumericFeatureSettings);
+  assert.deepEqual(textLayoutModule.FONT_VARIANT_NUMERIC_KEYWORDS, FONT_VARIANT_NUMERIC_KEYWORDS);
   assert.ok(Object.isFrozen(FONT_VARIANT_NUMERIC_KEYWORDS), 'keyword table is frozen');
   // Round trip: provider ch -> length resolution (the style-layer use case).
   const unit = chUnitAdvancePx(makeProvider(), { sizePx: 16 });

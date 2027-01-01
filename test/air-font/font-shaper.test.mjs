@@ -13,7 +13,9 @@ import {
   createFontMetricsProvider,
 } from '../../src/air-font/font-shaper.mjs';
 import { layoutText } from '../../src/air-font/text-layout.mjs';
-import * as airFont from '../../src/air-font/index.mjs';
+import * as fontShaperModule from '../../src/air-font/font-shaper.mjs';
+import * as textLayoutModule from '../../src/air-font/text-layout.mjs';
+import * as glyphAtlasModule from '../../src/air-font/glyph-atlas.mjs';
 
 const WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 
@@ -349,18 +351,23 @@ test('checkShaping returns structured { code, ok, reason } and dispose invalidat
   assert.throws(() => shaper.getAdvance(65), (err) => err.code === FONT_SHAPER_ERROR.DISPOSED);
 });
 
-test('index.mjs re-exports the full public air-font surface without side effects', () => {
-  for (const name of [
-    'createFontShaper', 'createFontShaperAsync', 'createFontMetricsProvider', 'AirFontShaper', 'FontShaperError',
-    'layoutText', 'createGlyphAtlas', 'emitGlyphQuads',
-  ]) {
-    assert.equal(typeof airFont[name], 'function', `${name} must be exported`);
+test('air-font leaf modules export the full public surface and the index barrel is retired', () => {
+  const surfaceByLeaf = [
+    [fontShaperModule, 'font-shaper.mjs', ['createFontShaper', 'createFontShaperAsync', 'createFontMetricsProvider', 'AirFontShaper', 'FontShaperError']],
+    [textLayoutModule, 'text-layout.mjs', ['layoutText']],
+    [glyphAtlasModule, 'glyph-atlas.mjs', ['createGlyphAtlas', 'emitGlyphQuads']],
+  ];
+  for (const [mod, file, names] of surfaceByLeaf) {
+    for (const name of names) {
+      assert.equal(typeof mod[name], 'function', `${name} must be exported from ${file}`);
+    }
+    assert.equal(typeof mod.WHITE_SPACE === 'undefined', true); // 只导出 air-font 自身接口，不污染 style 常量
   }
-  assert.equal(typeof airFont.WHITE_SPACE === 'undefined', true); // 只导出 air-font 自身接口，不污染 style 常量
+  assert.equal(fs.existsSync(new URL('../../src/air-font/index.mjs', import.meta.url)), false, 'the test-only index.mjs barrel must stay deleted');
 });
 
 test('air-font runtime source files are browser/wx safe (no node:, DOM globals, eval, new Function, drive letters, CRLF)', () => {
-  const files = ['font-shaper.mjs', 'text-layout.mjs', 'glyph-atlas.mjs', 'index.mjs'];
+  const files = ['font-shaper.mjs', 'text-layout.mjs', 'glyph-atlas.mjs'];
   const forbidden = [
     /\bfrom\s+['"]node:/,
     /\bimport\s*\(\s*['"]node:/,
