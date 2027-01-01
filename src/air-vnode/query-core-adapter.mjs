@@ -178,6 +178,11 @@ function isKernelSyntaxError(error) {
 
 const PROGRAM_CACHE_MAX = 2048;
 
+// Kernel result words are little-endian u32; on a little-endian host (all
+// supported wasm hosts) the result span is read as a direct Uint32Array view
+// instead of per-element DataView calls.
+const HOST_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
 function hasUnpairedSurrogate(s) {
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);
@@ -204,11 +209,28 @@ const utf8Memo = new Map();
 function encodeUtf8(str) {
   const cached = utf8Memo.get(str);
   if (cached !== undefined) return cached;
-  const out = [];
-  for (let i = 0; i < str.length; i++) {
+  const len = str.length;
+  let byteLength = 0;
+  for (let i = 0; i < len; i++) {
+    const cp = str.charCodeAt(i);
+    if (cp < 0x80) {
+      byteLength += 1;
+    } else if (cp < 0x800) {
+      byteLength += 2;
+    } else if (cp >= 0xd800 && cp <= 0xdbff) {
+      const lo = i + 1 < len ? str.charCodeAt(i + 1) : 0;
+      if (lo >= 0xdc00 && lo <= 0xdfff) { byteLength += 4; i++; }
+      else byteLength += 3;
+    } else {
+      byteLength += 3;
+    }
+  }
+  const bytes = new Uint8Array(byteLength);
+  let p = 0;
+  for (let i = 0; i < len; i++) {
     let cp = str.charCodeAt(i);
     if (cp >= 0xd800 && cp <= 0xdbff) {
-      if (i + 1 < str.length) {
+      if (i + 1 < len) {
         const lo = str.charCodeAt(i + 1);
         if (lo >= 0xdc00 && lo <= 0xdfff) {
           cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
@@ -223,22 +245,22 @@ function encodeUtf8(str) {
       cp = 0xfffd;
     }
     if (cp < 0x80) {
-      out.push(cp);
+      bytes[p++] = cp;
     } else if (cp < 0x800) {
-      out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+      bytes[p++] = 0xc0 | (cp >> 6);
+      bytes[p++] = 0x80 | (cp & 0x3f);
     } else if (cp < 0x10000) {
-      out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      bytes[p++] = 0xe0 | (cp >> 12);
+      bytes[p++] = 0x80 | ((cp >> 6) & 0x3f);
+      bytes[p++] = 0x80 | (cp & 0x3f);
     } else {
-      out.push(
-        0xf0 | (cp >> 18),
-        0x80 | ((cp >> 12) & 0x3f),
-        0x80 | ((cp >> 6) & 0x3f),
-        0x80 | (cp & 0x3f),
-      );
+      bytes[p++] = 0xf0 | (cp >> 18);
+      bytes[p++] = 0x80 | ((cp >> 12) & 0x3f);
+      bytes[p++] = 0x80 | ((cp >> 6) & 0x3f);
+      bytes[p++] = 0x80 | (cp & 0x3f);
     }
   }
-  const bytes = new Uint8Array(out);
-  if (bytes.length > 0 && bytes.length <= UTF8_MEMO_MAX_BYTES) {
+  if (byteLength > 0 && byteLength <= UTF8_MEMO_MAX_BYTES) {
     if (utf8Memo.size >= UTF8_MEMO_MAX) utf8Memo.clear();
     utf8Memo.set(str, bytes);
   }
@@ -570,8 +592,27 @@ function createAdapterInstance(exports, memory) {
           { resPtr, count },
         );
       }
-      const view = new DataView(buf, resPtr, count * 4);
       const out = new Array(count);
+      if (HOST_LITTLE_ENDIAN) {
+        const view = new Uint32Array(buf, resPtr, count);
+        if (nodeCount === null) {
+          for (let i = 0; i < count; i++) out[i] = view[i];
+          return out;
+        }
+        for (let i = 0; i < count; i++) {
+          const idx = view[i];
+          if (idx >= nodeCount) {
+            throw new QueryCoreAdapterError(
+              QUERY_CORE_ADAPTER_ERROR.MALFORMED_OUTPUT,
+              `query result index ${idx} out of range (nodeCount ${nodeCount})`,
+              { index: idx, nodeCount, mode: m },
+            );
+          }
+          out[i] = idx;
+        }
+        return out;
+      }
+      const view = new DataView(buf, resPtr, count * 4);
       for (let i = 0; i < count; i++) {
         const idx = view.getUint32(i * 4, true);
         if (nodeCount !== null && idx >= nodeCount) {
@@ -628,8 +669,9 @@ export function createQueryCoreAdapter({ core } = {}) {
   const missing = [];
   const invalid = [];
   for (const name of QUERY_CORE_REQUIRED_EXPORTS) {
-    if (exports[name] === undefined) missing.push(name);
-    else if (typeof exports[name] !== 'function') invalid.push(name);
+    const value = exports[name];
+    if (value === undefined) missing.push(name);
+    else if (typeof value !== 'function') invalid.push(name);
   }
   if (missing.length > 0 || invalid.length > 0) {
     const details = {
