@@ -2086,11 +2086,35 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let mut used_height = 0.0f32;
         let mut emitted: Vec<LineBox> = if crate::layout::WASM_BODY2_FAST { Vec::with_capacity(4) } else { Vec::new() };
         let mut emitted_meta: Vec<(Option<usize>, f32, f32)> = Vec::new();
+        let synthetic_explicit_strut = explicit_line_height && self.nodes.font_metrics(index).is_none();
         let mut is_first_line = true;
         for (line_index, line) in lines.iter().enumerate() {
             let line_kind = line_kinds.get(line_index).copied().unwrap_or(LINE_END_PARAGRAPH);
-            let mut shared_ascent = finite_or_zero(if is_first_line { first_ascent } else { strut_ascent });
-            let mut shared_descent = finite_or_zero(if is_first_line { first_descent } else { strut_descent });
+            let mut line_strut_ascent = if is_first_line { first_ascent } else { strut_ascent };
+            let mut line_strut_descent = if is_first_line { first_descent } else { strut_descent };
+            // M852: on a container row with explicit line-height and no own font metrics,
+            // strut_fallback splits line-height by a synthetic 0.8em/0.2em font box, which
+            // then competes with real FontAsset item half-leading in max-ascent/max-descent
+            // (11.6 + 4.53125 = 16.13125 at lh 16). When the line carries real baseline-aligned
+            // text items, anchor the container strut half-leading to the primary text item's
+            // line metrics so strut ascent + descent stays exactly the explicit line-height.
+            if synthetic_explicit_strut && (!is_first_line || first_strut.is_none()) {
+                let primary_text = line.iter().find_map(|slot| {
+                    let item = items.get(*slot)?;
+                    if !item.is_text || item.run.is_none() || item.space || item_valign_kind(item) != VALIGN_BASELINE {
+                        return None;
+                    }
+                    let (a, d) = line_metrics_for(item, is_first_line);
+                    if a.is_finite() && d.is_finite() && a + d > 0.0 { Some((a, d)) } else { None }
+                });
+                if let Some((m_ascent, m_descent)) = primary_text {
+                    let half = (strut - (m_ascent + m_descent)) / 2.0;
+                    line_strut_ascent = half + m_ascent;
+                    line_strut_descent = strut - line_strut_ascent;
+                }
+            }
+            let mut shared_ascent = finite_or_zero(line_strut_ascent);
+            let mut shared_descent = finite_or_zero(line_strut_descent);
             let mut max_outer = 0.0f32;
             let mut text_bottom_offset = 0.0f32;
             let mut saw_text = false;
