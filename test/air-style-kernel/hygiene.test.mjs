@@ -47,7 +47,7 @@ import {
   STYLE_KERNEL_SST1_VERSION,
   STYLE_KERNEL_UST1_MAGIC,
   STYLE_KERNEL_UST1_VERSION,
-} from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+} from '../../src/air-contracts/style-side-tables-kernel-codec.mjs';
 
 const CONTRACT_RS = readFileSync(
   new URL('../../crates/audit-style-kernel/src/contract.rs', import.meta.url),
