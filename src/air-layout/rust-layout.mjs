@@ -6930,6 +6930,15 @@ export function createRustLayout(options = {}) {
         enumCodeOf(STYLE_V2_ENUM.display, 'grid'),
         enumCodeOf(STYLE_V2_ENUM.display, 'inline-grid'),
       ]);
+      // Inline-level element boxes (atomic inlines and nested plain inlines)
+      // contribute their own border box as a fragment of an enclosing inline
+      // box; using the inner text rows instead would drop the nested chrome.
+      const inlineLevelDisplays = new Set([
+        inlineDisplay,
+        enumCodeOf(STYLE_V2_ENUM.display, 'inline-block'),
+        enumCodeOf(STYLE_V2_ENUM.display, 'inline-flex'),
+        enumCodeOf(STYLE_V2_ENUM.display, 'inline-grid'),
+      ]);
       const subtreeEnd = new Int32Array(n);
       for (let row = 0; row < n; row += 1) subtreeEnd[row] = row + 1;
       for (let row = n - 1; row >= 0; row -= 1) {
@@ -6958,11 +6967,29 @@ export function createRustLayout(options = {}) {
           && blockifyingParentDisplays.has(meta[parentRow].words[V2W.DISPLAY] >>> 0)) continue;
         const box = boxByRow[row];
         if (!box || !Array.isArray(box.lines)) continue;
-        if (box.lines.length > 0) continue;
+        // `box.lines.length > 0` is not a reason to skip: a kernel inline row
+        // can carry line boxes while still reporting a narrow border box that
+        // drops the horizontal padding/border chrome.
         let minX = Infinity; let maxX = -Infinity; let minY = Infinity; let maxY = -Infinity;
         let hasFragment = false;
         for (let d = row + 1; d < subtreeEnd[row]; d += 1) {
-          if (!isTextRows[d]) continue;
+          const dBits = meta[d];
+          if (dBits && (dBits.displayNone || dBits.fixed || dBits.absolute || dBits.sticky)) continue;
+          if (!isTextRows[d]) {
+            const dDisplay = dBits ? (dBits.words[V2W.DISPLAY] >>> 0) : 0;
+            if (!inlineLevelDisplays.has(dDisplay)) continue;
+            const db = boxByRow[d];
+            if (!db || !(db.w > 0) || !(db.h > 0)) continue;
+            if (!Number.isFinite(db.x) || !Number.isFinite(db.y)) continue;
+            minX = Math.min(minX, db.x);
+            maxX = Math.max(maxX, db.x + db.w);
+            minY = Math.min(minY, db.y);
+            maxY = Math.max(maxY, db.y + db.h);
+            hasFragment = true;
+            // Nested inline-level box already spans its own descendants.
+            d = subtreeEnd[d] - 1;
+            continue;
+          }
           const tb = boxByRow[d];
           if (!tb || !(tb.w > 0) || !(tb.h > 0)) continue;
           if (!Number.isFinite(tb.x) || !Number.isFinite(tb.y)) continue;
