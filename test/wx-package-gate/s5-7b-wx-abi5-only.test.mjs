@@ -56,8 +56,8 @@ import {
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const DIST_V5 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 const DIST_V5_BR = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm.br');
-// In-memory synthetic retired-ABI fixtures (never written to disk): the ABI
-// 5 committed dist-v1..dist-v5 artifacts are deleted, so retired
+// In-memory synthetic retired-ABI fixtures (never written to disk): the
+// retired ABI 4 and older committed core artifacts are deleted, so retired
 // profile rejection is proven with synthetic modules carrying the ABI 5
 // export surface with `air_core_abi_version()` returning 4/3/2/1 (or an
 // ABI 4-shaped export surface missing the 119 additive v5 functions).
