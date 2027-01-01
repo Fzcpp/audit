@@ -15,7 +15,7 @@
 //     sepia, url(#f), multi-step chains, >8 matrix steps and lengthCtx units.
 //     Expected summaries/functions are handwritten spec literals — the retired
 //     JS value parser oracle is gone; kernel adapter coverage of the same
-//     inputs lives in test/air-style-kernel/cutover-final-filter-shadow-parse.test.mjs.
+//     inputs lives in test/air-style-kernel/filter-shadow-parse.test.mjs.
 //  3. Invalid-chain partial diagnosis literals: the full chain returns kernel
 //     status 2 -> null, then each token is re-parsed through the kernel and
 //     invalid tokens keep their unsupported/warning diagnostics.
