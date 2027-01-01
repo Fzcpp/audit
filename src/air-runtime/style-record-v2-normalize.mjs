@@ -56,6 +56,7 @@ import {
   VISIBILITY,
 } from '../air-contracts/style-contract.mjs';
 import {
+  STYLE_RECORD_V2_SCHEMA_REV,
   STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_RECORD_V2_SCHEMA_REV_V2,
   STYLE_RECORD_V2_SCHEMA_REV_V3,
@@ -1133,23 +1134,44 @@ function parseFontFamilyListLenient(text) {
   return names.length > 0 ? names : null;
 }
 
+const FONT_FAMILY_LIST_CACHE_MAX = 2048;
+// Bounded FIFO memo: CSS string -> { names, css } | null. `names` is internal
+// only and never handed out: every caller receives a fresh `names.slice()`.
+const FONT_FAMILY_LIST_CACHE = new Map();
+
+function fontFamilyListEntry(value) {
+  if (typeof value !== 'string') return null;
+  let entry = FONT_FAMILY_LIST_CACHE.get(value);
+  if (entry !== undefined) return entry;
+  let names = null;
+  const text = value.trim();
+  if (text) {
+    try {
+      const parsed = parseCssFontFamilyList(text);
+      if (Array.isArray(parsed) && parsed.length > 0) names = parsed.slice();
+    } catch (_parseError) {
+      // Fall through to the lenient scanner for malformed CSS values.
+    }
+    if (names === null) names = parseFontFamilyListLenient(text);
+  }
+  entry = names === null ? null : { names, css: formatFontFamilyList(names) };
+  if (FONT_FAMILY_LIST_CACHE.size >= FONT_FAMILY_LIST_CACHE_MAX) {
+    FONT_FAMILY_LIST_CACHE.delete(FONT_FAMILY_LIST_CACHE.keys().next().value);
+  }
+  FONT_FAMILY_LIST_CACHE.set(value, entry);
+  return entry;
+}
+
 /**
  * Pure: parse a CSS `font-family` list into ordered family names, handling quoted names (commas and
  * escapes inside quotes are preserved) and collapsing unquoted whitespace. Delegates to the air-font-stack
  * CSS parser (CSS escapes such as `\26` decode) and falls back to the lenient scanner for malformed
  * values so previously accepted inputs keep parsing. Returns null for non-strings or empty lists.
+ * Parsed lists are memoized in a bounded (2048) FIFO cache; every call returns a fresh array.
  */
 export function parseFontFamilyList(value) {
-  if (typeof value !== 'string') return null;
-  const text = value.trim();
-  if (!text) return null;
-  try {
-    const parsed = parseCssFontFamilyList(text);
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed.slice();
-  } catch (_parseError) {
-    // Fall through to the lenient scanner for malformed CSS values.
-  }
-  return parseFontFamilyListLenient(text);
+  const entry = fontFamilyListEntry(value);
+  return entry === null ? null : entry.names.slice();
 }
 
 function formatFontFamilyToken(name) {
@@ -1465,6 +1487,74 @@ export function v2Rev2ExtrasStyleFields(decoded, tables, colors) {
   return fields;
 }
 
+const NORMALIZE_STYLE_V2_CONTENT_CACHE_MAX = 1024;
+// Bounded FIFO memo for rows whose normalization reads NO side-table content:
+// keyed by an FNV-1a hash of the 128 words, one entry per hash, verified by a
+// full word-snapshot compare. Entries never hold row or table references.
+const NORMALIZE_STYLE_V2_CONTENT_CACHE = new Map();
+
+// Callers replace top-level fields on the normalized style (clip geometry,
+// host extras, animation overrides), so a cached template is only ever handed
+// out as a fresh top-level shallow copy; the small numeric arrays are copied
+// per call and deeper containers are shared read-only.
+function cloneNormalizedV2Style(template) {
+  const copy = { ...template };
+  if (Array.isArray(copy.bgColor)) copy.bgColor = copy.bgColor.slice();
+  if (Array.isArray(copy.color)) copy.color = copy.color.slice();
+  if (Array.isArray(copy.borderColor)) copy.borderColor = copy.borderColor.slice();
+  if (Array.isArray(copy.borderWidths)) copy.borderWidths = copy.borderWidths.slice();
+  if (Array.isArray(copy.radius)) copy.radius = copy.radius.slice();
+  if (Array.isArray(copy.paddingWidths)) copy.paddingWidths = copy.paddingWidths.slice();
+  if (Array.isArray(copy.fontFamilyList)) copy.fontFamilyList = copy.fontFamilyList.slice();
+  if (Array.isArray(copy.textShadowRef)) copy.textShadowRef = copy.textShadowRef.slice();
+  if (Array.isArray(copy.fontVariantNumeric)) copy.fontVariantNumeric = copy.fontVariantNumeric.slice();
+  if (Array.isArray(copy.filter)) copy.filter = copy.filter.slice();
+  if (Array.isArray(copy.backdropFilter)) copy.backdropFilter = copy.backdropFilter.slice();
+  const meta = styleV2MetaOf(template);
+  if (meta) attachStyleV2Meta(copy, meta);
+  return copy;
+}
+
+function v2WordsSnapshotEqual(words, snapshot) {
+  for (let i = 0; i < STYLE_RECORD_V2_STRIDE_WORDS; i += 1) {
+    if ((words[i] >>> 0) !== snapshot[i]) return false;
+  }
+  return true;
+}
+
+function v2HasSideTableRef(words) {
+  for (const kind of SIDE_TABLE_KIND) {
+    if ((words[SIDE_TABLE_REF_WORD[kind]] >>> 0) !== 0) return true;
+  }
+  return false;
+}
+
+function v2WordsHash(words) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < STYLE_RECORD_V2_STRIDE_WORDS; i += 1) {
+    hash = Math.imul(hash ^ (words[i] >>> 0), 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+function v2ContentCacheLookup(words) {
+  const entry = NORMALIZE_STYLE_V2_CONTENT_CACHE.get(v2WordsHash(words));
+  if (entry === undefined) return undefined;
+  return v2WordsSnapshotEqual(words, entry.words) ? entry : undefined;
+}
+
+function v2ContentCacheStore(words, style) {
+  const hash = v2WordsHash(words);
+  if (!NORMALIZE_STYLE_V2_CONTENT_CACHE.has(hash)
+    && NORMALIZE_STYLE_V2_CONTENT_CACHE.size >= NORMALIZE_STYLE_V2_CONTENT_CACHE_MAX) {
+    NORMALIZE_STYLE_V2_CONTENT_CACHE.delete(NORMALIZE_STYLE_V2_CONTENT_CACHE.keys().next().value);
+  }
+  NORMALIZE_STYLE_V2_CONTENT_CACHE.set(hash, {
+    words: words.slice(),
+    style: cloneNormalizedV2Style(style),
+  });
+}
+
 /**
  * Normalize one 128-word StyleRecord v2 row plus side tables with NO v1 record.
  * `v2ctxInput` accepts a 128-word Uint32Array or a `{ words, tables }` context
@@ -1472,6 +1562,12 @@ export function v2Rev2ExtrasStyleFields(decoded, tables, colors) {
  * shapes accepted by `normalizeStyleV2Context`). Throws
  * `StyleRecordV2NormalizeError` (or the wrapped `StyleRecordV2DecodeError`
  * cause) on any invalid row, ref, table or unsupported value.
+ * Only rows that read no side-table content (rev0/rev1, all side ref words
+ * zero, no clip refBox tag) are memoized, in a bounded 1024-entry FIFO cache
+ * keyed by the 128-word content; every call returns a fresh top-level shallow
+ * copy (small numeric arrays copied; deeper containers shared read-only).
+ * Rows with side-table refs are always recomputed from the live tables so an
+ * in-place row/pool edit can never serve a stale style.
  */
 export function normalizeStyleRecordV2Only(v2ctxInput) {
   const ctx = normalizeStyleV2Context(v2ctxInput);
@@ -1490,6 +1586,16 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     );
   }
   const tables = ctx.tables && typeof ctx.tables === 'object' ? ctx.tables : null;
+  const refBox = getClipShapeRefBoxMeta(words);
+  const schemaRev = words[STYLE_V2_WORD.SCHEMA_REV] >>> 0;
+  const tableIndependent = (schemaRev === STYLE_RECORD_V2_SCHEMA_REV
+    || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V1)
+    && refBox === undefined
+    && !v2HasSideTableRef(words);
+  if (tableIndependent) {
+    const contentEntry = v2ContentCacheLookup(words);
+    if (contentEntry !== undefined) return cloneNormalizedV2Style(contentEntry.style);
+  }
 
   const rows = {};
   for (const kind of SIDE_TABLE_KIND) rows[kind] = v2SideRowOf(words, tables, kind);
@@ -1506,16 +1612,16 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     }
     expectedTransformPctFlags = flags;
   }
-  const schemaRev = words[STYLE_V2_WORD.SCHEMA_REV] >>> 0;
+  const schemaRevDecoded = words[STYLE_V2_WORD.SCHEMA_REV] >>> 0;
   let rev1;
   try {
     const decodeOptions = {};
-    if (schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V1
-      || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2
-      || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V3) {
+    if (schemaRevDecoded === STYLE_RECORD_V2_SCHEMA_REV_V1
+      || schemaRevDecoded === STYLE_RECORD_V2_SCHEMA_REV_V2
+      || schemaRevDecoded === STYLE_RECORD_V2_SCHEMA_REV_V3) {
       decodeOptions.expectedTransformPctFlags = expectedTransformPctFlags;
     }
-    if ((schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V2 || schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V3)
+    if ((schemaRevDecoded === STYLE_RECORD_V2_SCHEMA_REV_V2 || schemaRevDecoded === STYLE_RECORD_V2_SCHEMA_REV_V3)
       && tables && Array.isArray(tables.gradients)) {
       decodeOptions.gradientRegistrySize = tables.gradients.length;
     }
@@ -1790,10 +1896,12 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
         );
       }
       fontFamilyStrId = familyId - 1;
-      const list = parseFontFamilyList(familyCss);
-      fontFamily = parseFontFamilyName(familyCss);
-      fontFamilyList = list;
-      fontFamilyCss = list && list.length > 0 ? formatFontFamilyList(list) : null;
+      const familyEntry = fontFamilyListEntry(familyCss);
+      if (familyEntry !== null) {
+        fontFamily = familyEntry.names[0];
+        fontFamilyList = familyEntry.names.slice();
+        fontFamilyCss = familyEntry.css;
+      }
     }
   }
 
@@ -2072,5 +2180,6 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
     image: imageMeta,
     animationStyle: animationStyleMeta,
   });
+  if (tableIndependent) v2ContentCacheStore(words, style);
   return style;
 }
