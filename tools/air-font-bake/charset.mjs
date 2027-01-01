@@ -3,6 +3,8 @@
  *
  * - 扫描游戏站点的文本文件（.html / .js / .mjs / .css / .json），递归目录、忽略符号链接与
  *   node_modules/.git；按路径码点序确定性遍历，结果按 code point 升序去重。
+ * - .js/.mjs 文件额外解码 JavaScript 字符串中的 \uXXXX 与 \u{X..} Unicode 转义序列，
+ *   将其 code point 并入该文件字符集（与字面字符同集合去重，非法标量/控制符按相同规则过滤）。
  * - 默认总是并入 ASCII 95 个可打印字符（U+0020..U+007E）；可用 includeAsciiPrintable:false 关闭。
  * - 默认跳过 NUL 字节的二进制文件、非 UTF-8 文件、超过 maxFileBytes 的文件与不可读文件。
  * - 输出对象结构：{ codePoints, chars, perFile, counts }（perFile 为按相对路径排序的数组）。
@@ -302,6 +304,14 @@ export function extractCharsetFromSite(siteDir, options = {}) {
     for (const ch of text) {
       const cp = ch.codePointAt(0);
       if (cp !== undefined) fileSet.add(cp);
+    }
+    const ext = path.extname(relPath).toLowerCase();
+    if (ext === '.js' || ext === '.mjs') {
+      for (const match of text.matchAll(/\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})/g)) {
+        const hex = match[1] !== undefined ? match[1] : match[2];
+        const cp = parseInt(hex, 16);
+        if (isValidScalarCodePoint(cp)) fileSet.add(cp);
+      }
     }
     const fileCodePoints = [];
     for (const cp of fileSet) {
