@@ -647,32 +647,60 @@ function identityMatrix() {
   return [1, 0, 0, 0, 1, 0, 0, 0, 1];
 }
 
-function finiteStepArray(value, length, label) {
-  if (!Array.isArray(value) && !ArrayBuffer.isView(value)) {
-    throw new TypeError(`${label} must be an array`);
-  }
-  if (value.length !== length) {
-    throw new TypeError(`${label} must have ${length} entries`);
-  }
-  return Array.from(value, (entry, index) => {
-    const n = strictFiniteNumber(entry);
-    if (!Number.isFinite(n)) throw new RangeError(`${label}[${index}] must be finite`);
-    return n;
-  });
+function finiteEntry(values, index, label) {
+  const n = strictFiniteNumber(values[index]);
+  if (!Number.isFinite(n)) throw new RangeError(`${label}[${index}] must be finite`);
+  return n;
 }
 
+const COMPOSE_STEP_MATRIX_LABEL = 'composeFilterMatrices: step.matrix';
+const COMPOSE_STEP_OFFSET_LABEL = 'composeFilterMatrices: step.offset';
+const APPLY_STEP_MATRIX_LABEL = 'applyFilterMatrix: step.matrix';
+const APPLY_STEP_OFFSET_LABEL = 'applyFilterMatrix: step.offset';
+const APPLY_MATRIX_LABEL = 'applyFilterMatrix: matrix';
+const APPLY_OFFSET_LABEL = 'applyFilterMatrix: offset';
+
 export function multiplyColorMatrices(a, b) {
-  const left = finiteStepArray(a, 9, 'multiplyColorMatrices: a');
-  const right = finiteStepArray(b, 9, 'multiplyColorMatrices: b');
-  const out = new Array(9);
-  for (let r = 0; r < 3; r += 1) {
-    for (let c = 0; c < 3; c += 1) {
-      out[r * 3 + c] =
-        left[r * 3] * right[c] +
-        left[r * 3 + 1] * right[3 + c] +
-        left[r * 3 + 2] * right[6 + c];
-    }
+  if (!Array.isArray(a) && !ArrayBuffer.isView(a)) {
+    throw new TypeError('multiplyColorMatrices: a must be an array');
   }
+  if (a.length !== 9) {
+    throw new TypeError('multiplyColorMatrices: a must have 9 entries');
+  }
+  const a0 = finiteEntry(a, 0, 'multiplyColorMatrices: a');
+  const a1 = finiteEntry(a, 1, 'multiplyColorMatrices: a');
+  const a2 = finiteEntry(a, 2, 'multiplyColorMatrices: a');
+  const a3 = finiteEntry(a, 3, 'multiplyColorMatrices: a');
+  const a4 = finiteEntry(a, 4, 'multiplyColorMatrices: a');
+  const a5 = finiteEntry(a, 5, 'multiplyColorMatrices: a');
+  const a6 = finiteEntry(a, 6, 'multiplyColorMatrices: a');
+  const a7 = finiteEntry(a, 7, 'multiplyColorMatrices: a');
+  const a8 = finiteEntry(a, 8, 'multiplyColorMatrices: a');
+  if (!Array.isArray(b) && !ArrayBuffer.isView(b)) {
+    throw new TypeError('multiplyColorMatrices: b must be an array');
+  }
+  if (b.length !== 9) {
+    throw new TypeError('multiplyColorMatrices: b must have 9 entries');
+  }
+  const b0 = finiteEntry(b, 0, 'multiplyColorMatrices: b');
+  const b1 = finiteEntry(b, 1, 'multiplyColorMatrices: b');
+  const b2 = finiteEntry(b, 2, 'multiplyColorMatrices: b');
+  const b3 = finiteEntry(b, 3, 'multiplyColorMatrices: b');
+  const b4 = finiteEntry(b, 4, 'multiplyColorMatrices: b');
+  const b5 = finiteEntry(b, 5, 'multiplyColorMatrices: b');
+  const b6 = finiteEntry(b, 6, 'multiplyColorMatrices: b');
+  const b7 = finiteEntry(b, 7, 'multiplyColorMatrices: b');
+  const b8 = finiteEntry(b, 8, 'multiplyColorMatrices: b');
+  const out = new Array(9);
+  out[0] = a0 * b0 + a1 * b3 + a2 * b6;
+  out[1] = a0 * b1 + a1 * b4 + a2 * b7;
+  out[2] = a0 * b2 + a1 * b5 + a2 * b8;
+  out[3] = a3 * b0 + a4 * b3 + a5 * b6;
+  out[4] = a3 * b1 + a4 * b4 + a5 * b7;
+  out[5] = a3 * b2 + a4 * b5 + a5 * b8;
+  out[6] = a6 * b0 + a7 * b3 + a8 * b6;
+  out[7] = a6 * b1 + a7 * b4 + a8 * b7;
+  out[8] = a6 * b2 + a7 * b5 + a8 * b8;
   return out;
 }
 
@@ -693,17 +721,56 @@ export function composeFilterMatrices(steps) {
     if (!step || !Array.isArray(step.matrix) || step.matrix.length !== 9) {
       throw new TypeError('composeFilterMatrices: each step needs a 9-element matrix');
     }
-    const stepMatrix = finiteStepArray(step.matrix, 9, 'composeFilterMatrices: step.matrix');
-    const rawOffset = step.offset !== undefined && step.offset !== null
-      ? step.offset
-      : (step.offsets !== undefined && step.offsets !== null ? step.offsets : [0, 0, 0]);
-    const off = finiteStepArray(rawOffset, 3, 'composeFilterMatrices: step.offset');
-    const nextMatrix = multiplyColorMatrices(stepMatrix, matrix);
-    const nextOffset = [0, 1, 2].map(
-      (r) => stepMatrix[r * 3] * offset[0] + stepMatrix[r * 3 + 1] * offset[1] + stepMatrix[r * 3 + 2] * offset[2] + off[r],
-    );
-    for (let i = 0; i < 9; i += 1) matrix[i] = nextMatrix[i];
-    for (let i = 0; i < 3; i += 1) offset[i] = nextOffset[i];
+    const s = step.matrix;
+    const m0 = finiteEntry(s, 0, COMPOSE_STEP_MATRIX_LABEL);
+    const m1 = finiteEntry(s, 1, COMPOSE_STEP_MATRIX_LABEL);
+    const m2 = finiteEntry(s, 2, COMPOSE_STEP_MATRIX_LABEL);
+    const m3 = finiteEntry(s, 3, COMPOSE_STEP_MATRIX_LABEL);
+    const m4 = finiteEntry(s, 4, COMPOSE_STEP_MATRIX_LABEL);
+    const m5 = finiteEntry(s, 5, COMPOSE_STEP_MATRIX_LABEL);
+    const m6 = finiteEntry(s, 6, COMPOSE_STEP_MATRIX_LABEL);
+    const m7 = finiteEntry(s, 7, COMPOSE_STEP_MATRIX_LABEL);
+    const m8 = finiteEntry(s, 8, COMPOSE_STEP_MATRIX_LABEL);
+    let rawOffset = step.offset;
+    if (rawOffset === undefined || rawOffset === null) rawOffset = step.offsets;
+    let o0 = 0;
+    let o1 = 0;
+    let o2 = 0;
+    if (rawOffset !== undefined && rawOffset !== null) {
+      if (!Array.isArray(rawOffset) && !ArrayBuffer.isView(rawOffset)) {
+        throw new TypeError('composeFilterMatrices: step.offset must be an array');
+      }
+      if (rawOffset.length !== 3) {
+        throw new TypeError('composeFilterMatrices: step.offset must have 3 entries');
+      }
+      o0 = finiteEntry(rawOffset, 0, COMPOSE_STEP_OFFSET_LABEL);
+      o1 = finiteEntry(rawOffset, 1, COMPOSE_STEP_OFFSET_LABEL);
+      o2 = finiteEntry(rawOffset, 2, COMPOSE_STEP_OFFSET_LABEL);
+    }
+    const n0 = m0 * matrix[0] + m1 * matrix[3] + m2 * matrix[6];
+    const n1 = m0 * matrix[1] + m1 * matrix[4] + m2 * matrix[7];
+    const n2 = m0 * matrix[2] + m1 * matrix[5] + m2 * matrix[8];
+    const n3 = m3 * matrix[0] + m4 * matrix[3] + m5 * matrix[6];
+    const n4 = m3 * matrix[1] + m4 * matrix[4] + m5 * matrix[7];
+    const n5 = m3 * matrix[2] + m4 * matrix[5] + m5 * matrix[8];
+    const n6 = m6 * matrix[0] + m7 * matrix[3] + m8 * matrix[6];
+    const n7 = m6 * matrix[1] + m7 * matrix[4] + m8 * matrix[7];
+    const n8 = m6 * matrix[2] + m7 * matrix[5] + m8 * matrix[8];
+    const p0 = m0 * offset[0] + m1 * offset[1] + m2 * offset[2] + o0;
+    const p1 = m3 * offset[0] + m4 * offset[1] + m5 * offset[2] + o1;
+    const p2 = m6 * offset[0] + m7 * offset[1] + m8 * offset[2] + o2;
+    matrix[0] = n0;
+    matrix[1] = n1;
+    matrix[2] = n2;
+    matrix[3] = n3;
+    matrix[4] = n4;
+    matrix[5] = n5;
+    matrix[6] = n6;
+    matrix[7] = n7;
+    matrix[8] = n8;
+    offset[0] = p0;
+    offset[1] = p1;
+    offset[2] = p2;
     if (step.alpha !== undefined && step.alpha !== null) {
       const stepAlpha = strictFiniteNumber(step.alpha);
       if (!Number.isFinite(stepAlpha)) throw new RangeError('composeFilterMatrices: step.alpha must be finite');
@@ -838,9 +905,12 @@ export function buildFilterState(filter, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const parsed = typeof filter === 'string' ? parseCssFilter(filter, opts) : normalizeParsedFilter(filter);
   const rawFunctions = Array.isArray(parsed.functions) ? parsed.functions : [];
-  const matrixFunctions = rawFunctions.filter((fn) => COLOR_MATRIX_FUNCTIONS.has(fn.name));
-  const truncated = matrixFunctions.length > FILTER_MAX_OPS;
-  const limited = truncated ? matrixFunctions.slice(0, FILTER_MAX_OPS) : matrixFunctions;
+  const rawCount = rawFunctions.length;
+  let matrixCount = 0;
+  for (let i = 0; i < rawCount; i += 1) {
+    if (COLOR_MATRIX_FUNCTIONS.has(rawFunctions[i].name)) matrixCount += 1;
+  }
+  const truncated = matrixCount > FILTER_MAX_OPS;
   const steps = [];
   // opacity() never consumes a matrix step and is folded even past the 8-matrix-step truncation
   // (baseline folds every opacity() before checking steps.length >= FILTER_MAX_OPS).
@@ -859,11 +929,16 @@ export function buildFilterState(filter, options = {}) {
     }
     filterAlpha = clamp01(opacityValue);
   }
-  for (const fn of rawFunctions) {
+  for (let i = 0; i < rawCount; i += 1) {
+    const fn = rawFunctions[i];
     if (fn.name !== 'opacity') continue;
-    filterAlpha *= filterMatrixFor('opacity', fn.value).alpha;
+    const fnValue = fn.value;
+    const amount = fnValue === undefined || fnValue === null || fnValue === '' ? 1 : fnValue;
+    filterAlpha *= clamp01(unitAmount(amount, 'opacity'));
   }
-  for (const fn of limited) {
+  for (let i = 0; i < rawCount && steps.length < FILTER_MAX_OPS; i += 1) {
+    const fn = rawFunctions[i];
+    if (!COLOR_MATRIX_FUNCTIONS.has(fn.name)) continue;
     const computed = filterMatrixFor(fn.name, fn.value);
     steps.push({
       name: fn.name,
@@ -1139,17 +1214,6 @@ function readMetaAlpha(source, explicitAlpha) {
   return 1;
 }
 
-function applyMatrixStep(matrix, offset, rgb) {
-  const r = Number(rgb[0]);
-  const g = Number(rgb[1]);
-  const b = Number(rgb[2]);
-  return [
-    clamp01(matrix[0] * r + matrix[1] * g + matrix[2] * b + offset[0]),
-    clamp01(matrix[3] * r + matrix[4] * g + matrix[5] * b + offset[1]),
-    clamp01(matrix[6] * r + matrix[7] * g + matrix[8] * b + offset[2]),
-  ];
-}
-
 /**
  * Matrix layout contract (M1028, verified against downstream consumers):
  * `matrix` is a row-major 3x3 for column vectors, v' = M*v + offset. The
@@ -1201,38 +1265,116 @@ export function applyFilterMatrix(matrixOrState, rgb, offset, alpha) {
   if (!matrixOrState || typeof matrixOrState !== 'object') {
     throw new TypeError('applyFilterMatrix: matrixOrState must be a filter descriptor, step object or 9-element array');
   }
-  let color;
+  let r;
+  let g;
+  let b;
   let filterAlpha;
   if (Array.isArray(matrixOrState.steps)) {
-    let current = [strictFiniteNumber(rgb[0]), strictFiniteNumber(rgb[1]), strictFiniteNumber(rgb[2])];
+    r = strictFiniteNumber(rgb[0]);
+    g = strictFiniteNumber(rgb[1]);
+    b = strictFiniteNumber(rgb[2]);
     for (const step of matrixOrState.steps) {
       if (!step || !Array.isArray(step.matrix) || step.matrix.length !== 9) {
         throw new TypeError('applyFilterMatrix: each step needs a 9-element matrix');
       }
-      const matrix = finiteStepArray(step.matrix, 9, 'applyFilterMatrix: step.matrix');
-      const rawStepOffset = step.offset !== undefined && step.offset !== null
-        ? step.offset
-        : (step.offsets !== undefined && step.offsets !== null ? step.offsets : [0, 0, 0]);
-      const stepOffset = finiteStepArray(rawStepOffset, 3, 'applyFilterMatrix: step.offset');
+      const s = step.matrix;
+      const m0 = finiteEntry(s, 0, APPLY_STEP_MATRIX_LABEL);
+      const m1 = finiteEntry(s, 1, APPLY_STEP_MATRIX_LABEL);
+      const m2 = finiteEntry(s, 2, APPLY_STEP_MATRIX_LABEL);
+      const m3 = finiteEntry(s, 3, APPLY_STEP_MATRIX_LABEL);
+      const m4 = finiteEntry(s, 4, APPLY_STEP_MATRIX_LABEL);
+      const m5 = finiteEntry(s, 5, APPLY_STEP_MATRIX_LABEL);
+      const m6 = finiteEntry(s, 6, APPLY_STEP_MATRIX_LABEL);
+      const m7 = finiteEntry(s, 7, APPLY_STEP_MATRIX_LABEL);
+      const m8 = finiteEntry(s, 8, APPLY_STEP_MATRIX_LABEL);
+      let rawStepOffset = step.offset;
+      if (rawStepOffset === undefined || rawStepOffset === null) rawStepOffset = step.offsets;
+      let o0 = 0;
+      let o1 = 0;
+      let o2 = 0;
+      if (rawStepOffset !== undefined && rawStepOffset !== null) {
+        if (!Array.isArray(rawStepOffset) && !ArrayBuffer.isView(rawStepOffset)) {
+          throw new TypeError('applyFilterMatrix: step.offset must be an array');
+        }
+        if (rawStepOffset.length !== 3) {
+          throw new TypeError('applyFilterMatrix: step.offset must have 3 entries');
+        }
+        o0 = finiteEntry(rawStepOffset, 0, APPLY_STEP_OFFSET_LABEL);
+        o1 = finiteEntry(rawStepOffset, 1, APPLY_STEP_OFFSET_LABEL);
+        o2 = finiteEntry(rawStepOffset, 2, APPLY_STEP_OFFSET_LABEL);
+      }
       if (step.alpha !== undefined && step.alpha !== null && !Number.isFinite(strictFiniteNumber(step.alpha))) {
         throw new RangeError('applyFilterMatrix: step.alpha must be finite');
       }
-      current = applyMatrixStep(matrix, stepOffset, current);
+      const nr = clamp01(m0 * r + m1 * g + m2 * b + o0);
+      const ng = clamp01(m3 * r + m4 * g + m5 * b + o1);
+      const nb = clamp01(m6 * r + m7 * g + m8 * b + o2);
+      r = nr;
+      g = ng;
+      b = nb;
     }
-    color = current;
     filterAlpha = strictFiniteNumber(readMetaAlpha(matrixOrState, alpha));
   } else if (Array.isArray(matrixOrState)) {
     if (matrixOrState.length !== 9) throw new TypeError('applyFilterMatrix: matrix must be a 9-element array');
-    const matrix = finiteStepArray(matrixOrState, 9, 'applyFilterMatrix: matrix');
+    const m0 = finiteEntry(matrixOrState, 0, APPLY_MATRIX_LABEL);
+    const m1 = finiteEntry(matrixOrState, 1, APPLY_MATRIX_LABEL);
+    const m2 = finiteEntry(matrixOrState, 2, APPLY_MATRIX_LABEL);
+    const m3 = finiteEntry(matrixOrState, 3, APPLY_MATRIX_LABEL);
+    const m4 = finiteEntry(matrixOrState, 4, APPLY_MATRIX_LABEL);
+    const m5 = finiteEntry(matrixOrState, 5, APPLY_MATRIX_LABEL);
+    const m6 = finiteEntry(matrixOrState, 6, APPLY_MATRIX_LABEL);
+    const m7 = finiteEntry(matrixOrState, 7, APPLY_MATRIX_LABEL);
+    const m8 = finiteEntry(matrixOrState, 8, APPLY_MATRIX_LABEL);
     const metaOffset = offset !== undefined && offset !== null ? offset : readMetaOffset(matrixOrState, undefined);
-    const off = finiteStepArray(metaOffset !== undefined && metaOffset !== null ? metaOffset : [0, 0, 0], 3, 'applyFilterMatrix: offset');
-    color = applyMatrixStep(matrix, off, rgb);
+    let o0 = 0;
+    let o1 = 0;
+    let o2 = 0;
+    if (metaOffset !== undefined && metaOffset !== null) {
+      if (!Array.isArray(metaOffset) && !ArrayBuffer.isView(metaOffset)) {
+        throw new TypeError('applyFilterMatrix: offset must be an array');
+      }
+      if (metaOffset.length !== 3) throw new TypeError('applyFilterMatrix: offset must have 3 entries');
+      o0 = finiteEntry(metaOffset, 0, APPLY_OFFSET_LABEL);
+      o1 = finiteEntry(metaOffset, 1, APPLY_OFFSET_LABEL);
+      o2 = finiteEntry(metaOffset, 2, APPLY_OFFSET_LABEL);
+    }
+    const r0 = Number(rgb[0]);
+    const g0 = Number(rgb[1]);
+    const b0 = Number(rgb[2]);
+    r = clamp01(m0 * r0 + m1 * g0 + m2 * b0 + o0);
+    g = clamp01(m3 * r0 + m4 * g0 + m5 * b0 + o1);
+    b = clamp01(m6 * r0 + m7 * g0 + m8 * b0 + o2);
     filterAlpha = strictFiniteNumber(readMetaAlpha(matrixOrState, alpha));
   } else if (Array.isArray(matrixOrState.matrix) && matrixOrState.matrix.length === 9) {
-    const matrix = finiteStepArray(matrixOrState.matrix, 9, 'applyFilterMatrix: matrix');
+    const s = matrixOrState.matrix;
+    const m0 = finiteEntry(s, 0, APPLY_MATRIX_LABEL);
+    const m1 = finiteEntry(s, 1, APPLY_MATRIX_LABEL);
+    const m2 = finiteEntry(s, 2, APPLY_MATRIX_LABEL);
+    const m3 = finiteEntry(s, 3, APPLY_MATRIX_LABEL);
+    const m4 = finiteEntry(s, 4, APPLY_MATRIX_LABEL);
+    const m5 = finiteEntry(s, 5, APPLY_MATRIX_LABEL);
+    const m6 = finiteEntry(s, 6, APPLY_MATRIX_LABEL);
+    const m7 = finiteEntry(s, 7, APPLY_MATRIX_LABEL);
+    const m8 = finiteEntry(s, 8, APPLY_MATRIX_LABEL);
     const metaOffset = offset !== undefined && offset !== null ? offset : readMetaOffset(matrixOrState, undefined);
-    const off = finiteStepArray(metaOffset !== undefined && metaOffset !== null ? metaOffset : [0, 0, 0], 3, 'applyFilterMatrix: offset');
-    color = applyMatrixStep(matrix, off, rgb);
+    let o0 = 0;
+    let o1 = 0;
+    let o2 = 0;
+    if (metaOffset !== undefined && metaOffset !== null) {
+      if (!Array.isArray(metaOffset) && !ArrayBuffer.isView(metaOffset)) {
+        throw new TypeError('applyFilterMatrix: offset must be an array');
+      }
+      if (metaOffset.length !== 3) throw new TypeError('applyFilterMatrix: offset must have 3 entries');
+      o0 = finiteEntry(metaOffset, 0, APPLY_OFFSET_LABEL);
+      o1 = finiteEntry(metaOffset, 1, APPLY_OFFSET_LABEL);
+      o2 = finiteEntry(metaOffset, 2, APPLY_OFFSET_LABEL);
+    }
+    const r0 = Number(rgb[0]);
+    const g0 = Number(rgb[1]);
+    const b0 = Number(rgb[2]);
+    r = clamp01(m0 * r0 + m1 * g0 + m2 * b0 + o0);
+    g = clamp01(m3 * r0 + m4 * g0 + m5 * b0 + o1);
+    b = clamp01(m6 * r0 + m7 * g0 + m8 * b0 + o2);
     filterAlpha = strictFiniteNumber(readMetaAlpha(matrixOrState, alpha));
   } else {
     throw new TypeError('applyFilterMatrix: matrix must be a 9-element array');
@@ -1240,7 +1382,7 @@ export function applyFilterMatrix(matrixOrState, rgb, offset, alpha) {
   if (!Number.isFinite(filterAlpha)) throw new RangeError('applyFilterMatrix: alpha must be finite');
   const inputAlpha = rgb.length >= 4 ? clamp01(strictFiniteNumber(rgb[3])) : 1;
   const aOut = clamp01(inputAlpha * filterAlpha);
-  const out = [color[0] * aOut, color[1] * aOut, color[2] * aOut];
+  const out = [r * aOut, g * aOut, b * aOut];
   if (rgb.length >= 4 || aOut !== 1) out.push(aOut);
   return out;
 }
@@ -1356,41 +1498,54 @@ function splitCssFilterTokens(source) {
   return tokens;
 }
 
+function isFilterSpaceCode(c) {
+  if (c === 32) return true;
+  if (c >= 9 && c <= 13) return true;
+  if (c < 0x00a0) return false;
+  return c === 0x00a0 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a)
+    || c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f
+    || c === 0x3000 || c === 0xfeff;
+}
+
+function isFilterNameCode(c) {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 45;
+}
+
 function splitCssFilterTokensUncached(source) {
   const tokens = [];
   let i = 0;
   const n = source.length;
   while (i < n) {
-    while (i < n && /\s/.test(source[i])) i += 1;
+    while (i < n && isFilterSpaceCode(source.charCodeAt(i))) i += 1;
     if (i >= n) break;
     const nameStart = i;
-    while (i < n && /[a-zA-Z0-9_-]/.test(source[i])) i += 1;
+    while (i < n && isFilterNameCode(source.charCodeAt(i))) i += 1;
     if (i === nameStart) {
       tokens.push({ type: 'error', detail: source.slice(i, i + 10), name: source[i] });
       i += 1;
       continue;
     }
     const name = source.slice(nameStart, i).toLowerCase();
-    while (i < n && /\s/.test(source[i])) i += 1;
-    if (i >= n || source[i] !== '(') {
+    while (i < n && isFilterSpaceCode(source.charCodeAt(i))) i += 1;
+    if (i >= n || source.charCodeAt(i) !== 40) {
       tokens.push({ type: 'error', detail: `${name}: missing '('`, name });
-      while (i < n && source[i] !== ')' && !/\s/.test(source[i])) i += 1;
+      while (i < n && source.charCodeAt(i) !== 41 && !isFilterSpaceCode(source.charCodeAt(i))) i += 1;
       continue;
     }
     i += 1;
     const argsStart = i;
     let depth = 1;
-    let quote = null;
+    let quote = 0;
     while (i < n && depth > 0) {
-      const ch = source[i];
-      if (quote) {
-        if (ch === '\\') i += 1;
-        else if (ch === quote) quote = null;
-      } else if (ch === '"' || ch === "'") {
-        quote = ch;
-      } else if (ch === '(') {
+      const c = source.charCodeAt(i);
+      if (quote !== 0) {
+        if (c === 92) i += 1;
+        else if (c === quote) quote = 0;
+      } else if (c === 34 || c === 39) {
+        quote = c;
+      } else if (c === 40) {
         depth += 1;
-      } else if (ch === ')') {
+      } else if (c === 41) {
         depth -= 1;
         if (depth === 0) break;
       }
@@ -1455,14 +1610,8 @@ function parseCanonicalFilterList(text, canonicalOpts) {
       { operation: 'parseFilterList', reason: 'value-core-adapter-unbound' },
     );
   }
-  const opts = canonicalOpts && typeof canonicalOpts === 'object' ? canonicalOpts : {};
-  const adapterOpts = { strict: opts.strict !== undefined ? opts.strict : false };
-  if (opts.currentColor !== undefined) adapterOpts.currentColor = opts.currentColor;
-  if (opts.lengthCtx !== undefined && opts.lengthCtx !== null) {
-    adapterOpts.lengthCtx = opts.lengthCtx;
-  }
   try {
-    return adapter.parseFilterList(text, adapterOpts);
+    return adapter.parseFilterList(text, canonicalOpts);
   } catch (error) {
     if (error instanceof ValueCoreAdapterError) throw error;
     throw new ValueCoreAdapterError(
@@ -1494,39 +1643,50 @@ export function parseCssFilter(input, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const source = input === undefined || input === null ? 'none' : String(input).trim();
 
-  const canonicalOpts = {};
-  if (opts.currentColor !== undefined) canonicalOpts.currentColor = opts.currentColor;
-  if (opts.lengthCtx !== undefined) canonicalOpts.lengthCtx = opts.lengthCtx;
-  if (opts.strict !== undefined) canonicalOpts.strict = opts.strict;
+  const adapterOpts = { strict: opts.strict !== undefined ? opts.strict : false };
+  if (opts.currentColor !== undefined) adapterOpts.currentColor = opts.currentColor;
+  if (opts.lengthCtx !== undefined && opts.lengthCtx !== null) adapterOpts.lengthCtx = opts.lengthCtx;
 
   if (source === '' || source.toLowerCase() === 'none') {
     // Route through the kernel too so unbound/kernel faults never silently
     // degrade into an empty filter result; `''` yields kernel status 1 (null
     // in non-strict mode, STATUS_EMPTY in strict mode), `'none'` yields [].
-    parseCanonicalFilterList(source, canonicalOpts);
+    parseCanonicalFilterList(source, adapterOpts);
     return result;
   }
 
   const tokens = splitCssFilterTokens(source);
-  const canonicalChain = parseCanonicalFilterList(source, canonicalOpts);
+  const canonicalChain = parseCanonicalFilterList(source, adapterOpts);
   if (Array.isArray(canonicalChain)) {
-    const fnTokens = tokens.filter((token) => token.type === 'fn');
-    if (fnTokens.length === canonicalChain.length) {
+    const tokenCount = tokens.length;
+    let fnCount = 0;
+    for (let i = 0; i < tokenCount; i += 1) {
+      if (tokens[i].type === 'fn') fnCount += 1;
+    }
+    if (fnCount === canonicalChain.length) {
+      let tokenIndex = 0;
       for (let i = 0; i < canonicalChain.length; i += 1) {
-        mapCanonicalFilterStep(result, canonicalChain[i], fnTokens[i].raw, opts);
+        while (tokens[tokenIndex].type !== 'fn') tokenIndex += 1;
+        mapCanonicalFilterStep(result, canonicalChain[i], tokens[tokenIndex].raw, opts);
+        tokenIndex += 1;
       }
     } else {
-      for (const step of canonicalChain) mapCanonicalFilterStep(result, step, '', opts);
+      for (let i = 0; i < canonicalChain.length; i += 1) {
+        mapCanonicalFilterStep(result, canonicalChain[i], '', opts);
+      }
     }
   } else {
-    for (const token of tokens) {
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
       if (token.type === 'error') {
         pushUnsupported(result, token.detail, token.name || 'malformed');
         continue;
       }
-      const parsedToken = parseCanonicalFilterList(token.raw, canonicalOpts);
+      const parsedToken = parseCanonicalFilterList(token.raw, adapterOpts);
       if (Array.isArray(parsedToken)) {
-        for (const step of parsedToken) mapCanonicalFilterStep(result, step, token.raw, opts);
+        for (let j = 0; j < parsedToken.length; j += 1) {
+          mapCanonicalFilterStep(result, parsedToken[j], token.raw, opts);
+        }
       } else {
         recordInvalidFilterToken(result, token);
       }
@@ -1540,7 +1700,10 @@ export function parseCssFilter(input, options = {}) {
   // stepwise chain maps v -> clamp(2v-0.5) -> 0.5*clamp(...) + 0.25. The
   // authoritative per-step semantics live in `functions[]`/`steps`.
   result.hueRotate = result.hueRotateDeg;
-  const matrixOpCount = result.functions.filter((fn) => COLOR_MATRIX_FUNCTIONS.has(fn.name)).length;
+  let matrixOpCount = 0;
+  for (let i = 0; i < result.functions.length; i += 1) {
+    if (COLOR_MATRIX_FUNCTIONS.has(result.functions[i].name)) matrixOpCount += 1;
+  }
   if (matrixOpCount > FILTER_MAX_OPS) {
     const label = `chain>${FILTER_MAX_OPS}`;
     result.warnings.push(label);
