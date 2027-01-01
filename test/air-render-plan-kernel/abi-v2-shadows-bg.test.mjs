@@ -150,9 +150,12 @@ function encodeDoc(doc) {
   return bytesToWords(encodeUst1(doc));
 }
 
-function runScene(scene, doc, kernel) {
+function runScene(scene, doc, kernel, extraOptions = {}) {
   const ust1Words = doc ? encodeDoc(doc) : undefined;
-  return runKernelTables(kernel, scene.viewport, scene.tables, ust1Words ? { ust1Words } : {});
+  return runKernelTables(kernel, scene.viewport, scene.tables, {
+    ...(ust1Words ? { ust1Words } : {}),
+    ...extraOptions,
+  });
 }
 
 function styleRowOffset(tables, styleRowIndex) {
@@ -599,7 +602,7 @@ abiV2Test('abi-v2 negatives: shadow refs fail closed on empty table, out-of-rang
   }
 });
 
-abiV2Test('abi-v2 negatives: backgroundLayers refs fail closed on empty table, out-of-range and unsupported layers', async () => {
+abiV2Test('abi-v2/unified-core: backgroundLayers capabilities succeed and invalid refs fail closed', async () => {
   const kernel = abiV2Kernel();
   // Empty backgroundLayers table + word 114 -> feature 7
   {
@@ -624,101 +627,231 @@ abiV2Test('abi-v2 negatives: backgroundLayers refs fail closed on empty table, o
     assert.equal(readProtocolError(kernel, r.handle), 'background-layers-ref-out-of-range');
     freeHandle(kernel, r);
   }
-  const unsupportedDocs = [
-    {
-      label: 'image layer',
-      feature: 20,
-      doc: (d) => {
-        d.tables.shadows = [shadowRow([{ x: 0, y: 0, blur: 1, spread: 0, color: [0, 0, 0, 1] }])];
-        d.tables.images = [{
-          resourceId: 0,
-          intrinsicWidth: 10,
-          intrinsicHeight: 10,
-          objectFit: 0,
-          objectPositionX: unsetAxis(),
-          objectPositionY: unsetAxis(),
-        }];
-        d.tables.backgroundLayers = [{
-          layers: [bgLayer({ kind: 3, gradientRef: 0, imageRef: 1 })],
-        }];
-      },
-    },
-    {
-      label: 'color layer',
-      feature: 21,
-      doc: (d) => {
-        d.tables.backgroundLayers = [{ layers: [bgLayer({ kind: 1, gradientRef: 0 })] }];
-      },
-    },
-    {
-      label: 'conic gradient layer',
-      feature: 19,
-      doc: (d) => {
-        d.tables.gradients = [{
-          kind: 3,
-          angle: len(1, 90),
-          center: { x: unsetLen(), y: unsetLen() },
-          end: { x: unsetLen(), y: unsetLen() },
-          shape: 0,
-          sizeKind: 0,
-          sizeX: unsetLen(),
-          sizeY: unsetLen(),
-          stops: [stopPct(0, [1, 0, 0, 1]), stopPct(100, [0, 0, 1, 1])],
-        }];
-        d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
-      },
-    },
-    {
-      label: 'repeating tiled linear layer',
-      feature: 22,
-      doc: (d) => {
-        d.tables.gradients = [{
-          ...linearRow(90, [stopPct(25, [1, 0, 0, 1]), stopPct(75, [0, 0, 1, 1])]),
-          kind: 4,
-        }];
-        d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
-      },
-    },
-    {
-      label: 'repeating clipped linear layer',
-      feature: 23,
-      doc: (d) => {
-        d.tables.gradients = [{
-          ...linearRow(90, [stopPct(-50, [1, 0, 0, 1]), stopPct(150, [0, 0, 1, 1])]),
-          kind: 4,
-        }];
-        d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
-      },
-    },
-    {
-      label: 'em length stop',
-      feature: 7,
-      doc: (d) => {
-        d.tables.gradients = [linearRow(180, [
-          { offset: len(3, 2), color: [1, 0, 0, 1] },
-          stopPct(100, [0, 0, 1, 1]),
-        ])];
-        d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
-      },
-    },
-    {
-      label: 'linear calc length stop',
-      feature: 7,
-      doc: (d) => {
-        d.tables.gradients = [linearRow(180, [
-          { offset: len(8, 50), color: [1, 0, 0, 1] },
-          stopPct(100, [0, 0, 1, 1]),
-        ])];
-        d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
-      },
-    },
-  ];
-  for (const { label, doc: mutate, feature } of unsupportedDocs) {
+  // Unified core links abi-v6..v13, so the layer families that abi-v2 alone
+  // rejected (image layer 20, conic 19, repeating 22/23, em/calc length stops 7)
+  // now build successfully. Each case asserts concrete emitted results.
+  const ctx = { rootFontSize: 16, maxGradientRepeatTiles: 512 };
+  const runLayers = (mutate) => {
     const { scene, doc } = elementScene({ bgLayersRef: 0 }, mutate);
-    const r = runScene(scene, doc, kernel);
-    assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE, `${label}: status`);
-    assert.equal(r.unsupportedFeature, feature, `${label}: feature`);
-    assert.equal(r.unsupportedNode, 41, `${label}: node`);
+    return { scene, doc, result: runScene(scene, doc, kernel, ctx) };
+  };
+  const itemsOf = (result) => {
+    const ptr = kernel.wasm.air_render_items_ptr(result.handle);
+    const raw = new Float32Array(kernel.wasm.memory.buffer, ptr, result.itemCount * 72).slice();
+    const rows = [];
+    for (let i = 0; i < result.itemCount; i += 1) {
+      const row = raw.subarray(i * 72, (i + 1) * 72);
+      rows.push({ kind: row[0], role: row[1], flags: row[38], extra: Array.from(row.subarray(40, 44)) });
+    }
+    return rows;
+  };
+  const gradOffsets = (result) => Array.from(
+    { length: result.gradTable.stopCount },
+    (_, i) => result.gradTable.data[i * 8 + 4],
+  );
+
+  // Image layer (UST1 layer kind 3) -> background box + TEXTURE_QUAD background-image.
+  {
+    const b = new SceneBuilder({ width: 300, height: 200 });
+    b.setStrings(['https://example.invalid/a.png']);
+    b.addResource({ resourceId: 1, nodeId: -1, quadKind: 0, naturalWidth: 10, naturalHeight: 10 });
+    b.addElement({
+      nodeId: 41,
+      rect: [10, 20, 100, 80],
+      style: {
+        bgColor: [0.2, 0.2, 0.2, 1],
+        bgLayersRef: 0,
+        backgroundLayers: [{ type: 'url', url: 'https://example.invalid/a.png' }],
+      },
+    });
+    const scene = b.buildJsScene();
+    const doc = baseDoc();
+    doc.strings = ['https://example.invalid/a.png'];
+    doc.tables.images = [{
+      resourceId: 1,
+      intrinsicWidth: 10,
+      intrinsicHeight: 10,
+      objectFit: 0,
+      objectPositionX: unsetAxis(),
+      objectPositionY: unsetAxis(),
+    }];
+    doc.tables.backgroundLayers = [{ layers: [bgLayer({ kind: 3, gradientRef: 0, imageRef: 1 })] }];
+    const result = runKernelTables(kernel, scene.viewport, scene.tables, {
+      ust1Words: encodeDoc(doc),
+      resourcesWords: scene.resourcesWords,
+      context: ctx,
+    });
+    assert.equal(result.status, STATUS_OK, readProtocolError(kernel, result.handle));
+    assert.equal(result.itemCount, 2, 'background color box + background-image quad');
+    const rows = itemsOf(result);
+    assert.equal(rows[0].kind, 1);
+    assert.equal(rows[0].role, 1); // background
+    assert.equal(rows[1].kind, 4); // TEXTURE_QUAD
+    assert.equal(rows[1].role, 13); // background-image
+    freeHandle(kernel, result);
+  }
+
+  // Conic gradient layer (UST1 gradient kind 3) -> conic item kind 10.
+  {
+    const { result } = runLayers((d) => {
+      d.tables.gradients = [{
+        kind: 3,
+        angle: len(1, 90),
+        center: { x: unsetLen(), y: unsetLen() },
+        end: { x: unsetLen(), y: unsetLen() },
+        shape: 0,
+        sizeKind: 0,
+        sizeX: unsetLen(),
+        sizeY: unsetLen(),
+        stops: [stopPct(0, [1, 0, 0, 1]), stopPct(100, [0, 0, 1, 1])],
+      }];
+      d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
+    });
+    assert.equal(result.status, STATUS_OK, readProtocolError(kernel, result.handle));
+    assert.equal(result.itemCount, 2, 'background color box + conic gradient');
+    const rows = itemsOf(result);
+    assert.equal(rows[0].role, 1);
+    assert.equal(rows[1].kind, 10); // CONIC_GRAD
+    assert.equal(rows[1].role, 4); // gradient
+    assert.equal(rows[1].extra[0], 90); // fromAngleDeg
+    assert.equal(kernel.wasm.air_render_bg_conic_count(result.handle), 1, 'one conic procedural-params header');
+    assert.equal(result.gradTable.stopCount, 2);
+    assert.deepEqual(gradOffsets(result), [0, 1]);
+    freeHandle(kernel, result);
+  }
+
+  // Repeating tiled linear layer (UST1 gradient kind 4, stops inside 0..1)
+  // -> one tiled LINEAR_GRAD item per repeat tile.
+  {
+    const { result } = runLayers((d) => {
+      d.tables.gradients = [{
+        ...linearRow(90, [stopPct(25, [1, 0, 0, 1]), stopPct(75, [0, 0, 1, 1])]),
+        kind: 4,
+      }];
+      d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
+    });
+    assert.equal(result.status, STATUS_OK, readProtocolError(kernel, result.handle));
+    assert.ok(result.itemCount > 2, 'background box + tiled gradient items');
+    const rows = itemsOf(result);
+    assert.equal(rows[0].role, 1);
+    const tiles = rows.slice(1);
+    assert.ok(tiles.length >= 2, 'tiled repeat emits multiple gradient items');
+    for (const tile of tiles) {
+      assert.equal(tile.kind, 2); // LINEAR_GRAD
+      assert.equal(tile.role, 4);
+      assert.equal(tile.extra[0], 90);
+      assert.equal(tile.extra[2], 2, 'each tile carries its 2-stop slice');
+    }
+    assert.equal(result.gradTable.stopCount, tiles.length * 2);
+    freeHandle(kernel, result);
+  }
+
+  // Repeating clipped linear layer (UST1 gradient kind 4, stops outside 0..1)
+  // -> single clipped LINEAR_GRAD item.
+  {
+    const { result } = runLayers((d) => {
+      d.tables.gradients = [{
+        ...linearRow(90, [stopPct(-50, [1, 0, 0, 1]), stopPct(150, [0, 0, 1, 1])]),
+        kind: 4,
+      }];
+      d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
+    });
+    assert.equal(result.status, STATUS_OK, readProtocolError(kernel, result.handle));
+    assert.equal(result.itemCount, 2, 'background color box + clipped repeating gradient');
+    const rows = itemsOf(result);
+    assert.equal(rows[1].kind, 2);
+    assert.equal(rows[1].role, 4);
+    assert.equal(rows[1].extra[0], 90);
+    assert.equal(rows[1].extra[2], 2);
+    assert.deepEqual(gradOffsets(result), [0, 1]);
+    freeHandle(kernel, result);
+  }
+
+  // em length stop (unit 3) resolves against the element font size.
+  {
+    const { result } = runLayers((d) => {
+      d.tables.gradients = [linearRow(180, [
+        { offset: len(3, 2), color: [1, 0, 0, 1] },
+        stopPct(100, [0, 0, 1, 1]),
+      ])];
+      d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
+    });
+    assert.equal(result.status, STATUS_OK, readProtocolError(kernel, result.handle));
+    assert.equal(result.itemCount, 2);
+    const rows = itemsOf(result);
+    assert.equal(rows[1].kind, 2);
+    assert.equal(rows[1].extra[0], 180);
+    assert.equal(rows[1].extra[2], 2);
+    assert.equal(result.gradTable.stopCount, 2);
+    // 2em at default 16px = 32px over the 40px line -> 0.8.
+    const offsets = gradOffsets(result);
+    assert.ok(Math.abs(offsets[0] - 0.8) < 1e-6, `em stop offset ${offsets[0]}`);
+    assert.ok(Math.abs(offsets[1] - 1) < 1e-6, `end stop offset ${offsets[1]}`);
+    freeHandle(kernel, result);
+  }
+
+  // Decomposed calc length stop (unit 8): unified core accepts the row and
+  // emits the gradient item; like JS `resolveGradientLengthPx` (null for
+  // calc) the stop resolves through the unresolved-offset fixup -> 0.
+  {
+    const { result } = runLayers((d) => {
+      d.tables.gradients = [linearRow(180, [
+        { offset: len(8, 50, 5), color: [1, 0, 0, 1] },
+        stopPct(100, [0, 0, 1, 1]),
+      ])];
+      d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
+    });
+    assert.equal(result.status, STATUS_OK, readProtocolError(kernel, result.handle));
+    assert.equal(result.itemCount, 2);
+    const rows = itemsOf(result);
+    assert.equal(rows[1].kind, 2);
+    assert.equal(rows[1].role, 4);
+    assert.equal(rows[1].extra[0], 180);
+    assert.equal(rows[1].extra[2], 2);
+    assert.equal(result.gradTable.stopCount, 2);
+    assert.deepEqual(gradOffsets(result), [0, 1], 'unresolved calc stop falls back to 0');
+    freeHandle(kernel, result);
+  }
+
+  // Fail-closed teeth on truly invalid input: a colour layer (kind 1) is still
+  // outside the kernel slice (feature 21), and an auto-keyword stop unit (7)
+  // fails closed with the backgroundLayers feature code.
+  {
+    const { result } = runLayers((d) => {
+      d.tables.backgroundLayers = [{ layers: [bgLayer({ kind: 1, gradientRef: 0 })] }];
+    });
+    assert.equal(result.status, STATUS_UNSUPPORTED_FEATURE, 'color layer status');
+    assert.equal(result.unsupportedFeature, 21, 'color layer feature');
+    assert.equal(result.unsupportedNode, 41);
+    freeHandle(kernel, result);
+  }
+  {
+    const { result } = runLayers((d) => {
+      d.tables.gradients = [linearRow(180, [
+        { offset: len(7, 0), color: [1, 0, 0, 1] },
+        stopPct(100, [0, 0, 1, 1]),
+      ])];
+      d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
+    });
+    assert.equal(result.status, STATUS_UNSUPPORTED_FEATURE, 'auto stop unit status');
+    assert.equal(result.unsupportedFeature, 7, 'auto stop unit feature');
+    assert.equal(result.unsupportedNode, 41);
+    freeHandle(kernel, result);
+  }
+  // Malformed side-table stream: a checksum-corrupted UST1 payload is rejected
+  // by air_render_set_side_tables and the build fails closed.
+  {
+    const b = new SceneBuilder({ width: 200, height: 120 });
+    b.addElement({ nodeId: 41, rect: [10, 10, 80, 40], style: { bgColor: [0.2, 0.2, 0.2, 1], bgLayersRef: 0 } });
+    const scene = b.buildJsScene();
+    const doc = baseDoc();
+    doc.tables.gradients = [linearRow(90, [stopPct(0, [1, 0, 0, 1]), stopPct(100, [0, 0, 1, 1])])];
+    doc.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
+    const words = encodeDoc(doc);
+    words[words.length - 1] ^= 0x1;
+    const r = runKernelTables(kernel, scene.viewport, scene.tables, { ust1Words: words });
+    assert.equal(r.statuses.sideTables, STATUS_PROTOCOL_ERROR, 'corrupt UST1 rejected at staging');
+    assert.notEqual(r.status, STATUS_OK, 'build fails closed without side tables');
     freeHandle(kernel, r);
   }
   // No staged side tables at all + word 114 -> feature 7
@@ -731,46 +864,123 @@ abiV2Test('abi-v2 negatives: backgroundLayers refs fail closed on empty table, o
   }
 });
 
-abiV2Test('abi-v2 negatives: filters/backdropFilters unsupported functions fail closed with distinct codes', async () => {
+abiV2Test('abi-v2/unified-core: filters/backdropFilters build positive state and invalid refs fail closed', async () => {
   const kernel = abiV2Kernel();
-  const cases = [
-    { kind: 10, value: 0, feature: 16, resourceId: 1, strings: ['https://example.invalid/f.svg'] },
-    { kind: 11, value: 0, feature: 17 },
-    { kind: 2, value: 2, feature: 18 },
-    { kind: 3, value: 2, feature: 18 },
-    { kind: 4, value: 0.5, feature: 18 },
-    { kind: 5, value: 0.5, feature: 18 },
-    { kind: 6, value: 0.5, feature: 18 },
-    { kind: 7, value: 2, feature: 18 },
-    { kind: 8, value: 0.5, feature: 18 },
-    { kind: 9, value: 45, feature: 18 },
+  const readItems = (result) => {
+    if (result.itemCount === 0) return [];
+    const ptr = kernel.wasm.air_render_items_ptr(result.handle);
+    const raw = new Float32Array(kernel.wasm.memory.buffer, ptr, result.itemCount * 72).slice();
+    const rows = [];
+    for (let i = 0; i < result.itemCount; i += 1) {
+      const row = raw.subarray(i * 72, (i + 1) * 72);
+      rows.push({ kind: row[0], role: row[1], flags: row[38], extra: Array.from(row.subarray(40, 44)) });
+    }
+    return rows;
+  };
+  const FILTER_KINDS = [
+    { kind: 1, value: 4, name: 'blur' },
+    { kind: 2, value: 2, name: 'brightness' },
+    { kind: 3, value: 2, name: 'contrast' },
+    { kind: 4, value: 0.5, name: 'grayscale' },
+    { kind: 5, value: 0.5, name: 'invert' },
+    { kind: 6, value: 0.5, name: 'opacity' },
+    { kind: 7, value: 2, name: 'saturate' },
+    { kind: 8, value: 0.5, name: 'sepia' },
+    { kind: 9, value: 45, name: 'hue-rotate' },
+    { kind: 10, value: 0, name: 'url' },
+    { kind: 11, value: 0, name: 'drop-shadow' },
   ];
-  for (const c of cases) {
-    for (const [word, table] of [[112, 'filters'], [113, 'backdropFilters']]) {
-      const { scene, doc } = elementScene({}, (d) => {
-        const step = {
-          kind: c.kind,
-          value: c.value,
-          resourceId: c.resourceId ?? 0,
+  const buildFilterScene = (word, kind, value, { resourceId = 0, strings = null } = {}) => {
+    const { scene, doc } = elementScene({}, (d) => {
+      d.tables[word === 112 ? 'filters' : 'backdropFilters'] = [{
+        steps: [{
+          kind,
+          value,
+          resourceId,
           shadowRef: 0,
           offsetX: 2,
           offsetY: 3,
           blur: 4,
           color: [0, 0, 1, 1],
-        };
-        d.tables[table] = [{ steps: [step] }];
-        if (c.strings) d.strings = c.strings.slice();
+        }],
+      }];
+      if (strings) d.strings = strings.slice();
+    });
+    scene.tables.styles[styleRowOffset(scene.tables, 0) + word] = 1;
+    return { scene, doc };
+  };
+
+  // Unified core links abi-v4..v13: every filter function now resolves to a
+  // concrete item/state instead of failing closed with feature 16/17/18.
+  for (const c of FILTER_KINDS) {
+    for (const [word, table] of [[112, 'filters'], [113, 'backdropFilters']]) {
+      const isFilter = word === 112;
+      const { scene, doc } = buildFilterScene(word, c.kind, c.value, {
+        resourceId: c.kind === 10 ? 1 : 0,
+        strings: c.kind === 10 ? ['https://example.invalid/f.svg'] : null,
       });
-      scene.tables.styles[styleRowOffset(scene.tables, 0) + word] = 1;
       const r = runScene(scene, doc, kernel);
-      assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE, `kind ${c.kind} word ${word} status`);
-      assert.equal(r.unsupportedFeature, c.feature, `kind ${c.kind} word ${word} feature`);
-      assert.equal(r.unsupportedNode, 41, `kind ${c.kind} word ${word} node`);
+      assert.equal(r.status, STATUS_OK, `${table} kind ${c.kind} (${c.name}): status`);
+      const rows = readItems(r);
+      if (isFilter) {
+        if (c.kind === 10) {
+          // url() has no paint work in the v4 filter state -> only the bg box.
+          assert.equal(r.itemCount, 1, 'url filter emits only the background box');
+          assert.equal(rows[0].role, 1);
+          assert.equal(r.filterStateCount, 0, 'url filter state emits no item');
+        } else {
+          assert.equal(r.itemCount, 2, `filters kind ${c.kind}: background box + filter composite`);
+          assert.equal(rows[0].kind, 1);
+          assert.equal(rows[0].role, 1);
+          assert.equal(rows[1].kind, 9, `filters kind ${c.kind}: LAYER_QUAD`);
+          assert.equal(rows[1].role, 7, `filters kind ${c.kind}: filter role`);
+          assert.equal(r.filterStateCount, 1, `filters kind ${c.kind}: one state row`);
+          assert.equal(r.filterStates[0], 1, 'state itemIndex points at the filter item');
+          const blurPx = r.filterStates[3];
+          const alpha = r.filterStates[4];
+          if (c.kind === 1) {
+            assert.equal(rows[1].extra[0], 4, 'blur filter packs blurPx into extra[0]');
+            assert.equal(blurPx, 4, 'blur state blurPx');
+          }
+          if (c.kind === 6) {
+            assert.equal(alpha, 0.5, 'opacity filter folds into filterAlpha');
+            assert.equal(r.filterStepCount, 0, 'opacity consumes no colour step');
+          }
+          if (c.kind === 11) {
+            assert.equal(r.filterFunctionCount, 1, 'drop-shadow function row');
+            const fn = Array.from(r.filterFunctions.subarray(0, r.filterFunctionStride));
+            assert.equal(fn[2], 11, 'function kind drop-shadow');
+            assert.equal(fn[4], 2, 'drop-shadow offsetX');
+            assert.equal(fn[5], 3, 'drop-shadow offsetY');
+            assert.equal(fn[6], 4, 'drop-shadow blur');
+          }
+          if ([2, 3, 4, 5, 7, 8, 9].includes(c.kind)) {
+            assert.equal(r.filterStepCount, 1, `filters kind ${c.kind}: one colour step`);
+            const step = Array.from(r.filterSteps.subarray(0, r.filterStepStride));
+            assert.equal(step[2], c.kind, `filters kind ${c.kind}: step kind`);
+            assert.ok(Math.abs(step[3] - c.value) < 1e-6, `filters kind ${c.kind}: step value`);
+          }
+        }
+      } else if (c.kind === 1) {
+        // backdrop-filter blur -> BACKDROP_BLUR composite before the bg box.
+        assert.equal(r.itemCount, 2, 'backdrop blur: composite + background box');
+        assert.equal(rows[0].kind, 8, 'BACKDROP_BLUR');
+        assert.equal(rows[0].role, 6, 'backdrop-blur role');
+        assert.equal(rows[0].extra[0], 4, 'backdrop blur radius in extra[0]');
+        assert.equal(rows[1].kind, 1);
+        assert.equal(rows[1].role, 1);
+      } else {
+        // Non-blur backdrop steps contribute no blur radius -> only the bg box.
+        assert.equal(r.itemCount, 1, `backdropFilters kind ${c.kind}: only background box`);
+        assert.equal(rows[0].kind, 1);
+        assert.equal(rows[0].role, 1);
+      }
       freeHandle(kernel, r);
     }
   }
-  // Blur-only chains now build successfully with composite items (negative
-  // control for the matrix above).
+
+  // Blur-only chains build composite items (explicit positive control for
+  // both words, matching the pre-migration negative control).
   for (const [word, table] of [[112, 'filters'], [113, 'backdropFilters']]) {
     const { scene, doc } = elementScene({}, (d) => {
       d.tables[table] = [{
@@ -790,6 +1000,87 @@ abiV2Test('abi-v2 negatives: filters/backdropFilters unsupported functions fail 
     const r = runScene(scene, doc, kernel);
     assert.equal(r.status, STATUS_OK, `blur word ${word} status`);
     assert.equal(r.itemCount, 2, `blur word ${word} items (background + composite)`);
+    freeHandle(kernel, r);
+  }
+
+  // Fail-closed negatives on truly invalid inputs.
+  // Empty filters table + word 112 -> feature 5
+  {
+    const { scene, doc } = elementScene({});
+    scene.tables.styles[styleRowOffset(scene.tables, 0) + 112] = 1;
+    const r = runScene(scene, doc, kernel);
+    assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE, 'empty filters table status');
+    assert.equal(r.unsupportedFeature, 5, 'empty filters table feature');
+    assert.equal(r.unsupportedNode, 41);
+    freeHandle(kernel, r);
+  }
+  // Empty backdropFilters table + word 113 -> feature 6
+  {
+    const { scene, doc } = elementScene({});
+    scene.tables.styles[styleRowOffset(scene.tables, 0) + 113] = 1;
+    const r = runScene(scene, doc, kernel);
+    assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE, 'empty backdropFilters table status');
+    assert.equal(r.unsupportedFeature, 6, 'empty backdropFilters table feature');
+    assert.equal(r.unsupportedNode, 41);
+    freeHandle(kernel, r);
+  }
+  // Out-of-range filter ref -> protocol error
+  for (const [word, table, expectedError] of [
+    [112, 'filters', 'filter-ref-out-of-range'],
+    [113, 'backdropFilters', 'backdrop-filter-ref-out-of-range'],
+  ]) {
+    const { scene, doc } = elementScene({}, (d) => {
+      d.tables[table] = [{
+        steps: [{
+          kind: 1,
+          value: 4,
+          resourceId: 0,
+          shadowRef: 0,
+          offsetX: 0,
+          offsetY: 0,
+          blur: 0,
+          color: [0, 0, 0, 1],
+        }],
+      }];
+    });
+    scene.tables.styles[styleRowOffset(scene.tables, 0) + word] = 2;
+    const r = runScene(scene, doc, kernel);
+    assert.equal(r.status, STATUS_PROTOCOL_ERROR, `${table} out-of-range status`);
+    assert.equal(readProtocolError(kernel, r.handle), expectedError, `${table} protocol error`);
+    freeHandle(kernel, r);
+  }
+  // No staged side tables at all + words 112/113 -> features 5/6
+  for (const [word, feature] of [[112, 5], [113, 6]]) {
+    const { scene } = elementScene({});
+    scene.tables.styles[styleRowOffset(scene.tables, 0) + word] = 1;
+    const r = runKernelTables(kernel, scene.viewport, scene.tables);
+    assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE, `no side tables word ${word} status`);
+    assert.equal(r.unsupportedFeature, feature, `no side tables word ${word} feature`);
+    freeHandle(kernel, r);
+  }
+  // Malformed UST1 stream (corrupted checksum) is rejected at staging and the
+  // build fails closed.
+  {
+    const { scene, doc } = elementScene({}, (d) => {
+      d.tables.filters = [{
+        steps: [{
+          kind: 1,
+          value: 4,
+          resourceId: 0,
+          shadowRef: 0,
+          offsetX: 0,
+          offsetY: 0,
+          blur: 0,
+          color: [0, 0, 0, 1],
+        }],
+      }];
+    });
+    scene.tables.styles[styleRowOffset(scene.tables, 0) + 112] = 1;
+    const words = encodeDoc(doc);
+    words[words.length - 1] ^= 0x1;
+    const r = runKernelTables(kernel, scene.viewport, scene.tables, { ust1Words: words });
+    assert.equal(r.statuses.sideTables, STATUS_PROTOCOL_ERROR, 'corrupt UST1 rejected');
+    assert.notEqual(r.status, STATUS_OK, 'build fails closed on corrupt UST1');
     freeHandle(kernel, r);
   }
 });

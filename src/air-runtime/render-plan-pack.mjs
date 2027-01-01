@@ -125,6 +125,11 @@ export function renderPlanItemToInstanceFields(item) {
   const texPage = exactInt(item.texOrAtlasPage !== undefined ? item.texOrAtlasPage : (typeof item.textureRef === 'number' ? item.textureRef : 0), 0);
   const aux = exactInt(item.auxHandle !== undefined ? item.auxHandle : -1, -1);
   let flags = exactInt(item.flags, 0);
+  // Shadow items carry `extra = [blur, spread, offsetX, offsetY]`; their
+  // extra[1] is spread, not a border pattern, so it must never be read as
+  // BORDER_STYLE.DASHED/DOTTED by the BOX border-slot branches below.
+  const shadowItem = item.role === 'shadow'
+    || (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
   let packedExtra = extra;
   let packedBorderColor = borderColor;
   // M1391: BOX border pattern lives in aExtra[EXTRA_SLOTS.borderPattern] = aExtra[1], read by
@@ -134,7 +139,7 @@ export function renderPlanItemToInstanceFields(item) {
   if (kind === RENDER_KIND.BOX || kind === 0) {
     if (Array.isArray(item.aExtra) && item.aExtra.length >= 4) {
       packedExtra = [0, 1, 2, 3].map((i) => finiteOr(Number(item.aExtra[i]), 0));
-    } else {
+    } else if (!shadowItem) {
       const pattern = enumFrom(item.borderStyle, BORDER_STYLE_BY_NAME, 0);
       if (pattern === BORDER_STYLE.DASHED || pattern === BORDER_STYLE.DOTTED) {
         packedExtra = [extra[0], pattern, extra[2], extra[3]];
@@ -147,7 +152,7 @@ export function renderPlanItemToInstanceFields(item) {
   // all-zero sentinel so the shader's all-equal check stays on the uniform
   // path. Solid BOX UVs are untouched (byte-identical).
   let packedUV = uv;
-  if (kind === RENDER_KIND.BOX || kind === 0) {
+  if (!shadowItem && (kind === RENDER_KIND.BOX || kind === 0)) {
     const packedPattern = Math.round(finiteOr(packedExtra[1], 0));
     if (packedPattern === BORDER_STYLE.DASHED || packedPattern === BORDER_STYLE.DOTTED) {
       if (Array.isArray(item.borderWidths) && item.borderWidths.length >= 4) {
