@@ -173,6 +173,10 @@ function layoutError(message, code, details = undefined) {
 export const LINE_BREAK_PROHIBIT_START = '，。、；：！？）】』」》〉〕〗〙〛｝］｡｣’”…％,.;:!?)]}%ー々ゝゞヽヾぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮゕゖヵヶ・';
 export const LINE_BREAK_PROHIBIT_END = '（【「『《〈〔〖〘〚｛［｢‘“([{<';
 
+// 折行宽度容差：吸收 Rust 内核 f32 累加步进宽与 JS f64 重算 advance 和的舍入差（约 1e-5 px 量级），
+// 远小于任何真实字形宽度，因此不会吞掉真实的像素级溢出。
+const WRAP_WIDTH_EPSILON_PX = 1e-4;
+
 export function isCjkCodePoint(cp) {
   return (cp >= 0x2e80 && cp <= 0x2fdf)
     || (cp >= 0x3000 && cp <= 0x303e)
@@ -2135,7 +2139,7 @@ export function layoutText(options = {}) {
       for (let i = start; i < n; i += 1) {
         if (items[i].kind === 'hard-break') {
           const contentEnd = lineEndInfo(start, i + 1, true);
-          if (prefixWidth[contentEnd] <= wrapLimit + 1e-6) {
+          if (prefixWidth[contentEnd] <= wrapLimit + WRAP_WIDTH_EPSILON_PX) {
             chosenEnd = contentEnd;
             nextPos = i + 1;
           }
@@ -2182,7 +2186,7 @@ export function layoutText(options = {}) {
         if (strictEnd > start) {
           const w = prefixWidth[strictEnd];
           if (firstOpportunity < 0) firstOpportunity = strictEnd;
-          if (w <= wrapLimit + 1e-6) {
+          if (w <= wrapLimit + WRAP_WIDTH_EPSILON_PX) {
             bestOpportunity = strictEnd;
           }
         } else if (pulled && trimmedEnd > start && firstOpportunity < 0) {
@@ -2192,10 +2196,10 @@ export function layoutText(options = {}) {
         if (pulled && trimmedEnd > start) {
           // 合法断点被回退到开括号之前（或开括号就在行首）：保留未回退断点作为紧急回退候选
           const w = prefixWidth[trimmedEnd];
-          if (w <= wrapLimit + 1e-6) relaxedBestOpportunity = trimmedEnd;
+          if (w <= wrapLimit + WRAP_WIDTH_EPSILON_PX) relaxedBestOpportunity = trimmedEnd;
         }
         if (isLastItem) break;
-        if (allStepsNonNegative && prefixWidth[trimmedEnd] > wrapLimit + 1e-6) {
+        if (allStepsNonNegative && prefixWidth[trimmedEnd] > wrapLimit + WRAP_WIDTH_EPSILON_PX) {
           // 步进全部非负时后续 trimmedEnd 只会更宽；strictEnd 单调不减，后续不可能再出现
           // 更晚且放得下的合法/紧急断点（同一 strictEnd 也不算更优），立即结束扫描避免 O(n^2)/O(n^3)。
           break;
@@ -2210,7 +2214,7 @@ export function layoutText(options = {}) {
           // 软连字符收尾的首机会若排出宽度（含显形连字符）超限则整段保留一行，
           // 不把过宽连字符行当唯一出口（M748）；其余首机会沿用既有溢出兜底语义不变。
           const shyEnd = items[firstOpportunity - 1] && items[firstOpportunity - 1].cp === 0x00ad;
-          if (!shyEnd || prefixWidth[firstOpportunity] <= wrapLimit + 1e-6) target = firstOpportunity;
+          if (!shyEnd || prefixWidth[firstOpportunity] <= wrapLimit + WRAP_WIDTH_EPSILON_PX) target = firstOpportunity;
         }
 
         if (target > start) {
