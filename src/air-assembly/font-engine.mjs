@@ -2681,6 +2681,7 @@ export function createAssemblyFontEngine(options = {}) {
   // emitGlyphQuads) only reads them, and a cache hit returns the frozen value directly.
   const LAYOUT_CACHE_LIMIT = 512;
   const layoutResultCache = new Map();
+  const LAYOUT_OPTIONS_EXCLUDE_KEYS = new Set(['font', 'style', 'metricsProvider', 'wordSpacing']);
   const LAYOUT_OPTS_KEYS = Object.freeze([
     'text', 'letterSpacing', 'wordSpacing', 'lineHeightPx', 'lineHeight', 'whiteSpace',
     'textAlign', 'textTransform', 'maxWidth', 'width', 'tabSize', 'includeKerning',
@@ -2701,47 +2702,117 @@ export function createAssemblyFontEngine(options = {}) {
   LAYOUT_OPTS_INDEX.set('metricsProvider', -1);
   const LAYOUT_FONT_INDEX = new Map(LAYOUT_FONT_KEYS.map((field, i) => [field, i]));
 
+  // Last cache-key snapshot for the repeated-input fast path: when the option/font fields of a
+  // call are equal to the previous call's, the canonical key is reused without re-serializing
+  // every field. Primitives compare by strict equality; arrays/objects compare by re-encoding
+  // their content tag against the stored tag string, so a mutated array can never serve a stale
+  // key (the snapshot never holds a caller-owned reference).
+  const hasOwnLayout = Object.prototype.hasOwnProperty;
+  let lastLayoutMemo = null;
+
+  function layoutMemoFieldsMatch(source, indexMap, storedVals, storedPresent) {
+    let present = 0;
+    for (const key in source) {
+      if (!hasOwnLayout.call(source, key)) continue;
+      const idx = indexMap.get(key);
+      if (idx === undefined) return false;
+      const value = source[key];
+      if (value === undefined || idx < 0) continue;
+      const stored = storedVals[idx];
+      if (value !== null && typeof value === 'object') {
+        if (stored === null || typeof stored !== 'object') return false;
+        const tag = memoTag(value);
+        if (tag === null || tag !== stored.tag) return false;
+      } else {
+        if (stored === null || typeof stored === 'object') return false;
+        if (value !== stored) return false;
+      }
+      present += 1;
+    }
+    return present === storedPresent;
+  }
+
+  function layoutMemoSnapshot(source, indexMap, knownKeys, vals) {
+    let present = 0;
+    for (const key in source) {
+      if (!hasOwnLayout.call(source, key)) continue;
+      const idx = indexMap.get(key);
+      if (idx === undefined) return -1;
+      const value = source[key];
+      if (value === undefined || idx < 0) continue;
+      if (value !== null && typeof value === 'object') {
+        const tag = memoTag(value);
+        if (tag === null) return -1;
+        vals[idx] = { tag };
+      } else if (typeof value === 'function' || typeof value === 'symbol') {
+        return -1;
+      } else {
+        vals[idx] = value;
+      }
+      present += 1;
+    }
+    return present;
+  }
+
   // Canonical positional encoding of one source object: only own, defined keys are read once and
   // emitted in field-index order. Each entry is `<index>,<tagLength>:<tag>;` — the length prefix
   // makes the concatenation injective regardless of tag content, and unknown keys still skip the
   // cache (null) so an option text-layout might read cannot be silently ignored. Fields mapped to
   // a negative index are accepted-but-omitted (`font` / `metricsProvider` are encoded elsewhere).
-  function layoutMemoFields(source, indexMap, knownKeys) {
+  // Entries are written into their field-index slot and appended straight to the key parts, so
+  // the hot path allocates no order/tags arrays and no splice-sort per call.
+  function appendLayoutMemoFields(parts, source, indexMap, knownKeys) {
     const keys = Object.keys(source);
-    const order = [];
-    const tags = [];
+    const slots = new Array(knownKeys.length);
+    let present = 0;
     for (let i = 0; i < keys.length; i += 1) {
       const key = keys[i];
       const idx = indexMap.get(key);
-      if (idx === undefined) return null;
+      if (idx === undefined) return false;
       const value = source[key];
       if (value === undefined || idx < 0) continue;
       const tag = memoTag(value);
-      if (tag === null) return null;
-      let j = order.length;
-      while (j > 0 && order[j - 1] > idx) j -= 1;
-      order.splice(j, 0, idx);
-      tags.splice(j, 0, tag);
+      if (tag === null) return false;
+      slots[idx] = `${idx},${tag.length}:${tag};`;
+      present += 1;
     }
-    let out = `${order.length}|`;
-    for (let i = 0; i < order.length; i += 1) {
-      const tag = tags[i];
-      out += `${order[i]},${tag.length}:${tag};`;
+    parts.push(`${present}|`);
+    for (let i = 0; i < knownKeys.length; i += 1) {
+      const entry = slots[i];
+      if (entry !== undefined) parts.push(entry);
     }
-    return out;
+    return true;
   }
 
   function layoutMemoKey(opts, font, wordSpacing) {
+    const snap = lastLayoutMemo;
+    if (snap !== null && wordSpacing === snap.wordSpacing
+      && layoutMemoFieldsMatch(opts, LAYOUT_OPTS_INDEX, snap.optsVals, snap.optsPresent)
+      && layoutMemoFieldsMatch(font, LAYOUT_FONT_INDEX, snap.fontVals, snap.fontPresent)) {
+      return snap.key;
+    }
     if (typeof opts.text === 'string' && opts.text.length > 1024) return null;
-    const wsTag = memoTag(wordSpacing);
+    const wsTag = typeof wordSpacing === 'number' ? `n:${wordSpacing}` : memoTag(wordSpacing);
     if (wsTag === null) return null;
-    const optsPart = layoutMemoFields(opts, LAYOUT_OPTS_INDEX, LAYOUT_OPTS_KEYS);
-    if (optsPart === null) return null;
-    const fontPart = layoutMemoFields(font, LAYOUT_FONT_INDEX, LAYOUT_FONT_KEYS);
-    if (fontPart === null) return null;
-    const key = `L1|${wsTag.length}:${wsTag}|${optsPart}|${fontPart}`;
+    const parts = [`L1|${wsTag.length}:${wsTag}|`];
+    if (!appendLayoutMemoFields(parts, opts, LAYOUT_OPTS_INDEX, LAYOUT_OPTS_KEYS)) return null;
+    parts.push('|');
+    if (!appendLayoutMemoFields(parts, font, LAYOUT_FONT_INDEX, LAYOUT_FONT_KEYS)) return null;
+    const key = parts.join('');
     if (key.length > LAYOUT_MEMO_MAX_KEY) return null;
     parseMemoStats.layout.keyLength = key.length;
+    const optsVals = new Array(LAYOUT_OPTS_KEYS.length);
+    const fontVals = new Array(LAYOUT_FONT_KEYS.length);
+    const optsPresent = layoutMemoSnapshot(opts, LAYOUT_OPTS_INDEX, LAYOUT_OPTS_KEYS, optsVals);
+    const fontPresent = layoutMemoSnapshot(font, LAYOUT_FONT_INDEX, LAYOUT_FONT_KEYS, fontVals);
+    lastLayoutMemo = optsPresent < 0 || fontPresent < 0 ? null : {
+      key,
+      wordSpacing,
+      optsVals,
+      optsPresent,
+      fontVals,
+      fontPresent,
+    };
     return key;
   }
 
@@ -2874,7 +2945,7 @@ export function createAssemblyFontEngine(options = {}) {
     layoutText(options = {}) {
       assertAlive();
       assertFontReady();
-      const opts = safePlainCopy(options, new Set(['font', 'style', 'metricsProvider', 'wordSpacing']));
+      const opts = safePlainCopy(options, LAYOUT_OPTIONS_EXCLUDE_KEYS);
       const rawOpts = options && typeof options === 'object' ? options : {};
       const rawStyle = safeGet(rawOpts, 'style', null);
       const style = rawStyle && typeof rawStyle === 'object' ? safePlainCopy(rawStyle) : null;
