@@ -501,10 +501,10 @@ fn core_embed_registers_only_the_two_map_exports() {
             + if cfg!(feature = "selector-query") { 5 } else { 0 }
             + if cfg!(feature = "values-parse") { 11 } else { 0 }
             + if cfg!(feature = "inline-parse") { 11 } else { 0 }
-            + if cfg!(feature = "values-parse-ext") { 9 } else { 0 }
+            + if cfg!(feature = "values-parse-ext") { 33 } else { 0 }
             + if cfg!(feature = "inline-parse-ext") { 3 } else { 0 }
             + if cfg!(feature = "computed-extras") { 8 } else { 0 }
-            + 2
+            + if cfg!(feature = "clip-geometry-box") { 2 } else { 0 }
     );
 }
 
