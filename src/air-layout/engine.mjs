@@ -165,6 +165,14 @@ const GP_PROPS = [
   'margin', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left',
 ];
 const GP_SINK_KEYS = GP_PROPS.map((prop) => 'gp:' + prop);
+const RE_HAS_NON_WS = /\S/;
+const DEFAULT_RECORD_KEYS = ['styleRecord', 'record', 'style'];
+function numEq(a, b) {
+  return a === b || (Number.isNaN(a) && Number.isNaN(b));
+}
+function compareTypedRefPair(a, b) {
+  return (a[0] - b[0]) || (a[1] - b[1]);
+}
 
 function styleFieldsParts(source, sink, depth) {
   if (source == null || depth > 3) return;
@@ -191,7 +199,7 @@ function styleFieldsParts(source, sink, depth) {
       for (let i = 0; i < GP_PROPS.length; i++) {
         try {
           const v = gp.call(source, GP_PROPS[i]);
-          if (typeof v === 'string' && v.trim()) sink.push(GP_SINK_KEYS[i], v);
+          if (typeof v === 'string' && RE_HAS_NON_WS.test(v)) sink.push(GP_SINK_KEYS[i], v);
         } catch (_e) { /* ignore */ }
       }
     }
@@ -491,9 +499,8 @@ export function createLayoutEngine(options = {}) {
     return null;
   }
   function defaultRecordOf(node) {
-    const keys = ['styleRecord', 'record', 'style'];
-    for (let i = 0; i < keys.length; i++) {
-      const cand = safeGet(node, keys[i]);
+    for (let i = 0; i < DEFAULT_RECORD_KEYS.length; i++) {
+      const cand = safeGet(node, DEFAULT_RECORD_KEYS[i]);
       if (isStyleRecordLike(cand)) return cand;
     }
     return null;
@@ -811,7 +818,8 @@ export function createLayoutEngine(options = {}) {
     const rfs = rootFontSizeOf(co);
     const tod = textOverflowDefaultOf(co);
     const fontAssetSig = fontAssetSigOf(co);
-    const hookFns = hookSources.map((name) => effectiveHook(co, name));
+    const hookFns = new Array(hookSources.length);
+    for (let h = 0; h < hookSources.length; h++) hookFns[h] = effectiveHook(co, hookSources[h]);
 
     // Capture live values into immutable snapshots (numbers/strings/arrays)
     // so later in-place mutations never mutate the cached snapshot itself.
@@ -846,7 +854,7 @@ export function createLayoutEngine(options = {}) {
         }
       }
     }
-    typedRefs.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+    typedRefs.sort(compareTypedRefPair);
     const sideTablesV2 = sideTablesV2Of(co);
     const typedVals = typedSideEntries(sideTablesV2, typedRefs);
 
@@ -872,7 +880,6 @@ export function createLayoutEngine(options = {}) {
   function canReuse(cached, fresh) {
     if (!cached || !fresh || cached.rootNode !== fresh.rootNode) return false;
     if (!cached.vp || !fresh.vp) return false;
-    const numEq = (a, b) => a === b || (Number.isNaN(a) && Number.isNaN(b));
     if (!numEq(cached.vp.width, fresh.vp.width) || !numEq(cached.vp.height, fresh.vp.height)) return false;
     if (!numEq(cached.vp.scrollX, fresh.vp.scrollX) || !numEq(cached.vp.scrollY, fresh.vp.scrollY)) return false;
     if (!numEq(cached.vp.dpr, fresh.vp.dpr)) return false;
