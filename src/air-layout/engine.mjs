@@ -261,7 +261,7 @@ export function createWasmLayoutAdapter(options = {}) {
  *   - `layoutSticky(rootNode, options)` → 仅返回本次布局的 `sticky` Map（等价于 `layoutTree(...).sticky`，M845）
  *   - `getLayoutBox(node)` / `layoutOf(node)` → 最近一次成功布局的盒（未布局返回 `null`）；`layoutBoxes()` → 新鲜 `Map<node, LayoutBox>` 快照（key 集合与最近一次 `result.nodes` 完全一致）。查找顺序：先按对象身份直接命中 `result.nodes`（两个活对象共享同一 `nodeId` 也绝不混淆）；若实参是节点形态对象（带 `nodeType`/`tag`/`children`/`record`/`style` 等）但未在 `result.nodes` 中，返回 `null`（已脱离当前树或从未参与本趟布局的节点绝不顶替同 `nodeId` 的其他节点）；纯 `nodeId` 标识（整数实参或裸 `{ nodeId }` 对象）在当前 pass 内 `nodeId` 唯一时解析到对应节点（`nodeId` 重复时返回 `null`）。别名对象与历史节点不会混入 `layoutBoxes()` 的 key。
  *   - `invalidateCache()`：清缓存并回退到「未布局」状态（`getLayoutBox` 返回 `null`、`layoutBoxes()` 为空 Map），下次 `layoutTree` 必定重跑。
- *   - 结果缓存（M1044，S6-5d v2-only）：同根、同 viewport 尺寸、同 `rootFontSize`/`textOverflow` 默认值、相同节点拓扑且全部输入快照未变时，`layoutTree` 直接返回缓存结果（同一 `result`/`nodes`/`box` 引用稳定，`layoutPasses` 不增长，`cacheHits` 计数）。快照覆盖全部 128 字 StyleRecord v2 行（`getStyleRecordV2` hook / 节点 `styleRecordV2` 戳记，`ArrayBuffer`/`{buffer}`/TypedArray/`{buffer,f32,u32}` 统一视图读取；80 字 v1 记录不参与布局输入，也不被转换）、文本（`text`/`textContent`/`data`/`nodeValue`）、布局引擎读取的 style 字符串/简写/数组字段（含 `marginLeft` 等 camelCase 与数组简写）、`pseudoMarginAuto` 等旁路字段、SVG viewBox/尺寸与表格 span 属性、v2 ref 字（108..119）引用的类型化侧表条目值快照（`getStyleRecordV2SideTables` / `sideTablesV2`）。各 hook 在 miss 布局时按 `rust` 引擎**实际发起的调用**录制参数与返回值：effective hook 函数引用不变时不重放（同函数闭包内部状态变化请传 `dirtyNodes`）；函数引用变化（如 assembly/runtime 每趟新建的包装闭包）时只重放已录制调用，返回值一致才命中（因此不会多调用原本不会触发的 hook，也不改变伪元素启用门等契约）。非空 `dirtyNodes`（数组/Set/Map 等）或 `invalidateCache()` 强制重跑。注意：`measureTextRun` 内部闭包状态变化无法被缓存感知——宿主应传 `dirtyNodes` 强制失效。
+ *   - 结果缓存（M1044，S6-5d v2-only）：同根、同 viewport 尺寸、同 `rootFontSize`/`textOverflow` 默认值、相同节点拓扑且全部输入快照未变时，`layoutTree` 直接返回缓存结果（同一 `result`/`nodes`/`box` 引用稳定，`layoutPasses` 不增长，`cacheHits` 计数）。快照覆盖每个节点的有效 `scrollLeft`/`scrollTop`（公共 getter 优先、`_scrollLeft`/`_scrollTop` 兜底，M831：元素滚动平移后盒子与 sticky 结果，故滚动变更必须 miss 缓存）、全部 128 字 StyleRecord v2 行（`getStyleRecordV2` hook / 节点 `styleRecordV2` 戳记，`ArrayBuffer`/`{buffer}`/TypedArray/`{buffer,f32,u32}` 统一视图读取；80 字 v1 记录不参与布局输入，也不被转换）、文本（`text`/`textContent`/`data`/`nodeValue`）、布局引擎读取的 style 字符串/简写/数组字段（含 `marginLeft` 等 camelCase 与数组简写）、`pseudoMarginAuto` 等旁路字段、SVG viewBox/尺寸与表格 span 属性、v2 ref 字（108..119）引用的类型化侧表条目值快照（`getStyleRecordV2SideTables` / `sideTablesV2`）。各 hook 在 miss 布局时按 `rust` 引擎**实际发起的调用**录制参数与返回值：effective hook 函数引用不变时不重放（同函数闭包内部状态变化请传 `dirtyNodes`）；函数引用变化（如 assembly/runtime 每趟新建的包装闭包）时只重放已录制调用，返回值一致才命中（因此不会多调用原本不会触发的 hook，也不改变伪元素启用门等契约）。非空 `dirtyNodes`（数组/Set/Map 等）或 `invalidateCache()` 强制重跑。注意：`measureTextRun` 内部闭包状态变化无法被缓存感知——宿主应传 `dirtyNodes` 强制失效。
  *   - `getStats()` → `{ nodeCount, measuredTextNodes, layoutPasses, cacheHits, cacheMisses, dirtyForced }`（`layoutPasses` 为底层 Rust 引擎真实布局趟数，缓存命中不增长）
  *   - `resetStats()`（清零统计计数，不清布局缓存；`invalidateCache()` 才清缓存）
  *   - `getCapabilities()` → 转发 `rust-layout` 的 `{ engine, source, wasm }` 能力报告
@@ -869,6 +869,7 @@ export function createLayoutEngine(options = {}) {
     const texts = new Array(n);
     const fields = new Array(n);
     const childShapes = new Array(n);
+    const scrolls = new Float64Array(n * 2);
     // StyleRecord v2 fingerprints: [carried/hooked, stamped] per node, 128
     // words each; plus the set of referenced typed side-table rows (kind, ref).
     const v2Words = new Uint32Array(n * 2 * V2_WORDS);
@@ -886,6 +887,8 @@ export function createLayoutEngine(options = {}) {
       fields[i] = parts;
       const kids = childListOf(node);
       childShapes[i] = kids ? kids.length : -1;
+      scrolls[i * 2] = elementScrollOffsetOf(node, 'scrollLeft', '_scrollLeft');
+      scrolls[i * 2 + 1] = elementScrollOffsetOf(node, 'scrollTop', '_scrollTop');
       v2RecordFor(node, v2Getter, rec, pair, probe);
       for (let s = 0; s < 2; s++) {
         const slot = i * 2 + s;
@@ -910,7 +913,7 @@ export function createLayoutEngine(options = {}) {
     const pseudoEnabled = typeof hookFns[PSEUDO_STYLE_IDX] === 'function'
       || typeof hookFns[PSEUDO_BOX_IDX] === 'function';
 
-    return { rootNode, vp, meas, rfs, tod, fontAssetSig, pseudoEnabled, nodes, texts, fields, childShapes, hookFnIds: hookFns, v2Words, v2Ok, typedRefs, typedVals, sideTablesV2Fn: effectiveHook(co, 'getStyleRecordV2SideTables'), sideTablesV2Ref: sideTablesV2 };
+    return { rootNode, vp, meas, rfs, tod, fontAssetSig, pseudoEnabled, nodes, texts, fields, childShapes, scrolls, hookFnIds: hookFns, v2Words, v2Ok, typedRefs, typedVals, sideTablesV2Fn: effectiveHook(co, 'getStyleRecordV2SideTables'), sideTablesV2Ref: sideTablesV2 };
   }
 
   function dirtyHinted(callOptions) {
@@ -937,6 +940,8 @@ export function createLayoutEngine(options = {}) {
     // text edits); StyleRecord v2 words are compared below.
     for (let i = 0; i < n; i++) {
       if (cached.nodes[i] !== fresh.nodes[i]) return false;
+      if (cached.scrolls[i * 2] !== fresh.scrolls[i * 2]) return false;
+      if (cached.scrolls[i * 2 + 1] !== fresh.scrolls[i * 2 + 1]) return false;
       if (cached.childShapes[i] !== fresh.childShapes[i]) return false;
       if (cached.texts[i] !== fresh.texts[i]) return false;
     }
@@ -997,6 +1002,18 @@ export function createLayoutEngine(options = {}) {
     return true;
   }
 
+  // Element scroll offsets are layout inputs (rust-layout's element-scroll
+  // post-pass shifts descendant boxes and re-solves sticky children against
+  // the scroller padding box), so a programmatic or wheel scrollTop/scrollLeft
+  // write must miss the result cache. Reads the public DOM getter first and
+  // falls back to the backing `_scrollTop`/`_scrollLeft` fields.
+  function elementScrollOffsetOf(node, prop, fallback) {
+    let v = safeGet(node, prop);
+    if (v === undefined || v === null) v = safeGet(node, fallback);
+    const num = Number(v);
+    return Number.isFinite(num) ? num : 0;
+  }
+
   // Allocation-free cache-hit preflight: mirrors captureSnapshot + canReuse
   // field for field, but compares the live tree straight against the cached
   // snapshot using reusable scratch instead of building fresh per-node
@@ -1041,11 +1058,15 @@ export function createLayoutEngine(options = {}) {
       if (kids) for (let i = kids.length - 1; i >= 0; i--) hitStack.push(kids[i]);
     }
     const cachedNodes = cached.nodes;
+    const cachedScrolls = cached.scrolls;
     const n = cachedNodes.length;
     if (hitNodes.length !== n) return false;
+    if (!cachedScrolls || cachedScrolls.length !== n * 2) return false;
     for (let i = 0; i < n; i++) {
       const node = hitNodes[i];
       if (cachedNodes[i] !== node) return false;
+      if (cachedScrolls[i * 2] !== elementScrollOffsetOf(node, 'scrollLeft', '_scrollLeft')) return false;
+      if (cachedScrolls[i * 2 + 1] !== elementScrollOffsetOf(node, 'scrollTop', '_scrollTop')) return false;
       const kids = childListOf(node);
       if (cached.childShapes[i] !== (kids ? kids.length : -1)) return false;
       const text = isTextLike(node) ? nodeTextOf(node) : '';

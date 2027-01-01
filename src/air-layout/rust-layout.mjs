@@ -2539,6 +2539,36 @@ function intersectClip(a, b) {
   return [x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0)];
 }
 
+// CSS Position 3 sticky axis shift in the scroller's local frame (mirrors the
+// kernel `resolve_sticky_axis_details` / `solve_sticky_tree`): staticStart and
+// staticStart+size are the static margin-box span, the scrollport sits at
+// `viewStart` (scroll=0) and is shifted by `scrollOffset`; the sticky view
+// rectangle is [viewStart + scrollOffset + startInset, viewStart + scrollOffset
+// + viewSize - endInset] and the shift is clamped to the containing block
+// `[cbStart, cbStart + cbSize]`. Returns the displacement to add to the static
+// margin-box start.
+function elementStickyAxisShift(staticStart, size, viewStart, viewSize, scrollOffset, cbStart, cbSize, startInset, endInset) {
+  if (startInset === null && endInset === null) return 0;
+  const start = startInset === null ? 0 : startInset;
+  const end = endInset === null ? 0 : endInset;
+  const viewportStart = viewStart + scrollOffset;
+  const viewportEnd = viewportStart + viewSize;
+  const stickyStart = viewportStart + start;
+  let stickyEnd = viewportEnd - end;
+  if (stickyEnd - stickyStart < size) stickyEnd = stickyStart + size;
+  let shift = 0;
+  if (startInset !== null && staticStart < stickyStart) shift = stickyStart - staticStart;
+  else if (endInset !== null && staticStart + size > stickyEnd) shift = stickyEnd - (staticStart + size);
+  if (shift > 0) {
+    const maxForward = Math.max(0, (cbStart + cbSize) - (staticStart + size));
+    if (maxForward < shift) shift = maxForward;
+  } else if (shift < 0) {
+    const maxBackward = Math.min(0, cbStart - staticStart);
+    if (shift < maxBackward) shift = maxBackward;
+  }
+  return shift === 0 ? 0 : shift;
+}
+
 function rectObj(x, y, w, h) {
   return { x, y, w, h };
 }
@@ -7270,8 +7300,8 @@ export function createRustLayout(options = {}) {
         const v = bitsF32(info.words[valueWord] >>> 0);
         return Number.isFinite(v) ? v : 0;
       };
-      const stickyInset = (off) => {
-        const v = outView.getFloat32(stickyPtr + off, true);
+      const stickyInset = (rowBase, off) => {
+        const v = outView.getFloat32(rowBase + off, true);
         if (!Number.isFinite(v) || v === STICKY_AUTO_INSET || v <= -3e38) return null;
         return v;
       };
@@ -7308,10 +7338,10 @@ export function createRustLayout(options = {}) {
           margins: { top: mTop, right: mRight, bottom: mBottom, left: mLeft },
           marginsDeclared: { top: mTop, right: mRight, bottom: mBottom, left: mLeft },
           insets: {
-            top: stickyInset(STICKY_OFF_INSET_TOP),
-            right: stickyInset(STICKY_OFF_INSET_RIGHT),
-            bottom: stickyInset(STICKY_OFF_INSET_BOTTOM),
-            left: stickyInset(STICKY_OFF_INSET_LEFT),
+            top: stickyInset(sb, STICKY_OFF_INSET_TOP),
+            right: stickyInset(sb, STICKY_OFF_INSET_RIGHT),
+            bottom: stickyInset(sb, STICKY_OFF_INSET_BOTTOM),
+            left: stickyInset(sb, STICKY_OFF_INSET_LEFT),
           },
           cbContentBox: cbRect,
           insetCbBox: cbRect,
@@ -7319,6 +7349,156 @@ export function createRustLayout(options = {}) {
           recordRange: [row, Math.max(row + 1, subtreeEnd)],
           flags: outView.getUint32(sb + STICKY_OFF_FLAGS, true),
         });
+      }
+    }
+
+    // 15b. Element scroll offsets: programmatic/wheel scrollTop/scrollLeft on
+    // an overflow-clipping element shifts descendant content (not the element's
+    // own border box) and re-solves sticky descendants against the scroller's
+    // padding box (CSS Position 3 / kernel `resolve_sticky_axis_details` local
+    // frame: static margin box vs [viewStart + scroll + inset, viewStart +
+    // scroll + viewSize - inset]). clipRect stays at the ancestor padding boxes
+    // (they do not move with the element's own scroll), so scrolled children
+    // remain clipped to the scroller box.
+    if (n > 1) {
+      const readScroll = (node, prop, fallback) => {
+        let v = safeGet(node, prop);
+        if (v === undefined || v === null) v = safeGet(node, fallback);
+        const num = Number(v);
+        return Number.isFinite(num) ? num : 0;
+      };
+      const scrollXByRow = new Float64Array(n);
+      const scrollYByRow = new Float64Array(n);
+      let anyScrolled = false;
+      for (let row = 0; row < n; row += 1) {
+        const info = meta[row];
+        if (!info || isTextRows[row] || hidden[row] || !info.clipsOverflow) continue;
+        const sx = readScroll(nodes[row], 'scrollLeft', '_scrollLeft');
+        const sy = readScroll(nodes[row], 'scrollTop', '_scrollTop');
+        if (sx !== 0 || sy !== 0) {
+          scrollXByRow[row] = sx;
+          scrollYByRow[row] = sy;
+          anyScrolled = true;
+        }
+      }
+      if (anyScrolled) {
+        const subEnd = new Int32Array(n);
+        for (let row = 0; row < n; row += 1) subEnd[row] = row + 1;
+        for (let row = n - 1; row >= 0; row -= 1) {
+          const p = parentRows[row];
+          if (p >= 0 && subEnd[row] > subEnd[p]) subEnd[p] = subEnd[row];
+        }
+        const stickyMetaByRow = new Array(n).fill(null);
+        for (const [, stickyMeta] of stickyMap) {
+          if (!stickyMeta || !Array.isArray(stickyMeta.recordRange)) continue;
+          const row = stickyMeta.recordRange[0];
+          if (row >= 0 && row < n) stickyMetaByRow[row] = stickyMeta;
+        }
+        const shiftX = new Float64Array(n);
+        const shiftY = new Float64Array(n);
+        const contentX = new Float64Array(n);
+        const contentY = new Float64Array(n);
+        const stickyX = new Float64Array(n);
+        const stickyY = new Float64Array(n);
+        const fixedFlags = new Uint8Array(n);
+        const scrollerExtent = (scrollerRow) => {
+          const sBox = boxByRow[scrollerRow];
+          let bottom = sBox ? sBox.y + sBox.h : 0;
+          let right = sBox ? sBox.x + sBox.w : 0;
+          const end = subEnd[scrollerRow];
+          for (let r = scrollerRow + 1; r < end; r += 1) {
+            const b = boxByRow[r];
+            if (!b || fixedFlags[r] || hidden[r]) continue;
+            if (b.y + b.h > bottom) bottom = b.y + b.h;
+            if (b.x + b.w > right) right = b.x + b.w;
+          }
+          return { bottom, right };
+        };
+        for (let row = 0; row < n; row += 1) {
+          const info = meta[row];
+          const p = parentRows[row];
+          fixedFlags[row] = info && info.fixed ? 1 : (p >= 0 ? fixedFlags[p] : 0);
+          if (!fixedFlags[row] && p >= 0) {
+            const pInfo = meta[p];
+            const pScrollX = pInfo && !isTextRows[p] && !pInfo.fixed && pInfo.clipsOverflow ? -scrollXByRow[p] : 0;
+            const pScrollY = pInfo && !isTextRows[p] && !pInfo.fixed && pInfo.clipsOverflow ? -scrollYByRow[p] : 0;
+            contentX[row] = contentX[p] + pScrollX;
+            contentY[row] = contentY[p] + pScrollY;
+            stickyX[row] = stickyX[p];
+            stickyY[row] = stickyY[p];
+          }
+          const stickyMeta = stickyMetaByRow[row];
+          if (!stickyMeta || fixedFlags[row]) {
+            shiftX[row] = fixedFlags[row] ? 0 : contentX[row] + stickyX[row];
+            shiftY[row] = fixedFlags[row] ? 0 : contentY[row] + stickyY[row];
+            continue;
+          }
+          let anc = p;
+          let scrollerRow = -1;
+          while (anc >= 0) {
+            const aInfo = meta[anc];
+            if (aInfo && !isTextRows[anc] && aInfo.clipsOverflow && !hidden[anc]) { scrollerRow = anc; break; }
+            anc = parentRows[anc];
+          }
+          const sInfo = scrollerRow >= 0 ? meta[scrollerRow] : null;
+          const sBox = scrollerRow >= 0 ? boxByRow[scrollerRow] : null;
+          if (scrollerRow >= 0 && sInfo && sBox && stickyMeta.box) {
+            const box = stickyMeta.box;
+            const margins = stickyMeta.margins || { top: 0, right: 0, bottom: 0, left: 0 };
+            const insets = stickyMeta.insets || { top: null, right: null, bottom: null, left: null };
+            const cbRaw = stickyMeta.cbContentBox;
+            const cb = cbRaw
+              ? { x: cbRaw.x, y: cbRaw.y, w: cbRaw.w, h: cbRaw.h }
+              : { x: sBox.x, y: sBox.y, w: sBox.w, h: sBox.h };
+            // A direct child of the scroller is constrained by the scroller's
+            // scrollable content box, not its clipped 100%-height box.
+            if (p === scrollerRow) {
+              const ext = scrollerExtent(scrollerRow);
+              if (ext.bottom - cb.y > cb.h) cb.h = ext.bottom - cb.y;
+              if (ext.right - cb.x > cb.w) cb.w = ext.right - cb.x;
+            }
+            const viewX = sBox.x + sInfo.borderLeft;
+            const viewY = sBox.y + sInfo.borderTop;
+            const viewW = Math.max(0, sBox.w - sInfo.borderLeft - sInfo.borderRight);
+            const viewH = Math.max(0, sBox.h - sInfo.borderTop - sInfo.borderBottom);
+            const sx = scrollXByRow[scrollerRow];
+            const sy = scrollYByRow[scrollerRow];
+            stickyX[row] += elementStickyAxisShift(
+              box.x - margins.left, box.w + margins.left + margins.right,
+              viewX, viewW, sx, cb.x, cb.w, insets.left, insets.right,
+            );
+            stickyY[row] += elementStickyAxisShift(
+              box.y - margins.top, box.h + margins.top + margins.bottom,
+              viewY, viewH, sy, cb.y, cb.h, insets.top, insets.bottom,
+            );
+          }
+          shiftX[row] = contentX[row] + stickyX[row];
+          shiftY[row] = contentY[row] + stickyY[row];
+        }
+        for (let row = 0; row < n; row += 1) {
+          const dx = shiftX[row];
+          const dy = shiftY[row];
+          if (dx === 0 && dy === 0) continue;
+          const shiftBox = (box) => {
+            if (!box) return;
+            box.x += dx;
+            box.y += dy;
+            if (Number.isFinite(box.contentX)) box.contentX += dx;
+            if (Number.isFinite(box.contentY)) box.contentY += dy;
+            if (Array.isArray(box.lines)) {
+              for (let li = 0; li < box.lines.length; li += 1) {
+                const line = box.lines[li];
+                if (!line || typeof line !== 'object') continue;
+                line.x += dx;
+                line.y += dy;
+              }
+            }
+          };
+          shiftBox(boxByRow[row]);
+          for (let i = 0; i < pseudoEntries.length; i += 1) {
+            if (pseudoEntries[i].originRow === row) shiftBox(pseudoEntries[i].box);
+          }
+        }
       }
     }
 

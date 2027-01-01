@@ -4654,9 +4654,21 @@ export class VElement extends VNode {
   get scrollWidth() { return Math.max(this.clientWidth, Math.round(this.getBoundingClientRect().width)); }
   get scrollHeight() { return Math.max(this.clientHeight, Math.round(this.getBoundingClientRect().height)); }
   get scrollLeft() { return this._scrollLeft; }
-  set scrollLeft(v) { const n = Number(v); this._scrollLeft = Number.isFinite(n) ? n : 0; }
+  set scrollLeft(v) {
+    const n = Number(v);
+    const next = Number.isFinite(n) ? n : 0;
+    if (next === this._scrollLeft) return;
+    this._scrollLeft = next;
+    this._enqueueDirty(DIRTY.SUBTREE);
+  }
   get scrollTop() { return this._scrollTop; }
-  set scrollTop(v) { const n = Number(v); this._scrollTop = Number.isFinite(n) ? n : 0; }
+  set scrollTop(v) {
+    const n = Number(v);
+    const next = Number.isFinite(n) ? n : 0;
+    if (next === this._scrollTop) return;
+    this._scrollTop = next;
+    this._enqueueDirty(DIRTY.SUBTREE);
+  }
   // 焦点/点击
   // M842：程序化 focus()/blur() 同步 _pseudo 焦点三态（见文件头注）。祖先链
   // 与 air-input 的 elementChainOf 同口径（含自身、止于文档根元素）。
