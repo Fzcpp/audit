@@ -137,10 +137,18 @@ import { UNIT } from '../air-contracts/style-contract.mjs';
 import {
   STYLE_RECORD_V2_STRIDE_WORDS,
   STYLE_V2_KIND,
+  STYLE_V2_REV2_BLEND,
+  STYLE_V2_REV2_FLAG,
+  STYLE_V2_REV2_WORD,
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
 } from '../air-contracts/style-record-v2.mjs';
 import { STYLE_V2_PAINT_WORD } from '../air-contracts/style-side-tables-core.mjs';
+import {
+  SIDE_TABLE_REF_WORD,
+  SIDE_V2_FONT_STYLE,
+  SIDE_V2_FONT_VARIANT_NUMERIC_BITS,
+} from '../air-contracts/style-side-tables-core.mjs';
 import { matchSelector } from '../air-style/selector.mjs';
 import { matchesMedia } from '../air-style/media-query.mjs';
 import {
@@ -2640,6 +2648,147 @@ export function formatRecordColor(rec) {
   return `rgba(${r}, ${g}, ${b}, ${fmtNum(a)})`;
 }
 
+// M241: StyleRecord v2 word decoders lifted into resolved presentation
+// values. Only kernel-emitted fields are decoded: display word 1
+// (STYLE_V2_ENUM.display), visibility paint word 87 (style-contract
+// VISIBILITY codes), pointer-events word 88 (POINTER_EVENTS codes),
+// font-size words 75/76 (px scalar), letter-spacing paint word 105 (px),
+// font-weight paint word 106, plus the rev2 word-126 packed flags
+// (mix-blend-mode bits 0..4, text-decoration bits 7..8). Default/initial
+// values yield no presentation value so the standalone viewer's own
+// initial value already matches.
+const V2_DISPLAY_KEYWORD_BY_CODE = Object.freeze([
+  '', 'none', 'block', 'inline', 'inline-block', 'flex', 'inline-flex',
+  'grid', 'inline-grid', 'table', 'list-item', 'contents', 'inline-table',
+  'table-cell', 'flow-root',
+]);
+const V2_VISIBILITY_KEYWORD_BY_CODE = Object.freeze(['visible', 'hidden', 'collapse']);
+const V2_POINTER_EVENTS_KEYWORD_BY_CODE = Object.freeze(['auto', 'none']);
+const V2_BLEND_KEYWORD_BY_CODE = Object.freeze([
+  'normal', 'multiply', 'screen', 'overlay', 'darken', 'lighten',
+  'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference',
+  'exclusion', 'hue', 'saturation', 'color', 'luminosity',
+]);
+const V2_FONT_STYLE_KEYWORD_BY_CODE = Object.freeze({
+  [SIDE_V2_FONT_STYLE.normal]: 'normal',
+  [SIDE_V2_FONT_STYLE.italic]: 'italic',
+  [SIDE_V2_FONT_STYLE.oblique]: 'oblique',
+});
+const V2_FONT_VARIANT_NUMERIC_BITS = Object.freeze([
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.liningNums, 'lining-nums'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.oldstyleNums, 'oldstyle-nums'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.proportionalNums, 'proportional-nums'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.tabularNums, 'tabular-nums'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.diagonalFractions, 'diagonal-fractions'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.stackedFractions, 'stacked-fractions'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.ordinal, 'ordinal'],
+  [SIDE_V2_FONT_VARIANT_NUMERIC_BITS.slashedZero, 'slashed-zero'],
+]);
+const V2_FONT_SIZE_DEFAULT_PX = 16;
+const V2_FONT_WEIGHT_DEFAULT = 400;
+
+// Shared with serialize.mjs through the global symbol registry: svg-query's
+// export surface is pinned by the M583 leaf-import contract, so the carrier
+// flag travels on the resolved object without adding an export.
+const RECORD_VISIBILITY = Symbol.for('airSvgRecordVisibility');
+
+function v2DisplayKeywordOf(words) {
+  const code = words[STYLE_V2_WORD.DISPLAY] >>> 0;
+  return code < V2_DISPLAY_KEYWORD_BY_CODE.length ? V2_DISPLAY_KEYWORD_BY_CODE[code] : '';
+}
+
+function v2VisibilityKeywordOf(words) {
+  const code = words[STYLE_V2_PAINT_WORD.VISIBILITY] >>> 0;
+  return code < V2_VISIBILITY_KEYWORD_BY_CODE.length ? V2_VISIBILITY_KEYWORD_BY_CODE[code] : '';
+}
+
+function v2PointerEventsKeywordOf(words) {
+  const code = words[STYLE_V2_PAINT_WORD.POINTER_EVENTS] >>> 0;
+  return code < V2_POINTER_EVENTS_KEYWORD_BY_CODE.length ? V2_POINTER_EVENTS_KEYWORD_BY_CODE[code] : '';
+}
+
+function v2FontSizePxOf(words) {
+  if ((words[STYLE_V2_WORD.FONT_SIZE_KIND] >>> 0) !== STYLE_V2_KIND.scalar.value) return null;
+  const value = readV2F32Word(words, STYLE_V2_WORD.FONT_SIZE_VALUE);
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function v2TextDecorationOf(words) {
+  const flags = words[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] >>> 0;
+  const bits = (flags >>> STYLE_V2_REV2_FLAG.TEXT_DECORATION_SHIFT) & STYLE_V2_REV2_FLAG.TEXT_DECORATION_MASK;
+  if (bits === 0) return '';
+  const out = [];
+  if ((bits & 1) !== 0) out.push('underline');
+  if ((bits & 2) !== 0) out.push('line-through');
+  return out.join(' ');
+}
+
+function v2MixBlendModeOf(words) {
+  const flags = words[STYLE_V2_REV2_WORD.EXTRAS_FLAGS] >>> 0;
+  const code = (flags >>> STYLE_V2_REV2_FLAG.MIX_BLEND_SHIFT) & STYLE_V2_REV2_FLAG.MIX_BLEND_MASK;
+  if (code === 0 || code >= V2_BLEND_KEYWORD_BY_CODE.length) return '';
+  return V2_BLEND_KEYWORD_BY_CODE[code];
+}
+
+function liftV2RecordWords(words, out) {
+  if (v2DisplayKeywordOf(words) === 'none') out.display = 'none';
+  const visibility = v2VisibilityKeywordOf(words);
+  if (visibility === 'hidden' || visibility === 'collapse') out.visibility = visibility;
+  out[RECORD_VISIBILITY] = visibility;
+  const pointerEvents = v2PointerEventsKeywordOf(words);
+  if (pointerEvents === 'none') out['pointer-events'] = 'none';
+  const fontSize = v2FontSizePxOf(words);
+  if (fontSize !== null && Math.abs(fontSize - V2_FONT_SIZE_DEFAULT_PX) > 1e-6) {
+    out['font-size'] = `${fmtNum(fontSize)}px`;
+  }
+  const letterSpacing = readV2F32Word(words, STYLE_V2_PAINT_WORD.LETTER_SPACING);
+  if (Number.isFinite(letterSpacing) && letterSpacing !== 0) {
+    out['letter-spacing'] = `${fmtNum(letterSpacing)}px`;
+  }
+  const fontWeight = readV2F32Word(words, STYLE_V2_PAINT_WORD.FONT_WEIGHT);
+  if (Number.isFinite(fontWeight) && fontWeight !== V2_FONT_WEIGHT_DEFAULT) {
+    out['font-weight'] = fmtNum(fontWeight);
+  }
+  const textDecoration = v2TextDecorationOf(words);
+  if (textDecoration !== '') out['text-decoration'] = textDecoration;
+  const mixBlendMode = v2MixBlendModeOf(words);
+  if (mixBlendMode !== '') out['mix-blend-mode'] = mixBlendMode;
+}
+
+// M241: side-record fields the v2 row addresses through its textExtras ref
+// word (117). Only values actually interned by the kernel are read: the
+// font-family string pool entry, the font-style enum code and the
+// font-variant-numeric bit mask. Returns null when the row has no textExtras
+// entry or the tables container lacks the referenced row.
+function v2SideRecordFieldsOf(words, tables) {
+  if (!words || !tables || typeof tables !== 'object') return null;
+  const extrasId = words[SIDE_TABLE_REF_WORD.textExtras] >>> 0;
+  if (extrasId === 0) return null;
+  const extrasRows = tables.textExtras;
+  if (!Array.isArray(extrasRows)) return null;
+  const extras = extrasRows[extrasId - 1];
+  if (!extras || typeof extras !== 'object') return null;
+  const out = {};
+  const familyId = extras.fontFamilyId;
+  if (Number.isInteger(familyId) && familyId > 0) {
+    const pool = tables.fontFamilies;
+    if (Array.isArray(pool)) {
+      const family = pool[familyId - 1];
+      if (typeof family === 'string' && family !== '') out['font-family'] = family;
+    }
+  }
+  const fontStyle = V2_FONT_STYLE_KEYWORD_BY_CODE[extras.fontStyle >>> 0];
+  if (fontStyle === 'italic' || fontStyle === 'oblique') out['font-style'] = fontStyle;  const numericMask = extras.fontVariantNumericMask >>> 0;
+  if ((numericMask & ~SIDE_V2_FONT_VARIANT_NUMERIC_BITS.normal) !== 0) {
+    const keywords = [];
+    for (const [bit, keyword] of V2_FONT_VARIANT_NUMERIC_BITS) {
+      if ((numericMask & bit) !== 0) keywords.push(keyword);
+    }
+    if (keywords.length > 0) out['font-variant-numeric'] = keywords.join(' ');
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 // ES2018-safe Map -> plain object copy (M466).
 function mapToPlainObject(map) {
   const out = {};
@@ -2826,6 +2975,7 @@ export function normalizeResolved(raw) {
       op = readV2F32Word(v2Words, STYLE_V2_WORD.OPACITY_VALUE);
     }
     out.opacity = fmtNum(clamp01(Number.isFinite(op) ? op : 1));
+    liftV2RecordWords(v2Words, out);
     out[RECORD_NORMALIZED] = true;
     return out;
   }
@@ -3076,6 +3226,20 @@ export function resolveStyleFor(node, resolveStyle, knownInlineDecls) {
       ? styleRecordV2RowFromResolver(resolveStyle, node, raw)
       : raw;
     const base = normalizeResolved(baseInput);
+    // M241: the v2 row's textExtras side record (word 117) carries the
+    // interned font-family string, font-style code and font-variant-numeric
+    // bit mask. Read them only when the resolver exposes the kernel side
+    // tables; a resolver without them (plain Map/function) contributes none.
+    if (base && base[RECORD_NORMALIZED] && typeof resolveStyle.getStyleRecordV2SideTables === 'function') {
+      let sideTables = null;
+      try {
+        sideTables = resolveStyle.getStyleRecordV2SideTables();
+      } catch {
+        sideTables = null;
+      }
+      const sideFields = sideTables === null ? null : v2SideRecordFieldsOf(styleRecordV2WordsOf(baseInput), sideTables);
+      if (sideFields !== null) Object.assign(base, sideFields);
+    }
     const entry = readResolverEntry(resolveStyle, node);
     // M22 hot-path: one resolver-candidate walk serves both the resets
     // and direct-cascade passes (previously collectResolverCandidates ran
