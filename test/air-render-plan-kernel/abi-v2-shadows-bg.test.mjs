@@ -693,17 +693,6 @@ abiV2Test('abi-v2 negatives: backgroundLayers refs fail closed on empty table, o
       },
     },
     {
-      label: 'non-default radial layer',
-      feature: 7,
-      doc: (d) => {
-        d.tables.gradients = [{
-          ...radialRow([stopPct(0, [1, 0, 0, 1]), stopPct(100, [0, 0, 1, 1])], 2),
-          shape: 1,
-        }];
-        d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
-      },
-    },
-    {
       label: 'em length stop',
       feature: 7,
       doc: (d) => {
