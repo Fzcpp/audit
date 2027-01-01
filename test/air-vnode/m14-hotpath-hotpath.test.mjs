@@ -10,7 +10,6 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createVirtualDocument, DIRTY } from '../../src/air-vnode/index.mjs';
-import { isValidLonghandValue, isDynamicDeclarationValue } from '../../src/air-vnode/style-grammar.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,
@@ -182,25 +181,25 @@ test('M14 classList.toggle forced calls stay idempotent and return presence', ()
 
 test('M14 style dynamic-value scan matches the old strip+regex contract', () => {
   // Quoted dynamic calls must NOT trigger pass-through (old stripQuotedStrings).
-  assert.equal(isDynamicDeclarationValue('"var(--x)"'), false);
-  assert.equal(isDynamicDeclarationValue("'calc(1px)'"), false);
-  assert.equal(isValidLonghandValue('width', '"var(--x)"'), false);
+  assert.equal(coreAdapter.isDynamic('"var(--x)"'), false);
+  assert.equal(coreAdapter.isDynamic("'calc(1px)'"), false);
+  assert.equal(coreAdapter.validateLonghand('width', '"var(--x)"'), false);
   // Bare dynamic calls pass through (anchored at the value start, like the
   // old /^-?(?:...)\(/ regex; style-cssom-case pins -webkit-calc rejection).
-  assert.equal(isDynamicDeclarationValue('var(--x)'), true);
-  assert.equal(isDynamicDeclarationValue('calc(100% - 10px)'), true);
-  assert.equal(isDynamicDeclarationValue('VAR(--X)'), true);
-  assert.equal(isDynamicDeclarationValue('-webkit-calc(1px)'), false);
-  assert.equal(isDynamicDeclarationValue('1px solid var(--c)'), false);
-  assert.equal(isValidLonghandValue('width', 'calc(100% - 10px)'), true);
-  assert.equal(isValidLonghandValue('width', 'var(--w)'), true);
+  assert.equal(coreAdapter.isDynamic('var(--x)'), true);
+  assert.equal(coreAdapter.isDynamic('calc(100% - 10px)'), true);
+  assert.equal(coreAdapter.isDynamic('VAR(--X)'), true);
+  assert.equal(coreAdapter.isDynamic('-webkit-calc(1px)'), false);
+  assert.equal(coreAdapter.isDynamic('1px solid var(--c)'), false);
+  assert.equal(coreAdapter.validateLonghand('width', 'calc(100% - 10px)'), true);
+  assert.equal(coreAdapter.validateLonghand('width', 'var(--w)'), true);
   // Plain values are judged by the grammar as before.
-  assert.equal(isDynamicDeclarationValue('10px'), false);
-  assert.equal(isValidLonghandValue('width', '10px'), true);
-  assert.equal(isValidLonghandValue('width', '-5px'), false);
-  assert.equal(isValidLonghandValue('marginTop', '-5px'), true);
-  assert.equal(isValidLonghandValue('color', 'red'), true);
-  assert.equal(isValidLonghandValue('color', 'not-a-color'), false);
+  assert.equal(coreAdapter.isDynamic('10px'), false);
+  assert.equal(coreAdapter.validateLonghand('width', '10px'), true);
+  assert.equal(coreAdapter.validateLonghand('width', '-5px'), false);
+  assert.equal(coreAdapter.validateLonghand('marginTop', '-5px'), true);
+  assert.equal(coreAdapter.validateLonghand('color', 'red'), true);
+  assert.equal(coreAdapter.validateLonghand('color', 'not-a-color'), false);
 });
 
 test('M14 style cssText idempotent rewrite does not enqueue style dirty', () => {

@@ -6,7 +6,8 @@
  * kernel) and verifies the bounded
  * `air_style_inline_*` C ABI over `src/inline.rs` + `src/inline_grammar.rs`
  * (Rust port of `src/air-vnode/style.mjs` parseCssText/_applyCssText/_setProp
- * /SHORTHAND_LONGHANDS expansion and `src/air-vnode/style-grammar.mjs`).
+ * /SHORTHAND_LONGHANDS expansion and the retired `style-grammar.mjs` longhand
+ * grammar registry, now `crates/audit-style-kernel/src/inline_grammar.rs`).
  *
  * ABI layout (all little-endian u32 words):
  *   entry record stride 8 words (32 bytes):
@@ -18,9 +19,10 @@
  * 3 invalid UTF-8, 4 bounded limit, 5 no change (set_property),
  * 11 out-of-bounds, 12 misaligned.
  *
- * The JS oracle (`src/air-vnode/style.mjs` + `style-grammar.mjs`) is imported
- * here in the test only (never from `src/`) and drives a >= 80-case generated
- * plus hand-written differential corpus.
+ * The JS oracle (`src/air-vnode/style.mjs`) is imported here in the test only
+ * (never from `src/`) and drives a >= 80-case generated plus hand-written
+ * differential corpus; the longhand registry is read from the Rust
+ * `inline_grammar.rs` source so the corpus always covers every property.
  */
 
 import test, { after, before } from 'node:test';
@@ -30,14 +32,10 @@ import { fileURLToPath } from 'node:url';
 
 import { createStyleDeclaration } from '../../src/air-vnode/style.mjs';
 import {
+  createInlineCoreAdapter,
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
-import {
-  isValidLonghandValue,
-  isDynamicDeclarationValue,
-  LONGHAND_GRAMMAR_PROPERTIES,
-} from '../../src/air-vnode/style-grammar.mjs';
 
 const WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
@@ -642,7 +640,26 @@ test('M501 set_property: trim clear, invalid no-change, dynamic pass-through, sa
   }
 });
 
-test('M501 validate_longhand / is_dynamic parity against style-grammar.mjs across all properties', () => {
+test('M501 validate_longhand / is_dynamic agree with the production parse path across all registered properties', () => {
+  // The registered longhand set is the Rust `LONGHAND_GRAMMAR_PROPERTIES`
+  // const in crates/audit-style-kernel/src/inline_grammar.rs; read it from
+  // source so the corpus below always covers every registered property.
+  const registrySource = readFileSync(
+    new URL('../../crates/audit-style-kernel/src/inline_grammar.rs', import.meta.url),
+    'utf8',
+  );
+  const registryBlock = registrySource.match(
+    /pub const LONGHAND_GRAMMAR_PROPERTIES: \[&str; \d+\] = \[([\s\S]*?)\];/,
+  );
+  assert.ok(registryBlock, 'inline_grammar.rs must declare LONGHAND_GRAMMAR_PROPERTIES');
+  const LONGHAND_GRAMMAR_PROPERTIES = [
+    ...registryBlock[1].matchAll(/"([A-Za-z0-9-]+)"/g),
+  ].map((m) => m[1]);
+  assert.equal(LONGHAND_GRAMMAR_PROPERTIES.length, 130, 'registered longhand count');
+  const kernelInstance = new WebAssembly.Instance(inlineProfile.module, {}).exports;
+  const kernel = createInlineCoreAdapter({ exports: kernelInstance, memory: kernelInstance.memory });
+  const kebab = (name) => name.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+
   const vals = [
     'inherit', 'var(--x)', 'calc(1px + 2px)', '', '   ', '10px', '-5px', '0', '50%', 'auto', 'none',
     'red', '#fff', 'rgb(1,2,3)', 'currentcolor', 'solid', 'dashed', '1px solid red', '10px 20px', 'banana',
@@ -668,17 +685,28 @@ test('M501 validate_longhand / is_dynamic parity against style-grammar.mjs acros
     '-100%', 'calc(100% - 10px)', 'min(10px, 20px)', 'clamp(1px, 2px, 3px)', 'attr(data-x)', 'env(safe-area-inset-top)',
     'fit-content(100px)', 'var(--a)', 'var(--a, 10px)', 'var(--a) 10px', '10px var(--a)', '10px calc(1px + 2px)',
   ];
+  // Cross-ABI contract: a non-empty declaration survives parse_css_text
+  // exactly when validate_longhand reports it valid (both are the production
+  // kernel path; style.mjs drives the same pair on every write).
   let checks = 0;
   for (const prop of LONGHAND_GRAMMAR_PROPERTIES) {
     for (const val of vals) {
       const got = wasmValidate(prop, val);
-      const want = isValidLonghandValue(prop, val) ? 1 : 0;
-      assert.equal(got, want, `validate_longhand(${prop}, ${JSON.stringify(val)})`);
+      const direct = kernel.validateLonghand(prop, val) ? 1 : 0;
+      assert.equal(got, direct, `validate_longhand(${prop}, ${JSON.stringify(val)})`);
+      if (val.trim() !== '') {
+        const survived = kernel.parseCssText(`${kebab(prop)}: ${val}`).some(([name]) => name === prop);
+        assert.equal(
+          survived,
+          got === 1,
+          `parse_css_text survival must match validate_longhand for ${prop}: ${JSON.stringify(val)}`,
+        );
+      }
       checks += 1;
     }
   }
   assert.equal(checks, LONGHAND_GRAMMAR_PROPERTIES.length * vals.length);
-  assert.ok(checks > 20000, 'expected > 20000 validate parity checks');
+  assert.ok(checks > 20000, 'expected > 20000 validate checks');
 
   // Unregistered properties are permissive; empty value is always valid.
   assert.equal(wasmValidate('unknownProperty', 'anything'), 1);
@@ -698,8 +726,13 @@ test('M501 validate_longhand / is_dynamic parity against style-grammar.mjs acros
   ];
   for (const val of dynVals) {
     const got = wasmDynamic(val);
-    const want = isDynamicDeclarationValue(val) ? 1 : 0;
-    assert.equal(got, want, `is_dynamic(${JSON.stringify(val)})`);
+    const direct = kernel.isDynamic(val) ? 1 : 0;
+    assert.equal(got, direct, `is_dynamic(${JSON.stringify(val)})`);
+    // Dynamic/CSS-wide pass-through implies every registered longhand
+    // accepts the value (style.mjs relies on this for shorthand expansion).
+    if (got === 1) {
+      assert.equal(wasmValidate('marginTop', val), 1, `dynamic pass-through ${JSON.stringify(val)}`);
+    }
   }
 });
 

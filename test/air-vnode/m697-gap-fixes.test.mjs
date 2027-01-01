@@ -1,10 +1,11 @@
 /**
  * M697 gap fixes (follow-ups from the M689 report):
- * - C1 per-property longhand grammar registry (style-grammar.mjs) wired into
- *   setProperty/inline writes, cssText, style attributes and shorthand
- *   expansion; CSS-wide keywords and var()/env()/calc()/clamp()/min()/max()/
- *   attr()/fit-content() pass-through stay accepted; unknown/custom/complex
- *   deferred properties stay permissive.
+ * - C1 per-property longhand grammar registry (Rust `inline_grammar.rs`,
+ *   `LONGHAND_GRAMMAR_PROPERTIES`) wired into setProperty/inline writes,
+ *   cssText, style attributes and shorthand expansion through the inline
+ *   core adapter; CSS-wide keywords and var()/env()/calc()/clamp()/min()/
+ *   max()/attr()/fit-content() pass-through stay accepted; unknown/custom/
+ *   complex deferred properties stay permissive.
  * - External form="id" association now reaches formElementsOf, so
  *   form.elements/form.length/checkValidity/reportValidity/reset/requestSubmit
  *   include controls outside the form subtree (and exclude form="other").
@@ -24,10 +25,6 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createVirtualDocument, parseStyleTextToEntries } from '../../src/air-vnode/index.mjs';
-import {
-  isValidLonghandValue, hasLonghandGrammar, LONGHAND_GRAMMAR_PROPERTIES,
-  isDynamicDeclarationValue,
-} from '../../src/air-vnode/style-grammar.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,
@@ -244,18 +241,13 @@ test('longhand grammar: CSS-wide keywords and var/env/calc/min/max/attr pass-thr
   assert.equal(el.style.marginTop, 'env(safe-area-inset-top)');
   assert.equal(el.style.marginRight, 'calc(1px + 2px)');
   // dynamic text inside quotes does not smuggle invalid static values.
-  assert.equal(isValidLonghandValue('color', '"var(--x)"'), false);
-  // exported helper / registry sanity
-  assert.equal(isValidLonghandValue('width', '-5px'), false);
-  assert.equal(isValidLonghandValue('width', 'var(--w)'), true);
-  assert.equal(isValidLonghandValue('marginTop', ''), true);
-  assert.equal(hasLonghandGrammar('marginTop'), true);
-  assert.equal(hasLonghandGrammar('--custom'), false);
-  assert.ok(LONGHAND_GRAMMAR_PROPERTIES.includes('marginTop'));
-  assert.ok(LONGHAND_GRAMMAR_PROPERTIES.includes('transform'));
-  assert.ok(LONGHAND_GRAMMAR_PROPERTIES.includes('display'));
-  assert.equal(isValidLonghandValue('--custom', 'banana 10px'), true);
-  assert.equal(isValidLonghandValue('unknownProp', 'banana 10px'), true);
+  assert.equal(coreAdapter.validateLonghand('color', '"var(--x)"'), false);
+  // kernel grammar sanity for the registered/unregistered split
+  assert.equal(coreAdapter.validateLonghand('width', '-5px'), false);
+  assert.equal(coreAdapter.validateLonghand('width', 'var(--w)'), true);
+  assert.equal(coreAdapter.validateLonghand('marginTop', ''), true);
+  assert.equal(coreAdapter.validateLonghand('--custom', 'banana 10px'), true);
+  assert.equal(coreAdapter.validateLonghand('unknownProp', 'banana 10px'), true);
 });
 
 test('longhand grammar: shorthand expansion validates each longhand token and drops whole declaration', () => {
@@ -443,12 +435,12 @@ test('round-2 P2-1 regression: valid values the registry used to drop silently',
   el.style.display = 'inline flow list-item banana';
   assert.equal(el.style.display, 'block flow list-item');
   // helper export: wholesale dynamic pass-through detection.
-  assert.equal(isDynamicDeclarationValue('var(--x) banana'), true);
-  assert.equal(isDynamicDeclarationValue('calc(1px + 2px) -5px'), true);
-  assert.equal(isDynamicDeclarationValue('"var(--x)"'), false);
-  assert.equal(isDynamicDeclarationValue('10px 20px'), false);
-  assert.equal(isDynamicDeclarationValue('inherit'), true);
-  assert.equal(isDynamicDeclarationValue(''), false);
+  assert.equal(coreAdapter.isDynamic('var(--x) banana'), true);
+  assert.equal(coreAdapter.isDynamic('calc(1px + 2px) -5px'), true);
+  assert.equal(coreAdapter.isDynamic('"var(--x)"'), false);
+  assert.equal(coreAdapter.isDynamic('10px 20px'), false);
+  assert.equal(coreAdapter.isDynamic('inherit'), true);
+  assert.equal(coreAdapter.isDynamic(''), false);
 });
 
 test('round-2 P2-1 regression: shorthand wholesale dynamic pass-through aligns with longhands', () => {
@@ -481,6 +473,22 @@ test('round-2 P2-1 regression: shorthand wholesale dynamic pass-through aligns w
 });
 
 test('round-2 P2-1 regression: initial value of every registered property is accepted', () => {
+  // The registered longhand set is the Rust `LONGHAND_GRAMMAR_PROPERTIES`
+  // const in crates/audit-style-kernel/src/inline_grammar.rs; read it from
+  // source so the coverage assertion below still fails if a property is
+  // added without an initial value.
+  const registrySource = readFileSync(
+    new URL('../../crates/audit-style-kernel/src/inline_grammar.rs', import.meta.url),
+    'utf8',
+  );
+  const registryBlock = registrySource.match(
+    /pub const LONGHAND_GRAMMAR_PROPERTIES: \[&str; \d+\] = \[([\s\S]*?)\];/,
+  );
+  assert.ok(registryBlock, 'inline_grammar.rs must declare LONGHAND_GRAMMAR_PROPERTIES');
+  const LONGHAND_GRAMMAR_PROPERTIES = [
+    ...registryBlock[1].matchAll(/"([A-Za-z0-9-]+)"/g),
+  ].map((m) => m[1]);
+  assert.equal(LONGHAND_GRAMMAR_PROPERTIES.length, 130, 'registered longhand count');
   // CSS initial/inherited value per registered property (spec initial column;
   // lineHeight/fontWeight/letterSpacing/wordSpacing/columnGap are `normal`,
   // which is also their inherited keyword). Every entry must validate.
@@ -540,7 +548,7 @@ test('round-2 P2-1 regression: initial value of every registered property is acc
   for (const name of LONGHAND_GRAMMAR_PROPERTIES) {
     const initial = INITIAL_VALUES[name];
     assert.equal(
-      isValidLonghandValue(name, initial), true,
+      coreAdapter.validateLonghand(name, initial), true,
       `${name} initial value ${JSON.stringify(initial)} must validate`,
     );
     el.style.setProperty(name.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`), initial);

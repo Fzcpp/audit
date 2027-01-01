@@ -1,7 +1,8 @@
 // M858 + M240: table style side table (tableLayout / borderCollapse /
 // borderSpacing / captionSide / emptyCells) and background size/position
 // token validators, mirroring the real producers:
-// - air-vnode style-grammar.mjs keyword/length grammars + the
+// - air-vnode inline core adapter (`validateLonghand` over the Rust
+//   `air_style_inline_validate_longhand` longhand grammar) + the
 //   CSSStyleDeclaration longhand store (author strings kept verbatim);
 // - air-style value-core adapter (kernel parseLength grammar) for length tokens.
 // M240 retires the seven names from BOX_EXTRAS_FIELDS: the table record is
@@ -41,7 +42,6 @@ import {
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
-import { isValidLonghandValue } from '../../src/air-vnode/style-grammar.mjs';
 import {
   createValueCoreAdapter,
   getValueCoreAdapterProvider,
@@ -202,8 +202,8 @@ test('M858 table style record passes TABLE_STYLE_DEFAULT and closes shape in str
 });
 
 test('M858 real CSSStyleDeclaration longhand values validate on their side records (producer parity)', () => {
-  // The real producer of these strings today is air-vnode: the grammar
-  // accepts the value and the declaration block stores it verbatim.
+  // The real producer of these strings today is air-vnode: the kernel
+  // grammar accepts the value and the declaration block stores it verbatim.
   const good = [
     ['background-size', 'cover'],
     ['background-size', '100px 50%'],
@@ -232,14 +232,14 @@ test('M858 real CSSStyleDeclaration longhand values validate on their side recor
     ['captionSide', 'bottom', (v) => validateTableStyleRecord({ captionSide: v })],
     ['emptyCells', 'hide', (v) => validateTableStyleRecord({ emptyCells: v })],
   ]) {
-    assert.equal(isValidLonghandValue(prop, value), true, `grammar accepts ${prop}=${value}`);
+    assert.equal(inlineAdapter.validateLonghand(prop, value), true, `kernel grammar accepts ${prop}=${value}`);
     assert.equal(validate(value, { strict: true }).ok, true, `contract accepts ${prop}=${value}`);
     assert.equal(validateBoxExtrasRecord({ [prop]: value }, { strict: true }).ok, false, `BoxExtras rejects retired ${prop}`);
   }
-  // Grammar dynamic pass-through values stay valid contract tokens here too
-  // (calc forms above); grammar-rejected garbage stays rejected.
+  // Kernel dynamic pass-through values stay valid contract tokens here too
+  // (calc forms above); kernel-rejected garbage stays rejected.
   for (const bad of ['cover contain', 'auto auto']) {
-    assert.equal(isValidLonghandValue('backgroundSize', bad), bad === 'auto auto');
+    assert.equal(inlineAdapter.validateLonghand('backgroundSize', bad), bad === 'auto auto');
   }
   assert.equal(validateBackgroundSizeRecord('cover contain').ok, false);
   assert.equal(validateBackgroundPositionRecord('auto auto').ok, false);

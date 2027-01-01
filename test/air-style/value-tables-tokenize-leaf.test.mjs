@@ -8,24 +8,35 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import * as tables from '../../src/air-style/value-tables.mjs';
 import * as tokenize from '../../src/air-style/value-tokenize.mjs';
-import * as grammar from '../../src/air-vnode/style-grammar.mjs';
+import { createInlineCoreAdapter } from '../../src/air-vnode/inline-core-adapter.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(here, '..', '..');
 const read = (rel) => readFileSync(join(ROOT, rel), 'utf8').replace(/\r\n?/g, '\n');
+
+const CORE_WASM = readFileSync(
+  new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
+);
+const CORE_EXPORTS = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(CORE_WASM)),
+  {},
+).exports;
+const inlineAdapter = createInlineCoreAdapter({
+  exports: CORE_EXPORTS,
+  memory: CORE_EXPORTS.memory,
+});
 
 // Legacy JS value module filename built from parts so this test's own source
 // never carries the retired specifier; the leaf purity and grammar guards
 // below still assert it is absent from the shipped source.
 const LEGACY_VALUES_FILE = ['values', 'mjs'].join('.');
 
-const BASE_GRAMMAR_EXPORTS = ["LONGHAND_GRAMMAR_PROPERTIES","hasLonghandGrammar","isDynamicDeclarationValue","isValidLonghandValue"];
 const BASE_NAMED_COLORS = {"transparent":[0,0,0,0],"black":[0,0,0,1],"white":[255,255,255,1],"red":[255,0,0,1],"green":[0,128,0,1],"lime":[0,255,0,1],"blue":[0,0,255,1],"yellow":[255,255,0,1],"cyan":[0,255,255,1],"aqua":[0,255,255,1],"magenta":[255,0,255,1],"fuchsia":[255,0,255,1],"gray":[128,128,128,1],"grey":[128,128,128,1],"silver":[192,192,192,1],"maroon":[128,0,0,1],"olive":[128,128,0,1],"teal":[0,128,128,1],"navy":[0,0,128,1],"purple":[128,0,128,1],"orange":[255,165,0,1],"gold":[255,215,0,1],"pink":[255,192,203,1],"brown":[165,42,42,1],"indigo":[75,0,130,1],"violet":[238,130,238,1],"coral":[255,127,80,1],"tomato":[255,99,71,1],"crimson":[220,20,60,1],"darkgray":[169,169,169,1],"darkgrey":[169,169,169,1],"lightgray":[211,211,211,1],"lightgrey":[211,211,211,1],"dimgray":[105,105,105,1],"whitesmoke":[245,245,245,1],"beige":[245,245,220,1],"ivory":[255,255,240,1],"khaki":[240,230,140,1],"skyblue":[135,206,235,1],"steelblue":[70,130,180,1],"slategray":[112,128,144,1],"midnightblue":[25,25,112,1],"darkblue":[0,0,139,1],"darkgreen":[0,100,0,1],"darkred":[139,0,0,1],"darkorange":[255,140,0,1],"rebeccapurple":[102,51,153,1],"aliceblue":[240,248,255,1],"antiquewhite":[250,235,215,1],"aquamarine":[127,255,212,1],"azure":[240,255,255,1],"bisque":[255,228,196,1],"blanchedalmond":[255,235,205,1],"blueviolet":[138,43,226,1],"burlywood":[222,184,135,1],"cadetblue":[95,158,160,1],"chartreuse":[127,255,0,1],"chocolate":[210,105,30,1],"cornflowerblue":[100,149,237,1],"cornsilk":[255,248,220,1],"darkcyan":[0,139,139,1],"darkgoldenrod":[184,134,11,1],"darkkhaki":[189,183,107,1],"darkmagenta":[139,0,139,1],"darkolivegreen":[85,107,47,1],"darkorchid":[153,50,204,1],"darksalmon":[233,150,122,1],"darkseagreen":[143,188,143,1],"darkslateblue":[72,61,139,1],"darkslategray":[47,79,79,1],"darkslategrey":[47,79,79,1],"darkturquoise":[0,206,209,1],"darkviolet":[148,0,211,1],"deeppink":[255,20,147,1],"deepskyblue":[0,191,255,1],"dimgrey":[105,105,105,1],"dodgerblue":[30,144,255,1],"firebrick":[178,34,34,1],"floralwhite":[255,250,240,1],"forestgreen":[34,139,34,1],"gainsboro":[220,220,220,1],"ghostwhite":[248,248,255,1],"goldenrod":[218,165,32,1],"greenyellow":[173,255,47,1],"honeydew":[240,255,240,1],"hotpink":[255,105,180,1],"indianred":[205,92,92,1],"lavender":[230,230,250,1],"lavenderblush":[255,240,245,1],"lawngreen":[124,252,0,1],"lemonchiffon":[255,250,205,1],"lightblue":[173,216,230,1],"lightcoral":[240,128,128,1],"lightcyan":[224,255,255,1],"lightgoldenrodyellow":[250,250,210,1],"lightgreen":[144,238,144,1],"lightpink":[255,182,193,1],"lightsalmon":[255,160,122,1],"lightseagreen":[32,178,170,1],"lightskyblue":[135,206,250,1],"lightslategray":[119,136,153,1],"lightslategrey":[119,136,153,1],"lightsteelblue":[176,196,222,1],"lightyellow":[255,255,224,1],"limegreen":[50,205,50,1],"linen":[250,240,230,1],"mediumaquamarine":[102,205,170,1],"mediumblue":[0,0,205,1],"mediumorchid":[186,85,211,1],"mediumpurple":[147,112,219,1],"mediumseagreen":[60,179,113,1],"mediumslateblue":[123,104,238,1],"mediumspringgreen":[0,250,154,1],"mediumturquoise":[72,209,204,1],"mediumvioletred":[199,21,133,1],"mintcream":[245,255,250,1],"mistyrose":[255,228,225,1],"moccasin":[255,228,181,1],"navajowhite":[255,222,173,1],"oldlace":[253,245,230,1],"olivedrab":[107,142,35,1],"orangered":[255,69,0,1],"orchid":[218,112,214,1],"palegoldenrod":[238,232,170,1],"palegreen":[152,251,152,1],"paleturquoise":[175,238,238,1],"palevioletred":[219,112,147,1],"papayawhip":[255,239,213,1],"peachpuff":[255,218,185,1],"peru":[205,133,63,1],"plum":[221,160,221,1],"powderblue":[176,224,230,1],"rosybrown":[188,143,143,1],"royalblue":[65,105,225,1],"saddlebrown":[139,69,19,1],"salmon":[250,128,114,1],"sandybrown":[244,164,96,1],"seagreen":[46,139,87,1],"seashell":[255,245,238,1],"sienna":[160,82,45,1],"slateblue":[106,90,205,1],"slategrey":[112,128,144,1],"snow":[255,250,250,1],"springgreen":[0,255,127,1],"tan":[210,180,140,1],"thistle":[216,191,216,1],"turquoise":[64,224,208,1],"wheat":[245,222,179,1],"yellowgreen":[154,205,50,1]};
 const BASE_SYSTEM_COLORS = ["accentcolor","accentcolortext","activetext","buttonborder","buttonface","buttontext","canvas","canvastext","field","fieldtext","graytext","highlight","highlighttext","linktext","mark","marktext","selecteditem","selecteditemtext","visitedtext","activeborder","activecaption","appworkspace","background","buttonhighlight","buttonshadow","captiontext","inactiveborder","inactivecaption","inactivecaptiontext","infobackground","infotext","menu","menutext","scrollbar","threeddarkshadow","threedface","threedhighlight","threedlightshadow","threedshadow","window","windowframe","windowtext"];
 const BASE_COLOR_FUNCTION_NAMES = ["rgb","rgba","hsl","hsla","hwb","lab","lch","oklab","oklch","color","color-mix","light-dark","device-cmyk","contrast-color"];
@@ -119,16 +130,24 @@ test('VALTAB (b): color tables match the exact base snapshot and are frozen', ()
   }
 });
 
-test('VALTAB (c): unchanged grammar export keys, single canonical leaf copy', () => {
-  assert.deepEqual(Object.keys(grammar).sort(), BASE_GRAMMAR_EXPORTS);
-  assert.deepEqual(Object.keys(grammar).sort(), ['LONGHAND_GRAMMAR_PROPERTIES', 'hasLonghandGrammar', 'isDynamicDeclarationValue', 'isValidLonghandValue']);
+test('VALTAB (c): unchanged leaf export keys, single canonical leaf copy, retired JS grammar mirror gone', () => {
+  assert.equal(existsSync(join(ROOT, 'src', 'air-vnode', 'style-grammar.mjs')), false,
+    'src/air-vnode/style-grammar.mjs must stay deleted');
+  assert.deepEqual(Object.keys(tables).sort(), ['COLOR_FUNCTION_NAMES', 'NAMED_COLORS', 'SYSTEM_COLORS']);
+  assert.deepEqual(Object.keys(tokenize).sort(), ['splitTopLevel', 'splitValueTokens']);
 
-  const grammarSource = read('src/air-vnode/style-grammar.mjs');
-  assert.equal(grammarSource.includes(LEGACY_VALUES_FILE), false, 'style-grammar.mjs must have 0 legacy value module occurrences');
-  assert.equal([...grammarSource.matchAll(/from\s+['"][^'"]*value-tables\.mjs['"]/g)].length, 1, 'style-grammar.mjs imports value-tables.mjs exactly once');
-  assert.ok(/NAMED_COLORS as CANONICAL_NAMED_COLORS/.test(grammarSource));
-  assert.ok(/SYSTEM_COLORS as CANONICAL_SYSTEM_COLORS/.test(grammarSource));
-  assert.ok(/COLOR_FUNCTION_NAMES as CANONICAL_COLOR_FUNCTION_NAMES/.test(grammarSource));
+  // The Rust longhand grammar (crates/audit-style-kernel/src/inline_grammar.rs)
+  // is the single consumer of the canonical color table shape: it mirrors the
+  // same 149 / 42 / 14 counts and is the only source-side copy.
+  const grammarSource = read('crates/audit-style-kernel/src/inline_grammar.rs');
+  assert.equal(
+    new RegExp(`import\\s+[^;]*['"][^'"]*${LEGACY_VALUES_FILE.replace('.', '\\.')}['"]`).test(grammarSource),
+    false,
+    'inline_grammar.rs must not import the legacy value module',
+  );
+  assert.equal([...grammarSource.matchAll(/pub const NAMED_COLORS: \[&str; 149\]/g)].length, 1);
+  assert.equal([...grammarSource.matchAll(/pub const SYSTEM_COLORS: \[&str; 42\]/g)].length, 1);
+  assert.equal([...grammarSource.matchAll(/pub const COLOR_FUNCTION_NAMES: \[&str; 14\]/g)].length, 1);
 
   const tablesSource = read('src/air-style/value-tables.mjs');
   const tokenizeSource = read('src/air-style/value-tokenize.mjs');
@@ -276,32 +295,31 @@ test('VALTAB (d2): >=300 systematic + seeded random strings satisfy tokenizer sp
   }
 });
 
-test('VALTAB (e): style-grammar behavioral smoke via value-tables leaf', () => {
-  assert.equal(grammar.hasLonghandGrammar('color'), true);
-  assert.equal(grammar.isValidLonghandValue('color', 'rebeccapurple'), true);
-  assert.equal(grammar.isValidLonghandValue('color', 'red'), true);
-  assert.equal(grammar.isValidLonghandValue('color', 'notacolorxyz'), false);
-  assert.equal(grammar.isValidLonghandValue('backgroundColor', 'aliceblue'), true);
-  assert.equal(grammar.isValidLonghandValue('backgroundColor', 'notacolorxyz'), false);
+test('VALTAB (e): canonical color leaf drives the production inline kernel grammar', () => {
+  assert.equal(inlineAdapter.validateLonghand('color', 'rebeccapurple'), true);
+  assert.equal(inlineAdapter.validateLonghand('color', 'red'), true);
+  assert.equal(inlineAdapter.validateLonghand('color', 'notacolorxyz'), false);
+  assert.equal(inlineAdapter.validateLonghand('backgroundColor', 'aliceblue'), true);
+  assert.equal(inlineAdapter.validateLonghand('backgroundColor', 'notacolorxyz'), false);
 
-  assert.equal(grammar.isValidLonghandValue('color', 'canvas'), true);
-  assert.equal(grammar.isValidLonghandValue('color', 'Canvas'), true);
-  assert.equal(grammar.isValidLonghandValue('color', 'windowtext'), true);
-  assert.equal(grammar.isValidLonghandValue('color', 'buttonface'), true);
+  assert.equal(inlineAdapter.validateLonghand('color', 'canvas'), true);
+  assert.equal(inlineAdapter.validateLonghand('color', 'Canvas'), true);
+  assert.equal(inlineAdapter.validateLonghand('color', 'windowtext'), true);
+  assert.equal(inlineAdapter.validateLonghand('color', 'buttonface'), true);
 
-  assert.equal(grammar.isValidLonghandValue('color', 'rgb(1,2,3)'), true);
-  assert.equal(grammar.isValidLonghandValue('color', 'rgba(1, 2, 3, 0.5)'), true);
-  assert.equal(grammar.isValidLonghandValue('color', 'oklch(0.5 0.1 180)'), true);
-  assert.equal(grammar.isValidLonghandValue('color', 'light-dark(rgb(1,2,3), rgb(4,5,6))'), true);
-  assert.equal(grammar.isValidLonghandValue('color', 'device-cmyk(0 0 0 0)'), true);
-  assert.equal(grammar.isValidLonghandValue('color', 'contrast-color(rgb(1,2,3))'), true);
-  assert.equal(grammar.isValidLonghandValue('color', 'rgb(1,2,3'), false);
-  assert.equal(grammar.isValidLonghandValue('color', 'notafunction(1)'), false);
+  assert.equal(inlineAdapter.validateLonghand('color', 'rgb(1,2,3)'), true);
+  assert.equal(inlineAdapter.validateLonghand('color', 'rgba(1, 2, 3, 0.5)'), true);
+  assert.equal(inlineAdapter.validateLonghand('color', 'oklch(0.5 0.1 180)'), true);
+  assert.equal(inlineAdapter.validateLonghand('color', 'light-dark(rgb(1,2,3), rgb(4,5,6))'), true);
+  assert.equal(inlineAdapter.validateLonghand('color', 'device-cmyk(0 0 0 0)'), true);
+  assert.equal(inlineAdapter.validateLonghand('color', 'contrast-color(rgb(1,2,3))'), true);
+  assert.equal(inlineAdapter.validateLonghand('color', 'rgb(1,2,3'), false);
+  assert.equal(inlineAdapter.validateLonghand('color', 'notafunction(1)'), false);
 
-  assert.equal(grammar.isValidLonghandValue('color', 'transparent'), true);
-  assert.equal(grammar.isValidLonghandValue('color', 'currentcolor'), true);
-  assert.equal(grammar.isValidLonghandValue('color', '#ff0000'), true);
-  assert.equal(grammar.isValidLonghandValue('color', '#gg'), false);
-  assert.equal(grammar.isDynamicDeclarationValue('var(--x, 1px)'), true);
-  assert.equal(grammar.isDynamicDeclarationValue('rgb(1,2,3)'), false);
+  assert.equal(inlineAdapter.validateLonghand('color', 'transparent'), true);
+  assert.equal(inlineAdapter.validateLonghand('color', 'currentcolor'), true);
+  assert.equal(inlineAdapter.validateLonghand('color', '#ff0000'), true);
+  assert.equal(inlineAdapter.validateLonghand('color', '#gg'), false);
+  assert.equal(inlineAdapter.isDynamic('var(--x, 1px)'), true);
+  assert.equal(inlineAdapter.isDynamic('rgb(1,2,3)'), false);
 });
