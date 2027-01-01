@@ -281,154 +281,6 @@ function isDrawableCanvas(value) {
     && (typeof value.getContext === 'function' || value.__isHostCanvasLike === true || value.tagName === 'CANVAS' || typeof value.data === 'object');
 }
 
-// Per-context tracked VIEWPORT cache: buildQuadInstance and the built-in quad
-// draw read the current viewport on every call. The first read seeds from
-// getParameter and the context's `viewport` mutator is wrapped once to keep the
-// cached quad current. Contexts with a pre-installed transform proxy
-// (air-web-boot letterbox) or whose mutator cannot be wrapped/has been swapped
-// after seeding fall back to the raw getParameter read, so applied state is
-// never stale. Values handed to callers are fresh copies; the cache holds one
-// entry per context in a WeakMap (bounded by live contexts).
-const VIEWPORT_TRACKERS = new WeakMap();
-
-function copyViewportQuad(value) {
-  if (!Array.isArray(value) && !ArrayBuffer.isView(value)) return value;
-  if (typeof value.length !== 'number' || value.length < 4) return value;
-  return [Number(value[0]), Number(value[1]), Number(value[2]), Number(value[3])];
-}
-
-function viewportProxyInstalled(targetGl) {
-  let fn;
-  try {
-    fn = targetGl ? targetGl.viewport : undefined;
-  } catch {
-    return false;
-  }
-  if (typeof fn !== 'function') return false;
-  try {
-    if (fn.__airViewportProxyState) return true;
-  } catch {
-    // unreadable marker: fall through to the context marker check
-  }
-  let marker;
-  try {
-    marker = targetGl.__airViewportProxyState;
-  } catch {
-    marker = null;
-  }
-  if (!marker || typeof marker !== 'object') return false;
-  try {
-    return marker.wrapped === fn || marker.wrappedViewport === fn;
-  } catch {
-    return false;
-  }
-}
-
-function getViewportTracker(targetGl) {
-  let tracker = VIEWPORT_TRACKERS.get(targetGl);
-  if (!tracker) {
-    tracker = { seeded: false, wrappedFn: null, value: null, untracked: false, pname: null };
-    VIEWPORT_TRACKERS.set(targetGl, tracker);
-  }
-  return tracker;
-}
-
-function installViewportWrapper(targetGl, tracker) {
-  if (tracker.wrappedFn || tracker.untracked) return;
-  if (viewportProxyInstalled(targetGl)) {
-    tracker.untracked = true;
-    return;
-  }
-  let original;
-  try {
-    original = targetGl.viewport;
-  } catch {
-    tracker.untracked = true;
-    return;
-  }
-  if (typeof original !== 'function') {
-    tracker.untracked = true;
-    return;
-  }
-  const wrapped = function trackedViewport(x, y, w, h) {
-    const result = original.apply(targetGl, arguments);
-    try {
-      const nx = Number(x);
-      const ny = Number(y);
-      const nw = Number(w);
-      const nh = Number(h);
-      if (Number.isFinite(nx) && Number.isFinite(ny) && Number.isFinite(nw) && Number.isFinite(nh) && nw >= 0 && nh >= 0) {
-        tracker.value = [nx, ny, nw, nh];
-      } else {
-        tracker.untracked = true;
-        tracker.wrappedFn = null;
-        tracker.value = null;
-      }
-    } catch {
-      // bookkeeping never turns a successful GL call into a throw
-    }
-    return result;
-  };
-  try {
-    targetGl.viewport = wrapped;
-    if (targetGl.viewport !== wrapped) {
-      targetGl.viewport = original;
-      tracker.untracked = true;
-      return;
-    }
-  } catch {
-    try {
-      if (targetGl.viewport === wrapped) targetGl.viewport = original;
-    } catch {
-      // best-effort rollback; reads keep polling getParameter
-    }
-    tracker.untracked = true;
-    return;
-  }
-  tracker.wrappedFn = wrapped;
-}
-
-// Returns `{ hit: true, value }` with a detached copy when the cache answers;
-// `hit: false` means the caller should use its legacy raw getParameter read.
-function readTrackedViewport(targetGl, pname) {
-  if (!isObjectLike(targetGl) || pname === undefined || pname === null) return { hit: false };
-  if (typeof targetGl.getParameter !== 'function') return { hit: false };
-  const tracker = getViewportTracker(targetGl);
-  if (tracker.wrappedFn) {
-    let current;
-    try {
-      current = targetGl.viewport;
-    } catch {
-      current = undefined;
-    }
-    if (current !== tracker.wrappedFn) {
-      tracker.untracked = true;
-      tracker.wrappedFn = null;
-      tracker.value = null;
-    }
-  }
-  if (tracker.seeded && !tracker.untracked) {
-    if (tracker.pname === pname) {
-      return { hit: true, value: Array.isArray(tracker.value) ? tracker.value.slice() : tracker.value };
-    }
-    tracker.seeded = false;
-    tracker.value = null;
-  }
-  let raw;
-  try {
-    raw = targetGl.getParameter(pname);
-  } catch {
-    return { hit: true, value: undefined };
-  }
-  if (raw === undefined) return { hit: true, value: undefined };
-  if (tracker.untracked) return { hit: true, value: copyViewportQuad(raw) };
-  tracker.seeded = true;
-  tracker.pname = pname;
-  tracker.value = copyViewportQuad(raw);
-  installViewportWrapper(targetGl, tracker);
-  return { hit: true, value: Array.isArray(tracker.value) ? tracker.value.slice() : tracker.value };
-}
-
 export function createCanvasTexturePresenter(options = {}) {
   if (!isObjectLike(options)) {
     throw createCanvasHostError(TypeError, CODES.INVALID_OPTIONS, 'createCanvasTexturePresenter: options must be an object');
@@ -1889,9 +1741,7 @@ export function createCanvasTexturePresenter(options = {}) {
   function defaultQuadFields(opts, rectInput) {
     let rect = rectInput;
     if (!rect || rect.length < 4) {
-      const vpName = gl.VIEWPORT !== undefined ? gl.VIEWPORT : 0x0ba2;
-      const tracked = readTrackedViewport(gl, vpName);
-      const vp = tracked.hit ? (tracked.value === undefined ? null : tracked.value) : queryParam(vpName, null);
+      const vp = queryParam(gl.VIEWPORT !== undefined ? gl.VIEWPORT : 0x0ba2, null);
       const glWidth = Array.isArray(vp) || ArrayBuffer.isView(vp) ? Number(vp[2]) : Number(gl.drawingBufferWidth);
       const glHeight = Array.isArray(vp) || ArrayBuffer.isView(vp) ? Number(vp[3]) : Number(gl.drawingBufferHeight);
       rect = opts.x !== undefined && opts.width !== undefined
@@ -2023,9 +1873,7 @@ export function createCanvasTexturePresenter(options = {}) {
       const y = Number.isFinite(Number(vp.y)) ? Number(vp.y) : 0;
       return [Math.round(x * dpr), Math.round(y * dpr), Math.max(0, Math.round(Number(vp.width) * dpr)), Math.max(0, Math.round(Number(vp.height) * dpr))];
     }
-    const vpName = enumOf('VIEWPORT', targetGl);
-    const trackedVp = readTrackedViewport(targetGl, vpName);
-    const curVp = trackedVp.hit ? trackedVp.value : safeParam(targetGl, vpName);
+    const curVp = safeParam(targetGl, enumOf('VIEWPORT', targetGl));
     if (opts.rect && (Array.isArray(opts.rect) || ArrayBuffer.isView(opts.rect)) && opts.rect.length >= 4) {
       const curH = curVp && curVp.length >= 4 && Number(curVp[3]) > 0 ? Number(curVp[3]) : (Number(targetGl.drawingBufferHeight) || 0);
       const dpr = vp && typeof vp === 'object' && Number.isFinite(Number(vp.dpr)) && Number(vp.dpr) > 0 ? Number(vp.dpr) : 1;

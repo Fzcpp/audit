@@ -11,11 +11,7 @@
  * - depthMask(false)
  * - bindFramebuffer(FRAMEBUFFER, null)
  *
- * 可选快照：默认对 SNAPSHOT_PARAMS 保存状态，afterUiPass 时只调用真实 WebGL2 API 恢复。
- * 每个 gl 上下文首次捕获时用 getParameter 播种缓存，并包装 viewport/enable/disable/
- * blendFunc/blendFuncSeparate/colorMask/depthMask/bindFramebuffer/deleteFramebuffer 保持缓存
- * 同步；之后稳态捕获直接读缓存（数组返回冻结副本），不再逐个 getParameter。上下文方法
- * 被外部替换或不可包装（frozen/代理）时自动退回逐项 getParameter 原路径，保证恢复正确。
+ * 可选快照：默认对 SNAPSHOT_PARAMS 逐个 getParameter 保存，afterUiPass 时只调用真实 WebGL2 API 恢复：
  * - 布尔开关（BLEND、CULL_FACE、DEPTH_TEST、STENCIL_TEST、SCISSOR_TEST、RASTERIZER_DISCARD 等）→
  *   `value ? gl.enable(param) : gl.disable(param)`
  * - BLEND_SRC_RGB / BLEND_DST_RGB / BLEND_SRC_ALPHA / BLEND_DST_ALPHA → 合并为一次 `gl.blendFuncSeparate`；
@@ -204,181 +200,6 @@ function resolveDim(gl, explicit, glField, canvasField) {
   return 0;
 }
 
-// Per-context tracked cache of the SNAPSHOT_PARAMS values: the first capture
-// seeds each requested param from getParameter, and state-mutating GL methods
-// are wrapped once per context so later captures read the cache instead of
-// polling. Contexts whose mutators cannot be wrapped fall back to the legacy
-// per-capture getParameter path. The cache is bounded (GL enums are a small
-// fixed set, custom snapshotKeys stop caching past the cap) and keyed by the
-// context in a WeakMap so it never outlives the GL context.
-const GL_STATE_TRACKERS = new WeakMap();
-const MAX_TRACKED_GL_PARAMS = 256;
-const DRAW_FRAMEBUFFER_ENUM = 0x8ca9;
-const TRACKED_MUTATOR_METHODS = Object.freeze([
-  'viewport',
-  'enable',
-  'disable',
-  'blendFunc',
-  'blendFuncSeparate',
-  'colorMask',
-  'depthMask',
-  'bindFramebuffer',
-  'deleteFramebuffer',
-]);
-
-function getGlTracker(gl) {
-  let tracker = GL_STATE_TRACKERS.get(gl);
-  if (!tracker) {
-    tracker = { cache: new Map(), wrapped: false, untracked: false };
-    GL_STATE_TRACKERS.set(gl, tracker);
-  }
-  return tracker;
-}
-
-function writeTrackedParam(tracker, param, value) {
-  if (!tracker || tracker.untracked || param === undefined || param === null) return;
-  const existing = tracker.cache.get(param);
-  if (existing) {
-    existing.value = copySnapshotValue(value);
-    return;
-  }
-  if (tracker.cache.size >= MAX_TRACKED_GL_PARAMS) return;
-  tracker.cache.set(param, { value: copySnapshotValue(value) });
-}
-
-function updateTrackerFromCall(gl, tracker, method, args) {
-  if (!tracker || tracker.untracked) return;
-  if (method === 'enable' || method === 'disable') {
-    if (args.length < 1) return;
-    writeTrackedParam(tracker, args[0], method === 'enable');
-    return;
-  }
-  if (method === 'viewport') {
-    if (args.length < 4) return;
-    const x = Number(args[0]);
-    const y = Number(args[1]);
-    const w = Number(args[2]);
-    const h = Number(args[3]);
-    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h) || w < 0 || h < 0) return;
-    writeTrackedParam(tracker, glConst(gl, 'VIEWPORT'), [x, y, w, h]);
-    return;
-  }
-  if (method === 'colorMask') {
-    if (args.length < 4) return;
-    writeTrackedParam(tracker, glConst(gl, 'COLOR_WRITEMASK'), [!!args[0], !!args[1], !!args[2], !!args[3]]);
-    return;
-  }
-  if (method === 'depthMask') {
-    if (args.length < 1) return;
-    writeTrackedParam(tracker, glConst(gl, 'DEPTH_WRITEMASK'), !!args[0]);
-    return;
-  }
-  if (method === 'blendFunc' || method === 'blendFuncSeparate') {
-    if (args.length < (method === 'blendFunc' ? 2 : 4)) return;
-    const srcRgb = args[0];
-    const dstRgb = args[1];
-    const srcAlpha = method === 'blendFunc' ? args[0] : args[2];
-    const dstAlpha = method === 'blendFunc' ? args[1] : args[3];
-    writeTrackedParam(tracker, glConst(gl, 'BLEND_SRC_RGB'), srcRgb);
-    writeTrackedParam(tracker, glConst(gl, 'BLEND_DST_RGB'), dstRgb);
-    writeTrackedParam(tracker, glConst(gl, 'BLEND_SRC_ALPHA'), srcAlpha);
-    writeTrackedParam(tracker, glConst(gl, 'BLEND_DST_ALPHA'), dstAlpha);
-    return;
-  }
-  if (method === 'bindFramebuffer') {
-    if (args.length < 1) return;
-    const target = args[0];
-    const framebuffer = args[1] === undefined ? null : args[1];
-    if (target === glConst(gl, 'FRAMEBUFFER') || target === DRAW_FRAMEBUFFER_ENUM) {
-      writeTrackedParam(tracker, glConst(gl, 'FRAMEBUFFER_BINDING'), framebuffer);
-    }
-    return;
-  }
-  if (method === 'deleteFramebuffer') {
-    const framebuffer = args[0];
-    if (!framebuffer) return;
-    const entry = tracker.cache.get(glConst(gl, 'FRAMEBUFFER_BINDING'));
-    if (entry && entry.value === framebuffer) entry.value = null;
-  }
-}
-
-function installGlTrackerWrappers(gl, tracker) {
-  if (tracker.wrapped) return;
-  tracker.wrapped = true;
-  const installed = [];
-  try {
-    for (const method of TRACKED_MUTATOR_METHODS) {
-      let original;
-      try {
-        original = gl[method];
-      } catch {
-        continue;
-      }
-      if (typeof original !== 'function') continue;
-      const wrapped = function trackedGlStateMutator(...args) {
-        const result = original.apply(gl, args);
-        try {
-          updateTrackerFromCall(gl, tracker, method, args);
-        } catch {
-          // Cache bookkeeping must never turn a successful GL call into a throw.
-        }
-        return result;
-      };
-      gl[method] = wrapped;
-      if (gl[method] !== wrapped) throw new Error('GL state guard tracker wrapper was not installed');
-      installed.push([method, wrapped, original]);
-    }
-    tracker.wrappers = installed;
-  } catch {
-    for (let i = installed.length - 1; i >= 0; i -= 1) {
-      try {
-        gl[installed[i][0]] = installed[i][2];
-      } catch {
-        // Best-effort rollback; captures fall back to raw getParameter reads.
-      }
-    }
-    tracker.wrappers = [];
-    tracker.untracked = true;
-    tracker.cache.clear();
-  }
-}
-
-// A host that swaps a GL mutator after the seed (proxy, instrumentation, test
-// double) bypasses the cache. Detect it by identity and drop to the legacy
-// per-capture getParameter path rather than restoring stale state.
-function trackerWrappersIntact(gl, tracker) {
-  for (const [method, wrapped] of tracker.wrappers) {
-    let current;
-    try {
-      current = gl[method];
-    } catch {
-      current = undefined;
-    }
-    if (current !== wrapped) {
-      tracker.untracked = true;
-      tracker.cache.clear();
-      return false;
-    }
-  }
-  return true;
-}
-
-function trackerForCapture(gl) {
-  const tracker = getGlTracker(gl);
-  if (tracker.untracked) return null;
-  if (!tracker.wrapped) installGlTrackerWrappers(gl, tracker);
-  if (tracker.untracked) return null;
-  if (!trackerWrappersIntact(gl, tracker)) return null;
-  return tracker;
-}
-
-function readCachedParam(tracker, param) {
-  if (!tracker || param === undefined || param === null) return undefined;
-  const entry = tracker.cache.get(param);
-  if (!entry) return undefined;
-  return { value: copySnapshotValue(entry.value) };
-}
-
 /**
  * @param {object} options
  * @param {any} options.gl WebGL2RenderingContext 或等价 mock
@@ -464,21 +285,13 @@ export function createGlStateGuard(options = {}) {
     }
     const getParameter = safeGet(gl, 'getParameter');
     const saved = [];
-    if (typeof getParameter !== 'function') {
-      for (let i = 0; i < resolvedList.length; i += 1) stats.snapshotErrors += 1;
-      stats.snapshotCaptures += 1;
-      return freezeSnapshotList(saved);
-    }
-    const tracker = resolvedList.length > 0 ? trackerForCapture(gl) : null;
     for (const resolved of resolvedList) {
-      const cached = readCachedParam(tracker, resolved.param);
-      if (cached) {
-        saved.push({ name: resolved.name, param: resolved.param, value: cached.value });
+      if (typeof getParameter !== 'function') {
+        stats.snapshotErrors += 1;
         continue;
       }
       try {
         const value = getParameter.call(gl, resolved.param);
-        writeTrackedParam(tracker, resolved.param, value);
         saved.push({ name: resolved.name, param: resolved.param, value: copySnapshotValue(value) });
       } catch (err) {
         stats.snapshotErrors += 1;
