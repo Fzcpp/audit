@@ -386,24 +386,66 @@ test('M745 plain elements gain no resolvedClipPath fields (byte-identical legacy
   }
 });
 
-test('M745 parent clip-path never leaks resolved geometry onto descendants (kernel descendant gate)', async () => {
-  // P1-1 kernel contract: the render kernel attaches resolved clip geometry
-  // only to the owning element's own items and does not model descendant
-  // clip-path propagation. A clipped element with a PAINTING descendant fails
-  // the frame closed at the pre-scan instead of painting the descendant
-  // unclipped; a clipped element with a non-painting descendant renders and
-  // the child emits no clip metadata.
-  const failing = build({
+test('M745 parent clip-path clips painted descendants through the kernel clip slot (nested clip-path still fails closed)', async () => {
+  // M307 kernel contract (verified against the committed dist wasm): the
+  // render kernel inherits the nearest own-or-ancestor resolved clip shape
+  // onto every descendant item (plan.rs WalkCtx.inherited_clip_shape +
+  // stamp_clip_shape), interning it into the clip table and setting
+  // INSTANCE_FLAG_CLIP_PATH on the descendant items. A clipped element with a
+  // painting descendant therefore renders with the child genuinely clipped.
+  const painting = build({
     html: '<div style="width:100px;height:80px;background:#111111;clip-path:polygon(0 0,100% 0,100% 100%,0 100%)"><div style="width:50px;height:20px;background:#ff0000"></div></div>',
   });
   try {
-    assert.equal((await failing.handle.ready).ok, true);
-    const result = failing.handle.renderFrame(10);
-    assert.equal(result.rendered, false, 'painting descendant under a clipped parent fails closed');
+    assert.equal((await painting.handle.ready).ok, true);
+    const plans = capturePlans(painting.handle);
+    const result = painting.handle.renderFrame(10);
+    assert.equal(result.rendered, true, result.error || 'painted descendant under a clipped parent renders');
+    const items = plans[0].items.filter((entry) => entry.role === 'background');
+    assert.equal(items.length, 2, 'parent and child both paint');
+    for (const item of items) {
+      assert.equal(item.flags & CLIP_PATH_FLAG, CLIP_PATH_FLAG, `item node ${item.nodeId} carries the kernel clip flag`);
+      assert.ok(item.auxHandle >= 0, `item node ${item.nodeId} carries a kernel clip slot`);
+    }
+    assert.equal(plans[0].clipTable.height, 1, 'descendant shares the ancestor shape slot');
+    assert.equal(
+      items[0].auxHandle,
+      items[1].auxHandle,
+      'child clip slot equals the ancestor clip slot',
+    );
+    const row = clipTableRow(plans[0], items[1]);
+    assert.equal(row.type, 'polygon');
+    assert.equal(row.fillRule, 'nonzero');
+    assert.deepEqual(row.points, [
+      { x: 0, y: 0 },
+      { x: 100, y: 0 },
+      { x: 100, y: 80 },
+      { x: 0, y: 80 },
+    ]);
+    assert.equal(
+      plans[0].items.some((entry) => 'resolvedClipPath' in entry || 'clipBox' in entry),
+      false,
+      'no item exposes leaked resolved clip geometry',
+    );
+  } finally {
+    closeHandle(painting.handle);
+  }
+
+  // Nested clip-path: the kernel's inherited shape is own-wins and never
+  // intersected with the ancestor shape, so a descendant with its own
+  // distinct clip-path under a clipped ancestor would drop the ancestor clip
+  // and paint outside it. Keep failing closed for that unsupported case.
+  const nested = build({
+    html: '<div style="width:100px;height:80px;background:#111111;clip-path:polygon(0 0,100% 0,100% 100%,0 100%)"><div style="width:50px;height:20px;background:#ff0000;clip-path:polygon(0 0,50% 0,50% 100%,0 100%)"></div></div>',
+  });
+  try {
+    assert.equal((await nested.handle.ready).ok, true);
+    const result = nested.handle.renderFrame(10);
+    assert.equal(result.rendered, false, 'nested clip-path descendant still fails closed');
     assert.equal(result.feature, 'clip-path-descendants');
     assert.equal(result.code, 'STAGING_UNSUPPORTED_STYLE');
   } finally {
-    closeHandle(failing.handle);
+    closeHandle(nested.handle);
   }
 
   const { handle } = build({

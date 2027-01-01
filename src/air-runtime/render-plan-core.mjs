@@ -6803,11 +6803,17 @@ export function preparePlanInput(input, env = {}) {
     );
   }
 
-  // P1-1: the render kernel attaches a resolved clip-shape (style word 111)
-  // only to the owning element's own items; descendant clip-path propagation
-  // (JS nodeParentIds/nodeClipShapes) is not modelled. Fail closed whenever a
-  // clipped element has a staged descendant that would emit paint items
-  // (box / gradient / shadow / filter / glyph).
+  // M307: the render kernel models tree-inherited clip shapes (plan.rs
+  // `WalkCtx.inherited_clip_shape` + `stamp_clip_shape`): every item emitted
+  // in a clipped subtree inherits the nearest own-or-ancestor resolved shape
+  // and is interned into the clip table with INSTANCE_FLAG_CLIP_PATH, so a
+  // plain painted descendant is genuinely clipped by the ancestor shape.
+  // Verified against the committed dist wasm: a clipped parent plus a painted
+  // child emits child items with flags 128 and the parent's clip slot.
+  // The inherited shape is own-wins and never intersected with an ancestor
+  // shape, so a descendant that carries its own clip-path (word 111 != 0)
+  // under a clipped ancestor would silently drop the ancestor clip; fail
+  // closed for that nested clip-path case.
   function stylePaintsItems(style) {
     if (!style || typeof style !== 'object') return false;
     if (Array.isArray(style.bgColor) && style.bgColor[3] > 0) return true;
@@ -6832,25 +6838,42 @@ export function preparePlanInput(input, env = {}) {
     if (!row || typeof row.length !== 'number') return false;
     return (row[114] >>> 0) !== 0 || (row[119] >>> 0) !== 0;
   }
+  function rowClipRef(row) {
+    return row && typeof row.length === 'number' ? (row[111] >>> 0) : 0;
+  }
+  function nodePaintsOwnItems(rec) {
+    if (!rec) return false;
+    // AD-vis (M346 parity): a hidden descendant (word 87 != 0) emits no paint
+    // items of its own in either the JS walker or the kernel, so it does not
+    // paint.
+    if (rowIsHidden(rec.stagedRow || rec.originalRow)) return false;
+    if (rec.kind === 1) return rec.paintsText === true;
+    return stylePaintsItems(rec.normalized) || rowPaintsItems(rec.originalRow);
+  }
+  function subtreePaints(startRec) {
+    const stack = [startRec.index];
+    while (stack.length > 0) {
+      const rec = nodes[stack.pop()];
+      if (!rec) continue;
+      if (nodePaintsOwnItems(rec)) return true;
+      for (const childIndex of rec.children) stack.push(childIndex);
+    }
+    return false;
+  }
   for (const clipped of nodes) {
-    if (clipped.kind !== 0 || !clipped.originalRow || (clipped.originalRow[111] >>> 0) === 0) continue;
+    if (clipped.kind !== 0 || !clipped.originalRow) continue;
+    const clippedRef = rowClipRef(clipped.originalRow);
+    if (clippedRef === 0) continue;
     const stack = [...clipped.children];
     while (stack.length > 0) {
       const idx = stack.pop();
       const descendant = nodes[idx];
       if (!descendant) continue;
-      // AD-vis (M346 parity): a hidden descendant (word 87 != 0) emits no
-      // paint items of its own in either the JS walker or the kernel, so it
-      // does not trip the clip-path descendant gate. The DFS still descends
-      // into its children: an explicit `visibility: visible` grandchild
-      // inherits the clip-path and would emit items.
-      const descendantHidden = rowIsHidden(descendant.stagedRow || descendant.originalRow);
-      const paints = descendantHidden
-        ? false
-        : (descendant.kind === 1
-          ? descendant.paintsText === true
-          : (stylePaintsItems(descendant.normalized) || rowPaintsItems(descendant.originalRow)));
-      if (paints) {
+      // A shared-row text node (or shared style row) carries the same clip
+      // ref as the ancestor, so the kernel's own-wins stamping re-applies the
+      // identical shape. Only a distinct clip ref loses the ancestor clip.
+      const descendantRef = rowClipRef(descendant.originalRow) || rowClipRef(descendant.stagedRow);
+      if (descendantRef !== 0 && descendantRef !== clippedRef && subtreePaints(descendant)) {
         failStyle(clipped.nodeId, 'clip-path-descendants', {
           clippedNodeId: clipped.nodeId,
           descendantNodeId: descendant.nodeId,
