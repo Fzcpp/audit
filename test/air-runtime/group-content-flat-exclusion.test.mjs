@@ -20,6 +20,11 @@ import { readFileSync } from 'node:fs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
 
+// Distinctive stats reported by the fake group executor so the tests can prove
+// the group FBO offscreen draw is folded into the frame totals (M555).
+const GROUP_INSTANCE_COUNT = 1000;
+const GROUP_DRAW_CALLS = 100;
+
 const V5_WASM = new Uint8Array(
   readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
 );
@@ -94,7 +99,7 @@ function makeFixture({ ownsGroupContent, withSnapshot }) {
         packed: ctx.packed,
         groups: ctx.groups,
       });
-      return { ok: true };
+      return { ok: true, instanceCount: GROUP_INSTANCE_COUNT, drawCalls: GROUP_DRAW_CALLS };
     },
   };
   if (withSnapshot) composite.snapshot = () => ({ ok: true });
@@ -141,6 +146,11 @@ test('M493: ownsGroupContent hook excludes group interior from the flat draw (no
   assert.equal(ctx.groups[0].opacity, 0);
   const fullNodes = (ctx.plan.items || []).map((i) => i.nodeId);
   assert.ok(fullNodes.includes(2) && fullNodes.includes(3), 'applyGroups still receives the full plan with group content');
+
+  // M555: the group FBO offscreen draw is folded into the frame totals.
+  const flatInstances = draws.reduce((sum, d) => sum + d.count, 0);
+  assert.equal(result.instanceCount, flatInstances + GROUP_INSTANCE_COUNT, 'frame instanceCount includes the group FBO offscreen draw');
+  assert.equal(result.drawCalls, draws.length + GROUP_DRAW_CALLS, 'frame drawCalls includes the group FBO offscreen draw');
 });
 
 test('M493: ownsGroupContent hook excludes group interior from the flat draw (segmented path with snapshot, wholeDraw disabled)', () => {
@@ -158,6 +168,11 @@ test('M493: ownsGroupContent hook excludes group interior from the flat draw (se
   }
   const ctx = applyCalls[0];
   assert.equal(ctx.groups[0].opacity, 0);
+
+  // M555: the group FBO offscreen draw is folded into the frame totals.
+  const lastSegmentInstances = draws[draws.length - 1].count;
+  assert.equal(result.instanceCount, lastSegmentInstances + GROUP_INSTANCE_COUNT, 'frame instanceCount includes the group FBO offscreen draw');
+  assert.equal(result.drawCalls, draws.length + GROUP_DRAW_CALLS, 'frame drawCalls includes the group FBO offscreen draw');
 });
 
 test('M493: hooks without ownsGroupContent keep the legacy flat draw view (negative control)', () => {
@@ -167,4 +182,6 @@ test('M493: hooks without ownsGroupContent keep the legacy flat draw view (negat
   assert.equal(draws.length, 1, 'legacy single draw');
   assert.equal(draws[0].count, 4, 'legacy hook draws all 4 instances flat (root, group, child, sibling)');
   assert.deepEqual(draws[0].inputNodeIds, [1, 2, 3, 4], 'legacy draw view keeps group content in the flat draw');
+  assert.equal(result.instanceCount, draws[0].count + GROUP_INSTANCE_COUNT, 'frame instanceCount still folds the group FBO draw');
+  assert.equal(result.drawCalls, draws.length + GROUP_DRAW_CALLS, 'frame drawCalls still folds the group FBO draw');
 });
