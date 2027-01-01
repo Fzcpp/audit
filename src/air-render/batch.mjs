@@ -316,10 +316,24 @@ const hasOwn = (obj, key) => obj !== null && obj !== undefined && ownProperty.ca
 // then the nested `fields` object; hostile getters propagate exactly as
 // before (callers keep their own try/catch guards).
 function pickOwn(spec, inner, key) {
-  if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
-  if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
+  // M778: one property read per level (own guard first, then a single value
+  // read) instead of reading the value twice when it is defined.
+  if (spec != null && ownProperty.call(spec, key)) {
+    const outer = spec[key];
+    if (outer !== undefined) return outer;
+  }
+  if (inner && ownProperty.call(inner, key)) {
+    const nested = inner[key];
+    if (nested !== undefined) return nested;
+  }
   return undefined;
 }
+
+// M778: module-level scratch results for createInstanceFields' synchronous
+// helpers (gradient stop slots, origin token pair) so the hot path allocates
+// no throwaway pair objects; callers consume them before the next call.
+const GRADIENT_STOP_SLOTS = { stopBase: 0, stopCount: 0 };
+const ORIGIN_TOKEN_PAIR = { xTok: undefined, yTok: undefined };
 
 // M51: carrier-key probe for the spec expanders. Every expander returns the
 // identity `[spec]` unless the spec (or its nested `fields`) carries one of
@@ -1500,7 +1514,10 @@ function originTokensOf(value) {
     return null;
   }
   if (xTok === undefined && yTok === undefined) return null;
-  return { xTok, yTok };
+  // M778: module scratch pair (consumed synchronously by createInstanceFields).
+  ORIGIN_TOKEN_PAIR.xTok = xTok;
+  ORIGIN_TOKEN_PAIR.yTok = yTok;
+  return ORIGIN_TOKEN_PAIR;
 }
 
 // M37: stop-slot resolution for one gradient instance. A spec carries exactly
@@ -1522,20 +1539,34 @@ function resolveGradientStopsFor(stops, gradientTableBuilder, gradStopBaseExplic
       ? gradStopCountExplicit
       : (stops && typeof stops.length === 'number' ? stops.length : (slotCount !== undefined ? slotCount : 0));
   }
-  return {
-    stopBase: Math.max(0, Math.round(finiteOr(stopBase, 0))),
-    // Clamp to what the shader can sample; explicit counts above the cap would
-    // otherwise read past the interned segment.
-    stopCount: Math.min(Math.max(0, Math.round(finiteOr(stopCount, 0))), GRADIENT_TABLE_LAYOUT.MAX_STOPS),
-  };
+  // M778: write into the module scratch instead of allocating a pair object.
+  GRADIENT_STOP_SLOTS.stopBase = Math.max(0, Math.round(finiteOr(stopBase, 0)));
+  // Clamp to what the shader can sample; explicit counts above the cap would
+  // otherwise read past the interned segment.
+  GRADIENT_STOP_SLOTS.stopCount = Math.min(Math.max(0, Math.round(finiteOr(stopCount, 0))), GRADIENT_TABLE_LAYOUT.MAX_STOPS);
+  return GRADIENT_STOP_SLOTS;
 }
 
 export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   const spec = specInput && typeof specInput === 'object' ? specInput : {};
   const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
   // M51: local bound reader avoids re-passing (spec, inner) on the hot path.
-    // M724: shared pickOwn reads (no per-instance closure on the pack hot path).
-  const fields = {};
+  // M724: shared pickOwn reads (no per-instance closure on the pack hot path).
+  // M778: the output object is preallocated in final key order (no per-call
+  // shape churn) and fields that were read 2-4 times per instance are cached.
+  const fields = {
+    aRadius: null,
+    aRadiusY: null,
+    aPosSize: null,
+    aMatLoc1: null,
+    aMatLoc2: null,
+    aColor: null,
+    aParams: null,
+    aExtra: null,
+    aBorderColor: null,
+    aClipRect: null,
+    aUVRect: null,
+  };
   const rawExtra = pickOwn(spec, inner, 'extra');
   const planShape = hasOwn(spec, 'role') && hasOwn(spec, 'extra') && Array.isArray(spec.rect);
   const planExtra = planShape && Array.isArray(rawExtra) ? rawExtra : null;
@@ -1567,11 +1598,13 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       finiteOr(rect.h !== undefined ? rect.h : rect.height, 0),
     ];
   } else {
+    const wRaw = pickOwn(spec, inner, 'w');
+    const hRaw = pickOwn(spec, inner, 'h');
     posSize = [
       finiteOr(pickOwn(spec, inner, 'x'), 0),
       finiteOr(pickOwn(spec, inner, 'y'), 0),
-      finiteOr(pickOwn(spec, inner, 'w') !== undefined ? pickOwn(spec, inner, 'w') : pickOwn(spec, inner, 'width'), 0),
-      finiteOr(pickOwn(spec, inner, 'h') !== undefined ? pickOwn(spec, inner, 'h') : pickOwn(spec, inner, 'height'), 0),
+      finiteOr(wRaw !== undefined ? wRaw : pickOwn(spec, inner, 'width'), 0),
+      finiteOr(hRaw !== undefined ? hRaw : pickOwn(spec, inner, 'height'), 0),
     ];
   }
 
@@ -1640,8 +1673,11 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   let oy;
   const originPair = originTokensOf(origin);
   if (originPair) {
-    const oxTok = originTokenPxValue(originPair.xTok, 'x', posSize);
-    const oyTok = originTokenPxValue(originPair.yTok, 'y', posSize);
+    // M778: copy the scratch pair's tokens before any helper can re-enter.
+    const originXTok = originPair.xTok;
+    const originYTok = originPair.yTok;
+    const oxTok = originTokenPxValue(originXTok, 'x', posSize);
+    const oyTok = originTokenPxValue(originYTok, 'y', posSize);
     ox = oxTok === null ? finiteOr(pickOwn(spec, inner, 'originX'), 0) : oxTok;
     oy = oyTok === null ? finiteOr(pickOwn(spec, inner, 'originY'), 0) : oyTok;
   } else if (origin && typeof origin === 'object' && !Array.isArray(origin) && !ArrayBuffer.isView(origin)) {
@@ -1660,11 +1696,13 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     ox = finiteOr(pickOwn(spec, inner, 'originX'), 0);
     oy = finiteOr(pickOwn(spec, inner, 'originY'), 0);
   }
-  const txDefault = matrix && matrix.length >= 6 ? finiteOr(matrix[4], 0) : finiteOr(pickOwn(spec, inner, 'tx'), 0);
-  const tyDefault = matrix && matrix.length >= 6 ? finiteOr(matrix[5], 0) : finiteOr(pickOwn(spec, inner, 'ty'), 0);
+  const txRaw = mat2Raw ? undefined : pickOwn(spec, inner, 'tx');
+  const tyRaw = mat2Raw ? undefined : pickOwn(spec, inner, 'ty');
+  const txDefault = matrix && matrix.length >= 6 ? finiteOr(matrix[4], 0) : finiteOr(txRaw, 0);
+  const tyDefault = matrix && matrix.length >= 6 ? finiteOr(matrix[5], 0) : finiteOr(tyRaw, 0);
   const aMatLoc2 = mat2Raw
     ? readVec4(mat2Raw, VEC4_ZERO)
-    : [finiteOr(pickOwn(spec, inner, 'tx'), txDefault), finiteOr(pickOwn(spec, inner, 'ty'), tyDefault), ox, oy];
+    : [finiteOr(txRaw, txDefault), finiteOr(tyRaw, tyDefault), ox, oy];
 
   // M1492: horizontal radii -> aRadius, vertical radii -> aRadiusY. Circle
   // callers that only pass radius/aRadius mirror horizontally into both slots.
@@ -1685,6 +1723,9 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   let flags = sanitizeInstanceFlags(flagsRaw !== undefined ? flagsRaw : (paramsRaw ? finiteOr(paramsRaw[3], 0) : 0));
 
   const hadShadowFlag = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
+  // M778: opacity is read once per instance (legacy-shadow check, opacity
+  // multiply and legacy-gradient check all reuse this value).
+  const opacityRaw = pickOwn(spec, inner, 'opacity');
   let shadowEncoding = null;
   if (shadowSpec) {
     shadowEncoding = resolveShadowEncoding(shadowSpec);
@@ -1693,11 +1734,10 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     // rect. Current buildRenderPlan emits canonical slots (flags set,
     // extra=[blur, spread, offsetX, offsetY], unexpanded rect); no producer
     // emits the legacy shape, so it is rejected instead of reinterpreted.
-    const opacityForLegacy = pickOwn(spec, inner, 'opacity');
     const looksLegacyExtra = planExtra && planExtra.length >= 4
       && finiteOr(planExtra[0], -1) === 0
-      && opacityForLegacy !== undefined
-      && planExtra[1] === opacityForLegacy
+      && opacityRaw !== undefined
+      && planExtra[1] === opacityRaw
       && finiteOr(planExtra[2], NaN) === shadowEncoding.blur
       && finiteOr(planExtra[3], NaN) === shadowEncoding.spread;
     if (!hadShadowFlag && planShape && pickOwn(spec, inner, 'role') === 'shadow' && looksLegacyExtra) {
@@ -1713,7 +1753,6 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   if (colorRaw === undefined && shadowSpec && shadowSpec.color !== undefined) colorRaw = shadowSpec.color;
   if (colorRaw === undefined && shadowEncoding) colorRaw = [0, 0, 0, 0.5];
   let aColor = colorRaw !== undefined ? parseColor(colorRaw) : [1, 1, 1, 1];
-  const opacityRaw = pickOwn(spec, inner, 'opacity');
   if (opacityRaw !== undefined && !planShape) {
     const op = clamp01(finiteOr(opacityRaw, 1));
     aColor = [aColor[0], aColor[1], aColor[2], aColor[3] * op];
@@ -1756,8 +1795,8 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     && gradStopBaseExplicit === undefined
     && planExtra
     && planExtra.length >= 4
-    && pickOwn(spec, inner, 'opacity') !== undefined
-    && planExtra[1] === pickOwn(spec, inner, 'opacity')
+    && opacityRaw !== undefined
+    && planExtra[1] === opacityRaw
     && stops
     && planExtra[0] === stops.length
   ) {
@@ -1781,13 +1820,16 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     aExtra = readVec4(explicitAExtra, VEC4_ZERO);
   } else if ((flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0) {
     if (shadowEncoding) {
-      aExtra = shadowEncoding.aExtra.slice();
+      // M778: resolveShadowEncoding allocates a fresh aExtra array per call.
+      aExtra = shadowEncoding.aExtra;
     } else if (planShape && planExtra) {
       aExtra = readVec4(planExtra, VEC4_ZERO);
     } else {
+      const blurRaw = pickOwn(spec, inner, 'blur');
+      const spreadRaw = pickOwn(spec, inner, 'spread');
       const enc = resolveShadowEncoding({
-        blur: pickOwn(spec, inner, 'blur') !== undefined ? pickOwn(spec, inner, 'blur') : pickOwn(spec, inner, 'shadowBlur'),
-        spread: pickOwn(spec, inner, 'spread') !== undefined ? pickOwn(spec, inner, 'spread') : pickOwn(spec, inner, 'shadowSpread'),
+        blur: blurRaw !== undefined ? blurRaw : pickOwn(spec, inner, 'shadowBlur'),
+        spread: spreadRaw !== undefined ? spreadRaw : pickOwn(spec, inner, 'shadowSpread'),
         offset: pickOwn(spec, inner, 'offset') || pickOwn(spec, inner, 'shadowOffset'),
         offsetX: pickOwn(spec, inner, 'offsetX'),
         offsetY: pickOwn(spec, inner, 'offsetY'),
@@ -1813,11 +1855,13 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     }
     const angleDeg = finiteOr(angleRaw, 180);
     const sc = resolveGradientStopsFor(stops, gradientTableBuilder, gradStopBaseExplicit, gradStopCountExplicit, slotBase, slotCount);
+    const gradStopBase = sc.stopBase;
+    const gradStopCount = sc.stopCount;
     const bw = borderWidthRaw !== undefined ? borderWidth : Math.max(0, finiteOr(slotBorder, borderWidth));
     if ((gradientSpec && gradientSpec.repeating === true) || pickOwn(spec, inner, 'repeating') === true) {
       flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
     }
-    aExtra = [angleDeg, sc.stopBase, sc.stopCount, bw];
+    aExtra = [angleDeg, gradStopBase, gradStopCount, bw];
   } else if (kind === RENDER_KIND.RADIAL_GRAD) {
     let slotRx;
     let slotRy;
@@ -1890,7 +1934,9 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     const slotBase = uvrRaw ? finiteOr(uvrRaw[0], 0) : 0;
     const slotCountRaw = uvrRaw ? finiteOr(uvrRaw[1], 0) : 0;
     const sc = resolveGradientStopsFor(stops, gradientTableBuilder, gradStopBaseExplicit, gradStopCountExplicit, slotBase, slotCountRaw > 0 ? slotCountRaw : undefined);
-    radialUV = [sc.stopBase, sc.stopCount, uvrRaw ? finiteOr(uvrRaw[2], 0) : 0, uvrRaw ? finiteOr(uvrRaw[3], 0) : 0];
+    const gradStopBase = sc.stopBase;
+    const gradStopCount = sc.stopCount;
+    radialUV = [gradStopBase, gradStopCount, uvrRaw ? finiteOr(uvrRaw[2], 0) : 0, uvrRaw ? finiteOr(uvrRaw[3], 0) : 0];
   } else if (kind === CONIC_GRAD_KIND) {
     // M900 conic packing, mirroring the radial branch's slot discipline:
     // aExtra carries [fromAngleDeg, centerOffX, centerOffY, borderWidth] and
@@ -1950,7 +1996,9 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     const slotBase = uvrRaw ? finiteOr(uvrRaw[0], 0) : 0;
     const slotCountRaw = uvrRaw ? finiteOr(uvrRaw[1], 0) : 0;
     const sc = resolveGradientStopsFor(stops, gradientTableBuilder, gradStopBaseExplicit, gradStopCountExplicit, slotBase, slotCountRaw > 0 ? slotCountRaw : undefined);
-    radialUV = [sc.stopBase, sc.stopCount, uvrRaw ? finiteOr(uvrRaw[2], 0) : 0, uvrRaw ? finiteOr(uvrRaw[3], 0) : 0];
+    const gradStopBase = sc.stopBase;
+    const gradStopCount = sc.stopCount;
+    radialUV = [gradStopBase, gradStopCount, uvrRaw ? finiteOr(uvrRaw[2], 0) : 0, uvrRaw ? finiteOr(uvrRaw[3], 0) : 0];
   } else if (kind === RENDER_KIND.BOX) {
     let bw = borderWidth;
     if (borderWidthRaw === undefined && genericExtra) {
@@ -1985,7 +2033,10 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   } else {
     let uvRaw = pickOwn(spec, inner, 'aUVRect');
     if (uvRaw === undefined) uvRaw = pickOwn(spec, inner, 'uvRect');
-    if ((uvRaw === undefined || uvRaw === null) && pickOwn(spec, inner, 'glyphUvs') !== undefined) uvRaw = pickOwn(spec, inner, 'glyphUvs');
+    if (uvRaw === undefined || uvRaw === null) {
+      const glyphUvsRaw = pickOwn(spec, inner, 'glyphUvs');
+      if (glyphUvsRaw !== undefined) uvRaw = glyphUvsRaw;
+    }
     aUVRect = uvRaw ? readVec4(uvRaw, VEC4_UV_DEFAULT) : [0, 0, 1, 1];
   }
 
@@ -2206,11 +2257,25 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   // the bit is cleared and every slot stays byte-identical.
   let outlinePack = null;
   if (kind === RENDER_KIND.BOX) {
+    // M778: probe the outline carriers once (own keys / nested `in`, no
+    // getter invocation) so a plain BOX spec skips the normalizer call
+    // entirely; hostile probes fall through to the full path (same degrade).
+    let outlineCandidate = true;
     try {
-      outlinePack = normalizeOutlinePackSpec(spec, inner);
+      outlineCandidate = (spec != null && ownProperty.call(spec, 'role'))
+        || (inner != null && 'role' in inner)
+        || hasAnyCarrierKey(spec, inner, OUTLINE_KEYS);
     } catch (_e) {
       if (_e instanceof ValueCoreAdapterError) throw _e;
-      outlinePack = null;
+      outlineCandidate = true;
+    }
+    if (outlineCandidate) {
+      try {
+        outlinePack = normalizeOutlinePackSpec(spec, inner);
+      } catch (_e) {
+        if (_e instanceof ValueCoreAdapterError) throw _e;
+        outlinePack = null;
+      }
     }
     if (outlinePack && outlinePack.valid) {
       const hasShadowBitO = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
@@ -2245,10 +2310,13 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   }
 
   const texPageOuter = pickOwn(spec, inner, 'texOrAtlasPage');
+  let texPageRaw = texPageOuter;
+  if (texPageRaw === undefined) {
+    texPageRaw = pickOwn(spec, inner, 'texturePage');
+    if (texPageRaw === undefined) texPageRaw = pickOwn(spec, inner, 'page');
+  }
   const texPage = Math.max(0, Math.round(finiteOr(
-    texPageOuter !== undefined
-      ? texPageOuter
-      : (pickOwn(spec, inner, 'texturePage') !== undefined ? pickOwn(spec, inner, 'texturePage') : pickOwn(spec, inner, 'page')),
+    texPageRaw,
     paramsRaw ? finiteOr(paramsRaw[1], 0) : 0,
   )));
   const auxHandle = Math.round(finiteOr(pickOwn(spec, inner, 'auxHandle'), paramsRaw ? finiteOr(paramsRaw[2], -1) : -1));
