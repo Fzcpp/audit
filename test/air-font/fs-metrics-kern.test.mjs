@@ -9,8 +9,7 @@
 // and asserted as a literal with an f32 tolerance, never by comparing a
 // function to itself. Both the raw `fs_*` exports (direct pointer/length
 // staging with views refreshed after every memory-growing call) and the
-// public adapters (`font-core-adapter`, `font-shaper-authority`,
-// `font-shaper`) are exercised.
+// public adapters (`font-core-adapter`, `font-shaper`) are exercised.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -29,15 +28,16 @@ import {
   createFontCoreAdapter,
 } from '../../src/air-font/font-core-adapter.mjs';
 import {
-  FONT_AUTHORITY_ERROR,
-  FontShaperAuthorityError,
-  createFontShaperAuthority,
-} from '../../src/air-font/font-shaper-authority.mjs';
-import {
   FONT_SHAPER_ERROR,
   FontShaperError,
   createFontShaper,
 } from '../../src/air-font/font-shaper.mjs';
+import {
+  advanceForCodePoint,
+  decodeFontAsset,
+  encodeFontAsset,
+  kernForPair,
+} from '../../src/air-font/font-asset.mjs';
 import { buildCustomTtf } from './ttf-builder.mjs';
 import { buildMinimalTtf } from './fixture.mjs';
 
@@ -144,24 +144,6 @@ function expectAdapterError(fn, code, check) {
   assert.equal(thrown.code, code, `expected code ${code}, got ${thrown.code}: ${thrown.message}`);
   assert.equal(thrown.errorCode, code);
   assert.ok(thrown.message.startsWith('font-core-adapter:'), thrown.message);
-  if (check) check(thrown);
-  return thrown;
-}
-
-function expectAuthorityError(fn, code, check) {
-  let thrown = null;
-  try {
-    fn();
-  } catch (error) {
-    thrown = error;
-  }
-  assert.ok(thrown, `expected FontShaperAuthorityError(${code})`);
-  assert.ok(
-    thrown instanceof FontShaperAuthorityError,
-    `expected FontShaperAuthorityError, got ${thrown.name}: ${thrown.message}`,
-  );
-  assert.equal(thrown.code, code, `expected code ${code}, got ${thrown.code}: ${thrown.message}`);
-  assert.equal(thrown.errorCode, code);
   if (check) check(thrown);
   return thrown;
 }
@@ -407,7 +389,7 @@ test('fs_fill_advances writes little-endian f32 advances into the output buffer 
   closeTo(exports.fs_advance_of(65), 14, 'resident advance after fill');
   closeTo(exports.fs_kern_of(65, 86), -1.6, 'resident kern after fill');
 
-  // Adapter + authority facade: batch fill returns a Float32Array and writes
+  // Adapter + shaper facade: batch fill returns a Float32Array and writes
   // into a caller-supplied output buffer.
   const adapter = createFontCoreAdapter({ exports: freshExports() });
   adapter.stageInput(FIXTURE_TTF);
@@ -424,14 +406,15 @@ test('fs_fill_advances writes little-endian f32 advances into the output buffer 
   assert.deepEqual(Array.from(out).map((value) => Math.fround(value)), Array.from(batch));
   assert.equal(adapter.fillAdvances([]).length, 0, 'empty batch');
 
-  const authority = createFontShaperAuthority({ exports: freshExports() });
-  authority.parseFace(FIXTURE_TTF, { fontSizePx: 20 });
-  const authorityBatch = authority.getAdvances([65, 86, 32, 66]);
+  const shaper = createFontShaper({ exports: freshExports() });
+  const face = shaper.openFace(FIXTURE_TTF, { family: 'KernSans', fontSizePx: 20 });
+  const shaperBatch = shaper.getAdvances(face, [65, 86, 32, 66]);
+  assert.ok(shaperBatch instanceof Float32Array);
   assert.deepEqual(
-    Array.from(authorityBatch).map((value) => Math.fround(value)),
+    Array.from(shaperBatch).map((value) => Math.fround(value)),
     [14, 15, 5, 9.6].map((value) => Math.fround(value)),
   );
-  assert.deepEqual(Array.from(authority.getAdvances([])), []);
+  assert.deepEqual(Array.from(shaper.getAdvances(face, [])), []);
 });
 
 test('fs_glyph_bbox writes the font-unit ink box and reports no-glyph / no-outline without clobbering the buffer', () => {
@@ -457,7 +440,8 @@ test('fs_glyph_bbox writes the font-unit ink box and reports no-glyph / no-outli
   assert.equal(exports.fs_glyph_bbox(65), 0);
   assert.deepEqual(readOutputFloats(exports, 4), [10, -20, 680, 720], 'bbox unchanged at 40px');
 
-  // Adapter maps native statuses to typed errors and structured authority results.
+  // Adapter maps native statuses to typed errors; a no-face adapter reports
+  // the same no-face status after a failed parse.
   const adapter = createFontCoreAdapter({ exports: freshExports() });
   adapter.stageInput(FIXTURE_TTF);
   adapter.parseFace(0, 20);
@@ -471,21 +455,12 @@ test('fs_glyph_bbox writes the font-unit ink box and reports no-glyph / no-outli
     assert.equal(error.nativeCode, FONT_CORE_GLYPH_BBOX_STATUS.NO_GLYPH);
     assert.equal(error.bboxReason, 'no-glyph');
   });
-
-  const authority = createFontShaperAuthority({ exports: freshExports() });
-  authority.parseFace(FIXTURE_TTF, { fontSizePx: 20 });
-  const bboxA = authority.glyphBBox(65);
-  assert.equal(bboxA.ok, true);
-  assert.deepEqual(bboxA.bbox, { xMin: 10, yMin: -20, xMax: 680, yMax: 720, width: 670, height: 740 });
-  const bboxB = authority.glyphBBox(66);
-  assert.equal(bboxB.ok, false);
-  assert.equal(bboxB.code, 3);
-  assert.equal(bboxB.reason, 'no-outline');
-  assert.equal(bboxB.bbox, null);
-  const bboxZ = authority.glyphBBox(90);
-  assert.equal(bboxZ.ok, false);
-  assert.equal(bboxZ.code, 2);
-  assert.equal(bboxZ.reason, 'no-glyph');
+  adapter.stageInput(new Uint8Array([1, 2, 3, 4]));
+  expectAdapterError(() => adapter.parseFace(0, 20), FONT_CORE_ERROR.PARSE_FAILED);
+  expectAdapterError(() => adapter.glyphBBox(65), FONT_CORE_ERROR.GLYPH_BBOX_FAILED, (error) => {
+    assert.equal(error.nativeCode, FONT_CORE_GLYPH_BBOX_STATUS.NO_FACE);
+    assert.equal(error.bboxReason, 'no-face');
+  });
 });
 
 test('fs_check_shaping flags GSUB ligature sequences with status 41 and passes clean sequences', () => {
@@ -542,19 +517,17 @@ test('fs_check_shaping flags GSUB ligature sequences with status 41 and passes c
   });
   assert.deepEqual(ligAdapter.checkShaping([86, 65]), { ok: true, code: 0, reason: 'ok' });
 
-  const authority = createFontShaperAuthority({ exports: freshExports() });
-  authority.parseFace(ligTtf, { fontSizePx: 20 });
-  assert.deepEqual(authority.checkShaping('AV'), {
+  const ligShaper = createFontShaper({ exports: freshExports() });
+  const ligFace = ligShaper.openFace(ligTtf, { family: 'Lig', fontSizePx: 20 });
+  assert.deepEqual(ligShaper.checkShaping(ligFace, 'AV'), {
     code: 41,
     ok: false,
     reason: 'unsupported-ligature',
-    codePointCount: 2,
   });
-  assert.deepEqual(authority.checkShaping('VA'), {
+  assert.deepEqual(ligShaper.checkShaping(ligFace, 'VA'), {
     code: 0,
     ok: true,
     reason: 'ok',
-    codePointCount: 2,
   });
 });
 
@@ -668,77 +641,80 @@ test('font-core-adapter binds dist as unified-core and exposes matching facade m
   closeTo(adapter2.ascenderPx(), raw.fs_ascender_px(), 'adapter == raw ascender');
 });
 
-test('font-shaper-authority maps native metrics to FAF1 fields and enforces single-owner engine state', () => {
-  const authority = createFontShaperAuthority({ exports: freshExports() });
-  assert.equal(authority.mode, 'unified-core');
-  assert.equal(authority.coreAbiVersion, 5);
-  assert.equal(authority.capabilities >>> 0, KNOWN_CAPS);
-  assert.equal(authority.hasFace, false);
+test('font-shaper maps native metrics to FAF1 fields and encodes a valid asset', () => {
+  const shaper = createFontShaper({ exports: freshExports() });
+  assert.equal(shaper.adapter, null);
+  const face = shaper.openFace(FIXTURE_TTF, { family: 'KernSans', fontSizePx: 20 });
 
-  const metrics = authority.parseFace(FIXTURE_TTF, { fontSizePx: 20 });
-  assert.equal(authority.hasFace, true);
-  assert.equal(authority.faceIndex, 0);
-  assert.equal(authority.fontSizePx, 20);
+  const metrics = shaper.getMetrics(face);
   assert.equal(metrics.unitsPerEm, 1000);
   assert.equal(metrics.fontHash, FIXTURE_FNV);
-  closeTo(metrics.ascent, 16, 'authority ascent');
-  closeTo(metrics.descent, 4, 'authority descent magnitude');
-  closeTo(metrics.lineGap, 2, 'authority lineGap = lineHeight - (ascent + descent)');
-  closeTo(metrics.lineHeightPx, 22, 'authority lineHeight');
-  closeTo(metrics.descenderPxSigned, -4, 'authority signed descender');
+  closeTo(metrics.ascent, 16, 'shaper ascent');
+  closeTo(metrics.descent, 4, 'shaper descent magnitude');
+  closeTo(metrics.lineGap, 2, 'shaper lineGap = lineHeight - (ascent + descent)');
+  closeTo(metrics.lineHeightPx, 22, 'shaper lineHeight');
+  closeTo(metrics.descenderPxSigned, -4, 'shaper signed descender');
   assert.equal(metrics.ascenderUnits, 800);
   assert.equal(metrics.descenderUnits, -200);
   assert.equal(metrics.lineGapUnits, 100);
-  assert.equal(metrics.xHeight, null, 'no fs_* xHeight export: xHeight stays null');
-  assert.equal(metrics.hasXHeight, false);
+  assert.equal(metrics.faceIndex, 0);
+  assert.equal(metrics.fontSizePx, 20);
 
-  closeTo(authority.ascenderPx(), 16, 'authority ascenderPx()');
-  closeTo(authority.descenderPx(), 4, 'authority descenderPx() magnitude');
-  closeTo(authority.descenderPxSigned(), -4, 'authority descenderPxSigned()');
-  closeTo(authority.lineHeightPx(), 22, 'authority lineHeightPx()');
-  closeTo(authority.getAdvance(65), 14, 'authority advance A');
-  closeTo(authority.getAdvance(86), 15, 'authority advance V');
-  closeTo(authority.getKern(65, 86), -1.6, 'authority kern A,V');
-  assert.equal(authority.getAdvance(0x0301), 0, 'authority combining mark advance');
+  closeTo(shaper.getAdvance(face, 65), 14, 'shaper advance A');
+  closeTo(shaper.getAdvance(face, 86), 15, 'shaper advance V');
+  closeTo(shaper.getKern(face, 65, 86), -1.6, 'shaper kern A,V');
+  assert.equal(shaper.getAdvance(face, 0x0301), 0, 'shaper combining mark advance');
 
-  const asset = authority.toFontAssetMetrics();
-  assert.equal(asset.unitsPerEm, 1000);
-  assert.equal(asset.fontSizePx, 20);
-  closeTo(asset.ascent, 16, 'FAF1 ascent');
-  closeTo(asset.descent, 4, 'FAF1 descent');
-  closeTo(asset.lineGap, 2, 'FAF1 lineGap');
-  closeTo(asset.lineHeightPx, 22, 'FAF1 lineHeight');
-  assert.equal(asset.advanceMode, 1);
-  assert.equal(asset.xHeight, null);
-  assert.equal(asset.hasXHeight, false);
-  assert.equal(asset.faceIndex, 0);
-  assert.equal(asset.fontHash, FIXTURE_FNV);
-  assert.equal(asset.ascenderUnits, 800);
-  assert.equal(asset.descenderUnits, -200);
-  assert.equal(asset.lineGapUnits, 100);
-
-  // Two authorities over one shared engine memory cannot silently mix state.
-  const shared = freshExports();
-  const first = createFontShaperAuthority({ exports: shared });
-  const second = createFontShaperAuthority({ exports: shared });
-  first.parseFace(FIXTURE_TTF, { fontSizePx: 20 });
-  closeTo(first.getAdvance(65), 14, 'first owner advance');
-  second.parseFace(FIXTURE_TTF, { fontSizePx: 20 });
-  expectAuthorityError(() => first.getAdvance(65), FONT_AUTHORITY_ERROR.ENGINE_STATE_CONFLICT, (error) => {
-    assert.equal(error.reason, 'shared-engine-owner-changed');
+  // FAF1 v2 asset built from the shaper metrics round-trips through the codec
+  // with the literal metric/advance/kern values; the shaper has no xHeight
+  // export, so the decoded asset keeps the missing-xHeight sentinel.
+  const bytes = encodeFontAsset({
+    unitsPerEm: metrics.unitsPerEm,
+    fontSizePx: metrics.fontSizePx,
+    ascenderUnits: Math.abs(metrics.ascenderUnits),
+    descenderUnits: Math.abs(metrics.descenderUnits),
+    lineGapUnits: metrics.lineGapUnits,
+    faceIndex: metrics.faceIndex,
+    fontHash: metrics.fontHash,
+    codePoints: [65, 86, 0x0301],
+    advancesUnits: [700, 750, 300],
+    kernPairsUnits: [[65, 86, -80]],
   });
-  closeTo(second.getAdvance(65), 14, 'second owner keeps working');
+  const decoded = decodeFontAsset(bytes);
+  assert.equal(decoded.unitsPerEm, 1000);
+  assert.equal(decoded.fontSizePx, 20);
+  closeTo(decoded.ascent, 16, 'FAF1 ascent');
+  closeTo(decoded.descent, 4, 'FAF1 descent');
+  closeTo(decoded.lineGap, 2, 'FAF1 lineGap');
+  closeTo(decoded.ascent + decoded.descent + decoded.lineGap, 22, 'FAF1 natural line height = ascent + descent + lineGap');
+  assert.equal(decoded.advanceMode, 1);
+  assert.equal(decoded.xHeight, null);
+  assert.equal(decoded.hasXHeight, false);
+  assert.equal(decoded.faceIndex, 0);
+  assert.equal(decoded.fontHash, FIXTURE_FNV);
+  assert.equal(decoded.ascenderUnits, 800);
+  assert.equal(decoded.descenderUnits, 200);
+  assert.equal(decoded.lineGapUnits, 100);
+  closeTo(advanceForCodePoint(decoded, 65), 14, 'FAF1 advance A');
+  closeTo(advanceForCodePoint(decoded, 86), 15, 'FAF1 advance V');
+  closeTo(kernForPair(decoded, 65, 86), -1.6, 'FAF1 kern A,V');
 
-  // toMetricsProvider enforces the parsed size and forwards queries.
-  const provider = second.toMetricsProvider();
-  expectAuthorityError(() => provider.getMetrics({ sizePx: 32 }), FONT_AUTHORITY_ERROR.SIZE_MISMATCH, (error) => {
-    assert.equal(error.parsedSizePx, 20);
-    assert.equal(error.requestedSizePx, 32);
-  });
-  closeTo(provider.getMetrics({ sizePx: 20 }).ascent, 16, 'provider metrics at parsed size');
-  closeTo(provider.getAdvance({ sizePx: 20 }, 65), 14, 'provider advance at parsed size');
-  closeTo(provider.getKern({ sizePx: 20 }, 65, 86), -1.6, 'provider kern at parsed size');
-  closeTo(provider.getAdvance(65), 14, 'provider advance without face argument');
+  // toMetricsProvider forwards queries at the parsed size and rescales on a
+  // per-face size override; an unknown family fails closed.
+  const provider = shaper.toMetricsProvider({ family: 'KernSans', sizePx: 20 });
+  closeTo(provider.getMetrics({ family: 'KernSans', sizePx: 20 }).ascent, 16, 'provider metrics at parsed size');
+  closeTo(provider.getAdvance({ family: 'KernSans', sizePx: 20 }, 65), 14, 'provider advance at parsed size');
+  closeTo(provider.getKern({ family: 'KernSans', sizePx: 20 }, 65, 86), -1.6, 'provider kern at parsed size');
+  const at32 = provider.getMetrics({ family: 'KernSans', sizePx: 32 });
+  closeTo(at32.ascent, 25.6, 'provider ascent@32');
+  closeTo(at32.descent, 6.4, 'provider descent@32');
+  closeTo(at32.lineHeightPx, 35.2, 'provider lineHeight@32');
+  closeTo(provider.getAdvance({ family: 'KernSans', sizePx: 32 }, 65), 22.4, 'provider advance A@32');
+  closeTo(provider.getKern({ family: 'KernSans', sizePx: 32 }, 65, 86), -2.56, 'provider kern A,V@32');
+  expectShaperError(
+    () => provider.getMetrics({ family: 'Missing', sizePx: 20 }),
+    FONT_SHAPER_ERROR.FACE_NOT_FOUND,
+  );
 });
 
 test('AirFontShaper facade reads metrics/advances/kerning and isolates temporary fontMetrics parses', () => {
@@ -1105,81 +1081,108 @@ test('binding validation rejects mismatched ABI, capability masks, probe surface
   }
 });
 
-test('font-shaper-authority fails closed on missing face, disposal, invalid input and native faults', () => {
-  const authority = createFontShaperAuthority({ exports: freshExports() });
-  expectAuthorityError(() => authority.getAdvance(65), FONT_AUTHORITY_ERROR.NO_FACE);
-  expectAuthorityError(() => authority.getMetrics(), FONT_AUTHORITY_ERROR.NO_FACE);
-  expectAuthorityError(() => authority.checkShaping('AV'), FONT_AUTHORITY_ERROR.NO_FACE);
+test('font-core-adapter and shaper fail closed on disposal, invalid input and native faults', () => {
+  // Adapter disposal is terminal.
+  const adapter = createFontCoreAdapter({ exports: freshExports() });
+  adapter.stageInput(FIXTURE_TTF);
+  adapter.parseFace(0, 20);
+  closeTo(adapter.advanceOf(65), 14, 'pre-dispose advance');
+  assert.equal(adapter.dispose(), true);
+  assert.equal(adapter.dispose(), false);
+  expectAdapterError(() => adapter.advanceOf(65), FONT_CORE_ERROR.DISPOSED);
+  expectAdapterError(() => adapter.parseFace(0, 20), FONT_CORE_ERROR.DISPOSED);
 
-  expectAuthorityError(() => authority.parseFace(new Uint8Array([1, 2, 3, 4]), { fontSizePx: 20 }), FONT_AUTHORITY_ERROR.FACE_PARSE_FAILED, (error) => {
+  // A fresh adapter has no parsed face: scalar getters answer 0 while
+  // bbox / shaping fail closed with typed native statuses.
+  const bare = createFontCoreAdapter({ exports: freshExports() });
+  assert.equal(bare.unitsPerEm(), 0);
+  assert.equal(bare.advanceOf(65), 0);
+  expectAdapterError(() => bare.glyphBBox(65), FONT_CORE_ERROR.GLYPH_BBOX_FAILED, (error) => {
+    assert.equal(error.nativeCode, FONT_CORE_GLYPH_BBOX_STATUS.NO_FACE);
+    assert.equal(error.bboxReason, 'no-face');
+  });
+  expectAdapterError(() => bare.checkShaping('AV'), FONT_CORE_ERROR.CHECK_SHAPING_FAILED, (error) => {
+    assert.equal(error.nativeCode, 43);
+  });
+
+  // Native parse failures and invalid sizes map to typed adapter errors.
+  bare.stageInput(new Uint8Array([1, 2, 3, 4]));
+  expectAdapterError(() => bare.parseFace(0, 20), FONT_CORE_ERROR.PARSE_FAILED, (error) => {
     assert.equal(error.nativeCode, 1);
-    assert.equal(error.reason, 'unknown-magic');
+    assert.equal(error.parseError, 'unknown-magic');
   });
-  assert.equal(authority.hasFace, false, 'failed parse leaves no face');
-  expectAuthorityError(() => authority.parseFace(FIXTURE_TTF, { fontSizePx: 0 }), FONT_AUTHORITY_ERROR.INVALID_FONT_SIZE);
-  expectAuthorityError(() => authority.parseFace(FIXTURE_TTF, { fontSizePx: Number.NaN }), FONT_AUTHORITY_ERROR.INVALID_FONT_SIZE);
-  expectAuthorityError(() => authority.parseFace(new Uint8Array(0), { fontSizePx: 20 }), FONT_AUTHORITY_ERROR.INVALID_FONT_BYTES);
-  expectAuthorityError(() => authority.parseFace(null, { fontSizePx: 20 }), FONT_AUTHORITY_ERROR.INVALID_FONT_BYTES);
+  bare.stageInput(FIXTURE_TTF);
+  expectAdapterError(() => bare.parseFace(0, 0), FONT_CORE_ERROR.INVALID_FONT_SIZE);
+  expectAdapterError(() => bare.parseFace(0, Number.NaN), FONT_CORE_ERROR.INVALID_FONT_SIZE);
+  expectAdapterError(() => bare.parseFace(1, 20), FONT_CORE_ERROR.PARSE_FAILED, (error) => {
+    assert.equal(error.nativeCode, 2);
+    assert.equal(error.parseError, 'face-index-out-of-bounds');
+  });
 
-  authority.parseFace(FIXTURE_TTF, { fontSizePx: 20 });
+  // Invalid code points fail closed on the adapter.
+  bare.stageInput(FIXTURE_TTF);
+  bare.parseFace(0, 20);
   for (const bad of [-1, 0x110000, 'AV']) {
-    expectAuthorityError(() => authority.getAdvance(bad), FONT_AUTHORITY_ERROR.INVALID_CODE_POINT);
+    expectAdapterError(() => bare.advanceOf(bad), FONT_CORE_ERROR.INVALID_CODE_POINT);
   }
-  expectAuthorityError(() => authority.getKern(65, -1), FONT_AUTHORITY_ERROR.INVALID_CODE_POINT);
-  expectAuthorityError(() => authority.getAdvances([65, 86], new Uint8Array(2)), FONT_AUTHORITY_ERROR.INVALID_OUTPUT);
-  expectAuthorityError(() => authority.getAdvances([65, 86], new Float32Array(1)), FONT_AUTHORITY_ERROR.INVALID_OUTPUT);
-  // An output buffer aliasing the shared wasm memory is rejected.
-  const aliased = new Float32Array(authority.memory.buffer, authority.exports.fs_output_ptr(), 2);
-  expectAuthorityError(() => authority.getAdvances([65, 86], aliased), FONT_AUTHORITY_ERROR.INVALID_OUTPUT, (error) => {
-    assert.equal(error.reason, 'memory-aliased-output');
-  });
+  expectAdapterError(() => bare.kernOf(65, -1), FONT_CORE_ERROR.INVALID_CODE_POINT);
+  expectAdapterError(() => bare.fillAdvances([65, 86], new Float32Array(1)), FONT_CORE_ERROR.INVALID_ARGUMENT);
 
   // Fault-injected exports: native statuses / non-finite metrics become typed errors.
-  const faulty = (overrides) => {
-    const exports = freshExports();
-    return createFontShaperAuthority({ exports: wrapExports(exports, overrides), memory: exports.memory });
-  };
+  const faulty = (overrides) => createFontCoreAdapter({ exports: wrapExports(freshExports(), overrides) });
   {
     const parse3 = faulty({ fs_parse_face: () => 3 });
-    expectAuthorityError(() => parse3.parseFace(FIXTURE_TTF, { fontSizePx: 20 }), FONT_AUTHORITY_ERROR.FACE_PARSE_FAILED, (error) => {
+    parse3.stageInput(FIXTURE_TTF);
+    expectAdapterError(() => parse3.parseFace(0, 20), FONT_CORE_ERROR.PARSE_FAILED, (error) => {
       assert.equal(error.nativeCode, 3);
-      assert.equal(error.reason, 'malformed-font');
+      assert.equal(error.parseError, 'malformed-font');
     });
   }
   {
     const nanAscender = faulty({ fs_ascender_px: () => Number.NaN });
-    expectAuthorityError(() => nanAscender.parseFace(FIXTURE_TTF, { fontSizePx: 20 }), FONT_AUTHORITY_ERROR.INVALID_NATIVE_RETURN, (error) => {
-      assert.equal(error.reason, 'not-finite');
+    nanAscender.stageInput(FIXTURE_TTF);
+    nanAscender.parseFace(0, 20);
+    expectAdapterError(() => nanAscender.ascenderPx(), FONT_CORE_ERROR.INVALID_RESULT, (error) => {
       assert.equal(error.exportName, 'fs_ascender_px');
     });
   }
   {
-    const zeroUpem = faulty({ fs_units_per_em: () => 0 });
-    expectAuthorityError(() => zeroUpem.parseFace(FIXTURE_TTF, { fontSizePx: 20 }), FONT_AUTHORITY_ERROR.INVALID_NATIVE_RETURN, (error) => {
-      assert.equal(error.reason, 'zero-units-per-em');
-    });
-  }
-  {
     const shortFill = faulty({ fs_fill_advances: () => 1 });
-    shortFill.parseFace(FIXTURE_TTF, { fontSizePx: 20 });
-    expectAuthorityError(() => shortFill.getAdvances([65, 86]), FONT_AUTHORITY_ERROR.FILL_ADVANCES_FAILED, (error) => {
+    shortFill.stageInput(FIXTURE_TTF);
+    shortFill.parseFace(0, 20);
+    expectAdapterError(() => shortFill.fillAdvances([65, 86]), FONT_CORE_ERROR.FILL_ADVANCES_FAILED, (error) => {
       assert.equal(error.expected, 2);
       assert.equal(error.written, 1);
     });
   }
   {
     const badBbox = faulty({ fs_glyph_bbox: () => 7 });
-    badBbox.parseFace(FIXTURE_TTF, { fontSizePx: 20 });
-    expectAuthorityError(() => badBbox.glyphBBox(65), FONT_AUTHORITY_ERROR.INVALID_NATIVE_RETURN, (error) => {
-      assert.equal(error.reason, 'unexpected-status');
-      assert.equal(error.actual, 7);
+    badBbox.stageInput(FIXTURE_TTF);
+    badBbox.parseFace(0, 20);
+    expectAdapterError(() => badBbox.glyphBBox(65), FONT_CORE_ERROR.GLYPH_BBOX_FAILED, (error) => {
+      assert.equal(error.nativeCode, 7);
+      assert.equal(error.bboxReason, 'unknown');
     });
   }
 
-  // Disposal is terminal.
-  authority.dispose();
-  expectAuthorityError(() => authority.getAdvance(65), FONT_AUTHORITY_ERROR.DISPOSED);
-  expectAuthorityError(() => authority.parseFace(FIXTURE_TTF, { fontSizePx: 20 }), FONT_AUTHORITY_ERROR.DISPOSED);
+  // Shaper fail-closed surface: no open face, bad bytes/sizes and disposal.
+  const shaper = createFontShaper({ exports: freshExports() });
+  expectShaperError(() => shaper.getAdvance(65), FONT_SHAPER_ERROR.NO_OPEN_FACE);
+  expectShaperError(
+    () => shaper.openFace(new Uint8Array([1, 2, 3, 4]), { family: 'X', fontSizePx: 20 }),
+    FONT_SHAPER_ERROR.FACE_PARSE_FAILED,
+    (error) => {
+      assert.equal(error.nativeCode, 1);
+    },
+  );
+  expectShaperError(
+    () => shaper.openFace(FIXTURE_TTF, { family: 'X', fontSizePx: 0 }),
+    FONT_SHAPER_ERROR.INVALID_FONT_SIZE,
+  );
+  const shaperFace = shaper.openFace(FIXTURE_TTF, { family: 'X', fontSizePx: 20 });
+  expectShaperError(() => shaper.getAdvance(shaperFace, -1), FONT_SHAPER_ERROR.INVALID_CODE_POINT);
+  shaper.dispose();
+  expectShaperError(() => shaper.getAdvance(65), FONT_SHAPER_ERROR.DISPOSED);
 });
 
 test('AirFontShaper fails closed on missing exports, disposal and invalid code points', () => {
@@ -1261,7 +1264,6 @@ test('test source hygiene: LF-only, no JS oracle imports, no committed font bina
     );
   }
   assert.ok(importSpecifiers.some((specifier) => specifier.endsWith('font-core-adapter.mjs')));
-  assert.ok(importSpecifiers.some((specifier) => specifier.endsWith('font-shaper-authority.mjs')));
   assert.ok(importSpecifiers.some((specifier) => specifier.endsWith('font-shaper.mjs')));
 
   // Only the committed core wasm and this test file are read from disk.

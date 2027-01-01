@@ -1,10 +1,9 @@
 // M171: canonical fs_* adapter unification parity coverage.
 // The canonical font-core-adapter.mjs owns binding validation, staging,
-// output reads and typed native-result checks; font-shaper.mjs and
-// font-shaper-authority.mjs delegate to it. These tests pin that the unified
-// surface stays behavior-identical (metrics/advances/kerns/provider, capacity
-// and pointer checks, skip-copy invariant) and that staging code lives only in
-// the canonical module.
+// output reads and typed native-result checks; font-shaper.mjs delegates to
+// it. These tests pin that the unified surface stays behavior-identical
+// (metrics/advances/kerns/provider, capacity and pointer checks, skip-copy
+// invariant) and that staging code lives only in the canonical module.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -27,9 +26,6 @@ import {
   createFontShaperAsync,
   createFontMetricsProvider,
 } from '../../src/air-font/font-shaper.mjs';
-import {
-  createFontShaperAuthority,
-} from '../../src/air-font/font-shaper-authority.mjs';
 import { buildMinimalTtf } from './fixture.mjs';
 import { buildCustomTtf } from './ttf-builder.mjs';
 
@@ -91,14 +87,15 @@ test('M171 index.mjs exports the canonical font-core adapter surface without lea
   assert.equal(airFont.isFontCoreAdapter, isFontCoreAdapter);
 });
 
-test('M171 canonical adapter and font-shaper authority agree on real wasm ABI results', () => {
+test('M171 canonical adapter and font-shaper agree on real wasm ABI results', () => {
   const font = buildCustomTtf({
     charAdvances: { A: 600, V: 620 },
     kernUnits: { '65,86': -50 },
     glyphBoxes: { A: [10, -20, 110, 80] },
   });
-  const authority = createFontShaperAuthority(freshExports());
-  const authorityMetrics = authority.parseFace(font, { fontSizePx: 20 });
+  const shaper = createFontShaper({ exports: freshExports() });
+  const face = shaper.openFace(font, { family: 'Parity', sizePx: 20 });
+  const shaperMetrics = shaper.getMetrics(face);
 
   const adapter = createFontCoreAdapter(freshExports());
   const staged = adapter.stageInput(font);
@@ -107,52 +104,44 @@ test('M171 canonical adapter and font-shaper authority agree on real wasm ABI re
   assert.equal(adapter.inputCapacity() % 64, 0, 'Font slot capacity is 64-byte aligned');
   assert.deepEqual(adapter.parseFace(0, 20), { ok: true, status: 0, faceIndex: 0, fontSizePx: 20 });
 
-  assert.equal(authorityMetrics.unitsPerEm, adapter.unitsPerEm());
-  assert.equal(authorityMetrics.fontHash, adapter.fontHash());
-  assert.equal(authorityMetrics.lineHeightPx, adapter.lineHeightPx());
-  assert.equal(authority.ascenderPx(), Math.abs(adapter.ascenderPx()));
-  assert.equal(authority.descenderPx(), Math.abs(adapter.descenderPx()));
+  assert.equal(shaperMetrics.unitsPerEm, adapter.unitsPerEm());
+  assert.equal(shaperMetrics.fontHash, adapter.fontHash());
+  assert.equal(shaperMetrics.lineHeightPx, adapter.lineHeightPx());
+  assert.equal(shaperMetrics.ascentPx, Math.abs(adapter.ascenderPx()));
+  assert.equal(shaperMetrics.descentPx, Math.abs(adapter.descenderPx()));
 
   for (const cp of [65, 86, 32, 0x41, 0x4e2d, 0]) {
-    assert.equal(authority.getAdvance(cp), adapter.advanceOf(cp), `advance parity U+${cp.toString(16)}`);
+    assert.equal(shaper.getAdvance(face, cp), adapter.advanceOf(cp), `advance parity U+${cp.toString(16)}`);
   }
   for (const [left, right] of [[65, 86], [86, 65], [65, 65], [32, 65]]) {
-    assert.equal(authority.getKern(left, right), adapter.kernOf(left, right), `kern parity ${left},${right}`);
+    assert.equal(shaper.getKern(face, left, right), adapter.kernOf(left, right), `kern parity ${left},${right}`);
   }
   const cps = [65, 86, 0x4e2d, 32];
-  const authorityBatch = authority.getAdvances(cps);
+  const shaperBatch = shaper.getAdvances(face, cps);
   const adapterBatch = adapter.fillAdvances(cps);
-  assert.equal(authorityBatch.length, adapterBatch.length);
+  assert.equal(shaperBatch.length, adapterBatch.length);
   for (let i = 0; i < cps.length; i += 1) {
-    assert.equal(authorityBatch[i], adapterBatch[i], `batch advance parity index ${i}`);
+    assert.equal(shaperBatch[i], adapterBatch[i], `batch advance parity index ${i}`);
   }
 
-  const authorityShaping = authority.checkShaping('AV');
+  const shaperShaping = shaper.checkShaping(face, 'AV');
   const adapterShaping = adapter.checkShaping('AV');
-  assert.equal(authorityShaping.ok, adapterShaping.ok);
-  assert.equal(authorityShaping.code, adapterShaping.code);
-  assert.equal(authorityShaping.reason, adapterShaping.reason);
+  assert.equal(shaperShaping.ok, adapterShaping.ok);
+  assert.equal(shaperShaping.code, adapterShaping.code);
+  assert.equal(shaperShaping.reason, adapterShaping.reason);
 
   // Restage the font bytes because fillAdvances/checkShaping overwrite input.
   adapter.stageInput(font);
   adapter.parseFace(0, 20);
-  const authorityBox = authority.glyphBBox(65);
-  const adapterBox = adapter.glyphBBox(65);
-  assert.equal(authorityBox.ok, true);
-  assert.equal(authorityBox.bbox.xMin, adapterBox.xMin);
-  assert.equal(authorityBox.bbox.yMin, adapterBox.yMin);
-  assert.equal(authorityBox.bbox.xMax, adapterBox.xMax);
-  assert.equal(authorityBox.bbox.yMax, adapterBox.yMax);
+  assert.deepEqual(adapter.glyphBBox(65), { xMin: 10, yMin: -20, xMax: 110, yMax: 80 });
 
-  // Missing outline fails closed on both surfaces with the same native status.
-  const noOutlineAuth = createFontShaperAuthority(freshExports());
-  noOutlineAuth.parseFace(buildMinimalTtf(), { fontSizePx: 20 });
-  const noOutlineAdapter = createFontCoreAdapter(freshExports());
+  // Missing outline fails closed with the native no-outline status on both the
+  // raw export and the canonical adapter surface.
+  const noOutlineRaw = freshExports();
+  const noOutlineAdapter = createFontCoreAdapter(noOutlineRaw);
   noOutlineAdapter.stageInput(buildMinimalTtf());
   noOutlineAdapter.parseFace(0, 20);
-  const authNoOutline = noOutlineAuth.glyphBBox(65);
-  assert.equal(authNoOutline.ok, false);
-  assert.equal(authNoOutline.code, 3);
+  assert.equal(noOutlineRaw.fs_glyph_bbox(65), 3, 'native no-outline status');
   assert.throws(
     () => noOutlineAdapter.glyphBBox(65),
     (err) => err instanceof FontCoreAdapterError
@@ -343,19 +332,19 @@ test('M171 consolidated kernel keeps capacity, pointer equality, null-pointer an
         && err.reason === 'null-pointer',
     );
   }
-  // Authority: ensure_capacity pointer must equal fs_input_ptr().
+  // Shaper raw-exports staging: ensure_capacity pointer must equal fs_input_ptr().
   {
     const ex = freshExports();
     const wrapped = wrapCounting(ex, counters);
     wrapped.fs_input_ensure_capacity = (...args) => ex.fs_input_ensure_capacity(...args) + 4;
-    const authority = createFontShaperAuthority(wrapped);
+    const shaper = createFontShaper({ exports: wrapped });
     assert.throws(
-      () => authority.parseFace(font, { fontSizePx: 20 }),
-      (err) => err.code === 'INVALID_NATIVE_RETURN'
+      () => shaper.openFace(font, { family: 'Mismatch', fontSizePx: 20 }),
+      (err) => err instanceof FontShaperError
+        && err.code === FONT_SHAPER_ERROR.WASM_INSTANTIATE_FAILED
         && err.reason === 'pointer-mismatch'
         && err.ensurePtr === err.inputPtr + 4,
     );
-    assert.equal(authority.hasFace, false);
   }
   // Canonical adapter: typed arrays are re-read from the live memory.buffer after growth.
   {
@@ -407,7 +396,6 @@ test('M171 consolidated kernel keeps capacity, pointer equality, null-pointer an
 test('M171 staging implementation lives only in the canonical font-core-adapter module', () => {
   const read = (rel) => fs.readFileSync(new URL(rel, import.meta.url), 'utf8');
   const shaperSrc = read('../../src/air-font/font-shaper.mjs');
-  const authoritySrc = read('../../src/air-font/font-shaper-authority.mjs');
   const coreSrc = read('../../src/air-font/font-core-adapter.mjs');
 
   // font-shaper keeps exactly one direct fs_input call: the documented
@@ -418,17 +406,8 @@ test('M171 staging implementation lives only in the canonical font-core-adapter 
   assert.equal(shaperSrc.includes('new DataView(this.memory.buffer'), false, 'font-shaper must not stage code points inline');
   assert.ok(shaperSrc.includes("from './font-core-adapter.mjs'"), 'font-shaper must import the canonical adapter kernel');
 
-  // Authority delegates every fs_* staging/output primitive to the canonical kernel.
-  assert.equal(/fs_input_ensure_capacity/.test(authoritySrc), false, 'authority must not implement/call fs_input_ensure_capacity');
-  assert.equal(/fs_input_ptr/.test(authoritySrc), false, 'authority must not implement/call fs_input_ptr');
-  assert.equal(/fs_input_capacity/.test(authoritySrc), false, 'authority must not implement/call fs_input_capacity');
-  assert.equal(/memory\.buffer/.test(authoritySrc), false, 'authority must not read memory.buffer directly');
-  assert.ok(authoritySrc.includes("from './font-core-adapter.mjs'"), 'authority must import the canonical adapter kernel');
-
-  // The canonical module really owns the shared staging kernel used by all three surfaces.
+  // The canonical module really owns the shared staging kernel used by every surface.
   assert.ok(coreSrc.includes('function stageInputPayload('), 'single staging kernel exists');
-  assert.ok(coreSrc.includes('function createAuthorityFsAccess('), 'authority delegation kernel exists');
   assert.ok(coreSrc.includes('function createShaperFsAccess('), 'shaper delegation kernel exists');
   assert.ok(coreSrc.includes('function resolveCoreBinding('), 'core binding validation exists');
-  assert.ok(coreSrc.includes('function classifyAuthorityBindingOptions('), 'authority binding validation exists');
 });
