@@ -8,28 +8,25 @@
 // stopCount]`, followed by `stopCount` 8-float stop rows `[offset, r, g, b, a,
 // flags, 0, 0]`).
 //
-// The committed feature-off `dist/` structure checks never skip. The feature
-// wasm checks skip unless `out/abi-v12/audit_render_plan_kernel.wasm` is built
-// (same pattern as the abi-v10 / abi-v11 suites).
+// Runs against the committed unified core `crates/audit-core/dist/audit_core.wasm`
+// (Core ABI 5, render abi 3); all tests run unconditionally.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import { conicProceduralParams } from '../../src/air-assembly/background-geometry.mjs';
 import { REPO_ROOT, SceneBuilder, runKernelTables } from './helpers.mjs';
 
-const ABI_V12_WASM_PATH = process.env.AUDIT_RENDER_ABI_V12_WASM
-  || path.join(REPO_ROOT, 'out', 'abi-v12', 'audit_render_plan_kernel.wasm');
-const ABI_V12_SKIP = existsSync(ABI_V12_WASM_PATH)
-  ? false
-  : `abi-v12 wasm not built at ${ABI_V12_WASM_PATH} (cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v12 --manifest-path crates/audit-render-plan-kernel/Cargo.toml, then copy to out/abi-v12/audit_render_plan_kernel.wasm)`;
+const ABI_V12_CORE_WASM_PATH = path.join(
+  REPO_ROOT,
+  'crates',
+  'audit-core',
+  'dist',
+  'audit_core.wasm',
+);
 
-
-function abiV12Test(name, fn) {
-  test(name, { skip: ABI_V12_SKIP }, fn);
-}
 
 const STATUS_OK = 0;
 const BG_CONIC_STRIDE_FLOATS = 16;
@@ -64,7 +61,7 @@ const BG_CONIC_STOP_FLAG = Object.freeze({
 let kernelPromise = null;
 function abiV12Kernel() {
   if (!kernelPromise) {
-    const bytes = readFileSync(ABI_V12_WASM_PATH);
+    const bytes = readFileSync(ABI_V12_CORE_WASM_PATH);
     const module = new WebAssembly.Module(bytes);
     kernelPromise = {
       bytes,
@@ -204,19 +201,19 @@ function runConic(kernel, grad, layerOverrides = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Committed feature-off dist structure (never skips)
+// Export surface / stride probes (unified core)
 // ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// Export surface / stride probes (feature wasm)
-// ---------------------------------------------------------------------------
-
-abiV12Test('abi-v12 surface: 94 functions / 97 exports, 0 imports, stride 16, abi version 3', () => {
+test('abi-v12 surface: unified core 321 functions / 322 exports (101 air_render_*), 0 imports, stride 16, abi version 3', () => {
   const kernel = abiV12Kernel();
   assert.equal(kernel.imports.length, 0);
   const funcExports = kernel.exports.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(funcExports.length, 94);
-  assert.equal(kernel.exports.length, 97);
+  assert.equal(funcExports.length, 321);
+  assert.equal(kernel.exports.length, 322);
+  assert.equal(funcExports.filter((n) => n.startsWith('air_render_')).length, 101, 'air_render_ function exports');
+  assert.equal(kernel.exports.filter((e) => e.kind === 'memory').length, 1, 'memory exports');
+  assert.ok(kernel.exports.some((e) => e.kind === 'memory' && e.name === 'memory'), 'memory export named memory');
+  assert.equal(kernel.exports.filter((e) => e.kind === 'global').length, 0, 'global exports');
   for (const name of [
     'air_render_bg_conic_count',
     'air_render_bg_conic_ptr',
@@ -261,7 +258,7 @@ abiV12Test('abi-v12 surface: 94 functions / 97 exports, 0 imports, stride 16, ab
 // Conic procedural-params parity
 // ---------------------------------------------------------------------------
 
-abiV12Test('abi-v12 parity: conic layer emits header + stop rows matching conicProceduralParams', () => {
+test('abi-v12 parity: conic layer emits header + stop rows matching conicProceduralParams', () => {
   const kernel = abiV12Kernel();
   const grad = conicRow(45, { x: len(2, 30), y: len(2, 70) }, [
     stopPct(0, [1, 0, 0, 1]),
@@ -294,7 +291,7 @@ abiV12Test('abi-v12 parity: conic layer emits header + stop rows matching conicP
   kernel.wasm.air_render_session_free(result.handle);
 });
 
-abiV12Test('abi-v12: omitted from angle + repeating kind 6 set flags; negative angle wraps', () => {
+test('abi-v12: omitted from angle + repeating kind 6 set flags; negative angle wraps', () => {
   const kernel = abiV12Kernel();
   {
     const grad = conicRow(6, {}, [
@@ -337,7 +334,7 @@ abiV12Test('abi-v12: omitted from angle + repeating kind 6 set flags; negative a
   }
 });
 
-abiV12Test('abi-v12: stop fixup mirrors JS fixupConicStops (length stops unresolved, omitted spread, clamp)', () => {
+test('abi-v12: stop fixup mirrors JS fixupConicStops (length stops unresolved, omitted spread, clamp)', () => {
   const kernel = abiV12Kernel();
   const grad = conicRow(0, {}, [
     stopPct(40, [1, 0, 0, 1]),
@@ -360,7 +357,7 @@ abiV12Test('abi-v12: stop fixup mirrors JS fixupConicStops (length stops unresol
   kernel.wasm.air_render_session_free(result.handle);
 });
 
-abiV12Test('abi-v12: only conic layers emit rows; linear layer emits none; empty/failed builds clear the table', () => {
+test('abi-v12: only conic layers emit rows; linear layer emits none; empty/failed builds clear the table', () => {
   const kernel = abiV12Kernel();
   // Linear gradient layer -> no conic rows.
   {
@@ -399,7 +396,7 @@ abiV12Test('abi-v12: only conic layers emit rows; linear layer emits none; empty
   }
 });
 
-abiV12Test('abi-v12 fail-closed: unsupported angle unit / auto stop unit reject as feature 7', () => {
+test('abi-v12 fail-closed: unsupported angle unit / auto stop unit reject as feature 7', () => {
   const kernel = abiV12Kernel();
   // Radian angle unit (2) is not a rev-0 conic angle unit -> feature 7.
   {
@@ -427,7 +424,7 @@ abiV12Test('abi-v12 fail-closed: unsupported angle unit / auto stop unit reject 
   }
 });
 
-abiV12Test('abi-v12 parity: omitted-endpoint stop fixup matches JS conicProceduralParams (review r1 P1)', () => {
+test('abi-v12 parity: omitted-endpoint stop fixup matches JS conicProceduralParams (review r1 P1)', () => {
   const kernel = abiV12Kernel();
   const color = { r: 1, g: 0, b: 0, a: 1 };
   const pct = (p) => ({ color, position: p });
@@ -497,7 +494,7 @@ abiV12Test('abi-v12 parity: omitted-endpoint stop fixup matches JS conicProcedur
   }
 });
 
-abiV12Test('abi-v12: multiple layers keep layerIndex/layerCount and linear (calc) center carries pxTerm', () => {
+test('abi-v12: multiple layers keep layerIndex/layerCount and linear (calc) center carries pxTerm', () => {
   const kernel = abiV12Kernel();
   const b = new SceneBuilder({ width: 300, height: 200 });
   b.addElement({ nodeId: 41, rect: [10, 20, 100, 80], style: { bgLayersRef: 0 } });

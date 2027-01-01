@@ -4,10 +4,11 @@
 // (same f64 math as JS `filterMatrixFor`) and exposes it through
 // `air_render_filter_step_matrix_count` / `_ptr` / `_stride_floats` (stride
 // 16 f32: `[itemIndex, stepIndex, matrix 9, offset 3, reserved x2]`).
-// Skips unless `out/abi-v11/audit_render_plan_kernel.wasm` is built.
+// Runs against the committed unified core `crates/audit-core/dist/audit_core.wasm`
+// (Core ABI 5, render abi 3); all tests run unconditionally.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
@@ -20,15 +21,14 @@ import {
   runKernelTables,
 } from './helpers.mjs';
 
-const ABI_V11_WASM_PATH = process.env.AUDIT_RENDER_ABI_V11_WASM
-  || path.join(REPO_ROOT, 'out', 'abi-v11', 'audit_render_plan_kernel.wasm');
-const ABI_V11_SKIP = existsSync(ABI_V11_WASM_PATH)
-  ? false
-  : `abi-v11 wasm not built at ${ABI_V11_WASM_PATH} (cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v11 --manifest-path crates/audit-render-plan-kernel/Cargo.toml, then copy to out/abi-v11/audit_render_plan_kernel.wasm)`;
+const ABI_V11_CORE_WASM_PATH = path.join(
+  REPO_ROOT,
+  'crates',
+  'audit-core',
+  'dist',
+  'audit_core.wasm',
+);
 
-function abiV11Test(name, fn) {
-  test(name, { skip: ABI_V11_SKIP }, fn);
-}
 
 const STATUS_OK = 0;
 const FILTER_STEP_STRIDE_FLOATS = 4;
@@ -58,7 +58,7 @@ const URL_A = 'https://example.invalid/a.svg';
 let kernelPromise = null;
 function abiV11Kernel() {
   if (!kernelPromise) {
-    const bytes = readFileSync(ABI_V11_WASM_PATH);
+    const bytes = readFileSync(ABI_V11_CORE_WASM_PATH);
     const module = new WebAssembly.Module(bytes);
     kernelPromise = {
       bytes,
@@ -212,12 +212,16 @@ function assertCloseArray(actual, expected, label, tolerance = 1e-6) {
 // Export surface / stride probes
 // ---------------------------------------------------------------------------
 
-abiV11Test('abi-v11 surface: 91 functions / 94 exports, 0 imports, stride 16, abi version 3', () => {
+test('abi-v11 surface: unified core 321 functions / 322 exports (101 air_render_*), 0 imports, stride 16, abi version 3', () => {
   const kernel = abiV11Kernel();
   assert.equal(kernel.imports.length, 0);
   const funcExports = kernel.exports.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(funcExports.length, 91);
-  assert.equal(kernel.exports.length, 94);
+  assert.equal(funcExports.length, 321);
+  assert.equal(kernel.exports.length, 322);
+  assert.equal(funcExports.filter((n) => n.startsWith('air_render_')).length, 101, 'air_render_ function exports');
+  assert.equal(kernel.exports.filter((e) => e.kind === 'memory').length, 1, 'memory exports');
+  assert.ok(kernel.exports.some((e) => e.kind === 'memory' && e.name === 'memory'), 'memory export named memory');
+  assert.equal(kernel.exports.filter((e) => e.kind === 'global').length, 0, 'global exports');
   for (const name of [
     'air_render_filter_step_matrix_count',
     'air_render_filter_step_matrix_ptr',
@@ -273,7 +277,7 @@ abiV11Test('abi-v11 surface: 91 functions / 94 exports, 0 imports, stride 16, ab
 // Per-step matrix parity against JS filterMatrixFor
 // ---------------------------------------------------------------------------
 
-abiV11Test('abi-v11 parity: per-step filter matrix rows match JS filterMatrixFor', () => {
+test('abi-v11 parity: per-step filter matrix rows match JS filterMatrixFor', () => {
   const kernel = abiV11Kernel();
   const b = new SceneBuilder({ width: 400, height: 240 });
   const cases = [
@@ -392,7 +396,7 @@ abiV11Test('abi-v11 parity: per-step filter matrix rows match JS filterMatrixFor
 // Empty / failed builds
 // ---------------------------------------------------------------------------
 
-abiV11Test('abi-v11: step-matrix table is empty without filter steps and cleared on failure', () => {
+test('abi-v11: step-matrix table is empty without filter steps and cleared on failure', () => {
   const kernel = abiV11Kernel();
   const e = kernel.wasm;
 
