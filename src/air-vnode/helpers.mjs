@@ -6,6 +6,7 @@
 // 样式属性名热路径上重复调用同一批有限名字：模块级有界 Map 缓存转换结果。
 // 字符串不可变，缓存值共享安全；非字符串先按原语义 String() 强制转换再查表，
 // 保持原有返回值与抛错行为不变。
+// 未命中时手工扫描转换（ASCII 字母判定），避免每次调用创建带 /g 的正则与回调闭包。
 const STYLE_NAME_CACHE_LIMIT = 1024;
 const CAMEL_TO_KEBAB_CACHE = new Map();
 const KEBAB_TO_CAMEL_CACHE = new Map();
@@ -13,7 +14,17 @@ export function camelToKebab(name) {
   const s = typeof name === 'string' ? name : String(name);
   const hit = CAMEL_TO_KEBAB_CACHE.get(s);
   if (hit !== undefined) return hit;
-  const out = s.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
+  let out = '';
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code >= 65 && code <= 90) {
+      out += s.slice(start, i) + '-' + s[i].toLowerCase();
+      start = i + 1;
+    }
+  }
+  if (start === 0) out = s;
+  else out += s.slice(start);
   if (CAMEL_TO_KEBAB_CACHE.size >= STYLE_NAME_CACHE_LIMIT) CAMEL_TO_KEBAB_CACHE.clear();
   CAMEL_TO_KEBAB_CACHE.set(s, out);
   return out;
@@ -22,7 +33,24 @@ export function kebabToCamel(name) {
   const s = typeof name === 'string' ? name : String(name);
   const hit = KEBAB_TO_CAMEL_CACHE.get(s);
   if (hit !== undefined) return hit;
-  const out = s.replace(/-([a-zA-Z])/g, (_m, c) => c.toUpperCase());
+  let out = '';
+  let start = 0;
+  let i = 0;
+  const n = s.length;
+  while (i < n) {
+    if (s.charCodeAt(i) === 45 && i + 1 < n) {
+      const c = s.charCodeAt(i + 1);
+      if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+        out += s.slice(start, i) + s[i + 1].toUpperCase();
+        i += 2;
+        start = i;
+        continue;
+      }
+    }
+    i++;
+  }
+  if (start === 0) out = s;
+  else out += s.slice(start);
   if (KEBAB_TO_CAMEL_CACHE.size >= STYLE_NAME_CACHE_LIMIT) KEBAB_TO_CAMEL_CACHE.clear();
   KEBAB_TO_CAMEL_CACHE.set(s, out);
   return out;
@@ -71,7 +99,8 @@ export function parseClassTokenList(className) {
  * 零分配 class token 命中（M82 round 3）：`parseClassTokenList` 的谓词直查版。
  * 两路与既有查询口径逐字一致、互为 oracle：
  * - 元素携带 `_cls` 数组（VElement 路径）：查询串手动扫 ASCII 空白分词，
- *   每个 token 以线性扫 `_cls` 查命中（长度预筛），免分词数组/Set 与逐节点闭包；
+ *   每个 token 以线性扫 `_cls` 查命中（长度预筛 + 逐字符比较，免 slice 分配），
+ *   免分词数组/Set 与逐节点闭包；
  * - 否则回退 `parseClassTokenList` + 逐 token `classList.contains`
  *   （外部假节点语义，与 getElementsByClassName 旧 fallback 同口径）。
  * 查询串 coercion 与 parseClassTokenList 同口径（DOMString：null->"null"、
@@ -91,9 +120,16 @@ export function classTokensMatch(el, className) {
       while (j < n && s[j] !== ' ' && s[j] !== '\t' && s[j] !== '\n' && s[j] !== '\f' && s[j] !== '\r') j++;
       any = true;
       let found = false;
+      const len = j - i;
       for (let k = 0; k < clsArr.length; k++) {
         const cv = clsArr[k];
-        if (typeof cv === 'string' && cv.length === j - i && cv === s.slice(i, j)) { found = true; break; }
+        if (typeof cv === 'string' && cv.length === len) {
+          let eq = true;
+          for (let m = 0; m < len; m++) {
+            if (cv.charCodeAt(m) !== s.charCodeAt(i + m)) { eq = false; break; }
+          }
+          if (eq) { found = true; break; }
+        }
       }
       if (!found) return false;
       i = j;
@@ -103,7 +139,10 @@ export function classTokensMatch(el, className) {
   const tokens = parseClassList(s);
   if (!tokens.length) return false;
   // 与旧 getElementsByClassName fallback 逐字同口径（无 classList 时抛错）。
-  return tokens.every((tk) => el.classList.contains(tk));
+  for (let k = 0; k < tokens.length; k++) {
+    if (!el.classList.contains(tokens[k])) return false;
+  }
+  return true;
 }
 /**
  * Tag-name upper-case match for the getElementsByTagName / bare-tag
@@ -200,13 +239,17 @@ export const SVG_TAG_CASE_MAP = Object.freeze({
   textpath: 'textPath',
 });
 
+const SVG_TAG_CASE_LOOKUP = new Map(Object.entries(SVG_TAG_CASE_MAP));
+// 非 /g 正则：无 lastIndex 跨调用状态，可安全模块级共享。
+const ASCII_UPPER_RE = /[A-Z]/;
+
 /** SVG 标签名规范化：混合大小写输入原样保留；全小写输入按白名单还原 camelCase。 */
 export function canonicalSvgTagName(tag) {
   const raw = String(tag == null ? '' : tag);
-  if (/[A-Z]/.test(raw)) return raw;
+  if (ASCII_UPPER_RE.test(raw)) return raw;
   const lower = raw.toLowerCase();
-  return Object.prototype.hasOwnProperty.call(SVG_TAG_CASE_MAP, lower)
-    ? SVG_TAG_CASE_MAP[lower] : lower;
+  const hit = SVG_TAG_CASE_LOOKUP.get(lower);
+  return hit !== undefined ? hit : lower;
 }
 
 function compareByCreation(x, y) {
@@ -311,6 +354,8 @@ export const SVG_ATTR_CASE_MAP = Object.freeze({
   filterres: 'filterRes',
 });
 
+const SVG_ATTR_CASE_LOOKUP = new Map(Object.entries(SVG_ATTR_CASE_MAP));
+
 /**
  * 属性名规范化：HTML 元素一律小写；SVG 上下文按白名单还原 camelCase。
  * @param {string} name
@@ -319,8 +364,9 @@ export const SVG_ATTR_CASE_MAP = Object.freeze({
  */
 export function canonicalAttrName(name, isSvg) {
   const lower = String(name == null ? '' : name).toLowerCase();
-  if (isSvg && Object.prototype.hasOwnProperty.call(SVG_ATTR_CASE_MAP, lower)) {
-    return SVG_ATTR_CASE_MAP[lower];
+  if (isSvg) {
+    const hit = SVG_ATTR_CASE_LOOKUP.get(lower);
+    if (hit !== undefined) return hit;
   }
   return lower;
 }
@@ -385,6 +431,8 @@ function safeViewportProp(obj, key) {
   }
 }
 
+const VIEWPORT_CANDIDATE_KEYS = ['_viewport', 'viewport', 'defaultView'];
+
 /**
  * M233: air-vnode-owned viewport reader used by document hit queries. Moved
  * out of the retired test-only JS hit-test oracle so production modules do
@@ -400,12 +448,8 @@ function safeViewportProp(obj, key) {
  */
 export function readViewportSize(doc) {
   if (!doc || typeof doc !== 'object') return null;
-  const candidates = [
-    safeViewportProp(doc, '_viewport'),
-    safeViewportProp(doc, 'viewport'),
-    safeViewportProp(doc, 'defaultView'),
-  ];
-  for (const cand of candidates) {
+  for (let i = 0; i < VIEWPORT_CANDIDATE_KEYS.length; i++) {
+    const cand = safeViewportProp(doc, VIEWPORT_CANDIDATE_KEYS[i]);
     if (!cand || typeof cand !== 'object') continue;
     let w = finiteViewportNumber(safeViewportProp(cand, 'width'));
     if (w === null) w = finiteViewportNumber(safeViewportProp(cand, 'innerWidth'));
