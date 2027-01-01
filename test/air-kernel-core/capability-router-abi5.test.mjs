@@ -1,5 +1,5 @@
 /**
- * KT13 cutover-final kernel-only verification for capability-router.mjs ABI 5.
+ * KT13 kernel-only verification for capability-router.mjs ABI 5.
  *
  * Exercises the committed `crates/audit-core/dist/audit_core.wasm` (322
  * exports = 321 functions + memory, air_core ABI 5,
