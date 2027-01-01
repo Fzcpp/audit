@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { escapeText, escapeAttr, serializeNode, serializeInner } from '../../src/air-vnode/serialize.mjs';
+import { escapeText, escapeAttr, serializeNode, serializeInner, decodeEntities } from '../../src/air-vnode/serialize.mjs';
 
 // HOT03 oracle: chained replace over the full string; the slice/chunk
 // scanner in serialize.mjs must stay byte-identical to this on every input.
@@ -116,4 +116,106 @@ test('serializeNode: void, rawtext, RCDATA, CDATA, comment, fragments, SVG', () 
   const svgRect = { nodeType: 1, tagName: 'RECT', _tagLower: 'rect', _svgNamespace: true, _attrs: new Map([['viewbox', '0 0 1 1']]), childNodes: [] };
   assert.equal(serializeNode(svgRect), '<rect viewBox="0 0 1 1"></rect>');
   assert.equal(serializeInner(attrEl('DIV', [], [{ nodeType: 3, data: 'a&b' }])), 'a&amp;b');
+});
+
+// Reference serializer for the corpus below: independent of serializeChildren /
+// serializeAttrs (uses the public escape helpers directly), so it pins the
+// hot-path inline child handling and the plain-Map forEach attribute walk.
+function refChildren(node, rawText) {
+  const kids = node.childNodes;
+  if (!kids || !kids.length) return '';
+  let out = '';
+  for (const c of kids) {
+    if (c.nodeType === 3) {
+      out += rawText || isRefRawTextParent(c) ? String(c.data ?? '') : escapeText(c.data ?? '');
+    } else if (c.nodeType === 4) {
+      out += rawText || isRefRawTextParent(c) ? String(c.data ?? '') : '<![CDATA[' + (c.data ?? '') + ']]>';
+    } else if (c.nodeType === 8) {
+      out += '<!--' + (c.data ?? '') + '-->';
+    } else if (c.nodeType === 1) {
+      out += refElement(c);
+    } else if (c.nodeType === 11 || c.nodeType === 9) {
+      out += refChildren(c, false);
+    }
+  }
+  return out;
+}
+function isRefRawTextParent(textNode) {
+  const p = textNode.parentNode;
+  if (!p || p.nodeType !== 1 || p._svgNamespace === true) return false;
+  const t = String(p._tagLower || p.tagName || '').toLowerCase();
+  return t === 'script' || t === 'style';
+}
+function refElement(el) {
+  const isSvg = el._svgNamespace === true;
+  const tagLower = String(el._tagLower || el.tagName || 'div').toLowerCase();
+  const tag = tagLower;
+  let attrs = '';
+  const entries = el._attrs && typeof el._attrs.entries === 'function'
+    ? [...el._attrs.entries()]
+    : (typeof el.getAttributeNames === 'function' ? el.getAttributeNames().map((n) => [n, el.getAttribute(n)]) : []);
+  for (const [name, value] of entries) attrs += ' ' + String(name).toLowerCase() + '="' + escapeAttr(value ?? '') + '"';
+  const raw = !isSvg && (tagLower === 'script' || tagLower === 'style');
+  const kids = el.childNodes;
+  const inner = refChildren(el, raw);
+  if (!isSvg && ['br', 'img', 'input'].includes(tagLower) && !(kids && kids.length)) return `<${tag}${attrs}>`;
+  return `<${tag}${attrs}>${inner}</${tag}>`;
+}
+
+test('serializeChildren inlines text/CDATA under the serialized node and matches reference', () => {
+  const script = attrEl('SCRIPT', [], [{ nodeType: 3, data: 'a < b && c' }, { nodeType: 4, data: 'x&y' }]);
+  const normal = attrEl('DIV', [['id', 'n']], [
+    { nodeType: 3, data: 'a&b<c>\u00a0' },
+    { nodeType: 4, data: 'cd&ata' },
+    { nodeType: 8, data: 'note' },
+    attrEl('SPAN', [['class', 'k']], [{ nodeType: 3, data: 'x>y' }]),
+    { nodeType: 11, childNodes: [{ nodeType: 3, data: 'frag&' }, attrEl('I', [], [])] },
+  ]);
+  for (const el of [script, normal, attrEl('TEXTAREA', [], [{ nodeType: 3, data: 'a<b>&\u00a0' }])]) {
+    assert.equal(serializeNode(el), refElement(el));
+    for (const c of el.childNodes) if (c.parentNode === undefined) c.parentNode = el;
+    assert.equal(serializeNode(el), refElement(el));
+  }
+  // A text child whose parentNode points at a different raw-text element must
+  // still take the serializeNode round trip and print verbatim.
+  const stray = { nodeType: 3, data: '<raw>&', parentNode: script };
+  const holder = attrEl('DIV', [], [stray]);
+  assert.equal(serializeNode(holder), '<div><raw>&</div>');
+  assert.equal(serializeInner(holder), '<raw>&');
+  assert.equal(serializeNode(stray), '<raw>&');
+  // A text child whose parentNode is the serialized non-raw parent escapes.
+  const selfParent = { nodeType: 3, data: '<x>&' };
+  const div = attrEl('DIV', [], [selfParent]);
+  selfParent.parentNode = div;
+  assert.equal(serializeNode(div), '<div>&lt;x&gt;&amp;</div>');
+  assert.equal(serializeNode(selfParent), '&lt;x&gt;&amp;');
+  // Detached (no parentNode) text/CDATA children.
+  assert.equal(serializeNode(attrEl('P', [], [{ nodeType: 3, data: 'a&b' }, { nodeType: 4, data: 'c<d' }])), '<p>a&amp;b<![CDATA[c<d]]></p>');
+});
+
+test('serializeAttrs: plain Map forEach path matches Map subclass and custom iterable paths', () => {
+  const pairs = [['class', 'a b'], ['title', 'x"&y\u00a0'], ['data-n', ''], ['ID', 'up']];
+  const plain = attrEl('DIV', pairs, []);
+  class SubMap extends Map {
+    forEach() { throw new Error('subclass forEach must not be used'); }
+  }
+  const sub = { nodeType: 1, tagName: 'DIV', _attrs: new SubMap(pairs), childNodes: [] };
+  const custom = { nodeType: 1, tagName: 'DIV', _attrs: { entries: () => pairs[Symbol.iterator](), [Symbol.iterator]: () => pairs[Symbol.iterator]() }, childNodes: [] };
+  const expected = '<div class="a b" title="x&quot;&amp;y&nbsp;" data-n="" id="up"></div>';
+  assert.equal(serializeNode(plain), expected);
+  assert.equal(serializeNode(sub), expected);
+  assert.equal(serializeNode(custom), expected);
+  const svg = { nodeType: 1, tagName: 'RECT', _tagLower: 'rect', _svgNamespace: true, _attrs: new Map([['viewbox', '0 0 1 1'], ['preserveaspectratio', 'none']]), childNodes: [] };
+  assert.equal(serializeNode(svg), '<rect viewBox="0 0 1 1" preserveAspectRatio="none"></rect>');
+  assert.equal(serializeNode({ nodeType: 1, tagName: 'IMG', _attrs: new Map([['src', 'a&b']]) }), '<img src="a&amp;b">');
+  assert.equal(serializeNode({ nodeType: 1, tagName: 'BR', childNodes: undefined }), '<br>');
+});
+
+test('decodeEntities named lookup handles semicolon, unknown and prototype-key names', () => {
+  assert.equal(decodeEntities('&amp;&lt;&gt;&quot;&nbsp;&copy;'), '&<>"\u00a0\u00a9');
+  assert.equal(decodeEntities('&bogusname; &constructor; &toString; &hasOwnProperty;'), '&bogusname; &constructor; &toString; &hasOwnProperty;');
+  assert.equal(decodeEntities('&amp&lt'), '&<');
+  assert.equal(decodeEntities('&notit;'), '\u00acit;');
+  assert.equal(decodeEntities('&notit;', { inAttribute: true }), '&notit;');
+  assert.equal(decodeEntities('&#38;&#x26;'), '&&');
 });

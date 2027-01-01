@@ -172,20 +172,47 @@ function serializeChildren(node, rawText) {
   let out = '';
   for (let i = 0; i < kids.length; i++) {
     const c = kids[i];
-    if (rawText && (c.nodeType === 3 || c.nodeType === 4)) out += String(c.data ?? '');
-    else out += serializeNode(c);
+    const nt = c.nodeType;
+    if (nt === 3 || nt === 4) {
+      // HOT3: text/CDATA children of the node being serialized are handled
+      // inline; only a child whose parentNode is a different node needs the
+      // serializeNode round trip (which consults that parent for raw text).
+      const p = c.parentNode;
+      if (rawText) {
+        out += String(c.data ?? '');
+      } else if (p != null && p !== node) {
+        out += serializeNode(c);
+      } else if (nt === 3) {
+        out += escapeText(c.data ?? '');
+      } else {
+        out += '<![CDATA[' + (c.data ?? '') + ']]>';
+      }
+    } else {
+      out += serializeNode(c);
+    }
   }
   return out;
 }
 function isRawTextParent(node) {
   const parent = node && node.parentNode;
   if (!parent || parent.nodeType !== 1 || parent._svgNamespace === true) return false;
-  return RAWTEXT_TAGS_FOR_SERIALIZE.has(String(parent._tagLower || parent.tagName || '').toLowerCase());
+  const pos = parent._tagLower || parent.tagName || '';
+  if (pos === 'script' || pos === 'style') return true;
+  return RAWTEXT_TAGS_FOR_SERIALIZE.has(String(pos).toLowerCase());
 }
 function serializeAttrs(node, isSvg) {
   let attrs = '';
   const map = node._attrs;
   if (map && typeof map.entries === 'function') {
+    // HOT3: a plain Map walks via forEach (no per-entry [name, value] array);
+    // custom iterables and Map subclasses keep the iterator path.
+    if (map instanceof Map && map.forEach === Map.prototype.forEach &&
+        map.entries === Map.prototype.entries && map[Symbol.iterator] === Map.prototype[Symbol.iterator]) {
+      map.forEach((value, name) => {
+        attrs += ' ' + canonicalAttrName(name, isSvg) + '="' + escapeAttr(value ?? '') + '"';
+      });
+      return attrs;
+    }
     for (const [name, value] of map) {
       attrs += ' ' + canonicalAttrName(name, isSvg) + '="' + escapeAttr(value ?? '') + '"';
     }
@@ -224,8 +251,8 @@ export function serializeNode(node) {
     const attrs = serializeAttrs(node, isSvg);
     const raw = !isSvg && RAWTEXT_TAGS_FOR_SERIALIZE.has(tagLower);
     const kids = node.childNodes;
-    const inner = serializeChildren(node, raw);
     if (!isSvg && VOID_TAGS_FOR_SERIALIZE.has(tagLower) && !(kids && kids.length)) return `<${tag}${attrs}>`;
+    const inner = serializeChildren(node, raw);
     return `<${tag}${attrs}>${inner}</${tag}>`;
   }
   return '';
@@ -351,9 +378,9 @@ export function decodeEntities(input, opts) {
       let r = p + 1;
       while (r < n && isAlnumCh(s[r])) r++;
       if (s[r] === ';') {
-        const name = s.slice(p, r);
-        if (Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, name)) {
-          out += NAMED_ENTITIES[name];
+        const hit = NAMED_ENTITIES[s.slice(p, r)];
+        if (hit !== undefined) {
+          out += hit;
           i = r + 1;
           continue;
         }
