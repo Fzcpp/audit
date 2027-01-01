@@ -33,8 +33,8 @@
  * Contract decisions (pinned by tests in
  * `test/air-runtime/s2h-host-sampled-animation.test.mjs` and
  * `test/air-runtime/s2h-provider-fallback.test.mjs`):
- *   - record precedence mirrors the JS walker (`render-plan.mjs`
- *     `sampledStyleFor`):
+ *   - record precedence mirrors the JS walker oracle (`sampledStyleFor` in
+ *     `test/air-render-plan-kernel/helpers.mjs`):
  *       animations: row word 116 animationStyle > `animationStyleOf`
  *         provider > structured `style.animations` / `style.animation`
  *         shorthand; an explicit `style.animationPlayState` /

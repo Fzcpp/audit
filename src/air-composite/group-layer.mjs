@@ -1299,7 +1299,7 @@ export function parseShadowOutsetInput(value) {
   }
   if (Array.isArray(value) || ArrayBuffer.isView(value)) {
     // M1262 r1 (P2-2): render-plan shadow tuple `[x, y, blur, spread, ...]`
-    // (cf. `normalizeShadowLayer` in render-plan.mjs: non-finite slots read
+    // (cf. `normalizeShadowLayer` in render-plan-style.mjs: non-finite slots read
     // as 0, blur clamps to >= 0). Accepts the flat tuple only — an array of
     // layer objects is handled one level up by `shadowListOutset`.
     if (value.length < 2) return null;
@@ -1740,7 +1740,7 @@ function filterOutsetsForWithBinding(binding, child) {
 // M1262 r1 (P2-2): outset for one shadow declaration in any accepted shape —
 // CSS string, single structured object, render-plan tuple
 // `[x, y, blur, spread]`, or a LIST of shadow layers (array of layer
-// objects / tuples, cf. `normalizeShadowLayers` in render-plan.mjs). Lists
+// objects / tuples, cf. `normalizeShadowLayers` in render-plan-style.mjs). Lists
 // reduce by max reach, mirroring the comma-split CSS list in
 // `parseShadowOutset`. `boxShadow: true` treats `inset` as zero outset
 // (object flag or tuple's 6th slot, matching `normalizeShadowLayer`).

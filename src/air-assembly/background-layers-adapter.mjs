@@ -83,7 +83,9 @@
  *
  * Comma splitting and per-layer list cycling live upstream/downstream of
  * this adapter, not in it (this module consumes already-parsed layer
- * records and joins no CSS text): `air-style/values.splitTopLevel` splits
+ * records and joins no CSS text): `air-style/value-tokenize.mjs`
+ * `splitTopLevel` (mirrored by the Rust value kernel behind
+ * `air-style/value-core-adapter.mjs`) splits
  * `background`/`background-image` values only at top-level commas
  * (parenthesis depth and quotes tracked, so commas inside
  * `linear-gradient(90deg, red, blue)`, `rgba(...)`, and quoted `url(...)`
@@ -106,8 +108,10 @@ export const CONIC_PAINT_UNSUPPORTED_TYPE = 'conic-gradient';
 // ---------------------------------------------------------------------------
 //
 // CSS Backgrounds 3 paints the FIRST listed background layer topmost. The
-// upstream parser (`air-style/values.parseBackgroundImageLayers`, built on
-// `splitTopLevel`) already returns layers in that CSS-declared order, and
+// upstream parser (`air-style/value-core-adapter.mjs`
+// `parseBackgroundImageLayers`, backed by Rust
+// `air_style_value_parse_background_image_layers`) already returns layers in
+// that CSS-declared order, and
 // this adapter preserves it entry-for-entry. The render plan reverses at
 // paint time (last CSS layer first). The helpers below pin the same
 // contract at this boundary so layer-text splitting and per-layer list
@@ -119,7 +123,7 @@ export const CONIC_PAINT_UNSUPPORTED_TYPE = 'conic-gradient';
  * nested inside parentheses (gradients, `rgba()`, `url(...)`, `calc()`, …)
  * or inside single/double quotes never split, and a backslash escape
  * inside quotes protects the following character. Mirrors
- * `air-style/values.splitTopLevel(text, ',')` (kept local so this adapter
+ * `air-style/value-tokenize.mjs` `splitTopLevel(text, ',')` (kept local so this adapter
  * stays dependency-free for its hostile-input boundary tests). Returns
  * `[]` for non-string input; an empty string yields `['']` like the
  * upstream splitter, so callers can distinguish "no layers" from

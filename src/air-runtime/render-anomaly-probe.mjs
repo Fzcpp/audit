@@ -2,7 +2,7 @@
  * Pure post-plan anomaly scanner for AIR render plans.
  *
  * `scanRenderPlanAnomalies(plan, options = {})` inspects the `plan.items`
- * emitted by `buildRenderPlan` (see `render-plan.mjs`; GLYPH items carry
+ * emitted by the unified-core render-plan kernel (`render-plan-core.mjs`; GLYPH items carry
  * `kind: RENDER_KIND.GLYPH` = 5 with `rect: [x, y, w, h]`, `color` RGBA,
  * `opacity`, `nodeId` and the run `text`; placeholder pseudo labels are BOX
  * items with `text` + `placeholder: true`) and reports paint anomalies that

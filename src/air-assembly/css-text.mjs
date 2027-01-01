@@ -3,8 +3,8 @@
  *
  * Parses stylesheet text (the offline bake-rules tool (air-compiler)
  * consumes `parseCssTextToRules`; declarations feed `layout-options.mjs`) into
- * rule records accepted by `air-style/resolver.mjs`
- * (`StyleResolver.setRules`):
+ * rule records compiled to APR1 rule bytes for the Rust style kernel
+ * (`air-style/kernel-resolver.mjs` via `air-style/style-core-adapter.mjs`):
  *   { selector, declarations: [{ prop, value, important }], media, order }
  *
  * Supported: comments, qualified rules, declaration lists, `!important`, `@media <query>` blocks

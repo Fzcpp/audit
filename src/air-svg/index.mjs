@@ -8,8 +8,8 @@
  * byte-parity oracle. Shared style/query helpers live in `svg-query.mjs`.
  *
  * Hosts load the core with `src/air-kernel-core/core-loader.mjs`
- * (`loadCoreWasm({ abi: 2 })`) or `core-bootstrap.mjs`
- * (`bootstrapCore(core, { abi: 2 })`) and either pass `svgCore` / `core` /
+ * (`loadCoreWasm({ wasmBytes })`, ABI 5 unified core) or `core-bootstrap.mjs`
+ * (`bootstrapCore(core)`) and either pass `svgCore` / `core` /
  * `unifiedCore` to the entry points below or install it once with
  * `configureSvgCore(core)`. A missing / non-CAP_SVG core fails closed.
  */

@@ -69,7 +69,7 @@
  * `'filter-chain-too-long'` — the truncated first-8 steps are never
  * silently executed as if they were the whole chain.
  *
- * Item shape (M851 emission, `air-runtime/render-plan.mjs`): `kind =
+ * Item shape (M851 emission, `air-runtime/render-plan-core.mjs`): `kind =
  * RENDER_KIND.LAYER_QUAD (9)`, `role: 'filter'`, `bounds`/`rect` = element
  * screen rect, `radius`, `matrix` = element local affine, `clipRect`,
  * `extra = [blurPx, 0, 0, 0]`, `blur = blurPx`, `opacity`, plus a
