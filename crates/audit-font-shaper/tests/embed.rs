@@ -1,6 +1,7 @@
 //! Embedding contract tests: the crate is consumed here as an `rlib`, the same
-//! way `audit-core` links it, and the committed standalone wasm must keep its
-//! 18-export / 0-import ABI.
+//! way `audit-core` links it, and the committed unified core `audit_core.wasm`
+//! must keep its `fs_*` surface (rlib embedded via `core_embed`) with zero
+//! imports.
 
 use audit_font_shaper::core_embed;
 use audit_font_shaper::core_embed::exports::*;
@@ -159,38 +160,48 @@ fn source_has_no_duplicate_no_mangle_exports_or_memory_definition() {
 #[test]
 fn committed_wasm_exports_exact_contract_with_zero_imports() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("audit-core")
         .join("dist")
-        .join("audit_font_shaper.wasm");
-    let bytes = std::fs::read(&path).expect("committed audit_font_shaper.wasm must exist");
+        .join("audit_core.wasm");
+    let bytes = std::fs::read(&path).expect("committed unified audit_core.wasm must exist");
     let contract = inspect_wasm(&bytes);
     assert_eq!(contract.imports, 0);
-    assert_eq!(
-        contract.exports.len(),
-        18,
-        "18 exports = 15 fs_* + memory/data_end/heap_base"
-    );
 
     let names: BTreeSet<&str> = contract.exports.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names.len(), 18, "wasm export names must be unique");
+    assert_eq!(names.len(), contract.exports.len(), "wasm export names must be unique");
 
-    let mut fs_names: Vec<&str> = contract
+    // The unified core links this crate as an `rlib` with the additive
+    // `atlas-plan` feature enabled (crates/audit-core/Cargo.toml), so its font
+    // surface is the 15 base `core_embed::EXPORTS` names plus the 3
+    // `fs_atlas_plan*` exports.
+    let mut expected: Vec<&str> = core_embed::EXPORTS
+        .iter()
+        .copied()
+        .chain([
+            "fs_atlas_plan",
+            "fs_atlas_plan_output_ptr",
+            "fs_atlas_plan_output_len",
+        ])
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(expected.len(), 18, "15 base fs_* exports + 3 atlas-plan exports");
+
+    let fs_exports: Vec<&WasmExport> = contract
         .exports
         .iter()
         .filter(|e| e.name.starts_with("fs_"))
-        .map(|e| e.name.as_str())
         .collect();
+    let mut fs_names: Vec<&str> = fs_exports.iter().map(|e| e.name.as_str()).collect();
     fs_names.sort_unstable();
-    let mut expected = core_embed::EXPORTS.to_vec();
-    expected.sort_unstable();
-    assert_eq!(fs_names, expected);
-
-    let funcs: Vec<&WasmExport> = contract
-        .exports
-        .iter()
-        .filter(|e| e.kind == "func")
-        .collect();
-    assert_eq!(funcs.len(), 15);
-    assert!(funcs.iter().all(|e| e.name.starts_with("fs_")));
+    assert_eq!(
+        fs_names, expected,
+        "unified core fs_* exports must match core_embed::EXPORTS + atlas-plan"
+    );
+    assert!(
+        fs_exports.iter().all(|e| e.kind == "func"),
+        "every fs_* export must be a func"
+    );
 
     let memories: Vec<&WasmExport> = contract
         .exports
@@ -200,14 +211,12 @@ fn committed_wasm_exports_exact_contract_with_zero_imports() {
     assert_eq!(memories.len(), 1, "exactly one linear memory export");
     assert_eq!(memories[0].name, "memory");
 
-    for global in ["__data_end", "__heap_base"] {
-        let found: Vec<&WasmExport> = contract
-            .exports
-            .iter()
-            .filter(|e| e.name == global && e.kind == "global")
-            .collect();
-        assert_eq!(found.len(), 1, "{global} must be a single global export");
-    }
+    let globals: Vec<&WasmExport> = contract
+        .exports
+        .iter()
+        .filter(|e| e.kind == "global")
+        .collect();
+    assert_eq!(globals.len(), 0, "ABI 5 unified core exports no globals");
 }
 
 #[test]
