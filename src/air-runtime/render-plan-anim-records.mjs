@@ -737,9 +737,27 @@ function interpolateDiscreteStops(stops, progress, parseValue, easeLocal, easeSe
 
 function splitAnimationCommaList(text) {
   if (typeof text !== 'string' || !text.trim()) return null;
-  const parts = splitTopLevel(text, ',').map((p) => p.trim());
-  if (parts.length === 0 || parts.some((p) => !p)) return null;
+  const parts = splitTopLevel(text, ',');
+  const len = parts.length;
+  if (len === 0) return null;
+  for (let i = 0; i < len; i += 1) {
+    const trimmed = parts[i].trim();
+    if (!trimmed) return null;
+    parts[i] = trimmed;
+  }
   return parts;
+}
+
+
+function copyRecordOwnProperties(source) {
+  if (source === null || source === undefined) return {};
+  const target = {};
+  const keys = Object.keys(source);
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    target[key] = source[key];
+  }
+  return target;
 }
 
 
@@ -758,9 +776,19 @@ function structuredAnimationRecords(style) {
     }
   }
   if (raw === undefined || raw === null) return null;
-  const list = Array.isArray(raw) ? raw : [raw];
-  if (list.length === 0 || !list.every((r) => r && typeof r === 'object' && !Array.isArray(r))) return null;
-  return list.map((r) => ({ ...r }));
+  if (!Array.isArray(raw)) {
+    if (typeof raw !== 'object') return null;
+    return [copyRecordOwnProperties(raw)];
+  }
+  const len = raw.length;
+  if (len === 0) return null;
+  const out = new Array(len);
+  for (let i = 0; i < len; i += 1) {
+    const record = raw[i];
+    if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+    out[i] = copyRecordOwnProperties(record);
+  }
+  return out;
 }
 
 
@@ -805,11 +833,36 @@ function resolveAnimationRecordsWith(style, parseShorthand) {
   const psRaw = style.animationPlayState !== undefined ? style.animationPlayState
     : (style['animation-play-state'] !== undefined ? style['animation-play-state'] : undefined);
   if (psRaw !== undefined && psRaw !== null) {
-    const list = Array.isArray(psRaw) ? psRaw.map((s) => String(s)) : splitAnimationCommaList(String(psRaw));
-    if (!list || list.length === 0) return null;
-    const states = list.map(normalizePlayStateToken);
-    if (states.some((s) => s === null)) return null;
-    records = records.map((r, i) => ({ ...r, playState: states[i % states.length] }));
+    let states;
+    if (Array.isArray(psRaw)) {
+      const n = psRaw.length;
+      if (n === 0) return null;
+      states = new Array(n);
+      for (let i = 0; i < n; i += 1) {
+        const state = normalizePlayStateToken(String(psRaw[i]));
+        if (state === null) return null;
+        states[i] = state;
+      }
+    } else {
+      const list = splitAnimationCommaList(String(psRaw));
+      if (!list || list.length === 0) return null;
+      const n = list.length;
+      states = new Array(n);
+      for (let i = 0; i < n; i += 1) {
+        const state = normalizePlayStateToken(list[i]);
+        if (state === null) return null;
+        states[i] = state;
+      }
+    }
+    const recordCount = records.length;
+    const stateCount = states.length;
+    const withPlayState = new Array(recordCount);
+    for (let i = 0; i < recordCount; i += 1) {
+      const next = copyRecordOwnProperties(records[i]);
+      next.playState = states[i % stateCount];
+      withPlayState[i] = next;
+    }
+    records = withPlayState;
   }
   return records;
 }
@@ -862,7 +915,8 @@ export function animationRecordIsRunning(spec, keyframesOf, elapsedMs, overrideE
  * stays identical across both plan paths.
  */
 export function hasRunningAnimationRecord(style, keyframesOf, elapsedMs, overrideElapsed) {
-  const records = resolveAnimationRecordsForStyle(style) || [];
+  const records = resolveAnimationRecordsForStyle(style);
+  if (!records) return false;
   for (let i = 0; i < records.length; i += 1) {
     if (animationRecordIsRunning(records[i], keyframesOf, elapsedMs, overrideElapsed, i)) return true;
   }
@@ -1504,10 +1558,12 @@ function normalizeTransitionRecordList(raw) {
   else if (typeof raw === 'object') list = [raw];
   else return null;
   if (list.length === 0) return [];
-  const out = [];
-  for (const item of list) {
+  const len = list.length;
+  const out = new Array(len);
+  for (let i = 0; i < len; i += 1) {
+    const item = list[i];
     if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
-    out.push({ ...item });
+    out[i] = copyRecordOwnProperties(item);
   }
   return out;
 }
@@ -1546,8 +1602,17 @@ export function resolveTransitionRecordsForStyle(style, structured) {
     parsed = null;
   }
   if (parsed === null) return null;
-  const list = Array.isArray(parsed) ? parsed : [parsed];
-  return list.filter((record) => record && typeof record === 'object').map((record) => ({ ...record }));
+  if (!Array.isArray(parsed)) {
+    return parsed && typeof parsed === 'object' ? [copyRecordOwnProperties(parsed)] : [];
+  }
+  const list = parsed;
+  const len = list.length;
+  const out = [];
+  for (let i = 0; i < len; i += 1) {
+    const record = list[i];
+    if (record && typeof record === 'object') out.push(copyRecordOwnProperties(record));
+  }
+  return out;
 }
 
 
