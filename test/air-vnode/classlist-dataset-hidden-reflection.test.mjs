@@ -11,8 +11,8 @@
  *   camelCase keys reflect to data-kebab attributes and back.
  *
  * All elements are real virtual elements from createVirtualDocument()
- * (exported factory in src/air-vnode/index.mjs which re-exports the
- * VElement class from nodes.mjs). Pure Node, no browser.
+ * (exported factory in src/air-vnode/document.mjs, which returns
+ * VElement instances from nodes.mjs). Pure Node, no browser.
  */
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
