@@ -39,29 +39,86 @@ import {
 } from './inline-core-adapter.mjs';
 
 function normalizePriority(p) {
-  return String(p == null ? '' : p).trim().toLowerCase() === 'important' ? 'important' : '';
+  if (p === 'important' || p === '') return p;
+  if (p == null) return '';
+  return String(p).trim().toLowerCase() === 'important' ? 'important' : '';
 }
+const STYLE_NAME_CACHE_LIMIT = 4096;
+const CANONICAL_NAME_CACHE = new Map();
+const KEBAB_NAME_CACHE = new Map();
 /**
  * 规范化声明名（M1004）：标准属性名 ASCII 大小写不敏感，一律小写后转 camel；
  * `--custom` 保留原大小写（自定义属性大小写敏感）；`cssFloat` 特殊映射走 helpers。
+ * 结果按原始入参做有界 Map memo（与 helpers 同容量上限，溢出整表清空），热路径 O(1)。
  */
-function canonicalStyleName(raw) {
-  const s = String(raw == null ? '' : raw).trim();
+function canonicalStyleNameSlow(s) {
   if (s.startsWith('--')) return s;
-  if (s.toLowerCase() === 'cssfloat' || s.toLowerCase() === 'css-float') return 'float';
-  if (s.includes('-')) return toCamelStyleProp(s.toLowerCase());
+  const lower = s.toLowerCase();
+  if (lower === 'cssfloat' || lower === 'css-float') return 'float';
+  if (s.includes('-')) return toCamelStyleProp(lower);
   if (/^(?:webkit|moz|ms|o)[A-Z]/.test(s)) return s[0].toUpperCase() + s.slice(1);
-  if (/^[A-Z]+$/.test(s) || /^[A-Z][a-z]+$/.test(s)) return s.toLowerCase();
+  if (/^(?:[A-Z]+|[A-Z][a-z]+)$/.test(s)) return lower;
   return toCamelStyleProp(s);
 }
-/** camel 存储名 -> kebab 序列名（`item()` / 数字索引读取用）。 */
-function styleNameToKebab(camelName) {
-  const s = String(camelName);
-  if (s.startsWith('--')) return s;
-  if (s === 'cssFloat') return 'float';
-  const kebab = camelToKebab(s);
-  return /^(?:webkit|moz|ms|o)[A-Z]/.test(s) ? `-${kebab}` : kebab;
+function canonicalStyleName(raw) {
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (s.length === 0) return '';
+    const hit = CANONICAL_NAME_CACHE.get(s);
+    if (hit !== undefined) return hit;
+    const out = canonicalStyleNameSlow(s);
+    if (CANONICAL_NAME_CACHE.size >= STYLE_NAME_CACHE_LIMIT) CANONICAL_NAME_CACHE.clear();
+    CANONICAL_NAME_CACHE.set(s, out);
+    return out;
+  }
+  const s = String(raw == null ? '' : raw).trim();
+  if (s.length === 0) return '';
+  const hit = CANONICAL_NAME_CACHE.get(s);
+  if (hit !== undefined) return hit;
+  const out = canonicalStyleNameSlow(s);
+  if (CANONICAL_NAME_CACHE.size >= STYLE_NAME_CACHE_LIMIT) CANONICAL_NAME_CACHE.clear();
+  CANONICAL_NAME_CACHE.set(s, out);
+  return out;
 }
+/** camel 存储名 -> kebab 序列名（`item()` / 数字索引读取用）；有界 Map memo。 */
+function styleNameToKebab(camelName) {
+  const s = typeof camelName === 'string' ? camelName : String(camelName);
+  const hit = KEBAB_NAME_CACHE.get(s);
+  if (hit !== undefined) return hit;
+  let out;
+  if (s.startsWith('--')) out = s;
+  else if (s === 'cssFloat') out = 'float';
+  else {
+    const kebab = camelToKebab(s);
+    out = /^(?:webkit|moz|ms|o)[A-Z]/.test(s) ? `-${kebab}` : kebab;
+  }
+  if (KEBAB_NAME_CACHE.size >= STYLE_NAME_CACHE_LIMIT) KEBAB_NAME_CACHE.clear();
+  KEBAB_NAME_CACHE.set(s, out);
+  return out;
+}
+// 模块加载时预建常用属性表（每帧 rAF 批量写 style 的 HUD/2D 动画热属性），首写即 O(1) 命中。
+const PRESEEDED_CAMEL_PROPS = [
+  'transform', 'opacity', 'left', 'top', 'right', 'bottom', 'width', 'height',
+  'display', 'visibility', 'color', 'backgroundColor', 'backgroundImage', 'backgroundPosition',
+  'backgroundSize', 'backgroundRepeat', 'fontSize', 'fontWeight', 'fontFamily', 'lineHeight',
+  'letterSpacing', 'textAlign', 'textDecoration', 'marginTop', 'marginRight', 'marginBottom',
+  'marginLeft', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth',
+  'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth', 'borderTopColor', 'borderRightColor',
+  'borderBottomColor', 'borderLeftColor', 'borderRadius', 'zIndex', 'position', 'overflow',
+  'overflowX', 'overflowY', 'flexDirection', 'justifyContent', 'alignItems', 'gap', 'rowGap',
+  'columnGap', 'pointerEvents', 'userSelect', 'willChange', 'transition', 'animation', 'boxShadow',
+  'filter', 'clipPath', 'scale', 'rotate', 'translate',
+];
+for (const camel of PRESEEDED_CAMEL_PROPS) {
+  const kebab = camelToKebab(camel);
+  CANONICAL_NAME_CACHE.set(camel, camel);
+  CANONICAL_NAME_CACHE.set(kebab, camel);
+  KEBAB_NAME_CACHE.set(camel, kebab);
+}
+CANONICAL_NAME_CACHE.set('-webkit-transform', 'WebkitTransform');
+CANONICAL_NAME_CACHE.set('webkitTransform', 'WebkitTransform');
+CANONICAL_NAME_CACHE.set('WebkitTransform', 'WebkitTransform');
+KEBAB_NAME_CACHE.set('WebkitTransform', '-webkit-transform');
 /** CSS escape 消费终点（供本地长手列表/空白切分跳过转义字符）。 */
 function consumeCssEscapeEnd(s, i) {
   if (i + 1 >= s.length) return i + 1;
@@ -369,11 +426,11 @@ export class VStyleDeclaration {
     this._entries = next;
     if (this._onChange) this._onChange();
   }
-  _setProp(camelName, value, priority) {
-    const adapter = requireInlineCoreAdapter('set_property');
+  _setProp(camelName, value, priority, resolvedAdapter) {
+    const adapter = resolvedAdapter || requireInlineCoreAdapter('set_property');
     const prio = normalizePriority(priority);
     value = String(value == null ? '' : value);
-    if (value.trim() === '') value = '';
+    if (value !== '' && value.trim() === '') value = '';
     const longhands = longhandsOfShorthand(camelName);
     if (value === '') {
       if (longhands) {
@@ -453,10 +510,10 @@ export class VStyleDeclaration {
   get cssText() { return serializeEntriesForCssText(this._entries); }
   set cssText(v) { this._applyCssText(v); }
   setProperty(name, value, priority) {
-    requireInlineCoreAdapter('set_property');
+    const adapter = requireInlineCoreAdapter('set_property');
     const camel = canonicalStyleName(name);
     if (camel === '') return;
-    this._setProp(camel, value == null ? '' : String(value), normalizePriority(priority));
+    this._setProp(camel, value == null ? '' : String(value), priority, adapter);
   }
   getPropertyValue(name) {
     const camel = canonicalStyleName(name);
