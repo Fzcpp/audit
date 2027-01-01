@@ -1553,12 +1553,27 @@ export function createScriptRunner(context) {
       }
       const exportCache = new Map();
       let linkFailure = null;
+      const hasSidecarParsedInLinkGraph = (() => {
+        let found = false;
+        const seenRecords = new Set();
+        const scan = (rec) => {
+          if (!rec || seenRecords.has(rec.key)) return;
+          seenRecords.add(rec.key);
+          if (rec.sidecarParsed) found = true;
+          for (const e of (rec.parsed && rec.parsed.dependencies) || []) {
+            const d = moduleCache.get('url:' + e.url);
+            if (d) scan(d);
+          }
+        };
+        scan(record);
+        return found;
+      })();
       const sidecarLinkGuard = !!record.sidecarParsed && !isValidSidecarParsed(record.parsed);
       if (sidecarLinkGuard) {
         throw sidecarInternalError(record, 'sidecar parsed metadata failed validation during link');
       }
       function recordLinkFailure(failure) {
-        if (record.sidecarParsed) {
+        if (hasSidecarParsedInLinkGraph) {
           linkFailure = failure;
           throw sidecarInternalError(record, 'sidecar parsed export metadata is inconsistent with linked dependencies');
         }
@@ -2470,14 +2485,35 @@ export function createScriptRunner(context) {
           try {
             validateModuleLinks(record, new Set());
           } catch (err) {
-            if (record.state !== "failed") {
-              record.state = "failed";
-              record.failure = err;
-              record.failureKind = "module";
+            if (err && err.__airSidecarInternal) {
+              recordMalformedSidecarHit(null, moduleBase);
+              rollbackSidecarRecords();
+              record.state = "prepared";
+              record.visitState = "new";
+              validateModuleLinks(record, new Set());
+            } else {
+              if (record.state !== "failed") {
+                record.state = "failed";
+                record.failure = err;
+                record.failureKind = "module";
+              }
+              throw err;
             }
-            throw err;
           }
-          await evaluateModuleGraph(record, evalContext);
+          try {
+            await evaluateModuleGraph(record, evalContext);
+          } catch (err) {
+            if (err && err.__airSidecarInternal) {
+              recordMalformedSidecarHit(null, moduleBase);
+              rollbackSidecarRecords();
+              record.visitState = "new";
+              evalContext.evaluatedOrder.length = 0;
+              validateModuleLinks(record, new Set());
+              await evaluateModuleGraph(record, evalContext);
+            } else {
+              throw err;
+            }
+          }
         })().then(() => {
           fillModuleEntry(entry, record);
           hooks.markExecuted();

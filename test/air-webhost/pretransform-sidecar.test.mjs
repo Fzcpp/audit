@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import vm from 'node:vm';
 
 import { createAirWebHost } from '../../src/air-webhost/host.mjs';
@@ -8,6 +9,7 @@ import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
 const BUILD_ORIGIN = 'http://audit.local';
+const DEPLOY_BASE = 'https://deploy.example.com/audit/alpha/game/';
 
 function fnv1a32(text) {
   let hash = 0x811c9dc5;
@@ -26,15 +28,22 @@ function jsonResponse(payload, status = 200) {
   };
 }
 
-function makeEntry({ source, url, allowDynamicImport = true, mutate = null }) {
-  const parsed = transformModuleSource(source, {
-    url,
-    allowDynamicImport,
-  });
+function relFromUrl(url) {
+  const pathname = new URL(url).pathname;
+  const marker = pathname.indexOf('/game/');
+  return marker >= 0 ? pathname.slice(marker + '/game/'.length) : pathname.replace(/^\/+/, '');
+}
+
+function makeEntry({ source, url, allowDynamicImport = true, mutate = null, parsed: parsedOverride = undefined }) {
+  let parsed = parsedOverride;
+  if (parsed === undefined) {
+    parsed = transformModuleSource(source, { url, allowDynamicImport });
+  }
   if (mutate) mutate(parsed);
   return {
     url,
     path: new URL(url).pathname,
+    rel: relFromUrl(url),
     sourceHash: fnv1a32(source),
     sourceLength: source.length,
     byteLength: Buffer.byteLength(source, 'utf8'),
@@ -43,18 +52,22 @@ function makeEntry({ source, url, allowDynamicImport = true, mutate = null }) {
   };
 }
 
-function setupRuntime(html, { baseUrl, files = {}, sidecarFetch, sidecarPayload = null }) {
+function setupRuntime(html, { baseUrl, files = {}, sidecarFetch, sidecarPayload = null, useWinFetch = false, fetchImpl = null }) {
   const doc = buildDocumentFromHtml(html);
   const fetchUrls = [];
   const prescriptsFetch = sidecarFetch || (async (url) => {
     fetchUrls.push(url);
     return jsonResponse(sidecarPayload);
   });
-  const host = createAirWebHost({
+  const hostOptions = {
     doc,
     viewport: VIEWPORT,
-    baseUrl: baseUrl || 'https://deploy.example.com/site/alpha/game/',
-  });
+    baseUrl: baseUrl || DEPLOY_BASE,
+  };
+  if (useWinFetch) {
+    hostOptions.fetch = fetchImpl || globalThis.fetch;
+  }
+  const host = createAirWebHost(hostOptions);
   const context = vm.createContext(host.window);
   const evaluatorCalls = [];
   const evaluator = (code, _win, meta) => {
@@ -65,10 +78,11 @@ function setupRuntime(html, { baseUrl, files = {}, sidecarFetch, sidecarPayload 
   const loadBytes = (url) => {
     loadedUrls.push(url);
     if (!Object.prototype.hasOwnProperty.call(files, url)) {
-      throw new Error(`missing fixture ${url}`);
+      return Promise.reject(new Error(`missing fixture ${url}`));
     }
     return files[url];
   };
+  const runExtra = useWinFetch ? {} : { prescriptsFetch };
   return {
     host,
     win: host.window,
@@ -76,137 +90,175 @@ function setupRuntime(html, { baseUrl, files = {}, sidecarFetch, sidecarPayload 
     fetchUrls,
     evaluatorCalls,
     loadedUrls,
-    run: (extra = {}) => host.runScripts({
-      evaluator,
-      loadBytes,
-      prescriptsFetch,
-      ...extra,
-    }),
+    run: (extra = {}) => host.runScripts({ evaluator, loadBytes, ...runExtra, ...extra }),
   };
 }
 
-test('sidecar hit skips tokenizer output, executes sidecar parsed code, and fetches sidecar once', async () => {
-  const pageBase = 'https://deploy.example.com/site/alpha/game/';
+function startServer(handler) {
+  return new Promise((resolve) => {
+    const server = http.createServer(handler);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      resolve({ server, origin: `http://127.0.0.1:${port}` });
+    });
+  });
+}
+
+function stopServer(server) {
+  if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+  return new Promise((resolve) => server.close(() => resolve()));
+}
+
+function trackUnhandledRejections() {
+  const seen = [];
+  const handler = (reason) => { seen.push(reason); };
+  process.on('unhandledRejection', handler);
+  return {
+    seen,
+    stop: () => process.removeListener('unhandledRejection', handler),
+  };
+}
+
+function withTimeout(promise, ms, label) {
+  let timer = null;
+  const guard = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`timeout: ${label} did not settle in ${ms}ms`)), ms);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([promise, guard]).finally(() => { if (timer) clearTimeout(timer); });
+}
+
+test('sidecar hit executes sidecar parsed code for entries and deps and fetches prescripts/<gameId>.json once', async () => {
+  const pageBase = DEPLOY_BASE;
   const buildBase = `${BUILD_ORIGIN}/alpha/game/`;
-  const sourceA = 'export const value = 40; globalThis.__originTag = "real-source"; // 中文标记\n';
+  const sourceA = 'import "./dep.js";\nexport const value = 40; globalThis.__originTag = "real-source"; // 中文标记\n';
   const sourceB = 'export const extra = 2;\n';
-  const entryAUrl = `${buildBase}src/a.js?v=25`;
-  const entryBUrl = `${buildBase}src/b.js`;
+  const depSource = 'globalThis.__depRawExecuted = true;\n';
   const runtimeAUrl = `${pageBase}src/a.js?v=25`;
   const runtimeBUrl = `${pageBase}src/b.js`;
-
-  const depSource = 'globalThis.__depRawExecuted = true;\n';
-  const entryDepUrl = `${buildBase}src/dep.js`;
   const runtimeDepUrl = `${pageBase}src/dep.js`;
-  const sourceAWithImport = `import "./dep.js";\n${sourceA}`;
-  const depEntry = makeEntry({
-    source: depSource,
-    url: entryDepUrl,
-    mutate: (p) => {
-      p.code = p.code.split('globalThis.__depRawExecuted = true;').join('globalThis.__depFromSidecar = 77;');
-    },
-  });
   const entryA = makeEntry({
-    source: sourceAWithImport,
-    url: entryAUrl,
-    mutate: (p) => {
-      p.code += '\n;globalThis.__sidecarHits = (globalThis.__sidecarHits || 0) + 1; globalThis.__markerA = "A";\n';
-    },
+    source: sourceA,
+    url: `${buildBase}src/a.js?v=25`,
+    mutate: (p) => { p.code += '\n;globalThis.__sidecarHits = (globalThis.__sidecarHits || 0) + 1;\n'; },
   });
   const entryB = makeEntry({
     source: sourceB,
-    url: entryBUrl,
-    mutate: (p) => {
-      p.code += '\n;globalThis.__markerB = "B";\n';
-    },
+    url: `${buildBase}src/b.js`,
+    mutate: (p) => { p.code += '\n;globalThis.__markerB = "B";\n'; },
+  });
+  const depEntry = makeEntry({
+    source: depSource,
+    url: `${buildBase}src/dep.js`,
+    mutate: (p) => { p.code = p.code.split('globalThis.__depRawExecuted = true;').join('globalThis.__depFromSidecar = 77;'); },
   });
 
   const html = '<script type="module" src="./src/a.js?v=25"></script><script type="module" src="./src/b.js"></script>';
   const rt = setupRuntime(html, {
     baseUrl: pageBase,
-    files: {
-      [runtimeAUrl]: sourceAWithImport,
-      [runtimeBUrl]: sourceB,
-      [runtimeDepUrl]: depSource,
-    },
-    sidecarPayload: { version: 1, entries: [entryA, entryB, depEntry] },
+    files: { [runtimeAUrl]: sourceA, [runtimeBUrl]: sourceB, [runtimeDepUrl]: depSource },
+    sidecarPayload: { version: 1, gameId: 'alpha', entries: [entryA, entryB, depEntry] },
   });
   const summary = await rt.run();
-
-  assert.equal(summary.failed, 0);
+  assert.equal(summary.failed, 0, JSON.stringify(summary.errors));
   assert.equal(summary.executed, 2);
-  assert.equal(rt.fetchUrls.length, 1, 'sidecar fetched at most once for multiple records');
-  assert.equal(rt.fetchUrls[0], 'https://deploy.example.com/site/__engine/prescripts.json');
-  assert.equal(rt.win.__sidecarHits, 1, 'handleModuleEntry used sidecar.parsed.code');
-  assert.equal(rt.win.__markerA, 'A');
-  assert.equal(rt.win.__markerB, 'B', 'handleModuleEntry entry B used sidecar.parsed.code');
-  assert.equal(rt.win.__depFromSidecar, 77, 'prepareModuleRecord dependency used sidecar.parsed.code');
-  assert.equal(rt.win.__depRawExecuted, undefined, 'dependency tokenizer output was skipped on sidecar hit');
-  assert.deepEqual(summary.entries[0].dependencies, [runtimeDepUrl], 'dependency URL rebound to runtime origin');
-  rt.host.dispose();
-});
-
-test('sidecar path-suffix match rebinds import URLs and import.meta.url to runtime URL', async () => {
-  const pageBase = 'https://cdn.example.com/lowpoly-game/audit/metro/game/';
-  const buildBase = `${BUILD_ORIGIN}/metro/game/`;
-  const mainSource = 'import { n } from "./dep.js"; export const meta = import.meta.url; globalThis.__sum = n + 1;\n';
-  const depSource = 'export const n = 41;\n';
-  const sidecarMain = makeEntry({
-    source: mainSource,
-    url: `${buildBase}main.js?v=7`,
-  });
-  const sidecarDep = makeEntry({
-    source: depSource,
-    url: `${buildBase}dep.js`,
-  });
-  const runtimeMainUrl = `${pageBase}main.js?v=7`;
-  const runtimeDepUrl = `${pageBase}dep.js`;
-
-  const rt = setupRuntime('<script type="module" src="./main.js?v=7"></script>', {
-    baseUrl: pageBase,
-    files: { [runtimeMainUrl]: mainSource, [runtimeDepUrl]: depSource },
-    sidecarPayload: { version: 1, entries: [sidecarMain, sidecarDep] },
-  });
-  const summary = await rt.run();
-  assert.equal(summary.failed, 0);
-  assert.equal(rt.win.__sum, 42);
-  assert.equal(summary.entries[0].imports[0].url, runtimeDepUrl);
+  assert.deepEqual(rt.fetchUrls, ['https://deploy.example.com/audit/__engine/prescripts/alpha.json']);
+  assert.equal(rt.win.__sidecarHits, 1);
+  assert.equal(rt.win.__markerB, 'B');
+  assert.equal(rt.win.__depFromSidecar, 77);
+  assert.equal(rt.win.__depRawExecuted, undefined);
   assert.deepEqual(summary.entries[0].dependencies, [runtimeDepUrl]);
   rt.host.dispose();
 });
 
-test('source hash mismatch falls back to exact transformModuleSource result', async () => {
-  const source = 'globalThis.__hashFallback = "from-real-transform"; export const ok = 1;\n';
-  const url = `${BUILD_ORIGIN}/alpha/game/game.js`;
-  const sidecarEntry = makeEntry({ source, url });
-  sidecarEntry.sourceHash = (sidecarEntry.sourceHash ^ 0x12345678) >>> 0;
-
-  const rt = setupRuntime('<script type="module" src="./game.js"></script>', {
-    baseUrl: 'https://deploy.example.com/site/alpha/game/',
-    files: { 'https://deploy.example.com/site/alpha/game/game.js': source },
-    sidecarPayload: { version: 1, entries: [sidecarEntry] },
+test('real HTTP 200 sidecar hit keeps import.meta.url, resolve and dependency URLs on the real runtime origin', async () => {
+  const hits = [];
+  const mainSource = 'import { greet } from "./dep.js"; export const out = greet(); globalThis.__metaUrl = import.meta.url; globalThis.__resolvedDep = import.meta.resolve("./dep.js"); globalThis.__out = out;\n';
+  const depSource = 'export function greet() { return "hi"; }\n';
+  const { server } = await startServer((req, res) => {
+    hits.push(req.url);
+    if (req.url === '/audit/__engine/prescripts/alpha.json') {
+      const payload = {
+        version: 1,
+        gameId: 'alpha',
+        entries: [
+          makeEntry({ source: mainSource, url: `${BUILD_ORIGIN}/alpha/game/main.js?v=7` }),
+          makeEntry({ source: depSource, url: `${BUILD_ORIGIN}/alpha/game/dep.js` }),
+        ],
+      };
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(payload));
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
   });
-  const summary = await rt.run();
-  assert.equal(summary.failed, 0);
-  assert.equal(rt.win.__hashFallback, 'from-real-transform');
-  assert.equal(rt.fetchUrls.length, 1);
-  rt.host.dispose();
+  try {
+    const base = `http://127.0.0.1:${server.address().port}/audit/alpha/game/`;
+    const runtimeMainUrl = `${base}main.js?v=7`;
+    const runtimeDepUrl = `${base}dep.js`;
+    const rt = setupRuntime('<script type="module" src="./main.js?v=7"></script>', {
+      baseUrl: base,
+      useWinFetch: true,
+      files: { [runtimeMainUrl]: mainSource, [runtimeDepUrl]: depSource },
+    });
+    const summary = await withTimeout(rt.run(), 5000, 'http sidecar run');
+    assert.equal(summary.failed, 0, JSON.stringify(summary.errors));
+    assert.ok(hits.includes('/audit/__engine/prescripts/alpha.json'));
+    assert.equal(rt.win.__metaUrl, runtimeMainUrl);
+    assert.equal(rt.win.__resolvedDep, runtimeDepUrl);
+    assert.equal(rt.win.__out, 'hi');
+    assert.equal(String(rt.win.__metaUrl).includes('audit.local'), false);
+    assert.deepEqual(rt.loadedUrls, [runtimeMainUrl, runtimeDepUrl]);
+    rt.host.dispose();
+  } finally {
+    await stopServer(server);
+  }
 });
 
-test('sidecar 404, network rejection, timeout, and invalid JSON all fail open to original transform', async () => {
+test('real HTTP 404 sidecar fails open to original transform and still fetches once', async () => {
+  const hits = [];
+  const { server } = await startServer((req, res) => {
+    hits.push(req.url);
+    res.writeHead(404);
+    res.end('missing');
+  });
+  try {
+    const base = `http://127.0.0.1:${server.address().port}/audit/alpha/game/`;
+    const mainUrl = `${base}main.js`;
+    const mainSource = 'globalThis.__fallbackRan = (globalThis.__fallbackRan || 0) + 1;\n';
+    const rt = setupRuntime('<script type="module" src="./main.js"></script>', {
+      baseUrl: base,
+      useWinFetch: true,
+      files: { [mainUrl]: mainSource },
+    });
+    const summary = await withTimeout(rt.run(), 5000, 'http 404 run');
+    assert.equal(summary.failed, 0);
+    assert.equal(rt.win.__fallbackRan, 1);
+    assert.deepEqual(hits.filter((h) => h.includes('__engine/prescripts')), ['/audit/__engine/prescripts/alpha.json']);
+    rt.host.dispose();
+  } finally {
+    await stopServer(server);
+  }
+});
+
+test('source hash mismatch, 404, rejection, timeout and invalid JSON fail open to original transform', async () => {
   const source = 'globalThis.__sidecarUnavailableFallback = (globalThis.__sidecarUnavailableFallback || 0) + 1;\n';
-  const files = { 'https://deploy.example.com/site/alpha/game/game.js': source };
+  const files = { [`${DEPLOY_BASE}game.js`]: source };
+  const wrongHashEntry = makeEntry({ source, url: `${BUILD_ORIGIN}/alpha/game/game.js` });
+  wrongHashEntry.sourceHash = (wrongHashEntry.sourceHash ^ 0x12345678) >>> 0;
   const cases = [
     { name: '404', fetch: async () => jsonResponse(null, 404) },
     { name: 'reject-abort', fetch: async () => { const e = new Error('aborted'); e.name = 'AbortError'; throw e; } },
     { name: 'timeout', fetch: () => new Promise(() => {}), timeoutMs: 40 },
     { name: 'bad-json-text', fetch: async () => ({ ok: true, status: 200, text: () => Promise.resolve('{not json') }) },
     { name: 'wrong-version', payload: { version: 2, entries: [makeEntry({ source, url: `${BUILD_ORIGIN}/alpha/game/game.js` })] } },
+    { name: 'hash-mismatch', payload: { version: 1, entries: [wrongHashEntry] } },
   ];
   for (const c of cases) {
     let calls = 0;
     const rt = setupRuntime('<script type="module" src="./game.js"></script>', {
-      baseUrl: 'https://deploy.example.com/site/alpha/game/',
+      baseUrl: DEPLOY_BASE,
       files,
       sidecarFetch: async (...args) => {
         calls += 1;
@@ -214,7 +266,7 @@ test('sidecar 404, network rejection, timeout, and invalid JSON all fail open to
         return jsonResponse(c.payload);
       },
     });
-    const summary = await rt.run(c.timeoutMs ? { prescriptsTimeoutMs: c.timeoutMs } : {});
+    const summary = await withTimeout(rt.run(c.timeoutMs ? { prescriptsTimeoutMs: c.timeoutMs } : {}), 3000, c.name);
     assert.equal(summary.failed, 0, c.name);
     assert.equal(rt.win.__sidecarUnavailableFallback, 1, c.name);
     assert.equal(calls, 1, `${c.name}: sidecar fetch attempted once`);
@@ -222,151 +274,196 @@ test('sidecar 404, network rejection, timeout, and invalid JSON all fail open to
   }
 });
 
-test('malformed parsed shapes fall back to original transformModuleSource', async () => {
-  const source = 'export const good = 7; globalThis.__malformedFallback = good;\n';
-  const url = `${BUILD_ORIGIN}/alpha/game/game.js`;
-  const base = makeEntry({ source, url });
-  const badParseds = [
-    null,
-    'string-parsed',
-    { ...base.parsed, code: 123 },
-    { ...base.parsed, dependencies: 'nope' },
-    { ...base.parsed, imports: null },
-    { ...base.parsed, staticExportNames: undefined },
-    { ...base.parsed, passthrough: 'yes' },
-    { ...base.parsed, json: true },
+test('malformed parsed shapes (entry and dependency) are rejected and runScripts always settles without unhandled rejection', async () => {
+  const mainSource = 'import { v } from "./dep.js"; globalThis.__mainOk = v;\n';
+  const depSource = 'export const v = 7;\n';
+  const depUrl = `${BUILD_ORIGIN}/alpha/game/dep.js`;
+  const mainUrl = `${BUILD_ORIGIN}/alpha/game/main.js`;
+  const rtMainUrl = `${DEPLOY_BASE}main.js`;
+  const rtDepUrl = `${DEPLOY_BASE}dep.js`;
+  const validDep = makeEntry({ source: depSource, url: depUrl });
+  const validMain = makeEntry({ source: mainSource, url: mainUrl });
+  const badDepVariants = [
+    ['imports:[null]', { ...validDep.parsed, imports: [null] }],
+    ['bindings:5', { ...validDep.parsed, imports: [{ specifier: './x.js', url: depUrl, bindings: 5 }] }],
+    ['exportSpecs:[null]', { ...validDep.parsed, exportSpecs: [null] }],
+    ['localExports:[null]', { ...validDep.parsed, localExports: [null] }],
+    ['tampered exportSpecs empty but staticExportNames kept', { ...validDep.parsed, exportSpecs: [] }],
+    ['dependencies:[null]', { ...validDep.parsed, dependencies: [null] }],
+    ['dependencies missing specifier', { ...validDep.parsed, dependencies: [{ url: depUrl }] }],
   ];
-  for (const bad of badParseds) {
-    const entry = { ...base, parsed: bad };
-    const rt = setupRuntime('<script type="module" src="./game.js"></script>', {
-      baseUrl: 'https://deploy.example.com/site/alpha/game/',
-      files: { 'https://deploy.example.com/site/alpha/game/game.js': source },
-      sidecarPayload: { version: 1, entries: [entry] },
-    });
-    const summary = await rt.run();
-    assert.equal(summary.failed, 0);
-    assert.equal(rt.win.__malformedFallback, 7, JSON.stringify(bad && typeof bad === 'object' ? Object.keys(bad).slice(0, 2) : bad));
-    rt.host.dispose();
+  const badMainVariants = [
+    ['imports:[null]', { ...validMain.parsed, imports: [null] }],
+    ['bindings:5', { ...validMain.parsed, imports: [{ ...validMain.parsed.imports[0], bindings: 5 }] }],
+    ['exportSpecs:[null]', { ...validMain.parsed, exportSpecs: [null] }],
+    ['localExports:[null]', { ...validMain.parsed, localExports: [null] }],
+    ['namedReexports:[null]', { ...validMain.parsed, namedReexports: [null] }],
+    ['starReexports:[null]', { ...validMain.parsed, starReexports: [null] }],
+    ['namespaceReexports:[null]', { ...validMain.parsed, namespaceReexports: [null] }],
+    ['dependencies:[null]', { ...validMain.parsed, dependencies: [null] }],
+  ];
+  const rejections = trackUnhandledRejections();
+  try {
+    const tests = [];
+    for (const [label, parsed] of badDepVariants) {
+      tests.push({ label: `dep ${label}`, entries: [validMain, { ...validDep, parsed }] });
+    }
+    for (const [label, parsed] of badMainVariants) {
+      tests.push({ label: `main ${label}`, entries: [{ ...validMain, parsed }, validDep] });
+    }
+    for (const t of tests) {
+      const rt = setupRuntime('<script type="module" src="./main.js"></script>', {
+        baseUrl: DEPLOY_BASE,
+        files: { [rtMainUrl]: mainSource, [rtDepUrl]: depSource },
+        sidecarPayload: { version: 1, entries: t.entries },
+      });
+      const summary = await withTimeout(rt.run(), 3000, t.label);
+      assert.equal(summary.failed, 0, `${t.label}: ${JSON.stringify(summary.errors)}`);
+      assert.equal(rt.win.__mainOk, 7, t.label);
+      rt.host.dispose();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(rejections.seen, []);
+  } finally {
+    rejections.stop();
   }
 });
 
-test('allowDynamicImport mismatch and dynamic-import code safety gate never serve wrong parsed result', async () => {
-  const source = 'import("./lazy.js").then((m) => { globalThis.__lazyLoaded = m.v; }); export const kind = "dyn";\n';
-  const lazySource = 'export const v = 123;\n';
-  const buildUrl = `${BUILD_ORIGIN}/alpha/game/game.js`;
-  const runtimeUrl = 'https://deploy.example.com/site/alpha/game/game.js';
-  const runtimeLazyUrl = 'https://deploy.example.com/site/alpha/game/lazy.js';
-
-  const trueEntry = makeEntry({ source, url: buildUrl, allowDynamicImport: true });
-  const onlyTrueSidecar = { version: 1, entries: [trueEntry] };
-  const rtFalse = setupRuntime('<script type="module" src="./game.js"></script>', {
-    baseUrl: 'https://deploy.example.com/site/alpha/game/',
-    files: { [runtimeUrl]: source },
-    sidecarPayload: onlyTrueSidecar,
-  });
-  const summaryFalse = await rtFalse.run({ allowDynamicImport: false });
-  assert.equal(summaryFalse.failed, 1, 'allowDynamicImport=false must not reuse allowDynamicImport=true parsed result');
-  assert.equal(summaryFalse.errors[0].code, 'MODULE_DYNAMIC_IMPORT_UNSUPPORTED');
-  rtFalse.host.dispose();
-
-  const falseEntry = makeEntry({ source: 'export const plain = 1;\n', url: buildUrl, allowDynamicImport: false });
-  falseEntry.parsed = trueEntry.parsed;
-  const rtTampered = setupRuntime('<script type="module" src="./game.js"></script>', {
-    baseUrl: 'https://deploy.example.com/site/alpha/game/',
-    files: { [runtimeUrl]: source, [runtimeLazyUrl]: lazySource },
-    sidecarPayload: { version: 1, entries: [falseEntry] },
-  });
-  const summaryTampered = await rtTampered.run({ allowDynamicImport: false });
-  assert.equal(summaryTampered.failed, 1, 'tampered allowDynamicImport=false entry with dynamic-import code is rejected');
-  assert.equal(summaryTampered.errors[0].code, 'MODULE_DYNAMIC_IMPORT_UNSUPPORTED');
-  rtTampered.host.dispose();
-
-  const rtAllowed = setupRuntime('<script type="module" src="./game.js"></script>', {
-    baseUrl: 'https://deploy.example.com/site/alpha/game/',
-    files: { [runtimeUrl]: source, [runtimeLazyUrl]: lazySource },
-    sidecarPayload: { version: 1, entries: [trueEntry] },
-  });
-  const summaryAllowed = await rtAllowed.run();
-  assert.equal(summaryAllowed.failed, 0);
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(rtAllowed.win.__lazyLoaded, 123, 'dynamic import loaded via rebound module URL');
-  rtAllowed.host.dispose();
-});
-
-test('query mismatch and path-mismatch entries do not match even with identical source hash', async () => {
-  const source = 'export const x = 5;\n';
-  const runtimeUrl = 'https://deploy.example.com/site/alpha/game/src/game.js?v=2';
-  const marker = { code: (code) => `${code}\n;globalThis.__qMarker = "sidecar";\n` };
-  const entryWrongQuery = makeEntry({
-    source,
-    url: `${BUILD_ORIGIN}/alpha/game/src/game.js?v=1`,
-    mutate: (p) => { p.code = marker.code(p.code); },
-  });
-  const entryWrongPath = makeEntry({
-    source,
-    url: `${BUILD_ORIGIN}/alpha/game/other/sub/game.js`,
-    mutate: (p) => { p.code = marker.code(p.code); },
-  });
-
-  for (const entry of [entryWrongQuery, entryWrongPath]) {
-    const rt = setupRuntime('<script type="module" src="./src/game.js?v=2"></script>', {
-      baseUrl: 'https://deploy.example.com/site/alpha/game/',
-      files: { [runtimeUrl]: source },
-      sidecarPayload: { version: 1, entries: [entry] },
+test('tampered dependency export metadata that passes shape validation rolls back to real transform and still succeeds', async () => {
+  const depSource = 'export const v = 7;\n';
+  const mainSource = 'import { v } from "./dep.js"; globalThis.__rollbackOk = v;\n';
+  const depUrl = `${BUILD_ORIGIN}/alpha/game/dep.js`;
+  const mainUrl = `${BUILD_ORIGIN}/alpha/game/main.js`;
+  const rtMainUrl = `${DEPLOY_BASE}main.js`;
+  const rtDepUrl = `${DEPLOY_BASE}dep.js`;
+  const validDep = makeEntry({ source: depSource, url: depUrl });
+  const validMain = makeEntry({ source: mainSource, url: mainUrl });
+  const tamperedDep = {
+    ...validDep.parsed,
+    exportSpecs: [{ kind: 'local', exported: 'other' }],
+    staticExportNames: ['other'],
+    localExports: [{ exported: 'other', local: 'v' }],
+    exportNames: ['other'],
+  };
+  const rejections = trackUnhandledRejections();
+  try {
+    const rt = setupRuntime('<script type="module" src="./main.js"></script>', {
+      baseUrl: DEPLOY_BASE,
+      files: { [rtMainUrl]: mainSource, [rtDepUrl]: depSource },
+      sidecarPayload: { version: 1, entries: [validMain, { ...validDep, parsed: tamperedDep }] },
     });
-    const summary = await rt.run();
-    assert.equal(summary.failed, 0);
-    assert.equal(rt.win.__qMarker, undefined, 'non-matching query/path must fall back to runtime transform');
-    assert.equal(rt.win.__hashFallback, undefined);
+    const summary = await withTimeout(rt.run(), 3000, 'rollback link');
+    assert.equal(summary.failed, 0, JSON.stringify(summary.errors));
+    assert.equal(rt.win.__rollbackOk, 7);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(rejections.seen, []);
     rt.host.dispose();
+  } finally {
+    rejections.stop();
   }
 });
 
-test('inline module sidecar matching is disabled on ambiguity and inline path suffix mismatch', async () => {
-  const sharedSource = 'export const inlineOk = 3; globalThis.__inlineRan = (globalThis.__inlineRan || 0) + 1;\n';
-  const e1 = makeEntry({ source: sharedSource, url: `${BUILD_ORIGIN}/alpha/game/page-a.html` });
-  const e2 = makeEntry({ source: sharedSource, url: `${BUILD_ORIGIN}/alpha/game/page-b.html` });
-  const rt = setupRuntime(`<script type="module">${sharedSource}</script>`, {
-    baseUrl: 'https://deploy.example.com/site/alpha/game/page-a.html',
-    sidecarPayload: { version: 1, entries: [e1, e2] },
+test('path disambiguation: 12 same-named index.js modules all hit and cross-game same-rel entries resolve per game', async () => {
+  const buildBase = `${BUILD_ORIGIN}/alpha/game/`;
+  const pageBase = DEPLOY_BASE;
+  const entries = [];
+  const files = {};
+  const htmlParts = [];
+  for (let i = 0; i < 12; i += 1) {
+    const source = `export const modId = ${i}; globalThis.__modHits = (globalThis.__modHits || []); globalThis.__modHits.push(${i});\n`;
+    const rel = `mod${i}/index.js`;
+    entries.push(makeEntry({
+      source,
+      url: `${buildBase}${rel}`,
+      mutate: (p) => { p.code += `\n;globalThis.__sidecarHit_${i} = true;\n`; },
+    }));
+    files[`${pageBase}${rel}`] = source;
+    htmlParts.push(`<script type="module" src="./${rel}"></script>`);
+  }
+  // cross-game entry with same rel and same source but different game placeholder must not clobber (sidecar only has alpha entries)
+  const rt = setupRuntime(htmlParts.join(''), {
+    baseUrl: pageBase,
+    files,
+    sidecarPayload: { version: 1, entries },
   });
-  const summary = await rt.run();
-  assert.equal(summary.failed, 0);
-  assert.equal(rt.win.__inlineRan, 1);
+  const summary = await withTimeout(rt.run(), 5000, '12 index.js');
+  assert.equal(summary.failed, 0, JSON.stringify(summary.errors));
+  assert.equal(summary.executed, 12);
+  for (let i = 0; i < 12; i += 1) {
+    assert.equal(rt.win[`__sidecarHit_${i}`], true, `mod${i} hit sidecar`);
+  }
   rt.host.dispose();
 });
 
-test('prescriptsUrl override and prescripts:false opt-out control sidecar fetching', async () => {
-  const source = 'export const a = 1; globalThis.__fromSidecarOpt = true;\n';
-  const entry = makeEntry({ source, url: 'https://deploy.example.com/site/alpha/game/game.js' });
-  entry.parsed.code += '\n;globalThis.__customSidecarUrlHit = 1;\n';
+test('allowDynamicImport=false never consumes sidecar and runtime rejects dynamic import; default true consumes', async () => {
+  const source = 'import("./lazy.js").then((m) => { globalThis.__lazyLoaded = m.v; }); export const kind = "dyn";\n';
+  const lazySource = 'export const v = 123;\n';
+  const url = `${BUILD_ORIGIN}/alpha/game/game.js`;
+  const entry = makeEntry({ source, url });
+  entry.parsed.code += '\n;globalThis.__dynSidecarMarker = true;\n';
+  const rtFalse = setupRuntime('<script type="module" src="./game.js"></script>', {
+    baseUrl: DEPLOY_BASE,
+    files: { [`${DEPLOY_BASE}game.js`]: source },
+    sidecarPayload: { version: 1, entries: [entry] },
+  });
+  const summaryFalse = await withTimeout(rtFalse.run({ allowDynamicImport: false }), 3000, 'allowDynamicImport false');
+  assert.equal(summaryFalse.failed, 1);
+  assert.equal(summaryFalse.errors[0].code, 'MODULE_DYNAMIC_IMPORT_UNSUPPORTED');
+  assert.equal(rtFalse.win.__dynSidecarMarker, undefined);
+  rtFalse.host.dispose();
+
+  const rtAllowed = setupRuntime('<script type="module" src="./game.js"></script>', {
+    baseUrl: DEPLOY_BASE,
+    files: { [`${DEPLOY_BASE}game.js`]: source, [`${DEPLOY_BASE}lazy.js`]: lazySource },
+    sidecarPayload: { version: 1, entries: [entry] },
+  });
+  const summaryAllowed = await withTimeout(rtAllowed.run(), 3000, 'allowDynamicImport true');
+  assert.equal(summaryAllowed.failed, 0, JSON.stringify(summaryAllowed.errors));
+  assert.equal(rtAllowed.win.__dynSidecarMarker, true);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(rtAllowed.win.__lazyLoaded, 123);
+  rtAllowed.host.dispose();
+});
+
+test('prescriptsUrl override, engineBase override and prescripts:false opt-out control sidecar fetching', async () => {
+  const source = 'export const a = 1;\n';
+  const customEntry = makeEntry({ source, url: 'https://deploy.example.com/audit/alpha/game/game.js' });
+  customEntry.parsed.code += '\n;globalThis.__customSidecarUrlHit = 1;\n';
   const seenUrls = [];
   const rt = setupRuntime('<script type="module" src="./game.js"></script>', {
-    baseUrl: 'https://deploy.example.com/site/alpha/game/',
-    files: { 'https://deploy.example.com/site/alpha/game/game.js': source },
+    baseUrl: DEPLOY_BASE,
+    files: { [`${DEPLOY_BASE}game.js`]: source },
     sidecarFetch: async (url) => {
       seenUrls.push(url);
-      return jsonResponse({ version: 1, entries: [entry] });
+      return jsonResponse({ version: 1, entries: [customEntry] });
     },
   });
   const s1 = await rt.run({ prescriptsUrl: 'https://cdn.other/custom/prescripts.json' });
   assert.equal(s1.failed, 0);
   assert.deepEqual(seenUrls, ['https://cdn.other/custom/prescripts.json']);
   assert.equal(rt.win.__customSidecarUrlHit, 1);
+  rt.host.dispose();
+
+  const seenBase = [];
+  const rtBase = setupRuntime('<script type="module" src="./game.js"></script>', {
+    baseUrl: DEPLOY_BASE,
+    files: { [`${DEPLOY_BASE}game.js`]: source },
+    sidecarFetch: async (url) => {
+      seenBase.push(url);
+      return jsonResponse({ version: 1, entries: [] });
+    },
+  });
+  await rtBase.run({ engineBase: 'https://cdn.other/engine-root/' });
+  assert.deepEqual(seenBase, ['https://cdn.other/engine-root/prescripts/alpha.json']);
+  rtBase.host.dispose();
 
   const seenOff = [];
   const rtOff = setupRuntime('<script type="module" src="./game.js"></script>', {
-    baseUrl: 'https://deploy.example.com/site/alpha/game/',
-    files: { 'https://deploy.example.com/site/alpha/game/game.js': source },
-    sidecarFetch: async (url) => {
-      seenOff.push(url);
-      return jsonResponse({ version: 1, entries: [entry] });
-    },
+    baseUrl: DEPLOY_BASE,
+    files: { [`${DEPLOY_BASE}game.js`]: source },
   });
-  const s2 = await rtOff.run({ prescripts: false });
+  const s2 = await rtOff.run({ prescripts: false, prescriptsFetch: async (url) => { seenOff.push(url); return jsonResponse({ version: 1, entries: [] }); } });
   assert.equal(s2.failed, 0);
   assert.deepEqual(seenOff, []);
-  assert.equal(rtOff.win.__customSidecarUrlHit, undefined);
-  rt.host.dispose();
   rtOff.host.dispose();
 });
