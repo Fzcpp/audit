@@ -862,16 +862,16 @@ fn set_side_tables_is_atomic_and_reports_typed_errors() {
 
 #[test]
 fn js_encoded_ust1_fixture_decodes_and_resolves() {
-    // Exact word stream produced by the JS codec
-    // (`test/air-render-plan-kernel/abi-v2.test.mjs` rebuilds the same doc
-    // through `encodeUst1` and asserts word equality): one linear gradient, one
-    // transform, one polygon clip shape, no strings, 213 words.
-    // flags(word 4) = 0 (non-canonical), totalWords(word 5) = 213.
+    // Exact word stream produced by the JS codec (`encodeUst1` in
+    // `src/air-contracts/ust1-codec.mjs`): one linear gradient, one transform,
+    // one polygon clip shape, no strings, 213 words.
+    // flags(word 4) = 0 (non-canonical), totalWords(word 5) = 213,
+    // gridTracks fieldMask(word 60) = 7 (canonical base mask for 0 rows).
     const JS_FIXTURE: [u32; 213] = [
-        827609941, 1, 1, 1, 0, 213, 0, 12, 0, 0, 0, 16, 72, 0, 2698523448, 0,
+        827609941, 1, 1, 1, 0, 213, 0, 12, 0, 0, 0, 16, 72, 0, 2170858080, 0,
         0, 1, 0, 0, 1, 88, 1, 1, 0, 0, 0, 127, 2, 1, 0, 0,
         1, 127, 3, 1, 0, 0, 1, 149, 4, 1, 0, 0, 0, 213, 5, 1,
-        0, 0, 0, 213, 6, 1, 0, 0, 0, 213, 7, 1, 31, 0, 0, 213,
+        0, 0, 0, 213, 6, 1, 0, 0, 0, 213, 7, 1, 7, 0, 0, 213,
         8, 1, 0, 0, 0, 213, 9, 1, 1, 0, 0, 213, 10, 1, 0, 0,
         0, 213, 11, 1, 0, 0, 0, 213, 1, 1, 1119092736, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
