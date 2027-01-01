@@ -142,3 +142,60 @@ test('M42 engine cache: resetStats keeps the cache warm while clearing counters'
   assert.equal(engine.layoutTree(fixture.root, opts()), first, 'resetStats does not clear the cached result');
   engine.dispose();
 });
+
+test('INCDELTA engine cache: reparent and text-run growth sequences stay bit-identical to a fresh engine', () => {
+  // Reparenting keeps nodeCount fixed and textRunCount fixed; the engine cache
+  // must miss (the preorder row order changed), the delta bridge must stay on
+  // the delta path (no set_tree) and every frame must match a fresh full
+  // layout oracle bit-for-bit across repeated frames.
+  const counters = { setTree: 0, applyDelta: 0, relayout: 0 };
+  const labelA = { nodeType: 3, data: 'alpha' };
+  const labelB = { nodeType: 3, data: 'beta beta' };
+  const child1 = node({ display: 'block', width: 70, height: 18 }, [labelA]);
+  const child2 = node({ display: 'block', width: 90, height: 22 }, [labelB]);
+  const left = node({ display: 'block', width: 140, paddingTop: 3 }, [child1]);
+  const right = node({ display: 'flex', flexDirection: 'column', width: 150, gap: 2 }, [child2]);
+  const root = node({ display: 'flex', flexDirection: 'row', alignItems: 'flex-start', width: 360, gap: 5 }, [left, right]);
+
+  const engine = createLayoutEngine({ layoutExports: spiedExports(counters) });
+  const oracleEngine = createLayoutEngine();
+
+  assertSameBoxes(engine.layoutTree(root, opts()), oracleEngine.layoutTree(root, opts()), 'reparent initial');
+  assert.equal(counters.setTree, 1, 'first pass submits set_tree');
+
+  const sequence = [
+    () => { left.childNodes.pop(); right.childNodes.push(child1); },
+    () => { right.childNodes.pop(); left.childNodes.push(child1); },
+    () => { labelA.data = 'alpha gamma'; },
+    () => { left.childNodes.pop(); right.childNodes.unshift(child1); },
+    () => { setFields(right, { ...right.__fields, gap: 7, width: 170 }); },
+    () => { labelB.data = 'beta beta delta'; },
+    () => { right.childNodes.shift(); left.childNodes.push(child1); },
+  ];
+  for (let i = 0; i < sequence.length; i += 1) {
+    sequence[i]();
+    const beforeSetTree = counters.setTree;
+    const beforeRelayout = counters.relayout;
+    const actual = engine.layoutTree(root, opts());
+    assertSameBoxes(actual, oracleEngine.layoutTree(root, opts()), `reparent frame ${i}`);
+    assert.equal(counters.setTree, beforeSetTree, `reparent frame ${i}: stays on the delta path`);
+    assert.ok(counters.relayout > beforeRelayout, `reparent frame ${i}: delta path relayouted`);
+  }
+
+  // Element -> text row swap grows textRunCount with nodeCount fixed: the
+  // delta path must stage the new run and keep boxes bit-identical.
+  const placeholder = node({ display: 'block', width: 14, height: 14 });
+  const swapParent = node({ display: 'block', width: 200, height: 40 }, [placeholder]);
+  const swapRoot = node({ display: 'block', width: 300 }, [swapParent, { nodeType: 3, data: 'tail' }]);
+  assertSameBoxes(engine.layoutTree(swapRoot, opts()), oracleEngine.layoutTree(swapRoot, opts()), 'run growth initial');
+  const setTreeBeforeSwap = counters.setTree;
+  swapParent.childNodes[0] = { nodeType: 3, data: 'fresh run' };
+  assertSameBoxes(engine.layoutTree(swapRoot, opts()), oracleEngine.layoutTree(swapRoot, opts()), 'run growth frame');
+  assert.equal(counters.setTree, setTreeBeforeSwap, 'textRunCount growth stays on the delta path');
+  swapParent.childNodes[0].data = 'fresh run with longer text';
+  assertSameBoxes(engine.layoutTree(swapRoot, opts()), oracleEngine.layoutTree(swapRoot, opts()), 'run text change frame');
+  assert.equal(counters.setTree, setTreeBeforeSwap, 'text content change stays on the delta path');
+
+  engine.dispose();
+  oracleEngine.dispose();
+});

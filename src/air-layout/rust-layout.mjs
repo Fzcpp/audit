@@ -2,7 +2,8 @@
  * Rust ABI v2 layout engine adapter (Phase C JS runtime hard cut).
  *
  * Runtime layout is driven exclusively through the committed
- * `audit_layout_kernel.wasm` `air_layout_*` ABI v2 exports:
+ * `crates/audit-core/dist/audit_core.wasm` unified core `air_layout_*` ABI v2
+ * exports:
  *   - `air_layout_session_new` / `air_layout_session_free`
  *   - `air_layout_input_ensure_capacity` (shared `audit-arena` Layout slot:
  *     64-byte aligned capacity, 64 MiB fail-closed cap, pointer is the slot base)
@@ -37,10 +38,13 @@
  *     StyleRecord v1 conversion path is retired) follow the documented v2-only
  *     default style (block flow) and never convert a v1 record. Every node gets
  *     its own style_id row.
- *   - Persistent session: repeated passes over an unchanged row topology reuse
- *     the session and submit only changed node columns / styles / text runs via
- *     `air_layout_apply_delta`; topology changes or delta ABI failures fall back
- *     to the full `air_layout_set_tree` path. The delta relayout sends a minimal
+ *   - Persistent session: repeated passes over an unchanged node/style/text-run
+ *     count reuse the session and submit only changed node columns / styles /
+ *     text runs via `air_layout_apply_delta`; node/style/text-run-count shrink
+ *     and topology changes fall back to the full `air_layout_set_tree` path.
+ *     The delta carries node patches including `parent_index` (reparent) and
+ *     text-run count growth (new runs staged through `text_run_updates`). The
+ *     delta relayout sends a minimal
  *     dirty-row list (changed rows only) and then proves bit-parity against the
  *     previous pass's raw consumer-visible output for every row outside the
  *     dirty ancestor closure; if a clean cached subtree drifted (the kernel's
@@ -90,7 +94,7 @@
  *     (same ancestor clipping semantics as the previous engine), `scrollWidth`
  *     is approximated from descendant extents for clipping containers.
  *
- * Wasm source injection: besides the standalone `audit_layout_kernel.wasm`
+ * Wasm source injection: besides the unified core `crates/audit-core/dist/audit_core.wasm`
  * bytes/module/default loaders, hosts on the unified persistent core may pass
  * `layoutExports` / `layoutCore` / `exports` (an exports table, an Instance, or
  * a `{ exports, memory }` wrapper) plus an optional shared `memory` /
@@ -522,13 +526,13 @@ function instantiateSync(bytes, WA) {
   }
 }
 
-// Inline layout engines still use the standalone `audit_layout_kernel.wasm`.
+// Inline layout engines use the unified core `crates/audit-core/dist/audit_core.wasm`.
 // Hosts on the unified persistent core (crates/audit-core, ADR-030) may
-// instead inject the core instance's layout-namespace exports plus the shared
+// inject the core instance's layout-namespace exports plus the shared
 // linear memory: a `{ exports, memory }` core/instance binding, a plain
 // exports table, or an Instance, with an optional shared `memory` option
 // (same option-naming groups as the render-plan kernel injection contract).
-// The default standalone bytes/module/default-source loader path is unchanged.
+// The default unified-core bytes/module/default-source loader path is unchanged.
 const CORE_INJECTION_KEYS = Object.freeze(['layoutCore', 'core', 'unifiedCore']);
 const EXPORTS_INJECTION_KEYS = Object.freeze([
   'layoutExports',
@@ -3758,7 +3762,7 @@ export function createRustLayout(options = {}) {
     }
     if (!wasm) {
       throw new RustLayoutError(
-        'rust-layout: audit_layout_kernel.wasm ABI v2 exports are required (pass layoutExports / layoutWasmBytes / layoutWasmModule)',
+        'rust-layout: unified core air_layout_* ABI exports are required (pass layoutExports / layoutWasmBytes / layoutWasmModule)',
         'AIR_LAYOUT_WASM_REQUIRED',
         { stage: 'init' },
       );
@@ -4618,7 +4622,7 @@ export function createRustLayout(options = {}) {
     if (!last || !handle) return false;
     if (state.nodeCount !== last.nodeCount
       || state.styleCount !== last.styleCount
-      || state.textRunCount !== last.textRunCount) return false;
+      || state.textRunCount < last.textRunCount) return false;
     if (state.pseudoSig !== last.pseudoSig) return false;
     const n = state.nodeCount;
     if (!state.parents || !last.parents || state.parents.length !== n || last.parents.length !== n) return false;
@@ -4626,13 +4630,12 @@ export function createRustLayout(options = {}) {
     if (!state.runs || !last.runs || state.runs.length !== state.textRunCount || last.runs.length !== last.textRunCount) return false;
     if (!state.textRunIds || !last.textRunIds || state.textRunIds.length !== n || last.textRunIds.length !== n) return false;
     if (!state.flags || !last.flags || state.flags.length !== n || last.flags.length !== n) return false;
-    for (let row = 0; row < n; row += 1) {
-      if (state.parents[row] !== last.parents[row]) return false;
-    }
+    const textRunCountGrew = state.textRunCount > last.textRunCount;
 
     const patches = [];
     for (let row = 0; row < n; row += 1) {
       let mask = 0;
+      if (state.parents[row] !== last.parents[row]) mask |= PATCH_PARENT_INDEX;
       if (state.flags[row] !== last.flags[row]) mask |= PATCH_FLAGS;
       if (state.textRunIds[row] !== last.textRunIds[row]) mask |= PATCH_TEXT_RUN_ID;
       if (!f32Same(state.intrinsicW[row], last.intrinsicW[row])) mask |= PATCH_INTRINSIC_W;
@@ -4647,7 +4650,7 @@ export function createRustLayout(options = {}) {
     }
     const runUpdates = [];
     for (let r = 0; r < state.textRunCount; r += 1) {
-      if (!runSame(state.runs[r], last.runs[r])) runUpdates.push(r);
+      if (r >= last.textRunCount || !runSame(state.runs[r], last.runs[r])) runUpdates.push(r);
     }
     const sideChanged = !u32ArraySame(state.sideTableWords, last.sideTableWords);
 
@@ -4662,6 +4665,15 @@ export function createRustLayout(options = {}) {
     const dirtyFlags = new Uint8Array(n);
     let dirtyAll = false;
     for (let i = 0; i < patches.length; i += 1) dirtyFlags[patches[i].row] = 1;
+    // A reparented row changes the child set of both its old and new parent,
+    // so both parent rows (and through them their subtrees) ride the relayout.
+    for (let row = 0; row < n; row += 1) {
+      if (state.parents[row] === last.parents[row]) continue;
+      const oldParent = last.parents[row];
+      if (oldParent >= 0 && oldParent < n) dirtyFlags[oldParent] = 1;
+      const newParent = state.parents[row];
+      if (newParent >= 0 && newParent < n) dirtyFlags[newParent] = 1;
+    }
     for (let i = 0; i < styleUpserts.length; i += 1) {
       const id = styleUpserts[i];
       // Style row ids are node rows 0..n-1 plus pseudo rows n.. onwards.
@@ -4814,9 +4826,11 @@ export function createRustLayout(options = {}) {
     dv.setUint32(deltaPtr + 60, runUpdates.length > 0 ? abs(runDescBaseOff) : 0, true);
     dv.setUint32(deltaPtr + 76, patches.length >>> 0, true);
     dv.setUint32(deltaPtr + 88, styleUpserts.length >>> 0, true);
+    dv.setUint32(deltaPtr + 96, textRunCountGrew ? 1 : 0, true);
+    dv.setUint32(deltaPtr + 100, textRunCountGrew ? state.textRunCount : 0, true);
     dv.setUint32(deltaPtr + 104, runUpdates.length >>> 0, true);
 
-    if (patches.length > 0 || styleUpserts.length > 0 || runUpdates.length > 0) {
+    if (patches.length > 0 || styleUpserts.length > 0 || runUpdates.length > 0 || textRunCountGrew) {
       const applyStatus = api.air_layout_apply_delta(handle, deltaPtr) >>> 0;
       expectOk(applyStatus, 'apply_delta', 'air_layout_apply_delta');
     }
