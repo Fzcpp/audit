@@ -298,6 +298,154 @@ function readVersionOf(spec) {
   return '';
 }
 
+// Bounded per-pipeline memo for descriptor key derivation. Per-frame requests
+// re-present the same descriptor object; the derived record is a pure function
+// of the descriptor's current field values, so a cached record is reused only
+// after confirming every key-relevant field (and nested atlas/source image
+// identity) still reads back identical. In-place option/version/URL edits
+// therefore re-derive instead of serving a stale key. Specs whose identity is
+// a content hash of readable pixel bytes are never memoized (the hash must see
+// in-place buffer edits), and the cache is bounded so transient descriptors
+// cannot leak.
+const KEY_MEMO_LIMIT = 512;
+const STRING_SPEC_LIMIT = 512;
+const stringImageSpecs = new Map();
+const KEY_MEMO_FIELDS = Object.freeze([
+  'src', 'url', 'href', 'key', 'source', 'data', 'image',
+  'sampling', 'imageRendering', 'filter', 'wrap', 'wrapS', 'wrapT',
+  'premultiply', 'premultiplyAlpha', 'premultipliedAlpha', 'flipY', 'flipYWebGL',
+  'colorSpace', 'atlas', 'atlasKey', 'atlasId', 'atlasPage', 'pageIndex', 'atlasOptions', 'options',
+  'version', 'revision', 'rev', 'generation', 'baseUrl',
+  'width', 'height', 'naturalWidth', 'naturalHeight', 'page',
+]);
+
+function internStringImageSpec(src) {
+  let spec = stringImageSpecs.get(src);
+  if (spec === undefined) {
+    spec = Object.freeze({ src });
+    if (stringImageSpecs.size >= STRING_SPEC_LIMIT) {
+      const oldest = stringImageSpecs.keys().next().value;
+      if (oldest !== undefined) stringImageSpecs.delete(oldest);
+    }
+    stringImageSpecs.set(src, spec);
+  }
+  return spec;
+}
+
+function memoizableSpec(spec) {
+  if (spec === null || typeof spec !== 'object') return false;
+  try {
+    if (Array.isArray(spec)) return false;
+    const proto = Object.getPrototypeOf(spec);
+    return proto === Object.prototype || proto === null;
+  } catch (_protoError) {
+    return false;
+  }
+}
+
+function sameMemoValue(a, b) {
+  if (a === b) return true;
+  return typeof a === 'number' && typeof b === 'number' && Number.isNaN(a) && Number.isNaN(b);
+}
+
+function sameMemoSignature(cur, captured) {
+  if (Array.isArray(captured) && Array.isArray(cur)) {
+    if (captured.length !== cur.length) return false;
+    for (let i = 0; i < captured.length; i += 1) {
+      if (!sameMemoValue(cur[i], captured[i])) return false;
+    }
+    return true;
+  }
+  return sameMemoValue(cur, captured);
+}
+
+function atlasOptionsSnapshot(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  let keys;
+  try {
+    keys = Object.keys(value).sort();
+  } catch (_hostileOwnKeys) {
+    return value;
+  }
+  const parts = [];
+  for (const k of keys) {
+    const v = safeGet(value, k);
+    if (v === undefined || v === IMAGES_UNREADABLE) continue;
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+      parts.push(`${k}=${safeString(v)}`);
+    }
+  }
+  return parts.join('|');
+}
+
+function keyMemoAtlasSignature(atlas) {
+  return atlas && typeof atlas === 'object' ? [safeGet(atlas, 'id'), safeGet(atlas, 'colorSpace')] : null;
+}
+
+function keyMemoNestedSignature(raw) {
+  if (raw === null || raw === undefined || raw === IMAGES_UNREADABLE) return null;
+  if (typeof raw !== 'object' && typeof raw !== 'function') return raw;
+  return [
+    raw,
+    safeGet(raw, 'src'),
+    safeGet(raw, '__raw'),
+    safeGet(raw, 'image'),
+    safeGet(raw, 'source'),
+    safeGet(raw, 'data'),
+    safeGet(raw, 'ok'),
+    safeGet(raw, 'failed'),
+    safeGet(raw, 'error'),
+    safeGet(raw, 'id'),
+    safeGet(raw, 'colorSpace'),
+    safeGet(raw, 'width'),
+    safeGet(raw, 'height'),
+    safeGet(raw, 'naturalWidth'),
+    safeGet(raw, 'naturalHeight'),
+    canonicalizeSourceHandle(raw),
+  ];
+}
+
+function captureKeyMemoFields(spec) {
+  const fields = new Map();
+  for (const name of KEY_MEMO_FIELDS) fields.set(name, safeGet(spec, name));
+  fields.set('@atlas', keyMemoAtlasSignature(safeGet(spec, 'atlas')));
+  const optionsObj = fields.get('options');
+  fields.set('@options.colorSpace', optionsObj && typeof optionsObj === 'object' ? safeGet(optionsObj, 'colorSpace') : null);
+  fields.set('@atlasOptions', atlasOptionsSnapshot(fields.get('atlasOptions')));
+  fields.set('@source', keyMemoNestedSignature(safeGet(spec, 'source')));
+  fields.set('@image', keyMemoNestedSignature(safeGet(spec, 'image')));
+  return fields;
+}
+
+function keyMemoFieldsStillMatch(spec, fields) {
+  for (const [name, captured] of fields) {
+    if (name === '@atlas') {
+      if (!sameMemoSignature(keyMemoAtlasSignature(safeGet(spec, 'atlas')), captured)) return false;
+      continue;
+    }
+    if (name === '@options.colorSpace') {
+      const optionsObj = safeGet(spec, 'options');
+      const cur = optionsObj && typeof optionsObj === 'object' ? safeGet(optionsObj, 'colorSpace') : null;
+      if (!sameMemoValue(cur, captured)) return false;
+      continue;
+    }
+    if (name === '@atlasOptions') {
+      if (!sameMemoValue(atlasOptionsSnapshot(safeGet(spec, 'atlasOptions')), captured)) return false;
+      continue;
+    }
+    if (name === '@source') {
+      if (!sameMemoSignature(keyMemoNestedSignature(safeGet(spec, 'source')), captured)) return false;
+      continue;
+    }
+    if (name === '@image') {
+      if (!sameMemoSignature(keyMemoNestedSignature(safeGet(spec, 'image')), captured)) return false;
+      continue;
+    }
+    if (!sameMemoValue(safeGet(spec, name), captured)) return false;
+  }
+  return true;
+}
+
 function mapAtlasFormat(format) {
   const f = String(format === undefined || format === null ? 'r8' : format).toLowerCase();
   if (f === 'r8' || f === 'alpha') return 'r8';
@@ -425,6 +573,8 @@ export function createAssemblyTexturePipeline(options = {}) {
   const contentVersionSeqs = new Map();
   const imageInflight = new Map();
   const imageEpochs = new Map();
+  const recordsByContentKey = new Map();
+  const keyMemo = new Map();
   const baseUrlOption = safeGet(options, 'baseUrl');
   const baseUrl = typeof baseUrlOption === 'string' ? baseUrlOption : null;
   const optionsDecodeImage = safeGet(options, 'decodeImage');
@@ -477,7 +627,10 @@ export function createAssemblyTexturePipeline(options = {}) {
       if (binding && binding.record === record) imagePages.delete(page);
     }
     record.pages.clear();
-    if (imageRecords.get(record.key) === record) imageRecords.delete(record.key);
+    if (imageRecords.get(record.key) === record) {
+      imageRecords.delete(record.key);
+      unregisterImageRecordKey(record);
+    }
     // The records map is keyed by version; remove only THIS record's entry
     // so a same-contentKey sibling version stays findable (and bound pages
     // on it are untouched).
@@ -525,12 +678,17 @@ export function createAssemblyTexturePipeline(options = {}) {
     return record.width === width && record.height === height;
   }
 
+  // Indexed by contentKey -> versioned record keys (mirrors imageRecords
+  // insertion order) so unchanged-resource lookups never scan every record.
   function findCurrentRecordForContent(contentKey) {
     if (!contentKey) return null;
+    const keySet = recordsByContentKey.get(contentKey);
+    if (!keySet) return null;
     const latestVersion = latestContentVersionToken(contentKey);
     let fallback = null;
-    for (const record of imageRecords.values()) {
-      if (record.retired || record.contentKey !== contentKey) continue;
+    for (const key of keySet) {
+      const record = imageRecords.get(key);
+      if (!record || record.retired || record.contentKey !== contentKey) continue;
       if (latestVersion !== '' && record.version === latestVersion) return record;
       if (!fallback) fallback = record;
     }
@@ -592,6 +750,26 @@ export function createAssemblyTexturePipeline(options = {}) {
     // Supersession is recorded via noteSupersededVersion at the points where
     // a version is known-superseded (explicit invalidate / dispose paths).
     void desc;
+  }
+
+  function registerImageRecord(record) {
+    const prev = imageRecords.get(record.key);
+    if (prev && prev !== record) unregisterImageRecordKey(prev);
+    imageRecords.set(record.key, record);
+    let keySet = recordsByContentKey.get(record.contentKey);
+    if (!keySet) {
+      keySet = new Set();
+      recordsByContentKey.set(record.contentKey, keySet);
+    }
+    keySet.add(record.key);
+  }
+
+  function unregisterImageRecordKey(record) {
+    if (!record || !record.contentKey) return;
+    const keySet = recordsByContentKey.get(record.contentKey);
+    if (!keySet) return;
+    keySet.delete(record.key);
+    if (keySet.size === 0) recordsByContentKey.delete(record.contentKey);
   }
 
   function trackRecordByKey(record) {
@@ -683,6 +861,25 @@ export function createAssemblyTexturePipeline(options = {}) {
   }
 
   function describeImageKey(spec) {
+    if (!memoizableSpec(spec)) return describeImageKeyUncached(spec);
+    const cached = keyMemo.get(spec);
+    if (cached && keyMemoFieldsStillMatch(spec, cached.fields)) return cached.desc;
+    const desc = describeImageKeyUncached(spec);
+    if (cached) keyMemo.delete(spec);
+    const data = desc.payload.data;
+    const hashableData = data !== null && data !== undefined
+      && (data instanceof ArrayBuffer || ArrayBuffer.isView(data) || Array.isArray(data));
+    if (!hashableData) {
+      if (keyMemo.size >= KEY_MEMO_LIMIT) {
+        const oldest = keyMemo.keys().next().value;
+        if (oldest !== undefined) keyMemo.delete(oldest);
+      }
+      keyMemo.set(spec, { fields: captureKeyMemoFields(spec), desc });
+    }
+    return desc;
+  }
+
+  function describeImageKeyUncached(spec) {
     const url = extractUrlCandidate(spec);
     const rawData = safeGet(spec, 'data');
     const payload = extractImagePayload(spec);
@@ -906,7 +1103,7 @@ export function createAssemblyTexturePipeline(options = {}) {
     };
     // No retireSupersededVersions here (see P1-2): registering this record
     // must never unbind or free same-contentKey records other pages bind.
-    imageRecords.set(desc.key, record);
+    registerImageRecord(record);
     trackRecordByKey(record);
     registerImageSourceIndex(record, desc);
     imageUploads += 1;
@@ -1372,7 +1569,7 @@ export function createAssemblyTexturePipeline(options = {}) {
     try {
       const extra = extraOptions && typeof extraOptions === 'object' ? extraOptions : {};
       normalized = typeof spec === 'string'
-        ? { src: spec, ...extra }
+        ? (Object.keys(extra).length ? { src: spec, ...extra } : internStringImageSpec(spec))
         : (spec && typeof spec === 'object' && !Array.isArray(spec)
           ? (Object.keys(extra).length ? { ...spec, ...extra } : spec)
           : { ...extra });
@@ -1641,7 +1838,7 @@ export function createAssemblyTexturePipeline(options = {}) {
                 retired: false,
                 superseded: false,
               };
-              imageRecords.set(rec.key, rec);
+              registerImageRecord(rec);
               trackRecordByKey(rec);
               registerImageSourceIndex(rec, decodedDesc);
               imageUploads += 1;
@@ -1979,6 +2176,7 @@ export function createAssemblyTexturePipeline(options = {}) {
       }
       imageRecords.clear();
       imageRecordsByKey.clear();
+      recordsByContentKey.clear();
       imageSourceIndex.clear();
       imagePages.clear();
       pageEpochs.clear();
@@ -1986,6 +2184,7 @@ export function createAssemblyTexturePipeline(options = {}) {
       contentVersionSeqs.clear();
       imageInflight.clear();
       imageEpochs.clear();
+      keyMemo.clear();
       if (typeof manager.destroyAll === 'function') {
         try {
           manager.destroyAll();
