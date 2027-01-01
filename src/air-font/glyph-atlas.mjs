@@ -1090,6 +1090,14 @@ export function createGlyphAtlas(options = {}) {
   const cpIndex = new Map();
   const keyOrder = new Map();
   let keyOrderSeq = 0;
+  // M503 GLYPHLOOKUP: fallback lookup 入参 key → { hit, key: canonicalKeyOrNull }。
+  // 只缓存 canonical key 字符串（绝不缓存 record 对象或 lastUsed），取用仍走 glyphs.get(canonicalKey)；
+  // 任何 glyphs/aliases/cpIndex/keyOrder 变更都经 invalidateLookupMemo() 清空，杜绝陈旧结果。
+  const fallbackKeyMemo = new Map();
+  const FALLBACK_MEMO_LIMIT = 4096;
+  function invalidateLookupMemo() {
+    fallbackKeyMemo.clear();
+  }
   const placements = [];
   // O(1) placement removal (M52 round 2): each placement carries its index in
   // the shared `placements` array as a non-enumerable `_index`, so recordGlyph
@@ -1196,8 +1204,10 @@ export function createGlyphAtlas(options = {}) {
     if (!keys) {
       keys = new Set();
       cpIndex.set(cp, keys);
+      invalidateLookupMemo();
     }
     keys.add(key);
+    invalidateLookupMemo();
   }
 
   function removeFromCodePointIndex(key, cp) {
@@ -1206,6 +1216,7 @@ export function createGlyphAtlas(options = {}) {
     if (!keys) return;
     keys.delete(key);
     if (keys.size === 0) cpIndex.delete(cp);
+    invalidateLookupMemo();
   }
 
   function recordGlyph(rawEntry, page, x, y, isPreset, resolved) {
@@ -1226,7 +1237,10 @@ export function createGlyphAtlas(options = {}) {
       removePlacement(prev[RECORD_PLACEMENT]);
       if (prev.codePoint !== inferredCp) removeFromCodePointIndex(key, prev.codePoint);
     }
-    if (!keyOrder.has(key)) keyOrder.set(key, ++keyOrderSeq);
+    if (!keyOrder.has(key)) {
+      keyOrder.set(key, ++keyOrderSeq);
+      invalidateLookupMemo();
+    }
     clock += 1;
     const finiteOrZero = (value) => {
       const n = safeNumber(value);
@@ -1295,6 +1309,7 @@ export function createGlyphAtlas(options = {}) {
     // enumeration (shape signatures in atlas-tracker) is unchanged.
     record[RECORD_PLACEMENT] = placement;
     glyphs.set(key, record);
+    invalidateLookupMemo();
     addToCodePointIndex(key, inferredCp);
     placements.push(placement);
     placement._index = placements.length - 1;
@@ -1390,10 +1405,14 @@ export function createGlyphAtlas(options = {}) {
       removeFromCodePointIndex(k, rec.codePoint);
       keyOrder.delete(k);
       glyphs.delete(k);
+      invalidateLookupMemo();
       removePlacement(rec[RECORD_PLACEMENT]);
     }
     for (const [alias, target] of aliases.entries()) {
-      if (staleKeys.has(target)) aliases.delete(alias);
+      if (staleKeys.has(target)) {
+        aliases.delete(alias);
+        invalidateLookupMemo();
+      }
     }
     page.glyphCount = 0;
     // Canonical surface reset: zeroes the page pixels, replaces the shelf with
@@ -1474,23 +1493,47 @@ export function createGlyphAtlas(options = {}) {
 
   function lookupRecord(key) {
     if (key === undefined || key === null) return null;
-    let rec = glyphs.get(key);
-    if (!rec && typeof key === 'string' && aliases.has(key)) rec = glyphs.get(aliases.get(key));
-    if (rec) return rec;
-    const cp = lookupCodePoint(key);
-    if (cp === null) return null;
-    const indexedKeys = cpIndex.get(cp);
-    if (!indexedKeys || indexedKeys.size === 0) return null;
-    let firstKey = null;
-    let firstOrder = Infinity;
-    for (const candidateKey of indexedKeys) {
-      const order = keyOrder.get(candidateKey);
-      if (order !== undefined && order < firstOrder) {
-        firstOrder = order;
-        firstKey = candidateKey;
+    const direct = glyphs.get(key);
+    if (direct) return direct;
+    const memoizable = typeof key === 'string' || typeof key === 'number';
+    if (memoizable) {
+      const cached = fallbackKeyMemo.get(key);
+      if (cached) {
+        if (!cached.hit) return null;
+        const live = glyphs.get(cached.key);
+        if (live) return live;
+        fallbackKeyMemo.delete(key);
       }
     }
-    return firstKey === null ? null : (glyphs.get(firstKey) || null);
+    let canonicalKey = null;
+    if (typeof key === 'string' && aliases.has(key)) {
+      const target = aliases.get(key);
+      if (target !== undefined && glyphs.has(target)) canonicalKey = target;
+    }
+    if (canonicalKey === null) {
+      const cp = lookupCodePoint(key);
+      if (cp !== null) {
+        const indexedKeys = cpIndex.get(cp);
+        if (indexedKeys && indexedKeys.size > 0) {
+          let firstKey = null;
+          let firstOrder = Infinity;
+          for (const candidateKey of indexedKeys) {
+            const order = keyOrder.get(candidateKey);
+            if (order !== undefined && order < firstOrder) {
+              firstOrder = order;
+              firstKey = candidateKey;
+            }
+          }
+          if (firstKey !== null && glyphs.has(firstKey)) canonicalKey = firstKey;
+        }
+      }
+    }
+    const rec = canonicalKey === null ? null : (glyphs.get(canonicalKey) || null);
+    if (memoizable) {
+      if (fallbackKeyMemo.size >= FALLBACK_MEMO_LIMIT) fallbackKeyMemo.clear();
+      fallbackKeyMemo.set(key, { hit: rec !== null, key: canonicalKey });
+    }
+    return rec;
   }
 
   function getGlyph(key) {
@@ -1677,6 +1720,7 @@ export function createGlyphAtlas(options = {}) {
     aliases.clear();
     cpIndex.clear();
     keyOrder.clear();
+    invalidateLookupMemo();
     keyOrderSeq = 0;
     placements.length = 0;
     lastError = null;
@@ -1843,6 +1887,7 @@ export function createGlyphAtlas(options = {}) {
       }
       if (canonicalKey !== provisionalKey) {
         aliases.set(provisionalKey, canonicalKey);
+        invalidateLookupMemo();
         mutationVersion += 1;
       }
       return publicGlyphInfo(stored);
