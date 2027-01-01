@@ -690,6 +690,12 @@ export function createTextureManager(options = {}) {
   let texParameteriIssuedTotal = 0;
   let texParameteriSuppressedTotal = 0;
 
+  // M620: monotonic context epoch. onContextLost() bumps it so consumers that
+  // cache per-frame upload fingerprints (image-resource-uploader) can drop
+  // their short-circuit and re-upload unchanged images into the restored
+  // context instead of dedupe-hitting pre-loss state.
+  let contextEpoch = 0;
+
   // M951: glyph atlas dirty-rect batching state.
   // GL draw hooks are opt-in (autoFlushOnDraw === true); the production
   // texture pipeline uploads synchronously inside updateSubTexture before
@@ -2583,6 +2589,23 @@ export function createTextureManager(options = {}) {
         [TEXTURE_WRAP_S, wrapNameToEnum(rec.wrapS || rec.wrap)],
         [TEXTURE_WRAP_T, wrapNameToEnum(rec.wrapT || rec.wrap)],
       ]);
+      // M620: redundant re-apply fast path. GL keeps params on the texture
+      // object and rec.appliedParams is per texture, so when every desired
+      // param already holds there is nothing to bind or issue: skip the
+      // withActiveUnit/forceBind bracket entirely (zero activeTexture,
+      // getParameter, bindTexture and texParameteri calls) while keeping the
+      // suppressed accounting identical to the issuing path.
+      let needsIssue = false;
+      for (const [pname, value] of desired) {
+        if (!(rec.appliedParams.has(pname) && Object.is(rec.appliedParams.get(pname), value))) {
+          needsIssue = true;
+          break;
+        }
+      }
+      if (!needsIssue) {
+        texParameteriSuppressedTotal += desired.size;
+        return { issued: 0, suppressed: desired.size };
+      }
       const issuedBefore = texParameteriIssuedTotal;
       const suppressedBefore = texParameteriSuppressedTotal;
       withActiveUnit(0, () => {
@@ -3081,6 +3104,9 @@ export function createTextureManager(options = {}) {
     // applyTextureParams / createTexture re-issues the full param set on
     // the restored context. Safe to call redundantly (idempotent).
     onContextLost() {
+      // M620: bump the context epoch first; cached upload fingerprints and
+      // param caches both key off pre-loss state and must invalidate.
+      contextEpoch += 1;
       api.invalidateBindCache();
       // M951: a restored context holds fresh empty GL textures; sub-rect
       // deltas are no longer sufficient — mark textures with a real CPU
@@ -3095,6 +3121,14 @@ export function createTextureManager(options = {}) {
         }
       }
       return api.getStats();
+    },
+
+    // M620: monotonic context epoch, bumped on every onContextLost(). Frame
+    // caches (image-resource-uploader fingerprints) compare against this so a
+    // context restore forces exactly one re-upload of unchanged images into
+    // the fresh context and pre-loss cached state is never served.
+    getContextEpoch() {
+      return contextEpoch;
     },
 
     resetFrameCounters() {
