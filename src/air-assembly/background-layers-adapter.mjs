@@ -694,14 +694,18 @@ function conicStopColor(stop) {
  * @returns {Array<object>|*}
  */
 export function attachConicParamsToLayers(layers, vars) {
+  return attachConicParamsToLayersSkipping(layers, vars, null);
+}
+
+function attachConicParamsToLayersSkipping(layers, vars, skipIndices) {
   try {
-    return attachConicParamsToLayersInner(layers, vars);
+    return attachConicParamsToLayersInner(layers, vars, skipIndices);
   } catch {
     return layers;
   }
 }
 
-function attachConicParamsToLayersInner(layers, vars) {
+function attachConicParamsToLayersInner(layers, vars, skipIndices) {
   if (!safeIsArray(layers)) return layers;
   let length;
   try {
@@ -710,16 +714,29 @@ function attachConicParamsToLayersInner(layers, vars) {
     return layers;
   }
   if (typeof length !== 'number' || !Number.isFinite(length) || length < 0) return layers;
+  const skipCount = skipIndices === null ? 0 : skipIndices.length;
+  let skipCursor = 0;
   let out = null;
   const ensureOut = (upto) => {
     if (out !== null) return;
     out = [];
+    let priorSkip = 0;
     for (let j = 0; j < upto; j += 1) {
+      if (priorSkip < skipCount && skipIndices[priorSkip] === j) {
+        priorSkip += 1;
+        out.push(layers[j]);
+        continue;
+      }
       const prior = safeGet(layers, j);
       out.push(prior.ok ? prior.value : { type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
     }
   };
   for (let i = 0; i < length; i += 1) {
+    if (skipCursor < skipCount && skipIndices[skipCursor] === i) {
+      skipCursor += 1;
+      if (out !== null) out.push(layers[i]);
+      continue;
+    }
     const read = safeGet(layers, i);
     if (!read.ok) {
       ensureOut(i);
@@ -825,13 +842,18 @@ export function adaptBackgroundLayersForPaint(layers, vars) {
     return [{ type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null }];
   }
   let out = null;
+  let skipIndices = null;
   const materialize = (upto) => {
     if (out !== null) return;
     out = [];
     for (let j = 0; j < upto; j += 1) {
       const prior = safeGet(layers, j);
-      if (!prior.ok || !prior.value || typeof prior.value !== 'object') {
-        out.push(prior.ok ? prior.value : { type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
+      if (!prior.ok) {
+        out.push({ type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
+        continue;
+      }
+      if (!prior.value || typeof prior.value !== 'object') {
+        out.push(prior.value);
         continue;
       }
       // M974: a readable conic layer ahead of the rewrite trigger must
@@ -839,18 +861,26 @@ export function adaptBackgroundLayersForPaint(layers, vars) {
       // (index kept) instead of riding through unadapted.
       const priorClass = classifyBackgroundLayer(prior.value);
       if (priorClass === 'hostile') {
+        needsConicStamp = true;
         out.push(unsupportedMarker(prior.value));
         continue;
       }
       if (priorClass === 'conic') {
         const priorPaintable = paintableConicLayer(prior.value, vars);
         if (priorPaintable !== null) {
+          // HOT3: already fully conic-stamped; skip the redundant re-stamp
+          // pass (`attachConicParamsToLayersSkipping`).
+          if (skipIndices === null) skipIndices = [];
+          skipIndices.push(j);
           out.push(priorPaintable);
           continue;
         }
+        needsConicStamp = true;
         out.push(unsupportedMarker(prior.value));
         continue;
       }
+      const priorType = safeGet(prior.value, 'type');
+      if (priorType.ok && priorType.value === CONIC_PAINT_UNSUPPORTED_TYPE) needsConicStamp = true;
       const priorRepeat = normalizeBackgroundRepeatEntry(prior.value);
       if (priorRepeat !== null) {
         try {
@@ -864,16 +894,19 @@ export function adaptBackgroundLayersForPaint(layers, vars) {
       out.push(prior.value);
     }
   };
+  let needsConicStamp = false;
   for (let i = 0; i < length; i += 1) {
     const layer = safeGet(layers, i);
     if (!layer.ok) {
       materialize(i);
+      needsConicStamp = true;
       out.push({ type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
       continue;
     }
     const classification = classifyBackgroundLayer(layer.value);
     if (classification === 'hostile') {
       materialize(i);
+      needsConicStamp = true;
       out.push(unsupportedMarker(layer.value));
       continue;
     }
@@ -885,12 +918,19 @@ export function adaptBackgroundLayersForPaint(layers, vars) {
         : null;
       if (paintable === null) {
         materialize(i);
+        needsConicStamp = true;
         out.push(unsupportedMarker(layer.value));
         continue;
       }
       materialize(i);
+      if (skipIndices === null) skipIndices = [];
+      skipIndices.push(i);
       out.push(paintable);
       continue;
+    }
+    if (layer.value && typeof layer.value === 'object') {
+      const typeRead = safeGet(layer.value, 'type');
+      if (typeRead.ok && typeRead.value === CONIC_PAINT_UNSUPPORTED_TYPE) needsConicStamp = true;
     }
     // M935: a non-conic layer carrying a repeat carrier is stamped with its
     // normalized flags (copy-on-write); layers without one keep the
@@ -909,7 +949,9 @@ export function adaptBackgroundLayersForPaint(layers, vars) {
     }
     if (out !== null) out.push(layer.value);
   }
-  return out === null ? layers : attachConicParamsToLayers(out, vars);
+  return out === null
+    ? layers
+    : needsConicStamp ? attachConicParamsToLayersSkipping(out, vars, skipIndices) : out;
 }
 
 /**
