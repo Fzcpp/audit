@@ -122,11 +122,141 @@ const PAGE_SURFACE = Symbol('airFontAtlasPageSurface');
 // allocating a public contract object (and its hidden field descriptors) for
 // every glyph on every frame. Foreign atlas mocks keep the getGlyph path.
 const ATLAS_FAST = Symbol('airFontAtlasFastLookup');
-const HIDDEN_DESC = { value: undefined, enumerable: false, writable: true, configurable: true };
-function defineHidden(obj, key, value) {
-  HIDDEN_DESC.value = value;
-  Object.defineProperty(obj, key, HIDDEN_DESC);
-  return obj;
+// Internal record → placement link (recordGlyph / removePlacement only).
+const RECORD_PLACEMENT = Symbol('airFontAtlasRecordPlacement');
+
+// Public glyph info: the 9 enumerable location fields stay own data
+// properties, while the metadata fields are prototype accessors over private
+// slots. Enumerability is unchanged (Object.keys / JSON.stringify / for-in /
+// spread see only the 9 location fields) and values stay writable, but each
+// instance is built with one stable hidden class instead of 11 successive
+// Object.defineProperty map transitions per glyph.
+class GlyphInfo {
+  #key;
+  #bearingX;
+  #anchorX;
+  #anchorY;
+  #penOffsetX;
+  #baselineY;
+  #advancePx;
+  #advanceSource;
+  #codePoint;
+  #char;
+  #preset;
+
+  constructor(rec) {
+    this.pageIndex = rec.pageIndex;
+    this.x = rec.x;
+    this.y = rec.y;
+    this.u0 = rec.u0;
+    this.v0 = rec.v0;
+    this.u1 = rec.u1;
+    this.v1 = rec.v1;
+    this.width = rec.width;
+    this.height = rec.height;
+    this.#key = rec.key;
+    this.#bearingX = rec.bearingX;
+    this.#anchorX = rec.anchorX;
+    this.#anchorY = rec.anchorY;
+    this.#penOffsetX = rec.penOffsetX;
+    this.#baselineY = rec.baselineY;
+    this.#advancePx = rec.advancePx;
+    this.#advanceSource = rec.advanceSource;
+    this.#codePoint = rec.codePoint;
+    this.#char = rec.char;
+    this.#preset = rec.preset;
+  }
+
+  get key() { return this.#key; }
+  set key(value) { this.#key = value; }
+  get bearingX() { return this.#bearingX; }
+  set bearingX(value) { this.#bearingX = value; }
+  get anchorX() { return this.#anchorX; }
+  set anchorX(value) { this.#anchorX = value; }
+  get anchorY() { return this.#anchorY; }
+  set anchorY(value) { this.#anchorY = value; }
+  get penOffsetX() { return this.#penOffsetX; }
+  set penOffsetX(value) { this.#penOffsetX = value; }
+  get baselineY() { return this.#baselineY; }
+  set baselineY(value) { this.#baselineY = value; }
+  get advancePx() { return this.#advancePx; }
+  set advancePx(value) { this.#advancePx = value; }
+  get advanceSource() { return this.#advanceSource; }
+  set advanceSource(value) { this.#advanceSource = value; }
+  get codePoint() { return this.#codePoint; }
+  set codePoint(value) { this.#codePoint = value; }
+  get char() { return this.#char; }
+  set char(value) { this.#char = value; }
+  get preset() { return this.#preset; }
+  set preset(value) { this.#preset = value; }
+}
+
+// Emitted quad: the 10 enumerable contract fields stay own data properties;
+// pageIndex/key/codePoint ride on prototype accessors. Stroked quads add the
+// textStroke/strokeVisible accessors on a subclass so plain quads keep the
+// historical "no such property" shape.
+class Quad {
+  #pageIndex;
+  #key;
+  #codePoint;
+
+  constructor(x, y, w, h, u0, v0, u1, v1, color, clipRect, pageIndex, key, codePoint) {
+    this.x = x;
+    this.y = y;
+    this.w = w;
+    this.h = h;
+    this.u0 = u0;
+    this.v0 = v0;
+    this.u1 = u1;
+    this.v1 = v1;
+    this.color = color;
+    this.clipRect = clipRect;
+    this.#pageIndex = pageIndex;
+    this.#key = key;
+    this.#codePoint = codePoint;
+  }
+
+  get pageIndex() { return this.#pageIndex; }
+  set pageIndex(value) { this.#pageIndex = value; }
+  get key() { return this.#key; }
+  set key(value) { this.#key = value; }
+  get codePoint() { return this.#codePoint; }
+  set codePoint(value) { this.#codePoint = value; }
+}
+
+class StrokedQuad extends Quad {
+  #textStroke;
+  #strokeVisible;
+
+  constructor(x, y, w, h, u0, v0, u1, v1, color, clipRect, pageIndex, key, codePoint, textStroke) {
+    super(x, y, w, h, u0, v0, u1, v1, color, clipRect, pageIndex, key, codePoint);
+    this.#textStroke = textStroke;
+    this.#strokeVisible = true;
+  }
+
+  get textStroke() { return this.#textStroke; }
+  set textStroke(value) { this.#textStroke = value; }
+  get strokeVisible() { return this.#strokeVisible; }
+  set strokeVisible(value) { this.#strokeVisible = value; }
+}
+
+// Internal placement slot index kept off the enumerable shape (prototype
+// accessor instead of a per-glyph Object.defineProperty).
+class Placement {
+  #index;
+
+  constructor(key, pageIndex, x, y, width, height) {
+    this.key = key;
+    this.pageIndex = pageIndex;
+    this.x = x;
+    this.y = y;
+    this.width = width;
+    this.height = height;
+    this.#index = -1;
+  }
+
+  get _index() { return this.#index; }
+  set _index(value) { this.#index = value; }
 }
 
 function safeNumber(value) {
@@ -1039,11 +1169,15 @@ export function createGlyphAtlas(options = {}) {
     // Non-enumerable canonical surface hooks: the uploader's page tracking
     // (getPixels/consumeDirtyRects/getDirtyRects) treats glyph-atlas pages and
     // glyph-page allocators identically without changing the enumerable page
-    // shape (atlas-tracker/page signatures iterate known fields).
-    defineHidden(page, PAGE_SURFACE, surface);
-    defineHidden(page, 'getPixels', () => surface.getPixels());
-    defineHidden(page, 'getDirtyRects', () => surface.getDirtyRects());
-    defineHidden(page, 'consumeDirtyRects', () => surface.consumeDirtyRects());
+    // shape (atlas-tracker/page signatures iterate known fields). Descriptors
+    // stay writable+configurable and match the historical defineHidden
+    // contract, applied in one Object.defineProperties call per page.
+    Object.defineProperties(page, {
+      [PAGE_SURFACE]: { value: surface, writable: true, enumerable: false, configurable: true },
+      getPixels: { value: () => surface.getPixels(), writable: true, enumerable: false, configurable: true },
+      getDirtyRects: { value: () => surface.getDirtyRects(), writable: true, enumerable: false, configurable: true },
+      consumeDirtyRects: { value: () => surface.consumeDirtyRects(), writable: true, enumerable: false, configurable: true },
+    });
     pages.push(page);
     return page;
   }
@@ -1105,7 +1239,7 @@ export function createGlyphAtlas(options = {}) {
       : lookupCodePoint(key);
     const prev = glyphs.get(key);
     if (prev) {
-      removePlacement(prev._placement);
+      removePlacement(prev[RECORD_PLACEMENT]);
       if (prev.codePoint !== inferredCp) removeFromCodePointIndex(key, prev.codePoint);
     }
     if (!keyOrder.has(key)) keyOrder.set(key, ++keyOrderSeq);
@@ -1171,19 +1305,11 @@ export function createGlyphAtlas(options = {}) {
       lastUsed: clock,
       preset: Boolean(isPreset),
     };
-    const placement = {
-      key,
-      pageIndex: page.pageIndex,
-      x,
-      y,
-      width,
-      height,
-    };
-    // `_index` is internal bookkeeping for O(1) swap-remove; keep it
-    // non-enumerable so page.placements enumeration (shape signatures in
-    // atlas-tracker) is unchanged.
-    Object.defineProperty(placement, '_index', { value: -1, writable: true, enumerable: false, configurable: true });
-    Object.defineProperty(record, '_placement', { value: placement, enumerable: false });
+    const placement = new Placement(key, page.pageIndex, x, y, width, height);
+    // `_index` is internal bookkeeping for O(1) swap-remove; the prototype
+    // accessor keeps it off the enumerable shape so page.placements
+    // enumeration (shape signatures in atlas-tracker) is unchanged.
+    record[RECORD_PLACEMENT] = placement;
     glyphs.set(key, record);
     addToCodePointIndex(key, inferredCp);
     placements.push(placement);
@@ -1207,29 +1333,7 @@ export function createGlyphAtlas(options = {}) {
 
   function publicGlyphInfo(rec) {
     if (!rec) return null;
-    const out = {
-      pageIndex: rec.pageIndex,
-      x: rec.x,
-      y: rec.y,
-      u0: rec.u0,
-      v0: rec.v0,
-      u1: rec.u1,
-      v1: rec.v1,
-      width: rec.width,
-      height: rec.height,
-    };
-    defineHidden(out, 'key', rec.key);
-    defineHidden(out, 'bearingX', rec.bearingX);
-    defineHidden(out, 'anchorX', rec.anchorX);
-    defineHidden(out, 'anchorY', rec.anchorY);
-    defineHidden(out, 'penOffsetX', rec.penOffsetX);
-    defineHidden(out, 'baselineY', rec.baselineY);
-    defineHidden(out, 'advancePx', rec.advancePx);
-    defineHidden(out, 'advanceSource', rec.advanceSource);
-    defineHidden(out, 'codePoint', rec.codePoint);
-    defineHidden(out, 'char', rec.char);
-    defineHidden(out, 'preset', rec.preset);
-    return out;
+    return new GlyphInfo(rec);
   }
 
   // 页容量上限：字形 + 两侧 padding 是否能放进一张空白页（与当前是否满页 / 是否淘汰无关）。
@@ -1302,7 +1406,7 @@ export function createGlyphAtlas(options = {}) {
       removeFromCodePointIndex(k, rec.codePoint);
       keyOrder.delete(k);
       glyphs.delete(k);
-      removePlacement(rec._placement);
+      removePlacement(rec[RECORD_PLACEMENT]);
     }
     for (const [alias, target] of aliases.entries()) {
       if (staleKeys.has(target)) aliases.delete(alias);
@@ -2132,24 +2236,20 @@ export function emitGlyphQuads(options = {}) {
       } else {
         stroke = null;
       }
-      const out = {
-        x: emitX,
-        y: emitY,
-        w: emitW,
-        h: emitH,
-        u0: emitU0,
-        v0: emitV0,
-        u1: emitU1,
-        v1: emitV1,
-        color: Array.isArray(defaultColor) ? defaultColor.slice() : defaultColor,
-        clipRect: cloneClipRect(),
-      };
-      defineHidden(out, 'pageIndex', infoPageIndex);
-      defineHidden(out, 'key', infoKey);
-      defineHidden(out, 'codePoint', cp);
+      const quadColor = Array.isArray(defaultColor) ? defaultColor.slice() : defaultColor;
+      const quadClip = cloneClipRect();
+      let out;
       if (stroke) {
-        defineHidden(out, 'textStroke', { width: stroke.width, color: stroke.color.slice() });
-        defineHidden(out, 'strokeVisible', true);
+        out = new StrokedQuad(
+          emitX, emitY, emitW, emitH, emitU0, emitV0, emitU1, emitV1,
+          quadColor, quadClip, infoPageIndex, infoKey, cp,
+          { width: stroke.width, color: stroke.color.slice() },
+        );
+      } else {
+        out = new Quad(
+          emitX, emitY, emitW, emitH, emitU0, emitV0, emitU1, emitV1,
+          quadColor, quadClip, infoPageIndex, infoKey, cp,
+        );
       }
       quads.push(out);
     }
