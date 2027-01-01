@@ -3469,6 +3469,13 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
   // re-based by the number of *surviving* glyphs already flattened (the
   // range indices count paintable glyphs of that line, preceding lines in
   // flattened order) and later lines' ranges are shifted forward likewise.
+  let siblingLineHeight = 0;
+  for (const candidate of lines) {
+    if (!candidate || typeof candidate !== 'object') continue;
+    const candidateHeight = finiteOr(candidate.height, 0);
+    if (candidateHeight > siblingLineHeight) siblingLineHeight = candidateHeight;
+  }
+  const fallbackLineHeight = boxHeight > 0 ? boxHeight : siblingLineHeight;
   const lineRanges = [];
   for (const line of lines) {
     if (!line || typeof line !== 'object' || !Array.isArray(line.glyphs)) continue;
@@ -3484,9 +3491,15 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
       const cp = glyphCodePointOf(g);
       if (cp === 10 || cp === 13) continue;
       const gx = finiteOr(g.x !== undefined ? g.x : g.penX, 0);
-      const advance = g.advancePx !== undefined ? g.advancePx : (g.advance !== undefined ? g.advance : g.w);
+      const advance = g.advancePx !== undefined
+        ? g.advancePx
+        : (g.advance !== undefined ? g.advance : (g.w !== undefined ? g.w : g.width));
       const w = finiteOr(advance, 0);
-      if (!(w > 0) || !(lineHeight > 0)) continue;
+      const glyphHeight = finiteOr(g.h !== undefined ? g.h : g.height, 0);
+      const resolvedLineHeight = lineHeight > 0
+        ? lineHeight
+        : (glyphHeight > 0 ? glyphHeight : fallbackLineHeight);
+      if (!(w > 0) || !(resolvedLineHeight > 0)) continue;
       const explicitUvs = firstDefinedValue([g.uvs, g.glyphUvs, g.uvRect, g.uv])
         ?? (g.u0 !== undefined ? [g.u0, g.v0, g.u1, g.v1] : undefined);
       const pageRef = firstDefinedValue([g.textureRef, g.page, g.atlasPage, g.texPage, g.pageIndex, linePageRef]);
@@ -3495,7 +3508,7 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
       // line/run range, never as a whole-glyph/per-glyph truth).
       const glyphFlag = selectionInfoOf(g).flag;
       const normalized = normalizeGlyph({
-        rect: [originX + gx, originY + lineY, w, lineHeight],
+        rect: [originX + gx, originY + lineY, w, resolvedLineHeight],
         uvs: explicitUvs,
         textureRef: pageRef,
         color: g.color,
@@ -3595,10 +3608,20 @@ export function normalizeTextRuns(node, raw, fallbackRect) {
     if (typeof rawRun === 'string') run = { text: rawRun };
     if (!run || typeof run !== 'object') continue;
     const glyphs = [];
+    let lineSelectionRanges = null;
     if (Array.isArray(run.glyphs)) {
       for (const rawGlyph of run.glyphs) {
         const g = normalizeGlyph(rawGlyph);
         if (g) glyphs.push(g);
+      }
+    }
+    if (glyphs.length === 0 && Array.isArray(run.lines)) {
+      // A run may carry layout lines instead of flat glyphs; flatten them with
+      // the top-level lines normalization while keeping this run's own fields.
+      const lineRuns = textRunsFromLayoutLines(node, { ...run, lines: run.lines }, fallbackRect);
+      if (lineRuns.length > 0) {
+        for (const g of lineRuns[0].glyphs) glyphs.push(g);
+        if (Array.isArray(lineRuns[0].selectionRanges)) lineSelectionRanges = lineRuns[0].selectionRanges;
       }
     }
     const text = typeof run.text === 'string' ? run.text : (typeof node.textContent === 'string' ? node.textContent : '');
@@ -3628,7 +3651,7 @@ export function normalizeTextRuns(node, raw, fallbackRect) {
       ...runSelectionFields(run),
       ...(Array.isArray(run.selectionRanges)
         ? { selectionRanges: run.selectionRanges.map((entry) => selectionRangeFromValue(entry)).filter(Boolean) }
-        : null),
+        : (lineSelectionRanges ? { selectionRanges: lineSelectionRanges } : null)),
     });
   }
   return runs;
