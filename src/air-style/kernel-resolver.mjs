@@ -35,6 +35,9 @@
  *   getFlexBasis, getTableStyle, getPseudoRules, getContentInfo (kernel
  *   SCT1 rows only), getPseudoContent (kernel SCT1 rows with JS delegate
  *   fallback), getComputedExtraStyle (kernel SCX1 computed-extras row),
+ *   getMathLengthDecomps (SCX1 math strings decomposed through the bound
+ *   value-core `evaluateCalc` adapter into the linear branch table the layout
+ *   engine folds against the containing block),
  *   getRawCustom (kernel SCR1 raw `--custom` properties Map), invalidate,
  *   invalidateAll, invalidatePseudoState, resetStats, dispose.
  *
@@ -62,17 +65,21 @@
  * Unsupported (fail-closed `StyleKernelResolverError` UNSUPPORTED_METHOD):
  *   v1 80-word records (`resolveTree().styles` is null), v1 side tables
  *   (`getSideTables`), `getBoxExtras`, `getTableSpan`, `getCalcLengths`,
- *   `getMathLengthDecomps`, `setRules` (construct a new resolver instead).
+ *   `setRules` (construct a new resolver instead).
  *   These are the ADR-030 terminal boundary, not a gap to shim in JS:
  *   `getSideTables` returns the retired v1 shape (typed v2 rows are served by
  *   `getStyleRecordV2SideTables()`); `getTableSpan` is host DOM data
  *   (colspan/rowspan), not a style-kernel output; `setRules` takes decoded JS
  *   rule objects while the kernel consumes APR1 bytes (no runtime APR1
- *   encoder exists); `getBoxExtras` / `getCalcLengths` /
- *   `getMathLengthDecomps` have no v2 word or UST1 side-table carrier (the
- *   kernel folds calc()/min()/max()/clamp() to v2 lengths and never stores a
- *   decomposition or the legacy BoxExtras record — `getComputedBox` serves
- *   the representable box-extras subset).
+ *   encoder exists); `getBoxExtras` / `getCalcLengths` have no v2 word or
+ *   UST1 side-table carrier (the kernel folds calc()/min()/max()/clamp() to
+ *   v2 lengths and never stores the legacy BoxExtras record —
+ *   `getComputedBox` serves the representable box-extras subset).
+ *   `getMathLengthDecomps` reads the raw math expression strings the SCX1
+ *   computed-extras row already carries (`row.math`) and decomposes them with
+ *   the bound value-core `evaluateCalc` kernel at percent bases 0/100/200
+ *   (never a JS math evaluator); an unbound adapter fails closed with a typed
+ *   `ValueCoreAdapterError`.
  *   `setKeyframes` / `getKeyframes` are intentionally absent: the kernel has
  *   no keyframe frame data, so the host sidecar (`options.keyframesOf` /
  *   `getKeyframes`) stays authoritative.
@@ -167,6 +174,11 @@ import {
   isStyleCoreAdapter,
 } from './style-core-adapter.mjs';
 import { normalizePseudoElement } from './selector.mjs';
+import {
+  VALUE_CORE_ADAPTER_ERROR,
+  ValueCoreAdapterError,
+  resolveValueCoreAdapter,
+} from './value-core-adapter.mjs';
 import {
   SIDE_TABLE_KIND,
   SIDE_TABLE_REF_WORD,
@@ -327,7 +339,6 @@ const UNSUPPORTED_METHOD_REASONS = Object.freeze({
   getBoxExtras: 'kernel emits no legacy BoxExtras record; read getComputedBox() or getStyleRecordV2SideTables() rows instead',
   getTableSpan: 'table span is host DOM data (colspan/rowspan), not a kernel style output',
   getCalcLengths: 'kernel emits no calc-length decomposition channel (calc() is folded into v2 length words)',
-  getMathLengthDecomps: 'kernel emits no math-length decomposition channel (min/max/clamp are folded into v2 length words)',
   getSideTables: 'kernel emits v2 side tables only; use getStyleRecordV2SideTables()',
   setRules: 'rules are APR1 bytes fixed at construction (no runtime APR1 encoder); create a new resolver with the new APR1 bytes',
 });
@@ -335,6 +346,105 @@ const UNSUPPORTED_METHOD_REASONS = Object.freeze({
 // Mirrors STYLE_V2_PAINT_WORD (Rust typed_style_v2 words 86..107 emitted by air_style_resolve).
 const V2_PAINT_LETTER_SPACING = 105;
 const V2_PAINT_FONT_WEIGHT = 106;
+
+// SCX1 math carrier properties, in kernel emission order.
+const MATH_LENGTH_PROPERTIES = Object.freeze([
+  'width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight', 'left', 'right', 'top', 'bottom',
+]);
+
+function splitMathArgs(inner) {
+  const args = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth -= 1;
+    else if (ch === ',' && depth === 0) {
+      args.push(inner.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  args.push(inner.slice(start).trim());
+  return args.filter((a) => a !== '');
+}
+
+function requireMathValueCoreAdapter() {
+  const adapter = resolveValueCoreAdapter();
+  if (adapter === null || adapter === undefined) {
+    throw new ValueCoreAdapterError(
+      'value core adapter: evaluateCalc requires a bound value core adapter (no JS fallback)',
+      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+      { operation: 'evaluateCalc', reason: 'adapter-unbound' },
+    );
+  }
+  return adapter;
+}
+
+// Decompose one raw CSS math expression into the linear branch table the
+// layout engine folds against the containing block: every branch argument is
+// evaluated by the bound value-core `evaluateCalc` kernel at percent bases
+// 0/100/200; a branch is linear in % when f(200) == f(0) + 2*(f(100)-f(0)).
+function decomposeMathLength(raw, adapter, ctx) {
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
+  if (!text) return null;
+  const m = /^(min|max|clamp|calc)\s*\(/i.exec(text);
+  if (!m) return null;
+  const type = m[1].toLowerCase();
+  const evalExpr = (expr, percentBase) => {
+    const res = adapter.evaluateCalc(expr, {
+      parentFontSize: ctx.parentFontSize,
+      rootFontSize: ctx.rootFontSize,
+      viewport: ctx.viewport,
+      percentBase,
+    });
+    return res && res.unit === 'px' && Number.isFinite(res.value) ? res.value : null;
+  };
+  let branches = null;
+  if (type !== 'calc') {
+    const open = text.indexOf('(');
+    let depth = 0;
+    let close = -1;
+    for (let i = open; i < text.length; i += 1) {
+      if (text[i] === '(') depth += 1;
+      else if (text[i] === ')') {
+        depth -= 1;
+        if (depth === 0) { close = i; break; }
+      }
+    }
+    if (close > open) {
+      const args = splitMathArgs(text.slice(open + 1, close));
+      const expected = type === 'clamp' ? 3 : 2;
+      if (args.length === expected) {
+        branches = [];
+        for (const arg of args) {
+          const b0 = evalExpr(arg, 0);
+          const b100 = evalExpr(arg, 100);
+          const b200 = evalExpr(arg, 200);
+          if (b0 === null || b100 === null) { branches = null; break; }
+          const pct = b100 - b0;
+          if (b200 !== null && Math.abs(b200 - (b0 + 2 * pct)) > 1e-6) { branches = null; break; }
+          branches.push({ pct, px: b0 });
+        }
+      }
+    }
+  }
+  const v0 = evalExpr(text, 0);
+  if (v0 === null && !branches) return null;
+  const out = { type, expression: text };
+  if (branches) out.branches = branches;
+  if (v0 !== null) out.px = v0;
+  if (type === 'calc' && branches === null) {
+    const v100 = evalExpr(text, 100);
+    const v200 = evalExpr(text, 200);
+    if (v100 !== null && v200 !== null && v0 !== null) {
+      const pct = v100 - v0;
+      if (Math.abs(v200 - (v0 + 2 * pct)) <= 1e-6) out.pct = pct;
+    }
+  }
+  return out;
+}
 
 function reverseKeywordTable(table) {
   const out = {};
@@ -2735,7 +2845,68 @@ function buildFacade(options, binding) {
     getBoxExtras() { throw unsupported('getBoxExtras'); },
     getTableSpan() { throw unsupported('getTableSpan'); },
     getCalcLengths() { throw unsupported('getCalcLengths'); },
-    getMathLengthDecomps() { throw unsupported('getMathLengthDecomps'); },
+
+    /**
+     * Decompose the raw math expressions (`min()` / `max()` / `clamp()` /
+     * `calc()`) carried by the kernel's SCX1 computed-extras row into the
+     * linear branch table the layout engine folds against the containing
+     * block. Every branch is evaluated by the bound value-core `evaluateCalc`
+     * kernel at percent bases 0/100/200 (no JS math evaluator); an unbound
+     * adapter fails closed with a typed `ValueCoreAdapterError`.
+     *
+     * @param {object} node element node
+     * @param {string|object} [pseudoElementOrOptions] pseudo-element name or options object
+     * @param {object} [options] resolve options when a pseudo name is passed second
+     * @returns {object|undefined} `{ [prop]: { type, expression, branches?, px?, pct? } }`
+     */
+    getMathLengthDecomps(node, pseudoElementOrOptions, options) {
+      if (kernelExtrasAvailable === false) return undefined;
+      const lookup = lookupRowIndexForExtra('getMathLengthDecomps', node, pseudoElementOrOptions, options);
+      if (lookup.status !== 'ok') return undefined;
+      const table = decodeExtrasForSnapshot(lookup.snap);
+      if (table === null || table === undefined) return undefined;
+      const row = table.rows[lookup.index];
+      const math = row && row.math ? row.math : null;
+      if (!math) return undefined;
+      const pending = [];
+      for (const prop of MATH_LENGTH_PROPERTIES) {
+        let raw;
+        try { raw = math[prop]; } catch (_mathReadError) { raw = undefined; }
+        if (typeof raw === 'string' && /^(min|max|clamp|calc)\s*\(/i.test(raw.trim())) pending.push([prop, raw]);
+      }
+      if (pending.length === 0) return undefined;
+      const args = normalizePseudoRowArgs('getMathLengthDecomps', pseudoElementOrOptions, options);
+      const normalized = normalizeResolverViewport(args.resolveOpts || {});
+      const hasExplicitViewport = Boolean(
+        args.resolveOpts && typeof args.resolveOpts === 'object' && args.resolveOpts.viewport,
+      );
+      const mathViewport = hasExplicitViewport
+        ? { width: normalized.width, height: normalized.height }
+        : { width: lookup.snap.viewportWidth, height: lookup.snap.viewportHeight };
+      let record = null;
+      if (args.pseudo !== null) {
+        const pinfo = lookupPseudoInfo(node, args.pseudo);
+        record = pinfo ? pinfo.row : null;
+      } else {
+        const einfo = lookup.snap.elementInfo.get(node);
+        record = einfo ? einfo.row : null;
+      }
+      const fontSize = record ? f32FromBits(record[STYLE_V2_WORD.FONT_SIZE_VALUE]) : NaN;
+      const ctx = {
+        parentFontSize: Number.isFinite(fontSize) && fontSize > 0 ? fontSize : defaultFontSize,
+        rootFontSize: facade.getRootFontSize(node, args.resolveOpts),
+        viewport: mathViewport,
+      };
+      const adapter = requireMathValueCoreAdapter();
+      const out = {};
+      let found = false;
+      for (const [prop, raw] of pending) {
+        const decomp = decomposeMathLength(raw, adapter, ctx);
+        if (decomp) { out[prop] = decomp; found = true; }
+      }
+      return found ? out : undefined;
+    },
+
     getSideTables() { throw unsupported('getSideTables'); },
     setRules() { throw unsupported('setRules'); },
 

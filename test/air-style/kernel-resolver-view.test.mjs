@@ -66,7 +66,7 @@ function makeFacade() {
 }
 
 const EXPECTED_UNSUPPORTED = [
-  'getBoxExtras', 'getTableSpan', 'getCalcLengths', 'getMathLengthDecomps',
+  'getBoxExtras', 'getTableSpan', 'getCalcLengths',
   'getSideTables', 'setRules',
 ];
 const EXPECTED_SUPPORTED_FUNCTIONS = [
@@ -76,7 +76,7 @@ const EXPECTED_SUPPORTED_FUNCTIONS = [
   'getTableStyle', 'getPseudoRules', 'getPseudoContent',
   'getMarginAuto', 'getGridStyle', 'getBackgroundLayers', 'getStyleShadows',
   'getAnimationStyle', 'getFlexStyle', 'getAlignSelf', 'getAlignContent',
-  'getFlexOrder', 'getAspectRatio', 'getTextStyle', 'getComputedBox',
+  'getFlexOrder', 'getAspectRatio', 'getTextStyle', 'getComputedBox', 'getMathLengthDecomps',
   'invalidate', 'invalidateAll', 'invalidatePseudoState', 'resetStats', 'report', 'dispose',
 ];
 

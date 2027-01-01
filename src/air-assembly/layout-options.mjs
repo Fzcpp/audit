@@ -226,9 +226,10 @@
  *     (`refreshedSideEntryOf` / `sideEffectiveFor` / `ownDeclarationsFor` /
  *     inherited spacing walkers) read as unavailable and the hooks fall
  *     through to those accessors; v1-slot reads on a v2 row are guarded
- *     (`isStyleRecordV2Row`) and fail soft. `getMathLengthDecomps` (calc()
- *     decomposition has no v2 slot) and `getTableSpan` (host DOM data; the
- *     kernel view hides `getTableSpan`) are not installed in kernel mode.
+ *     (`isStyleRecordV2Row`) and fail soft. `getMathLengthDecomps` is served
+ *     by the kernel facade getter over the SCX1 math strings (value-core
+ *     `evaluateCalc` decomposition), and `getTableSpan` (host DOM data; the
+ *     kernel view hides `getTableSpan`) is not installed in kernel mode.
  *
  * Pure JS, browser-safe: no Node builtins, no host globals.
  */
@@ -1128,6 +1129,19 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     if (!hasResolver || !node || typeof node !== 'object') return undefined;
     const vp = resolveViewport(viewport);
     try {
+      // Kernel facade path: the facade decomposes its SCX1 math strings
+      // through the bound value-core `evaluateCalc` kernel itself, so the
+      // hook does not need the legacy side-entry channel.
+      if (typeof resolver.getMathLengthDecomps === 'function') {
+        let direct;
+        try {
+          direct = resolver.getMathLengthDecomps(node, vp ? { viewport: vp } : undefined);
+        } catch (_mathDirectError) {
+          rethrowKernelFailure(_mathDirectError);
+          direct = undefined;
+        }
+        if (direct && typeof direct === 'object') return direct;
+      }
       const effective = sideEffectiveFor(node, vp, validation);
       if (!effective || typeof effective.get !== 'function') return undefined;
       const out = {};
@@ -3208,7 +3222,12 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // (clash `.screen-panel > * { width: min(1180px, 100%) }` pushed the
   // deck rail off-viewport). Forward a per-node decomposition keyed by
   // node identity; air-layout folds it against the containing block.
-  if (hasResolver && (typeof resolver._lookupSideEntry === 'function' || typeof resolver.resolveNode === 'function')) {
+  if (
+    hasResolver
+    && (typeof resolver._lookupSideEntry === 'function'
+      || typeof resolver.resolveNode === 'function'
+      || typeof resolver.getMathLengthDecomps === 'function')
+  ) {
     hooks.getMathLengthDecomps = (node, viewport, validation) => mathLengthDecompsFor(node, viewport, validation);
   }
   // M1057: computed text-layout options. Same gating as the other

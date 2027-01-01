@@ -277,8 +277,9 @@ test('M260/M453 ABI5 kernel mode: default and kernel construct the facade; legac
     ]) {
       assert.equal(typeof view[name], 'function', `kernel resolver view exposes ${name}`);
     }
+    assert.equal(typeof view.getMathLengthDecomps, 'function', 'kernel resolver view exposes getMathLengthDecomps');
     for (const name of [
-      'getBoxExtras', 'getTableSpan', 'getCalcLengths', 'getMathLengthDecomps',
+      'getBoxExtras', 'getTableSpan', 'getCalcLengths',
       'getSideTables', 'setRules', '_lookupSideEntry', '_tables', '_cache',
     ]) {
       assert.equal(typeof view[name], 'undefined', `kernel resolver view omits ${name}`);
@@ -678,8 +679,9 @@ test('M260 parity: table styles, box extras side rows and computedBox-facing get
     ]) {
       assert.equal(typeof resolver[name], 'function', `kernel resolver view exposes ${name}`);
     }
+    assert.equal(typeof resolver.getMathLengthDecomps, 'function', 'kernel resolver view exposes getMathLengthDecomps');
     for (const name of [
-      'getBoxExtras', 'getTableSpan', 'getCalcLengths', 'getMathLengthDecomps',
+      'getBoxExtras', 'getTableSpan', 'getCalcLengths',
       'getSideTables', 'setRules',
     ]) {
       assert.equal(name in resolver, false, `kernel resolver view omits ${name}`);
@@ -986,50 +988,20 @@ test('M435 style kernel mode: extras-only declaration resolves via rev3 extras o
 // 5. Explicit standalone styleKernel bindings + BASE_HIDE_RULES merge opt-out
 // ---------------------------------------------------------------------------
 
-test('M260 kernel mode: explicit styleKernel wasm/exports bindings and includeBaseHideRules opt-out', () => {
+test('M260 kernel mode: retired standalone wasmBytes fails closed, explicit exports binding and includeBaseHideRules opt-out work on unified core', () => {
   const html = '<style>.x { color: red }</style><div id="x" class="x"></div>';
   const cssTexts = ['.x { color: #112233; width: 10px; }'];
   assert.equal(fs.existsSync(STYLE_WASM_PATH), true, 'unified core wasm exists on disk');
-
-  // Explicit style-kernel wasm (bridge path) over the unified core layout
-  // binding: the wasm bytes are the committed dist core, which links the
-  // style namespace (SCT1 content rows and SCX1/SCR1 extras included).
   const styleWasmBytes = new Uint8Array(fs.readFileSync(STYLE_WASM_PATH));
-  const viaBridge = buildAssembly({
-    html,
-    cssTexts,
-    extra: { styleKernel: { wasmBytes: styleWasmBytes } },
-  });
-  try {
-    const resolver = viaBridge.handle.styleResolver;
-    const report = resolver.report();
-    assert.equal(report.kernelKind, 'bridge');
-    assert.equal(report.mode, 'standalone-kernel');
-    assert.equal(report.hasKernelContent, true, 'the unified core links the SCT1 content rows');
-    assert.equal(report.hasContentDelegate, false, 'M540 removed the JS content delegate');
-    const result = resolver.resolveTree(viaBridge.handle.root, { viewport: { width: 800, height: 600 } });
-    assert.equal(result.nodeErrors.length, 0, 'bridge resolve has no kernel row errors');
-    const styleRow = result.stylesV2.get(viaBridge.doc.querySelector('style'));
-    assert.equal(styleRow[STYLE_V2_WORD.DISPLAY], 1, 'BASE_HIDE_RULES merged on the bridge path: style element is display: none');
-    // Kernel SCT1 content rows are the content source: an unmatched pseudo
-    // resolves to null (CSS no-content) instead of the retired delegate error.
-    assert.equal(
-      resolver.getPseudoContent(viaBridge.doc.getElementById('x'), '::before', { viewport: { width: 800, height: 600 } }),
-      null,
-      'kernel content rows resolve an unmatched ::before to null',
-    );
-  } finally {
-    viaBridge.handle.dispose();
-  }
+  const isInvalidOptions = (err) => Boolean(err && err.code === 'AIR_ASSEMBLY_INVALID_OPTIONS');
+  assert.throws(() => buildAssembly({ html, cssTexts, extra: { styleKernel: { wasmBytes: styleWasmBytes } } }), isInvalidOptions, 'retired styleKernel.wasmBytes rejected with INVALID_OPTIONS');
 
-  // Explicit style-kernel exports (adapter path over the unified core).
+  // Explicit style-kernel exports (unified core binding over the same core).
   const styleInstance = new WebAssembly.Instance(styleModule(), {});
   const viaExports = buildAssembly({
     html,
     cssTexts,
-    extra: {
-      styleKernel: { exports: styleInstance.exports, memory: styleInstance.exports.memory },
-    },
+    extra: { styleKernel: { exports: styleInstance.exports, memory: styleInstance.exports.memory } },
   });
   try {
     const resolver = viaExports.handle.styleResolver;
@@ -1039,37 +1011,22 @@ test('M260 kernel mode: explicit styleKernel wasm/exports bindings and includeBa
     const result = resolver.resolveTree(viaExports.handle.root, { viewport: { width: 800, height: 600 } });
     assert.equal(result.nodeErrors.length, 0, 'adapter resolve has no kernel row errors');
     const styleRow = result.stylesV2.get(viaExports.doc.querySelector('style'));
-    assert.equal(styleRow[STYLE_V2_WORD.DISPLAY], 1, 'BASE_HIDE_RULES merged on the adapter path');
+    assert.equal(styleRow[STYLE_V2_WORD.DISPLAY], 1, 'BASE_HIDE_RULES merged on the adapter path: style element is display: none');
   } finally {
     viaExports.handle.dispose();
   }
 
-  // Default: BASE_HIDE_RULES merged into the kernel rule table (style -> display: none).
-  const defaultKernel = buildAssembly({ html, cssTexts });
-  try {
-    const resolver = defaultKernel.handle.styleResolver;
-    const result = resolver.resolveTree(defaultKernel.handle.root, { viewport: { width: 800, height: 600 } });
-    const styleRow = result.stylesV2.get(defaultKernel.doc.querySelector('style'));
-    assert.equal(styleRow[STYLE_V2_WORD.DISPLAY], 1, 'BASE_HIDE_RULES merged: style element is display: none');
-    assert.equal(resolver.report().appendedRuleCount, 1);
-  } finally {
-    defaultKernel.handle.dispose();
-  }
-
   // Opt-out through styleKernel options (no explicit binding -> unified core binding).
-  const withoutBase = buildAssembly({
-    html,
-    cssTexts,
-    extra: { styleKernel: { includeBaseHideRules: false } },
-  });
+  const optOut = buildAssembly({ html, cssTexts, extra: { styleKernel: { includeBaseHideRules: false } } });
   try {
-    const resolver = withoutBase.handle.styleResolver;
-    const result = resolver.resolveTree(withoutBase.handle.root, { viewport: { width: 800, height: 600 } });
-    const styleRow = result.stylesV2.get(withoutBase.doc.querySelector('style'));
-    assert.notEqual(styleRow[STYLE_V2_WORD.DISPLAY], 1, 'includeBaseHideRules: false keeps the style element rendered');
+    const resolver = optOut.handle.styleResolver;
+    assert.equal(resolver.report().includeBaseHideRules, false, 'includeBaseHideRules false reported on unified kernel');
     assert.equal(resolver.report().appendedRuleCount, 0);
+    const result = resolver.resolveTree(optOut.handle.root, { viewport: { width: 800, height: 600 } });
+    const styleRow = result.stylesV2.get(optOut.doc.querySelector('style'));
+    assert.notEqual(styleRow[STYLE_V2_WORD.DISPLAY], 1, 'includeBaseHideRules: false keeps the style element rendered');
   } finally {
-    withoutBase.handle.dispose();
+    optOut.handle.dispose();
   }
 });
 
