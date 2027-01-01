@@ -3386,7 +3386,7 @@ function clipRefBoxKeywordOf(rec) {
 }
 
 function clipRefboxKindForRecord(rec, styleRefboxMap) {
-  if (!rec || rec.kind !== 0) return CLIP_REFBOX_KIND.NONE;
+  if (!rec || (rec.kind !== 0 && rec.kind !== 2)) return CLIP_REFBOX_KIND.NONE;
   if (!rec.stagedRow || (rec.stagedRow[111] >>> 0) === 0) return CLIP_REFBOX_KIND.NONE;
   if (!rec.rect || !(rec.rect.w > 0) || !(rec.rect.h > 0)) return CLIP_REFBOX_KIND.NONE;
   const keyword = clipRefBoxKeywordOf(rec);
@@ -7522,12 +7522,15 @@ export function preparePlanInput(input, env = {}) {
   stats.pseudoNodes = stats.pseudoNodes || 0;
 
   // M502 GEOM-1: stage per-node clip reference-box rows (`air_render_set_clip_refbox`,
-  // stride 16 u32). Every clipped element (word 111 > 0, laid-out border box)
-  // gets kind 1 border-box / 2 padding-box / 3 content-box plus the laid-out
-  // border box and border/padding insets (fill-box -> content box, stroke-box
-  // -> border box used values; see CLIP_REFBOX_STYLE_KEYWORD_TO_KIND). Node rows
-  // without a staged clip keep kind 0. Every clipped row therefore uses kind
-  // 1/2/3 so the kernel never falls back to the placeholder stored refBox.
+  // stride 16 u32). Every clipped element or pseudo node (kind 0/2, word 111 > 0,
+  // laid-out border box) gets kind 1 border-box / 2 padding-box / 3 content-box
+  // plus the laid-out border box and border/padding insets (fill-box ->
+  // content box, stroke-box -> border box used values; see
+  // CLIP_REFBOX_STYLE_KEYWORD_TO_KIND). Pseudo records use the pseudo border box
+  // (`rec.rect`) so the kernel never resolves their clip shape against the
+  // placeholder viewport refBox. Node rows without a staged clip keep kind 0.
+  // Every clipped row therefore uses kind 1/2/3 so the kernel never falls back
+  // to the placeholder stored refBox.
   // M531: kernel-resolved style rows (no JS WeakMap keyword) take their kind
   // from the style kernel's per-node clip refbox map keyed by the row's exact
   // 0-based kernel index (see clipRefboxKindForRecord). The rows are rebuilt
