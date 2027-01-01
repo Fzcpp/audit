@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { UsageConfigError, WORKTREE_ROOT, assertOutDirAllowed } from '../../tools/air-stress-core/paths.mjs';
-import { normalizeStressOptions, parseStressArgs, assertScenarioIds, formatHelp } from '../../tools/air-stress-core/run-stress.mjs';
+import { normalizeStressOptions, parseStressArgs, assertScenarioIds, formatHelp, resolveChromeForRun, runStress } from '../../tools/air-stress-core/run-stress.mjs';
 import { resolveStressUrlPath } from '../../tools/air-stress-core/http-server.mjs';
 import { computeNonBlankRatio, parseCssRgb } from '../../tools/air-stress-core/png-nonblank.mjs';
 import { encodePng } from '../../tools/air-gate/png-diff.mjs';
@@ -41,6 +41,30 @@ test('路径守卫正向：worktree out/ 与系统 tmpdir 允许', () => {
   const opts = normalizeStressOptions({ out: path.join(WORKTREE_ROOT, 'out', 'stress-cli-check'), scenarios: 's1-dense-cards,s4-text-ticker', durationMs: '3000', order: 'abba' });
   assert.equal(opts.durationMs, 3000);
   assert.deepEqual(opts.scenarios, ['s1-dense-cards', 's4-text-ticker']);
+  // Pure option normalization must stay cross-platform / zero-disk-dependency:
+  // it never resolves Chrome (so it passes on Linux hosts without Chrome, where
+  // CHROME is unset or points elsewhere), and a missing --chrome stays null.
+  assert.equal(opts.chromePath, null);
+  const prevChromeEnv = process.env.CHROME;
+  try {
+    process.env.CHROME = '/nonexistent/chrome-for-purity-check';
+    const pure = normalizeStressOptions({ out: path.join(os.tmpdir(), 'm825-pure-opts'), scenarios: 's1-dense-cards', durationMs: '3000', order: 'abba', chromePath: '/nonexistent/chrome' });
+    assert.equal(pure.chromePath, '/nonexistent/chrome', 'normalizeStressOptions keeps chromePath verbatim without validating');
+  } finally {
+    if (prevChromeEnv === undefined) delete process.env.CHROME; else process.env.CHROME = prevChromeEnv;
+  }
+});
+
+test('Chrome 校验在真正启动浏览器入口懒校验：坏 chromePath 被拒绝（不删坏参数覆盖）', async () => {
+  // Lazy validation helper rejects a non-existent binary...
+  assert.throws(() => resolveChromeForRun('/nonexistent/chrome-m825'), UsageConfigError);
+  // ...and runStress rejects before creating any browser/out artifacts.
+  await assert.rejects(
+    () => runStress({ out: path.join(os.tmpdir(), 'm825-bad-chrome-run'), scenarios: 's1-dense-cards', chromePath: '/nonexistent/chrome-m825' }),
+    UsageConfigError,
+  );
+  // An existing executable (process.execPath) passes the lazy check.
+  assert.equal(resolveChromeForRun(process.execPath), path.resolve(process.execPath));
 });
 
 test('CLI 解析：--uncapped、缺失/未知参数处理与路径守卫 exit 语义', () => {

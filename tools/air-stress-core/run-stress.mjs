@@ -20,7 +20,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acquireBrowserSlot, resolveChromePath } from '../air-demo/run-headless.mjs';
-import { decodePng } from '../air-gate/png-diff.mjs';
 import { DEFAULT_POLICY, WINDOW_VALID_REASONS, evaluateArmGate, evaluateScenarioGate, evaluateStressReport, evaluateProbeSnapshot, resolvePolicy } from './gate.mjs';
 import { buildAbSchedule, buildAbbaSchedule, computeWindowStats, median } from './metrics.mjs';
 import { ChromeSession } from './chrome-session.mjs';
@@ -41,7 +40,18 @@ export const DEFAULT_VIEWPORT = Object.freeze({ width: 1280, height: 720, dpr: 1
 export const BUTTON_CENTER = Object.freeze({ x: 72, y: 114 });
 export const UNCAPPED_EXTRA_ARGS = Object.freeze(['--use-angle=d3d11', '--ignore-gpu-blocklist', '--disable-gpu-vsync', '--disable-frame-rate-limit']);
 export const DEFAULT_GPU_EXTRA_ARGS = Object.freeze(['--use-angle=d3d11', '--ignore-gpu-blocklist']);
-export const SELFTEST_SCENARIOS = Object.freeze(['s1-dense-cards', 's2-anim-storm', 's4-text-ticker']);
+
+/**
+ * Resolve and validate the Chrome executable right before a real browser run.
+ * Kept out of normalizeStressOptions so that pure option normalization stays a
+ * cross-platform, zero-disk-dependency function (pure-Node tests must pass on
+ * hosts without Chrome, e.g. Linux CI / GitHub ubuntu-latest).
+ */
+export function resolveChromeForRun(chromePath) {
+  const resolution = resolveChromePath({ chromePath });
+  if (!resolution.ok) throw new UsageConfigError(`Chrome 路径不可用: ${resolution.reason}`);
+  return resolution.path;
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -62,7 +72,7 @@ export function formatHelp() {
     '  --uncapped                   额外在 --disable-gpu-vsync --disable-frame-rate-limit --use-angle=d3d11 下重跑一轮',
     '  --skip-build                 复用 <out>/adapter-build 已有产物（不重新编译）',
     `  --boot-timeout-ms <ms>       单页就绪等待超时（默认 ${DEFAULT_READY_TIMEOUT_MS}）`,
-    '  --max-run-ms <ms>            整体墙钟超时预算（默认 200000ms；到时中断剩余测量并如实写报告）',
+    '  --max-run-ms <ms>            整体墙钟超时预算（默认 210000ms；到时中断剩余测量并如实写报告）',
     '  --chrome <path>              Chrome 可执行路径（默认 env.CHROME 或系统 Chrome）',
     '  -h, --help                   帮助',
   ].join('\n');
@@ -109,8 +119,7 @@ export function normalizeStressOptions(raw = {}, deps = {}) {
   const warmupMs = nonNegativeInt(raw.warmupMs, DEFAULT_WARMUP_MS, '--warmup-ms');
   const repeats = positiveInt(raw.repeats, order === 'abba' ? 1 : 2, '--repeats');
   const seed = nonNegativeInt(raw.seed, 20261231, '--seed');
-  const chromeResolution = resolveChromePath({ chromePath: raw.chromePath });
-  if (!chromeResolution.ok) throw new UsageConfigError(`Chrome 路径不可用: ${chromeResolution.reason}`);
+  const chromePath = typeof raw.chromePath === 'string' && raw.chromePath.trim() ? raw.chromePath.trim() : null;
   return {
     outDir: outGuard.outDir,
     outDirCanonical: outGuard.canonical,
@@ -129,7 +138,7 @@ export function normalizeStressOptions(raw = {}, deps = {}) {
     maxRunMs: positiveInt(raw.maxRunMs, 210000, '--max-run-ms'),
     buildTimeoutMs: positiveInt(raw.buildTimeoutMs, 180000, '--build-timeout-ms'),
     viewport: { width: DEFAULT_VIEWPORT.width, height: DEFAULT_VIEWPORT.height, dpr: 1 },
-    chromePath: chromeResolution.path,
+    chromePath,
     mainRoot: raw.mainRoot || DEFAULT_MAIN_ROOT,
     owner: raw.owner || `m825-stresscore-${process.pid}`,
   };
@@ -239,12 +248,6 @@ function buildRunSchedule(opts) {
   return opts.order === 'abba'
     ? buildAbbaSchedule(opts.repeats)
     : buildAbSchedule(opts.repeats);
-}
-
-function baselineFrameCount(arm, probeSnap) {
-  if (arm !== 'audit') return null;
-  const diag = probeSnap && probeSnap.audit ? probeSnap.audit.frameCount : null;
-  return typeof diag === 'number' && Number.isFinite(diag) ? diag : null;
 }
 
 async function waitForReady(session, arm, url, seedParam, opts, deadlineMs) {
@@ -641,21 +644,19 @@ function buildSummary(report) {
     const fmt = (v, digits = 3) => (v === null || v === undefined || !Number.isFinite(v) ? 'null' : Number(v).toFixed(digits));
     const o = s.orig || {};
     const a = s.audit || {};
-    const row = (k) => {
-      const c = s.comparison ? s.comparison[k] : null;
-      return c ? `${fmt(c.origMedian)} -> ${fmt(c.auditMedian)} (B/A=${fmt(c.ratioBA, 4)})` : 'null';
-    };
     lines.push(`[${s.mode}] ${s.id}  origGateOk=${s.origGateOk} auditGateOk=${s.auditGateOk} gateOk=${s.gateOk} windowValid=false`);
     for (const k of ['taskBusyRatio', 'scriptRatio', 'layoutRatio', 'recalcStyleRatio', 'rafJsP50', 'rafJsP95', 'rafFps', 'inputToVisualMs', 'nonBlankRatio', 'tokenMatchRatio', 'lagTicks']) {
       lines.push(`    ${k.padEnd(18)} orig=${fmt((o[k] || {}).median)} audit=${fmt((a[k] || {}).median)}`);
     }
-    void row;
   }
   return lines.join('\n');
 }
 
 export async function runStress(rawOptions = {}, deps = {}) {
   const opts = normalizeStressOptions(rawOptions, deps);
+  // Lazy Chrome validation: pure option normalization stays disk-free; a real
+  // browser run still fails fast (exit 2) on a missing/invalid Chrome binary.
+  opts.chromePath = (deps.resolveChrome || resolveChromeForRun)(opts.chromePath);
   fs.mkdirSync(opts.outDir, { recursive: true });
   fs.mkdirSync(path.join(opts.outDir, 'shots'), { recursive: true });
 
@@ -716,21 +717,6 @@ export async function runStress(rawOptions = {}, deps = {}) {
       }
     }
 
-    const mergedForGate = {
-      schema: SCHEMA,
-      windowValid: false,
-      windowValidReasons: WINDOW_VALID_REASONS.slice(),
-      scenarios: scenarios.map((s) => ({
-        id: s.id, runs: s.runs, windowValid: false,
-      })),
-    };
-    // Strip self-reported gateOk so evaluateStressReport performs an independent recomputation,
-    // then cross-check AND with the runner's own flags.
-    for (const s of mergedForGate.scenarios) {
-      for (const r of s.runs) {
-        delete r.gateOkForGateInput;
-      }
-    }
     const gateResult = evaluateStressReport({
       windowValid: false,
       scenarios: scenarios.map((s) => ({

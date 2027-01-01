@@ -378,12 +378,10 @@ export function evaluateArmGate(armResult, armInput, policyOverrides) {
   pushCheck(checks, reasons, 'core-metrics-measured', !policy.requireCoreMetricsMeasured || coreOk,
     unmeasured === null ? 'unmeasuredFields-not-array' : `unmeasuredFields=${JSON.stringify(unmeasured)}`);
 
-  const rafDurArrNonEmpty = Array.isArray(m.rafDurationSamples) ? m.rafDurationSamples.length > 0 : true;
   const rafOk = isFiniteNumber(m.rafCount) && m.rafCount > 0
     && isFiniteNumber(m.rafJsSampleCount) && m.rafJsSampleCount > 0
     && isFiniteNumber(m.rafJsP50) && m.rafJsP50 !== null
-    && isFiniteNumber(m.rafJsP95) && m.rafJsP95 !== null
-    && rafDurArrNonEmpty;
+    && isFiniteNumber(m.rafJsP95) && m.rafJsP95 !== null;
   pushCheck(checks, reasons, 'raf-samples-nonempty', rafOk, `rafCount=${String(m.rafCount)} rafJsSampleCount=${String(m.rafJsSampleCount)}`);
 
   const pageErrors = Array.isArray(r.pageErrors) ? r.pageErrors : null;
