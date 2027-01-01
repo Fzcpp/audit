@@ -87,7 +87,7 @@ function enumOf(gl, key) {
   return value === undefined || value === null ? GL_FALLBACK[key] : value;
 }
 
-function callIf(gl, method, ...args) {
+function callIf(gl, method, arg) {
   if (!gl) return undefined;
   let fn;
   try {
@@ -95,7 +95,7 @@ function callIf(gl, method, ...args) {
   } catch {
     return undefined;
   }
-  if (typeof fn === 'function') return fn.apply(gl, args);
+  if (typeof fn === 'function') return fn.call(gl, arg);
   return undefined;
 }
 
@@ -190,7 +190,12 @@ function createTrackerState() {
     // Same-tick memo for proxied viewport reads (see markProxyViewportReadFresh).
     proxyViewportFresh: false,
     proxyViewportTickScheduled: false,
-    proxyViewportSignature: null,
+    // Last applied mapping observed on the viewport proxy, stored as plain
+    // fields so steady snapshots compare without allocating a signature object.
+    proxyViewportSigValid: false,
+    proxyViewportSigMapping: null,
+    proxyViewportSigNativeW: undefined,
+    proxyViewportSigNativeH: undefined,
     // Proxy methods whose gl.<method> property access is trapped (see
     // installProxyWriteTrap).
     proxyTraps: new Set(),
@@ -329,14 +334,18 @@ function readStateFromGL(state, gl) {
   state.pixelStore = readPixelStoreFromGL(state, gl);
 }
 
-function setBlendFactors(state, factors) {
-  const prev = state.blend;
-  state.blend = [factors[0], factors[1], factors[2], factors[3], prev[4], prev[5]];
+function setBlendFactors(state, srcRgb, dstRgb, srcAlpha, dstAlpha) {
+  const blend = state.blend;
+  blend[0] = srcRgb;
+  blend[1] = dstRgb;
+  blend[2] = srcAlpha;
+  blend[3] = dstAlpha;
 }
 
 function setBlendEquation(state, rgb, alpha) {
-  const prev = state.blend;
-  state.blend = [prev[0], prev[1], prev[2], prev[3], rgb, alpha];
+  const blend = state.blend;
+  blend[4] = rgb;
+  blend[5] = alpha;
 }
 
 const STATE_MUTATORS = Object.freeze([
@@ -354,13 +363,19 @@ const STATE_MUTATORS = Object.freeze([
   }],
   ['viewport', (state, gl, args) => {
     if (args.length < 4) return;
-    const [x, y, w, h] = [Number(args[0]), Number(args[1]), Number(args[2]), Number(args[3])];
+    const x = Number(args[0]);
+    const y = Number(args[1]);
+    const w = Number(args[2]);
+    const h = Number(args[3]);
     if (!Number.isFinite(w) || !Number.isFinite(h) || w < 0 || h < 0) return;
     state.viewport = [x, y, w, h];
   }],
   ['scissor', (state, gl, args) => {
     if (args.length < 4) return;
-    const [x, y, w, h] = [Number(args[0]), Number(args[1]), Number(args[2]), Number(args[3])];
+    const x = Number(args[0]);
+    const y = Number(args[1]);
+    const w = Number(args[2]);
+    const h = Number(args[3]);
     if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) return;
     state.scissorBox = [x, y, w, h];
   }],
@@ -399,10 +414,10 @@ const STATE_MUTATORS = Object.freeze([
     state.caps.set(args[0], false);
   }],
   ['blendFunc', (state, gl, args) => {
-    setBlendFactors(state, [args[0], args[1], args[0], args[1]]);
+    setBlendFactors(state, args[0], args[1], args[0], args[1]);
   }],
   ['blendFuncSeparate', (state, gl, args) => {
-    setBlendFactors(state, [args[0], args[1], args[2], args[3]]);
+    setBlendFactors(state, args[0], args[1], args[2], args[3]);
   }],
   ['blendEquation', (state, gl, args) => {
     setBlendEquation(state, args[0], args[0]);
@@ -423,8 +438,8 @@ const STATE_MUTATORS = Object.freeze([
   ['deleteTexture', (state, gl, args) => {
     const texture = args[0];
     if (!texture) return;
-    for (const [unit, bound] of Array.from(state.textures.entries())) {
-      if (bound === texture) state.textures.set(unit, null);
+    for (const entry of state.textures) {
+      if (entry[1] === texture) state.textures.set(entry[0], null);
     }
   }],
   ['deleteVertexArray', (state, gl, args) => {
@@ -473,15 +488,6 @@ const PROXY_BINDING_MUTATORS = new Set(['bindFramebuffer', 'deleteFramebuffer'])
 // external write (which would cost a getParameter on every read).
 let internalProxyReads = 0;
 
-function withInternalProxyReads(fn) {
-  internalProxyReads += 1;
-  try {
-    return fn();
-  } finally {
-    internalProxyReads -= 1;
-  }
-}
-
 // The tracker keeps the pre-installed transform proxy function object in place
 // (boot's identity-guarded dispose and the gl-state-tracking contract pin it),
 // so calls through the proxy cannot be wrapped. Property-access traps on
@@ -505,18 +511,20 @@ function installProxyWriteTrap(gl, state, field) {
   const priorGet = descriptor && typeof descriptor.get === 'function' ? descriptor.get : null;
   const priorSet = descriptor && typeof descriptor.set === 'function' ? descriptor.set : null;
   let current;
+  internalProxyReads += 1;
   try {
-    current = withInternalProxyReads(() => (priorGet ? priorGet.call(gl) : gl[field.method]));
-  } catch {
-    return false;
+    try {
+      current = priorGet ? priorGet.call(gl) : gl[field.method];
+    } catch {
+      return false;
+    }
+  } finally {
+    internalProxyReads -= 1;
   }
   if (typeof current !== 'function') return false;
   const invalidate = () => {
     if (internalProxyReads > 0) return;
-    if (field === PROXY_VIEWPORT_FIELD) {
-      state.proxyViewportFresh = false;
-      state.proxyViewportSignature = null;
-    }
+    if (field === PROXY_VIEWPORT_FIELD) dropProxyViewportMemo(state);
   };
   const get = function trackedProxyAccess() {
     invalidate();
@@ -560,8 +568,9 @@ function installProxyWriteTrap(gl, state, field) {
 // proxy state object; detect either marker (the scissor wrapper marker is
 // best-effort, hence the state.wrappedScissor fallback).
 function transformProxyInstalled(gl, field) {
-  return withInternalProxyReads(() => {
-    if (!gl) return false;
+  if (!gl) return false;
+  internalProxyReads += 1;
+  try {
     let fn;
     try {
       fn = gl[field.method];
@@ -586,18 +595,17 @@ function transformProxyInstalled(gl, field) {
     } catch {
       return false;
     }
-  });
+  } finally {
+    internalProxyReads -= 1;
+  }
 }
 
 function makeTrackedMutator(gl, state, original, update, invalidatesProxy) {
-  return function trackedGLStateMutator(...args) {
-    const result = original.apply(gl, args);
+  return function trackedGLStateMutator() {
+    const result = original.apply(gl, arguments);
     try {
-      update(state, gl, args);
-      if (invalidatesProxy) {
-        state.proxyViewportFresh = false;
-        state.proxyViewportSignature = null;
-      }
+      update(state, gl, arguments);
+      if (invalidatesProxy) dropProxyViewportMemo(state);
     } catch {
       // Cache bookkeeping must never turn a successful GL call into a throw.
     }
@@ -612,8 +620,7 @@ function installStateWrappers(gl, state) {
   const prevProxyScissor = state.proxyScissor;
   state.proxyViewport = false;
   state.proxyScissor = false;
-  state.proxyViewportFresh = false;
-  state.proxyViewportSignature = null;
+  dropProxyViewportMemo(state);
   try {
     for (const [name, update] of STATE_MUTATORS) {
       const proxyField = PROXY_FIELD_BY_METHOD.get(name);
@@ -662,8 +669,9 @@ function queryQuad(gl, key) {
 // applied value once, then wrap the raw method so later snapshots are query-free
 // again. Returns false (keep querying per snapshot) when wrapping is impossible.
 function tryAdoptTransform(gl, state, field) {
-  return withInternalProxyReads(() => {
-    if (!state.hasGetParameter || !gl) return false;
+  if (!state.hasGetParameter || !gl) return false;
+  internalProxyReads += 1;
+  try {
     let original;
     try {
       original = gl[field.method];
@@ -692,7 +700,9 @@ function tryAdoptTransform(gl, state, field) {
     state[field.stateKey] = value;
     state[field.flag] = false;
     return true;
-  });
+  } finally {
+    internalProxyReads -= 1;
+  }
 }
 
 function refreshProxiedTransform(gl, state, field) {
@@ -726,10 +736,15 @@ function markProxyViewportReadFresh(state) {
 // letterbox proxy replaces `mapping` on every mapped call and stores the
 // native size, so an identity change proves the applied rect moved and the
 // memo must be dropped before the read. Proxies without a `mapping` field are
-// not observable and rely on the tick memo alone.
-function proxyViewportSignature(gl) {
-  return withInternalProxyReads(() => {
-    if (!gl) return null;
+// not observable and rely on the tick memo alone. The observed fields land in
+// a module-level scratch record and are compared/copied as primitives into the
+// tracker state, so steady proxy snapshots allocate no signature object.
+const proxyViewportSigScratch = { mapping: null, nativeW: undefined, nativeH: undefined };
+
+function readProxyViewportSignature(gl) {
+  if (!gl) return false;
+  internalProxyReads += 1;
+  try {
     let fn;
     try {
       fn = gl[PROXY_VIEWPORT_FIELD.method];
@@ -749,36 +764,60 @@ function proxyViewportSignature(gl) {
         marker = null;
       }
     }
-    if (!marker || typeof marker !== 'object') return null;
+    if (!marker || typeof marker !== 'object') return false;
     try {
-      if (!('mapping' in marker)) return null;
-      return { mapping: marker.mapping, nativeW: marker.nativeW, nativeH: marker.nativeH };
+      if (!('mapping' in marker)) return false;
+      proxyViewportSigScratch.mapping = marker.mapping;
+      proxyViewportSigScratch.nativeW = marker.nativeW;
+      proxyViewportSigScratch.nativeH = marker.nativeH;
+      return true;
     } catch {
-      return null;
+      return false;
     }
-  });
+  } finally {
+    internalProxyReads -= 1;
+  }
 }
 
-function sameProxyViewportSignature(a, b) {
-  return Boolean(a) && Boolean(b)
-    && a.mapping === b.mapping
-    && a.nativeW === b.nativeW
-    && a.nativeH === b.nativeH;
+function storeProxyViewportSignature(state) {
+  state.proxyViewportSigValid = true;
+  state.proxyViewportSigMapping = proxyViewportSigScratch.mapping;
+  state.proxyViewportSigNativeW = proxyViewportSigScratch.nativeW;
+  state.proxyViewportSigNativeH = proxyViewportSigScratch.nativeH;
+}
+
+function clearProxyViewportSignature(state) {
+  state.proxyViewportSigValid = false;
+  state.proxyViewportSigMapping = null;
+}
+
+function dropProxyViewportMemo(state) {
+  state.proxyViewportFresh = false;
+  state.proxyViewportSigValid = false;
+  state.proxyViewportSigMapping = null;
+}
+
+function sameProxyViewportSignature(state) {
+  return state.proxyViewportSigValid
+    && state.proxyViewportSigMapping === proxyViewportSigScratch.mapping
+    && state.proxyViewportSigNativeW === proxyViewportSigScratch.nativeW
+    && state.proxyViewportSigNativeH === proxyViewportSigScratch.nativeH;
 }
 
 function refreshProxiedViewportForRead(gl, state) {
   if (!transformProxyInstalled(gl, PROXY_VIEWPORT_FIELD)) {
     if (tryAdoptTransform(gl, state, PROXY_VIEWPORT_FIELD)) return;
     state.viewport = queryQuad(gl, PROXY_VIEWPORT_FIELD.pname);
-    state.proxyViewportSignature = null;
+    clearProxyViewportSignature(state);
     return;
   }
-  const signature = proxyViewportSignature(gl);
+  const observable = readProxyViewportSignature(gl);
   if (state.proxyViewportFresh) {
-    if (!signature || sameProxyViewportSignature(state.proxyViewportSignature, signature)) return;
+    if (!observable || sameProxyViewportSignature(state)) return;
   }
   state.viewport = queryQuad(gl, PROXY_VIEWPORT_FIELD.pname);
-  state.proxyViewportSignature = signature;
+  if (observable) storeProxyViewportSignature(state);
+  else clearProxyViewportSignature(state);
   markProxyViewportReadFresh(state);
 }
 
@@ -840,7 +879,10 @@ function capsFor(state, gl, names, present) {
 function baseSnapshotFields(gl, state) {
   for (const field of PROXY_FIELDS) refreshProxiedTransform(gl, state, field);
   if (state.proxyViewport || state.proxyScissor) {
-    if (state.proxyViewport) state.proxyViewportSignature = proxyViewportSignature(gl);
+    if (state.proxyViewport) {
+      if (readProxyViewportSignature(gl)) storeProxyViewportSignature(state);
+      else clearProxyViewportSignature(state);
+    }
     markProxyViewportReadFresh(state);
   }
   const texture0 = enumOf(gl, 'TEXTURE0');
