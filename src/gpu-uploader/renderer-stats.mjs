@@ -36,8 +36,19 @@ export const COUNTED_METHOD_NAMES = Object.freeze([
   'clear',
 ]);
 
-const DRAW_SET = new Set(DRAW_METHOD_NAMES);
 const COUNTED_SET = new Set(COUNTED_METHOD_NAMES);
+
+const DRAW_INFO = new Map();
+for (const name of DRAW_METHOD_NAMES) {
+  const cap = name[0].toUpperCase() + name.slice(1);
+  DRAW_INFO.set(name, Object.freeze({
+    uiField: `ui${cap}`,
+    externalField: `external${cap}`,
+    uiInstancesField: 'uiInstancesDrawn',
+    externalInstancesField: 'externalInstancesDrawn',
+    instancesIndex: name === 'drawArraysInstanced' ? 3 : (name === 'drawElementsInstanced' ? 4 : -1),
+  }));
+}
 
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
@@ -220,16 +231,17 @@ export function instrumentGL(gl, options = {}) {
   }
 
   function recordCall(name, args) {
-    const external = isExternalScope(currentScope(), externalScopeSet);
-    const scopeLabel = currentScope();
+    const scope = currentScope();
+    const external = isExternalScope(scope, externalScopeSet);
+    const scopeLabel = scope;
 
-    if (DRAW_SET.has(name)) {
-      const cap = name[0].toUpperCase() + name.slice(1);
-      const prefix = external ? 'external' : 'ui';
+    const draw = DRAW_INFO.get(name);
+    if (draw !== undefined) {
       currentFrame[name] += 1;
       cumulative[name] += 1;
-      currentFrame[`${prefix}${cap}`] += 1;
-      cumulative[`${prefix}${cap}`] += 1;
+      const scopeField = external ? draw.externalField : draw.uiField;
+      currentFrame[scopeField] += 1;
+      cumulative[scopeField] += 1;
       currentFrame.methodCounts[name] += 1;
       cumulative.methodCounts[name] += 1;
       if (external) {
@@ -240,14 +252,15 @@ export function instrumentGL(gl, options = {}) {
         cumulative.uiMethodCounts[name] += 1;
       }
 
-      let instances = 0;
-      if (name === 'drawArraysInstanced') instances = toFiniteCount(args[3]);
-      else if (name === 'drawElementsInstanced') instances = toFiniteCount(args[4]);
-      if (instances > 0) {
-        currentFrame.instancesDrawn += instances;
-        cumulative.instancesDrawn += instances;
-        currentFrame[`${prefix}InstancesDrawn`] += instances;
-        cumulative[`${prefix}InstancesDrawn`] += instances;
+      if (draw.instancesIndex >= 0) {
+        const instances = toFiniteCount(args[draw.instancesIndex]);
+        if (instances > 0) {
+          currentFrame.instancesDrawn += instances;
+          cumulative.instancesDrawn += instances;
+          const instancesField = external ? draw.externalInstancesField : draw.uiInstancesField;
+          currentFrame[instancesField] += instances;
+          cumulative[instancesField] += instances;
+        }
       }
       if (onDraw) {
         try {
