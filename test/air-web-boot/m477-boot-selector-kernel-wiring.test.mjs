@@ -15,8 +15,9 @@
  *     exports) and injects it into the style resolver after assembly
  *     creation; a core without the surface resolves no parser (null) and no
  *     parser is injected;
- *   - retired `styleKernelMode`/`renderPlanMode` values (including 'js') select
- *     no JS path: the real-assembly kernel-only boot on the committed dist core
+ *   - keyless kernel-only boot (M346 retired `styleKernelMode`/`renderPlanMode`:
+ *     non-null legacy keys now fail closed with AIR_WEB_BOOT_INVALID_OPTIONS):
+ *     the real-assembly kernel-only boot on the committed dist core
  *     parses/queries through the kernel, renders the fixture, and resolves the
  *     StyleRecord v2 paint words for the fixture stylesheet.
  *
@@ -326,9 +327,9 @@ test('M477 partial core without selector-parse exports resolves no parser and in
 test('M477 real-assembly kernel-only boot: kernel selector parse/query, rendering and StyleRecord v2 paint words', async () => {
   const baked = bakeCssTextsToPrecompiledTable([STYLED_CSS]);
 
-  // Terminal contract: retired styleKernelMode/renderPlanMode values
-  // (including 'js') select no JS path — the kernel selector parse/query path
-  // still executes.
+  // Terminal contract (M346): kernel is the only mode, so the boot options carry
+  // no legacy styleKernelMode/renderPlanMode keys — the kernel selector
+  // parse/query path still executes.
   const counts = { parses: 0, queries: 0 };
   const handle = coreV5Handle(counts);
   const gl = createMockGL2({});
@@ -340,8 +341,6 @@ test('M477 real-assembly kernel-only boot: kernel selector parse/query, renderin
       precompiledRules: baked.bytes,
       keyframes: baked.keyframes,
       unifiedCore: handle,
-      styleKernelMode: 'js',
-      renderPlanMode: 'js',
     },
   });
   let kernelRow;
@@ -349,7 +348,7 @@ test('M477 real-assembly kernel-only boot: kernel selector parse/query, renderin
     await boot.init();
     const runtimeHandle = boot.runtimeHandle;
     assert.ok(runtimeHandle, 'real assembly handle exposed');
-    assert.equal(boot.getDiagnostics().state, 'ready', 'boot reaches ready while retired mode keys select no JS path');
+    assert.equal(boot.getDiagnostics().state, 'ready', 'boot reaches ready on the keyless kernel-only path');
     assert.equal('styleKernelMode' in runtimeHandle, false, 'handle exposes no styleKernelMode getter');
     assert.equal('renderPlanMode' in runtimeHandle, false, 'handle exposes no renderPlanMode getter');
     assert.equal('styleKernelMode' in runtimeHandle.runtime, false, 'runtime exposes no styleKernelMode getter');
@@ -359,7 +358,7 @@ test('M477 real-assembly kernel-only boot: kernel selector parse/query, renderin
     assert.ok(runtimeHandle.styleKernelFacade, 'kernel style facade exposed');
     assert.ok(runtimeHandle.runtime.renderPlanCore, 'kernel render-plan core adapter bound');
     assert.equal(runtimeHandle.runtime.renderPlanCore.mode, 'core', 'render-plan adapter is the kernel core adapter');
-    assert.ok(counts.parses > 0, 'kernel selector parse ran while retired styleKernelMode js selected no JS path');
+    assert.ok(counts.parses > 0, 'kernel selector parse ran on the keyless kernel-only boot');
 
     const frame = runtimeHandle.renderFrame(16);
     assert.equal(frame && frame.rendered, true, 'kernel-only assembly renders the fixture');
