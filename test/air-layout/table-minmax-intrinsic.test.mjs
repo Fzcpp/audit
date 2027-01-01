@@ -1486,16 +1486,14 @@ test('KT10 kernel deviations pinned: caption-side inheritance, justify-content:s
   }
 
   // (d) CSS 2.1 §10.3.7: an absolutely positioned text-only box with left:0
-  // should shrink-to-fit its 40px max-content ("aaaa"). The kernel emits a
-  // 0x0 box (text child overflows with width 0) when the abs box has no
-  // element child; an element child with an explicit width sizes correctly.
+  // shrink-to-fit its 40px max-content ("aaaa") directly from the text child.
   {
     const abs = elem('abs', [textNode('aaaa')]);
     const { facade, engine, result } = layoutWithKernel([
       { selector: '.root', declarations: { position: 'relative', width: '800px', height: '200px' } },
       { selector: '.abs', declarations: { position: 'absolute', left: '0', top: '0' } },
     ], elem('root', [abs]));
-    assertRect(result, abs, [0, 0, 0, 0], 'DEVIATION: abs text-only shrink-to-fit collapses to 0x0');
+    assertRect(result, abs, [0, 0, 40, 19.2], 'abs text-only shrink-to-fit sizes to 40px max-content (CSS 2.1 10.3.7)');
     facade.dispose();
     engine.dispose();
   }
