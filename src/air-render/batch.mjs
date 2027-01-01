@@ -5429,7 +5429,7 @@ function pinTableUnpackState(gl) {
       try {
         const prev = gl.getParameter(pname);
         if (prev === pinned) alreadyPinned = true;
-        else if (typeof prev === 'boolean' || (typeof prev === 'number' && Number.isFinite(prev))) saved.push([pname, prev]);
+        else if (typeof prev === 'boolean' || (typeof prev === 'number' && Number.isFinite(prev))) saved.push(pname, prev);
       } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; }
     }
     if (alreadyPinned) continue;
@@ -5440,9 +5440,9 @@ function pinTableUnpackState(gl) {
 
 function restoreTableUnpackState(gl, saved) {
   if (!gl || typeof gl.pixelStorei !== 'function' || !Array.isArray(saved) || saved.length === 0) return;
-  for (let i = 0; i < saved.length; i += 1) {
+  for (let i = 0; i < saved.length; i += 2) {
     try {
-      gl.pixelStorei(saved[i][0], saved[i][1]);
+      gl.pixelStorei(saved[i], saved[i + 1]);
     } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* best-effort restore */ }
   }
 }
