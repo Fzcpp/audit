@@ -2091,7 +2091,6 @@ function buildFacade(options, binding) {
     if (binding.kind === 'bridge') {
       contentRows = normalizeBridgeContentRows(out);
     } else {
-      let contentTable;
       try {
         const ctExp = binding.adapter.exports;
         const ctMem = binding.adapter.memory;
@@ -2106,21 +2105,22 @@ function buildFacade(options, binding) {
             : -1;
           if (ctCount === out.nodeCount
             && sessionBytesCacheMatches('sct1', ctMem, ctRange.ptr, ctRange.len, out.nodeCount, ctCount)) {
-            contentTable = { rows: cloneSct1Rows(state.sessionBytesCache.sct1.value) };
+            contentRows = cloneSct1Rows(state.sessionBytesCache.sct1.value);
             ctHit = true;
           }
         }
         if (!ctHit) {
-          contentTable = readStyleKernelContentTable(
+          const contentTable = readStyleKernelContentTable(
             ctExp,
             ctHandle,
             ctMem,
           );
+          contentRows = contentTable === undefined ? undefined : contentTable.rows;
           if (contentTable !== undefined && contentTable !== null && ctRange) {
             const ctCount = typeof ctExp.air_style_content_count === 'function'
               ? (ctExp.air_style_content_count(ctHandle) >>> 0)
               : -1;
-            storeSessionBytesCache('sct1', ctMem, ctRange.ptr, ctRange.len, out.nodeCount, ctCount, contentTable.rows);
+            storeSessionBytesCache('sct1', ctMem, ctRange.ptr, ctRange.len, out.nodeCount, ctCount, cloneSct1Rows(contentRows));
           } else {
             state.sessionBytesCache.sct1 = null;
           }
@@ -2128,7 +2128,6 @@ function buildFacade(options, binding) {
       } catch (err) {
         throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: failed to read the SCT1 content table');
       }
-      contentRows = contentTable === undefined ? undefined : contentTable.rows;
     }
     contentRows = validateContentRows(contentRows, out.nodeCount);
     if (kernelContentAvailable === false && contentRows !== undefined) {
@@ -2450,7 +2449,7 @@ function buildFacade(options, binding) {
       } catch (err) {
         clearTreeUploadCache();
         clearResolveCache();
-          throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: kernel resolve failed');
+        throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: kernel resolve failed');
       }
       ({ out, sideTables, contentRows } = readOutputsFromSession());
       state.stats.resolveMemoMissCount += 1;
@@ -2471,13 +2470,6 @@ function buildFacade(options, binding) {
       && prevSnapshot.contextKey === contextKey.key
       && prevSnapshot.rulesGeneration === rulesGeneration
       && prevSnapshot.elementNodes !== null;
-    if (out.nodeCount !== expectedNodeCount) {
-      throw resolverError(
-        'style kernel resolver: kernel node count ' + out.nodeCount + ' does not match encoded AST1 nodes ' + expectedNodeCount,
-        STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
-        { nodeCount: out.nodeCount, expectedNodeCount },
-      );
-    }
     const layoutMatch = canTryLayoutMatch && cacheEntryMatchesNodes(prevSnapshot, entries, pseudoEntries);
 
     const prevNodeErrorRecords = prevSnapshot !== null ? prevSnapshot.nodeErrorRecords : null;
@@ -2549,7 +2541,7 @@ function buildFacade(options, binding) {
           const normalizedPseudo = normalizePseudoElement(pseudoEntry.pseudo) || pseudoEntry.normalizedPseudo;
           if (normalizedPseudo === null) {
             throw resolverError(
-              'style kernel resolver: invalid pseudo-element name ' + JSON.stringify(pseudoEntry.pseudo) + ' in AST1 tree',
+              `style kernel resolver: invalid pseudo-element name ${JSON.stringify(pseudoEntry.pseudo)} in AST1 tree`,
               STYLE_KERNEL_RESOLVER_ERROR.TREE_INVALID,
               { pseudo: pseudoEntry.pseudo },
             );
@@ -2646,7 +2638,7 @@ function buildFacade(options, binding) {
         const normalizedPseudo = normalizePseudoElement(pseudoEntry.pseudo) || pseudoEntry.normalizedPseudo;
         if (normalizedPseudo === null) {
           throw resolverError(
-            'style kernel resolver: invalid pseudo-element name ' + JSON.stringify(pseudoEntry.pseudo) + ' in AST1 tree',
+            `style kernel resolver: invalid pseudo-element name ${JSON.stringify(pseudoEntry.pseudo)} in AST1 tree`,
             STYLE_KERNEL_RESOLVER_ERROR.TREE_INVALID,
             { pseudo: pseudoEntry.pseudo },
           );
@@ -2677,7 +2669,7 @@ function buildFacade(options, binding) {
           ? STYLE_KERNEL_RESOLVER_ERROR.NODE_UNSUPPORTED
           : STYLE_KERNEL_RESOLVER_ERROR.NODE_ERROR;
       throw resolverError(
-        'style kernel resolve produced ' + nodeErrors.length + ' typed node error(s) (first: node ' + first.nodeIndex + ' ' + first.name + (first.pseudo ? ' ' + first.pseudo : '') + ')',
+        `style kernel resolve produced ${nodeErrors.length} typed node error(s) (first: node ${first.nodeIndex} ${first.name}${first.pseudo ? ` ${first.pseudo}` : ''})`,
         errorCode,
         {
           operation: 'resolve',
@@ -3054,7 +3046,7 @@ function buildFacade(options, binding) {
     if (info.error !== 0) return null;
     if (!info.resolved) return null;
     const row = snap.contentRows[info.index];
-    return row === undefined || row === null ? null : row;
+    return row === undefined || row === null ? null : cloneSct1Rows([row])[0];
   }
 
   const facade = {
@@ -3525,12 +3517,12 @@ function buildFacade(options, binding) {
         const info = lookupPseudoInfo(node, pseudo);
         if (!info || info.error !== 0 || !info.resolved) return null;
         const row = snap.contentRows[info.index];
-        return row === undefined ? null : row;
+        return row === undefined || row === null ? null : cloneSct1Rows([row])[0];
       }
       const info = lookupElementInfo(node);
       if (!info || info.error !== 0) return null;
       const row = snap.contentRows[info.index];
-      return row === undefined ? null : row;
+      return row === undefined || row === null ? null : cloneSct1Rows([row])[0];
     },
 
     getPseudoContent(node, pseudoElement, options) {

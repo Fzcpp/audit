@@ -511,24 +511,66 @@ test('M873 resolver incremental reuse matches a fresh oracle across 36 determini
 test('M873 caller mutation of returned stylesV2/contentRows cannot poison later passes', () => {
   const rules = [
     { selector: '.a', declarations: { color: '#112233' } },
-    { selector: '.a::before', declarations: { content: '"prefix"', color: '#445566' } },
+    { selector: '.b', declarations: { color: '#445566' } },
+    { selector: '.a::before', declarations: { content: '"hello"', color: '#445566' } },
   ];
   const r = makeResolver(rules);
+  const oracle = makeResolver(rules);
   try {
-    const node = el('div', { className: 'a' });
-    const root = doc([node]);
+    const a = el('div', { className: 'a' });
+    const b = el('div', { className: 'b' });
+    const root = doc([a, b]);
     const first = r.resolveTree(root, { viewport: VIEWPORT });
-    const firstRow = first.stylesV2.get(node);
+    const firstRow = first.stylesV2.get(a);
     assert.ok(firstRow instanceof Uint32Array);
     assert.ok(Array.isArray(first.contentRows));
-    // Poison the returned map; the facade's snapshot map must keep the row.
-    first.stylesV2.delete(node);
-    first.stylesV2.set(node, null);
-    const second = r.resolveDirty([{ node, mask: DIRTY.CLASS }], { viewport: VIEWPORT });
+
+    // Locate a real SCT1 string content row for ::before and verify teeth.
+    const contentIndex = first.contentRows.findIndex(
+      (row) => row && row.kind === 'string' && row.text === 'hello',
+    );
+    assert.ok(contentIndex >= 0, 'fixture must expose the string SCT1 row');
+    assert.equal(r.getPseudoContent(a, '::before', { viewport: VIEWPORT }).text, 'hello');
+    const expectedText = first.contentRows[contentIndex].text;
+    const expectedRaw = first.contentRows[contentIndex].raw;
+
+    // Poison stylesV2 map, contentRows row fields/unsupported array, and
+    // getter-returned content objects — none may poison persistent caches.
+    first.stylesV2.delete(a);
+    first.stylesV2.set(a, null);
+    first.contentRows[contentIndex].text = 'POISONED';
+    first.contentRows[contentIndex].raw = 'POISONED';
+    first.contentRows[contentIndex].unsupported.push('POISONED');
+    const returnedContent = r.getPseudoContent(a, '::before', { viewport: VIEWPORT });
+    returnedContent.text = 'POISONED_GETTER';
+    returnedContent.raw = 'POISONED_GETTER';
+    const returnedInfo = r.getContentInfo(a, '::before', { viewport: VIEWPORT });
+    returnedInfo.text = 'POISONED_INFO';
+
+    // Trigger a live pass whose SCT1 bytes are byte-identical (change unrelated
+    // class on `b` plus AST1-unique data-attr so the LRU memo is not used).
+    b.className = 'b other';
+    b.attributes['data-tick'] = '1';
+    const second = r.resolveDirty([{ node: b, mask: DIRTY.CLASS }], { viewport: VIEWPORT });
     assert.notEqual(second.stylesV2, first.stylesV2, 'fresh map returned after a poisoned map was observed');
-    assert.equal(second.stylesV2.get(node), firstRow, 'row reference reused across passes');
+    assert.equal(second.stylesV2.get(a), firstRow, 'row reference reused across passes');
+    assert.equal(second.contentRows[contentIndex].text, expectedText, 'out2.contentRows text not poisoned');
+    assert.equal(second.contentRows[contentIndex].raw, expectedRaw, 'out2.contentRows raw not poisoned');
+    assert.deepEqual(second.contentRows[contentIndex].unsupported, [], 'out2.contentRows unsupported not poisoned');
+    assert.equal(r.getPseudoContent(a, '::before', { viewport: VIEWPORT }).text, 'hello', 'getPseudoContent text not poisoned');
+    assert.equal(r.getContentInfo(a, '::before', { viewport: VIEWPORT }).text, 'hello', 'getContentInfo text not poisoned');
+
+    // Fresh oracle (independent resolver, zero shared state) matches exactly.
+    const oracleOut = oracle.resolveTree(root, { viewport: VIEWPORT });
+    assert.deepEqual(second.contentRows, oracleOut.contentRows, 'contentRows deepEqual fresh uncached oracle');
+    assert.deepEqual(
+      r.getPseudoContent(a, '::before', { viewport: VIEWPORT }),
+      oracle.getPseudoContent(a, '::before', { viewport: VIEWPORT }),
+      'getPseudoContent matches fresh oracle',
+    );
   } finally {
     r.dispose();
+    oracle.dispose();
   }
 });
 

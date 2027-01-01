@@ -241,7 +241,8 @@ test('getStyleRecordV2 serves the snapshot-cached 128-word row and never mutates
     harness.resolveDirty([{ node: a, mask: DIRTY.STYLE }], { viewport: VP });
     const nextRow = harness.getStyleRecordV2(a);
     assert.ok(nextRow instanceof Uint32Array);
-    assert.notEqual(nextRow, row, 'style invalidation replaces the snapshot row');
+    // 128 字未变行复用引用：animation 侧表变化时 128 字内容不变，复用同一行实例。
+    assert.equal(nextRow, row, 'unchanged 128-word row reuses the same reference after dirty resolve');
     assert.equal(harness.getStyleRecordV2(a), nextRow, 'the replacement row is cached for the new snapshot');
     assert.deepEqual(Array.from(row), wordsBefore, 'the superseded row keeps its original words');
     const afterAnim = harness.getAnimationStyle(a);
@@ -255,7 +256,8 @@ test('getStyleRecordV2 serves the snapshot-cached 128-word row and never mutates
     harness.resolveTree(doc([a, b]), { viewport: VP });
     const freshRow = harness.getStyleRecordV2(a);
     assert.ok(freshRow instanceof Uint32Array);
-    assert.notEqual(freshRow, nextRow, 'a fresh resolveTree snapshot owns fresh row instances');
+    // 128 字未变行复用引用：再次 resolveTree 的 128 字相同，行实例保持一致。
+    assert.equal(freshRow, nextRow, 'a resolveTree pass with unchanged 128 words reuses the row instance');
     assert.deepEqual(Array.from(nextRow), nextWords, 'the superseded snapshot row is not rewritten in place');
   } finally {
     harness.dispose();
