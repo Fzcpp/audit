@@ -381,8 +381,8 @@ function isStyleRecordLike(style) {
 // StyleRecord v2 (128-word) readers: v1 80-word slots do not line up with v2
 // layout/paint/ref words (word 0 is schemaRev, word 1 is the v2 display enum,
 // visibility/pointer-events are paint words 87/88, transform ref is side-ref
-// word 110). Paint word indices mirror STYLE_V2_PAINT_WORD in
-// air-style/style-record-v2-emit.mjs (air-input cannot import air-style).
+// word 110). Paint word indices mirror STYLE_V2_PAINT_WORD in the Rust
+// style kernel (air_style_resolve v2 emission; air-input cannot import air-style).
 const V2_PAINT_VISIBILITY = 87;
 const V2_PAINT_POINTER_EVENTS = 88;
 
