@@ -1479,6 +1479,22 @@ function validateTextExtrasRow(row, label, errors) {
     }
   }
 
+  {
+    const bcRes = safeGet(row, 'borderColors');
+    if (bcRes.ok && bcRes.value !== undefined) {
+      const bc = bcRes.value;
+      if (!safeIsArray(bc) || safeArrayLength(bc) !== 4) {
+        errors.push(`${label}.borderColors must be an array of 4 [r, g, b, a] color arrays`);
+      } else {
+        for (let side = 0; side < 4; side += 1) {
+          const sideRes = safeGet(bc, side);
+          if (!sideRes.ok) errors.push(`${label}.borderColors[${side}] could not be read`);
+          else validateColorValue(sideRes.value, `${label}.borderColors[${side}]`, errors);
+        }
+      }
+    }
+  }
+
   const maskRes = safeGet(row, 'fontVariantNumericMask');
   if (maskRes.ok && isU32Code(maskRes.value)) {
     const mask = maskRes.value;
@@ -1579,7 +1595,7 @@ const ROW_FIELDS_BY_KIND = Object.freeze({
   backgroundLayers: Object.freeze(['layers']),
   gridTracks: Object.freeze(['axis', 'tracks', 'columnTracks', 'rowTracks', 'autoFlow', 'columnStart', 'columnEnd', 'rowStart', 'rowEnd', 'flags', 'autoColumns', 'autoRows']),
   animations: Object.freeze(['entries']),
-  textExtras: Object.freeze(['hasTextStroke', 'textStrokeWidth', 'textStrokeColor', 'hasTextFillColor', 'textFillColor', 'fontVariantNumericMask', 'fontFamilyId', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap', 'flexBasisKind', 'flexBasisValue', 'flexBasisPxTerm']),
+  textExtras: Object.freeze(['hasTextStroke', 'textStrokeWidth', 'textStrokeColor', 'hasTextFillColor', 'textFillColor', 'fontVariantNumericMask', 'fontFamilyId', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap', 'flexBasisKind', 'flexBasisValue', 'flexBasisPxTerm', 'borderColors']),
   tableStyles: Object.freeze(['tableLayout', 'borderCollapse', 'borderSpacingX', 'borderSpacingY', 'borderSpacingCount', 'captionSide', 'emptyCells']),
   images: Object.freeze(['resourceId', 'intrinsicWidth', 'intrinsicHeight', 'objectFit', 'objectPositionX', 'objectPositionY']),
 });
