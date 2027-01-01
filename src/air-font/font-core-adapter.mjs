@@ -71,7 +71,6 @@
 export const FONT_CORE_NAMESPACE = 'font';
 // S5-7b (M484): the font adapter binds unified core ABI v5 only (dist).
 export const FONT_CORE_ABI_VERSION = 5;
-export const FONT_CORE_ABI_VERSION_V4 = 4;
 export const FONT_CORE_ABI_VERSION_V5 = 5;
 export const FONT_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([5]);
 
@@ -100,7 +99,6 @@ export const FONT_CORE_CAPABILITY = Object.freeze({
 // kept as exported historical values only; validation always uses the ABI 5
 // mask.
 export const FONT_CORE_KNOWN_CAPABILITIES = 0x7ffffffe;
-export const FONT_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
 export const FONT_CORE_KNOWN_CAPABILITIES_V5 = 0x7ffffffe;
 
 export const FONT_CORE_REQUIRED_FUNCTIONS = Object.freeze([
