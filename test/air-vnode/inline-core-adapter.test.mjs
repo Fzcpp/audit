@@ -1080,6 +1080,31 @@ test('M507 hit-test compatibility: style-record reads and kernel hit testing sta
       adapter.dispose();
     }
   });
+
+  // CSS overflow clipping stays intact through the production packer + kernel:
+  // the hidden parent's computed overflow words clip a child placed outside the box.
+  withProvider(v5Binding, () => {
+    const doc = createVirtualDocument();
+    doc.body.innerHTML = '<div id="clip"><div id="inner"></div></div>';
+    const clip = doc.getElementById('clip');
+    const inner = doc.getElementById('inner');
+    clip.style.cssText = 'overflow: hidden';
+    inner.style.cssText = 'display: block';
+    const layout = new Map([
+      [clip, { x: 0, y: 0, width: 100, height: 50 }],
+      [inner, { x: 0, y: 200, width: 80, height: 40 }],
+    ]);
+    const adapter = createHitCoreAdapter({ core: { exports: ex, memory: ex.memory } });
+    try {
+      const miss = adapter.hitTestDocument({ doc, x: 10, y: 210, getLayoutOf: (n) => layout.get(n) || null });
+      assert.equal(miss, null, 'overflow:hidden parent clips the child positioned outside its box');
+      const inside = adapter.hitTestDocument({ doc, x: 10, y: 20, getLayoutOf: (n) => layout.get(n) || null });
+      assert.ok(inside);
+      assert.equal(inside.target, clip, 'point inside the clipped parent box still hits the parent');
+    } finally {
+      adapter.dispose();
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
