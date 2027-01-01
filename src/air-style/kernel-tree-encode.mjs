@@ -236,38 +236,158 @@ function parseAspectRatioValue(raw) {
  *   media:{pointer:string,hover:string,anyPointer:string,anyHover:string,
  *     prefersReducedMotion:string,aspectRatio:number}}}
  */
+// Bounded memo for normalizeResolverViewport. All callers treat the result
+// (and its nested safeArea/media) as read-only, so cached entries are frozen
+// and shared. Hits still re-read width/height/safeArea/env/media references
+// under the original try/catch guards and compare every raw media field, so
+// in-place input mutations and throwing/stateful getters never go stale.
+const VIEWPORT_NORM_CACHE_LIMIT = 64;
+const VIEWPORT_NORM_CACHE = new Map();
+const VIEWPORT_RAW_FIELDS_PER_SOURCE = 7;
+const REDUCED_MOTION_THREW = Symbol('reducedMotionReadThrew');
+const viewportProbePool = [];
+let viewportProbeDepth = 0;
+
+const DEFAULT_RESOLVER_VIEWPORT = Object.freeze({
+  width: 0,
+  height: 0,
+  safeArea: Object.freeze({ top: 0, right: 0, bottom: 0, left: 0 }),
+  pointer: 'fine',
+  hover: 'hover',
+  anyPointer: 'fine',
+  anyHover: 'hover',
+  prefersReducedMotion: 'no-preference',
+  aspectRatio: null,
+  media: Object.freeze({
+    pointer: 'fine',
+    hover: 'hover',
+    anyPointer: 'fine',
+    anyHover: 'hover',
+    prefersReducedMotion: 'no-preference',
+    aspectRatio: 0,
+  }),
+});
+
+function readReducedMotionRawField(source) {
+  try {
+    let raw = source.prefersReducedMotion;
+    if (raw === undefined) raw = source['prefers-reduced-motion'];
+    if (raw === undefined) raw = source.reducedMotion;
+    return raw;
+  } catch {
+    return REDUCED_MOTION_THREW;
+  }
+}
+
+function isCacheableRawField(value) {
+  return value === null || (typeof value !== 'object' && typeof value !== 'function');
+}
+
+function snapshotViewportRawFields(probe, viewport, nestedEnv, nestedMedia, envSource, mediaSource) {
+  const sources = probe.sources;
+  sources[0] = viewport;
+  sources[1] = nestedEnv;
+  sources[2] = nestedMedia;
+  sources[3] = envSource;
+  sources[4] = mediaSource;
+  const raw = probe.raw;
+  let cacheable = true;
+  for (let i = 0; i < 5; i += 1) {
+    const source = sources[i];
+    const base = i * VIEWPORT_RAW_FIELDS_PER_SOURCE;
+    if (!source || typeof source !== 'object') {
+      for (let j = 0; j < VIEWPORT_RAW_FIELDS_PER_SOURCE; j += 1) raw[base + j] = undefined;
+      continue;
+    }
+    const p0 = readMediaField(source, 'pointer', 'pointer');
+    const p1 = readMediaField(source, 'pointerCoarse', 'pointer-coarse');
+    const p2 = readMediaField(source, 'hover', 'hover');
+    const p3 = readMediaField(source, 'anyPointer', 'any-pointer');
+    const p4 = readMediaField(source, 'anyHover', 'any-hover');
+    const p5 = readMediaField(source, 'aspectRatio', 'aspect-ratio');
+    const p6 = readReducedMotionRawField(source);
+    raw[base] = p0;
+    raw[base + 1] = p1;
+    raw[base + 2] = p2;
+    raw[base + 3] = p3;
+    raw[base + 4] = p4;
+    raw[base + 5] = p5;
+    raw[base + 6] = p6;
+    if (
+      !isCacheableRawField(p0) || !isCacheableRawField(p1)
+      || !isCacheableRawField(p2) || !isCacheableRawField(p3)
+      || !isCacheableRawField(p4) || !isCacheableRawField(p5)
+    ) {
+      cacheable = false;
+    }
+  }
+  return cacheable;
+}
+
+function firstSnapshotField(raw, fieldOffset) {
+  for (let i = 0; i < 5; i += 1) {
+    const v = raw[i * VIEWPORT_RAW_FIELDS_PER_SOURCE + fieldOffset];
+    if (v !== undefined) return v;
+  }
+  return undefined;
+}
+
+function buildNormalizedViewportFromSnapshot(raw, width, height, saTop, saRight, saBottom, saLeft) {
+  let pointer = normalizePointerValue(firstSnapshotField(raw, 0));
+  if (pointer === null) {
+    const coarse = firstSnapshotField(raw, 1);
+    pointer = coarse === true ? 'coarse' : 'fine';
+  }
+  const hoverRaw = normalizeHoverValue(firstSnapshotField(raw, 2));
+  const hover = hoverRaw !== null ? hoverRaw : 'hover';
+  const anyPointerRaw = normalizePointerValue(firstSnapshotField(raw, 3));
+  const anyHoverRaw = normalizeHoverValue(firstSnapshotField(raw, 4));
+  const aspectRaw = parseAspectRatioValue(firstSnapshotField(raw, 5));
+  const anyPointer = anyPointerRaw !== null ? anyPointerRaw : pointer;
+  const anyHover = anyHoverRaw !== null ? anyHoverRaw : hover;
+  let prefersReducedMotion = 'no-preference';
+  for (let i = 0; i < 5; i += 1) {
+    const rawMotion = raw[i * VIEWPORT_RAW_FIELDS_PER_SOURCE + 6];
+    if (rawMotion === REDUCED_MOTION_THREW || rawMotion === undefined) continue;
+    prefersReducedMotion = normalizeReducedMotionValue(rawMotion);
+    break;
+  }
+  const aspectRatio = aspectRaw !== null && aspectRaw > 0 ? aspectRaw : (height > 0 ? width / height : null);
+  const media = Object.freeze({
+    pointer,
+    hover,
+    anyPointer,
+    anyHover,
+    prefersReducedMotion,
+    aspectRatio: aspectRatio !== null && aspectRatio > 0 ? aspectRatio : 0,
+  });
+  return Object.freeze({
+    width,
+    height,
+    safeArea: Object.freeze({ top: saTop, right: saRight, bottom: saBottom, left: saLeft }),
+    pointer,
+    hover,
+    anyPointer,
+    anyHover,
+    prefersReducedMotion,
+    aspectRatio,
+    media,
+  });
+}
+
 export function normalizeResolverViewport(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const viewport = opts.viewport;
-  if (!viewport || typeof viewport !== 'object') {
-    const media = {
-      pointer: 'fine',
-      hover: 'hover',
-      anyPointer: 'fine',
-      anyHover: 'hover',
-      prefersReducedMotion: 'no-preference',
-      aspectRatio: 0,
-    };
-    return {
-      width: 0,
-      height: 0,
-      safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
-      ...media,
-      aspectRatio: null,
-      media,
-    };
-  }
+  if (!viewport || typeof viewport !== 'object') return DEFAULT_RESOLVER_VIEWPORT;
   let width = 0;
   let height = 0;
   try { width = Number.isFinite(Number(viewport.width)) ? Number(viewport.width) : 0; } catch { width = 0; }
   try { height = Number.isFinite(Number(viewport.height)) ? Number(viewport.height) : 0; } catch { height = 0; }
   const insets = getSafeAreaInsets(viewport);
-  const safeArea = {
-    top: insets && Number.isFinite(insets.top) ? insets.top : 0,
-    right: insets && Number.isFinite(insets.right) ? insets.right : 0,
-    bottom: insets && Number.isFinite(insets.bottom) ? insets.bottom : 0,
-    left: insets && Number.isFinite(insets.left) ? insets.left : 0,
-  };
+  const saTop = insets && Number.isFinite(insets.top) ? insets.top : 0;
+  const saRight = insets && Number.isFinite(insets.right) ? insets.right : 0;
+  const saBottom = insets && Number.isFinite(insets.bottom) ? insets.bottom : 0;
+  const saLeft = insets && Number.isFinite(insets.left) ? insets.left : 0;
   let nestedEnv;
   let nestedMedia;
   try {
@@ -277,37 +397,63 @@ export function normalizeResolverViewport(options = {}) {
     nestedEnv = undefined;
     nestedMedia = undefined;
   }
-  const sources = [viewport, nestedEnv, nestedMedia, opts.env, opts.media]
-    .filter((source) => source && typeof source === 'object');
-  const pointer = normalizePointerFromSources(sources);
-  const hover = normalizeHoverFromSources(sources);
-  const anyPointerRaw = normalizePointerValue(mediaFieldValue(sources, 'anyPointer', 'any-pointer'));
-  const anyHoverRaw = normalizeHoverValue(mediaFieldValue(sources, 'anyHover', 'any-hover'));
-  const aspectRaw = parseAspectRatioValue(mediaFieldValue(sources, 'aspectRatio', 'aspect-ratio'));
-  const anyPointer = anyPointerRaw !== null ? anyPointerRaw : pointer;
-  const anyHover = anyHoverRaw !== null ? anyHoverRaw : hover;
-  const prefersReducedMotion = normalizeReducedMotionFromSources(sources);
-  const aspectRatio = aspectRaw !== null && aspectRaw > 0 ? aspectRaw : (height > 0 ? width / height : null);
-  const media = {
-    pointer,
-    hover,
-    anyPointer,
-    anyHover,
-    prefersReducedMotion,
-    aspectRatio: aspectRatio !== null && aspectRatio > 0 ? aspectRatio : 0,
-  };
-  return {
-    width,
-    height,
-    safeArea,
-    pointer,
-    hover,
-    anyPointer,
-    anyHover,
-    prefersReducedMotion,
-    aspectRatio,
-    media,
-  };
+  const envSource = opts.env;
+  const mediaSource = opts.media;
+
+  const probeDepth = viewportProbeDepth++;
+  let probe = viewportProbePool[probeDepth];
+  if (!probe) {
+    probe = { sources: new Array(5), raw: new Array(5 * VIEWPORT_RAW_FIELDS_PER_SOURCE) };
+    viewportProbePool[probeDepth] = probe;
+  }
+  try {
+    const cacheable = snapshotViewportRawFields(probe, viewport, nestedEnv, nestedMedia, envSource, mediaSource);
+    let entry = VIEWPORT_NORM_CACHE.get(viewport);
+    if (
+      entry && entry.nestedEnv === nestedEnv && entry.nestedMedia === nestedMedia
+      && entry.envSource === envSource && entry.mediaSource === mediaSource
+      && entry.width === width && entry.height === height
+      && entry.saTop === saTop && entry.saRight === saRight
+      && entry.saBottom === saBottom && entry.saLeft === saLeft
+    ) {
+      let same = true;
+      const raw = probe.raw;
+      const prevRaw = entry.raw;
+      for (let i = 0; i < prevRaw.length; i += 1) {
+        if (!Object.is(raw[i], prevRaw[i])) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return entry.result;
+    }
+    const result = buildNormalizedViewportFromSnapshot(
+      probe.raw, width, height, saTop, saRight, saBottom, saLeft,
+    );
+    if (cacheable) {
+      if (!entry) {
+        if (VIEWPORT_NORM_CACHE.size >= VIEWPORT_NORM_CACHE_LIMIT) VIEWPORT_NORM_CACHE.clear();
+        entry = { raw: new Array(probe.raw.length) };
+        VIEWPORT_NORM_CACHE.set(viewport, entry);
+      }
+      entry.nestedEnv = nestedEnv;
+      entry.nestedMedia = nestedMedia;
+      entry.envSource = envSource;
+      entry.mediaSource = mediaSource;
+      entry.width = width;
+      entry.height = height;
+      entry.saTop = saTop;
+      entry.saRight = saRight;
+      entry.saBottom = saBottom;
+      entry.saLeft = saLeft;
+      entry.raw.set ? entry.raw.set(probe.raw) : null;
+      for (let i = 0; i < probe.raw.length; i += 1) entry.raw[i] = probe.raw[i];
+      entry.result = result;
+    }
+    return result;
+  } finally {
+    viewportProbeDepth -= 1;
+  }
 }
 
 // ---------------------------------------------------------------------------
