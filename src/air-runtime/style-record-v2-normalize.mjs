@@ -56,6 +56,7 @@ import {
   VISIBILITY,
 } from '../air-contracts/style-contract.mjs';
 import {
+  STYLE_RECORD_V2_SCHEMA_REV,
   STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_RECORD_V2_SCHEMA_REV_V2,
   STYLE_RECORD_V2_SCHEMA_REV_V3,
@@ -1134,8 +1135,8 @@ function parseFontFamilyListLenient(text) {
 }
 
 const FONT_FAMILY_LIST_CACHE_MAX = 2048;
-// Bounded FIFO memo: CSS string -> { names (frozen), css } | null. Callers
-// always receive a fresh `names.slice()` so a returned list can be mutated.
+// Bounded FIFO memo: CSS string -> { names, css } | null. `names` is internal
+// only and never handed out: every caller receives a fresh `names.slice()`.
 const FONT_FAMILY_LIST_CACHE = new Map();
 
 function fontFamilyListEntry(value) {
@@ -1153,7 +1154,7 @@ function fontFamilyListEntry(value) {
     }
     if (names === null) names = parseFontFamilyListLenient(text);
   }
-  entry = names === null ? null : { names: Object.freeze(names), css: formatFontFamilyList(names) };
+  entry = names === null ? null : { names, css: formatFontFamilyList(names) };
   if (FONT_FAMILY_LIST_CACHE.size >= FONT_FAMILY_LIST_CACHE_MAX) {
     FONT_FAMILY_LIST_CACHE.delete(FONT_FAMILY_LIST_CACHE.keys().next().value);
   }
@@ -1529,26 +1530,31 @@ function v2TablePoolRefs(tables) {
   const pools = [];
   for (const bucket of NORMALIZE_STYLE_V2_POOL_BUCKETS) {
     const array = tables[bucket];
-    if (Array.isArray(array)) pools.push({ bucket, array, length: array.length });
+    pools.push({
+      bucket,
+      array,
+      length: Array.isArray(array) ? array.length : -1,
+    });
   }
   return pools;
 }
 
 function v2NormalizeCacheHit(entry, words, tables, refBox) {
-  if (entry.tables !== tables || entry.refBox !== refBox) return false;
+  if (entry.refBox !== refBox) return false;
   if (!v2WordsSnapshotEqual(words, entry.words)) return false;
-  if (entry.sideRows.length > 0 || entry.pools.length > 0) {
-    if (!tables || typeof tables !== 'object') return false;
-    for (let i = 0; i < entry.sideRows.length; i += 1) {
-      const ref = entry.sideRows[i];
-      const table = tables[ref.table];
-      if (!Array.isArray(table) || table[ref.index] !== ref.row) return false;
-    }
-    for (let i = 0; i < entry.pools.length; i += 1) {
-      const pool = entry.pools[i];
-      const current = tables[pool.bucket];
-      if (current !== pool.array || !Array.isArray(current) || current.length !== pool.length) return false;
-    }
+  if (entry.tableIndependent) return true;
+  if (entry.tables !== tables) return false;
+  if (!tables || typeof tables !== 'object') return false;
+  for (let i = 0; i < entry.sideRows.length; i += 1) {
+    const ref = entry.sideRows[i];
+    const table = tables[ref.table];
+    if (!Array.isArray(table) || table[ref.index] !== ref.row) return false;
+  }
+  for (let i = 0; i < entry.pools.length; i += 1) {
+    const pool = entry.pools[i];
+    const current = tables[pool.bucket];
+    if (current !== pool.array) return false;
+    if (pool.length >= 0 && (!Array.isArray(current) || current.length !== pool.length)) return false;
   }
   if (entry.familyCheck !== null
     && v2InternerValue(tables, 'fontFamilies', entry.familyCheck.id) !== entry.familyCheck.value) return false;
@@ -1640,11 +1646,15 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   }
   const schemaRevForCache = words[STYLE_V2_WORD.SCHEMA_REV] >>> 0;
   const tableIndependent = cacheable
-    && (schemaRevForCache === 0 || schemaRevForCache === STYLE_RECORD_V2_SCHEMA_REV_V1)
+    && (schemaRevForCache === STYLE_RECORD_V2_SCHEMA_REV
+      || schemaRevForCache === STYLE_RECORD_V2_SCHEMA_REV_V1)
     && !v2HasSideTableRef(words);
-  if (tableIndependent) {
+  if (tableIndependent && refBox === undefined) {
     const contentEntry = v2ContentCacheLookup(words);
-    if (contentEntry !== undefined) return cloneNormalizedV2Style(contentEntry.style);
+    if (contentEntry !== undefined) {
+      NORMALIZE_STYLE_V2_ROW_CACHE.set(words, contentEntry);
+      return cloneNormalizedV2Style(contentEntry.style);
+    }
   }
   let familyCheck = null;
   let imageCheck = null;
@@ -2236,17 +2246,18 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   });
   if (cacheable) {
     const entry = {
+      tableIndependent,
       words: words.slice(),
-      tables,
+      tables: tableIndependent ? null : tables,
       refBox,
-      sideRows: v2SideRowRefs(words, tables),
-      pools: v2TablePoolRefs(tables),
-      familyCheck,
-      imageCheck,
+      sideRows: tableIndependent ? [] : v2SideRowRefs(words, tables),
+      pools: tableIndependent ? [] : v2TablePoolRefs(tables),
+      familyCheck: tableIndependent ? null : familyCheck,
+      imageCheck: tableIndependent ? null : imageCheck,
       style: cloneNormalizedV2Style(style),
     };
     NORMALIZE_STYLE_V2_ROW_CACHE.set(words, entry);
-    if (tableIndependent) v2ContentCacheStore(entry);
+    if (tableIndependent && refBox === undefined) v2ContentCacheStore(entry);
   }
   return style;
 }
