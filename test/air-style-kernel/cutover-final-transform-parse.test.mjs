@@ -43,7 +43,7 @@ const WASM_PATH = fileURLToPath(
 const ADAPTER_SOURCE_PATH = fileURLToPath(
   new URL('../../src/air-style/value-core-adapter.mjs', import.meta.url),
 );
-const PINNED_WASM_SHA256 = '74f80ef50f22d8a2baf77f5ef1ad3956194781a6a030f5254772e8932bc7e8f2';
+const PINNED_WASM_SHA256 = '5620d37cd8c17a7da29d825ef8bfc39d0c52c7de86099324c3b0f4bd493b7d6c';
 const PINNED_EXPORT_COUNT = 325;
 const TRANSFORM_STRIDE = 48;
 const FILTER_STRIDE = 44;
