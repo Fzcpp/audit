@@ -22,6 +22,9 @@ export const EVENT_PHASE_AT_TARGET = 2;
 export const EVENT_PHASE_BUBBLING = 3;
 
 let defaultListenerErrorHandler = null;
+
+/** 宿主注入输入字段静态表：VEvent 构造逐项透传，避免每次构造新建数组字面量。 */
+const HOST_INPUT_FIELDS = Object.freeze(['x', 'y', 'button', 'buttons', 'key', 'code', 'deltaY', 'ctrlKey', 'shiftKey', 'altKey', 'pointerId']);
 export function setEventListenerErrorHandler(fn) {
   defaultListenerErrorHandler = typeof fn === 'function' ? fn : null;
 }
@@ -53,7 +56,8 @@ export class VEvent {
     if (typeof init.clientX === 'number' && this.x === undefined) this.x = init.clientX;
     if (typeof init.clientY === 'number' && this.y === undefined) this.y = init.clientY;
     // 宿主注入的坐标字段（HostInputEvent 风格）直接透传。
-    for (const k of ['x', 'y', 'button', 'buttons', 'key', 'code', 'deltaY', 'ctrlKey', 'shiftKey', 'altKey', 'pointerId']) {
+    for (let i = 0; i < HOST_INPUT_FIELDS.length; i++) {
+      const k = HOST_INPUT_FIELDS[i];
       if (init[k] !== undefined) this[k] = init[k];
     }
     this._stop = false;
@@ -157,15 +161,24 @@ function detachAbortSignal(rec) {
   rec.abortHandler = null;
 }
 function compactListenerList(list) {
-  for (let i = list.length - 1; i >= 0; i--) {
-    if (list[i].removed) list.splice(i, 1);
+  if (list._dispatchDepth > 0) return list;
+  let write = 0;
+  for (let i = 0; i < list.length; i++) {
+    const rec = list[i];
+    if (!rec.removed) {
+      if (write !== i) list[write] = rec;
+      write++;
+    }
   }
+  if (write !== list.length) list.length = write;
   return list;
 }
 function markRemovedInMap(target, key, rec) {
   const list = getListenerMap(target, false)?.get(key);
   if (!list) return;
-  list.forEach((r) => { if (r === rec) r.removed = true; });
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] === rec) list[i].removed = true;
+  }
   if (rec.removed) compactListenerList(list);
 }
 export function addListener(target, type, listener, options) {
@@ -184,7 +197,11 @@ export function addListener(target, type, listener, options) {
   const map = getListenerMap(target, true);
   let list = map.get(key);
   if (!list) { list = []; map.set(key, list); }
-  const dup = list.some((r) => !r.removed && r.capture === rec.capture && r.listener === rec.listener);
+  let dup = false;
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i];
+    if (!r.removed && r.capture === rec.capture && r.listener === rec.listener) { dup = true; break; }
+  }
   if (dup) return;
   list.push(rec);
   if (rec.signal && !safeSignalAborted(rec.signal)) {
@@ -348,31 +365,46 @@ function runListeners(target, event, phase, onError) {
   const map = getListenerMap(target, false);
   const list = map ? map.get(event.type) : null;
   if (!list || list.length === 0) return;
-  const snapshot = list.filter((r) => !r.removed);
-  if (snapshot.length === 0) return;
-  event.currentTarget = target;
-  event.eventPhase = phase;
-  for (const rec of snapshot) {
-    if (rec.removed) continue;
-    if (phase === EVENT_PHASE_CAPTURING && !rec.capture) continue;
-    if (phase === EVENT_PHASE_BUBBLING && rec.capture) continue;
-    // AT_TARGET 阶段两个通道都跑（与浏览器一致）。
-    if (rec.once) {
-      // 先移除再回调：回调内同步重发同类型事件不会再次命中原监听器。
-      rec.removed = true;
-      detachAbortSignal(rec);
-    }
-    event._inPassive = rec.passive;
-    try {
-      callListener(rec, event, target);
-    } catch (err) {
-      if (typeof onError === 'function') {
-        try { onError(err, event, target); } catch { /* 错误钩子自身异常忽略 */ }
+  // 索引遍历活跃列表替代每次 filter 快照：_dispatchDepth 阻止派发期间
+  // removeListener 就地压缩造成的下标位移，新记录追加在 count 之后，
+  // 语义与快照一致且零分配。
+  const count = list.length;
+  const capturing = phase === EVENT_PHASE_CAPTURING;
+  const bubbling = phase === EVENT_PHASE_BUBBLING;
+  const prevDepth = list._dispatchDepth || 0;
+  list._dispatchDepth = prevDepth + 1;
+  let entered = false;
+  try {
+    for (let i = 0; i < count; i++) {
+      const rec = list[i];
+      if (rec.removed) continue;
+      if (capturing && !rec.capture) continue;
+      if (bubbling && rec.capture) continue;
+      // AT_TARGET 阶段两个通道都跑（与浏览器一致）。
+      if (!entered) {
+        entered = true;
+        event.currentTarget = target;
+        event.eventPhase = phase;
       }
-    } finally {
-      event._inPassive = false;
+      if (rec.once) {
+        // 先移除再回调：回调内同步重发同类型事件不会再次命中原监听器。
+        rec.removed = true;
+        detachAbortSignal(rec);
+      }
+      event._inPassive = rec.passive;
+      try {
+        callListener(rec, event, target);
+      } catch (err) {
+        if (typeof onError === 'function') {
+          try { onError(err, event, target); } catch { /* 错误钩子自身异常忽略 */ }
+        }
+      } finally {
+        event._inPassive = false;
+      }
+      if (event._stopImmediate) break;
     }
-    if (event._stopImmediate) break;
+  } finally {
+    list._dispatchDepth = prevDepth;
   }
   // 清理 once / 已移除：原地压缩当前 map 列表，派发期间新增的记录不丢
   const currentMap = getListenerMap(target, false);
