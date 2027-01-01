@@ -1949,10 +1949,11 @@ export function matches(vnode, astOrText, pseudoStates = null) {
 // ---------------------------------------------------------------------------
 //
 // `crates/audit-style-kernel` exposes 8 `air_style_selector_*` functions behind
-// the default-off `selector-parse` Cargo feature (M392, dist-selector). Hosts
+// the default-off `selector-parse` Cargo feature (M392), which the unified core
+// `crates/audit-core/dist/audit_core.wasm` enables. Hosts
 // that inject a kernel carrying those exports can parse through the Rust
-// parser; when the exports are absent (default / abi-v3 / content-info dists
-// and the unified core without the feature) the JS oracle `parseSelectorList`
+// parser; when the exports are absent (a unified core built without the
+// `selector-parse` feature) the JS oracle `parseSelectorList`
 // stays in charge. Parse results are deterministic CSP1 programs (format in
 // `selector_parse.rs`), decoded here into the exact AST shape the oracle
 // returns; parse failures throw `SelectorError` with the oracle message and

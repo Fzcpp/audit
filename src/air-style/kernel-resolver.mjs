@@ -90,8 +90,9 @@
  * per-node `SCT1` v1 content table (`air_style_content_count` /
  * `air_style_content_ptr` / `air_style_content_len`, decoded by the bridge)
  * when the kernel binding exposes the content-info surface (the unified core
- * dist links `air_style_content_*`; standalone `dist-content*` profiles
- * expose it, the default standalone dist does not). On bindings without the
+ * `crates/audit-core/dist/audit_core.wasm` carries `air_style_content_*`
+ * because its `audit-style-kernel` dependency enables the `content-info`
+ * feature, and the resolver reads those rows through the kernel exports). On bindings without the
  * surface `hasKernelContent` is false and `getContentInfo` returns
  * `undefined`. `getPseudoContent(node, pseudo, options)` reads the resolved
  * pseudo (`KIND_PSEUDO`) SCT1 row, which already carries counter-resolved
@@ -1469,11 +1470,11 @@ function buildFacade(options, binding) {
   // M264/M534: a kernel binding built with the `content-info` feature exposes
   // the air_style_content_* exports and a per-node SCT1 content table. Probe
   // the surface once (partial/non-callable surfaces fail closed). The unified
-  // core dist and the standalone `dist-content*` profiles expose it, so on
-  // those bindings the JS `contentDelegate` is INERT: it is accepted but never
+  // core `audit_core.wasm` carries `air_style_content_*` (its audit-style-kernel
+  // dependency enables `content-info`), so on that binding the JS
+  // `contentDelegate` is INERT: it is accepted but never
   // invoked (kernel row misses return null, typed row errors fail closed).
-  // Only bindings that genuinely lack the content-info surface (e.g. the
-  // default standalone dist) keep the JS delegate path. A fake bridge without
+  // Only bindings that genuinely lack the content-info surface keep the JS delegate path. A fake bridge without
   // the getter stays `null` (unknown until outputs are read).
   let kernelContentAvailable;
   if (binding.kind === 'adapter') {
@@ -1498,7 +1499,7 @@ function buildFacade(options, binding) {
   // SCX1 (48-word computed-extras rows) and SCR1 (raw `--custom` properties).
   // Probe both surfaces once with the same tri-state convention as
   // content-info: true when all exports are callable, false when none exist
-  // (default / abi-v3 profiles and mock bridges), null for fake bridges whose
+  // (a unified core built without `computed-extras`, and mock bridges), null for fake bridges whose
   // availability is unknown until outputs are read. Partial export surfaces
   // fail closed at construction (KERNEL_ABI_UNSUPPORTED).
   let kernelExtrasAvailable;
@@ -2687,7 +2688,7 @@ function buildFacade(options, binding) {
      * outline width/offset/color, translate, rotate, scale, perspective, math,
      * origMarginPx, marginAutoMask) or
      * `null` when the kernel binding lacks the `computed-extras` exports (e.g.
-     * the default standalone dist or mock bindings), the node is not an
+     * a unified core built without that feature, or mock bindings), the node is not an
      * element, the node/pseudo is unresolved or errored, or no row exists.
      * Never throws for missing exports; malformed SCX1 bytes from a kernel that
      * does advertise the exports fail closed with a typed resolver error.
