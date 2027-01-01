@@ -218,7 +218,7 @@ const PARITY_CASES = [
   ['(min-width: 1px)', null, false],
 ];
 
-test('matchesMedia cutover parity: concrete hand-derived expectations across >=120 cases', () => {
+test('matchesMedia parity: concrete hand-derived expectations across >=120 cases', () => {
   assert.ok(PARITY_CASES.length >= 120, `expected >=120 cases, got ${PARITY_CASES.length}`);
   for (let i = 0; i < PARITY_CASES.length; i++) {
     const [media, viewport, expected] = PARITY_CASES[i];
