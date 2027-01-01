@@ -150,6 +150,93 @@
 // everything and unsubscribes.
 
 import { createTextureManager } from './texture-manager.mjs';
+import {
+  readTrackedActiveTexture,
+  readTrackedPixelStorei,
+  readTrackedTextureBinding,
+} from '../air-composite/gl-state-tracker.mjs';
+
+// M450: tracked GL reads through the shared per-context tracker (seeded once,
+// kept current by its wrapped mutators) instead of per-call getParameter
+// polling. Accessor-backed or post-seed-replaced methods bypass those wrappers,
+// so such contexts fall back to the legacy live-query path.
+const TRACKED_READ_SIG = new WeakMap();
+
+function trackedRead(gl, read) {
+  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return undefined;
+  let sig = TRACKED_READ_SIG.get(gl);
+  if (sig === null) return undefined;
+  try {
+    if (sig === undefined) {
+      for (const name of ['getParameter', 'activeTexture', 'bindTexture', 'pixelStorei']) {
+        const desc = Object.getOwnPropertyDescriptor(gl, name);
+        if (desc && (desc.get || desc.set)) {
+          TRACKED_READ_SIG.set(gl, null);
+          return undefined;
+        }
+      }
+      if (typeof gl.getParameter !== 'function') {
+        TRACKED_READ_SIG.set(gl, null);
+        return undefined;
+      }
+      const value = read();
+      TRACKED_READ_SIG.set(gl, {
+        gp: gl.getParameter,
+        at: gl.activeTexture,
+        bt: gl.bindTexture,
+      });
+      return value;
+    }
+    if (gl.getParameter !== sig.gp || gl.activeTexture !== sig.at || gl.bindTexture !== sig.bt) {
+      TRACKED_READ_SIG.set(gl, null);
+      return undefined;
+    }
+    return read();
+  } catch (_err) {
+    TRACKED_READ_SIG.set(gl, null);
+    return undefined;
+  }
+}
+
+function readTrackedActiveEnum(gl) {
+  const value = trackedRead(gl, () => readTrackedActiveTexture(gl));
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function readTrackedBinding(gl, unitEnum) {
+  return trackedRead(gl, () => readTrackedTextureBinding(gl, unitEnum));
+}
+
+const TRACKED_PIXELSTORE_TRUST = new WeakMap();
+
+function readTrackedPixelStore(gl, pname) {
+  const value = trackedRead(gl, () => readTrackedPixelStorei(gl, pname));
+  if (value === undefined) return undefined;
+  // Only trust the tracked UNPACK cache when the live query channel actually
+  // reports UNPACK values (real WebGL). Minimal mocks whose getParameter
+  // returns null keep the legacy live-read semantics, where an unreadable
+  // pname contributes no snapshot entry. Probed once per context.
+  let trusted = TRACKED_PIXELSTORE_TRUST.get(gl);
+  if (trusted === undefined) {
+    trusted = false;
+    try {
+      const probeName = typeof gl.UNPACK_ALIGNMENT === 'number' ? gl.UNPACK_ALIGNMENT : 0x0cf5;
+      const probe = gl.getParameter(probeName);
+      trusted = typeof probe === 'boolean' || (typeof probe === 'number' && Number.isFinite(probe));
+    } catch (_err) {
+      trusted = false;
+    }
+    TRACKED_PIXELSTORE_TRUST.set(gl, trusted);
+  }
+  return trusted ? value : undefined;
+}
+
+function normalizeTrackedBinding(handle) {
+  if (handle === null || typeof handle === 'object' || typeof handle === 'function') {
+    return { known: true, handle };
+  }
+  return { known: false, handle: null };
+}
 
 const DEFAULT_IMAGE_PAGE_BASE = 0x10000;
 const DEFAULT_MAX_ENTRIES = 256;
@@ -423,17 +510,24 @@ function captureUploadGLState(manager, fallbackGl) {
   const texture2dEnum = glEnumOf(gl, 'TEXTURE_2D');
 
   const unpack = [];
-  if (canQuery) {
-    for (const name of UPLOAD_UNPACK_PNAMES) {
-      const pname = glEnumOf(gl, name);
+  for (const name of UPLOAD_UNPACK_PNAMES) {
+    const pname = glEnumOf(gl, name);
+    let value;
+    let have = false;
+    const trackedValue = readTrackedPixelStore(gl, pname);
+    if (trackedValue !== undefined) {
+      value = trackedValue;
+      have = true;
+    } else if (canQuery) {
       try {
-        const value = getParameter.call(gl, pname);
-        if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
-          unpack.push([pname, value]);
-        }
+        value = getParameter.call(gl, pname);
+        have = true;
       } catch (_err) {
         // Skip unreadable unpack state rather than guessing a host value.
       }
+    }
+    if (have && (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)))) {
+      unpack.push([pname, value]);
     }
   }
 
@@ -474,7 +568,10 @@ function captureUploadGLState(manager, fallbackGl) {
   }
 
   let savedActiveUnit = null;
-  if (canQuery) {
+  const trackedActive = readTrackedActiveEnum(gl);
+  if (trackedActive !== undefined && trackedActive >= texture0) {
+    savedActiveUnit = trackedActive;
+  } else if (canQuery) {
     try {
       const v = getParameter.call(gl, activeTexEnum);
       if (typeof v === 'number' && Number.isFinite(v)) savedActiveUnit = v;
@@ -483,24 +580,40 @@ function captureUploadGLState(manager, fallbackGl) {
     }
   }
 
-  const activeBinding = readBoundTexture2DSafe(gl, getParameter, binding2dEnum);
+  let activeBinding = { known: false, handle: null };
   let unit0Binding = { known: false, handle: null };
-  if (savedActiveUnit !== null && canSwitch) {
-    let switched = false;
-    try {
-      if (savedActiveUnit !== texture0) {
-        activeTexture.call(gl, texture0);
-        switched = true;
-      }
-      unit0Binding = readBoundTexture2DSafe(gl, getParameter, binding2dEnum);
-    } catch (_err) {
-      unit0Binding = { known: false, handle: null };
-    } finally {
-      if (switched) {
-        try {
-          activeTexture.call(gl, savedActiveUnit);
-        } catch (_restoreErr) {
-          savedActiveUnit = null;
+  const bindingConst = readPropSafe(gl, 'TEXTURE_BINDING_2D');
+  if (bindingConst !== undefined && bindingConst !== null) {
+    const trackedActiveBinding = savedActiveUnit !== null
+      ? readTrackedBinding(gl, savedActiveUnit)
+      : undefined;
+    activeBinding = trackedActiveBinding !== undefined
+      ? normalizeTrackedBinding(trackedActiveBinding)
+      : readBoundTexture2DSafe(gl, getParameter, binding2dEnum);
+    if (savedActiveUnit !== null && canSwitch) {
+      if (savedActiveUnit === texture0) {
+        unit0Binding = activeBinding;
+      } else {
+        const trackedUnit0 = readTrackedBinding(gl, texture0);
+        if (trackedUnit0 !== undefined) {
+          unit0Binding = normalizeTrackedBinding(trackedUnit0);
+        } else {
+          let switched = false;
+          try {
+            activeTexture.call(gl, texture0);
+            switched = true;
+            unit0Binding = readBoundTexture2DSafe(gl, getParameter, binding2dEnum);
+          } catch (_err) {
+            unit0Binding = { known: false, handle: null };
+          } finally {
+            if (switched) {
+              try {
+                activeTexture.call(gl, savedActiveUnit);
+              } catch (_restoreErr) {
+                savedActiveUnit = null;
+              }
+            }
+          }
         }
       }
     }
@@ -611,6 +724,8 @@ function restoreUploadGLState(state) {
   const targetActiveUnit = savedActiveUnit !== null
     ? savedActiveUnit
     : (() => {
+      const tracked = readTrackedActiveEnum(gl);
+      if (tracked !== undefined) return tracked;
       if (!getParameter) return null;
       try {
         const v = getParameter.call(gl, state.activeTexEnum);

@@ -119,6 +119,94 @@
 //   upload texture), and destroyRecord clears the pin + handle + param cache.
 
 import { coalesceDirtyRects, createAtlasUploadBatcher, extractTightlyPackedSubRect, normalizeDirtyRect } from './atlas-dirty.mjs';
+import {
+  readTrackedActiveTexture,
+  readTrackedPixelStorei,
+  readTrackedTextureBinding,
+  snapshotTrackedGLState,
+} from '../air-composite/gl-state-tracker.mjs';
+
+// M450: tracked GL reads through the shared per-context tracker (seeded once,
+// kept current by its wrapped mutators) instead of per-call getParameter
+// polling. Accessor-backed or post-seed-replaced methods bypass those wrappers,
+// so such contexts fall back to the legacy live-query path.
+const TRACKED_READ_SIG = new WeakMap();
+
+function trackedRead(gl, read) {
+  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return undefined;
+  let sig = TRACKED_READ_SIG.get(gl);
+  if (sig === null) return undefined;
+  try {
+    if (sig === undefined) {
+      for (const name of ['getParameter', 'activeTexture', 'bindTexture', 'pixelStorei']) {
+        const desc = Object.getOwnPropertyDescriptor(gl, name);
+        if (desc && (desc.get || desc.set)) {
+          TRACKED_READ_SIG.set(gl, null);
+          return undefined;
+        }
+      }
+      if (typeof gl.getParameter !== 'function') {
+        TRACKED_READ_SIG.set(gl, null);
+        return undefined;
+      }
+      const value = read();
+      TRACKED_READ_SIG.set(gl, {
+        gp: gl.getParameter,
+        at: gl.activeTexture,
+        bt: gl.bindTexture,
+      });
+      return value;
+    }
+    if (gl.getParameter !== sig.gp || gl.activeTexture !== sig.at || gl.bindTexture !== sig.bt) {
+      TRACKED_READ_SIG.set(gl, null);
+      return undefined;
+    }
+    return read();
+  } catch (_err) {
+    TRACKED_READ_SIG.set(gl, null);
+    return undefined;
+  }
+}
+
+function readTrackedActiveEnum(gl) {
+  const value = trackedRead(gl, () => readTrackedActiveTexture(gl));
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function readTrackedBinding(gl, unitEnum) {
+  return trackedRead(gl, () => readTrackedTextureBinding(gl, unitEnum));
+}
+
+const TRACKED_PIXELSTORE_TRUST = new WeakMap();
+
+function readTrackedPixelStore(gl, pname) {
+  const value = trackedRead(gl, () => readTrackedPixelStorei(gl, pname));
+  if (value === undefined) return undefined;
+  // Only trust the tracked UNPACK cache when the live query channel actually
+  // reports UNPACK values (real WebGL). Minimal mocks whose getParameter
+  // returns null keep the legacy live-read semantics, where an unreadable
+  // pname contributes no snapshot entry. Probed once per context.
+  let trusted = TRACKED_PIXELSTORE_TRUST.get(gl);
+  if (trusted === undefined) {
+    trusted = false;
+    try {
+      const probeName = typeof gl.UNPACK_ALIGNMENT === 'number' ? gl.UNPACK_ALIGNMENT : 0x0cf5;
+      const probe = gl.getParameter(probeName);
+      trusted = typeof probe === 'boolean' || (typeof probe === 'number' && Number.isFinite(probe));
+    } catch (_err) {
+      trusted = false;
+    }
+    TRACKED_PIXELSTORE_TRUST.set(gl, trusted);
+  }
+  return trusted ? value : undefined;
+}
+
+function normalizeTrackedBinding(handle) {
+  if (handle === null || typeof handle === 'object' || typeof handle === 'function') {
+    return { known: true, handle };
+  }
+  return { known: false, handle: null };
+}
 
 const FALLBACK_GL = Object.freeze({
   TEXTURE_2D: 0x0de1,
@@ -667,6 +755,8 @@ export function createTextureManager(options = {}) {
   }
 
   function readActiveTextureEnum() {
+    const tracked = readTrackedActiveEnum(gl);
+    if (tracked !== undefined) return tracked >= TEXTURE0 ? tracked : null;
     const getParameterFn = glMethod('getParameter');
     if (typeof getParameterFn !== 'function') return null;
     if (ACTIVE_TEXTURE === undefined || ACTIVE_TEXTURE === null) return null;
@@ -782,6 +872,14 @@ export function createTextureManager(options = {}) {
   // undefined when the answer is unknown (no getParameter, throwing getter,
   // non-numeric result) so callers fall back to an explicit bind.
   function readBoundHandleOnActiveUnit() {
+    const activeEnum = readTrackedActiveEnum(gl);
+    if (activeEnum !== undefined) {
+      const tracked = readTrackedBinding(gl, activeEnum);
+      if (tracked !== undefined) {
+        if (tracked === null || typeof tracked === 'object' || typeof tracked === 'function') return tracked;
+        return undefined;
+      }
+    }
     const getParameterFn = glMethod('getParameter');
     if (typeof getParameterFn !== 'function') return undefined;
     let value;
@@ -893,10 +991,15 @@ export function createTextureManager(options = {}) {
     for (const pname of UNPACK_PNAMES_EARLY) {
       if (pname === undefined || pname === null) continue;
       let v;
-      try {
-        v = getParam.call(gl, pname);
-      } catch (_err) {
-        continue;
+      const tracked = readTrackedPixelStore(gl, pname);
+      if (tracked !== undefined) {
+        v = tracked;
+      } else {
+        try {
+          v = getParam.call(gl, pname);
+        } catch (_err) {
+          continue;
+        }
       }
       if (typeof v === 'number' || typeof v === 'boolean') entries.push([pname, v]);
     }
@@ -1013,7 +1116,10 @@ export function createTextureManager(options = {}) {
       const differsFromExpected = snap.some(
         ([pname, value]) => expected.has(pname) && value !== expected.get(pname),
       );
-      if (differsFromExpected || !callerUnpackSnapshot) callerUnpackSnapshot = snap;
+      const matchesExpected = !differsFromExpected && snap.every(
+        ([pname, value]) => expected.has(pname) && value === expected.get(pname),
+      );
+      if (differsFromExpected || (!callerUnpackSnapshot && !matchesExpected)) callerUnpackSnapshot = snap;
     }
   }
 
@@ -1030,7 +1136,13 @@ export function createTextureManager(options = {}) {
       const differsFromPinned = snap.some(
         ([pname, value]) => PINNED_UNPACK_VALUES.has(pname) && value !== PINNED_UNPACK_VALUES.get(pname),
       );
-      if (differsFromPinned || !callerUnpackSnapshot) callerUnpackSnapshot = snap;
+      // A snapshot that is exactly our own pinned tuple carries no caller
+      // information (the tracked pixel-store cache reflects our pin writes),
+      // so it is never adopted as the caller tuple to restore.
+      const isPinnedTuple = !differsFromPinned && snap.every(
+        ([pname, value]) => PINNED_UNPACK_VALUES.has(pname) && value === PINNED_UNPACK_VALUES.get(pname),
+      );
+      if (differsFromPinned || (!callerUnpackSnapshot && !isPinnedTuple)) callerUnpackSnapshot = snap;
     }
     // Single guarded read (M861 follow-up): re-reading gl.pixelStorei per
     // pin let a flip-flopping getter escape createTexture/updateSubTexture
@@ -3257,7 +3369,48 @@ function safeCapEnabled(targetGl, cap) {
   }
 }
 
+function captureTrackedDrawState(targetGl, drawUnitEnum) {
+  const activeTracked = readTrackedActiveEnum(targetGl);
+  if (activeTracked === undefined) return null;
+  let snap;
+  try {
+    snap = snapshotTrackedGLState(targetGl, {
+      capNames: ['BLEND', 'DEPTH_TEST', 'CULL_FACE', 'SCISSOR_TEST'],
+    });
+  } catch (_err) {
+    return null;
+  }
+  const e = (name) => enumOf(name, targetGl);
+  const texture0 = e('TEXTURE0');
+  const prevActive = activeTracked >= texture0 ? activeTracked : drawUnitEnum;
+  const trackedBound = readTrackedBinding(targetGl, drawUnitEnum);
+  const caps = snap.caps || {};
+  const blend = snap.blend || [];
+  return {
+    activeTexture: prevActive,
+    drawUnitEnum,
+    drawUnitBound: trackedBound === undefined ? undefined : trackedBound,
+    currentProgram: snap.prog,
+    vao: snap.vao,
+    arrayBuffer: safeParam(targetGl, e('ARRAY_BUFFER_BINDING')),
+    viewport: snap.viewport,
+    scissorBox: snap.scissorBox,
+    blend: caps.BLEND,
+    depthTest: caps.DEPTH_TEST,
+    cullFace: caps.CULL_FACE,
+    scissorTest: caps.SCISSOR_TEST,
+    blendSrcRgb: blend[0],
+    blendDstRgb: blend[1],
+    blendSrcAlpha: blend[2],
+    blendDstAlpha: blend[3],
+    blendEqRgb: blend[4],
+    blendEqAlpha: blend[5],
+  };
+}
+
 function captureDrawState(targetGl, drawUnitEnum) {
+  const trackedState = captureTrackedDrawState(targetGl, drawUnitEnum);
+  if (trackedState) return trackedState;
   const e = (name) => enumOf(name, targetGl);
   const activeParam = safeParam(targetGl, e('ACTIVE_TEXTURE'));
   const prevActive = typeof activeParam === 'number' && activeParam >= e('TEXTURE0') ? activeParam : drawUnitEnum;

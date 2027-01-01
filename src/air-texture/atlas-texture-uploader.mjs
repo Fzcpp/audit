@@ -71,6 +71,93 @@ import {
   glyphPageBytesPerPixel,
   normalizeGlyphPageFormat,
 } from './atlas-dirty.mjs';
+import {
+  readTrackedActiveTexture,
+  readTrackedPixelStorei,
+  readTrackedTextureBinding,
+} from '../air-composite/gl-state-tracker.mjs';
+
+// M450: tracked GL reads through the shared per-context tracker (seeded once,
+// kept current by its wrapped mutators) instead of per-call getParameter
+// polling. Accessor-backed or post-seed-replaced methods bypass those wrappers,
+// so such contexts fall back to the legacy live-query path.
+const TRACKED_READ_SIG = new WeakMap();
+
+function trackedRead(gl, read) {
+  if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) return undefined;
+  let sig = TRACKED_READ_SIG.get(gl);
+  if (sig === null) return undefined;
+  try {
+    if (sig === undefined) {
+      for (const name of ['getParameter', 'activeTexture', 'bindTexture', 'pixelStorei']) {
+        const desc = Object.getOwnPropertyDescriptor(gl, name);
+        if (desc && (desc.get || desc.set)) {
+          TRACKED_READ_SIG.set(gl, null);
+          return undefined;
+        }
+      }
+      if (typeof gl.getParameter !== 'function') {
+        TRACKED_READ_SIG.set(gl, null);
+        return undefined;
+      }
+      const value = read();
+      TRACKED_READ_SIG.set(gl, {
+        gp: gl.getParameter,
+        at: gl.activeTexture,
+        bt: gl.bindTexture,
+      });
+      return value;
+    }
+    if (gl.getParameter !== sig.gp || gl.activeTexture !== sig.at || gl.bindTexture !== sig.bt) {
+      TRACKED_READ_SIG.set(gl, null);
+      return undefined;
+    }
+    return read();
+  } catch (_err) {
+    TRACKED_READ_SIG.set(gl, null);
+    return undefined;
+  }
+}
+
+function readTrackedActiveEnum(gl) {
+  const value = trackedRead(gl, () => readTrackedActiveTexture(gl));
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function readTrackedBinding(gl, unitEnum) {
+  return trackedRead(gl, () => readTrackedTextureBinding(gl, unitEnum));
+}
+
+const TRACKED_PIXELSTORE_TRUST = new WeakMap();
+
+function readTrackedPixelStore(gl, pname) {
+  const value = trackedRead(gl, () => readTrackedPixelStorei(gl, pname));
+  if (value === undefined) return undefined;
+  // Only trust the tracked UNPACK cache when the live query channel actually
+  // reports UNPACK values (real WebGL). Minimal mocks whose getParameter
+  // returns null keep the legacy live-read semantics, where an unreadable
+  // pname contributes no snapshot entry. Probed once per context.
+  let trusted = TRACKED_PIXELSTORE_TRUST.get(gl);
+  if (trusted === undefined) {
+    trusted = false;
+    try {
+      const probeName = typeof gl.UNPACK_ALIGNMENT === 'number' ? gl.UNPACK_ALIGNMENT : 0x0cf5;
+      const probe = gl.getParameter(probeName);
+      trusted = typeof probe === 'boolean' || (typeof probe === 'number' && Number.isFinite(probe));
+    } catch (_err) {
+      trusted = false;
+    }
+    TRACKED_PIXELSTORE_TRUST.set(gl, trusted);
+  }
+  return trusted ? value : undefined;
+}
+
+function normalizeTrackedBinding(handle) {
+  if (handle === null || typeof handle === 'object' || typeof handle === 'function') {
+    return { known: true, handle };
+  }
+  return { known: false, handle: null };
+}
 
 // Page format/channel normalization is owned by the canonical glyph page
 // surface (atlas-dirty.mjs), shared with glyph-atlas pages and glyph-page
@@ -1128,7 +1215,12 @@ export function createGlyphAtlasUploader(options = {}) {
     const TEXTURE_BINDING_2D = glRef.TEXTURE_BINDING_2D !== undefined ? glRef.TEXTURE_BINDING_2D : 0x8069;
     let prevActive = null;
     try {
-      if (typeof glRef.getParameter === 'function') prevActive = glRef.getParameter(ACTIVE_TEXTURE);
+      const trackedActive = readTrackedActiveEnum(glRef);
+      if (trackedActive !== undefined) {
+        prevActive = trackedActive;
+      } else if (typeof glRef.getParameter === 'function') {
+        prevActive = glRef.getParameter(ACTIVE_TEXTURE);
+      }
       if (prevActive !== null && prevActive !== TEXTURE0 && typeof glRef.activeTexture === 'function') {
         glRef.activeTexture(TEXTURE0);
       }
@@ -1154,7 +1246,12 @@ export function createGlyphAtlasUploader(options = {}) {
     const TEXTURE_2D = glRef.TEXTURE_2D !== undefined ? glRef.TEXTURE_2D : 0x0de1;
     let prevActive = null;
     try {
-      if (typeof glRef.getParameter === 'function') prevActive = glRef.getParameter(ACTIVE_TEXTURE);
+      const trackedActive = readTrackedActiveEnum(glRef);
+      if (trackedActive !== undefined) {
+        prevActive = trackedActive;
+      } else if (typeof glRef.getParameter === 'function') {
+        prevActive = glRef.getParameter(ACTIVE_TEXTURE);
+      }
       if (prevActive !== null && prevActive !== TEXTURE0 && typeof glRef.activeTexture === 'function') {
         glRef.activeTexture(TEXTURE0);
       }
@@ -1244,20 +1341,30 @@ export function createGlyphAtlasUploader(options = {}) {
     const texture2dEnum = glEnumSafe(gl, 'TEXTURE_2D', 0x0de1);
 
     const unpack = [];
-    if (canQuery) {
-      for (const [name, fallback] of UNPACK_STATE_NAMES) {
-        const pname = glEnumSafe(gl, name, fallback);
+    for (const [name, fallback] of UNPACK_STATE_NAMES) {
+      const pname = glEnumSafe(gl, name, fallback);
+      let value;
+      let have = false;
+      const trackedValue = readTrackedPixelStore(gl, pname);
+      if (trackedValue !== undefined) {
+        value = trackedValue;
+        have = true;
+      } else if (canQuery) {
         try {
-          const value = getParameter.call(gl, pname);
-          if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
-            unpack.push([pname, value]);
-          }
+          value = getParameter.call(gl, pname);
+          have = true;
         } catch (_err) { /* unreadable flag skipped, never guessed */ }
+      }
+      if (have && (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)))) {
+        unpack.push([pname, value]);
       }
     }
 
     let savedActiveUnit = null;
-    if (canQuery) {
+    const trackedActive = readTrackedActiveEnum(gl);
+    if (trackedActive !== undefined && trackedActive >= texture0) {
+      savedActiveUnit = trackedActive;
+    } else if (canQuery) {
       try {
         const v = getParameter.call(gl, activeTexEnum);
         if (typeof v === 'number' && Number.isFinite(v)) savedActiveUnit = v;
@@ -1299,29 +1406,45 @@ export function createGlyphAtlasUploader(options = {}) {
       }
     }
 
-    const activeBinding = readBindingOnUnitSafe(gl, getParameter, binding2dEnum);
+    let activeBinding = { known: false, handle: null };
     let unit0Binding = { known: false, handle: null };
-    if (savedActiveUnit !== null && canSwitch) {
-      if (savedActiveUnit === texture0) {
-        // Active unit already is TEXTURE0: the active-unit binding just read
-        // IS unit 0's binding — reuse it instead of querying the same pname twice.
-        unit0Binding = activeBinding;
-      } else {
-        let switched = false;
-        try {
-          activeTexture.call(gl, texture0);
-          switched = true;
-          unit0Binding = readBindingOnUnitSafe(gl, getParameter, binding2dEnum);
-        } catch (_err) {
-          unit0Binding = { known: false, handle: null };
-        } finally {
-          if (switched) {
-            try { activeTexture.call(gl, savedActiveUnit); } catch (_err) { savedActiveUnit = null; }
+    if (readPropSafe(gl, 'TEXTURE_BINDING_2D') !== undefined) {
+      const trackedActiveBinding = savedActiveUnit !== null
+        ? readTrackedBinding(gl, savedActiveUnit)
+        : undefined;
+      activeBinding = trackedActiveBinding !== undefined
+        ? normalizeTrackedBinding(trackedActiveBinding)
+        : readBindingOnUnitSafe(gl, getParameter, binding2dEnum);
+      if (savedActiveUnit !== null && canSwitch) {
+        if (savedActiveUnit === texture0) {
+          // Active unit already is TEXTURE0: the active-unit binding just read
+          // IS unit 0's binding — reuse it instead of querying the same pname twice.
+          unit0Binding = activeBinding;
+        } else {
+          const trackedUnit0 = readTrackedBinding(gl, texture0);
+          if (trackedUnit0 !== undefined) {
+            unit0Binding = normalizeTrackedBinding(trackedUnit0);
+          } else {
+            let switched = false;
+            try {
+              activeTexture.call(gl, texture0);
+              switched = true;
+              unit0Binding = readBindingOnUnitSafe(gl, getParameter, binding2dEnum);
+            } catch (_err) {
+              unit0Binding = { known: false, handle: null };
+            } finally {
+              if (switched) {
+                try { activeTexture.call(gl, savedActiveUnit); } catch (_err) { savedActiveUnit = null; }
+              }
+            }
           }
         }
       }
     }
 
+    const pixelStoreiNow = readPropSafe(gl, 'pixelStorei');
+    const bindTextureNow = readPropSafe(gl, 'bindTexture');
+    const activeTextureNow = readPropSafe(gl, 'activeTexture');
     return {
       gl,
       unpack,
@@ -1331,9 +1454,9 @@ export function createGlyphAtlasUploader(options = {}) {
       activeBinding,
       unit0Binding,
       pbo,
-      pixelStorei: readPropSafe(gl, 'pixelStorei'),
-      bindTexture: readPropSafe(gl, 'bindTexture'),
-      activeTexture: canSwitch ? activeTexture : null,
+      pixelStorei: pixelStoreiNow !== undefined ? pixelStoreiNow : readPropSafe(gl, 'pixelStorei'),
+      bindTexture: bindTextureNow !== undefined ? bindTextureNow : readPropSafe(gl, 'bindTexture'),
+      activeTexture: canSwitch ? (typeof activeTextureNow === 'function' ? activeTextureNow : activeTexture) : null,
     };
   }
 
