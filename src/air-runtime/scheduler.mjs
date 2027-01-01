@@ -15,7 +15,9 @@
  * - When no `requestFrame` function is supplied the scheduler runs in manual mode: `markDirty` records the
  *   pending request and the host drives frames with `tick(timestamp)`.
  * - Idle: without `markDirty`, `requestFrame` is never called.
- * - `stats` getter / `getStats()`: `{ scheduled, coalesced, framesExecuted, lastReason }`.
+ * - `stats` getter / `getStats()`: `{ scheduled, coalesced, framesExecuted, lastReason }`. While every counter is
+ *   zero and `lastReason` is null the same frozen `EMPTY_STATS` snapshot is returned (idle polling allocates
+ *   nothing); after any activity each call returns a fresh plain snapshot.
  *
  * rAF delivery contract (M1010): the host callback registered with
  * `requestFrame` is a one-shot, identity-bound wrapper — a host that fires a
@@ -26,6 +28,8 @@
  * timestamp falls back to the injected `now()`. A host whose `requestFrame`
  * throws rolls the pending claim back instead of wedging the scheduler.
  */
+const EMPTY_STATS = Object.freeze({ scheduled: 0, coalesced: 0, framesExecuted: 0, lastReason: null });
+
 export function createFrameScheduler(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const requestFrame = typeof opts.requestFrame === 'function' ? opts.requestFrame : null;
@@ -149,6 +153,7 @@ export function createFrameScheduler(options = {}) {
   }
 
   function getStats() {
+    if (scheduled === 0 && coalesced === 0 && framesExecuted === 0 && lastReason === null) return EMPTY_STATS;
     return { scheduled, coalesced, framesExecuted, lastReason };
   }
 
