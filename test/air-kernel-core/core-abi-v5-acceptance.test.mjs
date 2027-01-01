@@ -1,5 +1,5 @@
 // M418/M442/M456: core ABI v5 acceptance across core-loader,
-// capability-router, core-bootstrap and handoff-segments. Exercises the
+// capability-router and handoff-segments. Exercises the
 // committed crates/audit-core/dist/audit_core.wasm (322 exports = 321
 // functions + memory, 0 globals, abi 5, caps 0x7ffffffe) and
 // the ABI 4/5 candidate selection; the default core artifact is dist.
@@ -32,15 +32,11 @@ import {
   CORE_NAMESPACES_V5,
   CapabilityRouterError,
   CAPABILITY_ROUTER_ERROR,
+  canUseCore,
   describeCapabilities,
   resolveCapabilityProfile,
   validateCapabilities,
 } from '../../src/air-kernel-core/capability-router.mjs';
-import {
-  CORE_BOOTSTRAP_ABI_PROFILES,
-  bootstrapCore,
-  resolveBootstrapAbiProfile,
-} from '../../src/air-kernel-core/core-bootstrap.mjs';
 import {
   CORE_HANDOFF_KNOWN_CAPABILITIES_V5,
   CORE_HANDOFF_SUPPORTED_ABI_VERSIONS,
@@ -257,25 +253,28 @@ test('M418/M442/M456/M518 capability-router ABI v5 profile: known mask 0x7ffffff
   assert.equal(described.anyNamespace, true);
 });
 
-test('M418/M442 core-bootstrap ABI v5: committed dist bootstraps all eight namespaces', () => {
-  assert.equal(CORE_BOOTSTRAP_ABI_PROFILES[5].abiVersion, 5);
-  assert.equal(resolveBootstrapAbiProfile(5), CORE_BOOTSTRAP_ABI_PROFILES[5]);
+test('M418/M442 core-loader ABI v5: committed dist advertises all eight namespaces', () => {
+  assert.equal(resolveCoreAbiProfile(5).abiVersion, 5);
   const core = loadCoreWasm({ wasmBytes: V5_BYTES, abi: 5 });
-  const boot = bootstrapCore(core, { abi: 5, require: ['layout', 'style', 'render', 'font', 'hit', 'svg', 'anim', 'arena'] });
-  assert.equal(boot.abiVersion, 5);
-  assert.equal(boot.capabilities, 0x7ffffffe);
-  assert.equal(boot.namespaces.layout.abiVersionActual, 2);
-  assert.equal(boot.namespaces.style.abiVersionActual, 1);
-  assert.equal(boot.namespaces.render.abiVersionActual, 3);
-  assert.equal(boot.namespaces.arena.abiVersionActual, 1);
-  assert.ok(boot.bindings.layout && boot.bindings.style && boot.bindings.renderPlan && boot.bindings.runtime && boot.bindings.font);
-  assert.ok(boot.bindings.hit && boot.bindings.svg && boot.bindings.anim && boot.bindings.arena);
-  assert.equal(boot.capabilitiesInfo.features.layoutText, true);
-  assert.equal(boot.capabilitiesInfo.features.fontAtlasPlan, true);
-  assert.equal(boot.capabilitiesInfo.features.renderFilterMatrix, true);
-  assert.equal(boot.capabilitiesInfo.features.renderBgGeometry, true);
-  assert.equal(boot.capabilitiesInfo.features.layoutStickyV1, true);
-  assert.equal(boot.capabilitiesInfo.features.styleSelectorQuery, true);
+  assert.equal(core.exports.air_core_abi_version(), 5);
+  assert.equal(core.capabilities, 0x7ffffffe);
+  const described = describeCapabilities(core.capabilities, { abi: 5 });
+  assert.equal(described.abi, 5);
+  assert.equal(described.anyNamespace, true);
+  for (const ns of CORE_NAMESPACES_V5) {
+    assert.equal(described.namespaces[ns], true, `${ns} namespace advertised`);
+    assert.equal(canUseCore(core.capabilities, ns, { abi: 5 }), true, `${ns} canUseCore`);
+  }
+  assert.equal(core.exports.air_layout_abi_version(), 2);
+  assert.equal(core.exports.air_style_abi_version(), 1);
+  assert.equal(core.exports.air_render_abi_version(), 3);
+  assert.equal(core.exports.air_arena_handoff_abi_version(), 1);
+  assert.equal(described.features.layoutText, true);
+  assert.equal(described.features.fontAtlasPlan, true);
+  assert.equal(described.features.renderFilterMatrix, true);
+  assert.equal(described.features.renderBgGeometry, true);
+  assert.equal(described.features.layoutStickyV1, true);
+  assert.equal(described.features.styleSelectorQuery, true);
 
   // The retired v4 profile fails closed at the loader before any binding.
   assert.throws(

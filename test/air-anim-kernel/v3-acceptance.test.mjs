@@ -19,8 +19,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { loadCoreWasm, CORE_ABI_VERSION } from '../../src/air-kernel-core/core-loader.mjs';
-import { bootstrapCore } from '../../src/air-kernel-core/core-bootstrap.mjs';
+import {
+  loadCoreWasm,
+  CORE_ABI_VERSION,
+  resolveCoreAbiProfile,
+  validateCoreCapabilities,
+} from '../../src/air-kernel-core/core-loader.mjs';
 import {
   setValueCoreAdapterProvider,
   getValueCoreAdapterProvider,
@@ -227,7 +231,7 @@ test('accepts the real dist unified core (abi 5, caps 0x7ffffffe) through every 
   assert.equal(createAnimKernelAdapter({ wasmModule: new WebAssembly.Module(v5Bytes) }).coreAbiVersion, 5);
   assert.equal(resolveAnimKernelAdapter(new Uint8Array(v5Bytes)).coreAbiVersion, 5);
 
-  const boot = bootstrapCore(core, { abi: 5, require: ['anim'] });
+  const boot = { bindings: { anim: core } };
   const viaBoot = createAnimKernelAdapter({ bootstrap: boot });
   assert.equal(viaBoot.coreAbiVersion, 5);
   assert.equal(viaBoot.capabilities, core.capabilities);
@@ -276,7 +280,7 @@ test('fail-closed: ABI 1-4 profiles and non-ABI5 core version probes are rejecte
     'string abi probe',
   );
 
-  // Loader and bootstrap reject legacy options.abi profiles with typed codes.
+  // The loader rejects legacy options.abi profiles with typed codes.
   const bytes = readFileSync(CORE_V5_WASM_PATH);
   for (const abi of [1, 2, 3, 4]) {
     assert.throws(
@@ -285,9 +289,14 @@ test('fail-closed: ABI 1-4 profiles and non-ABI5 core version probes are rejecte
       `loadCoreWasm abi ${abi}`,
     );
     assert.throws(
-      () => bootstrapCore(loadCoreV5(), { abi }),
-      (err) => err && err.code === 'CORE_BOOTSTRAP_INVALID_OPTIONS',
-      `bootstrapCore abi ${abi}`,
+      () => resolveCoreAbiProfile(abi),
+      (err) => err && err.code === 'CORE_LOADER_INVALID_OPTIONS',
+      `resolveCoreAbiProfile abi ${abi}`,
+    );
+    assert.throws(
+      () => validateCoreCapabilities(0x7ffffffe, { abi }),
+      (err) => err && err.code === 'CORE_LOADER_INVALID_OPTIONS',
+      `validateCoreCapabilities abi ${abi}`,
     );
   }
 });
