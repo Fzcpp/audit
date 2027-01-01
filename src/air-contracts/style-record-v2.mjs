@@ -994,13 +994,19 @@ export class StyleRecordV2DecodeError extends RangeError {
   }
 }
 
+const DEFAULT_REV_DECODE_OPTIONS = Object.freeze({
+  fontChainRegistrySize: null,
+  expectedTransformPctFlags: null,
+  gradientRegistrySize: null,
+});
+
 function readRevDecodeOptions(options) {
+  if (options === undefined) return DEFAULT_REV_DECODE_OPTIONS;
   const result = {
     fontChainRegistrySize: null,
     expectedTransformPctFlags: null,
     gradientRegistrySize: null,
   };
-  if (options === undefined) return result;
   if (options === null || typeof options !== 'object' || Array.isArray(options)) {
     throw new TypeError('decodeStyleRecordV2Strict: options must be a plain object');
   }
@@ -1113,7 +1119,8 @@ export function decodeStyleRecordV2Strict(words, options) {
   const schemaRev = words[STYLE_V2_WORD.SCHEMA_REV] >>> 0;
 
   if (schemaRev === STYLE_RECORD_V2_SCHEMA_REV) {
-    for (const word of STYLE_V2_REV0_RESERVED_WORDS) {
+    for (let i = 0; i < STYLE_V2_REV0_RESERVED_WORDS.length; i += 1) {
+      const word = STYLE_V2_REV0_RESERVED_WORDS[i];
       const value = words[word] >>> 0;
       if (value !== 0) {
         throw new StyleRecordV2DecodeError(
@@ -1155,7 +1162,8 @@ export function decodeStyleRecordV2Strict(words, options) {
 
   const rev1 = decodeRev1Payload(words, opts);
   if (schemaRev === STYLE_RECORD_V2_SCHEMA_REV_V1) {
-    for (const word of STYLE_V2_REV1_RESERVED_WORDS) {
+    for (let i = 0; i < STYLE_V2_REV1_RESERVED_WORDS.length; i += 1) {
+      const word = STYLE_V2_REV1_RESERVED_WORDS[i];
       const value = words[word] >>> 0;
       if (value !== 0) {
         throw new StyleRecordV2DecodeError(
