@@ -1570,8 +1570,22 @@ export class WebGL2InstancedRenderer {
       ? options.batcher
       : new RenderBatcher({ initialCapacity: this._gpuCapacityInstances });
 
-    this._ownsProgram = !options.program;
-    this._builtinShaderClipActive = !options.program && !options.vertexShader && !options.fragmentShader;
+    // prelinkedBuiltinProgram contract: caller guarantees options.program was
+    // compiled and linked from unmodified MAIN_VERTEX_SHADER / MAIN_FRAGMENT_SHADER.
+    const prelinkedBuiltinProgram = Boolean(
+      options.program
+      && options.prelinkedBuiltinProgram === true
+      && !options.vertexShader
+      && !options.fragmentShader,
+    );
+    const prelinkedOwnership = prelinkedBuiltinProgram
+      && options.prelinkedOwnership
+      && typeof options.prelinkedOwnership === 'object'
+      ? options.prelinkedOwnership
+      : null;
+    this._prelinkedOwnership = prelinkedOwnership;
+    this._ownsProgram = prelinkedBuiltinProgram || !options.program;
+    this._builtinShaderClipActive = prelinkedBuiltinProgram || (!options.program && !options.vertexShader && !options.fragmentShader);
     this.program = options.program || compileShaderProgram(
       gl,
       options.vertexShader || MAIN_VERTEX_SHADER,
@@ -1710,6 +1724,9 @@ export class WebGL2InstancedRenderer {
     this._clipStencilContentCache = new Map();
 
     this._resetFrameState(0);
+    if (this._prelinkedOwnership) {
+      try { this._prelinkedOwnership.claimed = true; } catch { /* best-effort token */ }
+    }
   }
 
   _updatePixelSize() {
@@ -4426,7 +4443,12 @@ export class WebGL2InstancedRenderer {
       gl.deleteBuffer(this.quadBuffer);
       gl.deleteBuffer(this.instanceBuffer);
     }
-    if (this._ownsProgram && typeof gl.deleteProgram === 'function' && this.program) gl.deleteProgram(this.program);
+    if (this._ownsProgram && this.program && (!this._prelinkedOwnership || this._prelinkedOwnership.deleted !== true)) {
+      if (this._prelinkedOwnership) {
+        try { this._prelinkedOwnership.deleted = true; } catch { /* best-effort token */ }
+      }
+      if (typeof gl.deleteProgram === 'function') gl.deleteProgram(this.program);
+    }
     if (typeof gl.deleteTexture === 'function') {
       if (this._defaultGradTexture) gl.deleteTexture(this._defaultGradTexture);
       for (let i = 0; i < this._gradStateList.length; i += 1) {

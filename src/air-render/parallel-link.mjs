@@ -28,6 +28,20 @@ function isFiniteNonNegative(value) {
 
 export function startParallelProgramLinkWarmup(gl, vertexSource, fragmentSource, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
+  return startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, opts, opts.keepProgramOnSuccess === true);
+}
+
+// Like startParallelProgramLinkWarmup, but a successfully linked program is
+// retained on the handle instead of deleted so the caller can hand the exact
+// WebGLProgram directly to the renderer (bypassing ANGLE's bounded LRU cache).
+// Ownership transfers only via takeProgram(): after takeProgram() returns a
+// program, cancel() never deletes it; otherwise cancel()/failure/timeout cleans it.
+export function startParallelProgramCompileLink(gl, vertexSource, fragmentSource, options = {}) {
+  return startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, options, true);
+}
+
+function startParallelProgramLinkInternal(gl, vertexSource, fragmentSource, options, keepProgramOnSuccess) {
+  const opts = options && typeof options === 'object' ? options : {};
   const pollIntervalMs = typeof opts.pollIntervalMs === 'number' && Number.isFinite(opts.pollIntervalMs) && opts.pollIntervalMs > 0
     ? opts.pollIntervalMs
     : PARALLEL_LINK_DEFAULT_POLL_INTERVAL_MS;
@@ -50,11 +64,20 @@ export function startParallelProgramLinkWarmup(gl, vertexSource, fragmentSource,
   let vs = null;
   let fs = null;
   let program = null;
+  let retainedProgram = null;
   let startedAt = 0;
 
+  function safeDeleteProgram(p) {
+    if (!p) return;
+    if (gl && (typeof gl === 'object' || typeof gl === 'function')) {
+      try { if (typeof gl.deleteProgram === 'function') gl.deleteProgram(p); } catch { /* best-effort */ }
+    }
+  }
+
   // Single exit for every path: clear the timer, delete temporary GL objects
-  // (program first, then shaders — WebGL detaches on program deletion), and
-  // settle `done` exactly once. Never queries any blocking GL status.
+  // (shaders are always released; a linked program is either kept on
+  // retainedProgram when keepProgramOnSuccess or deleted here) and settle
+  // `done` exactly once. Never queries any blocking GL status.
   function finish(value) {
     if (settled) return;
     settled = true;
@@ -70,15 +93,36 @@ export function startParallelProgramLinkWarmup(gl, vertexSource, fragmentSource,
     vs = null;
     fs = null;
     if (gl && (typeof gl === 'object' || typeof gl === 'function')) {
-      try { if (p && typeof gl.deleteProgram === 'function') gl.deleteProgram(p); } catch { /* best-effort */ }
       try { if (v && typeof gl.deleteShader === 'function') gl.deleteShader(v); } catch { /* best-effort */ }
       try { if (f && typeof gl.deleteShader === 'function') gl.deleteShader(f); } catch { /* best-effort */ }
     }
-    try { resolveDone(Boolean(value)); } catch { /* listener errors are not ours */ }
+    const ok = Boolean(value);
+    if (ok && keepProgramOnSuccess && p) {
+      retainedProgram = p;
+    } else {
+      safeDeleteProgram(p);
+    }
+    try { resolveDone(ok); } catch { /* listener errors are not ours */ }
   }
 
   function cancel() {
-    finish(false);
+    if (!settled) {
+      finish(false);
+      return;
+    }
+    const p = retainedProgram;
+    retainedProgram = null;
+    safeDeleteProgram(p);
+  }
+
+  function getProgram() {
+    return retainedProgram;
+  }
+
+  function takeProgram() {
+    const p = retainedProgram;
+    retainedProgram = null;
+    return p;
   }
 
   function schedule() {
@@ -128,7 +172,9 @@ export function startParallelProgramLinkWarmup(gl, vertexSource, fragmentSource,
     }
   }
 
-  const handle = Object.freeze({ done, cancel });
+  const handle = keepProgramOnSuccess
+    ? Object.freeze({ done, cancel, getProgram, takeProgram })
+    : Object.freeze({ done, cancel });
 
   // Posting phase: synchronous, no STATUS queries, no extension lookup that
   // could block; any thrown error cleans up and settles false.
