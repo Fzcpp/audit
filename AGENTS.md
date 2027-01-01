@@ -90,9 +90,10 @@
 | `tools/m0b/` | M19 | 原版游戏运行时 DOM 采样探针：`run-probe.mjs` + `lib/`（`probe-inject.mjs` 页面注入、`slots.mjs` 本机 slot 申请/释放、`static-server.mjs`、`playwright-resolver.mjs` 只读复用锁定 `typora-wt-audit` 的 playwright、`report.mjs`）；产出 `reports/m0b/` | 启动 Chrome 的浏览器工具：必须占主根 `.team/slots/` 1 个槽（§5.3），严禁在持 `chrome.lock` 计时窗内运行；`--out` 默认写 `reports/m0b/`，非正式重跑请改 `--out` 到 `out/` 避免污染已提交基线报告 |
 | `tools/m1/` + `prototypes/batch/` | M21 | WebGL2 矢量实例批 A 原型与驱动脚本：`prototypes/batch/`（`app.mjs`、`instance-layout.mjs`、`instance-pool.mjs`、`param-table.mjs`、`clip-intern.mjs`、`shader-source.mjs`、`scene-spec.mjs`、`fixture.html`/`fixture.css` 等）与 `tools/m1/run-batch-prototype.mjs`；报告在 `reports/m1/` | 这是**原型验证代码**，不代表完整 M1 达标；`prototypes/batch/` 内浏览器侧模块同样不得 import `node:`；`run-batch-prototype.mjs` 占本机 slot，运行前确认 `.team/chrome.lock` 不存在 |
 | `reports/m0a/`、`reports/m0b/`、`reports/m1/` | M15/M32、M19、M21 | 已落盘的实测报告与原始 JSON，是看板 `audit-lab` `tools/refresh.mjs` 的收集输入 | **报告与 JSON 是证据留档**：只读引用或经正式重跑工具生成，绝不手改 JSON 里的实测数字、绝不手工「修像素」；读取与比较文本统一先做 LF 规范化（见 §2B） |
+| 规划目录（未落盘） | — | 仓库未创建 `compiler/`、`bridge/`、`benchmarks/`、`src/adapters/` 等规划目录，现有代码在 `src/air-*` 与 `tools/` 下 | 未在仓库实际落盘的目录不要写成「已建」；并行任务文件归属以各自 mission `Scope` 为准，绝不越界代写 |
 
 #### 2A.1 已合入模块与 Rust crate 速查（早期基点 `58613f0` → MS1 收口 `142a554` → M104 基点 `294d0bc` → **本次核对基点 `tower-base-20261224 = e461a612`**，2026-12-26 12:5x +0800 实查（上一轮 M465 基点 `fa297207`、M451 基点 `fad90ec3`、更早 M435 基点 `691f56fd`（终查 `260ec90b`、落笔收尾 `f6b4a03f`）、M413 基点 `a3dd83b6`、M400 基点 `fe73e5b0`、M390 基点 `602feba1`、M381 基点 `ba2ea37f`、M366 基点 `0b8328b1`、M353 基点 `18d1ef92`、M115 基点 `381131e`、M341 基点 `cf6c0de7` 为历史快照）
-> **历史快照说明**：下表为 `e461a612`（M477，2026-12-26）时点的模块与 crate 速查，非现行树现状；当前树已物理删除 `src/ir`、`src/runtime`、`src/lk2`、`src/lk2-pool`、`src/layout-l2`、`src/text-l1`、`src/font-shaper-rs`、`src/dom-bridge`、`kernel/` 等目录，现行模块以 `src/air-*`（23 个顶层目录 / 173 个 `.mjs`）与统一核心 `crates/audit-core/dist/audit_core.wasm` 为准。
+> **历史快照说明**：下表为 `e461a612`（M477，2026-12-26）时点的模块与 crate 速查，非现行树现状；当前树已物理删除 `src/ir`、`src/runtime`、`src/lk2`、`src/lk2-pool`、`src/layout-l2`、`src/text-l1`、`src/font-shaper-rs`、`src/dom-bridge`、`kernel/` 等目录，现行模块以 `src/`（23 个顶层目录 / 173 个 `.mjs`，其中 19 个 `air-*` 目录 / 156 个 `.mjs`）与统一核心 `crates/audit-core/dist/audit_core.wasm` 为准。
 
 
 | 范围 | 核对状态与模块清单（`e461a612` 实测；`fa297207`、`fad90ec3`、`691f56fd` 等为历史快照） | 协作禁区 / 入口提示 |
