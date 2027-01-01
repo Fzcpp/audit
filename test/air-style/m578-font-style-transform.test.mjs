@@ -14,9 +14,11 @@ import {
   STYLE_RECORD_V2_STRIDE_WORDS,
   STYLE_V2_WORD,
 } from '../../src/air-contracts/style-record-v2.mjs';
-import { SIDE_TABLE_REF_WORD } from '../../src/air-contracts/style-side-tables.mjs';
-import { SIDE_V2_FONT_STYLE } from '../../src/air-contracts/style-side-tables-core.mjs';
-import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
+import {
+  SIDE_TABLE_REF_WORD,
+  SIDE_V2_FONT_STYLE,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { append, doc, el, textNode } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
@@ -140,8 +142,10 @@ test('m578 italic font-style reaches the textExtras side row and the record stay
     assert.equal(STYLE_RECORD_V2_STRIDE_WORDS, 128);
     assert.equal(rec.byteLength, 128 * 4);
     assert.notEqual(rec[SIDE_TABLE_REF_WORD.textExtras] >>> 0, 0);
+    const extrasRow = res.sideTablesV2.textExtras[(rec[SIDE_TABLE_REF_WORD.textExtras] >>> 0) - 1];
+    assert.ok(extrasRow, 'textExtras side row resolves from the record ref');
     assert.equal(
-      decodeStyleRecordV2Fields(rec, res.sideTablesV2).side.textExtras.fontStyle,
+      extrasRow.fontStyle,
       SIDE_V2_FONT_STYLE.italic,
       'italic fontStyle side-table code',
     );
@@ -220,13 +224,14 @@ test('m578 UA small sub sup scale font-size and sub sup reset line-height', () =
   const parent = el('div', { style: { fontSize: '24px', lineHeight: '32px' }, children: [small, sub, sup] });
   const { harness, res } = resolve([parent]);
   try {
-    const f = (node) => decodeStyleRecordV2Fields(res.stylesV2.get(node), res.sideTablesV2).scalars.fontSize.value;
+    const f = (node) => readV2F32(res.stylesV2.get(node), STYLE_V2_WORD.FONT_SIZE_VALUE);
     assert.ok(Math.abs(f(small) - 20) < 1e-4, `small ${f(small)}`);
     assert.ok(Math.abs(f(sub) - 20) < 1e-4, `sub ${f(sub)}`);
     assert.ok(Math.abs(f(sup) - 20) < 1e-4, `sup ${f(sup)}`);
-    const subDec = decodeStyleRecordV2Fields(res.stylesV2.get(sub), res.sideTablesV2);
-    assert.equal(subDec.lineHeight.kind, 2, 'sub line-height normal kind');
-    assert.ok(Math.abs(subDec.lineHeight.value - 24) < 1e-4, `sub line-height normal ${subDec.lineHeight.value}`);
+    const subRow = res.stylesV2.get(sub);
+    assert.equal(subRow[STYLE_V2_WORD.LINE_HEIGHT_KIND], 2, 'sub line-height normal kind');
+    const subLineHeight = readV2F32(subRow, STYLE_V2_WORD.LINE_HEIGHT_VALUE);
+    assert.ok(Math.abs(subLineHeight - 24) < 1e-4, `sub line-height normal ${subLineHeight}`);
   } finally {
     harness.dispose();
   }

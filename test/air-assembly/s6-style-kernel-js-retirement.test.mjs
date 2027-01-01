@@ -25,9 +25,10 @@ import { createAir1RuntimeAssembly as createRealAssembly } from '../../src/air-a
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
-import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
-import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
+import { STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { createFakePlatform, createMockGL2 } from './helpers.mjs';
 import { createAir1RuntimeAssembly as createHelperAssembly } from './helpers.mjs';
 
@@ -229,13 +230,34 @@ test('M508 kernel-mode assembly resolves v2 rows from the Rust style kernel and 
     assert.ok(row instanceof Uint32Array, 'getStyleRecordV2 returns a Uint32Array row');
     assert.equal(row.length, 128, 'v2 row is 128 words');
     const sideTables = handle.styleResolver.getStyleRecordV2SideTables();
-    const fields = decodeStyleRecordV2Fields(row, sideTables);
-    assert.deepEqual(fields.paint.background, [1, 0, 0, 1], 'background-color resolved by the Rust style kernel');
-    assert.equal(fields.scalars.fontSize.kind, 1, 'font-size scalar kind set');
-    assert.equal(fields.scalars.fontSize.value, 20, 'font-size 20px resolved by the Rust style kernel');
-    assert.deepEqual(fields.lengths.width, { unit: 1, value: 120 }, 'width 120px resolved');
-    assert.deepEqual(fields.lengths.marginLeft, { unit: 1, value: 10 }, 'margin-left 10px resolved');
-    assert.deepEqual(fields.lengths.paddingTop, { unit: 1, value: 5 }, 'padding-top 5px resolved');
+    assert.deepEqual(
+      [
+        readV2F32(row, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R),
+        readV2F32(row, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_G),
+        readV2F32(row, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_B),
+        readV2F32(row, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_A),
+      ],
+      [1, 0, 0, 1],
+      'background-color resolved by the Rust style kernel',
+    );
+    assert.equal(row[STYLE_V2_WORD.FONT_SIZE_KIND], 1, 'font-size scalar kind set');
+    assert.equal(readV2F32(row, STYLE_V2_WORD.FONT_SIZE_VALUE), 20, 'font-size 20px resolved by the Rust style kernel');
+    assert.deepEqual(
+      { unit: row[STYLE_V2_WORD.WIDTH_UNIT], value: readV2F32(row, STYLE_V2_WORD.WIDTH_VALUE) },
+      { unit: 1, value: 120 },
+      'width 120px resolved',
+    );
+    assert.deepEqual(
+      { unit: row[STYLE_V2_WORD.MARGIN_LEFT_UNIT], value: readV2F32(row, STYLE_V2_WORD.MARGIN_LEFT_VALUE) },
+      { unit: 1, value: 10 },
+      'margin-left 10px resolved',
+    );
+    assert.deepEqual(
+      { unit: row[STYLE_V2_WORD.PADDING_TOP_UNIT], value: readV2F32(row, STYLE_V2_WORD.PADDING_TOP_VALUE) },
+      { unit: 1, value: 5 },
+      'padding-top 5px resolved',
+    );
+    assert.ok(Array.isArray(sideTables.resources), 'kernel side tables decoded');
     assert.equal(row[STYLE_V2_WORD.FONT_SIZE_KIND], 1, 'raw word 75 carries the font-size kind');
     assert.equal(handle.styleResolver.getStyleRecordV2Error(box), null, 'no row error recorded');
 
