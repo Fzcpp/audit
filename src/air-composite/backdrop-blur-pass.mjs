@@ -70,12 +70,15 @@
  * UI in a single batch after composite, pass `sourceTexture` for a pre-captured backdrop, or
  * schedule composite between backdrop draw and foreground draw.
  * Pre-draw `snapshot()` with `phase: 'pre-draw-snapshot'` narrows its capture (M866, BLURSNAPWIN)
- * to the union of the segment items' blur windows (region ± blur reach + 1 texel guard, clipped
- * to the viewport) laid out at the exact full-frame texel positions, so UV mapping, sourceBounds
- * and padded-bucket metadata are identical to the full-viewport capture. Shared-chain candidates
- * (two items in the same blur bucket) keep the full-viewport capture; any later consumer that
- * samples outside the narrow coverage refills the full content rect from the snapshot's source
- * framebuffer before running. Live (non-pre-draw) `apply()` keeps its per-item snapshots unchanged.
+ * to the union of the segment items' blur windows (exact `backdropFilterPassPlan` windowRect,
+ * mapped to snapshot texels + 1 texel guard, clipped to the viewport) laid out at the exact
+ * full-frame texel positions, so UV mapping, sourceBounds and padded-bucket metadata are identical
+ * to the full-viewport capture. Segments carrying element-filter consumers (`filterItems` /
+ * `filters`) and shared-chain candidates (two items in the same blur bucket) keep the full-viewport
+ * capture. The snapshot texels are frozen at T0: a later apply() that samples outside the recorded
+ * coverage (or needs a full-frame consumer such as a custom executor or a shared chain) falls back
+ * to the baseline live per-item path instead of reading the partial texture. Live (non-pre-draw)
+ * `apply()` keeps its per-item snapshots unchanged.
  *
  * Coordinates: plan item `bounds`/`rect`, `clipRect` and radii are CSS logical page pixels with
  * top-left origin (matching `air-render` and `blur.mjs` viewport-page frame). `scale` (default
@@ -106,6 +109,7 @@
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 import {
   runBackdropPass,
+  backdropFilterPassPlan,
   normalizeRadii,
   normalizeTintColor,
   normalizeBackdropMask,
@@ -1272,17 +1276,20 @@ export function unregisterSnapshotSourceMeta(texture) {
 }
 
 // M866 (BLURSNAPWIN): narrow pre-draw snapshot record. The segmented pre-draw
-// snapshot (ctx.phase === 'pre-draw-snapshot') copies only the union of the
-// segment items' blur windows (± blur reach + 1 texel guard, clipped to the
-// viewport) out of the DRAW framebuffer into the same full-frame texture layout
-// (per-rect copyTexSubImage2D / blitFramebuffer sub-rects), so every sampled
-// texel and all UV/sourceBounds/padded-bucket metadata are identical to the
-// full-viewport capture. Keyed by texture identity (WeakMap, no expando). The
-// record keeps the copied content texel rects plus the snapshot's source
-// framebuffer/rect so apply() can refill the full content rect when a consumer
-// (custom executor, shared full-frame chain, different items / scale /
-// viewport) needs texels outside that coverage.
+// snapshot (ctx.phase === 'pre-draw-snapshot' with no element-filter consumers)
+// copies only the union of the segment items' sampling windows at the exact
+// full-frame texel positions (per-rect copyTexSubImage2D / blitFramebuffer
+// sub-rects), so every UV formula, sourceBounds and M1389 padded-bucket
+// metadata stays identical to the full-viewport capture. The texture content
+// is frozen at T0: this pass never copies into it again after snapshot()
+// returns (no late refill from the DRAW framebuffer, which may already hold
+// composited scrims). A later apply() whose sampling windows are not provably
+// contained in the recorded coverage — or that has any full-frame consumer
+// (shared blur chain, custom executor, pinned source size, different
+// viewport/scale) — runs the baseline live per-item path instead of sampling
+// the partial texture. Keyed by texture identity (WeakMap, no expando).
 const NARROW_SNAPSHOT_RECORD = new WeakMap();
+const NARROW_GUARD_TEXELS = 1;
 
 function registerNarrowSnapshotRecord(texture, record) {
   if (!isWeakKeyCandidate(texture) || !record || typeof record !== 'object') return null;
@@ -1293,12 +1300,9 @@ function registerNarrowSnapshotRecord(texture, record) {
     textureHeight: Number(record.textureHeight),
     vpWidth: Number(record.vpWidth),
     vpHeight: Number(record.vpHeight),
+    scale: Number(record.scale),
+    blurScale: Number(record.blurScale),
     rects: Array.isArray(record.rects) ? record.rects.map((r) => [r[0], r[1], r[2], r[3]]) : [],
-    sourceX: Number(record.sourceX),
-    sourceY: Number(record.sourceY),
-    sourceFramebuffer: record.sourceFramebuffer !== undefined ? record.sourceFramebuffer : null,
-    framebuffer: record.framebuffer !== undefined ? record.framebuffer : null,
-    full: false,
   };
   NARROW_SNAPSHOT_RECORD.set(texture, out);
   return out;
@@ -1326,27 +1330,6 @@ function unionTexelRect(a, b) {
   return [x0, y0, x1 - x0, y1 - y0];
 }
 
-// Window texel rect an item's blur chain samples out of the full-frame snapshot
-// content: cols = page x, rows = contentHeight - page y (the bottom-up layout
-// the full-viewport copy produces), expanded by blur reach + a 1 texel guard
-// and clamped to the content texel box. Texels outside the content box are
-// transparent padding in both the full copy and the narrowed copy.
-function backdropWindowTexelRect(geo, contentWidth, contentHeight) {
-  if (!geo || geo.skipped) return null;
-  const rx = geo.region[0];
-  const ry = geo.region[1];
-  const rw = geo.region[2];
-  const rh = geo.region[3];
-  if (!(rw > 0) || !(rh > 0)) return null;
-  const reach = geo.blurPx > 0 ? Math.ceil(geo.blurPx * 1.5) + 2 : 2;
-  const x0 = Math.max(0, Math.floor(rx - reach) - 1);
-  const y0 = Math.max(0, Math.floor(ry - reach) - 1);
-  const x1 = Math.min(contentWidth, Math.ceil(rx + rw + reach) + 1);
-  const y1 = Math.min(contentHeight, Math.ceil(ry + rh + reach) + 1);
-  if (!(x1 > x0) || !(y1 > y0)) return null;
-  return [x0, contentHeight - y1, x1 - x0, y1 - y0];
-}
-
 function texelRectCovered(rect, list) {
   for (let i = 0; i < list.length; i += 1) {
     const m = list[i];
@@ -1356,15 +1339,93 @@ function texelRectCovered(rect, list) {
   return false;
 }
 
-// Union of the segment items' blur windows in snapshot content texel
-// coordinates (same reach/clamp math as backdropFilterPassPlan). Returns null
-// (=> full-viewport capture, baseline) when items cannot be evaluated safely,
-// when no item contributes, or when the merged area is not smaller than the
-// full content rect.
-function computeNarrowSnapshotRects(segmentItems, callOpts, vpInfo, scales, contentWidth, contentHeight) {
+// The one window calculation shared by snapshot()'s narrow-coverage union and
+// apply()'s coverage check: it calls the exact planner `runBackdropPass` uses
+// (`backdropFilterPassPlan`) with the same geometry/frame arguments (including
+// the M1389 padded-bucket virtual frame the wrapper feeds the graph), then
+// maps the resulting page-space window to the snapshot content texel box
+// (bottom-up rows, the layout the full-viewport copy produces) expanded by a
+// 1-texel guard for bilinear edge taps and clamped to the content rect.
+// Texels outside the content box are transparent padding in both the full and
+// the narrowed capture. `frame`: { viewportWidth, viewportHeight, padY,
+// contentWidth, contentHeight }.
+function itemWindowContentRect(geo, frame) {
+  if (!geo || geo.skipped) return null;
+  if (!(geo.region[2] > 0) || !(geo.region[3] > 0)) return null;
+  const padY = frame.padY || 0;
+  let win;
+  try {
+    const shiftedShape = geo.shapeRect
+      ? [geo.shapeRect[0], geo.shapeRect[1] + padY, geo.shapeRect[2], geo.shapeRect[3]]
+      : geo.shapeRect;
+    const shiftedMask = geo.mask && padY > 0 ? shiftBackdropMaskY(geo.mask, padY) : geo.mask;
+    const plan = backdropFilterPassPlan({
+      rect: [geo.region[0], geo.region[1] + padY, geo.region[2], geo.region[3]],
+      radius: geo.radius,
+      verticalRadii: geo.verticalRadii,
+      shapeRect: shiftedShape,
+      mask: shiftedMask,
+      blurPx: geo.blurPx,
+      viewportWidth: frame.viewportWidth,
+      viewportHeight: frame.viewportHeight,
+      levels: geo.levels,
+      algorithm: geo.algorithm,
+      kawaseEquivalentSigma: geo.kawaseEquivalentSigma === true,
+    });
+    win = plan.windowRect;
+  } catch {
+    return null;
+  }
+  if (!(win[2] > 0) || !(win[3] > 0)) return null;
+  const x0 = win[0];
+  const x1 = win[0] + win[2];
+  const y0 = win[1] - padY;
+  const y1 = win[1] + win[3] - padY;
+  const cw = frame.contentWidth;
+  const ch = frame.contentHeight;
+  const cx0 = Math.max(0, Math.floor(x0) - NARROW_GUARD_TEXELS);
+  const cx1 = Math.min(cw, Math.ceil(x1) + NARROW_GUARD_TEXELS);
+  const py0 = Math.max(0, Math.floor(y0) - NARROW_GUARD_TEXELS);
+  const py1 = Math.min(ch, Math.ceil(y1) + NARROW_GUARD_TEXELS);
+  if (!(cx1 > cx0) || !(py1 > py0)) return null;
+  return [cx0, ch - py1, cx1 - cx0, py1 - py0];
+}
+
+// Conservative element-filter consumer detection (M866 P1-2): a pre-draw
+// snapshot texture is also handed to elementFilterPass by composite-pipeline
+// when the segment carries element-filter items (runtime `planBackdropDrawSegments`
+// folds adjacent `role:'filter'` items into the same pre-draw segment). Those
+// items sample the snapshot outside the backdrop windows, so any filter
+// consumer keeps the full-viewport capture.
+function hasFilterConsumers(ctx, callOpts) {
+  const nonEmpty = (v) => Array.isArray(v) && v.length > 0;
+  if (nonEmpty(ctx && ctx.filterItems) || nonEmpty(ctx && ctx.filters)) return true;
+  if (nonEmpty(callOpts && callOpts.filterItems) || nonEmpty(callOpts && callOpts.filters)) return true;
+  const plans = [ctx && ctx.plan, ctx, callOpts && callOpts.plan];
+  for (let i = 0; i < plans.length; i += 1) {
+    const p = plans[i];
+    if (!p || typeof p !== 'object') continue;
+    if (nonEmpty(p.filterItems) || nonEmpty(p.filters)) return true;
+    if (Array.isArray(p.items)) {
+      for (let j = 0; j < p.items.length; j += 1) {
+        const it = p.items[j];
+        if (!it || typeof it !== 'object') continue;
+        if (it.role === 'filter' || it.kind === 9 || it.kind === 'FILTER') return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Union of the segment items' sampling windows in snapshot content texel
+// coordinates using the shared `itemWindowContentRect` (exact planner window
+// + 1 texel guard). Returns null (=> full-viewport capture, baseline) when no
+// item contributes, two items share a blur bucket (full-frame shared chain),
+// or the merged area is not smaller than the full content rect.
+function computeNarrowSnapshotRects(segmentItems, callOpts, vpInfo, scales, frame) {
   try {
     if (!Array.isArray(segmentItems) || segmentItems.length === 0) return null;
-    if (!vpInfo || !vpInfo.viewport || !(contentWidth > 0) || !(contentHeight > 0)) return null;
+    if (!vpInfo || !vpInfo.viewport || !(frame.contentWidth > 0) || !(frame.contentHeight > 0)) return null;
     const globalClip = callOpts && (callOpts.clipRect !== undefined || callOpts.clip !== undefined)
       ? parseClipRect(callOpts.clipRect !== undefined ? callOpts.clipRect : callOpts.clip, 'options.clipRect')
       : null;
@@ -1385,10 +1446,8 @@ function computeNarrowSnapshotRects(segmentItems, callOpts, vpInfo, scales, cont
         viewport: vpInfo.viewport,
         viewportWidth: vpInfo.width,
         viewportHeight: vpInfo.height,
-        algorithm: callOpts && callOpts.algorithm !== undefined ? callOpts.algorithm : undefined,
-        levels: callOpts && callOpts.levels !== undefined ? callOpts.levels : undefined,
       });
-      const rect = backdropWindowTexelRect(geo, contentWidth, contentHeight);
+      const rect = itemWindowContentRect(geo, frame);
       if (rect !== null) {
         raw.push(rect);
         if (geo.blurPx > 0) {
@@ -1420,42 +1479,48 @@ function computeNarrowSnapshotRects(segmentItems, callOpts, vpInfo, scales, cont
     }
     let area = 0;
     for (let i = 0; i < merged.length; i += 1) area += merged[i][2] * merged[i][3];
-    if (!(area > 0) || area >= contentWidth * contentHeight) return null;
+    if (!(area > 0) || area >= frame.contentWidth * frame.contentHeight) return null;
     return merged;
   } catch {
     return null;
   }
 }
 
-// M866: refill the full content rect of a narrowed snapshot texture from the
-// snapshot's recorded source framebuffer, restoring the entry GL state. Used
-// only when a consumer's sampled texels are not covered by the narrowed copy;
-// the resulting texture is identical to the baseline full-viewport capture.
-function refillNarrowSnapshotTexture(gl, texture, record) {
-  const saved = snapshotGLState(gl);
-  try {
-    const textureTarget = enumOf(gl, 'TEXTURE_2D');
-    const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
-    const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
-    if (typeof gl.copyTexSubImage2D === 'function') {
-      callIf(gl, 'bindFramebuffer', readTarget, record.sourceFramebuffer || null);
-      callIf(gl, 'activeTexture', enumOf(gl, 'TEXTURE0'));
-      callIf(gl, 'bindTexture', textureTarget, texture);
-      gl.copyTexSubImage2D(textureTarget, 0, 0, 0, record.sourceX, record.sourceY, record.contentWidth, record.contentHeight);
-      callIf(gl, 'bindTexture', textureTarget, null);
-    } else if (typeof gl.blitFramebuffer === 'function') {
-      callIf(gl, 'bindFramebuffer', readTarget, record.sourceFramebuffer || null);
-      callIf(gl, 'bindFramebuffer', drawTarget, record.framebuffer);
-      callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
-      gl.blitFramebuffer(
-        record.sourceX, record.sourceY, record.sourceX + record.contentWidth, record.sourceY + record.contentHeight,
-        0, 0, record.contentWidth, record.contentHeight,
-        enumOf(gl, 'COLOR_BUFFER_BIT'), enumOf(gl, 'NEAREST'),
-      );
-    }
-  } finally {
-    restoreGLState(gl, saved);
+// True only when the T0-frozen narrow snapshot provably contains every texel
+// this apply() call will sample and no full-frame consumer participates:
+// default executor, matching snapshot meta / pinned source size, same
+// viewport/scale frame as the snapshot, no shared-chain group, and every
+// non-skipped item's sampling window covered by the recorded rects. Anything
+// else falls back to the baseline live per-item path (never a late refill).
+function canUseNarrowSnapshot(record, prepared, env) {
+  if (!record || !Array.isArray(record.rects) || record.rects.length === 0) return false;
+  if (!env.useDefaultExecutor) return false;
+  if (env.vpInfo.width !== record.vpWidth || env.vpInfo.height !== record.vpHeight) return false;
+  if (env.scales.scale !== record.scale || env.scales.blurScale !== record.blurScale) return false;
+  if (env.meta === null || env.meta === undefined) return false;
+  if (env.meta.contentWidth !== record.contentWidth || env.meta.contentHeight !== record.contentHeight
+    || env.meta.textureWidth !== record.textureWidth || env.meta.textureHeight !== record.textureHeight) return false;
+  if (env.pinW !== undefined && (!Number.isFinite(env.pinW) || env.pinW !== record.textureWidth)) return false;
+  if (env.pinH !== undefined && (!Number.isFinite(env.pinH) || env.pinH !== record.textureHeight)) return false;
+  const padY = (record.contentWidth !== record.textureWidth || record.contentHeight !== record.textureHeight)
+    ? record.textureHeight - record.contentHeight
+    : 0;
+  const frame = {
+    viewportWidth: padY > 0 ? record.textureWidth : record.vpWidth,
+    viewportHeight: padY > 0 ? record.textureHeight : record.vpHeight,
+    padY,
+    contentWidth: record.contentWidth,
+    contentHeight: record.contentHeight,
+  };
+  for (let i = 0; i < prepared.length; i += 1) {
+    const geo = prepared[i].geo;
+    if (!geo || geo.skipped) continue;
+    if (geo.blurPx > 0 && (env.shareGroupCounts.get(env.shareKeyFor(geo)) || 0) >= 2) return false;
+    const rect = itemWindowContentRect(geo, frame);
+    if (rect === null) return false;
+    if (!texelRectCovered(rect, record.rects)) return false;
   }
+  return true;
 }
 
 // M1389: blur.mjs maps page coordinates into texture UV through
@@ -2443,12 +2508,10 @@ export function createBackdropBlurPass(options = {}) {
       const targetFramebuffer = callOpts.targetFramebuffer !== undefined
         ? callOpts.targetFramebuffer
         : (input && typeof input === 'object' && input.targetFramebuffer !== undefined ? input.targetFramebuffer : undefined);
-      const sourceTexture = callOpts.sourceTexture !== undefined
+      let sourceTexture = callOpts.sourceTexture !== undefined
         ? callOpts.sourceTexture
         : (input && typeof input === 'object' && input.sourceTexture !== undefined ? input.sourceTexture : undefined);
-      // Live-canvas mode (M746): true only when no pre-captured texture overrides
-      // the snapshot, i.e. each item snapshots the current (live canvas) target.
-      result.liveCanvas = sourceTexture === undefined || sourceTexture === null;
+      let narrowDiscarded = false;
       const shareGroupCounts = new Map();
       const shareGroupKey = (blurPx, algorithm, levels, kawaseEquivalentSigma, width, height) => `${Math.round(blurPx * 1024)}|${algorithm}|${levels}|${kawaseEquivalentSigma === true ? 1 : 0}|${width}|${height}`;
       if (sourceTexture !== undefined && sourceTexture !== null) {
@@ -2458,6 +2521,40 @@ export function createBackdropBlurPass(options = {}) {
           shareGroupCounts.set(key, (shareGroupCounts.get(key) || 0) + 1);
         }
       }
+      // M866: a T0-frozen narrow pre-draw snapshot is only sampled when its
+      // recorded coverage provably contains every texel this call samples and
+      // no full-frame consumer (shared chain, custom executor, pinned source
+      // size, different frame/meta) participates; otherwise the call runs the
+      // baseline live per-item path (never a late refill from the DRAW target).
+      if (sourceTexture !== undefined && sourceTexture !== null) {
+        const narrowRecord = getNarrowSnapshotRecord(sourceTexture);
+        if (narrowRecord !== null) {
+          const narrowMeta = getSnapshotSourceMeta(sourceTexture);
+          const pinW = callOpts.sourceWidth !== undefined
+            ? Number(callOpts.sourceWidth)
+            : (input && typeof input === 'object' && input.sourceWidth !== undefined ? Number(input.sourceWidth) : undefined);
+          const pinH = callOpts.sourceHeight !== undefined
+            ? Number(callOpts.sourceHeight)
+            : (input && typeof input === 'object' && input.sourceHeight !== undefined ? Number(input.sourceHeight) : undefined);
+          const usable = canUseNarrowSnapshot(narrowRecord, prepared, {
+            useDefaultExecutor,
+            vpInfo,
+            scales,
+            meta: narrowMeta,
+            pinW,
+            pinH,
+            shareGroupCounts,
+            shareKeyFor: (geo) => shareGroupKey(geo.blurPx, geo.algorithm, geo.levels, geo.kawaseEquivalentSigma, vpInfo.width, vpInfo.height),
+          });
+          if (!usable) {
+            sourceTexture = undefined;
+            narrowDiscarded = true;
+          }
+        }
+      }
+      // Live-canvas mode (M746): true only when no pre-captured texture overrides
+      // the snapshot, i.e. each item snapshots the current (live canvas) target.
+      result.liveCanvas = sourceTexture === undefined || sourceTexture === null;
       const tintColor = callOpts.tintColor !== undefined && callOpts.tintColor !== null
         ? parseTintColor(callOpts.tintColor, BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS)
         : defaultTint.slice();
@@ -2566,17 +2663,23 @@ export function createBackdropBlurPass(options = {}) {
           };
         }
         {
-          const rawSb = callOpts.sourceBounds !== undefined
-            ? callOpts.sourceBounds
-            : (input && typeof input === 'object' && input.sourceBounds !== undefined ? input.sourceBounds : undefined);
+          const rawSb = !narrowDiscarded
+            ? (callOpts.sourceBounds !== undefined
+              ? callOpts.sourceBounds
+              : (input && typeof input === 'object' && input.sourceBounds !== undefined ? input.sourceBounds : undefined))
+            : undefined;
           if (rawSb !== undefined) passOpts.sourceBounds = rawSb;
-          const rawSw = callOpts.sourceWidth !== undefined
-            ? callOpts.sourceWidth
-            : (input && typeof input === 'object' && input.sourceWidth !== undefined ? input.sourceWidth : undefined);
+          const rawSw = !narrowDiscarded
+            ? (callOpts.sourceWidth !== undefined
+              ? callOpts.sourceWidth
+              : (input && typeof input === 'object' && input.sourceWidth !== undefined ? input.sourceWidth : undefined))
+            : undefined;
           if (rawSw !== undefined) passOpts.sourceWidth = rawSw;
-          const rawSh = callOpts.sourceHeight !== undefined
-            ? callOpts.sourceHeight
-            : (input && typeof input === 'object' && input.sourceHeight !== undefined ? input.sourceHeight : undefined);
+          const rawSh = !narrowDiscarded
+            ? (callOpts.sourceHeight !== undefined
+              ? callOpts.sourceHeight
+              : (input && typeof input === 'object' && input.sourceHeight !== undefined ? input.sourceHeight : undefined))
+            : undefined;
           if (rawSh !== undefined) passOpts.sourceHeight = rawSh;
         }
         // M985: sanitise the source rect before it reaches the executor so
@@ -2684,35 +2787,6 @@ export function createBackdropBlurPass(options = {}) {
         // blur.mjs plans zero blur passes and issues only the composite
         // draw (never a sigma division), which is the identity fast path
         // for the default executor; custom executors see the same zeros.
-        // M866: a narrowed pre-draw snapshot (BLURSNAPWIN) is identical to the
-        // full capture for every texel inside the union of the segment items'
-        // blur windows; anything outside (custom executor, shared full-frame
-        // chain reuse, or a different item set / scale / viewport than the
-        // snapshot) refills the full content rect from the snapshot's source
-        // framebuffer before the executor runs, keeping baseline pixels.
-        {
-          const narrowRecord = sourceTexture !== undefined && sourceTexture !== null
-            ? getNarrowSnapshotRecord(sourceTexture)
-            : null;
-          if (narrowRecord !== null && !narrowRecord.full) {
-            const willShare = useDefaultExecutor && !geo.skipped && geo.blurPx > 0
-              && (shareGroupCounts.get(shareGroupKey(geo.blurPx, geo.algorithm, geo.levels, geo.kawaseEquivalentSigma, vpInfo.width, vpInfo.height)) || 0) >= 2;
-            const needFull = willShare || !useDefaultExecutor || !snapshotMetaMatches
-              || vpInfo.width !== narrowRecord.vpWidth || vpInfo.height !== narrowRecord.vpHeight;
-            const cw = narrowRecord.contentWidth;
-            const ch = narrowRecord.contentHeight;
-            let covered = !needFull;
-            if (covered) {
-              const winRect = backdropWindowTexelRect(geo, cw, ch);
-              covered = winRect === null || texelRectCovered(winRect, narrowRecord.rects);
-            }
-            if (!covered) {
-              refillNarrowSnapshotTexture(gl, sourceTexture, narrowRecord);
-              narrowRecord.rects = [[0, 0, cw, ch]];
-              narrowRecord.full = true;
-            }
-          }
-        }
         const itemSaved = snapshotGLState(gl);
         const savedViewport = itemSaved.viewport ? itemSaved.viewport.slice() : null;
         let viewportExtended = false;
@@ -2946,11 +3020,22 @@ export function createBackdropBlurPass(options = {}) {
       const contentHeight = Math.ceil(vpInfo.height);
       // M866: segmented pre-draw segments with a narrow blur-window union copy
       // only those content texel rects (same layout as the full copy); any
-      // other snapshot shape keeps the full-viewport baseline capture.
-      const narrowRects = ctx.phase === 'pre-draw-snapshot'
-        ? computeNarrowSnapshotRects(segmentItems, callOpts, vpInfo, scales, contentWidth, contentHeight)
-        : null;
+      // other snapshot shape (incl. segments carrying element-filter
+      // consumers) keeps the full-viewport baseline capture.
       const handle = pool.acquire({ width: contentWidth, height: contentHeight, needDepth: false });
+      const narrowPadY = (handle.width !== contentWidth || handle.height !== contentHeight)
+        ? handle.height - contentHeight
+        : 0;
+      const narrowFrame = {
+        viewportWidth: narrowPadY > 0 ? handle.width : vpInfo.width,
+        viewportHeight: narrowPadY > 0 ? handle.height : vpInfo.height,
+        padY: narrowPadY,
+        contentWidth,
+        contentHeight,
+      };
+      const narrowRects = ctx.phase === 'pre-draw-snapshot' && !hasFilterConsumers(ctx, callOpts)
+        ? computeNarrowSnapshotRects(segmentItems, callOpts, vpInfo, scales, narrowFrame)
+        : null;
       let contentCaptured = false;
       try {
         callIf(gl, 'bindFramebuffer', enumOf(gl, 'DRAW_FRAMEBUFFER'), handle.framebuffer);
@@ -3047,11 +3132,9 @@ export function createBackdropBlurPass(options = {}) {
             textureHeight: handle.height,
             vpWidth: vpInfo.width,
             vpHeight: vpInfo.height,
+            scale: scales.scale,
+            blurScale: scales.blurScale,
             rects: narrowRects,
-            sourceX: vpInfo.viewport[0],
-            sourceY: vpInfo.viewport[1],
-            sourceFramebuffer: saved.drawFb || null,
-            framebuffer: handle.framebuffer,
           });
         }
       }

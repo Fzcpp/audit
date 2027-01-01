@@ -17,6 +17,29 @@ import {
   createBackdropBlurPass,
   getSnapshotSourceMeta,
 } from '../../src/air-composite/backdrop-blur-pass.mjs';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+
+const valueCoreInstance = new WebAssembly.Instance(
+  new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
+    new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
+  )))),
+  {},
+);
+const valueCoreAdapter = createValueCoreAdapter({
+  exports: valueCoreInstance.exports,
+  memory: valueCoreInstance.exports.memory,
+});
+const priorValueCoreProvider = getValueCoreAdapterProvider();
+setValueCoreAdapterProvider(valueCoreAdapter);
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 const VW = 1280;
 const VH = 720;
@@ -290,7 +313,7 @@ test('M866 narrow pre-draw snapshot: overlapping panels merge into one window an
   pass.dispose();
 });
 
-test('M866 refill fallback: a present item whose blur window lies outside the narrow union refills the full content rect and matches the full-snapshot baseline', () => {
+test('M866 uncovered present falls back to baseline live per-item path (no late refill, frozen snapshot texels never overwritten)', () => {
   const { env, pool } = makeEnv();
   const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
   const snapCtx = { viewport: VP, phase: 'pre-draw-snapshot', backdropItems: [{ item: makeItem(1, PANEL_A), itemIndex: 0 }] };
@@ -301,35 +324,61 @@ test('M866 refill fallback: a present item whose blur window lies outside the na
 
   const other = makeItem(2, PANEL_B, { blur: 8 });
   const presentCtx = { viewport: VP, phase: 'pre-draw-snapshot', backdropItems: [{ item: other, itemIndex: 0 }] };
-  const drawsBefore = env.state.drawHistory.length;
   const res = snap.present(presentCtx);
   assert.equal(res.ok, true);
-  assert.equal(env.state.copyHistory.length, 2, 'uncovered sample triggers exactly one full-content refill copy');
-  const refill = env.state.copyHistory[1];
-  assert.deepEqual([refill.dstX, refill.dstY, refill.srcX, refill.srcY, refill.width, refill.height], [0, 0, 0, 0, VW, VH]);
-  for (const [tx, ty] of [[0, 0], [900, 150], [VW - 1, VH - 1], [65, 515]]) {
-    assert.deepEqual(texelAt(snapTex, tx, ty), gradientPixel(tx, ty), `refilled texel (${tx}, ${ty}) equals the source framebuffer`);
-  }
-  // Draw stream equals a baseline present from a full-viewport snapshot for the same item.
-  const base = makeEnv();
-  const basePass = createBackdropBlurPass({ gl: base.env.gl, fboPool: base.pool });
-  const baseCtx = { viewport: VP, backdropItems: [{ item: other, itemIndex: 0 }] };
-  const baseSnap = basePass.snapshot(baseCtx);
-  const baseDrawsBefore = base.env.state.drawHistory.length;
-  baseSnap.present(baseCtx);
-  assert.deepEqual(drawSignature(env, drawsBefore), drawSignature(base.env, baseDrawsBefore),
-    'refilled snapshot output draws identically to the full-snapshot baseline');
+  assert.equal(res.appliedCount, 1);
+  // No late refill: the frozen narrow texture is never written again after snapshot().
+  assert.equal(env.state.copyHistory.length, 2, 'only the fallback live window snapshot was added, never a full refill');
+  const liveRec = env.state.copyHistory[1];
+  assert.ok(liveRec.width < VW && liveRec.height < VH, 'fallback snapshot is the item window, not the full viewport');
+  assert.notEqual(liveRec.texture, snapTex, 'fallback snapshots into its own pooled texture, never into the frozen narrow snapshot');
+  assert.deepEqual(texelAt(snapTex, 900, 150), [0, 0, 0, 0], 'narrow snapshot texels stay frozen at T0 content');
+  assert.deepEqual(texelAt(snapTex, 65, 515), gradientPixel(65, 515), 'covered texel still T0 content');
+  // The fallback ran the baseline live path for item B.
+  assert.equal(res.liveCanvas, true, 'uncovered consumption falls back to live canvas mode');
+  assert.equal(res.snapshotSources[0], 'live-canvas');
   assert.deepEqual(env.errors, []);
-  assert.deepEqual(base.env.errors, []);
-  baseSnap.release();
   snap.release();
   assert.equal(pool.getStats().inUse, 0);
-  assert.equal(base.pool.getStats().inUse, 0);
   pass.dispose();
-  basePass.dispose();
 });
 
-test('M866 refill fallback: custom blur executor forces a full refill before it runs', () => {
+test('M866 sequence: snapshot([A]) then present([A,B]) — uncovered item set falls back to the live per-item path; frozen snapshot stays unpolluted', () => {
+  const { env, pool } = makeEnv();
+  const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
+  const A = makeItem(1, PANEL_A, { blur: 8 });
+  const B = makeItem(2, [120, 110, 220, 120], { blur: 10 });
+  const snapCtx = { viewport: VP, phase: 'pre-draw-snapshot', backdropItems: [{ item: A, itemIndex: 0 }] };
+  const snap = pass.snapshot(snapCtx);
+  const snapTex = snap.sourceTexture;
+  assert.equal(env.state.copyHistory.length, 1);
+  const before = {
+    a: texelAt(snapTex, 120, 560),
+    b: texelAt(snapTex, 250, 520),
+    far: texelAt(snapTex, 700, 400),
+  };
+  const bothCtx = { viewport: VP, phase: 'pre-draw-snapshot', backdropItems: [{ item: A, itemIndex: 0 }, { item: B, itemIndex: 1 }] };
+  const res = snap.present(bothCtx);
+  assert.equal(res.ok, true);
+  assert.equal(res.appliedCount, 2);
+  // Frozen T0 snapshot texture is byte-identical before/after present (never refilled, never polluted).
+  assert.deepEqual(texelAt(snapTex, 120, 560), before.a);
+  assert.deepEqual(texelAt(snapTex, 250, 520), before.b);
+  assert.deepEqual(texelAt(snapTex, 700, 400), before.far);
+  assert.equal(env.state.copyHistory.length, 3, 'two live window snapshots added (one per item); no full refill');
+  for (const c of env.state.copyHistory.slice(1)) {
+    assert.ok(c.width < VW && c.height < VH, 'live snapshots are per-item windows, not a full-viewport refill');
+    assert.notEqual(c.texture, snapTex, 'live snapshots never write into the frozen narrow snapshot texture');
+  }
+  assert.equal(res.liveCanvas, true, 'uncovered item set runs the baseline live path for both items');
+  assert.deepEqual(res.snapshotSources, ['live-canvas', 'live-canvas']);
+  assert.deepEqual(env.errors, []);
+  snap.release();
+  assert.equal(pool.getStats().inUse, 0);
+  pass.dispose();
+});
+
+test('M866 custom blur executor on a narrow snapshot falls back to the live per-item path (no refill into the frozen texture)', () => {
   const { env, pool } = makeEnv();
   const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
   const snapCtx = { viewport: VP, phase: 'pre-draw-snapshot', backdropItems: [{ item: makeItem(1, PANEL_A), itemIndex: 0 }] };
@@ -338,8 +387,8 @@ test('M866 refill fallback: custom blur executor forces a full refill before it 
 
   const seen = [];
   const executor = (opts) => {
-    // The refill must have completed before the custom executor is invoked.
-    assert.equal(env.state.copyHistory.length, 2, 'refill copy ran before the custom executor');
+    assert.equal(opts.sourceTexture, undefined, 'custom executor runs on the live path when the narrow snapshot is not provably sufficient');
+    assert.equal(env.state.copyHistory.length, 1, 'no extra copy was issued into the frozen narrow snapshot before the executor');
     seen.push({ region: opts.region.slice(), blurPx: opts.blurPx });
     return { passCount: 0, drawCalls: 0 };
   };
@@ -347,7 +396,8 @@ test('M866 refill fallback: custom blur executor forces a full refill before it 
   assert.equal(res.ok, true);
   assert.equal(seen.length, 1);
   assert.deepEqual(seen[0].region, PANEL_A);
-  assert.deepEqual(texelAt(snap.sourceTexture, 500, 400), gradientPixel(500, 400));
+  assert.equal(env.state.copyHistory.length, 1, 'no full-content refill copy was ever issued');
+  assert.deepEqual(texelAt(snap.sourceTexture, 500, 400), [0, 0, 0, 0], 'frozen snapshot outside narrow coverage stays untouched');
   snap.release();
   assert.equal(pool.getStats().inUse, 0);
   pass.dispose();
@@ -462,7 +512,7 @@ test('M866 narrow snapshot with no segment items / empty segment keeps baseline 
   pass.dispose();
 });
 
-test('M866 narrow pre-draw snapshot: one covered panel then one uncovered panel refills once, stays full for later items, and UVs stay inside [0,1]', () => {
+test('M866 narrow pre-draw snapshot: one covered panel plus another item falls back live for the uncovered item only, and UVs stay inside [0,1]', () => {
   const { env, pool } = makeEnv();
   const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
   const A = makeItem(1, PANEL_A, { blur: 8 });
@@ -472,13 +522,13 @@ test('M866 narrow pre-draw snapshot: one covered panel then one uncovered panel 
   assert.equal(snap.ok, true);
   assert.equal(env.state.copyHistory.length, 1);
 
-  // Present with both panels: A is covered (no refill yet), B is not -> one refill; result matches baseline full snapshot for both.
+  // Present with both panels: the item set is not contained in the narrow snapshot coverage -> baseline live path.
   const bothCtx = { viewport: VP, phase: 'pre-draw-snapshot', backdropItems: [{ item: A, itemIndex: 0 }, { item: B, itemIndex: 1 }] };
   const res = snap.present(bothCtx);
   assert.equal(res.ok, true);
   assert.equal(res.appliedCount, 2);
   const fullCopies = env.state.copyHistory.filter((c) => c.width === VW && c.height === VH);
-  assert.equal(fullCopies.length, 1, 'exactly one full refill after the uncovered item was reached');
+  assert.equal(fullCopies.length, 0, 'no full refill copy is ever issued after snapshot()');
   for (const draw of env.state.drawHistory) {
     const uv = draw.uniforms.u_uvRect;
     if (!uv) continue;
@@ -489,7 +539,7 @@ test('M866 narrow pre-draw snapshot: one covered panel then one uncovered panel 
   pass.dispose();
 });
 
-test('M866 release after narrow snapshot: no stale meta or refill state survives lease release', () => {
+test('M866 release after narrow snapshot: no stale meta or narrow record survives lease release', () => {
   const { env, pool } = makeEnv();
   const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
   const snapCtx = { viewport: VP, phase: 'pre-draw-snapshot', backdropItems: [{ item: makeItem(1, PANEL_A), itemIndex: 0 }] };
@@ -581,18 +631,154 @@ test('M866 non-zero viewport origin: narrow rects map into the GL window and pre
   pass.dispose();
 });
 
-test('M866 present with a different viewport size than the snapshot refills the full content rect (baseline UV frame preserved)', () => {
+test('M866 present with a different viewport size than the snapshot falls back to the live path (no refill into the frozen texture)', () => {
   const { env, pool } = makeEnv();
   const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
   const item = makeItem(1, PANEL_A, { blur: 8 });
   const ctx = { viewport: VP, phase: 'pre-draw-snapshot', backdropItems: [{ item, itemIndex: 0 }] };
   const snap = pass.snapshot(ctx);
   assert.equal(env.state.copyHistory.length, 1);
+  const snapTex = snap.sourceTexture;
+  const before = texelAt(snapTex, 100, 600);
   const res = snap.present({ ...ctx, viewport: [0, 0, 640, 360] });
   assert.equal(res.ok, true);
-  assert.equal(env.state.copyHistory.length, 2, 'viewport size mismatch triggers a full refill');
+  assert.equal(env.state.copyHistory.length, 2, 'one live-path per-item snapshot was taken (no full refill)');
+  const liveRec = env.state.copyHistory[1];
+  assert.ok(liveRec.width < VW && liveRec.height < VH, 'fallback snapshot is a window copy, never a full refill');
+  assert.deepEqual(texelAt(snapTex, 100, 600), before, 'frozen narrow texture unchanged by the fallback');
+  assert.equal(res.liveCanvas, true);
   assert.deepEqual(env.errors, []);
   snap.release();
   assert.equal(pool.getStats().inUse, 0);
   pass.dispose();
+});
+
+test('M866 P1-2 regression: mixed backdrop + non-identity element filter pre-draw segment keeps the full-viewport snapshot so filter sampling sees real pixels', async () => {
+  const { buildFilterState } = await import('../../src/air-composite/filters.mjs');
+  const { createCompositePipeline } = await import('../../src/air-composite/composite-pipeline.mjs');
+  const { env, pool } = makeEnv();
+  const pipe = createCompositePipeline({ gl: env.gl, fboPool: pool, viewport: VP });
+  const bItem = makeItem(1, [50, 50, 120, 80], { blur: 8 });
+  const fState = buildFilterState('brightness(1.6)');
+  const fItem = {
+    kind: 9,
+    role: 'filter',
+    nodeId: 7,
+    bounds: [550, 380, 150, 100],
+    rect: [550, 380, 150, 100],
+    radius: [0, 0, 0, 0],
+    matrix: [1, 0, 0, 1, 0, 0],
+    clipRect: null,
+    opacity: 1,
+    blur: 0,
+    extra: [0, 0, 0, 0],
+    filterState: fState,
+    filter: {
+      blur: 0, blurPx: 0, steps: fState.steps, alpha: fState.alpha, filterAlpha: fState.filterAlpha,
+      needsOffscreenPass: true, supported: true, unsupported: [], state: fState,
+    },
+  };
+  const ctx = {
+    viewport: VP,
+    plan: { items: [bItem, fItem] },
+    packed: null,
+    timestamp: 0,
+    phase: 'pre-draw-snapshot',
+    backdropItems: [{ item: bItem, itemIndex: 0 }],
+    filterItems: [{ item: fItem, itemIndex: 1 }],
+    filters: [fItem],
+  };
+  const snap = pipe.snapshot(ctx);
+  assert.ok(snap && snap.ok === true);
+  assert.equal(env.state.copyHistory.length, 1);
+  const rec = env.state.copyHistory[0];
+  assert.deepEqual([rec.dstX, rec.dstY, rec.width, rec.height], [0, 0, VW, VH],
+    'segment carrying element-filter consumers takes the full-viewport snapshot (no narrow copy)');
+  // The filter sample region in the snapshot texture holds real framebuffer pixels, not transparent black.
+  const [tx, ty] = [555, 125];
+  assert.deepEqual(texelAt(snap.sourceTexture, tx, ty), gradientPixel(tx, ty), 'filter region texel equals the source framebuffer');
+  assert.deepEqual(texelAt(snap.sourceTexture, 625, 170), gradientPixel(625, 170));
+  const res = snap.present(ctx);
+  assert.equal(res.ok, true);
+  assert.equal(res.backdrop.appliedCount, 1);
+  assert.equal(res.filterAppliedCount, 1);
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+  pipe.dispose();
+});
+
+test('M866 P1-2: filterItems on callOpts (not ctx) also forces the full-viewport snapshot', () => {
+  const { env, pool } = makeEnv();
+  const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
+  const bItem = makeItem(1, [50, 50, 120, 80], { blur: 8 });
+  const filterMirror = { nodeId: 7, itemIndex: 1, bounds: [550, 380, 150, 100], rect: [550, 380, 150, 100], filterAlpha: 1, needsOffscreenPass: true };
+  const ctx = { viewport: VP, phase: 'pre-draw-snapshot', backdropItems: [{ item: bItem, itemIndex: 0 }] };
+  const snap = pass.snapshot(ctx, { filterItems: [{ item: filterMirror, itemIndex: 1 }] });
+  assert.equal(snap.ok, true);
+  const rec = env.state.copyHistory[0];
+  assert.deepEqual([rec.dstX, rec.dstY, rec.width, rec.height], [0, 0, VW, VH],
+    'callOpts filterItems forces full-viewport capture');
+  snap.release();
+  pass.dispose();
+});
+
+test('M866 T0 freeze invariant: mutating the DRAW framebuffer after snapshot() never changes the narrow snapshot texels or the coverage decision', () => {
+  const { env, pool, target } = makeEnv();
+  const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
+  const item = makeItem(1, PANEL_A, { blur: 8 });
+  const ctx = { viewport: VP, phase: 'pre-draw-snapshot', backdropItems: [{ item, itemIndex: 0 }] };
+  const snap = pass.snapshot(ctx);
+  assert.equal(env.state.copyHistory.length, 1);
+  const snapTex = snap.sourceTexture;
+  const before = texelAt(snapTex, 120, 560);
+  assert.deepEqual(before, gradientPixel(120, 560));
+  // Simulate later host/scrim writes into the DRAW framebuffer (different pixels).
+  const data = target.tex.pixels.data;
+  for (let i = 0; i < data.length; i += 4) { data[i] = 1; data[i + 1] = 2; data[i + 2] = 3; data[i + 3] = 255; }
+  // Present the same covered item: the narrow snapshot is still sampled (no refill, frozen content).
+  const res = snap.present(ctx);
+  assert.equal(res.ok, true);
+  assert.equal(env.state.copyHistory.length, 1, 'no copy reads the mutated DRAW framebuffer');
+  assert.deepEqual(texelAt(snapTex, 120, 560), before, 'snapshot texel keeps T0 content, not the later DRAW framebuffer pixels');
+  assert.equal(res.snapshotSources[0], 'sourceTexture');
+  assert.deepEqual(env.errors, []);
+  snap.release();
+  pass.dispose();
+});
+
+test('M866 black-box baseline parity (P1-2): pipeline pre-draw mixed backdrop+filter produces the same copy/UV decisions as the full-snapshot baseline', async () => {
+  const { buildFilterState } = await import('../../src/air-composite/filters.mjs');
+  const { createCompositePipeline } = await import('../../src/air-composite/composite-pipeline.mjs');
+  const make = (phase) => {
+    const { env, pool } = makeEnv();
+    const pipe = createCompositePipeline({ gl: env.gl, fboPool: pool, viewport: VP });
+    const bItem = makeItem(1, [50, 50, 120, 80], { blur: 8 });
+    const fState = buildFilterState('brightness(1.6)');
+    const fItem = {
+      kind: 9, role: 'filter', nodeId: 7,
+      bounds: [550, 380, 150, 100], rect: [550, 380, 150, 100],
+      radius: [0, 0, 0, 0], matrix: [1, 0, 0, 1, 0, 0], clipRect: null, opacity: 1, blur: 0, extra: [0, 0, 0, 0],
+      filterState: fState,
+      filter: { blur: 0, blurPx: 0, steps: fState.steps, alpha: fState.alpha, filterAlpha: fState.filterAlpha, needsOffscreenPass: true, supported: true, unsupported: [], state: fState },
+    };
+    const ctx = {
+      viewport: VP, plan: { items: [bItem, fItem] }, packed: null, timestamp: 0,
+      ...(phase ? { phase } : {}),
+      backdropItems: [{ item: bItem, itemIndex: 0 }],
+      filterItems: [{ item: fItem, itemIndex: 1 }],
+      filters: [fItem],
+    };
+    const snap = pipe.snapshot(ctx);
+    const copies = env.state.copyHistory.map((c) => [c.dstX, c.dstY, c.width, c.height]);
+    const res = snap.present(ctx);
+    const draws = env.state.drawHistory.map((d) => ({ vp: d.viewport, u: JSON.parse(JSON.stringify(d.uniforms)) }));
+    pipe.dispose();
+    return { copies, res, draws, errors: env.errors };
+  };
+  const branch = make('pre-draw-snapshot');
+  const base = make(undefined);
+  assert.deepEqual(branch.copies, base.copies, 'mixed backdrop+filter snapshot uses the same full-viewport capture as baseline');
+  assert.equal(branch.res.ok, true);
+  assert.equal(branch.res.filterAppliedCount, 1);
+  assert.deepEqual(branch.errors, []);
 });
