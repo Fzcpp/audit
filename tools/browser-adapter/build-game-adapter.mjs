@@ -25,6 +25,7 @@
 // 失败非零退出，stderr 输出中文原因。产物不含构建时间，逐字节可复现。
 
 import crypto from 'node:crypto';
+import { brotliCompressSync, constants as ZLIB_CONSTANTS } from 'node:zlib';
 import { bundleEngine } from '../wx-build/engine-bundle.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -91,7 +92,13 @@ function adapterModuleGraphHash(entryAbs, engineDirAbs) {
   return hash.digest('hex');
 }
 
-function buildBrowserAdapterBundleCode(engineDirAbs) {
+function compressBundleBrotli(code) {
+  return brotliCompressSync(Buffer.from(code, 'utf8'), {
+    params: { [ZLIB_CONSTANTS.BROTLI_PARAM_QUALITY]: 11 },
+  });
+}
+
+function buildBrowserAdapterBundleArtifacts(engineDirAbs) {
   const entryAbs = path.resolve(engineDirAbs, ...ADAPTER_RUNTIME_REL.split('/'));
   const memoKey = adapterModuleGraphHash(entryAbs, engineDirAbs);
   const hit = ADAPTER_BUNDLE_MEMO.get(memoKey);
@@ -113,9 +120,10 @@ function buildBrowserAdapterBundleCode(engineDirAbs) {
     'export const bootAirAdapter = __airAdapterNs.bootAirAdapter;',
     '',
   ].join('\n');
+  const artifacts = { code, brotli: compressBundleBrotli(code) };
   if (ADAPTER_BUNDLE_MEMO.size >= 8) ADAPTER_BUNDLE_MEMO.delete(ADAPTER_BUNDLE_MEMO.keys().next().value);
-  ADAPTER_BUNDLE_MEMO.set(memoKey, code);
-  return code;
+  ADAPTER_BUNDLE_MEMO.set(memoKey, artifacts);
+  return artifacts;
 }
 export const ADAPTER_SCHEMA_LITERAL = 'audit-air1-adapter/1';
 export const ADAPTER_KIND_LITERAL = 'air1-webgl2';
@@ -1032,6 +1040,34 @@ function collectSiteHostBackgroundCssText(siteDir) {
   return cssChunks.concat(inlineStyleChunks).join('\n');
 }
 
+const BROWSER_BROTLI_SUPPORT_JS = `(function(){if(typeof DecompressionStream!=="function")return false;try{var ds=new DecompressionStream("brotli");try{if(ds&&ds.readable&&typeof ds.readable.cancel==="function")ds.readable.cancel()["catch"](function(){});}catch(e){}return true;}catch(e){return false;}})()`;
+const BROWSER_BR_RESPONSE_BODY_JS = `(function(r){if(r.headers&&typeof r.headers.get==="function"){var ce=String(r.headers.get("content-encoding")||"").toLowerCase();if(ce.indexOf("br")!==-1)return r;}return r.body?new Response(r.body.pipeThrough(new DecompressionStream("brotli"))):r;})`;
+
+function renderWasmPrefetchScript() {
+  const plainRel = `${ENGINE_BASE}${CORE_WASM_REL_PATH}`;
+  const brRel = `${ENGINE_BASE}${CORE_WASM_BR_REL_PATH}`;
+  return `(function(){try{if(typeof fetch!=="function"||typeof location==="undefined")return;`
+    + `var b=(typeof document!=="undefined"&&document.baseURI)||location.href;`
+    + `var u=new URL("${plainRel}",b).href,bu=new URL("${brRel}",b).href;`
+    + `var ok=function(buf){if(!buf||typeof buf.byteLength!=="number"||buf.byteLength<8)return null;var v=new Uint8Array(buf,0,4);return v[0]===0&&v[1]===0x61&&v[2]===0x73&&v[3]===0x6d?buf:null;};`
+    + `var pf=function(){return fetch(u,{credentials:"same-origin"}).then(function(r){return r&&r.ok?r.arrayBuffer():null;}).then(ok).catch(function(){return null;});};`
+    + `var p=${BROWSER_BROTLI_SUPPORT_JS}?fetch(bu,{credentials:"same-origin"}).then(function(r){if(!r||!r.ok)return null;`
+    + `return ${BROWSER_BR_RESPONSE_BODY_JS}(r).arrayBuffer().then(function(buf){return ok(buf);});}).then(function(buf){return buf||pf();},function(){return pf();}):pf();`
+    + `window.__auditWasmPre={url:u,promise:p,consumed:false};}catch(e){}})();`;
+}
+
+function renderModuleLoaderScript(runtimeRel, configJson) {
+  const plainBundleRel = `${ENGINE_BASE}${runtimeRel}`;
+  const brBundleRel = `${ENGINE_BASE}${runtimeRel}.br`;
+  return [
+    `var bootModUrlPlain="${plainBundleRel}",bootModUrlBr="${brBundleRel}";`,
+    'async function decodeBrotliBundle(u){var r=await fetch(u,{credentials:"same-origin"});if(!r||!r.ok)throw new Error("bundle br http "+(r&&r.status));var res=await ' + BROWSER_BR_RESPONSE_BODY_JS + '(r).text();if(!res||res.length<100)throw new Error("bundle br too small");return res;}',
+    'async function loadBrotliModule(u){var res=await decodeBrotliBundle(u);var blobUrl=URL.createObjectURL(new Blob([res],{type:"text/javascript"}));try{return await import(blobUrl);}finally{URL.revokeObjectURL(blobUrl);}}',
+    'async function loadAirAdapterModule(){var mod=null;try{if(' + BROWSER_BROTLI_SUPPORT_JS + '){mod=await loadBrotliModule(bootModUrlBr);}}catch(e){mod=null;}if(!mod||typeof mod.bootAirAdapter!=="function"){mod=await import(bootModUrlPlain);}return mod;}',
+    `(async function(){try{var mod=await loadAirAdapterModule();await mod.bootAirAdapter(${configJson});}catch(e){var a=window.__auditAdapter;if(!a){a={schema:"${ADAPTER_SCHEMA_LITERAL}",kind:"${ADAPTER_KIND_LITERAL}",ready:false,renderedText:[],error:null};window.__auditAdapter=a;}a.ready=false;a.error={name:(e&&e.name)||"Error",code:(e&&e.code!=null?String(e.code):null),message:String((e&&e.message)||e).slice(0,2000)};}})();`,
+  ].join('\n');
+}
+
 /**
  * 渲染 AIR1 浏览器宿主页。所有资源 URL 均为相对宿主页路径，不含绝对 `/src`；
  * 真实 DOM 只有宿主脚本；唯一可见画布由引擎 BrowserHost 创建为 `#air-canvas`。
@@ -1054,12 +1090,11 @@ export function renderGameIndexHtml({ title, scene, backgroundColor = HOST_BODY_
     '<body>',
     '<script>',
     `window.__auditAdapter = { schema: "${ADAPTER_SCHEMA_LITERAL}", kind: "${ADAPTER_KIND_LITERAL}", ready: false, renderedText: [], error: null };`,
-    `(function(){try{if(typeof fetch!=="function"||typeof location==="undefined")return;var b=(typeof document!=="undefined"&&document.baseURI)||location.href;var u=new URL("${ENGINE_BASE}${CORE_WASM_REL_PATH}",b).href;var p=fetch(u,{credentials:"same-origin"}).then(function(r){return r&&r.ok?r.arrayBuffer():null;}).then(function(buf){if(!buf||typeof buf.byteLength!=="number"||buf.byteLength<8)return null;var v=new Uint8Array(buf,0,4);return v[0]===0&&v[1]===0x61&&v[2]===0x73&&v[3]===0x6d?buf:null;}).catch(function(){return null;});window.__auditWasmPre={url:u,promise:p,consumed:false};}catch(e){}})();`,
+    renderWasmPrefetchScript(),
     "(function(){var d=document.documentElement;d.setAttribute(\"data-air-boot\",\"1\");var s=document.createElement(\"style\");s.setAttribute(\"data-air-boot\",\"1\");s.textContent=\"html[data-air-boot] body::after{content:'Audit 引擎启动中，请稍候…';position:fixed;left:0;top:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;color:#e8eef8;font:600 18px/1.6 system-ui,sans-serif;letter-spacing:.06em;pointer-events:none;z-index:2147483647}\";document.head.appendChild(s);var tk=0;var tm=setInterval(function(){tk++;var a=window.__auditAdapter;var cv=document.getElementById(\"air-canvas\");var dr=window.__audit;var painted=!!(cv&&dr&&((dr.frameCount|0)>0||(dr.drawnBoxes|0)>0));if(painted||tk>=600||(a&&(a.error!==null&&a.error!==undefined))){clearInterval(tm);d.removeAttribute(\"data-air-boot\");if(s.parentNode)s.parentNode.removeChild(s);}},80);})();",
     '</script>',
     '<script type="module">',
-    `import { bootAirAdapter } from "../__engine/${runtimeRel}";`,
-    `bootAirAdapter(${configJson});`,
+    renderModuleLoaderScript(runtimeRel, configJson),
     '</script>',
     '</body>',
     '</html>',
@@ -1219,7 +1254,9 @@ function buildGameAdapterInternal({
     outRoot: outRootAbs,
   });
   const engineOutAbs = path.join(outRootAbs, ENGINE_DIR_NAME);
-  fs.writeFileSync(path.join(engineOutAbs, ADAPTER_BUNDLE_REL), buildBrowserAdapterBundleCode(engineOutAbs), 'utf8');
+  const bundleArtifacts = buildBrowserAdapterBundleArtifacts(engineOutAbs);
+  fs.writeFileSync(path.join(engineOutAbs, ADAPTER_BUNDLE_REL), bundleArtifacts.code, 'utf8');
+  fs.writeFileSync(path.join(engineOutAbs, `${ADAPTER_BUNDLE_REL}.br`), bundleArtifacts.brotli);
 
   const gameOut = path.join(outRootAbs, gameId);
   // 2) 整目录重建自己登记的 <id> 子目录，绝不动 out-root 下其它游戏。
