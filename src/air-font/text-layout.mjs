@@ -560,6 +560,104 @@ const ITEM_PLAN_MAX_TEXT_LENGTH = 65536;
 const ITEM_PLAN_CACHE_CHAR_BUDGET = 262144;
 const itemPlanCaches = [new Map(), new Map()]; // [0] trim-edge modes, [1] pre/pre-wrap
 const itemPlanCacheChars = [0, 0];
+
+// Bounded cross-pass memo of text-layout kernel OUTPUTS (measure / break
+// opportunities). A miss calls the exact same wasm export; a hit returns a
+// fresh copy of the cached kernel result, so caller mutations cannot poison
+// the cache. Keyed by the full normalized argument set (font identity, text,
+// and every option staged into the kernel call).
+const KERNEL_MEMO_CACHE_LIMIT = 4096;
+const KERNEL_MEMO_MAX_TEXT_LENGTH = 4096;
+const KERNEL_MEMO_CACHE_CHAR_BUDGET = 262144;
+const kernelMemoResets = new Set();
+const kernelMemoCaches = new Set();
+const F32_MEMO_VIEW = new DataView(new ArrayBuffer(4));
+
+function f32MemoBits(value) {
+  F32_MEMO_VIEW.setFloat32(0, value, true);
+  return F32_MEMO_VIEW.getInt32(0, true);
+}
+
+function createKernelMemoCache() {
+  const cache = new Map();
+  let chars = 0;
+  const reset = () => {
+    cache.clear();
+    chars = 0;
+  };
+  kernelMemoResets.add(reset);
+  const handle = {
+    get(key) {
+      const entry = cache.get(key);
+      if (entry === undefined) return undefined;
+      cache.delete(key);
+      cache.set(key, entry);
+      return entry.value;
+    },
+    set(key, value, textLength) {
+      const length = Number.isFinite(textLength) && textLength > 0 ? Math.floor(textLength) : 0;
+      if (length > KERNEL_MEMO_CACHE_CHAR_BUDGET) return;
+      const existing = cache.get(key);
+      if (existing !== undefined) {
+        chars -= existing.chars;
+        cache.delete(key);
+      }
+      while (cache.size > 0 && (cache.size >= KERNEL_MEMO_CACHE_LIMIT || chars + length > KERNEL_MEMO_CACHE_CHAR_BUDGET)) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = cache.get(oldestKey);
+        cache.delete(oldestKey);
+        chars -= oldest.chars;
+      }
+      cache.set(key, { value, chars: length });
+      chars += length;
+    },
+    reset,
+    unregister() {
+      kernelMemoResets.delete(reset);
+      kernelMemoCaches.delete(handle);
+      reset();
+    },
+    get size() {
+      return cache.size;
+    },
+    get chars() {
+      return chars;
+    },
+  };
+  kernelMemoCaches.add(handle);
+  return handle;
+}
+
+function cloneKernelMeasureResult(result) {
+  return { ...result, advances: result.advances.slice() };
+}
+
+/**
+ * Drop every bounded memo cache in this module: the structural item-plan
+ * caches and every live text-layout kernel facade's measure /
+ * breakOpportunities output memo.
+ */
+export function clearTextLayoutMemoCaches() {
+  for (let slot = 0; slot < itemPlanCaches.length; slot += 1) {
+    itemPlanCaches[slot].clear();
+    itemPlanCacheChars[slot] = 0;
+  }
+  for (const reset of kernelMemoResets) reset();
+}
+
+/**
+ * Diagnostics for the bounded text-layout memo caches: live facade reset hooks
+ * and cache handles (must return to zero once every facade is disposed) plus
+ * the item-plan char accounting.
+ */
+export function getTextLayoutMemoCacheStats() {
+  return {
+    kernelResets: kernelMemoResets.size,
+    kernelCaches: kernelMemoCaches.size,
+    itemPlanChars: itemPlanCacheChars[0] + itemPlanCacheChars[1],
+  };
+}
 const SAME_CLUSTER_DESC = { value: undefined, enumerable: false, writable: false, configurable: false };
 
 function computeItemPlan(normalizedText, preserveSpaces) {
@@ -3173,6 +3271,12 @@ export function createTextLayoutKernel(source, options = {}) {
     fontAssetId = explicitFontIdRaw >>> 0;
   }
 
+  // Facade-scoped memo caches are created only after every constructor check
+  // above has passed, so a rejected construction never leaves reset hooks in
+  // the module-level registry.
+  const measureMemo = createKernelMemoCache();
+  const breakMemo = createKernelMemoCache();
+
   // ---- Kernel-backed operations --------------------------------------------
 
   function kernelClusterBoundaries(text) {
@@ -3225,6 +3329,9 @@ export function createTextLayoutKernel(source, options = {}) {
       preserveSpaces = false;
     }
     const str = text == null ? '' : String(text);
+    const memoKey = `${handle}|${assetId}|${preserveSpaces ? 1 : 0}|${str.length}:${str}`;
+    const cached = str.length <= KERNEL_MEMO_MAX_TEXT_LENGTH ? breakMemo.get(memoKey) : undefined;
+    if (cached !== undefined) return cached.slice();
     const bytes = encodeKernelUtf8(str);
     let outCap = Math.max(1, kernelScalarCount(str));
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -3242,7 +3349,11 @@ export function createTextLayoutKernel(source, options = {}) {
         throw kernelStatusError('air_layout_text_break_opportunities', status, { fontAssetId: assetId });
       }
       const reported = readSlotU32(countPtr);
-      if (reported <= outCap) return readSlotU32List(outPtr, reported);
+      if (reported <= outCap) {
+        const opportunities = readSlotU32List(outPtr, reported);
+        if (str.length <= KERNEL_MEMO_MAX_TEXT_LENGTH) breakMemo.set(memoKey, opportunities.slice(), str.length);
+        return opportunities;
+      }
       outCap = reported;
     }
     throw textLayoutKernelError(
@@ -3381,6 +3492,9 @@ export function createTextLayoutKernel(source, options = {}) {
     if (tabularNumeric) flags |= TEXT_LAYOUT_KERNEL_ABI.FLAG_TABULAR_NUMERIC;
 
     const str = text == null ? '' : String(text);
+    const memoKey = `${handle}|${assetId}|${f32MemoBits(fontSizePx)}|${f32MemoBits(letterSpacing)}|${f32MemoBits(wordSpacing)}|${f32MemoBits(lineHeightPx)}|${whiteSpaceCode}|${tabSizeRaw}|${flags}|${str.length}:${str}`;
+    const cached = str.length <= KERNEL_MEMO_MAX_TEXT_LENGTH ? measureMemo.get(memoKey) : undefined;
+    if (cached !== undefined) return cloneKernelMeasureResult(cached);
     const bytes = encodeKernelUtf8(str);
     let advancesCap = Math.max(1, kernelScalarCount(str) + 8);
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -3421,7 +3535,7 @@ export function createTextLayoutKernel(source, options = {}) {
       const rawLineAscent = view.getFloat32(metricsPtr + 12, true);
       const rawLineBoxHeight = view.getFloat32(metricsPtr + 16, true);
       const rawXHeight = view.getFloat32(metricsPtr + 20, true);
-      return {
+      const result = {
         advances,
         ascent,
         descent,
@@ -3430,6 +3544,8 @@ export function createTextLayoutKernel(source, options = {}) {
         lineBoxHeight: Number.isNaN(rawLineBoxHeight) ? null : rawLineBoxHeight,
         xHeight: Number.isNaN(rawXHeight) ? null : rawXHeight,
       };
+      if (str.length <= KERNEL_MEMO_MAX_TEXT_LENGTH) measureMemo.set(memoKey, cloneKernelMeasureResult(result), str.length);
+      return result;
     }
     throw textLayoutKernelError(
       'air_layout_text_measure reported more advances than its output buffer could hold',
@@ -3440,6 +3556,8 @@ export function createTextLayoutKernel(source, options = {}) {
   function dispose() {
     if (disposed) return;
     disposed = true;
+    measureMemo.unregister();
+    breakMemo.unregister();
     if (ownsSession && handle && fnSessionFree) {
       try {
         fnSessionFree(handle);
