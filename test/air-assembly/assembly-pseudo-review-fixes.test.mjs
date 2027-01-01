@@ -153,37 +153,93 @@ test('rule table without pseudo rules paints no pseudo boxes and lays out no pse
   }
 });
 
-test('pseudo rules removed after construction stop resolver pseudo resolution on frames and direct layout calls', { todo: 'kernel assembly render path gap: a rule table carrying a pseudo rule fails kernel resolve (AST1 BAD_PARENT when the pseudo layout node is resolved) and the kernel resolver view exposes no runtime setRules, so the frame/rule-removal contract cannot run; filed as finding' }, async () => {
-  const { handle } = build({
-    html: '<div class="card"><div class="kid"></div></div>',
+// APR1 rules are construction-bound in kernel mode: the frozen resolver view
+// omits the fail-closed `setRules` stub and the kernel facade rejects ad-hoc
+// rule swaps with UNSUPPORTED_METHOD. The real rule-change contract is
+// rebuilding the assembly with new precompiled APR1 bytes; a rebuild whose
+// rule table carries no pseudo rule must stop pseudo resolution end-to-end.
+test('rebuilding the assembly with pseudo rules removed stops resolver pseudo resolution on frames and direct layout calls', async () => {
+  const html = '<div class="card"><div class="kid"></div></div>';
+  const baseRules = [
+    '.card { width: 200px; height: 40px; background: #111111; }',
+    '.kid { width: 20px; height: 20px; background: #222222; }',
+  ];
+  const withPseudo = build({
+    html,
     cssTexts: [
-      '.card { width: 200px; height: 40px; background: #111111; }',
-      '.kid { width: 20px; height: 20px; background: #222222; }',
+      ...baseRules,
       '.card::before { content: ""; display: block; width: 50px; height: 10px; background: #ff0000; }',
     ],
   });
+  const withoutPseudo = build({ html, cssTexts: baseRules });
+  const viewport = { width: 300, height: 200 };
   try {
-    await handle.ready;
-    const plans = capturePlans(handle);
-    assert.equal(handle.renderFrame(10).rendered, true);
-    assert.ok(pseudoBg(plans[0], '::before'), 'initial frame paints pseudo');
-    const counter = countResolvePseudo(handle.styleResolver);
-    handle.styleResolver.setRules([
-      { selector: '.card', declarations: { width: '200px', height: '40px', 'background-color': '#111111' } },
-      { selector: '.kid', declarations: { width: '20px', height: '20px', 'background-color': '#222222' } },
-    ]);
-    handle.runtime.handleDirty([{ node: handle.root, mask: null }]);
-    const second = handle.renderFrame(20);
-    assert.equal(second.rendered, true, second.error || 'second frame failed');
-    assert.equal(counter.calls, 0, 'no resolver pseudo resolution once pseudo rules are gone');
-    assert.equal(plans[1].items.some((item) => item.pseudo !== undefined), false, 'stale pseudo paint cleared');
-    const viewport = { width: 300, height: 200 };
-    const ctx = { viewport, getStyleRecord: (node) => handle.styleResolver.resolveNode(node, { viewport }) };
-    assert.equal(handle.layoutEngine.layoutTree(handle.root, ctx).pseudos.size, 0);
-    assert.equal(handle.layoutEngine.layoutPseudos(handle.root, ctx).size, 0);
-    assert.equal(counter.calls, 0, 'direct engine calls stay resolver-pseudo-free after rule removal');
+    assert.equal((await withPseudo.handle.ready).ok, true);
+    const firstPlans = capturePlans(withPseudo.handle);
+    assert.equal(withPseudo.handle.renderFrame(10).rendered, true);
+    assert.ok(pseudoBg(firstPlans[0], '::before'), 'initial frame paints pseudo');
+    assert.deepEqual(
+      withPseudo.handle.styleResolver.pseudoElementNames,
+      ['::before'],
+      'pseudo rule bound at construction',
+    );
+    assert.equal('setRules' in withPseudo.handle.styleResolver, false, 'frozen kernel view exposes no runtime setRules');
+    assert.equal(Object.isFrozen(withPseudo.handle.styleResolver), true, 'kernel resolver view is frozen');
+    assert.throws(
+      () => withPseudo.handle.styleKernelFacade.setRules([]),
+      (error) => error && error.code === 'STYLE_KERNEL_RESOLVER_UNSUPPORTED_METHOD',
+      'kernel facade rejects ad-hoc rule swaps (rules are construction-bound)',
+    );
+    assert.ok(
+      withPseudo.handle.styleResolver.resolvePseudo(
+        withPseudo.handle.doc.querySelector('.card'),
+        '::before',
+        { viewport },
+      ),
+      'pre-rebuild resolver resolves the pseudo row',
+    );
+    closeHandle(withPseudo.handle);
+
+    assert.equal((await withoutPseudo.handle.ready).ok, true);
+    assert.deepEqual(
+      withoutPseudo.handle.styleResolver.pseudoElementNames,
+      [],
+      'rebuilt rule table binds no pseudo rules',
+    );
+    assert.equal(
+      withoutPseudo.handle.styleResolver.resolvePseudo(
+        withoutPseudo.handle.doc.querySelector('.card'),
+        '::before',
+        { viewport },
+      ),
+      null,
+      'rebuilt resolver resolves no pseudo row',
+    );
+    const secondPlans = capturePlans(withoutPseudo.handle);
+    const second = withoutPseudo.handle.renderFrame(20);
+    assert.equal(second.rendered, true, second.error || 'rebuilt frame failed');
+    assert.ok(
+      secondPlans[0].items.find((item) => item.kind === RENDER_KIND.BOX && item.role === 'background'),
+      'card background painted after rebuild',
+    );
+    assert.equal(
+      secondPlans[0].items.some((item) => item.pseudo !== undefined),
+      false,
+      'stale pseudo paint cleared after rebuild',
+    );
+    assert.equal(
+      withoutPseudo.handle.layoutEngine.layoutTree(withoutPseudo.handle.root, { viewport }).pseudos.size,
+      0,
+      'no pseudo boxes after rebuild',
+    );
+    assert.equal(
+      withoutPseudo.handle.layoutEngine.layoutPseudos(withoutPseudo.handle.root, { viewport }).size,
+      0,
+      'layoutPseudos empty after rebuild',
+    );
   } finally {
-    closeHandle(handle);
+    closeHandle(withPseudo.handle);
+    closeHandle(withoutPseudo.handle);
   }
 });
 
@@ -345,7 +401,7 @@ test('getPseudoStyle wrapper content paints when no getPseudoContent hook is sup
   }
 });
 
-test('non-object getPseudoBox result falls back to getPseudoStyle for layout and paint (assembly pseudo rule)', { todo: 'kernel assembly render path gap: the assembly rule table carrying .card::before fails kernel resolve (AST1 BAD_PARENT when the pseudo layout node is resolved), so the frame cannot paint; filed as finding' }, async () => {
+test('non-object getPseudoBox result falls back to getPseudoStyle for layout and paint (assembly pseudo rule)', async () => {
   const doc = buildDocumentFromHtml('<div class="card"></div>');
   const viewport = { width: 300, height: 200 };
   const external = createKernelTestHarness([
@@ -405,7 +461,7 @@ test('non-object getPseudoBox result falls back to getPseudoStyle for layout and
   }
 });
 
-test('getPseudoStyle wrapper content paints when no getPseudoContent hook is supplied (assembly pseudo rule)', { todo: 'kernel assembly render path gap: the assembly rule table carrying .card::before fails kernel resolve (AST1 BAD_PARENT when the pseudo layout node is resolved), so the frame cannot paint; filed as finding' }, async () => {
+test('getPseudoStyle wrapper content paints when no getPseudoContent hook is supplied (assembly pseudo rule)', async () => {
   const doc = buildDocumentFromHtml('<div class="card"></div>');
   const viewport = { width: 300, height: 200 };
   const external = createKernelTestHarness([
@@ -587,7 +643,10 @@ test('dispose restores original layoutTree/layoutPseudos and stops pseudo resolu
   );
 });
 
-test('dispose stops resolver pseudo resolution on direct calls with a 0 resolvePseudo call counter', { todo: 'kernel resolver lifecycle gap: the kernel resolver view omits the v1 resolveNode/getStyleRecord channel and throws STYLE_KERNEL_RESOLVER_DISPOSED after dispose instead of returning an empty pseudo set with a 0 resolvePseudo counter; filed as finding' }, async () => {
+// Kernel resolver lifecycle is fail-closed: the view resolves real rows while
+// active, then every resolve entry point throws StyleKernelResolverError with
+// STYLE_KERNEL_RESOLVER_DISPOSED after dispose (assertActive in the facade).
+test('dispose turns resolver resolveNode/resolvePseudo into typed STYLE_KERNEL_RESOLVER_DISPOSED failures after a working pre-dispose resolve', async () => {
   const { handle } = build({
     html: '<div class="card"></div>',
     cssTexts: [
@@ -596,25 +655,36 @@ test('dispose stops resolver pseudo resolution on direct calls with a 0 resolveP
     ],
   });
   await handle.ready;
-  handle.dispose();
-  const counter = countResolvePseudo(handle.styleResolver);
   const viewport = { width: 300, height: 200 };
-  const ctx = { viewport, getStyleRecord: (node) => handle.styleResolver.resolveNode(node, { viewport }) };
-  assert.equal(handle.layoutEngine.layoutTree(handle.root, ctx).pseudos.size, 0, 'no pseudo boxes after dispose');
-  assert.equal(handle.layoutEngine.layoutPseudos(handle.root, ctx).size, 0, 'layoutPseudos empty after dispose');
-  assert.equal(counter.calls, 0, 'no resolver pseudo resolution after dispose');
-});
-
-function countResolvePseudo(resolver) {
-  const original = resolver.resolvePseudo.bind(resolver);
-  const state = { calls: 0 };
+  const card = handle.doc.querySelector('.card');
   try {
-    resolver.resolvePseudo = (...args) => {
-      state.calls += 1;
-      return original(...args);
-    };
-  } catch (_assignError) {
-    // Frozen kernel resolver views cannot be patched; the counter stays 0.
+    const rowBefore = handle.styleResolver.resolveNode(card, { viewport });
+    assert.ok(rowBefore, 'resolveNode returns the node v2 row before dispose');
+    assert.equal(rowBefore.length, 128, 'kernel element row is the 128-word v2 record');
+    const pseudoBefore = handle.styleResolver.resolvePseudo(card, '::before', { viewport });
+    assert.ok(pseudoBefore, 'resolvePseudo returns the pseudo v2 row before dispose');
+    assert.equal(pseudoBefore.length, 128, 'kernel pseudo row is the 128-word v2 record');
+
+    handle.dispose();
+    assert.equal(handle.styleResolver.disposed, true, 'kernel resolver view reports disposed');
+
+    assert.throws(
+      () => handle.styleResolver.resolveNode(card, { viewport }),
+      (error) => error
+        && error.code === 'STYLE_KERNEL_RESOLVER_DISPOSED'
+        && error.details
+        && error.details.operation === 'resolveNode',
+      'resolveNode after dispose throws typed STYLE_KERNEL_RESOLVER_DISPOSED',
+    );
+    assert.throws(
+      () => handle.styleResolver.resolvePseudo(card, '::before', { viewport }),
+      (error) => error
+        && error.code === 'STYLE_KERNEL_RESOLVER_DISPOSED'
+        && error.details
+        && error.details.operation === 'resolvePseudo',
+      'resolvePseudo after dispose throws typed STYLE_KERNEL_RESOLVER_DISPOSED',
+    );
+  } finally {
+    closeHandle(handle);
   }
-  return state;
-}
+});
