@@ -99,7 +99,7 @@ export function normalizePseudoElement(value) {
   if (!s) return null;
   if (s.startsWith('::')) s = s.slice(2);
   else if (s.startsWith(':')) s = s.slice(1);
-  const m = /^([A-Za-z_-][A-Za-z0-9_-]*)(?:\(([\s\S]*)\))?$/.exec(s);
+  const m = PSEUDO_ELEMENT_RE.exec(s);
   if (!m) return null;
   if (m[2] !== undefined && m[2].trim() === '') return null;
   const args = m[2] !== undefined ? `(${m[2].trim()})` : '';
@@ -119,6 +119,27 @@ const upperCache = new Map();
 const classTokenCache = new Map();
 const asciiLowerCache = new Map();
 const EMPTY_TOKENS = Object.freeze([]);
+const PSEUDO_ELEMENT_RE = /^([A-Za-z_-][A-Za-z0-9_-]*)(?:\(([\s\S]*)\))?$/;
+const HEX_DIGIT_RE = /[0-9a-fA-F]/;
+const OF_KEYWORD_RE = /^of(?![A-Za-z0-9_-])/i;
+const INTEGER_RE = /^([+-]?\d+)$/;
+const AN_PLUS_B_RE = /^([+-]?\d*)n([+-]\d+)?$/;
+const hasRelativeSeenPool = [];
+const hasChainSeenPool = [];
+// Reusable cycle-guard sets for non-recursive matcher helpers; cleared on entry.
+const descendantsSeen = new Set();
+const legendSeen = new Set();
+const disabledSeen = new Set();
+function pooledMatchSeen(pool, depth) {
+  let seen = pool[depth];
+  if (seen === undefined) {
+    seen = new Set();
+    pool[depth] = seen;
+  } else {
+    seen.clear();
+  }
+  return seen;
+}
 
 function isWs(ch) {
   return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
@@ -186,10 +207,10 @@ function readEscape(text, pos) {
   // literally. Returns { char, pos } positioned after the escape.
   if (pos + 1 >= text.length) throw new SelectorError('Dangling escape', { selector: text, position: pos });
   const next = text[pos + 1];
-  if (/[0-9a-fA-F]/.test(next)) {
+  if (HEX_DIGIT_RE.test(next)) {
     let hex = '';
     let i = pos + 1;
-    while (i < text.length && hex.length < 6 && /[0-9a-fA-F]/.test(text[i])) {
+    while (i < text.length && hex.length < 6 && HEX_DIGIT_RE.test(text[i])) {
       hex += text[i];
       i += 1;
     }
@@ -293,7 +314,7 @@ function findTopLevelOfKeyword(content) {
     else if (c === ']') depthBracket -= 1;
     else if (depthParen === 0 && depthBracket === 0) {
       const rest = content.slice(i);
-      if (/^of(?![A-Za-z0-9_-])/i.test(rest)) {
+      if (OF_KEYWORD_RE.test(rest)) {
         const before = i === 0 ? '' : content[i - 1];
         if (i === 0 || isWs(before)) return i;
       }
@@ -330,10 +351,10 @@ function parseNth(raw, source, position, depth = 0) {
   if (compact === 'odd') result = { a: 2, b: 1 };
   else if (compact === 'even') result = { a: 2, b: 0 };
   else {
-    let m = /^([+-]?\d+)$/.exec(compact);
+    let m = INTEGER_RE.exec(compact);
     if (m) result = { a: 0, b: safeInt(m[1]) };
     else {
-      m = /^([+-]?\d*)n([+-]\d+)?$/.exec(compact);
+      m = AN_PLUS_B_RE.exec(compact);
       if (m) {
         const aStr = m[1];
         let a;
@@ -1369,7 +1390,9 @@ function nextElementSibling(node) {
 function descendantsOf(node) {
   const out = [];
   const stack = [];
-  const seen = new Set([node]);
+  const seen = descendantsSeen;
+  seen.clear();
+  seen.add(node);
   const kids = childNodeList(node) || EMPTY_PARTS;
   for (let i = Math.min(kids.length, 1000000) - 1; i >= 0; i--) stack.push(kids[i]);
   while (stack.length > 0 && out.length < 100000) {
@@ -1493,7 +1516,8 @@ function matchHasRelative(relative, scope, pseudoStates, depth = 0) {
   if (anchor === '+' || anchor === '~') {
     candidates = [];
     let sib = nextElementSibling(scope);
-    const seen = new Set([scope]);
+    const seen = pooledMatchSeen(hasRelativeSeenPool, depth);
+    seen.add(scope);
     while (sib && !seen.has(sib) && candidates.length < 100000) {
       seen.add(sib);
       if (anchor === '+') candidates.push(sib, ...descendantsOf(sib));
@@ -1517,7 +1541,8 @@ function matchHasChainFrom(parts, combinators, index, node, scope, anchor, pseud
     if (anchor === '>') return parentElement(node) === scope;
     if (anchor === '+') return prevElementSibling(node) === scope;
     if (anchor === '~') {
-      const seen = new Set([node]);
+      const seen = pooledMatchSeen(hasChainSeenPool, depth);
+      seen.add(node);
       let prev = prevElementSibling(node);
       while (prev && !seen.has(prev)) {
         if (prev === scope) return true;
@@ -1526,7 +1551,8 @@ function matchHasChainFrom(parts, combinators, index, node, scope, anchor, pseud
       }
       return false;
     }
-    const seen = new Set([node]);
+    const seen = pooledMatchSeen(hasChainSeenPool, depth);
+    seen.add(node);
     let p = parentElement(node);
     while (p && !seen.has(p)) {
       if (p === scope) return true;
@@ -1541,7 +1567,8 @@ function matchHasChainFrom(parts, combinators, index, node, scope, anchor, pseud
     return p ? matchHasChainFrom(parts, combinators, index - 1, p, scope, anchor, pseudoStates, depth + 1) : false;
   }
   if (comb === ' ') {
-    const seen = new Set([node]);
+    const seen = pooledMatchSeen(hasChainSeenPool, depth);
+    seen.add(node);
     let p = parentElement(node);
     while (p && !seen.has(p)) {
       if (matchHasChainFrom(parts, combinators, index - 1, p, scope, anchor, pseudoStates, depth + 1)) return true;
@@ -1555,7 +1582,8 @@ function matchHasChainFrom(parts, combinators, index, node, scope, anchor, pseud
     return prev ? matchHasChainFrom(parts, combinators, index - 1, prev, scope, anchor, pseudoStates, depth + 1) : false;
   }
   if (comb === '~') {
-    const seen = new Set([node]);
+    const seen = pooledMatchSeen(hasChainSeenPool, depth);
+    seen.add(node);
     let prev = prevElementSibling(node);
     while (prev && !seen.has(prev)) {
       if (matchHasChainFrom(parts, combinators, index - 1, prev, scope, anchor, pseudoStates, depth + 1)) return true;
@@ -1622,7 +1650,9 @@ function tagUpper(node) {
 
 function isInFirstLegendOf(node, fieldset) {
   let par = parentNodeOf(node);
-  const seen = new Set([node]);
+  const seen = legendSeen;
+  seen.clear();
+  seen.add(node);
   while (par && par !== fieldset && !seen.has(par)) {
     seen.add(par);
     if (isElementNode(par) && tagUpper(par) === 'LEGEND' && parentNodeOf(par) === fieldset) {
@@ -1642,7 +1672,9 @@ function isEffectivelyDisabled(node, pseudoStates) {
   const tag = tagUpper(node);
   let inOptgroupScope = tag === 'OPTION';
   let cur = parentNodeOf(node);
-  const seen = new Set([node]);
+  const seen = disabledSeen;
+  seen.clear();
+  seen.add(node);
   while (cur && !seen.has(cur)) {
     seen.add(cur);
     const curTag = tagUpper(cur);
