@@ -7132,6 +7132,9 @@ export function createAirRuntime(deps) {
                 backdropBlurs: seg.backdropItems.map((b) => b.item),
                 filterItems: segFilterItems,
                 filters: segFilterItems.map((f) => f.item),
+                // M866 opt-in: pure-backdrop segments (no element filters) narrow the
+                // snapshot capture; present() below passes this same snapshotCtx.
+                ...(segFilterItems.length === 0 ? { narrowSnapshot: true } : {}),
               };
               let snapResult;
               try {
