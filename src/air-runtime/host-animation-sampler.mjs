@@ -92,7 +92,7 @@ import {
   AnimKernelAdapterError,
 } from './anim-kernel-adapter.mjs';
 import {
-  hasRunningAnimationRecord,
+  animationRecordIsRunning,
   resolveAnimationRecordsForStyle,
   resolveTransitionRecordsForStyle,
 } from './render-plan-anim-records.mjs';
@@ -269,6 +269,25 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     synthesizedRows: 0,
     fallbackBaseFlags: 0,
   };
+  // Per-frame scratch reused across sample() calls. None of it escapes the
+  // call: the returned contract closure captures only the per-frame
+  // `rowByNode` / `rowByNodeId` maps and the kernel output rows, and every
+  // scratch array is truncated at the start of a sample so a failed frame
+  // leaves no stale entries behind.
+  const viewportScratch = { width: 0, height: 0 };
+  const rowsScratch = [];
+  const kernelRowsScratch = [];
+  const nodeRowsScratch = [];
+  const nodeRowPool = [];
+  const visitStatesScratch = [];
+  const visitStatePool = [];
+  const pauseElapsedScratch = [];
+  const keyframeNamesScratch = new Set();
+  const transitionStructuredScratch = { transitions: null };
+  // Set once any frame resolves a transition record: the kernel session's
+  // persistent transition registry may then hold tracks, so the
+  // empty-transition shortcut stays off for the rest of the session.
+  let transitionRegistryLive = false;
 
   function ensureOpen() {
     if (disposed) {
@@ -330,12 +349,14 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       ? frameInput.animationPauseEntryOf
       : null;
     const viewportRaw = frameInput.viewport;
-    const viewport = isPlainRecord(viewportRaw)
-      ? {
-        width: finiteNumber(viewportRaw.width) ?? 0,
-        height: finiteNumber(viewportRaw.height) ?? 0,
-      }
-      : { width: 0, height: 0 };
+    const viewport = viewportScratch;
+    if (isPlainRecord(viewportRaw)) {
+      viewport.width = finiteNumber(viewportRaw.width) ?? 0;
+      viewport.height = finiteNumber(viewportRaw.height) ?? 0;
+    } else {
+      viewport.width = 0;
+      viewport.height = 0;
+    }
     const rootFontSize = finiteNumber(frameInput.rootFontSize) ?? 16;
 
     if (!animationSamplingActive && !transitionSamplingActive) {
@@ -423,12 +444,19 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     // Normalize visits: resolve animation/transition records with the JS
     // walker's precedence, map runtime pause elapsed into ANC1 entries and
     // synthesize an animations row when the resolver row lacks the records.
-    const rows = [];
-    const kernelRows = [];
-    const nodeRows = [];
-    const visitStates = [];
-    const pauseElapsed = [];
-    const keyframeNames = new Set();
+    const rows = rowsScratch;
+    const kernelRows = kernelRowsScratch;
+    const nodeRows = nodeRowsScratch;
+    const visitStates = visitStatesScratch;
+    const pauseElapsed = pauseElapsedScratch;
+    const keyframeNames = keyframeNamesScratch;
+    rows.length = 0;
+    kernelRows.length = 0;
+    nodeRows.length = 0;
+    visitStates.length = 0;
+    pauseElapsed.length = 0;
+    keyframeNames.clear();
+    let frameHasTransitionRecords = false;
     for (let i = 0; i < visitsRaw.length; i += 1) {
       const visit = visitsRaw[i];
       if (!isPlainRecord(visit)) {
@@ -481,7 +509,11 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
       // style.transitions / style.transitionStyle / transition shorthand.
       let transitionRecords = null;
       if (transitionSamplingActive) {
-        let transitionStructured = rowTransitions.length > 0 ? { transitions: rowTransitions } : null;
+        let transitionStructured = null;
+        if (rowTransitions.length > 0) {
+          transitionStructuredScratch.transitions = rowTransitions;
+          transitionStructured = transitionStructuredScratch;
+        }
         if (!transitionStructured && transitionStyleOf !== null) {
           try {
             transitionStructured = transitionStyleOf(visit.node, pseudo);
@@ -567,24 +599,41 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
         }
       }
 
+      if (transitionRecords !== null && transitionRecords.length > 0) frameHasTransitionRecords = true;
       rows.push(row);
       kernelRows.push(kernelRow);
-      nodeRows.push({
-        nodeId: visit.nodeId !== undefined && Number.isInteger(visit.nodeId)
-          ? visit.nodeId
-          : (visit.node && Number.isInteger(visit.node.nodeId) ? visit.node.nodeId : i + 1),
-        styleRow: i,
-        pseudo,
-      });
-      visitStates.push({
-        node: visit.node,
-        pseudo,
-        style,
-        animationRecords,
-        transitionRecords,
-        hasAnimationInput,
-        recordElapsed,
-      });
+      let nodeRow = nodeRowPool[i];
+      if (nodeRow === undefined) {
+        nodeRow = { nodeId: 0, styleRow: 0, pseudo: null };
+        nodeRowPool[i] = nodeRow;
+      }
+      nodeRow.nodeId = visit.nodeId !== undefined && Number.isInteger(visit.nodeId)
+        ? visit.nodeId
+        : (visit.node && Number.isInteger(visit.node.nodeId) ? visit.node.nodeId : i + 1);
+      nodeRow.styleRow = i;
+      nodeRow.pseudo = pseudo;
+      nodeRows.push(nodeRow);
+      let state = visitStatePool[i];
+      if (state === undefined) {
+        state = {
+          node: null,
+          pseudo: null,
+          style: null,
+          animationRecords: null,
+          transitionRecords: null,
+          hasAnimationInput: false,
+          recordElapsed: null,
+        };
+        visitStatePool[i] = state;
+      }
+      state.node = visit.node;
+      state.pseudo = pseudo;
+      state.style = style;
+      state.animationRecords = animationRecords;
+      state.transitionRecords = transitionRecords;
+      state.hasAnimationInput = hasAnimationInput;
+      state.recordElapsed = recordElapsed;
+      visitStates.push(state);
     }
 
     if (synthesisDoc !== null && synthesisDoc.dirty) {
@@ -622,11 +671,25 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
     if (animationSamplingActive) flags |= ANIM_KERNEL_SAMPLE_FLAGS.ANIMATIONS;
     if (transitionSamplingActive) flags |= ANIM_KERNEL_SAMPLE_FLAGS.TRANSITIONS;
     if (animV2Supported) flags |= ANIM_KERNEL_SAMPLE_FLAGS.CONTEXT | ANIM_KERNEL_SAMPLE_FLAGS.METADATA;
+    // Empty-transition shortcut: when no visit in this frame carries a
+    // transition record and the persistent transition registry has never held
+    // a track, the kernel's per-visit transition advance is a no-op (zero
+    // counters, empty tracks, identical rows). Dropping the TRANSITIONS sample
+    // flag skips that walk; style-row validation, ANC1 context encoding and
+    // ANM1 metadata still run, so every contract field matches the slow path.
+    // `stats.flags` keeps reporting the logical channel mask.
+    if (transitionSamplingActive && frameHasTransitionRecords) transitionRegistryLive = true;
+    const transitionChannelIdle = transitionSamplingActive
+      && !transitionRegistryLive
+      && !frameHasTransitionRecords;
+    const kernelFlags = transitionChannelIdle
+      ? (flags & ~ANIM_KERNEL_SAMPLE_FLAGS.TRANSITIONS)
+      : flags;
     const sampleInput = {
       timeMs: clockTimeMs,
       styleRows: kernelRows,
       nodeRows,
-      flags,
+      flags: kernelFlags,
     };
     if (animV2Supported) {
       sampleInput.context = {
@@ -731,8 +794,12 @@ function createHostAnimationSamplerInternal(adapter, options = {}) {
         const state = visitStates[i];
         if (!state.hasAnimationInput) continue;
         count += 1;
-        if (hasRunningAnimationRecord({ animations: state.animationRecords }, keyframesLookup, elapsedMs, state.recordElapsed)) {
-          runningCount += 1;
+        const records = state.animationRecords;
+        for (let r = 0; r < records.length; r += 1) {
+          if (animationRecordIsRunning(records[r], keyframesLookup, elapsedMs, state.recordElapsed, r)) {
+            runningCount += 1;
+            break;
+          }
         }
       }
       if (count > 0) {
