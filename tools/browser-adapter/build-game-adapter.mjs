@@ -335,6 +335,103 @@ function normalizeFontAssetFamily(fontAssetFamily) {
 
 const MONOSPACE_FONT_HINT_RE = /(?:^|[^a-z])(?:mono|consolas|cascadia|courier|menlo|monaco)(?:[^a-z]|$)|consol|cascadia|courier|sfmono/i;
 
+export const DEFAULT_MONO_FALLBACK_CANDIDATES = Object.freeze([
+  Object.freeze({ platform: 'win32', path: 'C:/Windows/Fonts/CascadiaCode.ttf', family: 'Cascadia Code' }),
+  Object.freeze({ platform: 'win32', path: 'C:/Windows/Fonts/consola.ttf', family: 'Consolas' }),
+  Object.freeze({ platform: 'linux', path: '/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf', family: 'DejaVu Sans Mono' }),
+  Object.freeze({ platform: 'linux', path: '/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf', family: 'Liberation Mono' }),
+]);
+
+const SITE_MONOSPACE_USAGE_RE = /font-family\s*:[^;}]*?(?:monospace|ui-monospace|cascadia|consolas|courier|menlo|monaco)|--[a-z0-9-]*mono[a-z0-9-]*\s*:|\b(?:ui-)?monospace\b|\b(?:cascadia\s+code|consolas|dejavu\s+sans\s+mono|liberation\s+mono|courier\s+new|sfmono-regular|menlo|monaco)\b/i;
+const SITE_MONOSPACE_SCAN_EXTENSIONS = Object.freeze(['.html', '.htm', '.css', '.js', '.mjs']);
+const SITE_MONOSPACE_SCAN_MAX_BYTES = 2 * 1024 * 1024;
+
+function siteUsesMonospaceFontFamily(siteDir) {
+  if (typeof siteDir !== 'string' || siteDir.trim() === '' || !fs.existsSync(siteDir)) return false;
+  let files;
+  try {
+    files = listFilesSorted(path.resolve(siteDir));
+  } catch (_err) {
+    return false;
+  }
+  for (const fileAbs of files) {
+    if (!SITE_MONOSPACE_SCAN_EXTENSIONS.includes(path.extname(fileAbs).toLowerCase())) continue;
+    let stat;
+    try {
+      stat = fs.statSync(fileAbs);
+    } catch (_err) {
+      continue;
+    }
+    if (!stat.isFile() || stat.size > SITE_MONOSPACE_SCAN_MAX_BYTES) continue;
+    let text;
+    try {
+      text = fs.readFileSync(fileAbs, 'utf8');
+    } catch (_err) {
+      continue;
+    }
+    if (SITE_MONOSPACE_USAGE_RE.test(text)) return true;
+  }
+  return false;
+}
+
+// 默认等宽补充字体发现：只在站点确实使用等宽 font-family、调用方未显式提供等宽回退、
+// 且未传 --no-mono-fallback 时，按平台候选序找第一个存在的系统等宽 TTF（可用
+// AIR_MONO_FONT_PATH / AIR_MONO_FONT_FAMILY 覆盖），把 family 元数据写进回退条目。
+export function discoverDefaultMonospaceFont({
+  platform = process.platform,
+  env = process.env,
+  existsSync = fs.existsSync,
+} = {}) {
+  const envPath = env && typeof env.AIR_MONO_FONT_PATH === 'string' ? env.AIR_MONO_FONT_PATH.trim() : '';
+  if (envPath !== '') {
+    if (!existsSync(envPath)) return null;
+    const envFamily = env && typeof env.AIR_MONO_FONT_FAMILY === 'string' ? env.AIR_MONO_FONT_FAMILY.trim() : '';
+    return {
+      path: envPath,
+      family: envFamily || readFontFamilyNameFromFile(envPath) || 'Monospace',
+      source: 'env',
+    };
+  }
+  for (const candidate of DEFAULT_MONO_FALLBACK_CANDIDATES) {
+    if (candidate.platform !== platform) continue;
+    if (existsSync(candidate.path)) {
+      return { path: candidate.path, family: candidate.family, source: candidate.platform };
+    }
+  }
+  return null;
+}
+
+function hasExplicitMonospaceFallback(fallbackPaths, fallbackFamilies) {
+  for (let i = 0; i < fallbackPaths.length; i += 1) {
+    const family = fallbackFamilies[i];
+    if (typeof family === 'string' && MONOSPACE_FONT_HINT_RE.test(family)) return true;
+    if (MONOSPACE_FONT_HINT_RE.test(path.basename(fallbackPaths[i]))) return true;
+  }
+  return false;
+}
+
+export function resolveDefaultMonospaceFallback({
+  siteDir,
+  primaryFontPath = null,
+  fontFallbackPaths = [],
+  fontFallbackFamilies = [],
+  noMonoFallback = false,
+  platform = process.platform,
+  env = process.env,
+  existsSync = fs.existsSync,
+} = {}) {
+  if (noMonoFallback === true) return null;
+  if (primaryFontPath && MONOSPACE_FONT_HINT_RE.test(path.basename(String(primaryFontPath)))) return null;
+  if (hasExplicitMonospaceFallback(fontFallbackPaths, fontFallbackFamilies)) return null;
+  if (!siteUsesMonospaceFontFamily(siteDir)) return null;
+  const discovered = discoverDefaultMonospaceFont({ platform, env, existsSync });
+  if (!discovered) return null;
+  const resolved = path.resolve(discovered.path);
+  if (fontFallbackPaths.some((p) => path.resolve(String(p)) === resolved)) return null;
+  return { path: discovered.path, family: discovered.family };
+}
+
+
 function normalizeFontFallbackFamilies(value, count) {
   if (value === undefined || value === null) return new Array(count).fill(null);
   if (!Array.isArray(value)) fail('options.fontFallbackFamilies 必须是字符串数组（与 fontFallbackPaths 按顺序配对）');
@@ -566,6 +663,7 @@ function bakeGamePrebakeInternal({
   fontAssetKernScope = undefined,
   fontAssetKernTopN = undefined,
   fontAssetExtraChars = undefined,
+  noMonoFallback = false,
 }) {
   let baked;
   try {
@@ -600,14 +698,27 @@ function bakeGamePrebakeInternal({
   let fontAsset = null;
   let fallbackFontAssets = [];
   if (fontPath !== null && fontPath !== undefined && String(fontPath).trim() !== '') {
-    const resolvedFallbacks = normalizeFontFallbackPaths(fontFallbackPaths).map(
+    const resolvedPrimaryFontPath = path.resolve(String(fontPath).trim());
+    let resolvedFallbacks = normalizeFontFallbackPaths(fontFallbackPaths).map(
       (p) => path.resolve(p),
     );
+    let resolvedFallbackFamilies = normalizeFontFallbackFamilies(fontFallbackFamilies, resolvedFallbacks.length);
+    const monoFallback = resolveDefaultMonospaceFallback({
+      siteDir,
+      primaryFontPath: resolvedPrimaryFontPath,
+      fontFallbackPaths: resolvedFallbacks,
+      fontFallbackFamilies: resolvedFallbackFamilies,
+      noMonoFallback,
+    });
+    if (monoFallback) {
+      resolvedFallbacks = [...resolvedFallbacks, path.resolve(monoFallback.path)];
+      resolvedFallbackFamilies = [...resolvedFallbackFamilies, monoFallback.family];
+    }
     const stack = bakeGameFontAssetStack({
       siteDir,
-      fontPath: path.resolve(String(fontPath).trim()),
+      fontPath: resolvedPrimaryFontPath,
       fontFallbackPaths: resolvedFallbacks,
-      fontFallbackFamilies,
+      fontFallbackFamilies: resolvedFallbackFamilies,
       fontAssetFamily,
       kernScope: fontAssetKernScope,
       kernTopN: fontAssetKernTopN,
@@ -747,6 +858,7 @@ export function buildGameAdapter({
   fontAssetKernScope = undefined,
   fontAssetKernTopN = undefined,
   fontAssetExtraChars = undefined,
+  noMonoFallback = false,
   legacyWasm = undefined,
 }) {
   return withOfflineValueCore(() => buildGameAdapterInternal({
@@ -762,6 +874,7 @@ export function buildGameAdapter({
     fontAssetKernScope,
     fontAssetKernTopN,
     fontAssetExtraChars,
+    noMonoFallback,
     legacyWasm,
   }));
 }
@@ -779,6 +892,7 @@ function buildGameAdapterInternal({
   fontAssetKernScope = undefined,
   fontAssetKernTopN = undefined,
   fontAssetExtraChars = undefined,
+  noMonoFallback = false,
   legacyWasm = undefined,
 }) {
   assertValidGameId(gameId);
@@ -810,6 +924,7 @@ function buildGameAdapterInternal({
     fontAssetKernScope,
     fontAssetKernTopN,
     fontAssetExtraChars,
+    noMonoFallback,
   });
   if (!fs.existsSync(outRootAbs)) fs.mkdirSync(outRootAbs, { recursive: true });
 
@@ -880,6 +995,7 @@ export function parseArgs(argv = []) {
     fontFallbackPaths: [],
     fontFallbackFamilies: [],
     fontFamily: null,
+    noMonoFallback: false,
     help: false,
   };
   const args = Array.from(argv);
@@ -950,6 +1066,9 @@ export function parseArgs(argv = []) {
       const r = readValue(i, inlineVal, flag);
       opts.fontFamily = String(r.value).trim();
       i = r.nextIdx;
+    } else if (flag === '--no-mono-fallback') {
+      if (inlineVal !== undefined) fail('命令行参数 --no-mono-fallback 不接受取值');
+      opts.noMonoFallback = true;
     } else if (flag === '--legacy-wasm') {
       fail('命令行参数 --legacy-wasm 已退役：统一持久核心 audit_core.wasm 是唯一 wasm 源');
     } else {
@@ -964,7 +1083,7 @@ export function main(argv = process.argv.slice(2)) {
   if (opts.help) {
     process.stdout.write([
       'Audit AIR1 浏览器适配版项目构建器',
-      '用法：node tools/browser-adapter/build-game-adapter.mjs --game <id> --games-root <dir> --out-root <dir> [--engine-root <dir>] [--entry <entry.html>] [--font <ttf>] [--font-fallback <ttf> ...] [--font-fallback-family <family> ...] [--font-family <family>]',
+      '用法：node tools/browser-adapter/build-game-adapter.mjs --game <id> --games-root <dir> --out-root <dir> [--engine-root <dir>] [--entry <entry.html>] [--font <ttf>] [--font-fallback <ttf> ...] [--font-fallback-family <family> ...] [--font-family <family>] [--no-mono-fallback]',
       '批量：node tools/browser-adapter/build-game-adapter.mjs --games <id1,id2> --games-root <dir> --out-root <dir>',
       '统一持久核心 audit_core.wasm + .wasm.br 是唯一 wasm 资产（--legacy-wasm 已退役并 fail-closed）。',
       '单款成功输出一行 JSON：{"game":"<id>","ok":true,"out":"<路径>"}；批量时每款一行。',
@@ -1000,6 +1119,7 @@ export function main(argv = process.argv.slice(2)) {
         ? opts.fontFallbackFamilies.slice()
         : undefined,
       fontAssetFamily: opts.fontFamily || undefined,
+      noMonoFallback: opts.noMonoFallback === true,
     });
     process.stdout.write(`${JSON.stringify({ game: result.game, ok: true, out: result.out })}\n`);
   }
