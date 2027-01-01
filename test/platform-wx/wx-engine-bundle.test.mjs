@@ -507,7 +507,7 @@ test('M1491/M359 bundle: attachGlobalKey exposes the export namespace on GameGlo
   });
 });
 
-test('M1491/M232/M256/M355/M409 real engine bundle: AIR1 export surface, 123-module pruned closure (125 loaded), size bounds, ES2018 + scan clean, locked-vm load', () => {
+test('M1491/M232/M256/M355/M409 real engine bundle: AIR1 export surface, 122-module pruned closure (123 loaded), size bounds, ES2018 + scan clean, locked-vm load', () => {
   const bundle = getRealEngineBundle();
   assert.equal(bundle.schemaVersion, ENGINE_BUNDLE_SCHEMA_VERSION);
   assert.equal(bundle.targetEcmaVersion, 2018);
@@ -524,13 +524,14 @@ test('M1491/M232/M256/M355/M409 real engine bundle: AIR1 export surface, 123-mod
   // ust1-codec, which in turn pulls the side-table validate + codec modules
   // into the graph; the retired JS resolver.mjs and the air-style index
   // facade stay out of the graph):
-  // M409/SRLAST re-pin against the current base build output: 125 loaded
-  // modules / 2 pure-barrel-only pruned / 123 bundled (M409 was 117/3/114; the
-  // graph growth comes from later src/** modules on this base, not from these
-  // tests, and the retired JS resolver.mjs left the graph with SR2).
-  assert.equal(bundle.loadedModuleCount, 125);
-  assert.equal(bundle.prunedModuleCount, 2);
-  assert.equal(bundle.moduleCount, 123, `real engine closure must be 123 modules, got ${bundle.moduleCount}`);
+  // M448 re-pin against the current base build output: 123 loaded modules /
+  // 1 pure-barrel-only pruned / 122 bundled. The air-contracts/index.mjs
+  // barrel and its pruned-only validate.mjs leaf left the graph when M426
+  // deleted the barrel and repointed importers to concrete modules (M409 was
+  // 117/3/114; SRLAST was 125/2/123; the retired JS resolver.mjs left with SR2).
+  assert.equal(bundle.loadedModuleCount, 123);
+  assert.equal(bundle.prunedModuleCount, 1);
+  assert.equal(bundle.moduleCount, 122, `real engine closure must be 122 modules, got ${bundle.moduleCount}`);
   assert.equal(bundle.attachGlobalKey, ENGINE_BUNDLE_GLOBAL_KEY);
 
   // Budget: engine bundle is the audit-engine normal subpackage root game.js.
@@ -596,7 +597,9 @@ test('M1491/M232/M256/M355/M409 real engine bundle: AIR1 export surface, 123-mod
     'src/text-l1/pen-run.mjs',
     'src/runtime/air1-runtime-bridge.mjs',
     'src/package-validator/validate-bundle.mjs',
-    // M1491 pure-barrel pruning: only reachable via unused air-contracts/gpu-uploader barrel names.
+    // M1491 pure-barrel pruning: gpu-uploader/renderer-stats.mjs is only reachable
+    // via an unused gpu-uploader barrel name; air-contracts/validate.mjs has been
+    // unreachable since M426 deleted the air-contracts barrel.
     'src/air-contracts/validate.mjs',
     'src/gpu-uploader/renderer-stats.mjs',
     // SRLAST: the retired JS resolver engine and the air-style index facade

@@ -309,13 +309,14 @@ test('M475 default minify: real engine bundle is minified deterministically with
   // side-tables-core in graph; rust-layout reaches ust1-codec, which pulls the
   // side-table validate + codec modules into the graph; the facade + schema
   // stay out):
-  // M214 re-pin against the current base build output: 125 loaded modules /
-  // 2 pure-barrel-only pruned / 123 bundled (M409 was 117/3/114; the graph
-  // growth comes from later src/** modules on this base, not from these
-  // tests).
-  assert.equal(mini.loadedModuleCount, 125);
-  assert.equal(mini.prunedModuleCount, 2);
-  assert.equal(mini.moduleCount, 123);
+  // M448 re-pin against the current base build output: 123 loaded modules /
+  // 1 pure-barrel-only pruned / 122 bundled. The air-contracts/index.mjs
+  // barrel and its pruned-only validate.mjs leaf left the graph when M426
+  // deleted the barrel and repointed importers to concrete modules (M409 was
+  // 117/3/114; SRLAST was 125/2/123).
+  assert.equal(mini.loadedModuleCount, 123);
+  assert.equal(mini.prunedModuleCount, 1);
+  assert.equal(mini.moduleCount, 122);
   assert.deepEqual(mini.downgrades, raw.downgrades);
   assert.deepEqual(mini.modules, raw.modules);
 
