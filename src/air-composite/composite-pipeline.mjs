@@ -129,7 +129,7 @@ import {
   getGroupBoundsKernel,
   resolveDefaultGroupBoundsKernel,
 } from './group-layer.mjs';
-import { snapshotPipelineGLState as snapshotGLState } from './gl-state-tracker.mjs';
+import { snapshotPipelineGLState as snapshotGLState, readTrackedCapEnabled } from './gl-state-tracker.mjs';
 
 // M414: kernel-expanded instance streams (render-plan S2i Stage B, abi-v7)
 // carry one instance-range row `[instanceStart, instanceCount]` per plan item
@@ -339,6 +339,34 @@ function makeError(code, message, details, cause, Ctor) {
   return createCompositePipelineError(code, message, details, cause, Ctor || Error);
 }
 
+// M462: the shared per-context tracker wraps gl.enable/gl.disable once at
+// seed (gl-state-tracker.mjs installStateWrappers) and keeps its cap cache
+// current through those wrappers, so the tracked cap read is query-free in
+// both the normal and the letterbox-proxy modes (caps are not proxied). That
+// only holds while the tracker's `trackedGLStateMutator` wrappers are still
+// the installed methods: an untracked context (unwrappable/frozen fallback)
+// re-reads ~27 parameters per tracked read, and a host that replaces
+// enable/disable after the seed bypasses the cache. Any other method
+// identity returns null, so restore re-applies every saved cap
+// unconditionally exactly like the pre-M462 code (still zero queries).
+const TRACKED_CAP_MUTATOR_NAME = 'trackedGLStateMutator';
+function readTrackedCapsForRestore(gl) {
+  try {
+    if (typeof gl.enable !== 'function' || typeof gl.disable !== 'function'
+      || gl.enable.name !== TRACKED_CAP_MUTATOR_NAME
+      || gl.disable.name !== TRACKED_CAP_MUTATOR_NAME) {
+      return null;
+    }
+    const liveCaps = {};
+    for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
+      liveCaps[key] = readTrackedCapEnabled(gl, key);
+    }
+    return liveCaps;
+  } catch {
+    return null;
+  }
+}
+
 function restoreGLState(gl, saved) {
   if (!saved || !saved.hasStateQuery) return;
   const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
@@ -360,8 +388,14 @@ function restoreGLState(gl, saved) {
   if (saved.clearColor && typeof gl.clearColor === 'function') {
     gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
   }
+  // M462: skip cap restores whose live tracked value already equals the
+  // saved entry value; the tracked read is query-free and never touches the
+  // proxied viewport/scissor state. A null result (untracked context or a
+  // post-seed method replacement) restores every saved cap as before.
+  const liveCaps = readTrackedCapsForRestore(gl);
   for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
     if (saved.caps[key] === undefined) continue;
+    if (liveCaps && liveCaps[key] === saved.caps[key]) continue;
     if (saved.caps[key]) callIf(gl, 'enable', enumOf(gl, key));
     else callIf(gl, 'disable', enumOf(gl, key));
   }
