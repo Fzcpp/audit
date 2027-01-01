@@ -69,14 +69,22 @@ function firstNumber(...values) {
   return 0;
 }
 
+// One shared descriptor record reused for every read-only event field:
+// Object.defineProperty copies the record's fields onto a fresh own property
+// synchronously, so the constructed event observes the exact same shape
+// (enumerable, non-writable, configurable) while no descriptor object is
+// allocated per field per event.
+const READ_ONLY_FIELD_DESCRIPTOR = {
+  value: undefined,
+  writable: false,
+  enumerable: true,
+  configurable: true,
+};
+
 function defineReadOnlyField(target, key, value) {
+  READ_ONLY_FIELD_DESCRIPTOR.value = value;
   try {
-    Object.defineProperty(target, key, {
-      value,
-      writable: false,
-      enumerable: true,
-      configurable: true,
-    });
+    Object.defineProperty(target, key, READ_ONLY_FIELD_DESCRIPTOR);
   } catch {
     // A constructed instance is always a fresh object; this only guards a
     // hostile Proxy `this` from a subclassed construction path.
