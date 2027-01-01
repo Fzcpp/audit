@@ -3388,6 +3388,21 @@ export function resolveStyleFor(node, resolveStyle, knownInlineDecls) {
       if (!merged) merged = {};
       merged[RESOLVED_RESETS] = resets;
     }
+    let sgp1Paint = null;
+    try {
+      if (typeof resolveStyle.getSvgPaintEntry === 'function') sgp1Paint = resolveStyle.getSvgPaintEntry(node);
+    } catch {
+      sgp1Paint = null;
+    }
+    if (sgp1Paint && sgp1Paint.resets && typeof sgp1Paint.resets === 'object') {
+      const sgp1ResetKeys = Object.keys(sgp1Paint.resets);
+      if (sgp1ResetKeys.length > 0) {
+        if (!merged) merged = {};
+        const prevResets = merged[RESOLVED_RESETS] && typeof merged[RESOLVED_RESETS] === 'object'
+          ? merged[RESOLVED_RESETS] : {};
+        merged[RESOLVED_RESETS] = Object.assign({}, prevResets, sgp1Paint.resets);
+      }
+    }
     return merged;
   }
   if (typeof resolveStyle.get === 'function') {
