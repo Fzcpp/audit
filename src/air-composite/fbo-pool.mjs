@@ -296,10 +296,16 @@ export function createFboPool(options = {}) {
     const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
     callIf(gl, 'bindFramebuffer', drawTarget, prevDraw === undefined ? null : prevDraw);
     trackedDrawFramebuffer = prevDraw === undefined ? null : prevDraw;
-    if (prevRead !== undefined) {
-      callIf(gl, 'bindFramebuffer', readTarget, prevRead);
-      trackedReadFramebuffer = prevRead;
+    const readValue = prevRead === undefined ? null : prevRead;
+    if (trackerAuthoritative()) {
+      const tracked = readTrackedReadFramebuffer(gl);
+      if (tracked === undefined || tracked !== readValue) {
+        callIf(gl, 'bindFramebuffer', readTarget, readValue);
+      }
+    } else {
+      callIf(gl, 'bindFramebuffer', readTarget, readValue);
     }
+    trackedReadFramebuffer = readValue;
   }
 
   function restoreRenderbuffer(prevRb) {
