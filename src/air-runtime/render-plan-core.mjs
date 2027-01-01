@@ -8331,49 +8331,78 @@ function sliceAt(row, offset, length) {
   return out;
 }
 
+// M859: copy a fixed 4-float field straight from the source item words at
+// `base + offset` into a fresh result array (no intermediate 72-slot row
+// array per item). Used for the per-item array fields of the freshly decoded
+// item objects so callers still receive an independent array per item.
+function readField4(src, base, offset) {
+  return [
+    src[base + offset],
+    src[base + offset + 1],
+    src[base + offset + 2],
+    src[base + offset + 3],
+  ];
+}
+
 function decodeItemRows(itemWords) {
   const count = Math.floor(itemWords.length / ITEM_STRIDE_FLOATS);
   const out = new Array(count);
-  const row = new Array(ITEM_STRIDE_FLOATS);
   for (let i = 0; i < count; i += 1) {
     const base = i * ITEM_STRIDE_FLOATS;
-    for (let c = 0; c < ITEM_STRIDE_FLOATS; c += 1) row[c] = itemWords[base + c];
-    // Same row array is sliced per field below (no per-item subarray view).
-    const roleCode = Math.round(row[ITEM_OFF.ROLE]);
+    const roleCode = Math.round(itemWords[base + ITEM_OFF.ROLE]);
     const role = ROLE_NAME_BY_CODE[roleCode] || `role-${roleCode}`;
     const item = {
-      kind: row[ITEM_OFF.KIND],
+      kind: itemWords[base + ITEM_OFF.KIND],
       role,
       roleCode,
-      nodeId: row[ITEM_OFF.NODE_ID],
-      rect: sliceAt(row, ITEM_OFF.RECT, 4),
-      radius: sliceAt(row, ITEM_OFF.RADIUS, 4),
-      radiusY: row[ITEM_OFF.RADIUS_Y_PRESENT] ? sliceAt(row, ITEM_OFF.RADIUS_Y, 4) : null,
-      color: sliceAt(row, ITEM_OFF.COLOR, 4),
-      borderColor: sliceAt(row, ITEM_OFF.BORDER_COLOR, 4),
-      borderWidth: row[ITEM_OFF.BORDER_WIDTH],
-      clipRect: row[ITEM_OFF.CLIP_PRESENT] ? sliceAt(row, ITEM_OFF.CLIP_RECT, 4) : null,
-      textureRef: row[ITEM_OFF.TEXTURE_REF_PRESENT] ? row[ITEM_OFF.TEXTURE_REF] : null,
-      texOrAtlasPage: row[ITEM_OFF.TEX_PAGE],
-      glyphUvs: row[ITEM_OFF.GLYPH_UVS_PRESENT] ? sliceAt(row, ITEM_OFF.GLYPH_UVS, 4) : null,
-      uvRect: row[ITEM_OFF.UV_RECT_PRESENT] ? sliceAt(row, ITEM_OFF.UV_RECT, 4) : null,
-      auxHandle: row[ITEM_OFF.AUX_HANDLE],
-      flags: row[ITEM_OFF.FLAGS],
-      opacity: row[ITEM_OFF.OPACITY],
-      extra: sliceAt(row, ITEM_OFF.EXTRA, 4),
-      borderWidths: row[ITEM_OFF.BORDER_WIDTHS_PRESENT] ? sliceAt(row, ITEM_OFF.BORDER_WIDTHS, 4) : null,
-      aExtra: row[ITEM_OFF.A_EXTRA_PRESENT] ? sliceAt(row, ITEM_OFF.A_EXTRA, 4) : null,
-      borderStyle: row[ITEM_OFF.BORDER_STYLE_PRESENT] ? row[ITEM_OFF.BORDER_STYLE] : null,
-      textStroke: row[ITEM_OFF.TEXT_STROKE_PRESENT]
-        ? { width: row[ITEM_OFF.TEXT_STROKE_WIDTH], color: sliceAt(row, ITEM_OFF.TEXT_STROKE_COLOR, 4) }
+      nodeId: itemWords[base + ITEM_OFF.NODE_ID],
+      rect: readField4(itemWords, base, ITEM_OFF.RECT),
+      radius: readField4(itemWords, base, ITEM_OFF.RADIUS),
+      radiusY: itemWords[base + ITEM_OFF.RADIUS_Y_PRESENT]
+        ? readField4(itemWords, base, ITEM_OFF.RADIUS_Y)
         : null,
-      textMeta: Math.round(row[ITEM_OFF.TEXT_META]),
-      textMeta2: Math.round(row[ITEM_OFF.TEXT_META2]),
+      color: readField4(itemWords, base, ITEM_OFF.COLOR),
+      borderColor: readField4(itemWords, base, ITEM_OFF.BORDER_COLOR),
+      borderWidth: itemWords[base + ITEM_OFF.BORDER_WIDTH],
+      clipRect: itemWords[base + ITEM_OFF.CLIP_PRESENT]
+        ? readField4(itemWords, base, ITEM_OFF.CLIP_RECT)
+        : null,
+      textureRef: itemWords[base + ITEM_OFF.TEXTURE_REF_PRESENT]
+        ? itemWords[base + ITEM_OFF.TEXTURE_REF]
+        : null,
+      texOrAtlasPage: itemWords[base + ITEM_OFF.TEX_PAGE],
+      glyphUvs: itemWords[base + ITEM_OFF.GLYPH_UVS_PRESENT]
+        ? readField4(itemWords, base, ITEM_OFF.GLYPH_UVS)
+        : null,
+      uvRect: itemWords[base + ITEM_OFF.UV_RECT_PRESENT]
+        ? readField4(itemWords, base, ITEM_OFF.UV_RECT)
+        : null,
+      auxHandle: itemWords[base + ITEM_OFF.AUX_HANDLE],
+      flags: itemWords[base + ITEM_OFF.FLAGS],
+      opacity: itemWords[base + ITEM_OFF.OPACITY],
+      extra: readField4(itemWords, base, ITEM_OFF.EXTRA),
+      borderWidths: itemWords[base + ITEM_OFF.BORDER_WIDTHS_PRESENT]
+        ? readField4(itemWords, base, ITEM_OFF.BORDER_WIDTHS)
+        : null,
+      aExtra: itemWords[base + ITEM_OFF.A_EXTRA_PRESENT]
+        ? readField4(itemWords, base, ITEM_OFF.A_EXTRA)
+        : null,
+      borderStyle: itemWords[base + ITEM_OFF.BORDER_STYLE_PRESENT]
+        ? itemWords[base + ITEM_OFF.BORDER_STYLE]
+        : null,
+      textStroke: itemWords[base + ITEM_OFF.TEXT_STROKE_PRESENT]
+        ? {
+          width: itemWords[base + ITEM_OFF.TEXT_STROKE_WIDTH],
+          color: readField4(itemWords, base, ITEM_OFF.TEXT_STROKE_COLOR),
+        }
+        : null,
+      textMeta: Math.round(itemWords[base + ITEM_OFF.TEXT_META]),
+      textMeta2: Math.round(itemWords[base + ITEM_OFF.TEXT_META2]),
     };
-    const pseudoCode = Math.round(row[ITEM_OFF.PSEUDO]);
+    const pseudoCode = Math.round(itemWords[base + ITEM_OFF.PSEUDO]);
     if (pseudoCode === 1) item.pseudo = '::before';
     else if (pseudoCode === 2) item.pseudo = '::after';
-    if (Math.round(row[ITEM_OFF.PLACEHOLDER]) !== 0) item.placeholder = true;
+    if (Math.round(itemWords[base + ITEM_OFF.PLACEHOLDER]) !== 0) item.placeholder = true;
     out[i] = item;
   }
   return out;
@@ -8391,9 +8420,18 @@ function decodeItemMatrixRows(itemMatrixWords) {
   const out = new Array(count);
   for (let i = 0; i < count; i += 1) {
     const base = i * ITEM_MATRIX_STRIDE_FLOATS;
+    const m = base + ITEM_MATRIX_OFF.MATRIX;
+    const o = base + ITEM_MATRIX_OFF.ORIGIN;
     out[i] = {
-      matrix: sliceAt(itemMatrixWords, base + ITEM_MATRIX_OFF.MATRIX, 6),
-      origin: sliceAt(itemMatrixWords, base + ITEM_MATRIX_OFF.ORIGIN, 2),
+      matrix: [
+        itemMatrixWords[m],
+        itemMatrixWords[m + 1],
+        itemMatrixWords[m + 2],
+        itemMatrixWords[m + 3],
+        itemMatrixWords[m + 4],
+        itemMatrixWords[m + 5],
+      ],
+      origin: [itemMatrixWords[o], itemMatrixWords[o + 1]],
     };
   }
   return out;
@@ -9703,8 +9741,9 @@ function decodeKernelOutputs(out) {
   }
   const textRuns = buildTextRunsMirror(items, out.prepared.runsInfo, viewport);
   const pageSet = new Set();
-  for (const item of items) {
-    pageSet.add(Number.isFinite(item.texOrAtlasPage) ? Math.max(0, Math.trunc(item.texOrAtlasPage)) : 0);
+  for (let i = 0; i < items.length; i += 1) {
+    const page = items[i].texOrAtlasPage;
+    pageSet.add(Number.isFinite(page) ? Math.max(0, Math.trunc(page)) : 0);
   }
   // M368 S2d: reattach adapter-owned resourceId / src strings (and IMG
   // object-fit extras) onto the decoded TEXTURE_QUAD items, then materialize
