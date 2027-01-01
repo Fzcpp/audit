@@ -230,6 +230,24 @@ const VALUE_CORE_EXT_MEASURED_CH_NUMBER_KEYS = Object.freeze([
   'chAdvancePx', 'chPx', 'chBase', 'zeroAdvancePx', 'glyphAdvancePx', 'characterAdvancePx',
 ]);
 const VALUE_CORE_EXT_MEASURED_CH_FN_KEYS = Object.freeze(['chAdvance', 'glyphAdvance', 'characterAdvance']);
+// CSS Writing Modes 4 §3.2 logical shorthand axis mapping. The kernel expands
+// the six logical shorthands in the default horizontal-tb/ltr context only, so
+// the adapter remaps its physical longhands to the target writing mode.
+const VALUE_CORE_LOGICAL_SHORTHANDS = Object.freeze({
+  'margin-inline': { axis: 'inline', start: 'margin-left', end: 'margin-right', prefix: 'margin' },
+  'margin-block': { axis: 'block', start: 'margin-top', end: 'margin-bottom', prefix: 'margin' },
+  'padding-inline': { axis: 'inline', start: 'padding-left', end: 'padding-right', prefix: 'padding' },
+  'padding-block': { axis: 'block', start: 'padding-top', end: 'padding-bottom', prefix: 'padding' },
+  'inset-inline': { axis: 'inline', start: 'left', end: 'right', prefix: null },
+  'inset-block': { axis: 'block', start: 'top', end: 'bottom', prefix: null },
+});
+const VALUE_CORE_WRITING_MODE_AXES = Object.freeze({
+  'horizontal-tb': { inline: ['left', 'right'], block: ['top', 'bottom'] },
+  'vertical-rl': { inline: ['top', 'bottom'], block: ['right', 'left'] },
+  'vertical-lr': { inline: ['top', 'bottom'], block: ['left', 'right'] },
+  'sideways-rl': { inline: ['top', 'bottom'], block: ['right', 'left'] },
+  'sideways-lr': { inline: ['bottom', 'top'], block: ['left', 'right'] },
+});
 
 export const VALUE_CORE_FILTER_KIND = Object.freeze({
   BLUR: 1,
@@ -3097,11 +3115,70 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
   }
 
   // 4. expandShorthand(prop, value, options?) -> { [longhand]: value } | null
+  function readWritingModeContext(opts, operation) {
+    const wmRes = readProp(opts, 'writingMode');
+    if (!wmRes.ok) {
+      throw new ValueCoreAdapterError(
+        `value core adapter: ${operation} options.writingMode getter threw: ${errorText(wmRes.error)}`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation, reason: 'writingMode-getter', cause: wmRes.error },
+      );
+    }
+    const dirRes = readProp(opts, 'direction');
+    if (!dirRes.ok) {
+      throw new ValueCoreAdapterError(
+        `value core adapter: ${operation} options.direction getter threw: ${errorText(dirRes.error)}`,
+        VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+        { operation, reason: 'direction-getter', cause: dirRes.error },
+      );
+    }
+    let writingMode = 'horizontal-tb';
+    if (wmRes.value !== undefined && wmRes.value !== null) {
+      if (typeof wmRes.value !== 'string') return null;
+      writingMode = wmRes.value.trim().toLowerCase();
+    }
+    const axes = Object.prototype.hasOwnProperty.call(VALUE_CORE_WRITING_MODE_AXES, writingMode)
+      ? VALUE_CORE_WRITING_MODE_AXES[writingMode]
+      : null;
+    if (!axes || !Array.isArray(axes.inline) || !Array.isArray(axes.block)) return null;
+    let direction = 'ltr';
+    if (dirRes.value !== undefined && dirRes.value !== null) {
+      if (typeof dirRes.value !== 'string') return null;
+      direction = dirRes.value.trim().toLowerCase();
+    }
+    if (direction !== 'ltr' && direction !== 'rtl') return null;
+    return { axes, direction };
+  }
+
+  function remapLogicalShorthand(out, logical, context) {
+    const pair = context.axes[logical.axis].slice();
+    if (logical.axis === 'inline' && context.direction === 'rtl') pair.reverse();
+    const prefix = logical.prefix === null ? '' : `${logical.prefix}-`;
+    const result = {};
+    result[`${prefix}${pair[0]}`] = out[logical.start];
+    result[`${prefix}${pair[1]}`] = out[logical.end];
+    return result;
+  }
+
   function expandShorthand(prop, value, options) {
     const opts = normalizeOptions(options, 'expandShorthand');
     const strict = readStrictOption(opts, 'expandShorthand');
     assertText(prop, 'expandShorthand');
     assertText(value, 'expandShorthand');
+    const logical = Object.prototype.hasOwnProperty.call(VALUE_CORE_LOGICAL_SHORTHANDS, prop)
+      ? VALUE_CORE_LOGICAL_SHORTHANDS[prop]
+      : null;
+    let context = null;
+    if (logical) {
+      context = readWritingModeContext(opts, 'expandShorthand');
+      if (context === null) {
+        return settleOutcome(
+          { status: VALUE_CORE_KERNEL_STATUS.INVALID, value: null },
+          strict,
+          'expandShorthand',
+        );
+      }
+    }
     const pb = encodeUtf8(prop);
     const vb = encodeUtf8(value);
     const blob = concatBytes([encodeU32Words([pb.length, vb.length]), pb, vb]);
@@ -3128,7 +3205,9 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       },
       'expandShorthand',
     );
-    return settleOutcome(outcome, strict, 'expandShorthand');
+    const expanded = settleOutcome(outcome, strict, 'expandShorthand');
+    if (logical && expanded !== null) return remapLogicalShorthand(expanded, logical, context);
+    return expanded;
   }
 
   // 5. decomposeAffinePercentCalc(text, options?) -> { pct, px } | null
