@@ -53,7 +53,7 @@ import {
   createMockGL2,
   NO_DEFAULT_UNIFIED_CORE,
 } from './helpers.mjs';
-import { createFakeEnv } from '../air-web-boot/helpers.mjs';
+import { createFakeEnv, createStubAssemblyFactory } from '../air-web-boot/helpers.mjs';
 import { clearDefaultLayoutWasmExports } from '../../src/air-layout/rust-layout.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -263,11 +263,14 @@ test('S5-7d assembly without unified core fails closed typed at construction and
 });
 
 // ---------------------------------------------------------------------------
-// 3. Boot rejects legacyWasm / layoutWasmUrl; retired URL resolvers throw
+// 3. Boot ignores legacyWasm / layoutWasmUrl keys; retired URL resolvers throw
 // ---------------------------------------------------------------------------
 
-test('S5-7d boot rejects legacyWasm and layoutWasmUrl fail-closed with typed errors', () => {
+test('S5-7d boot ignores legacyWasm / layoutWasmUrl keys (unified core only) and invalid unifiedCore fails closed', async () => {
   const env = createFakeEnv().env;
+  // Terminal contract: the removed standalone wasm option names are ignored
+  // extra properties — construction succeeds and the unified core remains the
+  // only wasm source (no standalone layout kernel is ever fetched).
   for (const [label, input] of [
     ['legacyWasm', { env, baseUrl: BASE, options: { html: '<div></div>', legacyWasm: true } }],
     ['input.layoutWasmUrl', { env, baseUrl: BASE, layoutWasmUrl: 'https://games.test/layout.wasm', options: { html: '<div></div>' } }],
@@ -278,11 +281,38 @@ test('S5-7d boot rejects legacyWasm and layoutWasmUrl fail-closed with typed err
       options: { html: '<div></div>', layoutOptions: { layoutWasmUrl: 'https://games.test/layout.wasm' } },
     }],
   ]) {
-    assert.throws(
-      () => createAirGameBoot(input),
-      (err) => isAirWebBootError(err) && err.code === CODES.INVALID_OPTIONS,
-      label,
-    );
+    const boot = createAirGameBoot(input);
+    try {
+      assert.equal(boot.state, 'created', `${label}: boot constructs despite the legacy key`);
+    } finally {
+      boot.dispose();
+    }
+  }
+
+  // Negative fail-closed teeth: an invalid unifiedCore (non-ABI 5) is rejected
+  // even when the legacy keys are present.
+  const badCore = createAirGameBoot({
+    env,
+    baseUrl: BASE,
+    options: {
+      html: '<div></div>',
+      precompiledRules: EMPTY_RULES,
+      keyframes: [],
+      legacyWasm: true,
+      layoutWasmUrl: 'https://games.test/layout.wasm',
+      unifiedCore: { exports: { air_core_abi_version: () => 2, air_core_capabilities: () => 0x7ffffffe } },
+      deps: { createAssembly: createStubAssemblyFactory() },
+    },
+  });
+  try {
+    await assert.rejects(badCore.init(), (err) => {
+      assert.equal(isAirWebBootError(err), true, 'typed AirWebBootError');
+      assert.equal(err.code, CODES.CORE_WASM_LOAD_FAILED, 'non-ABI 5 unifiedCore fails closed');
+      assert.equal(badCore.core, null);
+      return true;
+    });
+  } finally {
+    badCore.dispose();
   }
 });
 
