@@ -18,8 +18,8 @@
 // changed instance slots, an unchanged frame yields an empty diff, and a
 // structural or texture-page change moves batch counts/boundaries.
 //
-// No JS planner oracle, `values.mjs`, `resolver.mjs` or `StyleResolver` is
-// imported anywhere in this file.
+// No JS planner oracle, retired JS value/resolver module or `StyleResolver`
+// is imported anywhere in this file; every import is on the explicit allowlist.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -1399,24 +1399,36 @@ test('KT28 T2: valueCore/inlineCore providers bind and restore, two cores build 
   assert.deepEqual(Array.from(plain.instances), Array.from(withProviders.instances), 'instances deterministic across cores');
   assert.deepEqual(Array.from(plain.batchWords), Array.from(withProviders.batchWords), 'batches deterministic across cores');
 
-  // Source hygiene: LF endings, kernel-only imports, no JS oracle/resolver.
+  // Source hygiene: LF endings, kernel-only imports on an explicit allowlist.
   const source = readFileSync(new URL(import.meta.url), 'utf8');
   assert.equal(source.includes('\r'), false, 'test file uses LF line endings only');
   assert.ok(source.length > 0);
   const imports = [...source.matchAll(/^import[\s\S]*?from\s+'([^']+)'/gm)].map((m) => m[1]);
+  const allowedImports = new Set([
+    'node:test',
+    'node:assert/strict',
+    'node:fs',
+    '../../src/air-contracts/instance-layout.mjs',
+    '../../src/air-contracts/style-record-v2.mjs',
+    '../../src/air-contracts/style-side-tables-core.mjs',
+    '../../src/air-kernel-core/core-loader.mjs',
+    '../../src/air-runtime/render-plan-core.mjs',
+    '../../src/air-style/kernel-resolver.mjs',
+    '../../src/air-style/selector.mjs',
+    '../../src/air-style/value-core-adapter.mjs',
+    '../../src/air-vnode/inline-core-adapter.mjs',
+    '../../tools/air-compiler/precompiled-rules.mjs',
+  ]);
+  const isAllowlistedSpecifier = (allowed, specifier) => allowed.has(specifier);
+  assert.deepEqual([...new Set(imports)].sort(), [...allowedImports].sort(), 'test imports equal the allowlist');
   for (const spec of imports) {
-    const ok = spec.startsWith('node:')
-      || spec.startsWith('../../src/air-contracts/')
-      || spec.startsWith('../../src/air-kernel-core/')
-      || spec.startsWith('../../src/air-runtime/')
-      || spec.startsWith('../../src/air-style/')
-      || spec.startsWith('../../src/air-vnode/')
-      || spec.startsWith('../../tools/air-compiler/');
-    assert.ok(ok, `disallowed import ${spec}`);
-    assert.doesNotMatch(spec, /(^|\/)values\.mjs$/, 'never imports air-style/values.mjs');
-    assert.doesNotMatch(spec, /(^|\/)resolver\.mjs$/, 'never imports air-style/resolver.mjs');
-    assert.doesNotMatch(spec, /render-plan-oracle/, 'never imports the JS render-plan oracle');
+    assert.ok(isAllowlistedSpecifier(allowedImports, spec), `disallowed import ${spec}`);
   }
+  assert.equal(
+    isAllowlistedSpecifier(allowedImports, './evil-external-value-parser.mjs'),
+    false,
+    'mutation self-check: test allowlist rejects an unknown external value parser',
+  );
   assert.match(source, /\bcreateRenderPlanCoreAdapter\b/);
   assert.match(source, /\bcreateStyleKernelResolver\b/);
   assert.match(source, /air_render_build/);

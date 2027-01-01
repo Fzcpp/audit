@@ -10,13 +10,12 @@
  * itself. The file exercises the Rust kernel and the public kernel adapters
  * only (`style-core-adapter.mjs`, `kernel-resolver.mjs`, the inline/value core
  * adapters and `style-kernel-bridge.mjs` decoder). It deliberately does NOT
- * import `src/air-style/values.mjs`, `src/air-style/resolver.mjs` or
- * `src/air-style/style-record-v2-emit.mjs`: the JS resolver and JS emitter are
- * never an oracle here.
+ * import the retired legacy JS value/resolver modules or the JS style-record
+ * emitter: every import is pinned to an explicit allowlist below.
  *
  * Fixture rules are encoded into APR1 with `encodePrecompiledRules`; selectors
  * are parsed by the JS selector parser (`parseSelectorList`, pure grammar
- * module with zero values/resolver imports) — kernel-side selector parsing is
+ * module with only allowlisted imports) — kernel-side selector parsing is
  * separately exercised through `adapter.parseSelectorList`.
  */
 
@@ -2059,7 +2058,7 @@ test('KT05 determinism and module hygiene: identical inputs produce byte-identic
     assert.deepEqual(Array.from(first.records[i]), Array.from(second.records[i]), `same-instance repeat row ${i} identical`);
   }
 
-  // Hygiene: the test source must not import the JS resolver or the JS emitter
+  // Hygiene: the test source must import only its explicit allowlisted modules
   // (kernel-only verification), must stay LF (0 CR bytes) and must not rely on
   // the unmerged air_style_extras_* exports.
   const selfPath = fileURLToPath(import.meta.url);
@@ -2068,9 +2067,39 @@ test('KT05 determinism and module hygiene: identical inputs produce byte-identic
   for (const byte of sourceBytes) if (byte === 0x0d) crCount += 1;
   assert.equal(crCount, 0, 'test source must be LF-only (0 CR bytes)');
   const sourceText = sourceBytes.toString('utf8');
-  assert.equal(/from\s+['"][^'"]*\/values\.mjs['"]/.test(sourceText), false, 'test must not import src/air-style/values.mjs');
-  assert.equal(/from\s+['"][^'"]*\/resolver\.mjs['"]/.test(sourceText), false, 'test must not import src/air-style/resolver.mjs');
-  assert.equal(/from\s+['"][^'"]*\/style-record-v2-emit\.mjs['"]/.test(sourceText), false, 'test must not import the JS StyleRecord v2 emitter');
+  const TEST_IMPORT_ALLOWLIST = new Set([
+    'node:test',
+    'node:assert/strict',
+    'node:fs',
+    'node:url',
+    '../../src/air-contracts/style-record-v2.mjs',
+    '../../src/air-contracts/style-side-tables-core.mjs',
+    '../../src/air-contracts/style-contract.mjs',
+    '../../src/air-style/style-core-adapter.mjs',
+    '../../src/air-style/kernel-resolver.mjs',
+    '../../src/air-style/kernel-common.mjs',
+    '../../src/air-kernel-bridge/style-kernel-bridge.mjs',
+    '../../src/air-style/value-core-adapter.mjs',
+    '../../src/air-vnode/inline-core-adapter.mjs',
+    '../../src/air-style/selector.mjs',
+    '../../tools/air-compiler/precompiled-rules.mjs',
+    '../air-style/helpers.mjs',
+    '../../src/air-style/kernel-tree-encode.mjs',
+  ]);
+  const isAllowlistedSpecifier = (allowed, specifier) => allowed.has(specifier);
+  const testSpecs = [];
+  for (const match of sourceText.matchAll(/^\s*(?:import|export)\s+(?:[\w*\s{},$]+)\s+from\s+['"]([^'"]+)['"]/gm)) testSpecs.push(match[1]);
+  for (const match of sourceText.matchAll(/^\s*import\s+['"]([^'"]+)['"]/gm)) testSpecs.push(match[1]);
+  for (const match of sourceText.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) testSpecs.push(match[1]);
+  assert.deepEqual([...new Set(testSpecs)].sort(), [...TEST_IMPORT_ALLOWLIST].sort(), 'test imports equal the allowlist');
+  for (const spec of testSpecs) {
+    assert.ok(isAllowlistedSpecifier(TEST_IMPORT_ALLOWLIST, spec), `test import ${spec} is outside the allowlist`);
+  }
+  assert.equal(
+    isAllowlistedSpecifier(TEST_IMPORT_ALLOWLIST, './evil-external-value-parser.mjs'),
+    false,
+    'mutation self-check: test allowlist rejects an unknown external value parser',
+  );
   assert.equal(/\bStyleResolver\b/.test(sourceText), false, 'test must not reference the JS resolver class');
   assert.equal(sourceText.includes('air_style_extras_'), true, 'test only mentions air_style_extras_ to assert its absence');
   assert.equal(/air_style_extras_[a-z_]+\(/.test(sourceText), false, 'test must never call an unmerged air_style_extras_* export');

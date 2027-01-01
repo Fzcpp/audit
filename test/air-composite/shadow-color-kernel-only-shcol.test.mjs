@@ -45,6 +45,49 @@ test.afterEach(() => {
 
 // Kernel color records are f32; expected literals are pinned to the exact
 // f32 values of the spec channels so the assertions are exact, not tolerant.
+const COMPOSITE_IMPORT_ALLOWLISTS = new Map([
+  ['filter-exec.mjs', new Set([
+    '../air-contracts/scene-validate.mjs',
+    './blur.mjs',
+    '../air-style/value-core-adapter.mjs',
+    './fbo-pool.mjs',
+    './backdrop-blur-pass.mjs',
+    './filters.mjs',
+    './group-layer.mjs',
+    './gl-state-tracker.mjs',
+  ])],
+  ['blur.mjs', new Set([
+    './fbo-pool.mjs',
+    '../air-style/value-core-adapter.mjs',
+    './gl-state-tracker.mjs',
+  ])],
+  ['backdrop-blur-pass.mjs', new Set([
+    '../air-contracts/scene-validate.mjs',
+    './blur.mjs',
+    './fbo-pool.mjs',
+    '../air-style/value-core-adapter.mjs',
+    './gl-state-tracker.mjs',
+  ])],
+]);
+
+function collectImportSpecifiers(source) {
+  const specs = [];
+  for (const match of source.matchAll(/^\s*(?:import|export)\s+(?:[\w*\s{},$]+)\s+from\s+['"]([^'"]+)['"]/gm)) {
+    specs.push(match[1]);
+  }
+  for (const match of source.matchAll(/^\s*import\s+['"]([^'"]+)['"]/gm)) {
+    specs.push(match[1]);
+  }
+  for (const match of source.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+    specs.push(match[1]);
+  }
+  return specs;
+}
+
+function isAllowlistedSpecifier(allowed, specifier) {
+  return allowed.has(specifier);
+}
+
 const f32 = (value) => Math.fround(value);
 const HEX_FF8800 = [1, f32(136 / 255), 0, 1];
 const HEX_FF880080 = [1, f32(136 / 255), 0, f32(128 / 255)];
@@ -325,6 +368,17 @@ test('SHCOL: composite sources no longer carry JS named color tables or hex/rgba
   for (const [name, source] of [['filter-exec.mjs', filterExec], ['blur.mjs', blur], ['backdrop-blur-pass.mjs', backdrop]]) {
     assert.ok(!/from\s+['"]node:/.test(source), `${name}: zero node: imports`);
     assert.ok(!source.includes('\r'), `${name}: LF endings`);
-    assert.ok(!source.includes('air-style/values.mjs'), `${name}: no JS values.mjs import`);
+    const allowed = COMPOSITE_IMPORT_ALLOWLISTS.get(name);
+    assert.ok(allowed instanceof Set, `${name}: allowlist present`);
+    const specs = collectImportSpecifiers(source);
+    assert.deepEqual([...new Set(specs)].sort(), [...allowed].sort(), `${name}: imports equal the allowlist`);
+    for (const spec of specs) {
+      assert.ok(isAllowlistedSpecifier(allowed, spec), `${name}: import specifier ${spec} is outside the allowlist`);
+    }
+    assert.equal(
+      isAllowlistedSpecifier(allowed, './evil-external-value-parser.mjs'),
+      false,
+      `${name}: mutation self-check rejects an unknown external value parser`,
+    );
   }
 });

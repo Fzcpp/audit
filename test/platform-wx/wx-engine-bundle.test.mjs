@@ -170,7 +170,7 @@ function makeCorePair(tmp) {
 
 function writeSemanticFixture(root) {
   writeFiles(root, {
-    'engine/values.mjs': [
+    'engine/token-fixture.mjs': [
       'let count = 0;',
       'export const value = null;',
       "export function bump() { count += 1; return count; }",
@@ -205,8 +205,8 @@ function writeSemanticFixture(root) {
       '',
     ].join('\n'),
     'engine/main.mjs': [
-      "import def, { value as renamed, callCount, bump, method, add } from './values.mjs';",
-      "import * as ns from './values.mjs';",
+      "import def, { value as renamed, callCount, bump, method, add } from './token-fixture.mjs';",
+      "import * as ns from './token-fixture.mjs';",
       "import { a, callB } from './cycle-a.mjs';",
       "export * from './reexport.mjs';",
       "export * as rns from './reexport.mjs';",

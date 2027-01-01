@@ -11,7 +11,7 @@
 //    required in strict; present channels must still be finite 0..1.
 //
 // 2) direction/fillMode/playState/timingFunction all accept case-insensitive
-//    keywords (producer parses them case-insensitively, values.mjs), but
+//    keywords (the retired JS value parser parsed them case-insensitively), but
 //    iterationCount compared === 'infinite', rejecting 'Infinite'. The
 //    keyword is now matched case-insensitively like its siblings; padded
 //    forms (' infinite ') stay rejected, matching the producer token shape.
