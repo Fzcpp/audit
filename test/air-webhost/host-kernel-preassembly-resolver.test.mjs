@@ -1,4 +1,4 @@
-// HOSTKR (M602): terminal host pre-assembly fallback cutover assertions.
+// HOSTKR (M602): terminal host pre-assembly resolver assertions.
 //
 //   1. Source hygiene for `src/air-webhost/host.mjs`: 0 `StyleResolver`
 //      substrings, no JS engine module import (`'../air-style/resolver.mjs'`

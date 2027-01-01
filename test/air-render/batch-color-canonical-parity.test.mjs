@@ -34,7 +34,7 @@ test.after(() => {
 // corpus entry to the kernel within 1e-6 per channel without throwing.
 // Independent literal spec coverage for the color-mix interpolation spaces and
 // color() spaces lives in test/air-style/color-mix-spaces.test.mjs and
-// test/air-style-kernel/cutover-final-color-length-parse.test.mjs.
+// test/air-style-kernel/color-length-parse.test.mjs.
 const EPS = 1e-6;
 
 function kernelReferenceColor(css, currentColor) {

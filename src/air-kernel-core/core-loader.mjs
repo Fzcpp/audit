@@ -47,9 +47,10 @@ export const CORE_CORE_EXPORTS = Object.freeze([
 
 // ---------------------------------------------------------------------------
 // Core ABI v5 export surface (M396, M418, M439, M456; the only profile this
-// loader accepts since M483 S5-7a). The ABI 1-4 profiles and their artifacts
-// (`crates/audit-core/{dist-v1,dist-v2,dist-v3,dist-v4,dist-v5}`) are retired: every
-// export table below is the exact committed dist surface.
+// loader accepts since M483 S5-7a). The ABI 1-4 profiles and their retired
+// historical multi-dist artifact layouts are gone: `crates/audit-core/dist` is
+// the single authoritative artifact directory, and every export table below is
+// the exact committed dist surface.
 //
 //   321 required function exports = core 2 + arena 7 + layout 54 (44 v3 +
 //   5 text-layout-v1 + 4 sticky-v1 + 1 math-expr-v1) + style 101 (20 v4 + 8 selector-parse +
