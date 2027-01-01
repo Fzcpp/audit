@@ -16,15 +16,13 @@ import { readFileSync } from 'node:fs';
 
 import {
   STYLE_KERNEL_ERROR,
-  STYLE_KERNEL_STATUS,
   STYLE_KERNEL_UST1_MAGIC,
   STYLE_KERNEL_UST1_VERSION,
   StyleKernelError,
-  createStyleKernelBridge,
   decodeSideTables,
   decodeUst1SideTables,
-  encodeTree,
-} from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+} from '../../src/air-contracts/style-side-tables-kernel-codec.mjs';
+import { encodeTreeV2 } from '../../src/air-style/kernel-tree-encode.mjs';
 import { decodeUst1, encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import {
   SIDE_TABLE_KIND,
@@ -36,7 +34,6 @@ import { doc, el } from '../air-style/helpers.mjs';
 import {
   decodeSideTables as referenceDecodeSideTables,
   decodeUst1SideTables as referenceDecodeUst1SideTables,
-  loadWasmBytes,
   runKernel,
 } from './wasm.mjs';
 
@@ -224,7 +221,7 @@ function legacyEmptySst1() {
 function emptyKernelInputs() {
   const rules = encodePrecompiledRules({ version: 1, rules: [] });
   const root = doc([el('div', { className: 'x' })]);
-  return { rules, tree: encodeTree(root, { viewport: VIEWPORT }) };
+  return { rules, tree: encodeTreeV2(root, { viewport: VIEWPORT }) };
 }
 
 test('M182 empty kernel emits non-canonical UST1 v1 with no pool and JS encodeUst1 byte parity', async () => {
@@ -424,50 +421,6 @@ test('M182 UST1 decoder rejects fontChainId, flexBasis edge cases and malformed 
   expectSst1Invalid(() => decodeSideTables(badMagic), /bad magic/);
 });
 
-test('M182 bridge row-count cross-check fails closed when wasm counts disagree with the UST1 decode', async () => {
-  const { rules, tree } = emptyKernelInputs();
-  const { instance } = await WebAssembly.instantiate(loadWasmBytes(), {});
-  const real = instance.exports;
-  let called = false;
-  const wrapped = {};
-  for (const name of [
-    'memory',
-    'air_style_abi_version',
-    'air_style_session_new',
-    'air_style_session_free',
-    'air_style_input_ensure',
-    'air_style_input_ptr',
-    'air_style_register_rules',
-    'air_style_set_tree',
-    'air_style_resolve',
-    'air_style_node_count',
-    'air_style_styles_ptr',
-    'air_style_errors_ptr',
-    'air_style_recomputed_count',
-    'air_style_side_bytes_ptr',
-    'air_style_side_bytes_len',
-  ]) {
-    wrapped[name] = real[name];
-  }
-  wrapped.air_style_side_row_count = (handle, kind) => {
-    called = true;
-    return kind === 0 ? 3 : real.air_style_side_row_count(handle, kind);
-  };
-  const bridge = createStyleKernelBridge({ wasmExports: wrapped });
-  assert.throws(
-    () => bridge.resolve({ rules, tree, allowNodeErrors: true }),
-    (err) => {
-      assert.ok(err instanceof StyleKernelError);
-      assert.equal(err.code, STYLE_KERNEL_ERROR.ABI_VIOLATION);
-      assert.match(err.message, /side-table row count mismatch/);
-      assert.deepEqual(err.details, { kind: 0, table: 'gradients', wasmCount: 3, decodedCount: 0 });
-      return true;
-    },
-  );
-  assert.ok(called, 'bridge consulted air_style_side_row_count');
-  assert.equal(STYLE_KERNEL_STATUS.SIDE_ENCODE_FAILED, 30);
-});
-
 // --- P1-1 live parity: colliding cross-category string names ---
 
 function rulesToApr1(rules) {
@@ -518,22 +471,18 @@ test('M182 live kernel/bridge roundtrip for colliding cross-category string name
     el('div', { className: 'collide-fp' }),
     el('div', { className: 'collide-ctl' }),
   ]);
-  const tree = encodeTree(root, { viewport: VIEWPORT });
+  const tree = encodeTreeV2(root, { viewport: VIEWPORT });
 
-  // The live bridge previously threw STYLE_KERNEL_UST1_INVALID for any
+  // The live kernel previously threw STYLE_KERNEL_UST1_INVALID for any
   // StringId shared by two categories; valid colliding CSS must resolve.
-  const bridge = createStyleKernelBridge({ wasmBytes: loadWasmBytes() });
-  const resolved = bridge.resolve({ rules: rulesBytes, tree });
-  assert.equal(resolved.ok, true);
-  assert.ok(resolved.nodeCount >= 5);
-  assert.ok(resolved.errors.every((code) => code === 0));
-
   const run = await runKernel(rulesBytes, tree);
   assert.equal(run.status, 0);
-  assert.deepEqual(resolved.sideTables, run.sideTables);
-  assert.deepEqual(resolved.sideTables, decodeUst1SideTables(run.sideBytes));
-  assert.deepEqual(resolved.sideTables, referenceDecodeUst1SideTables(run.sideBytes));
-  assert.deepEqual(resolved.sideTables, referenceDecodeSideTables(run.sideBytes));
+  assert.ok(run.nodeCount >= 5);
+  assert.ok(run.errors.every((code) => code === 0));
+  const sideTables = decodeUst1SideTables(run.sideBytes);
+  assert.deepEqual(sideTables, run.sideTables);
+  assert.deepEqual(sideTables, referenceDecodeUst1SideTables(run.sideBytes));
+  assert.deepEqual(sideTables, referenceDecodeSideTables(run.sideBytes));
 
   // The single deduplicated UST1 pool keeps one StringId per shared name.
   const raw = decodeUst1(run.sideBytes);
@@ -549,7 +498,7 @@ test('M182 live kernel/bridge roundtrip for colliding cross-category string name
   // class, each animation entry + transition entry) over three font families
   // (spin, opacity, SomeFont), three keyframes names (spin, transform, other)
   // and three transition properties (opacity, transform, color).
-  const st = resolved.sideTables;
+  const st = sideTables;
   assert.deepEqual(st.fontFamilies, ['spin', 'opacity', 'SomeFont'], 'font family pool literal order');
   assert.deepEqual(st.keyframes, ['spin', 'transform', 'other'], 'keyframes pool literal order');
   assert.deepEqual(st.properties, ['opacity', 'transform', 'color'], 'transition properties pool literal order');
@@ -587,10 +536,10 @@ test('M182 live kernel/bridge roundtrip for colliding cross-category string name
   // Spot checks on the colliding rows: keyframe name == transition property
   // name, keyframe name == font family name, font family == transition
   // property name.
-  const resolvedAnimations = resolved.sideTables.animations.map((row) => row.entries.map((entry) => ({
+  const resolvedAnimations = sideTables.animations.map((row) => row.entries.map((entry) => ({
     entryKind: entry.entryKind,
-    keyframe: entry.keyframesRef === 0 ? 0 : resolved.sideTables.keyframes[entry.keyframesRef - 1],
-    property: entry.propertyId === 0 ? 0 : resolved.sideTables.properties[entry.propertyId - 1],
+    keyframe: entry.keyframesRef === 0 ? 0 : sideTables.keyframes[entry.keyframesRef - 1],
+    property: entry.propertyId === 0 ? 0 : sideTables.properties[entry.propertyId - 1],
   })));
   assert.ok(
     resolvedAnimations.some((entries) => entries.length === 2
@@ -608,8 +557,8 @@ test('M182 live kernel/bridge roundtrip for colliding cross-category string name
       && entries[0].entryKind === 2 && entries[0].property === 'opacity'),
     'transition opacity must resolve to the shared font-family/property name',
   );
-  const familyStrings = resolved.sideTables.textExtras
-    .map((row) => (row.fontFamilyId === 0 ? 0 : resolved.sideTables.fontFamilies[row.fontFamilyId - 1]));
+  const familyStrings = sideTables.textExtras
+    .map((row) => (row.fontFamilyId === 0 ? 0 : sideTables.fontFamilies[row.fontFamilyId - 1]));
   assert.ok(familyStrings.includes('spin'), 'font-family spin resolves through the reconstructed pool');
   assert.ok(familyStrings.includes('opacity'), 'font-family opacity resolves through the reconstructed pool');
   assert.ok(familyStrings.includes('SomeFont'), 'distinct font-family SomeFont resolves');
