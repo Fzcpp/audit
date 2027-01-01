@@ -5633,29 +5633,62 @@ function tableEnumOf(gl, name, fallback) {
   }
 }
 
+// M780: depth-indexed scratch pools keep the per-upload saved unpack pairs and
+// the borrowed-unit record allocation-free while staying reentrant-safe: a
+// nested table upload (e.g. a host hook firing inside texSubImage2D) claims the
+// next pool slot and leaves the outer slot untouched. Each entry is claimed
+// before the throwing work and returned to the pool (by identity) on throw or
+// in the matching restore / release helper.
+const tableUnpackSavedPool = [];
+let tableUnpackSavedDepth = 0;
+
 function pinTableUnpackState(gl) {
-  const saved = [];
-  if (!gl || typeof gl.pixelStorei !== 'function') return saved;
+  if (!gl || typeof gl.pixelStorei !== 'function') return [];
   const canQuery = typeof gl.getParameter === 'function';
-  for (let i = 0; i < UNPACK_PIN_NAMES.length; i += 1) {
-    const [name, fallbackEnum, pinned] = UNPACK_PIN_NAMES[i];
-    const pname = tableEnumOf(gl, name, fallbackEnum);
-    let alreadyPinned = false;
-    if (canQuery) {
-      try {
-        const prev = gl.getParameter(pname);
-        if (prev === pinned) alreadyPinned = true;
-        else if (typeof prev === 'boolean' || (typeof prev === 'number' && Number.isFinite(prev))) saved.push(pname, prev);
-      } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; }
-    }
-    if (alreadyPinned) continue;
-    try { gl.pixelStorei(pname, pinned); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; }
+  let saved = tableUnpackSavedPool[tableUnpackSavedDepth];
+  if (saved === undefined) {
+    saved = [];
+    tableUnpackSavedPool[tableUnpackSavedDepth] = saved;
   }
+  saved.length = 0;
+  tableUnpackSavedDepth += 1;
+  let savedCount = 0;
+  try {
+    for (let i = 0; i < UNPACK_PIN_NAMES.length; i += 1) {
+      const entry = UNPACK_PIN_NAMES[i];
+      const pname = tableEnumOf(gl, entry[0], entry[1]);
+      const pinned = entry[2];
+      let alreadyPinned = false;
+      if (canQuery) {
+        try {
+          const prev = gl.getParameter(pname);
+          if (prev === pinned) alreadyPinned = true;
+          else if (typeof prev === 'boolean' || (typeof prev === 'number' && Number.isFinite(prev))) {
+            saved[savedCount] = pname;
+            saved[savedCount + 1] = prev;
+            savedCount += 2;
+          }
+        } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; }
+      }
+      if (alreadyPinned) continue;
+      try { gl.pixelStorei(pname, pinned); } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; }
+    }
+  } catch (error) {
+    if (tableUnpackSavedDepth > 0 && tableUnpackSavedPool[tableUnpackSavedDepth - 1] === saved) {
+      tableUnpackSavedDepth -= 1;
+    }
+    throw error;
+  }
+  saved.length = savedCount;
   return saved;
 }
 
 function restoreTableUnpackState(gl, saved) {
-  if (!gl || typeof gl.pixelStorei !== 'function' || !Array.isArray(saved) || saved.length === 0) return;
+  if (!Array.isArray(saved)) return;
+  if (tableUnpackSavedDepth > 0 && saved === tableUnpackSavedPool[tableUnpackSavedDepth - 1]) {
+    tableUnpackSavedDepth -= 1;
+  }
+  if (!gl || typeof gl.pixelStorei !== 'function' || saved.length === 0) return;
   for (let i = 0; i < saved.length; i += 2) {
     try {
       gl.pixelStorei(saved[i], saved[i + 1]);
@@ -5875,27 +5908,68 @@ function queryMaxTextureSize(gl) {
   }
 }
 
+// M780: borrowed-unit records live in a depth-indexed scratch pool (one object
+// per nesting depth, reused across uploads) so the per-upload borrow/restore
+// pair allocates nothing. Fields are written only after both state queries
+// succeed and cleared when the record is released, so a pooled record never
+// retains a texture handle.
+const tableBorrowPool = [];
+let tableBorrowDepth = 0;
+
 // M1462 upload-side borrow/restore: switch ACTIVE_TEXTURE only when it is not
 // already the table unit (restore once at the end), and release the borrowed
 // unit without rebinding a texture it already holds or one this call deleted.
+// M780: ACTIVE_TEXTURE is queried once and the result drives both the switch
+// decision and the restore; TEXTURE_BINDING_2D is read once on the unit that
+// will receive the upload.
 function borrowTableUnit(gl, unit) {
-  const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : 0x84c0;
-  const targetUnit = texture0Enum + unit;
-  const canSwitchActive = typeof gl.activeTexture === 'function';
-  const prevActive = canSwitchActive ? queryTableActiveTexture(gl) : undefined;
-  let activeSwitched = false;
-  if (prevActive !== targetUnit && typeof gl.activeTexture === 'function') {
-    try {
-      gl.activeTexture(targetUnit);
-      activeSwitched = true;
-    } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* best-effort: remain on the current unit */ }
+  let borrowed = tableBorrowPool[tableBorrowDepth];
+  if (borrowed === undefined) {
+    borrowed = { texture0Enum: 0, prevActive: undefined, activeSwitched: false, prevBinding: undefined };
+    tableBorrowPool[tableBorrowDepth] = borrowed;
   }
-  const prevBinding = queryTableTextureBinding(gl);
-  return { texture0Enum, prevActive, activeSwitched, prevBinding };
+  tableBorrowDepth += 1;
+  try {
+    const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : 0x84c0;
+    const targetUnit = texture0Enum + unit;
+    const canSwitchActive = typeof gl.activeTexture === 'function';
+    const prevActive = canSwitchActive ? queryTableActiveTexture(gl) : undefined;
+    let activeSwitched = false;
+    if (canSwitchActive && prevActive !== targetUnit) {
+      try {
+        gl.activeTexture(targetUnit);
+        activeSwitched = true;
+      } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* best-effort: remain on the current unit */ }
+    }
+    const prevBinding = queryTableTextureBinding(gl);
+    borrowed.texture0Enum = texture0Enum;
+    borrowed.prevActive = prevActive;
+    borrowed.activeSwitched = activeSwitched;
+    borrowed.prevBinding = prevBinding;
+  } catch (error) {
+    if (tableBorrowDepth > 0 && tableBorrowPool[tableBorrowDepth - 1] === borrowed) {
+      tableBorrowDepth -= 1;
+    }
+    throw error;
+  }
+  return borrowed;
 }
 
 function releaseTableUnit(gl, borrowed, unit, stateTexture, deletedTexture) {
-  const { texture0Enum, prevActive, activeSwitched, prevBinding } = borrowed;
+  if (!borrowed || typeof borrowed !== 'object') return;
+  const texture0Enum = borrowed.texture0Enum;
+  const prevActive = borrowed.prevActive;
+  const activeSwitched = borrowed.activeSwitched;
+  const prevBinding = borrowed.prevBinding;
+  // Release the pooled scratch slot before any GL call: a propagating
+  // ValueCoreAdapterError must not leave the pool depth stuck, and clearing
+  // the fields drops the texture handle reference immediately.
+  if (tableBorrowDepth > 0 && borrowed === tableBorrowPool[tableBorrowDepth - 1]) {
+    tableBorrowDepth -= 1;
+  }
+  borrowed.prevActive = undefined;
+  borrowed.prevBinding = undefined;
+  borrowed.activeSwitched = false;
   // A non-empty borrowed binding is a foreign texture (host icon / shadow
   // map): put it back exactly. An empty unit keeps the table texture bound
   // (M788/M1415 empty-unit semantics). M1415: never restore a binding this
