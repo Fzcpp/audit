@@ -6,11 +6,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  createTextureManager,
-  createGlyphAtlasUploader,
-  coalesceDirtyRects,
-} from '../../src/air-texture/index.mjs';
+import { createTextureManager } from '../../src/air-texture/texture-manager.mjs';
+import { createGlyphAtlasUploader } from '../../src/air-texture/atlas-texture-uploader.mjs';
+import { coalesceDirtyRects } from '../../src/air-texture/atlas-dirty.mjs';
 import { createGlyphPageAllocator } from '../../src/air-texture/glyph-page.mjs';
 import { createAssemblyTexturePipeline } from '../../src/air-assembly/texture-pipeline.mjs';
 import { createGlyphAtlas } from '../../src/air-font/glyph-atlas.mjs';

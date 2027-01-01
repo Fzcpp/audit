@@ -6,14 +6,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { createTextureManager } from '../../src/air-texture/texture-manager.mjs';
 import {
-  createTextureManager,
   createGlyphAtlasUploader,
   createAtlasTextureUploader,
+} from '../../src/air-texture/atlas-texture-uploader.mjs';
+import {
   coalesceDirtyRects,
   normalizeDirtyRect,
   createAtlasUploadBatcher,
-} from '../../src/air-texture/index.mjs';
+} from '../../src/air-texture/atlas-dirty.mjs';
 import { createGlyphAtlas } from '../../src/air-font/glyph-atlas.mjs';
 import { createGlyphPageAllocator } from '../../src/air-texture/glyph-page.mjs';
 import { GL } from './helpers.mjs';

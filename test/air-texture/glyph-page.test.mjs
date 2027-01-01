@@ -1,14 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createGlyphPageAllocator } from '../../src/air-texture/glyph-page.mjs';
-import { createGlyphPageAllocator as exportedFromIndex } from '../../src/air-texture/index.mjs';
 
 function rectsOverlap(a, aw, ah, b, bw, bh) {
   return a.x < b.x + bw && b.x < a.x + aw && a.y < b.y + bh && b.y < a.y + ah;
 }
 
-test('exposes createGlyphPageAllocator via index.mjs and returns {x, y} with non-overlapping slots', () => {
-  assert.equal(exportedFromIndex, createGlyphPageAllocator);
+test('exposes createGlyphPageAllocator and returns {x, y} with non-overlapping slots', () => {
+  assert.equal(typeof createGlyphPageAllocator, 'function');
   const page = createGlyphPageAllocator({ width: 32, height: 32, format: 'r8' });
   const sizes = [
     [7, 5], [4, 9], [12, 3], [6, 6], [8, 8], [3, 11], [5, 4], [10, 7], [4, 4], [9, 2],

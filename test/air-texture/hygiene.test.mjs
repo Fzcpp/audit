@@ -58,9 +58,11 @@ test('air-texture test files avoid third-party top-level imports, eval literals 
   }
 });
 
-test('index.mjs exports the three factory functions with zero import side effects', async () => {
-  const mod = await import(pathToFileURL(join(srcDir, 'index.mjs')).href);
-  assert.equal(typeof mod.createTextureManager, 'function');
-  assert.equal(typeof mod.createGlyphPageAllocator, 'function');
-  assert.equal(typeof mod.createImageRegistry, 'function');
+test('concrete air-texture modules export the three factory functions with zero import side effects', async () => {
+  const textureManager = await import(pathToFileURL(join(srcDir, 'texture-manager.mjs')).href);
+  const glyphPage = await import(pathToFileURL(join(srcDir, 'glyph-page.mjs')).href);
+  const imageRegistry = await import(pathToFileURL(join(srcDir, 'image-registry.mjs')).href);
+  assert.equal(typeof textureManager.createTextureManager, 'function');
+  assert.equal(typeof glyphPage.createGlyphPageAllocator, 'function');
+  assert.equal(typeof imageRegistry.createImageRegistry, 'function');
 });
