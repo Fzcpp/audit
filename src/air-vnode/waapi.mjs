@@ -249,34 +249,73 @@ function formatNumber(n) {
   const r = Math.round(n * 10000) / 10000;
   return String(Object.is(r, -0) ? 0 : r);
 }
-/** Numeric-token interpolation; null when structures are incompatible. */
-function interpolateNumeric(a, b, t) {
+// HOT2: per-(a, b) interpolation plans are keyed by the two immutable source
+// strings and only hold derived numbers/text/units, so entries never go stale
+// and are never exposed to callers. Per-frame sampling walks the plan instead
+// of re-tokenizing and re-resolving unit compatibility every tick.
+const INTERPOLATE_CACHE_MAX = 512;
+let interpolationPlanCount = 0;
+let interpolationPlans = new Map();
+function interpolationPlanFor(a, b) {
+  let inner = interpolationPlans.get(a);
+  const plan = inner === undefined ? undefined : inner.get(b);
+  if (plan !== undefined) return plan;
   const ta = splitNumericTokens(a);
   const tb = splitNumericTokens(b);
-  if (ta.length !== tb.length) return null;
-  let out = '';
-  for (let i = 0; i < ta.length; i++) {
-    const xa = ta[i]; const xb = tb[i];
-    if (xa.text !== undefined) {
-      if (xb.text !== xa.text) return null;
-      out += xa.text;
-      continue;
+  let built = null;
+  if (ta.length === tb.length) {
+    const n = ta.length;
+    const texts = new Array(n);
+    const numsA = new Float64Array(n);
+    const deltas = new Float64Array(n);
+    const units = new Array(n);
+    let ok = true;
+    for (let i = 0; i < n; i++) {
+      const xa = ta[i]; const xb = tb[i];
+      if (xa.text !== undefined) {
+        if (xb.text !== xa.text) { ok = false; break; }
+        texts[i] = xa.text;
+        continue;
+      }
+      if (xb.num === undefined) { ok = false; break; }
+      let unitA = xa.unit; let unitB = xb.unit;
+      if (unitA !== unitB) {
+        if (xa.num === 0 && unitA === '') unitA = unitB;
+        else if (xb.num === 0 && unitB === '') unitB = unitA;
+        else { ok = false; break; }
+      }
+      texts[i] = null;
+      numsA[i] = xa.num;
+      deltas[i] = xb.num - xa.num;
+      units[i] = unitA;
     }
-    let unitA = xa.unit; let unitB = xb.unit;
-    if (unitA !== unitB) {
-      if (xa.num === 0 && unitA === '') unitA = unitB;
-      else if (xb.num === 0 && unitB === '') unitB = unitA;
-      else return null;
-    }
-    out += formatNumber(xa.num + (xb.num - xa.num) * t) + unitA;
+    if (ok) built = { n, texts, numsA, deltas, units };
   }
-  return out;
+  if (interpolationPlanCount >= INTERPOLATE_CACHE_MAX) {
+    interpolationPlans = new Map();
+    interpolationPlanCount = 0;
+    inner = undefined;
+  }
+  if (inner === undefined) {
+    inner = new Map();
+    interpolationPlans.set(a, inner);
+  }
+  inner.set(b, built);
+  interpolationPlanCount++;
+  return built;
 }
 function interpolateValue(a, b, t) {
   if (a === b) return a;
-  const numeric = interpolateNumeric(typeof a === 'string' ? a : safeString(a), typeof b === 'string' ? b : safeString(b), t);
-  if (numeric !== null) return numeric;
-  return t < 0.5 ? a : b;
+  const plan = interpolationPlanFor(typeof a === 'string' ? a : safeString(a), typeof b === 'string' ? b : safeString(b));
+  if (plan === null) return t < 0.5 ? a : b;
+  const { n, texts, numsA, deltas, units } = plan;
+  let out = '';
+  for (let i = 0; i < n; i++) {
+    const text = texts[i];
+    if (text !== null) { out += text; continue; }
+    out += formatNumber(numsA[i] + deltas[i] * t) + units[i];
+  }
+  return out;
 }
 
 export class VKeyframeEffect {
@@ -345,6 +384,11 @@ export class VAnimation {
     this._timer = null;
     this._hold = null;
     this._finishedAt = null;
+    // HOT2: per-animation scratch reused by per-frame phase sampling plus a
+    // single timer callback, so ticking does not allocate fresh closures or
+    // { phase, progress } objects every frame.
+    this._phaseScratch = { phase: 'idle', progress: 0 };
+    this._timerCallback = () => { this._timer = null; this._tick(); };
     this._rate = this._timing.playbackRate;
     this._startStamp = this._now();
     // 负速率从终点反向起播、零速率冻结在起点（M901-fix）。
@@ -461,23 +505,33 @@ export class VAnimation {
     this._startStamp = this._now() - localMs / this._rate;
     this._hold = null;
   }
-  _phaseAt(localMs) {
-    const { delay } = this._timing;
-    const total = this._totalMs();
-    const end = this._endTimeMs();
-    if (localMs < delay) return { phase: 'before', progress: 0 };
+  // HOT2: per-frame phase evaluation writes into the per-animation scratch
+  // object so ticking does not allocate a fresh { phase, progress } each
+  // frame; `_phaseAt` still returns a fresh copy for any other caller.
+  _phaseInto(localMs, out) {
+    const timing = this._timing;
+    const delay = timing.delay;
+    const dur = timing.duration;
+    const total = dur * timing.iterations;
+    const end = delay + total + timing.endDelay;
+    if (localMs < delay) { out.phase = 'before'; out.progress = 0; return out; }
     const active = localMs - delay;
-    if (this._durationMs() === 0 || (Number.isFinite(total) && active >= total)) {
-      return { phase: 'after', progress: this._endProgress() };
+    if (dur === 0 || (Number.isFinite(total) && active >= total)) {
+      out.phase = 'after'; out.progress = this._endProgress(); return out;
     }
-    if (localMs >= end) return { phase: 'after', progress: this._endProgress() };
-    const iterIndex = Math.floor(active / this._durationMs()) + this._timing.iterationStart;
-    let p = (active - Math.floor(active / this._durationMs()) * this._durationMs()) / this._durationMs();
-    const dir = this._timing.direction;
+    if (localMs >= end) { out.phase = 'after'; out.progress = this._endProgress(); return out; }
+    const iterIndex = Math.floor(active / dur) + timing.iterationStart;
+    let p = (active - Math.floor(active / dur) * dur) / dur;
+    const dir = timing.direction;
     if (dir === 'reverse') p = 1 - p;
     else if (dir === 'alternate' && iterIndex % 2 === 1) p = 1 - p;
     else if (dir === 'alternate-reverse' && iterIndex % 2 === 0) p = 1 - p;
-    return { phase: 'active', progress: p };
+    out.phase = 'active'; out.progress = p;
+    return out;
+  }
+  _phaseAt(localMs) {
+    const ph = this._phaseInto(localMs, this._phaseScratch);
+    return { phase: ph.phase, progress: ph.progress };
   }
   _endProgress() {
     const totalIters = this._timing.iterations;
@@ -491,7 +545,7 @@ export class VAnimation {
   _computedProgress() {
     const ct = this.currentTime;
     if (ct === null) return null;
-    return this._phaseAt(ct).progress;
+    return this._phaseInto(ct, this._phaseScratch).progress;
   }
   // ---- style application ----
   _style() {
@@ -504,15 +558,30 @@ export class VAnimation {
   _propTracks() {
     if (this._tracks) return this._tracks;
     const tracks = new Map();
-    for (const frame of this._keyframes) {
-      for (const [rawKey, value] of entriesSafe(frame)) {
+    const frames = this._keyframes;
+    for (let fi = 0; fi < frames.length; fi++) {
+      const frame = frames[fi];
+      const pairs = entriesSafe(frame);
+      for (let pi = 0; pi < pairs.length; pi++) {
+        const rawKey = pairs[pi][0];
         if (NON_STYLE_KEYS.has(rawKey)) continue;
         const prop = toCamelStyleProp(rawKey);
-        if (!tracks.has(prop)) tracks.set(prop, []);
-        tracks.get(prop).push({ offset: frame.offset, value });
+        let list = tracks.get(prop);
+        if (list === undefined) { list = []; tracks.set(prop, list); }
+        list.push({ offset: frame.offset, value: pairs[pi][1] });
       }
     }
-    for (const list of tracks.values()) list.sort((a, b) => a.offset - b.offset);
+    // HOT2: keep prop/list arrays so per-frame sampling iterates indices
+    // instead of allocating a Map entry pair per property per tick.
+    const propNames = [];
+    const trackLists = [];
+    for (const [prop, list] of tracks) {
+      list.sort((a, b) => a.offset - b.offset);
+      propNames.push(prop);
+      trackLists.push(list);
+    }
+    this._trackProps = propNames;
+    this._trackLists = trackLists;
     this._tracks = tracks;
     return tracks;
   }
@@ -537,7 +606,12 @@ export class VAnimation {
   _applyProgress(progress) {
     const style = this._style();
     if (!style || !this._keyframes.length) return;
-    for (const [prop, track] of this._propTracks()) {
+    this._propTracks();
+    const propNames = this._trackProps;
+    const trackLists = this._trackLists;
+    for (let ti = 0; ti < propNames.length; ti++) {
+      const prop = propNames[ti];
+      const track = trackLists[ti];
       this._saveBase(prop);
       let value;
       if (!track.length) continue;
@@ -692,7 +766,14 @@ export class VAnimation {
   commitStyles() {
     if (this.playState === 'idle') return;
     const ct = this.currentTime;
-    const ph = ct === null ? { phase: 'after', progress: this._endProgress() } : this._phaseAt(ct);
+    let ph;
+    if (ct === null) {
+      ph = this._phaseScratch;
+      ph.phase = 'after';
+      ph.progress = this._endProgress();
+    } else {
+      ph = this._phaseInto(ct, this._phaseScratch);
+    }
     this._applyProgress(ph.progress);
     // Bake applied values as the new baseline so cancel() restoration keeps them.
     const style = this._style();
@@ -736,11 +817,11 @@ export class VAnimation {
   _schedule() {
     if (this._timer !== null || this.playState !== 'running') return;
     if (typeof setTimeout === 'function') {
-      this._timer = setTimeout(() => { this._timer = null; this._tick(); }, 16);
+      this._timer = setTimeout(this._timerCallback, 16);
       if (this._timer && typeof this._timer.unref === 'function') this._timer.unref();
     } else if (typeof queueMicrotask === 'function') {
       this._timer = 'microtask';
-      queueMicrotask(() => { this._timer = null; this._tick(); });
+      queueMicrotask(this._timerCallback);
     }
   }
   _tick() {
@@ -750,14 +831,14 @@ export class VAnimation {
     // M901-fix：负速率播到起点（currentTime<=delay 前相改为 before 且已越过起点）
     // 或正速率 seek 越过终点时，统一在 tick 收尾，避免悬挂 running。
     if (this._rate < 0 && ct <= 0 && this._hold === null && this._startStamp !== null) {
-      const ph0 = this._phaseAt(ct);
+      const ph0 = this._phaseInto(ct, this._phaseScratch);
       if (ph0.phase === 'before') {
         // 反向播完停在起点进度 0（M901-fix）：fill 保留时应用起点值而非终点值。
         this._complete(0);
         return;
       }
     }
-    const ph = this._phaseAt(ct);
+    const ph = this._phaseInto(ct, this._phaseScratch);
     if (this._totalMs() === 0 && this._durationMs() === 0) {
       const fill = this._timing.fill;
       if (fill === 'forwards' || fill === 'both') this._applyProgress(this._endProgress());
