@@ -1,26 +1,28 @@
 /**
- * Pure JS capability / feature router for the unified core vs. legacy table
- * routing contract.
+ * Pure JS capability / feature router for the unified core (ABI 5 only).
  *
- * The unified persistent core (`audit_core.wasm`, ADR-030) is expected to
- * export a `air_core_capabilities() -> u32` probe next to
- * `air_core_abi_version()`. Until that Rust export lands, this module is the
- * JS-side contract: it parses a caller-supplied u32 bitmask (or reads the
- * export when the host already provides one), knows which bit gates which
- * namespace, and decides per namespace whether a caller may use the core
- * table or must stay on the legacy table.
+ * The unified persistent core (`audit_core.wasm`, ADR-030) exports a
+ * `air_core_capabilities() -> u32` probe next to `air_core_abi_version()`.
+ * This module is the JS-side capability contract: it parses a caller-supplied
+ * u32 bitmask (or reads the export when the host provides one), knows which
+ * bit gates which namespace, and decides per namespace whether a caller may
+ * use the core table. There is no alternate routing mode: a clear namespace
+ * bit or an unknown namespace denies core use.
  *
- * Namespaces (export prefixes in the unified core / per-kernel dist artifacts
- * under `crates/<crate>/dist/`):
- *   - `layout`  -> `air_layout_*`  (audit-layout-kernel)
- *   - `style`   -> `air_style_*`   (audit-style-kernel)
- *   - `render`  -> `air_render_*`  (unified core render namespace)
- *   - `font`    -> `fs_*`          (audit-font-shaper)
+ * Namespaces (export prefixes in the unified core):
+ *   - `layout`  -> `air_layout_*`
+ *   - `style`   -> `air_style_*`
+ *   - `render`  -> `air_render_*`
+ *   - `font`    -> `fs_*`
+ *   - `hit`     -> `air_hit_*`
+ *   - `svg`     -> `air_svg_*`
+ *   - `anim`    -> `air_anim_*`
+ *   - `arena`   -> `air_arena_*`
  *
  * Fail-closed contract:
  *   - An unknown namespace never routes to the core: `canUseCore` returns
- *     `false` and `route` returns the legacy table (or `null` when no legacy
- *     table was registered for that namespace).
+ *     `false` and `route` returns `null`. `decide.route` is `'core'` or `null`
+ *     (`routeKind` likewise returns `'core'` or `null`).
  *   - An invalid bitmask (non-number, non-integer, negative, above u32,
  *     NaN/Infinity, bigint, or a mask carrying bits outside `KNOWN_MASK`)
  *     throws `CapabilityRouterError` from every entry point that accepts a
@@ -31,10 +33,11 @@
  *     capabilities/exports/options/tables objects) are wrapped into
  *     `CapabilityRouterError` with the original error preserved as `cause`;
  *     no raw getter error escapes this module's entry points.
- *   - Forced modes are validated at construction; `forced: 'core'` still
- *     requires the namespace bit to be set ("force" means "trust the
- *     capability probe, never fall back to legacy probing heuristics" for
- *     tests, it does not invent capabilities the core did not advertise).
+ *   - `options.mode`, when supplied, must be `'core'`. Any other value fails
+ *     closed with `CAPABILITY_ROUTER_INVALID_MODE`. Removed routing switches
+ *     (`options.legacyTables`, `options.force`, `options.forceCore`,
+ *     `options.forceLegacy`) fail closed with `CapabilityRouterError` rather
+ *     than overriding capability bits or selecting an alternate table.
  *
  * This module performs no I/O, no wasm instantiation and no `node:` imports:
  * namespace tables are opaque caller-supplied values (bridge instances,
@@ -201,17 +204,6 @@ export const CORE_KNOWN_MASK = CORE_KNOWN_MASK_V5;
 export const CORE_NAMESPACE_CAP = CORE_NAMESPACE_CAP_V5;
 export const CORE_NAMESPACES = CORE_NAMESPACES_V5;
 export const CORE_NAMESPACE_PREFIX = CORE_NAMESPACE_PREFIX_V5;
-
-export const CORE_ROUTER_MODE = Object.freeze({
-  AUTO: 'auto',
-  CORE: 'core',
-  LEGACY: 'legacy',
-});
-
-export const CORE_ROUTE = Object.freeze({
-  CORE: 'core',
-  LEGACY: 'legacy',
-});
 
 export const CAPABILITY_ROUTER_ERROR = Object.freeze({
   INVALID_CAPABILITIES: 'CAPABILITY_ROUTER_INVALID_CAPABILITIES',
@@ -411,7 +403,7 @@ export function readCapabilitiesFromExports(exportsObj, options = {}) {
   );
   if (typeof fn !== 'function') {
     throw new CapabilityRouterError(
-      'cannot read air_core_capabilities: export is missing (legacy artifact?)',
+      'cannot read air_core_capabilities: export is missing',
       CAPABILITY_ROUTER_ERROR.CAPABILITIES_UNAVAILABLE,
       {},
     );
@@ -498,7 +490,7 @@ export function capabilityForNamespace(namespace, options = {}) {
 
 /**
  * Frozen snapshot of a validated mask: which namespaces / features the core
- * advertises. Pure and deterministic; does not apply forced modes.
+ * advertises. Pure and deterministic.
  */
 export function describeCapabilities(capabilities, options = {}) {
   const profile = profileFromOptions(options);
@@ -545,8 +537,7 @@ export function describeCapabilities(capabilities, options = {}) {
 /**
  * Core decision predicate: true only when the mask is valid, the namespace
  * is known, and its bit is set. Unknown namespaces deny (return `false`)
- * instead of throwing, so routing code can stay on the legacy path; an
- * invalid mask still throws fail-closed.
+ * instead of throwing; an invalid mask still throws fail-closed.
  *
  * @param {number|object} capabilities mask, exports object, or wrapper
  * @param {string} namespace one of the ABI 5 namespaces
@@ -565,12 +556,10 @@ export function canUseCore(capabilities, namespace, options = {}) {
 // ---------------------------------------------------------------------------
 
 function normalizeMode(value, label) {
-  if (value === undefined || value === null) return CORE_ROUTER_MODE.AUTO;
-  if (value === CORE_ROUTER_MODE.AUTO || value === CORE_ROUTER_MODE.CORE || value === CORE_ROUTER_MODE.LEGACY) {
-    return value;
-  }
+  if (value === undefined || value === null) return 'core';
+  if (value === 'core') return value;
   throw new CapabilityRouterError(
-    `${label} must be one of auto|core|legacy, got ${describeValue(value)}`,
+    `${label} must be 'core' (only the core routing mode exists), got ${describeValue(value)}`,
     CAPABILITY_ROUTER_ERROR.INVALID_MODE,
     { mode: value },
   );
@@ -618,21 +607,17 @@ function normalizeTables(value, label, profile = CORE_CAPABILITY_PROFILES[5]) {
  *   unless `options.exports` is given.
  * @param {object} [options.exports] wasm exports-like object read through
  *   {@link readCapabilitiesFromExports} when `capabilities` is absent.
- * @param {string} [options.mode] `auto` (default) | `core` | `legacy`.
- *   `legacy` always routes to the legacy table. `core` routes to the core
- *   table only where the namespace bit is set (fail-closed: a clear bit
- *   still routes legacy). `auto` is the same decision, named for call sites
- *   that probe at runtime; both are deterministic functions of the mask.
+ * @param {string} [options.mode] `'core'` (default). Any other value fails
+ *   closed with `CAPABILITY_ROUTER_INVALID_MODE`.
  * @param {object} [options.coreTables] namespace -> core table (opaque).
- * @param {object} [options.legacyTables] namespace -> legacy table (opaque).
- * @param {object} [options.force] per-namespace deterministic overrides for
- *   tests: `{ layout: 'core'|'legacy'|true|false, ... }`. `true`/`'core'`
- *   still requires the namespace bit (fail-closed); `false`/`'legacy'`
- *   always routes legacy. Unknown namespaces are rejected at construction.
+ *   Only consulted when the namespace capability bit is set.
  * @param {5} [options.abi] core ABI capability profile; only `5` is accepted
  *   (default 5: known mask 0x7ffffffe, bits 1..30, eight namespaces layout /
  *   style / render / font / hit / svg / anim / arena). Retired ABI 1-4
  *   values fail closed with `CAPABILITY_ROUTER_INVALID_OPTIONS`.
+ *
+ * `options.legacyTables`, `options.force`, `options.forceCore` and
+ * `options.forceLegacy` are rejected with `CapabilityRouterError`.
  */
 export function createCapabilityRouter(optionsInput) {
   const options = assertPlainOptions(optionsInput, 'createCapabilityRouter options');
@@ -686,65 +671,27 @@ export function createCapabilityRouter(optionsInput) {
     'options.coreTables',
     profile,
   );
-  const legacyTables = normalizeTables(
-    readProperty(options, 'legacyTables', 'cannot read legacy tables', CAPABILITY_ROUTER_ERROR.INVALID_TABLES),
-    'options.legacyTables',
-    profile,
-  );
 
-  const forced = new Map();
-  const forceInput = readProperty(
-    options,
-    'force',
-    'cannot read forced modes',
-    CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
-  );
-  if (forceInput !== undefined && forceInput !== null) {
-    if (typeof forceInput !== 'object' || safeIsArray(forceInput)) {
+  // Removed transitional routing switches: reject fail-closed so a caller
+  // cannot silently select an alternate table or override capability bits.
+  for (const removedKey of ['legacyTables', 'forceCore', 'forceLegacy']) {
+    if (readOwnProperty(options, removedKey, `cannot read ${removedKey}`, CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS) !== undefined) {
       throw new CapabilityRouterError(
-        'options.force must be an object mapping namespace -> core|legacy|true|false',
+        `options.${removedKey} is not supported: routing is strictly by ABI 5 capability bits`,
         CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
-        {},
+        { option: removedKey },
       );
     }
-    let forceKeys;
-    try {
-      forceKeys = Object.keys(forceInput);
-    } catch (err) {
-      throw new CapabilityRouterError(
-        `options.force: enumerating namespaces threw: ${errorMessage(err)}`,
-        CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
-        { cause: err },
-      );
-    }
-    for (const key of forceKeys) {
-      if (!isKnownNamespace(key, { abi: profile.abi })) {
-        throw new CapabilityRouterError(
-          `options.force contains unknown namespace ${JSON.stringify(key)} (expected one of: ${profile.namespaces.join(', ')})`,
-          CAPABILITY_ROUTER_ERROR.UNKNOWN_NAMESPACE,
-          { namespace: key },
-        );
-      }
-      const raw = readProperty(
-        forceInput,
-        key,
-        `options.force.${key}`,
-        CAPABILITY_ROUTER_ERROR.INVALID_MODE,
-      );
-      if (raw === true || raw === CORE_ROUTE.CORE) forced.set(key, CORE_ROUTE.CORE);
-      else if (raw === false || raw === CORE_ROUTE.LEGACY) forced.set(key, CORE_ROUTE.LEGACY);
-      else {
-        throw new CapabilityRouterError(
-          `options.force.${key} must be 'core'|'legacy'|true|false, got ${describeValue(raw)}`,
-          CAPABILITY_ROUTER_ERROR.INVALID_MODE,
-          { namespace: key, mode: raw },
-        );
-      }
-    }
+  }
+  if (readProperty(options, 'force', 'cannot read forced modes', CAPABILITY_ROUTER_ERROR.INVALID_MODE) !== undefined) {
+    throw new CapabilityRouterError(
+      'options.force is not supported: routing is strictly by ABI 5 capability bits',
+      CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+      {},
+    );
   }
 
   Object.freeze(coreTables);
-  Object.freeze(legacyTables);
 
   function decide(namespace) {
     const known = isKnownNamespace(namespace, { abi: profile.abi });
@@ -752,34 +699,20 @@ export function createCapabilityRouter(optionsInput) {
     let route;
     let reason;
     if (!known) {
-      route = CORE_ROUTE.LEGACY;
+      route = null;
       reason = 'unknown-namespace';
-    } else if (forced.has(namespace)) {
-      if (forced.get(namespace) === CORE_ROUTE.LEGACY) {
-        route = CORE_ROUTE.LEGACY;
-        reason = 'forced-legacy';
-      } else if (bitSet) {
-        route = CORE_ROUTE.CORE;
-        reason = 'forced-core';
-      } else {
-        route = CORE_ROUTE.LEGACY;
-        reason = 'forced-core-capability-missing';
-      }
-    } else if (mode === CORE_ROUTER_MODE.LEGACY) {
-      route = CORE_ROUTE.LEGACY;
-      reason = 'mode-legacy';
     } else if (bitSet) {
-      route = CORE_ROUTE.CORE;
-      reason = mode === CORE_ROUTER_MODE.CORE ? 'mode-core' : 'capability-bit-set';
+      route = 'core';
+      reason = 'capability-bit-set';
     } else {
-      route = CORE_ROUTE.LEGACY;
+      route = null;
       reason = 'capability-bit-clear';
     }
     return Object.freeze({
       namespace,
       known,
       route,
-      useCore: route === CORE_ROUTE.CORE,
+      useCore: route === 'core',
       capabilityBit: known ? profile.namespaceCap[namespace] : 0,
       capabilitySet: bitSet,
       reason,
@@ -803,18 +736,16 @@ export function createCapabilityRouter(optionsInput) {
     /** Full deterministic decision record for a namespace. */
     decide,
     /**
-     * Route a namespace: returns the registered core/legacy table, or
-     * `null` when the chosen side has no table registered. Unknown
-     * namespaces resolve to the legacy side (fail-closed).
+     * Route a namespace: returns the registered core table when its capability
+     * bit is set, or `null` otherwise. Never falls back to an alternate table.
      */
     route(namespace) {
       const decision = decide(namespace);
-      const tables = decision.route === CORE_ROUTE.CORE ? coreTables : legacyTables;
-      if (!isKnownNamespace(namespace, { abi: profile.abi }) || !OWN.call(tables, namespace)) return null;
-      const value = tables[namespace];
+      if (!decision.useCore || !OWN.call(coreTables, namespace)) return null;
+      const value = coreTables[namespace];
       return value === undefined ? null : value;
     },
-    /** Like {@link decide} but returns only `'core'` or `'legacy'`. */
+    /** Like {@link decide} but returns `'core'` or `null`. */
     routeKind(namespace) {
       return decide(namespace).route;
     },
@@ -822,15 +753,8 @@ export function createCapabilityRouter(optionsInput) {
       return isKnownNamespace(namespace, { abi: profile.abi })
         && OWN.call(coreTables, namespace) && coreTables[namespace] !== undefined;
     },
-    hasLegacyTable(namespace) {
-      return isKnownNamespace(namespace, { abi: profile.abi })
-        && OWN.call(legacyTables, namespace) && legacyTables[namespace] !== undefined;
-    },
     coreTables() {
       return coreTables;
-    },
-    legacyTables() {
-      return legacyTables;
     },
   };
   return Object.freeze(router);
@@ -838,17 +762,21 @@ export function createCapabilityRouter(optionsInput) {
 
 /**
  * One-shot routing helper: build a throwaway router from `capabilities`
- * (+ optional `mode`/`force`/`abi`, no tables) and return its decision record.
+ * (+ optional `mode`/`abi`, no tables) and return its decision record.
  */
 export function decideRoute(capabilities, namespace, optionsInput) {
   const options = assertPlainOptions(optionsInput, 'decideRoute options');
-  const router = createCapabilityRouter({
+  // Forward the removed legacy switches so they fail closed with the same
+  // typed errors as createCapabilityRouter instead of being silently ignored.
+  return createCapabilityRouter({
     capabilities,
     abi: readProperty(options, 'abi', 'cannot read router abi', CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS),
     mode: readProperty(options, 'mode', 'cannot read router mode', CAPABILITY_ROUTER_ERROR.INVALID_MODE),
-    force: readProperty(options, 'force', 'cannot read forced modes', CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS),
-  });
-  return router.decide(namespace);
+    legacyTables: readOwnProperty(options, 'legacyTables', 'cannot read legacy tables', CAPABILITY_ROUTER_ERROR.INVALID_TABLES),
+    force: readOwnProperty(options, 'force', 'cannot read forced modes', CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS),
+    forceCore: readOwnProperty(options, 'forceCore', 'cannot read forced core modes', CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS),
+    forceLegacy: readOwnProperty(options, 'forceLegacy', 'cannot read forced legacy modes', CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS),
+  }).decide(namespace);
 }
 
 export default createCapabilityRouter;
