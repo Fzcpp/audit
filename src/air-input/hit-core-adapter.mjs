@@ -56,9 +56,7 @@ export const HIT_CORE_NAMESPACE = 'hit';
 // known capability mask 0x7ffffffe). Older ABI cores (v1..v4) fail closed as
 // CORE_ABI_VERSION_MISMATCH.
 export const HIT_CORE_ABI_VERSION = CORE_ABI_VERSION_V5;
-export const HIT_CORE_ABI_VERSION_V4 = 4;
 export const HIT_CORE_ABI_VERSION_V5 = 5;
-export const HIT_CORE_KNOWN_CAPABILITIES_V4 = 0x7ffe;
 export const HIT_CORE_KNOWN_CAPABILITIES_V5 = 0x7ffffffe;
 export const HIT_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([
   HIT_CORE_ABI_VERSION_V5,
