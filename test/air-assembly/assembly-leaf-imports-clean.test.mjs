@@ -56,8 +56,6 @@ const FONT_FAMILY_LIST = '"Test Family", sans-serif';
 
 const EXPECTED_EXPORT_KEYS = [
   'AIR1_ASSEMBLY_VERSION',
-  'RENDER_PLAN_MODE_KERNEL',
-  'STYLE_KERNEL_MODE_KERNEL',
   'createAir1RuntimeAssembly',
   'decodePrecompiledRules',
   'default',

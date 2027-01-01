@@ -1792,7 +1792,8 @@ test('M57 negative: kernel row errors and facade lifecycle fail closed', () => {
         assert.equal(err.details.method, method, `${method} details.method`);
       }
       const view = createStyleKernelResolverView(facade);
-      assert.equal(view.styleKernelMode, 'kernel', 'view mode kernel');
+      assert.equal('styleKernelMode' in view, false, 'view does not expose the removed styleKernelMode getter');
+      assert.equal(view.styleKernelMode, undefined, 'removed view.styleKernelMode reads undefined');
       assert.equal(view.kernelFacade, facade, 'view keeps kernel facade identity');
       for (const method of unsupported) {
         assert.equal(method in view, false, `view hides ${method}`);
@@ -1804,6 +1805,18 @@ test('M57 negative: kernel row errors and facade lifecycle fail closed', () => {
       const facadeRow = facade.getStyleRecordV2(box);
       assert.deepEqual(Array.from(viewRow), Array.from(facadeRow), 'view.resolveNode equals facade row');
       assertWordClose(viewRow, WORD.WIDTH_VALUE, 1, 'view row width 1px');
+
+      // Lifecycle fail-closed through the view: resolves on the live kernel
+      // facade before dispose, throws the kernel-common DISPOSED error after.
+      assert.equal(facade.dispose(), true, 'view lifecycle: first dispose returns true');
+      const viewNodeErr = captureThrow(() => view.resolveNode(box, { viewport: VIEWPORT }));
+      assert.ok(viewNodeErr instanceof StyleKernelResolverError, 'view.resolveNode after dispose throws StyleKernelResolverError');
+      assert.equal(viewNodeErr.code, STYLE_KERNEL_RESOLVER_ERROR.DISPOSED, 'view.resolveNode after dispose is DISPOSED');
+      assert.equal(viewNodeErr.details.operation, 'resolveNode', 'view.resolveNode after dispose details.operation');
+      const viewTreeErr = captureThrow(() => view.resolveTree(doc([box]), { viewport: VIEWPORT }));
+      assert.ok(viewTreeErr instanceof StyleKernelResolverError, 'view.resolveTree after dispose throws StyleKernelResolverError');
+      assert.equal(viewTreeErr.code, STYLE_KERNEL_RESOLVER_ERROR.DISPOSED, 'view.resolveTree after dispose is DISPOSED');
+      assert.equal(viewTreeErr.details.operation, 'resolve', 'view.resolveTree after dispose details.operation');
     } finally {
       facade.dispose();
     }
