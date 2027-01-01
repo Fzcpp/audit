@@ -412,6 +412,24 @@ function captureClipTouchedState(gl, includeScissor) {
       dppass: readNumericParam(gl, 'STENCIL_PASS_DEPTH_PASS', defaults.stencilOp.dppass),
     },
   };
+  let stencilBack = null;
+  const backFunc = readOptionalNumericParam(gl, 'STENCIL_BACK_FUNC');
+  if (backFunc !== undefined) {
+    stencilBack = {
+      writeMask: clampByte(readOptionalNumericParam(gl, 'STENCIL_BACK_WRITEMASK') ?? 0xff),
+      func: {
+        func: backFunc,
+        ref: clampByte(readOptionalNumericParam(gl, 'STENCIL_BACK_REF') ?? 0),
+        mask: clampByte(readOptionalNumericParam(gl, 'STENCIL_BACK_VALUE_MASK') ?? 0xff),
+      },
+      op: {
+        sfail: readOptionalNumericParam(gl, 'STENCIL_BACK_FAIL') ?? DEFAULT_STENCIL_OP.sfail,
+        dpfail: readOptionalNumericParam(gl, 'STENCIL_BACK_PASS_DEPTH_FAIL') ?? DEFAULT_STENCIL_OP.dpfail,
+        dppass: readOptionalNumericParam(gl, 'STENCIL_BACK_PASS_DEPTH_PASS') ?? DEFAULT_STENCIL_OP.dppass,
+      },
+    };
+  }
+  snap.stencilBack = stencilBack;
   if (includeScissor) snap.scissorBox = readBoxParam(gl, 'SCISSOR_BOX');
   return snap;
 }
@@ -431,6 +449,28 @@ function restoreClipTouchedState(gl, snap) {
   }
   if (snap.stencilOp) {
     callIf(gl, 'stencilOp', snap.stencilOp.sfail, snap.stencilOp.dpfail, snap.stencilOp.dppass);
+  }
+  const back = snap.stencilBack;
+  if (back) {
+    const backDiffers = back.writeMask !== snap.stencilWriteMask
+      || back.func.func !== snap.stencilFunc.func
+      || back.func.ref !== snap.stencilFunc.ref
+      || back.func.mask !== snap.stencilFunc.mask
+      || back.op.sfail !== snap.stencilOp.sfail
+      || back.op.dpfail !== snap.stencilOp.dpfail
+      || back.op.dppass !== snap.stencilOp.dppass;
+    if (backDiffers) {
+      const backEnum = enumOf(gl, 'BACK');
+      if (typeof gl.stencilFuncSeparate === 'function') {
+        callIf(gl, 'stencilFuncSeparate', backEnum, back.func.func, back.func.ref, back.func.mask);
+      }
+      if (typeof gl.stencilMaskSeparate === 'function') {
+        callIf(gl, 'stencilMaskSeparate', backEnum, back.writeMask);
+      }
+      if (typeof gl.stencilOpSeparate === 'function') {
+        callIf(gl, 'stencilOpSeparate', backEnum, back.op.sfail, back.op.dpfail, back.op.dppass);
+      }
+    }
   }
   if (snap.scissorBox) callIf(gl, 'scissor', snap.scissorBox[0], snap.scissorBox[1], snap.scissorBox[2], snap.scissorBox[3]);
   if (typeof snap.scissorTest === 'boolean') setCapability(gl, 'SCISSOR_TEST', snap.scissorTest);
