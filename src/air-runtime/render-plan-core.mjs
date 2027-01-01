@@ -6155,15 +6155,15 @@ export function preparePlanInput(input, env = {}) {
     return present(stamped) ? stamped : null;
   }
   function readPseudoRow(originNode, pseudo, entry) {
+    if (entry && entry.descriptorStyleRecordV2 !== undefined) return entry.descriptorStyleRecordV2;
     if (rawRowOf) {
       try {
         const row = rawRowOf(originNode, pseudo);
         if (present(row)) return row;
       } catch (_pseudoRowError) {
-        // fall through to descriptor row or descriptor/node stamp
+        // fall through to descriptor/node stamp
       }
     }
-    if (entry && entry.descriptorStyleRecordV2 !== undefined) return entry.descriptorStyleRecordV2;
     const descriptorRow = entry && entry.descriptor ? readProp(entry.descriptor, 'styleRecordV2').value : undefined;
     return isStyleV2WordsAdapter(descriptorRow) ? descriptorRow : null;
   }

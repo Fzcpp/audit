@@ -691,7 +691,7 @@ test('pseudo elements recompute on dirty frames and reproduce identical frames w
   }
 });
 
-test('explicit layoutOptions getPseudoStyle/getPseudoContent drive layout geometry with kernel-owned paint row', async () => {
+test('explicit layoutOptions getPseudoStyle/getPseudoContent drive layout and paint over kernel rules', async () => {
   const viewport = { width: 300, height: 200 };
   const external = createKernelTestHarness([
     { selector: '.card', declarations: { width: '200px', height: '40px', 'background-color': '#111111' } },
@@ -726,10 +726,10 @@ test('explicit layoutOptions getPseudoStyle/getPseudoContent drive layout geomet
     const before = pseudoBg(plans[0], '::before');
     assert.ok(before, 'explicit pseudo hook box painted');
     assertRect(before.rect, [0, 0, 50, 20], 1e-4, 'explicit hook width/height win over kernel rule');
-    // Kernel mode stages the paint row from the kernel pseudo style (the
-    // explicit hook drives layout box + descriptor dimensions); the painted
-    // color is the kernel-resolved #0000ff rule, not the hook's #ff0000.
-    assert.equal(colorMatches(before.color, [0, 0, 1, 1], 0.02), true, 'kernel pseudo row owns the painted color');
+    // Explicit getPseudoStyle hook drives both layout box and paint row (M573
+    // contract, mirrored by host sampler pseudoRowFor): hook #ff0000 wins over
+    // the stylesheet kernel #0000ff rule.
+    assert.equal(colorMatches(before.color, [1, 0, 0, 1], 0.02), true, 'explicit hook pseudo row owns the painted color');
     const kid = plans[0].items.find((item) => item.kind === RENDER_KIND.BOX
       && item.role === 'background'
       && !item.pseudo
