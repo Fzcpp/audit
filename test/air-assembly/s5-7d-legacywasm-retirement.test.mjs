@@ -248,8 +248,6 @@ test('S5-7d assembly without unified core fails closed typed at construction and
       platform,
       html: '<div style="width:10px;height:10px"></div>',
       precompiledRules: EMPTY_RULES,
-      styleKernelMode: 'kernel',
-      renderPlanMode: 'kernel',
       fontAsset: testFontAsset(),
     }),
     (err) => err && err.name === 'AirAssemblyError' && typeof err.code === 'string',
@@ -341,8 +339,6 @@ test('S5-7d assembly kernel clip resolves on unified core from StyleRecord v2 ro
     platform,
     html,
     precompiledRules: EMPTY_RULES,
-    styleKernelMode: 'kernel',
-    renderPlanMode: 'kernel',
     fontAsset: testFontAsset(),
     unifiedCore: core,
   });
@@ -392,8 +388,6 @@ test('S5-7d real boot loads the dist unified core and forwards it to the assembl
         precompiledRules: bakeCssTextsToPrecompiledTable(['.box { width:120px;height:40px;background:#ff0000 }']).bytes,
         keyframes: [],
         fontAsset: testFontAsset(),
-        styleKernelMode: 'kernel',
-        renderPlanMode: 'kernel',
       },
     });
     await boot.init();

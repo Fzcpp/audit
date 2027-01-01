@@ -102,7 +102,6 @@ function buildAssembly(options = {}) {
     layoutOptions: options.layoutOptions,
     viewport,
     unifiedCore: UNIFIED_CORE_V5,
-    renderPlanMode: 'kernel',
   });
   return { platform, handle, gl };
 }
