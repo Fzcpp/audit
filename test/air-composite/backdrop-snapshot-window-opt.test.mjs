@@ -862,3 +862,83 @@ test('M866 black-box baseline parity: mixed backdrop+filter pre-draw snapshot pr
   assert.equal(branch.res.filterAppliedCount, 1);
   assert.deepEqual(branch.errors, []);
 });
+
+test('M866 r3 P1 regression: pure-backdrop pre-draw segment with non-empty full-plan filters mirror narrows without throwing', async () => {
+  const { createCompositePipeline } = await import('../../src/air-composite/composite-pipeline.mjs');
+  const { env, pool } = makeEnv();
+  const pipe = createCompositePipeline({ gl: env.gl, fboPool: pool, viewport: VP });
+  const P1 = makeItem(1, [50, 50, 120, 80], { blur: 8 });
+  const drawBox = { kind: 1, role: 'background', nodeId: 20, bounds: [0, 0, 40, 40], rect: [0, 0, 40, 40], color: [1, 1, 1, 1] };
+  const fItem = { kind: 9, role: 'filter', nodeId: 7, bounds: [550, 380, 150, 100], rect: [550, 380, 150, 100] };
+  const plan = { items: [P1, drawBox, fItem], filters: [{ nodeId: 7, itemIndex: 2, bounds: [550, 380, 150, 100], rect: [550, 380, 150, 100], filterAlpha: 1, needsOffscreenPass: true }] };
+  // Runtime-shaped segment snapshotCtx: full plan carries a global filters mirror
+  // from another segment, while THIS segment has empty filterItems/filters.
+  const ctx = {
+    viewport: VP,
+    plan,
+    packed: null,
+    timestamp: 0,
+    phase: 'pre-draw-snapshot',
+    segmentIndex: 0,
+    backdropItems: [{ item: P1, itemIndex: 0 }],
+    backdropBlurs: [P1],
+    filterItems: [],
+    filters: [],
+  };
+  const snap = pipe.snapshot(ctx);
+  assert.ok(snap && snap.ok === true, 'pipeline snapshot ok');
+  assert.equal(env.state.copyHistory.length, 1);
+  const rec = env.state.copyHistory[0];
+  assert.notEqual(env.state.copyHistory.length === 0, true);
+  const narrowArea = rec.width * rec.height;
+  assert.ok(narrowArea < VW * VH * 0.25, `narrow copy area ${narrowArea} < 25% of full viewport`);
+  const res = snap.present(ctx);
+  assert.equal(res.ok, true, `present must not throw when the full-plan filters mirror is non-empty; got ${JSON.stringify(res.code || res.message)}`);
+  assert.equal(res.backdrop.appliedCount, 1);
+  assert.equal(res.filterAppliedCount, 0);
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+  pipe.dispose();
+});
+
+test('M866 r3 P1 control: segment-level filterItems non-empty keeps full-viewport snapshot and never throws the contract error', async () => {
+  const { buildFilterState } = await import('../../src/air-composite/filters.mjs');
+  const { createCompositePipeline } = await import('../../src/air-composite/composite-pipeline.mjs');
+  const { env, pool } = makeEnv();
+  const pipe = createCompositePipeline({ gl: env.gl, fboPool: pool, viewport: VP });
+  const P1 = makeItem(1, [50, 50, 120, 80], { blur: 8 });
+  const fState = buildFilterState('brightness(1.6)');
+  const fItem = {
+    kind: 9, role: 'filter', nodeId: 7,
+    bounds: [550, 380, 150, 100], rect: [550, 380, 150, 100],
+    radius: [0, 0, 0, 0], matrix: [1, 0, 0, 1, 0, 0], clipRect: null, opacity: 1, blur: 0, extra: [0, 0, 0, 0],
+    filterState: fState,
+    filter: { blur: 0, blurPx: 0, steps: fState.steps, alpha: fState.alpha, filterAlpha: fState.filterAlpha, needsOffscreenPass: true, supported: true, unsupported: [], state: fState },
+  };
+  const plan = { items: [P1, fItem], filters: [{ nodeId: 7, itemIndex: 1, bounds: [550, 380, 150, 100], rect: [550, 380, 150, 100], filterAlpha: 1, needsOffscreenPass: true }] };
+  const ctx = {
+    viewport: VP,
+    plan,
+    packed: null,
+    timestamp: 0,
+    phase: 'pre-draw-snapshot',
+    segmentIndex: 0,
+    backdropItems: [{ item: P1, itemIndex: 0 }],
+    backdropBlurs: [P1],
+    filterItems: [{ item: fItem, itemIndex: 1 }],
+    filters: [fItem],
+  };
+  const snap = pipe.snapshot(ctx);
+  assert.ok(snap && snap.ok === true);
+  assert.equal(env.state.copyHistory.length, 1);
+  const rec = env.state.copyHistory[0];
+  assert.deepEqual([rec.dstX, rec.dstY, rec.width, rec.height], [0, 0, VW, VH],
+    'segment-level filterItems present -> full-viewport snapshot, no opt-in narrow');
+  const res = snap.present(ctx);
+  assert.equal(res.ok, true);
+  assert.equal(res.backdrop.appliedCount, 1);
+  assert.equal(res.filterAppliedCount, 1);
+  assert.deepEqual(env.errors, []);
+  assert.equal(pool.getStats().inUse, 0);
+  pipe.dispose();
+});

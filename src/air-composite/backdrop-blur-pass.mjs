@@ -1406,6 +1406,18 @@ function hasFilterConsumers(ctx, callOpts) {
   );
 }
 
+// apply()-side filter-consumer check (M866): `input` is often the full RenderPlan
+// (composite()/backdropCtx forward `{ plan: planLike }`, whose `.filters` is the
+// whole-plan mirror of every `role:'filter'` item in the frame), not this
+// segment's consumer list. Only segment-level inputs (no `items` array) and
+// explicit `callOpts.filterItems`/`callOpts.filters` count as filter consumers
+// here; a full plan's global `.filters`/`.filterItems` mirrors are ignored.
+function hasSegmentFilterConsumers(input, callOpts) {
+  const inputIsFullPlan = Boolean(input && typeof input === 'object' && !Array.isArray(input) && Array.isArray(input.items));
+  const inputConsumer = inputIsFullPlan ? false : hasFilterConsumers(input, null);
+  return inputConsumer || hasFilterConsumers(null, callOpts);
+}
+
 // Union of the segment items' sampling windows in snapshot content texel
 // coordinates using the shared `itemWindowContentRect` (exact planner window
 // + 1 texel guard). Returns null (=> full-viewport capture, baseline) when no
@@ -2526,7 +2538,7 @@ export function createBackdropBlurPass(options = {}) {
             : (input && typeof input === 'object' && input.sourceHeight !== undefined ? Number(input.sourceHeight) : undefined);
           const usable = canUseNarrowSnapshot(narrowRecord, prepared, {
             useDefaultExecutor,
-            hasFilterConsumer: hasFilterConsumers(input, callOpts) || hasFilterConsumers(callOpts, undefined),
+            hasFilterConsumer: hasSegmentFilterConsumers(input, callOpts),
             vpInfo,
             scales,
             meta: narrowMeta,
