@@ -649,7 +649,7 @@ function parseRect(raw, label, code) {
   } else {
     throw createBackdropBlurPassError(code, `${label}: expected [x, y, width, height] or rect object`, { value: raw }, undefined, TypeError);
   }
-  if (![x, y, w, h].every(Number.isFinite) || w < 0 || h < 0) {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h) || w < 0 || h < 0) {
     throw createBackdropBlurPassError(
       code,
       `${label}: rect components must be finite with width/height >= 0, got [${[x, y, w, h].join(', ')}]`,
@@ -770,24 +770,39 @@ function parseRadii(rawRadius, width, height, scale) {
     return circular([finiteScaledRadius(value, 'radius', scale, { radius: rawRadius })]);
   }
   if (Array.isArray(value) || ArrayBuffer.isView(value)) {
-    if (value.length >= 1 && value.length <= 4) {
-      const entries = Array.from(value);
-      const pairLike = entries.some((entry) => Array.isArray(entry) || ArrayBuffer.isView(entry)
-        || (entry !== null && typeof entry === 'object'));
-      if (pairLike) {
-        if (!entries.every((entry) => isRadiusPair(entry))) {
-          throw createBackdropBlurPassError(
-            BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
-            'radius pair entries must be [rx, ry] or { rx, ry } with 2 finite entries',
-            { radius: entries },
-            undefined,
-            TypeError,
-          );
+    const len = value.length;
+    if (len >= 1 && len <= 4) {
+      const entries = Array.isArray(value) ? value : Array.from(value);
+      let pairLike = false;
+      for (let i = 0; i < len; i += 1) {
+        const entry = entries[i];
+        if (Array.isArray(entry) || ArrayBuffer.isView(entry) || (entry !== null && typeof entry === 'object')) {
+          pairLike = true;
+          break;
         }
-        const pairs = entries.map((entry, i) => readRadiusPair(entry, `radius[${i}]`, scale, { radius: entries }));
+      }
+      if (pairLike) {
+        for (let i = 0; i < len; i += 1) {
+          if (!isRadiusPair(entries[i])) {
+            throw createBackdropBlurPassError(
+              BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+              'radius pair entries must be [rx, ry] or { rx, ry } with 2 finite entries',
+              { radius: entries },
+              undefined,
+              TypeError,
+            );
+          }
+        }
+        const pairs = new Array(len);
+        for (let i = 0; i < len; i += 1) {
+          pairs[i] = readRadiusPair(entries[i], `radius[${i}]`, scale, { radius: entries });
+        }
         return elliptical(pairs);
       }
-      const list = entries.map((entry, i) => finiteScaledRadius(entry, `radius[${i}]`, scale, { radius: entries }));
+      const list = new Array(len);
+      for (let i = 0; i < len; i += 1) {
+        list[i] = finiteScaledRadius(entries[i], `radius[${i}]`, scale, { radius: entries });
+      }
       return circular(list);
     }
   } else if (typeof value === 'object') {
@@ -1629,11 +1644,13 @@ function computeRegionFromItem(item, context) {
   const opacity = itemOpacity(item);
 
   const scaledRaw = rectScale(boundsCss, scale, scale);
+  const floorX = Math.floor(scaledRaw[0]);
+  const floorY = Math.floor(scaledRaw[1]);
   const scaledBounds = [
-    Math.floor(scaledRaw[0]),
-    Math.floor(scaledRaw[1]),
-    Math.ceil(scaledRaw[0] + scaledRaw[2]) - Math.floor(scaledRaw[0]),
-    Math.ceil(scaledRaw[1] + scaledRaw[3]) - Math.floor(scaledRaw[1]),
+    floorX,
+    floorY,
+    Math.ceil(scaledRaw[0] + scaledRaw[2]) - floorX,
+    Math.ceil(scaledRaw[1] + scaledRaw[3]) - floorY,
   ];
   let region = scaledBounds.slice();
   let clipRectTarget = parseClipRect(item.clipRect !== undefined ? item.clipRect : item.clip, `${label}.clipRect`);
@@ -1651,7 +1668,11 @@ function computeRegionFromItem(item, context) {
   const viewportBox = viewport || (viewportWidth > 0 && viewportHeight > 0 ? [0, 0, viewportWidth, viewportHeight] : null);
   if (viewportBox) {
     const before = region;
-    region = intersectRects(region, [0, 0, viewportBox[2], viewportBox[3]]);
+    const ix0 = Math.max(region[0], 0);
+    const iy0 = Math.max(region[1], 0);
+    const ix1 = Math.min(region[0] + region[2], viewportBox[2]);
+    const iy1 = Math.min(region[1] + region[3], viewportBox[3]);
+    region = [ix0, iy0, Math.max(0, ix1 - ix0), Math.max(0, iy1 - iy0)];
     region = [
       Math.floor(region[0]),
       Math.floor(region[1]),
@@ -2151,11 +2172,14 @@ export function createBackdropBlurPass(options = {}) {
         precomputed.push({ item, itemIndex, itemForRegion });
       }
 
-      const hasNonSkippedCandidate = precomputed.some(({ itemForRegion }) => {
-        const b = parseRect(itemRawBounds(itemForRegion), 'bounds', BACKDROP_BLUR_ERROR_CODES.INVALID_BOUNDS);
-        if (b[2] <= 0 || b[3] <= 0) return false;
-        return true;
-      });
+      let hasNonSkippedCandidate = false;
+      for (let idx = 0; idx < precomputed.length; idx += 1) {
+        const b = parseRect(itemRawBounds(precomputed[idx].itemForRegion), 'bounds', BACKDROP_BLUR_ERROR_CODES.INVALID_BOUNDS);
+        if (b[2] > 0 && b[3] > 0) {
+          hasNonSkippedCandidate = true;
+          break;
+        }
+      }
       const needsGlViewport = hasNonSkippedCandidate
         && vpInput === undefined
         && !(callOpts.targetViewport !== undefined && callOpts.targetViewport !== null);
@@ -2190,7 +2214,14 @@ export function createBackdropBlurPass(options = {}) {
         });
       }
 
-      if (prepared.every((entry) => entry.geo.skipped)) {
+      let allSkipped = true;
+      for (let idx = 0; idx < prepared.length; idx += 1) {
+        if (!prepared[idx].geo.skipped) {
+          allSkipped = false;
+          break;
+        }
+      }
+      if (allSkipped) {
         for (const { item, itemIndex, geo } of prepared) {
           if (segmentObserveDepth === 0) stats.skipped += 1;
           const itemResult = makeSkippedItemResult(item, itemIndex, result.items.length, geo);
