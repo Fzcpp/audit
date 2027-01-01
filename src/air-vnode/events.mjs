@@ -112,7 +112,19 @@ export function parseListenerOptions(options) {
   };
 }
 export function makeListenerRecord(listener, options) {
-  const o = parseListenerOptions(options);
+  let capture = false;
+  let once = false;
+  let passive = false;
+  let signal = null;
+  if (typeof options === 'boolean') {
+    capture = options;
+  } else if (options && typeof options === 'object') {
+    const rawSignal = safeOptionField(options, 'signal');
+    capture = Boolean(safeOptionField(options, 'capture'));
+    once = Boolean(safeOptionField(options, 'once'));
+    passive = Boolean(safeOptionField(options, 'passive'));
+    signal = rawSignal && typeof rawSignal === 'object' ? rawSignal : null;
+  }
   const isObj = listener !== null && typeof listener === 'object';
   let handleEvent = null;
   if (isObj) {
@@ -120,8 +132,8 @@ export function makeListenerRecord(listener, options) {
   }
   const fn = isObj ? (handleEvent != null ? listener : null) : listener;
   return {
-    listener, fn, capture: o.capture, once: o.once, passive: o.passive, removed: false,
-    signal: o.signal, abortHandler: null,
+    listener, fn, capture, once, passive, removed: false,
+    signal, abortHandler: null,
   };
 }
 export function listenerKey(rec) {
@@ -161,7 +173,11 @@ function detachAbortSignal(rec) {
   rec.abortHandler = null;
 }
 function compactListenerList(list) {
-  if (list._dispatchDepth > 0) return list;
+  if (list._dispatchDepth > 0) {
+    // 派发进行中不能就地压缩（会移动下标）；标记脏位，由派发收尾统一压缩。
+    list._dispatchDirty = true;
+    return list;
+  }
   let write = 0;
   for (let i = 0; i < list.length; i++) {
     const rec = list[i];
@@ -176,10 +192,10 @@ function compactListenerList(list) {
 function markRemovedInMap(target, key, rec) {
   const list = getListenerMap(target, false)?.get(key);
   if (!list) return;
-  for (let i = 0; i < list.length; i++) {
-    if (list[i] === rec) list[i].removed = true;
-  }
-  if (rec.removed) compactListenerList(list);
+  // rec is already flagged removed before this call; the list is the one it was
+  // pushed into unless it was re-added elsewhere, so skip the redundant scan.
+  rec.removed = true;
+  compactListenerList(list);
 }
 export function addListener(target, type, listener, options) {
   if (listener == null) return;
@@ -373,7 +389,9 @@ function runListeners(target, event, phase, onError) {
   const bubbling = phase === EVENT_PHASE_BUBBLING;
   const prevDepth = list._dispatchDepth || 0;
   list._dispatchDepth = prevDepth + 1;
+  if (prevDepth === 0) list._dispatchDirty = false;
   let entered = false;
+  let removedAny = false;
   try {
     for (let i = 0; i < count; i++) {
       const rec = list[i];
@@ -389,6 +407,7 @@ function runListeners(target, event, phase, onError) {
       if (rec.once) {
         // 先移除再回调：回调内同步重发同类型事件不会再次命中原监听器。
         rec.removed = true;
+        removedAny = true;
         detachAbortSignal(rec);
       }
       event._inPassive = rec.passive;
@@ -406,10 +425,15 @@ function runListeners(target, event, phase, onError) {
   } finally {
     list._dispatchDepth = prevDepth;
   }
-  // 清理 once / 已移除：原地压缩当前 map 列表，派发期间新增的记录不丢
-  const currentMap = getListenerMap(target, false);
-  const currentList = currentMap ? currentMap.get(event.type) : null;
-  if (currentList) compactListenerList(currentList);
+  // 清理 once / 已移除：只有本阶段真的移除了记录（once 或派发期间
+  // removeListener/abort 标记了 _dispatchDirty）才原地压缩当前 map 列表；
+  // 纯派发热路径（无 once / 无移除）零扫描、零 map 重查。
+  if (removedAny || list._dispatchDirty) {
+    const currentMap = getListenerMap(target, false);
+    const currentList = currentMap ? currentMap.get(event.type) : null;
+    if (currentList) compactListenerList(currentList);
+  }
+  if (prevDepth === 0) list._dispatchDirty = false;
 }
 /** 以包装事件投递给宿主 defaultView：保持原事件 target 不被改写。 */
 function makeViewEvent(event, view) {
