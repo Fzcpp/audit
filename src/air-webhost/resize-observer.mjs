@@ -158,11 +158,6 @@ function measureOf(target) {
   };
 }
 
-function gatedSize(measure, box) {
-  if (box === BOX_BORDER) return { width: measure.width, height: measure.height };
-  return { width: measure.contentWidth, height: measure.contentHeight };
-}
-
 function virtualEntry(target, measure, devicePixelRatio) {
   const contentRect = {
     x: measure.contentLeft,
@@ -200,6 +195,7 @@ export function createResizeObserverService(options = {}) {
   let disposed = false;
   let delivering = false;
   let followUpQueued = false;
+  let pendingFollowUpsLeft = 0;
 
   function isHostDisposed() {
     if (disposed) return true;
@@ -246,8 +242,7 @@ export function createResizeObserverService(options = {}) {
       }
     }
 
-    _syncRecord(record, target) {
-      const measure = measureOf(target);
+    _writeRecord(record, measure, dpr) {
       record.width = measure.width;
       record.height = measure.height;
       record.left = measure.left;
@@ -256,9 +251,13 @@ export function createResizeObserverService(options = {}) {
       record.contentHeight = measure.contentHeight;
       record.contentLeft = measure.contentLeft;
       record.contentTop = measure.contentTop;
-      const dpr = this._devicePixelRatio(target);
       record.deviceWidth = Math.round(measure.contentWidth * dpr);
       record.deviceHeight = Math.round(measure.contentHeight * dpr);
+    }
+
+    _syncRecord(record, target) {
+      const measure = measureOf(target);
+      this._writeRecord(record, measure, this._devicePixelRatio(target));
       return measure;
     }
 
@@ -267,32 +266,23 @@ export function createResizeObserverService(options = {}) {
         return Math.round(measure.contentWidth * dpr) !== record.deviceWidth
           || Math.round(measure.contentHeight * dpr) !== record.deviceHeight;
       }
-      const gated = gatedSize(measure, record.box);
-      const last = record.box === BOX_BORDER
-        ? { width: record.width, height: record.height }
-        : { width: record.contentWidth, height: record.contentHeight };
-      return gated.width !== last.width || gated.height !== last.height;
+      if (record.box === BOX_BORDER) {
+        return measure.width !== record.width || measure.height !== record.height;
+      }
+      return measure.contentWidth !== record.contentWidth
+        || measure.contentHeight !== record.contentHeight;
     }
 
     _measureChanged(record, target) {
       const measure = measureOf(target);
       const dpr = this._devicePixelRatio(target);
-      if (!this._recordChanged(record, measure, dpr)) {
-        // Keep the last-reported snapshot fresh for ungated axes (e.g. a
-        // border-box observer tracks content drift without notifying).
-        record.width = measure.width;
-        record.height = measure.height;
-        record.left = measure.left;
-        record.top = measure.top;
-        record.contentWidth = measure.contentWidth;
-        record.contentHeight = measure.contentHeight;
-        record.contentLeft = measure.contentLeft;
-        record.contentTop = measure.contentTop;
-        record.deviceWidth = Math.round(measure.contentWidth * dpr);
-        record.deviceHeight = Math.round(measure.contentHeight * dpr);
-        return null;
-      }
-      return { measure, dpr };
+      const changed = this._recordChanged(record, measure, dpr);
+      // Refresh the last-reported snapshot for ungated axes (e.g. a
+      // border-box observer tracks content drift without notifying); a
+      // changed target is written here so `_checkSizes` reuses this
+      // measure instead of measuring the target a second time.
+      this._writeRecord(record, measure, dpr);
+      return changed ? { measure, dpr } : null;
     }
 
     takeRecords() {
@@ -434,13 +424,13 @@ export function createResizeObserverService(options = {}) {
         if (record.pending) continue;
         const result = this._measureChanged(record, target);
         if (result) {
-          this._syncRecord(record, target);
           changed.push(virtualEntry(target, result.measure, result.dpr));
         }
       }
-      if (changed.length > 0) {
+      const count = changed.length;
+      if (count > 0) {
         if (delivered) {
-          for (const entry of changed) delivered.add(entry.target);
+          for (let i = 0; i < count; i += 1) delivered.add(changed[i].target);
         }
         this._deliver(changed);
       }
@@ -471,14 +461,17 @@ export function createResizeObserverService(options = {}) {
     return false;
   }
 
+  function runFollowUp() {
+    followUpQueued = false;
+    if (disposed || isHostDisposed()) return;
+    runPass(pendingFollowUpsLeft);
+  }
+
   function queueFollowUp(followUpsLeft) {
     if (followUpQueued) return;
     followUpQueued = true;
-    scheduleMicrotask(() => {
-      followUpQueued = false;
-      if (disposed || isHostDisposed()) return;
-      runPass(followUpsLeft);
-    });
+    pendingFollowUpsLeft = followUpsLeft;
+    scheduleMicrotask(runFollowUp);
   }
 
   function maybeScheduleFollowUp(delivered, followUpsLeft) {
