@@ -9,13 +9,19 @@
 // `[nodeId, layerIndex, layerCount, tileIndex, tileCount, layerKind,
 // sizeKind, repeatX, repeatY, clip, origin, flags, tileRect x/y/w/h,
 // areaRect x/y/w/h, imageRect x/y/w/h]`).
-// Skips unless `out/abi-v10/audit_render_plan_kernel.wasm` is built.
+// Runs against the committed unified core `crates/audit-core/dist/audit_core.wasm`
+// (Core ABI 5, render abi 3); all tests run unconditionally.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import {
   resolveLayerImageGeometry,
   resolveLayerTileRects,
@@ -27,16 +33,14 @@ import {
   runKernelTables,
 } from './helpers.mjs';
 
-const ABI_V10_WASM_PATH = process.env.AUDIT_RENDER_ABI_V10_WASM
-  || path.join(REPO_ROOT, 'out', 'abi-v10', 'audit_render_plan_kernel.wasm');
+const ABI_V10_CORE_WASM_PATH = path.join(
+  REPO_ROOT,
+  'crates',
+  'audit-core',
+  'dist',
+  'audit_core.wasm',
+);
 
-const ABI_V10_SKIP = existsSync(ABI_V10_WASM_PATH)
-  ? false
-  : `abi-v10 wasm not built at ${ABI_V10_WASM_PATH} (cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v10 --manifest-path crates/audit-render-plan-kernel/Cargo.toml, then copy to out/abi-v10/audit_render_plan_kernel.wasm)`;
-
-function abiV10Test(name, fn) {
-  test(name, { skip: ABI_V10_SKIP }, fn);
-}
 
 const STATUS_OK = 0;
 const STATUS_UNSUPPORTED_FEATURE = 3;
@@ -78,7 +82,7 @@ const CLIP_KEYWORD = Object.freeze({
 let kernelPromise = null;
 function abiV10Kernel() {
   if (!kernelPromise) {
-    const bytes = readFileSync(ABI_V10_WASM_PATH);
+    const bytes = readFileSync(ABI_V10_CORE_WASM_PATH);
     const module = new WebAssembly.Module(bytes);
     kernelPromise = {
       bytes,
@@ -90,6 +94,27 @@ function abiV10Kernel() {
   }
   return kernelPromise;
 }
+
+let valueCoreAdapterPromise = null;
+function valueCoreAdapter() {
+  if (!valueCoreAdapterPromise) {
+    const instance = new WebAssembly.Instance(abiV10Kernel().module, {});
+    valueCoreAdapterPromise = createValueCoreAdapter({
+      exports: instance.exports,
+      memory: instance.exports.memory,
+    });
+  }
+  return valueCoreAdapterPromise;
+}
+const PRIOR_VALUE_CORE_PROVIDER = getValueCoreAdapterProvider();
+
+test.before(() => {
+  setValueCoreAdapterProvider(valueCoreAdapter());
+});
+
+test.after(() => {
+  setValueCoreAdapterProvider(PRIOR_VALUE_CORE_PROVIDER ?? null);
+});
 
 const unsetLen = () => ({ unit: 0, value: 0, pxTerm: 0 });
 const len = (unit, value, pxTerm = 0) => ({ unit, value, pxTerm });
@@ -387,12 +412,17 @@ function runCase({
 // 1. Export surface / stride probes
 // ---------------------------------------------------------------------------
 
-abiV10Test('abi-v10: export surface 88 functions / 91 exports and geometry stride 24', () => {
+test('abi-v10: unified core export surface 321 functions / 322 exports (101 air_render_*) and geometry stride 24', () => {
   const kernel = abiV10Kernel();
-  assert.equal(kernel.exports.length, 91, 'total exports');
-  assert.equal(kernel.exports.filter((e) => e.kind === 'function').length, 88, 'function exports');
+  assert.equal(kernel.exports.length, 322, 'total exports');
+  assert.equal(kernel.exports.filter((e) => e.kind === 'function').length, 321, 'function exports');
   assert.equal(kernel.imports.length, 0, 'imports');
   const names = kernel.exports.map((e) => e.name);
+  const funcExports = kernel.exports.filter((e) => e.kind === 'function').map((e) => e.name);
+  assert.equal(funcExports.filter((n) => n.startsWith('air_render_')).length, 101, 'air_render_ function exports');
+  assert.equal(kernel.exports.filter((e) => e.kind === 'memory').length, 1, 'memory exports');
+  assert.ok(kernel.exports.some((e) => e.kind === 'memory' && e.name === 'memory'), 'memory export named memory');
+  assert.equal(kernel.exports.filter((e) => e.kind === 'global').length, 0, 'global exports');
   for (const required of [
     'air_render_bg_geometry_count',
     'air_render_bg_geometry_ptr',
@@ -419,7 +449,7 @@ abiV10Test('abi-v10: export surface 88 functions / 91 exports and geometry strid
 // 2. Geometry parity vs JS resolveLayerTileRects / resolveLayerImageGeometry
 // ---------------------------------------------------------------------------
 
-abiV10Test('abi-v10 parity: default geometry keeps legacy full-box paint', () => {
+test('abi-v10 parity: default geometry keeps legacy full-box paint', () => {
   // No border insets: area = box = clip area, one full-box tile -> JS null
   // (KeepLegacy). With border insets the padding-box is the positioning area
   // and the single tile is emitted with the padding-box rect.
@@ -430,7 +460,7 @@ abiV10Test('abi-v10 parity: default geometry keeps legacy full-box paint', () =>
   });
 });
 
-abiV10Test('abi-v10 parity: explicit size / position / repeat tile matrix', () => {
+test('abi-v10 parity: explicit size / position / repeat tile matrix', () => {
   const cases = [
     {
       label: '40x30 no-repeat 20% 10%',
@@ -531,7 +561,7 @@ abiV10Test('abi-v10 parity: explicit size / position / repeat tile matrix', () =
   }
 });
 
-abiV10Test('abi-v10 parity: cover / contain natural size and unit context', () => {
+test('abi-v10 parity: cover / contain natural size and unit context', () => {
   // Gradient layer (no natural) cover -> area size.
   runCase({
     layer: ust1Layer({ sizeKind: BG_SIZE_KIND.cover, repeatX: BG_REPEAT.noRepeat, repeatY: BG_REPEAT.noRepeat }),
@@ -594,7 +624,7 @@ abiV10Test('abi-v10 parity: cover / contain natural size and unit context', () =
   }
 });
 
-abiV10Test('abi-v10: tiled repeat emits one row per tile and clip-text flag', () => {
+test('abi-v10: tiled repeat emits one row per tile and clip-text flag', () => {
   const { rows } = runCase({
     rect: [0, 0, 100, 80],
     layer: ust1Layer({
@@ -615,7 +645,7 @@ abiV10Test('abi-v10: tiled repeat emits one row per tile and clip-text flag', ()
   }
 });
 
-abiV10Test('abi-v10: tile-budget exceeded emits keep-legacy + budget summary row', () => {
+test('abi-v10: tile-budget exceeded emits keep-legacy + budget summary row', () => {
   const { rows } = runCase({
     rect: [0, 0, 4000, 4000],
     layer: ust1Layer({
@@ -639,7 +669,7 @@ abiV10Test('abi-v10: tile-budget exceeded emits keep-legacy + budget summary row
 // 3. Fail-closed padding unit / hidden / failed build
 // ---------------------------------------------------------------------------
 
-abiV10Test('abi-v10: non-px padding fails closed with feature 30', () => {
+test('abi-v10: non-px padding fails closed with feature 30', () => {
   const kernel = abiV10Kernel();
   const b = new SceneBuilder({ width: 300, height: 200 });
   b.addElement({ nodeId: 41, rect: [0, 0, 100, 80], style: { bgLayersRef: 0 } });
@@ -663,7 +693,7 @@ abiV10Test('abi-v10: non-px padding fails closed with feature 30', () => {
   freeHandle(kernel, result);
 });
 
-abiV10Test('abi-v10: hidden node and plain node emit no rows; failed build clears table', () => {
+test('abi-v10: hidden node and plain node emit no rows; failed build clears table', () => {
   const kernel = abiV10Kernel();
   // Hidden element (visibility word 87 = 1) resolves no backgroundLayers.
   const bHidden = new SceneBuilder({ width: 300, height: 200 });
