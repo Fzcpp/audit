@@ -124,8 +124,10 @@
  *   the presenter's built-in GL draw), then the remaining DOM UI suffix. The single per-tick
  *   game-frame drain runs once at the game node; a second drawPlan in the same tick never
  *   re-runs it, and a renderer without `drawPlan` runs the drain from the wrapped `beginFrame`
- *   fallback. Cumulative replay segments (`ctx.segmentIndex`) emit only the not-yet-emitted
- *   range `[emitted, viewEnd)` and skip the already-emitted lead on later segments. The boot
+ *   fallback. Slice-local segments (`ctx.segmentIndex`) carry only their own items
+ *   (`[0, viewEnd)` in segment-local coordinates); each segment draws its whole
+ *   slice once without replaying earlier segments, and the game node pass runs
+ *   once at its scene graph position. The boot
  *   composite hook delegates `snapshot(ctx)` (pre-draw segmented backdrop path) to the
  *   boot-owned default pipeline, or an explicit caller `snapshot()` verbatim; the classic
  *   post-draw self-blur fallback is removed and missing/failed snapshots fail closed with

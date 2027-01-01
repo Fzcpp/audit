@@ -13,6 +13,11 @@
 // helpers, clash-shaped plan: 2 opaque root backgrounds + vignette veil +
 // 3 backdrop-filter items) and pin every documented field by name/type.
 // Removing the field (or any sub-field) turns these red.
+//
+// SEGLOCAL: segments are slice-local — each drawPlan call carries ONLY its
+// own items (count === items.length === packed instance count). The fixture
+// mirrors the runtime planner boundary: the 4 draw items before the 3-head
+// backdrop run close segment 0, the trailing 17 glyphs form segment 1.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -117,19 +122,22 @@ function clashFullItems(doc) {
   return items;
 }
 
-function packDrawView(fullItems, count) {
-  const drawItems = fullItems.filter((it) => it.role !== 'backdrop-blur');
+// Slice-local segment view: carries ONLY the [start, end) slice of the
+// non-backdrop draw items with count === items.length and a packed instance
+// buffer of exactly that many instances. Backdrop-blur heads never enter
+// `items`; the segment that owns the backdrop run mirrors it on
+// plan.backdropBlurs with full-plan itemIndex values.
+function packDrawSlice(drawItems, start, end, backdropBlurs) {
+  const items = drawItems.slice(start, end);
+  const count = items.length;
   const instances = new Float32Array(count * INSTANCE_STRIDE_FLOATS);
   for (let i = 0; i < count; i += 1) {
-    const col = drawItems[i] && drawItems[i].color;
+    const col = items[i] && items[i].color;
     instances[i * INSTANCE_STRIDE_FLOATS + 19] = Array.isArray(col) && typeof col[3] === 'number' ? col[3] : 1;
   }
-  const backdropBlurs = fullItems
-    .map((it, idx) => (it.role === 'backdrop-blur' ? { ...it, itemIndex: idx } : null))
-    .filter(Boolean);
   const plan = {
-    items: drawItems, instances, count, itemCount: drawItems.length,
-    meta: drawItems.slice(0, count), backdropBlurs,
+    items, instances, count, itemCount: items.length,
+    meta: items, backdropBlurs,
   };
   return {
     plan,
@@ -152,9 +160,9 @@ function glGameEvaluator(events) {
 }
 
 // Assembly stub whose renderFrame drives the REAL boot drawPlan wrapper
-// with cumulative clash segments and then runs the runtime's composite
-// segment calls through the boot hook captured in assemblyOptions.
-function clashAssembly(events, { cumulativeCounts = [5, 9, 21] } = {}) {
+// with slice-local clash segments and then runs the runtime's pre-draw
+// snapshot for the segment that owns the backdrop run.
+function clashAssembly(events, { segmentEnds = [4, 21], onSegment } = {}) {
   const instances = [];
   async function createAssembly(assemblyOptions) {
     const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
@@ -185,24 +193,32 @@ function clashAssembly(events, { cumulativeCounts = [5, 9, 21] } = {}) {
         events.push('renderFrame');
         renderer.beginFrame({ timestamp: ts });
         const full = clashFullItems(doc);
-        cumulativeCounts.forEach((n, seg) => {
-          const drawn = packDrawView(full, n);
+        const drawItems = full.filter((it) => it.role !== 'backdrop-blur');
+        const backdropEntries = full
+          .map((it, idx) => (it.role === 'backdrop-blur' ? { ...it, itemIndex: idx } : null))
+          .filter(Boolean);
+        let start = 0;
+        segmentEnds.forEach((end, seg) => {
+          const ownsBackdrops = seg === 0;
+          const drawn = packDrawSlice(drawItems, start, end, ownsBackdrops ? backdropEntries : []);
+          start = end;
           renderer.drawPlan(drawn.plan, drawn.packed, { timestamp: ts, viewport: { ...VIEWPORT }, segmentIndex: seg });
-          // Runtime segmented path: snapshot at the backdrop's paint
-          // position, then present with the segment ctx.
-          const segBackdrop = full.filter((it) => it.role === 'backdrop-blur')[seg];
-          const segCtx = {
-            packed: drawn.packed, viewport: { ...VIEWPORT }, timestamp: ts,
-            phase: 'pre-draw-snapshot', segmentIndex: seg,
-            backdropItems: segBackdrop ? [{ itemIndex: full.indexOf(segBackdrop), item: segBackdrop }] : [],
-            backdropBlurs: segBackdrop ? [{ ...segBackdrop, itemIndex: full.indexOf(segBackdrop) }] : [],
-          };
-          segCtx.plan = drawn.plan;
-          const hook = assemblyOptions.composite;
-          const snap = hook.snapshot(segCtx, {});
-          if (!snap || typeof snap !== 'object' || typeof snap.present !== 'function') {
-            hook.composite(segCtx);
+          if (ownsBackdrops) {
+            // Runtime segmented path: snapshot at the backdrop's paint
+            // position, then present with the segment ctx.
+            const segCtx = {
+              packed: drawn.packed, plan: drawn.plan, viewport: { ...VIEWPORT }, timestamp: ts,
+              phase: 'pre-draw-snapshot', segmentIndex: seg,
+              backdropItems: backdropEntries.map((b) => ({ itemIndex: b.itemIndex, item: b })),
+              backdropBlurs: backdropEntries,
+            };
+            const hook = assemblyOptions.composite;
+            const snap = hook.snapshot(segCtx, {});
+            if (!snap || typeof snap !== 'object' || typeof snap.present !== 'function') {
+              hook.composite(segCtx);
+            }
           }
+          if (typeof onSegment === 'function') onSegment(seg);
         });
         renderer.endFrame({ timestamp: ts });
         return { rendered: true, instanceCount: 1, drawCalls: 1 };
@@ -263,13 +279,17 @@ test('m1206: backdropGates exists on getDiagnostics with every documented field 
 
 test('m1206: clash segments populate gate evidence; split lands before the veil; hook counters > 0', async () => {
   const events = [];
+  const segGates = [];
   const fakePipeline = {
     snapshotCalls: [], compositeCalls: [],
     snapshot(ctx) { this.snapshotCalls.push(ctx); return { ok: true, present() {}, release() {} }; },
     composite(ctx) { this.compositeCalls.push(ctx); return { ok: true }; },
     dispose() {},
   };
-  const { boot } = webglBoot(events, { cumulativeCounts: [5, 9, 21] }, { prePipeline: fakePipeline });
+  const { boot } = webglBoot(events, {
+    segmentEnds: [4, 21],
+    onSegment: () => segGates.push({ ...boot.getDiagnostics().backdropGates }),
+  }, { prePipeline: fakePipeline });
   try {
     await boot.init();
     events.length = 0;
@@ -278,6 +298,7 @@ test('m1206: clash segments populate gate evidence; split lands before the veil;
     const diag = boot.getDiagnostics();
     const gates = diag.backdropGates;
     assertGateShape(gates, 'post-frame');
+    assert.equal(segGates.length, 2, 'two slice-local segments drove the wrapper');
 
     // Mode / split-drain gate inputs (exact install-scope values).
     assert.equal(gates.resolvedMode, 'webgl2');
@@ -296,44 +317,75 @@ test('m1206: clash segments populate gate evidence; split lands before the veil;
     assert.ok(fakePipeline.snapshotCalls.length > 0, 'forwarded snapshot reached the pipeline');
     assert.equal(diag.frames.compositeSnapshotCalls, gates.compositeHookSnapshotCallCount);
 
-    // Backdrop evidence on the last draw view (3 backdrop heads in mirror).
-    assert.equal(gates.fullPlanBackdropBlursLen, 3, 'full-plan backdropBlurs mirror carries all 3 heads');
-    assert.ok(gates.drawPlanItemsCount > 0, 'draw view items counted');
-    assert.ok(gates.drawViewBackdropItemCount > 0, 'draw view backdrop evidence > 0 via mirror/ctx');
+    // Segment 0 owns the 3 backdrop-blur heads (mirrored with full-plan
+    // indices; never routed into draw items) and splits after the 2 opaque
+    // root paints, before the translucent vignette.
+    const seg0 = segGates[0];
+    assert.equal(seg0.lastSegmentIndex, 0);
+    assert.equal(seg0.runtimeSegmentsLastCount, 1);
+    assert.equal(seg0.lastSegmentCount, 1);
+    assert.equal(seg0.drawPlanItemsCount, 4, 'segment 0 carries only its own 4 draw items');
+    assert.equal(seg0.fullPlanBackdropBlursLen, 3, 'segment 0 mirrors all 3 backdrop heads');
+    assert.equal(seg0.drawViewBackdropItemCount, 3, 'draw view backdrop evidence > 0 via the segment mirror');
+    assert.equal(seg0.lastSplitPrefix, 2, 'scene pass inserts the game node after [body bg][html bg], before the veil');
+    assert.equal(seg0.lastSplitTotal, 4);
+    assert.equal(seg0.lastSplitReason, 'scene-pass-graph', 'deterministic scene pass graph replaced the heuristics');
+    assert.equal(seg0.lastSeg0SplitFired, true, 'segment 0 took the split path');
+    assert.equal(seg0.lastSegmentMetaMatches, true, 'segment 0 meta identity verified (meta === segment items)');
+    assert.equal(seg0.totalInstancesDrawnEstimate, 4, 'segment 0 painted exactly its own 4 instances');
+    assert.equal(seg0.drawPlanCallsThisFrame, 1);
 
-    // Runtime segment accounting: 3 cumulative segments this frame.
-    assert.equal(gates.runtimeSegmentsLastCount, 3, 'segments 0..2 seen');
-    assert.equal(gates.lastSegmentIndex, 2);
-    assert.equal(gates.lastSegmentCount, 3);
-    assert.ok(gates.drawPlanCallsThisFrame >= 3, 'boot wrapper saw every segment drawPlan');
-
-    // Present-split result: clash lead splits after the 2 opaque root
-    // paints, before the translucent vignette (exact prefix pinned).
-    assert.equal(gates.lastSplitPrefix, 2, 'scene pass inserts the game node after [body bg][html bg], before the veil');
+    // Final call: trailing UI-only segment, slice-local (17 glyphs, count ===
+    // items.length === instance count); no split above the game node and no
+    // cumulative skip bookkeeping.
+    assert.equal(gates.lastSegmentIndex, 1);
+    assert.equal(gates.runtimeSegmentsLastCount, 2, 'segments 0..1 seen');
+    assert.equal(gates.lastSegmentCount, 2);
+    assert.equal(gates.drawPlanItemsCount, 17, 'last segment carries only its own 17 draw items');
+    assert.equal(gates.totalInstancesDrawnEstimate, 17, 'instances painted == this segment item count');
+    assert.equal(gates.totalInstancesDrawnEstimate, gates.drawPlanItemsCount,
+      'estimate mirrors the slice-local segment item count');
+    assert.equal(gates.lastSplitPrefix, 0, 'trailing UI segment starts above the game node');
+    assert.equal(gates.lastSplitTotal, 17);
     assert.ok(gates.lastSplitTotal > gates.lastSplitPrefix);
     assert.equal(gates.lastSplitReason, 'scene-pass-graph', 'deterministic scene pass graph replaced the heuristics');
+    assert.equal(gates.fullPlanBackdropBlursLen, 0, 'trailing segment owns no backdrop run');
+    assert.equal(gates.drawViewBackdropItemCount, 0);
     assert.ok(gates.rootIdsSize > 0, 'boot collected root ids');
     assert.equal(gates.rootProppedBackgroundPrefixCount, 0, 'no paint-evidence heuristics (scene pass graph only)');
-    assert.ok(gates.totalInstancesDrawnEstimate > 0, 'split draw painted a positive instance estimate');
-    assert.equal(gates.lastLaterSegmentSkipEnd - gates.lastLaterSegmentSkipStart, gates.totalInstancesDrawnEstimate,
-      'estimate mirrors the final later-segment slice actually painted');
-
-    // Later-segment skip decision recorded for the final segment.
-    assert.equal(typeof gates.lastLaterSegmentSkipStart, 'number');
-    assert.equal(typeof gates.lastLaterSegmentSkipEnd, 'number');
-    assert.ok(gates.lastLaterSegmentSkipEnd >= gates.lastLaterSegmentSkipStart);
-    assert.equal(gates.lastSegmentMetaMatches, true, 'segment-0 meta identity verified');
+    assert.equal(gates.lastLaterSegmentSkipStart, -1, 'slice-local segments never record a later-segment prefix skip');
+    assert.equal(gates.lastLaterSegmentSkipEnd, -1);
+    assert.equal(gates.lastSegmentMetaMatches, true, 'segment meta identity verified (meta === segment items)');
     assert.equal(gates.lastSeg0SplitFired, true, 'segment 0 took the split path');
     assert.equal(gates.seg0FullPlanItemsPresent, false, 'split segment 0 never records a full-plan replay');
+    assert.equal(gates.drawPlanCallsThisFrame, 2, 'boot wrapper saw every segment drawPlan');
 
-    // Behavior unchanged: opaque root paints only before the drain.
+    // Behavior: every non-backdrop item is drawn exactly once across the
+    // segments in paint order; backdrop heads never reach the draw items; the
+    // game drain runs once, between the root prefix and the veil.
+    const draws = events.filter((e) => e.startsWith('draw:')).map((e) => e.slice(5).split(',').filter(Boolean));
+    const expected = ['body-bg', 'html-bg', 'vignette-lin', 'vignette-radial',
+      ...Array.from({ length: 17 }, (_, i) => `ui${i}`)];
+    assert.deepEqual(draws.flat(), expected,
+      'combined segment draws == the full non-backdrop item sequence, each exactly once');
+    assert.equal(new Set(draws.flat()).size, draws.flat().length, 'no item drawn twice');
+    assert.equal(draws.flat().some((label) => label.startsWith('bd-')), false,
+      'backdrop-blur items are never drawn as ordinary items');
+    assert.equal(events.filter((e) => e === 'game@16').length, 1, 'game drain ran exactly once');
     const gameAt = events.indexOf('game@16');
     assert.ok(gameAt >= 0, 'game drain ran in the scene pass');
+    assert.deepEqual(draws[0], ['body-bg', 'html-bg'], 'segment 0 split prefix: opaque root paints before the drain');
+    assert.deepEqual(draws[1], ['vignette-lin', 'vignette-radial'], 'segment 0 suffix: veil paints above the game');
+    assert.equal(draws[2].length, 17, 'segment 1 draws its own 17 glyph items');
+    assert.equal(fakePipeline.snapshotCalls.length, 1, 'one pre-draw snapshot for the single backdrop run');
+    assert.deepEqual(fakePipeline.snapshotCalls[0].backdropItems.map((b) => b.itemIndex), [4, 5, 6],
+      'snapshot ctx carries the 3 backdrop heads at their full-plan positions');
     const bodyDrawIdx = events.findIndex((e) => e.startsWith('draw:') && e.includes('body-bg'));
     assert.ok(bodyDrawIdx >= 0, 'root background drawn');
     assert.ok(bodyDrawIdx < gameAt, 'drain after the root prefix');
     const afterDrain = events.slice(gameAt + 1).filter((e) => e.startsWith('draw:')).join(' ');
     assert.equal(afterDrain.includes('body-bg'), false, 'body-bg never repaints after the drain');
+    assert.equal(afterDrain.includes('html-bg'), false, 'html-bg never repaints after the drain');
   } finally {
     boot.dispose();
   }
@@ -346,7 +398,7 @@ test('m1206: snapshot returning null fails closed and is recorded as an error', 
     composite() { this.calls += 1; return { ok: true }; },
     snapshot() { this.snapshotCalls += 1; return null; },
   };
-  const { boot } = webglBoot(events, { cumulativeCounts: [5] }, { userComposite });
+  const { boot } = webglBoot(events, { segmentEnds: [5] }, { userComposite });
   try {
     await boot.init();
     events.length = 0;
@@ -368,10 +420,9 @@ test('m1206: snapshot returning null fails closed and is recorded as an error', 
 
 test('m1206: no-backdrop frame still publishes typed gates (split evidence = 0, no crash)', async () => {
   const events = [];
-  // Single segment, no backdrop items in plan at all: counts [21] with the
-  // backdropBlurs mirror still present from packDrawView — emulate a plain
-  // plan by driving one segment whose ctx carries no backdrop evidence.
-  const { boot } = webglBoot(events, { cumulativeCounts: [5] });
+  // Single slice-local segment, no backdrop evidence on the ctx: the frame is
+  // only inspected pre-frame, so the gate field pins stay non-vacuous.
+  const { boot } = webglBoot(events, { segmentEnds: [5] });
   try {
     await boot.init();
     const gates = boot.getDiagnostics().backdropGates;
