@@ -5192,6 +5192,7 @@ function resetBatchObject(target) {
 function computeBatchesInto(data, count, options, outBatches, pool) {
   outBatches.length = 0;
   if (count <= 0) return outBatches;
+  const own = ownProperty;
   // M51: hoist the option lookups out of the per-instance loop.
   const optMeta = options.meta;
   const optResolveProgram = options.resolveProgram;
@@ -5220,7 +5221,7 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     const m = rawMeta && typeof rawMeta === 'object' ? rawMeta : undefined;
 
     let programRef;
-    if (m && hasOwn(m, 'program')) {
+    if (m && own.call(m, 'program')) {
       programRef = m.program;
     } else if (hasResolveProgram) {
       programRef = optResolveProgram(kind, i, data, base);
@@ -5238,11 +5239,11 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     let texHandle = null;
     let textureKey;
     let explicitKey;
-    if (m && hasOwn(m, 'textureKey') && m.textureKey !== undefined && m.textureKey !== null) {
+    if (m && own.call(m, 'textureKey') && m.textureKey !== undefined && m.textureKey !== null) {
       explicitKey = unwrapTextureHandle(m.textureKey);
     }
     let directTexture;
-    if (m && hasOwn(m, 'texture') && m.texture !== null && m.texture !== undefined) {
+    if (m && own.call(m, 'texture') && m.texture !== null && m.texture !== undefined) {
       const unwrapped = unwrapTextureHandle(m.texture);
       if (unwrapped !== null && unwrapped !== undefined) directTexture = unwrapped;
     }
@@ -5265,7 +5266,7 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
     }
 
     let gradTableRef;
-    if (m && hasOwn(m, 'gradTable')) {
+    if (m && own.call(m, 'gradTable')) {
       gradTableRef = m.gradTable;
     } else if (hasGradTableFor) {
       gradTableRef = optGradTableFor({ index: i, kind, texturePage: texPage, auxHandle, base });
