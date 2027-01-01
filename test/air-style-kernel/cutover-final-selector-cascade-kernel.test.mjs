@@ -653,7 +653,7 @@ test('M57 computed lengths, colors, inheritance, calc() and media queries resolv
     try {
       nestedFacade.resolveTree(doc([html]), { viewport: VIEWPORT });
       const row = nestedFacade.getStyleRecordV2(c);
-      assertWordClose(row, WORD.MARGIN_TOP_VALUE, 20, '2em against parent font-size 10px = 20px');
+      assertWordClose(row, WORD.MARGIN_TOP_VALUE, 30, '2em resolves against own computed font-size 15px = 30px (CSS Values 5.1.1)');
       assertWordClose(row, WORD.PADDING_LEFT_VALUE, 40, '2rem against html root font-size 20px = 40px');
       assertWordClose(row, WORD.FONT_SIZE_VALUE, 15, 'font-size 1.5em against parent 10px = 15px');
     } finally {
