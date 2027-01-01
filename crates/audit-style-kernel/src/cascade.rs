@@ -342,6 +342,11 @@ pub(crate) struct ComputedEntry {
     /// M479: z-index kind word 81 (`Z_KIND_AUTO` for unset/auto declarations,
     /// `Z_KIND_INTEGER` only for explicit integer declarations, including 0).
     pub z_index_kind: u32,
+    /// M441: this node's own cascade declares `word-spacing` (a real
+    /// declaration other than `inherit`/`initial`), so the SCX1 row's folded
+    /// em/% value is the node's own computed value rather than an inherited
+    /// declaration re-folded against this node's font-size.
+    pub word_spacing_declared: bool,
 }
 
 /// Rev2 extras-only slot payload (mirrors JS `packStyleRecordV2Rev2Extras`).
@@ -393,6 +398,7 @@ impl Default for ComputedEntry {
             extras_rev2: ExtrasRev2::default(),
             is_selection_pseudo: false,
             z_index_kind: Z_KIND_AUTO,
+            word_spacing_declared: false,
         }
     }
 }
@@ -2279,6 +2285,13 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
         inherited_effective,
         ..ComputedEntry::default()
     };
+    entry.word_spacing_declared = longhands
+        .get("word-spacing")
+        .map(|v| {
+            let low = v.trim().to_ascii_lowercase();
+            !low.is_empty() && low != "inherit" && low != "initial"
+        })
+        .unwrap_or(false);
 
     let mut rec = LegacyRecord::new();
     rec.write_f32(L_FONT_SIZE, font_size);

@@ -470,7 +470,7 @@ test('SCX1 decoder: unknown flag bits, out-of-range enums/colors, reserved words
     mutate(dv, base, bytes);
     return bytes;
   };
-  assert.throws(() => decodeStyleExtrasTable(mutateRow((dv, b) => dv.setUint32(b, 0x40, true))), hasScx1Error('row-flags'));
+  assert.throws(() => decodeStyleExtrasTable(mutateRow((dv, b) => dv.setUint32(b, 0x80, true))), hasScx1Error('row-flags'));
   assert.throws(() => decodeStyleExtrasTable(mutateRow((dv, b) => dv.setUint32(b + 4, 37, true))), hasScx1Error('enum-range'));
   assert.throws(() => decodeStyleExtrasTable(mutateRow((dv, b) => dv.setUint32(b + 12, 3, true))), hasScx1Error('enum-range'));
   assert.throws(() => decodeStyleExtrasTable(mutateRow((dv, b) => dv.setUint32(b + 16, 6, true))), hasScx1Error('enum-range'));
