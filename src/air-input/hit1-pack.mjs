@@ -1594,6 +1594,7 @@ const PLAIN_STYLE_FIELDS = [
   'borderTopLeftRadius', 'border-top-left-radius',
   'borderTopRightRadius', 'border-top-right-radius',
   'borderBottomRightRadius', 'border-bottom-right-radius',
+  'borderBottomLeftRadius', 'border-bottom-left-radius',
 ];
 const RECT_FIELDS = ['x', 'y', 'width', 'w', 'height', 'h', 'left', 'top', 'right', 'bottom'];
 const CLIP_FIELDS = ['clipRect', 'clip', 'overflowClip'];
@@ -1616,10 +1617,8 @@ function pushValBuf(buf, v) {
   } else {
     const t = typeof v;
     if (t === 'number') {
-      if (idx + 2 >= 8192) throw MEMO_MISS;
+      if (idx + 1 >= 8192) throw MEMO_MISS;
       idx = pushNum(buf, idx, 1, v);
-      idx = pushNum(buf, idx, 1, 0) - 1;
-      buf.nums[idx] = v;
     } else if (t === 'string') {
       if (idx + 3 >= 8192 || buf.strN >= 2048) throw MEMO_MISS;
       buf.tags[idx] = 2;
@@ -1702,6 +1701,7 @@ function pushBoxValsBuf(buf, item) {
   pushOriginBuf(buf, item['transform-origin']);
   pushOriginBuf(buf, item.origin);
   for (let i = 14; i < PLAIN_STYLE_FIELDS.length; i += 1) pushValBuf(buf, item[PLAIN_STYLE_FIELDS[i]]);
+  pushSideTableRowVals(buf, item, undefined);
 }
 
 function pushLayoutValsBuf(buf, raw) {
@@ -1737,25 +1737,27 @@ function pushLayoutValsBuf(buf, raw) {
   }
 }
 
-function pushSideTableRowVals(buf, styleRaw, sideTables) {
-  let ref = null;
-  if (typeof styleRaw.transformRef === 'number') ref = styleRaw.transformRef;
-  else if (typeof styleRaw.transform === 'number') ref = styleRaw.transform;
-  if (ref === null) return;
+function pushOneSideTableRow(buf, sideTables, ref, preferV2Table) {
   if (!Number.isFinite(ref) || ref < 0 || ref === 0xffffffff) return;
   if (!sideTables || typeof sideTables !== 'object') {
     buf.pos = pushNum(buf, buf.pos, 4, 0);
     return;
   }
-  const lookup = (table) => {
+  const lookup = (table, idx) => {
     if (!table) return undefined;
-    if (Array.isArray(table) || ArrayBuffer.isView(table)) return table[ref];
+    if (Array.isArray(table) || ArrayBuffer.isView(table)) return table[idx];
     if (typeof table === 'function' || typeof table.get === 'function') throw MEMO_MISS;
-    if (typeof table === 'object' && Object.prototype.hasOwnProperty.call(table, ref)) return table[ref];
+    if (typeof table === 'object' && Object.prototype.hasOwnProperty.call(table, idx)) return table[idx];
     return undefined;
   };
-  let row = lookup(sideTables.transform);
-  if (row === undefined || row === null) row = lookup(sideTables.transforms);
+  let row;
+  if (preferV2Table) {
+    row = lookup(sideTables.transforms, ref - 1);
+    if (row === undefined || row === null) row = lookup(sideTables.transform, ref - 1);
+  } else {
+    row = lookup(sideTables.transform, ref);
+    if (row === undefined || row === null) row = lookup(sideTables.transforms, ref);
+  }
   if (row === undefined || row === null) {
     buf.pos = pushNum(buf, buf.pos, 4, 0);
     return;
@@ -1792,6 +1794,29 @@ function pushSideTableRowVals(buf, styleRaw, sideTables) {
   pushValBuf(buf, row.translatePercentCrossY);
 }
 
+function pushSideTableRowVals(buf, styleRaw, sideTables) {
+  if (typeof styleRaw.transform === 'number') pushOneSideTableRow(buf, sideTables, styleRaw.transform, false);
+  if (typeof styleRaw.transformRef === 'number') pushOneSideTableRow(buf, sideTables, styleRaw.transformRef, false);
+}
+
+function pushStyleOriginAndSideBuf(buf, styleRaw, sideTables) {
+  pushValBuf(buf, styleRaw.transform);
+  pushValBuf(buf, styleRaw.transformRef);
+  if (typeof styleRaw.transform === 'number' || typeof styleRaw.transformRef === 'number') {
+    pushSideTableRowVals(buf, styleRaw, sideTables);
+  }
+  pushOriginBuf(buf, styleRaw.transformOrigin);
+  pushOriginBuf(buf, styleRaw['transform-origin']);
+  pushOriginBuf(buf, styleRaw.origin);
+  const be = styleRaw.boxExtras;
+  if (be && typeof be === 'object') {
+    buf.pos = pushNum(buf, buf.pos, 1, 0);
+    pushOriginBuf(buf, be.transformOrigin);
+  } else {
+    buf.pos = pushNum(buf, buf.pos, 0, 0);
+  }
+}
+
 function pushStyleValsBuf(buf, styleRaw, sideTables) {
   if (!styleRaw || typeof styleRaw !== 'object') {
     buf.pos = pushNum(buf, buf.pos, 0, 0);
@@ -1801,7 +1826,15 @@ function pushStyleValsBuf(buf, styleRaw, sideTables) {
     const words = v2WordsOf(styleRaw);
     if (!words) throw MEMO_MISS;
     const ref = words[110] >>> 0;
-    if (ref !== 0 && ref !== HIT1_AUX_NONE) throw MEMO_MISS;
+    if (ref !== 0 && ref !== HIT1_AUX_NONE) {
+      if (!sideTables || typeof sideTables !== 'object') {
+        buf.pos = pushNum(buf, buf.pos, 4, 0);
+      } else {
+        const table = sideTables.transforms;
+        if (table && (typeof table.get === 'function' || typeof table === 'function')) throw MEMO_MISS;
+        pushOneSideTableRow(buf, { transforms: table }, ref, true);
+      }
+    }
     if (buf.pos + 130 >= 8192) throw MEMO_MISS;
     buf.pos = pushNum(buf, buf.pos, 1, 0);
     for (let i = 0; i < STYLE_RECORD_V2_STRIDE_WORDS; i += 1) {
@@ -1809,26 +1842,19 @@ function pushStyleValsBuf(buf, styleRaw, sideTables) {
       buf.tags[buf.pos] = 30;
       buf.pos += 1;
     }
+    pushValBuf(buf, styleRaw.fontSize);
+    pushStyleOriginAndSideBuf(buf, styleRaw, sideTables);
     return;
   }
   if (isTypedStyleRow(styleRaw)) {
     buf.pos = pushNum(buf, buf.pos, 2, 0);
+    pushValBuf(buf, styleRaw.fontSize);
+    pushStyleOriginAndSideBuf(buf, styleRaw, sideTables);
     return;
   }
   buf.pos = pushNum(buf, buf.pos, 3, 0);
-  pushSideTableRowVals(buf, styleRaw, sideTables);
   for (let i = 0; i < PLAIN_STYLE_FIELDS.length; i += 1) pushValBuf(buf, styleRaw[PLAIN_STYLE_FIELDS[i]]);
-  pushValBuf(buf, styleRaw.transform);
-  pushValBuf(buf, styleRaw.transformRef);
-  pushOriginBuf(buf, styleRaw.transformOrigin);
-  pushOriginBuf(buf, styleRaw['transform-origin']);
-  const be = styleRaw.boxExtras;
-  if (be && typeof be === 'object') {
-    buf.pos = pushNum(buf, buf.pos, 1, 0);
-    pushOriginBuf(buf, be.transformOrigin);
-  } else {
-    buf.pos = pushNum(buf, buf.pos, 0, 0);
-  }
+  pushStyleOriginAndSideBuf(buf, styleRaw, sideTables);
 }
 
 function sameValList(buf, entry) {

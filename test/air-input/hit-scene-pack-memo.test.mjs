@@ -265,3 +265,156 @@ test('HITSCENEMEMO side-table transform edit invalidates the cached transform ro
     adapter.dispose();
   }
 });
+
+function makeSingleCard(optsExtra = {}, styleObj = {}) {
+  const d = createVirtualDocument();
+  d.body.innerHTML = '<div id="card"></div>';
+  const card = d.getElementById('card');
+  Object.defineProperty(card, 'style', {
+    value: styleObj, writable: true, enumerable: true, configurable: true,
+  });
+  const box = { x: 0, y: 0, width: 50, height: 50 };
+  const layout = new Map([
+    [d.documentElement, { x: 0, y: 0, width: 200, height: 200 }],
+    [d.body, { x: 0, y: 0, width: 200, height: 200 }],
+    [card, box],
+  ]);
+  const layoutOf = (n) => layout.get(n) || null;
+  return { d, card, box, layout, layoutOf, opts: { getLayoutOf: layoutOf, ...optsExtra } };
+}
+
+function assertMemoEqualsFresh(adapter, d, points, extraOpts) {
+  for (const [x, y] of points) {
+    const memoRes = adapter.hitTestDocument({ doc: d, x, y, ...extraOpts });
+    const cold = makeAdapter();
+    try {
+      const baseRes = cold.hitTestDocument({ doc: d, x, y, ...extraOpts });
+      assert.deepEqual(memoRes, baseRes, `hit at (${x}, ${y}) matches fresh uncached adapter`);
+      assert.equal(
+        memoRes && memoRes.target ? memoRes.target : null,
+        baseRes && baseRes.target ? baseRes.target : null,
+        `target identity at (${x}, ${y}) matches uncached baseline`,
+      );
+    } finally {
+      cold.dispose();
+    }
+  }
+  const coldScene = makeAdapter();
+  try {
+    const memoInfo = adapter.setScene(d, extraOpts);
+    const baseInfo = coldScene.setScene(d, extraOpts);
+    assert.equal(memoInfo.token, baseInfo.token, 'packed HIT1 fingerprint matches uncached baseline');
+  } finally {
+    coldScene.dispose();
+  }
+}
+
+test('HITSCENEMEMO regression P1: inline borderBottomLeftRadius (camel & kebab) 40->0->20 invalidates memo', () => {
+  const adapter = makeAdapter();
+  try {
+    const s = makeSingleCard({}, { borderBottomLeftRadius: 40 });
+    const input = { getLayoutOf: s.layoutOf };
+    // Warm memo (both cache-miss write and cache-hit verify).
+    assertMemoEqualsFresh(adapter, s.d, [[2, 48], [25, 25], [48, 48]], input);
+    assertMemoEqualsFresh(adapter, s.d, [[2, 48], [25, 25], [48, 48]], input);
+
+    s.card.style.borderBottomLeftRadius = 0;
+    assertMemoEqualsFresh(adapter, s.d, [[2, 48], [25, 25], [48, 48]], input);
+    assert.equal(topId(adapter.hitTestDocument({ doc: s.d, x: 2, y: 48, ...input })), 'card');
+
+    s.card.style.borderBottomLeftRadius = 20;
+    assertMemoEqualsFresh(adapter, s.d, [[2, 48], [25, 25], [48, 48]], input);
+
+    s.card.style['border-bottom-left-radius'] = '0px';
+    s.card.style['borderBottomLeftRadius'] = undefined;
+    assertMemoEqualsFresh(adapter, s.d, [[2, 48], [25, 25], [48, 48]], input);
+    s.card.style['border-bottom-left-radius'] = '12px';
+    assertMemoEqualsFresh(adapter, s.d, [[2, 48], [25, 25], [48, 48]], input);
+  } finally {
+    adapter.dispose();
+  }
+});
+
+test('HITSCENEMEMO regression P1: boxExtras borderBottomLeftRadius and layout box borderBottomLeftRadius', () => {
+  const adapter = makeAdapter();
+  try {
+    const extras = { borderBottomLeftRadius: 40 };
+    const s = makeSingleCard({ boxExtrasOf: (n) => (n === s.card ? extras : null) }, {});
+    const input = { getLayoutOf: s.layoutOf, boxExtrasOf: s.opts.boxExtrasOf };
+    assertMemoEqualsFresh(adapter, s.d, [[2, 48], [25, 25]], input);
+    assertMemoEqualsFresh(adapter, s.d, [[2, 48], [25, 25]], input);
+
+    extras.borderBottomLeftRadius = 0;
+    assertMemoEqualsFresh(adapter, s.d, [[2, 48], [25, 25]], input);
+    extras.borderBottomLeftRadius = 20;
+    assertMemoEqualsFresh(adapter, s.d, [[2, 48], [25, 25]], input);
+    extras['border-bottom-left-radius'] = '5px';
+    extras.borderBottomLeftRadius = undefined;
+    assertMemoEqualsFresh(adapter, s.d, [[2, 48], [25, 25]], input);
+
+    // Layout box object borderBottomLeftRadius (camel & kebab) with empty style + empty extras.
+    const extras2 = {};
+    const s2 = makeSingleCard({ boxExtrasOf: (n) => (n === s2.card ? extras2 : null) }, {});
+    s2.box.borderBottomLeftRadius = 40;
+    const input2 = { getLayoutOf: s2.layoutOf, boxExtrasOf: s2.opts.boxExtrasOf };
+    assertMemoEqualsFresh(adapter, s2.d, [[2, 48], [25, 25]], input2);
+    assertMemoEqualsFresh(adapter, s2.d, [[2, 48], [25, 25]], input2);
+    s2.box.borderBottomLeftRadius = 0;
+    assertMemoEqualsFresh(adapter, s2.d, [[2, 48], [25, 25]], input2);
+    s2.box.borderBottomLeftRadius = 20;
+    assertMemoEqualsFresh(adapter, s2.d, [[2, 48], [25, 25]], input2);
+    s2.box['border-bottom-left-radius'] = '0px';
+    s2.box.borderBottomLeftRadius = undefined;
+    assertMemoEqualsFresh(adapter, s2.d, [[2, 48], [25, 25]], input2);
+  } finally {
+    adapter.dispose();
+  }
+});
+
+test('HITSCENEMEMO regression P1: style.origin fallback changes transform row and hit target', () => {
+  const adapter = makeAdapter();
+  try {
+    const styleObj = { origin: '50% 50%' };
+    const s = makeSingleCard({}, styleObj);
+    s.card.transform = 'rotate(45deg)';
+    s.box = { x: 0, y: 0, width: 50, height: 50 };
+    s.layout.set(s.card, s.box);
+    const input = { getLayoutOf: s.layoutOf };
+    const pts = [[2, 2], [5, 48], [25, 25], [48, 48]];
+    assertMemoEqualsFresh(adapter, s.d, pts, input);
+    assertMemoEqualsFresh(adapter, s.d, pts, input);
+
+    styleObj.origin = '0px 0px';
+    assertMemoEqualsFresh(adapter, s.d, pts, input);
+
+    styleObj.origin = '10px 20px';
+    assertMemoEqualsFresh(adapter, s.d, pts, input);
+  } finally {
+    adapter.dispose();
+  }
+});
+
+test('HITSCENEMEMO field audit: boxExtras/transform-origin/origin and other style fields stay exact', () => {
+  const adapter = makeAdapter();
+  try {
+    const styleObj = { transformOrigin: '50% 50%', 'transform-origin': '50% 50%' };
+    const s = makeSingleCard({}, styleObj);
+    s.card.transform = 'rotate(30deg)';
+    const input = { getLayoutOf: s.layoutOf };
+    const pts = [[10, 10], [30, 20], [2, 48]];
+    assertMemoEqualsFresh(adapter, s.d, pts, input);
+    styleObj['transform-origin'] = '0px 0px';
+    assertMemoEqualsFresh(adapter, s.d, pts, input);
+    styleObj.transformOrigin = '5px 8px';
+    assertMemoEqualsFresh(adapter, s.d, pts, input);
+
+    // Border-bottom-right-radius and top-left / kebab variants for completeness.
+    styleObj.borderBottomRightRadius = 10;
+    assertMemoEqualsFresh(adapter, s.d, pts, input);
+    styleObj.borderBottomRightRadius = 0;
+    styleObj['border-top-left-radius'] = '10px';
+    assertMemoEqualsFresh(adapter, s.d, pts, input);
+  } finally {
+    adapter.dispose();
+  }
+});
