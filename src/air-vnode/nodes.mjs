@@ -666,13 +666,15 @@ function sanitizeInputValue(el, raw) {
   }
   return s;
 }
+const DAYS_IN_MONTH_COMMON = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const DAYS_IN_MONTH_LEAP = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 function isValidDateString(s) {
   const m = /^(\d{4,})-(\d{2})-(\d{2})$/.exec(s);
   if (!m) return false;
   const y = Number(m[1]); const mo = Number(m[2]); const d = Number(m[3]);
   if (mo < 1 || mo > 12 || d < 1) return false;
   const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
-  const dim = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1];
+  const dim = (leap ? DAYS_IN_MONTH_LEAP : DAYS_IN_MONTH_COMMON)[mo - 1];
   return d <= dim;
 }
 /** ISO 8601：年份有 53 个周当且仅当 Jan 1（weekday 周四），或闰年 Jan 1 为周三（M723 week 净化）。 */
@@ -1778,16 +1780,21 @@ function rootOfNode(node) {
 /** 同一树内 id -> 首个 <form>（先序首见优先），供 formOwnerOf/formElementsOf 共享一致语义。 */
 function collectFormsById(root) {
   const map = new Map();
-  const visit = (node) => {
+  if (!root) return map;
+  const stack = [root];
+  while (stack.length) {
+    const node = stack.pop();
     if (node.nodeType === 1 && node._tagLower === 'form') {
       const id = node._attrs.get('id');
       if (id !== undefined && id !== '' && !map.has(id)) map.set(id, node);
     }
-    for (const c of node.childNodes || []) {
-      if (c.nodeType === 1 || c.nodeType === 11) visit(c);
+    const kids = node.childNodes;
+    if (!kids) continue;
+    for (let i = kids.length - 1; i >= 0; i--) {
+      const c = kids[i];
+      if (c.nodeType === 1 || c.nodeType === 11) stack.push(c);
     }
-  };
-  if (root) visit(root);
+  }
   return map;
 }
 /** 游离树的根若本身是 <form>，其 id 也参与 form= 关联查找（与 formElementsOf 一致）。 */
@@ -2126,19 +2133,25 @@ function installFormSurface(el) {
  */
 const TABLE_CELL_TAGS = new Set(['td', 'th']);
 const TABLE_SECTION_TAGS = new Set(['thead', 'tbody', 'tfoot']);
+/** 逆序压入 node.childNodes 到显式栈（树序遍历零闭包/零临时数组）。 */
+function pushChildNodesReversed(stack, node) {
+  const kids = node.childNodes;
+  if (!kids) return;
+  for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+}
 /** 本表名下 <tr> 的行序列表：树序遍历，跳过嵌套 <table> 子树。 */
 function tableRowsOf(tableEl) {
   const out = [];
-  const walk = (node) => {
-    for (const c of node.childNodes || []) {
-      if (c.nodeType !== 1) { if (c.nodeType === 11) walk(c); continue; }
-      const low = c._tagLower;
-      if (low === 'table') continue;
-      if (low === 'tr') out.push(c);
-      walk(c);
-    }
-  };
-  walk(tableEl);
+  const stack = [];
+  pushChildNodesReversed(stack, tableEl);
+  while (stack.length) {
+    const c = stack.pop();
+    if (c.nodeType !== 1) { if (c.nodeType === 11) pushChildNodesReversed(stack, c); continue; }
+    const low = c._tagLower;
+    if (low === 'table') continue;
+    if (low === 'tr') out.push(c);
+    pushChildNodesReversed(stack, c);
+  }
   return out;
 }
 /** 最近祖先 <table>（跨段落祖先：遇 table 即止）。 */
@@ -2162,20 +2175,27 @@ function ancestorSectionOf(el) {
 /** 本表名下指定标签的归属元素列表（树序，跳过嵌套表）。 */
 function tableOwnedByTag(tableEl, tag) {
   const out = [];
-  const walk = (node) => {
-    for (const c of node.childNodes || []) {
-      if (c.nodeType !== 1) { if (c.nodeType === 11) walk(c); continue; }
-      if (c._tagLower === 'table') continue;
-      if (c._tagLower === tag) out.push(c);
-      walk(c);
-    }
-  };
-  walk(tableEl);
+  const stack = [];
+  pushChildNodesReversed(stack, tableEl);
+  while (stack.length) {
+    const c = stack.pop();
+    if (c.nodeType !== 1) { if (c.nodeType === 11) pushChildNodesReversed(stack, c); continue; }
+    if (c._tagLower === 'table') continue;
+    if (c._tagLower === tag) out.push(c);
+    pushChildNodesReversed(stack, c);
+  }
   return out;
 }
 /** tr 的 td/th 直接子列表（树序；不含嵌套表格单元格）。 */
 function rowCellsOf(tr) {
-  return (tr.childNodes || []).filter((c) => c.nodeType === 1 && TABLE_CELL_TAGS.has(c._tagLower));
+  const out = [];
+  const kids = tr.childNodes;
+  if (!kids) return out;
+  for (let i = 0; i < kids.length; i++) {
+    const c = kids[i];
+    if (c.nodeType === 1 && TABLE_CELL_TAGS.has(c._tagLower)) out.push(c);
+  }
+  return out;
 }
 /** 单元格网格逻辑列位（cellIndex）：从所属 <tr> 起沿所属表行序向上
  *  推 rowspan 占用列，跳过被上方跨行单元格占用的列位。与
@@ -2196,11 +2216,14 @@ function tableCellIndex(el) {
   // carried: 列 -> 剩余覆盖行数（>0 表示该列被上方 rowspan 占用）。
   const carried = new Map();
   for (let r = 0; r < ri; r++) {
-    for (const [col, left] of [...carried.entries()]) {
+    for (const col of carried.keys()) {
+      const left = carried.get(col);
       if (left <= 1) carried.delete(col); else carried.set(col, left - 1);
     }
     let col = 0;
-    for (const cell of rowCellsOf(rows[r])) {
+    const rowCells = rowCellsOf(rows[r]);
+    for (let ci = 0; ci < rowCells.length; ci++) {
+      const cell = rowCells[ci];
       while (carried.has(col)) col++;
       const cs = Math.max(1, cell.colSpan || 1);
       const rs = cell.rowSpan || 0;
@@ -3169,33 +3192,46 @@ export class VFragment extends VNode {
 // null）在整棵根树内按树序收集。fieldset/legend 禁用继承见 isAncestorFieldsetDisabled（M751）。
 // `fieldset` 本身是 listed 元素；嵌套 <form> 的后代归属最近祖先或显式 form=。
 const FORM_LISTED_TAGS = new Set(['button', 'fieldset', 'input', 'object', 'output', 'select', 'textarea']);
+/** M751: labelable 元素判定（label.control / labels 过滤共用）。 */
+function isLabelableControl(el) {
+  if (!el || el.nodeType !== 1) return false;
+  const t = el._tagLower;
+  if (t === 'textarea' || t === 'select' || t === 'button') return true;
+  if (t === 'input') return inputEffectiveType(el) !== 'hidden';
+  return false;
+}
+/** M689/M697: listed 控件的 form 所有者（form= 属性按 formsById 查，否则最近祖先 <form>）。 */
+function listedControlOwner(el, formsById) {
+  const formAttr = el._attrs.get('form');
+  if (formAttr !== undefined) {
+    if (formAttr === '') return null;
+    return formsById.get(formAttr) ?? null;
+  }
+  let cur = el.parentNode;
+  while (cur) {
+    if (cur.nodeType === 1 && cur._tagLower === 'form') return cur;
+    cur = cur.parentNode;
+  }
+  return null;
+}
 export function formElementsOf(formEl) {
   const out = [];
   if (!formEl || formEl.nodeType !== 1) return makeNodeList(out);
   const root = rootOfNode(formEl);
   const formsById = collectFormsById(root);
-  const ownerOf = (el) => {
-    const formAttr = el._attrs.get('form');
-    if (formAttr !== undefined) {
-      if (formAttr === '') return null;
-      return formsById.get(formAttr) ?? null;
-    }
-    let cur = el.parentNode;
-    while (cur) {
-      if (cur.nodeType === 1 && cur._tagLower === 'form') return cur;
-      cur = cur.parentNode;
-    }
-    return null;
-  };
-  const visit = (node) => {
-    if (node.nodeType === 1 && FORM_LISTED_TAGS.has(node._tagLower) && ownerOf(node) === formEl) {
+  const stack = [root];
+  while (stack.length) {
+    const node = stack.pop();
+    if (node.nodeType === 1 && FORM_LISTED_TAGS.has(node._tagLower) && listedControlOwner(node, formsById) === formEl) {
       out.push(node);
     }
-    for (const c of node.childNodes || []) {
-      if (c.nodeType === 1 || c.nodeType === 11) visit(c);
+    const kids = node.childNodes;
+    if (!kids) continue;
+    for (let i = kids.length - 1; i >= 0; i--) {
+      const c = kids[i];
+      if (c.nodeType === 1 || c.nodeType === 11) stack.push(c);
     }
-  };
-  visit(root);
+  }
   return makeNodeList(out);
 }
 /** form.elements 实时集合（M723)：与 live options 同一形态——每 form 一个
@@ -3392,15 +3428,17 @@ function formNamedItem(formEl, name) {
 function fieldsetElementsOf(fieldsetEl) {
   const out = [];
   if (!fieldsetEl || fieldsetEl.nodeType !== 1) return makeNodeList(out);
-  const visit = (node) => {
-    for (const c of node.childNodes || []) {
-      if (c.nodeType === 1) {
-        if (FORM_LISTED_TAGS.has(c._tagLower)) out.push(c);
-        visit(c);
-      } else if (c.nodeType === 11) visit(c);
+  const stack = [];
+  pushChildNodesReversed(stack, fieldsetEl);
+  while (stack.length) {
+    const c = stack.pop();
+    if (c.nodeType === 1) {
+      if (FORM_LISTED_TAGS.has(c._tagLower)) out.push(c);
+      pushChildNodesReversed(stack, c);
+    } else if (c.nodeType === 11) {
+      pushChildNodesReversed(stack, c);
     }
-  };
-  visit(fieldsetEl);
+  }
   return makeNodeList(out);
 }
 
@@ -3472,39 +3510,37 @@ function createLiveFieldsetElements(fieldsetEl) {
  *  非 labelable 元素返回 null，与规范 labeled control algorithm 一致）；
  *  否则取首个 labelable 后代（树序）；无则 null。 */
 function labeledControlOf(labelEl) {
-  const isLabelable = (el) => {
-    if (!el || el.nodeType !== 1) return false;
-    const t = el._tagLower;
-    if (t === 'textarea' || t === 'select' || t === 'button') return true;
-    if (t === 'input') return inputEffectiveType(el) !== 'hidden';
-    return false;
-  };
   const forAttr = labelEl._attrs.get('for');
   if (forAttr !== undefined && forAttr !== '') {
     const root = rootOfNode(labelEl);
     let found = null;
-    const visit = (node) => {
-      if (found) return;
-      if (node.nodeType === 1 && node._attrs.get('id') === forAttr) { found = node; return; }
-      for (const c of node.childNodes || []) {
-        if (found) return;
-        if (c.nodeType === 1 || c.nodeType === 11) visit(c);
+    if (root) {
+      const stack = [root];
+      while (stack.length) {
+        const node = stack.pop();
+        if (node.nodeType === 1 && node._attrs.get('id') === forAttr) { found = node; break; }
+        const kids = node.childNodes;
+        if (!kids) continue;
+        for (let i = kids.length - 1; i >= 0; i--) {
+          const c = kids[i];
+          if (c.nodeType === 1 || c.nodeType === 11) stack.push(c);
+        }
       }
-    };
-    if (root) visit(root);
-    return found && isLabelable(found) ? found : null;
+    }
+    return found && isLabelableControl(found) ? found : null;
   }
   let result = null;
-  const walk = (node) => {
-    for (const c of node.childNodes || []) {
-      if (result) return;
-      if (c.nodeType === 1) {
-        if (isLabelable(c)) { result = c; return; }
-        walk(c);
-      } else if (c.nodeType === 11) walk(c);
+  const stack = [];
+  pushChildNodesReversed(stack, labelEl);
+  while (stack.length) {
+    const c = stack.pop();
+    if (c.nodeType === 1) {
+      if (isLabelableControl(c)) { result = c; break; }
+      pushChildNodesReversed(stack, c);
+    } else if (c.nodeType === 11) {
+      pushChildNodesReversed(stack, c);
     }
-  };
-  walk(labelEl);
+  }
   return result;
 }
 
