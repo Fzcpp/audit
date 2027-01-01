@@ -125,8 +125,9 @@ retired and removed from the tree.
   exports plus the single `memory` export (§13.2). The historical v1 base
   union (§2, retained as retired reference) was **112 combined exports**
   (109 functions: 2 core + 34 layout + 15 style + 43 render-plan + 15
-  font-shaper, plus three linker exports then). No extra global, table or
-  memory exports.
+  font-shaper, plus three linker exports then); in the live unified core the
+  `air_style_` prefix has **101** function exports (§13.2). No extra global,
+  table or memory exports.
 - Export names are preserved verbatim from the four standalone crates: no
   renaming, no prefix rewriting, no duplicate names. Namespace prefixes are
   disjoint (`air_layout_`, `air_style_`, `air_render_`, `fs_`), plus the
@@ -148,7 +149,7 @@ retired and removed from the tree.
 | --- | --- | --- | --- |
 | 0 | `0x01` | reserved | RESERVED under core ABI version 1; must always be `0` |
 | 1 | `0x02` | `CAP_LAYOUT` | All 34 `air_layout_*` exports are linked and functional |
-| 2 | `0x04` | `CAP_STYLE` | All 15 `air_style_*` exports are linked and functional |
+| 2 | `0x04` | `CAP_STYLE` | All 15 v1 base `air_style_*` exports are linked and functional in the retired v1 base (live unified core: 101 `air_style_*` exports, §13.2) |
 | 3 | `0x08` | `CAP_RENDER_PLAN` | All 43 `air_render_*` exports are linked and functional |
 | 4 | `0x10` | `CAP_FONT` | All 15 `fs_*` exports are linked and functional |
 | 5 | `0x20` | `CAP_SHARED_MEMORY` | One shared linear memory (`memory`) is exported |
@@ -226,13 +227,13 @@ The namespace ABI versions are independent of the core ABI version:
   never silently converted into defaults. See each namespace section and the
   source crate documentation for the exact tables.
 
-## 2. Union export count (109 functions)
+## 2. Union export count — retired v1 base (109 functions; live unified core: 321 functions, §13.2)
 
 | Namespace | Prefix | Exports | Capability bit | Source contract |
 | --- | --- | --- | --- | --- |
 | Core | `air_core_` | 2 | — | `crates/audit-core` (this document) |
 | Layout | `air_layout_` | 34 | `0x02` | `crates/audit-layout-kernel/src/v2_abi.rs` (ABI v2) |
-| Style | `air_style_` | 15 | `0x04` | `crates/audit-style-kernel/src/abi.rs` (ABI v1) |
+| Style | `air_style_` | 15 (retired v1 base; **101** in the live unified core, §13.2) | `0x04` | `crates/audit-style-kernel/src/abi.rs` (ABI v1) |
 | Render-plan | `air_render_` | 43 | `0x08` | `crates/audit-render-plan-kernel/src/wasm_abi.rs`, `crates/audit-render-plan-kernel/ABI.md` (ABI v3) |
 | Font-shaper | `fs_` | 15 | `0x10` | `crates/audit-font-shaper/src/lib.rs` |
 | **Total** | | **109** | | 2 + 34 + 15 + 43 + 15 |
@@ -241,6 +242,15 @@ The namespace ABI versions are independent of the core ABI version:
 `memory` + `__data_end` + `__heap_base` (that v1 artifact still carried the
 two linker globals; the current `dist` module strips them — see §1.1 and
 §13.2).
+
+The v1 base counts above are the retired reference for §1–§7. In the sole
+committed unified core (`dist/audit_core.wasm`, ABI 5, §13.2) the
+`air_style_` prefix carries **101** function exports: 20 base (15 v1 + 3
+`content-info` + 2 handoff `air_style_publish_segments` /
+`air_style_segment_id`) + 8 `selector-parse` + 5 `selector-query` + 11
+`values-parse` + 33 `values-parse-ext` (9 M537 + 24 M142 VALABI) + 11
+`inline-parse` + 3 `inline-parse-ext` + 2 `clip-geometry-box` refbox map +
+8 `computed-extras`.
 
 `crates/audit-core/tests/abi_contract.rs` pins these counts, the unique-name
 union, the prefixes and the capability bits, and checks that this document
@@ -256,7 +266,8 @@ mentions every export signature.
 
 Both core exports call the idempotent `init_linked_namespaces` hook
 (layout, style, render-plan and font-shaper `core_embed` initialization and
-force-link), keeping all 109 function exports retained in the linked cdylib.
+force-link), keeping all 109 v1 base function exports (321 in the live
+unified core, §13.2) retained in the linked cdylib.
 
 ## 4. Layout namespace (34 functions, ABI v2)
 
@@ -304,7 +315,17 @@ reads). Output pointer rules are in §1.5.
 - `air_layout_touched_ranges_ptr(handle: u32) -> *const u8` — touched `[start, end]` range table pointer (stride 8).
 - `air_layout_touched_range_count(handle: u32) -> u32` — touched range count.
 
-## 5. Style namespace (15 functions, ABI v1)
+## 5. Style namespace (15 v1 base functions, ABI v1; 101 in the live unified core)
+
+The 15 functions listed below are the retired v1 base style namespace. The
+live unified core (`dist`, ABI 5) exports **101** `air_style_*` functions
+under namespace ABI version `1`: the 15 base functions below plus 3
+`content-info` (§11.12), 2 handoff (`air_style_publish_segments`,
+`air_style_segment_id`, §11.8), 8 `selector-parse` (§13.6), 5
+`selector-query` (§13.6a), 11 `values-parse` (§13.6b), 33 `values-parse-ext`
+(9 M537 + 24 M142 VALABI, §13.6b-ext / §13.6b-valabi), 11 `inline-parse`
+(§13.6c), 3 `inline-parse-ext` (§13.6c-ext), 2 `clip-geometry-box` (§13.6d)
+and 8 `computed-extras` (§13.5c).
 
 Source: `crates/audit-style-kernel/src/abi.rs` and
 `crates/audit-style-kernel/README.md`. Status codes: `0` OK, `1..9` APR1
