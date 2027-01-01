@@ -955,14 +955,16 @@ export function createLayoutEngine(options = {}) {
       return res;
     }
     const forced = dirtyHinted(co);
-    let fresh = cache && !forced ? captureSnapshot(rootNode, co) : null;
+    // Re-capture for the hit comparison only when the cached pass ran on this
+    // exact root: canReuse rejects any other root anyway, and a miss always
+    // re-fingerprints after the pass so a pre-pass capture would be discarded.
+    let fresh = cache && !forced && cache.root === rootNode ? captureSnapshot(rootNode, co) : null;
     if (cache && !forced && canReuse(cache.parts, fresh)) {
       cacheHits += 1;
       return cache.result;
     }
     if (forced) dirtyForced += 1;
     cacheMisses += 1;
-    if (!fresh) fresh = captureSnapshot(rootNode, co);
     const recordedHooks = new Array(hookSources.length).fill(null);
     const passOpts = buildRecordingOptions(co, recordedHooks);
     // M1308: backfill an engine-level viewport default so per-call omissions
