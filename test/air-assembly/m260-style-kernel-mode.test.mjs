@@ -38,10 +38,13 @@ import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
 import { STYLE_KERNEL_RESOLVER_ERROR, StyleKernelResolverError } from '../../src/air-style/kernel-common.mjs';
 import {
-  createStyleRecordV2EmitContext,
-  decodeStyleRecordV2Fields,
+  createSideTables,
   getStyleRecordV2Interner,
-} from '../../src/air-style/style-record-v2-emit.mjs';
+  SIDE_TABLE_REF_WORD,
+  STYLE_V2_PAINT_WORD,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
@@ -178,11 +181,43 @@ function assertAirAssemblyError(fn, expectedCode, check, label) {
   });
 }
 
-function decodeRow(resolver, node, sideTables, pseudoElement) {
+function v2Row(resolver, node, pseudoElement) {
   const row = resolver.getStyleRecordV2(node, pseudoElement);
   assert.ok(row instanceof Uint32Array, `row expected for ${node && node.id ? `#${node.id}` : 'node'}`);
   assert.equal(row.length, 128, 'v2 row is 128 words');
-  return { row, fields: decodeStyleRecordV2Fields(row, sideTables) };
+  return row;
+}
+
+function readLength(row, prefix) {
+  return {
+    unit: row[STYLE_V2_WORD[`${prefix}_UNIT`]] >>> 0,
+    value: readV2F32(row, STYLE_V2_WORD[`${prefix}_VALUE`]),
+  };
+}
+
+function readScalar(row, prefix) {
+  return {
+    kind: row[STYLE_V2_WORD[`${prefix}_KIND`]] >>> 0,
+    value: readV2F32(row, STYLE_V2_WORD[`${prefix}_VALUE`]),
+  };
+}
+
+function paintColor(row) {
+  return [
+    readV2F32(row, STYLE_V2_PAINT_WORD.COLOR_R),
+    readV2F32(row, STYLE_V2_PAINT_WORD.COLOR_G),
+    readV2F32(row, STYLE_V2_PAINT_WORD.COLOR_B),
+    readV2F32(row, STYLE_V2_PAINT_WORD.COLOR_A),
+  ];
+}
+
+function paintBackground(row) {
+  return [
+    readV2F32(row, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R),
+    readV2F32(row, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_G),
+    readV2F32(row, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_B),
+    readV2F32(row, STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_A),
+  ];
 }
 
 // ---------------------------------------------------------------------------
@@ -320,24 +355,27 @@ test('M260 parity: plain styles + inherited layout rows (kernel rows on ABI5 dis
 
     const tables = result.sideTablesV2;
     const box = built.doc.getElementById('box');
-    const boxRow = decodeRow(resolver, box, tables);
-    assert.deepEqual(boxRow.fields.paint.background, [1, 0, 0, 1], 'background-color #ff0000');
-    assertColorClose(boxRow.fields.paint.color, [0x11 / 255, 0x22 / 255, 0x33 / 255, 1], 'box color #112233');
-    assert.equal(boxRow.fields.enums.display, 5, 'display: flex enum');
-    assert.equal(boxRow.fields.enums.flexDirection, 3, 'flex-direction: column enum');
-    assert.deepEqual(boxRow.fields.lengths.width, { unit: 1, value: 120 }, 'width 120px');
-    assert.deepEqual(boxRow.fields.lengths.height, { unit: 1, value: 40 }, 'height 40px');
+    const boxRow = v2Row(resolver, box);
+    assert.deepEqual(paintBackground(boxRow), [1, 0, 0, 1], 'background-color #ff0000');
+    assertColorClose(paintColor(boxRow), [0x11 / 255, 0x22 / 255, 0x33 / 255, 1], 'box color #112233');
+    assert.equal(boxRow[STYLE_V2_WORD.DISPLAY], 5, 'display: flex enum');
+    assert.equal(boxRow[STYLE_V2_WORD.FLEX_DIRECTION], 3, 'flex-direction: column enum');
+    assert.deepEqual(readLength(boxRow, 'WIDTH'), { unit: 1, value: 120 }, 'width 120px');
+    assert.deepEqual(readLength(boxRow, 'HEIGHT'), { unit: 1, value: 40 }, 'height 40px');
 
-    const child = decodeRow(resolver, built.doc.getElementById('child'), tables);
-    assert.deepEqual(child.fields.lengths.marginTop, { unit: 1, value: 2 });
-    assert.deepEqual(child.fields.lengths.marginLeft, { unit: 1, value: 3 });
-    assert.deepEqual(child.fields.scalars.fontSize, { kind: 1, value: 14 });
+    const childRow = v2Row(resolver, built.doc.getElementById('child'));
+    assert.deepEqual(readLength(childRow, 'MARGIN_TOP'), { unit: 1, value: 2 });
+    assert.deepEqual(readLength(childRow, 'MARGIN_LEFT'), { unit: 1, value: 3 });
+    assert.deepEqual(readScalar(childRow, 'FONT_SIZE'), { kind: 1, value: 14 });
 
-    const plain = decodeRow(resolver, built.doc.getElementById('plain'), tables);
-    assert.deepEqual(plain.fields.scalars.opacity, { kind: 1, value: 0.5 });
+    const plainRow = v2Row(resolver, built.doc.getElementById('plain'));
+    assert.deepEqual(readScalar(plainRow, 'OPACITY'), { kind: 1, value: 0.5 });
 
-    const context = createStyleRecordV2EmitContext({ viewport: queryViewport });
-    assert.deepEqual(tables, expectedSideTables(context.tables), 'UST1 side tables match the emit-context pools');
+    assert.deepEqual(
+      tables,
+      expectedSideTables(createSideTables()),
+      'kernel UST1 side tables match the canonical empty side-table container',
+    );
     assert.deepEqual(resolver.pseudoElementNames, [], 'no pseudo rules captured');
     assert.deepEqual(resolver.getPseudoRules(), []);
   } finally {
@@ -370,10 +408,10 @@ test('M260 parity: gridTracks + env safe-area insets (kernel side tables on ABI5
     assert.ok(Array.isArray(tables.gridLineNames) && tables.gridLineNames.length > 0, 'gridLineNames pool emitted');
 
     const envNode = built.doc.querySelector('.env-pad');
-    const envRow = decodeRow(resolver, envNode, tables);
-    assert.equal(envRow.fields.lengths.paddingLeft.value, 12, 'env(safe-area-inset-left)=2 + 10px');
-    const envFallback = decodeRow(resolver, built.doc.querySelector('.env-fallback'), tables);
-    assert.equal(envFallback.fields.lengths.paddingLeft.value, 12, 'env() fallback applies');
+    const envRow = v2Row(resolver, envNode);
+    assert.equal(readLength(envRow, 'PADDING_LEFT').value, 12, 'env(safe-area-inset-left)=2 + 10px');
+    const envFallback = v2Row(resolver, built.doc.querySelector('.env-fallback'));
+    assert.equal(readLength(envFallback, 'PADDING_LEFT').value, 12, 'env() fallback applies');
 
     // Live insets flow through the kernel resolver viewport.
     const noInsets = resolver.resolveTree(built.handle.root, { viewport: { width: 1000, height: 800 } });
@@ -420,16 +458,15 @@ test('M260 parity: media + pseudo-state context across viewports (kernel rows on
     // Desktop default context.
     const desktop = resolver.resolveTree(built.handle.root, { viewport: { width: 1000, height: 800 } });
     assert.equal(desktop.nodeErrors.length, 0, 'desktop: no kernel row errors');
-    const desktopTables = desktop.sideTablesV2;
-    const desktopPointer = decodeRow(resolver, built.doc.querySelector('.m-pointer'), desktopTables);
-    assert.deepEqual(desktopPointer.fields.paint.color, [0, 0, 0, 1], 'pointer:coarse inactive on desktop');
-    const desktopHover = decodeRow(resolver, built.doc.getElementById('st'), desktopTables);
-    assertColorClose(desktopHover.fields.paint.color, [0x12 / 255, 0x34 / 255, 0x56 / 255, 1], 'hover state color #123456 applied');
-    assert.deepEqual(desktopHover.fields.scalars.opacity, { kind: 1, value: 0.25 }, 'focus opacity 0.25 applied');
-    const desktopWidth = decodeRow(resolver, built.doc.querySelector('.m-width'), desktopTables);
-    assert.deepEqual(desktopWidth.fields.scalars.opacity, { kind: 1, value: 0.5 }, 'min-width: 800px matches desktop');
-    const desktopChecked = decodeRow(resolver, built.doc.getElementById('checked'), desktopTables);
-    assert.deepEqual(desktopChecked.fields.lengths.borderTopWidth, { unit: 1, value: 3 }, 'checked border-top-width 3px');
+    const desktopPointer = v2Row(resolver, built.doc.querySelector('.m-pointer'));
+    assert.deepEqual(paintColor(desktopPointer), [0, 0, 0, 1], 'pointer:coarse inactive on desktop');
+    const desktopHover = v2Row(resolver, built.doc.getElementById('st'));
+    assertColorClose(paintColor(desktopHover), [0x12 / 255, 0x34 / 255, 0x56 / 255, 1], 'hover state color #123456 applied');
+    assert.deepEqual(readScalar(desktopHover, 'OPACITY'), { kind: 1, value: 0.25 }, 'focus opacity 0.25 applied');
+    const desktopWidth = v2Row(resolver, built.doc.querySelector('.m-width'));
+    assert.deepEqual(readScalar(desktopWidth, 'OPACITY'), { kind: 1, value: 0.5 }, 'min-width: 800px matches desktop');
+    const desktopChecked = v2Row(resolver, built.doc.getElementById('checked'));
+    assert.deepEqual(readLength(desktopChecked, 'BORDER_TOP_WIDTH'), { unit: 1, value: 3 }, 'checked border-top-width 3px');
 
     // Mobile context through viewport fields.
     const mobile = resolver.resolveTree(built.handle.root, {
@@ -443,13 +480,12 @@ test('M260 parity: media + pseudo-state context across viewports (kernel rows on
       },
     });
     assert.equal(mobile.nodeErrors.length, 0, 'mobile: no kernel row errors');
-    const mobileTables = mobile.sideTablesV2;
-    const mobilePointer = decodeRow(resolver, built.doc.querySelector('.m-pointer'), mobileTables);
-    assert.deepEqual(mobilePointer.fields.paint.color, [1, 0, 0, 1], 'pointer:coarse active on mobile');
-    const mobileHoverNone = decodeRow(resolver, built.doc.querySelector('.m-hover-none'), mobileTables);
-    assert.deepEqual(mobileHoverNone.fields.paint.color, [0, 1, 0, 1], 'hover: none active on mobile');
-    const mobileReduce = decodeRow(resolver, built.doc.querySelector('.m-reduce'), mobileTables);
-    assert.equal(mobileReduce.fields.enums.display, 1, 'prefers-reduced-motion: reduce hides .m-reduce');
+    const mobilePointer = v2Row(resolver, built.doc.querySelector('.m-pointer'));
+    assert.deepEqual(paintColor(mobilePointer), [1, 0, 0, 1], 'pointer:coarse active on mobile');
+    const mobileHoverNone = v2Row(resolver, built.doc.querySelector('.m-hover-none'));
+    assert.deepEqual(paintColor(mobileHoverNone), [0, 1, 0, 1], 'hover: none active on mobile');
+    const mobileReduce = v2Row(resolver, built.doc.querySelector('.m-reduce'));
+    assert.equal(mobileReduce[STYLE_V2_WORD.DISPLAY], 1, 'prefers-reduced-motion: reduce hides .m-reduce');
 
     // Duck-typed env/media sources encode the same media block.
     const duck = resolver.resolveTree(built.handle.root, {
@@ -468,8 +504,8 @@ test('M260 parity: media + pseudo-state context across viewports (kernel rows on
 
     // Wide aspect ratio activates min-aspect-ratio: 16/9.
     const wide = resolver.resolveTree(built.handle.root, { viewport: { width: 1600, height: 800 } });
-    const wideAspect = decodeRow(resolver, built.doc.querySelector('.m-aspect'), wide.sideTablesV2);
-    assert.deepEqual(wideAspect.fields.paint.color, [0, 0, 1, 1], 'min-aspect-ratio: 16/9 matches a 2:1 viewport');
+    const wideAspect = v2Row(resolver, built.doc.querySelector('.m-aspect'));
+    assert.deepEqual(paintColor(wideAspect), [0, 0, 1, 1], 'min-aspect-ratio: 16/9 matches a 2:1 viewport');
   } finally {
     built.handle.dispose();
   }
@@ -489,7 +525,6 @@ test('M260 parity: pseudo-element rows + kernel SCT1 content on ABI5 dist', () =
     const resolver = built.handle.styleResolver;
     const result = resolver.resolveTree(built.handle.root, { viewport: { width: 800, height: 600 } });
     assert.equal(result.nodeErrors.length, 0, 'no kernel row errors');
-    const tables = result.sideTablesV2;
 
     assert.deepEqual(resolver.pseudoElementNames, ['::before', '::after']);
     assert.deepEqual(
@@ -507,9 +542,9 @@ test('M260 parity: pseudo-element rows + kernel SCT1 content on ABI5 dist', () =
       Array.from(beforeRow),
       'getStyleRecordV2(card, ::before) matches resolvePseudo',
     );
-    const beforeFields = decodeStyleRecordV2Fields(beforeRow, tables);
-    assertColorClose(beforeFields.paint.color, [0, 0, 1, 1], '.card:hover::before color #0000ff');
-    assert.equal(beforeFields.enums.display, 2, '::before display: block (kernel row enum)');
+    const beforeFields = beforeRow;
+    assertColorClose(paintColor(beforeFields), [0, 0, 1, 1], '.card:hover::before color #0000ff');
+    assert.equal(beforeFields[STYLE_V2_WORD.DISPLAY], 2, '::before display: block (kernel row enum)');
 
     const noHover = resolver.resolvePseudo(card, '::before', {
       viewport: { width: 800, height: 600 },
@@ -517,7 +552,7 @@ test('M260 parity: pseudo-element rows + kernel SCT1 content on ABI5 dist', () =
     });
     assert.notDeepEqual(Array.from(noHover), Array.from(beforeRow), 'hover state changes the pseudo row');
     assertColorClose(
-      decodeStyleRecordV2Fields(noHover, tables).paint.color,
+      paintColor(noHover),
       [1, 0, 0, 1],
       'un-hovered ::before color #ff0000',
     );
@@ -628,9 +663,11 @@ test('M260 parity: table styles, box extras side rows and computedBox-facing get
     assert.equal(resolver.getVerticalAlign(byId('valign-pct')), '-10%');
     assert.equal(resolver.getVerticalAlign(byId('valign-kw')), 'middle');
     assert.equal(resolver.getRootFontSize(byId('root-font'), { viewport: { width: 800, height: 600 } }), 20);
-    const richFields = decodeRow(resolver, byId('rich'), tables).fields;
-    for (const side of ['shadow', 'backgroundLayers', 'transform', 'animations', 'clipShape']) {
-      assert.ok(richFields.side[side], `.rich side row ref ${side} resolves`);
+    const richRow = v2Row(resolver, byId('rich'));
+    for (const kind of ['shadows', 'backgroundLayers', 'transforms', 'animations', 'clipShapes']) {
+      const ref = richRow[SIDE_TABLE_REF_WORD[kind]] >>> 0;
+      assert.ok(ref > 0, `.rich side row ref ${kind} resolves`);
+      assert.ok(tables[kind][ref - 1], `.rich side row ${kind} row ${ref} present`);
     }
     // M309 getters are exposed on the view as functions; the remaining
     // unsupported members stay omitted so consumers gate on `typeof`.
@@ -693,9 +730,8 @@ test('M260 kernel mode: resolveDirty row-diff, resolveNode, expandDirty and inva
       'row diff reports only the mutated element and its dependent descendant',
     );
     assert.equal(dirty.cacheHitCount, elements.length - dirty.recomputedCount, 'unchanged siblings are cache hits');
-    const tables = resolver.getStyleRecordV2SideTables();
     assertColorClose(
-      decodeStyleRecordV2Fields(resolver.getStyleRecordV2(built.doc.getElementById('a')), tables).paint.color,
+      paintColor(resolver.getStyleRecordV2(built.doc.getElementById('a'))),
       [0x22 / 255, 0x22 / 255, 0x22 / 255, 1],
       'mutated #a picks up .b color #222222',
     );
@@ -973,11 +1009,8 @@ test('M260 kernel mode: explicit styleKernel wasm/exports bindings and includeBa
     assert.equal(report.hasContentDelegate, false, 'M540 removed the JS content delegate');
     const result = resolver.resolveTree(viaBridge.handle.root, { viewport: { width: 800, height: 600 } });
     assert.equal(result.nodeErrors.length, 0, 'bridge resolve has no kernel row errors');
-    const styleFields = decodeStyleRecordV2Fields(
-      result.stylesV2.get(viaBridge.doc.querySelector('style')),
-      result.sideTablesV2,
-    );
-    assert.equal(styleFields.enums.display, 1, 'BASE_HIDE_RULES merged on the bridge path: style element is display: none');
+    const styleRow = result.stylesV2.get(viaBridge.doc.querySelector('style'));
+    assert.equal(styleRow[STYLE_V2_WORD.DISPLAY], 1, 'BASE_HIDE_RULES merged on the bridge path: style element is display: none');
     // Kernel SCT1 content rows are the content source: an unmatched pseudo
     // resolves to null (CSS no-content) instead of the retired delegate error.
     assert.equal(
@@ -1005,11 +1038,8 @@ test('M260 kernel mode: explicit styleKernel wasm/exports bindings and includeBa
     assert.equal(report.mode, 'unified-core');
     const result = resolver.resolveTree(viaExports.handle.root, { viewport: { width: 800, height: 600 } });
     assert.equal(result.nodeErrors.length, 0, 'adapter resolve has no kernel row errors');
-    const styleFields = decodeStyleRecordV2Fields(
-      result.stylesV2.get(viaExports.doc.querySelector('style')),
-      result.sideTablesV2,
-    );
-    assert.equal(styleFields.enums.display, 1, 'BASE_HIDE_RULES merged on the adapter path');
+    const styleRow = result.stylesV2.get(viaExports.doc.querySelector('style'));
+    assert.equal(styleRow[STYLE_V2_WORD.DISPLAY], 1, 'BASE_HIDE_RULES merged on the adapter path');
   } finally {
     viaExports.handle.dispose();
   }
@@ -1019,11 +1049,8 @@ test('M260 kernel mode: explicit styleKernel wasm/exports bindings and includeBa
   try {
     const resolver = defaultKernel.handle.styleResolver;
     const result = resolver.resolveTree(defaultKernel.handle.root, { viewport: { width: 800, height: 600 } });
-    const styleFields = decodeStyleRecordV2Fields(
-      result.stylesV2.get(defaultKernel.doc.querySelector('style')),
-      result.sideTablesV2,
-    );
-    assert.equal(styleFields.enums.display, 1, 'BASE_HIDE_RULES merged: style element is display: none');
+    const styleRow = result.stylesV2.get(defaultKernel.doc.querySelector('style'));
+    assert.equal(styleRow[STYLE_V2_WORD.DISPLAY], 1, 'BASE_HIDE_RULES merged: style element is display: none');
     assert.equal(resolver.report().appendedRuleCount, 1);
   } finally {
     defaultKernel.handle.dispose();
@@ -1038,11 +1065,8 @@ test('M260 kernel mode: explicit styleKernel wasm/exports bindings and includeBa
   try {
     const resolver = withoutBase.handle.styleResolver;
     const result = resolver.resolveTree(withoutBase.handle.root, { viewport: { width: 800, height: 600 } });
-    const styleFields = decodeStyleRecordV2Fields(
-      result.stylesV2.get(withoutBase.doc.querySelector('style')),
-      result.sideTablesV2,
-    );
-    assert.notEqual(styleFields.enums.display, 1, 'includeBaseHideRules: false keeps the style element rendered');
+    const styleRow = result.stylesV2.get(withoutBase.doc.querySelector('style'));
+    assert.notEqual(styleRow[STYLE_V2_WORD.DISPLAY], 1, 'includeBaseHideRules: false keeps the style element rendered');
     assert.equal(resolver.report().appendedRuleCount, 0);
   } finally {
     withoutBase.handle.dispose();
