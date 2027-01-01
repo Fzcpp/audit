@@ -8,8 +8,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
-import * as airFont from '../../src/air-font/index.mjs';
 import * as coreAdapterModule from '../../src/air-font/font-core-adapter.mjs';
+import * as fontShaperModule from '../../src/air-font/font-shaper.mjs';
 import {
   createFontCoreAdapter,
   resolveFontCoreAdapter,
@@ -59,7 +59,7 @@ function wrapCounting(exportsObj, counters) {
   return wrapped;
 }
 
-test('M171 index.mjs exports the canonical font-core adapter surface without leaking internals', () => {
+test('M171 font-core-adapter.mjs owns the canonical surface without leaking internals and the index barrel is retired', () => {
   const surface = [
     'FONT_CORE_NAMESPACE',
     'FONT_CORE_ABI_VERSION',
@@ -77,14 +77,14 @@ test('M171 index.mjs exports the canonical font-core adapter surface without lea
     'isFontCoreAdapter',
   ];
   for (const name of surface) {
-    assert.ok(Object.prototype.hasOwnProperty.call(airFont, name), `index.mjs must export ${name}`);
-    assert.equal(airFont[name], coreAdapterModule[name], `index.mjs ${name} must be the canonical export`);
+    assert.ok(Object.prototype.hasOwnProperty.call(coreAdapterModule, name), `font-core-adapter.mjs must export ${name}`);
   }
-  assert.equal('FONT_ADAPTER_INTERNALS' in airFont, false, 'shared internals stay out of the public index surface');
+  assert.equal('FONT_ADAPTER_INTERNALS' in fontShaperModule, false, 'shared internals stay out of the public font-shaper surface');
+  assert.equal(fs.existsSync(new URL('../../src/air-font/index.mjs', import.meta.url)), false, 'the test-only index.mjs barrel must stay deleted');
   assert.equal(FONT_CORE_REQUIRED_FUNCTIONS.length, 15);
-  assert.equal(airFont.createFontCoreAdapter, createFontCoreAdapter);
-  assert.equal(airFont.resolveFontCoreAdapter, resolveFontCoreAdapter);
-  assert.equal(airFont.isFontCoreAdapter, isFontCoreAdapter);
+  assert.equal(coreAdapterModule.createFontCoreAdapter, createFontCoreAdapter);
+  assert.equal(coreAdapterModule.resolveFontCoreAdapter, resolveFontCoreAdapter);
+  assert.equal(coreAdapterModule.isFontCoreAdapter, isFontCoreAdapter);
 });
 
 test('M171 canonical adapter and font-shaper agree on real wasm ABI results', () => {
