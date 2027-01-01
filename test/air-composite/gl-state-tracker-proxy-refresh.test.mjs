@@ -8,12 +8,14 @@ import {
 
 // M468 regression coverage: with air-web-boot's M990 letterbox viewport/scissor
 // proxy pre-installed, readTrackedViewport must not re-query VIEWPORT via
-// getParameter on every read. The tracker leaves the proxy wrapper object in
-// place (dispose identity + gl-state-tracking contract), so proxied reads are
-// memoised per microtask tick, re-queried early when the proxy's observable
-// `mapping` identity changes, and invalidated synchronously by wrapped
-// framebuffer-binding mutators. Steady reads must not grow linearly with read
-// count, and viewport changes through the proxy must be reflected exactly.
+// getParameter on every steady read, and every write path — a proxied call, a
+// boot bypassed call (state.bypass flipped by withViewportProxyBypassed), or an
+// external replacement of the method reference — must invalidate the memo so
+// the next same-tick read returns the applied rect exactly.
+//
+// The tracker keeps the proxy function object in place (dispose identity +
+// gl-state-tracking contract), so invalidation happens through property-access
+// traps on gl.viewport/gl.scissor that return the same function object.
 
 function instrumentQueries(env) {
   const gl = env.gl;
@@ -34,12 +36,15 @@ function instrumentQueries(env) {
   };
 }
 
-// Mirrors boot.mjs installGlViewportProxy: un-bypassed default-framebuffer
-// viewport()/scissor() calls are mapped into the letterbox native rect, with
-// the same marker properties and identity-guarded dispose. `observable` models
-// boot's refreshLetterboxMapping, which assigns a fresh `mapping` object on
-// every mapped call; plain proxies omit it.
-function installLetterboxProxy(env, mapping, { observable = true } = {}) {
+// Boot-faithful proxy (boot.mjs installGlViewportProxy + refreshLetterboxMapping):
+//   - 'letterbox': computeLetterboxMapping returns a mapping, so every mapped
+//     call replaces `state.mapping` with a fresh object and translates args;
+//   - 'identity': full-viewport geometry makes computeLetterboxMapping return
+//     null, so `state.mapping` stays null and args pass through verbatim;
+//   - 'plain': no `mapping` field at all (non-observable proxy), args mapped.
+// `state.bypass` mirrors boot's withViewportProxyBypassed flag: while true the
+// proxy forwards args verbatim without touching the mapping.
+function installBootProxy(env, { mode = 'letterbox' } = {}) {
   const gl = env.gl;
   const original = gl.viewport;
   const originalScissor = gl.scissor;
@@ -51,7 +56,7 @@ function installLetterboxProxy(env, mapping, { observable = true } = {}) {
     wrappedViewport: null,
     wrappedScissor: null,
   };
-  if (observable) {
+  if (mode !== 'plain') {
     state.mapping = null;
     state.nativeW = 320;
     state.nativeH = 240;
@@ -68,9 +73,12 @@ function installLetterboxProxy(env, mapping, { observable = true } = {}) {
   };
   const apply = (fn) => function proxied(x, y, w, h) {
     if (!shouldMap()) return fn.call(this, x, y, w, h);
-    if (observable) state.mapping = { rect: [x, y, w, h] };
-    const [nx, ny, nw, nh] = mapping(Number(x), Number(y), Number(w), Number(h));
-    return fn.call(this, nx, ny, nw, nh);
+    if (mode === 'identity') {
+      state.mapping = null;
+      return fn.call(this, x, y, w, h);
+    }
+    if (mode === 'letterbox') state.mapping = { rect: [x, y, w, h] };
+    return fn.call(this, x, y + 60, w, h);
   };
   const wrappedViewport = apply(original);
   const wrappedScissor = apply(originalScissor);
@@ -84,6 +92,15 @@ function installLetterboxProxy(env, mapping, { observable = true } = {}) {
   Object.defineProperty(gl, '__airScissorProxyState', { value: state, configurable: true, enumerable: false });
   return {
     state,
+    withBypass(fn) {
+      const prev = state.bypass;
+      state.bypass = true;
+      try {
+        return fn();
+      } finally {
+        state.bypass = prev;
+      }
+    },
     restore() {
       gl.viewport = original;
       gl.scissor = originalScissor;
@@ -93,12 +110,10 @@ function installLetterboxProxy(env, mapping, { observable = true } = {}) {
   };
 }
 
-const LETTERBOX = (x, y, w, h) => [x, y + 60, w, h];
-
 test('gl-state-tracker: proxied readTrackedViewport steady reads issue zero getParameter', () => {
   const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
   env.gl.viewport(0, 60, 320, 240);
-  const proxy = installLetterboxProxy(env, LETTERBOX);
+  const proxy = installBootProxy(env, { mode: 'letterbox' });
   const queries = instrumentQueries(env);
 
   assert.deepEqual(readTrackedViewport(env.gl), [0, 60, 320, 240], 'seed reports applied native rect');
@@ -131,10 +146,86 @@ test('gl-state-tracker: proxied readTrackedViewport steady reads issue zero getP
   assert.deepEqual(env.errors, []);
 });
 
+test('gl-state-tracker: identity-mapping proxy write invalidates the same-tick read', () => {
+  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  env.gl.viewport(0, 0, 320, 240);
+  const proxy = installBootProxy(env, { mode: 'identity' });
+  const queries = instrumentQueries(env);
+
+  assert.deepEqual(readTrackedViewport(env.gl), [0, 0, 320, 240], 'seed in identity mode');
+  const before = queries.viewport();
+  for (let i = 0; i < 10; i += 1) {
+    assert.deepEqual(readTrackedViewport(env.gl), [0, 0, 320, 240]);
+  }
+  assert.equal(queries.viewport() - before, 0, 'steady identity reads issue zero VIEWPORT queries');
+
+  // Reviewer P1-1 scenario: identity mode keeps state.mapping === null, so the
+  // mapping signature cannot prove the write; the property trap must.
+  env.gl.viewport(0, 0, 640, 480);
+  assert.equal(proxy.state.mapping, null, 'identity proxy leaves mapping null');
+  assert.deepEqual(env.state.viewport, [0, 0, 640, 480]);
+  assert.deepEqual(readTrackedViewport(env.gl), [0, 0, 640, 480], 'same-tick read after identity-proxy write is exact');
+
+  // Scissor writes through the identity proxy invalidate too.
+  env.gl.scissor(1, 2, 30, 40);
+  assert.deepEqual(env.state.scissorBox, [1, 2, 30, 40]);
+  assert.deepEqual(snapshotPipelineGLState(env.gl).scissorBox, [1, 2, 30, 40], 'snapshot scissor exact after identity write');
+  assert.deepEqual(env.errors, []);
+});
+
+test('gl-state-tracker: boot bypassed write invalidates the same-tick read', () => {
+  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  env.gl.viewport(0, 0, 320, 240);
+  const proxy = installBootProxy(env, { mode: 'identity' });
+  const queries = instrumentQueries(env);
+
+  assert.deepEqual(readTrackedViewport(env.gl), [0, 0, 320, 240], 'seed read');
+  // Reviewer P1-1 bypass scenario: boot's withViewportProxyBypassed only flips
+  // state.bypass and the write calls the native method through gl.viewport.
+  proxy.withBypass(() => {
+    env.gl.viewport(5, 5, 100, 100);
+  });
+  assert.deepEqual(env.state.viewport, [5, 5, 100, 100], 'bypassed write lands verbatim');
+  assert.deepEqual(readTrackedViewport(env.gl), [5, 5, 100, 100], 'same-tick read after bypassed write is exact');
+  assert.equal(proxy.state.mapping, null, 'bypass does not touch the proxy mapping');
+
+  const before = queries.viewport();
+  for (let i = 0; i < 10; i += 1) {
+    assert.deepEqual(readTrackedViewport(env.gl), [5, 5, 100, 100]);
+  }
+  assert.equal(queries.viewport() - before, 0, 'steady reads after the bypassed write are query-free');
+  assert.deepEqual(env.errors, []);
+});
+
+test('gl-state-tracker: snapshot -> gl.viewport pin -> same-tick readTrackedViewport returns the pinned rect', () => {
+  // Reviewer P1-2 production path: composite-pipeline.applyGroups snapshots,
+  // pins gl.viewport(0, 0, viewport.width, viewport.height), then group-layer's
+  // currentViewport() reads readTrackedViewport synchronously in the same tick.
+  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  env.gl.viewport(0, 0, 320, 240);
+  installBootProxy(env, { mode: 'identity' });
+
+  const saved = snapshotPipelineGLState(env.gl);
+  assert.deepEqual(saved.viewport, [0, 0, 320, 240], 'snapshot captures pre-pin viewport');
+  env.gl.viewport(0, 0, 800, 600);
+  assert.deepEqual(readTrackedViewport(env.gl), [0, 0, 800, 600], 'same-tick read returns the pinned rect');
+
+  // Same sequence under the letterbox proxy: the pin maps into the native rect.
+  const boxEnv = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  boxEnv.gl.viewport(0, 60, 320, 240);
+  installBootProxy(boxEnv, { mode: 'letterbox' });
+  const boxSaved = snapshotPipelineGLState(boxEnv.gl);
+  assert.deepEqual(boxSaved.viewport, [0, 60, 320, 240], 'snapshot captures pre-pin native rect');
+  boxEnv.gl.viewport(0, 0, 800, 600);
+  assert.deepEqual(readTrackedViewport(boxEnv.gl), [0, 60, 800, 600], 'same-tick read returns the mapped pinned rect');
+  assert.deepEqual(env.errors, []);
+  assert.deepEqual(boxEnv.errors, []);
+});
+
 test('gl-state-tracker: proxied readTrackedViewport re-queries at most once per microtask tick, not per read', async () => {
   const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
   env.gl.viewport(0, 60, 320, 240);
-  installLetterboxProxy(env, LETTERBOX);
+  installBootProxy(env, { mode: 'letterbox' });
   const queries = instrumentQueries(env);
   assert.deepEqual(readTrackedViewport(env.gl), [0, 60, 320, 240]);
 
@@ -158,7 +249,7 @@ test('gl-state-tracker: proxied readTrackedViewport sees framebuffer switches an
   // and invalidates the memo synchronously within the same tick.
   const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
   env.gl.viewport(0, 60, 320, 240);
-  installLetterboxProxy(env, LETTERBOX);
+  installBootProxy(env, { mode: 'letterbox' });
   assert.deepEqual(readTrackedViewport(env.gl), [0, 60, 320, 240]);
 
   const fb = env.createFramebuffer();
@@ -171,18 +262,16 @@ test('gl-state-tracker: proxied readTrackedViewport sees framebuffer switches an
   env.gl.viewport(0, 0, 200, 100);
   assert.deepEqual(readTrackedViewport(env.gl), [0, 60, 200, 100], 'returning to the default framebuffer re-maps exactly');
 
-  // Non-observable proxy (no `mapping` field): the tick memo bounds staleness
-  // to the current microtask and picks up proxy writes at the tick boundary.
+  // Non-observable proxy (no `mapping` field): writes still invalidate through
+  // the property trap, and the tick memo bounds any raw-reference write.
   const plainEnv = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
   plainEnv.gl.viewport(0, 60, 320, 240);
-  installLetterboxProxy(plainEnv, LETTERBOX, { observable: false });
+  installBootProxy(plainEnv, { mode: 'plain' });
   assert.deepEqual(readTrackedViewport(plainEnv.gl), [0, 60, 320, 240]);
   plainEnv.gl.viewport(0, 0, 160, 120);
   assert.deepEqual(plainEnv.state.viewport, [0, 60, 160, 120]);
-  await Promise.resolve();
-  assert.deepEqual(readTrackedViewport(plainEnv.gl), [0, 60, 160, 120], 'non-observable proxy write visible at next tick');
+  assert.deepEqual(readTrackedViewport(plainEnv.gl), [0, 60, 160, 120], 'plain proxy write visible in the same tick');
 
-  // Binding mutators still invalidate synchronously for non-observable proxies.
   const plainFb = plainEnv.createFramebuffer();
   plainEnv.gl.bindFramebuffer(GL.DRAW_FRAMEBUFFER, plainFb);
   plainEnv.gl.viewport(3, 4, 50, 40);
@@ -194,7 +283,7 @@ test('gl-state-tracker: proxied readTrackedViewport sees framebuffer switches an
 test('gl-state-tracker: after proxy dispose the raw methods are adopted and reads stay query-free', () => {
   const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
   env.gl.viewport(0, 60, 320, 240);
-  const proxy = installLetterboxProxy(env, LETTERBOX);
+  const proxy = installBootProxy(env, { mode: 'letterbox' });
   const queries = instrumentQueries(env);
   assert.deepEqual(readTrackedViewport(env.gl), [0, 60, 320, 240]);
 
