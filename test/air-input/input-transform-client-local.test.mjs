@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   clientToDocumentPoint,
+  createHitCoreAdapter,
   documentToClientPoint,
   documentToLocalPoint,
   inverseTransform,
@@ -16,7 +17,6 @@ import {
   screenToLocalPoint,
   transformPoint,
 } from '../../src/air-input/index.mjs';
-import { hitTestDocument } from '../../src/air-input/hit-test.mjs';
 import { getHitRect, normalizeTransformMatrix, readStyleTransform } from '../../src/air-input/transform.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { resolveTransformPercentMatrix } from '../../src/air-style/transform-percent.mjs';
@@ -46,8 +46,15 @@ setValueCoreAdapterProvider(createValueCoreAdapter({
   exports: TRANSFORM_CORE_EXPORTS,
   memory: TRANSFORM_CORE_EXPORTS.memory,
 }));
+const HIT_CORE = {
+  exports: TRANSFORM_CORE_EXPORTS,
+  memory: TRANSFORM_CORE_EXPORTS.memory,
+  capabilities: TRANSFORM_CORE_EXPORTS.air_core_capabilities(),
+};
+const hitAdapter = createHitCoreAdapter({ core: HIT_CORE });
 test.after(() => {
   setValueCoreAdapterProvider(priorValueProvider);
+  hitAdapter.dispose();
 });
 
 function parseTransform(css) {
@@ -305,7 +312,7 @@ test('hit-test agrees with screenToLocalPoint for a rotated element (shared inve
   const el = doc.getElementById('rot');
   const layout = new Map([[el, { x: 100, y: 100, width: 50, height: 50 }]]);
   const styles = new Map([[el, { transform: 'rotate(90deg)', transformOrigin: '0 0' }]]);
-  const hit = (x, y) => hitTestDocument({
+  const hit = (x, y) => hitAdapter.hitTestDocument({
     doc,
     x,
     y,
@@ -460,30 +467,33 @@ test('percentage-translated boxes agree with hitTestDocument across a point grid
     const styles = new Map([[elNode, {
       transform: transform && transform.transform !== undefined ? transform.transform : transform,
     }]]);
-    const hit = (x, y) => hitTestDocument({
-      doc,
-      x,
-      y,
-      getLayoutOf: (n) => layout.get(n) || null,
-      styleOf: (n) => styles.get(n) || null,
-    });
-    let insideCount = 0;
-    let compared = 0;
-    for (let x = 60; x <= 190; x += 1) {
-      for (let y = 60; y <= 190; y += 1) {
-        const local = screenToLocalPoint(BOX, transform, { x, y });
-        assert.ok(local && Number.isFinite(local.x) && Number.isFinite(local.y), `finite local at ${x},${y}`);
-        const inLocal = rectContainsPoint({ x: 0, y: 0, width: BOX.width, height: BOX.height }, local.x, local.y);
-        const hitTarget = hit(x, y)?.target === elNode;
-        assert.equal(inLocal, hitTarget, `hit/local mismatch at (${x},${y}) for ${JSON.stringify(transform)}`);
-        if (inLocal) insideCount += 1;
-        compared += 1;
+    const adapter = createHitCoreAdapter({ core: HIT_CORE });
+    try {
+      adapter.setScene(doc, {
+        getLayoutOf: (n) => layout.get(n) || null,
+        styleOf: (n) => styles.get(n) || null,
+      });
+      const hit = (x, y) => adapter.testAt(x, y);
+      let insideCount = 0;
+      let compared = 0;
+      for (let x = 60; x <= 190; x += 1) {
+        for (let y = 60; y <= 190; y += 1) {
+          const local = screenToLocalPoint(BOX, transform, { x, y });
+          assert.ok(local && Number.isFinite(local.x) && Number.isFinite(local.y), `finite local at ${x},${y}`);
+          const inLocal = rectContainsPoint({ x: 0, y: 0, width: BOX.width, height: BOX.height }, local.x, local.y);
+          const hitTarget = hit(x, y).target === elNode;
+          assert.equal(inLocal, hitTarget, `hit/local mismatch at (${x},${y}) for ${JSON.stringify(transform)}`);
+          if (inLocal) insideCount += 1;
+          compared += 1;
+        }
       }
+      assert.equal(compared, 131 * 131);
+      assert.ok(insideCount > 500, `non-vacuous interior sample count, got ${insideCount}`);
+      // Interior classification is a real subregion of the 131x131 grid (not all-in / all-out).
+      assert.ok(insideCount < 131 * 131, `non-vacuous exterior sample count, inside=${insideCount}`);
+    } finally {
+      adapter.dispose();
     }
-    assert.equal(compared, 131 * 131);
-    assert.ok(insideCount > 500, `non-vacuous interior sample count, got ${insideCount}`);
-    // Interior classification is a real subregion of the 131x131 grid (not all-in / all-out).
-    assert.ok(insideCount < 131 * 131, `non-vacuous exterior sample count, inside=${insideCount}`);
   }
 });
 
