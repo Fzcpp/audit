@@ -2,7 +2,7 @@
 
 Status: **ABI 5 `dist` is the SOLE unified core profile and committed
 artifact in this repository.** Production `src/` and `tools/` load only
-`dist` (322 exports = 321 functions + the single `memory` export; 0 global
+`dist` (325 exports = 324 functions + the single `memory` export; 0 global
 exports — `__data_end` / `__heap_base` are stripped by COREB2 — and
 `air_core_abi_version() == 5`, `air_core_capabilities() == 0x7ffffffe`,
 0 imports). `build-wasm.mjs` and
@@ -11,7 +11,7 @@ exports — `__data_end` / `__heap_base` are stripped by COREB2 — and
 
 | Unified core profile | Core Cargo feature | Exports (fns + linker) | `air_core_abi_version` | `air_core_capabilities` | Committed artifact in tree |
 | --- | --- | --- | --- | --- | --- |
-| **ABI 5 (sole unified core profile)** | none — unified default build (`default = []`; kernel slice features pinned directly in `[dependencies]`) | **322** (321 + `memory`) | `5` | `0x7ffffffe` | **`crates/audit-core/dist/audit_core.wasm`** (+ `.wasm.br` + manifest) |
+| **ABI 5 (sole unified core profile)** | none — unified default build (`default = []`; kernel slice features pinned directly in `[dependencies]`) | **325** (324 + `memory`) | `5` | `0x7ffffffe` | **`crates/audit-core/dist/audit_core.wasm`** (+ `.wasm.br` + manifest) |
 
 **Retired ABI 1–4 (artifacts removed from tree; retained as historical note only).**
 The former ABI 1–4 unified core artifact directories — historically `dist/`
@@ -24,8 +24,8 @@ kernel feature closure that used to be reached through the `abi-v5` chain is
 now pinned directly in the `[dependencies]` feature lists of
 `crates/audit-core/Cargo.toml`, so the plain `cargo build` / `cargo test`
 default build compiles the unified core ABI 5 surface (`air_core_abi_version()`
-returns `5`, `air_core_capabilities() == 0x7ffffffe`, 321 functions + `memory`
-= 322 combined exports). **No ABI 1–4 unified core wasm artifact is
+returns `5`, `air_core_capabilities() == 0x7ffffffe`, 324 functions + `memory`
+= 325 combined exports). **No ABI 1–4 unified core wasm artifact is
 committed, built, verified, or gated by this repository's scripts**, and no
 ABI 1–4 Rust profile exists anymore. Sections §1–§7 are retained for the Rust
 namespace contracts and §10–§12 as the **Retired ABI 1–4 (artifacts removed
@@ -53,7 +53,7 @@ retained as historical note only):
 
 Core ABI version 5 (M396; M439 aggregates render `abi-v10`; M456 adds layout
 `sticky-v1` and style `selector-query`; M518 aggregates render `abi-v13` and
-style `values-parse` + `inline-parse`; M531 adds style `clip-geometry-box`)
+style `values-parse` + `inline-parse`; M531 adds style `clip-geometry-box`; M486 adds style `svg-paint`)
 is the unified default build of this crate (`default = []`; the kernel slice
 features are pinned directly in `[dependencies]`, so there is no audit-core
 Cargo feature to enable): it
@@ -78,10 +78,11 @@ reference-box map exports; M545 moved the `#[no_mangle]` test probe
 `air_style_clip_parse_box_kind` behind its own `clip-parse-box-probe` feature
 which the core does not enable, so the probe is NOT compiled into the linked
 core) plus `computed-extras` (8 additive SCX1/SCR1 carrier exports, M591;
-folded under `CAP_STYLE`) (= 101 style functions), SVG `svg-query` (6 additive SVG query exports
+folded under `CAP_STYLE`) plus `svg-paint` (3 additive SGP1 SVG paint word-stream
+exports, M486; folded under `CAP_STYLE`) (= 104 style functions), SVG `svg-query` (6 additive SVG query exports
 = 15 SVG functions) and font-shaper `atlas-plan` (3 additive atlas-plan
-exports = 18 font functions) — producing **321 function exports + `memory`
-= 322 exports** (0 linker globals: `__data_end` / `__heap_base` are stripped),
+exports = 18 font functions) — producing **324 function exports + `memory`
+= 325 exports** (0 linker globals: `__data_end` / `__heap_base` are stripped),
 `air_core_abi_version() == 5` and `air_core_capabilities() == 0x7ffffffe`
 (bits 1..30: the v4 bits plus bit 15 `CAP_RENDER_S2F_CONTEXT` `0x8000`, bit
 16 `CAP_RENDER_S2I_INSTANCE_RANGE` `0x10000`, bit 17 `CAP_RENDER_GEOM_CLIP`
@@ -111,7 +112,7 @@ retired and removed from the tree.
 - Target: `wasm32-unknown-unknown`; **sole committed unified core artifact**
   `crates/audit-core/dist/audit_core.wasm` (built by the unified default
   build — kernel features pinned in `[dependencies]`, no `--features` flag —
-  322 exports = 321 functions + `memory`, 0 global exports, ABI `5`, caps
+  325 exports = 324 functions + `memory`, 0 global exports, ABI `5`, caps
   `0x7ffffffe`). The ABI 1–4 directories formerly committed here are retired
   and deleted (Retired ABI 1–4: artifacts removed from tree; retained as
   historical note only).
@@ -122,12 +123,12 @@ retired and removed from the tree.
 - Linker-generated exports: only `memory` (memory). The `__data_end` /
   `__heap_base` linker globals are stripped by COREB2 (M115), so the module
   has **0 global exports**. No `start` function.
-- Committed `dist` export set is **exactly 322 entries**: the 321 function
+- Committed `dist` export set is **exactly 325 entries**: the 324 function
   exports plus the single `memory` export (§13.2). The historical v1 base
   union (§2, retained as retired reference) was **112 combined exports**
   (109 functions: 2 core + 34 layout + 15 style + 43 render-plan + 15
   font-shaper, plus three linker exports then); in the live unified core the
-  `air_style_` prefix has **101** function exports (§13.2). No extra global,
+  `air_style_` prefix has **104** function exports (§13.2). No extra global,
   table or memory exports.
 - Export names are preserved verbatim from the four standalone crates: no
   renaming, no prefix rewriting, no duplicate names. Namespace prefixes are
@@ -150,7 +151,7 @@ retired and removed from the tree.
 | --- | --- | --- | --- |
 | 0 | `0x01` | reserved | RESERVED under core ABI version 1; must always be `0` |
 | 1 | `0x02` | `CAP_LAYOUT` | All 34 `air_layout_*` exports are linked and functional |
-| 2 | `0x04` | `CAP_STYLE` | All 15 v1 base `air_style_*` exports are linked and functional in the retired v1 base (live unified core: 101 `air_style_*` exports, §13.2) |
+| 2 | `0x04` | `CAP_STYLE` | All 15 v1 base `air_style_*` exports are linked and functional in the retired v1 base (live unified core: 104 `air_style_*` exports, §13.2) |
 | 3 | `0x08` | `CAP_RENDER_PLAN` | All 43 `air_render_*` exports are linked and functional |
 | 4 | `0x10` | `CAP_FONT` | All 15 `fs_*` exports are linked and functional |
 | 5 | `0x20` | `CAP_SHARED_MEMORY` | One shared linear memory (`memory`) is exported |
@@ -228,13 +229,13 @@ The namespace ABI versions are independent of the core ABI version:
   never silently converted into defaults. See each namespace section and the
   source crate documentation for the exact tables.
 
-## 2. Union export count — retired v1 base (109 functions; live unified core: 321 functions, §13.2)
+## 2. Union export count — retired v1 base (109 functions; live unified core: 324 functions, §13.2)
 
 | Namespace | Prefix | Exports | Capability bit | Source contract |
 | --- | --- | --- | --- | --- |
 | Core | `air_core_` | 2 | — | `crates/audit-core` (this document) |
 | Layout | `air_layout_` | 34 | `0x02` | `crates/audit-layout-kernel/src/v2_abi.rs` (ABI v2) |
-| Style | `air_style_` | 15 (retired v1 base; **101** in the live unified core, §13.2) | `0x04` | `crates/audit-style-kernel/src/abi.rs` (ABI v1) |
+| Style | `air_style_` | 15 (retired v1 base; **104** in the live unified core, §13.2) | `0x04` | `crates/audit-style-kernel/src/abi.rs` (ABI v1) |
 | Render-plan | `air_render_` | 43 | `0x08` | `crates/audit-render-plan-kernel/src/wasm_abi.rs`, `crates/audit-render-plan-kernel/ABI.md` (ABI v3) |
 | Font-shaper | `fs_` | 15 | `0x10` | `crates/audit-font-shaper/src/lib.rs` |
 | **Total** | | **109** | | 2 + 34 + 15 + 43 + 15 |
@@ -246,12 +247,12 @@ two linker globals; the current `dist` module strips them — see §1.1 and
 
 The v1 base counts above are the retired reference for §1–§7. In the sole
 committed unified core (`dist/audit_core.wasm`, ABI 5, §13.2) the
-`air_style_` prefix carries **101** function exports: 20 base (15 v1 + 3
+`air_style_` prefix carries **104** function exports: 20 base (15 v1 + 3
 `content-info` + 2 handoff `air_style_publish_segments` /
 `air_style_segment_id`) + 8 `selector-parse` + 5 `selector-query` + 11
 `values-parse` + 33 `values-parse-ext` (9 M537 + 24 M142 VALABI) + 11
 `inline-parse` + 3 `inline-parse-ext` + 2 `clip-geometry-box` refbox map +
-8 `computed-extras`.
+8 `computed-extras` + 3 `svg-paint` SGP1 exports (M486).
 
 `crates/audit-core/tests/abi_contract.rs` pins these counts, the unique-name
 union, the prefixes and the capability bits, and checks that this document
@@ -267,7 +268,7 @@ mentions every export signature.
 
 Both core exports call the idempotent `init_linked_namespaces` hook
 (layout, style, render-plan and font-shaper `core_embed` initialization and
-force-link), keeping all 109 v1 base function exports (321 in the live
+force-link), keeping all 109 v1 base function exports (324 in the live
 unified core, §13.2) retained in the linked cdylib.
 
 ## 4. Layout namespace (34 functions, ABI v2)
@@ -316,17 +317,17 @@ reads). Output pointer rules are in §1.5.
 - `air_layout_touched_ranges_ptr(handle: u32) -> *const u8` — touched `[start, end]` range table pointer (stride 8).
 - `air_layout_touched_range_count(handle: u32) -> u32` — touched range count.
 
-## 5. Style namespace (15 v1 base functions, ABI v1; 101 in the live unified core)
+## 5. Style namespace (15 v1 base functions, ABI v1; 104 in the live unified core)
 
 The 15 functions listed below are the retired v1 base style namespace. The
-live unified core (`dist`, ABI 5) exports **101** `air_style_*` functions
+live unified core (`dist`, ABI 5) exports **104** `air_style_*` functions
 under namespace ABI version `1`: the 15 base functions below plus 3
 `content-info` (§11.12), 2 handoff (`air_style_publish_segments`,
 `air_style_segment_id`, §11.8), 8 `selector-parse` (§13.6), 5
 `selector-query` (§13.6a), 11 `values-parse` (§13.6b), 33 `values-parse-ext`
 (9 M537 + 24 M142 VALABI, §13.6b-ext / §13.6b-valabi), 11 `inline-parse`
-(§13.6c), 3 `inline-parse-ext` (§13.6c-ext), 2 `clip-geometry-box` (§13.6d)
-and 8 `computed-extras` (§13.5c).
+(§13.6c), 3 `inline-parse-ext` (§13.6c-ext), 2 `clip-geometry-box` (§13.6d),
+8 `computed-extras` (§13.5c) and 3 `svg-paint` SGP1 exports (§13.6e).
 
 Source: `crates/audit-style-kernel/src/abi.rs` and
 `crates/audit-style-kernel/README.md`. Status codes: `0` OK, `1..9` APR1
@@ -459,7 +460,7 @@ cargo build --release --offline --locked --target wasm32-unknown-unknown \
 copies the artifact to `crates/audit-core/dist/audit_core.wasm` (or
 `--out-dir <dir>`), and runs the verifier (`0` imports, exactly one `memory`
 export, 0 global exports — `__data_end` / `__heap_base` are stripped —
-exactly 322 exports with the 321 ABI 5 function names and no extras,
+exactly 325 exports with the 324 ABI 5 function names and no extras,
 `air_core_abi_version() == 5`, `air_core_capabilities() == 0x7ffffffe`).
 `--deterministic` builds twice into
 two fresh target directories and requires byte-identical output.
@@ -1586,7 +1587,7 @@ feature slice: the render-plan kernel's `abi-v13` (implies render `abi-v12` ->
 and `math-expr-v1`, the style
 kernel's `abi-v3`, `content-info`, `selector-parse`, `selector-query` (implies `selector-parse`),
 `values-parse`, `values-parse-ext`, `inline-parse`, `inline-parse-ext`,
-`clip-geometry-box` and `computed-extras`, the SVG kernel's `core-embed` and
+`clip-geometry-box`, `computed-extras` and `svg-paint`, the SVG kernel's `core-embed` and
 `svg-query`, the animation kernel's `wasm-abi` and `anim-v2`, the hit-test
 kernel's `wasm-abi`, and the font-shaper's `atlas-plan`. `ABI_VERSION` is `5`,
 `air_core_abi_version()` returns `5`, and `air_core_capabilities()` returns
@@ -1609,7 +1610,7 @@ audit-font-shaper = { path = "../audit-font-shaper", features = ["atlas-plan"] }
 audit-hit-kernel = { path = "../audit-hit-kernel", default-features = false, features = ["wasm-abi"] }
 audit-layout-kernel = { path = "../audit-layout-kernel", features = ["abi-v2", "abi-v3", "text-layout-v1", "sticky-v1", "math-expr-v1"] }
 audit-render-plan-kernel = { path = "../audit-render-plan-kernel", features = ["abi-v2", "abi-v3", "abi-v4", "abi-v5", "abi-v6", "abi-v7", "abi-v8", "abi-v9", "abi-v10", "abi-v11", "abi-v12", "abi-v13"] }
-audit-style-kernel = { path = "../audit-style-kernel", features = ["abi-v3", "content-info", "selector-parse", "selector-query", "values-parse", "values-parse-ext", "inline-parse", "inline-parse-ext", "clip-geometry-box", "computed-extras"] }
+audit-style-kernel = { path = "../audit-style-kernel", features = ["abi-v3", "content-info", "selector-parse", "selector-query", "values-parse", "values-parse-ext", "inline-parse", "inline-parse-ext", "clip-geometry-box", "computed-extras", "svg-paint"] }
 audit-svg-kernel = { path = "../audit-svg-kernel", default-features = false, features = ["wasm-abi", "core-embed", "svg-query"] }
 ```
 
@@ -1647,7 +1648,8 @@ the `CLIP_GEOMETRY_BOX` map table from M519, +2 exports folded under
 `air_style_inline_serialize_entries` / `_result_ptr` / `_result_len`
 serialization exports, folded under
 `CAP_STYLE_INLINE_PARSE`) features and drops the `clip-parse-box-probe` test
-probe; the SVG
+probe; M486 links the style kernel's `svg-paint` feature (3 SGP1 SVG paint
+word-stream exports folded under `CAP_STYLE`, no new capability bit); the SVG
 kernel's `core_embed::force_link_query` hook is invoked by `src/svg.rs`
 unconditionally. Namespace ABI versions are unchanged:
 `air_render_abi_version()` stays `3`, `air_layout_abi_version()` stays `2`,
@@ -1655,27 +1657,28 @@ unconditionally. Namespace ABI versions are unchanged:
 additive v5 slices carry their own slice version exports
 (`air_layout_text_abi_version()`, `air_style_selector_abi_version()`,
 `air_style_selector_query_abi_version()`, `air_style_value_abi_version()`,
-`air_style_inline_abi_version()` and `air_svg_query_abi_version()` all
-return `1`; `sticky-v1` has no version export).
+`air_style_inline_abi_version()`, `air_style_svg_paint_abi_version()` and
+`air_svg_query_abi_version()` all return `1`; `sticky-v1` has no version
+export).
 
-### 13.2 Union export count under the unified core (321 functions)
+### 13.2 Union export count under the unified core (324 functions)
 
 | Namespace | Prefix | Functions | Capability | Source |
 | --- | --- | --- | --- | --- |
 | Core | `air_core_` | 2 | — | `src/lib.rs` |
 | Arena handoff registry | `air_arena_` | 7 | `0x1000` (`CAP_ARENA_HANDOFF`) | `src/arena_handoff.rs` |
 | Layout | `air_layout_` | 54 | `0x02` + `0x80` (`CAP_TEXT`) + `0x40000` (`CAP_LAYOUT_TEXT`) + `0x1000000` (`CAP_LAYOUT_STICKY_V1`); the `math-expr-v1` `air_layout_set_math_expressions` export folds under `0x02` | `crates/audit-layout-kernel/src/v2_abi.rs` + `src/text_layout.rs` + `src/sticky_v1.rs` (`abi-v3` + `text-layout-v1` + `sticky-v1` + `math-expr-v1`) |
-| Style | `air_style_` | 101 | `0x04` + `0x80000` (`CAP_STYLE_SELECTOR_PARSE`) + `0x2000000` (`CAP_STYLE_SELECTOR_QUERY`) + `0x20000000` (`CAP_STYLE_VALUES_PARSE`) + `0x40000000` (`CAP_STYLE_INLINE_PARSE`); the 2 clip-geometry-box map exports, the 8 M591 computed-extras (SCX1/SCR1) exports and the 24 M142 VALABI value-kernel exports fold under `0x04` / `0x20000000` | `crates/audit-style-kernel/src/abi.rs` (`abi-v3` + `content-info` + `selector-parse` + `selector-query` + `values-parse` + `values-parse-ext` + `inline-parse` + `inline-parse-ext` + `clip-geometry-box` + `computed-extras`) |
+| Style | `air_style_` | 104 | `0x04` + `0x80000` (`CAP_STYLE_SELECTOR_PARSE`) + `0x2000000` (`CAP_STYLE_SELECTOR_QUERY`) + `0x20000000` (`CAP_STYLE_VALUES_PARSE`) + `0x40000000` (`CAP_STYLE_INLINE_PARSE`); the 2 clip-geometry-box map exports, the 8 M591 computed-extras (SCX1/SCR1) exports, the 24 M142 VALABI value-kernel exports and the 3 M486 svg-paint SGP1 exports fold under `0x04` / `0x20000000` | `crates/audit-style-kernel/src/abi.rs` (`abi-v3` + `content-info` + `selector-parse` + `selector-query` + `values-parse` + `values-parse-ext` + `inline-parse` + `inline-parse-ext` + `clip-geometry-box` + `computed-extras` + `svg-paint`) |
 | Render-plan | `air_render_` | 101 | `0x08` + `0x800` (`CAP_RENDER_EXT`) + `0x2000` (`CAP_RENDER_FILTERS_GROUPS`) + `0x4000` (`CAP_RENDER_RESOURCES`) + `0x8000` (`CAP_RENDER_S2F_CONTEXT`) + `0x10000` (`CAP_RENDER_S2I_INSTANCE_RANGE`) + `0x20000` (`CAP_RENDER_GEOM_CLIP`) + `0x400000` (`CAP_RENDER_FILTER_MATRIX`) + `0x800000` (`CAP_RENDER_BG_GEOMETRY`) + `0x4000000` (`CAP_RENDER_FILTER_STEP_MATRIX`) + `0x8000000` (`CAP_RENDER_BG_CONIC`) + `0x10000000` (`CAP_RENDER_GROUP_BOUNDS`) | `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`abi-v13`) |
 | Font-shaper | `fs_` | 18 | `0x10` + `0x200000` (`CAP_FONT_ATLAS_PLAN`) | `crates/audit-font-shaper/src/lib.rs` + `src/atlas_plan.rs` (`atlas-plan`) |
 | Hit-test | `air_hit_` | 11 | `0x100` (`CAP_HIT_TEST`) | `crates/audit-hit-kernel/src/wasm_abi.rs` |
 | SVG | `air_svg_` | 15 | `0x200` (`CAP_SVG`) + `0x100000` (`CAP_SVG_QUERY`) | `crates/audit-svg-kernel/src/wasm_abi.rs` (`svg-query`) |
 | Animation | `air_anim_` | 12 | `0x400` (`CAP_ANIM`) | `crates/audit-anim-kernel/src/wasm_abi.rs` |
-| **Total** | | **321** | | 2 + 7 + 54 + 101 + 101 + 18 + 11 + 15 + 12 |
+| **Total** | | **324** | | 2 + 7 + 54 + 104 + 101 + 18 + 11 + 15 + 12 |
 
-322 combined exports in the integrated v5 module = 321 functions +
+325 combined exports in the integrated v5 module = 324 functions +
 `memory` (0 global exports: `__data_end` / `__heap_base` are stripped by
-COREB2). This is an exact single surface (no optional export group). The 128
+COREB2). This is an exact single surface (no optional export group). The 131
 additive v5 exports are:
 
 - Layout `text-layout-v1` (5, M389): `air_layout_text_abi_version`,
@@ -1757,6 +1760,9 @@ additive v5 exports are:
   `abi-v5` profile does not enable, so the probe is NO LONGER part of the
   linked core surface (it remains in the standalone `dist-clip-geometry-box`
   profile, which is built with `--features clip-parse-box-probe`);
+- Style `svg-paint` (3, M486, folded under `CAP_STYLE`, no new capability
+  bit): `air_style_svg_paint_abi_version`, `air_style_svg_paint_ptr`,
+  `air_style_svg_paint_len`;
 - Render-plan `abi-v6` S2f (4, M378): `air_render_set_context`,
   `air_render_bg_layer_info_count`, `air_render_bg_layer_info_ptr`,
   `air_render_bg_layer_info_stride_floats`;
@@ -1828,7 +1834,8 @@ additive v5 exports are:
   `values-parse-ext` / `inline-parse-ext` exports fold under bits 29 / 30 and
   the `clip-parse-box-probe` test probe `air_style_clip_parse_box_kind` is
   not compiled into the core. The 24 M142 VALABI value-kernel exports fold
-  under bit 29 (`CAP_STYLE_VALUES_PARSE`) as well.
+  under bit 29 (`CAP_STYLE_VALUES_PARSE`) as well. The 3 M486 `svg-paint` SGP1
+  exports fold under `CAP_STYLE` (`0x04`) as well.
 
 ### 13.4 Namespace and slice ABI versions under `abi-v5`
 
@@ -1842,6 +1849,7 @@ additive v5 exports are:
 | Style selector-query slice | `air_style_selector_query_abi_version()` | `1` |
 | Style values-parse slice | `air_style_value_abi_version()` | `1` |
 | Style inline-parse slice | `air_style_inline_abi_version()` | `1` |
+| Style svg-paint slice | `air_style_svg_paint_abi_version()` | `1` |
 | Render-plan | `air_render_abi_version()` | `3` |
 | Font-shaper | none | no namespace version export |
 | Hit-test | `air_hit_abi_version()` | `1` |
@@ -2164,6 +2172,49 @@ documented in `crates/audit-style-kernel/README.md`.
 > original 21 exports (probe included). Render paths must not call it (the
 > refbox map exports above are the production channel).
 
+### 13.6e Additive style `svg-paint` SGP1 exports (3, M486)
+
+Source: `crates/audit-style-kernel/src/abi.rs` + `src/svg_paint.rs` (M486;
+feature `svg-paint`, linked into the unified core `[dependencies]`). SGP1 is
+the per-node SVG paint word stream emitted beside the SCX1/SCR1 carriers: it
+is not a 13th UST1 table kind and not a StyleRecord word, so the 128-word
+StyleRecord stride and the 12-kind UST1 table count stay untouched. The three
+exports fold under `CAP_STYLE` (bit 2); no dedicated capability bit exists.
+Namespace ABI version `air_style_abi_version()` stays `1`; the slice version
+export is `air_style_svg_paint_abi_version() == 1`. Before a successful
+`resolve` or for a bad/freed handle all three return `0`. Every pointer
+points into the target session's owned `svg_paint_bytes` `Vec<u8>` and stays
+valid until the next `register_rules` / `set_tree` / `resolve` /
+`session_free` on that session (buffers are never shared across sessions).
+The full contract is documented in `crates/audit-style-kernel/README.md`.
+
+- `air_style_svg_paint_abi_version() -> u32` — SGP1 carrier ABI version (`1`).
+- `air_style_svg_paint_ptr(handle: u32) -> u32` — linear-memory pointer to the session-owned SGP1 v1 word stream (`0` before resolve or for a bad handle; gate every read on `air_style_svg_paint_len`).
+- `air_style_svg_paint_len(handle: u32) -> u32` — byte length of the SGP1 v1 word stream (`0` before resolve or for a bad handle).
+
+SGP1 binary layout (all words little-endian u32, offsets in word units): a
+12-word header (`[0]` magic `0x31504753` = `"SGP1"` LE bytes, `[1]` version
+`1`, `[2]` schemaRev `1`, `[3]` nodeCount, `[4]` flags with bit 0 = canonical
+rows, `[5]` totalWords, `[6]` rowDirOffsetWords = `12`, `[7]`
+stringPoolOffsetWords, `[8]` stringCount, `[9]` stringPoolWordCount, `[10]`
+checksum32 = FNV-1a-32 over the whole stream with word 10 zeroed, `[11]`
+reserved `0`); a row directory of `nodeCount` x 2 words `[rowOffsetWords,
+rowWordCount]` (both `0` = no entries for that node, `rowOffsetWords`
+absolute from word 0); per-node rows `[entryCount u32][flags u32 = 0]
+[reserved u32 = 0]` followed by entries (`word0` = propId bits 0..15 |
+origin bits 16..23 | valueKind bits 24..31; `word1` = bit 0 `!important` |
+bits 8..31 auxiliary paint kind; then value words by kind: NONE 0, COLOR 4
+f32, PAINT 4 f32 + 1 StringId word, OPACITY 1 f32, NUMBER 1 f32, LENGTH 3
+words `[unit u32, value f32, pxTerm f32]`, KEYWORD 1 u32, IDENT 1 StringId,
+DASH_LIST 1 count + count x `[value f32, unit u32]`, URL_REF 1 StringId);
+and a string pool after the last row with `(stringCount + 1)` u32 byte
+offsets relative to the byte area start followed by UTF-8 bytes zero-padded
+to a u32 boundary. f32 payload words are finite only and `-0.0` is
+normalized to `+0.0`. Origin codes are cascade provenance (NONE 0,
+INHERITED_ONLY 1, DIRECT 2, RESET_INITIAL 3, RESET_INHERIT 4,
+RESET_INHERIT_NO_ANCESTOR 5, UNRESOLVED_VAR 6, UNSET_INHERITED 7,
+UNSET_NON_INHERITED 8); an entry is present only when origin != NONE.
+
 ### 13.7 Additive render-plan exports under `abi-v5` (28)
 
 Source: `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`--features
@@ -2262,25 +2313,29 @@ vw/vh kernels; refreshed by M545 to link style `values-parse-ext` +
 `inline-parse-ext` and drop the `clip-parse-box-probe` test probe; refreshed by
 M591 to link style `computed-extras` SCX1/SCR1 carriers and layout
 `math-expr-v1`; refreshed by M142 to link the 24 VALABI value-kernel C ABI
-exports into style `values-parse-ext`):
-**2957154 B**, sha256
-`bbcd1aeb35d7ccc7c6928a365bbf64b8d149342b215345803b17af79f6017a19`, 0
-imports, 1 memory, 0 global exports, 322 exports (321 functions + `memory`),
+exports into style `values-parse-ext`; refreshed by M486 to link style
+`svg-paint`, 3 SGP1 SVG paint word-stream exports folded under `CAP_STYLE`):
+**3014789 B**, sha256
+`05c69d90985a26061f5496da3c9f3e79ed9e8caad5409f9be8bbd437dd9a6afc`, 0
+imports, 1 memory, 0 global exports, 325 exports (324 functions + `memory`),
 `air_core_abi_version() == 5`, `air_core_capabilities() == 0x7ffffffe`
 (built against the current merged kernels: render 101 = 55 v3 + 13 S2e + 5 S2d +
 4 S2f + 3 S2i Stage B + 2 GEOM-1 clip + 3 COMP-1 filter-matrix + 3 GEOM-2
 bg-geometry + 3 COMP-1a filter-step-matrix + 3 COMP-1b bg-conic + 7 COMP-1d
 group-bounds; layout 54 = 44 v3 + 5 text-layout + 4 sticky-v1 + 1
-math-expr-v1; style 101 = 20 + 8 selector-parse + 5 selector-query + 11
+math-expr-v1; style 104 = 20 + 8 selector-parse + 5 selector-query + 11
 values-parse + 33 values-parse-ext (9 M537 + 24 M142 VALABI) + 11
 inline-parse + 3 inline-parse-ext + 2 clip-geometry-box refbox map + 8
-computed-extras; M545: the `clip-parse-box-probe` test probe is
+computed-extras + 3 svg-paint SGP1; M545: the `clip-parse-box-probe` test probe is
 not compiled into the core; svg 15 = 9 + 6 query; font 18 = 15 + 3 atlas-plan; arena 7;
 hit 11; anim 12; core 2).
-`dist/audit_core.wasm.br`: **734728 B**, sha256
-`8ae3a381f893685e02e8ed41ade15a24dc88c036273226196a6cb5d30582378e`
-(brotli quality 11 / lgwin 22 / generic, ratio 0.2485), with manifest
+`dist/audit_core.wasm.br`: **745759 B**, sha256
+`4067b76061650853bac7c2ff3a3968fa7c07746b9b10b9e102280a8d2355807f`
+(brotli quality 11 / lgwin 22 / generic, ratio 0.2474), with manifest
 `dist/wasm-core-pack.manifest.json` (schema `audit-wasm-core-pack/1`).
+Previous M142 build: 2957154 B, sha256
+`bbcd1aeb35d7ccc7c6928a365bbf64b8d149342b215345803b17af79f6017a19` (twin
+734728 B / `8ae3a381f893685e02e8ed41ade15a24dc88c036273226196a6cb5d30582378e`).
 Previous M591 build: 2853733 B, sha256
 `251be4a7ad17d5dd899bdcdf1872d1aeca33884ea5ba3cc217539a7300241d09` (twin
 713040 B / `81dda91df094c594fc02892fcfaf609729390daedaa8302b5dc5a2fae9796be4`).
