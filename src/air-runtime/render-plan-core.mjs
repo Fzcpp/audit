@@ -1992,6 +1992,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     buildCount: 0,
   };
   const sideTablesUst1Cache = new WeakMap();
+  let stagingSideTableCache = null;
 
   function assertOpen() {
     if (state.disposed) {
@@ -2652,7 +2653,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
     // pointer is only valid until the next resolve, so it is read fresh here
     // and never cached across builds. Malformed maps fail closed.
     const styleRefboxMap = binding.styleRefboxMapAvailable ? readStyleRefboxMap() : null;
-    const prepared = preparePlanInput(input, {
+    const planEnv = {
       coreAbiVersion: binding.coreAbiVersion,
       handoffAvailable: binding.handoffAvailable,
       segments,
@@ -2662,7 +2663,15 @@ export function createRenderPlanCoreAdapter(coreInput) {
       s2fAvailable: binding.s2fAvailable,
       clipRefboxAvailable: binding.clipRefboxAvailable,
       styleRefboxMap,
-    });
+    };
+    let prepared = null;
+    if (input && input.reuseStagingSideTablesOnly === true && segments === null && stagingSideTableCache !== null) {
+      prepared = tryReuseStageCacheForSideTables(input, planEnv, stagingSideTableCache);
+    }
+    if (prepared === null) {
+      prepared = preparePlanInput(input, planEnv);
+      stagingSideTableCache = recordStageCacheCandidate(input, prepared, segments);
+    }
     const handle = ensureSession();
     let status = e.air_render_set_viewport(
       handle,
@@ -2870,6 +2879,7 @@ export function createRenderPlanCoreAdapter(coreInput) {
   function dispose() {
     if (state.disposed) return false;
     state.disposed = true;
+    stagingSideTableCache = null;
     if (state.handle !== 0) {
       const freed = e.air_render_session_free(state.handle) >>> 0;
       state.handle = 0;
@@ -6066,6 +6076,268 @@ function normalizeSegmentsInput(segments, env) {
   return Object.freeze({ stylesSegmentId, nodesSegmentId, childrenSegmentId, sideTablesSegmentId });
 }
 
+function computePreparedUst1Words(tablesV2, hostSampledAnimation, env) {
+  let ust1Words = null;
+  let sampledSideTables = false;
+  if (hostSampledAnimation !== null && hostSampledAnimation.sideTables !== null
+    && !(ArrayBuffer.isView(hostSampledAnimation.sideTables) && hostSampledAnimation.sideTables.length === 0)) {
+    const source = hostSampledAnimation.sideTables;
+    const cache = env.ust1Cache;
+    const cacheable = isObjectLike(source);
+    if (cacheable && cache && typeof cache.get === 'function' && cache.has(source)) {
+      ust1Words = cache.get(source);
+    } else {
+      try {
+        ust1Words = packUst1SideTables(sideTablesUst1Input(source));
+      } catch (error) {
+        throw coreError(
+          `render-plan core could not pack hostSampledAnimation.sideTables into UST1: ${errorText(error)}`,
+          RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+          { cause: error, field: 'hostSampledAnimation.sideTables' },
+        );
+      }
+      if (cacheable && cache && typeof cache.set === 'function') cache.set(source, ust1Words);
+    }
+    sampledSideTables = true;
+  } else if (tablesV2 !== null) {
+    const cache = env.ust1Cache;
+    if (cache && typeof cache.get === 'function' && cache.has(tablesV2)) {
+      ust1Words = cache.get(tablesV2);
+    } else {
+      try {
+        ust1Words = packUst1SideTables(sideTablesUst1Input(tablesV2));
+      } catch (error) {
+        throw coreError(
+          `render-plan core could not pack the StyleRecord v2 side tables into UST1: ${errorText(error)}`,
+          RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
+          { cause: error, field: 'styleRecordV2SideTables' },
+        );
+      }
+      if (cache && typeof cache.set === 'function') cache.set(tablesV2, ust1Words);
+    }
+  }
+  return { ust1Words, sampledSideTables };
+}
+
+// Side-table-only staging reuse for active CSS animation frames. When every input
+// of the JS tree walk (DOM sequence, per-element raw style words and layout rect,
+// and all hostSampledAnimation.rowOf outputs for null/::before/::after) matches the
+// previous full build, the staged node/style/text/resource/blend/clip arrays are
+// provably identical and only the UST1 side tables plus animation meta need to be
+// refreshed. The wasm kernel still runs full staging + air_render_build and all
+// matrix/plan math is computed by the kernel (never re-derived in JS). Any mismatch
+// returns null so runBuild falls back to a full preparePlanInput walk.
+const STAGE_ROW_OF_PSEUDOS = [null, '::before', '::after'];
+
+function readStageRowOfTriple(rowOf, node) {
+  const out = [null, null, null];
+  let any = false;
+  for (let p = 0; p < 3; p += 1) {
+    let value;
+    try {
+      value = rowOf(node, STAGE_ROW_OF_PSEUDOS[p]);
+    } catch (_rowOfErr) {
+      return false;
+    }
+    if (value === undefined || value === null) continue;
+    const raw = isPlainRecord(value) ? value.row : value;
+    if (raw === undefined || raw === null) continue;
+    const words = coerceStyleWords(raw);
+    if (words === null) return false;
+    const copy = new Uint32Array(STYLE_STRIDE_U32);
+    for (let w = 0; w < STYLE_STRIDE_U32; w += 1) copy[w] = words[w] >>> 0;
+    out[p] = copy;
+    any = true;
+  }
+  return any ? out : null;
+}
+
+function stageRowOfTripleEquals(cur, prev) {
+  if (cur === null) return prev === null;
+  if (prev === null || cur.length !== prev.length) return false;
+  for (let p = 0; p < 3; p += 1) {
+    const c = cur[p];
+    const pr = prev[p];
+    if (c === null || pr === null) {
+      if (c !== pr) return false;
+      continue;
+    }
+    for (let w = 0; w < STYLE_STRIDE_U32; w += 1) {
+      if (c[w] !== pr[w]) return false;
+    }
+  }
+  return true;
+}
+
+function snapshotStageTreeInputs(root, input, rowOf) {
+  const visited = [];
+  const rowMap = new Map();
+  const elemRows = [];
+  const elemRects = [];
+  const stack = [root];
+  let guard = 0;
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!isObjectLike(node)) continue;
+    guard += 1;
+    if (guard > 200000) return null;
+    const vIdx = visited.length;
+    visited.push(node);
+    const triple = rowOf !== null ? readStageRowOfTriple(rowOf, node) : null;
+    if (triple === false) return null;
+    rowMap.set(node, triple);
+    const isElem = node.nodeType === 1 || typeof node.nodeType !== 'number';
+    if (isElem) {
+      const rawRow = input.styleRecordV2Of(node, null);
+      const words = rawRow === null || rawRow === undefined ? null : coerceStyleWords(rawRow);
+      if (words === null) return null;
+      for (let w = 0; w < STYLE_STRIDE_U32; w += 1) elemRows.push(words[w] >>> 0);
+      let rawLayout = null;
+      try { rawLayout = input.layoutOf(node); } catch (_layoutErr) { rawLayout = null; }
+      const rect = normalizeRect(rawLayout);
+      if (rect === null || rect === undefined) {
+        elemRects.push(0, 0, 0, 0, 0);
+      } else {
+        elemRects.push(1, rect.x, rect.y, rect.w, rect.h);
+      }
+    }
+    const kids = node.childNodes;
+    if (kids && typeof kids.length === 'number') {
+      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    }
+    void vIdx;
+  }
+  return { visited, rowMap, elemRows, elemRects };
+}
+
+function matchStageTreeInputs(root, input, rowOf, snap) {
+  const stack = [root];
+  let guard = 0;
+  let vIdx = 0;
+  let elemIdx = 0;
+  const wordStride = STYLE_STRIDE_U32;
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!isObjectLike(node)) continue;
+    guard += 1;
+    if (guard > 200000 || vIdx >= snap.visited.length) return false;
+    if (snap.visited[vIdx] !== node) return false;
+    vIdx += 1;
+    if (rowOf !== null) {
+      const triple = readStageRowOfTriple(rowOf, node);
+      if (triple === false) return false;
+      if (!stageRowOfTripleEquals(triple, snap.rowMap.get(node))) return false;
+    } else if (snap.rowMap.get(node) !== null && snap.rowMap.get(node) !== undefined) {
+      return false;
+    }
+    const isElem = node.nodeType === 1 || typeof node.nodeType !== 'number';
+    if (isElem) {
+      const baseW = elemIdx * wordStride;
+      const rawRow = input.styleRecordV2Of(node, null);
+      const words = rawRow === null || rawRow === undefined ? null : coerceStyleWords(rawRow);
+      if (words === null) return false;
+      for (let w = 0; w < wordStride; w += 1) {
+        if ((words[w] >>> 0) !== snap.elemRows[baseW + w]) return false;
+      }
+      let rawLayout = null;
+      try { rawLayout = input.layoutOf(node); } catch (_layoutErr) { rawLayout = null; }
+      const rect = normalizeRect(rawLayout);
+      const baseR = elemIdx * 5;
+      if (rect === null || rect === undefined) {
+        if (snap.elemRects[baseR] !== 0) return false;
+      } else {
+        if (snap.elemRects[baseR] !== 1
+          || snap.elemRects[baseR + 1] !== rect.x
+          || snap.elemRects[baseR + 2] !== rect.y
+          || snap.elemRects[baseR + 3] !== rect.w
+          || snap.elemRects[baseR + 4] !== rect.h) {
+          return false;
+        }
+      }
+      elemIdx += 1;
+    }
+    const kids = node.childNodes;
+    if (kids && typeof kids.length === 'number') {
+      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    }
+  }
+  return vIdx === snap.visited.length && elemIdx * 5 === snap.elemRects.length;
+}
+
+function stageViewportSame(a, b) {
+  if (!a || !b) return a === b;
+  return a.width === b.width && a.height === b.height && a.dpr === b.dpr
+    && a.scrollX === b.scrollX && a.scrollY === b.scrollY;
+}
+
+function recordStageCacheCandidate(input, prepared, segments) {
+  if (segments !== null || !isObjectLike(input) || !input.root || typeof input.root !== 'object') return null;
+  if (typeof input.styleRecordV2Of !== 'function' || typeof input.layoutOf !== 'function') return null;
+  if (typeof input.styleRecordV2SideTables === 'function') return null;
+  const hs = input.hostSampledAnimation;
+  if (!hs || hs.active !== true || typeof hs.rowOf !== 'function') return null;
+  const snap = snapshotStageTreeInputs(input.root, input, hs.rowOf);
+  if (snap === null) return null;
+  return {
+    input,
+    prepared,
+    root: input.root,
+    rowOf: hs.rowOf,
+    visited: snap.visited,
+    rowMap: snap.rowMap,
+    elemRows: snap.elemRows,
+    elemRects: snap.elemRects,
+  };
+}
+
+function tryReuseStageCacheForSideTables(input, planEnv, c) {
+  const ci = c.input;
+  const hs = input.hostSampledAnimation;
+  if (!hs || hs.active !== true || typeof hs.rowOf !== 'function') return null;
+  if (!input.viewport || !c.prepared || !c.prepared.viewport) return null;
+  if (input.root !== c.root
+    || input.styleOf !== ci.styleOf
+    || input.textRunsProvider !== ci.textRunsProvider
+    || input.resourceMap !== ci.resourceMap
+    || input.styleRecordV2Of !== ci.styleRecordV2Of
+    || input.styleRecordV2SideTables !== ci.styleRecordV2SideTables
+    || input.sideTables !== ci.sideTables
+    || input.boxExtrasOf !== ci.boxExtrasOf
+    || input.backgroundLayersOf !== ci.backgroundLayersOf
+    || input.pseudoBackgroundLayersOf !== ci.pseudoBackgroundLayersOf
+    || input.pseudoBoxExtrasOf !== ci.pseudoBoxExtrasOf
+    || input.pseudoElements !== ci.pseudoElements
+    || input.rootFontSize !== ci.rootFontSize
+    || input.maxGradientRepeatTiles !== ci.maxGradientRepeatTiles
+    || input.keyframesOf !== ci.keyframesOf
+    || input.animationStartMs !== ci.animationStartMs
+    || input.transitionStartMs !== ci.transitionStartMs
+    || input.animationStyleOf !== ci.animationStyleOf
+    || input.transitionStyleOf !== ci.transitionStyleOf
+    || input.transitionRegistry !== ci.transitionRegistry) {
+    return null;
+  }
+  if (!stageViewportSame(input.viewport, ci.viewport)) return null;
+  if (!matchStageTreeInputs(input.root, input, hs.rowOf, c)) return null;
+
+  const tablesV2 = isObjectLike(input.styleRecordV2SideTables) ? input.styleRecordV2SideTables : null;
+  const hsNorm = normalizeHostSampledAnimation(hs, { nodeId: -1 });
+  const ust = computePreparedUst1Words(tablesV2, hsNorm, planEnv);
+  return {
+    ...c.prepared,
+    ust1Words: ust.ust1Words,
+    sampledSideTables: ust.sampledSideTables,
+    animationMeta: hsNorm ? hsNorm.animationMeta : null,
+    transitionMeta: hsNorm ? hsNorm.transitionMeta : null,
+    hostSamplerStats: hsNorm ? hsNorm.stats : null,
+    stats: {
+      ...c.prepared.stats,
+      sideTableWords: ust.ust1Words !== null ? ust.ust1Words.length : EMPTY_UST1_WORDS.length,
+      hostSampledSideTables: ust.sampledSideTables ? 1 : 0,
+    },
+  };
+}
+
 export function preparePlanInput(input, env = {}) {
   if (!isObjectLike(input) || !isPlainRecord(input)) {
     throw coreError('render-plan core build input must be a plain object', RENDER_PLAN_CORE_ERROR.INVALID_INPUT);
@@ -7523,46 +7795,10 @@ export function preparePlanInput(input, env = {}) {
     ? new Uint32Array(0)
     : glyphStage.words.slice(0, glyphStage.count * GLYPH_STRIDE_U32);
 
-  let ust1Words = null;
-  let sampledSideTables = false;
-  if (hostSampledAnimation !== null && hostSampledAnimation.sideTables !== null
-    && !(ArrayBuffer.isView(hostSampledAnimation.sideTables) && hostSampledAnimation.sideTables.length === 0)) {
-    const source = hostSampledAnimation.sideTables;
-    const cache = env.ust1Cache;
-    const cacheable = isObjectLike(source);
-    if (cacheable && cache && typeof cache.get === 'function' && cache.has(source)) {
-      ust1Words = cache.get(source);
-    } else {
-      try {
-        ust1Words = packUst1SideTables(sideTablesUst1Input(source));
-      } catch (error) {
-        throw coreError(
-          `render-plan core could not pack hostSampledAnimation.sideTables into UST1: ${errorText(error)}`,
-          RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
-          { cause: error, field: 'hostSampledAnimation.sideTables' },
-        );
-      }
-      if (cacheable && cache && typeof cache.set === 'function') cache.set(source, ust1Words);
-    }
-    sampledSideTables = true;
-    stats.hostSampledSideTables = 1;
-  } else if (tablesV2 !== null) {
-    const cache = env.ust1Cache;
-    if (cache && typeof cache.get === 'function' && cache.has(tablesV2)) {
-      ust1Words = cache.get(tablesV2);
-    } else {
-      try {
-        ust1Words = packUst1SideTables(sideTablesUst1Input(tablesV2));
-      } catch (error) {
-        throw coreError(
-          `render-plan core could not pack the StyleRecord v2 side tables into UST1: ${errorText(error)}`,
-          RENDER_PLAN_CORE_ERROR.INVALID_INPUT,
-          { cause: error, field: 'styleRecordV2SideTables' },
-        );
-      }
-      if (cache && typeof cache.set === 'function') cache.set(tablesV2, ust1Words);
-    }
-  }
+  const __ust1Pair = computePreparedUst1Words(tablesV2, hostSampledAnimation, env);
+  const ust1Words = __ust1Pair.ust1Words;
+  const sampledSideTables = __ust1Pair.sampledSideTables;
+  if (sampledSideTables) stats.hostSampledSideTables = 1;
   // AD-baked percent-transform contract (M303 Gate B): elements whose layout
   // published a valid resolvedTransform get an appended resolved-matrix row in
   // a legacy stride-20 transform table staged through air_render_set_transforms

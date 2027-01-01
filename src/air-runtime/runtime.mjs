@@ -5564,11 +5564,11 @@ export function createAirRuntime(deps) {
   // dirty/versioned frame. Without a valid token, an unversioned SVG resource resolver,
   // or any changed M1400 input (resource signature, viewport, sticky, provider input
   // identities, side-table fingerprint), the conservative rebuild gate stays.
-  function canReuseCachedPlan(renderOnlyFrame, keyframeRebuildPending, viewport, stickyDisplacements, sideTables, sideTablesV2) {
+  function canReuseCachedPlan(renderOnlyFrame, keyframeRebuildPending, viewport, stickyDisplacements, sideTables, sideTablesV2, allowActiveAnimation = false) {
     if (!renderOnlyFrame || keyframeRebuildPending) return false;
     if (!cachedPlan || !cachedDrawPlan || !cachedFullPacked || !cachedDrawPacked) return false;
     if (layoutOfExternal) return false;
-    if (animState.active) return false;
+    if (animState.active && !allowActiveAnimation) return false;
     const providerVersion = renderPlanProviderVersionOf();
     const versionedPlan = providerVersion !== null
       && cachedPlanProviderVersion !== null
@@ -5589,7 +5589,7 @@ export function createAirRuntime(deps) {
     const animationMeta = cachedPlan[AIR_PLAN_ANIMATION_META];
     const transitionMeta = cachedPlan[AIR_PLAN_TRANSITION_META];
     if (versionedPlan) {
-      if (animationMeta && animationMeta.runningCount !== 0) return false;
+      if (!allowActiveAnimation && animationMeta && animationMeta.runningCount !== 0) return false;
       // A registry-backed plan must have sampled at least once (transition meta
       // present) with no running tracks, so idle reuse can never skip a baseline
       // adoption when a clock first becomes available. Only `runningCount` gates
@@ -5599,6 +5599,7 @@ export function createAirRuntime(deps) {
         return false;
       }
     } else {
+      if (allowActiveAnimation) return false;
       if (transitionRegistry !== null) return false;
       if (animationMeta || transitionMeta) return false;
     }
@@ -6195,6 +6196,16 @@ export function createAirRuntime(deps) {
         frameSideTables,
         frameSideTablesV2,
       );
+      const reuseActiveAnimStaging = !reuseCachedPlan && renderOnlyFrame
+        && canReuseCachedPlan(
+          renderOnlyFrame,
+          keyframeRebuildPending,
+          viewport,
+          stickyDisplacements,
+          frameSideTables,
+          frameSideTablesV2,
+          true,
+        );
       const basePackOptions = deps.packOptions || {};
       // M1474: group-FBO ownership. A composite hook that exposes
       // applyGroups/compositeGroups AND declares ownsGroupContent === true
@@ -6250,6 +6261,7 @@ export function createAirRuntime(deps) {
           transitionStyleOf: transitionStyleProvider || undefined,
           viewport,
         };
+        if (reuseActiveAnimStaging) planInput.reuseStagingSideTablesOnly = true;
         if (!kernelAdapter) {
           throw runtimeKernelError(
             'render-plan mode is "kernel" but no render-plan core adapter is configured (inject deps.renderPlanCore / deps.unifiedCore core binding or a createRenderPlanCoreAdapter handle)',
