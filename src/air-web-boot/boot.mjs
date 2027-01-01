@@ -4920,9 +4920,13 @@ export function createAirGameBoot(input = {}) {
         && typeof renderer._snapshotContextState === 'function'
         && renderer._savedState == null;
       if (externalHandoff && !reuseRendererStartSnapshot) snapshotSharedExternalGl(renderer, true);
-      const out = withViewportProxyBypassed(() => original.call(this, merged));
-      if (reuseRendererStartSnapshot) adoptSharedExternalGlSnapshot(renderer, renderer._savedState, true);
-      return out;
+      try {
+        return withViewportProxyBypassed(() => original.call(this, merged));
+      } finally {
+        if (reuseRendererStartSnapshot && renderer._savedState != null) {
+          adoptSharedExternalGlSnapshot(renderer, renderer._savedState, true);
+        }
+      }
     };
     renderer.beginFrame = wrapped;
     rendererHookRecord.wrappedBegin = wrapped;
