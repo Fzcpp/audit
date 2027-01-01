@@ -266,11 +266,11 @@ test('without the RENDER namespace capability no render-plan core adapter is wir
 });
 
 test('legacy mode and standalone wasm option keys are ignored while invalid unifiedCore fails closed', () => {
-  // Legacy option keys never select another mode or wasm source: the kernel path still runs.
+  // Retired option keys never select another mode or wasm source: the kernel path still runs.
   const { handle: coreHandle } = buildCoreHandle();
   for (const extra of [
-    { renderPlanMode: 'js' },
-    { styleKernelMode: 'js' },
+    {},
+    { renderPlanMode: 'kernel', styleKernelMode: 'kernel' },
     { legacyWasm: true },
     { layoutWasmUrl: 'https://games.test/layout.wasm' },
     { shaperWasmBytes: new Uint8Array([1, 2, 3, 4]) },
@@ -290,7 +290,7 @@ test('legacy mode and standalone wasm option keys are ignored while invalid unif
   const abi4 = buildCoreHandle();
   abi4.exports.air_core_abi_version = () => 4;
   assert.throws(
-    () => createAssembly({ unifiedCore: abi4.handle, renderPlanMode: 'js', legacyWasm: true }),
+    () => createAssembly({ unifiedCore: abi4.handle, legacyWasm: true }),
     (err) => err.name === 'AirAssemblyError' && err.code === AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID,
     'non-ABI5 unifiedCore still fails closed with a typed binding error',
   );

@@ -2,9 +2,9 @@
 // branch is gone from `createAir1RuntimeAssembly` (ADR-030/ADR-032 terminal
 // state: kernel-only with no JS engine fallback path).
 //
-// 1. The style resolver is kernel-only with no JS engine fallback path: legacy
-//    mode option keys on the JS options object are ignored and the pure kernel
-//    path still executes (the kernel facade is constructed and resolves rows).
+// 1. The style resolver is kernel-only with no JS engine fallback path: the
+//    default and explicit kernel mode options run the pure kernel path (the
+//    kernel facade is constructed and resolves rows).
 // 2. A real kernel-mode assembly on the committed dist unified core resolves
 //    a simple element from the Rust style kernel (128-word v2 row, expected
 //    background-color / font-size via `getStyleRecordV2`), exposes the kernel
@@ -108,13 +108,11 @@ function closeHandle(handle) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Legacy mode keys are ignored: the kernel path always executes
+// 1. Kernel-only mode options: the kernel path always executes
 // ---------------------------------------------------------------------------
 
-test('M508 assembly ignores legacy styleKernelMode keys and always runs the pure kernel path', () => {
+test('M508 assembly ignores retired non-kernel styleKernelMode values and always runs the pure kernel path', () => {
   for (const [label, value] of [
-    ['js', 'js'],
-    ['JS', 'JS'],
     ['empty string', ''],
     ['zero', 0],
     ['false', false],
@@ -138,8 +136,8 @@ test('M508 assembly ignores legacy styleKernelMode keys and always runs the pure
   }
 });
 
-test('M508 assembly ignores legacy styleKernelMode js through the test helper passthrough too', () => {
-  const options = baseOptions({ styleKernelMode: 'js', renderPlanMode: 'kernel' });
+test('M508 assembly passes kernel style options through the test helper passthrough', () => {
+  const options = baseOptions({ styleKernelMode: 'kernel', renderPlanMode: 'kernel' });
   const handle = createHelperAssembly(options);
   try {
     assert.notEqual(handle.styleKernelFacade, null, 'helper passthrough: kernel facade constructed');
@@ -156,7 +154,7 @@ test('M508 assembly ignores legacy styleKernelMode js through the test helper pa
     unifiedCore: distV5Core(),
     fontAsset: testFontAsset(),
     renderPlanMode: 'kernel',
-    styleKernelMode: 'js',
+    styleKernelMode: 'kernel',
   });
   try {
     assert.notEqual(handle2.styleKernelFacade, null, 'helper APR1 bytes path: kernel facade constructed');

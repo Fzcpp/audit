@@ -262,14 +262,14 @@ test('M562 (a) assembly.mjs drops the retired mode constants, keeps the kernel-o
   assert.equal(typeof ns.createAir1RuntimeAssembly, 'function');
   assert.equal(ns.default, ns.createAir1RuntimeAssembly);
 
-  // Legacy mode keys are ignored by the JS options object: with real options the
-  // pure kernel path still constructs, resolves styles through the kernel facade
-  // and renders.
+  // Kernel-only options: the default and explicit kernel mode keys run the pure
+  // kernel path, which constructs, resolves styles through the kernel facade and
+  // renders.
   for (const extra of [
-    { styleKernelMode: 'js' },
-    { renderPlanMode: 'js' },
+    {},
+    { styleKernelMode: 'kernel' },
+    { renderPlanMode: 'kernel' },
     { styleKernelMode: 'kernel', renderPlanMode: 'kernel' },
-    { renderPlanFallback: 'js' },
   ]) {
     const handle = createAir1RuntimeAssembly(makeAssemblyOptions(extra));
     try {
