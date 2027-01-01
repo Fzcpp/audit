@@ -1114,9 +1114,14 @@ export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
     if (fi < minOrdinal) minOrdinal = fi;
     if (fi > maxOrdinal) maxOrdinal = fi;
   }
-  if (allIntegral && effectiveDrawItems.length > 0 && maxOrdinal >= minOrdinal && (maxOrdinal - minOrdinal) <= 1048576) {
+  // Use the dense table only when the span is proportionate to the item count
+  // (max 8x slack, capped at 1M entries) so adversarial sparse ordinal ranges
+  // never allocate a giant table; sparse ranges take the Map path.
+  const span = maxOrdinal - minOrdinal + 1;
+  if (allIntegral && effectiveDrawItems.length > 0 && maxOrdinal >= minOrdinal
+    && span <= 1048576 && span <= effectiveDrawItems.length * 8) {
     ordinalBase = minOrdinal;
-    ordinalSpan = maxOrdinal - minOrdinal + 1;
+    ordinalSpan = span;
     ordinalLut = new Int32Array(ordinalSpan).fill(-1);
     for (let i = 0; i < effectiveDrawItems.length; i += 1) ordinalLut[effectiveDrawItems[i].fullIndex - ordinalBase] = i;
   } else {
