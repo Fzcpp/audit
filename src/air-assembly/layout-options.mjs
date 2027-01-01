@@ -3203,6 +3203,26 @@ function withoutV2AspectRatio(row) {
   return copy;
 }
 
+// M926: the caller's `getAspectRatio` hook only owns the ratio for the nodes
+// it actually answers for. A selective hook (e.g. only `.card`) that returns
+// undefined/null/'' for a node must leave the resolver's computed ratio word
+// intact so the engine keeps that node's declared aspect-ratio instead of
+// dropping it. Mirrors the engine's own `hooked !== undefined && hooked !==
+// null && hooked !== ''` gate (rust-layout.mjs applySideChannelOverrides).
+function aspectRatioHookYieldsValue(hook, node, pseudoElement) {
+  if (typeof hook !== 'function') return false;
+  let value;
+  try {
+    value = pseudoElement === null || pseudoElement === undefined
+      ? hook(node)
+      : hook(node, pseudoElement);
+  } catch (hookError) {
+    rethrowKernelFailure(hookError);
+    return false;
+  }
+  return value !== undefined && value !== null && value !== '';
+}
+
 /**
  * Merge resolver-backed hooks into a `layoutTree(root, callOptions)` call context. Hooks already
  * present on the call context or in the user's `layoutOptions` win; explicit `rootFontSize`
@@ -3247,9 +3267,10 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
   // caller hook, so the row handed to the engine has those two words cleared.
   // The caller's own `getStyleRecordV2` provider (per-call or layoutOptions)
   // still supplies every other word; only the ratio words are masked.
-  const callerAspectRatio = typeof call.getAspectRatio === 'function'
-    || typeof user.getAspectRatio === 'function';
-  if (callerAspectRatio) {
+  const callerAspectRatioHook = typeof call.getAspectRatio === 'function'
+    ? call.getAspectRatio
+    : (typeof user.getAspectRatio === 'function' ? user.getAspectRatio : null);
+  if (callerAspectRatioHook !== null) {
     const rowSource = typeof call.getStyleRecordV2 === 'function'
       ? call.getStyleRecordV2
       : (typeof user.getStyleRecordV2 === 'function'
@@ -3258,7 +3279,12 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
           ? (node, pseudoElement) => hooks.getStyleRecordV2(node, pseudoElement)
           : null));
     if (rowSource !== null) {
-      call.getStyleRecordV2 = (node, pseudoElement) => withoutV2AspectRatio(rowSource(node, pseudoElement));
+      call.getStyleRecordV2 = (node, pseudoElement) => {
+        const row = rowSource(node, pseudoElement);
+        return aspectRatioHookYieldsValue(callerAspectRatioHook, node, pseudoElement)
+          ? withoutV2AspectRatio(row)
+          : row;
+      };
     }
   } else if (
     typeof hooks.getStyleRecordV2 === 'function'

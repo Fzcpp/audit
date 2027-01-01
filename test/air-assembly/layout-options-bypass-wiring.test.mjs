@@ -509,6 +509,20 @@ test('M926 caller getAspectRatio fills boxes whose computed record carries no ra
   assert.equal(res.nodes.get(card).h, 20, 'caller ratio 3/1 applies when the record carries no ratio (60 * 1/3)');
 });
 
+test('M926 selective caller getAspectRatio hook leaves resolver ratios intact for nodes it does not answer for', () => {
+  const { doc, resolver, hooks } = setup('<div class="card"></div><div class="other"></div>', [
+    decls({ selector: '.card', declarations: [['width', '60px'], ['aspect-ratio', '3 / 4']] }),
+    decls({ selector: '.other', declarations: [['width', '60px'], ['aspect-ratio', '1 / 2']] }, 1),
+  ]);
+  const card = findByClass(doc.documentElement, 'card');
+  const other = findByClass(doc.documentElement, 'other');
+  const res = layoutWithHooks(doc, resolver, hooks, {
+    getAspectRatio: (node) => (findByClass(node, 'card') ? '3 / 1' : undefined),
+  });
+  assert.equal(res.nodes.get(card).h, 20, 'hook answer 3/1 overrides the resolver 3/4 (60 * 1/3)');
+  assert.equal(res.nodes.get(other).h, 120, 'hook returning undefined keeps the resolver 1/2 ratio (60 * 2)');
+});
+
 test('M926 never-throws when resolver / side table is absent or hostile', () => {
   for (const resolver of [
     null,
