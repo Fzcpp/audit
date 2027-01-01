@@ -40,7 +40,7 @@ import {
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
-import { getStyleRecordV2Interner } from '../../src/air-style/style-record-v2-emit.mjs';
+import { getStyleRecordV2Interner } from '../../src/air-contracts/style-side-tables-core.mjs';
 import {
   createValueCoreAdapter,
   getValueCoreAdapterProvider,

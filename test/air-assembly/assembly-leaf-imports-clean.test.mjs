@@ -1,10 +1,10 @@
 // ASMLEAF (M19, ADR-033 Phase 0 step 3): assembly.mjs imports the media-query
 // leaf and the StyleRecord v2 interner leaf directly instead of routing through
-// the air-style resolver / style-record-v2-emit re-export facades.
+// the air-style resolver facade.
 //
 // 1. Source assertions: assembly.mjs import specifiers stay inside the exact
-//    positive leaf allowlist (no retired resolver / style-record-v2-emit
-//    facades); matchesMedia comes from ../air-style/media-query.mjs and
+//    positive leaf allowlist (no retired resolver
+//    facade); matchesMedia comes from ../air-style/media-query.mjs and
 //    getStyleRecordV2Interner from ../air-contracts/style-side-tables-core.mjs;
 //    kernel-resolver.mjs stays. The named export surface is unchanged.
 // 2. Leaf behavior on real code: matchesMedia evaluates media queries against

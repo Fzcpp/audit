@@ -26,7 +26,8 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { decodeStyleRecordV2Fields } from '../../src/air-style/style-record-v2-emit.mjs';
+import { STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { readV2F32 } from '../../src/air-runtime/style-record-v2-normalize.mjs';
 
 const valueCoreInstance = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(
@@ -63,7 +64,12 @@ function resolveColor(rules, className) {
     const node = makeNode(className);
     resolver.resolveTree(node, { viewport: { width: 800, height: 600 } });
     const rec = resolver.getStyleRecordV2(node);
-    return decodeStyleRecordV2Fields(rec, resolver.getStyleRecordV2SideTables()).paint.color;
+    return [
+      readV2F32(rec, STYLE_V2_PAINT_WORD.COLOR_R),
+      readV2F32(rec, STYLE_V2_PAINT_WORD.COLOR_G),
+      readV2F32(rec, STYLE_V2_PAINT_WORD.COLOR_B),
+      readV2F32(rec, STYLE_V2_PAINT_WORD.COLOR_A),
+    ];
   } finally {
     resolver.dispose();
   }
@@ -286,7 +292,7 @@ test('m1452 maps compiler selectorAst directly without re-parsing selectorKey te
       resolver2.resolveTree(miss, { viewport: { width: 800, height: 600 } });
       const missRec = resolver2.getStyleRecordV2(miss);
       // UA default color (black) rather than .ok's #112233.
-      assert.ok(Math.abs(decodeStyleRecordV2Fields(missRec).paint.color[0]) < 1e-6);
+      assert.ok(Math.abs(readV2F32(missRec, STYLE_V2_PAINT_WORD.COLOR_R)) < 1e-6);
     } finally {
       resolver2.dispose();
     }

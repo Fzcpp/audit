@@ -36,7 +36,7 @@ import {
   ust1GridTracksFieldMask,
   ust1ToAsv2,
 } from '../../src/air-contracts/ust1-codec.mjs';
-import { getStyleRecordV2Interner } from '../../src/air-style/style-record-v2-emit.mjs';
+import { getStyleRecordV2Interner } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { doc, el } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
