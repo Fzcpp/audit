@@ -19,7 +19,7 @@
  *   ?timeout-ms=<ms>      boot frame wait budget
  *   ?script-errors=<mode> `throw` (default, fail-closed) or `record` (still fails closed on
  *                         failed-script/boot-error diagnostics)
- *   ?core=<url>           unified `audit_core.wasm` URL override (default root-served
+ *   ?core=<url>           unified ABI 5 `audit_core.wasm` URL override (default root-served
  *                         `/crates/audit-core/dist/audit_core.wasm` + `.wasm.br` fallback);
  *                         the only wasm source (`?shaper=` / `?legacy-wasm` are retired and
  *                         fail closed)

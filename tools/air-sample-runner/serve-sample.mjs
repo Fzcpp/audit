@@ -9,10 +9,11 @@
  *                                  runner page works without restarting the server). Directory
  *                                  requests (`/game/<id>/`) resolve `index.html`, else the
  *                                  `lowpoly.json` `entry` (when declared), else `game.html`.
- *   `/src/...`                  -> `audit/src/...` (browser ESM for the boot + webhost stack)
- *   `/crates/...`               -> `audit/crates/...` (unified core `audit-core/dist-v3/audit_core.wasm(.br)`;
- *                                  the only wasm source — legacy standalone boots are retired)
- *   `/tools/air-sample-runner/...` -> `audit/tools/air-sample-runner/...` (browser-boot.mjs)
+ *   `/src/...`                  -> `src/...` (browser ESM for the boot + webhost stack)
+ *   `/crates/...`               -> `crates/...` (unified ABI 5 core
+ *                                  `crates/audit-core/dist/audit_core.wasm` + `.wasm.br` twin;
+ *                                  the only wasm source — retired standalone kernel boots fail closed)
+ *   `/tools/air-sample-runner/...` -> `tools/air-sample-runner/...` (browser-boot.mjs)
  *   `/fonts/manifest`, `/fonts/<file>` -> opt-in (`--system-fonts` / `systemFonts: true`)
  *                                  read-only serving of a local system font directory
  *                                  (Windows Fonts msyh/segoeui/bahnschrift/... by default, or
@@ -292,7 +293,7 @@ export function validateGameId(gameId) {
 /**
  * Resolve the absolute game site directory for a game id. Prefers `options.gameDir` when
  * given; otherwise resolves `<gamesRoot>/<gameId>/site` (default gamesRoot is one level
- * above the audit root, i.e. `../games` relative to `audit/`).
+ * above the repo root, i.e. `../games` relative to the repo root).
  */
 export function resolveGameSiteDir(gameId, options = {}) {
   validateGameId(gameId);
