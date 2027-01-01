@@ -958,6 +958,8 @@ fn override_style_words(base_words: &[u32], variant: u32) -> Vec<u32> {
 // LayoutSource adapter
 // ---------------------------------------------------------------------------
 
+const V2_NODE_FLAG_BUTTON_TAG: u32 = 1 << 7;
+
 struct V2SourceBuffers {
     live: Vec<usize>,
     roots: Vec<usize>,
@@ -968,6 +970,7 @@ struct V2SourceBuffers {
     intrinsic: Vec<Option<[f32; 2]>>,
     col_spans: Vec<usize>,
     row_spans: Vec<usize>,
+    tag_flags: Vec<u8>,
     transform_cb: Vec<bool>,
     texts: Vec<Option<V2RowText>>,
     fixed_slots: Vec<usize>,
@@ -995,10 +998,16 @@ impl V2SourceBuffers {
         let mut intrinsic = Vec::with_capacity(n);
         let mut col_spans = Vec::with_capacity(n);
         let mut row_spans = Vec::with_capacity(n);
+        let mut tag_flags = Vec::with_capacity(n);
         let mut transform_cb = Vec::with_capacity(n);
         let mut fixed_slots = Vec::new();
         for row in 0..n {
             let flags = columns.flags[row];
+            let pseudo_bits = flags & V2NodeFlags::PSEUDO_KIND_MASK;
+            let is_button = flags & V2_NODE_FLAG_BUTTON_TAG != 0
+                && pseudo_bits == 0
+                && styles[style_indices[row]].display() != "table-cell";
+            tag_flags.push(if is_button { crate::layout::TAG_BUTTON } else { 0 });
             intrinsic.push(if flags & V2NodeFlags::REPLACED_INTRINSIC != 0 {
                 sanitized_intrinsic_pair(columns.intrinsic_w[row], columns.intrinsic_h[row])
             } else {
@@ -1041,6 +1050,7 @@ impl V2SourceBuffers {
             intrinsic,
             col_spans,
             row_spans,
+            tag_flags,
             transform_cb,
             texts,
             fixed_slots,
@@ -1106,12 +1116,16 @@ impl<'a> LayoutSource<'a> for V2Source<'a> {
             .unwrap_or("")
     }
 
-    fn tag(&self, _index: usize) -> &'a str {
-        ""
+    fn tag(&self, index: usize) -> &'a str {
+        if self.buffers.tag_flags.get(index).copied().unwrap_or(0) & crate::layout::TAG_BUTTON != 0 {
+            "button"
+        } else {
+            ""
+        }
     }
 
-    fn tag_flags(&self, _index: usize) -> u8 {
-        0
+    fn tag_flags(&self, index: usize) -> u8 {
+        self.buffers.tag_flags.get(index).copied().unwrap_or(0)
     }
 
     fn intrinsic(&self, index: usize) -> Option<[f32; 2]> {
@@ -4453,6 +4467,107 @@ mod tests {
 
 }
 
+
+#[cfg(test)]
+mod btnshrinkua_driver_tests {
+    use super::*;
+    use crate::layout::TAG_BUTTON;
+    use crate::style::{style_from_typed_words, TYPED_STYLE_WORD_BOX_SIZING, TYPED_STYLE_WORD_DISPLAY};
+    use crate::v2_tree::validate_and_build;
+
+    fn driver_tests_word_table(table: &[&str], key: &str) -> u32 {
+        table.iter().position(|item| *item == key).unwrap_or(0) as u32
+    }
+
+    fn build_source(columns: &V2OwnedTreeColumns, tree: &V2ValidatedTree) -> V2SourceBuffers {
+        let n = columns.parent_index.len();
+        let styles: Vec<CompiledStyle> = (0..n)
+            .map(|id| {
+                let mut words = vec![0u32; TYPED_STYLE_STRIDE_WORDS];
+                words[TYPED_STYLE_WORD_DISPLAY] = driver_tests_word_table(
+                    &crate::style::TYPED_STYLE_DISPLAY_KEYWORDS,
+                    if id == 0 && n == 2 { "table-cell" } else { "block" },
+                );
+                words[TYPED_STYLE_WORD_BOX_SIZING] = driver_tests_word_table(
+                    &crate::style::TYPED_STYLE_BOX_SIZING_KEYWORDS,
+                    "border-box",
+                );
+                style_from_typed_words(&words).unwrap()
+            })
+            .collect();
+        V2SourceBuffers::build(
+            columns,
+            tree,
+            (0..n).collect(),
+            &styles,
+            vec![None, None],
+            #[cfg(feature = "hooks-v1")]
+            &LayoutExtrasTable::default(),
+        )
+    }
+
+    #[test]
+    fn m860_button_tag_bit_maps_to_button_tag_and_flags() {
+        let mut columns = V2OwnedTreeColumns::initialized(2);
+        columns.parent_index[0] = -1;
+        columns.parent_index[1] = 0;
+        // Row 0 (style 0 = table-cell, button bit set) is excluded; row 1 (style 1 = block) is button.
+        columns.flags[0] = V2_NODE_FLAG_BUTTON_TAG;
+        columns.flags[1] = V2_NODE_FLAG_BUTTON_TAG;
+        let tree = validate_and_build(
+            &columns.as_columns(),
+            crate::v2_tree::V2TreeOptions {
+                allow_empty: false,
+                allow_forest: false,
+                require_preorder: false,
+                style_count: Some(2),
+            },
+        )
+        .unwrap();
+        let buffers = build_source(&columns, &tree);
+        let source = V2Source {
+            columns: &columns,
+            buffers: &buffers,
+        };
+        assert_eq!(source.tag(0), "");
+        assert_eq!(source.tag_flags(0), 0, "table-cell role keeps non-button tag flags");
+        assert_eq!(source.tag(1), "button");
+        assert_eq!(source.tag_flags(1), TAG_BUTTON);
+        assert_ne!(V2NodeFlags::KNOWN_MASK, 0, "KNOWN_MASK constant unchanged at 0x07FF");
+        assert_eq!(V2NodeFlags::KNOWN_MASK, 0x07FF);
+    }
+
+    #[test]
+    fn m860_unflagged_and_pseudo_rows_have_legacy_empty_tag() {
+        let mut columns = V2OwnedTreeColumns::initialized(3);
+        columns.parent_index[0] = -1;
+        columns.parent_index[1] = 0;
+        columns.parent_index[2] = 0;
+        columns.flags[1] = V2NodeFlags::PSEUDO_BEFORE | V2_NODE_FLAG_BUTTON_TAG;
+        columns.flags[2] = 0;
+        let tree = validate_and_build(
+            &columns.as_columns(),
+            crate::v2_tree::V2TreeOptions {
+                allow_empty: false,
+                allow_forest: false,
+                require_preorder: false,
+                style_count: Some(2),
+            },
+        )
+        .unwrap();
+        let buffers = build_source(&columns, &tree);
+        let source = V2Source {
+            columns: &columns,
+            buffers: &buffers,
+        };
+        assert_eq!(source.tag(0), "");
+        assert_eq!(source.tag_flags(0), 0);
+        assert_eq!(source.tag(1), "", "pseudo kind rows never get button tag");
+        assert_eq!(source.tag_flags(1), 0);
+        assert_eq!(source.tag(2), "");
+        assert_eq!(source.tag_flags(2), 0, "unflagged row stays zero");
+    }
+}
 
 #[cfg(all(test, feature = "hooks-v1"))]
 mod m462_extras_driver_tests {

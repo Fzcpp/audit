@@ -665,6 +665,24 @@ const UA_DEFAULT_RULES: &[UaRule] = &[
         selector: "button, input, select, textarea",
         decls: &[("display", "inline-block")],
     },
+    UaRule {
+        selector: "button",
+        decls: &[
+            ("box-sizing", "border-box"),
+            ("padding-top", "1px"),
+            ("padding-right", "6px"),
+            ("padding-bottom", "1px"),
+            ("padding-left", "6px"),
+            ("border-top-width", "2px"),
+            ("border-right-width", "2px"),
+            ("border-bottom-width", "2px"),
+            ("border-left-width", "2px"),
+            ("border-top-style", "solid"),
+            ("border-right-style", "solid"),
+            ("border-bottom-style", "solid"),
+            ("border-left-style", "solid"),
+        ],
+    },
     UaRule { selector: "table", decls: &[("display", "table")] },
     UaRule { selector: "caption", decls: &[("display", "table-caption")] },
     UaRule { selector: "colgroup", decls: &[("display", "table-column-group")] },
@@ -3414,6 +3432,112 @@ mod tests {
             w.extend_from_slice(r);
         }
         decode_apr1(&w).expect("decode test rules")
+    }
+
+    fn tag_rule(selector: &str, decls: &[(&str, &str)], order: f64) -> Vec<u8> {
+        let mut w = Vec::new();
+        w.push(1);
+        enc_spec(&mut w, [0, 0, 1]);
+        enc_str(&mut w, selector);
+        w.extend_from_slice(&1u32.to_le_bytes());
+        w.push(2);
+        enc_spec(&mut w, [0, 0, 1]);
+        w.push(0);
+        w.extend_from_slice(&1u32.to_le_bytes());
+        w.push(3);
+        enc_spec(&mut w, [0, 0, 1]);
+        w.push(0);
+        w.extend_from_slice(&1u32.to_le_bytes());
+        w.push(4);
+        enc_spec(&mut w, [0, 0, 1]);
+        enc_str(&mut w, selector);
+        w.extend_from_slice(&0u32.to_le_bytes());
+        w.extend_from_slice(&(decls.len() as u32).to_le_bytes());
+        for (prop, value) in decls {
+            enc_str(&mut w, prop);
+            enc_str(&mut w, value);
+            w.push(0);
+        }
+        w.push(0);
+        enc_spec(&mut w, [0, 0, 1]);
+        w.extend_from_slice(&order.to_le_bytes());
+        w.push(0);
+        w.push(0);
+        w.push(0);
+        w
+    }
+
+    #[test]
+    fn m860_button_ua_defaults_and_author_cascade() {
+        let rules = table(&[
+            class_rule(
+                "fuzzbtn",
+                &[
+                    ("display", "block"),
+                    ("margin-top", "0px"),
+                    ("margin-left", "0px"),
+                    ("padding-top", "0px"),
+                    ("padding-left", "0px"),
+                    ("border-top-width", "0px"),
+                    ("border-top-style", "none"),
+                    ("font-size", "12px"),
+                    ("line-height", "16px"),
+                ],
+                0.0,
+            ),
+            class_rule(
+                "pure-ua",
+                &[
+                    ("display", "inline-block"),
+                    ("font-size", "12px"),
+                    ("line-height", "16px"),
+                ],
+                1.0,
+            ),
+        ]);
+        let tree_bytes = encode_tree_for_test(
+            800.0,
+            600.0,
+            16.0,
+            &[
+                (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "wrap", vec![], vec![]),
+                (1, KIND_ELEMENT, 0, 0, "BUTTON", "", "", vec![], vec![]),
+                (1, KIND_ELEMENT, 0, 0, "BUTTON", "", "pure-ua", vec![], vec![]),
+                (1, KIND_ELEMENT, 0, 0, "BUTTON", "", "fuzzbtn", vec![], vec![]),
+                (1, KIND_ELEMENT, 0, 0, "INPUT", "", "", vec![], vec![]),
+            ],
+        );
+        let tree = decode_tree(&tree_bytes).unwrap();
+        let out = resolve_all(&rules, &tree);
+        assert_eq!(out.errors, vec![0, 0, 0, 0, 0, 0], "all rows resolve without errors");
+
+        let fuzz = &out.records[4];
+        assert_eq!(fuzz[W_DISPLAY], 2, "author display:block beats UA inline-block (STYLE_V2_ENUM display block = 2)");
+        assert_eq!(fuzz[W_BOX_SIZING], 2, "button UA box-sizing border-box (STYLE_V2_ENUM.boxSizing border-box = 2)");
+        assert_eq!(fuzz[W_WIDTH_UNIT], 7, "width stays auto keyword (STYLE_V2_UNIT.autoKeyword = 7)");
+        assert_eq!(f32::from_bits(fuzz[W_WIDTH_VALUE]), 0.0);
+        assert_eq!(f32::from_bits(fuzz[W_PADDING_TOP_VALUE]), 0.0, "author padding-top:0 overrides UA");
+        assert_eq!(f32::from_bits(fuzz[W_PADDING_LEFT_VALUE]), 0.0, "author padding-left:0 overrides UA");
+        assert_eq!(f32::from_bits(fuzz[W_PADDING_RIGHT_VALUE]), 6.0, "UA padding-right 6px survives");
+        assert_eq!(f32::from_bits(fuzz[W_PADDING_BOTTOM_VALUE]), 1.0, "UA padding-bottom 1px survives");
+        assert_eq!(f32::from_bits(fuzz[W_BORDER_TOP_WIDTH_VALUE]), 0.0, "author border-top-width:0 overrides UA");
+        assert_eq!(f32::from_bits(fuzz[W_BORDER_RIGHT_WIDTH_VALUE]), 2.0, "UA border-right 2px");
+        assert_eq!(f32::from_bits(fuzz[W_BORDER_BOTTOM_WIDTH_VALUE]), 2.0, "UA border-bottom 2px");
+        assert_eq!(f32::from_bits(fuzz[W_BORDER_LEFT_WIDTH_VALUE]), 2.0, "UA border-left 2px");
+
+        let pure = &out.records[2];
+        assert_eq!(pure[W_DISPLAY], 4, "pure button UA display inline-block");
+        assert_eq!(pure[W_BOX_SIZING], 2);
+        assert_eq!(f32::from_bits(pure[W_PADDING_LEFT_VALUE]), 6.0, "pure UA padding-left 6px");
+        assert_eq!(f32::from_bits(pure[W_PADDING_RIGHT_VALUE]), 6.0, "pure UA padding-right 6px");
+        assert_eq!(f32::from_bits(pure[W_BORDER_TOP_WIDTH_VALUE]), 2.0, "pure UA border-top 2px");
+        assert_eq!(f32::from_bits(pure[W_BORDER_LEFT_WIDTH_VALUE]), 2.0, "pure UA border-left 2px");
+
+        let input = &out.records[5];
+        assert_eq!(input[W_BOX_SIZING], 1, "input stays content-box (button-only UA rule)");
+        assert_eq!(f32::from_bits(input[W_PADDING_RIGHT_VALUE]), 0.0, "input has no button UA padding");
+        assert_eq!(f32::from_bits(input[W_BORDER_RIGHT_WIDTH_VALUE]), 0.0, "input has no button UA border");
     }
 
     #[test]
