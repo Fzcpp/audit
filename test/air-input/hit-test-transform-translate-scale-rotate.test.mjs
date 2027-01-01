@@ -1,29 +1,34 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
-
-import { hitTestDocument } from '../../src/air-input/hit-test.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-
 import { readFileSync } from 'node:fs';
+
+import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 
-const coreInstance = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)))),
-  {},
-);
-const coreAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const CORE = loadCoreWasm({
+  bytes: readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
+  abi: 5,
+});
+const hitCoreAdapter = createHitCoreAdapter({ core: CORE });
+const inlineCoreAdapter = createInlineCoreAdapter({
+  exports: CORE.exports,
+  memory: CORE.memory,
+});
 const previousInlineProvider = getInlineCoreAdapterProvider();
 
 before(() => {
-  setInlineCoreAdapterProvider(coreAdapter);
+  setInlineCoreAdapterProvider(inlineCoreAdapter);
 });
 
 after(() => {
   setInlineCoreAdapterProvider(previousInlineProvider);
+  hitCoreAdapter.dispose();
 });
 
 function makeScene() {
@@ -47,7 +52,7 @@ function makeScene() {
       return node;
     },
     hit(x, y, extra = {}) {
-      return hitTestDocument({
+      return hitCoreAdapter.hitTestDocument({
         doc: d,
         x,
         y,
@@ -112,14 +117,14 @@ test('M1071 box-carried transform also works with no style object and explicit g
   d.body.innerHTML = '<button id="hoverBtn"></button>';
   const btn = d.getElementById('hoverBtn');
   btn.style.transform = 'translateY(-2px)';
-  const hit = hitTestDocument({
+  const hit = hitCoreAdapter.hitTestDocument({
     doc: d,
     x: 30,
     y: 18.5,
     getLayoutOf: () => ({ x: 20, y: 20, width: 60, height: 20 }),
   });
   assert.equal(hit?.target?.id, 'hoverBtn', 'hover translateY(-2px) shifts top edge to 18');
-  const miss = hitTestDocument({
+  const miss = hitCoreAdapter.hitTestDocument({
     doc: d,
     x: 30,
     y: 38.5,

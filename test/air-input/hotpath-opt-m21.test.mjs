@@ -1,35 +1,39 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
-import { hitTestDocument, readStyleInfo } from '../../src/air-input/hit-test.mjs';
+import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
 import {
   collectTabOrder, documentToLocalPoint, intersectRects, inverseTransformPoint,
   isActivatableElement, isFocusableElement, localToDocumentPoint, localToScreenPoint,
   multiplyTransforms, normalizeRect, offsetPointOf, screenToLocalPoint,
 } from '../../src/air-input/index.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import { DISPLAY } from '../../src/air-contracts/style-contract.mjs';
-
-import { readFileSync } from 'node:fs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 
-const coreInstance = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)))),
-  {},
-);
-const coreAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const CORE = loadCoreWasm({
+  bytes: readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
+  abi: 5,
+});
+const hitCoreAdapter = createHitCoreAdapter({ core: CORE });
+const inlineCoreAdapter = createInlineCoreAdapter({
+  exports: CORE.exports,
+  memory: CORE.memory,
+});
 const previousInlineProvider = getInlineCoreAdapterProvider();
 
 before(() => {
-  setInlineCoreAdapterProvider(coreAdapter);
+  setInlineCoreAdapterProvider(inlineCoreAdapter);
 });
 
 after(() => {
   setInlineCoreAdapterProvider(previousInlineProvider);
+  hitCoreAdapter.dispose();
 });
 
 function makeScene() {
@@ -43,7 +47,7 @@ function makeScene() {
       return node;
     },
     hit(x, y, extra = {}) {
-      return hitTestDocument({
+      return hitCoreAdapter.hitTestDocument({
         doc: d,
         x,
         y,
@@ -59,78 +63,6 @@ function assertPointClose(actual, expected, eps = 1e-9) {
   assert.ok(Math.abs(actual.x - expected.x) <= eps, `x: ${actual.x} vs ${expected.x}`);
   assert.ok(Math.abs(actual.y - expected.y) <= eps, `y: ${actual.y} vs ${expected.y}`);
 }
-
-// --- readStyleInfo: overflow 双轴一次读取的取值矩阵与原口径一致 ---
-
-test('M21 readStyleInfo overflow clips: shorthand/longhand/kebab/double-value matrix', () => {
-  const clips = (style) => {
-    const info = readStyleInfo(style);
-    return [info.overflowClipX, info.overflowClipY];
-  };
-  assert.deepEqual(clips({}), [false, false]);
-  assert.deepEqual(clips({ overflow: 'hidden' }), [true, true]);
-  assert.deepEqual(clips({ overflow: 'visible' }), [false, false]);
-  assert.deepEqual(clips({ overflow: 'hidden visible' }), [true, true], 'shorthand token scan (legacy per-axis fallback)');
-  assert.deepEqual(clips({ overflowX: 'hidden' }), [true, false]);
-  assert.deepEqual(clips({ overflowY: 'scroll' }), [false, true]);
-  assert.deepEqual(clips({ overflowX: 'visible', overflow: 'hidden' }), [false, true], 'explicit longhand wins its axis');
-  assert.deepEqual(clips({ overflowX: '', overflow: 'auto' }), [true, true], 'empty longhand falls back to shorthand');
-  assert.deepEqual(clips({ 'overflow-x': 'clip' }), [true, false]);
-  assert.deepEqual(clips({ overflowX: 'HIDDEN ' }), [true, false]);
-  assert.deepEqual(clips({ overflowX: 'bogus' }), [false, false]);
-  assert.deepEqual(clips({ overflow: 1 }), [true, true], 'numeric enum overflow slot');
-});
-
-test('M21 readStyleInfo overflow reads shorthand once when both axes undeclared', () => {
-  let overflowReads = 0;
-  const style = {
-    overflowX: '',
-    overflowY: '',
-    get overflow() { overflowReads += 1; return 'hidden'; },
-  };
-  const info = readStyleInfo(style);
-  assert.equal(info.overflowClipX, true);
-  assert.equal(info.overflowClipY, true);
-  assert.equal(overflowReads, 1, 'shorthand getter read once for both axes');
-});
-
-test('M21 readStyleInfo display/zIndex fast paths keep legacy semantics', () => {
-  assert.equal(readStyleInfo({ display: ' NONE ' }).displayNone, true);
-  assert.equal(readStyleInfo({ display: 'nonex' }).displayNone, false);
-  assert.equal(readStyleInfo({ display: 'non' }).displayNone, false);
-  // flex keyword display still applies zIndex on statically positioned items.
-  assert.equal(readStyleInfo({ display: 'flex', position: 'static', zIndex: 5 }).effectiveZ, 5);
-  assert.equal(readStyleInfo({ display: 'block', position: 'static', zIndex: 5 }).effectiveZ, 0);
-  assert.equal(readStyleInfo({ position: 'static', zIndex: 5 }).effectiveZ, 0);
-  assert.equal(readStyleInfo({ zIndex: 5 }).effectiveZ, 5, 'missing position field keeps legacy behaviour');
-  // transform 恒等不形成层叠上下文，非恒等形成（字符串与数组两路）。
-  assert.equal(readStyleInfo({ transform: 'matrix(1, 0, 0, 1, 0, 0)' }).stackingContext, false);
-  assert.equal(readStyleInfo({ transform: 'scale(2)' }).stackingContext, true);
-  assert.equal(readStyleInfo({ transform: [1, 0, 0, 1, 0, 0] }).stackingContext, false);
-  assert.equal(readStyleInfo({ transform: [2, 0, 0, 2, 0, 0] }).stackingContext, true);
-  assert.equal(readStyleInfo({ transform: 'none' }).stackingContext, false);
-  assert.equal(readStyleInfo({ transform: ' NONE ' }).stackingContext, false);
-});
-
-// P2-1 回归（review-m21-input r1）：plain-object 样式携带数值 DISPLAY 枚举时，
-// 基线口径从不把数值枚举算作 flex/grid 项（`lowerString(数值)===null`），故
-// static+zIndex 的 effectiveZ 必须为 0；仅字符串关键字与 isFlexItem/isGridItem
-// 标志才豁免。数值 DISPLAY.NONE 仍按旧口径判 displayNone（对照，勿误伤）。
-test('M21 readStyleInfo numeric DISPLAY enum does not count as flex/grid item (base parity)', () => {
-  for (const display of [DISPLAY.FLEX, DISPLAY.INLINE_FLEX, DISPLAY.GRID, DISPLAY.INLINE_GRID]) {
-    const info = readStyleInfo({ display, position: 'static', zIndex: 5 });
-    assert.equal(info.effectiveZ, 0, `numeric display ${display} with static must ignore zIndex`);
-    assert.equal(info.stackingContext, false, `numeric display ${display} must not form stacking context via zIndex`);
-  }
-  // String keyword keeps applying zIndex (fast path unchanged).
-  assert.equal(readStyleInfo({ display: 'flex', position: 'static', zIndex: 5 }).effectiveZ, 5);
-  assert.equal(readStyleInfo({ display: ' FLEX ', position: 'static', zIndex: 5 }).effectiveZ, 5);
-  assert.equal(readStyleInfo({ isFlexItem: true, display: 'block', position: 'static', zIndex: 5 }).effectiveZ, 5);
-  // Numeric enum neighbours keep legacy behaviour on this path.
-  assert.equal(readStyleInfo({ display: DISPLAY.NONE }).displayNone, true, 'numeric DISPLAY.NONE still honoured');
-  assert.equal(readStyleInfo({ display: DISPLAY.BLOCK, position: 'static', zIndex: 5 }).effectiveZ, 0);
-  assert.equal(readStyleInfo({ display: DISPLAY.FLEX, zIndex: 5 }).effectiveZ, 5, 'missing position field keeps legacy behaviour');
-});
 
 // --- hit-test: overflow 裁剪 + 定位祖先矩形只变换一次的等价场景 ---
 

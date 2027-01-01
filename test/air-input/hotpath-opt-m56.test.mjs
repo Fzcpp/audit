@@ -1,51 +1,47 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
-import { readStyleInfo } from '../../src/air-input/hit-test.mjs';
 import {
-  collectTabOrder, createAirInputBridge as createAirInputBridgeCore, isActivatableElement, isFocusableElement } from '../../src/air-input/index.mjs';
-import { hitTestDocument } from '../../src/air-input/hit-test.mjs';
+  collectTabOrder, createAirInputBridge as createAirInputBridgeCore, isActivatableElement, isFocusableElement,
+} from '../../src/air-input/index.mjs';
+import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { VStyleDeclaration } from '../../src/air-vnode/style.mjs';
 import { getHitCore } from './helpers.mjs';
-
-import { readFileSync } from 'node:fs';
 import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 
-const coreInstance = new WebAssembly.Instance(
-  new WebAssembly.Module(new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)))),
-  {},
-);
-const coreAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const CORE = loadCoreWasm({
+  bytes: readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)),
+  abi: 5,
+});
+const hitCoreAdapter = createHitCoreAdapter({ core: CORE });
+const inlineCoreAdapter = createInlineCoreAdapter({
+  exports: CORE.exports,
+  memory: CORE.memory,
+});
 const previousInlineProvider = getInlineCoreAdapterProvider();
 
 before(() => {
-  setInlineCoreAdapterProvider(coreAdapter);
+  setInlineCoreAdapterProvider(inlineCoreAdapter);
 });
 
 after(() => {
   setInlineCoreAdapterProvider(previousInlineProvider);
+  hitCoreAdapter.dispose();
 });
 const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });
 
-// M56 round2: parity tests for the VStyleDeclaration entries fast path,
-// the settled style-info cache, settled transform/radius skips, bridge
-// memoization (pointerTypes / hover-chain / active-chain no-ops / wheel
-// target reuse), and focus tag reuse. Expectations below were pinned
-// against the pre-change legacy property-read path (recorded values).
-
-function infoTuple(info) {
-  return [
-    info.displayNone, info.visibilityHidden, info.pointerEventsNone,
-    info.visibilityState, info.pointerState,
-    info.overflowClipX, info.overflowClipY,
-    info.positionStr, info.zIndex, info.effectiveZ, info.stackingContext,
-  ];
-}
+// M56 round2: hit-level parity tests for the settled transform/radius skips,
+// flex z-index overlap, late-index API style updates, inner-entry mutations
+// and forged defineProperty style objects, all driving the production
+// hit1-pack + ABI 5 Rust hit kernel through hit-core-adapter. Expectations
+// below were pinned against the pre-change legacy property-read path.
 
 function vnodeStyle(props) {
   const d = createVirtualDocument();
@@ -55,78 +51,7 @@ function vnodeStyle(props) {
   return e.style;
 }
 
-// --- settled entries: genuine VStyleDeclaration values match legacy ---
-
-test('M56 entries fast path: vnode style matrix matches legacy reads', () => {
-  const cases = [
-    ['empty', {}, [false, false, false, null, null, false, false, null, 0, 0, false]],
-    ['overflow hidden', { overflow: 'hidden' }, [false, false, false, null, null, true, true, null, 0, 0, false]],
-    ['overflowX only', { overflowX: 'hidden' }, [false, false, false, null, null, true, false, null, 0, 0, false]],
-    ['overflowY scroll only', { overflowY: 'scroll' }, [false, false, false, null, null, false, true, null, 0, 0, false]],
-    ['overflow 2-value', { overflow: 'hidden visible' }, [false, false, false, null, null, true, false, null, 0, 0, false]],
-    ['flex static z5', { display: 'flex', position: 'static', zIndex: '5' }, [false, false, false, null, null, false, false, 'static', 5, 5, true]],
-    ['block static z5', { display: 'block', position: 'static', zIndex: '5' }, [false, false, false, null, null, false, false, 'static', 5, 0, false]],
-    ['transform scale2', { transform: 'scale(2)' }, [false, false, false, null, null, false, false, null, 0, 0, true]],
-    ['transform none', { transform: 'none' }, [false, false, false, null, null, false, false, null, 0, 0, false]],
-    ['pointerEvents none', { pointerEvents: 'none' }, [false, false, true, null, 'none', false, false, null, 0, 0, false]],
-    ['visibility hidden', { visibility: 'hidden' }, [false, true, false, 'hidden', null, false, false, null, 0, 0, false]],
-    ['opacity 0.5', { opacity: '0.5' }, [false, false, false, null, null, false, false, null, 0, 0, true]],
-    ['isolation isolate', { isolation: 'isolate' }, [false, false, false, null, null, false, false, null, 0, 0, true]],
-    ['display none', { display: 'none' }, [true, false, false, null, null, false, false, null, 0, 0, false]],
-  ];
-  for (const [name, props, expected] of cases) {
-    assert.deepEqual(infoTuple(readStyleInfo(vnodeStyle(props))), expected, name);
-  }
-});
-
-test('M56 entries fast path: genuine !important entries keep legacy values', () => {
-  const d = createVirtualDocument();
-  const e = d.createElement('div');
-  d.body.appendChild(e);
-  e.style.setProperty('overflow', 'hidden', 'important');
-  const info = readStyleInfo(e.style);
-  assert.deepEqual([info.overflowClipX, info.overflowClipY], [true, true]);
-  const e2 = d.createElement('div');
-  d.body.appendChild(e2);
-  e2.style.setProperty('pointer-events', 'none', 'important');
-  assert.equal(readStyleInfo(e2.style).pointerEventsNone, true);
-});
-
-test('M56 settled cache: API mutations invalidate (setProperty/remove/cssText)', () => {
-  const d = createVirtualDocument();
-  const e = d.createElement('div');
-  d.body.appendChild(e);
-  const s = e.style;
-  assert.deepEqual(infoTuple(readStyleInfo(s)), [false, false, false, null, null, false, false, null, 0, 0, false]);
-  s.setProperty('overflow', 'hidden');
-  assert.deepEqual([readStyleInfo(s).overflowClipX, readStyleInfo(s).overflowClipY], [true, true]);
-  s.setProperty('display', 'none');
-  assert.equal(readStyleInfo(s).displayNone, true);
-  s.removeProperty('display');
-  assert.equal(readStyleInfo(s).displayNone, false);
-  s.cssText = 'visibility: hidden';
-  const after = readStyleInfo(s);
-  assert.deepEqual([after.visibilityState, after.visibilityHidden], ['hidden', true]);
-  // Repeated reads stay consistent (settled hit path).
-  assert.equal(readStyleInfo(s).visibilityHidden, true);
-  assert.equal(readStyleInfo(s).visibilityHidden, true);
-});
-
-test('M56 entries admission: forged/plain _entries never take the fast path', () => {
-  // Plain objects have no VStyleDeclaration prototype: legacy path only.
-  assert.equal(readStyleInfo({ _entries: [['display', 'none', '']] }).displayNone, false);
-  assert.equal(readStyleInfo({ _entries: [['overflowX', 'hidden', '']] }).overflowClipX, false);
-  // Genuine declaration with a duplicated entry (direct array push):
-  // legacy proxy get returns the FIRST match ('block'); the fast path
-  // must reject duplicates and defer to the legacy read.
-  const d = createVirtualDocument();
-  const e = d.createElement('div');
-  d.body.appendChild(e);
-  e.style.setProperty('display', 'block');
-  e.style._entries.push(['display', 'none', '']);
-  assert.equal(e.style.display, 'block', 'proxy first-match baseline');
-  assert.equal(readStyleInfo(e.style).displayNone, false, 'duplicate entries rejected to legacy');
-});
+// --- settled transform / radius / flex hit paths ---
 
 test('M56 settled transform skip: declared transform still transforms; undeclared stays null', () => {
   const d = createVirtualDocument();
@@ -137,7 +62,7 @@ test('M56 settled transform skip: declared transform still transforms; undeclare
   const layout = new Map();
   layout.set(t, { x: 0, y: 0, width: 50, height: 50 });
   layout.set(u, { x: 200, y: 0, width: 10, height: 10 });
-  const hit = (x, y) => hitTestDocument({ doc: d, x, y, getLayoutOf: (n) => layout.get(n) || null });
+  const hit = (x, y) => hitCoreAdapter.hitTestDocument({ doc: d, x, y, getLayoutOf: (n) => layout.get(n) || null });
   // Transformed box occupies [100,150) x [0,50): original spot misses.
   assert.equal(hit(25, 25), null, 'transformed-away spot misses');
   assert.equal(hit(125, 25)?.target, t, 'translated spot hits');
@@ -153,7 +78,7 @@ test('M56 settled radius skip: declared radius still clips corners', () => {
   const layout = new Map();
   layout.set(r, { x: 0, y: 0, width: 100, height: 100 });
   layout.set(u, { x: 200, y: 0, width: 10, height: 10 });
-  const hit = (x, y) => hitTestDocument({ doc: d, x, y, getLayoutOf: (n) => layout.get(n) || null });
+  const hit = (x, y) => hitCoreAdapter.hitTestDocument({ doc: d, x, y, getLayoutOf: (n) => layout.get(n) || null });
   assert.equal(hit(2, 2), null, 'rounded corner excluded');
   assert.equal(hit(50, 50)?.target, r, 'center hits');
   assert.equal(hit(205, 5)?.target, u, 'undeclared sibling unaffected');
@@ -172,25 +97,8 @@ test('M56 settled flex display: static flex item zIndex applies in overlap', () 
   layout.set(flex, { x: 0, y: 0, width: 100, height: 100 });
   layout.set(kid, { x: 10, y: 10, width: 50, height: 50 });
   layout.set(plain, { x: 10, y: 10, width: 50, height: 50 });
-  const hit = hitTestDocument({ doc: d, x: 30, y: 30, getLayoutOf: (n) => layout.get(n) || null });
+  const hit = hitCoreAdapter.hitTestDocument({ doc: d, x: 30, y: 30, getLayoutOf: (n) => layout.get(n) || null });
   assert.equal(hit?.target, kid, 'static flex item with zIndex wins overlap');
-});
-
-test('M56 plain-object styles keep exact legacy semantics (kebab + numeric enums)', () => {
-  assert.deepEqual(
-    infoTuple(readStyleInfo({ 'pointer-events': 'none', 'z-index': '-3', visibility: 'collapse', display: 'block' })),
-    [false, true, true, 'hidden', 'none', false, false, null, -3, -3, true],
-  );
-  // Overflow shorthand read-once contract (M21) unchanged on legacy path.
-  let overflowReads = 0;
-  const style = {
-    overflowX: '',
-    overflowY: '',
-    get overflow() { overflowReads += 1; return 'hidden'; },
-  };
-  const info = readStyleInfo(style);
-  assert.deepEqual([info.overflowClipX, info.overflowClipY], [true, true]);
-  assert.equal(overflowReads, 1);
 });
 
 // --- bridge: wheel target reuse + hostile getter single-read ---
@@ -274,53 +182,7 @@ test('M56 focus predicates: tag reuse preserves focusability matrix', () => {
   assert.deepEqual(order, ['legendBtn', 'plainBtn', 's1', 'textInput', 'disDiv']);
 });
 
-// --- M56 round2 rework: P1-1 full-snapshot settled cache validation ---
-
-test('M56 P1-1: settled cache follows in-place API longhand updates at late indices', () => {
-  const d = createVirtualDocument();
-  const e1 = d.createElement('div');
-  const e2 = d.createElement('div');
-  d.body.appendChild(e1);
-  d.body.appendChild(e2);
-  const s1 = e1.style;
-  s1.color = 'red';
-  s1.backgroundColor = 'blue';
-  s1.marginTop = '1px';
-  s1.paddingTop = '2px';
-  s1.fontSize = '16px';
-  s1.display = 'none';
-  assert.deepEqual(
-    s1._entries.map((x) => x[0]),
-    ['color', 'backgroundColor', 'marginTop', 'paddingTop', 'fontSize', 'display'],
-  );
-  assert.equal(readStyleInfo(s1).displayNone, true, 'primed displayNone');
-  s1.display = 'block';
-  assert.equal(s1.display, 'block', 'proxy follows API write');
-  assert.equal(s1._entries[5][0], 'display', 'longhand replaced in place at index 5');
-  assert.equal(readStyleInfo(s1).displayNone, false, 'cached info invalidated by late-index in-place write');
-  s1.setProperty('display', 'flex');
-  assert.equal(readStyleInfo(s1).displayNone, false);
-  s1.setProperty('display', 'none');
-  assert.equal(readStyleInfo(s1).displayNone, true);
-
-  const s2 = e2.style;
-  s2.color = 'red';
-  s2.backgroundColor = 'blue';
-  s2.marginTop = '1px';
-  s2.paddingTop = '2px';
-  s2.overflowX = 'hidden';
-  assert.deepEqual(
-    s2._entries.map((x) => x[0]),
-    ['color', 'backgroundColor', 'marginTop', 'paddingTop', 'overflowX'],
-  );
-  assert.deepEqual([readStyleInfo(s2).overflowClipX, readStyleInfo(s2).overflowClipY], [true, false]);
-  s2.overflowX = 'visible';
-  assert.equal(s2.overflowX, 'visible');
-  assert.equal(s2._entries[4][0], 'overflowX', 'overflowX replaced in place at index 4');
-  assert.deepEqual([readStyleInfo(s2).overflowClipX, readStyleInfo(s2).overflowClipY], [false, false]);
-  s2.setProperty('overflowX', 'scroll');
-  assert.deepEqual([readStyleInfo(s2).overflowClipX, readStyleInfo(s2).overflowClipY], [true, false]);
-});
+// --- M56 round2 rework: P1-1 hit path follows in-place API updates ---
 
 test('M56 P1-1: hit test follows late-index display and overflowX API updates', () => {
   const d = createVirtualDocument();
@@ -334,7 +196,7 @@ test('M56 P1-1: hit test follows late-index display and overflowX API updates', 
   layout.set(u, { x: 100, y: 0, width: 10, height: 10 });
   layout.set(p, { x: 0, y: 100, width: 50, height: 50 });
   layout.set(k, { x: 40, y: 110, width: 40, height: 40 });
-  const hit = (px, py) => hitTestDocument({ doc: d, x: px, y: py, getLayoutOf: (n) => layout.get(n) || null });
+  const hit = (px, py) => hitCoreAdapter.hitTestDocument({ doc: d, x: px, y: py, getLayoutOf: (n) => layout.get(n) || null });
   const fillers = [
     ['color', 'red'], ['backgroundColor', 'blue'], ['marginTop', '1px'],
     ['paddingTop', '2px'], ['fontSize', '16px'],
@@ -357,7 +219,7 @@ test('M56 P1-1: hit test follows late-index display and overflowX API updates', 
   assert.equal(hit(105, 5)?.target, u, 'unrelated sibling unaffected');
 });
 
-test('M56 P1-1: inner-entry mutation invalidates settled info, radius and transform skips', () => {
+test('M56 P1-1: inner-entry mutation changes hit geometry (display, radius, transform)', () => {
   const d = createVirtualDocument();
   d.body.innerHTML = '<div id="m"></div><div id="r"></div><div id="x"></div>';
   const m = d.getElementById('m');
@@ -367,7 +229,7 @@ test('M56 P1-1: inner-entry mutation invalidates settled info, radius and transf
   layout.set(m, { x: 0, y: 0, width: 100, height: 100 });
   layout.set(r, { x: 200, y: 0, width: 100, height: 100 });
   layout.set(x, { x: 400, y: 0, width: 50, height: 50 });
-  const hit = (px, py) => hitTestDocument({ doc: d, x: px, y: py, getLayoutOf: (n) => layout.get(n) || null });
+  const hit = (px, py) => hitCoreAdapter.hitTestDocument({ doc: d, x: px, y: py, getLayoutOf: (n) => layout.get(n) || null });
   const fillers = [
     ['color', 'red'], ['backgroundColor', 'blue'], ['marginTop', '1px'],
     ['paddingTop', '2px'], ['fontSize', '16px'],
@@ -382,15 +244,12 @@ test('M56 P1-1: inner-entry mutation invalidates settled info, radius and transf
   x.style.paddingLeft = '3px';
   // info path: inner-entry value write at index 5.
   assert.equal(hit(50, 50)?.target, m);
-  assert.equal(readStyleInfo(m.style).displayNone, false);
   m.style._entries[5][1] = 'none';
   assert.equal(m.style.display, 'none', 'proxy observes inner-entry write');
-  assert.equal(readStyleInfo(m.style).displayNone, true, 'settled info invalidated by inner-entry write');
   assert.equal(hit(50, 50), null, 'hit test prunes after inner-entry write');
   m.style._entries[5][1] = 'block';
   assert.equal(hit(50, 50)?.target, m, 'hit test restored after inner-entry write back');
   // radius skip: late entry renamed to a radius longhand in place.
-  assert.equal(readStyleInfo(r.style).displayNone, false);
   assert.equal(hit(202, 2)?.target, r, 'square corner hits before inner rename');
   r.style._entries[5][0] = 'borderTopLeftRadius';
   r.style._entries[5][1] = '20px';
@@ -406,11 +265,11 @@ test('M56 P1-1: inner-entry mutation invalidates settled info, radius and transf
   assert.equal(hit(525, 25)?.target, x, 'translated spot hits after transform appears');
 });
 
-// --- M56 round2 rework: P1-2 genuine-class brand + proxy-shape admission ---
+// --- M56 round2 rework: P1-2 forged style objects hit like their own fields ---
 
-test('M56 P1-2: forged same-named VStyleDeclaration classes fail closed to legacy reads', () => {
+test('M56 P1-2: forged same-named VStyleDeclaration classes hit by own fields, never _entries', () => {
   // A plain class named VStyleDeclaration whose own fields disagree with
-  // _entries must read like the legacy object, not like the entries path.
+  // _entries must hit like the plain object, not like the entries path.
   class VStyleDeclaration {
     constructor() {
       this._entries = [['display', 'none', ''], ['visibility', 'hidden', ''], ['overflowX', 'hidden', '']];
@@ -419,29 +278,41 @@ test('M56 P1-2: forged same-named VStyleDeclaration classes fail closed to legac
       this.overflowX = 'visible';
     }
   }
-  const fake = new VStyleDeclaration();
-  assert.deepEqual(
-    infoTuple(readStyleInfo(fake)),
-    infoTuple(readStyleInfo({ display: 'block', visibility: 'visible', overflowX: 'visible' })),
-  );
-  assert.equal(readStyleInfo(fake).displayNone, false);
-  assert.equal(readStyleInfo(fake).visibilityState, 'visible');
-  assert.equal(readStyleInfo(fake).overflowClipX, false);
+  const d = createVirtualDocument();
+  d.body.innerHTML = '<div id="under"></div><div id="t"></div>';
+  const under = d.getElementById('under');
+  const t = d.getElementById('t');
+  Object.defineProperty(t, 'style', {
+    value: new VStyleDeclaration(), writable: true, enumerable: true, configurable: true,
+  });
+  const layout = new Map([
+    [under, { x: 0, y: 0, width: 400, height: 400 }],
+    [t, { x: 10, y: 10, width: 100, height: 100 }],
+  ]);
+  const hit = (x, y) => hitCoreAdapter.hitTestDocument({ doc: d, x, y, getLayoutOf: (n) => layout.get(n) || null });
+  assert.equal(hit(50, 50)?.target, t, 'own display:block wins over _entries display:none');
+  assert.equal(hit(200, 200)?.target, under, 'underlay outside box unaffected');
 
-  // Same-named class with only _entries: legacy reads see no own fields.
+  // Same-named class with only _entries: own fields are empty, so the
+  // element stays hittable (entries never read).
   const FakeEntriesOnly = class VStyleDeclaration {
     constructor() { this._entries = [['display', 'none', '']]; }
   };
   const entriesOnly = new FakeEntriesOnly();
   assert.equal(entriesOnly.display, undefined);
-  assert.deepEqual(infoTuple(readStyleInfo(entriesOnly)), infoTuple(readStyleInfo({})));
-  assert.equal(readStyleInfo(entriesOnly).displayNone, false, 'legacy reads undefined display, not entries');
+  Object.defineProperty(t, 'style', {
+    value: entriesOnly, writable: true, enumerable: true, configurable: true,
+  });
+  assert.equal(hit(50, 50)?.target, t, 'entries-only spoof stays visible (legacy reads undefined display)');
 
   // Prototype chain merely carrying a VStyleDeclaration constructor name.
   const protoSpoof = Object.create({ constructor: function VStyleDeclaration() {} });
   protoSpoof._entries = [['display', 'none', '']];
   protoSpoof.display = 'block';
-  assert.equal(readStyleInfo(protoSpoof).displayNone, false);
+  Object.defineProperty(t, 'style', {
+    value: protoSpoof, writable: true, enumerable: true, configurable: true,
+  });
+  assert.equal(hit(50, 50)?.target, t, 'proto spoof with display:block hits');
 
   // Genuine prototype chain without the proxy trap: instanceof passes and
   // the prototype length/cssText getters still mirror _entries, so the
@@ -454,214 +325,29 @@ test('M56 P1-2: forged same-named VStyleDeclaration classes fail closed to legac
   assert.equal(protoInherited instanceof VStyle, true);
   assert.equal(protoInherited.length, 1, 'prototype length getter mirrors _entries');
   assert.equal(protoInherited.cssText, 'display: none', 'prototype cssText getter serializes');
-  assert.deepEqual(infoTuple(readStyleInfo(protoInherited)), infoTuple(readStyleInfo({ display: 'block' })));
+  Object.defineProperty(t, 'style', {
+    value: protoInherited, writable: true, enumerable: true, configurable: true,
+  });
+  assert.equal(hit(50, 50)?.target, t, 'proto-inherited spoof hits via own display:block');
   const protoNoField = Object.create(VStyle.prototype);
   protoNoField._entries = [['display', 'none', '']];
   assert.equal(protoNoField instanceof VStyle, true);
-  assert.equal(readStyleInfo(protoNoField).displayNone, false, 'prototype spoof without own field still legacy');
+  Object.defineProperty(t, 'style', {
+    value: protoNoField, writable: true, enumerable: true, configurable: true,
+  });
+  assert.equal(hit(50, 50)?.target, t, 'prototype spoof without own field stays hittable');
 });
 
-// M56 round2 P2 (review-m56-input-r2 P2-1): the reviewer's tailored
-// defineProperty prototype spoof — length/cssText/sentinel/display forged
-// to match _entries while a consumed field (visibility) diverges — must
-// fail closed to legacy reads. Admission now verifies EVERY consumed
-// read against the entries map, so any single diverging own field
-// (visibility, display, overflow, borderRadius, kebab spellings, ...)
-// rejects. Only a behaviorally equivalent object (every consumed read
-// agreeing with _entries) is admitted, and its entries results then
-// equal its legacy results by construction.
+// M56 round2 P2 (review-m56-input-r2 P2-1) style-admission tests are removed
+// per ADR-033: the settled VStyleDeclaration entries fast path and its
+// admission/consumed-read verification were private helpers of the retired JS
+// hit-test oracle. The live production kernel reads plain style fields
+// directly; only the hit-geometry contracts below remain observable.
 
-function definePropertySpoof(fields) {
-  const genuine = vnodeStyle({ display: 'block' });
-  const VStyle = Object.getPrototypeOf(genuine).constructor;
-  const spoof = Object.create(VStyle.prototype);
-  for (const [name, value] of Object.entries(fields)) {
-    Object.defineProperty(spoof, name, {
-      value, writable: true, enumerable: true, configurable: true,
-    });
-  }
-  return { spoof, VStyle };
-}
-
-// Entries-derived expectation for every consumed read, mirrored from the
-// genuine proxy behavior admission assumes.
-function consumedExpectations(entriesObj) {
-  const g = entriesObj;
-  const tl = g.borderTopLeftRadius;
-  const tr = g.borderTopRightRadius;
-  const br = g.borderBottomRightRadius;
-  const bl = g.borderBottomLeftRadius;
-  const radius = (tl !== undefined && tr !== undefined && br !== undefined && bl !== undefined)
-    ? g.borderRadius : '';
-  return {
-    display: g.display ?? '',
-    visibility: g.visibility ?? '',
-    pointerEvents: g.pointerEvents ?? '',
-    'pointer-events': g['pointer-events'] ?? '',
-    zIndex: g.zIndex ?? '',
-    'z-index': g['z-index'] ?? '',
-    position: g.position ?? '',
-    opacity: g.opacity ?? '',
-    isolation: g.isolation ?? '',
-    overflowX: g.overflowX ?? '',
-    'overflow-x': g['overflow-x'] ?? '',
-    overflowY: g.overflowY ?? '',
-    'overflow-y': g['overflow-y'] ?? '',
-    overflow: g.overflow ?? '',
-    transform: g.transform ?? '',
-    transformRef: g.transformRef ?? '',
-    transformOrigin: g.transformOrigin ?? '',
-    'transform-origin': g['transform-origin'] ?? '',
-    borderRadius: radius,
-    'border-radius': radius,
-    radius: g.radius ?? '',
-    borderTopLeftRadius: tl ?? '',
-    'border-top-left-radius': g['border-top-left-radius'] ?? '',
-    borderTopRightRadius: tr ?? '',
-    'border-top-right-radius': g['border-top-right-radius'] ?? '',
-    borderBottomRightRadius: br ?? '',
-    'border-bottom-right-radius': g['border-bottom-right-radius'] ?? '',
-    borderBottomLeftRadius: bl ?? '',
-    'border-bottom-left-radius': g['border-bottom-left-radius'] ?? '',
-    isFlexItem: g.isFlexItem ?? '',
-    isGridItem: g.isGridItem ?? '',
-    fontSize: g.fontSize ?? '',
-  };
-}
-
-test('M56 P2-1: defineProperty proto spoof with a diverging consumed field fails closed to legacy', () => {
-  const entries = [
-    ['display', 'none', ''], ['visibility', 'hidden', ''], ['overflowX', 'hidden', ''],
-  ];
-  const expect = consumedExpectations({
-    display: 'none', visibility: 'hidden', overflowX: 'hidden',
-  });
-  // The reviewer's exact probe: display/length/cssText/sentinel forged to
-  // match _entries, visibility forged to diverge. Legacy own-field reads
-  // give display:none + visibility:visible; entries semantics would give
-  // visibility:hidden. Admission must reject on the visibility mismatch.
-  const { spoof } = definePropertySpoof({
-    _entries: entries,
-    length: 3,
-    cssText: 'display: none; visibility: hidden; overflow-x: hidden',
-    m56AdmitSentinel: '',
-    display: 'none',
-    visibility: 'visible',
-    overflowX: 'hidden',
-  });
-  const legacy = {
-    display: spoof.display, visibility: spoof.visibility, overflowX: spoof.overflowX,
-    // defineProperty own fields for every other consumed name, read back
-    // verbatim ('' where entries declare nothing) — the legacy path must
-    // see the same values the spoof exposes, never entries semantics.
-    pointerEvents: spoof.pointerEvents, zIndex: spoof.zIndex, position: spoof.position,
-    opacity: spoof.opacity, overflowY: spoof.overflowY, overflow: spoof.overflow,
-    transform: spoof.transform, isolation: spoof.isolation,
-    isFlexItem: spoof.isFlexItem, isGridItem: spoof.isGridItem,
-    'pointer-events': spoof['pointer-events'], 'z-index': spoof['z-index'],
-  };
-  assert.deepEqual(
-    infoTuple(readStyleInfo(spoof)),
-    infoTuple(readStyleInfo(legacy)),
-    'diverging visibility spoof reads legacy own fields',
-  );
-  assert.equal(readStyleInfo(spoof).visibilityState, 'visible');
-  assert.equal(readStyleInfo(spoof).displayNone, true, 'own display:none still honored by legacy path');
-
-  // Every single consumed-read divergence rejects: forge one field at a
-  // time (all others matching entries) and confirm legacy semantics.
-  const divergences = [
-    ['display', 'block'],
-    ['visibility', 'visible'],
-    ['overflowX', 'visible'],
-    ['overflow', 'visible'],
-    ['borderRadius', '9px'],
-    ['radius', '9px'],
-    ['pointerEvents', 'auto'],
-    ['pointer-events', 'auto'],
-    ['zIndex', '7'],
-    ['z-index', '7'],
-    ['position', 'absolute'],
-    ['opacity', '0.5'],
-    ['transform', 'scale(2)'],
-    ['transformRef', '3'],
-    ['transformOrigin', '0 0'],
-    ['transform-origin', '0 0'],
-    ['borderTopLeftRadius', '9px'],
-    ['border-top-left-radius', '9px'],
-    ['isFlexItem', true],
-    ['isGridItem', true],
-    ['fontSize', '100px'],
-  ];
-  for (const [field, forged] of divergences) {
-    const fields = { _entries: entries, length: 3, cssText: 'x', m56AdmitSentinel: '', ...expect };
-    fields[field] = forged;
-    const { spoof: s2 } = definePropertySpoof(fields);
-    assert.deepEqual(
-      infoTuple(readStyleInfo(s2)),
-      infoTuple(readStyleInfo({
-        display: s2.display, visibility: s2.visibility, pointerEvents: s2.pointerEvents,
-        zIndex: s2.zIndex, position: s2.position, opacity: s2.opacity,
-        overflowX: s2.overflowX, overflowY: s2.overflowY, overflow: s2.overflow,
-        transform: s2.transform, isolation: s2.isolation,
-        isFlexItem: s2.isFlexItem, isGridItem: s2.isGridItem,
-        'pointer-events': s2['pointer-events'], 'z-index': s2['z-index'],
-      })),
-      `diverging ${field} must fail closed to legacy`,
-    );
-  }
-});
-
-test('M56 P2-1: behaviorally equivalent defineProperty spoof admits and equals legacy (residue pinned)', () => {
-  const entries = [
-    ['display', 'none', ''], ['visibility', 'hidden', ''], ['overflowX', 'hidden', ''],
-    ['borderTopLeftRadius', '2px', ''], ['borderTopRightRadius', '2px', ''],
-    ['borderBottomRightRadius', '2px', ''], ['borderBottomLeftRadius', '2px', ''],
-  ];
-  const src = vnodeStyle({
-    display: 'none', visibility: 'hidden', overflowX: 'hidden',
-    borderTopLeftRadius: '2px', borderTopRightRadius: '2px',
-    borderBottomRightRadius: '2px', borderBottomLeftRadius: '2px',
-  });
-  const expect = consumedExpectations(src);
-  const { spoof } = definePropertySpoof({
-    _entries: entries,
-    length: entries.length,
-    cssText: src.cssText,
-    m56AdmitSentinel: '',
-    ...expect,
-  });
-  const legacyFields = {
-    display: spoof.display, visibility: spoof.visibility, pointerEvents: spoof.pointerEvents,
-    zIndex: spoof.zIndex, position: spoof.position, opacity: spoof.opacity,
-    overflowX: spoof.overflowX, overflowY: spoof.overflowY, overflow: spoof.overflow,
-    transform: spoof.transform, isFlexItem: spoof.isFlexItem, isGridItem: spoof.isGridItem,
-  };
-  assert.deepEqual(infoTuple(readStyleInfo(spoof)), infoTuple(readStyleInfo(legacyFields)),
-    'fully-equivalent spoof: entries results equal legacy results');
-  assert.equal(readStyleInfo(spoof).displayNone, true);
-  assert.equal(readStyleInfo(spoof).visibilityState, 'hidden');
-});
-
-test('M56 P1-2: objects inheriting a genuine declaration stay exact on the entries path', () => {
-  const genuine = vnodeStyle({ display: 'none', overflowX: 'hidden' });
-  const VStyle = Object.getPrototypeOf(genuine).constructor;
-  const wrapper = Object.create(genuine);
-  assert.equal(wrapper instanceof VStyle, true);
-  assert.equal(wrapper.display, 'none');
-  const info = readStyleInfo(wrapper);
-  assert.equal(info.displayNone, true);
-  assert.equal(info.overflowClipX, true);
-  assert.deepEqual(infoTuple(info), infoTuple(readStyleInfo(genuine)));
-});
-
-// --- M56 round2 rework round 3: review-m56-input-r3 P2-1 residual reads ---
-// The settled style's consumers perform two reads the round-2 admission
-// did not verify: `fontSize` (borderRadiiOf resolves em/rem radius
-// tokens against it) and the nested `style.boxExtras.transformOrigin`
-// (readCssTransformOriginField, reached when a transform entry exists).
-// A defineProperty spoof diverging only there must fail closed to legacy
-// so hit geometry follows its own fields, never the forged nested read.
+// --- M56 round2 rework round 3: residual style reads drive hit geometry ---
+// The two residual reads the admission checks guarded: `fontSize` (em/rem
+// radius tokens resolve against it) and the nested
+// `style.boxExtras.transformOrigin` (reached when a transform exists).
 
 function spoofScene(styleObj, box) {
   const d = createVirtualDocument();
@@ -671,7 +357,7 @@ function spoofScene(styleObj, box) {
     value: styleObj, writable: true, enumerable: true, configurable: true,
   });
   const layout = new Map([[t, box]]);
-  const hits = (pts) => pts.map(([x, y]) => hitTestDocument({
+  const hits = (pts) => pts.map(([x, y]) => hitCoreAdapter.hitTestDocument({
     doc: d, x, y, getLayoutOf: (n) => layout.get(n) || null,
   })?.target === t);
   return { d, t, hits };
