@@ -10,11 +10,10 @@ import {
   TEXT_LAYOUT_ERROR,
 } from '../../src/air-font/text-layout.mjs';
 import {
-  createFontShaperAuthority,
-  isFontShaperAuthority,
-  FontShaperAuthorityError,
-  FONT_AUTHORITY_ERROR,
-} from '../../src/air-font/font-shaper-authority.mjs';
+  createFontShaper,
+  FONT_SHAPER_ERROR,
+  FontShaperError,
+} from '../../src/air-font/font-shaper.mjs';
 import { buildMinimalTtf } from './fixture.mjs';
 
 const WASM_BYTES = new Uint8Array(
@@ -26,10 +25,30 @@ function freshExports() {
   return new WebAssembly.Instance(new WebAssembly.Module(WASM_BYTES), {}).exports;
 }
 
-function parsedAuthority(fontSizePx = 20) {
-  const authority = createFontShaperAuthority(freshExports());
-  authority.parseFace(MINIMAL_TTF, { fontSizePx });
-  return authority;
+function parsedProvider(fontSizePx = 20) {
+  const shaper = createFontShaper({ exports: freshExports() });
+  shaper.openFace(MINIMAL_TTF, { family: 'T', sizePx: fontSizePx });
+  return { shaper, provider: shaper.toMetricsProvider({ family: 'T', sizePx: fontSizePx }) };
+}
+
+// Structural authority-like wrapper over a real shaper provider: layoutText's
+// fontAuthority / fontShaperAuthority options accept this shape and route
+// through toMetricsProvider().
+function authorityLike(provider) {
+  return {
+    getCapabilities() {
+      return Object.freeze({ namespace: 'font', injected: true });
+    },
+    toMetricsProvider() {
+      return provider;
+    },
+    getAdvance(face, cp) {
+      return provider.getAdvance(face, cp);
+    },
+    getMetrics(face) {
+      return provider.getMetrics(face);
+    },
+  };
 }
 
 function closeTo(actual, expected, epsilon = 1e-4, label = '') {
@@ -48,10 +67,10 @@ function layoutError(fn, code, check) {
   });
 }
 
-function authorityError(fn, code, check) {
+function shaperError(fn, code, check) {
   assert.throws(fn, (error) => {
-    assert.ok(error instanceof FontShaperAuthorityError, `expected FontShaperAuthorityError(${code}), got ${error && error.name}: ${error && error.message}`);
-    assert.equal(error.name, 'FontShaperAuthorityError');
+    assert.ok(error instanceof FontShaperError, `expected FontShaperError(${code}), got ${error && error.name}: ${error && error.message}`);
+    assert.equal(error.name, 'FontShaperError');
     assert.equal(error.code, code, `error code ${error.code} != ${code}: ${error.message}`);
     assert.equal(error.errorCode, code);
     if (check) assert.notEqual(check(error), false, `extra check failed for ${code}: ${error.message}`);
@@ -80,21 +99,29 @@ function makeProvider(overrides = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Font-shaper authority as the single metrics provider
+// Real font-shaper provider as the single metrics source
 // ---------------------------------------------------------------------------
 
-test('M143: layoutText accepts a FontShaperAuthority and routes advance/kern/metrics through it', () => {
-  const authority = parsedAuthority(20);
-  assert.equal(isFontShaperAuthority(authority), true);
-  const metrics = authority.getMetrics();
-  const aAdvance = authority.getAdvance(65);
-  const vAdvance = authority.getAdvance(86);
-  const kern = authority.getKern(65, 86);
+test('M143: layoutText accepts a real font-shaper provider and routes advance/kern/metrics through it', () => {
+  const { shaper, provider } = parsedProvider(20);
+  const face = { family: 'T', sizePx: 20 };
+  const metrics = provider.getMetrics(face);
+  const aAdvance = provider.getAdvance(face, 65);
+  const vAdvance = provider.getAdvance(face, 86);
+  const kern = provider.getKern(face, 65, 86);
+  // Minimal fixture at 20px: ascent 16, descent 4, lineHeight 20,
+  // A = 600u -> 12px, V = 620u -> 12.4px, kern A,V = -50u -> -1px.
+  assert.equal(metrics.ascent, 16);
+  assert.equal(metrics.descent, 4);
+  assert.equal(metrics.lineHeightPx, 20);
+  assert.equal(aAdvance, 12);
+  closeTo(vAdvance, 12.4, 1e-4, 'provider advance V');
+  closeTo(kern, -1, 1e-4, 'provider kern A,V');
 
   const laid = layoutText({
     text: 'AV',
-    font: { family: 'T', sizePx: 20 },
-    metricsProvider: authority,
+    font: face,
+    metricsProvider: provider,
   });
   assert.equal(laid.lineHeightPx, metrics.lineHeightPx);
   assert.equal(laid.ascentPx, metrics.ascentPx);
@@ -102,30 +129,33 @@ test('M143: layoutText accepts a FontShaperAuthority and routes advance/kern/met
   const glyphs = laid.lines[0].glyphs;
   assert.equal(glyphs.length, 2);
   closeTo(glyphs[0].advancePx, aAdvance, 1e-4, 'A advance');
-  closeTo(glyphs[1].advancePx, vAdvance + kern, 1e-4, 'V advance + authority kern');
+  closeTo(glyphs[1].advancePx, vAdvance + kern, 1e-4, 'V advance + provider kern');
+  closeTo(glyphs[1].advancePx, 11.4, 1e-4, 'literal V advance after kern');
   closeTo(laid.lines[0].width, aAdvance + vAdvance + kern, 1e-4, 'line width');
+  closeTo(laid.lines[0].width, 23.4, 1e-4, 'literal line width');
   closeTo(
     laid.lines[0].baselineY,
     (metrics.lineHeightPx - (metrics.ascentPx + metrics.descentPx)) / 2 + metrics.ascentPx,
     1e-4,
     'baselineY',
   );
-  assert.equal('syntheticMetrics' in laid, false, 'real authority metrics never mark synthetic');
+  assert.equal('syntheticMetrics' in laid, false, 'real provider metrics never mark synthetic');
 
-  // Passing the authority's own adapter provider produces the same layout.
+  // The provider adapter's own metricsProvider output produces the same layout.
   const viaAdapter = layoutText({
     text: 'AV',
-    font: { family: 'T', sizePx: 20 },
-    metricsProvider: authority.toMetricsProvider(),
+    font: face,
+    metricsProvider: provider,
   });
   assert.deepEqual(laid, viaAdapter);
-  authority.dispose();
+  shaper.dispose();
 });
 
-test('M143: fontAuthority / fontShaperAuthority options wire the same authority provider', () => {
-  const authority = parsedAuthority(20);
+test('M143: fontAuthority / fontShaperAuthority options wire the same provider', () => {
+  const { shaper, provider } = parsedProvider(20);
   const font = { family: 'T', sizePx: 20 };
-  const base = layoutText({ text: 'AV', font, metricsProvider: authority });
+  const authority = authorityLike(provider);
+  const base = layoutText({ text: 'AV', font, metricsProvider: provider });
   assert.deepEqual(layoutText({ text: 'AV', font, fontAuthority: authority }), base);
   assert.deepEqual(layoutText({ text: 'AV', font, fontShaperAuthority: authority }), base);
   // Same authority object in both slots is a single source, not a conflict.
@@ -133,59 +163,56 @@ test('M143: fontAuthority / fontShaperAuthority options wire the same authority 
     layoutText({ text: 'AV', font, metricsProvider: authority, fontAuthority: authority }),
     base,
   );
-  authority.dispose();
+  shaper.dispose();
 });
 
-test('M143: authority errors propagate fail-closed (NO_FACE, DISPOSED, SIZE_MISMATCH, ENGINE_STATE_CONFLICT)', () => {
-  const unparsed = createFontShaperAuthority(freshExports());
-  authorityError(
-    () => layoutText({ text: 'A', font: { sizePx: 20 }, metricsProvider: unparsed }),
-    FONT_AUTHORITY_ERROR.NO_FACE,
+test('M143: font-shaper provider errors propagate fail-closed (FACE_NOT_FOUND, DISPOSED)', () => {
+  // A shaper with no opened face fails closed instead of inventing metrics.
+  const bare = createFontShaper({ exports: freshExports() });
+  const bareProvider = bare.toMetricsProvider({ family: 'T', sizePx: 20 });
+  shaperError(
+    () => layoutText({ text: 'A', font: { family: 'T', sizePx: 20 }, metricsProvider: bareProvider }),
+    FONT_SHAPER_ERROR.FACE_NOT_FOUND,
   );
-  authorityError(
-    () => layoutText({ text: 'A', font: { sizePx: 20 }, fontAuthority: unparsed }),
-    FONT_AUTHORITY_ERROR.NO_FACE,
-  );
-
-  const authority = parsedAuthority(20);
-  authorityError(
-    () => layoutText({ text: 'A', font: { family: 'T', sizePx: 40 }, metricsProvider: authority }),
-    FONT_AUTHORITY_ERROR.SIZE_MISMATCH,
-  );
-  authorityError(
-    () => layoutText({ text: 'A', font: { family: 'T', sizePx: 40 }, fontAuthority: authority }),
-    FONT_AUTHORITY_ERROR.SIZE_MISMATCH,
+  shaperError(
+    () => layoutText({ text: 'A', font: { family: 'T', sizePx: 20 }, fontAuthority: authorityLike(bareProvider) }),
+    FONT_SHAPER_ERROR.FACE_NOT_FOUND,
   );
 
-  // A second authority parsing a face on the same injected memory invalidates
-  // the first one; layoutText must surface ENGINE_STATE_CONFLICT rather than
-  // mixing the first authority's size with the second face's metrics.
-  const sharedMemory = freshExports();
-  const first = createFontShaperAuthority(sharedMemory);
-  first.parseFace(MINIMAL_TTF, { fontSizePx: 20 });
-  const second = createFontShaperAuthority(sharedMemory);
-  second.parseFace(MINIMAL_TTF, { fontSizePx: 20 });
-  authorityError(
-    () => layoutText({ text: 'A', font: { sizePx: 20 }, metricsProvider: first }),
-    FONT_AUTHORITY_ERROR.ENGINE_STATE_CONFLICT,
+  const { shaper, provider } = parsedProvider(20);
+  // An unknown family is never silently resolved to the open face.
+  shaperError(
+    () => layoutText({ text: 'A', font: { family: 'Missing', sizePx: 20 }, metricsProvider: provider }),
+    FONT_SHAPER_ERROR.FACE_NOT_FOUND,
   );
 
-  authority.dispose();
-  authorityError(
-    () => layoutText({ text: 'A', font: { sizePx: 20 }, metricsProvider: authority }),
-    FONT_AUTHORITY_ERROR.DISPOSED,
+  // A face-size change rescales through the real shaper instead of mixing sizes:
+  // 40px -> ascent 32, descent 8, lineHeight 40, A 24px, V 24.8px, kern -2px.
+  const at40 = layoutText({ text: 'AV', font: { family: 'T', sizePx: 40 }, metricsProvider: provider });
+  assert.equal(at40.ascentPx, 32);
+  assert.equal(at40.descentPx, 8);
+  assert.equal(at40.lineHeightPx, 40);
+  closeTo(at40.lines[0].glyphs[0].advancePx, 24, 1e-4, 'A advance@40');
+  closeTo(at40.lines[0].glyphs[1].advancePx, 22.8, 1e-4, 'V advance + kern@40');
+  closeTo(at40.lines[0].width, 46.8, 1e-4, 'line width@40');
+
+  shaper.dispose();
+  shaperError(
+    () => layoutText({ text: 'A', font: { family: 'T', sizePx: 20 }, metricsProvider: provider }),
+    FONT_SHAPER_ERROR.DISPOSED,
   );
-  authorityError(
-    () => layoutText({ text: 'A', font: { sizePx: 20 }, fontAuthority: authority }),
-    FONT_AUTHORITY_ERROR.DISPOSED,
+  shaperError(
+    () => layoutText({ text: 'A', font: { family: 'T', sizePx: 20 }, fontAuthority: authorityLike(provider) }),
+    FONT_SHAPER_ERROR.DISPOSED,
   );
 });
 
 test('M143: metrics source ambiguity and invalid authority options fail closed', () => {
-  const first = parsedAuthority(20);
-  const second = parsedAuthority(20);
+  const { shaper, provider } = parsedProvider(20);
+  const first = authorityLike(provider);
+  const second = authorityLike(provider);
   layoutError(
-    () => layoutText({ text: 'A', font: { sizePx: 20 }, metricsProvider: first, fontAuthority: second }),
+    () => layoutText({ text: 'A', font: { sizePx: 20 }, metricsProvider: provider, fontAuthority: second }),
     TEXT_LAYOUT_ERROR.METRICS_SOURCE_CONFLICT,
     (error) => {
       assert.deepEqual(error.sources, ['metricsProvider', 'fontAuthority']);
@@ -216,8 +243,7 @@ test('M143: metrics source ambiguity and invalid authority options fail closed',
       assert.equal(error.source, 'fontShaperAuthority');
     },
   );
-  first.dispose();
-  second.dispose();
+  shaper.dispose();
 });
 
 // ---------------------------------------------------------------------------
@@ -510,17 +536,25 @@ test('M143: existing provider shapes, metric aliases and lineHeight priority sta
   assert.equal(layoutText({ text: 'AB', font: { sizePx: 16 }, metricsProvider: objectAdvance }).lines[0].width, 14);
 });
 
-test('M143: chUnitAdvancePx / tabularNumericAdvancePx accept authority providers and stay never-throwing', () => {
-  const authority = parsedAuthority(20);
-  assert.equal(chUnitAdvancePx(authority, { family: 'T', sizePx: 20 }), authority.getAdvance(0x30));
-  // Mismatched face size: helper degrades to 0 instead of throwing.
-  assert.equal(chUnitAdvancePx(authority, { family: 'T', sizePx: 40 }), 0);
+test('M143: chUnitAdvancePx / tabularNumericAdvancePx accept real font-shaper providers and stay never-throwing', () => {
+  const { shaper, provider } = parsedProvider(20);
+  const face = { family: 'T', sizePx: 20 };
+  // Minimal fixture at 20px: digit 0 advance = 600u -> 12px? hmtx maps only
+  // A/V, so unmapped digits meter as .notdef 500u -> 10px.
+  assert.equal(provider.getAdvance(face, 0x30), 10);
+  assert.equal(chUnitAdvancePx(provider, face), 10);
+  assert.equal(chUnitAdvancePx(provider, face), provider.getAdvance(face, 0x30));
+  // Face-size override rescales through the shaper: 40px -> 20px ch unit.
+  assert.equal(chUnitAdvancePx(provider, { family: 'T', sizePx: 40 }), 20);
   let expectedMax = 0;
   for (let d = 0; d <= 9; d += 1) {
-    expectedMax = Math.max(expectedMax, authority.getAdvance(0x30 + d));
+    expectedMax = Math.max(expectedMax, provider.getAdvance(face, 0x30 + d));
   }
-  assert.equal(tabularNumericAdvancePx(authority, { family: 'T', sizePx: 20 }), expectedMax);
-  authority.dispose();
-  assert.equal(chUnitAdvancePx(authority, { family: 'T', sizePx: 20 }), 0);
-  assert.equal(tabularNumericAdvancePx(authority, { family: 'T', sizePx: 20 }), 0);
+  assert.equal(expectedMax, 10);
+  assert.equal(tabularNumericAdvancePx(provider, face), expectedMax);
+  assert.equal(tabularNumericAdvancePx(provider, { family: 'T', sizePx: 40 }), 20);
+
+  shaper.dispose();
+  assert.equal(chUnitAdvancePx(provider, face), 0);
+  assert.equal(tabularNumericAdvancePx(provider, face), 0);
 });

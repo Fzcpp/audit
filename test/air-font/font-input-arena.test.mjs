@@ -4,9 +4,8 @@
  * aligned, 64 MiB fail-closed total cap). `fs_input_capacity()` now reports the
  * high-water slot capacity (>= requested, 64-byte aligned) and
  * `fs_input_ensure_capacity()` returns 0 fail-closed above the cap. Covers the
- * raw ABI, the canonical core adapter, the authority profile and the legacy
- * shaper profile (capacity/null-pointer/pointer-mismatch checks and memory
- * view refresh after growth).
+ * raw ABI, the canonical core adapter and the shaper profile (capacity/null-
+ * pointer/pointer-mismatch checks and memory view refresh after growth).
  */
 
 import test from 'node:test';
@@ -18,11 +17,6 @@ import {
   FontCoreAdapterError,
   createFontCoreAdapter,
 } from '../../src/air-font/font-core-adapter.mjs';
-import {
-  FONT_AUTHORITY_ERROR,
-  FontShaperAuthorityError,
-  createFontShaperAuthority,
-} from '../../src/air-font/font-shaper-authority.mjs';
 import {
   FONT_SHAPER_ERROR,
   FontShaperError,
@@ -163,60 +157,6 @@ test('M180 core adapter: high-water capacity staging, over-cap and null-pointer 
   );
 
   assert.equal(adapter.dispose(), true);
-});
-
-test('M180 authority profile: high-water capacity, over-cap and null-pointer fail closed', () => {
-  const ex = freshExports();
-  const authority = createFontShaperAuthority(ex);
-  const font = buildMinimalTtf();
-
-  const metrics = authority.parseFace(font, { fontSizePx: 20 });
-  assert.equal(metrics.unitsPerEm, 1000);
-  const capacity = ex.fs_input_capacity() >>> 0;
-  assert.ok(capacity >= font.byteLength, 'high-water Font slot capacity covers the parsed font');
-  assert.equal(capacity % SLOT_ALIGN, 0);
-  const ptr = ex.fs_input_ptr() >>> 0;
-  assert.notEqual(ptr, 0);
-  assert.equal(ptr % SLOT_ALIGN, 0);
-  closeTo(authority.getAdvance(65), 12);
-
-  // Capacity short (the fail-closed signal for an over-cap staging request):
-  // typed INPUT_CAPACITY before any write or parse.
-  const shortFuncs = funcsOnly(ex);
-  shortFuncs.fs_input_ensure_capacity = () => 0;
-  shortFuncs.fs_input_capacity = () => 0;
-  const shortAuthority = createFontShaperAuthority({ fontExports: shortFuncs, memory: ex.memory });
-  assert.throws(
-    () => shortAuthority.parseFace(font, { fontSizePx: 16 }),
-    (err) => {
-      assert.ok(err instanceof FontShaperAuthorityError);
-      assert.equal(err.code, FONT_AUTHORITY_ERROR.INPUT_CAPACITY);
-      assert.equal(err.requested, font.byteLength);
-      assert.equal(err.capacity, 0);
-      return true;
-    },
-  );
-  assert.equal(shortAuthority.hasFace, false);
-
-  // Null pointer returned by ensure with sufficient reported capacity fails
-  // closed with a typed INPUT_OUT_OF_RANGE null-pointer error before write.
-  const nullFuncs = funcsOnly(ex);
-  nullFuncs.fs_input_ensure_capacity = () => 0;
-  nullFuncs.fs_input_capacity = () => 4096;
-  const nullAuthority = createFontShaperAuthority({ fontExports: nullFuncs, memory: ex.memory });
-  assert.throws(
-    () => nullAuthority.parseFace(font, { fontSizePx: 16 }),
-    (err) => {
-      assert.ok(err instanceof FontShaperAuthorityError);
-      assert.equal(err.code, FONT_AUTHORITY_ERROR.INPUT_OUT_OF_RANGE);
-      assert.equal(err.reason, 'null-pointer');
-      assert.equal(err.ensurePtr, 0);
-      assert.equal(err.length, font.byteLength);
-      return true;
-    },
-  );
-  assert.equal(nullAuthority.hasFace, false);
-  assert.equal(nullAuthority.getCapabilities().hasFace, false);
 });
 
 test('M180 shaper raw-exports staging: capacity-short, null-pointer and pointer-mismatch fail closed', () => {

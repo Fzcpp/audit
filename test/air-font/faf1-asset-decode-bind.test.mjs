@@ -14,9 +14,9 @@
 //   3. the kernel's own decoder accepts exactly the canonical assets and
 //      rejects corrupted/resealed variants with typed statuses (24 decode,
 //      22 invalid id, 29 null pointer, 32 invalid handle, 23 missing id);
-//   4. the font-shaper authority (`fs_parse_face` / `fs_font_hash`) reports a
-//      fontHash equal to FNV-1a32 of the TTF bytes and detects native-state
-//      tampering as a typed ENGINE_STATE_CONFLICT;
+//   4. the canonical font-core adapter (`fs_parse_face` / `fs_font_hash`) reports
+//      a fontHash equal to FNV-1a32 of the TTF bytes alongside literal metrics,
+//      advances and kern values;
 //   5. the text-layout kernel facade measures literal advances/metrics from a
 //      v2 asset (kern, scaling, letter/word spacing, tabular-nums, xHeight
 //      sentinel vs real 0) and exposes the baked kinsoku tables;
@@ -50,11 +50,6 @@ import {
   FontCoreAdapterError,
   createFontCoreAdapter,
 } from '../../src/air-font/font-core-adapter.mjs';
-import {
-  FONT_AUTHORITY_ERROR,
-  FontShaperAuthorityError,
-  createFontShaperAuthority,
-} from '../../src/air-font/font-shaper-authority.mjs';
 import {
   TEXT_LAYOUT_KERNEL_ABI,
   TEXT_LAYOUT_KERNEL_ERROR,
@@ -504,10 +499,10 @@ test('KT24 Rust kernel registration accepts canonical v2/v1 assets and rejects c
 });
 
 // ---------------------------------------------------------------------------
-// 4. fontHash consistency: shaper authority fs_font_hash == FNV-1a32(TTF)
+// 4. fontHash consistency: canonical font-core adapter fs_font_hash == FNV-1a32(TTF)
 // ---------------------------------------------------------------------------
 
-test('KT24 font-shaper authority reports fontHash == FNV-1a32(TTF) and detects native-state tampering', () => {
+test('KT24 font-core adapter reports fontHash == FNV-1a32(TTF) alongside literal metrics, advances and kern', () => {
   const ttf = buildCustomTtf({
     unitsPerEm: 1000,
     ascender: 800,
@@ -521,37 +516,29 @@ test('KT24 font-shaper authority reports fontHash == FNV-1a32(TTF) and detects n
   assert.equal(ttf.byteLength, 368);
 
   const exports = freshCoreExports();
-  const authority = createFontShaperAuthority(exports);
-  assert.equal(authority.mode, 'unified-core');
-  assert.equal(authority.coreAbiVersion, 5);
+  const adapter = createFontCoreAdapter(exports);
+  assert.equal(adapter.mode, 'unified-core');
+  assert.equal(adapter.coreAbiVersion, 5);
+  assert.equal(adapter.namespace, 'font');
 
-  const metrics = authority.parseFace(ttf, { fontSizePx: 20 });
-  assert.equal(metrics.unitsPerEm, 1000);
-  assert.equal(metrics.fontSizePx, 20);
-  assert.equal(metrics.fontHash, expectedHash);
-  assert.equal(metrics.fontHash, exports.fs_font_hash() >>> 0);
-  assert.equal(metrics.ascent, 16);
-  assert.equal(metrics.descent, 4);
-  assert.equal(metrics.lineHeightPx, 20);
-  assert.equal(metrics.ascenderUnits, 800);
-  assert.equal(metrics.descenderUnits, -200);
-  assert.equal(metrics.lineGapUnits, 0);
-  assert.equal(metrics.xHeight, null);
-  assert.equal(metrics.hasXHeight, false);
-  assert.equal(authority.fontHash(), expectedHash);
-  assert.equal(authority.unitsPerEm(), 1000);
-  assert.equal(authority.ascenderPx(), 16);
-  assert.equal(authority.descenderPx(), 4);
-  assert.equal(authority.descenderPxSigned(), -4);
-  assert.equal(authority.lineHeightPx(), 20);
+  const staged = adapter.stageInput(ttf);
+  assert.equal(staged.byteLength, 368);
+  assert.deepEqual(adapter.parseFace(0, 20), { ok: true, status: 0, faceIndex: 0, fontSizePx: 20 });
+
+  assert.equal(adapter.unitsPerEm(), 1000);
+  assert.equal(adapter.fontHash(), expectedHash);
+  assert.equal(adapter.fontHash(), exports.fs_font_hash() >>> 0);
+  assert.equal(adapter.ascenderPx(), 16);
+  assert.equal(adapter.descenderPx(), -4);
+  assert.equal(adapter.lineHeightPx(), 20);
 
   // Advances and kern are literal spec values: A=600u, V=620u at 20px/1000upem,
   // kern A,V=-50u => -1px.
-  assert.equal(authority.getAdvance(0x41), 12);
-  closeTo(authority.getAdvance(0x56), 12.4, 1e-4, 'authority advance V');
-  closeTo(authority.getKern(0x41, 0x56), -1, 1e-4, 'authority kern A,V');
-  assert.equal(authority.getKern(0x41, 0x42), 0);
-  assert.deepEqual(Array.from(authority.fillAdvances([0x41, 0x56])), [12, Math.fround(12.4)]);
+  assert.equal(adapter.advanceOf(0x41), 12);
+  closeTo(adapter.advanceOf(0x56), 12.4, 1e-4, 'adapter advance V');
+  closeTo(adapter.kernOf(0x41, 0x56), -1, 1e-4, 'adapter kern A,V');
+  assert.equal(adapter.kernOf(0x41, 0x42), 0);
+  assert.deepEqual(Array.from(adapter.fillAdvances([0x41, 0x56])), [12, Math.fround(12.4)]);
 
   // A different TTF yields a different hash (not a constant placeholder).
   const otherTtf = buildCustomTtf({
@@ -563,30 +550,29 @@ test('KT24 font-shaper authority reports fontHash == FNV-1a32(TTF) and detects n
   });
   const otherHash = fnv1a32Bytes(otherTtf);
   assert.notEqual(otherHash, expectedHash);
-  const otherAuthority = createFontShaperAuthority(freshCoreExports());
-  const otherMetrics = otherAuthority.parseFace(otherTtf, { fontSizePx: 20 });
-  assert.equal(otherMetrics.fontHash, otherHash);
+  const otherAdapter = createFontCoreAdapter(freshCoreExports());
+  otherAdapter.stageInput(otherTtf);
+  otherAdapter.parseFace(0, 20);
+  assert.equal(otherAdapter.fontHash(), otherHash);
 
-  // Fault-injected fs_font_hash returning a different value after parse makes
-  // the authority fail closed with ENGINE_STATE_CONFLICT (never stale success).
+  // Fault-injected fs_font_hash returning a non-u32 value fails closed with the
+  // canonical INVALID_RESULT error instead of surfacing a bogus hash.
   const real = freshCoreExports();
-  let fakeHash = false;
   const wrapped = wrapCoreExports(real, {
-    fs_font_hash: () => (fakeHash ? 0xdeadbeef : real.fs_font_hash()),
+    fs_font_hash: () => Number.NaN,
   });
-  const tampered = createFontShaperAuthority(wrapped);
-  tampered.parseFace(ttf, { fontSizePx: 20 });
-  assert.equal(tampered.fontHash(), expectedHash);
-  fakeHash = true;
+  const tampered = createFontCoreAdapter(wrapped);
+  tampered.stageInput(ttf);
+  tampered.parseFace(0, 20);
   assert.throws(
     () => tampered.fontHash(),
     (error) => {
-      assert.ok(error instanceof FontShaperAuthorityError, `expected FontShaperAuthorityError, got ${error && error.name}`);
-      assert.equal(error.code, FONT_AUTHORITY_ERROR.ENGINE_STATE_CONFLICT);
-      assert.equal(error.reason, 'native-state-changed');
+      assert.ok(error instanceof FontCoreAdapterError, `expected FontCoreAdapterError, got ${error && error.name}`);
+      assert.equal(error.code, FONT_CORE_ERROR.INVALID_RESULT);
+      assert.equal(error.exportName, 'fs_font_hash');
       return true;
     },
-    'tampered fs_font_hash must surface ENGINE_STATE_CONFLICT',
+    'non-u32 fs_font_hash must surface INVALID_RESULT',
   );
 });
 
@@ -1110,7 +1096,6 @@ test('KT24 hygiene: codec/kernel runs are deterministic and the test module avoi
     '../../src/air-assembly/font-engine.mjs',
     '../../src/air-font/font-asset.mjs',
     '../../src/air-font/font-core-adapter.mjs',
-    '../../src/air-font/font-shaper-authority.mjs',
     '../../src/air-font/glyph-atlas.mjs',
     '../../src/air-font/text-layout.mjs',
     'node:assert/strict',
