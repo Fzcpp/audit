@@ -459,6 +459,92 @@ export function styleFieldsPartsSnapshot(source) {
   return parts;
 }
 
+// Per-node layout snapshot style-source memo (M878, r2 walked replay).
+// Keys the WeakMap by layout node only (never by style/record/margins objects).
+// Each node entry stores an immutable `parts` array plus one verifier segment
+// per distinct source. A hit never skips style reads: every object source
+// replays through an uncached fresh walker (styleFieldsPartsFresh, same push
+// order and semantics as styleFieldsParts) into a per-segment comparison sink,
+// and the node parts are reused only when the live push sequence matches the
+// cached range element for element. Any outer Proxy wrapper (get/ownKeys/
+// getOwnPropertyDescriptor), getter, closure state, nested margins, in-place
+// entries edit, prototype patch or non-extensible target therefore
+// invalidates exactly like an uncached walker; no VStyleDeclaration template
+// cache entry can hide a changed cssText/getPropertyValue/ownKeys reading.
+function styleFieldsPartsFresh(source, sink, depth) {
+  if (source == null || depth > 3) return;
+  if (typeof source === 'string') {
+    if (source) sink.push('#css', source);
+    return;
+  }
+  if (typeof source !== 'object') return;
+  try {
+    for (let i = 0; i < STYLE_DIRECT_KEYS.length; i++) {
+      const key = STYLE_DIRECT_KEYS[i];
+      const v = source[key];
+      if (v === undefined || v === null || v === '') continue;
+      const t = typeof v;
+      const val = t === 'string' || t === 'number' || t === 'boolean' ? v : scalarValue(v, 3);
+      if (val !== null && val !== undefined && val !== '') sink.push(key, val);
+    }
+    const css = source.cssText;
+    if (typeof css === 'string') {
+      if (css) sink.push('#css', css);
+    }
+    if (typeof source.getPropertyValue === 'function') {
+      const gp = source.getPropertyValue;
+      for (let i = 0; i < GP_PROPS.length; i++) {
+        try {
+          const v = gp.call(source, GP_PROPS[i]);
+          if (typeof v === 'string' && RE_HAS_NON_WS.test(v)) sink.push(GP_SINK_KEYS[i], v);
+        } catch (_e) { /* ignore */ }
+      }
+    }
+    try {
+      const keys = Object.keys(source);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const c0 = key.charCodeAt(0);
+        if (c0 >= 48 && c0 <= 57) continue;
+        if (!isMarginAliasKey(key)) continue;
+        const v = source[key];
+        if (v === undefined || v === null || v === '') continue;
+        const t = typeof v;
+        const val = t === 'string' || t === 'number' || t === 'boolean' ? v : scalarValue(v, 3);
+        if (val !== null && val !== undefined && val !== '') sink.push(key, val);
+      }
+    } catch (_e) { /* ignore */ }
+    const margins = source.margins;
+    if (margins && typeof margins === 'object' && margins !== source) {
+      styleFieldsPartsFresh(margins, sink, depth + 1);
+    }
+  } catch (_e) { sink.push('#err'); }
+}
+
+function makeSegCompareSink() {
+  return {
+    arr: null,
+    idx: 0,
+    bad: false,
+    push() {
+      if (this.bad) return;
+      const arr = this.arr;
+      const i = this.idx;
+      const count = arguments.length;
+      if (i + count > arr.length) { this.bad = true; return; }
+      for (let k = 0; k < count; k++) {
+        const a = arguments[k];
+        const x = arr[i + k];
+        if (x !== a && !(typeof x === 'number' && typeof a === 'number' && Number.isNaN(x) && Number.isNaN(a))) {
+          this.bad = true;
+          return;
+        }
+      }
+      this.idx = i + count;
+    },
+  };
+}
+
 // Style-kernel resolver faults must fail the layout pass instead of degrading
 // to a missing side-table snapshot. Name/code check keeps this module free of
 // air-style kernel imports.
@@ -682,68 +768,191 @@ export function createLayoutEngine(options = {}) {
   const SPAN_ATTR_NAMES = ['colspan', 'rowspan', 'colSpan', 'rowSpan', 'span'];
   const SPAN_MAP_KEYS = ['colspan', 'colSpan', 'rowspan', 'rowSpan', 'span'];
   const AT_KEYS = NODE_EXTRA_KEYS.map((k) => '@' + k);
-  function styleFieldsOfNode(node, record, sink) {
-    const parts = sink;
+  const nodeStylePartsMemo = new WeakMap();
+
+  function buildNodeSourceSeg(src, start, end) {
+    const isObj = src !== null && typeof src === 'object';
+    return { start, end, checking: false, sink: isObj ? makeSegCompareSink() : null };
+  }
+
+  function matchWalkSeg(src, seg, entParts) {
+    if (seg.checking) return false;
+    const sink = seg.sink;
+    seg.checking = true;
     try {
-      styleFieldsParts(record, parts, 0);
-      const style = node.style;
-      if (style !== record) styleFieldsParts(style, parts, 0);
-      const styleRecord = node.styleRecord;
-      if (styleRecord !== record && styleRecord !== style) styleFieldsParts(styleRecord, parts, 0);
-      const recordField = node.record;
-      if (recordField !== record && recordField !== style && recordField !== styleRecord) styleFieldsParts(recordField, parts, 0);
-      for (let i = 0; i < NODE_EXTRA_KEYS.length; i++) {
-        const v = fieldValue(node[NODE_EXTRA_KEYS[i]]);
-        if (v !== null && v !== undefined && v !== '') parts.push(AT_KEYS[i], v);
-      }
-      const tag = node._tagLower || node.tagName || node.tag || node.localName || node.nodeName;
-      const isSvg = typeof tag === 'string' && tag.length === 3 && tag.toLowerCase() === 'svg';
-      const hasGetAttr = typeof node.getAttribute === 'function';
-      if (isSvg && hasGetAttr) {
-        for (let i = 0; i < SVG_ATTR_NAMES.length; i++) {
-          const name = SVG_ATTR_NAMES[i];
-          const v = node.getAttribute(name);
-          parts.push(SVG_ATTR_NAMES[i], v == null ? '' : String(v));
+      sink.arr = entParts;
+      sink.idx = seg.start;
+      sink.bad = false;
+      styleFieldsPartsFresh(src, sink, 0);
+      return !sink.bad && sink.idx === seg.end;
+    } catch (_e) {
+      return false;
+    } finally {
+      seg.checking = false;
+      sink.arr = null;
+    }
+  }
+
+  function buildNodeStyleSlice(a0, a1, a2, a3, n) {
+    const sliceParts = [];
+    const segs = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const src = i === 0 ? a0 : (i === 1 ? a1 : (i === 2 ? a2 : a3));
+      const start = sliceParts.length;
+      styleFieldsPartsFresh(src, sliceParts, 0);
+      segs[i] = buildNodeSourceSeg(src, start, sliceParts.length);
+    }
+    return { n, a0, a1, a2, a3, segs, parts: sliceParts };
+  }
+
+  function matchNodeStyleSlice(ent, a0, a1, a2, a3, n) {
+    if (ent === undefined || ent.n !== n || ent.a0 !== a0 || ent.a1 !== a1 || ent.a2 !== a2 || ent.a3 !== a3) return false;
+    const entParts = ent.parts;
+    try {
+      for (let i = 0; i < n; i++) {
+        const src = i === 0 ? a0 : (i === 1 ? a1 : (i === 2 ? a2 : a3));
+        const seg = ent.segs[i];
+        if (src !== null && typeof src === 'object') {
+          if (!matchWalkSeg(src, seg, entParts)) return false;
         }
       }
-      if (hasGetAttr) {
-        for (let i = 0; i < SPAN_ATTR_NAMES.length; i++) {
-          const v = node.getAttribute(SPAN_ATTR_NAMES[i]);
-          if (v !== null && v !== undefined && v !== '') parts.push(SPAN_ATTR_NAMES[i], v);
-        }
+      return true;
+    } catch (_e) { return false; }
+  }
+
+  // Reusable scratch tuple [n, a0, a1, a2, a3] for the distinct style source
+  // list of a node (record, node.style, node.styleRecord, node.record in the
+  // same order as the pre-memo walker). Synchronous use only.
+  const nodeStyleSrcScratch = [0, undefined, undefined, undefined, undefined];
+  function collectNodeStyleSources(node, record) {
+    const style = node.style;
+    const styleRecord = node.styleRecord;
+    const recordField = node.record;
+    let n = 0;
+    let a0;
+    let a1;
+    let a2;
+    let a3;
+    if (record !== null && record !== undefined) { a0 = record; n = 1; }
+    if (style !== record && style !== null && style !== undefined) {
+      if (n === 0) a0 = style; else a1 = style;
+      n += 1;
+    }
+    if (styleRecord !== record && styleRecord !== style && styleRecord !== null && styleRecord !== undefined) {
+      if (n === 0) a0 = styleRecord; else if (n === 1) a1 = styleRecord; else a2 = styleRecord;
+      n += 1;
+    }
+    if (recordField !== record && recordField !== style && recordField !== styleRecord && recordField !== null && recordField !== undefined) {
+      if (n === 0) a0 = recordField; else if (n === 1) a1 = recordField; else if (n === 2) a2 = recordField; else a3 = recordField;
+      n += 1;
+    }
+    nodeStyleSrcScratch[0] = n;
+    nodeStyleSrcScratch[1] = a0;
+    nodeStyleSrcScratch[2] = a1;
+    nodeStyleSrcScratch[3] = a2;
+    nodeStyleSrcScratch[4] = a3;
+    return nodeStyleSrcScratch;
+  }
+
+  function pushMemoNodeStyleSlice(node, record, sink) {
+    const srcs = collectNodeStyleSources(node, record);
+    const n = srcs[0];
+    const a0 = srcs[1];
+    const a1 = srcs[2];
+    const a2 = srcs[3];
+    const a3 = srcs[4];
+    const ent = nodeStylePartsMemo.get(node);
+    if (matchNodeStyleSlice(ent, a0, a1, a2, a3, n)) {
+      const sliceParts = ent.parts;
+      for (let i = 0; i < sliceParts.length; i++) sink.push(sliceParts[i]);
+      return;
+    }
+    const built = buildNodeStyleSlice(a0, a1, a2, a3, n);
+    nodeStylePartsMemo.set(node, built);
+    const sliceParts = built.parts;
+    for (let i = 0; i < sliceParts.length; i++) sink.push(sliceParts[i]);
+  }
+
+  function matchMemoNodeStyleSlice(node, record, cachedFields) {
+    const srcs = collectNodeStyleSources(node, record);
+    const n = srcs[0];
+    const a0 = srcs[1];
+    const a1 = srcs[2];
+    const a2 = srcs[3];
+    const a3 = srcs[4];
+    const ent = nodeStylePartsMemo.get(node);
+    if (!matchNodeStyleSlice(ent, a0, a1, a2, a3, n)) return -1;
+    const sliceParts = ent.parts;
+    const len = sliceParts.length;
+    if (len > cachedFields.length) return -1;
+    for (let i = 0; i < len; i++) {
+      const a = sliceParts[i];
+      const b = cachedFields[i];
+      if (a !== b && !(typeof a === 'number' && typeof b === 'number' && Number.isNaN(a) && Number.isNaN(b))) return -1;
+    }
+    return len;
+  }
+
+  function styleFieldsOfNodeExtras(node, parts) {
+    for (let i = 0; i < NODE_EXTRA_KEYS.length; i++) {
+      const v = fieldValue(node[NODE_EXTRA_KEYS[i]]);
+      if (v !== null && v !== undefined && v !== '') parts.push(AT_KEYS[i], v);
+    }
+    const tag = node._tagLower || node.tagName || node.tag || node.localName || node.nodeName;
+    const isSvg = typeof tag === 'string' && tag.length === 3 && tag.toLowerCase() === 'svg';
+    const hasGetAttr = typeof node.getAttribute === 'function';
+    if (isSvg && hasGetAttr) {
+      for (let i = 0; i < SVG_ATTR_NAMES.length; i++) {
+        const name = SVG_ATTR_NAMES[i];
+        const v = node.getAttribute(name);
+        parts.push(SVG_ATTR_NAMES[i], v == null ? '' : String(v));
       }
-      if (isSvg) {
-        const maps = [node._attrs, node.attributes];
-        for (let m = 0; m < 2; m++) {
-          const map = maps[m];
-          if (!map || typeof map !== 'object') continue;
-          try {
-            if (map instanceof Map || typeof map.keys === 'function') {
-              for (const k of map.keys()) {
-                const lk = String(k).toLowerCase();
-                if (lk === 'viewbox' || lk === 'width' || lk === 'height') parts.push('#sm', lk, map.get(k));
-              }
-            } else {
-              const oks = Object.keys(map);
-              for (let oi = 0; oi < oks.length; oi++) {
-                const lk = String(oks[oi]).toLowerCase();
-                if (lk === 'viewbox' || lk === 'width' || lk === 'height') parts.push('#sm', lk, map[oks[oi]]);
-              }
+    }
+    if (hasGetAttr) {
+      for (let i = 0; i < SPAN_ATTR_NAMES.length; i++) {
+        const v = node.getAttribute(SPAN_ATTR_NAMES[i]);
+        if (v !== null && v !== undefined && v !== '') parts.push(SPAN_ATTR_NAMES[i], v);
+      }
+    }
+    if (isSvg) {
+      const maps = [node._attrs, node.attributes];
+      for (let m = 0; m < 2; m++) {
+        const map = maps[m];
+        if (!map || typeof map !== 'object') continue;
+        try {
+          if (map instanceof Map || typeof map.keys === 'function') {
+            for (const k of map.keys()) {
+              const lk = String(k).toLowerCase();
+              if (lk === 'viewbox' || lk === 'width' || lk === 'height') parts.push('#sm', lk, map.get(k));
             }
-          } catch (_e) { /* ignore */ }
-        }
+          } else {
+            const oks = Object.keys(map);
+            for (let oi = 0; oi < oks.length; oi++) {
+              const lk = String(oks[oi]).toLowerCase();
+              if (lk === 'viewbox' || lk === 'width' || lk === 'height') parts.push('#sm', lk, map[oks[oi]]);
+            }
+          }
+        } catch (_e) { /* ignore */ }
       }
-      const am = node.attributes;
-      const am2 = node._attrs;
-      for (let m = 0; m < SPAN_MAP_KEYS.length; m++) {
-        const k = SPAN_MAP_KEYS[m];
-        const v1 = am instanceof Map ? am.get(k) : am && typeof am === 'object' ? am[k] : undefined;
-        const v2 = am2 instanceof Map ? am2.get(k) : am2 && typeof am2 === 'object' ? am2[k] : undefined;
-        if (v1 !== undefined && v1 !== null && v1 !== '') parts.push('#m1', k, v1);
-        if (v2 !== undefined && v2 !== null && v2 !== '') parts.push('#m2', k, v2);
-      }
-    } catch (_e) { parts.push('#node-err'); }
+    }
+    const am = node.attributes;
+    const am2 = node._attrs;
+    for (let m = 0; m < SPAN_MAP_KEYS.length; m++) {
+      const k = SPAN_MAP_KEYS[m];
+      const v1 = am instanceof Map ? am.get(k) : am && typeof am === 'object' ? am[k] : undefined;
+      const v2 = am2 instanceof Map ? am2.get(k) : am2 && typeof am2 === 'object' ? am2[k] : undefined;
+      if (v1 !== undefined && v1 !== null && v1 !== '') parts.push('#m1', k, v1);
+      if (v2 !== undefined && v2 !== null && v2 !== '') parts.push('#m2', k, v2);
+    }
     return parts;
+  }
+
+  function styleFieldsOfNode(node, record, sink) {
+    try {
+      pushMemoNodeStyleSlice(node, record, sink);
+      styleFieldsOfNodeExtras(node, sink);
+    } catch (_e) { sink.push('#node-err'); }
+    return sink;
   }
   function fieldsEqual(a, b) {
     if (a === b) return true;
@@ -1341,11 +1550,20 @@ export function createLayoutEngine(options = {}) {
       const rec = recordFor(node, getter);
       const cachedFields = cached.fields[i];
       if (!cachedFields) return false;
-      fieldCompareSink.arr = cachedFields;
-      fieldCompareSink.idx = 0;
-      fieldCompareSink.bad = false;
-      styleFieldsOfNode(node, rec, fieldCompareSink);
-      if (fieldCompareSink.bad || fieldCompareSink.idx !== cachedFields.length) return false;
+      const sliceLen = matchMemoNodeStyleSlice(node, rec, cachedFields);
+      if (sliceLen < 0) {
+        fieldCompareSink.arr = cachedFields;
+        fieldCompareSink.idx = 0;
+        fieldCompareSink.bad = false;
+        styleFieldsOfNode(node, rec, fieldCompareSink);
+        if (fieldCompareSink.bad || fieldCompareSink.idx !== cachedFields.length) return false;
+      } else {
+        fieldCompareSink.arr = cachedFields;
+        fieldCompareSink.idx = sliceLen;
+        fieldCompareSink.bad = false;
+        try { styleFieldsOfNodeExtras(node, fieldCompareSink); } catch (_e) { fieldCompareSink.push('#node-err'); }
+        if (fieldCompareSink.bad || fieldCompareSink.idx !== cachedFields.length) return false;
+      }
       v2RecordFor(node, v2Getter, rec, hitPair, V2_PROBE);
       for (let s = 0; s < 2; s++) {
         const slot = i * 2 + s;
