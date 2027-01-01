@@ -72,17 +72,40 @@ function fail(code, message) {
   throw new Sgp1DecodeError(code, message);
 }
 
-function decodeUtf8Strict(bytes, start, end) {
+function asciiBytesToString(bytes, start, end) {
+  const len = end - start;
+  if (len <= 0) return '';
+  if (len <= 4096) return String.fromCharCode.apply(null, bytes.subarray(start, end));
   let out = '';
+  for (let k = 0; k < len; k += 4096) {
+    out += String.fromCharCode.apply(null, bytes.subarray(start + k, k + 4096 < len ? start + k + 4096 : end));
+  }
+  return out;
+}
+
+function charCodesToString(codes) {
+  const len = codes.length;
+  if (len <= 0) return '';
+  if (len <= 4096) return String.fromCharCode.apply(null, codes);
+  let out = '';
+  for (let k = 0; k < len; k += 4096) out += String.fromCharCode.apply(null, codes.slice(k, k + 4096));
+  return out;
+}
+
+function decodeUtf8Strict(bytes, start, end) {
   let i = start;
+  while (i < end && bytes[i] < 0x80) i += 1;
+  if (i === end) return asciiBytesToString(bytes, start, end);
+  const codes = [];
+  for (let k = start; k < i; k += 1) codes.push(bytes[k]);
   while (i < end) {
     const b0 = bytes[i++];
-    if (b0 < 0x80) { out += String.fromCharCode(b0); continue; }
+    if (b0 < 0x80) { codes.push(b0); continue; }
     if (b0 >= 0xc2 && b0 <= 0xdf) {
       if (i >= end) fail('INVALID_UTF8', 'truncated 2-byte utf8');
       const b1 = bytes[i++];
       if ((b1 & 0xc0) !== 0x80) fail('INVALID_UTF8', 'bad utf8 continuation');
-      out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+      codes.push(((b0 & 0x1f) << 6) | (b1 & 0x3f));
       continue;
     }
     if (b0 >= 0xe0 && b0 <= 0xef) {
@@ -91,7 +114,7 @@ function decodeUtf8Strict(bytes, start, end) {
       if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) fail('INVALID_UTF8', 'bad utf8 continuation');
       if (b0 === 0xe0 && b1 < 0xa0) fail('INVALID_UTF8', 'overlong utf8');
       if (b0 === 0xed && b1 >= 0xa0) fail('INVALID_UTF8', 'surrogate in utf8');
-      out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+      codes.push(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
       continue;
     }
     if (b0 >= 0xf0 && b0 <= 0xf4) {
@@ -102,20 +125,28 @@ function decodeUtf8Strict(bytes, start, end) {
       if (b0 === 0xf4 && b1 >= 0x90) fail('INVALID_UTF8', 'codepoint > U+10FFFF');
       const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
       const u = cp - 0x10000;
-      out += String.fromCharCode(0xd800 + (u >> 10), 0xdc00 + (u & 0x3ff));
+      codes.push(0xd800 + (u >> 10), 0xdc00 + (u & 0x3ff));
       continue;
     }
     fail('INVALID_UTF8', 'invalid utf8 leading byte');
   }
-  return out;
+  return charCodesToString(codes);
 }
 
 export function sgp1Checksum(input) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const len = bytes.length;
   let hash = 0x811c9dc5;
-  for (let i = 0; i < bytes.length; i += 1) {
-    const b = i >= 40 && i < 44 ? 0 : bytes[i];
-    hash = Math.imul(hash ^ b, 0x01000193) >>> 0;
+  const headEnd = len < 40 ? len : 40;
+  for (let i = 0; i < headEnd; i += 1) {
+    hash = Math.imul(hash ^ bytes[i], 0x01000193) >>> 0;
+  }
+  const zeroEnd = len < 44 ? len : 44;
+  for (let i = headEnd; i < zeroEnd; i += 1) {
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  for (let i = zeroEnd; i < len; i += 1) {
+    hash = Math.imul(hash ^ bytes[i], 0x01000193) >>> 0;
   }
   return hash >>> 0;
 }
@@ -210,7 +241,6 @@ export function decodeSgp1(input) {
       if (valueKind > 9) fail('BAD_VALUE_KIND', 'valueKind ' + valueKind + ' unknown');
       const important = (word1 & 1) !== 0;
       const aux = (word1 >>> 8) & 0xff;
-      const need = (count) => { if (cursor + count > rowEnd || count < 0) fail('VALUE_BOUNDS', 'entry value words past row end'); };
       let value = null;
       let valueId;
       switch (valueKind) {
@@ -218,12 +248,12 @@ export function decodeSgp1(input) {
           value = null;
           break;
         case SGP1_VK.COLOR:
-          need(4);
+          if (cursor + 4 > rowEnd) fail('VALUE_BOUNDS', 'entry value words past row end');
           value = [f32(cursor), f32(cursor + 1), f32(cursor + 2), f32(cursor + 3)];
           cursor += 4;
           break;
         case SGP1_VK.PAINT: {
-          need(5);
+          if (cursor + 5 > rowEnd) fail('VALUE_BOUNDS', 'entry value words past row end');
           const color = [f32(cursor), f32(cursor + 1), f32(cursor + 2), f32(cursor + 3)];
           const urlId = u32(cursor + 4);
           cursor += 5;
@@ -233,22 +263,22 @@ export function decodeSgp1(input) {
         }
         case SGP1_VK.OPACITY:
         case SGP1_VK.NUMBER:
-          need(1);
+          if (cursor + 1 > rowEnd) fail('VALUE_BOUNDS', 'entry value words past row end');
           value = f32(cursor);
           cursor += 1;
           break;
         case SGP1_VK.LENGTH:
-          need(3);
+          if (cursor + 3 > rowEnd) fail('VALUE_BOUNDS', 'entry value words past row end');
           value = { unit: u32(cursor), value: f32(cursor + 1), pxTerm: f32(cursor + 2) };
           cursor += 3;
           break;
         case SGP1_VK.KEYWORD:
-          need(1);
+          if (cursor + 1 > rowEnd) fail('VALUE_BOUNDS', 'entry value words past row end');
           value = u32(cursor);
           cursor += 1;
           break;
         case SGP1_VK.IDENT: {
-          need(1);
+          if (cursor + 1 > rowEnd) fail('VALUE_BOUNDS', 'entry value words past row end');
           const id = u32(cursor);
           cursor += 1;
           if (id > stringCount) fail('BAD_STRING_ID', 'IDENT StringId ' + id + ' exceeds stringCount');
@@ -257,10 +287,10 @@ export function decodeSgp1(input) {
           break;
         }
         case SGP1_VK.DASH_LIST: {
-          need(1);
+          if (cursor + 1 > rowEnd) fail('VALUE_BOUNDS', 'entry value words past row end');
           const count = u32(cursor);
           cursor += 1;
-          need(count * 2);
+          if (cursor + count * 2 > rowEnd) fail('VALUE_BOUNDS', 'entry value words past row end');
           const list = new Array(count);
           for (let d = 0; d < count; d += 1) {
             list[d] = [f32(cursor), u32(cursor + 1)];
@@ -270,7 +300,7 @@ export function decodeSgp1(input) {
           break;
         }
         case SGP1_VK.URL_REF: {
-          need(1);
+          if (cursor + 1 > rowEnd) fail('VALUE_BOUNDS', 'entry value words past row end');
           const id = u32(cursor);
           cursor += 1;
           if (id > stringCount) fail('BAD_STRING_ID', 'URL_REF StringId ' + id + ' exceeds stringCount');
