@@ -164,22 +164,30 @@ test('CLIPSTATE: clipped rounded boxes followed by unclipped sibling text in one
     ];
     const plan = buildPlan(specs);
     const contentDraws = [];
+    const maskDraws = [];
     const origInstanced = gl.drawArraysInstanced;
     gl.drawArraysInstanced = (...args) => {
       contentDraws.push({ instanceCount: args[3], state: readGlState(gl) });
       return origInstanced(...args);
     };
+    const origArrays = gl.drawArrays;
+    gl.drawArrays = (...args) => {
+      maskDraws.push(args);
+      return origArrays(...args);
+    };
     renderer.beginFrame({ clear: false });
     const baseline = readGlState(gl);
     renderer.drawPlan(plan, undefined, { textures: [{ id: 'atlas' }] });
     assert.deepEqual(readGlState(gl), baseline, 'renderer GL state equals baseline after clipped boxes + sibling text');
-    assert.deepEqual(contentDraws.map((d) => d.instanceCount), [1, 1, 1, 2],
-      'three clipped box runs then one unclipped text run');
-    for (let i = 0; i < 3; i += 1) {
-      assert.equal(contentDraws[i].state.stencilTest, true, `box run ${i}: clipped content under STENCIL_TEST`);
-      assert.equal(contentDraws[i].state.stencilFunc.func, gl.EQUAL, `box run ${i}: EQUAL`);
-    }
-    const textDraw = contentDraws[3];
+    assert.equal(maskDraws.length, 0, 'M500 builtin shader clip draws no stencil mask geometry');
+    assert.deepEqual(contentDraws.map((d) => d.instanceCount), [3, 2],
+      'M500 coalesces the three clipped box runs into one instanced draw, then one unclipped text run');
+    const boxDraw = contentDraws[0];
+    assert.equal(boxDraw.state.stencilTest, false, 'builtin shader clip run does not enable STENCIL_TEST');
+    assert.equal(boxDraw.state.stencilFunc.func, gl.ALWAYS, 'builtin shader clip run keeps stencilFunc ALWAYS');
+    assert.equal(boxDraw.state.stencilMask, 0xff, 'builtin shader clip run keeps full stencil mask');
+    assert.deepEqual(boxDraw.state.colorMask, [true, true, true, true], 'builtin shader clip run has full color mask');
+    const textDraw = contentDraws[1];
     assert.equal(textDraw.state.stencilTest, false, 'sibling text run has STENCIL_TEST disabled');
     assert.equal(textDraw.state.stencilFunc.func, gl.ALWAYS, 'sibling text run has stencilFunc ALWAYS');
     assert.equal(textDraw.state.stencilMask, 0xff, 'sibling text run has full stencil mask');
@@ -189,6 +197,14 @@ test('CLIPSTATE: clipped rounded boxes followed by unclipped sibling text in one
     const textGLDraw = draws[draws.length - 1];
     const paramsLoc = INSTANCE_ATTRIBS.find((a) => a.name === 'aParams').location;
     const clipLoc = INSTANCE_ATTRIBS.find((a) => a.name === 'aClipRect').location;
+    const boxGLDraw = draws[0];
+    const boxParams = fetchInstancedAttribute(boxGLDraw, paramsLoc, 0);
+    const boxClipRect = fetchInstancedAttribute(boxGLDraw, clipLoc, 0);
+    assert.equal(Math.round(boxParams[3]) & INSTANCE_FLAGS.CLIP_PATH, INSTANCE_FLAGS.CLIP_PATH,
+      'coalesced clipped box run carries the CLIP_PATH flag');
+    assert.ok(Math.round(boxParams[2]) >= 0, 'coalesced clipped box run carries a clip table slot');
+    assert.ok(boxClipRect[2] < 0 || boxClipRect[3] < 0,
+      'resolvedClipPath instances leave the aClipRect sentinel disabled; the shader reads uClipTable');
     const aParams = fetchInstancedAttribute(textGLDraw, paramsLoc, 0);
     const aClipRect = fetchInstancedAttribute(textGLDraw, clipLoc, 0);
     assert.equal(Math.round(aParams[3]) & INSTANCE_FLAGS.CLIP_PATH, 0, 'sibling text has no CLIP_PATH flag');
