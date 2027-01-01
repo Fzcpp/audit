@@ -364,3 +364,153 @@ test('M892 parse helpers: per-function cache is bounded (oldest entries evicted)
     assert.equal(runCount(), b3, 'parseCssLengthPx recent key cached');
   });
 });
+
+function runOutcome(fn) {
+  try {
+    return { ok: true, value: fn() };
+  } catch (err) {
+    return { ok: false, ctor: err.constructor && err.constructor.name, message: err.message };
+  }
+}
+
+function assertSameOutcome(actual, expected, label) {
+  assert.equal(actual.ok, expected.ok, `${label} throw parity`);
+  if (!expected.ok) {
+    assert.equal(actual.ctor, expected.ctor, `${label} error ctor parity`);
+    assert.equal(actual.message, expected.message, `${label} error message parity`);
+  }
+  return actual.value;
+}
+
+test('M892 r2 P1-1: Symbol and non-string inputs match baseline ToString / type contracts (bound vs unbound)', () => {
+  const adapter = query.createSvgQueryKernelAdapter(wasmExports);
+  const nonStringInputs = [
+    Symbol('x'), Symbol(), 0, 12, 12.5, -1, NaN, Infinity, 1n, 10n,
+    null, undefined, true, false, {}, [], { toString: () => '12px' },
+  ];
+  for (const input of nonStringInputs) {
+    const desc = typeof input === 'symbol' || typeof input === 'bigint'
+      ? String(input)
+      : String(JSON.stringify(input));
+    for (const rfs of [undefined, 16, 20]) {
+      const oracle = withUnbound(() => runOutcome(() => query.parseCssLengthPx(input, rfs)));
+      const bound = withKernel(adapter, () => runOutcome(() => query.parseCssLengthPx(input, rfs)));
+      assertSameOutcome(bound, oracle, `parseCssLengthPx(${desc}, ${rfs})`);
+      if (oracle.ok) {
+        assert.deepEqual(bound.value, oracle.value, `parseCssLengthPx(${desc}, ${rfs}) value`);
+      }
+    }
+    for (const fnName of ['parseViewBox', 'parseSvgLengthAttr']) {
+      const oracle = withUnbound(() => runOutcome(() => query[fnName](input)));
+      const bound = withKernel(adapter, () => runOutcome(() => query[fnName](input)));
+      assertSameOutcome(bound, oracle, `${fnName}(${desc})`);
+      if (oracle.ok) assert.deepEqual(bound.value, oracle.value, `${fnName}(${desc}) value`);
+    }
+  }
+
+  // Symbol throws TypeError with the exact baseline message and is never cached.
+  const sym = Symbol('never-cached');
+  withKernel(adapter, () => {
+    for (let i = 0; i < 3; i += 1) {
+      const r = runOutcome(() => query.parseCssLengthPx(sym, 16));
+      assert.equal(r.ok, false);
+      assert.equal(r.ctor, 'TypeError');
+      assert.equal(r.message, 'Cannot convert a Symbol value to a string');
+    }
+    // Same Symbol description as a plain string input must still work independently.
+    assert.equal(query.parseCssLengthPx('12px', 16), 12);
+  });
+});
+
+test('M892 r2 P1-2: long radix tokens use exact Number() precision; short radix and decimals use the kernel', () => {
+  const adapter = query.createSvgQueryKernelAdapter(wasmExports);
+  const repros = [
+    '0o6462156161677762015 0 24 24',
+    '0x71758cf785e3ea9e748b336c47f 0 24 24',
+  ];
+  for (const raw of repros) {
+    const oracle = withUnbound(() => query.parseViewBox(raw));
+    withKernel(adapter, () => {
+      const a = query.parseViewBox(raw);
+      const b = query.parseViewBox(raw);
+      assert.deepEqual(a, oracle);
+      assert.deepEqual(b, oracle);
+      assert.notEqual(a, b);
+      assert.ok(Object.is(a.minX, oracle.minX), `${raw} minX exact`);
+      assert.ok(Object.is(a.minY, oracle.minY), `${raw} minY exact`);
+      assert.ok(Object.is(a.width, oracle.width), `${raw} width exact`);
+      assert.ok(Object.is(a.height, oracle.height), `${raw} height exact`);
+    });
+  }
+
+  const { exportsObj, memory, counts } = wrapQueryExports();
+  const countingAdapter = query.createSvgQueryKernelAdapter(exportsObj, memory);
+  withKernel(countingAdapter, () => {
+    const runCount = () => counts.air_svg_query_run || 0;
+    // Short radix (< 12 chars) still routes through the kernel adapter.
+    let before = runCount();
+    assert.deepEqual(query.parseViewBox('0x10 0o10 0b10 0x2A'), withUnbound(() => query.parseViewBox('0x10 0o10 0b10 0x2A')));
+    assert.equal(runCount(), before + 1, 'short radix viewBox routes through adapter');
+    before = runCount();
+    assert.deepEqual(query.parseViewBox('0x12345 0xabcde 0x12 0x34'), withUnbound(() => query.parseViewBox('0x12345 0xabcde 0x12 0x34')));
+    assert.equal(runCount(), before + 1, '11-char hex token (incl. prefix) still routes through adapter');
+
+    // Long radix (> 11 chars) bypasses the adapter for exact Number() precision.
+    before = runCount();
+    assert.deepEqual(query.parseViewBox('0x71758cf785e3ea9e748b336c47f 0x123456789abc 24 24'), withUnbound(() => query.parseViewBox('0x71758cf785e3ea9e748b336c47f 0x123456789abc 24 24')));
+    assert.equal(runCount(), before, 'long radix viewBox bypasses adapter');
+  });
+});
+
+test('M892 r2 P1-2: 5000 random >53-bit hex/oct/bin viewBox tokens match baseline with 0 differences', () => {
+  const adapter = query.createSvgQueryKernelAdapter(wasmExports);
+  let seed = 0x5eed1234;
+  const rnd = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  const alphabets = [
+    ['0x', '0123456789abcdefABCDEF', 14],
+    ['0o', '01234567', 20],
+    ['0b', '01', 58],
+  ];
+  withKernel(adapter, () => {
+    for (let i = 0; i < 5000; i += 1) {
+      const parts = [];
+      for (let j = 0; j < 4; j += 1) {
+        const [prefix, digits, minLen] = alphabets[Math.floor(rnd() * alphabets.length)];
+        const len = minLen + Math.floor(rnd() * 40);
+        let tok = prefix;
+        for (let k = 0; k < len; k += 1) tok += digits[Math.floor(rnd() * digits.length)];
+        if (j < 2 && rnd() < 0.5) tok = tok.toUpperCase();
+        parts.push(tok);
+      }
+      // Ensure width/height positions (indices 2,3) are always finite (> 2^53)
+      // by forcing positive sign and varying radix placement across positions.
+      const raw = i % 2 === 0
+        ? `${parts[0]} ${parts[1]} ${parts[2]} ${parts[3]}`
+        : `0 ${parts[0]} ${parts[2]} ${parts[3]}`;
+      const oracle = withUnbound(() => query.parseViewBox(raw));
+      const first = query.parseViewBox(raw);
+      const second = query.parseViewBox(raw);
+      if (oracle === null || first === null) {
+        assert.equal(first, oracle, `case ${i} null parity: ${raw}`);
+      } else {
+        assert.ok(
+          Object.is(first.minX, oracle.minX) && Object.is(first.minY, oracle.minY)
+          && Object.is(first.width, oracle.width) && Object.is(first.height, oracle.height),
+          `case ${i} exact parity: ${raw} -> ${JSON.stringify(first)} vs ${JSON.stringify(oracle)}`,
+        );
+      }
+      if (second === null || oracle === null) {
+        assert.equal(second, oracle, `case ${i} cached null parity`);
+      } else {
+        assert.ok(
+          Object.is(second.minX, oracle.minX) && Object.is(second.minY, oracle.minY)
+          && Object.is(second.width, oracle.width) && Object.is(second.height, oracle.height),
+          `case ${i} cached exact parity: ${raw}`,
+        );
+      }
+    }
+  });
+});

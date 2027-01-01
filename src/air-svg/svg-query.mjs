@@ -3435,12 +3435,6 @@ export function safeGet(obj, key) {
   }
 }
 
-/**
- * Parse a `viewBox` attribute string into `{minX, minY, width, height}`
- * or null. All four numbers must be finite and width/height positive;
- * malformed input (`NaN`, wrong arity, negative size) yields null so
- * callers fall back gracefully instead of emitting `NaN` dimensions.
- */
 const SVG_PARSE_KERNEL_CACHE_LIMIT = 128;
 const parseViewBoxKernelCache = new Map();
 const parseSvgLengthAttrKernelCache = new Map();
@@ -3470,9 +3464,36 @@ function writeSvgParseKernelCache(cache, key, value) {
   cache.set(key, value);
 }
 
+function parseViewBoxJsOracle(raw) {
+  if (typeof raw !== 'string') return null;
+  const parts = raw.trim().split(/[\s,]+/).filter(Boolean).map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return null;
+  if (!(parts[2] > 0) || !(parts[3] > 0)) return null;
+  return { minX: parts[0], minY: parts[1], width: parts[2], height: parts[3] };
+}
+
+// The Rust query kernel's js_number_strict accumulates 0x/0o/0b literals one
+// digit at a time in f64, which double-rounds values above 2^53. Long radix
+// tokens (length > 11 incl. prefix) take the exact JS Number() oracle path;
+// shorter radix tokens and ordinary decimals stay on the kernel path.
+function hasLongRadixToken(raw) {
+  if (!/0[xXoObB]/.test(raw)) return false;
+  for (const token of raw.trim().split(/[\s,]+/)) {
+    if (token.length > 11 && /^0[xXoObB]/.test(token)) return true;
+  }
+  return false;
+}
+
+/**
+ * Parse a `viewBox` attribute string into `{minX, minY, width, height}`
+ * or null. All four numbers must be finite and width/height positive;
+ * malformed input (`NaN`, wrong arity, negative size) yields null so
+ * callers fall back gracefully instead of emitting `NaN` dimensions.
+ */
 export function parseViewBox(raw) {
   if (activeSvgQueryKernel !== null) {
     if (typeof raw !== 'string') return null;
+    if (hasLongRadixToken(raw)) return parseViewBoxJsOracle(raw);
     syncSvgParseKernelCaches();
     const cached = readSvgParseKernelCache(parseViewBoxKernelCache, raw);
     if (cached !== undefined) {
@@ -3491,11 +3512,7 @@ export function parseViewBox(raw) {
     );
     return result;
   }
-  if (typeof raw !== 'string') return null;
-  const parts = raw.trim().split(/[\s,]+/).filter(Boolean).map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return null;
-  if (!(parts[2] > 0) || !(parts[3] > 0)) return null;
-  return { minX: parts[0], minY: parts[1], width: parts[2], height: parts[3] };
+  return parseViewBoxJsOracle(raw);
 }
 
 export const PAR_ALIGN_RE = /^(xMin|xMid|xMax)(YMin|YMid|YMax)$/;
@@ -3839,11 +3856,13 @@ export function svgAspectRatioOf(node) {
 // `value` is the pixel length when `kind === 'px'`.
 export function parseCssLengthPx(text, rootFontSize) {
   if (activeSvgQueryKernel !== null) {
-    syncSvgParseKernelCaches();
     if (typeof text !== 'string') {
-      const direct = activeSvgQueryKernel.parseCssLengthPx(text, rootFontSize);
-      return typeof direct === 'number' ? direct : null;
+      // Baseline RegExp.exec coerces via ToString: a Symbol throws TypeError
+      // and other primitives stringify. Template interpolation has the same
+      // semantics (and the same TypeError message) before cache/kernel use.
+      text = `${text}`;
     }
+    syncSvgParseKernelCaches();
     const rfsKey = typeof rootFontSize === 'number' ? String(rootFontSize) : 'nonnum';
     const key = `${text}\u0000${rfsKey}`;
     const cached = readSvgParseKernelCache(parseCssLengthPxKernelCache, key);
