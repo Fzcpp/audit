@@ -547,8 +547,13 @@ function layoutMemoValueTag(value) {
   return null;
 }
 
+// Objects already deep-frozen by this helper. A later call skips the recursive walk of such a
+// subtree (its children were frozen in the same pass, and a frozen object's slots cannot change).
+const deepFrozenValues = new WeakSet();
+
 function deepFreezeValue(value, seen) {
   if (!value || typeof value !== 'object' || seen.has(value)) return value;
+  if (deepFrozenValues.has(value)) return value;
   seen.add(value);
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i += 1) deepFreezeValue(value[i], seen);
@@ -558,6 +563,7 @@ function deepFreezeValue(value, seen) {
   }
   try {
     Object.freeze(value);
+    deepFrozenValues.add(value);
   } catch (_freezeError) {
     // Hostile/exotic object: leave unfrozen.
   }
@@ -1209,6 +1215,137 @@ function descriptorFingerprint(style, defaultFamily, defaultSizePx) {
   return `${familyTag.length}#${familyTag}|${sizeTag.length}#${sizeTag}|${fields}`;
 }
 
+// Identity-keyed outer cache for descriptorMemoEntry: reuses the precomputed `{ spec, fingerprint }`
+// entry while every DESCRIPTOR_STYLE_KEYS value still matches its snapshot, so repeated per-glyph
+// advance/kern lookups skip readStyleFieldsForMemo/memoTag/string concatenation entirely.
+// computeFontDescriptorFromStyle reads no other style keys (fontFamilyStrId is only consulted by
+// familyListInputOf inside candidate selection, which never trusts a descriptor entry alone).
+const descriptorIdentityCache = new WeakMap();
+const MAX_SNAPSHOT_ARRAY_LENGTH = 256;
+
+function isPlainDescriptorIdentityTarget(value) {
+  if (value === null || typeof value !== 'object') return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch (_protoError) {
+    return false;
+  }
+}
+
+// Getter-free property descriptor scan on the key-hit path only: accessors on `value` or
+// Object.prototype bypass identity caching (class instances never reach this point).
+function hasOnlyDataPropertiesOnChain(value) {
+  try {
+    for (let i = 0; i < DESCRIPTOR_STYLE_KEYS.length; i += 1) {
+      let current = value;
+      while (current !== null) {
+        const pd = Object.getOwnPropertyDescriptor(current, DESCRIPTOR_STYLE_KEYS[i]);
+        if (pd !== undefined) {
+          if (!('value' in pd)) return false;
+          break;
+        }
+        current = Object.getPrototypeOf(current);
+      }
+    }
+    return true;
+  } catch (_descError) {
+    return false;
+  }
+}
+
+function snapshotDescriptorFields(style) {
+  const kinds = new Array(DESCRIPTOR_STYLE_KEYS.length);
+  const vals = new Array(DESCRIPTOR_STYLE_KEYS.length);
+  const items = new Array(DESCRIPTOR_STYLE_KEYS.length);
+  for (let i = 0; i < DESCRIPTOR_STYLE_KEYS.length; i += 1) {
+    let raw;
+    try {
+      raw = style[DESCRIPTOR_STYLE_KEYS[i]];
+    } catch (_readError) {
+      return null;
+    }
+    if (raw === null || typeof raw === 'string' || typeof raw === 'boolean' || raw === undefined) {
+      kinds[i] = 0;
+      vals[i] = raw;
+      items[i] = null;
+      continue;
+    }
+    if (typeof raw === 'number') {
+      if (!Number.isFinite(raw)) return null;
+      kinds[i] = 0;
+      vals[i] = raw;
+      items[i] = null;
+      continue;
+    }
+    if (typeof raw === 'object' && isArrayValue(raw)) {
+      let length;
+      try {
+        length = raw.length;
+      } catch (_lengthError) {
+        return null;
+      }
+      if (!Number.isSafeInteger(length) || length < 0 || length > MAX_SNAPSHOT_ARRAY_LENGTH) return null;
+      const copy = new Array(length);
+      try {
+        for (let j = 0; j < length; j += 1) {
+          const item = raw[j];
+          const itemType = typeof item;
+          if (item !== null && itemType !== 'string' && itemType !== 'number'
+            && itemType !== 'boolean' && itemType !== 'undefined') return null;
+          if (itemType === 'number' && !Number.isFinite(item)) return null;
+          copy[j] = item;
+        }
+      } catch (_itemError) {
+        return null;
+      }
+      kinds[i] = 1;
+      vals[i] = length;
+      items[i] = copy;
+      continue;
+    }
+    return null;
+  }
+  return { kinds, vals, items };
+}
+
+// Inline-friendly match for one scalar field: NaN never matches (NaN !== NaN falls through to
+// computeDescriptorMemoEntry, whose memoTag(n:NaN) is content-tagged, never stale).
+function descriptorScalarSlotMatches(style, key, expected) {
+  return style[key] === expected;
+}
+
+function descriptorArraySlotMatches(style, key, snap, len) {
+  try {
+    const current = style[key];
+    if (!isArrayValue(current) || current.length !== len) return false;
+    for (let j = 0; j < len; j += 1) {
+      if (current[j] !== snap[j]) return false;
+    }
+    return true;
+  } catch (_itemError) {
+    return false;
+  }
+}
+
+function descriptorMatchesSnapshot(style, slot) {
+  const kinds = slot.kinds;
+  const vals = slot.vals;
+  const items = slot.items;
+  try {
+    for (let i = 0; i < DESCRIPTOR_STYLE_KEYS.length; i += 1) {
+      if (kinds[i] === 0) {
+        if (!descriptorScalarSlotMatches(style, DESCRIPTOR_STYLE_KEYS[i], vals[i])) return false;
+      } else if (!descriptorArraySlotMatches(style, DESCRIPTOR_STYLE_KEYS[i], items[i], vals[i])) {
+        return false;
+      }
+    }
+    return true;
+  } catch (_readError) {
+    return false;
+  }
+}
+
 function cloneDescriptor(descriptor) {
   return {
     ...descriptor,
@@ -1216,9 +1353,7 @@ function cloneDescriptor(descriptor) {
   };
 }
 
-// Internal read-only template cache: hot per-glyph advance/kern lookups reuse the frozen
-// descriptor entry (and its already-computed fingerprint key) without cloneDescriptor/spread work.
-function descriptorMemoEntry(style, defaultFamily, defaultSizePx) {
+function computeDescriptorMemoEntry(style, defaultFamily, defaultSizePx) {
   const fingerprint = descriptorFingerprint(style, defaultFamily, defaultSizePx);
   if (fingerprint !== null && fingerprint.length <= 2048) {
     const cached = descriptorMemo.get(fingerprint);
@@ -1242,6 +1377,37 @@ function descriptorMemoEntry(style, defaultFamily, defaultSizePx) {
     spec: Object.freeze({ ...computed, familyList: computed.familyList === null ? null : Object.freeze(computed.familyList) }),
     fingerprint: null,
   };
+}
+
+// Internal read-only template cache: hot per-glyph advance/kern lookups reuse the frozen
+// descriptor entry (and its already-computed fingerprint key) without cloneDescriptor/spread work.
+function descriptorMemoEntry(style, defaultFamily, defaultSizePx) {
+  if (!isPlainDescriptorIdentityTarget(style)) {
+    return computeDescriptorMemoEntry(style, defaultFamily, defaultSizePx);
+  }
+  const slot = descriptorIdentityCache.get(style);
+  if (slot !== undefined && slot.defaultFamily === defaultFamily && slot.defaultSizePx === defaultSizePx
+    && descriptorMatchesSnapshot(style, slot)) {
+    parseMemoStats.descriptor.hits += 1;
+    return slot.entry;
+  }
+  const entry = computeDescriptorMemoEntry(style, defaultFamily, defaultSizePx);
+  const snap = isPlainDescriptorIdentityTarget(style) && hasOnlyDataPropertiesOnChain(style)
+    ? snapshotDescriptorFields(style)
+    : null;
+  if (snap === null) {
+    descriptorIdentityCache.delete(style);
+    return entry;
+  }
+  descriptorIdentityCache.set(style, {
+    defaultFamily,
+    defaultSizePx,
+    kinds: snap.kinds,
+    vals: snap.vals,
+    items: snap.items,
+    entry,
+  });
+  return entry;
 }
 
 // Public callers get a fresh unfrozen descriptor (and mutable familyList) on both miss and hit.
@@ -2343,8 +2509,16 @@ export function createAssemblyFontEngine(options = {}) {
     }
 
     // Internal callers receive the frozen cached arrays directly (read-only iteration only).
-    function orderedCandidatesEntry(face, specEntry) {
-      const { spec, fingerprint } = specEntry || descriptorMemoEntry(face, defaultFamily, defaultSizePx);
+    // `resolvedCandidates` is an optional pre-verified candidate result bound to `specEntry`
+    // by fontLookupForFace's WeakMap fast path (same specEntry reference ⇒ same family/weight/
+    // style fields verified by descriptorMatchesSnapshot, and resolveFontFamilyList is null).
+    function orderedCandidatesEntry(face, specEntry, resolvedCandidates) {
+      if (resolvedCandidates !== undefined) {
+        parseMemoStats.orderedCandidates.hits += 1;
+        return resolvedCandidates;
+      }
+      const resolvedSpecEntry = specEntry || descriptorMemoEntry(face, defaultFamily, defaultSizePx);
+      const { spec, fingerprint } = resolvedSpecEntry;
       const memoKey = candidateMemoKey(face, spec, fingerprint);
       if (memoKey !== null) {
         const cached = candidateMemo.get(memoKey);
@@ -2517,19 +2691,46 @@ export function createAssemblyFontEngine(options = {}) {
     function resolveEntryForCodePoint(face, codePoint) {
       const cp = normalizeFaceCodePoint(codePoint);
       if (cp === null) return null;
-      const { entries: candidates } = orderedCandidatesEntry(face);
+      const { candidates } = fontLookupForFace(face);
       const found = findCoveringEntry(candidates, cp);
       return found ? found.entry : null;
     }
+
+    // Per-face plan cache (WeakMap so face objects GC freely). When descriptorMemoEntry returns the
+    // exact same specEntry for a face with a non-null fingerprint and no resolveFontFamilyList hook,
+    // candidateMemoKey and requestedFamilyNames depend only on specEntry/spec.family/descriptor
+    // fields already verified by the descriptor snapshot, so candidate key rebuilding is skipped
+    // through orderedCandidatesEntry's pre-verified path (keeping candidate memo hit stats intact).
+    const faceLookupFastCache = new WeakMap();
 
     // Per-glyph advance/kern resolve spec + candidates once from the same memoized entry
     // (reused across the hot lookups without cloning or slicing arrays). The key returned by
     // orderedCandidatesEntry is the candidate memo key: it covers every descriptor field +
     // default + family + mode, so it also binds the glyph/kern memos to exact face selection.
     function fontLookupForFace(face) {
+      const canFast = face !== null && typeof face === 'object' && !resolveFontFamilyList;
+      if (canFast) {
+        const fast = faceLookupFastCache.get(face);
+        if (fast !== undefined) {
+          const specEntry = descriptorMemoEntry(face, defaultFamily, defaultSizePx);
+          if (specEntry === fast.specEntry && specEntry.fingerprint !== null) {
+            orderedCandidatesEntry(face, specEntry, fast.candidatesEntry);
+            return fast.lookup;
+          }
+        }
+      }
       const specEntry = descriptorMemoEntry(face, defaultFamily, defaultSizePx);
-      const candidates = orderedCandidatesEntry(face, specEntry);
-      return { key: candidates.key, spec: specEntry.spec, names: candidates.names, candidates: candidates.entries };
+      const candidatesEntry = orderedCandidatesEntry(face, specEntry);
+      const lookup = {
+        key: candidatesEntry.key,
+        spec: specEntry.spec,
+        names: candidatesEntry.names,
+        candidates: candidatesEntry.entries,
+      };
+      if (canFast && specEntry.fingerprint !== null) {
+        faceLookupFastCache.set(face, { specEntry, candidatesEntry, lookup });
+      }
+      return lookup;
     }
 
     return {
