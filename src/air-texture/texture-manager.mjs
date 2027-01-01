@@ -1326,17 +1326,24 @@ export function createTextureManager(options = {}) {
         });
       }
     };
-    const texelDiffers = (idx) => {
-      for (let b = 0; b < bpp; b += 1) {
-        if (pixels[idx + b] !== shadow[idx + b]) return true;
-      }
-      return false;
-    };
+    const bpp4 = bpp === 4;
     for (let y = 0; y < height; y += 1) {
       const rowBase = y * rowStride;
       let x = 0;
       while (x < width) {
-        if (!texelDiffers(rowBase + x * bpp)) {
+        const i0 = rowBase + x * bpp;
+        let differs = false;
+        if (bpp4) {
+          differs = pixels[i0] !== shadow[i0]
+            || pixels[i0 + 1] !== shadow[i0 + 1]
+            || pixels[i0 + 2] !== shadow[i0 + 2]
+            || pixels[i0 + 3] !== shadow[i0 + 3];
+        } else {
+          for (let b = 0; b < bpp; b += 1) {
+            if (pixels[i0 + b] !== shadow[i0 + b]) { differs = true; break; }
+          }
+        }
+        if (!differs) {
           x += 1;
           continue;
         }
@@ -1344,14 +1351,38 @@ export function createTextureManager(options = {}) {
         let lastDiff = x;
         let scanX = x + 1;
         while (scanX < width) {
-          if (texelDiffers(rowBase + scanX * bpp)) {
+          const i1 = rowBase + scanX * bpp;
+          let scanDiffers = false;
+          if (bpp4) {
+            scanDiffers = pixels[i1] !== shadow[i1]
+              || pixels[i1 + 1] !== shadow[i1 + 1]
+              || pixels[i1 + 2] !== shadow[i1 + 2]
+              || pixels[i1 + 3] !== shadow[i1 + 3];
+          } else {
+            for (let b = 0; b < bpp; b += 1) {
+              if (pixels[i1 + b] !== shadow[i1 + b]) { scanDiffers = true; break; }
+            }
+          }
+          if (scanDiffers) {
             lastDiff = scanX;
             scanX += 1;
             continue;
           }
           let bridged = -1;
           for (let gap = 1; gap <= 2 && scanX + gap < width; gap += 1) {
-            if (texelDiffers(rowBase + (scanX + gap) * bpp)) {
+            const i2 = rowBase + (scanX + gap) * bpp;
+            let gapDiffers = false;
+            if (bpp4) {
+              gapDiffers = pixels[i2] !== shadow[i2]
+                || pixels[i2 + 1] !== shadow[i2 + 1]
+                || pixels[i2 + 2] !== shadow[i2 + 2]
+                || pixels[i2 + 3] !== shadow[i2 + 3];
+            } else {
+              for (let b = 0; b < bpp; b += 1) {
+                if (pixels[i2 + b] !== shadow[i2 + b]) { gapDiffers = true; break; }
+              }
+            }
+            if (gapDiffers) {
               bridged = scanX + gap;
               break;
             }
