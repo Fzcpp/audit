@@ -284,3 +284,74 @@ test('charsetToTextFileContent orders code points ascending and writeCharsetText
   assert.equal(text.includes('~'), true);
   assert.equal(text.includes('中'), true);
 });
+
+test('extractCharsetFromSite decodes JS unicode escapes in .js and .mjs files', (t) => {
+  const site = makeTempDir(t, 'air-font-bake-charset-esc-');
+  writeFile(site, 'game.js', String.raw`const a = '\u6CE2\u6B21'; const b = '\u{5B57}';`);
+  writeFile(site, 'mod.mjs', String.raw`export const c = '\u653B\u51FB';`);
+
+  const result = extractCharsetFromSite(site);
+  const set = new Set(result.codePoints);
+  assert.equal(set.has(0x6ce2), true); // 波
+  assert.equal(set.has(0x6b21), true); // 次
+  assert.equal(set.has(0x5b57), true); // 字（\u{X..} 花括号形式）
+  assert.equal(set.has(0x653b), true); // 攻（.mjs 同样解码）
+  assert.equal(set.has(0x51fb), true); // 击
+
+  const jsEntry = result.perFile.find((f) => f.path === 'game.js');
+  assert.equal(jsEntry.codePoints.includes(0x6ce2), true);
+  assert.equal(jsEntry.codePoints.includes(0x6b21), true);
+  assert.equal(jsEntry.codePoints.includes(0x5b57), true);
+  assert.equal(jsEntry.codePointCount, jsEntry.codePoints.length);
+  for (let i = 1; i < jsEntry.codePoints.length; i += 1) {
+    assert.ok(jsEntry.codePoints[i - 1] < jsEntry.codePoints[i]);
+  }
+});
+
+test('extractCharsetFromSite ignores invalid JS unicode escapes and respects excludeControlChars', (t) => {
+  const site = makeTempDir(t, 'air-font-bake-charset-esc-invalid-');
+  writeFile(
+    site,
+    'bad.js',
+    String.raw`const x = '\uD800\uDFFF\u{110000}\u{DFFF}\u0001\u007f';`,
+  );
+
+  const withControls = extractCharsetFromSite(site, { includeAsciiPrintable: false });
+  assert.equal(withControls.codePoints.includes(0xd800), false);
+  assert.equal(withControls.codePoints.includes(0xdfff), false);
+  assert.equal(withControls.codePoints.includes(0x110000), false);
+  assert.equal(withControls.codePoints.includes(0x01), true);
+  assert.equal(withControls.codePoints.includes(0x7f), true);
+  for (const cp of withControls.codePoints) assert.equal(isValidScalarCodePoint(cp), true);
+
+  const withoutControls = extractCharsetFromSite(site, { includeAsciiPrintable: false, excludeControlChars: true });
+  assert.equal(withoutControls.codePoints.includes(0x01), false);
+  assert.equal(withoutControls.codePoints.includes(0x7f), false);
+  assert.equal(withoutControls.codePoints.includes(0xd800), false);
+  assert.equal(withoutControls.codePoints.includes(0x110000), false);
+  for (const cp of withoutControls.codePoints) {
+    assert.equal(isControlCodePoint(cp), false);
+    assert.equal(isValidScalarCodePoint(cp), true);
+  }
+  // 剩余字符均为 JS 源码字面 ASCII（如 const、引号、反斜杠等）
+  assert.equal(withoutControls.codePoints.includes(0x75), true); // 'u'
+});
+
+test('extractCharsetFromSite dedupes literal and escaped code points and leaves non-JS files raw', (t) => {
+  const site = makeTempDir(t, 'air-font-bake-charset-esc-dedupe-');
+  writeFile(site, 'both.js', String.raw`const s = '波\u6CE2\u{6CE2}';`);
+  writeFile(site, 'style.css', String.raw`.x::before{content:"\6CE2";}`);
+
+  const result = extractCharsetFromSite(site, { includeAsciiPrintable: false });
+  const jsEntry = result.perFile.find((f) => f.path === 'both.js');
+  const occurrences = jsEntry.codePoints.filter((cp) => cp === 0x6ce2).length;
+  assert.equal(occurrences, 1);
+  assert.equal(jsEntry.codePointCount, jsEntry.codePoints.length);
+  assert.equal(result.codePoints.filter((cp) => cp === 0x6ce2).length, 1);
+  assert.equal(result.counts.totalCodePoints, result.perFile.reduce((sum, f) => sum + f.codePointCount, 0));
+
+  // .css 不做 Unicode 转义解码，保持原始码点行为（\6CE2 是 CSS 自己的转义语法）
+  const cssEntry = result.perFile.find((f) => f.path === 'style.css');
+  assert.equal(cssEntry.codePoints.includes(0x6ce2), false);
+  assert.equal(result.codePoints.includes(0x6ce2), true);
+});
