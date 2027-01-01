@@ -23,6 +23,31 @@ fn sat_add_nonneg(a: f32, b: f32) -> f32 {
     if sum.is_finite() { sum } else { f32::MAX }
 }
 
+/// 显式 line-height 容器里，文本条目自带的 line_ascent/line_box_height 若只是自然行高
+/// （盒高 == 自然行高），它不是显式行高的度量，应让 inline_text_item 按容器 strut 的
+/// 半行距模型计算行盒；只有真正来自显式行高的条目度量才直用。
+#[inline]
+fn effective_entry_line_metrics(
+    line_ascent: f32,
+    line_box_height: f32,
+    normal_line_height: Option<f32>,
+    natural_line_height: Option<f32>,
+    explicit_line_height: bool,
+) -> (f32, f32) {
+    if !explicit_line_height || !(line_ascent > 0.0 && line_ascent.is_finite()) {
+        return (line_ascent, line_box_height);
+    }
+    let Some(natural) = natural_line_height.or(normal_line_height).filter(|value| value.is_finite() && *value > 0.0) else {
+        return (line_ascent, line_box_height);
+    };
+    let box_height = if line_box_height > 0.0 && line_box_height.is_finite() { line_box_height } else { natural };
+    if (box_height - natural).abs() <= 0.01 {
+        (0.0, 0.0)
+    } else {
+        (line_ascent, line_box_height)
+    }
+}
+
 /// 与 text.rs 同语义的 ASCII 快路径：避免逐字符 Unicode 空白表与跨模块断点查询。
 #[inline]
 pub(super) fn char_is_whitespace_fast(ch: char) -> bool {
@@ -1627,6 +1652,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         base: Option<[f32; 4]>,
         first_strut_line: f32,
         strut: f32,
+        explicit_line_height: bool,
         items: &mut Vec<InlineItem>,
         flow_owners: &mut Vec<Option<usize>>,
         wrappers: &mut Vec<usize>,
@@ -1672,6 +1698,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     }
                     let offset = (*text_offset).unwrap_or(0);
                     let natural = natural_line_height.or(*normal_line_height);
+                    let (entry_ascent, entry_box_height) = effective_entry_line_metrics(
+                        *line_ascent, *line_box_height, *normal_line_height, *natural_line_height, explicit_line_height,
+                    );
                     let run_index = flow_owners.len();
                     let units = advances.as_ref().filter(|list| !list.is_empty());
                     match (text.as_deref(), units) {
@@ -1680,7 +1709,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                             self.push_text_units(
                                 items, run_index, value, list, None, first_strut_line, offset,
                                 *ascent, *descent, natural, strut, *entry_strut_ascent,
-                                run_preserve, *line_ascent, *line_box_height, *soft_hyphen_advance,
+                                run_preserve, entry_ascent, entry_box_height, *soft_hyphen_advance,
                             );
                         }
                         _ => {
@@ -1688,7 +1717,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                             self.push_atomic_text_entry(
                                 kid, font_size, items, run_index, *width, *ascent, *descent,
                                 *trim_width, strut, *entry_strut_ascent, natural, text.as_deref(),
-                                *line_ascent, *line_box_height, None, first_strut_line,
+                                entry_ascent, entry_box_height, None, first_strut_line,
                                 0.0, 0.0, offset,
                             );
                         }
@@ -1714,7 +1743,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     wrappers.push(kid);
                     let content_start = items.len();
                     let got = self.collect_v2_inline_flow(
-                        kid, cw, ch, font_size, base, first_strut_line, strut,
+                        kid, cw, ch, font_size, base, first_strut_line, strut, explicit_line_height,
                         items, flow_owners, wrappers, depth + 1,
                     );
                     if got && items.len() > content_start && items.len() > before_items {
@@ -1791,6 +1820,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
             }
         }
+        // Explicit line-height containers own the line box: text-entry line metrics that
+        // merely mirror the natural font box (V2 text rows set line-height = normal line
+        // height) must not inflate the line past the container strut's half-leading box.
+        let explicit_line_height = !matches!(line_height_kind, LineHeightKind::Normal) && strut > 0.0;
         let (preserve, nowrap) = if crate::layout::WASM_BODY2_FAST {
             match container_style {
                 Some(style) => style.white_space_flags(),
@@ -1874,25 +1907,28 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         let offset = (*text_offset).unwrap_or(0);
                         // 字身自然高：按这段真实文本量出来的那个（缺口就退回 normal 行高）。
                         let natural = natural_line_height.or(*normal_line_height);
+                        let (entry_ascent, entry_box_height) = effective_entry_line_metrics(
+                            *line_ascent, *line_box_height, *normal_line_height, *natural_line_height, explicit_line_height,
+                        );
                         if *advance_only {
                             // 生成内容占位：只推进游标，不发行盒（伪元素盒由判定口径侧直接量）。
                             self.push_advance_only_text_entry(
                                 &mut items, *width, *ascent, *descent, strut, natural, *strut_ascent,
-                                *line_ascent, *line_box_height,
+                                entry_ascent, entry_box_height,
                             );
                             continue;
                         }
                         let units = advances.as_ref().filter(|list| !list.is_empty());
                         match (text.as_deref(), units) {
                             (Some(value), Some(list)) if !value.is_empty() => {
-                                self.push_text_units(&mut items, run, value, list, first_line_opt.as_ref(), first_strut_line, offset, *ascent, *descent, natural, strut, *strut_ascent, preserve, *line_ascent, *line_box_height, *soft_hyphen_advance);
+                                self.push_text_units(&mut items, run, value, list, first_line_opt.as_ref(), first_strut_line, offset, *ascent, *descent, natural, strut, *strut_ascent, preserve, entry_ascent, entry_box_height, *soft_hyphen_advance);
                             }
                             _ => {
                                 // 没有逐字符步进：整段当原子项（断点由外面保证）。
                                 self.push_atomic_text_entry(
                                     index, font_size, &mut items, run, *width, *ascent, *descent,
                                     *trim_width, strut, *strut_ascent, natural, text.as_deref(),
-                                    *line_ascent, *line_box_height, first_line_opt.as_ref(), first_strut_line,
+                                    entry_ascent, entry_box_height, first_line_opt.as_ref(), first_strut_line,
                                     first_ascent, first_descent, offset,
                                 );
                             }
@@ -1906,7 +1942,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         } else if tree_flow {
             self.collect_v2_inline_flow(
-                index, cw, ch, font_size, base, first_strut_line, strut,
+                index, cw, ch, font_size, base, first_strut_line, strut, explicit_line_height,
                 &mut items, &mut flow_owners, &mut flow_wrappers, 0,
             );
         } else {
