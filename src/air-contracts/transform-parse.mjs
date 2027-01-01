@@ -1378,6 +1378,28 @@ function resolveOriginInner(raw, width, height) {
   };
 }
 
+const ORIGIN_PARSE_CACHE_LIMIT = 512;
+const originParseCache = new Map();
+
+function resolveOriginInnerMemo(raw, width, height) {
+  if (typeof raw !== 'string') return resolveOriginInner(raw, width, height);
+  const key = `${width}\u0000${height}\u0000${raw}`;
+  const hit = originParseCache.get(key);
+  if (hit !== undefined) {
+    originParseCache.delete(key);
+    originParseCache.set(key, hit);
+    return { ...hit };
+  }
+  const resolved = resolveOriginInner(raw, width, height);
+  if (resolved && typeof resolved === 'object') {
+    if (originParseCache.size >= ORIGIN_PARSE_CACHE_LIMIT) {
+      originParseCache.delete(originParseCache.keys().next().value);
+    }
+    originParseCache.set(key, { ...resolved });
+  }
+  return resolved;
+}
+
 /**
  * Resolve a CSS `transform-origin` value to local box pixel coordinates `{ x, y }`.
  * Default (null/undefined) is 50% 50% (box center); supports px/%/keywords
@@ -1391,7 +1413,7 @@ function resolveOriginInner(raw, width, height) {
 export function parseCssTransformOrigin(raw, box) {
   try {
     const dims = originBoxDims(box);
-    return resolveOriginInner(raw, dims.width, dims.height);
+    return resolveOriginInnerMemo(raw, dims.width, dims.height);
   } catch {
     return { x: 0, y: 0 };
   }
@@ -1416,7 +1438,7 @@ export function composeCssTransformMatrix(matrix, origin, box) {
     const ox = boxX !== null ? boxX : 0;
     const oy = boxY !== null ? boxY : 0;
     const dims = originBoxDims(box);
-    const o = resolveOriginInner(origin === undefined ? null : origin, dims.width, dims.height);
+    const o = resolveOriginInnerMemo(origin === undefined ? null : origin, dims.width, dims.height);
     const [a, b, c, d, tx, ty] = m;
     const cx = ox + o.x;
     const cy = oy + o.y;
