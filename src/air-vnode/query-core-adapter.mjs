@@ -191,8 +191,19 @@ function hasUnpairedSurrogate(s) {
   return false;
 }
 
+// Module-level bounded memo (<= 512 selectors, <= 4096 bytes each) for
+// selector-string -> UTF-8 bytes shared across adapter instances: the encoding
+// is pure and the memoized bytes are never mutated after creation (staging
+// only copies them into wasm memory), so repeated programFor() calls skip
+// re-encoding and temporary buffer allocation. Cleared wholesale when full.
+const UTF8_MEMO_MAX = 512;
+const UTF8_MEMO_MAX_BYTES = 4096;
+const utf8Memo = new Map();
+
 /** Pure-JS UTF-8 encoder (lone surrogates -> U+FFFD, same as TextEncoder). */
 function encodeUtf8(str) {
+  const cached = utf8Memo.get(str);
+  if (cached !== undefined) return cached;
   const out = [];
   for (let i = 0; i < str.length; i++) {
     let cp = str.charCodeAt(i);
@@ -226,7 +237,12 @@ function encodeUtf8(str) {
       );
     }
   }
-  return new Uint8Array(out);
+  const bytes = new Uint8Array(out);
+  if (bytes.length > 0 && bytes.length <= UTF8_MEMO_MAX_BYTES) {
+    if (utf8Memo.size >= UTF8_MEMO_MAX) utf8Memo.clear();
+    utf8Memo.set(str, bytes);
+  }
+  return bytes;
 }
 
 function createAdapterInstance(exports, memory) {
