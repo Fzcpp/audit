@@ -5621,7 +5621,17 @@ export function createRustLayout(options = {}) {
         if (!isTextRows[row]) continue;
         const ws = meta[row].snapshot && meta[row].snapshot.whiteSpaceKeyword;
         const preserving = ws === 'pre' || ws === 'pre-wrap' || ws === 'break-spaces';
-        if (!preserving && collapsibleWsOnly.test(textOfRows[row])) {
+        if (!preserving) {
+          const pRow = parentRows[row];
+          if (pRow >= 0 && meta[pRow] && meta[pRow].words) {
+            const pd = meta[pRow].words[V2W.DISPLAY] >>> 0;
+            if (pd === enumCodeOf(STYLE_V2_ENUM.display, 'flex') || pd === enumCodeOf(STYLE_V2_ENUM.display, 'inline-flex')) {
+              const trimmed = textOfRows[row].replace(/^[ \t\r\n\f]+|[ \t\r\n\f]+$/g, '').replace(/[ \t\r\n\f]+/g, ' ');
+              if (trimmed !== textOfRows[row]) textOfRows[row] = trimmed;
+            }
+          }
+        }
+        if (!preserving && (textOfRows[row] === '' || collapsibleWsOnly.test(textOfRows[row]))) {
           removed += 1;
           meta[row].__dropRow = true;
         }
