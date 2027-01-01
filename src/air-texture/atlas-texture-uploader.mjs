@@ -233,6 +233,14 @@ function copyRectInto(dst, dstStride, src, srcStride, rect, bpp = 1) {
 }
 
 function refreshShadow(entry, bytes) {
+  if (bytes.length === entry.byteLength) {
+    if (entry.shadow && entry.shadow.length === entry.byteLength) {
+      entry.shadow.set(bytes);
+      return;
+    }
+    entry.shadow = new Uint8Array(bytes);
+    return;
+  }
   const view = bytes.subarray(0, entry.byteLength);
   if (entry.shadow && entry.shadow.length === entry.byteLength && view.length === entry.byteLength) {
     entry.shadow.set(view);
@@ -451,8 +459,7 @@ export function createGlyphAtlasUploader(options = {}) {
       // Skip rects that didn't actually change pixels vs already-uploaded or
       // already-queued shadow (duplicate addGlyph cache hit writes nothing).
       if (bytes && entry.shadow) {
-        const pr = { x: clipped.x, y: clipped.y, w: clipped.w, h: clipped.h };
-        if (sameBytesInRect(bytes, entry.width, entry.shadow, entry.width, pr, bpp)) return;
+        if (sameBytesInRect(bytes, entry.width, entry.shadow, entry.width, clipped, bpp)) return;
       }
       let queued;
       try {
@@ -745,46 +752,68 @@ export function createGlyphAtlasUploader(options = {}) {
       noteStatUploads(1, entry.byteLength);
       return 1;
     }
-    const rectsToSend = coalesced.map((r) => ({ ...r }));
-    fallbackRectsByPage.set(pageIndex, rectsToSend.map((r) => ({ ...r })));
+    const rectsToSend = coalesced;
+    // Retry bookkeeping is built lazily on failure (fresh plain rect copies so
+    // the stored list never aliases the coalesced working rects); the success
+    // path stores nothing and allocates no per-flush rect/array copies.
+    const rememberUnsentRects = (startIndex) => {
+      const unsent = [];
+      for (let j = startIndex; j < rectsToSend.length; j += 1) {
+        const src = rectsToSend[j];
+        unsent.push({
+          x: src.x, y: src.y, w: src.w, h: src.h, width: src.w, height: src.h,
+        });
+      }
+      fallbackRectsByPage.set(pageIndex, unsent);
+    };
     // Reuse one staging buffer per page across flushes (grown on demand) so
     // steady-state dirty frames allocate no large Uint8Array; each rect gets a
     // distinct slice within the flush so same-frame payloads never alias.
     let stagingBytesNeeded = 0;
-    for (const r of rectsToSend) stagingBytesNeeded += r.w * r.h * bpp;
+    for (let i = 0; i < rectsToSend.length; i += 1) {
+      const r = rectsToSend[i];
+      stagingBytesNeeded += r.w * r.h * bpp;
+    }
     if (!entry.staging || entry.staging.length < stagingBytesNeeded) {
       entry.staging = new Uint8Array(stagingBytesNeeded);
     }
     const staging = entry.staging;
+    const pageWidth = entry.width;
+    const rowStride = pageWidth * bpp;
     let stagingOffset = 0;
     let count = 0;
     let sentBytes = 0;
     for (let i = 0; i < rectsToSend.length; i += 1) {
       const r = rectsToSend[i];
-      const tightBytes = r.w * r.h * bpp;
+      const rectW = r.w;
+      const rectH = r.h;
+      const rectX = r.x;
+      const rectY = r.y;
+      const tightBytes = rectW * rectH * bpp;
       const tight = staging.subarray(stagingOffset, stagingOffset + tightBytes);
       stagingOffset += tightBytes;
-      const rowBytes = r.w * bpp;
-      for (let row = 0; row < r.h; row += 1) {
-        const srcStart = ((r.y + row) * entry.width + r.x) * bpp;
+      const rowBytes = rectW * bpp;
+      let srcStart = (rectY * pageWidth + rectX) * bpp;
+      for (let row = 0; row < rectH; row += 1) {
         tight.set(bytes.subarray(srcStart, srcStart + rowBytes), row * rowBytes);
+        srcStart += rowStride;
       }
       let ok = false;
       try {
-        const res = manager.updateSubTexture(entry.texId, { x: r.x, y: r.y, width: r.w, height: r.h, data: tight });
+        const res = manager.updateSubTexture(entry.texId, { x: rectX, y: rectY, width: rectW, height: rectH, data: tight });
         ok = res !== false;
       } catch (err) {
-        fallbackRectsByPage.set(pageIndex, rectsToSend.slice(i).map((x) => ({ ...x })));
+        rememberUnsentRects(i);
         throw err;
       }
       if (!ok) {
-        fallbackRectsByPage.set(pageIndex, rectsToSend.slice(i).map((x) => ({ ...x })));
+        rememberUnsentRects(i);
         const err = new Error('atlas-texture-uploader: updateSubTexture returned false during dirty-rect upload');
         err.code = 'ERR_AIR_ATLAS_UPLOAD_FAILED';
         throw err;
       }
       count += 1;
-      sentBytes += r.w * r.h * bpp;
+      sentBytes += tightBytes;
     }
     // Everything sent: clear fallback list and refresh shadow/bookkeeping.
     fallbackRectsByPage.delete(pageIndex);
