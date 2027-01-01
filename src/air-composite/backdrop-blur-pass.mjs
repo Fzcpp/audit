@@ -352,6 +352,26 @@ function readFbValue(value, fallback) {
 // identity returns null, so restore re-applies every saved cap
 // unconditionally exactly like the pre-M462 code (still zero queries).
 const TRACKED_CAP_MUTATOR_NAME = 'trackedGLStateMutator';
+const GL_CAP_KEYS = Object.freeze(['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']);
+
+// HOTC07: one shared helper (exact call arity preserved so host mocks see the
+// same argument lists) drives the restore steps: no per-GL-call closure or
+// rest args array is allocated in restoreGLState.
+function attemptGLStep(state, gl, method, a0, a1, a2, a3) {
+  try {
+    const fn = gl[method];
+    if (typeof fn !== 'function') return;
+    const arity = arguments.length - 3;
+    if (arity >= 4) fn.call(gl, a0, a1, a2, a3);
+    else if (arity === 3) fn.call(gl, a0, a1, a2);
+    else if (arity === 2) fn.call(gl, a0, a1);
+    else if (arity === 1) fn.call(gl, a0);
+    else fn.call(gl);
+  } catch (err) {
+    if (state.error === null) state.error = err;
+  }
+}
+
 function readTrackedCapsForRestore(gl) {
   try {
     if (typeof gl.enable !== 'function' || typeof gl.disable !== 'function'
@@ -360,7 +380,8 @@ function readTrackedCapsForRestore(gl) {
       return null;
     }
     const liveCaps = {};
-    for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
+    for (let i = 0; i < GL_CAP_KEYS.length; i += 1) {
+      const key = GL_CAP_KEYS[i];
       liveCaps[key] = readTrackedCapEnabled(gl, key);
     }
     return liveCaps;
@@ -379,39 +400,39 @@ function restoreGLState(gl, saved) {
   // throws, so a failing framebuffer bind can never skip the exact viewport /
   // scissor / cap restore that follows; the first failure is rethrown once
   // all steps ran.
-  let firstError = null;
-  const attempt = (fn) => {
-    try {
-      fn();
-    } catch (err) {
-      if (firstError === null) firstError = err;
-    }
-  };
-  attempt(() => callIf(gl, 'bindFramebuffer', drawTarget, saved.drawFb));
-  attempt(() => callIf(gl, 'bindFramebuffer', readTarget, saved.readFb));
+  const state = { error: null };
+  attemptGLStep(state, gl, 'bindFramebuffer', drawTarget, saved.drawFb);
+  attemptGLStep(state, gl, 'bindFramebuffer', readTarget, saved.readFb);
   if (saved.viewport) {
-    attempt(() => callIf(gl, 'viewport', saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]));
+    attemptGLStep(state, gl, 'viewport', saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
   }
   if (saved.scissorBox) {
-    attempt(() => callIf(gl, 'scissor', saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]));
+    attemptGLStep(state, gl, 'scissor', saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]);
   }
-  attempt(() => callIf(gl, 'useProgram', saved.prog || null));
+  attemptGLStep(state, gl, 'useProgram', saved.prog || null);
   if (saved.vao !== undefined && typeof gl.bindVertexArray === 'function') {
-    attempt(() => callIf(gl, 'bindVertexArray', saved.vao || null));
+    attemptGLStep(state, gl, 'bindVertexArray', saved.vao || null);
   }
   if (saved.clearColor && typeof gl.clearColor === 'function') {
-    attempt(() => gl.clearColor(saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]));
+    attemptGLStep(state, gl, 'clearColor', saved.clearColor[0], saved.clearColor[1], saved.clearColor[2], saved.clearColor[3]);
   }
   // M462: skip cap restores whose live tracked value already equals the
   // saved entry value; the tracked read is query-free and never touches the
   // proxied viewport/scissor state. A null result (untracked context or a
   // post-seed method replacement) restores every saved cap as before.
   const liveCaps = readTrackedCapsForRestore(gl);
-  for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
+  for (let i = 0; i < GL_CAP_KEYS.length; i += 1) {
+    const key = GL_CAP_KEYS[i];
     if (saved.caps[key] === undefined) continue;
     if (liveCaps && liveCaps[key] === saved.caps[key]) continue;
-    if (saved.caps[key]) attempt(() => callIf(gl, 'enable', enumOf(gl, key)));
-    else attempt(() => callIf(gl, 'disable', enumOf(gl, key)));
+    let capEnum;
+    try {
+      capEnum = enumOf(gl, key);
+    } catch (err) {
+      if (state.error === null) state.error = err;
+      continue;
+    }
+    attemptGLStep(state, gl, saved.caps[key] ? 'enable' : 'disable', capEnum);
   }
   const b = saved.blend;
   const rgbSrc = b[0];
@@ -420,26 +441,26 @@ function restoreGLState(gl, saved) {
     const srcAlpha = b[2] === undefined || b[2] === null ? rgbSrc : b[2];
     const dstAlpha = b[3] === undefined || b[3] === null ? rgbDst : b[3];
     if (typeof gl.blendFuncSeparate === 'function') {
-      attempt(() => callIf(gl, 'blendFuncSeparate', rgbSrc, rgbDst, srcAlpha, dstAlpha));
+      attemptGLStep(state, gl, 'blendFuncSeparate', rgbSrc, rgbDst, srcAlpha, dstAlpha);
     } else if (typeof gl.blendFunc === 'function') {
-      attempt(() => gl.blendFunc(rgbSrc, rgbDst));
+      attemptGLStep(state, gl, 'blendFunc', rgbSrc, rgbDst);
     }
   }
   if (b[4] !== undefined && b[4] !== null) {
     if (typeof gl.blendEquationSeparate === 'function') {
-      attempt(() => callIf(gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]));
+      attemptGLStep(state, gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
     } else if (typeof gl.blendEquation === 'function') {
-      attempt(() => gl.blendEquation(b[4]));
+      attemptGLStep(state, gl, 'blendEquation', b[4]);
     }
   }
-  attempt(() => callIf(gl, 'activeTexture', texture0));
-  attempt(() => callIf(gl, 'bindTexture', textureTarget, saved.unit0Binding));
+  attemptGLStep(state, gl, 'activeTexture', texture0);
+  attemptGLStep(state, gl, 'bindTexture', textureTarget, saved.unit0Binding);
   if (saved.activeTex !== texture0) {
-    attempt(() => callIf(gl, 'activeTexture', saved.activeTex));
-    attempt(() => callIf(gl, 'bindTexture', textureTarget, saved.activeBinding));
+    attemptGLStep(state, gl, 'activeTexture', saved.activeTex);
+    attemptGLStep(state, gl, 'bindTexture', textureTarget, saved.activeBinding);
   }
-  attempt(() => callIf(gl, 'activeTexture', saved.activeTex));
-  if (firstError !== null) throw firstError;
+  attemptGLStep(state, gl, 'activeTexture', saved.activeTex);
+  if (state.error !== null) throw state.error;
 }
 
 function sameGlVec4(a, b) {
