@@ -870,12 +870,10 @@ export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSi
 /**
  * Create the assembly font engine.
  * @param {object} options
- * @param {Uint8Array|ArrayBuffer} [options.shaperWasmBytes]
  * @param {object} [options.shaper] prebuilt AirFontShaper-compatible instance
  * @param {object} [options.shaperExports] unified-core exports table (M132) wrapped through
  *   the canonical `createFontCoreAdapter({ fontExports })` + `createFontShaper({ adapter })`
- *   when `shaper`/`shaperWasmBytes` are absent (FONT capability gating happens in the
- *   assembly; explicit `shaperWasmBytes` still wins)
+ *   when `shaper` is absent (FONT capability gating happens in the assembly)
  * @param {Uint8Array|ArrayBuffer} [options.fontBytes] optional face bytes opened in the shaper
  * @param {Array<object>} [options.fontFaces] multi-face descriptors `{ family, bytes, weight?, style?, faceIndex? }`
  * @param {Array<string|string[]|object>} [options.fontFamilies] fallback chain descriptors
@@ -1050,64 +1048,49 @@ export function createAssemblyFontEngine(options = {}) {
     : null;
   let ownsShaper = false;
   if (!shaper) {
-    const wasmBytes = toBytes(options.shaperWasmBytes);
-    const shaperWasmBytesProvided = options.shaperWasmBytes !== undefined && options.shaperWasmBytes !== null;
     const shaperExports = options.shaperExports && typeof options.shaperExports === 'object'
       ? options.shaperExports
       : null;
-    if (!wasmBytes || wasmBytes.byteLength === 0) {
-      const opensRawFaces = multiFace !== null
-        || (options.fontBytes !== undefined && options.fontBytes !== null);
-      if (shaperExports && !shaperWasmBytesProvided) {
-        // M132: unified-core binding with the FONT namespace supplied no
-        // explicit shaper bytes; wrap the shared core exports (same memory)
-        // through the canonical fs_* adapter.
-        let adapter;
-        try {
-          adapter = createFontCoreAdapter({ fontExports: shaperExports });
-        } catch (err) {
-          if (err && err.code === FONT_CORE_ERROR.MISSING_EXPORTS && Array.isArray(err.missing)) {
-            throw airAssemblyError(
-              AIR_ASSEMBLY_ERROR.SHAPER_FAILED,
-              `createAssemblyFontEngine: unified-core exports are missing font shaper exports: ${err.missing.join(', ')}`,
-              { missing: err.missing },
-            );
-          }
+    const opensRawFaces = multiFace !== null
+      || (options.fontBytes !== undefined && options.fontBytes !== null);
+    if (shaperExports) {
+      // M132: unified-core binding with the FONT namespace supplied no
+      // explicit shaper; wrap the shared core exports (same memory)
+      // through the canonical fs_* adapter.
+      let adapter;
+      try {
+        adapter = createFontCoreAdapter({ fontExports: shaperExports });
+      } catch (err) {
+        if (err && err.code === FONT_CORE_ERROR.MISSING_EXPORTS && Array.isArray(err.missing)) {
           throw airAssemblyError(
             AIR_ASSEMBLY_ERROR.SHAPER_FAILED,
-            `createAssemblyFontEngine: failed to create font shaper from unified-core exports: ${errorMessage(err)}`,
-            { cause: err },
+            `createAssemblyFontEngine: unified-core exports are missing font shaper exports: ${err.missing.join(', ')}`,
+            { missing: err.missing },
           );
         }
-        try {
-          shaper = createFontShaper({ adapter });
-          ownsShaper = true;
-        } catch (err) {
-          throw airAssemblyError(
-            AIR_ASSEMBLY_ERROR.SHAPER_FAILED,
-            `createAssemblyFontEngine: failed to create font shaper from unified-core exports: ${errorMessage(err)}`,
-            { cause: err },
-          );
-        }
-      } else if (fontAssetMode && !opensRawFaces) {
-        // FontAsset mode: baked FAF1 assets are the runtime metrics truth; no wasm shaper needed.
-      } else {
         throw airAssemblyError(
-          AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED,
-          'createAssemblyFontEngine: options.shaperWasmBytes (non-empty Uint8Array) or a prebuilt options.shaper is required',
+          AIR_ASSEMBLY_ERROR.SHAPER_FAILED,
+          `createAssemblyFontEngine: failed to create font shaper from unified-core exports: ${errorMessage(err)}`,
+          { cause: err },
         );
       }
-    } else {
       try {
-        shaper = createFontShaper({ wasmBytes });
+        shaper = createFontShaper({ adapter });
         ownsShaper = true;
       } catch (err) {
         throw airAssemblyError(
           AIR_ASSEMBLY_ERROR.SHAPER_FAILED,
-          `createAssemblyFontEngine: failed to instantiate font shaper wasm: ${errorMessage(err)}`,
+          `createAssemblyFontEngine: failed to create font shaper from unified-core exports: ${errorMessage(err)}`,
           { cause: err },
         );
       }
+    } else if (fontAssetMode && !opensRawFaces) {
+      // FontAsset mode: baked FAF1 assets are the runtime metrics truth; no wasm shaper needed.
+    } else {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED,
+        'createAssemblyFontEngine: a unified-core font binding (options.shaperExports) or a prebuilt options.shaper is required',
+      );
     }
   }
 

@@ -16,7 +16,7 @@
  *   html: '<div style="width:120px;height:40px;background:#f00"></div>',
  *   cssTexts: ['.card { width: 200px; height: 80px; background: #08f; }'],
  *   viewport: { width: 1000, height: 900, dpr: 2 },      // optional: pins platform.getViewport()
- *   shaperWasmBytes,                                      // Uint8Array of audit_font_shaper.wasm
+ *   unifiedCore,                                          // unified core binding (layout/style/font/render)
  *   fontBytes, fontFamily: 'TestSans',                    // optional: face opened + loaded via host loadFont
  *   fetchBytes: async (url) => injectedBytes(url),        // optional: replaces host fetchBytes
  *   composite: undefined,                                 // optional composite hook object
