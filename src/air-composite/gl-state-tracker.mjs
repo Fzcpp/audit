@@ -111,13 +111,63 @@ function stateError(err, pname) {
   return error;
 }
 
+// Context-constant hardware limit pnames (GL MAX_* values): they describe the
+// context's device/driver limits and never change through GL state setters, so
+// one query per context is enough. Dynamic state (VIEWPORT, *_BINDING,
+// CURRENT_PROGRAM, CLEAR_COLOR, BLEND_*, pixel-store, ...) is never listed here
+// and keeps forwarding to gl.getParameter on every read.
+const CONSTANT_PARAM_VALUES = new Set([
+  0x0d33, // MAX_TEXTURE_SIZE
+  0x0d3a, // MAX_VIEWPORT_DIMS
+  0x84e8, // MAX_RENDERBUFFER_SIZE
+  0x851c, // MAX_CUBE_MAP_TEXTURE_SIZE
+  0x8872, // MAX_TEXTURE_IMAGE_UNITS
+  0x8b4c, // MAX_VERTEX_TEXTURE_IMAGE_UNITS
+  0x8b4d, // MAX_COMBINED_TEXTURE_IMAGE_UNITS
+  0x8869, // MAX_VERTEX_ATTRIBS
+  0x8dfb, // MAX_VERTEX_UNIFORM_VECTORS
+  0x8dfc, // MAX_VARYING_VECTORS
+  0x8dfd, // MAX_FRAGMENT_UNIFORM_VECTORS
+  0x8d57, // MAX_SAMPLES
+  0x8cdf, // MAX_COLOR_ATTACHMENTS
+  0x8824, // MAX_DRAW_BUFFERS
+  0x84ff, // MAX_TEXTURE_MAX_ANISOTROPY_EXT
+]);
+const CONSTANT_PARAM_CACHE = new WeakMap();
+
+function cloneConstantParamValue(value) {
+  if (value === null || typeof value !== 'object') return value;
+  if (ArrayBuffer.isView(value) && typeof value.slice === 'function') return value.slice();
+  if (Array.isArray(value)) return value.slice();
+  return value;
+}
+
+function isCacheableConstantParam(gl, pname) {
+  return (typeof gl === 'object' || typeof gl === 'function') && CONSTANT_PARAM_VALUES.has(pname);
+}
+
 function safeGetParameter(gl, pname) {
   if (!gl || typeof gl.getParameter !== 'function' || pname === undefined || pname === null) return undefined;
+  const cacheable = isCacheableConstantParam(gl, pname);
+  if (cacheable) {
+    const perContext = CONSTANT_PARAM_CACHE.get(gl);
+    if (perContext && perContext.has(pname)) return cloneConstantParamValue(perContext.get(pname));
+  }
+  let value;
   try {
-    return gl.getParameter(pname);
+    value = gl.getParameter(pname);
   } catch (err) {
     throw stateError(err, pname);
   }
+  if (!cacheable || value === undefined) return value;
+  const perContext = CONSTANT_PARAM_CACHE.get(gl) || new Map();
+  perContext.set(pname, cloneConstantParamValue(value));
+  CONSTANT_PARAM_CACHE.set(gl, perContext);
+  return cloneConstantParamValue(perContext.get(pname));
+}
+
+export function readTrackedConstantParameter(gl, pname) {
+  return safeGetParameter(gl, pname);
 }
 
 function toQuad(raw) {
@@ -911,8 +961,6 @@ export function readTrackedCapEnabled(gl, capName) {
   return state.caps.get(enumOf(gl, capName)) === true;
 }
 
-const MAX_TEXTURE_SIZE_CACHE = new WeakMap();
-
 export function readTrackedCurrentProgram(gl) {
   const state = ensureState(gl);
   return state.prog;
@@ -1060,12 +1108,5 @@ export function snapshotTrackedGLState(gl, options = {}) {
 }
 
 export function readTrackedMaxTextureSize(gl) {
-  if (MAX_TEXTURE_SIZE_CACHE.has(gl)) return MAX_TEXTURE_SIZE_CACHE.get(gl);
-  let value;
-  if (gl && typeof gl.getParameter === 'function') {
-    const raw = safeGetParameter(gl, enumOf(gl, 'MAX_TEXTURE_SIZE'));
-    value = raw === undefined ? undefined : raw;
-  }
-  MAX_TEXTURE_SIZE_CACHE.set(gl, value);
-  return value;
+  return safeGetParameter(gl, enumOf(gl, 'MAX_TEXTURE_SIZE'));
 }

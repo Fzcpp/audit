@@ -1,6 +1,7 @@
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 import {
   readTrackedActiveTexture,
+  readTrackedConstantParameter,
   readTrackedDrawFramebuffer,
   readTrackedReadFramebuffer,
   readTrackedRenderbuffer,
@@ -56,13 +57,9 @@ function callIf(gl, method, ...args) {
 
 function safeParameter(gl, pname) {
   if (typeof gl.getParameter !== 'function' || pname === undefined) return undefined;
-  try {
-    return gl.getParameter(pname);
-  } catch (err) {
-    const error = new RenderContractError([{ index: null, nodeId: null, field: 'gl-state', reason: `gl.getParameter threw: ${err && err.message ? err.message : String(err)}`, valueSummary: String(pname) }], 1);
-    error.cause = err;
-    throw error;
-  }
+  // Constant MAX_* hardware limits are cached once per context; dynamic state
+  // (VIEWPORT, *_BINDING, ...) still forwards to gl.getParameter every call.
+  return readTrackedConstantParameter(gl, pname);
 }
 
 export const FBO_COLOR_BYTES_PER_PIXEL = 4;
