@@ -2,6 +2,8 @@
 // Pure Node, no Rust toolchain invocation: uses committed dist and synthetic
 // fixtures, and checks core-gate / check-core / verify-wasm / build-wasm ABI 5
 // profile selection and fail-closed negatives.
+// ABI 3/4 references in this file are rejection-only fail-closed pins: the gate
+// accepts ABI 5 only, and no positive legacy-profile test remains.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
