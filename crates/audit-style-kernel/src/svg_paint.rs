@@ -783,10 +783,50 @@ fn push_rule_decls(
     }
 }
 
+fn is_svg_paint_property(raw_prop: &str) -> bool {
+    if raw_prop.starts_with("--") || raw_prop.is_empty() {
+        return false;
+    }
+    let normalized = normalize_property_name(raw_prop);
+    !normalized.is_empty() && prop_id_of(&normalized).is_some()
+}
+
+/// True when no declaration anywhere in `table` (all rules, selectors, media
+/// and pseudo branches) and no inline declaration on any tree node can supply
+/// a value for any of `SVG_PAINT_PROP_NAMES`.
+fn svg_paint_props_absent(table: &RuleTable, tree: &Tree) -> bool {
+    for rule in &table.rules {
+        for d in &rule.decls {
+            if is_svg_paint_property(&table.string_lossy(d.prop)) {
+                return false;
+            }
+        }
+    }
+    for node in &tree.nodes {
+        for (raw_prop, _, _) in &node.inline {
+            if is_svg_paint_property(raw_prop) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Build one `SvgPaintExtras` per tree node (aligned with `records`) plus the
 /// interned string pool. Nodes that are not elements/pseudos or carry a
 /// non-zero row error get an empty entry list.
 pub fn build_svg_paint_rows(
+    table: &RuleTable,
+    tree: &Tree,
+    errors: &[u32],
+) -> (Vec<SvgPaintExtras>, Vec<String>) {
+    if svg_paint_props_absent(table, tree) {
+        return (vec![SvgPaintExtras::default(); tree.nodes.len()], Vec::new());
+    }
+    build_svg_paint_rows_full(table, tree, errors)
+}
+
+fn build_svg_paint_rows_full(
     table: &RuleTable,
     tree: &Tree,
     errors: &[u32],
@@ -1692,6 +1732,175 @@ mod tests {
         let bytes = encode_sgp1_table(&rows, &strings).unwrap();
         let decoded = decode_sgp1_table(&bytes).unwrap();
         assert_eq!(decoded.rows[1].entries.len(), node.entries.len());
+    }
+
+    fn assert_rows_byte_parity(table: &RuleTable, tree: &Tree, errors: &[u32], expect_early_out: bool) -> Vec<u8> {
+        assert_eq!(
+            svg_paint_props_absent(table, tree),
+            expect_early_out,
+            "unexpected svg_paint_props_absent result"
+        );
+        let fast = build_svg_paint_rows(table, tree, errors);
+        let full = build_svg_paint_rows_full(table, tree, errors);
+        assert_eq!(fast, full, "rows must match full build_svg_paint_rows_full");
+        let fast_bytes = encode_sgp1_table(&fast.0, &fast.1).unwrap();
+        let full_bytes = encode_sgp1_table(&full.0, &full.1).unwrap();
+        assert_eq!(fast_bytes, full_bytes, "SGP1 bytes must match full pass");
+        fast_bytes
+    }
+
+    #[test]
+    fn svg_paint_early_out_no_svg_props_matches_baseline_bytes() {
+        let table = rules_table(&[
+            apr1_class_rule("box", &[("margin", "4px", false), ("padding-top", "8px", false), ("background-color", "#123456", false), ("--fill", "red", false), ("--stroke-width", "2px", false)]),
+            apr1_class_rule("unused", &[("margin-left", "1px", false), ("border-color", "#000", true)]),
+        ]);
+        let encoded = crate::tree::encode_tree_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            &[
+                (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "box", vec![("hidden", "")], vec![("MARGIN", "2px", false), ("--fill", "blue", false)]),
+                (1, KIND_ELEMENT, 0, 0, "SPAN", "", "unused", vec![], vec![("margin-bottom", "2px", false)]),
+                (1, crate::tree::KIND_TEXT, 0, 0, "#TEXT", "", "", vec![], vec![]),
+                (1, KIND_ELEMENT, 0, 0, "h1", "", "", vec![], vec![]),
+                (1, KIND_ELEMENT, 0, 0, "button", "", "", vec![], vec![]),
+            ],
+        );
+        let tree = decode_tree(&encoded).unwrap();
+        let bytes = assert_rows_byte_parity(&table, &tree, &[0; 6], true);
+        let decoded = decode_sgp1_table(&bytes).unwrap();
+        assert_eq!(decoded.node_count, 6);
+        assert!(decoded.strings.is_empty());
+        assert!(decoded.rows.iter().all(|r| r.entries.is_empty()));
+
+        let minimal = encode_sgp1_table(&vec![SvgPaintExtras::default(); tree.nodes.len()], &[]).unwrap();
+        assert_eq!(bytes, minimal);
+        assert_eq!(bytes.len(), (13 + 5 * tree.nodes.len()) * 4);
+    }
+
+    #[test]
+    fn svg_paint_early_out_skips_even_when_non_element_inline_has_fill() {
+        let table = rules_table(&[]);
+        let encoded = crate::tree::encode_tree_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            &[
+                (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+                (0, crate::tree::KIND_TEXT, 0, 0, "#TEXT", "", "", vec![], vec![("fill", "red", false)]),
+            ],
+        );
+        let tree = decode_tree(&encoded).unwrap();
+        let full = build_svg_paint_rows_full(&table, &tree, &[0, 0]);
+        assert!(full.0.iter().all(|r| r.entries.is_empty()));
+        assert_rows_byte_parity(&table, &tree, &[0, 0], false);
+    }
+
+    #[test]
+    fn svg_paint_early_out_triggers_only_for_exact_normalized_non_table_props() {
+        let safe_cases: &[(&str, &str, bool)] = &[
+            ("margin", "1px", false),
+            ("paddingTop", "2px", false),
+            ("--fill", "red", true),
+            ("--stroke", "red !important", true),
+            ("background-color", "fill", false),
+            ("border-color", "stroke", false),
+            ("fill-custom", "red", false),
+            ("my-fill", "red", false),
+            ("strokes", "red", false),
+            ("fill-", "red", false),
+            ("-fill", "red", false),
+            ("color-scheme", "dark", false),
+            ("font-size-adjust", "0.5", false),
+            ("font-weight-bold", "1", false),
+            ("display-mode", "inline", false),
+            ("--FILL", "red", false),
+        ];
+        for (prop, value, important) in safe_cases {
+            let table = rules_table(&[apr1_class_rule("x", &[(prop, value, *important)])]);
+            let tree = tree_of(&[(-1, KIND_DOCUMENT, "#DOCUMENT", ""), (0, KIND_ELEMENT, "div", "x")]);
+            assert_rows_byte_parity(&table, &tree, &[0, 0], true);
+        }
+
+        let table_case_variants: Vec<String> = SVG_PAINT_PROP_NAMES
+            .iter()
+            .flat_map(|name| {
+                vec![
+                    name.to_string(),
+                    name.to_uppercase(),
+                    format!(" {} \t", name),
+                    format!("-webkit-{}", name),
+                ]
+            })
+            .collect();
+        for name in &table_case_variants {
+            let table = rules_table(&[apr1_class_rule("x", &[(name.as_str(), "inherit", true)])]);
+            let tree = tree_of(&[(-1, KIND_DOCUMENT, "#DOCUMENT", ""), (0, KIND_ELEMENT, "div", "x")]);
+            assert_rows_byte_parity(&table, &tree, &[0, 0], false);
+        }
+        let camel_cases = [
+            ("fillOpacity", "0.5"),
+            ("strokeWidth", "2px"),
+            ("fillRule", "evenodd"),
+            ("stopColor", "red"),
+            ("fontSize", "18px"),
+            ("fontFamily", "serif"),
+            ("fontWeight", "700"),
+            ("fontStyle", "italic"),
+            ("letterSpacing", "1px"),
+            ("wordSpacing", "2px"),
+            ("mixBlendMode", "multiply"),
+            ("clipPath", "none"),
+            ("pointerEvents", "none"),
+            ("strokeLinecap", "round"),
+        ];
+        for (name, value) in camel_cases {
+            let table = rules_table(&[apr1_class_rule("x", &[(name, value, false)])]);
+            let tree = tree_of(&[(-1, KIND_DOCUMENT, "#DOCUMENT", ""), (0, KIND_ELEMENT, "div", "x")]);
+            assert_rows_byte_parity(&table, &tree, &[0, 0], false);
+        }
+    }
+
+    #[test]
+    fn svg_paint_conservative_no_early_out_on_unmatched_media_or_pseudo_svg_rules() {
+        // Unmatched selector with `fill` must still not early-out (and still emit byte-equal rows).
+        let unmatched = rules_table(&[apr1_class_rule("does-not-exist", &[("fill", "red", false)])]);
+        let tree = tree_of(&[(-1, KIND_DOCUMENT, "#DOCUMENT", ""), (0, KIND_ELEMENT, "div", "other")]);
+        assert_rows_byte_parity(&unmatched, &tree, &[0, 0], false);
+
+        // Inline fill variants: uppercase, whitespace, !important, empty value, vendor prefix, camelCase.
+        let inline_variants = [
+            vec![("FILL", "red", false)],
+            vec![(" fill ", "red", false)],
+            vec![("stroke", "blue !important", false)],
+            vec![("fill", "", false)],
+            vec![("fill", "!important", false)],
+            vec![("-webkit-fill", "red", false)],
+            vec![("fillOpacity", "0.3", false)],
+            vec![("color", "rebeccapurple", false)],
+            vec![("opacity", "0.5", false)],
+            vec![("fontSize", "20px", true)],
+            vec![("display", "flex", false)],
+        ];
+        for inline in inline_variants {
+            let mut w = Vec::new();
+            w.push(1u32); // version not needed for encode_tree_for_test
+            let _ = w;
+            let encoded = crate::tree::encode_tree_for_test(
+                1000.0,
+                800.0,
+                16.0,
+                &[
+                    (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+                    (0, KIND_ELEMENT, 0, 0, "rect", "", "", vec![], inline.clone()),
+                    (0, KIND_ELEMENT, 0, 0, "rect", "", "", vec![], vec![("margin", "1px", false)]),
+                ],
+            );
+            let tree = decode_tree(&encoded).unwrap();
+            assert_rows_byte_parity(&unmatched, &tree, &[0, 0, 0], false);
+        }
     }
 
     #[test]
