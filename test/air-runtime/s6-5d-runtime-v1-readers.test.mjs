@@ -11,7 +11,7 @@
 //   - readStyleRecordV2Metrics returns the expected v2 word metrics (fontSize 75/76,
 //     overflow 5/6, padding 27-34, border 35-42, display 1, flex-direction 57) and
 //     returns null for v1-shaped 80-word inputs, which are never read via v1 slots;
-//   - kernel-mode frames with a real dist core read style metrics from the v2
+//   - kernel-only frames with a real dist core read style metrics from the v2
 //     rows only: sticky scroller overflow/border insets, text container padding +
 //     border insets and flex-parent display/flex-direction all come from v2 words,
 //     and a v1-only style record where style is required fails soft without
@@ -348,7 +348,7 @@ function makeStickyFixture(scrollerFields) {
   return { frame, displacements, sticky };
 }
 
-test('S6-5d: kernel-mode sticky readers take overflow (words 5/6) and border widths (words 35-42) from v2 rows only', () => {
+test('S6-5d: kernel-only sticky readers take overflow (words 5/6) and border widths (words 35-42) from v2 rows only', () => {
   const withBorders = makeStickyFixture({
     overflowX: 'auto',
     overflowY: 'auto',
@@ -410,7 +410,7 @@ function runTextLayoutCapture(parentFields) {
   return { frame, call };
 }
 
-test('S6-5d: kernel-mode text readers take padding/border insets (words 27-42) and flex parent (display 1 + flex-direction 57) from v2 rows only', () => {
+test('S6-5d: kernel-only text readers take padding/border insets (words 27-42) and flex parent (display 1 + flex-direction 57) from v2 rows only', () => {
   const insetRun = runTextLayoutCapture({
     display: 'block',
     paddingTop: 1,
@@ -488,7 +488,7 @@ test('S6-5d: a v1-only style record fails closed where style is required and its
   runtime.stop();
   // The v1 carrier reaches kernel staging, which rejects it typed instead of
   // falling back to 80-word v1 slots.
-  assert.equal(frame.rendered, false, 'v1-only style record fails closed in kernel mode');
+  assert.equal(frame.rendered, false, 'v1-only style record fails closed on the kernel path');
   assert.equal(frame.code, 'STAGING_UNSUPPORTED_STYLE');
   assert.equal(stats.renderPlan.kernelFailClosed, 1);
   assert.equal(stats.kernelFallbacks, 0, 'no v1 fallback path exists');
@@ -499,9 +499,9 @@ test('S6-5d: a v1-only style record fails closed where style is required and its
   assert.equal(v1SlotReads, 1, 'slot-read trap is live');
 });
 
-test('S6-5d: kernel-only render-plan path is preserved (legacy mode keys are ignored)', () => {
-  // Terminal contract: runtime.mjs carries zero legacy mode option-name
-  // references and no JS engine fallback path.
+test('S6-5d: kernel-only render-plan path is preserved (legacy render-plan mode keys are ignored)', () => {
+  // Terminal contract: runtime.mjs carries zero legacy render-plan mode
+  // option-name references and no JS engine fallback path.
   assert.equal(RUNTIME_SOURCE.includes('renderPlanMode'), false, 'runtime.mjs has zero renderPlanMode references');
   assert.equal(RUNTIME_SOURCE.includes('renderPlanFallback'), false, 'runtime.mjs has zero renderPlanFallback references');
 
@@ -514,9 +514,9 @@ test('S6-5d: kernel-only render-plan path is preserved (legacy mode keys are ign
     viewport: VP,
     now: () => 1000,
   });
-  // Extra legacy mode option keys are ignored: construction succeeds, no mode
-  // getter exists, and the kernel-only path runs (a wired core builds a kernel
-  // plan; no JS planner path exists).
+  // Extra legacy render-plan mode option keys are ignored: construction
+  // succeeds, no mode getter exists, and the kernel-only path runs (a wired
+  // core builds a kernel plan; no JS planner path exists).
   for (const value of ['js', 'wasm', '', 1, false]) {
     const ignored = createAirRuntime({
       ...baseDeps(),

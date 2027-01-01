@@ -445,7 +445,7 @@ test('M129 real core-loader rejects a module missing the ABI v5 export surface a
   }
 });
 
-test('M129 boot forwards renderPlanCore / renderPlanKernel and ignores legacy renderPlanMode (kernel-only)', async () => {
+test('M129 boot forwards renderPlanCore / renderPlanKernel and ignores legacy render-plan mode key (kernel-only)', async () => {
   const adapter = { __m129CoreAdapter: true };
   const prebuiltCore = { __m129CoreBinding: true };
   const { boot, stubAssembly } = stubBoot({
@@ -460,7 +460,7 @@ test('M129 boot forwards renderPlanCore / renderPlanKernel and ignores legacy re
     const record = stubAssembly.instances[0].record;
     assert.equal(record.options.renderPlanCore, prebuiltCore);
     assert.equal(record.options.renderPlanKernel, adapter);
-    assert.equal('renderPlanMode' in record.options, false, 'legacy renderPlanMode is ignored, never forwarded');
+    assert.equal('renderPlanMode' in record.options, false, 'legacy render-plan mode key is ignored, never forwarded');
   } finally {
     boot.dispose();
   }
@@ -472,7 +472,7 @@ test('M129 boot forwards renderPlanCore / renderPlanKernel and ignores legacy re
   try {
     await legacyBoot.boot.init();
     const record = legacyBoot.stubAssembly.instances[0].record;
-    assert.equal('renderPlanMode' in record.options, false, 'legacy renderPlanMode js ignored');
+    assert.equal('renderPlanMode' in record.options, false, 'legacy render-plan mode key js ignored');
     assert.equal(legacyBoot.boot.getDiagnostics().state, 'ready', 'boot still initializes on the kernel path');
     const frame = legacyBoot.boot.render(16);
     assert.equal(frame.rendered, true, 'kernel frame renders despite the legacy option key');

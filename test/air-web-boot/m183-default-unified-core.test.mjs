@@ -219,7 +219,7 @@ test('M183 explicit layout bytes + prebuilt unifiedCore forward both to assembly
     const record = stubAssembly.instances[0].record;
     assert.equal(record.options.unifiedCore, boot.core);
     assert.equal(record.options.layoutWasmBytes, layoutBytes, 'explicit layout bytes forward verbatim');
-    assert.equal('renderPlanMode' in record.options, false, 'legacy renderPlanMode is never forwarded by boot');
+    assert.equal('renderPlanMode' in record.options, false, 'legacy render-plan mode key is never forwarded by boot');
   } finally {
     boot.dispose();
   }
