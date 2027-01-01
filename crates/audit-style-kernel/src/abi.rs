@@ -398,6 +398,7 @@ pub(crate) fn set_tree_bytes(handle: u32, bytes: &[u8]) -> u32 {
     match with_session(handle, |session| {
         #[cfg(feature = "abi-v3")]
         invalidate_session_segments(handle, session);
+        session.pending_dirty = None;
         match session.set_tree(bytes) {
             Ok(()) => STATUS_OK,
             Err(code) => TREE_ERROR_BASE + code,
@@ -518,7 +519,92 @@ pub extern "C" fn air_style_register_rules(handle: u32, ptr: u32, len: u32) -> u
 
 #[no_mangle]
 pub extern "C" fn air_style_set_tree(handle: u32, ptr: u32, len: u32) -> u32 {
-    set_tree_arena(handle, ptr as usize as *const u8, len as usize)
+    set_tree_arena_or_packed(handle, ptr as usize as *const u8, len)
+}
+
+/// Shared implementation of [`air_style_set_tree`]: plain `len` uploads the
+/// AST1 blob at `ptr`; `len` with bit31 set carries the packed
+/// `[u32 ast1Len][AST1][u32 dirtyCount][dirty indices]` dirty hint frame.
+pub fn set_tree_arena_or_packed(handle: u32, ptr: *const u8, len: u32) -> u32 {
+    if (len & 0x8000_0000) == 0 {
+        return set_tree_arena(handle, ptr, len as usize);
+    }
+    if !has_session(handle) {
+        return STATUS_BAD_HANDLE;
+    }
+    let _ = with_session(handle, |s| {
+        s.pending_dirty = None;
+    });
+    let total = (len & 0x7fff_ffff) as usize;
+    let bytes: &[u8] = match borrow_style_input(ptr, total) {
+        Ok(bytes) => bytes,
+        Err(err) => return err.status(),
+    };
+    if total < 8 {
+        return status_set_tree_packed_clear(handle, STATUS_OUT_OF_BOUNDS);
+    }
+    let ast1_len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let count_offset = match ast1_len.checked_add(4) {
+        Some(v) => v,
+        None => return status_set_tree_packed_clear(handle, STATUS_OUT_OF_BOUNDS),
+    };
+    let tail_end = match count_offset.checked_add(4) {
+        Some(v) if v <= total => v,
+        _ => return status_set_tree_packed_clear(handle, STATUS_OUT_OF_BOUNDS),
+    };
+    let dirty_count = u32::from_le_bytes([
+        bytes[count_offset],
+        bytes[count_offset + 1],
+        bytes[count_offset + 2],
+        bytes[count_offset + 3],
+    ]) as usize;
+    let packed_end = match dirty_count
+        .checked_mul(4)
+        .and_then(|v| v.checked_add(tail_end))
+    {
+        Some(v) if v == total => v,
+        _ => return status_set_tree_packed_clear(handle, STATUS_OUT_OF_BOUNDS),
+    };
+    let _ = packed_end;
+    let mut dirty: Vec<u32> = Vec::with_capacity(dirty_count);
+    for i in 0..dirty_count {
+        let off = tail_end + i * 4;
+        dirty.push(u32::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+        ]));
+    }
+    let ast1: &[u8] = &bytes[4..4 + ast1_len];
+    let status = set_tree_bytes(handle, ast1);
+    if status != STATUS_OK {
+        return status;
+    }
+    let node_count = with_session_ref(handle, |s| {
+        s.tree.as_ref().map(|t| t.nodes.len() as u32).unwrap_or(0)
+    })
+    .unwrap_or(0);
+    for &idx in &dirty {
+        if idx >= node_count {
+            return status_set_tree_packed_clear(handle, STATUS_OK);
+        }
+    }
+    with_session(handle, |s| {
+        s.pending_dirty = Some(dirty);
+        STATUS_OK
+    })
+    .unwrap_or(STATUS_BAD_HANDLE)
+}
+
+/// Clear any pending dirty hint on a session after a malformed packed
+/// `air_style_set_tree` frame and return `status` (fail-closed: the next
+/// `air_style_resolve` runs the full path).
+fn status_set_tree_packed_clear(handle: u32, status: u32) -> u32 {
+    let _ = with_session(handle, |s| {
+        s.pending_dirty = None;
+    });
+    status
 }
 
 #[no_mangle]
@@ -526,7 +612,8 @@ pub extern "C" fn air_style_resolve(handle: u32) -> u32 {
     match with_session(handle, |session| {
         #[cfg(feature = "abi-v3")]
         invalidate_session_segments(handle, session);
-        session.resolve()
+        let hint = session.pending_dirty.take();
+        session.resolve_with_hint(hint)
     }) {
         Some(status) => status,
         None => STATUS_BAD_HANDLE,

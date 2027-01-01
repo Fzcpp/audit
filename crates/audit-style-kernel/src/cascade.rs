@@ -1802,10 +1802,189 @@ pub struct ResolveOutput {
     pub custom_prop_rows: Vec<(u32, BTreeMap<String, String>)>,
 }
 
-/// Per-tree-node matched `(rule_index, specificity)` lists from the main
+/// Per-node matched `(rule_index, specificity)` lists from the main
 /// cascade pass, aligned with `tree.nodes`. Non-element/non-pseudo nodes have
 /// an empty entry.
 pub type CascadeMatches = Vec<Vec<(u32, crate::apr1::Spec)>>;
+
+/// Tree header identity (viewport/default font/flags/safe area/media/global
+/// pseudo-state bits/node count) compared word-for-word before a dirty-subset
+/// resolve may reuse cached entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeaderKey {
+    viewport_w: u64,
+    viewport_h: u64,
+    default_font_size: u64,
+    flags: u32,
+    safe_area: [u64; 4],
+    media: [u64; 7],
+    global_pseudo_state_bits: u32,
+    node_count: usize,
+}
+
+fn media_code_pointer(v: Option<crate::tree::MediaPointer>) -> u64 {
+    use crate::tree::MediaPointer;
+    match v {
+        None => 0,
+        Some(MediaPointer::Fine) => 1,
+        Some(MediaPointer::Coarse) => 2,
+        Some(MediaPointer::NoPointer) => 3,
+    }
+}
+
+fn media_code_hover(v: Option<crate::tree::MediaHover>) -> u64 {
+    use crate::tree::MediaHover;
+    match v {
+        None => 0,
+        Some(MediaHover::Hover) => 1,
+        Some(MediaHover::NoHover) => 2,
+    }
+}
+
+pub fn header_key(tree: &Tree) -> HeaderKey {
+    HeaderKey {
+        viewport_w: tree.viewport_w.to_bits(),
+        viewport_h: tree.viewport_h.to_bits(),
+        default_font_size: tree.default_font_size.to_bits(),
+        flags: (if tree.ua_defaults { 1 } else { 0 }) | (tree.schema_rev << 1),
+        safe_area: [
+            tree.safe_area[0].to_bits(),
+            tree.safe_area[1].to_bits(),
+            tree.safe_area[2].to_bits(),
+            tree.safe_area[3].to_bits(),
+        ],
+        media: [
+            media_code_pointer(tree.media.pointer),
+            media_code_hover(tree.media.hover),
+            media_code_pointer(tree.media.any_pointer),
+            media_code_hover(tree.media.any_hover),
+            if tree.media.prefers_reduced_motion { 1 } else { 0 },
+            tree.media.aspect_ratio.map(|v| v.to_bits()).unwrap_or(0),
+            0,
+        ],
+        global_pseudo_state_bits: tree.global_pseudo_state_bits,
+        node_count: tree.nodes.len(),
+    }
+}
+
+fn fnv_u32(mut h: u64, v: u32) -> u64 {
+    for b in v.to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn fnv_str(mut h: u64, s: &str) -> u64 {
+    h = fnv_u32(h, s.len() as u32);
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Cheap O(N) input fingerprint of every AST1 node row (parent link, kind,
+/// flags, pseudo-state bits, tag, id, class list, attributes, inline style,
+/// pseudo name). Any byte-level semantic change to a node's cascade input
+/// changes its fingerprint, so the Rust side independently detects input
+/// changes even when the JS dirty hint misses them.
+pub fn node_fingerprints(tree: &Tree) -> Vec<u64> {
+    tree.nodes
+        .iter()
+        .map(|n| {
+            let mut h = 0xcbf29ce484222325u64;
+            h = fnv_u32(h, n.parent.map(|p| p.wrapping_add(1)).unwrap_or(0));
+            h = fnv_u32(h, n.kind as u32);
+            h = fnv_u32(h, n.flags);
+            h = fnv_u32(h, n.pseudo_bits);
+            h = fnv_str(h, &n.tag);
+            h = fnv_str(h, &n.id);
+            h = fnv_str(h, &n.class_raw);
+            h = fnv_u32(h, n.classes.len() as u32);
+            for c in &n.classes {
+                h = fnv_str(h, c);
+            }
+            h = fnv_u32(h, n.attrs.len() as u32);
+            for (k, v) in &n.attrs {
+                h = fnv_str(h, k);
+                h = fnv_str(h, v);
+            }
+            h = fnv_u32(h, n.inline.len() as u32);
+            for (p, v, imp) in &n.inline {
+                h = fnv_str(h, p);
+                h = fnv_str(h, v);
+                h = fnv_u32(h, *imp as u32);
+            }
+            h = fnv_str(h, n.pseudo.as_deref().unwrap_or(""));
+            h
+        })
+        .collect()
+}
+
+/// Conservative rule-table dependency flags: any of these makes a node's
+/// match result depend on sibling/descendant structure outside the node's own
+/// ancestor chain, so the dirty-subset resolver falls back to the full path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuleDependencyFlags {
+    pub sibling_combinator: bool,
+    pub has_pseudo: bool,
+    pub structural_pseudo: bool,
+}
+
+impl RuleDependencyFlags {
+    pub fn any(self) -> bool {
+        self.sibling_combinator || self.has_pseudo || self.structural_pseudo
+    }
+}
+
+pub fn rule_dependency_flags(table: &RuleTable) -> RuleDependencyFlags {
+    use crate::apr1::{PseudoKind, Simple};
+    let mut flags = RuleDependencyFlags::default();
+    for c in &table.complexes {
+        for &comb in &c.combinators {
+            if comb == 2 || comb == 3 {
+                flags.sibling_combinator = true;
+            }
+        }
+    }
+    for s in &table.simples {
+        if let Simple::Pseudo { name, kind, .. } = s {
+            match kind {
+                PseudoKind::Has(_) => flags.has_pseudo = true,
+                PseudoKind::Nth { .. } => flags.structural_pseudo = true,
+                PseudoKind::Simple => {
+                    let name_str = table.string_lossy(*name);
+                    if matches!(
+                        name_str.as_str(),
+                        "first-child"
+                            | "last-child"
+                            | "only-child"
+                            | "first-of-type"
+                            | "last-of-type"
+                            | "only-of-type"
+                            | "empty"
+                            | "root"
+                    ) {
+                        flags.structural_pseudo = true;
+                    }
+                }
+                PseudoKind::Selectors(_) => {}
+            }
+        }
+    }
+    flags
+}
+
+/// Per-node cascade state from a successful resolve: matched rule lists and
+/// computed entries aligned with `tree.nodes`, plus the header and per-node
+/// input fingerprints they were computed against.
+pub(crate) struct ResolveCache {
+    pub header: HeaderKey,
+    pub node_fp: Vec<u64>,
+    pub matched: CascadeMatches,
+    pub entries: Vec<Option<ComputedEntry>>,
+}
 
 pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
     resolve_all_with_matches(table, tree).0
@@ -1815,23 +1994,21 @@ pub fn resolve_all_with_matches(
     table: &RuleTable,
     tree: &Tree,
 ) -> (ResolveOutput, CascadeMatches) {
+    let (out, matched, _) = resolve_all_full(table, tree);
+    (out, matched)
+}
+
+/// Full resolve returning the per-node matched lists and computed entries so
+/// the session can retain them as the dirty-subset cache.
+pub(crate) fn resolve_all_full(
+    table: &RuleTable,
+    tree: &Tree,
+) -> (ResolveOutput, CascadeMatches, Vec<Option<ComputedEntry>>) {
     let env = MediaEnv::from_tree(tree);
     let index = SelectorIndex::build(table);
     let node_count = tree.nodes.len();
-    let mut out = ResolveOutput {
-        records: vec![[0u32; 128]; node_count],
-        errors: vec![0u32; node_count],
-        side_tables: SideTables::default(),
-        resolved_nodes: 0,
-        #[cfg(feature = "content-info")]
-        content_rows: Vec::new(),
-        #[cfg(feature = "computed-extras")]
-        computed_extra_rows: Vec::new(),
-        #[cfg(feature = "computed-extras")]
-        custom_prop_rows: Vec::new(),
-    };
     let mut matched_per_node: CascadeMatches = vec![Vec::new(); node_count];
-    let mut entries: Vec<Option<ComputedEntry>> = vec![None; node_count]; #[cfg(feature = "clip-geometry-box")] crate::clip_geometry_box::begin_build();
+    let mut entries: Vec<Option<ComputedEntry>> = vec![None; node_count];
     for node_index in 0..node_count {
         let node = &tree.nodes[node_index as usize];
         let source = if node.is_pseudo() {
@@ -1864,18 +2041,44 @@ pub fn resolve_all_with_matches(
             matched: &matched,
         });
         matched_per_node[node_index] = matched;
-        let entry = match resolved {
+        entries[node_index] = resolved;
+    }
+    let out = emit_all(tree, &entries);
+    (out, matched_per_node, entries)
+}
+
+/// Emit every resolved entry through the normal side-table/StyleRecord
+/// pipeline in node order; identical whether the entries came from a full
+/// resolve or a dirty-subset recompute.
+fn emit_all(tree: &Tree, entries: &[Option<ComputedEntry>]) -> ResolveOutput {
+    let node_count = tree.nodes.len();
+    let mut out = ResolveOutput {
+        records: vec![[0u32; 128]; node_count],
+        errors: vec![0u32; node_count],
+        side_tables: SideTables::default(),
+        resolved_nodes: 0,
+        #[cfg(feature = "content-info")]
+        content_rows: Vec::new(),
+        #[cfg(feature = "computed-extras")]
+        computed_extra_rows: Vec::new(),
+        #[cfg(feature = "computed-extras")]
+        custom_prop_rows: Vec::new(),
+    };
+    #[cfg(feature = "clip-geometry-box")]
+    crate::clip_geometry_box::begin_build();
+    for node_index in 0..node_count {
+        let entry = match entries[node_index].as_ref() {
             Some(entry) => entry,
-            // Pseudo node whose pseudo-element rules never matched: unresolved
-            // (mirrors JS `resolvePseudo` returning null) — zero row, error 0.
             None => continue,
         };
         let side_snapshot = out.side_tables.snapshot();
-        match emit_node(&entry, &mut out.side_tables, tree.viewport_w, tree.viewport_h, tree.schema_rev) {
+        match emit_node(entry, &mut out.side_tables, tree.viewport_w, tree.viewport_h, tree.schema_rev) {
             Ok(words) => {
                 out.records[node_index] = words;
                 out.errors[node_index] = NODE_ERR_NONE;
-                out.resolved_nodes += 1; #[cfg(feature = "clip-geometry-box")] crate::clip_geometry_box::record(node_index as u32, entry.clip_refbox_code);
+                out.resolved_nodes += 1;
+                #[cfg(feature = "clip-geometry-box")]
+                crate::clip_geometry_box::record(node_index as u32, entry.clip_refbox_code);
             }
             Err(err) => {
                 out.side_tables.restore(side_snapshot);
@@ -1887,16 +2090,15 @@ pub fn resolve_all_with_matches(
         if let Some(err) = entry.error {
             out.errors[node_index] = err.0;
         }
-        entries[node_index] = Some(entry);
     }
     #[cfg(feature = "content-info")]
     {
-        out.content_rows = crate::content::build_content_rows(tree, &entries);
+        out.content_rows = crate::content::build_content_rows(tree, entries);
     }
     #[cfg(feature = "computed-extras")]
     {
         out.computed_extra_rows =
-            crate::computed_extras::build_computed_extra_rows(tree, &entries, &out.errors);
+            crate::computed_extras::build_computed_extra_rows(tree, entries, &out.errors);
         let mut custom_rows: Vec<(u32, BTreeMap<String, String>)> = Vec::new();
         for (i, entry) in entries.iter().enumerate() {
             if let Some(entry) = entry.as_ref() {
@@ -1907,7 +2109,107 @@ pub fn resolve_all_with_matches(
         }
         out.custom_prop_rows = custom_rows;
     }
-    (out, matched_per_node)
+    out
+}
+
+/// Dirty-subset incremental resolve: reuse the cached matched lists and
+/// computed entries for every node outside the invalidated set and recompute
+/// only nodes whose input fingerprint changed, hint-listed nodes, and all
+/// their descendants (inheritance + custom properties + pseudo rows). Returns
+/// `None` — the caller then runs the full resolve — when the header changed,
+/// the rule table uses sibling combinators / `:has()` / structural pseudos,
+/// the cached shape does not match, or any hint index is out of range.
+pub(crate) fn resolve_dirty_with_cache(
+    table: &RuleTable,
+    tree: &Tree,
+    cache: ResolveCache,
+    dirty_indices: &[u32],
+) -> Option<(ResolveOutput, CascadeMatches, Vec<Option<ComputedEntry>>)> {
+    if header_key(tree) != cache.header {
+        return None;
+    }
+    if rule_dependency_flags(table).any() {
+        return None;
+    }
+    let node_count = tree.nodes.len();
+    if cache.entries.len() != node_count
+        || cache.matched.len() != node_count
+        || cache.node_fp.len() != node_count
+    {
+        return None;
+    }
+    let current_fp = node_fingerprints(tree);
+    let mut invalid: Vec<bool> = vec![false; node_count];
+    for &idx in dirty_indices {
+        if (idx as usize) >= node_count {
+            return None;
+        }
+        invalid[idx as usize] = true;
+    }
+    for i in 0..node_count {
+        if current_fp[i] != cache.node_fp[i] {
+            invalid[i] = true;
+        }
+        if let Some(p) = tree.nodes[i].parent {
+            if invalid[p as usize] {
+                invalid[i] = true;
+            }
+        }
+    }
+    let ResolveCache {
+        header: _,
+        node_fp: _,
+        mut matched,
+        mut entries,
+    } = cache;
+    if invalid.iter().any(|&v| v) {
+        let env = MediaEnv::from_tree(tree);
+        let index = SelectorIndex::build(table);
+        for node_index in 0..node_count {
+            if !invalid[node_index] {
+                continue;
+            }
+            let node = &tree.nodes[node_index as usize];
+            let source = if node.is_pseudo() {
+                match (node.parent, node.pseudo.as_deref()) {
+                    (Some(origin), Some(name)) => PseudoSource::Pseudo { origin, name },
+                    _ => {
+                        matched[node_index] = Vec::new();
+                        entries[node_index] = None;
+                        continue;
+                    }
+                }
+            } else if node.is_element() {
+                PseudoSource::Element
+            } else {
+                matched[node_index] = Vec::new();
+                entries[node_index] = None;
+                continue;
+            };
+            let matched_now = match source {
+                PseudoSource::Element => index.matching_rules(table, tree, node_index as u32, &env),
+                PseudoSource::Pseudo { origin, name } => {
+                    index.matching_pseudo_rules(table, tree, origin, name, &env)
+                }
+            };
+            let parent_idx = node.parent.map(|p| p as usize);
+            let resolved = {
+                let parent_entry = parent_idx.and_then(|p| entries[p].as_ref());
+                resolve_node(ResolveNodeInput {
+                    table,
+                    tree,
+                    node_index: node_index as u32,
+                    parent: parent_entry,
+                    source,
+                    matched: &matched_now,
+                })
+            };
+            matched[node_index] = matched_now;
+            entries[node_index] = resolved;
+        }
+    }
+    let out = emit_all(tree, &entries);
+    Some((out, matched, entries))
 }
 
 /// Declaration source for one resolved row: an element (matched element rules

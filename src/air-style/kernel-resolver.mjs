@@ -2373,7 +2373,7 @@ function buildFacade(options, binding) {
     return true;
   }
 
-  function resolveSnapshot(root, options, allowOverride, resolveKind = 'tree') {
+  function resolveSnapshot(root, options, allowOverride, resolveKind = 'tree', dirtyHintNodes = null) {
     assertActive('resolve');
     if (!root || typeof root !== 'object') {
       throw resolverError('style kernel resolver: resolve root must be an object node', STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS, { key: 'root' });
@@ -2440,12 +2440,59 @@ function buildFacade(options, binding) {
       state.stats.resolveMemoHitCount += 1;
     } else {
       try {
-        if (uploadTreeOnSession(state.session, treeBytes)) {
-          state.stats.setTreeUploadCount += 1;
-        } else {
-          state.stats.setTreeSkipCount += 1;
+        let usedDirtyHint = false;
+        if (dirtyHintNodes !== null && dirtyHintNodes.length > 0
+          && typeof state.session.setTreeWithDirtyHint === 'function'
+          && state.session.resolved === true) {
+          // M897: only attach the dirty hint when a real tree upload is due;
+          // byte-identical passes keep skipping `air_style_set_tree`.
+          const sameUpload = treeUploadCache.session === state.session
+            && treeUploadCache.rulesGeneration === rulesGeneration
+            && treeUploadCache.length === treeBytes.length
+            && treeUploadCache.hash === treeHash
+            && treeBytesEqual(treeUploadCache.bytes, treeBytes);
+          if (!sameUpload) {
+            let hintIndices = null;
+            try {
+              const collected = collectTreeEntries(root, { pseudoElements: rulePseudoElements });
+              const indexByNode = new Map();
+              for (const entry of collected.entries) indexByNode.set(entry.node, entry.index);
+              const list = [];
+              for (const dirtyNode of dirtyHintNodes) {
+                const idx = indexByNode.get(dirtyNode);
+                if (idx !== undefined) list.push(idx);
+              }
+              if (list.length > 0) hintIndices = list;
+            } catch {
+              hintIndices = null;
+            }
+            if (hintIndices !== null) {
+              try {
+                state.session.setTreeWithDirtyHint(treeBytes, hintIndices);
+                state.stats.setTreeUploadCount += 1;
+                treeUploadCache.session = state.session;
+                treeUploadCache.bytes = treeBytes.slice();
+                treeUploadCache.length = treeBytes.length;
+                treeUploadCache.hash = treeHash;
+                treeUploadCache.rulesGeneration = rulesGeneration;
+                usedDirtyHint = true;
+              } catch {
+                clearTreeUploadCache();
+                usedDirtyHint = false;
+              }
+            }
+          }
         }
-        state.session.resolve();
+        if (usedDirtyHint) {
+          state.session.resolveDirtyHint();
+        } else {
+          if (uploadTreeOnSession(state.session, treeBytes)) {
+            state.stats.setTreeUploadCount += 1;
+          } else {
+            state.stats.setTreeSkipCount += 1;
+          }
+          state.session.resolve();
+        }
       } catch (err) {
         clearTreeUploadCache();
         clearResolveCache();
@@ -3102,10 +3149,22 @@ function buildFacade(options, binding) {
           { operation: 'resolveDirty' },
         );
       }
-      // Stage-1: the kernel exposes no incremental/dirty ABI yet. Re-resolve
-      // the full tree and derive recomputedNodes from the row diff (reusing
-      // the last kernel result when the AST1 input bytes are unchanged).
-      return resolveSnapshot(root, opts, undefined, 'dirty');
+      // M897: dirty-subset path — upload the changed tree with the dirty
+      // index hint packed behind the bit31 length flag so the kernel reuses
+      // cached per-node cascade state for unchanged nodes; the kernel falls
+      // back to the full resolve on any structural/header change, and the
+      // row diff below keeps the recomputedNodes contract unchanged.
+      const hintNodes = [];
+      {
+        const list = Array.isArray(dirtyNodes) ? dirtyNodes : (dirtyNodes ? [dirtyNodes] : []);
+        for (const item of list) {
+          if (item && typeof item === 'object') {
+            const node = item.node && typeof item.node === 'object' ? item.node : item;
+            if (node && typeof node === 'object') hintNodes.push(node);
+          }
+        }
+      }
+      return resolveSnapshot(root, opts, undefined, 'dirty', hintNodes);
     },
 
     expandDirty(records) {
