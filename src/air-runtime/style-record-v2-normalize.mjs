@@ -762,15 +762,32 @@ export function v2ClipResolvedEqual(a, b) {
     }
     return true;
   }
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
-  if (keysA.length !== keysB.length) return false;
-  for (const key of keysA) {
+  let countA = 0;
+  for (const key in a) {
+    if (Object.prototype.hasOwnProperty.call(a, key)) countA += 1;
+  }
+  let countB = 0;
+  for (const key in b) {
+    if (Object.prototype.hasOwnProperty.call(b, key)) countB += 1;
+  }
+  if (countA !== countB) return false;
+  for (const key in a) {
+    if (!Object.prototype.hasOwnProperty.call(a, key)) continue;
     if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
     if (!v2ClipResolvedEqual(a[key], b[key])) return false;
   }
   return true;
 }
+
+// Shared frozen compare box: v2ClipPathsAgree runs on the hot normalization
+// path and the value-core resolver only reads these fixed fields.
+const V2_CLIP_COMPARE_BOX = Object.freeze({
+  width: 200,
+  height: 100,
+  viewport: Object.freeze({ width: 200, height: 100 }),
+  parentFontSize: 16,
+  rootFontSize: 16,
+});
 
 export function v2ClipPathsAgree(v2Shape, otherShape) {
   if (v2Shape === null || v2Shape === undefined) return otherShape === null || otherShape === undefined;
@@ -781,15 +798,8 @@ export function v2ClipPathsAgree(v2Shape, otherShape) {
     // Fall through to geometric comparison.
   }
   try {
-    const box = {
-      width: 200,
-      height: 100,
-      viewport: { width: 200, height: 100 },
-      parentFontSize: 16,
-      rootFontSize: 16,
-    };
-    const a = resolveClipPathViaValueCore(v2Shape, box);
-    const b = resolveClipPathViaValueCore(otherShape, box);
+    const a = resolveClipPathViaValueCore(v2Shape, V2_CLIP_COMPARE_BOX);
+    const b = resolveClipPathViaValueCore(otherShape, V2_CLIP_COMPARE_BOX);
     if (!a || !b) return false;
     return v2ClipResolvedEqual(a, b);
   } catch (clipCompareError) {
@@ -1405,10 +1415,7 @@ const TEXT_TRANSFORM_NAMES = Object.freeze(['none', 'uppercase', 'lowercase', 'c
 
 const V2_SIDE_ROW_EMPTY = Object.freeze({ id: 0, row: null });
 
-function v2SideRowOf(words, tables, kind) {
-  const word = SIDE_TABLE_REF_WORD[kind];
-  const id = words[word] >>> 0;
-  if (id === 0) return V2_SIDE_ROW_EMPTY;
+function v2SideRowRef(kind, word, id, tables) {
   if (!tables || typeof tables !== 'object') {
     throw new StyleRecordV2NormalizeError(
       'MISSING_SIDE_TABLES',
@@ -1439,7 +1446,26 @@ function v2SideRowOf(words, tables, kind) {
       { kind, word, value: id },
     );
   }
-  return { id, row };
+  return row;
+}
+
+// Validates every non-zero side-table ref in place (same typed errors, same
+// SIDE_TABLE_KIND order as v2SideRowOf) without allocating { id, row } tuples,
+// so a cache hit never builds the per-call row wrappers only to discard them.
+function v2ValidateSideRows(words, tables) {
+  for (let i = 0; i < SIDE_TABLE_KIND.length; i += 1) {
+    const kind = SIDE_TABLE_KIND[i];
+    const word = SIDE_TABLE_REF_WORD[kind];
+    const id = words[word] >>> 0;
+    if (id !== 0) v2SideRowRef(kind, word, id, tables);
+  }
+}
+
+function v2SideRowOf(words, tables, kind) {
+  const word = SIDE_TABLE_REF_WORD[kind];
+  const id = words[word] >>> 0;
+  if (id === 0) return V2_SIDE_ROW_EMPTY;
+  return { id, row: v2SideRowRef(kind, word, id, tables) };
 }
 
 function v2ValidateShadowLayer(layer, index, kind) {
@@ -1797,31 +1823,32 @@ function v2SideValueSnapshotObjectEqualSlow(value, snapshot, depth) {
   return true;
 }
 
-function v2SideFormCacheKey(words, rows, refBox, gradLen) {
+function v2SideFormCacheKey(words, refBox, gradLen) {
   const wordsHash = v2WordsHash(words);
   let key = wordsHash + ':' + gradLen + ':';
   for (let i = 0; i < SIDE_TABLE_KIND.length; i += 1) {
-    key += rows[SIDE_TABLE_KIND[i]].id + ',';
+    key += (words[SIDE_TABLE_REF_WORD[SIDE_TABLE_KIND[i]]] >>> 0) + ',';
   }
   return refBox === undefined ? key + 'u' : key + 'r' + refBox;
 }
 
-function v2SideFormCacheLookup(key, words, rows, tables, refBox, gradLen) {
+function v2SideFormCacheLookup(key, words, tables, refBox, gradLen) {
   const entry = NORMALIZE_STYLE_V2_SIDEFORM_CACHE.get(key);
   if (entry === undefined) return undefined;
   if (!v2WordsSnapshotEqual(words, entry.words)) return undefined;
   if (entry.gradLen !== gradLen) return undefined;
   if (entry.refBox !== refBox) return undefined;
   for (let i = 0; i < SIDE_TABLE_KIND.length; i += 1) {
-    const state = rows[SIDE_TABLE_KIND[i]];
-    if (entry.ids[i] !== state.id) return undefined;
+    const kind = SIDE_TABLE_KIND[i];
+    const id = words[SIDE_TABLE_REF_WORD[kind]] >>> 0;
+    if (entry.ids[i] !== id) return undefined;
     const snapshot = entry.rowSnapshots[i];
-    if (snapshot === null) {
-      if (state.row !== null) return undefined;
+    if (id === 0) {
+      if (snapshot !== null) return undefined;
       continue;
     }
-    if (state.row === null) return undefined;
-    if (!v2SideValueSnapshotEqual(state.row, snapshot, 0)) return undefined;
+    if (snapshot === null) return undefined;
+    if (!v2SideValueSnapshotEqual(tables[kind][id - 1], snapshot, 0)) return undefined;
   }
   for (let i = 0; i < entry.deps.length; i += 1) {
     const dep = entry.deps[i];
@@ -1839,6 +1866,7 @@ function v2SideFormCacheLookup(key, words, rows, tables, refBox, gradLen) {
 function v2SideFormCacheStore(key, words, rows, tables, refBox, gradLen, deps, style) {
   const ids = new Array(SIDE_TABLE_KIND.length);
   const rowSnapshots = new Array(SIDE_TABLE_KIND.length);
+  const stack = [];
   for (let i = 0; i < SIDE_TABLE_KIND.length; i += 1) {
     const state = rows[SIDE_TABLE_KIND[i]];
     ids[i] = state.id;
@@ -1846,7 +1874,7 @@ function v2SideFormCacheStore(key, words, rows, tables, refBox, gradLen, deps, s
       rowSnapshots[i] = null;
       continue;
     }
-    const snapshot = v2SideValueSnapshot(state.row, 0, []);
+    const snapshot = v2SideValueSnapshot(state.row, 0, stack);
     if (snapshot === V2_SIDE_SNAPSHOT_UNSUPPORTED) return false;
     rowSnapshots[i] = snapshot;
   }
@@ -1864,7 +1892,7 @@ function v2SideFormCacheStore(key, words, rows, tables, refBox, gradLen, deps, s
     }
     const table = tables ? tables[dep.bucket] : null;
     const current = Array.isArray(table) ? table[dep.index] : undefined;
-    const snapshot = v2SideValueSnapshot(current, 0, []);
+    const snapshot = v2SideValueSnapshot(current, 0, stack);
     if (snapshot === V2_SIDE_SNAPSHOT_UNSUPPORTED) return false;
     depEntries.push({ type: 'tableRow', bucket: dep.bucket, index: dep.index, snapshot });
   }
@@ -2023,20 +2051,21 @@ export function normalizeStyleRecordV2Only(v2ctxInput) {
   if (tableIndependent) {
     rows = V2_EMPTY_SIDE_ROWS;
   } else {
-    rows = {};
-    for (let i = 0; i < SIDE_TABLE_KIND.length; i += 1) {
-      const kind = SIDE_TABLE_KIND[i];
-      rows[kind] = v2SideRowOf(words, tables, kind);
-    }
+    v2ValidateSideRows(words, tables);
   }
 
   const gradLen = tables && Array.isArray(tables.gradients) ? tables.gradients.length : -1;
   const sideDeps = tableIndependent ? null : [];
   let sideKey = null;
   if (!tableIndependent) {
-    sideKey = v2SideFormCacheKey(words, rows, refBox, gradLen);
-    const sideEntry = v2SideFormCacheLookup(sideKey, words, rows, tables, refBox, gradLen);
+    sideKey = v2SideFormCacheKey(words, refBox, gradLen);
+    const sideEntry = v2SideFormCacheLookup(sideKey, words, tables, refBox, gradLen);
     if (sideEntry !== undefined) return cloneNormalizedV2Style(sideEntry.style);
+    rows = {};
+    for (let i = 0; i < SIDE_TABLE_KIND.length; i += 1) {
+      const kind = SIDE_TABLE_KIND[i];
+      rows[kind] = v2SideRowOf(words, tables, kind);
+    }
   }
 
   let expectedTransformPctFlags = 0;
