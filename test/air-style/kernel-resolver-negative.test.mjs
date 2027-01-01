@@ -19,7 +19,6 @@ import {
   StyleKernelResolverError,
 } from '../../src/air-style/kernel-common.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
-import { createStyleKernelBridge } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
 import {
   STYLE_V2_REV2_BLEND,
   STYLE_V2_REV2_FLAG,
@@ -60,9 +59,16 @@ function apr1FromRules(rules) {
   });
 }
 
+let cachedCoreModule = null;
+function coreBinding() {
+  if (cachedCoreModule === null) cachedCoreModule = new WebAssembly.Module(wasmBytes());
+  const instance = new WebAssembly.Instance(cachedCoreModule, {});
+  return { exports: instance.exports, memory: instance.exports.memory };
+}
+
 function makeFacade(rules, options = {}) {
   return createStyleKernelResolver({
-    wasmBytes: wasmBytes(),
+    core: coreBinding(),
     precompiledRules: apr1FromRules(rules),
     ...options,
   });
@@ -90,11 +96,12 @@ function emptySideTables() {
 }
 
 function fakeBridge(overrides = {}) {
-  const calls = { setTree: 0, resolve: 0, registerRules: 0, dispose: 0 };
+  const calls = { setTree: 0, resolve: 0, registerRules: 0, dispose: 0, sessions: 0 };
   const bridge = {
     abiVersion: 1,
     resolve() {},
     createSession() {
+      calls.sessions += 1;
       let disposed = false;
       return {
         registerRules() { calls.registerRules += 1; },
@@ -183,14 +190,23 @@ test('M250 missing/invalid kernel bindings fail closed with typed errors', () =>
 
 test('M250 invalid precompiledRules / option shapes fail closed', () => {
   const bytes = apr1FromRules([{ selector: '.a', declarations: { color: '#000000' } }]);
+  // Standalone wasm source options are retired: typed INVALID_OPTIONS before
+  // any rules validation or kernel bridge construction.
+  for (const key of ['wasmBytes', 'loadBytes', 'wasmModule', 'module']) {
+    expectError(
+      () => createStyleKernelResolver({ [key]: key === 'wasmBytes' ? wasmBytes() : () => wasmBytes(), precompiledRules: bytes }),
+      STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+      `retired standalone ${key} option`,
+    );
+  }
   expectError(
-    () => createStyleKernelResolver({ wasmBytes: wasmBytes() }),
+    () => createStyleKernelResolver({ core: coreBinding() }),
     STYLE_KERNEL_RESOLVER_ERROR.RULES_REQUIRED,
     'missing rules',
   );
   expectError(
     () => createStyleKernelResolver({
-      wasmBytes: wasmBytes(),
+      core: coreBinding(),
       precompiledRules: { version: 1, rules: [] },
     }),
     STYLE_KERNEL_RESOLVER_ERROR.RULES_INVALID,
@@ -199,43 +215,44 @@ test('M250 invalid precompiledRules / option shapes fail closed', () => {
   const badBytes = bytes.slice();
   badBytes[0] = 0x58;
   expectError(
-    () => createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: badBytes }),
+    () => createStyleKernelResolver({ core: coreBinding(), precompiledRules: badBytes }),
     STYLE_KERNEL_RESOLVER_ERROR.RULES_INVALID,
     'malformed APR1 magic',
   );
   expectError(
-    () => createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: bytes, includeBaseHideRules: 'yes' }),
+    () => createStyleKernelResolver({ core: coreBinding(), precompiledRules: bytes, includeBaseHideRules: 'yes' }),
     STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
     'non-boolean includeBaseHideRules',
   );
   expectError(
-    () => createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: bytes, defaultFontSize: 0 }),
+    () => createStyleKernelResolver({ core: coreBinding(), precompiledRules: bytes, defaultFontSize: 0 }),
     STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
     'invalid defaultFontSize',
   );
   expectError(
-    () => createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: bytes, uaDefaults: 1 }),
+    () => createStyleKernelResolver({ core: coreBinding(), precompiledRules: bytes, uaDefaults: 1 }),
     STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
     'invalid uaDefaults',
   );
   expectError(
-    () => createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: bytes, contentDelegate: 42 }),
+    () => createStyleKernelResolver({ core: coreBinding(), precompiledRules: bytes, contentDelegate: 42 }),
     STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
     'invalid contentDelegate',
   );
   expectError(
-    () => createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: bytes, pseudoElements: ['not a pseudo'] }),
+    () => createStyleKernelResolver({ core: coreBinding(), precompiledRules: bytes, pseudoElements: ['not a pseudo'] }),
     STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
     'invalid pseudoElements override',
   );
-  // A stale kernel that rejects the AST1 v2 probe fails closed.
+  // A prebuilt bridge option is retired and fails closed with INVALID_OPTIONS
+  // before the bridge is ever asked to create a session.
   const stale = fakeBridge({ failProbe: true });
   expectError(
     () => createStyleKernelResolver({ bridge: stale.bridge, precompiledRules: bytes }),
-    STYLE_KERNEL_RESOLVER_ERROR.KERNEL_ABI_UNSUPPORTED,
-    'stale kernel probe failure',
+    STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+    'retired bridge option',
   );
-  assert.equal(stale.calls.dispose, 1, 'probe failure disposes the session');
+  assert.equal(stale.calls.sessions, 0, 'retired bridge never creates a session');
 });
 
 test('M250 row errors fail closed by default and surface through getStyleRecordV2Error with allowNodeErrors', () => {
@@ -356,13 +373,14 @@ test('M250 content/counter gap: kernel SCT1 content rows vs JS contentDelegate f
   // (accepted, never invoked) and the counter row resolves as unsupported.
   const calls = [];
   const coreWithDelegate = createStyleKernelResolver({
-    wasmBytes: wasmBytes(),
+    core: coreBinding(),
     precompiledRules: bytes,
     contentDelegate: (n, pseudo, options) => {
       calls.push([n, pseudo, options]);
       return { kind: 'string', raw: 'counter(x)', text: '1', unsupported: [] };
     },
   });
+  assert.equal(coreWithDelegate.report().kernelKind, 'adapter');
   assert.equal(coreWithDelegate.hasKernelContent, true, 'unified core exposes SCT1 content rows');
   coreWithDelegate.resolveTree(root, { viewport });
   const kernelContent = coreWithDelegate.getPseudoContent(node, '::before', { viewport });
@@ -376,15 +394,11 @@ test('M250 content/counter gap: kernel SCT1 content rows vs JS contentDelegate f
   const coreInstance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes()), {});
   const contentLessSurface = {};
   for (const key of Object.keys(coreInstance.exports)) {
-    if (key === 'air_core_abi_version' || key === 'air_core_capabilities') continue;
     if (key.startsWith('air_style_content_')) continue;
     contentLessSurface[key] = coreInstance.exports[key];
   }
   const contentLessOptions = () => ({
-    bridge: createStyleKernelBridge({
-      exports: { ...contentLessSurface },
-      memory: coreInstance.exports.memory,
-    }),
+    core: { exports: { ...contentLessSurface }, memory: coreInstance.exports.memory },
     precompiledRules: bytes,
   });
 
@@ -432,10 +446,13 @@ test('M250 content/counter gap: kernel SCT1 content rows vs JS contentDelegate f
   });
 });
 
-test('M250 malformed kernel outputs (side-table counts / node count) fail closed', () => {
+test('M288 malformed/standalone kernel bridges are rejected before any session opens', () => {
   const bytes = apr1FromRules([{ selector: '.a', declarations: { color: '#000000' } }]);
-  const root = doc([el('div', { className: 'a' })]);
+  const root = doc([el('div', { className: '.a' })]);
 
+  // Malformed standalone kernels used to be reachable via the bridge option;
+  // that option is retired, so every fake/legacy bridge fails closed with a
+  // typed INVALID_OPTIONS error before any session or output is read.
   const badSide = fakeBridge({
     readOutputs: () => ({
       status: 0,
@@ -454,12 +471,12 @@ test('M250 malformed kernel outputs (side-table counts / node count) fail closed
       sideRowCounts: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     }),
   });
-  const facadeSide = createStyleKernelResolver({ bridge: badSide.bridge, precompiledRules: bytes });
   expectError(
-    () => facadeSide.resolveTree(root, { viewport: { width: 100, height: 100 } }),
-    STYLE_KERNEL_RESOLVER_ERROR.SIDE_TABLES_INVALID,
-    'side-table row count mismatch',
+    () => createStyleKernelResolver({ bridge: badSide.bridge, precompiledRules: bytes }),
+    STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+    'malformed side-table bridge rejected',
   );
+  assert.equal(badSide.calls.sessions, 0, 'no session created for a rejected bridge');
 
   const badCount = fakeBridge({
     readOutputs: () => ({
@@ -479,11 +496,10 @@ test('M250 malformed kernel outputs (side-table counts / node count) fail closed
       sideRowCounts: new Array(12).fill(0),
     }),
   });
-  const facadeCount = createStyleKernelResolver({ bridge: badCount.bridge, precompiledRules: bytes });
   expectError(
-    () => facadeCount.resolveTree(root, { viewport: { width: 100, height: 100 } }),
-    STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
-    'kernel node count mismatch',
+    () => createStyleKernelResolver({ bridge: badCount.bridge, precompiledRules: bytes }),
+    STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+    'node-count-mismatch bridge rejected',
   );
 
   const badRow = fakeBridge({
@@ -504,25 +520,37 @@ test('M250 malformed kernel outputs (side-table counts / node count) fail closed
       sideRowCounts: new Array(12).fill(0),
     }),
   });
-  const facadeRow = createStyleKernelResolver({ bridge: badRow.bridge, precompiledRules: bytes });
   expectError(
-    () => facadeRow.resolveTree(root, { viewport: { width: 100, height: 100 } }),
-    STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
-    'malformed 128-word record row',
+    () => createStyleKernelResolver({ bridge: badRow.bridge, precompiledRules: bytes }),
+    STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+    'malformed 128-word record bridge rejected',
   );
 
   const badTree = fakeBridge({ failSetTree: true });
-  const facadeTree = createStyleKernelResolver({ bridge: badTree.bridge, precompiledRules: bytes });
   expectError(
-    () => facadeTree.resolveTree(root, { viewport: { width: 100, height: 100 } }),
-    STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
-    'kernel set_tree rejection',
+    () => createStyleKernelResolver({ bridge: badTree.bridge, precompiledRules: bytes }),
+    STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+    'set_tree-rejecting bridge rejected',
+  );
+
+  // The unified-core adapter remains the only kernel path and still fails
+  // closed on a root that cannot be encoded (AST1 invalid tree).
+  const facade = createStyleKernelResolver({ core: coreBinding(), precompiledRules: bytes });
+  expectError(
+    () => facade.resolveTree(null, { viewport: { width: 100, height: 100 } }),
+    STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS,
+    'null root still fails closed on the unified core path',
+  );
+  expectError(
+    () => facade.resolveTree(root, { viewport: { width: 100, height: 100 }, pseudoStates: ['bogus-state'] }),
+    STYLE_KERNEL_RESOLVER_ERROR.TREE_INVALID,
+    'unknown pseudo state still fails closed on the unified core path',
   );
 });
 
 test('M250 lifecycle/options negatives: disposed resolver, bad resolve roots, unresolved state', () => {
   const bytes = apr1FromRules([{ selector: '.a', declarations: { color: '#000000' } }]);
-  const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: bytes });
+  const facade = createStyleKernelResolver({ core: coreBinding(), precompiledRules: bytes });
   const root = doc([el('div', { className: 'a' })]);
   const viewport = { width: 100, height: 100 };
 
@@ -546,7 +574,7 @@ test('M250 lifecycle/options negatives: disposed resolver, bad resolve roots, un
   );
 
   // Dirty resolve can bootstrap from a dirty node's parent chain.
-  const fresh = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: bytes });
+  const fresh = createStyleKernelResolver({ core: coreBinding(), precompiledRules: bytes });
   const dirtyResult = fresh.resolveDirty([{ node: root.childNodes[0], mask: 1 }], { viewport });
   assert.equal(dirtyResult.stylesV2.get(root.childNodes[0]) instanceof Uint32Array, true);
 
@@ -562,16 +590,19 @@ test('M250 lifecycle/options negatives: disposed resolver, bad resolve roots, un
   expectError(() => facade.expandDirty([]), STYLE_KERNEL_RESOLVER_ERROR.DISPOSED, 'expandDirty after dispose');
   assert.equal(facade.getStyleRecordV2(root.childNodes[0]), null);
 
-  // Async entry point wraps loader failures as typed kernel errors.
+  // Async entry point rejects the retired loadBytes loader without invoking it.
+  let loaderCalls = 0;
   return assert.rejects(
     () => createStyleKernelResolverAsync({
-      loadBytes: async () => { throw new Error('boom'); },
+      loadBytes: async () => { loaderCalls += 1; throw new Error('boom'); },
       precompiledRules: bytes,
     }),
     (err) => err instanceof StyleKernelResolverError
-      && err.code === STYLE_KERNEL_RESOLVER_ERROR.KERNEL_REQUIRED
-      && /boom/.test(err.message),
-  );
+      && err.code === STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS
+      && err.details.key === 'standaloneWasmSource',
+  ).then(() => {
+    assert.equal(loaderCalls, 0, 'retired async loader is never invoked');
+  });
 });
 
 test('M309/M369/M441 extras-only props and background-clip:text resolve as negotiated rev3 rows', () => {
@@ -614,7 +645,7 @@ test('M309/M369/M441 extras-only props and background-clip:text resolve as negot
 
   // Extras-only declarations and background-clip:text all resolve cleanly
   // under the negotiated rev3 kernel schema (no row errors).
-  assert.equal(facade.report().schemaRev, 3, 'standalone kernel negotiates rev3');
+  assert.equal(facade.report().schemaRev, 3, 'unified core negotiates rev3');
   const soft = facade.resolveTree(root, { viewport });
   assert.equal(soft.nodeErrors.length, 0, 'extras-only and background-clip:text rows resolve without errors');
   assert.equal(soft.stylesV2.get(ok) instanceof Uint32Array, true, 'supported sibling resolves');

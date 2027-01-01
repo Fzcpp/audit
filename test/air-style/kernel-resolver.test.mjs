@@ -70,6 +70,13 @@ function wasmBytes() {
   return cachedWasmBytes;
 }
 
+let cachedCoreModule = null;
+function coreBinding() {
+  if (cachedCoreModule === null) cachedCoreModule = new WebAssembly.Module(wasmBytes());
+  const instance = new WebAssembly.Instance(cachedCoreModule, {});
+  return { exports: instance.exports, memory: instance.exports.memory };
+}
+
 function decodeFields(words, sideTablesDecoded) {
   const w = (name) => words[STYLE_V2_WORD[name]];
   const f = (word) => readV2F32(words, word);
@@ -160,7 +167,7 @@ function apr1FromRules(rules) {
 function makeFacade(rules, options = {}) {
   const rulesBytes = apr1FromRules(rules);
   return createStyleKernelResolver({
-    wasmBytes: wasmBytes(),
+    core: coreBinding(),
     precompiledRules: rulesBytes,
     ...options,
   });
@@ -209,9 +216,10 @@ function assertResolveSurface(facade, root, resolveOptions, label) {
 
 test('M250 corpus resolve: 128-word rev1 rows + UST1 side tables over the documented corpus', () => {
   const rulesBytes = apr1FromRules(CORPUS_RULES);
-  const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
+  const facade = createStyleKernelResolver({ core: coreBinding(), precompiledRules: rulesBytes });
   assert.equal(isStyleKernelResolver(facade), true);
-  assert.equal(facade.mode, 'standalone-kernel');
+  assert.equal(facade.mode, 'unified-core');
+  assert.equal(facade.report().kernelKind, 'adapter');
   assert.equal(facade.rules.ruleCount, CORPUS_RULES.length + 1);
   assert.equal(facade.rules.appendedRuleCount, 1);
   const { root } = buildCorpus();
@@ -274,7 +282,7 @@ test('M250 BASE_HIDE_RULES merge: non-rendered elements are hidden and the merge
     el('div', { className: 'x', children: [el('style', { textContent: 'div{}' })] }),
     el('head', { children: [el('meta')] }),
   ]);
-  const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
+  const facade = createStyleKernelResolver({ core: coreBinding(), precompiledRules: rulesBytes });
   const { result } = assertResolveSurface(facade, root, { viewport: CORPUS_VIEWPORT }, 'base-hide');
   const styleNode = collectElements(root).find((node) => node.tagName === 'STYLE');
   const headNode = collectElements(root).find((node) => node.tagName === 'HEAD');
@@ -283,7 +291,7 @@ test('M250 BASE_HIDE_RULES merge: non-rendered elements are hidden and the merge
   assert.equal(decodeFields(result.stylesV2.get(headNode), result.sideTablesV2).enums.display, 1, 'head element display: none');
 
   const withoutBase = createStyleKernelResolver({
-    wasmBytes: wasmBytes(),
+    core: coreBinding(),
     precompiledRules: rulesBytes,
     includeBaseHideRules: false,
   });
@@ -346,7 +354,7 @@ const GRID_RULES = [
 
 test('M250 gridTracks + env safe-area with live safe-area insets', () => {
   const rulesBytes = apr1FromRules(GRID_RULES);
-  const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
+  const facade = createStyleKernelResolver({ core: coreBinding(), precompiledRules: rulesBytes });
   const nodes = GRID_RULES.map((rule) => el('div', { className: rule.selector.slice(1) }));
   const root = doc(nodes);
   const insets = { top: 47, right: 5, bottom: 34, left: 2 };
@@ -405,7 +413,7 @@ const MEDIA_STATE_RULES = [
 
 test('M250 media/pseudo-state context across default, mobile and duck-typed sources', () => {
   const rulesBytes = apr1FromRules(MEDIA_STATE_RULES);
-  const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
+  const facade = createStyleKernelResolver({ core: coreBinding(), precompiledRules: rulesBytes });
   const classes = ['m-pointer', 'm-hover-none', 'm-aspect', 'm-reduce', 'm-width'];
   const nodes = classes.map((cls) => el('div', { className: cls }));
   const stateNode = el('div', { className: 'st' });
@@ -506,7 +514,7 @@ const PSEUDO_RULES = [
 
 test('M250 pseudo-element rows: resolvePseudo/getPseudoRules and unmatched pseudos return null', () => {
   const rulesBytes = apr1FromRules(PSEUDO_RULES);
-  const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
+  const facade = createStyleKernelResolver({ core: coreBinding(), precompiledRules: rulesBytes });
   assert.deepEqual(facade.pseudoElementNames, ['::before', '::after']);
   assert.deepEqual(facade.getPseudoRules().map((rule) => rule.pseudoElement), ['::before', '::after']);
   assert.deepEqual(facade.getPseudoRules(':before').map((rule) => rule.pseudoElement), ['::before']);
@@ -625,7 +633,7 @@ const GETTER_RULES = [
 
 test('M250 getter surface: table style, flex-basis, text-overflow, vertical-align, root font size', () => {
   const rulesBytes = apr1FromRules(GETTER_RULES);
-  const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
+  const facade = createStyleKernelResolver({ core: coreBinding(), precompiledRules: rulesBytes });
   const nodes = GETTER_RULES.map((rule) => el('div', { className: rule.selector.slice(1) }));
   const root = doc(nodes);
   const viewport = { width: 1000, height: 800 };
@@ -724,7 +732,7 @@ test('M250 production VNode shapes (VElement/VText/VDocument, Map attrs, style p
     { selector: '.parent > .child', declarations: { margin: '1px 2px' } },
   ];
   const rulesBytes = apr1FromRules(rules);
-  const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
+  const facade = createStyleKernelResolver({ core: coreBinding(), precompiledRules: rulesBytes });
 
   const document = createVirtualDocument();
   const card = document.createElement('div');
@@ -798,7 +806,7 @@ test('M250 resolveDirty = full-tree resolve + row diff producing recomputedNodes
     { selector: '.a .child', declarations: { 'letter-spacing': '3px' } },
   ];
   const rulesBytes = apr1FromRules(rules);
-  const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
+  const facade = createStyleKernelResolver({ core: coreBinding(), precompiledRules: rulesBytes });
   const a = el('div', { className: 'a', children: [el('span', { className: 'child' })] });
   const b = el('div', { className: 'b' });
   const root = doc([a, b]);
@@ -896,17 +904,30 @@ test('M250 getter snapshot reuse by normalized context key', () => {
   assert.notEqual(facade.getStyleRecordV2(node), rowAfterHover, 'changed global pseudoStates re-resolve');
 });
 
-test('M250 kernel binding paths: standalone adapter + async loader + unified core parity', async () => {
+test('M250 kernel binding paths: unified core adapter + exports parity + retired standalone options fail closed', async () => {
   const rulesBytes = apr1FromRules([{ selector: '.card', declarations: { color: '#112233', display: 'flex' } }]);
   const root = doc([el('div', { className: 'card' })]);
   const viewport = { width: 1000, height: 800 };
 
-  const standalone = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
-  const standaloneResult = standalone.resolveTree(root, { viewport });
-  assert.equal(standalone.report().kernelKind, 'bridge');
+  // Retired standalone wasm source options fail closed with a typed error
+  // before any standalone kernel bridge is constructed or instantiated.
+  const compiledModule = await WebAssembly.compile(wasmBytes());
+  for (const [label, options] of [
+    ['wasmBytes', { wasmBytes: wasmBytes() }],
+    ['wasmModule', { wasmModule: compiledModule }],
+    ['module', { module: compiledModule }],
+    ['styleKernelWasmModule', { styleKernelWasmModule: compiledModule }],
+  ]) {
+    assert.throws(
+      () => createStyleKernelResolver({ ...options, precompiledRules: rulesBytes }),
+      (err) => err instanceof StyleKernelResolverError
+        && err.code === STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS
+        && err.details.key === 'standaloneWasmSource',
+      `${label} fails closed`,
+    );
+  }
 
-  // Injected style exports (adapter path over the committed unified core)
-  // resolve the same rows and side tables as the wasm-bytes bridge path.
+  // Injected style exports (adapter path over the committed unified core).
   const { instance: styleInstance } = await WebAssembly.instantiate(wasmBytes(), {});
   const viaExports = createStyleKernelResolver({
     exports: styleInstance.exports,
@@ -916,46 +937,13 @@ test('M250 kernel binding paths: standalone adapter + async loader + unified cor
   assert.equal(viaExports.mode, 'unified-core');
   assert.equal(viaExports.report().kernelKind, 'adapter');
   const exportsResult = viaExports.resolveTree(root, { viewport });
-  assert.deepEqual(
-    Array.from(exportsResult.stylesV2.get(root.childNodes[0])),
-    Array.from(standaloneResult.stylesV2.get(root.childNodes[0])),
-  );
-  assert.deepEqual(exportsResult.sideTablesV2, standaloneResult.sideTablesV2);
 
-  // Module source aliases accepted by the style-kernel bridge (`module` /
-  // `styleKernelWasmModule`).
-  const compiledModule = await WebAssembly.compile(wasmBytes());
-  for (const key of ['module', 'styleKernelWasmModule']) {
-    const facade = createStyleKernelResolver({ [key]: compiledModule, precompiledRules: rulesBytes });
-    assert.equal(facade.report().kernelKind, 'bridge', `${key} resolves through the bridge`);
-    const res = facade.resolveTree(root, { viewport });
-    assert.deepEqual(
-      Array.from(res.stylesV2.get(root.childNodes[0])),
-      Array.from(standaloneResult.stylesV2.get(root.childNodes[0])),
-      `${key} row parity`,
-    );
-    assert.deepEqual(res.sideTablesV2, standaloneResult.sideTablesV2, `${key} side-table parity`);
-  }
-
-  // Async loader path.
-  const asyncFacade = await createStyleKernelResolverAsync({
-    loadBytes: async () => wasmBytes(),
-    precompiledRules: rulesBytes,
-  });
-  const asyncResult = asyncFacade.resolveTree(root, { viewport });
-  assert.deepEqual(
-    Array.from(asyncResult.stylesV2.get(root.childNodes[0])),
-    Array.from(standaloneResult.stylesV2.get(root.childNodes[0])),
-  );
-
-  // Unified core dist (ABI 5) resolves identically to the standalone
-  // kernel; the `styleCore` alias routes through the same adapter.
-  const coreBytes = new Uint8Array(readFileSync(CORE_WASM_PATH));
-  const { instance: coreInstance } = await WebAssembly.instantiate(coreBytes, {});
-  const coreBinding = { exports: coreInstance.exports, memory: coreInstance.exports.memory };
+  // Unified core dist (ABI 5) resolves identically to the injected exports
+  // path; the `core` / `styleCore` aliases route through the same adapter.
+  const coreBindingValue = coreBinding();
   for (const [label, options] of [
-    ['core', { core: coreBinding }],
-    ['styleCore', { styleCore: coreBinding }],
+    ['core', { core: coreBindingValue }],
+    ['styleCore', { styleCore: coreBindingValue }],
   ]) {
     const coreFacade = createStyleKernelResolver({ ...options, precompiledRules: rulesBytes });
     assert.equal(coreFacade.mode, 'unified-core', `${label} adapter mode`);
@@ -964,11 +952,24 @@ test('M250 kernel binding paths: standalone adapter + async loader + unified cor
     assert.equal(coreResult.nodeErrors.length, 0, `${label} no row errors`);
     assert.deepEqual(
       Array.from(coreResult.stylesV2.get(root.childNodes[0])),
-      Array.from(standaloneResult.stylesV2.get(root.childNodes[0])),
+      Array.from(exportsResult.stylesV2.get(root.childNodes[0])),
       `${label} row parity`,
     );
-    assert.deepEqual(coreResult.sideTablesV2, standaloneResult.sideTablesV2, `${label} side-table parity`);
+    assert.deepEqual(coreResult.sideTablesV2, exportsResult.sideTablesV2, `${label} side-table parity`);
   }
+
+  // Async entry point rejects the retired loadBytes loader without invoking it.
+  let loaderCalls = 0;
+  await assert.rejects(
+    () => createStyleKernelResolverAsync({
+      loadBytes: async () => { loaderCalls += 1; return wasmBytes(); },
+      precompiledRules: rulesBytes,
+    }),
+    (err) => err instanceof StyleKernelResolverError
+      && err.code === STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS
+      && err.details.key === 'standaloneWasmSource',
+  );
+  assert.equal(loaderCalls, 0, 'retired loadBytes loader is never invoked');
 
   // Unified-core capability validation (STYLE bit missing) fails closed through
   // the shared style-core-adapter before any session exists.
@@ -1076,7 +1077,7 @@ const FACADE_GETTER_RULES = [
 
 test('M309 facade getters over M272 kernel outputs', () => {
   const rulesBytes = apr1FromRules(FACADE_GETTER_RULES);
-  const facade = createStyleKernelResolver({ wasmBytes: wasmBytes(), precompiledRules: rulesBytes });
+  const facade = createStyleKernelResolver({ core: coreBinding(), precompiledRules: rulesBytes });
   const p = el('div', { className: 'p' });
   p.__pseudoElements = ['::before'];
   const nodes = [
