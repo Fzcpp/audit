@@ -114,8 +114,6 @@ function makeAssemblyOptions(core, extra = {}) {
     platform,
     doc,
     precompiledRules: EMPTY_RULES,
-    styleKernelMode: 'kernel',
-    renderPlanMode: 'kernel',
     fontAsset: testFontAsset(),
     unifiedCore: core,
     ...extra,

@@ -57,7 +57,6 @@ function build(options = {}) {
     html,
     precompiledRules: rulesBytesFor(html, options.cssTexts),
     unifiedCore: UNIFIED_CORE_V5,
-    renderPlanMode: 'kernel',
     viewport: options.viewport,
   });
   return { gl, platform, handle };

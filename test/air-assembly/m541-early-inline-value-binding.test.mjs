@@ -131,8 +131,6 @@ function makeHtmlAssemblyOptions(core, html, extra = {}) {
     platform,
     html,
     precompiledRules: EMPTY_RULES,
-    styleKernelMode: 'kernel',
-    renderPlanMode: 'kernel',
     fontAsset: testFontAsset(),
     unifiedCore: core,
     ...extra,
