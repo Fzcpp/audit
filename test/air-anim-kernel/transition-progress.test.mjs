@@ -360,13 +360,13 @@ function adapterWithOverrides(overrides) {
 // T1.1 — committed dist surface pin
 // ---------------------------------------------------------------------------
 
-test('dist committed core: 322 exports (321 fn + 1 memory), 12 air_anim_* functions, anim abi 1, CAP_ANIM bound', () => {
+test('dist committed core: 325 exports (324 fn + 1 memory), 12 air_anim_* functions, anim abi 1, CAP_ANIM bound', () => {
   const exports = WebAssembly.Module.exports(WASM_MODULE);
   const imports = WebAssembly.Module.imports(WASM_MODULE);
   assert.equal(imports.length, 0, 'core has 0 imports');
-  assert.equal(exports.length, 322, 'dist export count');
+  assert.equal(exports.length, 325, 'dist export count');
   const fnNames = exports.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(fnNames.length, 321, 'dist function export count');
+  assert.equal(fnNames.length, 324, 'dist function export count');
   const animNames = fnNames.filter((n) => n.startsWith('air_anim_')).sort();
   assert.deepEqual(animNames, [...ANIM_KERNEL_REQUIRED_EXPORTS].sort(), 'exact 12-function air_anim_* surface');
   assert.equal(animNames.length, 12);

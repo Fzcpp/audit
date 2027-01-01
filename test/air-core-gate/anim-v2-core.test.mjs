@@ -45,7 +45,7 @@ const CORE_PROFILES = Object.freeze([
     wasmPath: path.join(AUDIT_DIR, CORE_WASM_RELATIVE_PATH),
     expectedAbiVersion: 5,
     expectedCapabilities: 0x7ffffffe,
-    expectedExports: 322,
+    expectedExports: 325,
   },
 ]);
 

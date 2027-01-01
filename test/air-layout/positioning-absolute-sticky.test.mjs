@@ -1018,8 +1018,8 @@ test('KT09 T2c: hygiene — committed dist surface, test determinism, and source
   const module = new WebAssembly.Module(WASM_BYTES);
   assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist has 0 imports');
   const names = WebAssembly.Module.exports(module).map((entry) => entry.name);
-  assert.equal(names.length, 322, '322 total exports');
-  assert.equal(names.filter((n) => n !== 'memory').length, 321, '321 functions');
+  assert.equal(names.length, 325, '325 total exports');
+  assert.equal(names.filter((n) => n !== 'memory').length, 324, '324 functions');
   assert.ok(names.includes('memory'));
   assert.ok(names.includes('air_layout_sticky_set_scroll'));
   assert.ok(names.includes('air_layout_sticky_disp_ptr'));

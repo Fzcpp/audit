@@ -131,16 +131,16 @@ const V5_ADDITIVE_NAMES = Object.freeze([
   'fs_atlas_plan',
 ]);
 
-test('M418/M442/M456/M518/M531/M545/M142 core-loader ABI v5 profile tables: 321 functions / 322 required / caps 0x7ffffffe', () => {
+test('M418/M442/M456/M518/M531/M545/M142 core-loader ABI v5 profile tables: 324 functions / 325 required / caps 0x7ffffffe', () => {
   const profile = CORE_ABI_PROFILES[5];
   assert.ok(profile);
   assert.equal(CORE_ABI_VERSION_V5, 5);
   assert.equal(profile.abi, 5);
   assert.equal(profile.abiVersion, 5);
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 321);
-  assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 321);
-  assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 322);
-  assert.equal(new Set(CORE_FUNCTION_EXPORTS_V5).size, 321, 'no duplicate v5 function names');
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 324);
+  assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 324);
+  assert.equal(CORE_REQUIRED_EXPORTS_V5.length, 325);
+  assert.equal(new Set(CORE_FUNCTION_EXPORTS_V5).size, 324, 'no duplicate v5 function names');
   assert.equal(CORE_WASM_RELATIVE_PATH_V5, 'crates/audit-core/dist/audit_core.wasm');
   assert.equal(CORE_CAPABILITY_BITS_V5.KNOWN_MASK, 0x7ffffffe);
   assert.equal(profile.capabilityBits.KNOWN_MASK, 0x7ffffffe);
@@ -161,7 +161,7 @@ test('M418/M442/M456/M518/M531/M545/M142 core-loader ABI v5 profile tables: 321 
   assert.equal(CORE_CAPABILITY_BITS_V5.STYLE_VALUES_PARSE, 0x20000000);
   assert.equal(CORE_CAPABILITY_BITS_V5.STYLE_INLINE_PARSE, 0x40000000);
   const namespaceCount = Object.values(CORE_NAMESPACE_EXPORTS_V5).reduce((n, list) => n + list.length, 0);
-  assert.equal(namespaceCount, 319);
+  assert.equal(namespaceCount, 322);
   for (const name of V5_ADDITIVE_NAMES) {
     assert.ok(CORE_FUNCTION_EXPORTS_V5.includes(name), `v5 function surface includes ${name}`);
   }
@@ -185,7 +185,7 @@ test('M418/M442/M456/M518 core-loader loads the committed dist (abi 5 / 0x7fffff
   assert.equal(v5.capabilities, 0x7ffffffe);
   assert.equal(v5.exports.air_core_abi_version(), 5);
   assert.equal(v5.exports.air_core_capabilities(), 0x7ffffffe);
-  assert.ok(Object.keys(v5.exports).length >= 322);
+  assert.ok(Object.keys(v5.exports).length >= 325);
 
   const viaCandidates = loadCoreWasm({ wasmBytes: V5_BYTES, abi: [5] });
   assert.equal(viaCandidates.capabilities, 0x7ffffffe);

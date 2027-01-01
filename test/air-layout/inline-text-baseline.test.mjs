@@ -322,10 +322,10 @@ function geometrySummary(result) {
 // ---------------------------------------------------------------------------
 // 1. Committed dist core surface and layout binding
 // ---------------------------------------------------------------------------
-test('KT11 core: committed dist surface (322 exports, ABI 5/2/1, caps 0x7ffffffe, extras present)', () => {
+test('KT11 core: committed dist surface (325 exports, ABI 5/2/1, caps 0x7ffffffe, extras present)', () => {
   const core = freshCore();
   const api = core.exports;
-  assert.equal(Object.keys(api).length, 322, 'committed dist export count (321 functions + memory)');
+  assert.equal(Object.keys(api).length, 325, 'committed dist export count (324 functions + memory)');
   assert.equal(api.air_core_abi_version(), 5, 'air_core ABI');
   assert.equal(api.air_layout_abi_version(), 2, 'air_layout ABI');
   assert.equal(api.air_style_abi_version(), 1, 'air_style ABI');

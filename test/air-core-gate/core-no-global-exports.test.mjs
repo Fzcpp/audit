@@ -61,28 +61,28 @@ function parseExportSectionEntries(bytes) {
   return found;
 }
 
-test('M115 dist raw section 7: no global export entries, 321 functions + 1 memory', () => {
+test('M115 dist raw section 7: no global export entries, 324 functions + 1 memory', () => {
   const bytes = fs.readFileSync(DIST_V5_WASM);
   const entries = parseExportSectionEntries(bytes);
   const globals = entries.filter((entry) => entry.kind === 3);
   assert.deepEqual(globals, [], 'export section must contain no kind===3 (global) entries');
   assert.equal(entries.some((entry) => entry.name === '__data_end'), false);
   assert.equal(entries.some((entry) => entry.name === '__heap_base'), false);
-  assert.equal(entries.length, 322, 'raw export section entry count');
-  assert.equal(entries.filter((entry) => entry.kind === 0).length, 321);
+  assert.equal(entries.length, 325, 'raw export section entry count');
+  assert.equal(entries.filter((entry) => entry.kind === 0).length, 324);
   assert.equal(entries.filter((entry) => entry.kind === 2).length, 1);
   assert.equal(entries.filter((entry) => entry.kind === 2)[0].name, 'memory');
 });
 
-test('M115 dist runtime surface: 322 exports = 321 functions + memory, 0 globals, 0 imports', () => {
+test('M115 dist runtime surface: 325 exports = 324 functions + memory, 0 globals, 0 imports', () => {
   const bytes = fs.readFileSync(DIST_V5_WASM);
   const module = new WebAssembly.Module(bytes);
   const exports = WebAssembly.Module.exports(module);
   const imports = WebAssembly.Module.imports(module);
   assert.equal(imports.length, 0, '0 imports');
-  assert.equal(exports.length, 322, 'total exports');
+  assert.equal(exports.length, 325, 'total exports');
   assert.equal(exports.filter((entry) => entry.kind === 'global').length, 0, '0 global exports');
-  assert.equal(exports.filter((entry) => entry.kind === 'function').length, 321, '321 functions');
+  assert.equal(exports.filter((entry) => entry.kind === 'function').length, 324, '324 functions');
   const memories = exports.filter((entry) => entry.kind === 'memory');
   assert.equal(memories.length, 1, 'exactly 1 memory');
   assert.equal(memories[0].name, 'memory');

@@ -262,11 +262,11 @@ const linearGrad = {
 test('abi-v5 export surface: unified core export contract, 0 imports, stride probes', () => {
   const kernel = abiV5Kernel();
   assert.equal(kernel.imports.length, 0);
-  assert.equal(kernel.exports.length, 322, 'unified core total exports');
+  assert.equal(kernel.exports.length, 325, 'unified core total exports');
   const functionNames = kernel.exports
     .filter((entry) => entry.kind === 'function')
     .map((entry) => entry.name);
-  assert.equal(functionNames.length, 321, 'unified core function exports');
+  assert.equal(functionNames.length, 324, 'unified core function exports');
   assert.equal(
     functionNames.filter((name) => name.startsWith('air_render_')).length,
     101,

@@ -522,8 +522,8 @@ test('M423 sticky-v1 wasm surface exposes the 4 additive exports', async () => {
   const airLayout = names.filter((name) => name.startsWith('air_layout_'));
   // Unified core: 322 exports (321 functions + 1 memory), 0 imports, 54
   // air_layout_* exports (sticky-v1 linked alongside the rest of the namespace).
-  assert.equal(names.length, 322, 'unified core export count');
-  assert.equal(names.filter((name) => typeof api[name] === 'function').length, 321, '321 callable exports');
+  assert.equal(names.length, 325, 'unified core export count');
+  assert.equal(names.filter((name) => typeof api[name] === 'function').length, 324, '324 callable exports');
   assert.equal(names.filter((name) => name === 'memory').length, 1, 'single memory export');
   assert.equal(airLayout.length, 54, 'unified core links 54 air_layout_* exports');
   for (const name of STICKY_EXPORTS) {

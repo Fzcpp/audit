@@ -615,7 +615,7 @@ test('M475 vm parity: minified real bundle exports match unminified bundle and r
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, miniExports.AUDIT_CORE_EXPORTS.length);
   // M214: ABI v5 audit-core profile is 322 required / 322 allowed (321
   // functions + memory, 0 linker globals); M386/M409 pinned the ABI v4 194.
-  assert.equal(miniExports.AUDIT_CORE_REQUIRED_EXPORTS.length, 322);
+  assert.equal(miniExports.AUDIT_CORE_REQUIRED_EXPORTS.length, 325);
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-layout-kernel'], undefined);
   assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-font-shaper'], undefined);
   // Real calls on the minified bundle (not read-only imports): path guard + profile table work.

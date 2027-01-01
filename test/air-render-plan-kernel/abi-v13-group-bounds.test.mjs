@@ -233,13 +233,13 @@ function expectedJsBounds(baseRect, children) {
 // Unified core wasm: export surface / stride getters
 // ---------------------------------------------------------------------------
 
-test('abi-v13 surface: unified core 321 functions / 322 exports (101 air_render_*), 0 imports, strides 8/5, abi version 1, max dim 16384', () => {
+test('abi-v13 surface: unified core 324 functions / 325 exports (101 air_render_*), 0 imports, strides 8/5, abi version 1, max dim 16384', () => {
   const kernel = abiV13Kernel();
   assert.equal(kernel.imports.length, 0, '0 imports');
   const funcExports = kernel.exports.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(funcExports.length, 321, '321 function exports');
+  assert.equal(funcExports.length, 324, '324 function exports');
   assert.equal(funcExports.filter((name) => name.startsWith('air_render_')).length, 101, '101 air_render_* functions');
-  assert.equal(kernel.exports.length, 322, '322 total exports');
+  assert.equal(kernel.exports.length, 325, '325 total exports');
   assert.equal(kernel.exports.filter((e) => e.kind === 'memory').length, 1, 'one memory export');
   assert.deepEqual(kernel.exports.filter((e) => e.kind === 'global').map((e) => e.name), [], 'no linker globals');
   for (const name of GROUP_BOUNDS_EXPORTS) {

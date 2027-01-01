@@ -21,7 +21,7 @@ audit-font-shaper = { path = "../audit-font-shaper", features = ["atlas-plan"] }
 audit-hit-kernel = { path = "../audit-hit-kernel", default-features = false, features = ["wasm-abi"] }
 audit-layout-kernel = { path = "../audit-layout-kernel", features = ["abi-v2", "abi-v3", "text-layout-v1", "sticky-v1", "math-expr-v1"] }
 audit-render-plan-kernel = { path = "../audit-render-plan-kernel", features = ["abi-v2", "abi-v3", "abi-v4", "abi-v5", "abi-v6", "abi-v7", "abi-v8", "abi-v9", "abi-v10", "abi-v11", "abi-v12", "abi-v13"] }
-audit-style-kernel = { path = "../audit-style-kernel", features = ["abi-v3", "content-info", "selector-parse", "selector-query", "values-parse", "values-parse-ext", "inline-parse", "inline-parse-ext", "clip-geometry-box", "computed-extras"] }
+audit-style-kernel = { path = "../audit-style-kernel", features = ["abi-v3", "content-info", "selector-parse", "selector-query", "values-parse", "values-parse-ext", "inline-parse", "inline-parse-ext", "clip-geometry-box", "computed-extras", "svg-paint"] }
 audit-svg-kernel = { path = "../audit-svg-kernel", default-features = false, features = ["wasm-abi", "core-embed", "svg-query"] }
 
 [profile.release]

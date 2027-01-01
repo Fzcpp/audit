@@ -190,8 +190,8 @@ export function assertStrippedCoreSurface(bytes) {
   if (memories.length !== 1 || memories[0].name !== 'memory') {
     throw new Error(`expected exactly one memory export named "memory", got ${memories.map((m) => m.name).join(', ') || 'none'}`);
   }
-  if (functions.length !== 321) throw new Error(`expected 321 function exports, got ${functions.length}`);
-  if (exports.length !== 322) throw new Error(`expected 322 exports, got ${exports.length}`);
+  if (functions.length !== 324) throw new Error(`expected 324 function exports, got ${functions.length}`);
+  if (exports.length !== 325) throw new Error(`expected 325 exports, got ${exports.length}`);
   const instance = new WebAssembly.Instance(module, {});
   const abiVersion = instance.exports.air_core_abi_version();
   const capabilities = instance.exports.air_core_capabilities() >>> 0;

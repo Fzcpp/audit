@@ -148,12 +148,12 @@ function assertRect(result, node, expected, label = '') {
 // 1. Committed dist core surface: 291 exports, ABI 5, caps 0x7ffffffe,
 //    layout ABI 2, text-layout-v1 ABI 1; no unmerged air_style_extras_*.
 // ---------------------------------------------------------------------------
-test('KT10 core surface: committed dist has 322 exports (321 functions), ABI 5, layout ABI 2, text ABI 1', () => {
+test('KT10 core surface: committed dist has 325 exports (324 functions), ABI 5, layout ABI 2, text ABI 1', () => {
   const keys = Object.keys(REAL_EXPORTS);
-  assert.equal(keys.length, 322, 'dist export count (321 functions + memory)');
+  assert.equal(keys.length, 325, 'dist export count (324 functions + memory)');
   assert.ok(keys.some((k) => k.startsWith('air_style_extras_')), 'M591 air_style_extras_* exports present');
   const fnCount = keys.filter((k) => typeof REAL_EXPORTS[k] === 'function').length;
-  assert.equal(fnCount, 321, '321 callable exports');
+  assert.equal(fnCount, 324, '324 callable exports');
   assert.equal(REAL_EXPORTS.air_core_abi_version(), 5, 'unified core ABI version');
   assert.equal(REAL_EXPORTS.air_core_capabilities() >>> 0, 0x7ffffffe, 'known capability mask');
   assert.equal(REAL_EXPORTS.air_layout_abi_version(), 2, 'layout namespace ABI version');

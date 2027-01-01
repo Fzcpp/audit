@@ -85,6 +85,11 @@ pub struct KernelSession {
     /// (`0` before `resolve`).
     #[cfg(feature = "computed-extras")]
     pub custom_props_count: u32,
+    /// Session-owned encoded SGP1 v1 SVG-paint per-node word stream
+    /// (`svg-paint` feature, M486); empty before the first successful
+    /// `resolve`. Never shared across sessions on the same wasm instance.
+    #[cfg(feature = "svg-paint")]
+    pub svg_paint_bytes: Vec<u8>,
 }
 
 /// Value returned by `air_style_abi_version()` and `core_embed::abi_version()`.
@@ -177,6 +182,14 @@ impl KernelSession {
                 _ => return STATUS_SIDE_ENCODE_FAILED,
             }
         };
+        #[cfg(feature = "svg-paint")]
+        let svg_paint_bytes = {
+            let (rows, strings) = crate::svg_paint::build_svg_paint_rows(table, tree, &out.errors);
+            match crate::svg_paint::encode_sgp1_table(&rows, &strings) {
+                Ok(bytes) => bytes,
+                Err(_) => return STATUS_SIDE_ENCODE_FAILED,
+            }
+        };
         self.side_bytes = side_words;
         self.output = Some(out);
         self.output_generation = next_generation;
@@ -189,6 +202,10 @@ impl KernelSession {
             self.extras_bytes = extras_bytes;
             self.custom_props_bytes = custom_props_bytes;
             self.custom_props_count = custom_props_count;
+        }
+        #[cfg(feature = "svg-paint")]
+        {
+            self.svg_paint_bytes = svg_paint_bytes;
         }
         STATUS_OK
     }
@@ -210,6 +227,13 @@ impl KernelSession {
     #[cfg(feature = "computed-extras")]
     pub fn custom_props_bytes(&self) -> &[u8] {
         &self.custom_props_bytes
+    }
+
+    /// Session-owned `SGP1` byte slice (`svg-paint` feature, M486); empty
+    /// before a successful `resolve`.
+    #[cfg(feature = "svg-paint")]
+    pub fn svg_paint_bytes(&self) -> &[u8] {
+        &self.svg_paint_bytes
     }
 
     /// Copy of the UST1 side-table stream as bytes (little-endian words);
@@ -261,6 +285,12 @@ pub mod inline_grammar;
 // default-profile source line layout stays byte-stable).
 #[cfg(feature = "clip-geometry-box")]
 pub mod clip_geometry_box;
+
+// M486 SGP1: SVG paint per-node word-stream carrier behind the default-off
+// `svg-paint` feature (appended at end-of-file so the default-profile source
+// line layout stays byte-stable).
+#[cfg(feature = "svg-paint")]
+pub mod svg_paint;
 
 // M537: extended values parse ABI over `values` (shadow list, font-style,
 // gradient, object/background position, background-size, clip-path,

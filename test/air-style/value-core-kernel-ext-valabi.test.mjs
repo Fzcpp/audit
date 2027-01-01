@@ -83,7 +83,7 @@ function assertClose(actual, expected, epsilon = 1e-6) {
 
 const adapter = createValueCoreAdapter({ exports: ex, memory: ex.memory });
 
-test('M142 dist instance surface: 322 exports / 321 functions / 0 globals / 0 imports / caps 0x7ffffffe', () => {
+test('M142 dist instance surface: 325 exports / 324 functions / 0 globals / 0 imports / caps 0x7ffffffe', () => {
   const moduleExports = WebAssembly.Module.exports(MODULE);
   const allNames = moduleExports.map((entry) => entry.name);
   const fnNames = moduleExports.filter((entry) => entry.kind === 'function').map((entry) => entry.name);
@@ -91,9 +91,9 @@ test('M142 dist instance surface: 322 exports / 321 functions / 0 globals / 0 im
   const styleNames = fnNames.filter((name) => name.startsWith('air_style_'));
 
   assert.equal(WebAssembly.Module.imports(MODULE).length, 0);
-  assert.equal(allNames.length, 322);
-  assert.equal(fnNames.length, 321);
-  assert.equal(styleNames.length, 101);
+  assert.equal(allNames.length, 325);
+  assert.equal(fnNames.length, 324);
+  assert.equal(styleNames.length, 104);
   assert.deepEqual(globalNames, []);
   assert.equal(ex.__data_end, undefined);
   assert.equal(ex.__heap_base, undefined);
@@ -109,8 +109,8 @@ test('M142 dist instance surface: 322 exports / 321 functions / 0 globals / 0 im
   assertSameSet(CORE_FUNCTION_EXPORTS_V5, fnNames, 'core-loader CORE_FUNCTION_EXPORTS_V5');
   assertSameSet(CORE_STYLE_EXPORTS_V5, styleNames, 'core-loader CORE_STYLE_EXPORTS_V5');
   assertSameSet(CORE_REQUIRED_EXPORTS_V5, allNames, 'core-loader CORE_REQUIRED_EXPORTS_V5');
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 321);
-  assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 321);
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT_V5, 324);
+  assert.equal(CORE_FUNCTION_EXPORTS_V5.length, 324);
 
   const pkg = AUDIT_WASM_FINAL_FORM_CORE_PROFILES[5];
   assertSameSet(pkg.allNames, allNames, 'package-gate allNames');
@@ -118,8 +118,8 @@ test('M142 dist instance surface: 322 exports / 321 functions / 0 globals / 0 im
 
   const gateNames = EXPECTED_EXPORTS_V5.map((entry) => entry.name);
   assertSameSet(gateNames, allNames, 'core-gate EXPECTED_EXPORTS_V5');
-  assert.equal(EXPECTED_EXPORT_COUNT_V5, 322);
-  assert.equal(ABI_PROFILES[5].functionCount, 321);
+  assert.equal(EXPECTED_EXPORT_COUNT_V5, 325);
+  assert.equal(ABI_PROFILES[5].functionCount, 324);
 
   // Required base surface stays the 13 value/staging exports (unchanged pin).
   assert.equal(VALUE_CORE_REQUIRED_EXPORTS.length, 13);

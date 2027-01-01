@@ -132,7 +132,7 @@ test('M116/M195/M606 committed dist (ABI 5) exposes the linked style namespace a
   assert.equal(core.memory, core.exports.memory);
   assert.equal(typeof core.exports.air_layout_abi_version, 'function');
   assert.equal(typeof core.exports.air_render_abi_version, 'function');
-  assert.equal(CORE_FUNCTION_EXPORT_COUNT, 321);
+  assert.equal(CORE_FUNCTION_EXPORT_COUNT, 324);
   for (const name of STYLE_CORE_REQUIRED_EXPORTS) {
     if (name === 'memory') continue;
     assert.equal(typeof core.exports[name], 'function', `unified core must export ${name}`);

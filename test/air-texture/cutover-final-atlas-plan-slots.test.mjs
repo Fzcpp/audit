@@ -363,11 +363,11 @@ test.afterEach(() => {
   setAtlasPlanKernelProvider(INITIAL_PROVIDER);
 });
 
-test('KT25 dist surface: 322 exports / 0 imports / ABI 5 / atlas-plan functions, first 16x16 golden plan', () => {
+test('KT25 dist surface: 325 exports / 0 imports / ABI 5 / atlas-plan functions, first 16x16 golden plan', () => {
   const moduleExports = WebAssembly.Module.exports(WASM_MODULE);
   const names = moduleExports.map((entry) => entry.name).sort();
   assert.equal(WebAssembly.Module.imports(WASM_MODULE).length, 0, 'dist must have 0 imports');
-  assert.equal(names.length, 322, 'committed dist exports exactly 322 symbols');
+  assert.equal(names.length, 325, 'committed dist exports exactly 325 symbols');
   assert.ok(names.some((name) => name.includes('air_style_extras_')), 'M591 air_style_extras_* exports present');
   for (const required of ['fs_atlas_plan', 'fs_atlas_plan_output_ptr', 'fs_atlas_plan_output_len', 'fs_input_ensure_capacity', 'fs_input_ptr', 'fs_input_capacity']) {
     assert.ok(names.includes(required), `dist missing export ${required}`);
@@ -1229,7 +1229,7 @@ test('KT25 hygiene: LF sources, no forbidden imports, ABI pins, artifact sha256,
   // The committed artifact matches its pack manifest sha256.
   const manifest = JSON.parse(readFileSync(MANIFEST_URL, 'utf8'));
   assert.equal(manifest.core, 'audit_core.wasm');
-  assert.equal(manifest.files[0].originalBytes, 2972266);
+  assert.equal(manifest.files[0].originalBytes, 3014789);
   const sha256 = sha256Hex(WASM_BYTES);
   assert.equal(sha256, manifest.files[0].sha256, 'dist bytes must match the pack manifest sha256');
 

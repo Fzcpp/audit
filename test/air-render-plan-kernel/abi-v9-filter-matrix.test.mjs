@@ -357,8 +357,8 @@ test('abi-v9 surface: unified core export contract, 0 imports, stride 20, abi ve
   const kernel = abiV9Kernel();
   assert.equal(kernel.imports.length, 0);
   const funcExports = kernel.exports.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(kernel.exports.length, 322, 'unified core total exports');
-  assert.equal(funcExports.length, 321, 'unified core function exports');
+  assert.equal(kernel.exports.length, 325, 'unified core total exports');
+  assert.equal(funcExports.length, 324, 'unified core function exports');
   assert.equal(
     funcExports.filter((name) => name.startsWith('air_render_')).length,
     101,

@@ -269,15 +269,15 @@ test('M275 engine launcher probes wasm once at engine boot across multiple game 
   assert.equal(countOccurrences(text, `probe wasm instantiate ok: ${WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr} `), 1, text);
 });
 
-test('M275 CLI help texts report the live ABI 5 322-export surface (no stale ABI v3 176/178 or 298/295/104 prose)', () => {
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 322);
-  assert.equal(AUDIT_CORE_EXPORTS.length, 322);
+test('M275 CLI help texts report the live ABI 5 325-export surface (no stale ABI v3 176/178 or 298/295/104 prose)', () => {
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 325);
+  assert.equal(AUDIT_CORE_EXPORTS.length, 325);
 
   const buildUsage = buildUsageText();
   assert.ok(buildUsage.includes('ABI v5'), 'build usage names ABI v5');
-  assert.ok(buildUsage.includes('322 required'), 'build usage states 322 required exports');
-  assert.ok(buildUsage.includes('322 allowed'), 'build usage states 322 allowed exports');
-  assert.ok(buildUsage.includes('321 functions + 1 memory'), 'build usage states 321 functions + memory');
+  assert.ok(buildUsage.includes('325 required'), 'build usage states 325 required exports');
+  assert.ok(buildUsage.includes('325 allowed'), 'build usage states 325 allowed exports');
+  assert.ok(buildUsage.includes('324 functions + 1 memory'), 'build usage states 324 functions + memory');
   assert.ok(buildUsage.includes('0x7ffffffe'), 'build usage states the ABI 5 capability mask');
   for (const stale of ['ABI v3', '176 required', '178 allowed', '298 exports', '295 namespace', '104 additive']) {
     assert.equal(buildUsage.includes(stale), false, `build usage must not carry stale prose: ${stale}`);
@@ -285,8 +285,8 @@ test('M275 CLI help texts report the live ABI 5 322-export surface (no stale ABI
 
   const gateUsage = gateUsageText();
   assert.ok(gateUsage.includes('audit-core ABI v5 surface'), 'gate usage names the ABI v5 surface');
-  assert.ok(gateUsage.includes('322 required exports, 322 allowed'), 'gate usage states 322 required / 322 allowed');
-  assert.ok(gateUsage.includes('321 functions + memory'), 'gate usage states 321 functions + memory');
+  assert.ok(gateUsage.includes('325 required exports, 325 allowed'), 'gate usage states 325 required / 325 allowed');
+  assert.ok(gateUsage.includes('324 functions + memory'), 'gate usage states 324 functions + memory');
   assert.ok(gateUsage.includes('0x7ffffffe'), 'gate usage states the ABI 5 capability mask');
   for (const stale of ['ABI v3', '176 required', '178 allowed', '298', '295', '2 linker']) {
     assert.equal(gateUsage.includes(stale), false, `gate usage must not carry stale prose: ${stale}`);

@@ -1586,11 +1586,11 @@ test('KT21 T2e: hygiene — committed dist surface, non-writable exports, determ
   const module = new WebAssembly.Module(WASM_BYTES);
   assert.equal(WebAssembly.Module.imports(module).length, 0, 'dist has 0 imports');
   const names = WebAssembly.Module.exports(module).map((entry) => entry.name);
-  assert.equal(names.length, 322, '322 total exports');
+  assert.equal(names.length, 325, '325 total exports');
   assert.equal(
     names.filter((n) => n !== 'memory').length,
-    321,
-    '321 function exports',
+    324,
+    '324 function exports',
   );
   assert.ok(names.includes('memory'), 'memory exported');
   assert.ok(names.some((n) => n.startsWith('air_style_extras_')), 'M591 extras exports present');

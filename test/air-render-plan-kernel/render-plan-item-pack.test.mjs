@@ -180,14 +180,14 @@ test('KT26 T1: dist committed core binds as ABI 5 render-plan core with exact ex
   assert.deepEqual(WebAssembly.Module.imports(V5_MODULE), [], 'dist has zero imports');
   const entries = WebAssembly.Module.exports(V5_MODULE);
   const fns = entries.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(entries.length, 322, '322 module exports = 321 functions + memory');
-  assert.equal(fns.length, 321, '321 function exports');
+  assert.equal(entries.length, 325, '325 module exports = 324 functions + memory');
+  assert.equal(fns.length, 324, '324 function exports');
   assert.ok(entries.some((e) => e.kind === 'memory' && e.name === 'memory'));
   assert.deepEqual(
     entries.filter((e) => e.kind === 'global').map((e) => e.name).sort(),
     [],
   );
-  assert.equal(Object.keys(instance.exports).length, 322);
+  assert.equal(Object.keys(instance.exports).length, 325);
   assert.equal(exportsObj.air_core_abi_version(), 5);
   assert.equal(exportsObj.air_core_capabilities(), 0x7ffffffe);
   assert.equal(exportsObj.air_render_abi_version(), 3);

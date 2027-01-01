@@ -5,7 +5,7 @@
 //   2. zero imports (any kind, incl. imported memories/functions/globals/tables)
 //   3. exactly one memory in total (imported + defined), memory32, not shared
 //   4. expected export set: the ABI 5 pinned names in EXPECTED_EXPORTS
-//      (322 entries = 321 functions + memory; the __data_end / __heap_base
+//      (325 entries = 324 functions + memory; the __data_end / __heap_base
 //      linker globals are stripped by build-wasm.mjs / abi 5 / caps
 //      0x7ffffffe; exact single surface, no optional group),
 //      compared by name AND kind; missing / extra / kind-mismatch /
@@ -119,12 +119,12 @@ function fnEntries(names) {
   return names.map((name) => ({ name, kind: 'function' }));
 }
 
-// The pinned unified-core export surface (ABI 5 / dist: 322 entries =
-// 321 functions + memory). Composition:
+// The pinned unified-core export surface (ABI 5 / dist: 325 entries =
+// 324 functions + memory). Composition:
 //   core   2  air_core_abi_version, air_core_capabilities
 //   arena  7  air_arena_* (handoff registry)
 //   layout 54 air_layout_*  (44 v3 + 5 text-layout-v1 + 4 sticky-v1 + 1 math-expr-v1)
-//   style 101 air_style_*   (20 v4 + 8 selector-parse + 5 selector-query +
+//   style 104 air_style_*   (20 v4 + 8 selector-parse + 5 selector-query +
 //                            11 values-parse + 9 values-parse-ext + 24 M142
 //                            VALABI value-kernel exports + 11
 //                            inline-parse + 3 inline-parse-ext + 2
@@ -242,6 +242,9 @@ export const EXPECTED_EXPORTS = Object.freeze([
     'air_style_side_bytes_ptr',
     'air_style_side_row_count',
     'air_style_styles_ptr',
+    'air_style_svg_paint_abi_version',
+    'air_style_svg_paint_len',
+    'air_style_svg_paint_ptr',
     'air_style_publish_segments',
     'air_style_segment_id',
     'air_style_content_count',
@@ -489,7 +492,7 @@ export const EXPECTED_EXPORTS = Object.freeze([
   Object.freeze({ name: 'memory', kind: 'memory' }),
 ].map((e) => Object.freeze({ name: e.name, kind: e.kind, namespace: namespaceOf(e.name) })));
 
-export const EXPECTED_EXPORT_COUNT = EXPECTED_EXPORTS.length; // 322
+export const EXPECTED_EXPORT_COUNT = EXPECTED_EXPORTS.length; // 325
 
 /** Default (unversioned) expected table: the ABI 5 surface. */
 export const EXPECTED_EXPORTS_V5 = EXPECTED_EXPORTS;
@@ -1546,8 +1549,8 @@ async function runAbiProbe(bytes, parsedExports, profile) {
 }
 
 // Evaluate the full gate. Options:
-//   abi        core ABI profile; only 5 (the default) is accepted (322
-//              exports = 321 functions + memory / abi 5 / caps 0x7ffffffe);
+//   abi        core ABI profile; only 5 (the default) is accepted (325
+//              exports = 324 functions + memory / abi 5 / caps 0x7ffffffe);
 //              retired ABI 1-4 values throw a TypeError
 //   expected   normalized expected list (default: profile's pinned table)
 //   inputLabel short label stored in the report (default 'input.wasm')

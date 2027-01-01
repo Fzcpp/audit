@@ -447,12 +447,12 @@ function readDirectOutputs(wasm, handle) {
 // 1. Export surface / manifest hygiene
 // ---------------------------------------------------------------------------
 
-test('dist export surface: 0 imports, 322 exports / 321 functions, render abi 3, clip refbox stride 16, manifest sha256 matches', () => {
+test('dist export surface: 0 imports, 325 exports / 324 functions, render abi 3, clip refbox stride 16, manifest sha256 matches', () => {
   assert.deepEqual(WebAssembly.Module.imports(WASM_MODULE), [], 'dist has zero imports');
   const entries = WebAssembly.Module.exports(WASM_MODULE);
-  assert.equal(entries.length, 322, '322 exports (321 functions + memory)');
+  assert.equal(entries.length, 325, '325 exports (324 functions + memory)');
   const fnNames = entries.filter((e) => e.kind === 'function').map((e) => e.name);
-  assert.equal(fnNames.length, 321, '321 function exports');
+  assert.equal(fnNames.length, 324, '324 function exports');
   assert.equal(entries.filter((e) => e.kind === 'memory').length, 1, 'one memory export');
   assert.deepEqual(
     entries.filter((e) => e.kind === 'global').map((e) => e.name).sort(),

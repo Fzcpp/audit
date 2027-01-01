@@ -134,18 +134,18 @@ function wasmWithMemoryNamed(name) {
   return Buffer.from(parts);
 }
 
-test('pinned final-form surface mirrors the wx-wasm-loader audit-core ABI v5 profile exactly (322/322)', () => {
+test('pinned final-form surface mirrors the wx-wasm-loader audit-core ABI v5 profile exactly (325/325)', () => {
   assert.deepEqual(Object.keys(AUDIT_WASM_FINAL_FORM), ['core']);
   const profiles = AUDIT_WASM_FINAL_FORM_CORE_PROFILES;
   assert.deepEqual(Object.keys(profiles), ['5']);
   assert.equal(profiles[3], undefined);
   assert.equal(profiles[4], undefined);
-  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 322);
-  assert.equal(AUDIT_CORE_EXPORTS.length, 322);
-  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 322);
-  assert.equal(AUDIT_CORE_V5_EXPORTS.length, 322);
-  assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.length, 319);
-  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 322);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 325);
+  assert.equal(AUDIT_CORE_EXPORTS.length, 325);
+  assert.equal(AUDIT_CORE_V5_REQUIRED_EXPORTS.length, 325);
+  assert.equal(AUDIT_CORE_V5_EXPORTS.length, 325);
+  assert.equal(AUDIT_CORE_NAMESPACE_EXPORTS.length, 322);
+  assert.equal(AUDIT_WASM_FINAL_FORM.core.allowedExports.length, 325);
   assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.allNames].sort(), [...AUDIT_CORE_EXPORTS].sort());
   assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.requiredNames].sort(), [...AUDIT_CORE_REQUIRED_EXPORTS].sort());
   assert.deepEqual([...profiles[5].allNames].sort(), [...AUDIT_CORE_V5_EXPORTS].sort());
@@ -218,8 +218,8 @@ test('M92 validateWasmModuleFinalForm: real core dist passes; stubs/corrupt/impo
   assert.equal(coreVerdict.pass, true, coreVerdict.message);
   assert.equal(coreVerdict.importCount, 0);
   assert.equal(coreVerdict.exportCount, COMMITTED_CORE_EXPORT_COUNT);
-  assert.equal(COMMITTED_CORE_EXPORT_COUNT, 322, 'committed dist exports 322 names');
-  assert.equal(COMMITTED_CORE_EXPORT_ENTRIES.filter((e) => e.kind === 'function').length, 321, 'committed dist exports 321 functions');
+  assert.equal(COMMITTED_CORE_EXPORT_COUNT, 325, 'committed dist exports 325 names');
+  assert.equal(COMMITTED_CORE_EXPORT_ENTRIES.filter((e) => e.kind === 'function').length, 324, 'committed dist exports 324 functions');
   assert.equal(COMMITTED_CORE_EXPORT_ENTRIES.filter((e) => e.kind === 'memory').length, 1, 'committed dist exports exactly one memory');
   assert.equal(COMMITTED_CORE_EXPORT_ENTRIES.filter((e) => e.kind === 'global').length, 0, 'committed dist exports 0 linker globals');
 
@@ -353,7 +353,7 @@ test('content-info trio is required: absent/partial trio fails closed, full v5 t
   const fullWasm = minimalWasm({ exportsList: [...baseNames.map(fnExport), memoryExport] });
   const fullVerdict = validateWasmModuleFinalForm(fullWasm, expectation);
   assert.equal(fullVerdict.pass, true, fullVerdict.message);
-  assert.equal(fullVerdict.exportCount, 322);
+  assert.equal(fullVerdict.exportCount, 325);
   assert.equal(Object.prototype.hasOwnProperty.call(fullVerdict, 'optionalExports'), false);
 
   // Trio-less surface (legacy 319-export base) fails closed with all 3 missing.
