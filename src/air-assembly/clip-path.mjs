@@ -332,18 +332,15 @@ function normalizeBox(box) {
 // shapes keep the old behavior bit-for-bit.
 const CONTAIN_RTOL = 1e-9;
 
-function containmentScale(points, px, py) {
+function containmentScale(vertexMax, px, py) {
   let scale = Math.max(Math.abs(px), Math.abs(py));
-  for (const pt of points) {
-    const m = Math.max(Math.abs(pt.x), Math.abs(pt.y));
-    if (m > scale) scale = m;
-  }
+  if (vertexMax > scale) scale = vertexMax;
   if (!Number.isFinite(scale)) return null;
   return scale;
 }
 
-function normalizeContainment(points, px, py) {
-  const scale = containmentScale(points, px, py);
+function normalizeContainment(points, vertexMax, px, py) {
+  const scale = containmentScale(vertexMax, px, py);
   if (scale === null) return null;
   if (scale <= 1e150) return null;
   return {
@@ -2005,6 +2002,76 @@ function readRoundQuad(round, field) {
   return readRadiusQuad(res.value);
 }
 
+// Bounded memo for the pure clip-geometry helpers: the same resolved shape is
+// queried every frame (bounds + hit-tests), and revalidating a polygon's vertex
+// array per query dominates the CPU profile. Keys are the shape type plus its
+// geometry scalars, or the points-array reference for polygons; every returned
+// bounds object is a fresh copy so callers cannot pollute the cached record.
+const CLIP_GEOMETRY_MEMO_LIMIT = 256;
+
+function clipGeometryMemoStore(map, key, value) {
+  if (map.size >= CLIP_GEOMETRY_MEMO_LIMIT) {
+    let drop = Math.ceil(CLIP_GEOMETRY_MEMO_LIMIT / 2);
+    for (const existing of map.keys()) {
+      map.delete(existing);
+      drop -= 1;
+      if (drop <= 0) break;
+    }
+  }
+  map.set(key, value);
+  return value;
+}
+
+function boundScalar(value) {
+  return Object.is(value, -0) ? '-0' : String(value);
+}
+
+const clipShapeBoundsMemo = new Map();
+
+function memoizedClipBounds(key, x, y, w, h) {
+  const cached = clipShapeBoundsMemo.get(key);
+  if (cached !== undefined) return { x: cached.x, y: cached.y, w: cached.w, h: cached.h };
+  const stored = clipGeometryMemoStore(clipShapeBoundsMemo, key, { x, y, w, h });
+  return { x: stored.x, y: stored.y, w: stored.w, h: stored.h };
+}
+
+const polygonGeometryMemo = new Map();
+
+function buildPolygonGeometry(points) {
+  const count = safeLength(points);
+  if (count === null || count < 3 || count > MAX_RESOLVED_CLIP_POINTS) return null;
+  const geometry = {
+    points: [],
+    minX: Infinity,
+    minY: Infinity,
+    maxX: -Infinity,
+    maxY: -Infinity,
+    vertexMax: 0,
+  };
+  for (let i = 0; i < count; i += 1) {
+    const entry = safeGet(points, i);
+    if (!entry.ok) return null;
+    const pt = readFinitePoint(entry.value);
+    if (pt === null) return null;
+    if (pt.x < geometry.minX) geometry.minX = pt.x;
+    if (pt.y < geometry.minY) geometry.minY = pt.y;
+    if (pt.x > geometry.maxX) geometry.maxX = pt.x;
+    if (pt.y > geometry.maxY) geometry.maxY = pt.y;
+    const ax = Math.abs(pt.x);
+    const ay = Math.abs(pt.y);
+    if (ax > geometry.vertexMax) geometry.vertexMax = ax;
+    if (ay > geometry.vertexMax) geometry.vertexMax = ay;
+    geometry.points.push(pt);
+  }
+  return geometry;
+}
+
+function polygonGeometry(points) {
+  const cached = polygonGeometryMemo.get(points);
+  if (cached !== undefined) return cached;
+  return clipGeometryMemoStore(polygonGeometryMemo, points, buildPolygonGeometry(points));
+}
+
 // Exact bounding rect of a resolved clip shape, or null when the shape is
 // empty/invalid. Rect-like shapes (inset) return their rect; polygons the
 // vertex extremes; circles/ellipses the diameter box.
@@ -2016,23 +2083,12 @@ export function clipShapeBounds(shape) {
     if (typeRes.value === 'polygon') {
       const pointsRes = safeGet(shape, 'points');
       if (!pointsRes.ok || !safeIsArray(pointsRes.value)) return null;
-      const count = safeLength(pointsRes.value);
-      if (count === null || count < 3 || count > MAX_RESOLVED_CLIP_POINTS) return null;
-      let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
-      for (let i = 0; i < count; i += 1) {
-        const entry = safeGet(pointsRes.value, i);
-        if (!entry.ok) return null;
-        const pt = readFinitePoint(entry.value);
-        if (pt === null) return null;
-        if (pt.x < minX) minX = pt.x;
-        if (pt.y < minY) minY = pt.y;
-        if (pt.x > maxX) maxX = pt.x;
-        if (pt.y > maxY) maxY = pt.y;
-      }
-      const w = maxX - minX;
-      const h = maxY - minY;
+      const geometry = polygonGeometry(pointsRes.value);
+      if (geometry === null) return null;
+      const w = geometry.maxX - geometry.minX;
+      const h = geometry.maxY - geometry.minY;
       if (!Number.isFinite(w) || !Number.isFinite(h) || !(w > 0) || !(h > 0)) return null;
-      return { x: minX, y: minY, w, h };
+      return { x: geometry.minX, y: geometry.minY, w, h };
     }
     if (typeRes.value === 'inset') {
       const rectRes = safeGet(shape, 'rect');
@@ -2041,7 +2097,8 @@ export function clipShapeBounds(shape) {
       if (rect === null || !(rect.w > 0) || !(rect.h > 0)) return null;
       if (!Number.isFinite(rect.x) || !Number.isFinite(rect.y)
         || !Number.isFinite(rect.w) || !Number.isFinite(rect.h)) return null;
-      return rect;
+      const key = `i|${boundScalar(rect.x)}|${boundScalar(rect.y)}|${boundScalar(rect.w)}|${boundScalar(rect.h)}`;
+      return memoizedClipBounds(key, rect.x, rect.y, rect.w, rect.h);
     }
     if (typeRes.value === 'circle') {
       const centerRes = safeGet(shape, 'center');
@@ -2053,7 +2110,8 @@ export function clipShapeBounds(shape) {
       const bounds = { x: center.x - radius, y: center.y - radius, w: radius * 2, h: radius * 2 };
       if (!Number.isFinite(bounds.x) || !Number.isFinite(bounds.y)
         || !Number.isFinite(bounds.w) || !Number.isFinite(bounds.h)) return null;
-      return bounds;
+      const key = `c|${boundScalar(center.x)}|${boundScalar(center.y)}|${boundScalar(radius)}`;
+      return memoizedClipBounds(key, bounds.x, bounds.y, bounds.w, bounds.h);
     }
     if (typeRes.value === 'ellipse') {
       const centerRes = safeGet(shape, 'center');
@@ -2067,7 +2125,8 @@ export function clipShapeBounds(shape) {
       const bounds = { x: center.x - rx, y: center.y - ry, w: rx * 2, h: ry * 2 };
       if (!Number.isFinite(bounds.x) || !Number.isFinite(bounds.y)
         || !Number.isFinite(bounds.w) || !Number.isFinite(bounds.h)) return null;
-      return bounds;
+      const key = `e|${boundScalar(center.x)}|${boundScalar(center.y)}|${boundScalar(rx)}|${boundScalar(ry)}`;
+      return memoizedClipBounds(key, bounds.x, bounds.y, bounds.w, bounds.h);
     }
     return null;
   } catch {
@@ -2113,20 +2172,13 @@ function polygonContainsRaw(points, fillRule, px, py) {
   return fillRule === 'evenodd' ? inside : winding !== 0;
 }
 
-function polygonContains(points, fillRule, px, py) {
+function polygonContains(geometry, fillRule, px, py) {
   // A point outside the vertex extremes is outside the polygon — compare on
   // RAW coordinates first (no products, no division): the below-base point
   // at the 1e200 scale is simply below minY, however tiny the gap is.
-  let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
-  for (const pt of points) {
-    if (pt.x < minX) minX = pt.x;
-    if (pt.y < minY) minY = pt.y;
-    if (pt.x > maxX) maxX = pt.x;
-    if (pt.y > maxY) maxY = pt.y;
-  }
-  if (px < minX || px > maxX || py < minY || py > maxY) return false;
-  const normalized = normalizeContainment(points, px, py);
-  if (normalized === null) return polygonContainsRaw(points, fillRule, px, py);
+  if (px < geometry.minX || px > geometry.maxX || py < geometry.minY || py > geometry.maxY) return false;
+  const normalized = normalizeContainment(geometry.points, geometry.vertexMax, px, py);
+  if (normalized === null) return polygonContainsRaw(geometry.points, fillRule, px, py);
   return polygonContainsRaw(normalized.points, fillRule, normalized.px, normalized.py);
 }
 
@@ -2196,19 +2248,11 @@ export function clipShapeContainsPoint(shape, x, y) {
     if (typeRes.value === 'polygon') {
       const pointsRes = safeGet(shape, 'points');
       if (!pointsRes.ok || !safeIsArray(pointsRes.value)) return false;
-      const count = safeLength(pointsRes.value);
-      if (count === null || count < 3 || count > MAX_RESOLVED_CLIP_POINTS) return false;
-      const points = [];
-      for (let i = 0; i < count; i += 1) {
-        const entry = safeGet(pointsRes.value, i);
-        if (!entry.ok) return false;
-        const pt = readFinitePoint(entry.value);
-        if (pt === null) return false;
-        points.push(pt);
-      }
+      const geometry = polygonGeometry(pointsRes.value);
+      if (geometry === null) return false;
       const fillRes = safeGet(shape, 'fillRule');
       const fillRule = fillRes.ok && fillRes.value === 'evenodd' ? 'evenodd' : 'nonzero';
-      return polygonContains(points, fillRule, px, py);
+      return polygonContains(geometry, fillRule, px, py);
     }
     if (typeRes.value === 'inset') return insetContains(shape, px, py);
     if (typeRes.value === 'circle') {
