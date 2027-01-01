@@ -39,17 +39,33 @@ import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harnes
 import { doc, el } from '../air-style/helpers.mjs';
 import { encodeTree, elementNodeIndices, pseudoNodeIndices } from './tree-encode.mjs';
 import { runKernel } from './wasm.mjs';
-import {
-  ALIGNMENT_KEYWORD_BY_CODE,
-  TEXT_ALIGN_KEYWORD_BY_CODE,
-  VERTICAL_ALIGN_KEYWORD_BY_CODE,
-  WHITE_SPACE_KEYWORD_BY_CODE,
-  cleanCssKeyword,
-  f32FromBits,
-  parseAspectRatioRatio,
-} from './gap-oracle.mjs';
 
 const VIEWPORT = Object.freeze({ width: 1000, height: 800 });
+
+function reverseKeywordTable(table) {
+  const out = {};
+  for (const [keyword, code] of Object.entries(table)) out[code] = keyword;
+  return Object.freeze(out);
+}
+
+const ALIGNMENT_KEYWORD_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.alignment);
+const TEXT_ALIGN_KEYWORD_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.textAlign);
+const WHITE_SPACE_KEYWORD_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.whiteSpace);
+const VERTICAL_ALIGN_KEYWORD_BY_CODE = reverseKeywordTable(STYLE_V2_ENUM.verticalAlign);
+
+const F32_SCRATCH = new Float32Array(1);
+const U32_SCRATCH = new Uint32Array(F32_SCRATCH.buffer);
+
+function f32Bits(value) {
+  F32_SCRATCH[0] = Math.fround(value);
+  return U32_SCRATCH[0] >>> 0;
+}
+
+function f32FromBits(bits) {
+  F32_SCRATCH[0] = 0;
+  U32_SCRATCH[0] = bits >>> 0;
+  return F32_SCRATCH[0];
+}
 
 // The layout-options text getters parse font-style through the value kernel
 // only, so bind a value core adapter from the dist unified core for this
@@ -173,21 +189,73 @@ function reconstructFlex(row) {
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-const VERTICAL_ALIGN_UNIT_BY_CODE = Object.freeze({ 1: 'px', 2: '%', 3: 'em', 4: 'rem', 5: 'vw', 6: 'vh' });
+// Explicit CSS spec expectations per fixture class. Each field maps a CSS
+// declaration in GAP_RULES to the StyleRecord v2 contract word values the Rust
+// style kernel must emit: order kind/value (65/66), align-self (69),
+// align-content (70), aspect-ratio kind/value (73/74), vertical-align keyword
+// (85) and the rev1 numeric vertical-align unit/value pair (122/123).
+const GAP_EXPECTATIONS = Object.freeze({
+  'order-pos': { order: 3 },
+  'order-neg': { order: -2 },
+  'order-float': { order: 2 },
+  'order-imp': { order: 1 },
+  'align-center': { alignContent: 'center' },
+  'align-space': { alignContent: 'space-between' },
+  'align-flex-end': { alignContent: 'flex-end' },
+  'align-self-center': { alignSelfWord: 'center' },
+  'align-self-auto': { alignSelfWord: 'auto' },
+  'ar-slash': { aspectRatio: 16 / 9 },
+  'ar-number': { aspectRatio: 2 },
+  'ar-and': { aspectRatio: 3 / 4 },
+  'ar-auto': {},
+  'ar-zero': {},
+  'ar-neg': {},
+  'ar-bad': {},
+  'va-baseline': { verticalAlign: 'baseline' },
+  'va-middle': { verticalAlign: 'middle' },
+  'va-top': { verticalAlign: 'top' },
+  'va-bottom': { verticalAlign: 'bottom' },
+  'va-text-top': { verticalAlign: 'text-top' },
+  'va-text-bottom': { verticalAlign: 'text-bottom' },
+  'va-sub': { verticalAlign: 'sub' },
+  'va-super': { verticalAlign: 'super' },
+  'va-px': { verticalAlignNumeric: { unit: 1, value: 2 } },
+  'va-pct': { verticalAlignNumeric: { unit: 2, value: -10 } },
+  'va-em': { verticalAlignNumeric: { unit: 3, value: 0.5 } },
+  'va-vw': { verticalAlignNumeric: { unit: 5, value: 2 } },
+  'va-zero': { verticalAlignNumeric: { unit: 1, value: 0 } },
+  'va-bad': {},
+  'va-ch': {},
+  'va-calc': {},
+  'va-parent': { verticalAlign: 'middle' },
+  'flex-all': { alignSelfWord: 'end', alignContent: 'space-around', order: 5 },
+});
 
-function normalizeVerticalAlignAnswer(raw) {
-  if (raw === null || raw === undefined) return null;
-  if (typeof raw !== 'string') return null;
-  const keyword = cleanCssKeyword(raw);
-  if (keyword === undefined) return null;
-  const code = STYLE_V2_ENUM.verticalAlign[keyword];
-  if (code !== undefined) return { kind: 'keyword', keyword };
-  if (/^[+-]?0+(?:\.0*)?$/.test(keyword)) return { kind: 'numeric', unit: 1, value: 0 };
-  const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%|em|rem|vw|vh)$/.exec(keyword);
-  if (!match) return null;
-  const unitCode = { px: 1, '%': 2, em: 3, rem: 4, vw: 5, vh: 6 }[match[2]];
-  const value = Math.fround(Number(match[1]));
-  return { kind: 'numeric', unit: unitCode, value: value === 0 ? 0 : value };
+// `.va-inherit` appears twice in the fixture: a top-level node (no parent, so
+// `inherit` yields no value) and the child of `.va-parent` (inherits `middle`).
+function gapExpectationFor(node, className) {
+  if (className === 'va-inherit') {
+    return node.parentNode && String(node.parentNode.className) === 'va-parent'
+      ? { verticalAlign: 'middle' }
+      : {};
+  }
+  return GAP_EXPECTATIONS[className];
+}
+
+const VERTICAL_ALIGN_UNIT_SUFFIX = Object.freeze({
+  1: 'px', 2: '%', 3: 'em', 4: 'rem', 5: 'vw', 6: 'vh',
+});
+
+function expectedVerticalAlignAnswer(expectation) {
+  if (expectation.verticalAlign !== undefined) {
+    return { kind: 'keyword', keyword: expectation.verticalAlign };
+  }
+  if (expectation.verticalAlignNumeric !== undefined) {
+    const { unit, value } = expectation.verticalAlignNumeric;
+    const rounded = Math.fround(value);
+    return { kind: 'numeric', unit, value: rounded === 0 ? 0 : rounded };
+  }
+  return null;
 }
 
 function reconstructVerticalAlign(row) {
@@ -219,8 +287,79 @@ test('M272 gap words follow CSS literal semantics and match the kernel layout ho
       const className = String(node.className || '');
       assert.equal(run.errors[index], 0, `${className} row error`);
       const row = run.records[index];
+      const expected = gapExpectationFor(node, className);
+      assert.ok(expected !== undefined, `${className} has an explicit CSS expectation`);
 
-      // Literal CSS expectations for the gap words.
+      // Order words 65/66: CSS `order` integer truncated toward zero.
+      if (expected.order === undefined) {
+        assert.equal(row[STYLE_V2_WORD.ORDER_KIND] >>> 0, STYLE_V2_KIND.order.unset, `${className} order kind unset`);
+        assert.equal(row[STYLE_V2_WORD.ORDER_VALUE] >>> 0, 0, `${className} order value unset`);
+      } else {
+        assert.equal(row[STYLE_V2_WORD.ORDER_KIND] >>> 0, STYLE_V2_KIND.order.integer, `${className} order kind integer`);
+        assert.equal(row[STYLE_V2_WORD.ORDER_VALUE] | 0, expected.order, `${className} order value`);
+      }
+
+      // Align-content word 70: CSS keyword -> canonical alignment enum code.
+      if (expected.alignContent === undefined) {
+        assert.equal(row[STYLE_V2_WORD.ALIGN_CONTENT] >>> 0, 0, `${className} align-content unset`);
+      } else {
+        assert.equal(
+          row[STYLE_V2_WORD.ALIGN_CONTENT] >>> 0,
+          STYLE_V2_ENUM.alignment[expected.alignContent],
+          `${className} align-content ${expected.alignContent}`,
+        );
+      }
+
+      // Align-self word 69: CSS keyword -> canonical alignment enum code.
+      if (expected.alignSelfWord === undefined) {
+        assert.equal(row[STYLE_V2_WORD.ALIGN_SELF] >>> 0, 0, `${className} align-self unset`);
+      } else {
+        assert.equal(
+          row[STYLE_V2_WORD.ALIGN_SELF] >>> 0,
+          STYLE_V2_ENUM.alignment[expected.alignSelfWord],
+          `${className} align-self ${expected.alignSelfWord}`,
+        );
+      }
+
+      // Aspect-ratio words 73/74: CSS <ratio> -> kind 1 + f32 width/height.
+      if (expected.aspectRatio === undefined) {
+        assert.equal(row[STYLE_V2_WORD.ASPECT_RATIO_KIND] >>> 0, STYLE_V2_KIND.aspectRatio.unset, `${className} aspect-ratio kind unset`);
+        assert.equal(row[STYLE_V2_WORD.ASPECT_RATIO_VALUE] >>> 0, 0, `${className} aspect-ratio value unset`);
+      } else {
+        assert.equal(row[STYLE_V2_WORD.ASPECT_RATIO_KIND] >>> 0, STYLE_V2_KIND.aspectRatio.ratio, `${className} aspect-ratio kind ratio`);
+        assert.equal(
+          row[STYLE_V2_WORD.ASPECT_RATIO_VALUE] >>> 0,
+          f32Bits(expected.aspectRatio),
+          `${className} aspect-ratio value bits`,
+        );
+      }
+
+      // Vertical-align: keywords stay on word 85, numeric lengths/percentages
+      // on rev1 words 122/123, invalid / non-representable inputs stay unset.
+      if (expected.verticalAlign !== undefined) {
+        assert.equal(
+          row[STYLE_V2_WORD.VERTICAL_ALIGN] >>> 0,
+          STYLE_V2_ENUM.verticalAlign[expected.verticalAlign],
+          `${className} vertical-align keyword ${expected.verticalAlign}`,
+        );
+        assert.equal(row[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT] >>> 0, 0, `${className} keyword leaves rev1 unit unset`);
+        assert.equal(row[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE] >>> 0, 0, `${className} keyword leaves rev1 value unset`);
+      } else if (expected.verticalAlignNumeric !== undefined) {
+        const { unit, value } = expected.verticalAlignNumeric;
+        assert.equal(row[STYLE_V2_WORD.VERTICAL_ALIGN] >>> 0, 0, `${className} numeric vertical-align stays off word 85`);
+        assert.equal(row[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT] >>> 0, unit, `${className} vertical-align unit`);
+        assert.equal(
+          row[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE] >>> 0,
+          value === 0 ? 0 : f32Bits(value),
+          `${className} vertical-align value bits`,
+        );
+      } else {
+        assert.equal(row[STYLE_V2_WORD.VERTICAL_ALIGN] >>> 0, 0, `${className} vertical-align keyword unset`);
+        assert.equal(row[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT] >>> 0, 0, `${className} vertical-align unit unset`);
+        assert.equal(row[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE] >>> 0, 0, `${className} vertical-align value unset`);
+      }
+
+      // Kernel facade getters reconstruct exactly from the same row words.
       const flex = reconstructFlex(row);
       assert.deepEqual(flex, harness.getFlexStyle(node), `${className} getFlexStyle reconstruction`);
       const flexOrEmpty = flex || {};
@@ -229,32 +368,41 @@ test('M272 gap words follow CSS literal semantics and match the kernel layout ho
       assert.equal(flexOrEmpty.order, harness.getFlexOrder(node), `${className} getFlexOrder reconstruction`);
 
       const ratioRaw = harness.getAspectRatio(node);
-      if (ratioRaw === undefined) {
-        assert.equal(row[STYLE_V2_WORD.ASPECT_RATIO_KIND] >>> 0, 0, `${className} no aspect ratio`);
+      if (expected.aspectRatio === undefined) {
+        assert.equal(ratioRaw, undefined, `${className} getAspectRatio unset`);
       } else {
-        const ratio = parseAspectRatioRatio(ratioRaw);
-        if (ratio !== null) {
-          assert.equal(row[STYLE_V2_WORD.ASPECT_RATIO_KIND] >>> 0, 1, `${className} ratio kind`);
-          assert.equal(
-            f32FromBits(row[STYLE_V2_WORD.ASPECT_RATIO_VALUE]),
-            Math.fround(ratio),
-            `${className} ratio value`,
-          );
-        }
+        assert.equal(
+          Math.fround(Number(ratioRaw)),
+          f32FromBits(f32Bits(expected.aspectRatio)),
+          `${className} getAspectRatio value`,
+        );
+      }
+
+      assert.deepEqual(
+        reconstructVerticalAlign(row),
+        expectedVerticalAlignAnswer(expected),
+        `${className} getVerticalAlign reconstruction`,
+      );
+      if (expected.verticalAlign !== undefined) {
+        assert.equal(harness.getVerticalAlign(node), expected.verticalAlign, `${className} getVerticalAlign keyword`);
+      } else if (expected.verticalAlignNumeric !== undefined) {
+        const { unit, value } = expected.verticalAlignNumeric;
+        assert.equal(
+          harness.getVerticalAlign(node),
+          `${value}${VERTICAL_ALIGN_UNIT_SUFFIX[unit]}`,
+          `${className} getVerticalAlign numeric`,
+        );
+      } else {
+        assert.equal(harness.getVerticalAlign(node), undefined, `${className} getVerticalAlign unset`);
       }
 
       // Kernel word 85 carries all 8 layout keywords: the kernel facade
       // returns them verbatim, while the layout-options normalizer only lists
       // 6 and drops sub/super.
-      assert.deepEqual(
-        reconstructVerticalAlign(row),
-        normalizeVerticalAlignAnswer(harness.getVerticalAlign(node)),
-        `${className} getVerticalAlign reconstruction`,
-      );
-      const vaRaw = hooks.getVerticalAlign(node);
-      const vaKeyword = typeof vaRaw === 'string' ? cleanCssKeyword(vaRaw) : undefined;
-      if (vaKeyword === 'sub' || vaKeyword === 'super') {
+      if (expected.verticalAlign === 'sub' || expected.verticalAlign === 'super') {
         assert.equal(hooks.getVerticalAlign(node), undefined, `${className} JS wide keyword drop`);
+      } else if (expected.verticalAlign !== undefined) {
+        assert.equal(hooks.getVerticalAlign(node), expected.verticalAlign, `${className} hooks.getVerticalAlign keyword`);
       }
     }
   } finally {
