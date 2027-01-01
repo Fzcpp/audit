@@ -5043,6 +5043,9 @@ export function createAirRuntime(deps) {
   let cachedSideTablesRef = null;
   let cachedSideTablesV2Ref = null;
   let cachedResourceSignature = null;
+  let frameResourceSigCache = null;
+  let frameSvgVersionCache = null;
+  let frameResourceSigCacheValid = false;
   let cachedSvgResolverVersion = null;
   let cachedProviderSnapshot = null;
   let cachedPlanProviderVersion = null;
@@ -5606,7 +5609,12 @@ export function createAirRuntime(deps) {
     const packOptions = deps.packOptions;
     if (packOptions && (packOptions.target instanceof Float32Array || typeof packOptions.writeInstance === 'function')) return false;
     if (!providerInputsMatch(cachedProviderSnapshot, providerInputSnapshot)) return false;
-    const svgResolverVersion = svgResolverVersionOf(deps.resourceMap);
+    if (!frameResourceSigCacheValid) {
+      frameResourceSigCache = resourceSignatureOf(deps.resourceMap);
+      frameSvgVersionCache = svgResolverVersionOf(deps.resourceMap);
+      frameResourceSigCacheValid = true;
+    }
+    const svgResolverVersion = frameSvgVersionCache;
     if (svgResolverVersion === null || svgResolverVersion !== cachedSvgResolverVersion) return false;
     if (!viewportMatchesCached(viewport)) return false;
     if (!stickyDisplacementsMatch(stickyDisplacements, cachedStickyDisplacements)) return false;
@@ -5617,7 +5625,7 @@ export function createAirRuntime(deps) {
       if (!sideTablesReuseMatch(sideTables, cachedSideTablesRef, cachedSideTablesSignature)) return false;
       if (!sideTablesReuseMatch(sideTablesV2, cachedSideTablesV2Ref, cachedSideTablesV2Signature)) return false;
     }
-    const resourceSignature = resourceSignatureOf(deps.resourceMap);
+    const resourceSignature = frameResourceSigCache;
     if (resourceSignature === null || resourceSignature !== cachedResourceSignature) return false;
     return true;
   }
@@ -6102,6 +6110,7 @@ export function createAirRuntime(deps) {
     frameBackgroundLayersCache = backgroundLayersProvider ? new Map() : null;
     framePseudoBackgroundLayersCache = pseudoBackgroundLayersProvider ? new Map() : null;
     invalidateFrameSideTables();
+    frameResourceSigCacheValid = false;
     frameClipResolutionFault = null;
     let phase = 'viewport';
     frameActive = true;
