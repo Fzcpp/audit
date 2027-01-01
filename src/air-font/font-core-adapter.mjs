@@ -387,20 +387,32 @@ function normalizeCodePointValue(value) {
 
 function normalizeCodePointStrict(value, label = 'codePoint', fail = coreFail) {
   if (typeof value === 'string') {
-    let chars;
-    try {
-      chars = Array.from(value);
-    } catch (error) {
-      fail('INVALID_CODE_POINT', `${label} string could not be read: ${errorText(error)}`, { label, cause: error });
+    const len = value.length;
+    let code = len === 1 ? value.charCodeAt(0) : -1;
+    if (len === 2) {
+      const hi = value.charCodeAt(0);
+      const lo = value.charCodeAt(1);
+      if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) code = ((hi - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
     }
-    if (chars.length !== 1) {
-      fail('INVALID_CODE_POINT', `${label} string must contain exactly one code point, got ${describeValue(value)}`, { label, reason: 'string-not-single-code-point' });
+    if (code === -1) {
+      // Slow path: lone surrogates, multi-code-point or empty strings keep the
+      // original Array.from semantics and typed failure codes.
+      let chars;
+      try {
+        chars = Array.from(value);
+      } catch (error) {
+        fail('INVALID_CODE_POINT', `${label} string could not be read: ${errorText(error)}`, { label, cause: error });
+      }
+      if (chars.length !== 1) {
+        fail('INVALID_CODE_POINT', `${label} string must contain exactly one code point, got ${describeValue(value)}`, { label, reason: 'string-not-single-code-point' });
+      }
+      const cp = chars[0].codePointAt(0);
+      if (cp === undefined || cp > MAX_CODE_POINT) {
+        fail('INVALID_CODE_POINT', `${label} string does not encode a valid code point`, { label, reason: 'string-code-point-invalid' });
+      }
+      return cp;
     }
-    const cp = chars[0].codePointAt(0);
-    if (cp === undefined || cp > MAX_CODE_POINT) {
-      fail('INVALID_CODE_POINT', `${label} string does not encode a valid code point`, { label, reason: 'string-code-point-invalid' });
-    }
-    return cp;
+    return code;
   }
   if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_CODE_POINT) {
     return value >>> 0;
@@ -414,17 +426,27 @@ function normalizeCodePointStrict(value, label = 'codePoint', fail = coreFail) {
 
 function collectCodePoints(input, label, fail = coreFail) {
   if (typeof input === 'string') {
-    const cps = [];
-    for (const ch of input) {
-      const cp = ch.codePointAt(0);
-      if (cp === undefined || cp > MAX_CODE_POINT) {
-        fail('INVALID_CODE_POINT', `${label} contains an invalid code point`, { label, index: cps.length });
+    const len = input.length;
+    const cps = new Array(len);
+    let count = 0;
+    for (let i = 0; i < len; i += 1) {
+      const code = input.charCodeAt(i);
+      let cp = code;
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const lo = i + 1 < len ? input.charCodeAt(i + 1) : -1;
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          cp = ((code - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
+          i += 1;
+        }
       }
-      cps.push(cp);
-      if (cps.length > MAX_STAGE_CODE_POINTS) {
+      cps[count] = cp;
+      count += 1;
+      if (count > MAX_STAGE_CODE_POINTS) {
+        cps.length = count;
         fail('INVALID_INPUT_LENGTH', `${label} exceeds the uint32 staged byte limit`, { label, max: MAX_STAGE_CODE_POINTS });
       }
     }
+    cps.length = count;
     return cps;
   }
   if (input === null || input === undefined) {
@@ -1151,9 +1173,17 @@ function assertCoreMemoryRange(memory, pointer, byteLength, target, alignment = 
 
 function readFiniteFloatsView(buffer, pointer, count, onNonFinite) {
   if (count === 0) return new Float32Array(0);
-  const byteLength = count * 4;
-  const dv = new DataView(buffer, pointer, byteLength);
   const values = new Float32Array(count);
+  if ((pointer & 3) === 0) {
+    const f32 = new Float32Array(buffer, pointer, count);
+    for (let i = 0; i < count; i += 1) {
+      const value = f32[i];
+      if (!Number.isFinite(value)) onNonFinite(value, i);
+      values[i] = value;
+    }
+    return values;
+  }
+  const dv = new DataView(buffer, pointer, count * 4);
   for (let i = 0; i < count; i += 1) {
     const value = dv.getFloat32(i * 4, true);
     if (!Number.isFinite(value)) onNonFinite(value, i);
@@ -1177,38 +1207,39 @@ function readFiniteFloatsView(buffer, pointer, count, onNonFinite) {
 // rejects a null/out-of-range pointer before writing; the memory buffer is
 // re-read after staging because growth or arena relocation detaches earlier
 // views.
-function stageInputPayload({ mode, call, memory, fail, onStageError, byteLength, count, write }) {
+function failShaperStage(onStageError, message, details) {
+  if (typeof onStageError === 'function') onStageError(message, details);
+  throw new RangeError(message);
+}
+
+function stageInputPayload(mode, call, memory, fail, onStageError, byteLength, count, bytes, codePoints) {
   if (mode === 'shaper') {
-    const failStage = (message, details) => {
-      if (typeof onStageError === 'function') onStageError(message, details);
-      throw new RangeError(message);
-    };
     const ensurePtr = call('fs_input_ensure_capacity', byteLength >>> 0) >>> 0;
     const ptr = call('fs_input_ptr') >>> 0;
     const capacity = call('fs_input_capacity') >>> 0;
     if (capacity < byteLength) {
-      failStage(`wasm input buffer capacity ${capacity} < ${byteLength}`, {
+      failShaperStage(onStageError, `wasm input buffer capacity ${capacity} < ${byteLength}`, {
         reason: 'capacity-short', capacity, requested: byteLength, ptr, ensurePtr,
       });
     }
     if (ptr !== ensurePtr) {
-      failStage(`fs_input_ensure_capacity returned pointer ${ensurePtr} but fs_input_ptr() reports ${ptr}`, {
+      failShaperStage(onStageError, `fs_input_ensure_capacity returned pointer ${ensurePtr} but fs_input_ptr() reports ${ptr}`, {
         reason: 'pointer-mismatch', ensurePtr, inputPtr: ptr, requested: byteLength,
       });
     }
     if (byteLength > 0) {
       if (ptr === 0) {
-        failStage(`fs_input_ensure_capacity(${byteLength}) returned a null pointer (staging failed closed: over the 64 MiB arena cap or allocation failure)`, {
+        failShaperStage(onStageError, `fs_input_ensure_capacity(${byteLength}) returned a null pointer (staging failed closed: over the 64 MiB arena cap or allocation failure)`, {
           reason: 'null-pointer', ensurePtr, ptr, requested: byteLength,
         });
       }
       const buffer = memory.buffer;
       if (!Number.isSafeInteger(ptr + byteLength) || ptr + byteLength > buffer.byteLength) {
-        failStage(`wasm input range [${ptr}, ${ptr + byteLength}) exceeds memory byteLength ${buffer.byteLength}`, {
+        failShaperStage(onStageError, `wasm input range [${ptr}, ${ptr + byteLength}) exceeds memory byteLength ${buffer.byteLength}`, {
           reason: 'out-of-range', pointer: ptr, length: byteLength, memoryBytes: buffer.byteLength,
         });
       }
-      write(buffer, ptr, byteLength);
+      writeStagedPayload(buffer, ptr, byteLength, bytes, codePoints);
     }
     return { ptr, capacity };
   }
@@ -1225,7 +1256,7 @@ function stageInputPayload({ mode, call, memory, fail, onStageError, byteLength,
       // (MEMORY_OUT_OF_BOUNDS null-pointer) and any range past the live buffer
       // before writing.
       const buffer = assertCoreMemoryRange(memory, ptr, byteLength, 'input', 1);
-      write(buffer, ptr, byteLength);
+      writeStagedPayload(buffer, ptr, byteLength, bytes, codePoints);
     }
     return { ptr, capacity };
   }
@@ -1260,21 +1291,19 @@ function stageInputPayload({ mode, call, memory, fail, onStageError, byteLength,
       pointer: ptr, length: byteLength, memoryBytes: buffer.byteLength,
     });
   }
-  write(buffer, ptr, byteLength);
+  writeStagedPayload(buffer, ptr, byteLength, bytes, codePoints);
   return { ptr, capacity };
 }
 
-function writeBytesToBuffer(view) {
-  return (buffer, pointer, byteLength) => {
-    new Uint8Array(buffer, pointer, byteLength).set(view);
-  };
-}
-
-function writeCodePointsToBuffer(cps) {
-  return (buffer, pointer, byteLength) => {
+function writeStagedPayload(buffer, pointer, byteLength, bytes, codePoints) {
+  if (present(bytes)) {
+    new Uint8Array(buffer, pointer, byteLength).set(bytes);
+    return;
+  }
+  if (present(codePoints)) {
     const dv = new DataView(buffer, pointer, byteLength);
-    for (let i = 0; i < cps.length; i += 1) dv.setUint32(i * 4, cps[i] >>> 0, true);
-  };
+    for (let i = 0; i < codePoints.length; i += 1) dv.setUint32(i * 4, codePoints[i] >>> 0, true);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1400,6 +1429,7 @@ function buildCoreAdapter(bound) {
     atlasPlanFns,
     atlasPlanMissing,
   } = bound;
+  let atlasPlanScratch = new Uint32Array(0);
   const state = { disposed: false };
   const frozenAtlasPlanMissing = Object.freeze(atlasPlanMissing.slice());
 
@@ -1409,10 +1439,13 @@ function buildCoreAdapter(bound) {
     }
   }
 
-  function invoke(name, ...args) {
+  function invoke(name, arg0, arg1) {
     const fn = fns[name];
     try {
-      return fn.apply(exportsObj, args);
+      if (arguments.length <= 1) return fn.call(exportsObj);
+      if (arguments.length === 2) return fn.call(exportsObj, arg0);
+      if (arguments.length === 3) return fn.call(exportsObj, arg0, arg1);
+      return fn.apply(exportsObj, Array.prototype.slice.call(arguments, 1));
     } catch (error) {
       coreFail('EXPORT_CALL_FAILED', `${name}() threw: ${errorText(error)}`, { exportName: name, cause: error });
       return undefined;
@@ -1420,14 +1453,7 @@ function buildCoreAdapter(bound) {
   }
 
   function ensureInputCapacityInternal(byteLength) {
-    return stageInputPayload({
-      mode: 'core',
-      call: invoke,
-      memory,
-      fail: coreFail,
-      byteLength,
-      write: () => {},
-    });
+    return stageInputPayload('core', invoke, memory, coreFail, undefined, byteLength, undefined, null, null);
   }
 
   function stageCodePointArray(cps) {
@@ -1462,14 +1488,7 @@ function buildCoreAdapter(bound) {
     assertAlive();
     const view = toByteView(bytes, 'bytes');
     const byteLength = view.byteLength;
-    const { ptr } = stageInputPayload({
-      mode: 'core',
-      call: invoke,
-      memory,
-      fail: coreFail,
-      byteLength,
-      write: writeBytesToBuffer(view),
-    });
+    const { ptr } = stageInputPayload('core', invoke, memory, coreFail, undefined, byteLength, undefined, view, null);
     return { ptr, byteLength };
   }
 
@@ -1548,6 +1567,18 @@ function buildCoreAdapter(bound) {
     });
   }
 
+  function readOutputFloatsInto(target, pointer, count, exportName) {
+    const buffer = assertCoreMemoryRange(memory, pointer, count * 4, 'output', 4);
+    const f32 = new Float32Array(buffer, pointer, count);
+    for (let i = 0; i < count; i += 1) {
+      if (!Number.isFinite(f32[i])) {
+        coreFail('INVALID_RESULT', `${exportName} output[${i}] is not finite`, { exportName, index: i });
+      }
+    }
+    for (let i = 0; i < count; i += 1) target[i] = f32[i];
+    return target;
+  }
+
   function glyphBBox(codePoint) {
     assertAlive();
     const cp = normalizeCodePointStrict(codePoint, 'codePoint');
@@ -1562,8 +1593,14 @@ function buildCoreAdapter(bound) {
       });
     }
     const outPtr = toU32Result(invoke('fs_output_ptr'), 'fs_output_ptr');
-    const values = readOutputFloatsFrom(outPtr, 4, 'fs_glyph_bbox');
-    return { xMin: values[0], yMin: values[1], xMax: values[2], yMax: values[3] };
+    const buffer = assertCoreMemoryRange(memory, outPtr, 16, 'output', 4);
+    const f32 = new Float32Array(buffer, outPtr, 4);
+    for (let i = 0; i < 4; i += 1) {
+      if (!Number.isFinite(f32[i])) {
+        coreFail('INVALID_RESULT', `fs_glyph_bbox output[${i}] is not finite`, { exportName: 'fs_glyph_bbox', index: i });
+      }
+    }
+    return { xMin: f32[0], yMin: f32[1], xMax: f32[2], yMax: f32[3] };
   }
 
   function checkShaping(codePoints) {
@@ -1612,12 +1649,8 @@ function buildCoreAdapter(bound) {
       return out || new Float32Array(0);
     }
     const outPtr = toU32Result(invoke('fs_output_ptr'), 'fs_output_ptr');
-    const values = readOutputFloatsFrom(outPtr, count, 'fs_fill_advances');
-    if (out) {
-      out.set(values, 0);
-      return out;
-    }
-    return values;
+    if (out) return readOutputFloatsInto(out, outPtr, count, 'fs_fill_advances');
+    return readOutputFloatsFrom(outPtr, count, 'fs_fill_advances');
   }
 
   function hasCapability(bit) {
@@ -1635,9 +1668,12 @@ function buildCoreAdapter(bound) {
   // layout (header, glyph records, page shelf records). When the surface is
   // absent the adapter keeps its JS fallback path and `planAtlas` fails closed
   // with `ATLAS_PLAN_UNAVAILABLE`.
-  function invokeOptional(name, fn, args) {
+  function invokeOptional(name, fn, a0, a1, a2, a3, a4, a5) {
     try {
-      return fn.apply(exportsObj, args);
+      const argc = arguments.length - 2;
+      if (argc <= 0) return fn.call(exportsObj);
+      if (argc === 6) return fn.call(exportsObj, a0, a1, a2, a3, a4, a5);
+      return fn.apply(exportsObj, Array.prototype.slice.call(arguments, 2));
     } catch (error) {
       coreFail('EXPORT_CALL_FAILED', `${name}() threw: ${errorText(error)}`, { exportName: name, cause: error });
       return undefined;
@@ -1658,34 +1694,6 @@ function buildCoreAdapter(bound) {
     }
     if (res.value === undefined) return fallback;
     return normalizeAtlasPlanInteger(res.value, key, min, max);
-  }
-
-  function normalizeAtlasPlanGlyph(glyph, index) {
-    let width;
-    let height;
-    if (Array.isArray(glyph)) {
-      const widthRes = readProp(glyph, 0);
-      const heightRes = readProp(glyph, 1);
-      if (!widthRes.ok || !heightRes.ok) {
-        coreFail('INVALID_ARGUMENT', `atlas plan glyphs[${index}] must be readable`, { index });
-      }
-      width = widthRes.value;
-      height = heightRes.value;
-    } else if (isObjectLike(glyph)) {
-      const widthRes = readProp(glyph, 'width');
-      const heightRes = readProp(glyph, 'height');
-      if (!widthRes.ok || !heightRes.ok) {
-        coreFail('INVALID_ARGUMENT', `atlas plan glyphs[${index}] width/height must be readable`, { index });
-      }
-      width = widthRes.value;
-      height = heightRes.value;
-    } else {
-      coreFail('INVALID_ARGUMENT', `atlas plan glyphs[${index}] must be { width, height } or [width, height]`, { index });
-    }
-    return [
-      normalizeAtlasPlanInteger(width, `glyphs[${index}].width`, 0, MAX_U32),
-      normalizeAtlasPlanInteger(height, `glyphs[${index}].height`, 0, MAX_U32),
-    ];
   }
 
   function planAtlas(request) {
@@ -1722,8 +1730,32 @@ function buildCoreAdapter(bound) {
         max: FONT_CORE_ATLAS_PLAN_ABI.MAX_GLYPHS,
       });
     }
-    const sizes = new Array(count);
-    for (let i = 0; i < count; i += 1) sizes[i] = normalizeAtlasPlanGlyph(glyphsRaw[i], i);
+    if (atlasPlanScratch.length < count * 2) atlasPlanScratch = new Uint32Array(count * 2);
+    const scratch = atlasPlanScratch;
+    for (let i = 0; i < count; i += 1) {
+      const glyph = glyphsRaw[i];
+      let width;
+      let height;
+      if (Array.isArray(glyph)) {
+        try {
+          width = glyph[0];
+          height = glyph[1];
+        } catch (_error) {
+          coreFail('INVALID_ARGUMENT', `atlas plan glyphs[${i}] must be readable`, { index: i });
+        }
+      } else if (isObjectLike(glyph)) {
+        try {
+          width = glyph.width;
+          height = glyph.height;
+        } catch (_error) {
+          coreFail('INVALID_ARGUMENT', `atlas plan glyphs[${i}] width/height must be readable`, { index: i });
+        }
+      } else {
+        coreFail('INVALID_ARGUMENT', `atlas plan glyphs[${i}] must be { width, height } or [width, height]`, { index: i });
+      }
+      scratch[i * 2] = normalizeAtlasPlanInteger(width, `glyphs[${i}].width`, 0, MAX_U32) >>> 0;
+      scratch[i * 2 + 1] = normalizeAtlasPlanInteger(height, `glyphs[${i}].height`, 0, MAX_U32) >>> 0;
+    }
 
     if (count > 0) {
       const byteLength = count * FONT_CORE_ATLAS_PLAN_ABI.REQUEST_BYTES_PER_GLYPH;
@@ -1731,12 +1763,12 @@ function buildCoreAdapter(bound) {
       const buffer = assertCoreMemoryRange(memory, ptr, byteLength, 'atlas-plan input', 4);
       const dv = new DataView(buffer, ptr, byteLength);
       for (let i = 0; i < count; i += 1) {
-        dv.setUint32(i * 8, sizes[i][0] >>> 0, true);
-        dv.setUint32(i * 8 + 4, sizes[i][1] >>> 0, true);
+        dv.setUint32(i * 8, scratch[i * 2], true);
+        dv.setUint32(i * 8 + 4, scratch[i * 2 + 1], true);
       }
     }
 
-    const rawStatus = invokeOptional('fs_atlas_plan', atlasPlanFns.fs_atlas_plan, [pageWidth, pageHeight, padding, gap, maxPages, count]);
+    const rawStatus = invokeOptional('fs_atlas_plan', atlasPlanFns.fs_atlas_plan, pageWidth, pageHeight, padding, gap, maxPages, count);
     const status = toI32Result(rawStatus, 'fs_atlas_plan');
     if (status !== FONT_CORE_ATLAS_PLAN_RETURN.OK) {
       if (status === FONT_CORE_ATLAS_PLAN_RETURN.INVALID_PARAMS) {
@@ -1755,11 +1787,11 @@ function buildCoreAdapter(bound) {
       coreFail('ATLAS_PLAN_FAILED', `fs_atlas_plan failed closed with status ${status}`, { nativeCode: status });
     }
 
-    const outputLen = toU32Result(invokeOptional('fs_atlas_plan_output_len', atlasPlanFns.fs_atlas_plan_output_len, []), 'fs_atlas_plan_output_len');
+    const outputLen = toU32Result(invokeOptional('fs_atlas_plan_output_len', atlasPlanFns.fs_atlas_plan_output_len), 'fs_atlas_plan_output_len');
     if (outputLen < FONT_CORE_ATLAS_PLAN_ABI.HEADER_WORDS) {
       coreFail('ATLAS_PLAN_INVALID_RESULT', `fs_atlas_plan output has ${outputLen} words (expected at least ${FONT_CORE_ATLAS_PLAN_ABI.HEADER_WORDS})`, { outputLen });
     }
-    const outputPtr = toU32Result(invokeOptional('fs_atlas_plan_output_ptr', atlasPlanFns.fs_atlas_plan_output_ptr, []), 'fs_atlas_plan_output_ptr');
+    const outputPtr = toU32Result(invokeOptional('fs_atlas_plan_output_ptr', atlasPlanFns.fs_atlas_plan_output_ptr), 'fs_atlas_plan_output_ptr');
     const outBuffer = assertCoreMemoryRange(memory, outputPtr, outputLen * 4, 'atlas-plan output', 4);
     const words = new Uint32Array(outBuffer, outputPtr, outputLen);
     const pageCount = words[0];
@@ -2090,10 +2122,17 @@ function buildAuthorityBindingSpec(classified, fail, requiredFunctions) {
 // ---------------------------------------------------------------------------
 
 function createAuthorityFsAccess({ fns, exportsObj, memory, fail }) {
-  function call(exportName, ...args) {
+  function call(exportName, a0, a1, a2, a3) {
     const fn = fns[exportName];
     try {
-      return fn.call(exportsObj, ...args);
+      switch (arguments.length) {
+        case 1: return fn.call(exportsObj);
+        case 2: return fn.call(exportsObj, a0);
+        case 3: return fn.call(exportsObj, a0, a1);
+        case 4: return fn.call(exportsObj, a0, a1, a2);
+        case 5: return fn.call(exportsObj, a0, a1, a2, a3);
+        default: return fn.apply(exportsObj, Array.prototype.slice.call(arguments, 1));
+      }
     } catch (error) {
       fail('NATIVE_CALL_FAILED', `export ${exportName} threw: ${errorText(error)}`, { exportName, cause: error });
       return undefined;
@@ -2121,14 +2160,7 @@ function createAuthorityFsAccess({ fns, exportsObj, memory, fail }) {
     if (!Number.isInteger(n) || n <= 0 || n > MAX_U32) {
       fail('INVALID_FONT_BYTES', `fontBytes length ${String(n)} is invalid`, { length: n });
     }
-    stageInputPayload({
-      mode: 'authority',
-      call,
-      memory,
-      fail,
-      byteLength: n,
-      write: writeBytesToBuffer(bytes),
-    });
+    stageInputPayload('authority', call, memory, fail, undefined, n, undefined, bytes, null);
   }
 
   function stageCodePoints(cps) {
@@ -2138,15 +2170,7 @@ function createAuthorityFsAccess({ fns, exportsObj, memory, fail }) {
     if (!Number.isSafeInteger(byteLength) || byteLength <= 0 || byteLength > MAX_U32) {
       fail('INVALID_CODE_POINT', `code point staging length ${String(byteLength)} is invalid`, { count, byteLength });
     }
-    stageInputPayload({
-      mode: 'authority',
-      call,
-      memory,
-      fail,
-      byteLength,
-      count,
-      write: writeCodePointsToBuffer(cps),
-    });
+    stageInputPayload('authority', call, memory, fail, undefined, byteLength, count, null, cps);
   }
 
   function readOutputFloats(count, exportName) {
@@ -2178,30 +2202,27 @@ function createAuthorityFsAccess({ fns, exportsObj, memory, fail }) {
 
 function createShaperFsAccess(exportsObj, memory, onStageError) {
   const resolveExports = typeof exportsObj === 'function' ? exportsObj : () => exportsObj;
-  const call = (name, ...args) => resolveExports()[name](...args);
+  function call(name, a0, a1, a2, a3) {
+    const ex = resolveExports();
+    const fn = ex[name];
+    switch (arguments.length) {
+      case 1: return fn.call(ex);
+      case 2: return fn.call(ex, a0);
+      case 3: return fn.call(ex, a0, a1);
+      case 4: return fn.call(ex, a0, a1, a2);
+      case 5: return fn.call(ex, a0, a1, a2, a3);
+      default: return fn.apply(ex, Array.prototype.slice.call(arguments, 1));
+    }
+  }
   function stageInputBytes(bytes) {
     const byteLength = bytes.byteLength;
-    return stageInputPayload({
-      mode: 'shaper',
-      call,
-      memory,
-      onStageError,
-      byteLength,
-      write: writeBytesToBuffer(bytes),
-    });
+    return stageInputPayload('shaper', call, memory, undefined, onStageError, byteLength, undefined, bytes, null);
   }
 
   function stageInputCodePoints(cps) {
     const byteLength = cps.length * 4;
     if (byteLength === 0) return;
-    stageInputPayload({
-      mode: 'shaper',
-      call,
-      memory,
-      onStageError,
-      byteLength,
-      write: writeCodePointsToBuffer(cps),
-    });
+    stageInputPayload('shaper', call, memory, undefined, onStageError, byteLength, undefined, null, cps);
   }
 
   return { stageInputBytes, stageInputCodePoints };
