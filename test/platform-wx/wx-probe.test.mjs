@@ -600,11 +600,9 @@ test('R3 parity: leading "/" and trailing-space/dot segments rejected in plan; w
     assert.equal(fs.readFileSync(path.join(outAbs, 'game.js'), 'utf8'), before, 'trailing-segment refusal must not touch previous build');
   });
 
-  // PROBE_FONT_PATH 已无引用：wx-entry/index 不再导出该名字。
+  // PROBE_FONT_PATH 已无引用：wx-entry 不再导出该名字。
   const wxEntry = await import('../../src/platform/wx/wx-entry.mjs');
-  const wxIndex = await import('../../src/platform/wx/index.mjs');
   assert.equal('PROBE_FONT_PATH' in wxEntry, false);
-  assert.equal('PROBE_FONT_PATH' in wxIndex, false);
 });
 
 test('M482: main-package --font-out games/** rejection (WX_BUILD_INVALID_FONT_PATH) stays intact beside subpackage font support', () => {

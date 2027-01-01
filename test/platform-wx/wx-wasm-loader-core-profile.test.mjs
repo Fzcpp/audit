@@ -44,7 +44,7 @@ import {
   validateWasmExports,
   verifyCoreWasmAbi,
 } from '../../src/platform/wx/wx-wasm-loader.mjs';
-import * as indexExports from '../../src/platform/wx/index.mjs';
+import * as loaderExports from '../../src/platform/wx/wx-wasm-loader.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -167,13 +167,13 @@ test('audit-core profile: ABI v5 only (319 namespace / 322 allowed / 322 require
   assert.equal(WASM_CORE_ABI_PROFILES[5], profile);
   for (const retiredAbi of [1, 2, 3, 4]) assert.equal(WASM_CORE_ABI_PROFILES[retiredAbi], undefined);
 
-  assert.equal(indexExports.AUDIT_CORE_NAMESPACE_EXPORTS, AUDIT_CORE_NAMESPACE_EXPORTS);
-  assert.equal(indexExports.AUDIT_CORE_EXPORTS, AUDIT_CORE_EXPORTS);
-  assert.equal(indexExports.AUDIT_CORE_REQUIRED_EXPORTS, AUDIT_CORE_REQUIRED_EXPORTS);
-  assert.equal(indexExports.WX_WASM_CORE_ABI_VERSION, 5);
+  assert.equal(loaderExports.AUDIT_CORE_NAMESPACE_EXPORTS, AUDIT_CORE_NAMESPACE_EXPORTS);
+  assert.equal(loaderExports.AUDIT_CORE_EXPORTS, AUDIT_CORE_EXPORTS);
+  assert.equal(loaderExports.AUDIT_CORE_REQUIRED_EXPORTS, AUDIT_CORE_REQUIRED_EXPORTS);
+  assert.equal(loaderExports.WX_WASM_CORE_ABI_VERSION, 5);
   assert.equal(WX_WASM_ERROR_CODES.UNEXPECTED_EXPORTS, 'WX_WASM_UNEXPECTED_EXPORTS');
   for (const retired of ['AUDIT_CORE_V4_EXPORTS', 'AUDIT_CORE_V4_REQUIRED_EXPORTS', 'WX_WASM_CORE_ABI_VERSION_V4']) {
-    assert.equal(Object.prototype.hasOwnProperty.call(indexExports, retired), false, `retired ${retired} is gone`);
+    assert.equal(Object.prototype.hasOwnProperty.call(loaderExports, retired), false, `retired ${retired} is gone from loader`);
   }
 });
 

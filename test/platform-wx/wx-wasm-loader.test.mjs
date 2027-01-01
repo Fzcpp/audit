@@ -38,7 +38,6 @@ import {
   WX_ENV_UNSUPPORTED_APIS,
   createWxEnv,
 } from '../../src/platform/wx/wx-env.mjs';
-import * as indexExports from '../../src/platform/wx/index.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -591,7 +590,7 @@ test('wx-env unsupported contract stays untouched (44 implemented / 76 unsupport
   assert.equal('WXWebAssembly' in wx, false);
 });
 
-test('loader source hygiene and platform index re-export are intact', () => {
+test('loader source hygiene is intact', () => {
   const srcPath = path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-wasm-loader.mjs');
   const raw = fs.readFileSync(srcPath, 'utf8');
   assert.equal(raw.includes('\r'), false, 'must be pure LF');
@@ -603,13 +602,13 @@ test('loader source hygiene and platform index re-export are intact', () => {
   assert.equal(/\b(?:window|document)\b/.test(raw), false, 'no window/document globals');
   assert.ok(raw.includes("typeof WXWebAssembly !== 'undefined'"), 'WXWebAssembly default host must be typeof-guarded');
 
-  assert.equal(indexExports.instantiateWxWasm, instantiateWxWasm);
-  assert.equal(indexExports.cleanPackageWasmPath, cleanPackageWasmPath);
-  assert.equal(indexExports.validateWasmExports, validateWasmExports);
-  assert.equal(indexExports.WX_WASM_ERROR_CODES, WX_WASM_ERROR_CODES);
-  assert.equal(indexExports.WxWasmLoaderError, WxWasmLoaderError);
-  assert.equal(indexExports.AUDIT_CORE_EXPORTS, AUDIT_CORE_EXPORTS);
-  assert.equal(indexExports.WASM_EXPORT_PROFILES, WASM_EXPORT_PROFILES);
+  assert.equal(loaderExports.instantiateWxWasm, instantiateWxWasm);
+  assert.equal(loaderExports.cleanPackageWasmPath, cleanPackageWasmPath);
+  assert.equal(loaderExports.validateWasmExports, validateWasmExports);
+  assert.equal(loaderExports.WX_WASM_ERROR_CODES, WX_WASM_ERROR_CODES);
+  assert.equal(loaderExports.WxWasmLoaderError, WxWasmLoaderError);
+  assert.equal(loaderExports.AUDIT_CORE_EXPORTS, AUDIT_CORE_EXPORTS);
+  assert.equal(loaderExports.WASM_EXPORT_PROFILES, WASM_EXPORT_PROFILES);
   for (const retired of [
     'LEGACY_STANDALONE_KERNEL_WASM_BASENAMES',
     'isLegacyStandaloneKernelWasmPath',
@@ -620,7 +619,6 @@ test('loader source hygiene and platform index re-export are intact', () => {
     'WX_WASM_CORE_CAPABILITY_MASK_V4',
     'WX_WASM_CORE_REQUIRED_CAPABILITY_MASK_V4',
   ]) {
-    assert.equal(Object.prototype.hasOwnProperty.call(indexExports, retired), false, `retired export ${retired} must be gone from index`);
     assert.equal(Object.prototype.hasOwnProperty.call(loaderExports, retired), false, `retired export ${retired} must be gone from loader`);
   }
 });
