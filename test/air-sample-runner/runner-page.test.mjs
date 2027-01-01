@@ -678,7 +678,7 @@ test('browser-boot: module source is browser-safe (no node: imports, no package 
   for (const spec of imports) {
     assert.ok(spec.startsWith('.'), `expected relative import, got ${spec}`);
   }
-  assert.ok(imports.some((s) => s.includes('src/air-web-boot/index.mjs')));
+  assert.ok(imports.some((s) => s.includes('src/air-web-boot/boot.mjs')));
   // Fixture probe sanity: the shared passing probe matches the zero-DOM evaluator expectations.
   assert.equal(makePassingProbe().visibleNonCanvasCount, 0);
 });

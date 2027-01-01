@@ -204,7 +204,7 @@ test('serve-sample: HTTP serves runner page, game files, src/crates/tools with n
       const indexRes = await fetch(`${srv.url}/game/brick-breaker/`);
       assert.equal(indexRes.status, 200);
 
-      const srcRes = await fetch(`${srv.url}/src/air-web-boot/index.mjs`);
+      const srcRes = await fetch(`${srv.url}/src/air-web-boot/boot.mjs`);
       assert.equal(srcRes.status, 200);
 
       const wasmRes = await fetch(`${srv.url}/crates/audit-core/dist/audit_core.wasm`);
