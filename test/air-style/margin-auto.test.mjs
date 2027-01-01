@@ -536,8 +536,8 @@ test('extended units in margin stay invalid over auto margins and supported unit
 });
 
 test(
-  'StyleRecord margin v2 margin words keep base winners for non-auto extended units (kernel gap: pt/ch/vmin parse)',
-  { todo: 'kernel margin length parser lacks pt/ch/vmin; margin-left: 12pt (CSS: 16px at 96dpi) is dropped instead of overriding the base px value' },
+  'StyleRecord margin v2 margin words keep base winners for non-auto extended units (kernel gap: pt does not parse)',
+  { todo: 'kernel margin length parser lacks pt (and the other non-px/em/rem/ch/%/vw/vh units); margin-left: 12pt (CSS: 16px at 96dpi) is dropped instead of overriding the base px value' },
   () => {
     const harness = createKernelTestHarness([
       { selector: '.x', declarations: { margin: '10px' } },
