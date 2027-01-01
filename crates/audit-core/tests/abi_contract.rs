@@ -534,18 +534,7 @@ fn cargo_toml_declares_unified_core_dependency_features_and_no_retired_meta_feat
 
 #[test]
 fn abi_md_and_readme_document_v5_profile() {
-    // M486: the 3 `svg-paint` SGP1 exports ship ahead of their ABI.md prose
-    // section (`ABI.md` is outside the M486 write scope); they are tracked
-    // for documentation sync in the follow-up docs wave.
-    const ABI_MD_PENDING_SVG_PAINT: [&str; 3] = [
-        "air_style_svg_paint_abi_version",
-        "air_style_svg_paint_len",
-        "air_style_svg_paint_ptr",
-    ];
     for name in abi_v5_function_exports() {
-        if ABI_MD_PENDING_SVG_PAINT.contains(&name) {
-            continue;
-        }
         let call = format!("{name}(");
         assert!(
             ABI_MD.contains(&call),
@@ -553,8 +542,8 @@ fn abi_md_and_readme_document_v5_profile() {
         );
     }
     for needle in [
-        "321",
-        "322",
+        "324",
+        "325",
         "0x7ffffffe",
         "0x8000",
         "0x10000",
@@ -628,7 +617,7 @@ fn abi_md_and_readme_document_v5_profile() {
     ] {
         assert!(ABI_MD.contains(needle), "ABI.md must document unified token {needle}");
     }
-    for needle in ["dist", "321", "322", "0x7ffffffe"] {
+    for needle in ["dist", "324", "325", "0x7ffffffe"] {
         assert!(README_MD.contains(needle), "README.md must mention unified token {needle}");
     }
     // The retired core meta-features must be documented as removed, and the
