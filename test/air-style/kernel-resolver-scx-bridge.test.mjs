@@ -19,7 +19,6 @@ import {
   createStyleKernelResolver,
   createStyleKernelResolverView,
 } from '../../src/air-style/kernel-resolver.mjs';
-import { createStyleKernelBridge } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
 import { STYLE_KERNEL_RESOLVER_ERROR, StyleKernelResolverError } from '../../src/air-style/kernel-common.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
@@ -49,19 +48,19 @@ async function makeCoreFacade(cssTexts, options = {}) {
   });
 }
 
-function makeBridgeFacade(cssTexts, options = {}) {
-  // Bridge-kind path: the unified core (ABI 5) is rejected by the legacy
-  // standalone bridge contract, so wrap the dist style namespace as a
-  // standalone ABI-1 exports table (drop the core probe exports) and hand a
-  // real `createStyleKernelBridge` instance to the resolver.
+function makeLegacyCore(cssTexts, options = {}) {
+  // Model a legacy binding on the committed unified core's style surface with
+  // the computed-extras / custom-props export groups stripped: the adapter
+  // exposes no SCX1/SCR1 tables and the facade getters stay graceful nulls.
   const { instance } = coreInstanceCache();
-  const wrapper = {};
-  for (const key of Object.keys(instance.exports)) wrapper[key] = instance.exports[key];
-  delete wrapper.air_core_abi_version;
-  delete wrapper.air_core_capabilities;
-  const bridge = createStyleKernelBridge({ exports: wrapper, memory: instance.exports.memory });
+  const surface = {};
+  for (const key of Object.keys(instance.exports)) {
+    if (key.startsWith('air_style_extras_')) continue;
+    if (key.startsWith('air_style_custom_props_')) continue;
+    surface[key] = instance.exports[key];
+  }
   return createStyleKernelResolver({
-    bridge,
+    core: { exports: surface, memory: instance.exports.memory },
     precompiledRules: apr1FromCss(cssTexts),
     ...options,
   });
@@ -357,58 +356,28 @@ test('M112 dist: pseudo-element rows, cache invalidation across resolves and vie
 // 4. Bridge (wasmBytes) path parity + wasm-bytes binding
 // ---------------------------------------------------------------------------
 
-test('M112 wasmBytes bridge path: SCX1/SCR1 read through bridge exports match the adapter path', async () => {
-  const viaCore = await makeCoreFacade([MAIN_CSS]);
-  const viaBridge = makeBridgeFacade([MAIN_CSS]);
-  assert.equal(viaBridge.kernelKind, 'bridge');
-  assert.equal(viaBridge.mode, 'standalone-kernel');
-  assert.equal(viaBridge.hasKernelExtras, true);
-  assert.equal(viaBridge.hasKernelCustomProps, true);
+test('M288 retired bridge options fail closed; extras-less unified core degrades gracefully', () => {
+  const rules = apr1FromCss([MAIN_CSS]);
+  // A prebuilt standalone bridge is retired: typed INVALID_OPTIONS before any
+  // session is created, even when the bridge shape looks valid.
+  let sessions = 0;
+  const legacyBridge = {
+    abiVersion: 1,
+    resolve() {},
+    createSession() { sessions += 1; return { dispose() {} }; },
+  };
+  assert.throws(
+    () => createStyleKernelResolver({ bridge: legacyBridge, precompiledRules: rules }),
+    (err) => err instanceof StyleKernelResolverError
+      && err.code === STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS
+      && err.details.key === 'bridge',
+  );
+  assert.equal(sessions, 0, 'retired bridge never creates a session');
 
-  const a = buildMainTree();
-  const b = buildMainTree();
-  viaCore.resolveTree(a.root, { viewport: VIEWPORT });
-  viaBridge.resolveTree(b.root, { viewport: VIEWPORT });
-
-  const coreExtra = viaCore.getComputedExtraStyle(a.host);
-  const bridgeExtra = viaBridge.getComputedExtraStyle(b.host);
-  assert.equal(bridgeExtra.cursorKeyword, coreExtra.cursorKeyword);
-  assert.equal(bridgeExtra.direction, coreExtra.direction);
-  assert.equal(bridgeExtra.writingMode, coreExtra.writingMode);
-  assert.equal(bridgeExtra.math.width, coreExtra.math.width);
-  assert.deepEqual({ ...bridgeExtra.outlineColor }, { ...coreExtra.outlineColor });
-  assert.equal(viaBridge.getRawCustom(b.host).get('--brand-color'), '#123456');
-  assert.equal(viaBridge.getRawCustom(b.child).get('--label'), "'你好'");
-  viaCore.dispose();
-  viaBridge.dispose();
-});
-
-// ---------------------------------------------------------------------------
-// 5. Graceful degradation on mock / legacy bindings without the exports
-// ---------------------------------------------------------------------------
-
-function makeLegacyBridge() {
-  // The standalone default style dist is retired (SDBA). Model the legacy
-  // binding on the committed unified core's style surface with the
-  // computed-extras / custom-props export groups stripped: the bridge then
-  // exposes no SCX1/SCR1 tables and the facade getters stay graceful nulls.
-  const instance = new WebAssembly.Instance(new WebAssembly.Module(coreBytes()), {});
-  const surface = {};
-  for (const key of Object.keys(instance.exports)) {
-    if (key === 'air_core_abi_version' || key === 'air_core_capabilities') continue;
-    if (key.startsWith('air_style_extras_')) continue;
-    if (key.startsWith('air_style_custom_props_')) continue;
-    surface[key] = instance.exports[key];
-  }
-  return createStyleKernelBridge({ exports: surface, memory: instance.exports.memory });
-}
-
-test('M112 kernel surface without computed-extras exports: graceful null, hasKernelExtras false', () => {
-  const facade = createStyleKernelResolver({
-    bridge: makeLegacyBridge(),
-    precompiledRules: apr1FromCss([MAIN_CSS]),
-  });
-  assert.equal(facade.kernelKind, 'bridge');
+  // Extras-less unified core adapter: graceful null getters, report flags false.
+  const facade = makeLegacyCore([MAIN_CSS]);
+  assert.equal(facade.kernelKind, 'adapter');
+  assert.equal(facade.mode, 'unified-core');
   assert.equal(facade.hasKernelExtras, false);
   assert.equal(facade.hasKernelCustomProps, false);
   assert.equal(facade.report().hasKernelExtras, false);
@@ -424,68 +393,60 @@ test('M112 kernel surface without computed-extras exports: graceful null, hasKer
   facade.dispose();
 });
 
-test('M112 mock bridge without exports/decoded tables: getters return null, report flags false, no throws', () => {
+// ---------------------------------------------------------------------------
+// 5. Graceful degradation on mock / legacy bindings without the exports
+// ---------------------------------------------------------------------------
+
+function makeLegacyCoreSurface() {
+  // The standalone default style dist is retired (SDBA). Model the legacy
+  // binding on the committed unified core's style surface with the
+  // computed-extras / custom-props export groups stripped.
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(coreBytes()), {});
+  const surface = {};
+  for (const key of Object.keys(instance.exports)) {
+    if (key.startsWith('air_style_extras_')) continue;
+    if (key.startsWith('air_style_custom_props_')) continue;
+    surface[key] = instance.exports[key];
+  }
+  return { exports: surface, memory: instance.exports.memory };
+}
+
+test('M112 kernel surface without computed-extras exports: graceful null, hasKernelExtras false', () => {
+  const facade = createStyleKernelResolver({
+    core: makeLegacyCoreSurface(),
+    precompiledRules: apr1FromCss([MAIN_CSS]),
+  });
+  assert.equal(facade.kernelKind, 'adapter');
+  assert.equal(facade.hasKernelExtras, false);
+  assert.equal(facade.hasKernelCustomProps, false);
+  assert.equal(facade.report().hasKernelExtras, false);
+  assert.equal(facade.report().hasKernelCustomProps, false);
+
+  const { root, host } = buildMainTree();
+  const out = facade.resolveTree(root, { viewport: VIEWPORT });
+  assert.equal(out.nodeErrors.length, 0);
+  assert.equal(facade.getComputedExtraStyle(host), null, 'no extras exports -> null without throwing');
+  assert.equal(facade.getRawCustom(host), null, 'no custom-props exports -> null without throwing');
+  assert.equal(facade.getComputedExtraStyle(root), null);
+  assert.equal(facade.getRawCustom(root), null);
+  facade.dispose();
+});
+
+test('M288 mock bridge without exports/decoded tables is rejected before any session opens', () => {
   const rules = apr1FromCss([MAIN_CSS]);
+  let sessions = 0;
   const mockBridge = {
     abiVersion: 1,
     resolve() {},
-    createSession() {
-      let disposed = false;
-      return {
-        registerRules() {},
-        setTree() {},
-        resolve() {},
-        readOutputs() {
-          const nodeCount = 2;
-          const records = [];
-          for (let i = 0; i < nodeCount; i += 1) {
-            const row = new Uint32Array(128);
-            row[0] = 1;
-            records.push(row);
-          }
-          const tables = {};
-          for (const kind of [
-            'gradients', 'shadows', 'transforms', 'clipShapes', 'filters', 'backdropFilters',
-            'backgroundLayers', 'gridTracks', 'animations', 'textExtras', 'tableStyles', 'images',
-          ]) tables[kind] = [];
-          tables.resources = [];
-          tables.fontFamilies = [];
-          tables.keyframes = [];
-          tables.properties = [];
-          return {
-            status: 0,
-            rulesStatus: 0,
-            treeStatus: 0,
-            abiVersion: 1,
-            nodeCount,
-            recomputedCount: 1,
-            records,
-            errors: [0, 0],
-            nodeErrors: [],
-            errorCount: 0,
-            ok: true,
-            sideBytes: new Uint8Array(0),
-            sideTables: tables,
-            sideRowCounts: new Array(12).fill(0),
-          };
-        },
-        dispose() { disposed = true; },
-        get disposed() { return disposed; },
-        get handle() { return disposed ? 0 : 1; },
-      };
-    },
+    createSession() { sessions += 1; return { dispose() {} }; },
   };
-  const facade = createStyleKernelResolver({ bridge: mockBridge, precompiledRules: rules });
-  // A fake bridge without the availability getters stays tri-state unknown
-  // until outputs are read; the getters then resolve as unavailable (null).
-  assert.equal(facade.hasKernelExtras, false);
-  assert.equal(facade.hasKernelCustomProps, false);
-  const node = el('div', { className: 'host' });
-  const root = doc([node]);
-  facade.resolveTree(root, { viewport: VIEWPORT });
-  assert.equal(facade.getComputedExtraStyle(node), null);
-  assert.equal(facade.getRawCustom(node), null);
-  facade.dispose();
+  assert.throws(
+    () => createStyleKernelResolver({ bridge: mockBridge, precompiledRules: rules }),
+    (err) => err instanceof StyleKernelResolverError
+      && err.code === STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS
+      && err.details.key === 'bridge',
+  );
+  assert.equal(sessions, 0, 'mock bridge never opens a session');
 });
 
 test('M112 partial computed-extras export surface fails closed at construction (KERNEL_ABI_UNSUPPORTED)', async () => {

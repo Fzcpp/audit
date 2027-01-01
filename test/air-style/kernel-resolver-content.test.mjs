@@ -30,10 +30,7 @@ import { STYLE_KERNEL_RESOLVER_ERROR, StyleKernelResolverError } from '../../src
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { collectTreeEntries } from '../../src/air-style/kernel-tree-encode.mjs';
-import {
-  STYLE_KERNEL_ERROR,
-  createStyleKernelBridge,
-} from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+import { STYLE_KERNEL_ERROR } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
 import { doc, el, textNode } from './helpers.mjs';
 
 const CORE_WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
@@ -57,28 +54,26 @@ function coreExportsOf() {
   return coreModuleCache.get(CORE_WASM_PATH);
 }
 
+/** Unified-core binding over the committed dist wasm instance. */
+function coreBinding() {
+  const exportsObj = coreExportsOf();
+  return { exports: exportsObj, memory: exportsObj.memory };
+}
+
 /**
- * The dist style namespace without the unified-core probes, as a bridge
- * binding. `includeContent: false` drops the `air_style_content_*` exports to
+ * Unified-core binding with the `air_style_content_*` exports dropped, to
  * model a kernel binding that genuinely lacks the content-info surface.
  */
-function coreStyleSurface({ includeContent = true } = {}) {
+function contentLessCore() {
   const exportsObj = coreExportsOf();
   const surface = {};
   for (const key of Object.keys(exportsObj)) {
-    if (key === 'air_core_abi_version' || key === 'air_core_capabilities') continue;
-    if (!includeContent && (
-      key === 'air_style_content_count'
+    if (key === 'air_style_content_count'
       || key === 'air_style_content_ptr'
-      || key === 'air_style_content_len'
-    )) continue;
+      || key === 'air_style_content_len') continue;
     surface[key] = exportsObj[key];
   }
   return { exports: surface, memory: exportsObj.memory };
-}
-
-function coreStyleBridge(options = {}) {
-  return createStyleKernelBridge(coreStyleSurface(options));
 }
 
 function coreStyleAdapterExports() {
@@ -120,7 +115,7 @@ function resolveOptionsOf(options) {
 
 function contentFacade(rules, options = {}) {
   return createStyleKernelResolver({
-    bridge: options.bridge === undefined ? coreStyleBridge() : options.bridge,
+    core: options.core === undefined ? coreBinding() : options.core,
     precompiledRules: apr1FromRules(rules),
     ...options.resolverOptions,
   });
@@ -440,7 +435,7 @@ test('M264 content-info: viewport/media and pseudo-state dependent content uses 
   assert.equal(facade.getPseudoContent(x, 'not-a-pseudo', { viewport: SMALL_VIEWPORT }), null);
 });
 
-test('M264 unified core dist bridge path also resolves content rows', () => {
+test('M264 unified core dist adapter path also resolves content rows', () => {
   const rules = [
     { selector: '.a::before', declarations: { content: '"V3"' } },
     { selector: '.b', declarations: { content: 'none' } },
@@ -448,7 +443,9 @@ test('M264 unified core dist bridge path also resolves content rows', () => {
   const a = el('div', { className: 'a' });
   const b = el('div', { className: 'b' });
   const root = doc([a, b]);
-  const facade = contentFacade(rules, { bridge: coreStyleBridge() });
+  const facade = contentFacade(rules);
+  assert.equal(facade.report().kernelKind, 'adapter');
+  assert.equal(facade.mode, 'unified-core');
   assertContentSurface(facade, root, { viewport: VIEWPORT });
   assert.equal(facade.getPseudoContent(a, '::before', { viewport: VIEWPORT }).text, 'V3');
   assert.equal(facade.getContentInfo(b).kind, 'none');
@@ -546,7 +543,7 @@ test('M264/M606 kernel surface without content-info keeps delegate fallback; dis
   const viewport = { width: 1000, height: 800 };
 
   const defaultFacade = createStyleKernelResolver({
-    bridge: coreStyleBridge({ includeContent: false }),
+    core: contentLessCore(),
     precompiledRules: rulesBytes,
   });
   assert.equal(defaultFacade.hasKernelContent, false);
@@ -568,7 +565,7 @@ test('M264/M606 kernel surface without content-info keeps delegate fallback; dis
   // surface.
   const calls = [];
   const defaultWithDelegate = createStyleKernelResolver({
-    bridge: coreStyleBridge({ includeContent: false }),
+    core: contentLessCore(),
     precompiledRules: rulesBytes,
     contentDelegate: (n, pseudo, opts) => {
       calls.push([n, pseudo, opts]);
@@ -617,7 +614,7 @@ test('M264/M606 kernel surface without content-info keeps delegate fallback; dis
   assert.equal(view.dispose(), true);
 });
 
-test('M264 content-info adapter path (injected dist exports) matches the bridge path', async () => {
+test('M264 content-info adapter path (injected dist exports) matches the core binding path', async () => {
   const rules = [
     { selector: '.card::before', declarations: { content: '"CARD"' } },
     { selector: '.list', declarations: { 'counter-reset': 'item' } },
@@ -632,9 +629,10 @@ test('M264 content-info adapter path (injected dist exports) matches the bridge 
   const root = doc([card, el('ul', { className: 'list', children: lis }), eNode]);
   const viewport = { width: 1000, height: 800 };
 
-  const viaBridge = contentFacade(rules);
-  const bridgeResult = viaBridge.resolveTree(root, { viewport });
-  assert.equal(viaBridge.report().kernelKind, 'bridge');
+  const viaCore = contentFacade(rules);
+  const coreResult = viaCore.resolveTree(root, { viewport });
+  assert.equal(viaCore.report().kernelKind, 'adapter');
+  assert.equal(viaCore.report().mode, 'unified-core');
 
   const adapterExports = coreStyleAdapterExports();
   const viaAdapter = createStyleKernelResolver({
@@ -646,12 +644,12 @@ test('M264 content-info adapter path (injected dist exports) matches the bridge 
   assert.equal(viaAdapter.hasKernelContent, true);
   assert.equal(viaAdapter.report().contentSource, 'kernel');
   const adapterResult = viaAdapter.resolveTree(root, { viewport });
-  assert.deepEqual(adapterResult.contentRows, bridgeResult.contentRows);
+  assert.deepEqual(adapterResult.contentRows, coreResult.contentRows);
   assert.deepEqual(viaAdapter.getContentInfo(eNode), { kind: 'unsupported', raw: 'attr(data-x)', text: '', unsupported: ['attr'] });
-  assert.deepEqual(viaAdapter.getContentInfo(card, '::before'), viaBridge.getContentInfo(card, '::before'));
+  assert.deepEqual(viaAdapter.getContentInfo(card, '::before'), viaCore.getContentInfo(card, '::before'));
   assert.deepEqual(
     viaAdapter.getPseudoContent(lis[1], '::before', { viewport }),
-    viaBridge.getPseudoContent(lis[1], '::before', { viewport }),
+    viaCore.getPseudoContent(lis[1], '::before', { viewport }),
   );
   assert.equal(viaAdapter.getPseudoContent(lis[1], '::before', { viewport }).text, '2');
 
@@ -743,90 +741,49 @@ function emptySideTables() {
   return tables;
 }
 
-test('M264 synthetic content rows are keyed by node and pseudo; malformed rows fail closed', () => {
+test('M288 retired bridge option fails closed; content-less unified core keeps the delegate path', () => {
   const rules = [{ selector: '.a::before', declarations: { content: '"K"', color: '#112233' } }];
   const rulesBytes = apr1FromRules(rules);
   const node = el('div', { className: 'a' });
   const root = doc([node]);
   const viewport = { width: 100, height: 100 };
-  const elementRows = [
-    null,
-    { kind: 'string', raw: '"A"', text: 'A', unsupported: [] },
-    { kind: 'string', raw: '"P"', text: 'P', unsupported: [] },
-  ];
 
-  const keyed = createStyleKernelResolver({
-    bridge: fakeBridge({ contentInfoAvailable: true, contentRows: elementRows }),
-    precompiledRules: rulesBytes,
-  });
-  const out = keyed.resolveTree(root, { viewport });
-  assert.deepEqual(out.contentRows, elementRows);
-  assert.deepEqual(keyed.getContentInfo(node), elementRows[1], 'element row keyed by node');
-  assert.deepEqual(keyed.getContentInfo(node, '::before'), elementRows[2], 'pseudo row keyed by node + pseudo');
-  assert.deepEqual(keyed.getPseudoContent(node, '::before', { viewport }), elementRows[2]);
-  assert.equal(keyed.getContentInfo(node, '::after'), null, 'unknown pseudo -> null');
-  assert.equal(keyed.getPseudoContent(node, '::after', { viewport }), null);
-  assert.equal(keyed.getContentInfo({ tagName: '#TEXT' }), null, 'non-element node -> null');
-  // contentTable-only bridge output is accepted too.
-  const viaTable = createStyleKernelResolver({
-    bridge: fakeBridge({ contentInfoAvailable: true, contentTable: { rows: elementRows } }),
-    precompiledRules: rulesBytes,
-  });
-  assert.deepEqual(viaTable.resolveTree(root, { viewport }).contentRows, elementRows);
+  // A prebuilt standalone bridge is never accepted: the bridge option fails
+  // closed with typed INVALID_OPTIONS before any session is created.
+  let sessionCalls = 0;
+  const legacyBridge = {
+    abiVersion: 1,
+    resolve() {},
+    createSession() { sessionCalls += 1; return { dispose() {} }; },
+  };
+  assert.throws(
+    () => createStyleKernelResolver({ bridge: legacyBridge, precompiledRules: rulesBytes }),
+    (err) => err instanceof StyleKernelResolverError
+      && err.code === STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS
+      && err.details.key === 'bridge',
+  );
+  assert.equal(sessionCalls, 0, 'retired bridge never opens a session');
 
-  // Unknown availability (no getter): rows discovered from the snapshot; a
-  // bridge without content rows keeps the delegate path.
+  // Content-less unified core keeps the JS delegate path and keyed lookups.
   const calls = [];
   const delegate = (n, pseudo) => {
     calls.push([n, pseudo]);
     return { kind: 'string', raw: '"D"', text: 'D', unsupported: [] };
   };
-  const unknownWithRows = createStyleKernelResolver({
-    bridge: fakeBridge({ contentRows: elementRows }),
+  const facade = createStyleKernelResolver({
+    core: contentLessCore(),
     precompiledRules: rulesBytes,
     contentDelegate: delegate,
   });
-  assert.deepEqual(unknownWithRows.getPseudoContent(node, '::before', { viewport }), elementRows[2]);
-  assert.equal(calls.length, 0);
-  const unknownWithoutRows = createStyleKernelResolver({
-    bridge: fakeBridge(),
-    precompiledRules: rulesBytes,
-    contentDelegate: delegate,
-  });
-  assert.deepEqual(unknownWithoutRows.getPseudoContent(node, '::before', { viewport }), {
+  assert.equal(facade.report().kernelKind, 'adapter');
+  assert.equal(facade.hasKernelContent, false);
+  assert.equal(facade.getContentInfo(node), undefined);
+  assert.deepEqual(facade.getPseudoContent(node, '::before', { viewport }), {
     kind: 'string', raw: '"D"', text: 'D', unsupported: [],
   });
   assert.equal(calls.length, 1);
-  assert.equal(unknownWithoutRows.getContentInfo(node), undefined);
-
-  const expectResolveFailed = (bridge, label) => {
-    const facade = createStyleKernelResolver({ bridge, precompiledRules: rulesBytes });
-    assert.throws(
-      () => facade.resolveTree(root, { viewport }),
-      (err) => err instanceof StyleKernelResolverError && err.code === STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED,
-      label,
-    );
-  };
-  expectResolveFailed(
-    fakeBridge({ contentInfoAvailable: true, contentRows: elementRows.slice(0, 2) }),
-    'content row count mismatch',
-  );
-  expectResolveFailed(
-    fakeBridge({ contentInfoAvailable: true, contentRows: [null, { kind: 'string' }, elementRows[2]] }),
-    'malformed content row shape',
-  );
-  expectResolveFailed(
-    fakeBridge({ contentInfoAvailable: true }),
-    'advertised content-info but no SCT1 rows',
-  );
-  expectResolveFailed(
-    fakeBridge({ contentInfoAvailable: false, contentRows: elementRows }),
-    'content rows returned without advertised exports',
-  );
-  expectResolveFailed(
-    fakeBridge({ contentInfoAvailable: true, contentTable: { rows: 'nope' } }),
-    'malformed content table',
-  );
+  assert.equal(calls[0][0], node);
+  assert.equal(calls[0][1], '::before');
 });
 
 // ---------------------------------------------------------------------------
