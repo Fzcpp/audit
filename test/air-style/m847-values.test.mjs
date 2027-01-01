@@ -202,6 +202,10 @@ test('m847 logical shorthand expansion honors direction/writing-mode context (sp
 test('m847 logical mapping rejects unknown writing modes (spec table)', () => {
   assert.equal(expandShorthand('margin-inline', '1px', { writingMode: 'bogus' }), null);
   assert.equal(expandShorthand('margin-inline', '1px', { writingMode: 'inherit' }), null);
+  // Object.prototype member names must not escape the fail-closed lookup.
+  for (const key of ['constructor', '__proto__', 'valueOf', 'toString', 'hasOwnProperty']) {
+    assert.equal(expandShorthand('margin-inline', '1px', { writingMode: key }), null, key);
+  }
 });
 
 test('m847 logical shorthand registry and default-context expansion', () => {

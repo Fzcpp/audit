@@ -3137,8 +3137,10 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
       if (typeof wmRes.value !== 'string') return null;
       writingMode = wmRes.value.trim().toLowerCase();
     }
-    const axes = VALUE_CORE_WRITING_MODE_AXES[writingMode];
-    if (!axes) return null;
+    const axes = Object.prototype.hasOwnProperty.call(VALUE_CORE_WRITING_MODE_AXES, writingMode)
+      ? VALUE_CORE_WRITING_MODE_AXES[writingMode]
+      : null;
+    if (!axes || !Array.isArray(axes.inline) || !Array.isArray(axes.block)) return null;
     let direction = 'ltr';
     if (dirRes.value !== undefined && dirRes.value !== null) {
       if (typeof dirRes.value !== 'string') return null;
