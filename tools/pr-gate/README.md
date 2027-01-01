@@ -1,8 +1,8 @@
-# tools/pr-gate — 仓库侧门禁脚本（ADR-033 日常集成 post-push CI + 可选 GitHub PR 路径）
+# tools/pr-gate — 仓库侧门禁脚本（腾讯云 / 本地周期性执行，可手动 workflow_dispatch；ADR-033 日常集成 + 可选 GitHub PR 路径）
 
 本目录只放仓库侧门禁与桥接文件（模板、CODEOWNERS、workflow、纯 Node 门脚本与桥接脚本及其单测），不改产品运行时代码。
 
-**当前集成拓扑（ADR-027 / ADR-033）**：仓根即 audit 内容根（`src/`、`crates/`、`test/`、`tools/`、`docs/`、`AGENTS.md` 直接在仓库根下，无外层目录包裹）。日常开发由 Tower 在本地基分支 `audit-tower-base` 上经独立评审与 `tower.merge` 串行合入，随后由 Chief 直推 `audit-tower-base:main` 到 `Fzcpp/audit`；GitHub PR 流程（含 `pr-bridge.mjs`）是可选的评审/发布路径。`pr-gate.yml` 同时响应 `push` 到 `main`、`workflow_dispatch` 与 `pull_request`：Chief 直推 `main` 会触发真实 post-push CI（`kernel-gate` 必跑，直接校验 committed `dist` 统一核心），不再依赖 PR 标签或 PR 正文。
+**当前集成拓扑（ADR-027 / ADR-033）**：仓根即 audit 内容根（`src/`、`crates/`、`test/`、`tools/`、`docs/`、`AGENTS.md` 直接在仓库根下，无外层目录包裹）。日常开发由 Tower 在本地基分支 `audit-tower-base` 上经独立评审与 `tower.merge` 串行合入，随后由 Chief 直推 `audit-tower-base:main` 到 `Fzcpp/audit`；GitHub PR 流程（含 `pr-bridge.mjs`）是可选的评审/发布路径。按用户长期规则「所有的 gate 都不应该在 GitHub Actions 上跑，所有 gate 以后周期性地在腾讯云上跑」，`pr-gate.yml` 现行仅保留 `workflow_dispatch` 手动触发（运维排障用），已移除 `push` 到 `main` 与 `pull_request` 自动触发：gate 不在 GitHub Actions 自动运行，改由腾讯云 / 本地周期性主动执行，Chief 直推 `main` 不再触发 post-push CI。
 
 ## 文件清单
 
@@ -10,7 +10,7 @@
 | --- | --- |
 | `.github/pull_request_template.md` | PR 必填项：mission 编号、scope 路径、基线 commit、定向测试命令与真实退出码、硬门未改声明、证据分层标签【代码实证】【估算/推断】【未证实待验】 |
 | `.github/CODEOWNERS` | 按 `src/`、`tools/`、`test/`、`crates/`、`.github/` 分工占位，owner 用 `@Fzcpp`（已删除的顶层 `kernel/` 目录不再单列，见下方 M150 注） |
-| `.github/workflows/pr-gate.yml` | 触发：`pull_request` 到 `main` 与 `release/**`（含 `paths` 过滤：`src/**`、`tools/**`、`test/**`、`.github/**`、`crates/**`、`docs/**`、`reports/**`、`README.md`、`AGENTS.md`）、`push` 到 `main`（无 `paths` 过滤，保证 Chief 直推 `main` 必触发 post-push CI）与 `workflow_dispatch`。三个 job：`scope-guard`（读取 PR 文件清单与 PR 正文 Scope 的步骤带 `if: github.event_name == 'pull_request'`，非 PR 事件跳过）；`directed-tests`（PR 事件按 PR diff 取清单，`push` 事件按 `git diff ${{ github.event.before }} ${{ github.sha }}` 取清单，均执行定向测试，无映射走 `smoke` 兜底，`kernel-gate` `needs: directed-tests`）；`kernel-gate`（在 PR、push、workflow_dispatch 上均运行，直接校验 committed `dist` ABI 5 统一核心） |
+| `.github/workflows/pr-gate.yml` | 触发：仅 `workflow_dispatch` 手动触发（运维排障用）；按用户长期规则所有 gate 不在 GitHub Actions 自动运行，已移除 `pull_request` 与 `push` 自动触发，改由腾讯云 / 本地周期性主动执行（原 `paths` 白名单：`src/**`、`tools/**`、`test/**`、`.github/**`、`crates/**`、`docs/**`、`reports/**`、`README.md`、`AGENTS.md` 保留在 workflow 注释中供恢复参考）。三个 job 内容保留：`scope-guard`（读取 PR 文件清单与 PR 正文 Scope 的步骤带 `if: github.event_name == 'pull_request'`，非 PR 事件跳过）；`directed-tests`（PR 事件按 PR diff 取清单，`push` 事件按 `git diff ${{ github.event.before }} ${{ github.sha }}` 取清单，步骤保留供需要时使用（现行手动 workflow_dispatch 触发时不执行），无映射走 `smoke` 兜底，`kernel-gate` `needs: directed-tests`）；`kernel-gate`（手动 `workflow_dispatch` 触发时直接校验 committed `dist` ABI 5 统一核心） |
 | `tools/pr-gate/scope-check.mjs` | 纯 Node scope-guard：比对 PR diff 文件清单与 PR 正文 Scope 段（或 `--scope` 入参），超出声明 scope 或混入污染类文件直接失败（退出码 1） |
 | `tools/pr-gate/directed-tests.mjs` | 纯 Node 定向测试：按改动路径映射到对应 `test/` 子目录单进程执行，透传子进程真实退出码；跨模块消费方/契约测试走 `PATH_TEST_MAP` 精确补充（M282，与默认同名目录映射取并集，死路径 fail-closed）；`crates/<crate>/**` 走显式 `CRATE_TEST_MAP`（test 目录 + 该 crate 的 `cargo test` 命令，未登记 crate 直接抛错/非零退出，不静默兜底）；无映射路径跑 `test/smoke.test.mjs` 兜底；`--cargo` 可先执行改动 crate 的 `cargo test` 再跑 Node 测试 |
 | `test/pr-gate/*.test.mjs` | 上述两个脚本的单测（超 scope、映射缺失、正常三类用例）；`node --test` 自动发现，不改 `package.json` |
@@ -40,7 +40,7 @@ node tools/pr-gate/directed-tests.mjs --files-file pr-files.txt --cargo
 echo "exit=$?"
 ```
 
-CI 中 `scope-guard` job（仅 `pull_request` 事件执行）的取数优先级：`gh api repos/<owner>/<repo>/pulls/<n>/files` 文件清单 > `git diff base...head` 兜底；PR 正文经 `PR_BODY` 环境变量传入，脚本从中解析 `## Scope` 段的反引号路径逐项与 diff 文件清单比对。`directed-tests` job 在 `pull_request` 事件复用同一清单文件，在 `push` 事件改用 `git diff --name-only ${{ github.event.before }} ${{ github.sha }}`（全零 before 或缺 commit 对象时兜底 `git diff-tree`）。
+CI 中 `scope-guard` job（仅 `pull_request` 事件执行）的取数优先级：`gh api repos/<owner>/<repo>/pulls/<n>/files` 文件清单 > `git diff base...head` 兜底；PR 正文经 `PR_BODY` 环境变量传入，脚本从中解析 `## Scope` 段的反引号路径逐项与 diff 文件清单比对。`directed-tests` job 在 `pull_request` 事件复用同一清单文件，在 `push` 事件改用 `git diff --name-only ${{ github.event.before }} ${{ github.sha }}`（全零 before 或缺 commit 对象时兜底 `git diff-tree`）。现行 workflow 仅 `workflow_dispatch` 手动触发，上述 PR / push 取数步骤保留但不自动执行；gate 改由腾讯云 / 本地周期性主动运行。
 
 污染类清单（任何 scope 声明都不放行，命中即失败）：`**/out/**`、`**/verify-output/**`、`**/.cache/**`、`**/node_modules/**`、`**/target/**`、`**/.tower/**`、`*.log`。文件清单为空或声明缺失同样判定失败（视为取数失败而非假绿）。
 
@@ -88,7 +88,7 @@ M282 审计 `CRATE_TEST_MAP`（11 个 crate 与 `crates/` 目录逐项一致、C
 
 ### `kernel-gate`：dist ABI 5 统一核心直接门
 
-`kernel-gate`（`needs: directed-tests`，`timeout-minutes: 15`）在 `pull_request`、`push`（`main`）与 `workflow_dispatch` 三种事件上都运行，不读取任何 `github.event.pull_request.*` 字段。它用 `rustup run stable cargo` 显式指定 stable 工具链，依次执行：
+`kernel-gate`（`needs: directed-tests`，`timeout-minutes: 15`）在手动 `workflow_dispatch` 触发时运行（原 `pull_request` / `push` 自动触发已按用户规则移除），不读取任何 `github.event.pull_request.*` 字段。它用 `rustup run stable cargo` 显式指定 stable 工具链，依次执行：
 
 1. `cargo test --offline --locked --manifest-path crates/audit-layout-kernel/Cargo.toml`（布局内核 Rust 单测）；
 2. `cargo test --offline --locked --manifest-path crates/audit-core/Cargo.toml`（统一核心 ABI 5 profile Rust 单测；kernel feature 闭包由 `[dependencies]` features 直接启用，默认构建即统一核心，无 `--features abi-v5`）；
@@ -99,7 +99,7 @@ M282 审计 `CRATE_TEST_MAP`（11 个 crate 与 `crates/` 目录逐项一致、C
 
 ## 分支与集成约定（ADR-033 日常 Tower 集成 + 可选 PR / release 路径）
 
-- **日常集成主路径（ADR-033）**：仓根即 audit 内容根。worker 在各自 worktree 按 scope 提交且不 push；Tower 独立评审并经 `tower.merge` 合入本地 `audit-tower-base`；Chief 用临时 token `http.extraheader`（`GIT_TERMINAL_PROMPT=0`）执行 `git push https://github.com/Fzcpp/audit.git audit-tower-base:main` 直推公开仓 `main`。日常集成不要求每次合并先开 GitHub PR；`pr-gate.yml` 的 `push: branches: [main]` 触发器保证直推后 GitHub Actions 真实运行 post-push `kernel-gate`（以及非 PR 取数的 `directed-tests`），`scope-guard` 的 PR 专属步骤在非 PR 事件显式跳过。汇报须区分「Tower 本地评审/门禁」与「GitHub post-push CI」，未拿到远端运行结果前不得声称远端 CI 已通过。
+- **日常集成主路径（ADR-033）**：仓根即 audit 内容根。worker 在各自 worktree 按 scope 提交且不 push；Tower 独立评审并经 `tower.merge` 合入本地 `audit-tower-base`；Chief 用临时 token `http.extraheader`（`GIT_TERMINAL_PROMPT=0`）执行 `git push https://github.com/Fzcpp/audit.git audit-tower-base:main` 直推公开仓 `main`。日常集成不要求每次合并先开 GitHub PR；`pr-gate.yml` 已按用户长期规则移除 `push` / `pull_request` 自动触发，现行仅保留 `workflow_dispatch` 手动触发（运维排障用）；gate 不在 GitHub Actions 自动运行，由腾讯云 / 本地周期性主动执行，Chief 直推 `main` 不再触发远端 CI。汇报须区分「Tower 本地评审/门禁」「腾讯云 / 本地周期性 gate」与「手动触发 GitHub Actions 排障结果」，未拿到真实运行结果前不得声称某路 gate 已通过。
 - **可选 GitHub PR 路径**：需要 GitHub PR 评审界面或里程碑合入时，可从 `main` 切短命分支（`feat/<mission>-<slug>`、`fix/<mission>-<slug>` 等）开 PR 到 `main`（或 `release/vX.Y`），此时 `scope-guard`（按 PR 正文 `## Scope` 声明）、`directed-tests`、`kernel-gate` 三 job 全绿为合并准入。
 - 不设 `dev`/`develop` 等长期集成分支；需要版本发布时从 `main` 切受保护的 `release/vX.Y`，只接受 cherry-pick 的 backport PR，并打 `vX.Y.Z` tag。
 - **Upstream first**：bugfix/hotfix 先进入 `main` 线，再 `git cherry-pick -x <sha>` 到 `release/vX.Y`；禁止把 release 分支反向合回 `main`。
