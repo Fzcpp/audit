@@ -3894,7 +3894,7 @@ export class VElement extends VNode {
   _setAttrRaw(name, value) {
     return this._setAttrRawKey(this._attrKey(name), value == null ? '' : String(value));
   }
-  _setAttrRawKey(key, value) {
+  _setAttrRawKey(key, value, extraMask = 0) {
     const val = value == null ? '' : String(value);
     const oldId = key === 'id' ? (this._attrs.get('id') ?? null) : null;
     const prevClassAttr = key === 'class' ? (this._attrs.get('class') ?? null) : null;
@@ -3960,7 +3960,7 @@ export class VElement extends VNode {
     if (key === 'hidden') this._hidden = true;
     if (key === 'id') this._notifyIdChange(oldId, val || null);
     if (key === 'width' || key === 'height') notifyCanvasBackingSize(this, key);
-    this._enqueueDirty(DIRTY.ATTR);
+    this._enqueueDirty(DIRTY.ATTR | extraMask);
   }
   _removeAttrRaw(name) {
     return this._removeAttrRawKey(this._attrKey(name));
@@ -4030,9 +4030,9 @@ export class VElement extends VNode {
   setAttribute(name, value) {
     const key = this._attrKey(name);
     // M14：key 已规范化，直接走 Key 版省去二次规范化与 String 往返。
-    this._setAttrRawKey(key, value == null ? '' : String(value));
-    if (key === 'class') this._enqueueDirty(DIRTY.CLASS);
-    if (key === 'style') this._enqueueDirty(DIRTY.STYLE);
+    // 单次入脏（ATTR|CLASS|STYLE 合并）替代原先 ATTR 之后再追加一次 enqueue。
+    const extra = key === 'class' ? DIRTY.CLASS : (key === 'style' ? DIRTY.STYLE : 0);
+    this._setAttrRawKey(key, value == null ? '' : String(value), extra);
   }
   getAttribute(name) {
     const key = this._attrKey(name);

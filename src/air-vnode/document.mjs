@@ -137,8 +137,9 @@ export class VirtualDocument extends VNode {
     super(9, '#document');
     this.nodeName = '#document';
     this._idIndex = new Map();
-    this._dirtyRecords = []; // [{node, mask}] 首次出现顺序
-    this._dirtyIndex = new Map(); // node -> record（O(1) 合并）
+    this._dirtyOrder = []; // 首次出现顺序的节点（热路径不构造 {node, mask} 记录对象）
+    this._dirtyIndex = new Map(); // node -> mask 数字（O(1) 合并）
+    this._dirtyRecordsView = null; // _dirtyRecords 兼容视图：读时延迟物化，同一脏状态内复用
     this._dirtySubscribers = new Set();
     this._delivering = false;
     this._deliveryScheduled = false;
@@ -699,20 +700,24 @@ export class VirtualDocument extends VNode {
     const raw = mask | 0;
     const m = raw < 0 ? mergeDirtyMask(0, raw) : raw & DIRTY_MASK;
     if (!m) return;
-    const existing = this._dirtyIndex.get(node);
-    if (existing) {
-      existing.mask |= m;
+    const idx = this._dirtyIndex;
+    const existing = idx.get(node);
+    if (existing !== undefined) {
+      idx.set(node, existing | m);
     } else {
-      const rec = { node, mask: m };
-      this._dirtyIndex.set(node, rec);
-      this._dirtyRecords.push(rec);
+      // 热路径只记 node→mask 数字与首次出现顺序，不构造 {node, mask} 记录对象；
+      // 记录在 flushDirtyBatch 投递或外部读取 _dirtyRecords 时才延迟物化。
+      idx.set(node, m);
+      this._dirtyOrder.push(node);
     }
+    if (this._dirtyRecordsView !== null) this._dirtyRecordsView = null;
     this._maybeScheduleDelivery();
   }
   markDirty(node, mask) { this._recordDirty(node, mask); }
   _clearDirty() {
-    this._dirtyRecords = [];
+    this._dirtyOrder.length = 0;
     this._dirtyIndex.clear();
+    this._dirtyRecordsView = null;
   }
   /** 跨文档迁出子树时，清理旧文档脏队列里属于该子树的记录。 */
   _pruneDirtySubtree(node) {
@@ -725,10 +730,43 @@ export class VirtualDocument extends VNode {
       for (let i = 0; i < kids.length; i++) walk(kids[i]);
     };
     walk(node);
-    if (removed) this._dirtyRecords = this._dirtyRecords.filter((r) => this._dirtyIndex.has(r.node));
+    if (removed) {
+      const order = this._dirtyOrder;
+      let w = 0;
+      for (let i = 0; i < order.length; i++) {
+        if (this._dirtyIndex.has(order[i])) order[w++] = order[i];
+      }
+      order.length = w;
+      this._dirtyRecordsView = null;
+    }
   }
-  get dirtyPendingCount() { return this._dirtyRecords.length; }
-  hasPendingDirty() { return this._dirtyRecords.length > 0; }
+  get dirtyPendingCount() { return this._dirtyOrder.length; }
+  hasPendingDirty() { return this._dirtyOrder.length > 0; }
+  /** 兼容视图 [{node, mask}]（首次出现顺序）：同一脏状态内延迟物化并复用。 */
+  get _dirtyRecords() {
+    let view = this._dirtyRecordsView;
+    if (view === null) {
+      const order = this._dirtyOrder;
+      const idx = this._dirtyIndex;
+      view = new Array(order.length);
+      for (let i = 0; i < order.length; i++) view[i] = { node: order[i], mask: idx.get(order[i]) };
+      this._dirtyRecordsView = view;
+    }
+    return view;
+  }
+  set _dirtyRecords(records) {
+    this._dirtyOrder.length = 0;
+    this._dirtyIndex.clear();
+    this._dirtyRecordsView = null;
+    if (!Array.isArray(records)) return;
+    for (let i = 0; i < records.length; i++) {
+      const r = records[i];
+      if (!r || !r.node) continue;
+      this._dirtyOrder.push(r.node);
+      this._dirtyIndex.set(r.node, (r.mask | 0) & DIRTY_MASK);
+    }
+    this._dirtyRecordsView = records;
+  }
   _resolveFrameScheduler() {
     // 每条脏记录都会经 _maybeScheduleDelivery 走到这里：不分配候选数组。
     for (let i = 0; i < 3; i++) {
@@ -753,7 +791,7 @@ export class VirtualDocument extends VNode {
   }
   _maybeScheduleDelivery() {
     if (!this._dirtySubscribers.size || this._delivering || this._deliveryScheduled || this._inScheduleCall) return;
-    if (!this._dirtyRecords.length) return;
+    if (!this._dirtyOrder.length) return;
     if (!this._hasFrameScheduler()) return;
     this._scheduleDelivery();
   }
@@ -783,7 +821,7 @@ export class VirtualDocument extends VNode {
       if (!ranSync) break;
       // 同步调度：回调内新增的脏记录在本次调用内按下一帧再排一次（有界循环）。
       if (this._delivering) break;
-      if (!(this._dirtyRecords.length && this._dirtySubscribers.size)) break;
+      if (!(this._dirtyOrder.length && this._dirtySubscribers.size)) break;
       if (++guard >= 1000) break;
       requestFrame = this._resolveFrameScheduler();
       if (!requestFrame) break;
@@ -796,11 +834,16 @@ export class VirtualDocument extends VNode {
   flushDirtyBatch(options) {
     const notify = !options || options.notify !== false;
     if (this._delivering) return [];
-    const recs = this._dirtyRecords; // M63: manual copy loop (same fresh records/order)
-    const batch = new Array(recs.length);
-    for (let i = 0; i < recs.length; i++) batch[i] = { node: recs[i].node, mask: recs[i].mask };
-    this._dirtyRecords = [];
-    this._dirtyIndex.clear();
+    const order = this._dirtyOrder; // M63: manual copy loop (fresh records/order)
+    const idx = this._dirtyIndex;
+    const batch = new Array(order.length);
+    for (let i = 0; i < order.length; i++) {
+      const n = order[i];
+      batch[i] = { node: n, mask: idx.get(n) };
+    }
+    order.length = 0;
+    idx.clear();
+    this._dirtyRecordsView = null;
     if (notify && batch.length && this._dirtySubscribers.size) {
       this._delivering = true;
       let firstError = null;
@@ -812,7 +855,7 @@ export class VirtualDocument extends VNode {
       } finally {
         this._delivering = false;
       }
-      if (this._dirtyRecords.length && this._dirtySubscribers.size && !this._inScheduleCall) {
+      if (this._dirtyOrder.length && this._dirtySubscribers.size && !this._inScheduleCall) {
         try { this._scheduleDelivery(); } catch { /* 调度失败不阻塞本次投递结果 */ }
       }
       if (firstError) throw firstError;
