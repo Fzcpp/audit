@@ -358,15 +358,27 @@ export function splitGraphemeClusters(text) {
   if (typeof text !== 'string') throw new TypeError('splitGraphemeClusters: text must be a string');
   const feed = createGraphemeTracker();
   const clusters = [];
+  const len = text.length;
   let start = 0;
   let index = 0;
-  for (const ch of text) {
-    const joined = feed(ch.codePointAt(0));
-    if (!joined && index > start) {
+  // Code-unit scan: decode surrogate pairs inline instead of allocating a
+  // per-code-point string via for..of (identical pairing to the iterator).
+  while (index < len) {
+    const cu = text.charCodeAt(index);
+    let cp = cu;
+    let step = 1;
+    if (cu >= 0xd800 && cu <= 0xdbff && index + 1 < len) {
+      const lo = text.charCodeAt(index + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) {
+        cp = ((cu - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
+        step = 2;
+      }
+    }
+    if (!feed(cp) && index > start) {
       clusters.push(text.slice(start, index));
       start = index;
     }
-    index += ch.length;
+    index += step;
   }
   if (index > start) clusters.push(text.slice(start, index));
   return clusters;
@@ -388,11 +400,21 @@ export function graphemeClusterBoundaries(text) {
   if (cached !== undefined) return cached.slice();
   const feed = createGraphemeTracker();
   const boundaries = [0];
+  const len = text.length;
   let index = 0;
-  for (const ch of text) {
-    const joined = feed(ch.codePointAt(0));
-    if (!joined && index > 0) boundaries.push(index);
-    index += ch.length;
+  while (index < len) {
+    const cu = text.charCodeAt(index);
+    let cp = cu;
+    let step = 1;
+    if (cu >= 0xd800 && cu <= 0xdbff && index + 1 < len) {
+      const lo = text.charCodeAt(index + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) {
+        cp = ((cu - 0xd800) << 10) + (lo - 0xdc00) + 0x10000;
+        step = 2;
+      }
+    }
+    if (!feed(cp) && index > 0) boundaries.push(index);
+    index += step;
   }
   if (index > 0) boundaries.push(index);
   if (boundaryMemo.size >= BOUNDARY_MEMO_MAX) boundaryMemo.clear();
