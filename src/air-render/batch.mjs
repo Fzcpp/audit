@@ -307,7 +307,8 @@ const VEC4_IDENTITY = Object.freeze([1, 0, 0, 1]);
 const VEC4_CLIP_NONE = Object.freeze([0, 0, -1, 0]);
 const VEC4_UV_DEFAULT = Object.freeze([0, 0, 1, 1]);
 const FLOAT_BYTES = Float32Array.BYTES_PER_ELEMENT;
-const hasOwn = (obj, key) => obj !== null && obj !== undefined && Object.prototype.hasOwnProperty.call(obj, key);
+const ownProperty = Object.prototype.hasOwnProperty;
+const hasOwn = (obj, key) => obj !== null && obj !== undefined && ownProperty.call(obj, key);
 
 // M37: shared own-property field reader for the hot instance-preparation path
 // (createInstanceFields / extractStops / normalizeOutlinePackSpec). Same
@@ -315,8 +316,8 @@ const hasOwn = (obj, key) => obj !== null && obj !== undefined && Object.prototy
 // then the nested `fields` object; hostile getters propagate exactly as
 // before (callers keep their own try/catch guards).
 function pickOwn(spec, inner, key) {
-  if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
-  if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+  if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
+  if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
   return undefined;
 }
 
@@ -348,8 +349,10 @@ function hasAnyCarrierKey(spec, inner, keys) {
   // carriers may be read by direct property access (prototype-inclusive),
   // so `in` on the nested object stays conservative and is only paid when a
   // nested `fields` object exists.
-  for (let i = 0; i < keys.length; i += 1) {
-    if (hasOwn(spec, keys[i])) return true;
+  if (spec != null) {
+    for (let i = 0; i < keys.length; i += 1) {
+      if (ownProperty.call(spec, keys[i])) return true;
+    }
   }
   if (inner) {
     for (let i = 0; i < keys.length; i += 1) {
@@ -2532,7 +2535,7 @@ export function expandOutlineSpecs(spec) {
   } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile `in` trap: full path */ }
   const pickOuter = (key) => {
     try {
-      if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+      if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
     } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* fall through to nested */ }
     return undefined;
   };
@@ -2540,7 +2543,7 @@ export function expandOutlineSpecs(spec) {
     const outer = pickOuter(key);
     if (outer !== undefined) return outer;
     try {
-      if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+      if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
     } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* ignore */ }
     return undefined;
   };
@@ -3035,7 +3038,7 @@ export function expandBoxShadowSpecs(spec) {
   } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile `in` trap: full path */ }
   const pickOuter = (key) => {
     try {
-      if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+      if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
     } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* fall through to nested */ }
     return undefined;
   };
@@ -3043,7 +3046,7 @@ export function expandBoxShadowSpecs(spec) {
     const outer = pickOuter(key);
     if (outer !== undefined) return outer;
     try {
-      if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+      if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
     } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* ignore */ }
     return undefined;
   };
@@ -3218,8 +3221,8 @@ export function normalizeTextStrokeSpec(spec) {
     // M51: no stroke-width/color/textStroke carrier -> no paintable stroke.
     if (!hasAnyCarrierKey(spec, inner, TEXT_STROKE_KEYS)) return null;
     const pick = (key) => {
-      if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
-      if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+      if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
+      if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
       return undefined;
     };
     let kindRaw = pick('kind');
@@ -3391,8 +3394,8 @@ export function normalizePerSideBorderWidths(spec) {
     if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return null;
     const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
     const pick = (key) => {
-      if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
-      if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+      if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
+      if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
       return undefined;
     };
     const clampSide = (raw) => Math.max(0, finiteOr(raw, 0));
@@ -3443,8 +3446,8 @@ function normalizePerSideBorderColors(spec) {
     if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return null;
     const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
     const pick = (key) => {
-      if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
-      if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+      if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
+      if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
       return undefined;
     };
     const raw = pick('borderColors');
@@ -3507,8 +3510,8 @@ function uniformBorderWidth(pick, borderSlot) {
 function perSideSpecCtx(spec) {
   const inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
   const pick = (key) => {
-    if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
-    if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+    if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
+    if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
     return undefined;
   };
   let kindRaw = pick('kind');
@@ -3958,7 +3961,7 @@ export function expandGlyphTextShadowSpecs(spec) {
   } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile `in` trap: full path */ }
   const pickOuter = (key) => {
     try {
-      if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+      if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
     } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* fall through to nested */ }
     return undefined;
   };
@@ -3966,7 +3969,7 @@ export function expandGlyphTextShadowSpecs(spec) {
     const outer = pickOuter(key);
     if (outer !== undefined) return outer;
     try {
-      if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+      if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
     } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* ignore */ }
     return undefined;
   };
@@ -4337,10 +4340,10 @@ export function expandGlyphStrokeSpecs(spec) {
     } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; inner = null; }
     const pick = (key) => {
       try {
-        if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+        if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
       } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* fall through to nested */ }
       try {
-        if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+        if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
       } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* ignore */ }
       return undefined;
     };
@@ -5618,9 +5621,12 @@ export function getTableDrawBindings(gl) {
 }
 
 function queryTableActiveTexture(gl) {
-  if (!gl || typeof gl.getParameter !== 'function') return undefined;
+  if (!gl) return undefined;
+  const getParameter = gl.getParameter;
+  if (typeof getParameter !== 'function') return undefined;
   try {
-    return gl.getParameter(gl.ACTIVE_TEXTURE !== undefined ? gl.ACTIVE_TEXTURE : 0x84e0);
+    const pname = gl.ACTIVE_TEXTURE;
+    return getParameter.call(gl, pname !== undefined ? pname : 0x84e0);
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     return undefined;
@@ -5628,9 +5634,12 @@ function queryTableActiveTexture(gl) {
 }
 
 function queryTableTextureBinding(gl) {
-  if (!gl || typeof gl.getParameter !== 'function') return undefined;
+  if (!gl) return undefined;
+  const getParameter = gl.getParameter;
+  if (typeof getParameter !== 'function') return undefined;
   try {
-    return gl.getParameter(gl.TEXTURE_BINDING_2D !== undefined ? gl.TEXTURE_BINDING_2D : 0x8069);
+    const pname = gl.TEXTURE_BINDING_2D;
+    return getParameter.call(gl, pname !== undefined ? pname : 0x8069);
   } catch (_e) {
     if (_e instanceof ValueCoreAdapterError) throw _e;
     return undefined;
@@ -5656,7 +5665,8 @@ function queryMaxTextureSize(gl) {
 function borrowTableUnit(gl, unit) {
   const texture0Enum = gl.TEXTURE0 !== undefined ? gl.TEXTURE0 : 0x84c0;
   const targetUnit = texture0Enum + unit;
-  const prevActive = queryTableActiveTexture(gl);
+  const canSwitchActive = typeof gl.activeTexture === 'function';
+  const prevActive = canSwitchActive ? queryTableActiveTexture(gl) : undefined;
   let activeSwitched = false;
   if (prevActive !== targetUnit && typeof gl.activeTexture === 'function') {
     try {
@@ -6530,7 +6540,7 @@ export function expandFormControlSpecs(spec) {
   } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* hostile `in` trap: full path */ }
   const pickOuter = (key) => {
     try {
-      if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+      if (spec != null && ownProperty.call(spec, key) && spec[key] !== undefined) return spec[key];
     } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* fall through */ }
     return undefined;
   };
@@ -6538,7 +6548,7 @@ export function expandFormControlSpecs(spec) {
     const outer = pickOuter(key);
     if (outer !== undefined) return outer;
     try {
-      if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+      if (inner && ownProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
     } catch (_e) { if (_e instanceof ValueCoreAdapterError) throw _e; /* ignore */ }
     return undefined;
   };
