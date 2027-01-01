@@ -17,12 +17,16 @@
  * adapter. `resolveStyle` sources are packed as resolved values:
  *   - function(node) / Map-or-{get}(node) values (plain object or Map);
  *   - a resolver object with `resolveNode(node)` (e.g. the boot resolver
- *     bridge): the returned StyleRecord contributes color + opacity (and a
- *     plain object/Map contributes its presentation props), and the host
- *     resolver cache entry's `effective` presentation map + `rawCustom` are
- *     copied as resolved style/custom rows. Cascade resets / direct-cascade
- *     provenance flags are not representable in SVG1 (see the kernel
- *     README); the host's already-resolved values are used verbatim.
+ *     bridge): the returned StyleRecord contributes color, opacity, display,
+ *     visibility, pointer-events, font-size, letter-spacing, font-weight,
+ *     text-decoration and mix-blend-mode (plus the textExtras side-record
+ *     font-family / font-style / font-variant-numeric fields when the
+ *     resolver exposes kernel side tables), and a plain object/Map
+ *     contributes its presentation props; the host resolver cache entry's
+ *     `effective` presentation map + `rawCustom` are copied as resolved
+ *     style/custom rows. Cascade resets / direct-cascade provenance flags are
+ *     not representable in SVG1 (see the kernel README); the host's
+ *     already-resolved values are used verbatim.
  *
  * Pure JS, browser/wx safe: zero node: builtins, zero host globals, no
  * dynamic code, LF endings. UTF-8 encode/decode is implemented locally (no

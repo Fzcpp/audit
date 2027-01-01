@@ -51,17 +51,23 @@
  *     baselineShift, mixBlendMode, display, overflow, clipPath, mask,
  *     filter, markerStart, markerMid, markerEnd, cursor); kebab-case keys
  *     also accepted)
- *     or a StyleRecord (StyleRecords carry no font/shade/stroke-detail fields,
- *     so those entries only arrive via plain objects, Maps or resolver
- *     cascades);
+ *     or a StyleRecord (a v2 StyleRecord contributes its computed color,
+ *     opacity, display, visibility, pointer-events, font-size,
+ *     letter-spacing, font-weight, text-decoration and mix-blend-mode; the
+ *     remaining font/shade/stroke-detail fields only arrive via plain
+ *     objects, Maps or resolver cascades);
  *   - a Map / WeakMap from node to such a value;
  *   - a resolver object exposing resolveNode(node) (e.g. air-style
- *     StyleResolver). StyleRecord values contribute computed `color` and
- *     `opacity`; for real StyleResolver instances the cascaded `effective`
- *     presentation declarations (fill/stroke/fill-opacity/stroke-opacity/
- *     stroke-width plus the M690/M703 extra set) are also read from the
- *     resolver cache after resolveNode() so stylesheet class rules reach the
- *     standalone output.
+ *     StyleResolver). StyleRecord values contribute computed `color`,
+ *     `opacity`, `display`, `visibility`, `pointer-events`, `font-size`,
+ *     `letter-spacing`, `font-weight`, `text-decoration` and
+ *     `mix-blend-mode` (plus the textExtras side-record font-family /
+ *     font-style / font-variant-numeric fields when the resolver exposes
+ *     kernel side tables); for real StyleResolver instances the cascaded
+ *     `effective` presentation declarations (fill/stroke/fill-opacity/
+ *     stroke-opacity/stroke-width plus the M690/M703 extra set) are also
+ *     read from the resolver cache after resolveNode() so stylesheet class
+ *     rules reach the standalone output.
  *
  * When resolveStyle supplies fill/stroke/color/opacity for an element, those
  * declarations are removed from the emitted inline style and emitted as
