@@ -63,6 +63,7 @@ import {
   WX_WASM_LOADER_SCHEMA_VERSION,
   WxWasmLoaderError,
   cleanPackageWasmPath,
+  compileWxCoreWasmModule,
   instantiateWxWasm,
   loadWxCoreWasm,
   validateWasmExports,
@@ -500,12 +501,27 @@ export function createWxAuditEngineBoot(options = {}) {
         throw new BootFailure(BOOT_PREWARM_STAGES.WASM_CORE, WX_ENGINE_BOOT_ERROR_CODES.WASM_CORE_FAILED, null, `prewarm instantiate returned no exports object (${pkgPath})`);
       }
       // Fail-closed re-validation even for injected instantiate functions:
-      // strict ABI v3 audit-core profile + ABI version/capability probe.
+      // strict ABI 5 audit-core profile + ABI version/capability probe.
       try {
         exportsObj = validateWasmExports(exportsObj, { profile: WX_WASM_CORE_PROFILE });
         verifyCoreWasmAbi(exportsObj, pkgPath);
       } catch (e) {
         throw new BootFailure(BOOT_PREWARM_STAGES.WASM_CORE, WX_ENGINE_BOOT_ERROR_CODES.WASM_CORE_FAILED, e, errorMessage(e));
+      }
+      // M274: reuse the host-supplied compiled WebAssembly.Module when present;
+      // otherwise compile options.coreWasmBytes once here so game boots can
+      // instantiate fresh core instances without recompiling.
+      let coreWasmModule = null;
+      if (stageResult.module !== undefined && stageResult.module !== null
+        && typeof WebAssembly !== 'undefined' && typeof WebAssembly.Module === 'function'
+        && stageResult.module instanceof WebAssembly.Module) {
+        coreWasmModule = stageResult.module;
+      } else if (options.coreWasmBytes !== undefined) {
+        try {
+          coreWasmModule = await compileWxCoreWasmModule({ bytes: options.coreWasmBytes });
+        } catch (e) {
+          throw new BootFailure(BOOT_PREWARM_STAGES.WASM_CORE, WX_ENGINE_BOOT_ERROR_CODES.WASM_CORE_FAILED, e, errorMessage(e));
+        }
       }
       const afterAll = readClockValue(config.clock);
       timings.wasmCoreMs = elapsedMs('wasmCoreMs', bootStart, afterAll);
@@ -552,6 +568,7 @@ export function createWxAuditEngineBoot(options = {}) {
         logLine,
         core: meta,
         coreExports: exportsObj,
+        coreWasmModule,
         boundary,
       };
     } catch (e) {

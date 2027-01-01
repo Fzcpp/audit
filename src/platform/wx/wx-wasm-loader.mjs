@@ -24,21 +24,21 @@
 //   S2f+S2i+GEOM-1+COMP-1+GEOM-2+COMP-1a+COMP-1b+COMP-1d / 6 SVG svg-query /
 //   3 font atlas-plan）+ 2 core ABI + memory，允许面 300 含 __data_end/__heap_base，
 //   caps 已知/必需 0x7ffffffe。
-//   ABI 4（dist-v4）与旧 v3/v2/v1 核心在导出面与 ABI 探针两处 fail-closed 拒绝。
+//   仅接受 ABI 5 统一核心：导出面或 ABI 探针不符一律 fail-closed 拒绝。
 //   缺导出、类型不符、结果形状畸形或 profile 出现额外未声明导出一律抛
 //   WxWasmLoaderError，绝不伪造成功。
 // - M186/M223/M232/M256/M375/M386/M418/M485 单核加载面：loadWxCoreWasm 以
 //   audit-core family profile 优先加载统一核心 audit_core.wasm（plain），宿主无法
 //   实例化时回退 .wasm.br 孪生一次；导出/ABI（air_core_abi_version 为 5、
 //   air_core_capabilities 携带已知掩码与必需 CAP 位 0x7ffffffe）校验失败绝不重试
-//   掩盖，双缺失抛 WX_WASM_CORE_UNAVAILABLE。默认核心产物为 ABI v5 dist
+//   掩盖，双缺失抛 WX_WASM_CORE_UNAVAILABLE。默认核心产物为 ABI 5 dist
 //   （M446 翻转：tools/wx-build/build-wx.mjs stage dist；web boot 默认
 //   src/air-web-boot/resources.mjs CORE_WASM_REL 同源）。M329 规范
 //   包路径规则：只有规范统一核心 audit-wasm/audit_core.wasm[.br] 可加载，显式
 //   packagePath/brPackagePath 亦须归一化落在这两个规范路径内，其余任意 wasm
 //   路径在触碰宿主前 fail-closed 拒绝（不再维护按旧独立布局/字体 shaper 文件名
 //   枚举的拒绝清单）。旧独立布局/字体 shaper profile 已随 M223 删除（唯一核心
-//   只有 audit-core；旧 v4/v3/v2/v1 核心在导出面与 ABI 探针两处 fail-closed 拒绝）。
+//   只有 audit-core；非 ABI 5 核心在导出面与 ABI 探针两处 fail-closed 拒绝）。
 
 import { WASM_URL_RE, WX_ENTRY_AUDIT_CORE_WASM_PATHS } from './wx-entry.mjs';
 
@@ -67,9 +67,9 @@ export const WX_WASM_CORE_PROFILE = 'audit-core';
 // v5 (M396/M442/M456/M518/M531/M545/M591/M142): 322 required exports (319 namespace
 // functions incl. the 128 additive v5 slice exports + 2 core ABI + memory), 322 allowed
 // names (incl. __data_end/__heap_base), caps known/required 0x7ffffffe.
-// ABI 4 (dist-v4) and the retired ABI v3/v2/v1 cores fail closed on both the
-// strict export surface and the air_core_abi_version() probe; no ABI 4
-// profile, pin or alias remains after M485 (ADR-032 hard-drop).
+// Only ABI 5 is accepted: any core whose strict export surface or
+// air_core_abi_version() probe differs fails closed; no other profile, pin
+// or alias exists.
 export const WX_WASM_CORE_ABI_VERSION = 5;
 export const WX_WASM_CORE_CAPABILITY_MASK = 0x7ffffffe;
 export const WX_WASM_CORE_CAPABILITY_BITS = Object.freeze({
@@ -158,8 +158,8 @@ export class WxWasmLoaderError extends Error {
 // air_core_capabilities / memory / __data_end / __heap_base 共 300 个导出名；
 // 必需列表 322 项（319 命名空间函数 + 2 core ABI + memory）不强制
 // __data_end/__heap_base。3 个 style content-info 导出（air_style_content_count
-// / _len / _ptr，SCT1 表访问器）自 M349 起为必需命名空间导出。ABI 4（dist-v4）
-// 及旧 v3/v2/v1 核心一律 fail-closed 拒绝（缺 128 个 v5 切片导出 + ABI 探针不符）。
+// / _len / _ptr，SCT1 表访问器）自 M349 起为必需命名空间导出。仅接受 ABI 5：
+// 导出面或 ABI 探针不符的核心一律 fail-closed 拒绝。
 const AUDIT_CORE_NAMESPACE_BASE_EXPORTS = Object.freeze([
   'air_anim_abi_version',
   'air_anim_input_ensure',
@@ -1026,9 +1026,8 @@ export function coreWasmBrPath(cleanPath) {
 // mask 0x7ffffffe, every required bit (0x7ffffffe = all 30 linked v5 bits: the
 // v4 bits plus the 16 slice feature bits 0x8000..0x40000000) present.
 // Callers that need an extra namespace bit such as SVG/ANIM still gate on the
-// returned mask. ABI 4 (dist-v4, 0x7ffe) and the retired v1 cores (abi 1 /
-// 0x7e), v2 cores (abi 2 / 0xffe) and v3 core (abi 3 / 0x1ffe) fail closed
-// with CORE_ABI_INVALID on the ABI version probe.
+// returned mask. Any core whose ABI version/capabilities probe differs from
+// the ABI 5 contract above fails closed with CORE_ABI_INVALID.
 const WX_WASM_CORE_ABI_CAPABILITY_CONTRACTS = Object.freeze({
   [WX_WASM_CORE_ABI_VERSION]: Object.freeze({
     knownMask: WX_WASM_CORE_CAPABILITY_MASK,
@@ -1085,11 +1084,49 @@ export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
   return { abiVersion: version, capabilities: mask };
 }
 
+// M274: compile the unified core wasm bytes ONCE into a WebAssembly.Module so
+// the engine prewarm can share one compiled module across game boots. Each
+// game boot still instantiates its own WebAssembly.Instance (fresh linear
+// memory); only compilation is shared. Accepts raw wasm bytes only.
+export async function compileWxCoreWasmModule(options = {}) {
+  if (!isPlainObject(options)) throw new TypeError('compileWxCoreWasmModule: options must be a plain object');
+  const bytes = options.bytes;
+  const isBufferSource = bytes instanceof ArrayBuffer
+    || (typeof SharedArrayBuffer !== 'undefined' && bytes instanceof SharedArrayBuffer)
+    || ArrayBuffer.isView(bytes);
+  if (!isBufferSource) {
+    throw optionError(`compileWxCoreWasmModule: options.bytes must be an ArrayBuffer or ArrayBufferView, got ${describeValue(bytes)}`);
+  }
+  const source = ArrayBuffer.isView(bytes)
+    ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    : new Uint8Array(bytes);
+  if (source.byteLength === 0) throw optionError('compileWxCoreWasmModule: options.bytes must be non-empty');
+  if (typeof WebAssembly === 'undefined' || typeof WebAssembly.Module !== 'function' || typeof WebAssembly.compile !== 'function') {
+    throw new WxWasmLoaderError(
+      'compileWxCoreWasmModule: WebAssembly.compile is unavailable in this host',
+      WX_WASM_ERROR_CODES.HOST_UNAVAILABLE,
+      { phase: 'compile' },
+    );
+  }
+  const compileFn = options.compile !== undefined ? options.compile : null;
+  if (compileFn !== null && typeof compileFn !== 'function') {
+    throw optionError('compileWxCoreWasmModule: options.compile must be a function');
+  }
+  try {
+    return compileFn !== null ? await compileFn(source) : await WebAssembly.compile(source);
+  } catch (e) {
+    throw new WxWasmLoaderError(
+      `compileWxCoreWasmModule: WebAssembly.compile failed: ${errorMessage(e)}`,
+      WX_WASM_ERROR_CODES.INSTANTIATE_FAILED,
+      { phase: 'compile', cause: e },
+    );
+  }
+}
+
 // Load the unified persistent core through the wx wasm loader's `audit-core`
 // profile: ABI 5 only (322 required / 322 allowed, caps known/required
-// 0x7ffffffe); strict unexpected-export rejection and ABI probe. ABI 4
-// (dist-v4) and the retired ABI v3/v2/v1 cores fail closed (export surface
-// and ABI probe).
+// 0x7ffffffe); strict unexpected-export rejection and ABI probe. Only ABI 5
+// is accepted; any other core fails closed (export surface and ABI probe).
 // Options:
 //   - options.packagePath (default WX_ENTRY_AUDIT_CORE_WASM_PATHS.core; only
 //     canonical audit-wasm/audit_core.wasm[.br] paths are accepted)

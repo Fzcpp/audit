@@ -1338,6 +1338,7 @@ export function launcherGameJs(plan) {
     '      var screenCanvas = getScreenCanvasOnce();',
     '      if (screenCanvas) bootOptions.screenCanvas = screenCanvas;',
     '      if (AIR_TOKEN) bootOptions.token = AIR_TOKEN;',
+    '      if (ENGINE_BOOT_RESULT && ENGINE_BOOT_RESULT.coreWasmModule) bootOptions.coreWasmModule = ENGINE_BOOT_RESULT.coreWasmModule;',
     '      var pending = null;',
     '      try {',
     '        pending = entry.bootGame(name, bootOptions);',
