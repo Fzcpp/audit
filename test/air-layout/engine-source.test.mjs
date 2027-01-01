@@ -10,7 +10,7 @@ import {
   createWasmLayoutAdapter,
   LAYOUT_ENGINE_NAME,
 } from '../../src/air-layout/engine.mjs';
-import * as indexExports from '../../src/air-layout/index.mjs';
+import * as indexExports from '../../src/air-layout/engine.mjs';
 
 function len(spec) {
   if (typeof spec === 'number') return spec;
@@ -177,7 +177,7 @@ test('text node as root gets a box at origin', () => {
   assert.deepEqual(box.lines, [{ x: 0, y: 0, w: 20, h: 20 }]);
 });
 
-test('index.mjs re-exports engine API surface and drops legacy JS layout exports', () => {
+test('engine.mjs exports engine API surface and drops legacy JS layout exports', () => {
   for (const name of [
     'createLayoutEngine',
     'createWasmLayoutAdapter',
