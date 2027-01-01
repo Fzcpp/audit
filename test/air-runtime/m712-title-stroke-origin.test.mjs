@@ -396,7 +396,17 @@ test('M712: live origin/pack source stays LF-clean and free of node: imports, an
   assert.equal(/from\s+['"]node:/.test(styleSource), false, 'render-plan-style.mjs must not import node: builtins');
   assert.equal(/from\s+['"]node:/.test(packSource), false, 'render-plan-pack.mjs must not import node: builtins');
   assert.ok(styleSource.includes('export function normalizeTransformOriginRecord'), 'origin normalizer lives in render-plan-style.mjs');
-  assert.ok(packSource.includes('aMatLoc2: [matrix[4], matrix[5], originPx[0], originPx[1]]'), 'pack path emits resolved origin slots');
+  // M777: the pack path now resolves the origin into locals (`originX`/`originY`) and
+  // emits `aMatLoc2: [m4, m5, originX, originY]`; pin the live literal and keep the
+  // retired `matrix[4]/matrix[5]/originPx[0]/originPx[1]` form (plus swapped/interleaved
+  // origin permutations) rejected so the assertion keeps its teeth.
+  assert.ok(packSource.includes('aMatLoc1: [m0, m1, m2, m3],'), 'pack path emits matrix rows m0..m3 in aMatLoc1');
+  assert.ok(packSource.includes('aMatLoc2: [m4, m5, originX, originY],'), 'pack path emits resolved origin slots (M777)');
+  assert.ok(packSource.includes('const resolved = resolveTransformOriginPx(item.transformOrigin, values);'), 'pack path resolves the carried transform-origin token against the item rect');
+  assert.equal(packSource.includes('aMatLoc2: [matrix[4], matrix[5], originPx[0], originPx[1]]'), false, 'retired pre-M777 pack literal must stay absent');
+  assert.equal(packSource.includes('aMatLoc2: [m4, originX, m5, originY],'), false, 'origin slots must not interleave with the matrix m4/m5 slots');
+  assert.equal(packSource.includes('aMatLoc2: [originX, originY, m4, m5],'), false, 'origin slots must stay in aMatLoc2.zw, not the xy lanes');
+  assert.equal(packSource.includes('aMatLoc2: [m4, m5, originY, originX],'), false, 'origin slots must not swap X/Y');
   assert.equal(typeof normalizeTransformOriginRecord, 'function');
   assert.equal(typeof resolveTransformOriginPx, 'function');
   assert.equal(typeof packRenderPlan, 'function');
