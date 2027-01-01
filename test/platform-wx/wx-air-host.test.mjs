@@ -15,7 +15,7 @@ import { PLATFORM_METHODS, validatePlatform } from '../../src/air-contracts/plat
 import { createWxEnv } from '../../src/platform/wx/wx-env.mjs';
 import { fnv1aHex } from '../../src/platform/wx/wx-glyph-raster.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import { createAirInputBridge } from '../../src/air-input/index.mjs';
+import { createAirInputBridge } from '../../src/air-input/bridge.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');

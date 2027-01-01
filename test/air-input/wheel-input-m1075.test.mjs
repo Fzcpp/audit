@@ -7,7 +7,10 @@ import {
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import { createAirInputBridge as createAirInputBridgeCore, BRIDGE_INPUT_TYPES } from '../../src/air-input/index.mjs';
+import {
+  createAirInputBridge as createAirInputBridgeCore,
+  BRIDGE_INPUT_TYPES,
+} from '../../src/air-input/bridge.mjs';
 import { makeHarness, addEl, rect } from './helpers.mjs';
 import { getHitCore } from './helpers.mjs';
 const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });

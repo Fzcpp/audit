@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import { createAirInputBridge } from '../../src/air-input/index.mjs';
+import { createAirInputBridge } from '../../src/air-input/bridge.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));

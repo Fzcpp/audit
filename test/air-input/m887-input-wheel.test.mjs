@@ -1,7 +1,7 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import { createAirInputBridge as createAirInputBridgeCore } from '../../src/air-input/index.mjs';
+import { createAirInputBridge as createAirInputBridgeCore } from '../../src/air-input/bridge.mjs';
 import { parseTouchAction, parseOverscrollBehavior, normalizeWheelDeltas } from '../../src/air-input/geometry.mjs'
   ;
 import { getHitCore } from './helpers.mjs';

@@ -3,11 +3,17 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
+import { collectTabOrder, isActivatableElement, isFocusableElement } from '../../src/air-input/focus.mjs';
 import {
-  collectTabOrder, documentToLocalPoint, intersectRects, inverseTransformPoint,
-  isActivatableElement, isFocusableElement, localToDocumentPoint, localToScreenPoint,
-  multiplyTransforms, normalizeRect, offsetPointOf, screenToLocalPoint,
-} from '../../src/air-input/index.mjs';
+  documentToLocalPoint,
+  inverseTransformPoint,
+  localToDocumentPoint,
+  localToScreenPoint,
+  multiplyTransforms,
+  offsetPointOf,
+  screenToLocalPoint,
+} from '../../src/air-input/transform.mjs';
+import { intersectRects, normalizeRect } from '../../src/air-input/geometry.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {

@@ -2,9 +2,8 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import {
-  collectTabOrder, createAirInputBridge as createAirInputBridgeCore, isActivatableElement, isFocusableElement,
-} from '../../src/air-input/index.mjs';
+import { collectTabOrder, isActivatableElement, isFocusableElement } from '../../src/air-input/focus.mjs';
+import { createAirInputBridge as createAirInputBridgeCore } from '../../src/air-input/bridge.mjs';
 import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';

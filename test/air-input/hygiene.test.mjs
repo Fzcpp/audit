@@ -23,7 +23,7 @@ function stripCommentsAndStrings(text) {
 test('air-input source has the expected module set, non-empty, LF-only line endings', () => {
   const files = srcFiles();
   assert.deepEqual(files, [
-    'bridge.mjs', 'focus.mjs', 'geometry.mjs', 'hit-core-adapter.mjs', 'hit1-pack.mjs', 'index.mjs', 'transform.mjs',
+    'bridge.mjs', 'focus.mjs', 'geometry.mjs', 'hit-core-adapter.mjs', 'hit1-pack.mjs', 'transform.mjs',
   ]);
   for (const file of files) {
     const raw = readFileSync(join(srcDir, file), 'utf8');
@@ -76,9 +76,16 @@ test('air-input source references zero bare host globals', () => {
   }
 });
 
-test('air-input index exports the documented surface without side effects', async () => {
+test('air-input concrete modules export the documented surface without side effects', async () => {
   const globalsBefore = new Set(Object.getOwnPropertyNames(globalThis));
-  const mod = await import('../../src/air-input/index.mjs');
+  const mod = {
+    ...(await import('../../src/air-input/bridge.mjs')),
+    ...(await import('../../src/air-input/geometry.mjs')),
+    ...(await import('../../src/air-input/transform.mjs')),
+    ...(await import('../../src/air-input/hit1-pack.mjs')),
+    ...(await import('../../src/air-input/hit-core-adapter.mjs')),
+    ...(await import('../../src/air-input/focus.mjs')),
+  };
   const expectedFunctions = [
     'createAirInputBridge',
     'createHitCoreAdapter',
@@ -153,7 +160,7 @@ test('air-input index exports the documented surface without side effects', asyn
 });
 
 test('createAirInputBridge validates doc and returns the documented API surface', async () => {
-  const { createAirInputBridge } = await import('../../src/air-input/index.mjs');
+  const { createAirInputBridge } = await import('../../src/air-input/bridge.mjs');
   const { createVirtualDocument } = await import('../../src/air-vnode/index.mjs');
   assert.throws(() => createAirInputBridge(), TypeError);
   assert.throws(() => createAirInputBridge({}), TypeError);

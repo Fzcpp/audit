@@ -11,7 +11,7 @@ import {
   nextTabTarget,
   tabIndexAttribute,
   tabIndexOf,
-} from '../../src/air-input/index.mjs';
+} from '../../src/air-input/focus.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {
   createInlineCoreAdapter,
