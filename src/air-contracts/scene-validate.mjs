@@ -23,9 +23,8 @@
  * `clipPath`, `uvRect`, `uvs`, `glyphUvs`, `bounds` and `matrix`; for the
  * remaining fields `null` is a present invalid value). Recognised shapes
  * mirror the real producers:
- *   - `kind`: numeric `RENDER_KIND` code (1..9). The legacy `0` (aliases BOX
- *     in `renderPlanItemToInstanceFields` / batch.mjs) is rejected by
- *     default; pass `options.allowLegacyKindZero: true` to accept it.
+ *   - `kind`: numeric `RENDER_KIND` code (1..9). `0` is not a `RENDER_KIND`
+ *     code and is always rejected (no legacy BOX alias exists).
  *   - `role`: string when present (any string, producers emit free-form
  *     roles such as `'background'`, `'glyph'`, `'backdrop-blur'`).
  *   - `rect` / `bounds`: `[x, y, w, h]` array (or typed view) or
@@ -82,8 +81,7 @@
  *   - `throwOnError` (default true): `validateSceneStrict` throws
  *     `RenderContractError`; `false` returns `{ ok: false, ... }` instead.
  *   - `allowedKinds`: array/Set of accepted numeric kinds, replacing the
- *     default `RENDER_KIND` values.
- *   - `allowLegacyKindZero` (default false): accept `kind: 0` as BOX.
+ *     default `RENDER_KIND` values (`0` is still always rejected).
  *   - `requireKind` (default true): require `kind` on every item.
  *   - `allowNegativeSizes` (default false): allow negative `rect`/`bounds`
  *     width/height (still fully finite).
@@ -113,7 +111,6 @@
 import { RENDER_KIND } from './instance-layout.mjs';
 
 const DEFAULT_ALLOWED_KINDS = Object.freeze(Object.values(RENDER_KIND));
-const LEGACY_KIND_BOX = 0;
 const DEFAULT_MIN_DETERMINANT = 1e-12;
 const ALPHA_TOLERANCE = 1e-6;
 const MAX_MESSAGE_ERRORS = 5;
@@ -426,8 +423,7 @@ function validateKind(item, index, nodeId, cfg, fail) {
     fail(index, nodeId, 'kind', 'kind must be an integer RENDER_KIND code', String(kind));
     return;
   }
-  if (cfg.allowedKinds.has(kind)) return;
-  if (kind === LEGACY_KIND_BOX && cfg.allowLegacyKindZero) return;
+  if (kind !== 0 && cfg.allowedKinds.has(kind)) return;
   fail(
     index, nodeId, 'kind',
     `kind ${kind} is not an accepted RENDER_KIND code (allowed: ${[...cfg.allowedKinds].sort((a, b) => a - b).join(', ')})`,
@@ -1183,7 +1179,6 @@ function resolveConfig(options) {
   const requireInvertible = optionBool(opts, 'requireInvertible', false, boolReport) || minDet.explicit;
   const cfg = {
     allowedKinds: resolveAllowedKinds(opts, kindsReport),
-    allowLegacyKindZero: optionBool(opts, 'allowLegacyKindZero', false, boolReport),
     requireKind: optionBool(opts, 'requireKind', true, boolReport),
     allowNegativeSizes: optionBool(opts, 'allowNegativeSizes', false, boolReport),
     requireInvertible,

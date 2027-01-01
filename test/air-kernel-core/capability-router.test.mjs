@@ -5,15 +5,17 @@
  * crates/audit-core/dist/audit_core.wasm export namespaces, mask validation
  * (reserved bit, unknown bits above bit 30, non-u32), retired ABI 1-4 profile
  * and options.abi rejection, exports-object reading, canUseCore / decide /
- * route across every namespace x bit combination, forced modes, table routing
- * with missing tables, hostile getter/proxy wrapping and fail-closed
- * construction errors.
+ * route across every namespace x bit combination, table routing with missing
+ * tables, fail-closed rejection of the removed legacy routing switches
+ * (mode legacy/auto, legacyTables, force/forceCore/forceLegacy), hostile
+ * getter/proxy wrapping and fail-closed construction errors.
  */
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
+import * as routerNs from '../../src/air-kernel-core/capability-router.mjs';
 import {
   CAPABILITY_ROUTER_ERROR,
   CORE_CAPABILITY_PROFILES,
@@ -28,8 +30,6 @@ import {
   CORE_NAMESPACE_CAP_V5,
   CORE_NAMESPACE_PREFIX,
   CORE_NAMESPACE_PREFIX_V5,
-  CORE_ROUTE,
-  CORE_ROUTER_MODE,
   canUseCore,
   capabilityForNamespace,
   createCapabilityRouter,
@@ -49,14 +49,25 @@ const FOUR_NS_MASK = CORE_CAP.LAYOUT | CORE_CAP.STYLE | CORE_CAP.RENDER | CORE_C
 
 const ALL_NAMESPACE_NAMES = ['layout', 'style', 'render', 'font', 'hit', 'svg', 'anim', 'arena'];
 
+const FINAL_ROUTER_KEYS = Object.freeze([
+  'abi',
+  'canUseCore',
+  'capabilities',
+  'coreTables',
+  'decide',
+  'describe',
+  'hasCoreTable',
+  'mode',
+  'route',
+  'routeKind',
+]);
+
 function tables() {
   const coreTables = {};
-  const legacyTables = {};
   for (const ns of CORE_NAMESPACES) {
     coreTables[ns] = { kind: `core-${ns}` };
-    legacyTables[ns] = { kind: `legacy-${ns}` };
   }
-  return { coreTables, legacyTables };
+  return coreTables;
 }
 
 function allTrueNamespaces() {
@@ -125,6 +136,8 @@ function revokedProxy() {
 // ---------------------------------------------------------------------------
 
 test('bits: ABI 5 capability bits, 8 namespace prefixes and known mask 0x7ffffffe are consistent', () => {
+  assert.equal('CORE_ROUTER_MODE' in routerNs, false, 'removed legacy router mode table stays deleted');
+  assert.equal('CORE_ROUTE' in routerNs, false, 'removed legacy route enum stays deleted');
   assert.equal(CORE_CAP.RESERVED, 1 << 0);
   assert.equal(CORE_CAP.LAYOUT, 1 << 1);
   assert.equal(CORE_CAP.STYLE, 1 << 2);
@@ -263,7 +276,7 @@ test('bits: capabilityForNamespace throws on unknown namespaces', () => {
 // Mask validation
 // ---------------------------------------------------------------------------
 
-test('validate: 0, legacy subset masks (0x7e/0xffe/0x1ffe/0x7ffe) and full ABI 5 mask are valid', () => {
+test('validate: 0, subset masks (0x7e/0xffe/0x1ffe/0x7ffe) and full ABI 5 mask are valid', () => {
   for (const mask of [0, 0x1e, 0x7e, 0xffe, 0x1ffe, 0x7ffe, FOUR_NS_MASK, FULL_MASK]) {
     assert.equal(validateCapabilities(mask), mask);
     assert.equal(validateCapabilities(mask, { abi: 5 }), mask);
@@ -426,10 +439,14 @@ test('canUseCore: bit matrix, unknown namespace denies, invalid mask throws', ()
 // ---------------------------------------------------------------------------
 
 test('router: construction from mask, exports and wrappers; frozen surface; abi defaults to 5', () => {
-  const byMask = createCapabilityRouter({ capabilities: FOUR_NS_MASK, ...tables() });
+  const byMask = createCapabilityRouter({ capabilities: FOUR_NS_MASK, coreTables: tables() });
   assert.equal(byMask.capabilities, FOUR_NS_MASK);
   assert.equal(byMask.abi, 5);
-  assert.equal(byMask.mode(), CORE_ROUTER_MODE.AUTO);
+  assert.equal(byMask.mode(), 'core');
+  assert.deepEqual(Object.keys(byMask).sort(), [...FINAL_ROUTER_KEYS].sort());
+  for (const removed of ['legacyTables', 'hasLegacyTable', 'force', 'forceCore', 'forceLegacy']) {
+    assert.equal(removed in byMask, false, `router must not expose removed legacy surface ${removed}`);
+  }
   assert.ok(Object.isFrozen(byMask));
   const expectedFour = allFalseNamespaces();
   for (const ns of ['layout', 'style', 'render', 'font']) expectedFour[ns] = true;
@@ -445,8 +462,9 @@ test('router: construction from mask, exports and wrappers; frozen surface; abi 
   const byMaskAlias = createCapabilityRouter({ mask: CORE_CAP.STYLE });
   assert.equal(byMaskAlias.capabilities, CORE_CAP.STYLE);
 
-  const explicitAbi5 = createCapabilityRouter({ capabilities: FULL_MASK, abi: 5 });
+  const explicitAbi5 = createCapabilityRouter({ capabilities: FULL_MASK, abi: 5, mode: 'core' });
   assert.equal(explicitAbi5.abi, 5);
+  assert.equal(explicitAbi5.mode(), 'core');
 });
 
 test('router: missing or invalid capabilities and retired abi fail construction', () => {
@@ -511,7 +529,7 @@ test('hostile getters: createCapabilityRouter wraps options-mode and abi getters
   );
 });
 
-test('hostile getters: createCapabilityRouter wraps table-value getters (o3)', () => {
+test('hostile getters: createCapabilityRouter wraps table-value and removed-switch getters (o3)', () => {
   assertRouterError(
     () => createCapabilityRouter({
       capabilities: FULL_MASK,
@@ -519,13 +537,28 @@ test('hostile getters: createCapabilityRouter wraps table-value getters (o3)', (
     }),
     CAPABILITY_ROUTER_ERROR.INVALID_TABLES,
   );
-  assertRouterError(
-    () => createCapabilityRouter({
-      capabilities: FULL_MASK,
-      legacyTables: throwingGetterObject({ style: true }),
-    }),
-    CAPABILITY_ROUTER_ERROR.INVALID_TABLES,
-  );
+  // Removed switches are rejected on presence before any nested value read,
+  // so a hostile nested getter inside them is never consulted.
+  for (const removedKey of ['legacyTables', 'force', 'forceCore', 'forceLegacy']) {
+    assertRouterError(
+      () => createCapabilityRouter({
+        capabilities: FULL_MASK,
+        [removedKey]: throwingGetterObject({ style: true }),
+      }),
+      removedKey === 'force' ? CAPABILITY_ROUTER_ERROR.INVALID_MODE : CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+    );
+    // A hostile getter on the options key itself still wraps with cause.
+    const hostileOptions = { capabilities: FULL_MASK };
+    Object.defineProperty(hostileOptions, removedKey, {
+      enumerable: true,
+      get() { throw new Error(`hostile getter ${removedKey}`); },
+    });
+    const wrapped = assertRouterCause(
+      () => createCapabilityRouter(hostileOptions),
+      removedKey === 'force' ? CAPABILITY_ROUTER_ERROR.INVALID_MODE : CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+    );
+    assert.match(wrapped.cause.message, new RegExp(`hostile getter ${removedKey}`));
+  }
 });
 
 test('hostile getters: createCapabilityRouter wraps force-value getters (o4)', () => {
@@ -605,17 +638,30 @@ test('decideRoute: non-plain-object options reject INVALID_OPTIONS (o5)', () => 
   assert.equal(decideRoute(FULL_MASK, 'layout').route, 'core');
   assert.equal(decideRoute(FULL_MASK, 'layout', {}).route, 'core');
   assert.equal(decideRoute(FULL_MASK, 'layout', Object.create(null)).route, 'core');
+  assert.equal(decideRoute(FULL_MASK, 'layout', { mode: 'core' }).route, 'core');
   const hostile = {};
   Object.defineProperty(hostile, 'mode', {
     enumerable: true,
     get() { throw new Error('hostile decideRoute mode'); },
   });
   assertRouterError(() => decideRoute(FULL_MASK, 'layout', hostile), CAPABILITY_ROUTER_ERROR.INVALID_MODE);
+  assertRouterError(() => decideRoute(FULL_MASK, 'layout', { mode: 'legacy' }), CAPABILITY_ROUTER_ERROR.INVALID_MODE);
+  assertRouterError(() => decideRoute(FULL_MASK, 'layout', { mode: 'auto' }), CAPABILITY_ROUTER_ERROR.INVALID_MODE);
+  assertRouterError(() => decideRoute(FULL_MASK, 'layout', { force: { layout: 'core' } }), CAPABILITY_ROUTER_ERROR.INVALID_MODE);
+  assertRouterError(() => decideRoute(FULL_MASK, 'layout', { legacyTables: { layout: {} } }), CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS);
 });
 
-test('router: invalid mode and force options fail construction', () => {
+test('router: invalid mode, removed force/legacyTables options fail construction', () => {
   assertRouterError(
     () => createCapabilityRouter({ capabilities: FULL_MASK, mode: 'sometimes' }),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+  );
+  assertRouterError(
+    () => createCapabilityRouter({ capabilities: FULL_MASK, mode: 'legacy' }),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+  );
+  assertRouterError(
+    () => createCapabilityRouter({ capabilities: FULL_MASK, mode: 'auto' }),
     CAPABILITY_ROUTER_ERROR.INVALID_MODE,
   );
   assertRouterError(
@@ -623,8 +669,12 @@ test('router: invalid mode and force options fail construction', () => {
     CAPABILITY_ROUTER_ERROR.INVALID_MODE,
   );
   assertRouterError(
+    () => createCapabilityRouter({ capabilities: FULL_MASK, mode: true }),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+  );
+  assertRouterError(
     () => createCapabilityRouter({ capabilities: FULL_MASK, force: { bogus: 'core' } }),
-    CAPABILITY_ROUTER_ERROR.UNKNOWN_NAMESPACE,
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
   );
   assertRouterError(
     () => createCapabilityRouter({ capabilities: FULL_MASK, force: { layout: 'maybe' } }),
@@ -632,6 +682,22 @@ test('router: invalid mode and force options fail construction', () => {
   );
   assertRouterError(
     () => createCapabilityRouter({ capabilities: FULL_MASK, force: ['layout'] }),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+  );
+  assertRouterError(
+    () => createCapabilityRouter({ capabilities: FULL_MASK, force: {} }),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+  );
+  assertRouterError(
+    () => createCapabilityRouter({ capabilities: FULL_MASK, forceCore: { layout: 'core' } }),
+    CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+  );
+  assertRouterError(
+    () => createCapabilityRouter({ capabilities: FULL_MASK, forceLegacy: { layout: 'legacy' } }),
+    CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+  );
+  assertRouterError(
+    () => createCapabilityRouter({ capabilities: FULL_MASK, legacyTables: {} }),
     CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
   );
   assertRouterError(
@@ -640,8 +706,16 @@ test('router: invalid mode and force options fail construction', () => {
   );
   assertRouterError(
     () => createCapabilityRouter({ capabilities: FULL_MASK, legacyTables: [] }),
-    CAPABILITY_ROUTER_ERROR.INVALID_TABLES,
+    CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
   );
+  // Explicit undefined opt-out for optional keys is still accepted.
+  const router = createCapabilityRouter({
+    capabilities: FULL_MASK,
+    mode: undefined,
+    legacyTables: undefined,
+    force: undefined,
+  });
+  assert.equal(router.mode(), 'core');
 });
 
 // ---------------------------------------------------------------------------
@@ -649,11 +723,11 @@ test('router: invalid mode and force options fail construction', () => {
 // ---------------------------------------------------------------------------
 
 test('route: full mask routes every namespace to its core table', () => {
-  const { coreTables, legacyTables } = tables();
-  const router = createCapabilityRouter({ capabilities: FULL_MASK, coreTables, legacyTables });
+  const coreTables = tables();
+  const router = createCapabilityRouter({ capabilities: FULL_MASK, coreTables });
   for (const ns of CORE_NAMESPACES) {
     assert.equal(router.canUseCore(ns), true);
-    assert.equal(router.routeKind(ns), CORE_ROUTE.CORE);
+    assert.equal(router.routeKind(ns), 'core');
     assert.equal(router.route(ns), coreTables[ns]);
     const d = router.decide(ns);
     assert.equal(d.route, 'core');
@@ -666,46 +740,62 @@ test('route: full mask routes every namespace to its core table', () => {
   }
 });
 
-test('route: zero mask routes every namespace to its legacy table', () => {
-  const { coreTables, legacyTables } = tables();
-  const router = createCapabilityRouter({ capabilities: 0, coreTables, legacyTables });
+test('route: zero mask denies every namespace (null route, no legacy table)', () => {
+  const coreTables = tables();
+  const router = createCapabilityRouter({ capabilities: 0, coreTables });
   for (const ns of CORE_NAMESPACES) {
     assert.equal(router.canUseCore(ns), false);
-    assert.equal(router.routeKind(ns), CORE_ROUTE.LEGACY);
-    assert.equal(router.route(ns), legacyTables[ns]);
+    assert.equal(router.routeKind(ns), null);
+    assert.equal(router.route(ns), null);
+    assert.equal(router.hasCoreTable(ns), true, 'core table registered but never routed when bit clear');
     assert.equal(router.decide(ns).reason, 'capability-bit-clear');
+    assert.equal(router.decide(ns).route, null);
     assert.equal(router.decide(ns).capabilitySet, false);
   }
+  // Registering a legacy table alongside is rejected fail-closed, never routed.
+  assertRouterError(
+    () => createCapabilityRouter({
+      capabilities: 0,
+      coreTables,
+      legacyTables: { layout: { kind: 'legacy-layout' } },
+    }),
+    CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+  );
 });
 
 test('route: partial mask routes per namespace independently', () => {
-  const { coreTables, legacyTables } = tables();
+  const coreTables = tables();
   const mask = CORE_CAP.LAYOUT | CORE_CAP.FONT | CORE_CAP.HIT_TEST;
-  const router = createCapabilityRouter({ capabilities: mask, coreTables, legacyTables });
+  const router = createCapabilityRouter({ capabilities: mask, coreTables });
   assert.equal(router.route('layout'), coreTables.layout);
   assert.equal(router.route('font'), coreTables.font);
   assert.equal(router.route('hit'), coreTables.hit);
-  assert.equal(router.route('style'), legacyTables.style);
-  assert.equal(router.route('render'), legacyTables.render);
-  assert.equal(router.route('svg'), legacyTables.svg);
-  assert.equal(router.route('arena'), legacyTables.arena);
-  assert.equal(router.routeKind('style'), 'legacy');
+  assert.equal(router.route('style'), null);
+  assert.equal(router.route('render'), null);
+  assert.equal(router.route('svg'), null);
+  assert.equal(router.route('arena'), null);
+  assert.equal(router.routeKind('style'), null);
   assert.equal(router.routeKind('font'), 'core');
 });
 
-test('route: missing tables resolve to null, never to the wrong side', () => {
+test('route: missing tables resolve to null; removed legacy table API is gone', () => {
   const router = createCapabilityRouter({ capabilities: FULL_MASK });
   for (const ns of CORE_NAMESPACES) {
     assert.equal(router.route(ns), null);
     assert.equal(router.hasCoreTable(ns), false);
-    assert.equal(router.hasLegacyTable(ns), false);
   }
-  const legacyOnly = createCapabilityRouter({
-    capabilities: 0,
-    legacyTables: { layout: { kind: 'legacy-layout' } },
-  });
-  assert.equal(legacyOnly.route('layout').kind, 'legacy-layout');
-  assert.equal(legacyOnly.route('font'), null);
+  assert.equal(typeof router.legacyTables, 'undefined');
+  assert.equal(typeof router.hasLegacyTable, 'undefined');
+  assert.equal(router.coreTables().layout, undefined);
+
+  // A legacy table cannot be registered; the constructor rejects it.
+  assertRouterError(
+    () => createCapabilityRouter({
+      capabilities: 0,
+      legacyTables: { layout: { kind: 'legacy-layout' } },
+    }),
+    CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+  );
 
   const coreOnly = createCapabilityRouter({
     capabilities: FULL_MASK,
@@ -717,97 +807,142 @@ test('route: missing tables resolve to null, never to the wrong side', () => {
   assert.equal(coreOnly.hasCoreTable('bogus'), false);
 });
 
-test('route: unknown namespace fails closed to legacy/null', () => {
-  const { coreTables, legacyTables } = tables();
-  const router = createCapabilityRouter({ capabilities: FULL_MASK, coreTables, legacyTables });
+test('route: unknown namespace fails closed to null', () => {
+  const coreTables = tables();
+  const router = createCapabilityRouter({ capabilities: FULL_MASK, coreTables });
   for (const ns of ['bogus', '', 'Layout', undefined, null, 42]) {
     assert.equal(router.canUseCore(ns), false);
-    assert.equal(router.routeKind(ns), 'legacy');
+    assert.equal(router.routeKind(ns), null);
     assert.equal(router.route(ns), null);
     const d = router.decide(ns);
     assert.equal(d.known, false);
+    assert.equal(d.route, null);
+    assert.equal(d.useCore, false);
     assert.equal(d.reason, 'unknown-namespace');
     assert.equal(d.capabilityBit, 0);
   }
 });
 
 // ---------------------------------------------------------------------------
-// Forced modes
+// Removed legacy routing modes (final-form rejection)
 // ---------------------------------------------------------------------------
 
-test('mode legacy: always routes legacy even with a full mask', () => {
-  const { coreTables, legacyTables } = tables();
-  const router = createCapabilityRouter({ capabilities: FULL_MASK, mode: 'legacy', coreTables, legacyTables });
-  for (const ns of CORE_NAMESPACES) {
-    assert.equal(router.route(ns), legacyTables[ns]);
-    assert.equal(router.canUseCore(ns), false);
-    assert.equal(router.decide(ns).reason, 'mode-legacy');
-    assert.equal(router.decide(ns).capabilitySet, true);
+test('mode legacy is rejected: full mask cannot be forced to a removed legacy table', () => {
+  const coreTables = tables();
+  assertRouterError(
+    () => createCapabilityRouter({ capabilities: FULL_MASK, mode: 'legacy', coreTables }),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+  );
+  assertRouterError(
+    () => createCapabilityRouter({
+      capabilities: FULL_MASK,
+      mode: 'legacy',
+      coreTables,
+      legacyTables: { layout: { kind: 'legacy-layout' } },
+    }),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+  );
+  assertRouterError(
+    () => createCapabilityRouter({ capabilities: FULL_MASK, mode: 'auto', coreTables }),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+  );
+  // The only accepted mode is the deterministic core mode (explicit or default).
+  for (const opts of [
+    { capabilities: FULL_MASK, coreTables },
+    { capabilities: FULL_MASK, mode: 'core', coreTables },
+    { capabilities: FULL_MASK, mode: null, coreTables },
+  ]) {
+    const router = createCapabilityRouter(opts);
+    assert.equal(router.mode(), 'core');
+    for (const ns of CORE_NAMESPACES) {
+      assert.equal(router.route(ns), coreTables[ns]);
+      assert.equal(router.canUseCore(ns), true);
+      assert.equal(router.decide(ns).reason, 'capability-bit-set');
+    }
   }
-  assert.equal(router.describe().namespaces.layout, true);
 });
 
 test('mode core: routes core only where the bit is set (fail-closed)', () => {
-  const { coreTables, legacyTables } = tables();
+  const coreTables = tables();
   const mask = CORE_CAP.STYLE;
-  const router = createCapabilityRouter({ capabilities: mask, mode: 'core', coreTables, legacyTables });
+  const router = createCapabilityRouter({ capabilities: mask, mode: 'core', coreTables });
+  assert.equal(router.mode(), 'core');
   assert.equal(router.route('style'), coreTables.style);
-  assert.equal(router.decide('style').reason, 'mode-core');
+  assert.equal(router.decide('style').reason, 'capability-bit-set');
   for (const ns of CORE_NAMESPACES) {
     if (ns === 'style') continue;
-    assert.equal(router.route(ns), legacyTables[ns], `${ns} must stay legacy when its bit is clear`);
+    assert.equal(router.route(ns), null, `${ns} must stay denied when its bit is clear`);
+    assert.equal(router.routeKind(ns), null);
     assert.equal(router.decide(ns).reason, 'capability-bit-clear');
   }
+  const defaultMode = createCapabilityRouter({ capabilities: mask, coreTables });
+  assert.equal(defaultMode.mode(), 'core');
+  assert.deepEqual(defaultMode.decide('style'), router.decide('style'));
+  assert.deepEqual(defaultMode.decide('layout'), router.decide('layout'));
 });
 
-test('force per-namespace: legacy forces stay legacy, core forces need the bit', () => {
-  const { coreTables, legacyTables } = tables();
-  const router = createCapabilityRouter({
-    capabilities: CORE_CAP.LAYOUT,
-    force: { layout: 'core', style: 'legacy', font: true },
-    coreTables,
-    legacyTables,
-  });
-  assert.equal(router.route('layout'), coreTables.layout);
-  assert.equal(router.decide('layout').reason, 'forced-core');
-  assert.equal(router.route('style'), legacyTables.style);
-  assert.equal(router.decide('style').reason, 'forced-legacy');
-  assert.equal(router.route('font'), legacyTables.font);
-  assert.equal(router.decide('font').reason, 'forced-core-capability-missing');
-  assert.equal(router.canUseCore('font'), false);
+test('force per-namespace options are rejected; capability bits alone decide', () => {
+  const coreTables = tables();
+  for (const force of [
+    { layout: 'core', style: 'legacy', font: true },
+    { render: false, layout: true },
+    { layout: 'legacy' },
+    { layout: 'core' },
+  ]) {
+    assertRouterError(
+      () => createCapabilityRouter({ capabilities: CORE_CAP.LAYOUT, force, coreTables }),
+      CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+    );
+  }
+  assertRouterError(
+    () => createCapabilityRouter({ capabilities: FULL_MASK, mode: 'core', force: { layout: 'legacy' }, coreTables }),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+  );
+  assertRouterError(
+    () => createCapabilityRouter({ capabilities: FULL_MASK, forceCore: { layout: 'core' }, coreTables }),
+    CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+  );
+  assertRouterError(
+    () => createCapabilityRouter({ capabilities: FULL_MASK, forceLegacy: { layout: 'legacy' }, coreTables }),
+    CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+  );
 
-  const boolForce = createCapabilityRouter({
-    capabilities: FULL_MASK,
-    force: { render: false, layout: true },
-    coreTables,
-    legacyTables,
-  });
-  assert.equal(boolForce.route('render'), legacyTables.render);
-  assert.equal(boolForce.route('layout'), coreTables.layout);
-
-  const layered = createCapabilityRouter({
-    capabilities: FULL_MASK,
-    mode: 'core',
-    force: { layout: 'legacy' },
-    coreTables,
-    legacyTables,
-  });
-  assert.equal(layered.route('layout'), legacyTables.layout);
-  assert.equal(layered.route('style'), coreTables.style);
+  const strict = createCapabilityRouter({ capabilities: CORE_CAP.LAYOUT | CORE_CAP.FONT, coreTables });
+  assert.equal(strict.route('layout'), coreTables.layout);
+  assert.equal(strict.decide('layout').reason, 'capability-bit-set');
+  assert.equal(strict.route('font'), coreTables.font);
+  assert.equal(strict.route('style'), null);
+  assert.equal(strict.decide('style').reason, 'capability-bit-clear');
+  assert.equal(strict.canUseCore('style'), false);
 });
 
-test('force: mode legacy still honors forced core when the bit is set', () => {
-  const { coreTables, legacyTables } = tables();
-  const router = createCapabilityRouter({
-    capabilities: CORE_CAP.RENDER,
-    mode: 'legacy',
-    force: { render: 'core' },
-    coreTables,
-    legacyTables,
-  });
+test('mode core + removed force options fail closed: no override can revive a clear bit', () => {
+  const coreTables = tables();
+  assertRouterError(
+    () => createCapabilityRouter({
+      capabilities: CORE_CAP.RENDER,
+      mode: 'legacy',
+      force: { render: 'core' },
+      coreTables,
+      legacyTables: { render: { kind: 'legacy-render' } },
+    }),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+  );
+  assertRouterError(
+    () => createCapabilityRouter({
+      capabilities: CORE_CAP.RENDER,
+      mode: 'core',
+      force: { render: 'core' },
+      coreTables,
+    }),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+  );
+  const router = createCapabilityRouter({ capabilities: CORE_CAP.RENDER, coreTables });
   assert.equal(router.route('render'), coreTables.render);
-  assert.equal(router.decide('render').reason, 'forced-core');
-  assert.equal(router.decide('layout').reason, 'mode-legacy');
+  assert.equal(router.decide('render').reason, 'capability-bit-set');
+  assert.equal(router.route('layout'), null);
+  assert.equal(router.decide('layout').reason, 'capability-bit-clear');
+  assert.equal(router.decide('layout').capabilitySet, false);
 });
 
 // ---------------------------------------------------------------------------
@@ -816,31 +951,36 @@ test('force: mode legacy still honors forced core when the bit is set', () => {
 
 test('decideRoute: one-shot decisions match router decisions', () => {
   assert.equal(decideRoute(FULL_MASK, 'layout').route, 'core');
-  assert.equal(decideRoute(0, 'layout').route, 'legacy');
+  assert.equal(decideRoute(0, 'layout').route, null);
+  assert.equal(decideRoute(0, 'layout').useCore, false);
   assert.equal(decideRoute(CORE_CAP.FONT, 'font').useCore, true);
   assert.equal(decideRoute(CORE_CAP.ARENA_HANDOFF, 'arena').useCore, true);
   assert.equal(decideRoute(FULL_MASK, 'bogus').reason, 'unknown-namespace');
-  assert.equal(decideRoute(FULL_MASK, 'style', { mode: 'legacy' }).reason, 'mode-legacy');
-  assert.equal(decideRoute(0, 'style', { force: { style: 'core' } }).reason, 'forced-core-capability-missing');
+  assert.equal(decideRoute(FULL_MASK, 'bogus').route, null);
+  assert.equal(decideRoute(FULL_MASK, 'style', { mode: 'core' }).route, 'core');
+  assertRouterError(() => decideRoute(FULL_MASK, 'style', { mode: 'legacy' }), CAPABILITY_ROUTER_ERROR.INVALID_MODE);
+  assertRouterError(() => decideRoute(FULL_MASK, 'style', { mode: 'auto' }), CAPABILITY_ROUTER_ERROR.INVALID_MODE);
+  assertRouterError(() => decideRoute(0, 'style', { force: { style: 'core' } }), CAPABILITY_ROUTER_ERROR.INVALID_MODE);
+  assertRouterError(() => decideRoute(FULL_MASK, 'style', { legacyTables: { style: {} } }), CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS);
+  assert.equal(decideRoute(0, 'style').reason, 'capability-bit-clear');
   assertRouterError(() => decideRoute(-1, 'layout'), CAPABILITY_ROUTER_ERROR.INVALID_CAPABILITIES);
   assertRouterError(() => decideRoute(0x7e, 'layout', { abi: 1 }), CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS);
 });
 
 test('determinism: repeated calls agree and inputs are not mutated', () => {
-  const { coreTables, legacyTables } = tables();
-  const options = { capabilities: CORE_CAP.LAYOUT | CORE_CAP.RENDER, coreTables, legacyTables };
+  const coreTables = tables();
+  const options = { capabilities: CORE_CAP.LAYOUT | CORE_CAP.RENDER, coreTables };
   const router = createCapabilityRouter(options);
   const first = router.decide('layout');
   for (let i = 0; i < 5; i += 1) {
     assert.deepEqual(router.decide('layout'), first);
     assert.equal(router.route('render'), coreTables.render);
-    assert.equal(router.route('font'), legacyTables.font);
+    assert.equal(router.route('font'), null);
   }
   assert.deepEqual(Object.keys(coreTables).sort(), [...CORE_NAMESPACES].sort());
-  assert.deepEqual(Object.keys(legacyTables).sort(), [...CORE_NAMESPACES].sort());
   assert.equal(options.capabilities, CORE_CAP.LAYOUT | CORE_CAP.RENDER);
   assert.ok(Object.isFrozen(router.coreTables()));
-  assert.ok(Object.isFrozen(router.legacyTables()));
+  assert.equal('legacyTables' in router, false);
 });
 
 test('exports-object router: artifacts without air_core_capabilities deny core use on read', () => {
@@ -852,11 +992,11 @@ test('exports-object router: artifacts without air_core_capabilities deny core u
     air_core_abi_version: () => 5,
     air_core_capabilities: () => CORE_CAP.LAYOUT | CORE_CAP.STYLE,
   };
-  const router = createCapabilityRouter({ exports: fakeCore, ...tables() });
+  const router = createCapabilityRouter({ exports: fakeCore, coreTables: tables() });
   assert.equal(router.routeKind('layout'), 'core');
   assert.equal(router.routeKind('style'), 'core');
-  assert.equal(router.routeKind('render'), 'legacy');
-  assert.equal(router.routeKind('font'), 'legacy');
-  assert.equal(router.routeKind('hit'), 'legacy');
-  assert.equal(router.routeKind('arena'), 'legacy');
+  assert.equal(router.routeKind('render'), null);
+  assert.equal(router.routeKind('font'), null);
+  assert.equal(router.routeKind('hit'), null);
+  assert.equal(router.routeKind('arena'), null);
 });

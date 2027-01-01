@@ -356,8 +356,12 @@ test('KT13 ABI5: dist probe exports abi 5 + capabilities 0x7ffffffe and routes a
   const router = createCapabilityRouter({
     exports: REAL_EXPORTS,
     coreTables: Object.fromEntries(CORE_NAMESPACES_V5.map((ns) => [ns, { side: 'core', ns }])),
-    legacyTables: Object.fromEntries(CORE_NAMESPACES_V5.map((ns) => [ns, { side: 'legacy', ns }])),
   });
+  assert.deepEqual(Object.keys(router).sort(), ['abi', 'canUseCore', 'capabilities', 'coreTables', 'decide', 'describe', 'hasCoreTable', 'mode', 'route', 'routeKind']);
+  for (const removed of ['routeLegacy', 'legacyTables', 'hasLegacyTable', 'forceLegacy']) {
+    assert.equal(removed in router, false, `router must not expose ${removed}`);
+  }
+  assert.equal(router.mode(), 'core');
   assert.equal(router.abi, 5);
   assert.equal(router.capabilities, 0x7ffffffe);
   for (const ns of CORE_NAMESPACES_V5) {
@@ -370,6 +374,22 @@ test('KT13 ABI5: dist probe exports abi 5 + capabilities 0x7ffffffe and routes a
     assert.equal(decision.reason, 'capability-bit-set', ns);
     assert.deepEqual(router.route(ns), { side: 'core', ns }, ns);
   }
+  // Final-form fail-closed: removed legacy options/route modes never silently activate.
+  assertCapabilityError(
+    () => createCapabilityRouter({ exports: REAL_EXPORTS, mode: 'legacy' }),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+    'explicit legacy mode is rejected',
+  );
+  assertCapabilityError(
+    () => createCapabilityRouter({ exports: REAL_EXPORTS, mode: 'auto' }),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+    'removed auto dual-routing mode is rejected',
+  );
+  assertCapabilityError(
+    () => createCapabilityRouter({ exports: REAL_EXPORTS, force: { style: 'legacy' } }),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+    'legacy force is rejected',
+  );
   const described = describeCapabilities(mask);
   assert.equal(described.abi, 5);
   assert.equal(described.anyNamespace, true);
@@ -379,35 +399,57 @@ test('KT13 ABI5: dist probe exports abi 5 + capabilities 0x7ffffffe and routes a
 });
 
 test('KT13 ABI5: wrong-capability masks route only the advertised namespaces and fail closed on unknown bits', () => {
-  // Drop the style + anim bits from the live probe: those namespaces must
-  // fall back to legacy while the remaining six stay on core.
+  // Drop the style + anim bits from the live probe: those namespaces are
+  // denied (route null / routeKind null) while the remaining six stay on core.
   const mask = 0x7ffffffe & ~CORE_CAP_V5.STYLE & ~CORE_CAP_V5.ANIM;
   const exportsWithout = wrapExports({ air_core_capabilities: () => mask });
   const router = createCapabilityRouter({
     exports: exportsWithout,
     coreTables: { style: 'core-style', anim: 'core-anim', layout: 'core-layout' },
-    legacyTables: { style: 'legacy-style', anim: 'legacy-anim', layout: 'legacy-layout' },
   });
   assert.equal(router.capabilities, mask);
-  assert.equal(router.route('style'), 'legacy-style');
-  assert.equal(router.route('anim'), 'legacy-anim');
+  assert.equal(router.mode(), 'core');
+  assert.equal(router.route('style'), null, 'denied namespace resolves null, no legacy table');
+  assert.equal(router.route('anim'), null, 'denied namespace resolves null, no legacy table');
   assert.equal(router.route('layout'), 'core-layout');
   assert.equal(router.canUseCore('style'), false);
   assert.equal(router.canUseCore('anim'), false);
+  assert.equal(router.routeKind('style'), null);
+  assert.equal(router.routeKind('anim'), null);
+  assert.equal(router.routeKind('layout'), 'core');
   assert.equal(router.decide('style').reason, 'capability-bit-clear');
   assert.equal(router.decide('anim').reason, 'capability-bit-clear');
   assert.equal(router.decide('style').capabilitySet, false);
-  assert.equal(router.route('font'), null, 'unregistered side returns null, never the wrong table');
+  assert.equal(router.decide('style').route, null);
+  assert.equal(router.route('font'), null, 'unregistered namespace returns null');
 
-  // Forced core still requires the capability bit (never invents a namespace).
-  const forced = createCapabilityRouter({
-    exports: exportsWithout,
-    force: { style: 'core' },
-    coreTables: { style: 'core-style' },
-    legacyTables: { style: 'legacy-style' },
-  });
-  assert.equal(forced.decide('style').reason, 'forced-core-capability-missing');
-  assert.equal(forced.route('style'), 'legacy-style');
+  // Caller-supplied legacy/force options fail closed and never route or alter decisions.
+  assertCapabilityError(
+    () => createCapabilityRouter({ exports: exportsWithout, legacyTables: { style: 'legacy-style' } }),
+    CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+    'legacyTables option is rejected fail-closed',
+  );
+  assertCapabilityError(
+    () => createCapabilityRouter({ exports: exportsWithout, force: { style: 'core' } }),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+    'force override option is rejected fail-closed',
+  );
+  assertCapabilityError(
+    () => createCapabilityRouter({ exports: exportsWithout, forceCore: { style: 'core' } }),
+    CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+    'forceCore option is rejected fail-closed',
+  );
+  assertCapabilityError(
+    () => createCapabilityRouter({ exports: exportsWithout, forceLegacy: { style: 'core' } }),
+    CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+    'forceLegacy option is rejected fail-closed',
+  );
+  assertCapabilityError(
+    () => createCapabilityRouter({ exports: REAL_EXPORTS, force: { style: 'core' } }),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+    'force cannot invent a namespace even with full mask',
+  );
+  assert.equal(router.canUseCore('style'), false, 'failed force attempt must not change router behavior');
 
   // Unknown namespace denies without throwing; invalid masks throw typed.
   const live = createCapabilityRouter({ exports: REAL_EXPORTS });
@@ -1170,8 +1212,13 @@ test('KT13 wrong-cap rejection: missing namespace bits fail closed in style, ani
   assert.equal(canUseCore(noStyleCore.capabilities, 'layout'), true);
   assert.throws(
     () => createCapabilityRouter({ exports: noStyleCore.exports, abi: 5, force: { bogus: true } }),
-    (err) => err instanceof CapabilityRouterError && err.code === CAPABILITY_ROUTER_ERROR.UNKNOWN_NAMESPACE,
-    'router force unknown namespace',
+    (err) => err instanceof CapabilityRouterError && err.code === CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+    'router force switch is rejected fail-closed',
+  );
+  assert.throws(
+    () => createCapabilityRouter({ exports: noStyleCore.exports, abi: 5, legacyTables: { style: {} } }),
+    (err) => err instanceof CapabilityRouterError && err.code === CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+    'router legacyTables option is rejected fail-closed',
   );
 });
 

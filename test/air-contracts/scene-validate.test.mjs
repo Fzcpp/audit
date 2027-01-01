@@ -236,7 +236,7 @@ test('color channel NaN and alpha > 1 fail (no silent clamp)', () => {
   assert.equal(rangeErr.errors[0].field, 'color.r');
 });
 
-test('missing, NaN, string or unknown kind fail; legacy 0 needs explicit opt-in', () => {
+test('missing, NaN, string or unknown kind fail; legacy 0 is rejected under every option', () => {
   const cases = [
     [{ kind: undefined }, 'undefined'],
     [{ kind: NaN }, 'NaN'],
@@ -252,7 +252,28 @@ test('missing, NaN, string or unknown kind fail; legacy 0 needs explicit opt-in'
     assert.equal(err.errors[0].field, 'kind');
     assert.equal(err.errors[0].index, 0);
   }
-  assert.equal(validateSceneStrict([validItem({ kind: 0 })], { allowLegacyKindZero: true }).ok, true);
+  // Removed allowLegacyKindZero switch: the option is ignored and kind 0 never passes.
+  for (const opts of [
+    { allowLegacyKindZero: true },
+    { allowLegacyKindZero: false },
+    { allowLegacyKindZero: 'yes' },
+    { allowedKinds: [0, RENDER_KIND.BOX] },
+    { allowedKinds: new Set([0]) },
+    { allowedKinds: [0], allowLegacyKindZero: true },
+    { requireKind: false, allowLegacyKindZero: true },
+  ]) {
+    const err = catchError(() => validateSceneStrict([validItem({ kind: 0 })], opts));
+    assert.ok(err instanceof RenderContractError, `kind 0 must be rejected under ${JSON.stringify(opts)}`);
+    assert.equal(err.errors.length, 1);
+    assert.equal(err.errors[0].field, 'kind');
+    assert.equal(err.errors[0].index, 0);
+    assert.equal(err.errors[0].nodeId, 42);
+    assert.equal(err.errors[0].valueSummary, '0');
+    assert.match(err.errors[0].reason, /kind 0 is not an accepted RENDER_KIND code/);
+  }
+  const collected = collectSceneContractErrors([validItem({ kind: 0 })], { allowLegacyKindZero: true });
+  assert.equal(collected.ok, false);
+  assert.equal(collected.errors[0].field, 'kind');
   assert.equal(validateSceneStrict([validItem({ kind: undefined })], { requireKind: false }).ok, true);
   // Custom allowedKinds replaces the default RENDER_KIND set.
   assert.equal(validateSceneStrict([validItem({ kind: 77 })], { allowedKinds: [77] }).ok, true);
