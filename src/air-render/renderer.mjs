@@ -693,25 +693,34 @@ const PLAN_CANONICALIZATION_KEYS = Object.freeze([
   'borderColors',
 ]);
 
+const hasOwn = Object.prototype.hasOwnProperty;
+
 function planItemHasCanonicalizationCarrier(item) {
-  for (let i = 0; i < PLAN_CANONICALIZATION_KEYS.length; i += 1) {
-    if (Object.prototype.hasOwnProperty.call(item, PLAN_CANONICALIZATION_KEYS[i])) return true;
+  const keys = PLAN_CANONICALIZATION_KEYS;
+  for (let i = 0; i < keys.length; i += 1) {
+    if (hasOwn.call(item, keys[i])) return true;
   }
   // These three are also read by direct (prototype-inclusive) property
   // access in the predicates below.
   if ('shadow' in item || 'textGradient' in item || 'gradient' in item) return true;
   const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
   if (inner) {
-    for (let i = 0; i < PLAN_CANONICALIZATION_KEYS.length; i += 1) {
-      if (PLAN_CANONICALIZATION_KEYS[i] in inner) return true;
+    for (let i = 0; i < keys.length; i += 1) {
+      if (keys[i] in inner) return true;
     }
   }
   return false;
 }
 
 function pickItemField(item, inner, key) {
-  if (Object.prototype.hasOwnProperty.call(item, key) && item[key] !== undefined) return item[key];
-  if (inner && Object.prototype.hasOwnProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
+  if (hasOwn.call(item, key)) {
+    const v = item[key];
+    if (v !== undefined) return v;
+  }
+  if (inner !== null && hasOwn.call(inner, key)) {
+    const v = inner[key];
+    if (v !== undefined) return v;
+  }
   return undefined;
 }
 
@@ -812,35 +821,42 @@ function planItemHasNonUniformBorderWidths(item) {
     const innerHas = inner !== null && (('borderWidths' in inner) || ('borderWidthTop' in inner) || ('borderWidthRight' in inner)
       || ('borderWidthBottom' in inner) || ('borderWidthLeft' in inner));
     if (!outerHas && !innerHas) return false;
-    const pick = (key) => pickItemField(item, inner, key);
-    const clampSide = (raw) => Math.max(0, finiteNumber(raw, 0));
-    let widths = null;
-    const rawWidths = pick('borderWidths');
+    let t = -1;
+    let r = -1;
+    let b = -1;
+    let l = -1;
+    let haveWidths = false;
+    const rawWidths = pickItemField(item, inner, 'borderWidths');
     if (Array.isArray(rawWidths) || ArrayBuffer.isView(rawWidths)) {
-      widths = [0, 1, 2, 3].map((i) => clampSide(rawWidths[i]));
+      t = Math.max(0, finiteNumber(rawWidths[0], 0));
+      r = Math.max(0, finiteNumber(rawWidths[1], 0));
+      b = Math.max(0, finiteNumber(rawWidths[2], 0));
+      l = Math.max(0, finiteNumber(rawWidths[3], 0));
+      haveWidths = true;
     } else if (typeof rawWidths === 'number' && Number.isFinite(rawWidths)) {
-      const v = clampSide(rawWidths);
-      widths = [v, v, v, v];
+      t = Math.max(0, finiteNumber(rawWidths, 0));
+      r = t;
+      b = t;
+      l = t;
+      haveWidths = true;
     }
-    if (widths === null) {
-      const longhands = [pick('borderWidthTop'), pick('borderWidthRight'), pick('borderWidthBottom'), pick('borderWidthLeft')];
-      if (longhands.some((v) => v !== undefined)) {
-        widths = [
-          clampSide(longhands[0]),
-          clampSide(longhands[1]),
-          clampSide(longhands[2]),
-          clampSide(longhands[3]),
-        ];
-      }
+    if (!haveWidths) {
+      const top = pickItemField(item, inner, 'borderWidthTop');
+      const right = pickItemField(item, inner, 'borderWidthRight');
+      const bottom = pickItemField(item, inner, 'borderWidthBottom');
+      const left = pickItemField(item, inner, 'borderWidthLeft');
+      if (top === undefined && right === undefined && bottom === undefined && left === undefined) return false;
+      t = Math.max(0, finiteNumber(top, 0));
+      r = Math.max(0, finiteNumber(right, 0));
+      b = Math.max(0, finiteNumber(bottom, 0));
+      l = Math.max(0, finiteNumber(left, 0));
     }
-    if (widths === null) return false;
-    const [t, r, b, l] = widths;
     if (t === r && r === b && b === l) return false;
     if (!(t > 0) && !(r > 0) && !(b > 0) && !(l > 0)) return false;
 
-    let kindRaw = pick('kind');
+    let kindRaw = pickItemField(item, inner, 'kind');
     if (kindRaw === undefined) {
-      const params = pick('aParams');
+      const params = pickItemField(item, inner, 'aParams');
       kindRaw = params ? params[0] : undefined;
     }
     const kind = kindRaw !== undefined ? Math.round(finiteNumber(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
@@ -848,11 +864,11 @@ function planItemHasNonUniformBorderWidths(item) {
       && kind !== RENDER_KIND.LINEAR_GRAD && kind !== RENDER_KIND.RADIAL_GRAD
       && kind !== CONIC_GRAD_KIND) return false;
 
-    const role = pick('role');
+    const role = pickItemField(item, inner, 'role');
     if (role === 'form-control' || role === 'outline' || role === 'per-side-border') return false;
-    let flagsRaw = pick('flags');
+    let flagsRaw = pickItemField(item, inner, 'flags');
     if (flagsRaw === undefined) {
-      const params = pick('aParams');
+      const params = pickItemField(item, inner, 'aParams');
       flagsRaw = params ? params[3] : 0;
     }
     if (flagsRaw !== null && flagsRaw !== undefined && (typeof flagsRaw === 'object' || typeof flagsRaw === 'function')) return false;
@@ -860,15 +876,15 @@ function planItemHasNonUniformBorderWidths(item) {
     const guardMask = INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW
       | INSTANCE_FLAGS.OUTLINE | INSTANCE_FLAGS.FORM_CONTROL;
     if ((flags & guardMask) !== 0) return false;
-    if (pick('outerShadow') === true || pick('insetShadow') === true) return false;
-    const shadowObj = pick('shadow');
+    if (pickItemField(item, inner, 'outerShadow') === true || pickItemField(item, inner, 'insetShadow') === true) return false;
+    const shadowObj = pickItemField(item, inner, 'shadow');
     if (shadowObj && typeof shadowObj === 'object') return false;
-    if (pick('boxShadow') !== undefined || pick('boxShadows') !== undefined) return false;
-    if (pick('outline') !== undefined || pick('outlines') !== undefined) return false;
-    if (pick('formControl') !== undefined) return false;
+    if (pickItemField(item, inner, 'boxShadow') !== undefined || pickItemField(item, inner, 'boxShadows') !== undefined) return false;
+    if (pickItemField(item, inner, 'outline') !== undefined || pickItemField(item, inner, 'outlines') !== undefined) return false;
+    if (pickItemField(item, inner, 'formControl') !== undefined) return false;
 
-    const posSizeRaw = pick('aPosSize');
-    const rectRaw = pick('rect');
+    const posSizeRaw = pickItemField(item, inner, 'aPosSize');
+    const rectRaw = pickItemField(item, inner, 'rect');
     let rw = 0;
     let rh = 0;
     if (posSizeRaw) {
@@ -883,10 +899,10 @@ function planItemHasNonUniformBorderWidths(item) {
       rw = finiteNumber(rectRaw.w !== undefined ? rectRaw.w : rectRaw.width, 0);
       rh = finiteNumber(rectRaw.h !== undefined ? rectRaw.h : rectRaw.height, 0);
     } else {
-      const wRaw = pick('w');
-      const hRaw = pick('h');
-      rw = finiteNumber(wRaw !== undefined ? wRaw : pick('width'), 0);
-      rh = finiteNumber(hRaw !== undefined ? hRaw : pick('height'), 0);
+      const wRaw = pickItemField(item, inner, 'w');
+      const hRaw = pickItemField(item, inner, 'h');
+      rw = finiteNumber(wRaw !== undefined ? wRaw : pickItemField(item, inner, 'width'), 0);
+      rh = finiteNumber(hRaw !== undefined ? hRaw : pickItemField(item, inner, 'height'), 0);
     }
     return rw > 0 && rh > 0;
   } catch (_e) {
