@@ -202,8 +202,10 @@ test('m604 background layers accept conic and expand too', () => {
 test(
   'm604 background layers accept calc stops (kernel gap: bg layer decoder mis-reads calc stop words)',
   {
-    todo: 'kernel parse_background_image_layers decoder reads the wrong stop word offsets for calc gradient stop lengths '
-      + '(single calc layer fails structural check, multi-layer throws DataView OOB); parseGradient covers calc stops',
+    todo: 'src/air-style/value-core-adapter.mjs parseBackgroundImageLayers passes gradBase + stopWord into '
+      + 'decodeGradientStopLength on a DataView already offset by gradBase (double offset): a single calc-stop layer '
+      + 'fails the structural check and a calc stop in layer 2+ throws DataView OOB; the Rust kernel emits calc stops '
+      + 'correctly (parseGradient covers them), so the fix belongs in the adapter decoder',
   },
   () => {
     const layers = parseBackgroundImageLayers('conic-gradient(red, blue), linear-gradient(red calc(50% - 10px), blue)');
@@ -324,7 +326,7 @@ test('m604 parseTransformOrigin forms via kernel computed box', () => {
 
 test(
   'm604 keyframes capture prerequisites (kernel gap: keyframes live on the host sidecar)',
-  { todo: 'style kernel has no keyframe frame storage or setKeyframes/getKeyframes; the host owns keyframes via options.keyframesOf / getKeyframes' },
+  { todo: 'kernel style resolver intentionally exposes no keyframe frame storage or setKeyframes/getKeyframes (kernel-resolver.mjs); the host owns keyframes via options.keyframesOf / getKeyframes' },
   () => {
     const harness = createKernelTestHarness([]);
     try {
