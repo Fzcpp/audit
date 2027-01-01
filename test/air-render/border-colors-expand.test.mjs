@@ -167,6 +167,25 @@ test('M584 stripPerSideBorders clears borderColors on the fill to prevent re-exp
   assert.equal(expandShadowSpecs(fill).length, 1, 'fill is a plain fill through the combined path');
 });
 
+test('M584 strip colors follow the borderColor opacity convention: declared alpha carried, opacity not re-applied', () => {
+  const spec = boxSpec({
+    opacity: 0.5,
+    borderColors: [DIM, DIM, DIM, DIM].map((c, i) => (i === 0 ? GOLD : c)),
+  });
+  const out = expandPerSideBorderSpecs(spec);
+  assert.equal(out.length, 5);
+  const strips = out.slice(1);
+  for (const s of strips) {
+    assert.equal(s.opacity, undefined, 'strip drops opacity');
+  }
+  const gold = strips.find((s) => Math.abs(s.color[3] - 1) < 1e-9);
+  assert.ok(gold, 'gold strip present');
+  closeArray(gold.color, GOLD_RGBA, 'gold alpha stays 1 (opacity not multiplied into strip color)');
+  const dim = strips.find((s) => Math.abs(s.color[3] - DIM_RGBA[3]) < 1e-9);
+  assert.ok(dim, 'dim strip present');
+  closeArray(dim.color, DIM_RGBA, 'declared dim alpha carried verbatim, matching uniform borderColor convention');
+});
+
 function buildPlanFor(declarations, layout = { x: 10, y: 20, width: 100, height: 40 }) {
   const root = {
     nodeType: 1, nodeId: 1, tagName: 'DIV', parentNode: null, childNodes: [],
