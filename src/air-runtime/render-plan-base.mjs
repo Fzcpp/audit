@@ -192,7 +192,7 @@ export function normalizeRect(raw) {
 
 
 export function normalizeSides4(value, fallback) {
-  if (value === undefined || value === null) return fallback.slice();
+  if (value === undefined || value === null) return [fallback[0], fallback[1], fallback[2], fallback[3]];
   if (typeof value === 'number') {
     const v = finiteOr(value, fallback[0]);
     return [v, v, v, v];
@@ -211,7 +211,7 @@ export function normalizeSides4(value, fallback) {
       return [a, a, a, a];
     }
   }
-  return fallback.slice();
+  return [fallback[0], fallback[1], fallback[2], fallback[3]];
 }
 
 
@@ -240,7 +240,7 @@ export function normalizeRadius(value) {
       return [a, a, a, a];
     }
   }
-  return ZERO4.slice();
+  return [0, 0, 0, 0];
 }
 
 
@@ -277,7 +277,17 @@ export function normalizeMatrix(raw, boxWidth, boxHeight, depth = 0) {
       vals = raw;
     } else if (typeof raw === 'string') {
       const match = MATRIX_STRING_RE.exec(raw.trim());
-      if (match) vals = match[1].split(',').map((s) => Number(s.trim()));
+      if (match) {
+        const parts = match[1].split(',');
+        if (parts.length !== 6) return null;
+        const out = [0, 0, 0, 0, 0, 0];
+        for (let i = 0; i < 6; i++) {
+          const v = Number(parts[i].trim());
+          if (!Number.isFinite(v)) return null;
+          out[i] = v;
+        }
+        return out;
+      }
     } else if (typeof raw === 'object') {
       if (raw.matrix !== undefined) return normalizeMatrix(raw.matrix, boxWidth, boxHeight, depth + 1);
       vals = [raw.a !== undefined ? raw.a : raw[0], raw.b !== undefined ? raw.b : raw[1], raw.c !== undefined ? raw.c : raw[2], raw.d !== undefined ? raw.d : raw[3], raw.tx !== undefined ? raw.tx : (raw.e !== undefined ? raw.e : raw[4]), raw.ty !== undefined ? raw.ty : (raw.f !== undefined ? raw.f : raw[5])];
@@ -375,8 +385,8 @@ export function resolveSideRef(sideTables, kind, ref) {
   if (typeof ref !== 'number' || !Number.isFinite(ref) || ref < 0 || ref === AUX_NONE) return null;
   if (!sideTables) return null;
   const keys = typeof kind === 'string' && SIDE_REF_KEYS[kind] !== undefined ? SIDE_REF_KEYS[kind] : SIDE_REF_KEYS.transform;
-  for (const key of keys) {
-    const table = sideTables[key];
+  for (let ki = 0; ki < keys.length; ki++) {
+    const table = sideTables[keys[ki]];
     if (table === undefined || table === null) continue;
     if (typeof table === 'function') {
       const value = table(ref);
