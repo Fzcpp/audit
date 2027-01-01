@@ -4,11 +4,11 @@
 // insets staged through `air_render_set_clip_refbox`, compared against the
 // JS clip-path oracle (`air-assembly/clip-path.mjs` `parseBasicClipPath` +
 // `resolveClipPathForBox`) and `ClipShapeTableBuilder`.
-// Skips unless `out/abi-v8/audit_render_plan_kernel.wasm` is built.
+// Runs against the committed unified core `crates/audit-core/dist/audit_core.wasm`
+// (ABI 5, which links abi-v2..abi-v13 including the abi-v8 clip slice).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
+import { readFileSync } from 'node:fs';
 
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import {
@@ -17,21 +17,16 @@ import {
 } from '../../src/air-assembly/clip-path.mjs';
 import { ClipShapeTableBuilder } from '../../src/air-render/batch.mjs';
 import {
-  REPO_ROOT,
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
+import {
+  WASM_PATH,
   SceneBuilder,
   f32Bits,
   runKernelTables,
 } from './helpers.mjs';
-
-const ABI_V8_WASM_PATH = process.env.AUDIT_RENDER_ABI_V8_WASM
-  || path.join(REPO_ROOT, 'out', 'abi-v8', 'audit_render_plan_kernel.wasm');
-const ABI_V8_SKIP = existsSync(ABI_V8_WASM_PATH)
-  ? false
-  : `abi-v8 wasm not built at ${ABI_V8_WASM_PATH} (cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v8 --manifest-path crates/audit-render-plan-kernel/Cargo.toml, then copy to out/abi-v8/audit_render_plan_kernel.wasm)`;
-
-function abiV8Test(name, fn) {
-  test(name, { skip: ABI_V8_SKIP }, fn);
-}
 
 const STATUS_OK = 0;
 const STATUS_PROTOCOL_ERROR = 2;
@@ -42,7 +37,7 @@ const FEATURE_CLIP_SHAPE_TABLE = 4;
 let kernelPromise = null;
 function abiV8Kernel() {
   if (!kernelPromise) {
-    const bytes = readFileSync(ABI_V8_WASM_PATH);
+    const bytes = readFileSync(WASM_PATH);
     const module = new WebAssembly.Module(bytes);
     kernelPromise = {
       bytes,
@@ -54,6 +49,18 @@ function abiV8Kernel() {
   }
   return kernelPromise;
 }
+
+let priorValueCoreProvider = null;
+test.before(() => {
+  const kernel = abiV8Kernel();
+  priorValueCoreProvider = getValueCoreAdapterProvider();
+  setValueCoreAdapterProvider(
+    createValueCoreAdapter({ exports: kernel.wasm, memory: kernel.wasm.memory }),
+  );
+});
+test.after(() => {
+  setValueCoreAdapterProvider(priorValueCoreProvider);
+});
 
 // ---------------------------------------------------------------------------
 // UST1 fixtures
@@ -331,18 +338,32 @@ function runScene(kernel, scene, options = {}) {
 // 1. Export surface / stride probes
 // ---------------------------------------------------------------------------
 
-abiV8Test('abi-v8: export surface 82 functions / 85 exports, stride 16, 0 imports', () => {
+test('abi-v8: unified core export contract, stride 16, 0 imports', () => {
   const kernel = abiV8Kernel();
   assert.equal(kernel.imports.length, 0);
-  assert.equal(kernel.exports.length, 85, 'total exports');
-  const functionCount = kernel.exports.filter((e) => e.kind === 'function').length;
-  assert.equal(functionCount, 82, 'function exports');
-  const names = kernel.exports.map((e) => e.name);
+  assert.equal(kernel.exports.length, 322, 'unified core total exports');
+  const functionNames = kernel.exports
+    .filter((e) => e.kind === 'function')
+    .map((e) => e.name);
+  assert.equal(functionNames.length, 321, 'unified core function exports');
+  assert.equal(
+    functionNames.filter((name) => name.startsWith('air_render_')).length,
+    101,
+    'unified core air_render_* exports',
+  );
+  const memoryExports = kernel.exports.filter((e) => e.kind === 'memory');
+  assert.equal(memoryExports.length, 1, 'unified core memory exports');
+  assert.equal(memoryExports[0].name, 'memory');
+  assert.equal(
+    kernel.exports.filter((e) => e.kind === 'global').length,
+    0,
+    'unified core global exports',
+  );
   for (const required of [
     'air_render_set_clip_refbox',
     'air_render_clip_refbox_stride_u32',
   ]) {
-    assert.ok(names.includes(required), `missing export ${required}`);
+    assert.ok(functionNames.includes(required), `missing export ${required}`);
   }
   assert.equal(kernel.wasm.air_render_abi_version(), 3);
   assert.equal(kernel.wasm.air_render_clip_refbox_stride_u32(), CLIP_REFBOX_STRIDE_U32);
@@ -352,7 +373,7 @@ abiV8Test('abi-v8: export surface 82 functions / 85 exports, stride 16, 0 import
 // 2. rect() / xywh() parity vs the JS clip-path oracle
 // ---------------------------------------------------------------------------
 
-abiV8Test('abi-v8 parity: rect() clip kind matches JS resolveClipPathForBox', () => {
+test('abi-v8 parity: rect() clip kind matches JS resolveClipPathForBox', () => {
   const kernel = abiV8Kernel();
   const box = { x: 10, y: 20, w: 100, h: 50 };
   // rect(top right bottom left) = rect(10px 80px 40px 20px): canonical
@@ -394,7 +415,7 @@ abiV8Test('abi-v8 parity: rect() clip kind matches JS resolveClipPathForBox', ()
   kernel.wasm.air_render_session_free(result.handle);
 });
 
-abiV8Test('abi-v8 parity: xywh() clip kind matches JS resolveClipPathForBox', () => {
+test('abi-v8 parity: xywh() clip kind matches JS resolveClipPathForBox', () => {
   const kernel = abiV8Kernel();
   const box = { x: 10, y: 20, w: 100, h: 50 };
   const decl = 'xywh(20px 10px 50px 30px)';
@@ -433,7 +454,7 @@ abiV8Test('abi-v8 parity: xywh() clip kind matches JS resolveClipPathForBox', ()
 // 3. em / rem / vw / vh / ch units parity vs the JS clip-path oracle
 // ---------------------------------------------------------------------------
 
-abiV8Test('abi-v8 parity: em/rem/vw/vh/ch units resolve through font size, root font size and viewport', () => {
+test('abi-v8 parity: em/rem/vw/vh/ch units resolve through font size, root font size and viewport', () => {
   const kernel = abiV8Kernel();
   const box = { x: 10, y: 20, w: 100, h: 50 };
   const ctx = { fontSize: 10, rootFontSize: 16, viewport: { width: 300, height: 200 } };
@@ -489,7 +510,7 @@ abiV8Test('abi-v8 parity: em/rem/vw/vh/ch units resolve through font size, root 
 // 4. padding-box / content-box reference boxes via staged refbox rows
 // ---------------------------------------------------------------------------
 
-abiV8Test('abi-v8 parity: padding-box / content-box reference boxes match JS referenceInsets resolution', () => {
+test('abi-v8 parity: padding-box / content-box reference boxes match JS referenceInsets resolution', () => {
   const kernel = abiV8Kernel();
   const box = { x: 10, y: 20, w: 100, h: 50 };
   const insets = {
@@ -565,7 +586,7 @@ abiV8Test('abi-v8 parity: padding-box / content-box reference boxes match JS ref
 // 5. Fail-closed parity and staging validation
 // ---------------------------------------------------------------------------
 
-abiV8Test('abi-v8 fail-closed: xywh negative extent, fill-box refbox, staging validation', () => {
+test('abi-v8 fail-closed: xywh negative extent, fill-box refbox, staging validation', () => {
   const kernel = abiV8Kernel();
   const box = { x: 10, y: 20, w: 100, h: 50 };
   // calc(10% - 1000px) on a 100px box resolves to -990px: JS fails closed (null).

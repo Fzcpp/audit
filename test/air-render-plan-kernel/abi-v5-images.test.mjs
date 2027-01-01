@@ -1,26 +1,15 @@
+// Runs against the committed unified core `crates/audit-core/dist/audit_core.wasm` (ABI 5).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
+import { readFileSync } from 'node:fs';
 
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import {
-  REPO_ROOT,
+  WASM_PATH,
   SceneBuilder,
   assertParity,
   runKernelTables,
 } from './helpers.mjs';
-
-const ABI_V5_WASM_PATH = process.env.AUDIT_RENDER_ABI_V5_WASM
-  || path.join(REPO_ROOT, 'out', 'abi-v5', 'audit_render_plan_kernel.wasm');
-
-const ABI_V5_SKIP = existsSync(ABI_V5_WASM_PATH)
-  ? false
-  : `abi-v5 wasm not built at ${ABI_V5_WASM_PATH} (cargo build --offline --release --target wasm32-unknown-unknown --features abi-v5 --manifest-path crates/audit-render-plan-kernel/Cargo.toml, then copy to out/abi-v5/audit_render_plan_kernel.wasm)`;
-
-function abiV5Test(name, fn) {
-  test(name, { skip: ABI_V5_SKIP }, fn);
-}
 
 const STATUS_OK = 0;
 const STATUS_PROTOCOL_ERROR = 2;
@@ -35,7 +24,7 @@ const SVG_KEY = 'svg:n1:default';
 let kernelPromise = null;
 function abiV5Kernel() {
   if (!kernelPromise) {
-    const bytes = readFileSync(ABI_V5_WASM_PATH);
+    const bytes = readFileSync(WASM_PATH);
     const module = new WebAssembly.Module(bytes);
     kernelPromise = {
       bytes,
@@ -196,14 +185,27 @@ const linearGrad = {
 // 1. Export surface / stride probes
 // ---------------------------------------------------------------------------
 
-abiV5Test('abi-v5 export surface: 73 functions / 76 exports, 0 imports, stride probes', () => {
+test('abi-v5 export surface: unified core export contract, 0 imports, stride probes', () => {
   const kernel = abiV5Kernel();
   assert.equal(kernel.imports.length, 0);
-  assert.equal(kernel.exports.length, 76, 'total exports = 73 functions + 3 linker');
+  assert.equal(kernel.exports.length, 322, 'unified core total exports');
   const functionNames = kernel.exports
-    .map((entry) => entry.name)
-    .filter((name) => name !== 'memory' && name !== '__data_end' && name !== '__heap_base');
-  assert.equal(functionNames.length, 73);
+    .filter((entry) => entry.kind === 'function')
+    .map((entry) => entry.name);
+  assert.equal(functionNames.length, 321, 'unified core function exports');
+  assert.equal(
+    functionNames.filter((name) => name.startsWith('air_render_')).length,
+    101,
+    'unified core air_render_* exports',
+  );
+  const memoryExports = kernel.exports.filter((entry) => entry.kind === 'memory');
+  assert.equal(memoryExports.length, 1, 'unified core memory exports');
+  assert.equal(memoryExports[0].name, 'memory');
+  assert.equal(
+    kernel.exports.filter((entry) => entry.kind === 'global').length,
+    0,
+    'unified core global exports',
+  );
   for (const name of [
     'air_render_set_resources',
     'air_render_resource_stride_u32',
@@ -222,7 +224,7 @@ abiV5Test('abi-v5 export surface: 73 functions / 76 exports, 0 imports, stride p
 // 2. Resource staging validation negatives
 // ---------------------------------------------------------------------------
 
-abiV5Test('abi-v5 resource staging fails closed: malformed rows, duplicates, cap, pointer, handle', () => {
+test('abi-v5 resource staging fails closed: malformed rows, duplicates, cap, pointer, handle', () => {
   const kernel = abiV5Kernel();
   const e = kernel.wasm;
   const handle = e.air_render_session_new();
@@ -298,7 +300,7 @@ abiV5Test('abi-v5 resource staging fails closed: malformed rows, duplicates, cap
   e.air_render_session_free(handle);
 });
 
-abiV5Test('abi-v5 build rejects resource_id beyond the staged UST1 string pool', () => {
+test('abi-v5 build rejects resource_id beyond the staged UST1 string pool', () => {
   const kernel = abiV5Kernel();
   const b = new SceneBuilder({ width: 200, height: 120 });
   b.addElement({ nodeId: 1, rect: [0, 0, 40, 40], style: {} });
@@ -316,7 +318,7 @@ abiV5Test('abi-v5 build rejects resource_id beyond the staged UST1 string pool',
 // 3. Legacy background image (role 13)
 // ---------------------------------------------------------------------------
 
-abiV5Test('abi-v5 parity: legacy background image resolved + gradient precedence + border order', () => {
+test('abi-v5 parity: legacy background image resolved + gradient precedence + border order', () => {
   const kernel = abiV5Kernel();
 
   // Resolved legacy background image (word 119 -> images row -> resource).
@@ -436,7 +438,7 @@ abiV5Test('abi-v5 parity: legacy background image resolved + gradient precedence
 // 4. IMG node binding + object-fit / object-position parity (role 14)
 // ---------------------------------------------------------------------------
 
-abiV5Test('abi-v5 parity: IMG object-fit geometry matrix + legacy quad', () => {
+test('abi-v5 parity: IMG object-fit geometry matrix + legacy quad', () => {
   const kernel = abiV5Kernel();
 
   const cases = [
@@ -577,7 +579,7 @@ abiV5Test('abi-v5 parity: IMG object-fit geometry matrix + legacy quad', () => {
 // 5. Inline SVG node binding + subtree suppression (role 15)
 // ---------------------------------------------------------------------------
 
-abiV5Test('abi-v5 parity: inline SVG quad suppresses subtree; without binding legacy walk runs', () => {
+test('abi-v5 parity: inline SVG quad suppresses subtree; without binding legacy walk runs', () => {
   const kernel = abiV5Kernel();
 
   // With svg binding: one SVG quad, child box suppressed.
@@ -650,7 +652,7 @@ abiV5Test('abi-v5 parity: inline SVG quad suppresses subtree; without binding le
 // 6. backgroundLayers url layers parity (reverse order, unresolved skip, legacy)
 // ---------------------------------------------------------------------------
 
-abiV5Test('abi-v5 parity: backgroundLayers url layers reverse order, mixed gradient+url, unresolved skip', () => {
+test('abi-v5 parity: backgroundLayers url layers reverse order, mixed gradient+url, unresolved skip', () => {
   const kernel = abiV5Kernel();
 
   // Mixed url + gradient + unresolved url (layer path taken because gradient).
@@ -826,7 +828,7 @@ abiV5Test('abi-v5 parity: backgroundLayers url layers reverse order, mixed gradi
 // 7. Word 119 negatives + item word contract
 // ---------------------------------------------------------------------------
 
-abiV5Test('abi-v5 negatives: word 119 feature 12 fallbacks, out-of-range ref, malformed images row', () => {
+test('abi-v5 negatives: word 119 feature 12 fallbacks, out-of-range ref, malformed images row', () => {
   const kernel = abiV5Kernel();
   const makeScene = (style) => {
     const b = new SceneBuilder({ width: 200, height: 120 });
