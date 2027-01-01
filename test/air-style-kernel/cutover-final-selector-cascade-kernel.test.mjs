@@ -56,7 +56,7 @@ import {
   createQueryCoreAdapter,
 } from '../../src/air-vnode/query-core-adapter.mjs';
 import { encodeVq1Snapshot } from '../../src/air-vnode/vq1-encode.mjs';
-import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { encodeTreeV2 } from '../../src/air-style/kernel-tree-encode.mjs';
 import { SelectorError } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
