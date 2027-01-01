@@ -444,7 +444,11 @@ import {
 import { NODE_FLAGS } from '../air-contracts/abi.mjs';
 import { SVG_NS } from '../air-vnode/helpers.mjs';
 import { decodeUst1 } from '../air-contracts/ust1-codec.mjs';
-import { legacyBackgroundLayersFromV2Row, styleV2MetaOf } from './style-record-v2-normalize.mjs';
+import {
+  gradientFromV2Row,
+  legacyBackgroundLayersFromV2Row,
+  styleV2MetaOf,
+} from './style-record-v2-normalize.mjs';
 import { getStyleCoreRowIndex } from '../air-style/style-core-adapter.mjs';
 import { packUst1SideTables } from './anim-kernel-adapter.mjs';
 import { decodeOutputSideTables } from './anim-kernel-adapter.mjs';
@@ -3980,9 +3984,11 @@ function decodeBgGeometryRows(words, rowCount) {
   return out;
 }
 
-function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayout, providerLayers, providerPseudoLayers, pseudo = null, descriptorLayers = null, allowResources = false, allowBlend = false, hidden = false }) {
-  // M268 S2c: `background-clip: text` supports only an explicit `textGradient`
-  // object source; layer-list and legacy gradient-ref sources fail closed.
+function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayout, providerLayers, providerPseudoLayers, pseudo = null, descriptorLayers = null, allowResources = false, allowBlend = false, hidden = false, tables = null }) {
+  // M268 S2c: `background-clip: text` accepts an explicit `textGradient`
+  // object, the word 108 gradient side-table ref, or a backgroundLayers list
+  // (word 114) of exactly one gradient layer; multi-layer / url / non-gradient
+  // layer lists and undecodable gradient refs fail closed.
   // M315 S2b: pseudo elements fail closed through kernel feature 27 (pseudo
   // flag bit 7) instead of the element descriptor-row path.
   // AD-vis (M346 parity): a visibility-hidden node skips its own paint in both
@@ -3991,10 +3997,15 @@ function checkStyleSupport({ nodeId, normalized, rawStyle, extras, row, rawLayou
   // context channels (shadow word 109 / clipShapes 111 / textExtras 117) stay
   // fail-closed because the kernel resolves them regardless of visibility.
   if (!hidden && !pseudo && normalized.backgroundClip === 'text') {
-    if (Array.isArray(normalized.backgroundLayers) && normalized.backgroundLayers.length > 0) {
-      failText(nodeId, 'background-clip-text-layers');
+    const row114 = row && typeof row.length === 'number' ? (row[114] >>> 0) : 0;
+    if (row114 !== 0 || (Array.isArray(normalized.backgroundLayers) && normalized.backgroundLayers.length > 0)) {
+      if (clipTextSingleGradientLayer(clipTextBackgroundLayersFor(normalized, row, tables)) === null) {
+        failText(nodeId, 'background-clip-text-layers');
+      }
     }
-    if (normalized.gradRef !== null && normalized.gradRef !== undefined) {
+    const row108 = row && typeof row.length === 'number' ? (row[108] >>> 0) : 0;
+    if (clipTextGradientSourceFor(normalized, row, tables) === null
+      && ((normalized.gradRef !== null && normalized.gradRef !== undefined) || row108 !== 0)) {
       failText(nodeId, 'background-clip-text-gradient-ref');
     }
   }
@@ -5655,6 +5666,62 @@ function v2BackgroundLayersRowHasGradient(tables, ref) {
   return false;
 }
 
+// M268: `background-clip: text` gradient sources. The gradient side-table row
+// (word 108, 1-based id; `gradRef` 0-based index; decoded `meta.gradient.raw`)
+// decodes through the same `gradientFromV2Row` decoder the v2 normalizer uses;
+// a backgroundLayers list (word 114) is representable only when it is exactly
+// one gradient layer. Multi-layer / url / non-gradient lists and undecodable
+// refs stay fail-closed at the caller.
+function clipTextGradientFromRow(row, tables) {
+  if (!row || typeof row.length !== 'number') return null;
+  const ref = row[108] >>> 0;
+  if (ref === 0 || !tables || !Array.isArray(tables.gradients)) return null;
+  const decoded = gradientFromV2Row(tables.gradients[ref - 1]);
+  return decoded === undefined ? null : decoded;
+}
+
+function clipTextSingleGradientLayer(layers) {
+  if (!Array.isArray(layers) || layers.length !== 1) return null;
+  const layer = layers[0];
+  if (!layer || layer.type !== 'gradient' || !layer.gradient || typeof layer.gradient !== 'object') return null;
+  return layer.gradient;
+}
+
+function clipTextBackgroundLayersFor(normalized, row, tables) {
+  if (normalized && Array.isArray(normalized.backgroundLayers) && normalized.backgroundLayers.length > 0) {
+    return normalized.backgroundLayers;
+  }
+  const meta = styleV2MetaOf(normalized);
+  if (meta && meta.backgroundLayers && meta.backgroundLayers.available
+    && Array.isArray(meta.backgroundLayers.layers) && meta.backgroundLayers.layers.length > 0) {
+    return meta.backgroundLayers.layers;
+  }
+  const ref = row && typeof row.length === 'number' ? (row[114] >>> 0) : 0;
+  if (ref === 0 || !tables || !Array.isArray(tables.backgroundLayers)) return null;
+  const decoded = legacyBackgroundLayersFromV2Row(tables.backgroundLayers[ref - 1], tables);
+  return Array.isArray(decoded) && decoded.length > 0 ? decoded : null;
+}
+
+function clipTextGradientSourceFor(normalized, row, tables) {
+  if (normalized && normalized.textGradient && typeof normalized.textGradient === 'object') {
+    return normalized.textGradient;
+  }
+  const meta = styleV2MetaOf(normalized);
+  if (meta && meta.gradient && meta.gradient.available && meta.gradient.raw
+    && typeof meta.gradient.raw === 'object') {
+    return meta.gradient.raw;
+  }
+  const fromRow = clipTextGradientFromRow(row, tables);
+  if (fromRow !== null) return fromRow;
+  const gradRef = normalized ? normalized.gradRef : null;
+  if (typeof gradRef === 'number' && Number.isFinite(gradRef) && gradRef >= 0
+    && tables && Array.isArray(tables.gradients)) {
+    const decoded = gradientFromV2Row(tables.gradients[gradRef]);
+    if (decoded !== undefined) return decoded;
+  }
+  return clipTextSingleGradientLayer(clipTextBackgroundLayersFor(normalized, row, tables));
+}
+
 function pseudoPlaceholderCulledByClip(contentRect, clipRect, viewport) {
   if (!contentRect) return false;
   // Mirror JS `rectIntersectsClip` (M710): only a clip collapsed on BOTH axes
@@ -6302,6 +6369,7 @@ export function preparePlanInput(input, env = {}) {
         allowResources: s2dEnabled,
         allowBlend: s2eEnabled,
         hidden: paintSkipped,
+        tables: tablesV2,
       });
       // M377 S2e: stage the per-node blend / isolation pair from the normalized
       // style (display:none elements skip validation like the JS walker, which
@@ -6337,16 +6405,22 @@ export function preparePlanInput(input, env = {}) {
       // the nearest visible ancestor's frame.
       let clipTextGradient = null;
       if (!paintSkipped && normalized.backgroundClip === 'text') {
-        const layerList = Array.isArray(normalized.backgroundLayers) && normalized.backgroundLayers.length > 0;
-        const row114 = styleInfo.originalRow ? (styleInfo.originalRow[114] >>> 0) : 0;
-        if (layerList || row114 !== 0) failText(nodeId, 'background-clip-text-layers');
-        if (normalized.gradRef !== null && normalized.gradRef !== undefined) {
-          failText(nodeId, 'background-clip-text-gradient-ref');
+        const row = styleInfo.originalRow;
+        const row114 = row ? (row[114] >>> 0) : 0;
+        if (row114 !== 0 || (Array.isArray(normalized.backgroundLayers) && normalized.backgroundLayers.length > 0)) {
+          if (clipTextSingleGradientLayer(clipTextBackgroundLayersFor(normalized, row, tablesV2)) === null) {
+            failText(nodeId, 'background-clip-text-layers');
+          }
         }
-        if (normalized.textGradient && typeof normalized.textGradient === 'object'
-          && rect && rect.w > 0 && rect.h > 0) {
+        const gradientSource = clipTextGradientSourceFor(normalized, row, tablesV2);
+        if (gradientSource === null) {
+          if ((normalized.gradRef !== null && normalized.gradRef !== undefined)
+            || (row && (row[108] >>> 0) !== 0)) {
+            failText(nodeId, 'background-clip-text-gradient-ref');
+          }
+        } else if (rect && rect.w > 0 && rect.h > 0) {
           const frame = [rect.x, rect.y, rect.w, rect.h];
-          const built = buildTextGradient(normalized.textGradient, frame, nodeId);
+          const built = buildTextGradient(gradientSource, frame, nodeId);
           if (built) {
             styleRows.push(built.row);
             clipTextGradient = { ref: styleRows.length, normalized: built.normalized, frame: built.frame };
