@@ -78,7 +78,9 @@
  * - 单个渐变实例最多读取 MAX_STOPS（64）个 stops。
  *
  * Uniforms：uViewport (vec2，逻辑 CSS px 视口宽高)、uDpr (float，设备像素比)、
- * uTexture (sampler2D)、uGradTable (sampler2D)。全部片元分支统一输出预乘 alpha，配合
+ * uTexture (sampler2D)、uGradTable (sampler2D)、uShadowNodeCount (int，仅在 (0, SHADOW_GL_NODES] 内取值时才
+ * 收缩高斯阴影积分节点数，其它值/未赋值回落 SHADOW_GL_NODES；M829 用来导出非恒定循环上界，规避 ANGLE D3D11
+ * 对 12 节点循环的静态展开)。全部片元分支统一输出预乘 alpha，配合
  * blendFunc(ONE, ONE_MINUS_SRC_ALPHA) 使用。
  *
  * aParams.w 标志位（INSTANCE_FLAGS，仅使用低 8 位 0..7，高位保留给扩展）：
@@ -481,6 +483,7 @@ export const MAIN_FRAGMENT_SHADER = [
   'uniform highp sampler2D uGradTable;',
   'uniform highp sampler2D uClipTable;',
   'uniform float uDpr;',
+  'uniform int uShadowNodeCount;',
   'in vec2 vLocalPx;',
   'in vec2 vHalfSizePx;',
   'in vec2 vScreenPos;',
@@ -647,11 +650,15 @@ export const MAIN_FRAGMENT_SHADER = [
   '//   = gaussianTail(L - p.x, sigma) - gaussianTail(R - p.x, sigma).',
   '// The remaining y integral is truncated to +-4 sigma around p.y (Gaussian',
   '// tail < 3.2e-5), clamped to the box vertical extent [-by, by], and evaluated',
-  '// by a fixed 12-point Gauss-Legendre rule (const loop bound; each node costs',
-  '// 2 erfcApprox + 1 exp, no erf/erfc builtin, deterministic). Validated against',
-  '// brute-force 2D quadrature: max |coverage error| <= 7e-4 for the 7x7 dot,',
-  '// 200x60 card, 880x367 panel and non-uniform/elliptical corner radii',
-  '// sigma <= 0.05 keeps the crisp 1px-AA boxCoverage path (0-blur shadows).',
+  '// by a 12-point Gauss-Legendre rule (each node costs 2 erfcApprox + 1 exp,',
+  '// no erf/erfc builtin, deterministic). M829: the loop upper bound is exported',
+  '// through uniform uShadowNodeCount (values outside [1, SHADOW_GL_NODES],',
+  '// including the unset default 0, fall back to SHADOW_GL_NODES = 12) so ANGLE',
+  '// D3D11/HLSL cannot statically unroll the 12 nodes (~1.5s link saving), while',
+  '// runtime still runs exactly i = 0..11 in the same accumulation order.',
+  '// Validated against brute-force 2D quadrature: max |coverage error| <= 7e-4',
+  '// for the 7x7 dot, 200x60 card, 880x367 panel and non-uniform/elliptical',
+  '// corner radii. sigma <= 0.05 keeps the crisp 1px-AA boxCoverage path.',
   'float roundedBoxGaussianCoverage(vec2 p, vec2 halfSize, vec4 radiiX, vec4 radiiY, float sigma) {',
   '  if (sigma <= 0.05) {',
   '    return boxCoverage(p, halfSize, radiiX, radiiY);',
@@ -666,7 +673,11 @@ export const MAIN_FRAGMENT_SHADER = [
   '  float halfSpan = 0.5 * (hi - lo);',
   '  float pdfScale = 0.3989422804014327 / sigma;',
   '  float sum = 0.0;',
-  '  for (int i = 0; i < SHADOW_GL_NODES; i++) {',
+  '  int shadowCount = uShadowNodeCount;',
+  '  if (shadowCount < 1 || shadowCount > SHADOW_GL_NODES) {',
+  '    shadowCount = SHADOW_GL_NODES;',
+  '  }',
+  '  for (int i = 0; i < shadowCount; i++) {',
   '    float y = mid + halfSpan * SHADOW_GL_X[i];',
   '    vec2 span = roundedBoxSliceBounds(y, halfSize, radiiX, radiiY);',
   '    if (span.y > span.x) {',

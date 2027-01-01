@@ -475,6 +475,9 @@ import {
   setValueCoreAdapterProvider,
 } from '../air-style/value-core-adapter.mjs';
 import { createAir1RuntimeAssembly, normalizePrecompiledRulesOption as decodePrecompiledRuleTable } from '../air-assembly/assembly.mjs';
+// M829: non-blocking main-shader link warmup (ANGLE program cache warmup).
+import { MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER } from '../air-render/shaders.mjs';
+import { startParallelProgramLinkWarmup } from '../air-render/parallel-link.mjs';
 import { setAnimKernelAdapter, getAnimKernelAdapter } from '../air-runtime/render-plan-anim-records.mjs';
 import {
   applySafeAreaInsetsToViewport,
@@ -1644,6 +1647,9 @@ export function createAirGameBoot(input = {}) {
   let activeFrameDrain = null;
   let gameDrainConsumedInTick = null;
   let sharedGlState = { attempted: false, gl: null, error: null, externalGl: null };
+  // M829: handle returned by startParallelProgramLinkWarmup (null when skipped,
+  // unsupported or already finished/cleaned). Cancelled in cleanupResources.
+  let shaderWarmup = null;
   // M990 letterbox sync state (see applyScreenCanvasSizing): the virtual
   // canvas that owns the shared screen canvas, its last known layout rect,
   // and the viewport-proxy markers. Null until a shared-GL WebGL2 canvas binds.
@@ -2699,9 +2705,26 @@ export function createAirGameBoot(input = {}) {
     return true;
   }
 
+  // M829: install the virtual-canvas texture-source unwrap on the shared GL
+  // whenever the canvas backend exists. Called on every cache hit too, because
+  // the early warmup acquisition (before the backend is created) now stores
+  // the shared context first; installGlSourceUnwrap is idempotent per (gl, backend).
+  function installSharedGlSourceUnwrap(gl) {
+    if (!gl || !backend || typeof backend.getHostCanvas !== 'function') return;
+    try {
+      glSourceUnwrap = installGlSourceUnwrap(gl, backend);
+      boot.glSourceUnwrap = glSourceUnwrap;
+    } catch (err) {
+      pushError({ phase: 'gl-source-unwrap', message: errorMessage(err) });
+    }
+  }
+
   function getSharedGL(requestAttrs) {
     if (sharedGlState.attempted) {
-      if (sharedGlState.gl) return sharedGlState.gl;
+      if (sharedGlState.gl) {
+        installSharedGlSourceUnwrap(sharedGlState.gl);
+        return sharedGlState.gl;
+      }
       // M1220: a cached failure with no live context is NOT final. The
       // previous latch replayed sharedGlState.error on every later call,
       // so one transient host failure poisoned WebGL for the whole page
@@ -2727,14 +2750,7 @@ export function createAirGameBoot(input = {}) {
       if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) {
         throw new Error('WebGL2 context is unavailable from the host platform');
       }
-      if (backend && typeof backend.getHostCanvas === 'function') {
-        try {
-          glSourceUnwrap = installGlSourceUnwrap(gl, backend);
-          boot.glSourceUnwrap = glSourceUnwrap;
-        } catch (err) {
-          pushError({ phase: 'gl-source-unwrap', message: errorMessage(err) });
-        }
-      }
+      installSharedGlSourceUnwrap(gl);
       sharedGlState.gl = gl;
       sharedGlState.error = null;
       return gl;
@@ -6533,6 +6549,13 @@ export function createAirGameBoot(input = {}) {
         errors.push({ label, message: errorMessage(err) });
       }
     };
+    if (shaderWarmup) {
+      const warmup = shaderWarmup;
+      shaderWarmup = null;
+      // M829: stop background link polling and release temporary GL objects;
+      // no blocking GL queries are issued by cancel().
+      attempt('shaderWarmup', () => warmup.cancel());
+    }
     if (loop) {
       const activeLoop = loop;
       loop = null;
@@ -7062,6 +7085,26 @@ export function createAirGameBoot(input = {}) {
     }
     boot.platform = host;
     boot.ownsHost = ownsHost;
+
+    // M829: fire the non-blocking KHR_parallel_shader_compile warmup for the
+    // main AIR1 shader pair as early as the host exists. compileShader /
+    // linkProgram return immediately and the ANGLE link runs in the background
+    // while HTML, unified core, scripts and fonts load; the assembly's later
+    // synchronous compileShaderProgram then hits the warm ANGLE program cache.
+    // Real-assembly boots only; mock/custom deps.createAssembly boots and
+    // `options.disableShaderWarmup === true` skip it entirely. Fail-open:
+    // acquisition or start failures leave shaderWarmup null.
+    if ((typeof deps.createAssembly !== 'function' || deps.createAssembly === createAir1RuntimeAssembly)
+      && options.disableShaderWarmup !== true) {
+      try {
+        const warmGl = getSharedGL();
+        if (warmGl) {
+          shaderWarmup = startParallelProgramLinkWarmup(warmGl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER);
+        }
+      } catch {
+        shaderWarmup = null;
+      }
+    }
 
     // 2. Viewport
     const vpResolved = resolveInitialViewport(cfg.viewportExplicit ? cfg.viewportOption : null, host);
@@ -8373,6 +8416,40 @@ export function createAirGameBoot(input = {}) {
     // caller entries win); decoded document images and inline SVG registry entries are merged
     // into the runtime-visible map after assembly creation / on every media refresh.
     assemblyOptions.resourceMap = prepareBootResourceMap();
+    // M829: ensure ANGLE's bounded program cache holds our main shader right
+    // before compileShaderProgram runs. Three and other scripts link many
+    // programs during boot; intervening links evict an earlier warm entry from
+    // ANGLE's LRU (measured on D3D11). Cancel any still-pending early handle
+    // (cancel synchronously settles its done promise to false), then submit a
+    // fresh non-blocking parallel link and await its bounded, always-resolving
+    // `done`. A cache hit completes in ~30-100ms; a miss links off the main
+    // thread via KHR_parallel_shader_compile so no multi-second LINK_STATUS
+    // stall lands on the main thread here, and compileShaderProgram afterwards
+    // hits the freshly inserted cache entry.
+    if ((typeof deps.createAssembly !== 'function' || deps.createAssembly === createAir1RuntimeAssembly)
+      && options.disableShaderWarmup !== true) {
+      if (shaderWarmup) {
+        const early = shaderWarmup;
+        shaderWarmup = null;
+        try { early.cancel(); } catch { /* idempotent */ }
+      }
+      checkDisposed('assembly');
+      try {
+        const warmGl = getSharedGL();
+        if (warmGl) {
+          shaderWarmup = startParallelProgramLinkWarmup(warmGl, MAIN_VERTEX_SHADER, MAIN_FRAGMENT_SHADER);
+        }
+      } catch {
+        shaderWarmup = null;
+      }
+      if (shaderWarmup) {
+        const refresh = shaderWarmup;
+        try { await refresh.done; } catch { /* fail-open */ }
+        try { refresh.cancel(); } catch { /* idempotent no-op */ }
+        if (shaderWarmup === refresh) shaderWarmup = null;
+        checkDisposed('assembly');
+      }
+    }
     let created;
     try {
       created = await createAssemblyFn(assemblyOptions);
