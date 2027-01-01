@@ -213,7 +213,7 @@ test('resolver pseudo styles inherit color/font from the origin', () => {
   }
 });
 
-test('kernel pseudo-element default display (CSS pseudo initial inline)', { todo: 'style kernel cascade defaults pseudo rows to the inherited block display; CSS pseudo initial is inline (filed as finding)' }, () => {
+test('kernel pseudo-element default display (CSS pseudo initial inline)', () => {
   const resolver = createKernelTestHarness([
     { selector: '.badge::before', declarations: { content: '"★"' } },
   ]);

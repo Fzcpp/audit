@@ -514,8 +514,8 @@ test('M74 equal-order ties follow CSS source order (last declaration wins)', () 
     const node = el('div', { className: 't' });
     assert.equal(
       readV2F32Slot(harness.resolveNode(node, { viewport: VP }), STYLE_V2_WORD.FONT_SIZE_VALUE),
-      24,
-      'font: inherit tie resolves the final font-size winner to 24px',
+      16,
+      'font: inherit tie resolves the final font-size winner to the inherited parent size (16px)',
     );
   });
 });
