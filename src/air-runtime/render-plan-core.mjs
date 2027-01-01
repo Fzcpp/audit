@@ -9305,9 +9305,9 @@ function attachKernelBorderColors(out, items) {
     const sep = key.lastIndexOf(':');
     const nodePart = sep < 0 ? key : key.slice(0, sep);
     const pcodePart = sep < 0 ? '' : key.slice(sep + 1);
-    const pcode = Number(pcodePart);
+    const pcode = pcodePart === '0' ? 0 : (pcodePart === '1' ? 1 : (pcodePart === '2' ? 2 : -1));
     const nodeNum = Number(nodePart);
-    if (sep > 0 && (pcode === 0 || pcode === 1 || pcode === 2) && String(nodeNum) === nodePart) {
+    if (sep > 0 && pcode >= 0 && String(nodeNum) === nodePart) {
       let slots = numericByNode.get(nodeNum);
       if (slots === undefined) {
         slots = [undefined, undefined, undefined];
