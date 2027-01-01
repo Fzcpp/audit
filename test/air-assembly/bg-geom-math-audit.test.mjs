@@ -174,8 +174,8 @@ test('M1006 edge keywords offset inward from the named edges', () => {
   assert.deepEqual(resolveBackgroundPositionPx('right bottom 5px', AREA, IMAGE), { x: 300, y: 155 });
   assert.deepEqual(resolveBackgroundPositionPx('left 10px top', AREA, IMAGE), { x: 10, y: 0 });
   assert.deepEqual(resolveBackgroundPositionPx('left top 15px', AREA, IMAGE), { x: 0, y: 15 });
-  // M1456 (CSS Backgrounds 3 §2.6 two-value semantics, canonical
-  // values.mjs parseBackgroundPosition): "If two values are given, a
+  // M1456 (CSS Backgrounds 3 §2.6 two-value semantics, retired JS
+  // background-position parser): "If two values are given, a
   // <length-percentage> as the first value represents the horizontal
   // position ... and as the second value represents the vertical position"
   // and "a combination of keyword and length or percentage cannot" be

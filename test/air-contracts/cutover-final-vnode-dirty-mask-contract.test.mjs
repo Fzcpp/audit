@@ -1526,12 +1526,45 @@ test('KT30 platform contract validators and test-module hygiene stay determinist
     [],
   );
 
-  // Module hygiene: this suite is LF-only, deterministic, and never imports
-  // the JS oracle value/resolver modules (kernel/adapter paths only).
+  // Module hygiene: this suite is LF-only, deterministic, and its import
+  // specifiers are strictly confined to the positive kernel/adapter allowlist.
   const selfSource = readFileSync(fileURLToPath(import.meta.url));
   assert.equal(selfSource.includes(0x0d), false, 'test file must be LF-only (0 CR bytes)');
   const selfText = selfSource.toString('utf8');
-  assert.equal(/from\s+['"][^'"]*air-style\/values\.mjs['"]/.test(selfText), false, 'no values.mjs import');
+  const allowedSelfSpecifiers = new Set([
+    'node:test',
+    'node:assert/strict',
+    'node:fs',
+    'node:url',
+    '../../src/air-contracts/vnode-contract.mjs',
+    '../../src/air-contracts/platform-contract.mjs',
+    '../../src/air-contracts/abi.mjs',
+    '../../src/air-contracts/validate.mjs',
+    '../../src/air-contracts/style-record-v2.mjs',
+    '../../src/air-contracts/style-side-tables-core.mjs',
+    '../../src/air-style/value-core-adapter.mjs',
+    '../../src/air-style/kernel-common.mjs',
+    '../../src/air-style/kernel-resolver.mjs',
+    '../../src/air-style/selector.mjs',
+    '../../tools/air-compiler/precompiled-rules.mjs',
+    '../../src/air-vnode/inline-core-adapter.mjs',
+    '../../src/air-kernel-core/capability-router.mjs',
+  ]);
+  const isAllowedSelfSpecifier = (spec) => allowedSelfSpecifiers.has(spec);
+  assert.equal(
+    isAllowedSelfSpecifier('./evil-external-value-parser.mjs'),
+    false,
+    'allowlist predicate rejects an external value parser specifier',
+  );
+  const selfSpecifiers = [...selfText.matchAll(/^import[\s\S]*?from\s+['"]([^'"]+)['"]/gm)].map((m) => m[1]);
+  assert.deepEqual(
+    [...new Set(selfSpecifiers)].sort(),
+    [...allowedSelfSpecifiers].sort(),
+    'test imports exactly the positive allowlist',
+  );
+  for (const spec of selfSpecifiers) {
+    assert.ok(isAllowedSelfSpecifier(spec), `test has disallowed import "${spec}"`);
+  }
   assert.equal(/from\s+['"][^'"]*air-style\/resolver\.mjs['"]/.test(selfText), false, 'no resolver.mjs import');
   const oracleClassName = ['Style', 'Resolver'].join('');
   assert.equal(new RegExp(`\\b${oracleClassName}\\b`).test(selfText), false, 'no oracle resolver class reference');

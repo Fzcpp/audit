@@ -7,8 +7,9 @@
  * Every expected value below is computed from CSS spec semantics (CSS Color 4
  * hex/rgb/hsl/hwb/color-mix, CSS Values 4 lengths and math functions) and
  * asserted as literal numbers with a tight f32 tolerance (~1e-4). The test
- * never imports `values.mjs`, `resolver.mjs` or `StyleResolver`; all parsing
- * goes through the Rust kernel exports, the value-core adapter, the style-core
+ * never imports the retired JS value/resolver modules or the retired JS style
+ * resolver class; all
+ * parsing goes through the Rust kernel exports, the value-core adapter, the style-core
  * session, the style-kernel resolver facade and the inline CSSOM adapter:
  *   - direct raw ABI calls (`air_style_value_parse_color` /
  *     `air_style_value_parse_length` with ptr/len memory staging, views
@@ -1318,22 +1319,48 @@ test('KT01 T2c: hygiene — committed dist surface, manifest integrity, determin
     'side-table bytes deterministic',
   );
 
-  // Hygiene: test source is LF-only, imports no retired JS value/resolver modules.
+  // Hygiene: test source is LF-only and imports only the positive allowlist
+  // of kernel/adapter modules; any other specifier (e.g. a renamed JS value
+  // parser) fails.
   const source = readFileSync(fileURLToPath(import.meta.url), 'utf8');
   assert.equal(source.includes('\r'), false, 'LF only (0 CR)');
-  const importLines = source.split('\n').filter((line) => /^\s*import\b/.test(line));
-  const retiredPatterns = [
-    /['"]\.\.\/\.\.\/src\/air-style\/values\.mjs['"]/,
-    /['"]\.\.\/\.\.\/src\/air-style\/resolver\.mjs['"]/,
-    /\bStyleResolver\b/,
-  ];
-  for (const pattern of retiredPatterns) {
-    assert.equal(
-      importLines.some((line) => pattern.test(line)),
-      false,
-      `must not import retired module matching ${pattern}`,
-    );
+  const allowedSpecifiers = new Set([
+    'node:test',
+    'node:assert/strict',
+    'node:fs',
+    'node:url',
+    '../../src/air-style/value-core-adapter.mjs',
+    '../../src/air-style/style-core-adapter.mjs',
+    '../../src/air-style/kernel-resolver.mjs',
+    '../../src/air-style/selector.mjs',
+    '../../src/air-vnode/inline-core-adapter.mjs',
+    '../../src/air-vnode/style.mjs',
+    '../../tools/air-compiler/precompiled-rules.mjs',
+    '../air-style/helpers.mjs',
+    './tree-encode.mjs',
+  ]);
+  const isAllowedSpecifier = (spec) => allowedSpecifiers.has(spec);
+  assert.equal(
+    isAllowedSpecifier('./evil-external-value-parser.mjs'),
+    false,
+    'allowlist predicate rejects an external value parser specifier',
+  );
+  const specifiers = [...source.matchAll(/^import[\s\S]*?from\s+['"]([^'"]+)['"]/gm)].map((m) => m[1]);
+  assert.deepEqual(
+    [...new Set(specifiers)].sort(),
+    [...allowedSpecifiers].sort(),
+    'test imports exactly the positive allowlist',
+  );
+  for (const spec of specifiers) {
+    assert.ok(isAllowedSpecifier(spec), `test has disallowed import "${spec}"`);
   }
+  const oracleClassName = ['Style', 'Resolver'].join('');
+  const importLines = source.split('\n').filter((line) => /^\s*import\b/.test(line));
+  assert.equal(
+    importLines.some((line) => line.includes(oracleClassName)),
+    false,
+    'must not import the retired JS style resolver',
+  );
   for (const required of [
     'value-core-adapter.mjs',
     'style-core-adapter.mjs',

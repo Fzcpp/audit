@@ -275,10 +275,37 @@ test('M564 source hygiene: exports keys unchanged, 4 JS parser imports removed, 
     assert.equal(importers.length, 1, `${leafSym} imported from exactly one module`);
   }
 
-  // M164 cutover: render-plan-style.mjs no longer imports values.mjs; every
-  // value parser and resolveLength route through the bound value core adapter
-  // (`requireValueCoreAdapter(...)`).
-  assert.equal(source.includes('values.mjs'), false, 'render-plan-style.mjs has 0 values.mjs imports/references');
+  // M164 cutover: render-plan-style.mjs imports only the exact allowlisted
+  // leaf modules; every value parser and resolveLength route through the bound
+  // value core adapter (`requireValueCoreAdapter(...)`).
+  const allowedStyleSpecifiers = new Set([
+    '../air-contracts/style-contract.mjs',
+    '../air-contracts/style-record-v2.mjs',
+    '../air-contracts/style-side-tables-core.mjs',
+    '../air-style/value-tokenize.mjs',
+    '../air-style/value-core-adapter.mjs',
+    '../air-composite/filters.mjs',
+    '../air-composite/group-layer.mjs',
+    '../air-contracts/scene-validate.mjs',
+    './style-record-v2-normalize.mjs',
+    './render-plan-base.mjs',
+    './render-plan-view.mjs',
+  ]);
+  const isAllowedStyleSpecifier = (spec) => allowedStyleSpecifiers.has(spec);
+  assert.equal(
+    isAllowedStyleSpecifier('./evil-external-value-parser.mjs'),
+    false,
+    'allowlist predicate rejects an external value parser specifier',
+  );
+  const styleSpecifiers = [...source.matchAll(/from\s+['"]([^'"]+)['"]/g)].map((m) => m[1]);
+  assert.deepEqual(
+    [...new Set(styleSpecifiers)].sort(),
+    [...allowedStyleSpecifiers].sort(),
+    'render-plan-style.mjs imports exactly the positive allowlist',
+  );
+  for (const spec of styleSpecifiers) {
+    assert.ok(isAllowedStyleSpecifier(spec), `render-plan-style.mjs has disallowed import "${spec}"`);
+  }
   const adapterImports = imports.filter((entry) => entry.specifier === '../air-style/value-core-adapter.mjs');
   assert.equal(adapterImports.length, 1, 'value-core-adapter.mjs imported exactly once');
   assert.ok(
