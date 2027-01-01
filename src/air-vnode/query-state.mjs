@@ -120,16 +120,17 @@ export const READ_WRITE_EXCLUDED_INPUT_TYPES = new Set([
   'hidden', 'checkbox', 'radio', 'file', 'submit', 'image', 'reset', 'button',
 ]);
 
+const INPUT_TYPE_KEYWORDS = new Set([
+  'hidden', 'text', 'search', 'tel', 'url', 'email', 'password', 'date', 'month',
+  'week', 'time', 'datetime-local', 'number', 'range', 'color', 'checkbox',
+  'radio', 'file', 'submit', 'image', 'reset', 'button',
+]);
+
 export function inputTypeOf(el) {
   const raw = el && el._attrs ? el._attrs.get('type') : undefined;
   const v = raw === undefined ? 'text' : String(raw).toLowerCase();
   // 与 nodes 的 inputEffectiveType 同口径：非关键字回退 text。
-  const KEYWORDS = [
-    'hidden', 'text', 'search', 'tel', 'url', 'email', 'password', 'date', 'month',
-    'week', 'time', 'datetime-local', 'number', 'range', 'color', 'checkbox',
-    'radio', 'file', 'submit', 'image', 'reset', 'button',
-  ];
-  return KEYWORDS.includes(v) ? v : 'text';
+  return INPUT_TYPE_KEYWORDS.has(v) ? v : 'text';
 }
 
 /** contenteditable 属性状态：'true'（含空串/true 关键字）/ 'false' / 'inherit'（缺失或非法值）。 */
@@ -328,11 +329,16 @@ export function elementCountOf(el) {
   return n;
 }
 
+// Precomputed once: `Object.entries(VQ1_PSEUDO_BITS)` per call allocated a
+// fresh 28-entry wrapper array + 28 pair arrays on every query-flag derivation.
+const PSEUDO_BIT_ENTRIES = Object.entries(VQ1_PSEUDO_BITS);
+
 /** flagsA: injected `_pseudo` Set membership (query.mjs hasPseudo). */
 export function computeQueryFlagsA(el) {
   let flags = 0;
-  for (const [name, bit] of Object.entries(VQ1_PSEUDO_BITS)) {
-    if (hasPseudo(el, name)) flags |= bit;
+  for (let i = 0; i < PSEUDO_BIT_ENTRIES.length; i++) {
+    const entry = PSEUDO_BIT_ENTRIES[i];
+    if (hasPseudo(el, entry[0])) flags |= entry[1];
   }
   return flags >>> 0;
 }
