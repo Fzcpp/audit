@@ -1,6 +1,6 @@
 # 12 — 协作工作流：GitLab Flow（release-branch 模型，GitHub 托管）
 
-> 本文件是 `audit` 仓库协作流程的单一事实源（2026-12-25 用户拍板：采用 **GitLab Flow（release-branch 模型）**，仓库托管在 GitHub `Fzcpp/audit`；2026-12-31 按 **ADR-033** 细化当前 Tower 阶段日常集成拓扑与清理/验收时点政策，2027-01-01 按 **ADR-034** 修订模型策略为显式 `UnseeFast/deepseek-v4.1-flash-1214` 并将并行度改为弹性目标约 60）。当前流程分两条明确路径：**日常路径（现行）**走本地 `audit-tower-base` + Tower 独立评审与 `tower.merge` + Chief 直推 `audit-tower-base:main` 到 `https://github.com/Fzcpp/audit.git`；**GitHub PR / 里程碑发布路径（可选或里程碑节点）**走 `release/vX.Y`、backport PR、`scope-guard`/`directed-tests`/`kernel-gate` 与标签门。同步规则：`AGENTS.md` §1A/§7、`README.md`、`docs/10-ENGINEERING-HANDBOOK.md` §9、`.github/**`、`tools/pr-gate/README.md` 与外层根仓 `AGENTS.md`「audit 项目」小节必须与本文件保持一致（路径均相对本仓仓根，仓根即 audit 内容，无 `audit/` 外层前缀）。
+> 本文件是 `audit` 仓库协作流程的单一事实源（2026-12-25 用户拍板：采用 **GitLab Flow（release-branch 模型）**，仓库托管在 GitHub `Fzcpp/audit`；2026-12-31 按 **ADR-033** 细化当前 Tower 阶段日常集成拓扑与清理/验收时点政策，2027-01-01 按 **ADR-034** 修订模型策略为显式 `UnseeFast/deepseek-v4.1-flash-1214` 并将并行度改为弹性目标约 60，随后按 **ADR-035** 将并发收敛为硬上限 32、持续目标约 26–30，并再次确认全员显式 `UnseeFast/deepseek-v4.1-flash-1214`）。当前流程分两条明确路径：**日常路径（现行）**走本地 `audit-tower-base` + Tower 独立评审与 `tower.merge` + Chief 直推 `audit-tower-base:main` 到 `https://github.com/Fzcpp/audit.git`；**GitHub PR / 里程碑发布路径（可选或里程碑节点）**走 `release/vX.Y`、backport PR、`scope-guard`/`directed-tests`/`kernel-gate` 与标签门。同步规则：`AGENTS.md` §1A/§7、`README.md`、`docs/10-ENGINEERING-HANDBOOK.md` §9、`.github/**`、`tools/pr-gate/README.md` 与外层根仓 `AGENTS.md`「audit 项目」小节必须与本文件保持一致（路径均相对本仓仓根，仓根即 audit 内容，无 `audit/` 外层前缀）。
 
 ## 1. GitLab Flow 原则与当前 Tower 日常集成拓扑
 
@@ -199,7 +199,7 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 - [ ] 缺陷目录按臂分文案：M348 相关规则 pure-js 命中标回归探测、D-HTML-05 等 pure-js 命中单独定性；仅 dom-adapter 命中标既有残余（§9.7.4）
 - [ ] runner 默认 dry-run + 预检；执行须显式锁目标（`teamDir` 或 `lockPath`+`slotsDir`），绝不默认真实 `.team/`；输出默认拒写 `reports/`（§9.7.5）
 - [ ] 跨工具改动配一致性测试：两条 CLI 消费同一 bundle 须逐字段同判（§9.7.6）；runner/orchestrator 接线补真实规格 dry-run 集成（§9.8.4）
-- [ ] （PR 路径）每 wake 处理 inbox、串行处理 CI 绿灯 PR（一合一核 tree）；并行度按 §10.2 弹性并发目标（约 60 并发，真活优先、不强凑，ADR-034）而非旧 6–8 目标（§9.8.1）或已取代的固定 32 上限
+- [ ] （PR 路径）每 wake 处理 inbox、串行处理 CI 绿灯 PR（一合一核 tree）；并行度按 §10.2 并发硬上限 32（worker 与 reviewer 合并计数、以 harness `TaskList` 在跑任务为准，持续目标约 26–30 个真实有用的并行任务，真活优先、不强凑，ADR-035 取代 ADR-034 的弹性 ~60）而非旧 6–8 目标（§9.8.1）
 - [ ] 开 PR 先核树哈希再合且串行开单；snapshot 提交先 `rebase --onto`、三点 diff 恰为 scope、分支 ref 已推进（§9.3/§9.8.2）
 - [ ] 改 `test/**` 已模拟 CI 缺外部依赖：缺 codec/基线 wasm/外部根时按既有约定 fail-closed 或 skip 并说明，不得本地绿 CI 红（§9.8.5）
 - [ ] 合并方式已定：代码 merge commit、docs/chore 单提交 squash；PR 路径不得跳过 `scope-guard`/`directed-tests`/`kernel-gate`/`review-clean`（§4/§9.8.3）
@@ -295,13 +295,13 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 
 ### 9.8 并行自动维持与巡检补位规则（M393–M404 批次）
 
-> 本节续 §9.7，只记并行维持、串行开单、真实规格 dry-run 与 CI 触发面四类新教训；与 §9.1–§9.7 重复的细节只给指针、不重抄。本节不新增、不放宽任何阈值或门禁。**ADR-032/ADR-033/ADR-034 覆盖说明**：本节成文于「每 wake 合绿灯 PR、6–8 并行」时期；现行日常合并走本地 `audit-tower-base` 的 `tower.review` + `tower.merge`（PR 与 CI 检查条款仅用于可选 GitHub PR 路径），并行度按 §10.2 弹性并发目标（约 60 并发，真活优先、不强凑，不设死线）。
+> 本节续 §9.7，只记并行维持、串行开单、真实规格 dry-run 与 CI 触发面四类新教训；与 §9.1–§9.7 重复的细节只给指针、不重抄。本节不新增、不放宽任何阈值或门禁。**ADR-032/ADR-033/ADR-034/ADR-035 覆盖说明**：本节成文于「每 wake 合绿灯 PR、6–8 并行」时期；现行日常合并走本地 `audit-tower-base` 的 `tower.review` + `tower.merge`（PR 与 CI 检查条款仅用于可选 GitHub PR 路径），并行度按 §10.2 并发硬上限 32（持续目标约 26–30，真活优先、不强凑，ADR-035 取代 ADR-034 的弹性 ~60）。
 
-- **条件更新（2026-12-30 ADR-032；2026-12-31 ADR-033 细化；2027-01-01 ADR-034 修订）**：「每 wake 三步：清 inbox → 合绿灯 PR → 不足 6 立即补位到 6–8」中的 **6–8 并行维持目标已由 §10 的弹性并发策略（约 60 并发目标，真活优先、不强凑、不设死线）取代**，「合绿灯 PR」在日常 Tower 路径改为「合 Tower 独立评审 clean 的分支入 `audit-tower-base`」；本节其余操作牙口（补位须有真实缺口出处、冲突面串行化、开单/合并串行与树哈希核对）继续有效，评审阻塞面在终态迁移期间按 §10.1/§10.3 收窄为四类。
+- **条件更新（2026-12-30 ADR-032；2026-12-31 ADR-033 细化；2027-01-01 ADR-034 修订；同日 ADR-035 再修订并发上限）**：「每 wake 三步：清 inbox → 合绿灯 PR → 不足 6 立即补位到 6–8」中的 **6–8 并行维持目标已由 §10 的并发硬上限 32（持续目标约 26–30 个真实有用的并行任务，真活优先、不强凑，ADR-035 取代 ADR-034 的弹性 ~60 / 不设死线）取代**，「合绿灯 PR」在日常 Tower 路径改为「合 Tower 独立评审 clean 的分支入 `audit-tower-base`」；本节其余操作牙口（补位须有真实缺口出处、冲突面串行化、开单/合并串行与树哈希核对）继续有效，评审阻塞面在终态迁移期间按 §10.1/§10.3 收窄为四类。
 
 #### 9.8.1 每 wake 调度顺序：清 inbox → 合评审 clean 的分支 → 按弹性并发目标补位（旧 6–8 目标已由 §10 取代）
 
-- **固定顺序，不得跳步**：① `tower.inbox.list()` 处理未读消息并 `ack`（`tower.complete` 在有未读时拒绝，见 `AGENTS.md` §8）；② 日常路径合并评审 clean 的分支：独立 Tower reviewer `tower.review` clean + Tower merge gate 通过（§10.1 四类阻塞面）、scope 无冲突，由 Tower `tower.merge` 串行一次一合入本地 `audit-tower-base`（PR 路径才按 §4 核 `scope-guard`/`directed-tests`/`kernel-gate` + `review-clean`）；③ 统计在途线程（`active` + 待评审未合入）：在弹性并发目标（§10.2 约 60 并发，可按真活供给与锁状况上下浮动，不设死线、不强凑）内从真实缺口补位，不再按旧「<6 补到 6–8」目标执行。
+- **固定顺序，不得跳步**：① `tower.inbox.list()` 处理未读消息并 `ack`（`tower.complete` 在有未读时拒绝，见 `AGENTS.md` §8）；② 日常路径合并评审 clean 的分支：独立 Tower reviewer `tower.review` clean + Tower merge gate 通过（§10.1 四类阻塞面）、scope 无冲突，由 Tower `tower.merge` 串行一次一合入本地 `audit-tower-base`（PR 路径才按 §4 核 `scope-guard`/`directed-tests`/`kernel-gate` + `review-clean`）；③ 统计在途线程（`active` + 待评审未合入）：在并发硬上限 32（§10.2，worker 与 reviewer 合并计数，以 harness `TaskList` 在跑任务为准；持续目标约 26–30 个真实有用的并行任务，真活优先、不强凑，ADR-035 取代 ADR-034 的弹性 ~60）内从真实缺口补位，不再按旧「<6 补到 6–8」目标执行。
 - **补位须有真实缺口出处**，禁止为凑数开重复或空转 mission：缺口取自台账/在途证据（如 M398 全量盘点后的干净环境复验 M406、PR #164 CI 红派生的修复 M403、登录恢复后的 L3 复跑 M404），派单时在 mission Context 写明缺口来源与验证口径（`survey` 零 diff 只写 `audit/out/**`，不得冒充 `build` 交付）。
 - **补位后仍守冲突面**：重复文件域的缺口先串行化（依赖或待前单合入），不在同一 wake 并行开多张抢同一文件的单（见 §9.8.2）。
 
@@ -329,9 +329,9 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 
 ## 10. 激进终态策略与 100% 终态零历史包袱工作政策（ADR-032 经 ADR-033 细化、ADR-034 修订，2027-01-01 起现行）
 
-> 本节是终态迁移期执行政策的流程单一事实源，对应 `DECISIONS.md` **ADR-032**（2026-12-30 用户指令：架构优先、迁移期允许回归、测试延后、评审四类阻塞面、原波次 32 并行）与 **ADR-033**（2026-12-31 用户指令：100% 终态零历史包袱、过渡债立即专项清理、浏览器冒烟与 pixel/box/性能及 M1/M2/M3/L3/L4 硬门后置到架构 100% 之后、Tower 日常 `audit-tower-base` + Chief 直推拓扑），以及 **ADR-034**（2027-01-01 用户指令：后台 worker 与 reviewer 统一显式 `UnseeFast/deepseek-v4.1-flash-1214`、弹性并发目标约 60、核心展平/二进制收口路线）。终态方向遵循 **ADR-030**（重 Rust 轻 JS）与 **ADR-028**（双端同核心、微信最终验收）。
+> 本节是终态迁移期执行政策的流程单一事实源，对应 `DECISIONS.md` **ADR-032**（2026-12-30 用户指令：架构优先、迁移期允许回归、测试延后、评审四类阻塞面、原波次 32 并行）与 **ADR-033**（2026-12-31 用户指令：100% 终态零历史包袱、过渡债立即专项清理、浏览器冒烟与 pixel/box/性能及 M1/M2/M3/L3/L4 硬门后置到架构 100% 之后、Tower 日常 `audit-tower-base` + Chief 直推拓扑），以及 **ADR-034**（2027-01-01 用户指令：后台 worker 与 reviewer 统一显式 `UnseeFast/deepseek-v4.1-flash-1214`、核心展平/二进制收口路线；其弹性并发目标约 60 已由 **ADR-035** 取代为并发硬上限 32、持续目标约 26–30）。终态方向遵循 **ADR-030**（重 Rust 轻 JS）与 **ADR-028**（双端同核心、微信最终验收）。
 >
-> **覆盖与保留关系**：ADR-033 第 2 项细化 ADR-032 第 2/3/8 条中「把过渡代码与测试债清理统一留到稳定化阶段」的时点（改为立即专项清理）；第 4 项取代 ADR-032 第 7 条模型策略（其模型条款现由 **ADR-034** 取代为显式 `UnseeFast/deepseek-v4.1-flash-1214`，ADR-033 其余 100% 零包袱与硬门后置条款继续有效）；第 5 项明确 ADR-032 第 6 条「每波收尾 commit+push」的当前 Tower 拓扑与对 ADR-027 第 1/3/5 条日常路径的细化；第 3 项与 ADR-032 第 3/4/8 条关于全量 `npm test`、wall-clock/性能硬门在架构收敛后恢复的时点一致，并扩展覆盖浏览器冒烟、pixel/box 对齐与 M3/L3/L4。ADR-032 的架构优先（第 1 条）、四类评审阻塞面（第 5 条）继续有效；原「波次最多 32 并行」已由 **ADR-034** 改为弹性并发目标约 60（真活优先、不强凑、不设死线）。本节在终态迁移期取代与之冲突的早期流程条款（§1 第 1/6 条逐合并 PR 与 PR 必需检查要求、§4 合并准入「仅 PR」、§9.8.1「6–8 并行维持目标」、`AGENTS.md` §2A/§6「每交付必跑全量 npm test」）；**硬边界 H1–H8、数值硬门本身（`00` §3/§4）与诚实口径红线从不放宽**。
+> **覆盖与保留关系**：ADR-033 第 2 项细化 ADR-032 第 2/3/8 条中「把过渡代码与测试债清理统一留到稳定化阶段」的时点（改为立即专项清理）；第 4 项取代 ADR-032 第 7 条模型策略（其模型条款现由 **ADR-034** 取代为显式 `UnseeFast/deepseek-v4.1-flash-1214`，ADR-033 其余 100% 零包袱与硬门后置条款继续有效）；第 5 项明确 ADR-032 第 6 条「每波收尾 commit+push」的当前 Tower 拓扑与对 ADR-027 第 1/3/5 条日常路径的细化；第 3 项与 ADR-032 第 3/4/8 条关于全量 `npm test`、wall-clock/性能硬门在架构收敛后恢复的时点一致，并扩展覆盖浏览器冒烟、pixel/box 对齐与 M3/L3/L4。ADR-032 的架构优先（第 1 条）、四类评审阻塞面（第 5 条）继续有效；原「波次最多 32 并行」经 **ADR-034** 一度改为弹性并发目标约 60，现由 **ADR-035**（2027-01-01 用户最新指令「并行度上限 32」）取代为**并发硬上限 32（worker 与 reviewer 合并计数，以 harness `TaskList` 在跑任务为准；持续目标约 26–30 个真实有用的并行任务，真活优先、不强凑）**。本节在终态迁移期取代与之冲突的早期流程条款（§1 第 1/6 条逐合并 PR 与 PR 必需检查要求、§4 合并准入「仅 PR」、§9.8.1「6–8 并行维持目标」、`AGENTS.md` §2A/§6「每交付必跑全量 npm test」）；**硬边界 H1–H8、数值硬门本身（`00` §3/§4）与诚实口径红线从不放宽**。
 
 ### 10.1 架构优先与 100% 终态零历史包袱总则
 
@@ -358,7 +358,7 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 
 ### 10.2 弹性并发、日常集成拓扑与推送纪律
 
-1. **弹性并发目标约 60（ADR-034，取代固定波次上限 32）**：由主管/Tower 按真实缺口派发，**并行度弹性保持约 60 并发**（可按真活供给与锁状况上下浮动，不设死线、不强凑；取代 §9.8.1 旧 6–8 维持目标与旧「每波最多 32 个并行 worker」固定上限）；**严禁制造无价值任务凑并发**——要做有用的工作而不是凑数。冲突文件域仍按既有规则串行化或拆分 scope。
+1. **并发硬上限 32（ADR-035，2027-01-01 用户最新指令，取代 ADR-034 弹性目标约 60）**：用户原话「并行度上限 32，如果能提升并行度尽量提升到 32，全力以赴！」。在途后台 agent **硬上限 32**（worker 与 reviewer 合并计数，以 harness `TaskList` 实时在跑任务为准，不以陈旧 roster 条目计数），**持续目标约 26–30 个真实有用的并行任务**，由主管/Tower 按真实缺口派发；ADR-034 的弹性 ~60 / 不设死线条款已由 ADR-035 取代（取代 §9.8.1 旧 6–8 维持目标）；**严禁制造无价值任务凑并发**——要做有用的工作而不是凑数。冲突文件域仍按既有规则串行化或拆分 scope。
 2. **日常开发、合并与推送链路（ADR-033 第 5 项）**：
    - **工作区与分支**：worker 在各自 Tower worktree `D:/Projects2027/lowpoly-game/.tower/worktrees/wt-N/`（或 Tower 分配的对应 worktree）工作，**仓根即 `Fzcpp/audit` 内容**（`src/`、`crates/`、`tools/`、`test/`、`docs/`、`AGENTS.md`、`package.json` 直接在仓根下，**无 `audit/` 外层前缀**）。本地日常基分支为 **`audit-tower-base`**，检出在 Chief 使用的本地主检出（当前 `D:/Projects2027/lowpoly-game`）；worker 不进入主检出写入或提交。
    - **日常合并链路**：worker 在各自 worktree 按 scope 显式 `git add <path>` + `git commit`（**worker 绝不执行 `git push`，也绝不自己开 GitHub PR**）→ `tower.complete` → 独立 Tower reviewer 评审（`tower.review`）→ Tower 经 `tower.merge` 串行合入本地 `audit-tower-base`。
@@ -380,12 +380,12 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 | M1/M2/M3/L3/L4 正式验收 | 全部后置到架构 100% 之后；当前一律维持「未通过 / 未验（NOT-passed）」现状表述 | 实跑正式硬门验收（M2 排除披露按 ADR-024、微信 L4 真机性能为准/L3 佐证按 ADR-025）；未真实通过前绝不写成已过 |
 | 评审阻塞项 | 仅 ① 架构 / ② 数据完整性 / ③ 内存安全 / ④ ABI 契约（现行 ABI 5 `dist-v5` live pin、`0x7ffffffe`）四类 | 恢复完整评审牙口（§9.1–§9.8 适用条目） |
 | 日常集成与推送 | 独立 Tower 评审（`tower.review`）+ `tower.merge` 入本地 `audit-tower-base` → Chief 临时 `http.extraheader` + `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` 直推 `https://github.com/Fzcpp/audit.git` 的 `audit-tower-base:main`（worker 不 push；GitHub PR 流为可选路径，不虚报 PR 检查） | 日常路径是否调整由用户拍板；里程碑发布始终按 §5 release-branch / cherry-pick `-x` / upstream first |
-| 模型 | 后台 worker 与 reviewer 统一显式 **`UnseeFast/deepseek-v4.1-flash-1214`**（max 思考；ADR-034 取代 ADR-033 的 kimi 模型条款） | 变更仅用户本人拍板可改（ADR-034） |
+| 模型 | 后台 worker 与 reviewer 统一显式 **`UnseeFast/deepseek-v4.1-flash-1214`**（max 思考；ADR-034 取代 ADR-033 的 kimi 模型条款，ADR-035 再次确认） | 变更仅用户本人拍板可改（ADR-034/ADR-035） |
 | 硬门数值与诚实红线 | 不修改、不放宽（`00` §3/§4）；H5 诚实红线与 PolyForm Noncommercial 1.0.0、锁定基线 `c8b2f04` 只读纪律不变 | 同左，恢复执行与验收 |
 
 ### 10.4 模型策略（ADR-034：后台 worker 与 reviewer 统一显式 `UnseeFast/deepseek-v4.1-flash-1214`，取代 ADR-033 模型条款）
 
-- **统一模型（所有后台 worker 与 reviewer）**：编码、清理、文档、视觉（截图/像素核对）及独立评审的**所有后台 worker 与 reviewer 统一使用 `UnseeFast/deepseek-v4.1-flash-1214`**（max 思考）。Chief 调用 `tower.spawn` 时 worker 与 reviewer 都必须**显式传 `model: 'UnseeFast/deepseek-v4.1-flash-1214'`**（reviewer 省略 `model` 会默认落到 `kimi-code/k3.2-flash`，用户明确禁止后台 agent 再用 kimi）。本条**取代 ADR-033 第 4 项的 kimi 模型条款**；ADR-033 其余 100% 终态零包袱与硬门后置条款继续有效。
+- **统一模型（所有后台 worker 与 reviewer）**：编码、清理、文档、视觉（截图/像素核对）及独立评审的**所有后台 worker 与 reviewer 统一使用 `UnseeFast/deepseek-v4.1-flash-1214`**（max 思考）。Chief 调用 `tower.spawn` 时 worker 与 reviewer 都必须**显式传 `model: 'UnseeFast/deepseek-v4.1-flash-1214'`**（reviewer 省略 `model` 会默认落到 `kimi-code/k3.2-flash`，用户明确禁止后台 agent 再用 kimi；ADR-035 再次确认该模型策略）。本条**取代 ADR-033 第 4 项的 kimi 模型条款**；ADR-033 其余 100% 终态零包袱与硬门后置条款继续有效。
 - **历史记录（已被 ADR-034 取代）**：ADR-033 曾于 2026-12-31 记录用户原话「用unsee的kimi没问题，加油」并据此将全员模型暂定为 `Unsee/kimi-k3.2-flash`；用户 2027-01-01 最新多次指令明确后台 worker 与 reviewer 一律使用 deepseek，故该模型条款已被本条取代，仅作历史记录保留。模型选型结论以用户拍板为准；通道表现为会话运行观测记录（非本仓代码单元测试可证事实，也不对外部服务商内部机制做因果断言）。
 
 ### 10.5 诚实口径与红线绝不放宽
