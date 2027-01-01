@@ -173,6 +173,11 @@ function numEq(a, b) {
 function compareTypedRefPair(a, b) {
   return (a[0] - b[0]) || (a[1] - b[1]);
 }
+// Numeric (kindIndex * 2^32 + ref) key form of compareTypedRefPair: kind
+// strings never subtract, so the effective order is by ref (stable for ties).
+function compareTypedKeyRef(a, b) {
+  return (a % 4294967296) - (b % 4294967296);
+}
 
 function styleFieldsParts(source, sink, depth) {
   if (source == null || depth > 3) return;
@@ -357,6 +362,44 @@ export function createLayoutEngine(options = {}) {
     'getMathLengthDecomps', 'getTextStyle',
   ];
   const hookSources = HOOK_NAMES;
+  const PSEUDO_STYLE_IDX = HOOK_NAMES.indexOf('getPseudoStyle');
+  const PSEUDO_BOX_IDX = HOOK_NAMES.indexOf('getPseudoBox');
+  const V2_GETTER_IDX = HOOK_NAMES.indexOf('getStyleRecordV2');
+  // Hit-preflight scratch reused across clean per-frame comparisons so a
+  // cache hit allocates no per-node probe/pair/part arrays.
+  const V2_PROBE = new Uint32Array(V2_WORDS);
+  const hitPair = [null, null];
+  const hitHookFns = new Array(hookSources.length);
+  const hitStack = [];
+  const hitSeen = new Set();
+  const hitNodes = [];
+  const hitTypedKeys = [];
+  const hitTypedSeen = new Set();
+  let hitBusy = false;
+  // Sink that compares styleFieldsParts pushes against a cached parts array
+  // element by element (same NaN-equal number semantics as fieldsEqual).
+  // push takes 1, 2 or 3 arguments (#err / key+val / #sm|#m1|#m2 tag+key+val).
+  const fieldCompareSink = {
+    arr: null,
+    idx: 0,
+    bad: false,
+    push() {
+      if (this.bad) return;
+      const arr = this.arr;
+      const i = this.idx;
+      const count = arguments.length;
+      if (i + count > arr.length) { this.bad = true; return; }
+      for (let k = 0; k < count; k++) {
+        const a = arguments[k];
+        const x = arr[i + k];
+        if (x !== a && !(typeof x === 'number' && typeof a === 'number' && Number.isNaN(x) && Number.isNaN(a))) {
+          this.bad = true;
+          return;
+        }
+      }
+      this.idx = i + count;
+    },
+  };
 
   function isTextLike(node) {
     if (!node || typeof node !== 'object') return false;
@@ -416,8 +459,8 @@ export function createLayoutEngine(options = {}) {
   const SPAN_ATTR_NAMES = ['colspan', 'rowspan', 'colSpan', 'rowSpan', 'span'];
   const SPAN_MAP_KEYS = ['colspan', 'colSpan', 'rowspan', 'rowSpan', 'span'];
   const AT_KEYS = NODE_EXTRA_KEYS.map((k) => '@' + k);
-  function styleFieldsOfNode(node, record) {
-    const parts = [];
+  function styleFieldsOfNode(node, record, sink) {
+    const parts = sink;
     try {
       styleFieldsParts(record, parts, 0);
       const style = node.style;
@@ -728,7 +771,7 @@ export function createLayoutEngine(options = {}) {
     const v = effectiveHook(co, 'getStyleRecordV2');
     return v;
   }
-  function v2RecordFor(node, getter, carriedRecord) {
+  function v2RecordFor(node, getter, carriedRecord, out, probe) {
     // Mirror rust-layout resolveStyleFor precedence (S6-5d v2-only):
     // 1) the carried record (getStyleRecord / node field) wins when it is a
     //    valid 128-word StyleRecord v2 row;
@@ -738,19 +781,19 @@ export function createLayoutEngine(options = {}) {
     //    record itself). A v1 80-word record is never converted.
     const carried = carriedRecord == null ? defaultRecordOf(node) : carriedRecord;
     if (carried != null && typeof carried === 'object') {
-      const probe = new Uint32Array(V2_WORDS);
-      if (fillV2Words(probe, 0, carried)) return [carried, null];
+      if (fillV2Words(probe, 0, carried)) { out[0] = carried; out[1] = null; return; }
     }
     let hooked = null;
     if (getter) {
       try { hooked = getter(node, null); } catch (_e) { hooked = null; }
     }
-    if (hooked) return [hooked, null];
+    if (hooked) { out[0] = hooked; out[1] = null; return; }
     const stamped = safeGet(node, 'styleRecordV2');
-    if (!stamped) return [null, null];
+    if (!stamped) { out[0] = null; out[1] = null; return; }
     const stampedSource = safeGet(node, 'styleRecord');
-    if (!stampedSource || stampedSource === carried) return [null, stamped];
-    return [null, null];
+    if (!stampedSource || stampedSource === carried) { out[0] = null; out[1] = stamped; return; }
+    out[0] = null;
+    out[1] = null;
   }
   function sideTablesV2Of(callOptions) {
     const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
@@ -832,14 +875,18 @@ export function createLayoutEngine(options = {}) {
     const v2Ok = new Array(n * 2);
     const refSeen = new Set();
     const typedRefs = [];
+    const probe = new Uint32Array(V2_WORDS);
+    const pair = [null, null];
     for (let i = 0; i < n; i++) {
       const node = nodes[i];
       const rec = recordFor(node, getter);
       texts[i] = isTextLike(node) ? nodeTextOf(node) : '';
-      fields[i] = styleFieldsOfNode(node, rec);
+      const parts = [];
+      styleFieldsOfNode(node, rec, parts);
+      fields[i] = parts;
       const kids = childListOf(node);
       childShapes[i] = kids ? kids.length : -1;
-      const pair = v2RecordFor(node, v2Getter, rec);
+      v2RecordFor(node, v2Getter, rec, pair, probe);
       for (let s = 0; s < 2; s++) {
         const slot = i * 2 + s;
         v2Ok[slot] = fillV2Words(v2Words, slot * V2_WORDS, pair[s]);
@@ -847,7 +894,7 @@ export function createLayoutEngine(options = {}) {
           for (let k = 0; k < V2_REF_COUNT; k++) {
             const r = v2Words[slot * V2_WORDS + V2_REF_FIRST + k] >>> 0;
             if (r !== 0) {
-              const key = k + ':' + r;
+              const key = k * 4294967296 + r;
               if (!refSeen.has(key)) { refSeen.add(key); typedRefs.push([SIDE_TABLE_KIND[k], r]); }
             }
           }
@@ -860,12 +907,10 @@ export function createLayoutEngine(options = {}) {
 
     // Hook identities + pseudoEnabled gate (hook outputs are captured by
     // recording during a real pass and replayed lazily on identity change).
-    const hookFnIds = new Array(hookSources.length);
-    for (let h = 0; h < hookSources.length; h++) hookFnIds[h] = hookFns[h];
-    const pseudoEnabled = typeof hookFns[HOOK_NAMES.indexOf('getPseudoStyle')] === 'function'
-      || typeof hookFns[HOOK_NAMES.indexOf('getPseudoBox')] === 'function';
+    const pseudoEnabled = typeof hookFns[PSEUDO_STYLE_IDX] === 'function'
+      || typeof hookFns[PSEUDO_BOX_IDX] === 'function';
 
-    return { rootNode, vp, meas, rfs, tod, fontAssetSig, pseudoEnabled, nodes, texts, fields, childShapes, hookFnIds, v2Words, v2Ok, typedRefs, typedVals, sideTablesV2Fn: effectiveHook(co, 'getStyleRecordV2SideTables'), sideTablesV2Ref: sideTablesV2 };
+    return { rootNode, vp, meas, rfs, tod, fontAssetSig, pseudoEnabled, nodes, texts, fields, childShapes, hookFnIds: hookFns, v2Words, v2Ok, typedRefs, typedVals, sideTablesV2Fn: effectiveHook(co, 'getStyleRecordV2SideTables'), sideTablesV2Ref: sideTablesV2 };
   }
 
   function dirtyHinted(callOptions) {
@@ -950,6 +995,136 @@ export function createLayoutEngine(options = {}) {
       }
     }
     return true;
+  }
+
+  // Allocation-free cache-hit preflight: mirrors captureSnapshot + canReuse
+  // field for field, but compares the live tree straight against the cached
+  // snapshot using reusable scratch instead of building fresh per-node
+  // arrays/buffers for a result that is discarded on every hit.
+  function snapshotMatchesCache(cached, rootNode, co) {
+    if (!cached || cached.rootNode !== rootNode || !cached.vp) return false;
+    let vp = safeGet(co, 'viewport');
+    if (!vp || typeof vp !== 'object') vp = safeGet(opts, 'viewport');
+    if (!vp || typeof vp !== 'object') return false;
+    const vpWidth = Number(vp.width);
+    const vpHeight = Number(vp.height);
+    const scrollX = vp.scrollX !== undefined && vp.scrollX !== null ? Number(vp.scrollX) : Number(safeGet(vp, 'scrollLeft'));
+    const scrollY = vp.scrollY !== undefined && vp.scrollY !== null ? Number(vp.scrollY) : Number(safeGet(vp, 'scrollTop'));
+    const dpr = vp.dpr !== undefined && vp.dpr !== null ? Number(vp.dpr) : undefined;
+    if (!numEq(cached.vp.width, vpWidth) || !numEq(cached.vp.height, vpHeight)) return false;
+    if (!numEq(cached.vp.scrollX, scrollX) || !numEq(cached.vp.scrollY, scrollY)) return false;
+    if (!numEq(cached.vp.dpr, dpr)) return false;
+    const meas = typeof safeGet(co, 'measureTextRun') === 'function' ? co.measureTextRun : (typeof opts.measureTextRun === 'function' ? opts.measureTextRun : null);
+    if (cached.meas !== meas) return false;
+    if (!numEq(cached.rfs, rootFontSizeOf(co))) return false;
+    if (cached.tod !== textOverflowDefaultOf(co)) return false;
+    if (cached.fontAssetSig !== fontAssetSigOf(co)) return false;
+    for (let h = 0; h < hookSources.length; h++) hitHookFns[h] = effectiveHook(co, hookSources[h]);
+    const pseudoEnabled = typeof hitHookFns[PSEUDO_STYLE_IDX] === 'function'
+      || typeof hitHookFns[PSEUDO_BOX_IDX] === 'function';
+    if (cached.pseudoEnabled !== pseudoEnabled) return false;
+
+    // Same pre-order walk as collectNodes, into the reusable hitNodes list.
+    hitStack.length = 0;
+    hitSeen.clear();
+    hitNodes.length = 0;
+    hitStack.push(rootNode);
+    let guard = 0;
+    while (hitStack.length > 0 && guard <= 200000) {
+      guard += 1;
+      const node = hitStack.pop();
+      if (!node || typeof node !== 'object' || hitSeen.has(node)) continue;
+      hitSeen.add(node);
+      hitNodes.push(node);
+      if (isTextLike(node)) continue;
+      const kids = childListOf(node);
+      if (kids) for (let i = kids.length - 1; i >= 0; i--) hitStack.push(kids[i]);
+    }
+    const cachedNodes = cached.nodes;
+    const n = cachedNodes.length;
+    if (hitNodes.length !== n) return false;
+    for (let i = 0; i < n; i++) {
+      const node = hitNodes[i];
+      if (cachedNodes[i] !== node) return false;
+      const kids = childListOf(node);
+      if (cached.childShapes[i] !== (kids ? kids.length : -1)) return false;
+      const text = isTextLike(node) ? nodeTextOf(node) : '';
+      if (cached.texts[i] !== text) return false;
+    }
+    const cv = cached.v2Words;
+    const cOk = cached.v2Ok;
+    if (!cv || !cOk || cv.length !== n * 2 * V2_WORDS || cOk.length !== n * 2) return false;
+    const getter = styleGetterOf(co);
+    const v2Getter = hitHookFns[V2_GETTER_IDX];
+    hitTypedKeys.length = 0;
+    hitTypedSeen.clear();
+    for (let i = 0; i < n; i++) {
+      const node = hitNodes[i];
+      const rec = recordFor(node, getter);
+      const cachedFields = cached.fields[i];
+      if (!cachedFields) return false;
+      fieldCompareSink.arr = cachedFields;
+      fieldCompareSink.idx = 0;
+      fieldCompareSink.bad = false;
+      styleFieldsOfNode(node, rec, fieldCompareSink);
+      if (fieldCompareSink.bad || fieldCompareSink.idx !== cachedFields.length) return false;
+      v2RecordFor(node, v2Getter, rec, hitPair, V2_PROBE);
+      for (let s = 0; s < 2; s++) {
+        const slot = i * 2 + s;
+        const ok = fillV2Words(V2_PROBE, 0, hitPair[s]);
+        if (cOk[slot] !== ok) return false;
+        const base = slot * V2_WORDS;
+        for (let k = 0; k < V2_WORDS; k++) {
+          if (cv[base + k] !== V2_PROBE[k]) return false;
+        }
+        if (ok) {
+          for (let k = 0; k < V2_REF_COUNT; k++) {
+            const r = V2_PROBE[V2_REF_FIRST + k] >>> 0;
+            if (r !== 0) {
+              const key = k * 4294967296 + r;
+              if (!hitTypedSeen.has(key)) { hitTypedSeen.add(key); hitTypedKeys.push(key); }
+            }
+          }
+        }
+      }
+    }
+    hitTypedKeys.sort(compareTypedKeyRef);
+    const cachedRefs = cached.typedRefs;
+    const cachedVals = cached.typedVals;
+    if (!cachedRefs || !cachedVals || cachedRefs.length !== hitTypedKeys.length || cachedVals.length !== hitTypedKeys.length) return false;
+    const sideTablesV2 = sideTablesV2Of(co);
+    for (let i = 0; i < hitTypedKeys.length; i++) {
+      const key = hitTypedKeys[i];
+      const kind = Math.floor(key / 4294967296);
+      const ref = key - kind * 4294967296;
+      const pair = cachedRefs[i];
+      if (pair[0] !== SIDE_TABLE_KIND[kind] || pair[1] !== ref) return false;
+      if (typedEntryDesc(sideTablesV2, SIDE_TABLE_KIND[kind], ref) !== cachedVals[i]) return false;
+    }
+    const recorded = cached.hookCalls;
+    if (recorded) {
+      for (let h = 0; h < hookSources.length; h++) {
+        const oldFn = cached.hookFnIds[h];
+        const newFn = hitHookFns[h];
+        if (oldFn === newFn) continue;
+        if (!oldFn || !newFn) return false;
+        const log = recorded[h];
+        if (!log) return false;
+        if (log.size === 0) continue;
+        if (!replayLogMatches(newFn, log)) return false;
+      }
+    }
+    return true;
+  }
+
+  function tryReuse(cached, rootNode, co) {
+    if (hitBusy) return canReuse(cached, captureSnapshot(rootNode, co));
+    hitBusy = true;
+    try {
+      return snapshotMatchesCache(cached, rootNode, co);
+    } finally {
+      hitBusy = false;
+    }
   }
 
   function valueEq(a, b, depth) {
@@ -1105,11 +1280,9 @@ export function createLayoutEngine(options = {}) {
       return res;
     }
     const forced = dirtyHinted(co);
-    // Re-capture for the hit comparison only when the cached pass ran on this
-    // exact root: canReuse rejects any other root anyway, and a miss always
-    // re-fingerprints after the pass so a pre-pass capture would be discarded.
-    let fresh = cache && !forced && cache.root === rootNode ? captureSnapshot(rootNode, co) : null;
-    if (cache && !forced && canReuse(cache.parts, fresh)) {
+    // Hit preflight compares the live tree against the cached snapshot with
+    // reusable scratch; a miss re-fingerprints fresh after the pass.
+    if (cache && !forced && cache.root === rootNode && tryReuse(cache.parts, rootNode, co)) {
       cacheHits += 1;
       return cache.result;
     }
@@ -1147,7 +1320,7 @@ export function createLayoutEngine(options = {}) {
     };
     lastResult = wrapped;
     lastById = buildById(wrapped);
-    fresh = captureSnapshot(rootNode, co);
+    const fresh = captureSnapshot(rootNode, co);
     fresh.hookCalls = recordedHooks;
     cache = { root: rootNode, parts: fresh, result: wrapped };
     return wrapped;
