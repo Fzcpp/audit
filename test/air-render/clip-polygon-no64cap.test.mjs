@@ -208,8 +208,8 @@ function independentCoverage(points, fillRule, px, py, dpr = 1) {
 
 // Literal transliteration of the clipShapeCoverage() polygon branch in
 // shaders.mjs (M1473): header texel row[0..3] = [kind, fillRule, pointCount, 0],
-// vertex i at texel (1 + 2i) -> row[(1 + 2i) * 4], loop ceiling
-// MAX_CLIP_POINTS with early break at n = min(pointCount, ceiling). Asserts
+// vertex i at texel (1 + 2i) -> row[(1 + 2i) * 4], non-constant loop bound
+// loopN = n = min(pointCount, ceiling) (equivalent to iterating [0, n)). Asserts
 // every fetched texel stays inside the row bounds (no row-width overlap).
 function evalPolygonCoverageFromRow(row, px, py, dpr = 1) {
   const kind = Math.round(row[0]);
@@ -495,12 +495,15 @@ test('M1473 constants: 4096-point domain ceiling, 64-point base bucket, dynamic 
     );
   }
 
-  // Shader seam: loop ceiling is the 4096 domain constant with an early break
-  // at the header point count; the old 64-point loop is gone.
+  // Shader seam: loop bound is the non-constant local loopN = n (n = header
+  // point count clamped to the 4096 domain constant, no early-break needed);
+  // the old constant MAX_CLIP_POINTS loop and the 64-point loop are both gone.
   assert.ok(MAIN_FRAGMENT_SHADER.includes('const int MAX_CLIP_POINTS = 4096;'));
   assert.ok(MAIN_FRAGMENT_SHADER.includes('int n = min(pointCount, MAX_CLIP_POINTS);'));
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('for (int i = 0; i < MAX_CLIP_POINTS; i++) {'));
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('if (i >= n) break;'));
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('int loopN = n;'));
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('for (int i = 0; i < loopN; i++) {'));
+  assert.ok(!MAIN_FRAGMENT_SHADER.includes('for (int i = 0; i < MAX_CLIP_POINTS; i++)'));
+  assert.ok(!MAIN_FRAGMENT_SHADER.includes('if (i >= n) break;'));
   assert.ok(MAIN_FRAGMENT_SHADER.includes('if (pointCount < 3) return 0.0;'));
   assert.ok(MAIN_FRAGMENT_SHADER.includes('vec2 cur = texelFetch(uClipTable, ivec2(1 + i * 2, slot), 0).xy;'));
   assert.ok(MAIN_FRAGMENT_SHADER.includes('vec2 prev = texelFetch(uClipTable, ivec2(1 + (n - 1) * 2, slot), 0).xy;'));
