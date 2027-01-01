@@ -1577,6 +1577,22 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
     }
 
+    /// 原子行内级盒（inline-block/inline-flex/inline-grid）带显式盒尺寸或非文本内容时
+    /// 不能当作文本行扁平化：ABI v2 宿主把匿名文本行也编码成 display:inline-block，
+    /// 但它们没有显式 width/height 且只有文本 run，仍须按文本行走。
+    fn is_atomic_inline_box(&self, kid: usize, kid_style: &CompiledStyle) -> bool {
+        let display = kid_style.display();
+        let atomic = crate::style::contains_sub(display, "inline-block")
+            || crate::style::contains_sub(display, "inline-flex")
+            || crate::style::contains_sub(display, "inline-grid")
+            || crate::style::contains_sub(display, "inline-table");
+        if !atomic { return false; }
+        let font = self.font_size_of(kid, 16.0);
+        let explicit_w = kid_style.width_len(0.0, font).map(|v| v > 0.0).unwrap_or(false);
+        let explicit_h = kid_style.height_len(0.0, font).map(|v| v > 0.0).unwrap_or(false);
+        explicit_w || explicit_h || !self.nodes.children(kid).is_empty()
+    }
+
     /// ABI v2 行内树流：文本节点是独立行，没有挂在父行上的 inline 条目。检查 `parent`
     /// 是否只有行内级子节点（文本行或 inline 子盒），用于决定 inline 包装盒是否可扁平化。
     fn v2_flow_children_all_inline(&self, parent: usize) -> bool {
@@ -1587,7 +1603,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 continue;
             }
             any = true;
-            let is_text_row = !self.inline_of(kid).is_empty() && self.nodes.children(kid).is_empty();
+            let is_text_row = !self.inline_of(kid).is_empty() && self.nodes.children(kid).is_empty() && !self.is_atomic_inline_box(kid, &kid_style);
             if is_text_row {
                 continue;
             }
@@ -1627,7 +1643,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 continue;
             }
             let entries: Vec<InlineEntry> = self.inline_of(kid).to_vec();
-            let is_text_row = !entries.is_empty() && self.nodes.children(kid).is_empty();
+            let is_text_row = !entries.is_empty() && self.nodes.children(kid).is_empty() && !self.is_atomic_inline_box(kid, &kid_style);
             if is_text_row {
                 let (run_preserve, _) = kid_style.white_space_flags();
                 for entry in entries.iter() {

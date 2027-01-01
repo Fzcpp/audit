@@ -121,7 +121,7 @@ test('M898: .mode-card::before inset:0 covers the card exactly', () => {
   assert.deepEqual(rect(before), rect(cardBox));
 });
 
-test('M898: counter(rank) pseudo boxes carry the rank digits end to end', { todo: 'pre-existing kernel layout gap: pseudo inline-block explicit box (24x24) collapses to the measured text box; counter text still resolves (filed as finding)' }, () => {
+test('M898: counter(rank) pseudo boxes carry the rank digits end to end', () => {
   const { r, lt, lis } = buildTree();
   lis.forEach((li, i) => {
     const info = r.getPseudoContent(li, '::before', { viewport: VP });
