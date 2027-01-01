@@ -158,6 +158,7 @@ import {
 } from '../air-assembly/layout-options.mjs';
 import { encodeUst1 } from '../air-contracts/ust1-codec.mjs';
 import {
+  SIDE_TABLE_REF_WORD,
   SIDE_V2_BORDER_COLLAPSE,
   SIDE_V2_CAPTION_SIDE,
   SIDE_V2_EMPTY_CELLS,
@@ -266,6 +267,70 @@ const FONT_ASSET_FALLBACK_STATUSES = new Set([21, 22, 23, 24, 25, 26, 39]);
 function normalizeFontFamilyKey(value) {
   if (typeof value !== 'string') return '';
   return value.trim().replace(/^['"]|['"]$/g, '').trim().toLowerCase();
+}
+
+const FONT_ASSET_STYLE_ORDER = Object.freeze({
+  normal: Object.freeze(['normal', 'oblique', 'italic']),
+  italic: Object.freeze(['italic', 'oblique', 'normal']),
+  oblique: Object.freeze(['oblique', 'italic', 'normal']),
+});
+const SIDE_V2_FONT_STYLE_NAMES = Object.freeze({ 1: 'normal', 2: 'italic', 3: 'oblique' });
+
+function normalizeFontAssetWeight(value, fallback = 400) {
+  const fb = typeof fallback === 'number' && Number.isFinite(fallback) && fallback >= 1 && fallback <= 1000
+    ? fallback
+    : 400;
+  if (value === undefined || value === null || value === '') return fb;
+  if (typeof value === 'string') {
+    const text = value.trim().toLowerCase();
+    if (text === 'normal') return 400;
+    if (text === 'bold') return 700;
+    if (text === '') return fb;
+    const first = text.split(/\s+/)[0];
+    const n = Number(first);
+    if (!Number.isFinite(n) || n < 1) return fb;
+    return n > 1000 ? 1000 : n;
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) return fb;
+  return value > 1000 ? 1000 : value;
+}
+
+function normalizeFontAssetStyle(value) {
+  if (typeof value !== 'string') return 'normal';
+  const text = value.trim().toLowerCase();
+  if (text === 'normal' || text === 'italic' || text === 'oblique') return text;
+  if (/^oblique\s+[+-]?\d+(?:\.\d+)?\s*deg$/.test(text)) return 'oblique';
+  if (/^[+-]?\d+(?:\.\d+)?\s*deg$/.test(text)) return 'oblique';
+  return 'normal';
+}
+
+// CSS Fonts 4 weight buckets (mirrors air-font-stack weightPreferenceRank so 600 matches 700).
+function fontAssetWeightPreferenceRank(weight, target) {
+  if (target >= 400 && target <= 500) {
+    if (weight >= target && weight <= 500) return weight - target;
+    if (weight < target) return 2000 + (target - weight);
+    return 4000 + (weight - 500);
+  }
+  if (target < 400) {
+    if (weight <= target) return target - weight;
+    return 2000 + (weight - target);
+  }
+  if (weight >= target) return weight - target;
+  return 2000 + (target - weight);
+}
+
+function sortFontAssetFacesByMatch(list, targetWeight, targetStyle) {
+  if (list.length <= 1) return list;
+  const styleOrder = FONT_ASSET_STYLE_ORDER[normalizeFontAssetStyle(targetStyle)];
+  return list.slice().sort((a, b) => {
+    const sa = styleOrder.indexOf(a.style);
+    const sb = styleOrder.indexOf(b.style);
+    const ra = sa >= 0 ? sa : styleOrder.length;
+    const rb = sb >= 0 ? sb : styleOrder.length;
+    if (ra !== rb) return ra - rb;
+    return fontAssetWeightPreferenceRank(a.weight, targetWeight)
+      - fontAssetWeightPreferenceRank(b.weight, targetWeight);
+  });
 }
 
 // Comma-separated CSS family list / array -> trimmed family names.
@@ -4233,9 +4298,19 @@ export function createRustLayout(options = {}) {
       if (value === undefined || value === null) return;
       let family = typeof familyHint === 'string' && familyHint.trim() !== '' ? familyHint.trim() : null;
       let primary = false;
+      let weight;
+      let style;
       let input = value;
       if (input && typeof input === 'object' && !Array.isArray(input) && toFontAssetBytes(input) === null) {
         primary = input.primary === true;
+        const rawWeight = input.weight !== undefined ? input.weight : input.fontWeight;
+        const rawStyle = input.style !== undefined ? input.style : input.fontStyle;
+        if (rawWeight !== undefined && rawWeight !== null && rawWeight !== '') {
+          weight = normalizeFontAssetWeight(rawWeight, 400);
+        }
+        if (typeof rawStyle === 'string' && rawStyle.trim() !== '') {
+          style = normalizeFontAssetStyle(rawStyle);
+        }
         if (input.codePoints === undefined && input.advances === undefined && input.advancesUnits === undefined
           && (input.bytes !== undefined || input.asset !== undefined || input.fontAsset !== undefined)) {
           const inner = input.bytes !== undefined ? input.bytes
@@ -4269,6 +4344,8 @@ export function createRustLayout(options = {}) {
         family,
         familyKey: family ? normalizeFontFamilyKey(family) : '',
         primary,
+        weight: weight !== undefined ? weight : 400,
+        style: style !== undefined ? style : 'normal',
         bytes,
         decoded,
       });
@@ -4315,7 +4392,9 @@ export function createRustLayout(options = {}) {
     const assets = [];
     const seenTokens = new Map();
     const pushUnique = (asset) => {
-      const token = fontAssetBytesToken(asset.bytes);
+      // Byte-identical faces with different descriptors (e.g. same FAF1 registered as
+      // weight 400 and weight 700) must keep separate asset entries so both faces exist.
+      const token = `${fontAssetBytesToken(asset.bytes)}#${asset.weight}#${asset.style}`;
       const existing = seenTokens.get(token);
       if (existing !== undefined) {
         if (asset.primary) existing.primary = true;
@@ -4337,17 +4416,42 @@ export function createRustLayout(options = {}) {
       const asset = assets[i];
       asset.id = i + 1;
       if (asset.primary && !defaultAsset) defaultAsset = asset;
-      if (asset.familyKey && !byFamily.has(asset.familyKey)) byFamily.set(asset.familyKey, asset);
+      if (asset.familyKey) {
+        let list = byFamily.get(asset.familyKey);
+        if (!list) {
+          list = [];
+          byFamily.set(asset.familyKey, list);
+        }
+        list.push(asset);
+      }
     }
     if (!defaultAsset) defaultAsset = assets[0];
+    const byFamilyLists = new Map(byFamily);
+    // Keep legacy `byFamily` values pointing at each family's first asset, and expose
+    // `byFamilyLists` as the full per-family face lists for weight/style selection.
+    for (const [key, list] of byFamily) {
+      byFamily.set(key, list[0]);
+      byFamilyLists.set(key, list);
+    }
+    // Weight/style selection only engages when at least one face carries a non-default
+    // descriptor weight or style; single-weight stacks keep the exact legacy run path.
+    let hasFaceVariants = false;
+    for (let i = 0; i < assets.length; i += 1) {
+      if (assets[i].weight !== 400 || assets[i].style !== 'normal') {
+        hasFaceVariants = true;
+        break;
+      }
+    }
     let sig = '';
     for (let i = 0; i < assets.length; i += 1) {
       const asset = assets[i];
-      sig += `${asset.id}:${asset.familyKey}:${fontAssetBytesToken(asset.bytes)}|`;
+      sig += `${asset.id}:${asset.familyKey}:${asset.weight}:${asset.style}:${fontAssetBytesToken(asset.bytes)}|`;
     }
     return {
       assets,
       byFamily,
+      byFamilyLists,
+      hasFaceVariants,
       defaultAsset,
       defaultId: defaultAsset.id,
       sig,
@@ -4379,7 +4483,8 @@ export function createRustLayout(options = {}) {
     for (let i = 0; i < prev.length; i += 1) {
       const a = prev[i];
       const b = plan.assets[i];
-      if (a.id !== b.id || a.familyKey !== b.familyKey || a.bytes.byteLength !== b.bytes.byteLength) return false;
+      if (a.id !== b.id || a.familyKey !== b.familyKey || a.weight !== b.weight
+        || a.style !== b.style || a.bytes.byteLength !== b.bytes.byteLength) return false;
       if (a.bytes !== b.bytes) {
         for (let j = 0; j < a.bytes.length; j += 1) {
           if (a.bytes[j] !== b.bytes[j]) return false;
@@ -4414,27 +4519,236 @@ export function createRustLayout(options = {}) {
     plan.activeIds = new Set(sessionFontAssetIds.keys());
   }
 
-  function requestedFontFamilyNames(env, info, node) {
+  function fontFamilyFromSideTables(env, words, visited) {
+    if (!env || !words || visited.has(words)) return null;
+    visited.add(words);
+    const extrasId = words[SIDE_TABLE_REF_WORD.textExtras] >>> 0;
+    if (extrasId === 0) return null;
+    const tables = env.styleRecordV2SideTables;
+    if (!tables || typeof tables !== 'object' || !Array.isArray(tables.textExtras)) return null;
+    const row = tables.textExtras[extrasId - 1];
+    if (!row || typeof row !== 'object') return null;
+    const familyId = row.fontFamilyId >>> 0;
+    if (familyId === 0) return null;
+    if (Array.isArray(tables.fontFamilies) && typeof tables.fontFamilies[familyId - 1] === 'string') {
+      return tables.fontFamilies[familyId - 1];
+    }
+    try {
+      const interner = getStyleRecordV2Interner(tables);
+      const map = interner && interner.fontFamilies;
+      if (map instanceof Map) {
+        for (const [value, id] of map) {
+          if (id === familyId && typeof value === 'string' && value !== '') return value;
+        }
+      }
+    } catch (_internerError) {
+      // Side tables without an interner simply carry no inline font family string.
+    }
+    return null;
+  }
+
+  function requestedFontFamilyNames(env, info, node, extended = false) {
+    if (!extended) {
+      if (env && typeof env.resolveFontFamilyList === 'function') {
+        try {
+          const hooked = env.resolveFontFamilyList(info ? info.snapshot : null, info ? info.record : null, node);
+          const names = parseFontFamilyNames(hooked);
+          if (names.length > 0) return names;
+        } catch (_familyHookError) {
+          if (isStyleKernelResolverError(_familyHookError)) throw _familyHookError;
+        }
+      }
+      const sources = [info ? info.snapshot : null, info ? info.record : null, node];
+      for (let i = 0; i < sources.length; i += 1) {
+        const src = sources[i];
+        if (!src || typeof src !== 'object') continue;
+        let raw = src.fontFamilyList;
+        if (raw === undefined || raw === null) raw = src.fontFamilyCss;
+        if (raw === undefined || raw === null) raw = src.fontFamily;
+        const names = parseFontFamilyNames(raw);
+        if (names.length > 0) return names;
+      }
+      return [];
+    }
+    const names = [];
+    const seenKeys = new Set();
+    const pushNames = (list) => {
+      for (let i = 0; i < list.length; i += 1) {
+        const key = normalizeFontFamilyKey(list[i]);
+        if (!key || seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        names.push(list[i]);
+      }
+    };
     if (env && typeof env.resolveFontFamilyList === 'function') {
       try {
         const hooked = env.resolveFontFamilyList(info ? info.snapshot : null, info ? info.record : null, node);
-        const names = parseFontFamilyNames(hooked);
-        if (names.length > 0) return names;
+        pushNames(parseFontFamilyNames(hooked));
       } catch (_familyHookError) {
         if (isStyleKernelResolverError(_familyHookError)) throw _familyHookError;
       }
     }
-    const sources = [info ? info.snapshot : null, info ? info.record : null, node];
+    const parentNode = node && typeof node === 'object' ? safeGet(node, 'parentNode') : null;
+    const sources = [
+      info ? info.snapshot : null,
+      info ? info.words : null,
+      info ? info.record : null,
+      node,
+      node && safeGet(node, 'styleRecordV2'),
+      parentNode,
+      parentNode && safeGet(parentNode, 'styleRecordV2'),
+    ];
     for (let i = 0; i < sources.length; i += 1) {
       const src = sources[i];
       if (!src || typeof src !== 'object') continue;
+      if (ArrayBuffer.isView(src)) {
+        const sideFamily = fontFamilyFromSideTables(env, src, new WeakSet());
+        if (sideFamily) pushNames(parseFontFamilyNames(sideFamily));
+        continue;
+      }
       let raw = src.fontFamilyList;
       if (raw === undefined || raw === null) raw = src.fontFamilyCss;
       if (raw === undefined || raw === null) raw = src.fontFamily;
-      const names = parseFontFamilyNames(raw);
-      if (names.length > 0) return names;
+      pushNames(parseFontFamilyNames(raw));
     }
-    return [];
+    return names;
+  }
+
+  function fontStyleFromWords(env, words, visited) {
+    if (!words || visited.has(words)) return null;
+    visited.add(words);
+    const extrasId = words[SIDE_TABLE_REF_WORD.textExtras] >>> 0;
+    if (extrasId !== 0) {
+      const tables = env ? env.styleRecordV2SideTables : null;
+      const table = tables && Array.isArray(tables.textExtras) ? tables.textExtras : null;
+      const row = table ? table[extrasId - 1] : null;
+      if (row && SIDE_V2_FONT_STYLE_NAMES[row.fontStyle >>> 0]) {
+        return SIDE_V2_FONT_STYLE_NAMES[row.fontStyle >>> 0];
+      }
+    }
+    return null;
+  }
+
+  function textStyleHookFor(env, node) {
+    if (!env || typeof env.getTextStyle !== 'function' || !node || typeof node !== 'object') return null;
+    try {
+      const value = env.getTextStyle(node, env.co ? env.co.viewport : undefined, null);
+      return value && typeof value === 'object' ? value : null;
+    } catch (error) {
+      if (isStyleKernelResolverError(error) || error instanceof ValueCoreAdapterError) throw error;
+      return null;
+    }
+  }
+
+  function readFontWeightCandidate(source) {
+    if (!source || typeof source !== 'object' || ArrayBuffer.isView(source)) return undefined;
+    const raw = safeGet(source, 'fontWeight');
+    if (raw !== undefined && raw !== null && raw !== '') return raw;
+    const weight = safeGet(source, 'weight');
+    if (weight !== undefined && weight !== null && weight !== '') return weight;
+    return safeGet(source, 'font-weight');
+  }
+
+  function readFontStyleCandidate(source) {
+    if (!source || typeof source !== 'object' || ArrayBuffer.isView(source)) return undefined;
+    const raw = safeGet(source, 'fontStyle');
+    if (typeof raw === 'string' && raw.trim() !== '') return raw;
+    const style = safeGet(source, 'style');
+    if (typeof style === 'string' && style.trim() !== '') return style;
+    return safeGet(source, 'font-style');
+  }
+
+  function requestedFontWeightForRun(env, info, node, snapshot) {
+    const hookSources = [
+      textStyleHookFor(env, node),
+      isTextLike(node) && node && safeGet(node, 'parentNode')
+        ? textStyleHookFor(env, safeGet(node, 'parentNode'))
+        : null,
+    ];
+    for (let i = 0; i < hookSources.length; i += 1) {
+      const raw = readFontWeightCandidate(hookSources[i]);
+      if (raw !== undefined) return normalizeFontAssetWeight(raw, 400);
+    }
+    const direct = readFontWeightCandidate(snapshot);
+    if (direct !== undefined) return normalizeFontAssetWeight(direct, 400);
+    const recordSources = [
+      info ? info.record : null,
+      node ? safeGet(node, 'style') : null,
+      node,
+      isTextLike(node) && node && safeGet(node, 'parentNode') ? safeGet(node, 'parentNode') : null,
+    ];
+    for (let i = 0; i < recordSources.length; i += 1) {
+      const raw = readFontWeightCandidate(recordSources[i]);
+      if (raw !== undefined) return normalizeFontAssetWeight(raw, 400);
+    }
+    const v2Sources = [
+      info && info.words,
+      info && info.record,
+      node && safeGet(node, 'styleRecordV2'),
+      node && safeGet(node, 'record'),
+    ];
+    for (let i = 0; i < v2Sources.length; i += 1) {
+      const words = readV2Words(v2Sources[i]);
+      if (!words) continue;
+      if ((words[STYLE_V2_PAINT_WORD.FONT_WEIGHT] >>> 0) === 0) continue;
+      const w = bitsF32(words[STYLE_V2_PAINT_WORD.FONT_WEIGHT] >>> 0);
+      if (Number.isFinite(w) && w >= 1) return normalizeFontAssetWeight(w, 400);
+    }
+    return snapshot && Number.isFinite(snapshot.fontWeight) && snapshot.fontWeight >= 1
+      ? normalizeFontAssetWeight(snapshot.fontWeight, 400)
+      : 400;
+  }
+
+  function requestedFontStyleForRun(env, info, node, snapshot) {
+    const direct = readFontStyleCandidate(snapshot);
+    if (typeof direct === 'string') return normalizeFontAssetStyle(direct);
+    const hooks = [
+      textStyleHookFor(env, node),
+      isTextLike(node) && node && safeGet(node, 'parentNode')
+        ? textStyleHookFor(env, safeGet(node, 'parentNode'))
+        : null,
+    ];
+    for (let i = 0; i < hooks.length; i += 1) {
+      const raw = readFontStyleCandidate(hooks[i]);
+      if (typeof raw === 'string') return normalizeFontAssetStyle(raw);
+    }
+    const recordSources = [
+      info ? info.record : null,
+      node ? safeGet(node, 'style') : null,
+      node,
+      isTextLike(node) && node && safeGet(node, 'parentNode') ? safeGet(node, 'parentNode') : null,
+    ];
+    for (let i = 0; i < recordSources.length; i += 1) {
+      const raw = readFontStyleCandidate(recordSources[i]);
+      if (typeof raw === 'string') return normalizeFontAssetStyle(raw);
+    }
+    const sideSources = [
+      info && info.words,
+      info && info.record,
+      node && safeGet(node, 'styleRecordV2'),
+      isTextLike(node) && node && safeGet(node, 'parentNode') ? safeGet(safeGet(node, 'parentNode'), 'styleRecordV2') : null,
+    ];
+    for (let i = 0; i < sideSources.length; i += 1) {
+      const words = readV2Words(sideSources[i]);
+      if (!words) continue;
+      const kw = fontStyleFromWords(env, words, new WeakSet());
+      if (kw !== null) return kw;
+    }
+    return 'normal';
+  }
+
+  function pickBestFontAssetFromList(list, activeIds, targetWeight, targetStyle, wsKw, text) {
+    if (!Array.isArray(list) || list.length === 0) return null;
+    const active = [];
+    for (let i = 0; i < list.length; i += 1) {
+      if (activeIds.has(list[i].id)) active.push(list[i]);
+    }
+    if (active.length === 0) return null;
+    const sorted = sortFontAssetFacesByMatch(active, targetWeight, targetStyle);
+    for (let i = 0; i < sorted.length; i += 1) {
+      if (fontAssetCoversText(sorted[i].decoded, text, wsKw)) return sorted[i];
+    }
+    return null;
   }
 
   function selectFontAssetForRun(plan, env, info, node, text) {
@@ -4443,7 +4757,46 @@ export function createRustLayout(options = {}) {
     const snapshot = info && info.snapshot ? info.snapshot : null;
     const transformKw = snapshot ? snapshot.textTransformKeyword : 'none';
     if (typeof transformKw === 'string' && transformKw !== 'none') return null;
-    const names = requestedFontFamilyNames(env, info, node);
+    const wsKw = snapshot ? snapshot.whiteSpaceKeyword : 'normal';
+    const names = requestedFontFamilyNames(env, info, node, plan.hasFaceVariants === true);
+
+    if (plan.hasFaceVariants) {
+      const targetWeight = requestedFontWeightForRun(env, info, node, snapshot);
+      const targetStyle = requestedFontStyleForRun(env, info, node, snapshot);
+      for (let i = 0; i < names.length; i += 1) {
+        const key = normalizeFontFamilyKey(names[i]);
+        if (!key) continue;
+        const list = plan.byFamilyLists.get(key);
+        if (!list) continue;
+        const match = pickBestFontAssetFromList(list, plan.activeIds, targetWeight, targetStyle, wsKw, text);
+        if (match) return match;
+      }
+      // None of the requested families could cover the whole run: keep the pre-existing
+      // fallback walk over default + registered assets, preferring the best weight/style face
+      // of the default asset's family before declaration order.
+      const defaultFamilyList = plan.defaultAsset && plan.defaultAsset.familyKey
+        ? plan.byFamilyLists.get(plan.defaultAsset.familyKey)
+        : null;
+      if (defaultFamilyList && defaultFamilyList.length > 1) {
+        const defMatch = pickBestFontAssetFromList(
+          defaultFamilyList, plan.activeIds, targetWeight, targetStyle, wsKw, text,
+        );
+        if (defMatch) return defMatch;
+      }
+      const ordered = [];
+      if (plan.defaultAsset && plan.activeIds.has(plan.defaultAsset.id)) ordered.push(plan.defaultAsset);
+      for (let i = 0; i < plan.assets.length; i += 1) {
+        const asset = plan.assets[i];
+        if (asset !== plan.defaultAsset && plan.activeIds.has(asset.id)) ordered.push(asset);
+      }
+      for (let i = 0; i < ordered.length; i += 1) {
+        if (fontAssetCoversText(ordered[i].decoded, text, wsKw)) return ordered[i];
+      }
+      return null;
+    }
+
+    // Single-weight stack: exact legacy selection (first asset per family, then primary,
+    // then registered order) with no extra weight/style hook reads.
     let chosen = null;
     for (let i = 0; i < names.length; i += 1) {
       const key = normalizeFontFamilyKey(names[i]);
@@ -4452,11 +4805,7 @@ export function createRustLayout(options = {}) {
       if (match && plan.activeIds.has(match.id)) { chosen = match; break; }
     }
     if (!chosen) chosen = plan.defaultAsset;
-    const wsKw = snapshot ? snapshot.whiteSpaceKeyword : 'normal';
     if (chosen && plan.activeIds.has(chosen.id) && fontAssetCoversText(chosen.decoded, text, wsKw)) return chosen;
-    // The family/default asset may not cover every script in the run (e.g. a
-    // symbol-only fallback as default while the primary covers CJK); search
-    // the rest of the registered plan before giving up to the JS fallback.
     const ordered = [];
     if (plan.defaultAsset && plan.activeIds.has(plan.defaultAsset.id)) ordered.push(plan.defaultAsset);
     for (let i = 0; i < plan.assets.length; i += 1) {
