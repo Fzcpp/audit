@@ -3441,7 +3441,56 @@ export function safeGet(obj, key) {
  * malformed input (`NaN`, wrong arity, negative size) yields null so
  * callers fall back gracefully instead of emitting `NaN` dimensions.
  */
+const SVG_PARSE_KERNEL_CACHE_LIMIT = 128;
+const parseViewBoxKernelCache = new Map();
+const parseSvgLengthAttrKernelCache = new Map();
+const parseCssLengthPxKernelCache = new Map();
+let svgParseKernelCacheOwner = null;
+
+function syncSvgParseKernelCaches() {
+  if (svgParseKernelCacheOwner === activeSvgQueryKernel) return;
+  parseViewBoxKernelCache.clear();
+  parseSvgLengthAttrKernelCache.clear();
+  parseCssLengthPxKernelCache.clear();
+  svgParseKernelCacheOwner = activeSvgQueryKernel;
+}
+
+function readSvgParseKernelCache(cache, key) {
+  if (!cache.has(key)) return undefined;
+  const value = cache.get(key);
+  cache.delete(key);
+  cache.set(key, value);
+  return value;
+}
+
+function writeSvgParseKernelCache(cache, key, value) {
+  if (cache.size >= SVG_PARSE_KERNEL_CACHE_LIMIT) {
+    cache.delete(cache.keys().next().value);
+  }
+  cache.set(key, value);
+}
+
 export function parseViewBox(raw) {
+  if (activeSvgQueryKernel !== null) {
+    if (typeof raw !== 'string') return null;
+    syncSvgParseKernelCaches();
+    const cached = readSvgParseKernelCache(parseViewBoxKernelCache, raw);
+    if (cached !== undefined) {
+      return cached === null
+        ? null
+        : { minX: cached.minX, minY: cached.minY, width: cached.width, height: cached.height };
+    }
+    const out = activeSvgQueryKernel.parseViewBox(raw);
+    const result = out === null || out === undefined
+      ? null
+      : { minX: out.minX, minY: out.minY, width: out.width, height: out.height };
+    writeSvgParseKernelCache(
+      parseViewBoxKernelCache,
+      raw,
+      result === null ? null : { ...result },
+    );
+    return result;
+  }
   if (typeof raw !== 'string') return null;
   const parts = raw.trim().split(/[\s,]+/).filter(Boolean).map(Number);
   if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return null;
@@ -3698,6 +3747,16 @@ export function attrValueFor(node, lowerName) {
 }
 
 export function parseSvgLengthAttr(value) {
+  if (activeSvgQueryKernel !== null) {
+    if (typeof value !== 'string') return null;
+    syncSvgParseKernelCaches();
+    const cached = readSvgParseKernelCache(parseSvgLengthAttrKernelCache, value);
+    if (cached !== undefined) return cached;
+    const out = activeSvgQueryKernel.parseSvgLengthAttr(value);
+    const result = typeof out === 'number' ? out : null;
+    writeSvgParseKernelCache(parseSvgLengthAttrKernelCache, value, result);
+    return result;
+  }
   if (typeof value !== 'string') return null;
   const m = /^(\d+\.?\d*|\.\d+)(?:px)?$/.exec(value.trim());
   if (!m) return null;
@@ -3779,6 +3838,21 @@ export function svgAspectRatioOf(node) {
 // "no width declared" from "declared but not convertible here";
 // `value` is the pixel length when `kind === 'px'`.
 export function parseCssLengthPx(text, rootFontSize) {
+  if (activeSvgQueryKernel !== null) {
+    syncSvgParseKernelCaches();
+    if (typeof text !== 'string') {
+      const direct = activeSvgQueryKernel.parseCssLengthPx(text, rootFontSize);
+      return typeof direct === 'number' ? direct : null;
+    }
+    const rfsKey = typeof rootFontSize === 'number' ? String(rootFontSize) : 'nonnum';
+    const key = `${text}\u0000${rfsKey}`;
+    const cached = readSvgParseKernelCache(parseCssLengthPxKernelCache, key);
+    if (cached !== undefined) return cached;
+    const out = activeSvgQueryKernel.parseCssLengthPx(text, rootFontSize);
+    const result = typeof out === 'number' ? out : null;
+    writeSvgParseKernelCache(parseCssLengthPxKernelCache, key, result);
+    return result;
+  }
   const m = /^(\d+\.?\d*|\.\d+)(px|rem|em)?$/i.exec(text);
   if (!m) return null;
   const n = Number(m[1]);
