@@ -170,8 +170,8 @@ test('M493: ownsGroupContent hook excludes group interior from the flat draw (se
   assert.equal(ctx.groups[0].opacity, 0);
 
   // M555: the group FBO offscreen draw is folded into the frame totals.
-  const lastSegmentInstances = draws[draws.length - 1].count;
-  assert.equal(result.instanceCount, lastSegmentInstances + GROUP_INSTANCE_COUNT, 'frame instanceCount includes the group FBO offscreen draw');
+  const flatInstances = draws.reduce((sum, d) => sum + d.count, 0);
+  assert.equal(result.instanceCount, flatInstances + GROUP_INSTANCE_COUNT, 'frame instanceCount includes the group FBO offscreen draw');
   assert.equal(result.drawCalls, draws.length + GROUP_DRAW_CALLS, 'frame drawCalls includes the group FBO offscreen draw');
 });
 

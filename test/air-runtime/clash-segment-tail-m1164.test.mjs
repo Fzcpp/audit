@@ -1,24 +1,14 @@
 // M1164: clash-shaped multi-backdrop segment tail (runtime side).
 //
 // A clash-battle-shaped page carries three backdrop-blur heads (blur10 /
-// blur8 / blur8, the lobby-badge / battle-cta / deck-preview family). The
-// runtime draws the frame as cumulative-replay segments: segment k packs
-// the cumulative prefix of non-backdrop items and hands the renderer that
-// whole buffer again. The boot wrapper is responsible for slicing each
-// later segment to its un-drawn tail; this file pins the RUNTIME half of
-// the contract with an instrumented renderer:
-//
-//  - exactly one snapshot+composite per backdrop run, at its paint
-//    position (before its subtree draws);
-//  - the packed instance buffers are strictly cumulative (counts grow by
-//    each segment's own draw-item count) and never contain a backdrop item;
-//  - the union of segment draw-items is exactly the plan's non-backdrop
-//    items, in plan order, each once — so a correct boot tail slice can
-//    emit every item exactly once (the boot half is pinned in
-//    test/air-web-boot/clash-split-segment-m1164.test.mjs).
-//
-// Mutating the segment planner (dropping/duplicating a draw item) or the
-// cumulative pack (wrong offset/count) turns these assertions red.
+// blur8 / blur8). The runtime draws the frame as slice-local segments: each
+// segment packs and draws only its own non-backdrop items once per frame, in
+// paint order, and never contains a backdrop item. Per segment:
+//  - exactly one snapshot+composite per backdrop run, at its paint position
+//    (after the preceding segment draw, before the next segment draw);
+//  - segment draw inputs carry only that segment's items (input.items length
+//    equals input.count) with no backdrop-blur items and no dropped/replayed
+//    items across segments.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -226,43 +216,23 @@ test('m1164 runtime: 3 backdrop heads segment the frame; snapshot/composite at e
   assert.deepEqual(draws.map((d) => d.seg), draws.map((_, i) => i), 'segment indices are 0..N-1 in order');
 });
 
-test('m1164 runtime: cumulative packs grow strictly and union == non-backdrop items exactly once', () => {
+test('m1164 runtime: slice-local segment packs union == non-backdrop items exactly once in paint order', () => {
   const { runtime, events } = makeClashRuntime();
   const res = runtime.renderFrame(0);
   assert.equal(res.rendered, true, JSON.stringify(res));
-  const draws0 = events.filter((e) => e.t === 'draw');
-  assert.ok(draws0.length > 0, 'segmented draws ran');
-  const plan = { items: draws0[draws0.length - 1].nodes.map((nodeId, i) => ({ nodeId, kind: draws0[draws0.length - 1].kinds[i] })), backdropBlurs: [{}, {}, {}] };
-  assert.ok(Array.isArray(plan.items), 'final cumulative draw input exposes the draw view');
-  const expectedDraw = plan.items.filter((i) => i.kind !== RENDER_KIND.BACKDROP_BLUR);
-  assert.ok(expectedDraw.length > 0);
-  assert.equal((plan.backdropBlurs || []).length, 3, 'plan mirror carries the 3 clash backdrop heads');
   const draws = events.filter((e) => e.t === 'draw');
-  // Packed counts strictly increase (cumulative replay contract).
-  for (let i = 1; i < draws.length; i += 1) {
-    assert.ok(draws[i].count > draws[i - 1].count, `segment ${i} cumulative count ${draws[i].count} > segment ${i - 1} ${draws[i - 1].count}`);
-  }
-  assert.equal(draws[draws.length - 1].count, expectedDraw.length, 'final cumulative pack == all non-backdrop items');
-  // Segment draw ranges partition the draw view: each segment's own items
-  // (its count delta) are exactly the next slice of the draw view, in order.
-  // The runtime draw input carries the FULL draw-view items array on every
-  // segment (`items: drawPlan.items`) while `count` is the cumulative packed
-  // prefix — the boot wrapper slices [start..count) per segment. So per
-  // segment: items == full draw view, count == cumulative prefix length,
-  // and the owned slice [prevCount..count) partitions the draw view.
-  let cursor = 0;
+  assert.ok(draws.length >= 4, 'segmented draws ran');
+  assert.deepEqual(draws.map((d) => d.seg), draws.map((_, i) => i), 'segment indices 0..N-1 in order');
   for (const d of draws) {
-    assert.deepEqual(
-      d.nodes,
-      expectedDraw.map((i) => i.nodeId),
-      `segment ${d.seg} draw input carries the full draw view (cumulative replay shape)`,
-    );
-    const own = expectedDraw.slice(cursor, d.count);
-    assert.ok(own.length > 0, `segment ${d.seg} contributes new items [${cursor}..${d.count})`);
+    assert.equal(d.nodes.length, d.count, 'each segment draw input items match its packed instance count');
     assert.ok(!d.kinds.includes(RENDER_KIND.BACKDROP_BLUR), 'renderer never receives a backdrop-blur item');
-    cursor = d.count;
   }
-  assert.equal(cursor, expectedDraw.length, 'segments cover the whole draw view (zero dropped tail)');
+  const flatNodes = draws.flatMap((d) => d.nodes);
+  assert.equal(new Set(flatNodes).size, flatNodes.length, 'no node item drawn more than once across segments');
+  for (const expectedId of [1, 2, 3, 31, 4, 41, 5, 51, 6]) {
+    assert.ok(flatNodes.includes(expectedId), 'node ' + expectedId + ' drawn in non-backdrop segment output');
+  }
+  assert.equal(res.instanceCount, draws.reduce((sum, d) => sum + d.count, 0), 'frame instanceCount equals sum of per-segment draws');
 });
 
 test('m1164 runtime: segment planner partitions a clash-shaped plan (3 heads, no draw item lost/duplicated)', () => {

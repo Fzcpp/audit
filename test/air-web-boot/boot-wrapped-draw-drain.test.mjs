@@ -11,15 +11,14 @@
 //     runs exactly once before the whole plan, and the end-of-tick fallback
 //     never drains a second time. beginFrame keeps clear:false (the 3D frame
 //     is neither cleared nor overdrawn before HUD draw).
-//  3. cumulative segment 0 + segment 1: segment 0 drains once and draws its
-//     buffered slice; segment 1 continues at the emitted lead without a
-//     second drain and records the skipped already-drawn instances.
-//  4. cumulative segment 0 only: the scene-pass split runs inside the
-//     segment-0 call (buffered view), with no later-segment skip.
-//  5. cumulative meta mismatch: the scene-pass graph ignores plan.meta; the
-//     firstMismatch diagnostics stay at their neutral values.
-//  6. foreign ids: the graph finds no root prefix, so the game node runs
-//     before every item in the same wrapped draw call.
+//  3. slice-local segment 0 + segment 1: segment 0 drains the game exactly
+//     once and draws its whole 2-item slice; segment 1 carries only its own
+//     items, never drains again and never replays the segment-0 lead.
+//  4. segment 0 only: the scene-pass split runs inside the segment-0 call
+//     (segment-local view), with no later segment involved.
+//  5. foreign ids: the graph finds no root prefix, so the game node runs
+//     before every item in the same wrapped draw call; slice-local meta
+//     (meta === segment items) stays aligned with no mismatch diagnostics.
 //  7. two wrapped drawPlan invocations in one tick: the first inserts the
 //     drain once; the second draws without re-running the game pass.
 //  8. backdropSplitDiagnostics (sibling of backdropGates; M1206 pins the
@@ -95,10 +94,10 @@ function makeItem(spec) {
   return item;
 }
 
-// Build a { plan, packed } pair around an explicit items array. `count` is
-// the declared packed view size (cumulative segments keep the full items
-// array while packing only items[0..count)); `meta` mirrors plan/packed meta
-// when provided.
+// Build a { plan, packed } pair around an explicit items array. Segment draws
+// are slice-local: `items` holds ONLY this segment's items, and the declared
+// packed view size equals items.length (overridable for negative fixtures). `meta` mirrors
+// plan/packed meta when provided.
 function makePlan(items, { count, instanceCount, meta, backdropBlurs, packedMeta, packedBufferCount } = {}) {
   const declared = count !== undefined ? count : items.length;
   const bufferCount = packedBufferCount !== undefined ? packedBufferCount : declared;
@@ -373,9 +372,9 @@ test('m1274: split-miss (HUD-only plan) drains exactly once and draws only HUD a
   }
 });
 
-test('m1274: split-miss segment 0 drains once and a later cumulative segment suppresses its replay without re-draining', async () => {
+test('m1274: slice-local segment 0 drains once and segment 1 draws only its own items without re-draining', async () => {
   const events = [];
-  const sharedItems = [
+  const allItems = [
     makeItem({ nodeId: 811, role: 'background', label: 'body-bg', rect: VP, color: DARK }),
     makeItem({ nodeId: 867, role: 'background', label: 'html-bg', rect: VP, color: DARK }),
     makeItem({ nodeId: 900, role: 'glyph', label: 'ui-1', rect: [20, 20, 40, 20], color: [1, 1, 1, 1] }),
@@ -384,13 +383,17 @@ test('m1274: split-miss segment 0 drains once and a later cumulative segment sup
   const { boot, factory } = createWebglBoot({
     events,
     framePlans(doc, ts) {
+      // Slice-local segments: each call carries ONLY its own items
+      // (count === items.length === packed instance count).
+      const seg0Items = allItems.slice(0, 2);
+      const seg1Items = allItems.slice(2, 4);
       return [
         {
-          ...makePlan(sharedItems, { count: 2, packedBufferCount: 2 }),
+          ...makePlan(seg0Items, { meta: seg0Items }),
           ctx: { timestamp: ts, viewport: { ...VIEWPORT }, segmentIndex: 0 },
         },
         {
-          ...makePlan(sharedItems, { count: 4, packedBufferCount: 4 }),
+          ...makePlan(seg1Items, { meta: seg1Items }),
           ctx: { timestamp: ts, viewport: { ...VIEWPORT }, segmentIndex: 1 },
         },
       ];
@@ -404,15 +407,29 @@ test('m1274: split-miss segment 0 drains once and a later cumulative segment sup
     assert.equal(result.rendered, true);
     assert.equal(result.drainedCallbacks, 1);
     assert.equal(events.filter((entry) => entry === 'game@16').length, 1,
-      'segment 0 drains once; suppressed segment 1 never drains again');
+      'segment 0 drains once; segment 1 never drains again');
     assert.deepEqual(
       events,
       ['renderFrame', 'beginFrame', 'game@16', 'draw:body-bg,html-bg', 'draw:ui-1,ui-2', 'endFrame'],
-      'segment 0 drains then draws its buffered slice; segment 1 continues at the emitted lead',
+      'segment 0 drains then draws its own slice; segment 1 draws only its own items (no replay)',
     );
-    assert.equal(factory.drawCalls.length, 2, 'segment 0 slice + segment 1 tail');
+    assert.equal(factory.drawCalls.length, 2, 'segment 0 slice + segment 1 slice');
     assert.equal(factory.drawCalls[0].labels, 'body-bg,html-bg');
     assert.equal(factory.drawCalls[1].labels, 'ui-1,ui-2');
+    // Strong behavioral bite: combined drawn sequence == expected full
+    // non-duplicated sequence in paint order; each draw input is slice-local.
+    const drawnSequence = factory.drawCalls.flatMap((call) => call.plan.items.map((it) => it.label));
+    assert.deepEqual(drawnSequence, ['body-bg', 'html-bg', 'ui-1', 'ui-2'],
+      'every item drawn exactly once in paint order (nothing lost, nothing repainted)');
+    assert.equal(new Set(drawnSequence).size, drawnSequence.length, 'no item drawn twice across segments');
+    for (const call of factory.drawCalls) {
+      assert.equal(call.plan.count, call.plan.items.length,
+        'slice-local input: count === items.length in every segment draw');
+      assert.equal(call.plan.instances.length, call.plan.items.length * INSTANCE_STRIDE_FLOATS,
+        'packed instances match the segment item count');
+    }
+    assert.equal(factory.drawCalls[0].plan.items.length, 2, 'segment 0 carries only its own 2 items');
+    assert.equal(factory.drawCalls[1].plan.items.length, 2, 'segment 1 carries only its own 2 items');
 
     const diag = boot.getDiagnostics();
     assertSplitDiagnosticsShape(diag.backdropSplitDiagnostics, 'split-miss-cumulative');
@@ -427,8 +444,13 @@ test('m1274: split-miss segment 0 drains once and a later cumulative segment sup
     assert.equal(splitDiag.drainCallsTotal, 1, 'segment 0 was the single drain of the tick');
     assert.equal(splitDiag.splitCalls, 0);
     assert.equal(splitDiag.splitMissCalls, 2, 'neither call split at a non-zero insertion point');
-    assert.equal(diag.frames.segmentPrefixSkips, 1, 'segment 1 skipped the 2 already-emitted instances');
-    assert.equal(diag.frames.segmentPrefixSkippedInstances, 2);
+    assert.equal(splitDiag.itemsCount, 2, 'last call carried only its own 2 items');
+    assert.equal(splitDiag.instancesCount, 2, 'last call packed only its own 2 instances');
+    assert.equal(splitDiag.declaredCount, 2);
+    assert.equal(splitDiag.bufferedCount, 2);
+    assert.equal(splitDiag.rootPrefixCount, 0, 'ui-1/ui-2 carry foreign ids: no root prefix in segment 1');
+    assert.equal(diag.frames.segmentPrefixSkips, undefined, 'slice-local segments never record a cumulative prefix skip');
+    assert.equal(diag.frames.segmentPrefixSkippedInstances, undefined, 'no already-drawn instances to skip');
   } finally {
     boot.dispose();
   }
