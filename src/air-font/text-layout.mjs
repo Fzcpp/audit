@@ -1529,8 +1529,8 @@ const FACE_PASSTHROUGH_KEYS = Object.freeze([
 
 const AUTHORITY_OPTION_KEYS = Object.freeze(['fontAuthority', 'fontShaperAuthority']);
 
-// Structural check for src/air-font/font-shaper-authority.mjs instances
-// (createFontShaperAuthority / FontShaperAuthority). Kept import-free so the
+// Structural check for font authority instances exposed by the unified font
+// engine (font-core-adapter.mjs). Kept import-free so the
 // wx engine bundle module closure does not grow when text-layout is bundled;
 // the capability probe still requires the authority's own getCapabilities()
 // shape (namespace 'font', injected: true) so a plain metrics provider or an
