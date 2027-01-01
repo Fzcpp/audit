@@ -13,7 +13,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import * as air from '../../src/air-contracts/index.mjs';
 import {
   BOX_EXTRAS_FIELDS,
   FONT_VARIANT_NUMERIC_KEYWORDS,
@@ -25,7 +24,7 @@ import {
   validateObjectFitRecord,
   validateObjectPositionRecord,
 } from '../../src/air-contracts/side-records.mjs';
-import { validateSideRecordContracts } from '../../src/air-contracts/validate.mjs';
+import { validateAllContracts, validateSideRecordContracts } from '../../src/air-contracts/validate.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   createValueCoreAdapter,
@@ -298,10 +297,10 @@ test('M804 self-check pins shallow declarations and canonical shapes', () => {
   assert.equal(injectedBox.ok, false);
   assert.match(injectedBox.errors.join(' '), /object-fit\/filter\/font-variant/);
   assert.equal(validateSideRecordContracts().ok, true);
-  assert.equal(air.validateAllContracts().ok, true);
-  assert.equal(typeof air.validateObjectFitRecord, 'function');
-  assert.equal(typeof air.validateObjectPositionRecord, 'function');
-  assert.equal(typeof air.validateFilterFunctionRecord, 'function');
-  assert.equal(typeof air.validateFilterChainRecord, 'function');
-  assert.equal(typeof air.validateFontVariantNumericRecord, 'function');
+  assert.equal(validateAllContracts().ok, true);
+  assert.equal(typeof validateObjectFitRecord, 'function');
+  assert.equal(typeof validateObjectPositionRecord, 'function');
+  assert.equal(typeof validateFilterFunctionRecord, 'function');
+  assert.equal(typeof validateFilterChainRecord, 'function');
+  assert.equal(typeof validateFontVariantNumericRecord, 'function');
 });

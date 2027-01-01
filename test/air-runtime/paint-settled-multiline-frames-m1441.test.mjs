@@ -24,7 +24,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
+import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import { createSideTables, STYLE_V2_PAINT_WORD } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';

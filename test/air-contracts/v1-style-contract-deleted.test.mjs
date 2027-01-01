@@ -4,7 +4,7 @@
 //   - no v1 slot-map / accessor / factory tokens survive in the source;
 //   - the module namespace drops every deleted export while keeping AUX_NONE
 //     and all pure CSS enum objects;
-//   - the air-contracts barrel and validate.mjs still load and validate clean;
+//   - style-contract.mjs and validate.mjs still load and validate clean;
 //   - render-plan-base `isStyleRecord` keeps its exact behavior with a local
 //     byte floor and its named export surface unchanged;
 //   - no src/ or tools/ module statically imports a deleted name, and every
@@ -167,13 +167,13 @@ test('M513 style-contract.mjs exports AUX_NONE, pure CSS enums, and shared text 
   assert.deepEqual(Object.keys(ns).sort(), ['AUX_NONE', ...RETAINED_ENUMS, ...KEYWORD_ARRAY_EXPORTS].sort());
 });
 
-test('M513 air-contracts barrel and validate.mjs load and validate cleanly', async () => {
-  const barrel = await import(pathToFileURL(path.join(ROOT, 'src', 'air-contracts', 'index.mjs')).href);
+test('M513 air-contracts style-contract and validate.mjs load and validate cleanly', async () => {
+  const mod = await import(pathToFileURL(STYLE_CONTRACT_PATH).href);
   for (const name of DELETED_EXPORTS) {
-    assert.equal(Object.prototype.hasOwnProperty.call(barrel, name), false, `barrel re-exports deleted ${name}`);
+    assert.equal(Object.prototype.hasOwnProperty.call(mod, name), false, `style-contract re-exports deleted ${name}`);
   }
-  assert.equal(barrel.AUX_NONE, 0xffffffff);
-  assert.ok(barrel.DISPLAY && barrel.GRID_TRACK_KIND, 'barrel still re-exports the enums');
+  assert.equal(mod.AUX_NONE, 0xffffffff);
+  assert.ok(mod.DISPLAY && mod.GRID_TRACK_KIND, 'style-contract still exports the enums');
 
   const validate = await import(pathToFileURL(path.join(ROOT, 'src', 'air-contracts', 'validate.mjs')).href);
   assert.deepEqual(Object.keys(validate).sort(), [...VALIDATE_EXPORTS].sort());

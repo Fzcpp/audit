@@ -14,7 +14,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { DIRTY, RENDER_KIND } from '../../src/air-contracts/index.mjs';
+import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
+import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
   createSideTables,

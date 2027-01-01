@@ -19,7 +19,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
+import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { createStyleKernelResolverView } from '../../src/air-style/kernel-resolver.mjs';

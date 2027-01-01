@@ -33,7 +33,7 @@ import { readFileSync } from 'node:fs';
 
 import { createFrameScheduler } from '../../src/air-runtime/scheduler.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
-import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
+import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
   createSideTables,

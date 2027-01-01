@@ -5,7 +5,8 @@ import { createTextureManager } from '../../src/air-texture/texture-manager.mjs'
 import { readFileSync } from 'node:fs';
 import { createRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
-import { RENDER_KIND, NODE_FLAGS } from '../../src/air-contracts/index.mjs';
+import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+import { NODE_FLAGS } from '../../src/air-contracts/abi.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/document.mjs';
 import { createMockGL } from './helpers.mjs';
 

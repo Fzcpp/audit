@@ -4,9 +4,9 @@ import { readFileSync } from 'node:fs';
 
 import {
   DIRTY,
-  RENDER_KIND,
-  validateDiagnosticsSnapshot,
-} from '../../src/air-contracts/index.mjs';
+} from '../../src/air-contracts/vnode-contract.mjs';
+import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+import { validateDiagnosticsSnapshot } from '../../src/air-contracts/diagnostics-contract.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
   createSideTables,

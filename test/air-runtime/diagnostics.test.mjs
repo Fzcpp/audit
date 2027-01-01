@@ -6,7 +6,7 @@ import {
   LAST_FRAME_REQUIRED_FIELDS,
   TIMING_REQUIRED_FIELDS,
   validateDiagnosticsSnapshot,
-} from '../../src/air-contracts/index.mjs';
+} from '../../src/air-contracts/diagnostics-contract.mjs';
 import { createDiagnosticsCollector, sanitizeRenderedRuns } from '../../src/air-runtime/diagnostics.mjs';
 
 test('fresh diagnostics snapshot validates ok:true with explicit null timing fields and no omitted fields', () => {

@@ -33,4 +33,4 @@ export * from './waapi.mjs';
 export * from './helpers.mjs';
 export { VOID_TAGS, RAWTEXT_TAGS, RCDATA_TAGS, VOID_ELEMENTS, RAWTEXT_ELEMENTS } from './nodes.mjs';
 export * from '../air-contracts/vnode-contract.mjs';
-export { NODE_FLAGS } from '../air-contracts/index.mjs';
+export { NODE_FLAGS } from '../air-contracts/abi.mjs';
