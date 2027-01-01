@@ -1123,6 +1123,78 @@ export async function compileWxCoreWasmModule(options = {}) {
   }
 }
 
+// M274: verify a compiled core WebAssembly.Module statically carries the exact
+// audit-core ABI 5 export surface (322 required / 322 allowed) before the
+// engine prewarm publishes it for reuse across game boots. Checks
+// WebAssembly.Module.exports descriptors, so a mismatched module can never be
+// paired with a separately validated exports object.
+export function validateWxCoreWasmModule(module, label = 'audit-core') {
+  if (typeof WebAssembly === 'undefined' || typeof WebAssembly.Module !== 'function') {
+    throw new WxWasmLoaderError(
+      `validateWxCoreWasmModule(${label}): WebAssembly.Module is unavailable in this host`,
+      WX_WASM_ERROR_CODES.HOST_UNAVAILABLE,
+      { phase: 'module-validate' },
+    );
+  }
+  if (!(module instanceof WebAssembly.Module)) {
+    throw new WxWasmLoaderError(
+      `validateWxCoreWasmModule(${label}): expected a compiled WebAssembly.Module, got ${describeValue(module)}`,
+      WX_WASM_ERROR_CODES.INVALID_OPTIONS,
+      { phase: 'module-validate' },
+    );
+  }
+  if (typeof WebAssembly.Module.exports !== 'function') {
+    throw new WxWasmLoaderError(
+      `validateWxCoreWasmModule(${label}): WebAssembly.Module.exports is unavailable in this host`,
+      WX_WASM_ERROR_CODES.HOST_UNAVAILABLE,
+      { phase: 'module-validate' },
+    );
+  }
+  let entries;
+  try {
+    entries = WebAssembly.Module.exports(module);
+  } catch (e) {
+    throw new WxWasmLoaderError(
+      `validateWxCoreWasmModule(${label}): unable to enumerate module exports: ${errorMessage(e)}`,
+      WX_WASM_ERROR_CODES.EXPORTS_INVALID,
+      { phase: 'module-validate', cause: e },
+    );
+  }
+  const profile = WASM_EXPORT_PROFILES[WX_WASM_CORE_PROFILE];
+  const requiredSet = WASM_PROFILE_REQUIRED_SETS[WX_WASM_CORE_PROFILE];
+  const allowedSet = WASM_PROFILE_ALLOWED_SETS[WX_WASM_CORE_PROFILE];
+  const names = [];
+  for (const entry of entries || []) {
+    if (entry && typeof entry.name === 'string') names.push(entry.name);
+  }
+  const nameSet = new Set(names);
+  const missing = [];
+  for (const name of requiredSet) {
+    if (!nameSet.has(name)) missing.push(name);
+  }
+  if (missing.length > 0) {
+    throw new WxWasmLoaderError(
+      `validateWxCoreWasmModule(${label}): compiled module is missing ${missing.length} expected export(s) for ${profile.profile}: ${missing.slice(0, 8).join(', ')}${missing.length > 8 ? ', ...' : ''}`,
+      WX_WASM_ERROR_CODES.MISSING_EXPORTS,
+      { phase: 'module-validate', missing: missing.length },
+    );
+  }
+  const unexpected = [];
+  if (allowedSet) {
+    for (const name of names) {
+      if (!allowedSet.has(name)) unexpected.push(name);
+    }
+  }
+  if (unexpected.length > 0) {
+    throw new WxWasmLoaderError(
+      `validateWxCoreWasmModule(${label}): compiled module has ${unexpected.length} unexpected export(s) for ${profile.profile}: ${unexpected.slice(0, 8).join(', ')}${unexpected.length > 8 ? ', ...' : ''}`,
+      WX_WASM_ERROR_CODES.UNEXPECTED_EXPORTS,
+      { phase: 'module-validate', unexpected: unexpected.length },
+    );
+  }
+  return module;
+}
+
 // Load the unified persistent core through the wx wasm loader's `audit-core`
 // profile: ABI 5 only (322 required / 322 allowed, caps known/required
 // 0x7ffffffe); strict unexpected-export rejection and ABI probe. Only ABI 5

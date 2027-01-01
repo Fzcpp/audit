@@ -246,6 +246,21 @@ function validateBootGameOptions(subName, bootOptions) {
       'WX_ENTRY_INVALID_OPTIONS',
     );
   }
+  // M274: coreWasmModule must be a compiled WebAssembly.Module (or absent).
+  // Reject arbitrary objects (e.g. a plain { exports } bag) fail-closed before
+  // any package asset read so untrusted boot options can never reach
+  // createWxAirBoot's module-instantiation path.
+  if (bootOptions.coreWasmModule !== undefined && bootOptions.coreWasmModule !== null) {
+    const isCompiledModule = typeof WebAssembly !== 'undefined'
+      && typeof WebAssembly.Module === 'function'
+      && bootOptions.coreWasmModule instanceof WebAssembly.Module;
+    if (!isCompiledModule) {
+      throw new WxEntryError(
+        `bootGame(${subName}): options.coreWasmModule must be a compiled WebAssembly.Module (got ${typeof bootOptions.coreWasmModule})`,
+        'WX_ENTRY_INVALID_OPTIONS',
+      );
+    }
+  }
 }
 
 function normalizeRoot(root) {
