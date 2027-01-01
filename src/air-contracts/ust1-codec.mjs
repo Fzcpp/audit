@@ -2983,6 +2983,90 @@ function decodePool(words, poolStart, poolWordCount, stringCount, canonical) {
   return strings;
 }
 
+// ---------------------------------------------------------------------------
+// Decode memo (content-verified, bounded FIFO)
+// ---------------------------------------------------------------------------
+// Repeated decodes of the same UST1 stream (e.g. a clash side-table block
+// re-decoded every frame) dominate CPU. Cache a frozen decoded template keyed
+// by byteOffset/byteLength plus a fast FNV-1a hash over aligned u32 words; on
+// every hit the hash and the source bytes are re-verified against the live
+// input, so in-place buffer mutation can never serve a stale value. Every
+// caller receives a fresh deep copy so mutations never leak into the cache.
+
+const UST1_DECODE_MEMO_CAPACITY = 32;
+const UST1_DECODE_MEMO = new Map();
+
+function hashUst1BytesForMemo(bytes) {
+  let hash = UST1_FNV1A32_OFFSET_BASIS;
+  const length = bytes.length;
+  if (HOST_LITTLE_ENDIAN && (bytes.byteOffset & 3) === 0 && (length & 3) === 0) {
+    const words = new Uint32Array(bytes.buffer, bytes.byteOffset, length >>> 2);
+    for (let i = 0; i < words.length; i += 1) {
+      hash = Math.imul(hash ^ words[i], UST1_FNV1A32_PRIME) >>> 0;
+    }
+    return hash >>> 0;
+  }
+  for (let i = 0; i < length; i += 4) {
+    let word = bytes[i];
+    if (i + 1 < length) word |= bytes[i + 1] << 8;
+    if (i + 2 < length) word |= bytes[i + 2] << 16;
+    if (i + 3 < length) word |= bytes[i + 3] << 24;
+    hash = Math.imul(hash ^ (word >>> 0), UST1_FNV1A32_PRIME) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+function cloneUst1Value(value) {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i += 1) out[i] = cloneUst1Value(value[i]);
+    return out;
+  }
+  const out = {};
+  for (const key in value) out[key] = cloneUst1Value(value[key]);
+  return out;
+}
+
+function deepFreezeUst1(value) {
+  if (value === null || typeof value !== "object") return value;
+  if (Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) deepFreezeUst1(value[i]);
+  } else {
+    for (const key in value) deepFreezeUst1(value[key]);
+  }
+  return value;
+}
+
+function ust1BytesEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function decodeUst1BytesCached(bytes) {
+  const hash = hashUst1BytesForMemo(bytes);
+  const memoKey = `${bytes.byteOffset}:${bytes.byteLength}:${hash}`;
+  const cached = UST1_DECODE_MEMO.get(memoKey);
+  if (cached !== undefined && ust1BytesEqual(cached.bytes, bytes)) {
+    UST1_DECODE_MEMO.delete(memoKey);
+    UST1_DECODE_MEMO.set(memoKey, cached);
+    return cloneUst1Value(cached.value);
+  }
+  if (cached !== undefined) UST1_DECODE_MEMO.delete(memoKey);
+  const value = decodeUst1Bytes(bytes);
+  deepFreezeUst1(value);
+  UST1_DECODE_MEMO.set(memoKey, { bytes: bytes.slice(), value });
+  while (UST1_DECODE_MEMO.size > UST1_DECODE_MEMO_CAPACITY) {
+    UST1_DECODE_MEMO.delete(UST1_DECODE_MEMO.keys().next().value);
+  }
+  return cloneUst1Value(value);
+}
+
 function decodeUst1Bytes(bytes) {
   if (bytes.length === 0) throw new RangeError('empty UST1 stream');
   if (bytes.length % 4 !== 0) {
@@ -3597,7 +3681,7 @@ export function decodeUst1(input) {
       throw new TypeError('expected a Uint8Array or ArrayBuffer');
     }
     const bytes = toByteView(input);
-    return decodeUst1Bytes(bytes);
+    return decodeUst1BytesCached(bytes);
   } catch (err) {
     throw prefixError('decodeUst1', err);
   }
@@ -3617,7 +3701,7 @@ export function decodeUst1Clearable(input) {
     }
     const bytes = toByteView(input);
     if (bytes.length === 0) return null;
-    return decodeUst1Bytes(bytes);
+    return decodeUst1BytesCached(bytes);
   } catch (err) {
     throw prefixError('decodeUst1Clearable', err);
   }
@@ -3936,7 +4020,7 @@ function ust1ToAsv2Internal(input, options) {
   const opts = options || {};
   let decoded;
   if (input instanceof Uint8Array || input instanceof ArrayBuffer) {
-    decoded = decodeUst1Bytes(toByteView(input));
+    decoded = decodeUst1BytesCached(toByteView(input));
   } else if (isPlainRecord(input) && isPlainRecord(input.tables) && Array.isArray(input.strings)) {
     for (const kind of SIDE_TABLE_KIND) {
       if (!Array.isArray(input.tables[kind])) {
