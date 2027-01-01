@@ -722,15 +722,37 @@ test('SCX1/SCR1 session readers: decode through synthetic exports and fail close
     () => readStyleKernelCustomPropsTable(rowBound, 7),
     (err) => err instanceof StyleKernelError && err.code === STYLE_KERNEL_ERROR.SCR1_INVALID,
   );
-  // Magic constants stay pinned.
+  // Magic constants stay pinned to the codec's little-endian ASCII wire layout.
   assert.equal(STYLE_KERNEL_SCX1_MAGIC, 'SCX1');
-  assert.equal(SCX1_MAGIC_U32, 0x31584353);
   assert.equal(STYLE_KERNEL_SCX1_STRIDE_U32, 48);
   assert.equal(STYLE_KERNEL_SCX1_ROW_BYTES, 192);
   assert.equal(STYLE_KERNEL_SCR1_MAGIC, 'SCR1');
-  assert.equal(SCR1_MAGIC_U32, 0x31524353);
   assert.equal(STYLE_KERNEL_SCR1_STRIDE_U32, 5);
   assert.equal(STYLE_KERNEL_SCR1_ENTRY_BYTES, 20);
   assert.equal(STYLE_KERNEL_EXTRAS_EXPORTS.length, 3);
   assert.equal(STYLE_KERNEL_CUSTOM_PROPS_EXPORTS.length, 3);
+
+  const scx1Fixture = encodeScx1({ rows: [{ cursorCode: 6 }] });
+  assert.equal(new DataView(scx1Fixture.buffer).getUint32(0, true), SCX1_MAGIC_U32);
+  assert.equal(
+    SCX1_MAGIC_U32,
+    new DataView(UTF8.encode(STYLE_KERNEL_SCX1_MAGIC).buffer).getUint32(0, true),
+  );
+  assert.equal(decodeStyleExtrasTable(scx1Fixture).rows.length, 1);
+  assert.throws(
+    () => decodeStyleExtrasTable(encodeScx1({ rows: [{ cursorCode: 6 }], magic: SCX1_MAGIC_U32 + 1 })),
+    hasScx1Error('bad-magic'),
+  );
+
+  const scr1Fixture = encodeScr1({ entries: [{ rowIndex: 0, name: '--a', value: '1' }] });
+  assert.equal(new DataView(scr1Fixture.buffer).getUint32(0, true), SCR1_MAGIC_U32);
+  assert.equal(
+    SCR1_MAGIC_U32,
+    new DataView(UTF8.encode(STYLE_KERNEL_SCR1_MAGIC).buffer).getUint32(0, true),
+  );
+  assert.equal(decodeStyleCustomPropsTable(scr1Fixture, 1).entryCount, 1);
+  assert.throws(
+    () => decodeStyleCustomPropsTable(encodeScr1({ entries: [{ rowIndex: 0, name: '--a', value: '1' }], magic: SCR1_MAGIC_U32 + 1 }), 1),
+    hasScr1Error('bad-magic'),
+  );
 });

@@ -146,6 +146,8 @@ test('M116/M195/M606 committed dist (ABI 5) exposes the linked style namespace a
   assert.equal(coreAdapter.coreAbiVersion, 5);
   assert.equal(coreAdapter.capabilities, 0x7ffffffe);
   assert.ok((coreAdapter.capabilities & CORE_CAPABILITY_BITS.ARENA_HANDOFF) !== 0, 'handoff capability bit set');
+  assert.equal(typeof core.exports.air_style_publish_segments, 'function');
+  assert.equal(typeof core.exports.air_style_segment_id, 'function');
 
   const baseline = coreAdapter.resolve({
     rules: RULES_BYTES,
