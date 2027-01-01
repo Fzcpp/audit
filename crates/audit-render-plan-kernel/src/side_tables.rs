@@ -237,19 +237,6 @@ fn gradient_header(row: &GradientRow, for_layers: bool) -> Result<GradientHeader
     } else {
         180.0
     };
-    if base_kind == 2 {
-        let center_default = row.center_x.unit == 2
-            && (row.center_x.value as f64) == 50.0
-            && row.center_y.unit == 2
-            && (row.center_y.value as f64) == 50.0;
-        let size_default = row.shape == 2
-            && row.size_kind == 4
-            && row.size_x.unit == 0
-            && row.size_y.unit == 0;
-        if !center_default || !size_default {
-            return Err(RowResolveError::Unsupported);
-        }
-    }
     Ok(GradientHeader {
         base_kind,
         repeating,
@@ -261,10 +248,14 @@ fn gradient_header(row: &GradientRow, for_layers: bool) -> Result<GradientHeader
 /// legacy word 108 semantics.
 ///
 /// Mirrors JS `legacyGradientFromV2Row` + `normalizeGradient`: kinds
-/// linear(1)/radial(2) and their repeating variants(4/5); conic(3/6) and
-/// non-default radial geometry (anything other than center 50%/50%, ellipse,
-/// farthest-corner, unset sizes) fail closed as unsupported. Angle accepts deg
-/// or unset (defaults to 180); other angle units fail closed as unsupported.
+/// linear(1)/radial(2) and their repeating variants(4/5); conic(3/6) fails
+/// closed as unsupported. Radial geometry maps center (unset/px/percent),
+/// shape (unset/circle/ellipse) and size kind (unset/farthest-corner,
+/// closest/farthest side/corner, or explicit px/percent sizes) into the
+/// normalized descriptor so `radial_geometry_of` resolves it against the box
+/// at emission; other center/size units fail closed as unsupported. Angle
+/// accepts deg or unset (defaults to 180); other angle units fail closed as
+/// unsupported.
 /// Stop offsets: percent(2) -> value/100, unset(0) and non-percent length
 /// units (1,3..=7,9) -> omitted position (JS `readStopOffset` yields null),
 /// linear(8) -> unsupported. The backgroundLayers path instead resolves length
@@ -303,7 +294,11 @@ pub fn resolve_ust1_gradient(row: &GradientRow) -> Result<NormalizedGradient, Ro
         },
         stops,
         angle: header.angle,
-        descriptor: None,
+        descriptor: if header.base_kind == 2 {
+            Some(radial_descriptor_from_row(row)?)
+        } else {
+            None
+        },
         radius: None,
         rx: None,
         ry: None,
@@ -311,6 +306,70 @@ pub fn resolve_ust1_gradient(row: &GradientRow) -> Result<NormalizedGradient, Ro
         center_y: None,
         repeating: header.repeating,
     })
+}
+
+/// Rebuild the JS radial descriptor (`v2RadialDescriptorFromRow`) from a
+/// gradients row: center, ending shape and size kind map to the CSS
+/// `<ending-shape> <size> at <position>` grammar so `radial_geometry_of`
+/// resolves percentages and lengths against the reference box at emission.
+/// Center accepts unset(0)/px(1)/percent(2); shape accepts unset(0)/circle(1)/
+/// ellipse(2); size kind accepts unset(0)/farthest-corner(4) and
+/// closest-side(1)/farthest-side(2)/closest-corner(3)/explicit(5) with px or
+/// percent sizes. Other units or size kinds fail closed as unsupported.
+pub(crate) fn radial_descriptor_from_row(row: &GradientRow) -> Result<String, RowResolveError> {
+    let center_axis = |axis: &Length| -> Result<String, RowResolveError> {
+        match axis.unit {
+            0 => Ok("50%".to_string()),
+            1 => Ok(format!("{}px", axis.value as f64)),
+            2 => Ok(format!("{}%", axis.value as f64)),
+            _ => Err(RowResolveError::Unsupported),
+        }
+    };
+    let cx = center_axis(&row.center_x)?;
+    let cy = center_axis(&row.center_y)?;
+    let shape = match row.shape {
+        0 => None,
+        1 => Some("circle"),
+        2 => Some("ellipse"),
+        _ => return Err(RowResolveError::Unsupported),
+    };
+    let size = match row.size_kind {
+        0 | 4 => None,
+        1 => Some("closest-side".to_string()),
+        2 => Some("farthest-side".to_string()),
+        3 => Some("closest-corner".to_string()),
+        5 => {
+            let size_axis = |len: &Length| -> Result<Option<String>, RowResolveError> {
+                match len.unit {
+                    0 => Ok(None),
+                    1 => Ok(Some(format!("{}px", len.value as f64))),
+                    2 => Ok(Some(format!("{}%", len.value as f64))),
+                    _ => Err(RowResolveError::Unsupported),
+                }
+            };
+            match (size_axis(&row.size_x)?, size_axis(&row.size_y)?) {
+                (Some(x), Some(y)) => Some(format!("{} {}", x, y)),
+                (Some(x), None) => Some(x),
+                _ => return Err(RowResolveError::Unsupported),
+            }
+        }
+        _ => return Err(RowResolveError::Unsupported),
+    };
+    let mut head = String::new();
+    if let Some(shape) = shape {
+        head.push_str(shape);
+    }
+    if let Some(size) = size {
+        if !head.is_empty() {
+            head.push(' ');
+        }
+        head.push_str(&size);
+    }
+    if head.is_empty() {
+        Ok(format!("at {} {}", cx, cy))
+    } else {
+        Ok(format!("{} at {} {}", head, cx, cy))
+    }
 }
 
 enum LayerStopOffset {
@@ -483,7 +542,11 @@ fn normalize_layer_gradient(
         },
         stops: Vec::new(),
         angle: header.angle,
-        descriptor: None,
+        descriptor: if header.base_kind == 2 {
+            Some(radial_descriptor_from_row(row)?)
+        } else {
+            None
+        },
         radius: None,
         rx: None,
         ry: None,

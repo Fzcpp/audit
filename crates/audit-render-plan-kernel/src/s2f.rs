@@ -651,19 +651,6 @@ fn v6_gradient_header(row: &audit_ust1::GradientRow) -> Result<V6GradientHeader,
         },
         _ => 180.0,
     };
-    if base_kind == 2 {
-        let center_default = row.center_x.unit == 2
-            && (row.center_x.value as f64) == 50.0
-            && row.center_y.unit == 2
-            && (row.center_y.value as f64) == 50.0;
-        let size_default = row.shape == 2
-            && row.size_kind == 4
-            && row.size_x.unit == 0
-            && row.size_y.unit == 0;
-        if !center_default || !size_default {
-            return Err(RowResolveError::Unsupported);
-        }
-    }
     if base_kind == 3
         && (row.shape != 0
             || row.size_kind != 0
@@ -709,7 +696,11 @@ fn normalize_v6_layer_gradient(
         },
         stops: Vec::new(),
         angle: header.angle,
-        descriptor: None,
+        descriptor: if header.base_kind == 2 {
+            Some(crate::side_tables::radial_descriptor_from_row(row)?)
+        } else {
+            None
+        },
         radius: None,
         rx: None,
         ry: None,
