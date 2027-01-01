@@ -13,6 +13,8 @@ import {
   STYLE_V2_REV3_FLAG,
 } from '../air-contracts/style-record-v2.mjs';
 import { SIDE_TABLE_KIND } from '../air-contracts/style-side-tables-core.mjs';
+import { VStyleDeclaration } from '../air-vnode/style.mjs';
+import { resolveInlineCoreAdapter } from '../air-vnode/inline-core-adapter.mjs';
 
 export const LAYOUT_ENGINE_SOURCE = RUST_LAYOUT_SOURCE;
 
@@ -179,7 +181,180 @@ function compareTypedKeyRef(a, b) {
   return (a % 4294967296) - (b % 4294967296);
 }
 
-function styleFieldsParts(source, sink, depth) {
+// Per-record/per-source style field snapshot memo block (M848).
+// WeakMap<source, template> keyed by object identity. A template stores only its
+// own-level push pairs plus the exact value trace that produced them. A cache hit
+// replays those reads and requires every traced value to match (NaN-equal numbers,
+// freshly evaluated scalarValue text for object values) and margins identity to
+// match; any in-place edit mismatches and recomputes through the original walker.
+// VStyleDeclaration sources additionally guard exact _entries triples + prototype
+// method refs + inline adapter identity so cssText serialization and gp sweeps are
+// skipped on hit. Templates never hold external sink/out references and are
+// collected with their source keys (no global leak).
+const STYLE_FIELDS_CACHE = new WeakMap();
+const SF_DIRECT_COUNT = STYLE_DIRECT_KEYS.length;
+const SF_GP_COUNT = GP_PROPS.length;
+const SF_THROWN = {};
+
+function styleFieldValOf(v) {
+  if (v === undefined || v === null || v === '') return v;
+  const t = typeof v;
+  return t === 'string' || t === 'number' || t === 'boolean' ? v : scalarValue(v, 3);
+}
+
+function traceValEq(a, b) {
+  return a === b || (typeof a === 'number' && typeof b === 'number' && Number.isNaN(a) && Number.isNaN(b));
+}
+
+function pushOwnParts(own, sink) {
+  for (let i = 0, n = own.length; i < n; i += 2) sink.push(own[i], own[i + 1]);
+}
+
+function matchVStyleDeclEntries(source, entry) {
+  const proto = VStyleDeclaration.prototype;
+  if (Object.getPrototypeOf(source) !== proto) return false;
+  if (proto.getPropertyValue !== entry.protoGp || proto._synthesizeShorthand !== entry.protoSynth) return false;
+  const cssDesc = Object.getOwnPropertyDescriptor(proto, 'cssText');
+  if (!cssDesc || cssDesc.get !== entry.protoCssGet) return false;
+  if (source.getPropertyValue !== entry.gpRef) return false;
+  let adapter;
+  try { adapter = resolveInlineCoreAdapter(); } catch (_e) { return false; }
+  if (!adapter || adapter !== entry.adapter || adapter.isDisposed || adapter.serializeEntries !== entry.serializeFn) return false;
+  const entries = source._entries;
+  const triples = entry.triples;
+  if (!Array.isArray(entries) || entries.length * 3 !== triples.length) return false;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const j = i * 3;
+    if (!e || e[0] !== triples[j] || e[1] !== triples[j + 1] || e[2] !== triples[j + 2]) return false;
+  }
+  return true;
+}
+
+function matchStyleFieldsTrace(source, entry) {
+  try {
+    const tr = entry.trace;
+    for (let i = 0; i < SF_DIRECT_COUNT; i++) {
+      if (!traceValEq(styleFieldValOf(source[STYLE_DIRECT_KEYS[i]]), tr[i])) return false;
+    }
+    if (!entry.vs) {
+      if (!traceValEq(source.cssText, tr[SF_DIRECT_COUNT])) return false;
+      const gp = source.getPropertyValue;
+      if (gp !== tr[SF_DIRECT_COUNT + 1]) return false;
+      if (typeof gp === 'function') {
+        for (let i = 0; i < SF_GP_COUNT; i++) {
+          let v;
+          try { v = gp.call(source, GP_PROPS[i]); } catch (_e) { v = SF_THROWN; }
+          if (!traceValEq(v, tr[SF_DIRECT_COUNT + 2 + i])) return false;
+        }
+      }
+    }
+    if (!entry.keysOk) return false;
+    const keys = Object.keys(source);
+    const cachedKeys = entry.keys;
+    if (keys.length !== cachedKeys.length) return false;
+    for (let i = 0; i < keys.length; i++) if (keys[i] !== cachedKeys[i]) return false;
+    const dTrace = entry.dTrace;
+    let p = 0;
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const c0 = key.charCodeAt(0);
+      if (c0 >= 48 && c0 <= 57) continue;
+      if (!isMarginAliasKey(key)) continue;
+      if (dTrace[p] !== key || !traceValEq(styleFieldValOf(source[key]), dTrace[p + 1])) return false;
+      p += 2;
+    }
+    if (p !== dTrace.length) return false;
+    const margins = source.margins;
+    const mObj = margins && typeof margins === 'object' && margins !== source ? margins : null;
+    return mObj === entry.marginsObj;
+  } catch (_e) { return false; }
+}
+
+function buildStyleFieldsEntry(source) {
+  const entry = { own: [], trace: [], dTrace: [], marginsObj: null, keysOk: false, keys: null, vs: false };
+  const tr = entry.trace;
+  const own = entry.own;
+  try {
+    for (let i = 0; i < SF_DIRECT_COUNT; i++) {
+      const key = STYLE_DIRECT_KEYS[i];
+      const val = styleFieldValOf(source[key]);
+      tr.push(val);
+      if (val !== null && val !== undefined && val !== '') own.push(key, val);
+    }
+    const css = source.cssText;
+    tr.push(css);
+    if (typeof css === 'string' && css) own.push('#css', css);
+    const gp = source.getPropertyValue;
+    tr.push(gp);
+    if (typeof gp === 'function') {
+      for (let i = 0; i < SF_GP_COUNT; i++) {
+        try {
+          const v = gp.call(source, GP_PROPS[i]);
+          tr.push(v);
+          if (typeof v === 'string' && RE_HAS_NON_WS.test(v)) own.push(GP_SINK_KEYS[i], v);
+        } catch (_e) {
+          tr.push(SF_THROWN);
+        }
+      }
+    } else {
+      for (let i = 0; i < SF_GP_COUNT; i++) tr.push(undefined);
+    }
+    try {
+      const keys = Object.keys(source);
+      entry.keys = keys;
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const c0 = key.charCodeAt(0);
+        if (c0 >= 48 && c0 <= 57) continue;
+        if (!isMarginAliasKey(key)) continue;
+        const val = styleFieldValOf(source[key]);
+        entry.dTrace.push(key, val);
+        if (val !== null && val !== undefined && val !== '') own.push(key, val);
+      }
+      entry.keysOk = true;
+    } catch (_e) { entry.keysOk = false; }
+    if (!entry.keysOk) {
+      STYLE_FIELDS_CACHE.delete(source);
+      return null;
+    }
+    const margins = source.margins;
+    entry.marginsObj = margins && typeof margins === 'object' && margins !== source ? margins : null;
+  } catch (_e) {
+    STYLE_FIELDS_CACHE.delete(source);
+    return null;
+  }
+  if (source instanceof VStyleDeclaration && Object.getPrototypeOf(source) === VStyleDeclaration.prototype) {
+    try {
+      const adapter = resolveInlineCoreAdapter();
+      const proto = VStyleDeclaration.prototype;
+      const cssDesc = Object.getOwnPropertyDescriptor(proto, 'cssText');
+      const entries = source._entries;
+      if (adapter && !adapter.isDisposed && typeof adapter.serializeEntries === 'function'
+        && cssDesc && typeof cssDesc.get === 'function' && Array.isArray(entries) && entry.keysOk) {
+        const triples = new Array(entries.length * 3);
+        for (let i = 0; i < entries.length; i++) {
+          const e = entries[i];
+          triples[i * 3] = e[0];
+          triples[i * 3 + 1] = e[1];
+          triples[i * 3 + 2] = e[2];
+        }
+        entry.vs = true;
+        entry.triples = triples;
+        entry.adapter = adapter;
+        entry.serializeFn = adapter.serializeEntries;
+        entry.protoGp = proto.getPropertyValue;
+        entry.protoSynth = proto._synthesizeShorthand;
+        entry.protoCssGet = cssDesc.get;
+        entry.gpRef = tr[SF_DIRECT_COUNT + 1];
+      }
+    } catch (_e) { entry.vs = false; }
+  }
+  STYLE_FIELDS_CACHE.set(source, entry);
+  return entry;
+}
+
+function styleFieldsPartsUncached(source, sink, depth) {
   if (source == null || depth > 3) return;
   if (typeof source === 'string') {
     if (source) sink.push('#css', source);
@@ -227,6 +402,39 @@ function styleFieldsParts(source, sink, depth) {
       styleFieldsParts(margins, sink, depth + 1);
     }
   } catch (_e) { sink.push('#err'); }
+}
+
+function styleFieldsParts(source, sink, depth) {
+  if (source == null || depth > 3) return;
+  if (typeof source !== 'object') {
+    if (typeof source === 'string' && source) sink.push('#css', source);
+    return;
+  }
+  if (ArrayBuffer.isView(source) || source instanceof ArrayBuffer
+    || Object.prototype.toString.call(source) === '[object ArrayBuffer]') {
+    // Typed rows carry their layout words in integer indexes that the field
+    // walker always skips; their guard would still need Object.keys to prove no
+    // expando exists, so they go straight through the allocation-free walker.
+    styleFieldsPartsUncached(source, sink, depth);
+    return;
+  }
+  const cached = STYLE_FIELDS_CACHE.get(source);
+  if (cached !== undefined) {
+    let ok = false;
+    try { ok = cached.vs ? (matchVStyleDeclEntries(source, cached) && matchStyleFieldsTrace(source, cached)) : matchStyleFieldsTrace(source, cached); } catch (_e) { ok = false; }
+    if (ok) {
+      pushOwnParts(cached.own, sink);
+      if (cached.marginsObj !== null) styleFieldsParts(cached.marginsObj, sink, depth + 1);
+      return;
+    }
+  }
+  const entry = buildStyleFieldsEntry(source);
+  if (entry === null) {
+    styleFieldsPartsUncached(source, sink, depth);
+    return;
+  }
+  pushOwnParts(entry.own, sink);
+  if (entry.marginsObj !== null) styleFieldsParts(entry.marginsObj, sink, depth + 1);
 }
 
 /** Read-only diagnostic snapshot of the style-fields cache fingerprint parts. */
@@ -745,14 +953,21 @@ export function createLayoutEngine(options = {}) {
     }
     return false;
   }
+  // M848 fillV2Words memo: caches the resolved 128-word input snapshot (srcWords)
+  // and its expanded output template (outWords) per record identity in a WeakMap.
+  // Never stores external out/offset; hits verify all 128 (w[i] >>> 0) words before
+  // writing outWords sequentially into out[offset..offset+127].
+  const v2WordsFillCache = new WeakMap();
   function fillV2Words(out, offset, record) {
     // Mirrors rust-layout readV2Words acceptance: Uint32Array / {u32} /
     // ArrayBuffer / other integer views passing the rev 0 / 1 / 2 / 3 schema
     // grammar above. Returns false (zero-filled with 0xffffffff cells)
     // otherwise so a v2-only mutation that flips validity still misses
     // the cache.
-    for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
-    if (!record || typeof record !== 'object') return false;
+    if (!record || typeof record !== 'object') {
+      for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
+      return false;
+    }
     try {
       let w = null;
       if (record instanceof Uint32Array && record.length >= V2_WORDS) w = record;
@@ -761,10 +976,37 @@ export function createLayoutEngine(options = {}) {
       else if (ArrayBuffer.isView(record) && record.byteLength >= V2_WORDS * 4 && !(record instanceof Float32Array)) {
         w = new Uint32Array(record.buffer, record.byteOffset, V2_WORDS);
       }
-      if (!w || w.length < V2_WORDS || !v2SchemaAcceptable(w)) return false;
-      for (let i = 0; i < V2_WORDS; i++) out[offset + i] = w[i] >>> 0;
-      return true;
-    } catch (_e) { return false; }
+      if (!w || w.length < V2_WORDS) {
+        for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
+        return false;
+      }
+      const cached = v2WordsFillCache.get(record);
+      if (cached !== undefined) {
+        let same = true;
+        for (let i = 0; i < V2_WORDS; i++) {
+          if ((w[i] >>> 0) !== cached.srcWords[i]) { same = false; break; }
+        }
+        if (same) {
+          const vals = cached.outWords;
+          for (let i = 0; i < V2_WORDS; i++) out[offset + i] = vals[i];
+          return cached.ok;
+        }
+      }
+      const ok = v2SchemaAcceptable(w);
+      const entry = cached || { srcWords: new Uint32Array(V2_WORDS), outWords: new Uint32Array(V2_WORDS), ok: false };
+      for (let i = 0; i < V2_WORDS; i++) {
+        const word = ok ? (w[i] >>> 0) : 0xffffffff;
+        out[offset + i] = word;
+        entry.srcWords[i] = w[i] >>> 0;
+        entry.outWords[i] = word;
+      }
+      entry.ok = ok;
+      if (cached === undefined) v2WordsFillCache.set(record, entry);
+      return ok;
+    } catch (_e) {
+      for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
+      return false;
+    }
   }
   function v2GetterOf(callOptions) {
     const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
