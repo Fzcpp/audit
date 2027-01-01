@@ -2246,7 +2246,7 @@ test('M269/M226 boot validation: removed mode option keys fail closed generic IN
   }
 });
 
-test('M269/M387 boot default fingerprint: unset kernel-mode options resolve to kernel (explicit js/null variants pinned)', async () => {
+test('M269/M387 boot default fingerprint: unset boot options run the kernel-only core with removed mode getters absent (explicit js/null variants pinned)', async () => {
   const run = async (extra) => {
     const mock = createMockWx();
     const boot = await createWxAirBoot({
@@ -2261,10 +2261,14 @@ test('M269/M387 boot default fingerprint: unset kernel-mode options resolve to k
       const frame = boot.renderFrame(16);
       const stats = boot.assembly.getStats();
       return {
-        styleKernelMode: boot.assembly.styleKernelMode,
+        assemblyHasStyleKernelMode: 'styleKernelMode' in boot.assembly,
+        assemblyHasRenderPlanMode: 'renderPlanMode' in boot.assembly,
+        runtimeHasRenderPlanMode: 'renderPlanMode' in boot.assembly.runtime,
+        resolverHasStyleKernelMode: 'styleKernelMode' in boot.assembly.styleResolver,
         hasStyleKernelFacade: boot.assembly.styleKernelFacade !== null && boot.assembly.styleKernelFacade !== undefined,
-        renderPlanMode: boot.assembly.renderPlanMode,
-        runtimeRenderPlanMode: boot.assembly.runtime.renderPlanMode,
+        resolverFacadeBound: boot.assembly.styleResolver.kernelFacade === boot.assembly.styleKernelFacade,
+        facadeReportMode: boot.assembly.styleKernelFacade ? boot.assembly.styleKernelFacade.report().mode : null,
+        runtimeRenderPlanMode: boot.assembly.runtime.getStats().renderPlan.mode,
         frame: {
           rendered: frame.rendered,
           instanceCount: frame.instanceCount,
@@ -2283,12 +2287,17 @@ test('M269/M387 boot default fingerprint: unset kernel-mode options resolve to k
   };
 
   const unset = await run({});
-  assert.equal(unset.styleKernelMode, 'kernel', 'unset styleKernelMode defaults to kernel (M453)');
-  assert.equal(unset.hasStyleKernelFacade, true, 'default kernel mode builds the style kernel facade');
-  assert.equal(unset.renderPlanMode, 'kernel');
-  assert.equal(unset.runtimeRenderPlanMode, 'kernel');
+  assert.equal(unset.assemblyHasStyleKernelMode, false, 'removed assembly.styleKernelMode getter is absent');
+  assert.equal(unset.assemblyHasRenderPlanMode, false, 'removed assembly.renderPlanMode getter is absent');
+  assert.equal(unset.runtimeHasRenderPlanMode, false, 'removed runtime.renderPlanMode getter is absent');
+  assert.equal(unset.resolverHasStyleKernelMode, false, 'removed styleResolver.styleKernelMode getter is absent');
+  assert.equal(unset.hasStyleKernelFacade, true, 'default kernel-only boot builds the style kernel facade');
+  assert.equal(unset.resolverFacadeBound, true, 'styleResolver view is backed by the kernel facade');
+  assert.equal(unset.facadeReportMode, 'unified-core', 'style kernel facade reports the unified core binding');
+  assert.equal(unset.runtimeRenderPlanMode, 'kernel', 'runtime render-plan telemetry reports kernel mode');
   assert.equal(unset.frame.rendered, true);
   assert.equal(unset.kernelPlanBuilds, 1, 'default frame uses the render-plan kernel adapter');
+  assert.equal(unset.kernelFallbacks, 0, 'no silent JS fallback');
   assert.equal(unset.planBuilds, 1);
 
   // Removed mode keys are unknown options (any value, including null and
@@ -2328,9 +2337,10 @@ test('M269/M226 boot kernel modes: default kernel style/render-plan path resolve
     fontFamily: 'TestSans',
   });
   try {
-    assert.equal(renderBoot.assembly.renderPlanMode, 'kernel');
-    assert.equal(renderBoot.assembly.runtime.renderPlanMode, 'kernel');
-    assert.equal(renderBoot.assembly.styleKernelMode, 'kernel', 'styleKernelMode defaults to kernel (M453)');
+    assert.equal('renderPlanMode' in renderBoot.assembly, false, 'removed assembly.renderPlanMode getter is absent');
+    assert.equal('renderPlanMode' in renderBoot.assembly.runtime, false, 'removed runtime.renderPlanMode getter is absent');
+    assert.equal('styleKernelMode' in renderBoot.assembly, false, 'removed assembly.styleKernelMode getter is absent');
+    assert.equal(renderBoot.assembly.runtime.getStats().renderPlan.mode, 'kernel', 'runtime render-plan telemetry reports kernel mode');
     const frame = renderBoot.renderFrame(16);
     assert.equal(frame.rendered, true, JSON.stringify(frame));
     assert.ok(frame.drawCalls >= 1, 'kernel-mode frame submitted WebGL2 draws');
@@ -2351,14 +2361,20 @@ test('M269/M226 boot kernel modes: default kernel style/render-plan path resolve
     fontFamily: 'TestSans',
   });
   try {
-    assert.equal(styleBoot.assembly.styleKernelMode, 'kernel');
+    assert.equal('styleKernelMode' in styleBoot.assembly, false, 'removed assembly.styleKernelMode getter is absent');
+    assert.equal('styleKernelMode' in styleBoot.assembly.styleResolver, false, 'removed styleResolver.styleKernelMode getter is absent');
+    assert.equal('renderPlanMode' in styleBoot.assembly, false, 'removed assembly.renderPlanMode getter is absent');
     assert.ok(styleBoot.assembly.styleKernelFacade, 'style kernel facade built from the unified core binding');
-    assert.equal(styleBoot.assembly.styleResolver.styleKernelMode, 'kernel');
-    assert.equal(styleBoot.assembly.renderPlanMode, 'kernel');
-    // M347 removed the style-kernel render gate (kernel style mode renders in
-    // air-assembly); the wx style-kernel frame path has a separate pre-existing
-    // UST1 fontFamilies layout gap (filed as a finding), so this test pins the
-    // kernel default wiring and default kernel render-plan mode only.
+    assert.equal(styleBoot.assembly.styleResolver.kernelFacade, styleBoot.assembly.styleKernelFacade, 'styleResolver view is backed by the kernel facade');
+    assert.equal(styleBoot.assembly.styleKernelFacade.report().mode, 'unified-core', 'style kernel facade reports the unified core binding');
+    assert.equal(styleBoot.assembly.styleKernelFacade.report().kernelKind, 'adapter');
+    assert.equal(styleBoot.assembly.styleResolver.mode, 'unified-core');
+    const styleFrame = styleBoot.renderFrame(16);
+    assert.equal(styleFrame.rendered, true, JSON.stringify(styleFrame));
+    assert.ok(styleBoot.assembly.styleResolver.stats.recomputedCount > 0, 'kernel style resolver resolved the tree');
+    const styleCard = styleBoot.doc.getElementById('card');
+    const styleCardV2 = styleBoot.assembly.styleResolver.getStyleRecordV2(styleCard);
+    assert.ok(styleCardV2 instanceof Uint32Array && styleCardV2.length === 128, 'kernel resolver exposes the 128-word v2 row');
   } finally {
     styleBoot.dispose();
   }
@@ -2396,8 +2412,13 @@ test('M269/M226 bootGame -> real createWxAirBoot -> assembly: default kernel pat
     fontFamily: 'TestSans',
   });
   try {
-    assert.equal(defaults.assembly.styleKernelMode, 'kernel', 'styleKernelMode defaults to kernel (M453)');
-    assert.equal(defaults.assembly.renderPlanMode, 'kernel');
+    assert.equal('styleKernelMode' in defaults.assembly, false, 'removed assembly.styleKernelMode getter is absent');
+    assert.equal('renderPlanMode' in defaults.assembly, false, 'removed assembly.renderPlanMode getter is absent');
+    assert.equal('renderPlanMode' in defaults.assembly.runtime, false, 'removed runtime.renderPlanMode getter is absent');
+    assert.ok(defaults.assembly.styleKernelFacade, 'bootGame default boot builds the style kernel facade');
+    assert.equal(defaults.assembly.styleResolver.kernelFacade, defaults.assembly.styleKernelFacade, 'styleResolver view is backed by the kernel facade');
+    assert.equal(defaults.assembly.styleKernelFacade.report().mode, 'unified-core', 'style kernel facade reports the unified core binding');
+    assert.equal(defaults.assembly.runtime.getStats().renderPlan.mode, 'kernel', 'runtime render-plan telemetry reports kernel mode');
   } finally {
     defaults.dispose();
   }
@@ -2425,13 +2446,15 @@ test('M269/M226 bootGame -> real createWxAirBoot -> assembly: default kernel pat
     fontFamily: 'TestSans',
   });
   try {
-    assert.equal(kernel.assembly.styleKernelMode, 'kernel');
-    assert.equal(kernel.assembly.renderPlanMode, 'kernel');
-    assert.equal(kernel.assembly.runtime.renderPlanMode, 'kernel');
+    assert.equal('styleKernelMode' in kernel.assembly, false, 'removed assembly.styleKernelMode getter is absent');
+    assert.equal('renderPlanMode' in kernel.assembly, false, 'removed assembly.renderPlanMode getter is absent');
+    assert.equal('renderPlanMode' in kernel.assembly.runtime, false, 'removed runtime.renderPlanMode getter is absent');
+    assert.equal(kernel.assembly.runtime.getStats().renderPlan.mode, 'kernel');
     const frame = kernel.renderFrame(16);
     assert.equal(frame.rendered, true, JSON.stringify(frame));
     assert.ok(frame.drawCalls >= 1);
     assert.equal(kernel.assembly.getStats().kernelPlanBuilds, 1);
+    assert.equal(kernel.assembly.getStats().kernelFallbacks, 0);
   } finally {
     kernel.dispose();
   }
