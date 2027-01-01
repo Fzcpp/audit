@@ -1831,9 +1831,18 @@ export class WebGL2InstancedRenderer {
     this._bindArrayBuffer(null);
   }
 
-  _resetFrameState(frameIndex) {
-    resetFrameStats(this._stats, frameIndex, this.instanceBufferBytes, Boolean(this._now));
-    this._frameStartMs = this._now ? this._now() : null;
+  // M853: `keepStats` is the segmented-frame re-begin (`beginFrame` with
+  // `keepFrameStats: true` inside an open frame). The frame's cumulative draw
+  // stats and the draw-reason attribution chain keep accumulating across
+  // segments while every GL state cache below still resets exactly as for a
+  // fresh frame, so cross-segment state correctness is unchanged.
+  _resetFrameState(frameIndex, keepStats = false) {
+    if (keepStats) {
+      this._stats.frameIndex = frameIndex;
+    } else {
+      resetFrameStats(this._stats, frameIndex, this.instanceBufferBytes, Boolean(this._now));
+      this._frameStartMs = this._now ? this._now() : null;
+    }
     this._frameProgram = UNKNOWN;
     this._frameTexture = UNKNOWN;
     this._frameGradTexture = UNKNOWN;
@@ -2688,8 +2697,12 @@ export class WebGL2InstancedRenderer {
     // M989: an explicit beginFrame owns the frame (drawPlans inside it do
     // not per-call restore; endFrame / boot's split drain restore).
     this._drawPlanOpenedFrame = false;
+    // M853: segmented frames re-begin the same frame once per segment; only
+    // an explicit `keepFrameStats: true` inside an open frame keeps the
+    // cumulative per-frame draw stats (default behavior is unchanged).
+    const keepFrameStats = opts.keepFrameStats === true && this._inFrame;
     if (!this._inFrame) this._startFrame();
-    else this._resetFrameState(this._frameIndex);
+    else this._resetFrameState(this._frameIndex, keepFrameStats);
 
     if (opts.viewport) this._applyViewportOption(opts.viewport);
     this._boundPlan = opts.plan !== undefined && opts.plan !== null ? opts.plan : null;

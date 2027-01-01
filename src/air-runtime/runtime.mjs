@@ -319,6 +319,8 @@ import { packRenderPlan } from './render-plan-pack.mjs';
 import { createHostAnimationSampler } from './host-animation-sampler.mjs';
 import { createFrameScheduler } from './scheduler.mjs';
 import {
+  ITEM_INSTANCE_RANGE_STRIDE_U32,
+  KERNEL_EXPANDED_INSTANCE_STREAM,
   RENDER_PLAN_CORE_ERROR,
   RenderPlanCoreError,
   createRenderPlanCoreAdapter,
@@ -1245,6 +1247,85 @@ export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
   // themselves so cumulative replays keep textures/gradients attached.
   if (plan.meta !== undefined) view.meta = drawItems;
   return view;
+}
+
+// M853: reuse the kernel-expanded instance stream of the full-plan `packed`
+// (`kernelResult.packed`, carrying `instanceStream: 'kernel-expanded'` and its
+// per-item `itemInstanceRanges` table) for one pre-draw segment instead of
+// re-packing the segment slice from scratch. Re-packing a segment view
+// re-runs the whole per-item expansion through `packRenderPlan(segPlan)` and
+// the renderer then has to repack the legacy items again because the segment
+// view drops `batches` and carries no stream marker. The slice below copies
+// exactly the instances of this segment's draw items (in drawItems order)
+// into one contiguous Float32Array and returns a packed-shaped view with a
+// local contiguous `itemInstanceRanges` table, so the renderer treats it as
+// an already kernel-expanded stream and skips the legacy plan-item repack.
+// Segment drawItems are matched to full-plan items by reference identity
+// (`planBackdropDrawSegments` hands out the very same item objects), so no
+// index arithmetic is involved. The kernel stream is authoritative for every
+// per-item instance detail (including clip slots / per-side border strips),
+// which is why the sliced stream is never re-canonicalized. Returns null on
+// ANY validation mismatch or non-kernel stream: the caller then keeps the
+// original createSegmentDrawPlan + packRenderPlan path without throwing.
+function sliceKernelStreamForSegment(plan, seg, fullPacked, fullBuffer, fullRanges, fullRangeCount, fullInstanceCount, stride) {
+  if (!plan || !Array.isArray(plan.items) || !seg || !Array.isArray(seg.drawItems)) return null;
+  if (!fullPacked || typeof fullPacked !== 'object') return null;
+  if (fullPacked.instanceStream !== KERNEL_EXPANDED_INSTANCE_STREAM) return null;
+  if (!(fullRanges instanceof Uint32Array)) return null;
+  if (!(fullBuffer instanceof Float32Array)) return null;
+  const fullItems = plan.items;
+  const fullItemCount = fullItems.length;
+  if (!Number.isInteger(fullRangeCount) || fullRangeCount !== fullItemCount) return null;
+  if (fullRanges.length < fullItemCount * ITEM_INSTANCE_RANGE_STRIDE_U32) return null;
+  if (!Number.isInteger(fullInstanceCount) || fullInstanceCount < 0) return null;
+  if (!Number.isInteger(stride) || stride <= 0) return null;
+  if (fullBuffer.length < fullInstanceCount * stride) return null;
+  const segItems = [];
+  const segStarts = [];
+  const segRanges = [];
+  let segInstanceTotal = 0;
+  for (let d = 0; d < seg.drawItems.length; d += 1) {
+    const entry = seg.drawItems[d];
+    if (!entry || typeof entry !== 'object' || !entry.item || typeof entry.item !== 'object') return null;
+    // A segment view degrades filter items and drops group markers (see
+    // createSegmentDrawPlan); the slice mirrors that skip exactly.
+    if (isFilterRenderItem(entry.item) || isGroupRenderItem(entry.item)) continue;
+    const ord = fullItems.indexOf(entry.item);
+    if (ord < 0) return null;
+    const start = fullRanges[ord * ITEM_INSTANCE_RANGE_STRIDE_U32];
+    const count = fullRanges[ord * ITEM_INSTANCE_RANGE_STRIDE_U32 + 1];
+    if (!Number.isInteger(start) || start < 0 || !Number.isInteger(count) || count < 1) return null;
+    if (start + count > fullInstanceCount) return null;
+    segRanges.push(segInstanceTotal, count);
+    segInstanceTotal += count;
+    segItems.push(entry.item);
+    segStarts.push(start, count);
+  }
+  const floatLength = segInstanceTotal * stride;
+  if (floatLength > fullBuffer.length) return null;
+  const instances = new Float32Array(floatLength);
+  let cursor = 0;
+  for (let p = 0; p < segStarts.length; p += 2) {
+    const start = segStarts[p];
+    const count = segStarts[p + 1];
+    instances.set(fullBuffer.subarray(start * stride, (start + count) * stride), cursor);
+    cursor += count * stride;
+  }
+  const rangeTable = new Uint32Array(segRanges);
+  const sliced = {
+    buffer: instances,
+    instanceCount: segInstanceTotal,
+    strideFloats: stride,
+    byteLength: floatLength * 4,
+    floatLength,
+    gradTable: plan.gradTable !== undefined ? plan.gradTable : (fullPacked.gradTable !== undefined ? fullPacked.gradTable : null),
+  };
+  if (fullPacked.clipTable !== undefined && fullPacked.clipTable !== null) sliced.clipTable = fullPacked.clipTable;
+  sliced.meta = segItems;
+  sliced.instanceStream = KERNEL_EXPANDED_INSTANCE_STREAM;
+  sliced.itemInstanceRanges = rangeTable;
+  sliced.itemInstanceRangeCount = segItems.length;
+  return sliced;
 }
 
 // Dirty-mask merge: `undefined` means "not queued yet"; `null` is the absorbing full-invalidation sentinel,
@@ -6569,6 +6650,17 @@ export function createAirRuntime(deps) {
         const segmentPackOptions = basePackOptions.target instanceof Float32Array
           ? { ...basePackOptions, target: undefined }
           : basePackOptions;
+        // M853: when the full-plan kernel stream is sliceable and the caller
+        // did not inject a custom instance writer, segments slice the
+        // kernel-expanded stream instead of re-packing their slice. Any
+        // validation mismatch in sliceKernelStreamForSegment falls back to the
+        // original createSegmentDrawPlan + packRenderPlan path per segment.
+        const segStreamSliceable = !(segmentPackOptions && typeof segmentPackOptions.writeInstance === 'function')
+          && packed !== null && typeof packed === 'object'
+          && packed.instanceStream === KERNEL_EXPANDED_INSTANCE_STREAM
+          && packed.itemInstanceRanges instanceof Uint32Array
+          && packed.buffer instanceof Float32Array
+          && packed.strideFloats === INSTANCE_STRIDE_FLOATS;
         const segBegin = (segmentPlan, segmentPacked) => {
           if (renderer && typeof renderer.beginFrame === 'function') {
             renderer.beginFrame({ plan: segmentPlan, packed: segmentPacked, viewport, timestamp, segmentIndex: 0 });
@@ -6583,9 +6675,11 @@ export function createAirRuntime(deps) {
           // Real renderer: beginFrame while already in-frame only resets
           // stats/state and binds the new plan; it never re-clears unless
           // clear is requested. Segment boundary re-bind keeps per-segment
-          // draw inputs accurate without a second clear/end.
+          // draw inputs accurate without a second clear/end. M853: the
+          // re-begin keeps the frame's cumulative draw stats so the final
+          // segment's endFrame reports the whole frame, not the last segment.
           if (renderer && typeof renderer.beginFrame === 'function') {
-            renderer.beginFrame({ plan: segmentPlan, packed: segmentPacked, viewport, timestamp, segmentIndex: segIndex, clear: false });
+            renderer.beginFrame({ plan: segmentPlan, packed: segmentPacked, viewport, timestamp, segmentIndex: segIndex, clear: false, keepFrameStats: true });
           }
         };
         let segIndex = 0;
@@ -6602,8 +6696,18 @@ export function createAirRuntime(deps) {
               segDrawPacked = drawPacked;
               segInstanceCount = segDrawPacked.instanceCount;
             } else {
-              const segPackedOwn = packRenderPlan(segPlan, segmentPackOptions);
-              segDrawPacked = { ...segPackedOwn, meta: segPlan.items };
+              const segSliced = segStreamSliceable
+                ? sliceKernelStreamForSegment(
+                  plan, seg, packed, packed.buffer, packed.itemInstanceRanges,
+                  packed.itemInstanceRangeCount, packed.instanceCount, INSTANCE_STRIDE_FLOATS,
+                )
+                : null;
+              if (segSliced !== null) {
+                segDrawPacked = segSliced;
+              } else {
+                const segPackedOwn = packRenderPlan(segPlan, segmentPackOptions);
+                segDrawPacked = { ...segPackedOwn, meta: segPlan.items };
+              }
               segInstanceCount = segDrawPacked.instanceCount;
             }
             if (!frameOpened) {
