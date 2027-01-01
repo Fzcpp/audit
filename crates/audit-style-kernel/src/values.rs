@@ -1102,10 +1102,6 @@ fn norm_zero(value: f64) -> f64 {
     }
 }
 
-fn resolve_plain_length_px(text: &str, ctx: &LengthCtx) -> Option<f64> {
-    resolve_plain_length_px_ch(text, ctx, None)
-}
-
 fn resolve_plain_length_px_ch(text: &str, ctx: &LengthCtx, ch: Option<f64>) -> Option<f64> {
     let trimmed = trim_ws(text);
     if trimmed.is_empty() {
@@ -1215,10 +1211,6 @@ pub fn evaluate_calc_ch(text: &str, ctx: &LengthCtx, ch: Option<f64>) -> Option<
         });
     }
     evaluate_calc_core_ch(text, ctx, ch)
-}
-
-fn evaluate_calc_core(text: &str, ctx: &LengthCtx) -> Option<CalcResult> {
-    evaluate_calc_core_ch(text, ctx, None)
 }
 
 fn evaluate_calc_core_ch(text: &str, ctx: &LengthCtx, ch: Option<f64>) -> Option<CalcResult> {
