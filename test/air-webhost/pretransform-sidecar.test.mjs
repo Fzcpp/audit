@@ -467,3 +467,208 @@ test('prescriptsUrl override, engineBase override and prescripts:false opt-out c
   assert.deepEqual(seenOff, []);
   rtOff.host.dispose();
 });
+
+test('P1 r3 entry imports binding tampered against non-sidecar dependency falls back and succeeds', async () => {
+  const mainSource = 'import { v } from "./dep.js"; export const out = v; globalThis.__entryTamperOut = out;\n';
+  const depSource = 'export const v = 7; globalThis.__entryTamperDepRuns = (globalThis.__entryTamperDepRuns || 0) + 1;\n';
+  const mainBuildUrl = `${BUILD_ORIGIN}/alpha/game/main.js`;
+  const mainRuntimeUrl = `${DEPLOY_BASE}main.js`;
+  const depRuntimeUrl = `${DEPLOY_BASE}dep.js`;
+  const mainEntry = makeEntry({
+    source: mainSource,
+    url: mainBuildUrl,
+    mutate: (p) => { p.imports[0].bindings[0].imported = 'doesNotExistOnDep'; },
+  });
+  const rejections = trackUnhandledRejections();
+  try {
+    const rt = setupRuntime('<script type="module" src="./main.js"></script>', {
+      baseUrl: DEPLOY_BASE,
+      files: { [mainRuntimeUrl]: mainSource, [depRuntimeUrl]: depSource },
+      sidecarPayload: { version: 1, entries: [mainEntry] },
+    });
+    const summary = await withTimeout(rt.run(), 5000, 'entry imports tamper');
+    assert.equal(summary.failed, 0, JSON.stringify(summary.errors));
+    assert.equal(rt.win.__entryTamperOut, 7);
+    assert.equal(rt.win.__entryTamperDepRuns, 1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(rejections.seen, []);
+    rt.host.dispose();
+  } finally {
+    rejections.stop();
+  }
+});
+
+test('P1 r3 shared module executes exactly once when middle entry sidecar has broken imports across 3 entries', async () => {
+  const sharedSource = 'globalThis.__sharedCount = (globalThis.__sharedCount || 0) + 1; export const v = 7;\n';
+  const buildBase = `${BUILD_ORIGIN}/alpha/game/`;
+  const files = { [`${DEPLOY_BASE}shared.js`]: sharedSource };
+  const htmlParts = [];
+  const entries = [
+    makeEntry({
+      source: sharedSource,
+      url: `${buildBase}shared.js`,
+      mutate: (p) => { p.code += '\n;globalThis.__sharedFromSidecar = true;\n'; },
+    }),
+  ];
+  for (const name of ['e1', 'e2', 'e3']) {
+    const source = `import { v } from "./shared.js"; globalThis.__${name}Val = v; globalThis.__${name}Runs = (globalThis.__${name}Runs || 0) + 1;\n`;
+    entries.push(makeEntry({
+      source,
+      url: `${buildBase}${name}.js`,
+      mutate: name === 'e2' ? (p) => { p.imports[0].bindings[0].imported = 'noSuchExport'; } : null,
+    }));
+    files[`${DEPLOY_BASE}${name}.js`] = source;
+    htmlParts.push(`<script type="module" src="./${name}.js"></script>`);
+  }
+  const rejections = trackUnhandledRejections();
+  try {
+    const rt = setupRuntime(htmlParts.join(''), {
+      baseUrl: DEPLOY_BASE,
+      files,
+      sidecarPayload: { version: 1, entries },
+    });
+    const summary = await withTimeout(rt.run(), 5000, '3 shared entries');
+    assert.equal(summary.failed, 0, JSON.stringify(summary.errors));
+    assert.equal(summary.executed, 3);
+    assert.equal(rt.win.__sharedCount, 1, 'shared module side effect must run exactly once');
+    assert.equal(rt.win.__sharedFromSidecar, true, 'healthy shared sidecar module is still used via sidecar');
+    assert.equal(rt.win.__e1Val, 7);
+    assert.equal(rt.win.__e2Val, 7);
+    assert.equal(rt.win.__e3Val, 7);
+    assert.equal(rt.win.__e1Runs, 1);
+    assert.equal(rt.win.__e2Runs, 1);
+    assert.equal(rt.win.__e3Runs, 1);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(rejections.seen, []);
+    rt.host.dispose();
+  } finally {
+    rejections.stop();
+  }
+});
+
+test('P1 r3 tampered dependencies ghost edges never fetch non-existent modules (entry and dependency)', async () => {
+  const rejections = trackUnhandledRejections();
+  try {
+    const entrySource = 'export const ok = 1; globalThis.__ghostOk = ok;\n';
+    const ghostEntry = makeEntry({
+      source: entrySource,
+      url: `${BUILD_ORIGIN}/alpha/game/game.js`,
+      mutate: (p) => {
+        p.dependencies = [{ specifier: './ghost.js', url: `${BUILD_ORIGIN}/alpha/game/ghost.js` }];
+      },
+    });
+    const rt = setupRuntime('<script type="module" src="./game.js"></script>', {
+      baseUrl: DEPLOY_BASE,
+      files: { [`${DEPLOY_BASE}game.js`]: entrySource },
+      sidecarPayload: { version: 1, entries: [ghostEntry] },
+    });
+    const summary = await withTimeout(rt.run(), 5000, 'entry ghost dep');
+    assert.equal(summary.failed, 0, JSON.stringify(summary.errors));
+    assert.equal(rt.win.__ghostOk, 1);
+    assert.ok(!rt.loadedUrls.some((u) => u.includes('ghost.js')), `ghost.js must never be requested: ${JSON.stringify(rt.loadedUrls)}`);
+    rt.host.dispose();
+
+    const depSource = 'export const d = 3;\n';
+    const main2Source = 'import { d } from "./dep2.js"; globalThis.__main2Val = d;\n';
+    const dep2BuildUrl = `${BUILD_ORIGIN}/alpha/game/dep2.js`;
+    const entries = [
+      makeEntry({
+        source: depSource,
+        url: dep2BuildUrl,
+        mutate: (p) => {
+          p.dependencies = [{ specifier: './phantom-dep.js', url: `${BUILD_ORIGIN}/alpha/game/phantom-dep.js` }];
+        },
+      }),
+      makeEntry({ source: main2Source, url: `${BUILD_ORIGIN}/alpha/game/e3.js` }),
+    ];
+    const html = '<script type="module" src="./main2.js"></script><script type="module" src="./e3.js"></script>';
+    const files = {
+      [`${DEPLOY_BASE}main2.js`]: main2Source,
+      [`${DEPLOY_BASE}e3.js`]: main2Source,
+      [`${DEPLOY_BASE}dep2.js`]: depSource,
+    };
+    const rt2 = setupRuntime(html, {
+      baseUrl: DEPLOY_BASE,
+      files,
+      sidecarPayload: { version: 1, entries },
+    });
+    const summary2 = await withTimeout(rt2.run(), 5000, 'dep ghost dep');
+    assert.equal(summary2.failed, 0, JSON.stringify(summary2.errors));
+    assert.equal(rt2.win.__main2Val, 3);
+    assert.ok(!rt2.loadedUrls.some((u) => u.includes('phantom-dep.js') || u.includes('ghost.js')), `no phantom fetch: ${JSON.stringify(rt2.loadedUrls)}`);
+    rt2.host.dispose();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(rejections.seen, []);
+  } finally {
+    rejections.stop();
+  }
+});
+
+test('P1 r3 passthrough with non-empty dependencies falls back and real source syntax error still fails', async () => {
+  const source = 'globalThis.__passthroughRan = true;\n';
+  const passthroughEntry = makeEntry({
+    source,
+    url: `${BUILD_ORIGIN}/alpha/game/plain.js`,
+    mutate: (p) => {
+      p.passthrough = true;
+      p.dependencies = [{ specifier: './fake.js', url: `${BUILD_ORIGIN}/alpha/game/fake.js` }];
+    },
+  });
+  const rt = setupRuntime('<script type="module" src="./plain.js"></script>', {
+    baseUrl: DEPLOY_BASE,
+    files: { [`${DEPLOY_BASE}plain.js`]: source },
+    sidecarPayload: { version: 1, entries: [passthroughEntry] },
+  });
+  const summary = await withTimeout(rt.run(), 5000, 'passthrough non-empty deps');
+  assert.equal(summary.failed, 0, JSON.stringify(summary.errors));
+  assert.equal(rt.win.__passthroughRan, true);
+  assert.ok(!rt.loadedUrls.some((u) => u.includes('fake.js')));
+  rt.host.dispose();
+
+  const badSyntax = 'export const = ;\n';
+  const rtErr = setupRuntime('<script type="module" src="./bad.js"></script>', {
+    baseUrl: DEPLOY_BASE,
+    files: { [`${DEPLOY_BASE}bad.js`]: badSyntax },
+    sidecarFetch: async () => jsonResponse(null, 404),
+  });
+  const summaryErr = await withTimeout(rtErr.run(), 5000, 'real syntax error');
+  assert.equal(summaryErr.failed, 1);
+  assert.equal(summaryErr.errors[0].code, 'MODULE_SYNTAX_ERROR');
+  rtErr.host.dispose();
+});
+
+test('P1 r3 shared module with ghost-dependency tampering still executes side effect exactly once across entries', async () => {
+  const sharedSource = 'globalThis.__sharedGhostCount = (globalThis.__sharedGhostCount || 0) + 1; export const v = 9;\n';
+  const buildBase = `${BUILD_ORIGIN}/alpha/game/`;
+  const files = { [`${DEPLOY_BASE}shared.js`]: sharedSource };
+  const entries = [
+    makeEntry({
+      source: sharedSource,
+      url: `${buildBase}shared.js`,
+      mutate: (p) => {
+        p.dependencies = [{ specifier: './ghost-shared.js', url: `${buildBase}ghost-shared.js` }];
+        p.code += '\n;globalThis.__sidecarGhostShouldNotRun = true;';
+      },
+    }),
+  ];
+  const htmlParts = [];
+  for (const name of ['a1', 'a2']) {
+    const source = `import { v } from "./shared.js"; globalThis.__${name}Val = v;\n`;
+    entries.push(makeEntry({ source, url: `${buildBase}${name}.js` }));
+    files[`${DEPLOY_BASE}${name}.js`] = source;
+    htmlParts.push(`<script type="module" src="./${name}.js"></script>`);
+  }
+  const rt = setupRuntime(htmlParts.join(''), {
+    baseUrl: DEPLOY_BASE,
+    files,
+    sidecarPayload: { version: 1, entries },
+  });
+  const summary = await withTimeout(rt.run(), 5000, 'shared ghost dep');
+  assert.equal(summary.failed, 0, JSON.stringify(summary.errors));
+  assert.equal(rt.win.__sharedGhostCount, 1);
+  assert.equal(rt.win.__a1Val, 9);
+  assert.equal(rt.win.__a2Val, 9);
+  assert.ok(!rt.loadedUrls.some((u) => u.includes('ghost-shared.js')));
+  assert.equal(rt.win.__sidecarGhostShouldNotRun, undefined);
+  rt.host.dispose();
+});
