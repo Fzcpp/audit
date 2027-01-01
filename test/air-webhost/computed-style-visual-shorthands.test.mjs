@@ -11,9 +11,9 @@
 // and value parsing requires the value core adapter). Border/outline assertions
 // follow the documented StyleRecord v2 contract: the row carries ONE border
 // style word and ONE border color word shared by all four sides (per-side
-// style/color declarations are not representable), and outline carries only
-// the style code plus a width-present flag (exact outline width/color/offset
-// are not in the v2 contract).
+// style/color declarations are not representable), and outline carries the
+// style code plus a width-present flag (exact outline width/color are not in
+// the v2 contract; outline-offset is carried and resolved).
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -284,19 +284,20 @@ test('M1508: outline shorthand and longhands serialize, medium resolves, none st
   try {
     const win = host.window;
     // The v2 contract carries only the outline style code + a width-present
-    // flag: the exact outline width/color/offset are not representable, so a
-    // non-none outline serializes with the medium (3px) convention and the
-    // element's computed `color`.
+    // flag: the exact outline width/color are not representable, so a non-none
+    // outline serializes with the medium (3px) convention and the element's
+    // computed `color`. outline-offset IS carried and resolved, so the declared
+    // 4px offset reads back exactly.
     const a = win.getComputedStyle(doc.getElementById('a'));
     noObjectLeak(a.outline);
     assert.equal(a.outline, '3px solid rgb(0, 0, 0)');
     assert.equal(a.outlineWidth, '3px');
     assert.equal(a.outlineStyle, 'solid');
     assert.equal(a.outlineColor, 'rgb(0, 0, 0)');
-    assert.equal(a.outlineOffset, '0px');
+    assert.equal(a.outlineOffset, '4px');
     assert.equal(a.getPropertyValue('outline'), a.outline);
     assert.equal(a.getPropertyValue('outline-width'), '3px');
-    assert.equal(a.getPropertyValue('outlineOffset'), '0px');
+    assert.equal(a.getPropertyValue('outline-offset'), '4px');
 
     const b = win.getComputedStyle(doc.getElementById('b'));
     assert.equal(b.outline, '3px solid rgb(0, 0, 0)');
