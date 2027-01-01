@@ -1802,7 +1802,19 @@ pub struct ResolveOutput {
     pub custom_prop_rows: Vec<(u32, BTreeMap<String, String>)>,
 }
 
+/// Per-tree-node matched `(rule_index, specificity)` lists from the main
+/// cascade pass, aligned with `tree.nodes`. Non-element/non-pseudo nodes have
+/// an empty entry.
+pub type CascadeMatches = Vec<Vec<(u32, crate::apr1::Spec)>>;
+
 pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
+    resolve_all_with_matches(table, tree).0
+}
+
+pub fn resolve_all_with_matches(
+    table: &RuleTable,
+    tree: &Tree,
+) -> (ResolveOutput, CascadeMatches) {
     let env = MediaEnv::from_tree(tree);
     let index = SelectorIndex::build(table);
     let node_count = tree.nodes.len();
@@ -1818,6 +1830,7 @@ pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
         #[cfg(feature = "computed-extras")]
         custom_prop_rows: Vec::new(),
     };
+    let mut matched_per_node: CascadeMatches = vec![Vec::new(); node_count];
     let mut entries: Vec<Option<ComputedEntry>> = vec![None; node_count]; #[cfg(feature = "clip-geometry-box")] crate::clip_geometry_box::begin_build();
     for node_index in 0..node_count {
         let node = &tree.nodes[node_index as usize];
@@ -1836,15 +1849,22 @@ pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
         let parent_entry = node
             .parent
             .and_then(|p| entries[p as usize].as_ref());
-        let entry = match resolve_node(ResolveNodeInput {
+        let matched = match source {
+            PseudoSource::Element => index.matching_rules(table, tree, node_index as u32, &env),
+            PseudoSource::Pseudo { origin, name } => {
+                index.matching_pseudo_rules(table, tree, origin, name, &env)
+            }
+        };
+        let resolved = resolve_node(ResolveNodeInput {
             table,
             tree,
-            index: &index,
-            env: &env,
             node_index: node_index as u32,
             parent: parent_entry,
             source,
-        }) {
+            matched: &matched,
+        });
+        matched_per_node[node_index] = matched;
+        let entry = match resolved {
             Some(entry) => entry,
             // Pseudo node whose pseudo-element rules never matched: unresolved
             // (mirrors JS `resolvePseudo` returning null) — zero row, error 0.
@@ -1887,7 +1907,7 @@ pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
         }
         out.custom_prop_rows = custom_rows;
     }
-    out
+    (out, matched_per_node)
 }
 
 /// Declaration source for one resolved row: an element (matched element rules
@@ -1902,11 +1922,10 @@ enum PseudoSource<'a> {
 struct ResolveNodeInput<'a, 'b> {
     table: &'a RuleTable,
     tree: &'a Tree,
-    index: &'a SelectorIndex,
-    env: &'a MediaEnv,
     node_index: u32,
     parent: Option<&'a ComputedEntry>,
     source: PseudoSource<'b>,
+    matched: &'a [(u32, crate::apr1::Spec)],
 }
 
 fn collect_rule_declarations(
@@ -2122,7 +2141,7 @@ fn resolve_border_side_colors(
 }
 
 fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
-    let ResolveNodeInput { table, tree, index, env, node_index, parent, source } = input;
+    let ResolveNodeInput { table, tree, node_index, parent, source, matched } = input;
     let viewport_w = tree.viewport_w;
     let viewport_h = tree.viewport_h;
     let default_font_size = tree.default_font_size;
@@ -2130,7 +2149,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
     let mut decls: Vec<Decl> = Vec::new();
     match source {
         PseudoSource::Element => {
-            for (rule_index, spec) in index.matching_rules(table, tree, node_index, env) {
+            for &(rule_index, spec) in matched {
                 collect_rule_declarations(table, rule_index, spec, &mut decls);
             }
             if tree.ua_defaults {
@@ -2138,14 +2157,13 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             }
             collect_inline_declarations(tree, node_index, &mut decls);
         }
-        PseudoSource::Pseudo { origin, name } => {
-            let matched = index.matching_pseudo_rules(table, tree, origin, name, env);
+        PseudoSource::Pseudo { .. } => {
             if matched.is_empty() {
                 // No pseudo-element rule matches: JS `resolvePseudo` returns
                 // null, so the kernel leaves the row unresolved.
                 return None;
             }
-            for (rule_index, spec) in matched {
+            for &(rule_index, spec) in matched {
                 collect_rule_declarations(table, rule_index, spec, &mut decls);
             }
         }
