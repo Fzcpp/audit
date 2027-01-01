@@ -629,6 +629,46 @@ function mixAnimatedColors(c0, c1, f) {
 }
 
 
+function mixAnimatedNumbers(a, b, f) {
+  return a + (b - a) * f;
+}
+
+
+function mixAnimatedMatrices(a, b, f) {
+  return [
+    a[0] + (b[0] - a[0]) * f,
+    a[1] + (b[1] - a[1]) * f,
+    a[2] + (b[2] - a[2]) * f,
+    a[3] + (b[3] - a[3]) * f,
+    a[4] + (b[4] - a[4]) * f,
+    a[5] + (b[5] - a[5]) * f,
+  ];
+}
+
+
+function mixAnimatedRadius(a, b, f) {
+  return [
+    Math.max(0, a[0] + (b[0] - a[0]) * f),
+    Math.max(0, a[1] + (b[1] - a[1]) * f),
+    Math.max(0, a[2] + (b[2] - a[2]) * f),
+    Math.max(0, a[3] + (b[3] - a[3]) * f),
+  ];
+}
+
+
+// Per-kind keyframe stop extraction (module-level so the per-sample property loop does not
+// rebuild a dispatcher closure for every evaluated property).
+function animationStopsForKind(kind, frames) {
+  if (kind === 'bgColor') return stopsForExtractor(frames, extractBackgroundColorDecl);
+  if (kind === 'borderColor') return stopsForExtractor(frames, extractBorderColorDecl);
+  if (kind === 'borderWidth') return stopsForExtractor(frames, extractBorderWidthDecl);
+  if (kind === 'borderStyle') return stopsForExtractor(frames, extractBorderStyleDecl);
+  if (kind === 'radius') return stopsForExtractor(frames, extractBorderRadiusDecl);
+  const directProp = kind === 'shadow' ? 'box-shadow' : (kind === 'textShadow' ? 'text-shadow' : kind);
+  return keyframeStopsFor(frames, directProp);
+}
+
+
 function interpolateAnimatedStops(stops, progress, parseValue, mixValues, discreteValue, easeLocal, easeSegment) {
   const first = stops[0];
   const last = stops[stops.length - 1];
@@ -843,22 +883,13 @@ function sampleRecordAtElapsed(spec, elapsedMs) {
     sampled = null;
   }
   if (!sampled || !Number.isFinite(sampled.progress)) return null;
-  const easeWith = (timingFunction, local) => {
-    try {
-      const evaluated = evaluateTimingFunctionViaValueCore(timingFunction, local);
-      return Number.isFinite(evaluated) ? evaluated : null;
-    } catch (timingError) {
-      rethrowValueCoreAdapterError(timingError);
-      return null;
-    }
-  };
   const easeLocal = (local) => {
-    const evaluated = easeWith(spec.timingFunction, local);
+    const evaluated = evaluateTimingForProgress(spec.timingFunction, local);
     return evaluated === null ? local : evaluated;
   };
   const easeSegment = (stop, local) => {
     if (!stop || typeof stop.timingFunction !== 'string' || !stop.timingFunction.trim()) return null;
-    return easeWith(stop.timingFunction, local);
+    return evaluateTimingForProgress(stop.timingFunction, local);
   };
   return { progress: Math.min(1, Math.max(0, sampled.progress)), easeLocal, easeSegment };
 }
@@ -1041,40 +1072,31 @@ export function sampleAnimatedStyle(input = {}) {
   };
 
   const stopsMemo = input.__stopsMemo instanceof Map ? input.__stopsMemo : new Map();
-  const stopsForKind = (kind, frames) => {
-    if (kind === 'bgColor') return stopsForExtractor(frames, extractBackgroundColorDecl);
-    if (kind === 'borderColor') return stopsForExtractor(frames, extractBorderColorDecl);
-    if (kind === 'borderWidth') return stopsForExtractor(frames, extractBorderWidthDecl);
-    if (kind === 'borderStyle') return stopsForExtractor(frames, extractBorderStyleDecl);
-    if (kind === 'radius') return stopsForExtractor(frames, extractBorderRadiusDecl);
-    const directProp = kind === 'shadow' ? 'box-shadow' : (kind === 'textShadow' ? 'text-shadow' : kind);
-    return keyframeStopsFor(frames, directProp);
-  };
 
-  const evalProperty = (kind) => {
-    const parseFns = {
-      opacity: parseAnimatedOpacity,
-      transform: (raw) => parseAnimatedTransform(raw, transformCtx),
-      // M699 (F10): `color` itself never resolves `currentColor` against the animated value
-      // (cycle); the other color-carrying kinds read the pass-1 animated color via
-      // `rawEndpointColorFor` once `color` has been sampled below.
-      color: (raw) => parseAnimatedColor(raw, rawEndpointColorFor('color')),
-      bgColor: (raw) => parseAnimatedColor(raw, rawEndpointColorFor('bgColor')),
-      borderColor: (raw) => parseAnimatedColor(raw, rawEndpointColorFor('borderColor')),
-      borderWidth: (raw) => parseAnimatedLengthPx(raw, lengthCtx),
-      borderStyle: parseAnimatedBorderStyle,
-      // M684: percentage radii are box-relative in CSS but the sampler has no box base;
-      // fail closed (null -> property absent) instead of resolving against an unrelated base.
-      radius: (raw) => (typeof raw === 'string' && raw.includes('%') ? null : parseAnimatedLengthPx(raw, lengthCtx)),
-      visibility: parseAnimatedVisibility,
-      shadow: (raw) => parseAnimatedShadowLayers(raw, rawEndpointColorFor('shadow'), lengthCtx),
-      // M700: text-shadow reuses the box-shadow parser, but CSS text-shadow
-      // has no spread and no inset: a string layer carrying either rejects
-      // the whole value. Layers are stripped to { x, y, blur, color } here;
-      // object/array endpoints are normalized via normalizeTextShadowLayers
-      // (spread/inset simply dropped, like the static path). Like shadow,
-      // `currentColor` resolves against the same-instant animated color.
-      textShadow: (raw) => {
+  const makeParser = (kind) => {
+    if (kind === 'opacity') return parseAnimatedOpacity;
+    if (kind === 'transform') return (raw) => parseAnimatedTransform(raw, transformCtx);
+    // M699 (F10): `color` itself never resolves `currentColor` against the animated value
+    // (cycle); the other color-carrying kinds read the pass-1 animated color via
+    // `rawEndpointColorFor` once `color` has been sampled below.
+    if (kind === 'color') return (raw) => parseAnimatedColor(raw, rawEndpointColorFor('color'));
+    if (kind === 'bgColor') return (raw) => parseAnimatedColor(raw, rawEndpointColorFor('bgColor'));
+    if (kind === 'borderColor') return (raw) => parseAnimatedColor(raw, rawEndpointColorFor('borderColor'));
+    if (kind === 'borderWidth') return (raw) => parseAnimatedLengthPx(raw, lengthCtx);
+    if (kind === 'borderStyle') return parseAnimatedBorderStyle;
+    // M684: percentage radii are box-relative in CSS but the sampler has no box base;
+    // fail closed (null -> property absent) instead of resolving against an unrelated base.
+    if (kind === 'radius') return (raw) => (typeof raw === 'string' && raw.includes('%') ? null : parseAnimatedLengthPx(raw, lengthCtx));
+    if (kind === 'visibility') return parseAnimatedVisibility;
+    if (kind === 'shadow') return (raw) => parseAnimatedShadowLayers(raw, rawEndpointColorFor('shadow'), lengthCtx);
+    // M700: text-shadow reuses the box-shadow parser, but CSS text-shadow
+    // has no spread and no inset: a string layer carrying either rejects
+    // the whole value. Layers are stripped to { x, y, blur, color } here;
+    // object/array endpoints are normalized via normalizeTextShadowLayers
+    // (spread/inset simply dropped, like the static path). Like shadow,
+    // `currentColor` resolves against the same-instant animated color.
+    if (kind === 'textShadow') {
+      return (raw) => {
         if (typeof raw === 'string') {
           const layers = parseAnimatedShadowLayers(raw, rawEndpointColorFor('textShadow'), lengthCtx);
           if (layers === null) return null;
@@ -1086,9 +1108,17 @@ export function sampleAnimatedStyle(input = {}) {
         return normalizeTextShadowLayers(raw).map((layer) => ({
           x: layer.x, y: layer.y, blur: layer.blur, color: layer.color.slice(),
         }));
-      },
-    };
-    const parseValue = parseFns[kind];
+      };
+    }
+    return undefined;
+  };
+
+  const evalProperty = (kind) => {
+    const parseValue = makeParser(kind);
+    if (!parseValue) return null;
+    const mixer = kind === 'color' || kind === 'bgColor' || kind === 'borderColor'
+      ? mixAnimatedColors
+      : (kind === 'transform' ? mixAnimatedMatrices : mixAnimatedNumbers);
     let under = null;
     for (let recordIndex = 0; recordIndex < records.length; recordIndex += 1) {
       const spec = records[recordIndex];
@@ -1113,7 +1143,7 @@ export function sampleAnimatedStyle(input = {}) {
       }
       let stops = stopsByKind.get(kind);
       if (stops === undefined) {
-        stops = stopsForKind(kind, frames);
+        stops = animationStopsForKind(kind, frames);
         stopsByKind.set(kind, stops);
       }
       if (!stops) continue;
@@ -1134,18 +1164,6 @@ export function sampleAnimatedStyle(input = {}) {
       } else if (kind === 'visibility') {
         value = interpolateAnimatedVisibility(full, sampler.progress, sampler.easeLocal, sampler.easeSegment);
       } else {
-        const mixer = kind === 'color' || kind === 'bgColor' || kind === 'borderColor'
-          ? mixAnimatedColors
-          : (kind === 'transform'
-            ? (a, b, f) => [
-              a[0] + (b[0] - a[0]) * f,
-              a[1] + (b[1] - a[1]) * f,
-              a[2] + (b[2] - a[2]) * f,
-              a[3] + (b[3] - a[3]) * f,
-              a[4] + (b[4] - a[4]) * f,
-              a[5] + (b[5] - a[5]) * f,
-            ]
-            : (a, b, f) => a + (b - a) * f);
         value = interpolateAnimatedStops(full, sampler.progress, parseValue, mixer, parseValue, sampler.easeLocal, sampler.easeSegment);
       }
       if (value !== null && value !== undefined) under = value;
@@ -1348,26 +1366,32 @@ export function captureTransitionComputed(style, sideTables) {
 }
 
 
+const TRANSITION_MIXERS = Object.freeze({
+  opacity: (from, to, f) => clamp01(from + (to - from) * f),
+  borderWidth: (from, to, f) => Math.max(0, from + (to - from) * f),
+  color: mixAnimatedColors,
+  bgColor: mixAnimatedColors,
+  borderColor: mixAnimatedColors,
+});
+
+
 // Premultiplied color mixing, matrix/radius/number mixing, discrete border-style and the CSS
 // visibility rule (any visible endpoint stays visible for 0 < progress < 1). Shadow layers
 // share the animation sampler's transparent zero-length padding + inset-mismatch discrete flip.
 function mixTransitionValue(kind, from, to, fraction) {
   const f = Number.isFinite(fraction) ? fraction : 0;
-  if (kind === 'opacity') return clamp01(from + (to - from) * f);
-  if (kind === 'borderWidth') return Math.max(0, from + (to - from) * f);
-  if (kind === 'color' || kind === 'bgColor' || kind === 'borderColor') return mixAnimatedColors(from, to, f);
+  const direct = TRANSITION_MIXERS[kind];
+  if (direct) return direct(from, to, f);
   if (kind === 'transform') {
     if (!Array.isArray(from) || !Array.isArray(to)) {
       return f < 0.5 ? cloneTransitionValue(kind, from) : cloneTransitionValue(kind, to);
     }
-    const out = new Array(6);
-    for (let i = 0; i < 6; i += 1) out[i] = from[i] + (to[i] - from[i]) * f;
-    return out;
+    return mixAnimatedMatrices(from, to, f);
   }
   if (kind === 'radius') {
     const a = Array.isArray(from) && from.length >= 4 ? from : ZERO4;
     const b = Array.isArray(to) && to.length >= 4 ? to : ZERO4;
-    return [0, 1, 2, 3].map((i) => Math.max(0, a[i] + (b[i] - a[i]) * f));
+    return mixAnimatedRadius(a, b, f);
   }
   if (kind === 'borderStyle') return f < 0.5 ? from : to;
   if (kind === 'visibility') {
@@ -1381,6 +1405,48 @@ function mixTransitionValue(kind, from, to, fraction) {
     return mixed !== null ? mixed : mixAnimatedShadowLists(a, b, f, true);
   }
   return f < 0.5 ? from : to;
+}
+
+
+// Bounded easing memo for the JS oracle registry and sampler: CSS timing functions repeat
+// verbatim per track/frame, so caching the evaluated finite fraction avoids re-running the
+// value core adapter for identical (adapter, spec, progress) triples. Primitive numbers only
+// (never aliased into results) and keyed by adapter identity so an adapter swap never serves
+// stale values. Returns null when the adapter yields a non-finite value.
+const TIMING_EASE_MEMO_LIMIT = 512;
+const timingEaseMemoByAdapter = new WeakMap();
+
+
+function evaluateTimingForProgress(timingFunction, progress) {
+  const adapter = requireValueCoreAdapter('evaluateTimingFunction');
+  if (typeof timingFunction !== 'string') {
+    try {
+      const evaluated = adapter.evaluateTimingFunction(timingFunction, progress);
+      return Number.isFinite(evaluated) ? evaluated : null;
+    } catch (transitionTimingError) {
+      rethrowValueCoreAdapterError(transitionTimingError);
+      return null;
+    }
+  }
+  let memo = timingEaseMemoByAdapter.get(adapter);
+  if (!memo) {
+    memo = new Map();
+    timingEaseMemoByAdapter.set(adapter, memo);
+  }
+  const key = `${timingFunction}\u0000${progress}`;
+  const cached = memo.get(key);
+  if (cached !== undefined) return cached;
+  let eased = null;
+  try {
+    eased = adapter.evaluateTimingFunction(timingFunction, progress);
+  } catch (transitionTimingError) {
+    rethrowValueCoreAdapterError(transitionTimingError);
+    eased = null;
+  }
+  if (!Number.isFinite(eased)) return null;
+  if (memo.size >= TIMING_EASE_MEMO_LIMIT) memo.clear();
+  memo.set(key, eased);
+  return eased;
 }
 
 
@@ -1419,14 +1485,8 @@ function sampleTransitionTrack(kind, track, nowMs) {
   if (!(elapsed > 0)) return { value: cloneTransitionValue(kind, track.from), settled: false };
   if (elapsed >= track.durationMs) return { value: cloneTransitionValue(kind, track.to), settled: true };
   const progress = track.durationMs > 0 ? elapsed / track.durationMs : 1;
-  let eased = null;
-  try {
-    eased = evaluateTimingFunctionViaValueCore(track.timingFunction, progress);
-  } catch (transitionTimingError) {
-    rethrowValueCoreAdapterError(transitionTimingError);
-    eased = null;
-  }
-  if (!Number.isFinite(eased)) eased = progress;
+  let eased = evaluateTimingForProgress(track.timingFunction, progress);
+  if (eased === null) eased = progress;
   if (kind === 'visibility') {
     // CSS visibility interpolation: exact eased 0 keeps the authored start; strictly inside
     // the segment any visible endpoint wins, else discrete flip at eased 0.5.
