@@ -3057,7 +3057,8 @@ function decodePool(words, poolStart, poolWordCount, stringCount, canonical) {
 // by byteOffset/byteLength plus a fast FNV-1a hash over aligned u32 words; on
 // every hit the hash and the source bytes are re-verified against the live
 // input, so in-place buffer mutation can never serve a stale value. Every
-// caller receives a fresh deep copy so mutations never leak into the cache.
+// caller of decodeUst1 receives a fresh deep copy so mutations never leak
+// into the cache; decodeUst1FrozenShared returns the shared frozen value.
 
 const UST1_DECODE_MEMO_CAPACITY = 32;
 const UST1_DECODE_MEMO = new Map();
@@ -3123,14 +3124,14 @@ function ust1BytesEqual(a, b) {
   return true;
 }
 
-function decodeUst1BytesCached(bytes) {
+function decodeUst1BytesCachedShared(bytes) {
   const hash = hashUst1BytesForMemo(bytes);
   const memoKey = `${bytes.byteOffset}:${bytes.byteLength}:${hash}`;
   const cached = UST1_DECODE_MEMO.get(memoKey);
   if (cached !== undefined && ust1BytesEqual(cached.bytes, bytes)) {
     UST1_DECODE_MEMO.delete(memoKey);
     UST1_DECODE_MEMO.set(memoKey, cached);
-    return cloneUst1Value(cached.value);
+    return cached.value;
   }
   if (cached !== undefined) UST1_DECODE_MEMO.delete(memoKey);
   const value = decodeUst1Bytes(bytes);
@@ -3139,7 +3140,11 @@ function decodeUst1BytesCached(bytes) {
   while (UST1_DECODE_MEMO.size > UST1_DECODE_MEMO_CAPACITY) {
     UST1_DECODE_MEMO.delete(UST1_DECODE_MEMO.keys().next().value);
   }
-  return cloneUst1Value(value);
+  return value;
+}
+
+function decodeUst1BytesCached(bytes) {
+  return cloneUst1Value(decodeUst1BytesCachedShared(bytes));
 }
 
 function decodeUst1Bytes(bytes) {
@@ -3768,6 +3773,26 @@ export function decodeUst1(input) {
     return decodeUst1BytesCached(bytes);
   } catch (err) {
     throw prefixError('decodeUst1', err);
+  }
+}
+
+/**
+ * Decode a UST1 stream and return the shared deeply-frozen memo value without
+ * cloning. Repeated calls for identical content return the same reference;
+ * callers must treat the result and all nested objects/arrays as immutable.
+ *
+ * @param {Uint8Array|ArrayBuffer} input
+ * @returns {{header: object, directory: object[], tables: object, strings: string[], styleCount: number}}
+ */
+export function decodeUst1FrozenShared(input) {
+  try {
+    if (input === undefined || input === null) {
+      throw new TypeError('expected a Uint8Array or ArrayBuffer');
+    }
+    const bytes = toByteView(input);
+    return decodeUst1BytesCachedShared(bytes);
+  } catch (err) {
+    throw prefixError('decodeUst1FrozenShared', err);
   }
 }
 
