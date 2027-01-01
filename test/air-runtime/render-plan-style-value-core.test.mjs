@@ -36,7 +36,7 @@ import {
   getValueCoreAdapterProvider,
   setValueCoreAdapterProvider,
 } from '../../src/air-style/value-core-adapter.mjs';
-import { NAMED_COLORS } from '../../src/air-style/value-tables.mjs';
+import { NAMED_COLORS } from '../air-style/oracle/value-tables-oracle.mjs';
 import { splitTopLevel, splitValueTokens } from '../../src/air-style/value-tokenize.mjs';
 
 const WASM_PATH = fileURLToPath(
@@ -468,7 +468,7 @@ test('M521 all 149 CSS named colors resolve through the kernel only (no JS named
   const prior = getValueCoreAdapterProvider();
   const names = Object.keys(NAMED_COLORS);
   try {
-    assert.equal(names.length, 149, 'value-tables.mjs NAMED_COLORS carries 149 CSS named colors');
+    assert.equal(names.length, 149, 'value-tables-oracle.mjs NAMED_COLORS carries 149 CSS named colors');
     const adapter = realAdapter();
 
     let kernelColorCalls = 0;

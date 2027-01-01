@@ -22,7 +22,6 @@ const srcDir = resolve(here, '../../src/air-style');
 // parts so this test's own source never carries the legacy specifiers.
 const LEGACY_VALUES_FILE = ['values', 'mjs'].join('.');
 const RETIRED_TRANSFORM_ORIGIN_FILE = ['transform-origin', 'mjs'].join('.');
-const VALUE_TABLES_FILE = ['value-tables', 'mjs'].join('.');
 
 const VALUE_CORE_EXPORTS = new WebAssembly.Instance(
   new WebAssembly.Module(
@@ -142,24 +141,12 @@ test('air-style source stays host-neutral (no node imports, no host globals, no 
   for (const f of names) {
     const text = readFileSync(join(srcDir, f), 'utf8');
     for (const bad of forbidden) {
-      // M163/VALTAB: SYSTEM_COLORS (in the value-tables leaf since the VALTAB
-      // extraction) contains the CSS system color named 'window'/'windowtext'
-      // — legitimate color-keyword data, not the host global. Strip quoted
-      // string literals before this scan (same approach as air-vnode hygiene)
-      // so keyword data does not trip the global-usage ban while bare global
-      // references still fail.
-      // The retired legacy JS values module is deleted, so only the
-      // value-tables leaf needs the quoted-literal strip.
-      const code = f === VALUE_TABLES_FILE
-        ? text.replace(/'(\\.|[^'\\\n])*'/g, "''").replace(/"(\\.|[^"\\\n])*"/g, '""')
-        : text;
-      assert.equal(containsForbiddenToken(code, bad), false, `${f} contains forbidden token ${JSON.stringify(bad)}`);
+      assert.equal(containsForbiddenToken(text, bad), false, `${f} contains forbidden token ${JSON.stringify(bad)}`);
     }
   }
-  // Teeth: the stripped scan must still catch a bare host-global reference.
+  // Teeth: the scan must still catch a bare host-global reference.
   const probe = `const x = ${['win', 'dow'].join('')}.innerWidth;`;
-  const probeCode = probe.replace(/'(\\.|[^'\\\n])*'/g, "''").replace(/"(\\.|[^"\\\n])*"/g, '""');
-  assert.equal(containsForbiddenToken(probeCode, ['win', 'dow'].join('')), true);
+  assert.equal(containsForbiddenToken(probe, ['win', 'dow'].join('')), true);
 });
 
 test('M372 forbidden-token scan ignores identifier substrings like documented/documentation', () => {

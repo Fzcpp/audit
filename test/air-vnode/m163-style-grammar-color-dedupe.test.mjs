@@ -1,16 +1,16 @@
 /**
  * M163: dedupe color grammar tables between air-vnode color validation and
- * the single color parser (VALTAB: canonical tables live in the pure leaf
- * air-style/value-tables.mjs; the retired air-style JS value module
- * re-exported them with === reference identity).
+ * the single color parser (VALTAB: canonical tables now live in the test-only
+ * CSS color oracle test/air-style/oracle/value-tables-oracle.mjs; the retired
+ * air-style JS value module re-exported them with === reference identity).
  *
  * Before M163, the air-vnode grammar carried its own copies of NAMED_COLORS
  * (148 names), SYSTEM_COLORS (42) and COLOR_FUNCTION_NAMES (14) while the
  * old JS value parser owned a private 47-name NAMED_COLORS subset and
  * exported neither SYSTEM_COLORS nor COLOR_FUNCTION_NAMES. The dedupe:
- * - the canonical tables moved to air-style/value-tables.mjs and export
- *   NAMED_COLORS (full 149-key table incl. `transparent`), SYSTEM_COLORS
- *   and COLOR_FUNCTION_NAMES;
+ * - the canonical tables moved to the test oracle (formerly
+ *   src/air-style/value-tables.mjs) and export NAMED_COLORS (full 149-key table
+ *   incl. `transparent`), SYSTEM_COLORS and COLOR_FUNCTION_NAMES;
  * - the air-vnode color grammar is now the Rust inline kernel
  *   (`inline_grammar.rs`, reached through the production inline core
  *   adapter `validateLonghand`), which carries the same canonical tables;
@@ -30,7 +30,7 @@ import {
   NAMED_COLORS,
   SYSTEM_COLORS,
   COLOR_FUNCTION_NAMES,
-} from '../../src/air-style/value-tables.mjs';
+} from '../air-style/oracle/value-tables-oracle.mjs';
 import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
 import { createInlineCoreAdapter } from '../../src/air-vnode/inline-core-adapter.mjs';
 
@@ -93,7 +93,7 @@ test('M163: kernel color grammar tables are single-sourced from inline_grammar.r
   );
 });
 
-test('M163: canonical tables in value-tables.mjs have the expected shape', () => {
+test('M163: canonical tables in the color oracle have the expected shape', () => {
   // 148 CSS named colors + transparent.
   assert.equal(Object.keys(NAMED_COLORS).length, 149);
   assert.ok(Object.prototype.hasOwnProperty.call(NAMED_COLORS, 'transparent'));
@@ -175,5 +175,5 @@ test('M163: mutation teeth — canonical table and kernel grammar agree on name 
   const kernelNamed = grammarSrc.match(/pub const NAMED_COLORS: \[&str; 149\] = \[([\s\S]*?)\];/);
   assert.ok(kernelNamed, 'inline_grammar.rs must declare NAMED_COLORS: [&str; 149]');
   const kernelNames = [...kernelNamed[1].matchAll(/"([a-z]+)"/g)].map((m) => m[1]);
-  assert.deepEqual([...kernelNames].sort(), Object.keys(NAMED_COLORS).sort(), 'kernel and value-tables NAMED_COLORS sets are identical');
+  assert.deepEqual([...kernelNames].sort(), Object.keys(NAMED_COLORS).sort(), 'kernel and color oracle NAMED_COLORS sets are identical');
 });

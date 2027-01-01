@@ -1,8 +1,8 @@
 /**
- * Canonical CSS color tables (named colors, system colors, color function
- * names) for the single-parser color grammar. Pure data leaf: no imports, no
- * host globals, browser / wx safe. Consumed by the leaf tests and mirrored by
- * the Rust longhand color grammar (crates/audit-style-kernel/src/inline_grammar.rs).
+ * Test-only CSS named-color / color-function / system-color oracle for Rust
+ * kernel parity. Pure data: no imports, no host globals. Mirrored by the Rust
+ * longhand color grammar (crates/audit-style-kernel/src/inline_grammar.rs) and
+ * the values kernel; not production runtime code.
  */
 
 export const NAMED_COLORS = Object.freeze({
