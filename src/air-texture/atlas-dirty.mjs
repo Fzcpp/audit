@@ -33,8 +33,20 @@ function safeNumberOption(value, fallback) {
   }
 }
 
-function readRectFields(rect) {
-  if (!rect || typeof rect !== 'object') return null;
+const NORM_SCRATCH = { x: 0, y: 0, w: 0, h: 0 };
+
+// Normalizes `rect` into atlas-clamped integer bounds, writing `{x, y, w, h}`
+// into `out` (a caller-reused scratch object) and returning false when the
+// rect is unusable. Scratch writes happen only after every rect property has
+// been read, so a hostile getter that re-enters this code cannot clobber a
+// half-written result.
+// Integer bounds must come from the span ends (floor left/top, ceil
+// right/bottom), not from ceil-ing the size: a fractional origin loses the
+// fractional part of the far edge (e.g. x=1.9,w=10.2 ends at 12.1 and touches
+// pixel column 12, but floor(x)+ceil(w) = 1+11 = 12 exclusive leaves column
+// 12 dirty-but-never-uploaded).
+function writeNormalizedRect(rect, maxW, maxH, out) {
+  if (!rect || typeof rect !== 'object') return false;
   let x;
   let y;
   let w;
@@ -45,9 +57,9 @@ function readRectFields(rect) {
     w = rect.w !== undefined ? Number(rect.w) : (rect.width !== undefined ? Number(rect.width) : NaN);
     h = rect.h !== undefined ? Number(rect.h) : (rect.height !== undefined ? Number(rect.height) : NaN);
   } catch (_err) {
-    return null;
+    return false;
   }
-  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) return null;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h)) return false;
   if (x < 0) {
     w += x;
     x = 0;
@@ -56,41 +68,36 @@ function readRectFields(rect) {
     h += y;
     y = 0;
   }
-  // Integer bounds must come from the span ends (floor left/top,
-  // ceil right/bottom), not from ceil-ing the size: a fractional origin
-  // loses the fractional part of the far edge (e.g. x=1.9,w=10.2 ends at
-  // 12.1 and touches pixel column 12, but floor(x)+ceil(w) = 1+11 = 12
-  // exclusive leaves column 12 dirty-but-never-uploaded).
-  return { x: Math.floor(x), y: Math.floor(y), w: Math.ceil(x + w) - Math.floor(x), h: Math.ceil(y + h) - Math.floor(y) };
+  const left = Math.floor(x);
+  const top = Math.floor(y);
+  const right = left + (Math.ceil(x + w) - left);
+  const bottom = top + (Math.ceil(y + h) - top);
+  const clampedLeft = left > maxW ? maxW : left;
+  const clampedTop = top > maxH ? maxH : top;
+  const clampedRight = right < 0 ? 0 : (right > maxW ? maxW : right);
+  const clampedBottom = bottom < 0 ? 0 : (bottom > maxH ? maxH : bottom);
+  const rw = clampedRight - clampedLeft;
+  const rh = clampedBottom - clampedTop;
+  if (rw <= 0 || rh <= 0) return false;
+  out.x = clampedLeft;
+  out.y = clampedTop;
+  out.w = rw;
+  out.h = rh;
+  return true;
 }
 
 export function normalizeDirtyRect(rect, atlasWidth, atlasHeight) {
   const maxW = clampInt(Number(atlasWidth), 0, 0x7fffffff);
   const maxH = clampInt(Number(atlasHeight), 0, 0x7fffffff);
-  const r = readRectFields(rect);
-  if (!r || maxW <= 0 || maxH <= 0) return null;
-  const x = clampInt(r.x, 0, maxW);
-  const y = clampInt(r.y, 0, maxH);
-  const right = clampInt(r.x + r.w, 0, maxW);
-  const bottom = clampInt(r.y + r.h, 0, maxH);
-  const w = right - x;
-  const h = bottom - y;
-  if (w <= 0 || h <= 0) return null;
-  return { x, y, w, h, width: w, height: h };
+  if (maxW <= 0 || maxH <= 0) return null;
+  if (!writeNormalizedRect(rect, maxW, maxH, NORM_SCRATCH)) return null;
+  const w = NORM_SCRATCH.w;
+  const h = NORM_SCRATCH.h;
+  return { x: NORM_SCRATCH.x, y: NORM_SCRATCH.y, w, h, width: w, height: h };
 }
 
 function rectArea(r) {
   return r.w * r.h;
-}
-
-function unionRect(a, b) {
-  const x = Math.min(a.x, b.x);
-  const y = Math.min(a.y, b.y);
-  const right = Math.max(a.x + a.w, b.x + b.w);
-  const bottom = Math.max(a.y + a.h, b.y + b.h);
-  const w = right - x;
-  const h = bottom - y;
-  return { x, y, w, h, width: w, height: h };
 }
 
 function unionArea(a, b) {
@@ -147,53 +154,64 @@ export function coalesceDirtyRects(rects, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const rawW = readCoalesceOption(opts, 'width') !== undefined ? readCoalesceOption(opts, 'width') : readCoalesceOption(opts, 'atlasWidth');
   const rawH = readCoalesceOption(opts, 'height') !== undefined ? readCoalesceOption(opts, 'height') : readCoalesceOption(opts, 'atlasHeight');
-  const atlasWidth = rawW !== undefined ? rawW : 0x7fffffff;
-  const atlasHeight = rawH !== undefined ? rawH : 0x7fffffff;
+  const rawAtlasWidth = rawW !== undefined ? rawW : 0x7fffffff;
+  const rawAtlasHeight = rawH !== undefined ? rawH : 0x7fffffff;
+  const atlasWidth = clampInt(rawAtlasWidth, 0, 0x7fffffff);
+  const atlasHeight = clampInt(rawAtlasHeight, 0, 0x7fffffff);
   const maxRectsNum = safeNumberOption(readCoalesceOption(opts, 'maxRects'), ATLAS_DIRTY_DEFAULTS.maxRects);
   const maxRects = Number.isInteger(maxRectsNum) && maxRectsNum >= 1 ? maxRectsNum : ATLAS_DIRTY_DEFAULTS.maxRects;
   const ratioNum = safeNumberOption(readCoalesceOption(opts, 'unionAreaRatio'), ATLAS_DIRTY_DEFAULTS.unionAreaRatio);
   const ratio = ratioNum > 0 ? ratioNum : ATLAS_DIRTY_DEFAULTS.unionAreaRatio;
 
-  // HOTB05: normalize and fold in a single streaming pass. Each surviving
-  // rect is a freshly normalized plain object updated in place on merge, so
-  // the fold allocates neither a staging list nor a bounding-box object per
-  // merged pair, and the final list is returned as-is (same
-  // `{x, y, w, h, width, height}` shape as before).
+  // HOTB05: normalize and fold in a single streaming pass. Every incoming
+  // rect is normalized into one reused scratch object (`{x, y, w, h}`), so a
+  // dirty mark allocates no staging rect for the comparison itself; merging
+  // folds overlapping survivors into scratch in place and retires the matched
+  // survivor with a `null` tombstone (compacted once at the end) instead of
+  // splice-shifting the list or building a new rect literal per comparison.
+  // The surviving rects are emitted once as fresh `{x, y, w, h, width, height}`
+  // objects (same shape and pair order as before).
   const merged = [];
+  const scratch = { x: 0, y: 0, w: 0, h: 0 };
   try {
     if (Array.isArray(rects)) {
       for (const item of rects) {
-        const n = normalizeDirtyRect(item, atlasWidth, atlasHeight);
-        if (!n) continue;
-        let current = n;
-        let i = 0;
-        while (i < merged.length) {
+        if (!writeNormalizedRect(item, atlasWidth, atlasHeight, scratch)) continue;
+        for (let i = 0; i < merged.length; i += 1) {
           const other = merged[i];
-          if (rectsOverlapOrShareEdge(current, other) || unionAreaRatioOf(current, other) <= ratio) {
-            const x = Math.min(current.x, other.x);
-            const y = Math.min(current.y, other.y);
-            const right = Math.max(current.x + current.w, other.x + other.w);
-            const bottom = Math.max(current.y + current.h, other.y + other.h);
-            const w = right - x;
-            const h = bottom - y;
-            current.x = x;
-            current.y = y;
-            current.w = w;
-            current.h = h;
-            current.width = w;
-            current.height = h;
-            merged.splice(i, 1);
-            i = 0;
-            continue;
-          }
-          i += 1;
+          if (other === null) continue;
+          if (!(rectsOverlapOrShareEdge(scratch, other) || unionAreaRatioOf(scratch, other) <= ratio)) continue;
+          const left = other.x < scratch.x ? other.x : scratch.x;
+          const top = other.y < scratch.y ? other.y : scratch.y;
+          const otherRight = other.x + other.w;
+          const scratchRight = scratch.x + scratch.w;
+          const otherBottom = other.y + other.h;
+          const scratchBottom = scratch.y + scratch.h;
+          scratch.x = left;
+          scratch.y = top;
+          scratch.w = (otherRight > scratchRight ? otherRight : scratchRight) - left;
+          scratch.h = (otherBottom > scratchBottom ? otherBottom : scratchBottom) - top;
+          merged[i] = null;
+          i = -1;
         }
-        merged.push(current);
+        merged.push({ x: scratch.x, y: scratch.y, w: scratch.w, h: scratch.h });
       }
     }
   } catch (_listError) {
     // Hostile proxy array: keep whatever items were safely normalized so far.
   }
+
+  // Drop tombstones in place and finalize the public `{x, y, w, h, width, height}` shape.
+  let live = 0;
+  for (let i = 0; i < merged.length; i += 1) {
+    const r = merged[i];
+    if (r === null) continue;
+    r.width = r.w;
+    r.height = r.h;
+    merged[live] = r;
+    live += 1;
+  }
+  merged.length = live;
 
   // Bound memory under pathological many-tiny-scattered-glyphs input by
   // folding extra rects into their nearest neighbor until <= maxRects.
