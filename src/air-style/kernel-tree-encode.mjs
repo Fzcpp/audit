@@ -34,6 +34,9 @@ import {
 } from './kernel-common.mjs';
 import { getSafeAreaInsets } from '../viewport-env/safe-area.mjs';
 import { resolvePseudoStates } from './selector.mjs';
+import { VStyleDeclaration } from '../air-vnode/style.mjs';
+import { resolveInlineCoreAdapter } from '../air-vnode/inline-core-adapter.mjs';
+import { toCamelStyleProp } from '../air-vnode/helpers.mjs';
 
 export const TREE_MAGIC = 'AST1';
 export const TREE_VERSION = 1;
@@ -142,14 +145,6 @@ function readMediaField(source, camelKey, kebabKey) {
   }
 }
 
-function mediaFieldValue(sources, camelKey, kebabKey) {
-  for (const source of sources) {
-    const v = readMediaField(source, camelKey, kebabKey);
-    if (v !== undefined) return v;
-  }
-  return undefined;
-}
-
 function normalizePointerValue(raw) {
   if (raw === undefined || raw === null || typeof raw === 'boolean') return null;
   const v = String(raw).trim().toLowerCase();
@@ -163,41 +158,11 @@ function normalizeHoverValue(raw) {
   return HOVER_KEYWORDS.has(v) ? v : null;
 }
 
-function normalizePointerFromSources(sources) {
-  const direct = normalizePointerValue(mediaFieldValue(sources, 'pointer', 'pointer'));
-  if (direct !== null) return direct;
-  const coarse = mediaFieldValue(sources, 'pointerCoarse', 'pointer-coarse');
-  if (coarse === true) return 'coarse';
-  if (coarse === false) return 'fine';
-  return 'fine';
-}
-
-function normalizeHoverFromSources(sources) {
-  const v = normalizeHoverValue(mediaFieldValue(sources, 'hover', 'hover'));
-  return v !== null ? v : 'hover';
-}
-
 function normalizeReducedMotionValue(raw) {
   if (raw === undefined || raw === null) return 'no-preference';
   if (typeof raw === 'boolean') return raw ? 'reduce' : 'no-preference';
   const v = String(raw).trim().toLowerCase();
   return v === 'reduce' ? 'reduce' : 'no-preference';
-}
-
-function normalizeReducedMotionFromSources(sources) {
-  for (const source of sources) {
-    if (!source || typeof source !== 'object') continue;
-    let raw;
-    try {
-      raw = source.prefersReducedMotion;
-      if (raw === undefined) raw = source['prefers-reduced-motion'];
-      if (raw === undefined) raw = source.reducedMotion;
-    } catch {
-      continue;
-    }
-    if (raw !== undefined) return normalizeReducedMotionValue(raw);
-  }
-  return 'no-preference';
 }
 
 function parseAspectRatioValue(raw) {
@@ -238,13 +203,20 @@ function parseAspectRatioValue(raw) {
  */
 // Bounded memo for normalizeResolverViewport. All callers treat the result
 // (and its nested safeArea/media) as read-only, so cached entries are frozen
-// and shared. Hits still re-read width/height/safeArea/env/media references
-// under the original try/catch guards and compare every raw media field, so
-// in-place input mutations and throwing/stateful getters never go stale.
+// and shared. Per-viewport identity entries (WeakMap, no eviction leak) are
+// checked first and verified slot-by-slot against raw fields read directly
+// off the current sources without allocating any object/array. Fresh viewport
+// objects fall back to a bounded value-indexed cache keyed by width/height/
+// safe-area + all raw media fields. Hits still re-read width/height (single
+// read per slot), safeArea, env/media references and every raw media field
+// under the original try/catch guards, so in-place mutations and throwing or
+// stateful getters never serve a stale result.
 const VIEWPORT_NORM_CACHE_LIMIT = 64;
-const VIEWPORT_NORM_CACHE = new Map();
 const VIEWPORT_RAW_FIELDS_PER_SOURCE = 7;
+const VIEWPORT_RAW_FIELD_COUNT = 5 * VIEWPORT_RAW_FIELDS_PER_SOURCE;
 const REDUCED_MOTION_THREW = Symbol('reducedMotionReadThrew');
+const viewportByIdentity = new WeakMap();
+const viewportValueCache = [];
 const viewportProbePool = [];
 let viewportProbeDepth = 0;
 
@@ -280,20 +252,50 @@ function readReducedMotionRawField(source) {
 }
 
 function isCacheableRawField(value) {
-  return value === null || (typeof value !== 'object' && typeof value !== 'function');
+  const t = typeof value;
+  return value === null || t === 'undefined' || t === 'string' || t === 'boolean' || t === 'number';
 }
 
-function snapshotViewportRawFields(probe, viewport, nestedEnv, nestedMedia, envSource, mediaSource) {
-  const sources = probe.sources;
-  sources[0] = viewport;
-  sources[1] = nestedEnv;
-  sources[2] = nestedMedia;
-  sources[3] = envSource;
-  sources[4] = mediaSource;
-  const raw = probe.raw;
+function sameRawField(a, b) {
+  if (a === null || b === null) return a === b;
+  if (typeof a === 'object' || typeof b === 'object' || typeof a === 'function' || typeof b === 'function') {
+    return false;
+  }
+  return a === b || (a !== a && b !== b);
+}
+
+function compareRawFrom(prevRaw, viewport, nestedEnv, nestedMedia, envSource, mediaSource) {
+  for (let i = 0; i < 5; i += 1) {
+    const source = i === 0 ? viewport : (i === 1 ? nestedEnv : (i === 2 ? nestedMedia : (i === 3 ? envSource : mediaSource)));
+    const base = i * VIEWPORT_RAW_FIELDS_PER_SOURCE;
+    if (!source || typeof source !== 'object') {
+      for (let j = 0; j < VIEWPORT_RAW_FIELDS_PER_SOURCE; j += 1) {
+        if (prevRaw[base + j] !== undefined) return false;
+      }
+      continue;
+    }
+    const v0 = readMediaField(source, 'pointer', 'pointer');
+    if (!sameRawField(prevRaw[base], v0)) return false;
+    const v1 = readMediaField(source, 'pointerCoarse', 'pointer-coarse');
+    if (!sameRawField(prevRaw[base + 1], v1)) return false;
+    const v2 = readMediaField(source, 'hover', 'hover');
+    if (!sameRawField(prevRaw[base + 2], v2)) return false;
+    const v3 = readMediaField(source, 'anyPointer', 'any-pointer');
+    if (!sameRawField(prevRaw[base + 3], v3)) return false;
+    const v4 = readMediaField(source, 'anyHover', 'any-hover');
+    if (!sameRawField(prevRaw[base + 4], v4)) return false;
+    const v5 = readMediaField(source, 'aspectRatio', 'aspect-ratio');
+    if (!sameRawField(prevRaw[base + 5], v5)) return false;
+    const v6 = readReducedMotionRawField(source);
+    if (!sameRawField(prevRaw[base + 6], v6)) return false;
+  }
+  return true;
+}
+
+function fillRawFields(raw, viewport, nestedEnv, nestedMedia, envSource, mediaSource) {
   let cacheable = true;
   for (let i = 0; i < 5; i += 1) {
-    const source = sources[i];
+    const source = i === 0 ? viewport : (i === 1 ? nestedEnv : (i === 2 ? nestedMedia : (i === 3 ? envSource : mediaSource)));
     const base = i * VIEWPORT_RAW_FIELDS_PER_SOURCE;
     if (!source || typeof source !== 'object') {
       for (let j = 0; j < VIEWPORT_RAW_FIELDS_PER_SOURCE; j += 1) raw[base + j] = undefined;
@@ -317,11 +319,43 @@ function snapshotViewportRawFields(probe, viewport, nestedEnv, nestedMedia, envS
       !isCacheableRawField(p0) || !isCacheableRawField(p1)
       || !isCacheableRawField(p2) || !isCacheableRawField(p3)
       || !isCacheableRawField(p4) || !isCacheableRawField(p5)
+      || !isCacheableRawField(p6)
     ) {
       cacheable = false;
     }
   }
   return cacheable;
+}
+
+function viewportScalarPrefixMatches(entry, width, height, saTop, saRight, saBottom, saLeft) {
+  return Object.is(entry.width, width) && Object.is(entry.height, height)
+    && Object.is(entry.saTop, saTop) && Object.is(entry.saRight, saRight)
+    && Object.is(entry.saBottom, saBottom) && Object.is(entry.saLeft, saLeft);
+}
+
+function findValueCacheEntry(width, height, saTop, saRight, saBottom, saLeft, raw) {
+  for (let e = 0; e < viewportValueCache.length; e += 1) {
+    const entry = viewportValueCache[e];
+    if (Object.is(entry.width, width) && Object.is(entry.height, height)
+      && Object.is(entry.saTop, saTop) && Object.is(entry.saRight, saRight)
+      && Object.is(entry.saBottom, saBottom) && Object.is(entry.saLeft, saLeft)) {
+      const prev = entry.raw;
+      let same = true;
+      for (let i = 0; i < VIEWPORT_RAW_FIELD_COUNT; i += 1) {
+        if (!Object.is(prev[i], raw[i])) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return entry;
+    }
+  }
+  return null;
+}
+
+function addValueCacheEntry(entry) {
+  if (viewportValueCache.length >= VIEWPORT_NORM_CACHE_LIMIT) viewportValueCache.length = 0;
+  viewportValueCache.push(entry);
 }
 
 function firstSnapshotField(raw, fieldOffset) {
@@ -381,8 +415,8 @@ export function normalizeResolverViewport(options = {}) {
   if (!viewport || typeof viewport !== 'object') return DEFAULT_RESOLVER_VIEWPORT;
   let width = 0;
   let height = 0;
-  try { width = Number.isFinite(Number(viewport.width)) ? Number(viewport.width) : 0; } catch { width = 0; }
-  try { height = Number.isFinite(Number(viewport.height)) ? Number(viewport.height) : 0; } catch { height = 0; }
+  try { const n = Number(viewport.width); width = Number.isFinite(n) ? n : 0; } catch { width = 0; }
+  try { const n = Number(viewport.height); height = Number.isFinite(n) ? n : 0; } catch { height = 0; }
   const insets = getSafeAreaInsets(viewport);
   const saTop = insets && Number.isFinite(insets.top) ? insets.top : 0;
   const saRight = insets && Number.isFinite(insets.right) ? insets.right : 0;
@@ -400,54 +434,44 @@ export function normalizeResolverViewport(options = {}) {
   const envSource = opts.env;
   const mediaSource = opts.media;
 
+  const identityEntry = viewportByIdentity.get(viewport);
+  if (identityEntry && viewportScalarPrefixMatches(
+    identityEntry, width, height, saTop, saRight, saBottom, saLeft,
+  ) && compareRawFrom(identityEntry.raw, viewport, nestedEnv, nestedMedia, envSource, mediaSource)) {
+    return identityEntry.result;
+  }
+
   const probeDepth = viewportProbeDepth++;
   let probe = viewportProbePool[probeDepth];
   if (!probe) {
-    probe = { sources: new Array(5), raw: new Array(5 * VIEWPORT_RAW_FIELDS_PER_SOURCE) };
+    probe = { raw: new Array(VIEWPORT_RAW_FIELD_COUNT) };
     viewportProbePool[probeDepth] = probe;
   }
   try {
-    const cacheable = snapshotViewportRawFields(probe, viewport, nestedEnv, nestedMedia, envSource, mediaSource);
-    let entry = VIEWPORT_NORM_CACHE.get(viewport);
-    if (
-      entry && entry.nestedEnv === nestedEnv && entry.nestedMedia === nestedMedia
-      && entry.envSource === envSource && entry.mediaSource === mediaSource
-      && entry.width === width && entry.height === height
-      && entry.saTop === saTop && entry.saRight === saRight
-      && entry.saBottom === saBottom && entry.saLeft === saLeft
-    ) {
-      let same = true;
-      const raw = probe.raw;
-      const prevRaw = entry.raw;
-      for (let i = 0; i < prevRaw.length; i += 1) {
-        if (!Object.is(raw[i], prevRaw[i])) {
-          same = false;
-          break;
-        }
-      }
-      if (same) return entry.result;
-    }
-    const result = buildNormalizedViewportFromSnapshot(
-      probe.raw, width, height, saTop, saRight, saBottom, saLeft,
-    );
+    const raw = probe.raw;
+    const cacheable = fillRawFields(raw, viewport, nestedEnv, nestedMedia, envSource, mediaSource);
     if (cacheable) {
-      if (!entry) {
-        if (VIEWPORT_NORM_CACHE.size >= VIEWPORT_NORM_CACHE_LIMIT) VIEWPORT_NORM_CACHE.clear();
-        entry = { raw: new Array(probe.raw.length) };
-        VIEWPORT_NORM_CACHE.set(viewport, entry);
-      }
-      entry.nestedEnv = nestedEnv;
-      entry.nestedMedia = nestedMedia;
-      entry.envSource = envSource;
-      entry.mediaSource = mediaSource;
-      entry.width = width;
-      entry.height = height;
-      entry.saTop = saTop;
-      entry.saRight = saRight;
-      entry.saBottom = saBottom;
-      entry.saLeft = saLeft;
-      for (let i = 0; i < probe.raw.length; i += 1) entry.raw[i] = probe.raw[i];
-      entry.result = result;
+      const hit = findValueCacheEntry(
+        width, height, saTop, saRight, saBottom, saLeft, raw,
+      );
+      if (hit !== null) return hit.result;
+    }
+    const result = buildNormalizedViewportFromSnapshot(raw, width, height, saTop, saRight, saBottom, saLeft);
+    const entry = {
+      width,
+      height,
+      saTop,
+      saRight,
+      saBottom,
+      saLeft,
+      raw: raw.slice(),
+      result,
+    };
+    if (cacheable) {
+      addValueCacheEntry(entry);
+      viewportByIdentity.set(viewport, entry);
+    } else {
+      viewportByIdentity.delete(viewport);
     }
     return result;
   } finally {
@@ -602,19 +626,100 @@ function parseStyleText(text, push) {
   flush();
 }
 
-function collectInlineDeclarations(node) {
-  const style = node ? node.style : null;
+const PROPERTY_NAME_CACHE_LIMIT = 2048;
+const propertyNameCache = new Map();
+
+function normalizePropertyNameCached(prop) {
+  if (typeof prop !== 'string') return normalizePropertyName(prop);
+  const hit = propertyNameCache.get(prop);
+  if (hit !== undefined) return hit;
+  const out = normalizePropertyName(prop);
+  if (propertyNameCache.size >= PROPERTY_NAME_CACHE_LIMIT) propertyNameCache.clear();
+  propertyNameCache.set(prop, out);
+  return out;
+}
+
+function writeUtf16BytesRaw(buffer, offset, text) {
+  const units = text.length;
+  for (let i = 0; i < units; i += 1) {
+    const unit = text.charCodeAt(i);
+    buffer[offset + i * 2] = unit & 0xff;
+    buffer[offset + i * 2 + 1] = (unit >>> 8) & 0xff;
+  }
+  return offset + units * 2;
+}
+
+// Encodes `count(u32) + [(name: u32+UTF16LE, value: u32+UTF16LE, important: u8)]`
+// into an exact-size Uint8Array. Cached segments are immutable by convention:
+// they are only ever copied into the tree writer with `set`, never mutated.
+function encodeInlineDeclarationSegment(decls) {
+  const count = decls.length;
+  let byteLength = 4;
+  for (let d = 0; d < count; d += 1) {
+    byteLength += 9 + decls[d][0].length * 2 + decls[d][1].length * 2;
+  }
+  const bytes = new Uint8Array(byteLength);
+  bytes[0] = count & 0xff;
+  bytes[1] = (count >>> 8) & 0xff;
+  bytes[2] = (count >>> 16) & 0xff;
+  bytes[3] = (count >>> 24) & 0xff;
+  let o = 4;
+  for (let d = 0; d < count; d += 1) {
+    const name = decls[d][0];
+    const value = decls[d][1];
+    const nameUnits = name.length;
+    bytes[o] = nameUnits & 0xff;
+    bytes[o + 1] = (nameUnits >>> 8) & 0xff;
+    bytes[o + 2] = (nameUnits >>> 16) & 0xff;
+    bytes[o + 3] = (nameUnits >>> 24) & 0xff;
+    o = writeUtf16BytesRaw(bytes, o + 4, name);
+    const valueUnits = value.length;
+    bytes[o] = valueUnits & 0xff;
+    bytes[o + 1] = (valueUnits >>> 8) & 0xff;
+    bytes[o + 2] = (valueUnits >>> 16) & 0xff;
+    bytes[o + 3] = (valueUnits >>> 24) & 0xff;
+    o = writeUtf16BytesRaw(bytes, o + 4, value);
+    bytes[o] = decls[d][2] ? 1 : 0;
+    o += 1;
+  }
+  return bytes;
+}
+
+function pushNormalizedDecl(out, prop, value, important) {
+  const name = normalizePropertyNameCached(prop);
+  if (!name) return;
+  const parsed = splitImportant(value, important);
+  if (!parsed.value) return;
+  out.push([name, parsed.value, parsed.important]);
+}
+
+function parseStyleTextInto(text, out) {
+  parseStyleText(text, (p, v) => {
+    pushNormalizedDecl(out, p, v, undefined);
+  });
+}
+
+const PARSED_STYLE_TEXT_CACHE_LIMIT = 512;
+const parsedStyleTextCache = new Map();
+
+function parsedStyleTextDecls(text) {
+  const hit = parsedStyleTextCache.get(text);
+  if (hit !== undefined) return hit;
+  const out = [];
+  parseStyleTextInto(text, out);
+  for (let i = 0; i < out.length; i += 1) out[i] = Object.freeze(out[i]);
+  const frozen = Object.freeze(out);
+  if (parsedStyleTextCache.size >= PARSED_STYLE_TEXT_CACHE_LIMIT) parsedStyleTextCache.clear();
+  parsedStyleTextCache.set(text, frozen);
+  return frozen;
+}
+
+function collectInlineDeclarationsUncached(style) {
   if (!style) return [];
   const out = [];
-  const addRaw = (prop, value, important) => {
-    const name = normalizePropertyName(prop);
-    if (!name) return;
-    const parsed = splitImportant(value, important);
-    if (!parsed.value) return;
-    out.push([name, parsed.value, parsed.important]);
-  };
   if (typeof style === 'string') {
-    parseStyleText(style, (p, v) => addRaw(p, v, undefined));
+    const parsed = parsedStyleTextDecls(style);
+    for (let i = 0; i < parsed.length; i += 1) out.push(parsed[i]);
     return out;
   }
   if (typeof style !== 'object' || Array.isArray(style)) return out;
@@ -625,19 +730,168 @@ function collectInlineDeclarations(node) {
     cssText = null;
   }
   if (typeof cssText === 'string' && cssText) {
-    parseStyleText(cssText, (p, v) => addRaw(p, v, undefined));
+    const parsed = parsedStyleTextDecls(cssText);
+    for (let i = 0; i < parsed.length; i += 1) out.push(parsed[i]);
   }
   for (const key of Object.keys(style)) {
     if (key === 'cssText' || key === 'length') continue;
     const val = style[key];
     if (val === null || val === undefined || typeof val === 'function') continue;
     if (typeof val === 'object') {
-      if (val.value !== undefined && val.value !== null) addRaw(key, val.value, val.important === true);
+      if (val.value !== undefined && val.value !== null) pushNormalizedDecl(out, key, val.value, val.important === true);
       continue;
     }
-    addRaw(key, val, false);
+    pushNormalizedDecl(out, key, val, false);
   }
   return out;
+}
+
+const INLINE_SEGMENT_CACHE_LIMIT = 512;
+const INLINE_SEGMENT_MAX_BYTES = 65536;
+const inlineCssTextSegmentCache = new Map();
+const inlineObjectSegmentCache = new WeakMap();
+const EMPTY_INLINE_SEGMENT = encodeInlineDeclarationSegment([]);
+
+function inlineSegmentCacheSet(map, key, segment) {
+  if (segment.length > INLINE_SEGMENT_MAX_BYTES) return;
+  if (map.size >= INLINE_SEGMENT_CACHE_LIMIT) map.clear();
+  map.set(key, segment);
+}
+
+function inlineTextSegment(text) {
+  let segment = inlineCssTextSegmentCache.get(text);
+  if (segment !== undefined) return segment;
+  segment = encodeInlineDeclarationSegment(parsedStyleTextDecls(text));
+  inlineSegmentCacheSet(inlineCssTextSegmentCache, text, segment);
+  return segment;
+}
+
+const VSTYLE_PROTO = VStyleDeclaration.prototype;
+const VSTYLE_GP_REF = VStyleDeclaration.prototype.getPropertyValue;
+const VSTYLE_ITEM_REF = VStyleDeclaration.prototype.item;
+const VSTYLE_SYNTH_REF = VStyleDeclaration.prototype._synthesizeShorthand;
+const VSTYLE_CSS_GET_REF = Object.getOwnPropertyDescriptor(VSTYLE_PROTO, 'cssText').get;
+
+// Exact mirror of `canonicalStyleName` in `air-vnode/style.mjs` used only at
+// cache-miss admission time. Fast-path hits only verify string equality with
+// the admitted triples, so non-canonical entry names simply bypass the memo.
+function canonicalVStyleNameForAdmission(raw) {
+  const s = String(raw).trim();
+  if (s.length === 0 || s.startsWith('--')) return s;
+  const lower = s.toLowerCase();
+  if (lower === 'cssfloat' || lower === 'css-float') return 'float';
+  if (s.includes('-')) return toCamelStyleProp(lower);
+  if (/^(?:webkit|moz|ms|o)[A-Z]/.test(s)) return s[0].toUpperCase() + s.slice(1);
+  if (/^(?:[A-Z]+|[A-Z][a-z]+)$/.test(s)) return lower;
+  return toCamelStyleProp(s);
+}
+
+function vStylePrototypeIntact() {
+  return VSTYLE_PROTO.getPropertyValue === VSTYLE_GP_REF
+    && VSTYLE_PROTO.item === VSTYLE_ITEM_REF
+    && VSTYLE_PROTO._synthesizeShorthand === VSTYLE_SYNTH_REF
+    && Object.getOwnPropertyDescriptor(VSTYLE_PROTO, 'cssText').get === VSTYLE_CSS_GET_REF;
+}
+
+// Admission gate (cache miss only): VStyleDeclaration identity, intact
+// prototype, clean `[camelName, value, priority]` triples whose names are
+// already canonical (so the Proxy `get` and `getOwnPropertyDescriptor` traps
+// resolve them via `findEntryIndex` on `_entries` alone, never consulting
+// target expandos, prototype fallbacks or shorthand synthesis).
+function admitVStyleTriples(entries, keys) {
+  if (!Array.isArray(entries)) return null;
+  const triples = new Array(entries.length * 3);
+  const names = new Set();
+  for (let i = 0; i < entries.length; i += 1) {
+    const e = entries[i];
+    if (!Array.isArray(e) || e.length < 3) return null;
+    if (typeof e[0] !== 'string' || typeof e[1] !== 'string' || typeof e[2] !== 'string') return null;
+    if (canonicalVStyleNameForAdmission(e[0]) !== e[0]) return null;
+    names.add(e[0]);
+    triples[i * 3] = e[0];
+    triples[i * 3 + 1] = e[1];
+    triples[i * 3 + 2] = e[2];
+  }
+  for (let k = 0; k < keys.length; k += 1) {
+    if (!names.has(keys[k])) return null;
+  }
+  return triples;
+}
+
+function matchVStyleEntry(entry, style, entries, adapterNow, currentKeys) {
+  const adapter = entry.adapter;
+  if (adapterNow !== adapter || !adapter || adapter.isDisposed || adapter.serializeEntries !== entry.serializeFn) {
+    return false;
+  }
+  if (Object.getPrototypeOf(style) !== VSTYLE_PROTO || !vStylePrototypeIntact()) return false;
+  const prevKeys = entry.keys;
+  if (currentKeys.length !== prevKeys.length) return false;
+  for (let i = 0; i < currentKeys.length; i += 1) {
+    if (currentKeys[i] !== prevKeys[i]) return false;
+  }
+  if (!Array.isArray(entries) || entries.length * 3 !== entry.triples.length) return false;
+  const prev = entry.triples;
+  for (let i = 0; i < entries.length; i += 1) {
+    const e = entries[i];
+    if (!Array.isArray(e)) return false;
+    const j = i * 3;
+    if (e[0] !== prev[j] || e[1] !== prev[j + 1] || e[2] !== prev[j + 2]) return false;
+  }
+  return true;
+}
+
+function collectInlineSegment(node) {
+  const style = node ? node.style : null;
+  if (!style) return EMPTY_INLINE_SEGMENT;
+  if (typeof style === 'string') return inlineTextSegment(style);
+  if (typeof style !== 'object' || Array.isArray(style)) return EMPTY_INLINE_SEGMENT;
+
+  if (Object.getPrototypeOf(style) === VSTYLE_PROTO) {
+    try {
+      const entries = style._entries;
+      if (Array.isArray(entries) && vStylePrototypeIntact()) {
+        let keysNow;
+        try { keysNow = Object.keys(style); } catch { keysNow = null; }
+        if (keysNow !== null) {
+          const cached = inlineObjectSegmentCache.get(style);
+          if (cached !== undefined) {
+            let hit = false;
+            try {
+              hit = matchVStyleEntry(cached, style, entries, resolveInlineCoreAdapter(), keysNow);
+            } catch {
+              hit = false;
+            }
+            if (hit) return cached.segment;
+          }
+          const triples = admitVStyleTriples(entries, keysNow);
+          if (triples !== null) {
+            let adapterNow = null;
+            try { adapterNow = resolveInlineCoreAdapter(); } catch { adapterNow = null; }
+            if (adapterNow && !adapterNow.isDisposed && typeof adapterNow.serializeEntries === 'function') {
+              const decls = collectInlineDeclarationsUncached(style);
+              const segment = decls.length === 0 ? EMPTY_INLINE_SEGMENT : encodeInlineDeclarationSegment(decls);
+              if (segment.length <= INLINE_SEGMENT_MAX_BYTES) {
+                inlineObjectSegmentCache.set(style, {
+                  adapter: adapterNow,
+                  serializeFn: adapterNow.serializeEntries,
+                  keys: keysNow,
+                  triples,
+                  segment,
+                });
+              }
+              return segment;
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall through to the verbatim uncached collector.
+    }
+  }
+
+  const decls = collectInlineDeclarationsUncached(style);
+  if (decls.length === 0) return EMPTY_INLINE_SEGMENT;
+  return encodeInlineDeclarationSegment(decls);
 }
 
 // ---------------------------------------------------------------------------
@@ -1092,14 +1346,10 @@ export function encodeTreeV2(root, options = {}) {
         writeString(writer, attrEntry[0]);
         writeString(writer, attrEntry[1]);
       }
-      const inline = collectInlineDeclarations(node);
-      writer.u32(inline.length);
-      for (let d = 0; d < inline.length; d += 1) {
-        const decl = inline[d];
-        writeString(writer, decl[0]);
-        writeString(writer, decl[1]);
-        writer.u8(decl[2] ? 1 : 0);
-      }
+      const inlineSegment = collectInlineSegment(node);
+      writer.ensure(inlineSegment.length);
+      writer.buffer.set(inlineSegment, writer.length);
+      writer.length += inlineSegment.length;
     }
     for (const pseudo of pseudoEntries) {
       writer.i32(pseudo.originIndex);
