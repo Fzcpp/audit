@@ -427,6 +427,19 @@ function memoTag(value, depth = 0) {
   return out;
 }
 
+// Fast primitive tag for the layout memo key: arrays fall through to the full memoTag encoder
+// and any other object/function/symbol returns null (the caller skips the cache).
+function layoutMemoValueTag(value) {
+  if (value === null) return 'l';
+  const type = typeof value;
+  if (type === 'string') return `s${value.length}:${value}`;
+  if (type === 'number') return `n:${value}`;
+  if (type === 'boolean') return value ? 'b1' : 'b0';
+  if (type === 'bigint') return `g:${value}`;
+  if (type === 'object') return memoTag(value);
+  return null;
+}
+
 function deepFreezeValue(value, seen) {
   if (!value || typeof value !== 'object' || seen.has(value)) return value;
   seen.add(value);
@@ -788,6 +801,9 @@ function readStyleFieldsForMemo(s, keys) {
     } catch (_readError) {
       return null;
     }
+    // An explicit `undefined` is read as absent by every descriptor/shorthand reader, so
+    // omitting it keeps the fingerprint injective without emitting `key=u;` padding.
+    if (raw === undefined) continue;
     const tag = memoTag(raw);
     if (tag === null) return null;
     out += `${keys[i]}=${tag.length}#${tag};`;
@@ -1027,24 +1043,28 @@ function wordSpacingPx(value, fontSizePx) {
 function safePlainCopy(source, excludeKeys) {
   const out = {};
   if (!source || typeof source !== 'object') return out;
-  let keys = [];
+  let keys;
   try {
     keys = Object.keys(source);
   } catch (_keysError) {
     return out;
   }
-  for (const key of keys) {
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
     if (excludeKeys && excludeKeys.has(key)) continue;
+    let value;
     try {
-      const value = source[key];
-      Object.defineProperty(out, key, {
-        value,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
+      value = source[key];
     } catch (_readError) {
       // Omit unreadable property so downstream helpers use their defaults.
+      continue;
+    }
+    // Plain assignment defines a writable/enumerable/configurable own data property just like
+    // defineProperty on a fresh object, without allocating a descriptor object per key.
+    if (key === '__proto__') {
+      Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
+    } else {
+      out[key] = value;
     }
   }
   return out;
@@ -2854,6 +2874,79 @@ export function createAssemblyFontEngine(options = {}) {
     return true;
   }
 
+  // Single-pass scalar fast path for the canonical layout memo key. Own plain-object fields are
+  // encoded in the same positional `idx,<tagLength>:<tag>;` form as the generic encoder below,
+  // but the key is built by direct concatenation while the previous-call snapshot values are
+  // filled in the same loop (the generic path walks both objects twice and joins a parts array).
+  // Returns the key string, `null` when the input must skip the cache, or `undefined` when the
+  // generic encoder should handle the input instead (non-plain prototypes, exotic wordSpacing).
+  function fastLayoutMemoKey(opts, font, wordSpacing) {
+    const wsType = typeof wordSpacing;
+    if (wsType !== 'number' && wsType !== 'string' && wsType !== 'boolean') return undefined;
+    if (opts === null || typeof opts !== 'object' || font === null || typeof font !== 'object') return undefined;
+    let optsKeys;
+    let fontKeys;
+    try {
+      const optsProto = Object.getPrototypeOf(opts);
+      const fontProto = Object.getPrototypeOf(font);
+      if ((optsProto !== Object.prototype && optsProto !== null)
+        || (fontProto !== Object.prototype && fontProto !== null)) return undefined;
+      optsKeys = Object.keys(opts);
+      fontKeys = Object.keys(font);
+    } catch (_fastKeyError) {
+      return undefined;
+    }
+    const optsVals = new Array(LAYOUT_OPTS_KEYS.length);
+    const optsSlots = new Array(LAYOUT_OPTS_KEYS.length);
+    let optsPresent = 0;
+    for (let i = 0; i < optsKeys.length; i += 1) {
+      const key = optsKeys[i];
+      const idx = LAYOUT_OPTS_INDEX.get(key);
+      if (idx === undefined) return null;
+      if (idx < 0) continue;
+      const value = opts[key];
+      if (value === undefined) continue;
+      const tag = layoutMemoValueTag(value);
+      if (tag === null) return null;
+      optsSlots[idx] = `${idx},${tag.length}:${tag};`;
+      optsVals[idx] = value !== null && typeof value === 'object' ? { tag } : value;
+      optsPresent += 1;
+    }
+    const fontVals = new Array(LAYOUT_FONT_KEYS.length);
+    const fontSlots = new Array(LAYOUT_FONT_KEYS.length);
+    let fontPresent = 0;
+    for (let i = 0; i < fontKeys.length; i += 1) {
+      const key = fontKeys[i];
+      const idx = LAYOUT_FONT_INDEX.get(key);
+      if (idx === undefined) return null;
+      if (idx < 0) continue;
+      const value = font[key];
+      if (value === undefined) continue;
+      const tag = layoutMemoValueTag(value);
+      if (tag === null) return null;
+      fontSlots[idx] = `${idx},${tag.length}:${tag};`;
+      fontVals[idx] = value !== null && typeof value === 'object' ? { tag } : value;
+      fontPresent += 1;
+    }
+    const wsTag = wsType === 'number'
+      ? `n:${wordSpacing}`
+      : (wsType === 'string' ? `s${wordSpacing.length}:${wordSpacing}` : (wordSpacing ? 'b1' : 'b0'));
+    let key = `L1|${wsTag.length}:${wsTag}|${optsPresent}|`;
+    for (let i = 0; i < optsSlots.length; i += 1) {
+      const entry = optsSlots[i];
+      if (entry !== undefined) key += entry;
+    }
+    key += `|${fontPresent}|`;
+    for (let i = 0; i < fontSlots.length; i += 1) {
+      const entry = fontSlots[i];
+      if (entry !== undefined) key += entry;
+    }
+    if (key.length > LAYOUT_MEMO_MAX_KEY) return null;
+    parseMemoStats.layout.keyLength = key.length;
+    lastLayoutMemo = { key, wordSpacing, optsVals, optsPresent, fontVals, fontPresent };
+    return key;
+  }
+
   function layoutMemoKey(opts, font, wordSpacing) {
     const snap = lastLayoutMemo;
     if (snap !== null && wordSpacing === snap.wordSpacing
@@ -2862,6 +2955,8 @@ export function createAssemblyFontEngine(options = {}) {
       return snap.key;
     }
     if (typeof opts.text === 'string' && opts.text.length > 1024) return null;
+    const fastKey = fastLayoutMemoKey(opts, font, wordSpacing);
+    if (fastKey !== undefined) return fastKey;
     const wsTag = typeof wordSpacing === 'number' ? `n:${wordSpacing}` : memoTag(wordSpacing);
     if (wsTag === null) return null;
     const parts = [`L1|${wsTag.length}:${wsTag}|`];
@@ -3018,11 +3113,12 @@ export function createAssemblyFontEngine(options = {}) {
       const opts = safePlainCopy(options, LAYOUT_OPTIONS_EXCLUDE_KEYS);
       const rawOpts = options && typeof options === 'object' ? options : {};
       const rawStyle = safeGet(rawOpts, 'style', null);
-      const style = rawStyle && typeof rawStyle === 'object' ? safePlainCopy(rawStyle) : null;
+      // `style` / `font` are only read through guarded accessors (`layoutFontSpec` →
+      // `fontDescriptorFromStyle` / `familyListInputOf` / `safeGet`), so they pass through without
+      // another plain copy: the single `opts` copy above is the only snapshot layoutText mutates.
+      const style = rawStyle && typeof rawStyle === 'object' ? rawStyle : null;
       const rawFont = safeGet(rawOpts, 'font', undefined);
-      const fontInput = rawFont !== undefined
-        ? (rawFont && typeof rawFont === 'object' ? safePlainCopy(rawFont) : rawFont)
-        : (style || undefined);
+      const fontInput = rawFont !== undefined ? rawFont : (style || undefined);
       const font = layoutFontSpec(fontInput);
       const topWordSpacing = safeGet(rawOpts, 'wordSpacing', undefined);
       const rawWordSpacing = topWordSpacing !== undefined
