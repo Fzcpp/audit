@@ -12,7 +12,6 @@ import {
   computeEnvMaskFromMediaQueries,
   isKnownEnvFeature,
 } from '../../src/viewport-env/env-state.mjs';
-import { EnvDependencyRegistry } from '../../src/viewport-env/dependency-tracker.mjs';
 import { matchesMedia } from '../../src/air-style/media-query.mjs';
 
 test('M859 getter surface: kebab duck-typed reads match camelCase state', () => {
@@ -169,55 +168,42 @@ test('M859 constructor: aspect keys derive the missing axis, invalid shapes reje
   assert.throws(() => createEnvState({ width: 800, height: 600, aspectRatio: 0 }), /aspect-ratio/);
 });
 
-test('M859 registry: pointer/hover/aspect dependency bits and invalidation', () => {
-  const reg = new EnvDependencyRegistry({
-    envState: { width: 800, height: 600, hover: 'hover', pointer: 'fine' },
-  });
-  reg.registerTemplate('t-pointer', { mediaQueries: ['(pointer: coarse)'] });
-  reg.registerTemplate('t-hover', { mediaQueries: ['(hover: none)'] });
-  reg.registerTemplate('t-aspect', { mediaQueries: ['(min-aspect-ratio: 16/9)'] });
-  reg.registerTemplate('t-fixed', { mediaQueries: [] });
+test('M859 live: pointer/hover/aspect dependency bits and evaluation flips', () => {
+  const env = createEnvState({ width: 800, height: 600, hover: 'hover', pointer: 'fine' });
+  const pointerQuery = '(pointer: coarse)';
+  const hoverQuery = '(hover: none)';
+  const aspectQuery = '(min-aspect-ratio: 16/9)';
 
-  // Dependency bits: discrete features now surface in `dependencies` too.
-  assert.equal(computeEnvMaskFromMediaQueries(['(pointer: coarse)']), ENV_POINTER);
+  // Dependency bits: discrete features surface in the env mask.
+  assert.equal(computeEnvMaskFromMediaQueries([pointerQuery]), ENV_POINTER);
   assert.equal(computeEnvMaskFromMediaQueries(['(aspect-ratio: 4/3)']), ENV_ASPECT);
-  assert.deepEqual(reg.getTemplate('t-pointer').dependencies, ['pointer']);
-  assert.deepEqual(reg.getTemplate('t-hover').dependencies, ['hover']);
-  assert.deepEqual(reg.getTemplate('t-aspect').dependencies, ['aspect-ratio']);
-  assert.equal(reg.getTemplate('t-pointer').envMask & ENV_POINTER, ENV_POINTER);
-  assert.equal(reg.getTemplate('t-aspect').envMask & ENV_ASPECT, ENV_ASPECT);
+  assert.equal(computeEnvMaskFromMediaQueries([hoverQuery]), ENV_HOVER);
+  assert.equal(evaluateMediaQuery(pointerQuery, env), false);
+  assert.equal(evaluateMediaQuery(hoverQuery, env), false);
+  assert.equal(evaluateMediaQuery(aspectQuery, env), false);
 
-  // Nested viewport patches carrying pointer/hover now reach setViewport.
-  const nested = reg.setViewport({ viewport: { pointer: 'coarse' } });
-  assert.equal(nested.changedEnvBits & ENV_POINTER, ENV_POINTER);
-  assert.deepEqual(nested.mediaFlips, [
-    { templateId: 't-pointer', query: '(pointer: coarse)', from: false, to: true },
-  ]);
+  // Nested viewport patches carrying pointer/hover reach the live state.
+  const nested = env.setViewport({ viewport: { pointer: 'coarse' } });
+  assert.equal(nested & ENV_POINTER, ENV_POINTER);
+  assert.equal(evaluateMediaQuery(pointerQuery, env), true);
+  assert.equal(env.pointer, 'coarse');
 
-  const hoverRes = reg.applyEnvChange({ hover: 'none' });
-  assert.deepEqual(hoverRes.affectedTemplateIds, ['t-hover']);
-  assert.equal(hoverRes.mediaFlips[0].templateId, 't-hover');
+  const hoverBits = env.setViewport({ hover: 'none' });
+  assert.equal(hoverBits & ENV_HOVER, ENV_HOVER);
+  assert.equal(evaluateMediaQuery(hoverQuery, env), true);
 
-  // Aspect-only change through the registry resizes height and flips.
-  const aspectRes = reg.applyEnvChange({ aspectRatio: 2 });
-  assert.equal(aspectRes.changedEnvBits & ENV_ASPECT, ENV_ASPECT);
-  assert.deepEqual(aspectRes.mediaFlips, [
-    { templateId: 't-aspect', query: '(min-aspect-ratio: 16/9)', from: false, to: true },
-  ]);
-  assert.equal(reg.envState.height, 400);
-  assert.equal(reg.envState.aspectRatio, 2);
+  // Aspect-only change resizes height and flips the ratio query.
+  const aspectBits = env.setViewport({ aspectRatio: 2 });
+  assert.equal(aspectBits & ENV_ASPECT, ENV_ASPECT);
+  assert.equal(env.height, 400);
+  assert.equal(env.aspectRatio, 2);
+  assert.equal(evaluateMediaQuery(aspectQuery, env), true);
 
-  // setFeature path through the registry for aspect-ratio.
-  const backRes = reg.setFeature('aspect-ratio', '4/3');
-  assert.equal(backRes.changedEnvBits & ENV_ASPECT, ENV_ASPECT);
-  assert.equal(reg.envState.aspectRatio > 1.34, false, '4/3 patch lands below 16/9 again');
-  assert.deepEqual(backRes.mediaFlips, [
-    { templateId: 't-aspect', query: '(min-aspect-ratio: 16/9)', from: true, to: false },
-  ]);
-
-  // Unrelated templates stay untouched through all of the above.
-  const fixed = reg.getTemplate('t-fixed');
-  assert.equal(fixed.envMask, 0);
+  // setFeature path for aspect-ratio lands back below 16/9.
+  const backBits = env.setFeature('aspect-ratio', '4/3');
+  assert.equal(backBits & ENV_ASPECT, ENV_ASPECT);
+  assert.equal(env.aspectRatio > 1.34, false, '4/3 patch lands below 16/9 again');
+  assert.equal(evaluateMediaQuery(aspectQuery, env), false);
 });
 
 test('M859 bare pointer/hover features and none values evaluate per spec', () => {

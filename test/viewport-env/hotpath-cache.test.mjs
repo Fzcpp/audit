@@ -13,7 +13,6 @@ import {
   evaluateMediaQuery,
   compileMediaQuery,
 } from '../../src/viewport-env/env-state.mjs';
-import { EnvDependencyRegistry } from '../../src/viewport-env/dependency-tracker.mjs';
 
 test('M46 snapshot memo: repeated snapshot() returns the same frozen object until a real change', () => {
   const env = createEnvState({
@@ -96,35 +95,31 @@ test('M46 snapshot memo: subscriber snapshots are point-in-time and stable acros
   off();
 });
 
-test('M46 tracker: no-change patches keep the snapshot identity and stay cheap', () => {
+test('M46 live: no-change patches keep the snapshot identity and stay cheap', () => {
   const env = createEnvState({ width: 390, height: 844, safeAreaInsets: { top: 20 } });
-  const reg = new EnvDependencyRegistry(env);
-  reg.registerTemplate('t-width', { mediaQueries: ['(min-width: 600px)'] });
-  reg.registerTemplate('t-orientation', { mediaQueries: ['(orientation: portrait)'] });
-
   const before = env.snapshot();
-  const noop = reg.applyEnvChange({ width: 390, height: 844 });
-  assert.equal(noop.changedEnvBits, 0);
-  assert.deepEqual(noop.affectedTemplateIds, []);
-  assert.deepEqual(noop.mediaFlips, []);
-  assert.equal(noop.unaffectedCount, 2);
-  assert.equal(env.snapshot(), before, 'tracker no-op does not churn the env snapshot');
+  const noop = env.setViewport({ width: 390, height: 844 });
+  assert.equal(noop, 0, 'same-size patch reports no changed bits');
+  assert.equal(env.snapshot(), before, 'no-op setViewport does not churn the env snapshot');
+  assert.equal(evaluateMediaQuery('(min-width: 600px)', env), false);
+  assert.equal(evaluateMediaQuery('(orientation: portrait)', env), true);
 
-  const resize = reg.applyEnvChange({ width: 900 });
-  assert.ok(resize.changedEnvBits & ENV_W);
-  assert.ok(resize.changedEnvBits & ENV_ORIENTATION);
-  assert.ok(resize.changedEnvBits & ENV_ASPECT);
+  const resize = env.setViewport({ width: 900 });
+  assert.ok(resize & ENV_W);
+  assert.ok(resize & ENV_ORIENTATION);
+  assert.ok(resize & ENV_ASPECT);
   assert.notEqual(env.snapshot(), before);
   assert.equal(env.snapshot().width, 900);
+  assert.equal(evaluateMediaQuery('(min-width: 600px)', env), true);
 
-  // Same-value inset patch through the tracker is also a no-op.
+  // Same-value inset patch is also a no-op.
   const after = env.snapshot();
-  const insetNoop = reg.applyEnvChange({ safeAreaInsets: { top: 20 } });
-  assert.equal(insetNoop.changedEnvBits, 0);
+  const insetNoop = env.setViewport({ safeAreaInsets: { top: 20 } });
+  assert.equal(insetNoop, 0);
   assert.equal(env.snapshot(), after);
 
-  const dark = reg.setFeature('prefers-color-scheme', 'dark');
-  assert.ok(dark.changedEnvBits & ENV_COLOR_SCHEME);
+  const dark = env.setFeature('prefers-color-scheme', 'dark');
+  assert.ok(dark & ENV_COLOR_SCHEME);
   assert.equal(env.snapshot().colorScheme, 'dark');
 });
 

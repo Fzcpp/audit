@@ -6,11 +6,11 @@ import {
   ENV_H,
   ENV_ORIENTATION,
   ENV_ASPECT,
+  ENV_COLOR_SCHEME,
   createEnvState,
   compileMediaQuery,
   evaluateMediaQuery,
 } from '../../src/viewport-env/env-state.mjs';
-import { EnvDependencyRegistry } from '../../src/viewport-env/dependency-tracker.mjs';
 
 test('M90 r2: compileMediaQuery reuses the identical frozen compiled object for hot queries', () => {
   const queries = [
@@ -40,81 +40,56 @@ test('M90 r2: compileMediaQuery reuses the identical frozen compiled object for 
   assert.equal(evaluateMediaQuery('(orientation: portrait)', env), true);
 });
 
-test('M90 r2: applyEnvChange reuses tracked currentMatches and does not re-evaluate prev state', () => {
+test('M90 r2: evaluateMediaQuery reuses the frozen compiled query across viewport updates', () => {
   const env = createEnvState({ width: 390, height: 844, safeAreaInsets: { top: 20 } });
-  const reg = new EnvDependencyRegistry(env);
-  const rec = reg.registerTemplate('t-width', { mediaQueries: ['(min-width: 600px)'] });
-  assert.deepEqual(rec.mediaQueryMatches, [false]);
-  assert.deepEqual(reg.getTemplate('t-width').mediaQueryMatches, [false]);
+  const query = '(min-width: 600px)';
+  const compiled = compileMediaQuery(query);
+  assert.equal(evaluateMediaQuery(query, env), false);
+  assert.equal(evaluateMediaQuery(compiled, env), false);
 
-  const stats0 = reg.getStats();
-  const r1 = reg.applyEnvChange({ width: 900 });
-  assert.ok(r1.changedEnvBits & ENV_W);
-  assert.ok(r1.changedEnvBits & ENV_ORIENTATION);
-  assert.ok(r1.changedEnvBits & ENV_ASPECT);
-  assert.deepEqual(r1.mediaFlips, [
-    { templateId: 't-width', query: '(min-width: 600px)', from: false, to: true },
-  ]);
-  // Exactly one evaluate for the single candidate query, not prev+next.
-  assert.equal(reg.getStats().evaluateCalls - stats0.evaluateCalls, 1);
+  const r1 = env.setViewport({ width: 900 });
+  assert.ok(r1 & ENV_W);
+  assert.ok(r1 & ENV_ORIENTATION);
+  assert.ok(r1 & ENV_ASPECT);
+  assert.equal(evaluateMediaQuery(query, env), true);
+  assert.equal(compileMediaQuery(query), compiled, 'hot evaluation keeps the compiled identity');
 
-  // getTemplate serves the updated matches without re-evaluating.
-  assert.deepEqual(reg.getTemplate('t-width').mediaQueryMatches, [true]);
+  const r2 = env.setViewport({ width: 300 });
+  assert.equal(evaluateMediaQuery(query, env), false);
+  assert.equal(evaluateMediaQuery(compiled, env), false);
 
-  // A second flip continues from the tracked matches.
-  const r2 = reg.applyEnvChange({ width: 300 });
-  assert.deepEqual(r2.mediaFlips, [
-    { templateId: 't-width', query: '(min-width: 600px)', from: true, to: false },
-  ]);
-  assert.deepEqual(reg.getTemplate('t-width').mediaQueryMatches, [false]);
-
-  // No-op keeps matches and performs no evaluation.
-  const statsBefore = reg.getStats();
-  const noop = reg.applyEnvChange({ width: 300 });
-  assert.equal(noop.changedEnvBits, 0);
-  assert.equal(reg.getStats().evaluateCalls, statsBefore.evaluateCalls);
-  assert.deepEqual(reg.getTemplate('t-width').mediaQueryMatches, [false]);
+  const noop = env.setViewport({ width: 300 });
+  assert.equal(noop, 0, 'same-width patch reports no changed bits');
+  assert.equal(evaluateMediaQuery(query, env), false);
 });
 
-test('M90 r2: multiple queries track matches independently', () => {
+test('M90 r2: multiple queries evaluate independently against the live env', () => {
   const env = createEnvState({ width: 390, height: 844, colorScheme: 'light' });
-  const reg = new EnvDependencyRegistry(env);
-  const rec = reg.registerTemplate('t-multi', {
-    mediaQueries: ['(min-width: 600px)', '(prefers-color-scheme: dark)'],
-  });
-  assert.deepEqual(rec.mediaQueryMatches, [false, false]);
-  assert.deepEqual(reg.getTemplate('t-multi').mediaQueryMatches, [false, false]);
+  const widthQuery = '(min-width: 600px)';
+  const schemeQuery = '(prefers-color-scheme: dark)';
+  assert.equal(evaluateMediaQuery(widthQuery, env), false);
+  assert.equal(evaluateMediaQuery(schemeQuery, env), false);
 
-  const r1 = reg.applyEnvChange({ colorScheme: 'dark' });
-  assert.deepEqual(r1.mediaFlips, [
-    { templateId: 't-multi', query: '(prefers-color-scheme: dark)', from: false, to: true },
-  ]);
-  assert.deepEqual(reg.getTemplate('t-multi').mediaQueryMatches, [false, true]);
+  const darkBits = env.setFeature('prefers-color-scheme', 'dark');
+  assert.ok(darkBits & ENV_COLOR_SCHEME);
+  assert.equal(evaluateMediaQuery(schemeQuery, env), true);
+  assert.equal(evaluateMediaQuery(widthQuery, env), false, 'unrelated query stays false');
 
-  const statsBefore = reg.getStats();
-  const r2 = reg.applyEnvChange({ width: 900 });
-  assert.deepEqual(r2.mediaFlips, [
-    { templateId: 't-multi', query: '(min-width: 600px)', from: false, to: true },
-  ]);
-  assert.deepEqual(reg.getTemplate('t-multi').mediaQueryMatches, [true, true]);
-  assert.ok(reg.getStats().evaluateCalls > statsBefore.evaluateCalls);
+  const widthBits = env.setViewport({ width: 900 });
+  assert.ok(widthBits & ENV_W);
+  assert.equal(evaluateMediaQuery(widthQuery, env), true);
+  assert.equal(evaluateMediaQuery(schemeQuery, env), true, 'previous match survives the resize');
 });
 
-test('M90 r2: returned records stay detached (caller mutation cannot corrupt tracked matches)', () => {
+test('M90 r2: compiled queries stay detached from the caller (mutation cannot corrupt the cache)', () => {
+  const query = '(min-width: 600px)';
+  const compiled = compileMediaQuery(query);
+  assert.equal(Object.isFrozen(compiled), true);
+  assert.throws(() => { compiled.mask = 0; }, TypeError);
+  assert.throws(() => { compiled.evaluate = () => true; }, TypeError);
   const env = createEnvState({ width: 390, height: 844 });
-  const reg = new EnvDependencyRegistry(env);
-  const rec = reg.registerTemplate('t-iso', { mediaQueries: ['(min-width: 600px)'] });
-  rec.mediaQueryMatches[0] = true;
-  const stored = reg.getTemplate('t-iso');
-  assert.equal(stored.mediaQueryMatches[0], false, 'register record mutation does not leak into the registry');
-  stored.mediaQueryMatches[0] = true;
-  assert.equal(reg.getTemplate('t-iso').mediaQueryMatches[0], false, 'getTemplate record mutation does not leak');
-
-  const r1 = reg.applyEnvChange({ width: 900 });
-  assert.deepEqual(r1.mediaFlips, [
-    { templateId: 't-iso', query: '(min-width: 600px)', from: false, to: true },
-  ]);
-  assert.equal(reg.getTemplate('t-iso').mediaQueryMatches[0], true);
+  assert.equal(evaluateMediaQuery(compiled, env), false, 'frozen compiled decision unchanged');
+  assert.equal(compileMediaQuery(query), compiled, 'cache entry identity unchanged');
 });
 
 test('M90 r2: brand fast path and snapshot identity are preserved (M46 semantics)', () => {
@@ -138,7 +113,7 @@ test('M90 r2: brand fast path and snapshot identity are preserved (M46 semantics
   assert.equal(evaluateMediaQuery('(min-width: 600px)', env), true);
 });
 
-test('M90 r2: trap fail-closed on registration inputs is preserved', () => {
+test('M90 r2: trap fail-closed on viewport inputs is preserved', () => {
   const descriptorBoom = new Proxy({}, {
     ownKeys: () => ['width', 'height'],
     getOwnPropertyDescriptor() { throw new Error('desc boom'); },
@@ -147,7 +122,6 @@ test('M90 r2: trap fail-closed on registration inputs is preserved', () => {
   assert.throws(() => createEnvState(descriptorBoom), TypeError);
 
   const env = createEnvState({ width: 390, height: 844 });
-  const reg = new EnvDependencyRegistry(env);
   assert.throws(() => env.setViewport(descriptorBoom), TypeError);
   assert.equal(env.width, 390);
 
@@ -158,7 +132,7 @@ test('M90 r2: trap fail-closed on registration inputs is preserved', () => {
     get(_target, prop) { return prop === 'width' ? 900 : undefined; },
   });
   assert.throws(() => createEnvState(hasBoom), TypeError);
-  assert.throws(() => reg.applyEnvChange(hasBoom), TypeError);
+  assert.throws(() => env.setViewport(hasBoom), TypeError);
   assert.equal(env.width, 390);
 });
 
@@ -195,113 +169,72 @@ test('M90 r2: exact query decisions on the hot path match compile-then-evaluate'
   assert.equal(evaluateMediaQuery('(prefers-color-scheme: dark)', env), true);
 });
 
-test('M90 r2: getTemplate stays exact after backing-field poke and direct EnvState mutation', () => {
+test('M90 r2: evaluateMediaQuery stays exact after backing-field poke and direct EnvState mutation', () => {
   const env = createEnvState({ width: 800, height: 600, colorScheme: 'light' });
-  const reg = new EnvDependencyRegistry(env);
-  const rec = reg.registerTemplate('t', {
-    mediaQueries: ['(min-width: 1000px)', '(prefers-color-scheme: dark)'],
-  });
-  assert.deepEqual(rec.mediaQueryMatches, [false, false]);
-  assert.deepEqual(reg.getTemplate('t').mediaQueryMatches, [false, false]);
+  assert.equal(evaluateMediaQuery('(min-width: 1000px)', env), false);
+  assert.equal(evaluateMediaQuery('(prefers-color-scheme: dark)', env), false);
 
-  // M46 contract: direct backing-field pokes stay visible to registry queries.
+  // M46 contract: direct backing-field pokes stay visible to queries.
   env._width = 1200;
   assert.equal(env.snapshot().width, 1200);
-  const poked = reg.getTemplate('t');
-  assert.deepEqual(poked.mediaQueryMatches, [true, false]);
-  assert.equal(poked.matchMedia[0].matches, true);
-  assert.equal(poked.mediaQueryMatches[0], evaluateMediaQuery('(min-width: 1000px)', env));
-  // Fresh evaluation re-stamps the tracked state: later reads stay exact.
+  assert.equal(evaluateMediaQuery('(min-width: 1000px)', env), true);
+  assert.equal(evaluateMediaQuery('(prefers-color-scheme: dark)', env), false);
   for (let i = 0; i < 5; i += 1) {
-    assert.deepEqual(reg.getTemplate('t').mediaQueryMatches, [true, false]);
+    assert.equal(evaluateMediaQuery('(min-width: 1000px)', env), true);
   }
 
-  // Legal public mutation on the shared EnvState, bypassing the registry.
+  // Legal public mutation on the same EnvState.
   env.setViewport({ width: 300 });
   env.setFeature('prefers-color-scheme', 'dark');
-  const bypassed = reg.getTemplate('t');
-  assert.deepEqual(bypassed.mediaQueryMatches, [false, true]);
-  assert.equal(bypassed.mediaQueryMatches[0], evaluateMediaQuery('(min-width: 1000px)', env));
-  assert.equal(bypassed.mediaQueryMatches[1], evaluateMediaQuery('(prefers-color-scheme: dark)', env));
-  assert.deepEqual(bypassed.matchMedia.map((m) => m.matches), [false, true]);
+  assert.equal(evaluateMediaQuery('(min-width: 1000px)', env), false);
+  assert.equal(evaluateMediaQuery('(prefers-color-scheme: dark)', env), true);
 });
 
-test('M90 r2: poke between register and applyEnvChange produces no spurious flip', () => {
+test('M90 r2: poke between snapshots produces no spurious flip', () => {
   const env = createEnvState({ width: 800, height: 600 });
-  const reg = new EnvDependencyRegistry(env);
-  reg.registerTemplate('t', { mediaQueries: ['(min-width: 600px)'] });
-  assert.deepEqual(reg.getTemplate('t').mediaQueryMatches, [true]);
+  assert.equal(evaluateMediaQuery('(min-width: 600px)', env), true);
 
-  // Out-of-band poke flips the live prev match to false; the next state (400)
-  // is also false, so there is no flip to report.
+  // Out-of-band poke flips the live match to false; the next state (400) is
+  // also false, so the decision does not flip back.
   env._width = 300;
   assert.equal(env.snapshot().width, 300);
-  const res = reg.applyEnvChange({ width: 400 });
-  assert.deepEqual(res.mediaFlips, [], 'live prev false -> next false is not a flip');
-  assert.deepEqual(res.affectedTemplateIds, []);
-  assert.deepEqual(reg.getTemplate('t').mediaQueryMatches, [false]);
-  assert.equal(reg.getTemplate('t').mediaQueryMatches[0], evaluateMediaQuery('(min-width: 600px)', env));
+  assert.equal(evaluateMediaQuery('(min-width: 600px)', env), false);
+  env.setViewport({ width: 400 });
+  assert.equal(evaluateMediaQuery('(min-width: 600px)', env), false);
 });
 
-test('M90 r2: poke between register and applyEnvChange does not swallow a true flip', () => {
+test('M90 r2: poke between snapshots does not swallow a true flip', () => {
   const env = createEnvState({ width: 800, height: 600 });
-  const reg = new EnvDependencyRegistry(env);
-  reg.registerTemplate('t', { mediaQueries: ['(min-width: 600px)'] });
-  assert.deepEqual(reg.getTemplate('t').mediaQueryMatches, [true]);
+  assert.equal(evaluateMediaQuery('(min-width: 600px)', env), true);
 
-  // Out-of-band poke flips the live prev match to false; the next state (1000)
-  // is true, so prev must be evaluated against the poked snapshot.
+  // Out-of-band poke flips the live match to false; the next state (1000) is
+  // true, so the query must re-evaluate against the poked state.
   env._width = 300;
-  const res = reg.applyEnvChange({ width: 1000 });
-  assert.deepEqual(res.mediaFlips, [
-    { templateId: 't', query: '(min-width: 600px)', from: false, to: true },
-  ]);
-  assert.deepEqual(res.affectedTemplateIds, ['t']);
-  assert.deepEqual(reg.getTemplate('t').mediaQueryMatches, [true]);
+  assert.equal(evaluateMediaQuery('(min-width: 600px)', env), false);
+  env.setViewport({ width: 1000 });
+  assert.equal(evaluateMediaQuery('(min-width: 600px)', env), true);
 });
 
-test('M90 r2: snapshot-identity freshness keeps getTemplate evaluate-free while env is unchanged', () => {
+test('M90 r2: snapshot-identity freshness keeps evaluateMediaQuery decisions stable while env is unchanged', () => {
   const env = createEnvState({ width: 390, height: 844 });
-  const reg = new EnvDependencyRegistry(env);
-  reg.registerTemplate('t', { mediaQueries: ['(min-width: 600px)', '(orientation: landscape)'] });
   const before = env.snapshot();
-  reg.resetStats();
   for (let i = 0; i < 50; i += 1) {
-    assert.deepEqual(reg.getTemplate('t').mediaQueryMatches, [false, false]);
+    assert.equal(evaluateMediaQuery('(min-width: 600px)', env), false);
+    assert.equal(evaluateMediaQuery('(orientation: landscape)', env), false);
   }
-  assert.equal(env.snapshot(), before, 'getTemplate does not churn the env snapshot');
-  assert.equal(reg.getStats().evaluateCalls, 0, 'stamped matches are reused while snapshot identity is unchanged');
+  assert.equal(env.snapshot(), before, 'queries do not churn the env snapshot');
 });
 
-test('M90 r2: identical re-register refreshes the stored record only after out-of-band env mutation', () => {
+test('M90 r2: stale snapshot objects do not leak into live decisions', () => {
   const env = createEnvState({ width: 800, height: 600 });
-  const reg = new EnvDependencyRegistry(env);
-  const first = reg.registerTemplate('t', { mediaQueries: ['(min-width: 900px)'] });
-  assert.deepEqual(first.mediaQueryMatches, [false]);
-  assert.equal(
-    reg.registerTemplate('t', { mediaQueries: ['(min-width: 900px)'] }),
-    first,
-    'idempotent re-register keeps record identity while the snapshot is unchanged',
-  );
+  const stale = env.snapshot();
+  assert.equal(evaluateMediaQuery('(min-width: 900px)', env), false);
 
   env._width = 1000;
-  const refreshed = reg.registerTemplate('t', { mediaQueries: ['(min-width: 900px)'] });
-  assert.deepEqual(refreshed.mediaQueryMatches, [true], 'stale tracked state is not returned by re-register');
-  assert.equal(refreshed.mediaQueryMatches[0], evaluateMediaQuery('(min-width: 900px)', env));
-  assert.equal(reg.getTemplate('t').mediaQueryMatches[0], true);
+  assert.equal(evaluateMediaQuery('(min-width: 900px)', env), true);
+  assert.equal(evaluateMediaQuery('(min-width: 900px)', stale), false, 'point-in-time snapshot stays stale');
 
-  // Registry-owned flips keep in-place record updates and identity.
-  const kept = reg.registerTemplate('t', { mediaQueries: ['(min-width: 900px)'] });
-  assert.equal(kept, refreshed);
-  const res = reg.applyEnvChange({ width: 300 });
-  assert.deepEqual(res.mediaFlips, [
-    { templateId: 't', query: '(min-width: 900px)', from: true, to: false },
-  ]);
-  assert.equal(kept.mediaQueryMatches[0], false, 'stored record matches updated on registry flips');
-  assert.equal(kept.matchMedia[0].matches, false);
-  assert.equal(
-    reg.registerTemplate('t', { mediaQueries: ['(min-width: 900px)'] }),
-    kept,
-    'no out-of-band change: record identity kept',
-  );
+  env.setViewport({ width: 300 });
+  assert.equal(evaluateMediaQuery('(min-width: 900px)', env), false);
+  assert.equal(evaluateMediaQuery('(min-width: 900px)', stale), false);
 });

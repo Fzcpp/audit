@@ -15,7 +15,6 @@ import {
   evaluateMediaQuery,
   compileMediaQuery,
 } from '../../src/viewport-env/env-state.mjs';
-import { EnvDependencyRegistry } from '../../src/viewport-env/dependency-tracker.mjs';
 
 test('SEC_ENV_BIND (0x0001) constants and field order match spec §8.4/§8.5', () => {
   assert.equal(SEC_ENV_BIND_TYPE, 0x0001);
@@ -33,14 +32,18 @@ test('SEC_ENV_BIND (0x0001) constants and field order match spec §8.4/§8.5', (
   });
 });
 
-test('registerTemplate precompiles once per query and does not re-parse strings on applyEnvChange', () => {
-  const registry = new EnvDependencyRegistry({ envState: { width: 600, height: 800 } });
+test('compileMediaQuery precompiles once per query and hot evaluation does not re-parse strings', () => {
+  const env = createEnvState({ width: 600, height: 800 });
   const queries = ['(max-height: 850px) and (min-width: 400px)', '(hover: none)'];
-  registry.registerTemplate('tpl-1', { mediaQueries: queries });
+  const compiled = queries.map((q) => compileMediaQuery(q));
+  for (const entry of compiled) {
+    assert.equal(Object.isFrozen(entry), true, 'compiled queries stay frozen');
+    assert.ok(typeof entry.evaluate === 'function');
+    assert.equal(typeof entry.mask, 'number');
+  }
+  assert.equal(compileMediaQuery(queries[0]), compiled[0], 'compile cache hit returns the same object');
+  assert.equal(compileMediaQuery(queries[1]), compiled[1]);
 
-  const entry = registry.templates.get('tpl-1');
-  const compiledRefs = entry.compiledQueries.slice();
-  const originalMap = Array.prototype.map;
   let parsedStrings = 0;
   const origStringSlice = String.prototype.slice;
   String.prototype.slice = function patchedSlice(...args) {
@@ -48,17 +51,22 @@ test('registerTemplate precompiles once per query and does not re-parse strings 
     return origStringSlice.apply(this, args);
   };
   try {
-    registry.applyEnvChange({ height: 900 });
-    registry.applyEnvChange({ width: 650 });
-    registry.applyEnvChange({ height: 860 });
+    env.setViewport({ height: 900 });
+    env.setViewport({ width: 650 });
+    env.setViewport({ height: 860 });
+    for (const q of queries) {
+      assert.equal(evaluateMediaQuery(q, env), Boolean(compileMediaQuery(q).evaluate(env)));
+    }
   } finally {
     String.prototype.slice = origStringSlice;
   }
-  assert.equal(parsedStrings, 0, 'applyEnvChange must not slice/parse query strings');
-  assert.equal(entry.compiledQueries[0], compiledRefs[0]);
-  assert.equal(entry.compiledQueries[1], compiledRefs[1]);
-  assert.ok(typeof entry.compiledQueries[0].evaluate === 'function');
-  void originalMap;
+  assert.equal(parsedStrings, 0, 'cached evaluate/setViewport must not slice/parse query strings');
+  assert.equal(compileMediaQuery(queries[0]), compiled[0], 'compiled identity survives hot path');
+  assert.equal(compileMediaQuery(queries[1]), compiled[1]);
+  assert.equal(evaluateMediaQuery(queries[0], env), false, 'height 860 exceeds the 850px max-height ceiling');
+  assert.equal(evaluateMediaQuery(queries[1], env), false, '(hover: none) does not match a hover-capable env');
+  assert.equal(evaluateMediaQuery(queries[0], env), Boolean(compiled[0].evaluate(env)));
+  assert.equal(evaluateMediaQuery(queries[1], env), Boolean(compiled[1].evaluate(env)));
 });
 
 test('computeEnvMaskFromMediaQueries handles complex real-world 9-game media queries', () => {
@@ -89,31 +97,21 @@ test('evaluateMediaQuery boundary: square orientation is landscape per CSS spec'
   assert.equal(evaluateMediaQuery('(orientation: portrait)', tall), true);
 });
 
-test('instance-level actions returned by bindLayoutScheduler expose expected shape', () => {
-  const calls = [];
-  const mockScheduler = {
-    calls,
-    viewport: { width: 400, height: 800, dpr: 1, rootPx: 16, initialized: true },
-    records: new Map(),
-    setViewport(w, h, rootPx, opts) {
-      calls.push([w, h, rootPx, opts]);
-      this.viewport.width = w;
-      this.viewport.height = h;
-      this.viewport.rootPx = rootPx;
-      return { changed: true, invalidated: 0 };
-    },
-  };
-  const registry = new EnvDependencyRegistry({ envState: { width: 400, height: 800 } });
-  registry.registerTemplate('t-width', { mediaQueries: ['(min-width: 600px)'] });
-  registry.registerTemplate('t-static', { usesRootPx: false });
-  const binding = registry.bindLayoutScheduler(mockScheduler);
-  const out = binding.applyEnvChange({ width: 700 });
-  assert.deepEqual(out.affectedTemplateIds, ['t-width']);
-  assert.equal(out.actions.length, 2);
-  for (const a of out.actions) {
-    assert.ok('instanceIdOrTemplateId' in a);
-    assert.ok(['relayout', 'media-flip', 'keep-g0'].includes(a.action));
-    assert.equal(typeof a.reason, 'string');
-  }
-  assert.equal(calls.at(-1)[0], 700);
+test('evaluateMediaQuery live viewport changes flip the precompiled decisions without recompiling', () => {
+  const env = createEnvState({ width: 400, height: 800, hover: 'hover', pointer: 'fine' });
+  const widthQuery = compileMediaQuery('(min-width: 600px)');
+  const hoverQuery = compileMediaQuery('(hover: none)');
+  const pointerQuery = compileMediaQuery('(pointer: coarse)');
+  assert.equal(evaluateMediaQuery(widthQuery, env), false);
+  assert.equal(evaluateMediaQuery(hoverQuery, env), false);
+  assert.equal(evaluateMediaQuery(pointerQuery, env), false);
+
+  const bits = env.setViewport({ width: 700, hover: 'none', pointer: 'coarse' });
+  assert.equal(bits & ENV_W, ENV_W);
+  assert.equal(evaluateMediaQuery(widthQuery, env), true);
+  assert.equal(evaluateMediaQuery(hoverQuery, env), true);
+  assert.equal(evaluateMediaQuery(pointerQuery, env), true);
+  assert.equal(compileMediaQuery('(min-width: 600px)'), widthQuery, 'hot path kept the compiled object');
+  assert.equal(compileMediaQuery('(hover: none)'), hoverQuery);
+  assert.equal(compileMediaQuery('(pointer: coarse)'), pointerQuery);
 });

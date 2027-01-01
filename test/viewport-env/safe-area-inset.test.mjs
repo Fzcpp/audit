@@ -20,7 +20,6 @@ import {
   resolveSafeAreaLengthPx,
   safeAreaEdgeForEnvName,
 } from '../../src/viewport-env/env-state.mjs';
-import { EnvDependencyRegistry } from '../../src/viewport-env/dependency-tracker.mjs';
 import { createValueCoreAdapter } from '../../src/air-style/value-core-adapter.mjs';
 
 // ADR-030/033: value math evaluation now runs on the real Rust value kernel
@@ -183,57 +182,45 @@ test('M744 resolver: caller evaluator hook (air-style evaluateCalc shape) is hon
   assert.equal(resolveSafeAreaLengthPx('calc(100vw - env(safe-area-inset-left))', env), 390);
 });
 
-test('M744 registry: safeAreaValues templates invalidate per-edge (fruit top vs touch-pad bottom)', () => {
-  const registry = new EnvDependencyRegistry({
-    envState: { width: 390, height: 844, safeAreaInsets: { top: 47, bottom: 0, left: 0, right: 0 } },
+test('M744 live: per-edge safe-area changes report exact bits and resolvers follow their edge', () => {
+  const env = createEnvState({
+    width: 390, height: 844, safeAreaInsets: { top: 47, bottom: 0, left: 0, right: 0 },
   });
-  const hud = registry.registerTemplate('fruit-hud', {
-    safeAreaValues: { 'padding-top': 'max(16px, env(safe-area-inset-top))' },
-  });
-  const pad = registry.registerTemplate('touch-pad', {
-    safeAreaValues: { bottom: 'max(18px, env(safe-area-inset-bottom))' },
-  });
-  registry.registerTemplate('tpl-static', {});
-  assert.equal(hud.envMask & ENV_SAFE_AREA_INSET_TOP, ENV_SAFE_AREA_INSET_TOP);
-  assert.equal(hud.envMask & ENV_SAFE_AREA_INSET_BOTTOM, 0, 'top-only template must not depend on bottom');
-  assert.deepEqual(hud.dependencies, ['safe-area-inset-top']);
-  assert.deepEqual(pad.dependencies, ['safe-area-inset-bottom']);
-  assert.equal(registry.getTemplate('tpl-static').envMask, 0);
+  const topValue = (state) => resolveSafeAreaLengthPx('max(16px, env(safe-area-inset-top))', state);
+  const bottomValue = (state) => resolveSafeAreaLengthPx('max(18px, env(safe-area-inset-bottom))', state);
+  assert.equal(topValue(env), 47);
+  assert.equal(bottomValue(env), 18, 'desktop bottom inset 0 keeps the plain max() fallback');
 
-  const bottomOnly = registry.applyEnvChange({ safeAreaInsets: { top: 47, bottom: 20, left: 0, right: 0 } });
-  assert.equal(bottomOnly.changedEnvBits, ENV_SAFE_AREA_INSET_BOTTOM);
-  assert.deepEqual(bottomOnly.affectedTemplateIds, ['touch-pad']);
-  assert.equal(bottomOnly.actions.find((a) => a.templateId === 'fruit-hud').action, 'keep-g0');
-  const padAction = bottomOnly.actions.find((a) => a.templateId === 'touch-pad');
-  assert.equal(padAction.action, 'relayout');
-  assert.match(padAction.reason, /safe-area-inset-bottom/);
-  assert.equal(bottomOnly.actions.find((a) => a.templateId === 'tpl-static').action, 'keep-g0');
+  const bottomOnly = env.setSafeAreaInsets({ top: 47, bottom: 20, left: 0, right: 0 });
+  assert.equal(bottomOnly, ENV_SAFE_AREA_INSET_BOTTOM, 'only the bottom edge changed');
+  assert.equal(topValue(env), 47, 'top consumer is unchanged by a bottom-only change');
+  assert.equal(bottomValue(env), 20, 'bottom consumer resolves the new inset');
 
-  const noChange = registry.applyEnvChange({ safeAreaInsets: { top: 47, bottom: 20, left: 0, right: 0 } });
-  assert.equal(noChange.changedEnvBits, 0);
-  assert.ok(noChange.actions.every((a) => a.action === 'keep-g0'));
+  const noChange = env.setSafeAreaInsets({ top: 47, bottom: 20, left: 0, right: 0 });
+  assert.equal(noChange, 0, 're-applying the same insets is a no-op');
 
-  const both = registry.setSafeAreaInsets({ top: 0, bottom: 20, left: 0, right: 0 });
-  assert.equal(both.changedEnvBits, ENV_SAFE_AREA_INSET_TOP);
-  assert.deepEqual(both.affectedTemplateIds, ['fruit-hud']);
+  const topOnly = env.setSafeAreaInsets({ top: 0, bottom: 20, left: 0, right: 0 });
+  assert.equal(topOnly, ENV_SAFE_AREA_INSET_TOP);
+  assert.equal(topValue(env), 16, 'top falls back to the plain max() length');
+  assert.equal(bottomValue(env), 20);
 });
 
-test('M744 registry: usesSafeArea / per-edge opts flags and envMask opt-ins', () => {
-  const registry = new EnvDependencyRegistry({ envState: { width: 390, height: 844 } });
-  const all = registry.registerTemplate('tpl-all', { usesSafeArea: true });
-  assert.equal(all.envMask & (ENV_SAFE_AREA_INSET_TOP | ENV_SAFE_AREA_INSET_BOTTOM
-    | ENV_SAFE_AREA_INSET_LEFT | ENV_SAFE_AREA_INSET_RIGHT),
-  ENV_SAFE_AREA_INSET_TOP | ENV_SAFE_AREA_INSET_BOTTOM | ENV_SAFE_AREA_INSET_LEFT | ENV_SAFE_AREA_INSET_RIGHT);
-
-  const left = registry.registerTemplate('tpl-left', { envMask: ENV_SAFE_AREA_INSET_LEFT });
-  assert.deepEqual(left.dependencies, ['safe-area-inset-left']);
-
-  // Rejected patches roll the inset source back too.
-  const before = registry.envState.getSafeAreaInset('top');
-  assert.throws(() => registry.applyEnvChange({ safeAreaInsets: { top: -1 } }), /safeAreaInsets\.top/);
-  assert.equal(registry.envState.getSafeAreaInset('top'), before);
-  const recovered = registry.applyEnvChange({ safeAreaInsets: { top: 47 } });
-  assert.equal(recovered.changedEnvBits & ENV_SAFE_AREA_INSET_TOP, ENV_SAFE_AREA_INSET_TOP);
+test('M744 live: per-edge feature names are known and rejected inset patches keep the source intact', () => {
+  for (const edge of ['top', 'right', 'bottom', 'left']) {
+    assert.equal(isKnownEnvFeature(`safe-area-inset-${edge}`), true);
+    assert.equal(isKnownEnvFeature(`safeAreaInset${edge[0].toUpperCase()}${edge.slice(1)}`), true);
+  }
+  const env = createEnvState({
+    width: 390, height: 844, safeAreaInsets: { top: 47, right: 0, bottom: 0, left: 0 },
+  });
+  const before = env.getSafeAreaInset('top');
+  assert.throws(() => env.setSafeAreaInsets({ top: -1 }), /safeAreaInsets\.top/);
+  assert.equal(env.getSafeAreaInset('top'), before);
+  assert.throws(() => env.setViewport({ safeAreaInsets: { top: -1 } }), /safeAreaInsets\.top/);
+  assert.equal(env.getSafeAreaInset('top'), before);
+  const recovered = env.setSafeAreaInsets({ top: 30 });
+  assert.equal(recovered & ENV_SAFE_AREA_INSET_TOP, ENV_SAFE_AREA_INSET_TOP);
+  assert.equal(env.getSafeAreaInset('top'), 30);
 });
 
 test('M789 air-style wiring: evaluateCalc consumes env(safe-area-inset-*) via viewport-env', () => {
@@ -248,7 +235,7 @@ test('M789 air-style wiring: evaluateCalc consumes env(safe-area-inset-*) via vi
   assert.equal(resolveSafeAreaLengthPx('max(16px, env(safe-area-inset-top))', env), 47);
 });
 
-test('M744 regression (r1 P2-1): wx safeArea rect derives through setViewport/applyEnvChange safeArea keys', () => {
+test('M744 regression (r1 P2-1): wx safeArea rect derives through setViewport safeArea keys', () => {
   const RECT = { left: 0, right: 390, top: 44, bottom: 834, width: 390, height: 790 };
   const DERIVED = { top: 44, right: 0, bottom: 10, left: 0 };
 
@@ -274,7 +261,7 @@ test('M744 regression (r1 P2-1): wx safeArea rect derives through setViewport/ap
   resized.setViewport({ width: 390, height: 844, safeArea: RECT });
   assert.deepEqual(getSafeAreaInsets(resized), DERIVED);
 
-  // Registry applyEnvChange forms (top-level, kebab, viewport-nested).
+  // setViewport forms (top-level, kebab, viewport-nested, safeAreaInsets wrapper).
   for (const partial of [
     { safeArea: RECT },
     { 'safe-area': RECT },
@@ -283,66 +270,51 @@ test('M744 regression (r1 P2-1): wx safeArea rect derives through setViewport/ap
     { safeAreaInsets: { safeArea: RECT } },
     { viewport: { safeAreaInsets: { safeArea: RECT } } },
   ]) {
-    const registry = new EnvDependencyRegistry({ envState: { width: 390, height: 844 } });
-    const result = registry.applyEnvChange(partial);
-    assert.deepEqual(getSafeAreaInsets(registry.envState), DERIVED, JSON.stringify(Object.keys(partial)));
-    assert.equal(result.changedEnvBits, ENV_SAFE_AREA_INSET_TOP | ENV_SAFE_AREA_INSET_BOTTOM);
-    assert.equal(resolveSafeAreaLengthPx('env(safe-area-inset-bottom)', registry.envState), 10);
+    const env = createEnvState({ width: 390, height: 844 });
+    const mask = env.setViewport(partial);
+    assert.deepEqual(getSafeAreaInsets(env), DERIVED, JSON.stringify(Object.keys(partial)));
+    assert.equal(mask, ENV_SAFE_AREA_INSET_TOP | ENV_SAFE_AREA_INSET_BOTTOM);
+    assert.equal(resolveSafeAreaLengthPx('env(safe-area-inset-bottom)', env), 10);
   }
-  const viaRegistrySetViewport = new EnvDependencyRegistry({ envState: { width: 390, height: 844 } });
-  viaRegistrySetViewport.setViewport({ safeArea: RECT });
-  assert.deepEqual(getSafeAreaInsets(viaRegistrySetViewport.envState), DERIVED);
 
-  // Geometry + rect in one registry call derives against the patched size.
-  const mixed = new EnvDependencyRegistry({ envState: { width: 800, height: 600 } });
-  mixed.applyEnvChange({ width: 390, height: 844, safeArea: RECT });
-  assert.deepEqual(getSafeAreaInsets(mixed.envState), DERIVED);
-  assert.deepEqual([mixed.envState.width, mixed.envState.height], [390, 844]);
+  // Geometry + rect in one call derives against the patched size.
+  const mixed = createEnvState({ width: 800, height: 600 });
+  mixed.setViewport({ width: 390, height: 844, safeArea: RECT });
+  assert.deepEqual(getSafeAreaInsets(mixed), DERIVED);
+  assert.deepEqual([mixed.width, mixed.height], [390, 844]);
 
-  // Rejected inset patch rolls back geometry too (registry capture/restore).
-  const guarded = new EnvDependencyRegistry({ envState: { width: 390, height: 844 } });
-  assert.throws(() => guarded.applyEnvChange({ width: 999, safeAreaInsets: { top: -1 } }), /safeAreaInsets\.top/);
-  assert.equal(guarded.envState.width, 390);
-  assert.deepEqual(getSafeAreaInsets(guarded.envState), { top: 0, right: 0, bottom: 0, left: 0 });
+  // Rejected inset patch leaves geometry and the inset source untouched.
+  const guarded = createEnvState({ width: 390, height: 844 });
+  assert.throws(() => guarded.setViewport({ width: 999, safeAreaInsets: { top: -1 } }), /safeAreaInsets\.top/);
+  assert.equal(guarded.width, 390);
+  assert.deepEqual(getSafeAreaInsets(guarded), { top: 0, right: 0, bottom: 0, left: 0 });
 });
 
-test('M806 camelCase scanner: safeAreaValues env(safeAreaInsetTop) tracks the top bit like kebab', () => {
-  const registry = new EnvDependencyRegistry({
-    envState: { width: 390, height: 844, safeAreaInsets: { top: 47, bottom: 0, left: 0, right: 0 } },
+test('M806 camelCase scanner: env(safeAreaInsetTop) resolves the top edge like kebab', () => {
+  const env = createEnvState({
+    width: 390, height: 844, safeAreaInsets: { top: 47, bottom: 0, left: 0, right: 0 },
   });
-  const camel = registry.registerTemplate('camel-hud', {
-    safeAreaValues: { paddingTop: 'max(16px, env(safeAreaInsetTop))' },
-  });
-  const kebab = registry.registerTemplate('kebab-hud', {
-    safeAreaValues: { 'padding-top': 'max(16px, env(safe-area-inset-top))' },
-  });
-  assert.equal(camel.envMask & ENV_SAFE_AREA_INSET_TOP, ENV_SAFE_AREA_INSET_TOP);
-  assert.deepEqual(camel.dependencies, ['safe-area-inset-top']);
-  assert.equal(camel.envMask, kebab.envMask, 'camelCase and kebab spellings register the same mask');
-  assert.deepEqual(camel.dependencies, kebab.dependencies);
+  assert.equal(resolveSafeAreaLengthPx('max(16px, env(safeAreaInsetTop))', env), 47);
+  assert.equal(resolveSafeAreaLengthPx('max(16px, env(safe-area-inset-top))', env), 47);
+  assert.equal(resolveSafeAreaLengthPx('max(16px, env(safeAreaInsetTop))', env),
+    resolveSafeAreaLengthPx('max(16px, env(safe-area-inset-top))', env),
+    'camelCase and kebab spellings resolve the same edge');
 
-  // snake/upper spelling and env-name-keyed numeric maps register too, while
-  // unrelated text stays unregistered (no fabricated dependency).
-  const upper = registry.registerTemplate('upper-hud', {
-    safeAreaValues: { paddingBottom: 'max(18px, env(SAFE_AREA_INSET_BOTTOM))' },
-  });
-  assert.equal(upper.envMask & ENV_SAFE_AREA_INSET_BOTTOM, ENV_SAFE_AREA_INSET_BOTTOM);
-  const keyed = registry.registerTemplate('keyed-pad', {
-    envValues: { safeAreaInsetLeft: 3 },
-  });
-  assert.equal(keyed.envMask & ENV_SAFE_AREA_INSET_LEFT, ENV_SAFE_AREA_INSET_LEFT);
-  const plain = registry.registerTemplate('plain-pad', {
-    safeAreaValues: { paddingBottom: '18px' },
-  });
-  assert.equal(plain.envMask, 0);
+  // snake/upper spelling resolves too; a plain length never reads an inset.
+  assert.equal(resolveSafeAreaLengthPx('max(18px, env(SAFE_AREA_INSET_BOTTOM))', env), 18);
+  env.setSafeAreaInset('bottom', 20);
+  assert.equal(resolveSafeAreaLengthPx('max(18px, env(SAFE_AREA_INSET_BOTTOM))', env), 20);
+  assert.equal(resolveSafeAreaLengthPx('18px', env), 18, 'plain length has no safe-area dependency');
 
-  // The camelCase template actually invalidates on a top-only change, and not
-  // on a bottom-only change.
-  const topOnly = registry.applyEnvChange({ safeAreaInsets: { top: 10, bottom: 0, left: 0, right: 0 } });
-  assert.deepEqual(topOnly.affectedTemplateIds, ['camel-hud', 'kebab-hud']);
-  const bottomOnly = registry.applyEnvChange({ safeAreaInsets: { top: 10, bottom: 20, left: 0, right: 0 } });
-  assert.equal(bottomOnly.changedEnvBits, ENV_SAFE_AREA_INSET_BOTTOM);
-  assert.ok(!bottomOnly.affectedTemplateIds.includes('camel-hud'));
+  // A top-only change moves only the top consumer; the bottom stays put.
+  const topOnly = env.setSafeAreaInsets({ top: 10, bottom: 20, left: 0, right: 0 });
+  assert.equal(topOnly, ENV_SAFE_AREA_INSET_TOP);
+  assert.equal(resolveSafeAreaLengthPx('max(16px, env(safeAreaInsetTop))', env), 16);
+  assert.equal(resolveSafeAreaLengthPx('max(18px, env(SAFE_AREA_INSET_BOTTOM))', env), 20);
+  const bottomOnly = env.setSafeAreaInsets({ top: 10, bottom: 30, left: 0, right: 0 });
+  assert.equal(bottomOnly, ENV_SAFE_AREA_INSET_BOTTOM);
+  assert.equal(resolveSafeAreaLengthPx('max(16px, env(safeAreaInsetTop))', env), 16);
+  assert.equal(resolveSafeAreaLengthPx('max(18px, env(SAFE_AREA_INSET_BOTTOM))', env), 30);
 });
 
 test('M806 atomicity: rejected EnvState.setViewport inset patch leaves geometry untouched (direct call)', () => {
