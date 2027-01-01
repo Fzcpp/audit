@@ -1067,3 +1067,25 @@
 - **可推翻条件**：并发硬上限 32 与持续目标约 26–30、全员显式 `UnseeFast/deepseek-v4.1-flash-1214` 模型策略的变更**仅用户本人拍板可改**。任何数值硬门放宽、伪造测试/像素/性能通过、把未通过里程碑写成通过、提交 token/私钥或向 `Fzcpp/audit` 强推均不可由本条授权推翻，永远属于红线。
 - **关联**：ADR-023、ADR-027、ADR-028、ADR-030、ADR-032、ADR-033、ADR-034；[`../AGENTS.md`](../AGENTS.md) §1/§1A/§1B/§2A/§2B/§6/§7；[`12-WORKFLOW-PR-FLOW.md`](12-WORKFLOW-PR-FLOW.md) §10（§10.2 并发、§10.4 模型）；[`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)；[`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) §3/§4 与 H5；Tower harness `TaskList` 在途任务计数【运行观测】。
 - **证据标签汇总**：用户 2027-01-01「并行度上限 32」与全员模型指令标【用户裁决】；以 harness `TaskList` 实时在跑任务计数（而非陈旧 roster）为运行口径标【运行观测】；ADR-034 既有条款、ADR-033 拓扑与 100% 零包袱政策为既有记录【代码实证】；清理完成度与 M1/M2/M3/L3/L4 验收状态仍为【未证实待验】，在正式实测前不得宣称通过。
+
+---
+
+## ADR-036：后台全员模型修订为 Unsee/kimi-k3.2-flash 并保留并发硬上限 32（2027-01-01）
+
+- **状态**：已批准（用户 2027-01-01 最新明确指令拍板【用户裁决】）。本 ADR 取代 **ADR-034 第 1 项（a）与 ADR-035 第 2 项（b）中的模型条款**（即「全员统一使用 `UnseeFast/deepseek-v4.1-flash-1214`」条款，同时取代 ADR-035 前序摘要中把该模型条款表述为现行结论的部分），并**保留 ADR-035 其余全部条款不变**（并发硬上限 32、每波收尾推送纪律、日常集成拓扑与 100% 终态零历史包袱条款均继续有效）。ADR-034/035 历史原文保留不改，仅在本文说明修订关系；不放宽任何数值硬门，许可证继续为 PolyForm Noncommercial 1.0.0，锁定基线 `c8b2f0486828f30492b4a9345bcd1f486a4a868e`（短 `c8b2f04`）只读纪律不变。
+- **背景与用户原话**：用户 2027-01-01 最新明确指令：「后台Agent统一用 Unsee 的 kimi-k3.2-flash，继续优化。」并明确 spawn reviewer 也必须显式传 `model` 为 `Unsee/kimi-k3.2-flash`【用户裁决】。当前 `AGENTS.md` 与 `docs/DECISIONS.md` ADR-034/035 中仍写 `UnseeFast/deepseek-v4.1-flash-1214`，需要同步避免文档与现行执行不一致。
+- **决策**：
+  1. **（a）现行有效模型标识：全员后台统一显式 `Unsee/kimi-k3.2-flash`**：所有新派后台 worker 与 reviewer（编码、清理、文档、视觉及独立评审）统一使用 **`Unsee/kimi-k3.2-flash`**（**max 思考强度**；当前 harness 子代理候选模型列表已确认 `Unsee/kimi-k3.2-flash` 该精确别名存在【运行观测】）。本条**取代 ADR-034 第 1 项（a）与 ADR-035 第 2 项（b）中「统一使用 `UnseeFast/deepseek-v4.1-flash-1214`」的模型条款**；ADR-034/035 历史原文保留不改，其中旧模型标识仅作历史记录，不再作为现行执行依据。
+  2. **（b）执行硬要求：`tower.spawn` 必须显式传 `model: 'Unsee/kimi-k3.2-flash'`**：Chief/主管在调用 `tower.spawn` 派发**所有**后台 worker 与 reviewer 时均必须显式传入 `model: 'Unsee/kimi-k3.2-flash'`（含 `kind: 'reviewer'`），**不得省略 `model` 让 Tower 落入内置默认**（内置默认可能落到非指定渠道或 `kimi-code/k3.2-flash` 等非目标标识）。worker 与 reviewer 共同硬约束不变：在 `tower.complete` / `tower.review` 返回 `ok:true` 之前每条消息必须携带原生工具调用，禁止纯文本结束回合。
+  3. **（c）ADR-035 其余条款与日常集成拓扑不变**：并发硬上限 **32** 不变（worker + reviewer 合并计数，以 harness `TaskList` 实时在跑任务为准，不以陈旧 roster 条目计数；持续目标约 **26–30** 个真实有用的并行任务，真活优先、**严禁凑数**）；**每波收尾 Chief 统一 commit/push**（worker 只在自己的 worktree 内按 scope commit、绝不 push）；**日常集成 Tower 独立评审（`tower.review`）→ `tower.merge` 到 `audit-tower-base` → Chief 用临时 token `http.extraheader` 并设 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` 直推 `audit-tower-base:main` 到 `https://github.com/Fzcpp/audit.git`**（不推本地 `main`、不推默认 `origin`、不 force-push、不虚报 GitHub PR 必需检查已跑）全部不变。
+  4. **（d）ADR-033 零历史包袱与诚实红线不变**：100% 终态零历史包袱政策、浏览器冒烟与 pixel/box/性能硬门及 M1/M2/M3/L3/L4 硬门在架构达 100% 终态后统一运行的后置安排不变；诚实口径红线不变——所有非干净窗参考测量一律标注 `windowValid=false`，**M1/M2/M3/L3/L4 当前仍未通过/未验**（NOT-passed）状态不变，绝不伪造通过、未采样字段保持 `null` 不填 `0`、不把 `windowValid=false` 参考窗升格为正式门。
+- **与既有 ADR / 文档约定的覆盖、细化与维持关系**：
+  - **修订 ADR-034 与 ADR-035 的模型条款**：ADR-034 第 1 项（a）与 ADR-035 第 2 项（b）的 `UnseeFast/deepseek-v4.1-flash-1214` 模型条款由本条第 1/2 项取代为全员显式 `Unsee/kimi-k3.2-flash`；ADR-034 其余条款（核心收口顺序 STRIP+skewY → VALABI → 非核心 dist 分批物理删除 → 目录正名、硬门后置与诚实红线）与 ADR-035 其余条款（并发硬上限 32、日常集成拓扑、零包袱收口）全部继续有效。历史模型沿革：ADR-033（2026-12-31）曾为 `Unsee/kimi-k3.2-flash`（当时用户原话「用unsee的kimi没问题，加油」，未指定 Unsee 渠道前缀与现行精确标识的记录差异见 ADR-033）→ ADR-034/035（2027-01-01）曾为 `UnseeFast/deepseek-v4.1-flash-1214` → 本条 ADR-036（2027-01-01）统一为 `Unsee/kimi-k3.2-flash`。
+  - **同步文档与超 scope 对齐**：`AGENTS.md` 顶部摘要、必读顺序第 5 条、§1B 第 7/9 条与 §7 第 3 条由本条同步更新；`docs/12-WORKFLOW-PR-FLOW.md` §10.4（及 §10 表格模型行、文首摘要）与 ADR-034/035 冲突的现行模型表述亦以本条为准，该文件不在本任务 scope 内，已另以 `tower.finding` 登记交由 Chief/对应 owner 同步。`test/smoke.test.mjs` 仅校验 ADR-001～ADR-022 存在性与 16 篇文档文件名白名单，不要求在 `README.md` 登记 ADR-036，故本任务不修改 `README.md`。
+- **被否替代方案**：
+  - **继续沿用 `UnseeFast/deepseek-v4.1-flash-1214` 或混用 kimi 渠道默认模型**：违背用户「后台Agent统一用 Unsee 的 kimi-k3.2-flash，继续优化」最新指令，否决。
+  - **spawn reviewer 省略 `model` 走 Tower 内置默认**：内置默认不保证等于 `Unsee/kimi-k3.2-flash`，会造成文档与现行执行再次不一致，否决。
+  - **借模型调整改动并发上限 32、每波收尾推送或日常集成拓扑**：用户未要求改动，且 ADR-035 其余条款明确保留，否决。
+- **可推翻条件**：全员模型标识 `Unsee/kimi-k3.2-flash`（及显式传参要求）的变更**仅用户本人拍板可改**。并发硬上限 32 与持续目标约 26–30 同样仅用户本人拍板可改。任何数值硬门放宽、伪造测试/像素/性能通过、把未通过里程碑写成通过、把 `windowValid=false` 写成正式门达标、提交 token/私钥或向 `Fzcpp/audit` 强推均不可由本条授权推翻，永远属于红线。
+- **关联**：ADR-023、ADR-027、ADR-028、ADR-030、ADR-032、ADR-033、ADR-034、ADR-035；[`../AGENTS.md`](../AGENTS.md) §1/§1A/§1B/§7；[`12-WORKFLOW-PR-FLOW.md`](12-WORKFLOW-PR-FLOW.md) §10（§10.2 并发、§10.4 模型）；[`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)；[`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) §3/§4 与 H5。
+- **证据标签汇总**：用户 2027-01-01「后台Agent统一用 Unsee 的 kimi-k3.2-flash，继续优化」指令与 spawn reviewer 显式传 model 要求标【用户裁决】；当前 harness 子代理候选模型列表含精确别名 `Unsee/kimi-k3.2-flash` 为任务下发方确认的候选列表事实，标【运行观测】（本任务为纯文档任务，未自行调用 `tower.spawn` 实测）；本 ADR 的修订关系、并发硬上限 32 与日常集成拓扑为本文与 `AGENTS.md` 文本规则记录【代码实证】；M1/M2/M3/L3/L4 正式验收状态仍为【未证实待验】（未通过/未验），在正式实测前不得宣称通过。
