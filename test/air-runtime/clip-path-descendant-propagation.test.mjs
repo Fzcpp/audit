@@ -83,6 +83,9 @@ function buildPlan(fixture, baked, core = V5_CORE) {
   try {
     const res = facade.resolveTree(fixture.root, { viewport: VP });
     assert.equal(res.nodeErrors.length, 0, 'kernel resolve produced no node errors');
+    const pseudoElements = typeof fixture.pseudoElements === 'function'
+      ? fixture.pseudoElements(facade, res)
+      : fixture.pseudoElements;
     const adapter = createRenderPlanCoreAdapter(core);
     try {
       const out = adapter.buildPlan({
@@ -90,9 +93,12 @@ function buildPlan(fixture, baked, core = V5_CORE) {
         layoutOf: (node) => fixture.boxes.get(node) || null,
         viewport: VP,
         styleOf: () => null,
-        styleRecordV2Of: (node) => res.stylesV2.get(node) || null,
+        styleRecordV2Of: (node, pseudo) => (pseudo === undefined || pseudo === null
+          ? (res.stylesV2.get(node) || null)
+          : (facade.getStyleRecordV2(node, pseudo) || null)),
         styleRecordV2SideTables: res.sideTablesV2,
         textRunsProvider: fixture.textRunsProvider,
+        pseudoElements,
       });
       return { out, res };
     } finally {
@@ -343,6 +349,154 @@ const TEXT_PROVIDER = () => ({
       { rect: [30, 20, 10, 12], uvs: [0.5, 0, 1, 0.5], color: [1, 1, 1, 1], textureRef: 2 },
     ],
   }],
+});
+
+// ---------------------------------------------------------------------------
+// 6. Pseudo descendant with its own clip-path under a clipped parent fails
+//    closed (M307 review P1-1, repro A)
+// ---------------------------------------------------------------------------
+
+test('M307 fail-closed: clipped parent whose ::before carries its own clip-path is rejected', () => {
+  nextNodeId = 1;
+  const root = el('div', 'root');
+  const parent = el('div', 'parent');
+  root.childNodes.push(parent);
+  parent.parentNode = root;
+
+  const rules = [
+    '.root { width: 300px; height: 200px; }',
+    '.parent { width: 100px; height: 80px; background-color: rgb(17, 17, 17); clip-path: polygon(0 0, 100% 0, 0 100%); }',
+    '.parent::before { content: ""; display: block; width: 60px; height: 60px; background-color: rgb(255, 0, 0); clip-path: polygon(0 0, 100% 0, 0 100%); }',
+  ];
+  const boxes = new Map([
+    [root, { x: 0, y: 0, width: 300, height: 200 }],
+    [parent, { x: 0, y: 0, width: 100, height: 80 }],
+  ]);
+  const fixture = {
+    root,
+    boxes,
+    pseudoElements: [
+      { originNode: parent, pseudo: '::before', layoutBox: { x: 180, y: 120, width: 60, height: 60 }, content: '""', order: 0 },
+    ],
+  };
+  const baked = bakeCssTextsToPrecompiledTable(rules);
+  assert.throws(
+    () => buildPlan(fixture, baked),
+    (err) => {
+      assert.ok(err instanceof RenderPlanCoreError, `expected RenderPlanCoreError, got ${err && err.name}`);
+      assert.equal(err.code, RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE);
+      assert.equal(err.feature, 'clip-path-descendants');
+      assert.equal(err.clippedNodeId, parent.nodeId);
+      assert.equal(err.descendantNodeId, parent.nodeId);
+      assert.equal(err.descendantKind, 'pseudo');
+      return true;
+    },
+    'clipped pseudo descendant with its own clip-path must fail closed',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 7. Pseudo-only paint under a clipped descendant carrying its own clip-path
+//    fails closed (M307 review P1-1, repro F)
+// ---------------------------------------------------------------------------
+
+test('M307 fail-closed: clipped descendant whose only paint is an unclipped ::before is rejected', () => {
+  nextNodeId = 1;
+  const root = el('div', 'root');
+  const parent = el('div', 'parent');
+  const child = el('div', 'child');
+  root.childNodes.push(parent);
+  parent.parentNode = root;
+  parent.childNodes.push(child);
+  child.parentNode = parent;
+
+  const rules = [
+    '.root { width: 300px; height: 200px; }',
+    '.parent { width: 100px; height: 80px; background-color: rgb(17, 17, 17); clip-path: polygon(0 0, 100% 0, 0 100%); }',
+    '.child { width: 50px; height: 20px; clip-path: polygon(0 0, 50% 0, 50% 100%, 0 100%); }',
+    '.child::before { content: ""; display: block; width: 60px; height: 60px; background-color: rgb(255, 0, 0); }',
+  ];
+  const boxes = new Map([
+    [root, { x: 0, y: 0, width: 300, height: 200 }],
+    [parent, { x: 0, y: 0, width: 100, height: 80 }],
+    [child, { x: 0, y: 0, width: 50, height: 20 }],
+  ]);
+  const fixture = {
+    root,
+    boxes,
+    pseudoElements: [
+      { originNode: child, pseudo: '::before', layoutBox: { x: 180, y: 120, width: 60, height: 60 }, content: '""', order: 0 },
+    ],
+  };
+  const baked = bakeCssTextsToPrecompiledTable(rules);
+  assert.throws(
+    () => buildPlan(fixture, baked),
+    (err) => {
+      assert.ok(err instanceof RenderPlanCoreError, `expected RenderPlanCoreError, got ${err && err.name}`);
+      assert.equal(err.code, RENDER_PLAN_CORE_ERROR.STAGING_UNSUPPORTED_STYLE);
+      assert.equal(err.feature, 'clip-path-descendants');
+      assert.equal(err.clippedNodeId, parent.nodeId);
+      assert.equal(err.descendantNodeId, child.nodeId);
+      assert.equal(err.descendantKind, 'element');
+      return true;
+    },
+    'pseudo-only paint under a clipped descendant must fail closed',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 8. Plain pseudo descendant without its own clip-path still renders with the
+//    ancestor clip slot (kernel inherits the ancestor shape onto pseudo items)
+// ---------------------------------------------------------------------------
+
+test('M307 kernel output: plain ::before under a clipped parent carries the ancestor clip slot', () => {
+  nextNodeId = 1;
+  const root = el('div', 'root');
+  const parent = el('div', 'parent');
+  root.childNodes.push(parent);
+  parent.parentNode = root;
+
+  const rules = [
+    '.root { width: 300px; height: 200px; }',
+    '.parent { width: 100px; height: 80px; background-color: rgb(17, 17, 17); clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%); }',
+    '.parent::before { content: ""; display: block; width: 60px; height: 60px; background-color: rgb(255, 0, 0); }',
+  ];
+  const boxes = new Map([
+    [root, { x: 0, y: 0, width: 300, height: 200 }],
+    [parent, { x: 10, y: 20, width: 100, height: 80 }],
+  ]);
+  const fixture = {
+    root,
+    boxes,
+    pseudoElements: [
+      { originNode: parent, pseudo: '::before', layoutBox: { x: 10, y: 20, width: 60, height: 60 }, content: '""', order: 0 },
+    ],
+  };
+  const baked = bakeCssTextsToPrecompiledTable(rules);
+  const { out } = buildPlan(fixture, baked);
+
+  const parentItems = itemsByNodeId(out, parent.nodeId).filter((item) => item.pseudo === undefined);
+  const pseudoItems = out.items.filter((item) => item.pseudo === '::before');
+  assert.ok(parentItems.length >= 1, 'parent paints');
+  assert.ok(pseudoItems.length >= 1, 'plain pseudo paints');
+  for (const item of pseudoItems) {
+    assert.equal(item.flags & CLIP_PATH_FLAG, CLIP_PATH_FLAG, 'plain pseudo carries the kernel clip flag');
+  }
+  assert.equal(
+    Math.round(pseudoItems[0].auxHandle),
+    Math.round(parentItems[0].auxHandle),
+    'plain pseudo shares the ancestor clip slot',
+  );
+  assert.deepEqual(
+    polygonPoints(out, pseudoItems[0]),
+    [
+      { x: 10, y: 20 },
+      { x: 110, y: 20 },
+      { x: 110, y: 100 },
+      { x: 10, y: 100 },
+    ],
+    'plain pseudo resolves to the ancestor polygon geometry',
+  );
 });
 
 test('M307 fail-closed: painting text descendant under a clipped parent is rejected', () => {

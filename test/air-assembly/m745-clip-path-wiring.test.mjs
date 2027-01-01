@@ -515,6 +515,45 @@ test('M745 parent clip-path clips plain painted descendants through the kernel c
   }
 });
 
+test('M745 pseudo descendant with its own clip-path under a clipped parent fails closed (P1-1)', async () => {
+  const { handle } = build({
+    html: '<div class="parent"></div>',
+    cssTexts: [
+      '.parent { width:100px; height:80px; background:#111; clip-path: polygon(0 0, 100% 0, 0 100%); }',
+      '.parent::before { content:""; display:block; width:60px; height:60px; margin-left:180px; margin-top:120px; background:#f00; clip-path: polygon(0 0, 100% 0, 0 100%); }',
+    ],
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const result = handle.renderFrame(10);
+    assert.equal(result.rendered, false, 'clipped pseudo descendant fails closed instead of dropping the ancestor clip');
+    assert.equal(result.feature, 'clip-path-descendants');
+    assert.equal(result.code, 'STAGING_UNSUPPORTED_STYLE');
+  } finally {
+    closeHandle(handle);
+  }
+});
+
+test('M745 pseudo-only paint under a clipped descendant carrying its own clip-path fails closed (P1-1)', async () => {
+  const { handle } = build({
+    html: '<div class="parent"><div class="child"></div></div>',
+    cssTexts: [
+      '.parent { width:100px; height:80px; background:#111; clip-path: polygon(0 0, 100% 0, 0 100%); }',
+      '.child { width:50px; height:20px; clip-path: polygon(0 0, 50% 0, 50% 100%, 0 100%); }',
+      '.child::before { content:""; display:block; width:60px; height:60px; margin-left:180px; margin-top:120px; background:#f00; }',
+    ],
+  });
+  try {
+    assert.equal((await handle.ready).ok, true);
+    const result = handle.renderFrame(10);
+    assert.equal(result.rendered, false, 'pseudo-only paint under a clipped descendant fails closed');
+    assert.equal(result.feature, 'clip-path-descendants');
+    assert.equal(result.code, 'STAGING_UNSUPPORTED_STYLE');
+  } finally {
+    closeHandle(handle);
+  }
+});
+
 test('M745 pseudo repeating-gradient strip + backdrop-filter composites after the 3D-style draw', async () => {
   const gl = createBackdropCapableGL2();
   const { handle } = build({
