@@ -2426,12 +2426,30 @@ export function createLayerCompositor(options = {}) {
     throw new RangeError(`createLayerCompositor: dpr must be a positive finite number, got ${String(options.dpr)}`);
   }
 
+  // M476: gl.getError() is a synchronous pipeline query. Polling it before and
+  // after every CSS-blend backdrop snapshot stalled the shared WebGL context on
+  // the composite hot path, so the default is a sampled check: the GL error
+  // flag is sticky until read, so an error still surfaces at the next poll.
+  // `glErrorCheck: 'strict'` (or `strictGlError: true`) restores the
+  // per-snapshot drain; `'off'` disables polling entirely.
+  const glErrorCheckOption = options.glErrorCheck !== undefined ? options.glErrorCheck : options.strictGlError;
+  const glErrorCheckMode = glErrorCheckOption === true || glErrorCheckOption === 'strict' || glErrorCheckOption === 'on'
+    ? 'strict'
+    : (glErrorCheckOption === false || glErrorCheckOption === 'off' || glErrorCheckOption === 'none' ? 'off' : 'throttled');
+  const glErrorCheckIntervalRaw = options.glErrorCheckInterval === undefined || options.glErrorCheckInterval === null
+    ? 32
+    : Number(options.glErrorCheckInterval);
+  const glErrorCheckInterval = Number.isInteger(glErrorCheckIntervalRaw) && glErrorCheckIntervalRaw > 0
+    ? glErrorCheckIntervalRaw
+    : 32;
+
   const stack = [];
   const handleEntries = new WeakMap();
   let nextGroupId = 1;
   let openedCount = 0;
   let closedCount = 0;
   let compositeDraws = 0;
+  let glErrorSnapshotCount = 0;
   let filteredGroupCount = 0;
   let skippedDraws = 0;
   let acquireCount = 0;
@@ -2783,7 +2801,14 @@ export function createLayerCompositor(options = {}) {
       let backdropFrameHeight = backdropRect[3];
       params.backdropRect = backdropRect.slice();
       params.blendId = blendId;
-      drainGlError(gl);
+      let checkSnapshotGlError = false;
+      if (glErrorCheckMode === 'strict') {
+        drainGlError(gl);
+        checkSnapshotGlError = true;
+      } else if (glErrorCheckMode === 'throttled') {
+        glErrorSnapshotCount += 1;
+        checkSnapshotGlError = glErrorSnapshotCount % glErrorCheckInterval === 0;
+      }
       let snapshotKind = null;
       try {
         if (entry.parentFramebuffer !== null && entry.parentFramebuffer !== undefined) {
@@ -2811,7 +2836,9 @@ export function createLayerCompositor(options = {}) {
               backdropRect[2], backdropRect[3],
             );
             snapshotKind = 'copyTexSubImage2D';
-            assertNoGlError(gl, `CSS blend backdrop snapshot via copyTexSubImage2D (group ${entry.groupId})`);
+            if (checkSnapshotGlError) {
+              assertNoGlError(gl, `CSS blend backdrop snapshot via copyTexSubImage2D (group ${entry.groupId})`);
+            }
             callIf(gl, 'bindTexture', textureTarget, null);
           } else {
             bindReadFramebuffer(gl, entry.parentFramebuffer);
@@ -2825,7 +2852,9 @@ export function createLayerCompositor(options = {}) {
               blitMask, blitFilter,
             );
             snapshotKind = 'blitFramebuffer';
-            assertNoGlError(gl, `CSS blend backdrop snapshot via blitFramebuffer (group ${entry.groupId})`);
+            if (checkSnapshotGlError) {
+              assertNoGlError(gl, `CSS blend backdrop snapshot via blitFramebuffer (group ${entry.groupId})`);
+            }
           }
         } else {
           // Default framebuffer parent: blit the placement region into a fresh FBO.
@@ -2855,7 +2884,9 @@ export function createLayerCompositor(options = {}) {
             blitMask, blitFilter,
           );
           snapshotKind = 'blitFramebuffer';
-          assertNoGlError(gl, `CSS blend backdrop snapshot via blitFramebuffer over the default framebuffer (group ${entry.groupId})`);
+          if (checkSnapshotGlError) {
+            assertNoGlError(gl, `CSS blend backdrop snapshot via blitFramebuffer over the default framebuffer (group ${entry.groupId})`);
+          }
         }
         if (!snapshotKind) {
           throw new Error(`drawCompositeQuad: CSS blend mode '${entry.cssBlendMode}' (group ${entry.groupId}) did not produce a backdrop snapshot`);
