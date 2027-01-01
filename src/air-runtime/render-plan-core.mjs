@@ -6246,6 +6246,19 @@ export function preparePlanInput(input, env = {}) {
     const rawLayout = readLayout(node);
     const rect = normalizeRect(rawLayout);
     if (!isTextNodeNode(node)) {
+      // Non-element DOM nodes (comment 8, doctype 10, fragment 11, CDATA 4)
+      // carry no StyleRecord v2 row and emit no paint items; walk any
+      // children with the current ancestor context instead of failing closed.
+      // Only an explicit non-element nodeType takes this path: fixtures without
+      // a numeric nodeType keep the element contract.
+      if (typeof node.nodeType === 'number' && node.nodeType !== 1) {
+        const kids = childrenOf(node);
+        for (const child of kids) {
+          const childRec = walk(child, parentRec, ancestors, false);
+          if (childRec && parentRec) parentRec.children.push(childRec.index);
+        }
+        return null;
+      }
       const rawRow = readRow(node);
       if (rawRow === null || rawRow === undefined) failStyle(nodeId, 'missing-style-record-v2');
       const styleInfo = normalizeRow(rawRow, nodeId, node);
