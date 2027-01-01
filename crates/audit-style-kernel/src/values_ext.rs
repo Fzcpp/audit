@@ -30,7 +30,7 @@ use crate::values::{
     parse_background_size, parse_clip_path, parse_font_style, parse_gradient, parse_length,
     parse_object_position, parse_shadow_list, parse_transition_shorthand, split_top_level,
     split_value_tokens, trim_ws, AnimationIteration, ClipLength, ClipShape, ClipValue, Color,
-    GradientType, LenUnit, LengthCtx,
+    GradientType, LenUnit, LengthCtx, evaluate_calc_ch, resolve_length_ch,
 };
 use crate::values_parse::abi_state;
 use crate::values_parse::{
@@ -1307,18 +1307,23 @@ fn length_unit_from_code(code: u32) -> Option<LenUnit> {
 
 /// `evaluate_calc` record: `R16_F64` (`flags` bit0 = `is_length`).
 pub fn evaluate_calc_record(text: &str, ctx: &LengthCtx) -> u32 {
+    evaluate_calc_record_ch(text, ctx, None)
+}
+
+pub fn evaluate_calc_record_ch(text: &str, ctx: &LengthCtx, ch: Option<f64>) -> u32 {
     if trim_ws(text).is_empty() {
         abi_state::set_err(VALUE_ERR_EMPTY);
         return VALUE_ERR_EMPTY;
     }
-    finish(build_evaluate_calc(text, ctx))
+    finish(build_evaluate_calc(text, ctx, ch))
 }
 
 fn build_evaluate_calc(
     text: &str,
     ctx: &LengthCtx,
+    ch: Option<f64>,
 ) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
-    let result = evaluate_calc(text, ctx).ok_or(VALUE_ERR_INVALID)?;
+    let result = evaluate_calc_ch(text, ctx, ch).ok_or(VALUE_ERR_INVALID)?;
     let mut record = vec![if result.is_length { 1u32 } else { 0u32 }, 0];
     push_f64(&mut record, result.value)?;
     Ok((record, 1, F64_STRIDE, Vec::new()))
@@ -1330,6 +1335,16 @@ pub fn resolve_length_record(
     unit_code: u32,
     value: f64,
     ctx: &LengthCtx,
+) -> u32 {
+    resolve_length_record_ch(text, unit_code, value, ctx, None)
+}
+
+pub fn resolve_length_record_ch(
+    text: &str,
+    unit_code: u32,
+    value: f64,
+    ctx: &LengthCtx,
+    ch: Option<f64>,
 ) -> u32 {
     if !value.is_finite() {
         abi_state::set_err(VALUE_ERR_LIMIT);
@@ -1346,7 +1361,7 @@ pub fn resolve_length_record(
         abi_state::set_err(VALUE_ERR_EMPTY);
         return VALUE_ERR_EMPTY;
     }
-    finish(build_resolve_length(text, unit, value, ctx))
+    finish(build_resolve_length(text, unit, value, ctx, ch))
 }
 
 fn build_resolve_length(
@@ -1354,6 +1369,7 @@ fn build_resolve_length(
     unit: LenUnit,
     value: f64,
     ctx: &LengthCtx,
+    ch: Option<f64>,
 ) -> Result<(Vec<u32>, u32, u32, Vec<u8>), u32> {
     let expression = if unit == LenUnit::Calc {
         trim_ws(text).to_string()
@@ -1365,7 +1381,7 @@ fn build_resolve_length(
         unit,
         expression,
     };
-    let px = resolve_length(&len, ctx).ok_or(VALUE_ERR_INVALID)?;
+    let px = resolve_length_ch(&len, ctx, ch).ok_or(VALUE_ERR_INVALID)?;
     let mut record = vec![1u32, 0];
     push_f64(&mut record, px)?;
     Ok((record, 1, F64_STRIDE, Vec::new()))

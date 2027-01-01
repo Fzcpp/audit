@@ -69,42 +69,31 @@ test('m847 ch falls back to numeric 0.5em of parentFontSize', () => {
   );
 });
 
-test('m847 ch measured-advance context fails closed INVALID_OPTIONS and keeps flat 0.5em fallback', () => {
-  // Kernel carrier gap: the kernel LengthCtx is scalar-only (parentFontSize,
-  // rootFontSize, viewport w+h, percentBase, safe-area insets). Measured-ch
-  // context keys have no kernel slot, so the adapter fails closed with a
-  // typed INVALID_OPTIONS error instead of silently falling back to 0.5em.
-  const rejectMeasured = (ctx) => assert.throws(
-    () => resolveLength({ value: 2, unit: 'ch' }, ctx),
+test('m847 ch measured-advance context resolves through the kernel LengthCtx and keeps flat 0.5em fallback', () => {
+  // Measured-ch context keys now resolve: the adapter probes the context
+  // (numeric scalars, callbacks invoked once, nested font/metrics) and forwards
+  // the scalar advance to the kernel LengthCtx. 2ch * 9 = 18, 2ch * 7 = 14,
+  // 2ch * 4 = 8.
+  assert.equal(resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20, chAdvancePx: 9 }), 18);
+  assert.equal(resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20, chPx: 9 }), 18);
+  assert.equal(resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20, glyphAdvancePx: 9 }), 18);
+  assert.equal(resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20, glyphAdvance: () => 7 }), 14);
+  assert.equal(resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20, chAdvance: () => 7 }), 14);
+  assert.equal(resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20, font: { chAdvancePx: 4 } }), 8);
+  assert.equal(resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20, metrics: { glyphAdvancePx: 4 } }), 8);
+  // An unusable measured-ch value (throwing callback) still fails closed typed
+  // instead of silently falling back to 0.5em.
+  assert.throws(
+    () => resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20, chAdvance: () => { throw new Error('no metrics'); } }),
     (error) => error instanceof ValueCoreAdapterError
       && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS'
       && error.reason === 'measured-ch-unsupported',
   );
-  rejectMeasured({ parentFontSize: 20, chAdvancePx: 9 });
-  rejectMeasured({ parentFontSize: 20, chPx: 9 });
-  rejectMeasured({ parentFontSize: 20, glyphAdvancePx: 9 });
-  rejectMeasured({ parentFontSize: 20, glyphAdvance: () => 7 });
-  rejectMeasured({ parentFontSize: 20, chAdvance: () => 7 });
-  rejectMeasured({ parentFontSize: 20, font: { chAdvancePx: 4 } });
-  rejectMeasured({ parentFontSize: 20, metrics: { glyphAdvancePx: 4 } });
-  rejectMeasured({ parentFontSize: 20, chAdvance: () => { throw new Error('no metrics'); } });
-  // evaluateCalc rejects the same measured-ch context keys on its options.
+  // evaluateCalc uses the same measured-ch context keys.
   const measured = { parentFontSize: 20, chAdvancePx: 9 };
-  assert.throws(
-    () => evaluateCalc('calc(2ch + 10px)', measured),
-    (error) => error instanceof ValueCoreAdapterError
-      && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS',
-  );
-  assert.throws(
-    () => evaluateCalc('clamp(10px, 2ch, 30px)', measured),
-    (error) => error instanceof ValueCoreAdapterError
-      && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS',
-  );
-  assert.throws(
-    () => resolveLength(parseLength('calc(2ch + 1px)'), measured),
-    (error) => error instanceof ValueCoreAdapterError
-      && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS',
-  );
+  assert.deepEqual(evaluateCalc('calc(2ch + 10px)', measured), { value: 28, unit: 'px' });
+  assert.deepEqual(evaluateCalc('clamp(10px, 2ch, 30px)', measured), { value: 18, unit: 'px' });
+  assert.equal(resolveLength(parseLength('calc(2ch + 1px)'), measured), 19);
   // Without measured-ch keys the documented 0.5em fallback still applies.
   assert.equal(resolveLength({ value: 2, unit: 'ch' }, { parentFontSize: 20 }), 20);
 });
@@ -363,11 +352,9 @@ test('m847 shorthandLonghands background lists all eight longhands', () => {
 // Review r1 regressions (rev-m847-80na P2-1 / P2-2).
 // ---------------------------------------------------------------------------
 
-test('m847 ch empty nested font/metrics fails closed INVALID_OPTIONS and keeps outer 0.5em fallback', () => {
-  // Kernel carrier gap: the kernel LengthCtx has no nested font/metrics or
-  // measured-advance slot, so any non-null `font`/`metrics` context key
-  // fails closed with a typed INVALID_OPTIONS error instead of silently
-  // resolving through a 0.5em fallback.
+test('m847 ch empty nested font/metrics fails closed INVALID_OPTIONS; measured nested font/metrics resolve', () => {
+  // A nested `font`/`metrics` object with NO usable measured-ch value still
+  // fails closed typed instead of silently falling back to 0.5em.
   const rejectNested = (ctx) => assert.throws(
     () => resolveLength({ value: 1, unit: 'ch' }, ctx),
     (error) => error instanceof ValueCoreAdapterError
@@ -378,9 +365,6 @@ test('m847 ch empty nested font/metrics fails closed INVALID_OPTIONS and keeps o
   rejectNested({ parentFontSize: 20, metrics: {} });
   rejectNested({ parentFontSize: 20, font: { parentFontSize: 30 } });
   rejectNested({ parentFontSize: 20, font: { chAdvance: () => { throw new Error('no metrics'); } } });
-  rejectNested({ parentFontSize: 20, font: { chAdvancePx: 4 } });
-  rejectNested({ parentFontSize: 20, metrics: { glyphAdvancePx: 4 } });
-  rejectNested({ parentFontSize: 20, font: { chAdvance: () => 7 } });
   assert.throws(
     () => evaluateCalc('calc(1ch)', { parentFontSize: 20, font: {} }),
     (error) => error instanceof ValueCoreAdapterError
@@ -391,6 +375,10 @@ test('m847 ch empty nested font/metrics fails closed INVALID_OPTIONS and keeps o
     (error) => error instanceof ValueCoreAdapterError
       && error.code === 'VALUE_CORE_ADAPTER_INVALID_OPTIONS',
   );
+  // Nested measured-ch values now resolve (1ch * 4 = 4, 1ch * 7 = 7).
+  assert.equal(resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, font: { chAdvancePx: 4 } }), 4);
+  assert.equal(resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, metrics: { glyphAdvancePx: 4 } }), 4);
+  assert.equal(resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20, font: { chAdvance: () => 7 } }), 7);
   // The flat outer parentFontSize 0.5em fallback still applies (1ch @ 20px = 10).
   assert.equal(resolveLength({ value: 1, unit: 'ch' }, { parentFontSize: 20 }), 10);
   assert.deepEqual(evaluateCalc('calc(1ch)', { parentFontSize: 20 }), { value: 10, unit: 'px' });

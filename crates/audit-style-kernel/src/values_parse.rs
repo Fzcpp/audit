@@ -26,7 +26,7 @@ use crate::contract::{
     FILTER_KIND_SATURATE, FILTER_KIND_SEPIA, FILTER_KIND_URL,
 };
 use crate::values::{
-    parse_color, parse_filter_list, parse_length, parse_transform, trim_ws, Color, FilterStep,
+    parse_color, parse_filter_list_ch, parse_length, parse_transform, trim_ws, Color, FilterStep,
     LenUnit, LengthCtx, TransformOutcome,
 };
 
@@ -201,6 +201,15 @@ pub fn parse_color_record(text: &str, current: Option<Color>) -> u32 {
 /// not applicable to the step kind are `0` (`0.0`); `url()` strings are
 /// copied into the thread-local text buffer.
 pub fn parse_filter_list_record(text: &str, current: Color, ctx: &LengthCtx) -> u32 {
+    parse_filter_list_record_ch(text, current, ctx, None)
+}
+
+pub fn parse_filter_list_record_ch(
+    text: &str,
+    current: Color,
+    ctx: &LengthCtx,
+    ch: Option<f64>,
+) -> u32 {
     if trim_ws(text).is_empty() {
         abi_state::set_err(VALUE_ERR_EMPTY);
         return VALUE_ERR_EMPTY;
@@ -213,7 +222,7 @@ pub fn parse_filter_list_record(text: &str, current: Color, ctx: &LengthCtx) -> 
         abi_state::set_err(VALUE_ERR_INVALID);
         return VALUE_ERR_INVALID;
     }
-    let steps = match parse_filter_list(text, current, ctx) {
+    let steps = match parse_filter_list_ch(text, current, ctx, ch) {
         Some(steps) => steps,
         None => {
             abi_state::set_err(VALUE_ERR_INVALID);

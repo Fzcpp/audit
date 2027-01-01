@@ -238,10 +238,10 @@ test('m925 ch resolves through the 0.5em fallback; measured-ch context keys fail
   assert.deepEqual(parseFilterList('drop-shadow(2ch 1ch)'), [{
     type: 'drop-shadow', offsetX: 16, offsetY: 8, blur: 0, color: { r: 0, g: 0, b: 0, a: 1 },
   }]);
-  // Kernel contract: the kernel LengthCtx has no measured-ch advance field.
-  // Every measured-ch spelling fails closed with typed INVALID_OPTIONS
-  // (never silently resolving against the wrong base) — pinned in
-  // test/air-style/value-core-kernel-ext-valabi.test.mjs.
+  // Measured-ch keys now resolve through the kernel LengthCtx (the adapter
+  // invokes JS callbacks and forwards a scalar advance); each spelling yields
+  // `2 * 9 = 18`. A context that supplies an unusable measured-ch value (e.g.
+  // a throwing callback) still fails closed with typed INVALID_OPTIONS.
   for (const [label, ctx] of [
     ['chAdvancePx', { parentFontSize: 20, chAdvancePx: 9 }],
     ['chPx', { parentFontSize: 20, chPx: 9 }],
@@ -252,38 +252,36 @@ test('m925 ch resolves through the 0.5em fallback; measured-ch context keys fail
     ['chAdvance fn', { parentFontSize: 20, chAdvance: () => 7 }],
     ['glyphAdvance fn', { parentFontSize: 20, glyphAdvance: () => 7 }],
     ['characterAdvance fn', { parentFontSize: 20, characterAdvance: () => 7 }],
-    ['font', { parentFontSize: 20, font: { chAdvancePx: 4 } }],
-    ['metrics', { parentFontSize: 20, metrics: { glyphAdvancePx: 4 } }],
   ]) {
-    assertAdapterError(
-      () => resolveLength(len, ctx),
-      VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-      `resolveLength measured-ch ${label}`,
-    );
+    const expected = label.endsWith(' fn') ? 14 : 18;
+    assert.equal(resolveLength(len, ctx), expected, `resolveLength measured-ch ${label}`);
   }
-  assertAdapterError(
-    () => evaluateCalc('calc(2ch)', { parentFontSize: 20, chAdvancePx: 9 }),
-    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-    'evaluateCalc measured-ch chAdvancePx',
+  assert.equal(resolveLength(len, { parentFontSize: 20, font: { chAdvancePx: 4 } }), 8);
+  assert.equal(resolveLength(len, { parentFontSize: 20, metrics: { glyphAdvancePx: 4 } }), 8);
+  assert.deepEqual(
+    evaluateCalc('calc(2ch)', { parentFontSize: 20, chAdvancePx: 9 }),
+    { value: 18, unit: 'px' },
   );
-  // Filter lengthCtx ignores keys outside the kernel LengthCtx fields
-  // (parentFontSize/rootFontSize/viewport), so a measured-ch key there
-  // cannot influence resolution: `2ch` still resolves via the 0.5em fallback
-  // (2 * 0.5 * 20 = 20), never via the supplied advance (2 * 9 = 18).
+  // A measured-ch key whose value is unusable (throwing callback) still fails
+  // closed typed instead of silently falling back to 0.5em.
+  assertAdapterError(
+    () => resolveLength(len, { parentFontSize: 20, chAdvance: () => { throw new Error('no metrics'); } }),
+    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+    'resolveLength throwing chAdvance callback',
+  );
+  // Filter lengthCtx forwards the measured advance too (2 * 9 = 18, 1 * 9 = 9).
   assert.deepEqual(
     parseFilterList('drop-shadow(2ch 1ch)', { lengthCtx: { chAdvancePx: 9, parentFontSize: 20 } }),
     [{
-      type: 'drop-shadow', offsetX: 20, offsetY: 10, blur: 0, color: { r: 0, g: 0, b: 0, a: 1 },
+      type: 'drop-shadow', offsetX: 18, offsetY: 9, blur: 0, color: { r: 0, g: 0, b: 0, a: 1 },
     }],
   );
 });
 
-// CSS measured-advance expectations that the retired JS ch resolver honored.
-// The kernel LengthCtx has no measured-ch advance field, so these contexts
-// fail closed with typed INVALID_OPTIONS today; kept as failing todos.
-test('m925 ch resolution uses measured advance when a context supplies one (P2-3)', {
-  todo: 'kernel LengthCtx has no measured-ch advance field — .tower/comms/findings/20270101-wk-valt-182-52103-improve-value-kernel-gaps-writing-mode-aware-logical-mapping-measure.md',
-}, () => {
+// CSS measured-advance expectations: the adapter resolves measured-ch keys
+// (numeric scalars, this-bound callbacks, nested font/metrics) to a scalar and
+// forwards it to the kernel LengthCtx.
+test('m925 ch resolution uses measured advance when a context supplies one (P2-3)', () => {
   const len = parseLength('2ch');
   assert.equal(resolveLength(len, { parentFontSize: 20, chAdvancePx: 9 }), 18);
   assert.equal(resolveLength(len, { parentFontSize: 20, glyphAdvance: () => 7 }), 14);
@@ -561,31 +559,23 @@ test('m925 non-string and malformed inputs fail closed with typed errors or null
 
 test('m925 chAdvance/glyphAdvance receiver bindings fail closed typed (round-2 P2-1)', () => {
   const len = parseLength('2ch');
-  // The retired JS resolver probed `this`-bound chAdvance/glyphAdvance
-  // callbacks on ctx/font/metrics. The kernel LengthCtx is scalar-only and
-  // rejects those keys with typed INVALID_OPTIONS, so the callback receiver
-  // hazard cannot arise; each spelling is pinned as fail-closed here.
+  // The adapter invokes `this`-bound chAdvance/glyphAdvance callbacks with
+  // the owning object as receiver, so the receiver binding resolves against
+  // that object's parentFontSize (20 * 0.6 = 12 -> 2ch = 24).
   const direct = {
     parentFontSize: 20,
     chAdvance() { return this.parentFontSize * 0.6; },
   };
-  assertAdapterError(
-    () => resolveLength(len, direct),
-    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-    'top-level chAdvance',
-  );
-  assertAdapterError(
-    () => evaluateCalc('calc(2ch)', direct),
-    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+  assert.equal(resolveLength(len, direct), 24, 'top-level chAdvance');
+  assert.deepEqual(
+    evaluateCalc('calc(2ch)', direct),
+    { value: 24, unit: 'px' },
     'evaluateCalc top-level chAdvance',
   );
-  // Filter lengthCtx ignores unknown keys (the kernel filter LengthCtx is
-  // parentFontSize/rootFontSize/viewport only), so the callback is never
-  // invoked and `2ch` resolves via the 0.5em fallback (2 * 0.5 * 20 = 20).
   assert.deepEqual(
     parseFilterList('drop-shadow(2ch 1ch)', { lengthCtx: direct }),
     [{
-      type: 'drop-shadow', offsetX: 20, offsetY: 10, blur: 0, color: { r: 0, g: 0, b: 0, a: 1 },
+      type: 'drop-shadow', offsetX: 24, offsetY: 12, blur: 0, color: { r: 0, g: 0, b: 0, a: 1 },
     }],
   );
 
@@ -597,11 +587,7 @@ test('m925 chAdvance/glyphAdvance receiver bindings fail closed typed (round-2 P
       chAdvance() { return this.parentFontSize * 0.6; },
     },
   };
-  assertAdapterError(
-    () => resolveLength(len, nestedFont),
-    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-    'nested font.chAdvance',
-  );
+  assert.equal(resolveLength(len, nestedFont), 24, 'nested font.chAdvance');
 
   const nestedMetrics = {
     parentFontSize: 16,
@@ -610,14 +596,10 @@ test('m925 chAdvance/glyphAdvance receiver bindings fail closed typed (round-2 P
       glyphAdvance() { return this.parentFontSize * 0.6; },
     },
   };
-  assertAdapterError(
-    () => resolveLength(len, nestedMetrics),
-    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
-    'nested metrics.glyphAdvance',
-  );
-  assertAdapterError(
-    () => evaluateCalc('calc(2ch)', nestedMetrics),
-    VALUE_CORE_ADAPTER_ERROR.INVALID_OPTIONS,
+  assert.equal(resolveLength(len, nestedMetrics), 24, 'nested metrics.glyphAdvance');
+  assert.deepEqual(
+    evaluateCalc('calc(2ch)', nestedMetrics),
+    { value: 24, unit: 'px' },
     'evaluateCalc nested metrics.glyphAdvance',
   );
 });
@@ -788,13 +770,10 @@ test('m925 literal env() and calc(env()) filter lengths resolve identically with
   assert.equal(parseFilterList('blur(calc(env(unknown-inset)))', opts), null);
 });
 
-// CSS spec expectations for filter env() safe-area insets (47/34/21) that the
-// retired JS parser honored. air_style_value_parse_filter takes no safe-area
-// inset args, so the kernel resolves these to 0px today; kept as failing
-// todos until the filter ABI carries the insets.
-test('m925 filter env() honors viewport safe-area insets on notched viewports (round-2 P2-3)', {
-  todo: 'air_style_value_parse_filter ignores viewport safeAreaInsets in filter env() — .tower/comms/findings/20270101-wk-valt-183-52103-bug-parsefilterlist-kernel-path-ignores-safe-area-insets-env-in.md',
-}, () => {
+// CSS spec expectations for filter env() safe-area insets (47/34/21): the
+// adapter stages the four insets in the values-ABI input tail and the kernel
+// parse_filter builds LengthCtx with `.with_safe_area`.
+test('m925 filter env() honors viewport safe-area insets on notched viewports (round-2 P2-3)', () => {
   const vpWithInsets = { width: 1000, height: 800, safeAreaInsets: { top: 47, bottom: 34 } };
   const opts = { lengthCtx: { viewport: vpWithInsets } };
   const literalBlur = parseFilterList('blur(env(safe-area-inset-top))', opts);
