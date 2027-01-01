@@ -1419,6 +1419,29 @@ function u32Word(value, label) {
  * node descriptor objects `{ nodeId, styleRow, pseudo, parent, childStart,
  * childCount }` or prebuilt flat u32 words.
  */
+const NODE_ROW_FIELDS = Object.freeze([
+  Object.freeze({ key: 'parent', signed: true, fallback: -1 }),
+  Object.freeze({ key: 'childStart', signed: false, fallback: 0 }),
+  Object.freeze({ key: 'childCount', signed: false, fallback: 0 }),
+  Object.freeze({ key: 'nodeId', signed: true, fallback: 0 }),
+  Object.freeze({ key: 'styleRow', signed: false, fallback: 0 }),
+]);
+
+function nodeRowWord(value, index, field) {
+  const n = Number(value);
+  const min = field.signed ? MIN_I32 : 0;
+  const max = field.signed ? MAX_I32 : MAX_U32;
+  if (!Number.isInteger(n) || n < min || n > max) {
+    const label = `node row ${index} ${field.key}`;
+    throw adapterError(
+      `anim-kernel: ${label} must be a${field.signed ? 'n i32' : ' u32'} integer, got ${describeValue(value)}`,
+      ANIM_KERNEL_ERROR.INVALID_TREE,
+      { namespace: ANIM_KERNEL_NAMESPACE, label },
+    );
+  }
+  return n >>> 0;
+}
+
 export function packNodeRows(nodes) {
   if (nodes === undefined || nodes === null) return new Uint32Array(0);
   if (nodes instanceof Uint32Array) {
@@ -1449,18 +1472,12 @@ export function packNodeRows(nodes) {
       );
     }
     const base = i * ANIM_KERNEL_NODE_STRIDE_WORDS;
-    const parent = readProp(node, 'parent').value;
-    const childStart = readProp(node, 'childStart').value;
-    const childCount = readProp(node, 'childCount').value;
-    const nodeId = readProp(node, 'nodeId').value;
-    const styleRow = readProp(node, 'styleRow').value;
-    const pseudo = readProp(node, 'pseudo').value;
-    out[base] = int32Word(parent === undefined ? -1 : parent, `node row ${i} parent`);
-    out[base + 1] = u32Word(childStart === undefined ? 0 : childStart, `node row ${i} childStart`);
-    out[base + 2] = u32Word(childCount === undefined ? 0 : childCount, `node row ${i} childCount`);
-    out[base + 3] = int32Word(nodeId === undefined ? 0 : nodeId, `node row ${i} nodeId`);
-    out[base + 4] = u32Word(styleRow === undefined ? 0 : styleRow, `node row ${i} styleRow`);
-    out[base + 5] = pseudoCodeOf(pseudo) >>> 0;
+    for (let f = 0; f < NODE_ROW_FIELDS.length; f += 1) {
+      const field = NODE_ROW_FIELDS[f];
+      const raw = readProp(node, field.key).value;
+      out[base + f] = nodeRowWord(raw === undefined ? field.fallback : raw, i, field);
+    }
+    out[base + 5] = pseudoCodeOf(readProp(node, 'pseudo').value) >>> 0;
     out[base + 6] = 0;
     out[base + 7] = 0;
   }
@@ -2632,10 +2649,9 @@ function createSessionObject(binding, animV2Supported = false) {
         const rowWordCount = count * STYLE_RECORD_V2_STRIDE_WORDS;
         if (count > 0) {
           checkRange(buffer, stylesPtrOut, rowWordCount * 4, 'air_anim_styles_ptr');
-          const flat = new Uint32Array(buffer, stylesPtrOut, rowWordCount).slice();
-          rows = [];
+          const rowStride = STYLE_RECORD_V2_STRIDE_WORDS;
           for (let i = 0; i < count; i += 1) {
-            rows.push(flat.slice(i * STYLE_RECORD_V2_STRIDE_WORDS, (i + 1) * STYLE_RECORD_V2_STRIDE_WORDS));
+            rows.push(new Uint32Array(buffer, stylesPtrOut + i * rowStride * 4, rowStride).slice());
           }
         }
         if (wantsMetadata) {
