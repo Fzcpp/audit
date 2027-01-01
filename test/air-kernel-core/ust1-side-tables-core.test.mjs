@@ -99,8 +99,8 @@ import {
   StyleKernelError,
   decodeSideTables,
   decodeUst1SideTables,
-  encodeTree,
-} from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+} from '../../src/air-contracts/style-side-tables-kernel-codec.mjs';
+import { encodeTreeV2 } from '../../src/air-style/kernel-tree-encode.mjs';
 import {
   STYLE_CORE_ADAPTER_ERROR,
   StyleCoreAdapterError,
@@ -268,8 +268,8 @@ function gridTree() {
 }
 
 const RULES_BYTES = rulesToApr1(RULES);
-const TREE_BYTES = encodeTree(corpusTree(), { viewport: VIEWPORT });
-const GRID_TREE_BYTES = encodeTree(gridTree(), { viewport: VIEWPORT });
+const TREE_BYTES = encodeTreeV2(corpusTree(), { viewport: VIEWPORT });
+const GRID_TREE_BYTES = encodeTreeV2(gridTree(), { viewport: VIEWPORT });
 
 function instantiateCore() {
   const module = new WebAssembly.Module(CORE_BYTES);
@@ -1341,7 +1341,7 @@ test('KT15/M68 T2.4 style adapter session lifecycle and node errors fail closed'
   ]);
   const badRoot = elNode(1, 'bad', null);
   badRoot.childNodes.push(elNode(2, 'ok', badRoot));
-  const badTree = encodeTree(badRoot, { viewport: VIEWPORT });
+  const badTree = encodeTreeV2(badRoot, { viewport: VIEWPORT });
   const fresh = createStyleCoreAdapter({ core: ex });
   expectAdapterError(
     () => fresh.resolve({ rules: badRules, tree: badTree }),
@@ -1579,9 +1579,10 @@ test('KT15/M68 T2.7 style-side-tables-core accessors, determinism and module hyg
   const pureModules = [
     '../../src/air-style/style-core-adapter.mjs',
     '../../src/air-style/value-core-adapter.mjs',
-    '../../src/air-kernel-bridge/style-kernel-bridge.mjs',
+    '../../src/air-contracts/style-side-tables-kernel-codec.mjs',
     '../../src/air-contracts/ust1-codec.mjs',
     '../../src/air-contracts/style-side-tables-core.mjs',
+    '../../src/air-style/kernel-tree-encode.mjs',
   ];
   for (const relative of pureModules) {
     const source = readFileSync(new URL(relative, import.meta.url), 'utf8');
