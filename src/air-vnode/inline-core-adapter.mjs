@@ -86,13 +86,39 @@ const ENTRY_STRIDE_U32 = 8;
 const ENTRY_FLAG_IMPORTANT = 1;
 const ENTRY_FLAG_CUSTOM = 2;
 const INLINE_STYLE_PARSE_CACHE_LIMIT = 512;
-const inlineStyleParseCache = new Map();
+const parseCachesByBinding = new WeakMap();
+
+function parseCacheFor(bindingExports) {
+  let cache = parseCachesByBinding.get(bindingExports);
+  if (cache === undefined) {
+    cache = new Map();
+    parseCachesByBinding.set(bindingExports, cache);
+  }
+  return cache;
+}
 
 function cloneInlineStyleEntries(entries) {
-  const out = new Array(entries.length);
-  for (let i = 0; i < entries.length; i++) {
+  const len = entries.length;
+  const out = new Array(len);
+  for (let i = 0; i < len; i++) {
     const item = entries[i];
-    out[i] = Array.isArray(item) ? item.slice() : item && typeof item === 'object' ? { ...item } : item;
+    if (Array.isArray(item)) {
+      const n = item.length;
+      if (n === 3) {
+        out[i] = [item[0], item[1], item[2]];
+      } else {
+        const copy = new Array(n);
+        for (let k = 0; k < n; k++) copy[k] = item[k];
+        out[i] = copy;
+      }
+    } else if (item && typeof item === 'object') {
+      const copy = {};
+      const keys = Object.keys(item);
+      for (let k = 0; k < keys.length; k++) copy[keys[k]] = item[keys[k]];
+      out[i] = copy;
+    } else {
+      out[i] = item;
+    }
   }
   return out;
 }
@@ -155,54 +181,129 @@ function malformedOutput(message, details) {
   );
 }
 
-/** Pure-JS strict UTF-8 encoder (lone surrogates fail closed as INVALID_UTF8). */
-function encodeUtf8Strict(str, operation) {
-  const out = [];
-  for (let i = 0; i < str.length; i++) {
+/**
+ * Shared scratch staging window: hot calls encode 1..3 UTF-8 strings straight
+ * into this reusable buffer (no per-call number arrays or Uint8Array blobs),
+ * then copy the packed window into the wasm Style slot in one memmove.
+ */
+const INLINE_SCRATCH_RETAIN_LIMIT = 65536;
+const MAX_ENCODED_SPANS = 4;
+let inlineEncodeScratch = new Uint8Array(512);
+const encodedSpanOffsets = new Uint32Array(MAX_ENCODED_SPANS);
+const encodedSpanLengths = new Uint32Array(MAX_ENCODED_SPANS);
+let encodedWindow = null;
+let encodedWindowBytes = 0;
+
+function scratchForBytes(minBytes) {
+  if (minBytes <= inlineEncodeScratch.length) return inlineEncodeScratch;
+  if (minBytes > INLINE_SCRATCH_RETAIN_LIMIT) return new Uint8Array(minBytes);
+  let cap = inlineEncodeScratch.length;
+  while (cap < minBytes) cap <<= 1;
+  if (cap > INLINE_SCRATCH_RETAIN_LIMIT) cap = INLINE_SCRATCH_RETAIN_LIMIT;
+  inlineEncodeScratch = new Uint8Array(cap);
+  return inlineEncodeScratch;
+}
+
+/** Pure-JS strict UTF-8 encode of one string (lone surrogates fail closed as INVALID_UTF8). */
+function encodeIntoScratch(buf, pos, str, operation) {
+  const len = str.length;
+  for (let i = 0; i < len; i++) {
     let cp = str.charCodeAt(i);
+    if (cp < 0x80) {
+      buf[pos++] = cp;
+      continue;
+    }
+    if (cp < 0x800) {
+      buf[pos++] = 0xc0 | (cp >> 6);
+      buf[pos++] = 0x80 | (cp & 0x3f);
+      continue;
+    }
     if (cp >= 0xd800 && cp <= 0xdbff) {
-      if (i + 1 < str.length) {
+      if (i + 1 < len) {
         const lo = str.charCodeAt(i + 1);
         if (lo >= 0xdc00 && lo <= 0xdfff) {
           cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
           i++;
-        } else {
-          throw new InlineCoreAdapterError(
-            INLINE_CORE_ADAPTER_ERROR.INVALID_UTF8,
-            'input contains an unpaired UTF-16 high surrogate',
-            { operation },
-          );
+          buf[pos++] = 0xf0 | (cp >> 18);
+          buf[pos++] = 0x80 | ((cp >> 12) & 0x3f);
+          buf[pos++] = 0x80 | ((cp >> 6) & 0x3f);
+          buf[pos++] = 0x80 | (cp & 0x3f);
+          continue;
         }
-      } else {
         throw new InlineCoreAdapterError(
           INLINE_CORE_ADAPTER_ERROR.INVALID_UTF8,
-          'input ends with an unpaired UTF-16 high surrogate',
+          'input contains an unpaired UTF-16 high surrogate',
           { operation },
         );
       }
-    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+      throw new InlineCoreAdapterError(
+        INLINE_CORE_ADAPTER_ERROR.INVALID_UTF8,
+        'input ends with an unpaired UTF-16 high surrogate',
+        { operation },
+      );
+    }
+    if (cp >= 0xdc00 && cp <= 0xdfff) {
       throw new InlineCoreAdapterError(
         INLINE_CORE_ADAPTER_ERROR.INVALID_UTF8,
         'input contains an unpaired UTF-16 low surrogate',
         { operation },
       );
     }
-    if (cp < 0x80) {
-      out.push(cp);
-    } else if (cp < 0x800) {
-      out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
-    } else if (cp < 0x10000) {
-      out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
-    } else {
-      out.push(
-        0xf0 | (cp >> 18),
-        0x80 | ((cp >> 12) & 0x3f),
-        0x80 | ((cp >> 6) & 0x3f),
-        0x80 | (cp & 0x3f),
-      );
-    }
+    buf[pos++] = 0xe0 | (cp >> 12);
+    buf[pos++] = 0x80 | ((cp >> 6) & 0x3f);
+    buf[pos++] = 0x80 | (cp & 0x3f);
   }
-  return new Uint8Array(out);
+  return pos;
+}
+
+/**
+ * Pack 1..3 strings into the shared scratch window with 4-byte aligned spans,
+ * recording offsets/lengths in module arrays (no per-call containers).
+ */
+function encodeSpans(s0, s1, s2, count, operation) {
+  let bound = s0.length * 3 + 4;
+  if (count > 1) bound += s1.length * 3 + 4;
+  if (count > 2) bound += s2.length * 3 + 4;
+  const buf = scratchForBytes(bound);
+  let pos = encodeIntoScratch(buf, 0, s0, operation);
+  encodedSpanOffsets[0] = 0;
+  encodedSpanLengths[0] = pos;
+  pos = (pos + 3) & ~3;
+  if (count > 1) {
+    const off = pos;
+    pos = encodeIntoScratch(buf, pos, s1, operation);
+    encodedSpanOffsets[1] = off;
+    encodedSpanLengths[1] = pos - off;
+    pos = (pos + 3) & ~3;
+  }
+  if (count > 2) {
+    const off = pos;
+    pos = encodeIntoScratch(buf, pos, s2, operation);
+    encodedSpanOffsets[2] = off;
+    encodedSpanLengths[2] = pos - off;
+    pos = (pos + 3) & ~3;
+  }
+  encodedWindow = buf;
+  encodedWindowBytes = pos;
+}
+
+const asciiDecodeChunk = new Uint16Array(256);
+
+function decodeAsciiRun(bytes, start, end) {
+  const len = end - start;
+  if (len === 1) return String.fromCharCode(bytes[start]);
+  if (len === 2) return String.fromCharCode(bytes[start], bytes[start + 1]);
+  if (len === 3) return String.fromCharCode(bytes[start], bytes[start + 1], bytes[start + 2]);
+  let out = '';
+  let i = start;
+  while (i < end) {
+    let n = end - i;
+    if (n > asciiDecodeChunk.length) n = asciiDecodeChunk.length;
+    for (let k = 0; k < n; k++) asciiDecodeChunk[k] = bytes[i + k];
+    i += n;
+    out += String.fromCharCode.apply(null, asciiDecodeChunk.subarray(0, n));
+  }
+  return out;
 }
 
 /** Pure-JS strict UTF-8 decoder over a byte range (invalid bytes fail closed). */
@@ -210,11 +311,17 @@ function decodeUtf8Range(bytes, start, end, operation) {
   let out = '';
   let i = start;
   while (i < end) {
-    const b0 = bytes[i++];
+    let b0 = bytes[i];
     if (b0 < 0x80) {
-      out += String.fromCharCode(b0);
-      continue;
+      const runStart = i;
+      do {
+        i++;
+      } while (i < end && bytes[i] < 0x80);
+      out += decodeAsciiRun(bytes, runStart, i);
+      if (i >= end) break;
+      b0 = bytes[i];
     }
+    i++;
     let cp;
     let need;
     let min;
@@ -285,24 +392,23 @@ function createAdapterInstance(exports, memory) {
     return buf;
   };
 
+  const spanPtrs = new Uint32Array(MAX_ENCODED_SPANS);
+  const spanLens = new Uint32Array(MAX_ENCODED_SPANS);
+
   /**
-   * Stage pre-encoded UTF-8 blobs in one Style-slot window (each span 4-byte
-   * aligned). Returns `{ ptr, len }` spans; empty blobs report `{0, 0}`.
-   * Re-reads `memory.buffer` after `air_style_input_ensure` (memory.grow
-   * detaches older views).
+   * Publish the packed scratch window (1..3 spans, each 4-byte aligned) into
+   * the shared Style slot via `air_style_input_ensure`; empty strings report
+   * `{ ptr: 0, len: 0 }` in `spanPtrs`/`spanLens`. Re-reads `memory.buffer`
+   * after ensure (memory.grow detaches older views).
    */
-  const stageEncoded = (encodedList, operation) => {
-    let total = 0;
-    const offsets = new Array(encodedList.length);
-    for (let i = 0; i < encodedList.length; i++) {
-      offsets[i] = total;
-      total += encodedList[i].length;
-      total = (total + 3) & ~3;
-    }
-    const spans = new Array(encodedList.length);
+  const stageEncoded = (count, operation) => {
+    const total = encodedWindowBytes;
     if (total === 0) {
-      for (let i = 0; i < encodedList.length; i++) spans[i] = { ptr: 0, len: 0 };
-      return spans;
+      for (let i = 0; i < count; i++) {
+        spanPtrs[i] = 0;
+        spanLens[i] = 0;
+      }
+      return;
     }
     const base = exports.air_style_input_ensure(total) >>> 0;
     if (base === 0) {
@@ -320,17 +426,17 @@ function createAdapterInstance(exports, memory) {
         { operation, base, bytes: total },
       );
     }
-    const view = new Uint8Array(buf, base, total);
-    for (let i = 0; i < encodedList.length; i++) {
-      const blob = encodedList[i];
-      if (blob.length === 0) {
-        spans[i] = { ptr: 0, len: 0 };
-        continue;
+    new Uint8Array(buf, base, total).set(encodedWindow.subarray(0, total));
+    for (let i = 0; i < count; i++) {
+      const len = encodedSpanLengths[i];
+      if (len === 0) {
+        spanPtrs[i] = 0;
+        spanLens[i] = 0;
+      } else {
+        spanPtrs[i] = base + encodedSpanOffsets[i];
+        spanLens[i] = len;
       }
-      view.set(blob, offsets[i]);
-      spans[i] = { ptr: base + offsets[i], len: blob.length };
     }
-    return spans;
   };
 
   /** Decode the kernel entry records + string pool into fresh JS triples. */
@@ -387,19 +493,18 @@ function createAdapterInstance(exports, memory) {
       });
     }
     const view = new DataView(buf, ptr, recordBytes);
-    const pool = new Uint8Array(buf, poolPtr, poolLen).slice();
+    const pool = new Uint8Array(buf, poolPtr, poolLen);
     const out = new Array(count);
-    for (let i = 0; i < count; i++) {
-      const base = i * stride * 4;
-      const word = (k) => view.getUint32(base + k * 4, true);
-      const nameOff = word(0);
-      const nameLen = word(1);
-      const valueOff = word(2);
-      const valueLen = word(3);
-      const prioOff = word(4);
-      const prioLen = word(5);
-      const flags = word(6);
-      const reserved = word(7);
+    const recordStride = stride * 4;
+    for (let i = 0, base = 0; i < count; i++, base += recordStride) {
+      const nameOff = view.getUint32(base, true);
+      const nameLen = view.getUint32(base + 4, true);
+      const valueOff = view.getUint32(base + 8, true);
+      const valueLen = view.getUint32(base + 12, true);
+      const prioOff = view.getUint32(base + 16, true);
+      const prioLen = view.getUint32(base + 20, true);
+      const flags = view.getUint32(base + 24, true);
+      const reserved = view.getUint32(base + 28, true);
       if (reserved !== 0) {
         throw malformedOutput('inline entry reserved word is non-zero', { operation, entryIndex: i });
       }
@@ -473,8 +578,7 @@ function createAdapterInstance(exports, memory) {
         resultLen: len,
       });
     }
-    const bytes = new Uint8Array(buf, ptr, len).slice();
-    return decodeUtf8Range(bytes, 0, len, operation);
+    return decodeUtf8Range(new Uint8Array(buf, ptr, len), 0, len, operation);
   };
 
   /** Clear the thread-local kernel entry list (`parse_css_text(0, 0)` -> status 1). */
@@ -488,16 +592,12 @@ function createAdapterInstance(exports, memory) {
 
   /** Stage one `(name, value, priority)` triple into the kernel via `set_property`. */
   const applyTriple = (name, value, priority, operation) => {
-    const encoded = [
-      encodeUtf8Strict(name, operation),
-      encodeUtf8Strict(value, operation),
-      encodeUtf8Strict(priority, operation),
-    ];
-    const spans = stageEncoded(encoded, operation);
+    encodeSpans(name, value, priority, 3, operation);
+    stageEncoded(3, operation);
     const status = exports.air_style_inline_set_property(
-      spans[0].ptr, spans[0].len,
-      spans[1].ptr, spans[1].len,
-      spans[2].ptr, spans[2].len,
+      spanPtrs[0], spanLens[0],
+      spanPtrs[1], spanLens[1],
+      spanPtrs[2], spanLens[2],
     ) >>> 0;
     if (status === INLINE_STATUS_OK || status === INLINE_STATUS_INVALID || status === INLINE_STATUS_NO_CHANGE) {
       return status;
@@ -520,20 +620,19 @@ function createAdapterInstance(exports, memory) {
     parseCssText(cssText) {
       assertLive();
       const text = String(cssText == null ? '' : cssText);
-      const cached = inlineStyleParseCache.get(text);
-      if (cached !== undefined && cached.owner === exports) {
-        return cloneInlineStyleEntries(cached.entries);
-      }
-      const encoded = encodeUtf8Strict(text, 'parse_css_text');
-      const spans = stageEncoded([encoded], 'parse_css_text');
-      const status = exports.air_style_inline_parse_css_text(spans[0].ptr, spans[0].len) >>> 0;
+      const cache = parseCacheFor(exports);
+      const cached = cache.get(text);
+      if (cached !== undefined) return cloneInlineStyleEntries(cached);
+      encodeSpans(text, '', '', 1, 'parse_css_text');
+      stageEncoded(1, 'parse_css_text');
+      const status = exports.air_style_inline_parse_css_text(spanPtrs[0], spanLens[0]) >>> 0;
       if (status === INLINE_STATUS_OK) {
         const entries = readEntries('parse_css_text');
-        if (inlineStyleParseCache.size >= INLINE_STYLE_PARSE_CACHE_LIMIT) {
-          const oldest = inlineStyleParseCache.keys().next().value;
-          if (oldest !== undefined) inlineStyleParseCache.delete(oldest);
+        if (cache.size >= INLINE_STYLE_PARSE_CACHE_LIMIT) {
+          const oldest = cache.keys().next().value;
+          if (oldest !== undefined) cache.delete(oldest);
         }
-        inlineStyleParseCache.set(text, { owner: exports, entries });
+        cache.set(text, entries);
         return cloneInlineStyleEntries(entries);
       }
       if (status === INLINE_STATUS_EMPTY) return [];
@@ -563,12 +662,14 @@ function createAdapterInstance(exports, memory) {
           'expandNewProperty name must be a string',
         );
       }
-      const encoded = [
-        encodeUtf8Strict(name, 'set_property'),
-        encodeUtf8Strict(String(value == null ? '' : value), 'set_property'),
-        encodeUtf8Strict(String(priority == null ? '' : priority), 'set_property'),
-      ];
-      const spans = stageEncoded(encoded, 'set_property');
+      encodeSpans(
+        name,
+        String(value == null ? '' : value),
+        String(priority == null ? '' : priority),
+        3,
+        'set_property',
+      );
+      stageEncoded(3, 'set_property');
       const clearStatus = exports.air_style_inline_parse_css_text(0, 0) >>> 0;
       if (clearStatus !== INLINE_STATUS_EMPTY) throwForKernelStatus(clearStatus, 'set_property');
       if ((exports.air_style_inline_entry_count() >>> 0) !== 0) {
@@ -577,9 +678,9 @@ function createAdapterInstance(exports, memory) {
         });
       }
       const status = exports.air_style_inline_set_property(
-        spans[0].ptr, spans[0].len,
-        spans[1].ptr, spans[1].len,
-        spans[2].ptr, spans[2].len,
+        spanPtrs[0], spanLens[0],
+        spanPtrs[1], spanLens[1],
+        spanPtrs[2], spanLens[2],
       ) >>> 0;
       if (status === INLINE_STATUS_INVALID || status === INLINE_STATUS_NO_CHANGE) {
         return { invalid: true, entries: [] };
@@ -593,14 +694,17 @@ function createAdapterInstance(exports, memory) {
     /** Mirror `isValidLonghandValue` via `air_style_inline_validate_longhand`. */
     validateLonghand(name, value) {
       assertLive();
-      const encoded = [
-        encodeUtf8Strict(String(name == null ? '' : name), 'validate_longhand'),
-        encodeUtf8Strict(String(value == null ? '' : value), 'validate_longhand'),
-      ];
-      const spans = stageEncoded(encoded, 'validate_longhand');
+      encodeSpans(
+        String(name == null ? '' : name),
+        String(value == null ? '' : value),
+        '',
+        2,
+        'validate_longhand',
+      );
+      stageEncoded(2, 'validate_longhand');
       const result = exports.air_style_inline_validate_longhand(
-        spans[0].ptr, spans[0].len,
-        spans[1].ptr, spans[1].len,
+        spanPtrs[0], spanLens[0],
+        spanPtrs[1], spanLens[1],
       ) >>> 0;
       if (result === 1) return true;
       if (result === 0) return false;
@@ -610,9 +714,9 @@ function createAdapterInstance(exports, memory) {
     /** Mirror `isDynamicDeclarationValue` via `air_style_inline_is_dynamic`. */
     isDynamic(value) {
       assertLive();
-      const encoded = [encodeUtf8Strict(String(value == null ? '' : value), 'is_dynamic')];
-      const spans = stageEncoded(encoded, 'is_dynamic');
-      const result = exports.air_style_inline_is_dynamic(spans[0].ptr, spans[0].len) >>> 0;
+      encodeSpans(String(value == null ? '' : value), '', '', 1, 'is_dynamic');
+      stageEncoded(1, 'is_dynamic');
+      const result = exports.air_style_inline_is_dynamic(spanPtrs[0], spanLens[0]) >>> 0;
       if (result === 1) return true;
       if (result === 0) return false;
       throwForKernelStatus(result, 'is_dynamic');
@@ -654,7 +758,8 @@ function createAdapterInstance(exports, memory) {
           );
         }
         clearKernelEntries('serialize_entries');
-        for (const entry of entries) {
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
           if (!Array.isArray(entry)) {
             throw new InlineCoreAdapterError(
               INLINE_CORE_ADAPTER_ERROR.INVALID_INPUT,
@@ -668,8 +773,10 @@ function createAdapterInstance(exports, memory) {
               'serializeEntries entry name must be a string',
             );
           }
-          const value = entry[1] === undefined || entry[1] === null ? '' : String(entry[1]);
-          const priority = entry[2] === undefined || entry[2] === null ? '' : String(entry[2]);
+          const rawValue = entry[1];
+          const rawPriority = entry[2];
+          const value = rawValue === undefined || rawValue === null ? '' : String(rawValue);
+          const priority = rawPriority === undefined || rawPriority === null ? '' : String(rawPriority);
           applyTriple(name, value, priority, 'serialize_entries');
         }
       }
