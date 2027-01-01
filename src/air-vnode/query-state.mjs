@@ -480,7 +480,17 @@ function memoFormSubmits(root, memo) {
   let list = memo.formSubmits.get(root);
   if (list !== undefined) return list;
   list = [];
-  const stack = [root];
+  const stack = [];
+  const pushKids = (node) => {
+    const kids = node.childNodes;
+    if (kids) {
+      for (let i = kids.length - 1; i >= 0; i--) {
+        const c = kids[i];
+        if (c && (c.nodeType === 1 || c.nodeType === 11)) stack.push(c);
+      }
+    }
+  };
+  pushKids(root);
   while (stack.length) {
     const node = stack.pop();
     if (node.nodeType === 1 && isSubmitControl(node)) {
@@ -492,10 +502,7 @@ function memoFormSubmits(root, memo) {
       }
       list.push(node, nearestForm);
     }
-    if (node.nodeType === 1 || node.nodeType === 11) {
-      const kids = node.childNodes || [];
-      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
-    }
+    pushKids(node);
   }
   memo.formSubmits.set(root, list);
   return list;
