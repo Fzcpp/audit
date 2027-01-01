@@ -51,26 +51,45 @@ function parseTransformLength(raw, parentFontSize, rootFontSize, viewport, perce
   return resolveLengthViaAdapter(len, { parentFontSize, rootFontSize, viewport, percentBase });
 }
 
+const branchDecisionCache = new Map();
+const BRANCH_DECISION_CACHE_LIMIT = 512;
+
+function isIdentChar(code) {
+  return (code >= 65 && code <= 90)
+    || (code >= 97 && code <= 122)
+    || (code >= 48 && code <= 57)
+    || code === 95
+    || code === 45;
+}
+
 // True when a % term sits inside a min()/max()/clamp() branch (including
 // nested spreads), where the result is not affine in the percent base.
+// Pure string classification returning an immutable boolean, served from a
+// bounded memo so repeated calc() expressions across nodes skip the scan.
 function mathHasPercentUnderBranchDecision(expression) {
   if (typeof expression !== 'string') return false;
+  const hit = branchDecisionCache.get(expression);
+  if (hit !== undefined) return hit;
+  let decision = false;
   const stack = [];
   for (let i = 0; i < expression.length; i += 1) {
-    const ch = expression[i];
-    if (ch === '(') {
+    const ch = expression.charCodeAt(i);
+    if (ch === 40) {
       let start = i - 1;
-      while (start >= 0 && /[A-Za-z0-9_-]/.test(expression[start])) start -= 1;
+      while (start >= 0 && isIdentChar(expression.charCodeAt(start))) start -= 1;
       const name = expression.slice(start + 1, i).toLowerCase();
       const inside = stack.length > 0 && stack[stack.length - 1];
       stack.push(inside || name === 'min' || name === 'max' || name === 'clamp');
-    } else if (ch === ')') {
+    } else if (ch === 41) {
       stack.pop();
-    } else if (ch === '%' && stack.length > 0 && stack[stack.length - 1]) {
-      return true;
+    } else if (ch === 37 && stack.length > 0 && stack[stack.length - 1]) {
+      decision = true;
+      break;
     }
   }
-  return false;
+  if (branchDecisionCache.size >= BRANCH_DECISION_CACHE_LIMIT) branchDecisionCache.clear();
+  branchDecisionCache.set(expression, decision);
+  return decision;
 }
 
 // M922: percentage lengths inside translate functions reference the
