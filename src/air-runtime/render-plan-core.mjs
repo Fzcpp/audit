@@ -8325,25 +8325,6 @@ const ITEM_MATRIX_OFF = Object.freeze({
 
 const CLIP_PATH_FLAG = 128;
 
-function sliceAt(row, offset, length) {
-  const out = new Array(length);
-  for (let i = 0; i < length; i += 1) out[i] = row[offset + i];
-  return out;
-}
-
-// M859: copy a fixed 4-float field straight from the source item words at
-// `base + offset` into a fresh result array (no intermediate 72-slot row
-// array per item). Used for the per-item array fields of the freshly decoded
-// item objects so callers still receive an independent array per item.
-function readField4(src, base, offset) {
-  return [
-    src[base + offset],
-    src[base + offset + 1],
-    src[base + offset + 2],
-    src[base + offset + 3],
-  ];
-}
-
 function decodeItemRows(itemWords) {
   const count = Math.floor(itemWords.length / ITEM_STRIDE_FLOATS);
   const out = new Array(count);
@@ -8356,36 +8337,91 @@ function decodeItemRows(itemWords) {
       role,
       roleCode,
       nodeId: itemWords[base + ITEM_OFF.NODE_ID],
-      rect: readField4(itemWords, base, ITEM_OFF.RECT),
-      radius: readField4(itemWords, base, ITEM_OFF.RADIUS),
+      rect: [
+        itemWords[base + ITEM_OFF.RECT],
+        itemWords[base + ITEM_OFF.RECT + 1],
+        itemWords[base + ITEM_OFF.RECT + 2],
+        itemWords[base + ITEM_OFF.RECT + 3],
+      ],
+      radius: [
+        itemWords[base + ITEM_OFF.RADIUS],
+        itemWords[base + ITEM_OFF.RADIUS + 1],
+        itemWords[base + ITEM_OFF.RADIUS + 2],
+        itemWords[base + ITEM_OFF.RADIUS + 3],
+      ],
       radiusY: itemWords[base + ITEM_OFF.RADIUS_Y_PRESENT]
-        ? readField4(itemWords, base, ITEM_OFF.RADIUS_Y)
+        ? [
+          itemWords[base + ITEM_OFF.RADIUS_Y],
+          itemWords[base + ITEM_OFF.RADIUS_Y + 1],
+          itemWords[base + ITEM_OFF.RADIUS_Y + 2],
+          itemWords[base + ITEM_OFF.RADIUS_Y + 3],
+        ]
         : null,
-      color: readField4(itemWords, base, ITEM_OFF.COLOR),
-      borderColor: readField4(itemWords, base, ITEM_OFF.BORDER_COLOR),
+      color: [
+        itemWords[base + ITEM_OFF.COLOR],
+        itemWords[base + ITEM_OFF.COLOR + 1],
+        itemWords[base + ITEM_OFF.COLOR + 2],
+        itemWords[base + ITEM_OFF.COLOR + 3],
+      ],
+      borderColor: [
+        itemWords[base + ITEM_OFF.BORDER_COLOR],
+        itemWords[base + ITEM_OFF.BORDER_COLOR + 1],
+        itemWords[base + ITEM_OFF.BORDER_COLOR + 2],
+        itemWords[base + ITEM_OFF.BORDER_COLOR + 3],
+      ],
       borderWidth: itemWords[base + ITEM_OFF.BORDER_WIDTH],
       clipRect: itemWords[base + ITEM_OFF.CLIP_PRESENT]
-        ? readField4(itemWords, base, ITEM_OFF.CLIP_RECT)
+        ? [
+          itemWords[base + ITEM_OFF.CLIP_RECT],
+          itemWords[base + ITEM_OFF.CLIP_RECT + 1],
+          itemWords[base + ITEM_OFF.CLIP_RECT + 2],
+          itemWords[base + ITEM_OFF.CLIP_RECT + 3],
+        ]
         : null,
       textureRef: itemWords[base + ITEM_OFF.TEXTURE_REF_PRESENT]
         ? itemWords[base + ITEM_OFF.TEXTURE_REF]
         : null,
       texOrAtlasPage: itemWords[base + ITEM_OFF.TEX_PAGE],
       glyphUvs: itemWords[base + ITEM_OFF.GLYPH_UVS_PRESENT]
-        ? readField4(itemWords, base, ITEM_OFF.GLYPH_UVS)
+        ? [
+          itemWords[base + ITEM_OFF.GLYPH_UVS],
+          itemWords[base + ITEM_OFF.GLYPH_UVS + 1],
+          itemWords[base + ITEM_OFF.GLYPH_UVS + 2],
+          itemWords[base + ITEM_OFF.GLYPH_UVS + 3],
+        ]
         : null,
       uvRect: itemWords[base + ITEM_OFF.UV_RECT_PRESENT]
-        ? readField4(itemWords, base, ITEM_OFF.UV_RECT)
+        ? [
+          itemWords[base + ITEM_OFF.UV_RECT],
+          itemWords[base + ITEM_OFF.UV_RECT + 1],
+          itemWords[base + ITEM_OFF.UV_RECT + 2],
+          itemWords[base + ITEM_OFF.UV_RECT + 3],
+        ]
         : null,
       auxHandle: itemWords[base + ITEM_OFF.AUX_HANDLE],
       flags: itemWords[base + ITEM_OFF.FLAGS],
       opacity: itemWords[base + ITEM_OFF.OPACITY],
-      extra: readField4(itemWords, base, ITEM_OFF.EXTRA),
+      extra: [
+        itemWords[base + ITEM_OFF.EXTRA],
+        itemWords[base + ITEM_OFF.EXTRA + 1],
+        itemWords[base + ITEM_OFF.EXTRA + 2],
+        itemWords[base + ITEM_OFF.EXTRA + 3],
+      ],
       borderWidths: itemWords[base + ITEM_OFF.BORDER_WIDTHS_PRESENT]
-        ? readField4(itemWords, base, ITEM_OFF.BORDER_WIDTHS)
+        ? [
+          itemWords[base + ITEM_OFF.BORDER_WIDTHS],
+          itemWords[base + ITEM_OFF.BORDER_WIDTHS + 1],
+          itemWords[base + ITEM_OFF.BORDER_WIDTHS + 2],
+          itemWords[base + ITEM_OFF.BORDER_WIDTHS + 3],
+        ]
         : null,
       aExtra: itemWords[base + ITEM_OFF.A_EXTRA_PRESENT]
-        ? readField4(itemWords, base, ITEM_OFF.A_EXTRA)
+        ? [
+          itemWords[base + ITEM_OFF.A_EXTRA],
+          itemWords[base + ITEM_OFF.A_EXTRA + 1],
+          itemWords[base + ITEM_OFF.A_EXTRA + 2],
+          itemWords[base + ITEM_OFF.A_EXTRA + 3],
+        ]
         : null,
       borderStyle: itemWords[base + ITEM_OFF.BORDER_STYLE_PRESENT]
         ? itemWords[base + ITEM_OFF.BORDER_STYLE]
@@ -8393,7 +8429,12 @@ function decodeItemRows(itemWords) {
       textStroke: itemWords[base + ITEM_OFF.TEXT_STROKE_PRESENT]
         ? {
           width: itemWords[base + ITEM_OFF.TEXT_STROKE_WIDTH],
-          color: readField4(itemWords, base, ITEM_OFF.TEXT_STROKE_COLOR),
+          color: [
+            itemWords[base + ITEM_OFF.TEXT_STROKE_COLOR],
+            itemWords[base + ITEM_OFF.TEXT_STROKE_COLOR + 1],
+            itemWords[base + ITEM_OFF.TEXT_STROKE_COLOR + 2],
+            itemWords[base + ITEM_OFF.TEXT_STROKE_COLOR + 3],
+          ],
         }
         : null,
       textMeta: Math.round(itemWords[base + ITEM_OFF.TEXT_META]),
@@ -8437,16 +8478,31 @@ function decodeItemMatrixRows(itemMatrixWords) {
   return out;
 }
 
-// Build the per-item matrix/origin fields directly from the kernel matrix table
-// (exactly what the loop in decodeKernelOutputs computed from decodeItemMatrixRows,
-// without re-slicing the already-decoded matrix rows).
-function applyItemMatrixRows(items, matrices) {
-  for (let i = 0; i < items.length; i += 1) {
-    const matrixInfo = matrices[i];
-    items[i].matrix = matrixInfo ? matrixInfo.matrix.slice() : [1, 0, 0, 1, 0, 0];
-    if (matrixInfo && (matrixInfo.origin[0] !== 0 || matrixInfo.origin[1] !== 0)) {
-      items[i].originPx = [matrixInfo.origin[0], matrixInfo.origin[1]];
-    }
+// M859: attach per-item matrix/origin directly from the source matrix words
+// (fresh 6- and 2-element arrays per item, no matrixInfo.matrix.slice() second
+// copy, and never sharing an array with itemMatrices[i]).
+function applyItemMatrixRows(items, itemMatrixWords) {
+  const count = Math.floor(itemMatrixWords.length / ITEM_MATRIX_STRIDE_FLOATS);
+  const limit = items.length < count ? items.length : count;
+  for (let i = 0; i < limit; i += 1) {
+    const base = i * ITEM_MATRIX_STRIDE_FLOATS;
+    const m = base + ITEM_MATRIX_OFF.MATRIX;
+    const o = base + ITEM_MATRIX_OFF.ORIGIN;
+    const item = items[i];
+    item.matrix = [
+      itemMatrixWords[m],
+      itemMatrixWords[m + 1],
+      itemMatrixWords[m + 2],
+      itemMatrixWords[m + 3],
+      itemMatrixWords[m + 4],
+      itemMatrixWords[m + 5],
+    ];
+    const ox = itemMatrixWords[o];
+    const oy = itemMatrixWords[o + 1];
+    if (ox !== 0 || oy !== 0) item.originPx = [ox, oy];
+  }
+  for (let i = limit; i < items.length; i += 1) {
+    items[i].matrix = [1, 0, 0, 1, 0, 0];
   }
 }
 
@@ -9327,8 +9383,7 @@ function decodeKernelOutputs(out) {
   const viewport = out.prepared.viewport;
   const items = decodeItemRows(out.itemWords);
   attachKernelBorderColors(out, items);
-  const matrices = decodeItemMatrixRows(out.itemMatrixWords);
-  applyItemMatrixRows(items, matrices);
+  applyItemMatrixRows(items, out.itemMatrixWords);
   // Reattach text-shadow layers (stride 8: [itemIndex, x, y, blur, r, g, b, a]).
   // M296 S2i-0: the kernel table stores the layer alpha as f32 (rounded after
   // `clamp01(rawAlpha * opacity)`), which drifts by one f32 ulp from the JS
@@ -10338,7 +10393,21 @@ function decodeKernelOutputs(out) {
       const mapped = indexMap[entry[key]];
       return mapped >= 0 ? { ...entry, [key]: mapped } : null;
     };
-    const remapList = (list, key) => list.map((entry) => remapEntry(entry, key)).filter((entry) => entry !== null);
+    const remapList = (list, key) => {
+      // M859: single-pass push loop (no intermediate .map() result array).
+      // Keep `null` filter parity with `.filter((entry) => entry !== null)`.
+      const remappedList = [];
+      for (let i = 0; i < list.length; i += 1) {
+        const entry = list[i];
+        if (!entry || !Number.isInteger(entry[key])) {
+          if (entry !== null) remappedList.push(entry);
+          continue;
+        }
+        const mapped = indexMap[entry[key]];
+        if (mapped >= 0) remappedList.push({ ...entry, [key]: mapped });
+      }
+      return remappedList;
+    };
     const drawPageSet = new Set();
     for (const item of drawItemsList) {
       drawPageSet.add(Number.isFinite(item.texOrAtlasPage) ? Math.max(0, Math.trunc(item.texOrAtlasPage)) : 0);
@@ -10434,7 +10503,7 @@ function decodeKernelOutputs(out) {
     drawItemCount: drawPlan.items.length,
     items,
     itemWords: out.itemWords,
-    itemMatrices: matrices,
+    itemMatrices: decodeItemMatrixRows(out.itemMatrixWords),
     itemMatrixWords: out.itemMatrixWords,
     instances: out.instances,
     batches,
