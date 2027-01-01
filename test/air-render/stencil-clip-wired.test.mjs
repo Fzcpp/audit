@@ -9,6 +9,10 @@
 // (zero-radius circle/ellipse, zero-area inset, degenerate polygon) skip mask
 // geometry and draw content with stencil func NEVER so nothing paints while
 // instance stats still account for the run.
+// M500: the builtin AIR shader resolves clip coverage per pixel, so builtin
+// instances skip the stencil pass. These tests pin the stencil fallback that
+// custom program overrides still use, so they construct the renderer with a
+// custom program.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -19,6 +23,10 @@ import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../../src/air-contracts/ins
 import { RenderContractError } from '../../src/air-contracts/scene-validate.mjs';
 import { MAX_CLIP_POLYGON_POINTS } from '../../src/air-render/shaders.mjs';
 import { createMockGL2 } from './mock-gl.mjs';
+
+function createStencilPathRenderer(gl) {
+  return createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1, program: gl.createProgram() });
+}
 
 const TRI_A = {
   type: 'polygon',
@@ -87,7 +95,7 @@ function instrumentStencilDraws(gl) {
 
 test('Phase D stencil clip: mask draws precede content and slot changes split the batch into runs', () => {
   const gl = createMockGL2();
-  const renderer = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1 });
+  const renderer = createStencilPathRenderer(gl);
   try {
     const plan = buildSingleBatchPlan([
       boxSpec({ resolvedClipPath: TRI_A }),
@@ -165,7 +173,7 @@ test('Phase D stencil clip: mask draws precede content and slot changes split th
 
 test('Phase D stencil clip: 65-point polygon clips through the stencil path and >4096 points throws', () => {
   const gl = createMockGL2();
-  const renderer = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1 });
+  const renderer = createStencilPathRenderer(gl);
   try {
     const points = Array.from({ length: 65 }, (_, i) => {
       const angle = (i / 65) * Math.PI * 2;
@@ -197,7 +205,7 @@ test('Phase D stencil clip: 65-point polygon clips through the stencil path and 
 
 test('Phase D stencil clip: empty clip regions draw content with NEVER and keep stats', () => {
   const gl = createMockGL2();
-  const renderer = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1 });
+  const renderer = createStencilPathRenderer(gl);
   try {
     const plan = buildSingleBatchPlan([
       boxSpec({ resolvedClipPath: { type: 'circle', center: { x: 100, y: 100 }, radius: 0 } }),
@@ -240,7 +248,7 @@ test('Phase D stencil clip: empty clip regions draw content with NEVER and keep 
 
 test('Phase D stencil clip: concave nonzero polygon ear-clips through the stack', () => {
   const gl = createMockGL2();
-  const renderer = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1 });
+  const renderer = createStencilPathRenderer(gl);
   try {
     const lShape = [
       { x: 50, y: 50 }, { x: 150, y: 50 }, { x: 150, y: 100 },
@@ -275,7 +283,7 @@ const BOWTIE_POINTS = [
 
 test('Phase D stencil clip: evenodd self-intersecting polygon draws through parity fan', () => {
   const gl = createMockGL2();
-  const renderer = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1 });
+  const renderer = createStencilPathRenderer(gl);
   try {
     const plan = buildSingleBatchPlan([
       boxSpec({ resolvedClipPath: { type: 'polygon', fillRule: 'evenodd', points: BOWTIE_POINTS } }),
@@ -300,7 +308,7 @@ test('Phase D stencil clip: evenodd self-intersecting polygon draws through pari
 
 test('Phase D stencil clip: self-intersecting nonzero polygon fails closed before any draw', () => {
   const gl = createMockGL2();
-  const renderer = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1 });
+  const renderer = createStencilPathRenderer(gl);
   try {
     const plan = buildSingleBatchPlan([
       boxSpec({ resolvedClipPath: { type: 'polygon', fillRule: 'nonzero', points: BOWTIE_POINTS } }),

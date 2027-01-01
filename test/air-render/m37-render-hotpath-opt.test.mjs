@@ -409,7 +409,9 @@ test('M37 renderer stencil clip shape cache: identity, pre-normalized geometry, 
 test('M37 clipped drawPlan: cached geometry keeps draw/stats/ambient parity across frames', () => {
   const fx = clippedInstancesFixture();
   const gl = createMockGL2();
-  const renderer = createWebGL2Renderer({ gl, width: 400, height: 300, dpr: 1 });
+  // M500: builtin-shader instances skip the stencil pass (shader clip), so the
+  // stencil mask cache parity assertions run against the custom-program fallback.
+  const renderer = createWebGL2Renderer({ gl, width: 400, height: 300, dpr: 1, program: gl.createProgram() });
   try {
     setAmbient(gl);
     const ambient = snapshotAmbient(gl);
