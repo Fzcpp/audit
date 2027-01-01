@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>s3-scroll-sticky</title>
+<link rel="icon" href="data:,">
+<style>
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background-color: #0d121c; font-family: SimHei, "Microsoft YaHei", Arial, sans-serif; }
+#scroller { position: fixed; left: 12px; top: 150px; width: 1240px; height: 560px; overflow-y: auto; overflow-x: hidden; background-color: #111a2a; border: 1px solid #334155; box-sizing: border-box; }
+#rows { position: relative; width: 1210px; margin-top: 0px; }
+.item { height: 28px; line-height: 28px; padding: 0 10px; box-sizing: border-box; font-size: 13px; color: #dbeafe; border-bottom: 1px solid rgba(51,65,85,0.5); background-color: #162236; white-space: nowrap; overflow: hidden; }
+.item.alt { background-color: #1b2a44; }
+.shead { position: sticky; top: 0px; height: 28px; line-height: 28px; padding: 0 10px; box-sizing: border-box; font-size: 13px; font-weight: bold; color: #fef08a; background-color: rgba(30,58,138,0.86); border-bottom: 1px solid #60a5fa; z-index: 5; white-space: nowrap; overflow: hidden; }
+</style>
+</head>
+<body>
+<script>
+__STRESS_PRELUDE__
+(function() {
+  var rand = window.__stressMulberry32(window.__stressSeed ^ 0x53c9);
+  window.__stressApi._setPeriodMs(120);
+  var isVirtual = window.__stressIsVirtual === true;
+  var scroller = document.createElement('div');
+  scroller.id = 'scroller';
+  var rows = document.createElement('div');
+  rows.id = 'rows';
+  scroller.appendChild(rows);
+  document.body.appendChild(scroller);
+  var TOTAL = 4000;
+  var nextSerial = 0;
+  function makeNode() {
+    var serial = nextSerial++;
+    var isHead = (serial % 40 === 0);
+    var el = document.createElement('div');
+    el.setAttribute('class', isHead ? 'shead' : ((serial % 2 === 0) ? 'item alt' : 'item'));
+    var tag = isHead ? ('分组-' + Math.floor(serial / 40) + '-') : '行-';
+    el.textContent = tag + 'R' + String(serial) + '-' + Math.floor(rand() * 100000);
+    return el;
+  }
+  for (var i = 0; i < TOTAL; i++) {
+    rows.appendChild(makeNode());
+  }
+  var seq = 0;
+  var t0 = null;
+  function onFrame(ts) {
+    if (t0 === null) t0 = ts;
+    var phase = (ts - t0) / 1400;
+    var tri = phase - Math.floor(phase);
+    var wave = 0.5 + 0.5 * Math.sin(phase * Math.PI * 2);
+    var s = (tri < 0.5 ? wave * 26000 : (1 - wave) * 26000);
+    var maxScroll = TOTAL * 28 - 560;
+    if (s > maxScroll) s = maxScroll;
+    if (s < 0) s = 0;
+    scroller.scrollTop = s;
+    if (isVirtual) rows.style.marginTop = (-s).toFixed(2) + 'px';
+    scroller.dispatchEvent(new Event('scroll', { bubbles: false }));
+    var lead = rows.firstChild ? rows.firstChild.textContent.slice(0, 16) : 'none';
+    seq += 1;
+    var probe = window.__stressSetProbe('P:s3#' + seq + '|S:' + Math.round(s) + '|' + lead + '|' + (scroller.scrollTop | 0));
+    window.__stressUpdateHud(seq, [probe, lead]);
+    requestAnimationFrame(onFrame);
+  }
+  setInterval(function() {
+    for (var k = 0; k < 10; k++) {
+      var fresh = makeNode();
+      if (rows.firstChild) rows.insertBefore(fresh, rows.firstChild);
+      else rows.appendChild(fresh);
+      var last = rows.lastChild;
+      if (last) rows.removeChild(last);
+    }
+  }, 600);
+  requestAnimationFrame(onFrame);
+})();
+</script>
+</body>
+</html>
