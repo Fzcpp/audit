@@ -19,6 +19,13 @@
  * media/pseudo-state header blocks, rule-derived `KIND_PSEUDO` nodes) and
  * runs the kernel's full-tree resolve.
  *
+ * M442: the encoded tree bytes are cached against the persistent kernel
+ * session (length + FNV-1a precheck + exact byte compare, keyed by the rules
+ * generation). A byte-identical tree skips `air_style_set_tree` — the session
+ * retains its decoded tree across `resolve` calls — while `resolve()` still
+ * runs every pass so computed values stay fresh. Any byte change, rules
+ * re-registration, `invalidateAll` or `dispose` clears the cache.
+ *
  * Stage-1 dirty handling: `resolveDirty` performs a full-tree kernel resolve
  * and diffs the new 128-word rev1/rev2 rows against the previous snapshot to derive
  * `recomputedNodes` / `recomputedCount` / `cacheHitCount` (the kernel has no
@@ -1541,6 +1548,71 @@ function buildFacade(options, binding) {
   } catch (err) {
     throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: failed to open kernel session');
   }
+  // M442: every tree upload on this session goes through `uploadTreeOnSession`.
+  // The kernel session retains its decoded tree across `resolve` calls, so a
+  // byte-identical tree (length + FNV-1a precheck + exact byte compare, rules
+  // generation unchanged) skips `air_style_set_tree`; `resolve()` still runs
+  // on every pass. Any changed byte, rules re-registration, `invalidateAll`
+  // or `dispose` clears the cache so the next pass uploads again.
+  let rulesGeneration = 0;
+  const treeUploadCache = {
+    session: null,
+    bytes: null,
+    length: -1,
+    hash: 0,
+    rulesGeneration: -1,
+  };
+
+  function treeBytesHash(bytes) {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < bytes.length; i += 1) {
+      hash ^= bytes[i];
+      hash = Math.imul(hash, 0x01000193);
+    }
+    return hash >>> 0;
+  }
+
+  function treeBytesEqual(a, b) {
+    if (a === b) return true;
+    if (a === null || b === null || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  function clearTreeUploadCache() {
+    treeUploadCache.session = null;
+    treeUploadCache.bytes = null;
+    treeUploadCache.length = -1;
+    treeUploadCache.hash = 0;
+    treeUploadCache.rulesGeneration = -1;
+  }
+
+  function uploadTreeOnSession(targetSession, bytes) {
+    const length = bytes.length;
+    const hash = treeBytesHash(bytes);
+    if (treeUploadCache.session === targetSession
+      && treeUploadCache.rulesGeneration === rulesGeneration
+      && treeUploadCache.length === length
+      && treeUploadCache.hash === hash
+      && treeBytesEqual(treeUploadCache.bytes, bytes)) {
+      return false;
+    }
+    try {
+      targetSession.setTree(bytes);
+    } catch (err) {
+      clearTreeUploadCache();
+      throw err;
+    }
+    treeUploadCache.session = targetSession;
+    treeUploadCache.bytes = bytes.slice();
+    treeUploadCache.length = length;
+    treeUploadCache.hash = hash;
+    treeUploadCache.rulesGeneration = rulesGeneration;
+    return true;
+  }
+
   // ABI capability probe: the facade always emits AST1 v2 header blocks
   // (safe-area insets bit2, media/pseudo-state block bit3, plus the schema
   // rev flags: bit1 for rev1, bit1 | bit4 for rev2, bit1 | bit4 | bit5 for
@@ -1571,7 +1643,7 @@ function buildFacade(options, binding) {
     },
   );
   try {
-    session.setTree(probeTreeBytes);
+    uploadTreeOnSession(session, probeTreeBytes);
   } catch (err) {
     try { session.dispose(); } catch { /* best-effort teardown */ }
     throw wrapKernelError(
@@ -1601,7 +1673,7 @@ function buildFacade(options, binding) {
       },
     );
     try {
-      session.setTree(rev3ProbeBytes);
+      uploadTreeOnSession(session, rev3ProbeBytes);
       negotiatedSchemaRev = 3;
     } catch {
       // Kernel lacks TREE_FLAG_SCHEMA_REV3 (bit5): stay on rev 2.
@@ -1610,6 +1682,8 @@ function buildFacade(options, binding) {
   }
   try {
     session.registerRules(merged.bytes);
+    rulesGeneration += 1;
+    clearTreeUploadCache();
   } catch (err) {
     try { session.dispose(); } catch { /* best-effort teardown */ }
     throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RULES_INVALID, 'style kernel resolver: kernel rejected the APR1 rules');
@@ -1637,6 +1711,8 @@ function buildFacade(options, binding) {
       resolveNodeCalls: 0,
       resolveNodeMemoHits: 0,
       resolveNodeMemoMisses: 0,
+      setTreeUploadCount: 0,
+      setTreeSkipCount: 0,
     },
   };
 
@@ -1983,7 +2059,11 @@ function buildFacade(options, binding) {
       throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.TREE_INVALID, 'style kernel resolver: AST1 tree encoding failed');
     }
     try {
-      state.session.setTree(treeBytes);
+      if (uploadTreeOnSession(state.session, treeBytes)) {
+        state.stats.setTreeUploadCount += 1;
+      } else {
+        state.stats.setTreeSkipCount += 1;
+      }
       state.session.resolve();
     } catch (err) {
       throw wrapKernelError(err, STYLE_KERNEL_RESOLVER_ERROR.RESOLVE_FAILED, 'style kernel resolver: kernel resolve failed');
@@ -2930,6 +3010,7 @@ function buildFacade(options, binding) {
     invalidateAll() {
       state.prevElementRows = null;
       state.snapshot = null;
+      clearTreeUploadCache();
       state.generation += 1;
       return undefined;
     },
@@ -2980,6 +3061,7 @@ function buildFacade(options, binding) {
         state.session.dispose();
       } finally {
         state.session = null;
+        clearTreeUploadCache();
       }
       return true;
     },
