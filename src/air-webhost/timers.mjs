@@ -68,6 +68,10 @@ function pickFunction(...candidates) {
   return null;
 }
 
+function compareDueRecords(a, b) {
+  return (a.due - b.due) || (a.seq - b.seq);
+}
+
 /**
  * Platform-driven timer queue: setTimeout / setInterval / requestFrame over
  * injected platform.now + platform.requestFrame, or over injected host timer
@@ -109,6 +113,10 @@ export function createPlatformTimerQueue(options = {}) {
   // instead of walking the whole queue on every add/cancel/frame.
   let pumpPendingCount = 0;
   let earliestDue = Infinity;
+  // Removals and interval re-arms only mark the pump earliest stale; ensurePump
+  // rescans at most once when it actually needs the value, so frame-driven
+  // queues (no pump) never pay a full-map scan on the hot tick path.
+  let earliestDirty = false;
 
   function currentNow() {
     const raw = now();
@@ -127,6 +135,7 @@ export function createPlatformTimerQueue(options = {}) {
       if (rec.due < earliest) earliest = rec.due;
     }
     earliestDue = earliest;
+    earliestDirty = false;
     return earliest;
   }
 
@@ -157,7 +166,7 @@ export function createPlatformTimerQueue(options = {}) {
     sequence += 1;
     records.set(id, rec);
     pumpPendingCount += 1;
-    if (rec.due < earliestDue) earliestDue = rec.due;
+    if (!earliestDirty && rec.due < earliestDue) earliestDue = rec.due;
     requestTick();
     return id;
   }
@@ -184,6 +193,9 @@ export function createPlatformTimerQueue(options = {}) {
   let dueDepth = 0;
 
   function runDue(time, frameTimestamp) {
+    // Platform-backed frames carry due Infinity and are skipped below, so an
+    // empty pending count means there is nothing to collect or sort this tick.
+    if (pumpPendingCount === 0) return;
     // Reuse one scratch array across ticks (reentrant frames get a private
     // one) so the hot tick path does not allocate and sort a fresh array.
     dueDepth += 1;
@@ -194,7 +206,7 @@ export function createPlatformTimerQueue(options = {}) {
         if (rec.kind === 'frame' && platformFrameHandles.has(rec.id)) continue;
         if (rec.due <= time) due.push(rec);
       }
-      if (due.length > 1) due.sort((a, b) => (a.due - b.due) || (a.seq - b.seq));
+      if (due.length > 1) due.sort(compareDueRecords);
       for (let i = 0; i < due.length; i += 1) {
         const rec = due[i];
         if (!records.has(rec.id)) continue;
@@ -204,8 +216,8 @@ export function createPlatformTimerQueue(options = {}) {
           // callback can remove it and it never fires again.
           const previousDue = rec.due;
           rec.due = time + rec.delay;
-          if (previousDue === earliestDue) recomputeEarliestDue();
-          else if (rec.due < earliestDue) earliestDue = rec.due;
+          if (previousDue === earliestDue) earliestDirty = true;
+          else if (!earliestDirty && rec.due < earliestDue) earliestDue = rec.due;
           invokeRecord(rec, time, frameTimestamp);
         } else {
           // One-shot timers leave the active set before the callback runs, so
@@ -214,7 +226,7 @@ export function createPlatformTimerQueue(options = {}) {
           const removedDue = rec.due;
           records.delete(rec.id);
           if (rec.counted) pumpPendingCount -= 1;
-          if (removedDue === earliestDue) recomputeEarliestDue();
+          if (removedDue === earliestDue) earliestDirty = true;
           invokeRecord(rec, time, frameTimestamp);
         }
       }
@@ -276,7 +288,9 @@ export function createPlatformTimerQueue(options = {}) {
       return;
     }
     // The maintained minimum replaces the per-add full-queue scan; it is
-    // recomputed only when the record holding it leaves or re-arms.
+    // rescanned lazily (at most once per pump scheduling) when the record
+    // holding it left or re-armed.
+    if (earliestDirty) recomputeEarliestDue();
     const earliest = earliestDue;
     if (earliest === Infinity) {
       cancelPump();
@@ -344,7 +358,7 @@ export function createPlatformTimerQueue(options = {}) {
     records.delete(id);
     if (rec.counted) {
       pumpPendingCount -= 1;
-      if (rec.due === earliestDue) recomputeEarliestDue();
+      if (rec.due === earliestDue) earliestDirty = true;
     }
     if (running) return;
     if (usePump) ensurePump();
@@ -428,6 +442,7 @@ export function createPlatformTimerQueue(options = {}) {
     records.clear();
     pumpPendingCount = 0;
     earliestDue = Infinity;
+    earliestDirty = false;
     if (platformCancel) {
       for (const handle of platformFrameHandles.values()) {
         try { platformCancel(handle); } catch { /* ignore */ }
@@ -663,7 +678,10 @@ export function createTimerService(options = {}) {
   function dispose() {
     if (disposed) return;
     disposed = true;
-    for (const id of [...tasks.keys()]) cancelTask(id);
+    // Deleting the current key during Map iteration is well defined, so the
+    // disposed flag (which blocks new tasks) lets dispose cancel every tracked
+    // task without snapshotting the keys into a temporary array.
+    for (const id of tasks.keys()) cancelTask(id);
     tasks.clear();
     if (ownedQueue) ownedQueue.dispose();
   }
