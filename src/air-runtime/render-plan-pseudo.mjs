@@ -6,7 +6,6 @@
 import { isStyleRecordV2Words } from './style-record-v2-normalize.mjs';
 
 import {
-  childrenOf,
   cloneExtraValue,
   isStyleRecord,
   normalizeRect,
@@ -28,6 +27,9 @@ const PSEUDO_RUN_KEYS = Object.freeze(['runs', 'textRuns', 'contentRuns', 'glyph
 
 const PSEUDO_EMPTY_OPTIONS = Object.freeze({});
 
+const PSEUDO_TRAVERSAL_STACK = [];
+let pseudoTraversalActive = false;
+
 export const PSEUDO_DESCRIPTOR_KEYS = new Set([
   'originNode', 'origin', 'pseudo', 'pseudoElement', 'style', 'rawStyle', 'layoutBox', 'box', 'rect',
   'content', 'text', 'order', 'runs', 'textRuns', 'contentRuns', 'glyphs', 'boxExtras', 'clipRect',
@@ -43,8 +45,11 @@ const PSEUDO_CONTENT_KEYWORD_MAX_LENGTH = 14;
 const PSEUDO_UNRESOLVABLE_FUNCTION = /\b(?:attr|counters?|url)\s*\(/i;
 
 
+const objectHasOwnProp = Object.prototype.hasOwnProperty;
+
+
 function hasOwnProp(target, key) {
-  return Object.prototype.hasOwnProperty.call(target, key);
+  return objectHasOwnProp.call(target, key);
 }
 
 
@@ -68,35 +73,90 @@ function isHexDigitCode(code) {
 }
 
 
-// Returns `s` with string-literal spans blanked out, so unresolvable CSS content functions are
-// detected outside quotes without mistaking literal text such as `"counter(x)"` for a function.
-function pseudoContentOutsideQuotes(s) {
-  const len = s.length;
-  let out = '';
-  let i = 0;
-  let segStart = 0;
+// Scans `s` for an unresolvable CSS content function (`attr(`, `counter(s)(`, `url(`) outside
+// string-literal spans, mirroring the word-boundary and whitespace rules of the unresolvable
+// function pattern without materializing a blanked copy of the text: a quoted span (backslash
+// escapes skip two code units) stands in for a single space.
+function isCssWordCode(code) {
+  return (code >= 48 && code <= 57)
+    || (code >= 65 && code <= 90)
+    || (code >= 97 && code <= 122)
+    || code === 95;
+}
+
+
+function asciiWordEqualsAt(s, start, len, word) {
+  const wlen = word.length;
+  if (len - start < wlen) return false;
+  for (let k = 0; k < wlen; k += 1) {
+    let code = s.charCodeAt(start + k);
+    if (code >= 65 && code <= 90) code += 32;
+    if (code !== word.charCodeAt(k)) return false;
+  }
+  return true;
+}
+
+
+function skipCssQuoteSpan(s, start, len, quoteCode) {
+  let i = start;
   while (i < len) {
-    const code = s.charCodeAt(i);
-    if (code === 34 || code === 39) {
-      if (i > segStart) out += s.slice(segStart, i);
-      i += 1;
-      while (i < len) {
-        const inner = s.charCodeAt(i);
-        if (inner === 92) {
-          i += 2;
-          continue;
-        }
-        i += 1;
-        if (inner === code) break;
-      }
-      out += ' ';
-      segStart = i;
+    const inner = s.charCodeAt(i);
+    if (inner === 92) {
+      i += 2;
       continue;
     }
     i += 1;
+    if (inner === quoteCode) break;
   }
-  if (segStart < len) out += s.slice(segStart);
-  return out;
+  return i;
+}
+
+
+function hasUnresolvableFunctionOutsideQuotes(s) {
+  const len = s.length;
+  let i = 0;
+  let prevWord = false;
+  while (i < len) {
+    const code = s.charCodeAt(i);
+    if (code === 34 || code === 39) {
+      i = skipCssQuoteSpan(s, i + 1, len, code);
+      prevWord = false;
+      continue;
+    }
+    if (!prevWord && (code === 97 || code === 65 || code === 99 || code === 67 || code === 117 || code === 85)) {
+      let next = -1;
+      if (asciiWordEqualsAt(s, i, len, 'attr')) {
+        next = i + 4;
+      } else if (asciiWordEqualsAt(s, i, len, 'counter')) {
+        next = i + 7;
+        if (next < len) {
+          const suffix = s.charCodeAt(next);
+          if (suffix === 115 || suffix === 83) next += 1;
+        }
+      } else if (asciiWordEqualsAt(s, i, len, 'url')) {
+        next = i + 3;
+      }
+      if (next >= 0) {
+        let j = next;
+        while (j < len) {
+          const c = s.charCodeAt(j);
+          if (isCssWhitespaceCode(c)) {
+            j += 1;
+            continue;
+          }
+          if (c === 34 || c === 39) {
+            j = skipCssQuoteSpan(s, j + 1, len, c);
+            continue;
+          }
+          break;
+        }
+        if (j < len && s.charCodeAt(j) === 40) return true;
+      }
+    }
+    prevWord = isCssWordCode(code);
+    i += 1;
+  }
+  return false;
 }
 
 
@@ -108,11 +168,24 @@ function pseudoContentOutsideQuotes(s) {
 export function normalizePseudoElementName(value) {
   if (value === PSEUDO_BEFORE || value === PSEUDO_AFTER) return value;
   if (typeof value !== 'string') return null;
-  let s = value.trim().toLowerCase();
-  if (s.startsWith('::')) s = s.slice(2);
-  else if (s.startsWith(':')) s = s.slice(1);
-  const hit = PSEUDO_NAME_BY_KEY[s];
-  return hit === undefined ? null : hit;
+  const direct = PSEUDO_NAME_BY_KEY[value];
+  if (direct !== undefined) return direct;
+  const len = value.length;
+  let start = 0;
+  let end = len;
+  while (start < end && isCssWhitespaceCode(value.charCodeAt(start))) start += 1;
+  while (end > start && isCssWhitespaceCode(value.charCodeAt(end - 1))) end -= 1;
+  let i = start;
+  if (i < end && value.charCodeAt(i) === 58) {
+    i += 1;
+    if (i < end && value.charCodeAt(i) === 58) i += 1;
+  }
+  if (end - i === 6) {
+    if (asciiWordEqualsAt(value, i, end, 'before')) return PSEUDO_BEFORE;
+  } else if (end - i === 5) {
+    if (asciiWordEqualsAt(value, i, end, 'after')) return PSEUDO_AFTER;
+  }
+  return null;
 }
 
 
@@ -185,7 +258,7 @@ function normalizePseudoContent(content, text) {
   if (trimmed.length <= PSEUDO_CONTENT_KEYWORD_MAX_LENGTH
     && PSEUDO_CONTENT_KEYWORDS.has(trimmed.toLowerCase())) return '';
   if (PSEUDO_UNRESOLVABLE_FUNCTION.test(trimmed)
-    && PSEUDO_UNRESOLVABLE_FUNCTION.test(pseudoContentOutsideQuotes(trimmed))) return '';
+    && hasUnresolvableFunctionOutsideQuotes(trimmed)) return '';
   const decoded = decodeCssContentStrings(content);
   return decoded !== null ? decoded : content;
 }
@@ -269,75 +342,91 @@ export function preparePseudoElements(root, options = PSEUDO_EMPTY_OPTIONS) {
     : (typeof opts.getPseudoBoxExtras === 'function' ? opts.getPseudoBoxExtras : null);
   const descriptors = [];
   let order = 0;
-  const stack = [root];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node || typeof node !== 'object') continue;
-    if (Array.isArray(node.childNodes) || Array.isArray(node.children)) {
-      const kids = childrenOf(node);
-      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
-    }
-    if (!isElementLikeNode(node)) continue;
-    for (let p = 0; p < PSEUDO_PAINT_ORDER.length; p += 1) {
-      const pseudo = PSEUDO_PAINT_ORDER[p];
-      const raw = getPseudoStyle(node, pseudo);
-      if (!raw || typeof raw !== 'object') continue;
-      let wrapper = null;
-      let style = raw;
-      if (!isStyleRecord(raw) && hasOwnProp(raw, 'style')) {
-        wrapper = raw;
-        style = raw.style;
+  const reuseTraversalStack = !pseudoTraversalActive;
+  let stack;
+  if (reuseTraversalStack) {
+    pseudoTraversalActive = true;
+    stack = PSEUDO_TRAVERSAL_STACK;
+    stack.length = 0;
+    stack.push(root);
+  } else {
+    stack = [root];
+  }
+  try {
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      const kids = Array.isArray(node.childNodes) ? node.childNodes : node.children;
+      if (Array.isArray(kids)) {
+        for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
       }
-      if (!style || typeof style !== 'object') continue;
-      const holder = wrapper || raw;
-      let content;
-      if (hasOwnProp(holder, 'text') && typeof holder.text === 'string') content = holder.text;
-      else if (hasOwnProp(holder, 'content') && typeof holder.content === 'string') content = holder.content;
-      if (content === undefined && contentOf) {
-        const provided = contentOf(node, pseudo, style);
-        if (typeof provided === 'string') content = provided;
-        else if (provided && typeof provided === 'object') {
-          if (typeof provided.text === 'string') content = provided.text;
-          else if (typeof provided.content === 'string') content = provided.content;
+      if (!isElementLikeNode(node)) continue;
+      for (let p = 0; p < PSEUDO_PAINT_ORDER.length; p += 1) {
+        const pseudo = PSEUDO_PAINT_ORDER[p];
+        const raw = getPseudoStyle(node, pseudo);
+        if (!raw || typeof raw !== 'object') continue;
+        let wrapper = null;
+        let style = raw;
+        if (!isStyleRecord(raw) && hasOwnProp(raw, 'style')) {
+          wrapper = raw;
+          style = raw.style;
         }
-      }
-      if (content === undefined) content = '';
-      let layoutBox = null;
-      if (hasOwnProp(holder, 'layoutBox')) {
-        layoutBox = holder.layoutBox === null || holder.layoutBox === undefined ? null : normalizeRect(holder.layoutBox);
-      } else if (layoutPseudoBox) {
-        layoutBox = normalizeRect(layoutPseudoBox(node, pseudo, style));
-      }
-      let boxExtras = null;
-      if (hasOwnProp(holder, 'boxExtras')) boxExtras = holder.boxExtras;
-      else if (boxExtrasOf) boxExtras = boxExtrasOf(node, pseudo, style);
-      let runs;
-      for (let r = 0; r < PSEUDO_RUN_KEYS.length; r += 1) {
-        const key = PSEUDO_RUN_KEYS[r];
-        if (hasOwnProp(holder, key)) {
-          const value = holder[key];
-          if (value !== undefined && value !== null) {
-            runs = value;
-            break;
+        if (!style || typeof style !== 'object') continue;
+        const holder = wrapper || raw;
+        let content;
+        if (hasOwnProp(holder, 'text') && typeof holder.text === 'string') content = holder.text;
+        else if (hasOwnProp(holder, 'content') && typeof holder.content === 'string') content = holder.content;
+        if (content === undefined && contentOf) {
+          const provided = contentOf(node, pseudo, style);
+          if (typeof provided === 'string') content = provided;
+          else if (provided && typeof provided === 'object') {
+            if (typeof provided.text === 'string') content = provided.text;
+            else if (typeof provided.content === 'string') content = provided.content;
           }
         }
+        if (content === undefined) content = '';
+        let layoutBox = null;
+        if (hasOwnProp(holder, 'layoutBox')) {
+          layoutBox = holder.layoutBox === null || holder.layoutBox === undefined ? null : normalizeRect(holder.layoutBox);
+        } else if (layoutPseudoBox) {
+          layoutBox = normalizeRect(layoutPseudoBox(node, pseudo, style));
+        }
+        let boxExtras = null;
+        if (hasOwnProp(holder, 'boxExtras')) boxExtras = holder.boxExtras;
+        else if (boxExtrasOf) boxExtras = boxExtrasOf(node, pseudo, style);
+        let runs;
+        for (let r = 0; r < PSEUDO_RUN_KEYS.length; r += 1) {
+          const key = PSEUDO_RUN_KEYS[r];
+          if (hasOwnProp(holder, key)) {
+            const value = holder[key];
+            if (value !== undefined && value !== null) {
+              runs = value;
+              break;
+            }
+          }
+        }
+        const clipRect = hasOwnProp(holder, 'clipRect') && holder.clipRect !== null && holder.clipRect !== undefined
+          ? normalizeRect(holder.clipRect)
+          : null;
+        const descriptor = {
+          originNode: node,
+          pseudo,
+          style,
+          layoutBox,
+          content,
+          order: order++,
+        };
+        if (boxExtras !== null && boxExtras !== undefined) descriptor.boxExtras = boxExtras;
+        if (isStyleRecordV2Words(holder.styleRecordV2)) descriptor.styleRecordV2 = holder.styleRecordV2;
+        if (runs !== undefined) descriptor.runs = runs;
+        if (clipRect !== null) descriptor.clipRect = clipRect;
+        descriptors.push(descriptor);
       }
-      const clipRect = hasOwnProp(holder, 'clipRect') && holder.clipRect !== null && holder.clipRect !== undefined
-        ? normalizeRect(holder.clipRect)
-        : null;
-      const descriptor = {
-        originNode: node,
-        pseudo,
-        style,
-        layoutBox,
-        content,
-        order: order++,
-      };
-      if (boxExtras !== null && boxExtras !== undefined) descriptor.boxExtras = boxExtras;
-      if (isStyleRecordV2Words(holder.styleRecordV2)) descriptor.styleRecordV2 = holder.styleRecordV2;
-      if (runs !== undefined) descriptor.runs = runs;
-      if (clipRect !== null) descriptor.clipRect = clipRect;
-      descriptors.push(descriptor);
+    }
+  } finally {
+    if (reuseTraversalStack) {
+      stack.length = 0;
+      pseudoTraversalActive = false;
     }
   }
   return descriptors;
