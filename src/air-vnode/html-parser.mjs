@@ -100,7 +100,20 @@ const PARSER_RAWTEXT_TAGS = new Set(['script', 'style']);
 const PARSER_RCDATA_TAGS = new Set(['textarea', 'title']);
 // Elements whose content drops ONE leading LF (textarea/title/pre/listing).
 const LEADING_LF_DROP_TAGS = new Set(['textarea', 'title', 'pre', 'listing']);
-const TAG_NAME_CHAR_RE = /[A-Za-z0-9\-_]/;
+// 热路径字符码判定：与 JS 正则空白集合、标签名 ASCII 集合逐码元等价。
+function isWhitespaceCode(c) {
+  if (c <= 32) return c === 32 || (c >= 9 && c <= 13);
+  return c === 0xa0 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a)
+    || c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f
+    || c === 0x3000 || c === 0xfeff;
+}
+function isTagNameCode(c) {
+  return (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+    || (c >= 48 && c <= 57) || c === 45 || c === 95;
+}
+function isAsciiLetterCode(c) {
+  return (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
+}
 export { decodeEntities };
 
 function makeElement(ownerDocument, tag, inSvg) {
@@ -158,39 +171,48 @@ function dropLeadingLf(parent, data) {
 
 function parseStartTag(s, start, parentSvg) {
   // s[start] === '<' 且 s[start+1] 为字母
+  const n = s.length;
   let i = start + 1;
   const nameStart = i;
-  while (i < s.length && TAG_NAME_CHAR_RE.test(s[i])) i++;
+  while (i < n && isTagNameCode(s.charCodeAt(i))) i++;
   const tagLower = s.slice(nameStart, i).toLowerCase();
   const inSvg = Boolean(parentSvg || tagLower === 'svg');
   const tag = inSvg ? canonicalSvgTagName(tagLower) : tagLower;
   const attrs = [];
   let selfClosing = false;
-  while (i < s.length) {
-    while (i < s.length && /\s/.test(s[i])) i++;
-    if (i >= s.length) break;
+  while (i < n) {
+    while (i < n && isWhitespaceCode(s.charCodeAt(i))) i++;
+    if (i >= n) break;
     if (s[i] === '>') { i++; break; }
     if (s[i] === '/' && s[i + 1] === '>') { selfClosing = true; i += 2; break; }
     if (s[i] === '/') { i++; continue; }
     const aStart = i;
-    while (i < s.length && !/\s/.test(s[i]) && s[i] !== '=' && s[i] !== '>' && s[i] !== '/') i++;
+    while (i < n) {
+      const c = s.charCodeAt(i);
+      if (isWhitespaceCode(c) || c === 61 || c === 62 || c === 47) break;
+      i++;
+    }
     const rawAttrName = s.slice(aStart, i);
     const attrName = rawAttrName ? canonicalAttrName(rawAttrName, inSvg) : '';
-    while (i < s.length && /\s/.test(s[i])) i++;
+    while (i < n && isWhitespaceCode(s.charCodeAt(i))) i++;
     let value = '';
     if (s[i] === '=') {
       i++;
-      while (i < s.length && /\s/.test(s[i])) i++;
+      while (i < n && isWhitespaceCode(s.charCodeAt(i))) i++;
       const q = s[i];
       if (q === '"' || q === "'") {
         i++;
         const vStart = i;
-        while (i < s.length && s[i] !== q) i++;
+        while (i < n && s[i] !== q) i++;
         value = s.slice(vStart, i);
         if (s[i] === q) i++;
       } else {
         const vStart = i;
-        while (i < s.length && !/\s/.test(s[i]) && s[i] !== '>') i++;
+        while (i < n) {
+          const c = s.charCodeAt(i);
+          if (isWhitespaceCode(c) || c === 62) break;
+          i++;
+        }
         value = s.slice(vStart, i);
         // 无引号值紧跟的 `/>` 视为自闭合标记而非值的一部分（容错处理）。
         if (value.endsWith('/') && s[i] === '>') {
@@ -200,7 +222,13 @@ function parseStartTag(s, start, parentSvg) {
       }
     }
     // 重复属性首者胜（HTML 规范：后续同名属性丢弃），避免 id/class 等后写覆盖先行值。
-    if (attrName && !attrs.some(([n]) => n === attrName)) attrs.push([attrName, decodeEntities(value, { inAttribute: true })]);
+    if (attrName) {
+      let dup = false;
+      for (let k = 0; k < attrs.length; k++) {
+        if (attrs[k][0] === attrName) { dup = true; break; }
+      }
+      if (!dup) attrs.push([attrName, decodeEntities(value, { inAttribute: true })]);
+    }
   }
   return { tag, tagLower, attrs, selfClosing, end: i, inSvg };
 }
@@ -222,7 +250,7 @@ function findRawtextClose(s, from, tagLower) {
     if (nameStart + tagLen <= n
       && s.slice(nameStart, nameStart + tagLen).toLowerCase() === tagLower) {
       const next = s[nameStart + tagLen];
-      if (next === undefined || next === '>' || next === '/' || /\s/.test(next)) {
+      if (next === undefined || next === '>' || next === '/' || isWhitespaceCode(s.charCodeAt(nameStart + tagLen))) {
         const gt = s.indexOf('>', nameStart + tagLen);
         return { contentEnd: hit, after: gt < 0 ? n : gt + 1 };
       }
@@ -331,9 +359,9 @@ export function parseHtmlFragment(html, options = {}) {
     if (s.startsWith('</', i)) {
       pendingLfDrop = false;
       let j = i + 2;
-      while (j < n && /\s/.test(s[j])) j++;
+      while (j < n && isWhitespaceCode(s.charCodeAt(j))) j++;
       const nameStart = j;
-      while (j < n && TAG_NAME_CHAR_RE.test(s[j])) j++;
+      while (j < n && isTagNameCode(s.charCodeAt(j))) j++;
       const name = s.slice(nameStart, j).toLowerCase();
       const gt = s.indexOf('>', j);
       i = gt < 0 ? n : gt + 1;
@@ -382,7 +410,7 @@ export function parseHtmlFragment(html, options = {}) {
       }
       continue;
     }
-    if (s[i] === '<' && /[A-Za-z]/.test(s[i + 1] || '')) {
+    if (s[i] === '<' && isAsciiLetterCode(s.charCodeAt(i + 1))) {
       const parsed = parseStartTag(s, i, currentSvg());
       // Implied end tags (HTML context only; SVG subtrees keep nesting).
       if (!parsed.inSvg) {
