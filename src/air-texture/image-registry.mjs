@@ -72,7 +72,7 @@ function trackedRead(gl, read) {
   if (sig === null) return undefined;
   try {
     if (sig === undefined) {
-      for (const name of ['getParameter', 'activeTexture', 'bindTexture', 'pixelStorei']) {
+      for (const name of TRACKED_READ_METHODS) {
         const desc = Object.getOwnPropertyDescriptor(gl, name);
         if (desc && (desc.get || desc.set)) {
           TRACKED_READ_SIG.set(gl, null);
@@ -156,6 +156,26 @@ function safeErrorCode(err) {
 }
 
 const STALE_LOAD_CODE = 'ERR_AIR_TEXTURE_STALE_LOAD';
+
+// HOTC11: per-load hot-path names hoisted out of buildTextureOptions /
+// captureUploadGLState / trackedRead so a lookup no longer allocates fresh
+// name arrays or per-call predicate closures. Contents and order unchanged.
+const PREMULTIPLY_HINT_NAMES = Object.freeze(['premultiply', 'premultiplyAlpha', 'premultipliedAlpha']);
+const FLIP_Y_HINT_NAMES = Object.freeze(['flipY', 'flipYWebGL']);
+const TRACKED_READ_METHODS = Object.freeze(['getParameter', 'activeTexture', 'bindTexture', 'pixelStorei']);
+const UNPACK_STATE_NAMES = Object.freeze([
+  'UNPACK_SKIP_PIXELS',
+  'UNPACK_SKIP_ROWS',
+  'UNPACK_FLIP_Y_WEBGL',
+  'UNPACK_PREMULTIPLY_ALPHA_WEBGL',
+  'UNPACK_ALIGNMENT',
+]);
+
+function isNearestHint(value) {
+  if (typeof value !== 'string') return false;
+  const hint = value.trim().toLowerCase();
+  return hint === 'nearest' || hint === 'pixelated' || hint === 'crisp-edges' || hint === 'crisp_edges';
+}
 
 function describeValue(value) {
   // Error-message formatting must never throw on its own (M861).
@@ -242,10 +262,10 @@ function buildTextureOptions(entry, decoded) {
   // transform (in-process, below); GL flags are always forwarded false so
   // createTexture never premultiplies/flips a second time and native
   // sources land unpremultiplied + unflipped under the manager's UNPACK pin.
-  const premultiplyRequest = resolveBoolHintOf(decoded, ['premultiply', 'premultiplyAlpha', 'premultipliedAlpha'])
+  const premultiplyRequest = resolveBoolHintOf(decoded, PREMULTIPLY_HINT_NAMES)
     ?? entry.premultiplyHint
     ?? (entry.defaultPremultiplyAlpha === true);
-  const flipYRequest = resolveBoolHintOf(decoded, ['flipY', 'flipYWebGL'])
+  const flipYRequest = resolveBoolHintOf(decoded, FLIP_Y_HINT_NAMES)
     ?? entry.flipYHint
     ?? (entry.defaultFlipY === true);
   const appliedPremultiply = data !== undefined ? premultiplyRequest : false;
@@ -261,19 +281,14 @@ function buildTextureOptions(entry, decoded) {
   // hint so the texture manager selects NEAREST for BOTH filters. Plain
   // entries without hints keep their registered/default LINEAR filtering,
   // which is what every glyph/font atlas path relies on.
-  const wantsNearest = (value) => {
-    if (typeof value !== 'string') return false;
-    const hint = value.trim().toLowerCase();
-    return hint === 'nearest' || hint === 'pixelated' || hint === 'crisp-edges' || hint === 'crisp_edges';
-  };
   const decodedHint = decoded && isObjectLike(decoded);
   const entryHint = entry.sampling !== undefined
     ? entry.sampling
     : (entry.imageRendering !== undefined ? entry.imageRendering : undefined);
-  if (wantsNearest(decodedHint ? decoded.sampling : undefined)
-    || wantsNearest(decodedHint ? decoded.imageRendering : undefined)
-    || wantsNearest(decodedHint ? decoded.filter : undefined)
-    || wantsNearest(entryHint)) {
+  if (isNearestHint(decodedHint ? decoded.sampling : undefined)
+    || isNearestHint(decodedHint ? decoded.imageRendering : undefined)
+    || isNearestHint(decodedHint ? decoded.filter : undefined)
+    || isNearestHint(entryHint)) {
     opts.sampling = 'nearest';
     const rendering = decodedHint && typeof decoded.imageRendering === 'string'
       ? decoded.imageRendering.trim().toLowerCase()
@@ -399,8 +414,7 @@ function readBoundTexture2DSafe(gl, getParameter, bindingEnum) {
 
 function captureUploadGLState(manager, fallbackGl) {
   const managerGl = readPropSafe(manager, 'gl');
-  const isContext = (v) => v !== null && (typeof v === 'object' || typeof v === 'function');
-  const gl = isContext(managerGl) ? managerGl : (isContext(fallbackGl) ? fallbackGl : null);
+  const gl = isObjectLike(managerGl) ? managerGl : (isObjectLike(fallbackGl) ? fallbackGl : null);
   if (!gl) {
     const saveForDraw = readPropSafe(manager, 'saveUploadContextForDraw');
     if (typeof saveForDraw === 'function') {
@@ -421,7 +435,8 @@ function captureUploadGLState(manager, fallbackGl) {
   const texture2dEnum = glEnumOf(gl, 'TEXTURE_2D');
 
   const unpack = [];
-  for (const name of ['UNPACK_SKIP_PIXELS', 'UNPACK_SKIP_ROWS', 'UNPACK_FLIP_Y_WEBGL', 'UNPACK_PREMULTIPLY_ALPHA_WEBGL', 'UNPACK_ALIGNMENT']) {
+  for (let nameIndex = 0; nameIndex < UNPACK_STATE_NAMES.length; nameIndex += 1) {
+    const name = UNPACK_STATE_NAMES[nameIndex];
     const pname = glEnumOf(gl, name);
     let value;
     let have = false;
@@ -438,7 +453,7 @@ function captureUploadGLState(manager, fallbackGl) {
       }
     }
     if (have && (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)))) {
-      unpack.push([pname, value]);
+      unpack.push(pname, value);
     }
   }
 
@@ -544,8 +559,9 @@ function restoreUploadGLState(state) {
   const bindTexture = readPropSafe(gl, 'bindTexture');
   const activeTexture = readPropSafe(gl, 'activeTexture');
   if (typeof pixelStorei === 'function') {
-    for (const [pname, value] of state.unpack) {
-      try { pixelStorei.call(gl, pname, value); } catch (_err) { /* best-effort */ }
+    const unpack = state.unpack;
+    for (let unpackIndex = 0; unpackIndex < unpack.length; unpackIndex += 2) {
+      try { pixelStorei.call(gl, unpack[unpackIndex], unpack[unpackIndex + 1]); } catch (_err) { /* best-effort */ }
     }
   }
 
@@ -564,8 +580,9 @@ function restoreUploadGLState(state) {
     // Re-apply raw-saved unpack values after any manager-context restore so
     // every host unpack flag wins over manager defaults.
     if (typeof pixelStorei === 'function') {
-      for (const [pname, value] of state.unpack) {
-        try { pixelStorei.call(gl, pname, value); } catch (_err) { /* best-effort */ }
+      const unpack = state.unpack;
+      for (let unpackIndex = 0; unpackIndex < unpack.length; unpackIndex += 2) {
+        try { pixelStorei.call(gl, unpack[unpackIndex], unpack[unpackIndex + 1]); } catch (_err) { /* best-effort */ }
       }
     }
   }
