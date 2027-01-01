@@ -750,103 +750,207 @@ function metricsProviderMemoId(provider) {
 }
 
 const METRICS_PROVIDER_VERSION_KEYS = ['version', 'revision', 'generation', 'epoch'];
+const WRAP_KEY_FLOAT64_COUNT = 11;
+const WRAP_KEY_BINARY_BUFFER = new ArrayBuffer(WRAP_KEY_FLOAT64_COUNT * 8);
+const wrapKeyFloat64View = new Float64Array(WRAP_KEY_BINARY_BUFFER);
+const wrapKeyUint16View = new Uint16Array(WRAP_KEY_BINARY_BUFFER);
+const WRAP_KEY_FLAG_BASE = 0xE000;
+const stringFromCharCode = String.fromCharCode;
 
-function metricsProviderVersionToken(provider) {
-  let out = '';
+// Fixed tags aligned 1:1 with FACE_PASSTHROUGH_KEYS: each slot emits its tag iff
+// face[FACE_PASSTHROUGH_KEYS[i]] !== undefined, so absent vs present values are
+// distinguishable and the slot order is fixed.
+const WRAP_FACE_EXTRA_TAGS = Object.freeze([
+  'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J',
+  'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T',
+]);
+
+function appendProviderVersionToken(out, provider) {
   for (let ki = 0; ki < METRICS_PROVIDER_VERSION_KEYS.length; ki += 1) {
-    const key = METRICS_PROVIDER_VERSION_KEYS[ki];
     let raw;
     try {
-      raw = provider[key];
+      raw = provider[METRICS_PROVIDER_VERSION_KEYS[ki]];
     } catch (_versionReadError) {
       continue;
     }
-    if (typeof raw === 'number' && Number.isFinite(raw)) out += `${key}:${raw};`;
-    else if (typeof raw === 'string' && raw.length <= 64) out += `${key}:${raw.length}:${raw};`;
+    if (typeof raw === 'number' && Number.isFinite(raw)) out += 'n' + ki + ':' + raw + ';';
+    else if (typeof raw === 'string' && raw.length <= 64) out += 's' + ki + ':' + raw.length + ':' + raw + ';';
   }
-  return out;
+  return out + '|';
 }
 
-// Stable, collision-free serializer for memo keys: length-prefixed strings,
-// exact number round-trips, sorted object keys. Returns null for values that
-// cannot be serialized exactly (functions, symbols, cycles, deep nesting) so
-// the caller skips memoization instead of risking a weak fingerprint.
-function memoSerializeValue(value, depth = 0, seen = null) {
-  if (value === null) return 'n';
+// Self-delimiting, prefix-free value encoding for rare non-primitive face
+// passthrough values (font arrays such as familyList / fontVariantNumeric,
+// small feature/variation settings bags) and non-string family / locale /
+// direction values:
+//   'z' null, 'u' undefined, 'b1'/'b0' boolean,
+//   'd' + number + ';' (';' never occurs in String(number)), 'i' + bigint + ';',
+//   's' + utf16Length + ':' + string (exact code-unit length skips any chars),
+//   'a' + count + '[' + elements + ']' / 'o' + count + '{' + (E(key)+E(value))* + '}'.
+// Primitive strings never allocate arrays, Sets or intermediate parts arrays.
+// Returns null for values that cannot be encoded exactly (functions, symbols,
+// cycles, depth > 4) so the caller skips memoization instead of caching a weak key.
+function encodeMemoValue(value, depth, ancestors) {
+  if (value === null) return 'z';
   const type = typeof value;
+  if (type === 'string') return 's' + value.length + ':' + value;
+  if (type === 'number') return 'd' + (Object.is(value, -0) ? '-0' : String(value)) + ';';
   if (type === 'undefined') return 'u';
   if (type === 'boolean') return value ? 'b1' : 'b0';
-  if (type === 'number') return `d${Object.is(value, -0) ? '-0' : String(value)}`;
-  if (type === 'string') return `s${value.length}:${value}`;
-  if (type === 'bigint') return `i${value.toString()}`;
-  if (type !== 'object') return null;
-  if (depth > 4) return null;
-  const activeSeen = seen === null ? new Set() : seen;
-  if (activeSeen.has(value)) return null;
-  activeSeen.add(value);
+  if (type === 'bigint') return 'i' + value.toString() + ';';
+  if (type !== 'object' || depth > 4) return null;
+  if (ancestors !== null) {
+    for (let i = 0; i < ancestors.length; i += 1) {
+      if (ancestors[i] === value) return null;
+    }
+  }
+  const nextAncestors = ancestors === null ? [value] : ancestors.concat(value);
   try {
     if (Array.isArray(value)) {
-      const parts = new Array(value.length);
-      for (let i = 0; i < value.length; i += 1) {
-        const part = memoSerializeValue(value[i], depth + 1, activeSeen);
+      const n = value.length;
+      let out = 'a' + n + '[';
+      for (let i = 0; i < n; i += 1) {
+        const part = encodeMemoValue(value[i], depth + 1, nextAncestors);
         if (part === null) return null;
-        parts[i] = part;
+        out += part;
       }
-      return `[${parts.join(',')}]`;
+      return out + ']';
     }
     const keys = Object.keys(value).sort();
-    const parts = new Array(keys.length);
+    let out = 'o' + keys.length + '{';
     for (let i = 0; i < keys.length; i += 1) {
-      const key = keys[i];
-      const encodedKey = memoSerializeValue(key, depth + 1, activeSeen);
-      const encodedValue = memoSerializeValue(value[key], depth + 1, activeSeen);
-      if (encodedKey === null || encodedValue === null) return null;
-      parts[i] = `${encodedKey}=${encodedValue}`;
+      const k = keys[i];
+      const encodedValue = encodeMemoValue(value[k], depth + 1, nextAncestors);
+      if (encodedValue === null) return null;
+      out += 's' + k.length + ':' + k + encodedValue;
     }
-    return `{${parts.join(',')}}`;
+    return out + '}';
   } catch (_serializeError) {
     return null;
-  } finally {
-    activeSeen.delete(value);
   }
 }
 
-function buildLayoutWrapMemoKey(params) {
-  const providerId = metricsProviderMemoId(params.provider);
+function encodeMemoField(value) {
+  if (typeof value === 'string') return 's' + value.length + ':' + value;
+  return encodeMemoValue(value, 0, null);
+}
+
+function buildLayoutWrapFaceExtraKey(face) {
+  let extra = '';
+  for (let i = 0; i < FACE_PASSTHROUGH_KEYS.length; i += 1) {
+    const value = face[FACE_PASSTHROUGH_KEYS[i]];
+    if (value === undefined) continue;
+    const encoded = encodeMemoField(value);
+    if (encoded === null) return null;
+    extra += WRAP_FACE_EXTRA_TAGS[i] + encoded;
+  }
+  return extra;
+}
+
+// Fast single-pass key for layoutText's wrap memo:
+//  - The 10 wrapping/line-box/metric numbers + weight are packed as exact IEEE-754
+//    binary64 words into a fixed 45-UTF16-unit header (no String(number) calls;
+//    distinguishes -0/+0, Infinity and NaN markers; fixed width so zero delimiter
+//    ambiguity) plus a trailing private-use flag code unit packing the 6 booleans.
+//  - Strings are length-prefixed (`len:value`) and concatenated as O(1) V8 cons
+//    strings with zero per-field object wrappers and zero part-array allocation
+//    (V8 flattens once inside Map.get / Map.set).
+//  - reader.face's 7 makeMetricReader fields collapse losslessly: fontFamily ===
+//    family and sizePx === fontSizePx === fontSize (fontSizePx is in the numeric
+//    header); family, style (and non-number weight fallback) + the 20 optional
+//    FACE_PASSTHROUGH_KEYS entries carry fixed-order tags.
+//  - rawInputText + textTransform + whiteSpace already determine visualFullText
+//    and normalized deterministically, so those two derived strings do not need
+//    to be serialized into the key.
+function buildLayoutWrapMemoKey(
+  provider,
+  reader,
+  rawInputText,
+  textTransform,
+  whiteSpace,
+  textAlign,
+  fontSizePx,
+  letterSpacing,
+  wordSpacing,
+  lineHeightPx,
+  maxWidth,
+  canWrap,
+  preserveSpaces,
+  includeKerning,
+  tabStops,
+  tabSizePx,
+  tabularNumeric,
+  hasFontIdResolver,
+  localeKey,
+  directionKey,
+) {
+  const providerId = metricsProviderMemoId(provider);
   if (providerId === 0) return null;
-  const faceKey = memoSerializeValue(params.reader.face);
-  if (faceKey === null) return null;
-  const metricsKey = [
-    memoSerializeValue(params.reader.ascentPx),
-    memoSerializeValue(params.reader.descentPx),
-    memoSerializeValue(params.reader.lineGapPx),
-    memoSerializeValue(params.reader.naturalLineHeightPx),
-  ].join('|');
-  return [
-    `pid:${providerId}`,
-    `pver:${metricsProviderVersionToken(params.provider)}`,
-    `met:${metricsKey}`,
-    `face:${faceKey}`,
-    `txt:${memoSerializeValue(params.rawInputText)}`,
-    `vis:${memoSerializeValue(params.visualFullText)}`,
-    `norm:${memoSerializeValue(params.normalized)}`,
-    `fs:${memoSerializeValue(params.fontSizePx)}`,
-    `ls:${memoSerializeValue(params.letterSpacing)}`,
-    `ws:${memoSerializeValue(params.wordSpacing)}`,
-    `lh:${memoSerializeValue(params.lineHeightPx)}`,
-    `mw:${memoSerializeValue(params.maxWidth)}`,
-    `cw:${params.canWrap ? 1 : 0}`,
-    `ps:${params.preserveSpaces ? 1 : 0}`,
-    `wsp:${memoSerializeValue(params.whiteSpace)}`,
-    `ta:${memoSerializeValue(params.textAlign)}`,
-    `tt:${memoSerializeValue(params.textTransform)}`,
-    `k:${params.includeKerning ? 1 : 0}`,
-    `tab:${params.tabStops ? 1 : 0}:${memoSerializeValue(params.tabSizePx)}`,
-    `tn:${params.tabularNumeric ? 1 : 0}`,
-    `gf:${params.hasFontIdResolver ? 1 : 0}`,
-    `loc:${memoSerializeValue(params.localeKey)}`,
-    `dir:${memoSerializeValue(params.directionKey)}`,
-  ].join('\u0001');
+
+  const face = reader.face;
+  const familyEncoded = encodeMemoField(face.family);
+  if (familyEncoded === null) return null;
+  const styleEncoded = encodeMemoField(face.style);
+  if (styleEncoded === null) return null;
+  const hasNumericWeight = typeof face.weight === 'number';
+  const weightPart = hasNumericWeight ? '' : encodeMemoValue(face.weight, 0, null);
+  if (weightPart === null) return null;
+  const faceExtra = buildLayoutWrapFaceExtraKey(face);
+  if (faceExtra === null) return null;
+  const locPart = localeKey === undefined ? 'u' : encodeMemoField(localeKey);
+  if (locPart === null) return null;
+  const dirPart = directionKey === undefined ? 'u' : encodeMemoField(directionKey);
+  if (dirPart === null) return null;
+  const versionToken = appendProviderVersionToken('', provider);
+
+  // Write the shared scratch buffer only after all value encoders / provider
+  // getters have run, then immediately copy the words into immutable strings via
+  // String.fromCharCode (which never invokes user JS), so reentrant layoutText
+  // calls from getters cannot observe half-written header state.
+  wrapKeyFloat64View[0] = reader.ascentPx;
+  wrapKeyFloat64View[1] = reader.descentPx;
+  wrapKeyFloat64View[2] = reader.lineGapPx;
+  wrapKeyFloat64View[3] = reader.naturalLineHeightPx;
+  wrapKeyFloat64View[4] = fontSizePx;
+  wrapKeyFloat64View[5] = letterSpacing;
+  wrapKeyFloat64View[6] = wordSpacing;
+  wrapKeyFloat64View[7] = lineHeightPx;
+  wrapKeyFloat64View[8] = maxWidth;
+  wrapKeyFloat64View[9] = tabSizePx;
+  wrapKeyFloat64View[10] = hasNumericWeight ? face.weight : NaN;
+
+  const flags = WRAP_KEY_FLAG_BASE
+    | (canWrap ? 1 : 0)
+    | (preserveSpaces ? 2 : 0)
+    | (includeKerning ? 4 : 0)
+    | (tabStops ? 8 : 0)
+    | (tabularNumeric ? 16 : 0)
+    | (hasFontIdResolver ? 32 : 0);
+
+  const numericHeader = stringFromCharCode(
+    wrapKeyUint16View[0], wrapKeyUint16View[1], wrapKeyUint16View[2], wrapKeyUint16View[3],
+    wrapKeyUint16View[4], wrapKeyUint16View[5], wrapKeyUint16View[6], wrapKeyUint16View[7],
+    wrapKeyUint16View[8], wrapKeyUint16View[9], wrapKeyUint16View[10], wrapKeyUint16View[11],
+    wrapKeyUint16View[12], wrapKeyUint16View[13], wrapKeyUint16View[14], wrapKeyUint16View[15],
+    wrapKeyUint16View[16], wrapKeyUint16View[17], wrapKeyUint16View[18], wrapKeyUint16View[19],
+    wrapKeyUint16View[20], wrapKeyUint16View[21], wrapKeyUint16View[22], wrapKeyUint16View[23],
+    wrapKeyUint16View[24], wrapKeyUint16View[25], wrapKeyUint16View[26], wrapKeyUint16View[27],
+    wrapKeyUint16View[28], wrapKeyUint16View[29], wrapKeyUint16View[30], wrapKeyUint16View[31],
+    wrapKeyUint16View[32], wrapKeyUint16View[33], wrapKeyUint16View[34], wrapKeyUint16View[35],
+    wrapKeyUint16View[36], wrapKeyUint16View[37], wrapKeyUint16View[38], wrapKeyUint16View[39],
+    wrapKeyUint16View[40], wrapKeyUint16View[41], wrapKeyUint16View[42], wrapKeyUint16View[43],
+    flags,
+  );
+
+  let key = numericHeader
+    + versionToken
+    + providerId + ',' + familyEncoded + styleEncoded + weightPart + faceExtra
+    + rawInputText.length + ':' + rawInputText;
+  key += textTransform.length + ':' + textTransform
+    + whiteSpace.length + ':' + whiteSpace
+    + textAlign.length + ':' + textAlign
+    + locPart + dirPart;
+  return key;
 }
 
 function getLayoutWrapMemo(key) {
@@ -2620,12 +2724,13 @@ export function layoutText(options = {}) {
   // 输入变化都会得到新 key 并重算。超长文本或不可稳定序列化的输入直接不走缓存。
   const memoKey = rawInputText.length <= LAYOUT_WRAP_MEMO_MAX_TEXT_LENGTH
     && normalized.length <= LAYOUT_WRAP_MEMO_MAX_TEXT_LENGTH
-    ? buildLayoutWrapMemoKey({
-      provider: resolvedMetricsProvider,
+    ? buildLayoutWrapMemoKey(
+      resolvedMetricsProvider,
       reader,
       rawInputText,
-      visualFullText,
-      normalized,
+      textTransform,
+      whiteSpace,
+      textAlign,
       fontSizePx,
       letterSpacing,
       wordSpacing,
@@ -2633,17 +2738,14 @@ export function layoutText(options = {}) {
       maxWidth,
       canWrap,
       preserveSpaces,
-      whiteSpace,
-      textAlign,
-      textTransform,
       includeKerning,
       tabStops,
       tabSizePx,
       tabularNumeric,
-      hasFontIdResolver: Boolean(reader.getFontId),
-      localeKey: opts.locale,
-      directionKey: opts.direction,
-    })
+      reader.getFontId !== undefined,
+      opts.locale,
+      opts.direction,
+    )
     : null;
   const memoEntry = memoKey === null ? undefined : getLayoutWrapMemo(memoKey);
   let rawLines;
