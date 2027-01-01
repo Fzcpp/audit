@@ -105,7 +105,7 @@ function samePageState(a, b) {
     && a.shelfHeight === b.shelfHeight;
 }
 
-function snapshotPages(atlas) {
+function rawPages(atlas) {
   if (!atlas || typeof atlas.getPages !== 'function') return null;
   let pages;
   try {
@@ -113,10 +113,15 @@ function snapshotPages(atlas) {
   } catch (_pagesError) {
     return null;
   }
-  if (!Array.isArray(pages)) return null;
+  return Array.isArray(pages) ? pages : null;
+}
+
+function snapshotPages(atlas) {
+  const pages = rawPages(atlas);
+  if (!pages) return null;
   const states = [];
-  for (const page of pages) {
-    const state = pageState(page);
+  for (let index = 0; index < pages.length; index += 1) {
+    const state = pageState(pages[index]);
     if (state) states.push(state);
   }
   return states;
@@ -171,11 +176,14 @@ export function trackAtlasMutations(atlas) {
   const lastUsed = new Map();
 
   function livePageList() {
-    const states = snapshotPages(atlas);
-    if (!states) return null;
-    const pages = states.map((state) => state.page);
+    const raw = rawPages(atlas);
+    if (!raw) return null;
+    const pages = [];
     const byKey = new Map();
-    for (const page of pages) {
+    for (let index = 0; index < raw.length; index += 1) {
+      const page = raw[index];
+      if (!page || typeof page !== 'object') continue;
+      pages.push(page);
       const key = residencyKey(page);
       if (key !== null) byKey.set(key, page);
     }
@@ -203,8 +211,9 @@ export function trackAtlasMutations(atlas) {
   }
 
   function rememberRepresentative(key, ref) {
-    if (lastKnownLive && lastKnownLive.has(key)) {
-      representatives.set(key, lastKnownLive.get(key));
+    const livePage = lastKnownLive !== null ? lastKnownLive.get(key) : undefined;
+    if (livePage !== undefined) {
+      representatives.set(key, livePage);
       return;
     }
     if (ref && typeof ref === 'object') representatives.set(key, ref);
@@ -213,7 +222,7 @@ export function trackAtlasMutations(atlas) {
   function unpinVanishedPages() {
     const live = livePageList();
     if (live === null || lastKnownLive === null) return;
-    for (const key of Array.from(pinned)) {
+    for (const key of pinned) {
       const livePage = lastKnownLive.get(key);
       if (livePage === undefined) {
         pinned.delete(key);
@@ -232,7 +241,7 @@ export function trackAtlasMutations(atlas) {
         representatives.set(key, livePage);
       }
     }
-    for (const key of Array.from(lastUsed.keys())) {
+    for (const key of lastUsed.keys()) {
       if (!lastKnownLive.has(key)) lastUsed.delete(key);
     }
   }
@@ -312,8 +321,9 @@ export function trackAtlasMutations(atlas) {
       return building !== null && building.has(key);
     },
     residentPages() {
-      const residentKeys = new Set(pinned);
-      if (building !== null) {
+      const buildingActive = building !== null;
+      const residentKeys = buildingActive ? new Set(pinned) : pinned;
+      if (buildingActive) {
         for (const key of building) residentKeys.add(key);
       }
       const live = livePageList();
@@ -384,14 +394,34 @@ export function trackAtlasMutations(atlas) {
             invalidation += 1;
             generation += 1;
           } else {
-            const beforeByPage = new Map();
-            for (const state of before) beforeByPage.set(state.page, state);
-            let changed = after.length !== before.length;
-            for (const state of after) {
-              const previous = beforeByPage.get(state.page);
-              if (!previous || !samePageState(previous, state)) {
-                markPage(state.page);
-                changed = true;
+            let aligned = after.length === before.length;
+            if (aligned) {
+              for (let index = 0; index < after.length; index += 1) {
+                if (before[index].page !== after[index].page) {
+                  aligned = false;
+                  break;
+                }
+              }
+            }
+            let changed = false;
+            if (aligned) {
+              for (let index = 0; index < after.length; index += 1) {
+                const state = after[index];
+                if (!samePageState(before[index], state)) {
+                  markPage(state.page);
+                  changed = true;
+                }
+              }
+            } else {
+              const beforeByPage = new Map();
+              for (const state of before) beforeByPage.set(state.page, state);
+              changed = after.length !== before.length;
+              for (const state of after) {
+                const previous = beforeByPage.get(state.page);
+                if (!previous || !samePageState(previous, state)) {
+                  markPage(state.page);
+                  changed = true;
+                }
               }
             }
             if (changed) generation += 1;
