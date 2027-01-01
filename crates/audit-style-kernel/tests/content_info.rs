@@ -11,6 +11,7 @@ use audit_style_kernel::content::{
 };
 use audit_style_kernel::core_embed::{self, ABI_FUNCTION_EXPORTS};
 use audit_style_kernel::{abi, KernelSession, STATUS_OK};
+use std::collections::BTreeSet;
 
 const TAG_LIST: u8 = 1;
 const TAG_COMPLEX: u8 = 2;
@@ -182,23 +183,37 @@ fn content_rows(session: &KernelSession) -> Vec<audit_style_kernel::content::Dec
 
 #[test]
 fn export_surface_counts_per_feature_combination() {
-    let expected_len = if cfg!(feature = "abi-v3") { 20 } else { 18 }
+    let expected_len = 15
+        + if cfg!(feature = "content-info") { 3 } else { 0 }
+        + if cfg!(feature = "abi-v3") { 2 } else { 0 }
         + if cfg!(feature = "selector-parse") { 8 } else { 0 }
         + if cfg!(feature = "selector-query") { 5 } else { 0 }
         + if cfg!(feature = "values-parse") { 11 } else { 0 }
         + if cfg!(feature = "inline-parse") { 11 } else { 0 }
         + if cfg!(feature = "clip-geometry-box") { 2 } else { 0 }
-        + if cfg!(feature = "values-parse-ext") { 9 } else { 0 }
+        + if cfg!(feature = "values-parse-ext") { 33 } else { 0 }
         + if cfg!(feature = "inline-parse-ext") { 3 } else { 0 }
         + if cfg!(feature = "computed-extras") { 8 } else { 0 };
     assert_eq!(ABI_FUNCTION_EXPORTS.len(), expected_len);
+    let unique: BTreeSet<&str> = ABI_FUNCTION_EXPORTS.iter().copied().collect();
+    assert_eq!(unique.len(), ABI_FUNCTION_EXPORTS.len());
+    assert_eq!(unique.len(), expected_len);
     assert!(ABI_FUNCTION_EXPORTS.contains(&"air_style_content_count"));
     assert!(ABI_FUNCTION_EXPORTS.contains(&"air_style_content_ptr"));
     assert!(ABI_FUNCTION_EXPORTS.contains(&"air_style_content_len"));
-    assert_eq!(
-        ABI_FUNCTION_EXPORTS.contains(&"air_style_publish_segments"),
-        cfg!(feature = "abi-v3")
-    );
+    for (name, enabled) in [
+        ("air_style_publish_segments", cfg!(feature = "abi-v3")),
+        ("air_style_selector_parse", cfg!(feature = "selector-parse")),
+        ("air_style_selector_query", cfg!(feature = "selector-query")),
+        ("air_style_value_parse_color", cfg!(feature = "values-parse")),
+        ("air_style_inline_parse_css_text", cfg!(feature = "inline-parse")),
+        ("air_style_clip_refbox_map_ptr", cfg!(feature = "clip-geometry-box")),
+        ("air_style_value_parse_shadow_list", cfg!(feature = "values-parse-ext")),
+        ("air_style_inline_serialize_entries", cfg!(feature = "inline-parse-ext")),
+        ("air_style_extras_count", cfg!(feature = "computed-extras")),
+    ] {
+        assert_eq!(ABI_FUNCTION_EXPORTS.contains(&name), enabled, "{name}");
+    }
     assert_eq!(core_embed::abi_version(), 1);
     core_embed::init();
 }
