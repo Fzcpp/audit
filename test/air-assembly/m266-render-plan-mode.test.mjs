@@ -4,9 +4,9 @@
 //
 // Covers: the kernel render-plan core adapter always runs (legacy mode option
 // keys on the JS options object are ignored and never switch the path),
-// kernel mode on a dist unified-core binding and via an explicit renderPlanCore
-// binding with frame parity, fail-closed without a RENDER-capable core at frame
-// time, invalid unifiedCore bindings fail closed at construction, and M413
+// kernel-only operation on a dist unified-core binding and via an explicit
+// renderPlanCore binding with frame parity, fail-closed without a RENDER-capable
+// core at frame time, invalid unifiedCore bindings fail closed at construction, and M413
 // fail-closed semantics: the removed `renderPlanFallback` escape hatch is not
 // exposed and cannot rescue a typed kernel error.
 
@@ -205,11 +205,11 @@ test('M266/M482 kernel-only: dist unifiedCore forwards to runtime kernel adapter
     await Promise.all([defaultHandle.ready, kernelHandle.ready]);
     assert.equal('renderPlanMode' in defaultHandle, false, 'no legacy mode knob on the handle');
     assert.equal('renderPlanFallback' in defaultHandle, false);
-    assert.ok(defaultHandle.runtime.renderPlanCore, 'default kernel mode resolved a render-plan core adapter');
+    assert.ok(defaultHandle.runtime.renderPlanCore, 'default kernel-only assembly resolved a render-plan core adapter');
     assert.equal(defaultHandle.runtime.renderPlanCore.coreAbiVersion, 5, 'dist core adapter reports ABI 5');
     assert.equal('renderPlanMode' in kernelHandle, false, 'legacy render-plan mode key never reaches the handle');
     assert.equal('renderPlanFallback' in kernelHandle, false);
-    assert.ok(kernelHandle.runtime.renderPlanCore, 'kernel mode resolved a render-plan core adapter');
+    assert.ok(kernelHandle.runtime.renderPlanCore, 'kernel-only assembly resolved a render-plan core adapter');
     assert.equal(kernelHandle.runtime.renderPlanCore, kernelHandle.runtime.renderPlanKernel, 'adapter exposed through both accessors');
     assert.equal(kernelHandle.runtime.renderPlanCore.coreAbiVersion, 5, 'dist core adapter reports ABI 5');
 
@@ -252,7 +252,7 @@ test('M266 kernel-only: explicit renderPlanCore binding renders and a missing re
 
     assert.equal(noRenderCoreHandle.runtime.renderPlanCore, null, 'no render-plan core resolved from non-RENDER binding');
     const failed = noRenderCoreHandle.renderFrame(16);
-    assert.equal(failed.rendered, false, 'kernel mode without a render-plan core fails closed');
+    assert.equal(failed.rendered, false, 'kernel-only assembly without a render-plan core fails closed');
     assert.equal(failed.code, RUNTIME_KERNEL_ERROR_CODES.KERNEL_UNAVAILABLE);
     assert.match(String(failed.error), /render-plan core adapter/);
     const stats = noRenderCoreHandle.getStats();

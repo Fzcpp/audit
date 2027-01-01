@@ -4,9 +4,9 @@
 // createLayoutEngine, skips the standalone auto-loader, and fails closed on
 // conflicting/invalid bindings. Kernel-only ABI 5: the injected binding is the
 // committed dist unified core (`crates/audit-core/dist/audit_core.wasm`,
-// capabilities 0x7ffffffe), render-plan and style kernel modes are the only
-// supported modes, and the retired standalone layout auto-load path fails
-// closed. wx-air-boot instance wiring stays compatible.
+// capabilities 0x7ffffffe), the render-plan and style kernels run
+// unconditionally with no mode selection, and the retired standalone layout
+// auto-load path fails closed. wx-air-boot instance wiring stays compatible.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
