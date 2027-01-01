@@ -20,10 +20,13 @@
  *
  * Session lifecycle: one `air_hit_session_new()` handle is held per adapter
  * and released by `dispose()`. `setScene(doc, packOptions)` packs the live
- * tree with `packHit1` and calls `air_hit_set_scene`; `hitTestDocument` /
+ * tree and calls `air_hit_set_scene`; `hitTestDocument` /
  * `collectHitElementsAtPoint` pack the live tree on every call and only
  * re-upload the scene when its fingerprint changed, so live layout/style/tree
- * mutations are always reflected (no stale scene).
+ * mutations are always reflected (no stale scene). Packing routes through the
+ * private memoized packer attached to `packHit1` (per-document scene cache
+ * verified input-by-input and word-by-word against the previous packed
+ * buffer), so an unchanged tree skips encoding and only pays a light walk.
  *
  * Fail-closed rules:
  *   - missing capability, wrong core/kernel ABI, missing exports, bad memory
@@ -458,6 +461,11 @@ function validateWordArray(words) {
   }
 }
 
+const PACKED_SCENE_MEMO_KEY = Symbol.for('audit.hit1-pack.memo');
+const memoPackHit1 = typeof packHit1[PACKED_SCENE_MEMO_KEY] === 'function'
+  ? packHit1[PACKED_SCENE_MEMO_KEY]
+  : packHit1;
+
 /**
  * Create a production hit-test adapter bound to a unified core handle.
  *
@@ -540,17 +548,32 @@ export function createHitCoreAdapter(options) {
 
   function packOptionsOf(input) {
     if (!input || typeof input !== 'object') return {};
-    const cached = packOptionsCache.get(input);
-    if (cached !== undefined) return cached;
-    const out = {};
-    if (typeof input.getLayoutOf === 'function') out.getLayoutOf = input.getLayoutOf;
-    if (typeof input.styleOf === 'function') out.styleOf = input.styleOf;
-    if (typeof input.boxExtrasOf === 'function') out.boxExtrasOf = input.boxExtrasOf;
-    if (typeof input.getBoxExtras === 'function') out.getBoxExtras = input.getBoxExtras;
-    if (input.sideTables !== undefined) out.sideTables = input.sideTables;
-    if (typeof input.getSideTables === 'function') out.getSideTables = input.getSideTables;
-    packOptionsCache.set(input, out);
-    return out;
+    let cached = packOptionsCache.get(input);
+    if (cached === undefined) {
+      const base = {};
+      if (typeof input.getLayoutOf === 'function') base.getLayoutOf = input.getLayoutOf;
+      if (typeof input.styleOf === 'function') base.styleOf = input.styleOf;
+      if (typeof input.boxExtrasOf === 'function') base.boxExtrasOf = input.boxExtrasOf;
+      if (typeof input.getBoxExtras === 'function') base.getBoxExtras = input.getBoxExtras;
+      if (typeof input.getSideTables === 'function') base.getSideTables = input.getSideTables;
+      cached = base;
+      packOptionsCache.set(input, cached);
+    }
+    const sideTables = safeGetOption(input, 'sideTables');
+    if (sideTables !== undefined) {
+      const out = Object.assign({}, cached);
+      out.sideTables = sideTables;
+      return out;
+    }
+    return cached;
+  }
+
+  function safeGetOption(input, key) {
+    try {
+      return input[key];
+    } catch {
+      return undefined;
+    }
   }
 
   function uploadPacked(packed) {
@@ -570,7 +593,7 @@ export function createHitCoreAdapter(options) {
   }
 
   function packAndUpload(doc, packOptions, expectedToken) {
-    const packed = packHit1(doc, packOptions);
+    const packed = memoPackHit1(doc, packOptions);
     if (expectedToken !== undefined && expectedToken !== null && expectedToken !== packed.fingerprint) {
       fail(
         HIT_CORE_ADAPTER_ERROR.STALE_SCENE,
@@ -730,7 +753,7 @@ export function createHitCoreAdapter(options) {
     if (!doc || typeof doc !== 'object') {
       fail(HIT_CORE_ADAPTER_ERROR.INVALID_OPTIONS, 'hit-core-adapter: setScene requires a document object', {});
     }
-    const packed = packHit1(doc, packOptionsOf(options));
+    const packed = memoPackHit1(doc, packOptionsOf(options));
     if (scene && scene.token === packed.fingerprint && scene.nodeCount === packed.nodeCount) {
       scene.nodes = packed.nodes;
     } else {
@@ -767,7 +790,7 @@ export function createHitCoreAdapter(options) {
     }
     let activeScene = scene;
     if (opts.doc && typeof opts.doc === 'object') {
-      const fresh = packHit1(opts.doc, packOptionsOf(opts));
+      const fresh = memoPackHit1(opts.doc, packOptionsOf(opts));
       if (opts.checkFresh !== false && fresh.fingerprint !== scene.token) {
         fail(
           HIT_CORE_ADAPTER_ERROR.STALE_SCENE,
