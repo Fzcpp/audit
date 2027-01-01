@@ -23,7 +23,7 @@ function stripCommentsAndStrings(text) {
 test('air-input source has the expected module set, non-empty, LF-only line endings', () => {
   const files = srcFiles();
   assert.deepEqual(files, [
-    'bridge.mjs', 'focus.mjs', 'geometry.mjs', 'hit-core-adapter.mjs', 'hit-test.mjs', 'hit1-pack.mjs', 'index.mjs', 'transform.mjs',
+    'bridge.mjs', 'focus.mjs', 'geometry.mjs', 'hit-core-adapter.mjs', 'hit1-pack.mjs', 'index.mjs', 'transform.mjs',
   ]);
   for (const file of files) {
     const raw = readFileSync(join(srcDir, file), 'utf8');
