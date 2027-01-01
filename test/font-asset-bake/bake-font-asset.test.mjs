@@ -21,6 +21,7 @@ import {
   kernForPair,
   codePointInIntervals,
 } from '../../tools/font-asset-bake/font-asset-format.mjs';
+import { readSfntXHeightUnits } from '../../tools/air-font-bake/subset.mjs';
 
 const WASM_PATH = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
 
@@ -34,7 +35,7 @@ function readWasmBytes() {
 // ascent800/descent-200/lineGap0; kern (1,2)=-50 units, (2,1)=-30 units.
 // `mappedGlyphs` ([{ codePoint, advance }], ascending code point, glyph id =
 // index + 1) and unitsPerEm are parameterizable; .notdef is glyph 0 adv500.
-function buildTestTtf({ unitsPerEm = 1000, mappedGlyphs = null } = {}) {
+function buildTestTtf({ unitsPerEm = 1000, mappedGlyphs = null, os2 = null } = {}) {
   const glyphs = mappedGlyphs ?? [
     { codePoint: 65, advance: 600 },
     { codePoint: 86, advance: 620 },
@@ -109,6 +110,7 @@ function buildTestTtf({ unitsPerEm = 1000, mappedGlyphs = null } = {}) {
     ['loca', loca],
     ['maxp', maxp],
     ['kern', kern],
+    ...(os2 !== null ? [['OS/2', os2]] : []),
   ].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   const numTables = tables.length;
   const headerSize = 12 + numTables * 16;
@@ -407,7 +409,17 @@ test('M1451 real-font integration: bake twice byte-identical, metrics/advances m
   assert.equal(decoded.unitsPerEm, metrics.unitsPerEm);
   assert.ok(Math.abs(decoded.ascent - Math.abs(metrics.ascent)) < 1e-4);
   assert.ok(Math.abs(decoded.descent - Math.abs(metrics.descent)) < 1e-4);
-  assert.equal(decoded.xHeight, null);
+  const expectedXHeightUnits = readSfntXHeightUnits(fontBytes, { faceIndex: 0 });
+  if (expectedXHeightUnits === null) {
+    assert.equal(decoded.hasXHeight, false);
+    assert.equal(decoded.xHeightUnits, null);
+    assert.equal(decoded.xHeight, null);
+  } else {
+    assert.equal(decoded.hasXHeight, true, 'OS/2 v2+ sxHeight bakes HAS_XHEIGHT');
+    assert.equal(decoded.xHeightUnits, expectedXHeightUnits);
+    assert.ok(Math.abs(decoded.xHeight - expectedXHeightUnits * fontSizePx / decoded.unitsPerEm) < 1e-3);
+  }
+  assert.equal(meta.hasXHeight, decoded.hasXHeight);
   for (const cp of sample) {
     const expected = shaper.getAdvance(face, cp);
     const actual = advanceForCodePoint(decoded, cp);
@@ -434,4 +446,59 @@ test('M1451 real-font integration: bake twice byte-identical, metrics/advances m
   assert.ok(!/0\.5\s*\*\s*(fontSize|sizePx|em)/.test(bakerSource), 'baker has no 0.5em placeholder math');
   void layoutSource;
   shaper.dispose();
+});
+
+test('M572 baker reads OS/2 sxHeight into FAF1 v2 xHeightUnits (HAS_XHEIGHT set), keeps sentinel for OS/2 v1', async () => {
+  const wasmBytes = readWasmBytes();
+  const sample = [0x20, 0x41, 0x56];
+  const os2V2 = new Uint8Array(96);
+  const os2Dv = new DataView(os2V2.buffer);
+  os2Dv.setUint16(0, 2, false);
+  os2Dv.setInt16(86, 1024, false);
+  os2Dv.setInt16(88, 700, false);
+  const fontV2 = buildTestTtf({ unitsPerEm: 2048, os2: os2V2 });
+  const baked = await bakeFontAsset({
+    fontBytes: fontV2,
+    wasmBytes,
+    fontSizePx: 60,
+    codePoints: sample,
+    kernScope: 'none',
+  });
+  const decoded = decodeFontAsset(baked.bytes);
+  assert.equal(decoded.version, 2);
+  assert.equal(decoded.hasXHeight, true, 'HAS_XHEIGHT set from real OS/2 sxHeight');
+  assert.equal(decoded.xHeightUnits, 1024);
+  assert.equal(decoded.xHeightUnits / decoded.unitsPerEm, 0.5, '1024/2048 = 0.5em');
+  assert.ok(Math.abs(decoded.xHeight - 30) < 1e-3, `xHeight at 60px: ${decoded.xHeight}`);
+  assert.equal(baked.meta.hasXHeight, true);
+  assert.equal(baked.asset.xHeightUnits, 1024);
+
+  // Explicit px xHeight still wins over OS/2 sxHeight.
+  const explicit = decodeFontAsset((await bakeFontAsset({
+    fontBytes: fontV2,
+    wasmBytes,
+    fontSizePx: 60,
+    codePoints: sample,
+    kernScope: 'none',
+    xHeight: 24,
+  })).bytes);
+  assert.equal(explicit.hasXHeight, true);
+  assert.ok(Math.abs(explicit.xHeight - 24) < 1e-3, `explicit xHeight px: ${explicit.xHeight}`);
+
+  // OS/2 v1 (length 86, no sxHeight field): fail-closed null sentinel.
+  const os2V1 = new Uint8Array(86);
+  new DataView(os2V1.buffer).setUint16(0, 1, false);
+  const fontV1 = buildTestTtf({ unitsPerEm: 2048, os2: os2V1 });
+  const v1Baked = await bakeFontAsset({
+    fontBytes: fontV1,
+    wasmBytes,
+    fontSizePx: 60,
+    codePoints: sample,
+    kernScope: 'none',
+  });
+  const v1Decoded = decodeFontAsset(v1Baked.bytes);
+  assert.equal(v1Decoded.hasXHeight, false, 'OS/2 v1 keeps HAS_XHEIGHT clear');
+  assert.equal(v1Decoded.xHeightUnits, null);
+  assert.equal(v1Decoded.xHeight, null);
+  assert.equal(v1Baked.meta.hasXHeight, false);
 });

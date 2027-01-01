@@ -6,6 +6,7 @@ import { createFontShaper } from '../../src/air-font/font-shaper.mjs';
 import { FONT_CORE_GLYPH_BBOX_STATUS } from '../../src/air-font/font-core-adapter.mjs';
 import { buildLineBreakProhibitIntervals } from '../../src/air-font/text-layout.mjs';
 import { encodeFontAsset, decodeFontAsset, fnv1a32Bytes } from './font-asset-format.mjs';
+import { readSfntXHeightUnits } from '../air-font-bake/subset.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_WASM_PATH = path.resolve(
@@ -312,8 +313,10 @@ function readWasmBytes(options) {
  *   kernScope     ascii-only | ascii+common | top-n | all | none (default ascii+common)
  *   kernTopN      (default 512; pool size cap for ascii+common/top-n)
  *   includeKerning (false forces kernScope none)
- *   xHeight       (explicit measured x-height px; default: shaper has no
- *                  xHeight export, so null sentinel + HAS_XHEIGHT clear)
+ *   xHeight       (explicit measured x-height px; when omitted the baker reads
+ *                  OS/2 sxHeight (font units) directly from the font bytes and
+ *                  bakes xHeightUnits/HAS_XHEIGHT; fonts without an OS/2 v2+
+ *                  sxHeight keep the null sentinel + HAS_XHEIGHT clear)
  *   prohibitStartIntervals / prohibitEndIntervals (default: derived from
  *                  buildLineBreakProhibitIntervals() single source)
  *
@@ -425,10 +428,10 @@ export function bakeFontAssetSync(options = {}) {
     ? options.prohibitEndIntervals
     : derived.end;
 
-  const xHeight = options.xHeight !== undefined && options.xHeight !== null
+  const explicitXHeight = options.xHeight !== undefined && options.xHeight !== null
     ? Number(options.xHeight)
     : null;
-  if (xHeight !== null && (!Number.isFinite(xHeight) || xHeight < 0)) {
+  if (explicitXHeight !== null && (!Number.isFinite(explicitXHeight) || explicitXHeight < 0)) {
     throw new RangeError(`bakeFontAsset: xHeight must be a non-negative finite number or null, got ${options.xHeight}`);
   }
 
@@ -445,9 +448,17 @@ export function bakeFontAssetSync(options = {}) {
     && Number.isFinite(Number(metrics.lineGapUnits))
     ? Math.fround(Number(metrics.lineGapUnits))
     : pxToUnits(Math.fround(lineGap), unitsPerEm, Math.fround(fontSizePx), 'lineGap');
-  const xHeightUnits = xHeight !== null
-    ? pxToUnits(Math.fround(xHeight), unitsPerEm, Math.fround(fontSizePx), 'xHeight')
-    : null;
+  const os2XHeightUnits = explicitXHeight !== null
+    ? null
+    : readSfntXHeightUnits(fontBytes, { faceIndex, unitsPerEm });
+  const xHeightUnits = explicitXHeight !== null
+    ? pxToUnits(Math.fround(explicitXHeight), unitsPerEm, Math.fround(fontSizePx), 'xHeight')
+    : os2XHeightUnits;
+  const xHeight = explicitXHeight !== null
+    ? explicitXHeight
+    : (os2XHeightUnits !== null
+      ? Math.fround(Math.fround(os2XHeightUnits) * Math.fround(fontSizePx) / Math.fround(unitsPerEm))
+      : null);
   const advancesUnits = advances.map((v, i) => pxToUnits(v, unitsPerEm, Math.fround(fontSizePx), `advance U+${codePoints[i].toString(16)}`));
   const kernPairsUnits = kernPairs.map(([l, r, v]) => [l, r, pxToUnits(v, unitsPerEm, Math.fround(fontSizePx), `kern (${l},${r})`)]);
 
@@ -497,7 +508,7 @@ export function bakeFontAssetSync(options = {}) {
     advanceCount: codePoints.length,
     codePointCount: codePoints.length,
     glyphCount: codePoints.length,
-    hasXHeight: xHeight !== null,
+    hasXHeight: xHeightUnits !== null,
     includeKerning,
     kernScope: includeKerning ? kernScope : 'none',
     kernPoolSize: kernPool.length,
@@ -613,7 +624,7 @@ Options:
   --kern-scope <scope>       ascii-only | ascii+common | top-n | all | none (default: ascii+common)
   --kern-top-n <n>           Max leading sample code points in the kern pool (default: 512)
   --no-kern                  Disable kerning baking
-  --xheight <px>             Explicit measured x-height px (default: shaper has no xHeight export; sentinel null)
+  --xheight <px>             Explicit measured x-height px (overrides OS/2 sxHeight; default: OS/2 v2+ sxHeight font units, else null sentinel)
 `;
 
 export async function runBakeCli(argv = process.argv.slice(2)) {
