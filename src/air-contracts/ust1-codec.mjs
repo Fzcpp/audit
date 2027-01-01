@@ -159,6 +159,7 @@ const KIND_IMAGES = SIDE_TABLE_INDEX.images;
 
 const U32_MAX = 0xffffffff;
 const OWN = Object.prototype.hasOwnProperty;
+const OPTIONAL_ZERO = Object.freeze({ optional: true, fallback: 0 });
 
 function knownFieldMask(kind) {
   if (kind === KIND_GRID_TRACKS) return UST1_GRID_KNOWN_FIELD_MASK;
@@ -251,35 +252,27 @@ function isPlainRecord(value) {
   }
 }
 
-function readOwn(obj, key, label) {
+function readOptionalValue(obj, key, label) {
   let present;
   try {
     present = OWN.call(obj, key);
   } catch {
     throw new TypeError(`${label} could not be inspected`);
   }
-  if (!present) return { present: false, value: undefined };
-  let value;
+  if (!present) return undefined;
   try {
-    value = obj[key];
+    return obj[key];
   } catch {
     throw new TypeError(`${label}.${key} could not be read`);
   }
-  return { present: true, value };
 }
 
 function readRequiredProp(obj, key, label) {
-  const res = readOwn(obj, key, label);
-  if (!res.present || res.value === undefined) {
+  const value = readOptionalValue(obj, key, label);
+  if (value === undefined) {
     throw new TypeError(`${label}.${key} is required`);
   }
-  return res.value;
-}
-
-function readOptionalProp(obj, key, label) {
-  const res = readOwn(obj, key, label);
-  if (!res.present || res.value === undefined) return { present: false, value: undefined };
-  return { present: true, value: res.value };
+  return value;
 }
 
 function checkAllowedKeys(obj, allowed, label) {
@@ -331,37 +324,69 @@ function isValidUtf8Text(text) {
   return true;
 }
 
-function utf8EncodeText(text, label) {
+function utf8ByteLength(text, label) {
   if (typeof text !== 'string') throw new TypeError(`${label} must be a string, got ${describeValue(text)}`);
-  const out = [];
+  let length = 0;
   for (let i = 0; i < text.length; i += 1) {
-    let cp = text.charCodeAt(i);
+    const cp = text.charCodeAt(i);
     if (cp >= 0xd800 && cp <= 0xdbff) {
       if (i + 1 >= text.length) throw new RangeError(`${label} contains a lone high surrogate`);
       const lo = text.charCodeAt(i + 1);
       if (lo < 0xdc00 || lo > 0xdfff) throw new RangeError(`${label} contains a lone high surrogate`);
-      cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
       i += 1;
+      length += 4;
     } else if (cp >= 0xdc00 && cp <= 0xdfff) {
       throw new RangeError(`${label} contains a lone low surrogate`);
-    }
-    if (cp < 0x80) {
-      out.push(cp);
+    } else if (cp < 0x80) {
+      length += 1;
     } else if (cp < 0x800) {
-      out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
-    } else if (cp < 0x10000) {
-      out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      length += 2;
     } else {
-      out.push(
-        0xf0 | (cp >> 18),
-        0x80 | ((cp >> 12) & 0x3f),
-        0x80 | ((cp >> 6) & 0x3f),
-        0x80 | (cp & 0x3f),
-      );
+      length += 3;
     }
   }
+  return length;
+}
+
+function utf8WriteBytes(text, out, offset) {
+  let pos = offset;
+  for (let i = 0; i < text.length; i += 1) {
+    let cp = text.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff) {
+      const lo = text.charCodeAt(i + 1);
+      cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+      i += 1;
+    }
+    if (cp < 0x80) {
+      out[pos] = cp;
+      pos += 1;
+    } else if (cp < 0x800) {
+      out[pos] = 0xc0 | (cp >> 6);
+      out[pos + 1] = 0x80 | (cp & 0x3f);
+      pos += 2;
+    } else if (cp < 0x10000) {
+      out[pos] = 0xe0 | (cp >> 12);
+      out[pos + 1] = 0x80 | ((cp >> 6) & 0x3f);
+      out[pos + 2] = 0x80 | (cp & 0x3f);
+      pos += 3;
+    } else {
+      out[pos] = 0xf0 | (cp >> 18);
+      out[pos + 1] = 0x80 | ((cp >> 12) & 0x3f);
+      out[pos + 2] = 0x80 | ((cp >> 6) & 0x3f);
+      out[pos + 3] = 0x80 | (cp & 0x3f);
+      pos += 4;
+    }
+  }
+  return pos;
+}
+
+function utf8EncodeText(text, label) {
+  const out = new Uint8Array(utf8ByteLength(text, label));
+  utf8WriteBytes(text, out, 0);
   return out;
 }
+
+const asciiCodes = new Array(4096);
 
 function utf8DecodeSlice(bytes, start, end, index) {
   let i = start;
@@ -369,16 +394,17 @@ function utf8DecodeSlice(bytes, start, end, index) {
   if (i === end) {
     const len = end - start;
     if (len <= 4096) {
-      const codes = new Array(len);
-      for (let k = 0; k < len; k += 1) codes[k] = bytes[start + k];
-      return String.fromCharCode.apply(null, codes);
+      for (let k = 0; k < len; k += 1) asciiCodes[k] = bytes[start + k];
+      asciiCodes.length = len;
+      return String.fromCharCode.apply(null, asciiCodes);
     }
     let ascii = '';
     for (let k = start; k < end; k += 4096) {
       const chunkEnd = k + 4096 < end ? k + 4096 : end;
-      const codes = new Array(chunkEnd - k);
-      for (let j = k; j < chunkEnd; j += 1) codes[j - k] = bytes[j];
-      ascii += String.fromCharCode.apply(null, codes);
+      const chunkLen = chunkEnd - k;
+      for (let j = 0; j < chunkLen; j += 1) asciiCodes[j] = bytes[k + j];
+      asciiCodes.length = chunkLen;
+      ascii += String.fromCharCode.apply(null, asciiCodes);
     }
     return ascii;
   }
@@ -519,18 +545,34 @@ function bitsToF32(bits, label) {
 
 function computeUst1Checksum(bytes) {
   let hash = UST1_FNV1A32_OFFSET_BASIS;
-  for (let i = 0; i < bytes.length; i += 1) {
-    const b = (i >= 56 && i < 60) ? 0 : bytes[i];
-    hash = Math.imul(hash ^ b, UST1_FNV1A32_PRIME) >>> 0;
+  const length = bytes.length;
+  const headerEnd = length < 56 ? length : 56;
+  for (let i = 0; i < headerEnd; i += 1) {
+    hash = Math.imul(hash ^ bytes[i], UST1_FNV1A32_PRIME) >>> 0;
+  }
+  if (length > 56) {
+    const zeroEnd = length < 60 ? length : 60;
+    for (let i = 56; i < zeroEnd; i += 1) {
+      hash = Math.imul(hash, UST1_FNV1A32_PRIME) >>> 0;
+    }
+    for (let i = zeroEnd; i < length; i += 1) {
+      hash = Math.imul(hash ^ bytes[i], UST1_FNV1A32_PRIME) >>> 0;
+    }
   }
   return hash >>> 0;
 }
 
 function wordsToBytes(words) {
-  const out = new Uint8Array(words.length * 4);
-  const view = new DataView(out.buffer);
-  for (let i = 0; i < words.length; i += 1) {
-    view.setUint32(i * 4, words[i] >>> 0, true);
+  const length = words.length;
+  const out = new Uint8Array(length * 4);
+  if (HOST_LITTLE_ENDIAN) {
+    const view = new Uint32Array(out.buffer);
+    for (let i = 0; i < length; i += 1) view[i] = words[i] >>> 0;
+  } else {
+    const view = new DataView(out.buffer);
+    for (let i = 0; i < length; i += 1) {
+      view.setUint32(i * 4, words[i] >>> 0, true);
+    }
   }
   return out;
 }
@@ -552,6 +594,21 @@ const TRACK_KEYS = new Set([
   'kind', 'unit', 'value', 'pxTerm', 'countKind', 'count',
   'min', 'max', 'fitValue', 'tracks', 'nameIds',
 ]);
+const XY_KEYS = new Set(['x', 'y']);
+const STOP_KEYS = new Set(['offset', 'color']);
+const SHADOW_LAYER_KEYS = new Set(['offsetX', 'offsetY', 'blur', 'spread', 'color', 'inset']);
+const FILTER_STEP_KEYS = new Set(['kind', 'value', 'resourceId', 'shadowRef', 'offsetX', 'offsetY', 'blur', 'color']);
+const BACKGROUND_LAYER_KEYS = new Set([
+  'kind', 'color', 'gradientRef', 'imageRef', 'sizeKind', 'sizeX', 'sizeY',
+  'positionX', 'positionY', 'repeatX', 'repeatY', 'clip', 'origin', 'attachment',
+]);
+const ANIMATION_ENTRY_KEYS = new Set([
+  'entryKind', 'keyframesRef', 'propertyId', 'duration', 'delay',
+  'easingKind', 'easingKeyword', 'bezierX1', 'bezierY1', 'bezierX2', 'bezierY2',
+  'stepsCount', 'stepsPosition', 'iterationKind', 'iterationCount',
+  'direction', 'fillMode', 'playState', 'easingStops',
+]);
+const TABLE_KEYS = new Set(SIDE_TABLE_KIND);
 const ROW_KEYS_BY_KIND = Object.freeze({
   gradients: new Set(['kind', 'angle', 'center', 'end', 'shape', 'sizeKind', 'sizeX', 'sizeY', 'stops']),
   shadows: new Set(['target', 'boxLayers', 'textLayers', 'layers']),
@@ -583,45 +640,58 @@ function requirePlainRecord(value, label) {
 }
 
 function readU32Field(obj, key, label, options) {
-  const opts = options || {};
-  const res = readOwn(obj, key, label);
-  if (!res.present || res.value === undefined) {
-    if (opts.optional) return opts.fallback;
+  const value = readOptionalValue(obj, key, label);
+  if (value === undefined) {
+    if (options !== undefined && options.optional) return options.fallback;
     throw new TypeError(`${label}.${key} is required`);
   }
-  return normalizeU32Value(res.value, `${label}.${key}`);
+  if (typeof value !== 'number') {
+    throw new TypeError(`${label}.${key} must be a u32 integer, got ${describeValue(value)}`);
+  }
+  if (!Number.isInteger(value) || value < 0 || value > U32_MAX) {
+    throw new RangeError(`${label}.${key} must be a u32 integer, got ${describeValue(value)}`);
+  }
+  return value >>> 0;
 }
 
 function readF32Field(obj, key, label, options) {
-  const opts = options || {};
-  const res = readOwn(obj, key, label);
-  if (!res.present || res.value === undefined) {
-    if (opts.optional) return opts.fallback;
+  const value = readOptionalValue(obj, key, label);
+  if (value === undefined) {
+    if (options !== undefined && options.optional) return options.fallback;
     throw new TypeError(`${label}.${key} is required`);
   }
-  return normalizeF32Value(res.value, `${label}.${key}`);
+  if (typeof value !== 'number') {
+    throw new TypeError(`${label}.${key} must be a finite number, got ${describeValue(value)}`);
+  }
+  if (!Number.isFinite(value)) {
+    throw new RangeError(`${label}.${key} must be a finite number, got ${describeValue(value)}`);
+  }
+  const rounded = Math.fround(value);
+  if (!Number.isFinite(rounded)) {
+    throw new RangeError(`${label}.${key} value ${value} overflows f32`);
+  }
+  return rounded === 0 ? 0 : rounded;
 }
 
 function readBoolField(obj, key, label) {
-  const res = readOwn(obj, key, label);
-  if (!res.present || res.value === undefined) throw new TypeError(`${label}.${key} is required`);
-  if (typeof res.value !== 'boolean') {
-    throw new TypeError(`${label}.${key} must be a boolean, got ${describeValue(res.value)}`);
+  const value = readOptionalValue(obj, key, label);
+  if (value === undefined) throw new TypeError(`${label}.${key} is required`);
+  if (typeof value !== 'boolean') {
+    throw new TypeError(`${label}.${key} must be a boolean, got ${describeValue(value)}`);
   }
-  return res.value;
+  return value;
 }
 
 function readArrayField(obj, key, label, options) {
-  const opts = options || {};
-  const res = readOwn(obj, key, label);
-  if (!res.present || res.value === undefined) {
-    if (opts.optional) return [];
+  const value = readOptionalValue(obj, key, label);
+  if (value === undefined) {
+    if (options !== undefined && options.optional) return [];
     throw new TypeError(`${label}.${key} is required`);
   }
-  if (!Array.isArray(res.value)) {
-    throw new TypeError(`${label}.${key} must be an array, got ${describeValue(res.value)}`);
+  if (!Array.isArray(value)) {
+    throw new TypeError(`${label}.${key} must be an array, got ${describeValue(value)}`);
   }
-  return res.value;
+  return value;
 }
 
 function normalizeLength(value, label) {
@@ -630,7 +700,7 @@ function normalizeLength(value, label) {
   return {
     unit: readU32Field(value, 'unit', label),
     value: readF32Field(value, 'value', label),
-    pxTerm: readF32Field(value, 'pxTerm', label, { optional: true, fallback: 0 }),
+    pxTerm: readF32Field(value, 'pxTerm', label, OPTIONAL_ZERO),
   };
 }
 
@@ -642,7 +712,7 @@ function normalizeAxis(value, label) {
     keyword: readU32Field(value, 'keyword', label),
     unit: readU32Field(value, 'unit', label),
     value: readF32Field(value, 'value', label),
-    pxTerm: readF32Field(value, 'pxTerm', label, { optional: true, fallback: 0 }),
+    pxTerm: readF32Field(value, 'pxTerm', label, OPTIONAL_ZERO),
   };
 }
 
@@ -657,12 +727,22 @@ function normalizeColor(value, label) {
     throw new TypeError(`${label} length could not be read`);
   }
   if (length !== 4) throw new TypeError(`${label} must have exactly 4 color channels`);
-  return [
-    normalizeF32Value(value[0], `${label}[0]`),
-    normalizeF32Value(value[1], `${label}[1]`),
-    normalizeF32Value(value[2], `${label}[2]`),
-    normalizeF32Value(value[3], `${label}[3]`),
-  ];
+  const out = new Array(4);
+  for (let i = 0; i < 4; i += 1) {
+    const channel = value[i];
+    if (typeof channel !== 'number') {
+      throw new TypeError(`${label}[${i}] must be a finite number, got ${describeValue(channel)}`);
+    }
+    if (!Number.isFinite(channel)) {
+      throw new RangeError(`${label}[${i}] must be a finite number, got ${describeValue(channel)}`);
+    }
+    const rounded = Math.fround(channel);
+    if (!Number.isFinite(rounded)) {
+      throw new RangeError(`${label}[${i}] value ${channel} overflows f32`);
+    }
+    out[i] = rounded === 0 ? 0 : rounded;
+  }
+  return out;
 }
 
 function normalizeU32Array(value, label) {
@@ -677,7 +757,14 @@ function normalizeU32Array(value, label) {
   }
   const out = new Array(length);
   for (let i = 0; i < length; i += 1) {
-    out[i] = normalizeU32Value(value[i], `${label}[${i}]`);
+    const item = value[i];
+    if (typeof item !== 'number') {
+      throw new TypeError(`${label}[${i}] must be a u32 integer, got ${describeValue(item)}`);
+    }
+    if (!Number.isInteger(item) || item < 0 || item > U32_MAX) {
+      throw new RangeError(`${label}[${i}] must be a u32 integer, got ${describeValue(item)}`);
+    }
+    out[i] = item >>> 0;
   }
   return out;
 }
@@ -694,7 +781,18 @@ function normalizeF32Array(value, label) {
   }
   const out = new Array(length);
   for (let i = 0; i < length; i += 1) {
-    out[i] = normalizeF32Value(value[i], `${label}[${i}]`);
+    const item = value[i];
+    if (typeof item !== 'number') {
+      throw new TypeError(`${label}[${i}] must be a finite number, got ${describeValue(item)}`);
+    }
+    if (!Number.isFinite(item)) {
+      throw new RangeError(`${label}[${i}] must be a finite number, got ${describeValue(item)}`);
+    }
+    const rounded = Math.fround(item);
+    if (!Number.isFinite(rounded)) {
+      throw new RangeError(`${label}[${i}] value ${item} overflows f32`);
+    }
+    out[i] = rounded === 0 ? 0 : rounded;
   }
   return out;
 }
@@ -704,9 +802,9 @@ function normalizeGridLine(value, label) {
   requirePlainRecord(value, label);
   checkAllowedKeys(value, GRID_LINE_KEYS, label);
   return {
-    kind: readU32Field(value, 'kind', label, { optional: true, fallback: 0 }),
-    value: readU32Field(value, 'value', label, { optional: true, fallback: 0 }),
-    name: readU32Field(value, 'name', label, { optional: true, fallback: 0 }),
+    kind: readU32Field(value, 'kind', label, OPTIONAL_ZERO),
+    value: readU32Field(value, 'value', label, OPTIONAL_ZERO),
+    name: readU32Field(value, 'name', label, OPTIONAL_ZERO),
   };
 }
 
@@ -714,13 +812,9 @@ function normalizeTrackNode(value, label, depth) {
   if (depth > 32) throw new RangeError(`${label} exceeds maximum track nesting depth`);
   requirePlainRecord(value, label);
   checkAllowedKeys(value, TRACK_KEYS, label);
-  const minRaw = readOwn(value, 'min', label);
-  const maxRaw = readOwn(value, 'max', label);
-  const fitRaw = readOwn(value, 'fitValue', label);
-  const readChild = (raw, childLabel) => {
-    if (!raw.present || raw.value === undefined || raw.value === null) return null;
-    return normalizeTrackNode(raw.value, childLabel, depth + 1);
-  };
+  const minRaw = readOptionalValue(value, 'min', label);
+  const maxRaw = readOptionalValue(value, 'max', label);
+  const fitRaw = readOptionalValue(value, 'fitValue', label);
   const tracksRaw = readArrayField(value, 'tracks', label);
   const tracks = new Array(tracksRaw.length);
   for (let i = 0; i < tracksRaw.length; i += 1) {
@@ -731,12 +825,12 @@ function normalizeTrackNode(value, label, depth) {
     kind: readU32Field(value, 'kind', label),
     unit: readU32Field(value, 'unit', label),
     value: readF32Field(value, 'value', label),
-    pxTerm: readF32Field(value, 'pxTerm', label, { optional: true, fallback: 0 }),
+    pxTerm: readF32Field(value, 'pxTerm', label, OPTIONAL_ZERO),
     countKind: readU32Field(value, 'countKind', label),
     count: readU32Field(value, 'count', label),
-    min: readChild(minRaw, `${label}.min`),
-    max: readChild(maxRaw, `${label}.max`),
-    fitValue: readChild(fitRaw, `${label}.fitValue`),
+    min: minRaw === undefined || minRaw === null ? null : normalizeTrackNode(minRaw, `${label}.min`, depth + 1),
+    max: maxRaw === undefined || maxRaw === null ? null : normalizeTrackNode(maxRaw, `${label}.max`, depth + 1),
+    fitValue: fitRaw === undefined || fitRaw === null ? null : normalizeTrackNode(fitRaw, `${label}.fitValue`, depth + 1),
     tracks,
     nameIds: normalizeU32Array(nameIdsRaw, `${label}.nameIds`),
   };
@@ -760,16 +854,16 @@ function normalizeRow(kind, row, label) {
     case 'gradients': {
       const centerRaw = readRequiredProp(row, 'center', label);
       requirePlainRecord(centerRaw, `${label}.center`);
-      checkAllowedKeys(centerRaw, new Set(['x', 'y']), `${label}.center`);
+      checkAllowedKeys(centerRaw, XY_KEYS, `${label}.center`);
       const endRaw = readRequiredProp(row, 'end', label);
       requirePlainRecord(endRaw, `${label}.end`);
-      checkAllowedKeys(endRaw, new Set(['x', 'y']), `${label}.end`);
+      checkAllowedKeys(endRaw, XY_KEYS, `${label}.end`);
       const stopsRaw = readArrayField(row, 'stops', label);
       const stops = new Array(stopsRaw.length);
       for (let i = 0; i < stopsRaw.length; i += 1) {
         const stopLabel = `${label}.stops[${i}]`;
         const stop = requirePlainRecord(stopsRaw[i], stopLabel);
-        checkAllowedKeys(stop, new Set(['offset', 'color']), stopLabel);
+        checkAllowedKeys(stop, STOP_KEYS, stopLabel);
         stops[i] = {
           offset: normalizeLength(readRequiredProp(stop, 'offset', stopLabel), `${stopLabel}.offset`),
           color: normalizeColor(readRequiredProp(stop, 'color', stopLabel), `${stopLabel}.color`),
@@ -799,7 +893,7 @@ function normalizeRow(kind, row, label) {
       for (let i = 0; i < layersRaw.length; i += 1) {
         const layerLabel = `${label}.layers[${i}]`;
         const layer = requirePlainRecord(layersRaw[i], layerLabel);
-        checkAllowedKeys(layer, new Set(['offsetX', 'offsetY', 'blur', 'spread', 'color', 'inset']), layerLabel);
+        checkAllowedKeys(layer, SHADOW_LAYER_KEYS, layerLabel);
         layers[i] = {
           offsetX: readF32Field(layer, 'offsetX', layerLabel),
           offsetY: readF32Field(layer, 'offsetY', layerLabel),
@@ -811,8 +905,8 @@ function normalizeRow(kind, row, label) {
       }
       return {
         target: readU32Field(row, 'target', label),
-        boxLayers: readU32Field(row, 'boxLayers', label, { optional: true, fallback: 0 }),
-        textLayers: readU32Field(row, 'textLayers', label, { optional: true, fallback: 0 }),
+        boxLayers: readU32Field(row, 'boxLayers', label, OPTIONAL_ZERO),
+        textLayers: readU32Field(row, 'textLayers', label, OPTIONAL_ZERO),
         layers,
       };
     }
@@ -827,8 +921,8 @@ function normalizeRow(kind, row, label) {
         originZ: normalizeLength(readRequiredProp(row, 'originZ', label), `${label}.originZ`),
         translatePercentX: readF32Field(row, 'translatePercentX', label),
         translatePercentY: readF32Field(row, 'translatePercentY', label),
-        translatePercentCrossX: readF32Field(row, 'translatePercentCrossX', label, { optional: true, fallback: 0 }),
-        translatePercentCrossY: readF32Field(row, 'translatePercentCrossY', label, { optional: true, fallback: 0 }),
+        translatePercentCrossX: readF32Field(row, 'translatePercentCrossX', label, OPTIONAL_ZERO),
+        translatePercentCrossY: readF32Field(row, 'translatePercentCrossY', label, OPTIONAL_ZERO),
         perspective: normalizeLength(readRequiredProp(row, 'perspective', label), `${label}.perspective`),
       };
     }
@@ -838,7 +932,7 @@ function normalizeRow(kind, row, label) {
       for (let i = 0; i < pointsRaw.length; i += 1) {
         const pointLabel = `${label}.points[${i}]`;
         const point = requirePlainRecord(pointsRaw[i], pointLabel);
-        checkAllowedKeys(point, new Set(['x', 'y']), pointLabel);
+        checkAllowedKeys(point, XY_KEYS, pointLabel);
         points[i] = {
           x: normalizeLength(readRequiredProp(point, 'x', pointLabel), `${pointLabel}.x`),
           y: normalizeLength(readRequiredProp(point, 'y', pointLabel), `${pointLabel}.y`),
@@ -880,11 +974,7 @@ function normalizeRow(kind, row, label) {
       for (let i = 0; i < stepsRaw.length; i += 1) {
         const stepLabel = `${label}.steps[${i}]`;
         const step = requirePlainRecord(stepsRaw[i], stepLabel);
-        checkAllowedKeys(
-          step,
-          new Set(['kind', 'value', 'resourceId', 'shadowRef', 'offsetX', 'offsetY', 'blur', 'color']),
-          stepLabel,
-        );
+        checkAllowedKeys(step, FILTER_STEP_KEYS, stepLabel);
         steps[i] = {
           kind: readU32Field(step, 'kind', stepLabel),
           value: readF32Field(step, 'value', stepLabel),
@@ -904,10 +994,7 @@ function normalizeRow(kind, row, label) {
       for (let i = 0; i < layersRaw.length; i += 1) {
         const layerLabel = `${label}.layers[${i}]`;
         const layer = requirePlainRecord(layersRaw[i], layerLabel);
-        checkAllowedKeys(layer, new Set([
-          'kind', 'color', 'gradientRef', 'imageRef', 'sizeKind', 'sizeX', 'sizeY',
-          'positionX', 'positionY', 'repeatX', 'repeatY', 'clip', 'origin', 'attachment',
-        ]), layerLabel);
+        checkAllowedKeys(layer, BACKGROUND_LAYER_KEYS, layerLabel);
         layers[i] = {
           kind: readU32Field(layer, 'kind', layerLabel),
           color: normalizeColor(readRequiredProp(layer, 'color', layerLabel), `${layerLabel}.color`),
@@ -929,46 +1016,46 @@ function normalizeRow(kind, row, label) {
     }
     case 'gridTracks': {
       const tracks = normalizeTrackList(readRequiredProp(row, 'tracks', label), `${label}.tracks`);
-      const columnTracksRes = readOptionalProp(row, 'columnTracks', label);
-      const rowTracksRes = readOptionalProp(row, 'rowTracks', label);
-      const columnTracks = columnTracksRes.present
-        ? normalizeTrackList(columnTracksRes.value, `${label}.columnTracks`)
+      const columnTracksRaw = readOptionalValue(row, 'columnTracks', label);
+      const rowTracksRaw = readOptionalValue(row, 'rowTracks', label);
+      const columnTracks = columnTracksRaw !== undefined
+        ? normalizeTrackList(columnTracksRaw, `${label}.columnTracks`)
         : [];
-      const rowTracks = rowTracksRes.present
-        ? normalizeTrackList(rowTracksRes.value, `${label}.rowTracks`)
+      const rowTracks = rowTracksRaw !== undefined
+        ? normalizeTrackList(rowTracksRaw, `${label}.rowTracks`)
         : [];
-      const autoFlowRes = readOptionalProp(row, 'autoFlow', label);
-      const columnStartRes = readOptionalProp(row, 'columnStart', label);
-      const columnEndRes = readOptionalProp(row, 'columnEnd', label);
-      const rowStartRes = readOptionalProp(row, 'rowStart', label);
-      const rowEndRes = readOptionalProp(row, 'rowEnd', label);
-      const flagsRes = readOptionalProp(row, 'flags', label);
-      const autoColumnsRes = readOptionalProp(row, 'autoColumns', label);
-      const autoRowsRes = readOptionalProp(row, 'autoRows', label);
-      const autoFlow = autoFlowRes.present
-        ? normalizeU32Value(autoFlowRes.value, `${label}.autoFlow`)
+      const autoFlowRaw = readOptionalValue(row, 'autoFlow', label);
+      const columnStartRaw = readOptionalValue(row, 'columnStart', label);
+      const columnEndRaw = readOptionalValue(row, 'columnEnd', label);
+      const rowStartRaw = readOptionalValue(row, 'rowStart', label);
+      const rowEndRaw = readOptionalValue(row, 'rowEnd', label);
+      const flagsRaw = readOptionalValue(row, 'flags', label);
+      const autoColumnsRaw = readOptionalValue(row, 'autoColumns', label);
+      const autoRowsRaw = readOptionalValue(row, 'autoRows', label);
+      const autoFlow = autoFlowRaw !== undefined
+        ? normalizeU32Value(autoFlowRaw, `${label}.autoFlow`)
         : 0;
-      const columnStart = normalizeGridLine(columnStartRes.value, `${label}.columnStart`);
-      const columnEnd = normalizeGridLine(columnEndRes.value, `${label}.columnEnd`);
-      const rowStart = normalizeGridLine(rowStartRes.value, `${label}.rowStart`);
-      const rowEnd = normalizeGridLine(rowEndRes.value, `${label}.rowEnd`);
-      const autoColumns = autoColumnsRes.present
-        ? normalizeTrackList(autoColumnsRes.value, `${label}.autoColumns`)
+      const columnStart = normalizeGridLine(columnStartRaw, `${label}.columnStart`);
+      const columnEnd = normalizeGridLine(columnEndRaw, `${label}.columnEnd`);
+      const rowStart = normalizeGridLine(rowStartRaw, `${label}.rowStart`);
+      const rowEnd = normalizeGridLine(rowEndRaw, `${label}.rowEnd`);
+      const autoColumns = autoColumnsRaw !== undefined
+        ? normalizeTrackList(autoColumnsRaw, `${label}.autoColumns`)
         : [];
-      const autoRows = autoRowsRes.present
-        ? normalizeTrackList(autoRowsRes.value, `${label}.autoRows`)
+      const autoRows = autoRowsRaw !== undefined
+        ? normalizeTrackList(autoRowsRaw, `${label}.autoRows`)
         : [];
       let flags;
-      if (flagsRes.present) {
-        flags = normalizeU32Value(flagsRes.value, `${label}.flags`);
+      if (flagsRaw !== undefined) {
+        flags = normalizeU32Value(flagsRaw, `${label}.flags`);
       } else {
         const lineSet = (line) => line.kind !== 0 || line.value !== 0 || line.name !== 0;
         const payload = autoFlow !== 0
           || lineSet(columnStart) || lineSet(columnEnd) || lineSet(rowStart) || lineSet(rowEnd)
           || autoColumns.length !== 0 || autoRows.length !== 0;
-        const anyExtPresent = autoFlowRes.present || columnStartRes.present || columnEndRes.present
-          || rowStartRes.present || rowEndRes.present
-          || autoColumnsRes.present || autoRowsRes.present;
+        const anyExtPresent = autoFlowRaw !== undefined || columnStartRaw !== undefined || columnEndRaw !== undefined
+          || rowStartRaw !== undefined || rowEndRaw !== undefined
+          || autoColumnsRaw !== undefined || autoRowsRaw !== undefined;
         const explicit = payload || anyExtPresent;
         flags = explicit ? UST1_GRID_FLAG_EXPLICIT : 0;
       }
@@ -993,12 +1080,7 @@ function normalizeRow(kind, row, label) {
       for (let i = 0; i < entriesRaw.length; i += 1) {
         const entryLabel = `${label}.entries[${i}]`;
         const entry = requirePlainRecord(entriesRaw[i], entryLabel);
-        checkAllowedKeys(entry, new Set([
-          'entryKind', 'keyframesRef', 'propertyId', 'duration', 'delay',
-          'easingKind', 'easingKeyword', 'bezierX1', 'bezierY1', 'bezierX2', 'bezierY2',
-          'stepsCount', 'stepsPosition', 'iterationKind', 'iterationCount',
-          'direction', 'fillMode', 'playState', 'easingStops',
-        ]), entryLabel);
+        checkAllowedKeys(entry, ANIMATION_ENTRY_KEYS, entryLabel);
         entries[i] = {
           entryKind: readU32Field(entry, 'entryKind', entryLabel),
           keyframesRef: readU32Field(entry, 'keyframesRef', entryLabel),
@@ -1036,10 +1118,10 @@ function normalizeRow(kind, row, label) {
         whiteSpace: readU32Field(row, 'whiteSpace', label),
         wordBreak: readU32Field(row, 'wordBreak', label),
         overflowWrap: readU32Field(row, 'overflowWrap', label),
-        flexBasisKind: readU32Field(row, 'flexBasisKind', label, { optional: true, fallback: 0 }),
-        flexBasisValue: readF32Field(row, 'flexBasisValue', label, { optional: true, fallback: 0 }),
-        flexBasisPxTerm: readF32Field(row, 'flexBasisPxTerm', label, { optional: true, fallback: 0 }),
-        fontChainId: readU32Field(row, 'fontChainId', label, { optional: true, fallback: 0 }),
+        flexBasisKind: readU32Field(row, 'flexBasisKind', label, OPTIONAL_ZERO),
+        flexBasisValue: readF32Field(row, 'flexBasisValue', label, OPTIONAL_ZERO),
+        flexBasisPxTerm: readF32Field(row, 'flexBasisPxTerm', label, OPTIONAL_ZERO),
+        fontChainId: readU32Field(row, 'fontChainId', label, OPTIONAL_ZERO),
       };
     }
     case 'tableStyles': {
@@ -1072,17 +1154,17 @@ function normalizeTables(tables) {
   if (!isPlainRecord(tables)) {
     throw new TypeError(`tables must be a plain side-tables container object, got ${describeValue(tables)}`);
   }
-  checkAllowedKeys(tables, new Set(SIDE_TABLE_KIND), 'tables');
+  checkAllowedKeys(tables, TABLE_KEYS, 'tables');
   const out = createSideTables();
   for (const kind of SIDE_TABLE_KIND) {
-    const raw = readOwn(tables, kind, 'tables');
-    if (!raw.present || raw.value === undefined) {
+    const rawValue = readOptionalValue(tables, kind, 'tables');
+    if (rawValue === undefined) {
       throw new TypeError(`tables.${kind} is required`);
     }
-    if (!Array.isArray(raw.value)) {
-      throw new TypeError(`tables.${kind} must be an array of rows, got ${describeValue(raw.value)}`);
+    if (!Array.isArray(rawValue)) {
+      throw new TypeError(`tables.${kind} must be an array of rows, got ${describeValue(rawValue)}`);
     }
-    const rowsRaw = raw.value;
+    const rowsRaw = rawValue;
     let length;
     try {
       length = rowsRaw.length;
@@ -1820,8 +1902,24 @@ function pushTrackListWords(out, tracks, context) {
   for (const track of tracks) pushTrackWords(out, track, 1, context);
 }
 
-function encodeRowWords(kind, row, fieldMaskLo) {
-  const out = [];
+function createRowSink() {
+  return {
+    words: new Uint32Array(256),
+    len: 0,
+    push(word) {
+      const len = this.len;
+      if (len === this.words.length) {
+        const next = new Uint32Array(len * 2);
+        next.set(this.words);
+        this.words = next;
+      }
+      this.words[len] = word;
+      this.len = len + 1;
+    },
+  };
+}
+
+function encodeRowWordsInto(out, kind, row, fieldMaskLo) {
   switch (kind) {
     case 'gradients': {
       out.push(row.kind >>> 0);
@@ -2013,7 +2111,6 @@ function encodeRowWords(kind, row, fieldMaskLo) {
     default:
       throw new TypeError(`unknown side table kind ${describeValue(kind)}`);
   }
-  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -2474,11 +2571,12 @@ function validateTablesRows(tables, strings, rejectDuplicates) {
     }
   }
   const ctx = { strings: strings.length, counts };
+  const curSink = rejectDuplicates ? createRowSink() : null;
+  const probeSink = rejectDuplicates ? createRowSink() : null;
   for (let kindIndex = 0; kindIndex < UST1_TABLE_COUNT; kindIndex += 1) {
     const kind = SIDE_TABLE_KIND[kindIndex];
     const rows = tables[kind];
-    let seen = null;
-    if (rejectDuplicates) seen = new Set();
+    const seen = rejectDuplicates ? new Map() : null;
     const mask = kindIndex === KIND_GRID_TRACKS
       ? ust1GridTracksFieldMask(rows)
       : canonicalFieldMask(kindIndex);
@@ -2486,12 +2584,30 @@ function validateTablesRows(tables, strings, rejectDuplicates) {
       const row = rows[i];
       validateRow(kind, row, ctx);
       if (rejectDuplicates) {
-        const words = encodeRowWords(kind, row, mask);
-        const key = words.join(',');
-        if (seen.has(key)) {
-          throw new RangeError(`table ${kind} row ${i} duplicates an earlier row`);
+        curSink.len = 0;
+        encodeRowWordsInto(curSink, kind, row, mask);
+        const len = curSink.len;
+        const hash = hashWordRange(curSink.words, 0, len);
+        const bucket = seen.get(hash);
+        if (bucket === undefined) {
+          seen.set(hash, i);
+        } else if (typeof bucket === 'number') {
+          probeSink.len = 0;
+          encodeRowWordsInto(probeSink, kind, rows[bucket], mask);
+          if (wordRangesEqual(probeSink.words, 0, probeSink.len, curSink.words, 0, len)) {
+            throw new RangeError(`table ${kind} row ${i} duplicates an earlier row`);
+          }
+          seen.set(hash, [bucket, i]);
+        } else {
+          for (let k = 0; k < bucket.length; k += 1) {
+            probeSink.len = 0;
+            encodeRowWordsInto(probeSink, kind, rows[bucket[k]], mask);
+            if (wordRangesEqual(probeSink.words, 0, probeSink.len, curSink.words, 0, len)) {
+              throw new RangeError(`table ${kind} row ${i} duplicates an earlier row`);
+            }
+          }
+          bucket.push(i);
         }
-        seen.add(key);
       }
     }
   }
@@ -2592,8 +2708,11 @@ function canonicalizeRows(kind, rows) {
     ? ust1GridTracksFieldMask(rows)
     : canonicalFieldMask(kindIndex);
   const items = new Array(rows.length);
+  const sink = createRowSink();
   for (let i = 0; i < rows.length; i += 1) {
-    items[i] = { words: encodeRowWords(kind, rows[i], mask), row: rows[i], index: i };
+    sink.len = 0;
+    encodeRowWordsInto(sink, kind, rows[i], mask);
+    items[i] = { words: sink.words.slice(0, sink.len), row: rows[i], index: i };
   }
   items.sort((a, b) => {
     const cmp = compareRowWords(a.words, b.words);
@@ -2682,24 +2801,36 @@ function canonicalizeDocument(doc) {
 // ---------------------------------------------------------------------------
 
 function buildPoolWords(strings) {
-  const bytes = [];
-  const offsets = [0];
-  for (let i = 0; i < strings.length; i += 1) {
-    const encoded = utf8EncodeText(strings[i], `strings[${i}]`);
-    for (const b of encoded) bytes.push(b);
-    offsets.push(bytes.length);
+  const stringCount = strings.length;
+  const offsets = new Uint32Array(stringCount + 1);
+  let byteLength = 0;
+  for (let i = 0; i < stringCount; i += 1) {
+    byteLength += utf8ByteLength(strings[i], `strings[${i}]`);
+    offsets[i + 1] = byteLength;
   }
-  while (bytes.length % 4 !== 0) bytes.push(0);
-  const words = offsets.slice();
-  for (let i = 0; i < bytes.length; i += 4) {
-    words.push((bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24)) >>> 0);
+  const rem = byteLength % 4;
+  const paddedLength = rem === 0 ? byteLength : byteLength + (4 - rem);
+  const bytes = new Uint8Array(paddedLength);
+  for (let i = 0; i < stringCount; i += 1) {
+    utf8WriteBytes(strings[i], bytes, offsets[i]);
+  }
+  const byteWords = paddedLength / 4;
+  const words = new Uint32Array(stringCount + 1 + byteWords);
+  words.set(offsets, 0);
+  if (HOST_LITTLE_ENDIAN) {
+    words.set(new Uint32Array(bytes.buffer, bytes.byteOffset, byteWords), stringCount + 1);
+  } else {
+    for (let w = 0; w < byteWords; w += 1) {
+      const i = w * 4;
+      words[stringCount + 1 + w] = (bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24)) >>> 0;
+    }
   }
   return words;
 }
 
 function buildUst1Stream(doc, canonical) {
   const tableEntries = new Array(UST1_TABLE_COUNT);
-  const tableWords = [];
+  const rowSink = createRowSink();
   let cursor = UST1_ROWS_BASE_OFFSET_WORDS;
   for (let index = 0; index < UST1_TABLE_COUNT; index += 1) {
     const kind = SIDE_TABLE_KIND[index];
@@ -2710,12 +2841,11 @@ function buildUst1Stream(doc, canonical) {
     if (rows.length > UST1_MAX_ROWS_PER_TABLE) {
       throw new RangeError(`table ${index} row count ${rows.length} exceeds limit ${UST1_MAX_ROWS_PER_TABLE}`);
     }
-    const start = tableWords.length;
-    for (const row of rows) {
-      const words = encodeRowWords(kind, row, mask);
-      for (const w of words) tableWords.push(w);
+    const start = rowSink.len;
+    for (let i = 0; i < rows.length; i += 1) {
+      encodeRowWordsInto(rowSink, kind, rows[i], mask);
     }
-    const wordsLen = tableWords.length - start;
+    const wordsLen = rowSink.len - start;
     if (cursor + wordsLen > UST1_MAX_WORDS) {
       throw new RangeError(`word count ${cursor + wordsLen} exceeds maximum ${UST1_MAX_WORDS}`);
     }
@@ -2730,11 +2860,13 @@ function buildUst1Stream(doc, canonical) {
     cursor += wordsLen;
   }
   let poolOffset = 0;
-  let poolWords = [];
+  let poolWords = null;
+  let poolWordCount = 0;
   if (doc.strings.length > 0) {
     poolOffset = cursor;
     poolWords = buildPoolWords(doc.strings);
-    cursor += poolWords.length;
+    poolWordCount = poolWords.length;
+    cursor += poolWordCount;
   }
   const totalWords = cursor;
   if (totalWords > UST1_MAX_WORDS) {
@@ -2744,7 +2876,7 @@ function buildUst1Stream(doc, canonical) {
   if (stringCount > U32_MAX) throw new RangeError('stringCount exceeds u32');
   const flags = (canonical ? UST1_FLAG_CANONICAL_SORTED_ROWS : 0)
     | (stringCount > 0 ? UST1_FLAG_HAS_STRING_POOL : 0);
-  const words = new Array(totalWords);
+  const words = new Uint32Array(totalWords);
   words[0] = UST1_MAGIC_WORD;
   words[1] = UST1_VERSION;
   words[2] = UST1_SCHEMA_REV;
@@ -2755,14 +2887,15 @@ function buildUst1Stream(doc, canonical) {
   words[7] = UST1_TABLE_COUNT;
   words[8] = stringCount >>> 0;
   words[9] = poolOffset >>> 0;
-  words[10] = poolWords.length >>> 0;
+  words[10] = poolWordCount >>> 0;
   words[11] = UST1_TABLE_DIR_OFFSET_WORDS;
   words[12] = UST1_TABLE_DIR_WORDS;
   words[13] = 0;
   words[14] = 0;
   words[15] = 0;
   let pos = UST1_HEADER_WORDS;
-  for (const entry of tableEntries) {
+  for (let i = 0; i < UST1_TABLE_COUNT; i += 1) {
+    const entry = tableEntries[i];
     words[pos] = entry.kind >>> 0;
     words[pos + 1] = entry.tableVersion >>> 0;
     words[pos + 2] = entry.fieldMaskLo >>> 0;
@@ -2771,13 +2904,14 @@ function buildUst1Stream(doc, canonical) {
     words[pos + 5] = entry.rowsOffsetWords >>> 0;
     pos += UST1_TABLE_DIR_ENTRY_WORDS;
   }
-  for (const w of tableWords) {
-    words[pos] = w >>> 0;
-    pos += 1;
-  }
-  for (const w of poolWords) {
-    words[pos] = w >>> 0;
-    pos += 1;
+  words.set(rowSink.words.subarray(0, rowSink.len), pos);
+  pos += rowSink.len;
+  if (poolWords !== null) words.set(poolWords, pos);
+  if (HOST_LITTLE_ENDIAN) {
+    const bytes = new Uint8Array(words.buffer);
+    const checksum = computeUst1Checksum(bytes);
+    words[14] = checksum >>> 0;
+    return bytes;
   }
   const bytes = wordsToBytes(words);
   const checksum = computeUst1Checksum(bytes);
@@ -2999,37 +3133,49 @@ function decodeUst1Bytes(bytes) {
 
   validateTablesRows(tables, strings, false);
 
+  const curSink = createRowSink();
+  const prevSink = createRowSink();
+  const probeSink = createRowSink();
+  let activeSink = curSink;
+  let previousSink = null;
   for (const entry of directory) {
     const kind = SIDE_TABLE_KIND[entry.kind];
     const rows = tables[kind];
     if (rows.length === 0) continue;
     const seen = new Map();
-    let previous = null;
+    previousSink = null;
+    activeSink = curSink;
     for (let i = 0; i < rows.length; i += 1) {
-      const rowWords = encodeRowWords(kind, rows[i], entry.fieldMaskLo);
-      const len = rowWords.length;
-      const hash = hashWordRange(rowWords, 0, len);
+      activeSink.len = 0;
+      encodeRowWordsInto(activeSink, kind, rows[i], entry.fieldMaskLo);
+      const len = activeSink.len;
+      const hash = hashWordRange(activeSink.words, 0, len);
       const bucket = seen.get(hash);
       if (bucket === undefined) {
-        seen.set(hash, rowWords);
-      } else if (Array.isArray(bucket[0])) {
+        seen.set(hash, i);
+      } else if (typeof bucket === 'number') {
+        probeSink.len = 0;
+        encodeRowWordsInto(probeSink, kind, rows[bucket], entry.fieldMaskLo);
+        if (wordRangesEqual(probeSink.words, 0, probeSink.len, activeSink.words, 0, len)) {
+          throw new RangeError(`table ${entry.kind} row ${i} duplicates an earlier row`);
+        }
+        seen.set(hash, [bucket, i]);
+      } else {
         for (let k = 0; k < bucket.length; k += 1) {
-          if (wordRangesEqual(bucket[k], 0, bucket[k].length, rowWords, 0, len)) {
+          probeSink.len = 0;
+          encodeRowWordsInto(probeSink, kind, rows[bucket[k]], entry.fieldMaskLo);
+          if (wordRangesEqual(probeSink.words, 0, probeSink.len, activeSink.words, 0, len)) {
             throw new RangeError(`table ${entry.kind} row ${i} duplicates an earlier row`);
           }
         }
-        bucket.push(rowWords);
-      } else {
-        if (wordRangesEqual(bucket, 0, bucket.length, rowWords, 0, len)) {
-          throw new RangeError(`table ${entry.kind} row ${i} duplicates an earlier row`);
-        }
-        seen.set(hash, [bucket, rowWords]);
+        bucket.push(i);
       }
       if (canonical) {
-        if (previous !== null && compareRowWords(previous, rowWords) >= 0) {
+        if (previousSink !== null && compareWordRanges(previousSink.words, 0, previousSink.len, activeSink.words, 0, len) >= 0) {
           throw new RangeError(`table ${entry.kind} row ${i} is not in canonical ascending order`);
         }
-        previous = rowWords;
+        previousSink = activeSink;
+        activeSink = activeSink === curSink ? prevSink : curSink;
       }
     }
   }
