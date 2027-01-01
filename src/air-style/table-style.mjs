@@ -11,9 +11,9 @@
  * before these parsers see a declaration, so invalid declarations never reach
  * the side record (a valid lower-priority declaration still wins).
  *
- * Grammar (CSS Tables 3), aligned with the air-vnode style grammar
- * (`style-grammar.mjs`) and the `air-contracts/side-records.mjs` mirror
- * (M856/M858):
+ * Grammar (CSS Tables 3), aligned with the air-vnode inline longhand grammar
+ * (`inline-core-adapter.mjs`, Rust `inline_grammar.rs`) and the
+ * `air-contracts/side-records.mjs` mirror (M856/M858):
  *   - `table-layout`: `auto` | `fixed` (initial `auto`)
  *   - `border-collapse`: `collapse` | `separate` (initial `separate`)
  *   - `border-spacing`: one or two non-negative lengths, horizontal then
