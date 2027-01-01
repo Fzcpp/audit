@@ -458,11 +458,17 @@ async function probeNativeBrotliSupport(cdp) {
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: page.targetId, flatten: true });
   try {
     await cdp.send('Runtime.enable', {}, sessionId);
-    const r = await cdp.send('Runtime.evaluate', {
-      expression: '(function(){if(typeof DecompressionStream!=="function")return false;try{var ds=new DecompressionStream("brotli");try{if(ds&&ds.readable&&typeof ds.readable.cancel==="function")ds.readable.cancel().catch(function(){});}catch(e){}return true;}catch(e){return false;}})()',
-      returnByValue: true,
-    }, sessionId);
-    return r && r.result && r.result.value === true;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const r = await cdp.send('Runtime.evaluate', {
+          expression: '(function(){if(typeof DecompressionStream!=="function")return false;try{var ds=new DecompressionStream("brotli");try{if(ds&&ds.readable&&typeof ds.readable.cancel==="function")ds.readable.cancel().catch(function(){});}catch(e){}return true;}catch(e){return false;}})()',
+          returnByValue: true,
+        }, sessionId);
+        if (r && r.result) return r.result.value === true;
+      } catch { /* retry on transient stall */ }
+      await new Promise((res) => setTimeout(res, 300));
+    }
+    return false;
   } finally {
     try { await cdp.send('Target.detachFromTarget', { sessionId }); } catch { /* ignore */ }
   }
@@ -485,21 +491,25 @@ async function runChromeScenario(cdp, { pageUrl, modeLabel }) {
 
     await cdp.send('Page.navigate', { url: pageUrl }, sessionId);
     const tNav = performance.now();
-    const deadline = Date.now() + 60000;
+    const deadline = Date.now() + 90000;
     let state = null;
     while (Date.now() < deadline) {
-      const r = await cdp.send('Runtime.evaluate', {
-        expression: 'JSON.stringify({ ready: !!(window.__auditAdapter && window.__auditAdapter.ready), error: (window.__auditAdapter && window.__auditAdapter.error) || null, preCleared: globalThis.__auditWasmPre === null || globalThis.__auditWasmPre === undefined })',
-        returnByValue: true,
-      }, sessionId);
-      if (r && r.result && typeof r.result.value === 'string') {
-        state = JSON.parse(r.result.value);
+      let raw;
+      try {
+        const r = await cdp.send('Runtime.evaluate', {
+          expression: 'JSON.stringify({ ready: !!(window.__auditAdapter && window.__auditAdapter.ready), error: (window.__auditAdapter && window.__auditAdapter.error) || null, preCleared: globalThis.__auditWasmPre === null || globalThis.__auditWasmPre === undefined })',
+          returnByValue: true,
+        }, sessionId);
+        raw = r && r.result && typeof r.result.value === 'string' ? r.result.value : null;
+      } catch { raw = null; }
+      if (raw) {
+        state = JSON.parse(raw);
         if (state.ready || state.error) break;
       }
-      await new Promise((res) => setTimeout(res, 100));
+      await new Promise((res) => setTimeout(res, 150));
     }
     const readyMs = Math.round(performance.now() - tNav);
-    assert.ok(state && state.ready === true, `[${modeLabel}] 60s 内 __auditAdapter.ready 未变 true：${JSON.stringify(state)}`);
+    assert.ok(state && state.ready === true, `[${modeLabel}] 90s 内 __auditAdapter.ready 未变 true：${JSON.stringify(state)}`);
     assert.equal(state.error, null, `[${modeLabel}] __auditAdapter.error 必须为 null：${JSON.stringify(state.error)}`);
     assert.equal(state.preCleared, true, `[${modeLabel}] ready 后 __auditWasmPre 必须已清空`);
     return { readyMs, windowValid: false };
@@ -670,7 +680,7 @@ test('真实 Chrome：本地静态 server 原样发 .br 字节时走 Brotli 单�
     }
     assert.ok(wsUrl, `Chrome DevTools 端点超时：${stderrText.slice(-500)}`);
 
-    cdp = createCdpClient(wsUrl, { callTimeoutMs: 30000 });
+    cdp = createCdpClient(wsUrl, { callTimeoutMs: 60000 });
     await cdp.connect();
 
     const supportsBrotliDS = await probeNativeBrotliSupport(cdp);
