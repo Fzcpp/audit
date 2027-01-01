@@ -70,6 +70,7 @@ const CSS = [
     ['font-size', '9px'],
   ]),
   decls('.achievement-line b', [['color', '#ffb03a']]),
+  decls('kbd.rel', [['position', 'relative'], ['top', '3px'], ['left', '4px']]),
 ];
 
 function findByTag(node, tag, out = []) {
@@ -184,4 +185,22 @@ test('M469: block-level elements keep their existing boxes', () => {
   assertClose(pBox.x, 40, 0.01, 'paragraph starts at shell content left');
   assertClose(pBox.w, 720, 0.01, 'paragraph fills shell width');
   assertClose(pBox.y, 40, 0.01, 'paragraph y inside flex padding');
+});
+
+test('M469: position: relative inline <kbd> is repaired like a static inline box', () => {
+  const html = `<body><section class="screen"><div class="shell"><p class="achievement-line">按 <kbd class="rel">1</kbd> 释放</p></div></section></body>`;
+  const { doc, res } = layoutHtml(html);
+  const p = findByTag(doc.documentElement, 'p')[0];
+  const pBox = res.nodes.get(p);
+  assert.ok(pBox, 'paragraph box exists');
+  const kbd = findByTag(p, 'kbd')[0];
+  const box = res.nodes.get(kbd);
+  assert.ok(box, 'relative kbd box exists');
+  const digit = res.nodes.get(findByText(p, '1')[0]);
+  assert.ok(digit, 'digit text box exists');
+  assertClose(box.w, digit.w + 12, 0.5, 'relative kbd width matches text + horizontal chrome');
+  assert.ok(box.w < pBox.w / 4, `relative kbd width is not line-sized (${box.w})`);
+  assertClose(box.x + 6, digit.x, 0.5, 'relative kbd x aligns with its digit');
+  assert.ok(Math.abs(box.y - pBox.y) <= 4, `relative kbd y stays on the parent line (${box.y} vs ${pBox.y})`);
+  assert.ok(box.h <= pBox.h + 4, `relative kbd height stays line-sized (${box.h} vs ${pBox.h})`);
 });

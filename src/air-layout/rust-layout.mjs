@@ -6824,7 +6824,6 @@ export function createRustLayout(options = {}) {
     // geometry and is left untouched.
     {
       const inlineDisplay = enumCodeOf(STYLE_V2_ENUM.display, 'inline');
-      const relativePosition = enumCodeOf(STYLE_V2_ENUM.position, 'relative');
       const subtreeEnd = new Int32Array(n);
       for (let row = 0; row < n; row += 1) subtreeEnd[row] = row + 1;
       for (let row = n - 1; row >= 0; row -= 1) {
@@ -6844,11 +6843,10 @@ export function createRustLayout(options = {}) {
         };
       };
       for (let row = n - 1; row >= 0; row -= 1) {
-        if (row < 0 || row >= n || isTextRows[row]) continue;
+        if (isTextRows[row]) continue;
         const info = meta[row];
         if (!info || info.displayNone || info.fixed || info.absolute || info.sticky) continue;
         if ((info.words[V2W.DISPLAY] >>> 0) !== inlineDisplay) continue;
-        if ((info.words[V2W.POSITION] >>> 0) === relativePosition) continue;
         const box = boxByRow[row];
         if (!box || !Array.isArray(box.lines)) continue;
         if (box.lines.length > 0) continue;
