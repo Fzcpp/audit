@@ -9,8 +9,8 @@
  * runtime row interning (addSideRowRuntime), and ref-word packing
  * (buildStyleRecordV2WithSideRefs). Strict validation lives in
  * style-side-tables-validate.mjs; the ASV2 binary codec lives in
- * style-side-tables-codec.mjs; style-side-tables.mjs re-exports the full
- * historical surface (validating addSideRow) for tests/tools.
+ * style-side-tables-codec.mjs; the validating addSideRow lives in
+ * style-side-tables-validate.mjs for tests/tools.
  * Rows carry numbers, booleans and enum codes only: colors are
  * [r, g, b, a] f32 channels in 0..1, lengths are { value, unit } pairs
  * with a unit enum code, and every name-like datum is a u32 interned id
@@ -850,7 +850,7 @@ function isSideTableKindRuntime(tableKind) {
  * and return the stable 1-based u32 id (0 = none). The emitter only feeds
  * rows built from validated resolver values, so this path performs no
  * schema validation; strict callers use addSideRow in
- * style-side-tables.mjs, which validates first and delegates here.
+ * style-side-tables-validate.mjs, which validates first and delegates here.
  *
  * @param {object} tables container from createSideTables()
  * @param {*} tableKind one of SIDE_TABLE_KIND
