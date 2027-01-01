@@ -81,6 +81,10 @@ export function createLayoutEngine(options = {}) {
     getStyleRecordV2SideTables: opts.getStyleRecordV2SideTables,
     sideTablesV2: opts.sideTablesV2,
     measureTextRun: opts.measureTextRun,
+    fontAsset: opts.fontAsset,
+    fontAssets: opts.fontAssets,
+    getFontAssets: opts.getFontAssets,
+    resolveFontFamilyList: opts.resolveFontFamilyList,
     getFlexBasis: opts.getFlexBasis,
     getGridStyle: opts.getGridStyle,
     getRootFontSize: opts.getRootFontSize,
@@ -489,6 +493,96 @@ export function createLayoutEngine(options = {}) {
     return v !== undefined ? v : safeGet(opts, 'textOverflow');
   }
 
+  // FontAsset sources drive text-run metrics (`fontAssetId` selection and the
+  // kernel FontChain advances), so a change to the bound FAF1 bytes or asset
+  // objects must miss the result cache even when the tree is untouched.
+  const fontAssetBytesSigCache = new WeakMap();
+  const fontAssetObjectIds = new WeakMap();
+  let nextFontAssetObjectId = 1;
+  function fontAssetObjectId(value) {
+    let id = fontAssetObjectIds.get(value);
+    if (id === undefined) {
+      id = nextFontAssetObjectId;
+      nextFontAssetObjectId += 1;
+      fontAssetObjectIds.set(value, id);
+    }
+    return id;
+  }
+  function fontAssetBytesSig(value) {
+    let view = null;
+    if (ArrayBuffer.isView(value)) view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    else if (value instanceof ArrayBuffer || Object.prototype.toString.call(value) === '[object ArrayBuffer]') view = new Uint8Array(value);
+    if (view === null) return null;
+    const cached = fontAssetBytesSigCache.get(value);
+    if (cached !== undefined && cached.len === view.byteLength) return cached.sig;
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < view.byteLength; i += 1) {
+      hash ^= view[i];
+      hash = Math.imul(hash, 0x01000193);
+    }
+    const sig = `${view.byteLength}:${hash >>> 0}`;
+    fontAssetBytesSigCache.set(value, { len: view.byteLength, sig });
+    return sig;
+  }
+  function fontAssetSourceSig(raw, depth = 0) {
+    if (raw === undefined || raw === null || depth > 4) return '';
+    const bytesSig = fontAssetBytesSig(raw);
+    if (bytesSig !== null) return `b:${bytesSig}`;
+    if (Array.isArray(raw)) {
+      let out = '[';
+      for (let i = 0; i < raw.length; i += 1) out += `${fontAssetSourceSig(raw[i], depth + 1)};`;
+      return `${out}]`;
+    }
+    if (typeof Map !== 'undefined' && raw instanceof Map) {
+      let out = 'M{';
+      for (const [family, value] of raw) out += `${String(family)}=${fontAssetSourceSig(value, depth + 1)};`;
+      return `${out}}`;
+    }
+    if (typeof raw !== 'object') return String(raw);
+    const family = raw.family !== undefined ? raw.family : raw.fontFamily;
+    const inner = raw.bytes !== undefined ? raw.bytes
+      : (raw.asset !== undefined ? raw.asset : raw.fontAsset);
+    if (inner !== undefined) {
+      return `d:${typeof family === 'string' ? family : ''}=${fontAssetSourceSig(inner, depth + 1)}`;
+    }
+    const codePoints = raw.codePoints;
+    if (Array.isArray(codePoints) || ArrayBuffer.isView(codePoints)) {
+      const adv = raw.advancesUnits !== undefined ? raw.advancesUnits : raw.advances;
+      let cpHash = 0x811c9dc5;
+      for (let i = 0; i < codePoints.length; i += 1) {
+        cpHash ^= codePoints[i] >>> 0;
+        cpHash = Math.imul(cpHash, 0x01000193);
+      }
+      let advHash = 0x811c9dc5;
+      if (adv && typeof adv.length === 'number') {
+        for (let i = 0; i < adv.length; i += 1) {
+          advHash ^= Math.round((Number(adv[i]) || 0) * 1000) >>> 0;
+          advHash = Math.imul(advHash, 0x01000193);
+        }
+      }
+      return `a:${raw.fontHash !== undefined ? raw.fontHash : ''}:${raw.unitsPerEm !== undefined ? raw.unitsPerEm : ''}:${raw.fontSizePx !== undefined ? raw.fontSizePx : ''}:${codePoints.length}:${cpHash >>> 0}:${adv ? adv.length : 0}:${advHash >>> 0}`;
+    }
+    return `o:${fontAssetObjectId(raw)}`;
+  }
+  function fontAssetSigOf(callOptions) {
+    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    let multiRaw = safeGet(co, 'fontAssets');
+    if (multiRaw === undefined || multiRaw === null) multiRaw = safeGet(opts, 'fontAssets');
+    if (multiRaw === undefined || multiRaw === null) {
+      const getter = typeof safeGet(co, 'getFontAssets') === 'function'
+        ? safeGet(co, 'getFontAssets')
+        : (typeof safeGet(opts, 'getFontAssets') === 'function' ? safeGet(opts, 'getFontAssets') : null);
+      if (getter) {
+        try { multiRaw = getter(); } catch (_getterError) { multiRaw = null; }
+      }
+    }
+    let primaryRaw = safeGet(co, 'fontAsset');
+    if (primaryRaw === undefined || primaryRaw === null) primaryRaw = safeGet(opts, 'fontAsset');
+    // Primary and fallback slots are merged by rust-layout, so both must
+    // participate in the cache fingerprint.
+    return `${fontAssetSourceSig(primaryRaw)}#${fontAssetSourceSig(multiRaw)}`;
+  }
+
   // StyleRecord v2: 128-word rows; ref words 108..119 address the typed
   // side tables (SIDE_TABLE_KIND order). rust-layout reads all 128 words,
   // so the cache fingerprint must cover every word, not just v1's 80.
@@ -669,6 +763,7 @@ export function createLayoutEngine(options = {}) {
     const meas = typeof safeGet(co, 'measureTextRun') === 'function' ? co.measureTextRun : (typeof opts.measureTextRun === 'function' ? opts.measureTextRun : null);
     const rfs = rootFontSizeOf(co);
     const tod = textOverflowDefaultOf(co);
+    const fontAssetSig = fontAssetSigOf(co);
     const hookFns = hookSources.map((name) => effectiveHook(co, name));
 
     // Capture live values into immutable snapshots (numbers/strings/arrays)
@@ -715,7 +810,7 @@ export function createLayoutEngine(options = {}) {
     const pseudoEnabled = typeof hookFns[HOOK_NAMES.indexOf('getPseudoStyle')] === 'function'
       || typeof hookFns[HOOK_NAMES.indexOf('getPseudoBox')] === 'function';
 
-    return { rootNode, vp, meas, rfs, tod, pseudoEnabled, nodes, texts, fields, childShapes, hookFnIds, v2Words, v2Ok, typedRefs, typedVals, sideTablesV2Fn: effectiveHook(co, 'getStyleRecordV2SideTables'), sideTablesV2Ref: sideTablesV2 };
+    return { rootNode, vp, meas, rfs, tod, fontAssetSig, pseudoEnabled, nodes, texts, fields, childShapes, hookFnIds, v2Words, v2Ok, typedRefs, typedVals, sideTablesV2Fn: effectiveHook(co, 'getStyleRecordV2SideTables'), sideTablesV2Ref: sideTablesV2 };
   }
 
   function dirtyHinted(callOptions) {
@@ -735,6 +830,7 @@ export function createLayoutEngine(options = {}) {
     if (!numEq(cached.vp.scrollX, fresh.vp.scrollX) || !numEq(cached.vp.scrollY, fresh.vp.scrollY)) return false;
     if (!numEq(cached.vp.dpr, fresh.vp.dpr)) return false;
     if (cached.meas !== fresh.meas || !numEq(cached.rfs, fresh.rfs) || cached.tod !== fresh.tod) return false;
+    if (cached.fontAssetSig !== fresh.fontAssetSig) return false;
     const n = cached.nodes.length;
     if (n !== fresh.nodes.length) return false;
 

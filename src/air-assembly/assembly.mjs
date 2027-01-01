@@ -3017,9 +3017,16 @@ export function createAir1RuntimeAssembly(options = {}) {
       // layout kernel for direct layoutEngine.layoutTree calls too (runtime passes
       // the same sources per call; explicit caller/layoutOptions sources always win).
       if (userLayoutOptions.fontAssets !== undefined || userLayoutOptions.fontAsset !== undefined) {
+        // The primary FontAsset (`fontAsset`) and the fallback list
+        // (`fontAssets`) are independent slots; keep both so a non-empty
+        // fallback array cannot drop the primary (rust-layout merges and
+        // dedupes them by FAF1 byte token).
+        if (userLayoutOptions.fontAsset !== undefined) {
+          callContext.fontAsset = userLayoutOptions.fontAsset;
+        }
         callContext.fontAssets = userLayoutOptions.fontAssets !== undefined
           ? userLayoutOptions.fontAssets
-          : userLayoutOptions.fontAsset;
+          : (userLayoutOptions.fontAsset !== undefined ? [userLayoutOptions.fontAsset] : callContext.fontAssets);
       } else if (callContext.fontAssets === undefined && callContext.fontAsset === undefined
         && typeof callContext.getFontAssets !== 'function'
         && fontEngine && typeof fontEngine.getFontAssetSources === 'function') {

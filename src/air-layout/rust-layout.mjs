@@ -4198,21 +4198,43 @@ export function createRustLayout(options = {}) {
 
   function buildFontAssetPlan(env) {
     const co = env && env.co ? env.co : {};
-    let raw = safeGet(co, 'fontAssets');
-    if (raw === undefined || raw === null) raw = safeGet(opts, 'fontAssets');
-    if (raw === undefined || raw === null) {
+    let multiRaw = safeGet(co, 'fontAssets');
+    if (multiRaw === undefined || multiRaw === null) multiRaw = safeGet(opts, 'fontAssets');
+    if (multiRaw === undefined || multiRaw === null) {
       const getter = typeof safeGet(co, 'getFontAssets') === 'function'
         ? safeGet(co, 'getFontAssets')
         : (typeof safeGet(opts, 'getFontAssets') === 'function' ? safeGet(opts, 'getFontAssets') : null);
       if (getter) {
-        try { raw = getter(); } catch (_getterError) { raw = null; }
+        try { multiRaw = getter(); } catch (_getterError) { multiRaw = null; }
       }
     }
-    if (raw === undefined || raw === null) {
-      raw = safeGet(co, 'fontAsset');
-      if (raw === undefined || raw === null) raw = safeGet(opts, 'fontAsset');
-    }
-    const assets = normalizeFontAssetSources(raw);
+    let primaryRaw = safeGet(co, 'fontAsset');
+    if (primaryRaw === undefined || primaryRaw === null) primaryRaw = safeGet(opts, 'fontAsset');
+    // The primary FontAsset and the fallback list are independent slots (the
+    // adapter injects the primary via `fontAsset` and fallbacks via
+    // `fontAssets`); both must reach the registered plan or a non-empty
+    // fallback array silently drops the CJK-covering primary.
+    const primaryList = normalizeFontAssetSources(primaryRaw);
+    for (let i = 0; i < primaryList.length; i += 1) primaryList[i].primary = true;
+    const multiList = normalizeFontAssetSources(multiRaw);
+    const assets = [];
+    const seenTokens = new Map();
+    const pushUnique = (asset) => {
+      const token = fontAssetBytesToken(asset.bytes);
+      const existing = seenTokens.get(token);
+      if (existing !== undefined) {
+        if (asset.primary) existing.primary = true;
+        if (!existing.familyKey && asset.familyKey) {
+          existing.family = asset.family;
+          existing.familyKey = asset.familyKey;
+        }
+        return;
+      }
+      seenTokens.set(token, asset);
+      assets.push(asset);
+    };
+    for (let i = 0; i < primaryList.length; i += 1) pushUnique(primaryList[i]);
+    for (let i = 0; i < multiList.length; i += 1) pushUnique(multiList[i]);
     if (assets.length === 0) return null;
     const byFamily = new Map();
     let defaultAsset = null;
@@ -4335,10 +4357,21 @@ export function createRustLayout(options = {}) {
       if (match && plan.activeIds.has(match.id)) { chosen = match; break; }
     }
     if (!chosen) chosen = plan.defaultAsset;
-    if (!chosen || !plan.activeIds.has(chosen.id)) return null;
     const wsKw = snapshot ? snapshot.whiteSpaceKeyword : 'normal';
-    if (!fontAssetCoversText(chosen.decoded, text, wsKw)) return null;
-    return chosen;
+    if (chosen && plan.activeIds.has(chosen.id) && fontAssetCoversText(chosen.decoded, text, wsKw)) return chosen;
+    // The family/default asset may not cover every script in the run (e.g. a
+    // symbol-only fallback as default while the primary covers CJK); search
+    // the rest of the registered plan before giving up to the JS fallback.
+    const ordered = [];
+    if (plan.defaultAsset && plan.activeIds.has(plan.defaultAsset.id)) ordered.push(plan.defaultAsset);
+    for (let i = 0; i < plan.assets.length; i += 1) {
+      const asset = plan.assets[i];
+      if (asset !== plan.defaultAsset && plan.activeIds.has(asset.id)) ordered.push(asset);
+    }
+    for (let i = 0; i < ordered.length; i += 1) {
+      if (fontAssetCoversText(ordered[i].decoded, text, wsKw)) return ordered[i];
+    }
+    return null;
   }
 
   // ---- persistent session delta support -----------------------------------
