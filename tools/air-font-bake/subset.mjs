@@ -8,9 +8,20 @@
  *   （--no-flavor，不生成 woff/woff2）；名称表仅保留 name IDs 0,1,2,4,6,13,14 且语言不限。
  * - 可变字体（VF）必须先经 fontTools.varLib.instancer 固定轴（如 wght=400）再进入子集化与整形。
  * - 所有命令以 argv 数组形式返回（绝不拼接 shell 字符串）；执行经 runCommand 注入 runner 便于测试。
+ * - SFNT OS/2 解析：从 TTF/OTF/TTC 原始字节按精确偏移读取 sxHeight（OS/2 v2+ 偏移 86），
+ *   供 FAF1 v2 烘焙把 xHeightUnits 写成真实字体单位而非 0xFFFFFFFF 缺失哨兵。
  */
 
 import { spawnSync } from 'node:child_process';
+
+export const SFNT_TTC_TAG = 0x74746366;
+export const SFNT_HEAD_TAG = 0x68656164;
+export const SFNT_OS2_TAG = 0x4f532f32;
+export const SFNT_HEAD_UNITS_PER_EM_OFFSET = 18;
+export const SFNT_OS2_XHEIGHT_VERSION = 2;
+export const SFNT_OS2_XHEIGHT_OFFSET = 86;
+export const SFNT_OS2_XHEIGHT_MIN_LENGTH = 88;
+export const SFNT_OS2_XHEIGHT_MAX_EM_MULTIPLE = 4;
 
 export const DEFAULT_PYTHON = 'python';
 export const PYTHON_ENV_KEYS = Object.freeze(['FONTTOOLS_PYTHON', 'PYTHON']);
@@ -342,6 +353,103 @@ export function checkFontRedistribution(input = {}) {
     reason: 'local-pixel-parity-non-redistributable',
     flags,
   };
+}
+
+function asSfntBytes(fontBytes) {
+  if (fontBytes instanceof Uint8Array) return fontBytes;
+  if (fontBytes instanceof ArrayBuffer
+    || (typeof SharedArrayBuffer !== 'undefined' && fontBytes instanceof SharedArrayBuffer)) {
+    return new Uint8Array(fontBytes);
+  }
+  if (ArrayBuffer.isView(fontBytes)) {
+    return new Uint8Array(fontBytes.buffer, fontBytes.byteOffset, fontBytes.byteLength);
+  }
+  throw new TypeError('fontBytes must be a Uint8Array, ArrayBuffer, or ArrayBufferView');
+}
+
+function normalizeSfntFaceIndex(faceIndex) {
+  if (faceIndex === undefined || faceIndex === null) return 0;
+  const n = Number(faceIndex);
+  if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) {
+    throw new RangeError(`faceIndex must be a u32 integer, got ${String(faceIndex)}`);
+  }
+  return n;
+}
+
+function resolveSfntFaceOffset(dv, faceIndex) {
+  if (dv.byteLength < 12) return null;
+  if (dv.getUint32(0, false) !== SFNT_TTC_TAG) return faceIndex === 0 ? 0 : null;
+  const numFonts = dv.getUint32(8, false);
+  if (faceIndex >= numFonts) return null;
+  const offsetPos = 12 + faceIndex * 4;
+  if (offsetPos + 4 > dv.byteLength) return null;
+  return dv.getUint32(offsetPos, false);
+}
+
+function findSfntTable(dv, faceOffset, tag) {
+  if (faceOffset + 12 > dv.byteLength) return null;
+  const numTables = dv.getUint16(faceOffset + 4, false);
+  const directoryEnd = faceOffset + 12 + numTables * 16;
+  if (numTables === 0 || directoryEnd > dv.byteLength) return null;
+  for (let i = 0; i < numTables; i += 1) {
+    const record = faceOffset + 12 + i * 16;
+    if (dv.getUint32(record, false) !== tag) continue;
+    const offset = dv.getUint32(record + 8, false);
+    const length = dv.getUint32(record + 12, false);
+    if (offset + length > dv.byteLength) return null;
+    return { offset, length };
+  }
+  return null;
+}
+
+function resolveSfntUnitsPerEm(dv, faceOffset, explicit) {
+  if (explicit !== undefined && explicit !== null) {
+    const n = Number(explicit);
+    if (!Number.isFinite(n) || n <= 0) {
+      throw new RangeError(`unitsPerEm must be a positive finite number, got ${String(explicit)}`);
+    }
+    return n;
+  }
+  const head = findSfntTable(dv, faceOffset, SFNT_HEAD_TAG);
+  if (head === null || head.length < SFNT_HEAD_UNITS_PER_EM_OFFSET + 2) return null;
+  const upem = dv.getUint16(head.offset + SFNT_HEAD_UNITS_PER_EM_OFFSET, false);
+  return upem > 0 ? upem : null;
+}
+
+/**
+ * 从原始 SFNT 字节（TTF/OTF 单字体或 TTC 集合）读取 OS/2 sxHeight（x-height 字体单位）。
+ *
+ * 布局（精确字节偏移）：
+ * - TTC：byte 0 tag 'ttcf'，byte 8 u32 numFonts，byte 12 起 numFonts 个 u32 face offset；
+ *   单字体：face offset = 0（非 0 faceIndex 直接判缺失）。
+ * - SFNT 表目录：face offset + 4 u16 numTables，+12 起每项 16 字节
+ *   （tag 4B + checkSum u32 + offset u32 + length u32），按 tag === 'OS/2' 定位表。
+ * - OS/2：表头 u16 version；仅 version >= 2 且 length >= 88 才有 sxHeight，
+ *   位于表内偏移 86 的 int16 BE（v1 表长 86 不含该字段，绝不越界误读）。
+ *
+ * 失败即关闭：字节不可解析、face 越界、OS/2 缺失/过短/版本 < 2、sxHeight <= 0、
+ * 或 sxHeight >= unitsPerEm * 4（明显异常值）一律返回 null，由调用方保持 FAF1 v2
+ * 的 0xFFFFFFFF 缺失哨兵，绝不猜测 0.5em 之类占位值。
+ *
+ * options.unitsPerEm 缺省时从 head 表（偏移 18 u16）读取；两者都不可得则返回 null。
+ */
+export function readSfntXHeightUnits(fontBytes, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const bytes = asSfntBytes(fontBytes);
+  const faceIndex = normalizeSfntFaceIndex(opts.faceIndex);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const faceOffset = resolveSfntFaceOffset(dv, faceIndex);
+  if (faceOffset === null) return null;
+  const os2 = findSfntTable(dv, faceOffset, SFNT_OS2_TAG);
+  if (os2 === null || os2.length < SFNT_OS2_XHEIGHT_MIN_LENGTH) return null;
+  const version = dv.getUint16(os2.offset, false);
+  if (version < SFNT_OS2_XHEIGHT_VERSION) return null;
+  const sxHeight = dv.getInt16(os2.offset + SFNT_OS2_XHEIGHT_OFFSET, false);
+  if (sxHeight <= 0) return null;
+  const unitsPerEm = resolveSfntUnitsPerEm(dv, faceOffset, opts.unitsPerEm);
+  if (unitsPerEm === null) return null;
+  if (sxHeight >= unitsPerEm * SFNT_OS2_XHEIGHT_MAX_EM_MULTIPLE) return null;
+  return sxHeight;
 }
 
 export default buildSubsetCommand;
