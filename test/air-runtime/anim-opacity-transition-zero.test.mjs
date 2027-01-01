@@ -14,6 +14,9 @@ import {
   captureTransitionComputed,
   resolveTransitionRecordsForStyle,
 } from '../../src/air-runtime/render-plan-anim-records.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import { createSideTables } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { createRenderPlanCoreAdapter } from '../../src/air-runtime/render-plan-core.mjs';
 
 const WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
@@ -173,4 +176,80 @@ test('static opacity 0 without transition stays exact 0 and real 0.5 is not coll
   });
   assert.equal(halfSettled.overrides, null);
   assert.equal(effectiveOpacity(half, halfSettled.overrides), 0.5, 'real opacity 0.5 settles to 0.5, not 0');
+});
+
+test('parent opacity 0 propagates to child background alpha 0 in the real plan kernel', () => {
+  const scratchF32 = new Float32Array(1);
+  const scratchU32 = new Uint32Array(scratchF32.buffer);
+  const f32Bits = (v) => {
+    scratchF32[0] = Math.fround(v);
+    return scratchU32[0] >>> 0;
+  };
+  const styleRow = (fields, paint = {}) => {
+    const row = encodeStyleRecordV2(fields);
+    row[86] = paint.borderStyle ?? 0;
+    row[87] = paint.visibility ?? 0;
+    const bg = paint.bgColor ?? [0, 0, 0, 0];
+    const color = paint.color ?? [0, 0, 0, 1];
+    const borderColor = paint.borderColor ?? [0, 0, 0, 1];
+    const radius = paint.radius ?? [0, 0, 0, 0];
+    for (let i = 0; i < 4; i += 1) {
+      row[89 + i] = f32Bits(bg[i]);
+      row[93 + i] = f32Bits(color[i]);
+      row[97 + i] = f32Bits(borderColor[i]);
+      row[101 + i] = f32Bits(radius[i]);
+    }
+    return row;
+  };
+  const el = (id, parent = null) => {
+    const node = {
+      nodeType: 1, nodeId: id, tagName: 'DIV', parentNode: parent, childNodes: [],
+      textContent: '', className: '', attributes: {}, style: {}, flags: 0,
+    };
+    if (parent) parent.childNodes.push(node);
+    return node;
+  };
+  const root = el(1);
+  const hud = el(2, root);
+  const child = el(3, hud);
+  const rows = new Map([
+    [root, styleRow({ display: 'block', opacity: 1 }, { bgColor: [0, 0, 0, 1] })],
+    [hud, styleRow({ display: 'block', opacity: 0 }, { bgColor: [0.2, 0.2, 0.2, 1] })],
+    [child, styleRow({ display: 'block', opacity: 1 }, { bgColor: [0.4, 0.4, 0.4, 1] })],
+  ]);
+  const boxes = new Map([
+    [root, { x: 0, y: 0, width: 200, height: 120 }],
+    [hud, { x: 0, y: 0, width: 200, height: 60 }],
+    [child, { x: 10, y: 10, width: 100, height: 30 }],
+  ]);
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(readFileSync(WASM_PATH))), {});
+  const exportsObj = {};
+  for (const key of Object.keys(instance.exports)) {
+    if (key !== 'memory') exportsObj[key] = instance.exports[key];
+  }
+  exportsObj.memory = instance.exports.memory;
+  const adapter = createRenderPlanCoreAdapter({ exports: exportsObj, memory: instance.exports.memory });
+  try {
+    const plan = adapter.buildPlan({
+      root,
+      viewport: { width: 200, height: 120, dpr: 1 },
+      styleOf: () => null,
+      styleRecordV2Of: (node) => rows.get(node) || null,
+      styleRecordV2SideTables: createSideTables(),
+      layoutOf: (node) => boxes.get(node) || null,
+    });
+    const byNode = new Map();
+    for (const item of plan.items) {
+      if (item.role === 'background') byNode.set(item.nodeId, item);
+    }
+    const hudItem = byNode.get(2);
+    const childItem = byNode.get(3);
+    assert.ok(hudItem && childItem, 'hud and child background items emitted');
+    assert.equal(hudItem.opacity, 0, 'parent accumulated opacity is 0');
+    assert.equal(childItem.opacity, 0, 'child inherits parent accumulated opacity 0');
+    assert.equal(hudItem.color[3], 0, 'hud background alpha is 0');
+    assert.equal(childItem.color[3], 0, 'child background alpha is multiplied to 0');
+  } finally {
+    adapter.dispose();
+  }
 });
