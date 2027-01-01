@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { BRIDGE_INPUT_TYPES, createAirInputBridge as createAirInputBridgeCore, readStyleTransform } from '../../src/air-input/index.mjs';
-import { hitTestDocument } from '../../src/air-input/hit-test.mjs';
+import { BRIDGE_INPUT_TYPES, createAirInputBridge as createAirInputBridgeCore, createHitCoreAdapter, readStyleTransform } from '../../src/air-input/index.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { ev, makeHarness, rect } from './helpers.mjs';
 import { getHitCore } from './helpers.mjs';
 const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });
+const hitAdapter = createHitCoreAdapter({ core: getHitCore() });
+test.after(() => {
+  hitAdapter.dispose();
+});
 
 function hitScene() {
   const d = createVirtualDocument();
@@ -25,7 +28,7 @@ function hitScene() {
       return node;
     },
     hit(x, y, extra = {}) {
-      return hitTestDocument({
+      return hitAdapter.hitTestDocument({
         doc: d,
         x,
         y,
@@ -62,9 +65,9 @@ test('M618 G6: multi-rect hits through default doc provider getClientRects and b
       { x: 100, y: 0, width: 20, height: 20 },
     ],
   };
-  assert.equal(hitTestDocument({ doc: s.d, x: 105, y: 5 }).target, m, 'default path consumes _layoutRects list');
-  assert.equal(hitTestDocument({ doc: s.d, x: 5, y: 5 }).target, m);
-  assert.equal(hitTestDocument({ doc: s.d, x: 50, y: 5 }), null);
+  assert.equal(hitAdapter.hitTestDocument({ doc: s.d, x: 105, y: 5 }).target, m, 'default path consumes _layoutRects list');
+  assert.equal(hitAdapter.hitTestDocument({ doc: s.d, x: 5, y: 5 }).target, m);
+  assert.equal(hitAdapter.hitTestDocument({ doc: s.d, x: 50, y: 5 }), null);
 
   const h = makeHarness({ useDocProvider: true });
   h.d.body.innerHTML = '<div id="m"></div>';
@@ -118,14 +121,20 @@ test('M618 G6: perf guard - 1200 nodes x 3 fragments stay near-linear', () => {
       { x: x + 20, y: 0, width: 10, height: 10 },
     ]);
   }
-  const started = Date.now();
-  let last = null;
-  for (let i = 0; i < 1200; i += 1) {
-    last = s.hit(i * 30 + 25, 5, { getLayoutOf: (n) => frags.get(n) || null });
+  const adapter = createHitCoreAdapter({ core: getHitCore() });
+  try {
+    adapter.setScene(s.d, { getLayoutOf: (n) => frags.get(n) || null });
+    const started = Date.now();
+    let last = null;
+    for (let i = 0; i < 1200; i += 1) {
+      last = adapter.testAt(i * 30 + 25, 5);
+    }
+    const elapsed = Date.now() - started;
+    assert.equal(last.target.id, 'n1199', 'last third-fragment hit resolves');
+    assert.ok(elapsed < 5000, `1200x3 hit tests took ${elapsed}ms (quadratic suspected)`);
+  } finally {
+    adapter.dispose();
   }
-  const elapsed = Date.now() - started;
-  assert.equal(last.target.id, 'n1199', 'last third-fragment hit resolves');
-  assert.ok(elapsed < 5000, `1200x3 hit tests took ${elapsed}ms (quadratic suspected)`);
 });
 
 test('M618 G3: nested boxExtras.transformOrigin is honored by hit testing', () => {

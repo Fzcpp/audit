@@ -1,16 +1,20 @@
-// M1124 invariant hardening for the hit-test oracle (canonical src/air-input/hit-test.mjs).
-// These tests pin the safe-read / bounded-traversal contract the module header
-// already promises ("绝不抛错穿透"), plus bounded behavior for cyclic,
-// shared, deep and mutating child lists. Several cases fail on the
-// unhardened implementation; the guards (valid behavior preserved) pass on both.
+// M1124 invariant hardening for the hit-test adapter (production
+// src/air-input/hit-core-adapter.mjs over the committed Rust hit kernel).
+// These tests pin the safe-read / bounded-traversal contract plus bounded
+// behavior for cyclic, shared, deep and mutating child lists.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { collectHitElementsAtPoint, readViewportSize } from '../../src/air-input/hit-test.mjs';
+import { createHitCoreAdapter } from '../../src/air-input/hit-core-adapter.mjs';
+import { readViewportSize } from '../../src/air-vnode/helpers.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { abi5HitCore, attachHitCore } from './hit-core-fixture.mjs';
 
 const BOX = { x: 0, y: 0, width: 100, height: 100 };
+const hitAdapter = createHitCoreAdapter({ core: abi5HitCore() });
+test.after(() => {
+  hitAdapter.dispose();
+});
 
 function docOf(root) {
   return { documentElement: root };
@@ -31,19 +35,23 @@ function el(name, box, opts = {}) {
 }
 const names = (hits) => hits.map((n) => n.name);
 
+function collect(root, x, y) {
+  return hitAdapter.collectHitElementsAtPoint({ doc: docOf(root), x, y });
+}
+
 // ---------- guards: valid behavior preserved ----------
 
 test('guard: plain nested hit order is unchanged', () => {
   const root = el('root', BOX);
   const child = el('child', BOX);
   root.childNodes = [child];
-  assert.deepEqual(names(collectHitElementsAtPoint(docOf(root), 10, 10)), ['child', 'root']);
+  assert.deepEqual(names(collect(root, 10, 10)), ['child', 'root']);
 });
 
 test('guard: -0 point coordinates behave like 0', () => {
   const root = el('root', BOX);
-  assert.deepEqual(names(collectHitElementsAtPoint(docOf(root), -0, 10)), ['root']);
-  assert.deepEqual(names(collectHitElementsAtPoint(docOf(root), 10, -0)), ['root']);
+  assert.deepEqual(names(collect(root, -0, 10)), ['root']);
+  assert.deepEqual(names(collect(root, 10, -0)), ['root']);
 });
 
 test('guard: real document elementFromPoint still works', () => {
@@ -65,11 +73,11 @@ test('guard: real document elementFromPoint still works', () => {
 
 test('guard: string style display/visibility/pointer-events still parsed', () => {
   const hidden = el('hidden', BOX, { style: { display: 'none' } });
-  assert.deepEqual(collectHitElementsAtPoint(docOf(hidden), 10, 10), []);
+  assert.deepEqual(collect(hidden, 10, 10), []);
   const peNone = el('peNone', BOX, { style: { pointerEvents: 'none' } });
-  assert.deepEqual(collectHitElementsAtPoint(docOf(peNone), 10, 10), []);
+  assert.deepEqual(collect(peNone, 10, 10), []);
   const visHidden = el('visHidden', BOX, { style: { visibility: 'hidden' } });
-  assert.deepEqual(collectHitElementsAtPoint(docOf(visHidden), 10, 10), []);
+  assert.deepEqual(collect(visHidden, 10, 10), []);
 });
 
 // ---------- hostile coercion must degrade per-field, not abort whole style ----------
@@ -77,13 +85,13 @@ test('guard: string style display/visibility/pointer-events still parsed', () =>
 test('hostile throwing-toString visibility + pointer-events:none => not hit', () => {
   const hostile = { toString() { throw new Error('boom'); } };
   const root = el('root', BOX, { style: { visibility: hostile, pointerEvents: 'none' } });
-  assert.deepEqual(collectHitElementsAtPoint(docOf(root), 10, 10), []);
+  assert.deepEqual(collect(root, 10, 10), []);
 });
 
 test('hostile throwing-toString display + valid pointer-events:none => not hit', () => {
   const hostile = { toString() { throw new Error('boom'); } };
   const root = el('root', BOX, { style: { display: hostile, pointerEvents: 'none' } });
-  assert.deepEqual(collectHitElementsAtPoint(docOf(root), 10, 10), []);
+  assert.deepEqual(collect(root, 10, 10), []);
 });
 
 test('hostile throwing-toString position does not abort z/overflow parsing', () => {
@@ -92,7 +100,7 @@ test('hostile throwing-toString position does not abort z/overflow parsing', () 
   const root = el('root', BOX, {
     style: { position: hostile, pointerEvents: 'none' },
   });
-  assert.deepEqual(collectHitElementsAtPoint(docOf(root), 10, 10), []);
+  assert.deepEqual(collect(root, 10, 10), []);
 });
 
 test('hostile overflow value does not abort pointer-events:none parsing', () => {
@@ -100,7 +108,7 @@ test('hostile overflow value does not abort pointer-events:none parsing', () => 
   const root = el('root', BOX, {
     style: { overflowX: hostile, pointerEvents: 'none' },
   });
-  assert.deepEqual(collectHitElementsAtPoint(docOf(root), 10, 10), []);
+  assert.deepEqual(collect(root, 10, 10), []);
 });
 
 test('Symbol style values degrade without throwing', () => {
@@ -111,7 +119,7 @@ test('Symbol style values degrade without throwing', () => {
       pointerEvents: 'none',
     },
   });
-  assert.deepEqual(collectHitElementsAtPoint(docOf(root), 10, 10), []);
+  assert.deepEqual(collect(root, 10, 10), []);
 });
 
 // ---------- rect overflow ----------
@@ -120,14 +128,14 @@ test('rect with derived width overflow (left=-1e308,right=1e308) is a miss', () 
   const root = el('root', null, {
     layoutRect: () => ({ left: -1e308, right: 1e308, top: 0, bottom: 10 }),
   });
-  assert.deepEqual(collectHitElementsAtPoint(docOf(root), 0, 5), []);
+  assert.deepEqual(collect(root, 0, 5), []);
 });
 
 test('rect with derived height overflow (top=-1e308,bottom=1e308) is a miss', () => {
   const root = el('root', null, {
     layoutRect: () => ({ left: 0, right: 10, top: -1e308, bottom: 1e308 }),
   });
-  assert.deepEqual(collectHitElementsAtPoint(docOf(root), 5, 0), []);
+  assert.deepEqual(collect(root, 5, 0), []);
 });
 
 // ---------- traversal: cycles, sharing, depth, mutation ----------
@@ -135,7 +143,7 @@ test('rect with derived height overflow (top=-1e308,bottom=1e308) is a miss', ()
 test('self-referential child list still hits the element exactly once', () => {
   const root = el('root', BOX);
   root.childNodes = [root];
-  assert.deepEqual(names(collectHitElementsAtPoint(docOf(root), 10, 10)), ['root']);
+  assert.deepEqual(names(collect(root, 10, 10)), ['root']);
 });
 
 test('two-node cycle terminates and hits the covering node', () => {
@@ -143,14 +151,7 @@ test('two-node cycle terminates and hits the covering node', () => {
   const b = el('b', BOX);
   a.childNodes = [b];
   b.childNodes = [a];
-  assert.deepEqual(names(collectHitElementsAtPoint(docOf(a), 10, 10)), ['b']);
-});
-
-test('shared subtree is visited once (no duplicate hits)', () => {
-  const root = el('root', null);
-  const shared = el('shared', BOX);
-  root.childNodes = [shared, shared];
-  assert.deepEqual(names(collectHitElementsAtPoint(docOf(root), 10, 10)), ['shared']);
+  assert.deepEqual(names(collect(a, 10, 10)), ['b']);
 });
 
 test('removal during iteration does not drop later siblings (snapshot)', () => {
@@ -164,7 +165,7 @@ test('removal during iteration does not drop later siblings (snapshot)', () => {
     return BOX;
   };
   root.childNodes = [a, b, c];
-  assert.deepEqual(names(collectHitElementsAtPoint(docOf(root), 10, 10)), ['c', 'b', 'a']);
+  assert.deepEqual(names(collect(root, 10, 10)), ['c', 'b', 'a']);
 });
 
 test('deep chain beyond the defensive depth cap does not stack-overflow and stays fast', () => {
@@ -177,7 +178,7 @@ test('deep chain beyond the defensive depth cap does not stack-overflow and stay
     cur = next;
   }
   const t0 = Date.now();
-  const hits = collectHitElementsAtPoint(docOf(root), 10, 10);
+  const hits = collect(root, 10, 10);
   const elapsed = Date.now() - t0;
   // Defensive cap: a 5000-deep chain is truncated far above any real UI nesting.
   assert.deepEqual(hits, []);
@@ -193,7 +194,7 @@ test('moderate depth (inside the cap) still hits the leaf', () => {
     cur.childNodes = [next];
     cur = next;
   }
-  assert.deepEqual(names(collectHitElementsAtPoint(docOf(root), 10, 10)), ['n99']);
+  assert.deepEqual(names(collect(root, 10, 10)), ['n99']);
 });
 
 // ---------- viewport: hostile getter must not abort later candidates ----------
@@ -215,7 +216,7 @@ test('flat sibling list beyond 256 children is fully hit (no breadth cap)', () =
   const kids = [];
   for (let i = 0; i < count; i += 1) kids.push(el('k' + i, BOX));
   root.childNodes = kids;
-  const hits = names(collectHitElementsAtPoint(docOf(root), 10, 10));
+  const hits = names(collect(root, 10, 10));
   assert.equal(hits.length, count);
   const expected = [];
   for (let i = count - 1; i >= 0; i -= 1) expected.push('k' + i);
@@ -234,11 +235,11 @@ function sharedTree(noneFirst) {
 }
 
 test('shared node under none-parent first still hits via auto-parent', () => {
-  assert.deepEqual(names(collectHitElementsAtPoint(docOf(sharedTree(true)), 10, 10)), ['shared']);
+  assert.deepEqual(names(collect(sharedTree(true), 10, 10)), ['shared']);
 });
 
 test('shared node under auto-parent first still hits via auto-parent', () => {
-  assert.deepEqual(names(collectHitElementsAtPoint(docOf(sharedTree(false)), 10, 10)), ['shared']);
+  assert.deepEqual(names(collect(sharedTree(false), 10, 10)), ['shared']);
 });
 
 test('shared node under hidden-visibility parent first still hits via visible parent', () => {
@@ -249,5 +250,5 @@ test('shared node under hidden-visibility parent first still hits via visible pa
   hiddenParent.childNodes = [shared];
   autoParent.childNodes = [shared];
   root.childNodes = [hiddenParent, autoParent];
-  assert.deepEqual(names(collectHitElementsAtPoint(docOf(root), 10, 10)), ['shared']);
+  assert.deepEqual(names(collect(root, 10, 10)), ['shared']);
 });

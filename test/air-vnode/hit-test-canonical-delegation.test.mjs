@@ -2,7 +2,8 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 
-import * as canonical from '../../src/air-input/hit-test.mjs';
+import * as hitCoreAdapter from '../../src/air-input/hit-core-adapter.mjs';
+import * as hit1Pack from '../../src/air-input/hit1-pack.mjs';
 import * as vnodeHelpers from '../../src/air-vnode/helpers.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {
@@ -41,9 +42,9 @@ test('M274 air-vnode hit-test oracle re-export is retired; tests import the cano
     false,
     'air-vnode must not keep a second implementation or re-export shim',
   );
-  assert.equal(typeof canonical.collectHitElementsAtPoint, 'function');
-  assert.equal(typeof canonical.parseHitTestTransformMatrix, 'function');
-  assert.equal(typeof canonical.readViewportSize, 'function');
+  assert.equal(typeof hitCoreAdapter.createHitCoreAdapter, 'function');
+  assert.equal(typeof hit1Pack.packHit1, 'function');
+  assert.equal(typeof vnodeHelpers.readViewportSize, 'function');
   const files = readdirSync(vnodeSrcDir).filter((f) => f.endsWith('.mjs')).sort();
   assert.equal(files.includes('hit-test.mjs'), false, 'retired hit-test.mjs must stay deleted');
   for (const name of files) {
@@ -74,27 +75,38 @@ test('M194 collectHitElementsAtPoint and hitTestDocument share one traversal/ord
   map.set(front, { x: 0, y: 0, width: 100, height: 100 });
   map.set(kid, { x: 10, y: 10, width: 20, height: 20 });
 
-  const all = canonical.collectHitElementsAtPoint(d, 15, 15);
-  assert.deepEqual(all, [kid, front, back]);
-  const top = canonical.hitTestDocument({ doc: d, x: 15, y: 15 });
-  assert.equal(top.target, all[0], 'top hit matches first collected element');
-  assert.deepEqual(top.path.map((n) => n.id || n.tagName), ['HTML', 'BODY', 'front', 'kid']);
-  assert.equal(d.elementFromPoint(15, 15), all[0]);
-  assert.deepEqual(d.elementsFromPoint(15, 15), all, 'document query and collector agree');
+  const adapter = hitCoreAdapter.createHitCoreAdapter({ core: v5HitCore });
+  try {
+    const all = adapter.collectHitElementsAtPoint({ doc: d, x: 15, y: 15 });
+    assert.deepEqual(all, [kid, front, back]);
+    const top = adapter.hitTestDocument({ doc: d, x: 15, y: 15 });
+    assert.equal(top.target, all[0], 'top hit matches first collected element');
+    assert.deepEqual(top.path.map((n) => n.id || n.tagName), ['HTML', 'BODY', 'front', 'kid']);
+    assert.equal(d.elementFromPoint(15, 15), all[0]);
+    assert.deepEqual(d.elementsFromPoint(15, 15), all, 'document query and collector agree');
+  } finally {
+    adapter.dispose();
+  }
 });
 
 test('M194 collectHitElementsAtPoint honors doc-level transform side tables like hitTestDocument', () => {
   const d = createVirtualDocument();
+  attachHitCore(d);
   const map = new Map();
   d._layoutProvider = (n) => map.get(n) ?? null;
   d.body.innerHTML = '<div id="moved"></div>';
   const moved = d.getElementById('moved');
   map.set(moved, { x: 0, y: 0, width: 40, height: 40 });
   moved.style.transform = 'translate(60px, 0px)';
-  assert.deepEqual(canonical.collectHitElementsAtPoint(d, 20, 20), [], 'old position misses under transform');
-  assert.deepEqual(canonical.collectHitElementsAtPoint(d, 80, 20), [moved], 'transformed position hits');
-  const top = canonical.hitTestDocument({ doc: d, x: 80, y: 20 });
-  assert.equal(top.target, moved);
+  const adapter = hitCoreAdapter.createHitCoreAdapter({ core: v5HitCore });
+  try {
+    assert.deepEqual(adapter.collectHitElementsAtPoint({ doc: d, x: 20, y: 20 }), [], 'old position misses under transform');
+    assert.deepEqual(adapter.collectHitElementsAtPoint({ doc: d, x: 80, y: 20 }), [moved], 'transformed position hits');
+    const top = adapter.hitTestDocument({ doc: d, x: 80, y: 20 });
+    assert.equal(top.target, moved);
+  } finally {
+    adapter.dispose();
+  }
 });
 
 
@@ -133,8 +145,17 @@ test('M233 air-vnode helpers readViewportSize matches the canonical oracle acros
     { _viewport: { width: -1, height: 10 }, viewport: { width: 5, height: 6 } },
     { get _viewport() { throw new Error('boom'); }, viewport: { width: 7, height: 8 } },
   ];
+  const expected = [
+    null,
+    null,
+    { width: 800, height: 600 },
+    { width: 320, height: 240 },
+    { width: 1024, height: 768 },
+    { width: 640, height: 480 },
+    { width: 5, height: 6 },
+    { width: 7, height: 8 },
+  ];
   for (let i = 0; i < shapes.length; i += 1) {
-    const doc = shapes[i];
-    assert.deepEqual(vnodeHelpers.readViewportSize(doc), canonical.readViewportSize(doc), `shape ${i}`);
+    assert.deepEqual(vnodeHelpers.readViewportSize(shapes[i]), expected[i], `shape ${i}`);
   }
 });

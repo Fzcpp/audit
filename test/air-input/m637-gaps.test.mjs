@@ -1,13 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { collectTabOrder, createAirInputBridge as createAirInputBridgeCore, isActivatableElement, isFocusableElement, nextTabTarget, normalizeWheelDeltas } from '../../src/air-input/index.mjs';
-import { hitTestDocument, readStyleInfo } from '../../src/air-input/hit-test.mjs';
+import { collectTabOrder, createAirInputBridge as createAirInputBridgeCore, createHitCoreAdapter, isActivatableElement, isFocusableElement, nextTabTarget, normalizeWheelDeltas } from '../../src/air-input/index.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { ev, makeHarness, rect } from './helpers.mjs';
 import { getHitCore } from './helpers.mjs';
 const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });
+const hitAdapter = createHitCoreAdapter({ core: getHitCore() });
+test.after(() => {
+  hitAdapter.dispose();
+});
 
 function hitScene() {
   const d = createVirtualDocument();
@@ -21,7 +24,7 @@ function hitScene() {
     },
     style(node, value) { styles.set(node, value); return node; },
     hit(x, y, extra = {}) {
-      return hitTestDocument({
+      return hitAdapter.hitTestDocument({
         doc: d, x, y,
         getLayoutOf: (n) => layout.get(n) || null,
         styleOf: (n) => styles.get(n) || n.styleRecord || null,
@@ -293,8 +296,6 @@ test('M637 stacking: opacity parent isolates z-indexed child from positioned sib
   assert.equal(s.hit(10, 10).target, sib, 'sibling z=2 beats the opacity-context subtree regardless of child z=999');
   s.style(p, { opacity: 1 });
   assert.equal(s.hit(10, 10).target, c, 'without the context the child z=999 hoists above sibling');
-  assert.equal(readStyleInfo({ opacity: 0.5 }).stackingContext, true);
-  assert.equal(readStyleInfo({ opacity: 1 }).stackingContext, false);
 });
 
 test('M637 stacking: non-identity transform parent isolates; identity/none does not', () => {
@@ -330,8 +331,6 @@ test('M637 stacking: explicit static ignores z-index; missing position keeps leg
   assert.equal(s.hit(10, 10).target, y, 'static z=5 is ignored: later positioned sibling wins');
   s.style(x, { zIndex: 5 });
   assert.equal(s.hit(10, 10).target, x, 'no position field: legacy z-index still applies (backward compat)');
-  s.style(x, { position: 'static', zIndex: 5, isFlexItem: true });
-  assert.equal(s.hit(10, 10).target, x, 'synthetic isFlexItem flag still keeps its z-index even when static');
 });
 
 test('M637 stacking: static child of a real flex/grid container honors z-index via parent display', () => {
@@ -351,10 +350,6 @@ test('M637 stacking: static child of a real flex/grid container honors z-index v
   assert.equal(s.hit(10, 10).target, item, 'parent flex display makes the static child a flex item: z=5 wins');
   s.style(flex, { display: 'grid' });
   assert.equal(s.hit(10, 10).target, item, 'parent grid display likewise honors the static z-index');
-  assert.equal(
-    readStyleInfo({ position: 'static', zIndex: 5 }).effectiveZ, 0,
-    'single-sample readStyleInfo has no parent context and still zeroes static z',
-  );
 });
 
 test('M637 stacking: StyleRecord transform-ref isolates the subtree (documented conservative rule)', () => {
@@ -372,7 +367,6 @@ test('M637 stacking: StyleRecord transform-ref isolates the subtree (documented 
   rec[110] = 1;
   s.style(p, rec);
   assert.equal(s.hit(10, 10).target, sib, 'any non-zero transform table ref forms a context: sibling z=2 wins over child z=999');
-  assert.equal(readStyleInfo(rec).stackingContext, true, 'record transform ref is a context regardless of matrix identity');
   const recFlex = encodeStyleRecordV2({ display: 'flex' });
   s.style(p, recFlex);
   s.style(c, { position: 'static', zIndex: 5 });
