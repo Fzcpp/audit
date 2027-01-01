@@ -22,6 +22,7 @@ import {
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
 import { packRenderPlan } from '../../src/air-runtime/render-plan-pack.mjs';
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+import { CONIC_GRAD_KIND, INSTANCE_FLAGS } from '../../src/air-render/shaders.mjs';
 import { createMockGL2 } from './mock-gl.mjs';
 import {
   createValueCoreAdapter,
@@ -430,4 +431,103 @@ test('M837 RenderBatcher parity: repeated builds produce identical instance buff
   // parseColor sanity for the corpus colors used above
   assert.deepEqual(parseColor([1, 0, 0, 1]), [1, 0, 0, 1]);
   assert.equal(expandShadowSpecs(corpus[0].glyph).length >= 2, true);
+});
+
+test('M837 P2 #1 key-set parity: expandBoxShadowSpecs preserves fields.borderColor key with [0,0,0,0]', () => {
+  const spec = {
+    kind: RENDER_KIND.BOX, rect: [0, 0, 60, 30], color: [1, 1, 1, 1],
+    borderColor: [0.5, 0.5, 0.5, 1], aBorderColor: [0.4, 0.4, 0.4, 1], borderWidth: 2,
+    boxShadow: [{ x: 0, y: 2, blur: 4, spread: 1, color: [0, 0, 0, 0.4] }],
+    fields: {
+      boxShadow: [{ x: 9, y: 9, blur: 1, color: '#000' }],
+      borderColor: [1, 0, 0, 1], borderWidth: 3, border: 4, color: [1, 1, 1, 1], aColor: [1, 1, 1, 1],
+      aBorderColor: [1, 1, 1, 1], aExtra: [2, 0, 0, 0], marker: 7,
+    },
+  };
+  const out = expandBoxShadowSpecs(spec);
+  assert.equal(out.length, 2);
+  const copy = out[0];
+  assert.equal(copy === spec, false, 'shadow layer produced a new copy');
+  // Key set AND key order on fields must match baseline (keep borderColor, delete border/aColor/color/boxShadow).
+  const expectedFieldKeys = Object.keys(spec.fields).filter(
+    (k) => k !== 'boxShadow' && k !== 'border' && k !== 'color' && k !== 'aColor',
+  );
+  assert.deepEqual(Object.keys(copy.fields), expectedFieldKeys, 'fields key set and key order match baseline');
+  assert.deepEqual(copy.fields.borderColor, [0, 0, 0, 0], 'fields.borderColor preserved and reset to transparent');
+  assert.deepEqual(copy.fields.aBorderColor, [0, 0, 0, 0]);
+  assert.deepEqual(copy.fields.borderWidth === undefined ? null : copy.fields.borderWidth, 0);
+  assert.equal(copy.fields.marker, 7, 'unrelated fields key preserved');
+  assert.equal(out[1], spec, 'fill identity tail unchanged');
+});
+
+test('M837 P1-1 reentry safety: getter-triggered nested createInstanceFields cannot clobber outer shadow encoding', () => {
+  for (const carrierKey of ['borderWidth', 'color', 'stops', 'angle']) {
+    const outer = {
+      rect: [0, 0, 100, 50],
+      color: [0.8, 0.8, 0.8, 1],
+      shadow: { blur: 1, spread: 2, offsetX: 3, offsetY: 4 },
+    };
+    let reentries = 0;
+    Object.defineProperty(outer, carrierKey, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        reentries += 1;
+        createInstanceFields({
+          rect: [0, 0, 10, 10],
+          shadow: { blur: 99, spread: 88, offsetX: 77, offsetY: 66 },
+        });
+        if (carrierKey === 'color') return [0.8, 0.8, 0.8, 1];
+        if (carrierKey === 'stops') return undefined;
+        return carrierKey === 'angle' ? undefined : 0;
+      },
+    });
+    const fields = createInstanceFields(outer);
+    assert.ok(reentries >= 1, `${carrierKey} getter actually fired`);
+    assert.deepEqual(fields.aExtra, [1, 2, 3, 4], `outer shadow aExtra unpolluted for ${carrierKey} reentry`);
+    assert.equal(fields.aParams[3] & INSTANCE_FLAGS.OUTER_SHADOW, INSTANCE_FLAGS.OUTER_SHADOW, 'outer OUTER_SHADOW flag set');
+
+    // Inset outer variant: outer inset flag must also survive inner outer-shadow reentry.
+    const insetOuter = {
+      rect: [0, 0, 80, 40],
+      shadow: { blur: 5, spread: -1, offsetX: -2, offsetY: 6, inset: true },
+    };
+    Object.defineProperty(insetOuter, 'borderWidth', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        createInstanceFields({ rect: [0, 0, 1, 1], shadow: { blur: 99, spread: 99, offsetX: 99, offsetY: 99 } });
+        return 0;
+      },
+    });
+    const insetFields = createInstanceFields(insetOuter);
+    assert.deepEqual(insetFields.aExtra, [5, -1, -2, 6], 'outer inset shadow aExtra unpolluted');
+    assert.notEqual(insetFields.aParams[3] & INSTANCE_FLAGS.INSET_SHADOW, 0, 'INSET_SHADOW bit set');
+  }
+});
+
+test('M837 P1-2 reentry safety: getter-triggered nested conic createInstanceFields cannot clobber outer geometry', () => {
+  for (const carrierKey of ['fromAngleDeg', 'centerX', 'centerY']) {
+    const outer = {
+      kind: CONIC_GRAD_KIND,
+      rect: [0, 0, 200, 100],
+      gradient: { kind: 'conic', fromAngleDeg: 10, center: { x: 30, y: 40 } },
+    };
+    let reentries = 0;
+    Object.defineProperty(outer, carrierKey, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        reentries += 1;
+        createInstanceFields({
+          kind: CONIC_GRAD_KIND, rect: [0, 0, 50, 50], fromAngleDeg: 999, centerX: 999, centerY: 999,
+        });
+        return undefined; // fall back to the outer gradient geometry
+      },
+    });
+    const fields = createInstanceFields(outer);
+    assert.ok(reentries >= 1, `${carrierKey} getter fired`);
+    assert.equal(fields.aExtra.length, 4);
+    assert.deepEqual(fields.aExtra.slice(0, 3), [10, 30, 40], `outer conic aExtra [from, cx, cy] unpolluted for ${carrierKey} reentry`);
+  }
 });

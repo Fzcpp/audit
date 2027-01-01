@@ -956,7 +956,8 @@ function planItemHasNonUniformBorderColors(item) {
     if (!Array.isArray(raw) && !ArrayBuffer.isView(raw)) return false;
     if (raw.length < 4) return false;
     let fallback = [0, 0, 0, 0];
-    const singleRaw = pickItemField(item, inner, 'aBorderColor') !== undefined ? pickItemField(item, inner, 'aBorderColor') : pickItemField(item, inner, 'borderColor');
+    const aBorderColorField = pickItemField(item, inner, 'aBorderColor');
+    const singleRaw = aBorderColorField !== undefined ? aBorderColorField : pickItemField(item, inner, 'borderColor');
     if (singleRaw !== undefined) fallback = parseColor(singleRaw);
     const colors = new Array(4);
     for (let i = 0; i < 4; i += 1) {
