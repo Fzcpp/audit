@@ -20,11 +20,6 @@ import { fileURLToPath } from 'node:url';
 
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {
-  isValidLonghandValue,
-  hasLonghandGrammar,
-  LONGHAND_GRAMMAR_PROPERTIES,
-} from '../../src/air-vnode/style-grammar.mjs';
-import {
   createInlineCoreAdapter,
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
@@ -408,42 +403,51 @@ test('M856: table HTML parsed from markup exposes the full surface (innerHTML/in
   assert.equal(tClone.caption.textContent, 'Cap');
 });
 
-test('M856: style-grammar registers the five table longhands with spec keyword sets', () => {
+test('M856: the five table longhands validate through the Rust inline grammar', () => {
+  // Registered longhand set: mirror the Rust registry (inline_grammar.rs) so
+  // the table properties stay covered by the production grammar. The
+  // authoritative list is the `LONGHAND_GRAMMAR_PROPERTIES` const in
+  // crates/audit-style-kernel/src/inline_grammar.rs.
+  const registrySource = readFileSync(fileURLToPath(
+    new URL('../../crates/audit-style-kernel/src/inline_grammar.rs', import.meta.url),
+  ), 'utf8');
+  const block = registrySource.match(/pub const LONGHAND_GRAMMAR_PROPERTIES: \[&str; \d+\] = \[([\s\S]*?)\];/);
+  assert.ok(block, 'inline_grammar.rs must declare LONGHAND_GRAMMAR_PROPERTIES');
+  const registered = [...block[1].matchAll(/"([A-Za-z0-9-]+)"/g)].map((m) => m[1]);
   for (const prop of ['tableLayout', 'borderCollapse', 'borderSpacing', 'captionSide', 'emptyCells']) {
-    assert.equal(hasLonghandGrammar(prop), true, `${prop} registered`);
-    assert.ok(LONGHAND_GRAMMAR_PROPERTIES.includes(prop));
+    assert.ok(registered.includes(prop), `${prop} registered in the Rust longhand grammar`);
   }
   // table-layout / border-collapse / empty-cells keyword sets.
-  assert.equal(isValidLonghandValue('tableLayout', 'auto'), true);
-  assert.equal(isValidLonghandValue('tableLayout', 'fixed'), true);
-  assert.equal(isValidLonghandValue('tableLayout', 'FIXED'), true);
-  assert.equal(isValidLonghandValue('tableLayout', 'banana'), false);
-  assert.equal(isValidLonghandValue('tableLayout', 'auto fixed'), false);
-  assert.equal(isValidLonghandValue('borderCollapse', 'collapse'), true);
-  assert.equal(isValidLonghandValue('borderCollapse', 'separate'), true);
-  assert.equal(isValidLonghandValue('borderCollapse', 'banana'), false);
-  assert.equal(isValidLonghandValue('emptyCells', 'show'), true);
-  assert.equal(isValidLonghandValue('emptyCells', 'hide'), true);
-  assert.equal(isValidLonghandValue('emptyCells', 'banana'), false);
+  assert.equal(coreAdapter.validateLonghand('tableLayout', 'auto'), true);
+  assert.equal(coreAdapter.validateLonghand('tableLayout', 'fixed'), true);
+  assert.equal(coreAdapter.validateLonghand('tableLayout', 'FIXED'), true);
+  assert.equal(coreAdapter.validateLonghand('tableLayout', 'banana'), false);
+  assert.equal(coreAdapter.validateLonghand('tableLayout', 'auto fixed'), false);
+  assert.equal(coreAdapter.validateLonghand('borderCollapse', 'collapse'), true);
+  assert.equal(coreAdapter.validateLonghand('borderCollapse', 'separate'), true);
+  assert.equal(coreAdapter.validateLonghand('borderCollapse', 'banana'), false);
+  assert.equal(coreAdapter.validateLonghand('emptyCells', 'show'), true);
+  assert.equal(coreAdapter.validateLonghand('emptyCells', 'hide'), true);
+  assert.equal(coreAdapter.validateLonghand('emptyCells', 'banana'), false);
   // border-spacing: 1-2 non-negative lengths, no percentages, no negatives.
-  assert.equal(isValidLonghandValue('borderSpacing', '0'), true);
-  assert.equal(isValidLonghandValue('borderSpacing', '2px'), true);
-  assert.equal(isValidLonghandValue('borderSpacing', '2px 4px'), true);
-  assert.equal(isValidLonghandValue('borderSpacing', '-1px'), false);
-  assert.equal(isValidLonghandValue('borderSpacing', '2%'), false);
-  assert.equal(isValidLonghandValue('borderSpacing', '1px 2px 3px'), false);
-  assert.equal(isValidLonghandValue('borderSpacing', 'banana'), false);
+  assert.equal(coreAdapter.validateLonghand('borderSpacing', '0'), true);
+  assert.equal(coreAdapter.validateLonghand('borderSpacing', '2px'), true);
+  assert.equal(coreAdapter.validateLonghand('borderSpacing', '2px 4px'), true);
+  assert.equal(coreAdapter.validateLonghand('borderSpacing', '-1px'), false);
+  assert.equal(coreAdapter.validateLonghand('borderSpacing', '2%'), false);
+  assert.equal(coreAdapter.validateLonghand('borderSpacing', '1px 2px 3px'), false);
+  assert.equal(coreAdapter.validateLonghand('borderSpacing', 'banana'), false);
   // caption-side: CSS Tables 3 full keyword set (M856 widened from top|bottom).
   for (const kw of ['top', 'bottom', 'left', 'right', 'block-start', 'block-end', 'inline', 'inline-start', 'inline-end']) {
-    assert.equal(isValidLonghandValue('captionSide', kw), true, `captionSide ${kw}`);
+    assert.equal(coreAdapter.validateLonghand('captionSide', kw), true, `captionSide ${kw}`);
   }
-  assert.equal(isValidLonghandValue('captionSide', 'banana'), false);
-  assert.equal(isValidLonghandValue('captionSide', 'top bottom'), false);
+  assert.equal(coreAdapter.validateLonghand('captionSide', 'banana'), false);
+  assert.equal(coreAdapter.validateLonghand('captionSide', 'top bottom'), false);
   // CSS-wide + dynamic pass-through hold for table longhands too.
   for (const prop of ['tableLayout', 'borderCollapse', 'borderSpacing', 'captionSide', 'emptyCells']) {
-    assert.equal(isValidLonghandValue(prop, 'inherit'), true, `${prop} inherit`);
-    assert.equal(isValidLonghandValue(prop, 'var(--x)'), true, `${prop} var()`);
-    assert.equal(isValidLonghandValue(prop, ''), true, `${prop} empty (remove)`);
+    assert.equal(coreAdapter.validateLonghand(prop, 'inherit'), true, `${prop} inherit`);
+    assert.equal(coreAdapter.validateLonghand(prop, 'var(--x)'), true, `${prop} var()`);
+    assert.equal(coreAdapter.validateLonghand(prop, ''), true, `${prop} empty (remove)`);
   }
 });
 
