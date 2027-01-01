@@ -6803,11 +6803,26 @@ export function preparePlanInput(input, env = {}) {
     );
   }
 
-  // P1-1: the render kernel attaches a resolved clip-shape (style word 111)
-  // only to the owning element's own items; descendant clip-path propagation
-  // (JS nodeParentIds/nodeClipShapes) is not modelled. Fail closed whenever a
-  // clipped element has a staged descendant that would emit paint items
-  // (box / gradient / shadow / filter / glyph).
+  // M307: the render kernel models tree-inherited clip shapes (plan.rs
+  // `WalkCtx.inherited_clip_shape` + `stamp_clip_shape`): every item emitted
+  // in a clipped subtree inherits the nearest own-or-ancestor resolved shape
+  // and is interned into the clip table with INSTANCE_FLAG_CLIP_PATH, so a
+  // plain painted descendant is genuinely clipped by the ancestor shape.
+  // Verified against the committed dist wasm: a clipped parent plus a painted
+  // child emits child items with flags 128 and the parent's clip slot.
+  // The inherited shape is own-wins and never intersected with an ancestor
+  // shape, and a descendant's own word-111 clip row resolves against that
+  // descendant's own box (plan.rs resolve_clip_shape reads the current node's
+  // clip_context). A descendant carrying ANY clip ref (shared class,
+  // identical declaration, clip-path: inherit) therefore replaces the
+  // ancestor shape and paints outside it; fail closed for every painting
+  // descendant with a non-zero clip ref. Text descendants share the parent
+  // style row but get no clip-refbox row (clipRefboxKindForRecord returns NONE
+  // for text), so the kernel resolves their row against the stored viewport
+  // refbox instead of the parent polygon; fail closed for painting text
+  // descendants as well. The gate runs after pseudo staging (see below) so
+  // pseudo descendants (`::before` / `::after`, which the kernel walks as real
+  // children of the origin) are covered by the same predicate.
   function stylePaintsItems(style) {
     if (!style || typeof style !== 'object') return false;
     if (Array.isArray(style.bgColor) && style.bgColor[3] > 0) return true;
@@ -6832,33 +6847,46 @@ export function preparePlanInput(input, env = {}) {
     if (!row || typeof row.length !== 'number') return false;
     return (row[114] >>> 0) !== 0 || (row[119] >>> 0) !== 0;
   }
-  for (const clipped of nodes) {
-    if (clipped.kind !== 0 || !clipped.originalRow || (clipped.originalRow[111] >>> 0) === 0) continue;
-    const stack = [...clipped.children];
-    while (stack.length > 0) {
-      const idx = stack.pop();
-      const descendant = nodes[idx];
-      if (!descendant) continue;
-      // AD-vis (M346 parity): a hidden descendant (word 87 != 0) emits no
-      // paint items of its own in either the JS walker or the kernel, so it
-      // does not trip the clip-path descendant gate. The DFS still descends
-      // into its children: an explicit `visibility: visible` grandchild
-      // inherits the clip-path and would emit items.
-      const descendantHidden = rowIsHidden(descendant.stagedRow || descendant.originalRow);
-      const paints = descendantHidden
-        ? false
-        : (descendant.kind === 1
-          ? descendant.paintsText === true
-          : (stylePaintsItems(descendant.normalized) || rowPaintsItems(descendant.originalRow)));
-      if (paints) {
-        failStyle(clipped.nodeId, 'clip-path-descendants', {
-          clippedNodeId: clipped.nodeId,
-          descendantNodeId: descendant.nodeId,
-          descendantKind: descendant.kind === 1 ? 'text' : 'element',
-        });
-      }
-      for (const childIndex of descendant.children) stack.push(childIndex);
+  function rowClipRef(row) {
+    return row && typeof row.length === 'number' ? (row[111] >>> 0) : 0;
+  }
+  // Pseudo nodes (kind 2) are staged after this pass and attached to their
+  // origin via `pseudoBefore` / `pseudoAfter` rather than `children`, so the
+  // traversal below must include both.
+  function recChildIndices(rec) {
+    if (!rec.pseudoBefore && !rec.pseudoAfter) return rec.children;
+    const list = [];
+    if (rec.pseudoBefore) for (const pi of rec.pseudoBefore) list.push(pi);
+    for (const ci of rec.children) list.push(ci);
+    if (rec.pseudoAfter) for (const pi of rec.pseudoAfter) list.push(pi);
+    return list;
+  }
+  function nodePaintsOwnItems(rec) {
+    if (!rec) return false;
+    // AD-vis (M346 parity): a hidden descendant (word 87 != 0) emits no paint
+    // items of its own in either the JS walker or the kernel, so it does not
+    // paint.
+    if (rowIsHidden(rec.stagedRow || rec.originalRow)) return false;
+    if (rec.kind === 1) return rec.paintsText === true;
+    if (rec.kind === 2) {
+      if (rec.hidden) return false;
+      if (rec.normalized && rec.normalized.display === DISPLAY_NONE) return false;
+      return rec.hasContent === true
+        || rec.runRow !== 0xffffffff
+        || stylePaintsItems(rec.normalized)
+        || rowPaintsItems(rec.originalRow);
     }
+    return stylePaintsItems(rec.normalized) || rowPaintsItems(rec.originalRow);
+  }
+  function subtreePaints(startRec) {
+    const stack = [startRec.index];
+    while (stack.length > 0) {
+      const rec = nodes[stack.pop()];
+      if (!rec) continue;
+      if (nodePaintsOwnItems(rec)) return true;
+      for (const childIndex of recChildIndices(rec)) stack.push(childIndex);
+    }
+    return false;
   }
 
   // -------------------------------------------------------------------------
@@ -7217,6 +7245,36 @@ export function preparePlanInput(input, env = {}) {
     for (const entry of afterEntries) {
       const rec = stagePseudo(originRec, entry);
       originRec.pseudoAfter.push(rec.index);
+    }
+  }
+
+  // M307: run the clip-descendant gate AFTER pseudo staging so the traversal
+  // sees pseudo children (kernel attaches them as real children of the origin
+  // element) and subtreePaints counts painting pseudo descendants.
+  for (const clipped of nodes) {
+    if (clipped.kind !== 0 || !clipped.originalRow) continue;
+    const clippedRef = rowClipRef(clipped.originalRow);
+    if (clippedRef === 0) continue;
+    const stack = [...recChildIndices(clipped)];
+    while (stack.length > 0) {
+      const idx = stack.pop();
+      const descendant = nodes[idx];
+      if (!descendant) continue;
+      // The kernel's own-wins stamping replaces the ancestor shape whenever
+      // the descendant resolves a clip shape of its own, and resolves a shared
+      // style row at the descendant's own box (text nodes stage no refbox row,
+      // so their shared row resolves at the viewport). Any painting descendant
+      // (element, text, or pseudo) carrying a non-zero clip ref would drop the
+      // ancestor clip; fail closed.
+      const descendantRef = rowClipRef(descendant.originalRow) || rowClipRef(descendant.stagedRow);
+      if (descendantRef !== 0 && subtreePaints(descendant)) {
+        failStyle(clipped.nodeId, 'clip-path-descendants', {
+          clippedNodeId: clipped.nodeId,
+          descendantNodeId: descendant.nodeId,
+          descendantKind: descendant.kind === 1 ? 'text' : (descendant.kind === 2 ? 'pseudo' : 'element'),
+        });
+      }
+      for (const childIndex of recChildIndices(descendant)) stack.push(childIndex);
     }
   }
 
