@@ -28,10 +28,11 @@ import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rul
 import { doc, el } from './helpers.mjs';
 
 const WASM_PATH = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
-let cachedWasmBytes = null;
-function wasmBytes() {
-  if (cachedWasmBytes === null) cachedWasmBytes = new Uint8Array(readFileSync(WASM_PATH));
-  return cachedWasmBytes;
+let cachedCoreModule = null;
+function coreBinding() {
+  if (cachedCoreModule === null) cachedCoreModule = new WebAssembly.Module(new Uint8Array(readFileSync(WASM_PATH)));
+  const instance = new WebAssembly.Instance(cachedCoreModule, {});
+  return { exports: instance.exports, memory: instance.exports.memory };
 }
 
 function apr1FromRules(rules) {
@@ -56,7 +57,7 @@ function apr1FromRules(rules) {
 
 function makeFacade() {
   return createStyleKernelResolver({
-    wasmBytes: wasmBytes(),
+    core: coreBinding(),
     precompiledRules: apr1FromRules([
       { selector: '.a', declarations: { color: '#112233', display: 'flex' } },
       { selector: '.a::before', declarations: { content: '"x"' } },

@@ -40,10 +40,11 @@ const BINDING_SYMBOLS = [
 ];
 const VIEWPORT = { width: 1000, height: 800 };
 
-let cachedWasmBytes = null;
-function wasmBytes() {
-  if (cachedWasmBytes === null) cachedWasmBytes = new Uint8Array(readFileSync(WASM_PATH));
-  return cachedWasmBytes;
+let cachedCoreModule = null;
+function coreBinding() {
+  if (cachedCoreModule === null) cachedCoreModule = new WebAssembly.Module(new Uint8Array(readFileSync(WASM_PATH)));
+  const instance = new WebAssembly.Instance(cachedCoreModule, {});
+  return { exports: instance.exports, memory: instance.exports.memory };
 }
 
 function apr1FromRules(rules) {
@@ -154,7 +155,7 @@ test('RBK kernel-resolver.mjs owns the three binding symbols', () => {
 
 test('RBK createStyleKernelResolver binding smoke resolves an APR1 rule set through the real kernel', () => {
   const facade = createStyleKernelResolver({
-    wasmBytes: wasmBytes(),
+    core: coreBinding(),
     precompiledRules: apr1FromRules([
       { selector: '.a', declarations: { width: '120px', height: '40px', display: 'flex' } },
     ]),
@@ -188,7 +189,7 @@ test('RBK createStyleKernelResolver binding smoke resolves an APR1 rule set thro
 
 test('RBK createStyleKernelResolverView wraps the facade and keeps the binding surface intact', () => {
   const facade = createStyleKernelResolver({
-    wasmBytes: wasmBytes(),
+    core: coreBinding(),
     precompiledRules: apr1FromRules([
       { selector: '.a', declarations: { width: '120px', display: 'flex' } },
     ]),
@@ -228,5 +229,19 @@ test('RBK missing kernel binding fails closed with a typed error (no JS engine f
     (error) => error instanceof StyleKernelResolverError
       && error.code === STYLE_KERNEL_RESOLVER_ERROR.KERNEL_REQUIRED,
     'createStyleKernelResolver without a kernel binding throws KERNEL_REQUIRED',
+  );
+});
+
+test('RBK retired standalone wasmBytes option fails closed with typed INVALID_OPTIONS', () => {
+  const rules = apr1FromRules([{ selector: '.a', declarations: { width: '120px' } }]);
+  assert.throws(
+    () => createStyleKernelResolver({
+      wasmBytes: new Uint8Array(readFileSync(WASM_PATH)),
+      precompiledRules: rules,
+    }),
+    (error) => error instanceof StyleKernelResolverError
+      && error.code === STYLE_KERNEL_RESOLVER_ERROR.INVALID_OPTIONS
+      && error.details.key === 'standaloneWasmSource',
+    'legacy standalone wasmBytes source throws INVALID_OPTIONS',
   );
 });
