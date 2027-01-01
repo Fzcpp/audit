@@ -1,7 +1,8 @@
 /**
  * M432 VNODE-1b differential parity: JS oracle `src/air-vnode/query.mjs`
  * (querySelector/querySelectorAll/matches/closest) vs the Rust query kernel
- * in `crates/audit-style-kernel/dist-selector-query/audit_style_kernel.wasm`.
+ * in the unified core `crates/audit-core/dist/audit_core.wasm` (selector-query
+ * namespace).
  *
  * Covers combinators, structural/nth-of-S pseudos, `:has` lead combinators +
  * M1301 anchor rules, nested `:not/:is/:where/:matches`, all 7 attribute
@@ -9,8 +10,8 @@
  * 27 state pseudos via `_pseudo` injection and natural derivation, template
  * inertness walk vs `:has`, scope binding (document/element/fragment),
  * shadowed getAttribute/hasAttribute gates, foreign-shape fallback, encoder
- * limits, ABI status vocabulary, result buffer lifetime, and the frozen dist
- * surfaces.
+ * limits, ABI status vocabulary, result buffer lifetime, and the unified core
+ * export surface.
  */
 
 import test from 'node:test';

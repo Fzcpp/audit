@@ -2,7 +2,7 @@
  * M451 VNODE-1b query caller wiring: differential parity of the production
  * air-vnode query entry points (querySelector/querySelectorAll/matches/closest
  * + closestMatch/collectElements/collectMatchingElements) when the Rust
- * selector-query kernel is injected (dist-selector-query, M432) against the
+ * selector-query kernel is injected (unified core selector-query exports, M432) against the
  * JS matcher oracle (`src/air-vnode/query.mjs`, no provider).
  *
  * Covers:

@@ -616,7 +616,8 @@ test('legitimate custom allowedKinds (Set, Array, Set subclass) still whitelist 
 });
 
 test('real render-plan style item with full producer field set passes', () => {
-  // Mirrors emitItem() output in air-runtime/render-plan.mjs.
+  // Mirrors the kernel render-plan item shape decoded by decodeItemRows in
+  // src/air-runtime/render-plan-core.mjs (resolvedClipPath reattached from the clip table).
   const item = {
     kind: RENDER_KIND.BOX,
     role: 'background',
