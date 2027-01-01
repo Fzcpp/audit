@@ -387,7 +387,8 @@ test('构建两款假游戏：AIR1 宿主页、game 副本、scene 元数据与�
     assertNoMachineAbsPath(keyframesRaw, `${id} keyframes.json`);
 
     const indexText = readText(path.join(gameOut, 'index.html'));
-    assert.equal(indexText.includes(`../__engine/${ADAPTER_RUNTIME_REL}`), true, `${id} 宿主页应导入共享 AIR1 适配运行时`);
+    assert.equal(indexText.includes('../__engine/air-adapter.bundle.mjs'), true, `${id} 宿主页应导入单文件 AIR1 适配 bundle 运行时`);
+    assert.equal(fs.existsSync(path.join(outRoot, ENGINE_DIR_NAME, 'air-adapter.bundle.mjs')), true, `${id} __engine 应包含单文件适配 bundle`);
     assert.equal(indexText.includes('window.__auditAdapter = { schema: "audit-air1-adapter/1", kind: "air1-webgl2", ready: false, renderedText: [], error: null };'), true, `${id} 宿主页应初始化 __auditAdapter 契约`);
     assert.equal(indexText.includes('bootAirAdapter('), true, `${id} 宿主页应启动 bootAirAdapter`);
     assert.equal(indexText.includes('"schema":"audit-air1-project/2"'), true, `${id} 宿主页应内嵌 scene 配置`);
