@@ -691,7 +691,7 @@ test('pseudo elements recompute on dirty frames and reproduce identical frames w
   }
 });
 
-test('explicit layoutOptions getPseudoStyle/getPseudoContent drive layout and paint over kernel rules', async () => {
+test('explicit layoutOptions getPseudoStyle/getPseudoContent drive layout geometry with kernel-owned paint row', async () => {
   const viewport = { width: 300, height: 200 };
   const external = createKernelTestHarness([
     { selector: '.card', declarations: { width: '200px', height: '40px', 'background-color': '#111111' } },

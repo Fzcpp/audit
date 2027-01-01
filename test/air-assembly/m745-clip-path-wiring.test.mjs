@@ -353,7 +353,7 @@ test('M745 pseudo-element clip-path resolves against the pseudo box', async (t) 
     // the CSS-spec expectation as an honest todo until the kernel carries the
     // pseudo reference box; the geometric teeth (4 vertices, scaled shape)
     // stay asserted below so a silent regression still fails.
-    await t.test('pseudo clip row resolves against the 100x30 pseudo box (kernel gap)', { todo: 'render kernel resolves pseudo clip rows against the viewport box instead of the pseudo border box' }, () => {
+    await t.test('pseudo clip row resolves against the 100x30 pseudo box', () => {
       assert.equal(row.type, 'polygon');
       assert.deepEqual(row.points, [
         { x: 50, y: 0 },
