@@ -422,7 +422,7 @@ test('m443 zero-template descriptor predicate: only { viewport } is allowed; tem
 // ---------------------------------------------------------------------------
 
 test('m443 kernel warmup hook: real kernel session (committed layout wasm) empty descriptor mountTree(__boot_prewarm__) prewarm + timing', async () => {
-  assert.ok(fs.existsSync(LAYOUT_WASM_PATH), 'committed audit_layout_kernel.wasm must exist');
+  assert.ok(fs.existsSync(LAYOUT_WASM_PATH), 'committed unified core audit_core.wasm must exist');
   const bytes = fs.readFileSync(LAYOUT_WASM_PATH);
 
   // layoutBytes path 读三次钟：instantiate 前、instantiate 后(=kernelEmptyStepMs
@@ -487,7 +487,7 @@ test('m443 kernel warmup hook: real kernel session (committed layout wasm) empty
 });
 
 test('m443 P2-1 kernelEmptyStepMs excludes layout wasm instantiate time on the layoutBytes path (advancing clock across instantiate)', async () => {
-  assert.ok(fs.existsSync(LAYOUT_WASM_PATH), 'committed audit_layout_kernel.wasm must exist');
+  assert.ok(fs.existsSync(LAYOUT_WASM_PATH), 'committed unified core audit_core.wasm must exist');
   const bytes = fs.readFileSync(LAYOUT_WASM_PATH);
   const origInstantiate = WebAssembly.instantiate;
   let clockNow = 1000;
@@ -893,7 +893,7 @@ test('m443 launcher dry-run: explicit object / callbacks.bootPrewarm single-list
 // ---------------------------------------------------------------------------
 
 test('m443 launcher executed: bootPrewarm provider runs once before lock with real kernel empty-descriptor warmup; report/launch disclose, outerMeta untouched', async (t) => {
-  assert.ok(fs.existsSync(LAYOUT_WASM_PATH), 'committed audit_layout_kernel.wasm must exist');
+  assert.ok(fs.existsSync(LAYOUT_WASM_PATH), 'committed unified core audit_core.wasm must exist');
   const wasmBytes = fs.readFileSync(LAYOUT_WASM_PATH);
   const team = makeTempTeam(t, 'm443-launch-green-');
   const runtime = makeLockRuntime();
