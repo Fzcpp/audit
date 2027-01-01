@@ -126,7 +126,7 @@
  *   链接；统一核心 ABI 5 `audit_core.wasm` 已链接进 core_embed，路径由 `core-loader.mjs`
  *   `CORE_WASM_RELATIVE_PATH` 钉住、导出面由 `CORE_FUNCTION_EXPORTS_V5` /
  *   `CORE_REQUIRED_EXPORTS_V5` 钉住，`air_core_capabilities()` bit18 `CAP_LAYOUT_TEXT` 置位，
- *   独立 `audit_layout_kernel.wasm` 默认 dist 仍无此面）；`clusterBoundaries`
+ *   提交的统一核心 dist 已携带该面，仍按导出面特性探测以兼容注入的裁剪核心）；`clusterBoundaries`
  *   / `breakOpportunities` / `buildLineBreakProhibitIntervals` / `measureTextRun` 在注入
  *   kernel facade（或 `setDefaultTextLayoutKernel`）时走内核路径，否则保持本文既有纯 JS
  *   oracle 路径逐位不变（`layoutText` 本身仍是完整 JS 排版路径；`air-assembly/font-engine`
@@ -2449,8 +2449,9 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, read
 // `air_layout_text_*` exports, 0 imports; linked into the single unified core
 // `crates/audit-core` ABI 5 wasm via `core_embed` — wasm path pinned by
 // `CORE_WASM_RELATIVE_PATH` in `core-loader.mjs`, export surface pinned by
-// `CORE_FUNCTION_EXPORTS_V5` / `CORE_REQUIRED_EXPORTS_V5`; the standalone
-// layout kernel dist does not carry them). The JS implementation above stays
+// `CORE_FUNCTION_EXPORTS_V5` / `CORE_REQUIRED_EXPORTS_V5`; the unified core dist
+// carries them, and a host-injected core without the additive surface is
+// feature-detected as unavailable). The JS implementation above stays
 // the oracle and the default path; the kernel path is used when a host injects
 // a facade created by `createTextLayoutKernel(...)` (or registers a default
 // via `setDefaultTextLayoutKernel`; font-engine does so by default when its
@@ -2616,9 +2617,9 @@ const TEXT_LAYOUT_KERNEL_MEMORY_KEYS = Object.freeze([
   'memory', 'sharedMemory', 'wasmMemory', 'layoutMemory', 'coreMemory',
 ]);
 
-// A raw layout wasm exports table (even the committed default 34-export dist
-// without the additive text-layout surface) carries base `air_layout_*`
-// functions; an injection options bag / wrapper does not.
+// A raw layout wasm exports table (even a reduced core build without the
+// additive text-layout surface) carries base `air_layout_*` functions; an
+// injection options bag / wrapper does not.
 function looksLikeRawLayoutExportsTable(value) {
   if (!isKernelObjectLike(value)) return false;
   const nested = safeReadKernelProperty(value, 'exports');
@@ -2705,8 +2706,8 @@ function unwrapTextLayoutKernelSource(value, depth = 0) {
  * Feature-detect the layout kernel `text-layout-v1` additive surface: true iff
  * the given wasm binding (exports table, `{ exports, memory }` wrapper, wasm
  * Instance or injection options bag) exposes all 5 `air_layout_text_*` exports.
- * Pure presence check — never calls into wasm and never throws; the committed
- * default `audit_layout_kernel.wasm` (34 air_layout_* exports) returns false.
+ * Pure presence check — never calls into wasm and never throws; a binding that
+ * lacks the additive surface (e.g. a reduced layout export table) returns false.
  */
 export function hasTextLayoutKernelExports(source) {
   const resolved = unwrapTextLayoutKernelSource(source);

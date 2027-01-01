@@ -2,7 +2,8 @@
  * AIR1 font engine adapter for the runtime assembly.
  *
  * Bridges the merged air-font pieces into the object shape expected by `air-runtime`:
- *   - font shaper from `audit_font_shaper.wasm` (or an injected prebuilt shaper),
+ *   - font shaper from the unified core `fs_*` namespace (`crates/audit-core/dist/audit_core.wasm`,
+ *     or an injected prebuilt shaper),
  *   - metrics provider: the Rust FontAsset authority (`options.fontAsset` / `options.fontAssets`)
  *     is the only production metric path (M273). Explicit shaper face inputs (`fontBytes` /
  *     `fontFaces`) keep their Rust `fs_*` wasm-backed metrics for rasterization tests; an
