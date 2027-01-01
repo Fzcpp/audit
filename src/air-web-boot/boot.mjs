@@ -3759,6 +3759,23 @@ export function createAirGameBoot(input = {}) {
   // clobber a caller-provided bridge on that shared map.
   const svgBridgeStampedTargets = new WeakSet();
 
+  // M465: comparable signature over the inline-SVG registry entries (entry keys encode
+  // the node variant + invalidation version). The runtime's clean-plan cache reuses a
+  // plan only while this signature and the resource-map signature are unchanged; a
+  // caller-supplied bridge without a version keeps the conservative rebuild gate.
+  function svgResolverVersionSignature() {
+    if (!svgRegistry || svgRegistry.disposed === true) return 'svgv1:none';
+    const parts = [];
+    for (const [key, entry] of svgRegistry.entries) {
+      const status = entry && typeof entry.status === 'string' ? entry.status : '';
+      const page = entry && entry.page !== undefined && entry.page !== null ? String(entry.page) : '';
+      const textureRef = entry && entry.textureRef !== undefined && entry.textureRef !== null ? String(entry.textureRef) : '';
+      parts.push(`${key}:${status}:${page}:${textureRef}`);
+    }
+    parts.sort();
+    return `svgv1:${parts.join('|')}`;
+  }
+
   function stampSvgBridge(target, { force = false } = {}) {
     if (!target || (typeof target !== 'object' && typeof target !== 'function')) return false;
     if (!force && svgBridgeStampedTargets.has(target)) return true;
@@ -3778,17 +3795,24 @@ export function createAirGameBoot(input = {}) {
       // which fails closed into the legacy walk.
     }
     try {
+      const bridge = (node) => {
+        try {
+          if (!svgRegistry || svgRegistry.disposed === true || !node
+            || typeof node !== 'object') return null;
+          const entry = typeof svgRegistry.get === 'function' ? svgRegistry.get(node) : null;
+          return entry && typeof entry.key === 'string' && entry.key !== '' ? entry.key : null;
+        } catch {
+          return null;
+        }
+      };
+      Object.defineProperty(bridge, 'svgResourceVersion', {
+        value: () => svgResolverVersionSignature(),
+        enumerable: false,
+        configurable: true,
+        writable: false,
+      });
       Object.defineProperty(target, 'svgResourceOf', {
-        value: (node) => {
-          try {
-            if (!svgRegistry || svgRegistry.disposed === true || !node
-              || typeof node !== 'object') return null;
-            const entry = typeof svgRegistry.get === 'function' ? svgRegistry.get(node) : null;
-            return entry && typeof entry.key === 'string' && entry.key !== '' ? entry.key : null;
-          } catch {
-            return null;
-          }
-        },
+        value: bridge,
         enumerable: false,
         configurable: true,
         writable: true,

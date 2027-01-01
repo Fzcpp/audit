@@ -853,6 +853,36 @@ function hasSvgResourceResolver(resourceMap) {
   return false;
 }
 
+// M465: an SVG resource resolver can change emitted SVG quads behind the same map
+// object. A resolver that exposes a comparable version signature (boot stamps
+// `svgResourceVersion` on its registry bridge, whose value fingerprints every
+// registry entry key/status/page) can be validated like any other plan input:
+// unchanged version + unchanged resource-map signature proves the emitted quads
+// are identical. Unversioned resolvers return null and keep the rebuild gate.
+function svgResolverVersionOf(resourceMap) {
+  if (!hasSvgResourceResolver(resourceMap)) return 'none';
+  try {
+    let raw;
+    if (typeof resourceMap.svgResourceVersion === 'function') raw = resourceMap.svgResourceVersion();
+    else if (resourceMap.svgResourceVersion !== undefined) raw = resourceMap.svgResourceVersion;
+    else {
+      const bridge = typeof resourceMap.svgResourceOf === 'function'
+        ? resourceMap.svgResourceOf
+        : resourceMap.getSvgResource;
+      if (bridge) {
+        if (typeof bridge.svgResourceVersion === 'function') raw = bridge.svgResourceVersion();
+        else if (typeof bridge.svgResourceVersion === 'string') raw = bridge.svgResourceVersion;
+        else if (typeof bridge.svgResourceVersion === 'number') raw = bridge.svgResourceVersion;
+      }
+    }
+    if (typeof raw === 'number' && Number.isFinite(raw)) return `n:${raw}`;
+    if (typeof raw === 'string' && raw.length > 0 && raw.length <= 256) return `s:${raw}`;
+  } catch (_svgVersionError) {
+    return null;
+  }
+  return null;
+}
+
 // M1400: shallow-copy a cached render plan for a frame that reuses it, giving every
 // top-level mirror array a fresh identity so consumers never alias a previous frame.
 // M363 S2h-4: the animation/transition meta symbols are non-enumerable, so the
@@ -4719,6 +4749,7 @@ export function createAirRuntime(deps) {
   let cachedSideTablesSignature = null;
   let cachedSideTablesV2Signature = null;
   let cachedResourceSignature = null;
+  let cachedSvgResolverVersion = null;
   let cachedProviderSnapshot = null;
   let cachedPlanProviderVersion = null;
   let cachedPlanProviderIdentities = null;
@@ -5186,6 +5217,7 @@ export function createAirRuntime(deps) {
     cachedSideTablesSignature = null;
     cachedSideTablesV2Signature = null;
     cachedResourceSignature = resourceSignatureOf(deps.resourceMap) ?? 'opaque';
+    cachedSvgResolverVersion = svgResolverVersionOf(deps.resourceMap);
     cachedProviderSnapshot = providerInputSnapshot;
     cachedPlanProviderVersion = renderPlanProviderVersionOf();
     cachedPlanProviderIdentities = snapshotPlanProviderIdentities();
@@ -5208,6 +5240,7 @@ export function createAirRuntime(deps) {
     cachedSideTablesSignature = null;
     cachedSideTablesV2Signature = null;
     cachedResourceSignature = null;
+    cachedSvgResolverVersion = null;
     cachedProviderSnapshot = null;
     cachedPlanProviderVersion = null;
     cachedPlanProviderIdentities = null;
@@ -5261,8 +5294,10 @@ export function createAirRuntime(deps) {
       if (animationMeta && animationMeta.runningCount !== 0) return false;
       // A registry-backed plan must have sampled at least once (transition meta
       // present) with no running tracks, so idle reuse can never skip a baseline
-      // adoption when a clock first becomes available.
-      if (transitionRegistry !== null && (!transitionMeta || transitionMeta.runningCount !== 0 || transitionMeta.trackCount !== 0)) {
+      // adoption when a clock first becomes available. Only `runningCount` gates
+      // reuse: settled tracks retained in a registry report trackCount without
+      // producing overrides, so a finished transition must not pin the rebuild path.
+      if (transitionRegistry !== null && (!transitionMeta || transitionMeta.runningCount !== 0)) {
         return false;
       }
     } else {
@@ -5272,7 +5307,8 @@ export function createAirRuntime(deps) {
     const packOptions = deps.packOptions;
     if (packOptions && (packOptions.target instanceof Float32Array || typeof packOptions.writeInstance === 'function')) return false;
     if (!providerInputsMatch(cachedProviderSnapshot, providerInputSnapshot)) return false;
-    if (hasSvgResourceResolver(deps.resourceMap)) return false;
+    const svgResolverVersion = svgResolverVersionOf(deps.resourceMap);
+    if (svgResolverVersion === null || svgResolverVersion !== cachedSvgResolverVersion) return false;
     if (!viewportMatchesCached(viewport)) return false;
     if (!stickyDisplacementsMatch(stickyDisplacements, cachedStickyDisplacements)) return false;
     if (!versionedPlan) {
