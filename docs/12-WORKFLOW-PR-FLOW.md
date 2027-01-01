@@ -344,7 +344,7 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
    - 已退役的多 rev / 多版本解码兼容分支——格式/schema 升版后旧 rev 解码分支同步删除，只保留当前唯一 rev；
    - 已退役的 standalone dist wasm 二进制（不再被终态加载链引用的独立 wasm 及 `.br`/manifest 副本；仍在役 crate 的 `dist/*.wasm` 按其自身终态职责处理）；
    - 历史 profile 目录命名（已清理旧 `dist-v1..v4`（含旧 ABI 1 `dist` 档）目录并将 `dist-v5` 归一化为唯一权威 `crates/audit-core/dist`），并在**同一波次/同一提交原子更新全部代码、loader、构建脚本、测试、打包配置与 manifest 引用**，严禁留下悬空引用或长期 `dist-vN` 并存；
-   - 已删契约的过时测试与测试专用死 oracle（如 `test/air-contracts/oracle/v1-style-contract-oracle.mjs`、legacy `test/air-runtime/oracle/render-plan-oracle.mjs`，随其所服务的旧契约退役一并删除）；
+   - 已删契约的过时测试与测试专用死 oracle（如 `test/air-contracts/oracle/v1-style-contract-oracle.mjs`、legacy `test/air-runtime/oracle/render-plan-oracle.mjs`，随其所服务的旧契约退役一并删除；两文件及 `oracle/` 目录已于 M596 `fd31f2ca` 物理删除（该提交删除 2 个 oracle 文件并修改 7 个引用文件））；
    - 被取代的文档快照块（执行指令文件中已被取代的历史坐标/速查块物理删除，历史追溯走 git 历史）。
 3. **迁移期允许回归（仅限仍保留的终态契约测试）**：默认路径切换、删旧双轨/旧格式/旧适配器、输入 staging 改造引起的**仍保留的终态测试**转红或临时退化允许存在，由 worker 在交付报告（及获 scope 授权的台账任务在 `docs/09` §0.1i）如实登记，架构收敛后统一修绿；**已删契约的测试直接随契约删除**，不得用「跳过/容忍失败」把已判死刑的旧契约测试永久留在树里或 backlog 里。严禁隐瞒回归或把红测写成通过。
 4. **验收硬门与浏览器冒烟后置到架构 100% 之后（迁移期保留的底线不变）**：**浏览器冒烟测试（browser smoke）、像素/盒对齐（pixel/box alignment）、性能优化与 wall-clock/performance 计时硬门（timer ceilings、microbenchmark 阈值齿等），以及 M1/M2/M3/L3/L4 硬门验收，全部在架构达到 100% 最终形态之后运行**。wall-clock/性能/计时类红测迁移期不修、不重跑、不阻塞迁移；上述硬门与全量浏览器冒烟在架构收敛后**仍会完整执行**，只是当前不用于阻塞架构迁移（后置是时间顺序调整，不是取消硬门）。**迁移期仍保留的底线**：build 成功（可编译/可打包）+ 架构/数据完整性/内存安全/ABI 契约正确；文档/白名单类任务仍跑 `node --test test/smoke.test.mjs`（6/6）与 `git diff --check`。
