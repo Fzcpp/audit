@@ -82,45 +82,95 @@ function cleanZeroOr0(v) {
 }
 
 
+const FROZEN_ZERO4 = Object.freeze([0, 0, 0, 0]);
+
+
 /**
- * Pure: map one RenderPlan item into named contract instance fields (`aPosSize` ... `aUVRect`).
- * `item.extra` / `item.flags` / `item.uvRect` already carry the shader slot values (see module header).
+ * Default quads returned for absent item fields are shared frozen constants (`FROZEN_ZERO4`,
+ * `DEFAULT_COLOR`, `TRANSPARENT`, `NO_CLIP`, `DEFAULT_UV`): `writeInstance` only reads fields,
+ * while `aParams` and the matrix slots stay freshly allocated (`packRenderPlan` stamps clip slots
+ * into `aParams`). Pure: map one RenderPlan item into named contract instance fields (`aPosSize`
+ * ... `aUVRect`). `item.extra` / `item.flags` / `item.uvRect` already carry the shader slot values
+ * (see module header).
  */
 export function renderPlanItemToInstanceFields(item) {
   if (!item || typeof item !== 'object') throw new TypeError('renderPlanItemToInstanceFields: item is required');
-  const rect = Array.isArray(item.rect) && item.rect.length >= 4 ? item.rect : [0, 0, 0, 0];
-  const values = [0, 1, 2, 3].map((i) => finiteOr(Number(rect[i]), 0));
-  const matrix = Array.isArray(item.matrix) && item.matrix.length === 6
-    ? item.matrix.map((v) => finiteOr(Number(v), 0))
-    : IDENTITY_MATRIX.slice();
-  if (!Array.isArray(item.matrix) || item.matrix.length !== 6) {
-    matrix[0] = 1;
-    matrix[1] = 0;
-    matrix[2] = 0;
-    matrix[3] = 1;
-    matrix[4] = 0;
-    matrix[5] = 0;
+  const hasRect = Array.isArray(item.rect) && item.rect.length >= 4;
+  const rect = hasRect ? item.rect : FROZEN_ZERO4;
+  const values = hasRect
+    ? [
+      finiteOr(Number(rect[0]), 0),
+      finiteOr(Number(rect[1]), 0),
+      finiteOr(Number(rect[2]), 0),
+      finiteOr(Number(rect[3]), 0),
+    ]
+    : FROZEN_ZERO4;
+  let m0 = IDENTITY_MATRIX[0];
+  let m1 = IDENTITY_MATRIX[1];
+  let m2 = IDENTITY_MATRIX[2];
+  let m3 = IDENTITY_MATRIX[3];
+  let m4 = IDENTITY_MATRIX[4];
+  let m5 = IDENTITY_MATRIX[5];
+  if (Array.isArray(item.matrix) && item.matrix.length === 6) {
+    m0 = finiteOr(Number(item.matrix[0]), 0);
+    m1 = finiteOr(Number(item.matrix[1]), 0);
+    m2 = finiteOr(Number(item.matrix[2]), 0);
+    m3 = finiteOr(Number(item.matrix[3]), 0);
+    m4 = finiteOr(Number(item.matrix[4]), 0);
+    m5 = finiteOr(Number(item.matrix[5]), 0);
   }
-  const radius = Array.isArray(item.radius) && item.radius.length >= 4
-    ? [0, 1, 2, 3].map((i) => Math.max(0, finiteOr(Number(item.radius[i]), 0)))
-    : [0, 0, 0, 0];
+  const hasRadius = Array.isArray(item.radius) && item.radius.length >= 4;
+  const radius = hasRadius
+    ? [
+      Math.max(0, finiteOr(Number(item.radius[0]), 0)),
+      Math.max(0, finiteOr(Number(item.radius[1]), 0)),
+      Math.max(0, finiteOr(Number(item.radius[2]), 0)),
+      Math.max(0, finiteOr(Number(item.radius[3]), 0)),
+    ]
+    : FROZEN_ZERO4;
   // M1492: vertical ellipse radii travel in item.radiusY; absent means circle
   // (ry mirrors rx), keeping legacy items unchanged.
   const radiusY = Array.isArray(item.radiusY) && item.radiusY.length >= 4
-    ? [0, 1, 2, 3].map((i) => Math.max(0, finiteOr(Number(item.radiusY[i]), 0)))
-    : radius.slice();
-  const color = normalizeColor4(item.color, DEFAULT_COLOR);
-  const borderColor = normalizeColor4(item.borderColor, TRANSPARENT);
+    ? [
+      Math.max(0, finiteOr(Number(item.radiusY[0]), 0)),
+      Math.max(0, finiteOr(Number(item.radiusY[1]), 0)),
+      Math.max(0, finiteOr(Number(item.radiusY[2]), 0)),
+      Math.max(0, finiteOr(Number(item.radiusY[3]), 0)),
+    ]
+    : (hasRadius ? [radius[0], radius[1], radius[2], radius[3]] : FROZEN_ZERO4);
+  const color = item.color === null || item.color === undefined
+    ? DEFAULT_COLOR
+    : normalizeColor4(item.color, DEFAULT_COLOR);
+  const borderColor = item.borderColor === null || item.borderColor === undefined
+    ? TRANSPARENT
+    : normalizeColor4(item.borderColor, TRANSPARENT);
   const extra = Array.isArray(item.extra) && item.extra.length >= 4
-    ? [0, 1, 2, 3].map((i) => finiteOr(Number(item.extra[i]), 0))
-    : [0, 0, 0, 0];
+    ? [
+      finiteOr(Number(item.extra[0]), 0),
+      finiteOr(Number(item.extra[1]), 0),
+      finiteOr(Number(item.extra[2]), 0),
+      finiteOr(Number(item.extra[3]), 0),
+    ]
+    : FROZEN_ZERO4;
   const clip = Array.isArray(item.clipRect) && item.clipRect.length >= 4
-    ? [0, 1, 2, 3].map((i) => finiteOr(Number(item.clipRect[i]), 0))
-    : NO_CLIP.slice();
+    ? [
+      finiteOr(Number(item.clipRect[0]), 0),
+      finiteOr(Number(item.clipRect[1]), 0),
+      finiteOr(Number(item.clipRect[2]), 0),
+      finiteOr(Number(item.clipRect[3]), 0),
+    ]
+    : NO_CLIP;
   const uvSource = item.glyphUvs || item.uvRect || DEFAULT_UV;
-  const uv = Array.isArray(uvSource) && uvSource.length >= 4
-    ? [0, 1, 2, 3].map((i) => finiteOr(Number(uvSource[i]), i === 2 || i === 3 ? 1 : 0))
-    : DEFAULT_UV.slice();
+  const uv = uvSource === DEFAULT_UV
+    ? DEFAULT_UV
+    : (Array.isArray(uvSource) && uvSource.length >= 4
+      ? [
+        finiteOr(Number(uvSource[0]), 0),
+        finiteOr(Number(uvSource[1]), 0),
+        finiteOr(Number(uvSource[2]), 1),
+        finiteOr(Number(uvSource[3]), 1),
+      ]
+      : DEFAULT_UV);
   const kind = finiteOr(Number(item.kind), RENDER_KIND.BOX);
   const texPage = exactInt(item.texOrAtlasPage !== undefined ? item.texOrAtlasPage : (typeof item.textureRef === 'number' ? item.textureRef : 0), 0);
   const aux = exactInt(item.auxHandle !== undefined ? item.auxHandle : -1, -1);
@@ -181,21 +231,28 @@ export function renderPlanItemToInstanceFields(item) {
   // pivots about the origin (CSS default center) instead of the top-left. Absent/invalid origins
   // keep the historical `[0, 0]` slots byte-identically, and explicit `[ox, oy]` / `originX` /
   // `originY` fields on the item win over the token when present.
-  let originPx = [0, 0];
+  let originX = 0;
+  let originY = 0;
   if (item.transformOrigin !== undefined && item.transformOrigin !== null) {
-    originPx = resolveTransformOriginPx(item.transformOrigin, values);
+    const resolved = resolveTransformOriginPx(item.transformOrigin, values);
+    originX = resolved[0];
+    originY = resolved[1];
   } else if (item.origin !== undefined && item.origin !== null) {
-    originPx = resolveTransformOriginPx(item.origin, values);
+    const resolved = resolveTransformOriginPx(item.origin, values);
+    originX = resolved[0];
+    originY = resolved[1];
   }
   if (Array.isArray(item.originPx) && item.originPx.length >= 2) {
-    originPx = [finiteOr(Number(item.originPx[0]), 0), finiteOr(Number(item.originPx[1]), 0)];
+    originX = finiteOr(Number(item.originPx[0]), 0);
+    originY = finiteOr(Number(item.originPx[1]), 0);
   } else if (item.originX !== undefined || item.originY !== undefined) {
-    originPx = [finiteOr(Number(item.originX), 0), finiteOr(Number(item.originY), 0)];
+    originX = finiteOr(Number(item.originX), 0);
+    originY = finiteOr(Number(item.originY), 0);
   }
   return {
     aPosSize: values,
-    aMatLoc1: [matrix[0], matrix[1], matrix[2], matrix[3]],
-    aMatLoc2: [matrix[4], matrix[5], originPx[0], originPx[1]],
+    aMatLoc1: [m0, m1, m2, m3],
+    aMatLoc2: [m4, m5, originX, originY],
     aRadius: radius,
     aRadiusY: radiusY,
     aColor: color,
