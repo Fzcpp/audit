@@ -306,7 +306,7 @@ test('M878 class-driven cascade swap of node style/record is caught', () => {
   });
 });
 
-test('M878 unchanged VStyleDeclaration capture skips the Proxy field sweep on hit', () => {
+test('M878 r2 counted outer Proxy nodes replay styleFieldsParts and stay fresh on hit and mutation', () => {
   withInlineAdapter((adapter) => {
     function makeCounted(node) {
       const counters = { get: 0, ownKeys: 0, getOwnPropertyDescriptor: 0, keys: new Set() };
@@ -330,45 +330,39 @@ test('M878 unchanged VStyleDeclaration capture skips the Proxy field sweep on hi
     const opts = baseOpts();
     const engine = createLayoutEngine();
 
-    // Warm capture builds the node memo (full Proxy field sweep allowed here).
+    // Warm capture builds the node memo and the per-node walked replay segments.
     layoutWithForcedCapture(engine, root, opts);
-    // Clean preflight exercises snapshotMatchesCache only (rust-layout does not
-    // run on a hit), so any Proxy reads here come from engine.mjs field checks.
     countersA.get = 0; countersA.ownKeys = 0; countersA.getOwnPropertyDescriptor = 0; countersA.keys.clear();
     countersB.get = 0; countersB.ownKeys = 0; countersB.getOwnPropertyDescriptor = 0; countersB.keys.clear();
 
     const hit1 = engine.layoutTree(root, opts);
     assert.equal(boxOf(hit1, childA).x, 0);
     assert.equal(boxOf(hit1, childB).x, 0);
-    // Memo hit touches only the identity anchors (getPropertyValue, valueOf,
-    // _entries) per node: no 44-key sweep, no Object.keys ownKeys trap, and no
-    // per-key getOwnPropertyDescriptor trap.
-    assert.ok(countersA.get <= 3, `unchanged node A Proxy gets should be <= 3, got ${countersA.get}: ${[...countersA.keys].join(',')}`);
-    assert.ok(countersB.get <= 3, `unchanged node B Proxy gets should be <= 3, got ${countersB.get}: ${[...countersB.keys].join(',')}`);
-    assert.equal(countersA.ownKeys, 0, 'no Object.keys ownKeys trap on unchanged node A');
-    assert.equal(countersB.ownKeys, 0, 'no Object.keys ownKeys trap on unchanged node B');
-    assert.ok(countersA.keys.size <= 3, `node A keys touched: ${[...countersA.keys].join(',')}`);
+    // The walked replay executes styleFieldsParts for real every run, so the
+    // outer Proxy sees the full read sequence (44 keys + cssText + gp + keys),
+    // which is what makes any outer Proxy state change impossible to miss.
+    assert.ok(countersA.get > 30, `replay reads full Proxy field set on hit, got ${countersA.get}`);
+    assert.ok(countersA.ownKeys > 0, 'replay runs Object.keys ownKeys trap on hit');
+    assert.ok(countersA.keys.size > 10, `replay touches many keys: ${[...countersA.keys].join(',')}`);
 
     // Mutating one node misses preflight and re-runs the full capture for the
-    // tree; the rebuilt cache then skips the sweep again for both nodes.
+    // tree; the rebuilt cache then replays again for both nodes.
     countersA.get = 0; countersA.keys.clear();
     countersB.get = 0; countersB.keys.clear();
     childB.style.setProperty('margin-left', 'auto');
     const clean2 = engine.layoutTree(root, opts);
     assert.notEqual(clean2, hit1, 'mutated node B misses preflight');
     assert.ok(countersB.get > 30, `mutated node B re-reads full Proxy field set on miss, got ${countersB.get}`);
-    assert.equal(countersB.ownKeys > 0, true, 'mutated node B runs Object.keys ownKeys trap on miss');
     assert.equal(boxOf(clean2, childB).x, 120, 'mutated node B centers');
     assert.equal(boxOf(clean2, childA).x, 0, 'untouched node A keeps no auto margin');
+    assertLayoutMatchesFresh(root, opts, clean2, [root, childA, childB], 'one node mutated');
 
     countersA.get = 0; countersA.ownKeys = 0; countersA.keys.clear();
     countersB.get = 0; countersB.ownKeys = 0; countersB.keys.clear();
     const hit2 = engine.layoutTree(root, opts);
     assert.equal(hit2, clean2, 'clean preflight hits again after mutation cached');
-    assert.ok(countersA.get <= 3, `untouched node A skips sweep on hit, got ${countersA.get}: ${[...countersA.keys].join(',')}`);
-    assert.ok(countersB.get <= 3, `mutated-then-unchanged node B skips sweep on hit, got ${countersB.get}: ${[...countersB.keys].join(',')}`);
+    assert.ok(countersA.ownKeys > 0 && countersB.ownKeys > 0, 'replay runs ownKeys for both nodes on hit');
     assert.ok(adapter.serializeEntries && typeof adapter.serializeEntries === 'function');
-    assertLayoutMatchesFresh(root, opts, clean2, [root, childA, childB], 'one node mutated');
   });
 });
 
@@ -486,10 +480,22 @@ test('M878 raw symbol expando, _onChange swap, _entries accessor, and adapter di
     assertLayoutMatchesFresh(root, opts, r8, [root, child], 'entries restored data prop');
 
     // Disposing the inline adapter drops the VStyle memo (full walker path),
-    // and rebinding it restores identical results.
-    adapter.dispose();
+    // and rebinding it restores identical results. A fresh adapter instance is
+    // used so the shared fixture stays live for the other tests.
+    const freshAdapter = createInlineCoreAdapter((() => {
+      const wasmBytes = new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url)));
+      const instance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {});
+      return { exports: instance.exports, memory: instance.exports.memory };
+    })());
+    setInlineCoreAdapterProvider(freshAdapter);
     const r9 = layoutWithForcedCapture(engine, root, opts);
-    assertLayoutMatchesFresh(root, opts, r9, [root, child], 'disposed adapter');
+    assertLayoutMatchesFresh(root, opts, r9, [root, child], 'fresh adapter swap');
+    freshAdapter.dispose();
+    const r10 = layoutWithForcedCapture(engine, root, opts);
+    assertLayoutMatchesFresh(root, opts, r10, [root, child], 'disposed adapter');
+    setInlineCoreAdapterProvider(adapter);
+    const r11 = layoutWithForcedCapture(engine, root, opts);
+    assertLayoutMatchesFresh(root, opts, r11, [root, child], 'rebound adapter');
   });
 });
 
@@ -535,6 +541,172 @@ test('M878 deep nested margins chain and throwing getters invalidate through wal
   });
 });
 
+test('M878 r2 outer Proxy marginLeft / cssText / ownKeys overrides never serve stale capture or preflight', () => {
+  withInlineAdapter(() => {
+    function makeTree(style) {
+      const child = { tag: 'DIV', nodeType: 1, children: [], childNodes: [], record: encodeStyleRecordV2({ width: 60, height: 20 }), style };
+      const root = el({ width: 200, height: 100 }, [child]);
+      return { child, root, opts: baseOpts() };
+    }
+    // Case 1: outer Proxy overrides marginLeft with mutable closure state.
+    {
+      let override = null;
+      const inner = createStyleDeclaration();
+      inner.cssText = 'width: 60px; height: 20px; margin-left: 2px';
+      const style = new Proxy(inner, { get(t, p, r) { if (p === 'marginLeft' && override !== null) return override; return Reflect.get(t, p, r); } });
+      const { child, root, opts } = makeTree(style);
+      const engine = createLayoutEngine();
+      const w1 = engine.layoutTree(root, opts);
+      const w2 = engine.layoutTree(root, opts);
+      assert.equal(boxOf(w1, child).x, 0);
+      override = 'auto';
+      const clean = engine.layoutTree(root, opts);
+      assert.notEqual(clean, w2, 'outer marginLeft override misses clean preflight');
+      assert.equal(boxOf(clean, child).x, 140, 'outer marginLeft auto centers child');
+      assertLayoutMatchesFresh(root, opts, clean, [root, child], 'outer marginLeft override');
+      // Forced capture must also re-read live Proxy values and match fresh.
+      const forced = layoutWithForcedCapture(engine, root, opts);
+      assert.equal(boxOf(forced, child).x, 140);
+      assertLayoutMatchesFresh(root, opts, forced, [root, child], 'outer marginLeft forced');
+    }
+    // Case 2: outer Proxy overrides cssText with mutable closure state.
+    {
+      let cssOverride = 'width: 60px; height: 20px; margin-left: 2px';
+      const inner = createStyleDeclaration();
+      inner.cssText = 'width: 60px; height: 20px; margin-left: 2px';
+      const style = new Proxy(inner, { get(t, p, r) { if (p === 'cssText') return cssOverride; return Reflect.get(t, p, r); } });
+      const { child, root, opts } = makeTree(style);
+      const engine = createLayoutEngine();
+      const w1 = engine.layoutTree(root, opts);
+      const w2 = engine.layoutTree(root, opts);
+      assert.equal(boxOf(w1, child).x, 0);
+      cssOverride = 'width: 60px; height: 20px; margin-left: auto';
+      const clean = engine.layoutTree(root, opts);
+      assert.notEqual(clean, w2, 'outer cssText override misses clean preflight');
+      assert.equal(boxOf(clean, child).x, 140, 'outer cssText auto centers child on clean preflight');
+      assertLayoutMatchesFresh(root, opts, clean, [root, child], 'outer cssText clean');
+      const forced = layoutWithForcedCapture(engine, root, opts);
+      assert.equal(boxOf(forced, child).x, 140, 'outer cssText auto caught by forced capture');
+      assertLayoutMatchesFresh(root, opts, forced, [root, child], 'outer cssText forced');
+    }
+    // Case 3: outer Proxy overrides ownKeys/gopd injecting marginall: auto
+    // (lowercase marginall is a margin alias key that enters style fields).
+    {
+      const inner = createStyleDeclaration();
+      inner.cssText = 'width: 60px; height: 20px';
+      let inject = false;
+      const style = new Proxy(inner, {
+        get(t, p, r) { if (p === 'marginall' && inject) return 'auto'; return Reflect.get(t, p, r); },
+        ownKeys(t) { const k = Reflect.ownKeys(t); return inject && !k.includes('marginall') ? [...k, 'marginall'] : k; },
+        getOwnPropertyDescriptor(t, p) { if (p === 'marginall' && inject) return { value: 'auto', writable: true, enumerable: true, configurable: true }; return Reflect.getOwnPropertyDescriptor(t, p); },
+      });
+      const { child, root, opts } = makeTree(style);
+      const beforeInjectParts = styleFieldsPartsSnapshot(style);
+      const engine = createLayoutEngine();
+      const w1 = engine.layoutTree(root, opts);
+      const w2 = engine.layoutTree(root, opts);
+      assert.equal(engine.layoutTree(root, opts), w1);
+      assert.equal(boxOf(w1, child).x, 0);
+      inject = true;
+      assert.notDeepEqual(styleFieldsPartsSnapshot(style), beforeInjectParts, 'injected marginall changes live style fields');
+      const clean = engine.layoutTree(root, opts);
+      assert.notEqual(clean, w2, 'injected marginall via outer ownKeys must miss clean preflight (fingerprint changed)');
+      assertLayoutMatchesFresh(root, opts, clean, [root, child], 'outer ownKeys clean');
+      const forced = layoutWithForcedCapture(engine, root, opts);
+      assertLayoutMatchesFresh(root, opts, forced, [root, child], 'outer ownKeys forced');
+    }
+    // Case 4: cssOverride warm 2px -> auto forced capture -> back to 2px clean.
+    {
+      let cssOverride = 'width: 60px; height: 20px; margin-left: 2px';
+      const inner = createStyleDeclaration();
+      inner.cssText = 'width: 60px; height: 20px; margin-left: 2px';
+      const style = new Proxy(inner, { get(t, p, r) { if (p === 'cssText') return cssOverride; return Reflect.get(t, p, r); } });
+      const { child, root, opts } = makeTree(style);
+      const forcedOpts = { ...opts, dirtyNodes: [root] };
+      const engine = createLayoutEngine();
+      const r1 = engine.layoutTree(root, forcedOpts);
+      assert.equal(boxOf(r1, child).x, 0);
+      cssOverride = 'width: 60px; height: 20px; margin-left: auto';
+      const r2 = engine.layoutTree(root, forcedOpts);
+      assert.equal(boxOf(r2, child).x, 140, 'forced capture reflects live cssText auto');
+      cssOverride = 'width: 60px; height: 20px; margin-left: 2px';
+      const r3 = engine.layoutTree(root, opts);
+      assert.notEqual(r3, r2, 'cssText round-trip back to 2px must not reuse stale auto result');
+      assert.equal(boxOf(r3, child).x, 0, 'round-trip back to 2px clears auto');
+      assertLayoutMatchesFresh(root, opts, r3, [root, child], 'cssText round-trip clean');
+    }
+  });
+});
+
+test('M878 r2 non-extensible / frozen raw target, _entries accessor, and symbol expando are handled without stale snapshots', () => {
+  withInlineAdapter(() => {
+    function makeTree(style) {
+      const child = { tag: 'DIV', nodeType: 1, children: [], childNodes: [], record: encodeStyleRecordV2({ width: 60, height: 20 }), style };
+      const root = el({ width: 200, height: 100 }, [child]);
+      return { child, root, opts: baseOpts() };
+    }
+    // P1-2: Object.preventExtensions(raw) / Object.freeze(raw) must not keep a
+    // stale snapshot; the memo replays styleFieldsParts and matches fresh.
+    {
+      const style = createStyleDeclaration();
+      style.cssText = 'width: 60px; height: 20px; margin-left: auto';
+      const { child, root, opts } = makeTree(style);
+      const engine = createLayoutEngine();
+      const r1 = engine.layoutTree(root, opts);
+      assert.equal(boxOf(r1, child).x, 140);
+      const cleanBefore = engine.layoutTree(root, opts);
+      assert.equal(cleanBefore, r1, 'clean repeat hits before preventExtensions');
+      const raw = style.valueOf();
+      Object.preventExtensions(raw);
+      const cleanAfter = engine.layoutTree(root, opts);
+      assertLayoutMatchesFresh(root, opts, cleanAfter, [root, child], 'preventExtensions raw');
+      const forced = layoutWithForcedCapture(engine, root, opts);
+      assert.equal(boxOf(forced, child).x, 140);
+      assertLayoutMatchesFresh(root, opts, forced, [root, child], 'preventExtensions forced');
+      assert.deepEqual(styleFieldsPartsSnapshot(style), styleFieldsPartsSnapshot(style));
+    }
+    // Accessor on raw._entries must not be trusted as a cached data property.
+    {
+      const style = createStyleDeclaration();
+      style.cssText = 'width: 60px; height: 20px; margin-left: auto';
+      const { child, root, opts } = makeTree(style);
+      const engine = createLayoutEngine();
+      engine.layoutTree(root, opts);
+      const raw = style.valueOf();
+      const entriesNow = raw._entries;
+      Object.defineProperty(raw, '_entries', {
+        get() { return entriesNow; },
+        set(v) { void v; },
+        enumerable: true, configurable: true,
+      });
+      const clean = engine.layoutTree(root, opts);
+      assertLayoutMatchesFresh(root, opts, clean, [root, child], 'entries accessor');
+      Object.defineProperty(raw, '_entries', { value: entriesNow, writable: true, enumerable: true, configurable: true });
+      const forced = layoutWithForcedCapture(engine, root, opts);
+      assertLayoutMatchesFresh(root, opts, forced, [root, child], 'entries restored');
+    }
+    // Symbol expando and _onChange swap on the raw target.
+    {
+      const style = createStyleDeclaration();
+      style.cssText = 'width: 60px; height: 20px; margin-left: auto';
+      const { child, root, opts } = makeTree(style);
+      const engine = createLayoutEngine();
+      engine.layoutTree(root, opts);
+      const raw = style.valueOf();
+      const sym = Symbol('m878-r2-sym');
+      raw[sym] = 1;
+      const clean = engine.layoutTree(root, opts);
+      assertLayoutMatchesFresh(root, opts, clean, [root, child], 'symbol expando');
+      delete raw[sym];
+      const prev = raw._onChange;
+      raw._onChange = () => {};
+      const forced = layoutWithForcedCapture(engine, root, opts);
+      assertLayoutMatchesFresh(root, opts, forced, [root, child], 'onChange swap');
+      raw._onChange = prev;
+    }
+  });
+});
+
 test('M878 engine source stays pure LF ESM with the node style memo present', () => {
   const src = readFileSync(new URL('../../src/air-layout/engine.mjs', import.meta.url), 'utf8');
   assert.equal(src.includes('\r'), false, 'engine.mjs pure LF');
@@ -542,4 +714,6 @@ test('M878 engine source stays pure LF ESM with the node style memo present', ()
   assert.equal(/\beval\s*\(/.test(src), false, 'no eval');
   assert.equal(/new\s+Function\s*\(/.test(src), false, 'no new Function');
   assert.ok(src.includes('const nodeStylePartsMemo = new WeakMap()'), 'node style parts memo present');
+  assert.ok(src.includes('function matchWalkSeg('), 'walked replay compare sink present');
+  assert.equal(src.includes('matchVsStyleSeg'), false, 'no VStyle Declaration anchor fast path remains');
 });

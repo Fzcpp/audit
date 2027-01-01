@@ -459,119 +459,66 @@ export function styleFieldsPartsSnapshot(source) {
   return parts;
 }
 
-// Per-node layout snapshot style-source memo (M878). Keys the WeakMap by layout
-// node only (never by style/record/margins objects), and never alters
-// styleFieldsParts / styleFieldsPartsSnapshot semantics above. Each node entry
-// stores an immutable `parts` array (rebuilt into a fresh array on miss, never
-// mutated in place) plus one verifier segment per distinct source object:
-// - Clean VStyleDeclaration sources (exact brand prototype, raw target carrying
-//   only `_entries`/`_onChange`, string triples, unchanged VStyleDeclaration and
-//   Object prototype descriptors, live inline adapter with same serializeEntries)
-//   verify via the Proxy identity anchors `src.getPropertyValue`, `src.valueOf`
-//   and `src._entries` plus raw `_entries` triple values, raw own-key shape, and
-//   raw target prototype. Their Proxy get/ownKeys/getOwnPropertyDescriptor
-//   results are then pure functions of the verified triples, prototypes and
-//   adapter, so the 44 direct-key gets, cssText serialization, the 16
-//   getPropertyValue calls, and the Object.keys ownKeys/gopd sweep are skipped
-//   on hit while every in-place edit still misses.
-// - All other object sources (typed rows, plain objects, cssText/getPropertyValue
-//   doubles, VStyleDeclaration expandos or non-string entries) replay through
-//   `styleFieldsParts` into a per-segment comparison sink so closure-state,
-//   nested `margins`, and throwing getters invalidate exactly as uncached.
-const VS_STYLE_PROTO = VStyleDeclaration.prototype;
-const OBJ_STYLE_PROTO = Object.prototype;
-const VS_STYLE_PROTO_NAMES = Object.getOwnPropertyNames(VS_STYLE_PROTO);
-const OBJ_STYLE_PROTO_NAMES = Object.getOwnPropertyNames(OBJ_STYLE_PROTO);
-const VS_STYLE_PROTO_SYMS_N = Object.getOwnPropertySymbols(VS_STYLE_PROTO).length;
-const OBJ_STYLE_PROTO_SYMS_N = Object.getOwnPropertySymbols(OBJ_STYLE_PROTO).length;
-const VS_STYLE_PROTO_DESC_BASE = VS_STYLE_PROTO_NAMES.map((k) => {
-  const d = Object.getOwnPropertyDescriptor(VS_STYLE_PROTO, k);
-  return [d.value, d.get, d.set, d.writable, d.enumerable, d.configurable];
-});
-const SF_KEY_COUNT = STYLE_DIRECT_KEYS.length;
-
-function vsStyleProtosClean() {
-  if (Object.getPrototypeOf(VS_STYLE_PROTO) !== OBJ_STYLE_PROTO || Object.getPrototypeOf(OBJ_STYLE_PROTO) !== null) return false;
-  if (Object.getOwnPropertySymbols(VS_STYLE_PROTO).length !== VS_STYLE_PROTO_SYMS_N) return false;
-  if (Object.getOwnPropertySymbols(OBJ_STYLE_PROTO).length !== OBJ_STYLE_PROTO_SYMS_N) return false;
-  if (Object.getOwnPropertyNames(OBJ_STYLE_PROTO).length !== OBJ_STYLE_PROTO_NAMES.length) return false;
-  for (let i = 0; i < OBJ_STYLE_PROTO_NAMES.length; i++) {
-    if (!Object.prototype.hasOwnProperty.call(OBJ_STYLE_PROTO, OBJ_STYLE_PROTO_NAMES[i])) return false;
+// Per-node layout snapshot style-source memo (M878, r2 walked replay).
+// Keys the WeakMap by layout node only (never by style/record/margins objects).
+// Each node entry stores an immutable `parts` array plus one verifier segment
+// per distinct source. A hit never skips style reads: every object source
+// replays through an uncached fresh walker (styleFieldsPartsFresh, same push
+// order and semantics as styleFieldsParts) into a per-segment comparison sink,
+// and the node parts are reused only when the live push sequence matches the
+// cached range element for element. Any outer Proxy wrapper (get/ownKeys/
+// getOwnPropertyDescriptor), getter, closure state, nested margins, in-place
+// entries edit, prototype patch or non-extensible target therefore
+// invalidates exactly like an uncached walker; no VStyleDeclaration template
+// cache entry can hide a changed cssText/getPropertyValue/ownKeys reading.
+function styleFieldsPartsFresh(source, sink, depth) {
+  if (source == null || depth > 3) return;
+  if (typeof source === 'string') {
+    if (source) sink.push('#css', source);
+    return;
   }
-  if (Object.getOwnPropertyNames(VS_STYLE_PROTO).length !== VS_STYLE_PROTO_NAMES.length) return false;
-  for (let i = 0; i < VS_STYLE_PROTO_NAMES.length; i++) {
-    const d = Object.getOwnPropertyDescriptor(VS_STYLE_PROTO, VS_STYLE_PROTO_NAMES[i]);
-    const b = VS_STYLE_PROTO_DESC_BASE[i];
-    if (!d || d.value !== b[0] || d.get !== b[1] || d.set !== b[2] || d.writable !== b[3] || d.enumerable !== b[4] || d.configurable !== b[5]) return false;
-  }
-  return true;
-}
-
-function buildVsStyleSeg(src) {
+  if (typeof source !== 'object') return;
   try {
-    if (!(src instanceof VStyleDeclaration) || Object.getPrototypeOf(src) !== VS_STYLE_PROTO) return null;
-    let adapter;
-    try { adapter = resolveInlineCoreAdapter(); } catch (_e) { return null; }
-    if (!adapter || adapter.isDisposed || typeof adapter.serializeEntries !== 'function') return null;
-    if (!vsStyleProtosClean()) return null;
-    const raw = src.valueOf();
-    if (!raw || raw === src || typeof raw !== 'object' || Object.getPrototypeOf(raw) !== VS_STYLE_PROTO) return null;
-    const entries = raw._entries;
-    if (!Array.isArray(entries) || src._entries !== entries) return null;
-    const ns = Object.getOwnPropertyNames(raw);
-    if (ns.length !== 2 || !((ns[0] === '_entries' && ns[1] === '_onChange') || (ns[0] === '_onChange' && ns[1] === '_entries'))) return null;
-    if (Object.getOwnPropertySymbols(raw).length !== 0) return null;
-    const desc = Object.getOwnPropertyDescriptor(raw, '_entries');
-    if (!desc || desc.get || desc.set || desc.value !== entries) return null;
-    const entriesShapeOk = verifyEntriesShape(entries);
-    if (entriesShapeOk === null) return null;
-    return {
-      kind: 1, raw, triples: entriesShapeOk, gpRef: src.getPropertyValue, valOfRef: src.valueOf, adapter, serializeFn: adapter.serializeEntries,
-    };
-  } catch (_e) { return null; }
-}
-
-function verifyEntriesShape(entries) {
-  const triples = new Array(entries.length * 3);
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i];
-    if (!Array.isArray(e) || typeof e[0] !== 'string' || typeof e[1] !== 'string' || typeof e[2] !== 'string') return null;
-    if (e[0] === '_entries' || e[0] === '_onChange') return null;
-    if (e[0] === 'margins' || e[0] === 'cssText' || e[0] === 'getPropertyValue') return null;
-    triples[i * 3] = e[0];
-    triples[i * 3 + 1] = e[1];
-    triples[i * 3 + 2] = e[2];
-  }
-  return triples;
-}
-
-function matchVsStyleSeg(src, seg, protoOk) {
-  if (!protoOk) return false;
-  let liveAdapter;
-  try { liveAdapter = resolveInlineCoreAdapter(); } catch (_e) { return false; }
-  const a = seg.adapter;
-  if (a !== liveAdapter || !liveAdapter || liveAdapter.isDisposed || typeof liveAdapter.serializeEntries !== 'function' || liveAdapter.serializeEntries !== seg.serializeFn) return false;
-  // Verify the source is still the genuine VStyleDeclaration Proxy over the
-  // cached raw target and that the raw target carries no expandos: every Proxy
-  // `get`/`ownKeys`/`getOwnPropertyDescriptor` result is then a pure function of
-  // the raw `_entries` triples, prototype methods, and adapter verified above,
-  // so the 44 style key gets, cssText serialization, 16 getPropertyValue calls
-  // and Object.keys sweep can be skipped without re-reading Proxy fields.
-  if (src.getPropertyValue !== seg.gpRef || src.valueOf !== seg.valOfRef || src._entries !== seg.raw._entries) return false;
-  const raw = seg.raw;
-  if (Object.getPrototypeOf(raw) !== VS_STYLE_PROTO) return false;
-  const es = raw._entries;
-  const t = seg.triples;
-  if (!Array.isArray(es) || es.length * 3 !== t.length) return false;
-  for (let i = 0, j = 0; i < es.length; i++, j += 3) {
-    const en = es[i];
-    if (!en || en[0] !== t[j] || en[1] !== t[j + 1] || en[2] !== t[j + 2]) return false;
-  }
-  const ns = Object.getOwnPropertyNames(raw);
-  if (ns.length !== 2) return false;
-  if (!((ns[0] === '_entries' && ns[1] === '_onChange') || (ns[0] === '_onChange' && ns[1] === '_entries'))) return false;
-  if (Object.getOwnPropertySymbols(raw).length !== 0) return false;
-  return true;
+    for (let i = 0; i < STYLE_DIRECT_KEYS.length; i++) {
+      const key = STYLE_DIRECT_KEYS[i];
+      const v = source[key];
+      if (v === undefined || v === null || v === '') continue;
+      const t = typeof v;
+      const val = t === 'string' || t === 'number' || t === 'boolean' ? v : scalarValue(v, 3);
+      if (val !== null && val !== undefined && val !== '') sink.push(key, val);
+    }
+    const css = source.cssText;
+    if (typeof css === 'string') {
+      if (css) sink.push('#css', css);
+    }
+    if (typeof source.getPropertyValue === 'function') {
+      const gp = source.getPropertyValue;
+      for (let i = 0; i < GP_PROPS.length; i++) {
+        try {
+          const v = gp.call(source, GP_PROPS[i]);
+          if (typeof v === 'string' && RE_HAS_NON_WS.test(v)) sink.push(GP_SINK_KEYS[i], v);
+        } catch (_e) { /* ignore */ }
+      }
+    }
+    try {
+      const keys = Object.keys(source);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const c0 = key.charCodeAt(0);
+        if (c0 >= 48 && c0 <= 57) continue;
+        if (!isMarginAliasKey(key)) continue;
+        const v = source[key];
+        if (v === undefined || v === null || v === '') continue;
+        const t = typeof v;
+        const val = t === 'string' || t === 'number' || t === 'boolean' ? v : scalarValue(v, 3);
+        if (val !== null && val !== undefined && val !== '') sink.push(key, val);
+      }
+    } catch (_e) { /* ignore */ }
+    const margins = source.margins;
+    if (margins && typeof margins === 'object' && margins !== source) {
+      styleFieldsPartsFresh(margins, sink, depth + 1);
+    }
+  } catch (_e) { sink.push('#err'); }
 }
 
 function makeSegCompareSink() {
@@ -822,29 +769,10 @@ export function createLayoutEngine(options = {}) {
   const SPAN_MAP_KEYS = ['colspan', 'colSpan', 'rowspan', 'rowSpan', 'span'];
   const AT_KEYS = NODE_EXTRA_KEYS.map((k) => '@' + k);
   const nodeStylePartsMemo = new WeakMap();
-  let passProtoChecked = false;
-  let passProtoOk = false;
-
-  function beginStyleMemoPass() {
-    passProtoChecked = false;
-    passProtoOk = false;
-  }
-
-  function vsStylePassProtoOk() {
-    if (!passProtoChecked) {
-      passProtoChecked = true;
-      passProtoOk = vsStyleProtosClean();
-    }
-    return passProtoOk;
-  }
 
   function buildNodeSourceSeg(src, start, end) {
-    if (src !== null && typeof src === 'object') {
-      const vsSeg = buildVsStyleSeg(src);
-      if (vsSeg !== null) return vsSeg;
-    }
     const isObj = src !== null && typeof src === 'object';
-    return { kind: 0, start, end, checking: false, sink: isObj ? makeSegCompareSink() : null };
+    return { start, end, checking: false, sink: isObj ? makeSegCompareSink() : null };
   }
 
   function matchWalkSeg(src, seg, entParts) {
@@ -855,7 +783,7 @@ export function createLayoutEngine(options = {}) {
       sink.arr = entParts;
       sink.idx = seg.start;
       sink.bad = false;
-      styleFieldsParts(src, sink, 0);
+      styleFieldsPartsFresh(src, sink, 0);
       return !sink.bad && sink.idx === seg.end;
     } catch (_e) {
       return false;
@@ -871,7 +799,7 @@ export function createLayoutEngine(options = {}) {
     for (let i = 0; i < n; i++) {
       const src = i === 0 ? a0 : (i === 1 ? a1 : (i === 2 ? a2 : a3));
       const start = sliceParts.length;
-      styleFieldsParts(src, sliceParts, 0);
+      styleFieldsPartsFresh(src, sliceParts, 0);
       segs[i] = buildNodeSourceSeg(src, start, sliceParts.length);
     }
     return { n, a0, a1, a2, a3, segs, parts: sliceParts };
@@ -884,9 +812,7 @@ export function createLayoutEngine(options = {}) {
       for (let i = 0; i < n; i++) {
         const src = i === 0 ? a0 : (i === 1 ? a1 : (i === 2 ? a2 : a3));
         const seg = ent.segs[i];
-        if (seg.kind === 1) {
-          if (!matchVsStyleSeg(src, seg, vsStylePassProtoOk())) return false;
-        } else if (src !== null && typeof src === 'object') {
+        if (src !== null && typeof src === 'object') {
           if (!matchWalkSeg(src, seg, entParts)) return false;
         }
       }
@@ -1403,7 +1329,6 @@ export function createLayoutEngine(options = {}) {
     const fontAssetSig = fontAssetSigOf(co);
     const hookFns = new Array(hookSources.length);
     for (let h = 0; h < hookSources.length; h++) hookFns[h] = effectiveHook(co, hookSources[h]);
-    beginStyleMemoPass();
 
     // Capture live values into immutable snapshots (numbers/strings/arrays)
     // so later in-place mutations never mutate the cached snapshot itself.
@@ -1620,7 +1545,6 @@ export function createLayoutEngine(options = {}) {
     const v2Getter = hitHookFns[V2_GETTER_IDX];
     hitTypedKeys.length = 0;
     hitTypedSeen.clear();
-    beginStyleMemoPass();
     for (let i = 0; i < n; i++) {
       const node = hitNodes[i];
       const rec = recordFor(node, getter);
