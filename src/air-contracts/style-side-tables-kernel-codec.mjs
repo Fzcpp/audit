@@ -7,7 +7,7 @@
  */
 
 import { SIDE_TABLE_KIND } from './style-side-tables-core.mjs';
-import { UST1_FLAG_CANONICAL_SORTED_ROWS, decodeUst1 } from './ust1-codec.mjs';
+import { UST1_FLAG_CANONICAL_SORTED_ROWS, decodeUst1FrozenShared } from './ust1-codec.mjs';
 
 const STYLE_KERNEL_SIDE_TABLE_COUNT = SIDE_TABLE_KIND.length;
 
@@ -162,29 +162,78 @@ function sstError(message, details = {}) {
   return new StyleKernelError(`style kernel SST1 side tables invalid: ${message}`, STYLE_KERNEL_ERROR.SST1_INVALID, details);
 }
 
-const SIDE_CODEC_MEMO_SOURCE_LIMIT = 4;
-
 const SIDE_CODEC_MEMO_CONTENT_LIMIT = 16;
-
-const sideCodecMemoBySource = new WeakMap();
 
 const sideCodecMemoByContent = new Map();
 
-function sideCodecHashBytes(bytes) {
-  const length = bytes.byteLength;
-  if ((bytes.byteOffset & 3) === 0 && (length & 3) === 0) {
-    const words = new Uint32Array(bytes.buffer, bytes.byteOffset, length >>> 2);
-    let hash = 0x811c9dc5;
-    for (let i = 0; i < words.length; i += 1) {
-      hash ^= words[i];
-      hash = Math.imul(hash, 0x01000193);
-    }
-    return hash >>> 0;
+let sideCodecMemoEntryCount = 0;
+
+let sideCodecMemoTick = 0;
+
+const SIDE_CODEC_FREEZE_DONE = new WeakSet();
+
+function freezeSideCodecTemplate(value, visited) {
+  if (value === null || typeof value !== 'object') return value;
+  const seen = visited === undefined ? new WeakSet() : visited;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  if (SIDE_CODEC_FREEZE_DONE.has(value)) return value;
+  if (!Object.isFrozen(value)) Object.freeze(value);
+  if (Array.isArray(value)) {
+    const length = value.length;
+    for (let i = 0; i < length; i += 1) freezeSideCodecTemplate(value[i], seen);
+  } else {
+    const keys = Object.keys(value);
+    for (let i = 0; i < keys.length; i += 1) freezeSideCodecTemplate(value[keys[i]], seen);
   }
+  SIDE_CODEC_FREEZE_DONE.add(value);
+  return value;
+}
+
+function sideCodecHashBytes(bytes) {
   let hash = 0x811c9dc5;
-  for (let i = 0; i < length; i += 1) {
-    hash ^= bytes[i];
-    hash = Math.imul(hash, 0x01000193);
+  const length = bytes.byteLength;
+  const wholeEnd = length - (length & 3);
+  let i = 0;
+  if ((bytes.byteOffset & 3) === 0) {
+    const wordCount = length >>> 2;
+    const words = new Uint32Array(bytes.buffer, bytes.byteOffset, wordCount);
+    const bulkEnd = wordCount - 7;
+    let w = 0;
+    for (; w < bulkEnd; w += 8) {
+      hash = Math.imul(hash ^ words[w], 0x01000193);
+      hash = Math.imul(hash ^ words[w + 1], 0x01000193);
+      hash = Math.imul(hash ^ words[w + 2], 0x01000193);
+      hash = Math.imul(hash ^ words[w + 3], 0x01000193);
+      hash = Math.imul(hash ^ words[w + 4], 0x01000193);
+      hash = Math.imul(hash ^ words[w + 5], 0x01000193);
+      hash = Math.imul(hash ^ words[w + 6], 0x01000193);
+      hash = Math.imul(hash ^ words[w + 7], 0x01000193);
+    }
+    hash >>>= 0;
+    for (; w < wordCount; w += 1) hash = Math.imul(hash ^ words[w], 0x01000193) >>> 0;
+    i = wholeEnd;
+  } else {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, length);
+    const bulkEnd = wholeEnd - 28;
+    for (; i < bulkEnd; i += 32) {
+      hash = Math.imul(hash ^ view.getUint32(i, true), 0x01000193);
+      hash = Math.imul(hash ^ view.getUint32(i + 4, true), 0x01000193);
+      hash = Math.imul(hash ^ view.getUint32(i + 8, true), 0x01000193);
+      hash = Math.imul(hash ^ view.getUint32(i + 12, true), 0x01000193);
+      hash = Math.imul(hash ^ view.getUint32(i + 16, true), 0x01000193);
+      hash = Math.imul(hash ^ view.getUint32(i + 20, true), 0x01000193);
+      hash = Math.imul(hash ^ view.getUint32(i + 24, true), 0x01000193);
+      hash = Math.imul(hash ^ view.getUint32(i + 28, true), 0x01000193);
+    }
+    hash >>>= 0;
+    for (; i < wholeEnd; i += 4) hash = Math.imul(hash ^ view.getUint32(i, true), 0x01000193) >>> 0;
+  }
+  if (i < length) {
+    let word = bytes[i];
+    if (i + 1 < length) word |= bytes[i + 1] << 8;
+    if (i + 2 < length) word |= bytes[i + 2] << 16;
+    hash = Math.imul(hash ^ (word >>> 0), 0x01000193) >>> 0;
   }
   return hash >>> 0;
 }
@@ -192,75 +241,128 @@ function sideCodecHashBytes(bytes) {
 function sideCodecBytesEqual(a, b) {
   const length = a.byteLength;
   if (length !== b.byteLength) return false;
-  if ((a.byteOffset & 3) === 0 && (b.byteOffset & 3) === 0 && (length & 3) === 0) {
-    const wordsA = new Uint32Array(a.buffer, a.byteOffset, length >>> 2);
-    const wordsB = new Uint32Array(b.buffer, b.byteOffset, length >>> 2);
-    for (let i = 0; i < wordsA.length; i += 1) {
-      if (wordsA[i] !== wordsB[i]) return false;
+  if (a === b) return true;
+  let i = 0;
+  if ((a.byteOffset & 3) === 0 && (b.byteOffset & 3) === 0) {
+    const wordCount = length >>> 2;
+    const wordsA = new Uint32Array(a.buffer, a.byteOffset, wordCount);
+    const wordsB = new Uint32Array(b.buffer, b.byteOffset, wordCount);
+    const bulkEnd = wordCount - 7;
+    let w = 0;
+    for (; w < bulkEnd; w += 8) {
+      if (
+        wordsA[w] !== wordsB[w]
+        || wordsA[w + 1] !== wordsB[w + 1]
+        || wordsA[w + 2] !== wordsB[w + 2]
+        || wordsA[w + 3] !== wordsB[w + 3]
+        || wordsA[w + 4] !== wordsB[w + 4]
+        || wordsA[w + 5] !== wordsB[w + 5]
+        || wordsA[w + 6] !== wordsB[w + 6]
+        || wordsA[w + 7] !== wordsB[w + 7]
+      ) {
+        return false;
+      }
     }
-    return true;
+    for (; w < wordCount; w += 1) {
+      if (wordsA[w] !== wordsB[w]) return false;
+    }
+    i = wordCount << 2;
+  } else {
+    const viewA = new DataView(a.buffer, a.byteOffset, length);
+    const viewB = new DataView(b.buffer, b.byteOffset, length);
+    const wholeEnd = length - (length & 3);
+    const bulkEnd = wholeEnd - 28;
+    for (; i < bulkEnd; i += 32) {
+      if (
+        viewA.getUint32(i, true) !== viewB.getUint32(i, true)
+        || viewA.getUint32(i + 4, true) !== viewB.getUint32(i + 4, true)
+        || viewA.getUint32(i + 8, true) !== viewB.getUint32(i + 8, true)
+        || viewA.getUint32(i + 12, true) !== viewB.getUint32(i + 12, true)
+        || viewA.getUint32(i + 16, true) !== viewB.getUint32(i + 16, true)
+        || viewA.getUint32(i + 20, true) !== viewB.getUint32(i + 20, true)
+        || viewA.getUint32(i + 24, true) !== viewB.getUint32(i + 24, true)
+        || viewA.getUint32(i + 28, true) !== viewB.getUint32(i + 28, true)
+      ) {
+        return false;
+      }
+    }
+    for (; i < wholeEnd; i += 4) {
+      if (viewA.getUint32(i, true) !== viewB.getUint32(i, true)) return false;
+    }
   }
-  for (let i = 0; i < length; i += 1) {
+  for (; i < length; i += 1) {
     if (a[i] !== b[i]) return false;
   }
   return true;
 }
 
-function rememberSideCodecSource(buffer, key, entry) {
-  if (!isObjectLike(buffer)) return;
-  let map = sideCodecMemoBySource.get(buffer);
-  if (map === undefined) {
-    map = new Map();
-    sideCodecMemoBySource.set(buffer, map);
-  }
-  map.delete(key);
-  map.set(key, entry);
-  while (map.size > SIDE_CODEC_MEMO_SOURCE_LIMIT) {
-    map.delete(map.keys().next().value);
-  }
-}
-
 function memoizeSideCodec(kind, input, variant, compute, clone) {
+  const byteLength = input.byteLength;
   const hash = sideCodecHashBytes(input);
-  const sourceKey = `${kind}:${variant}:${input.byteOffset}:${input.byteLength}:${hash}`;
-  const buffer = input.buffer;
-  const sourceMap = isObjectLike(buffer) ? sideCodecMemoBySource.get(buffer) : undefined;
-  if (sourceMap !== undefined) {
-    const entry = sourceMap.get(sourceKey);
-    if (entry !== undefined && sideCodecBytesEqual(entry.bytes, input)) {
-      sourceMap.delete(sourceKey);
-      sourceMap.set(sourceKey, entry);
-      return clone(entry.value);
+  const contentKey = (hash ^ Math.imul(byteLength >>> 0, 0x9e3779b1)) >>> 0;
+  const bucket = sideCodecMemoByContent.get(contentKey);
+  if (bucket !== undefined) {
+    for (let i = 0; i < bucket.length; i += 1) {
+      const cached = bucket[i];
+      if (
+        cached.kind === kind
+        && cached.variant === variant
+        && cached.hash === hash
+        && cached.byteLength === byteLength
+        && sideCodecBytesEqual(cached.bytes, input)
+      ) {
+        cached.lastUsed = ++sideCodecMemoTick;
+        return clone(cached.value);
+      }
     }
   }
-  const contentKey = `${kind}:${variant}:${input.byteLength}:${hash}`;
-  const cached = sideCodecMemoByContent.get(contentKey);
-  if (cached !== undefined && sideCodecBytesEqual(cached.bytes, input)) {
-    sideCodecMemoByContent.delete(contentKey);
-    sideCodecMemoByContent.set(contentKey, cached);
-    rememberSideCodecSource(buffer, sourceKey, cached);
-    return clone(cached.value);
-  }
   const value = compute();
-  const entry = { bytes: input.slice(), value };
-  sideCodecMemoByContent.delete(contentKey);
-  sideCodecMemoByContent.set(contentKey, entry);
-  while (sideCodecMemoByContent.size > SIDE_CODEC_MEMO_CONTENT_LIMIT) {
-    sideCodecMemoByContent.delete(sideCodecMemoByContent.keys().next().value);
+  freezeSideCodecTemplate(value);
+  const now = ++sideCodecMemoTick;
+  const newEntry = { kind, variant, hash, byteLength, bytes: input.slice(), value, lastUsed: now };
+  if (bucket !== undefined) {
+    bucket.push(newEntry);
+  } else {
+    sideCodecMemoByContent.set(contentKey, [newEntry]);
   }
-  rememberSideCodecSource(buffer, sourceKey, entry);
+  sideCodecMemoEntryCount += 1;
+  while (sideCodecMemoEntryCount > SIDE_CODEC_MEMO_CONTENT_LIMIT) {
+    let oldestBucketKey;
+    let oldestEntryIndex = -1;
+    let oldestTick = Infinity;
+    for (const [key, list] of sideCodecMemoByContent) {
+      for (let i = 0; i < list.length; i += 1) {
+        if (list[i].lastUsed < oldestTick) {
+          oldestTick = list[i].lastUsed;
+          oldestBucketKey = key;
+          oldestEntryIndex = i;
+        }
+      }
+    }
+    const oldestList = sideCodecMemoByContent.get(oldestBucketKey);
+    oldestList.splice(oldestEntryIndex, 1);
+    if (oldestList.length === 0) sideCodecMemoByContent.delete(oldestBucketKey);
+    sideCodecMemoEntryCount -= 1;
+  }
   return clone(value);
 }
 
 function cloneSideCodecValue(value) {
   if (value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) {
-    const out = new Array(value.length);
-    for (let i = 0; i < value.length; i += 1) out[i] = cloneSideCodecValue(value[i]);
+    const length = value.length;
+    const out = new Array(length);
+    for (let i = 0; i < length; i += 1) {
+      const item = value[i];
+      out[i] = item !== null && typeof item === 'object' ? cloneSideCodecValue(item) : item;
+    }
     return out;
   }
   const out = {};
-  for (const key in value) out[key] = cloneSideCodecValue(value[key]);
+  for (const key in value) {
+    const item = value[key];
+    out[key] = item !== null && typeof item === 'object' ? cloneSideCodecValue(item) : item;
+  }
   return out;
 }
 
@@ -1091,7 +1193,7 @@ function decodeUst1SideTables(bytes) {
 function decodeUst1SideTablesUncached(input) {
   let decoded;
   try {
-    decoded = decodeUst1(input);
+    decoded = decodeUst1FrozenShared(input);
   } catch (err) {
     throw ustError(errorMessage(err), { cause: err });
   }

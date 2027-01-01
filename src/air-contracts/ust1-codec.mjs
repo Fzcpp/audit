@@ -3063,23 +3063,56 @@ function decodePool(words, poolStart, poolWordCount, stringCount, canonical) {
 
 const UST1_DECODE_MEMO_CAPACITY = 32;
 const UST1_DECODE_MEMO = new Map();
+let ust1DecodeMemoEntryCount = 0;
+let ust1DecodeMemoTick = 0;
 
 function hashUst1BytesForMemo(bytes) {
   let hash = UST1_FNV1A32_OFFSET_BASIS;
   const length = bytes.length;
-  if (HOST_LITTLE_ENDIAN && (bytes.byteOffset & 3) === 0 && (length & 3) === 0) {
-    const words = new Uint32Array(bytes.buffer, bytes.byteOffset, length >>> 2);
-    for (let i = 0; i < words.length; i += 1) {
-      hash = Math.imul(hash ^ words[i], UST1_FNV1A32_PRIME) >>> 0;
+  const prime = UST1_FNV1A32_PRIME;
+  const wholeEnd = length - (length & 3);
+  let i = 0;
+  if (HOST_LITTLE_ENDIAN && (bytes.byteOffset & 3) === 0) {
+    const wordCount = length >>> 2;
+    const words = new Uint32Array(bytes.buffer, bytes.byteOffset, wordCount);
+    const bulkEnd = wordCount - 7;
+    let w = 0;
+    for (; w < bulkEnd; w += 8) {
+      hash = Math.imul(hash ^ words[w], prime);
+      hash = Math.imul(hash ^ words[w + 1], prime);
+      hash = Math.imul(hash ^ words[w + 2], prime);
+      hash = Math.imul(hash ^ words[w + 3], prime);
+      hash = Math.imul(hash ^ words[w + 4], prime);
+      hash = Math.imul(hash ^ words[w + 5], prime);
+      hash = Math.imul(hash ^ words[w + 6], prime);
+      hash = Math.imul(hash ^ words[w + 7], prime);
     }
-    return hash >>> 0;
+    hash >>>= 0;
+    for (; w < wordCount; w += 1) hash = Math.imul(hash ^ words[w], prime) >>> 0;
+    i = wholeEnd;
+  } else {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, length);
+    const bulkEnd = wholeEnd - 28;
+    for (; i < bulkEnd; i += 32) {
+      hash = Math.imul(hash ^ view.getUint32(i, true), prime);
+      hash = Math.imul(hash ^ view.getUint32(i + 4, true), prime);
+      hash = Math.imul(hash ^ view.getUint32(i + 8, true), prime);
+      hash = Math.imul(hash ^ view.getUint32(i + 12, true), prime);
+      hash = Math.imul(hash ^ view.getUint32(i + 16, true), prime);
+      hash = Math.imul(hash ^ view.getUint32(i + 20, true), prime);
+      hash = Math.imul(hash ^ view.getUint32(i + 24, true), prime);
+      hash = Math.imul(hash ^ view.getUint32(i + 28, true), prime);
+    }
+    hash >>>= 0;
+    for (; i < wholeEnd; i += 4) {
+      hash = Math.imul(hash ^ view.getUint32(i, true), prime) >>> 0;
+    }
   }
-  for (let i = 0; i < length; i += 4) {
+  if (i < length) {
     let word = bytes[i];
     if (i + 1 < length) word |= bytes[i + 1] << 8;
     if (i + 2 < length) word |= bytes[i + 2] << 16;
-    if (i + 3 < length) word |= bytes[i + 3] << 24;
-    hash = Math.imul(hash ^ (word >>> 0), UST1_FNV1A32_PRIME) >>> 0;
+    hash = Math.imul(hash ^ (word >>> 0), prime) >>> 0;
   }
   return hash >>> 0;
 }
@@ -3105,46 +3138,136 @@ function cloneUst1Value(value) {
   return out;
 }
 
-function deepFreezeUst1(value) {
-  if (value === null || typeof value !== "object") return value;
-  if (Object.isFrozen(value)) return value;
-  Object.freeze(value);
+const DEEP_FREEZE_UST1_DONE = new WeakSet();
+
+function deepFreezeUst1(value, visited) {
+  if (value === null || typeof value !== 'object') return value;
+  const seen = visited === undefined ? new WeakSet() : visited;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  if (DEEP_FREEZE_UST1_DONE.has(value)) return value;
+  if (!Object.isFrozen(value)) Object.freeze(value);
   if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i += 1) deepFreezeUst1(value[i]);
+    const length = value.length;
+    for (let i = 0; i < length; i += 1) deepFreezeUst1(value[i], seen);
   } else {
     const keys = Object.keys(value);
-    for (let i = 0; i < keys.length; i += 1) deepFreezeUst1(value[keys[i]]);
+    for (let i = 0; i < keys.length; i += 1) deepFreezeUst1(value[keys[i]], seen);
   }
+  DEEP_FREEZE_UST1_DONE.add(value);
   return value;
 }
 
 function ust1BytesEqual(a, b) {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
+  const length = a.length;
+  if (length !== b.length) return false;
+  if (a === b) return true;
+  let i = 0;
+  if ((a.byteOffset & 3) === 0 && (b.byteOffset & 3) === 0) {
+    const wordCount = length >>> 2;
+    const wordsA = new Uint32Array(a.buffer, a.byteOffset, wordCount);
+    const wordsB = new Uint32Array(b.buffer, b.byteOffset, wordCount);
+    const bulkEnd = wordCount - 7;
+    let w = 0;
+    for (; w < bulkEnd; w += 8) {
+      if (
+        wordsA[w] !== wordsB[w]
+        || wordsA[w + 1] !== wordsB[w + 1]
+        || wordsA[w + 2] !== wordsB[w + 2]
+        || wordsA[w + 3] !== wordsB[w + 3]
+        || wordsA[w + 4] !== wordsB[w + 4]
+        || wordsA[w + 5] !== wordsB[w + 5]
+        || wordsA[w + 6] !== wordsB[w + 6]
+        || wordsA[w + 7] !== wordsB[w + 7]
+      ) {
+        return false;
+      }
+    }
+    for (; w < wordCount; w += 1) {
+      if (wordsA[w] !== wordsB[w]) return false;
+    }
+    i = wordCount << 2;
+  } else {
+    const viewA = new DataView(a.buffer, a.byteOffset, length);
+    const viewB = new DataView(b.buffer, b.byteOffset, length);
+    const wholeEnd = length - (length & 3);
+    const bulkEnd = wholeEnd - 28;
+    for (; i < bulkEnd; i += 32) {
+      if (
+        viewA.getUint32(i, true) !== viewB.getUint32(i, true)
+        || viewA.getUint32(i + 4, true) !== viewB.getUint32(i + 4, true)
+        || viewA.getUint32(i + 8, true) !== viewB.getUint32(i + 8, true)
+        || viewA.getUint32(i + 12, true) !== viewB.getUint32(i + 12, true)
+        || viewA.getUint32(i + 16, true) !== viewB.getUint32(i + 16, true)
+        || viewA.getUint32(i + 20, true) !== viewB.getUint32(i + 20, true)
+        || viewA.getUint32(i + 24, true) !== viewB.getUint32(i + 24, true)
+        || viewA.getUint32(i + 28, true) !== viewB.getUint32(i + 28, true)
+      ) {
+        return false;
+      }
+    }
+    for (; i < wholeEnd; i += 4) {
+      if (viewA.getUint32(i, true) !== viewB.getUint32(i, true)) return false;
+    }
+  }
+  for (; i < length; i += 1) {
     if (a[i] !== b[i]) return false;
   }
   return true;
 }
 
+function ust1MemoMapKey(hash, byteLength) {
+  return (hash ^ Math.imul(byteLength >>> 0, 0x9e3779b1)) >>> 0;
+}
+
 function decodeUst1BytesCachedShared(bytes) {
+  const byteLength = bytes.byteLength;
   const hash = hashUst1BytesForMemo(bytes);
-  const memoKey = `${bytes.byteLength}:${hash}`;
-  const cached = UST1_DECODE_MEMO.get(memoKey);
-  if (
-    cached !== undefined
-    && cached.bytes.length === bytes.byteLength
-    && ust1BytesEqual(cached.bytes, bytes)
-  ) {
-    UST1_DECODE_MEMO.delete(memoKey);
-    UST1_DECODE_MEMO.set(memoKey, cached);
-    return cached.value;
+  const memoKey = ust1MemoMapKey(hash, byteLength);
+  const bucket = UST1_DECODE_MEMO.get(memoKey);
+  let entry;
+  if (bucket !== undefined) {
+    for (let i = 0; i < bucket.length; i += 1) {
+      const candidate = bucket[i];
+      if (candidate.hash === hash && candidate.byteLength === byteLength && ust1BytesEqual(candidate.bytes, bytes)) {
+        entry = candidate;
+        break;
+      }
+    }
   }
-  if (cached !== undefined) UST1_DECODE_MEMO.delete(memoKey);
+  if (entry !== undefined) {
+    entry.lastUsed = ++ust1DecodeMemoTick;
+    return entry.value;
+  }
   const value = decodeUst1Bytes(bytes);
   deepFreezeUst1(value);
-  UST1_DECODE_MEMO.set(memoKey, { bytes: bytes.slice(), value });
-  while (UST1_DECODE_MEMO.size > UST1_DECODE_MEMO_CAPACITY) {
-    UST1_DECODE_MEMO.delete(UST1_DECODE_MEMO.keys().next().value);
+  const storedBytes = bytes.slice();
+  const newEntry = { hash, byteLength, bytes: storedBytes, value, lastUsed: 0 };
+  const now = ++ust1DecodeMemoTick;
+  newEntry.lastUsed = now;
+  if (bucket !== undefined) {
+    bucket.push(newEntry);
+  } else {
+    UST1_DECODE_MEMO.set(memoKey, [newEntry]);
+  }
+  ust1DecodeMemoEntryCount += 1;
+  while (ust1DecodeMemoEntryCount > UST1_DECODE_MEMO_CAPACITY) {
+    let oldestBucketKey;
+    let oldestEntryIndex = -1;
+    let oldestTick = Infinity;
+    for (const [key, list] of UST1_DECODE_MEMO) {
+      for (let i = 0; i < list.length; i += 1) {
+        if (list[i].lastUsed < oldestTick) {
+          oldestTick = list[i].lastUsed;
+          oldestBucketKey = key;
+          oldestEntryIndex = i;
+        }
+      }
+    }
+    const oldestList = UST1_DECODE_MEMO.get(oldestBucketKey);
+    oldestList.splice(oldestEntryIndex, 1);
+    if (oldestList.length === 0) UST1_DECODE_MEMO.delete(oldestBucketKey);
+    ust1DecodeMemoEntryCount -= 1;
   }
   return value;
 }
