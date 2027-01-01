@@ -3241,7 +3241,7 @@ function makeValueCoreAdapter(exportsObj, memory, fns) {
               } else if (pk === 1) {
                 stops[s] = { color, position: gradView.getFloat32((sb + 5) * 4, true) };
               } else if (pk === 2) {
-                const length = decodeGradientStopLength(envelope, gradView, gradBase + sb, operation, s);
+                const length = decodeGradientStopLength(envelope, gradView, sb, operation, s);
                 stops[s] = { color, position: null, length };
               } else {
                 throw structuralError(operation, `unknown gradient stop position kind ${pk}`, { index: i, stop: s });

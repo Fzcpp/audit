@@ -195,10 +195,8 @@ test('M1039 upstream parser never splits layers on inner gradient/rgba/url comma
     ['url("a,b.png"), linear-gradient(90deg, red, blue)', ['url:a,b.png', 'gradient:linear']],
     ["url('a,b.png'), url(c.png)", ['url:a,b.png', 'url:c.png']],
     // Double-position stop spellings keep extra commas inside the gradient
-    // parens; percent fractions are used here because the kernel layer
-    // decoder rejects length stop positions (the adapter double-offsets the
-    // stop base, pinned as an honest todo below).
-    ['repeating-linear-gradient(45deg, red 0 10%, blue 10% 20%), radial-gradient(circle, red, blue)',
+    // parens; px-length stops exercise the layer decoder's plain length slot.
+    ['repeating-linear-gradient(45deg, red 0 10px, blue 10px 20px), radial-gradient(circle, red, blue)',
       ['gradient:linear', 'gradient:radial']],
     ['conic-gradient(from 10deg at 50% 50%, red, blue), linear-gradient(90deg, red, blue)',
       ['gradient:conic', 'gradient:linear']],
@@ -221,7 +219,6 @@ test('M1039 upstream parser never splits layers on inner gradient/rgba/url comma
 
 test(
   'M1039 upstream parser accepts gradient layers with px-length stop positions',
-  { todo: 'value-core-adapter parseBackgroundImageLayers throws VALUE_CORE_ADAPTER_KERNEL_FAILURE ("non-calc gradient stop length carries calc text fields") on any gradient layer with a px/em stop length position; the adapter parseGradient path handles them, so the double-offset in decodeGradientStopLength is the src gap' },
   () => {
     const layers = parseBackgroundImageLayers(
       'repeating-linear-gradient(45deg, red 0 10px, blue 10px 20px), radial-gradient(circle, red, blue)',

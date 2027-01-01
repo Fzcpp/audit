@@ -3184,6 +3184,9 @@ pub fn is_known_shorthand(prop: &str) -> bool {
             | "grid-row"
             | "grid-area"
             | "grid-template"
+            | "font"
+            | "place-items"
+            | "place-self"
     )
 }
 
@@ -3227,6 +3230,15 @@ pub fn shorthand_longhands(prop: &str) -> Vec<&'static str> {
             "grid-column-end",
         ],
         "grid-template" => vec!["grid-template-rows", "grid-template-columns"],
+        "font" => vec![
+            "font-style",
+            "font-size",
+            "font-weight",
+            "font-family",
+            "line-height",
+        ],
+        "place-items" => vec!["align-items", "justify-items"],
+        "place-self" => vec!["align-self", "justify-self"],
         "overflow" => vec!["overflow-x", "overflow-y"],
         "text-stroke" => vec!["text-stroke-width", "text-stroke-color"],
         "background" => vec![
@@ -3886,7 +3898,10 @@ pub fn check_math_expression_valid(expression: &str) -> bool {
         percent_base: Some(0.0),
         safe_area: [0.0; 4],
     };
-    evaluate_calc(expression, &ctx).is_some()
+    match evaluate_calc(expression, &ctx) {
+        Some(res) => res.is_length,
+        None => false,
+    }
 }
 
 /// Port of the JS interval analysis `isProvablyNegativeMathExpression`
