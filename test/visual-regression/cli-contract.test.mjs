@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   GATE_SCHEMA,
@@ -66,7 +67,7 @@ test('M494 K2b resolveOutDir：显式相对 --out 以 cwd 为基；默认落 aud
   const cwd = path.resolve(os.tmpdir(), 'audit-vr-cwd');
   assert.equal(resolveOutDir('rel-out', cwd), path.resolve(cwd, 'rel-out'));
   const def = resolveOutDir(null, cwd);
-  const expectedDefault = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(?=[A-Za-z]:)/, '')), '..', '..', 'out', 'visual-regression');
+  const expectedDefault = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'out', 'visual-regression');
   assert.equal(def, expectedDefault, `默认 out 应为仓库根/out/visual-regression，实得 ${def}`);
   assert.equal(isAuditReportsPath(def), false);
 });

@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
 import {
@@ -452,7 +453,7 @@ test('suite-gate: usage errors refuse before any runSample call', async () => {
 });
 
 test('suite-gate: CLI exits 0 on pass and 1 on fail (offline --config)', () => {
-  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', '..');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
   const cli = path.join(root, 'tools', 'air-visual-diff', 'suite-gate.mjs');
   // Hermetic CLI check: drive the module with --help only (no Chrome) to
   // prove the direct-invocation guard + exit-code plumbing without launching
