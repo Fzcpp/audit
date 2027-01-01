@@ -81,9 +81,10 @@
  *     codePoint/family) is thrown. There is no relaxed mode (`strictFontAsset: false` deleted)
  *     and no fallback to shaper metrics or any heuristic when a FontAsset is supplied.
  *   - M192: `fontEngine.getFontAssetSources()` exposes the ordered FontAsset entries with
- *     their canonical FAF1 bytes (`{ family, familyKey, primary, label, bytes }`, shared
- *     read-only Uint8Array) so the Rust layout kernel registers them via
- *     `air_layout_register_font_asset` and computes text-run metrics with FontChain.
+ *     their canonical FAF1 bytes (`{ family, familyKey, primary, label, bytes }`, plus
+ *     `weight` / `style` when non-default; shared read-only Uint8Array) so the Rust layout
+ *     kernel registers them via `air_layout_register_font_asset` and computes text-run
+ *     metrics with FontChain.
  *   - Text-layout kernel (text-layout-v1, unified core ABI 5): when the exports table passed
  *     through `options.shaperExports` / `options.unifiedCore` / `options.textLayoutExports` /
  *     `options.layoutExports` (or the shaper's own exports) carries the 5 additive
@@ -191,8 +192,33 @@ function isMonospaceFamilyName(value) {
   return isGenericMonospaceFamilyKey(key) || MONOSPACE_FAMILY_NAME_RE.test(key);
 }
 
-// Descriptor form `{ family?, asset | fontAsset | bytes }`. A FontAsset object itself always
-// carries `codePoints`/`advances`, so it is never mistaken for a descriptor.
+function normalizeFontAssetFaceWeight(value) {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value < 1 || value > 1000) return undefined;
+    return normalizeRequestedFontWeight(value, 400);
+  }
+  if (typeof value === 'string') {
+    const text = value.trim().toLowerCase();
+    if (text === '') return undefined;
+    if (text !== 'normal' && text !== 'bold') {
+      const n = Number(text.split(/\s+/)[0]);
+      if (!Number.isFinite(n) || n < 1 || n > 1000) return undefined;
+    }
+    const weight = normalizeRequestedFontWeight(text, 400);
+    return weight >= 1 && weight <= 1000 ? weight : undefined;
+  }
+  return undefined;
+}
+
+function normalizeFontAssetFaceStyle(value) {
+  if (typeof value !== 'string' || value.trim() === '') return undefined;
+  return normalizeRequestedFontStyle(value);
+}
+
+// Descriptor form `{ family?, weight?, style?, asset | fontAsset | bytes }`. A FontAsset object
+// itself always carries `codePoints`/`advances`, so it is never mistaken for a descriptor.
+// `weight` / `style` stay undefined when absent or invalid (default 400 / normal at match time).
 function unwrapFontAssetDescriptor(rawInput) {
   if (rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) && !isBinaryFontAssetInput(rawInput)
     && rawInput.codePoints === undefined && rawInput.advances === undefined
@@ -205,9 +231,62 @@ function unwrapFontAssetDescriptor(rawInput) {
       : (typeof rawInput.fontFamily === 'string' ? rawInput.fontFamily : undefined);
     const monospace = rawInput.monospace === true || rawInput.isMonospace === true
       || rawInput.genericFamily === 'monospace';
-    return { input, family, monospace };
+    const rawWeight = rawInput.weight !== undefined ? rawInput.weight : rawInput.fontWeight;
+    const rawStyle = rawInput.style !== undefined ? rawInput.style : rawInput.fontStyle;
+    return {
+      input,
+      family,
+      monospace,
+      weight: normalizeFontAssetFaceWeight(rawWeight),
+      style: normalizeFontAssetFaceStyle(rawStyle),
+    };
   }
-  return { input: rawInput, family: undefined, monospace: false };
+  return { input: rawInput, family: undefined, monospace: false, weight: undefined, style: undefined };
+}
+
+function isFontAssetDescriptorObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && !isBinaryFontAssetInput(value)
+    && value.codePoints === undefined && value.advances === undefined
+    && (value.asset !== undefined || value.fontAsset !== undefined || value.bytes !== undefined);
+}
+
+// CSS Fonts 4 weight fallback buckets (same rule as air-font-stack weightPreferenceRank):
+// 400..500 checks [target,500] then below target then >500; <400 checks <=target then above;
+// >500 checks >=target ascending then below target descending.
+function fontAssetWeightPreferenceRank(weight, target) {
+  if (target >= 400 && target <= 500) {
+    if (weight >= target && weight <= 500) return weight - target;
+    if (weight < target) return 2000 + (target - weight);
+    return 4000 + (weight - 500);
+  }
+  if (target < 400) {
+    if (weight <= target) return target - weight;
+    return 2000 + (weight - target);
+  }
+  if (weight >= target) return weight - target;
+  return 2000 + (target - weight);
+}
+
+function compareFontAssetFaceMatch(a, b, targetWeight, styleOrder) {
+  const aStyle = requestedStyleBase(a.style !== undefined ? a.style : 'normal');
+  const bStyle = requestedStyleBase(b.style !== undefined ? b.style : 'normal');
+  const aStyleIndex = styleOrder.indexOf(aStyle);
+  const bStyleIndex = styleOrder.indexOf(bStyle);
+  const sa = aStyleIndex >= 0 ? aStyleIndex : styleOrder.length;
+  const sb = bStyleIndex >= 0 ? bStyleIndex : styleOrder.length;
+  if (sa !== sb) return sa - sb;
+  const aWeight = normalizeRequestedFontWeight(a.weight, 400);
+  const bWeight = normalizeRequestedFontWeight(b.weight, 400);
+  return fontAssetWeightPreferenceRank(aWeight, targetWeight)
+    - fontAssetWeightPreferenceRank(bWeight, targetWeight);
+}
+
+function sortFontAssetFacesByMatch(list, spec) {
+  if (list.length <= 1) return list;
+  const targetWeight = normalizeRequestedFontWeight(spec.weight, 400);
+  const styleOrder = fontStyleFallbackOrder(requestedStyleBase(spec.style));
+  return list.slice().sort((a, b) => compareFontAssetFaceMatch(a, b, targetWeight, styleOrder));
 }
 
 function explicitFontAssetFamily(rawInput) {
@@ -1305,16 +1384,24 @@ export function createAssemblyFontEngine(options = {}) {
 
   // FontAsset options (M1498): normalized once into an ordered entry list:
   //   { family: string | null, familyKey: string | null, asset: decodedFontAsset,
-  //     bytes: canonical FAF1 Uint8Array, label }
+  //     bytes: canonical FAF1 Uint8Array, label, weight, style? }
+  // `weight` is the face weight (descriptor weight, or 400 when bare bytes / omitted);
+  // `style` is present only when a non-normal face style was declared on the descriptor.
   // `fontAsset` is the primary asset; `fontAssets` adds family-bound or fallback assets.
   // `bytes` is what the layout kernel registers via air_layout_register_font_asset.
   const fontAssetEntries = [];
   let fontAssetPrimaryEntry = null;
+  let fontAssetHasNonDefaultFace = false;
   const fontAssetOptionActive = (options.fontAsset !== undefined && options.fontAsset !== null)
     || (options.fontAssets !== undefined && options.fontAssets !== null);
   if (fontAssetOptionActive) {
     const pushFontAssetEntry = (rawInput, familyHint, label) => {
       const unwrapped = unwrapFontAssetDescriptor(rawInput);
+      const weight = unwrapped.weight !== undefined ? unwrapped.weight : 400;
+      const style = unwrapped.style !== undefined ? unwrapped.style : undefined;
+      if (weight !== 400 || (style !== undefined && requestedStyleBase(style) !== 'normal')) {
+        fontAssetHasNonDefaultFace = true;
+      }
       const asset = normalizeFontAssetValue(unwrapped.input, label);
       const hinted = typeof familyHint === 'string' && familyHint.trim() !== '' ? familyHint.trim() : null;
       const explicit = hinted || (typeof unwrapped.family === 'string' && unwrapped.family.trim() !== ''
@@ -1348,7 +1435,9 @@ export function createAssemblyFontEngine(options = {}) {
         asset,
         bytes,
         label,
+        weight,
       };
+      if (style !== undefined && requestedStyleBase(style) !== 'normal') entry.style = style;
       fontAssetEntries.push(entry);
       return entry;
     };
@@ -1374,6 +1463,8 @@ export function createAssemblyFontEngine(options = {}) {
         || (rawAssets && typeof rawAssets === 'object'
           && (rawAssets.codePoints !== undefined || rawAssets.advances !== undefined))) {
         pushFontAssetEntry(rawAssets, null, 'options.fontAssets');
+      } else if (isFontAssetDescriptorObject(rawAssets)) {
+        pushFontAssetEntry(rawAssets, null, 'options.fontAssets');
       } else if (rawAssets && typeof rawAssets === 'object') {
         const keys = Object.keys(rawAssets);
         for (let i = 0; i < keys.length; i += 1) {
@@ -1394,13 +1485,20 @@ export function createAssemblyFontEngine(options = {}) {
     }
   }
   const fontAssetMode = fontAssetEntries.length > 0;
-  const fontAssetSources = Object.freeze(fontAssetEntries.map((entry) => Object.freeze({
-    family: entry.family,
-    familyKey: entry.familyKey,
-    primary: entry === fontAssetPrimaryEntry,
-    label: entry.label,
-    bytes: entry.bytes,
-  })));
+  const fontAssetSources = Object.freeze(fontAssetEntries.map((entry) => {
+    const source = {
+      family: entry.family,
+      familyKey: entry.familyKey,
+      primary: entry === fontAssetPrimaryEntry,
+      label: entry.label,
+      bytes: entry.bytes,
+    };
+    // Keep the default 400/normal source shape byte-identical to the pre-weight shape;
+    // only a non-default weight adds `weight`, and only a non-normal style adds `style`.
+    if (entry.weight !== 400) source.weight = entry.weight;
+    if (entry.style !== undefined) source.style = entry.style;
+    return Object.freeze(source);
+  }));
 
   let shaper = options.shaper && typeof options.shaper === 'object'
     && typeof options.shaper.getAdvance === 'function'
@@ -2221,7 +2319,7 @@ export function createAssemblyFontEngine(options = {}) {
       const familyTag = memoTag(familyListInputOf(face));
       if (familyTag === null) return null;
       const specTag = `${spec.family}|${spec.familyCss}|${spec.weight}|${spec.style}|${spec.sizePx}`;
-      return `${familyTag.length}#${familyTag}|${specTag}|${multiResolver ? 'm' : 's'}`;
+      return `${familyTag.length}#${familyTag}|${specTag}|${fontAssetHasNonDefaultFace ? 'w' : ''}${multiResolver ? 'm' : 's'}`;
     }
 
     function orderedCandidates(face) {
@@ -2263,6 +2361,29 @@ export function createAssemblyFontEngine(options = {}) {
         if (seenEntries.has(entry)) continue;
         seenEntries.add(entry);
         ordered.push(entry);
+      }
+      if (fontAssetHasNonDefaultFace && ordered.length > 1) {
+        // CSS Fonts: family priority (CSS family list order, then primary/fallback
+        // first-appearance order) stays ahead of weight/style; within each familyKey
+        // group only, pick the closest weight/style face first, ties keep input order.
+        const groupKeys = [];
+        const groups = new Map();
+        for (let i = 0; i < ordered.length; i += 1) {
+          const entry = ordered[i];
+          const gk = entry.familyKey !== null ? entry.familyKey : '\u0000unbound-family';
+          let group = groups.get(gk);
+          if (!group) {
+            group = [];
+            groups.set(gk, group);
+            groupKeys.push(gk);
+          }
+          group.push(entry);
+        }
+        ordered.length = 0;
+        for (let g = 0; g < groupKeys.length; g += 1) {
+          const sorted = sortFontAssetFacesByMatch(groups.get(groupKeys[g]), spec);
+          for (let i = 0; i < sorted.length; i += 1) ordered.push(sorted[i]);
+        }
       }
       if (memoKey !== null) {
         parseMemoStats.orderedCandidates.misses += 1;
@@ -3148,8 +3269,9 @@ export function createAssemblyFontEngine(options = {}) {
     },
     /**
      * Ordered FontAsset sources for the Rust layout kernel (`air_layout_register_font_asset`):
-     * `{ family, familyKey, primary, label, bytes }` entries. `bytes` is the canonical FAF1
-     * Uint8Array shared with this engine (read-only for callers; do not mutate).
+     * `{ family, familyKey, primary, label, bytes }` entries (plus `weight`/`style` on
+     * non-default faces). `bytes` is the canonical FAF1 Uint8Array shared with this engine
+     * (read-only for callers; do not mutate).
      */
     getFontAssetSources() {
       return fontAssetSources;
