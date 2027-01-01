@@ -5011,6 +5011,8 @@ export function createAirRuntime(deps) {
       baseOptions.width,
       emitSource ? emitSource.emit : null,
       emitSource ? emitSource.atlas : null,
+      emitSource ? emitSource.atlas.getGlyph : null,
+      emitSource && typeof emitSource.atlas.addGlyphFromPlatform === 'function' ? emitSource.atlas.addGlyphFromPlatform : null,
       emitSource ? emitSource.explicitResolver : null,
       fontEngine,
       typeof deps.emitGlyphQuads === 'function' ? deps.emitGlyphQuads : null,
