@@ -376,18 +376,31 @@ function f32Value(bits) {
   return F32_SCRATCH[0];
 }
 
-const F64_SCRATCH = new DataView(new ArrayBuffer(8));
+const HOST_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+
+const F64_SCRATCH = new Float64Array(1);
+const F64_WORDS = new Uint32Array(F64_SCRATCH.buffer);
 
 function pushF64Words(out, index, value) {
-  F64_SCRATCH.setFloat64(0, value, true);
-  out[index] = F64_SCRATCH.getUint32(0, true) >>> 0;
-  out[index + 1] = F64_SCRATCH.getUint32(4, true) >>> 0;
+  F64_SCRATCH[0] = value;
+  if (HOST_LITTLE_ENDIAN) {
+    out[index] = F64_WORDS[0] >>> 0;
+    out[index + 1] = F64_WORDS[1] >>> 0;
+  } else {
+    out[index] = F64_WORDS[1] >>> 0;
+    out[index + 1] = F64_WORDS[0] >>> 0;
+  }
 }
 
 function f64FromWords(words, index) {
-  F64_SCRATCH.setUint32(0, words[index] >>> 0, true);
-  F64_SCRATCH.setUint32(4, words[index + 1] >>> 0, true);
-  return F64_SCRATCH.getFloat64(0, true);
+  if (HOST_LITTLE_ENDIAN) {
+    F64_WORDS[0] = words[index] >>> 0;
+    F64_WORDS[1] = words[index + 1] >>> 0;
+  } else {
+    F64_WORDS[0] = words[index + 1] >>> 0;
+    F64_WORDS[1] = words[index] >>> 0;
+  }
+  return F64_SCRATCH[0];
 }
 
 function cleanZero(value) {
@@ -559,24 +572,24 @@ function bytesToWordsLittleEndian(bytes, label) {
   if (view.byteLength % 4 !== 0) {
     throw invalidInputError(`${label} byte length ${view.byteLength} must be 4-byte aligned`);
   }
-  const out = new Uint32Array(view.byteLength / 4);
-  for (let i = 0; i < out.length; i += 1) {
-    const base = i * 4;
-    out[i] = (view[base] | (view[base + 1] << 8) | (view[base + 2] << 16) | (view[base + 3] << 24)) >>> 0;
+  const count = view.byteLength / 4;
+  if (HOST_LITTLE_ENDIAN && (view.byteOffset & 3) === 0) {
+    return new Uint32Array(view.buffer, view.byteOffset, count).slice();
   }
+  const data = new DataView(view.buffer, view.byteOffset, view.byteLength);
+  const out = new Uint32Array(count);
+  for (let i = 0; i < count; i += 1) out[i] = data.getUint32(i * 4, true);
   return out;
 }
 
 function wordsToBytes(words) {
   const bytes = new Uint8Array(words.length * 4);
-  for (let i = 0; i < words.length; i += 1) {
-    const w = words[i] >>> 0;
-    const base = i * 4;
-    bytes[base] = w & 0xff;
-    bytes[base + 1] = (w >>> 8) & 0xff;
-    bytes[base + 2] = (w >>> 16) & 0xff;
-    bytes[base + 3] = (w >>> 24) & 0xff;
+  if (HOST_LITTLE_ENDIAN) {
+    new Uint32Array(bytes.buffer).set(words);
+    return bytes;
   }
+  const data = new DataView(bytes.buffer);
+  for (let i = 0; i < words.length; i += 1) data.setUint32(i * 4, words[i] >>> 0, true);
   return bytes;
 }
 
@@ -1062,7 +1075,9 @@ export function encodeKey1Keyframes(input) {
   const keyframeRows = [];
   const stopRows = [];
   let totalStringBytes = 0;
-  const stringWords = [];
+  // Pool words are sized directly from the UTF-8 byte lengths: each entry is
+  // a length word followed by little-endian 32-bit chunks of its bytes.
+  let stringWordCount = 0;
   // Intern in deterministic first-use order: name, then per-frame declaration
   // and timing strings (matching the reference KEY1 test encoder).
   const poolEntries = [];
@@ -1076,6 +1091,7 @@ export function encodeKey1Keyframes(input) {
     strings.push(text);
     ids.set(text, strings.length);
     poolEntries.push(bytes);
+    stringWordCount += 1 + ((bytes.length + 3) >>> 2);
     return strings.length;
   };
   for (const block of blocks) {
@@ -1101,12 +1117,16 @@ export function encodeKey1Keyframes(input) {
   if (stopRows.length > 1048576) {
     throw adapterError('anim-kernel: KEY1 stop count exceeds 1048576', ANIM_KERNEL_ERROR.INVALID_KEYFRAMES);
   }
+  const stringWords = new Uint32Array(stringWordCount);
+  let sw = 0;
   for (const bytes of poolEntries) {
-    stringWords.push(bytes.length >>> 0);
+    stringWords[sw] = bytes.length >>> 0;
+    sw += 1;
     for (let i = 0; i < bytes.length; i += 4) {
       let word = 0;
       for (let j = 0; j < 4 && i + j < bytes.length; j += 1) word |= bytes[i + j] << (8 * j);
-      stringWords.push(word >>> 0);
+      stringWords[sw] = word >>> 0;
+      sw += 1;
     }
   }
   const keyframeOffset = 12;
@@ -1131,15 +1151,15 @@ export function encodeKey1Keyframes(input) {
   out[11] = 0;
   let pos = keyframeOffset;
   for (const row of keyframeRows) {
-    for (let i = 0; i < 4; i += 1) out[pos + i] = row[i] >>> 0;
+    out.set(row, pos);
     pos += 4;
   }
   pos = stopOffset;
   for (const row of stopRows) {
-    for (let i = 0; i < 4; i += 1) out[pos + i] = row[i] >>> 0;
+    out.set(row, pos);
     pos += 4;
   }
-  for (let i = 0; i < stringWords.length; i += 1) out[poolOffset + i] = stringWords[i] >>> 0;
+  if (stringWords.length > 0) out.set(stringWords, poolOffset);
   return out;
 }
 
