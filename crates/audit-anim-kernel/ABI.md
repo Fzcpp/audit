@@ -12,11 +12,14 @@ whose sampled value equals the static row) by extending the existing
 `air_anim_sample` flags/inputs/outputs — it adds **no** exports and no crate
 dependencies, so the 12-function `air_anim_*` surface stays frozen for core
 v3. Without `anim-v2` flag bits 2/3 stay rejected with status 2 and the
-default behaviour is unchanged. Since M307 the unified core's `abi-v2`
-feature (inherited by `abi-v3`) enables `audit-anim-kernel/anim-v2`, so the
-committed core `dist-v2`/`dist-v3` artifacts accept flag bits 2/3; the
-standalone `dist/audit_anim_kernel.wasm` stays a default-features build and
-still rejects them. See "Opt-in `anim-v2` extension" below.
+default behaviour is unchanged. The unified core enables
+`audit-anim-kernel/anim-v2`, so the current unified runtime
+`crates/audit-core/dist/audit_core.wasm` (ABI 5, 321 functions + 1 memory =
+322 exports, caps 0x7ffffffe) accepts flag bits 2/3; the historical ABI 1-4
+core profiles and their `dist-v1`..`dist-v5` directories are retired and
+deleted. The standalone crate `dist/` artifact is retired (not committed in
+the repo); a local dev build stays default-features and still rejects them.
+See "Opt-in `anim-v2` extension" below.
 
 ## Exports
 
@@ -224,10 +227,10 @@ Output:
 Build with `--features anim-v2` to enable two additive `air_anim_sample`
 flag bits. The feature adds no exports and no dependencies; builds with the
 feature off keep `SAMPLE_FLAGS_KNOWN = 0x3` and reject bits 2..31 with
-status 2 exactly as before. The unified core's `abi-v2` profile (and
-`abi-v3`, which implies it) enables this feature since M307, so the
-`crates/audit-core/dist-v2` and `dist-v3` artifacts accept bits 2/3 with
-the frozen 12-function surface and unchanged capability masks.
+status 2 exactly as before. The unified core enables this feature, so the
+current unified runtime `crates/audit-core/dist/audit_core.wasm` (ABI 5)
+accepts bits 2/3 with the frozen 12-function surface; the historical
+`dist-v1`..`dist-v5` core profile directories are retired and deleted.
 
 | flag | bit | meaning |
 |---|---:|---|
@@ -442,60 +445,21 @@ plus `KernelSession::sample` flag handling and
   and `cargo test --offline --locked --no-default-features --features anim-v2`
   exercises the rlib embedding surface with the extension.
 - `cargo build --release --target wasm32-unknown-unknown --offline --locked`
-  produces the standalone `dist/audit_anim_kernel.wasm` (15 exports / 0
-  imports) deterministically for a given checkout path: two fresh
-  `CARGO_TARGET_DIR` builds from this worktree are byte-identical.
-  M295 rebuild provenance (added the M272 `contract.rs` path include needed
-  by the M272 `values.rs` `crate::contract::*` alignment / vertical-align
-  keyword checks, same class as the M244 `grid.rs` include): 469,859 B,
-  sha256 `7791d3115b210e8a518fc494d97ee67dde31dd35948e6e301ad61b69ccca5f89`
-  (built in-place from worktree wt-295; two fresh `CARGO_TARGET_DIR` builds
-  identical; export surface 15 exports / 12 functions / 0 imports unchanged;
-  same size as M279, sha differs because builds embed the checkout source
-  path).
-  M435 (anim-kernel rev2 acceptance) extended `style_row.rs` to accept
-  StyleRecord v2 schema rev 2 rows (words 126/127 extras payload validated
-  against the rev2 known mask `0xFFFFF` + mixBlendMode/isolation/outlineStyle
-  enum ranges + textGradient presence bit, rev1/rev2 word 125 rule kept;
-  `output.rs` recomputes word 125 for `schema_rev >= 1`) and deterministically
-  rebuilt this standalone `dist/audit_anim_kernel.wasm` (470,077 B, sha256
-  `ab73945be05c03c8d318a10cfef3b21d56f8eddb1c5653fdaa49e90eca0dbc28`, 15
-  exports / 12 functions / 0 imports unchanged) plus the unified core
-  `crates/audit-core/dist-v2` (2,358,756 B, sha256
-  `be7ea66346f95b876a3f07a1dc2855a3701f4f62f741c146011b4bf3d7d5a74a`,
-  159 exports), `dist-v3` (2,404,605 B, sha256
-  `52a51cc0dfc1b820a7e654bb4179104a96d9ca6a6b81d91db8a59228e40a7530`,
-  178 exports), `dist-v4` (2,439,332 B, sha256
-  `73a56f79267c3ff667632b3794c72a4aa3da1068a5d0874ec6d5a6aedc2ebeb7`,
-  196 exports) and `dist-v5` (2,597,230 B, sha256
-  `19093ce6e69fc20adb23562949e674d71735141d56a2507a51aaf5869c30bf14`,
-  227 exports); v1 unchanged.
-  M307 (S2h-1) enabled `anim-v2` in the unified core's `abi-v2` feature
-  (inherited by `abi-v3`) and deterministically rebuilt
-  `crates/audit-core/dist-v2` (2,349,007 B, sha256
-  `7853331eb99bbc17695595654c2ce5aa40bf5a381c64f196cc3572fd82063b4c`) and
-  `dist-v3` (2,394,631 B, sha256
-  `2f1f3c8a41f81d2b9b00836ef5f12b589d404739bc524f92dc6439a4e7652e13`),
-  both still exporting the frozen 12 `air_anim_*` functions. No source in
-  this crate changed for M307, so the standalone `dist/audit_anim_kernel.wasm`
-  stays the M295 default-features artifact above (469,859 B /
-  `7791d311…`, flag bits 2/3 still rejected with status 2).
-  M279 rebuild provenance (default features, extension code compiled out
-  except the generalized default context path): 469,859 B, sha256
-  `d17954014dd009199fed5f0b6b7afa25ddd183114fea90d9bbde812aca64873d`
-  (built in-place from worktree wt-279; two fresh `CARGO_TARGET_DIR` builds
-  identical; export surface 15/12 unchanged; the feature build with
-  `--features anim-v2` is 480,334 B, sha256
-  `420a501cfa1dbced7f713454c95f926f6c359d6035d5a73c7ee6cebb5499cdde`,
-  same 15 exports / 0 imports, not committed).
-  Previous M244 rebuild provenance (added the `grid.rs` path include needed by
-  the M236 `values.rs` grid shorthand expansion): 468,851 B, sha256
-  `214b1e0eab2d90e1e4071ca7d9cbd0f03768fc5d2f32d46b4d595a967b4713d6`;
-  previous M224 rebuild provenance (renumbered audit-ust1 gridTracks mask):
-  439,021 B, sha256
-  `06ac74b2382396ef203b8dd2a1e96e7469fe5c2c4b1459d973b0ee57eefbce64`;
-  previous M203 rework r1 provenance: 438,173 B, sha256
-  `f61d8671343d989ac9e5117ec23fa480231e994a95f1a302f3b5aea12f202bb9`.
+  produces the standalone
+  `target/wasm32-unknown-unknown/release/audit_anim_kernel.wasm`
+  (15 exports / 0 imports) deterministically for a given checkout path: two
+  fresh `CARGO_TARGET_DIR` builds from this worktree are byte-identical.
+  This is a local crate dev build target only: the standalone
+  `crates/audit-anim-kernel/dist/` directory is retired and not committed in
+  the repo. The unified runtime loads only
+  `crates/audit-core/dist/audit_core.wasm` (ABI 5, 321 functions + 1 memory =
+  322 exports, caps 0x7ffffffe), which links this crate with the `anim-v2`
+  feature enabled.
+- Historical ABI 1-4 core profile directories (`crates/audit-core/dist-v1`
+  through `dist-v5`) and the standalone per-crate dist artifacts are retired
+  and deleted; sizes and sha256 values recorded in earlier revisions of this
+  document (M203/M224/M244/M279/M295/M435/M307) are provenance only and no
+  longer describe files present in the repository.
 - Cross-checkout caveat: building the same source from a different absolute
   directory produces a different sha256 because (a) `audit-ust1` panic
   locations embed the absolute source path and (b) cargo's `-C metadata`
