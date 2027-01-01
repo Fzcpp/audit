@@ -2497,14 +2497,7 @@ function explicitBoxFieldsFromStyle(s) {
     ),
     // M871: explicit `::selection` declaration (selectionStyle record / CSS string);
     // the style's own `color`/`backgroundColor` fields never count here.
-    selectionStyle: (() => {
-      try {
-        return selectionStyleFromFields(s, normalizeColor4(s.color !== undefined ? s.color : s.textColor, DEFAULT_COLOR));
-      } catch (error) {
-        if (error instanceof ValueCoreAdapterError) throw error;
-        return null;
-      }
-    })(),
+    selectionStyle: explicitSelectionStyle(s),
     // M712: explicit style origin (all producer forms) wins over the box-extras token in the merge.
     transformOrigin: normalizeTransformOriginRecord(
       s.transformOrigin !== undefined ? s.transformOrigin
@@ -2512,6 +2505,90 @@ function explicitBoxFieldsFromStyle(s) {
           : (s.transform_origin !== undefined ? s.transform_origin : undefined)),
     ),
   };
+}
+
+const EMPTY_EXPLICIT_BOX_FIELDS = {
+  objectFit: null,
+  objectPositionRaw: null,
+  backdropBlur: 0,
+  clipPath: null,
+  resolvedClipPath: null,
+  clipBox: null,
+  filter: null,
+  backdropFilter: null,
+  fontVariantNumeric: null,
+  animation: null,
+  transition: null,
+  backgroundLayers: null,
+  backgroundClip: null,
+  textFillColor: null,
+  textStroke: null,
+  textOverflow: null,
+  textDecoration: null,
+  selectionStyle: null,
+  transformOrigin: null,
+};
+
+function normalizeNonNegativeSides4(value) {
+  if (typeof value === 'number') {
+    const v = Math.max(0, finiteOr(value, 0));
+    return [v, v, v, v];
+  }
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+    const len = value.length;
+    if (len >= 4) {
+      return [
+        Math.max(0, finiteOr(Number(value[0]), 0)),
+        Math.max(0, finiteOr(Number(value[1]), 0)),
+        Math.max(0, finiteOr(Number(value[2]), 0)),
+        Math.max(0, finiteOr(Number(value[3]), 0)),
+      ];
+    }
+    if (len === 2) {
+      const a = Math.max(0, finiteOr(Number(value[0]), 0));
+      const b = Math.max(0, finiteOr(Number(value[1]), 0));
+      return [a, b, a, b];
+    }
+    if (len === 1) {
+      const a = Math.max(0, finiteOr(Number(value[0]), 0));
+      return [a, a, a, a];
+    }
+  }
+  return [0, 0, 0, 0];
+}
+
+function textShadowRefOf(s, shadowRef, sideTables) {
+  let fields = [];
+  try {
+    fields = normalizeTextShadowLayers(
+      s.textShadowRef !== undefined ? s.textShadowRef
+        : (s.textShadow !== undefined ? s.textShadow : s.textShadows),
+    );
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
+    fields = [];
+  }
+  if (fields.length === 0) {
+    try {
+      const grouped = resolveSideRef(sideTables, 'shadow', shadowRef);
+      if (grouped && Array.isArray(grouped.textShadow)) {
+        fields = normalizeTextShadowLayers(grouped.textShadow);
+      }
+    } catch (error) {
+      if (error instanceof ValueCoreAdapterError) throw error;
+      // keep explicit fields ([]) — hostile side tables degrade to none
+    }
+  }
+  return fields;
+}
+
+function explicitSelectionStyle(s) {
+  try {
+    return selectionStyleFromFields(s, normalizeColor4(s.color !== undefined ? s.color : s.textColor, DEFAULT_COLOR));
+  } catch (error) {
+    if (error instanceof ValueCoreAdapterError) throw error;
+    return null;
+  }
 }
 
 function v2RecordWordsEqual(a, b) {
@@ -2559,11 +2636,11 @@ function mergeV2ClipGeometry(style, extras) {
 export function mergeV2HostExtrasFields(style, extras, words) {
   if (!style || typeof style !== 'object') return style;
   if (!extras || typeof extras !== 'object' || Array.isArray(extras)) return style;
-  const refId = (kind) => {
-    if (!words || typeof words.length !== 'number' || words.length < 128) return 0;
-    const idx = SIDE_TABLE_REF_WORD[kind];
-    return idx === undefined ? 0 : (words[idx] >>> 0);
-  };
+  const wordsOk = Boolean(words) && typeof words.length === 'number' && words.length >= 128;
+  const filterRef = wordsOk && SIDE_TABLE_REF_WORD.filters !== undefined ? (words[SIDE_TABLE_REF_WORD.filters] >>> 0) : 0;
+  const backdropRef = wordsOk && SIDE_TABLE_REF_WORD.backdropFilters !== undefined ? (words[SIDE_TABLE_REF_WORD.backdropFilters] >>> 0) : 0;
+  const textExtrasRef = wordsOk && SIDE_TABLE_REF_WORD.textExtras !== undefined ? (words[SIDE_TABLE_REF_WORD.textExtras] >>> 0) : 0;
+  const clipShapesRef = wordsOk && SIDE_TABLE_REF_WORD.clipShapes !== undefined ? (words[SIDE_TABLE_REF_WORD.clipShapes] >>> 0) : 0;
   if (style.textDecoration == null) {
     try {
       const fontSizeHint = Math.max(1, finiteOr(style.fontSize, 16));
@@ -2584,10 +2661,10 @@ export function mergeV2HostExtrasFields(style, extras, words) {
       // Keep the v2 default when extras selectionStyle cannot be normalized.
     }
   }
-  const needFilter = refId('filters') === 0 && (!Array.isArray(style.filter) || style.filter.length === 0);
-  const needBackdrop = refId('backdropFilters') === 0 && (!Array.isArray(style.backdropFilter) || style.backdropFilter.length === 0);
-  const needStroke = refId('textExtras') === 0 && (style.textStroke === null || style.textStroke === undefined);
-  const needClip = refId('clipShapes') === 0 && (style.clipPath === null || style.clipPath === undefined);
+  const needFilter = filterRef === 0 && (!Array.isArray(style.filter) || style.filter.length === 0);
+  const needBackdrop = backdropRef === 0 && (!Array.isArray(style.backdropFilter) || style.backdropFilter.length === 0);
+  const needStroke = textExtrasRef === 0 && (style.textStroke === null || style.textStroke === undefined);
+  const needClip = clipShapesRef === 0 && (style.clipPath === null || style.clipPath === undefined);
   if (needFilter || needBackdrop || needStroke || needClip) {
     let box = null;
     try {
@@ -2642,27 +2719,7 @@ export function normalizeStyle(raw, sideTables, extras, v2) {
     if (v2ctx) return mergeV2ClipGeometry(normalizeStyleRecordV2Only(v2ctx), extras);
     const base = defaultNormalizedStyle();
     if (extras === undefined || extras === null) return base;
-    const fields = mergeBoxExtrasFields({
-      objectFit: null,
-      objectPositionRaw: null,
-      backdropBlur: 0,
-      clipPath: null,
-      resolvedClipPath: null,
-      clipBox: null,
-      filter: null,
-      backdropFilter: null,
-      fontVariantNumeric: null,
-      animation: null,
-      transition: null,
-      backgroundLayers: null,
-      backgroundClip: null,
-      textFillColor: null,
-      textStroke: null,
-      textOverflow: null,
-      textDecoration: null,
-      selectionStyle: null,
-      transformOrigin: null,
-    }, extras);
+    const fields = mergeBoxExtrasFields(EMPTY_EXPLICIT_BOX_FIELDS, extras);
     return {
       ...base,
       ...fields,
@@ -2687,10 +2744,15 @@ export function normalizeStyle(raw, sideTables, extras, v2) {
     return mergeV2ClipGeometry(normalizeStyleRecordV2Only(v2ctx), extras);
   }
   const s = raw;
-  const borderWidths = normalizeSides4(
-    s.borderWidths !== undefined ? s.borderWidths : (s.borderWidth !== undefined ? s.borderWidth : [s.borderWidthTop, s.borderWidthRight, s.borderWidthBottom, s.borderWidthLeft]),
-    ZERO4,
-  ).map((v) => Math.max(0, v));
+  const borderWidths = normalizeNonNegativeSides4(
+    s.borderWidths !== undefined
+      ? s.borderWidths
+      : (s.borderWidth !== undefined
+        ? s.borderWidth
+        : (s.borderWidthTop === undefined && s.borderWidthRight === undefined && s.borderWidthBottom === undefined && s.borderWidthLeft === undefined
+          ? undefined
+          : [s.borderWidthTop, s.borderWidthRight, s.borderWidthBottom, s.borderWidthLeft])),
+  );
   const borderWidth = Math.max(borderWidths[0], borderWidths[1], borderWidths[2], borderWidths[3]);
   const borderStyle = s.borderStyle !== undefined
     ? enumFrom(s.borderStyle, BORDER_STYLE_BY_NAME, BORDER_STYLE.NONE)
@@ -2744,7 +2806,10 @@ export function normalizeStyle(raw, sideTables, extras, v2) {
     plainCss = formatFontFamilyList(plainList);
     plainName = plainList[0];
   }
-  return {
+  const ownRadiusRaw = radiusRawFromStyleFields(s);
+  const radiusRaw = ownRadiusRaw !== null ? ownRadiusRaw : radiusRawFromStyleFields(extras);
+  const textShadowRef = textShadowRefOf(s, shadowRef, sideTables);
+  const out = {
     bgColor: normalizeColor4(s.bgColor !== undefined ? s.bgColor : (s.backgroundColor !== undefined ? s.backgroundColor : s.background), [0, 0, 0, 0]),
     color: normalizeColor4(s.color !== undefined ? s.color : s.textColor, DEFAULT_COLOR),
     borderColor: normalizeColor4(s.borderColor, [0, 0, 0, 1]),
@@ -2756,10 +2821,7 @@ export function normalizeStyle(raw, sideTables, extras, v2) {
     // an explicit numeric/array `radius` wins over it (see
     // radiusRawFromStyleFields). Box extras supply it only when the style
     // itself does not declare one.
-    radiusRaw: (() => {
-      const own = radiusRawFromStyleFields(s);
-      return own !== null ? own : radiusRawFromStyleFields(extras);
-    })(),
+    radiusRaw,
     opacity: clamp01(finiteOr(s.opacity, 1)),
     zIndex: exactInt(s.zIndex, 0),
     display: enumFrom(s.display, DISPLAY_BY_NAME, DISPLAY.BLOCK),
@@ -2772,30 +2834,7 @@ export function normalizeStyle(raw, sideTables, extras, v2) {
     shadowRef,
     // M700: static text-shadow layers — explicit style fields win, then a
     // grouped shadow side-table entry; absent/empty both mean [].
-    textShadowRef: (() => {
-      let fields = [];
-      try {
-        fields = normalizeTextShadowLayers(
-          s.textShadowRef !== undefined ? s.textShadowRef
-            : (s.textShadow !== undefined ? s.textShadow : s.textShadows),
-        );
-      } catch (error) {
-        if (error instanceof ValueCoreAdapterError) throw error;
-        fields = [];
-      }
-      if (fields.length === 0) {
-        try {
-          const grouped = resolveSideRef(sideTables, 'shadow', shadowRef);
-          if (grouped && Array.isArray(grouped.textShadow)) {
-            fields = normalizeTextShadowLayers(grouped.textShadow);
-          }
-        } catch (error) {
-          if (error instanceof ValueCoreAdapterError) throw error;
-          // keep explicit fields ([]) — hostile side tables degrade to none
-        }
-      }
-      return fields;
-    })(),
+    textShadowRef,
     gradRef: gradRef,
     backgroundLayers: boxFields.backgroundLayers,
     textGradient: boxFields.textGradient,
@@ -2830,37 +2869,42 @@ export function normalizeStyle(raw, sideTables, extras, v2) {
     textDecoration: boxFields.textDecoration,
     selectionStyle: boxFields.selectionStyle,
     transformOrigin: boxFields.transformOrigin,
-    paddingWidths: normalizeSides4(
-      s.paddingWidths !== undefined ? s.paddingWidths
-        : (s.padding !== undefined ? s.padding : [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft]),
-      ZERO4,
-    ).map((v) => Math.max(0, v)),
+    paddingWidths: normalizeNonNegativeSides4(
+      s.paddingWidths !== undefined
+        ? s.paddingWidths
+        : (s.padding !== undefined
+          ? s.padding
+          : (s.paddingTop === undefined && s.paddingRight === undefined && s.paddingBottom === undefined && s.paddingLeft === undefined
+            ? undefined
+            : [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft])),
+    ),
     whiteSpace: boxFields.whiteSpace !== null ? boxFields.whiteSpace : enumKeyName(s.whiteSpace, WHITE_SPACE, 'normal'),
     wordBreak: boxFields.wordBreak !== null ? boxFields.wordBreak : 'normal',
     overflowWrap: boxFields.overflowWrap !== null ? boxFields.overflowWrap : 'normal',
     textAlign: enumKeyName(s.textAlign, TEXT_ALIGN, 'left'),
     textTransform: enumKeyName(s.textTransform, TEXT_TRANSFORM, 'none'),
-    ...((s.animationPlayState !== undefined || s['animation-play-state'] !== undefined)
-      ? { animationPlayState: s.animationPlayState !== undefined ? s.animationPlayState : s['animation-play-state'] }
-      : {}),
-    ...((s.animations !== undefined || (s.animationStyle && s.animationStyle.animations !== undefined))
-      ? { animations: s.animations !== undefined ? s.animations : s.animationStyle.animations }
-      : {}),
-    ...((s.transitions !== undefined || (s.transitionStyle && s.transitionStyle.transitions !== undefined))
-      ? { transitions: s.transitions !== undefined ? s.transitions : s.transitionStyle.transitions }
-      : {}),
-    // M747: carry a plain-style creation instant through normalization so the
-    // runtime pause tracker can read it off the normalized (effective) style.
-    ...((typeof s.animationCreatedAtMs === 'number' || typeof s.animationCreatedAtMs === 'string')
-      ? { animationCreatedAtMs: s.animationCreatedAtMs }
-      : {}),
-    ...((typeof s.createdAtMs === 'number' || typeof s.createdAtMs === 'string')
-      ? { createdAtMs: s.createdAtMs }
-      : {}),
-    ...((typeof s.animationStartAtMs === 'number' || typeof s.animationStartAtMs === 'string')
-      ? { animationStartAtMs: s.animationStartAtMs }
-      : {}),
   };
+  if (s.animationPlayState !== undefined || s['animation-play-state'] !== undefined) {
+    out.animationPlayState = s.animationPlayState !== undefined ? s.animationPlayState : s['animation-play-state'];
+  }
+  if (s.animations !== undefined || (s.animationStyle && s.animationStyle.animations !== undefined)) {
+    out.animations = s.animations !== undefined ? s.animations : s.animationStyle.animations;
+  }
+  if (s.transitions !== undefined || (s.transitionStyle && s.transitionStyle.transitions !== undefined)) {
+    out.transitions = s.transitions !== undefined ? s.transitions : s.transitionStyle.transitions;
+  }
+  // M747: carry a plain-style creation instant through normalization so the
+  // runtime pause tracker can read it off the normalized (effective) style.
+  if (typeof s.animationCreatedAtMs === 'number' || typeof s.animationCreatedAtMs === 'string') {
+    out.animationCreatedAtMs = s.animationCreatedAtMs;
+  }
+  if (typeof s.createdAtMs === 'number' || typeof s.createdAtMs === 'string') {
+    out.createdAtMs = s.createdAtMs;
+  }
+  if (typeof s.animationStartAtMs === 'number' || typeof s.animationStartAtMs === 'string') {
+    out.animationStartAtMs = s.animationStartAtMs;
+  }
+  return out;
 }
 
 /** Pure: normalize a viewport descriptor; scroll offsets default to 0 and are subtracted from layout coords. */
