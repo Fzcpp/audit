@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+import { loadCoreWasmAsync } from '../../src/air-kernel-core/core-loader.mjs';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { VirtualDocument } from '../../src/air-vnode/document.mjs';
@@ -199,4 +203,45 @@ test('untrackable mock documents without dirty tracking fall back to uncached lo
   nodes.length = 0;
   assert.equal(findMainCanvas(doc, {}), null, 'mock doc without tracking reflects removal immediately');
   assert.ok(doc.querySelectorAllCalls > 0 || nodes.length === 0);
+});
+
+test('listCanvasElements bypasses VQ1 query kernel encoding and matches selector order/content', async () => {
+  const wasmPath = fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
+  const core = await loadCoreWasmAsync({ bytes: readFileSync(wasmPath) });
+
+  const doc = buildDocumentFromHtml(
+    '<!doctype html><html><body><div id="app"><canvas id="c0"></canvas><template><canvas id="in-tpl"></canvas></template></div></body></html>',
+  );
+  const app = doc.getElementById('app');
+  const frag = doc.createDocumentFragment();
+  for (let i = 0; i < 3000; i += 1) {
+    const row = makeElement(doc, 'div');
+    row.appendChild(makeElement(doc, 'span'));
+    frag.appendChild(row);
+  }
+  app.appendChild(frag);
+  doc.flushDirtyBatch({ notify: true });
+
+  // Bind the real unified-core selector-query adapter (used by boot in production).
+  doc.setQueryCoreProvider(() => core);
+  try {
+    const oracle = doc.querySelectorAll('canvas');
+    const listed = listCanvasElements(doc);
+    assert.deepEqual(listed.map((n) => n.id), Array.from(oracle).map((n) => n.id), 'matches selector order and membership');
+    assert.deepEqual(listed.map((n) => n.id), ['c0'], 'template content canvas stays excluded');
+
+    const counter = instrumentQueries(doc);
+    const found = findMainCanvas(doc, {});
+    assert.equal(found, listed[0]);
+    for (let i = 0; i < 20; i += 1) assert.equal(findMainCanvas(doc, {}), found);
+    assert.equal(counter.qsaCount, 0, 'no querySelectorAll calls after binding kernel adapter');
+
+    const c1 = makeElement(doc, 'canvas', 'c1');
+    app.insertBefore(c1, found);
+    assert.equal(findMainCanvas(doc, {}), c1, 'inserted earlier canvas invalidates cached main canvas even with kernel adapter');
+    assert.deepEqual(listCanvasElements(doc).map((n) => n.id), ['c1', 'c0']);
+  } finally {
+    doc.setQueryCoreProvider(null);
+    if (core && typeof core.dispose === 'function') core.dispose();
+  }
 });
