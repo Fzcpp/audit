@@ -4,7 +4,35 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import * as air from '../../src/air-webhost/index.mjs';
+import * as webhostHost from '../../src/air-webhost/host.mjs';
+import * as webhostComputedStyle from '../../src/air-webhost/computed-style.mjs';
+import * as webhostUrl from '../../src/air-webhost/url.mjs';
+import * as webhostLocation from '../../src/air-webhost/location.mjs';
+import * as webhostHistory from '../../src/air-webhost/history.mjs';
+import * as webhostStorage from '../../src/air-webhost/storage.mjs';
+import * as webhostMedia from '../../src/air-webhost/media.mjs';
+import * as webhostResizeObserver from '../../src/air-webhost/resize-observer.mjs';
+import * as webhostTimers from '../../src/air-webhost/timers.mjs';
+import * as webhostConsole from '../../src/air-webhost/console.mjs';
+import * as webhostEvents from '../../src/air-webhost/events.mjs';
+import * as webhostScripts from '../../src/air-webhost/scripts.mjs';
+import * as webhostModules from '../../src/air-webhost/modules.mjs';
+
+const air = Object.freeze({
+  ...webhostHost,
+  ...webhostComputedStyle,
+  ...webhostUrl,
+  ...webhostLocation,
+  ...webhostHistory,
+  ...webhostStorage,
+  ...webhostMedia,
+  ...webhostResizeObserver,
+  ...webhostTimers,
+  ...webhostConsole,
+  ...webhostEvents,
+  ...webhostScripts,
+  ...webhostModules,
+});
 
 const here = dirname(fileURLToPath(import.meta.url));
 const srcDir = resolve(here, '../../src/air-webhost');
@@ -15,7 +43,6 @@ const expectedSrcFiles = [
   'events.mjs',
   'history.mjs',
   'host.mjs',
-  'index.mjs',
   'location.mjs',
   'media.mjs',
   'modules.mjs',

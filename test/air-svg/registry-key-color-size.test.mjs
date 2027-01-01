@@ -27,7 +27,7 @@ import { fileURLToPath } from 'node:url';
 import {
   createSvgResourceRegistry,
   SvgRegistryError,
-} from '../../src/air-svg/index.mjs';
+} from '../../src/air-svg/registry.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {
   createInlineCoreAdapter,

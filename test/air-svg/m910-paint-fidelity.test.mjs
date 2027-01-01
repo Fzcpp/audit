@@ -5,7 +5,7 @@ import {
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
-import { svgViewportTransform, svgNestedViewportSize, svgIntrinsicSizeOf, svgAspectRatioOf, svgCssWidthPxOf } from '../../src/air-svg/index.mjs';
+import { svgViewportTransform, svgNestedViewportSize, svgIntrinsicSizeOf, svgAspectRatioOf, svgCssWidthPxOf } from '../../src/air-svg/svg-query.mjs';
 import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 

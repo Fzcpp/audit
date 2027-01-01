@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createResizeObserverService } from '../../src/air-webhost/resize-observer.mjs';
-import * as airWebHost from '../../src/air-webhost/index.mjs';
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
+import * as airWebHost from '../../src/air-webhost/resize-observer.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 
 // M1340 runtime checks for the virtual ResizeObserver (src/air-webhost/
@@ -15,8 +16,6 @@ import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 //   - unobserve(el) stops that element only and disconnect() clears all targets;
 //   - a callback that changes ANOTHER observed element gets one bounded
 //     follow-up delivery on a microtask without unbounded synchronous recursion.
-
-const { createAirWebHost } = airWebHost;
 
 async function flushMicrotasks() {
   await Promise.resolve();

@@ -15,7 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createWxAirBoot } from '../../src/platform/wx/wx-air-boot.mjs';
-import { getConfiguredSvgCore } from '../../src/air-svg/index.mjs';
+import { getConfiguredSvgCore } from '../../src/air-svg/svg-core-adapter.mjs';
 import { QUERY_CORE_ADAPTER_ERROR, QueryCoreAdapterError } from '../../src/air-vnode/query-core-adapter.mjs';
 import { createMockGL2, buildTestTtf } from '../air-assembly/helpers.mjs';
 import { bakeFontAsset } from '../../tools/font-asset-bake/bake-font-asset.mjs';

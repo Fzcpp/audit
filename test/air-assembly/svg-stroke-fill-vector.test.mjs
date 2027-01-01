@@ -9,7 +9,9 @@ import {
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
-import { serializeSvgNode, svgViewportTransform, configureSvgCore, clearConfiguredSvgCore } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
+import { svgViewportTransform } from '../../src/air-svg/svg-query.mjs';
+import { configureSvgCore, clearConfiguredSvgCore } from '../../src/air-svg/svg-core-adapter.mjs';
 import {
   normalizeSvgOptions, createAssemblySvgResources, SVG_PAGE_BASE,
 } from '../../src/air-assembly/svg-resources.mjs';

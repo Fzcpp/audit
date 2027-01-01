@@ -1,6 +1,7 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSvgRasterCache, createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
+import { createSvgRasterCache } from '../../src/air-svg/raster-cache.mjs';
+import { createSvgResourceRegistry } from '../../src/air-svg/registry.mjs';
 import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
 import { createInlineCoreAdapter, getInlineCoreAdapterProvider, setInlineCoreAdapterProvider } from '../../src/air-vnode/inline-core-adapter.mjs';
 import { parseSvg, makeDoc, deferred, fakeDecoder, svgCore } from './helpers.mjs';
@@ -441,14 +442,15 @@ test('M600: relative authored sizes are preserved by serializer and raster falls
   assert.equal(scaled.height, 24);
 });
 
-test('M600: index re-exports registry factory, error and signature helpers', async () => {
-  const idx = await import('../../src/air-svg/index.mjs');
-  assert.equal(typeof idx.createSvgResourceRegistry, 'function');
-  assert.equal(typeof idx.SvgRegistryError, 'function');
-  assert.equal(typeof idx.rootEffectiveColor, 'function');
-  assert.equal(typeof idx.resolvedStyleSignature, 'function');
+test('M600: concrete svg modules export registry factory, error and signature helpers', async () => {
+  const registry = await import('../../src/air-svg/registry.mjs');
+  const query = await import('../../src/air-svg/svg-query.mjs');
+  assert.equal(typeof registry.createSvgResourceRegistry, 'function');
+  assert.equal(typeof registry.SvgRegistryError, 'function');
+  assert.equal(typeof query.rootEffectiveColor, 'function');
+  assert.equal(typeof query.resolvedStyleSignature, 'function');
   const direct = await import('../../src/air-svg/registry.mjs');
-  assert.equal(idx.createSvgResourceRegistry, direct.createSvgResourceRegistry);
-  assert.equal(idx.SvgRegistryError, direct.SvgRegistryError);
-  assert.equal(idx.rootEffectiveColor.length >= 1, true);
+  assert.equal(registry.createSvgResourceRegistry, direct.createSvgResourceRegistry);
+  assert.equal(registry.SvgRegistryError, direct.SvgRegistryError);
+  assert.equal(query.rootEffectiveColor.length >= 1, true);
 });

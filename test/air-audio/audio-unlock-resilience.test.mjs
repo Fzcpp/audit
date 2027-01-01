@@ -1,11 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  createAudioShim,
-  AudioContextShim,
-  HTMLAudioElementShim,
-  AIR_AUDIO_ERROR_CODES as CODES,
-} from '../../src/air-audio/index.mjs';
+import { createAudioShim } from '../../src/air-audio/shim.mjs';
+import { AudioContextShim, HTMLAudioElementShim } from '../../src/air-audio/audio.mjs';
+import { AIR_AUDIO_ERROR_CODES as CODES } from '../../src/air-audio/errors.mjs';
 
 function notAllowedError(message = 'play() failed because the user did not interact with the document first') {
   const err = new Error(message);

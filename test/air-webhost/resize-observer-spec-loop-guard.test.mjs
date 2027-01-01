@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createResizeObserverService } from '../../src/air-webhost/index.mjs';
+import { createResizeObserverService } from '../../src/air-webhost/resize-observer.mjs';
 
 // M1011 loop-guard / lifecycle hardening for the virtual ResizeObserver:
 // a callback that resizes its own target and re-enters checkSizes must not

@@ -1,12 +1,12 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { createSvgResourceRegistry } from '../../src/air-svg/registry.mjs';
+import { createSvgRasterCache } from '../../src/air-svg/raster-cache.mjs';
 import {
-  createSvgResourceRegistry,
-  createSvgRasterCache,
   svgIntrinsicSizeOf,
   svgAspectRatioOf,
   svgCssWidthPxOf,
-} from '../../src/air-svg/index.mjs';
+} from '../../src/air-svg/svg-query.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
   getInlineCoreAdapterProvider,

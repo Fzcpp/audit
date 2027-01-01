@@ -17,7 +17,7 @@ function listMjs(dir) {
 
 test('air-svg runtime source has zero node: imports, DOM globals, eval/new Function or drive paths, and LF endings', () => {
   const files = listMjs(srcDir);
-  assert.ok(files.length >= 3, 'expected serialize, raster-cache and index modules');
+  assert.ok(files.length >= 3, 'expected svg-query, raster-cache and registry modules');
 
   for (const file of files) {
     const raw = readFileSync(file, 'utf8');
@@ -56,10 +56,12 @@ test('air-svg test files avoid third-party top-level imports, eval literals and 
   }
 });
 
-test('index.mjs exports the serializer, data-url helper and cache factory with zero import side effects', async () => {
-  const mod = await import('../../src/air-svg/index.mjs');
-  assert.equal(typeof mod.serializeSvgNode, 'function');
-  assert.equal(typeof mod.svgToDataUrl, 'function');
-  assert.equal(typeof mod.createSvgRasterCache, 'function');
-  assert.equal(typeof mod.SvgRasterError, 'function');
+test('concrete air-svg modules export the serializer, data-url helper and cache factory with zero import side effects', async () => {
+  const serializeMod = await import('../../src/air-svg/svg-serialize.mjs');
+  const queryMod = await import('../../src/air-svg/svg-query.mjs');
+  const rasterMod = await import('../../src/air-svg/raster-cache.mjs');
+  assert.equal(typeof serializeMod.serializeSvgNode, 'function');
+  assert.equal(typeof queryMod.svgToDataUrl, 'function');
+  assert.equal(typeof rasterMod.createSvgRasterCache, 'function');
+  assert.equal(typeof rasterMod.SvgRasterError, 'function');
 });

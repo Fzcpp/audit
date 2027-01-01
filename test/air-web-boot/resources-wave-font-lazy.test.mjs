@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 
-import { createAirWebHost } from '../../src/air-webhost/index.mjs';
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 
 import {
   DEFAULT_RESOURCE_CONCURRENCY,

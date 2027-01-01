@@ -19,7 +19,7 @@ import {
   clearConfiguredSvgCore,
   configureSvgCore,
   getConfiguredSvgCore,
-} from '../../src/air-svg/index.mjs';
+} from '../../src/air-svg/svg-core-adapter.mjs';
 import { createAnimKernelAdapter } from '../../src/air-runtime/anim-kernel-adapter.mjs';
 import {
   getAnimKernelAdapter,

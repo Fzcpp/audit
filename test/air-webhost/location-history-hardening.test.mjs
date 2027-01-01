@@ -1,11 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  createAirWebHost,
-  createHistory,
-  createLocation,
-} from '../../src/air-webhost/index.mjs';
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
+import { createHistory } from '../../src/air-webhost/history.mjs';
+import { createLocation } from '../../src/air-webhost/location.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 
 const BASE = 'https://example.com/app/index.html?a=1#top';

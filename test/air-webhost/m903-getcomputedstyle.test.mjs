@@ -3,10 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import {
-  createAirWebHost,
-  createComputedStyleService,
-} from '../../src/air-webhost/index.mjs';
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
+import { createComputedStyleService } from '../../src/air-webhost/computed-style.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 import {
   createInlineCoreAdapter,

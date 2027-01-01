@@ -5,10 +5,10 @@ import {
   defaultBaseHref,
   parseUrl,
   resolveUrl,
-  createLocation,
-  createMemoryStorage,
   VURLSearchParams,
-} from '../../src/air-webhost/index.mjs';
+} from '../../src/air-webhost/url.mjs';
+import { createLocation } from '../../src/air-webhost/location.mjs';
+import { createMemoryStorage } from '../../src/air-webhost/storage.mjs';
 
 test('parseUrl extracts protocol/host/path/search/hash/origin and defaults root path', () => {
   const parsed = parseUrl('https://example.com:8443/app/index.html?x=1&y=2#section');

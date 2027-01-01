@@ -5,7 +5,7 @@ import {
   createMemoryStorage,
   resolveLocalStorage,
   resolveSessionStorage,
-} from '../../src/air-webhost/index.mjs';
+} from '../../src/air-webhost/storage.mjs';
 
 test('getItem of a missing key returns strict null, never undefined', () => {
   const storage = createMemoryStorage();

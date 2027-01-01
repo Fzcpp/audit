@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
-import { configureSvgCore } from '../../src/air-svg/index.mjs';
+import { configureSvgCore } from '../../src/air-svg/svg-core-adapter.mjs';
 
 // Production `serializeSvgNode` / raster cache / registry route through the
 // unified core `air_svg_*` namespace. Tests load the committed ABI v5 core

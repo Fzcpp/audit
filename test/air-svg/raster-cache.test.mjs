@@ -1,6 +1,6 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSvgRasterCache, SvgRasterError } from '../../src/air-svg/index.mjs';
+import { createSvgRasterCache, SvgRasterError } from '../../src/air-svg/raster-cache.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import {
   getInlineCoreAdapterProvider,

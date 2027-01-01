@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirWebHost, createResizeObserverService } from '../../src/air-webhost/index.mjs';
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
+import { createResizeObserverService } from '../../src/air-webhost/resize-observer.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';

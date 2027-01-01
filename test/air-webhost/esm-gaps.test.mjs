@@ -2,10 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 
-import {
-  createAirWebHost,
-  transformModuleSource,
-} from '../../src/air-webhost/index.mjs';
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
+import { transformModuleSource } from '../../src/air-webhost/modules.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 
 const BASE = 'https://example.com/app/index.html';

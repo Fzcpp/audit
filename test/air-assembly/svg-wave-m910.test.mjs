@@ -2,7 +2,9 @@ import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import { serializeSvgNode, svgViewportTransform, configureSvgCore, clearConfiguredSvgCore } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/svg-serialize.mjs';
+import { svgViewportTransform } from '../../src/air-svg/svg-query.mjs';
+import { configureSvgCore, clearConfiguredSvgCore } from '../../src/air-svg/svg-core-adapter.mjs';
 import {
   normalizeSvgOptions, createAssemblySvgResources, SVG_PAGE_BASE,
 } from '../../src/air-assembly/svg-resources.mjs';

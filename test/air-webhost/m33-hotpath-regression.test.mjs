@@ -23,7 +23,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { createMemoryStorage, createAirWebHost, createComputedStyleService } from '../../src/air-webhost/index.mjs';
+import { createMemoryStorage } from '../../src/air-webhost/storage.mjs';
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
+import { createComputedStyleService } from '../../src/air-webhost/computed-style.mjs';
 import { formatConsoleArgs } from '../../src/air-webhost/console.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {

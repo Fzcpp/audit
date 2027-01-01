@@ -18,7 +18,7 @@ import {
   sanitizeSteps,
   STEP_EVAL_WRAPPER_EXPRESSION,
 } from '../../tools/air-sample-runner/run-sample.mjs';
-import { createAirWebHost } from '../../src/air-webhost/index.mjs';
+import { createAirWebHost } from '../../src/air-webhost/host.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';

@@ -30,7 +30,7 @@ function stripCommentsAndStrings(text) {
 
 test('air-audio src modules have zero node: imports, bare DOM globals, eval/new Function, drive paths, and use LF', () => {
   const files = listMjs(srcDir);
-  assert.ok(files.length >= 3, 'expected index, audio and errors modules');
+  assert.ok(files.length >= 3, 'expected shim, audio and errors modules');
 
   const forbiddenPatterns = [
     /(?:from|import)\s*['"]node:/,
@@ -94,13 +94,14 @@ test('air-audio test files have LF endings, no eval or drive paths', () => {
   }
 });
 
-test('index.mjs exports createAudioShim and error codes with zero side effects', async () => {
-  const mod = await import(pathToFileURL(join(srcDir, 'index.mjs')).href);
+test('shim.mjs exports createAudioShim and errors.mjs exports error codes with zero side effects', async () => {
+  const mod = await import(pathToFileURL(join(srcDir, 'shim.mjs')).href);
+  const errors = await import(pathToFileURL(join(srcDir, 'errors.mjs')).href);
   assert.equal(typeof mod.createAudioShim, 'function');
-  assert.equal(typeof mod.default, 'function');
-  assert.equal(typeof mod.AIR_AUDIO_ERROR_CODES, 'object');
-  assert.ok(Object.isFrozen(mod.AIR_AUDIO_ERROR_CODES));
-  assert.equal(mod.AIR_AUDIO_ERROR_CODES.INVALID_ARGUMENT, 'ERR_AIR_AUDIO_INVALID_ARGUMENT');
+  assert.equal(mod.default, mod.createAudioShim);
+  assert.equal(typeof errors.AIR_AUDIO_ERROR_CODES, 'object');
+  assert.ok(Object.isFrozen(errors.AIR_AUDIO_ERROR_CODES));
+  assert.equal(errors.AIR_AUDIO_ERROR_CODES.INVALID_ARGUMENT, 'ERR_AIR_AUDIO_INVALID_ARGUMENT');
   const shim = mod.createAudioShim();
   assert.equal(typeof shim.AudioContext, 'function');
   const ctx = new shim.AudioContext();

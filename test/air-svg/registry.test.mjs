@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import {
   createSvgResourceRegistry,
   SvgRegistryError,
-} from '../../src/air-svg/index.mjs';
+} from '../../src/air-svg/registry.mjs';
 import { createKernelTestHarness } from '../air-style/helpers/kernel-test-harness.mjs';
 import { parseSvg, makeDoc, deferred, fakeDecoder } from './helpers.mjs';
 import {
