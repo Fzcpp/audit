@@ -52,6 +52,29 @@ function buildWithBackdropPass(html, setup) {
     compositeCtxs.push(ctx);
     return originalComposite.call(pass, ctx);
   };
+  // Backdrop frames draw in segments (pre-backdrop / backdrop composite / post-backdrop)
+  // and every segment re-uploads its instances at instance-buffer offset 0, so the live
+  // buffer seen after the frame only holds the last segment. Snapshot the bound attrib
+  // buffers at each instanced draw so decodeDrawInstances reads what that draw submitted.
+  const originalDrawInstanced = gl.drawArraysInstanced;
+  gl.drawArraysInstanced = function drawWithBufferSnapshot(...args) {
+    const result = originalDrawInstanced.apply(this, args);
+    const record = gl.state.draws[gl.state.draws.length - 1];
+    if (record && record.type === 'drawArraysInstanced' && Array.isArray(record.vaoAttribs)) {
+      const snapshots = new Map();
+      record.vaoAttribs = record.vaoAttribs.map((attrib) => {
+        const buffer = attrib.buffer;
+        if (!buffer || !buffer.bytes) return attrib;
+        let snapshot = snapshots.get(buffer);
+        if (!snapshot) {
+          snapshot = { ...buffer, bytes: buffer.bytes.slice() };
+          snapshots.set(buffer, snapshot);
+        }
+        return { ...attrib, buffer: snapshot };
+      });
+    }
+    return result;
+  };
   const handle = createAir1RuntimeAssembly({
     platform,
     shaperWasmBytes: WASM,

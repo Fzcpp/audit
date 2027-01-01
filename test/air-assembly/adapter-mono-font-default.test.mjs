@@ -15,7 +15,7 @@ import {
   parseArgs,
   resolveDefaultMonospaceFallback,
 } from '../../tools/browser-adapter/build-game-adapter.mjs';
-import { decodeFontAsset } from '../../tools/font-asset-bake/font-asset-format.mjs';
+import { decodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { createAssemblyFontEngine } from '../../src/air-assembly/font-engine.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
