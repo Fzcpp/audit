@@ -62,10 +62,11 @@ function buildWalkEntry(root) {
   const ranks = new Map();
   let rank = 0;
   const stack = [root];
+  let top = 1;
   let guard = 0;
-  while (stack.length > 0 && guard < WALK_GUARD_LIMIT) {
+  while (top > 0 && guard < WALK_GUARD_LIMIT) {
     guard += 1;
-    const node = stack.pop();
+    const node = stack[--top];
     if (!node || typeof node !== 'object') continue;
     order.push(node);
     const id = nodeIdOf(node);
@@ -82,7 +83,7 @@ function buildWalkEntry(root) {
     }
     const kidCount = kids.length;
     kidsSnapshots.push(kidCount > 0 ? kids.slice() : null);
-    for (let i = kidCount - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    for (let i = kidCount - 1; i >= 0; i -= 1) stack[top++] = kids[i];
   }
   walkOrderStats.builds += 1;
   return { order, kidsRefs, kidsSnapshots, ranks };
@@ -97,12 +98,13 @@ function walkEntryMatches(entry) {
     const node = order[i];
     if (node === null || typeof node !== 'object') return false;
     const expected = kidsRefs[i];
+    const rawKids = node.childNodes;
     if (expected === null) {
-      if (Array.isArray(node.childNodes)) return false;
+      if (Array.isArray(rawKids)) return false;
       continue;
     }
-    const kids = node.childNodes;
-    if (kids !== expected) return false;
+    if (rawKids !== expected) return false;
+    const kids = rawKids;
     const snapshot = kidsSnapshots[i];
     if (snapshot === null) {
       if (kids.length !== 0) return false;

@@ -6210,11 +6210,6 @@ function snapshotStageTreeInputs(root, input, rowOf) {
   return { visited, rowMap, elemRows, elemRects };
 }
 
-function readFiniteU32Word(raw, idx) {
-  const n = Number(raw[idx]);
-  return Number.isFinite(n) ? (n >>> 0) : -1;
-}
-
 function matchRowOfTripleInline(rowOf, node, prevTriple) {
   for (let p = 0; p < 3; p += 1) {
     let value;
@@ -6235,7 +6230,8 @@ function matchRowOfTripleInline(rowOf, node, prevTriple) {
     const prevRow = prevTriple === null || prevTriple === undefined ? null : prevTriple[p];
     if (prevRow === null) return false;
     for (let w = 0; w < STYLE_STRIDE_U32; w += 1) {
-      if (readFiniteU32Word(raw, w) !== prevRow[w]) return false;
+      const n = Number(raw[w]);
+      if ((Number.isFinite(n) ? (n >>> 0) : -1) !== prevRow[w]) return false;
     }
   }
   return true;
@@ -6243,21 +6239,28 @@ function matchRowOfTripleInline(rowOf, node, prevTriple) {
 
 function matchStageTreeInputs(root, input, rowOf, snap) {
   const stack = [root];
+  let top = 1;
   let guard = 0;
   let vIdx = 0;
   let elemIdx = 0;
   const wordStride = STYLE_STRIDE_U32;
-  while (stack.length > 0) {
-    const node = stack.pop();
+  const snapVisited = snap.visited;
+  const snapVisitedLength = snapVisited.length;
+  const snapRowMap = snap.rowMap;
+  const snapElemRows = snap.elemRows;
+  const snapElemRects = snap.elemRects;
+  const snapElemRectsLength = snapElemRects.length;
+  while (top > 0) {
+    const node = stack[--top];
     if (!isObjectLike(node)) continue;
     guard += 1;
-    if (guard > 200000 || vIdx >= snap.visited.length) return false;
-    if (snap.visited[vIdx] !== node) return false;
+    if (guard > 200000 || vIdx >= snapVisitedLength) return false;
+    if (snapVisited[vIdx] !== node) return false;
     vIdx += 1;
     if (rowOf !== null) {
-      if (!matchRowOfTripleInline(rowOf, node, snap.rowMap.get(node))) return false;
+      if (!matchRowOfTripleInline(rowOf, node, snapRowMap.get(node))) return false;
     } else {
-      const prevT = snap.rowMap.get(node);
+      const prevT = snapRowMap.get(node);
       if (prevT !== null && prevT !== undefined) return false;
     }
     const isElem = node.nodeType === 1 || typeof node.nodeType !== 'number';
@@ -6266,31 +6269,68 @@ function matchStageTreeInputs(root, input, rowOf, snap) {
       const rawRow = input.styleRecordV2Of(node, null);
       if (rawRow === null || rawRow === undefined || typeof rawRow !== 'object' || rawRow.length < wordStride) return false;
       for (let w = 0; w < wordStride; w += 1) {
-        if (readFiniteU32Word(rawRow, w) !== snap.elemRows[baseW + w]) return false;
+        const n = Number(rawRow[w]);
+        if ((Number.isFinite(n) ? (n >>> 0) : -1) !== snapElemRows[baseW + w]) return false;
       }
       let rawLayout = null;
       try { rawLayout = input.layoutOf(node); } catch (_layoutErr) { rawLayout = null; }
       const baseR = elemIdx * 5;
-      if (rawLayout === null || rawLayout === undefined || typeof rawLayout !== 'object') {
-        if (snap.elemRects[baseR] !== 0) return false;
-      } else if (!Array.isArray(rawLayout)) {
-        const lx = Number(rawLayout.x);
-        const ly = Number(rawLayout.y);
-        const rw = rawLayout.w !== undefined ? rawLayout.w : rawLayout.width;
-        const rh = rawLayout.h !== undefined ? rawLayout.h : rawLayout.height;
-        const lw = Number(rw);
-        const lh = Number(rh);
-        if (snap.elemRects[baseR] !== 1 || snap.elemRects[baseR + 1] !== lx || snap.elemRects[baseR + 2] !== ly
-          || snap.elemRects[baseR + 3] !== lw || snap.elemRects[baseR + 4] !== lh) {
-          return false;
+      let rectMatched = false;
+      if (rawLayout !== null && typeof rawLayout === 'object') {
+        if (Array.isArray(rawLayout)) {
+          if (rawLayout.length >= 4) {
+            const lx = Number(rawLayout[0]);
+            const ly = Number(rawLayout[1]);
+            const lw = Number(rawLayout[2]);
+            const lh = Number(rawLayout[3]);
+            if (Number.isFinite(lx) && Number.isFinite(ly) && Number.isFinite(lw) && Number.isFinite(lh)) {
+              rectMatched = true;
+              if (snapElemRects[baseR] !== 1 || snapElemRects[baseR + 1] !== lx
+                || snapElemRects[baseR + 2] !== ly || snapElemRects[baseR + 3] !== lw
+                || snapElemRects[baseR + 4] !== lh) {
+                return false;
+              }
+            }
+          }
+        } else if (!ArrayBuffer.isView(rawLayout)) {
+          const rx = rawLayout.x;
+          const ry = rawLayout.y;
+          if (typeof rx === 'number' && typeof ry === 'number' && Number.isFinite(rx) && Number.isFinite(ry)) {
+            const rwField = rawLayout.width;
+            const rhField = rawLayout.height;
+            if (rwField !== undefined && rhField !== undefined) {
+              if (typeof rwField === 'number' && typeof rhField === 'number'
+                && Number.isFinite(rwField) && Number.isFinite(rhField)) {
+                rectMatched = true;
+                if (snapElemRects[baseR] !== 1 || snapElemRects[baseR + 1] !== rx
+                  || snapElemRects[baseR + 2] !== ry || snapElemRects[baseR + 3] !== rwField
+                  || snapElemRects[baseR + 4] !== rhField) {
+                  return false;
+                }
+              }
+            } else if (rwField === undefined && rhField === undefined) {
+              const wField = rawLayout.w;
+              const hField = rawLayout.h;
+              if (typeof wField === 'number' && typeof hField === 'number'
+                && Number.isFinite(wField) && Number.isFinite(hField)) {
+                rectMatched = true;
+                if (snapElemRects[baseR] !== 1 || snapElemRects[baseR + 1] !== rx
+                  || snapElemRects[baseR + 2] !== ry || snapElemRects[baseR + 3] !== wField
+                  || snapElemRects[baseR + 4] !== hField) {
+                  return false;
+                }
+              }
+            }
+          }
         }
-      } else {
+      }
+      if (!rectMatched) {
         const rect = normalizeRect(rawLayout);
         if (rect === null || rect === undefined) {
-          if (snap.elemRects[baseR] !== 0) return false;
-        } else if (snap.elemRects[baseR] !== 1 || snap.elemRects[baseR + 1] !== rect.x
-          || snap.elemRects[baseR + 2] !== rect.y || snap.elemRects[baseR + 3] !== rect.w
-          || snap.elemRects[baseR + 4] !== rect.h) {
+          if (snapElemRects[baseR] !== 0) return false;
+        } else if (snapElemRects[baseR] !== 1 || snapElemRects[baseR + 1] !== rect.x
+          || snapElemRects[baseR + 2] !== rect.y || snapElemRects[baseR + 3] !== rect.w
+          || snapElemRects[baseR + 4] !== rect.h) {
           return false;
         }
       }
@@ -6298,10 +6338,10 @@ function matchStageTreeInputs(root, input, rowOf, snap) {
     }
     const kids = node.childNodes;
     if (kids && typeof kids.length === 'number') {
-      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+      for (let i = kids.length - 1; i >= 0; i -= 1) stack[top++] = kids[i];
     }
   }
-  return vIdx === snap.visited.length && elemIdx * 5 === snap.elemRects.length;
+  return vIdx === snapVisitedLength && elemIdx * 5 === snapElemRectsLength;
 }
 
 function stageViewportSame(a, b) {
