@@ -61,17 +61,20 @@ function referenceAnimationRecords(adapter, style) {
   }
   if (raw !== undefined && raw !== null) {
     if (!Array.isArray(raw)) {
-      if (typeof raw !== 'object') return null;
-      records = [{ ...raw }];
-    } else {
-      if (raw.length === 0) return null;
-      records = [];
+      if (typeof raw === 'object') records = [{ ...raw }];
+    } else if (raw.length > 0) {
+      const candidate = [];
       for (const item of raw) {
-        if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
-        records.push({ ...item });
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          candidate.length = 0;
+          break;
+        }
+        candidate.push({ ...item });
       }
+      if (candidate.length === raw.length) records = candidate;
     }
-  } else {
+  }
+  if (records === null) {
     if (typeof style.animation !== 'string' || !style.animation.trim()) return null;
     const parsed = adapter.parseAnimationShorthand(style.animation);
     if (parsed === null) return null;
@@ -264,6 +267,24 @@ test('in-place mutation of structured animation/transition sources and v2 meta r
       referenceAnimationRecords(adapter, style),
       'empty structured list falls back to shorthand',
     );
+    style.animations = 'fade';
+    assertSameRecords(
+      resolveAnimationRecordsForStyle(style),
+      referenceAnimationRecords(adapter, style),
+      'invalid non-object structured falls back to shorthand',
+    );
+    style.animations = [null];
+    assertSameRecords(
+      resolveAnimationRecordsForStyle(style),
+      referenceAnimationRecords(adapter, style),
+      'invalid element structured falls back to shorthand',
+    );
+    style.animations = null;
+    assertSameRecords(
+      resolveAnimationRecordsForStyle(style),
+      referenceAnimationRecords(adapter, style),
+      'null structured falls back to shorthand',
+    );
     delete style.animations;
     style.animationStyle = { animations: [{ name: 'nested', duration: 0.75 }] };
     assertSameRecords(
@@ -293,6 +314,10 @@ test('in-place mutation of structured animation/transition sources and v2 meta r
       referenceTransitionRecords(adapter, tStyle, null),
       'invalid structured list falls back to transition shorthand',
     );
+    assert.equal(resolveTransitionRecordsForStyle({ transitions: 'bad' }, null), null);
+    assert.equal(resolveTransitionRecordsForStyle({ transitions: [{ property: 'opacity' }, null] }, null), null);
+    assert.equal(resolveAnimationRecordsForStyle({ animations: 'fade' }), null);
+    assert.equal(resolveAnimationRecordsForStyle({ animations: [null] }), null);
     assertSameRecords(
       resolveTransitionRecordsForStyle({ transition: 'opacity 1s' }, { transitions: null, property: 'transform' }),
       referenceTransitionRecords(adapter, { transition: 'opacity 1s' }, { transitions: null, property: 'transform' }),

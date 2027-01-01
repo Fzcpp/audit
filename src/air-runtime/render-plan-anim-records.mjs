@@ -896,7 +896,8 @@ function resolveAnimationRecordsWith(style, parseShorthand) {
   if (hasPlayState && states === null) return null;
   const rawStructured = structuredAnimationRaw(style);
   if (rawStructured !== undefined) {
-    return copyStructuredAnimationRecords(rawStructured, states);
+    const copied = copyStructuredAnimationRecords(rawStructured, states);
+    if (copied !== null) return copied;
   }
   if (typeof style.animation !== 'string' || !style.animation.trim()) return null;
   let parsed = null;
