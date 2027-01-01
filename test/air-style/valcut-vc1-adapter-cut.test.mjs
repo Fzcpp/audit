@@ -1,12 +1,13 @@
 /**
  * M160 VALCUT VC1: table-style, transform-percent and style-record-v2-emit
  * evaluate exclusively through the bound value core adapter (real unified core
- * `crates/audit-core/dist/audit_core.wasm`), with zero `values.mjs` imports
+ * `crates/audit-core/dist/audit_core.wasm`), with zero JS value parser imports
  * and no JS fallback: an unbound adapter fails closed with a typed
  * `ValueCoreAdapterError`.
  *
  * Every expected value below is a handwritten literal derived from the CSS
- * spec / documented fold algebra, never copied from values.mjs as an oracle.
+ * spec / documented fold algebra, never copied from a retired JS parser as an
+ * oracle.
  */
 
 import test, { after, before } from 'node:test';
@@ -69,14 +70,32 @@ function assertClose(actual, expected, label, eps = 1e-9) {
   );
 }
 
-test('M160 scope src files import zero values.mjs and no node: builtins', () => {
-  for (const rel of [
-    'src/air-style/table-style.mjs',
-    'src/air-style/transform-percent.mjs',
-    'src/air-style/style-record-v2-emit.mjs',
-  ]) {
+test('M160 scope src files match exact kernel import allowlists and no node: builtins', () => {
+  const allowedImportsByFile = new Map([
+    ['src/air-style/table-style.mjs', new Set([
+      './value-core-adapter.mjs',
+      './value-tokenize.mjs',
+    ])],
+    ['src/air-style/transform-percent.mjs', new Set([
+      './value-core-adapter.mjs',
+    ])],
+    ['src/air-style/style-record-v2-emit.mjs', new Set([
+      '../air-contracts/style-contract.mjs',
+      '../air-contracts/style-record-v2.mjs',
+      '../air-contracts/style-side-tables-core.mjs',
+      './value-core-adapter.mjs',
+      './value-tokenize.mjs',
+    ])],
+  ]);
+  for (const [rel, allowedImports] of allowedImportsByFile) {
     const source = readFileSync(fileURLToPath(new URL(`../../${rel}`, import.meta.url)), 'utf8');
-    assert.equal(source.includes('values.mjs'), false, `${rel} must have zero values.mjs references`);
+    const specifiers = [...source.matchAll(/\bfrom\s*['"]([^'"]+)['"]/g)].map((match) => match[1]);
+    assert.ok(specifiers.length > 0, `${rel} has imports`);
+    for (const spec of specifiers) {
+      assert.equal(allowedImports.has(spec), true, `${rel} import ${spec} is allowlisted`);
+    }
+    assert.deepEqual(specifiers.slice().sort(), [...allowedImports].sort(), `${rel} imports match the exact kernel allowlist`);
+    assert.equal(allowedImports.has('./evil-external-value-parser.mjs'), false, `${rel} allowlist rejects an unknown parser specifier`);
     assert.equal(source.includes('\r'), false, `${rel} must use LF endings`);
     assert.equal(source.includes('node:'), false, `${rel} must not import node: builtins`);
   }

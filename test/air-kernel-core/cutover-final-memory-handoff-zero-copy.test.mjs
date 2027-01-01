@@ -31,8 +31,8 @@
 //      fault-injected export wrappers (WebAssembly exports are non-writable, so
 //      wrappers are plain `{ ...realExports, memory }` objects) asserting typed
 //      errors or non-zero statuses;
-//   8. source hygiene: LF-only test file, no values.mjs/resolver.mjs/
-//      StyleResolver imports, deterministic no-skip execution.
+//   8. source hygiene: LF-only test file, import-specifier allowlist,
+//      deterministic no-skip execution.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -1471,25 +1471,44 @@ test('source hygiene: LF-only test file, no JS oracle imports, deterministic ker
   const src = readFileSync(TEST_SOURCE_PATH, 'utf8');
   assert.equal(src.includes('\r'), false, 'test file must stay LF-only (0 CR chars)');
 
-  // Kernel-only imports: no values.mjs / resolver.mjs / style resolver module.
-  const importLines = src.split('\n').filter((line) => /^\s*(?:import|export)\s/.test(line) || /from\s+['"]/.test(line));
-  assert.ok(importLines.length > 0, 'test file has imports');
-  for (const line of importLines) {
-    assert.doesNotMatch(line, /air-style\/values\.mjs/, 'must not import values.mjs');
-    assert.doesNotMatch(line, /air-style\/resolver\.mjs/, 'must not import resolver.mjs');
+  // Kernel-only imports: every static specifier must match the exact allowlist.
+  const allowedImports = new Set([
+    '../air-anim-kernel/wasm.mjs',
+    '../../src/air-contracts/style-record-v2.mjs',
+    '../../src/air-contracts/style-side-tables-core.mjs',
+    '../../src/air-contracts/ust1-codec.mjs',
+    '../../src/air-kernel-bridge/style-kernel-bridge.mjs',
+    '../../src/air-kernel-core/core-loader.mjs',
+    '../../src/air-kernel-core/handoff-segments.mjs',
+    '../../src/air-layout/rust-layout.mjs',
+    '../../src/air-runtime/anim-kernel-adapter.mjs',
+    '../../src/air-runtime/render-plan-core.mjs',
+    '../../src/air-runtime/render-plan-style.mjs',
+    '../../src/air-style/kernel-resolver.mjs',
+    '../../src/air-style/selector.mjs',
+    '../../src/air-style/style-core-adapter.mjs',
+    '../../src/air-style/value-core-adapter.mjs',
+    '../../tools/air-compiler/precompiled-rules.mjs',
+    'node:assert/strict',
+    'node:fs',
+    'node:test',
+    'node:url',
+  ]);
+  const specifiers = [...src.matchAll(/\bfrom\s*['"]([^'"]+)['"]/g)].map((match) => match[1]);
+  assert.ok(specifiers.length > 0, 'test file has imports');
+  for (const spec of specifiers) {
+    assert.equal(allowedImports.has(spec), true, `test import ${spec} is allowlisted`);
   }
-  assert.doesNotMatch(src, /from\s+['"][^'"]*air-style\/values\.mjs['"]/, 'must not import values.mjs');
-  assert.doesNotMatch(src, /from\s+['"][^'"]*air-style\/resolver\.mjs['"]/, 'must not import resolver.mjs');
+  assert.deepEqual(specifiers.slice().sort(), [...allowedImports].sort(), 'test imports match the exact kernel allowlist');
+  assert.equal(allowedImports.has('./evil-external-value-parser.mjs'), false, 'allowlist rejects an unknown parser specifier');
   // The only style modules imported are the kernel adapters / selector / resolver facade.
-  const styleImports = importLines.filter((line) => /air-style\//.test(line));
-  assert.equal(styleImports.length, 4, 'exactly four air-style imports (selector, style-core-adapter, value-core-adapter, kernel-resolver)');
-  for (const line of styleImports) {
-    assert.match(
-      line,
-      /air-style\/(?:selector|style-core-adapter|value-core-adapter|kernel-resolver)\.mjs/,
-      `unexpected air-style import: ${line}`,
-    );
-  }
+  const styleImports = specifiers.filter((spec) => /air-style\//.test(spec));
+  assert.deepEqual(styleImports.sort(), [
+    '../../src/air-style/kernel-resolver.mjs',
+    '../../src/air-style/selector.mjs',
+    '../../src/air-style/style-core-adapter.mjs',
+    '../../src/air-style/value-core-adapter.mjs',
+  ], 'exactly four air-style imports (selector, style-core-adapter, value-core-adapter, kernel-resolver)');
 
   // No dynamic code generation and no test skips.
   assert.doesNotMatch(src, /\beval\s*\(/);

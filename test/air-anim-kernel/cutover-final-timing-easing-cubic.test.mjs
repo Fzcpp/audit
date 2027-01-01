@@ -898,7 +898,7 @@ test('T2 fault-injected export wrappers fail closed with typed errors (never sil
 
 test('T2 value core adapter timing parses via setValueCoreAdapterProvider and faults fail closed', () => {
   // Bound through the module provider with try/finally restore; resolveValueCoreAdapter
-  // must return the bound kernel adapter (no values.mjs fallback exists).
+  // must return the bound kernel adapter (no JS value parser fallback exists).
   withValueProvider({ exports: core.exports, memory: core.memory }, () => {
     const bound = resolveValueCoreAdapter();
     assert.equal(bound.name, 'value-core-adapter');
@@ -965,18 +965,48 @@ test('T2 value core adapter timing parses via setValueCoreAdapterProvider and fa
   );
 });
 
-test('T2 hygiene: test file imports no JS oracle modules and module surface stays pure', () => {
+test('T2 hygiene: test file and anim adapter imports match exact allowlists and module surface stays pure', () => {
+  const fromSpecifiers = (text) => [...text.matchAll(/\bfrom\s*['"]([^'"]+)['"]/g)].map((match) => match[1]);
+  const isAllowlistedImport = (spec, allowed) => allowed.has(spec);
+  const testAllowedImports = new Set([
+    'node:assert/strict',
+    'node:fs',
+    'node:test',
+    'node:url',
+    '../../src/air-contracts/style-side-tables-core.mjs',
+    '../../src/air-kernel-core/core-loader.mjs',
+    '../../src/air-runtime/anim-kernel-adapter.mjs',
+    '../../src/air-style/value-core-adapter.mjs',
+  ]);
+  const animAdapterAllowedImports = new Set([
+    '../air-contracts/style-record-v2.mjs',
+    '../air-contracts/style-side-tables-core.mjs',
+    '../air-contracts/ust1-codec.mjs',
+    '../air-kernel-core/capability-router.mjs',
+    '../air-kernel-core/core-loader.mjs',
+  ]);
   const source = readFileSync(fileURLToPath(import.meta.url), 'utf8');
   assert.equal(source.includes('\r'), false, 'test file uses LF only (0 CR)');
-  const oracleImport = /from\s+['"][^'"]*air-style\/(?:values|resolver)\.mjs['"]/;
-  assert.equal(oracleImport.test(source), false, 'test file must not import the JS value/resolver oracle');
+  const testSpecifiers = fromSpecifiers(source);
+  assert.ok(testSpecifiers.length > 0, 'test file has imports');
+  for (const spec of testSpecifiers) {
+    assert.equal(isAllowlistedImport(spec, testAllowedImports), true, `test import ${spec} is allowlisted`);
+  }
+  assert.deepEqual(testSpecifiers.slice().sort(), [...testAllowedImports].sort(), 'test imports match the exact kernel allowlist');
+  assert.equal(isAllowlistedImport('./evil-external-value-parser.mjs', testAllowedImports), false, 'test allowlist rejects an unknown parser specifier');
   assert.equal(/\bStyle\w*Resolver\b/.test(source), false, 'test file must not reference the style resolver class');
-  // The adapter modules the test drives must not import the JS value/resolver oracle.
+  // The adapter module the test drives imports only kernel/contract modules.
   const adapterSource = readFileSync(
     fileURLToPath(new URL('../../src/air-runtime/anim-kernel-adapter.mjs', import.meta.url)),
     'utf8',
   );
-  assert.equal(oracleImport.test(adapterSource), false, 'anim adapter imports no value/resolver oracle');
+  const adapterSpecifiers = fromSpecifiers(adapterSource);
+  assert.ok(adapterSpecifiers.length > 0, 'anim adapter has imports');
+  for (const spec of adapterSpecifiers) {
+    assert.equal(isAllowlistedImport(spec, animAdapterAllowedImports), true, `anim adapter import ${spec} is allowlisted`);
+  }
+  assert.deepEqual(adapterSpecifiers.slice().sort(), [...animAdapterAllowedImports].sort(), 'anim adapter imports match the exact kernel allowlist');
+  assert.equal(isAllowlistedImport('./evil-external-value-parser.mjs', animAdapterAllowedImports), false, 'anim adapter allowlist rejects an unknown parser specifier');
   assert.equal(/\bStyle\w*Resolver\b/.test(adapterSource), false, 'anim adapter does not reference the style resolver class');
 
   // The committed wasm has the expected unified-core surface including M591 extras.

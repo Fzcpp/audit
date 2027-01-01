@@ -345,8 +345,19 @@ const PARITY_TOKENS = [
   'color-mix(in srgb, #ff0000 25%, #0000ff)',     // color-mix()
 ];
 
-test('batch.mjs has no values.mjs parseColor import, no JS oracle symbol, no string memo, and unchanged exports', () => {
-  assert.doesNotMatch(BATCH_SOURCE, /from\s+['"][^'"]*air-style\/values\.mjs['"]/);
+test('batch.mjs imports match the exact kernel allowlist with no JS oracle symbol, no string memo, and unchanged exports', () => {
+  const allowedImports = new Set([
+    '../air-contracts/instance-layout.mjs',
+    '../air-style/value-core-adapter.mjs',
+    './shaders.mjs',
+  ]);
+  const specifiers = [...BATCH_SOURCE.matchAll(/\bfrom\s*['"]([^'"]+)['"]/g)].map((match) => match[1]);
+  assert.ok(specifiers.length > 0, 'batch.mjs has imports');
+  for (const spec of specifiers) {
+    assert.equal(allowedImports.has(spec), true, `batch.mjs import ${spec} is allowlisted`);
+  }
+  assert.deepEqual(specifiers.slice().sort(), [...allowedImports].sort(), 'batch.mjs imports match the exact kernel allowlist');
+  assert.equal(allowedImports.has('./evil-external-value-parser.mjs'), false, 'batch.mjs allowlist rejects an unknown parser specifier');
   assert.doesNotMatch(BATCH_SOURCE, /parseCanonicalColor|PARSE_COLOR_STRING_CACHE/);
   assert.doesNotMatch(BATCH_SOURCE, /\bnode:/);
   assert.equal(BATCH_SOURCE.includes('\r'), false, 'batch.mjs must use LF endings');

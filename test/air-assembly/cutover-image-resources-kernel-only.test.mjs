@@ -255,7 +255,7 @@ test('M565 source hygiene: exports unchanged, no JS position/length parser impor
   // Named-import scan: both position and length parsing route through the bound
   // value core adapter (`requireValueCoreAdapter(...)`), so neither parser may
   // be imported from any module, `resolveLength` is an adapter method call, and
-  // `values.mjs` is gone; `splitValueTokens` comes from the pure tokenize leaf.
+  // `splitValueTokens` comes from the pure tokenize leaf.
   const namedImports = [];
   for (const match of source.matchAll(/import\s*\{([^}]*)\}\s*from\s*'([^']+)'/g)) {
     for (const raw of match[1].split(',')) {
@@ -263,7 +263,19 @@ test('M565 source hygiene: exports unchanged, no JS position/length parser impor
       if (name) namedImports.push({ name, from: match[2] });
     }
   }
-  assert.equal(source.includes('values.mjs'), false, 'image-resources.mjs must not reference values.mjs');
+  const allowedImports = new Set([
+    './errors.mjs',
+    '../air-webhost/url.mjs',
+    '../air-style/value-tokenize.mjs',
+    '../air-style/value-core-adapter.mjs',
+  ]);
+  const importSpecifiers = [...source.matchAll(/\bfrom\s*['"]([^'"]+)['"]/g)].map((match) => match[1]);
+  assert.ok(importSpecifiers.length > 0, 'image-resources.mjs has imports');
+  for (const spec of importSpecifiers) {
+    assert.ok(allowedImports.has(spec), `image-resources.mjs import ${spec} is allowlisted`);
+  }
+  assert.deepEqual(importSpecifiers.slice().sort(), [...allowedImports].sort(), 'image-resources.mjs imports match the exact allowlist');
+  assert.equal(allowedImports.has('./evil-external-value-parser.mjs'), false, 'allowlist rejects an unknown parser specifier');
   for (const parser of ['parseBackgroundPosition', 'parseLength', 'resolveLength']) {
     assert.equal(
       namedImports.some((entry) => entry.name === parser),

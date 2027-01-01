@@ -11,7 +11,7 @@
 //   direct wasm exports  air_layout_* memory-write probes (ptr/len staging via
 //     air_layout_input_ensure_capacity, views refreshed after growth)
 //
-// No `src/air-style/values.mjs`, `resolver.mjs` or `StyleResolver` is imported:
+// No retired JS value parser, `resolver.mjs` or `StyleResolver` is imported:
 // every style comes from the Rust style kernel cascade and every box from the
 // Rust layout kernel. Expected numbers are literal CSS-spec arithmetic
 // (CSS 2.1 §10.3.9 shrink-to-fit, §17.5.2.2 fixed table layout, §17.6.1
@@ -1554,28 +1554,61 @@ test('KT10 kernel deviations pinned: caption-side inheritance, justify-content:s
 });
 
 // ---------------------------------------------------------------------------
-// 15. Hygiene / source checks: the suite exercises kernel paths only (no JS
-//     values.mjs / resolver.mjs / StyleResolver imports), files are LF, and
+// 15. Hygiene / source checks: the suite exercises kernel paths only (strict
+//     import-specifier allowlists, no StyleResolver imports), files are LF, and
 //     results are deterministic across fresh instances.
 // ---------------------------------------------------------------------------
 test('KT10 hygiene: kernel-only imports, LF source, deterministic boxes across fresh cores', () => {
   const testSource = fs.readFileSync(fileURLToPath(import.meta.url), 'utf8');
   assert.equal(testSource.includes('\r'), false, 'test file is LF only');
-  const importRe = /^\s*import\b[\s\S]*?from\s+['"]([^'"]+)['"]/gm;
-  const imported = [...testSource.matchAll(importRe)].map((m) => m[1]);
+  const fromSpecifiers = (text) => [...text.matchAll(/\bfrom\s*['"]([^'"]+)['"]/g)].map((m) => m[1]);
+  const testAllowedImports = new Set([
+    '../../src/air-contracts/style-record-v2.mjs',
+    '../../src/air-layout/engine.mjs',
+    '../../src/air-layout/rust-layout.mjs',
+    '../../src/air-style/kernel-common.mjs',
+    '../../src/air-style/kernel-resolver.mjs',
+    '../../src/air-style/selector.mjs',
+    '../../src/air-style/style-core-adapter.mjs',
+    '../../src/air-style/value-core-adapter.mjs',
+    '../../src/air-vnode/inline-core-adapter.mjs',
+    '../../tools/air-compiler/precompiled-rules.mjs',
+    'node:assert/strict',
+    'node:fs',
+    'node:test',
+    'node:url',
+  ]);
+  const resolverAllowedImports = new Set([
+    '../air-contracts/style-record-v2.mjs',
+    '../air-contracts/style-side-tables-core.mjs',
+    '../air-contracts/vnode-contract.mjs',
+    '../air-kernel-bridge/style-kernel-bridge.mjs',
+    './kernel-common.mjs',
+    './kernel-rules.mjs',
+    './kernel-tree-encode.mjs',
+    './selector.mjs',
+    './style-core-adapter.mjs',
+  ]);
+  const imported = fromSpecifiers(testSource);
   assert.ok(imported.length > 0, 'test file has imports');
   for (const spec of imported) {
-    assert.equal(/\/values\.mjs$/.test(spec), false, `no values.mjs import (${spec})`);
-    assert.equal(/\/resolver\.mjs$/.test(spec), false, `no resolver.mjs import (${spec})`);
+    assert.equal(testAllowedImports.has(spec), true, `test import ${spec} is allowlisted`);
   }
+  assert.deepEqual(imported.slice().sort(), [...testAllowedImports].sort(), 'test imports match the exact kernel allowlist');
+  assert.equal(testAllowedImports.has('./evil-external-value-parser.mjs'), false, 'test allowlist rejects an unknown parser specifier');
   assert.equal(/\bnew\s+StyleResolver\b/.test(testSource), false, 'no StyleResolver construction');
 
   const resolverSource = fs.readFileSync(
     fileURLToPath(new URL('../../src/air-style/kernel-resolver.mjs', import.meta.url)),
     'utf8',
   );
-  assert.equal(/from\s+['"][^'"]*values\.mjs['"]/.test(resolverSource), false, 'kernel-resolver imports no values.mjs');
-  assert.equal(/from\s+['"][^'"]*\/resolver\.mjs['"]/.test(resolverSource), false, 'kernel-resolver imports no resolver.mjs');
+  const resolverImports = fromSpecifiers(resolverSource);
+  assert.ok(resolverImports.length > 0, 'kernel-resolver has imports');
+  for (const spec of resolverImports) {
+    assert.equal(resolverAllowedImports.has(spec), true, `kernel-resolver import ${spec} is allowlisted`);
+  }
+  assert.deepEqual(resolverImports.slice().sort(), [...resolverAllowedImports].sort(), 'kernel-resolver imports match the exact kernel allowlist');
+  assert.equal(resolverAllowedImports.has('./evil-external-value-parser.mjs'), false, 'kernel-resolver allowlist rejects an unknown parser specifier');
   assert.equal(resolverSource.includes('StyleResolver'), false, 'kernel-resolver has no StyleResolver fallback');
   assert.equal(resolverSource.includes('\r'), false, 'kernel-resolver source is LF');
 
