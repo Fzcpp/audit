@@ -1,6 +1,6 @@
 /**
- * M160 VALCUT VC1: table-style, transform-percent and style-record-v2-emit
- * evaluate exclusively through the bound value core adapter (real unified core
+ * M160 VALCUT VC1: table-style and transform-percent evaluate exclusively
+ * through the bound value core adapter (real unified core
  * `crates/audit-core/dist/audit_core.wasm`), with zero JS value parser imports
  * and no JS fallback: an unbound adapter fails closed with a typed
  * `ValueCoreAdapterError`.
@@ -37,13 +37,13 @@ import {
   parseTransformTranslateParts,
   resolveTransformPercentMatrix,
 } from '../../src/air-style/transform-percent.mjs';
-import {
-  buildStyleRecordV2FromComputed,
-  createComputedFieldBag,
-  createStyleRecordV2EmitContext,
-  extrasRev2FromEffective,
-} from '../../src/air-style/style-record-v2-emit.mjs';
+import { createKernelTestHarness } from './helpers/kernel-test-harness.mjs';
 import { STYLE_V2_SIDE_REF } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  SIDE_V2_ANGLE_UNIT,
+  SIDE_V2_UNIT,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import { doc, el } from './helpers.mjs';
 
 const WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url),
@@ -78,13 +78,6 @@ test('M160 scope src files match exact kernel import allowlists and no node: bui
     ])],
     ['src/air-style/transform-percent.mjs', new Set([
       './value-core-adapter.mjs',
-    ])],
-    ['src/air-style/style-record-v2-emit.mjs', new Set([
-      '../air-contracts/style-contract.mjs',
-      '../air-contracts/style-record-v2.mjs',
-      '../air-contracts/style-side-tables-core.mjs',
-      './value-core-adapter.mjs',
-      './value-tokenize.mjs',
     ])],
   ]);
   for (const [rel, allowedImports] of allowedImportsByFile) {
@@ -177,61 +170,47 @@ test('resolveTransformPercentMatrix folds coefficients against the element box',
   assert.equal(resolveTransformPercentMatrix(null, 200, 100), null);
 });
 
-test('style-record-v2-emit resolves gradient, background and calc math via the adapter', () => {
-  const context = createStyleRecordV2EmitContext({ viewport: { width: 1000, height: 800 } });
-  const bag = createComputedFieldBag();
-  bag.fontSize = 16;
-  bag.rootFontSize = 16;
-  bag.background = {
-    size: '50% auto',
-    position: 'right 10% bottom',
-    repeat: 'no-repeat',
-    clip: 'border-box',
-    origin: 'padding-box',
-    attachment: 'scroll',
-  };
-  bag.backgroundLayers = [
-    {
-      type: 'gradient',
-      gradient: {
-        type: 'linear',
-        angle: 90,
-        stops: [
-          { color: { r: 1, g: 0, b: 0, a: 1 }, position: 0 },
-          { color: { r: 0, g: 0, b: 1, a: 1 }, position: 1 },
-        ],
-      },
+test('M160 kernel-resolved background layers and gradients carry the parsed geometry', () => {
+  const harness = createKernelTestHarness([{
+    selector: '.bg',
+    declarations: {
+      'background-image': 'linear-gradient(90deg, rgb(255, 0, 0), rgb(0, 0, 255))',
+      'background-size': '50% auto',
+      'background-position': 'right 10% bottom',
+      'background-repeat': 'no-repeat',
+      'background-clip': 'border-box',
+      'background-origin': 'padding-box',
+      'background-attachment': 'scroll',
     },
-  ];
-  bag.computedBox = { relevant: true, backgroundClip: 'border-box', objectFit: 'fill', objectPosition: '50% 50%' };
-  bag.extrasRev2 = {
-    mixBlendMode: 'multiply',
-    isolation: 'isolate',
-    textDecoration: 'underline',
-    radiusCorners: ['4px', '4px', '4px', '4px'],
-    backgroundClip: 'border-box',
-  };
-  const words = buildStyleRecordV2FromComputed(bag, context);
-  assert.ok(words instanceof Uint32Array);
-  assert.equal(words.length, 128);
-  const layersRef = words[STYLE_V2_SIDE_REF.backgroundLayersId];
-  assert.ok(layersRef > 0, 'backgroundLayers side row emitted');
-  const row = context.tables.backgroundLayers[layersRef - 1];
-  assert.equal(row.layers.length, 1);
-  const layer = row.layers[0];
-  // background-size "50% auto" -> explicit, sizeX 50% (unit percent code), sizeY auto keyword.
-  assert.equal(layer.sizeX.value, 50);
-  // background-position "right 10% bottom" -> edge+offset x=right 10%, y=bottom 0.
-  assert.equal(layer.positionX.value, 10);
-  assert.equal(layer.positionY.value, 0);
-  // Gradient side row interned for the linear gradient layer.
-  const gradients = context.tables.gradients;
-  assert.equal(gradients.length, 1);
-  assert.equal(gradients[0].angle.value, 90);
-  assert.equal(gradients[0].stops.length, 2);
-  // extrasRev2 packing stayed on the pure path.
-  const extras = extrasRev2FromEffective(new Map([['background-clip', 'text']]));
-  assert.equal(extras.backgroundClip, 'text');
+  }]);
+  try {
+    const node = el('div', { className: 'bg' });
+    harness.resolveTree(doc([node]), { viewport: { width: 1000, height: 800 } });
+    const words = harness.getStyleRecordV2(node);
+    assert.ok(words instanceof Uint32Array, 'kernel emitted a v2 row');
+    assert.equal(words.length, 128);
+    const tables = harness.getStyleRecordV2SideTables();
+    const layersRef = words[STYLE_V2_SIDE_REF.backgroundLayersId] >>> 0;
+    assert.ok(layersRef > 0, 'backgroundLayers side row emitted');
+    const row = tables.backgroundLayers[layersRef - 1];
+    assert.equal(row.layers.length, 1);
+    const layer = row.layers[0];
+    // background-size "50% auto" -> explicit, sizeX 50% (unit percent code), sizeY auto keyword.
+    assert.equal(layer.sizeX.value, 50);
+    assert.equal(layer.sizeX.unit, SIDE_V2_UNIT.percent);
+    // background-position "right 10% bottom" -> edge+offset x=right 10%, y=bottom 0.
+    assert.equal(layer.positionX.value, 10);
+    assert.equal(layer.positionX.unit, SIDE_V2_UNIT.percent);
+    assert.equal(layer.positionY.value, 0);
+    // Gradient side row interned for the linear gradient layer.
+    const gradients = tables.gradients;
+    assert.equal(gradients.length, 1);
+    assert.equal(gradients[0].angle.value, 90);
+    assert.equal(gradients[0].angle.unit, SIDE_V2_ANGLE_UNIT.deg);
+    assert.equal(gradients[0].stops.length, 2);
+  } finally {
+    harness.dispose();
+  }
 });
 
 test('adapter-unbound fails closed with ValueCoreAdapterError on every scope module', () => {
@@ -253,28 +232,6 @@ test('adapter-unbound fails closed with ValueCoreAdapterError on every scope mod
       () => parseTransformLength('2em', 16, 16, { width: 100, height: 100 }, 100),
       (error) => error instanceof ValueCoreAdapterError
         && error.details.operation === 'parseLength',
-    );
-    const context = createStyleRecordV2EmitContext({ viewport: { width: 100, height: 100 } });
-    const bag = createComputedFieldBag();
-    bag.background = { size: 'cover', position: 'center', repeat: 'repeat', clip: 'border-box', origin: 'padding-box', attachment: 'scroll' };
-    bag.computedBox = { relevant: true, backgroundClip: 'border-box', objectFit: 'fill', objectPosition: '50% 50%' };
-    bag.backgroundLayers = [
-      {
-        type: 'gradient',
-        gradient: {
-          type: 'linear',
-          angle: 0,
-          stops: [
-            { color: { r: 0, g: 0, b: 0, a: 1 }, position: 0 },
-            { color: { r: 1, g: 1, b: 1, a: 1 }, position: 1 },
-          ],
-        },
-      },
-    ];
-    assert.throws(
-      () => buildStyleRecordV2FromComputed(bag, context),
-      (error) => error instanceof ValueCoreAdapterError
-        && error.details.reason === 'adapter-unbound',
     );
   } finally {
     setValueCoreAdapterProvider(() => adapter);

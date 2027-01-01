@@ -68,7 +68,7 @@ import { decodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import {
   decodeStyleRecordV2Fields,
   getStyleRecordV2Interner,
-} from '../../src/air-style/style-record-v2-emit.mjs';
+} from '../../src/air-contracts/style-side-tables-core.mjs';
 import {
   encodePrecompiledRules,
 } from '../../tools/air-compiler/precompiled-rules.mjs';
