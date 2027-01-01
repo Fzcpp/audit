@@ -225,3 +225,146 @@ test('M450 PIXEL_UNPACK_BUFFER (untracked pname) keeps its live query and restor
   assert.equal(gl.activeUnit, 0, 'active unit restored');
   tm.destroyAll();
 });
+
+// Minimal custom manager (M1080 style): gl + createTexture/release only, no
+// restorePrimaryBinding / saveUploadContextForDraw. This is the path where a
+// pre-seed raw mutator reference in the snapshot would bypass the tracker's
+// wrappers and desync its cached unit-0 binding from live GL.
+function createMinimalManager(gl) {
+  let nextId = 1;
+  const handles = new Map();
+  return {
+    gl,
+    createTexture(opts) {
+      const h = gl.createTexture();
+      const id = nextId++;
+      handles.set(id, h);
+      gl.activeTexture(C.TEXTURE0);
+      gl.bindTexture(C.TEXTURE_2D, h);
+      gl.texStorage2D(C.TEXTURE_2D, 1, GL.R8, opts.width, opts.height);
+      if (opts.data) {
+        gl.texSubImage2D(C.TEXTURE_2D, 0, 0, 0, opts.width, opts.height, GL.RED, GL.UNSIGNED_BYTE, opts.data);
+      }
+      return id;
+    },
+    release(texId) {
+      const h = handles.get(texId);
+      if (h) gl.deleteTexture(h);
+      handles.delete(texId);
+    },
+    updateSubTexture(texId, u) {
+      const h = handles.get(texId);
+      gl.activeTexture(C.TEXTURE0);
+      gl.bindTexture(C.TEXTURE_2D, h);
+      gl.texSubImage2D(C.TEXTURE_2D, 0, u.x, u.y, u.width, u.height, GL.RED, GL.UNSIGNED_BYTE, u.data);
+      return u.width * u.height;
+    },
+    getTextureHandle(texId) {
+      return handles.get(texId) || null;
+    },
+  };
+}
+
+async function trackerReads() {
+  return import('../../src/air-composite/gl-state-tracker.mjs');
+}
+
+test('M450 minimal custom manager: repeated registry loads keep live unit-0 binding and tracker cache in sync', async () => {
+  const { readTrackedActiveTexture, readTrackedTextureBinding } = await trackerReads();
+  for (const activeUnitIndex of [1, 3]) {
+    const gl = createCountingGL();
+    const manager = createMinimalManager(gl);
+    const registry = createImageRegistry({
+      textureManager: manager,
+      gl,
+      decodeImageBytes: async () => ({ data: new Uint8Array(4 * 4).fill(9), width: 4, height: 4 }),
+    });
+    const hostA = { host: 'host-A' };
+    gl.activeTexture(C.TEXTURE0);
+    gl.bindTexture(C.TEXTURE_2D, hostA);
+    const hostActive = { host: `host-unit-${activeUnitIndex}` };
+    gl.activeTexture(C.TEXTURE0 + activeUnitIndex);
+    gl.bindTexture(C.TEXTURE_2D, hostActive);
+    gl.pixelStorei(C.UNPACK_ALIGNMENT, 8);
+    gl.pixelStorei(C.UNPACK_FLIP_Y_WEBGL, true);
+
+    for (let i = 0; i < 3; i += 1) {
+      const id = `img-${i}`;
+      registry.registerResource(id, { mime: 'image/png', bytes: new Uint8Array([1]) });
+      await registry.load(id);
+      assert.equal(gl.boundByUnit.get(0), hostA, `load #${i + 1} (active ${activeUnitIndex}): live unit-0 binding is still host-A`);
+      assert.equal(gl.activeUnit, activeUnitIndex, `load #${i + 1}: caller active unit restored`);
+      assert.equal(gl.boundByUnit.get(activeUnitIndex), hostActive, `load #${i + 1}: caller active-unit binding preserved`);
+      assert.equal(gl.pixelStore.get(C.UNPACK_ALIGNMENT), 8, `load #${i + 1}: UNPACK_ALIGNMENT restored`);
+      assert.equal(gl.pixelStore.get(C.UNPACK_FLIP_Y_WEBGL), true, `load #${i + 1}: UNPACK_FLIP_Y restored`);
+      assert.equal(readTrackedActiveTexture(gl), C.TEXTURE0 + activeUnitIndex, `load #${i + 1}: tracked active unit matches live GL`);
+      assert.equal(readTrackedTextureBinding(gl, C.TEXTURE0), hostA, `load #${i + 1}: tracked unit-0 binding matches live GL`);
+    }
+    registry.releaseAll();
+  }
+});
+
+test('M450 minimal custom manager: repeated resource uploader uploads keep live bindings and tracker cache in sync', async () => {
+  const { readTrackedActiveTexture, readTrackedTextureBinding } = await trackerReads();
+  for (const activeUnitIndex of [1, 3]) {
+    const gl = createCountingGL();
+    const manager = createMinimalManager(gl);
+    const uploader = createImageResourceUploader({ textureManager: manager, gl });
+    const hostA = { host: 'host-A' };
+    gl.activeTexture(C.TEXTURE0);
+    gl.bindTexture(C.TEXTURE_2D, hostA);
+    const hostActive = { host: `host-unit-${activeUnitIndex}` };
+    gl.activeTexture(C.TEXTURE0 + activeUnitIndex);
+    gl.bindTexture(C.TEXTURE_2D, hostActive);
+    gl.pixelStorei(C.UNPACK_ALIGNMENT, 8);
+    gl.pixelStorei(C.UNPACK_FLIP_Y_WEBGL, true);
+
+    for (let i = 0; i < 3; i += 1) {
+      uploader.upload(`src-${i}`, { data: new Uint8Array(4 * 4).fill(i + 1), width: 4, height: 4 });
+      assert.equal(gl.boundByUnit.get(0), hostA, `upload #${i + 1} (active ${activeUnitIndex}): live unit-0 binding is still host-A`);
+      assert.equal(gl.activeUnit, activeUnitIndex, `upload #${i + 1}: caller active unit restored`);
+      assert.equal(gl.boundByUnit.get(activeUnitIndex), hostActive, `upload #${i + 1}: caller active-unit binding preserved`);
+      assert.equal(gl.pixelStore.get(C.UNPACK_ALIGNMENT), 8, `upload #${i + 1}: UNPACK_ALIGNMENT restored`);
+      assert.equal(gl.pixelStore.get(C.UNPACK_FLIP_Y_WEBGL), true, `upload #${i + 1}: UNPACK_FLIP_Y restored`);
+      assert.equal(readTrackedActiveTexture(gl), C.TEXTURE0 + activeUnitIndex, `upload #${i + 1}: tracked active unit matches live GL`);
+      assert.equal(readTrackedTextureBinding(gl, C.TEXTURE0), hostA, `upload #${i + 1}: tracked unit-0 binding matches live GL`);
+    }
+    uploader.releaseAll();
+  }
+});
+
+test('M450 minimal custom manager: repeated atlas draw-hook flushes keep live bindings and tracker cache in sync', async () => {
+  const { readTrackedActiveTexture, readTrackedTextureBinding } = await trackerReads();
+  for (const activeUnitIndex of [1, 3]) {
+    const gl = createCountingGL();
+    const manager = createMinimalManager(gl);
+    const page = { width: 16, height: 16, format: 'r8', pageIndex: 0, data: new Uint8Array(256).fill(3) };
+    const up = createGlyphAtlasUploader({ page, textureManager: manager, gl });
+    up.flush();
+    const atlasHandle = up.getTexture(0);
+    assert.ok(atlasHandle);
+
+    const hostA = { host: 'host-A' };
+    gl.activeTexture(C.TEXTURE0);
+    gl.bindTexture(C.TEXTURE_2D, hostA);
+    const hostActive = { host: `host-unit-${activeUnitIndex}` };
+    gl.activeTexture(C.TEXTURE0 + activeUnitIndex);
+    gl.bindTexture(C.TEXTURE_2D, hostActive);
+    gl.pixelStorei(C.UNPACK_ALIGNMENT, 8);
+    gl.pixelStorei(C.UNPACK_FLIP_Y_WEBGL, true);
+
+    for (let i = 0; i < 3; i += 1) {
+      page.data[2 * 16 + 2 + i] = 50 + i;
+      up.markDirty(0, { x: 2 + i, y: 2, w: 1, h: 1 });
+      gl.drawArrays(GL.TRIANGLES, 0, 3);
+      assert.equal(gl.boundByUnit.get(0), hostA, `draw #${i + 1} (active ${activeUnitIndex}): draw samples host-A on unit 0`);
+      assert.equal(gl.activeUnit, activeUnitIndex, `draw #${i + 1}: caller active unit restored`);
+      assert.equal(gl.boundByUnit.get(activeUnitIndex), hostActive, `draw #${i + 1}: caller active-unit binding preserved`);
+      assert.equal(gl.pixelStore.get(C.UNPACK_ALIGNMENT), 8, `draw #${i + 1}: UNPACK_ALIGNMENT restored`);
+      assert.equal(gl.pixelStore.get(C.UNPACK_FLIP_Y_WEBGL), true, `draw #${i + 1}: UNPACK_FLIP_Y restored`);
+      assert.equal(readTrackedActiveTexture(gl), C.TEXTURE0 + activeUnitIndex, `draw #${i + 1}: tracked active unit matches live GL`);
+      assert.equal(readTrackedTextureBinding(gl, C.TEXTURE0), hostA, `draw #${i + 1}: tracked unit-0 binding matches live GL`);
+    }
+    up.destroyAll();
+  }
+});

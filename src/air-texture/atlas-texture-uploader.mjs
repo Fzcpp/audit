@@ -1332,9 +1332,7 @@ export function createGlyphAtlasUploader(options = {}) {
     const gl = (glRef && (typeof glRef === 'object' || typeof glRef === 'function')) ? glRef : null;
     if (!gl) return null;
     const getParameter = readPropSafe(gl, 'getParameter');
-    const activeTexture = readPropSafe(gl, 'activeTexture');
     const canQuery = typeof getParameter === 'function';
-    const canSwitch = typeof activeTexture === 'function';
     const texture0 = glEnumSafe(gl, 'TEXTURE0', 0x84c0);
     const activeTexEnum = glEnumSafe(gl, 'ACTIVE_TEXTURE', 0x84e0);
     const binding2dEnum = glEnumSafe(gl, 'TEXTURE_BINDING_2D', 0x8069);
@@ -1370,6 +1368,10 @@ export function createGlyphAtlasUploader(options = {}) {
         if (typeof v === 'number' && Number.isFinite(v)) savedActiveUnit = v;
       } catch (_err) { /* unknown active unit */ }
     }
+    // Read the mutators only after the tracked reads above: the tracker seed has
+    // installed its wrappers by now, so these are the live wrapped references.
+    const activeTexture = readPropSafe(gl, 'activeTexture');
+    const canSwitch = typeof activeTexture === 'function';
 
     // M1463: unbind an ambient PIXEL_UNPACK_BUFFER for the upload bracket and
     // remember its exact previous binding for restoreUploadGLState. CPU
@@ -1442,9 +1444,6 @@ export function createGlyphAtlasUploader(options = {}) {
       }
     }
 
-    const pixelStoreiNow = readPropSafe(gl, 'pixelStorei');
-    const bindTextureNow = readPropSafe(gl, 'bindTexture');
-    const activeTextureNow = readPropSafe(gl, 'activeTexture');
     return {
       gl,
       unpack,
@@ -1454,15 +1453,21 @@ export function createGlyphAtlasUploader(options = {}) {
       activeBinding,
       unit0Binding,
       pbo,
-      pixelStorei: pixelStoreiNow !== undefined ? pixelStoreiNow : readPropSafe(gl, 'pixelStorei'),
-      bindTexture: bindTextureNow !== undefined ? bindTextureNow : readPropSafe(gl, 'bindTexture'),
-      activeTexture: canSwitch ? (typeof activeTextureNow === 'function' ? activeTextureNow : activeTexture) : null,
+      pixelStorei: readPropSafe(gl, 'pixelStorei'),
+      bindTexture: readPropSafe(gl, 'bindTexture'),
+      activeTexture: canSwitch ? activeTexture : null,
     };
   }
 
   function restoreUploadGLState(state, restoreUnitZero = false) {
     if (!state) return;
     const { gl } = state;
+    // Re-read the live mutators at restore time: the tracker (or another host
+    // wrapper) may have wrapped them after this snapshot was captured, and a
+    // stale pre-wrap reference would bypass the tracking bookkeeping.
+    const livePixelStorei = readPropSafe(gl, 'pixelStorei');
+    const liveBindTexture = readPropSafe(gl, 'bindTexture');
+    const liveActiveTexture = readPropSafe(gl, 'activeTexture');
     let unit0HandledByManager = false;
     if (restoreUnitZero && state.unit0Binding.known) {
       const restorePrimary = readPropSafe(manager, 'restorePrimaryBinding');
@@ -1476,13 +1481,13 @@ export function createGlyphAtlasUploader(options = {}) {
       }
     }
 
-    if (restoreUnitZero && !unit0HandledByManager && state.unit0Binding.known && typeof state.bindTexture === 'function') {
+    if (restoreUnitZero && !unit0HandledByManager && state.unit0Binding.known && typeof liveBindTexture === 'function') {
       try {
-        if (state.activeTexture) {
-          state.activeTexture.call(gl, state.texture0);
-          state.bindTexture.call(gl, state.texture2dEnum, state.unit0Binding.handle);
+        if (liveActiveTexture) {
+          liveActiveTexture.call(gl, state.texture0);
+          liveBindTexture.call(gl, state.texture2dEnum, state.unit0Binding.handle);
         } else if (state.savedActiveUnit === null || state.savedActiveUnit === state.texture0) {
-          state.bindTexture.call(gl, state.texture2dEnum, state.unit0Binding.handle);
+          liveBindTexture.call(gl, state.texture2dEnum, state.unit0Binding.handle);
         }
       } catch (_err) { /* best-effort */ }
     }
@@ -1495,21 +1500,21 @@ export function createGlyphAtlasUploader(options = {}) {
     }
 
     // Restore pre-upload active unit (and its binding when restoring for draw).
-    if (state.activeTexture && state.savedActiveUnit !== null) {
+    if (liveActiveTexture && state.savedActiveUnit !== null) {
       try {
-        state.activeTexture.call(gl, state.savedActiveUnit);
-        if (restoreUnitZero && state.activeBinding.known && typeof state.bindTexture === 'function'
+        liveActiveTexture.call(gl, state.savedActiveUnit);
+        if (restoreUnitZero && state.activeBinding.known && typeof liveBindTexture === 'function'
           && (state.savedActiveUnit !== state.texture0 || !unit0HandledByManager)) {
-          state.bindTexture.call(gl, state.texture2dEnum, state.activeBinding.handle);
+          liveBindTexture.call(gl, state.texture2dEnum, state.activeBinding.handle);
         }
       } catch (_err) { /* best-effort */ }
     }
 
     // Restore UNPACK_* flags last so nothing (manager or raw bind) can
     // overwrite caller flags after restore.
-    if (typeof state.pixelStorei === 'function') {
+    if (typeof livePixelStorei === 'function') {
       for (const [pname, value] of state.unpack) {
-        try { state.pixelStorei.call(gl, pname, value); } catch (_err) { /* best-effort */ }
+        try { livePixelStorei.call(gl, pname, value); } catch (_err) { /* best-effort */ }
       }
     }
 

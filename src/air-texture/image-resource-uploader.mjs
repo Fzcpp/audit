@@ -499,11 +499,7 @@ function captureUploadGLState(manager, fallbackGl) {
   }
 
   const getParameter = readPropSafe(gl, 'getParameter');
-  const activeTexture = readPropSafe(gl, 'activeTexture');
-  const pixelStorei = readPropSafe(gl, 'pixelStorei');
-  const bindTexture = readPropSafe(gl, 'bindTexture');
   const canQuery = typeof getParameter === 'function';
-  const canSwitch = typeof activeTexture === 'function';
   const texture0 = glEnumOf(gl, 'TEXTURE0');
   const activeTexEnum = glEnumOf(gl, 'ACTIVE_TEXTURE');
   const binding2dEnum = glEnumOf(gl, 'TEXTURE_BINDING_2D');
@@ -579,6 +575,12 @@ function captureUploadGLState(manager, fallbackGl) {
       // Unknown active unit: never guess a switch target.
     }
   }
+  // Read the mutators only after the tracked reads above: the tracker seed has
+  // installed its wrappers by now, so these are the live wrapped references.
+  const activeTexture = readPropSafe(gl, 'activeTexture');
+  const pixelStorei = readPropSafe(gl, 'pixelStorei');
+  const bindTexture = readPropSafe(gl, 'bindTexture');
+  const canSwitch = typeof activeTexture === 'function';
 
   let activeBinding = { known: false, handle: null };
   let unit0Binding = { known: false, handle: null };
@@ -656,7 +658,13 @@ function restoreUploadGLState(state) {
   }
 
   const { gl, manager } = state;
-  const { pixelStorei, bindTexture, activeTexture, getParameter, texture2dEnum, texture0, savedActiveUnit } = state;
+  const { getParameter, texture2dEnum, texture0, savedActiveUnit } = state;
+  // Re-read the live mutators at restore time: the tracker (or another host
+  // wrapper) may have wrapped them after this snapshot was captured, and a
+  // stale pre-wrap reference would bypass the tracking bookkeeping.
+  const pixelStorei = readPropSafe(gl, 'pixelStorei');
+  const bindTexture = readPropSafe(gl, 'bindTexture');
+  const activeTexture = readPropSafe(gl, 'activeTexture');
   if (typeof pixelStorei === 'function') {
     for (const [pname, value] of state.unpack) {
       try { pixelStorei.call(gl, pname, value); } catch (_err) { /* best-effort */ }
