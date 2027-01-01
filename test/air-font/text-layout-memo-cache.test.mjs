@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import {
   createTextLayoutKernel,
   clearTextLayoutMemoCaches,
+  getTextLayoutMemoCacheStats,
   TEXT_LAYOUT_KERNEL_ABI,
 } from '../../src/air-font/text-layout.mjs';
 
@@ -17,6 +18,8 @@ const FONT_TAGS = new Map([
   ['FAF1-FONT-B', 0.75],
 ]);
 const MEMO_LIMIT = 4096;
+const MEMO_MAX_TEXT_LENGTH = 4096;
+const MEMO_CHAR_BUDGET = 262144;
 
 function makeFakeKernelExports() {
   const memory = { buffer: new ArrayBuffer(1 << 20) };
@@ -269,4 +272,74 @@ test('clearTextLayoutMemoCaches and facade dispose drop memo entries', () => {
     () => disposed.kernel.measure('abc', opts),
     (error) => error && error.code === 'TEXT_LAYOUT_KERNEL_DISPOSED',
   );
+});
+
+test('facade dispose unregisters its memo reset hooks (no registry leak)', () => {
+  const baseline = getTextLayoutMemoCacheStats();
+  const facades = [];
+  for (let i = 0; i < 5; i += 1) {
+    const { kernel } = makeKernel();
+    kernel.measure('abc', { fontSizePx: 16 });
+    kernel.breakOpportunities('abc def', { preserveSpaces: false });
+    facades.push(kernel);
+  }
+  const live = getTextLayoutMemoCacheStats();
+  assert.equal(live.kernelResets, baseline.kernelResets + 10, 'two reset hooks per live facade');
+  assert.equal(live.kernelCaches, baseline.kernelCaches + 10);
+  for (const kernel of facades) kernel.dispose();
+  assert.deepEqual(
+    getTextLayoutMemoCacheStats(),
+    baseline,
+    'disposed facades must drop their reset hooks and cache handles',
+  );
+  clearTextLayoutMemoCaches();
+  assert.deepEqual(getTextLayoutMemoCacheStats(), baseline, 'clearing after dispose stays clean');
+});
+
+test('memo respects the retained-char budget and the max cached text length', () => {
+  const { kernel, calls } = makeKernel();
+  const opts = { fontSizePx: 16 };
+  const length = 4000;
+  const longTexts = [];
+  for (let i = 0; i < 70; i += 1) {
+    const prefix = `t${i.toString(36)}:`;
+    longTexts.push(prefix + 'a'.repeat(length - prefix.length));
+  }
+  const firstResult = kernel.measure(longTexts[0], opts);
+  const firstBreak = kernel.breakOpportunities(longTexts[0], { preserveSpaces: false });
+  for (let i = 1; i < longTexts.length; i += 1) {
+    kernel.measure(longTexts[i], opts);
+    kernel.breakOpportunities(longTexts[i], { preserveSpaces: false });
+  }
+  // 70 * 4000 chars exceeds the 262144-char budget, so the oldest entry evicts
+  // long before the entry-count limit is reached.
+  assert.equal(calls.measure, longTexts.length);
+  assert.equal(calls.breakOpportunities, longTexts.length);
+
+  // Most recent entry stays hot.
+  kernel.measure(longTexts[longTexts.length - 1], opts);
+  assert.equal(calls.measure, longTexts.length, 'recent long text must stay cached');
+
+  // Evicted oldest entry re-crosses the kernel and still returns the exact result.
+  assert.deepEqual(kernel.measure(longTexts[0], opts), firstResult);
+  assert.equal(calls.measure, longTexts.length + 1, 'oldest long text must re-cross the kernel');
+  assert.deepEqual(
+    kernel.breakOpportunities(longTexts[0], { preserveSpaces: false }),
+    firstBreak,
+  );
+  assert.equal(calls.breakOpportunities, longTexts.length + 1);
+
+  // Texts over the max cached length bypass the memo and stay semantically exact.
+  const huge = 'x'.repeat(MEMO_MAX_TEXT_LENGTH + 1);
+  const hugeFirst = kernel.measure(huge, opts);
+  const hugeSecond = kernel.measure(huge, opts);
+  assert.deepEqual(hugeSecond, hugeFirst);
+  assert.equal(calls.measure, longTexts.length + 3, 'oversize text must not be memoized');
+  const hugeBreakFirst = kernel.breakOpportunities(huge, { preserveSpaces: false });
+  const hugeBreakSecond = kernel.breakOpportunities(huge, { preserveSpaces: false });
+  assert.deepEqual(hugeBreakSecond, hugeBreakFirst);
+  assert.equal(calls.breakOpportunities, longTexts.length + 3);
+
+  assert.ok(getTextLayoutMemoCacheStats().itemPlanChars >= 0);
+  assert.ok(MEMO_CHAR_BUDGET >= MEMO_MAX_TEXT_LENGTH);
 });
