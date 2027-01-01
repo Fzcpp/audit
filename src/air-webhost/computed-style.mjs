@@ -55,8 +55,15 @@
  *   collapse. A side whose computed border style is `none` computes
  *   `border-*-width` to `0px` (CSS 2.1 computed border-width rule) when the
  *   side widths agree. `outline-style` / `outline-width` presence come from
- *   the rev2 extras flags; the exact outline width/color/offset are not in
- *   the v2 contract.
+ *   the rev2 extras flags; the exact outline width/color are not in the v2
+ *   record contract, so they follow the medium/currentcolor conventions.
+ * - `cursor`, `direction`, `writing-mode`, `word-spacing` and `outline-offset`
+ *   serialize from the kernel's resolved SCX1 computed-extras row
+ *   (`getComputedExtraStyle`, read directly from a kernel view or through the
+ *   host bridge's `kernelFacade`): cursor URL-list/keyword text, direction and
+ *   writing-mode keyword names, word-spacing as `normal` / px / percent per its
+ *   kind code, and outline-offset as px. A host without the extras surface
+ *   keeps the CSS initial values.
  * - Grid/flex placement and text-overflow serialize from their v2 words:
  *   `align-self` / `justify-self` / `align-content` / `justify-items` from
  *   the alignment enum words, `order` from the order kind/i32 words,
@@ -671,6 +678,40 @@ function fmtColor(color) {
   const b = channel(color.b);
   if (!Number.isFinite(alpha) || alpha >= 1) return `rgb(${r}, ${g}, ${b})`;
   return `rgba(${r}, ${g}, ${b}, ${fmtNum(Math.max(0, alpha))})`;
+}
+
+// SCX1 computed-extras values: keyword names are already CSS strings; the
+// word-spacing kind selects `normal`, px (value already resolved to px) or a
+// percentage number.
+function cursorCss(extra) {
+  if (!extra || typeof extra !== 'object') return undefined;
+  if (typeof extra.cursor === 'string' && extra.cursor !== '') return extra.cursor;
+  const prefix = typeof extra.cursorUrlPrefix === 'string' ? extra.cursorUrlPrefix : '';
+  const keyword = typeof extra.cursorKeyword === 'string' ? extra.cursorKeyword : '';
+  if (keyword !== '') return `${prefix}${keyword}`;
+  return undefined;
+}
+
+function wordSpacingCss(extra) {
+  if (!extra || typeof extra !== 'object') return undefined;
+  const kind = extra.wordSpacingKind;
+  if (kind === 0) return 'normal';
+  const value = Number(extra.wordSpacingValue);
+  if (!Number.isFinite(value)) return undefined;
+  if (kind === 1) return fmtPx(value);
+  if (kind === 2) return `${fmtNum(value)}%`;
+  const kindName = extra.wordSpacingKindName;
+  if (kindName === 'normal') return 'normal';
+  if (kindName === 'px') return fmtPx(value);
+  if (kindName === 'percent') return `${fmtNum(value)}%`;
+  return undefined;
+}
+
+function outlineOffsetCss(extra) {
+  if (!extra || typeof extra !== 'object') return undefined;
+  if (extra.outlineOffsetPx === undefined || extra.outlineOffsetPx === null) return undefined;
+  const px = Number(extra.outlineOffsetPx);
+  return Number.isFinite(px) ? fmtPx(px) : undefined;
 }
 
 function collapse4(values) {
@@ -1876,9 +1917,10 @@ function initialValuesObject() {
   return values;
 }
 
-function buildValuesFromV2(words, tables, viewport, box) {
+function buildValuesFromV2(words, tables, viewport, box, extraStyle) {
   const values = {};
   for (const [key, value] of Object.entries(INITIAL_VALUES)) values[key] = value;
+  const extra = extraStyle && typeof extraStyle === 'object' ? extraStyle : null;
   const vp = viewportDims(viewport);
   const fontSize = rowFontSize(words);
   const ctx = { fontSize, viewport: vp };
@@ -1911,6 +1953,12 @@ function buildValuesFromV2(words, tables, viewport, box) {
   values['text-transform'] = TEXT_TRANSFORM_NAMES[words[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM] >>> 0] || 'none';
   values.visibility = VISIBILITY_NAMES[words[STYLE_V2_PAINT_WORD.VISIBILITY] >>> 0] || 'visible';
   values['pointer-events'] = POINTER_EVENTS_NAMES[words[STYLE_V2_PAINT_WORD.POINTER_EVENTS] >>> 0] || 'auto';
+  if (extra) {
+    const cursor = cursorCss(extra);
+    if (cursor !== undefined) values.cursor = cursor;
+    if (typeof extra.direction === 'string' && extra.direction !== '') values.direction = extra.direction;
+    if (typeof extra.writingMode === 'string' && extra.writingMode !== '') values['writing-mode'] = extra.writingMode;
+  }
 
   for (const [prop, unitWord, valueWord, fallback, autoAllowed] of BOX_LENGTH_SLOTS) {
     values[prop] = boxLengthCss(words, unitWord, valueWord, ctx, fallback, autoAllowed);
@@ -1997,7 +2045,8 @@ function buildValuesFromV2(words, tables, viewport, box) {
   else if (lineHeightKind === STYLE_V2_KIND.lineHeight.unitless) values['line-height'] = fmtPx(lineHeightValue * fontSize);
   else values['line-height'] = fmtPx(fontSize * 1.2);
   values['letter-spacing'] = fmtPx(readV2F32Word(words, STYLE_V2_PAINT_WORD.LETTER_SPACING));
-  values['word-spacing'] = 'normal';
+  const wordSpacing = wordSpacingCss(extra);
+  if (wordSpacing !== undefined) values['word-spacing'] = wordSpacing;
 
   const extrasRow = sideRowFor(words, tables, 'textExtras');
   const extras = textExtrasFromRow(extrasRow);
@@ -2195,7 +2244,8 @@ function buildValuesFromV2(words, tables, viewport, box) {
   values['outline-style'] = outlineStyle;
   values['outline-width'] = outlineNone ? '0px' : '3px';
   values['outline-color'] = outlineNone ? 'rgb(0, 0, 0)' : fmtColor(color);
-  values['outline-offset'] = '0px';
+  const outlineOffset = outlineOffsetCss(extra);
+  if (outlineOffset !== undefined) values['outline-offset'] = outlineOffset;
   values.outline = outlineNone ? '' : `${values['outline-width']} ${outlineStyle} ${values['outline-color']}`;
 
   // Table side row.
@@ -2270,11 +2320,15 @@ const INHERITED_PROPERTIES = Object.freeze([
   'font-style',
   'line-height',
   'letter-spacing',
+  'word-spacing',
   'text-align',
   'white-space',
   'text-transform',
   'visibility',
   'pointer-events',
+  'cursor',
+  'direction',
+  'writing-mode',
   'text-shadow',
   'font-variant-numeric',
   'text-stroke-width',
@@ -2816,6 +2870,30 @@ export function createComputedStyleService(options = {}) {
     }
   }
 
+  // The resolved SCX1 computed-extras row (cursor, direction, writing-mode,
+  // word-spacing, outline offset) from the kernel resolver view, or from the
+  // host bridge's underlying `kernelFacade` when the bridge does not forward
+  // the getter. Absent extras surface => null (CSS initial values stay).
+  function readExtraStyle(resolver, node, pseudoName) {
+    if (!resolver || typeof resolver !== 'object') return null;
+    const facade = resolver.kernelFacade && typeof resolver.kernelFacade === 'object'
+      ? resolver.kernelFacade
+      : null;
+    const target = typeof resolver.getComputedExtraStyle === 'function'
+      ? resolver
+      : (facade && typeof facade.getComputedExtraStyle === 'function' ? facade : null);
+    if (!target) return null;
+    try {
+      const extra = pseudoName
+        ? target.getComputedExtraStyle(node, pseudoName)
+        : target.getComputedExtraStyle(node);
+      return extra && typeof extra === 'object' ? extra : null;
+    } catch (error) {
+      if (isStyleKernelResolverError(error)) throw error;
+      return null;
+    }
+  }
+
   function readPseudoContent(resolver, node, pseudoName, resolveOptions) {
     if (!resolver || typeof resolver.getPseudoContent !== 'function') return null;
     try {
@@ -2918,7 +2996,8 @@ export function createComputedStyleService(options = {}) {
         if (!box || typeof box !== 'object') box = null;
       }
       if (!box) box = decodeComputedBox(row, sideTables);
-      values = buildValuesFromV2(row, sideTables, viewport, box);
+      const extraStyle = readExtraStyle(resolver, element, pseudoName);
+      values = buildValuesFromV2(row, sideTables, viewport, box, extraStyle);
       if (pseudoName) contentInfo = readPseudoContent(resolver, element, pseudoName, resolveOptions);
     } else {
       // No usable v2 row (unresolved node, resolver-less host, row rejected
@@ -2928,7 +3007,8 @@ export function createComputedStyleService(options = {}) {
         contentInfo = readPseudoContent(resolver, element, pseudoName, resolveOptions);
         if (originRow) {
           const originBox = decodeComputedBox(originRow, sideTables);
-          const originValues = buildValuesFromV2(originRow, sideTables, viewport, originBox);
+          const originExtra = readExtraStyle(resolver, element, null);
+          const originValues = buildValuesFromV2(originRow, sideTables, viewport, originBox, originExtra);
           applyInheritedFromOrigin(values, originValues);
         }
       }
