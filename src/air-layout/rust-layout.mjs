@@ -3392,24 +3392,39 @@ function ust1PushRow(ctx, kind, row) {
 
 const UST1_POOL_CATEGORIES = Object.freeze(['resources', 'fontFamilies', 'keyframes', 'properties', 'gridLineNames']);
 
-// Invert the resolver's string->1-based-id interner maps into id->string
-// lookup arrays for UST1 pool remapping.
+// Build id->string lookup arrays for UST1 pool remapping. The JS resolver keeps
+// live string->1-based-id interner maps; the style kernel decodes 0-based
+// string pool arrays on the side tables itself (id 1 -> raw[0]). Interner map
+// entries win when present, and the kernel pool only fills gaps (string
+// elements only; non-string pool entries keep the interner-only behavior).
 function ust1CategoryPools(sideTables) {
   const pools = {};
   for (const category of UST1_POOL_CATEGORIES) pools[category] = null;
   if (!sideTables || typeof sideTables !== 'object') return pools;
   let interner = null;
   try { interner = getStyleRecordV2Interner(sideTables); } catch (_internerErr) { interner = null; }
-  if (!interner || typeof interner !== 'object') return pools;
   for (const category of UST1_POOL_CATEGORIES) {
-    const source = interner[category];
-    if (!source || typeof source.forEach !== 'function') continue;
-    const byId = [];
-    try {
-      source.forEach((id, text) => {
-        if (Number.isInteger(id) && id > 0 && typeof text === 'string') byId[id] = text;
-      });
-    } catch (_poolErr) { continue; }
+    let byId = null;
+    const source = interner && typeof interner === 'object' ? interner[category] : null;
+    if (source && typeof source.forEach === 'function') {
+      try {
+        source.forEach((id, text) => {
+          if (Number.isInteger(id) && id > 0 && typeof text === 'string') {
+            if (!byId) byId = [];
+            byId[id] = text;
+          }
+        });
+      } catch (_poolErr) { /* fall through to the kernel pool below */ }
+    }
+    const raw = sideTables[category];
+    if (Array.isArray(raw)) {
+      for (let i = 0; i < raw.length; i += 1) {
+        const value = raw[i];
+        if (typeof value !== 'string' || value.length === 0) continue;
+        if (!byId) byId = [];
+        if (typeof byId[i + 1] !== 'string') byId[i + 1] = value;
+      }
+    }
     pools[category] = byId;
   }
   return pools;
