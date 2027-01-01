@@ -446,7 +446,6 @@ export function normalizeResolverViewport(options = {}) {
       entry.saRight = saRight;
       entry.saBottom = saBottom;
       entry.saLeft = saLeft;
-      entry.raw.set ? entry.raw.set(probe.raw) : null;
       for (let i = 0; i < probe.raw.length; i += 1) entry.raw[i] = probe.raw[i];
       entry.result = result;
     }
