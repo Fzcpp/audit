@@ -11,7 +11,11 @@
  * - depthMask(false)
  * - bindFramebuffer(FRAMEBUFFER, null)
  *
- * 可选快照：默认对 SNAPSHOT_PARAMS 逐个 getParameter 保存，afterUiPass 时只调用真实 WebGL2 API 恢复：
+ * 可选快照：默认对 SNAPSHOT_PARAMS 保存状态，afterUiPass 时只调用真实 WebGL2 API 恢复。
+ * 每个 gl 上下文首次捕获时用 getParameter 播种缓存，并包装 viewport/enable/disable/
+ * blendFunc/blendFuncSeparate/colorMask/depthMask/bindFramebuffer/deleteFramebuffer 保持缓存
+ * 同步；之后稳态捕获直接读缓存（数组返回冻结副本），不再逐个 getParameter。上下文方法
+ * 被外部替换或不可包装（frozen/代理）时自动退回逐项 getParameter 原路径，保证恢复正确。
  * - 布尔开关（BLEND、CULL_FACE、DEPTH_TEST、STENCIL_TEST、SCISSOR_TEST、RASTERIZER_DISCARD 等）→
  *   `value ? gl.enable(param) : gl.disable(param)`
  * - BLEND_SRC_RGB / BLEND_DST_RGB / BLEND_SRC_ALPHA / BLEND_DST_ALPHA → 合并为一次 `gl.blendFuncSeparate`；
