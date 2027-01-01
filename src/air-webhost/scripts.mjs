@@ -781,13 +781,6 @@ function matchPrescriptEntry(index, source, runtimeUrl, allowDynamicImport) {
   return { entry: pick };
 }
 
-function sidecarRuntimeHit(index, source, runtimeUrl, allowDynamicImport) {
-  const found = matchPrescriptEntry(index, source, runtimeUrl, allowDynamicImport);
-  if (!found) return null;
-  const rebound = rebindSidecarParsed(found.entry, runtimeUrl);
-  return rebound || null;
-}
-
 /**
  * Create a runScripts(options) function bound to a virtual document/window.
  *
@@ -1014,6 +1007,7 @@ export function createScriptRunner(context) {
         if (rec && rec.sidecarParsed) {
           const sourceText = rec.source === null || rec.source === undefined ? '' : rec.source;
           const fallback = runTransformModuleSource(sourceText, rec.url);
+          persistedMalformedKeys.add(rec.url);
           rec.parsed = fallback;
           rec.sidecarParsed = null;
           rec.state = 'prepared';
@@ -1488,7 +1482,7 @@ export function createScriptRunner(context) {
       return out;
     }
 
-    function computeStaticExports(record, cache, validating) {
+    function computeStaticExports(record, cache) {
       if (cache.has(record)) return cache.get(record);
       if (record.sidecarParsed && !isValidSidecarParsed(record.parsed)) {
         throw sidecarInternalError(record, 'sidecar parsed metadata failed validation during link');
@@ -1552,7 +1546,6 @@ export function createScriptRunner(context) {
         if (dep) validateModuleLinks(dep, seen);
       }
       const exportCache = new Map();
-      let linkFailure = null;
       const hasSidecarParsedInLinkGraph = (() => {
         let found = false;
         const seenRecords = new Set();
@@ -1574,7 +1567,6 @@ export function createScriptRunner(context) {
       }
       function recordLinkFailure(failure) {
         if (hasSidecarParsedInLinkGraph) {
-          linkFailure = failure;
           throw sidecarInternalError(record, 'sidecar parsed export metadata is inconsistent with linked dependencies');
         }
         record.state = 'failed';
@@ -2359,7 +2351,7 @@ export function createScriptRunner(context) {
         await evaluateRecord(entryRecord);
       } catch (err) {
         if (err && err.__airSidecarInternal) {
-          recordMalformedSidecarHit(null, null, entryRecord.url);
+          persistedMalformedKeys.add(entryRecord.url);
           rollbackSidecarRecords();
           evalContext.evaluatedOrder.length = 0;
           await evaluateRecord(entryRecord);
