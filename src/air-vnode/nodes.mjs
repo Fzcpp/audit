@@ -2829,7 +2829,9 @@ export class VNode {
     // detach+新建+attach 三趟树操作）。直写 _data 而非走 data setter，是为与旧
     // 路径脏记录形状逐位一致：旧 detach/insert 只记父节点记录（TEXT|CHILD_LIST|
     // REMOVE 合并后），setter 会额外记一条子文本 TEXT 记录（跨文档剪枝计数可观测）。
-    // select 选中性算法与旧 _detachChild/_afterChildInsert 同步复刻。
+    // 单文本快路径不改 childNodes 结构、节点身份不变，故不递增拓扑 epoch（scene
+    // pass walk 的 O(1) 命中在逐帧 HUD 文本更新期间保持有效）；select 选中性算法
+    // 与旧 _detachChild/_afterChildInsert 同步复刻。
     if (n === 1 && kids[0].nodeType === 3 && v !== '') {
       kids[0]._data = v;
       const sel = (this.nodeType === 1 && this._tagLower === 'select') ? this : ancestorSelectOf(this);
@@ -2917,7 +2919,8 @@ export class VNode {
   }
   // ---- 内部脏通知 ----
   _enqueueDirty(mask) {
-    if ((mask & DIRTY.CHILD_LIST) !== 0) bumpChildListEpoch();
+    // 拓扑 epoch 只由 linkChild/unlinkChild 的真实子节点挂载/摘除递增；纯 _data
+    // 文本改写（单文本快路径）与已挂载节点的属性/样式脏位不改变树序。
     const doc = this.ownerDocument;
     if (doc && typeof doc._enqueueDirty === 'function') doc._enqueueDirty(this, mask);
   }
