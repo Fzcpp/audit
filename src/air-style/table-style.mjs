@@ -151,16 +151,32 @@ function trimCssWhitespace(text) {
 
 function asciiLowerCase(text) {
   let out = '';
+  let last = 0;
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
-    out += code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : text[i];
+    if (code >= 65 && code <= 90) {
+      out += text.slice(last, i) + String.fromCharCode(code + 32);
+      last = i + 1;
+    }
   }
-  return out;
+  return last === 0 ? text : out + text.slice(last);
+}
+
+const KEYWORD_NORMALIZE_MEMO = new Map();
+const KEYWORD_NORMALIZE_MEMO_LIMIT = 256;
+
+function normalizeKeyword(text) {
+  const cached = KEYWORD_NORMALIZE_MEMO.get(text);
+  if (cached !== undefined) return cached;
+  const low = asciiLowerCase(trimCssWhitespace(text));
+  if (KEYWORD_NORMALIZE_MEMO.size >= KEYWORD_NORMALIZE_MEMO_LIMIT) KEYWORD_NORMALIZE_MEMO.clear();
+  KEYWORD_NORMALIZE_MEMO.set(text, low);
+  return low;
 }
 
 function parseTableKeyword(text, keywords) {
   if (typeof text !== 'string') return null;
-  const low = asciiLowerCase(trimCssWhitespace(text));
+  const low = normalizeKeyword(text);
   return keywords.has(low) ? low : null;
 }
 
