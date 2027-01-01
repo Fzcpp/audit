@@ -35,9 +35,9 @@ function instantiate(bytes) {
 
 const V5_CORE = instantiate(V5_WASM);
 const V5_BINDING = { exports: V5_CORE.exports, memory: V5_CORE.memory };
-// M363 S2h-4: kernel mode host-samples animations when the core exposes the
-// air_anim_* namespace. A core without it leaves the legacy pre-scan gate in
-// charge so the STAGING_UNSUPPORTED_ANIMATION telemetry path stays reachable.
+// M363 S2h-4: the kernel-only path host-samples animations when the core exposes
+// the air_anim_* namespace. A core without it leaves the legacy pre-scan gate
+// in charge so the STAGING_UNSUPPORTED_ANIMATION telemetry path stays reachable.
 const NO_ANIM_CORE_EXPORTS = {};
 for (const key of Object.keys(V5_CORE.exports)) {
   if (!key.startsWith('air_anim_')) NO_ANIM_CORE_EXPORTS[key] = V5_CORE.exports[key];
@@ -129,7 +129,6 @@ function makeRig(options = {}) {
     viewport: VP,
     now: () => 1000,
   };
-  if (options.mode !== undefined) deps.renderPlanMode = options.mode;
   if (options.fallback !== undefined) deps.renderPlanFallback = options.fallback;
   if (options.deps) Object.assign(deps, options.deps);
   const runtime = createAirRuntime(deps);
@@ -138,7 +137,7 @@ function makeRig(options = {}) {
 }
 
 test('M320 runtime: renderPlan aggregate starts zeroed and keeps top-level kernel counters; snapshots are fresh objects', () => {
-  const rig = makeRig({ mode: 'kernel', deps: { renderPlanCore: V5_BINDING } });
+  const rig = makeRig({ deps: { renderPlanCore: V5_BINDING } });
   const stats = rig.runtime.getStats();
   assert.equal(stats.kernelPlanBuilds, 0, 'top-level kernelPlanBuilds compatibility field');
   assert.equal(stats.kernelFallbacks, 0, 'top-level kernelFallbacks compatibility field');
@@ -186,7 +185,7 @@ test('M320 runtime: kernel fail-closed counters, rates and structured frame fail
     },
     memory: V5_CORE.memory,
   };
-  const rig = makeRig({ mode: 'kernel', deps: { renderPlanCore: wrapped } });
+  const rig = makeRig({ deps: { renderPlanCore: wrapped } });
 
   // Frame 1: kernel unsupported feature 17 fails closed.
   const first = rig.runtime.renderFrame(1000);
@@ -272,7 +271,6 @@ test('M320 runtime: kernel fail-closed counters, rates and structured frame fail
 
 test('M320 runtime: pre-scan failure fields (feature/reason/stage/nodeId) and counters', () => {
   const animRig = makeRig({
-    mode: 'kernel',
     rules: ANIMATION_RULES,
     deps: { renderPlanCore: NO_ANIM_CORE_BINDING, keyframesOf: () => null },
   });
@@ -298,7 +296,6 @@ test('M320 runtime: pre-scan failure fields (feature/reason/stage/nodeId) and co
   // Text-gradient stop cap pre-scan carries an explicit reason string (v2 rev2/rev3 textGradient row).
   const reasonStops = Array.from({ length: 23 }, (_, i) => 'rgb(' + i + ',' + i + ',' + i + ') ' + ((i * 100) / 22) + '%').join(', ');
   const reasonRig = makeRig({
-    mode: 'kernel',
     rules: [...SUPPORTED_RULES, { selector: '.card', declarations: { 'background-clip': 'text', 'text-gradient': 'linear-gradient(90deg, ' + reasonStops + ')' } }],
     deps: {
       renderPlanCore: V5_BINDING,
@@ -321,7 +318,6 @@ test('M320 runtime: pre-scan failure fields (feature/reason/stage/nodeId) and co
 
 test('M413 runtime: removed renderPlanFallback cannot rescue a typed failure (fail-closed telemetry)', () => {
   const rig = makeRig({
-    mode: 'kernel',
     fallback: 'js',
     rules: SUPPORTED_RULES,
     deps: { renderPlanCore: featureBinding(17) },
@@ -357,7 +353,6 @@ test('M320 runtime: kernel feature codes 25..29 use the local label map', () => 
   for (const [codeText, label] of Object.entries(labels)) {
     const code = Number(codeText);
     const rig = makeRig({
-      mode: 'kernel',
       deps: { renderPlanCore: featureBinding(code, 42) },
     });
     const res = rig.runtime.renderFrame(1000);
@@ -378,8 +373,8 @@ test('M320 runtime: kernel feature codes 25..29 use the local label map', () => 
   }
 });
 
-test('M320 runtime: non-core kernel-mode failures stay out of the typed fail-closed counters', () => {
-  const rig = makeRig({ mode: 'kernel' });
+test('M320 runtime: non-core kernel-only failures stay out of the typed fail-closed counters', () => {
+  const rig = makeRig({});
   const res = rig.runtime.renderFrame(1000);
   assert.equal(res.rendered, false);
   assert.equal(res.code, 'KERNEL_UNAVAILABLE');
