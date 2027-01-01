@@ -439,6 +439,41 @@ test('m375: dpr=2 with scale 0.6 game backing maps into the 2000x1800 native buf
   }
 });
 
+test('m375: fractional-DPR full-viewport identity keeps near-unity ratio (no letterbox key)', async () => {
+  // P2: vpW=325 at dpr=1.25 -> native 406; an unscaled game backing is also
+  // 406x375, so ratioX = (406/325)*(325/406) round-trips to 0.9999999999999999.
+  // The near-unity shortcut must still treat this as identity: no `letterbox`
+  // diagnostics key and verbatim passthrough of the game viewport.
+  const vpFrac = { width: 325, height: 300, dpr: 1.25 };
+  const fullFrac = { x: 0, y: 0, w: 325, h: 300 };
+  const { boot, envBundle } = letterboxBoot({
+    viewport: vpFrac,
+    html: fullHtml(),
+    stub: stubWithBoxes({ stage: fullFrac }),
+  });
+  try {
+    await boot.init();
+    const screen = envBundle.screenCanvas;
+    assert.equal(screen.width, 406);
+    assert.equal(screen.height, 375);
+    const canvas = boot.doc.getElementById('stage');
+    canvas.width = 406;
+    canvas.height = 375;
+    const info = boot.getDiagnostics().screenCanvas;
+    assert.equal(info.width, 406);
+    assert.equal(info.height, 375);
+    assert.equal('letterbox' in info, false,
+      'fractional-DPR full-viewport identity keeps the pre-M990 diagnostics shape (no letterbox key)');
+    const gl = envBundle.gl;
+    gl.clearCallLog();
+    gl.viewport(0, 0, 406, 375);
+    assert.deepEqual(viewportCalls(gl), [[0, 0, 406, 375]],
+      'game viewport passes through verbatim at fractional DPR');
+  } finally {
+    boot.dispose();
+  }
+});
+
 test('m990: non-letterbox full-viewport game is unchanged (identity mapping, verbatim viewport)', async () => {
   const { boot, envBundle } = letterboxBoot({
     html: fullHtml(),

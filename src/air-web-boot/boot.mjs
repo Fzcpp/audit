@@ -2807,9 +2807,11 @@ export function createAirGameBoot(input = {}) {
   //     full-viewport backing (a native resize clears the buffer; the game
   //     redraws next frame).
   // Full-viewport (non-letterbox) games — layout rect == viewport rect,
-  // native backing == viewport*dpr, AND game backing scale == native (ratio 1),
-  // or no layout yet — keep the pre-M990 behavior byte-for-byte: ratio 1,
-  // offset 0, and the proxy is never installed. A game whose backing is
+  // native backing == viewport*dpr, AND game backing scale == native (ratio
+  // near-unity, within 1e-9 — an exact === 1 misses the float round-trip
+  // (nw/vpW)*(rect/bw) at fractional DPR), or no layout yet — keep the
+  // pre-M990 behavior byte-for-byte: ratio 1, offset 0, and the proxy is
+  // never installed. A game whose backing is
   // scaled (e.g. Three auto-quality pixelRatio 0.6 -> backing 600x540 in a
   // 1000x900 rect) has ratioX/ratioY != 1, so it is NOT identity even though
   // its layout rect equals the viewport: its viewport() calls must be
@@ -2886,13 +2888,19 @@ export function createAirGameBoot(input = {}) {
     const ratioY = (nh / vpH) * rectScaleY;
     // Identity (no proxy mapping) requires BOTH the layout rect to be the
     // full viewport AND the game's own backing scale to match the native
-    // buffer (ratioX/ratioY === 1). A full-viewport game with a scaled
+    // buffer (ratioX/ratioY near-unity). A full-viewport game with a scaled
     // backing (Three auto-quality pixelRatio 0.6 -> 600x540 backing in a
     // 1000x900 rect) has ratio 1.6667 and must still be mapped, otherwise
     // its viewport(0,0,600,540) would land in the bottom-left sub-rect.
+    // Near-unity (within 1e-9) rather than === 1: for an unscaled
+    // full-viewport game at fractional DPR, (nw/vpW)*(vpW/nw) round-trips to
+    // 0.9999999999999999 (e.g. vpW=325, dpr=1.25 -> nw=406) and an exact
+    // compare would wrongly install a ~1e-16-off mapping plus a spurious
+    // `letterbox` diagnostics key.
+    const nearOne = (v) => Math.abs(v - 1) <= 1e-9;
     const isFullViewport = rect.x === 0 && rect.y === 0
       && rect.width === vpW && rect.height === vpH
-      && ratioX === 1 && ratioY === 1
+      && nearOne(ratioX) && nearOne(ratioY)
       && nw === Math.max(1, Math.round(vpW * (Number(viewport.dpr) > 0 ? Number(viewport.dpr) : 1)))
       && nh === Math.max(1, Math.round(vpH * (Number(viewport.dpr) > 0 ? Number(viewport.dpr) : 1)));
     if (isFullViewport) return null;
