@@ -207,22 +207,25 @@ export function resetScenePassWalkStats() {
   walkOrderStats.nodeVisits = 0;
 }
 
+const ancestorIdScratch = new Array(1024);
+
+/** Fill the module scratch with the main canvas ancestor ids; returns the used count (no alloc). */
 function fillAncestorIds(node) {
-  const out = [];
+  let count = 0;
   let cur = node && typeof node === 'object' ? node.parentNode : null;
   let guard = 0;
   while (cur && typeof cur === 'object' && guard < 1024) {
     const id = nodeIdOf(cur);
-    if (id >= 0) out.push(id);
+    if (id >= 0) ancestorIdScratch[count++] = id;
     cur = cur.parentNode;
     guard += 1;
   }
-  return out;
+  return count;
 }
 
-function ancestorIdsContain(ids, nodeId) {
-  for (let i = 0; i < ids.length; i += 1) {
-    if (ids[i] === nodeId) return true;
+function ancestorIdsContain(count, nodeId) {
+  for (let i = 0; i < count; i += 1) {
+    if (ancestorIdScratch[i] === nodeId) return true;
   }
   return false;
 }
@@ -257,7 +260,7 @@ export function buildScenePassGraph(input = {}) {
     if (!ranks) ranks = EMPTY_RANKS;
     const canvasId = nodeIdOf(mainCanvas);
     const canvasRank = canvasId >= 0 ? ranks.get(canvasId) : undefined;
-    const ancestorIds = fillAncestorIds(mainCanvas);
+    const ancestorCount = fillAncestorIds(mainCanvas);
     let count = 0;
     while (count < total) {
       const item = items[count];
@@ -271,7 +274,7 @@ export function buildScenePassGraph(input = {}) {
         count += 1;
         continue;
       }
-      if (ancestorIds.length > 0 && ancestorIdsContain(ancestorIds, nodeId)) {
+      if (ancestorCount > 0 && ancestorIdsContain(ancestorCount, nodeId)) {
         count += 1;
         continue;
       }
@@ -347,7 +350,7 @@ function sliceMirrorEntries(entries, start, end) {
     if (!entry || typeof entry !== 'object' || !Number.isInteger(entry.itemIndex)) continue;
     const mapped = remapIndex(entry.itemIndex, start, count);
     if (mapped < 0) continue;
-    out.push({ ...entry, itemIndex: mapped });
+    out.push(mapped === entry.itemIndex ? entry : { ...entry, itemIndex: mapped });
   }
   return out;
 }
@@ -362,7 +365,7 @@ function sliceTextRunMirror(runs, start, end) {
     if (!run || typeof run !== 'object' || !Number.isInteger(run.instanceIndex)) continue;
     const mapped = remapIndex(run.instanceIndex, start, count);
     if (mapped < 0) continue;
-    out.push({ ...run, instanceIndex: mapped });
+    out.push(mapped === run.instanceIndex ? run : { ...run, instanceIndex: mapped });
   }
   return out;
 }
@@ -383,7 +386,7 @@ function sliceBackgroundLayersMirror(entries, start, end) {
         const layer = sourceLayers[j];
         if (!layer || typeof layer !== 'object' || !Number.isInteger(layer.itemIndex)) continue;
         const mapped = remapIndex(layer.itemIndex, start, count);
-        if (mapped >= 0) layers.push({ ...layer, itemIndex: mapped });
+        if (mapped >= 0) layers.push(mapped === layer.itemIndex ? layer : { ...layer, itemIndex: mapped });
       }
     }
     if (layers.length === 0) continue;
