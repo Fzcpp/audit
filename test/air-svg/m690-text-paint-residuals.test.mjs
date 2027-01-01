@@ -64,7 +64,7 @@ test('M690: camelCase font keys and stop/flood opacity bake as numbers', () => {
   assert.match(out, /text-anchor="end"/);
 });
 
-test('M690: kernel text rules bake font-size/letter-spacing/fonts', { todo: '内核 SVG 载体缺口：serialize normalizeResolved 仅从 v2 行取 color/opacity，SVG font 属性未接入（同 m566）' }, () => {
+test('M690: kernel text rules bake font-size/letter-spacing/fonts', () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,

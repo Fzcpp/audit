@@ -118,7 +118,7 @@ test('M1007 fractional stylesheet opacity multiplies/emits instead of omitting',
   resolver.dispose();
 });
 
-test('M1007 display none on a <g> hides the whole subtree', { todo: 'kernel v2 row carries display:none (word 1) but svg-query normalizeResolved lifts only color/opacity from v2 rows: stylesheet display:none has no standalone SVG carrier on the kernel-only path' }, () => {
+test('M1007 display none on a <g> hides the whole subtree', () => {
   const doc = makeDoc();
   const host = doc.createElement('div');
   host.innerHTML = '<button class="hud-icon"><svg viewBox="0 0 24 24">'
@@ -137,7 +137,7 @@ test('M1007 display none on a <g> hides the whole subtree', { todo: 'kernel v2 r
   resolver.dispose();
 });
 
-test('M1007 visibility hidden rides as attribute and a visible child still shows', { todo: 'kernel v2 row carries visibility (paint word 87) but svg-query normalizeResolved lifts only color/opacity from v2 rows: stylesheet visibility has no standalone SVG carrier on the kernel-only path' }, () => {
+test('M1007 visibility hidden rides as attribute and a visible child still shows', () => {
   const doc = makeDoc();
   const host = doc.createElement('div');
   host.innerHTML = '<button class="hud-icon"><svg viewBox="0 0 24 24">'

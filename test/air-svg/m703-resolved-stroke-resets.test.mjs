@@ -348,7 +348,7 @@ test('M910: stop-opacity inherit copies the nearest ancestor value (inherited pr
   assert.match(stopTag, /stop-opacity="0\.3"/);
 });
 
-test('M703: quoted font-family survives from Map and kernel rule; unsafe family values fail closed', { todo: '内核 SVG 载体缺口：StyleRecord v2 无 stroke-detail/font/stop-opacity/visibility 槽位（同 m566）' } , () => {
+test('M703: quoted font-family survives from Map and kernel rule; unsafe family values fail closed', () => {
   const doc = makeDoc();
   const svg = parseSvg(
     doc,
