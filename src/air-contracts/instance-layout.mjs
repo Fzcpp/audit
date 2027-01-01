@@ -75,31 +75,32 @@ export function writeInstance(target, instanceIndex, fields) {
   // frozen stride-44 layout above (0,4,...,40); spelling them out avoids
   // the attrib-loop + dynamic `fields[name]` lookup on the per-instance
   // render hot path. Semantics are unchanged: falsy fields are skipped,
-  // each component is `Number(v) || 0`, and M1492 aRadius-only callers
-  // mirror the horizontal radii into the aRadiusY slot.
+  // each component is `Number(v) || 0` (numeric fast path skips the
+  // `Number()` call when the component is already a number), and M1492
+  // aRadius-only callers mirror the horizontal radii into the aRadiusY slot.
   const base = instanceIndex * INSTANCE_STRIDE_FLOATS;
   let v;
   v = fields.aPosSize;
-  if (v) { target[base] = Number(v[0]) || 0; target[base + 1] = Number(v[1]) || 0; target[base + 2] = Number(v[2]) || 0; target[base + 3] = Number(v[3]) || 0; }
+  if (v) { target[base] = (typeof v[0] === 'number' ? (v[0] || 0) : (Number(v[0]) || 0)); target[base + 1] = (typeof v[1] === 'number' ? (v[1] || 0) : (Number(v[1]) || 0)); target[base + 2] = (typeof v[2] === 'number' ? (v[2] || 0) : (Number(v[2]) || 0)); target[base + 3] = (typeof v[3] === 'number' ? (v[3] || 0) : (Number(v[3]) || 0)); }
   v = fields.aMatLoc1;
-  if (v) { target[base + 4] = Number(v[0]) || 0; target[base + 5] = Number(v[1]) || 0; target[base + 6] = Number(v[2]) || 0; target[base + 7] = Number(v[3]) || 0; }
+  if (v) { target[base + 4] = (typeof v[0] === 'number' ? (v[0] || 0) : (Number(v[0]) || 0)); target[base + 5] = (typeof v[1] === 'number' ? (v[1] || 0) : (Number(v[1]) || 0)); target[base + 6] = (typeof v[2] === 'number' ? (v[2] || 0) : (Number(v[2]) || 0)); target[base + 7] = (typeof v[3] === 'number' ? (v[3] || 0) : (Number(v[3]) || 0)); }
   v = fields.aMatLoc2;
-  if (v) { target[base + 8] = Number(v[0]) || 0; target[base + 9] = Number(v[1]) || 0; target[base + 10] = Number(v[2]) || 0; target[base + 11] = Number(v[3]) || 0; }
+  if (v) { target[base + 8] = (typeof v[0] === 'number' ? (v[0] || 0) : (Number(v[0]) || 0)); target[base + 9] = (typeof v[1] === 'number' ? (v[1] || 0) : (Number(v[1]) || 0)); target[base + 10] = (typeof v[2] === 'number' ? (v[2] || 0) : (Number(v[2]) || 0)); target[base + 11] = (typeof v[3] === 'number' ? (v[3] || 0) : (Number(v[3]) || 0)); }
   v = fields.aRadius;
-  if (v) { target[base + 12] = Number(v[0]) || 0; target[base + 13] = Number(v[1]) || 0; target[base + 14] = Number(v[2]) || 0; target[base + 15] = Number(v[3]) || 0; }
+  if (v) { target[base + 12] = (typeof v[0] === 'number' ? (v[0] || 0) : (Number(v[0]) || 0)); target[base + 13] = (typeof v[1] === 'number' ? (v[1] || 0) : (Number(v[1]) || 0)); target[base + 14] = (typeof v[2] === 'number' ? (v[2] || 0) : (Number(v[2]) || 0)); target[base + 15] = (typeof v[3] === 'number' ? (v[3] || 0) : (Number(v[3]) || 0)); }
   v = fields.aColor;
-  if (v) { target[base + 16] = Number(v[0]) || 0; target[base + 17] = Number(v[1]) || 0; target[base + 18] = Number(v[2]) || 0; target[base + 19] = Number(v[3]) || 0; }
+  if (v) { target[base + 16] = (typeof v[0] === 'number' ? (v[0] || 0) : (Number(v[0]) || 0)); target[base + 17] = (typeof v[1] === 'number' ? (v[1] || 0) : (Number(v[1]) || 0)); target[base + 18] = (typeof v[2] === 'number' ? (v[2] || 0) : (Number(v[2]) || 0)); target[base + 19] = (typeof v[3] === 'number' ? (v[3] || 0) : (Number(v[3]) || 0)); }
   v = fields.aParams;
-  if (v) { target[base + 20] = Number(v[0]) || 0; target[base + 21] = Number(v[1]) || 0; target[base + 22] = Number(v[2]) || 0; target[base + 23] = Number(v[3]) || 0; }
+  if (v) { target[base + 20] = (typeof v[0] === 'number' ? (v[0] || 0) : (Number(v[0]) || 0)); target[base + 21] = (typeof v[1] === 'number' ? (v[1] || 0) : (Number(v[1]) || 0)); target[base + 22] = (typeof v[2] === 'number' ? (v[2] || 0) : (Number(v[2]) || 0)); target[base + 23] = (typeof v[3] === 'number' ? (v[3] || 0) : (Number(v[3]) || 0)); }
   v = fields.aExtra;
-  if (v) { target[base + 24] = Number(v[0]) || 0; target[base + 25] = Number(v[1]) || 0; target[base + 26] = Number(v[2]) || 0; target[base + 27] = Number(v[3]) || 0; }
+  if (v) { target[base + 24] = (typeof v[0] === 'number' ? (v[0] || 0) : (Number(v[0]) || 0)); target[base + 25] = (typeof v[1] === 'number' ? (v[1] || 0) : (Number(v[1]) || 0)); target[base + 26] = (typeof v[2] === 'number' ? (v[2] || 0) : (Number(v[2]) || 0)); target[base + 27] = (typeof v[3] === 'number' ? (v[3] || 0) : (Number(v[3]) || 0)); }
   v = fields.aBorderColor;
-  if (v) { target[base + 28] = Number(v[0]) || 0; target[base + 29] = Number(v[1]) || 0; target[base + 30] = Number(v[2]) || 0; target[base + 31] = Number(v[3]) || 0; }
+  if (v) { target[base + 28] = (typeof v[0] === 'number' ? (v[0] || 0) : (Number(v[0]) || 0)); target[base + 29] = (typeof v[1] === 'number' ? (v[1] || 0) : (Number(v[1]) || 0)); target[base + 30] = (typeof v[2] === 'number' ? (v[2] || 0) : (Number(v[2]) || 0)); target[base + 31] = (typeof v[3] === 'number' ? (v[3] || 0) : (Number(v[3]) || 0)); }
   v = fields.aClipRect;
-  if (v) { target[base + 32] = Number(v[0]) || 0; target[base + 33] = Number(v[1]) || 0; target[base + 34] = Number(v[2]) || 0; target[base + 35] = Number(v[3]) || 0; }
+  if (v) { target[base + 32] = (typeof v[0] === 'number' ? (v[0] || 0) : (Number(v[0]) || 0)); target[base + 33] = (typeof v[1] === 'number' ? (v[1] || 0) : (Number(v[1]) || 0)); target[base + 34] = (typeof v[2] === 'number' ? (v[2] || 0) : (Number(v[2]) || 0)); target[base + 35] = (typeof v[3] === 'number' ? (v[3] || 0) : (Number(v[3]) || 0)); }
   v = fields.aUVRect;
-  if (v) { target[base + 36] = Number(v[0]) || 0; target[base + 37] = Number(v[1]) || 0; target[base + 38] = Number(v[2]) || 0; target[base + 39] = Number(v[3]) || 0; }
+  if (v) { target[base + 36] = (typeof v[0] === 'number' ? (v[0] || 0) : (Number(v[0]) || 0)); target[base + 37] = (typeof v[1] === 'number' ? (v[1] || 0) : (Number(v[1]) || 0)); target[base + 38] = (typeof v[2] === 'number' ? (v[2] || 0) : (Number(v[2]) || 0)); target[base + 39] = (typeof v[3] === 'number' ? (v[3] || 0) : (Number(v[3]) || 0)); }
   v = fields.aRadiusY || fields.aRadius;
-  if (v) { target[base + 40] = Number(v[0]) || 0; target[base + 41] = Number(v[1]) || 0; target[base + 42] = Number(v[2]) || 0; target[base + 43] = Number(v[3]) || 0; }
+  if (v) { target[base + 40] = (typeof v[0] === 'number' ? (v[0] || 0) : (Number(v[0]) || 0)); target[base + 41] = (typeof v[1] === 'number' ? (v[1] || 0) : (Number(v[1]) || 0)); target[base + 42] = (typeof v[2] === 'number' ? (v[2] || 0) : (Number(v[2]) || 0)); target[base + 43] = (typeof v[3] === 'number' ? (v[3] || 0) : (Number(v[3]) || 0)); }
   return target;
 }
