@@ -59,6 +59,11 @@ import {
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
 import { STYLE_V2_WORD } from '../../src/air-contracts/style-record-v2.mjs';
 import { DISPLAY } from '../../src/air-contracts/style-contract.mjs';
@@ -71,20 +76,25 @@ const VIEWPORTS = Object.freeze([
 ]);
 
 const priorInlineProvider = getInlineCoreAdapterProvider();
+const priorValueCoreProvider = getValueCoreAdapterProvider();
 const coreInstance = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url))))),
   {},
 );
 const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const valueCoreAdapter = createValueCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
 
 before(() => {
   setInlineCoreAdapterProvider(inlineAdapter);
+  setValueCoreAdapterProvider(valueCoreAdapter);
 });
 afterEach(() => {
   setInlineCoreAdapterProvider(inlineAdapter);
+  setValueCoreAdapterProvider(valueCoreAdapter);
 });
 after(() => {
   setInlineCoreAdapterProvider(priorInlineProvider);
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
 });
 
 // Verified selector chain for original Chrome and AIR virtual documents.
@@ -431,7 +441,7 @@ const FIXTURE_EXPECTED = Object.freeze({
 for (const { label, vp } of VIEWPORTS) {
   const expected = FIXTURE_EXPECTED[label];
 
-  test(`M1487 reduced fixture ${label}: hidden #screen-deck subtree emits no boxes; visible deck sizes #difficulty-picker per CSS spec`, { todo: 'kernel style facade omits getMathLengthDecomps (min/max/clamp fold to v2 viewport length words), so the min(1180px,100%) wrapper cannot fold against the containing block; filed as finding' }, () => {
+  test(`M1487 reduced fixture ${label}: hidden #screen-deck subtree emits no boxes; visible deck sizes #difficulty-picker per CSS spec`, () => {
     const parsed = parseRules([FIXTURE_CSS]);
 
     const hiddenDoc = buildDocumentFromHtml(FIXTURE_HTML);
@@ -497,7 +507,7 @@ for (const { label, vp } of VIEWPORTS) {
   // kernel's viewport-folded wrapper width does not affect it and the
   // incremental dirty layout matches the full resolve; the 800x997 viewport
   // depends on the min(1180px, 100%) fold against the 920px content box.
-  test(`M1487 reduced fixture ${label}: incremental hidden->visible dirty layout keeps #difficulty-picker non-zero`, label === '1000x900' ? {} : { todo: 'kernel style facade omits getMathLengthDecomps (min/max/clamp fold to v2 viewport length words), so the min(1180px,100%) wrapper cannot fold against the containing block; filed as finding' }, () => {
+  test(`M1487 reduced fixture ${label}: incremental hidden->visible dirty layout keeps #difficulty-picker non-zero`, () => {
     const parsed = parseRules([FIXTURE_CSS]);
     const doc = buildDocumentFromHtml(FIXTURE_HTML);
     doc.getElementById('screen-title').hidden = false;

@@ -32,6 +32,11 @@ import {
   getInlineCoreAdapterProvider,
   setInlineCoreAdapterProvider,
 } from '../../src/air-vnode/inline-core-adapter.mjs';
+import {
+  createValueCoreAdapter,
+  getValueCoreAdapterProvider,
+  setValueCoreAdapterProvider,
+} from '../../src/air-style/value-core-adapter.mjs';
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
   buildLayoutCallContext,
@@ -41,17 +46,21 @@ import {
 const VP = { width: 1000, height: 900, dpr: 1 };
 
 const priorInlineProvider = getInlineCoreAdapterProvider();
+const priorValueCoreProvider = getValueCoreAdapterProvider();
 const coreInstance = new WebAssembly.Instance(
   new WebAssembly.Module(new Uint8Array(readFileSync(fileURLToPath(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url))))),
   {},
 );
 const inlineAdapter = createInlineCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
+const valueCoreAdapter = createValueCoreAdapter({ exports: coreInstance.exports, memory: coreInstance.exports.memory });
 
 before(() => {
   setInlineCoreAdapterProvider(inlineAdapter);
+  setValueCoreAdapterProvider(valueCoreAdapter);
 });
 after(() => {
   setInlineCoreAdapterProvider(priorInlineProvider);
+  setValueCoreAdapterProvider(priorValueCoreProvider ?? null);
 });
 
 const defaultEngine = createRustLayout();
@@ -244,7 +253,7 @@ function layoutDeck() {
     resolver.resolveTree(doc.documentElement, { viewport: VP });
     const view = createStyleKernelResolverView(resolver.kernel, { omit: ['resolveNode'] });
     const hooks = createResolverLayoutHooks(view, { viewport: VP });
-    assert.equal(typeof hooks.getMathLengthDecomps, 'undefined', 'kernel style facade omits the math-length hook');
+    assert.equal(typeof hooks.getMathLengthDecomps, 'function', 'kernel style facade serves the math-length hook');
     const engine = createLayoutEngine({
       measureTextRun: (input) => ({ width: Array.from(input.text).length * 10, height: 20 }),
     });
@@ -267,7 +276,7 @@ function layoutDeck() {
   }
 }
 
-test('M1166 deck layout: min(1180px, 100%) wrapper keeps the 332px rail and pills inside the viewport', { todo: 'kernel style facade omits getMathLengthDecomps (min/max/clamp fold to v2 viewport length words), so the min(1180px, 100%) wrapper cannot fold against the 920px content box; the kernel grid lays the rail out at x=708..1040, overflowing the 1000px viewport; filed as finding' }, () => {
+test('M1166 deck layout: min(1180px, 100%) wrapper keeps the 332px rail and pills inside the viewport', () => {
   const { res, head, layoutEl, main, rail, pills, slots } = layoutDeck();
 
   const headBox = boxOf(res, head);
