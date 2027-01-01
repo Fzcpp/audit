@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
@@ -13,15 +13,13 @@ import {
   runKernelTables,
 } from './helpers.mjs';
 
+// Unified core wasm links abi-v2..v13, so the shadows/background-layer surface
+// runs unconditionally against the committed artifact.
 const ABI_V2_WASM_PATH = process.env.AUDIT_RENDER_ABI_V2_WASM
-  || path.join(REPO_ROOT, 'out', 'abi-v2', 'audit_render_plan_kernel.wasm');
-
-const ABI_V2_SKIP = existsSync(ABI_V2_WASM_PATH)
-  ? false
-  : `abi-v2 wasm not built at ${ABI_V2_WASM_PATH} (cargo build --offline --release --target wasm32-unknown-unknown --features abi-v2 --manifest-path crates/audit-render-plan-kernel/Cargo.toml, then copy to out/abi-v2/audit_render_plan_kernel.wasm)`;
+  || path.join(REPO_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 function abiV2Test(name, fn) {
-  test(name, { skip: ABI_V2_SKIP }, fn);
+  test(name, fn);
 }
 
 const STATUS_OK = 0;
