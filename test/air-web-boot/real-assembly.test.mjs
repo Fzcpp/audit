@@ -306,14 +306,25 @@ test('real assembly with canvas2d and no present hook draws the built-in present
   }
 });
 
-test('legacy shaper/fontBytes boot options fail closed at the factory (baked FontAsset/unified core supersede them)', () => {
+test('legacy shaper/fontBytes boot options: ignored wasm keys still boot, removed font options fail closed', async () => {
   const env = createFakeEnv().env;
-  assert.throws(
-    () => createRealAirGameBoot({ env, baseUrl: undefined, shaperWasmBytes: WASM, options: { html: '<div>A</div>' } }),
-    (err) => err.code === 'AIR_WEB_BOOT_INVALID_OPTIONS' && /shaperWasmBytes/.test(err.message),
-  );
+  // Terminal contract: the removed standalone wasm option key is an ignored
+  // extra property — the factory constructs and the unified core stays the
+  // only wasm source.
+  const boot = createRealAirGameBoot({ env, baseUrl: undefined, shaperWasmBytes: WASM, options: { html: '<div>A</div>' } });
+  try {
+    assert.equal(boot.state, 'created', 'legacy shaperWasmBytes key is ignored at the factory');
+  } finally {
+    boot.dispose();
+  }
   assert.throws(
     () => createRealAirGameBoot({ env, baseUrl: undefined, options: { html: '<div>A</div>', fontBytes: buildTestTtf(), fontFamily: 'TestSans' } }),
     (err) => err.code === 'AIR_WEB_BOOT_INVALID_OPTIONS' && /fontBytes/.test(err.message),
+  );
+  // Negative fail-closed teeth: an invalid unifiedCore is still rejected at
+  // the factory with typed INVALID_OPTIONS.
+  assert.throws(
+    () => createRealAirGameBoot({ env, baseUrl: undefined, options: { html: '<div>A</div>', unifiedCore: 'not-a-core' } }),
+    (err) => err.code === 'AIR_WEB_BOOT_INVALID_OPTIONS' && /unifiedCore/.test(err.message),
   );
 });
