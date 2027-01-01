@@ -13,6 +13,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { createStyleKernelResolver } from '../../src/air-style/kernel-resolver.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import {
@@ -60,10 +61,19 @@ function rulesToApr1(rules) {
   });
 }
 
+let cachedCoreModule = null;
+
+function coreModule() {
+  if (cachedCoreModule === null) {
+    cachedCoreModule = new WebAssembly.Module(new Uint8Array(readFileSync(WASM_PATH)));
+  }
+  return cachedCoreModule;
+}
+
 function makeKernel() {
   const rulesBytes = rulesToApr1(RULES);
   return createStyleKernelResolver({
-    wasmBytes: new Uint8Array(readFileSync(WASM_PATH)),
+    core: loadCoreWasm({ wasmModule: coreModule() }),
     precompiledRules: rulesBytes,
   });
 }
