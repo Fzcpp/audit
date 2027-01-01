@@ -15,11 +15,11 @@ function parseTriggerPaths(yamlText) {
   let inPaths = false;
   for (const line of lines) {
     if (!inPaths) {
-      if (/^\s+paths:\s*$/.test(line)) inPaths = true;
+      if (/^(?:\s*#\s*)?paths:\s*$/.test(line)) inPaths = true;
       continue;
     }
-    if (line.trim() === '') continue;
-    const entry = line.match(/^\s+-\s+'([^']+)'\s*$/);
+    if (line.trim() === '' || line.trim() === '#') continue;
+    const entry = line.match(/^(?:\s*#\s*)?\s*-\s+'([^']+)'\s*$/);
     if (!entry) break;
     paths.push(entry[1]);
   }
@@ -41,7 +41,7 @@ function topLevelTriggerBlock(yamlText) {
 const workflowText = readFileSync(workflowPath, 'utf8');
 const triggerPaths = parseTriggerPaths(workflowText);
 
-test('必需触发路径齐全：既有目录条目保留，根文档 README.md 与 AGENTS.md 在 paths 内（根文档-only PR 须触发必需检查，防 PR #76 复盘）【代码实证】', () => {
+test('路径白名单齐全：workflow 注释保留原 paths 条目（现行仅 workflow_dispatch 手动触发，paths 过滤不生效；恢复自动触发时须保持既有目录与根文档 README.md/AGENTS.md 齐全，防 PR #76 复盘）【代码实证】', () => {
   for (const expected of [
     'src/**',
     'tools/**',
@@ -57,16 +57,17 @@ test('必需触发路径齐全：既有目录条目保留，根文档 README.md 
   }
 });
 
-test('已删除的顶层 kernel/ 目录不再列入触发路径（M150：仓库根无 kernel/ 目录，paths 不得含 kernel/**）【代码实证】', () => {
+test('已删除的顶层 kernel/ 目录不再列入路径白名单（M150：仓库根无 kernel/ 目录，白名单不得含 kernel/**）【代码实证】', () => {
   assert.equal(existsSync(join(auditRoot, 'kernel')), false, '仓库根不应存在已删除的 kernel/ 目录');
   assert.equal(triggerPaths.includes('kernel/**'), false, `paths 不应含 kernel/**，实际：${triggerPaths.join(', ')}`);
 });
 
-test('顶层触发条件：保留 pull_request，并新增 push: branches: [main] 与 workflow_dispatch（ADR-033 Chief 直推 main post-push CI）【代码实证】', () => {
+test('顶层触发条件：仅保留 workflow_dispatch 手动触发，已移除 pull_request 与 push 自动触发（用户长期规则：所有 gate 不在 GitHub Actions 自动跑）【代码实证】', () => {
   const triggers = topLevelTriggerBlock(workflowText);
-  assert.match(triggers, /^ {2}pull_request:\s*$/m);
-  assert.match(triggers, /^ {2}push:\s*\n {4}branches:\s*\[main\]\s*$/m);
   assert.match(triggers, /^ {2}workflow_dispatch:\s*$/m);
+  assert.doesNotMatch(triggers, /^ {2}pull_request:\s*$/m, '不得保留 pull_request 自动触发');
+  assert.doesNotMatch(triggers, /^ {2}push:\s*$/m, '不得保留 push 自动触发');
+  assert.doesNotMatch(triggers, /^ {2}(schedule|workflow_run|release):\s*$/m, '不得引入其他自动触发');
 });
 
 test('CODEOWNERS 不再单列已删除的顶层 kernel/ 目录（M150-r1：已删 /kernel/ 行，与 README 描述一致）【代码实证】', () => {

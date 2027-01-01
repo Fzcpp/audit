@@ -1,17 +1,17 @@
 # PR Gate — 仓库侧门禁（仓根即 audit 内容根，仓库根 .github/workflows/pr-gate.yml）
 #
 # 触发：
-#   - pull_request 目标分支 main 与 release/**（可选 GitHub PR 评审/发布路径）；
-#   - push 到 main（ADR-033 日常集成：Tower 合入本地 audit-tower-base 后由 Chief 直推 main，post-push CI 真实运行）；
-#   - workflow_dispatch 手动触发。
+#   - 仅 workflow_dispatch 手动触发（运维排障用）。
+#   按用户长期规则：所有 gate 不在 GitHub Actions 自动运行（已移除 pull_request 与 push 自动触发），
+#   改为周期性在腾讯云 / 本地主动执行；手动 workflow_dispatch 仅保留给运维排障。
 #   main = 唯一长期主干；release/vX.Y = 里程碑冻结分支（仅接受 backport PR）；不设 dev/develop（见 docs/12-WORKFLOW-PR-FLOW.md）。
 #   合并准入见 tools/pr-gate/README.md（PR 路径为 scope-guard + directed-tests + kernel-gate 全绿与评审结论）。
 #
 # 三个 job：
-#   scope-guard     仅在 pull_request 事件比对 PR diff 文件清单与 PR 正文 Scope 段（push/workflow_dispatch 无 PR 正文，步骤跳过）；
+#   scope-guard     仅在 pull_request 事件比对 PR diff 文件清单与 PR 正文 Scope 段（当前仅 workflow_dispatch 手动触发，非 PR 事件步骤跳过）；
 #                   超出声明 scope 或混入污染类文件直接失败。
 #   directed-tests  pull_request 按 PR diff、push 按 git diff before..sha 映射到对应 test/ 子目录，单进程（--test-concurrency=1）
-#                   执行，透传真实退出码；无映射跑 smoke。在 pull_request 与 push 上均执行，供 kernel-gate needs。
+#                   执行，透传真实退出码；无映射跑 smoke。步骤保留供需要时使用，供 kernel-gate needs。
 #   kernel-gate     Rust 内核门：layout-kernel cargo test（--offline --locked）+ audit-core cargo test（--offline --locked，无 --features：
 #                   统一核心直接由 [dependencies] features 构建 ABI 5 profile），
 #                   并直接校验已提交统一核心 crates/audit-core/dist/audit_core.wasm：
@@ -20,29 +20,23 @@
 #                   再对该 committed dist wasm 做实例化与 layout 导出冒烟（不比字节哈希）。
 #                   CI 不重跑 build-wasm 脚本改写 dist，避免 .wasm 与 .br/manifest 失配。
 #
-# 路径过滤（pull_request）：src/**、tools/**、test/**、.github/**、crates/**、docs/**、reports/**、README.md、AGENTS.md 触发
-# （含纯 docs-only、纯 reports-only 与纯根文档-only PR：必需检查须出现且全绿才能合入，避免根文档-only PR 永不触发必需检查而无法合并）。
-# push 与 workflow_dispatch 不做 paths 过滤，确保 Chief 直推 main 的任何提交都有真实 post-push CI。
+# 路径白名单（原 pull_request paths 过滤；现行仅 workflow_dispatch 手动触发，paths 过滤不生效；保留清单供排障/恢复自动触发参考）：
+# paths:
+#   - 'src/**'
+#   - 'tools/**'
+#   - 'test/**'
+#   - '.github/**'
+#   - 'crates/**'
+#   - 'docs/**'
+#   - 'reports/**'
+#   - 'README.md'
+#   - 'AGENTS.md'
+# 原规则：含纯 docs-only、纯 reports-only 与纯根文档-only PR 均触发必需检查；push 与 workflow_dispatch 不做 paths 过滤。
 # 注意：所有路径均为仓库根相对形式（仓根即 audit 内容根，ADR-027/ADR-033，无外层目录前缀）。
 
 name: PR Gate
 
 on:
-  pull_request:
-    branches: [main, 'release/**']
-    types: [opened, synchronize, reopened]
-    paths:
-      - 'src/**'
-      - 'tools/**'
-      - 'test/**'
-      - '.github/**'
-      - 'crates/**'
-      - 'docs/**'
-      - 'reports/**'
-      - 'README.md'
-      - 'AGENTS.md'
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
