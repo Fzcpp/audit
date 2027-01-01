@@ -78,6 +78,11 @@ test('PERFGLYPH quads keep the exact enumerable contract and per-quad stroke iso
   assert.equal(stroked.length, 1);
   assert.deepEqual(Object.keys(stroked[0]), QUAD_ENUM);
   assert.equal(Object.prototype.propertyIsEnumerable.call(stroked[0], 'textStroke'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(stroked[0], 'textStroke'), true);
+  const strokeDesc = Object.getOwnPropertyDescriptor(stroked[0], 'textStroke');
+  assert.equal(strokeDesc.enumerable, false);
+  assert.equal(strokeDesc.writable, true);
+  assert.equal(strokeDesc.configurable, true);
   assert.deepEqual(stroked[0].textStroke, { width: 2, color: [1, 0, 0, 1] });
   assert.equal(stroked[0].strokeVisible, true);
   assert.equal(JSON.stringify(stroked[0]).includes('textStroke'), false);

@@ -192,9 +192,9 @@ class GlyphInfo {
 }
 
 // Emitted quad: the 10 enumerable contract fields stay own data properties;
-// pageIndex/key/codePoint ride on prototype accessors. Stroked quads add the
-// textStroke/strokeVisible accessors on a subclass so plain quads keep the
-// historical "no such property" shape.
+// pageIndex/key/codePoint ride on prototype accessors. Stroked quads (rare)
+// additionally get own non-enumerable textStroke/strokeVisible descriptors so
+// hasOwn(spec, 'textStroke') consumers keep seeing the stroke declaration.
 class Quad {
   #pageIndex;
   #key;
@@ -222,22 +222,6 @@ class Quad {
   set key(value) { this.#key = value; }
   get codePoint() { return this.#codePoint; }
   set codePoint(value) { this.#codePoint = value; }
-}
-
-class StrokedQuad extends Quad {
-  #textStroke;
-  #strokeVisible;
-
-  constructor(x, y, w, h, u0, v0, u1, v1, color, clipRect, pageIndex, key, codePoint, textStroke) {
-    super(x, y, w, h, u0, v0, u1, v1, color, clipRect, pageIndex, key, codePoint);
-    this.#textStroke = textStroke;
-    this.#strokeVisible = true;
-  }
-
-  get textStroke() { return this.#textStroke; }
-  set textStroke(value) { this.#textStroke = value; }
-  get strokeVisible() { return this.#strokeVisible; }
-  set strokeVisible(value) { this.#strokeVisible = value; }
 }
 
 // Internal placement slot index kept off the enumerable shape (prototype
@@ -2236,20 +2220,24 @@ export function emitGlyphQuads(options = {}) {
       } else {
         stroke = null;
       }
-      const quadColor = Array.isArray(defaultColor) ? defaultColor.slice() : defaultColor;
-      const quadClip = cloneClipRect();
-      let out;
+      const out = new Quad(
+        emitX, emitY, emitW, emitH, emitU0, emitV0, emitU1, emitV1,
+        Array.isArray(defaultColor) ? defaultColor.slice() : defaultColor,
+        cloneClipRect(),
+        infoPageIndex,
+        infoKey,
+        cp,
+      );
       if (stroke) {
-        out = new StrokedQuad(
-          emitX, emitY, emitW, emitH, emitU0, emitV0, emitU1, emitV1,
-          quadColor, quadClip, infoPageIndex, infoKey, cp,
-          { width: stroke.width, color: stroke.color.slice() },
-        );
-      } else {
-        out = new Quad(
-          emitX, emitY, emitW, emitH, emitU0, emitV0, emitU1, emitV1,
-          quadColor, quadClip, infoPageIndex, infoKey, cp,
-        );
+        Object.defineProperties(out, {
+          textStroke: {
+            value: { width: stroke.width, color: stroke.color.slice() },
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          },
+          strokeVisible: { value: true, writable: true, enumerable: false, configurable: true },
+        });
       }
       quads.push(out);
     }
