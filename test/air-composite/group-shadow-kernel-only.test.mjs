@@ -1,4 +1,4 @@
-// Cutover group-layer CSS shadow outset parsing to the value-core kernel only.
+// Group-layer CSS shadow outset parsing runs on the value-core kernel only.
 //
 // Loads the real crates/audit-core/dist/audit_core.wasm instance, installs a
 // spy on `air_style_value_parse_shadow_list` on an exports view derived from

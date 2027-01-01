@@ -1,4 +1,4 @@
-// BOOTFIX cutover regression: inline + value kernel adapter providers must be
+// BOOTFIX regression: inline + value kernel adapter providers must be
 // bound on the loaded ABI v5 dist unified core BEFORE air-web-boot builds the
 // initial VirtualDocument (`buildDocumentFromHtml`) and runs page scripts via
 // webhost `runScripts` (both precede `createAir1RuntimeAssembly`).
@@ -55,7 +55,7 @@ import {
   readLayoutWasm,
 } from './helpers.mjs';
 
-const BASE = 'https://games.test/cutover-early/index.html';
+const BASE = 'https://games.test/early-inline/index.html';
 const CORE_URL = resolveCoreWasmUrl(BASE);
 const CORE_BYTES = readDist('crates/audit-core/dist/audit_core.wasm');
 const CORE_RAW_EXPORTS = new WebAssembly.Instance(new WebAssembly.Module(CORE_BYTES), {}).exports;
@@ -138,7 +138,7 @@ function baseOptions(overrides = {}) {
   };
 }
 
-test('cutover early provider boot: default fetch loads dist core before HTML style parse and pre-assembly scripts', async () => {
+test('early inline provider boot: default fetch loads dist core before HTML style parse and pre-assembly scripts', async () => {
   setInlineCoreAdapterProvider(null);
   setValueCoreAdapterProvider(null);
   const oracle = makeKernelOracles();
@@ -248,7 +248,7 @@ test('cutover early provider boot: default fetch loads dist core before HTML sty
   );
 });
 
-test('cutover early provider boot: kernel spies prove pre-assembly script phase uses the boot dist core exports', async () => {
+test('early inline provider boot: kernel spies prove pre-assembly script phase uses the boot dist core exports', async () => {
   const counts = { parseCssText: 0, setProperty: 0, serialize: 0, valueParseColor: 0 };
   const spiedExports = makeSpiedCoreExports(counts);
   const sentinels = makeSentinelAdapters();
@@ -315,7 +315,7 @@ test('cutover early provider boot: kernel spies prove pre-assembly script phase 
   assert.equal(getValueCoreAdapterProvider(), sentinels.value, 'sentinel value provider restored exactly after dispose');
 });
 
-test('cutover early provider boot: script failure after early binding rolls back prior providers during init rejection', async () => {
+test('early inline provider boot: script failure after early binding rolls back prior providers during init rejection', async () => {
   const sentinels = makeSentinelAdapters();
   setInlineCoreAdapterProvider(sentinels.inline);
   setValueCoreAdapterProvider(sentinels.value);
@@ -357,7 +357,7 @@ test('cutover early provider boot: script failure after early binding rolls back
   assert.equal(getValueCoreAdapterProvider(), sentinels.value);
 });
 
-test('cutover early provider boot: assembly factory failure after scripts ran restores exact prior providers and no disposed-session leak', async () => {
+test('early inline provider boot: assembly factory failure after scripts ran restores exact prior providers and no disposed-session leak', async () => {
   const sentinels = makeSentinelAdapters();
   setInlineCoreAdapterProvider(sentinels.inline);
   setValueCoreAdapterProvider(sentinels.value);
@@ -413,7 +413,7 @@ test('cutover early provider boot: assembly factory failure after scripts ran re
   }
 });
 
-test('cutover early provider boot: assembly creation/disposal LIFO keeps host CSSOM working until boot disposal restores prior providers', async () => {
+test('early inline provider boot: assembly creation/disposal LIFO keeps host CSSOM working until boot disposal restores prior providers', async () => {
   const sentinels = makeSentinelAdapters();
   setInlineCoreAdapterProvider(sentinels.inline);
   setValueCoreAdapterProvider(sentinels.value);
@@ -465,7 +465,7 @@ test('cutover early provider boot: assembly creation/disposal LIFO keeps host CS
   }
 });
 
-test('cutover early provider boot: boot disposal does not clobber a provider rebound by a foreign owner', async () => {
+test('early inline provider boot: boot disposal does not clobber a provider rebound by a foreign owner', async () => {
   const sentinels = makeSentinelAdapters();
   setInlineCoreAdapterProvider(null);
   setValueCoreAdapterProvider(null);
