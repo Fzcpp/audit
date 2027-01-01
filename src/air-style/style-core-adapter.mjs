@@ -1733,6 +1733,32 @@ function makeStyleCoreAdapter(binding) {
       return session;
     }
 
+    function setTreeWithDirtyHint(treeBytes, dirtyIndices) {
+      assertSession('setTree');
+      const input = normalizeBytes(treeBytes, 'tree');
+      const count = dirtyIndices && typeof dirtyIndices.length === 'number'
+        ? dirtyIndices.length
+        : 0;
+      const totalLength = 4 + input.length + 4 + count * 4;
+      if (!Number.isSafeInteger(totalLength) || totalLength > 0x7fffffff) {
+        throw statusError('setTree', STYLE_CORE_STATUS.OUT_OF_BOUNDS);
+      }
+      const packed = new Uint8Array(totalLength);
+      const view = new DataView(packed.buffer);
+      view.setUint32(0, input.length, true);
+      packed.set(input, 4);
+      view.setUint32(4 + input.length, count >>> 0, true);
+      for (let i = 0; i < count; i += 1) {
+        const idx = Number(dirtyIndices[i]);
+        view.setUint32(8 + input.length + i * 4, (Number.isInteger(idx) ? idx : -1) >>> 0, true);
+      }
+      const ptr = writeInput(packed);
+      const status = callU32_3('air_style_set_tree', handle, ptr, (totalLength | 0x80000000) >>> 0);
+      if (status !== 0) throw statusError('setTree', status);
+      resolved = false;
+      return session;
+    }
+
     function resolve() {
       assertSession('resolve');
       resolved = false;
@@ -1740,6 +1766,10 @@ function makeStyleCoreAdapter(binding) {
       if (status !== 0) throw statusError('resolve', status);
       resolved = true;
       return session;
+    }
+
+    function resolveDirtyHint() {
+      return resolve();
     }
 
     function readOutputsWithReuse(reuseCache) {
@@ -1814,7 +1844,9 @@ function makeStyleCoreAdapter(binding) {
       get resolved() { return resolved && !sessionDisposed; },
       registerRules,
       setTree,
+      setTreeWithDirtyHint,
       resolve,
+      resolveDirtyHint,
       readOutputs,
       readOutputsWithReuse,
       readRecords,
