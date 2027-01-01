@@ -2,7 +2,7 @@
 // exports / caps 0x7ffffffe) is the only accepted profile across
 // core-loader, capability-router, handoff-segments and the air-core-gate tool;
 // the retired ABI 1-4 profile values fail closed with typed errors, and the
-// ABI 1-4 artifacts fail closed as missing exports.
+// retired dist-v1..v5 artifact directories stay absent from the tree.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -48,10 +48,6 @@ import {
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const DIST_V5 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
-const DIST_V4 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v4', 'audit_core.wasm');
-const DIST_V3 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v3', 'audit_core.wasm');
-const DIST_V2 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
-const DIST_V1 = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist-v1', 'audit_core.wasm');
 
 const V5_BYTES = fs.readFileSync(DIST_V5);
 
@@ -160,19 +156,12 @@ test('M483 core-loader: committed dist passes resolution (322 exports / caps 0x7
   );
 });
 
-test('M483 core-loader: committed ABI 1-4 artifacts (when present) fail closed as missing exports', () => {
-  for (const [label, dist] of [['v1', DIST_V1], ['v2', DIST_V2], ['v3', DIST_V3], ['v4', DIST_V4]]) {
-    if (!fs.existsSync(dist)) continue;
-    const bytes = fs.readFileSync(dist);
-    assert.throws(
-      () => loadCoreWasm({ wasmBytes: bytes }),
-      (err) => err instanceof CoreLoaderError && err.code === CORE_LOADER_ERROR.MISSING_EXPORT,
-      `dist-${label} must fail closed as missing ABI 5 exports`,
-    );
-    assert.throws(
-      () => loadCoreWasm({ wasmBytes: bytes, abi: 5 }),
-      (err) => err instanceof CoreLoaderError && err.code === CORE_LOADER_ERROR.MISSING_EXPORT,
-      `dist-${label} must fail closed under explicit abi 5`,
+test('M483 core-loader: retired dist-v1..v5 artifact directories stay absent (dist is the only canonical core dist)', () => {
+  for (const label of ['dist-v1', 'dist-v2', 'dist-v3', 'dist-v4', 'dist-v5']) {
+    assert.equal(
+      fs.existsSync(path.join(AUDIT_ROOT, 'crates', 'audit-core', label)),
+      false,
+      `crates/audit-core/${label} must stay deleted; crates/audit-core/dist is the only core dist`,
     );
   }
 });

@@ -2,7 +2,7 @@
 // capability-router and handoff-segments. Exercises the
 // committed crates/audit-core/dist/audit_core.wasm (322 exports = 321
 // functions + memory, 0 globals, abi 5, caps 0x7ffffffe) and
-// the ABI 4/5 candidate selection; the default core artifact is dist.
+// the ABI 5-only profile selection; the canonical core artifact is dist.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

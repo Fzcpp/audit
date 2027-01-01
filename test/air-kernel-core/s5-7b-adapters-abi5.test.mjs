@@ -11,8 +11,8 @@
 // masks fail closed too.
 //
 // The rejection cases are synthetic on top of the real dist exports/memory
-// (no dependency on legacy dist-v1..v4 artifacts), so this test stays valid
-// after S5-7a retires those artifacts.
+// (no dependency on retired legacy dist artifacts), so this test stays valid
+// with crates/audit-core/dist as the only canonical core dist.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -227,7 +227,7 @@ test('M484 S5-7b synthetic ABI 4 (and legacy ABI 1..3) cores are rejected by eve
   }
 });
 
-test('M484 S5-7b an ABI 4 core carrying the dist-v4 mask 0x7ffe is rejected by every adapter', () => {
+test('M484 S5-7b an ABI 4 core carrying the legacy 0x7ffe mask is rejected by every adapter', () => {
   const v4Core = syntheticCore(4, 0x7ffe);
   assert.equal(v4Core.exports.air_core_abi_version(), 4);
   assert.equal(v4Core.exports.air_core_capabilities(), 0x7ffe);
@@ -235,7 +235,7 @@ test('M484 S5-7b an ABI 4 core carrying the dist-v4 mask 0x7ffe is rejected by e
     assert.throws(
       () => adapter.create(v4Core),
       (err) => err instanceof adapter.ErrorClass && err.code === adapter.abiErrorCode,
-      `${adapter.name} must reject an ABI 4 core with the dist-v4 mask 0x7ffe`,
+      `${adapter.name} must reject an ABI 4 core with the legacy 0x7ffe mask`,
     );
   }
 });
