@@ -837,17 +837,14 @@ function collectInlineStyleTextsFromHtml(html) {
   return out;
 }
 
-function shouldInjectDefaultTestFontAsset(options) {
+function shouldInjectDefaultTestFontAsset(options, hasCoreBinding) {
   const hasFontSource = (options.fontAsset !== undefined && options.fontAsset !== null)
     || (options.fontAssets !== undefined && options.fontAssets !== null)
     || (options.fontBytes !== undefined && options.fontBytes !== null)
     || (options.fontFaces !== undefined && options.fontFaces !== null)
     || (options.fontFamilies !== undefined && options.fontFamilies !== null)
     || (options.metricsProvider !== undefined && options.metricsProvider !== null);
-  const shaperBytes = options.shaperWasmBytes;
-  const hasShaperBytes = shaperBytes !== undefined && shaperBytes !== null
-    && (shaperBytes.byteLength === undefined || shaperBytes.byteLength > 0);
-  const hasShaperSource = hasShaperBytes
+  const hasShaperSource = hasCoreBinding
     || (options.shaper !== undefined && options.shaper !== null)
     || (options.shaperExports !== undefined && options.shaperExports !== null);
   return !hasFontSource && hasShaperSource;
@@ -883,7 +880,8 @@ export function createAir1RuntimeAssembly(options = {}) {
         return createRealAir1RuntimeAssembly(normalizedOptions);
       }
     }
-    if (shouldInjectDefaultTestFontAsset(normalizedOptions)) {
+    const hasCoreBinding = injectDefaultUnifiedCore || hasExplicitLayoutBinding(restPre);
+    if (shouldInjectDefaultTestFontAsset(normalizedOptions, hasCoreBinding)) {
       const defaultAsset = defaultTestFontAssetFor([html, cssTexts, doc]);
       if (defaultAsset) restPre.fontAsset = defaultAsset;
     }
@@ -912,7 +910,8 @@ export function createAir1RuntimeAssembly(options = {}) {
       return createRealAir1RuntimeAssembly(normalizedOptions);
     }
   }
-  if (shouldInjectDefaultTestFontAsset(normalizedOptions)) {
+  const hasCoreBinding = injectDefaultUnifiedCore || hasExplicitLayoutBinding(rest);
+  if (shouldInjectDefaultTestFontAsset(normalizedOptions, hasCoreBinding)) {
     const defaultAsset = defaultTestFontAssetFor([html, texts, doc]);
     if (defaultAsset) rest.fontAsset = defaultAsset;
   }

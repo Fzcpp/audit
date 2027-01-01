@@ -636,7 +636,8 @@ test('M450/M550 assembly installs the clip kernel from a dist unified core and r
     assert.equal(adapter.abiV8, true);
     assert.equal(adapter.clipRefboxStrideU32, CLIP_PATH_KERNEL_REFBOX_STRIDE_U32);
     assert.equal(adapter.report().available, true);
-    assert.equal(handle.renderPlanMode, 'kernel');
+    assert.equal('renderPlanMode' in handle, false, 'legacy mode knob is not exposed on the handle');
+    assert.ok(handle.runtime.renderPlanCore, 'kernel render-plan core adapter resolved from the unified core');
 
     const plans = capturePlans(handle);
     assert.equal(handle.renderFrame(10).rendered, true);

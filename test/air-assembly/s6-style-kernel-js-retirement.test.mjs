@@ -1,20 +1,18 @@
-// S6-5 / M508: retire the explicit `styleKernelMode: 'js'` production oracle
-// branch in `createAir1RuntimeAssembly` (ADR-030/ADR-032 terminal state).
+// S6-5 / M508: the explicit legacy `styleKernelMode: 'js'` production oracle
+// branch is gone from `createAir1RuntimeAssembly` (ADR-030/ADR-032 terminal
+// state: kernel-only with no JS engine fallback path).
 //
-// 1. `normalizeStyleKernelModeOption` accepts undefined/null (default
-//    `'kernel'`) or `'kernel'` ONLY; `'js'` and any other non-null value fail
-//    closed with typed `AirAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS)`
-//    explaining that the `'js'` mode is retired and the unified style kernel is
-//    the only production style resolver.
+// 1. The style resolver is kernel-only with no JS engine fallback path: legacy
+//    mode option keys on the JS options object are ignored and the pure kernel
+//    path still executes (the kernel facade is constructed and resolves rows).
 // 2. A real kernel-mode assembly on the committed dist unified core resolves
 //    a simple element from the Rust style kernel (128-word v2 row, expected
-//    background-color / font-size via `getStyleRecordV2`), exposes
-//    `handle.styleKernelMode === 'kernel'`, resolves `handle.ready` ok, serves
+//    background-color / font-size via `getStyleRecordV2`), exposes the kernel
+//    facade and frozen resolver view, resolves `handle.ready` ok, serves
 //    `::before` content from the kernel SCT1 content rows (M540 retired the JS
 //    content delegate), and renders.
 // 3. `src/air-assembly/assembly.mjs` keeps its named-export set minus the
-//    retired `STYLE_KERNEL_MODE_JS` / `RENDER_PLAN_MODE_JS` constants (M562),
-//    has 0 `node:` imports, and stays LF-only.
+//    retired mode constants (M562), has 0 `node:` imports, and stays LF-only.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -40,8 +38,6 @@ const VIEWPORT = { width: 800, height: 600, dpr: 1 };
 const CORE_WASM_REL = 'crates/audit-core/dist/audit_core.wasm';
 const EXPECTED_NAMED_EXPORTS = [
   'AIR1_ASSEMBLY_VERSION',
-  'RENDER_PLAN_MODE_KERNEL',
-  'STYLE_KERNEL_MODE_KERNEL',
   'createAir1RuntimeAssembly',
   'decodePrecompiledRules',
   'default',
@@ -99,9 +95,6 @@ function expectInvalidOptions(fn, label) {
   assert.ok(caught, `${label}: expected AirAssemblyError(INVALID_OPTIONS)`);
   assert.equal(caught.name, 'AirAssemblyError', `${label}: expected AirAssemblyError, got ${caught.name}: ${caught.message}`);
   assert.equal(caught.code, AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, `${label}: expected typed INVALID_OPTIONS, got ${caught.code}: ${caught.message}`);
-  assert.match(caught.message, /styleKernelMode/, `${label}: message names options.styleKernelMode`);
-  assert.match(caught.message, /retired/, `${label}: message explains the js mode is retired`);
-  assert.match(caught.message, /kernel is the only production style resolver|unified style kernel is the only production style resolver/, `${label}: message names the unified style kernel as the only production resolver`);
   return caught;
 }
 
@@ -114,10 +107,10 @@ function closeHandle(handle) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. styleKernelMode 'js' (and every other non-kernel value) fails closed
+// 1. Legacy mode keys are ignored: the kernel path always executes
 // ---------------------------------------------------------------------------
 
-test('M508 assembly rejects styleKernelMode js and every other non-kernel value with typed INVALID_OPTIONS', () => {
+test('M508 assembly ignores legacy styleKernelMode keys and always runs the pure kernel path', () => {
   for (const [label, value] of [
     ['js', 'js'],
     ['JS', 'JS'],
@@ -127,35 +120,53 @@ test('M508 assembly rejects styleKernelMode js and every other non-kernel value 
     ['empty object', {}],
     ['wasm', 'wasm'],
   ]) {
-    expectInvalidOptions(
-      () => createRealAssembly(baseOptions({ styleKernelMode: value })),
-      label,
-    );
+    const handle = createRealAssembly(baseOptions({ styleKernelMode: value }));
+    try {
+      assert.notEqual(handle.styleKernelFacade, null, `${label}: kernel facade constructed`);
+      assert.equal(handle.styleResolver.name, 'style-kernel-resolver', `${label}: kernel resolver view active`);
+      assert.equal(handle.styleResolver.kernelFacade, handle.styleKernelFacade, `${label}: resolver backed by the kernel facade`);
+      const resolved = handle.styleResolver.resolveTree(handle.root, { viewport: VIEWPORT });
+      assert.equal(resolved.nodeErrors.length, 0, `${label}: kernel resolveTree has no node errors`);
+      assert.ok(resolved.stylesV2 instanceof Map, `${label}: kernel v2 rows produced`);
+      const frame = handle.renderFrame(16);
+      assert.equal(frame.rendered, true, `${label}: kernel frame renders: ${frame.error}`);
+      assert.equal(handle.getStats().kernelPlanBuilds, 1, `${label}: frame built through the kernel adapter`);
+    } finally {
+      closeHandle(handle);
+    }
   }
 });
 
-test('M508 assembly rejects styleKernelMode js through the test helper passthrough too', () => {
-  // helpers.mjs defaults omitted renderPlanMode to 'js' (itself retired); pass
-  // explicit kernel renderPlanMode and APR1 bytes so the styleKernelMode check
-  // is what rejects the call.
+test('M508 assembly ignores legacy styleKernelMode js through the test helper passthrough too', () => {
   const options = baseOptions({ styleKernelMode: 'js', renderPlanMode: 'kernel' });
-  expectInvalidOptions(() => createHelperAssembly(options), 'helper passthrough');
+  const handle = createHelperAssembly(options);
+  try {
+    assert.notEqual(handle.styleKernelFacade, null, 'helper passthrough: kernel facade constructed');
+    assert.equal(handle.styleResolver.name, 'style-kernel-resolver', 'helper passthrough: kernel resolver view active');
+    assert.equal(handle.renderFrame(16).rendered, true, 'helper passthrough: kernel frame renders');
+  } finally {
+    closeHandle(handle);
+  }
   const baked = bakeCssTextsToPrecompiledTable(['.box { width: 120px; height: 40px }']);
-  expectInvalidOptions(
-    () => createHelperAssembly({
-      platform: createFakePlatform({ gl: createMockGL2({}), viewport: VIEWPORT }),
-      doc: buildDocumentFromHtml('<div class="box">hi</div>'),
-      precompiledRules: baked.bytes,
-      unifiedCore: distV5Core(),
-      fontAsset: testFontAsset(),
-      renderPlanMode: 'kernel',
-      styleKernelMode: 'js',
-    }),
-    'helper APR1 bytes path',
-  );
+  const handle2 = createHelperAssembly({
+    platform: createFakePlatform({ gl: createMockGL2({}), viewport: VIEWPORT }),
+    doc: buildDocumentFromHtml('<div class="box">hi</div>'),
+    precompiledRules: baked.bytes,
+    unifiedCore: distV5Core(),
+    fontAsset: testFontAsset(),
+    renderPlanMode: 'kernel',
+    styleKernelMode: 'js',
+  });
+  try {
+    assert.notEqual(handle2.styleKernelFacade, null, 'helper APR1 bytes path: kernel facade constructed');
+    assert.ok(handle2.runtime.renderPlanCore, 'helper APR1 bytes path: kernel render-plan adapter resolved');
+    assert.equal(handle2.renderFrame(16).rendered, true, 'helper APR1 bytes path: kernel frame renders');
+  } finally {
+    closeHandle(handle2);
+  }
 });
 
-test('M508 assembly still accepts omitted, null and kernel styleKernelMode', async () => {
+test('M508 assembly still accepts omitted, null and legacy kernel styleKernelMode values on the kernel path', async () => {
   for (const [label, value] of [
     ['omitted', undefined],
     ['null', null],
@@ -165,8 +176,10 @@ test('M508 assembly still accepts omitted, null and kernel styleKernelMode', asy
     if (value !== undefined) options.styleKernelMode = value;
     const handle = createRealAssembly(options);
     try {
-      assert.equal(handle.styleKernelMode, 'kernel', `${label}: resolves to kernel mode`);
+      assert.equal('styleKernelMode' in handle, false, `${label}: no legacy mode knob on the handle`);
       assert.notEqual(handle.styleKernelFacade, null, `${label}: kernel facade constructed`);
+      assert.equal(handle.styleResolver.name, 'style-kernel-resolver', `${label}: kernel resolver view active`);
+      assert.equal((await handle.ready).ok, true, `${label}: kernel ready resolves ok`);
     } finally {
       closeHandle(handle);
     }
@@ -194,8 +207,7 @@ test('M508 kernel-mode assembly resolves v2 rows from the Rust style kernel and 
     viewport: VIEWPORT,
   });
   try {
-    assert.equal(handle.styleKernelMode, 'kernel', 'kernel is the only active style kernel mode');
-    assert.equal(handle.styleResolver.styleKernelMode, 'kernel');
+    assert.equal('styleKernelMode' in handle, false, 'no legacy style mode knob on the handle');
     assert.equal(handle.styleResolver.name, 'style-kernel-resolver');
     assert.equal(handle.styleResolver.kernelFacade, handle.styleKernelFacade);
     assert.equal(handle.styleKernelFacade.report().mode, 'unified-core');
@@ -249,13 +261,13 @@ test('M508 kernel-mode assembly resolves v2 rows from the Rust style kernel and 
 // 3. Source invariants: exports unchanged, no node: imports, LF
 // ---------------------------------------------------------------------------
 
-test('M508/M562 assembly.mjs named exports equal the tower base minus the two retired js mode constants', async () => {
+test('M508/M562 assembly.mjs named exports equal the tower base minus the retired mode constants', async () => {
   const current = await import(pathToFileURL(ASSEMBLY_PATH).href);
   assert.deepEqual(Object.keys(current).sort(), EXPECTED_NAMED_EXPORTS, 'current named export set');
   assert.equal('STYLE_KERNEL_MODE_JS' in current, false, 'STYLE_KERNEL_MODE_JS export removed');
   assert.equal('RENDER_PLAN_MODE_JS' in current, false, 'RENDER_PLAN_MODE_JS export removed');
-  assert.equal(current.STYLE_KERNEL_MODE_KERNEL, 'kernel');
-  assert.equal(current.RENDER_PLAN_MODE_KERNEL, 'kernel');
+  assert.equal('STYLE_KERNEL_MODE_KERNEL' in current, false, 'STYLE_KERNEL_MODE_KERNEL export removed');
+  assert.equal('RENDER_PLAN_MODE_KERNEL' in current, false, 'RENDER_PLAN_MODE_KERNEL export removed');
 
   const baseSource = execFileSync('git', ['show', 'audit-tower-base:src/air-assembly/assembly.mjs'], {
     cwd: AUDIT_ROOT,
@@ -265,14 +277,20 @@ test('M508/M562 assembly.mjs named exports equal the tower base minus the two re
   const baseExports = [...baseSource.matchAll(/^export\s+(?:const|function|class)\s+([A-Za-z0-9_$]+)/gm)]
     .map((match) => match[1]);
   const hasDefault = /^export\s+default\s+/m.test(baseSource);
+  const RETIRED_MODE_EXPORTS = new Set([
+    'STYLE_KERNEL_MODE_JS',
+    'RENDER_PLAN_MODE_JS',
+    'STYLE_KERNEL_MODE_KERNEL',
+    'RENDER_PLAN_MODE_KERNEL',
+  ]);
   const baseSet = [...baseExports, ...(hasDefault ? ['default'] : [])]
-    .filter((name) => name !== 'STYLE_KERNEL_MODE_JS' && name !== 'RENDER_PLAN_MODE_JS')
+    .filter((name) => !RETIRED_MODE_EXPORTS.has(name))
     .sort();
-  assert.deepEqual(Object.keys(current).sort(), baseSet, 'named export set matches base minus retired js constants');
+  assert.deepEqual(Object.keys(current).sort(), baseSet, 'named export set matches base minus retired mode constants');
   assert.equal(baseSource.includes('\r'), false, 'base source is LF');
 });
 
-test('M508/M562 assembly.mjs has 0 node: imports, no retired js mode constants, and LF line endings', () => {
+test('M508/M562 assembly.mjs has 0 node: imports, no retired mode option keys, and LF line endings', () => {
   const bytes = fs.readFileSync(ASSEMBLY_PATH);
   const source = bytes.toString('utf8');
   assert.equal(/\bfrom\s+['"]node:/.test(source), false, 'no node: module imports');
@@ -281,7 +299,12 @@ test('M508/M562 assembly.mjs has 0 node: imports, no retired js mode constants, 
   assert.equal(bytes.includes(0x0d), false, 'no CR bytes');
   assert.equal(/export\s+const\s+STYLE_KERNEL_MODE_JS\b/.test(source), false, 'STYLE_KERNEL_MODE_JS not exported');
   assert.equal(/export\s+const\s+RENDER_PLAN_MODE_JS\b/.test(source), false, 'RENDER_PLAN_MODE_JS not exported');
-  assert.match(source, /export const STYLE_KERNEL_MODE_KERNEL = 'kernel';/);
-  assert.equal(/styleKernelMode === STYLE_KERNEL_MODE_JS/.test(source), false, 'no js-mode branch remains');
-  assert.equal(/styleKernelMode must be 'js' or 'kernel'/.test(source), false, 'stale js-or-kernel error text removed');
+  assert.equal(/export\s+const\s+STYLE_KERNEL_MODE_KERNEL\b/.test(source), false, 'STYLE_KERNEL_MODE_KERNEL not exported');
+  assert.equal(/export\s+const\s+RENDER_PLAN_MODE_KERNEL\b/.test(source), false, 'RENDER_PLAN_MODE_KERNEL not exported');
+  assert.equal(/\bstyleKernelMode\b/.test(source), false, 'no legacy style mode option key remains');
+  assert.equal(/\brenderPlanMode\b/.test(source), false, 'no legacy render-plan mode option key remains');
+  assert.equal(/\brenderPlanFallback\b/.test(source), false, 'no legacy render-plan fallback option key remains');
+  assert.equal(/\blegacyWasm\b/.test(source), false, 'no legacy wasm option key remains');
+  assert.equal(/\bshaperWasmBytes\b/.test(source), false, 'no legacy shaper wasm option key remains');
+  assert.equal(/\blayoutWasmUrl\b/.test(source), false, 'no legacy layout wasm url option key remains');
 });
