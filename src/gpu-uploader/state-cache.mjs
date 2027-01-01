@@ -4,6 +4,7 @@
 // or invalidate(scope) for the affected state group (no argument clears everything).
 
 const UNKNOWN = Symbol('gpu-uploader.state-cache.unknown');
+const ABSENT_CONSTANT = Symbol('gpu-uploader.state-cache.absent-constant');
 const STATE_CACHE_BIND_EPOCHS = new WeakMap();
 
 export function stateCacheBindEpoch(cache) {
@@ -107,41 +108,43 @@ export function createGLStateCache(gl) {
 
   // Throwing gl constant getters degrade to "constant absent" instead of
   // leaking the getter's own error through a boolean target classifier.
-  function safeGlConstant(name) {
+  // Reads return the raw constant (or ABSENT_CONSTANT) so the hot query path
+  // allocates no wrapper object per read.
+  function readGlConstant(name) {
     try {
-      return { present: true, value: currentGl[name] };
+      return currentGl[name];
     } catch {
-      return { present: false, value: undefined };
+      return ABSENT_CONSTANT;
     }
   }
 
   function isFramebufferTarget(target, kind) {
     if (kind === 'draw') {
-      const constant = safeGlConstant('DRAW_FRAMEBUFFER');
-      return constant.present && constant.value !== undefined && target === constant.value;
+      const constant = readGlConstant('DRAW_FRAMEBUFFER');
+      return constant !== ABSENT_CONSTANT && constant !== undefined && target === constant;
     }
     if (kind === 'read') {
-      const constant = safeGlConstant('READ_FRAMEBUFFER');
-      return constant.present && constant.value !== undefined && target === constant.value;
+      const constant = readGlConstant('READ_FRAMEBUFFER');
+      return constant !== ABSENT_CONSTANT && constant !== undefined && target === constant;
     }
-    const constant = safeGlConstant('FRAMEBUFFER');
-    return constant.present && constant.value !== undefined && target === constant.value;
+    const constant = readGlConstant('FRAMEBUFFER');
+    return constant !== ABSENT_CONSTANT && constant !== undefined && target === constant;
   }
 
   function isElementArrayBufferTarget(target) {
-    const constant = safeGlConstant('ELEMENT_ARRAY_BUFFER');
-    return constant.present && constant.value !== undefined && target === constant.value;
+    const constant = readGlConstant('ELEMENT_ARRAY_BUFFER');
+    return constant !== ABSENT_CONSTANT && constant !== undefined && target === constant;
   }
 
   function isArrayBufferTarget(target) {
-    const constant = safeGlConstant('ARRAY_BUFFER');
-    return constant.present && constant.value !== undefined && target === constant.value;
+    const constant = readGlConstant('ARRAY_BUFFER');
+    return constant !== ABSENT_CONSTANT && constant !== undefined && target === constant;
   }
 
   function currentArrayBufferBinding() {
-    const constant = safeGlConstant('ARRAY_BUFFER');
-    if (!constant.present || !isArrayBufferTarget(constant.value)) return UNKNOWN;
-    return bufferBindings.has(constant.value) ? bufferBindings.get(constant.value) : UNKNOWN;
+    const constant = readGlConstant('ARRAY_BUFFER');
+    if (constant === ABSENT_CONSTANT || !isArrayBufferTarget(constant)) return UNKNOWN;
+    return bufferBindings.has(constant) ? bufferBindings.get(constant) : UNKNOWN;
   }
 
   function textureBucketForCurrentUnit() {
@@ -549,11 +552,11 @@ export function createGLStateCache(gl) {
       for (const [target, buf] of bufferBindings) {
         setSnapshotEntry(buffers, safeSnapshotKey(target), buf);
       }
-      const elementConstant = safeGlConstant('ELEMENT_ARRAY_BUFFER');
-      if (currentVao !== UNKNOWN && elementConstant.present
-        && isElementArrayBufferTarget(elementConstant.value)
+      const elementConstant = readGlConstant('ELEMENT_ARRAY_BUFFER');
+      if (currentVao !== UNKNOWN && elementConstant !== ABSENT_CONSTANT
+        && isElementArrayBufferTarget(elementConstant)
         && elementBufferByVao.has(currentVao)) {
-        setSnapshotEntry(buffers, safeSnapshotKey(elementConstant.value), elementBufferByVao.get(currentVao));
+        setSnapshotEntry(buffers, safeSnapshotKey(elementConstant), elementBufferByVao.get(currentVao));
       }
       const textures = {};
       for (const [unit, bucket] of textureBindingsByUnit) {
